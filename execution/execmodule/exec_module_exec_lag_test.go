@@ -18,6 +18,8 @@ package execmodule_test
 
 import (
 	"context"
+	"fmt"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -122,18 +124,24 @@ func TestValidateChainExecutesLagWithinLoopBlockLimit(t *testing.T) {
 	require.Equal(t, execmodule.ExecutionStatusSuccess, result.ValidationStatus)
 }
 
+// With one P the exec loop must still leave the apply loop time to report the batch size.
 func TestValidateChainAcceptsPayloadBeyondBatchSize(t *testing.T) {
-	m, payload := newExecLagTester(t, 12, execmoduletester.WithBatchSize(1))
+	for _, procs := range []int{1, runtime.GOMAXPROCS(0)} {
+		t.Run(fmt.Sprintf("procs=%d", procs), func(t *testing.T) {
+			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
+			m, payload := newExecLagTester(t, 12, execmoduletester.WithBatchSize(1))
 
-	result, err := m.ValidateChain(t.Context(), payload)
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusMissingSegment, result.ValidationStatus)
-	require.Equal(t, uint64(1), execProgress(t, m))
+			result, err := m.ValidateChain(t.Context(), payload)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusMissingSegment, result.ValidationStatus)
+			require.Equal(t, uint64(1), execProgress(t, m))
 
-	fcu, err := m.UpdateForkChoice(t.Context(), payload.Header())
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
-	require.Equal(t, payload.NumberU64(), execProgress(t, m))
+			fcu, err := m.UpdateForkChoice(t.Context(), payload.Header())
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+			require.Equal(t, payload.NumberU64(), execProgress(t, m))
+		})
+	}
 }
 
 type validationWarnRecorder struct {

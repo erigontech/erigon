@@ -97,7 +97,8 @@ func (p *taskPool) runLowest() bool {
 		p.loopResults[0] = nil
 		p.loopResults = p.loopResults[1:]
 	}
-	if len(p.loopResults) > 0 || len(p.pe.results) > 0 {
+	// A consumer with queued results needs a P: the batch size it reports stops the loop.
+	if len(p.loopResults) > 0 || len(p.pe.results) > 0 || (p.pe.consumers != nil && p.pe.consumers.queued()) {
 		return false
 	}
 	p.mu.Lock()
