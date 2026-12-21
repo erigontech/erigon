@@ -399,6 +399,7 @@ func (c *earliestCache) removalFailed() {
 	defer c.mu.Unlock()
 	if c.scanning {
 		c.scanRemoved = append(c.scanRemoved, slotRange{0, math.MaxUint64})
+		c.scanIncomplete = true
 	}
 	if c.valid && !c.provisional {
 		c.provisional, c.rescansLeft = true, earliestRescanCalls-1
