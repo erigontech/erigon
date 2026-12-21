@@ -800,7 +800,6 @@ func mergeFetchedEnvelopes(
 	}
 }
 
-// banEnvelopePeerForBadSignature bans the peer that served the envelope of root when applying it failed its signature check.
 func banEnvelopePeerForBadSignature(ctx context.Context, ban func(context.Context, string), servedBy map[common.Hash]string, root common.Hash, err error) {
 	if peer := servedBy[root]; peer != "" && errors.Is(err, eth2.ErrInvalidEnvelopeSignature) {
 		ban(ctx, peer)

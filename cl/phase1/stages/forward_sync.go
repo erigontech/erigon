@@ -114,6 +114,9 @@ func processDownloadedBlockBatches(
 					if storeErr == nil {
 						storeErr = errors.New("anchor envelope not stored")
 					}
+					if errors.Is(storeErr, eth2.ErrInvalidEnvelopeSignature) {
+						storeErr = &network2.InvalidEnvelopeError{Root: blockRoot, Err: storeErr}
+					}
 					return initialProgress, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, storeErr)
 				}
 			}

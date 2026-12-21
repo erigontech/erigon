@@ -323,6 +323,48 @@ func TestForwardSyncFetchesWhenBatchAnchorEnvelopeIsInvalid(t *testing.T) {
 	require.Equal(t, f.envelope.Signature, stored.Signature)
 }
 
+func TestForwardSyncBatchAnchorEnvelopeFailureAttribution(t *testing.T) {
+	badSignature := func(env *cltypes.SignedExecutionPayloadEnvelope) { env.Signature[0] ^= 1 }
+	for _, tc := range []struct {
+		name         string
+		corrupt      func(env *cltypes.SignedExecutionPayloadEnvelope)
+		shouldInsert bool
+		banned       bool
+		wantErr      bool
+	}{
+		{name: "bad signature, insert", corrupt: badSignature, shouldInsert: true, banned: true, wantErr: true},
+		{name: "bid mismatch, insert", corrupt: func(env *cltypes.SignedExecutionPayloadEnvelope) { env.Message.BuilderIndex++ }, shouldInsert: true, wantErr: true},
+		{name: "bad signature, no insert", corrupt: badSignature},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, store, engine := newAnchorGateFixture(t)
+			engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
+			f.cfg.blockCollector = &gloasCollectorTest{}
+			anchorRoot := store.AnchorRoot()
+			f.sign(t, f.full)
+			batch := []*cltypes.SignedBeaconBlock{f.parent, f.full}
+			bad := *f.envelope
+			tc.corrupt(&bad)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+
+			_, err := processDownloadedBlockBatches(ctx, log.Root(), f.cfg, f.parent.Block.Slot, tc.shouldInsert, batch,
+				map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{anchorRoot: &bad})
+
+			invalid, isInvalid := errors.AsType[*network2.InvalidEnvelopeError](err)
+			require.Equal(t, tc.banned, isInvalid)
+			if tc.banned {
+				require.Equal(t, anchorRoot, invalid.Root)
+			}
+			if tc.wantErr {
+				require.ErrorIs(t, err, network2.ErrUnattributableProcess)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestForwardSyncRecoversFromForgedAnchorEnvelopeWithFullChild(t *testing.T) {
 	f, store, engine := newAnchorGateFixture(t)
 	f.sentinel.onRequest = func(context.Context) error { return errors.New("no peer serves the envelope") }

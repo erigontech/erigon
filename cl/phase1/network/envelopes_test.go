@@ -1245,20 +1245,8 @@ func TestRequestEnvelopesFranticallyAttributesFirstAcceptedPeer(t *testing.T) {
 	})
 }
 
-func shortenEnvelopeRequestTimers(t *testing.T) {
-	previousExpiration := requestEnvelopeBatchExpiration
-	previousRetryInterval := requestEnvelopeRetryInterval
-	requestEnvelopeBatchExpiration = 200 * time.Millisecond
-	requestEnvelopeRetryInterval = time.Millisecond
-	t.Cleanup(func() {
-		requestEnvelopeBatchExpiration = previousExpiration
-		requestEnvelopeRetryInterval = previousRetryInterval
-	})
-}
-
 func TestFetchEnvelopeByRootBanServerSharesBanWithFetch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		shortenEnvelopeRequestTimers(t)
 		cfg := gloasFromGenesisConfig()
 		cfg.InitializeForkSchedule()
 		clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
@@ -1290,7 +1278,6 @@ func TestFetchEnvelopeByRootBanServerSharesBanWithFetch(t *testing.T) {
 
 func TestRequestEnvelopesFranticallyKeepsServedByWhenBatchExpires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		shortenEnvelopeRequestTimers(t)
 		cfg := gloasFromGenesisConfig()
 		cfg.InitializeForkSchedule()
 		clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)

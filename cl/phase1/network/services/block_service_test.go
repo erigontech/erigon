@@ -1324,27 +1324,43 @@ func TestBlockServiceAcceptsFetchedParentEnvelopeWithUnavailableState(t *testing
 }
 
 func TestBlockServiceBansServerOfFetchedParentEnvelopeFailingSignature(t *testing.T) {
+	badSignature := fmt.Errorf("%w: wrong key", eth2.ErrInvalidEnvelopeSignature)
 	for _, tc := range []struct {
-		name     string
-		applyErr error
-		wantBan  bool
+		name          string
+		applyErr      error
+		cancelOnApply bool
+		wantBanCtxErr []error
 	}{
-		{name: "bad signature", applyErr: fmt.Errorf("%w: wrong key", eth2.ErrInvalidEnvelopeSignature), wantBan: true},
+		{name: "bad signature", applyErr: badSignature, wantBanCtxErr: []error{nil}},
 		{name: "other failure", applyErr: errors.New("payload invalid")},
+		{name: "bad signature with cancelled fetch context", applyErr: badSignature, cancelOnApply: true, wantBanCtxErr: []error{nil}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			banned := make(chan struct{}, 2)
+			var mu sync.Mutex
+			var banCtxErrs []error
 			fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 				envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}
-				require.NoError(t, validate(envelope))
-				return envelope, func(context.Context) { banned <- struct{}{} }, nil
+				if err := validate(envelope); err != nil {
+					t.Errorf("validate: %v", err)
+					return nil, func(context.Context) {}, err
+				}
+				return envelope, func(ctx context.Context) {
+					mu.Lock()
+					defer mu.Unlock()
+					banCtxErrs = append(banCtxErrs, ctx.Err())
+				}, nil
 			}
 			service, _, parentRoot, _ := newParentEnvelopeFetchFixture(t, fetch)
+			fetchCtx, cancel := context.WithCancel(t.Context())
+			service.fetchCtx = fetchCtx
 			applied := make(chan struct{})
 			store := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
 			store.ValidateExecutionPayloadEnvelopeForGossipErr = forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable
 			store.OnExecutionPayloadFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error {
 				defer close(applied)
+				if tc.cancelOnApply {
+					cancel()
+				}
 				return tc.applyErr
 			}
 
@@ -1356,29 +1372,11 @@ func TestBlockServiceBansServerOfFetchedParentEnvelopeFailingSignature(t *testin
 				defer service.envelopeFetchMu.Unlock()
 				return len(service.envelopeFetches) == 0
 			}, 5*time.Second, time.Millisecond)
-			require.Equal(t, tc.wantBan, len(banned) == 1)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, tc.wantBanCtxErr, banCtxErrs)
 		})
 	}
-}
-
-func TestBlockServiceBansServerOfFetchedParentEnvelopeWithLiveContext(t *testing.T) {
-	banCtxErr := make(chan error, 1)
-	fetch := func(_ context.Context, root common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
-		return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}, func(ctx context.Context) { banCtxErr <- ctx.Err() }, nil
-	}
-	service, _, parentRoot, _ := newParentEnvelopeFetchFixture(t, fetch)
-	fetchCtx, cancel := context.WithCancel(t.Context())
-	service.fetchCtx = fetchCtx
-	store := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
-	store.ValidateExecutionPayloadEnvelopeForGossipErr = forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable
-	store.OnExecutionPayloadFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error {
-		cancel()
-		return fmt.Errorf("%w: wrong key", eth2.ErrInvalidEnvelopeSignature)
-	}
-
-	service.fetchParentEnvelopeAsync(parentRoot)
-
-	require.NoError(t, receiveWithTimeout(t, banCtxErr, "fetched parent envelope server was not banned"))
 }
 
 func TestBlockServiceBoundsFetchedParentEnvelopeImport(t *testing.T) {

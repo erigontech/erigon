@@ -147,8 +147,9 @@ func RequestEnvelopesFrantically(
 }
 
 // FetchEnvelopeByRoot requests one envelope by block root. Bans follow RequestEnvelopesFrantically: the block validator checks
-// the bid and the payload hash but not the signature, so a bad signature bans only if the caller's validate returns
-// eth2.ErrInvalidEnvelopeSignature.
+// the bid and the payload hash but not the signature, so a bad signature bans at fetch time only if validate returns eth2.ErrInvalidEnvelopeSignature.
+// The returned function bans the peer that served the envelope, for a bad signature found later when the envelope is applied.
+// It shares the fetch's BanOnce, so it does not ban a peer that the fetch already banned through it.
 func FetchEnvelopeByRoot(
 	ctx context.Context,
 	r *rpc.BeaconRpcP2P,
