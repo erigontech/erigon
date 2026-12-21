@@ -849,59 +849,72 @@ func TestServerStartFailureWaitsForNAT(t *testing.T) {
 }
 
 // DNS discovery sets DialCandidates on the protocols; nodes found through
-// discv4 must still be dialed.
+// the DHT must still be dialed.
 func TestServerDialsDHTNodesWithProtocolDialCandidates(t *testing.T) {
-	logger := log.New()
+	for _, v5 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v5=%v", v5), func(t *testing.T) {
+			logger := log.New()
 
-	target, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx
-	require.NoError(t, err)
-	t.Cleanup(func() { target.Close() })
-	dialed := make(chan struct{}, 1)
-	go func() {
-		conn, err := target.Accept()
-		if err != nil {
-			return
-		}
-		conn.Close()
-		dialed <- struct{}{}
-	}()
+			l, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx
+			require.NoError(t, err)
+			target := l.(*net.TCPListener)
+			t.Cleanup(func() { target.Close() })
 
-	// A discv4 node advertising the target's TCP endpoint.
-	db, err := enode.OpenDBEx(context.Background(), "", t.TempDir(), logger)
-	require.NoError(t, err)
-	t.Cleanup(db.Close)
-	key := newkey()
-	ln := enode.NewLocalNode(db, key)
-	ln.SetStaticIP(net.IPv4(127, 0, 0, 1))
-	ln.Set(enr.TCP(target.Addr().(*net.TCPAddr).Port))
-	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	require.NoError(t, err)
-	ln.SetFallbackUDP(udp.LocalAddr().(*net.UDPAddr).Port)
-	disc, err := discover.ListenV4(udp, ln, discover.Config{PrivateKey: key, Log: logger})
-	require.NoError(t, err)
-	t.Cleanup(disc.Close)
+			db, err := enode.OpenDBEx(context.Background(), "", t.TempDir(), logger)
+			require.NoError(t, err)
+			t.Cleanup(db.Close)
+			key := newkey()
+			ln := enode.NewLocalNode(db, key)
+			ln.SetStaticIP(net.IPv4(127, 0, 0, 1))
+			ln.Set(enr.TCP(target.Addr().(*net.TCPAddr).Port))
+			ln.Set(enr.WithEntry("test", uint(1)))
+			udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			ln.SetFallbackUDP(udp.LocalAddr().(*net.UDPAddr).Port)
+			discCfg := discover.Config{PrivateKey: key, Log: logger}
+			if v5 {
+				disc, err := discover.ListenV5(t.Context(), udp, ln, discCfg)
+				require.NoError(t, err)
+				t.Cleanup(disc.Close)
+			} else {
+				disc, err := discover.ListenV4(udp, ln, discCfg)
+				require.NoError(t, err)
+				t.Cleanup(disc.Close)
+			}
 
-	srv := &Server{Config: Config{
-		PrivateKey:      newkey(),
-		MaxPeers:        10,
-		MaxPendingPeers: 10,
-		DiscoveryV4:     true,
-		BootstrapNodes:  []*enode.Node{ln.Node()},
-		ListenAddr:      "127.0.0.1:0",
-		TmpDir:          t.TempDir(),
-		Protocols: []Protocol{{
-			Name:           "test",
-			Version:        1,
-			Length:         1,
-			DialCandidates: enode.IterNodes(nil),
-		}},
-	}}
-	require.NoError(t, srv.TestStart(logger))
-	t.Cleanup(srv.Stop)
+			srv := &Server{Config: Config{
+				PrivateKey:       newkey(),
+				MaxPeers:         10,
+				MaxPendingPeers:  10,
+				DiscoveryV4:      !v5,
+				DiscoveryV5:      v5,
+				BootstrapNodes:   []*enode.Node{ln.Node()},
+				BootstrapNodesV5: []*enode.Node{ln.Node()},
+				ListenAddr:       "127.0.0.1:0",
+				TmpDir:           t.TempDir(),
+				Protocols:        []Protocol{{Name: "test", DialCandidates: enode.IterNodes(nil)}},
+			}}
+			require.NoError(t, srv.TestStart(logger))
+			t.Cleanup(srv.Stop)
 
-	select {
-	case <-dialed:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the node found through discv4 was not dialed")
+			require.NoError(t, target.SetDeadline(time.Now().Add(10*time.Second)))
+			conn, err := target.Accept()
+			require.NoError(t, err, "the DHT node was not dialed")
+			conn.Close()
+		})
 	}
+}
+
+func TestServerHasProtocolEntry(t *testing.T) {
+	srv := &Server{Config: Config{Protocols: []Protocol{{Name: "test"}}}}
+	nodeWith := func(e enr.Entry) *enode.Node {
+		var r enr.Record
+		r.Set(e)
+		require.NoError(t, enode.SignV4(&r, newkey()))
+		n, err := enode.New(enode.ValidSchemes, &r)
+		require.NoError(t, err)
+		return n
+	}
+	require.True(t, srv.hasProtocolEntry(nodeWith(enr.WithEntry("test", uint(1)))))
+	require.False(t, srv.hasProtocolEntry(nodeWith(enr.WithEntry("eth2", uint(1)))))
 }
