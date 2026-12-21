@@ -121,22 +121,19 @@ func unshuffleRanges[T uint32 | uint64](out []T, rounds uint8, seed [32]byte, wo
 
 func unshuffleRange[T uint32 | uint64](out []T, lo, hi, k, workers int, buf [37]byte) {
 	pairs := (hi - lo) / 2
-	step, extra := pairs/workers, pairs%workers
-	start := k*step + min(k, extra)
-	stop := (k+1)*step + min(k+1, extra)
+	start := int(uint64(pairs) * uint64(k) / uint64(workers))
+	stop := int(uint64(pairs) * uint64(k+1) / uint64(workers))
 	i, j := lo+start, hi-1-start
 	for i < lo+stop {
 		binary.LittleEndian.PutUint32(buf[33:], uint32(j>>8))
 		bits := crypto.Sha256(buf[:])
 		end := i + min(lo+stop-i, (j&255)+1)
-		for i < end {
+		for ; i < end; i, j = i+1, j-1 {
 			v, u := out[i], out[j]
 			if bits[(j>>3)&31]&(1<<uint(j&7)) != 0 {
 				v, u = u, v
 			}
 			out[i], out[j] = v, u
-			i++
-			j--
 		}
 	}
 }

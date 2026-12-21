@@ -51,30 +51,29 @@ func ProcessPtcWindow(s abstract.BeaconState) error {
 	nextEpoch := currentEpoch + cfg.MinSeedLookahead + 1
 	nextEpochStartSlot := nextEpoch * slotsPerEpoch
 
-	var epochPTCs [][]uint64
-	if b, ok := s.(*state.CachingBeaconState); ok && nextEpoch < math.MaxUint64/slotsPerEpoch {
-		var err error
-		epochPTCs, err = b.ComputeEpochPTCs(nextEpoch)
-		if err != nil {
-			return err
-		}
-	}
-	for i := range slotsPerEpoch {
-		var ptc []uint64
-		if epochPTCs != nil {
-			ptc = epochPTCs[i]
-		} else {
-			var err error
-			ptc, err = s.ComputePTC(nextEpochStartSlot + i)
-			if err != nil {
-				return err
-			}
-		}
+	set := func(i int, ptc []uint64) {
 		vec := solid.NewUint64VectorSSZ(int(cfg.PtcSize))
 		for j, idx := range ptc {
 			vec.Set(j, idx)
 		}
-		newWindow.Set(lastEpochStart+int(i), vec)
+		newWindow.Set(lastEpochStart+i, vec)
+	}
+	if b, ok := s.(*state.CachingBeaconState); ok && nextEpoch < math.MaxUint64/slotsPerEpoch {
+		ptcs, err := b.ComputeEpochPTCs(nextEpoch)
+		if err != nil {
+			return err
+		}
+		for i, ptc := range ptcs {
+			set(i, ptc)
+		}
+	} else {
+		for i := range slotsPerEpoch {
+			ptc, err := s.ComputePTC(nextEpochStartSlot + i)
+			if err != nil {
+				return err
+			}
+			set(int(i), ptc)
+		}
 	}
 
 	s.SetPtcWindow(newWindow)

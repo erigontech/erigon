@@ -695,10 +695,7 @@ func (b *CachingBeaconState) ComputeEpochPTCs(epoch uint64) ([][]uint64, error) 
 
 func (b *CachingBeaconState) selectPTC(slot uint64, indices []uint32, baseSeed [32]byte) ([]uint64, error) {
 	// seed = hash(get_seed(state, epoch, DOMAIN_PTC_ATTESTER) + uint_to_bytes(slot))
-	var seedInput [40]byte
-	copy(seedInput[:], baseSeed[:])
-	binary.LittleEndian.PutUint64(seedInput[32:], slot)
-	seed := crypto.Sha256(seedInput[:])
+	seed := crypto.Sha256(baseSeed[:], utils.Uint64ToLE(slot))
 
 	// compute_balance_weighted_selection with shuffle_indices=false
 	return shuffling.ComputeBalanceWeightedSelection(

@@ -283,8 +283,7 @@ func TestProcessPtcWindowMatchesSlotSelection(t *testing.T) {
 		require.NoError(t, err)
 		want[i] = ptc
 	}
-	reset()
-	got := ptcWindowValues(processPtcWindowCopy(t, s))
+	got := coldPtcWindow(t, s, reset)
 	require.Equal(t, want, got[len(got)-len(want):])
 }
 
@@ -304,4 +303,25 @@ func TestProcessPtcWindowEmptySlot(t *testing.T) {
 	require.ErrorContains(t, err, "indices must not be empty")
 	require.EqualError(t, statechange.ProcessPtcWindow(s), err.Error())
 	require.Same(t, before, s.GetPtcWindow())
+}
+
+type singleSlotPTC struct {
+	*state.CachingBeaconState
+	entry [1]uint64
+}
+
+func (s *singleSlotPTC) ComputePTC(slot uint64) ([]uint64, error) {
+	s.entry[0] = slot
+	return s.entry[:], nil
+}
+
+func TestProcessPtcWindowSlotOverride(t *testing.T) {
+	s := &singleSlotPTC{CachingBeaconState: ptcWindowTestState(t, 0)}
+	first := nextPtcEpochFirstSlot(s.CachingBeaconState)
+	require.NoError(t, statechange.ProcessPtcWindow(s))
+	window := s.GetPtcWindow()
+	slots := int(s.BeaconConfig().SlotsPerEpoch)
+	for i := range slots {
+		require.Equal(t, first+uint64(i), window.Get(window.Length()-slots+i).Get(0))
+	}
 }
