@@ -610,17 +610,12 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 		}
 	}
 
-	// Set up default non-protocol-specific discovery feeds if no protocol
-	// has configured discovery.
-	if len(added) == 0 {
-		if srv.discv4 != nil {
-			it := srv.discv4.RandomNodes()
-			srv.discmix.AddSource(it)
-		}
-		if srv.discv5 != nil {
-			it := srv.discv5.RandomNodes()
-			srv.discmix.AddSource(it)
-		}
+	// Dial DHT peers too, next to any protocol-specific candidates such as DNS discovery.
+	if srv.discv4 != nil {
+		srv.discmix.AddSource(srv.discv4.RandomNodes())
+	}
+	if srv.discv5 != nil {
+		srv.discmix.AddSource(srv.discv5.RandomNodes())
 	}
 	return nil
 }

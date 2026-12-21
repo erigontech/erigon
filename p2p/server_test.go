@@ -39,6 +39,7 @@ import (
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/p2p/discover"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
 	"github.com/erigontech/erigon/p2p/rlpx"
@@ -845,4 +846,62 @@ func TestServerStartFailureWaitsForNAT(t *testing.T) {
 	}}
 	require.ErrorContains(t, srv.TestStart(log.New()), "bad bootstrap node")
 	require.True(t, slow.answered.Load(), "Start returned before its NAT goroutine")
+}
+
+// DNS discovery sets DialCandidates on the protocols; nodes found through
+// discv4 must still be dialed.
+func TestServerDialsDHTNodesWithProtocolDialCandidates(t *testing.T) {
+	logger := log.New()
+
+	target, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx
+	require.NoError(t, err)
+	t.Cleanup(func() { target.Close() })
+	dialed := make(chan struct{}, 1)
+	go func() {
+		conn, err := target.Accept()
+		if err != nil {
+			return
+		}
+		conn.Close()
+		dialed <- struct{}{}
+	}()
+
+	// A discv4 node advertising the target's TCP endpoint.
+	db, err := enode.OpenDBEx(context.Background(), "", t.TempDir(), logger)
+	require.NoError(t, err)
+	t.Cleanup(db.Close)
+	key := newkey()
+	ln := enode.NewLocalNode(db, key)
+	ln.SetStaticIP(net.IPv4(127, 0, 0, 1))
+	ln.Set(enr.TCP(target.Addr().(*net.TCPAddr).Port))
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	ln.SetFallbackUDP(udp.LocalAddr().(*net.UDPAddr).Port)
+	disc, err := discover.ListenV4(udp, ln, discover.Config{PrivateKey: key, Log: logger})
+	require.NoError(t, err)
+	t.Cleanup(disc.Close)
+
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        10,
+		MaxPendingPeers: 10,
+		DiscoveryV4:     true,
+		BootstrapNodes:  []*enode.Node{ln.Node()},
+		ListenAddr:      "127.0.0.1:0",
+		TmpDir:          t.TempDir(),
+		Protocols: []Protocol{{
+			Name:           "test",
+			Version:        1,
+			Length:         1,
+			DialCandidates: enode.IterNodes(nil),
+		}},
+	}}
+	require.NoError(t, srv.TestStart(logger))
+	t.Cleanup(srv.Stop)
+
+	select {
+	case <-dialed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the node found through discv4 was not dialed")
+	}
 }
