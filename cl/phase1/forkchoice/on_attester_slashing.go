@@ -17,6 +17,7 @@
 package forkchoice
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -89,7 +90,8 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.syncedDataManager.Syncing() {
-			if !validateKnown && allBitsSet(f.unappliedSlashingIndices, intersection) {
+			// The slashing has failed on a justified state, and there is no head state to judge the sender by.
+			if !validateKnown && f.isUnappliedSlashingLocked(slashing) {
 				return nil, true, ErrIgnore
 			}
 			// Verify under the lock: another justified-state lookup after unlocking could replay the state again.
@@ -105,21 +107,13 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 		return nil, true, err
 	}
 
-	// The seen set needs the read lock. The key copy and the domain lookups only read
-	// the head state, so they run after it is released.
+	// The recorded slashings need the read lock. The key copy and the domain lookups only
+	// read the head state, so they run after it is released.
 	f.mu.RLock()
-	allSeen := f.allAttesterSlashingIndicesSeen(intersection)
-	allEquivocating := f.allEquivocating(intersection)
-	allUnapplied := allBitsSet(f.unappliedSlashingIndices, intersection)
+	known := f.knownSlashingLocked(slashing, intersection)
 	f.mu.RUnlock()
-	// An API submission is validated in full even when it is known, so only the gossip
-	// paths ignore a seen slashing before the signature and slashability checks.
-	if allSeen && !validateKnown {
-		return nil, false, ErrIgnore
-	}
 	err = f.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
-		if !validateKnown && (allEquivocating && allSlashed(s, intersection) ||
-			allUnapplied && !canSlash(s, slashing, intersection)) {
+		if !validateKnown && known.ignored(s, slashing, intersection) {
 			return ErrIgnore
 		}
 		inputs, err := attesterSlashingInputs(s, slashing, clparams.Phase0Version)
@@ -134,11 +128,9 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 }
 
 // prepareSlashingInputsLocked returns the signing inputs of a slashable slashing, or
-// ErrIgnore if every intersection index was seen, or is equivocating and slashed, and the
-// caller does not ask for validation of a known slashing.
+// ErrIgnore if the slashing is known and the caller does not ask for its validation.
 func (f *ForkChoiceStore) prepareSlashingInputsLocked(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64, validateKnown bool) (*slashingSigningInputs, error) {
-	if !validateKnown && (f.allAttesterSlashingIndicesSeen(intersection) ||
-		f.allEquivocating(intersection) && allSlashed(s, intersection)) {
+	if !validateKnown && f.knownSlashingLocked(slashing, intersection).ignored(s, slashing, intersection) {
 		return nil, ErrIgnore
 	}
 	return attesterSlashingInputs(s, slashing, clparams.Phase0Version)
@@ -164,11 +156,7 @@ func (f *ForkChoiceStore) finishAttesterSlashing(slashing *cltypes.AttesterSlash
 	defer f.mu.Unlock()
 
 	return f.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
-		seen := f.allAttesterSlashingIndicesSeen(intersection)
-		if seen && !validateKnown {
-			return ErrIgnore
-		}
-		if !validateKnown && allBitsSet(f.unappliedSlashingIndices, intersection) && !canSlash(s, slashing, intersection) {
+		if !validateKnown && f.knownSlashingLocked(slashing, intersection).ignored(s, slashing, intersection) {
 			return ErrIgnore
 		}
 		if headVersion != verified.headVersion {
@@ -293,9 +281,9 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 
 // onBlockAttesterSlashingLocked applies on_attester_slashing for a slashing of an imported block. Like the spec, it
 // checks the slashing against the justified state, not the block's pre-state; a slashing that fails there is only
-// recorded in unappliedSlashingIndices, and the block stays valid. A slashing with an unseen index is marked seen for gossip and pooled, because
-// the block can leave the canonical chain while its validators are still slashable there. It is not announced: the
-// attester_slashing event is for slashings from gossip or the API.
+// recorded in unappliedSlashings, and the block stays valid. A slashing with an unseen index is marked seen for gossip
+// and pooled, because the block can leave the canonical chain while its validators are still slashable there. It is not
+// announced: the attester_slashing event is for slashings from gossip or the API.
 func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, blockVersion clparams.StateVersion) error {
 	intersection, err := attesterSlashingIntersection(attesterSlashing)
 	if err != nil {
@@ -305,7 +293,7 @@ func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltype
 		return nil
 	}
 	if err := f.verifyOnJustifiedStateLocked(attesterSlashing, blockVersion); err != nil {
-		f.unappliedSlashingIndices = setBits(f.unappliedSlashingIndices, intersection)
+		f.recordUnappliedSlashingLocked(attesterSlashing)
 		return err
 	}
 	for _, index := range intersection {
@@ -374,16 +362,46 @@ func allBitsSet(bitset []byte, indices []uint64) bool {
 	return true
 }
 
-// allEquivocating and allSlashed together ignore a slashing that adds nothing before its signatures are verified: the
-// key of a slashed validator can sign any number of them. Unlike the seen set, this ends when a reorg makes a validator
-// slashable again.
-func (f *ForkChoiceStore) allEquivocating(indices []uint64) bool {
-	for _, index := range indices {
-		if !f.isUnequivocating(index) {
-			return false
+// recordUnappliedSlashingLocked also records the slashing with its attestations swapped, which is the same evidence.
+func (f *ForkChoiceStore) recordUnappliedSlashingLocked(slashing *cltypes.AttesterSlashing) {
+	if f.unappliedSlashings == nil {
+		f.unappliedSlashings = make(map[[sha256.Size]byte]struct{})
+	}
+	swapped := &cltypes.AttesterSlashing{Attestation_1: slashing.Attestation_2, Attestation_2: slashing.Attestation_1}
+	for _, s := range [2]*cltypes.AttesterSlashing{slashing, swapped} {
+		if encoded, err := s.EncodeSSZ(nil); err == nil {
+			f.unappliedSlashings[sha256.Sum256(encoded)] = struct{}{}
 		}
 	}
-	return true
+}
+
+func (f *ForkChoiceStore) isUnappliedSlashingLocked(slashing *cltypes.AttesterSlashing) bool {
+	if len(f.unappliedSlashings) == 0 {
+		return false
+	}
+	encoded, err := slashing.EncodeSSZ(nil)
+	_, ok := f.unappliedSlashings[sha256.Sum256(encoded)]
+	return err == nil && ok
+}
+
+// knownSlashing is what the store has recorded about a slashing.
+type knownSlashing struct{ seen, equivocating, unapplied bool }
+
+func (f *ForkChoiceStore) knownSlashingLocked(slashing *cltypes.AttesterSlashing, intersection []uint64) knownSlashing {
+	return knownSlashing{
+		seen:         f.allAttesterSlashingIndicesSeen(intersection),
+		equivocating: allBitsSet(f.equivocatingIndicies, intersection),
+		unapplied:    f.isUnappliedSlashingLocked(slashing),
+	}
+}
+
+// ignored reports whether gossip ignores the slashing on head state s before its signatures are verified. The key of a
+// slashed validator can sign any number of slashings that add nothing. Unlike the seen set, the other two conditions
+// end when a reorg makes a validator slashable again.
+func (k knownSlashing) ignored(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64) bool {
+	return k.seen ||
+		k.equivocating && allSlashed(s, intersection) ||
+		k.unapplied && !canSlash(s, slashing, intersection)
 }
 
 func allSlashed(s *state.CachingBeaconState, indices []uint64) bool {
@@ -415,17 +433,12 @@ func canSlash(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, i
 }
 
 func (f *ForkChoiceStore) markAttesterSlashingIndicesSeen(indices []uint64) {
-	f.seenAttesterSlashingIndices = setBits(f.seenAttesterSlashingIndices, indices)
-}
-
-func setBits(bitset []byte, indices []uint64) []byte {
 	for _, index := range indices {
-		if missing := int(index/8) + 1 - len(bitset); missing > 0 {
-			bitset = append(bitset, make([]byte, missing)...)
+		if missing := int(index/8) + 1 - len(f.seenAttesterSlashingIndices); missing > 0 {
+			f.seenAttesterSlashingIndices = append(f.seenAttesterSlashingIndices, make([]byte, missing)...)
 		}
-		writeToBitset(bitset, int(index), true)
+		writeToBitset(f.seenAttesterSlashingIndices, int(index), true)
 	}
-	return bitset
 }
 
 func getIndexedAttestationPublicKeys(b *state.CachingBeaconState, att *cltypes.IndexedAttestation, indicesVersion clparams.StateVersion) ([]common.Bytes48, error) {

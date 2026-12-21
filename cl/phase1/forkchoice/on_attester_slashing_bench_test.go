@@ -182,7 +182,7 @@ func BenchmarkOnBlockAttesterSlashingJustifiedState(b *testing.B) {
 				block := blocks[0]
 				test := newOverlapTestStoreOnFs(b, anchor, newReturningEngine(b, execution_client.PayloadStatusValidated, nil), true, afero.NewBasePathFs(afero.NewOsFs(), b.TempDir()))
 				tickOverlapStore(test, block)
-				require.NoError(b, test.store.OnBlock(b.Context(), block, fixture.newPayload, false, false))
+				require.NoError(b, test.store.OnBlock(b.Context(), block, true, false, false))
 				if tc.publishBlockAsHead {
 					root, err := block.Block.HashSSZ()
 					require.NoError(b, err)
