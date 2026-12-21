@@ -255,6 +255,21 @@ func TestRemoteCheckpointSyncProbeKeepsURLQuery(t *testing.T) {
 	require.Equal(t, uint64(7), epoch)
 }
 
+func TestRemoteCheckpointSyncEnvelopeKeepsURLQuery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/eth/v1/beacon/execution_payload_envelopes/finalized" || r.URL.Query().Get("key") != "a/b" {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+
+	syncer := &RemoteCheckpointSync{beaconConfig: &clparams.MainnetBeaconConfig, timeout: time.Second}
+	_, err := syncer.fetchEnvelope(t.Context(), server.URL+beaconStatePath+"?key=a/b")
+	require.ErrorContains(t, err, "status 500")
+}
+
 func TestRemoteCheckpointSyncProbeRejectsMissingEpoch(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{}`)
