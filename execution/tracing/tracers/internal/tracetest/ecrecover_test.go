@@ -86,11 +86,11 @@ func TestEcrecoverPrestate(t *testing.T) {
 				wantRead bool
 				err      error
 			}{
-				{name: "cold", input: input, gas: 6100, wantRead: true},
-				{name: "cold out of gas", input: input, gas: 6099, err: vm.ErrOutOfGas},
-				{name: "warm", input: input, gas: 3200, warm: true, wantRead: true},
-				{name: "warm out of gas", input: input, gas: 3199, warm: true, err: vm.ErrOutOfGas},
-				{name: "invalid signature", gas: 3000},
+				{name: "cold", input: input, gas: 5900, wantRead: true},
+				{name: "cold out of gas", input: input, gas: 5899, err: vm.ErrOutOfGas},
+				{name: "warm", input: input, gas: 3000, warm: true, wantRead: true},
+				{name: "warm out of gas", input: input, gas: 2999, warm: true, err: vm.ErrOutOfGas},
+				{name: "invalid signature", gas: 2800},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					ts := state.New(state.NewNoopReader())
@@ -144,7 +144,7 @@ func TestEcrecoverLegacyPrestateReplay(t *testing.T) {
 	require.NoError(t, ts.SetCode(signer, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 	tracer, err := tracers.New("prestateTracerLegacy", nil, nil)
 	require.NoError(t, err)
-	output, err := callEcrecover(ts, tracer.Hooks, input, 6100)
+	output, err := callEcrecover(ts, tracer.Hooks, input, 5900)
 	require.NoError(t, err)
 	require.Empty(t, output)
 	result, err := tracer.GetResult()
@@ -162,7 +162,7 @@ func TestEcrecoverLegacyPrestateReplay(t *testing.T) {
 		require.NoError(t, replay.SetCode(addr, common.FromHex(acc.Code), tracing.CodeChangeUnspecified))
 		require.Empty(t, acc.Storage)
 	}
-	replayOutput, err := callEcrecover(replay, nil, input, 6100)
+	replayOutput, err := callEcrecover(replay, nil, input, 5900)
 	require.NoError(t, err)
 	require.Equal(t, output, replayOutput)
 }
@@ -244,11 +244,11 @@ func TestEcrecoverAccessList(t *testing.T) {
 		wantAccess bool
 		err        error
 	}{
-		{name: "cold", input: input, gas: 6100, wantAccess: true},
-		{name: "cold out of gas", input: input, gas: 6099, wantAccess: true, err: vm.ErrOutOfGas},
-		{name: "warm", input: input, gas: 3200, warm: true, wantAccess: true},
-		{name: "warm out of gas", input: input, gas: 3199, warm: true, wantAccess: true, err: vm.ErrOutOfGas},
-		{name: "invalid signature", gas: 3000},
+		{name: "cold", input: input, gas: 5900, wantAccess: true},
+		{name: "cold out of gas", input: input, gas: 5899, wantAccess: true, err: vm.ErrOutOfGas},
+		{name: "warm", input: input, gas: 3000, warm: true, wantAccess: true},
+		{name: "warm out of gas", input: input, gas: 2999, warm: true, wantAccess: true, err: vm.ErrOutOfGas},
+		{name: "invalid signature", gas: 2800},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := state.New(state.NewNoopReader())
@@ -284,7 +284,7 @@ func TestEcrecoverPrestateDelegation(t *testing.T) {
 	tracer, err := tracers.New("prestateTracer", nil, nil)
 	require.NoError(t, err)
 	snapshot := ts.PushSnapshot()
-	output, err := callEcrecover(ts, tracer.Hooks, input, 6100)
+	output, err := callEcrecover(ts, tracer.Hooks, input, 5900)
 	require.NoError(t, err)
 	require.Equal(t, signer.Value(), common.BytesToAddress(output))
 	ts.RevertToSnapshot(snapshot, nil)

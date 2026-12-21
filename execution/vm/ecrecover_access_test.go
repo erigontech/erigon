@@ -84,11 +84,11 @@ func TestRunPrecompiledEcrecoverState(t *testing.T) {
 				output  []byte
 				gasUsed uint64
 			}{
-				{name: "regular code", code: []byte{byte(STOP)}, gasUsed: 6100},
-				{name: "empty code", output: expected, gasUsed: 3200},
-				{name: "delegation", code: types.AddressToDelegation(accounts.ZeroAddress), output: expected, gasUsed: 3200},
-				{name: "ECDSA-disabled delegation", code: ecdsaDisabledDelegation, gasUsed: 3200},
-				{name: "regular code again", code: []byte{byte(STOP)}, gasUsed: 3200},
+				{name: "regular code", code: []byte{byte(STOP)}, gasUsed: 5900},
+				{name: "empty code", output: expected, gasUsed: 3000},
+				{name: "delegation", code: types.AddressToDelegation(accounts.ZeroAddress), output: expected, gasUsed: 3000},
+				{name: "ECDSA-disabled delegation", code: ecdsaDisabledDelegation, gasUsed: 3000},
+				{name: "regular code again", code: []byte{byte(STOP)}, gasUsed: 3000},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					require.NoError(t, ts.SetCode(signer, tc.code, tracing.CodeChangeUnspecified))
@@ -139,10 +139,10 @@ func TestRunPrecompiledEcrecoverOutOfGas(t *testing.T) {
 				remaining uint64
 				warm      bool
 			}{
-				{name: "base out of gas", gas: 2999, remaining: 2999},
-				{name: "empty after base", gas: 3000},
-				{name: "cold check out of gas", gas: 6099, remaining: 3099},
-				{name: "warm check out of gas", gas: 3199, remaining: 199, warm: true},
+				{name: "base out of gas", gas: 2799, remaining: 2799},
+				{name: "empty after base", gas: 2800},
+				{name: "cold check out of gas", gas: 5899, remaining: 3099},
+				{name: "warm check out of gas", gas: 2999, remaining: 199, warm: true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					ts := state.New(state.NewNoopReader())
@@ -177,7 +177,7 @@ func TestEcrecoverVouchedSignature(t *testing.T) {
 	precompile := Precompiles(&chain.Rules{IsBogota: true})[accounts.InternAddress(common.HexToAddress("0x01"))]
 	check := func(data, want []byte) {
 		t.Helper()
-		got, left, err := RunPrecompiledContract(precompile, data, mdgas.MdGas{Execution: 3200}, ts, nil)
+		got, left, err := RunPrecompiledContract(precompile, data, mdgas.MdGas{Execution: 3000}, ts, nil)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 		require.Zero(t, left)
@@ -236,20 +236,20 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 		output   []byte
 		err      error
 	}{
-		{name: "unpaid cold check", input: input, code: contractCode, gas: 6099, err: ErrOutOfGas},
-		{name: "unpaid warm check", input: input, code: contractCode, gas: 3199, warm: true, err: ErrOutOfGas},
-		{name: "failed recovery", code: contractCode, gas: 3000},
-		{name: "absent signer", input: input, gas: 6100, wantRead: true, output: expected},
-		{name: "empty code", input: input, code: []byte{}, gas: 6100, wantRead: true, output: expected},
-		{name: "rejected code", input: input, code: contractCode, gas: 6100, wantRead: true},
-		{name: "reverted cold read", input: input, code: contractCode, gas: 6100, wantRead: true, revert: true},
-		{name: "reverted warm read", input: input, code: contractCode, gas: 3200, warm: true, wantRead: true, revert: true},
-		{name: "delegation", input: input, code: delegationCode, gas: 6100, wantRead: true, output: expected},
-		{name: "ECDSA-disabled delegation", input: input, code: types.AddressToECDSADisabledDelegation(target), gas: 6100, wantRead: true},
-		{name: "delegation prefix only", input: input, code: delegationCode[:3], gas: 6100, wantRead: true},
-		{name: "short delegation", input: input, code: delegationCode[:22], gas: 6100, wantRead: true},
-		{name: "long delegation", input: input, code: append(slices.Clone(delegationCode), 0), gas: 6100, wantRead: true},
-		{name: "reverted delegation", input: input, code: delegationCode, gas: 6100, wantRead: true, output: expected, revert: true},
+		{name: "unpaid cold check", input: input, code: contractCode, gas: 5899, err: ErrOutOfGas},
+		{name: "unpaid warm check", input: input, code: contractCode, gas: 2999, warm: true, err: ErrOutOfGas},
+		{name: "failed recovery", code: contractCode, gas: 2800},
+		{name: "absent signer", input: input, gas: 5900, wantRead: true, output: expected},
+		{name: "empty code", input: input, code: []byte{}, gas: 5900, wantRead: true, output: expected},
+		{name: "rejected code", input: input, code: contractCode, gas: 5900, wantRead: true},
+		{name: "reverted cold read", input: input, code: contractCode, gas: 5900, wantRead: true, revert: true},
+		{name: "reverted warm read", input: input, code: contractCode, gas: 3000, warm: true, wantRead: true, revert: true},
+		{name: "delegation", input: input, code: delegationCode, gas: 5900, wantRead: true, output: expected},
+		{name: "ECDSA-disabled delegation", input: input, code: types.AddressToECDSADisabledDelegation(target), gas: 5900, wantRead: true},
+		{name: "delegation prefix only", input: input, code: delegationCode[:3], gas: 5900, wantRead: true},
+		{name: "short delegation", input: input, code: delegationCode[:22], gas: 5900, wantRead: true},
+		{name: "long delegation", input: input, code: append(slices.Clone(delegationCode), 0), gas: 5900, wantRead: true},
+		{name: "reverted delegation", input: input, code: delegationCode, gas: 5900, wantRead: true, output: expected, revert: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := &ecrecoverAccessReader{

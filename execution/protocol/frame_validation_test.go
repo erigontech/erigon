@@ -282,18 +282,18 @@ func TestFrameValidationSignerShares(t *testing.T) {
 		gas                                             uint64
 		code                                            []byte
 	}{
-		{name: "other digest", gas: 6100},
-		{name: "canonical digest", canonical: true, gas: 6100},
-		{name: "paymaster other digest", paymaster: true, gas: 6100},
-		{name: "paymaster canonical digest", paymaster: true, canonical: true, gas: 6100},
-		{name: "sender excluded", sender: true, gas: 6100},
-		{name: "deployment canonical", deploy: true, canonical: true, gas: 6100},
-		{name: "reverted helper", revert: true, gas: 6100},
-		{name: "rejected code", rejected: true, gas: 6100, code: []byte{byte(vm.STOP)}},
-		{name: "delegation", gas: 6100, code: types.AddressToDelegation(accounts.ZeroAddress)},
-		{name: "ECDSA-disabled delegation", rejected: true, gas: 6100, code: ecdsaDisabledDelegation},
-		{name: "unpaid read", gas: 6099},
-		{name: "invalid recovery", invalid: true, gas: 6100},
+		{name: "other digest", gas: 5900},
+		{name: "canonical digest", canonical: true, gas: 5900},
+		{name: "paymaster other digest", paymaster: true, gas: 5900},
+		{name: "paymaster canonical digest", paymaster: true, canonical: true, gas: 5900},
+		{name: "sender excluded", sender: true, gas: 5900},
+		{name: "deployment canonical", deploy: true, canonical: true, gas: 5900},
+		{name: "reverted helper", revert: true, gas: 5900},
+		{name: "rejected code", rejected: true, gas: 5900, code: []byte{byte(vm.STOP)}},
+		{name: "delegation", gas: 5900, code: types.AddressToDelegation(accounts.ZeroAddress)},
+		{name: "ECDSA-disabled delegation", rejected: true, gas: 5900, code: ecdsaDisabledDelegation},
+		{name: "unpaid read", gas: 5899},
+		{name: "invalid recovery", invalid: true, gas: 5900},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var evm *vm.EVM
@@ -353,7 +353,7 @@ func TestFrameValidationSignerShares(t *testing.T) {
 			}
 			result, err := ValidateFrameTransaction(evm, tx)
 			require.NoError(t, err)
-			if tc.sender || tc.invalid || tc.gas < 6100 {
+			if tc.sender || tc.invalid || tc.gas < 5900 {
 				require.Empty(t, result.Signers)
 				return
 			}

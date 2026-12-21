@@ -483,13 +483,13 @@ func TestGasChangeV2Ecrecover(t *testing.T) {
 				warm    bool
 				err     error
 			}{
-				{name: "base out of gas", gas: 2999, gasUsed: 2999, err: ErrOutOfGas},
-				{name: "empty after base", gas: 3000, gasUsed: 3000, err: ErrOutOfGas},
-				{name: "cold check out of gas", gas: 6099, gasUsed: 6099, err: ErrOutOfGas},
-				{name: "empty code", output: expected, gas: 10_000, gasUsed: 6100},
-				{name: "warm check out of gas", gas: 3199, gasUsed: 3199, warm: true, err: ErrOutOfGas},
-				{name: "rejected code", code: []byte{byte(STOP)}, gas: 10_000, gasUsed: 3200, warm: true},
-				{name: "delegation", code: types.AddressToDelegation(accounts.ZeroAddress), output: expected, gas: 10_000, gasUsed: 3200, warm: true},
+				{name: "base out of gas", gas: 2799, gasUsed: 2799, err: ErrOutOfGas},
+				{name: "empty after base", gas: 2800, gasUsed: 2800, err: ErrOutOfGas},
+				{name: "cold check out of gas", gas: 5899, gasUsed: 5899, err: ErrOutOfGas},
+				{name: "empty code", output: expected, gas: 10_000, gasUsed: 5900},
+				{name: "warm check out of gas", gas: 2999, gasUsed: 2999, warm: true, err: ErrOutOfGas},
+				{name: "rejected code", code: []byte{byte(STOP)}, gas: 10_000, gasUsed: 3000, warm: true},
+				{name: "delegation", code: types.AddressToDelegation(accounts.ZeroAddress), output: expected, gas: 10_000, gasUsed: 3000, warm: true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					ts := state.New(state.NewNoopReader())
