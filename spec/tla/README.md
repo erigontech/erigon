@@ -41,24 +41,41 @@ pause arm a stuttering step — not a step at all. The no-fix model passed. A
 pause is not a coin flip: it reports state that is not coming, so it is a
 property of the file, which is what `wedged` now carries.
 
-**An action with no modelled cause says nothing about the system.** `ChangeSet`
-here clears the driver's three per-file records — which is what the wake handler
-does — but nothing in the model says when one arrives, and it leaves `state`
-unchanged, so it is a clear with no progress available at any moment. TLC drove
+**An action with no modelled cause says nothing about the system.** The first
+draft had `ChangeSet` as a free action: it cleared the driver's three per-file
+records at any moment, for any file, leaving `state` unchanged. TLC drove
 fail/clear/fail/clear until the quarantine threshold was unreachable and even
-the fixed gate waited forever.
+the fixed gate waited forever. That counterexample was about the model.
 
-That counterexample was about the model. In the code, ChangeSets come from
-inventory mutations and the dominant ones *are* progress — `AdvanceTo` notifies
-on every transition — and the one arm that re-fetches a failing file is one-shot
-per file, so there is no retry loop to ride. Bounding the action keeps the model
-finite, but the real repair is to tie it to its emitters so it accompanies
-progress rather than floating free. Until then it is the weakest part of this
-module.
+Every notify in the inventory is guarded by the change having actually happened
+— `AdvanceTo` returns early when the entry is already at the target, `MarkLocal`
+when it is already local, `RecordAttestation` when the value is the same. So a
+ChangeSet is an effect of an entry changing and never an event in its own right.
+There is no `ChangeSet` action here now; the clearing it causes belongs to each
+action that changes the entry, and `ClearIsNeverFree` pins the consequence:
+outside a restart, nothing clears a failure count without the file's state
+changing.
 
-It remains true of the code that the pause exit counts sweeps, which nothing
-resets, while the quarantine exit counts failures, which any ChangeSet clears.
-That is a difference worth knowing and not a known defect.
+## What the models say
+
+| Model | Result |
+|---|---|
+| `Lifecycle` | no error, 11,296 states |
+| `Lifecycle_Defect_NoPauseExit` | `GateAlwaysDecides` violated |
+| `Lifecycle_Defect_UntrackedRefetch` | `GateAlwaysDecides` violated |
+
+The third one is worth reading closely, because it is what the retracted
+starvation claim turns into once the cause is modelled. The gate's self-healing
+arm demotes a rejected file and fetches it again, which is a real entry change
+and so clears the failure count the quarantine exit depends on. The watcher
+spends that attempt once per file (`status[name] = settleRedownloading`) and then
+concludes. With `OneShotRedownload = FALSE` — the same arm without that tracking
+— a file whose handler cannot succeed is demoted, re-fetched and re-rejected for
+ever, and the gate never decides.
+
+So the one-shot tracking is load-bearing rather than bookkeeping, and that is
+now pinned by a model rather than asserted in a comment. The original claim, that
+the live code can be starved this way, was wrong and is withdrawn.
 
 ## What is not modelled
 

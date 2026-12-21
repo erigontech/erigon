@@ -18,7 +18,7 @@ CONSTANTS
     QuarantineThreshold,   \* consecutive handler failures before a file is skipped
     StuckPauseSweeps,      \* sweeps on one pause reason before the gate stops waiting
     MaxRestarts,           \* bound on process restarts, so liveness is checkable
-    MaxChangeSets,         \* bound on external file-change stimuli, likewise
+    OneShotRedownload,     \* FALSE models a re-fetch arm that does not track its attempt
     StuckPauseFix          \* FALSE models the gate before the pause exit existed
 
 VARIABLES
@@ -29,10 +29,10 @@ VARIABLES
     settled,      \* per file: what the first-publish gate has concluded
     gate,         \* whether the first manifest has been published
     wedged,       \* per file: its handler is waiting on state that is not coming
-    restarts,
-    changeSets
+    refetched,    \* per file: the gate has already spent its one re-fetch
+    restarts
 
-vars == <<state, failures, quarantined, pausedFor, settled, gate, wedged, restarts, changeSets>>
+vars == <<state, failures, quarantined, pausedFor, settled, gate, wedged, refetched, restarts>>
 
 (***************************************************************************)
 (* Declared -> Downloaded -> Indexed -> Advertisable. The in-progress states *)
@@ -62,8 +62,8 @@ TypeOK ==
     /\ settled     \in [Files -> SettleStates]
     /\ gate        \in {Waiting, Published}
     /\ wedged      \in [Files -> BOOLEAN]
+    /\ refetched   \in [Files -> BOOLEAN]
     /\ restarts    \in 0..MaxRestarts
-    /\ changeSets  \in 0..MaxChangeSets
 
 Init ==
     /\ state       = [f \in Files |-> Declared]
@@ -75,24 +75,39 @@ Init ==
     \* A wedge is a fact about state that is not coming, so it is drawn once and
     \* a restart does not clear it. Every combination is explored.
     /\ wedged      \in [Files -> BOOLEAN]
+    /\ refetched   = [f \in Files |-> FALSE]
     /\ restarts    = 0
-    /\ changeSets  = 0
-
-Download(f) ==
-    /\ state[f] = Declared
-    /\ state' = [state EXCEPT ![f] = Downloaded]
-    /\ UNCHANGED <<failures, quarantined, pausedFor, settled, gate, wedged, restarts, changeSets>>
 
 (***************************************************************************)
-(* A handler that succeeds clears the file's failure count, its quarantine   *)
-(* and its pause together, which is what clearFailure does.                  *)
+(* What the driver holds against one file: its failure count, its quarantine  *)
+(* and its pause. A successful handler clears all three, and so does the      *)
+(* ChangeSet that any entry change notifies - clearFailure and the wake       *)
+(* handler's clearFailures do the same thing.                                 *)
 (***************************************************************************)
-Succeeds(f, next) ==
-    /\ state'       = [state EXCEPT ![f] = next]
+ClearsDriverRecords(f) ==
     /\ failures'    = [failures EXCEPT ![f] = 0]
     /\ quarantined' = [quarantined EXCEPT ![f] = FALSE]
     /\ pausedFor'   = [pausedFor EXCEPT ![f] = 0]
-    /\ UNCHANGED <<settled, gate, wedged, restarts, changeSets>>
+
+(***************************************************************************)
+(* A file arriving on disk is MarkLocal, which changes the entry and so       *)
+(* notifies. Every notify in the inventory is guarded by the change actually  *)
+(* having happened - MarkLocal returns early when the entry is already local, *)
+(* AdvanceTo when it is already at the target, RecordAttestation when the     *)
+(* value is the same - so a ChangeSet is an effect of a change and never an   *)
+(* event in its own right. That is why there is no ChangeSet action here: the *)
+(* clearing it causes belongs to each action that changes the entry.          *)
+(***************************************************************************)
+Download(f) ==
+    /\ state[f] = Declared
+    /\ state' = [state EXCEPT ![f] = Downloaded]
+    /\ ClearsDriverRecords(f)
+    /\ UNCHANGED <<settled, gate, wedged, refetched, restarts>>
+
+Succeeds(f, next) ==
+    /\ state' = [state EXCEPT ![f] = next]
+    /\ ClearsDriverRecords(f)
+    /\ UNCHANGED <<settled, gate, wedged, refetched, restarts>>
 
 (***************************************************************************)
 (* A failure ticks the counter and quarantines on the threshold. It also     *)
@@ -104,7 +119,7 @@ Fails(f) ==
                       IF failures[f] < QuarantineThreshold THEN failures[f] + 1 ELSE failures[f]]
     /\ quarantined' = [quarantined EXCEPT ![f] = failures'[f] = QuarantineThreshold]
     /\ pausedFor' = [pausedFor EXCEPT ![f] = 0]
-    /\ UNCHANGED <<state, settled, gate, wedged, restarts, changeSets>>
+    /\ UNCHANGED <<state, settled, gate, wedged, refetched, restarts>>
 
 (***************************************************************************)
 (* A pause is neither progress nor failure, so it ticks no quarantine        *)
@@ -114,7 +129,7 @@ Fails(f) ==
 Pauses(f) ==
     /\ pausedFor' = [pausedFor EXCEPT ![f] =
                        IF pausedFor[f] < StuckPauseSweeps THEN pausedFor[f] + 1 ELSE pausedFor[f]]
-    /\ UNCHANGED <<state, failures, quarantined, settled, gate, wedged, restarts, changeSets>>
+    /\ UNCHANGED <<state, failures, quarantined, settled, gate, wedged, refetched, restarts>>
 
 (***************************************************************************)
 (* A wedged handler can only pause. That is what separates a pause from a     *)
@@ -137,18 +152,21 @@ Dispatch(f) ==
           /\ Outcomes(f, Advertisable)
 
 (***************************************************************************)
-(* A ChangeSet for a file clears everything the driver was holding against   *)
-(* it, which is how a quarantine is lifted. It is an external stimulus, so    *)
-(* it is bounded: the node cannot make one happen, and a model where one can  *)
-(* arrive forever starves every counter the driver keeps.                     *)
+(* The gate's self-healing arm: what a validator rejected is demoted and      *)
+(* fetched again, which is MarkNotLocal and so notifies. The watcher spends   *)
+(* this once per file and then concludes, which is what refetched records.    *)
+(* With OneShotRedownload FALSE the attempt is not tracked, and then a file    *)
+(* whose handler cannot succeed is demoted, re-fetched and re-rejected for     *)
+(* ever - each round a real entry change, so each round clearing the failure   *)
+(* count the quarantine exit depends on.                                       *)
 (***************************************************************************)
-ChangeSet(f) ==
-    /\ changeSets < MaxChangeSets
-    /\ changeSets' = changeSets + 1
-    /\ failures'    = [failures EXCEPT ![f] = 0]
-    /\ quarantined' = [quarantined EXCEPT ![f] = FALSE]
-    /\ pausedFor'   = [pausedFor EXCEPT ![f] = 0]
-    /\ UNCHANGED <<state, settled, gate, wedged, restarts>>
+Refetch(f) ==
+    /\ quarantined[f]
+    /\ ~(OneShotRedownload /\ refetched[f])
+    /\ refetched' = [refetched EXCEPT ![f] = TRUE]
+    /\ state' = [state EXCEPT ![f] = Declared]
+    /\ ClearsDriverRecords(f)
+    /\ UNCHANGED <<settled, gate, wedged, restarts>>
 
 (***************************************************************************)
 (* A restart keeps what is on disk and loses what was in memory. Only the    *)
@@ -168,7 +186,7 @@ Restart ==
     /\ pausedFor'   = [f \in Files |-> 0]
     /\ settled'     = [f \in Files |-> Unknown]
     /\ gate'        = Waiting
-    /\ UNCHANGED <<wedged, changeSets>>
+    /\ UNCHANGED <<wedged, refetched>>
 
 (***************************************************************************)
 (* The gate's exits, one file at a time. Advertised settles good and         *)
@@ -185,18 +203,18 @@ Settle(f) ==
        \/ /\ StuckPauseFix
           /\ pausedFor[f] >= StuckPauseSweeps
           /\ settled' = [settled EXCEPT ![f] = Failed]
-    /\ UNCHANGED <<state, failures, quarantined, pausedFor, gate, wedged, restarts, changeSets>>
+    /\ UNCHANGED <<state, failures, quarantined, pausedFor, gate, wedged, refetched, restarts>>
 
 Publish ==
     /\ gate = Waiting
     /\ \A f \in Files : settled[f] # Unknown
     /\ gate' = Published
-    /\ UNCHANGED <<state, failures, quarantined, pausedFor, settled, wedged, restarts, changeSets>>
+    /\ UNCHANGED <<state, failures, quarantined, pausedFor, settled, wedged, refetched, restarts>>
 
 Next ==
     \/ \E f \in Files : Download(f)
     \/ \E f \in Files : Dispatch(f)
-    \/ \E f \in Files : ChangeSet(f)
+    \/ \E f \in Files : Refetch(f)
     \/ \E f \in Files : Settle(f)
     \/ Publish
     \/ Restart
@@ -214,6 +232,19 @@ Spec ==
     /\ \A f \in Files : WF_vars(Dispatch(f))
     /\ \A f \in Files : WF_vars(Settle(f))
     /\ WF_vars(Publish)
+
+(***************************************************************************)
+(* Outside a restart, nothing clears a file's failure count without the       *)
+(* file's recorded state changing. This is the structural fact every notify   *)
+(* in the inventory is guarded to produce, and the reason an unexplained      *)
+(* clear is a modelling error rather than a system behaviour.                  *)
+(***************************************************************************)
+ClearAccompaniesAChange ==
+    \A f \in Files :
+        (failures[f] > 0 /\ failures'[f] = 0 /\ restarts' = restarts)
+            => state'[f] # state[f]
+
+ClearIsNeverFree == [][ClearAccompaniesAChange]_vars
 
 (***************************************************************************)
 (* A file the gate called good must actually have been advertised: the gate  *)
