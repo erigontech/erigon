@@ -17,16 +17,24 @@
 package forkchoice
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/common"
 )
 
-func singleIndexAttesterSlashing() *cltypes.AttesterSlashing {
+func newTestAttesterSlashing() *cltypes.AttesterSlashing {
 	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
 	slashing.Attestation_1.AttestingIndices.Append(1)
 	slashing.Attestation_2.AttestingIndices.Append(1)
@@ -45,7 +53,7 @@ func newBlockWithAttesterSlashing(store *ForkChoiceStore, version clparams.State
 	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, version)
 	block.Block.Slot = slot
 	for range slashings {
-		block.Block.Body.AttesterSlashings.Append(singleIndexAttesterSlashing())
+		block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
 	}
 	return block
 }
@@ -103,20 +111,12 @@ func TestBlockAdmissionAttesterSlashings(t *testing.T) {
 			if test.rejected {
 				require.ErrorIs(t, err, ErrBlockInvalid)
 				require.ErrorIs(t, err, ErrAttesterSlashingsDisabled)
+				require.ErrorIs(t, store.OnBlock(t.Context(), block, false, false, false), ErrAttesterSlashingsDisabled)
 				return
 			}
 			require.NoError(t, err)
 		})
 	}
-}
-
-func TestOnBlockRejectsAttesterSlashings(t *testing.T) {
-	store := newAttesterSlashingsDisabledTestStore(t, 0)
-	block := newBlockWithAttesterSlashing(store, clparams.GloasVersion, 12, 1)
-
-	err := store.OnBlock(context.Background(), block, false, false, false)
-
-	require.ErrorIs(t, err, ErrAttesterSlashingsDisabled)
 }
 
 func TestAttesterSlashingsAtFinalizedHorizonIsNoOp(t *testing.T) {
@@ -128,5 +128,71 @@ func TestAttesterSlashingsAtFinalizedHorizonIsNoOp(t *testing.T) {
 	store.mu.RUnlock()
 	require.ErrorIs(t, err, errBlockAtFinalizedHorizon)
 
-	require.NoError(t, store.OnBlock(context.Background(), block, false, false, false))
+	require.NoError(t, store.OnBlock(t.Context(), block, false, false, false))
+}
+
+func TestAttesterSlashingWhenStoreEntersGloas(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fromBlock bool
+		want      error
+	}{
+		{name: "standalone slashing", want: ErrAttesterSlashingsDisabled},
+		{name: "slashing of an imported pre-Gloas block", fromBlock: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			cfg.GloasForkEpoch = 1
+			root := common.Hash{1}
+			anchor := state.New(&cfg)
+			key, err := bls.GenerateKey()
+			require.NoError(t, err)
+			validator := solid.NewValidatorFromParameters([48]byte(bls.CompressPublicKey(key.PublicKey())), common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+			for range 2 {
+				require.NoError(t, anchor.AddValidator(validator, cfg.MaxEffectiveBalance))
+			}
+			graph := &getFinalizedExecutionHashForkGraph{
+				states:          map[common.Hash]*state.CachingBeaconState{root: anchor},
+				getStateStarted: make(chan common.Hash, 1),
+				getStateRelease: make(chan struct{}),
+			}
+			store := &ForkChoiceStore{
+				beaconCfg:         &cfg,
+				forkGraph:         graph,
+				operationsPool:    pool.NewOperationsPool(&cfg),
+				emitters:          beaconevents.NewEventEmitter(),
+				syncedDataManager: synced_data.NewSyncedDataManager(&cfg, true),
+			}
+			store.justifiedCheckpoint.Store(solid.Checkpoint{Root: root})
+			require.False(t, store.RejectsAttesterSlashings(store.Slot()))
+			slashing := newTestAttesterSlashing()
+			slashing.Attestation_1.Data.Slot = 1
+			slashing.Attestation_2.Data.Slot = 2
+			for _, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+				domain, err := anchor.GetDomain(cfg.DomainBeaconAttester, att.Data.Target.Epoch)
+				require.NoError(t, err)
+				signingRoot, err := fork.ComputeSigningRoot(att.Data, domain)
+				require.NoError(t, err)
+				copy(att.Signature[:], key.Sign(signingRoot[:]).Bytes())
+			}
+
+			result := make(chan error, 1)
+			go func() {
+				if tc.fromBlock {
+					result <- store.OnBlockAttesterSlashing(slashing)
+				} else {
+					result <- store.OnAttesterSlashing(slashing, false)
+				}
+			}()
+			require.Equal(t, root, waitForStateLoad(t, graph.getStateStarted))
+			store.timeMs.Store(utils.SecondsToMilliseconds(cfg.GloasForkEpoch * cfg.SlotsPerEpoch * cfg.SecondsPerSlot))
+			require.True(t, store.RejectsAttesterSlashings(store.Slot()))
+			close(graph.getStateRelease)
+			err = <-result
+
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, tc.fromBlock, store.isUnequivocating(1))
+			require.Equal(t, tc.fromBlock, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+		})
+	}
 }

@@ -51,6 +51,15 @@ func HasAttesterSlashings(block *cltypes.BeaconBlock) bool {
 }
 
 func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test bool) error {
+	return f.onAttesterSlashing(attesterSlashing, test, false)
+}
+
+// OnBlockAttesterSlashing processes a slashing of an imported block, whatever the store slot is.
+func (f *ForkChoiceStore) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
+	return f.onAttesterSlashing(attesterSlashing, false, true)
+}
+
+func (f *ForkChoiceStore) onAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test, fromBlock bool) error {
 	if attesterSlashing == nil ||
 		attesterSlashing.Attestation_1 == nil ||
 		attesterSlashing.Attestation_2 == nil ||
@@ -82,15 +91,15 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 		if err != nil {
 			log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
 		}
-		return f.onProcessAttesterSlashing(attesterSlashing, s, test)
+		return f.onProcessAttesterSlashing(attesterSlashing, s, test, fromBlock)
 	}
 
 	return f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
-		return f.onProcessAttesterSlashing(attesterSlashing, s, test)
+		return f.onProcessAttesterSlashing(attesterSlashing, s, test, fromBlock)
 	})
 }
 
-func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, s *state.CachingBeaconState, test bool) error {
+func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, s *state.CachingBeaconState, test, fromBlock bool) error {
 	// Check if this attestation is even slashable.
 	attestation1 := attesterSlashing.Attestation_1
 	attestation2 := attesterSlashing.Attestation_2
@@ -160,6 +169,10 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.At
 		}
 	}
 
+	// The store can enter Gloas after the caller checked its slot.
+	if !fromBlock && f.RejectsAttesterSlashings(f.Slot()) {
+		return ErrAttesterSlashingsDisabled
+	}
 	var anySlashed bool
 	for _, index := range intersection {
 		f.setUnequivocating(index)
