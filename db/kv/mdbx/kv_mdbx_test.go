@@ -877,6 +877,32 @@ func TestCloseWaitsAfterTxBegin(t *testing.T) {
 	})
 }
 
+func TestCloseRacesBeginRo(t *testing.T) {
+	for range 200 {
+		db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).MustOpen()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				<-start
+				for {
+					tx, err := db.BeginRo(context.Background())
+					if err != nil {
+						assert.EqualError(t, err, "db closed")
+						return
+					}
+					_, err = tx.GetOne(kv.Sequence, []byte("k"))
+					assert.NoError(t, err)
+					tx.Rollback()
+				}
+			})
+		}
+		close(start)
+		db.Close()
+		wg.Wait()
+	}
+}
+
 // u64tob converts a uint64 into an 8-byte slice.
 func u64tob(v uint64) []byte {
 	b := make([]byte, 8)

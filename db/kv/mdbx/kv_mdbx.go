@@ -37,6 +37,7 @@ import (
 	stack2 "github.com/go-stack/stack"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
@@ -469,7 +470,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		buckets:      kv.TableCfg{},
 		txSize:       dirtyPagesLimit * opts.pageSize.Bytes(),
 		roTxsLimiter: opts.roTxsLimiter,
-		roTxPool:     newRoTxPool(roTxPoolSize, runtime.GOMAXPROCS(0)),
+		roTxPool:     concurrent.NewNonDroppingPool[*mdbx.Txn](roTxPoolSize),
 
 		txsCountMutex:         txsCountMutex,
 		txsAllDoneOnCloseCond: sync.NewCond(txsCountMutex),
@@ -568,7 +569,7 @@ type MdbxKV struct {
 	buckets      kv.TableCfg
 	roTxsLimiter *semaphore.Weighted // does limit amount of concurrent Ro transactions - in most casess runtime.NumCPU() is good value for this channel capacity - this channel can be shared with other components (like Decompressor)
 	// roTxPool holds reset read txns: Renew reuses their bound reader slot, BeginTxn locks the reader table to bind one.
-	roTxPool roTxPool
+	roTxPool *concurrent.NonDroppingPool[*mdbx.Txn]
 	opts     MdbxOpts
 	txSize   uint64
 	closed   atomic.Bool
@@ -873,7 +874,7 @@ func (db *MdbxKV) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 }
 
 func (db *MdbxKV) beginRoTxn() (*mdbx.Txn, error) {
-	if tx := db.roTxPool.get(); tx != nil {
+	if tx, ok := db.roTxPool.Get(); ok {
 		if err := tx.Renew(); err == nil {
 			return tx, nil
 		}
@@ -883,66 +884,16 @@ func (db *MdbxKV) beginRoTxn() (*mdbx.Txn, error) {
 }
 
 func (db *MdbxKV) drainRoTxPool() {
-	for tx := db.roTxPool.get(); tx != nil; tx = db.roTxPool.get() {
+	for tx, ok := db.roTxPool.Get(); ok; tx, ok = db.roTxPool.Get() {
 		tx.Abort()
 	}
 }
 
 func (db *MdbxKV) releaseRoTxn(tx *mdbx.Txn) {
-	if len(db.roTxPool) > 0 && tx.Reset() == nil && db.roTxPool.put(tx) {
+	if roTxPoolSize > 0 && tx.Reset() == nil && db.roTxPool.Put(tx) {
 		return
 	}
 	tx.Abort()
-}
-
-// roTxPool is sharded by P because one channel serializes every BeginRo and Rollback on its lock.
-// A probe of an empty (get) or full (put) shard takes no lock.
-type roTxPool []chan *mdbx.Txn
-
-//go:linkname procPin runtime.procPin
-func procPin() int
-
-//go:linkname procUnpin runtime.procUnpin
-func procUnpin()
-
-// currentP is the id of the P this goroutine runs on; it may be stale by the time it is used.
-func currentP() int {
-	id := procPin()
-	procUnpin()
-	return id
-}
-
-func newRoTxPool(size, shards int) roTxPool {
-	shards = min(shards, size)
-	p := make(roTxPool, shards)
-	for i := range p {
-		p[i] = make(chan *mdbx.Txn, size/shards)
-	}
-	return p
-}
-
-func (p roTxPool) get() *mdbx.Txn {
-	start := currentP()
-	for i := range p {
-		select {
-		case tx := <-p[(start+i)%len(p)]:
-			return tx
-		default:
-		}
-	}
-	return nil
-}
-
-func (p roTxPool) put(tx *mdbx.Txn) bool {
-	start := currentP()
-	for i := range p {
-		select {
-		case p[(start+i)%len(p)] <- tx:
-			return true
-		default:
-		}
-	}
-	return false
 }
 
 func (db *MdbxKV) BeginRw(ctx context.Context) (kv.RwTx, error) {
