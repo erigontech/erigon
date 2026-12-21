@@ -109,6 +109,52 @@ theorem reaching_a_supplier_that_offers_it_answers_value
     exact Or.inl ho
   simp [acquisition, this]
 
+/-! ### Obtainability is the acquisition's answer, not the resolver's constant
+
+    A resolver satisfying a read asks two questions in order: do I hold this,
+    and may I fetch it. The second is `acquisition`, answered by the catalogue
+    and the reachable offers. A resolver that answers it from anything else - a
+    constant, a retention window, a local policy - has put its own opinion where
+    the only informed answer belongs, and sends a read the network would have
+    served to local production instead.
+-/
+
+/-- A resolver's answer to "may I fetch this coordinate?". -/
+abbrev Obtainable := Boundary → Bool
+
+/-- Read off the reachable offers, which is where the answer lives. -/
+def obtainableFromOffer (ss : Suppliers) : Obtainable :=
+  fun c => holds (offered ss) c
+
+/-- A resolver that never fetches, whatever is offered. -/
+def obtainableNever : Obtainable := fun _ => false
+
+/-- **Obtainability is what the acquisition answers.** Asking whether a fetch
+    would supply a coordinate is asking whether acquisition answers `value`, so
+    a resolver has no second source for it. -/
+theorem obtainability_is_what_acquisition_answers (cat : Catalogue) (ss : Suppliers)
+    (c : Boundary) :
+    obtainableFromOffer ss c = true ↔ acquisition cat ss c = Answer.value := by
+  unfold obtainableFromOffer acquisition
+  cases holds (offered ss) c
+  · cases holds cat c <;> simp
+  · simp
+
+/-- **A constant refusal denies a coordinate the suppliers offer.** The
+    resolver and the offer disagree, and the offer is the one that knows. -/
+theorem a_constant_refusal_denies_an_offered_coordinate :
+    ∃ (ss : Suppliers) (c : Boundary),
+      obtainableFromOffer ss c = true ∧ obtainableNever c = false :=
+  ⟨[[{ start := 0, stop := 1 }]], 0, by decide, by decide⟩
+
+/-- **Only an empty offer makes refusing everything right.** A resolver may
+    answer no to every coordinate exactly when no reachable supplier offers
+    any, which is a measurement and not a default. -/
+theorem refusing_everything_requires_an_empty_offer (ss : Suppliers)
+    (hempty : offered ss = []) (c : Boundary) :
+    obtainableFromOffer ss c = obtainableNever c := by
+  simp [obtainableFromOffer, obtainableNever, holds, hempty]
+
 /-- The nearest level as a descent sees it: the span it answers for, and the
     lowest coordinate it happens to hold a record at. A level written sparsely
     records nothing at the opening of its own span, so the two differ. -/

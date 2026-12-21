@@ -259,7 +259,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 		// of that record belongs to the step below, so no domain records a
 		// change on the floor itself.
 		reportUnwindConditions(ctx)
-		conditions := unwindConditions(tx.Debug(), lastTxNum)
+		conditions := unwindConditions(tx.Debug(), lastTxNum, p)
 		if !conditions.OwnHistory(string(sd)) {
 			p.logger.Warn("mode-B unwind: domain history does not cover target",
 				"domain", sd, "coverageStart", tx.Debug().HistoryCoverageStart(kvDomain), "target", lastTxNum+1)

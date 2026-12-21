@@ -45,7 +45,14 @@ func reportUnwindConditions(ctx context.Context) {
 	span.End()
 }
 
-func unwindConditions(probe historyProbe, lastTxNum uint64) snapshot.Conditions {
+// fetchProbe answers, from the canonical manifest, whether a domain's history
+// at a txNum could be fetched. Nil means no offer has been read, which is a
+// measurement and not a default: see Lookup.refusing_everything_requires_an_empty_offer.
+type fetchProbe interface {
+	OffersHistoryAt(d kv.Domain, txNum uint64) bool
+}
+
+func unwindConditions(probe historyProbe, lastTxNum uint64, fetch fetchProbe) snapshot.Conditions {
 	target := lastTxNum + 1
 	// OwnHistory and the residency check answer one question, so they ask it the
 	// same way: a coverage start below the target says nothing about whether
@@ -67,7 +74,19 @@ func unwindConditions(probe historyProbe, lastTxNum uint64) snapshot.Conditions 
 				return snapshot.NotHeld
 			}
 		},
-		Obtainable: func(snapshot.Read) bool { return false },
+		Obtainable: func(r snapshot.Read) bool {
+			if fetch == nil || r.Namespace != snapshot.NamespaceDomains || !r.History {
+				return false
+			}
+			// A namespace is offered whole, so one type short is not a
+			// narrower answer to the read.
+			for _, d := range state.StateHistoryDomains {
+				if !fetch.OffersHistoryAt(d, target) {
+					return false
+				}
+			}
+			return true
+		},
 		OwnHistory: func(typ string) bool {
 			d, err := kv.String2Domain(typ)
 			return err == nil && covers(d)

@@ -127,6 +127,26 @@ Two consequences for any code that fills a gap from suppliers:
   disagreeing supplier would order a refetch.
 
 
+## Obtainability is the acquisition's answer
+
+A resolver satisfying a read asks two questions, in order: do I hold this, and
+may I fetch it.
+
+The first is local. The second is not. "May I fetch it" is answered by the
+canonical manifest and the reachable offers — `acquisition` — and by nothing
+else. A resolver that answers it from a constant, a retention window or any
+other local policy has put its own opinion where the only informed answer
+belongs. The read does not fail there; it falls through to local production,
+which for a coordinate below what the node holds has no inputs to work from.
+The wrong answer therefore arrives as a value, not as an error.
+
+A resolver may answer no to every coordinate, but only when no reachable
+supplier offers any. That is a measurement. A constant is not.
+
+This is what makes retention safe to narrow. A node holds a recent window and
+fetches what it needs below it; holding is not reading. Take the fetch away and
+the window stops being a retention policy and becomes a bound on correctness.
+
 ## Identity and location
 
 Two different things are called a file's name, and an interface that does not

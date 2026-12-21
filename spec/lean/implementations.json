@@ -1460,6 +1460,20 @@
   },
   {
     "file": "node/components/storage/provider_unwind_conditions.go",
+    "decl": "fetchProbe",
+    "rules": [
+      "Lookup.Obtainable",
+      "Lookup.a_constant_refusal_denies_an_offered_coordinate",
+      "Lookup.obtainability_is_what_acquisition_answers",
+      "Lookup.obtainableFromOffer",
+      "Lookup.obtainableNever",
+      "Lookup.refusing_everything_requires_an_empty_offer"
+    ],
+    "hash": "fb5b5855caf618fe",
+    "evidence": "unmeasured"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_conditions.go",
     "decl": "historyProbe",
     "rules": [
       "Lookup.Near",
@@ -1493,14 +1507,20 @@
     "rules": [
       "Coordinates.presence_does_not_bound_a_range",
       "Lookup.Near",
+      "Lookup.Obtainable",
+      "Lookup.a_constant_refusal_denies_an_offered_coordinate",
       "Lookup.a_record_at_the_start_makes_the_checks_agree",
       "Lookup.descend",
       "Lookup.descending_past_a_covering_level_loses_its_answer",
       "Lookup.nearCovers",
       "Lookup.nearCoversByRecord",
+      "Lookup.obtainability_is_what_acquisition_answers",
+      "Lookup.obtainableFromOffer",
+      "Lookup.obtainableNever",
+      "Lookup.refusing_everything_requires_an_empty_offer",
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
-    "hash": "8402f68100ff6ca8",
+    "hash": "8ec9c64c4b675b45",
     "evidence": "exercised"
   },
   {
@@ -1704,6 +1724,34 @@
     ],
     "hash": "c31e637bf7af11bc",
     "evidence": "unmeasured"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_offer.go",
+    "decl": "Provider.OffersHistoryAt",
+    "rules": [
+      "Lookup.Obtainable",
+      "Lookup.a_constant_refusal_denies_an_offered_coordinate",
+      "Lookup.obtainability_is_what_acquisition_answers",
+      "Lookup.obtainableFromOffer",
+      "Lookup.obtainableNever",
+      "Lookup.refusing_everything_requires_an_empty_offer"
+    ],
+    "hash": "a71cdb20a850eb38",
+    "evidence": "untested"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_offer.go",
+    "decl": "offerCoversHistory",
+    "rules": [
+      "Lookup.Obtainable",
+      "Lookup.a_constant_refusal_denies_an_offered_coordinate",
+      "Lookup.obtainability_is_what_acquisition_answers",
+      "Lookup.obtainableFromOffer",
+      "Lookup.obtainableNever",
+      "Lookup.refusing_everything_requires_an_empty_offer"
+    ],
+    "hash": "e21988e2021820a2",
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_reacquire.go",

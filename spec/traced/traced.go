@@ -2990,6 +2990,33 @@ var LifecycleAdvertise = Translation{
 	},
 }
 
+// StorageFetchProbe is the recorded translation of 6 rules into
+// node/components/storage/provider_unwind_conditions.go, fetchProbe.
+//
+// Rules carried:
+//   - Lookup.Obtainable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_constant_refusal_denies_an_offered_coordinate, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainability_is_what_acquisition_answers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainableFromOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainableNever, in spec/lean/Archival/Lookup.lean
+//   - Lookup.refusing_everything_requires_an_empty_offer, in spec/lean/Archival/Lookup.lean
+//
+// Code hash fb5b5855caf618fe; the profile that produced this record does not describe it.
+var StorageFetchProbe = Translation{
+	File:     "node/components/storage/provider_unwind_conditions.go",
+	Decl:     "fetchProbe",
+	Hash:     "fb5b5855caf618fe",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_Obtainable,
+		Lookup_a_constant_refusal_denies_an_offered_coordinate,
+		Lookup_obtainability_is_what_acquisition_answers,
+		Lookup_obtainableFromOffer,
+		Lookup_obtainableNever,
+		Lookup_refusing_everything_requires_an_empty_offer,
+	},
+}
+
 // StorageHistoryProbe is the recorded translation of 7 rules into
 // node/components/storage/provider_unwind_conditions.go, historyProbe.
 //
@@ -3047,33 +3074,45 @@ var StorageStateHistoryResidency = Translation{
 	},
 }
 
-// StorageUnwindConditions is the recorded translation of 8 rules into
+// StorageUnwindConditions is the recorded translation of 14 rules into
 // node/components/storage/provider_unwind_conditions.go, unwindConditions.
 //
 // Rules carried:
 //   - Coordinates.presence_does_not_bound_a_range, in spec/lean/Storage/Coordinates.lean
 //   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Obtainable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_constant_refusal_denies_an_offered_coordinate, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descend, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainability_is_what_acquisition_answers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainableFromOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainableNever, in spec/lean/Archival/Lookup.lean
+//   - Lookup.refusing_everything_requires_an_empty_offer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 8402f68100ff6ca8; a test runs it.
+// Code hash 8ec9c64c4b675b45; a test runs it.
 var StorageUnwindConditions = Translation{
 	File:     "node/components/storage/provider_unwind_conditions.go",
 	Decl:     "unwindConditions",
-	Hash:     "8402f68100ff6ca8",
+	Hash:     "8ec9c64c4b675b45",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_presence_does_not_bound_a_range,
 		Lookup_Near,
+		Lookup_Obtainable,
+		Lookup_a_constant_refusal_denies_an_offered_coordinate,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
 		Lookup_descend,
 		Lookup_descending_past_a_covering_level_loses_its_answer,
 		Lookup_nearCovers,
 		Lookup_nearCoversByRecord,
+		Lookup_obtainability_is_what_acquisition_answers,
+		Lookup_obtainableFromOffer,
+		Lookup_obtainableNever,
+		Lookup_refusing_everything_requires_an_empty_offer,
 		Lookup_the_first_record_is_not_the_coverage_start,
 	},
 }
@@ -3480,6 +3519,63 @@ var StorageWalkStateDomains = Translation{
 		Lookup_nearCovers,
 		Lookup_nearCoversByRecord,
 		Lookup_the_first_record_is_not_the_coverage_start,
+	},
+}
+
+// StorageProviderOffersHistoryAt is the recorded translation of 6 rules
+// into node/components/storage/provider_unwind_offer.go,
+// Provider.OffersHistoryAt.
+//
+// Rules carried:
+//   - Lookup.Obtainable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_constant_refusal_denies_an_offered_coordinate, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainability_is_what_acquisition_answers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainableFromOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainableNever, in spec/lean/Archival/Lookup.lean
+//   - Lookup.refusing_everything_requires_an_empty_offer, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage.Provider.OffersHistoryAt].
+//
+// Code hash a71cdb20a850eb38; no test runs it.
+var StorageProviderOffersHistoryAt = Translation{
+	File:     "node/components/storage/provider_unwind_offer.go",
+	Decl:     "Provider.OffersHistoryAt",
+	Hash:     "a71cdb20a850eb38",
+	Evidence: "untested",
+	Rules: []Rule{
+		Lookup_Obtainable,
+		Lookup_a_constant_refusal_denies_an_offered_coordinate,
+		Lookup_obtainability_is_what_acquisition_answers,
+		Lookup_obtainableFromOffer,
+		Lookup_obtainableNever,
+		Lookup_refusing_everything_requires_an_empty_offer,
+	},
+}
+
+// StorageOfferCoversHistory is the recorded translation of 6 rules into
+// node/components/storage/provider_unwind_offer.go, offerCoversHistory.
+//
+// Rules carried:
+//   - Lookup.Obtainable, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_constant_refusal_denies_an_offered_coordinate, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainability_is_what_acquisition_answers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainableFromOffer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.obtainableNever, in spec/lean/Archival/Lookup.lean
+//   - Lookup.refusing_everything_requires_an_empty_offer, in spec/lean/Archival/Lookup.lean
+//
+// Code hash e21988e2021820a2; a test runs it.
+var StorageOfferCoversHistory = Translation{
+	File:     "node/components/storage/provider_unwind_offer.go",
+	Decl:     "offerCoversHistory",
+	Hash:     "e21988e2021820a2",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Obtainable,
+		Lookup_a_constant_refusal_denies_an_offered_coordinate,
+		Lookup_obtainability_is_what_acquisition_answers,
+		Lookup_obtainableFromOffer,
+		Lookup_obtainableNever,
+		Lookup_refusing_everything_requires_an_empty_offer,
 	},
 }
 

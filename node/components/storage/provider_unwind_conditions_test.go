@@ -56,7 +56,7 @@ func TestOwnHistoryAsksWhatTheLevelCoversNotItsFirstRecord(t *testing.T) {
 		filesEnd:      target + 1,
 	}
 
-	c := unwindConditions(probe, target-1)
+	c := unwindConditions(probe, target-1, nil)
 	require.True(t, c.OwnHistory(kv.AccountsDomain.String()),
 		"the level covers the target even though its first record is above it")
 }
@@ -77,18 +77,18 @@ func TestTheStateHistoryReadNeedsTheDomainsAReplayReads(t *testing.T) {
 	}
 	stateHistory := snapshot.Read{Namespace: snapshot.NamespaceDomains, History: true}
 
-	c := unwindConditions(covering(state.StateHistoryDomains...), target-1)
+	c := unwindConditions(covering(state.StateHistoryDomains...), target-1, nil)
 	require.True(t, c.Resident(stateHistory) != snapshot.NotHeld)
 	require.True(t, c.Resident(snapshot.Read{Namespace: snapshot.NamespaceBlocks}) != snapshot.NotHeld,
 		"a state unwind does not take the blocks away")
 
 	withoutStorage := covering(kv.AccountsDomain, kv.CodeDomain)
 	withoutStorage.coverageStart[kv.StorageDomain] = target + 1
-	require.False(t, unwindConditions(withoutStorage, target-1).Resident(stateHistory) != snapshot.NotHeld)
+	require.False(t, unwindConditions(withoutStorage, target-1, nil).Resident(stateHistory) != snapshot.NotHeld)
 
 	withoutCommitment := covering(state.StateHistoryDomains...)
 	withoutCommitment.coverageStart[kv.CommitmentDomain] = target + 1
-	require.True(t, unwindConditions(withoutCommitment, target-1).Resident(stateHistory) != snapshot.NotHeld,
+	require.True(t, unwindConditions(withoutCommitment, target-1, nil).Resident(stateHistory) != snapshot.NotHeld,
 		"no replayed transaction reads the commitment")
 }
 
@@ -96,7 +96,7 @@ func TestTheStateHistoryReadNeedsTheDomainsAReplayReads(t *testing.T) {
 // producer that extends its own frontier cannot reach.
 func TestAnUnwindIsNeverAtTheFrontier(t *testing.T) {
 	t.Parallel()
-	c := unwindConditions(stubHistory{}, 1_000)
+	c := unwindConditions(stubHistory{}, 1_000, nil)
 	require.False(t, c.AtFrontier)
 }
 
@@ -116,15 +116,15 @@ func TestHistoryHeldOnlyInTheDatabaseMustShowARecordInTheRange(t *testing.T) {
 	stateHistory := snapshot.Read{Namespace: snapshot.NamespaceDomains, History: true}
 
 	noFilesNoRecord := stubHistory{coverageStart: covered}
-	require.False(t, unwindConditions(noFilesNoRecord, target-1).Resident(stateHistory) != snapshot.NotHeld,
+	require.False(t, unwindConditions(noFilesNoRecord, target-1, nil).Resident(stateHistory) != snapshot.NotHeld,
 		"the range is above where the files end and the database holds no record for it")
 
 	withRecord := stubHistory{coverageStart: covered, recordedInDB: true}
-	require.True(t, unwindConditions(withRecord, target-1).Resident(stateHistory) != snapshot.NotHeld,
+	require.True(t, unwindConditions(withRecord, target-1, nil).Resident(stateHistory) != snapshot.NotHeld,
 		"the local half answers once it holds a record in the range")
 
 	inFiles := stubHistory{coverageStart: covered, filesEnd: target + 1}
-	require.True(t, unwindConditions(inFiles, target-1).Resident(stateHistory) != snapshot.NotHeld,
+	require.True(t, unwindConditions(inFiles, target-1, nil).Resident(stateHistory) != snapshot.NotHeld,
 		"and the files answer without the database being asked")
 }
 
@@ -142,17 +142,50 @@ func TestOwnHistoryNeedsHistoryAtTheTargetNotOnlyBelowIt(t *testing.T) {
 	}
 	stateHistory := snapshot.Read{Namespace: snapshot.NamespaceDomains, History: true}
 
-	noFilesNoRecord := unwindConditions(stubHistory{coverageStart: covered}, target-1)
+	noFilesNoRecord := unwindConditions(stubHistory{coverageStart: covered}, target-1, nil)
 	require.Equal(t, snapshot.NotHeld, noFilesNoRecord.Resident(stateHistory),
 		"the residency check already refuses this shape")
 	require.False(t, noFilesNoRecord.OwnHistory(kv.AccountsDomain.String()),
 		"history starts below the target and nothing holds it at the target")
 
 	withRecord := stubHistory{coverageStart: covered, recordedInDB: true}
-	require.True(t, unwindConditions(withRecord, target-1).OwnHistory(kv.AccountsDomain.String()),
+	require.True(t, unwindConditions(withRecord, target-1, nil).OwnHistory(kv.AccountsDomain.String()),
 		"a record in the range answers it")
 
 	inFiles := stubHistory{coverageStart: covered, filesEnd: target + 1}
-	require.True(t, unwindConditions(inFiles, target-1).OwnHistory(kv.AccountsDomain.String()),
+	require.True(t, unwindConditions(inFiles, target-1, nil).OwnHistory(kv.AccountsDomain.String()),
 		"and so do the files, without the database being asked")
+}
+
+type stubOffer struct{ covers map[kv.Domain]bool }
+
+func (s stubOffer) OffersHistoryAt(d kv.Domain, _ uint64) bool { return s.covers[d] }
+
+// "May I fetch it?" is a question for the canonical manifest, which is the only
+// thing that knows. Answering it with a constant sends a read the network would
+// have served to local production instead.
+// See Lookup.obtainability_is_what_acquisition_answers.
+func TestObtainableReadsTheOfferNotAConstant(t *testing.T) {
+	t.Parallel()
+	const target = 1_000
+	stateHistory := snapshot.Read{Namespace: snapshot.NamespaceDomains, History: true}
+
+	offered := stubOffer{covers: map[kv.Domain]bool{}}
+	for _, d := range state.StateHistoryDomains {
+		offered.covers[d] = true
+	}
+	require.True(t, unwindConditions(stubHistory{}, target-1, offered).Obtainable(stateHistory),
+		"the offer covers the history at the target, so a fetch would supply it")
+
+	// A namespace is offered whole: one type short is not a narrower answer.
+	short := stubOffer{covers: map[kv.Domain]bool{}}
+	for _, d := range state.StateHistoryDomains {
+		short.covers[d] = true
+	}
+	short.covers[kv.StorageDomain] = false
+	require.False(t, unwindConditions(stubHistory{}, target-1, short).Obtainable(stateHistory),
+		"an offer missing one type of the namespace cannot satisfy the read")
+
+	require.False(t, unwindConditions(stubHistory{}, target-1, nil).Obtainable(stateHistory),
+		"no offer read yet is not an offer of nothing")
 }
