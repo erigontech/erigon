@@ -170,7 +170,7 @@ func leaveBALItems(ba *BlockAssembler, items uint64) {
 
 func TestBlockAssemblerBALLimitFromBogota(t *testing.T) {
 	const gasLimit = 1_000_000
-	// The reservation is one address and 600 slots, above gasLimit/BalItemCost.
+	// One address and reservedSlots slots exceed gasLimit/BalItemCost but fit the Bogota allowance.
 	const reservedSlots = gasLimit/types.BalItemCost + 100
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)

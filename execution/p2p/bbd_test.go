@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/testlog"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/p2p/p2pcfg"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
@@ -198,6 +199,42 @@ func TestBackwardBlockDownloader_DiscardsBALWithInvalidBlockAccessIndex(t *testi
 	require.Len(t, batch.Blocks, 1)
 	require.Equal(t, header.Hash(), batch.Blocks[0].Hash())
 	require.Nil(t, batch.Blocks[0].BlockAccessListSidecar())
+}
+
+func TestBackwardBlockDownloader_KeepsBogotaBALAboveTheGasLimitAllowance(t *testing.T) {
+	bal := types.NewBlockAccessListSidecar(types.BlockAccessList{{Address: common.Address{1}}})
+	gasLimit := uint64(types.BalItemCost - 1)
+	balHash, err := bal.Hash()
+	require.NoError(t, err)
+	withdrawalsHash := empty.RootHash
+	header := &types.Header{
+		Number:              *uint256.NewInt(1),
+		Time:                1,
+		GasLimit:            gasLimit,
+		TxHash:              empty.RootHash,
+		UncleHash:           empty.UncleHash,
+		WithdrawalsHash:     &withdrawalsHash,
+		BlockAccessListHash: &balHash,
+	}
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = common.NewUint64(header.Time)
+	logger := testlog.Logger(t, log.LvlCrit)
+	peerTracker := NewPeerTracker(logger, nil)
+	peerTracker.PeerConnected(PeerIdFromUint64(1))
+	balFetcher := balFetcherFunc(func(_ context.Context, reqs []BALRequest) map[common.Hash]*types.BlockAccessListSidecar {
+		require.Len(t, reqs, 1)
+		require.True(t, reqs[0].Bogota)
+		return map[common.Hash]*types.BlockAccessListSidecar{header.Hash(): bal}
+	})
+	bbd := NewBackwardBlockDownloader(logger, &bodyServingBbdFetcher{}, peerTracker, t.TempDir(), WithBALFetcher(balFetcher, cfg))
+	feed := BbdResultFeed{ch: make(chan BlockBatchResult, 1)}
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	require.NoError(t, bbd.downloadBlocksForHeaders(t.Context(), []*types.Header{header}, peersContext{}, applyBbdOptions(p2pcfg.DefaultBlockDownload), ticker, feed))
+	batch, err := feed.Next(t.Context())
+	require.NoError(t, err)
+	require.Len(t, batch.Blocks, 1)
+	require.Same(t, bal, batch.Blocks[0].BlockAccessListSidecar())
 }
 
 // delayedBodyFetcher serves bodies after a per-peer delay and counts the body
@@ -556,7 +593,7 @@ func TestBackwardBlockDownloader_DeliversBlocksDespitePersistentBALDeficit(t *te
 	logger := testlog.Logger(t, log.LvlCrit)
 	peerTracker := NewPeerTracker(logger, nil)
 	peerTracker.PeerConnected(PeerIdFromUint64(1))
-	bbd := NewBackwardBlockDownloader(logger, fetcher, peerTracker, t.TempDir(), WithBALFetcher(balFetcher))
+	bbd := NewBackwardBlockDownloader(logger, fetcher, peerTracker, t.TempDir(), WithBALFetcher(balFetcher, nil))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	feed, err := bbd.DownloadBlocksBackwards(ctx, initial.Hash(), fixedHeaderReader{headers[0]})

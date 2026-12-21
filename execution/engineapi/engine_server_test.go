@@ -148,14 +148,14 @@ func TestForkchoiceUpdatedRejectsIncompleteForkchoiceState(t *testing.T) {
 	}
 }
 
-func newBALPayload(t *testing.T, raw []byte, gasLimit uint64) (payload *engine_types.ExecutionPayload, beaconRoot *common.Hash, parent *types.Header) {
+func newBALPayload(t *testing.T, raw []byte) (payload *engine_types.ExecutionPayload, beaconRoot *common.Hash, parent *types.Header) {
 	t.Helper()
 	parent = makeParentHeader(0)
 	header := makeParentHeader(1)
 	header.ParentHash = parent.Hash()
 	header.UncleHash = empty.UncleHash
 	header.TxHash = empty.RootHash
-	header.GasLimit = gasLimit
+	header.GasLimit = types.BalItemCost
 	withdrawals := types.Withdrawals{}
 	withdrawalsHash := types.DeriveSha(withdrawals)
 	header.WithdrawalsHash = &withdrawalsHash
@@ -184,7 +184,7 @@ func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	}})
 	require.NoError(t, err)
 
-	payload, beaconRoot, _ := newBALPayload(t, raw, types.BalItemCost)
+	payload, beaconRoot, _ := newBALPayload(t, raw)
 	srv := NewEngineServer(log.New(), allForksChainConfig(), &stubExecutionModule{}, nil, false, false, false, true, nil, nil, 0, 0)
 
 	var before, after runtime.MemStats
@@ -202,7 +202,7 @@ func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 func TestNewPayloadV5AppliesTheBogotaBALAllowance(t *testing.T) {
 	raw, err := types.EncodeBlockAccessListBytes(types.BlockAccessList{{Address: common.Address{1}}, {Address: common.Address{2}}})
 	require.NoError(t, err)
-	payload, beaconRoot, parent := newBALPayload(t, raw, types.BalItemCost)
+	payload, beaconRoot, parent := newBALPayload(t, raw)
 
 	for _, bogota := range []bool{false, true} {
 		cfg := allForksChainConfig()

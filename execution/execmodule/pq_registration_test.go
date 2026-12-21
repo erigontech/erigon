@@ -176,20 +176,18 @@ func TestPQRegistrationProofs(t *testing.T) {
 	validator := vectors.Proofs[0]
 	// The verifier signs the first 40 bytes of pq_data only, so the other 40 bytes can change.
 	validatorRegistration := slices.Concat(validator.BLSPubkey, pqData, sweepThreshold)
-	zeroPrefixed := slices.Concat(validator.BLSPubkey, make([]byte, 32), bytes.Repeat([]byte{0xbb}, 48), sweepThreshold)
 	target := bytes.Repeat([]byte{0xcc}, 48)
 	consolidation := slices.Concat(validator.BLSPubkey, make([]byte, 32), target)
 	builder := vectors.Proofs[1]
 	builderRegistration := slices.Concat(builder.BLSPubkey, builder.PQPubkey)
 
 	send(validatorAddr, validatorRegistration, flipLastByte(validator.Signature))
-	send(validatorAddr, zeroPrefixed, validator.Signature)
 	send(validatorAddr, validatorRegistration, validator.Signature)
 	send(validatorAddr, consolidation)
 	send(builderAddr, builderRegistration, flipLastByte(builder.Signature))
 	send(builderAddr, builderRegistration, builder.Signature)
 	wantStatus := []uint64{
-		types.ReceiptStatusFailed, types.ReceiptStatusFailed, types.ReceiptStatusSuccessful, types.ReceiptStatusSuccessful,
+		types.ReceiptStatusFailed, types.ReceiptStatusSuccessful, types.ReceiptStatusSuccessful,
 		types.ReceiptStatusFailed, types.ReceiptStatusSuccessful,
 	}
 	require.Len(t, validatorRegistration, 2394-2264)

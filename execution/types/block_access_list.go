@@ -1183,7 +1183,7 @@ func validateMaxIndex[T indexedChange](changes []T, maxIndex uint64) error {
 	return nil
 }
 
-// ValidateMaxItems checks the EIP-7928 constraint: bal_items <= BalMaxItems(blockGasLimit)
+// ValidateMaxItems checks the EIP-7928 constraint: bal_items <= BalMaxItems(blockGasLimit, bogota)
 // where bal_items = count(addresses) + count(storage keys across all accounts).
 func (bal BlockAccessList) ValidateMaxItems(blockGasLimit uint64, bogota bool) error {
 	maxItems := BalMaxItems(blockGasLimit, bogota)
