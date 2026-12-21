@@ -520,6 +520,12 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					// goes to ForwardSync, which runs as a gap part while a gap is open.
 					published := err == nil && !cfg.safeUpdatePending
 					if published && (next == "" || next == ChainTipSync) && chainTipGapOpen(cfg) {
+						// The head can change after publication. Give it one more pass
+						// per part so continuous changes cannot starve the download.
+						if args.headUnpublished && !cfg.chainTipGap.retriedHead {
+							cfg.chainTipGap.retriedHead = true
+							return ForkChoice
+						}
 						cfg.chainTipGapPartPending = true
 						return ForwardSync
 					}

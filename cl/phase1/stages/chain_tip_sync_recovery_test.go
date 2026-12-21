@@ -1906,16 +1906,21 @@ func (f *ancestorLookupFixture) child(parent *cltypes.SignedBeaconBlock, slot ui
 	return newChildOnEmptyParent(f.t, f.cfg.beaconCfg, parent, slot)
 }
 
-// linearBranch builds one block every step slots in [from, end), each on the previous one, starting from the fixture's
-// parent.
-func (f *ancestorLookupFixture) linearBranch(from, end, step uint64) []*cltypes.SignedBeaconBlock {
+// linearBranch includes the tip even when the last step is shorter.
+func (f *ancestorLookupFixture) linearBranch(first, tip, step uint64) []*cltypes.SignedBeaconBlock {
+	f.t.Helper()
+	require.Greater(f.t, first, f.parent.Block.Slot)
+	require.LessOrEqual(f.t, first, tip)
+	require.Positive(f.t, step)
 	var branch []*cltypes.SignedBeaconBlock
 	parent := f.parent
-	for slot := from; slot < end; slot += step {
+	for slot := first; ; slot = min(slot+step, tip) {
 		parent, _ = f.child(parent, slot)
 		branch = append(branch, parent)
+		if slot == tip {
+			return branch
+		}
 	}
-	return branch
 }
 
 func (f *ancestorLookupFixture) tickTo(slot uint64) {
@@ -2274,7 +2279,7 @@ func TestChainTipAncestorLookupRecoversShortAnswersAfterRequestCap(t *testing.T)
 			slot := start + ancestorLookupWindow
 			f.pinCurrentSlot(&slot)
 			f.tickTo(slot)
-			branch := f.linearBranch(start, slot, 1)
+			branch := f.linearBranch(max(start, f.parent.Block.Slot+1), slot-1, 1)
 			tip, _ := f.child(branch[len(branch)-1], slot)
 			f.sentinel.serve = servingChain(8, branch...)
 
@@ -3130,6 +3135,26 @@ func TestChainTipGapPartRunsAfterForkChoice(t *testing.T) {
 	}
 }
 
+func TestChainTipGapRepublishesChangedHead(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	tip, _ := f.gapBelowTheLookupWindow()
+	f.tickTo(tip.Block.Slot)
+	f.process(tip.Block.Slot, make(map[common.Hash]error), tip)
+	require.NotNil(t, f.cfg.chainTipGap)
+	transition := ConsensusClStages().Stages[ForkChoice].TransitionFunc
+	args := Args{hasDownloaded: true, peers: 1, seenSlot: tip.Block.Slot, targetSlot: tip.Block.Slot, headUnpublished: true}
+	require.Equal(t, ForkChoice, transition(f.cfg, args, nil))
+	require.False(t, f.cfg.chainTipGapPartPending)
+	require.Equal(t, ForwardSync, transition(f.cfg, args, nil), "a moving head cannot starve recovery")
+	require.True(t, f.cfg.chainTipGapPartPending)
+
+	require.NoError(t, forwardSync(t.Context(), log.Root(), f.cfg, args))
+	require.NotNil(t, f.cfg.chainTipGap.fork)
+	require.Equal(t, ForkChoice, transition(f.cfg, args, nil), "the next part gets its own publication retry")
+	args.headUnpublished = false
+	require.Equal(t, ForwardSync, transition(f.cfg, args, nil))
+}
+
 // A node an epoch behind would run an ordinary ForwardSync, which starts maxReorgRange slots below the highest seen
 // slot and cannot reach a deeper fork point, so the run is a gap part, whichever stage goes to ForwardSync.
 func TestChainTipGapPartReplacesAnEpochLagForwardSync(t *testing.T) {
@@ -3192,7 +3217,7 @@ func TestForwardSyncKeepsAGapWhoseSearchFailsAfterProgress(t *testing.T) {
 	slot := uint64(tipSlot)
 	f.pinCurrentSlot(&slot)
 	f.tickTo(tipSlot)
-	branch, _ := f.gapBranch(f.parent.Block.Slot+100, tipSlot-1)
+	branch := f.linearBranch(f.parent.Block.Slot+100, tipSlot-1, f.cfg.beaconCfg.SlotsPerEpoch)
 	tip, _ := f.child(branch[len(branch)-1], tipSlot)
 	recordChainTipGap(f.cfg, ancestorPeer, tip, tipSlot-ancestorLookupWindow)
 	gap := f.cfg.chainTipGap
@@ -3328,23 +3353,6 @@ func (s forwardSyncAncestorSentinel) SetStatus(_ context.Context, status *sentin
 	return &sentinelproto.EmptyMessage{}, nil
 }
 
-// gapBranch builds a branch from the fixture's parent: its first block after a run of skipped slots longer than a range
-// request, then one block per epoch up to tipSlot. It returns the blocks and the slot of each root.
-func (f *ancestorLookupFixture) gapBranch(firstSlot, tipSlot uint64) ([]*cltypes.SignedBeaconBlock, map[common.Hash]uint64) {
-	slots := make(map[common.Hash]uint64)
-	var branch []*cltypes.SignedBeaconBlock
-	parent := f.parent
-	for slot := firstSlot; ; slot = min(slot+f.cfg.beaconCfg.SlotsPerEpoch, tipSlot) {
-		block, root := f.child(parent, slot)
-		slots[root] = slot
-		branch = append(branch, block)
-		parent = block
-		if slot == tipSlot {
-			return branch, slots
-		}
-	}
-}
-
 // writeIndices stores the block indices that ForkChoice reads, for blocks that the test imports without processBlock.
 func (f *ancestorLookupFixture) writeIndices(blocks ...*cltypes.SignedBeaconBlock) {
 	f.t.Helper()
@@ -3378,8 +3386,11 @@ func TestForwardSyncRecoversAChainTipGapBelowTheReorgRange(t *testing.T) {
 	require.NoError(t, f.cfg.forkChoice.OnBlock(t.Context(), own, false, false, false))
 	require.EqualValues(t, tipSlot-1, f.cfg.forkChoice.HighestSeen())
 
-	branch, slots := f.gapBranch(f.parent.Block.Slot+100, tipSlot)
-	slots[ownRoot] = own.Block.Slot
+	branch := f.linearBranch(f.parent.Block.Slot+100, tipSlot, f.cfg.beaconCfg.SlotsPerEpoch)
+	slots := map[common.Hash]uint64{ownRoot: own.Block.Slot}
+	for _, block := range branch {
+		slots[rootOf(t, block)] = block.Block.Slot
+	}
 	fork, tip := branch[0], branch[len(branch)-1]
 	require.Less(t, fork.Block.Slot+maxReorgRange, f.cfg.forkChoice.HighestSeen(), "the fork point is below the reorg range")
 	f.sentinel.serve = servingChain(0, branch...)
@@ -3454,7 +3465,7 @@ func TestForwardSyncContinuesAForkPointSearchThroughSlowPartialAnswers(t *testin
 				slot := uint64(tipSlot)
 				f.pinCurrentSlot(&slot)
 				f.tickTo(tipSlot)
-				branch := f.linearBranch(f.parent.Block.Slot+100, tipSlot+1, 4)
+				branch := f.linearBranch(f.parent.Block.Slot+100, tipSlot-1, 4)
 				tip, _ := f.child(branch[len(branch)-1], tipSlot)
 				recordChainTipGap(f.cfg, ancestorPeer, tip, tipSlot-ancestorLookupWindow)
 				gap := f.cfg.chainTipGap
@@ -3500,7 +3511,7 @@ func TestForwardSyncFindsTheForkPointOfADenseBranchInLinearRequests(t *testing.T
 	slot := uint64(tipSlot)
 	f.pinCurrentSlot(&slot)
 	f.tickTo(tipSlot)
-	branch := f.linearBranch(f.parent.Block.Slot+1, tipSlot, 1)
+	branch := f.linearBranch(f.parent.Block.Slot+1, tipSlot-1, 1)
 	tip, _ := f.child(branch[len(branch)-1], tipSlot)
 	recordChainTipGap(f.cfg, ancestorPeer, tip, tipSlot-ancestorLookupWindow)
 	gap := f.cfg.chainTipGap
@@ -3545,7 +3556,7 @@ func TestForwardSyncFindsTheForkPointThroughPartialRangeAnswers(t *testing.T) {
 	slot := uint64(tipSlot)
 	f.pinCurrentSlot(&slot)
 	f.tickTo(tipSlot)
-	branch, _ := f.gapBranch(f.parent.Block.Slot+100, tipSlot)
+	branch := f.linearBranch(f.parent.Block.Slot+100, tipSlot, f.cfg.beaconCfg.SlotsPerEpoch)
 	f.sentinel.serve = servingChain(0, branch...)
 	f.process(tipSlot, make(map[common.Hash]error), branch[len(branch)-1])
 	gap := f.cfg.chainTipGap
@@ -3661,7 +3672,7 @@ func newGapDownloadPart(t *testing.T) *gapDownloadPart {
 	clock.slot.Store(tipSlot)
 	f.cfg.ethClock = clock
 	f.tickTo(tipSlot)
-	branch, _ := f.gapBranch(f.parent.Block.Slot+100, tipSlot)
+	branch := f.linearBranch(f.parent.Block.Slot+100, tipSlot, f.cfg.beaconCfg.SlotsPerEpoch)
 	f.sentinel.serve = servingChain(0, branch...)
 	f.process(tipSlot, make(map[common.Hash]error), branch[len(branch)-1])
 	gap := f.cfg.chainTipGap

@@ -457,6 +457,7 @@ type chainTipGap struct {
 	page          map[common.Hash]*cltypes.SignedBeaconBlock // the blocks answered so far for the page below low
 	fork          *cltypes.SignedBeaconBlock                 // the lowest unknown block on the branch; nil until it is found
 	next          uint64                                     // the first slot of the next download part
+	retriedHead   bool
 	searchParts   int
 	pendingParts  int
 	flushFails    int // consecutive parts that could not flush their payloads
@@ -618,8 +619,9 @@ func recoverForkParentEnvelope(partCtx, ctx context.Context, cfg *Cfg, fork *clt
 		defer cancel()
 	}
 	root := common.Hash(fork.Block.ParentRoot)
-	if !cfg.forkChoice.HasPendingExecutionPayloadEnvelope(root) {
-		fetchAndApplyEnvelopes(fetchCtx, ctx, cfg, roots)
+	received := cfg.forkChoice.HasPendingExecutionPayloadEnvelope(root)
+	if !received {
+		received = fetchAndApplyEnvelopes(fetchCtx, ctx, cfg, roots)
 	}
 	if !cfg.forkChoice.HasEnvelope(root) && cfg.forkChoice.HasPendingExecutionPayloadEnvelope(root) {
 		if parent, ok := cfg.forkChoice.GetBlock(root); ok && cfg.peerDas != nil {
@@ -632,6 +634,11 @@ func recoverForkParentEnvelope(partCtx, ctx context.Context, cfg *Cfg, fork *clt
 		}
 	}
 	if forkParentEnvelopeMissing(cfg, fork) {
+		// A local import can fail without leaving a queued copy. In particular,
+		// a retry drops envelopes older than the finalized epoch start.
+		if received {
+			return errForkParentEnvelopePending
+		}
 		return errForkParentEnvelopeMissing
 	}
 	if parent, ok := cfg.forkChoice.GetBlock(root); ok && cfg.peerDas != nil {
@@ -949,18 +956,19 @@ func (s *importedSlots) requestCustodyBackfill(cfg *Cfg) {
 	}
 }
 
-// fetchAndApplyEnvelopes fetches missing execution payload envelopes from peers within fetchCtx and applies them.
-func fetchAndApplyEnvelopes(fetchCtx, ctx context.Context, cfg *Cfg, roots [][32]byte) {
+// fetchAndApplyEnvelopes reports whether any requested envelope reached local import.
+func fetchAndApplyEnvelopes(fetchCtx, ctx context.Context, cfg *Cfg, roots [][32]byte) bool {
 	envelopes, err := network.RequestEnvelopesFrantically(fetchCtx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), nil)
 	if err != nil {
 		log.Debug("[chainTipSync] failed to request GLOAS envelopes", "err", err)
-		return
+		return false
 	}
 	for _, env := range envelopes {
 		if err := cfg.forkChoice.OnExecutionPayload(ctx, env, true, canValidateGloasPayloads(cfg)); err != nil {
 			log.Debug("[chainTipSync] failed to apply recovered GLOAS envelope", "beaconBlockRoot", env.Message.BeaconBlockRoot, "err", err)
 		}
 	}
+	return len(envelopes) > 0
 }
 
 // determineParentEnvelopeRoots identifies FULL parent blocks whose envelopes are required.

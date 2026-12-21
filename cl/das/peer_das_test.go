@@ -4364,3 +4364,34 @@ func TestLazyBlobSidecars(t *testing.T) {
 		})
 	}
 }
+
+func TestArchivedAvailabilityReadErrors(t *testing.T) {
+	readErr := errors.New("storage unavailable")
+	for _, tc := range []struct {
+		name               string
+		columnErr, blobErr error
+		immediate          bool
+		recovered          uint32
+	}{
+		{name: "column index", columnErr: readErr},
+		{name: "blob count", blobErr: readErr, immediate: true},
+		{name: "recovered blobs", columnErr: readErr, recovered: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			columns := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
+			blobs := blob_storage_mock_services.NewMockBlobStorage(ctrl)
+			root := common.Hash{1}
+			columns.EXPECT().GetSavedColumnIndex(gomock.Any(), uint64(64), root).Return(nil, tc.columnErr)
+			blobs.EXPECT().KzgCommitmentsCount(gomock.Any(), root).Return(tc.recovered, tc.blobErr)
+			d := &peerdas{columnStorage: columns, blobStorage: blobs, beaconConfig: &clparams.MainnetBeaconConfig, caplinConfig: &clparams.CaplinConfig{ArchiveBlobs: !tc.immediate, ImmediateBlobsBackfilling: tc.immediate}}
+			available, err := d.IsDataAvailable(64, root)
+			require.Equal(t, tc.recovered > 0, available)
+			if available {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, readErr)
+			}
+		})
+	}
+}

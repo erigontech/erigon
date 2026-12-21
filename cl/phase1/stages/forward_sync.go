@@ -230,6 +230,7 @@ func forwardSyncStartSlot(highestSeen, finalizedSlot, anchorSlot uint64, gap *ch
 // fetch leaves the fork point in place for the next part.
 func chainTipGapPart(partCtx, ctx context.Context, logger log.Logger, cfg *Cfg) bool {
 	gap := cfg.chainTipGap
+	gap.retriedHead = false
 	if gap.fork != nil {
 		switch err := recoverForkParentEnvelope(partCtx, ctx, cfg, gap.fork); {
 		case err == nil:

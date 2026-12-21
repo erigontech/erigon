@@ -19,6 +19,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	das_mock_services "github.com/erigontech/erigon/cl/das/mock_services"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -244,8 +245,6 @@ func (s *stalledCheckpoint) RoundTrip(req *http.Request) (*http.Response, error)
 func TestChainTipGapSkipsPreGloasAnchorAfterUpgrade(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg, anchor, bid, env, _ := validAnchorEnvelopeFixture(t, 0)
-		cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
-		cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
 		cfg.GloasForkEpoch = anchor.Slot() / cfg.SlotsPerEpoch
 		cfg.InitializeForkSchedule()
 		// The upgrade copies the last inline payload into a bid even if the fork slot was skipped.
@@ -406,6 +405,79 @@ func TestChainTipGapEndsWithoutPeerBackoffWhenEngineDoesNotAnswer(t *testing.T) 
 	require.Equal(t, 1, f.sentinel.calls)
 }
 
+func TestChainTipGapFinalizedParentTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newEnvelopeGateFixture(t, true)
+		store := f.cfg.forkChoice
+		// The first slot of the finalized epoch was skipped. Its root is the previous block.
+		epochSlots := f.cfg.beaconCfg.SlotsPerEpoch
+		cp := solid.Checkpoint{Epoch: f.parent.Block.Slot/epochSlots + 1, Root: f.parentRoot}
+		f.full.Block.Slot = cp.Epoch*epochSlots + 1
+		f.sign(t, f.full)
+		original := f.graph.parentState
+		post, err := original.Copy()
+		require.NoError(t, err)
+		post.SetFinalizedCheckpoint(cp)
+		post.SetCurrentJustifiedCheckpoint(cp)
+		child := f.empty
+		child.Block.Slot = f.full.Block.Slot + 2*epochSlots
+		require.NoError(t, post.SetSlot(child.Block.Slot))
+		f.graph.parentState = post
+		f.graph.insertOnAdd = true
+		store.OnTick(child.Block.Slot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
+		require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
+		f.graph.parentState = original
+		require.Equal(t, cp, store.FinalizedCheckpoint())
+
+		f.openGap(f.full)
+		engine := f.cfg.executionClient.(*testExecutionEngine)
+		engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, context.DeadlineExceeded)
+		for range chainTipGapPendingParts {
+			require.NotNil(t, f.cfg.chainTipGap)
+			require.False(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
+			require.False(t, store.HasPendingExecutionPayloadEnvelope(f.parentRoot))
+		}
+		require.Positive(t, engine.newPayloadCalls)
+		require.False(t, store.HasEnvelope(f.parentRoot))
+		require.Nil(t, f.cfg.chainTipGap)
+		require.Equal(t, f.full.Block.Slot+f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+		require.NotContains(t, f.cfg.chainTipGapPeerRetrySlot, ancestorPeer)
+	})
+}
+
+func TestChainTipGapColumnReadError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		queued bool
+	}{{"initial import", false}, {"pending limit", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newEnvelopeGateFixtureWithBlob(t, true, true)
+				f.sign(t, f.full)
+				f.openGap(f.full)
+				das := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+				var readErr error
+				das.EXPECT().IsDataAvailable(f.parent.Block.Slot, f.parentRoot).DoAndReturn(func(uint64, common.Hash) (bool, error) { return false, readErr }).AnyTimes()
+				das.EXPECT().SyncColumnDataLater(f.parent).Return(nil).AnyTimes()
+				f.cfg.peerDas = das
+				f.cfg.forkChoice.InitPeerDas(das)
+				for i := range chainTipGapPendingParts {
+					if !tc.queued || i == chainTipGapPendingParts-1 {
+						readErr = context.DeadlineExceeded
+					}
+					require.NotNil(t, f.cfg.chainTipGap)
+					require.False(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
+				}
+				require.Equal(t, tc.queued, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.parentRoot))
+				require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+				require.Nil(t, f.cfg.chainTipGap)
+				require.Equal(t, f.full.Block.Slot+f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+				require.NotContains(t, f.cfg.chainTipGapPeerRetrySlot, ancestorPeer)
+			})
+		})
+	}
+}
+
 func (f *envelopeGateFixture) mockParentColumns(t *testing.T, available *bool) {
 	t.Helper()
 	das := das_mock_services.NewMockPeerDas(gomock.NewController(t))
@@ -452,7 +524,6 @@ func TestChainTipGapQueuedParentWithoutEngineVerdict(t *testing.T) {
 	}
 }
 
-// Another path can store the envelope during the last wait of a part, after the last retry.
 func TestChainTipGapPartSeesAnEnvelopeStoredDuringItsLastWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newEnvelopeGateFixtureWithBlob(t, true, true)
