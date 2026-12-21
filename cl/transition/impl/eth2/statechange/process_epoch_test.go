@@ -110,11 +110,8 @@ var startingSlashingsResetState []byte
 
 func TestProcessRewardsAndPenalties(t *testing.T) {
 	runEpochTransitionConsensusTest(t, startingRewardsPenaltyState, expectedRewardsPenaltyState, func(s abstract.BeaconState) error {
-		var unslashedIndiciesSet [][]bool
-		if s.Version() >= clparams.AltairVersion {
-			unslashedIndiciesSet = GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
-		}
-		return ProcessRewardsAndPenalties(s, state.EligibleValidatorsIndicies(s), unslashedIndiciesSet)
+		eligible, flags := state.EligibleValidatorsAndParticipation(s)
+		return ProcessRewardsAndPenalties(s, eligible, flags)
 	})
 }
 
@@ -128,7 +125,7 @@ func TestEligibleValidatorsAndParticipation(t *testing.T) {
 	}
 	require.Nil(t, state.EligibleValidatorsIndicies(s))
 
-	for _, i := range []int{1, 1024, 2052} {
+	for _, i := range []int{1, 6, 1024, 2052} {
 		require.NoError(t, s.SetExitEpochForValidatorAtIndex(i, previous+1))
 	}
 	for _, i := range []int{2, 3, 1024} {
@@ -137,11 +134,12 @@ func TestEligibleValidatorsAndParticipation(t *testing.T) {
 	}
 	require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(3, previous+1))
 	eligible, flags := state.EligibleValidatorsAndParticipation(s)
-	require.Equal(t, []uint64{1, 2, 1024, 2052}, eligible)
+	require.Equal(t, []uint64{1, 2, 6, 1024, 2052}, eligible)
 	require.Len(t, flags, len(s.BeaconConfig().ParticipationWeights()))
 	for i, row := range flags {
 		want := make([]bool, s.ValidatorLength())
 		want[1] = i == int(s.BeaconConfig().TimelySourceFlagIndex)
+		want[6] = i == int(s.BeaconConfig().TimelyTargetFlagIndex)
 		want[2052] = true
 		require.Equal(t, want, row)
 	}
@@ -219,11 +217,7 @@ var startingInactivityScoresState []byte
 
 func TestInactivityScores(t *testing.T) {
 	runEpochTransitionConsensusTest(t, startingInactivityScoresState, expectedInactivityScoresState, func(s abstract.BeaconState) error {
-		var unslashedIndiciesSet [][]bool
-		if s.Version() >= clparams.AltairVersion {
-			unslashedIndiciesSet = GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
-		}
-
-		return ProcessInactivityScores(s, state.EligibleValidatorsIndicies(s), unslashedIndiciesSet)
+		eligible, flags := state.EligibleValidatorsAndParticipation(s)
+		return ProcessInactivityScores(s, eligible, flags)
 	})
 }
