@@ -1,6 +1,6 @@
 # EEZ metrics
 
-Prometheus metrics of the EEZ roles, served at the node's metrics endpoint (`--metrics`, path `/debug/metrics/prometheus`). A role registers its metrics when it starts: a node exports those of the roles it runs. Counters count since the process started.
+Prometheus metrics of the EEZ roles, served at the node's metrics endpoint (`--metrics`, path `/debug/metrics/prometheus`). A node exports the metrics of the roles it runs. The counters and histograms of the answer latency, the fronts, the composer, the poster and the prover client, and `eez_attester_rejections_total`, appear with their first value: one that has recorded nothing is absent. Counters count since the process started.
 
 ## Follower
 
@@ -61,7 +61,7 @@ Prometheus metrics of the EEZ roles, served at the node's metrics endpoint (`--m
 
 | Name | Type | Labels | Meaning |
 |---|---|---|---|
-| `eez_ingress_held_total` | counter | `direction`: `inbound`, `outbound` | Cross-chain transactions admitted to the held pool |
+| `eez_ingress_held_total` | counter | `direction`: `inbound`, `outbound` | Submissions of cross-chain transactions the held pool took, one it already held counted again |
 | `eez_ingress_refused_total` | counter | `direction`; `reason`, the `reason` of `eez.ingress.refused` | Cross-chain transactions refused |
 
 ## Composer
@@ -70,8 +70,8 @@ Prometheus metrics of the EEZ roles, served at the node's metrics endpoint (`--m
 |---|---|---|---|
 | `eez_held_queued` | gauge | `direction` | Held transactions waiting for a Sync slot |
 | `eez_held_in_flight` | gauge | `direction` | Held transactions built into a block, or past their nonce, held until that is final |
-| `eez_held_exits_total` | counter | `reason`: `refused`, `behind_refused`, `attempts`, `exclusions`, `cannot_compose`, `nonce_spent`, `behind_evicted` | Held transactions that left the pool unsettled: the prover refused their batch for them, or for one ahead of them in their sender's nonce chain; their blocks or bundles failed, or their bundles missed their target, too often; they could not compose; their nonce passed outside the composer's blocks and is final; one ahead of them was evicted |
-| `eez_composer_sync_slots_total` | counter | `outcome`: `built`, `nothing`, `late`, `not_ready`, `failed` | Rich Sync tickets answered, as `eez_composerStatus` names the outcome |
+| `eez_held_exits_total` | counter | `reason`: `refused`, `behind_refused`, `attempts`, `exclusions`, `cannot_compose`, `nonce_spent`, `behind_evicted` | Held transactions that left the pool unsettled: the prover refused their batch for them, or for one ahead of them in their sender's nonce chain; their blocks or bundles failed, or their bundles missed their target, too often; they could not compose; their nonce is final, spent outside this composer's blocks, by another composer's batch included; one ahead of them was evicted. Those a replacement with higher fees took the place of are not counted |
+| `eez_composer_sync_slots_total` | counter | `outcome`: `built`, `nothing`, `late`, `not_ready`, `failed` | Rich Sync tickets, by the outcome `eez_composerStatus` names for the latest |
 
 ## Poster
 
@@ -79,7 +79,7 @@ Prometheus metrics of the EEZ roles, served at the node's metrics endpoint (`--m
 |---|---|---|---|
 | `eez_poster_sent_total` | counter | `kind`: `effects`, `anchor`, `chunk` | Postings handed to L1, those whose send ended without an answer included |
 | `eez_poster_send_failures_total` | counter | | Postings not sent |
-| `eez_poster_verdicts_total` | counter | `verdict`: `settled`, `settled_partially`, `failed`, `dropped` | Verdicts on sent postings, but those on a batch rebuilt or watched anew since: landed for `settled` and `settled_partially`, missed for `failed` and `dropped` |
+| `eez_poster_verdicts_total` | counter | `verdict`: `settled`, `settled_partially`, `failed`, `dropped` | Verdicts on sent postings, but those on a batch rebuilt or watched anew since: `settled` whole; `settled_partially`; `failed`, landed but reverted or settling nothing; `dropped`, not landed and no longer able to |
 
 ## Prover client
 
@@ -98,4 +98,4 @@ Prometheus metrics of the EEZ roles, served at the node's metrics endpoint (`--m
 | `eez_attester_clients_banned_total` | counter | | Clients banned for malformed requests |
 | `eez_attester_rejections_total` | counter | `code`: gRPC status code | Requests rejected, but the refusals of normal operation |
 | `eez_attester_block_seconds` | summary | | Execution of each block |
-| `eez_attester_finalize_seconds` | summary | | A settlement's gates, L1 reads and signature |
+| `eez_attester_finalize_seconds` | summary | | A settlement's gates and L1 reads, up to its signature |

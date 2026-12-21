@@ -1022,7 +1022,7 @@
               "settled_partially",
               "failed"
             ],
-            "description": "pending: sent, no verdict; settled: settled, until L1 finalizes it; settled_partially: L1 kept part of it; failed: did not land, until recovery takes it."
+            "description": "pending: sent, no verdict; settled: settled, until L1 finalizes it; settled_partially: L1 kept part of it; failed: not sent, not landed, reverted or settling nothing, until recovery takes it."
           }
         },
         "required": [
@@ -2799,7 +2799,7 @@
               "catchup",
               "empty"
             ],
-            "description": "steady: on time, its batch targets the L1 block after the anchor; catchup: behind the schedule, no cross-chain content; empty: too late to prove, nothing posted."
+            "description": "steady: on time, its batch targets the L1 block after the anchor; catchup: behind the schedule, no cross-chain content; empty: too late to prove, no batch of its own; a chunk of the backlog may still be posted."
           },
           "target": {
             "allOf": [
