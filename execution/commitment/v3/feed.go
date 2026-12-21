@@ -23,7 +23,10 @@ import (
 	"slices"
 	"strings"
 
+	keccak "github.com/erigontech/fastkeccak"
+
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 )
@@ -42,11 +45,53 @@ func hashFeed(items []feedEntry, workers int) {
 	}
 	chunk := (len(items) + workers - 1) / workers
 	parallelFor(workers, workers, 1, func(w int) {
-		var cache commitment.AddrHashCache
-		for i := w * chunk; i < min((w+1)*chunk, len(items)); i++ {
-			items[i].hashedKey = commitment.KeyToHexNibbleHashCached(common.ToBytesZeroCopy(items[i].plainKey), &cache)
+		for batch := items[w*chunk : min((w+1)*chunk, len(items))]; len(batch) > 0; {
+			n := min(len(batch), hashBatch)
+			hashFeedBatch(batch[:n])
+			batch = batch[n:]
 		}
 	})
+}
+
+const hashBatch = 64
+
+// hashFeedBatch hashes the keys of up to hashBatch items in one keccak.SumMany256 call. A run of keys under one
+// address hashes the address once.
+func hashFeedBatch(items []feedEntry) {
+	var (
+		msgs     [2 * hashBatch][]byte
+		hashes   [2 * hashBatch][32]byte
+		addrAt   [hashBatch]int
+		slotAt   [hashBatch]int
+		n        int
+		prevAddr []byte
+	)
+	for i := range items {
+		key := common.ToBytesZeroCopy(items[i].plainKey)
+		addr := key[:min(len(key), length.Addr)]
+		if i == 0 || !bytes.Equal(addr, prevAddr) {
+			msgs[n], addrAt[i] = addr, n
+			n++
+		} else {
+			addrAt[i] = addrAt[i-1]
+		}
+		prevAddr = addr
+		if len(key) > length.Addr {
+			msgs[n], slotAt[i] = key[length.Addr:], n
+			n++
+		}
+	}
+	keccak.SumMany256(msgs[:n], hashes[:n])
+	for i := range items {
+		if len(items[i].plainKey) <= length.Addr {
+			items[i].hashedKey = make([]byte, 64)
+			nibbles.Expand(hashes[addrAt[i]][:], items[i].hashedKey)
+			continue
+		}
+		items[i].hashedKey = make([]byte, 128)
+		nibbles.Expand(hashes[addrAt[i]][:], items[i].hashedKey)
+		nibbles.Expand(hashes[slotAt[i]][:], items[i].hashedKey[64:])
+	}
 }
 
 func compareFeed(a, b feedEntry) int {

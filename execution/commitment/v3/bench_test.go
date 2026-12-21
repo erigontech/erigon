@@ -347,3 +347,11 @@ func BenchmarkWitness(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkHashFeed(b *testing.B) {
+	items := feedKeys(4096)
+	b.ReportAllocs()
+	for b.Loop() {
+		hashFeed(items, 1)
+	}
+}
