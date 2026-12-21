@@ -25,7 +25,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"slices"
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
@@ -517,15 +516,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter,
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, req)
-	if errors.Is(err, services.ErrIgnore) {
-		pooled := a.operationsPool.ProposerSlashingsPool.Raw()
-		if i := slices.IndexFunc(pooled, func(s *cltypes.ProposerSlashing) bool {
-			return s.Header1.Header.ProposerIndex == req.Header1.Header.ProposerIndex
-		}); i >= 0 {
-			req = pooled[i]
-		}
-	} else if err != nil {
+	// An API submission is validated before it is ignored, so an ignored one is broadcast too.
+	if err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, req); err != nil && !errors.Is(err, services.ErrIgnore) {
 		poolSubmissionError(err).WriteTo(w)
 		return
 	}
