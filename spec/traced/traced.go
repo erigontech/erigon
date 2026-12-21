@@ -5934,11 +5934,11 @@ var NodebuilderBuilderRegistered = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/nodebuilder.New].
 //
-// Code hash f4ad4b9abd8743cb; a test runs it.
+// Code hash 5e4b3cd89083c7bc; a test runs it.
 var NodebuilderNew = Translation{
 	File:     "node/nodebuilder/builder.go",
 	Decl:     "New",
-	Hash:     "f4ad4b9abd8743cb",
+	Hash:     "5e4b3cd89083c7bc",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Faculties_Built,

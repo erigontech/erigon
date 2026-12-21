@@ -78,12 +78,35 @@ func New(ctx context.Context) (*Builder, error) {
 	if err != nil {
 		return nil, fmt.Errorf("storage component: %w", err)
 	}
-	return &Builder{
+	b := &Builder{
 		Downloader: downloader.Provider(),
 		Storage:    storage.Provider(),
 		downloader: downloader,
 		storage:    storage,
-	}, nil
+	}
+	if err := assertDistinctIds(b.Registered()); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// assertDistinctIds refuses a registry whose members cannot be told apart. An
+// id that two members share answers for neither, and the default id is derived
+// from the part of a provider type every member has in common, so a collision
+// is the easy mistake rather than the exotic one.
+func assertDistinctIds(members []Registered) error {
+	holder := make(map[string]string, len(members))
+	for _, m := range members {
+		if m.Id() == nil {
+			return fmt.Errorf("component %s has no id", m.Name())
+		}
+		id := m.Id().String()
+		if other, taken := holder[id]; taken {
+			return fmt.Errorf("component id %q is held by both %s and %s", id, other, m.Name())
+		}
+		holder[id] = m.Name()
+	}
+	return nil
 }
 
 // Registered returns the registry's members in build order.
