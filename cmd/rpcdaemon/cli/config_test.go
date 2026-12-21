@@ -35,9 +35,9 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/freeport"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -70,7 +70,7 @@ func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
 			dirs := datadir.New(t.TempDir())
-			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).RoTxsLimiter(semaphore.NewWeighted(1)).MustOpen()
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
 			t.Cleanup(db.Close)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()

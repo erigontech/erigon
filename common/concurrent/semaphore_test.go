@@ -1,0 +1,101 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package concurrent
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestSemaphoreTryAcquireIsBounded(t *testing.T) {
+	s := NewSemaphore(2)
+	require.True(t, s.TryAcquire())
+	require.True(t, s.TryAcquire())
+	require.False(t, s.TryAcquire())
+	s.Release()
+	require.True(t, s.TryAcquire())
+}
+
+func TestSemaphoreAcquireWaitsForRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSemaphore(1)
+		require.True(t, s.TryAcquire())
+		acquired := make(chan struct{})
+		go func() {
+			require.NoError(t, s.Acquire(context.Background()))
+			close(acquired)
+		}()
+		synctest.Wait()
+		select {
+		case <-acquired:
+			t.Fatal("Acquire returned while no permit was free")
+		default:
+		}
+		s.Release()
+		synctest.Wait()
+		select {
+		case <-acquired:
+		default:
+			t.Fatal("Acquire did not return after Release")
+		}
+	})
+}
+
+func TestSemaphoreAcquireCancelKeepsPermits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSemaphore(1)
+		require.True(t, s.TryAcquire())
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := make(chan error)
+		go func() { errc <- s.Acquire(ctx) }()
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-errc, context.Canceled)
+		s.Release()
+		require.True(t, s.TryAcquire(), "a cancelled Acquire must not take the permit")
+	})
+}
+
+func TestSemaphoreParallelNeverExceedsLimit(t *testing.T) {
+	const limit = 3
+	s := NewSemaphore(limit)
+	var held, maxHeld atomic.Int64
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 5_000 {
+				require.NoError(t, s.Acquire(context.Background()))
+				n := held.Add(1)
+				for m := maxHeld.Load(); n > m && !maxHeld.CompareAndSwap(m, n); m = maxHeld.Load() {
+				}
+				held.Add(-1)
+				s.Release()
+			}
+		})
+	}
+	wg.Wait()
+	require.LessOrEqual(t, maxHeld.Load(), int64(limit))
+	for range limit {
+		require.True(t, s.TryAcquire(), "every permit must come back")
+	}
+	require.False(t, s.TryAcquire())
+}
