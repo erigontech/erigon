@@ -939,8 +939,8 @@ func TestEarliestStoredSlotIgnoresPackedColumnsShadowedByUndecodableLooseFiles(t
 	requireEarliest(t, newBatchHarness(t, mem).storage, 38_000)
 }
 
-func TestEarliestStoredSlotDoesNotReadThePackOfARootWithAReadableLooseColumn(t *testing.T) {
-	failing := &readFailingOnceFs{Fs: afero.NewMemMapFs(), skipReads: 2, match: func(name string) bool { return strings.HasSuffix(name, packSuffix) }}
+func TestEarliestStoredSlotDoesNotOpenThePackOfARootWithAReadableLooseColumn(t *testing.T) {
+	failing := &readFailingOnceFs{Fs: afero.NewMemMapFs(), match: func(name string) bool { return strings.HasSuffix(name, packSuffix) }}
 	fs := newCountingFs(failing)
 	s := newBatchHarness(t, fs).storage
 	root := common.Hash{1}
