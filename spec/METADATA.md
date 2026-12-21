@@ -4,6 +4,11 @@ Storage and execution both need a specification, and neither has one. This is
 the **requirements and informal spec** for them: what each component owns, and
 the invariant it owes.
 
+What the system as a whole must guarantee, as opposed to what each component
+owes, is in [`PROPERTIES.md`](PROPERTIES.md). The two are counterparts: this
+document reasons about one component at a time, and that one states what no
+single component can.
+
 One part of it has since been formalised. The coordinate system — txNum against
 step, and where the writable store hands over to published files — is now
 `spec/lean/Storage/Coordinates.lean`, described in

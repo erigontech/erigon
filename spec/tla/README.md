@@ -6,6 +6,13 @@ reachable and in what order, which is the half Lean cannot express: there is no
 wait with no exit". Crash and restart are ordinary actions here, so the
 interleavings a restart produces are explored rather than soaked for.
 
+## Where a module comes from
+
+[`../PROPERTIES.md`](../PROPERTIES.md) states what the system must guarantee and
+names, per property, the entities a model has to carry to express it. A module
+exists because a property needs it. One with no property behind it has nothing to
+answer and will rot the way an unexercised claim does.
+
 ## Naming
 
 A module is named for the entity whose states it covers and the question it
