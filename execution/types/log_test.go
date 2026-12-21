@@ -90,6 +90,39 @@ func TestLogCopyNormalizesNilTopics(t *testing.T) {
 	}
 }
 
+// A pooled copy built on recycled backing must equal its source, and live copies must not
+// share memory with the source, with each other or between their own logs.
+func TestLogsCopyPooledReusedBackingIsIsolated(t *testing.T) {
+	h := func(b byte) common.Hash { return common.Hash{b} }
+	big := Logs{
+		{Address: common.HexToAddress("0x1"), Topics: []common.Hash{h(1), h(2), h(3)}, Data: bytes.Repeat([]byte{9}, 64)},
+		nil,
+		{Address: common.HexToAddress("0x2"), Topics: []common.Hash{h(4)}, Data: []byte{8}},
+	}
+	small := Logs{
+		{Address: common.HexToAddress("0x3"), Topics: []common.Hash{h(5)}, Data: []byte{1, 2}},
+		{Address: common.HexToAddress("0x4"), Topics: []common.Hash{h(6), h(7)}, Data: []byte{3}},
+	}
+	_, warm := big.CopyPooled()
+	RecycleLogs(warm)
+
+	smallCp, smallBuf := small.CopyPooled()
+	defer RecycleLogs(smallBuf)
+	bigCp, bigBuf := big.CopyPooled()
+	defer RecycleLogs(bigBuf)
+	require.Equal(t, small, smallCp)
+	require.Equal(t, big, bigCp)
+
+	smallCp[0].Topics[0], smallCp[0].Data[0] = h(0xff), 0xff
+	smallCp[0].Topics = append(smallCp[0].Topics, h(0xee))
+	smallCp[0].Data = append(smallCp[0].Data, 0xee)
+	require.Equal(t, h(5), small[0].Topics[0])
+	require.EqualValues(t, []byte{1, 2}, small[0].Data)
+	require.Equal(t, []common.Hash{h(6), h(7)}, smallCp[1].Topics)
+	require.EqualValues(t, []byte{3}, smallCp[1].Data)
+	require.Equal(t, big, bigCp)
+}
+
 var unmarshalLogTests = map[string]struct {
 	input     string
 	want      *Log
