@@ -26,9 +26,9 @@ import (
 )
 
 // n is the byte length of a hash value, a Merkle node and the public seed P.
-const n = 18
+const n = 20
 
-// node is an 18-byte hash value.
+// node is a 20-byte hash value.
 type node = [n]byte
 
 // Address types. All but adrsEncoding are defined by FIPS 205.
@@ -55,7 +55,7 @@ const (
 )
 
 // Reuse the Keccak state and input buffer across all hashes in one verification.
-// The largest input includes all 36 chain ends of a one-time key.
+// The largest input includes all 40 chain ends of a one-time key.
 type hasher struct {
 	kh  keccak.Hasher
 	buf [offMsg + chains*n]byte

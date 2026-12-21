@@ -182,7 +182,7 @@ func TestFrameTransactionEncodingSizeBoundaries(t *testing.T) {
 func TestFrameTransactionProofGas(t *testing.T) {
 	claim := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
 	// Each witness byte costs 16 gas even when zero.
-	const wantIntrinsic = 12_000 + 475 + (62*4 + 2*16) + 2*16
+	const wantIntrinsic = 9_000 + 475 + (62*4 + 2*16) + 2*16
 	for _, witness := range [][]byte{{0, 0}, {0xff, 0xff}} {
 		tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(witness, 0)}}
 		require.NoError(t, tx.Validate())
@@ -191,7 +191,25 @@ func TestFrameTransactionProofGas(t *testing.T) {
 		require.EqualValuesf(t, wantIntrinsic, intrinsic, "witness=%x", witness)
 		encoded, err := rlp.EncodeToBytes(&tx.Frames[0])
 		require.NoError(t, err)
-		require.EqualValues(t, 12_000+64*len(encoded), floor)
+		require.EqualValues(t, 9_000+64*len(encoded), floor)
+	}
+}
+
+// EIP-8141 signature floor: the proof of a proof frame targeting a protocol
+// verifier is priced at 48 gas/byte, the rest of the encoded frame at 64.
+func TestFrameSignatureFloor(t *testing.T) {
+	t.Parallel()
+	for _, verifier := range []common.Address{FrameSecp256k1Verifier, FrameLeanSphincsVerifier} {
+		t.Run(verifier.Hex(), func(t *testing.T) {
+			claim := FrameClaim{Verifier: verifier, Key: common.Hash{1}, Message: common.Hash{2}}
+			witness := make([]byte, 100)
+			tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(witness, 23_600)}}
+			encoded, err := rlp.EncodeToBytes(&tx.Frames[0])
+			require.NoError(t, err)
+			_, floor, _, err := tx.GasLimits()
+			require.NoError(t, err)
+			require.EqualValues(t, 9_000+64*(len(encoded)-len(witness))+48*len(witness), floor)
+		})
 	}
 }
 
@@ -394,7 +412,7 @@ func TestMalformedProofFrames(t *testing.T) {
 	for _, verifier := range []common.Address{FrameSecp256k1Verifier, FrameLeanSphincsVerifier} {
 		t.Run(verifier.Hex(), func(t *testing.T) {
 			claim := FrameClaim{Verifier: verifier, Key: common.Hash{1}}
-			tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(nil, 21_300)}}
+			tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(nil, 23_600)}}
 			require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
 		})
 	}
@@ -431,7 +449,7 @@ func TestFrameTransactionGasLimit(t *testing.T) {
 		tx := FrameTransaction{
 			Frames: []Frame{{Limits: mdgas.MdGas{Execution: 10_000, State: 1_000}, Data: []byte{0, 1}}},
 		}
-		require.Equal(t, uint64(12_000+475+20+10_000+1_000), tx.GetGasLimit())
+		require.Equal(t, uint64(9_000+475+20+10_000+1_000), tx.GetGasLimit())
 	})
 	t.Run("encoded frame floor", func(t *testing.T) {
 		target := common.HexToAddress("0x1234")
@@ -451,10 +469,10 @@ func TestFrameTransactionGasLimit(t *testing.T) {
 			require.NoError(t, err)
 			frameBytes += len(encoded)
 		}
-		wantFloor := uint64(12_000 + 64*frameBytes)
+		wantFloor := uint64(9_000 + 64*frameBytes)
 		intrinsic, floor, limits, err := tx.GasLimits()
 		require.NoError(t, err)
-		require.EqualValues(t, 12_000+2*475+6_000+100*4, intrinsic)
+		require.EqualValues(t, 9_000+2*475+6_000+100*4, intrinsic)
 		require.Equal(t, wantFloor, floor)
 		require.Equal(t, mdgas.MdGas{Execution: wantFloor, State: 1_000}, limits)
 		require.Equal(t, wantFloor+1_000, tx.GetGasLimit())
@@ -464,9 +482,9 @@ func TestFrameTransactionGasLimit(t *testing.T) {
 		tx := FrameTransaction{
 			Frames: []Frame{{Mode: 2, Target: &target, Value: *uint256.NewInt(1)}},
 		}
-		require.Equal(t, uint64(12_000+475+6_000), tx.GetGasLimit())
+		require.Equal(t, uint64(9_000+475+6_000), tx.GetGasLimit())
 		tx.Frames[0].Target = nil
-		require.Equal(t, uint64(12_000+9*64), tx.GetGasLimit()) // The nine-byte frame is floor-bound.
+		require.Equal(t, uint64(9_000+9*64), tx.GetGasLimit()) // The nine-byte frame is floor-bound.
 	})
 }
 

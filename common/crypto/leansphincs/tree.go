@@ -22,7 +22,7 @@ package leansphincs
 // FORS parameters: forsTrees trees of height forsHeight under each leaf of
 // the bottom layer.
 const (
-	forsTrees  = 16
+	forsTrees  = 17
 	forsHeight = 10
 
 	forsOpeningSize = (forsHeight + 1) * n // the secret and path of one tree

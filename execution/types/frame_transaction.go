@@ -380,6 +380,9 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 			// Only the header gets the zero-byte discount.
 			data = header
 			args.DataNonZeroLen += uint64(len(witness))
+			if IsProtocolVerifier(accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress))) {
+				args.SignatureBytes += uint64(len(witness))
+			}
 		}
 		args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(data))
 	}

@@ -170,7 +170,7 @@ func (claim FrameClaim) verifyLeanSphincs(proof []byte) bool {
 	if crypto.Keccak256Hash(pub) != claim.Key {
 		return false
 	}
-	// EIP-8141 right-pads the 32-byte claim message with four zero bytes.
+	// EIP-8141 right-pads the 32-byte claim message with eight zero bytes.
 	var message [leansphincs.MessageSize]byte
 	copy(message[:], claim.Message[:])
 	return leansphincs.Verify(pub, message[:], proof[leansphincs.PublicKeySize:])
