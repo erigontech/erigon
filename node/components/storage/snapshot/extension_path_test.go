@@ -241,8 +241,8 @@ func TestAProducerWorkingInsideOneSetReadsNothingExternal(t *testing.T) {
 	}
 	require.Empty(t, byName("history-asof").Reads,
 		"regenerating from the set's own history reads no other namespace")
-	require.Equal(t, OwnHistory, byName("history-asof").Own,
-		"it does need its own history to cover the range")
+	require.True(t, byName("history-asof").ReadsOwnHistory,
+		"the history it rebuilds from is a read, so an offer can answer it")
 	require.Equal(t, OwnNothing, byName("custom-trace").Own,
 		"the backfill producer takes every input from elsewhere")
 }

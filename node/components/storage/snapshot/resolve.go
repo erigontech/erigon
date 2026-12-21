@@ -83,9 +83,6 @@ type Conditions struct {
 	Resident func(r Read) StorageHalf
 	// Obtainable reports whether a source can be fetched in that form.
 	Obtainable func(r Read) bool
-	// OwnHistory reports whether a type's own history covers what is wanted,
-	// which is a precondition of the producers that work inside one set.
-	OwnHistory func(typ string) bool
 	// AtFrontier says the range sits at the tip of what the node already holds,
 	// which is the only place a producer that extends its own frontier can
 	// reach.
@@ -164,37 +161,72 @@ func resolveType(typ string, c Conditions, onPath map[string]bool) ([]Step, bool
 	return produceVia(ProducersOf(typ), typ, c, onPath)
 }
 
-// produceVia takes the first producer that can run, which is the disjunction
-// over a type's producers.
+// produceVia takes the cheapest producer that can run, which is the disjunction
+// over a type's producers. Cheapest and not first: a producer whose reads are
+// already held asks for nothing, and that is the whole of what holding buys, so
+// ranking by what has to be brought about is what keeps a local answer
+// preferred without making locality a condition of running at all.
 func produceVia(ps []Producer, typ string, c Conditions, onPath map[string]bool) ([]Step, bool) {
+	var best []Step
+	var bestCost acquisitionCost
 	for _, p := range ps {
-		if !ownRequirementMet(p, typ, c) {
+		if !canBeAimedAtTheRange(p, c) {
 			continue
 		}
 		if c.Offered && !p.Whole {
 			continue
 		}
-		steps, ok := resolveReads(p, c, onPath)
+		steps, ok := resolveReads(p, typ, c, onPath)
 		if !ok {
 			continue
 		}
-		return append(steps, Step{Verb: VerbProduce, Types: []string{typ}, Producer: p.Name}), true
+		cost := costOf(steps)
+		if best != nil && !cost.cheaperThan(bestCost) {
+			continue
+		}
+		plan := make([]Step, 0, len(steps)+1)
+		plan = append(plan, steps...)
+		plan = append(plan, Step{Verb: VerbProduce, Types: []string{typ}, Producer: p.Name})
+		best, bestCost = plan, cost
+		if cost == (acquisitionCost{}) {
+			break
+		}
 	}
-	return nil, false
+	return best, best != nil
 }
 
-// ownRequirementMet answers whether a producer can be aimed at the range at all,
-// which its own-set requirement decides: one that extends its frontier reaches
-// only the range above where it stands.
-func ownRequirementMet(p Producer, typ string, c Conditions) bool {
-	switch p.Own {
-	case OwnHistory:
-		return c.OwnHistory(typ)
-	case OwnFrontier:
-		return c.AtFrontier
-	default:
-		return true
+// acquisitionCost is what a producer's reads take to bring about, counted by
+// kind rather than summed: running a map over a range costs more than obtaining
+// what it would have emitted, so no number of fetches outweighs one production.
+type acquisitionCost struct {
+	produces int
+	fetches  int
+}
+
+func costOf(steps []Step) acquisitionCost {
+	var cost acquisitionCost
+	for _, s := range steps {
+		if s.Verb == VerbProduce {
+			cost.produces++
+			continue
+		}
+		cost.fetches++
 	}
+	return cost
+}
+
+func (a acquisitionCost) cheaperThan(b acquisitionCost) bool {
+	if a.produces != b.produces {
+		return a.produces < b.produces
+	}
+	return a.fetches < b.fetches
+}
+
+// canBeAimedAtTheRange answers whether a producer can be pointed at the range at
+// all. Only its own position decides that: everything a producer needs from
+// elsewhere is a read, and a read is answered by acquiring it.
+func canBeAimedAtTheRange(p Producer, c Conditions) bool {
+	return p.Own != OwnFrontier || c.AtFrontier
 }
 
 // resolveReads brings about everything a producer reads, before it runs. Every
@@ -202,9 +234,9 @@ func ownRequirementMet(p Producer, typ string, c Conditions) bool {
 // coordinate is not a parameter: a Conditions value is the conditions at one
 // range, so asking whether a read is met is asking whether its source covers
 // that range.
-func resolveReads(p Producer, c Conditions, onPath map[string]bool) ([]Step, bool) {
+func resolveReads(p Producer, typ string, c Conditions, onPath map[string]bool) ([]Step, bool) {
 	var steps []Step
-	for _, read := range p.Reads {
+	for _, read := range readsOf(p, typ) {
 		got, ok := resolveRead(read, c, onPath)
 		if !ok {
 			return nil, false
@@ -212,6 +244,17 @@ func resolveReads(p Producer, c Conditions, onPath map[string]bool) ([]Step, boo
 		steps = append(steps, got...)
 	}
 	return steps, true
+}
+
+// readsOf is every source a producer needs when run for one type, which is its
+// declared reads plus - where it rebuilds from its own history - that type's
+// history.
+func readsOf(p Producer, typ string) []Read {
+	if !p.ReadsOwnHistory {
+		return p.Reads
+	}
+	own := Read{Namespace: QualifyType(typ).Namespace, History: true, Type: typ}
+	return append(append(make([]Read, 0, len(p.Reads)+1), own), p.Reads...)
 }
 
 func resolveRead(r Read, c Conditions, onPath map[string]bool) ([]Step, bool) {
@@ -251,6 +294,8 @@ func InPlace(plan []Step) bool {
 	}
 	for _, p := range producers {
 		if p.Name == plan[0].Producer {
+			// Its own history is not elsewhere: a map reading it runs against
+			// what the node already has open, which is what in place means.
 			return len(p.Reads) == 0
 		}
 	}

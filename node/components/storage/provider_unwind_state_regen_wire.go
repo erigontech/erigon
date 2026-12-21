@@ -260,10 +260,6 @@ func (p *Provider) regenerateBoundaryStepFiles(
 		// change on the floor itself.
 		reportUnwindConditions(ctx)
 		conditions := unwindConditions(tx.Debug(), lastTxNum, p)
-		if !conditions.OwnHistory(string(sd)) {
-			p.logger.Warn("mode-B unwind: domain history does not cover target",
-				"domain", sd, "coverageStart", tx.Debug().HistoryCoverageStart(kvDomain), "target", lastTxNum+1)
-		}
 
 		// Walk every file; map each to an action via classifyStateFileForUnwind.
 		for _, fileEntry := range domainFiles {

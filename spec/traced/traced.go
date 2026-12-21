@@ -3046,6 +3046,58 @@ var StorageHistoryProbe = Translation{
 	},
 }
 
+// StorageOwnHistoryResidency is the recorded translation of 18 rules into
+// node/components/storage/provider_unwind_conditions.go,
+// ownHistoryResidency.
+//
+// Rules carried:
+//   - Lookup.Acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Cost, in spec/lean/Archival/Lookup.lean
+//   - Lookup.HoldsTyped, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_holding_requirement_refuses_what_an_offer_answers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_answer_can_overstate_a_type, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_production_outweighs_any_number_of_fetches, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquired, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unheld_dependency_is_met_by_an_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.cheaper, in spec/lean/Archival/Lookup.lean
+//   - Lookup.heldGate, in spec/lean/Archival/Lookup.lean
+//   - Lookup.holding_is_the_no_op_case, in spec/lean/Archival/Lookup.lean
+//   - Lookup.namespaceAnswer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_brings_about_what_has_no_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_to_bring_about_is_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.producing_is_the_last_resort, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_that_can_run_need_not_be_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_gate_matches_acquisition_only_without_recourse, in spec/lean/Archival/Lookup.lean
+//
+// Code hash 6cecfcfbd6bdf101; no test runs it.
+var StorageOwnHistoryResidency = Translation{
+	File:     "node/components/storage/provider_unwind_conditions.go",
+	Decl:     "ownHistoryResidency",
+	Hash:     "6cecfcfbd6bdf101",
+	Evidence: "untested",
+	Rules: []Rule{
+		Lookup_Acquire,
+		Lookup_Cost,
+		Lookup_HoldsTyped,
+		Lookup_a_holding_requirement_refuses_what_an_offer_answers,
+		Lookup_a_namespace_answer_can_overstate_a_type,
+		Lookup_a_production_outweighs_any_number_of_fetches,
+		Lookup_acquire,
+		Lookup_acquired,
+		Lookup_an_unheld_dependency_is_met_by_an_offer,
+		Lookup_cheaper,
+		Lookup_heldGate,
+		Lookup_holding_is_the_no_op_case,
+		Lookup_namespaceAnswer,
+		Lookup_nothing_brings_about_what_has_no_source,
+		Lookup_nothing_to_bring_about_is_the_cheapest,
+		Lookup_producing_is_the_last_resort,
+		Lookup_the_first_that_can_run_need_not_be_the_cheapest,
+		Lookup_the_gate_matches_acquisition_only_without_recourse,
+	},
+}
+
 // StorageStateHistoryResidency is the recorded translation of 6 rules into
 // node/components/storage/provider_unwind_conditions.go,
 // stateHistoryResidency.
@@ -3093,11 +3145,11 @@ var StorageStateHistoryResidency = Translation{
 //   - Lookup.refusing_everything_requires_an_empty_offer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 8ec9c64c4b675b45; a test runs it.
+// Code hash 4775ad125470dc8a; a test runs it.
 var StorageUnwindConditions = Translation{
 	File:     "node/components/storage/provider_unwind_conditions.go",
 	Decl:     "unwindConditions",
-	Hash:     "8ec9c64c4b675b45",
+	Hash:     "4775ad125470dc8a",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_presence_does_not_bound_a_range,
@@ -5459,7 +5511,7 @@ var SnapshotIsStateTreeName = Translation{
 	},
 }
 
-// SnapshotOwnRead is the recorded translation of 10 rules into
+// SnapshotOwnRead is the recorded translation of 11 rules into
 // node/components/storage/snapshot/producer.go, OwnRead.
 //
 // Rules carried:
@@ -5472,6 +5524,7 @@ var SnapshotIsStateTreeName = Translation{
 //   - Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, in spec/lean/Archival/Lookup.lean
 //   - Lookup.canReach, in spec/lean/Archival/Lookup.lean
 //   - Lookup.holding_the_values_is_not_holding_the_history, in spec/lean/Archival/Lookup.lean
+//   - Lookup.only_a_position_requirement_is_a_precondition, in spec/lean/Archival/Lookup.lean
 //   - Lookup.readsHeld, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.OwnRead].
@@ -5492,38 +5545,75 @@ var SnapshotOwnRead = Translation{
 		Lookup_a_producer_without_a_frontier_requirement_reaches_any_range,
 		Lookup_canReach,
 		Lookup_holding_the_values_is_not_holding_the_history,
+		Lookup_only_a_position_requirement_is_a_precondition,
 		Lookup_readsHeld,
 	},
 }
 
-// SnapshotProducer is the recorded translation of 5 rules into
+// SnapshotProducer is the recorded translation of 23 rules into
 // node/components/storage/snapshot/producer.go, Producer.
 //
 // Rules carried:
+//   - Lookup.Acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Cost, in spec/lean/Archival/Lookup.lean
+//   - Lookup.HoldsTyped, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Producer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_holding_requirement_refuses_what_an_offer_answers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_answer_can_overstate_a_type, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_partial_producer_is_refused_for_an_offered_range, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_partial_producer_may_fill_what_is_only_read, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_production_outweighs_any_number_of_fetches, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquired, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_offered_range_needs_some_whole_producer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unheld_dependency_is_met_by_an_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.cheaper, in spec/lean/Archival/Lookup.lean
 //   - Lookup.coverageAdmits, in spec/lean/Archival/Lookup.lean
+//   - Lookup.heldGate, in spec/lean/Archival/Lookup.lean
+//   - Lookup.holding_is_the_no_op_case, in spec/lean/Archival/Lookup.lean
+//   - Lookup.namespaceAnswer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_brings_about_what_has_no_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_to_bring_about_is_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.producing_is_the_last_resort, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_that_can_run_need_not_be_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_gate_matches_acquisition_only_without_recourse, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Producer].
 //
-// Code hash c34be5af33654693; the profile that produced this record does not describe it.
+// Code hash 1c5b827458aedaf8; the profile that produced this record does not describe it.
 var SnapshotProducer = Translation{
 	File:     "node/components/storage/snapshot/producer.go",
 	Decl:     "Producer",
-	Hash:     "c34be5af33654693",
+	Hash:     "1c5b827458aedaf8",
 	Evidence: "unmeasured",
 	Rules: []Rule{
+		Lookup_Acquire,
+		Lookup_Cost,
+		Lookup_HoldsTyped,
 		Lookup_Producer,
+		Lookup_a_holding_requirement_refuses_what_an_offer_answers,
+		Lookup_a_namespace_answer_can_overstate_a_type,
 		Lookup_a_partial_producer_is_refused_for_an_offered_range,
 		Lookup_a_partial_producer_may_fill_what_is_only_read,
+		Lookup_a_production_outweighs_any_number_of_fetches,
+		Lookup_acquire,
+		Lookup_acquired,
 		Lookup_an_offered_range_needs_some_whole_producer,
+		Lookup_an_unheld_dependency_is_met_by_an_offer,
+		Lookup_cheaper,
 		Lookup_coverageAdmits,
+		Lookup_heldGate,
+		Lookup_holding_is_the_no_op_case,
+		Lookup_namespaceAnswer,
+		Lookup_nothing_brings_about_what_has_no_source,
+		Lookup_nothing_to_bring_about_is_the_cheapest,
+		Lookup_producing_is_the_last_resort,
+		Lookup_the_first_that_can_run_need_not_be_the_cheapest,
+		Lookup_the_gate_matches_acquisition_only_without_recourse,
 	},
 }
 
-// SnapshotRead is the recorded translation of 10 rules into
+// SnapshotRead is the recorded translation of 11 rules into
 // node/components/storage/snapshot/producer.go, Read.
 //
 // Rules carried:
@@ -5536,15 +5626,16 @@ var SnapshotProducer = Translation{
 //   - Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, in spec/lean/Archival/Lookup.lean
 //   - Lookup.canReach, in spec/lean/Archival/Lookup.lean
 //   - Lookup.holding_the_values_is_not_holding_the_history, in spec/lean/Archival/Lookup.lean
+//   - Lookup.only_a_position_requirement_is_a_precondition, in spec/lean/Archival/Lookup.lean
 //   - Lookup.readsHeld, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.Read].
 //
-// Code hash db4be9fa243f4175; the profile that produced this record does not describe it.
+// Code hash ddb296d49b5ee0d8; the profile that produced this record does not describe it.
 var SnapshotRead = Translation{
 	File:     "node/components/storage/snapshot/producer.go",
 	Decl:     "Read",
-	Hash:     "db4be9fa243f4175",
+	Hash:     "ddb296d49b5ee0d8",
 	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_Form,
@@ -5556,6 +5647,7 @@ var SnapshotRead = Translation{
 		Lookup_a_producer_without_a_frontier_requirement_reaches_any_range,
 		Lookup_canReach,
 		Lookup_holding_the_values_is_not_holding_the_history,
+		Lookup_only_a_position_requirement_is_a_precondition,
 		Lookup_readsHeld,
 	},
 }
@@ -5584,6 +5676,59 @@ var SnapshotConditionsSatisfies = Translation{
 		Lookup_nothing_satisfies_a_read_neither_half_holds,
 		Lookup_satisfies,
 		Lookup_the_archive_half_answers_whether_offered_or_not,
+	},
+}
+
+// SnapshotInPlace is the recorded translation of 18 rules into
+// node/components/storage/snapshot/resolve.go, InPlace.
+//
+// Rules carried:
+//   - Lookup.Acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Cost, in spec/lean/Archival/Lookup.lean
+//   - Lookup.HoldsTyped, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_holding_requirement_refuses_what_an_offer_answers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_answer_can_overstate_a_type, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_production_outweighs_any_number_of_fetches, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquired, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unheld_dependency_is_met_by_an_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.cheaper, in spec/lean/Archival/Lookup.lean
+//   - Lookup.heldGate, in spec/lean/Archival/Lookup.lean
+//   - Lookup.holding_is_the_no_op_case, in spec/lean/Archival/Lookup.lean
+//   - Lookup.namespaceAnswer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_brings_about_what_has_no_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_to_bring_about_is_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.producing_is_the_last_resort, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_that_can_run_need_not_be_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_gate_matches_acquisition_only_without_recourse, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage/snapshot.InPlace].
+//
+// Code hash 291ffd3518a98177; no test runs it.
+var SnapshotInPlace = Translation{
+	File:     "node/components/storage/snapshot/resolve.go",
+	Decl:     "InPlace",
+	Hash:     "291ffd3518a98177",
+	Evidence: "untested",
+	Rules: []Rule{
+		Lookup_Acquire,
+		Lookup_Cost,
+		Lookup_HoldsTyped,
+		Lookup_a_holding_requirement_refuses_what_an_offer_answers,
+		Lookup_a_namespace_answer_can_overstate_a_type,
+		Lookup_a_production_outweighs_any_number_of_fetches,
+		Lookup_acquire,
+		Lookup_acquired,
+		Lookup_an_unheld_dependency_is_met_by_an_offer,
+		Lookup_cheaper,
+		Lookup_heldGate,
+		Lookup_holding_is_the_no_op_case,
+		Lookup_namespaceAnswer,
+		Lookup_nothing_brings_about_what_has_no_source,
+		Lookup_nothing_to_bring_about_is_the_cheapest,
+		Lookup_producing_is_the_last_resort,
+		Lookup_the_first_that_can_run_need_not_be_the_cheapest,
+		Lookup_the_gate_matches_acquisition_only_without_recourse,
 	},
 }
 
@@ -5651,8 +5796,59 @@ var SnapshotStorageHalf = Translation{
 	},
 }
 
-// SnapshotOwnRequirementMet is the recorded translation of 10 rules into
-// node/components/storage/snapshot/resolve.go, ownRequirementMet.
+// SnapshotAcquisitionCost is the recorded translation of 18 rules into
+// node/components/storage/snapshot/resolve.go, acquisitionCost.
+//
+// Rules carried:
+//   - Lookup.Acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Cost, in spec/lean/Archival/Lookup.lean
+//   - Lookup.HoldsTyped, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_holding_requirement_refuses_what_an_offer_answers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_answer_can_overstate_a_type, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_production_outweighs_any_number_of_fetches, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquired, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unheld_dependency_is_met_by_an_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.cheaper, in spec/lean/Archival/Lookup.lean
+//   - Lookup.heldGate, in spec/lean/Archival/Lookup.lean
+//   - Lookup.holding_is_the_no_op_case, in spec/lean/Archival/Lookup.lean
+//   - Lookup.namespaceAnswer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_brings_about_what_has_no_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_to_bring_about_is_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.producing_is_the_last_resort, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_that_can_run_need_not_be_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_gate_matches_acquisition_only_without_recourse, in spec/lean/Archival/Lookup.lean
+//
+// Code hash bf09019290b9fcb6; the profile that produced this record does not describe it.
+var SnapshotAcquisitionCost = Translation{
+	File:     "node/components/storage/snapshot/resolve.go",
+	Decl:     "acquisitionCost",
+	Hash:     "bf09019290b9fcb6",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_Acquire,
+		Lookup_Cost,
+		Lookup_HoldsTyped,
+		Lookup_a_holding_requirement_refuses_what_an_offer_answers,
+		Lookup_a_namespace_answer_can_overstate_a_type,
+		Lookup_a_production_outweighs_any_number_of_fetches,
+		Lookup_acquire,
+		Lookup_acquired,
+		Lookup_an_unheld_dependency_is_met_by_an_offer,
+		Lookup_cheaper,
+		Lookup_heldGate,
+		Lookup_holding_is_the_no_op_case,
+		Lookup_namespaceAnswer,
+		Lookup_nothing_brings_about_what_has_no_source,
+		Lookup_nothing_to_bring_about_is_the_cheapest,
+		Lookup_producing_is_the_last_resort,
+		Lookup_the_first_that_can_run_need_not_be_the_cheapest,
+		Lookup_the_gate_matches_acquisition_only_without_recourse,
+	},
+}
+
+// SnapshotCanBeAimedAtTheRange is the recorded translation of 11 rules into
+// node/components/storage/snapshot/resolve.go, canBeAimedAtTheRange.
 //
 // Rules carried:
 //   - Lookup.Form, in spec/lean/Archival/Lookup.lean
@@ -5664,13 +5860,14 @@ var SnapshotStorageHalf = Translation{
 //   - Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, in spec/lean/Archival/Lookup.lean
 //   - Lookup.canReach, in spec/lean/Archival/Lookup.lean
 //   - Lookup.holding_the_values_is_not_holding_the_history, in spec/lean/Archival/Lookup.lean
+//   - Lookup.only_a_position_requirement_is_a_precondition, in spec/lean/Archival/Lookup.lean
 //   - Lookup.readsHeld, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 8d90fe272287da30; a test runs it.
-var SnapshotOwnRequirementMet = Translation{
+// Code hash 0eb7d40d3e73c33c; a test runs it.
+var SnapshotCanBeAimedAtTheRange = Translation{
 	File:     "node/components/storage/snapshot/resolve.go",
-	Decl:     "ownRequirementMet",
-	Hash:     "8d90fe272287da30",
+	Decl:     "canBeAimedAtTheRange",
+	Hash:     "0eb7d40d3e73c33c",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Form,
@@ -5682,32 +5879,120 @@ var SnapshotOwnRequirementMet = Translation{
 		Lookup_a_producer_without_a_frontier_requirement_reaches_any_range,
 		Lookup_canReach,
 		Lookup_holding_the_values_is_not_holding_the_history,
+		Lookup_only_a_position_requirement_is_a_precondition,
 		Lookup_readsHeld,
 	},
 }
 
-// SnapshotProduceVia is the recorded translation of 5 rules into
+// SnapshotProduceVia is the recorded translation of 23 rules into
 // node/components/storage/snapshot/resolve.go, produceVia.
 //
 // Rules carried:
+//   - Lookup.Acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Cost, in spec/lean/Archival/Lookup.lean
+//   - Lookup.HoldsTyped, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Producer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_holding_requirement_refuses_what_an_offer_answers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_answer_can_overstate_a_type, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_partial_producer_is_refused_for_an_offered_range, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_partial_producer_may_fill_what_is_only_read, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_production_outweighs_any_number_of_fetches, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquired, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_offered_range_needs_some_whole_producer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unheld_dependency_is_met_by_an_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.cheaper, in spec/lean/Archival/Lookup.lean
 //   - Lookup.coverageAdmits, in spec/lean/Archival/Lookup.lean
+//   - Lookup.heldGate, in spec/lean/Archival/Lookup.lean
+//   - Lookup.holding_is_the_no_op_case, in spec/lean/Archival/Lookup.lean
+//   - Lookup.namespaceAnswer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_brings_about_what_has_no_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_to_bring_about_is_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.producing_is_the_last_resort, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_that_can_run_need_not_be_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_gate_matches_acquisition_only_without_recourse, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 2ce0c192f2a90368; a test runs it.
+// Code hash 20d27efca5cb1965; a test runs it.
 var SnapshotProduceVia = Translation{
 	File:     "node/components/storage/snapshot/resolve.go",
 	Decl:     "produceVia",
-	Hash:     "2ce0c192f2a90368",
+	Hash:     "20d27efca5cb1965",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Lookup_Acquire,
+		Lookup_Cost,
+		Lookup_HoldsTyped,
 		Lookup_Producer,
+		Lookup_a_holding_requirement_refuses_what_an_offer_answers,
+		Lookup_a_namespace_answer_can_overstate_a_type,
 		Lookup_a_partial_producer_is_refused_for_an_offered_range,
 		Lookup_a_partial_producer_may_fill_what_is_only_read,
+		Lookup_a_production_outweighs_any_number_of_fetches,
+		Lookup_acquire,
+		Lookup_acquired,
 		Lookup_an_offered_range_needs_some_whole_producer,
+		Lookup_an_unheld_dependency_is_met_by_an_offer,
+		Lookup_cheaper,
 		Lookup_coverageAdmits,
+		Lookup_heldGate,
+		Lookup_holding_is_the_no_op_case,
+		Lookup_namespaceAnswer,
+		Lookup_nothing_brings_about_what_has_no_source,
+		Lookup_nothing_to_bring_about_is_the_cheapest,
+		Lookup_producing_is_the_last_resort,
+		Lookup_the_first_that_can_run_need_not_be_the_cheapest,
+		Lookup_the_gate_matches_acquisition_only_without_recourse,
+	},
+}
+
+// SnapshotReadsOf is the recorded translation of 18 rules into
+// node/components/storage/snapshot/resolve.go, readsOf.
+//
+// Rules carried:
+//   - Lookup.Acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Cost, in spec/lean/Archival/Lookup.lean
+//   - Lookup.HoldsTyped, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_holding_requirement_refuses_what_an_offer_answers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_namespace_answer_can_overstate_a_type, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_production_outweighs_any_number_of_fetches, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.acquired, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_unheld_dependency_is_met_by_an_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.cheaper, in spec/lean/Archival/Lookup.lean
+//   - Lookup.heldGate, in spec/lean/Archival/Lookup.lean
+//   - Lookup.holding_is_the_no_op_case, in spec/lean/Archival/Lookup.lean
+//   - Lookup.namespaceAnswer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_brings_about_what_has_no_source, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_to_bring_about_is_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.producing_is_the_last_resort, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_that_can_run_need_not_be_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_gate_matches_acquisition_only_without_recourse, in spec/lean/Archival/Lookup.lean
+//
+// Code hash f855cabc3f91fc25; a test runs it.
+var SnapshotReadsOf = Translation{
+	File:     "node/components/storage/snapshot/resolve.go",
+	Decl:     "readsOf",
+	Hash:     "f855cabc3f91fc25",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_Acquire,
+		Lookup_Cost,
+		Lookup_HoldsTyped,
+		Lookup_a_holding_requirement_refuses_what_an_offer_answers,
+		Lookup_a_namespace_answer_can_overstate_a_type,
+		Lookup_a_production_outweighs_any_number_of_fetches,
+		Lookup_acquire,
+		Lookup_acquired,
+		Lookup_an_unheld_dependency_is_met_by_an_offer,
+		Lookup_cheaper,
+		Lookup_heldGate,
+		Lookup_holding_is_the_no_op_case,
+		Lookup_namespaceAnswer,
+		Lookup_nothing_brings_about_what_has_no_source,
+		Lookup_nothing_to_bring_about_is_the_cheapest,
+		Lookup_producing_is_the_last_resort,
+		Lookup_the_first_that_can_run_need_not_be_the_cheapest,
+		Lookup_the_gate_matches_acquisition_only_without_recourse,
 	},
 }
 
@@ -5732,7 +6017,7 @@ var SnapshotResolveRead = Translation{
 	},
 }
 
-// SnapshotResolveReads is the recorded translation of 17 rules into
+// SnapshotResolveReads is the recorded translation of 18 rules into
 // node/components/storage/snapshot/resolve.go, resolveReads.
 //
 // Rules carried:
@@ -5750,15 +6035,16 @@ var SnapshotResolveRead = Translation{
 //   - Lookup.canReach, in spec/lean/Archival/Lookup.lean
 //   - Lookup.every_source_is_required, in spec/lean/Archival/Lookup.lean
 //   - Lookup.holding_the_values_is_not_holding_the_history, in spec/lean/Archival/Lookup.lean
+//   - Lookup.only_a_position_requirement_is_a_precondition, in spec/lean/Archival/Lookup.lean
 //   - Lookup.producible, in spec/lean/Archival/Lookup.lean
 //   - Lookup.readsHeld, in spec/lean/Archival/Lookup.lean
 //   - Lookup.reproducible, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 908a15e935942e69; a test runs it.
+// Code hash ab9d2b872f92eec4; a test runs it.
 var SnapshotResolveReads = Translation{
 	File:     "node/components/storage/snapshot/resolve.go",
 	Decl:     "resolveReads",
-	Hash:     "908a15e935942e69",
+	Hash:     "ab9d2b872f92eec4",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_derived_range_is_bounded_by_every_source,
@@ -5775,6 +6061,7 @@ var SnapshotResolveReads = Translation{
 		Lookup_canReach,
 		Lookup_every_source_is_required,
 		Lookup_holding_the_values_is_not_holding_the_history,
+		Lookup_only_a_position_requirement_is_a_precondition,
 		Lookup_producible,
 		Lookup_readsHeld,
 		Lookup_reproducible,

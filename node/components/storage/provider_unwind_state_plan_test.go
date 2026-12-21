@@ -376,13 +376,22 @@ func TestTheRegenDecisionComesFromTheRegistry(t *testing.T) {
 	t.Parallel()
 	ownHistory := func(typ string) snapshot.Conditions {
 		return snapshot.Conditions{
-			Resident:   func(snapshot.Read) snapshot.StorageHalf { return snapshot.NotHeld },
+			Resident: func(r snapshot.Read) snapshot.StorageHalf {
+				if r.Type == typ && r.History {
+					return snapshot.Archived
+				}
+				return snapshot.NotHeld
+			},
 			Obtainable: func(snapshot.Read) bool { return false },
-			OwnHistory: func(t string) bool { return t == typ },
 		}
 	}
+	// The blocks and the state history a replay reads, but not the type's own
+	// history: the two are different reads even where they name one namespace.
 	sourceHistoryHeld := snapshot.Conditions{
 		Resident: func(r snapshot.Read) snapshot.StorageHalf {
+			if r.Type != "" {
+				return snapshot.NotHeld
+			}
 			if r.Namespace == snapshot.NamespaceBlocks ||
 				(r.Namespace == snapshot.NamespaceDomains && r.History) {
 				return snapshot.Archived
@@ -390,12 +399,10 @@ func TestTheRegenDecisionComesFromTheRegistry(t *testing.T) {
 			return snapshot.NotHeld
 		},
 		Obtainable: func(snapshot.Read) bool { return false },
-		OwnHistory: func(string) bool { return false },
 	}
 	nothing := snapshot.Conditions{
 		Resident:   func(snapshot.Read) snapshot.StorageHalf { return snapshot.NotHeld },
 		Obtainable: func(snapshot.Read) bool { return false },
-		OwnHistory: func(string) bool { return false },
 	}
 
 	// Its own history covers the range, so the regen the classifier chose
@@ -488,7 +495,6 @@ func TestAnOptionalTypeWithNoProducerTurnsItsNamespaceOff(t *testing.T) {
 	nothing := snapshot.Conditions{
 		Resident:   func(snapshot.Read) snapshot.StorageHalf { return snapshot.NotHeld },
 		Obtainable: func(snapshot.Read) bool { return false },
-		OwnHistory: func(string) bool { return false },
 	}
 
 	got, err := resolveUnwindAction(actionRegenTruncate, "rcache", nothing)

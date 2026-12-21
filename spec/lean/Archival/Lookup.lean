@@ -1266,10 +1266,9 @@ theorem nothing_satisfies_a_read_neither_half_holds (offered : Bool) :
     the bottom of a hole, because standing there means restoring the state that
     the hole is. -/
 
-/-- What a producer requires of the set it emits. -/
+/-- What a producer requires of its own position. -/
 inductive Own where
   | nothing
-  | history
   | frontier
   deriving DecidableEq, Repr
 
@@ -1299,8 +1298,150 @@ theorem a_producer_without_a_frontier_requirement_reaches_any_range
     canReach own atFrontier = true := by
   cases own with
   | nothing => simp [canReach]
-  | history => simp [canReach]
   | frontier => exact absurd rfl h
+
+/-! ### Holding a dependency is the cheap case of acquiring it
+
+    A producer's dependency is met by bringing it about, and a node that already
+    holds it has nothing to bring about. Locality therefore decides what the step
+    costs and not whether the dependency can be met at all, so a requirement
+    written as a question about local holding refuses ranges an offer would have
+    answered. That makes the set's own history a read like any other: the only
+    requirement that is genuinely a precondition is the one no acquisition can
+    satisfy, because standing somewhere cannot be fetched. -/
+
+/-- How a dependency is brought about. -/
+inductive Acquire where
+  | alreadyHeld
+  | fetch
+  | produce
+  | unavailable
+  deriving DecidableEq, Repr
+
+/-- Bringing a dependency about: what is held needs no step, what is offered is
+    fetched, and only what is neither has to be produced. -/
+def acquire (held offerable producible : Bool) : Acquire :=
+  if held then .alreadyHeld
+  else if offerable then .fetch
+  else if producible then .produce
+  else .unavailable
+
+/-- Whether a dependency counts as met, however it was brought about. -/
+def acquired (a : Acquire) : Bool := a != Acquire.unavailable
+
+/-- A requirement stated as a question about local holding. -/
+def heldGate (held : Bool) : Bool := held
+
+/-- **Holding is the no-op case of acquiring, not a separate question.** What is
+    held resolves to no step whatever else is true of it, which is the whole of
+    what locality buys. -/
+theorem holding_is_the_no_op_case (offerable producible : Bool) :
+    acquire true offerable producible = Acquire.alreadyHeld := by
+  simp [acquire]
+
+/-- **A dependency that is not held is still met by an offer.** -/
+theorem an_unheld_dependency_is_met_by_an_offer (producible : Bool) :
+    acquire false true producible = Acquire.fetch := by
+  simp [acquire]
+
+/-- **A requirement that asks about holding refuses what an offer answers.** The
+    gate and the acquisition disagree on exactly the coordinate history-on-demand
+    exists for: not held, and offered. -/
+theorem a_holding_requirement_refuses_what_an_offer_answers :
+    heldGate false = false ∧ acquired (acquire false true false) = true := by
+  constructor <;> decide
+
+/-- **The two agree only where nothing is offered and nothing can be produced.**
+    A gate on holding is sound just where acquisition has no other arm to take,
+    which is why it survives until an offer appears. -/
+theorem the_gate_matches_acquisition_only_without_recourse (held : Bool) :
+    heldGate held = acquired (acquire held false false) := by
+  cases held <;> decide
+
+/-- **Only what is neither held nor offered has to be produced.** -/
+theorem producing_is_the_last_resort :
+    acquire false false true = Acquire.produce := by
+  simp [acquire]
+
+/-- **A dependency neither held, offered nor producible is unavailable.** The
+    refusal survives; what changes is that it now takes measuring three answers
+    rather than one. -/
+theorem nothing_brings_about_what_has_no_source :
+    acquired (acquire false false false) = false := by
+  decide
+
+/-- **Only a requirement on the producer's own position is a precondition.**
+    Standing at the frontier is not something an offer can supply, so it bounds
+    which ranges a producer reaches; everything a producer needs from elsewhere
+    is a read, and a read is answered by acquiring it. -/
+theorem only_a_position_requirement_is_a_precondition (atFrontier : Bool) :
+    canReach Own.nothing atFrontier = true ∧ canReach Own.frontier false = false := by
+  constructor <;> simp [canReach]
+
+/-! ### The disjunction takes the cheapest producer, not the first
+
+    While a producer's own history was a question about local holding, it
+    doubled as a cost signal: a producer that already held what it needed won by
+    being the only one that could run at all. Making that holding one answer
+    among several removes the signal, so the choice among a type's producers has
+    to rank what each leaves to be brought about, or a plan that re-runs a map
+    is taken over one that reads what is already there. -/
+
+/-- What a producer's reads leave to be brought about, counted by kind. -/
+structure Cost where
+  produces : Nat
+  fetches : Nat
+  deriving DecidableEq, Repr
+
+/-- Running a map over a range costs more than obtaining what it would have
+    emitted, so no number of fetches outweighs one production. -/
+def cheaper (a b : Cost) : Bool :=
+  (a.produces < b.produces) || (a.produces == b.produces && a.fetches < b.fetches)
+
+/-- **No number of fetches outweighs one production.** -/
+theorem a_production_outweighs_any_number_of_fetches (n : Nat) :
+    cheaper { produces := 0, fetches := n } { produces := 1, fetches := 0 } = true := by
+  simp [cheaper]
+
+/-- **Having everything already is the cheapest plan there is.** This is what
+    holding buys once it has stopped being a condition of running: the producer
+    that asks for nothing wins, rather than being the only candidate. -/
+theorem nothing_to_bring_about_is_the_cheapest (p f : Nat) (h : 0 < p + f) :
+    cheaper { produces := 0, fetches := 0 } { produces := p, fetches := f } = true := by
+  cases p with
+  | zero => simp [cheaper]; omega
+  | succ n => simp [cheaper]
+
+/-- **Taking the first producer that can run is not taking the cheapest.** Two
+    producers both able to run differ in what they leave to do, so an order that
+    ignores the difference can take the dearer one. -/
+theorem the_first_that_can_run_need_not_be_the_cheapest :
+    cheaper { produces := 0, fetches := 1 } { produces := 2, fetches := 0 } = true ∧
+      cheaper { produces := 2, fetches := 0 } { produces := 0, fetches := 1 } = false := by
+  constructor <;> decide
+
+/-! ### A read names the type, not only the namespace
+
+    A namespace is held and offered whole, so holding is a question about the
+    namespace. The form is not the only thing that narrows a read: a producer
+    rebuilding one type from that type's own history asks about that type, and
+    answering it from the namespace overstates what is there whenever the
+    namespace carries a type whose history is missing. -/
+
+/-- What a node holds, by namespace, type and form. -/
+abbrev HoldsTyped := Section -> Section -> Form -> Bool
+
+/-- Answering a type's read from the namespace's own answer. -/
+def namespaceAnswer (h : HoldsTyped) (ns : Section) (_typ : Section) (f : Form) : Bool :=
+  h ns ns f
+
+/-- **A namespace answer can overstate a type.** The namespace holds its history
+    and one of its types does not, so a read answered at namespace granularity
+    admits a producer whose source is not there. -/
+theorem a_namespace_answer_can_overstate_a_type :
+    ∃ (h : HoldsTyped) (ns typ : Section),
+      namespaceAnswer h ns typ Form.history = true ∧ h ns typ Form.history = false := by
+  refine ⟨fun _ t _ => t == 0, 0, 1, ?_, ?_⟩ <;> decide
 
 /-! ### One run serves every type it emits, and writes only what is missing
 

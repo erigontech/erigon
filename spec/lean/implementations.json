@@ -1489,6 +1489,32 @@
   },
   {
     "file": "node/components/storage/provider_unwind_conditions.go",
+    "decl": "ownHistoryResidency",
+    "rules": [
+      "Lookup.Acquire",
+      "Lookup.Cost",
+      "Lookup.HoldsTyped",
+      "Lookup.a_holding_requirement_refuses_what_an_offer_answers",
+      "Lookup.a_namespace_answer_can_overstate_a_type",
+      "Lookup.a_production_outweighs_any_number_of_fetches",
+      "Lookup.acquire",
+      "Lookup.acquired",
+      "Lookup.an_unheld_dependency_is_met_by_an_offer",
+      "Lookup.cheaper",
+      "Lookup.heldGate",
+      "Lookup.holding_is_the_no_op_case",
+      "Lookup.namespaceAnswer",
+      "Lookup.nothing_brings_about_what_has_no_source",
+      "Lookup.nothing_to_bring_about_is_the_cheapest",
+      "Lookup.producing_is_the_last_resort",
+      "Lookup.the_first_that_can_run_need_not_be_the_cheapest",
+      "Lookup.the_gate_matches_acquisition_only_without_recourse"
+    ],
+    "hash": "6cecfcfbd6bdf101",
+    "evidence": "untested"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_conditions.go",
     "decl": "stateHistoryResidency",
     "rules": [
       "Lookup.StorageHalf",
@@ -1520,7 +1546,7 @@
       "Lookup.refusing_everything_requires_an_empty_offer",
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
-    "hash": "8ec9c64c4b675b45",
+    "hash": "4775ad125470dc8a",
     "evidence": "exercised"
   },
   {
@@ -2701,6 +2727,7 @@
       "Lookup.a_producer_without_a_frontier_requirement_reaches_any_range",
       "Lookup.canReach",
       "Lookup.holding_the_values_is_not_holding_the_history",
+      "Lookup.only_a_position_requirement_is_a_precondition",
       "Lookup.readsHeld"
     ],
     "hash": "7e6150bd6ebdda5a",
@@ -2710,13 +2737,31 @@
     "file": "node/components/storage/snapshot/producer.go",
     "decl": "Producer",
     "rules": [
+      "Lookup.Acquire",
+      "Lookup.Cost",
+      "Lookup.HoldsTyped",
       "Lookup.Producer",
+      "Lookup.a_holding_requirement_refuses_what_an_offer_answers",
+      "Lookup.a_namespace_answer_can_overstate_a_type",
       "Lookup.a_partial_producer_is_refused_for_an_offered_range",
       "Lookup.a_partial_producer_may_fill_what_is_only_read",
+      "Lookup.a_production_outweighs_any_number_of_fetches",
+      "Lookup.acquire",
+      "Lookup.acquired",
       "Lookup.an_offered_range_needs_some_whole_producer",
-      "Lookup.coverageAdmits"
+      "Lookup.an_unheld_dependency_is_met_by_an_offer",
+      "Lookup.cheaper",
+      "Lookup.coverageAdmits",
+      "Lookup.heldGate",
+      "Lookup.holding_is_the_no_op_case",
+      "Lookup.namespaceAnswer",
+      "Lookup.nothing_brings_about_what_has_no_source",
+      "Lookup.nothing_to_bring_about_is_the_cheapest",
+      "Lookup.producing_is_the_last_resort",
+      "Lookup.the_first_that_can_run_need_not_be_the_cheapest",
+      "Lookup.the_gate_matches_acquisition_only_without_recourse"
     ],
-    "hash": "c34be5af33654693",
+    "hash": "1c5b827458aedaf8",
     "evidence": "unmeasured"
   },
   {
@@ -2732,9 +2777,10 @@
       "Lookup.a_producer_without_a_frontier_requirement_reaches_any_range",
       "Lookup.canReach",
       "Lookup.holding_the_values_is_not_holding_the_history",
+      "Lookup.only_a_position_requirement_is_a_precondition",
       "Lookup.readsHeld"
     ],
-    "hash": "db4be9fa243f4175",
+    "hash": "ddb296d49b5ee0d8",
     "evidence": "unmeasured"
   },
   {
@@ -2750,6 +2796,32 @@
     ],
     "hash": "df229e5a2c27c278",
     "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/resolve.go",
+    "decl": "InPlace",
+    "rules": [
+      "Lookup.Acquire",
+      "Lookup.Cost",
+      "Lookup.HoldsTyped",
+      "Lookup.a_holding_requirement_refuses_what_an_offer_answers",
+      "Lookup.a_namespace_answer_can_overstate_a_type",
+      "Lookup.a_production_outweighs_any_number_of_fetches",
+      "Lookup.acquire",
+      "Lookup.acquired",
+      "Lookup.an_unheld_dependency_is_met_by_an_offer",
+      "Lookup.cheaper",
+      "Lookup.heldGate",
+      "Lookup.holding_is_the_no_op_case",
+      "Lookup.namespaceAnswer",
+      "Lookup.nothing_brings_about_what_has_no_source",
+      "Lookup.nothing_to_bring_about_is_the_cheapest",
+      "Lookup.producing_is_the_last_resort",
+      "Lookup.the_first_that_can_run_need_not_be_the_cheapest",
+      "Lookup.the_gate_matches_acquisition_only_without_recourse"
+    ],
+    "hash": "291ffd3518a98177",
+    "evidence": "untested"
   },
   {
     "file": "node/components/storage/snapshot/resolve.go",
@@ -2784,7 +2856,33 @@
   },
   {
     "file": "node/components/storage/snapshot/resolve.go",
-    "decl": "ownRequirementMet",
+    "decl": "acquisitionCost",
+    "rules": [
+      "Lookup.Acquire",
+      "Lookup.Cost",
+      "Lookup.HoldsTyped",
+      "Lookup.a_holding_requirement_refuses_what_an_offer_answers",
+      "Lookup.a_namespace_answer_can_overstate_a_type",
+      "Lookup.a_production_outweighs_any_number_of_fetches",
+      "Lookup.acquire",
+      "Lookup.acquired",
+      "Lookup.an_unheld_dependency_is_met_by_an_offer",
+      "Lookup.cheaper",
+      "Lookup.heldGate",
+      "Lookup.holding_is_the_no_op_case",
+      "Lookup.namespaceAnswer",
+      "Lookup.nothing_brings_about_what_has_no_source",
+      "Lookup.nothing_to_bring_about_is_the_cheapest",
+      "Lookup.producing_is_the_last_resort",
+      "Lookup.the_first_that_can_run_need_not_be_the_cheapest",
+      "Lookup.the_gate_matches_acquisition_only_without_recourse"
+    ],
+    "hash": "bf09019290b9fcb6",
+    "evidence": "unmeasured"
+  },
+  {
+    "file": "node/components/storage/snapshot/resolve.go",
+    "decl": "canBeAimedAtTheRange",
     "rules": [
       "Lookup.Form",
       "Lookup.HoldsForm",
@@ -2795,22 +2893,67 @@
       "Lookup.a_producer_without_a_frontier_requirement_reaches_any_range",
       "Lookup.canReach",
       "Lookup.holding_the_values_is_not_holding_the_history",
+      "Lookup.only_a_position_requirement_is_a_precondition",
       "Lookup.readsHeld"
     ],
-    "hash": "8d90fe272287da30",
+    "hash": "0eb7d40d3e73c33c",
     "evidence": "exercised"
   },
   {
     "file": "node/components/storage/snapshot/resolve.go",
     "decl": "produceVia",
     "rules": [
+      "Lookup.Acquire",
+      "Lookup.Cost",
+      "Lookup.HoldsTyped",
       "Lookup.Producer",
+      "Lookup.a_holding_requirement_refuses_what_an_offer_answers",
+      "Lookup.a_namespace_answer_can_overstate_a_type",
       "Lookup.a_partial_producer_is_refused_for_an_offered_range",
       "Lookup.a_partial_producer_may_fill_what_is_only_read",
+      "Lookup.a_production_outweighs_any_number_of_fetches",
+      "Lookup.acquire",
+      "Lookup.acquired",
       "Lookup.an_offered_range_needs_some_whole_producer",
-      "Lookup.coverageAdmits"
+      "Lookup.an_unheld_dependency_is_met_by_an_offer",
+      "Lookup.cheaper",
+      "Lookup.coverageAdmits",
+      "Lookup.heldGate",
+      "Lookup.holding_is_the_no_op_case",
+      "Lookup.namespaceAnswer",
+      "Lookup.nothing_brings_about_what_has_no_source",
+      "Lookup.nothing_to_bring_about_is_the_cheapest",
+      "Lookup.producing_is_the_last_resort",
+      "Lookup.the_first_that_can_run_need_not_be_the_cheapest",
+      "Lookup.the_gate_matches_acquisition_only_without_recourse"
     ],
-    "hash": "2ce0c192f2a90368",
+    "hash": "20d27efca5cb1965",
+    "evidence": "exercised"
+  },
+  {
+    "file": "node/components/storage/snapshot/resolve.go",
+    "decl": "readsOf",
+    "rules": [
+      "Lookup.Acquire",
+      "Lookup.Cost",
+      "Lookup.HoldsTyped",
+      "Lookup.a_holding_requirement_refuses_what_an_offer_answers",
+      "Lookup.a_namespace_answer_can_overstate_a_type",
+      "Lookup.a_production_outweighs_any_number_of_fetches",
+      "Lookup.acquire",
+      "Lookup.acquired",
+      "Lookup.an_unheld_dependency_is_met_by_an_offer",
+      "Lookup.cheaper",
+      "Lookup.heldGate",
+      "Lookup.holding_is_the_no_op_case",
+      "Lookup.namespaceAnswer",
+      "Lookup.nothing_brings_about_what_has_no_source",
+      "Lookup.nothing_to_bring_about_is_the_cheapest",
+      "Lookup.producing_is_the_last_resort",
+      "Lookup.the_first_that_can_run_need_not_be_the_cheapest",
+      "Lookup.the_gate_matches_acquisition_only_without_recourse"
+    ],
+    "hash": "f855cabc3f91fc25",
     "evidence": "exercised"
   },
   {
@@ -2842,11 +2985,12 @@
       "Lookup.canReach",
       "Lookup.every_source_is_required",
       "Lookup.holding_the_values_is_not_holding_the_history",
+      "Lookup.only_a_position_requirement_is_a_precondition",
       "Lookup.producible",
       "Lookup.readsHeld",
       "Lookup.reproducible"
     ],
-    "hash": "908a15e935942e69",
+    "hash": "ab9d2b872f92eec4",
     "evidence": "exercised"
   },
   {

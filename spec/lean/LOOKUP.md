@@ -466,3 +466,34 @@ not keep:
 
 That is a requirement about the read path, not about the quorum, and it belongs
 in the written spec alongside the lifecycle rules.
+
+## Holding a dependency is the cheap case of acquiring it
+
+A producer's dependency is met by bringing it about, and a node that already
+holds it has nothing to bring about. Locality decides what the step costs, never
+whether the dependency can be met at all, so a requirement written as a question
+about local holding refuses the ranges an offer would have answered. The set's
+own history is therefore a read like any other; the only requirement that is
+genuinely a precondition is the one no acquisition can satisfy, because standing
+somewhere cannot be fetched.
+
+Two consequences follow, and both had to be made explicit before the first one
+was safe.
+
+**The choice among a type's producers has to rank cost.** While the own-history
+requirement was a question about local holding, it doubled as a cost signal: the
+producer that already held what it needed won by being the only one able to run.
+Once holding is one answer among several, taking the first producer that can run
+takes whichever the table lists first — so the disjunction ranks what each
+producer leaves to be brought about, counting a production as dearer than any
+number of fetches.
+
+**A read names the type, not only the namespace.** A namespace is held and
+offered whole, so holding is a namespace question, but a producer rebuilding one
+type from that type's own history asks a finer one. Answering it at namespace
+granularity overstates what is there whenever the namespace carries a type whose
+history is missing, and admits a producer whose source is not present.
+
+Running in place is still a question for the producer and not for the plan: a
+plan of one step may be a backfill that re-executes a range, which is not a map
+running against what the node already has open.

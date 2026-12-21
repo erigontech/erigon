@@ -35,16 +35,19 @@ import (
 var _ = traced.Coordinates_a_derived_range_is_bounded_by_every_source
 var _ = traced.Coordinates_releasing_a_source_strands_what_reads_it
 var _ = traced.Lookup_AcceptPolicy
+var _ = traced.Lookup_Acquire
 var _ = traced.Lookup_Attestation
 var _ = traced.Lookup_Carries
 var _ = traced.Lookup_Constituent
 var _ = traced.Lookup_Constituents
 var _ = traced.Lookup_ContentOffer
 var _ = traced.Lookup_Core
+var _ = traced.Lookup_Cost
 var _ = traced.Lookup_Document
 var _ = traced.Lookup_Form
 var _ = traced.Lookup_Holds
 var _ = traced.Lookup_HoldsForm
+var _ = traced.Lookup_HoldsTyped
 var _ = traced.Lookup_Own
 var _ = traced.Lookup_Present
 var _ = traced.Lookup_Producer
@@ -66,9 +69,11 @@ var _ = traced.Lookup_a_derived_namespace_cannot_be_produced_past_its_source
 var _ = traced.Lookup_a_forward_producer_cannot_fill_below_its_frontier
 var _ = traced.Lookup_a_forward_producer_fills_at_its_frontier
 var _ = traced.Lookup_a_held_output_is_not_written
+var _ = traced.Lookup_a_holding_requirement_refuses_what_an_offer_answers
 var _ = traced.Lookup_a_lapse_that_reaches_the_catalogue_answers_absent
 var _ = traced.Lookup_a_lapsed_window_withdraws_the_supplier_not_the_catalogue
 var _ = traced.Lookup_a_missing_output_is_written
+var _ = traced.Lookup_a_namespace_answer_can_overstate_a_type
 var _ = traced.Lookup_a_namespace_that_reads_itself_never_reaches_a_source
 var _ = traced.Lookup_a_naming_read_off_the_name_ignores_residency
 var _ = traced.Lookup_a_node_may_hold_past_what_it_offers
@@ -78,6 +83,7 @@ var _ = traced.Lookup_a_plan_that_is_not_offered_reads_either_half
 var _ = traced.Lookup_a_present_constituent_does_not_make_the_set_held
 var _ = traced.Lookup_a_private_holding_is_an_advertise_horizon_of_zero
 var _ = traced.Lookup_a_producer_without_a_frontier_requirement_reaches_any_range
+var _ = traced.Lookup_a_production_outweighs_any_number_of_fetches
 var _ = traced.Lookup_a_set_missing_one_constituent_is_not_complete
 var _ = traced.Lookup_a_shared_feature_cannot_decide_the_tree
 var _ = traced.Lookup_a_source_is_reached_in_one_step
@@ -86,6 +92,8 @@ var _ = traced.Lookup_a_source_reached_by_two_paths_still_reaches
 var _ = traced.Lookup_a_total_layout_makes_the_identity_determine_the_location
 var _ = traced.Lookup_a_window_stands_exactly_until_its_deadline
 var _ = traced.Lookup_accounts
+var _ = traced.Lookup_acquire
+var _ = traced.Lookup_acquired
 var _ = traced.Lookup_an_axis_read_off_the_registry_splits_one_tree
 var _ = traced.Lookup_an_extension_in_the_core_document_breaks_the_core_reader
 var _ = traced.Lookup_an_offer_without_a_window_never_lapses
@@ -93,28 +101,37 @@ var _ = traced.Lookup_an_offered_plan_may_not_rest_on_local_data
 var _ = traced.Lookup_an_offered_range_needs_some_whole_producer
 var _ = traced.Lookup_an_undeclared_attestation_is_refused_like_an_unvouched_one
 var _ = traced.Lookup_an_undeclared_constituent_is_not_missing
+var _ = traced.Lookup_an_unheld_dependency_is_met_by_an_offer
 var _ = traced.Lookup_an_unknown_section_rejects_the_whole_document
 var _ = traced.Lookup_an_unplaced_name_does_not_determine_its_location
 var _ = traced.Lookup_an_unvouched_offer_serves_a_consumer_that_did_not_ask
 var _ = traced.Lookup_canReach
+var _ = traced.Lookup_cheaper
 var _ = traced.Lookup_complete
 var _ = traced.Lookup_coverageAdmits
 var _ = traced.Lookup_derivedFromLayout
 var _ = traced.Lookup_documentFor
 var _ = traced.Lookup_every_source_is_required
 var _ = traced.Lookup_every_type_in_the_namespace_is_required
+var _ = traced.Lookup_heldGate
+var _ = traced.Lookup_holding_is_the_no_op_case
 var _ = traced.Lookup_holding_the_values_is_not_holding_the_history
 var _ = traced.Lookup_independentOfResidency
 var _ = traced.Lookup_isVouched
+var _ = traced.Lookup_namespaceAnswer
 var _ = traced.Lookup_namespaceProducible
 var _ = traced.Lookup_naming_from_residency_unnames_an_absent_type
 var _ = traced.Lookup_no_policy_accepts_broken_integrity
+var _ = traced.Lookup_nothing_brings_about_what_has_no_source
 var _ = traced.Lookup_nothing_satisfies_a_read_neither_half_holds
+var _ = traced.Lookup_nothing_to_bring_about_is_the_cheapest
 var _ = traced.Lookup_offerStands
 var _ = traced.Lookup_one_window_is_a_legal_disposition
+var _ = traced.Lookup_only_a_position_requirement_is_a_precondition
 var _ = traced.Lookup_only_an_optional_namespace_may_be_disabled
 var _ = traced.Lookup_placing_at_the_boundary_makes_the_checks_agree
 var _ = traced.Lookup_producible
+var _ = traced.Lookup_producing_is_the_last_resort
 var _ = traced.Lookup_reachesSource
 var _ = traced.Lookup_readWith
 var _ = traced.Lookup_readsHeld
@@ -126,6 +143,8 @@ var _ = traced.Lookup_runsFor
 var _ = traced.Lookup_satisfies
 var _ = traced.Lookup_sharing_a_run_does_not_share_the_write
 var _ = traced.Lookup_the_archive_half_answers_whether_offered_or_not
+var _ = traced.Lookup_the_first_that_can_run_need_not_be_the_cheapest
+var _ = traced.Lookup_the_gate_matches_acquisition_only_without_recourse
 var _ = traced.Lookup_the_layout_is_its_own_axis
 var _ = traced.Lookup_the_namespace_names_the_document
 var _ = traced.Lookup_two_namespaces_do_not_share_a_document
@@ -166,6 +185,9 @@ var _ = Disposition.VouchingSatisfied
 // Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type
 var _ = DomainForName
 
+// Lookup.Acquire, Lookup.Cost, Lookup.HoldsTyped, Lookup.a_holding_requirement_refuses_what_an_offer_answers, Lookup.a_namespace_answer_can_overstate_a_type, Lookup.a_production_outweighs_any_number_of_fetches, Lookup.acquire, Lookup.acquired, Lookup.an_unheld_dependency_is_met_by_an_offer, Lookup.cheaper, Lookup.heldGate, Lookup.holding_is_the_no_op_case, Lookup.namespaceAnswer, Lookup.nothing_brings_about_what_has_no_source, Lookup.nothing_to_bring_about_is_the_cheapest, Lookup.producing_is_the_last_resort, Lookup.the_first_that_can_run_need_not_be_the_cheapest, Lookup.the_gate_matches_acquisition_only_without_recourse
+var _ = InPlace
+
 // Lookup.Constituent, Lookup.Constituents, Lookup.Present, Lookup.a_present_constituent_does_not_make_the_set_held, Lookup.a_set_missing_one_constituent_is_not_complete, Lookup.an_undeclared_constituent_is_not_missing, Lookup.complete
 var _ = Members
 
@@ -199,6 +221,9 @@ var _ = WithReaders
 // Lookup.Core, Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Recourse, Lookup.Section, Lookup.Source, Lookup.Window, Lookup.a_core_document_reads_without_the_extension, Lookup.a_core_namespace_fails_rather_than_narrowing, Lookup.a_cycle_in_one_branch_never_reaches_a_source, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_reached_by_two_paths_still_reaches, Lookup.a_window_stands_exactly_until_its_deadline, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_offer_without_a_window_never_lapses, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.offerStands, Lookup.only_an_optional_namespace_may_be_disabled, Lookup.reachesSource, Lookup.readWith, Lookup.recourse, Lookup.releasing_a_source_strands_what_reads_it, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ = buildRegistry
 
+// Lookup.Form, Lookup.HoldsForm, Lookup.Own, Lookup.Read, Lookup.a_forward_producer_cannot_fill_below_its_frontier, Lookup.a_forward_producer_fills_at_its_frontier, Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, Lookup.canReach, Lookup.holding_the_values_is_not_holding_the_history, Lookup.only_a_position_requirement_is_a_precondition, Lookup.readsHeld
+var _ = canBeAimedAtTheRange
+
 // Lookup.Constituent, Lookup.Constituents, Lookup.Present, Lookup.a_present_constituent_does_not_make_the_set_held, Lookup.a_set_missing_one_constituent_is_not_complete, Lookup.an_undeclared_constituent_is_not_missing, Lookup.complete
 var _ = declaredAccessors
 
@@ -214,11 +239,11 @@ var _ = isConsensusStateName
 // Lookup.an_axis_read_off_the_registry_splits_one_tree, Lookup.derivedFromLayout, Lookup.the_layout_is_its_own_axis
 var _ = isStateTreeName
 
-// Lookup.Form, Lookup.HoldsForm, Lookup.Own, Lookup.Read, Lookup.a_forward_producer_cannot_fill_below_its_frontier, Lookup.a_forward_producer_fills_at_its_frontier, Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, Lookup.canReach, Lookup.holding_the_values_is_not_holding_the_history, Lookup.readsHeld
-var _ = ownRequirementMet
-
-// Lookup.Producer, Lookup.a_partial_producer_is_refused_for_an_offered_range, Lookup.a_partial_producer_may_fill_what_is_only_read, Lookup.an_offered_range_needs_some_whole_producer, Lookup.coverageAdmits
+// Lookup.Acquire, Lookup.Cost, Lookup.HoldsTyped, Lookup.Producer, Lookup.a_holding_requirement_refuses_what_an_offer_answers, Lookup.a_namespace_answer_can_overstate_a_type, Lookup.a_partial_producer_is_refused_for_an_offered_range, Lookup.a_partial_producer_may_fill_what_is_only_read, Lookup.a_production_outweighs_any_number_of_fetches, Lookup.acquire, Lookup.acquired, Lookup.an_offered_range_needs_some_whole_producer, Lookup.an_unheld_dependency_is_met_by_an_offer, Lookup.cheaper, Lookup.coverageAdmits, Lookup.heldGate, Lookup.holding_is_the_no_op_case, Lookup.namespaceAnswer, Lookup.nothing_brings_about_what_has_no_source, Lookup.nothing_to_bring_about_is_the_cheapest, Lookup.producing_is_the_last_resort, Lookup.the_first_that_can_run_need_not_be_the_cheapest, Lookup.the_gate_matches_acquisition_only_without_recourse
 var _ = produceVia
+
+// Lookup.Acquire, Lookup.Cost, Lookup.HoldsTyped, Lookup.a_holding_requirement_refuses_what_an_offer_answers, Lookup.a_namespace_answer_can_overstate_a_type, Lookup.a_production_outweighs_any_number_of_fetches, Lookup.acquire, Lookup.acquired, Lookup.an_unheld_dependency_is_met_by_an_offer, Lookup.cheaper, Lookup.heldGate, Lookup.holding_is_the_no_op_case, Lookup.namespaceAnswer, Lookup.nothing_brings_about_what_has_no_source, Lookup.nothing_to_bring_about_is_the_cheapest, Lookup.producing_is_the_last_resort, Lookup.the_first_that_can_run_need_not_be_the_cheapest, Lookup.the_gate_matches_acquisition_only_without_recourse
+var _ = readsOf
 
 // Lookup.placing_at_the_boundary_makes_the_checks_agree
 var _ = replaceOrAppend
@@ -232,7 +257,7 @@ var _ = requireEveryExtensionDeclaresASource
 // Lookup.Carries, Lookup.every_type_in_the_namespace_is_required, Lookup.namespaceProducible
 var _ = resolveRead
 
-// Coordinates.a_derived_range_is_bounded_by_every_source, Coordinates.releasing_a_source_strands_what_reads_it, Lookup.Form, Lookup.HoldsForm, Lookup.Own, Lookup.Read, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_forward_producer_cannot_fill_below_its_frontier, Lookup.a_forward_producer_fills_at_its_frontier, Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, Lookup.a_source_namespace_is_always_producible, Lookup.canReach, Lookup.every_source_is_required, Lookup.holding_the_values_is_not_holding_the_history, Lookup.producible, Lookup.readsHeld, Lookup.reproducible
+// Coordinates.a_derived_range_is_bounded_by_every_source, Coordinates.releasing_a_source_strands_what_reads_it, Lookup.Form, Lookup.HoldsForm, Lookup.Own, Lookup.Read, Lookup.a_derived_namespace_cannot_be_produced_past_its_source, Lookup.a_forward_producer_cannot_fill_below_its_frontier, Lookup.a_forward_producer_fills_at_its_frontier, Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, Lookup.a_source_namespace_is_always_producible, Lookup.canReach, Lookup.every_source_is_required, Lookup.holding_the_values_is_not_holding_the_history, Lookup.only_a_position_requirement_is_a_precondition, Lookup.producible, Lookup.readsHeld, Lookup.reproducible
 var _ = resolveReads
 
 // Lookup.Holds, Lookup.ProducerOf, Lookup.a_held_output_is_not_written, Lookup.a_missing_output_is_written, Lookup.runsFor, Lookup.sharing_a_run_does_not_share_the_write, Lookup.two_types_with_different_producers_make_two_runs, Lookup.two_types_with_one_producer_make_one_run, Lookup.writes
@@ -253,16 +278,16 @@ var _ ContentOffer
 // Lookup.Windows, Lookup.a_node_may_hold_past_what_it_offers, Lookup.a_private_holding_is_an_advertise_horizon_of_zero, Lookup.one_window_is_a_legal_disposition
 var _ Disposition
 
-// Lookup.Form, Lookup.HoldsForm, Lookup.Own, Lookup.Read, Lookup.a_forward_producer_cannot_fill_below_its_frontier, Lookup.a_forward_producer_fills_at_its_frontier, Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, Lookup.canReach, Lookup.holding_the_values_is_not_holding_the_history, Lookup.readsHeld
+// Lookup.Form, Lookup.HoldsForm, Lookup.Own, Lookup.Read, Lookup.a_forward_producer_cannot_fill_below_its_frontier, Lookup.a_forward_producer_fills_at_its_frontier, Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, Lookup.canReach, Lookup.holding_the_values_is_not_holding_the_history, Lookup.only_a_position_requirement_is_a_precondition, Lookup.readsHeld
 var _ OwnRead
 
-// Lookup.Producer, Lookup.a_partial_producer_is_refused_for_an_offered_range, Lookup.a_partial_producer_may_fill_what_is_only_read, Lookup.an_offered_range_needs_some_whole_producer, Lookup.coverageAdmits
+// Lookup.Acquire, Lookup.Cost, Lookup.HoldsTyped, Lookup.Producer, Lookup.a_holding_requirement_refuses_what_an_offer_answers, Lookup.a_namespace_answer_can_overstate_a_type, Lookup.a_partial_producer_is_refused_for_an_offered_range, Lookup.a_partial_producer_may_fill_what_is_only_read, Lookup.a_production_outweighs_any_number_of_fetches, Lookup.acquire, Lookup.acquired, Lookup.an_offered_range_needs_some_whole_producer, Lookup.an_unheld_dependency_is_met_by_an_offer, Lookup.cheaper, Lookup.coverageAdmits, Lookup.heldGate, Lookup.holding_is_the_no_op_case, Lookup.namespaceAnswer, Lookup.nothing_brings_about_what_has_no_source, Lookup.nothing_to_bring_about_is_the_cheapest, Lookup.producing_is_the_last_resort, Lookup.the_first_that_can_run_need_not_be_the_cheapest, Lookup.the_gate_matches_acquisition_only_without_recourse
 var _ Producer
 
 // Lookup.Core, Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Recourse, Lookup.Section, Lookup.Source, Lookup.Window, Lookup.a_core_document_reads_without_the_extension, Lookup.a_core_namespace_fails_rather_than_narrowing, Lookup.a_cycle_in_one_branch_never_reaches_a_source, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_reached_by_two_paths_still_reaches, Lookup.a_window_stands_exactly_until_its_deadline, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_offer_without_a_window_never_lapses, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.offerStands, Lookup.only_an_optional_namespace_may_be_disabled, Lookup.reachesSource, Lookup.readWith, Lookup.recourse, Lookup.releasing_a_source_strands_what_reads_it, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
 var _ Qualified
 
-// Lookup.Form, Lookup.HoldsForm, Lookup.Own, Lookup.Read, Lookup.a_forward_producer_cannot_fill_below_its_frontier, Lookup.a_forward_producer_fills_at_its_frontier, Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, Lookup.canReach, Lookup.holding_the_values_is_not_holding_the_history, Lookup.readsHeld
+// Lookup.Form, Lookup.HoldsForm, Lookup.Own, Lookup.Read, Lookup.a_forward_producer_cannot_fill_below_its_frontier, Lookup.a_forward_producer_fills_at_its_frontier, Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, Lookup.canReach, Lookup.holding_the_values_is_not_holding_the_history, Lookup.only_a_position_requirement_is_a_precondition, Lookup.readsHeld
 var _ Read
 
 // Lookup.Core, Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Recourse, Lookup.Section, Lookup.Source, Lookup.Window, Lookup.a_core_document_reads_without_the_extension, Lookup.a_core_namespace_fails_rather_than_narrowing, Lookup.a_cycle_in_one_branch_never_reaches_a_source, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_reached_by_two_paths_still_reaches, Lookup.a_window_stands_exactly_until_its_deadline, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_offer_without_a_window_never_lapses, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.offerStands, Lookup.only_an_optional_namespace_may_be_disabled, Lookup.reachesSource, Lookup.readWith, Lookup.recourse, Lookup.releasing_a_source_strands_what_reads_it, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document
@@ -270,3 +295,6 @@ var _ Registration
 
 // Lookup.StorageHalf, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not
 var _ StorageHalf
+
+// Lookup.Acquire, Lookup.Cost, Lookup.HoldsTyped, Lookup.a_holding_requirement_refuses_what_an_offer_answers, Lookup.a_namespace_answer_can_overstate_a_type, Lookup.a_production_outweighs_any_number_of_fetches, Lookup.acquire, Lookup.acquired, Lookup.an_unheld_dependency_is_met_by_an_offer, Lookup.cheaper, Lookup.heldGate, Lookup.holding_is_the_no_op_case, Lookup.namespaceAnswer, Lookup.nothing_brings_about_what_has_no_source, Lookup.nothing_to_bring_about_is_the_cheapest, Lookup.producing_is_the_last_resort, Lookup.the_first_that_can_run_need_not_be_the_cheapest, Lookup.the_gate_matches_acquisition_only_without_recourse
+var _ acquisitionCost

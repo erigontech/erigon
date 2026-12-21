@@ -28,13 +28,22 @@ import (
 type Read struct {
 	Namespace string
 	History   bool
+	// Type narrows the read to one of the namespace's types. Empty asks for the
+	// namespace whole, which is how it is held and offered; a named type is the
+	// finer question a producer rebuilding from its own history asks, and the
+	// two are not the same read even where they spell the same namespace.
+	Type string
 }
 
 func (r Read) String() string {
-	if r.History {
-		return r.Namespace + " history"
+	source := r.Namespace
+	if r.Type != "" {
+		source += "/" + r.Type
 	}
-	return r.Namespace
+	if r.History {
+		return source + " history"
+	}
+	return source
 }
 
 // OwnRead is what a producer requires of the set it emits.
@@ -44,9 +53,6 @@ const (
 	// OwnNothing takes its inputs from elsewhere and can be aimed anywhere its
 	// sources reach.
 	OwnNothing OwnRead = iota
-	// OwnHistory rebuilds the primary from the set's own history, so it reaches
-	// any range that history covers.
-	OwnHistory
 	// OwnFrontier extends the set forward from where it already stands, so it
 	// reaches only the range above that point: it has no way to stand at the
 	// bottom of a hole, because standing there means restoring the state the
@@ -59,15 +65,22 @@ const (
 type Producer struct {
 	Name string
 
-	// Reads are the other sources this producer needs, all of them, each in the
-	// form it is needed in. A producer that works inside one atomic set reads
-	// nothing: rebuilding a primary from that set's own history derives nothing
-	// from elsewhere, and calling it a read would make a namespace read itself.
+	// Reads are the sources this producer needs, all of them, each in the form
+	// it is needed in. A set's own history is one of them: holding it is the
+	// case where bringing it about takes no step, which is a cost and not a
+	// different question, so stating it as a precondition would refuse the
+	// ranges an offer answers.
 	Reads []Read
 
-	// Own is that internal requirement stated as what it is - a precondition on
-	// the set's own constituents rather than a dependency.
+	// Own is what a producer requires of its own position rather than of its
+	// sources, which is the one requirement no acquisition can supply.
 	Own OwnRead
+
+	// ReadsOwnHistory marks a producer that rebuilds a type from that type's own
+	// history. It names a read rather than a precondition: the history is held,
+	// fetched or absent like any other source, and the type it refers to is
+	// whichever one the producer is being run for.
+	ReadsOwnHistory bool
 
 	// Emits are the types one run produces. Asking for one is asking for all,
 	// which is what lets a run be shared without the writes being shared.
@@ -117,11 +130,11 @@ var optionalTypes = []string{
 // are facts about the producer that no caller can work out from its output.
 var producers = validateProducers([]Producer{
 	{
-		Name:   "history-asof",
-		Own:    OwnHistory,
-		Emits:  domainTypes,
-		Whole:  true,
-		Ranged: true,
+		Name:            "history-asof",
+		ReadsOwnHistory: true,
+		Emits:           domainTypes,
+		Whole:           true,
+		Ranged:          true,
 	},
 	{
 		Name:   "commitment-branches",

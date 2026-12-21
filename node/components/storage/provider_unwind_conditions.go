@@ -54,20 +54,13 @@ type fetchProbe interface {
 
 func unwindConditions(probe historyProbe, lastTxNum uint64, fetch fetchProbe) snapshot.Conditions {
 	target := lastTxNum + 1
-	// OwnHistory and the residency check answer one question, so they ask it the
-	// same way: a coverage start below the target says nothing about whether
-	// anything holds the history at it. A single domain cannot answer the upper
-	// half on its own, because a domain with no change in the range records
-	// nothing and is still intact.
-	heldAtTarget := state.RequireStateHistory(probe, target, target+1) == nil
-	covers := func(d kv.Domain) bool {
-		return probe.HistoryCoverageStart(d) <= target && heldAtTarget
-	}
 	return snapshot.Conditions{
 		Resident: func(r snapshot.Read) snapshot.StorageHalf {
 			switch {
 			case r.Namespace == snapshot.NamespaceBlocks:
 				return snapshot.Archived
+			case r.Namespace == snapshot.NamespaceDomains && r.History && r.Type != "":
+				return ownHistoryResidency(probe, r.Type, target)
 			case r.Namespace == snapshot.NamespaceDomains && r.History:
 				return stateHistoryResidency(probe, target)
 			default:
@@ -78,6 +71,10 @@ func unwindConditions(probe historyProbe, lastTxNum uint64, fetch fetchProbe) sn
 			if fetch == nil || r.Namespace != snapshot.NamespaceDomains || !r.History {
 				return false
 			}
+			if r.Type != "" {
+				d, err := kv.String2Domain(r.Type)
+				return err == nil && fetch.OffersHistoryAt(d, target)
+			}
 			// A namespace is offered whole, so one type short is not a
 			// narrower answer to the read.
 			for _, d := range state.StateHistoryDomains {
@@ -87,11 +84,27 @@ func unwindConditions(probe historyProbe, lastTxNum uint64, fetch fetchProbe) sn
 			}
 			return true
 		},
-		OwnHistory: func(typ string) bool {
-			d, err := kv.String2Domain(typ)
-			return err == nil && covers(d)
-		},
 	}
+}
+
+// ownHistoryResidency says which half answers one type's own history at a past
+// txNum. A replay still has to be able to read the state it runs against, so a
+// type covering the target on its own is not enough.
+func ownHistoryResidency(probe historyProbe, typ string, target uint64) snapshot.StorageHalf {
+	d, err := kv.String2Domain(typ)
+	if err != nil {
+		return snapshot.NotHeld
+	}
+	if probe.HistoryCoverageStart(d) > target {
+		return snapshot.NotHeld
+	}
+	if state.RequireStateHistory(probe, target, target+1) != nil {
+		return snapshot.NotHeld
+	}
+	if target < probe.TxNumsInFiles(d) {
+		return snapshot.Archived
+	}
+	return snapshot.LocalOnly
 }
 
 // stateHistoryResidency says which half of storage answers a replay's reads at

@@ -37,7 +37,6 @@ func residing(where func(Read) StorageHalf) Conditions {
 	return Conditions{
 		Resident:   where,
 		Obtainable: func(Read) bool { return false },
-		OwnHistory: func(string) bool { return false },
 	}
 }
 
@@ -56,7 +55,7 @@ func TestResolvingAHeldTypeIsNoWork(t *testing.T) {
 func TestASourceIsFetchedBeforeWhatReadsItIsProduced(t *testing.T) {
 	t.Parallel()
 	c := holding()
-	c.Obtainable = func(Read) bool { return true }
+	c.Obtainable = func(r Read) bool { return r.Type == "" }
 
 	plan, ok := Resolve(rcache, c)
 	require.True(t, ok)
@@ -95,19 +94,41 @@ func TestATypeWithTwoProducersFallsBackWhenTheFirstCannotRun(t *testing.T) {
 	require.Len(t, plan, 1)
 	require.Equal(t, "forward-execution", plan[0].Producer)
 
-	// With its own history it runs, and reads nothing.
-	c.OwnHistory = func(string) bool { return true }
-	plan, ok = Resolve(accounts, holdingOwnHistory(c))
+	// With that history held it runs, and the plan is the one run.
+	plan, ok = Resolve(accounts, holdingOwnHistory())
 	require.True(t, ok)
 	require.Len(t, plan, 1)
 	require.Equal(t, "history-asof", plan[0].Producer)
 }
 
-func holdingOwnHistory(c Conditions) Conditions {
-	c.Resident = func(Read) StorageHalf { return NotHeld }
-	c.Obtainable = func(Read) bool { return false }
-	c.AtFrontier = false
+func holdingOwnHistory() Conditions {
+	c := holding()
+	c.Resident = func(r Read) StorageHalf {
+		if r.Namespace == NamespaceDomains && r.History {
+			return Archived
+		}
+		return NotHeld
+	}
 	return c
+}
+
+// A producer's own history is a dependency like any other, so an offer answers
+// it. Holding it locally only means the fetch is already done, which is what
+// makes history-on-demand reachable at a range the node has pruned.
+func TestTheOwnHistoryDependencyIsSatisfiedByAnOffer(t *testing.T) {
+	t.Parallel()
+	accounts := "accounts"
+	history := Read{Namespace: QualifyType(accounts).Namespace, History: true, Type: accounts}
+
+	c := holding()
+	c.Obtainable = func(r Read) bool { return r == history }
+
+	plan, ok := Resolve(accounts, c)
+	require.True(t, ok, "an offered history must let the rebuild run")
+	require.Len(t, plan, 2)
+	require.Equal(t, VerbFetch, plan[0].Verb)
+	require.Equal(t, history, plan[0].Read)
+	require.Equal(t, "history-asof", plan[1].Producer)
 }
 
 // A source neither held nor obtainable, and which nothing can produce, leaves
@@ -195,8 +216,20 @@ func TestASharedSourceIsFetchedOnce(t *testing.T) {
 // producer, never per request.
 func TestTypesWithDifferentProducersKeepSeparateRuns(t *testing.T) {
 	t.Parallel()
-	c := holdingReads(Read{Namespace: NamespaceBlocks}, Read{Namespace: NamespaceDomains, History: true})
-	c.OwnHistory = func(typ string) bool { return typ == "accounts" }
+	// Accounts has its own history and rebuilds from it; rcache does not, so it
+	// has to come from the producer that reads the blocks and the state history.
+	c := holding()
+	c.Resident = func(r Read) StorageHalf {
+		switch {
+		case r.Type == "accounts" && r.History:
+			return Archived
+		case r.Type != "":
+			return NotHeld
+		case r.Namespace == NamespaceBlocks, r.Namespace == NamespaceDomains && r.History:
+			return Archived
+		}
+		return NotHeld
+	}
 
 	plan, ok := ResolveAll([]string{"accounts", rcache}, c)
 	require.True(t, ok)
