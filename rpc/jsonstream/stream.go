@@ -93,6 +93,20 @@ func (s *Stream) WriteRawBytes(content []byte) {
 	s.afterValue()
 }
 
+// WriteRawChunks writes one already encoded value that is split across chunks.
+func (s *Stream) WriteRawChunks(chunks [][]byte) {
+	s.beforeValue()
+	for _, c := range chunks {
+		if s.out != nil && len(c) >= FlushThreshold {
+			s.writeThrough(c)
+			continue
+		}
+		s.stream.SetBuffer(append(s.stream.Buffer(), c...))
+		flushIfFull(s.stream)
+	}
+	s.afterValue()
+}
+
 // RawFields writes object members already encoded as `"name":value` pairs separated by commas.
 func (s *Stream) RawFields(fields []byte) {
 	s.beforeValue()

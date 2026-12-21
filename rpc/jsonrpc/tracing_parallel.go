@@ -17,10 +17,10 @@
 package jsonrpc
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"runtime"
+	"sync"
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
@@ -44,7 +44,12 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 	header := block.HeaderNoCopy()
 	engine := api.engine()
 
-	outs := make([]bytes.Buffer, len(txns))
+	outs := make([]chunkedBuffer, len(txns))
+	defer func() {
+		for i := range outs {
+			outs[i].release()
+		}
+	}()
 	usages := make([]mdgas.TxnGasUsage, len(txns))
 	done := make([]chan struct{}, len(txns))
 	for i := range done {
@@ -99,8 +104,8 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 			}
 			return ctx.Err()
 		}
-		stream.WriteRawBytes(outs[i].Bytes())
-		outs[i] = bytes.Buffer{}
+		stream.WriteRawChunks(outs[i].chunks)
+		outs[i].release()
 		replay.written()
 		if err := stream.Flush(); err != nil {
 			return err
@@ -123,4 +128,45 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 // compete for the same cores and caches, so they cost CPU without lowering latency.
 func debugTraceBlockWorkers(txnCount int) int {
 	return replayWorkerCount(runtime.GOMAXPROCS(0)/4, txnCount)
+}
+
+const traceChunkSize = jsonstream.FlushThreshold
+
+var traceChunkPool = sync.Pool{New: func() any { c := make([]byte, 0, traceChunkSize); return &c }}
+
+// chunkedBuffer holds an encoded trace in chunks of at most traceChunkSize bytes. The first
+// chunk grows like a plain buffer, so a small trace costs no more than one; beyond it, pooled
+// fixed-size chunks let a large trace grow without reallocating, clearing and copying it.
+type chunkedBuffer struct {
+	chunks [][]byte
+}
+
+func (b *chunkedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		last := len(b.chunks) - 1
+		if last < 0 || len(b.chunks[last]) == traceChunkSize {
+			var c []byte
+			if last >= 0 {
+				c = (*traceChunkPool.Get().(*[]byte))[:0]
+			}
+			b.chunks = append(b.chunks, c)
+			last++
+		}
+		c := b.chunks[last]
+		k := min(len(p), traceChunkSize-len(c))
+		b.chunks[last] = append(c, p[:k]...)
+		p = p[k:]
+	}
+	return n, nil
+}
+
+func (b *chunkedBuffer) release() {
+	for _, c := range b.chunks {
+		if cap(c) == traceChunkSize {
+			c = c[:0]
+			traceChunkPool.Put(&c)
+		}
+	}
+	b.chunks = nil
 }
