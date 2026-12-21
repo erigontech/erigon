@@ -118,6 +118,35 @@ func TestProcessRewardsAndPenalties(t *testing.T) {
 	})
 }
 
+func TestEligibleValidatorsAndParticipation(t *testing.T) {
+	s := newRewardsTestState(t, 2053)
+	previous := state.PreviousEpoch(s)
+	for i := range s.ValidatorLength() {
+		require.NoError(t, s.SetActivationEpochForValidatorAtIndex(i, 0))
+		require.NoError(t, s.SetExitEpochForValidatorAtIndex(i, previous))
+		require.NoError(t, s.SetValidatorSlashed(i, false))
+	}
+	require.Nil(t, state.EligibleValidatorsIndicies(s))
+
+	for _, i := range []int{1, 1024, 2052} {
+		require.NoError(t, s.SetExitEpochForValidatorAtIndex(i, previous+1))
+	}
+	for _, i := range []int{2, 3, 1024} {
+		require.NoError(t, s.SetValidatorSlashed(i, true))
+		require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(i, previous+2))
+	}
+	require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(3, previous+1))
+	eligible, flags := state.EligibleValidatorsAndParticipation(s)
+	require.Equal(t, []uint64{1, 2, 1024, 2052}, eligible)
+	require.Len(t, flags, len(s.BeaconConfig().ParticipationWeights()))
+	for i, row := range flags {
+		want := make([]bool, s.ValidatorLength())
+		want[1] = i == int(s.BeaconConfig().TimelySourceFlagIndex)
+		want[2052] = true
+		require.Equal(t, want, row)
+	}
+}
+
 func TestProcessRegistryUpdates(t *testing.T) {
 	runEpochTransitionConsensusTest(t, startingRegistryUpdatesState, expectedRegistryUpdatesState, ProcessRegistryUpdates)
 }
