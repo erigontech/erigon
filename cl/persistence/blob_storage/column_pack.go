@@ -281,7 +281,7 @@ func (s *dataColumnStorageImpl) openPack(slot uint64, root common.Hash) (*pack, 
 
 // EarliestStoredSlot returns the slot of the earliest stored column; found is false when none is stored.
 // The answer is cached: writes lower it in place, removals and prunes that may have touched it force a rescan,
-// and a prune that failed keeps it for a bounded number of calls.
+// and an answer kept after a failed removal or prune is served for a bounded number of calls.
 func (s *dataColumnStorageImpl) EarliestStoredSlot() (slot uint64, found bool, err error) {
 	c := &s.earliest
 	if slot, found, ok, err := c.cached(); ok {
@@ -313,9 +313,11 @@ type earliestCache struct {
 	scanMin uint64
 	// scanRemoved holds the slot ranges that removals touched while scanning: the scan may have read a column that is gone.
 	scanRemoved []slotRange
-	// scanIncomplete marks a scan that could not read some entry, so a later column it found may not be the earliest.
+	// scanIncomplete marks a scan that could not read some entry or overlapped a failed removal, so its answer may
+	// miss an earlier column.
 	scanIncomplete bool
-	// provisional marks a cached answer from an incomplete scan; it is served for rescansLeft more calls.
+	// provisional marks a cached answer from an incomplete scan or kept after a failed removal; it is served for
+	// rescansLeft more calls.
 	provisional bool
 	rescansLeft int
 

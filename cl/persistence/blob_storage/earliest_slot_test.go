@@ -940,17 +940,16 @@ func TestEarliestStoredSlotIgnoresPackedColumnsShadowedByUndecodableLooseFiles(t
 }
 
 func TestEarliestStoredSlotDoesNotOpenThePackOfARootWithAReadableLooseColumn(t *testing.T) {
-	fs := &openHookFs{Fs: afero.NewMemMapFs()}
+	fs := newCountingFs(afero.NewMemMapFs())
 	s := newBatchHarness(t, fs).storage
 	root := common.Hash{1}
 	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(35_123, 1, 2)))
 	writeLoose(t, s, root, 35_123)
-	var opened []string
-	fs.setOnOpen(func(name string) { opened = append(opened, name) })
+	fs.reset()
 
 	requireEarliest(t, s, 35_123)
-	require.Contains(t, opened, "3/"+root.String()+"_0")
-	require.NotContains(t, opened, "3/packs/"+root.String()+packSuffix)
+	require.Contains(t, fs.paths(opOpen), "3/"+root.String()+"_0")
+	require.NotContains(t, fs.paths(opOpen), testPackFile(35_123, root))
 }
 
 type statFailingFs struct {
@@ -1000,18 +999,6 @@ func TestEarliestStoredSlotRetriesAfterAFailedRemovalUncoversAPackedColumn(t *te
 	requireEarliest(t, s, 35_123)
 }
 
-type statHookFs struct {
-	afero.Fs
-	onStat func(name string)
-}
-
-func (f *statHookFs) Stat(name string) (os.FileInfo, error) {
-	if f.onStat != nil {
-		f.onStat(name)
-	}
-	return f.Fs.Stat(name)
-}
-
 func TestEarliestStoredSlotRetriesAnEmptyScanThatOverlapsAFailedRemoval(t *testing.T) {
 	mem := afero.NewMemMapFs()
 	root := common.Hash{1}
@@ -1019,16 +1006,16 @@ func TestEarliestStoredSlotRetriesAnEmptyScanThatOverlapsAFailedRemoval(t *testi
 	for _, idx := range []string{"_0", "_1"} {
 		require.NoError(t, afero.WriteFile(mem, "3/"+root.String()+idx, []byte("x"), 0o644))
 	}
-	fs := &statHookFs{Fs: newRenameFailingFs(mem, syscall.EIO)}
+	require.NoError(t, mem.MkdirAll("4", 0o755))
+	fs := &openHookFs{Fs: newRenameFailingFs(mem, syscall.EIO)}
 	s := newBatchHarness(t, fs).storage
 	removals := 0
-	fs.onStat = func(name string) {
-		if name != "3/"+root.String()+"_1" || removals > 0 {
-			return
+	fs.setOnOpen(func(name string) {
+		if name == "4" && removals == 0 {
+			removals++
+			require.Error(t, s.RemoveColumnSidecars(t.Context(), 35_123, root, 0))
 		}
-		removals++
-		require.Error(t, s.RemoveColumnSidecars(t.Context(), 35_123, root, 0))
-	}
+	})
 
 	for range earliestRescanCalls {
 		_, found, err := s.EarliestStoredSlot()
