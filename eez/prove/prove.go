@@ -237,11 +237,6 @@ func (c *Client) acquire(ctx context.Context) error {
 
 func (c *Client) release() { <-c.lock }
 
-// failed counts a window the prover did not attest.
-func (c *Client) failed() {
-	metrics.GetOrCreateCounter(fmt.Sprintf(`eez_prover_failures_total{attester=%q}`, c.attester)).Inc()
-}
-
 func (c *Client) log() log.Logger {
 	l := c.Logger
 	if l == nil {
@@ -300,16 +295,13 @@ func (c *Client) attempt(ctx context.Context, w *Window, start time.Time) ([]byt
 	proof, sent, err := c.proveOnSession(ctx, w, settlement, start)
 	c.release()
 	if err != nil {
-		c.failed()
 		return nil, err
 	}
 	got, err := attest(proof.Proof, proof.PublicInputsHash, c.attester)
 	if err != nil {
-		c.failed()
 		return nil, err
 	}
 	if got != want {
-		c.failed()
 		return nil, fmt.Errorf("%w: signed %x, the batch's public inputs hash is %x", ErrAttestation, got, want)
 	}
 	metrics.GetOrCreateHistogram(fmt.Sprintf(`eez_prover_attest_seconds{attester=%q}`, c.attester)).ObserveDuration(began)
@@ -379,7 +371,11 @@ var ErrTooLate = errors.New("too late to start a proof request")
 // request can start by start. Each request has per, or with per zero what is
 // left before start, and starts its proof, the Finalize, by start.
 func (c *Client) ProveBy(ctx context.Context, w *Window, start time.Time, per time.Duration) ([]byte, error) {
-	return retry(ctx, start, per, func(ctx context.Context) ([]byte, error) { return c.attempt(ctx, w, start) })
+	proof, err := retry(ctx, start, per, func(ctx context.Context) ([]byte, error) { return c.attempt(ctx, w, start) })
+	if err != nil && (charged(err) || errors.Is(err, ErrAttestation)) {
+		metrics.GetOrCreateCounter(fmt.Sprintf(`eez_prover_failures_total{attester=%q}`, c.attester)).Inc()
+	}
+	return proof, err
 }
 
 // Charged reports a failure of a request its composition answers for: a

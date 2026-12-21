@@ -86,7 +86,7 @@ Prometheus metrics of the EEZ roles, served at the node's metrics endpoint (`--m
 | Name | Type | Labels | Meaning |
 |---|---|---|---|
 | `eez_prover_attest_seconds` | histogram | `attester`: address | From asking for a window's proof to its attestation |
-| `eez_prover_failures_total` | counter | `attester` | Windows the prover did not attest |
+| `eez_prover_failures_total` | counter | `attester` | Windows the prover refused, left unanswered or attested wrongly, each once whatever its retries; not those cancelled because enough other attesters had answered |
 
 ## Attester
 
