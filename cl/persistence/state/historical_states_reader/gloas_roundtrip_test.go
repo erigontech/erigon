@@ -35,6 +35,8 @@ import (
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -697,6 +699,9 @@ func seedHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slot uin
 	defer tx.Rollback()
 
 	zeroHash := make([]byte, 32)
+	for e := range slot / cfg.SlotsPerEpoch {
+		require.NoError(t, tx.Put(kv.RandaoMixes, base_encoding.Encode64ToBytes4(e*cfg.SlotsPerEpoch), zeroHash))
+	}
 	for i := range slot {
 		k := base_encoding.Encode64ToBytes4(i)
 		require.NoError(t, tx.Put(kv.BlockRoot, k, zeroHash))
@@ -708,6 +713,7 @@ func seedHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slot uin
 	require.NoError(t, tx.Put(kv.EpochData, roundedKey, epochDataBuf.Bytes()))
 	require.NoError(t, tx.Put(kv.BalancesDump, dumpKey, compressedBalances))
 	require.NoError(t, tx.Put(kv.EffectiveBalancesDump, dumpKey, compressedEffBalances))
+	require.NoError(t, tx.Put(kv.ValidatorEffectiveBalance, slotKey, listDiff(t, genesisBalances, genesisBalances)))
 	require.NoError(t, tx.Put(kv.IntraRandaoMixes, slotKey, intraRandaoMix))
 	require.NoError(t, tx.Put(kv.ValidatorSlashings, genesisKey, compressedSlashings))
 	require.NoError(t, tx.Put(kv.InactivityScores, genesisKey, compressedInactivity))
@@ -740,6 +746,23 @@ func seedHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slot uin
 	}
 }
 
+func putGloasForkSlotQueues(t *testing.T, tx kv.RwTx, fixture *gloasHistoricalStateFixture, slot uint64) {
+	t.Helper()
+	var diff bytes.Buffer
+	buildersDiff := encodeBuildersRow(t, readerBuilders(), fixture.expectedBuilders)
+	require.NoError(t, tx.Put(kv.Builders, base_encoding.Encode64ToBytes4(slot), buildersDiff))
+
+	diff.Reset()
+	bpwEncoder := base_encoding.NewSSZQueueEncoder[*cltypes.BuilderPendingWithdrawal](func(a, b *cltypes.BuilderPendingWithdrawal) bool { return *a == *b })
+	require.NoError(t, bpwEncoder.WriteDiff(&diff, fixture.expectedBPW))
+	require.NoError(t, tx.Put(kv.BuilderPendingWithdrawals, base_encoding.Encode64ToBytes4(slot), diff.Bytes()))
+
+	diff.Reset()
+	pewEncoder := base_encoding.NewSSZQueueEncoder[*cltypes.Withdrawal](func(a, b *cltypes.Withdrawal) bool { return *a == *b })
+	require.NoError(t, pewEncoder.WriteDiff(&diff, fixture.expectedPEW))
+	require.NoError(t, tx.Put(kv.PayloadExpectedWithdrawals, base_encoding.Encode64ToBytes4(slot), diff.Bytes()))
+}
+
 // TestReadHistoricalState_GloasQueuesBeforeFirstDump uses a fork slot that is
 // not aligned to SlotsPerDump and a pre-fork dump slot above zero, so the
 // pre-fork dump is absent. The state is rebuilt from the full-list diffs
@@ -757,19 +780,7 @@ func TestReadHistoricalState_GloasQueuesBeforeFirstDump(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	var diff bytes.Buffer
-	buildersDiff := encodeBuildersRow(t, readerBuilders(), fixture.expectedBuilders)
-	require.NoError(t, tx.Put(kv.Builders, base_encoding.Encode64ToBytes4(slot), buildersDiff))
-
-	diff.Reset()
-	bpwEncoder := base_encoding.NewSSZQueueEncoder[*cltypes.BuilderPendingWithdrawal](func(a, b *cltypes.BuilderPendingWithdrawal) bool { return *a == *b })
-	require.NoError(t, bpwEncoder.WriteDiff(&diff, fixture.expectedBPW))
-	require.NoError(t, tx.Put(kv.BuilderPendingWithdrawals, base_encoding.Encode64ToBytes4(slot), diff.Bytes()))
-
-	diff.Reset()
-	pewEncoder := base_encoding.NewSSZQueueEncoder[*cltypes.Withdrawal](func(a, b *cltypes.Withdrawal) bool { return *a == *b })
-	require.NoError(t, pewEncoder.WriteDiff(&diff, fixture.expectedPEW))
-	require.NoError(t, tx.Put(kv.PayloadExpectedWithdrawals, base_encoding.Encode64ToBytes4(slot), diff.Bytes()))
+	putGloasForkSlotQueues(t, tx, fixture, slot)
 	require.NoError(t, tx.Commit())
 
 	roTx, err := fixture.db.BeginRo(context.Background())
@@ -934,6 +945,7 @@ func TestReadHistoricalState_GloasValidatorRootUsesProgressiveLayout(t *testing.
 	require.NoError(t, err)
 	require.NotNil(t, reconstructed)
 	require.Equal(t, clparams.GloasVersion, reconstructed.Version())
+	require.Nil(t, reconstructed.GetProposerLookahead(), "only the first Fulu epoch may derive a missing lookahead")
 
 	got, err := reconstructed.Validators().HashSSZProgressive()
 	require.NoError(t, err)
@@ -946,6 +958,19 @@ func TestReadHistoricalState_GloasValidatorRootUsesProgressiveLayout(t *testing.
 	require.NoError(t, err)
 }
 
+func TestReadHistoricalState_MissingRandaoMixRow(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	slot := cfg.SlotsPerEpoch
+	fixture := seedGloasHistoricalState(t, cfg, slot)
+	rw, err := fixture.db.BeginRw(context.Background())
+	require.NoError(t, err)
+	defer rw.Rollback()
+	require.NoError(t, rw.Delete(kv.RandaoMixes, base_encoding.Encode64ToBytes4(0)))
+
+	_, err = fixture.reader.ReadHistoricalState(context.Background(), rw, slot)
+	require.ErrorIs(t, err, ErrRandaoMixUnavailable)
+}
+
 func validatorLeafRoots(t *testing.T, validators *solid.ValidatorSet) [][32]byte {
 	t.Helper()
 	roots := make([][32]byte, validators.Length())
@@ -955,6 +980,107 @@ func validatorLeafRoots(t *testing.T, validators *solid.ValidatorSet) [][32]byte
 		roots[i] = root
 	}
 	return roots
+}
+
+func TestReadHistoricalState_FuluLookaheadWhenGloasStartsInSameEpoch(t *testing.T) {
+	const forkEpoch = 49
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+	cfg.FuluForkEpoch, cfg.GloasForkEpoch = forkEpoch, forkEpoch
+	slot := forkEpoch * cfg.SlotsPerEpoch
+	fixture := seedGloasHistoricalState(t, &cfg, slot)
+	genesis := fixture.reader.genesisState
+
+	n := genesis.ValidatorLength()
+	vt := fixture.reader.validatorTable
+	vt.SetSlot(genesis.Slot())
+	for i := 0; i < n; i += 3 {
+		require.NoError(t, vt.AddSlashed(uint64(i), genesis.Slot(), true))
+	}
+	vt.SetSlot(slot)
+	reader := fixture.reader
+
+	preUpgradeEpochData := &state_accessors.EpochData{
+		TotalActiveBalance:          1_000_000,
+		JustificationBits:           &cltypes.JustificationBits{},
+		CurrentJustifiedCheckpoint:  genesis.CurrentJustifiedCheckpoint(),
+		PreviousJustifiedCheckpoint: genesis.PreviousJustifiedCheckpoint(),
+		FinalizedCheckpoint:         genesis.FinalizedCheckpoint(),
+		BeaconConfig:                &cfg,
+		Version:                     clparams.ElectraVersion,
+	}
+	var epochDataBuf bytes.Buffer
+	require.NoError(t, preUpgradeEpochData.Serialize(&epochDataBuf))
+	effectiveBalances := make([]byte, n*8)
+	for i := range n {
+		binary.LittleEndian.PutUint64(effectiveBalances[i*8:], cfg.MaxEffectiveBalance)
+	}
+
+	tx, err := fixture.db.BeginRw(context.Background())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, tx.Put(kv.EpochData, base_encoding.Encode64ToBytes4(slot), epochDataBuf.Bytes()))
+	putGloasForkSlotQueues(t, tx, fixture, slot)
+	require.NoError(t, tx.Put(kv.EffectiveBalancesDump, base_encoding.Encode64ToBytes4(slot-slot%clparams.SlotsPerDump), compressRawSSZ(t, effectiveBalances)))
+
+	got, err := reader.ReadHistoricalState(context.Background(), tx, slot)
+	require.NoError(t, err)
+	require.Equal(t, clparams.GloasVersion, got.Version())
+	require.NotNil(t, got.GetProposerLookahead())
+	gotLookahead, err := got.GetProposerLookahead().EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	// The pre-Gloas selection rule is the one UpgradeToFulu applies.
+	got.SetVersion(clparams.FuluVersion)
+	require.NoError(t, got.InitProposerLookahead(forkEpoch))
+	want, err := got.GetProposerLookahead().EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, want, gotLookahead)
+
+	got.SetVersion(clparams.GloasVersion)
+	require.NoError(t, got.InitProposerLookahead(forkEpoch))
+	gloasLookahead, err := got.GetProposerLookahead().EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NotEqual(t, want, gloasLookahead, "the setup must tell the Fulu rule from the Gloas rule")
+}
+
+func TestInitFuluProposerLookaheadWhenGloasStartsInSameEpoch(t *testing.T) {
+	const forkEpoch = 259
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+	cfg.FuluForkEpoch, cfg.GloasForkEpoch = forkEpoch, forkEpoch
+
+	_, electraPre, _ := tests.GetElectraRandom()
+	s := state.New(&cfg)
+	require.NoError(t, electraPre.CopyInto(s))
+	for i := 0; i < s.ValidatorLength(); i += 3 {
+		require.NoError(t, s.SetValidatorSlashed(i, true))
+	}
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(s, forkEpoch*cfg.SlotsPerEpoch))
+	require.Equal(t, clparams.GloasVersion, s.Version())
+	want, err := s.GetProposerLookahead().EncodeSSZ(nil)
+	require.NoError(t, err)
+	wantRoot, err := s.HashSSZ()
+	require.NoError(t, err)
+
+	// The setup must tell the Fulu selection rule from the Gloas one.
+	plain, err := s.Copy()
+	require.NoError(t, err)
+	require.NoError(t, plain.InitProposerLookahead(forkEpoch))
+	plainLookahead, err := plain.GetProposerLookahead().EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NotEqual(t, want, plainLookahead)
+
+	reader := NewHistoricalStatesReader(&cfg, nil, nil, state.New(&cfg), nil, nil)
+	got := plain
+	require.NoError(t, reader.initFuluProposerLookahead(got))
+	require.Equal(t, clparams.GloasVersion, got.Version())
+	gotLookahead, err := got.GetProposerLookahead().EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, want, gotLookahead)
+	gotRoot, err := got.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantRoot, gotRoot)
 }
 
 func TestReadHistoricalState_HezePQRegistrations(t *testing.T) {

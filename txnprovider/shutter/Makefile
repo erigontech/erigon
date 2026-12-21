@@ -24,7 +24,7 @@ $(GOBINREL):
 
 $(GOBINREL)/protoc: $(GOBINREL)
 	$(eval PROTOC_TMP := $(shell mktemp -d))
-	curl -sSL https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-$(PROTOC_OS)-$(ARCH).zip -o "$(PROTOC_TMP)/protoc.zip"
+	curl -sSL https://github.com/protocolbuffers/protobuf/releases/download/v37.1/protoc-37.1-$(PROTOC_OS)-$(ARCH).zip -o "$(PROTOC_TMP)/protoc.zip"
 	cd "$(PROTOC_TMP)" && unzip protoc.zip
 	cp "$(PROTOC_TMP)/bin/protoc" "$(GOBIN)"
 	mkdir -p "$(PROTOC_INCLUDE)"
@@ -54,7 +54,7 @@ protoc-clean:
 
 .PHONY: proto
 proto: protoc-clean $(GOBINREL)/protoc $(GOBINREL)/protoc-gen-go
-	PATH="$(GOBIN):$(PATH)" protoc -I=$(PROTO_DIR) --go_out=$(PROTO_DIR) $(PROTO_DIR)/shutter.proto
+	PATH="$(GOBIN):$(PATH)" protoc -I=$(PROTO_DIR) -I=$(PROTOC_INCLUDE) --go_out=$(PROTO_DIR) $(PROTO_DIR)/shutter.proto
 
 .PHONY: contracts
 contracts: $(OPENZEPPELIN) solc abigen
