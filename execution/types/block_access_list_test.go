@@ -210,6 +210,31 @@ func TestBlockAccessListValidateForBlockBoundsIndices(t *testing.T) {
 	}
 }
 
+func TestDecodeBlockAccessListSidecarForBlockHashesLargeBAL(t *testing.T) {
+	bal := make(BlockAccessList, 2000)
+	for i := range bal {
+		binary.BigEndian.PutUint32(bal[i].Address[:], uint32(i+1))
+		bal[i].StorageReads = []common.Hash{{1}}
+	}
+	raw, err := EncodeBlockAccessListBytes(bal)
+	if err != nil {
+		t.Fatalf("encode BAL: %v", err)
+	}
+	if len(raw) < balHashWhileDecodingBytes {
+		t.Fatalf("BAL of %d bytes does not reach the concurrent hash", len(raw))
+	}
+	sidecar, err := DecodeBlockAccessListSidecarForBlock(raw, 60_000_000, 1)
+	if err != nil {
+		t.Fatalf("decode BAL sidecar: %v", err)
+	}
+	if cached := sidecar.hash.Load(); cached == nil || *cached != crypto.Keccak256Hash(raw) {
+		t.Fatalf("cached hash = %v, want %s", cached, crypto.Keccak256Hash(raw))
+	}
+	if _, err := DecodeBlockAccessListSidecarForBlock(raw[:len(raw)-1], 60_000_000, 1); err == nil {
+		t.Fatal("decoded a truncated BAL")
+	}
+}
+
 func TestBlockAccessListSidecarMemoizesHash(t *testing.T) {
 	raw, err := EncodeBlockAccessListBytes(BlockAccessList{{
 		Address: common.Address{1},

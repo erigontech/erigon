@@ -53,7 +53,7 @@ func DecodeBlockAccessListSidecarOwned(data []byte) (*BlockAccessListSidecar, er
 
 // DecodeBlockAccessListSidecarForHeader takes ownership of data and bounds decoded items by the block gas limit.
 func DecodeBlockAccessListSidecarForHeader(data []byte, gasLimit uint64) (*BlockAccessListSidecar, error) {
-	return decodeBlockAccessListSidecar(data, &blockAccessListDecodeBudget{
+	return decodeBlockAccessListSidecarHashed(data, &blockAccessListDecodeBudget{
 		remaining: gasLimit / BalItemCost,
 		maxIndex:  math.MaxUint32,
 	})
@@ -61,10 +61,29 @@ func DecodeBlockAccessListSidecarForHeader(data []byte, gasLimit uint64) (*Block
 
 // DecodeBlockAccessListSidecarForBlock also bounds change indices by the transaction count and takes ownership of data.
 func DecodeBlockAccessListSidecarForBlock(data []byte, gasLimit uint64, txCount int) (*BlockAccessListSidecar, error) {
-	return decodeBlockAccessListSidecar(data, &blockAccessListDecodeBudget{
+	return decodeBlockAccessListSidecarHashed(data, &blockAccessListDecodeBudget{
 		remaining: gasLimit / BalItemCost,
 		maxIndex:  uint64(txCount) + 1,
 	})
+}
+
+// balHashWhileDecodingBytes is the size from which a BAL decoded for a header is hashed on another core as it decodes.
+const balHashWhileDecodingBytes = 64 << 10
+
+// decodeBlockAccessListSidecarHashed is for a BAL checked against a header hash, which takes as long as the decode.
+func decodeBlockAccessListSidecarHashed(data []byte, budget *blockAccessListDecodeBudget) (*BlockAccessListSidecar, error) {
+	if len(data) < balHashWhileDecodingBytes {
+		return decodeBlockAccessListSidecar(data, budget)
+	}
+	hash := make(chan common.Hash, 1)
+	go func() { hash <- crypto.Keccak256Hash(data) }()
+	sidecar, err := decodeBlockAccessListSidecar(data, budget)
+	h := <-hash
+	if err != nil {
+		return nil, err
+	}
+	sidecar.hash.Store(&h)
+	return sidecar, nil
 }
 
 func decodeBlockAccessListSidecar(data []byte, budget *blockAccessListDecodeBudget) (*BlockAccessListSidecar, error) {
