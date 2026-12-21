@@ -6,9 +6,29 @@ reachable and in what order, which is the half Lean cannot express: there is no
 wait with no exit". Crash and restart are ordinary actions here, so the
 interleavings a restart produces are explored rather than soaked for.
 
+## Naming
+
+A module is named for the entity whose states it covers and the question it
+answers, never "lifecycle": a file has one, so does a namespace, a dependency, a
+(type, range) and the manifest, so the word picks out a shape rather than a
+subject. `FirstManifestPublish` covers per-file import states because the
+question — whether the first advertisement is ever made — is answered by them.
+
+The shape repeats, and so does the property. "Every entry has an exit" is
+`GateAlwaysDecides` here; it is also what a (type, range) needs when it becomes
+visible, what a namespace needs when it is torn down, and what a name removed
+locally needs when nothing can refetch it. Each of those is a module worth
+having, and each will want that same property under a different name.
+
+What has states here and is not yet modelled: the namespace teardown order
+(refusal recorded, offer withdrawn, writing stopped, files gone), a dependency
+resolved as held / fetched / produced, visibility entry and exit per
+(type, range), and anything about the archive — belief against residency,
+leases, the retention frontier.
+
 ## What is modelled
 
-`Lifecycle.tla` — the storage file lifecycle as the sweep driver
+`FirstManifestPublish.tla` — the storage file lifecycle as the sweep driver
 (`node/components/storage/lifecycle/driver.go`) and the first-publish gate
 (`node/components/storage/initial_validation_watcher.go`) run it.
 
@@ -21,7 +41,7 @@ interleavings a restart produces are explored rather than soaked for.
   Indexed file returns as Downloaded and the gate starts waiting again.
 - The gate's exits, with the pause exit behind `StuckPauseFix`.
 
-`Lifecycle_Defect_NoPauseExit.cfg` sets `StuckPauseFix = FALSE`, which is the
+`FirstManifestPublish_Defect_NoPauseExit.cfg` sets `StuckPauseFix = FALSE`, which is the
 gate before that exit existed. TLC reports a `GateAlwaysDecides` violation there
 — the defect `0944e080b8` fixed, as a counterexample in a second rather than a
 16-hour soak and a 45G reproducer.
@@ -60,9 +80,9 @@ changing.
 
 | Model | Result |
 |---|---|
-| `Lifecycle` | no error, 11,296 states |
-| `Lifecycle_Defect_NoPauseExit` | `GateAlwaysDecides` violated |
-| `Lifecycle_Defect_UntrackedRefetch` | `GateAlwaysDecides` violated |
+| `FirstManifestPublish` | no error, 11,296 states |
+| `FirstManifestPublish_Defect_NoPauseExit` | `GateAlwaysDecides` violated |
+| `FirstManifestPublish_Defect_UntrackedRefetch` | `GateAlwaysDecides` violated |
 
 The third one is worth reading closely, because it is what the retracted
 starvation claim turns into once the cause is modelled. The gate's self-healing

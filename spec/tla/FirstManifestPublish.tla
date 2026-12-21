@@ -1,4 +1,4 @@
----------------------------- MODULE Lifecycle ----------------------------
+---------------------------- MODULE FirstManifestPublish ----------------------------
 (***************************************************************************)
 (* The storage file lifecycle, as the sweep driver and the first-publish    *)
 (* gate run it. The rules this module carries are about reachable states    *)
