@@ -412,32 +412,42 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 }
 
 // ReadPQRegistrations loads the PQ registration lists at the slot: the last full row at or before the slot, searching
-// back to its dump slot, with the diff rows after it applied in slot order. At a slot without a block the lists are the
-// ones after the last block before it, without the epoch processing of the slots in between.
+// back to its dump slot, with the diff rows after it applied in slot order. Each row must be the row that its
+// successor names as its previous row. At a slot without a block the lists are the ones after the last block before
+// it, without the epoch processing of the slots in between.
 func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *solid.PQRegistrations) error {
 	dumpSlot := slot - slot%clparams.SlotsPerDump
-	var diffs []state_accessors.PQRegistrationsDiff
+	var diffs []base_encoding.PQRegistrationsDiff
+	var successorSlot, expectedSlot, lastRowSlot uint64
 	for currSlot := slot; ; currSlot-- {
 		row, err := kvGetter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(currSlot))
 		if err != nil {
 			return err
 		}
 		if len(row) != 0 {
-			switch row[0] {
-			case base_encoding.PQRegistrationsRowDiff:
-				diffs = append(diffs, state_accessors.PQRegistrationsDiff{Slot: currSlot, Payload: row})
-			case base_encoding.PQRegistrationsRowFull:
+			kind, previousSlot, _, err := base_encoding.ParsePQRegistrationsRow(row)
+			if err != nil {
+				return fmt.Errorf("%w: table %s slot %d: %w", state_accessors.ErrHistoryRebuildRequired, kv.PQRegistrations, currSlot, err)
+			}
+			if len(diffs) > 0 && currSlot != expectedSlot {
+				return fmt.Errorf("%w: PQ registrations row at slot %d names slot %d as its previous row, found slot %d", state_accessors.ErrHistoryRebuildRequired, successorSlot, expectedSlot, currSlot)
+			}
+			if len(diffs) == 0 {
+				lastRowSlot = currSlot
+			}
+			if kind == base_encoding.PQRegistrationsRowDiff {
+				diffs = append(diffs, base_encoding.PQRegistrationsDiff{Slot: currSlot, Payload: row})
+				successorSlot, expectedSlot = currSlot, previousSlot
+			} else {
 				sszEnc, err := base_encoding.DecompressPQRegistrationsRow(row)
 				if err != nil {
 					return fmt.Errorf("%w: full PQ registrations row at slot %d: %w", state_accessors.ErrHistoryRebuildRequired, currSlot, err)
 				}
 				slices.Reverse(diffs)
-				if err := state_accessors.ApplyPQRegistrationsRows(sszEnc, diffs, out); err != nil {
+				if err := base_encoding.ApplyPQRegistrationsRows(sszEnc, diffs, out); err != nil {
 					return fmt.Errorf("PQ registrations from the full row at slot %d: %w", currSlot, err)
 				}
-				return nil
-			default:
-				return fmt.Errorf("%w: unknown row kind %d in table %s at slot %d", state_accessors.ErrHistoryRebuildRequired, row[0], kv.PQRegistrations, currSlot)
+				return checkNextPQRegistrationsRowLink(kvGetter, slot, lastRowSlot)
 			}
 		}
 		if currSlot == dumpSlot {
@@ -445,6 +455,30 @@ func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *so
 		}
 	}
 	return fmt.Errorf("%w: missing full row from table %s at slot %d", state_accessors.ErrHistoryRebuildRequired, kv.PQRegistrations, dumpSlot)
+}
+
+// checkNextPQRegistrationsRowLink finds the first row after the slot, up to the next dump slot. A row that names a
+// row at or before the slot other than lastRowSlot shows that the row at the slot, or after it, is lost.
+func checkNextPQRegistrationsRowLink(kvGetter state_accessors.GetValFn, slot, lastRowSlot uint64) error {
+	nextDumpSlot := slot - slot%clparams.SlotsPerDump + clparams.SlotsPerDump
+	for next := slot + 1; next <= nextDumpSlot; next++ {
+		row, err := kvGetter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(next))
+		if err != nil {
+			return err
+		}
+		if len(row) == 0 {
+			continue
+		}
+		_, previousSlot, _, err := base_encoding.ParsePQRegistrationsRow(row)
+		if err != nil {
+			return fmt.Errorf("%w: table %s slot %d: %w", state_accessors.ErrHistoryRebuildRequired, kv.PQRegistrations, next, err)
+		}
+		if previousSlot <= slot && previousSlot != lastRowSlot {
+			return fmt.Errorf("%w: PQ registrations row at slot %d names slot %d as its previous row, the last row at or before slot %d is at slot %d", state_accessors.ErrHistoryRebuildRequired, next, previousSlot, slot, lastRowSlot)
+		}
+		return nil
+	}
+	return nil
 }
 
 func (r *HistoricalStatesReader) readHistoryHashVector(tx kv.Tx, kvGetter state_accessors.GetValFn, genesisVector solid.HashVectorSSZ, slot, size uint64, table string, out solid.HashVectorSSZ) (err error) {
