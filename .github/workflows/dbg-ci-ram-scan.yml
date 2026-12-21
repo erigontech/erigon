@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [base, fix]
+        side: [base]
         commitment_mode: [parallel, v3]
         rep: [1, 2]
     runs-on: ubuntu-latest
@@ -22,18 +22,18 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
-      - name: Use the base fixtures
-        if: matrix.side == 'base'
-        run: |
-          sed -i 's/^\tconst n = 4096$/\tconst n = 1_000_000/' cl/persistence/base_encoding/pq_registrations_diff_test.go
-          sed -i 's/^\t\t\tcase op < 9 \&\& len(models) < 8:$/\t\t\tcase op < 9:/' cl/phase1/core/state/pq_registration_test.go
-          git diff --stat
       - uses: ./.github/actions/setup-erigon
         with:
           cleanup-space: true
           build-cache-extra-key: consensus-commitment-${{ matrix.commitment_mode }}
           ramdisk: true
           cache-namespace: test-all-erigon-race
+      - name: Use the base fixtures
+        if: matrix.side == 'base'
+        run: |
+          sed -i 's/^\tconst n = 4096$/\tconst n = 1_000_000/' cl/persistence/base_encoding/pq_registrations_diff_test.go
+          sed -i 's/^\t\t\tcase op < 9 \&\& len(models) < 8:$/\t\t\tcase op < 9:/' cl/phase1/core/state/pq_registration_test.go
+          git diff --stat
       - name: Cache ssz_specs tarball
         uses: actions/cache@v6
         with:
@@ -61,24 +61,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [base, fix]
+        side: [base]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
           persist-credentials: false
+      - uses: ./.github/actions/setup-erigon
+        with:
+          cleanup-space: true
+          ramdisk: true
+          cache-namespace: test-all-erigon-race
       - name: Use the base fixtures
         if: matrix.side == 'base'
         run: |
           sed -i 's/^\tconst n = 4096$/\tconst n = 1_000_000/' cl/persistence/base_encoding/pq_registrations_diff_test.go
           sed -i 's/^\t\t\tcase op < 9 \&\& len(models) < 8:$/\t\t\tcase op < 9:/' cl/phase1/core/state/pq_registration_test.go
           git diff --stat
-      - uses: ./.github/actions/setup-erigon
-        with:
-          cleanup-space: true
-          ramdisk: true
-          cache-namespace: test-all-erigon-race
       - name: Peak RSS and time per test and package
         env:
           CGO_CFLAGS: -D__BLST_PORTABLE__
