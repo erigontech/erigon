@@ -19,6 +19,7 @@ package caplin1
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -205,6 +206,93 @@ func TestCaplinChecksStoredRootAgainstSuppliedDevGenesis(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
+	caplinStartCase(t, "stored_genesis_time", func(t *testing.T) {
+		dirs := datadir.New(t.TempDir())
+		_, supplied := embeddedGenesis(t, "sepolia")
+		stored, err := supplied.Copy()
+		require.NoError(t, err)
+		storedTime := stored.GenesisTime()
+		supplied.SetGenesisTime(storedTime + 1)
+
+		genesisDB := genesisdb.NewGenesisDB(stored.BeaconConfig(), dirs.CaplinGenesis)
+		require.NoError(t, genesisDB.Initialize(stored))
+
+		configPath := filepath.Join(dirs.DataDir, "config.yaml")
+		genesisStatePath := filepath.Join(dirs.DataDir, "genesis.ssz")
+		require.NoError(t, os.WriteFile(configPath, []byte("PRESET_BASE: mainnet\n"), 0o600))
+		stateBytes, err := supplied.EncodeSSZ(nil)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(genesisStatePath, stateBytes, 0o600))
+
+		var listenConfig net.ListenConfig
+		listener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		apiAddress := listener.Addr().String()
+		require.NoError(t, listener.Close())
+
+		clparams.ConfigurableCheckpointsURLs = nil
+		config := clparams.CaplinConfig{
+			CustomConfigPath:       configPath,
+			CustomGenesisStatePath: genesisStatePath,
+			CaplinDiscoveryAddr:    "127.0.0.1",
+			CaplinDisableQUIC:      true,
+			LocalDiscovery:         true,
+			SentinelAddr:           "127.0.0.1",
+			BootstrapNodes:         []string{},
+			StaticPeers:            []string{},
+		}
+		config.BeaconAPIRouter.Active = true
+		config.BeaconAPIRouter.Beacon = true
+		config.BeaconAPIRouter.Protocol = "tcp"
+		config.BeaconAPIRouter.Address = apiAddress
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		runErr := make(chan error, 1)
+		go func() {
+			runErr <- RunCaplinService(ctx, nil, config, dirs, nil, nil, nil, semaphore.NewWeighted(1))
+		}()
+
+		var gotTime uint64
+		var exited error
+		require.Eventually(t, func() bool {
+			select {
+			case exited = <-runErr:
+				return false
+			default:
+			}
+			client := http.Client{Timeout: 500 * time.Millisecond}
+			request, requestErr := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+apiAddress+"/eth/v1/beacon/genesis", nil)
+			if requestErr != nil {
+				return false
+			}
+			response, requestErr := client.Do(request)
+			if requestErr != nil {
+				return false
+			}
+			defer response.Body.Close()
+			if response.StatusCode != http.StatusOK {
+				return false
+			}
+			var body struct {
+				Data struct {
+					GenesisTime uint64 `json:"genesis_time,string"`
+				} `json:"data"`
+			}
+			if json.NewDecoder(response.Body).Decode(&body) != nil {
+				return false
+			}
+			gotTime = body.Data.GenesisTime
+			return true
+		}, 20*time.Second, 100*time.Millisecond)
+		require.Nil(t, exited)
+		cancel()
+		require.ErrorIs(t, <-runErr, context.Canceled)
+		require.Equal(t, storedTime, gotTime)
+	})
 }
 
 func hoodiGenesisSample(t *testing.T, changedByte int) *state.CachingBeaconState {

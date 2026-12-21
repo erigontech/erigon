@@ -1272,6 +1272,28 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 		}
 	}
 	checkName := config.ExplicitChain || (!config.GenesisFromFile && effective != "")
+	if checkName && !config.ExplicitChain && identity.Kind == chainidentity.Custom && identity.Name == "" {
+		spec, err := chainspec.ChainSpecByName(effective)
+		if err != nil {
+			return identity, err
+		}
+		storedConfig, err := rawdb.ReadChainConfig(tx, identity.Hash)
+		if err != nil {
+			return identity, err
+		}
+		if storedConfig == nil {
+			saved, readErr := rawdb.ReadGenesis(tx)
+			if readErr != nil {
+				return identity, readErr
+			}
+			if saved != nil {
+				storedConfig = saved.Config
+			}
+		}
+		if storedConfig == nil || storedConfig.ChainID == nil || spec.Config == nil || spec.Config.ChainID == nil || !storedConfig.ChainID.Eq(spec.Config.ChainID) {
+			checkName = false
+		}
+	}
 	if checkName {
 		identity = identity.WithExplicitName(effective)
 	}

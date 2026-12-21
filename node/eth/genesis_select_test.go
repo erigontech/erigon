@@ -562,6 +562,48 @@ func TestUnnamedMainnetInitStartsAsMainnetWithoutChainFlag(t *testing.T) {
 	require.Equal(t, chainspec.Mainnet.Name, cfg.Snapshot.ChainName)
 }
 
+func TestUnnamedMainnetGenesisWithPrivateChainIDStaysCustom(t *testing.T) {
+	for _, reset := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reset_%t", reset), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			genesis := NamedGenesisForTest(chainspec.Mainnet, "")
+			genesis.Config.ChainID = uint256.NewInt(1337)
+
+			first := DiskConfigForTest(dirs)
+			ParseStartFlagsForTest(t, first, chainspec.Mainnet.Name, false, GenesisFileFlagForTest(t, dirs, genesis), "--downloader.api.addr=127.0.0.1:1")
+			require.True(t, first.GenesisFromFile)
+			require.Empty(t, first.Genesis.Config.ChainName)
+			firstDB := IdentityDBForTest(t, dirs)
+			_, block, err := setupGenesis(firstDB, first, dirs, log.New(), nil)
+			require.NoError(t, err)
+			require.Equal(t, chainspec.Mainnet.GenesisHash, block.Hash())
+			require.NoError(t, firstDB.View(t.Context(), func(tx kv.Tx) error {
+				stored, readErr := rawdb.ReadChainConfig(tx, block.Hash())
+				require.NoError(t, readErr)
+				require.Empty(t, stored.ChainName)
+				require.Equal(t, uint64(1337), stored.ChainID.Uint64())
+				return nil
+			}))
+			firstDB.Close()
+
+			if reset {
+				ResetStartupStateForTest(t, dirs, block.Hash())
+			}
+
+			second := DiskConfigForTest(dirs)
+			second.KeepStoredChainConfig = false
+			ParseStartArgsForTest(t, second, "--nodiscover", "--downloader.api.addr=127.0.0.1:1")
+			secondDB := IdentityDBForTest(t, dirs)
+			chainConfig, _, err := setupGenesis(secondDB, second, dirs, log.New(), nil)
+			require.NoError(t, err)
+			require.Empty(t, chainConfig.ChainName)
+			require.Equal(t, uint64(1337), chainConfig.ChainID.Uint64())
+			CheckGenesisForTest(t, secondDB, block.Hash(), genesis)
+			secondDB.Close()
+		})
+	}
+}
+
 func TestStartUsesStoredSpecWithoutCanonicalGenesis(t *testing.T) {
 	t.Run("sepolia", func(t *testing.T) {
 		dirs := datadir.New(t.TempDir())

@@ -312,11 +312,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			return err
 		}
 	}
-	if genesisState == nil {
-		genesisState, err = genesisdb.DecodeGenesisState(beaconConfig, genesisBytes)
-		if err != nil {
-			return err
-		}
+	genesisState, err = genesisdb.DecodeGenesisState(beaconConfig, genesisBytes)
+	if err != nil {
+		return err
 	}
 
 	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisState)
