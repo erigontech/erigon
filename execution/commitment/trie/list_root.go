@@ -172,17 +172,19 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 	return h.stack[0].hash()
 }
 
-// sumManyParallel is keccak.SumMany256 with groups of one kernel's lanes spread over cores. The goroutines get copies
-// of msgs and out, so that the caller's arrays stay on its stack.
+// sumManyParallel is keccak.SumMany256 with groups of messages spread over cores. A group fills one kernel's lanes
+// only when there are enough messages for every core: a lane is cheaper than a core, but an idle core costs more.
+// The goroutines get copies of msgs and out, so that the caller's arrays stay on its stack.
 func sumManyParallel(msgs [][]byte, out [][32]byte) {
-	lanes := keccak.SumManyLanes()
+	procs := runtime.GOMAXPROCS(0)
+	group := max(1, min(keccak.SumManyLanes(), len(msgs)/procs))
 	in, sums := slices.Clone(msgs), make([][32]byte, len(msgs))
 	var next atomic.Int64
 	var wg sync.WaitGroup
-	for range min(runtime.GOMAXPROCS(0), (len(in)+lanes-1)/lanes) {
+	for range min(procs, (len(in)+group-1)/group) {
 		wg.Go(func() {
-			for i := int(next.Add(int64(lanes))) - lanes; i < len(in); i = int(next.Add(int64(lanes))) - lanes {
-				j := min(i+lanes, len(in))
+			for i := int(next.Add(int64(group))) - group; i < len(in); i = int(next.Add(int64(group))) - group {
+				j := min(i+group, len(in))
 				keccak.SumMany256(in[i:j], sums[i:j])
 			}
 		})
