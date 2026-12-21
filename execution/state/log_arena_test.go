@@ -207,6 +207,31 @@ func TestLogBufferBytesMatchEntries(t *testing.T) {
 	}
 }
 
+// The LOG opcode allocates no data and appends it, so the growth an entry gets while
+// live must count, after reset and after truncate.
+func TestLogBufferBytesCountDataAppendedAfterAlloc(t *testing.T) {
+	t.Parallel()
+
+	ts := New(nil)
+	ts.WithTxContext(1, 0)
+	snap := ts.PushSnapshot()
+	for range 2 {
+		lp := ts.AllocLog(common.HexToAddress("0x1"), 0, 0)
+		lp.Data = append(lp.Data, make([]byte, 64*1024)...)
+	}
+	ts.RevertToSnapshot(snap, nil)
+	lp := ts.AllocLog(common.HexToAddress("0x1"), 0, 0)
+	lp.Data = append(lp.Data[:0], make([]byte, 128*1024)...)
+	ts.Reset()
+
+	held := 0
+	for _, lp := range releasedLogs(ts) {
+		held += cap(lp.Topics)*length.Hash + cap(lp.Data)
+	}
+	require.GreaterOrEqual(t, held, (64+128)*1024)
+	require.Equal(t, held, ts.logs.bufferBytes)
+}
+
 // A block of large logs is what reuse is for: the transactions run one after
 // another, so one buffer serves them all instead of one per transaction.
 func TestLogPoolReusesLargeDataAcrossTxs(t *testing.T) {

@@ -49,7 +49,7 @@ const (
 // truncate, so what it holds follows the largest transaction.
 type logArena struct {
 	entries      types.Logs // the block so far, in order; past len, released entries alloc reuses
-	bufferBytes  int        // Topics and Data all entries hold, released ones included
+	bufferBytes  int        // Topics and Data the released entries hold; live ones are summed on release, as callers may grow Data
 	indexInBlock uint
 	folded       int // entries[:folded] are already in the block aggregate
 }
@@ -65,9 +65,9 @@ func (a *logArena) alloc(addr common.Address, txIndex, numTopics, dataSize int) 
 		lp = new(types.Log)
 		a.entries[n] = lp
 	}
+	a.bufferBytes -= entryBytes(lp)
 	topics := slices.Grow(lp.Topics[:0], numTopics)
 	data := slices.Grow(lp.Data[:0], dataSize)
-	a.bufferBytes += (cap(topics)-cap(lp.Topics))*length.Hash + cap(data) - cap(lp.Data)
 	*lp = types.Log{
 		Address: addr,
 		Topics:  topics[:numTopics],
@@ -88,6 +88,7 @@ func (a *logArena) reset() {
 		*a = logArena{}
 		return
 	}
+	a.bufferBytes += runBytes(a.entries)
 	a.indexInBlock = 0
 	a.folded = 0
 	a.entries = a.entries[:0]
@@ -96,13 +97,25 @@ func (a *logArena) reset() {
 // truncate releases the entries past the first n for reuse.
 func (a *logArena) truncate(n int) {
 	if n < len(a.entries) {
+		a.bufferBytes += runBytes(a.entries[n:])
 		a.indexInBlock -= uint(len(a.entries) - n)
 		a.entries = a.entries[:n]
 		a.folded = min(a.folded, n)
 	}
 }
 
-func (a *logArena) keptBytes() int { return cap(a.entries)*logEntryBytes + a.bufferBytes }
+func (a *logArena) keptBytes() int {
+	return cap(a.entries)*logEntryBytes + a.bufferBytes + runBytes(a.entries)
+}
+
+func entryBytes(lp *types.Log) int { return cap(lp.Topics)*length.Hash + cap(lp.Data) }
+
+func runBytes(run types.Logs) (n int) {
+	for _, lp := range run {
+		n += entryBytes(lp)
+	}
+	return n
+}
 
 // forTx returns the entries txIndex emitted, owned by the arena. They are held
 // in one run rather than grouped, and a transaction's own are the tail of it, so
