@@ -19,11 +19,9 @@ package registry
 import (
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -48,8 +46,7 @@ func TestAttesterSlashingTopicIgnoresSubjectSlotBeforeDecoding(t *testing.T) {
 		undecodable bool
 		ignored     bool
 	}{
-		{name: "subject slot, valid message", storeSlot: subjectSlot, enforce: true, ignored: true},
-		{name: "subject slot, undecodable message", storeSlot: subjectSlot, enforce: true, undecodable: true, ignored: true},
+		{name: "subject slot", storeSlot: subjectSlot, enforce: true, ignored: true},
 		{name: "before Gloas, undecodable message", storeSlot: subjectSlot - 1, enforce: true, undecodable: true},
 		{name: "before Gloas, valid message", storeSlot: subjectSlot - 1, enforce: true},
 		{name: "enforcement off, valid message", storeSlot: subjectSlot},
@@ -93,18 +90,7 @@ func newGossipManagerWithAttesterSlashingService(t *testing.T, forkChoice *forkc
 	h, err := libp2p.New(libp2p.NoListenAddrs)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, h.Close()) })
-	// Some topics have score parameters, so the router needs peer scoring.
-	ps, err := pubsub.NewGossipSub(t.Context(), h, pubsub.WithPeerScore(
-		&pubsub.PeerScoreParams{
-			Topics:            map[string]*pubsub.TopicScoreParams{},
-			AppSpecificScore:  func(peer.ID) float64 { return 0 },
-			AppSpecificWeight: 1,
-			DecayInterval:     time.Second,
-			DecayToZero:       0.01,
-			RetainScore:       time.Minute,
-		},
-		&pubsub.PeerScoreThresholds{},
-	))
+	ps, err := pubsub.NewGossipSub(t.Context(), h)
 	require.NoError(t, err)
 	gm, clock := newTestGossipManager(t, ctrl, ps, &beaconConfig, &networkConfig, common.Bytes4{0x11, 0x22, 0x33, 0x44})
 

@@ -159,6 +159,7 @@ type ForkChoiceStorageWriter interface {
 	BeginPendingPayloadEnvelope(common.Hash) func()
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error
 	OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test bool) error
+	OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error
 	OnBlock(
 		ctx context.Context,
 		block *cltypes.SignedBeaconBlock,

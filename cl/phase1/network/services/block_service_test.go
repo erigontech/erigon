@@ -130,6 +130,10 @@ func (c *doneObservedContext) Done() <-chan struct{} {
 }
 
 func (s attesterSlashingErrorStore) OnAttesterSlashing(*cltypes.AttesterSlashing, bool) error {
+	return errors.New("a block's slashing must use OnBlockAttesterSlashing")
+}
+
+func (s attesterSlashingErrorStore) OnBlockAttesterSlashing(*cltypes.AttesterSlashing) error {
 	return s.err
 }
 
@@ -2647,7 +2651,7 @@ func serviceJob(t *testing.T, service *blockService, root [32]byte) *blockJob {
 	return job.(*blockJob)
 }
 
-func singleIndexGossipSlashing() *cltypes.AttesterSlashing {
+func newTestAttesterSlashing() *cltypes.AttesterSlashing {
 	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
 	slashing.Attestation_1.AttestingIndices.Append(1)
 	slashing.Attestation_2.AttestingIndices.Append(1)
@@ -2668,7 +2672,7 @@ func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			service, child, fcu, parentRoot, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
 				for range test.slashings {
-					block.Block.Body.AttesterSlashings.Append(singleIndexGossipSlashing())
+					block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
 				}
 			})
 			fcu.RejectsAttesterSlashingsFn = func(slot uint64) bool { return test.enforced && slot == child.Block.Slot }
@@ -2689,7 +2693,7 @@ func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
 
 func TestBlockServiceGossipIgnoreWinsOverAttesterSlashings(t *testing.T) {
 	service, child, fcu, _, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
-		block.Block.Body.AttesterSlashings.Append(singleIndexGossipSlashing())
+		block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
 	})
 	fcu.RejectsAttesterSlashingsFn = func(uint64) bool { return true }
 
