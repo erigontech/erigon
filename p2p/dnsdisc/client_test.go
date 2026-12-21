@@ -23,13 +23,17 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/davecgh/go-spew/spew"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -102,6 +106,89 @@ func TestClientSyncTreeBadNode(t *testing.T) {
 	wantErr := nameError{name: "INDMVBZEEQ4ESVYAKGIYU74EAA.n", err: entryError{typ: "enr", err: errInvalidENR}}
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("expected sync error %q, got %q", wantErr, err)
+	}
+}
+
+func TestClientUsesSystemResolver(t *testing.T) {
+	require.Same(t, net.DefaultResolver, NewClient(Config{}).cfg.Resolver)
+}
+
+func TestClientLooksUpRootedNames(t *testing.T) {
+	nodes := testNodes(testKeys(3))
+	for _, domain := range []string{"n", "nodes.example.org"} {
+		tree, _ := makeTestTree(domain, nodes, nil)
+		c := NewClient(Config{Resolver: newMapResolver(tree.ToTXT(domain)), Logger: log.New()})
+		for _, urlDomain := range []string{domain, domain + "."} {
+			t.Run(urlDomain, func(t *testing.T) {
+				_, url := makeTestTree(urlDomain, nodes, nil)
+				synced, err := c.SyncTree(url)
+				require.NoError(t, err)
+				require.ElementsMatch(t, nodes, synced.Nodes())
+			})
+		}
+	}
+}
+
+type resolverFunc func(ctx context.Context, name string) ([]string, error)
+
+func (f resolverFunc) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	return f(ctx, name)
+}
+
+// net.Resolver waits 5 seconds for each silent nameserver and asks at most three.
+func TestClientTimeoutCoversSilentNameservers(t *testing.T) {
+	nodes := testNodes(testKeys(3))
+	tree, url := makeTestTree("n", nodes, nil)
+	records := newMapResolver(tree.ToTXT("n"))
+	for silent := range 3 {
+		t.Run(fmt.Sprint(silent), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				resolver := resolverFunc(func(ctx context.Context, name string) ([]string, error) {
+					select {
+					case <-time.After(time.Duration(silent) * 5 * time.Second):
+						return records.LookupTXT(ctx, name)
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				})
+				synced, err := NewClient(Config{Resolver: resolver, Logger: log.New()}).SyncTree(url)
+				require.NoError(t, err)
+				require.ElementsMatch(t, nodes, synced.Nodes())
+			})
+		})
+	}
+}
+
+func TestClientNegativeCache(t *testing.T) {
+	_, url := makeTestTree("n", nil, nil)
+	for name, tc := range map[string]struct {
+		err       error
+		cachedFor time.Duration
+	}{
+		"not found": {&net.DNSError{IsNotFound: true}, 5 * time.Minute},
+		"servfail":  {&net.DNSError{IsTemporary: true}, 30 * time.Second},
+		"timeout":   {&net.DNSError{IsTimeout: true}, 30 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lookups := 0
+			c := NewClient(Config{Logger: log.New(), Resolver: resolverFunc(func(context.Context, string) ([]string, error) {
+				lookups++
+				return nil, tc.err
+			})})
+			clock := new(mclock.Simulated)
+			c.clock = clock
+			sync := func() int {
+				_, err := c.SyncTree(url)
+				require.ErrorIs(t, err, tc.err)
+				return lookups
+			}
+
+			require.Equal(t, 1, sync())
+			clock.Run(tc.cachedFor - time.Nanosecond)
+			require.Equal(t, 1, sync())
+			clock.Run(time.Nanosecond)
+			require.Equal(t, 2, sync())
+		})
 	}
 }
 
@@ -465,6 +552,10 @@ func (mr mapResolver) add(m map[string]string) {
 }
 
 func (mr mapResolver) LookupTXT(_ context.Context, name string) ([]string, error) {
+	name, rooted := strings.CutSuffix(name, ".")
+	if !rooted {
+		return nil, fmt.Errorf("lookup of %q depends on the search list", name)
+	}
 	if record, ok := mr[name]; ok {
 		return []string{record}, nil
 	}

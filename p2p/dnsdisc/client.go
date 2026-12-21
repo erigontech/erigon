@@ -67,13 +67,14 @@ type Config struct {
 	CacheLimit      int                // maximum number of cached records (default 1000)
 	RateLimit       float64            // maximum DNS requests / second (default 3)
 	NegTTLTransient time.Duration      // negative cache TTL for transient DNS errors (default 30s)
-	NegTTLNXDomain  time.Duration      // negative cache TTL for NXDOMAIN responses (default 5min)
+	NegTTLNXDomain  time.Duration      // negative cache TTL for missing names or TXT records (default 5min)
 	ValidSchemes    enr.IdentityScheme // acceptable ENR identity schemes (default enode.ValidSchemes)
 	Resolver        Resolver           // the DNS resolver to use (defaults to system DNS)
 	Logger          log.Logger         // destination of client log messages (defaults to root logger)
 }
 
-// Resolver is a DNS resolver that can query TXT records.
+// Resolver is a DNS resolver that can query TXT records. The client passes
+// names with a trailing dot.
 type Resolver interface {
 	LookupTXT(ctx context.Context, domain string) ([]string, error)
 }
@@ -186,7 +187,7 @@ func (c *Client) resolveRoot(ctx context.Context, loc *linkEntry) (rootEntry, er
 			c.negCache.Remove(loc.str)
 		}
 
-		txts, err := c.cfg.Resolver.LookupTXT(ctx, loc.domain)
+		txts, err := c.cfg.Resolver.LookupTXT(ctx, rootedName(loc.domain))
 		c.cfg.Logger.Trace("Updating DNS discovery root", "tree", loc.domain, "err", err)
 		if err != nil {
 			// Store a negative cache entry so we don't hammer DNS on repeated
@@ -256,7 +257,7 @@ func (c *Client) doResolveEntry(ctx context.Context, domain, hash string) (entry
 		return nil, errors.New("invalid base32 hash")
 	}
 	name := hash + "." + domain
-	txts, err := c.cfg.Resolver.LookupTXT(ctx, hash+"."+domain)
+	txts, err := c.cfg.Resolver.LookupTXT(ctx, rootedName(name))
 	c.cfg.Logger.Trace("DNS discovery lookup", "name", name, "err", err)
 	if err != nil {
 		return nil, err
@@ -276,9 +277,16 @@ func (c *Client) doResolveEntry(ctx context.Context, domain, hash string) (entry
 	return nil, nameError{name, errNoEntry}
 }
 
-// isNXDomain reports whether err represents a definitive "name does not exist"
-// DNS response (NXDOMAIN).  These should be cached longer than transient
-// errors because the absence is authoritative.
+// rootedName adds the trailing dot that keeps net.Resolver from trying the
+// system search list. A search suffix can use up the timeout or replace the
+// error of the real name.
+func rootedName(name string) string {
+	return strings.TrimSuffix(name, ".") + "."
+}
+
+// isNXDomain reports whether err is an authoritative answer that there are no
+// records: the name does not exist (NXDOMAIN) or it has no TXT records. These
+// should be cached longer than transient errors.
 func isNXDomain(err error) bool {
 	var dnsErr *net.DNSError
 	return errors.As(err, &dnsErr) && dnsErr.IsNotFound

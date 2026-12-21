@@ -19,19 +19,24 @@ package downloadercfg
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"time"
 )
 
-const dnsCacheTTL = time.Minute
+const (
+	dnsCacheTTL       = time.Minute
+	dialFallbackDelay = 300 * time.Millisecond // same as the net.Dialer default
+)
 
 // TTLDNSDialer is a DialContext-compatible resolver that caches address lookups
 // for dnsCacheTTL. Entries are refreshed lazily on demand — no background
 // goroutine is needed.
 type TTLDNSDialer struct {
-	mu       sync.RWMutex
-	resolver *net.Resolver
-	cache    map[string]ttlEntry
+	mu     sync.RWMutex
+	cache  map[string]ttlEntry
+	lookup func(ctx context.Context, host string) ([]net.IPAddr, error)
+	dial   func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 type ttlEntry struct {
@@ -42,14 +47,14 @@ type ttlEntry struct {
 // NewTTLDNSDialer creates a dialer that uses the system resolver.
 func NewTTLDNSDialer() *TTLDNSDialer {
 	return &TTLDNSDialer{
-		resolver: net.DefaultResolver,
-		cache:    make(map[string]ttlEntry),
+		cache:  make(map[string]ttlEntry),
+		lookup: net.DefaultResolver.LookupIPAddr,
+		dial:   new(net.Dialer).DialContext,
 	}
 }
 
 // DialContext resolves host to an IP address (using the cache) and
-// then dials the resulting address.  It tries each resolved IP in turn and
-// returns the first successful connection.
+// returns the first successful connection to any of the resolved addresses.
 func (d *TTLDNSDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
@@ -62,14 +67,53 @@ func (d *TTLDNSDialer) DialContext(ctx context.Context, network, address string)
 	if len(addrs) == 0 {
 		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 	}
+	return d.dialAny(ctx, network, port, addrs)
+}
+
+// dialAny starts one attempt per address, each after the previous one fails or
+// after dialFallbackDelay, so an address that never answers does not block the
+// next one. It cannot rely on a deadline: http.Transport removes it from ctx.
+func (d *TTLDNSDialer) dialAny(ctx context.Context, network, port string, addrs []string) (net.Conn, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	results := make(chan result)
 	var dialErr error
-	for _, ip := range addrs {
-		var dialer net.Dialer
-		conn, connErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
-		if connErr == nil {
-			return conn, nil
+	for next, pending := 0, 0; next < len(addrs) || pending > 0; {
+		var fallback <-chan time.Time
+		if next < len(addrs) {
+			address := net.JoinHostPort(addrs[next], port)
+			go func() {
+				conn, err := d.dial(ctx, network, address)
+				select {
+				case results <- result{conn, err}:
+				case <-ctx.Done():
+					if err == nil {
+						conn.Close()
+					}
+				}
+			}()
+			next++
+			pending++
+			if next < len(addrs) {
+				fallback = time.After(dialFallbackDelay)
+			}
 		}
-		dialErr = connErr
+		select {
+		case r := <-results:
+			if r.err == nil {
+				return r.conn, nil
+			}
+			pending--
+			dialErr = r.err
+		case <-fallback:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return nil, dialErr
 }
@@ -89,8 +133,8 @@ func (d *TTLDNSDialer) lookupCached(ctx context.Context, host string) ([]string,
 	}
 	d.mu.RUnlock()
 
-	// Slow path: DNS lookup.
-	ips, err := d.resolver.LookupIPAddr(ctx, host)
+	// Slow path: DNS lookup. The trailing dot keeps the resolver from trying the search list.
+	ips, err := d.lookup(ctx, strings.TrimSuffix(host, ".")+".")
 	if err != nil {
 		return nil, err
 	}
