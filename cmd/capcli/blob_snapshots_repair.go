@@ -328,6 +328,9 @@ func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, backup string, f
 	if err := os.Mkdir(backup, 0o700); err != nil {
 		return err
 	}
+	if err := dir.FsyncDir(filepath.Dir(backup)); err != nil {
+		return err
+	}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, restoreBlobSegment(dirs, backup))
@@ -368,10 +371,13 @@ func replaceBlobSegment(ctx context.Context, dirs datadir.Dirs, backup string, f
 			return err
 		}
 	}
+	if err := errors.Join(dir.FsyncDir(backup), dir.FsyncDir(dirs.Snap), dir.FsyncDir(filepath.Dir(backup))); err != nil {
+		return err
+	}
 	if err := os.Mkdir(filepath.Join(backup, "blobs"), 0o700); err != nil {
 		return err
 	}
-	if err := errors.Join(dir.FsyncDir(backup), dir.FsyncDir(dirs.Snap), dir.FsyncDir(filepath.Dir(backup))); err != nil {
+	if err := dir.FsyncDir(backup); err != nil {
 		return err
 	}
 	if err := rebuild(seg, backup); err != nil {
