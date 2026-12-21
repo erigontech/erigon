@@ -24,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/eez"
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/l1"
+	eezrpc "github.com/erigontech/erigon/eez/rpc"
 	"github.com/erigontech/erigon/execution/chain"
 )
 
@@ -49,14 +50,15 @@ type attesterServer struct {
 	endpoint *attester.Endpoint
 	// service returns the attester served.
 	service func(ctx context.Context) (*attester.Service, error)
+	api     *eezrpc.API
 	done    chan struct{}
 	logger  log.Logger
 }
 
 // newAttesterServer returns the server of the attester a configures, which
-// reads L1 from node.
-func newAttesterServer(ctx context.Context, chainConfig *chain.Config, a *eez.OwnAttester, node l1.Node, logger log.Logger) *attesterServer {
-	s := &attesterServer{endpoint: a.Endpoint, done: make(chan struct{}), logger: logger}
+// reads L1 from node; api reports on it once it is served.
+func newAttesterServer(ctx context.Context, chainConfig *chain.Config, a *eez.OwnAttester, node l1.Node, api *eezrpc.API, logger log.Logger) *attesterServer {
+	s := &attesterServer{endpoint: a.Endpoint, api: api, done: make(chan struct{}), logger: logger}
 	s.ctx, s.stop = context.WithCancel(ctx)
 	s.service = func(ctx context.Context) (*attester.Service, error) {
 		return newAttester(ctx, chainConfig, a, node, logger)
@@ -73,6 +75,7 @@ func (s *attesterServer) Start() error {
 	if err != nil {
 		return err
 	}
+	s.api.AttachAttester(service)
 	go func() {
 		defer close(s.done)
 		if err := s.endpoint.Serve(s.ctx, service, ln); err != nil {

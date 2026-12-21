@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,7 +94,9 @@ type API struct {
 	events        atomic.Pointer[Events]
 	composer      atomic.Pointer[composerSource]
 	settlement    atomic.Pointer[composer.Settlement]
-	attester      atomic.Pointer[attester.Service]
+
+	attestersMu sync.Mutex
+	attesters   []*attester.Service
 }
 
 type composerSource struct {
@@ -128,8 +131,14 @@ func (a *API) AttachComposer(c *composer.Composer, link *compose.Client) {
 // AttachSettlement makes eez_sequencerStatus report the batches s posts.
 func (a *API) AttachSettlement(s *composer.Settlement) { a.settlement.Store(s) }
 
-// AttachAttester makes the API report on s.
-func (a *API) AttachAttester(s *attester.Service) { a.attester.Store(s) }
+// AttachAttester makes the API report on s, together with the services of
+// the same attester attached before: a node serves its own composer and the
+// others apart.
+func (a *API) AttachAttester(s *attester.Service) {
+	a.attestersMu.Lock()
+	defer a.attestersMu.Unlock()
+	a.attesters = append(a.attesters, s)
+}
 
 // served declares the methods of the namespace; the setters above stay off
 // the wire.
@@ -516,24 +525,34 @@ type AttesterStatus struct {
 }
 
 // AttesterStatus is eez_attesterStatus: the attester's profile and what it
-// validated, signed and rejected since it started.
+// validated, signed and rejected since it started, for this node's composer
+// and for others.
 func (a *API) AttesterStatus(context.Context) (*AttesterStatus, error) {
-	s := a.attester.Load()
-	if s == nil {
+	a.attestersMu.Lock()
+	services := slices.Clone(a.attesters)
+	a.attestersMu.Unlock()
+	if len(services) == 0 {
 		return nil, ErrNoAttester
 	}
-	st := s.Status()
-	out := &AttesterStatus{
-		RollupID: hexutil.Uint64(st.RollupID), ProofSystem: st.ProofSystem, Attester: st.Attester, Shadow: st.Attester == nil,
-		Sessions:        AttesterSessions{Bound: hexutil.Uint64(st.Bound), Retained: hexutil.Uint64(st.Retained)},
-		BlocksValidated: hexutil.Uint64(st.BlocksValidated), WindowsValidated: hexutil.Uint64(st.WindowsValidated), WindowsSigned: hexutil.Uint64(st.WindowsSigned),
-		Rejections: make(map[string]hexutil.Uint64, len(st.Rejections)),
+	out := &AttesterStatus{Rejections: map[string]hexutil.Uint64{}}
+	var last *attester.Window
+	for _, s := range services {
+		st := s.Status()
+		out.RollupID, out.ProofSystem, out.Attester, out.Shadow = hexutil.Uint64(st.RollupID), st.ProofSystem, st.Attester, st.Attester == nil
+		out.Sessions.Bound += hexutil.Uint64(st.Bound)
+		out.Sessions.Retained += hexutil.Uint64(st.Retained)
+		out.BlocksValidated += hexutil.Uint64(st.BlocksValidated)
+		out.WindowsValidated += hexutil.Uint64(st.WindowsValidated)
+		out.WindowsSigned += hexutil.Uint64(st.WindowsSigned)
+		for code, n := range st.Rejections {
+			out.Rejections[code.String()] += hexutil.Uint64(n)
+		}
+		if w := st.Last; w != nil && (last == nil || w.At.After(last.At)) {
+			last = w
+		}
 	}
-	if w := st.Last; w != nil {
-		out.LastWindow = &AttestedWindow{From: hexutil.Uint64(w.From), To: hexutil.Uint64(w.To), Hash: w.Hash, Signed: w.Signed, AgeMs: ageMs(w.At, time.Now())}
-	}
-	for code, n := range st.Rejections {
-		out.Rejections[code.String()] = hexutil.Uint64(n)
+	if last != nil {
+		out.LastWindow = &AttestedWindow{From: hexutil.Uint64(last.From), To: hexutil.Uint64(last.To), Hash: last.Hash, Signed: last.Signed, AgeMs: ageMs(last.At, time.Now())}
 	}
 	return out, nil
 }
