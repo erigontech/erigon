@@ -74,6 +74,8 @@ func TestEpochRegistryAndSlashingCandidates(t *testing.T) {
 			full, err := s.Copy()
 			require.NoError(t, err)
 			full.SetEvents(raw.Events{OnNewValidatorActivationEpoch: func(int, uint64) error { return nil }})
+			require.Nil(t, epochCandidates(full))
+			require.NotNil(t, epochCandidates(s))
 			require.NoError(t, ProcessEpoch(full))
 			require.NoError(t, ProcessEpoch(s))
 			want, err := full.HashSSZ()

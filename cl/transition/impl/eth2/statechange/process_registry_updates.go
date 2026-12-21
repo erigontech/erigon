@@ -45,7 +45,14 @@ type minimizeQueuedValidator struct {
 
 // ProcessRegistryUpdates updates every epoch the activation status of validators. Specs at: https://github.com/ethereum/consensus-specs/blob/dev/specs/phase0/beacon-chain.md#registry-updates.
 func ProcessRegistryUpdates(s abstract.BeaconState) error {
+	defer monitor.ObserveElaspedTime(monitor.ProcessRegistryUpdatesTime).End()
 	return processRegistryUpdates(s, nil)
+}
+
+func processEpochRegistryUpdates(s abstract.BeaconState) (validatorBitmap, error) {
+	defer monitor.ObserveElaspedTime(monitor.ProcessRegistryUpdatesTime).End()
+	candidates := epochCandidates(s)
+	return candidates, processRegistryUpdates(s, candidates)
 }
 
 type validatorBitmap []uint64
@@ -97,7 +104,6 @@ func epochCandidates(s abstract.BeaconState) validatorBitmap {
 }
 
 func processRegistryUpdates(s abstract.BeaconState, candidates validatorBitmap) error {
-	defer monitor.ObserveElaspedTime(monitor.ProcessRegistryUpdatesTime).End()
 	beaconConfig := s.BeaconConfig()
 	currentEpoch := state.Epoch(s)
 	finalizedEpoch := s.FinalizedCheckpoint().Epoch
