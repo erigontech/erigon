@@ -901,8 +901,8 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 			}
 		}
 	}
-	if b.forkchoiceStore.BlockAttesterSlashingsOversized(msg.Block) {
-		return forkchoice.ErrAttesterSlashingOversized
+	if forkchoice.HasAttesterSlashings(msg.Block) && b.forkchoiceStore.RejectsAttesterSlashings(msg.Block.Slot) {
+		return forkchoice.ErrAttesterSlashingsDisabled
 	}
 	if msg.Block.ProposerIndex != validationContext.expectedProposer {
 		return fmt.Errorf("block proposer index %d does not match expected proposer %d", msg.Block.ProposerIndex, validationContext.expectedProposer)

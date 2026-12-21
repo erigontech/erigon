@@ -2924,46 +2924,38 @@ func serviceJob(t *testing.T, service *blockService, root [32]byte) *blockJob {
 	return job.(*blockJob)
 }
 
-func oversizedGossipSlashing(n1, n2 int) *cltypes.AttesterSlashing {
+func singleIndexGossipSlashing() *cltypes.AttesterSlashing {
 	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
-	for i := range n1 {
-		slashing.Attestation_1.AttestingIndices.Append(uint64(i))
-	}
-	for i := range n2 {
-		slashing.Attestation_2.AttestingIndices.Append(uint64(i))
-	}
+	slashing.Attestation_1.AttestingIndices.Append(1)
+	slashing.Attestation_2.AttestingIndices.Append(1)
 	return slashing
 }
 
-func limitAtEveryEpoch(slashing *cltypes.AttesterSlashing, _ uint64) bool {
-	return slashing.Attestation_1.AttestingIndices.Length() > 1 || slashing.Attestation_2.AttestingIndices.Length() > 1
-}
-
-func TestBlockServiceGossipAttesterSlashingLimit(t *testing.T) {
+func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		n1, n2 int
-		limit  func(*cltypes.AttesterSlashing, uint64) bool
-		reject bool
+		name      string
+		slashings int
+		enforced  bool
+		reject    bool
 	}{
-		{name: "oversized", n1: 2, n2: 1, limit: limitAtEveryEpoch, reject: true},
-		{name: "one index each", n1: 1, n2: 1, limit: limitAtEveryEpoch},
-		{name: "not subject", n1: 2, n2: 2},
+		{name: "one slashing", slashings: 1, enforced: true, reject: true},
+		{name: "no slashing", enforced: true},
+		{name: "not enforced", slashings: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service, child, fcu, parentRoot, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
-				block.Block.Body.AttesterSlashings.Append(oversizedGossipSlashing(test.n1, test.n2))
+				for range test.slashings {
+					block.Block.Body.AttesterSlashings.Append(singleIndexGossipSlashing())
+				}
 			})
-			fcu.AttesterSlashingOversizedFn = func(slashing *cltypes.AttesterSlashing, slot uint64) bool {
-				return test.limit != nil && slot == child.Block.Slot && test.limit(slashing, slot)
-			}
+			fcu.RejectsAttesterSlashingsFn = func(slot uint64) bool { return test.enforced && slot == child.Block.Slot }
 			fcu.SlotVal = child.Block.Slot + 1000
 			fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusValidated
 
 			err := service.ValidateGossip(t.Context(), child)
 
 			if test.reject {
-				require.ErrorContains(t, err, "attesting index")
+				require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
 				require.NotErrorIs(t, err, ErrIgnore)
 				return
 			}
@@ -2972,11 +2964,11 @@ func TestBlockServiceGossipAttesterSlashingLimit(t *testing.T) {
 	}
 }
 
-func TestBlockServiceGossipIgnoreWinsOverOversizedAttesterSlashing(t *testing.T) {
+func TestBlockServiceGossipIgnoreWinsOverAttesterSlashings(t *testing.T) {
 	service, child, fcu, _, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
-		block.Block.Body.AttesterSlashings.Append(oversizedGossipSlashing(2, 2))
+		block.Block.Body.AttesterSlashings.Append(singleIndexGossipSlashing())
 	})
-	fcu.AttesterSlashingOversizedFn = limitAtEveryEpoch
+	fcu.RejectsAttesterSlashingsFn = func(uint64) bool { return true }
 
 	err := service.ValidateGossip(t.Context(), child)
 

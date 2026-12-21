@@ -166,13 +166,7 @@ const (
 var prefetchAttemptTimeout = 10 * time.Second
 
 // NewGloasSuccessorValidator validates a direct successor from an immutable checkpoint state.
-func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash, limitDisabled bool) func(*cltypes.SignedBeaconBlock) error {
-	return newGloasSuccessorValidator(anchorState, anchorRoot, limitDisabled, func(s *state.CachingBeaconState, b *cltypes.SignedBeaconBlock) error {
-		return transition.TransitionState(s, b, nil, true)
-	})
-}
-
-func newGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash, limitDisabled bool, transitionState func(*state.CachingBeaconState, *cltypes.SignedBeaconBlock) error) func(*cltypes.SignedBeaconBlock) error {
+func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash, acceptAttesterSlashings bool) func(*cltypes.SignedBeaconBlock) error {
 	return func(block *cltypes.SignedBeaconBlock) error {
 		if anchorState == nil {
 			return errors.New("nil GLOAS anchor state")
@@ -183,14 +177,14 @@ func newGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoo
 		if block.Block.ParentRoot != anchorRoot {
 			return fmt.Errorf("GLOAS successor parent root mismatch: expected %v, received %v", anchorRoot, block.Block.ParentRoot)
 		}
-		if forkchoice.BlockAttesterSlashingsOversized(anchorState.BeaconConfig(), block.Block, limitDisabled) {
-			return forkchoice.ErrAttesterSlashingOversized
+		if !acceptAttesterSlashings && forkchoice.HasAttesterSlashings(block.Block) && anchorState.BeaconConfig().AttesterSlashingsDisabled(block.Block.Slot) {
+			return forkchoice.ErrAttesterSlashingsDisabled
 		}
 		validationState, err := anchorState.Copy()
 		if err != nil {
 			return fmt.Errorf("copy GLOAS anchor state: %w", err)
 		}
-		if err := transitionState(validationState, block); err != nil {
+		if err := transition.TransitionState(validationState, block, nil, true); err != nil {
 			return fmt.Errorf("transition GLOAS successor: %w", err)
 		}
 		return nil
@@ -987,6 +981,10 @@ func (b *BackwardBeaconDownloader) fetchGloasSuccessorRange(ctx context.Context,
 		return nil, nil
 	}
 	if err := b.validateGloasSuccessor(successor); err != nil {
+		if errors.Is(err, forkchoice.ErrAttesterSlashingsDisabled) && b.awaitingInitialGloasBlock() {
+			b.gloasSuccessorSourceFailures++
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: %w", errInvalidCanonicalGloasSuccessor, err)
 	}
 	return successor, nil

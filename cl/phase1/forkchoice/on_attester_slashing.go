@@ -21,7 +21,6 @@ import (
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -32,51 +31,23 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 )
 
-var ErrAttesterSlashingOversized = errors.New("attester slashing lists more than one attesting index in an attestation")
+var ErrAttesterSlashingsDisabled = errors.New("attester slashings are disabled by EIP-8560")
 
 var ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
 
-const maxAttesterSlashingIndices = 1
-
-// DisableAttesterSlashingLimit turns off the EIP-8560 limit. It must be called before the store is used.
-func (f *ForkChoiceStore) DisableAttesterSlashingLimit() {
-	f.attesterSlashingLimitDisabled = true
+// AcceptAttesterSlashings turns off EIP-8560 enforcement. It must be called before the store is used.
+func (f *ForkChoiceStore) AcceptAttesterSlashings() {
+	f.acceptAttesterSlashings = true
 }
 
-// AttesterSlashingOversized reports whether the slashing breaks the EIP-8560 limit at slot. A block passes its own
-// slot, a slashing outside a block passes the store slot.
-func (f *ForkChoiceStore) AttesterSlashingOversized(attesterSlashing *cltypes.AttesterSlashing, slot uint64) bool {
-	return attesterSlashingOversized(f.beaconCfg, attesterSlashing, slot, f.attesterSlashingLimitDisabled)
+// RejectsAttesterSlashings reports whether EIP-8560 is enforced at slot. A block passes its own slot, a slashing
+// outside a block passes the store slot.
+func (f *ForkChoiceStore) RejectsAttesterSlashings(slot uint64) bool {
+	return !f.acceptAttesterSlashings && f.beaconCfg.AttesterSlashingsDisabled(slot)
 }
 
-// BlockAttesterSlashingsOversized reports whether the block carries a slashing that breaks the EIP-8560 limit.
-func (f *ForkChoiceStore) BlockAttesterSlashingsOversized(block *cltypes.BeaconBlock) bool {
-	return BlockAttesterSlashingsOversized(f.beaconCfg, block, f.attesterSlashingLimitDisabled)
-}
-
-// BlockAttesterSlashingsOversized is the block-level EIP-8560 check for callers without a store.
-func BlockAttesterSlashingsOversized(cfg *clparams.BeaconChainConfig, block *cltypes.BeaconBlock, limitDisabled bool) bool {
-	if block == nil || block.Body == nil || block.Body.AttesterSlashings == nil {
-		return false
-	}
-	for i := range block.Body.AttesterSlashings.Len() {
-		if attesterSlashingOversized(cfg, block.Body.AttesterSlashings.Get(i), block.Slot, limitDisabled) {
-			return true
-		}
-	}
-	return false
-}
-
-func attesterSlashingOversized(cfg *clparams.BeaconChainConfig, attesterSlashing *cltypes.AttesterSlashing, slot uint64, limitDisabled bool) bool {
-	if attesterSlashing == nil || limitDisabled || slot/cfg.SlotsPerEpoch < cfg.GloasForkEpoch {
-		return false
-	}
-	for _, attestation := range []*cltypes.IndexedAttestation{attesterSlashing.Attestation_1, attesterSlashing.Attestation_2} {
-		if attestation != nil && attestation.AttestingIndices != nil && attestation.AttestingIndices.Length() > maxAttesterSlashingIndices {
-			return true
-		}
-	}
-	return false
+func HasAttesterSlashings(block *cltypes.BeaconBlock) bool {
+	return block.Body.AttesterSlashings != nil && block.Body.AttesterSlashings.Len() > 0
 }
 
 func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test bool) error {

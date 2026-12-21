@@ -25,10 +25,21 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/common"
 )
+
+func orderedForkScheduleConfig() clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 1
+	cfg.FuluForkEpoch = 2
+	cfg.GloasForkEpoch = 3
+	return cfg
+}
 
 func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 	for _, tc := range []struct {
@@ -40,23 +51,14 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 	}{
 		{"Deneb into Electra", clparams.DenebVersion, clparams.ElectraVersion, 1, 0},
 		{"Deneb into Fulu", clparams.DenebVersion, clparams.FuluVersion, 2, 0},
-		{"Electra into Gloas", clparams.ElectraVersion, clparams.GloasVersion, 3, 0},
 		{"Deneb into Electra with configured limits", clparams.DenebVersion, clparams.ElectraVersion, 1, 4},
 		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4},
-		{"Electra into Gloas with configured limits", clparams.ElectraVersion, clparams.GloasVersion, 3, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := clparams.MainnetBeaconConfig
+			cfg := orderedForkScheduleConfig()
 			if tc.maxCommitteesPerSlot != 0 {
 				cfg.MaxCommitteesPerSlot = tc.maxCommitteesPerSlot
 			}
-			cfg.AltairForkEpoch = 0
-			cfg.BellatrixForkEpoch = 0
-			cfg.CapellaForkEpoch = 0
-			cfg.DenebForkEpoch = 0
-			cfg.ElectraForkEpoch = 1
-			cfg.FuluForkEpoch = 2
-			cfg.GloasForkEpoch = 3
 			s := state.New(&cfg)
 			s.SetVersion(tc.blockVersion)
 			validator := solid.NewValidatorFromParameters(common.Bytes48{}, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
@@ -72,7 +74,7 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 			originalRoot, err := submitted.HashSSZ()
 			require.NoError(t, err)
 			opPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(submitted), submitted)
-			handler := &ApiHandler{beaconChainCfg: &cfg, operationsPool: opPool, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+			handler := &ApiHandler{beaconChainCfg: &cfg, operationsPool: opPool}
 
 			slashings, _, _, _ := handler.getBlockOperations(s, tc.epoch*cfg.SlotsPerEpoch)
 			require.Equal(t, 1, slashings.Len())
@@ -107,45 +109,47 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 	}
 }
 
-func TestGetBlockOperationsOmitsOversizedAttesterSlashings(t *testing.T) {
+func TestGetBlockOperationsOmitsAttesterSlashingsFromGloas(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		storeEpoch  uint64
-		targetEpoch uint64
-		indices     int
-		want        int
+		name         string
+		targetEpoch  uint64
+		blockVersion clparams.StateVersion
+		want         int
 	}{
-		{name: "Gloas block omits oversized", storeEpoch: 1, targetEpoch: 2, indices: 2, want: 0},
-		{name: "Gloas block keeps one index", storeEpoch: 1, targetEpoch: 2, indices: 1, want: 1},
-		{name: "pre-Gloas block keeps oversized", storeEpoch: 2, targetEpoch: 1, indices: 2, want: 1},
+		{name: "Gloas block omits the slashing", targetEpoch: 3, blockVersion: clparams.GloasVersion, want: 0},
+		{name: "pre-Gloas block keeps the slashing", targetEpoch: 2, blockVersion: clparams.FuluVersion, want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := clparams.MainnetBeaconConfig
+			cfg := orderedForkScheduleConfig()
+			require.Equal(t, tc.blockVersion, cfg.GetCurrentStateVersion(tc.targetEpoch))
 			s := state.New(&cfg)
-			s.SetVersion(clparams.ElectraVersion)
-			for range 2 {
-				validator := solid.NewValidatorFromParameters(common.Bytes48{}, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
-				require.NoError(t, s.AddValidator(validator, cfg.MaxEffectiveBalance))
-			}
+			s.SetVersion(tc.blockVersion)
+			validator := solid.NewValidatorFromParameters(common.Bytes48{}, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+			require.NoError(t, s.AddValidator(validator, cfg.MaxEffectiveBalance))
 			opPool := pool.NewOperationsPool(&cfg)
 			slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
-			for i := range tc.indices {
-				slashing.Attestation_1.AttestingIndices.Append(uint64(i))
-				slashing.Attestation_2.AttestingIndices.Append(uint64(i))
-			}
+			slashing.Attestation_1.AttestingIndices.Append(0)
+			slashing.Attestation_2.AttestingIndices.Append(0)
 			slashing.Attestation_1.Data.BeaconBlockRoot = common.Hash{1}
 			slashing.Attestation_2.Data.BeaconBlockRoot = common.Hash{2}
 			opPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(slashing), slashing)
-			store := mock_services.NewForkChoiceStorageMock(t)
-			store.SlotVal = tc.storeEpoch * cfg.SlotsPerEpoch
-			store.AttesterSlashingOversizedFn = func(s *cltypes.AttesterSlashing, slot uint64) bool {
-				return slot/cfg.SlotsPerEpoch >= 2 && s.Attestation_1.AttestingIndices.Length() > 1
-			}
-			handler := &ApiHandler{beaconChainCfg: &cfg, operationsPool: opPool, forkchoiceStore: store}
+			handler := &ApiHandler{beaconChainCfg: &cfg, operationsPool: opPool}
 
 			slashings, _, _, _ := handler.getBlockOperations(s, tc.targetEpoch*cfg.SlotsPerEpoch)
 
 			require.Equal(t, tc.want, slashings.Len())
+			body := cltypes.NewBeaconBody(&cfg, tc.blockVersion)
+			body.AttesterSlashings = slashings
+			encoded, err := body.EncodeSSZ(nil)
+			require.NoError(t, err)
+			producedRoot, err := body.HashSSZ()
+			require.NoError(t, err)
+			decoded := cltypes.NewBeaconBody(&cfg, tc.blockVersion)
+			require.NoError(t, decoded.DecodeSSZ(encoded, int(tc.blockVersion)))
+			decodedRoot, err := decoded.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, decodedRoot, producedRoot)
+			require.Equal(t, tc.want, decoded.AttesterSlashings.Len())
 		})
 	}
 }
