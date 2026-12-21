@@ -883,17 +883,20 @@ func TestCloseRacesBeginRo(t *testing.T) {
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		for range 8 {
+			read := func() bool {
+				tx, err := db.BeginRo(context.Background())
+				if err != nil {
+					assert.EqualError(t, err, "db closed")
+					return false
+				}
+				defer tx.Rollback()
+				_, err = tx.GetOne(kv.Sequence, []byte("k"))
+				assert.NoError(t, err)
+				return true
+			}
 			wg.Go(func() {
 				<-start
-				for {
-					tx, err := db.BeginRo(context.Background())
-					if err != nil {
-						assert.EqualError(t, err, "db closed")
-						return
-					}
-					_, err = tx.GetOne(kv.Sequence, []byte("k"))
-					assert.NoError(t, err)
-					tx.Rollback()
+				for read() {
 				}
 			})
 		}
