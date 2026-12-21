@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -177,11 +178,11 @@ func (r *RemoteCheckpointSync) freshestFirst(ctx context.Context, uris []string)
 }
 
 func (r *RemoteCheckpointSync) fetchFinalizedEpoch(ctx context.Context, stateURI string) (uint64, error) {
-	base, stateId := splitCheckpointURL(stateURI)
+	base, stateId, query := splitCheckpointURL(stateURI)
 	ctx, cancel := context.WithTimeout(ctx, min(r.timeout, checkpointProbeTimeout))
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/eth/v1/beacon/states/"+stateId+"/finality_checkpoints", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/eth/v1/beacon/states/"+stateId+"/finality_checkpoints"+query, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -198,14 +199,18 @@ func (r *RemoteCheckpointSync) fetchFinalizedEpoch(ctx context.Context, stateURI
 	var checkpoints struct {
 		Data struct {
 			Finalized struct {
-				Epoch uint64 `json:"epoch,string"`
+				Epoch string `json:"epoch"`
 			} `json:"finalized"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&checkpoints); err != nil {
 		return 0, fmt.Errorf("finality checkpoints decode failed: %w", err)
 	}
-	return checkpoints.Data.Finalized.Epoch, nil
+	epoch, err := strconv.ParseUint(checkpoints.Data.Finalized.Epoch, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("finality checkpoints have no valid finalized epoch: %w", err)
+	}
+	return epoch, nil
 }
 
 // FetchFinalizedEnvelope fetches the finalized execution payload envelope from the checkpoint sync endpoint.
@@ -223,8 +228,8 @@ func (r *RemoteCheckpointSync) FetchFinalizedEnvelope(ctx context.Context) (*clt
 }
 
 func (r *RemoteCheckpointSync) fetchEnvelope(ctx context.Context, stateURI string) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-	before, stateId := splitCheckpointURL(stateURI)
-	envelopeURI := before + "/eth/v1/beacon/execution_payload_envelopes/" + stateId
+	before, stateId, query := splitCheckpointURL(stateURI)
+	envelopeURI := before + "/eth/v1/beacon/execution_payload_envelopes/" + stateId + query
 
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
@@ -294,10 +299,13 @@ func normalizeCheckpointURL(uri string) string {
 	return uri
 }
 
-func splitCheckpointURL(stateURI string) (base, stateId string) {
-	stateURI = normalizeCheckpointURL(stateURI)
+func splitCheckpointURL(stateURI string) (base, stateId, query string) {
+	stateURI, rawQuery, hasQuery := strings.Cut(normalizeCheckpointURL(stateURI), "?")
+	if hasQuery {
+		query = "?" + rawQuery
+	}
 	base, _, _ = strings.Cut(stateURI, "/eth/")
-	return base, stateURI[strings.LastIndex(stateURI, "/")+1:]
+	return base, stateURI[strings.LastIndex(stateURI, "/")+1:], query
 }
 
 // cycleDetectVersion maps the Eth-Consensus-Version header to a clparams version.

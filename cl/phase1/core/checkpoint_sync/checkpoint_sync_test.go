@@ -274,6 +274,33 @@ func TestRemoteCheckpointSyncTriesEndpointsFreshestFirst(t *testing.T) {
 	require.Equal(t, []string{"fresh", "stale", "unprobed"}, tried)
 }
 
+func TestRemoteCheckpointSyncProbeKeepsURLQuery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/eth/v1/beacon/states/finalized/finality_checkpoints" || r.URL.Query().Get("key") != "x" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, finalizedAt(7))
+	}))
+	t.Cleanup(server.Close)
+
+	syncer := &RemoteCheckpointSync{beaconConfig: &clparams.MainnetBeaconConfig, timeout: time.Second}
+	epoch, err := syncer.fetchFinalizedEpoch(t.Context(), server.URL+beaconStatePath+"?key=x")
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), epoch)
+}
+
+func TestRemoteCheckpointSyncProbeRejectsMissingEpoch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(server.Close)
+
+	syncer := &RemoteCheckpointSync{beaconConfig: &clparams.MainnetBeaconConfig, timeout: time.Second}
+	_, err := syncer.fetchFinalizedEpoch(t.Context(), server.URL+beaconStatePath)
+	require.Error(t, err)
+}
+
 func TestNormalizeCheckpointURL(t *testing.T) {
 	tests := []struct {
 		input, want string
