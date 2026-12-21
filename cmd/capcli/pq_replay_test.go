@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 )
 
@@ -44,11 +46,26 @@ func writePQState(t *testing.T, dir string, slot uint64) string {
 	return path
 }
 
-func copyPQFixture(t *testing.T, name, dst string) {
+func writePQBlock(t *testing.T, dir string, slot uint64) {
 	t.Helper()
-	buf, err := os.ReadFile(filepath.Join("..", "..", "cl", "cltypes", "testdata", "pq", name))
+	cfg, _, err := clparams.CustomConfig(pqDevnetConfig)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(dst, buf, 0o644))
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.PQVersion)
+	block.Block.Slot = slot
+	buf, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.ssz", slot)), buf, 0o644))
+}
+
+func writePQEnvelope(t *testing.T, dir string, slot uint64) {
+	t.Helper()
+	cfg, _, err := clparams.CustomConfig(pqDevnetConfig)
+	require.NoError(t, err)
+	envelope := cltypes.NewSignedExecutionPayloadEnvelope(&cfg, clparams.PQVersion)
+	envelope.XMSSSignature = make([]byte, clparams.XMSSSignatureSize)
+	buf, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", slot)), buf, 0o644))
 }
 
 func TestPQBlockSlots(t *testing.T) {
@@ -65,8 +82,8 @@ func TestPQReplayReportsFailingSlot(t *testing.T) {
 	dir := t.TempDir()
 	blocks := filepath.Join(dir, "blocks")
 	require.NoError(t, os.Mkdir(blocks, 0o755))
-	copyPQFixture(t, "block_1.ssz", filepath.Join(blocks, "1.ssz"))
-	copyPQFixture(t, "envelope_1.ssz", filepath.Join(blocks, "1.envelope.ssz"))
+	writePQBlock(t, blocks, 1)
+	writePQEnvelope(t, blocks, 1)
 
 	// The state has no validators, so block 1 cannot be processed.
 	r := &PQReplay{Config: pqDevnetConfig, State: writePQState(t, dir, 0), Blocks: blocks}
@@ -77,7 +94,7 @@ func TestPQReplaySkipsBlocksAtOrBeforeStateSlot(t *testing.T) {
 	dir := t.TempDir()
 	blocks := filepath.Join(dir, "blocks")
 	require.NoError(t, os.Mkdir(blocks, 0o755))
-	copyPQFixture(t, "block_1.ssz", filepath.Join(blocks, "1.ssz"))
+	writePQBlock(t, blocks, 1)
 
 	r := &PQReplay{Config: pqDevnetConfig, State: writePQState(t, dir, 1), Blocks: blocks}
 	require.NoError(t, r.Run(context.Background()))
@@ -87,7 +104,7 @@ func TestPQReplayStopsAfterToSlot(t *testing.T) {
 	dir := t.TempDir()
 	blocks := filepath.Join(dir, "blocks")
 	require.NoError(t, os.Mkdir(blocks, 0o755))
-	copyPQFixture(t, "block_52.ssz", filepath.Join(blocks, "52.ssz"))
+	writePQBlock(t, blocks, 52)
 
 	// Block 52 fails on an empty state, so only a run that stops before it succeeds.
 	r := &PQReplay{Config: pqDevnetConfig, State: writePQState(t, dir, 1), Blocks: blocks}
