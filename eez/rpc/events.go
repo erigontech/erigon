@@ -57,11 +57,10 @@ var errNoStream = errors.New("after.seq needs after.stream, the stream it was re
 type Events struct {
 	stream string
 	mu     sync.Mutex
-	ring   []event
-	// first indexes the oldest event in ring, held its count; next is the
-	// seq of the next event.
-	first, held int
-	next        uint64
+	// ring holds event seq at (seq-1) modulo its length.
+	ring []event
+	// next is the seq of the next event, 1 for the first.
+	next uint64
 	// wake is closed and replaced when an event arrives.
 	wake chan struct{}
 }
@@ -140,7 +139,7 @@ func fieldValue(v any) (out any) {
 	case time.Duration:
 		return x.Milliseconds()
 	case time.Time:
-		return x.UTC().Format(time.RFC3339Nano)
+		return timeJSON(x)
 	case error:
 		return x.Error()
 	case fmt.Stringer:
@@ -150,13 +149,15 @@ func fieldValue(v any) (out any) {
 }
 
 type eventJSON struct {
-	Seq     uint64          `json:"seq"`
-	Time    string          `json:"time"`
-	Level   string          `json:"level"`
-	Event   string          `json:"event"`
-	Message string          `json:"message,omitempty"`
-	Fields  json.RawMessage `json:"fields"`
+	Seq     uint64 `json:"seq"`
+	Time    string `json:"time"`
+	Level   string `json:"level"`
+	Event   string `json:"event"`
+	Message string `json:"message,omitempty"`
+	Fields  any    `json:"fields"`
 }
+
+func timeJSON(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
 // marshal is json.Marshal, a panic of v's returned as an error.
 func marshal(v any) (raw json.RawMessage, err error) {
@@ -183,47 +184,33 @@ func (e *Events) append(lvl log.Lvl, name string, at time.Time, msg string, fiel
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	raw, err := json.Marshal(eventJSON{Seq: e.next, Time: at.UTC().Format(time.RFC3339Nano), Level: levelName(lvl), Event: name, Message: msg, Fields: body})
+	raw, err := json.Marshal(eventJSON{Seq: e.next, Time: timeJSON(at), Level: levelName(lvl), Event: name, Message: msg, Fields: body})
 	if err != nil {
 		return
 	}
-	i := (e.first + e.held) % len(e.ring)
-	if e.held == len(e.ring) {
-		e.first = (e.first + 1) % len(e.ring)
-	} else {
-		e.held++
-	}
-	e.ring[i] = event{seq: e.next, lvl: lvl, name: name, raw: raw}
+	*e.at(e.next) = event{seq: e.next, lvl: lvl, name: name, raw: raw}
 	e.next++
 	close(e.wake)
 	e.wake = make(chan struct{})
 }
 
-// oldest is the seq of the oldest event held, 0 for none.
+// at is the place of event seq in the ring.
+func (e *Events) at(seq uint64) *event { return &e.ring[(seq-1)%uint64(len(e.ring))] }
+
+// oldest is the seq of the oldest event held, next for none.
 func (e *Events) oldest() uint64 {
-	if e.held == 0 {
-		return 0
-	}
-	return e.ring[e.first].seq
+	return e.next - min(e.next-1, uint64(len(e.ring)))
 }
 
-// read returns up to max events from seq from on, the oldest held and the
+// read returns up to limit events from seq from on, the oldest held and the
 // channel closed when the next arrives.
-func (e *Events) read(from uint64, max int) ([]event, uint64, <-chan struct{}) {
+func (e *Events) read(from uint64, limit int) ([]event, uint64, <-chan struct{}) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	oldest := e.oldest()
-	if e.held == 0 || from >= e.next {
-		return nil, oldest, e.wake
-	}
-	start := uint64(0)
-	if from > oldest {
-		start = from - oldest
-	}
-	n := min(uint64(max), uint64(e.held)-start)
-	out := make([]event, n)
-	for i := range out {
-		out[i] = e.ring[(e.first+int(start)+i)%len(e.ring)]
+	var out []event
+	for seq := max(from, oldest); seq < e.next && len(out) < limit; seq++ {
+		out = append(out, *e.at(seq))
 	}
 	return out, oldest, e.wake
 }
@@ -236,12 +223,9 @@ func (e *Events) open(after *EventsAfter) (uint64, bool) {
 	if after == nil {
 		return e.next, false
 	}
-	low := e.oldest()
-	if low == 0 {
-		low = e.next
-	}
-	if after.Stream != "" && after.Stream != e.stream || after.Seq < low-1 || after.Seq >= e.next {
-		return low, false
+	oldest := e.oldest()
+	if after.Stream != "" && after.Stream != e.stream || after.Seq < oldest-1 || after.Seq >= e.next {
+		return oldest, false
 	}
 	return after.Seq + 1, true
 }
@@ -251,21 +235,14 @@ func (e *Events) open(after *EventsAfter) (uint64, bool) {
 func (e *Events) opened(from uint64, resumed bool) (json.RawMessage, error) {
 	e.mu.Lock()
 	oldest := e.oldest()
-	e.mu.Unlock()
-	type fields struct {
-		Stream  string `json:"stream"`
-		Oldest  uint64 `json:"oldest"`
-		Resumed bool   `json:"resumed"`
-		Version string `json:"version"`
+	if oldest == e.next {
+		oldest = 0
 	}
-	return json.Marshal(struct {
-		Seq     uint64 `json:"seq"`
-		Time    string `json:"time"`
-		Level   string `json:"level"`
-		Event   string `json:"event"`
-		Message string `json:"message"`
-		Fields  fields `json:"fields"`
-	}{from - 1, time.Now().UTC().Format(time.RFC3339Nano), "info", "eez.stream.opened", "event stream opened", fields{e.stream, oldest, resumed, Version}})
+	e.mu.Unlock()
+	return json.Marshal(eventJSON{
+		Seq: from - 1, Time: timeJSON(time.Now()), Level: levelName(log.LvlInfo), Event: "eez.stream.opened", Message: "event stream opened",
+		Fields: map[string]any{"stream": e.stream, "oldest": oldest, "resumed": resumed, "version": Version},
+	})
 }
 
 func (e *Events) notifyOpened(n erigonrpc.Notifier, id erigonrpc.ID, from uint64, resumed bool) error {
@@ -292,8 +269,6 @@ func levelName(l log.Lvl) string {
 	return "trace"
 }
 
-var levels = map[string]log.Lvl{"crit": log.LvlCrit, "error": log.LvlError, "warn": log.LvlWarn, "info": log.LvlInfo, "debug": log.LvlDebug, "trace": log.LvlTrace}
-
 // EventsOptions are the options of an events subscription.
 type EventsOptions struct {
 	After  *EventsAfter `json:"after"`
@@ -310,28 +285,27 @@ type EventsAfter struct {
 // filter returns whether o delivers an event.
 func (o *EventsOptions) filter() (func(event) bool, error) {
 	least := log.LvlTrace
-	var prefixes []string
-	if o != nil {
-		if o.Level != "" {
-			l, ok := levels[o.Level]
-			if !ok {
-				return nil, fmt.Errorf("unknown level %q", o.Level)
-			}
-			least = l
+	if o.Level != "" {
+		l, err := log.LvlFromString(o.Level)
+		if err != nil {
+			return nil, fmt.Errorf("unknown level %q", o.Level)
 		}
-		prefixes = o.Events
+		least = l
 	}
 	return func(ev event) bool {
 		if ev.lvl > least {
 			return false
 		}
-		return len(prefixes) == 0 || slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(ev.name, p) })
+		return len(o.Events) == 0 || slices.ContainsFunc(o.Events, func(p string) bool { return strings.HasPrefix(ev.name, p) })
 	}, nil
 }
 
 // subscribe streams e's events from after on, as o filters them, to the
 // subscriber of ctx.
 func (e *Events) subscribe(ctx context.Context, o *EventsOptions) (*erigonrpc.Subscription, error) {
+	if o == nil {
+		o = new(EventsOptions)
+	}
 	keep, err := o.filter()
 	if err != nil {
 		return nil, err
@@ -340,14 +314,10 @@ func (e *Events) subscribe(ctx context.Context, o *EventsOptions) (*erigonrpc.Su
 	if !ok {
 		return &erigonrpc.Subscription{}, erigonrpc.ErrNotificationsUnsupported
 	}
-	var after *EventsAfter
-	if o != nil {
-		after = o.After
-	}
-	if after != nil && after.Seq > 0 && after.Stream == "" {
+	if o.After != nil && o.After.Seq > 0 && o.After.Stream == "" {
 		return nil, errNoStream
 	}
-	cursor, resumed := e.open(after)
+	cursor, resumed := e.open(o.After)
 	sub := notifier.CreateSubscription()
 	go func() {
 		defer dbg.LogPanic()
