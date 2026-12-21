@@ -34,6 +34,9 @@ type ClosingWaitGroup struct {
 
 // TryAdd registers the caller on the group unless BeginClose has latched.
 func (g *ClosingWaitGroup) TryAdd() bool {
+	if g.closing.Load() {
+		return false // a refused caller must not touch the count, or a stream of them keeps Wait from seeing 0
+	}
 	g.n.Add(1)
 	if g.closing.Load() {
 		g.Done()
