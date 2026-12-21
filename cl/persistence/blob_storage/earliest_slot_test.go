@@ -999,3 +999,42 @@ func TestEarliestStoredSlotRetriesAfterAFailedRemovalUncoversAPackedColumn(t *te
 	}
 	requireEarliest(t, s, 35_123)
 }
+
+type statHookFs struct {
+	afero.Fs
+	onStat func(name string)
+}
+
+func (f *statHookFs) Stat(name string) (os.FileInfo, error) {
+	if f.onStat != nil {
+		f.onStat(name)
+	}
+	return f.Fs.Stat(name)
+}
+
+func TestEarliestStoredSlotRetriesAnEmptyScanThatOverlapsAFailedRemoval(t *testing.T) {
+	mem := afero.NewMemMapFs()
+	root := common.Hash{1}
+	require.NoError(t, newBatchHarness(t, mem).storage.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(35_123, 0, 1)))
+	for _, idx := range []string{"_0", "_1"} {
+		require.NoError(t, afero.WriteFile(mem, "3/"+root.String()+idx, []byte("x"), 0o644))
+	}
+	fs := &statHookFs{Fs: newRenameFailingFs(mem, syscall.EIO)}
+	s := newBatchHarness(t, fs).storage
+	removals := 0
+	fs.onStat = func(name string) {
+		if name != "3/"+root.String()+"_1" || removals > 0 {
+			return
+		}
+		removals++
+		require.Error(t, s.RemoveColumnSidecars(t.Context(), 35_123, root, 0))
+	}
+
+	for range earliestRescanCalls {
+		_, found, err := s.EarliestStoredSlot()
+		require.NoError(t, err)
+		require.False(t, found)
+	}
+	require.Equal(t, 1, removals)
+	requireEarliest(t, s, 35_123)
+}
