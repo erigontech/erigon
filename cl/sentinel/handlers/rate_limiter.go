@@ -18,6 +18,7 @@ package handlers
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 
@@ -223,11 +224,8 @@ func (rl *peerRateLimiter) allowRequest(peerID string, protocol string, cost int
 	key := peerProtocolKey{peerID: peerID, protocol: protocol}
 
 	// Check punishment first.
-	if expiry, ok := rl.punished.Load(key); ok {
-		if time.Now().Before(expiry.(time.Time)) {
-			return false
-		}
-		rl.punished.Delete(key)
+	if expiry, ok := rl.punished.Load(key); ok && time.Now().Before(expiry.(time.Time)) {
+		return false
 	}
 
 	if rl.consumeTokens(peerID, protocol, cost) {
@@ -247,7 +245,7 @@ func (rl *peerRateLimiter) punish(key peerProtocolKey, cfg protocolRateConfig) {
 	// than triggering an infinite punishment loop.
 	if bucketI, ok := rl.buckets.Load(key); ok {
 		bucket := bucketI.(*tokenBucket)
-		grace := time.Duration(float64(time.Second) / cfg.refillRate)
+		grace := time.Duration(math.Ceil(float64(time.Second) / cfg.refillRate))
 		bucket.mu.Lock()
 		bucket.tokens = 0
 		bucket.lastRefill = time.Now().Add(punishmentDuration - grace)
@@ -325,7 +323,7 @@ func (rl *peerRateLimiter) cleanup() {
 	// Remove expired punishments.
 	rl.punished.Range(func(key, value any) bool {
 		if now.After(value.(time.Time)) {
-			rl.punished.Delete(key)
+			rl.punished.CompareAndDelete(key, value)
 		}
 		return true
 	})

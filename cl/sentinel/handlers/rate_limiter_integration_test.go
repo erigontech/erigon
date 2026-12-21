@@ -18,7 +18,6 @@ package handlers
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"testing"
 	"time"
@@ -41,7 +40,7 @@ import (
 // excess ping requests over real libp2p streams. Ping has burst=2, so the 3rd
 // request is rate-limited. The 4th verifies the 30s punishment period is active.
 func TestPingRateLimit(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	require.NoError(t, err)
@@ -89,7 +88,14 @@ func TestPingRateLimit(t *testing.T) {
 	require.Equal(t, byte(SuccessfulResponsePrefix), sendPing(), "ping 2 should succeed")
 	// 3rd ping exhausts the bucket and triggers punishment.
 	require.Equal(t, byte(InvalidRequestPrefix), sendPing(), "ping 3 should be rate-limited")
-	// 4th ping: still rejected (30s punishment in effect).
+
+	value, ok := c.rateLimiter.buckets.Load(peerProtocolKey{peerID: client.ID().String(), protocol: communication.PingProtocolV1})
+	require.True(t, ok)
+	bucket := value.(*tokenBucket)
+	bucket.mu.Lock()
+	bucket.tokens = bucket.maxTokens
+	bucket.mu.Unlock()
+	// 4th ping: the bucket is full, so only the punishment can reject it.
 	require.Equal(t, byte(InvalidRequestPrefix), sendPing(), "ping 4 should be rejected (punishment)")
 }
 
@@ -99,7 +105,7 @@ func TestPingRateLimit(t *testing.T) {
 // First request for 96 blocks costs 96 tokens (32 left); second request for 96
 // blocks passes the 1-token admission but fails the 95-token batch check.
 func TestBlocksByRangeRateLimit(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	require.NoError(t, err)
