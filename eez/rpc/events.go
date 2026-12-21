@@ -125,15 +125,15 @@ func (e *Events) record(r *log.Record) {
 }
 
 // fieldValue is v as the JSON log format writes it, but durations in
-// milliseconds.
+// milliseconds. The stream also takes records below the verbosity, whose
+// values nothing else formats: one that panics must not end its caller.
 func fieldValue(v any) (out any) {
 	defer func() {
-		if err := recover(); err != nil {
+		if recover() != nil {
+			out = fmt.Sprintf("%+v", v)
 			if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer && rv.IsNil() {
 				out = "nil"
-				return
 			}
-			panic(err)
 		}
 	}()
 	switch x := v.(type) {
@@ -158,16 +158,26 @@ type eventJSON struct {
 	Fields  json.RawMessage `json:"fields"`
 }
 
+// marshal is json.Marshal, a panic of v's returned as an error.
+func marshal(v any) (raw json.RawMessage, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return json.Marshal(v)
+}
+
 // append numbers and keeps an event; its fields are encoded off the lock.
 func (e *Events) append(lvl log.Lvl, name string, at time.Time, msg string, fields map[string]any) {
-	body, err := json.Marshal(fields)
+	body, err := marshal(fields)
 	if err != nil {
 		for k, v := range fields {
-			if _, err := json.Marshal(v); err != nil {
+			if _, err := marshal(v); err != nil {
 				fields[k] = fmt.Sprintf("%+v", v)
 			}
 		}
-		if body, err = json.Marshal(fields); err != nil {
+		if body, err = marshal(fields); err != nil {
 			return
 		}
 	}

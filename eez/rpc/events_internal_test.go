@@ -93,15 +93,30 @@ func TestEventsOpen(t *testing.T) {
 	<-wake
 }
 
+type panicStringer struct{}
+
+func (panicStringer) String() string { panic("no string") }
+
+type panicMarshaler struct{}
+
+func (panicMarshaler) MarshalJSON() ([]byte, error) { panic("no JSON") }
+
+// A value that cannot be encoded, or panics when it is, becomes text and
+// leaves the other fields and the caller alone.
 func TestEventsUnencodableField(t *testing.T) {
-	e := newEvents(2)
-	e.append(log.LvlInfo, "eez.test", time.Now(), "", map[string]any{"ch": make(chan int), "n": 1})
+	l := log.New()
+	l.SetHandler(log.LvlFilterHandler(log.LvlInfo, log.DiscardHandler()))
+	e := TapEvents(l)
+	l.Debug("[eez] unencodable", "event", "eez.test", "ch", make(chan int), "stringer", panicStringer{}, "marshaler", panicMarshaler{}, "n", 1)
 	evs, _, _ := e.read(1, 1)
 	require.Len(t, evs, 1)
 	var got decoded
 	require.NoError(t, json.Unmarshal(evs[0].raw, &got))
 	require.Equal(t, 1.0, got.Fields["n"])
-	require.IsType(t, "", got.Fields["ch"])
+	for _, k := range []string{"ch", "stringer", "marshaler"} {
+		require.IsType(t, "", got.Fields[k], k)
+	}
+	require.Contains(t, got.Fields["stringer"], "no string")
 }
 
 // A subscriber that falls behind what the stream keeps gets a new
