@@ -18,6 +18,7 @@ package concurrent
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -84,6 +85,37 @@ func TestSemaphoreParallelNeverExceedsLimit(t *testing.T) {
 	for range 16 {
 		wg.Go(func() {
 			for range 5_000 {
+				if !assert.NoError(t, s.Acquire(context.Background())) {
+					return
+				}
+				n := held.Add(1)
+				for m := maxHeld.Load(); n > m && !maxHeld.CompareAndSwap(m, n); m = maxHeld.Load() {
+				}
+				held.Add(-1)
+				s.Release()
+			}
+		})
+	}
+	wg.Wait()
+	require.LessOrEqual(t, maxHeld.Load(), int64(limit))
+	for range limit {
+		require.True(t, s.TryAcquire(), "every permit must come back")
+	}
+	require.False(t, s.TryAcquire())
+}
+
+// GOMAXPROCS can grow after NewSemaphore, so currentP can exceed the shard count.
+func TestSemaphoreGOMAXPROCSGrows(t *testing.T) {
+	prev := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prev)
+	const limit = 3
+	s := NewSemaphore(limit)
+	runtime.GOMAXPROCS(16)
+	var held, maxHeld atomic.Int64
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			for range 2_000 {
 				if !assert.NoError(t, s.Acquire(context.Background())) {
 					return
 				}
