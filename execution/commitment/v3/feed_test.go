@@ -21,13 +21,14 @@ import (
 	"math/rand"
 	"testing"
 
+	keccak "github.com/erigontech/fastkeccak"
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/execution/commitment/nibbles"
 )
 
-// feedKeys mixes accounts, runs of slots under one address and an account followed by its own slots, with runs
-// longer than one hash batch.
+// feedKeys returns accounts and slots of a few addresses in random order, as Updates.Drain gives them.
 func feedKeys(n int, seed int64) []feedEntry {
 	rng := rand.New(rand.NewSource(seed))
 	items := make([]feedEntry, 0, n)
@@ -43,15 +44,37 @@ func feedKeys(n int, seed int64) []feedEntry {
 			items = append(items, feedEntry{plainKey: string(append(bytes.Clone(addr), slot...))})
 		}
 	}
-	return items[:n]
+	items = items[:n]
+	rng.Shuffle(n, func(i, j int) { items[i], items[j] = items[j], items[i] })
+	return items
+}
+
+// uncachedHashedKey is KeyToHexNibbleHash without the keccak cache that hashFeed fills.
+func uncachedHashedKey(key []byte) []byte {
+	if len(key) <= length.Addr {
+		h := keccak.Sum256(key)
+		out := make([]byte, 64)
+		nibbles.Expand(h[:], out)
+		return out
+	}
+	out := make([]byte, 128)
+	h := keccak.Sum256(key[:length.Addr])
+	nibbles.Expand(h[:], out)
+	h = keccak.Sum256(key[length.Addr:])
+	nibbles.Expand(h[:], out[64:])
+	return out
 }
 
 func TestHashFeedMatchesKeyToHexNibbleHash(t *testing.T) {
-	for _, workers := range []int{1, 4} {
-		items := feedKeys(3*hashParallelMin, 1)
-		hashFeed(items, workers)
+	for _, tc := range []struct{ n, workers int }{
+		{3 * hashParallelMin, 1},
+		{3 * hashParallelMin, 4},
+		{hashParallelMin + 1, 64}, // the last workers get no keys
+	} {
+		items := feedKeys(tc.n, 1)
+		hashFeed(items, tc.workers)
 		for i, e := range items {
-			require.Equal(t, commitment.KeyToHexNibbleHash([]byte(e.plainKey)), e.hashedKey, "workers %d, item %d", workers, i)
+			require.Equal(t, uncachedHashedKey([]byte(e.plainKey)), e.hashedKey, "keys %d, workers %d, item %d", tc.n, tc.workers, i)
 		}
 	}
 }

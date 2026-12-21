@@ -46,7 +46,7 @@ func hashFeed(items []feedEntry, workers int) {
 	}
 	chunk := (len(items) + workers - 1) / workers
 	parallelFor(workers, workers, 1, func(w int) {
-		for batch := items[w*chunk : min((w+1)*chunk, len(items))]; len(batch) > 0; {
+		for batch := items[min(w*chunk, len(items)):min((w+1)*chunk, len(items))]; len(batch) > 0; {
 			n := min(len(batch), hashBatch)
 			hashFeedBatch(batch[:n])
 			batch = batch[n:]
@@ -57,7 +57,7 @@ func hashFeed(items []feedEntry, workers int) {
 const hashBatch = 64
 
 // hashFeedBatch hashes the keys of up to hashBatch items. Inputs the keccak cache misses are hashed in one
-// keccak.SumMany256 call; a run of keys under one address hashes the address once.
+// keccak.SumMany256 call.
 func hashFeedBatch(items []feedEntry) {
 	var (
 		hashes         [2 * hashBatch]common.Hash
@@ -66,7 +66,6 @@ func hashFeedBatch(items []feedEntry) {
 		missHashes     [2 * hashBatch][32]byte
 		addrAt, slotAt [hashBatch]int
 		n, m           int
-		prevAddr       []byte
 	)
 	hash := func(d []byte) int {
 		if h, ok := crypto.Keccak256Cached(d); ok {
@@ -80,13 +79,7 @@ func hashFeedBatch(items []feedEntry) {
 	}
 	for i := range items {
 		key := common.ToBytesZeroCopy(items[i].plainKey)
-		addr := key[:min(len(key), length.Addr)]
-		if i > 0 && bytes.Equal(addr, prevAddr) {
-			addrAt[i] = addrAt[i-1]
-		} else {
-			addrAt[i] = hash(addr)
-		}
-		prevAddr = addr
+		addrAt[i] = hash(key[:min(len(key), length.Addr)])
 		if len(key) > length.Addr {
 			slotAt[i] = hash(key[length.Addr:])
 		}
