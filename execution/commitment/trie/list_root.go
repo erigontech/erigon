@@ -21,6 +21,9 @@ package trie
 
 import (
 	"bytes"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	keccak "github.com/erigontech/fastkeccak"
 
@@ -42,6 +45,8 @@ const (
 	listChunk        = 64
 	listChunkBytes   = 4 << 20
 	listOwnLeafBytes = 32 << 10
+	// A chunk of at least listParallelBytes is hashed on several cores.
+	listParallelBytes = 1 << 20
 )
 
 type listKey struct {
@@ -139,7 +144,11 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 				hashed++
 			}
 		}
-		keccak.SumMany256(msgs[:hashed], hashes[:hashed])
+		if chunkBytes >= listParallelBytes {
+			sumManyParallel(msgs[:hashed], hashes[:hashed])
+		} else {
+			keccak.SumMany256(msgs[:hashed], hashes[:hashed])
+		}
 		clear(msgs[:hashed])
 
 		hashed = 0
@@ -160,6 +169,22 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 		first += n
 	}
 	return h.stack[0].hash()
+}
+
+// sumManyParallel is keccak.SumMany256 with groups of one kernel's lanes spread over cores.
+func sumManyParallel(msgs [][]byte, out [][32]byte) {
+	lanes := keccak.SumManyLanes()
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(runtime.GOMAXPROCS(0), (len(msgs)+lanes-1)/lanes) {
+		wg.Go(func() {
+			for i := int(next.Add(int64(lanes))) - lanes; i < len(msgs); i = int(next.Add(int64(lanes))) - lanes {
+				j := min(i+lanes, len(msgs))
+				keccak.SumMany256(msgs[i:j], out[i:j])
+			}
+		})
+	}
+	wg.Wait()
 }
 
 type listHasher struct {
