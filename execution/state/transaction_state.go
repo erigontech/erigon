@@ -1523,6 +1523,19 @@ func (ts *TransactionState) CommitPendingDelegations() error {
 	return nil
 }
 
+// ConsumePendingDelegation removes and returns the pending indicator for authority.
+// A creation that deposits the indicator as the account's code consumes it here so
+// the top-level flush never rewrites the code of an account that is being created.
+func (ts *TransactionState) ConsumePendingDelegation(authority accounts.Address) accounts.Address {
+	j := ts.journal
+	prev := j.pendingDelegations[authority]
+	if !prev.IsNil() {
+		j.pendingDelegationChange(authority, prev)
+		delete(j.pendingDelegations, authority)
+	}
+	return prev
+}
+
 // writeCodeCells keeps the transaction's bytecode, hash, and size writes together.
 // When unchanged is true it removes all three so later reads see the underlying state.
 func (ts *TransactionState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool) {
@@ -1853,6 +1866,22 @@ var zeroBalance uint256.Int
 func (ts *TransactionState) ContractCreatedInTx(addr accounts.Address) bool {
 	created, _ := ts.ownCreateContract(addr)
 	return created
+}
+
+// IsBeingCreated reports whether addr is a contract whose creation is still in
+// progress: this transaction created it and no code has been deposited yet. It is
+// the window in which EIP-7851 SETSELFDELEGATE may record a delegation for the
+// account that its initcode deploys, including frames the initcode enters through
+// DELEGATECALL, which keep that account as the execution-context address.
+func (ts *TransactionState) IsBeingCreated(addr accounts.Address) (bool, error) {
+	if !ts.ContractCreatedInTx(addr) {
+		return false, nil
+	}
+	hash, err := ts.GetCodeHash(addr)
+	if err != nil {
+		return false, err
+	}
+	return hash.IsEmpty(), nil
 }
 
 // SetTransientState sets transient storage for a given account. It

@@ -865,12 +865,28 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 
 	ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, nil, false)
 
+	// EIP-7851: initcode that recorded a self-delegation deposits the indicator
+	// as the account's code instead of the returned data. Non-empty returned data
+	// while an indicator is pending fails the creation.
+	selfDelegateDeposit := false
+	if err == nil && evm.chainRules.IsBogota {
+		if pending := evm.intraBlockState.PendingDelegation(address); !pending.IsNil() {
+			if len(ret) != 0 {
+				err = ErrInvalidCode
+			} else {
+				ret = types.AddressToECDSADisabledDelegation(pending)
+				evm.intraBlockState.ConsumePendingDelegation(address)
+				selfDelegateDeposit = true
+			}
+		}
+	}
 	// EIP-170: Contract code size limit
 	if err == nil {
 		err = CheckMaxCodeSize(len(ret), evm.chainRules)
 	}
-	// Reject code starting with 0xEF if EIP-3541 is enabled.
-	if err == nil && evm.chainRules.IsLondon && len(ret) >= 1 && ret[0] == 0xEF {
+	// Reject code starting with 0xEF if EIP-3541 is enabled. The EIP-7851 delegation
+	// indicator is the one exemption.
+	if err == nil && evm.chainRules.IsLondon && !selfDelegateDeposit && len(ret) >= 1 && ret[0] == 0xEF {
 		err = ErrInvalidCode
 	}
 	// If the contract creation ran successfully and no errors were returned,

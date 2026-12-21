@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -228,4 +229,57 @@ func TestCreationCommitsPendingDelegations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSetSelfDelegateInInitcodeDeposits(t *testing.T) {
+	ts, evm := selfDelegationEVM(t)
+	delegate := accounts.InternAddress(common.HexToAddress("0x31"))
+	initcode := program.New().Push(delegate.Value()).Op(vm.SETSELFDELEGATE)
+	budget := mdgas.MdGas{Execution: 500_000, State: 500_000}
+	_, created, left, _, err := evm.Create(accounts.ZeroAddress, initcode.Bytes(), budget, uint256.Int{}, nil, false)
+	require.NoError(t, err)
+	code, err := ts.GetCode(created)
+	require.NoError(t, err)
+	require.Equal(t, types.AddressToECDSADisabledDelegation(delegate), code)
+	// Being created, SETSELFDELEGATE costs only the access gas (no ACCOUNT_WRITE);
+	// the 23-byte indicator is charged once as a one-word code deposit.
+	const push = 3
+	wantExecution := budget.Execution - push - params.WarmStorageReadCostEIP2929 - params.Keccak256WordGas
+	require.Equal(t, wantExecution, left.Execution)
+}
+
+func TestSetSelfDelegateInInitcodeViaDelegateCall(t *testing.T) {
+	ts, evm := selfDelegationEVM(t)
+	delegate := accounts.InternAddress(common.HexToAddress("0x31"))
+	lib := accounts.InternAddress(common.HexToAddress("0x40"))
+	require.NoError(t, ts.SetCode(lib, program.New().Push(delegate.Value()).Op(vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeContractCreation))
+	initcode := program.New().DelegateCall(nil, lib.Value(), 0, 0, 0, 0)
+	_, created, _, _, err := evm.Create(accounts.ZeroAddress, initcode.Bytes(), mdgas.MdGas{Execution: 500_000, State: 500_000}, uint256.Int{}, nil, false)
+	require.NoError(t, err)
+	code, err := ts.GetCode(created)
+	require.NoError(t, err)
+	require.Equal(t, types.AddressToECDSADisabledDelegation(delegate), code)
+}
+
+func TestSetSelfDelegateInInitcodeReturnDataFails(t *testing.T) {
+	ts, evm := selfDelegationEVM(t)
+	delegate := accounts.InternAddress(common.HexToAddress("0x31"))
+	lib := accounts.InternAddress(common.HexToAddress("0x40"))
+	require.NoError(t, ts.SetCode(lib, program.New().Push(delegate.Value()).Op(vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeContractCreation))
+	initcode := program.New().DelegateCall(nil, lib.Value(), 0, 0, 0, 0).AssertEq(1).ReturnData([]byte{0x01})
+	_, created, _, _, err := evm.Create(accounts.ZeroAddress, initcode.Bytes(), mdgas.MdGas{Execution: 500_000, State: 500_000}, uint256.Int{}, nil, false)
+	require.ErrorIs(t, err, vm.ErrInvalidCode)
+	code, err := ts.GetCode(created)
+	require.NoError(t, err)
+	require.Empty(t, code)
+}
+
+func TestSetSelfDelegateInInitcodeZeroDelegateHalts(t *testing.T) {
+	ts, evm := selfDelegationEVM(t)
+	initcode := program.New().Push0().Op(vm.SETSELFDELEGATE)
+	_, created, _, _, err := evm.Create(accounts.ZeroAddress, initcode.Bytes(), mdgas.MdGas{Execution: 500_000, State: 500_000}, uint256.Int{}, nil, false)
+	require.ErrorIs(t, err, vm.ErrSelfDelegateToZeroAddress)
+	code, err := ts.GetCode(created)
+	require.NoError(t, err)
+	require.Empty(t, code)
 }

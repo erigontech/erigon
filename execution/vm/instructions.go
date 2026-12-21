@@ -1472,7 +1472,13 @@ func opStop(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 
 func opSetSelfDelegate(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	if !scope.hasDelegation {
-		return pc, nil, ErrSelfDelegateWithoutDelegation
+		beingCreated, err := evm.TransactionState().IsBeingCreated(scope.Address())
+		if err != nil {
+			return pc, nil, err
+		}
+		if !beingCreated {
+			return pc, nil, ErrSelfDelegateWithoutDelegation
+		}
 	}
 	delegate := scope.peekAddress(evm)
 	scope.Stack.drop()
