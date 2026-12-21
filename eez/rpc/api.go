@@ -430,7 +430,7 @@ func (a *API) ComposerStatus(context.Context) (*ComposerStatus, error) {
 	out := &ComposerStatus{Held: HeldPool{Inbound: heldStatus(st.Held[composer.Inbound], now), Outbound: heldStatus(st.Held[composer.Outbound], now)}}
 	if src.link != nil {
 		l := src.link.Link()
-		out.Link = &ComposeLink{Target: l.Target, Instance: l.Instance.String(), Name: l.Name, State: l.State, SinceMs: ageMs(l.Since, now)}
+		out.Link = &ComposeLink{Target: l.Target, Instance: l.Instance.String(), Name: l.Name, State: string(l.State), SinceMs: ageMs(l.Since, now)}
 		if tk := l.Ticket; tk != nil {
 			out.Link.LastTicket = &TicketTaken{ID: hexutil.Uint64(tk.ID), Kind: tk.Kind, Parent: hexutil.Uint64(tk.Parent), Timestamp: hexutil.Uint64(tk.Timestamp), AgeMs: ageMs(tk.Taken, now)}
 		}

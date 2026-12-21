@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -85,9 +84,6 @@ type Client struct {
 	instance Instance
 	name     string
 	logger   log.Logger
-	// welcomed reports a subscription the sequencer welcomed and that has
-	// not ended.
-	welcomed atomic.Bool
 
 	// built are the blocks this process built that the sequencer accepted,
 	// oldest first: a signed head naming one needs no request.
@@ -98,14 +94,33 @@ type Client struct {
 	link   Link
 }
 
+// LinkState is where a composer process's subscription stands.
+type LinkState string
+
+const (
+	// LinkConnecting: the first subscription has yet to be welcomed or to
+	// fail.
+	LinkConnecting LinkState = "connecting"
+	// LinkConnected: the sequencer welcomed the subscription, which has not
+	// ended.
+	LinkConnected LinkState = "connected"
+	// LinkDisconnected: the last subscription failed or ended, and none has
+	// been welcomed since.
+	LinkDisconnected LinkState = "disconnected"
+	// LinkRefused: the sequencer refused this composer; no retry follows.
+	LinkRefused LinkState = "refused"
+)
+
+// LinkStates are the values of LinkState.
+var LinkStates = []LinkState{LinkConnecting, LinkConnected, LinkDisconnected, LinkRefused}
+
 // Link is a composer process's subscription to its sequencer.
 type Link struct {
 	Target   string
 	Instance Instance
 	Name     string
-	// State is connecting, connected, disconnected or refused; Since is when
-	// it entered it.
-	State string
+	State    LinkState
+	// Since is when it entered State.
 	Since time.Time
 	// Ticket is the latest ticket taken, nil before the first.
 	Ticket *TakenTicket
@@ -125,7 +140,11 @@ func (c *Client) Link() Link {
 	return c.link
 }
 
-func (c *Client) setState(state string) {
+// connected reports a subscription the sequencer welcomed and that has not
+// ended.
+func (c *Client) connected() bool { return c.Link().State == LinkConnected }
+
+func (c *Client) setState(state LinkState) {
 	c.linkMu.Lock()
 	defer c.linkMu.Unlock()
 	if c.link.State != state {
@@ -176,7 +195,7 @@ func newClient(target string, rpc composepb.ComposeClient, config Config, sequen
 	instance := InstanceOf(secret)
 	return &Client{
 		target: target, rpc: rpc, config: config, sequencer: sequencer, secret: secret, instance: instance, name: name, logger: logger,
-		link: Link{Target: target, Instance: instance, Name: name, State: "connecting", Since: time.Now()},
+		link: Link{Target: target, Instance: instance, Name: name, State: LinkConnecting, Since: time.Now()},
 	}
 }
 
@@ -200,19 +219,18 @@ func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, 
 	retry := reconnectMin
 	for {
 		err := c.subscribe(ctx, heads, requests, newest)
-		welcomed := c.welcomed.Swap(false)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if errors.Is(err, ErrRefused) {
-			c.setState("refused")
+		if ctx.Err() == nil && errors.Is(err, ErrRefused) {
+			c.setState(LinkRefused)
 			c.logger.Error("[eez] the sequencer refused this composer", "event", "eez.composer.sequencer.refused", "target", c.target, "err", err)
 			return err
 		}
-		if welcomed {
+		if c.connected() {
 			retry = reconnectMin
 		}
-		c.setState("disconnected")
+		c.setState(LinkDisconnected)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		c.logger.Warn("[eez] no subscription to the sequencer, retrying", "event", "eez.composer.sequencer.disconnected",
 			"target", c.target, "err", err, "retryIn", retry)
 		select {
@@ -230,11 +248,10 @@ func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, 
 }
 
 // subscribe runs one subscription, from the welcome until it ends, and
-// returns why it ended; welcomed is set while it is past the welcome.
+// returns why it ended; the link is connected from the welcome on.
 func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHead, requests chan<- Request, newest *NewestTicket) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c.setState("connecting")
 	r := c.config.Request(c.secret)
 	r.Name = c.name
 	stream, err := c.rpc.Subscribe(ctx, r)
@@ -249,8 +266,7 @@ func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHea
 	if err != nil {
 		return err
 	}
-	c.welcomed.Store(true)
-	c.setState("connected")
+	c.setState(LinkConnected)
 	c.logger.Info("[eez] subscribed to the sequencer", "event", "eez.composer.sequencer.connected",
 		"target", c.target, "sequencer", c.sequencer, "instance", c.instance)
 	for {
@@ -405,7 +421,7 @@ func (c *Client) Submit(ctx context.Context, a *composepb.Answer) (*composepb.Su
 
 // Peers counts the sequencer as the one peer while subscribed to it.
 func (c *Client) Peers() uint64 {
-	if c.welcomed.Load() {
+	if c.connected() {
 		return 1
 	}
 	return 0

@@ -1049,7 +1049,7 @@
               "disconnected",
               "refused"
             ],
-            "description": "refused: the sequencer refused this composer; no retry follows."
+            "description": "connecting: the first subscription has yet to be welcomed or to fail; disconnected: the last subscription failed or ended, and none was welcomed since; refused: the sequencer refused this composer, and no retry follows."
           },
           "sinceMs": {
             "allOf": [
@@ -1057,7 +1057,7 @@
                 "$ref": "#/components/schemas/Quantity"
               }
             ],
-            "description": "Time in that state, milliseconds."
+            "description": "Time in that state, milliseconds: of disconnected, the whole outage."
           },
           "lastTicket": {
             "oneOf": [
