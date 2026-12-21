@@ -101,11 +101,15 @@ for _ in $(seq 120); do
 done
 sleep 30
 
-# T-NET-8: latest follows the sequencer within one block.
-read -r ref_latest _ < <(block "$FOLLOWER" latest)
-read -r erigon_latest _ < <(block "$ERIGON_RPC" latest)
-[ $((ref_latest - erigon_latest)) -le 1 ] && [ $((erigon_latest - ref_latest)) -le 1 ] \
-	|| fail "latest $erigon_latest, reference $ref_latest"
+# T-NET-8: latest follows the sequencer within one block. A Sync slot lands
+# several blocks at once, so a reading can fall between the reference's import
+# and Erigon's; one slot gives a reading outside that window.
+latest_close() {
+	read -r ref_latest _ < <(block "$FOLLOWER" latest)
+	read -r erigon_latest _ < <(block "$ERIGON_RPC" latest)
+	[ $((ref_latest - erigon_latest)) -le 1 ] && [ $((erigon_latest - ref_latest)) -le 1 ]
+}
+until_true 12 latest_close || fail "latest $erigon_latest, reference $ref_latest"
 
 # Safe and finalized are blocks of the reference chain.
 for tag in safe finalized; do
