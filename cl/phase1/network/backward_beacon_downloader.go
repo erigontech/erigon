@@ -829,7 +829,7 @@ func (b *BackwardBeaconDownloader) resolveGloasLookahead(ctx context.Context, bl
 		return false, nil
 	}
 	if b.httpFallbackURL != "" {
-		log.Warn("[BackwardBeaconDownloader] checkpoint sync URL cannot serve the GLOAS anchor successor, persisting the anchor without payload classification",
+		log.Warn("[BackwardBeaconDownloader] no valid GLOAS anchor successor from the checkpoint sync URL, persisting the anchor without payload classification",
 			"root", b.expectedRoot, "slot", block.Block.Slot)
 	}
 	b.prevBatchTopBlock = block

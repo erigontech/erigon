@@ -268,6 +268,10 @@ func attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.Attes
 }
 
 func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState, attesterSlashing *cltypes.AttesterSlashing, intersection []uint64, fromBlock bool) error {
+	// The store can enter Gloas after the caller checked its slot.
+	if !fromBlock && f.RejectsAttesterSlashings(f.Slot()) {
+		return ErrAttesterSlashingsDisabled
+	}
 	seen := f.allAttesterSlashingIndicesSeen(intersection)
 	var anySlashed bool
 	for _, index := range intersection {

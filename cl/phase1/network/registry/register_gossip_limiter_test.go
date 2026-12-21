@@ -208,8 +208,6 @@ func newGossipManagerWithOneService(t *testing.T, topic string, forkChoice forkc
 	return gm, m
 }
 
-// Attester slashing signatures are verified under the fork-choice write lock, so one peer must not get an unbounded
-// number of slashings into that path.
 func TestAttesterSlashingsFromOnePeerAreLimited(t *testing.T) {
 	freezePeerLimiterClock(t)
 	gm, m := newGossipManagerWithOneService(t, clgossip.TopicNameAttesterSlashing, forkchoice_mock.NewForkChoiceStorageMock(t), anyPublishedHead, 0)

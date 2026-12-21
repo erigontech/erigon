@@ -119,29 +119,11 @@ func TestNewGloasSuccessorValidatorRejectsMalformedSuccessor(t *testing.T) {
 	require.Equal(t, uint64(10), anchorState.Slot())
 }
 
-func singleIndexSlashing() *cltypes.AttesterSlashing {
+func newTestAttesterSlashing() *cltypes.AttesterSlashing {
 	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
 	slashing.Attestation_1.AttestingIndices.Append(1)
 	slashing.Attestation_2.AttestingIndices.Append(1)
 	return slashing
-}
-
-func TestNewGloasSuccessorValidatorAttesterSlashings(t *testing.T) {
-	anchorState := state.New(gloasFromGenesisConfig())
-	anchorState.SetVersion(clparams.GloasVersion)
-	require.NoError(t, anchorState.SetSlot(10))
-	anchorRoot, err := anchorState.BlockRoot()
-	require.NoError(t, err)
-	successor := makeGloasBlock(11, hash(0xaa), hash(0xbb))
-	successor.Block.ParentRoot = anchorRoot
-	successor.Block.Body.AttesterSlashings.Append(singleIndexSlashing())
-
-	err = NewGloasSuccessorValidator(anchorState, anchorRoot, false)(successor)
-	require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
-
-	err = NewGloasSuccessorValidator(anchorState, anchorRoot, true)(successor)
-	require.ErrorContains(t, err, "transition GLOAS successor")
-	require.NotErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
 }
 
 func TestBackwardBeaconDownloaderInitialCheckpointRejectedSuccessor(t *testing.T) {
@@ -164,7 +146,7 @@ func TestBackwardBeaconDownloaderInitialCheckpointRejectedSuccessor(t *testing.T
 					parentBlockHash = hash(0xaa)
 				}
 				successor := makeGloasBlock(12, hash(0xbb), parentBlockHash)
-				successor.Block.Body.AttesterSlashings.Append(singleIndexSlashing())
+				successor.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
 				linkBeaconBlocks(t, target, successor)
 				targetRoot, err := target.Block.HashSSZ()
 				require.NoError(t, err)
@@ -193,21 +175,15 @@ func TestBackwardBeaconDownloaderInitialCheckpointRejectedSuccessor(t *testing.T
 
 				anchorState := state.New(cfg)
 				anchorState.SetVersion(clparams.GloasVersion)
-				downloader := &BackwardBeaconDownloader{
-					expectedRoot:           targetRoot,
-					httpFallbackURL:        server.URL,
-					beaconCfg:              cfg,
-					validateGloasSuccessor: NewGloasSuccessorValidator(anchorState, targetRoot, test.acceptAttesterSlashings),
-				}
-				downloader.SetCurrentSlotSampler(func() uint64 { return 13 })
-				downloader.httpPreferred.Store(true)
-				downloader.slotToDownload.Store(target.Block.Slot)
 				initialBlocks := 0
-				if !test.noInitialCallback {
-					downloader.SetOnInitialGloasBlock(targetRoot, func(*cltypes.SignedBeaconBlock) error {
-						initialBlocks++
-						return nil
-					})
+				downloader := newInitialGloasAnchorDownloader(t, target, server.URL, 13, func(*cltypes.SignedBeaconBlock) error {
+					initialBlocks++
+					return nil
+				})
+				downloader.validateGloasSuccessor = NewGloasSuccessorValidator(anchorState, targetRoot, test.acceptAttesterSlashings)
+				downloader.httpPreferred.Store(true)
+				if test.noInitialCallback {
+					downloader.onInitialGloasBlock = nil
 				}
 				downloader.SetOnNewBlock(func(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
 					t.Fatal("the rejected successor must not classify the anchor")
@@ -217,6 +193,12 @@ func TestBackwardBeaconDownloaderInitialCheckpointRejectedSuccessor(t *testing.T
 				if !test.wantSourceFailures {
 					err := downloader.RequestMore(t.Context())
 					require.ErrorIs(t, err, errInvalidCanonicalGloasSuccessor)
+					if test.acceptAttesterSlashings {
+						require.ErrorContains(t, err, "transition GLOAS successor")
+						require.NotErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
+					} else {
+						require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
+					}
 					require.Zero(t, downloader.gloasSuccessorSourceFailures)
 					require.Zero(t, initialBlocks)
 					return

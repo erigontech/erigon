@@ -17,16 +17,17 @@
 package forkchoice
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/common"
 )
 
-func singleIndexAttesterSlashing() *cltypes.AttesterSlashing {
+func newTestAttesterSlashing() *cltypes.AttesterSlashing {
 	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
 	slashing.Attestation_1.AttestingIndices.Append(1)
 	slashing.Attestation_2.AttestingIndices.Append(1)
@@ -46,7 +47,7 @@ func newBlockWithAttesterSlashing(store *ForkChoiceStore, version clparams.State
 	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, version)
 	block.Block.Slot = slot
 	for range slashings {
-		block.Block.Body.AttesterSlashings.Append(singleIndexAttesterSlashing())
+		block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
 	}
 	return block
 }
@@ -104,20 +105,12 @@ func TestBlockAdmissionAttesterSlashings(t *testing.T) {
 			if test.rejected {
 				require.ErrorIs(t, err, ErrBlockInvalid)
 				require.ErrorIs(t, err, ErrAttesterSlashingsDisabled)
+				require.ErrorIs(t, store.OnBlock(t.Context(), block, false, false, false), ErrAttesterSlashingsDisabled)
 				return
 			}
 			require.NoError(t, err)
 		})
 	}
-}
-
-func TestOnBlockRejectsAttesterSlashings(t *testing.T) {
-	store := newAttesterSlashingsDisabledTestStore(t, 0)
-	block := newBlockWithAttesterSlashing(store, clparams.GloasVersion, 12, 1)
-
-	err := store.OnBlock(context.Background(), block, false, false, false)
-
-	require.ErrorIs(t, err, ErrAttesterSlashingsDisabled)
 }
 
 func TestAttesterSlashingsAtFinalizedHorizonIsNoOp(t *testing.T) {
@@ -129,5 +122,36 @@ func TestAttesterSlashingsAtFinalizedHorizonIsNoOp(t *testing.T) {
 	store.mu.RUnlock()
 	require.ErrorIs(t, err, errBlockAtFinalizedHorizon)
 
-	require.NoError(t, store.OnBlock(context.Background(), block, false, false, false))
+	require.NoError(t, store.OnBlock(t.Context(), block, false, false, false))
+}
+
+func TestAttesterSlashingRechecksGloasBeforeStoring(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fromBlock bool
+		want      error
+	}{
+		{name: "standalone slashing", want: ErrAttesterSlashingsDisabled},
+		{name: "slashing of an imported pre-Gloas block", fromBlock: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, s, slashing := signedAttesterSlashingFixture(t)
+			cfg := *store.beaconCfg
+			cfg.GloasForkEpoch = 1
+			store.beaconCfg = &cfg
+			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+			intersection, err := attesterSlashingIntersection(slashing)
+			require.NoError(t, err)
+			require.False(t, store.RejectsAttesterSlashings(store.Slot()))
+			inputs, _, err := store.prepareAttesterSlashing(slashing, intersection, false, false, tc.fromBlock)
+			require.NoError(t, err)
+
+			store.timeMs.Store(slotStartTimeMs(store, cfg.SlotsPerEpoch))
+			err = store.finishAttesterSlashing(slashing, intersection, inputs, false, tc.fromBlock)
+
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, tc.fromBlock, store.isUnequivocating(1))
+			require.Equal(t, tc.fromBlock, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
+		})
+	}
 }

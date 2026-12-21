@@ -17,7 +17,6 @@
 package registry
 
 import (
-	"context"
 	"errors"
 	"testing"
 
@@ -42,8 +41,7 @@ func TestAttesterSlashingTopicIgnoresSubjectSlotBeforeDecoding(t *testing.T) {
 		undecodable bool
 		ignored     bool
 	}{
-		{name: "subject slot, valid message", storeSlot: subjectSlot, enforce: true, ignored: true},
-		{name: "subject slot, undecodable message", storeSlot: subjectSlot, enforce: true, undecodable: true, ignored: true},
+		{name: "subject slot", storeSlot: subjectSlot, enforce: true, ignored: true},
 		{name: "before Gloas, undecodable message", storeSlot: subjectSlot - 1, enforce: true, undecodable: true},
 		{name: "before Gloas, valid message", storeSlot: subjectSlot - 1, enforce: true},
 		{name: "enforcement off, valid message", storeSlot: subjectSlot},
@@ -58,7 +56,7 @@ func TestAttesterSlashingTopicIgnoresSubjectSlotBeforeDecoding(t *testing.T) {
 					m.attesterSlashing.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, errors.New("bad ssz"))
 				} else {
 					m.attesterSlashing.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[cltypes.AttesterSlashing])
-					m.attesterSlashing.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, *uint64, *cltypes.AttesterSlashing) error { return nil })
+					m.attesterSlashing.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 				}
 			}
 
