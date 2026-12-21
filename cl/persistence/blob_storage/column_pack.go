@@ -280,7 +280,8 @@ func (s *dataColumnStorageImpl) openPack(slot uint64, root common.Hash) (*pack, 
 }
 
 // EarliestStoredSlot returns the slot of the earliest stored column; found is false when none is stored.
-// The answer is cached: writes lower it in place, removals and prunes that may have touched it force a rescan.
+// The answer is cached: writes lower it in place, removals and prunes that may have touched it force a rescan,
+// and a prune that failed keeps it for a bounded number of calls.
 func (s *dataColumnStorageImpl) EarliestStoredSlot() (slot uint64, found bool, err error) {
 	c := &s.earliest
 	if slot, found, ok, err := c.cached(); ok {
@@ -405,9 +406,9 @@ func (c *earliestCache) removalFailed() {
 }
 
 // lowestColumnSlot returns the lowest slot of a column the bucket can serve. A root's loose files and its
-// pack share one slot, so one file per root is peeked. A file that cannot be opened or read is skipped, which
-// marks the scan incomplete, and its error is returned only when no other column is found; one that cannot be
-// decoded holds nothing.
+// pack share one slot, so the scan of a root ends at its first readable column. A file that cannot be opened
+// or read is skipped, which marks the scan incomplete, and its error is returned only when no other column is
+// found; one that cannot be decoded holds nothing.
 func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, found bool, err error) {
 	lowest := uint64(math.MaxUint64)
 	var firstErr error
@@ -439,12 +440,10 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		}
 	}
 	peeked := map[string]struct{}{}
-	loose := map[string]struct{}{}
 	err = s.eachEntry(bucket, func(f os.FileInfo) {
 		if !isStoredSidecar(f) {
 			return
 		}
-		loose[f.Name()] = struct{}{}
 		root, _, _ := strings.Cut(f.Name(), "_")
 		if _, done := peeked[root]; done {
 			return
@@ -481,9 +480,19 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 			return
 		}
 		defer pk.Close()
+		if _, done := peeked[root.String()]; done {
+			return
+		}
 		for idx, fr := range pk.frames {
+			if fr.n == 0 {
+				continue
+			}
 			// A loose file of the same column is read instead of its frame.
-			if _, shadowed := loose[root.String()+"_"+strconv.Itoa(idx)]; shadowed || fr.n == 0 {
+			shadowed, err := s.exists(bucketNum*subdivisionSlot, root, uint64(idx))
+			if err != nil {
+				noteOpenErr(err)
+			}
+			if shadowed || err != nil {
 				continue
 			}
 			if peek(io.NewSectionReader(pk, int64(fr.off), int64(fr.n))) {

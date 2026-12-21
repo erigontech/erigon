@@ -636,11 +636,11 @@ func (d *peerdas) PruneBelow(slot uint64) error {
 		return err
 	}
 	d.pruneBlobRecoveriesBelow(slot)
+	d.state.SetLocalReadFloor(slot)
 	// The prune floor does not mean the columns above it are stored, so advertise the earliest
 	// stored column slot when it is higher. It drops when a backfill stores earlier columns.
 	stored, found, storedErr := d.columnStorage.EarliestStoredSlot()
 	if storedErr == nil {
-		d.state.SetLocalReadFloor(max(slot, stored))
 		if !found {
 			// Nothing to serve: never move down to the floor.
 			stored = d.state.GetEarliestAvailableSlot()
@@ -649,9 +649,6 @@ func (d *peerdas) PruneBelow(slot uint64) error {
 		return err
 	}
 	log.Warn("[peerdas] failed to read the earliest stored column slot", "err", storedErr)
-	if slot == 0 || slot > d.state.GetLocalReadFloor() {
-		d.state.SetLocalReadFloor(slot)
-	}
 	if slot == 0 || slot > d.state.GetEarliestAvailableSlot() {
 		d.state.SetEarliestAvailableSlot(slot)
 	}

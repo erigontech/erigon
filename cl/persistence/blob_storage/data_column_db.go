@@ -293,7 +293,7 @@ func (s *dataColumnStorageImpl) ReadColumnSidecarByColumnIndex(ctx context.Conte
 		}
 		return nil, fmt.Errorf("%w: %w", ErrColumnUnreadable, err)
 	}
-	// BlockRoot and Slot are not part of SSZ schema, set them from parameters
+	// The SSZ schema has no BlockRoot, and Slot only from Gloas on, so set both from the parameters.
 	data.BlockRoot = blockRoot
 	data.Slot = slot
 	return data, nil
