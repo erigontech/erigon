@@ -80,12 +80,12 @@ func (stubBbdHeaderReader) HeaderByHash(context.Context, common.Hash) (*types.He
 	return nil, nil
 }
 
-func newTestBbd(t *testing.T, fetcher Fetcher) *BackwardBlockDownloader {
+func newTestBbd(t *testing.T, fetcher Fetcher, opts ...BackwardBlockDownloaderOption) *BackwardBlockDownloader {
 	t.Helper()
 	logger := testlog.Logger(t, log.LvlCrit)
 	peerTracker := NewPeerTracker(logger, nil)
 	peerTracker.PeerConnected(PeerIdFromUint64(1))
-	return NewBackwardBlockDownloader(logger, fetcher, peerTracker, t.TempDir())
+	return NewBackwardBlockDownloader(logger, fetcher, peerTracker, t.TempDir(), opts...)
 }
 
 // EL behind the requested header by more than the limit: fail-fast at initial-header step.
@@ -209,7 +209,7 @@ func TestBackwardBlockDownloader_KeepsBogotaBALAboveTheGasLimitAllowance(t *test
 	withdrawalsHash := empty.RootHash
 	header := &types.Header{
 		Number:              *uint256.NewInt(1),
-		Time:                1,
+		Time:                2,
 		GasLimit:            gasLimit,
 		TxHash:              empty.RootHash,
 		UncleHash:           empty.UncleHash,
@@ -218,21 +218,20 @@ func TestBackwardBlockDownloader_KeepsBogotaBALAboveTheGasLimitAllowance(t *test
 	}
 	cfg := chain.AllProtocolChanges.Copy()
 	cfg.BogotaTime = common.NewUint64(header.Time)
-	logger := testlog.Logger(t, log.LvlCrit)
-	peerTracker := NewPeerTracker(logger, nil)
-	peerTracker.PeerConnected(PeerIdFromUint64(1))
+	var balReqs []BALRequest
 	balFetcher := balFetcherFunc(func(_ context.Context, reqs []BALRequest) map[common.Hash]*types.BlockAccessListSidecar {
-		require.Len(t, reqs, 1)
-		require.True(t, reqs[0].Bogota)
+		balReqs = reqs
 		return map[common.Hash]*types.BlockAccessListSidecar{header.Hash(): bal}
 	})
-	bbd := NewBackwardBlockDownloader(logger, &bodyServingBbdFetcher{}, peerTracker, t.TempDir(), WithBALFetcher(balFetcher, cfg))
+	bbd := newTestBbd(t, &bodyServingBbdFetcher{}, WithBALFetcher(balFetcher, cfg))
 	feed := BbdResultFeed{ch: make(chan BlockBatchResult, 1)}
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
 	require.NoError(t, bbd.downloadBlocksForHeaders(t.Context(), []*types.Header{header}, peersContext{}, applyBbdOptions(p2pcfg.DefaultBlockDownload), ticker, feed))
 	batch, err := feed.Next(t.Context())
 	require.NoError(t, err)
+	require.Len(t, balReqs, 1)
+	require.True(t, balReqs[0].Bogota)
 	require.Len(t, batch.Blocks, 1)
 	require.Same(t, bal, batch.Blocks[0].BlockAccessListSidecar())
 }
