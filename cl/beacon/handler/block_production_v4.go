@@ -50,14 +50,15 @@ type gloasBlockProductionOptions struct {
 
 type gloasBlockProductionOptionsKey struct{}
 
-func decodeGloasBlockProductionOptions(w http.ResponseWriter, r *http.Request, targetSlot uint64, consensusVersion clparams.StateVersion) (*gloasBlockProductionOptions, error) {
+func decodeGloasBlockProductionOptions(w http.ResponseWriter, r *http.Request, cfg *clparams.BeaconChainConfig, targetSlot uint64) (*gloasBlockProductionOptions, error) {
 	version := r.Header.Get("Eth-Consensus-Version")
 	if version == "" {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("Eth-Consensus-Version header is required"))
 	}
 	parsedVersion, err := clparams.StringToClVersion(version)
-	if err != nil || parsedVersion != consensusVersion {
-		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("v4 block production at this slot requires %s consensus version", consensusVersion))
+	slotVersion := cfg.GetCurrentStateVersion(targetSlot / cfg.SlotsPerEpoch)
+	if err != nil || parsedVersion != slotVersion {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("v4 block production requires the %s consensus version at slot %d", slotVersion, targetSlot))
 	}
 	includePayloadValue := r.URL.Query().Get("include_payload")
 	if includePayloadValue == "" {
@@ -145,11 +146,7 @@ func (a *ApiHandler) PostEthV4ValidatorBlock(w http.ResponseWriter, r *http.Requ
 	if a.beaconChainCfg.SlotsPerEpoch == 0 || targetSlot/a.beaconChainCfg.SlotsPerEpoch < a.beaconChainCfg.GloasForkEpoch {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("v4 block production is unavailable before Gloas"))
 	}
-	consensusVersion := clparams.GloasVersion
-	if a.beaconChainCfg.GetCurrentStateVersion(targetSlot/a.beaconChainCfg.SlotsPerEpoch) >= clparams.PQVersion {
-		consensusVersion = clparams.PQVersion
-	}
-	options, err := decodeGloasBlockProductionOptions(w, r, targetSlot, consensusVersion)
+	options, err := decodeGloasBlockProductionOptions(w, r, a.beaconChainCfg, targetSlot)
 	if err != nil {
 		return nil, err
 	}

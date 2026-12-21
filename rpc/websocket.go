@@ -85,7 +85,7 @@ func (s *Server) WebsocketHandler(allowedOrigins []string, jwtSecret []byte, com
 			logger.Warn("WebSocket upgrade failed", "err", err)
 			return
 		}
-		codec := newWebsocketCodec(conn, hw.conn, &s.ingress, r.Host, r.Header, r.RemoteAddr)
+		codec := newWebsocketCodec(conn, hw.conn, &s.ingress, s.bodyLimit, r.Host, r.Header, r.RemoteAddr)
 		// Tag the connection context so BeginRo fails fast (ErrReadTxLimitExceeded)
 		// instead of blocking indefinitely when the DB semaphore is full.
 		// r.Context() remains valid for the lifetime of the WebSocket session because
@@ -480,13 +480,13 @@ type websocketCodec struct {
 // NewWebsocketCodec wraps a coder websocket connection as a ServerCodec.
 // remoteAddr should be r.RemoteAddr on the server side, or the endpoint URL on the client side.
 func NewWebsocketCodec(conn *websocket.Conn, host string, req http.Header, remoteAddr string) ServerCodec {
-	return newWebsocketCodec(conn, nil, nil, host, req, remoteAddr)
+	return newWebsocketCodec(conn, nil, nil, wsMessageSizeLimit, host, req, remoteAddr)
 }
 
 // newWebsocketCodec is NewWebsocketCodec with the hijacked socket, which bounds and coalesces
-// server writes, and the server's ingress budget.
-func newWebsocketCodec(conn *websocket.Conn, netConn *heldConn, budget *ingressBudget, host string, req http.Header, remoteAddr string) *websocketCodec {
-	conn.SetReadLimit(wsMessageSizeLimit)
+// server writes, the server's ingress budget and its body limit.
+func newWebsocketCodec(conn *websocket.Conn, netConn *heldConn, budget *ingressBudget, readLimit int64, host string, req http.Header, remoteAddr string) *websocketCodec {
+	conn.SetReadLimit(readLimit)
 	adapter := &wsConnAdapter{conn: conn, netConn: netConn, budget: budget}
 	wc := &websocketCodec{
 		jsonCodec: newFuncCodec(adapter, adapter.encode, nil, adapter.readFrame),

@@ -74,6 +74,9 @@ const (
 	LatestExecutionPayloadBidLeafIndex    StateLeafIndex = 43
 	PayloadExpectedWithdrawalsLeafIndex   StateLeafIndex = 44
 	PtcWindowLeafIndex                    StateLeafIndex = 45
+	// Heze
+	ValidatorPQRegistrationsLeafIndex StateLeafIndex = 46
+	BuilderPQRegistrationsLeafIndex   StateLeafIndex = 47
 	// PQ: sync committee leaves 22 and 23 and leaves 46 and 47 are gaps
 	ValidatorPreregistrationsLeafIndex  StateLeafIndex = 48
 	BuilderPreregistrationsLeafIndex    StateLeafIndex = 49
@@ -85,6 +88,7 @@ const (
 	StateLeafSizeElectra = 37
 	StateLeafSizeFulu    = 38
 	StateLeafSizeGloas   = 46
+	StateLeafSizeHeze    = 48
 	StateLeafSizePQ      = 51
 
 	StateLeafSizeLatest = StateLeafSizePQ

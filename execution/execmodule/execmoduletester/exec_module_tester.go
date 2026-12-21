@@ -79,6 +79,7 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/tests/chaos_monkey"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	debugtracer "github.com/erigontech/erigon/execution/tracing/tracers/debug"
 	"github.com/erigontech/erigon/execution/types"
@@ -475,6 +476,12 @@ func WithExecutionPathReporter(report func(ethconfig.BlockExecutionPath)) Option
 	}
 }
 
+func WithExecutionFaults(faults chaos_monkey.Faults) Option {
+	return func(opts *options) {
+		opts.executionFaults = &faults
+	}
+}
+
 // WithDefaultStateCacheBudget keeps the node's state-cache budget instead of the small test one.
 func WithDefaultStateCacheBudget() Option {
 	return func(opts *options) {
@@ -483,6 +490,7 @@ func WithDefaultStateCacheBudget() Option {
 }
 
 type options struct {
+	executionFaults          *chaos_monkey.Faults
 	defaultStateCacheBudget  bool
 	executionPathReporter    func(ethconfig.BlockExecutionPath)
 	stepSize                 *uint64
@@ -675,6 +683,9 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	logger.SetHandler(log.LvlFilterHandler(logLvl, log.StderrHandler))
 
 	ctx, ctxCancel := context.WithCancel(context.Background())
+	if opt.executionFaults != nil {
+		ctx = chaos_monkey.WithFaults(ctx, *opt.executionFaults)
+	}
 	var dbOpts []temporaltest.Option
 	if opt.stepSize != nil {
 		dbOpts = append(dbOpts, temporaltest.WithStepSize(*opt.stepSize))

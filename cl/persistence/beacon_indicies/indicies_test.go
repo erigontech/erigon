@@ -21,10 +21,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
+	"runtime"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -658,7 +663,7 @@ func TestHasMorePrunableBeaconBlocksReturnsCursorError(t *testing.T) {
 	require.ErrorIs(t, err, wantErr)
 }
 
-// See zstdWriterPool for why the output has to stay byte-identical.
+// See zstdWriter for why the output has to stay byte-identical.
 func TestWriteBeaconBlockMatchesReferenceEncoderOptions(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -676,46 +681,7 @@ func TestWriteBeaconBlockMatchesReferenceEncoderOptions(t *testing.T) {
 	stored, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, blockRoot))
 	require.NoError(t, err)
 
-	var want bytes.Buffer
-	enc, err := zstd.NewWriter(&want, zstd.WithEncoderLevel(zstd.SpeedBetterCompression))
-	require.NoError(t, err)
-	_, err = snapshot_format.WriteBlockForSnapshot(enc, block, nil)
-	require.NoError(t, err)
-	require.NoError(t, enc.Close())
-
-	require.Equal(t, want.Bytes(), stored)
-}
-
-// Window and history options only start to change the output once a payload crosses
-// the 128KiB block size, which a single beacon block stays well below.
-func TestZstdWriterPoolMatchesReferenceEncoderOptionsOnLargePayload(t *testing.T) {
-	payload := make([]byte, 4<<20)
-	r := rand.New(rand.NewSource(1))
-	for i := range payload {
-		if i%23 == 0 {
-			payload[i] = byte(r.Intn(256))
-		} else {
-			payload[i] = byte(i % 251)
-		}
-	}
-
-	var want bytes.Buffer
-	ref, err := zstd.NewWriter(&want, zstd.WithEncoderLevel(zstd.SpeedBetterCompression))
-	require.NoError(t, err)
-	_, err = ref.Write(payload)
-	require.NoError(t, err)
-	require.NoError(t, ref.Close())
-
-	// Twice, so a pooled encoder also has to match after reuse.
-	for range 2 {
-		var got bytes.Buffer
-		enc := getZstdWriter(&got)
-		_, err = enc.Write(payload)
-		require.NoError(t, err)
-		require.NoError(t, enc.Close())
-		putZstdWriter(enc)
-		require.Equal(t, want.Bytes(), got.Bytes())
-	}
+	require.Equal(t, referenceBlockEncoding(t, block), stored)
 }
 
 // Slot keys are 4 bytes: a slot beyond them has no canonical block, it is not read as the truncated slot.
@@ -734,4 +700,137 @@ func TestReadCanonicalBlockRootIgnoresASlotBeyondTheKeyRange(t *testing.T) {
 	got, err = ReadCanonicalBlockRoot(tx, 1<<32+5)
 	require.NoError(t, err)
 	require.Equal(t, common.Hash{}, got)
+}
+
+func newReferenceZstdWriter(t *testing.T, w io.Writer) *zstd.Encoder {
+	enc, err := zstd.NewWriter(w,
+		zstd.WithEncoderLevel(zstd.SpeedBetterCompression))
+	require.NoError(t, err)
+	return enc
+}
+
+func compressiblePayload(size int) []byte {
+	payload := make([]byte, size)
+	r := rand.New(rand.NewSource(int64(size)))
+	for i := range payload {
+		if i%23 == 0 {
+			payload[i] = byte(r.Intn(256))
+		} else {
+			payload[i] = byte(i % 251)
+		}
+	}
+	return payload
+}
+
+type errWriter struct{}
+
+func (errWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func referenceBlockEncoding(t *testing.T, block *cltypes.SignedBeaconBlock) []byte {
+	var want bytes.Buffer
+	enc := newReferenceZstdWriter(t, &want)
+	_, err := snapshot_format.WriteBlockForSnapshot(enc, block, nil)
+	require.NoError(t, err)
+	require.NoError(t, enc.Close())
+	return want.Bytes()
+}
+
+func TestCompressBlockReleasesWriterOnError(t *testing.T) {
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+	block.Block.Slot = 42
+	block.EncodingSizeSSZ()
+
+	require.Error(t, compressBlock(errWriter{}, block))
+	require.True(t, zstdWriterMu.TryLock(), "shared zstd writer still locked after an encode error")
+	zstdWriterMu.Unlock()
+
+	var got bytes.Buffer
+	require.NoError(t, compressBlock(&got, block))
+	require.Equal(t, referenceBlockEncoding(t, block), got.Bytes())
+}
+
+func TestCompressBlockReusesEncoder(t *testing.T) {
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+	block.Block.Slot = 42
+	block.EncodingSizeSSZ()
+
+	const writes = 50
+	var buf bytes.Buffer
+	require.NoError(t, compressBlock(&buf, block))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range writes {
+		buf.Reset()
+		require.NoError(t, compressBlock(&buf, block))
+		runtime.GC()
+		runtime.GC()
+	}
+	runtime.ReadMemStats(&after)
+
+	perWrite := (after.TotalAlloc - before.TotalAlloc) / writes
+	require.Less(t, perWrite, uint64(256<<10), "compressBlock allocates an encoder per write")
+}
+
+func TestCompressBlockConcurrentMatchesReference(t *testing.T) {
+	small := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
+	small.Block.Slot = 42
+	small.EncodingSizeSSZ()
+
+	large := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
+	large.Block.Slot = 43
+	r := rand.New(rand.NewSource(7))
+	for range 4096 {
+		var commitment cltypes.KZGCommitment
+		r.Read(commitment[:24])
+		large.Block.Body.BlobKzgCommitments.Append(&commitment)
+	}
+	large.EncodingSizeSSZ()
+
+	var snapshot bytes.Buffer
+	_, err := snapshot_format.WriteBlockForSnapshot(&snapshot, large, nil)
+	require.NoError(t, err)
+	require.Greater(t, snapshot.Len(), 128<<10)
+
+	blocks := []*cltypes.SignedBeaconBlock{small, large}
+	want := [][]byte{referenceBlockEncoding(t, small), referenceBlockEncoding(t, large)}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			var buf bytes.Buffer
+			for i := range 50 {
+				buf.Reset()
+				assert.NoError(t, compressBlock(&buf, blocks[i%2]))
+				assert.Equal(t, want[i%2], buf.Bytes())
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestZstdWriterMatchesFreshEncoderAcrossPayloadSequence(t *testing.T) {
+	sizes := []int{1, 4 << 10, 128<<10 - 1, 128 << 10, 128<<10 + 1, 1<<20 + 17, 9 << 20}
+	descending := slices.Clone(sizes)
+	slices.Reverse(descending)
+	sequence := slices.Concat(sizes, descending)
+	for _, size := range sequence {
+		payload := compressiblePayload(size)
+		var want bytes.Buffer
+		ref := newReferenceZstdWriter(t, &want)
+		_, err := ref.Write(payload)
+		require.NoError(t, err)
+		require.NoError(t, ref.Close())
+
+		got := func() []byte {
+			var buf bytes.Buffer
+			zstdWriterMu.Lock()
+			defer zstdWriterMu.Unlock()
+			zstdWriter.Reset(&buf)
+			defer zstdWriter.Reset(nil)
+			_, err := zstdWriter.Write(payload)
+			require.NoError(t, err)
+			require.NoError(t, zstdWriter.Close())
+			return buf.Bytes()
+		}()
+		require.Equal(t, want.Bytes(), got, "size %d", size)
+	}
 }

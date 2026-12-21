@@ -121,6 +121,13 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 			dst.ptcWindow.Set(i, ptc)
 		}
 	}
+
+	dst.validatorPQPositions = nil
+	dst.validatorPQRemoved = false
+	if b.version.IsHezeLineage() {
+		dst.validatorPQRegistrations = b.validatorPQRegistrations.ShallowCopy()
+		dst.builderPQRegistrations = b.builderPQRegistrations.ShallowCopy()
+	}
 	if b.version >= clparams.PQVersion {
 		dst.validatorPreregistrations = b.validatorPreregistrations.ShallowCopy()
 		dst.builderPreregistrations = b.builderPreregistrations.ShallowCopy()

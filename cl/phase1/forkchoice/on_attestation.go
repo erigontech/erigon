@@ -328,11 +328,11 @@ func (f *ForkChoiceStore) getLatestMessage(validatorIndex uint64) (LatestMessage
 }
 
 func (f *ForkChoiceStore) isUnequivocating(validatorIndex uint64) bool {
-	return isEquivocating(f.equivocatingIndicies, validatorIndex)
+	return isBitSet(f.equivocatingIndicies, validatorIndex)
 }
 
-func isEquivocating(indices []byte, index uint64) bool {
-	return index/8 < uint64(len(indices)) && indices[index/8]&(1<<(index%8)) != 0
+func isBitSet(bitset []byte, i uint64) bool {
+	return i/8 < uint64(len(bitset)) && bitset[i/8]&(1<<(i%8)) != 0
 }
 
 func (f *ForkChoiceStore) setUnequivocating(validatorIndex uint64) {
@@ -365,26 +365,27 @@ func (f *ForkChoiceStore) setUnequivocating(validatorIndex uint64) {
 func (f *ForkChoiceStore) updateLatestMessages(attestation *solid.Attestation, indices []uint64) {
 	data := attestation.Data
 	message := LatestMessage{Epoch: data.Target.Epoch, Slot: data.Slot, Root: data.BeaconBlockRoot, PayloadPresent: data.CommitteeIndex == 1}
-	slot := f.Slot()
-	tracker := f.fastConfirmation
-	if tracker != nil {
-		slot = tracker.voteSlot
-		if data.Slot >= slot {
-			tracker.queueVotes(message, indices)
-			return
-		}
+	if data.Slot >= f.slotStartsRunThrough {
+		f.queueVotes(message, indices)
+		return
 	}
-	gloas := f.prepareVoteUpdate(slot)
+	gloas := f.prepareVoteUpdate(f.slotStartsRunThrough)
 	for _, index := range indices {
 		f.applyLatestMessage(index, message, gloas)
 	}
 }
 
-func (t *fastConfirmationTracker) queueVotes(message LatestMessage, indices []uint64) {
-	pending := t.pendingVotes[message.Slot]
+func (f *ForkChoiceStore) queueVotes(message LatestMessage, indices []uint64) {
+	if f.pendingVotes == nil {
+		f.pendingVotes = make(map[uint64]map[uint64]LatestMessage)
+	}
+	pending := f.pendingVotes[message.Slot]
 	if pending == nil {
-		pending = make(map[uint64]LatestMessage)
-		t.pendingVotes[message.Slot] = pending
+		pending, f.drainedVotes = f.drainedVotes, nil
+		if pending == nil {
+			pending = make(map[uint64]LatestMessage)
+		}
+		f.pendingVotes[message.Slot] = pending
 	}
 	for _, index := range indices {
 		if _, exists := pending[index]; !exists {
@@ -394,19 +395,18 @@ func (t *fastConfirmationTracker) queueVotes(message LatestMessage, indices []ui
 }
 
 func (f *ForkChoiceStore) applyPendingVotes(currentSlot uint64) {
-	tracker := f.fastConfirmation
-	for tracker.voteSlot < currentSlot {
-		slot := tracker.voteSlot
-		tracker.voteSlot++
-		pending := tracker.pendingVotes[slot]
-		if len(pending) > 0 {
-			gloas := f.prepareVoteUpdate(tracker.voteSlot)
-			for index, message := range pending {
-				f.applyLatestMessage(index, message, gloas)
-			}
-		}
-		delete(tracker.pendingVotes, slot)
+	slot := currentSlot - 1
+	pending, ok := f.pendingVotes[slot]
+	if !ok {
+		return
 	}
+	gloas := f.prepareVoteUpdate(currentSlot)
+	for index, message := range pending {
+		f.applyLatestMessage(index, message, gloas)
+	}
+	delete(f.pendingVotes, slot)
+	clear(pending)
+	f.drainedVotes = pending
 }
 
 func (f *ForkChoiceStore) prepareVoteUpdate(slot uint64) bool {

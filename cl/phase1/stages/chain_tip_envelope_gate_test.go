@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 )
 
 func signTestBlock(t *testing.T, s *state.CachingBeaconState, key *bls.PrivateKey, block *cltypes.SignedBeaconBlock) {
@@ -501,10 +502,16 @@ func TestChainTipBatchUncheckedRootNotStarvedByMissingCheckedRoot(t *testing.T) 
 
 func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
 	t.Helper()
+	return newAnchorGateFixtureWithDB(t, nil)
+}
+
+func newAnchorGateFixtureWithDB(t *testing.T, db kv.RwDB) (*envelopeGateFixture, *forkchoice.ForkChoiceStore, *testExecutionEngine) {
+	t.Helper()
 	cfg, graph, anchorRoot, child, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
 	graph.insertOnAdd = true
 	anchor := graph.parentState
 	envelope := graph.envelopes[anchorRoot]
+	anchorBlock := graph.parents[anchorRoot]
 	delete(graph.parents, anchorRoot)
 	delete(graph.envelopes, anchorRoot)
 	var err error
@@ -512,16 +519,18 @@ func newAnchorGateFixture(t *testing.T) (*envelopeGateFixture, *forkchoice.ForkC
 	require.NoError(t, err)
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg.beaconCfg)
 	store, err := forkchoice.NewForkChoiceStore(clock, anchor, engine, pool.NewOperationsPool(cfg.beaconCfg), graph, beaconevents.NewEventEmitter(), nil, nil,
-		public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, db)
 	require.NoError(t, err)
 	require.Equal(t, anchorRoot, store.AnchorRoot())
 	store.OnTick((child.Block.Slot + 1) * cfg.beaconCfg.SecondsPerSlot * 1000)
+	cfg.ethClock = clock
 	cfg.forkChoice = store
 	cfg.gloasPayloadValidator = store
 	cfg.chainTipRejections = newChainTipRejections(time.Hour, nil)
 	cfg.chainTipRejections.lastLog = time.Now()
-	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, full: child, envelope: envelope, key: testProposerKey(t)}
+	f := &envelopeGateFixture{cfg: cfg, graph: graph, parentRoot: anchorRoot, parent: anchorBlock, full: child, envelope: envelope, key: testProposerKey(t)}
 	cfg.rpc, f.sentinel = newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
+	cfg.caplinConfig.DisabledCheckpointSync = true
 	return f, store, engine
 }
 
@@ -559,7 +568,6 @@ func TestEnsureAnchorEnvelopeSkipsFetchForUnsignedFullChild(t *testing.T) {
 
 func TestEnsureAnchorEnvelopeFetchesForUncheckedChild(t *testing.T) {
 	f, _, _ := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	f.full.Block.Slot += 2 * f.cfg.beaconCfg.SlotsPerEpoch
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -572,7 +580,6 @@ func TestEnsureAnchorEnvelopeFetchesForUncheckedChild(t *testing.T) {
 
 func TestForwardSyncDoesNotFetchOrBanForUnsignedChildOfAnchor(t *testing.T) {
 	f, store, _ := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	anchorSlot := store.AnchorSlot()
@@ -587,7 +594,6 @@ func TestForwardSyncDoesNotFetchOrBanForUnsignedChildOfAnchor(t *testing.T) {
 
 func TestChainTipBatchRejectsUnsignedChildOfUnresolvedAnchor(t *testing.T) {
 	f, _, _ := newAnchorGateFixture(t)
-	f.cfg.caplinConfig.DisabledCheckpointSync = true
 
 	_, rejected := f.run(t, 2*time.Second, f.full)
 

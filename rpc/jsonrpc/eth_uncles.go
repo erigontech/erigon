@@ -76,7 +76,10 @@ func (api *APIImpl) GetUncleByBlockHashAndIndex(ctx context.Context, hash common
 
 	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithHash(hash, true), tx, api._blockReader)
 	if err != nil {
-		return nil, nil
+		if isUnresolvedBlock(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)

@@ -65,6 +65,7 @@ type ForwardBeaconDownloader struct {
 	httpFallbackURL       string      // beacon API base URL for HTTP fallback when P2P fails
 	httpPreferred         atomic.Bool // set after first HTTP fallback success; skips P2P probing
 	onRequestComplete     func(response *peerAndBlocks, empty bool)
+	localEnvelope         func(common.Hash) *cltypes.SignedExecutionPayloadEnvelope
 
 	mu                 sync.Mutex
 	gloasLookahead     *cltypes.SignedBeaconBlock
@@ -93,6 +94,11 @@ const maxGloasDownloadedParents = 4096
 // SetCurrentSlotSampler limits range requests to slots that can already exist.
 func (f *ForwardBeaconDownloader) SetCurrentSlotSampler(currentSlot func() uint64) {
 	f.currentSlot = currentSlot
+}
+
+// SetLocalEnvelopeSource sets a lookup for envelopes that do not need a download. It returns nil for unknown roots.
+func (f *ForwardBeaconDownloader) SetLocalEnvelopeSource(localEnvelope func(common.Hash) *cltypes.SignedExecutionPayloadEnvelope) {
+	f.localEnvelope = localEnvelope
 }
 
 func NewForwardBeaconDownloader(ctx context.Context, rpc *rpc.BeaconRpcP2P, beaconCfg *clparams.BeaconChainConfig) *ForwardBeaconDownloader {
@@ -902,6 +908,22 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 	blocks []*cltypes.SignedBeaconBlock,
 	fullRoots [][32]byte,
 ) map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope {
+	var local map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
+	if f.localEnvelope != nil {
+		for _, root := range fullRoots {
+			if envelope := f.localEnvelope(root); envelope != nil {
+				if local == nil {
+					local = make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+				}
+				local[root] = envelope
+			}
+		}
+		if len(local) > 0 {
+			if fullRoots = FilterReceived(fullRoots, local); len(fullRoots) == 0 {
+				return local
+			}
+		}
+	}
 	var envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 	validate := NewEnvelopeBlockValidator(f.beaconCfg, blockLookup(blocks))
 	// P2P failed for blocks that came from the beacon API, so skip its long envelope timeout.
@@ -928,7 +950,7 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 			envelopes = make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
 		}
 		// Keep HTTP results separate so P2P envelopes are not checked again here.
-		missingRoots := filterReceived(fullRoots, envelopes)
+		missingRoots := FilterReceived(fullRoots, envelopes)
 		httpEnvelopes := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
 		httpResult := fetchEnvelopesFromBeaconAPI(ctx, f.httpFallbackURL, blocks, missingRoots, httpEnvelopes, f.beaconCfg)
 		for root, envelope := range httpEnvelopes {
@@ -947,7 +969,11 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 		"batchBlocks", len(blocks),
 		"firstSlot", blocks[0].Block.Slot,
 		"lastSlot", blocks[len(blocks)-1].Block.Slot)
-	return envelopes
+	if len(local) == 0 {
+		return envelopes
+	}
+	maps.Copy(local, envelopes)
+	return local
 }
 
 // ImportHeldGloasTip processes the held Gloas block, then passes it to importTip with the envelope that arrives within

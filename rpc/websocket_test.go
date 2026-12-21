@@ -485,7 +485,7 @@ func TestWebsocketWriteTimeoutClosesStalledConn(t *testing.T) {
 		if err != nil {
 			return
 		}
-		wc := newWebsocketCodec(conn, hw.conn, nil, r.Host, r.Header, r.RemoteAddr)
+		wc := newWebsocketCodec(conn, hw.conn, nil, wsMessageSizeLimit, r.Host, r.Header, r.RemoteAddr)
 		defer wc.Close()
 		codecs <- wc
 		// A hijacked request's context never ends, so wait for the connection itself.
@@ -681,7 +681,7 @@ func TestWebsocketPingDuringSlowWriteKeepsConn(t *testing.T) {
 				return
 			}
 			hw.conn.Conn = slowWriteConn{hw.conn.Conn, wsPingWriteTimeout + 2*time.Second}
-			wc := newWebsocketCodec(conn, hw.conn, nil, r.Host, r.Header, r.RemoteAddr)
+			wc := newWebsocketCodec(conn, hw.conn, nil, wsMessageSizeLimit, r.Host, r.Header, r.RemoteAddr)
 			defer wc.Close()
 			codecs <- wc
 			_, _, _ = conn.Read(context.Background())
@@ -735,7 +735,7 @@ func TestWebsocketCoalescedMessagesLeaveInOneWrite(t *testing.T) {
 			return
 		}
 		hw.conn.Conn = writeCountingConn{hw.conn.Conn, &writes}
-		wc := newWebsocketCodec(conn, hw.conn, nil, r.Host, r.Header, r.RemoteAddr)
+		wc := newWebsocketCodec(conn, hw.conn, nil, wsMessageSizeLimit, r.Host, r.Header, r.RemoteAddr)
 		defer wc.Close()
 		codecs <- wc
 		for {

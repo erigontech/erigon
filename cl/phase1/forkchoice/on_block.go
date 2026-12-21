@@ -297,6 +297,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	// In GLOAS, ExecutionPayload and BlobKzgCommitments are nil in BeaconBlock.
 	// These fields are handled separately in OnExecutionPayload when the envelope arrives.
 	startEngine := time.Now()
+	recordGossipPayload := false
 	isVerifiedExecutionPayload := f.IsPayloadVerified(blockRoot)
 	var overlap *blockImportOverlap
 	overlapResult := ""
@@ -455,6 +456,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 				return recheckErr
 			}
+			recordGossipPayload = true
 		}
 	}
 	log.Trace("OnBlock: engine", "elapsed", time.Since(startEngine))
@@ -532,6 +534,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			return invalidBlockError(err)
 		}
 		return err
+	}
+	if recordGossipPayload && (status == fork_graph.Success || status == fork_graph.PreValidated) {
+		f.gossipExecutionPayloadGasLimit.Add(block.Block.Body.ExecutionPayload.BlockHash, block.Block.Body.ExecutionPayload.GasLimit)
 	}
 	if overlap != nil {
 		startStateProcess = time.Now().Add(-overlap.transitionDuration)

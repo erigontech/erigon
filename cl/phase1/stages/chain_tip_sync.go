@@ -522,8 +522,13 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 		return block, block != nil
 	})
 	envelopes, storedEnvelopeRoots := storedParentEnvelopes(envelopeRoots, cfg.forkChoice.HasEnvelope, cfg.forkChoice.ReadEnvelopeFromDisk)
+	if anchorRoot := cfg.forkChoice.AnchorRoot(); slices.Contains(envelopeRoots, [32]byte(anchorRoot)) && envelopes[anchorRoot] == nil {
+		if held := localAnchorEnvelope(cfg, anchorRoot); held != nil {
+			envelopes[anchorRoot] = held
+		}
+	}
 	var invalid map[*cltypes.SignedBeaconBlock]error
-	if remaining := missingEnvelopeRoots(envelopeRoots, envelopes); len(remaining) > 0 {
+	if remaining := network.FilterReceived(envelopeRoots, envelopes); len(remaining) > 0 {
 		var checked, unchecked [][32]byte
 		checked, unchecked, invalid = admitParentEnvelopeFetches(cfg, blocks, remaining, batchBlockByRoot)
 		budgetCtx, cancel := context.WithTimeout(fetchCtx, 30*time.Second)
@@ -752,20 +757,10 @@ func parentEnvelopeNeedsRecovery(child, parent *cltypes.SignedBeaconBlock, store
 	return !stored || !statusFound || status == execution_client.PayloadStatusNone
 }
 
-func missingEnvelopeRoots(roots [][32]byte, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) [][32]byte {
-	var missing [][32]byte
-	for _, root := range roots {
-		if _, ok := envelopes[common.Hash(root)]; !ok {
-			missing = append(missing, root)
-		}
-	}
-	return missing
-}
-
 // fetchParentEnvelopes batch-fetches execution payload envelopes for the given roots into envelopes.
 // It retries until all envelopes are obtained or the context is cancelled.
 func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, validate network.EnvelopeValidator) {
-	remaining := missingEnvelopeRoots(roots, envelopes)
+	remaining := network.FilterReceived(roots, envelopes)
 
 	const maxAttempts = 10
 	for attempt := 0; attempt < maxAttempts && len(remaining) > 0; attempt++ {
@@ -781,7 +776,7 @@ func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envel
 		if err != nil {
 			log.Debug("[chainTipSync] envelope fetch attempt failed", "err", err, "attempt", attempt+1, "remaining", len(remaining))
 		}
-		remaining = missingEnvelopeRoots(remaining, envelopes)
+		remaining = network.FilterReceived(remaining, envelopes)
 	}
 	if len(remaining) > 0 {
 		log.Debug("[chainTipSync] some parent envelopes still missing after retries", "missing", len(remaining))
@@ -1047,7 +1042,11 @@ type envelopeStatusReader interface {
 // envelopeResolved reports whether fetching or waiting for an envelope can stop.
 // This includes terminal failures and stored envelopes that still need execution validation.
 func envelopeResolved(store envelopeStatusReader, root common.Hash) bool {
-	if store.HasEnvelope(root) || store.IsEnvelopeRejected(root) || store.IsBlockInvalid(root) {
+	return store.HasEnvelope(root) || payloadInvalid(store, root)
+}
+
+func payloadInvalid(store envelopeStatusReader, root common.Hash) bool {
+	if store.IsEnvelopeRejected(root) || store.IsBlockInvalid(root) {
 		return true
 	}
 	status, _ := store.GetRecentExecutionPayloadStatusByRoot(root)
@@ -1062,7 +1061,7 @@ type selectedHeadEnvelopeStore interface {
 type anchorEnvelopeStore interface {
 	envelopeStatusReader
 	AnchorRoot() common.Hash
-	GetStateAtBlockRoot(common.Hash) (*state.CachingBeaconState, error)
+	ViewStateAtBlockRoot(common.Hash, func(*state.CachingBeaconState) error) error
 }
 
 type anchorEnvelopeRecoverer func(context.Context) error
@@ -1088,11 +1087,15 @@ func ensureAnchorEnvelopeForChild(
 	if envelopeResolved(store, anchorRoot) {
 		return true
 	}
-	anchorState, err := store.GetStateAtBlockRoot(anchorRoot)
-	if err != nil || anchorState == nil {
+	var anchorBid *cltypes.ExecutionPayloadBid
+	if err := store.ViewStateAtBlockRoot(anchorRoot, func(s *state.CachingBeaconState) error {
+		if bid := s.GetLatestExecutionPayloadBid(); bid != nil {
+			anchorBid = bid.Copy()
+		}
+		return nil
+	}); err != nil {
 		return false
 	}
-	anchorBid := anchorState.GetLatestExecutionPayloadBid()
 	childBid := child.Block.Body.GetSignedExecutionPayloadBid()
 	if anchorBid == nil || childBid == nil || childBid.Message == nil {
 		return false
@@ -1727,7 +1730,15 @@ func retryUnverifiedAnchorPayload(ctx context.Context, cfg *Cfg) {
 		return
 	}
 	anchorRoot := cfg.forkChoice.AnchorRoot()
-	if anchorRoot == (common.Hash{}) || cfg.forkChoice.IsPayloadVerified(anchorRoot) || !cfg.forkChoice.HasEnvelope(anchorRoot) {
+	if anchorRoot == (common.Hash{}) || cfg.forkChoice.IsPayloadVerified(anchorRoot) {
+		return
+	}
+	if !cfg.forkChoice.HasEnvelope(anchorRoot) {
+		if anchorEnvelopeMatches(cfg.gloasHeldAnchor.envelope, anchorRoot) {
+			if err := ensureAnchorEnvelopeOnce(ctx, cfg, nil); err != nil {
+				log.Warn("[chainTipSync] held anchor envelope not resolved", "anchorRoot", anchorRoot, "err", err)
+			}
+		}
 		return
 	}
 	if status, ok := cfg.forkChoice.GetRecentExecutionPayloadStatusByRoot(anchorRoot); ok && status == execution_client.PayloadStatusInvalidated {
@@ -1911,6 +1922,10 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 			cfg.pendingTipFetch = fetch
 		}
 		return nil
+	}
+	if err == nil {
+		// The fetch can end before importCtx sees that ctx is done.
+		return ctx.Err()
 	}
 	return err
 }

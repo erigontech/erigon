@@ -52,9 +52,9 @@ func TestValidatePeerDecodesAndCapsErrorMessage(t *testing.T) {
 		_, _ = w.Write(response.Bytes())
 	})
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().CurrentForkDigest().Return(common.Bytes4{}, nil)
-	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).Times(2)
-	handshaker := New(t.Context(), clock, &clparams.MainnetBeaconConfig, handler, nil)
+	clock.EXPECT().ComputeForkDigest(uint64(0)).Return(common.Bytes4{}, nil)
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(0))
+	handshaker := New(t.Context(), clock, &clparams.MainnetBeaconConfig, handler, nil, unconnectedPeerHeads(t))
 
 	valid, err := handshaker.ValidatePeer(t.Context(), peer.ID("peer"))
 
@@ -68,9 +68,9 @@ func TestValidatePeerReportsCappedHandlerError(t *testing.T) {
 		http.Error(w, message, http.StatusBadRequest)
 	})
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().CurrentForkDigest().Return(common.Bytes4{}, nil)
-	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).Times(2)
-	handshaker := New(t.Context(), clock, &clparams.MainnetBeaconConfig, handler, nil)
+	clock.EXPECT().ComputeForkDigest(uint64(0)).Return(common.Bytes4{}, nil)
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(0))
+	handshaker := New(t.Context(), clock, &clparams.MainnetBeaconConfig, handler, nil, unconnectedPeerHeads(t))
 
 	valid, err := handshaker.ValidatePeer(t.Context(), peer.ID("peer"))
 

@@ -50,7 +50,7 @@ func TestGetSpecIncludesGasLimitSchedule(t *testing.T) {
 		customConfig string
 		schedule     string
 	}{
-		{name: "mainnet", network: chainspec.MainnetChainID, schedule: `[]`},
+		{name: "mainnet", network: chainspec.MainnetChainID, schedule: `[{"EPOCH":"505600","GAS_LIMIT":"200000000"}]`},
 		{name: "sepolia", network: chainspec.SepoliaChainID, schedule: `[{"EPOCH":"353024","GAS_LIMIT":"200000000"}]`},
 		{name: "custom omitted", customConfig: "GLOAS_FORK_EPOCH: 10\n", schedule: `[]`},
 		{name: "custom empty value", customConfig: "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE:\n", schedule: `[]`},
@@ -95,6 +95,15 @@ func TestGetSpecPQCommitteeCounts(t *testing.T) {
 
 	network2, mainnet := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	require.JSONEq(t, `[]`, string(specData(t, mainnet, network2)["X_COMMITTEE_COUNTS"]))
+}
+
+func TestGetSpecMainnetGlamsterdam(t *testing.T) {
+	network, config := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	spec := specData(t, config, network)
+
+	require.JSONEq(t, `"505600"`, string(spec["GLOAS_FORK_EPOCH"]))
+	require.JSONEq(t, `"0x07000000"`, string(spec["GLOAS_FORK_VERSION"]))
+	require.JSONEq(t, `[{"EPOCH":"505600","GAS_LIMIT":"200000000"}]`, string(spec["GAS_LIMIT_SCHEDULE"]))
 }
 
 func TestGetSpecIncludesMissingKeys(t *testing.T) {

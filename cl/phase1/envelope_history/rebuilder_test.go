@@ -98,6 +98,7 @@ type rebuildFixture struct {
 	root      common.Hash
 	want      *cltypes.SignedExecutionPayloadEnvelope
 	bal       []byte
+	cfg       *clparams.BeaconChainConfig
 }
 
 func TestRebuildRoundTrip(t *testing.T) {
@@ -121,7 +122,7 @@ func TestRebuildRoundTrip(t *testing.T) {
 }
 
 func TestRebuildPQKeepsXMSSSignature(t *testing.T) {
-	fixture := newRebuildFixtureForVersion(t, clparams.PQVersion, []byte{12, 13, 14})
+	fixture := newRebuildFixtureWithVersion(t, []byte{12, 13, 14}, clparams.PQVersion)
 	rebuilt, err := fixture.rebuild(t, t.Context())
 	require.NoError(t, err)
 	require.NotNil(t, rebuilt)
@@ -136,6 +137,44 @@ func TestRebuildPQKeepsXMSSSignature(t *testing.T) {
 	gotRoot, err := rebuilt.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, wantRoot, gotRoot)
+}
+
+func TestRebuildHezeEnvelope(t *testing.T) {
+	fixture := newRebuildFixtureWithVersion(t, []byte{12, 13, 14}, clparams.HezeVersion)
+	rebuilt, err := fixture.rebuild(t, t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, rebuilt)
+	require.Equal(t, clparams.HezeVersion, rebuilt.Message.Payload.Version())
+	require.Equal(t, clparams.HezeVersion, rebuilt.Message.ExecutionRequests.Version())
+	require.NoError(t, rebuilt.ValidateForConfig(fixture.cfg))
+}
+
+func TestRebuildPreForkEnvelopeFromHezeChild(t *testing.T) {
+	fixture := newRebuildFixture(t)
+	cfg := *fixture.cfg
+	hezeChild := cltypes.NewSignedBeaconBlock(&cfg, clparams.HezeVersion)
+	hezeChild.Block.Slot = fixture.child.Block.Slot
+	hezeChild.Block.ParentRoot = fixture.root
+	hezeChild.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = fixture.block.Block.Body.SignedExecutionPayloadBid.Message.BlockHash
+	hezeChild.Block.Body.ParentExecutionRequests = fixture.child.Block.Body.ParentExecutionRequests.ToHeze()
+
+	var prepared *PreparedRebuild
+	require.NoError(t, fixture.db.View(t.Context(), func(tx kv.Tx) error {
+		var err error
+		prepared, err = fixture.rebuilder.PrepareFromBlocks(tx, fixture.block.Block.Slot, fixture.root, fixture.block, hezeChild.Block.Slot, hezeChild)
+		return err
+	}))
+	require.NotNil(t, prepared)
+	rebuilt, err := fixture.rebuilder.Rebuild(t.Context(), prepared)
+	require.NoError(t, err)
+	require.NotNil(t, rebuilt)
+
+	wantSSZ, err := fixture.want.EncodeSSZ(nil)
+	require.NoError(t, err)
+	gotSSZ, err := rebuilt.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, wantSSZ, gotSSZ)
+	require.NoError(t, rebuilt.ValidateForConfig(&cfg))
 }
 
 func TestRebuildRejectsPayloadThatDoesNotMatchBid(t *testing.T) {
@@ -471,16 +510,30 @@ func newRebuildFixture(t *testing.T) *rebuildFixture {
 }
 
 func newRebuildFixtureWithBAL(t *testing.T, bal []byte) *rebuildFixture {
-	return newRebuildFixtureForVersion(t, clparams.GloasVersion, bal)
+	return newRebuildFixtureWithVersion(t, bal, clparams.GloasVersion)
 }
 
-func newRebuildFixtureForVersion(t *testing.T, version clparams.StateVersion, bal []byte) *rebuildFixture {
+func newRebuildFixtureWithVersion(t *testing.T, bal []byte, version clparams.StateVersion) *rebuildFixture {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = 0
+	if version >= clparams.HezeVersion {
+		cfg.HezeForkEpoch = 0
+	}
+	if version >= clparams.PQVersion {
+		cfg.PQForkEpoch = 0
+	}
+	cfg.InitializeForkSchedule()
 	reader := tests.NewMockBlockReader()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	requests := cltypes.NewExecutionRequestsWithVersion(&cfg, version)
-	payload := cltypes.NewEth1Block(clparams.GloasVersion, &cfg)
+	payload := cltypes.NewEth1Block(version, &cfg)
 	payload.ParentHash = common.Hash{1}
 	payload.FeeRecipient = common.Address{2}
 	payload.StateRoot = common.Hash{3}
@@ -565,6 +618,7 @@ func newRebuildFixtureForVersion(t *testing.T, version clparams.StateVersion, ba
 		root:      root,
 		want:      want,
 		bal:       bal,
+		cfg:       &cfg,
 	}
 }
 

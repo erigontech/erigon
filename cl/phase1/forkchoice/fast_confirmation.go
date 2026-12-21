@@ -50,10 +50,6 @@ type fastConfirmationTracker struct {
 	attempted          bool
 	balances           map[solid.Checkpoint]*fcrBalances
 	anchorVotingSource solid.Checkpoint
-
-	// The store lock protects pending votes and the slot whose tick has applied them.
-	voteSlot     uint64
-	pendingVotes map[uint64]map[uint64]LatestMessage
 }
 
 func (f *ForkChoiceStore) GetExecutionFinalityHashes(head, finalizedFallback, safeFallback common.Hash) (common.Hash, common.Hash) {
@@ -94,8 +90,6 @@ func (f *ForkChoiceStore) EnableFastConfirmation(anchorVotingSource solid.Checkp
 		rule:               newFastConfirmation(f.FinalizedCheckpoint()),
 		changed:            make(chan struct{}, 1),
 		anchorVotingSource: anchorVotingSource,
-		voteSlot:           f.Slot(),
-		pendingVotes:       make(map[uint64]map[uint64]LatestMessage),
 	}
 }
 
@@ -264,7 +258,7 @@ func (f *ForkChoiceStore) fastConfirmationView(slot uint64) (*fcrView, error) {
 	epoch := slot / f.beaconCfg.SlotsPerEpoch
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	if f.Slot() != slot || f.fastConfirmation.voteSlot != slot || f.headHash != head.Root {
+	if f.Slot() != slot || f.slotStartsRunThrough != slot || f.headHash != head.Root {
 		return nil, errFastConfirmationSnapshotChanged
 	}
 	if headSlot/f.beaconCfg.SlotsPerEpoch+1 < epoch {

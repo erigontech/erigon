@@ -26,14 +26,14 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 var journalPool = sync.Pool{
 	New: func() any {
 		return &journal{
-			dirties: make(map[accounts.Address]int),
+			dirties:   make(map[accounts.Address]int),
+			slotEpoch: 1,
 		}
 	},
 }
@@ -49,6 +49,7 @@ const (
 	kindNonce
 	kindStorage
 	kindCode
+	kindPendingDelegation
 	kindRefund
 	kindTouch
 	kindAccessListAddAccount
@@ -75,6 +76,7 @@ type journalExtra struct {
 	frame          *FrameContext
 	prevTransient  transientStorage
 	prevWrites     *createWriteSnapshot // kindResetObject
+	prevDelegate   accounts.Address     // kindPendingDelegation
 	prevCode       accounts.Code        // kindCode
 	undoCodeChange func()
 }
@@ -83,8 +85,6 @@ type journalExtra struct {
 // Fields are reused across kinds: value holds the reverted uint256, aux the
 // reverted scalar (nonce/refund/log index/incarnation), flags the booleans,
 // extra only what the infrequent kinds need.
-// For code changes, aux holds the previous write's reason so a revert preserves
-// whether the BAL records a hash or inline bytecode.
 type journalEntry struct {
 	account accounts.Address
 	key     accounts.StorageKey
@@ -103,7 +103,12 @@ type journal struct {
 	entries []journalEntry           // Current changes tracked by the journal
 	epoch   uint64                   // Moves on every revert, reset and unjournalled state change
 
-	adoptedCode map[accounts.CodeHash][]byte
+	// slotEpoch moves on every snapshot, revert and reset. A storage or transient slot already
+	// journalled in the current epoch has an entry newer than the latest snapshot, so it needs no
+	// other entry until then.
+	slotEpoch uint64
+
+	pendingDelegations map[accounts.Address]accounts.Address
 }
 
 // newJournal gets a journal from the pool.
@@ -119,10 +124,11 @@ func (j *journal) release() {
 
 func (j *journal) Reset() {
 	j.epoch++
+	j.slotEpoch++
 	clear(j.entries)
 	j.entries = j.entries[:0]
 	clear(j.dirties)
-	j.adoptedCode = nil
+	j.pendingDelegations = nil
 }
 
 // push appends e, doubling the capacity when it is full: append grows a large slice by
@@ -159,6 +165,7 @@ func (j *journal) revert(statedb *TransactionState, snapshot int) {
 	clear(j.entries[snapshot:])
 	j.entries = j.entries[:snapshot]
 	j.epoch++
+	j.slotEpoch++
 }
 
 // dirty explicitly sets an address to dirty, even if the change entries would
@@ -249,6 +256,14 @@ func (j *journal) codeChange(account accounts.Address, prevCode accounts.Code, w
 	return &j.entries[len(j.entries)-1]
 }
 
+func (j *journal) pendingDelegationChange(authority, previous accounts.Address) {
+	entry := journalEntry{kind: kindPendingDelegation, account: authority}
+	if !previous.IsNil() {
+		entry.extra = &journalExtra{prevDelegate: previous}
+	}
+	j.push(entry)
+}
+
 func (j *journal) refundChange(prev uint64) {
 	j.push(journalEntry{kind: kindRefund, aux: prev})
 }
@@ -276,7 +291,7 @@ func (j *journal) transientStorageChange(account accounts.Address, slot int, pre
 // dropping either loses a recreated account from dirties, diverging the state root.
 func (je *journalEntry) dirtied() (accounts.Address, bool) {
 	switch je.kind {
-	case kindTransientStorage, kindRefund, kindAccessListAddAccount, kindAccessListAddSlot:
+	case kindPendingDelegation, kindTransientStorage, kindRefund, kindAccessListAddAccount, kindAccessListAddSlot:
 		return accounts.NilAddress, false
 	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient:
 		return accounts.NilAddress, false
@@ -291,6 +306,13 @@ var ripemd = accounts.InternAddress(common.HexToAddress("00000000000000000000000
 // revert undoes the change recorded by this entry.
 func (je *journalEntry) revert(s *TransactionState) error {
 	switch je.kind {
+	case kindPendingDelegation:
+		if je.extra == nil {
+			delete(s.journal.pendingDelegations, je.account)
+		} else {
+			s.journal.pendingDelegations[je.account] = je.extra.prevDelegate
+		}
+		return nil
 	case kindFrameTransient:
 		s.transientStorage = je.extra.prevTransient
 		return nil
@@ -374,7 +396,7 @@ func (je *journalEntry) revert(s *TransactionState) error {
 		}
 		// Restoring the transaction's original code can remove its pending code writes.
 		// Undoing that change must recreate the earlier writes.
-		s.writeCodeCells(je.account, prev, je.committed(), tracing.CodeChangeReason(je.aux))
+		s.writeCodeCells(je.account, prev, je.committed())
 		if je.extra != nil && je.extra.undoCodeChange != nil {
 			je.extra.undoCodeChange()
 		}

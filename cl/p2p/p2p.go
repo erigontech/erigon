@@ -1,13 +1,13 @@
 package p2p
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"fmt"
 	"net"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/OffchainLabs/go-bitfield"
@@ -75,9 +75,13 @@ type p2pManager struct {
 	host     host.Host
 	gater    *Gater
 	useful   *peerUsefulness
+	heads    *PeerHeads
 	deduper  *connDeduper
 	udpv5    *discover.UDPv5
 	ethClock eth_clock.EthereumClock
+
+	syncnetsMu sync.Mutex
+	syncnets   bitfield.Bitvector4
 }
 
 func loadOrGenerateKey(dataDir string) (*ecdsa.PrivateKey, error) {
@@ -155,12 +159,14 @@ func NewP2Pmanager(ctx context.Context, cfg *P2PConfig, logger log.Logger, ethCl
 		host:     host,
 		gater:    gater,
 		useful:   newPeerUsefulness(),
+		heads:    NewPeerHeads(host.Network()),
 		deduper:  newConnDeduper(host.ID(), host.Network()),
 		bwc:      bwc,
 		ethClock: ethClock,
 	}
 	host.Network().Notify(p.useful)
 	p.useful.addConnected(host.Network())
+	host.Network().Notify(p.heads)
 	host.Network().Notify(p.deduper)
 	p2pCtx, cancel := context.WithCancel(ctx)
 	initialized := false
@@ -289,6 +295,10 @@ func (p *p2pManager) PeerLastUseful(pid peer.ID) (time.Time, bool) {
 	return p.useful.lastUseful(pid)
 }
 
+func (p *p2pManager) PeerHeads() *PeerHeads {
+	return p.heads
+}
+
 func (p *p2pManager) ConsumeDuplicateLoss(pid peer.ID) bool {
 	return p.deduper.ConsumeDuplicateLoss(pid)
 }
@@ -326,7 +336,7 @@ func (p *p2pManager) setupENR() error {
 		return err
 	}
 	initialAttnets := bitfield.NewBitvector64()
-	initialSyncnets := bitfield.Bitvector4{byte(0x00)}
+	p.syncnets = bitfield.NewBitvector4()
 	if p.cfg.SubscribeAllTopics {
 		// Advertise every attestation and sync committee subnet of the current fork
 		// so that peers see us as a useful node and keep us connected.
@@ -334,13 +344,11 @@ func (p *p2pManager) setupENR() error {
 		for i := range p.cfg.BeaconConfig.AttestationSubnetCountAtEpoch(epoch, p.cfg.NetworkConfig) {
 			initialAttnets.SetBitAt(i, true)
 		}
-		if p.ethClock.StateVersionByEpoch(epoch) < clparams.PQVersion {
-			initialSyncnets = bitfield.Bitvector4{byte(0x0f)}
-		}
+		p.syncnets[0] = 0x0f
 	}
 	node.Set(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, forkId))
 	node.Set(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, initialAttnets.Bytes()))
-	node.Set(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, initialSyncnets.Bytes()))
+	p.publishSyncnets()
 	node.Set(enr.WithEntry(p.cfg.NetworkConfig.CgcKey, peerdasstate.EncodeCgc(p.cfg.BeaconConfig.CustodyRequirement)))
 	node.Set(enr.WithEntry(p.cfg.NetworkConfig.NfdKey, nfd))
 	return nil
@@ -372,7 +380,10 @@ func (p *p2pManager) updateENR() {
 			break
 		}
 		node.Set(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, forkId))
-		log.Info("[Sentinel] Updated fork id and nfd")
+		p.syncnetsMu.Lock()
+		p.publishSyncnets()
+		p.syncnetsMu.Unlock()
+		log.Info("[Sentinel] Updated fork id, nfd and syncnets")
 	}
 }
 
@@ -385,22 +396,22 @@ func (p *p2pManager) SetENRAttSubnets(subnets []uint64) {
 }
 
 func (p *p2pManager) UpdateENRSyncNets(subnetIndex int, on bool) {
+	p.syncnetsMu.Lock()
+	defer p.syncnetsMu.Unlock()
 	// Sync committee subnets use Bitvector4 (1 byte for 4 subnets).
-	subnetField := bitfield.NewBitvector4()
-	if err := p.udpv5.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &subnetField)); err != nil {
-		log.Error("[Sentinel] Could not load SyncCommsSubnetKey", "err", err)
+	if subnetIndex < 0 || uint64(subnetIndex) >= p.syncnets.Len() {
+		log.Error("[Sentinel] Sync subnet index out of range", "subnetIndex", subnetIndex)
 		return
 	}
-	subnetField = bytes.Clone(subnetField)
-	if len(subnetField) <= subnetIndex/8 {
-		log.Error("[Sentinel] Sync subnet index out of range", "subnetIndex", subnetIndex, "len", len(subnetField))
-		return
-	}
-	if on {
-		subnetField[subnetIndex/8] |= 1 << (subnetIndex % 8)
-	} else {
-		subnetField[subnetIndex/8] &^= 1 << (subnetIndex % 8)
-	}
-	p.udpv5.LocalNode().Set(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &subnetField))
+	p.syncnets.SetBitAt(uint64(subnetIndex), on)
+	p.publishSyncnets()
 	log.Debug("[Sentinel] Updated sync subnet", "subnetIndex", subnetIndex, "on", on)
+}
+
+func (p *p2pManager) publishSyncnets() {
+	subnets := p.syncnets.Bytes()
+	if !p.cfg.BeaconConfig.GetCurrentStateVersion(p.ethClock.GetCurrentEpoch()).HasSyncCommittee() {
+		subnets[0] = 0
+	}
+	p.udpv5.LocalNode().Set(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, subnets))
 }

@@ -74,6 +74,70 @@ func (rs *StateV3) SetTxNum(txNum uint64) {
 	rs.txNum = txNum
 }
 
+type foldedSlot struct {
+	storageItem
+	prev []byte // see prevFromRecord
+}
+
+type addrState struct {
+	addr           accounts.Address
+	balance        g.Option[uint256.Int]
+	nonce          g.Option[uint64]
+	incarnation    g.Option[uint64]
+	codeHash       g.Option[accounts.CodeHash]
+	code           []byte
+	balanceDeleted bool
+	codeWritten    bool
+	selfDestruct   bool
+	createContract bool
+	storage        []foldedSlot
+}
+
+type applyGroup struct {
+	entries []*addrState
+	byAddr  map[accounts.Address]*addrState
+}
+
+var applyGroups = sync.Pool{
+	New: func() any {
+		cells := make([]addrState, 16)
+		group := &applyGroup{
+			entries: make([]*addrState, len(cells)),
+			byAddr:  make(map[accounts.Address]*addrState, len(cells)),
+		}
+		for i := range cells {
+			group.entries[i] = &cells[i]
+		}
+		return group
+	},
+}
+
+func (group *applyGroup) ensure(addr accounts.Address) *addrState {
+	if d := group.byAddr[addr]; d != nil {
+		return d
+	}
+	i := len(group.byAddr)
+	if i == len(group.entries) {
+		group.entries = append(group.entries, new(addrState))
+	}
+	d := group.entries[i]
+	d.addr = addr
+	group.byAddr[addr] = d
+	return d
+}
+
+func (group *applyGroup) reset() {
+	for _, d := range group.entries[:len(group.byAddr)] {
+		*d = addrState{}
+	}
+	if len(group.entries) > vwMaxCells {
+		group.entries = slices.Clone(group.entries[:vwMaxCells])
+		group.byAddr = make(map[accounts.Address]*addrState, vwMaxCells)
+	} else {
+		clear(group.byAddr)
+	}
+}
+
 // ApplyWrites writes a finalized write-set directly to the shared
 // domains — the single write-set commit path shared by the parallel executor and
 // block production. Writes carry complete account state, so no domain reads are
@@ -84,88 +148,78 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 		// One buffer for every storage key this call writes: consumers copy what they keep.
 		// Made on the first slot, since an array here escapes even when unused.
 		var storageKey []byte
-		type foldedSlot struct {
-			storageItem
-			prev []byte // see prevFromRecord
-		}
-		type addrState struct {
-			balance        g.Option[uint256.Int]
-			balanceDeleted bool
-			nonce          g.Option[uint64]
-			incarnation    g.Option[uint64]
-			codeHash       g.Option[accounts.CodeHash]
-			code           []byte
-			codeWritten    bool
-			selfDestruct   bool
-			createContract bool
-			storage        []foldedSlot
-		}
-
-		perAddr := make(map[accounts.Address]*addrState)
-		ensure := func(a accounts.Address) *addrState {
-			d := perAddr[a]
-			if d == nil {
-				d = &addrState{}
-				perAddr[a] = d
-			}
-			return d
-		}
+		group := applyGroups.Get().(*applyGroup)
+		defer func() {
+			group.reset()
+			applyGroups.Put(group)
+		}()
 		if writes.hasPath(BalancePath) {
 			for a, vw := range writes.Balances() {
-				d := ensure(a)
+				d := group.ensure(a)
 				d.balance = g.Some(vw.Val)
 				d.balanceDeleted = vw.Deletes()
 			}
 		}
 		if writes.hasPath(NoncePath) {
 			for a, vw := range writes.Nonces() {
-				ensure(a).nonce = g.Some(vw.Val)
+				group.ensure(a).nonce = g.Some(vw.Val)
 			}
 		}
 		if writes.hasPath(IncarnationPath) {
 			for a, vw := range writes.Incarnations() {
-				ensure(a).incarnation = g.Some(vw.Val)
+				group.ensure(a).incarnation = g.Some(vw.Val)
 			}
 		}
 		// CodeHashes before Codes: an explicit CodeHashPath write wins; a code
 		// write only supplies the hash when no explicit one was recorded.
 		if writes.hasPath(CodeHashPath) {
 			for a, vw := range writes.CodeHashes() {
-				ensure(a).codeHash = g.Some(vw.Val)
+				group.ensure(a).codeHash = g.Some(vw.Val)
 			}
 		}
 		if writes.hasPath(CodePath) {
 			for a, vw := range writes.Codes() {
-				d := ensure(a)
+				d := group.ensure(a)
 				d.code = vw.Val.Bytes
 				d.codeWritten = true
 			}
 		}
 		if writes.hasPath(SelfDestructPath) {
 			for a, vw := range writes.SelfDestructs() {
-				ensure(a).selfDestruct = vw.Val
+				group.ensure(a).selfDestruct = vw.Val
 			}
 		}
 		if writes.hasPath(CreateContractPath) {
 			for a, vw := range writes.CreateContracts() {
-				ensure(a).createContract = vw.Val
+				group.ensure(a).createContract = vw.Val
 			}
 		}
 		if writes.hasPath(StoragePath) {
 			for a, byKey := range writes.StorageChanges() {
-				d := ensure(a)
+				d := group.ensure(a)
 				for k, vw := range byKey {
 					d.storage = append(d.storage, foldedSlot{storageItem{k, vw.Val}, prevFromRecord(vw)})
 				}
 			}
 		}
 
-		// A balance write stamped ValueDeleted is the removal verdict (a burning
-		// self-destruct or an EIP-161 empty): drop the address's other field/storage
-		// writes so it reaches the pure-delete branch below (a raw versionMap view
-		// still carries them). A self-destruct that preserves a non-zero balance
-		// (EIP-8246) is not balance-deleted and survives as an EOA.
-		for _, d := range perAddr {
+		entries := group.entries[:len(group.byAddr)]
+
+		// Sort addresses only for deterministic trace output; domain writes are
+		// buffered into a sorted BTree, so iteration order is not load-bearing.
+		if dbg.TraceApply {
+			slices.SortFunc(entries, func(a, b *addrState) int {
+				return a.addr.Value().Cmp(b.addr.Value())
+			})
+		}
+		for _, d := range entries {
+			addr := d.addr
+			address := addr.Value()
+			// A balance write stamped ValueDeleted is the removal verdict (a burning
+			// self-destruct or an EIP-161 empty): drop the address's other field/storage
+			// writes so it reaches the pure-delete branch below (a raw versionMap view
+			// still carries them). A self-destruct that preserves a non-zero balance
+			// (EIP-8246) is not balance-deleted and survives as an EOA.
 			if d.balanceDeleted {
 				d.balance.SetNone()
 			}
@@ -176,34 +230,12 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				d.code = nil
 				d.codeWritten = false
 				d.storage = nil
-			}
-		}
-
-		// Sort addresses only for deterministic trace output; domain writes are
-		// buffered into a sorted BTree, so iteration order is not load-bearing.
-		addrs := make([]accounts.Address, 0, len(perAddr))
-		for addr := range perAddr {
-			addrs = append(addrs, addr)
-		}
-		if dbg.TraceApply {
-			slices.SortFunc(addrs, func(a, b accounts.Address) int {
-				av, bv := a.Value(), b.Value()
-				return bytes.Compare(av[:], bv[:])
-			})
-		}
-
-		for _, addr := range addrs {
-			d := perAddr[addr]
-			address := addr.Value()
-
-			if d.selfDestruct || d.balanceDeleted {
 				if dbg.TraceApply && (trace || dbg.TraceAccount(addr.Value())) {
 					fmt.Printf("%d apply:del code+storage: %x\n", blockNum, addr)
 				}
 				// An EIP-8246 self-destruct keeps its balance write; the record
 				// survives only when a non-zero balance is left to preserve.
-				sdPreservedBalance := d.balance.Ok && !d.balance.Value.IsZero()
-				pureDelete := !sdPreservedBalance && !d.nonce.Ok && !d.incarnation.Ok && !d.codeHash.Ok
+				pureDelete := !d.balance.Ok || d.balance.Value.IsZero()
 				committed, err := committedAccount(domains, roTx, address[:])
 				if err != nil {
 					return err
@@ -269,7 +301,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 						}
 					}
 					// An EIP-7702 authority comes from a signature, so it is never a predeploy whose code has no account record.
-					if _, isDelegation := types.ParseDelegation(d.code); isDelegation && acc.IsEmptyCodeHash() {
+					if _, isDelegation := types.ParseECDSAEnabledDelegation(d.code); isDelegation && acc.IsEmptyCodeHash() {
 						prevCode = []byte{}
 					}
 				}

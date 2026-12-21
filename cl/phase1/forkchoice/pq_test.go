@@ -88,6 +88,7 @@ func newPQAttestationTestStore(t *testing.T, target solid.Checkpoint) *ForkChoic
 	store.gloasWeightTree = newGloasWeightTree(store)
 	store.checkpointStates.Store(target, &checkpointState{beaconConfig: cfg, shuffledSet: shuffled, epoch: target.Epoch})
 	store.timeMs.Store((target.Epoch*cfg.SlotsPerEpoch + 2) * cfg.SecondsPerSlot * 1000)
+	store.slotStartsRunThrough = target.Epoch*cfg.SlotsPerEpoch + 2
 	store.SetSynced(true)
 	return store
 }

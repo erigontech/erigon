@@ -330,7 +330,7 @@ func NewBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparams.State
 	if version < clparams.GloasVersion {
 		// Pre-GLOAS: ExecutionPayload, BlobKzgCommitments in BeaconBody
 		body.ExecutionPayload = NewEth1Block(version, beaconCfg)
-		body.BlobKzgCommitments = solid.NewStaticListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(beaconCfg), 48)
+		body.BlobKzgCommitments = solid.NewStaticListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(beaconCfg), 48)
 		if version >= clparams.ElectraVersion {
 			body.ExecutionRequests = NewExecutionRequestsWithVersion(beaconCfg, version)
 		}
@@ -339,7 +339,7 @@ func NewBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparams.State
 		// GLOAS: SignedExecutionPayloadBid and PayloadAttestations replace above
 		body.SignedExecutionPayloadBid = &SignedExecutionPayloadBid{
 			Message: &ExecutionPayloadBid{
-				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(beaconCfg), 48),
+				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(beaconCfg), 48),
 			},
 		}
 		body.ParentExecutionRequests = NewExecutionRequestsWithVersion(beaconCfg, version)
@@ -358,7 +358,7 @@ func proposerSlashingSize(version clparams.StateVersion) int {
 	return 2 * (length.Hash*3 + length.BlockNum*2 + solid.SignatureSize(version))
 }
 
-func maxBlobCommitmentsForConfig(beaconCfg *clparams.BeaconChainConfig) int {
+func MaxBlobCommitmentsForConfig(beaconCfg *clparams.BeaconChainConfig) int {
 	if beaconCfg != nil && beaconCfg.MaxBlobCommittmentsPerBlock > 0 {
 		return saturatingPositiveInt(beaconCfg.MaxBlobCommittmentsPerBlock, MaxBlobsCommittmentsPerBlock)
 	}
@@ -422,6 +422,11 @@ func saturatingPositiveInt(value uint64, fallback int) int {
 	if value == 0 {
 		return fallback
 	}
+	return limitToInt(value)
+}
+
+// limitToInt converts a configured list limit to int, saturating at MaxInt. Zero stays zero.
+func limitToInt(value uint64) int {
 	maxInt := int(^uint(0) >> 1)
 	if value > uint64(maxInt) {
 		return maxInt
@@ -429,12 +434,17 @@ func saturatingPositiveInt(value uint64, fallback int) int {
 	return int(value)
 }
 
+// newGloasDeposits returns the deposits list, whose limit is 0 from Gloas.
+func newGloasDeposits() *solid.ListSSZ[*Deposit] {
+	return solid.NewStaticProgressiveListSSZ[*Deposit](0, 1240)
+}
+
 func (b *BeaconBody) resetGloasProgressiveLists() {
 	limits := beaconBodyLimitsForConfig(b.beaconCfg, b.Version)
 	b.ProposerSlashings = solid.NewStaticProgressiveListSSZ[*ProposerSlashing](limits.proposerSlashings, proposerSlashingSize(b.Version))
 	b.AttesterSlashings = solid.NewDynamicProgressiveListSSZ[*AttesterSlashing](limits.attesterSlashings)
 	b.Attestations = solid.NewDynamicProgressiveListSSZ[*solid.Attestation](limits.attestations)
-	b.Deposits = solid.NewStaticProgressiveListSSZ[*Deposit](limits.deposits, 1240)
+	b.Deposits = newGloasDeposits()
 	b.VoluntaryExits = solid.NewStaticProgressiveListSSZ[*SignedVoluntaryExit](limits.voluntaryExits, 112)
 	b.ExecutionChanges = solid.NewStaticProgressiveListSSZ[*SignedBLSToExecutionChange](limits.executionChanges, 172)
 	ptcSize := clparams.MaxPtcSize
@@ -442,6 +452,20 @@ func (b *BeaconBody) resetGloasProgressiveLists() {
 		ptcSize = b.beaconCfg.PtcSize
 	}
 	b.PayloadAttestations = solid.NewStaticProgressiveListSSZ[*PayloadAttestation](maxPayloadAttestationsForConfig(b.beaconCfg), PayloadAttestationSSZSizeWithPtcSize(ptcSize))
+}
+
+// resetPreGloasLists drops the fields whose type changes at Gloas so ensureNilFields recreates them for b.Version.
+func (b *BeaconBody) resetPreGloasLists() {
+	b.ProposerSlashings = nil
+	b.AttesterSlashings = nil
+	b.Attestations = nil
+	b.Deposits = nil
+	b.VoluntaryExits = nil
+	b.ExecutionChanges = nil
+	b.PayloadAttestations = nil
+	b.SignedExecutionPayloadBid = nil
+	b.ParentExecutionRequests = nil
+	b.ensureNilFields()
 }
 
 // ensureNilFields initializes any nil fields that must be present for SSZ encoding,
@@ -477,7 +501,7 @@ func (b *BeaconBody) ensureNilFields() {
 	}
 	if b.Deposits == nil {
 		if b.Version >= clparams.GloasVersion {
-			b.Deposits = solid.NewStaticProgressiveListSSZ[*Deposit](limits.deposits, 1240)
+			b.Deposits = newGloasDeposits()
 		} else {
 			b.Deposits = solid.NewStaticListSSZ[*Deposit](limits.deposits, 1240)
 		}
@@ -502,7 +526,7 @@ func (b *BeaconBody) ensureNilFields() {
 	}
 	// [Modified in Gloas:EIP7732] BlobKzgCommitments removed in GLOAS
 	if b.BlobKzgCommitments == nil && b.Version < clparams.GloasVersion {
-		b.BlobKzgCommitments = solid.NewStaticListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(b.beaconCfg), 48)
+		b.BlobKzgCommitments = solid.NewStaticListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(b.beaconCfg), 48)
 	}
 	// [New in Electra] ExecutionRequests — removed in GLOAS
 	if b.ExecutionRequests == nil && b.Version.AfterOrEqual(clparams.ElectraVersion) && b.Version < clparams.GloasVersion {
@@ -515,7 +539,7 @@ func (b *BeaconBody) ensureNilFields() {
 		if b.SignedExecutionPayloadBid == nil {
 			b.SignedExecutionPayloadBid = &SignedExecutionPayloadBid{
 				Message: &ExecutionPayloadBid{
-					BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(b.beaconCfg), 48),
+					BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(b.beaconCfg), 48),
 				},
 			}
 		}
@@ -595,6 +619,8 @@ func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
 	}
 	if b.Version >= clparams.GloasVersion {
 		b.resetGloasProgressiveLists()
+	} else if previousVersion >= clparams.GloasVersion {
+		b.resetPreGloasLists()
 	}
 	if b.Version.IsHezeLineage() {
 		b.Eth1Data = &Eth1Data{}
@@ -608,7 +634,7 @@ func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
 	if b.Version >= clparams.GloasVersion {
 		b.SignedExecutionPayloadBid = &SignedExecutionPayloadBid{
 			Message: &ExecutionPayloadBid{
-				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(b.beaconCfg), 48),
+				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(b.beaconCfg), 48),
 			},
 		}
 		b.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
@@ -1002,7 +1028,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	tmp.ExecutionChanges = solid.NewStaticListSSZ[*SignedBLSToExecutionChange](limits.executionChanges, 172)
 	// [Modified in Gloas:EIP7732] Only initialize pre-GLOAS fields when needed
 	if b.Version < clparams.GloasVersion {
-		tmp.BlobKzgCommitments = solid.NewStaticListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(b.beaconCfg), 48)
+		tmp.BlobKzgCommitments = solid.NewStaticListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(b.beaconCfg), 48)
 		tmp.ExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 		tmp.ExecutionPayload = NewEth1Block(b.Version, b.beaconCfg)
 	}
@@ -1011,12 +1037,12 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		tmp.ProposerSlashings = solid.NewStaticProgressiveListSSZ[*ProposerSlashing](limits.proposerSlashings, proposerSlashingSize(b.Version))
 		tmp.AttesterSlashings = solid.NewDynamicProgressiveListSSZ[*AttesterSlashing](limits.attesterSlashings)
 		tmp.Attestations = solid.NewDynamicProgressiveListSSZ[*solid.Attestation](limits.attestations)
-		tmp.Deposits = solid.NewStaticProgressiveListSSZ[*Deposit](limits.deposits, 1240)
+		tmp.Deposits = newGloasDeposits()
 		tmp.VoluntaryExits = solid.NewStaticProgressiveListSSZ[*SignedVoluntaryExit](limits.voluntaryExits, 112)
 		tmp.ExecutionChanges = solid.NewStaticProgressiveListSSZ[*SignedBLSToExecutionChange](limits.executionChanges, 172)
 		tmp.SignedExecutionPayloadBid = &SignedExecutionPayloadBid{
 			Message: &ExecutionPayloadBid{
-				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](maxBlobCommitmentsForConfig(b.beaconCfg), 48),
+				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(b.beaconCfg), 48),
 			},
 		}
 		tmp.PayloadAttestations = solid.NewStaticProgressiveListSSZ[*PayloadAttestation](maxPayloadAttestationsForConfig(b.beaconCfg), PayloadAttestationSSZSizeWithPtcSize(ptcSize))
@@ -1253,6 +1279,14 @@ func GetExecutionRequestsList(beaconCfg *clparams.BeaconChainConfig, r *Executio
 			return nil
 		}
 		if r.BuilderExits != nil && !appendRequests(byte(beaconCfg.BuilderExitRequestType), r.BuilderExits) {
+			return nil
+		}
+	}
+	if r.isHeze() {
+		if r.ValidatorPQRegistrations != nil && !appendRequests(byte(beaconCfg.ValidatorPQRegistrationRequestType), r.ValidatorPQRegistrations) {
+			return nil
+		}
+		if r.BuilderPQRegistrations != nil && !appendRequests(byte(beaconCfg.BuilderPQRegistrationRequestType), r.BuilderPQRegistrations) {
 			return nil
 		}
 	}

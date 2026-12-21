@@ -290,12 +290,9 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 		return fmt.Errorf("%w: bid fee_recipient %v does not match proposer preferences %v",
 			ErrIgnore, bid.FeeRecipient, prefs.FeeRecipient)
 	}
-	if _, ok := s.forkchoiceStore.GetRecentExecutionPayloadStatus(bid.ParentBlockHash); !ok {
-		return fmt.Errorf("%w: parent_block_hash %v not known in fork choice", ErrIgnore, bid.ParentBlockHash)
-	}
-	parentGasLimit, ok := s.forkchoiceStore.GetExecutionPayloadGasLimit(bid.ParentBlockHash)
+	parentGasLimit, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(bid.ParentBlockHash)
 	if !ok {
-		return fmt.Errorf("%w: gas limit for parent_block_hash %v not available", ErrIgnore, bid.ParentBlockHash)
+		return fmt.Errorf("%w: parent_block_hash %v not seen on execution payload gossip", ErrIgnore, bid.ParentBlockHash)
 	}
 	if !IsGasLimitTargetCompatible(parentGasLimit, bid.GasLimit, prefs.TargetGasLimit) {
 		return fmt.Errorf("%w: bid gas_limit %d not compatible with target %d (parent %d)",

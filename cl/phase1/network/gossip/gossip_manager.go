@@ -60,9 +60,12 @@ type PeerBanner interface {
 const (
 	minPublishQueueSize = 64
 	peerBanQueueSize    = 256
-	// RelayQueueSize is the capacity of the RelayBackground queue. A caller that
-	// relays in bursts must not exceed it in one burst.
+	// RelayQueueSize is the largest burst of RelayBackground calls a caller may
+	// make in one pass.
 	RelayQueueSize = 128
+	// relayQueueReserve is extra RelayBackground capacity above RelayQueueSize,
+	// so a full burst leaves room for relays outside it.
+	relayQueueReserve = 16
 )
 
 // publishQueueSizeFor sizes the background-publish queue to hold at least
@@ -212,7 +215,7 @@ func NewGossipManager(
 		subscribeAll:       subscribeAll,
 		activeIndicies:     activeIndicies,
 		publishQueue:       make(chan publishJob, publishQueueSizeFor(beaconConfig)),
-		relayQueue:         make(chan publishJob, RelayQueueSize),
+		relayQueue:         make(chan publishJob, RelayQueueSize+relayQueueReserve),
 		peerBanQueue:       make(chan peerBan, peerBanQueueSize),
 		nowFunc:            time.Now,
 		lifetimeCtx:        cctx,
