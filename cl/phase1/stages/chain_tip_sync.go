@@ -599,9 +599,9 @@ func forkParentEnvelopeMissing(cfg *Cfg, fork *cltypes.SignedBeaconBlock) bool {
 
 // A download can start above a FULL parent. Recover its envelope before
 // importing the child. Only a non-anchor parent has a block for custody backfill.
-func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) error {
+func recoverForkParentEnvelope(partCtx, ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) error {
 	if fork.Block.ParentRoot == cfg.forkChoice.AnchorRoot() {
-		return recoverForkAnchorEnvelope(ctx, cfg, fork)
+		return recoverForkAnchorEnvelope(partCtx, ctx, cfg, fork)
 	}
 	if !forkParentEnvelopeMissing(cfg, fork) {
 		return nil
@@ -611,10 +611,10 @@ func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.Sign
 	if err := invalid[fork]; err != nil {
 		return err
 	}
-	fetchCtx := ctx
+	fetchCtx := partCtx
 	if len(checked) == 0 {
 		var cancel context.CancelFunc
-		fetchCtx, cancel = context.WithTimeout(ctx, uncheckedEnvelopeFetchBudget(cfg))
+		fetchCtx, cancel = context.WithTimeout(partCtx, uncheckedEnvelopeFetchBudget(cfg))
 		defer cancel()
 	}
 	root := common.Hash(fork.Block.ParentRoot)
@@ -627,7 +627,7 @@ func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.Sign
 				log.Warn("[chainTipSync] failed to schedule fork parent column download", "root", root, "err", err)
 			}
 		}
-		if err := waitForForkParentEnvelope(ctx, cfg, root); err != nil {
+		if err := waitForForkParentEnvelope(partCtx, ctx, cfg, root); err != nil {
 			return err
 		}
 	}
@@ -657,8 +657,8 @@ func forkParentColumnsMissing(cfg *Cfg, root common.Hash) bool {
 var errForkParentEnvelopePending = errors.New("fork parent envelope pending")
 
 // Give the column worker time to respond without spending a whole gap part waiting.
-func waitForForkParentEnvelope(ctx context.Context, cfg *Cfg, root common.Hash) error {
-	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.beaconCfg.SecondsPerSlot)*time.Second)
+func waitForForkParentEnvelope(partCtx, ctx context.Context, cfg *Cfg, root common.Hash) error {
+	waitCtx, cancel := context.WithTimeout(partCtx, time.Duration(cfg.beaconCfg.SecondsPerSlot)*time.Second)
 	defer cancel()
 	for waitCtx.Err() == nil {
 		next := cfg.forkChoice.RetryPendingExecutionPayloadEnvelope(ctx, root)
@@ -673,9 +673,9 @@ func waitForForkParentEnvelope(ctx context.Context, cfg *Cfg, root common.Hash) 
 	return errForkParentEnvelopePending
 }
 
-func recoverForkAnchorEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) error {
+func recoverForkAnchorEnvelope(partCtx, ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) error {
 	var recoveryErr error
-	resolved := ensureAnchorEnvelopeForChild(ctx, cfg.forkChoice, func(recoveryCtx context.Context) error {
+	resolved := ensureAnchorEnvelopeForChild(partCtx, cfg.forkChoice, func(recoveryCtx context.Context) error {
 		recoveryErr = ensureAnchorEnvelopeOnce(recoveryCtx, ctx, cfg, fork)
 		return recoveryErr
 	}, fork)

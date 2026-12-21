@@ -1114,7 +1114,7 @@ func TestChainTipGapDownloadPartRecoversTheAnchorEnvelope(t *testing.T) {
 			if tc.fetched {
 				failed, cancel := context.WithCancel(t.Context())
 				cancel()
-				download := chainTipGapPart(failed, log.Root(), f.cfg)
+				download := chainTipGapPart(failed, failed, log.Root(), f.cfg)
 				require.False(t, download)
 				require.Same(t, gap, f.cfg.chainTipGap, "a failed fetch counts towards chainTipGapEnvelopeFails")
 				require.Equal(t, 1, gap.envelopeFails)
@@ -1122,7 +1122,7 @@ func TestChainTipGapDownloadPartRecoversTheAnchorEnvelope(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 
-			download := chainTipGapPart(ctx, log.Root(), f.cfg)
+			download := chainTipGapPart(ctx, ctx, log.Root(), f.cfg)
 
 			f.requireGapDownload(t, gap, download, tc)
 		})

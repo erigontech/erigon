@@ -264,7 +264,7 @@ func TestChainTipGapSkipsPreGloasAnchorAfterUpgrade(t *testing.T) {
 		child.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = bid.BlockHash
 		signTestBlock(t, anchor, testProposerKey(t), child)
 		f.openGap(child)
-		download := chainTipGapPart(t.Context(), log.Root(), f.cfg)
+		download := chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg)
 		gapRequests := sentinel.calls
 		err := ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil)
 		require.Zero(t, sentinel.calls-gapRequests, "ordinary forward sync")
@@ -289,7 +289,7 @@ func TestChainTipGapReservesTimeForAnchorP2P(t *testing.T) {
 		clparams.ConfigurableCheckpointsURLs = []string{"http://checkpoint.invalid"}
 		ctx, cancel := context.WithTimeout(t.Context(), 24*time.Second)
 		defer cancel()
-		chainTipGapPart(ctx, log.Root(), f.cfg)
+		chainTipGapPart(ctx, ctx, log.Root(), f.cfg)
 		require.Equal(t, 1, transport.requests)
 		require.Equal(t, 1, f.sentinel.calls)
 		require.True(t, store.HasEnvelope(f.parentRoot))
@@ -310,7 +310,7 @@ func TestChainTipGapRetriesAfterEmptyAnchorResponse(t *testing.T) {
 		f.sentinel.onRequest = stallEnvelopeRequest
 		ctx, cancel := context.WithTimeout(t.Context(), 48*time.Second)
 		defer cancel()
-		download := chainTipGapPart(ctx, log.Root(), f.cfg)
+		download := chainTipGapPart(ctx, ctx, log.Root(), f.cfg)
 		require.False(t, download)
 		require.NoError(t, ctx.Err())
 		require.Same(t, gap, f.cfg.chainTipGap)
@@ -318,9 +318,55 @@ func TestChainTipGapRetriesAfterEmptyAnchorResponse(t *testing.T) {
 		require.False(t, store.HasEnvelope(f.parentRoot))
 
 		f.sentinel.onRequest = nil
-		chainTipGapPart(ctx, log.Root(), f.cfg)
+		chainTipGapPart(ctx, ctx, log.Root(), f.cfg)
 		require.True(t, store.HasEnvelope(f.parentRoot))
 	})
+}
+
+func TestChainTipGapValidatesParentAfterFetchDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		anchor, retry bool
+	}{
+		{name: "anchor", anchor: true},
+		{name: "parent"},
+		{name: "queued parent", retry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var f *envelopeGateFixture
+				if tc.anchor {
+					f, _, _ = newAnchorGateFixture(t)
+				} else {
+					f = newEnvelopeGateFixture(t, true)
+				}
+				f.sign(t, f.full)
+				gap := f.openGap(f.full)
+				budget := chainTipGapPartSlots * time.Duration(f.cfg.beaconCfg.SecondsPerSlot) * time.Second
+				engine := f.cfg.executionClient.(*testExecutionEngine)
+				stageCtx, cancel := context.WithTimeout(t.Context(), 3*budget)
+				defer cancel()
+				var validationDeadline time.Time
+				engine.newPayloadFn = func(ctx context.Context, payload *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+					if tc.retry && engine.newPayloadCalls == 1 {
+						return execution_client.PayloadStatusNone, context.DeadlineExceeded
+					}
+					validationDeadline, _ = ctx.Deadline()
+					return validatedAfterFetchDeadline(budget)(ctx, payload)
+				}
+
+				require.NoError(t, forwardSync(stageCtx, log.Root(), f.cfg, Args{}))
+				deadline, _ := stageCtx.Deadline()
+				require.Equal(t, deadline, validationDeadline)
+				requireAllDeadlinesAtMost(t, f.sentinel.deadlines, budget)
+				require.Equal(t, 1, f.sentinel.calls)
+				require.True(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+				require.Same(t, gap, f.cfg.chainTipGap)
+				require.Zero(t, gap.envelopeFails)
+				require.Zero(t, gap.pendingParts)
+			})
+		})
+	}
 }
 
 func TestChainTipGapRetriesHeldAnchorWithoutFetchingAgain(t *testing.T) {
@@ -329,13 +375,13 @@ func TestChainTipGapRetriesHeldAnchorWithoutFetchingAgain(t *testing.T) {
 	gap := f.openGap(f.full)
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, context.DeadlineExceeded)
 
-	require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+	require.False(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
 	requireNoAnchorVerdict(t, store, f.parentRoot)
 	require.Same(t, gap, f.cfg.chainTipGap)
 	require.Equal(t, 1, f.sentinel.calls)
 
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusValidated, nil)
-	require.True(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+	require.True(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
 	require.True(t, store.IsPayloadVerified(f.parentRoot))
 	require.Equal(t, 1, f.sentinel.calls)
 }
@@ -348,10 +394,10 @@ func TestChainTipGapEndsWithoutPeerBackoffWhenEngineDoesNotAnswer(t *testing.T) 
 	engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, context.DeadlineExceeded)
 
 	for range chainTipGapEnvelopeFails - 1 {
-		require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+		require.False(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
 		require.Same(t, gap, f.cfg.chainTipGap)
 	}
-	require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+	require.False(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
 
 	require.Nil(t, f.cfg.chainTipGap)
 	require.NotContains(t, f.cfg.chainTipGapPeerRetrySlot, ancestorPeer)
@@ -387,7 +433,7 @@ func TestChainTipGapQueuedParentWithoutEngineVerdict(t *testing.T) {
 
 				for i := range chainTipGapPendingParts {
 					require.Same(t, gap, f.cfg.chainTipGap)
-					require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+					require.False(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
 					if i == 0 && tc.blob {
 						require.Zero(t, engine.newPayloadCalls)
 						available = true
@@ -414,11 +460,12 @@ func TestChainTipGapPartSeesAnEnvelopeStoredDuringItsLastWait(t *testing.T) {
 		gap := f.openGap(f.full)
 		f.mockParentColumns(t, new(bool))
 		for range chainTipGapPendingParts - 1 {
-			require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+			require.False(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
 		}
 
 		// Expire the part between column probes so the next retry cannot observe the envelope.
-		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		start := time.Now()
+		partCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer cancel()
 		stored := time.AfterFunc(50*time.Millisecond, func() {
 			if err := f.cfg.forkChoice.OnExecutionPayload(t.Context(), f.envelope, false, false); err != nil {
@@ -427,8 +474,9 @@ func TestChainTipGapPartSeesAnEnvelopeStoredDuringItsLastWait(t *testing.T) {
 		})
 		defer stored.Stop()
 
-		require.True(t, chainTipGapPart(ctx, log.Root(), f.cfg))
-		require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+		require.True(t, chainTipGapPart(partCtx, t.Context(), log.Root(), f.cfg))
+		require.Equal(t, 100*time.Millisecond, time.Since(start))
+		require.ErrorIs(t, partCtx.Err(), context.DeadlineExceeded)
 		require.True(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
 		require.Same(t, gap, f.cfg.chainTipGap)
 		require.NotContains(t, f.cfg.chainTipGapPeerRetrySlot, ancestorPeer)
@@ -449,7 +497,7 @@ func TestChainTipGapWaitsForForkParentColumns(t *testing.T) {
 				f.mockParentColumns(t, &available)
 				for range chainTipGapPendingParts - 1 {
 					start := time.Now()
-					require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+					require.False(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
 					require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
 					require.True(t, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.parentRoot))
 					require.Same(t, gap, f.cfg.chainTipGap)
@@ -457,7 +505,7 @@ func TestChainTipGapWaitsForForkParentColumns(t *testing.T) {
 					require.Equal(t, time.Duration(f.cfg.beaconCfg.SecondsPerSlot)*time.Second, time.Since(start))
 				}
 				available = tc.arrive
-				require.Equal(t, tc.arrive, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+				require.Equal(t, tc.arrive, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
 				require.Equal(t, tc.arrive, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
 				require.Equal(t, 1, f.sentinel.calls)
 				if tc.arrive {
@@ -534,7 +582,7 @@ func TestChainTipGapDownloadPartRecoversTheForkParentEnvelope(t *testing.T) {
 				require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
 			}
 
-			download := chainTipGapPart(t.Context(), log.Root(), f.cfg)
+			download := chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg)
 
 			f.requireGapDownload(t, gap, download, tc)
 		})

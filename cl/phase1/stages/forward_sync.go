@@ -209,8 +209,8 @@ func forwardSyncProgress(chainTipSlot, currentSlot, prevProgress uint64, secsPer
 // maxReorgRange is how far below the highest seen slot ForwardSync starts, to cover reorgs.
 const maxReorgRange = 300
 
-// chainTipGapPartSlots is the time limit for the requests of a ForwardSync part for a chain-tip gap, in slots. The batch
-// that is being imported and the final flush still complete after it.
+// chainTipGapPartSlots limits requests and waits during gap recovery.
+// Envelope and block imports and the final flush use the stage context.
 const chainTipGapPartSlots = 4
 
 // forwardSyncStartSlot starts maxReorgRange slots below the highest seen slot, but not below the finalized slot or the
@@ -228,10 +228,10 @@ func forwardSyncStartSlot(highestSeen, finalizedSlot, anchorSlot uint64, gap *ch
 
 // chainTipGapPart reports whether the gap is ready to download. A failed envelope
 // fetch leaves the fork point in place for the next part.
-func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) bool {
+func chainTipGapPart(partCtx, ctx context.Context, logger log.Logger, cfg *Cfg) bool {
 	gap := cfg.chainTipGap
 	if gap.fork != nil {
-		switch err := recoverForkParentEnvelope(ctx, cfg, gap.fork); {
+		switch err := recoverForkParentEnvelope(partCtx, ctx, cfg, gap.fork); {
 		case err == nil:
 			return true
 		case errors.Is(err, errForkParentEnvelopePending):
@@ -257,7 +257,7 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) bool {
 	}
 	gap.searchParts++
 	low, rest := gap.low, gap.rest
-	err := findChainTipGapForkPoint(ctx, cfg, gap)
+	err := findChainTipGapForkPoint(partCtx, cfg, gap)
 	switch {
 	case !chainTipGapOpen(cfg):
 	case errors.Is(err, errChainTipGapNotLinked):
@@ -293,7 +293,7 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 		var cancel context.CancelFunc
 		partCtx, cancel = context.WithTimeout(ctx, chainTipGapPartSlots*time.Duration(cfg.beaconCfg.SecondsPerSlot)*time.Second)
 		defer cancel()
-		if !chainTipGapPart(partCtx, logger, cfg) {
+		if !chainTipGapPart(partCtx, ctx, logger, cfg) {
 			return nil
 		}
 	} else if pending {
