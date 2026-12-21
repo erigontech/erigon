@@ -379,10 +379,10 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		}
 		data := frame.Data
 		args.DataLen += uint64(len(data))
-		if header, witness, ok := frame.proofParts(); ok {
-			// Only the header gets the zero-byte discount.
-			data = header
-			args.DataNonZeroLen += uint64(len(witness))
+		if claim, proof, ok := frame.proofParts(); ok {
+			// Only the claim gets the zero-byte discount: every proof byte counts as nonzero.
+			data = claim
+			args.DataNonZeroLen += uint64(len(proof))
 		}
 		args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(data))
 	}
@@ -524,7 +524,7 @@ func (tx *FrameTransaction) EncodingSize() int {
 }
 
 // Hash returns the transaction ID. It combines the signing hash with the
-// Keccak-256 hash of the witness digests concatenated in frame order.
+// Keccak-256 hash of the proof digests concatenated in frame order.
 // With no proofs, the second component is Keccak-256 of the empty byte string.
 func (tx *FrameTransaction) Hash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
@@ -533,8 +533,8 @@ func (tx *FrameTransaction) Hash() common.Hash {
 	signingHash := tx.SigningHash(nil)
 	var digests []byte
 	for i := range tx.Frames {
-		if _, witness, ok := tx.Frames[i].proofParts(); ok {
-			digest := crypto.Keccak256Hash(witness)
+		if _, proof, ok := tx.Frames[i].proofParts(); ok {
+			digest := crypto.Keccak256Hash(proof)
 			digests = append(digests, digest[:]...)
 		}
 	}
@@ -595,8 +595,9 @@ func (tx *FrameTransaction) SigningPreimage() []byte {
 }
 
 // WideSigningHash returns the 40-byte signature hash, compute_sig_hash_40 in
-// EIP-8141: SHAKE256 of the signing preimage with a 320-bit output. A prover can compute it before generating a
-// proof over it, since it commits to each proof's length but not its bytes.
+// EIP-8141: SHAKE256 of the signing preimage with a 320-bit output. A prover
+// can compute it before generating a proof over it, since it commits to each
+// proof's length but not its bytes.
 func (tx *FrameTransaction) WideSigningHash() [FrameWideSigHashSize]byte {
 	var hash [FrameWideSigHashSize]byte
 	copy(hash[:], sha3.SumSHAKE256(tx.SigningPreimage(), FrameWideSigHashSize))

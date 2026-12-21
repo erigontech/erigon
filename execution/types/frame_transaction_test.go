@@ -577,6 +577,14 @@ func TestFrameProofHashVectors(t *testing.T) {
 			}
 			if v.ValidTransaction == nil {
 				require.Len(t, v.Proofs, proofs)
+				// The transaction ID binds the signature hash to the proof digests, so it is not the vectors' txHash.
+				var digests []byte
+				for i := range tx.Frames {
+					if _, proof, ok := tx.Frames[i].proofParts(); ok {
+						digests = append(digests, crypto.Keccak256(proof)...)
+					}
+				}
+				require.Equal(t, prefixedRlpHash(FrameTxType, []common.Hash{v.SigHash, crypto.Keccak256Hash(digests)}), tx.Hash())
 			} else {
 				// An already elided frame hashes unchanged, so stripping a proof keeps the hash.
 				require.Nil(t, v.Proofs)

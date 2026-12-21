@@ -451,13 +451,19 @@ func TestMixedSignatureProofs(t *testing.T) {
 		require.ErrorContains(t, tx.Validate(), tc.frame+" failed: invalid native proof", "byte %d", tc.offset)
 		lean.Data[tc.offset] ^= 1
 	}
-	full := lean.Data
-	for _, changed := range [][]byte{full[:len(full)-1], append(slices.Clone(full), 0)} {
-		lean.Data = changed
-		require.ErrorContains(t, tx.Validate(), "failed: invalid native proof", "length %d", len(changed))
-	}
-	lean.Data = full
 	require.NoError(t, tx.Validate())
+
+	// A cached proof must not authorize a shorter or longer one. A literal msg keeps the
+	// claim independent of the signature hash, so only the proof length changes.
+	claim := vector.ResolvedClaims[1]
+	literal := &types.FrameTransaction{ChainID: tx.ChainID, Frames: []types.Frame{*lean}}
+	literal.Frames[0].Data = append(slices.Clone(claim), lean.Data[len(claim):]...)
+	require.NoError(t, literal.Validate())
+	full := literal.Frames[0].Data
+	for _, changed := range [][]byte{full[:len(full)-1], append(slices.Clone(full), 0)} {
+		literal.Frames[0].Data = changed
+		require.ErrorContains(t, literal.Validate(), "verification frame 0 failed: invalid native proof", "length %d", len(changed))
+	}
 
 	// The verifier needs its full cost after the access charge, checked before verification.
 	short := &types.FrameTransaction{ChainID: tx.ChainID, Frames: []types.Frame{*lean}}

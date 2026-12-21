@@ -66,7 +66,7 @@ func FrameClaimLength(data []byte) (int, bool) {
 		return 0, false
 	}
 	end := 2 + k + m
-	if len(data) < end || isZero(data[2:2+k]) {
+	if len(data) < end || !slices.ContainsFunc(data[2:2+k], nonZero) {
 		return 0, false
 	}
 	return end, true
@@ -82,7 +82,7 @@ func ResolveFrameClaim(data []byte, wideSigHash func() [FrameWideSigHashSize]byt
 	}
 	start := 2 + int(data[0])
 	m := int(data[1])
-	if (m == length.Hash || m == FrameWideSigHashSize) && isZero(data[start:end]) {
+	if (m == length.Hash || m == FrameWideSigHashSize) && !slices.ContainsFunc(data[start:end], nonZero) {
 		hash := wideSigHash()
 		claim := make([]byte, end)
 		copy(claim, data[:start])
@@ -92,14 +92,7 @@ func ResolveFrameClaim(data []byte, wideSigHash func() [FrameWideSigHashSize]byt
 	return data[:end]
 }
 
-func isZero(b []byte) bool {
-	for _, c := range b {
-		if c != 0 {
-			return false
-		}
-	}
-	return true
-}
+func nonZero(c byte) bool { return c != 0 }
 
 // Hashing and gas accounting can precede validation. For a PROOF frame whose
 // claim does not parse, the whole data counts as the claim and the proof is empty.
@@ -246,11 +239,10 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 // The key is the signer address left-padded to 32 bytes, v is the recovery id
 // (0 or 1), and r and s must be canonical with low s (EIP-2).
 func verifySecp256k1(input []byte) bool {
-	const claimSize = 2 + 2*length.Hash
-	if len(input) != claimSize+65 || input[0] != length.Hash || input[1] != length.Hash {
+	if len(input) != FrameClaim32Size+65 || input[0] != length.Hash || input[1] != length.Hash {
 		return false
 	}
-	key, msg, proof := input[2:2+length.Hash], input[2+length.Hash:claimSize], input[claimSize:]
+	key, msg, proof := input[2:2+length.Hash], input[2+length.Hash:FrameClaim32Size], input[FrameClaim32Size:]
 	var r, s uint256.Int
 	r.SetBytes(proof[1:33])
 	s.SetBytes(proof[33:])
