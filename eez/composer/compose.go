@@ -121,6 +121,9 @@ const (
 	SlotFailed SlotOutcome = "failed"
 )
 
+// SlotOutcomes are the values of SlotOutcome.
+var SlotOutcomes = []SlotOutcome{SlotBuilt, SlotNothing, SlotLate, SlotNotReady, SlotFailed}
+
 // SyncSlot is a rich Sync ticket a composer answered.
 type SyncSlot struct {
 	// Number and Time are the Sync block's.

@@ -364,25 +364,23 @@ type TicketTaken struct {
 
 // ComposeLink is a composer process's compose.v1 link to its sequencer.
 type ComposeLink struct {
-	Target   string `json:"target"`
-	Instance string `json:"instance"`
-	Name     string `json:"name"`
-	// State is connecting, connected, disconnected or refused, SinceMs the
-	// time since it entered it.
-	State      string         `json:"state"`
+	Target   string            `json:"target"`
+	Instance string            `json:"instance"`
+	Name     string            `json:"name"`
+	State    compose.LinkState `json:"state"`
+	// SinceMs is the time since it entered State.
 	SinceMs    hexutil.Uint64 `json:"sinceMs"`
 	LastTicket *TicketTaken   `json:"lastTicket"`
 }
 
 // SyncSlotStatus is the latest rich Sync ticket a composer answered.
 type SyncSlotStatus struct {
-	Number    hexutil.Uint64 `json:"number"`
-	Timestamp hexutil.Uint64 `json:"timestamp"`
-	Ticket    hexutil.Uint64 `json:"ticket"`
-	// Outcome is built, nothing, late, not_ready or failed.
-	Outcome string         `json:"outcome"`
-	Held    hexutil.Uint64 `json:"held"`
-	AgeMs   hexutil.Uint64 `json:"ageMs"`
+	Number    hexutil.Uint64       `json:"number"`
+	Timestamp hexutil.Uint64       `json:"timestamp"`
+	Ticket    hexutil.Uint64       `json:"ticket"`
+	Outcome   composer.SlotOutcome `json:"outcome"`
+	Held      hexutil.Uint64       `json:"held"`
+	AgeMs     hexutil.Uint64       `json:"ageMs"`
 }
 
 // ComposerStatus is the result of eez_composerStatus. Link is null for a
@@ -418,13 +416,13 @@ func (a *API) ComposerStatus(context.Context) (*ComposerStatus, error) {
 	out := &ComposerStatus{Held: HeldPool{Inbound: heldStatus(st.Held[composer.Inbound], now), Outbound: heldStatus(st.Held[composer.Outbound], now)}}
 	if src.link != nil {
 		l := src.link.Link()
-		out.Link = &ComposeLink{Target: l.Target, Instance: l.Instance.String(), Name: l.Name, State: string(l.State), SinceMs: ageMs(l.Since, now)}
+		out.Link = &ComposeLink{Target: l.Target, Instance: l.Instance.String(), Name: l.Name, State: l.State, SinceMs: ageMs(l.Since, now)}
 		if tk := l.Ticket; tk != nil {
 			out.Link.LastTicket = &TicketTaken{ID: hexutil.Uint64(tk.ID), Kind: tk.Kind, Parent: hexutil.Uint64(tk.Parent), Timestamp: hexutil.Uint64(tk.Timestamp), AgeMs: ageMs(tk.Taken, now)}
 		}
 	}
 	if s := st.SyncSlot; s != nil {
-		out.LastSyncSlot = &SyncSlotStatus{Number: hexutil.Uint64(s.Number), Timestamp: hexutil.Uint64(s.Time), Ticket: hexutil.Uint64(s.Ticket), Outcome: string(s.Outcome), Held: hexutil.Uint64(s.Held), AgeMs: ageMs(s.Answered, now)}
+		out.LastSyncSlot = &SyncSlotStatus{Number: hexutil.Uint64(s.Number), Timestamp: hexutil.Uint64(s.Time), Ticket: hexutil.Uint64(s.Ticket), Outcome: s.Outcome, Held: hexutil.Uint64(s.Held), AgeMs: ageMs(s.Answered, now)}
 	}
 	return out, nil
 }

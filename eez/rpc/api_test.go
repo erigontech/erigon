@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
@@ -215,15 +216,22 @@ func TestAPI(t *testing.T) {
 	require.Equal(t, b.Blocks[0].Transactions()[0].Hash(), decoded.Payload.Blocks[0].Transactions[0])
 }
 
-// serve returns a client of api over JSON-RPC.
-func serve(t *testing.T, api *eezrpc.API) *erigonrpc.Client {
+// listen serves api through handler, of its server, and returns its URL.
+func listen(t *testing.T, api *eezrpc.API, handler func(*erigonrpc.Server) http.Handler) string {
 	t.Helper()
 	server := erigonrpc.NewServer(1, false, false, true, log.New(), 0)
 	require.NoError(t, server.RegisterAPI(api.API()))
 	t.Cleanup(server.Stop)
-	hs := httptest.NewServer(server)
+	hs := httptest.NewServer(handler(server))
 	t.Cleanup(hs.Close)
-	client, err := erigonrpc.DialContext(t.Context(), hs.URL, log.New())
+	return hs.URL
+}
+
+// serve returns a client of api over JSON-RPC.
+func serve(t *testing.T, api *eezrpc.API) *erigonrpc.Client {
+	t.Helper()
+	url := listen(t, api, func(s *erigonrpc.Server) http.Handler { return s })
+	client, err := erigonrpc.DialContext(t.Context(), url, log.New())
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
 	return client
@@ -460,14 +468,7 @@ func TestSequencerStatus(t *testing.T) {
 // sequencer's process and for one linked to it.
 func TestComposerStatus(t *testing.T) {
 	api := eezrpc.NewAPI()
-	server := erigonrpc.NewServer(1, false, false, true, log.New(), 0)
-	require.NoError(t, server.RegisterAPI(api.API()))
-	t.Cleanup(server.Stop)
-	hs := httptest.NewServer(server)
-	t.Cleanup(hs.Close)
-	client, err := erigonrpc.DialContext(t.Context(), hs.URL, log.New())
-	require.NoError(t, err)
-	t.Cleanup(client.Close)
+	client := serve(t, api)
 	var raw json.RawMessage
 	require.ErrorContains(t, client.CallContext(t.Context(), &raw, "eez_composerStatus"), eezrpc.ErrNoComposer.Error())
 
@@ -488,7 +489,7 @@ func TestComposerStatus(t *testing.T) {
 	t.Cleanup(func() { _ = link.Close() })
 	api.AttachComposer(c, link)
 	require.NoError(t, client.CallContext(t.Context(), &status, "eez_composerStatus"))
-	require.Equal(t, "connecting", status.Link.State)
+	require.Equal(t, compose.LinkConnecting, status.Link.State)
 	require.Equal(t, "127.0.0.1:1", status.Link.Target)
 	require.Equal(t, link.Instance().String(), status.Link.Instance)
 	require.Equal(t, "test", status.Link.Name)

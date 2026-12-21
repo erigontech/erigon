@@ -892,10 +892,18 @@
         "description": "A decoded postAndVerifyBatch call.",
         "properties": {
           "rollupIds": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Quantity"
-            }
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Quantity"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Rollups the batch names; null for none."
           },
           "entries": {
             "type": "array",

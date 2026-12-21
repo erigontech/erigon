@@ -18,7 +18,7 @@ package rpc_test
 
 import (
 	"encoding/json"
-	"net/http/httptest"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -40,12 +40,10 @@ type streamed struct {
 // eventsClient serves api over WebSocket and returns a client of it.
 func eventsClient(t *testing.T, api *eezrpc.API) *erigonrpc.Client {
 	t.Helper()
-	server := erigonrpc.NewServer(1, false, false, true, log.New(), 0)
-	require.NoError(t, server.RegisterAPI(api.API()))
-	t.Cleanup(server.Stop)
-	hs := httptest.NewServer(server.WebsocketHandler([]string{"*"}, nil, false, log.New()))
-	t.Cleanup(hs.Close)
-	client, err := erigonrpc.DialWebsocket(t.Context(), "ws"+strings.TrimPrefix(hs.URL, "http"), "", log.New())
+	url := listen(t, api, func(s *erigonrpc.Server) http.Handler {
+		return s.WebsocketHandler([]string{"*"}, nil, false, log.New())
+	})
+	client, err := erigonrpc.DialWebsocket(t.Context(), "ws"+strings.TrimPrefix(url, "http"), "", log.New())
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
 	return client
