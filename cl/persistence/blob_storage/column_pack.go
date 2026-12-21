@@ -467,6 +467,9 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		if !ok {
 			return
 		}
+		if _, done := peeked[root.String()]; done {
+			return
+		}
 		pk, err := s.openPackFile(packs + "/" + f.Name())
 		if errors.Is(err, errCorruptPack) {
 			s.bitmaps.forget(root)
@@ -480,9 +483,6 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 			return
 		}
 		defer pk.Close()
-		if _, done := peeked[root.String()]; done {
-			return
-		}
 		for idx, fr := range pk.frames {
 			if fr.n == 0 {
 				continue
