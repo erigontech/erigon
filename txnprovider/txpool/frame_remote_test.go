@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
@@ -36,7 +35,7 @@ import (
 )
 
 func TestRemoteFramePeerQueueLimit(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	for peer := byte(1); peer <= 2; peer++ {
 		var txns TxnSlots
 		for nonce := range uint64(5) {
@@ -54,7 +53,7 @@ func TestRemoteFramePeerQueueLimit(t *testing.T) {
 }
 
 func TestRemoteFrameQueueLimit(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	pool.started.Store(true)
 	for i := range 65 {
 		var txns TxnSlots
@@ -68,7 +67,7 @@ func TestRemoteFrameQueueLimit(t *testing.T) {
 }
 
 func TestRemoteFramePeerRateLimit(t *testing.T) {
-	_, pool, sender := keyedFramePoolEnv(t)
+	_, pool, sender := framePoolEnv(t)
 	q := &pool.remoteFrames
 	source := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{1})}
 	now := time.Now()
@@ -94,7 +93,7 @@ func TestRemoteFrameAdmissionReleasesQueue(t *testing.T) {
 		{name: "timeout", err: context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
+			ctx, pool, sender := framePoolEnv(t)
 			pool.started.Store(true)
 			backend := pool.ethBackend.(*frameValidationBackend)
 			backend.valid, backend.err = tc.valid, tc.err
@@ -138,7 +137,7 @@ func TestRemoteFrameAdmissionReleasesQueue(t *testing.T) {
 }
 
 func TestRemoteFramePanicReleasesQueue(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	pool.started.Store(true)
 	pool.ethBackend.(*frameValidationBackend).onValidate = func() { panic("validation panic") }
 	var txns TxnSlots
@@ -151,7 +150,7 @@ func TestRemoteFramePanicReleasesQueue(t *testing.T) {
 }
 
 func TestRemoteFrameSimulationDoesNotBlockOrdinaryPropagation(t *testing.T) {
-	parent, pool, sender := keyedFramePoolEnv(t)
+	parent, pool, sender := framePoolEnv(t)
 	ctx, cancel := context.WithCancel(parent)
 	pool.started.Store(true)
 	pool.cfg.ProcessRemoteTxnsEvery = time.Millisecond
@@ -182,12 +181,12 @@ func TestRemoteFrameSimulationDoesNotBlockOrdinaryPropagation(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}}
-	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	frame := framePoolSlot(t, sender, 1, 2)
 	ordinary := newTestTxnSlot(0, 0, 1, 2, 21_000)
 	ordinary.IDHash[0], ordinary.Rlp, ordinary.Size = 2, []byte{0xc0}, 1
 	var txns TxnSlots
 	txns.Append(frame, sender[:], false)
-	txns.Append(framePoolSlotWithNonce(t, sender, 1, 1, 2, uint256.Int{1}), sender[:], false)
+	txns.Append(framePoolSlotWithNonce(t, sender, 1, 1, 2), sender[:], false)
 	txns.Append(ordinary, sender[:], false)
 	pool.AddRemoteTxns(ctx, txns, nil, nil)
 	done := make(chan error, 1)

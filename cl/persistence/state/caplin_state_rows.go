@@ -60,13 +60,20 @@ func fixedCaplinRowSize(schema []any) uint64 {
 	return size
 }
 
+func validateSlotDataVersion(version clparams.StateVersion) error {
+	if version > clparams.HighestStateVersion {
+		return fmt.Errorf("unsupported state version %d", version)
+	}
+	return nil
+}
+
 func ValidateSlotDataWord(word []byte) error {
 	if len(word) < 9 {
 		return io.ErrUnexpectedEOF
 	}
 	version := clparams.StateVersion(word[0])
-	if version > clparams.HighestStateVersion {
-		return fmt.Errorf("unsupported state version %d", version)
+	if err := validateSlotDataVersion(version); err != nil {
+		return err
 	}
 	payload := word[9:]
 	length := binary.BigEndian.Uint64(word[1:9])
@@ -105,6 +112,12 @@ func validLegacyElectraQueues(payload []byte, fixedSize uint64) bool {
 		}
 	}
 	return true
+}
+
+// IsPreUpgradeEpochBoundary reports whether slot is the exact positive Fulu fork slot,
+// where the epoch row can hold the pre-upgrade (Electra) layout.
+func IsPreUpgradeEpochBoundary(cfg *clparams.BeaconChainConfig, slot uint64) bool {
+	return cfg.FuluForkEpoch != 0 && slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch == cfg.FuluForkEpoch
 }
 
 func ValidateEpochDataWord(word []byte, version clparams.StateVersion, cfg *clparams.BeaconChainConfig) error {

@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/big"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -107,6 +108,21 @@ func TestExecute(t *testing.T) {
 	if num.Cmp(big.NewInt(10)) != 0 {
 		t.Error("Expected 10, got", num)
 	}
+}
+
+// The second SSTORE to a slot in one snapshot adds no journal entry, so only the epoch tells the
+// frame slot cache that the slot changed.
+func TestSloadSeesSecondSstoreInOneSnapshot(t *testing.T) {
+	t.Parallel()
+	ret, _, err := Execute([]byte{
+		byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.PUSH1), 2, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), new(uint256.Int).SetBytes(ret).Uint64())
 }
 
 func TestLogNotStoredWithoutReceipts(t *testing.T) {
@@ -217,6 +233,92 @@ func TestCallDropsAnOversizedOutputBuffer(t *testing.T) {
 	require.NotSame(t, unsafe.SliceData(large), unsafe.SliceData(small))
 }
 
+// Inner frames that return more than a kept output buffer hand their memory to the caller, and the
+// next frame reuses it, so a run of 1 MiB returns allocates about one buffer, not one per call.
+func TestLargeInnerOutputsReuseOneBuffer(t *testing.T) {
+	statedb := state.New(state.NewNoopReader())
+	defer statedb.Close()
+	const size, calls = 1 << 20, 6
+	callee := accounts.InternAddress(common.HexToAddress("0xbb"))
+	calleeCode := program.New().Push(size).Push0().Push0().Op(vm.CODECOPY).Push(size).Push0().Op(vm.RETURN).Bytes()
+	require.NoError(t, statedb.SetCode(callee, calleeCode, tracing.CodeChangeUnspecified))
+	p := program.New()
+	for range calls {
+		p.StaticCall(nil, callee.Value(), 0, 0, 0, 0).Op(vm.POP)
+	}
+	p.Push(32).Push0().Push0().Op(vm.RETURNDATACOPY).Return(0, 32)
+	caller := accounts.InternAddress(common.HexToAddress("0xaa"))
+	require.NoError(t, statedb.SetCode(caller, p.Bytes(), tracing.CodeChangeUnspecified))
+	cfg := &Config{State: statedb}
+
+	var before, after goruntime.MemStats
+	goruntime.ReadMemStats(&before)
+	out, _, err := Call(caller, nil, cfg)
+	goruntime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Equal(t, calleeCode, out[:len(calleeCode)])
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(3*size))
+}
+
+// A large nested output handed to the caller stays intact while the caller reads it, does not
+// leak into the next frame's fresh memory, and is not handed over when a tracer may keep it.
+func TestCRLentOutputCopyThenCall(t *testing.T) {
+	const size, marker = 300 << 10, uint64(0xc0ffee)
+	offsets := []int{0, 128 << 10, size - 32}
+	a := program.New()
+	for _, off := range offsets {
+		a.Push(marker).Push(off).Op(vm.MSTORE)
+	}
+	a.Return(0, size)
+	b := program.New().Push(offsets[0]).Op(vm.MLOAD)
+	for _, off := range offsets[1:] {
+		b.Push(off).Op(vm.MLOAD).Op(vm.OR)
+	}
+	b.Push0().Op(vm.MSTORE).Return(0, 32)
+	addrA := accounts.InternAddress(common.HexToAddress("0xa1"))
+	addrB := accounts.InternAddress(common.HexToAddress("0xb1"))
+	c := program.New().StaticCall(nil, addrA.Value(), 0, 0, 0, 0).Op(vm.POP).
+		Push(32).Push(offsets[1]).Push(32).Op(vm.RETURNDATACOPY).
+		StaticCall(nil, addrB.Value(), 0, 0, 0, 32).Op(vm.POP).
+		Return(0, 64)
+	markerWord := uint256.NewInt(marker).Bytes32()
+	want := append(make([]byte, 32), markerWord[:]...)
+
+	var kept []byte
+	keepOutput := &tracing.Hooks{OnExit: func(_ int, output []byte, _ uint64, _ error, _ bool) {
+		if len(output) == size {
+			kept = output
+		}
+	}}
+	for _, tc := range []struct {
+		name  string
+		hooks *tracing.Hooks
+	}{
+		{"no tracer", nil},
+		{"exit hook keeps output", keepOutput},
+		{"struct logger", logger.NewStructLogger(&logger.LogConfig{}).Hooks()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statedb := state.New(state.NewNoopReader())
+			defer statedb.Close()
+			caller := accounts.InternAddress(common.HexToAddress("0xc1"))
+			for addr, code := range map[accounts.Address][]byte{addrA: a.Bytes(), addrB: b.Bytes(), caller: c.Bytes()} {
+				require.NoError(t, statedb.SetCode(addr, code, tracing.CodeChangeUnspecified))
+			}
+			kept = nil
+			out, _, err := Call(caller, nil, &Config{State: statedb, EVMConfig: vm.Config{Tracer: tc.hooks}})
+			require.NoError(t, err)
+			require.Equal(t, want, out)
+			if tc.hooks == keepOutput {
+				require.Len(t, kept, size)
+				for _, off := range offsets {
+					require.Equal(t, markerWord[:], kept[off:off+32], "kept output at %d", off)
+				}
+			}
+		})
+	}
+}
+
 // A system call runs without Prepare and keeps its output, as the EIP-7002 requests do.
 func TestCallWithoutPrepareGetsItsOwnOutput(t *testing.T) {
 	t.Parallel()
@@ -232,6 +334,26 @@ func TestCallWithoutPrepareGetsItsOwnOutput(t *testing.T) {
 	_, _, _, err = NewEnv(cfg).Call(cfg.Origin, address, second, mdgas.MdGas{Execution: cfg.GasLimit}, uint256.Int{}, false)
 	require.NoError(t, err)
 	require.Equal(t, first, out)
+}
+
+func TestTopLevelStaticCallKeepsEarlierOutput(t *testing.T) {
+	t.Parallel()
+	statedb := state.New(state.NewNoopReader())
+	defer statedb.Close()
+	address := accounts.InternAddress(common.HexToAddress("0xaa"))
+	require.NoError(t, statedb.SetCode(address, returnCalldata32, tracing.CodeChangeUnspecified))
+	cfg := &Config{State: statedb}
+	setDefaults(cfg)
+	evm := NewEnv(cfg)
+	statedb.Prepare(evm.ChainRules(), cfg.Origin, cfg.Coinbase, address, nil, nil)
+	gas := mdgas.MdGas{Execution: cfg.GasLimit}
+	first, second := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	a, _, _, err := evm.Call(cfg.Origin, address, first, gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	b, _, _, err := evm.StaticCall(cfg.Origin, address, second, gas)
+	require.NoError(t, err)
+	require.Equal(t, second, b)
+	require.Equal(t, first, a)
 }
 
 func TestCreatedCodeOutlivesNextTransaction(t *testing.T) {
@@ -253,8 +375,13 @@ func TestCreatedCodeOutlivesNextTransaction(t *testing.T) {
 	_, _, _, err := vmenv.Call(cfg.Origin, address, nil, gas, uint256.Int{}, false)
 	require.NoError(t, err)
 	statedb.Prepare(rules, cfg.Origin, cfg.Coinbase, accounts.NilAddress, vm.ActivePrecompiles(rules), nil)
-	_, created, _, _, err := vmenv.Create(cfg.Origin, initCode, gas, uint256.Int{}, nil, false)
+	deployed, created, _, _, err := vmenv.Create(cfg.Origin, initCode, gas, uint256.Int{}, nil, false)
 	require.NoError(t, err)
+	reader := vm.NewContract(cfg.Origin, address, uint256.Int{})
+	reader.Code = returnCalldata32
+	_, _, _, err = vmenv.Run(*reader, gas, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, code, deployed)
 	_, _, err = Call(address, bytes.Repeat([]byte{2}, 32), cfg)
 	require.NoError(t, err)
 

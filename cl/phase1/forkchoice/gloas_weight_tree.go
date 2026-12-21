@@ -177,14 +177,15 @@ func (t *gloasWeightTree) rebuildDirectWeights(cs *checkpointState) {
 		node.directEmpty = 0
 		node.directFull = 0
 	}
-	t.applied = growGloasContributions(t.applied, t.f.latestMessages.latestMessagesCount())
+	count := t.f.latestMessages.latestMessagesCount()
+	t.applied = growGloasContributions(t.applied, count)
 	for i := range t.applied {
 		t.applied[i] = gloasVoteContribution{}
 	}
 	if t.missingRootVotes != nil {
 		clear(t.missingRootVotes)
 	}
-	for i := 0; i < t.f.latestMessages.latestMessagesCount(); i++ {
+	for i := range count {
 		t.addValidatorContribution(uint64(i), cs)
 	}
 	t.allDirty = false

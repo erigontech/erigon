@@ -68,3 +68,15 @@ func BenchmarkBALCommitmentWarmupKeys(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkV3TrieKeys(b *testing.B) {
+	for _, c := range []struct{ accounts, slots int }{{1000, 3}, {100, 39}, {1000, 19}} {
+		keys := balCommitmentWarmupKeys(syntheticBAL(c.accounts, c.slots))
+		b.Run(fmt.Sprintf("accounts=%d/changes=%d", c.accounts, len(keys)), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				v3TrieKeys(keys)
+			}
+		})
+	}
+}

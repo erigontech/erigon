@@ -16,7 +16,11 @@
 
 package txpool
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/erigontech/erigon/execution/types"
+)
 
 type Option func(*options)
 
@@ -38,10 +42,17 @@ func WithP2PSenderWg(wg *sync.WaitGroup) Option {
 	}
 }
 
+func WithSenderCache(senders *types.SenderCache) Option {
+	return func(o *options) {
+		o.senderCache = senders
+	}
+}
+
 type options struct {
 	poolDBInitializer poolDBInitializer
 	p2pSenderWg       *sync.WaitGroup
 	p2pFetcherWg      *sync.WaitGroup
+	senderCache       *types.SenderCache
 }
 
 func applyOpts(opts ...Option) options {

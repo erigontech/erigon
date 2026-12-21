@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -138,6 +139,9 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	}
 
 	// Versioning
+	if minVersion := r.cfg.GetCurrentStateVersion(slot / r.cfg.SlotsPerEpoch); slotData.Version < minVersion {
+		return nil, fmt.Errorf("%w: slot %d has slot data of version %s, want %s", state_accessors.ErrHistoryRebuildRequired, slot, slotData.Version, minVersion)
+	}
 	ret.SetVersion(slotData.Version)
 	ret.SetGenesisTime(r.genesisState.GenesisTime())
 	ret.SetGenesisValidatorsRoot(r.genesisState.GenesisValidatorsRoot())
@@ -196,7 +200,7 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	ret.SetValidators(validatorSet)
 	// Randomness
 	randaoMixes := solid.NewHashVector(int(r.cfg.EpochsPerHistoricalVector))
-	if err := r.readRandaoMixes(tx, kvGetter, slot, randaoMixes); err != nil {
+	if err := r.readRandaoMixes(kvGetter, slot, randaoMixes); err != nil {
 		return nil, fmt.Errorf("failed to read randao mixes: %w", err)
 	}
 	ret.SetRandaoMixes(randaoMixes)
@@ -342,7 +346,13 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 		return ret, nil
 	}
 
-	ret.SetProposerLookahead(epochData.ProposerLookahead)
+	if epochData.ProposerLookahead == nil && state_accessors.IsPreUpgradeEpochBoundary(r.cfg, roundedSlot) {
+		if err := r.initFuluProposerLookahead(ret); err != nil {
+			return nil, fmt.Errorf("failed to derive proposer lookahead: %w", err)
+		}
+	} else {
+		ret.SetProposerLookahead(epochData.ProposerLookahead)
+	}
 
 	if ret.Version() < clparams.GloasVersion {
 		return ret, nil
@@ -397,7 +407,97 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	}
 	ret.SetPtcWindow(ptcWindow)
 
+	if !ret.Version().IsHezeLineage() {
+		return ret, nil
+	}
+	pqRegistrations := solid.NewPQRegistrations(r.cfg.ValidatorRegistryLimit, r.cfg.BuilderRegistryLimit)
+	if err := ReadPQRegistrations(kvGetter, slot, pqRegistrations); err != nil {
+		return nil, fmt.Errorf("failed to read PQ registrations: %w", err)
+	}
+	ret.SetValidatorPQRegistrations(pqRegistrations.Validators)
+	ret.SetBuilderPQRegistrations(pqRegistrations.Builders)
+
 	return ret, nil
+}
+
+// initFuluProposerLookahead recomputes the lookahead UpgradeToFulu set for a state of the first
+// Fulu epoch. Its inputs do not change within the epoch, and it follows the Fulu selection rule
+// even when a later fork starts in the same epoch.
+func (r *HistoricalStatesReader) initFuluProposerLookahead(s *state.CachingBeaconState) error {
+	version := s.Version()
+	s.SetVersion(clparams.FuluVersion)
+	defer s.SetVersion(version)
+	return s.InitProposerLookahead(r.cfg.FuluForkEpoch)
+}
+
+// ReadPQRegistrations loads the PQ registration lists at the slot: the last full row at or before the slot, searching
+// back to its dump slot, with the diff rows after it applied in slot order. Each row must be the row that its
+// successor names as its previous row. At a slot without a block the lists are the ones after the last block before
+// it, without the epoch processing of the slots in between.
+func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *solid.PQRegistrations) error {
+	dumpSlot := slot - slot%clparams.SlotsPerDump
+	var diffs []base_encoding.PQRegistrationsDiff
+	var successorSlot, expectedSlot, lastRowSlot uint64
+	for currSlot := slot; ; currSlot-- {
+		row, err := kvGetter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(currSlot))
+		if err != nil {
+			return err
+		}
+		if len(row) != 0 {
+			kind, previousSlot, _, err := base_encoding.ParsePQRegistrationsRow(row)
+			if err != nil {
+				return fmt.Errorf("%w: table %s slot %d: %w", state_accessors.ErrHistoryRebuildRequired, kv.PQRegistrations, currSlot, err)
+			}
+			if len(diffs) > 0 && currSlot != expectedSlot {
+				return fmt.Errorf("%w: PQ registrations row at slot %d names slot %d as its previous row, found slot %d", state_accessors.ErrHistoryRebuildRequired, successorSlot, expectedSlot, currSlot)
+			}
+			if len(diffs) == 0 {
+				lastRowSlot = currSlot
+			}
+			if kind == base_encoding.PQRegistrationsRowDiff {
+				diffs = append(diffs, base_encoding.PQRegistrationsDiff{Slot: currSlot, Payload: row})
+				successorSlot, expectedSlot = currSlot, previousSlot
+			} else {
+				sszEnc, err := base_encoding.DecompressPQRegistrationsRow(row)
+				if err != nil {
+					return fmt.Errorf("%w: full PQ registrations row at slot %d: %w", state_accessors.ErrHistoryRebuildRequired, currSlot, err)
+				}
+				slices.Reverse(diffs)
+				if err := base_encoding.ApplyPQRegistrationsRows(sszEnc, diffs, out); err != nil {
+					return fmt.Errorf("PQ registrations from the full row at slot %d: %w", currSlot, err)
+				}
+				return checkNextPQRegistrationsRowLink(kvGetter, slot, lastRowSlot)
+			}
+		}
+		if currSlot == dumpSlot {
+			break
+		}
+	}
+	return fmt.Errorf("%w: missing full row from table %s at slot %d", state_accessors.ErrHistoryRebuildRequired, kv.PQRegistrations, dumpSlot)
+}
+
+// checkNextPQRegistrationsRowLink finds the first row after the slot, up to the next dump slot. A row that names a
+// row at or before the slot other than lastRowSlot shows that the row at the slot, or after it, is lost.
+func checkNextPQRegistrationsRowLink(kvGetter state_accessors.GetValFn, slot, lastRowSlot uint64) error {
+	nextDumpSlot := slot - slot%clparams.SlotsPerDump + clparams.SlotsPerDump
+	for next := slot + 1; next <= nextDumpSlot; next++ {
+		row, err := kvGetter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(next))
+		if err != nil {
+			return err
+		}
+		if len(row) == 0 {
+			continue
+		}
+		_, previousSlot, _, err := base_encoding.ParsePQRegistrationsRow(row)
+		if err != nil {
+			return fmt.Errorf("%w: table %s slot %d: %w", state_accessors.ErrHistoryRebuildRequired, kv.PQRegistrations, next, err)
+		}
+		if previousSlot <= slot && previousSlot != lastRowSlot {
+			return fmt.Errorf("%w: PQ registrations row at slot %d names slot %d as its previous row, the last row at or before slot %d is at slot %d", state_accessors.ErrHistoryRebuildRequired, next, previousSlot, slot, lastRowSlot)
+		}
+		return nil
+	}
+	return nil
 }
 
 func (r *HistoricalStatesReader) readHistoryHashVector(tx kv.Tx, kvGetter state_accessors.GetValFn, genesisVector solid.HashVectorSSZ, slot, size uint64, table string, out solid.HashVectorSSZ) (err error) {
@@ -506,58 +606,14 @@ func (r *HistoricalStatesReader) highestSlotInSnapshotsAndDB(tx kv.Tx, tbl strin
 	return max(avaiableInDB, availableInSnapshots), nil
 }
 
-func (r *HistoricalStatesReader) readRandaoMixes(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64, out solid.HashVectorSSZ) error {
-	size := r.cfg.EpochsPerHistoricalVector
-	genesisVector := r.genesisState.RandaoMixes()
-	var needFromGenesis, inserted uint64
-	roundedSlot := r.cfg.RoundSlotToEpoch(slot)
-	epoch := slot / r.cfg.SlotsPerEpoch
-	genesisEpoch := r.genesisState.Slot() / r.cfg.SlotsPerEpoch
-	if size > epoch || epoch-size <= genesisEpoch {
-		needFromGenesis = size - (epoch - genesisEpoch)
-	}
-
-	needFromDB := size - needFromGenesis
-
-	highestAvaiableSlot, err := r.highestSlotInSnapshotsAndDB(tx, kv.RandaoMixes)
-	if err != nil {
-		return err
-	}
-	var currKeyEpoch uint64
-
-	for i := roundedSlot - needFromDB*r.cfg.SlotsPerEpoch; i <= highestAvaiableSlot; i++ {
-		key := base_encoding.Encode64ToBytes4(i)
-		v, err := kvGetter(kv.RandaoMixes, key)
+func (r *HistoricalStatesReader) readRandaoMixes(kvGetter state_accessors.GetValFn, slot uint64, out solid.HashVectorSSZ) error {
+	for i := range r.cfg.EpochsPerHistoricalVector {
+		mix, err := r.ReadRandaoMixBySlotAndIndex(kvGetter, slot, i)
 		if err != nil {
 			return err
 		}
-		if len(v) == 0 {
-			continue
-		}
-		if len(v) != 32 {
-			return fmt.Errorf("invalid key %x", key)
-		}
-		currKeyEpoch = i / r.cfg.SlotsPerEpoch
-		out.Set(int(currKeyEpoch%size), common.BytesToHash(v))
-		inserted++
-		if inserted == needFromDB {
-			break
-		}
+		out.Set(int(i), mix)
 	}
-	for i := 0; i < int(needFromGenesis); i++ {
-		currKeyEpoch++
-		out.Set(int(currKeyEpoch%size), genesisVector.Get(int(currKeyEpoch%size)))
-	}
-
-	// Now we need to read the intra epoch randao mix.
-	intraRandaoMix, err := kvGetter(kv.IntraRandaoMixes, base_encoding.Encode64ToBytes4(slot))
-	if err != nil {
-		return err
-	}
-	if len(intraRandaoMix) != 32 {
-		return fmt.Errorf("invalid intra randao mix length %d", len(intraRandaoMix))
-	}
-	out.Set(int(epoch%r.cfg.EpochsPerHistoricalVector), common.BytesToHash(intraRandaoMix))
 	return nil
 }
 
@@ -616,22 +672,32 @@ func (r *HistoricalStatesReader) readUint64ListDump(tx kv.Tx, kvGetter state_acc
 
 func (r *HistoricalStatesReader) validatorLengthAtDump(tx kv.Tx, kvGetter state_accessors.GetValFn, dumpSlot uint64) (uint64, error) {
 	for slot := dumpSlot + 1; slot > r.genesisState.Slot(); slot-- {
-		sd, err := state_accessors.ReadSlotData(kvGetter, slot-1)
+		sd, err := blockSlotData(tx, kvGetter, slot-1)
 		if err != nil {
 			return 0, err
 		}
 		if sd != nil {
 			return sd.ValidatorLength, nil
 		}
-		root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot-1)
-		if err != nil {
-			return 0, err
-		}
-		if root != (common.Hash{}) {
-			return 0, fmt.Errorf("%w: slot %d has a block and no slot data", state_accessors.ErrHistoryRebuildRequired, slot-1)
-		}
 	}
 	return uint64(r.genesisState.ValidatorLength()), nil
+}
+
+// blockSlotData returns nil for a slot without a block and an error wrapping
+// ErrHistoryRebuildRequired for a block slot whose slot data is lost.
+func blockSlotData(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*state_accessors.SlotData, error) {
+	sd, err := state_accessors.ReadSlotData(kvGetter, slot)
+	if err != nil || sd != nil {
+		return sd, err
+	}
+	root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+	if err != nil {
+		return nil, err
+	}
+	if root != (common.Hash{}) {
+		return nil, fmt.Errorf("%w: slot %d has a block and no slot data", state_accessors.ErrHistoryRebuildRequired, slot)
+	}
+	return nil, nil
 }
 
 func replayedList(list []byte, exact bool, validatorSetLength, slot uint64) ([]byte, error) {
@@ -642,8 +708,47 @@ func replayedList(list []byte, exact bool, validatorSetLength, slot uint64) ([]b
 	return list[:want], nil
 }
 
-func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64, diffBucket string, dumpBucket string) ([]byte, error) {
-	currentList, forward, freshDumpSlot, err := r.readUint64ListDump(tx, kvGetter, validatorSetLength, slot, dumpBucket)
+// requiredEffectiveBalanceDiffs returns the slots in (from, to] where snapshotsync.EffectiveBalanceDiffRequired
+// holds, using the genesis state for the first block.
+func (r *HistoricalStatesReader) requiredEffectiveBalanceDiffs(tx kv.Tx, kvGetter state_accessors.GetValFn, from, to uint64) (map[uint64]bool, error) {
+	prevSlot, prevLength := r.genesisState.Slot(), uint64(r.genesisState.ValidatorLength())
+	for s := from; s > r.genesisState.Slot(); s-- {
+		sd, err := blockSlotData(tx, kvGetter, s)
+		if err != nil {
+			return nil, err
+		}
+		if sd != nil {
+			prevSlot, prevLength = s, sd.ValidatorLength
+			break
+		}
+	}
+	required := map[uint64]bool{}
+	for s := max(from, r.genesisState.Slot()) + 1; s <= to; s++ {
+		sd, err := blockSlotData(tx, kvGetter, s)
+		if err != nil {
+			return nil, err
+		}
+		if sd == nil {
+			continue
+		}
+		if prevSlot/r.cfg.SlotsPerEpoch != s/r.cfg.SlotsPerEpoch || prevLength != sd.ValidatorLength {
+			required[s] = true
+		}
+		prevSlot, prevLength = s, sd.ValidatorLength
+	}
+	return required, nil
+}
+
+func (r *HistoricalStatesReader) reconstructEffectiveBalances(tx kv.Tx, kvGetter state_accessors.GetValFn, validatorSetLength, slot uint64) ([]byte, error) {
+	currentList, forward, freshDumpSlot, err := r.readUint64ListDump(tx, kvGetter, validatorSetLength, slot, kv.EffectiveBalancesDump)
+	if err != nil {
+		return nil, err
+	}
+	from, to := freshDumpSlot, slot
+	if !forward {
+		from, to = slot, freshDumpSlot+clparams.SlotsPerDump
+	}
+	required, err := r.requiredEffectiveBalanceDiffs(tx, kvGetter, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -651,11 +756,14 @@ func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter 
 	if forward {
 		for currSlot := freshDumpSlot + 1; currSlot <= slot; currSlot++ {
 			key := base_encoding.Encode64ToBytes4(currSlot)
-			v, err := kvGetter(diffBucket, key)
+			v, err := kvGetter(kv.ValidatorEffectiveBalance, key)
 			if err != nil {
 				return nil, err
 			}
 			if len(v) == 0 {
+				if required[currSlot] {
+					return nil, fmt.Errorf("%w: %s row missing at slot %d", state_accessors.ErrHistoryRebuildRequired, kv.ValidatorEffectiveBalance, currSlot)
+				}
 				continue
 			}
 			currentList, err = base_encoding.ApplyCompressedSerializedUint64ListDiff(currentList, currentList, v, false)
@@ -666,11 +774,14 @@ func (r *HistoricalStatesReader) reconstructDiffedUint64List(tx kv.Tx, kvGetter 
 	} else {
 		for currSlot := freshDumpSlot + clparams.SlotsPerDump; currSlot > slot && currSlot > r.genesisState.Slot(); currSlot-- {
 			key := base_encoding.Encode64ToBytes4(currSlot)
-			v, err := kvGetter(diffBucket, key)
+			v, err := kvGetter(kv.ValidatorEffectiveBalance, key)
 			if err != nil {
 				return nil, err
 			}
 			if len(v) == 0 {
+				if required[currSlot] {
+					return nil, fmt.Errorf("%w: %s row missing at slot %d", state_accessors.ErrHistoryRebuildRequired, kv.ValidatorEffectiveBalance, currSlot)
+				}
 				continue
 			}
 			currentList, err = base_encoding.ApplyCompressedSerializedUint64ListDiff(currentList, currentList, v, true)
@@ -750,17 +861,31 @@ func (r *HistoricalStatesReader) ReconstructUint64ListDump(kvGetter state_access
 		v   []byte
 		err error
 	)
-	// Try seeking <= to slot
-	for i := slot; i >= r.genesisState.Slot(); i-- {
-		key := base_encoding.Encode64ToBytes4(i)
-		v, err = kvGetter(bkt, key)
+	// The antiquary writes the genesis row first, so no row exists below it. The slashings row is
+	// always written; the inactivity row only when the genesis state is Altair or later.
+	lowestSlot := r.genesisState.Slot()
+	genesisRowWritten := bkt == kv.InactivityScores && r.genesisState.Version() >= clparams.AltairVersion
+	if bkt == kv.ValidatorSlashings {
+		lowestSlot -= lowestSlot % clparams.SlotsPerDump
+		genesisRowWritten = true
+	}
+	if genesisRowWritten {
+		genesisRow, err := kvGetter(bkt, base_encoding.Encode64ToBytes4(lowestSlot))
 		if err != nil {
 			return err
 		}
-		if len(v) == 0 {
-			continue
+		if len(genesisRow) == 0 {
+			return fmt.Errorf("%w: no %s row at slot %d", state_accessors.ErrHistoryRebuildRequired, bkt, lowestSlot)
 		}
-		break
+	}
+	// Try seeking <= to slot
+	for i := slot + 1; len(v) == 0 && i > lowestSlot; i-- {
+		if v, err = kvGetter(bkt, base_encoding.Encode64ToBytes4(i-1)); err != nil {
+			return err
+		}
+	}
+	if len(v) == 0 {
+		return fmt.Errorf("%w: no %s row at or below slot %d", state_accessors.ErrHistoryRebuildRequired, bkt, slot)
 	}
 
 	var b bytes.Buffer
@@ -805,7 +930,7 @@ func (r *HistoricalStatesReader) ReadValidatorsForHistoricalState(tx kv.Tx, kvGe
 	}
 	// Read the balances
 
-	bytesEffectiveBalances, err := r.reconstructDiffedUint64List(tx, kvGetter, validatorSetLength, slot, kv.ValidatorEffectiveBalance, kv.EffectiveBalancesDump)
+	bytesEffectiveBalances, err := r.reconstructEffectiveBalances(tx, kvGetter, validatorSetLength, slot)
 	if err != nil {
 		return nil, err
 	}
@@ -1028,7 +1153,7 @@ func (r *HistoricalStatesReader) ReadRandaoMixBySlotAndIndex(kvGetter state_acce
 			return common.Hash{}, fmt.Errorf("%w at slot %d", ErrRandaoMixUnavailable, slot)
 		}
 		if len(intraRandaoMix) != 32 {
-			return common.Hash{}, fmt.Errorf("invalid intra randao mix length %d", len(intraRandaoMix))
+			return common.Hash{}, fmt.Errorf("invalid intra randao mix length %d at slot %d", len(intraRandaoMix), slot)
 		}
 		return common.BytesToHash(intraRandaoMix), nil
 	}
@@ -1045,7 +1170,7 @@ func (r *HistoricalStatesReader) ReadRandaoMixBySlotAndIndex(kvGetter state_acce
 		return common.Hash{}, fmt.Errorf("%w at epoch %d", ErrRandaoMixUnavailable, epochLookup)
 	}
 	if len(mixBytes) != 32 {
-		return common.Hash{}, fmt.Errorf("invalid mix length %d", len(mixBytes))
+		return common.Hash{}, fmt.Errorf("invalid mix length %d at epoch %d", len(mixBytes), epochLookup)
 	}
 	return common.BytesToHash(mixBytes), nil
 }

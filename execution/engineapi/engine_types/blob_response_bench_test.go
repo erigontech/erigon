@@ -29,7 +29,8 @@ import (
 // BenchmarkBlobsBundleV2Marshal compares the worst-case getBlobsV3 response (128 blobs, each with
 // its full set of cell proofs) encoded by stdlib reflection vs MarshalFastJSONTo streamed to a writer, as a served response is.
 func BenchmarkBlobsBundleV2Marshal(b *testing.B) {
-	bundle := worstCaseBundleV2()
+	// getBlobs rejects more than 128 hashes per call (-38004), so 128 is the largest payload it serialises.
+	bundle := blobsBundleV2(128)
 	enc, _ := jsonstream.Marshal(bundle)
 	size := int64(len(enc))
 

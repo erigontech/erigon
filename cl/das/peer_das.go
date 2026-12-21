@@ -351,12 +351,16 @@ func (d *peerdas) getSignedBlockHeaderForGloas(ctx context.Context, blockRoot co
 }
 
 func (d *peerdas) IsBlobAlreadyRecovered(blockRoot common.Hash) bool {
-	count, err := d.blobStorage.KzgCommitmentsCount(context.Background(), blockRoot)
+	recovered, err := d.hasRecoveredBlobs(blockRoot)
 	if err != nil {
 		log.Warn("failed to get kzg commitments count", "err", err, "blockRoot", blockRoot)
-		return false
 	}
-	return count > 0
+	return recovered
+}
+
+func (d *peerdas) hasRecoveredBlobs(blockRoot common.Hash) (bool, error) {
+	count, err := d.blobStorage.KzgCommitmentsCount(context.Background(), blockRoot)
+	return err == nil && count > 0, err
 }
 
 // lazyBlobSidecars reports whether the blobs of the slot are built from the stored columns on request instead of being
@@ -473,12 +477,20 @@ func (d *peerdas) storedBlobRecoveryValidation(ctx context.Context, metadata *bl
 }
 
 func (d *peerdas) IsColumnOverHalf(slot uint64, blockRoot common.Hash) bool {
-	existingColumns, err := d.columnStorage.GetSavedColumnIndex(context.Background(), slot, blockRoot)
+	available, err := d.hasEnoughColumns(slot, blockRoot)
 	if err != nil {
 		log.Warn("failed to get saved column index", "err", err, "blockRoot", blockRoot)
 		return false
 	}
-	return len(existingColumns) >= int(d.beaconConfig.NumberOfColumns+1)/2
+	return available
+}
+
+func (d *peerdas) hasEnoughColumns(slot uint64, blockRoot common.Hash) (bool, error) {
+	columns, err := d.columnStorage.GetSavedColumnIndex(context.Background(), slot, blockRoot)
+	if err != nil {
+		return false, err
+	}
+	return len(columns) >= int(d.beaconConfig.NumberOfColumns+1)/2, nil
 }
 
 func (d *peerdas) IsArchivedMode() bool {
@@ -492,7 +504,16 @@ func (d *peerdas) blobRecoveryEnabled() bool {
 
 func (d *peerdas) IsDataAvailable(slot uint64, blockRoot common.Hash) (bool, error) {
 	if d.IsArchivedMode() {
-		return d.IsColumnOverHalf(slot, blockRoot) || d.IsBlobAlreadyRecovered(blockRoot), nil
+		available, columnErr := d.hasEnoughColumns(slot, blockRoot)
+		if available {
+			return true, nil
+		}
+		// Recovered blobs prove availability even if the column index is unreadable.
+		recovered, blobErr := d.hasRecoveredBlobs(blockRoot)
+		if recovered {
+			return true, nil
+		}
+		return false, errors.Join(columnErr, blobErr)
 	}
 	return d.isMyColumnDataAvailable(slot, blockRoot)
 }
@@ -617,8 +638,8 @@ func (d *peerdas) PruneBelow(slot uint64) error {
 	d.pruneBlobRecoveriesBelow(slot)
 	// A partial failure still advances the floor: pruneBelow attempts every bucket, so it
 	// leaves stragglers rather than an untouched store, and the floor only understates them.
-	// The prune floor does not mean the columns above it are stored, so advertise the lowest
-	// stored bucket when it is higher. It drops when a backfill fills lower buckets.
+	// The prune floor does not mean the columns above it are stored, so advertise the earliest
+	// stored column slot when it is higher. It drops when a backfill stores earlier columns.
 	stored, found, storedErr := d.columnStorage.EarliestStoredSlot()
 	if storedErr == nil {
 		d.state.SetLocalReadFloor(max(slot, stored))
