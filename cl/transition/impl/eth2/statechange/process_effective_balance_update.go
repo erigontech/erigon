@@ -17,6 +17,10 @@
 package statechange
 
 import (
+	"math/bits"
+	"runtime"
+	"sync"
+
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/monitor"
@@ -32,30 +36,58 @@ func ProcessEffectiveBalanceUpdates(s abstract.BeaconState) error {
 	downwardThreshold := histeresisIncrement * beaconConfig.HysteresisDownwardMultiplier
 	upwardThreshold := histeresisIncrement * beaconConfig.HysteresisUpwardMultiplier
 
-	// Iterate over validator set and compute the diff of each validator.
-	var err error
-	var balance uint64
-	s.ForEachValidator(func(validator solid.ValidatorView, index, total int) bool {
-		balance, err = s.ValidatorBalance(index)
-		if err != nil {
-			return false
-		}
+	updatedBalance := func(validator solid.ValidatorView, balance uint64) (uint64, bool) {
 		eb := validator.EffectiveBalance()
 		if balance+downwardThreshold < eb || eb+upwardThreshold < balance {
 			// Set new effective balance
 			maxEffectiveBalance := state.GetMaxEffectiveBalanceByVersion(validator, s.BeaconConfig(), s.Version())
-			effectiveBalance := min(balance-(balance%beaconConfig.EffectiveBalanceIncrement), maxEffectiveBalance)
-			if effectiveBalance == eb {
-				return true
-			}
-			if err = s.SetEffectiveBalanceForValidatorAtIndex(index, effectiveBalance); err != nil {
+			effectiveBalance := min(balance-balance%beaconConfig.EffectiveBalanceIncrement, maxEffectiveBalance)
+			return effectiveBalance, effectiveBalance != eb
+		}
+		return eb, false
+	}
+	current, ok := s.(*state.CachingBeaconState)
+	if !ok || current.HasEffectiveBalanceHook() || current.Balances().Length() != current.ValidatorLength() || runtime.GOMAXPROCS(0) == 1 {
+		// Iterate over validator set and compute the diff of each validator.
+		var err error
+		s.ForEachValidator(func(validator solid.ValidatorView, index, total int) bool {
+			var balance uint64
+			balance, err = s.ValidatorBalance(index)
+			if err != nil {
 				return false
 			}
-		}
-		return true
-	})
-	if err != nil {
+			if next, changed := updatedBalance(validator, balance); changed {
+				err = s.SetEffectiveBalanceForValidatorAtIndex(index, next)
+			}
+			return err == nil
+		})
 		return err
+	}
+	validators, balances := current.ValidatorSet(), current.Balances()
+	n := validators.Length()
+	words := make([]uint64, (n+63)/64)
+	workers := min(runtime.GOMAXPROCS(0), len(words))
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			from := w * len(words) / workers * 64
+			to := min((w+1)*len(words)/workers*64, n)
+			for i, v := range validators.All(from, to) {
+				if _, changed := updatedBalance(v, balances.Get(i)); changed {
+					words[i/64] |= 1 << uint(i%64)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for k, word := range words {
+		for ; word != 0; word &= word - 1 {
+			i := 64*k + bits.TrailingZeros64(word)
+			next, _ := updatedBalance(validators.Get(i), balances.Get(i))
+			if err := s.SetEffectiveBalanceForValidatorAtIndex(i, next); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
