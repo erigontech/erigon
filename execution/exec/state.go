@@ -300,7 +300,7 @@ func (rw *WorkerContext) flushCollector() {
 }
 
 func (rw *WorkerContext) getter(tx kv.TemporalTx) execctxapi.StateGetter {
-	return rw.rs.Domains().AsStateGetter(tx, execctxapi.StateGetterOptions{}.WithMetrics(rw.readMetrics).WithCodeBuf(&rw.codeBuf))
+	return rw.rs.Domains().AsStateGetter(tx, execctxapi.StateGetterOptions{}.ForExec().WithMetrics(rw.readMetrics).WithCodeBuf(&rw.codeBuf))
 }
 
 func (rw *WorkerContext) ResetTx(chainTx kv.TemporalTx) error {

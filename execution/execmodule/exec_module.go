@@ -308,6 +308,9 @@ func NewExecModule(
 	opts ...ExecModuleOption,
 ) *ExecModule {
 	domainCache := newDomainStateCache(stateCacheBudget)
+	if domainCache != nil {
+		domainCache.SkipExecFills()
+	}
 	execctx.GuardAggregatorForCache(db, domainCache)
 	forkValidator := newForkValidator(ctx, currentBlockNumber, pipelineExecutor, blockReader, syncCfg.MaxReorgDepth, syncCfg.SlowBlockThreshold)
 

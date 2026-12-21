@@ -603,6 +603,9 @@ func (sd *SharedDomains) AsStateGetter(tx kv.TemporalTx, opts execctxapi.StateGe
 		metrics = nil
 	}
 	g := &stateGetter{sd: sd, tx: tx, m: metrics, view: sd.cacheViewFor(tx), codeBuf: opts.CodeBuf()}
+	if opts.Exec() && sd.stateCache != nil && !sd.stateCache.ExecFills() {
+		g.view = g.view.WithoutFills()
+	}
 	if g.codeBuf == nil {
 		g.codeBuf = &g.ownCodeBuf
 	}
@@ -1528,7 +1531,7 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	if useBranchCache && !sd.hasLocalCacheUnwind() {
 		getOpts = getOpts.WithBranchCache()
 	}
-	willFill := !opts.noFill && !sd.hasLocalCacheUnwind() && maxStep == kv.NoStepBound && sd.stateCache != nil && sd.stateCache.Caches(domain)
+	willFill := !opts.noFill && view.Fills() && !sd.hasLocalCacheUnwind() && maxStep == kv.NoStepBound && sd.stateCache.Caches(domain)
 	fillsCode := willFill && len(opts.codeHash) == len(common.Hash{})
 	if fillsCode || opts.noFill {
 		getOpts = getOpts.WithBuf(opts.buf)
@@ -2224,6 +2227,7 @@ func (sd *SharedDomains) touchChangedKeys(tx kv.TemporalTx, d kv.Domain, fromTxN
 type DomainReader interface {
 	membatchwithdb.DomainReader
 	AsGetter(tx kv.TemporalTx) execctxapi.StateGetter
+	AsExecGetter(tx kv.TemporalTx) execctxapi.StateGetter
 	AsOfGetter(tx kv.TemporalTx) *AsOfGetter
 	IteratePrefix(domain kv.Domain, prefix []byte, roTx kv.Tx, it func(k []byte, v []byte) (cont bool, err error)) error
 }
@@ -2231,6 +2235,11 @@ type DomainReader interface {
 // AsGetter returns a metrics-free execution getter.
 func (sd *SharedDomains) AsGetter(tx kv.TemporalTx) execctxapi.StateGetter {
 	return sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})
+}
+
+// AsExecGetter returns a metrics-free getter for block execution reads.
+func (sd *SharedDomains) AsExecGetter(tx kv.TemporalTx) execctxapi.StateGetter {
+	return sd.AsStateGetter(tx, execctxapi.StateGetterOptions{}.ForExec())
 }
 
 // AsGetterMetered returns a getter that records reads into the caller's single-owner metrics instance m.

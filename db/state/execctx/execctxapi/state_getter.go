@@ -21,7 +21,16 @@ import "github.com/erigontech/erigon/db/kv"
 type StateGetterOptions struct {
 	metrics kv.GetLatestMetrics
 	codeBuf *[]byte
+	exec    bool
 }
+
+// ForExec marks the getter as a block execution reader, see cache.StateCache.SkipExecFills.
+func (opts StateGetterOptions) ForExec() StateGetterOptions {
+	opts.exec = true
+	return opts
+}
+
+func (opts StateGetterOptions) Exec() bool { return opts.exec }
 
 func (opts StateGetterOptions) WithMetrics(metrics kv.GetLatestMetrics) StateGetterOptions {
 	opts.metrics = metrics

@@ -1318,7 +1318,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 				_, recipientTouched := prevAccountTx[to]
 				checkCredit := chargedAtValidation && recipientTouched
 				if checkCredit && blockStart == nil {
-					blockStart = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsGetter(applyTx)), execRequest.blockNum)
+					blockStart = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsExecGetter(applyTx)), execRequest.blockNum)
 				}
 				switch {
 				case checkCredit && protocol.RecipientCreditedAtValidation(sender, accounts.InternAddress(to),
@@ -1374,7 +1374,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 
 func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 	if be.execStarted.IsZero() && be.blockState.HasBAL {
-		var reader state.StateReader = state.NewReaderV3(pe.domainsRead().AsGetter(pe.applyTx))
+		var reader state.StateReader = state.NewReaderV3(pe.domainsRead().AsExecGetter(pe.applyTx))
 		first := be.tasks[0]
 		v := first.Version()
 		blockStartTxNum := v.BlockStartTxNum()
@@ -2720,7 +2720,7 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 		} else {
 			// finalize reads sd.mem for the committed base; the IBS's versionMap
 			// composes the intra-block view.
-			*stateReader = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsGetter(applyTx)), be.blockNum)
+			*stateReader = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsExecGetter(applyTx)), be.blockNum)
 		}
 	}
 
@@ -2805,7 +2805,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				if txTask.IsHistoric() {
 					*stateReader = pe.prevBlockBase(state.NewHistoryReaderV3WithSharedDomains(applyTx, pe.domainsRead(), txTask.Version().TxNum), be.blockNum)
 				} else {
-					*stateReader = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsGetter(applyTx)), be.blockNum)
+					*stateReader = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsExecGetter(applyTx)), be.blockNum)
 				}
 			}
 			var ownedWrites *state.WriteSet // a copy this loop made, so it can be extended in place, unlike the worker's TxOut
@@ -3412,7 +3412,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 				// Historic finalize chains sd.mem → applyTx so withdrawals see prior-tx in-block writes.
 				reader = pe.prevBlockBase(state.NewHistoryReaderV3WithSharedDomains(applyTx, pe.domainsRead(), finalVersion.TxNum), be.blockNum)
 			} else {
-				reader = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsGetter(applyTx)), be.blockNum)
+				reader = pe.prevBlockBase(state.NewReaderV3(pe.domainsRead().AsExecGetter(applyTx)), be.blockNum)
 			}
 			pe.RUnlock()
 

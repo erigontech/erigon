@@ -1210,3 +1210,29 @@ func TestValidationCommitAppliesDeferredBranchUnwind(t *testing.T) {
 	_, _, ok = branches.Get(key)
 	require.False(t, ok, "commit must apply the deferred unwind to the shared branch cache")
 }
+
+func TestReadFill_ExecGetterSkipsFillWhenCacheSkipsExecFills(t *testing.T) {
+	t.Parallel()
+	db := newTestDb(t, 16)
+	sc := newSmallStateCache()
+	t.Cleanup(sc.Close)
+	sc.SkipExecFills()
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	sd.BindStateCache(sc)
+
+	byExec, byOther := make([]byte, 52), make([]byte, 52)
+	byExec[0], byOther[0] = 1, 2
+	_, _, err = sd.AsExecGetter(tx).GetLatest(kv.StorageDomain, byExec, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	_, _, err = sd.AsGetter(tx).GetLatest(kv.StorageDomain, byOther, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	_, ok := sc.View(nil).Get(kv.StorageDomain, byExec)
+	require.False(t, ok, "an execution read must not fill a cache that skips execution fills")
+	_, ok = sc.View(nil).Get(kv.StorageDomain, byOther)
+	require.True(t, ok, "other readers still fill the cache")
+}
