@@ -19,6 +19,7 @@ package shuffling_test
 import (
 	"crypto/sha256"
 	_ "embed"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -73,6 +74,10 @@ func TestShuffledIndicesMatchReference(t *testing.T) {
 		checkShuffledIndices[uint32](t, n)
 		checkShuffledIndices[uint64](t, n)
 	}
+	previous := runtime.GOMAXPROCS(8)
+	defer runtime.GOMAXPROCS(previous)
+	checkShuffledIndices[uint32](t, 262_147)
+	checkShuffledIndices[uint64](t, 262_147)
 }
 
 func checkShuffledIndices[T uint32 | uint64](t *testing.T, n int) {

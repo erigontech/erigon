@@ -636,7 +636,7 @@ func (b *CachingBeaconState) GetPTCFromWindow(slot uint64) ([]uint64, error) {
 }
 
 // ComputePTC computes the Payload Timeliness Committee for a given slot from scratch.
-// This is used internally by ProcessPtcWindow and InitializePtcWindow to populate the window.
+// InitializePtcWindow and the single-slot fallbacks use it.
 func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 	epoch := GetEpochAtSlot(b.BeaconConfig(), slot)
 

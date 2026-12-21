@@ -295,3 +295,13 @@ func TestProcessPtcWindowWrappedSlot(t *testing.T) {
 	require.NoError(t, s.SetSlot(math.MaxUint64-(cfg.MinSeedLookahead+1)*cfg.SlotsPerEpoch+1))
 	require.EqualError(t, statechange.ProcessPtcWindow(s), fmt.Sprintf("ComputePTC: %s at epoch 0", state.ErrNoActiveValidators))
 }
+
+func TestProcessPtcWindowEmptySlot(t *testing.T) {
+	useFreshValidatorCaches(t)
+	s := ptcWindowTestState(t, int(clparams.MainnetBeaconConfig.SlotsPerEpoch)-1)
+	before := s.GetPtcWindow()
+	_, err := s.ComputePTC(nextPtcEpochFirstSlot(s))
+	require.ErrorContains(t, err, "indices must not be empty")
+	require.EqualError(t, statechange.ProcessPtcWindow(s), err.Error())
+	require.Same(t, before, s.GetPtcWindow())
+}
