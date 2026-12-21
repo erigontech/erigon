@@ -640,6 +640,20 @@ func recoverForkParentEnvelope(ctx context.Context, cfg *Cfg, fork *cltypes.Sign
 	return nil
 }
 
+// A pending envelope can also be waiting for a local engine verdict.
+// Only confirmed missing columns justify the longer wait for this peer.
+func forkParentColumnsMissing(cfg *Cfg, root common.Hash) bool {
+	parent, ok := cfg.forkChoice.GetBlock(root)
+	if !ok || cfg.peerDas == nil {
+		return false
+	}
+	if commitments := parent.GetBlobKzgCommitments(); commitments == nil || commitments.Len() == 0 {
+		return false
+	}
+	available, err := cfg.peerDas.IsDataAvailable(parent.Block.Slot, root)
+	return err == nil && !available
+}
+
 var errForkParentEnvelopePending = errors.New("fork parent envelope pending")
 
 // Give the column worker time to respond without spending a whole gap part waiting.

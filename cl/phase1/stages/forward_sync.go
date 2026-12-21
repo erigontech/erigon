@@ -238,7 +238,7 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) bool {
 			gap.pendingParts++
 			if gap.pendingParts >= chainTipGapPendingParts {
 				logger.Info("[Caplin] Forward sync: fork parent envelope still pending", "orphanSlot", gap.slot)
-				endChainTipGap(cfg, true)
+				endChainTipGap(cfg, forkParentColumnsMissing(cfg, gap.fork.Block.ParentRoot))
 			}
 		case errors.Is(err, errUnexpectedProposerSignature):
 			logger.Info("[Caplin] Forward sync: the fork block of a chain-tip gap has an invalid proposer signature", "orphanSlot", gap.slot)

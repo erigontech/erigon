@@ -360,18 +360,59 @@ func TestChainTipGapEndsWithoutPeerBackoffWhenEngineDoesNotAnswer(t *testing.T) 
 	require.Equal(t, 1, f.sentinel.calls)
 }
 
+func (f *envelopeGateFixture) mockParentColumns(t *testing.T, available *bool) {
+	t.Helper()
+	das := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+	das.EXPECT().IsDataAvailable(f.parent.Block.Slot, f.parentRoot).DoAndReturn(func(uint64, common.Hash) (bool, error) { return *available, nil }).AnyTimes()
+	das.EXPECT().BackfillCustodyColumns(f.parent.Block.Slot, f.parent.Block.Slot).AnyTimes()
+	das.EXPECT().SyncColumnDataLater(f.parent).Return(nil).MinTimes(1)
+	f.cfg.peerDas = das
+	f.cfg.forkChoice.InitPeerDas(das)
+}
+
+func TestChainTipGapQueuedParentWithoutEngineVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		blob bool
+	}{{"no blobs", false}, {"columns arrive after first part", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newEnvelopeGateFixtureWithBlob(t, true, tc.blob)
+				f.sign(t, f.full)
+				gap := f.openGap(f.full)
+				engine := f.cfg.executionClient.(*testExecutionEngine)
+				engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, context.DeadlineExceeded)
+				available := false
+				f.mockParentColumns(t, &available)
+
+				for i := range chainTipGapPendingParts {
+					require.Same(t, gap, f.cfg.chainTipGap)
+					require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
+					if i == 0 && tc.blob {
+						require.Zero(t, engine.newPayloadCalls)
+						available = true
+					}
+				}
+
+				require.Positive(t, engine.newPayloadCalls)
+				require.Equal(t, 1, f.sentinel.calls)
+				require.True(t, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.parentRoot))
+				require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+				require.Nil(t, f.cfg.chainTipGap)
+				require.Equal(t, f.full.Block.Slot+f.cfg.beaconCfg.SlotsPerEpoch, f.cfg.chainTipGapRetrySlot)
+				require.NotContains(t, f.cfg.chainTipGapPeerRetrySlot, ancestorPeer)
+			})
+		})
+	}
+}
+
 // Another path can store the envelope during the last wait of a part, after the last retry.
 func TestChainTipGapPartSeesAnEnvelopeStoredDuringItsLastWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newEnvelopeGateFixtureWithBlob(t, true, true)
 		f.sign(t, f.full)
 		gap := f.openGap(f.full)
-		das := das_mock_services.NewMockPeerDas(gomock.NewController(t))
-		das.EXPECT().IsDataAvailable(f.parent.Block.Slot, f.parentRoot).Return(false, nil).AnyTimes()
-		das.EXPECT().BackfillCustodyColumns(f.parent.Block.Slot, f.parent.Block.Slot).AnyTimes()
-		das.EXPECT().SyncColumnDataLater(f.parent).Return(nil).AnyTimes()
-		f.cfg.peerDas = das
-		f.cfg.forkChoice.InitPeerDas(das)
+		f.mockParentColumns(t, new(bool))
 		for range chainTipGapPendingParts - 1 {
 			require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
 		}
@@ -405,13 +446,8 @@ func TestChainTipGapWaitsForForkParentColumns(t *testing.T) {
 				f.sign(t, f.full)
 				gap := f.openGap(f.full)
 				available := false
-				das := das_mock_services.NewMockPeerDas(gomock.NewController(t))
-				das.EXPECT().IsDataAvailable(f.parent.Block.Slot, f.parentRoot).DoAndReturn(func(uint64, common.Hash) (bool, error) { return available, nil }).AnyTimes()
-				das.EXPECT().BackfillCustodyColumns(f.parent.Block.Slot, f.parent.Block.Slot).AnyTimes()
-				das.EXPECT().SyncColumnDataLater(f.parent).Return(nil).MinTimes(1)
-				f.cfg.peerDas = das
-				f.cfg.forkChoice.InitPeerDas(das)
-				for range 2 {
+				f.mockParentColumns(t, &available)
+				for range chainTipGapPendingParts - 1 {
 					start := time.Now()
 					require.False(t, chainTipGapPart(t.Context(), log.Root(), f.cfg))
 					require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
