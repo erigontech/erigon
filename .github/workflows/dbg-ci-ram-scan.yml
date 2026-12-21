@@ -1,0 +1,93 @@
+name: dbg CI RAM scan
+on:
+  push:
+    branches: [alex/pq_test_ram_310_dbg]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  job:
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, fix]
+        commitment_mode: [parallel, v3]
+        rep: [1, 2]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Use the base fixtures
+        if: matrix.side == 'base'
+        run: |
+          sed -i 's/^\tconst n = 4096$/\tconst n = 1_000_000/' cl/persistence/base_encoding/pq_registrations_diff_test.go
+          sed -i 's/^\t\t\tcase op < 9 \&\& len(models) < 8:$/\t\t\tcase op < 9:/' cl/phase1/core/state/pq_registration_test.go
+          git diff --stat
+      - uses: ./.github/actions/setup-erigon
+        with:
+          cleanup-space: true
+          build-cache-extra-key: consensus-commitment-${{ matrix.commitment_mode }}
+          ramdisk: true
+          cache-namespace: test-all-erigon-race
+      - name: Cache ssz_specs tarball
+        uses: actions/cache@v6
+        with:
+          path: test-fixtures-cache/ssz_specs.tar.gz
+          key: test-fixtures-ssz-${{ runner.os }}-${{ hashFiles('test-fixtures.json') }}
+          restore-keys: |
+            test-fixtures-ssz-${{ runner.os }}-
+      - name: Consensus group with RSS probe
+        env:
+          SKIP_FLAKY_TESTS: 'true'
+          CGO_CFLAGS: -D__BLST_PORTABLE__
+          ERIGON_COMMITMENT_V3: ${{ matrix.commitment_mode == 'v3' && 'true' || 'false' }}
+          RSS_LOG: ${{ runner.temp }}/rss.log
+        run: |
+          (peak=0; while :; do u=$(free -m | awk '/^Mem:/{print $3}'); [ "$u" -gt "$peak" ] && peak=$u && echo "$peak" > "$RUNNER_TEMP/jobpeak"; sleep 2; done) &
+          start=$(date +%s)
+          make test-group TEST_GROUP=consensus GO_FLAGS="-race -timeout=60m -exec $GITHUB_WORKSPACE/.github/workflows/scripts/rss-exec.py" || echo "TESTS FAILED"
+          echo "JOBPEAK $(cat "$RUNNER_TEMP/jobpeak") MiB used, $(( $(date +%s) - start )) s"
+          grep -E '^PKG .* cl/(persistence/base_encoding|phase1/core/state)$' "$RSS_LOG"
+          grep -E '^TEST .* (TestPQRegistrationsDiffSwapAndPopIsOneEntry|TestRemoveValidatorPQRegistrationMatchesSpecAcrossCopies)$' "$RSS_LOG"
+      - uses: ./.github/actions/cleanup-erigon
+        if: always()
+  pertest:
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, fix]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Use the base fixtures
+        if: matrix.side == 'base'
+        run: |
+          sed -i 's/^\tconst n = 4096$/\tconst n = 1_000_000/' cl/persistence/base_encoding/pq_registrations_diff_test.go
+          sed -i 's/^\t\t\tcase op < 9 \&\& len(models) < 8:$/\t\t\tcase op < 9:/' cl/phase1/core/state/pq_registration_test.go
+          git diff --stat
+      - uses: ./.github/actions/setup-erigon
+        with:
+          cleanup-space: true
+          ramdisk: true
+          cache-namespace: test-all-erigon-race
+      - name: Peak RSS and time per test and package
+        env:
+          CGO_CFLAGS: -D__BLST_PORTABLE__
+          GOEXPERIMENT: jsonv2
+          GODEBUG: cgocheck=0
+        run: |
+          for spec in "cl/persistence/base_encoding TestPQRegistrationsDiffSwapAndPopIsOneEntry" "cl/phase1/core/state TestRemoveValidatorPQRegistrationMatchesSpecAcrossCopies"; do
+            set -- $spec
+            go test -race -c -o "$RUNNER_TEMP/p.test" ./$1
+            (cd $1 && /usr/bin/time -f "TRSS %M KiB %e s $2" "$RUNNER_TEMP/p.test" -test.run "^$2\$" -test.v 2>&1 | grep -E 'TRSS|^--- |^(ok|FAIL|PASS)')
+            (cd $1 && /usr/bin/time -f "PRSS %M KiB %e s $1" "$RUNNER_TEMP/p.test" 2>&1 | grep -E 'PRSS|^(ok|FAIL|PASS)')
+          done
