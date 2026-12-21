@@ -184,11 +184,11 @@ func TestEcrecoverVouchedSignature(t *testing.T) {
 	}
 
 	value := new(uint256.Int).Lsh(uint256.NewInt(1), 255)
-	ts.SetTransientState(accounts.ZeroAddress, &slot, value)
+	ts.SetVouch(accounts.ZeroAddress, &slot, value)
 	check(input[:], nil)
 
 	snapshot := ts.PushSnapshot()
-	ts.SetTransientState(signer, &slot, value)
+	ts.SetVouch(signer, &slot, value)
 	check(input[:], expected[:])
 	check(input[:127], expected[:])
 	check(append(slices.Clone(input[:]), 0xff), expected[:])

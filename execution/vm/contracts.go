@@ -384,8 +384,9 @@ func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, input, output 
 var ecrecoverVouchPrefix = crypto.Keccak256Hash([]byte("EIP-8151 vouch"))
 
 func hasEcrecoverVouch(ts *state.TransactionState, signer accounts.Address, input []byte) bool {
+	// EIP-8565 moves the vouch to a dedicated store written only by the VOUCH opcode.
 	// Deriving the vouch key costs two Keccak permutations even on a recovery cache hit.
-	if !ts.HasTransientSlots(signer) {
+	if !ts.HasVouchSlots(signer) {
 		return false
 	}
 
@@ -395,7 +396,7 @@ func hasEcrecoverVouch(ts *state.TransactionState, signer accounts.Address, inpu
 	copy(preimage[:], ecrecoverVouchPrefix[:])
 	copy(preimage[len(ecrecoverVouchPrefix):], input)
 	key := state.TransientKey(crypto.Keccak256Hash(preimage[:]).U256())
-	vouch := ts.GetTransientState(signer, key)
+	vouch := ts.GetVouch(signer, key)
 	return !vouch.IsZero()
 }
 

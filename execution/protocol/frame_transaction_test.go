@@ -1272,7 +1272,7 @@ func TestFrameTransactionEcrecoverVouchLifetime(t *testing.T) {
 	recoverAndLog := program.New().Mstore(input, 0).
 		StaticCall(nil, 1, 0, len(input), 0, 32).AssertEq(1).
 		Op(vm.RETURNDATASIZE).Push0().Op(vm.LOG0)
-	vouchAndCall := program.New().Tstore(slot, 1).Call(nil, reader, 0, 0, 0, 0, 0).AssertEq(1)
+	vouchAndCall := program.New().Vouch(slot, 1).Call(nil, reader, 0, 0, 0, 0, 0).AssertEq(1)
 	approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
 	ts := evm.TransactionState()
 	require.NoError(t, ts.SetCode(accounts.InternAddress(reader), recoverAndLog.Bytes(), tracing.CodeChangeUnspecified))

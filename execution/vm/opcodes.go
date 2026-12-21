@@ -112,6 +112,8 @@ const (
 )
 
 const (
+	// VOUCH (EIP-8565) opcode number is provisional (PR-12965); 0xa6 is a free slot.
+	VOUCH           OpCode = 0xa6
 	SETSELFDELEGATE OpCode = 0xa7
 	APPROVE         OpCode = 0xaa
 	// EIP-8163 reserves EXTENSION; it has no operation and behaves as INVALID on L1.
@@ -427,6 +429,7 @@ var opCodeToString = [256]string{
 	INVALID:      "INVALID",
 	SELFDESTRUCT: "SELFDESTRUCT",
 
+	VOUCH:           "VOUCH",
 	SETSELFDELEGATE: "SETSELFDELEGATE",
 	EXTENSION:       "EXTENSION",
 }
@@ -602,6 +605,7 @@ var stringToOp = map[string]OpCode{
 	"INVALID":        INVALID,
 	"SELFDESTRUCT":   SELFDESTRUCT,
 
+	"VOUCH":           VOUCH,
 	"SETSELFDELEGATE": SETSELFDELEGATE,
 	"EXTENSION":       EXTENSION,
 }
