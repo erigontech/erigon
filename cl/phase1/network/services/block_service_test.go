@@ -2348,8 +2348,19 @@ func newGloasGossipValidationFixture(t *testing.T, childParentHash func(parentEx
 	return newGloasGossipValidationFixtureWithBlobs(t, childParentHash, 0)
 }
 
+func newGloasGossipValidationFixtureWithBody(t *testing.T, mutate func(*cltypes.SignedBeaconBlock)) (BlockService, *cltypes.SignedBeaconBlock, *mock_services.ForkChoiceStorageMock, common.Hash, common.Hash) {
+	t.Helper()
+	return newGloasGossipValidationFixtureWithBlobsAndBody(t, nil, 0, mutate)
+}
+
 // newGloasGossipValidationFixtureWithBlobs gives the child's bid that many blob commitments before the block is signed.
 func newGloasGossipValidationFixtureWithBlobs(t *testing.T, childParentHash func(parentExecutionHead, parentBlockHash common.Hash) common.Hash, blobs int) (BlockService, *cltypes.SignedBeaconBlock, *mock_services.ForkChoiceStorageMock, common.Hash, common.Hash) {
+	t.Helper()
+	return newGloasGossipValidationFixtureWithBlobsAndBody(t, childParentHash, blobs, nil)
+}
+
+// mutate changes the child before it is signed.
+func newGloasGossipValidationFixtureWithBlobsAndBody(t *testing.T, childParentHash func(parentExecutionHead, parentBlockHash common.Hash) common.Hash, blobs int, mutate func(*cltypes.SignedBeaconBlock)) (BlockService, *cltypes.SignedBeaconBlock, *mock_services.ForkChoiceStorageMock, common.Hash, common.Hash) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	cfg := clparams.MainnetBeaconConfig
@@ -2410,6 +2421,9 @@ func newGloasGossipValidationFixtureWithBlobs(t *testing.T, childParentHash func
 		}
 	}
 	child.Block.Body.SignedExecutionPayloadBid = &cltypes.SignedExecutionPayloadBid{Message: childBid}
+	if mutate != nil {
+		mutate(child)
+	}
 	domain, err := parentState.GetDomain(cfg.DomainBeaconProposer, childSlot/cfg.SlotsPerEpoch)
 	require.NoError(t, err)
 	signingRoot, err := fork.ComputeSigningRoot(child.Block, domain)
@@ -2915,4 +2929,56 @@ func serviceJob(t *testing.T, service *blockService, root [32]byte) *blockJob {
 	job, ok := service.blocksScheduledForLaterExecution.Load(root)
 	require.True(t, ok)
 	return job.(*blockJob)
+}
+
+func singleIndexGossipSlashing() *cltypes.AttesterSlashing {
+	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
+	slashing.Attestation_1.AttestingIndices.Append(1)
+	slashing.Attestation_2.AttestingIndices.Append(1)
+	return slashing
+}
+
+func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		slashings int
+		enforced  bool
+		reject    bool
+	}{
+		{name: "one slashing", slashings: 1, enforced: true, reject: true},
+		{name: "no slashing", enforced: true},
+		{name: "not enforced", slashings: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, child, fcu, parentRoot, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
+				for range test.slashings {
+					block.Block.Body.AttesterSlashings.Append(singleIndexGossipSlashing())
+				}
+			})
+			fcu.RejectsAttesterSlashingsFn = func(slot uint64) bool { return test.enforced && slot == child.Block.Slot }
+			fcu.SlotVal = child.Block.Slot + 1000
+			fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusValidated
+
+			err := service.ValidateGossip(t.Context(), child)
+
+			if test.reject {
+				require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
+				require.NotErrorIs(t, err, ErrIgnore)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestBlockServiceGossipIgnoreWinsOverAttesterSlashings(t *testing.T) {
+	service, child, fcu, _, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
+		block.Block.Body.AttesterSlashings.Append(singleIndexGossipSlashing())
+	})
+	fcu.RejectsAttesterSlashingsFn = func(uint64) bool { return true }
+
+	err := service.ValidateGossip(t.Context(), child)
+
+	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorContains(t, err, "parent payload is not verified")
 }

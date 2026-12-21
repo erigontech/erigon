@@ -82,6 +82,7 @@ type ForkChoiceStorageMock struct {
 	JustifiedSlotVal             uint64
 	ProposerBoostRootVal         common.Hash
 	SlotVal                      uint64
+	RejectsAttesterSlashingsFn   func(slot uint64) bool
 	TimeVal                      uint64
 
 	ParticipationVal map[uint64]*solid.ParticipationBitList
@@ -518,6 +519,10 @@ func (f *ForkChoiceStorageMock) OnAttestation(
 ) error {
 	f.Pool.AttestationsPool.Insert(attestation.Signature, attestation)
 	return nil
+}
+
+func (f *ForkChoiceStorageMock) RejectsAttesterSlashings(slot uint64) bool {
+	return f.RejectsAttesterSlashingsFn != nil && f.RejectsAttesterSlashingsFn(slot)
 }
 
 func (f *ForkChoiceStorageMock) OnAttesterSlashing(

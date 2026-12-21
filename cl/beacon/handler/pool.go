@@ -485,6 +485,10 @@ func (a *ApiHandler) readAttesterSlashing(w http.ResponseWriter, r *http.Request
 }
 
 func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Request, req *cltypes.AttesterSlashing) {
+	if a.forkchoiceStore.RejectsAttesterSlashings(a.forkchoiceStore.Slot()) {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, forkchoice.ErrAttesterSlashingsDisabled).WriteTo(w)
+		return
+	}
 	if err := a.forkchoiceStore.OnAttesterSlashing(req, false, true); errors.Is(err, forkchoice.ErrIgnore) {
 		pooled, ok := a.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(req))
 		if !ok {

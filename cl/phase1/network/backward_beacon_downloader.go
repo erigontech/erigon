@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/transition"
@@ -165,7 +166,7 @@ const (
 var prefetchAttemptTimeout = 10 * time.Second
 
 // NewGloasSuccessorValidator validates a direct successor from an immutable checkpoint state.
-func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash) func(*cltypes.SignedBeaconBlock) error {
+func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash, acceptAttesterSlashings bool) func(*cltypes.SignedBeaconBlock) error {
 	return func(block *cltypes.SignedBeaconBlock) error {
 		if anchorState == nil {
 			return errors.New("nil GLOAS anchor state")
@@ -175,6 +176,9 @@ func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoo
 		}
 		if block.Block.ParentRoot != anchorRoot {
 			return fmt.Errorf("GLOAS successor parent root mismatch: expected %v, received %v", anchorRoot, block.Block.ParentRoot)
+		}
+		if !acceptAttesterSlashings && forkchoice.HasAttesterSlashings(block.Block) && anchorState.BeaconConfig().AttesterSlashingsDisabled(block.Block.Slot) {
+			return forkchoice.ErrAttesterSlashingsDisabled
 		}
 		validationState, err := anchorState.Copy()
 		if err != nil {
@@ -977,6 +981,10 @@ func (b *BackwardBeaconDownloader) fetchGloasSuccessorRange(ctx context.Context,
 		return nil, nil
 	}
 	if err := b.validateGloasSuccessor(successor); err != nil {
+		if errors.Is(err, forkchoice.ErrAttesterSlashingsDisabled) && b.awaitingInitialGloasBlock() {
+			b.gloasSuccessorSourceFailures++
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: %w", errInvalidCanonicalGloasSuccessor, err)
 	}
 	return successor, nil

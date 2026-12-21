@@ -44,7 +44,8 @@ import (
 var LatestFinalizedStateFileName = "finalized.ssz_snappy"
 
 type CaplinConfig struct {
-	EnableFastConfirmation bool
+	EnableFastConfirmation  bool
+	AcceptAttesterSlashings bool
 	// Archive related config
 	ArchiveBlocks             bool
 	ArchiveBlobs              bool
@@ -866,6 +867,11 @@ func (b *BeaconChainConfig) GetBlobParameters(epoch uint64) BlobParameters {
 		Epoch:            b.ElectraForkEpoch,
 		MaxBlobsPerBlock: b.MaxBlobsPerBlockElectra,
 	}
+}
+
+// AttesterSlashingsDisabled implements EIP-8560, which ends at Izar; the config has no Izar fork yet.
+func (b *BeaconChainConfig) AttesterSlashingsDisabled(slot uint64) bool {
+	return slot/b.SlotsPerEpoch >= b.GloasForkEpoch
 }
 
 func (b *BeaconChainConfig) GetScheduledGasLimit(epoch uint64) (uint64, bool) {
