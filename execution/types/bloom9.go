@@ -93,8 +93,8 @@ func (b Bloom) Bytes() []byte {
 
 // Test checks if the given topic is present in the bloom filter
 func (b Bloom) Test(topic []byte) bool {
-	var buf [6]byte
-	i1, v1, i2, v2, i3, v3 := bloomValues(topic, &buf)
+	h := crypto.Keccak256Hash(topic)
+	i1, v1, i2, v2, i3, v3 := bloomValues((*[32]byte)(&h))
 	return v1 == v1&b[i1] &&
 		v2 == v2&b[i2] &&
 		v3 == v3&b[i3]
@@ -188,10 +188,10 @@ func (bb *bloomBatch) flush() {
 
 // setHashBits sets the three bits that the keccak hash of an input selects.
 func (b *Bloom) setHashBits(hash *[32]byte) {
-	for i := 0; i < 6; i += 2 {
-		bit := binary.BigEndian.Uint16(hash[i:]) & 0x7ff
-		b[BloomByteLength-1-uint(bit>>3)] |= 1 << (bit & 7)
-	}
+	i1, v1, i2, v2, i3, v3 := bloomValues(hash)
+	b[i1] |= v1
+	b[i2] |= v2
+	b[i3] |= v3
 }
 
 // Bloom9 returns the bloom filter for the given data
@@ -201,18 +201,16 @@ func Bloom9(data []byte) []byte {
 	return b.Bytes()
 }
 
-// bloomValues returns the bytes (index-value pairs) to set for the given data
-func bloomValues(data []byte, hashbuf *[6]byte) (uint, byte, uint, byte, uint, byte) {
-	hash := crypto.Keccak256Hash(data)
-	copy(hashbuf[:], hash[:6])
+// bloomValues returns the bytes (index-value pairs) to set for the keccak hash of an input
+func bloomValues(hash *[32]byte) (uint, byte, uint, byte, uint, byte) {
 	// The actual bits to flip
-	v1 := byte(1 << (hashbuf[1] & 0x7))
-	v2 := byte(1 << (hashbuf[3] & 0x7))
-	v3 := byte(1 << (hashbuf[5] & 0x7))
+	v1 := byte(1 << (hash[1] & 0x7))
+	v2 := byte(1 << (hash[3] & 0x7))
+	v3 := byte(1 << (hash[5] & 0x7))
 	// The indices for the bytes to OR in
-	i1 := BloomByteLength - uint((binary.BigEndian.Uint16(hashbuf[:])&0x7ff)>>3) - 1
-	i2 := BloomByteLength - uint((binary.BigEndian.Uint16(hashbuf[2:])&0x7ff)>>3) - 1
-	i3 := BloomByteLength - uint((binary.BigEndian.Uint16(hashbuf[4:])&0x7ff)>>3) - 1
+	i1 := BloomByteLength - uint((binary.BigEndian.Uint16(hash[:])&0x7ff)>>3) - 1
+	i2 := BloomByteLength - uint((binary.BigEndian.Uint16(hash[2:])&0x7ff)>>3) - 1
+	i3 := BloomByteLength - uint((binary.BigEndian.Uint16(hash[4:])&0x7ff)>>3) - 1
 
 	return i1, v1, i2, v2, i3, v3
 }
