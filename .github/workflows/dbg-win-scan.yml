@@ -1,0 +1,56 @@
+name: dbg windows test scan
+on:
+  push:
+    branches: [alex/win_ci_scan_310_dbg]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  win:
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2]
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: ./.github/actions/setup-erigon
+        with:
+          cleanup-space: true
+          ramdisk: true
+          cache-namespace: test-all-erigon
+          build-cache-extra-key: commitment-v3
+      - name: Cache ssz_specs tarball
+        uses: actions/cache@v6
+        with:
+          path: test-fixtures-cache/ssz_specs.tar.gz
+          key: test-fixtures-ssz-${{ runner.os }}-${{ hashFiles('test-fixtures.json') }}
+          restore-keys: |
+            test-fixtures-ssz-${{ runner.os }}-
+      - name: Run all tests with -json and a RAM sampler
+        env:
+          SKIP_FLAKY_TESTS: 'true'
+          ERIGON_SKIP_EXECUTION_TESTS: 'true'
+          ERIGON_COMMITMENT_V3: 'true'
+        run: |
+          nproc; powershell -NoProfile -Command "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1MB"
+          (while :; do echo "$(date +%s) $(powershell -NoProfile -Command '$o=Get-CimInstance Win32_OperatingSystem; [int](($o.TotalVisibleMemorySize-$o.FreePhysicalMemory)/1024)')" >> "$RUNNER_TEMP/mem.txt"; sleep 5; done) &
+          start=$(date +%s)
+          make test-all GO_FLAGS="--timeout 30m -json -count=1" > /dev/null 2>&1 || echo "TESTS FAILED"
+          echo "TESTWALL $(( $(date +%s) - start )) s"
+          echo "MEMPEAK $(awk '{print $2}' "$RUNNER_TEMP/mem.txt" | sort -n | tail -1) MiB used"
+          awk -v s=$start '{printf "MEM %d %s\n", $1-s, $2}' "$RUNNER_TEMP/mem.txt" | awk 'NR%12==1'
+          python .github/workflows/scripts/test-json-summary.py run.log
+          grep -h '"Action":"fail"' run.log | grep -v '"Test"' | head -20 || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: win-run-${{ matrix.rep }}
+          path: run.log
+          retention-days: 3
