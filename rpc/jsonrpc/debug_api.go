@@ -25,6 +25,8 @@ import (
 	"runtime/debug"
 
 	"github.com/holiman/uint256"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -42,13 +44,18 @@ import (
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 	"github.com/erigontech/erigon/rpc/transactions"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 // AccountRangeMaxResults is the maximum number of results to be returned
@@ -65,6 +72,7 @@ type PrivateDebugAPI interface {
 	TraceTransaction(ctx context.Context, hash common.Hash, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
 	TraceBlockByHash(ctx context.Context, hash common.Hash, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
 	TraceBlockByNumber(ctx context.Context, number rpc.BlockNumber, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
+	TraceBlock(ctx context.Context, encodedBlock hexutil.Bytes, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
 	AccountRange(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, start any, maxResults int, nocode, nostorage bool, incompletes *bool) (state.IteratorDump, error)
 	GetModifiedAccountsByNumber(ctx context.Context, startNum rpc.BlockNumber, endNum *rpc.BlockNumber) ([]common.Address, error)
 	GetModifiedAccountsByHash(ctx context.Context, startHash common.Hash, endHash *common.Hash) ([]common.Address, error)
@@ -97,6 +105,7 @@ type DebugAPIImpl struct {
 	// witnessCache serves recent legacy-mode debug_executionWitness results from
 	// memory, keyed by block hash; nil disables it (only the embedded node wires one).
 	witnessCache *witnessResultCache
+	txPool       txpoolproto.TxpoolClient
 }
 
 // NewPrivateDebugAPI returns PrivateDebugAPIImpl instance
@@ -857,7 +866,7 @@ func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.H
 	}
 
 	if !ok {
-		return nil, nil
+		return api.poolRawTransaction(ctx, txnHash)
 	}
 
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
@@ -881,6 +890,25 @@ func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.H
 	var buf bytes.Buffer
 	err = txn.MarshalBinary(&buf)
 	return buf.Bytes(), err
+}
+
+// poolRawTransaction returns the encoded pool transaction with this hash, or nil
+// when it is not in the pool. A disabled or unreachable pool holds no transactions.
+func (api *DebugAPIImpl) poolRawTransaction(ctx context.Context, txnHash common.Hash) (hexutil.Bytes, error) {
+	if api.txPool == nil {
+		return nil, nil
+	}
+	reply, err := api.txPool.Transactions(ctx, &txpoolproto.TransactionsRequest{Hashes: []*typesproto.H256{gointerfaces.ConvertHashToH256(txnHash)}})
+	if err != nil {
+		if grpcutil.ErrIs(err, txpool.ErrPoolDisabled) || status.Code(err) == codes.Unavailable {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(reply.RlpTxs) == 0 || len(reply.RlpTxs[0]) == 0 {
+		return nil, nil
+	}
+	return reply.RlpTxs[0], nil
 }
 
 // MemStats returns detailed runtime memory statistics.
@@ -1011,7 +1039,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	// History keeps the block-start trie until the block's last txNum, so each root folds only
 	// the keys its transaction wrote into the branches the previous folds wrote in memory.
 	sdCtx := domains.GetCommitmentContext()
-	sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, minTxNum, nil))
+	sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, minTxNum))
 	latestTxNum, seekBlockNum, err := domains.SeekCommitment(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -1064,7 +1092,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 			return nil, err
 		}
 		txNum := minTxNum + 1 + uint64(i)
-		sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, txNum+1, nil))
+		sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, txNum+1))
 		for _, addr := range written.created {
 			// The executor clears the old storage of a created contract; fold those slots as well. Deleting an
 			// account deletes its storage, so an address without an account before the transaction has none.

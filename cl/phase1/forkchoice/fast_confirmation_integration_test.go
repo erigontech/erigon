@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -92,6 +93,26 @@ func TestFastConfirmationSnapshotUsesExactVotesAndOwnedState(t *testing.T) {
 	store.unrealizedJustifications.Delete(root)
 	_, err = store.fastConfirmationView(store.Slot())
 	require.NoError(t, err, "finalized metadata may be pruned")
+}
+
+func TestFastConfirmationSnapshotReadsOverflowVotes(t *testing.T) {
+	_, anchor, _ := tests.GetBellatrixRandom()
+	store := newOverlapTestStore(t, anchor, nil, false).store
+	store.EnableFastConfirmation(anchor.CurrentJustifiedCheckpoint())
+	store.OnTick((anchor.GenesisTime() + (anchor.Slot()+1)*anchor.BeaconConfig().SecondsPerSlot) * 1000)
+	root := store.AnchorRoot()
+	compact := LatestMessage{Root: root, Epoch: 3, Slot: anchor.Slot()}
+	overflow := LatestMessage{Root: root, Epoch: math.MaxUint64, Slot: anchor.Slot()}
+	store.latestMessages.set(0, compact)
+	store.latestMessages.set(1, overflow)
+	require.Len(t, store.latestMessages.overflow, 1)
+	view, err := store.fastConfirmationView(store.Slot())
+	require.NoError(t, err)
+	require.NotNil(t, view)
+	require.Greater(t, len(view.votes), 2)
+	require.Equal(t, fcrVote{root: root, epoch: compact.Epoch, status: cltypes.PayloadStatusPending}, view.votes[0])
+	require.Equal(t, fcrVote{root: root, epoch: overflow.Epoch, status: cltypes.PayloadStatusPending}, view.votes[1])
+	require.Equal(t, fcrVote{}, view.votes[2])
 }
 
 func TestFastConfirmationRunsOncePerSlot(t *testing.T) {
@@ -569,6 +590,7 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 			checkpoint := solid.Checkpoint{Root: anchor.Root}
 			graph.currentJustified = checkpoint
 			store.finalizedCheckpoint.Store(checkpoint)
+			store.justifiedCheckpoint.Store(checkpoint)
 			store.unrealizedJustifiedCheckpoint.Store(checkpoint)
 			store.latestMessages = newLatestMessagesStore(4)
 			parent, child := common.Hash{4}, common.Hash{5}
@@ -669,7 +691,7 @@ func TestFastConfirmationEquivocationWithoutLatestMessage(t *testing.T) {
 	f.EnableFastConfirmation(anchor.CurrentJustifiedCheckpoint())
 	slot := anchor.Slot() + 1
 	f.OnTick((anchor.GenesisTime() + slot*f.beaconCfg.SecondsPerSlot) * 1000)
-	index := len(f.latestMessages.latestMessages)
+	index := f.latestMessages.latestMessagesCount()
 	f.setUnequivocating(uint64(index))
 	require.True(t, f.isUnequivocating(uint64(index)))
 	view, err := f.fastConfirmationView(slot)

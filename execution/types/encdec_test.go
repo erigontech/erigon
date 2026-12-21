@@ -217,12 +217,40 @@ func (tr *TRand) RandAuthorizations(size int) []Authorization {
 	return auths
 }
 
+func (tr *TRand) RandFrameTransaction(withProof bool) *FrameTransaction {
+	tx := &FrameTransaction{
+		ChainID:       *uint256.NewInt(*tr.RandUint64()),
+		Nonce:         *tr.RandUint64(),
+		SenderAddress: tr.RandAddress(),
+		Fees:          FrameFees{MaxFee: *uint256.NewInt(100), TipCap: *uint256.NewInt(1)},
+	}
+	if withProof {
+		claim := FrameClaim{Verifier: tr.RandAddress(), Key: tr.RandHash(), Message: tr.RandHash()}
+		witness := tr.RandBytes(tr.RandIntInRange(1, 100))
+		tx.Frames = append(tx.Frames, claim.ProofFrame(witness, 10_000))
+	}
+	tx.Frames = append(tx.Frames, Frame{
+		Mode:   FrameDefault,
+		Limits: mdgas.MdGas{Execution: 100_000},
+		Data:   tr.RandBytes(tr.RandIntInRange(0, 100)),
+	})
+	return tx
+}
+
 func (tr *TRand) RandTransaction(_type int) Transaction {
 	var txType int
 	if _type == -1 {
 		txType = []int{0, 1, 2, 3, 4, 6}[tr.RandIntInRange(0, 6)]
 	} else {
 		txType = _type
+	}
+	if txType == FrameTxType {
+		tx := tr.RandFrameTransaction(tr.RandBoolean())
+		if tr.RandBoolean() {
+			// Non-empty nonce keys are invalid but must survive decoding and copying.
+			tx.NonceKeys.raw = &rlp.RawValue{0xc2, 1, 2}
+		}
+		return tx
 	}
 	var to *common.Address
 	if tr.RandIntInRange(0, 10)%2 == 0 {
@@ -287,14 +315,6 @@ func (tr *TRand) RandTransaction(_type int) Transaction {
 				AccessList: tr.RandAccessList(tr.RandIntInRange(1, 5)),
 			},
 			Authorizations: tr.RandAuthorizations(tr.RandIntInRange(0, 5)),
-		}
-	case FrameTxType:
-		return &FrameTransaction{
-			NonceKeys: nil,
-			ChainID:   *uint256.NewInt(*tr.RandUint64()), Nonce: commonTx.Nonce, SenderAddress: tr.RandAddress(),
-			Frames:     []Frame{{Mode: FrameDefault, Limits: mdgas.MdGas{Execution: 100_000}, Data: tr.RandBytes(tr.RandIntInRange(0, 100))}},
-			Fees:       FrameFees{MaxFee: *uint256.NewInt(100), TipCap: *uint256.NewInt(1)},
-			Signatures: []FrameSignature{{Signature: tr.RandBytes(tr.RandIntInRange(0, 100))}},
 		}
 	default:
 		fmt.Printf("unexpected txType %v", txType)
@@ -434,6 +454,12 @@ func compareTransactions(t *testing.T, a, b Transaction) {
 	check(t, "Tx.V", v1, v2)
 	check(t, "Tx.R", r1, r2)
 	check(t, "Tx.S", s1, s2)
+	if frame, ok := a.(*FrameTransaction); ok {
+		other := b.(*FrameTransaction)
+		check(t, "Tx.SenderAddress", frame.SenderAddress, other.SenderAddress)
+		check(t, "Tx.NonceKeys", frame.NonceKeys, other.NonceKeys)
+		check(t, "Tx.Frames", frame.Frames, other.Frames)
+	}
 }
 
 func compareHeaders(t *testing.T, a, b []*Header) error {
@@ -722,7 +748,7 @@ type storedReceiptRLP struct {
 }
 
 // TestReceiptForStorageMatchesStoredLayout checks the hand-written encoder against the reflection
-// encoding of storedReceiptRLP, the stored layout DecodeRLP reads.
+// encoding of storedReceiptRLP, the stored layout DecodeRLP reads, and decodes the bytes back.
 func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
 	tr := NewTRand()
 
@@ -741,6 +767,7 @@ func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
 	zeros := &Receipt{Type: DynamicFeeTxType}
 	emptyLogs := tr.RandReceipt()
 	emptyLogs.Logs = Logs{}
+	emptyLogs.FirstLogIndexWithinBlock = 7
 	// RLP prefix edges: short/long strings and lists, integer byte-length boundaries.
 	prefixEdges := &Receipt{Type: BlobTxType, Logs: Logs{
 		{Address: tr.RandAddress(), Data: tr.RandBytes(55)},
@@ -776,36 +803,9 @@ func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Equal(t, want, got.Bytes())
-		})
-	}
-}
-
-func TestReceiptForStorageRoundTrip(t *testing.T) {
-	tr := NewTRand()
-
-	failed := tr.RandReceipt()
-	failed.PostState = nil
-	failed.Status = ReceiptStatusFailed
-
-	success := tr.RandReceipt()
-	success.PostState = nil
-	success.Status = ReceiptStatusSuccessful
-
-	noLogs := tr.RandReceipt()
-	noLogs.Logs = Logs{}
-	noLogs.FirstLogIndexWithinBlock = 7
-
-	emptyLog := tr.RandReceipt()
-	emptyLog.Logs = Logs{{Address: tr.RandAddress()}}
-
-	for i, r := range []*Receipt{tr.RandReceipt(), failed, success, noLogs, emptyLog} {
-		t.Run(fmt.Sprintf("case%d", i), func(t *testing.T) {
-			var buf bytes.Buffer
-			require.NoError(t, (*ReceiptForStorage)(r).EncodeRLP(&buf))
 
 			var dec ReceiptForStorage
-			require.NoError(t, rlp.DecodeBytes(buf.Bytes(), &dec))
-
+			require.NoError(t, rlp.DecodeBytes(got.Bytes(), &dec))
 			require.Equal(t, r.Type, dec.Type)
 			require.Equal(t, r.PostState, dec.PostState)
 			require.Equal(t, r.Status, dec.Status)

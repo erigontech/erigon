@@ -214,7 +214,7 @@ var (
 	}
 	TxPoolAccountSlotsFlag = cli.Uint64Flag{
 		Name:  "txpool.accountslots",
-		Usage: "Minimum executable slots guaranteed per account. Also caps frame transactions per validation proxy (at least one)",
+		Usage: "Per-sender spam threshold for ordinary transactions received from peers",
 		Value: txpoolcfg.DefaultConfig.AccountSlots,
 	}
 	TxPoolBlobSlotsFlag = cli.Uint64Flag{
@@ -256,6 +256,11 @@ var (
 		Name:  "txpool.queued.dormancy",
 		Usage: "Evict queued transactions from senders with no on-chain state changes for this duration (e.g. 3h, 2h30m; 0 to disable)",
 		Value: txpoolcfg.DefaultConfig.QueuedDormancyDuration,
+	}
+	TxPoolNewPeerAnnouncementsFlag = cli.Uint64Flag{
+		Name:  "txpool.newpeer.announcements",
+		Usage: "Maximum number of transaction hashes announced to a newly connected peer, pending first, then base-fee; queued are never announced (0 = no limit)",
+		Value: txpoolcfg.DefaultConfig.NewPeerAnnouncementsLimit,
 	}
 
 	// Block builder/proposer settings
@@ -1002,7 +1007,7 @@ var (
 	EnableFastConfirmationFlag = cli.BoolFlag{
 		Name:    "caplin.fast-confirmation",
 		Aliases: []string{"enable-fast-confirmation"},
-		Usage:   "Use Caplin fast confirmations for the execution RPC safe block tag. Fork choice includes single gossip attestations, defers current-slot votes until the next slot, and ignores aggregate votes for blocks newer than the attestation slot.",
+		Usage:   "Use Caplin fast confirmations for the execution RPC safe block tag. Fork choice includes single gossip attestations and ignores aggregate votes for blocks newer than the attestation slot.",
 	}
 	CaplinPayloadPreparationDisableFlag = cli.BoolFlag{
 		Name:  "caplin.payload-preparation.disable",
@@ -1653,7 +1658,11 @@ func setDataDir(ctx *cli.Command, cfg *nodecfg.Config) error {
 
 	cfg.Dirs.Log = logging.LogDirPath(ctx)
 
-	cfg.MdbxPageSize = flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	pageSize, err := flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	if err != nil {
+		return err
+	}
+	cfg.MdbxPageSize = pageSize
 	if err := cfg.MdbxDBSizeLimit.UnmarshalText([]byte(ctx.String(DbSizeLimitFlag.Name))); err != nil {
 		return fmt.Errorf("failed to parse --%s: %w", DbSizeLimitFlag.Name, err)
 	}
@@ -1749,6 +1758,9 @@ func setTxPool(ctx *cli.Command, dbDir string, fullCfg *ethconfig.Config) {
 	cfg.CommitEvery = common.RandomizeDuration(ctx.Duration(TxPoolCommitEveryFlag.Name))
 	if ctx.IsSet(TxPoolQueuedDormancyFlag.Name) {
 		cfg.QueuedDormancyDuration = ctx.Duration(TxPoolQueuedDormancyFlag.Name)
+	}
+	if ctx.IsSet(TxPoolNewPeerAnnouncementsFlag.Name) {
+		cfg.NewPeerAnnouncementsLimit = ctx.Uint64(TxPoolNewPeerAnnouncementsFlag.Name)
 	}
 	cfg.DBDir = dbDir
 	fullCfg.TxPool = cfg

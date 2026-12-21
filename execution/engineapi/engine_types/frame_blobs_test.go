@@ -25,7 +25,7 @@ import (
 )
 
 func TestFrameBlobsBundle(t *testing.T) {
-	tx := &types.FrameTxWrapper{FrameTransaction: &types.FrameTransaction{NonceKeys: nil, BlobVersionedHashes: []common.Hash{{1}}}, WrapperVersion: 1, Blobs: types.Blobs{{}}, Commitments: types.BlobKzgs{{}}, Proofs: make(types.KZGProofs, 128)}
+	tx := &types.FrameTxWrapper{FrameTransaction: &types.FrameTransaction{BlobVersionedHashes: []common.Hash{{1}}}, WrapperVersion: 1, Blobs: types.Blobs{{}}, Commitments: types.BlobKzgs{{}}, Proofs: make(types.KZGProofs, 128)}
 	bundle, err := BlobsBundleFromTransactions(types.Transactions{tx})
 	require.NoError(t, err)
 	require.Len(t, bundle.Blobs, 1)

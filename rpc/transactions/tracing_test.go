@@ -132,12 +132,14 @@ func TestTraceTxnGasUsage(t *testing.T) {
 					require.NoError(t, json.Unmarshal(result["calls"], &calls))
 					require.Len(t, calls, 1)
 					require.JSONEq(t, `"0x1f4"`, string(calls[0]["gasUsed"]))
-					require.NotContains(t, calls[0], "regularGasUsed")
-					require.NotContains(t, calls[0], "stateGasUsed")
 					require.NotContains(t, calls[0], "gasRefund")
 					if fork.amsterdam {
+						require.JSONEq(t, `"0x1f4"`, string(calls[0]["regularGasUsed"]))
+						require.JSONEq(t, `"0x3e8"`, string(calls[0]["stateGasUsed"]))
 						require.JSONEq(t, `"0x2710"`, string(calls[0]["stateGasReservoir"]))
 					} else {
+						require.NotContains(t, calls[0], "regularGasUsed")
+						require.NotContains(t, calls[0], "stateGasUsed")
 						require.NotContains(t, calls[0], "stateGasReservoir")
 					}
 				}
@@ -185,7 +187,7 @@ func TestTraceTxCompletionV2(t *testing.T) {
 			blockCtx := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 1_000_000}
 			txnGasUsage, err := TraceTx(t.Context(), nil, nil, msg, blockCtx, protocol.NewEVMTxContext(msg),
 				uint256.NewInt(0), common.Hash{}, 0, ts, &tracersConfig.TraceConfig{Tracer: &name},
-				chain.AllProtocolChanges, jsonstream.New(io.Discard), time.Second, nil)
+				chain.AllProtocolChanges, jsonstream.New(io.Discard), time.Second, nil, nil)
 			require.Equal(t, 1, calls)
 			require.Equal(t, received, txnGasUsage)
 			if gasLimit == 100 {
@@ -359,7 +361,7 @@ func BenchmarkTraceTxAccountReads(b *testing.B) {
 				}
 				_, err := TraceTx(b.Context(), nil, txn, msg, blockCtx, protocol.NewEVMTxContext(msg),
 					uint256.NewInt(0), common.Hash{}, 0, ts, config, chain.TestChainOsakaConfig,
-					jsonstream.New(io.Discard), time.Minute, nil)
+					jsonstream.New(io.Discard), time.Minute, nil, nil)
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -147,7 +147,7 @@ func New(
 	mux.Get("/", httpreqresp.NewRequestHandler(s.p2p.Host()))
 	s.httpApi = mux
 
-	s.handshaker = handshake.New(ctx, s.ethClock, cfg.BeaconConfig, s.httpApi, peerDasStateReader)
+	s.handshaker = handshake.New(ctx, s.ethClock, cfg.BeaconConfig, s.httpApi, peerDasStateReader, s.p2p.PeerHeads())
 
 	return s, nil
 }
@@ -188,6 +188,11 @@ func (s *Sentinel) Start() (*enode.LocalNode, error) {
 			log.Trace("[Sentinel] Peer disconnected", "peer", peerId, "direction", c.Stat().Direction, "addr", c.RemoteMultiaddr())
 		},
 	})
+	refreshTicker := time.NewTicker(statusRefreshInterval(s.cfg.BeaconConfig))
+	go func() {
+		defer refreshTicker.Stop()
+		s.statusRefreshLoop(refreshTicker.C)
+	}()
 	s.staticPeers = staticPeerIDs(s.cfg.NetworkConfig.StaticPeers)
 	go s.listenForPeers()
 	go s.proactiveSubnetPeerSearch() // Proactively search for peers when subnet coverage is low
@@ -246,26 +251,17 @@ func wantsOutbound(c peerCounts, maxPeers int) bool {
 	return c.total() < maxPeers || c.outbound < outboundReserve(maxPeers)
 }
 
-func peerIsInbound(conns []network.Conn) bool {
-	return len(conns) > 0 && conns[0].Stat().Direction != network.DirOutbound
-}
-
-// openConns leaves out connections that are closed but not yet removed from the network.
-func openConns(n network.Network, pid peer.ID) []network.Conn {
-	return slices.DeleteFunc(n.ConnsToPeer(pid), network.Conn.IsClosed)
-}
-
 func (s *Sentinel) peerCountsByDirection(exclude peer.ID) peerCounts {
 	var counts peerCounts
 	for _, pid := range s.p2p.Host().Network().Peers() {
 		if pid == exclude {
 			continue
 		}
-		conns := openConns(s.p2p.Host().Network(), pid)
+		conns := p2p.OpenConns(s.p2p.Host().Network(), pid)
 		if len(conns) == 0 {
 			continue
 		}
-		if peerIsInbound(conns) {
+		if p2p.PeerIsInbound(conns) {
 			counts.inbound++
 		} else {
 			counts.outbound++
@@ -310,7 +306,7 @@ func (s *Sentinel) GetPeersInfos() *sentinelproto.PeersInfoResponse {
 			entry.State = "connected"
 			conns = conns[i:]
 		}
-		if peerIsInbound(conns) {
+		if p2p.PeerIsInbound(conns) {
 			entry.Direction = "inbound"
 		} else {
 			entry.Direction = "outbound"
@@ -373,7 +369,7 @@ func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddres
 	if err := s.listener.LocalNode().Node().Load(syncNetEnr); err != nil {
 		s.logger.Debug("[IDENTITY] Could not load sync subnet", "err", err)
 	}
-	cgc := s.forkChoiceReader.GetPeerDas().StateReader().GetAdvertisedCgc()
+	cgc := s.peerDasStateReader.GetAdvertisedCgc()
 	metadata = &cltypes.Metadata{
 		SeqNumber:         s.listener.LocalNode().Seq(),
 		Attnets:           [8]byte(subnetField),
@@ -397,10 +393,6 @@ func (s *Sentinel) Peers() *peers.Pool {
 
 func (s *Sentinel) Config() *SentinelConfig {
 	return s.cfg
-}
-
-func (s *Sentinel) Status() *cltypes.Status {
-	return s.handshaker.Status()
 }
 
 func (s *Sentinel) PeersList() []peer.AddrInfo {

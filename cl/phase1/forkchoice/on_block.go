@@ -53,7 +53,7 @@ var (
 )
 
 func verifyKzgCommitmentsAgainstTransactions(cfg *clparams.BeaconChainConfig, block *cltypes.BeaconBlock, expectedBlobHashes []common.Hash) error {
-	transactions, err := types.DecodeTransactions(block.Body.ExecutionPayload.Transactions.UnderlyngReference())
+	actualBlobHashes, err := types.BlobHashesFromTransactionsBinary(block.Body.ExecutionPayload.Transactions.UnderlyngReference())
 	if err != nil {
 		return fmt.Errorf("unable to decode transactions: %w", err)
 	}
@@ -62,7 +62,7 @@ func verifyKzgCommitmentsAgainstTransactions(cfg *clparams.BeaconChainConfig, bl
 	if block.Version() >= clparams.FuluVersion {
 		maxBlobsPerBlock = cfg.GetBlobParameters(block.Slot / cfg.SlotsPerEpoch).MaxBlobsPerBlock
 	}
-	return misc.ValidateBlobs(maxBlobsPerBlock, expectedBlobHashes, transactions)
+	return misc.ValidateBlobHashes(maxBlobsPerBlock, expectedBlobHashes, actualBlobHashes)
 }
 
 func collectOnBlockLatencyToUnixTime(ethClock eth_clock.EthereumClock, slot, currentSlotOnEntry uint64) {
@@ -293,6 +293,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	// In GLOAS, ExecutionPayload and BlobKzgCommitments are nil in BeaconBlock.
 	// These fields are handled separately in OnExecutionPayload when the envelope arrives.
 	startEngine := time.Now()
+	recordGossipPayload := false
 	isVerifiedExecutionPayload := f.IsPayloadVerified(blockRoot)
 	var overlap *blockImportOverlap
 	overlapResult := ""
@@ -451,6 +452,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 				return recheckErr
 			}
+			recordGossipPayload = true
 		}
 	}
 	log.Trace("OnBlock: engine", "elapsed", time.Since(startEngine))
@@ -528,6 +530,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			return invalidBlockError(err)
 		}
 		return err
+	}
+	if recordGossipPayload && (status == fork_graph.Success || status == fork_graph.PreValidated) {
+		f.gossipExecutionPayloadGasLimit.Add(block.Block.Body.ExecutionPayload.BlockHash, block.Block.Body.ExecutionPayload.GasLimit)
 	}
 	if overlap != nil {
 		startStateProcess = time.Now().Add(-overlap.transitionDuration)

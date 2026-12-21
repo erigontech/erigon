@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand"
 	"runtime"
 	"slices"
@@ -104,19 +105,24 @@ func TestUint64SliceEncodeSSZKeepsSpareCapacity(t *testing.T) {
 
 func TestUint64ListCopyToSharesValues(t *testing.T) {
 	const n = 1 << 16
-	src := newDecodedUint64List(t, uint64TestValues(n), false)
-	_, err := src.HashSSZ()
-	require.NoError(t, err)
-	dst := NewUint64ListSSZ(uint64TestLimit)
+	// bytesAllocated counts the whole process, and the runtime can start an OS
+	// thread while it measures. Such noise only adds bytes, so check the minimum.
+	allocated := uint64(math.MaxUint64)
+	for range 5 {
+		src := newDecodedUint64List(t, uint64TestValues(n), false)
+		_, err := src.HashSSZ()
+		require.NoError(t, err)
+		dst := NewUint64ListSSZ(uint64TestLimit)
 
-	allocated := bytesAllocated(func() { src.CopyTo(dst) })
+		allocated = min(allocated, bytesAllocated(func() { src.CopyTo(dst) }))
 
+		srcRoot, err := src.HashSSZ()
+		require.NoError(t, err)
+		dstRoot, err := dst.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, srcRoot, dstRoot)
+	}
 	require.Less(t, allocated, uint64(n*8/16))
-	srcRoot, err := src.HashSSZ()
-	require.NoError(t, err)
-	dstRoot, err := dst.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, srcRoot, dstRoot)
 }
 
 func TestUint64ListSameValueSetsDoNotCloneChunks(t *testing.T) {
@@ -188,10 +194,14 @@ func (l *liveUint64List) check(t testing.TB, label string) {
 		ranged = append(ranged, v)
 		return i < n
 	})
-	require.Equal(t, append([]uint64{}, l.model...), ranged, label)
+	if !slices.Equal(l.model, ranged) {
+		require.Equal(t, append([]uint64{}, l.model...), ranged, label)
+	}
 	root, err := l.hash()
 	require.NoError(t, err, label)
-	require.Equal(t, uint64ModelRoot(t, l.model, uint64TestLimit, l.progressive), root, label)
+	if want := uint64ModelRoot(t, l.model, uint64TestLimit, l.progressive); want != root {
+		require.Equal(t, want, root, label)
+	}
 }
 
 // uint64EdgeLengths are value counts around leaf, chunk and progressive segment boundaries.

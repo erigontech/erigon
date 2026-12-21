@@ -172,13 +172,97 @@ func TestPoolAttesterSlashingRetriesFailedPublication(t *testing.T) {
 		sentinel:        &nonNilSentinelClient{},
 		gossipManager:   publisher,
 	}
-	for range 2 {
+	for _, want := range []int{http.StatusInternalServerError, http.StatusOK} {
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
 		handler.PostEthV1BeaconPoolAttesterSlashings(recorder, request)
-		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, want, recorder.Code)
 	}
 	require.Equal(t, 2, calls)
+}
+
+func TestPoolSubmissionsReportFailedPublication(t *testing.T) {
+	publishErr := errors.New("topic not found")
+	for _, tc := range []struct {
+		name        string
+		topic       string
+		status      int
+		failedIndex int
+		post        func(t *testing.T, ctrl *gomock.Controller, gossipManager *gossip_mock.MockGossip) *httptest.ResponseRecorder
+	}{
+		{
+			name:   "voluntary exit",
+			topic:  clgossip.TopicNameVoluntaryExit,
+			status: http.StatusInternalServerError,
+			post: func(t *testing.T, ctrl *gomock.Controller, gossipManager *gossip_mock.MockGossip) *httptest.ResponseRecorder {
+				service := services_mock.NewMockVoluntaryExitService(ctrl)
+				service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(nil)
+				handler := &ApiHandler{logger: log.Root(), voluntaryExitService: service, gossipManager: gossipManager}
+				body, err := json.Marshal(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 7}})
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				handler.PostEthV1BeaconPoolVoluntaryExits(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/voluntary_exits", bytes.NewReader(body)))
+				return recorder
+			},
+		},
+		{
+			name:        "bls to execution change",
+			topic:       clgossip.TopicNameBlsToExecutionChange,
+			status:      http.StatusBadRequest,
+			failedIndex: 1,
+			post: func(t *testing.T, ctrl *gomock.Controller, gossipManager *gossip_mock.MockGossip) *httptest.ResponseRecorder {
+				service := services_mock.NewMockBLSToExecutionChangeService(ctrl)
+				service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(nil).Times(2)
+				handler := &ApiHandler{logger: log.Root(), blsToExecutionChangeService: service, gossipManager: gossipManager}
+				body, err := json.Marshal([]*cltypes.SignedBLSToExecutionChange{
+					{Message: &cltypes.BLSToExecutionChange{ValidatorIndex: 7}},
+					{Message: &cltypes.BLSToExecutionChange{ValidatorIndex: 8}},
+				})
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				handler.PostEthV1BeaconPoolBlsToExecutionChanges(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/bls_to_execution_changes", bytes.NewReader(body)))
+				return recorder
+			},
+		},
+		{
+			name:        "sync committee contribution",
+			topic:       clgossip.TopicNameSyncCommitteeContributionAndProof,
+			status:      http.StatusBadRequest,
+			failedIndex: 1,
+			post: func(t *testing.T, ctrl *gomock.Controller, gossipManager *gossip_mock.MockGossip) *httptest.ResponseRecorder {
+				service := services_mock.NewMockSyncContributionService(ctrl)
+				service.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
+				handler := &ApiHandler{logger: log.Root(), beaconChainCfg: &clparams.MainnetBeaconConfig, syncContributionAndProofsService: service, gossipManager: gossipManager}
+				setDutiesClockEpoch(handler, handler.beaconChainCfg.BellatrixForkEpoch)
+				aggregationBits := make([]byte, cltypes.DefaultSyncCommitteeAggregationBitsSize)
+				aggregationBits[0] = 1
+				body, err := json.Marshal([]*cltypes.SignedContributionAndProof{
+					{Message: &cltypes.ContributionAndProof{Contribution: &cltypes.Contribution{Slot: 1, AggregationBits: aggregationBits}}},
+					{Message: &cltypes.ContributionAndProof{Contribution: &cltypes.Contribution{Slot: 2, AggregationBits: aggregationBits}}},
+				})
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/contribution_and_proofs", bytes.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				handler.PostEthV1ValidatorContributionsAndProofs(recorder, request)
+				return recorder
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			gossipManager := gossip_mock.NewMockGossip(ctrl)
+			published := gossipManager.EXPECT().Publish(gomock.Any(), tc.topic, gomock.Any()).Return(nil).Times(tc.failedIndex)
+			gossipManager.EXPECT().Publish(gomock.Any(), tc.topic, gomock.Any()).Return(publishErr).After(published)
+			recorder := tc.post(t, ctrl, gossipManager)
+			require.Equal(t, tc.status, recorder.Code, recorder.Body.String())
+			if tc.status == http.StatusBadRequest {
+				var resp poolingError
+				require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &resp))
+				require.Equal(t, []poolingFailure{{Index: tc.failedIndex, Message: publishErr.Error()}}, resp.Failures)
+			}
+		})
+	}
 }
 
 func TestPoolAttesterSlashingRejectsDisjointIndices(t *testing.T) {
@@ -622,6 +706,7 @@ func TestPostPoolBodyLimits(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxCommitteesPerSlot = 2
 	cfg.MaxValidatorsPerCommittee = 3
+	committeeSeats := cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee
 	ctrl := gomock.NewController(t)
 	exitService := services_mock.NewMockVoluntaryExitService(ctrl)
 	exitService.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(services.ErrIgnore).AnyTimes()
@@ -633,6 +718,7 @@ func TestPostPoolBodyLimits(t *testing.T) {
 		voluntaryExitService:    exitService,
 		proposerSlashingService: slashingService,
 	}
+	setDutiesClockEpoch(handler, cfg.AltairForkEpoch)
 	exit, err := json.Marshal(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{}})
 	require.NoError(t, err)
 	slashing, err := json.Marshal(&cltypes.ProposerSlashing{
@@ -651,11 +737,11 @@ func TestPostPoolBodyLimits(t *testing.T) {
 	}{
 		{
 			name: "v1 attestations", post: handler.PostEthV1BeaconPoolAttestations, body: emptyList,
-			limit: poolBodyLimit(t, maxAttestationsPerSlot(&cfg), attestationJSONBytes+hexBitlistJSONBytes(cfg.MaxValidatorsPerCommittee)),
+			limit: poolBodyLimit(t, committeeSeats, attestationJSONBytes+hexBitlistJSONBytes(cfg.MaxValidatorsPerCommittee)),
 		},
 		{
 			name: "v2 attestations", post: handler.PostEthV2BeaconPoolAttestations, version: "electra", body: emptyList,
-			limit: poolBodyLimit(t, maxAttestationsPerSlot(&cfg), singleAttestationJSONBytes),
+			limit: poolBodyLimit(t, committeeSeats, singleAttestationJSONBytes),
 		},
 		{
 			name: "voluntary exit", post: handler.PostEthV1BeaconPoolVoluntaryExits, body: exit,
@@ -667,11 +753,11 @@ func TestPostPoolBodyLimits(t *testing.T) {
 		},
 		{
 			name: "bls to execution changes", post: handler.PostEthV1BeaconPoolBlsToExecutionChanges, body: emptyList,
-			limit: int64(poolJSONOverhead + maxBLSToExecutionChangesJSONBytes),
+			limit: poolBodyLimit(t, maxBLSToExecutionChangesPerRequest, blsToExecutionChangeJSONBytes),
 		},
 		{
 			name: "aggregates and proofs", post: handler.PostEthV1ValidatorAggregatesAndProof, body: emptyList,
-			limit: poolBodyLimit(t, cfg.MaxCommitteesPerSlot*cfg.TargetAggregatorsPerCommittee, aggregateAndProofJSONBytes+hexBitlistJSONBytes(maxAttestationsPerSlot(&cfg))),
+			limit: poolBodyLimit(t, cfg.MaxCommitteesPerSlot*cfg.TargetAggregatorsPerCommittee, aggregateAndProofJSONBytes+hexBitlistJSONBytes(committeeSeats)),
 		},
 		{
 			name: "sync committee messages", post: handler.PostEthV1BeaconPoolSyncCommittees, body: emptyList,
@@ -729,6 +815,165 @@ func TestPostPoolAttestationsRejectsUnsupportedLimit(t *testing.T) {
 
 	require.Equal(t, http.StatusInternalServerError, resp.Code)
 	require.Contains(t, resp.Body.String(), "request body limit exceeds supported range")
+}
+
+func TestAggregatesOfSmallCommittees(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	const committeeSize = 31
+	data := &solid.AttestationData{
+		Slot:   cfg.ElectraForkEpoch * cfg.SlotsPerEpoch,
+		Target: solid.Checkpoint{Epoch: cfg.ElectraForkEpoch},
+	}
+	var batch []*cltypes.SignedAggregateAndProof
+	for index := range cfg.MaxCommitteesPerSlot * committeeSize {
+		proof := common.Bytes96{byte(index)}
+		require.True(t, state.IsAggregator(&cfg, committeeSize, proof))
+		single := solid.SingleAttestation{CommitteeIndex: index / committeeSize, AttesterIndex: index, Data: data}
+		aggregate, err := single.ToAttestation(int(index%committeeSize), committeeSize, int(cfg.MaxCommitteesPerSlot), &cfg)
+		require.NoError(t, err)
+		batch = append(batch, &cltypes.SignedAggregateAndProof{
+			Message: &cltypes.AggregateAndProof{AggregatorIndex: index, Aggregate: aggregate, SelectionProof: proof},
+		})
+	}
+
+	body, err := json.Marshal(batch)
+	require.NoError(t, err)
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+	items, err := handler.decodeSignedAggregatesAndProofs(httptest.NewRecorder(), req)
+	require.NoError(t, err)
+	require.Len(t, items, 124)
+}
+
+func TestAggregateJSONListCount(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxCommitteesPerSlot = 2
+	cfg.TargetAggregatorsPerCommittee = 3
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+	const item = `{"message":{"aggregator_index":"1"}}`
+	const maxItems = 12
+	atLimit := "[" + strings.Repeat(item+",", maxItems-1) + item
+
+	for _, tc := range []struct {
+		name, suffix, wantError string
+	}{
+		{"at limit", "]", ""},
+		{"one more", "," + item + "]", "at most 12"},
+		{"count checked before decoding next item", `,{"signature":"invalid"}]`, "at most 12"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(atLimit+tc.suffix))
+			items, err := handler.decodeSignedAggregatesAndProofs(httptest.NewRecorder(), req)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Nil(t, items)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, items, maxItems)
+		})
+	}
+}
+
+func TestPostPoolBatchItemLimits(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxCommitteesPerSlot = 2
+	cfg.MaxValidatorsPerCommittee = 3
+	cfg.SyncCommitteeSize = 32
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+	setDutiesClockEpoch(handler, cfg.AltairForkEpoch)
+
+	attestation := &solid.Attestation{
+		AggregationBits: solid.BitlistFromBytes([]byte{0x03}, int(cfg.MaxValidatorsPerCommittee)),
+		Data:            &solid.AttestationData{},
+	}
+	single := &solid.SingleAttestation{Data: &solid.AttestationData{}}
+	change := &cltypes.SignedBLSToExecutionChange{Message: &cltypes.BLSToExecutionChange{}}
+	contribution := &cltypes.SignedContributionAndProof{Message: &cltypes.ContributionAndProof{
+		Contribution: &cltypes.Contribution{AggregationBits: make([]byte, cfg.SyncCommitteeAggregationBitsSize())},
+	}}
+
+	for _, tc := range []struct {
+		name, version string
+		item          any
+		maxItems      int
+		post          http.HandlerFunc
+	}{
+		{"v1 attestations", "", attestation, 6, handler.PostEthV1BeaconPoolAttestations},
+		{"v2 attestations", "electra", single, 6, handler.PostEthV2BeaconPoolAttestations},
+		{"bls to execution changes", "", change, maxBLSToExecutionChangesPerRequest, handler.PostEthV1BeaconPoolBlsToExecutionChanges},
+		{"sync committee messages", "", &cltypes.SyncCommitteeMessage{}, 32, handler.PostEthV1BeaconPoolSyncCommittees},
+		{"contributions and proofs", "", contribution, 32, handler.PostEthV1ValidatorContributionsAndProofs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item, err := json.Marshal(tc.item)
+			require.NoError(t, err)
+			// The decoder must check the count before parsing the malformed extra item.
+			body := "[" + strings.Repeat(string(item)+",", tc.maxItems) + "{]"
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+			req.Header.Set("Eth-Consensus-Version", tc.version)
+			resp := httptest.NewRecorder()
+			tc.post(resp, req)
+			require.Equal(t, http.StatusBadRequest, resp.Code)
+			require.Contains(t, resp.Body.String(), fmt.Sprintf("request allows at most %d items", tc.maxItems))
+		})
+	}
+}
+
+func TestDecodeJSONListFraming(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       bool
+	}{
+		{"null list", "null", true},
+		{"empty list", "[]", true},
+		{"trailing whitespace", "[1]\t\r\n ", true},
+		{"missing end", "[1", false},
+		{"wrong end", "[1}", false},
+		{"trailing comma at item cap", "[1,2, ]", false},
+		{"missing comma at item cap", "[1,2 3]", false},
+		{"second value", "[]{}", false},
+		{"incomplete trailing value", `[]"`, false},
+		{"non-JSON whitespace", "[]\u00a0", false},
+		{"top-level scalar", "1", false},
+		{"top-level object", "{}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(tc.body))
+			items, err := decodeJSONList[int](httptest.NewRecorder(), req, 16, 2)
+			if !tc.want {
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), "request allows at most")
+				require.Nil(t, items)
+				return
+			}
+			require.NoError(t, err)
+			encoded, err := json.Marshal(items)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.body, string(encoded))
+		})
+	}
+}
+
+func TestDecodeJSONListErrors(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"empty body", "", "unexpected end of JSON input"},
+		{"whitespace only", " \t\r\n", "unexpected end of JSON input"},
+		{"byte limit before first token", strings.Repeat(" ", 17), "request body too large"},
+		{"byte limit at item cap", "[1,2" + strings.Repeat(" ", 16) + "]", "request body too large"},
+		{"byte limit after separator", "[1,2," + strings.Repeat(" ", 16) + "3]", "request body too large"},
+		{"extra item", `[1,2,"`, "request allows at most 2 items"},
+		{"truncated at item cap", "[1,2", "unexpected end of JSON input"},
+		{"null item", "[1,null]", "element at index 1 is null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(tc.body))
+			items, err := decodeJSONList[int](httptest.NewRecorder(), req, 16, 2)
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, items)
+		})
+	}
 }
 
 func TestPostValidatorAggregatesAndProofsRejectsOverflowingLimit(t *testing.T) {
@@ -812,9 +1057,8 @@ func TestPoolJSONElementBudgets(t *testing.T) {
 	}
 }
 
-// TestPoolBodyLimitElementCounts pins the element counts behind the pool body limits on the mainnet
-// configuration: TestPostPoolBodyLimits uses a single-validator config and derives its expectations from the
-// same helpers as production, so a wrong count factor would not fail it.
+// Mainnet batches of attestations or BLS-to-execution changes must fit at their item caps in compact JSON.
+// Use independent item counts so a missing factor in the handler cannot also lower the expected size.
 func TestPoolBodyLimitElementCounts(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	perSlot := cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee
@@ -852,9 +1096,9 @@ func TestPoolBodyLimitElementCounts(t *testing.T) {
 
 	change, err := json.Marshal(&cltypes.SignedBLSToExecutionChange{Message: &cltypes.BLSToExecutionChange{ValidatorIndex: math.MaxUint64}})
 	require.NoError(t, err)
-	require.Equal(t, uint64(16384*blsToExecutionChangeJSONBytes), uint64(maxBLSToExecutionChangesJSONBytes),
+	require.Equal(t, 16384, maxBLSToExecutionChangesPerRequest,
 		"the BLS-to-execution-change limit is chosen, not derived from a protocol maximum")
-	require.GreaterOrEqual(t, int64(maxBLSToExecutionChangesJSONBytes), int64(16384)*int64(len(change)),
+	require.GreaterOrEqual(t, poolBodyLimit(t, maxBLSToExecutionChangesPerRequest, blsToExecutionChangeJSONBytes), int64(16384)*int64(len(change)),
 		"16384 changes must fit at their compact JSON size")
 }
 
@@ -957,9 +1201,16 @@ func TestPoolProposerSlashingDoesNotPublishIgnored(t *testing.T) {
 	require.NoError(t, err)
 	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(services.ErrIgnore).Times(1)
 	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	opPool := pool.NewOperationsPool(&clparams.MainnetBeaconConfig)
+	otherProposer := &cltypes.ProposerSlashing{
+		Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{ProposerIndex: 1}},
+		Header2: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{ProposerIndex: 1}},
+	}
+	opPool.ProposerSlashingsPool.Insert(pool.ComputeKeyForProposerSlashing(otherProposer), otherProposer)
 	handler := &ApiHandler{
 		logger:                  log.Root(),
 		sentinel:                &nonNilSentinelClient{},
+		operationsPool:          opPool,
 		proposerSlashingService: service,
 		gossipManager:           gossipManager,
 	}
@@ -969,6 +1220,64 @@ func TestPoolProposerSlashingDoesNotPublishIgnored(t *testing.T) {
 	handler.PostEthV1BeaconPoolProposerSlashings(recorder, request)
 
 	require.Equal(t, http.StatusOK, recorder.Code)
+}
+
+func TestPoolProposerSlashingRetryOfSameProposerRepublishesPooled(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	_, st, _ := tests.GetBellatrixRandom()
+	key, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
+	st.SetValidatorAtIndex(0, solid.NewValidatorFromParameters(pubkey, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch))
+	domain, err := st.GetDomain(cfg.DomainBeaconProposer, state.Epoch(st))
+	require.NoError(t, err)
+	sign := func(root common.Hash) *cltypes.SignedBeaconBlockHeader {
+		header := &cltypes.BeaconBlockHeader{Slot: st.Slot(), ProposerIndex: 0, BodyRoot: root}
+		signingRoot, err := fork.ComputeSigningRoot(header, domain)
+		require.NoError(t, err)
+		return &cltypes.SignedBeaconBlockHeader{Header: header, Signature: common.Bytes96(key.Sign(signingRoot[:]).Bytes())}
+	}
+	h1, h2, h3 := sign(common.Hash{1}), sign(common.Hash{2}), sign(common.Hash{3})
+	pooled := &cltypes.ProposerSlashing{Header1: h1, Header2: h2}
+	pooledSSZ, err := pooled.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	opPool := pool.NewOperationsPool(&cfg)
+	var published [][]byte
+	gossipManager := gossip_mock.NewMockGossip(gomock.NewController(t))
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameProposerSlashing, gomock.Any()).DoAndReturn(func(_ context.Context, _ string, data []byte) error {
+		published = append(published, data)
+		if len(published) == 1 {
+			return errors.New("topic not found")
+		}
+		return nil
+	}).AnyTimes()
+	handler := &ApiHandler{
+		logger:                  log.Root(),
+		sentinel:                &nonNilSentinelClient{},
+		operationsPool:          opPool,
+		proposerSlashingService: services.NewProposerSlashingService(opPool, syncedData, &cfg, nil, beaconevents.NewEventEmitter()),
+		gossipManager:           gossipManager,
+	}
+	for _, tc := range []struct {
+		slashing *cltypes.ProposerSlashing
+		want     int
+	}{
+		{slashing: pooled, want: http.StatusInternalServerError},
+		{slashing: &cltypes.ProposerSlashing{Header1: h2, Header2: h1}, want: http.StatusOK},
+		{slashing: &cltypes.ProposerSlashing{Header1: h1, Header2: h3}, want: http.StatusOK},
+		{slashing: pooled, want: http.StatusOK},
+	} {
+		body, err := json.Marshal(tc.slashing)
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolProposerSlashings(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/proposer_slashings", bytes.NewReader(body)))
+		require.Equal(t, tc.want, recorder.Code, recorder.Body.String())
+	}
+	require.Equal(t, [][]byte{pooledSSZ, pooledSSZ, pooledSSZ, pooledSSZ}, published)
 }
 
 func TestPoolOperationsReportUnavailableWithoutState(t *testing.T) {
@@ -1066,6 +1375,73 @@ func TestPoolVoluntaryExitRepublishesPooledExitWhenIgnored(t *testing.T) {
 	handler.PostEthV1BeaconPoolVoluntaryExits(recorder, request)
 
 	require.Equal(t, http.StatusOK, recorder.Code)
+}
+
+func TestPoolVoluntaryExitRepublishesAfterPoolEviction(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.ShardCommitteePeriod = 0
+	_, st, _ := tests.GetBellatrixRandom()
+	key, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
+	validator := solid.NewValidatorFromParameters(pubkey, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+	st.ValidatorSet().Set(0, validator)
+	require.NoError(t, st.SetSlot(100*cfg.SlotsPerEpoch))
+
+	domain, err := st.GetDomain(cfg.DomainVoluntaryExit, 1)
+	require.NoError(t, err)
+	exit := &cltypes.VoluntaryExit{Epoch: 1, ValidatorIndex: 0}
+	root, err := fork.ComputeSigningRoot(exit, domain)
+	require.NoError(t, err)
+	signed := &cltypes.SignedVoluntaryExit{VoluntaryExit: exit, Signature: common.Bytes96(key.Sign(root[:]).Bytes())}
+	body, err := json.Marshal(signed)
+	require.NoError(t, err)
+
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	opPool := &pool.OperationsPool{
+		VoluntaryExitsPool: pool.NewOperationPool[uint64, *cltypes.SignedVoluntaryExit](1, "voluntaryExitsPool"),
+	}
+	verifier := services.NewBatchSignatureVerifier(t.Context(), nil)
+	service := services.NewVoluntaryExitService(
+		*opPool,
+		beaconevents.NewEventEmitter(),
+		syncedData,
+		&cfg,
+		eth_clock.NewEthereumClockWithNow(0, st.GenesisValidatorsRoot(), &cfg, func() time.Time {
+			return time.Unix(int64(100*cfg.SlotsPerEpoch*cfg.SecondsPerSlot), 0)
+		}),
+		verifier,
+	)
+	ctrl := gomock.NewController(t)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	encoded, err := signed.EncodeSSZ(nil)
+	require.NoError(t, err)
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameVoluntaryExit, encoded).Return(nil).Times(2)
+	handler := &ApiHandler{
+		logger:               log.Root(),
+		operationsPool:       *opPool,
+		voluntaryExitService: service,
+		gossipManager:        gossipManager,
+	}
+	post := func() int {
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolVoluntaryExits(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/voluntary_exits", bytes.NewReader(body)))
+		return recorder.Code
+	}
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.VoluntaryExitsPool.Has(0))
+	require.True(t, opPool.VoluntaryExitsPool.Insert(1, &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 1}}))
+	require.False(t, opPool.VoluntaryExitsPool.Has(0))
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.VoluntaryExitsPool.Has(0))
+	require.True(t, opPool.VoluntaryExitsPool.Insert(2, &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 2}}))
+	require.False(t, opPool.VoluntaryExitsPool.Has(0))
+	gossipMsg := &services.SignedVoluntaryExitForGossip{SignedVoluntaryExit: signed}
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, gossipMsg), services.ErrIgnore)
 }
 
 func TestPoolVoluntaryExits(t *testing.T) {
@@ -1269,6 +1645,66 @@ func TestPoolBlsToExecutionChangesValidatesKnownChanges(t *testing.T) {
 			require.Equal(t, []*cltypes.SignedBLSToExecutionChange{pooled}, opPool.BLSToExecutionChangesPool.Raw())
 		})
 	}
+}
+
+func TestPoolBlsToExecutionChangesRepublishesAfterPoolEviction(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	_, st, _ := tests.GetCapellaRandom()
+	key, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
+	hashed := crypto.Sha256(pubkey[:])
+	credentials := common.Hash{byte(cfg.BLSWithdrawalPrefixByte)}
+	copy(credentials[1:], hashed[1:])
+	st.ValidatorSet().SetWithdrawalCredentialForValidatorAtIndex(0, credentials)
+	domain, err := fork.ComputeDomain(cfg.DomainBLSToExecutionChange[:], utils.Uint32ToBytes4(uint32(cfg.GenesisForkVersion)), st.GenesisValidatorsRoot())
+	require.NoError(t, err)
+	message := &cltypes.BLSToExecutionChange{ValidatorIndex: 0, From: pubkey, To: common.Address{0xab}}
+	root, err := fork.ComputeSigningRoot(message, domain)
+	require.NoError(t, err)
+	change := &cltypes.SignedBLSToExecutionChange{Message: message, Signature: common.Bytes96(key.Sign(root[:]).Bytes())}
+	body, err := json.Marshal([]*cltypes.SignedBLSToExecutionChange{change})
+	require.NoError(t, err)
+
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	opPool := &pool.OperationsPool{
+		BLSToExecutionChangesPool: pool.NewOperationPool[common.Bytes96, *cltypes.SignedBLSToExecutionChange](1, "blsToExecutionChangesPool"),
+	}
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetCurrentEpoch().Return(cfg.CapellaForkEpoch).AnyTimes()
+	verifier := services.NewBatchSignatureVerifier(t.Context(), nil)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	encoded, err := change.EncodeSSZ(nil)
+	require.NoError(t, err)
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameBlsToExecutionChange, encoded).Return(nil).Times(2)
+	service := services.NewBLSToExecutionChangeService(*opPool, beaconevents.NewEventEmitter(), syncedData, &cfg, clock, verifier)
+	handler := &ApiHandler{
+		operationsPool:              *opPool,
+		blsToExecutionChangeService: service,
+		gossipManager:               gossipManager,
+	}
+	post := func() int {
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolBlsToExecutionChanges(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/bls_to_execution_changes", bytes.NewReader(body)))
+		return recorder.Code
+	}
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+	otherKey := common.Bytes96{99}
+	require.True(t, opPool.BLSToExecutionChangesPool.Insert(otherKey, &cltypes.SignedBLSToExecutionChange{Signature: otherKey}))
+	require.False(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+
+	require.Equal(t, http.StatusOK, post())
+	require.True(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+	thirdKey := common.Bytes96{100}
+	require.True(t, opPool.BLSToExecutionChangesPool.Insert(thirdKey, &cltypes.SignedBLSToExecutionChange{Signature: thirdKey}))
+	require.False(t, opPool.BLSToExecutionChangesPool.Has(change.Signature))
+	gossipMsg := &services.SignedBLSToExecutionChangeForGossip{SignedBLSToExecutionChange: change}
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, gossipMsg), services.ErrIgnore)
 }
 
 func TestPoolBlsToExecutionChangesWithBellatrixHead(t *testing.T) {
@@ -1606,6 +2042,14 @@ func TestPoolAggregatesAndProofsDoesNotPublishIgnoredAggregate(t *testing.T) {
 }
 
 func TestPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T) {
+	for _, known := range []error{services.ErrAggregatorAlreadyKnown, services.ErrAggregateAlreadyCovered} {
+		t.Run(known.Error(), func(t *testing.T) {
+			testPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t, known)
+		})
+	}
+}
+
+func testPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T, known error) {
 	ctrl := gomock.NewController(t)
 	service := services_mock.NewMockAggregateAndProofService(ctrl)
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
@@ -1632,7 +2076,7 @@ func TestPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T) {
 	require.NoError(t, err)
 
 	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(
-		fmt.Errorf("%w: %w", services.ErrIgnore, services.ErrAggregatorAlreadyKnown),
+		fmt.Errorf("%w: %w", services.ErrIgnore, known),
 	)
 	handler := &ApiHandler{
 		logger:                    log.Root(),

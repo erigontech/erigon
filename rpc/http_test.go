@@ -56,13 +56,14 @@ func confirmStatusCode(t *testing.T, got, want int) {
 	t.Fatalf("response status code: got %d, want %d", got, want)
 }
 
-func confirmRequestValidationCode(t *testing.T, method, contentType, body string, expectedStatusCode int) {
+func confirmRequestValidationCode(t *testing.T, method, contentType string, contentLength int64, expectedStatusCode int) {
 	t.Helper()
-	request := httptest.NewRequestWithContext(t.Context(), method, "http://url.com", strings.NewReader(body))
+	request := httptest.NewRequestWithContext(t.Context(), method, "http://url.com", nil)
+	request.ContentLength = contentLength
 	if len(contentType) > 0 {
 		request.Header.Set("Content-Type", contentType)
 	}
-	code, err := validateRequest(request)
+	code, err := validateRequest(request, MaxRequestContentLength)
 	if code == 0 {
 		if err != nil {
 			t.Errorf("validation: got error %v, expected nil", err)
@@ -74,25 +75,23 @@ func confirmRequestValidationCode(t *testing.T, method, contentType, body string
 }
 
 func TestHTTPErrorResponseWithDelete(t *testing.T) {
-	confirmRequestValidationCode(t, http.MethodDelete, contentType, "", http.StatusMethodNotAllowed)
+	confirmRequestValidationCode(t, http.MethodDelete, contentType, 0, http.StatusMethodNotAllowed)
 }
 
 func TestHTTPErrorResponseWithPut(t *testing.T) {
-	confirmRequestValidationCode(t, http.MethodPut, contentType, "", http.StatusMethodNotAllowed)
+	confirmRequestValidationCode(t, http.MethodPut, contentType, 0, http.StatusMethodNotAllowed)
 }
 
 func TestHTTPErrorResponseWithMaxContentLength(t *testing.T) {
-	body := make([]rune, MaxRequestContentLength+1)
-	confirmRequestValidationCode(t,
-		http.MethodPost, contentType, string(body), http.StatusRequestEntityTooLarge)
+	confirmRequestValidationCode(t, http.MethodPost, contentType, MaxRequestContentLength+1, http.StatusRequestEntityTooLarge)
 }
 
 func TestHTTPErrorResponseWithEmptyContentType(t *testing.T) {
-	confirmRequestValidationCode(t, http.MethodPost, "", "", http.StatusUnsupportedMediaType)
+	confirmRequestValidationCode(t, http.MethodPost, "", 0, http.StatusUnsupportedMediaType)
 }
 
 func TestHTTPErrorResponseWithValidRequest(t *testing.T) {
-	confirmRequestValidationCode(t, http.MethodPost, contentType, "", 0)
+	confirmRequestValidationCode(t, http.MethodPost, contentType, 0, 0)
 }
 
 func confirmHTTPRequestYieldsStatusCode(t *testing.T, method, contentType, body string, expectedStatusCode int) {
@@ -656,7 +655,7 @@ func (r *chunkReader) Read(p []byte) (int, error) {
 // lying sizes, and the final buffer bound for a true size.
 func TestReadAllBodyLarge(t *testing.T) {
 	lim := int(smallBodyLimit)
-	for _, n := range []int{lim - 1, lim, lim + 1, 2*lim - 1, 2 * lim, 2*lim + 1, 4 * lim, 5*lim + 300_000, 1 << 25} {
+	for _, n := range []int{lim - 1, lim, lim + 1, 2*lim - 1, 2 * lim, 2*lim + 1, 4 * lim, 5*lim + 300_000, 8 * lim} {
 		want := make([]byte, n)
 		for i := range want {
 			want[i] = byte(i * 7)
@@ -1009,7 +1008,7 @@ func TestHTTPRequestValidationContentTypes(t *testing.T) {
 		{"text/plain", http.StatusUnsupportedMediaType},
 	} {
 		t.Run(tc.contentType, func(t *testing.T) {
-			confirmRequestValidationCode(t, http.MethodPost, tc.contentType, "", tc.want)
+			confirmRequestValidationCode(t, http.MethodPost, tc.contentType, 0, tc.want)
 		})
 	}
 }
