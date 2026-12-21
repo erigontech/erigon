@@ -199,6 +199,7 @@ func TestCreateBloomMatchesAdd(t *testing.T) {
 		}
 		receipts = append(receipts, receipt)
 	}
+	got := CreateBloom(receipts) // first, while the keccak cache misses the inputs
 	var want Bloom
 	for _, receipt := range receipts {
 		for _, l := range receipt.Logs {
@@ -208,5 +209,6 @@ func TestCreateBloomMatchesAdd(t *testing.T) {
 			}
 		}
 	}
+	require.Equal(t, want, got)
 	require.Equal(t, want, CreateBloom(receipts))
 }
