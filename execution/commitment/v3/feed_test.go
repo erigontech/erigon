@@ -28,8 +28,8 @@ import (
 
 // feedKeys mixes accounts, runs of slots under one address and an account followed by its own slots, with runs
 // longer than one hash batch.
-func feedKeys(n int) []feedEntry {
-	rng := rand.New(rand.NewSource(1))
+func feedKeys(n int, seed int64) []feedEntry {
+	rng := rand.New(rand.NewSource(seed))
 	items := make([]feedEntry, 0, n)
 	addr := make([]byte, 20)
 	for len(items) < n {
@@ -48,7 +48,7 @@ func feedKeys(n int) []feedEntry {
 
 func TestHashFeedMatchesKeyToHexNibbleHash(t *testing.T) {
 	for _, workers := range []int{1, 4} {
-		items := feedKeys(3 * hashParallelMin)
+		items := feedKeys(3*hashParallelMin, 1)
 		hashFeed(items, workers)
 		for i, e := range items {
 			require.Equal(t, commitment.KeyToHexNibbleHash([]byte(e.plainKey)), e.hashedKey, "workers %d, item %d", workers, i)

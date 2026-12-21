@@ -26,6 +26,7 @@ import (
 	keccak "github.com/erigontech/fastkeccak"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
@@ -55,33 +56,46 @@ func hashFeed(items []feedEntry, workers int) {
 
 const hashBatch = 64
 
-// hashFeedBatch hashes the keys of up to hashBatch items in one keccak.SumMany256 call. A run of keys under one
-// address hashes the address once.
+// hashFeedBatch hashes the keys of up to hashBatch items. Inputs the keccak cache misses are hashed in one
+// keccak.SumMany256 call; a run of keys under one address hashes the address once.
 func hashFeedBatch(items []feedEntry) {
 	var (
-		msgs     [2 * hashBatch][]byte
-		hashes   [2 * hashBatch][32]byte
-		addrAt   [hashBatch]int
-		slotAt   [hashBatch]int
-		n        int
-		prevAddr []byte
+		hashes         [2 * hashBatch]common.Hash
+		misses         [2 * hashBatch][]byte
+		missAt         [2 * hashBatch]int
+		missHashes     [2 * hashBatch][32]byte
+		addrAt, slotAt [hashBatch]int
+		n, m           int
+		prevAddr       []byte
 	)
+	hash := func(d []byte) int {
+		if h, ok := crypto.Keccak256Cached(d); ok {
+			hashes[n] = h
+		} else {
+			misses[m], missAt[m] = d, n
+			m++
+		}
+		n++
+		return n - 1
+	}
 	for i := range items {
 		key := common.ToBytesZeroCopy(items[i].plainKey)
 		addr := key[:min(len(key), length.Addr)]
-		if i == 0 || !bytes.Equal(addr, prevAddr) {
-			msgs[n], addrAt[i] = addr, n
-			n++
-		} else {
+		if i > 0 && bytes.Equal(addr, prevAddr) {
 			addrAt[i] = addrAt[i-1]
+		} else {
+			addrAt[i] = hash(addr)
 		}
 		prevAddr = addr
 		if len(key) > length.Addr {
-			msgs[n], slotAt[i] = key[length.Addr:], n
-			n++
+			slotAt[i] = hash(key[length.Addr:])
 		}
 	}
-	keccak.SumMany256(msgs[:n], hashes[:n])
+	keccak.SumMany256(misses[:m], missHashes[:m])
+	for j := range m {
+		hashes[missAt[j]] = missHashes[j]
+		crypto.Keccak256CachePut(misses[j], missHashes[j])
+	}
 	for i := range items {
 		if len(items[i].plainKey) <= length.Addr {
 			items[i].hashedKey = make([]byte, 64)
