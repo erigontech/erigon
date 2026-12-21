@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"time"
 
 	"github.com/holiman/uint256"
 	"google.golang.org/grpc/codes"
@@ -67,7 +66,8 @@ import (
 // 5.0.0 - replace AAValidation with FrameValidation
 // 5.0.1 - ack logs and receipts filter requests that set ack (opt-in, so a patch bump)
 // 5.1.0 - add FrameValidationReply.signers
-var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 1, Patch: 0}
+// 5.2.0 - remove FrameValidationReply.proxy_dependencies
+var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 2, Patch: 0}
 
 type EthBackendServer struct {
 	remoteproto.UnimplementedETHBACKENDServer // must be embedded to have forward compatible implementations.
@@ -582,8 +582,7 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 	// block. Its context must account for fee changes and fork activation.
 	blockContext := protocol.NewEVMBlockContext(header, noBlockHash, nil, accounts.ZeroAddress, s.chainConfig)
 	blockContext.BlockNumber++
-	blockContext.SlotNumber = protocol.FrameValidationSlot(header.SlotNumber)
-	blockContext.Time = max(header.Time+s.chainConfig.SecondsPerSlot(), uint64(time.Now().Unix()))
+	blockContext.Time = protocol.FrameValidationTime(s.chainConfig, header.Time)
 	if header.BaseFee != nil {
 		blockContext.BaseFee = *misc.CalcBaseFee(s.chainConfig, header)
 	}
@@ -640,9 +639,8 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 		Valid: true, Payer: gointerfaces.ConvertAddressToH160(result.Payer),
 		MaxCost: gointerfaces.ConvertUint256IntToH256(&result.MaxCost), PayerBalance: gointerfaces.ConvertUint256IntToH256(&result.PayerBalance),
 		Paymaster: result.Paymaster, Deadline: result.Deadline, CreationNonces: creationNonces,
-		Dependencies:      common.SliceMap(result.Dependencies, toH160),
-		ProxyDependencies: common.SliceMap(result.ProxyDependencies, toH160),
-		Signers:           signers,
+		Dependencies: common.SliceMap(result.Dependencies, toH160),
+		Signers:      signers,
 	}, nil
 }
 

@@ -54,6 +54,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	"github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/registry"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
@@ -183,6 +184,12 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 			if err := s.UpgradeToGloas(); err != nil {
 				return err
 			}
+		case clparams.HezeVersion:
+			if err := s.UpgradeToHeze(); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("no genesis state upgrade to version %d", v)
 		}
 	}
 	return nil
@@ -397,10 +404,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	go forkChoice.RunNextEpochPrecompute(ctx)
 	bls.SetEnabledCaching(true)
 
-	forkDigest, err := ethClock.CurrentForkDigest()
-	if err != nil {
-		return err
-	}
 	activeIndicies := state.GetActiveValidatorsIndices(state.Slot() / beaconConfig.SlotsPerEpoch)
 
 	// Parse --caplin.nat into a NAT interface so both P2P managers advertise the correct
@@ -442,6 +445,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
+	das.InitEarliestAvailableSlot(peerDasState, columnStorage, beaconConfig, &config, ethClock.GetCurrentSlot())
 	var envelopeRebuilder interface {
 		handlers.EnvelopeRebuilder
 		Rebuild(context.Context, *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error)
@@ -486,7 +490,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			// us for head_root/head_slot mismatch (-20 score, eventually banned).
 			anchorRoot := forkChoice.AnchorRoot()
 			return &cltypes.Status{
-				ForkDigest:     forkDigest,
 				FinalizedRoot:  anchorRoot,
 				FinalizedEpoch: forkChoice.FinalizedCheckpoint().Epoch,
 				HeadSlot:       0,
@@ -514,13 +517,22 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	blobService := services.NewBlobSidecarService(ctx, beaconConfig, forkChoice, syncedDataManager, ethClock, emitters, false)
 	dataColumnSidecarService := services.NewDataColumnSidecarService(ctx, beaconConfig, ethClock, forkChoice, syncedDataManager, columnStorage, emitters, gossipManager)
 	peerDas.SetColumnPublisher(dataColumnSidecarService.PublishColumns)
-	blockService := services.NewBlockService(ctx, indexDB, forkChoice, engine, dataColumnSidecarService, syncedDataManager, ethClock, beaconConfig, emitters)
+	blockService := services.NewBlockService(ctx, indexDB, forkChoice, engine, dataColumnSidecarService, syncedDataManager, ethClock, beaconConfig, emitters, func(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		validateBlock := network.NewEnvelopeBlockValidator(beaconConfig, forkChoice.GetBlock)
+		envelopes, err := network.RequestEnvelopesFrantically(ctx, beaconRpc, [][32]byte{root}, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+			if err := validateBlock(envelope); err != nil {
+				return err
+			}
+			return validate(envelope)
+		}, nil)
+		return envelopes[root], err
+	})
 	syncCommitteeMessagesService := services.NewSyncCommitteeMessagesService(beaconConfig, ethClock, syncedDataManager, syncContributionPool, batchSignatureVerifier, false)
 	attestationService := services.NewAttestationService(ctx, forkChoice, aggregationPool, ethClock, syncedDataManager, beaconConfig, networkConfig, emitters, batchSignatureVerifier, config.EnableFastConfirmation)
 	syncContributionService := services.NewSyncContributionService(syncedDataManager, beaconConfig, syncContributionPool, ethClock, emitters, batchSignatureVerifier, validatorParameters, false)
-	aggregateAndProofService := services.NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, ethClock, beaconConfig, pool, false, batchSignatureVerifier, config.EnableFastConfirmation)
+	aggregateAndProofService := services.NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, ethClock, beaconConfig, networkConfig, pool, false, batchSignatureVerifier, config.EnableFastConfirmation)
 	voluntaryExitService := services.NewVoluntaryExitService(pool, emitters, syncedDataManager, beaconConfig, ethClock, batchSignatureVerifier)
-	blsToExecutionChangeService := services.NewBLSToExecutionChangeService(pool, emitters, syncedDataManager, beaconConfig, batchSignatureVerifier)
+	blsToExecutionChangeService := services.NewBLSToExecutionChangeService(pool, emitters, syncedDataManager, beaconConfig, ethClock, batchSignatureVerifier)
 	proposerSlashingService := services.NewProposerSlashingService(pool, syncedDataManager, beaconConfig, ethClock, emitters)
 	attesterSlashingService := services.NewAttesterSlashingService(forkChoice)
 	executionPayloadService := services.NewExecutionPayloadService(ctx, syncedDataManager, forkChoice, ethClock, beaconConfig, emitters, gossipManager)
@@ -530,6 +542,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	registry.RegisterGossipServices(
 		gossipManager,
 		forkChoice,
+		syncedDataManager.SelectedHeadMatchesPublished,
 		ethClock,
 		beaconConfig,
 		syncedDataManager.ActiveValidatorCount,
@@ -595,12 +608,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return err
 	}
 
-	vTables := state_accessors.NewStaticValidatorTable()
-	// Read the current table
-	if config.ArchiveStates {
-		if err := state_accessors.ReadValidatorsTable(tx, vTables); err != nil {
-			return err
-		}
+	vTables, err := state_accessors.LoadStaticValidatorTable(tx, config.ArchiveStates, antiquary.StateHistoryEnabled(config.ArchiveStates, config.ArchiveBlocks, beaconConfig))
+	if err != nil {
+		return err
 	}
 	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
 	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.ArchiveStates, config.ArchiveBlocks, config.ArchiveBlobs, config.SnapshotGenerationEnabled, snBuildSema)
@@ -669,6 +679,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			payloadAttestationService,
 			proposerPreferencesService,
 			envelopeRebuilder,
+			p2p.PeerHeads(),
 		)
 		apiHandler.StartPayloadPreparation(ctx)
 		apiHandler.StartPayloadAttributes(ctx)
@@ -708,6 +719,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	sync := stages.ConsensusClStages()
 
 	logger.Info("[Caplin] starting clstages loop")
+	go stages.RunStallProbe(ctx, stageCfg)
 	err = sync.StartWithStage(ctx, "DownloadHistoricalBlocks", logger, stageCfg)
 	logger.Info("[Caplin] exiting clstages loop")
 	if err != nil {

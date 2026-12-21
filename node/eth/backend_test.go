@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -180,6 +181,22 @@ func TestSetUpBlockReaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tc.wantErr)
 			require.ErrorContains(t, err, "`rm -rf '"+dirs.Chaindata+"'`")
+		})
+	}
+}
+
+func TestCommitmentHistoryMismatchReportsStoredSetting(t *testing.T) {
+	for _, stored := range []bool{false, true} {
+		t.Run(strconv.FormatBool(stored), func(t *testing.T) {
+			_, tx := mdbxtest.NewTestTx(t)
+			require.NoError(t, rawdb.WriteDBCommitmentHistoryEnabled(tx, stored))
+			err := checkAndSetCommitmentHistoryFlag(tx, datadir.Dirs{}, &ethconfig.Config{KeepExecutionProofs: !stored})
+			require.ErrorContains(t, err, "--prune.include-commitment-history="+strconv.FormatBool(stored))
+			if stored {
+				require.NotContains(t, err.Error(), "--prune.commitment-history.distance")
+			} else {
+				require.ErrorContains(t, err, "without --prune.commitment-history.distance")
+			}
 		})
 	}
 }

@@ -314,6 +314,8 @@ type getPayloadStubModule struct {
 
 func (s *getPayloadStubModule) AddSendersRecovery(common.Hash, *exec.SendersRecovery) {}
 
+func (s *getPayloadStubModule) SenderCache() *types.SenderCache { return nil }
+
 func (s *getPayloadStubModule) GetAssembledBlock(ctx context.Context, payloadID uint64) (execmodule.AssembledBlockResult, error) {
 	return s.getAssembledBlockFunc(ctx, payloadID)
 }
@@ -322,11 +324,19 @@ func (s *getPayloadStubModule) InsertBlocks(_ context.Context, _ []*types.Block)
 	panic("not implemented")
 }
 
+func (s *getPayloadStubModule) InsertBlockWithCheck(context.Context, *types.Block, func() error) (execmodule.ExecutionStatus, error) {
+	panic("not implemented")
+}
+
 func (s *getPayloadStubModule) ValidateChain(_ context.Context, _ *types.Block) (execmodule.ValidationResult, error) {
 	panic("not implemented")
 }
 
-func (s *getPayloadStubModule) UpdateForkChoice(_ context.Context, _, _, _ common.Hash) (execmodule.ForkChoiceResult, error) {
+func (s *getPayloadStubModule) ScheduleBadBlockPurge(common.Hash, uint64) {
+	panic("not implemented")
+}
+
+func (s *getPayloadStubModule) UpdateForkChoice(_ context.Context, _, _, _ common.Hash, _ ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	panic("not implemented")
 }
 

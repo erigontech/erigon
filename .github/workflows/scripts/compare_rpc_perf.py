@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compare the rpc_perf JSON reports of several clients as a Markdown summary.
 
-Reads every ``<client>-<label>-result.json`` under ``--results-dir`` and prints an
+Reads every ``<client>-<label>-result.json`` under ``--results-dir`` and prints the
+version of each client that reports one (``clientVersion``), then an
 overview for each of p50, p90, p95 and max, with the latency of each client and the
 status of Erigon per test label and QPS step, then, per test label and QPS step, the
 p50, p95 and max latency of each client, followed by its rows by method (mixed, run with
@@ -18,6 +19,9 @@ notification each, instead of one list per block, are shown as (value)! and left
 and of the Erigon status: with no end-of-block marker, a subscriber cannot know when the last one has arrived.
 A test whose pattern splits the connections into client classes gets, after the overviews,
 a legend of the classes and the measures and a table with the measures of each class.
+The status of Erigon comes from its diff, in %, from the fastest other client, the same on
+both sides: within +-5% is even (white), from 30% on is a clear lead or lag (double green, double red);
+errors or no Erigon result are a cross.
 p50, p90 and p95 are the median over the repetitions, max is the worst one.
 HTTP is the share of requests answered with HTTP 200, RPC the share of requests
 answered with a result and no JSON-RPC error; both are the worst over the repetitions.
@@ -33,7 +37,8 @@ import os
 import statistics
 
 CLIENT_ORDER = ["erigon", "geth", "nethermind", "reth"]
-STATUS_RATIO = 1.3
+STATUS_PARITY = 5
+STATUS_GAP = 30
 RPC_TOLERANCE = 0.01
 
 
@@ -82,6 +87,21 @@ def load_patterns(root):
         if pattern.get("clients"):
             patterns.setdefault(os.path.basename(path)[len(client) + 1:-len("-result.json")], pattern)
     return patterns
+
+
+def load_versions(root):
+    versions = {}
+    for path in sorted(glob.glob(os.path.join(root, "**", "*-result.json"), recursive=True)):
+        with open(path, encoding="utf-8") as fh:
+            configuration = json.load(fh)["configuration"]
+        if configuration.get("clientVersion"):
+            versions[configuration["testingDaemon"]] = configuration["clientVersion"]
+    return versions
+
+
+def render_versions(versions):
+    rows = [f"| {c} | {versions[c]} |" for c in sorted(versions, key=lambda c: (client_rank(c), c))]
+    return "\n".join(["| Client | Version |", "|---|---|"] + rows + [""])
 
 
 def load_apis(repetitions):
@@ -237,12 +257,29 @@ def all_succeeded(step, best_rpc):
     return step["success"] >= 1 and step["rpc_success"] >= best_rpc - RPC_TOLERANCE
 
 
-def erigon_status(erigon, best, next_best, best_rpc, percentile):
-    if erigon is None or is_failed(erigon) or not all_succeeded(erigon, best_rpc) or best is None:
-        return "🔴"
-    if erigon[percentile] == best:
-        return "🟢🟢" if next_best is not None and next_best >= best * STATUS_RATIO else "🟢"
-    return "🟡" if erigon[percentile] < best * STATUS_RATIO else "🔴"
+def erigon_status(erigon, next_best, best_rpc, percentile):
+    """Return the diff of Erigon from the fastest other client, in %, and the status it gives.
+
+    The status is decided on the diff as shown, rounded to the unit, so that the reader sees
+    the same number that sets the color: within +-STATUS_PARITY% is even, from STATUS_GAP% on
+    is a clear lead or lag, on either side.
+    """
+    if erigon is None or is_failed(erigon) or not all_succeeded(erigon, best_rpc):
+        return "-", "❌"
+    if next_best is None:
+        return "-", "🟢"
+    diff = round((erigon[percentile] / next_best - 1) * 100)
+    if diff <= -STATUS_GAP:
+        status = "🟢🟢"
+    elif diff < -STATUS_PARITY:
+        status = "🟢"
+    elif diff <= STATUS_PARITY:
+        status = "⚪"
+    elif diff < STATUS_GAP:
+        status = "🔴"
+    else:
+        status = "🔴🔴"
+    return f"{diff:+d}%", status
 
 
 def latency_cell(step, best, best_rpc, percentile):
@@ -277,9 +314,9 @@ def render_overview(results, percentile):
             best = min(ok.values()) if ok else None
             next_best = min((v for c, v in ok.items() if c != "erigon"), default=None)
             cells = [latency_cell(steps.get(c), best, best_rpc, percentile) for c in clients]
-            status = erigon_status(steps.get("erigon"), best, next_best, best_rpc, percentile)
-            rows.append((status, [label, qps] + cells))
-    header = ["Test", "QPS"] + [c + " " for c in clients]
+            diff, status = erigon_status(steps.get("erigon"), next_best, best_rpc, percentile)
+            rows.append((status, [label, qps] + cells + [diff]))
+    header = ["Test", "QPS"] + [c + " " for c in clients] + ["diff"]
     widths = [max(len(r[i]) for r in [header] + [cells for _, cells in rows]) for i in range(len(header))]
 
     def line(cells):
@@ -289,8 +326,10 @@ def render_overview(results, percentile):
              f"{percentile} latency in ms, lower is better. * fastest, - no result,",
              "err HTTP errors or RPC errors > 1% above the best client, dead the client died,",
              "excluded left out at a barrier, lost no results from the client's job.",
-             f"Erigon status on {percentile}, at the end of the row: 🟢🟢 fastest by >= 1.3x, 🟢 fastest,",
-             "🟡 < 1.3x the fastest, 🔴 >= 1.3x, errors or no Erigon result.",
+             f"diff the {percentile} latency of Erigon against the fastest other client, - not compared.",
+             f"Erigon status on {percentile}, at the end of the row, from the diff:",
+             f"🟢🟢 faster by >= {STATUS_GAP}%, 🟢 faster by > {STATUS_PARITY}%, ⚪ within +-{STATUS_PARITY}%,",
+             f"🔴 slower by > {STATUS_PARITY}%, 🔴🔴 slower by >= {STATUS_GAP}%, ❌ errors or no Erigon result.",
              *([PER_RECEIPT_MARK] if marked else []),
              "",
              line(header)]
@@ -344,6 +383,9 @@ def main():
     print("## RPC Performance Comparison (latest block)\n")
     for client in add_lost(results, clients):
         print(f"⚠️ {client}: no results, its job ended before uploading them (e.g. the runner was lost).\n")
+    versions = load_versions(args.results_dir)
+    if versions:
+        print(render_versions(versions))
     overview = overview_results(results)
     steps = [s for clients in overview.values() for qps in clients.values() for s in qps.values() if s]
     overviews = [render_overview(overview, percentile) for percentile in ("p50", "p90", "p95", "max")

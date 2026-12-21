@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
@@ -152,12 +153,24 @@ func TestFastPathMatchesJumpTables(t *testing.T) {
 	}
 }
 
+// An op that leaves the fast path gives the same result from the jump table, only slower.
+func TestQuickPushOpsAreOnTheFastPath(t *testing.T) {
+	t.Parallel()
+	for i := range bogotaInstructionSet {
+		op := &bogotaInstructionSet[i]
+		if op.constantGas == GasQuickStep && op.numPop == 0 && op.numPush == 1 {
+			_, ok := fastPathOps[OpCode(i)]
+			require.True(t, ok, "%s", OpCode(i))
+		}
+	}
+}
+
 var forkInstructionSets = []*JumpTable{
 	&frontierInstructionSet, &homesteadInstructionSet, &tangerineWhistleInstructionSet,
 	&spuriousDragonInstructionSet, &byzantiumInstructionSet, &constantinopleInstructionSet,
 	&istanbulInstructionSet, &berlinInstructionSet, &londonInstructionSet,
 	&shanghaiInstructionSet, &cancunInstructionSet, &pragueInstructionSet,
-	&osakaInstructionSet, &amsterdamInstructionSet,
+	&osakaInstructionSet, &amsterdamInstructionSet, &bogotaInstructionSet,
 }
 
 func undefined(op *operation) bool {
@@ -250,11 +263,31 @@ func TestRunEmptyCodeReturnsBeforeTraceChoice(t *testing.T) {
 // TestRunMatchesRunTraced runs each program through run and through runTraced,
 // which has no fast path, at every gas budget up to the program's full cost, so
 // every fast-path body must match its jump-table op in result, gas and error.
+// It also runs them through runHooked and runTraced with an opcode hook on every
+// op off the fast path, which must see the same events.
 // Programs end by returning their top four stack items. A failing op's gas is
 // not in the measured cost, so the full budget is always run as well.
 func TestRunMatchesRunTraced(t *testing.T) {
 	t.Parallel()
-	runOnce := func(code, input []byte, gas uint64, traced bool) (string, []byte, uint64) {
+	var slowOps []byte
+	for op := range 256 {
+		if !(&tracing.Hooks{OnOpcodeMask: tracing.NewOpcodeMask(byte(op))}).WantsAnyOpcode(fastPathMask) {
+			slowOps = append(slowOps, byte(op))
+		}
+	}
+	slowMask := tracing.NewOpcodeMask(slowOps...)
+	runOnce := func(code, input []byte, gas uint64, traced, hooked bool) (string, []byte, uint64) {
+		var events []string
+		var cfg Config
+		if hooked {
+			cfg.Tracer = &tracing.Hooks{
+				OnOpcodeV2: func(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, err error) {
+					events = append(events, fmt.Sprintf("%d:%v:%d:%+v:%d:%v stack=%v mem=%x ret=%x refund=%d",
+						pc, OpCode(op), gas.Execution, cost, depth, err, scope.StackData(), scope.MemoryData(), rData, scope.RefundBeforeOpcode()))
+				},
+				OnOpcodeMask: slowMask,
+			}
+		}
 		// A fresh state per run: a shared one leaves the first run's cold accesses warm.
 		ts := state.New(state.NewNoopReader())
 		defer ts.Close()
@@ -268,15 +301,18 @@ func TestRunMatchesRunTraced(t *testing.T) {
 			GasPrice:   *uint256.NewInt(27),
 			BlobHashes: []common.Hash{common.HexToHash("0x28"), common.HexToHash("0x29")},
 		}
-		evm := NewEVM(block, txCtx, ts, chain.AllProtocolChanges, Config{})
+		evm := NewEVM(block, txCtx, ts, chain.AllProtocolChanges, cfg)
 		c := NewContract(accounts.InternAddress(common.HexToAddress("0x0d")), accounts.InternAddress(common.HexToAddress("0x0e")), *uint256.NewInt(7))
 		c.Code = code
 		f := evm.run
-		if traced {
+		switch {
+		case traced:
 			f = evm.runTraced
+		case hooked:
+			f = evm.runHooked
 		}
-		ret, left, used, err := f(*c, mdgas.MdGas{Execution: gas}, input, false, false, false)
-		return fmt.Sprintf("ret=%x left=%d used=%+v err=%v", ret, left.Execution, used, err), ret, gas - left.Execution
+		ret, left, used, err := f(c, mdgas.MdGas{Execution: gas}, input, false, hooked, false)
+		return fmt.Sprintf("ret=%x left=%d used=%+v err=%v events=%v", ret, left.Execution, used, err, events), ret, gas - left.Execution
 	}
 	t.Run("calldataload", func(t *testing.T) {
 		calldata := make([]byte, 40)
@@ -313,7 +349,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		}
 		for _, tc := range callDataLoadOffsets {
 			for _, traced := range []bool{false, true} {
-				_, got, _ := runOnce(callDataLoad(tc.offset), calldata, 100, traced)
+				_, got, _ := runOnce(callDataLoad(tc.offset), calldata, 100, traced, false)
 				require.Equal(t, wantCallDataLoad(tc.offset), got, "%s traced=%v", tc.name, traced)
 			}
 		}
@@ -335,24 +371,28 @@ func TestRunMatchesRunTraced(t *testing.T) {
 	}
 	pushes := func(n int) []byte { return bytes.Repeat([]byte{byte(PUSH1), 1}, n) }
 	programs := map[string][]byte{
-		"arith":    prog(PUSH1, 7, PUSH1, 3, SUB, PUSH1, 5, MUL, PUSH1, 2, DIV, PUSH1, 9, LT, PUSH1, 1, GT, PUSH1, 0, EQ, ISZERO, PUSH2, 0xff, 0x0f, AND, PUSH1, 4, ADD, PUSH1, 0, ISZERO, PUSH1, 6, PUSH1, 6, EQ),
-		"loop":     prog(PUSH1, 5, JUMPDEST, PUSH1, 1, SWAP1, SUB, DUP1, PUSH1, 2, JUMPI, PUSH1, 17, JUMP, INVALID, INVALID, INVALID, JUMPDEST, pushes(3)),
-		"memory":   prog(PUSH1, 0xaa, PUSH1, 0, MSTORE, PUSH1, 0, MLOAD, PUSH1, 16, MLOAD, PUSH1, 32, MLOAD, PUSH1, 0xbb, PUSH1, 8, MSTORE, PUSH1, 33, MLOAD, PUSH1, 8, MLOAD),
-		"memhuge":  prog(PUSH8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, MLOAD),
-		"memover":  prog(PUSH9, 1, 0, 0, 0, 0, 0, 0, 0, 0, PUSH1, 1, SWAP1, MSTORE),
-		"mstore8":  prog(pushes(2), PUSH1, 0xaa, PUSH1, 0, MSTORE, PUSH2, 0x12, 0x34, PUSH1, 31, MSTORE8, PUSH1, 0xcd, PUSH1, 32, MSTORE8, PUSH1, 0xef, PUSH1, 0, MSTORE8, PUSH1, 0, MLOAD, PUSH1, 32, MLOAD),
-		"m8over":   prog(PUSH1, 0, PUSH1, 0, MSTORE, PUSH1, 1, PUSH9, 1, 0, 0, 0, 0, 0, 0, 0, 0, MSTORE8),
-		"push1end": {byte(PUSH1)},
-		"push2end": {byte(PUSH1), 1, byte(PUSH2), 0x12},
-		"push9end": {byte(PUSH1), 1, byte(PUSH9), 1, 2, 3},
-		"badjump":  prog(PUSH1, 0, JUMP),
-		"jumpdata": prog(PUSH2, 0x5b, 0x00, PUSH1, 1, JUMP),
-		"jumpinot": prog(PUSH1, 0, PUSH1, 0xff, JUMPI, pushes(4)),
-		"jumpibad": prog(PUSH1, 1, PUSH1, 0xff, JUMPI),
-		"jumpend":  {byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST)},
+		"arith":            prog(PUSH1, 7, PUSH1, 3, SUB, PUSH1, 5, MUL, PUSH1, 2, DIV, PUSH1, 9, LT, PUSH1, 1, GT, PUSH1, 0, EQ, ISZERO, PUSH2, 0xff, 0x0f, AND, PUSH1, 4, ADD, PUSH1, 0, ISZERO, PUSH1, 6, PUSH1, 6, EQ),
+		"loop":             prog(PUSH1, 5, JUMPDEST, PUSH1, 1, SWAP1, SUB, DUP1, PUSH1, 2, JUMPI, PUSH1, 17, JUMP, INVALID, INVALID, INVALID, JUMPDEST, pushes(3)),
+		"memory_grow":      prog(PUSH2, 0x10, 0x00, MLOAD, PUSH1, 0xcc, PUSH3, 0x01, 0x00, 0x01, MSTORE, PUSH2, 0x0f, 0xe1, MLOAD, PUSH3, 0x01, 0x00, 0x01, MLOAD, MSIZE),
+		"memory_grow_over": prog(PUSH5, 0x20, 0, 0, 0, 0, MLOAD),
+		"memory":           prog(PUSH1, 0xaa, PUSH1, 0, MSTORE, PUSH1, 0, MLOAD, PUSH1, 16, MLOAD, PUSH1, 32, MLOAD, PUSH1, 0xbb, PUSH1, 8, MSTORE, PUSH1, 33, MLOAD, PUSH1, 8, MLOAD),
+		"memhuge":          prog(PUSH8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, MLOAD),
+		"memover":          prog(PUSH9, 1, 0, 0, 0, 0, 0, 0, 0, 0, PUSH1, 1, SWAP1, MSTORE),
+		"mstore8":          prog(pushes(2), PUSH1, 0xaa, PUSH1, 0, MSTORE, PUSH2, 0x12, 0x34, PUSH1, 31, MSTORE8, PUSH1, 0xcd, PUSH1, 32, MSTORE8, PUSH1, 0xef, PUSH1, 0, MSTORE8, PUSH1, 0, MLOAD, PUSH1, 32, MLOAD),
+		"m8over":           prog(PUSH1, 0, PUSH1, 0, MSTORE, PUSH1, 1, PUSH9, 1, 0, 0, 0, 0, 0, 0, 0, 0, MSTORE8),
+		"push1end":         {byte(PUSH1)},
+		"push2end":         {byte(PUSH1), 1, byte(PUSH2), 0x12},
+		"push9end":         {byte(PUSH1), 1, byte(PUSH9), 1, 2, 3},
+		"badjump":          prog(PUSH1, 0, JUMP),
+		"jumpdata":         prog(PUSH2, 0x5b, 0x00, PUSH1, 1, JUMP),
+		"jumpinot":         prog(PUSH1, 0, PUSH1, 0xff, JUMPI, pushes(4)),
+		"jumpibad":         prog(PUSH1, 1, PUSH1, 0xff, JUMPI),
+		"jumpend":          {byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST)},
 		// A failed frame returns no data, whatever the last CALL returned.
 		"callthenbadjump": {byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 4, byte(GAS), byte(CALL), byte(PUSH1), 0, byte(JUMP)},
 		"callthenend":     {byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 4, byte(GAS), byte(CALL)},
+		// Clearing a slot it set gives a refund, which the SLOAD hook then reads.
+		"refund": prog(PUSH1, 1, PUSH1, 0, SSTORE, PUSH1, 0, PUSH1, 0, SSTORE, PUSH1, 0, SLOAD, pushes(3)),
 	}
 	// A copy op's dst src len over 64 distinct bytes, returning all of memory. RETURNDATACOPY
 	// copies the 32 bytes the identity precompile returns.
@@ -452,7 +492,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 	t.Run("existing", func(t *testing.T) {
 		for name, code := range programs {
 			const plenty = 1_000_000
-			_, _, cost := runOnce(code, nil, plenty, true)
+			_, _, cost := runOnce(code, nil, plenty, true, false)
 			budgets := []uint64{plenty, cost / 2, cost - 1, cost, cost + 1}
 			if cost < 2000 {
 				for gas := range cost + 2 {
@@ -460,9 +500,11 @@ func TestRunMatchesRunTraced(t *testing.T) {
 				}
 			}
 			for _, gas := range budgets {
-				want, _, _ := runOnce(code, nil, gas, true)
-				got, _, _ := runOnce(code, nil, gas, false)
-				require.Equal(t, want, got, "%s at gas %d", name, gas)
+				for _, hooked := range []bool{false, true} {
+					want, _, _ := runOnce(code, nil, gas, true, hooked)
+					got, _, _ := runOnce(code, nil, gas, false, hooked)
+					require.Equal(t, want, got, "%s at gas %d hooked %v", name, gas, hooked)
+				}
 			}
 		}
 	})
@@ -492,7 +534,7 @@ func TestRunTakesCopyFastPath(t *testing.T) {
 				if traced {
 					f = evm.runTraced
 				}
-				_, _, _, err := f(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+				_, _, _, err := f(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 				if traced {
 					require.ErrorIs(t, err, errJumpTable)
 				} else {
@@ -516,10 +558,34 @@ func TestRunTakesMstore8FastPath(t *testing.T) {
 	evm.jt = &jt
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0xab, byte(PUSH1), 31, byte(MSTORE8)}
-	_, _, _, err := evm.run(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	require.NoError(t, err)
-	_, _, _, err = evm.runTraced(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err = evm.runTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	require.ErrorIs(t, err, errJumpTable)
+}
+
+// TestRunTakesMemoryGrowFastPath fails when an MLOAD or MSTORE that grows
+// memory falls back to the jump table.
+func TestRunTakesMemoryGrowFastPath(t *testing.T) {
+	t.Parallel()
+	errJumpTable := errors.New("jump table op")
+	for op, code := range map[OpCode][]byte{
+		MLOAD:  {byte(PUSH1), 0, byte(MLOAD)},
+		MSTORE: {byte(PUSH1), 1, byte(PUSH1), 0, byte(MSTORE)},
+	} {
+		ts := state.New(state.NewNoopReader())
+		evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+		jt := *evm.jt
+		jt[op].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) { return 0, nil, errJumpTable }
+		evm.jt = &jt
+		c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+		c.Code = code
+		_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		require.NoError(t, err, "%s", op)
+		_, _, _, err = evm.runTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		require.ErrorIs(t, err, errJumpTable, "%s", op)
+		ts.Close()
+	}
 }
 
 func TestRunRejectsMcopyBeforeCancun(t *testing.T) {
@@ -530,7 +596,7 @@ func TestRunRejectsMcopyBeforeCancun(t *testing.T) {
 	evm.jt = &shanghaiInstructionSet
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(MCOPY)}
-	_, _, _, err := evm.run(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 	var invalid *ErrInvalidOpCode
 	require.ErrorAs(t, err, &invalid)
 }
@@ -547,7 +613,7 @@ func TestRunRejectsFastOpsBeforeTheirFork(t *testing.T) {
 			evm.jt = jt
 			c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			c.Code = append(bytes.Repeat([]byte{byte(PUSH1), 1}, 16), byte(op))
-			_, _, _, err := evm.run(*c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+			_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 			ts.Close()
 			var invalid *ErrInvalidOpCode
 			require.ErrorAs(t, err, &invalid, "%s", op)

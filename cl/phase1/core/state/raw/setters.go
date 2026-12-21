@@ -17,6 +17,8 @@
 package raw
 
 import (
+	"errors"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -42,6 +44,7 @@ func (b *BeaconState) SetVersion(version clparams.StateVersion) {
 		)
 	}
 	b.version = version
+	b.invalidateTargetBalances()
 }
 
 func (b *BeaconState) SetSlot(slot uint64) error {
@@ -114,7 +117,7 @@ func (b *BeaconState) SetExitEpochForValidatorAtIndex(index int, epoch uint64) e
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetExitEpochForValidatorAtIndex(index, epoch)
+	b.updateTargetBalances(index, func() { b.validators.SetExitEpochForValidatorAtIndex(index, epoch) })
 	return nil
 }
 
@@ -143,7 +146,7 @@ func (b *BeaconState) SetEffectiveBalanceForValidatorAtIndex(index int, balance 
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetEffectiveBalanceForValidatorAtIndex(index, balance)
+	b.updateTargetBalances(index, func() { b.validators.SetEffectiveBalanceForValidatorAtIndex(index, balance) })
 	return nil
 }
 
@@ -157,7 +160,7 @@ func (b *BeaconState) SetActivationEpochForValidatorAtIndex(index int, epoch uin
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetActivationEpochForValidatorAtIndex(index, epoch)
+	b.updateTargetBalances(index, func() { b.validators.SetActivationEpochForValidatorAtIndex(index, epoch) })
 	return nil
 }
 
@@ -210,6 +213,7 @@ func (b *BeaconState) SetValidators(validators *solid.ValidatorSet) {
 	b.markLeaf(ValidatorsLeafIndex)
 	validators.SetProgressiveHashing(b.version >= clparams.GloasVersion)
 	b.validators = validators
+	b.invalidateTargetBalances()
 }
 
 func (b *BeaconState) SetRandaoMixes(mixes solid.HashVectorSSZ) {
@@ -232,7 +236,7 @@ func (b *BeaconState) SetValidatorSlashed(index int, slashed bool) error {
 		}
 	}
 	b.markLeaf(ValidatorsLeafIndex)
-	b.validators.SetValidatorSlashed(index, slashed)
+	b.updateTargetBalances(index, func() { b.validators.SetValidatorSlashed(index, slashed) })
 	return nil
 }
 
@@ -317,6 +321,37 @@ func (b *BeaconState) SetValidatorBalance(index int, balance uint64) error {
 	return nil
 }
 
+var errBalancesLengthMismatch = errors.New("indices and balances differ in length")
+
+// SetValidatorBalances sets the balances at strictly ascending validator indices.
+func (b *BeaconState) SetValidatorBalances(indices, balances []uint64) error {
+	if len(indices) != len(balances) {
+		return errBalancesLengthMismatch
+	}
+	if len(indices) == 0 {
+		return nil
+	}
+	for k := 1; k < len(indices); k++ {
+		if indices[k] <= indices[k-1] {
+			return ErrInvalidValidatorIndex
+		}
+	}
+	if indices[len(indices)-1] >= uint64(b.balances.Length()) {
+		return ErrInvalidValidatorIndex
+	}
+	if b.events.OnNewValidatorBalance != nil {
+		for k, index := range indices {
+			if err := b.SetValidatorBalance(int(index), balances[k]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	b.markLeaf(BalancesLeafIndex)
+	b.balances.SetAscending(indices, balances)
+	return nil
+}
+
 func (b *BeaconState) AddValidator(validator solid.Validator, balance uint64) error {
 	if b.events.OnNewValidator != nil {
 		if err := b.events.OnNewValidator(b.validators.Length(), validator.View(), balance); err != nil {
@@ -354,17 +389,23 @@ func (b *BeaconState) SetSlashingSegmentAt(index int, segment uint64) error {
 }
 
 func (b *BeaconState) SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags) {
+	list, leaf := b.previousEpochParticipation, PreviousEpochParticipationLeafIndex
 	if isCurrentEpoch {
-		b.markLeaf(CurrentEpochParticipationLeafIndex)
-		b.currentEpochParticipation.Set(index, byte(flags))
-		return
+		list, leaf = b.currentEpochParticipation, CurrentEpochParticipationLeafIndex
 	}
-	b.markLeaf(PreviousEpochParticipationLeafIndex)
-	b.previousEpochParticipation.Set(index, byte(flags))
+	b.markLeaf(leaf)
+	if b.targetBalances.valid {
+		flag := int(b.beaconConfig.TimelyTargetFlagIndex)
+		hasTarget := flags.HasFlag(flag)
+		if cltypes.ParticipationFlags(list.Get(index)).HasFlag(flag) != hasTarget && b.targetCacheLive() {
+			b.adjustTargetBalancesForParticipation(isCurrentEpoch, index, hasTarget)
+		}
+	}
+	list.Set(index, byte(flags))
 }
 
 func (b *BeaconState) SetValidatorAtIndex(index int, validator solid.Validator) {
-	b.validators.Set(index, validator)
+	b.updateTargetBalances(index, func() { b.validators.Set(index, validator) })
 	b.markLeaf(ValidatorsLeafIndex)
 }
 
@@ -374,6 +415,7 @@ func (b *BeaconState) ResetEpochParticipation() error {
 			return err
 		}
 	}
+	b.invalidateTargetBalances()
 	b.previousEpochParticipation = b.currentEpochParticipation
 	b.currentEpochParticipation = solid.NewParticipationBitList(b.validators.Length(), int(b.beaconConfig.ValidatorRegistryLimit))
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
@@ -475,6 +517,7 @@ func (b *BeaconState) SetInactivityScores(scores []uint64) {
 }
 
 func (b *BeaconState) SetInactivityScoresRaw(scores solid.Uint64VectorSSZ) {
+	setUint64ListProgressiveHashing(scores, b.version >= clparams.GloasVersion)
 	b.inactivityScores = scores
 	b.markLeaf(InactivityScoresLeafIndex)
 }
@@ -496,6 +539,7 @@ func (b *BeaconState) SetValidatorInactivityScore(index int, score uint64) error
 }
 
 func (b *BeaconState) SetCurrentEpochParticipationFlags(flags []cltypes.ParticipationFlags) {
+	b.invalidateTargetBalances()
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
 	b.currentEpochParticipation.Clear()
 	for _, v := range flags {
@@ -504,6 +548,7 @@ func (b *BeaconState) SetCurrentEpochParticipationFlags(flags []cltypes.Particip
 }
 
 func (b *BeaconState) SetPreviousEpochParticipationFlags(flags []cltypes.ParticipationFlags) {
+	b.invalidateTargetBalances()
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
 	b.previousEpochParticipation.Clear()
 	for _, v := range flags {
@@ -512,16 +557,23 @@ func (b *BeaconState) SetPreviousEpochParticipationFlags(flags []cltypes.Partici
 }
 
 func (b *BeaconState) AddCurrentEpochParticipationFlags(flags cltypes.ParticipationFlags) {
+	if flags != 0 {
+		b.invalidateTargetBalances()
+	}
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
 	b.currentEpochParticipation.Append(byte(flags))
 }
 
 func (b *BeaconState) AddPreviousEpochParticipationFlags(flags cltypes.ParticipationFlags) {
+	if flags != 0 {
+		b.invalidateTargetBalances()
+	}
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
 	b.previousEpochParticipation.Append(byte(flags))
 }
 
 func (b *BeaconState) AddPreviousEpochParticipationAt(index int, delta byte) {
+	b.invalidateTargetBalances()
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
 	tmp := cltypes.ParticipationFlags(b.previousEpochParticipation.Get(index)).Add(int(delta))
 	b.previousEpochParticipation.Set(index, byte(tmp))
@@ -555,11 +607,13 @@ func (b *BeaconState) SetPreviousEpochAttestations(attestations *solid.ListSSZ[*
 
 func (b *BeaconState) SetCurrentEpochParticipation(participation *solid.ParticipationBitList) {
 	b.markLeaf(CurrentEpochParticipationLeafIndex)
+	b.invalidateTargetBalances()
 	b.currentEpochParticipation = participation
 }
 
 func (b *BeaconState) SetPreviousEpochParticipation(participation *solid.ParticipationBitList) {
 	b.markLeaf(PreviousEpochParticipationLeafIndex)
+	b.invalidateTargetBalances()
 	b.previousEpochParticipation = participation
 }
 
@@ -595,6 +649,7 @@ func (b *BeaconState) SetStateRoots(roots solid.HashVectorSSZ) {
 // SetBlockRoots sets the block roots of the BeaconState.
 func (b *BeaconState) SetBalances(balances solid.Uint64VectorSSZ) {
 	b.markLeaf(BalancesLeafIndex)
+	setUint64ListProgressiveHashing(balances, b.version >= clparams.GloasVersion)
 	b.balances = balances
 }
 
@@ -699,6 +754,95 @@ func (b *BeaconState) SetLatestBlockHash(hash common.Hash) {
 func (b *BeaconState) SetPayloadExpectedWithdrawals(withdrawals *solid.ListSSZ[*cltypes.Withdrawal]) {
 	b.payloadExpectedWithdrawals = withdrawals
 	b.markLeaf(PayloadExpectedWithdrawalsLeafIndex)
+}
+
+func (b *BeaconState) SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration]) {
+	b.validatorPQRegistrations = registrations
+	b.validatorPQPositions = nil
+	b.validatorPQRemoved = false
+	b.markLeaf(ValidatorPQRegistrationsLeafIndex)
+}
+
+// RemoveValidatorPQRegistration drops the PQ registration of the validator, if any, by moving the
+// last entry into its place.
+func (b *BeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
+	registrations := b.validatorPQRegistrations
+	if !b.version.IsHezeLineage() || registrations.Len() == 0 {
+		return
+	}
+	if b.validatorPQPositions == nil {
+		if !b.validatorPQRemoved {
+			b.validatorPQRemoved = true
+			b.removeValidatorPQRegistrationByScan(validatorIndex)
+			return
+		}
+		b.buildValidatorPQPositions()
+	}
+	if validatorIndex >= uint64(len(b.validatorPQPositions)) || b.validatorPQPositions[validatorIndex] < 0 {
+		return
+	}
+	i := int(b.validatorPQPositions[validatorIndex])
+	b.validatorPQPositions[validatorIndex] = -1
+	last := registrations.Len() - 1
+	moved := registrations.Get(last)
+	registrations.Set(i, moved)
+	registrations.Truncate(last)
+	b.markLeaf(ValidatorPQRegistrationsLeafIndex)
+	if moved.ValidatorIndex < uint64(len(b.validatorPQPositions)) && b.validatorPQPositions[moved.ValidatorIndex] == int32(last) {
+		b.validatorPQPositions[moved.ValidatorIndex] = int32(i)
+	}
+}
+
+func (b *BeaconState) removeValidatorPQRegistrationByScan(validatorIndex uint64) {
+	registrations := b.validatorPQRegistrations
+	for i := range registrations.Len() {
+		if registrations.Get(i).ValidatorIndex == validatorIndex {
+			last := registrations.Len() - 1
+			registrations.Set(i, registrations.Get(last))
+			registrations.Truncate(last)
+			b.markLeaf(ValidatorPQRegistrationsLeafIndex)
+			return
+		}
+	}
+}
+
+// buildValidatorPQPositions indexes the list by validator index, sized by the validator registry.
+// Registrations that name a validator outside the registry are not indexed.
+func (b *BeaconState) buildValidatorPQPositions() {
+	positions := make([]int32, b.ValidatorLength())
+	for i := range positions {
+		positions[i] = -1
+	}
+	b.validatorPQRegistrations.Range(func(i int, r *solid.ValidatorPQRegistration, _ int) bool {
+		if r.ValidatorIndex < uint64(len(positions)) {
+			positions[r.ValidatorIndex] = int32(i)
+		}
+		return true
+	})
+	b.validatorPQPositions = positions
+}
+
+func (b *BeaconState) SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration]) {
+	b.builderPQRegistrations = registrations
+	b.markLeaf(BuilderPQRegistrationsLeafIndex)
+}
+
+// RemoveBuilderPQRegistration drops the PQ registration of the builder, if any, by moving the
+// last entry into its place.
+func (b *BeaconState) RemoveBuilderPQRegistration(builderPubkey common.Bytes48) {
+	if !b.version.IsHezeLineage() {
+		return
+	}
+	registrations := b.builderPQRegistrations
+	for i := range registrations.Len() {
+		if registrations.Get(i).BuilderPubkey == builderPubkey {
+			last := registrations.Len() - 1
+			registrations.Set(i, registrations.Get(last))
+			registrations.Truncate(last)
+			b.SetBuilderPQRegistrations(registrations)
+			return
+		}
+	}
 }
 
 func (b *BeaconState) SetPtcWindow(ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ]) {

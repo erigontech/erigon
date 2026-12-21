@@ -267,9 +267,11 @@ func BenchmarkLogJSON(b *testing.B) {
 
 	b.Run("Log/Single", func(b *testing.B) {
 		b.ReportAllocs()
+		var err error
 		for b.Loop() {
-			benchJSONSink, _ = json.Marshal(log)
+			benchJSONSink, err = json.Marshal(log)
 		}
+		require.NoError(b, err)
 	})
 
 	logs := make([]*Log, 100)
@@ -278,17 +280,21 @@ func BenchmarkLogJSON(b *testing.B) {
 	}
 	b.Run("Log/Batch100", func(b *testing.B) {
 		b.ReportAllocs()
+		var err error
 		for b.Loop() {
-			benchJSONSink, _ = json.Marshal(logs)
+			benchJSONSink, err = json.Marshal(logs)
 		}
+		require.NoError(b, err)
 	})
 
 	rpcLog := StampedLog(log, 1700000000)
 	b.Run("Log/Stamped", func(b *testing.B) {
 		b.ReportAllocs()
+		var err error
 		for b.Loop() {
-			benchJSONSink, _ = json.Marshal(rpcLog)
+			benchJSONSink, err = json.Marshal(rpcLog)
 		}
+		require.NoError(b, err)
 	})
 }
 

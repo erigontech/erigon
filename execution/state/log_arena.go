@@ -120,6 +120,9 @@ func (a *logArena) forTx(txIndex int) types.Logs {
 	for i > 0 && int(entries[i-1].TxIndex) == txIndex {
 		i--
 	}
+	if i == len(entries) {
+		return nil
+	}
 	return entries[i:]
 }
 

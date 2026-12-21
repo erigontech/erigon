@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"reflect"
 	"slices"
@@ -45,9 +46,11 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -69,9 +72,6 @@ const (
 
 	// maxSimulateTotalCalls is the maximum total number of calls allowed across all simulated blocks in a single request.
 	maxSimulateTotalCalls = 10000
-
-	// timestampIncrement is the default increment between block timestamps.
-	timestampIncrement = 12
 )
 
 // SimulationRequest represents the parameters for an eth_simulateV1 request.
@@ -119,6 +119,9 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 			if err := json.Unmarshal(raw, &account); err != nil {
 				return err
 			}
+			if account.State != nil && account.StateDiff != nil {
+				return &rpc.InvalidParamsError{Message: fmt.Sprintf("account %s has both 'state' and 'stateDiff'", addr)}
+			}
 			overrides[accounts.InternAddress(addr)] = account
 		}
 		res.StateOverrides = &overrides
@@ -128,41 +131,67 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 	return nil
 }
 
-// checkOverrideKeys returns an error for a key of the JSON object that does not
-// name a field of t, or that names a field another key already names. Names
-// match case-insensitively, as in encoding/json. Repeated identical keys cannot
-// be seen here; encoding/json keeps the last one.
+// checkOverrideKeys runs checkKeys on the keys of a JSON object.
 func checkOverrideKeys(input json.RawMessage, t reflect.Type, what string) error {
-	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(input, &keys); err != nil || keys == nil {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(input, &members); err != nil || members == nil {
 		return nil
 	}
-	seen := make(map[int]string)
-	for _, key := range slices.Sorted(maps.Keys(keys)) {
-		field := -1
-		for i := range t.NumField() {
-			f := t.Field(i)
-			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-			if !f.IsExported() || name == "-" {
-				continue
-			}
-			if name == "" {
-				name = f.Name
-			}
-			if strings.EqualFold(key, name) {
-				field = i
-				break
-			}
+	return checkKeys(maps.Keys(members), t, what)
+}
+
+// checkKeys returns an error for a key that does not name a field of t, or that
+// names a field another key already names. Names match case-insensitively, as in
+// encoding/json, and fields of embedded structs count as fields of t. The keys
+// come from a decoded object, so only different spellings of a name are rejected:
+// for a key repeated with the same spelling, encoding/json keeps the last value.
+func checkKeys(keys iter.Seq[string], t reflect.Type, what string) error {
+	names := jsonFieldNames(t)
+	seen := make(map[string]string)
+	for _, key := range slices.Sorted(keys) {
+		i := slices.IndexFunc(names, func(name string) bool { return strings.EqualFold(key, name) })
+		if i < 0 {
+			return fmt.Errorf("unknown field %q in %s", truncateKey(key), what)
 		}
-		if field < 0 {
-			return fmt.Errorf("unknown field %q in %s", key, what)
+		if prev, ok := seen[names[i]]; ok {
+			return fmt.Errorf("keys %q and %q in %s name the same field", truncateKey(prev), truncateKey(key), what)
 		}
-		if prev, ok := seen[field]; ok {
-			return fmt.Errorf("keys %q and %q in %s name the same field", prev, key, what)
-		}
-		seen[field] = key
+		seen[names[i]] = key
 	}
 	return nil
+}
+
+func jsonFieldNames(t reflect.Type) []string {
+	var names []string
+	for f := range t.Fields() {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		ft := f.Type
+		if ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if f.Anonymous && name == "" && ft.Kind() == reflect.Struct {
+			names = append(names, jsonFieldNames(ft)...)
+			continue
+		}
+		if !f.IsExported() || name == "-" {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+// truncateKey bounds a client-supplied key quoted in an error, which is sent
+// back in the response.
+func truncateKey(key string) string {
+	const maxKeyLen = 64
+	if len(key) <= maxKeyLen {
+		return key
+	}
+	return key[:maxKeyLen] + "…"
 }
 
 // SimulatedBlockResult represents the result of the simulated calls for a single block (i.e. one SimulatedBlock).
@@ -174,7 +203,7 @@ type SimulationResult = ethapi.RPCBlocks
 // SimulateV1 implements the eth_simulateV1 JSON-RPC method.
 func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockParameter rpc.BlockNumberOrHash) (SimulationResult, error) {
 	if len(req.BlockStateCalls) == 0 {
-		return nil, errors.New("empty input")
+		return nil, &rpc.InvalidParamsError{Message: "empty input"}
 	}
 	if err := validateSimulationRequest(req.BlockStateCalls); err != nil {
 		return nil, err
@@ -244,6 +273,11 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	// SimulateV1 owns this SharedDomains on a single goroutine.
 	sharedDomains.StartRequestMetrics(kvmetrics.SourceRPC)
 	sharedDomains.SetDeferCommitmentUpdates(false)
+	if inMemStorageWipesSupported(sharedDomains) {
+		if err := sharedDomains.EnableInMemStorageWipes(); err != nil {
+			return nil, err
+		}
+	}
 
 	// Iterate over each given SimulatedBlock
 	parent := sim.base
@@ -322,6 +356,10 @@ func newSimulator(
 	evmCallTimeout time.Duration,
 	commitmentHistory bool,
 ) *simulator {
+	// A zero cap means no cap. Raising it here lets a zero budget mean only that it is used up.
+	if gasCap == 0 {
+		gasCap = math.MaxUint64 / 2
+	}
 	// The gas budget is intentionally shared across all simulated blocks (similar to eth_call's
 	// gas cap). Each call takes its receipt gas off it. Per-block gas limits are enforced
 	// separately via blockContext.GasLimit in sanitizeCall. This prevents DoS by bounding the
@@ -353,6 +391,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 	sanitizedBlocks := make([]SimulatedBlock, 0, len(blocks))
 	prevNumber := s.base.Number.Uint64()
 	prevTimestamp := s.base.Time
+	timestampIncrement := s.chainConfig.SecondsPerSlot()
 	for _, block := range blocks {
 		if block.BlockOverrides == nil {
 			block.BlockOverrides = &ethapi.BlockOverrides{}
@@ -378,7 +417,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 			// Assign block number to the empty blocks.
 			for i := range gap {
 				n := prevNumber + i + 1
-				t, err := nextTimestamp(prevTimestamp)
+				t, err := nextTimestamp(prevTimestamp, timestampIncrement)
 				if err != nil {
 					return nil, err
 				}
@@ -397,7 +436,7 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		var timestamp uint64
 		if block.BlockOverrides.Time == nil {
 			var err error
-			if timestamp, err = nextTimestamp(prevTimestamp); err != nil {
+			if timestamp, err = nextTimestamp(prevTimestamp, timestampIncrement); err != nil {
 				return nil, err
 			}
 			block.BlockOverrides.Time = (*hexutil.Uint64)(&timestamp)
@@ -413,8 +452,8 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 	return sanitizedBlocks, nil
 }
 
-func nextTimestamp(prev uint64) (uint64, error) {
-	t, overflow := math.SafeAdd(prev, timestampIncrement)
+func nextTimestamp(prev, increment uint64) (uint64, error) {
+	t, overflow := math.SafeAdd(prev, increment)
 	if overflow {
 		return 0, invalidBlockTimestampError(fmt.Sprintf("block timestamp overflows after %d", prev))
 	}
@@ -494,28 +533,36 @@ func (s *simulator) sanitizeCall(
 		args.Nonce = (*hexutil.Uint64)(&nonce)
 	}
 
-	// Determine the effective per-call gas cap: use globalGasCap if set, otherwise a large safety bound.
-	effectiveCap := globalGasCap
-	if effectiveCap == 0 {
-		effectiveCap = uint64(math.MaxUint64 / 2)
-	}
-
 	isAmsterdam := s.chainConfig.IsAmsterdam(blockContext.Time)
 	blockGas := protocol.NewBlockGasPool(gasLeft(blockContext.GasLimit, gasUsed.BlockExecution),
 		gasLeft(blockContext.GasLimit, gasUsed.BlockState), 0)
 
+	// EIP-7825 caps the gas limit of a transaction from Osaka until Amsterdam. With validation
+	// a call above the cap cannot be included in a block.
+	capped := s.validation && !isAmsterdam && s.chainConfig.IsOsaka(blockContext.Time)
 	if args.Gas == nil {
-		// Default to the largest gas the block can still include, capped by the node's effective gas cap.
-		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), effectiveCap)
+		// Default to the largest gas the block can still include, capped by the request's gas cap.
+		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), globalGasCap)
+		if capped {
+			remaining = min(remaining, params.MaxTxnGasLimit)
+		}
 		args.Gas = (*hexutil.Uint64)(&remaining)
-	} else if globalGasCap > 0 && globalGasCap < uint64(*args.Gas) {
-		log.Warn("Caller gas above allowance, capping", "requested", args.Gas, "cap", globalGasCap)
-		args.Gas = (*hexutil.Uint64)(&globalGasCap)
+	} else if capped && uint64(*args.Gas) > params.MaxTxnGasLimit {
+		return &rpc.CustomError{
+			Message: fmt.Sprintf("%v: gas limit %d, cap %d", protocol.ErrGasLimitTooHigh, uint64(*args.Gas), params.MaxTxnGasLimit),
+			Code:    rpc.ErrCodeInvalidParams,
+		}
 	}
 	executionContribution, stateContribution := protocol.InclusionContributions(uint64(*args.Gas), isAmsterdam, !s.validation)
 	if err := protocol.CheckBlockGasInclusion(blockGas, executionContribution, stateContribution, 0); err != nil {
 		return blockGasLimitReachedError(fmt.Sprintf("block gas limit reached: gas %d, execution gas left %d, state gas left %d",
 			uint64(*args.Gas), blockGas.ExecutionGasAvailable(), blockGas.StateGasAvailable()))
+	}
+	// The block admits the gas the call asked for; the request's gas cap only lowers it afterwards,
+	// to zero once the cap is used up (ToMessage reads a zero cap as no cap).
+	if globalGasCap < uint64(*args.Gas) {
+		log.Warn("Caller gas above allowance, capping", "requested", args.Gas, "cap", globalGasCap)
+		args.Gas = (*hexutil.Uint64)(&globalGasCap)
 	}
 
 	if err := ethapi.ChainIDMismatch(args.ChainID, s.chainConfig.ChainID); err != nil {
@@ -745,16 +792,22 @@ func (s *simulator) simulateBlock(
 		return nil, nil, err
 	}
 	// Create a custom block context and apply any custom block overrides
-	blockCtx := transactions.NewEVMBlockContextWithOverrides(ctx, s.engine, header, tx, s.newSimulatedCanonicalReader(ancestors), s.chainConfig,
+	blockCtx, err := transactions.NewEVMBlockContextWithOverrides(ctx, s.engine, header, tx, s.newSimulatedCanonicalReader(ancestors), s.chainConfig,
 		bsc.BlockOverrides, blockHashOverrides)
+	if err != nil {
+		return nil, nil, err
+	}
 	rules := blockCtx.Rules(s.chainConfig)
 
 	// Determine the active precompiled contracts for this block.
 	activePrecompiles := vm.ActivePrecompiledContracts(rules)
 
-	putDel := sharedDomains.AsPutDel(tx)
-	if !latest {
-		putDel = &historicalPutDel{TemporalPutDel: putDel, view: newSimulationTransactionStateReader(tx, sharedDomains, firstMinTxNum), touched: s.touchedKeys, sweptStorage: s.sweptStorage}
+	putDel := &simulationPutDel{
+		TemporalPutDel: sharedDomains.AsPutDel(tx),
+		view:           newSimulationTransactionStateReader(tx, sharedDomains, firstMinTxNum),
+		latest:         latest,
+		touched:        s.touchedKeys,
+		sweptStorage:   s.sweptStorage,
 	}
 	stateWriter := newDiffTrackingWriter(putDel, minTxNum, s.touchedKeys)
 	balMode := s.chainConfig.IsEIPEnabled(7928, header.Time)
@@ -809,9 +862,9 @@ func (s *simulator) simulateBlock(
 	if !ok {
 		return nil, nil, errors.New("rules engine reader does not support full rules.Engine")
 	}
-	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, callHeader *types.Header, constCall bool) ([]byte, error) {
-		callCtx := protocol.NewEVMBlockContext(callHeader, blockCtx.GetHash, engine, accounts.NilAddress, s.chainConfig)
-		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ts, callCtx, constCall, vmConfig)
+	// System calls run in the block context of the calls, with its overrides and blob base fee.
+	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, _ *types.Header, constCall bool) ([]byte, error) {
+		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ts, blockCtx, constCall, vmConfig)
 	}
 	chainReader := &simulatedChainReader{
 		Reader: consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
@@ -1041,10 +1094,6 @@ func (s *simulator) simulateCall(
 	_, storeEVM, cleanup := setupEVMTimeout(ctx, s.evmCallTimeout)
 	defer cleanup()
 
-	// A zero budget would read as no cap below.
-	if s.gasBudget == 0 {
-		return nil, nil, nil, txValidationError(protocol.ErrGasLimitReached)
-	}
 	globalGasCap := s.gasBudget
 	// sanitizeCall fills zero dynamic fees when the block has a base fee, even one overridden
 	// before London; only the fields the caller named make a dynamic fee call.
@@ -1071,12 +1120,14 @@ func (s *simulator) simulateCall(
 		return nil, nil, nil, err
 	}
 	msg.SetDynamicFeeArgs(dynamicFeeArgs)
-	msg.SetCheckGas(false) // EIP-7825 gas cap does not apply to simulated calls (matches Geth SkipTransactionChecks)
+	msg.SetCheckGas(false) // sanitizeCall applies the EIP-7825 gas cap when validation is on
 	msg.SetCheckNonce(s.validation)
 	// Without validation the whole gas limit is available for execution, like eth_call.
 	msg.SetSkipExecutionGasCap(!s.validation)
-	// A call that pays no fee must not fund the burnt contract of a chain that has one.
-	if !s.validation && msg.FeeCap().IsZero() {
+	// A call that pays no gas fee must not fund the burnt contract of a chain that has one.
+	// With a zero base fee there is no gas fee to burn, so a paid blob fee still funds it.
+	blobFeeCap := msg.MaxFeePerBlobGas()
+	if !s.validation && msg.FeeCap().IsZero() && (!blockCtx.BaseFee.IsZero() || blobFeeCap == nil || blobFeeCap.IsZero()) {
 		msg.SetIsFree(true)
 	}
 	txCtx := protocol.NewEVMTxContext(msg)
@@ -1231,7 +1282,7 @@ func txValidationError(err error) error {
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeInsufficientFunds}
 	case errors.Is(err, protocol.ErrIntrinsicGas):
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeIntrinsicGas}
-	case errors.Is(err, protocol.ErrMaxInitCodeSizeExceeded):
+	case errors.Is(err, vm.ErrMaxInitCodeSizeExceeded):
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeMaxInitCodeSizeExceeded}
 	}
 	return &rpc.CustomError{
@@ -1256,7 +1307,7 @@ func clientLimitExceededError(message string) error {
 	return &rpc.CustomError{Message: message, Code: rpc.ErrCodeClientLimitExceeded}
 }
 
-// simulationStateReader implements commitmentdb.StateReader for eth_simulateV1.
+// simulationStateReader implements commitmentdb.StateReader for eth_simulateV1 and debug_intermediateRoots.
 //
 // WithHistory()=false enables PutBranch to write modified trie branches to sd.mem.
 // This is critical for multi-block simulations: after block N's ComputeCommitment,
@@ -1268,7 +1319,8 @@ func clientLimitExceededError(message string) error {
 // Read routing:
 //   - sd.GetMemBatch() hit (any domain): post-simulation value from previous or current block.
 //   - CommitmentDomain miss: GetAsOf at commitmentAsOfTxNum = base-parent commitment.
-//   - Other domains miss: GetAsOf at plainStateAsOfTxNum = base-parent account state.
+//   - Storage miss of a swept account: removed.
+//   - Other misses: GetAsOf at plainStateAsOfTxNum = base-parent account state.
 type simulationStateReader struct {
 	sd                  *execctx.SharedDomains
 	roTx                kv.TemporalTx
@@ -1285,6 +1337,9 @@ func (r *simulationStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint
 		return v, s, nil
 	}
 	asOf := r.plainStateAsOfTxNum
+	if d == kv.StorageDomain && r.sd.StorageWiped(plainKey) {
+		return nil, kv.Step(asOf / stepSize), nil
+	}
 	if d == kv.CommitmentDomain {
 		asOf = r.commitmentAsOfTxNum
 	}
@@ -1299,7 +1354,7 @@ func (r *simulationStateReader) Clone(tx kv.TemporalTx) commitmentdb.StateReader
 	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum)
 }
 
-// CloneForWorker mirrors Clone. eth_simulation runs commitment single-threaded
+// CloneForWorker mirrors Clone. Both callers run commitment single-threaded
 // (no concurrent warmup), so worker metering isn't needed here.
 func (r *simulationStateReader) CloneForWorker(_ context.Context, tx kv.TemporalTx) commitmentdb.StateReader {
 	return newHistoryCommitmentOnlyReader(tx, r.sd, r.commitmentAsOfTxNum, r.plainStateAsOfTxNum)
@@ -1320,8 +1375,8 @@ func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomain
 // sees the correct simulated state from block N.
 //
 // Read routing:
-//   - sharedDomains.GetMemBatch().GetLatest(domain, key) hit: return the simulated value.
-//   - miss: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
+//   - sharedDomains.GetLatestFromMemory(domain, key) hit: return the simulated value, empty for a slot wiped in memory.
+//   - other misses: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
 type simulationTransactionStateReader struct {
 	sd            *execctx.SharedDomains
 	roTx          kv.TemporalTx
@@ -1340,19 +1395,21 @@ func newSimulationTransactionStateReader(roTx kv.TemporalTx, sd *execctx.SharedD
 	}
 }
 
-// historicalPutDel writes a simulation on a historical block. SharedDomains resolves the previous
-// value of a write from the head state, so a write equal to head is dropped and a delete of a key
-// gone at head writes no tombstone: in both cases the next simulated block reads the base value.
-// It resolves the previous value from the simulation's own view instead.
-type historicalPutDel struct {
+// simulationPutDel writes a simulation. Once a removal swept an account's storage, its slots read as removed unless
+// the simulation wrote them later.
+// On a historical base, SharedDomains resolves the previous value of a write from the head state, so a write equal
+// to head is dropped and a delete of a key gone at head writes no tombstone: in both cases the next simulated block
+// reads the base value. It resolves the previous value from the simulation's own view instead.
+type simulationPutDel struct {
 	kv.TemporalPutDel
 	view         *simulationTransactionStateReader
+	latest       bool
 	touched      keysByAccount
 	sweptStorage map[accounts.Address]struct{}
 }
 
-func (p *historicalPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, error) {
-	if prevVal != nil {
+func (p *simulationPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, error) {
+	if prevVal != nil || p.latest {
 		return prevVal, nil
 	}
 	enc, err := p.view.getEncoded(domain, k)
@@ -1362,7 +1419,7 @@ func (p *historicalPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, er
 	return enc, err
 }
 
-func (p *historicalPutDel) DomainPut(domain kv.Domain, k, v []byte, txNum uint64, prevVal []byte) error {
+func (p *simulationPutDel) DomainPut(domain kv.Domain, k, v []byte, txNum uint64, prevVal []byte) error {
 	prevVal, err := p.prev(domain, k, prevVal)
 	if err != nil {
 		return err
@@ -1370,7 +1427,7 @@ func (p *historicalPutDel) DomainPut(domain kv.Domain, k, v []byte, txNum uint64
 	return p.TemporalPutDel.DomainPut(domain, k, v, txNum, prevVal)
 }
 
-func (p *historicalPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, prevVal []byte) error {
+func (p *simulationPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, prevVal []byte) error {
 	if domain == kv.AccountsDomain {
 		if err := p.DomainDel(kv.CodeDomain, k, txNum, nil); err != nil {
 			return err
@@ -1383,20 +1440,26 @@ func (p *historicalPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, p
 	if err != nil {
 		return err
 	}
+	if domain == kv.AccountsDomain {
+		// The code and storage are removed above. SharedDomains would walk the stored slots again.
+		return p.view.sd.DeleteAccountNoCascade(p.view.roTx, k, txNum, prevVal)
+	}
 	return p.TemporalPutDel.DomainDel(domain, k, txNum, prevVal)
 }
 
-// DomainDelPrefix also deletes the base block's slots: SharedDomains walks head storage only.
-func (p *historicalPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
-	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil {
-		return err
-	}
+// DomainDelPrefix removes all of an account's storage. With commitment v3 SharedDomains wipes it in memory, see
+// EnableInMemStorageWipes. The legacy trie needs a tombstone
+// for each stored slot, and on a historical base also for the base block's slots: SharedDomains walks head storage only.
+func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
 	if domain != kv.StorageDomain {
-		return nil
+		return p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum)
 	}
 	address := accounts.InternAddress(common.BytesToAddress(prefix))
 	_, swept := p.sweptStorage[address]
 	p.sweptStorage[address] = struct{}{}
+	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil || p.latest || inMemStorageWipesSupported(p.view.sd) {
+		return err
+	}
 	to, _ := kv.NextSubtree(prefix)
 	it, err := p.view.roTx.RangeAsOf(kv.StorageDomain, prefix, to, p.view.firstMinTxNum, order.Asc, kv.Unlim)
 	if err != nil {
@@ -1423,9 +1486,15 @@ func (p *historicalPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 	return nil
 }
 
+// inMemStorageWipesSupported reports whether sd's commitment drops a removed storage subtree at once. Only commitment v3
+// collects the updates that carry this flag.
+func inMemStorageWipesSupported(sd *execctx.SharedDomains) bool {
+	return sd.GetCommitmentContext().GetUpdates().Mode() == commitment.ModeCollect
+}
+
 // getEncoded returns the encoded value for a domain key: checks mem batch first, then falls back to GetAsOf.
 func (r *simulationTransactionStateReader) getEncoded(domain kv.Domain, key []byte) ([]byte, error) {
-	enc, _, ok := r.sd.GetMemBatch().GetLatest(domain, key)
+	enc, _, ok := r.sd.GetLatestFromMemory(domain, key)
 	if ok {
 		return enc, nil
 	}
@@ -1548,6 +1617,13 @@ func (s *simulator) computeCommitmentFromStateHistory(
 					return nil, err
 				}
 				s.logger.Debug("Touch key", "domain", kv.StorageDomain, "key", address.Value().Hex()[2:]+loc.Value().Hex()[2:])
+			}
+		}
+		if inMemStorageWipesSupported(tsd) {
+			// The replay starts from the base block, so every storage the request removed is removed again.
+			for address := range s.sweptStorage {
+				addr := address.Value()
+				tsd.DeleteStorageSubtree(addr[:])
 			}
 		}
 

@@ -14,28 +14,31 @@ const (
 	flagBalance
 )
 
-// OperatorKindCode is "enum" type for defining the opcodes of the stack machine that reconstructs the structure of tries from Structure tape
+// OperatorKindCode identifies an operation in the witness stream. Each stack entry
+// holds a reference and, when available, the corresponding node. Branches and
+// extensions embed a child's RLP encoding if it is shorter than 32 bytes and
+// use its hash otherwise.
 type OperatorKindCode uint8
 
 const (
-	// OpLeaf creates leaf node and pushes it onto the node stack, its hash onto the hash stack
+	// OpLeaf pushes a leaf with the supplied key and value.
 	OpLeaf OperatorKindCode = iota
-	// OpExtension pops a node from the node stack, constructs extension node from it and its operand's key, and pushes this extension node onto
-	// the node stack, its hash onto the hash stack
+	// OpExtension wraps the top child in an extension with the supplied key prefix.
 	OpExtension
-	// OpBranch has operand, which is a bitset representing digits in the branch node. Pops the children nodes from the node stack (the number of
-	// children is equal to the number of bits in the bitset), constructs branch node and pushes it onto the node stack, its hash onto the hash stack
+	// OpBranch consumes one child per nibble selected by its mask and pushes a branch.
+	// The child for the highest selected nibble is on top of the stack.
 	OpBranch
-	// OpHash and pushes the hash them onto the stack.
+	// OpHash pushes a supplied subtree hash or code hash.
 	OpHash
-	// OpCode constructs code node and pushes it onto the node stack, its hash onto the hash stack.
+	// OpCode pushes a code node with the Keccak hash of its bytecode.
 	OpCode
-	// OpAccountLeaf constructs an account node (without any storage and code) and pushes it onto the node stack, its hash onto the hash stack.
+	// OpAccountLeaf pushes an account leaf. If both HasCode and HasStorage are set,
+	// it first pops the storage root, then the contract code or code hash.
 	OpAccountLeaf
-	// OpEmptyRoot places nil onto the node stack, and empty root hash onto the hash stack.
+	// OpEmptyRoot pushes the empty trie root hash with a nil node.
 	OpEmptyRoot
 
-	// OpNewTrie stops the processing, because another trie is encoded into the witness.
+	// OpNewTrie marks the end of the current trie in the witness stream.
 	OpNewTrie = OperatorKindCode(0xBB)
 )
 

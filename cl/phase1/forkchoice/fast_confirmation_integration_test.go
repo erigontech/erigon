@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -56,7 +57,7 @@ func TestFastConfirmationMissedDeadlineResetsToFinalized(t *testing.T) {
 	store.SetSynced(true)
 	slotStart := store.genesisTime*1000 + store.beaconCfg.SecondsPerSlot*1000
 	now := slotStart + store.getAttestationDueMs(0)
-	store.timeMs.Store(now)
+	store.setTimeWithSlotStartsRun(now)
 	require.NoError(t, store.OnFastConfirmation(t.Context(), now, nil))
 	require.Equal(t, head.Root, store.fastConfirmation.result.Load().root)
 	select {
@@ -92,6 +93,26 @@ func TestFastConfirmationSnapshotUsesExactVotesAndOwnedState(t *testing.T) {
 	store.unrealizedJustifications.Delete(root)
 	_, err = store.fastConfirmationView(store.Slot())
 	require.NoError(t, err, "finalized metadata may be pruned")
+}
+
+func TestFastConfirmationSnapshotReadsOverflowVotes(t *testing.T) {
+	_, anchor, _ := tests.GetBellatrixRandom()
+	store := newOverlapTestStore(t, anchor, nil, false).store
+	store.EnableFastConfirmation(anchor.CurrentJustifiedCheckpoint())
+	store.OnTick((anchor.GenesisTime() + (anchor.Slot()+1)*anchor.BeaconConfig().SecondsPerSlot) * 1000)
+	root := store.AnchorRoot()
+	compact := LatestMessage{Root: root, Epoch: 3, Slot: anchor.Slot()}
+	overflow := LatestMessage{Root: root, Epoch: math.MaxUint64, Slot: anchor.Slot()}
+	store.latestMessages.set(0, compact)
+	store.latestMessages.set(1, overflow)
+	require.Len(t, store.latestMessages.overflow, 1)
+	view, err := store.fastConfirmationView(store.Slot())
+	require.NoError(t, err)
+	require.NotNil(t, view)
+	require.Greater(t, len(view.votes), 2)
+	require.Equal(t, fcrVote{root: root, epoch: compact.Epoch, status: cltypes.PayloadStatusPending}, view.votes[0])
+	require.Equal(t, fcrVote{root: root, epoch: overflow.Epoch, status: cltypes.PayloadStatusPending}, view.votes[1])
+	require.Equal(t, fcrVote{}, view.votes[2])
 }
 
 func TestFastConfirmationRunsOncePerSlot(t *testing.T) {
@@ -267,7 +288,7 @@ func TestFastConfirmationPublishedHashExpires(t *testing.T) {
 	<-store.FastConfirmationChanged()
 
 	expiry := 2 * store.beaconCfg.SlotsPerEpoch * store.beaconCfg.SecondsPerSlot * 1000
-	store.timeMs.Store(expiry - 1)
+	store.setTimeWithSlotStartsRun(expiry - 1)
 	_, safe := store.GetExecutionFinalityHashes(confirmed, common.Hash{}, common.Hash{})
 	require.Equal(t, common.Hash{20}, safe)
 	store.OnTick(expiry)
@@ -284,7 +305,7 @@ func TestFastConfirmationMissedEpochStartPublication(t *testing.T) {
 	store, confirmed := newPublishedConfirmationStore(t)
 	slotMs := store.beaconCfg.SecondsPerSlot * 1000
 	lastSlot := store.beaconCfg.SlotsPerEpoch - 1
-	store.timeMs.Store(lastSlot * slotMs)
+	store.setTimeWithSlotStartsRun(lastSlot * slotMs)
 	store.publishConfirmation(confirmed, lastSlot)
 	require.Len(t, store.FastConfirmationChanged(), 1)
 	<-store.FastConfirmationChanged()
@@ -569,6 +590,7 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 			checkpoint := solid.Checkpoint{Root: anchor.Root}
 			graph.currentJustified = checkpoint
 			store.finalizedCheckpoint.Store(checkpoint)
+			store.justifiedCheckpoint.Store(checkpoint)
 			store.unrealizedJustifiedCheckpoint.Store(checkpoint)
 			store.latestMessages = newLatestMessagesStore(4)
 			parent, child := common.Hash{4}, common.Hash{5}
@@ -607,7 +629,7 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 			require.Equal(t, tc.inlineParent, store.cutOffByInvalidation(parent))
 			require.Equal(t, cutOff, store.cutOffByInvalidation(child))
 			store.headHash, store.headSlot = child, 2
-			store.timeMs.Store(3 * store.beaconCfg.SecondsPerSlot * 1000)
+			store.setTimeWithSlotStartsRun(3 * store.beaconCfg.SecondsPerSlot * 1000)
 			store.EnableFastConfirmation(checkpoint)
 			for i := range 4 {
 				store.latestMessages.set(i, LatestMessage{Root: child, Slot: 2})
@@ -639,7 +661,7 @@ func TestFastConfirmationHeadAfterEligibleVote(t *testing.T) {
 	f.unrealizedJustifiedCheckpoint.Store(cp)
 	f.checkpointStates.Store(cp, &checkpointState{beaconConfig: f.beaconCfg, balances: []uint64{32}, actives: []byte{1}, slasheds: []byte{0}, validatorSetSize: 1})
 	slot := g.headers[cp.Root].Slot + 2
-	f.timeMs.Store(slot * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(slot * f.beaconCfg.SecondsPerSlot * 1000)
 	f.EnableFastConfirmation(cp)
 	supported, other := common.Hash{0x41}, common.Hash{0x42}
 	for _, r := range []common.Hash{supported, other} {
@@ -669,7 +691,7 @@ func TestFastConfirmationEquivocationWithoutLatestMessage(t *testing.T) {
 	f.EnableFastConfirmation(anchor.CurrentJustifiedCheckpoint())
 	slot := anchor.Slot() + 1
 	f.OnTick((anchor.GenesisTime() + slot*f.beaconCfg.SecondsPerSlot) * 1000)
-	index := len(f.latestMessages.latestMessages)
+	index := f.latestMessages.latestMessagesCount()
 	f.setUnequivocating(uint64(index))
 	require.True(t, f.isUnequivocating(uint64(index)))
 	view, err := f.fastConfirmationView(slot)
@@ -709,7 +731,7 @@ func TestFastConfirmationIgnoresGossipOutsideTargetEpochWindow(t *testing.T) {
 	cp := solid.Checkpoint{Root: common.Hash{1}}
 	f.finalizedCheckpoint.Store(cp)
 	slots := f.beaconCfg.SlotsPerEpoch
-	f.timeMs.Store(3 * slots * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun(3 * slots * f.beaconCfg.SecondsPerSlot * 1000)
 	f.EnableFastConfirmation(cp)
 	for _, epoch := range []uint64{1, 2} {
 		f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{

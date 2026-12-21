@@ -113,7 +113,7 @@ func runParallelExecV3WithChaosGate(t *testing.T, ctx context.Context, m *execmo
 	execCfg := stagedsync.StageExecuteBlocksCfg(
 		m.DB, m.Cfg().Prune, m.Cfg().BatchSize, m.ChainConfig, m.Engine, &vm.Config{},
 		m.Notifications, m.Cfg().StateStream, false /*badBlockHalt*/, m.Dirs, m.BlockReader,
-		m.Cfg().Genesis, syncCfg, false /*experimentalBAL*/, exec.NewBlockReadAheader(),
+		m.Cfg().Genesis, syncCfg, exec.NewBlockReadAheader(),
 	)
 
 	rwTx, err := m.DB.BeginTemporalRw(ctx)

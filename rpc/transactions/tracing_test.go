@@ -81,7 +81,7 @@ func TestTraceTxnGasUsage(t *testing.T) {
 				if tc.tracer != "" {
 					cfg.Tracer = &tc.tracer
 				}
-				tracer, streaming, cancel, err := AssembleTracer(t.Context(), cfg, common.Hash{}, nil,
+				tracer, streaming, ctx, cancel, err := AssembleTracer(t.Context(), cfg, common.Hash{}, nil,
 					common.Hash{}, 0, stream, time.Second)
 				require.NoError(t, err)
 				defer cancel()
@@ -92,7 +92,7 @@ func TestTraceTxnGasUsage(t *testing.T) {
 				if !fork.amsterdam {
 					chainConfig.AmsterdamTime = nil
 				}
-				err = ExecuteTraceTx(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, cfg,
+				err = ExecuteTraceTx(ctx, evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, cfg,
 					&chainConfig, stream, tracer, streaming, nil, func(evm *vm.EVM, refunds bool) (*evmtypes.ExecutionResult, error) {
 						tracer.OnTxStart(evm.GetVMContext(), types.NewTransaction(0, common.Address{}, nil, 100_000, nil, nil), accounts.ZeroAddress)
 						tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, nil,
@@ -132,12 +132,14 @@ func TestTraceTxnGasUsage(t *testing.T) {
 					require.NoError(t, json.Unmarshal(result["calls"], &calls))
 					require.Len(t, calls, 1)
 					require.JSONEq(t, `"0x1f4"`, string(calls[0]["gasUsed"]))
-					require.NotContains(t, calls[0], "regularGasUsed")
-					require.NotContains(t, calls[0], "stateGasUsed")
 					require.NotContains(t, calls[0], "gasRefund")
 					if fork.amsterdam {
+						require.JSONEq(t, `"0x1f4"`, string(calls[0]["regularGasUsed"]))
+						require.JSONEq(t, `"0x3e8"`, string(calls[0]["stateGasUsed"]))
 						require.JSONEq(t, `"0x2710"`, string(calls[0]["stateGasReservoir"]))
 					} else {
+						require.NotContains(t, calls[0], "regularGasUsed")
+						require.NotContains(t, calls[0], "stateGasUsed")
 						require.NotContains(t, calls[0], "stateGasReservoir")
 					}
 				}
@@ -185,7 +187,7 @@ func TestTraceTxCompletionV2(t *testing.T) {
 			blockCtx := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 1_000_000}
 			txnGasUsage, err := TraceTx(t.Context(), nil, nil, msg, blockCtx, protocol.NewEVMTxContext(msg),
 				uint256.NewInt(0), common.Hash{}, 0, ts, &tracersConfig.TraceConfig{Tracer: &name},
-				chain.AllProtocolChanges, jsonstream.New(io.Discard), time.Second, nil)
+				chain.AllProtocolChanges, jsonstream.New(io.Discard), time.Second, nil, nil)
 			require.Equal(t, 1, calls)
 			require.Equal(t, received, txnGasUsage)
 			if gasLimit == 100 {
@@ -208,7 +210,7 @@ func TestTraceTxCompletionV2(t *testing.T) {
 
 func assembleWithLogConfig(t *testing.T, cfg *logger.LogConfig, tracerName *string) error {
 	t.Helper()
-	_, _, cancel, err := AssembleTracer(
+	_, _, _, cancel, err := AssembleTracer(
 		t.Context(),
 		&tracersConfig.TraceConfig{LogConfig: cfg, Tracer: tracerName},
 		common.Hash{}, nil, common.Hash{}, 0,
@@ -359,7 +361,7 @@ func BenchmarkTraceTxAccountReads(b *testing.B) {
 				}
 				_, err := TraceTx(b.Context(), nil, txn, msg, blockCtx, protocol.NewEVMTxContext(msg),
 					uint256.NewInt(0), common.Hash{}, 0, ts, config, chain.TestChainOsakaConfig,
-					jsonstream.New(io.Discard), time.Minute, nil)
+					jsonstream.New(io.Discard), time.Minute, nil, nil)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -373,7 +375,7 @@ func TestAssembleTracerStopsAJSConstructorAtTheTimeout(t *testing.T) {
 	code, timeout := "(function(){ while (true) {} })()", "50ms"
 	done := make(chan error, 1)
 	go func() {
-		_, _, cancel, err := AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout},
+		_, _, _, cancel, err := AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout},
 			common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Minute)
 		cancel()
 		done <- err
@@ -389,7 +391,7 @@ func TestAssembleTracerStopsAJSConstructorAtTheTimeout(t *testing.T) {
 func TestAssembleTracerStopsARegexpMatchSoonAfterTheTimeout(t *testing.T) {
 	t.Parallel()
 	code, timeout := "{fault: function() {}, result: function() { return /^(?=(a|aa)+b)/.test('a'.repeat(64)); }}", "500ms"
-	tracer, _, cancel, err := AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout},
+	tracer, _, _, cancel, err := AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout},
 		common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Minute)
 	require.NoError(t, err, "the timeout must come from GetResult, not from tracer setup")
 	defer cancel()
@@ -433,7 +435,7 @@ func TestAssembleTracerCapsTheClientTimeout(t *testing.T) {
 	code, timeout := "{result: function() { return 1 }, fault: function() {}}", "1h"
 	config := &tracersConfig.TraceConfig{Tracer: &code, Timeout: &timeout}
 
-	tracer, _, cancel, err := AssembleTracer(t.Context(), config, common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Second)
+	tracer, _, _, cancel, err := AssembleTracer(t.Context(), config, common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Second)
 	require.NoError(t, err)
 	defer cancel()
 

@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/diagnostics/syscheck"
+	"github.com/erigontech/erigon/execution/types"
 	erigoncli "github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/debug"
 )
@@ -63,6 +64,7 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 
 	syscheck.CheckKernelAllocationHints(ctx, logger)
 	go crypto.PrefaultKeccakCache()
+	go types.PrefaultSenderCache()
 
 	debugMux := cmp.Or(metricsMux, pprofMux)
 

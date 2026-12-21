@@ -816,7 +816,8 @@ func (r *parentStateReader) ReadAccountStorage(address accounts.Address, key acc
 // ExecutionWitness implements debug_executionWitness.
 // It executes a block using a historical state reader, records all state accesses
 // (accounts, storage, code), and builds merkle proofs for the accessed keys.
-func (api *DebugAPIImpl) ExecutionWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, mode *string) (*ExecutionWitnessResult, error) {
+func (api *DebugAPIImpl) ExecutionWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, mode *string) (_ *ExecutionWitnessResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if err := rejectPendingState(blockNrOrHash); err != nil {
 		return nil, err
 	}
@@ -855,7 +856,7 @@ func (api *DebugAPIImpl) ExecutionWitness(ctx context.Context, blockNrOrHash rpc
 		return nil, err
 	}
 	if !commitmentHistoryEnabled {
-		return nil, fmt.Errorf("debug_executionWitness requires commitment history: restart the node with --prune.experimental.include-commitment-history")
+		return nil, fmt.Errorf("debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history")
 	}
 
 	info, err := api.resolveWitnessBlock(ctx, tx, blockNrOrHash)

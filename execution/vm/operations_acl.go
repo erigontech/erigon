@@ -32,51 +32,6 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// gasSetCodeFrom checks each account access charge before reading that account.
-// It saves a valid source for opSetCodeFrom even when the destination already has the same code.
-func gasSetCodeFrom(evm *EVM, scope *CallContext, available mdgas.MdGas, _ uint64) (mdgas.MdGasCost, error) {
-	if evm.readOnly {
-		return mdgas.MdGasCost{}, ErrWriteProtection
-	}
-	config := evm.chainConfig
-	switch scope.Address() {
-	case params.BeaconRootsAddress, params.HistoryStorageAddress,
-		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
-		config.GetBuilderDepositContract(), config.GetBuilderExitContract():
-		return mdgas.MdGasCost{}, ErrWriteProtection
-	}
-	source := scope.peekAddress(evm)
-	ts := evm.TransactionState()
-	tracer := evm.Config().Tracer
-	cost := mdgas.MdGasCost{Execution: codeAccessGas(ts, source, tracer)}
-	if available.Execution < cost.Execution {
-		return cost, ErrOutOfGas
-	}
-	recordCodeAccess(ts, source, tracer)
-	scope.adoption, scope.writeAdoption = accounts.Code{}, false
-	code, err := ts.ResolveCode(source, false)
-	if err != nil {
-		return cost, err
-	}
-	if code.IsEmpty() || code.Bytes[0] == 0xef || ts.ContractCreatedInTx(source) {
-		return cost, nil
-	}
-	cost.Execution += params.WarmStorageReadCostEIP2929
-	if available.Execution < cost.Execution {
-		return cost, ErrOutOfGas
-	}
-	current, err := ts.GetCodeHash(scope.Address())
-	if err != nil {
-		return cost, err
-	}
-	scope.adoption = code
-	scope.writeAdoption = current != code.Hash
-	if scope.writeAdoption {
-		cost.Execution += params.AccountWriteCostEIP8038
-	}
-	return cost, nil
-}
-
 func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 	return func(evm *EVM, callContext *CallContext, scopeGas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
 		rules := evm.chainRules
@@ -382,10 +337,14 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 			return mdgas.MdGasCost{}, ErrWriteProtection
 		}
 		addr := evm.intraBlockState.InternAddress(callContext.Stack.back(1))
+		repeat := callContext.callee.addr == addr && evm.intraBlockState.ReusesCallee(addr) && evm.intraBlockState.AddressInAccessList(addr)
+		if !repeat {
+			callContext.callee.addr, callContext.callee.code = accounts.Address{}, accounts.Code{}
+		}
 		coldAccountAccess := coldAccountAccessCost(evm.ChainRules())
 		// Check slot presence in the access list
 		var accessGas uint64
-		if !evm.intraBlockState.AddressInAccessList(addr) {
+		if !repeat && !evm.intraBlockState.AddressInAccessList(addr) {
 			// The WarmStorageReadCostEIP2929 (100) is already deducted in the form of a constant cost, so
 			// the cost to charge for cold access, if any, is Cold - Warm
 			accessGas = coldAccountAccess - params.WarmStorageReadCostEIP2929
@@ -438,9 +397,12 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 		}
 
 		// Check if code is a delegation and if so, charge for resolution.
-		dd, ok, err := evm.intraBlockState.GetDelegatedDesignation(addr)
-		if err != nil {
-			return mdgas.MdGasCost{}, err
+		var dd accounts.Address
+		var ok bool
+		if !repeat {
+			if dd, ok, err = evm.CallDelegation(addr); err != nil {
+				return mdgas.MdGasCost{}, err
+			}
 		}
 
 		var delegationGas uint64
@@ -459,6 +421,9 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 			}
 			availableGas.Execution -= delegationGas
 			evm.intraBlockState.AddAddressToAccessList(dd)
+		}
+		if !ok && !callContext.callee.off && (repeat || evm.intraBlockState.ReusesCallee(addr)) {
+			callContext.callee.addr = addr
 		}
 
 		// 63/64ths rule with the reduced gas (after base + state + delegation).

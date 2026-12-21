@@ -23,7 +23,7 @@ import (
 	"fmt"
 	"math/bits"
 	"slices"
-	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
@@ -34,6 +34,7 @@ import (
 var (
 	errNodeKey    = errors.New("commitment v3: invalid node key")
 	errNodeRecord = errors.New("commitment v3: invalid node record")
+	errNoWorker   = errors.New("commitment v3: no worker context available")
 )
 
 type graph struct {
@@ -180,7 +181,7 @@ func applyDeltas(parts deltaParts, putBranch func(key, data, prev []byte) error,
 	return nil
 }
 
-func (g graph) materialize(runCtx context.Context, ctx commitment.PatriciaContext, n, root *node, acc *deltaParts) ([32]byte, error) {
+func (g graph) materialize(runCtx context.Context, ctx brancher, n, root *node, acc *deltaParts) ([32]byte, error) {
 	g.dropDead(n, n.dead, acc)
 	n.dead = nil
 	for m := n.childMask &^ n.leafMask; m != 0; m &= m - 1 {
@@ -255,58 +256,90 @@ func (g graph) childExt(n, child, root *node) []byte {
 }
 
 type foldPlan struct {
-	ctx        context.Context
-	factory    commitment.TrieContextFactory
-	workers    int
-	fanOutMin  int
-	tryAcquire bool
+	ctx       context.Context
+	factory   commitment.TrieContextFactory
+	workers   int
+	fanOutMin int
 }
 
 func (p foldPlan) parallel() bool {
 	return p.factory != nil && p.workers > 1
 }
 
-func (p foldPlan) run(caller commitment.PatriciaContext, nibs []int, fn func(commitment.PatriciaContext, int, int) error) error {
-	return p.runEach(caller, len(nibs), func(k int) int { return nibs[k] }, fn)
+type foldWorker struct {
+	ctx     context.Context
+	factory commitment.TrieContextFactory
+	reader  commitment.PatriciaContext
+	cleanup func()
 }
 
-func (p foldPlan) runEach(caller commitment.PatriciaContext, n int, nibAt func(k int) int, fn func(commitment.PatriciaContext, int, int) error) error {
-	eg, egCtx := errgroup.WithContext(p.ctx)
-	eg.SetLimit(min(p.workers, n))
-	acquireCtx := egCtx
-	if p.tryAcquire {
-		acquireCtx = kv.WithNonBlockingAcquire(egCtx)
-	}
-	var mu sync.Mutex
-	var left [][2]int
-	for k := range n {
-		nib := nibAt(k)
-		if nib < 0 {
-			break
+func (w *foldWorker) acquire() commitment.PatriciaContext {
+	if w.reader == nil {
+		w.reader, w.cleanup = w.factory(kv.WithNonBlockingAcquire(w.ctx))
+		if w.reader == nil {
+			w.close()
 		}
+	}
+	return w.reader
+}
+
+func (w *foldWorker) close() {
+	if w.cleanup != nil {
+		w.cleanup()
+	}
+	w.reader, w.cleanup = nil, nil
+}
+
+func (w *foldWorker) Branch(key []byte) ([]byte, kv.Step, error) {
+	return w.BranchOwned(key)
+}
+
+func (w *foldWorker) BranchOwned(key []byte) ([]byte, kv.Step, error) {
+	reader := w.acquire()
+	if reader == nil {
+		return nil, 0, errNoWorker
+	}
+	return branchOwned(reader, key)
+}
+
+func (p foldPlan) run(caller commitment.PatriciaContext, nibs []int, fn func(commitment.PatriciaContext, int, int) error) error {
+	eg, egCtx := errgroup.WithContext(p.ctx)
+	var next atomic.Int32
+	var left [16]bool
+	for range min(p.workers, len(nibs)) {
 		eg.Go(func() error {
-			workerCtx, cleanup := p.factory(acquireCtx)
-			if cleanup != nil {
-				defer cleanup()
-			}
-			if workerCtx == nil {
-				if !p.tryAcquire {
-					return errNodeRecord
+			worker := foldWorker{ctx: egCtx, factory: p.factory}
+			defer worker.close()
+			for {
+				k := int(next.Add(1)) - 1
+				if k >= len(nibs) {
+					return nil
 				}
-				mu.Lock()
-				left = append(left, [2]int{k, nib})
-				mu.Unlock()
-				return nil
+				if err := egCtx.Err(); err != nil {
+					return err
+				}
+				workerCtx := worker.acquire()
+				if workerCtx == nil {
+					left[k] = true
+					continue
+				}
+				if err := fn(workerCtx, k, nibs[k]); err != nil {
+					return err
+				}
 			}
-			return fn(workerCtx, k, nib)
 		})
 	}
 	if err := eg.Wait(); err != nil {
 		return err
 	}
-	slices.SortFunc(left, func(a, b [2]int) int { return a[0] - b[0] })
-	for _, kn := range left {
-		if err := fn(caller, kn[0], kn[1]); err != nil {
+	for k, nib := range nibs {
+		if !left[k] {
+			continue
+		}
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(caller, k, nib); err != nil {
 			return err
 		}
 	}

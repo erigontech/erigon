@@ -84,7 +84,7 @@ func (t *gloasWeightTree) update(validatorIndex uint64) {
 		return
 	}
 	vi := int(validatorIndex)
-	if vi >= t.state.validatorSetSize || vi >= len(t.state.balances) {
+	if validatorIndex >= uint64(t.state.validatorSetSize) || validatorIndex >= uint64(len(t.state.balances)) {
 		return
 	}
 	t.applied = growGloasContributions(t.applied, vi+1)
@@ -177,14 +177,15 @@ func (t *gloasWeightTree) rebuildDirectWeights(cs *checkpointState) {
 		node.directEmpty = 0
 		node.directFull = 0
 	}
-	t.applied = growGloasContributions(t.applied, t.f.latestMessages.latestMessagesCount())
+	count := t.f.latestMessages.latestMessagesCount()
+	t.applied = growGloasContributions(t.applied, count)
 	for i := range t.applied {
 		t.applied[i] = gloasVoteContribution{}
 	}
 	if t.missingRootVotes != nil {
 		clear(t.missingRootVotes)
 	}
-	for i := 0; i < t.f.latestMessages.latestMessagesCount(); i++ {
+	for i := range count {
 		t.addValidatorContribution(uint64(i), cs)
 	}
 	t.allDirty = false
@@ -222,7 +223,7 @@ func (t *gloasWeightTree) addValidatorContribution(validatorIndex uint64, cs *ch
 
 func (t *gloasWeightTree) removeAppliedContribution(validatorIndex uint64) {
 	vi := int(validatorIndex)
-	if vi >= len(t.applied) || !t.applied[vi].set {
+	if validatorIndex >= uint64(len(t.applied)) || !t.applied[vi].set {
 		return
 	}
 	if t.applied[vi].direct {

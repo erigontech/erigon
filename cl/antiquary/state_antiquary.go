@@ -128,21 +128,20 @@ func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.
 	if err := stateSn.OpenFolder(); err != nil {
 		return false, err
 	}
-	if stateSn.BlocksAvailable() == 0 {
+	throughSlot := stateSn.BlocksAvailable()
+	if throughSlot == 0 {
 		return false, nil
 	}
-	blocksAvaiable := stateSn.BlocksAvailable()
 	stateSnRoTx := stateSn.View()
 	defer stateSnRoTx.Close()
-	log.Info("[Caplin-Archive] filling validators table", "from", 0, "to", stateSn.BlocksAvailable())
+	log.Info("[Caplin-Archive] filling validators table", "from", 0, "to", throughSlot)
 	logTicker := time.NewTicker(10 * time.Second)
 	defer logTicker.Stop()
 	start := time.Now()
-	var lastSlot uint64
-	for slot := uint64(0); slot <= stateSn.BlocksAvailable(); slot++ {
+	for slot := uint64(0); slot <= throughSlot; slot++ {
 		select {
 		case <-logTicker.C:
-			log.Info("[Caplin-Archive] Filled validators table", "progress", fmt.Sprintf("%d/%d", slot, stateSn.BlocksAvailable()))
+			log.Info("[Caplin-Archive] Filled validators table", "progress", fmt.Sprintf("%d/%d", slot, throughSlot))
 		default:
 		}
 		seg, ok := stateSnRoTx.VisibleSegment(slot, kv.StateEvents)
@@ -183,14 +182,48 @@ func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.
 		); err != nil {
 			return false, fmt.Errorf("replay validator events at slot %d: %w", slot, err)
 		}
-		lastSlot = slot
 	}
-	validatorsTable.SetSlot(lastSlot)
-	logger.Info("[Antiquary] Filled static validators table", "slots", blocksAvaiable, "elapsed", time.Since(start))
+	validatorsTable.SetSlot(throughSlot)
+	logger.Info("[Antiquary] Filled static validators table", "slots", throughSlot, "elapsed", time.Since(start))
 	return true, nil
 }
 
 const stateAntiquaryMaxSlotsPerCommit uint64 = 4 * clparams.SlotsPerDump
+
+// seedPQRegistrations makes the lists of the state the baseline of the collector, so the first row does not repeat
+// unchanged lists. It applies to a Heze lineage state, and to a state still before Heze whose scanned slot is past the
+// fork slot: the row at the missed fork slot was written from this same state. The slot of the last row at or before
+// the scanned slot, in the table or the snapshots, becomes the previous-row slot of the first new row.
+func (s *Antiquary) seedPQRegistrations(tx kv.Tx, collector *beaconStatesCollector) error {
+	scanned := max(s.currentState.Slot(), s.stateScannedThrough)
+	if !s.currentState.Version().IsHezeLineage() && scanned/s.cfg.SlotsPerEpoch < s.cfg.HezeForkEpoch {
+		return nil
+	}
+	view := s.stateSn.View()
+	defer view.Close()
+	lastRowSlot, err := lastPQRegistrationsRowSlot(state_accessors.GetValFnTxAndSnapshot(tx, view), scanned)
+	if err != nil {
+		return err
+	}
+	return collector.seedPQRegistrationsFromState(s.currentState, lastRowSlot)
+}
+
+// lastPQRegistrationsRowSlot returns the slot of the last row at or before the slot. Every dump slot from the fork
+// slot has a row, so the search stops at the dump slot.
+func lastPQRegistrationsRowSlot(getter state_accessors.GetValFn, slot uint64) (uint64, error) {
+	for dumpSlot := slot - slot%clparams.SlotsPerDump; ; slot-- {
+		row, err := getter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot))
+		if err != nil {
+			return 0, err
+		}
+		if len(row) != 0 {
+			return slot, nil
+		}
+		if slot == dumpSlot {
+			return base_encoding.PQRegistrationsNoPreviousRow, nil
+		}
+	}
+}
 
 func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	// Check if you need to fill the static validators table
@@ -222,6 +255,9 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	if err := s.initializeStateAntiquaryIfNeeded(ctx, tx); err != nil {
 		return err
 	}
+	if err := s.seedPQRegistrations(tx, stateAntiquaryCollector); err != nil {
+		return err
+	}
 	if freshState {
 		// A reconstruction resumed with backoff can re-flush rows the prune
 		// marker already passed; floor the markers so those rows stay prunable.
@@ -231,8 +267,13 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	}
 	if s.currentState.Slot() == s.genesisState.Slot() {
 		// Collect genesis state if we are at genesis
+		seededRowSlot := stateAntiquaryCollector.lastPQRowSlot
+		stateAntiquaryCollector.lastPQRowSlot = base_encoding.PQRegistrationsNoPreviousRow
 		if err := stateAntiquaryCollector.addGenesisState(s.currentState); err != nil {
 			return err
+		}
+		if seededRowSlot != base_encoding.PQRegistrationsNoPreviousRow {
+			stateAntiquaryCollector.lastPQRowSlot = seededRowSlot
 		}
 		// Mark all validators as touched because we just initizialized the whole state.
 		var addErr error
@@ -412,8 +453,10 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			if err := commitBatch(); err != nil {
 				return err
 			}
+			last, lastRoots, lastRowSlot := stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots, stateAntiquaryCollector.lastPQRowSlot
 			stateAntiquaryCollector.close()
 			stateAntiquaryCollector = newBeaconStatesCollector(s.cfg, s.dirs.Tmp, s.logger)
+			stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots, stateAntiquaryCollector.lastPQRowSlot = last, lastRoots, lastRowSlot
 			changedValidators = &sync.Map{}
 			lastCommitSlot = slot
 			s.pruneFrozenStateTables(ctx, s.currentState.Slot())
@@ -431,7 +474,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		// If we have a missed block, we just skip it.
 		if block == nil {
 			if isDumpSlot {
-				if err := stateAntiquaryCollector.collectBalancesDump(slot, s.currentState.RawBalances()); err != nil {
+				if err := stateAntiquaryCollector.collectBalancesDump(slot, s.rawBalances()); err != nil {
 					return err
 				}
 				if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.ValidatorSet()); err != nil {
@@ -460,13 +503,16 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 					}
 				}
 			}
-			if slot%s.cfg.SlotsPerEpoch == 0 {
-				if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.currentState.RawBalances()); err != nil {
+			if snapshotsync.PQRegistrationsRowRequired(s.cfg, slot) {
+				if err := stateAntiquaryCollector.collectPQRegistrations(slot, s.currentState, true); err != nil {
 					return err
 				}
-
-				s.balances32 = s.balances32[:0]
-				s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+			}
+			if slot%s.cfg.SlotsPerEpoch == 0 {
+				if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.rawBalances()); err != nil {
+					return err
+				}
+				s.balances32, s.rawBuf = s.rawBuf, s.balances32
 			}
 			continue
 		}
@@ -529,7 +575,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		events.Reset()
 
 		if isDumpSlot {
-			if err := stateAntiquaryCollector.collectBalancesDump(slot, s.currentState.RawBalances()); err != nil {
+			if err := stateAntiquaryCollector.collectBalancesDump(slot, s.rawBalances()); err != nil {
 				return err
 			}
 			if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.ValidatorSet()); err != nil {
@@ -560,7 +606,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			}
 		}
 		// collect current diffs.
-		if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.currentState.RawBalances()); err != nil {
+		if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.rawBalances()); err != nil {
 			return err
 		}
 
@@ -583,10 +629,14 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 				return err
 			}
 		}
+		if s.currentState.Version().IsHezeLineage() {
+			if err := stateAntiquaryCollector.collectPQRegistrations(slot, s.currentState, snapshotsync.PQRegistrationsRowRequired(s.cfg, slot)); err != nil {
+				return err
+			}
+		}
 		// If we find an epoch, we need to reset the diffs.
 		if slot%s.cfg.SlotsPerEpoch == 0 {
-			s.balances32 = s.balances32[:0]
-			s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+			s.balances32, s.rawBuf = s.rawBuf, s.balances32
 		}
 
 		// antiquate diffs
@@ -598,7 +648,8 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 				return err
 			}
 			if s.currentState.Version() >= clparams.AltairVersion {
-				if err := stateAntiquaryCollector.collectInactivityScores(slot, s.currentState.RawInactivityScores()); err != nil {
+				s.rawBuf = s.currentState.RawInactivityScores(s.rawBuf[:0])
+				if err := stateAntiquaryCollector.collectInactivityScores(slot, s.rawBuf); err != nil {
 					return err
 				}
 			}
@@ -826,10 +877,15 @@ func (s *Antiquary) initializeStateAntiquaryIfNeeded(ctx context.Context, tx kv.
 		break
 	}
 
-	s.balances32 = s.balances32[:0]
-	s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+	s.balances32 = s.currentState.RawBalances(s.balances32[:0])
 	s.stateScannedThrough = 0
 	return s.currentState.InitBeaconState()
+}
+
+// rawBalances encodes the current balances into a buffer that the next call reuses.
+func (s *Antiquary) rawBalances() []byte {
+	s.rawBuf = s.currentState.RawBalances(s.rawBuf[:0])
+	return s.rawBuf
 }
 
 func ptcWindowEpochReconstructionStart(tx kv.Tx, cfg *clparams.BeaconChainConfig, genesisSlot, targetSlot uint64, getter state_accessors.GetValFn) (uint64, bool, error) {
@@ -859,7 +915,8 @@ func ptcWindowEpochReconstructionStart(tx kv.Tx, cfg *clparams.BeaconChainConfig
 }
 
 func shouldBackoffHistoricalStateRead(err error) bool {
-	return errors.Is(err, historical_states_reader.ErrMissingGloasData) ||
+	return errors.Is(err, state_accessors.ErrValidatorTableTruncated) ||
+		errors.Is(err, historical_states_reader.ErrMissingGloasData) ||
 		errors.Is(err, historical_states_reader.ErrMissingHistoryVectorData) ||
 		errors.Is(err, base_encoding.ErrCorruptQueueDiff) ||
 		errors.Is(err, state_accessors.ErrHistoryRebuildRequired)
