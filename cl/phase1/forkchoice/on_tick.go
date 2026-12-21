@@ -154,9 +154,7 @@ func (f *ForkChoiceStore) runSlotStartsThroughLocked(through uint64) {
 }
 
 func (f *ForkChoiceStore) slotStartWorkLocked(currentSlot uint64) {
-	if f.fastConfirmation != nil {
-		f.applyPendingVotes(currentSlot)
-	}
+	f.applyPendingVotes(currentSlot)
 	f.headHash = common.Hash{}
 	f.headPayloadStatus = cltypes.PayloadStatusPending
 	f.proposerBoostRoot.Store(common.Hash{})

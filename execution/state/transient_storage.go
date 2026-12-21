@@ -38,9 +38,10 @@ const transientScanLimit = 32
 // transientSlots only appends, so a slot index stays valid for the journal until
 // the transaction ends.
 type transientSlots struct {
-	values []uint256.Int
-	keys   []TransientKey       // scanned while small; nil once index is built
-	index  map[TransientKey]int // nil until len(values) > transientScanLimit
+	values    []uint256.Int
+	journaled []uint64             // journal.slotEpoch of each slot's latest entry
+	keys      []TransientKey       // scanned while small; nil once index is built
+	index     map[TransientKey]int // nil until len(values) > transientScanLimit
 }
 
 // newTransientStorage creates a new instance of a transientStorage.
@@ -58,7 +59,10 @@ func (t transientStorage) Set(j *journal, addr accounts.Address, key *TransientK
 		s, i = t.add(addr, key)
 	}
 	if prev := s.values[i]; prev != *value {
-		j.transientStorageChange(addr, i, prev)
+		if s.journaled[i] != j.slotEpoch {
+			j.transientStorageChange(addr, i, prev)
+			s.journaled[i] = j.slotEpoch
+		}
 		s.values[i] = *value
 	}
 }
@@ -118,6 +122,7 @@ func (s *transientSlots) find(key *TransientKey) int {
 func (s *transientSlots) add(key *TransientKey) int {
 	i := len(s.values)
 	s.values = append(s.values, uint256.Int{})
+	s.journaled = append(s.journaled, 0)
 	if s.index != nil {
 		s.index[*key] = i
 		return i

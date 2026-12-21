@@ -469,6 +469,39 @@ func TestTransientStorageManySlots(t *testing.T) {
 	check(transientScanLimit / 2)
 }
 
+// A slot is journalled once per snapshot: a revert needs only its value when the snapshot was taken.
+func TestTransientStorageJournalsSlotOncePerSnapshot(t *testing.T) {
+	t.Parallel()
+	state := New(nil)
+	defer state.Close()
+
+	addr := accounts.Address{}
+	key := TransientKey(*uint256.NewInt(1))
+	set := func(v uint64) { state.SetTransientState(addr, &key, uint256.NewInt(v)) }
+	get := func() uint64 { v := state.GetTransientState(addr, &key); return v.Uint64() }
+
+	set(1)
+	outer := state.PushSnapshot()
+	for v := range uint64(1000) {
+		set(v + 2)
+	}
+	require.Equal(t, 2, state.journal.length())
+
+	inner := state.PushSnapshot()
+	set(5000)
+	set(5001)
+	state.PopSnapshot(inner)
+	set(5002)
+	inner = state.PushSnapshot()
+	set(6000)
+	state.RevertToSnapshot(inner, nil)
+	require.Equal(t, uint64(5002), get())
+
+	set(7000)
+	state.RevertToSnapshot(outer, nil)
+	require.Equal(t, uint64(1), get())
+}
+
 func TestTransientStorageRevertAcrossClear(t *testing.T) {
 	t.Parallel()
 	for _, clearLast := range []bool{false, true} {
@@ -1963,4 +1996,65 @@ func TestResetReaderReplacesTransientStorageMap(t *testing.T) {
 	ts.ResetReader(nil)
 	ts.SetTransientState(addr, &key, uint256.NewInt(3))
 	require.Empty(t, previousMap, "ResetReader keeps the largest tx's transient storage map")
+}
+
+func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeDestruct(t *testing.T) {
+	t.Parallel()
+	target := accounts.InternAddress(common.HexToAddress("0xe2"))
+	slot := accounts.InternKey(common.HexToHash("0x01"))
+	contract := accounts.NewAccount()
+	contract.Nonce = 1
+	contract.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{target: &contract}}
+	rules := &chain.Rules{IsSpuriousDragon: true}
+	vm := NewVersionMap(nil)
+
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 2)
+	_, err := ts.ResolveCode(target, true)
+	require.NoError(t, err)
+	exists, err := ts.Exist(target)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.NoError(t, ts.SetState(target, slot, *uint256.NewInt(9)))
+
+	destructor := NewWithVersionMap(reader, vm)
+	defer destructor.Close()
+	destructor.WithTxContext(1, 1)
+	_, err = destructor.Selfdestruct(target, false)
+	require.NoError(t, err)
+	vm.FlushWrites(finalizedWrites(t, destructor, rules), false)
+
+	writes := finalizedWrites(t, ts, rules)
+	_, removed := writes.GetSelfDestruct(target)
+	require.False(t, removed, "tx 2 only wrote the storage of a contract its reads saw live")
+	stored, ok := writes.GetStorage(target, slot)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(9), stored.Val)
+	require.Equal(t, 1, ts.DepTxIndex(), "the verdict read tx 1's in-flight destruct")
+}
+
+func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeNonce(t *testing.T) {
+	t.Parallel()
+	target := accounts.InternAddress(common.HexToAddress("0xe5"))
+	empty := accounts.NewAccount()
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{target: &empty}}
+	rules := &chain.Rules{IsSpuriousDragon: true}
+	vm := NewVersionMap(nil)
+
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 2)
+	require.NoError(t, ts.AddBalance(target, uint256.Int{}, tracing.BalanceChangeTransfer))
+
+	speculative := NewWithVersionMap(reader, vm)
+	defer speculative.Close()
+	speculative.WithTxContext(1, 1)
+	require.NoError(t, speculative.SetNonce(target, 1, tracing.NonceChangeEoACall))
+	vm.FlushWrites(finalizedWrites(t, speculative, rules), false)
+
+	writes := finalizedWrites(t, ts, rules)
+	_, removed := writes.GetSelfDestruct(target)
+	require.True(t, removed, "tx 2 touched an account its reads saw empty")
 }
