@@ -19,20 +19,20 @@ package concurrent
 import (
 	"context"
 	"runtime"
-	"sync"
 	"sync/atomic"
 )
 
-// Semaphore limits how many callers hold a permit at once. While permits are free,
-// Acquire and Release take no lock; the mutex is taken only to park and wake waiters.
+// Semaphore limits how many callers hold a permit at once. Acquire and Release take no lock.
 // Free permits are counted per P, so callers on different Ps do not share a cache line;
 // Release puts the permit on its own P's shard, so the sum over shards stays exact.
 // Unlike semaphore.Weighted it is not FIFO: a new caller can take a permit before a waiter.
 type Semaphore struct {
 	shards  []semaphoreShard
 	waiters atomic.Int64
-	mu      sync.Mutex
-	wake    chan struct{} // closed and replaced to wake every waiter
+	// wake holds at most one pending wake-up, so a Release wakes one waiter, not all of them.
+	// A woken waiter that gets a permit passes the wake-up on, so releases that came while
+	// one wake-up was pending still reach other waiters.
+	wake chan struct{}
 }
 
 type semaphoreShard struct {
@@ -41,7 +41,7 @@ type semaphoreShard struct {
 }
 
 func NewSemaphore(permits int64) *Semaphore {
-	s := &Semaphore{shards: make([]semaphoreShard, runtime.GOMAXPROCS(0))}
+	s := &Semaphore{shards: make([]semaphoreShard, runtime.GOMAXPROCS(0)), wake: make(chan struct{}, 1)}
 	n := int64(len(s.shards))
 	for i := range s.shards {
 		s.shards[i].free.Store(permits / n)
@@ -73,17 +73,14 @@ func (s *Semaphore) Acquire(ctx context.Context) error {
 	s.waiters.Add(1)
 	defer s.waiters.Add(-1)
 	for {
-		s.mu.Lock()
-		if s.wake == nil {
-			s.wake = make(chan struct{})
-		}
-		wake := s.wake
-		s.mu.Unlock()
 		if s.TryAcquire() {
+			if s.waiters.Load() > 1 {
+				s.signal()
+			}
 			return nil
 		}
 		select {
-		case <-wake:
+		case <-s.wake:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -93,11 +90,13 @@ func (s *Semaphore) Acquire(ctx context.Context) error {
 func (s *Semaphore) Release() {
 	s.shards[currentP()%len(s.shards)].free.Add(1)
 	if s.waiters.Load() > 0 {
-		s.mu.Lock()
-		if s.wake != nil {
-			close(s.wake)
-			s.wake = nil
-		}
-		s.mu.Unlock()
+		s.signal()
+	}
+}
+
+func (s *Semaphore) signal() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
 	}
 }

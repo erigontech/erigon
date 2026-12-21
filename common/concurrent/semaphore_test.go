@@ -62,6 +62,36 @@ func TestSemaphoreAcquireWaitsForRelease(t *testing.T) {
 	})
 }
 
+// Every release reaches a waiter, so all waiters get a permit in the end.
+func TestSemaphoreReleasesWakeAWaiterEach(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const permits, waiters = 4, 8
+		s := NewSemaphore(permits)
+		for range permits {
+			require.True(t, s.TryAcquire())
+		}
+		var acquired atomic.Int64
+		for range waiters {
+			go func() {
+				assert.NoError(t, s.Acquire(context.Background()))
+				acquired.Add(1)
+			}()
+		}
+		synctest.Wait()
+		require.Zero(t, acquired.Load())
+		for range permits {
+			s.Release()
+		}
+		synctest.Wait()
+		require.Equal(t, int64(permits), acquired.Load())
+		for range permits {
+			s.Release()
+		}
+		synctest.Wait()
+		require.Equal(t, int64(waiters), acquired.Load())
+	})
+}
+
 func TestSemaphoreAcquireCancelKeepsPermits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := NewSemaphore(1)
