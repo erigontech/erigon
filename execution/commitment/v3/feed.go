@@ -41,16 +41,11 @@ type feedEntry struct {
 }
 
 func hashFeed(items []feedEntry, workers int) {
-	if workers <= 1 || len(items) < hashParallelMin {
+	if len(items) < hashParallelMin {
 		workers = 1
 	}
-	chunk := (len(items) + workers - 1) / workers
-	parallelFor(workers, workers, 1, func(w int) {
-		for batch := items[min(w*chunk, len(items)):min((w+1)*chunk, len(items))]; len(batch) > 0; {
-			n := min(len(batch), hashBatch)
-			hashFeedBatch(batch[:n])
-			batch = batch[n:]
-		}
+	parallelFor((len(items)+hashBatch-1)/hashBatch, workers, 1, func(b int) {
+		hashFeedBatch(items[b*hashBatch : min((b+1)*hashBatch, len(items))])
 	})
 }
 

@@ -69,7 +69,7 @@ func TestHashFeedMatchesKeyToHexNibbleHash(t *testing.T) {
 	for _, tc := range []struct{ n, workers int }{
 		{3 * hashParallelMin, 1},
 		{3 * hashParallelMin, 4},
-		{hashParallelMin + 1, 64}, // the last workers get no keys
+		{hashParallelMin + 1, 64}, // more workers than batches, and a one-key last batch
 	} {
 		items := feedKeys(tc.n, 1)
 		hashFeed(items, tc.workers)
