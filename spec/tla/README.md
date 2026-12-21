@@ -41,14 +41,24 @@ pause arm a stuttering step — not a step at all. The no-fix model passed. A
 pause is not a coin flip: it reports state that is not coming, so it is a
 property of the file, which is what `wedged` now carries.
 
-**An unbounded external stimulus starves every counter the driver keeps.** With
-`ChangeSet` enabled forever, TLC drove fail/clear/fail/clear and the quarantine
-threshold was never reached, so even the fixed gate waited forever. Bounding it
-is the honest model — a node cannot make a ChangeSet happen — but the finding
-stands on its own and is **not yet addressed in the code**: the pause exit counts
-sweeps, which nothing resets, while the quarantine exit counts failures, which
-any ChangeSet resets. Under a policy that re-fetches a failed file, each retry
-is a ChangeSet. A counter something else resets is not an exit.
+**An action with no modelled cause says nothing about the system.** `ChangeSet`
+here clears the driver's three per-file records — which is what the wake handler
+does — but nothing in the model says when one arrives, and it leaves `state`
+unchanged, so it is a clear with no progress available at any moment. TLC drove
+fail/clear/fail/clear until the quarantine threshold was unreachable and even
+the fixed gate waited forever.
+
+That counterexample was about the model. In the code, ChangeSets come from
+inventory mutations and the dominant ones *are* progress — `AdvanceTo` notifies
+on every transition — and the one arm that re-fetches a failing file is one-shot
+per file, so there is no retry loop to ride. Bounding the action keeps the model
+finite, but the real repair is to tie it to its emitters so it accompanies
+progress rather than floating free. Until then it is the weakest part of this
+module.
+
+It remains true of the code that the pause exit counts sweeps, which nothing
+resets, while the quarantine exit counts failures, which any ChangeSet clears.
+That is a difference worth knowing and not a known defect.
 
 ## What is not modelled
 
