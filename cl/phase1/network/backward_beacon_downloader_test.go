@@ -153,6 +153,22 @@ func TestValidateBackfilledGloasEnvelopeSignature(t *testing.T) {
 	}
 }
 
+func TestValidateBackfilledGloasEnvelopeSignatureUndecodablePublicKey(t *testing.T) {
+	cfg := gloasFromGenesisConfig()
+	envelopeSlot := 2 * cfg.SlotsPerEpoch
+	envelopeEpoch := state.GetEpochAtSlot(cfg, envelopeSlot)
+	cfg.GloasForkEpoch = envelopeEpoch
+	anchorState, block, envelope := backfilledGloasEnvelopeFixture(t, cfg, envelopeSlot, 0, envelopeEpoch-1, backfillBuilderKey)
+	anchorState.GetBuilders().Get(0).Pubkey = common.Bytes48(bytes.Repeat([]byte{0xff}, 48))
+
+	err := validateBackfilledGloasEnvelopeSignature(anchorState, block, envelope)
+
+	require.ErrorContains(t, err, "GLOAS execution payload envelope signature check")
+	require.NotContains(t, err.Error(), "invalid signature on GLOAS execution payload envelope")
+	require.NotErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
+	require.ErrorIs(t, err, bls.ErrDeserializePublicKey)
+}
+
 func TestGloasEnvelopeSignatureVerifiable(t *testing.T) {
 	cfg := gloasFromGenesisConfig()
 	envelopeSlot := 2 * cfg.SlotsPerEpoch

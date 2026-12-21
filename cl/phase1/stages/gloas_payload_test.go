@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -1200,6 +1201,9 @@ func TestEnsureAnchorEnvelopeRejectsBlobMismatchBeforeStorage(t *testing.T) {
 }
 
 func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
+	bumpBlockHash := func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+		e.Message.Payload.BlockHash[0]++
+	}
 	for _, tc := range []struct {
 		name     string
 		corrupt  func(*testing.T, *state2.CachingBeaconState, *cltypes.ExecutionPayloadBid, *cltypes.SignedExecutionPayloadEnvelope)
@@ -1212,9 +1216,7 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			name:    "bid mismatch",
 			fromP2P: true,
 			wantBan: true,
-			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
-				e.Message.Payload.BlockHash[0]++
-			},
+			corrupt: bumpBlockHash,
 		},
 		{
 			name:    "bad signature",
@@ -1248,23 +1250,16 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			name:     "http served invalid envelope",
 			fromHTTP: true,
 			wantErr:  cltypes.ErrEnvelopeBidMismatch,
-			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
-				e.Message.Payload.BlockHash[0]++
-			},
+			corrupt:  bumpBlockHash,
 		},
 		{
 			name:    "stored invalid envelope",
 			wantErr: cltypes.ErrEnvelopeBidMismatch,
-			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
-				e.Message.Payload.BlockHash[0]++
-			},
+			corrupt: bumpBlockHash,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, anchor, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
-			cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
-			cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
-			cfg.InitializeForkSchedule()
 			anchor.SetLatestExecutionPayloadBid(bid)
 			anchor.SetLatestBlockHash(bid.ParentBlockHash)
 			root, err := anchor.BlockRoot()
@@ -1273,9 +1268,7 @@ func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
 			key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
 			require.NoError(t, err)
 			signAnchorEnvelope(t, anchor, key, envelope, bid.Slot)
-			if tc.corrupt != nil {
-				tc.corrupt(t, anchor, bid, envelope)
-			}
+			tc.corrupt(t, anchor, bid, envelope)
 			clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
 			sentinel := &chainTipBatchEnvelopeSentinel{}
 			var store *forkchoice.ForkChoiceStore
@@ -1716,6 +1709,16 @@ func TestVerifyAnchorEnvelopeSignature(t *testing.T) {
 		cfg, st, bid, env, _ := validAnchorEnvelopeFixture(t, 1)
 		env.Signature[0] ^= 0x01
 		require.Error(t, verifyAnchorEnvelopeSignature(cfg, st, env, bid.Slot))
+	})
+
+	t.Run("undecodable builder public key is a local failure", func(t *testing.T) {
+		cfg, st, bid, env, _ := validAnchorEnvelopeFixture(t, 1)
+		st.GetBuilders().Get(1).Pubkey = common.Bytes48(bytes.Repeat([]byte{0xff}, 48))
+		err := verifyAnchorEnvelopeSignature(cfg, st, env, bid.Slot)
+		require.ErrorContains(t, err, "builder signature check")
+		require.NotContains(t, err.Error(), "invalid builder signature")
+		require.NotErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
+		require.ErrorIs(t, err, bls.ErrDeserializePublicKey)
 	})
 
 	t.Run("builder index out of range", func(t *testing.T) {
