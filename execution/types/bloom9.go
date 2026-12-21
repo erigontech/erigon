@@ -75,16 +75,8 @@ func (b *Bloom) SetBytes(d []byte) {
 
 // Add adds d to the filter. Future calls of Test(d) will return true.
 func (b *Bloom) Add(d []byte) {
-	var buf [6]byte
-	b.add(d, &buf)
-}
-
-// add is internal version of Add, which takes a scratch buffer for reuse (needs to be at least 6 bytes)
-func (b *Bloom) add(d []byte, buf *[6]byte) {
-	i1, v1, i2, v2, i3, v3 := bloomValues(d, buf)
-	b[i1] |= v1
-	b[i2] |= v2
-	b[i3] |= v3
+	h := crypto.Keccak256Hash(d)
+	b.setHashBits((*[32]byte)(&h))
 }
 
 // Big converts b to a big integer.
