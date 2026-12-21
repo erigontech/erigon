@@ -17,6 +17,7 @@
 package concurrent
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -104,6 +105,63 @@ func TestClosingWaitGroup_WaitJoinsInFlight(t *testing.T) {
 		}
 		if !doneRan.Load() {
 			t.Fatal("Wait returned before the in-flight goroutine finished")
+		}
+	})
+}
+
+// Every TryAdd that succeeds while BeginClose races it must be joined by Wait.
+func TestClosingWaitGroup_TryAddRacesClose(t *testing.T) {
+	for range 1000 {
+		var g ClosingWaitGroup
+		var active atomic.Int64
+		var workers sync.WaitGroup
+		for range 4 {
+			workers.Go(func() {
+				for g.TryAdd() {
+					active.Add(1)
+					active.Add(-1)
+					g.Done()
+				}
+			})
+		}
+		g.BeginClose()
+		g.Wait()
+		if n := active.Load(); n != 0 {
+			t.Fatalf("Wait returned with %d registered callers still running", n)
+		}
+		workers.Wait()
+	}
+}
+
+// Wait without BeginClose behaves like sync.WaitGroup.Wait: it returns once the count reaches 0.
+func TestClosingWaitGroup_WaitWithoutClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g ClosingWaitGroup
+		if !g.TryAdd() {
+			t.Fatal("TryAdd should succeed")
+		}
+		release := make(chan struct{})
+		go func() {
+			<-release
+			g.Done()
+		}()
+		waited := make(chan struct{})
+		go func() {
+			g.Wait()
+			close(waited)
+		}()
+		synctest.Wait()
+		select {
+		case <-waited:
+			t.Fatal("Wait returned before Done")
+		default:
+		}
+		close(release)
+		synctest.Wait()
+		select {
+		case <-waited:
+		default:
+			t.Fatal("Wait did not return after Done")
 		}
 	})
 }
