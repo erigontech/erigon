@@ -70,6 +70,7 @@ func (r *revisions) snapshot(journal *journal, logCount int) int {
 	id := r.nextId
 	r.nextId++
 	r.valid = append(r.valid, revision{id, journal.length(), logCount})
+	journal.slotEpoch++
 	return id
 }
 
@@ -1694,11 +1695,16 @@ func (ts *TransactionState) SetState(addr accounts.Address, key accounts.Storage
 	if source != UnknownSource && prev == value {
 		return nil
 	}
-	ts.journal.storageChange(addr, key, prev, commited)
 	if ts.tracingHooks != nil && ts.tracingHooks.OnStorageChange != nil {
 		ts.tracingHooks.OnStorageChange(addr, key, prev, value)
 	}
-	ts.recordWriteStorage(addr, key, value, prev)
+	// A revert needs only the slot's value at the latest snapshot, so one entry per slot per snapshot is enough.
+	if vw := ts.recordWriteStorage(addr, key, value, prev); vw.journaled == ts.journal.slotEpoch {
+		ts.journal.epoch++ // an unjournalled change still moves the frame slot cache stamp
+	} else {
+		ts.journal.storageChange(addr, key, prev, commited)
+		vw.journaled = ts.journal.slotEpoch
+	}
 	return nil
 }
 
@@ -1864,7 +1870,7 @@ func (ts *TransactionState) HasTransientSlots(addr accounts.Address) bool {
 }
 
 // GetTransientState gets transient storage for a given account.
-func (ts *TransactionState) GetTransientState(addr accounts.Address, key TransientKey) uint256.Int {
+func (ts *TransactionState) GetTransientState(addr accounts.Address, key *TransientKey) uint256.Int {
 	return ts.transientStorage.Get(addr, key)
 }
 
@@ -2159,8 +2165,8 @@ func (ts *TransactionState) BurnSelfDestructs() {
 // so it returns the IBS state read error, which ResetIO would clear.
 func (ts *TransactionState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet, error) {
 	// Publish this tx's cold-read committed origins to the versionMap before EIP-161
-	// composition below reads it (encodeExistingEmptyRemovals builds a versionMap-backed
-	// account view). Every FinalizedWrites caller is covered here, so no read path needs
+	// composition below reads it (encodeExistingEmptyRemovals reads the pre-tx account
+	// fields). Every FinalizedWrites caller is covered here, so no read path needs
 	// to remember to publish separately.
 	if ts.noOrigins {
 		return nil, errors.New("FinalizedWrites: SetNoOrigins marked this run as never finalized, so it collected no origins")
@@ -2232,7 +2238,7 @@ func (ts *TransactionState) publishCreateDestructAsBalances(writes *WriteSet) ma
 	return replaced
 }
 
-// createdSelfDestructEmpty decides emptiness without an account view for an account this tx created as a contract
+// createdSelfDestructEmpty decides emptiness without a state read for an account this tx created as a contract
 // and really self-destructed: the create collision rule means it had nonce 0 and no code before the tx, so its
 // balance write is the only field left to check.
 func createdSelfDestructEmpty(writes *WriteSet, realSelfDestruct map[accounts.Address]struct{}, addr accounts.Address) (empty, known bool) {
@@ -2266,25 +2272,7 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 			}
 			continue
 		}
-		view := NewVersionedAccountView(addr, ts.txIndex, ts.blockState.VersionMap, ts.stateReader)
-		if err := view.Err(); err != nil {
-			// A failed base read zeroes the composed fields, which would read as
-			// an EIP-161 empty and delete a live account. Surface the error and
-			// leave the account's writes intact instead.
-			ts.RecordStateReadError(err)
-			continue
-		}
-		bal, nonce, codeHash := view.GetBalance(), view.GetNonce(), view.GetCodeHash()
-		if w, ok := writes.GetBalance(addr); ok {
-			bal = w.Val
-		}
-		if w, ok := writes.GetNonce(addr); ok {
-			nonce = w.Val
-		}
-		if w, ok := writes.GetCodeHash(addr); ok {
-			codeHash = w.Val
-		}
-		if !bal.IsZero() || nonce != 0 || !codeHash.IsEmpty() {
+		if !ts.endsEmpty(addr, writes) {
 			continue
 		}
 		// Clear the whole account footprint, not just the fields: a surviving AddressPath
@@ -2299,6 +2287,31 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 			writes.SetEmptyRemoval(addr, ts.Version())
 		}
 	}
+}
+
+func (ts *TransactionState) endsEmpty(addr accounts.Address, writes *WriteSet) bool {
+	bal, hasBal := writes.GetBalance(addr)
+	nonce, hasNonce := writes.GetNonce(addr)
+	codeHash, hasCodeHash := writes.GetCodeHash(addr)
+	if (hasBal && !bal.Val.IsZero()) || (hasNonce && nonce.Val != 0) || (hasCodeHash && !codeHash.Val.IsEmpty()) {
+		return false
+	}
+	if !hasCodeHash {
+		if h, _, _, err := readCodeHash(ts, addr, false); err != nil || !h.IsEmpty() {
+			return false
+		}
+	}
+	if !hasNonce {
+		if n, _, _, err := readNonce(ts, addr); err != nil || n != 0 {
+			return false
+		}
+	}
+	if !hasBal {
+		if b, _, _, err := readBalance(ts, addr); err != nil || !b.IsZero() {
+			return false
+		}
+	}
+	return true
 }
 
 // withholdCreatedEmptyAccounts drops the writes of accounts the tx observed as absent
@@ -2792,21 +2805,24 @@ func storageValueStatus(prev, val uint256.Int) valueStatus {
 // committed origin for the key. prev is the value the tx read for this key; on the
 // first write it is that committed origin and is captured, so a later re-write (an
 // intra-tx oscillation) still classifies against the origin rather than the prior step.
-func (ts *TransactionState) recordWriteStorage(addr accounts.Address, key accounts.StorageKey, val uint256.Int, prev uint256.Int) {
+// It returns the slot's write.
+func (ts *TransactionState) recordWriteStorage(addr accounts.Address, key accounts.StorageKey, val uint256.Int, prev uint256.Int) *VersionedWrite[uint256.Int] {
 	ts.MarkAddressAccess(addr, true)
 	if vw, ok := ts.writes.GetStorage(addr, key); ok {
 		vw.Version = ts.Version()
 		vw.Val = val
 		vw.valStatus = storageValueStatus(vw.orig, val)
 		traceWrite(ts, vw)
-		return
+		return vw
 	}
 	vw := ts.writes.newVWStorage()
 	vw.WriteHeader = WriteHeader{Address: addr, Path: StoragePath, Key: key, Version: ts.Version(), valStatus: storageValueStatus(prev, val)}
 	vw.orig = prev
 	vw.Val = val
+	vw.journaled = 0
 	ts.writes.SetStorage(addr, key, vw)
 	traceWrite(ts, vw)
+	return vw
 }
 
 func traceWrite[T any](ts *TransactionState, vw *VersionedWrite[T]) {

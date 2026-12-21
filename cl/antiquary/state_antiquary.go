@@ -192,13 +192,37 @@ const stateAntiquaryMaxSlotsPerCommit uint64 = 4 * clparams.SlotsPerDump
 
 // seedPQRegistrations makes the lists of the state the baseline of the collector, so the first row does not repeat
 // unchanged lists. It applies to a Heze lineage state, and to a state still before Heze whose scanned slot is past the
-// fork slot: the row at the missed fork slot was written from this same state.
-func (s *Antiquary) seedPQRegistrations(collector *beaconStatesCollector) error {
+// fork slot: the row at the missed fork slot was written from this same state. The slot of the last row at or before
+// the scanned slot, in the table or the snapshots, becomes the previous-row slot of the first new row.
+func (s *Antiquary) seedPQRegistrations(tx kv.Tx, collector *beaconStatesCollector) error {
 	scanned := max(s.currentState.Slot(), s.stateScannedThrough)
-	if s.currentState.Version().IsHezeLineage() || scanned/s.cfg.SlotsPerEpoch >= s.cfg.HezeForkEpoch {
-		return collector.seedPQRegistrationsFromState(s.currentState)
+	if !s.currentState.Version().IsHezeLineage() && scanned/s.cfg.SlotsPerEpoch < s.cfg.HezeForkEpoch {
+		return nil
 	}
-	return nil
+	view := s.stateSn.View()
+	defer view.Close()
+	lastRowSlot, err := lastPQRegistrationsRowSlot(state_accessors.GetValFnTxAndSnapshot(tx, view), scanned)
+	if err != nil {
+		return err
+	}
+	return collector.seedPQRegistrationsFromState(s.currentState, lastRowSlot)
+}
+
+// lastPQRegistrationsRowSlot returns the slot of the last row at or before the slot. Every dump slot from the fork
+// slot has a row, so the search stops at the dump slot.
+func lastPQRegistrationsRowSlot(getter state_accessors.GetValFn, slot uint64) (uint64, error) {
+	for dumpSlot := slot - slot%clparams.SlotsPerDump; ; slot-- {
+		row, err := getter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot))
+		if err != nil {
+			return 0, err
+		}
+		if len(row) != 0 {
+			return slot, nil
+		}
+		if slot == dumpSlot {
+			return base_encoding.PQRegistrationsNoPreviousRow, nil
+		}
+	}
 }
 
 func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
@@ -231,7 +255,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	if err := s.initializeStateAntiquaryIfNeeded(ctx, tx); err != nil {
 		return err
 	}
-	if err := s.seedPQRegistrations(stateAntiquaryCollector); err != nil {
+	if err := s.seedPQRegistrations(tx, stateAntiquaryCollector); err != nil {
 		return err
 	}
 	if freshState {
@@ -243,8 +267,13 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	}
 	if s.currentState.Slot() == s.genesisState.Slot() {
 		// Collect genesis state if we are at genesis
+		seededRowSlot := stateAntiquaryCollector.lastPQRowSlot
+		stateAntiquaryCollector.lastPQRowSlot = base_encoding.PQRegistrationsNoPreviousRow
 		if err := stateAntiquaryCollector.addGenesisState(s.currentState); err != nil {
 			return err
+		}
+		if seededRowSlot != base_encoding.PQRegistrationsNoPreviousRow {
+			stateAntiquaryCollector.lastPQRowSlot = seededRowSlot
 		}
 		// Mark all validators as touched because we just initizialized the whole state.
 		var addErr error
@@ -424,10 +453,10 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			if err := commitBatch(); err != nil {
 				return err
 			}
-			last, lastRoots := stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots
+			last, lastRoots, lastRowSlot := stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots, stateAntiquaryCollector.lastPQRowSlot
 			stateAntiquaryCollector.close()
 			stateAntiquaryCollector = newBeaconStatesCollector(s.cfg, s.dirs.Tmp, s.logger)
-			stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots = last, lastRoots
+			stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots, stateAntiquaryCollector.lastPQRowSlot = last, lastRoots, lastRowSlot
 			changedValidators = &sync.Map{}
 			lastCommitSlot = slot
 			s.pruneFrozenStateTables(ctx, s.currentState.Slot())

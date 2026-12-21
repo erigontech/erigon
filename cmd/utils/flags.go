@@ -1007,7 +1007,7 @@ var (
 	EnableFastConfirmationFlag = cli.BoolFlag{
 		Name:    "caplin.fast-confirmation",
 		Aliases: []string{"enable-fast-confirmation"},
-		Usage:   "Use Caplin fast confirmations for the execution RPC safe block tag. Fork choice includes single gossip attestations, defers current-slot votes until the next slot, and ignores aggregate votes for blocks newer than the attestation slot.",
+		Usage:   "Use Caplin fast confirmations for the execution RPC safe block tag. Fork choice includes single gossip attestations and ignores aggregate votes for blocks newer than the attestation slot.",
 	}
 	CaplinPayloadPreparationDisableFlag = cli.BoolFlag{
 		Name:  "caplin.payload-preparation.disable",
@@ -1658,7 +1658,11 @@ func setDataDir(ctx *cli.Command, cfg *nodecfg.Config) error {
 
 	cfg.Dirs.Log = logging.LogDirPath(ctx)
 
-	cfg.MdbxPageSize = flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	pageSize, err := flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	if err != nil {
+		return err
+	}
+	cfg.MdbxPageSize = pageSize
 	if err := cfg.MdbxDBSizeLimit.UnmarshalText([]byte(ctx.String(DbSizeLimitFlag.Name))); err != nil {
 		return fmt.Errorf("failed to parse --%s: %w", DbSizeLimitFlag.Name, err)
 	}

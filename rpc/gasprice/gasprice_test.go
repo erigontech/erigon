@@ -858,3 +858,29 @@ func TestSuggestTipCap_AllEmptyBlocks(t *testing.T) {
 	_, err = oracle.SuggestTipCap(context.Background())
 	require.NoError(t, err)
 }
+
+type batchFeeBackend struct {
+	*mockOracleBackend
+	from   uint64
+	hashes []common.Hash
+}
+
+func (b *batchFeeBackend) FeeHistoryHeaders(_ context.Context, from uint64, hashes []common.Hash) ([]*types.Header, error) {
+	b.from, b.hashes = from, hashes
+	return nil, errors.New("range unavailable")
+}
+
+func TestFeeHistoryHeaderRangeFallback(t *testing.T) {
+	head := types.NewEmptyHeaderForAssembling()
+	head.Number.SetUint64(10)
+	head.GasLimit = 30_000_000
+	head.BaseFee = uint256.NewInt(1_000_000_000)
+	backend := &batchFeeBackend{mockOracleBackend: &mockOracleBackend{head: head}}
+	oracle := gasprice.NewOracle(backend, gaspricecfg.Config{Blocks: 2, Percentile: 60}, jsonrpc.NewGasPriceCache(), gasprice.NewFeeHistoryCache(), log.New())
+	_, _, baseFee, _, _, _, err := oracle.FeeHistory(t.Context(), 2, rpc.LatestBlockNumber, nil)
+	require.NoError(t, err)
+	require.Len(t, baseFee, 3)
+	require.Equal(t, uint64(9), backend.from)
+	require.Equal(t, []common.Hash{mockHeightHash(9), mockHeightHash(10)}, backend.hashes)
+	require.EqualValues(t, 2, backend.headerCalls.Load())
+}

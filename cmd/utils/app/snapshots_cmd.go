@@ -2856,7 +2856,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 	if strings.HasSuffix(fname, ".seg") || strings.HasSuffix(fname, ".kv") || strings.HasSuffix(fname, ".v") || strings.HasSuffix(fname, ".ef") {
 		src, err := seg.NewDecompressor(fname)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer src.Close()
 		var keysSize, valsSize datasize.ByteSize
@@ -2874,7 +2874,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 		kvFPath := before + ".kv"
 		src, err := seg.NewDecompressor(kvFPath)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer src.Close()
 		bt, err := btindex.OpenBtreeIndexWithDecompressor(fname, seg.NewReader(src.MakeGetter(), seg.CompressNone))
@@ -2907,7 +2907,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 	} else if strings.HasSuffix(fname, ".kvi") || strings.HasSuffix(fname, ".idx") || strings.HasSuffix(fname, ".efi") || strings.HasSuffix(fname, ".vi") {
 		idx, err := recsplit.OpenIndex(fname)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer idx.Close()
 		total, offsets, ef, golombRice, existence, layer1 := idx.Sizes()

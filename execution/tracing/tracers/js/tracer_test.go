@@ -712,6 +712,24 @@ func TestEmptyInputAndOutputAreEmptyBuffers(t *testing.T) {
 	require.JSONEq(t, `"0x0x"`, string(res))
 }
 
+func TestInputBufferDoesNotAliasCallInput(t *testing.T) {
+	tracer, err := newJsTracer(`{step: function() {}, fault: function() {}, result: function(ctx) {
+		for (var i = 0; i < ctx.input.length; i++) { ctx.input[i] = 0xfe; }
+		return toHex(ctx.input);
+	}}`, nil, nil)
+	require.NoError(t, err)
+	input := []byte{0x01, 0x02, 0x03}
+	want := bytes.Clone(input)
+	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, state.New(state.NewNoopReader()), chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, accounts.ZeroAddress.Value(), nil, 100_000, nil, input), accounts.ZeroAddress)
+	tracer.EmitEnter(0, byte(vm.CALL), accounts.ZeroAddress, accounts.ZeroAddress, false, input, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
+	tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
+	tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
+	_, err = tracer.GetResult()
+	require.NoError(t, err)
+	require.Equal(t, want, input)
+}
+
 func TestTopLevelPrimitiveResults(t *testing.T) {
 	run := func(result string) (json.RawMessage, error) {
 		tracer, err := newJsTracer(`{step: function() {}, fault: function() {}, result: function(ctx) { return `+result+`; }}`, nil, nil)

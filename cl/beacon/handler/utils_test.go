@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	blob_storage_mock "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
@@ -76,9 +77,10 @@ type handlerFixtureRow struct {
 }
 
 var handlerChainFixtures [clparams.ElectraVersion + 1]struct {
-	once   sync.Once
-	tables map[string][]handlerFixtureRow
-	err    error
+	once           sync.Once
+	tables         map[string][]handlerFixtureRow
+	firstBlockRoot common.Hash
+	err            error
 }
 
 func testNetworkConfig() *clparams.NetworkConfig {
@@ -98,6 +100,10 @@ func selectCurrentHead(syncedData synced_data.SyncedData) {
 }
 
 func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logger, useRealSyncDataMgr bool) (db kv.RwDB, blocks []*cltypes.SignedBeaconBlock, f afero.Fs, preState, postState *state.CachingBeaconState, h *ApiHandler, opPool pool.OperationsPool, syncedData synced_data.SyncedData, fcu *mock_services2.ForkChoiceStorageMock, vp *validator_params.ValidatorParams) {
+	return setupTestingHandlerWithPeerHeads(t, v, logger, useRealSyncDataMgr, nil)
+}
+
+func setupTestingHandlerWithPeerHeads(t *testing.T, v clparams.StateVersion, logger log.Logger, useRealSyncDataMgr bool, peerHeads *p2p.PeerHeads) (db kv.RwDB, blocks []*cltypes.SignedBeaconBlock, f afero.Fs, preState, postState *state.CachingBeaconState, h *ApiHandler, opPool pool.OperationsPool, syncedData synced_data.SyncedData, fcu *mock_services2.ForkChoiceStorageMock, vp *validator_params.ValidatorParams) {
 	ctrl := gomock.NewController(t)
 	bcfg := clparams.MainnetBeaconConfig
 	switch v {
@@ -127,7 +133,6 @@ func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logge
 	for _, block := range blocks {
 		reader.U[block.Block.Slot] = block
 	}
-	firstBlockRoot, _ := blocks[0].Block.HashSSZ()
 	firstBlockHeader := blocks[0].SignedBeaconBlockHeader()
 
 	bcfg.InitializeForkSchedule()
@@ -146,6 +151,9 @@ func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logge
 	antiquaryDir := t.TempDir()
 	// Nothing inside once.Do may stop the test: a done Once would hand later callers an empty fixture.
 	fixture.once.Do(func() {
+		if fixture.firstBlockRoot, fixture.err = blocks[0].Block.HashSSZ(); fixture.err != nil {
+			return
+		}
 		fixture.err = db.Update(ctx, func(tx kv.RwTx) error {
 			for _, block := range blocks {
 				if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
@@ -204,7 +212,7 @@ func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logge
 	ethClock := eth_clock.NewEthereumClock(genesisTime, genesisRoot, &bcfg)
 	blobStorage := blob_storage.NewBlobStore(blobDb, afero.NewMemMapFs())
 	columnStorage := blob_storage_mock.NewMockDataColumnStorage(ctrl)
-	require.NoError(t, blobStorage.WriteBlobSidecars(ctx, firstBlockRoot, []*cltypes.BlobSidecar{
+	require.NoError(t, blobStorage.WriteBlobSidecars(ctx, fixture.firstBlockRoot, []*cltypes.BlobSidecar{
 		{
 			Index:                    0,
 			Blob:                     cltypes.Blob{byte(1)},
@@ -310,7 +318,7 @@ func setupTestingHandler(t *testing.T, v clparams.StateVersion, logger log.Logge
 		nil,
 		nil,
 		nil,
-		nil,
+		peerHeads,
 	) // TODO: add tests
 	h.o.Do(h.init)
 	return
