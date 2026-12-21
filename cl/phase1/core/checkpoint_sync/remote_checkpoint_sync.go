@@ -1,12 +1,16 @@
 package checkpoint_sync
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -23,6 +27,8 @@ const (
 	// Users commonly provide just the checkpoint base URL (e.g. https://checkpoint-sync.example.io)
 	// without this suffix, which results in fetching an HTML page instead of SSZ data.
 	beaconStatePath = "/eth/v2/debug/beacon/states/finalized"
+
+	checkpointProbeTimeout = 10 * time.Second
 )
 
 // RemoteCheckpointSync is a CheckpointSyncer that fetches the checkpoint state from a remote endpoint.
@@ -45,6 +51,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 	if len(uris) == 0 {
 		return nil, errors.New("no uris for checkpoint sync")
 	}
+	uris = r.freshestFirst(ctx, uris)
 
 	fetchBeaconState := func(uri string) (*state.CachingBeaconState, error) {
 		uri = normalizeCheckpointURL(uri)
@@ -127,6 +134,80 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 	return nil, err
 }
 
+type checkpointEndpoint struct {
+	uri            string
+	finalizedEpoch uint64
+	probed         bool
+}
+
+func (r *RemoteCheckpointSync) freshestFirst(ctx context.Context, uris []string) []string {
+	if len(uris) < 2 {
+		return uris
+	}
+	endpoints := make([]checkpointEndpoint, len(uris))
+	var wg sync.WaitGroup
+	for i, uri := range uris {
+		endpoints[i].uri = uri
+		wg.Go(func() {
+			epoch, err := r.fetchFinalizedEpoch(ctx, uri)
+			if err != nil {
+				log.Debug("[Checkpoint Sync] Failed to read finality checkpoints", "uri", uri, "err", err)
+				return
+			}
+			log.Debug("[Checkpoint Sync] Endpoint finalized checkpoint", "uri", uri, "finalizedEpoch", epoch)
+			endpoints[i].finalizedEpoch, endpoints[i].probed = epoch, true
+		})
+	}
+	wg.Wait()
+
+	slices.SortStableFunc(endpoints, func(a, b checkpointEndpoint) int {
+		if a.probed != b.probed {
+			if a.probed {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(b.finalizedEpoch, a.finalizedEpoch)
+	})
+	ordered := make([]string, len(endpoints))
+	for i, e := range endpoints {
+		ordered[i] = e.uri
+	}
+	return ordered
+}
+
+func (r *RemoteCheckpointSync) fetchFinalizedEpoch(ctx context.Context, stateURI string) (uint64, error) {
+	base, stateId := splitCheckpointURL(stateURI)
+	ctx, cancel := context.WithTimeout(ctx, min(r.timeout, checkpointProbeTimeout))
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/eth/v1/beacon/states/"+stateId+"/finality_checkpoints", nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("finality checkpoints request failed, status %d", resp.StatusCode)
+	}
+
+	var checkpoints struct {
+		Data struct {
+			Finalized struct {
+				Epoch uint64 `json:"epoch,string"`
+			} `json:"finalized"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&checkpoints); err != nil {
+		return 0, fmt.Errorf("finality checkpoints decode failed: %w", err)
+	}
+	return checkpoints.Data.Finalized.Epoch, nil
+}
+
 // FetchFinalizedEnvelope fetches the finalized execution payload envelope from the checkpoint sync endpoint.
 func (r *RemoteCheckpointSync) FetchFinalizedEnvelope(ctx context.Context) (*cltypes.SignedExecutionPayloadEnvelope, error) {
 	uris := clparams.GetAllCheckpointSyncEndpoints(r.net)
@@ -142,13 +223,7 @@ func (r *RemoteCheckpointSync) FetchFinalizedEnvelope(ctx context.Context) (*clt
 }
 
 func (r *RemoteCheckpointSync) fetchEnvelope(ctx context.Context, stateURI string) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-	stateURI = normalizeCheckpointURL(stateURI)
-
-	before, _, found := strings.Cut(stateURI, "/eth/")
-	if !found {
-		return nil, fmt.Errorf("cannot derive envelope URL from %s", stateURI)
-	}
-	stateId := stateURI[strings.LastIndex(stateURI, "/")+1:]
+	before, stateId := splitCheckpointURL(stateURI)
 	envelopeURI := before + "/eth/v1/beacon/execution_payload_envelopes/" + stateId
 
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, r.timeout)
@@ -217,6 +292,12 @@ func normalizeCheckpointURL(uri string) string {
 		uri = strings.TrimRight(uri, "/") + beaconStatePath
 	}
 	return uri
+}
+
+func splitCheckpointURL(stateURI string) (base, stateId string) {
+	stateURI = normalizeCheckpointURL(stateURI)
+	base, _, _ = strings.Cut(stateURI, "/eth/")
+	return base, stateURI[strings.LastIndex(stateURI, "/")+1:]
 }
 
 // cycleDetectVersion maps the Eth-Consensus-Version header to a clparams version.
