@@ -26,8 +26,8 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
-// feedKeys mixes accounts, runs of slots under one address and an account followed by its own slots, so runs
-// cross hashBatch boundaries.
+// feedKeys mixes accounts, runs of slots under one address and an account followed by its own slots, with runs
+// longer than one hash batch.
 func feedKeys(n int) []feedEntry {
 	rng := rand.New(rand.NewSource(1))
 	items := make([]feedEntry, 0, n)
@@ -37,7 +37,7 @@ func feedKeys(n int) []feedEntry {
 		if rng.Intn(2) == 0 {
 			items = append(items, feedEntry{plainKey: string(addr)})
 		}
-		for range rng.Intn(3 * hashBatch / 2) {
+		for range rng.Intn(100) {
 			slot := make([]byte, 32)
 			rng.Read(slot)
 			items = append(items, feedEntry{plainKey: string(append(bytes.Clone(addr), slot...))})

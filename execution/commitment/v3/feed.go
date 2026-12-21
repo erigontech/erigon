@@ -70,10 +70,12 @@ func hashFeedBatch(items []feedEntry) {
 		key := common.ToBytesZeroCopy(items[i].plainKey)
 		addr := key[:min(len(key), length.Addr)]
 		if i == 0 || !bytes.Equal(addr, prevAddr) {
-			msgs[n] = addr
+			msgs[n], addrAt[i] = addr, n
 			n++
+		} else {
+			addrAt[i] = addrAt[i-1]
 		}
-		addrAt[i], prevAddr = n-1, addr
+		prevAddr = addr
 		if len(key) > length.Addr {
 			msgs[n], slotAt[i] = key[length.Addr:], n
 			n++
