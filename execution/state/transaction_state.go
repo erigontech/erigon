@@ -964,13 +964,8 @@ func (ts *TransactionState) ResolveCode(addr accounts.Address, followDelegation 
 // GetDelegatedDesignation returns the target stored in the account's raw code.
 // EIP-7851 execution accepts both indicators. ECDSA authorization accepts only EIP-7702.
 func (ts *TransactionState) GetDelegatedDesignation(addr accounts.Address, allowECDSADisabled bool) (accounts.Address, bool, error) {
-	// Parallel execution tracks the authority's code or code-size read for conflict detection.
+	// Parallel execution tracks the authority's code read for conflict detection.
 	// The caller handles any gas charge and warming for the delegate.
-	if ts.codeAccess == nil {
-		if size, _, _, err := readCodeSize(ts, addr); err != nil || size != types.DelegateDesignationCodeSize {
-			return accounts.ZeroAddress, false, err
-		}
-	}
 	code, _, _, err := readCode(ts, addr)
 	if err != nil {
 		return accounts.ZeroAddress, false, err
