@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"testing"
 
+	keccak "github.com/erigontech/fastkeccak"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -201,11 +202,15 @@ func TestCreateBloomMatchesAdd(t *testing.T) {
 	}
 	got := CreateBloom(receipts) // first, while the keccak cache misses the inputs
 	var want Bloom
+	add := func(d []byte) { // without the keccak cache that CreateBloom fills
+		h := keccak.Sum256(d)
+		want.setHashBits(&h)
+	}
 	for _, receipt := range receipts {
 		for _, l := range receipt.Logs {
-			want.Add(l.Address[:])
+			add(l.Address[:])
 			for _, topic := range l.Topics {
-				want.Add(topic[:])
+				add(topic[:])
 			}
 		}
 	}
