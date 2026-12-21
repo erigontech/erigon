@@ -37,7 +37,7 @@ func newPQTestBlock(t *testing.T) *SignedBeaconBlock {
 	cfg := &clparams.MainnetBeaconConfig
 	block := NewSignedBeaconBlock(cfg, clparams.PQVersion)
 	block.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 1)
-	block.Block.Body.VRFProof = pqFill(clparams.VRFProofSize, 2)
+	block.Block.Body.VRFProof = (*VRFProof)(pqFill(clparams.VRFProofSize, 2))
 	block.Block.Body.SignedExecutionPayloadBid.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 3)
 	require.NoError(t, block.Block.Body.Proof.SetBytes(pqFill(64, 4)))
 	attestation := &solid.Attestation{
@@ -143,7 +143,7 @@ func TestPQBodyRootSkipsRemovedFields(t *testing.T) {
 		active[i] = !slices.Contains([]int{1, 6, 7, 8, 9, 11}, i)
 	}
 	want, err := merkle_tree.ProgressiveContainerRoot(active,
-		body.VRFProof, body.Graffiti[:], proposerSlashings[:], attesterSlashings[:], progressiveRoot(body.Attestations.HashSSZProgressive),
+		body.VRFProof[:], body.Graffiti[:], proposerSlashings[:], attesterSlashings[:], progressiveRoot(body.Attestations.HashSSZProgressive),
 		body.SignedExecutionPayloadBid, body.ParentExecutionRequests, body.Proof)
 	require.NoError(t, err)
 	got, err := body.HashSSZ()
@@ -179,10 +179,4 @@ func TestBuiltSignedBeaconBlockPQRoundTrip(t *testing.T) {
 	header, err := block.SignedBeaconBlockHeader().EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Len(t, header, 112+clparams.XMSSSignatureSize)
-
-	block.Block.Body.VRFProof = block.Block.Body.VRFProof[1:]
-	_, err = block.EncodeSSZ(nil)
-	require.ErrorIs(t, err, errVRFProofSize)
-	_, err = block.Block.Body.HashSSZ()
-	require.ErrorIs(t, err, errVRFProofSize)
 }

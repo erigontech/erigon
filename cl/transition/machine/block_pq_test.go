@@ -74,14 +74,14 @@ func TestProcessBlockPQ(t *testing.T) {
 	block := cltypes.NewBeaconBlock(&cfg, clparams.PQVersion)
 	block.Slot = 65
 	block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = clparams.BuilderIndexSelfBuild
-	block.Body.VRFProof = bytes.Repeat([]byte{7}, clparams.VRFProofSize)
+	block.Body.VRFProof = (*cltypes.VRFProof)(bytes.Repeat([]byte{7}, clparams.VRFProofSize))
 	block.Body.VoluntaryExits.Append(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{}})
 	block.Body.ExecutionChanges.Append(&cltypes.SignedBLSToExecutionChange{Message: &cltypes.BLSToExecutionChange{}})
 	block.Body.PayloadAttestations.Append(&cltypes.PayloadAttestation{})
 	p := &pqBlockProcessor{}
 
 	require.NoError(t, ProcessBlock(p, s, block))
-	require.Equal(t, block.Body.VRFProof, p.randaoReveal)
+	require.Equal(t, block.Body.VRFProof[:], p.randaoReveal)
 	require.Equal(t, uint64(63), p.attestationParentSlot)
 }
 

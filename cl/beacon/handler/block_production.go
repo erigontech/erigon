@@ -1958,7 +1958,7 @@ func (a *ApiHandler) produceBeaconBody(
 	// Setup body.
 	beaconBody.RandaoReveal = randaoReveal
 	if options := gloasBlockOptionsFromContext(ctx); options != nil && options.vrfProof != nil {
-		beaconBody.VRFProof = options.vrfProof
+		beaconBody.VRFProof = (*cltypes.VRFProof)(options.vrfProof)
 	}
 	beaconBody.Graffiti = graffiti
 	beaconBody.Version = stateVersion

@@ -73,10 +73,40 @@ func TestSignedBeaconBlockPQJSON(t *testing.T) {
 	bid := body["signed_execution_payload_bid"].(map[string]any)
 	require.Equal(t, hexutil.Encode(block.Block.Body.SignedExecutionPayloadBid.XMSSSignature), bid["signature"])
 	requireJSONKeys(t, body["parent_execution_requests"], pqExecutionRequestsJSONKeys...)
+}
 
-	block.Block.Body.VRFProof = block.Block.Body.VRFProof[1:]
-	_, err := json.Marshal(block)
-	require.ErrorIs(t, err, errVRFProofSize)
+func TestSignedBeaconBlockPQJSONRoundTrip(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	block := newPQTestBlock(t)
+	want, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	enc, err := json.Marshal(block)
+	require.NoError(t, err)
+
+	decoded := NewSignedBeaconBlock(cfg, clparams.PQVersion)
+	require.NoError(t, json.Unmarshal(enc, decoded))
+	got, err := decoded.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	body := toJSONMap(t, block.Block.Body)
+	body["voluntary_exits"] = []any{}
+	enc, err = json.Marshal(body)
+	require.NoError(t, err)
+	require.ErrorContains(t, json.Unmarshal(enc, NewBeaconBody(cfg, clparams.PQVersion)), "removed field voluntary_exits")
+}
+
+func TestVRFProofJSON(t *testing.T) {
+	var proof VRFProof
+	chunk := hexutil.Encode(make([]byte, clparams.VRFProofChunkSize))
+	chunks := slices.Repeat([]string{chunk}, clparams.VRFProofSize/clparams.VRFProofChunkSize)
+	enc, err := json.Marshal(chunks[1:])
+	require.NoError(t, err)
+	require.ErrorContains(t, json.Unmarshal(enc, &proof), "chunks")
+	chunks[0] = "0x00"
+	enc, err = json.Marshal(chunks)
+	require.NoError(t, err)
+	require.ErrorContains(t, json.Unmarshal(enc, &proof), "chunk 0 has 1 bytes")
 }
 
 func TestSignedExecutionPayloadEnvelopePQJSON(t *testing.T) {

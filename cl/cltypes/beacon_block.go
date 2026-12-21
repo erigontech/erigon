@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -127,6 +128,25 @@ func (b *SignedBeaconBlock) MarshalJSON() ([]byte, error) {
 		*plain
 		Signature hexutil.Bytes `json:"signature"`
 	}{(*plain)(b), solid.SignatureJSON(b.Signature, b.XMSSSignature)})
+}
+
+// UnmarshalJSON decodes the signature of the version given to NewSignedBeaconBlock. It rejects unknown fields,
+// because the DisallowUnknownFields setting of a caller's decoder does not reach a custom UnmarshalJSON.
+func (b *SignedBeaconBlock) UnmarshalJSON(data []byte) error {
+	type plain SignedBeaconBlock
+	aux := struct {
+		*plain
+		Signature json.RawMessage `json:"signature"`
+	}{plain: (*plain)(b)}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&aux); err != nil {
+		return err
+	}
+	if aux.Signature == nil {
+		return nil
+	}
+	return solid.UnmarshalSignatureJSON(b.Version(), aux.Signature, &b.Signature, &b.XMSSSignature)
 }
 
 // Version returns beacon block version.
@@ -296,7 +316,7 @@ type BeaconBody struct {
 	PayloadAttestations       *solid.ListSSZ[*PayloadAttestation] `json:"payload_attestations,omitempty"`
 	ParentExecutionRequests   *ExecutionRequests                  `json:"parent_execution_requests,omitempty"`
 	// PQ
-	VRFProof []byte             `json:"-"` // replaces RandaoReveal from PQ
+	VRFProof *VRFProof          `json:"-"` // replaces RandaoReveal from PQ
 	Proof    *solid.ByteListSSZ `json:"proof,omitempty"`
 
 	// The version of the beacon chain
@@ -345,7 +365,7 @@ func NewBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparams.State
 		body.ParentExecutionRequests = NewExecutionRequestsWithVersion(beaconCfg, version)
 	}
 	if version >= clparams.PQVersion {
-		body.VRFProof = make([]byte, clparams.VRFProofSize)
+		body.VRFProof = &VRFProof{}
 		body.Proof = newAttestationProof(beaconCfg)
 		body.SignedExecutionPayloadBid.pq = true
 		body.SignedExecutionPayloadBid.XMSSSignature = make([]byte, clparams.XMSSSignatureSize)
@@ -556,7 +576,7 @@ func (b *BeaconBody) ensureNilFields() {
 	}
 	if b.Version >= clparams.PQVersion {
 		if b.VRFProof == nil {
-			b.VRFProof = make([]byte, clparams.VRFProofSize)
+			b.VRFProof = &VRFProof{}
 		}
 		if b.Proof == nil {
 			b.Proof = newAttestationProof(b.beaconCfg)
@@ -568,13 +588,8 @@ func (b *BeaconBody) ensureNilFields() {
 	}
 }
 
-var errVRFProofSize = fmt.Errorf("VRF proof must be %d bytes", clparams.VRFProofSize)
-
 func (b *BeaconBody) EncodeSSZ(dst []byte) ([]byte, error) {
 	b.ensureNilFields()
-	if b.Version >= clparams.PQVersion && len(b.VRFProof) != clparams.VRFProofSize {
-		return nil, errVRFProofSize
-	}
 	return ssz2.MarshalSSZ(dst, b.getSchema(false)...)
 }
 
@@ -640,7 +655,7 @@ func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
 		b.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 	}
 	if b.Version >= clparams.PQVersion {
-		b.VRFProof = make([]byte, clparams.VRFProofSize)
+		b.VRFProof = &VRFProof{}
 		b.Proof = newAttestationProof(b.beaconCfg)
 	}
 	var err error
@@ -769,9 +784,6 @@ func (b *BeaconBody) activeFields() []bool {
 type lazyRoot func() ([32]byte, error)
 
 func (b *BeaconBody) gloasHashSchema() ([]any, error) {
-	if b.Version >= clparams.PQVersion && len(b.VRFProof) != clparams.VRFProofSize {
-		return nil, errVRFProofSize
-	}
 	schema := keepActive(b.activeFields(), []any{
 		b.randaoField(), b.Eth1Data, b.Graffiti[:],
 		lazyRoot(func() ([32]byte, error) { return b.ProposerSlashings.HashSSZProgressive(nil) }),
@@ -817,7 +829,7 @@ func (b *BeaconBody) progressiveFields() []any {
 // randaoField returns the field at the randao_reveal position: from PQ on, the VRF proof takes it.
 func (b *BeaconBody) randaoField() any {
 	if b.Version >= clparams.PQVersion {
-		return b.VRFProof
+		return b.VRFProof[:]
 	}
 	return b.RandaoReveal[:]
 }
@@ -935,7 +947,7 @@ func rejectNullBodyFields(body string, fields ...requiredBodyField) error {
 	return nil
 }
 
-// MarshalJSON omits fields unavailable before Bellatrix or removed in Heze.
+// MarshalJSON omits fields unavailable before Bellatrix or removed in Heze and PQ.
 func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 	body := *b
 	if !body.Version.HasSyncCommittee() {
@@ -950,42 +962,26 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 	if body.Version < clparams.DenebVersion {
 		body.BlobKzgCommitments = nil
 	}
-	b = &body
-	if b.Version >= clparams.PQVersion {
-		return b.marshalPQJSON()
+	if body.Version >= clparams.PQVersion {
+		body.ExecutionChanges, body.PayloadAttestations = nil, nil
 	}
+	b = &body
 	type plain BeaconBody
 	if !b.Version.IsHezeLineage() {
 		return json.Marshal((*plain)(b))
 	}
-	return json.Marshal(struct {
+	// The outer fields shadow the embedded fields of the same JSON name.
+	out := struct {
 		*plain
-		Eth1Data *Eth1Data                `json:"eth1_data,omitempty"`
-		Deposits *solid.ListSSZ[*Deposit] `json:"deposits,omitempty"`
-	}{plain: (*plain)(b)})
-}
-
-func (b *BeaconBody) marshalPQJSON() ([]byte, error) {
-	if len(b.VRFProof) != clparams.VRFProofSize {
-		return nil, errVRFProofSize
+		RandaoReveal   any                                  `json:"randao_reveal"`
+		Eth1Data       *Eth1Data                            `json:"eth1_data,omitempty"`
+		Deposits       *solid.ListSSZ[*Deposit]             `json:"deposits,omitempty"`
+		VoluntaryExits *solid.ListSSZ[*SignedVoluntaryExit] `json:"voluntary_exits,omitempty"`
+	}{plain: (*plain)(b), RandaoReveal: b.RandaoReveal, VoluntaryExits: b.VoluntaryExits}
+	if b.Version >= clparams.PQVersion {
+		out.RandaoReveal, out.VoluntaryExits = b.VRFProof, nil
 	}
-	vrfProof := make([]common.Hash, len(b.VRFProof)/length.Hash)
-	for i := range vrfProof {
-		copy(vrfProof[i][:], b.VRFProof[i*length.Hash:])
-	}
-	return json.Marshal(struct {
-		RandaoReveal              []common.Hash                      `json:"randao_reveal"`
-		Graffiti                  common.Hash                        `json:"graffiti"`
-		ProposerSlashings         *solid.ListSSZ[*ProposerSlashing]  `json:"proposer_slashings"`
-		AttesterSlashings         *solid.ListSSZ[*AttesterSlashing]  `json:"attester_slashings"`
-		Attestations              *solid.ListSSZ[*solid.Attestation] `json:"attestations"`
-		SignedExecutionPayloadBid *SignedExecutionPayloadBid         `json:"signed_execution_payload_bid"`
-		ParentExecutionRequests   *ExecutionRequests                 `json:"parent_execution_requests"`
-		Proof                     *solid.ByteListSSZ                 `json:"proof"`
-	}{
-		vrfProof, b.Graffiti, b.ProposerSlashings, b.AttesterSlashings, b.Attestations,
-		b.SignedExecutionPayloadBid, b.ParentExecutionRequests, b.Proof,
-	})
+	return json.Marshal(out)
 }
 
 func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
@@ -996,7 +992,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}
 
 	var tmp struct {
-		RandaoReveal       common.Bytes96                              `json:"randao_reveal"`
+		RandaoReveal       json.RawMessage                             `json:"randao_reveal"`
 		Eth1Data           *Eth1Data                                   `json:"eth1_data"`
 		Graffiti           common.Hash                                 `json:"graffiti"`
 		ProposerSlashings  *solid.ListSSZ[*ProposerSlashing]           `json:"proposer_slashings"`
@@ -1013,6 +1009,8 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		SignedExecutionPayloadBid *SignedExecutionPayloadBid          `json:"signed_execution_payload_bid,omitempty"`
 		PayloadAttestations       *solid.ListSSZ[*PayloadAttestation] `json:"payload_attestations,omitempty"`
 		ParentExecutionRequests   *ExecutionRequests                  `json:"parent_execution_requests,omitempty"`
+		// [New in PQ]
+		Proof *solid.ByteListSSZ `json:"proof,omitempty"`
 	}
 	tmp.Eth1Data = &Eth1Data{}
 	if b.Version.HasSyncCommittee() {
@@ -1042,23 +1040,31 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 			Message: &ExecutionPayloadBid{
 				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(b.beaconCfg), 48),
 			},
+			pq: b.Version >= clparams.PQVersion,
 		}
 		tmp.PayloadAttestations = solid.NewStaticProgressiveListSSZ[*PayloadAttestation](maxPayloadAttestationsForConfig(b.beaconCfg), PayloadAttestationSSZSizeWithPtcSize(ptcSize))
 		tmp.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
+	}
+	if b.Version >= clparams.PQVersion {
+		tmp.Proof = newAttestationProof(b.beaconCfg)
 	}
 
 	isHeze := b.Version.IsHezeLineage()
 	if isHeze {
 		// A presence check, because a null value would leave a typed field unchanged.
-		var removed struct {
-			Eth1Data json.RawMessage `json:"eth1_data"`
-			Deposits json.RawMessage `json:"deposits"`
-		}
-		if err := json.Unmarshal(buf, &removed); err != nil {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(buf, &fields); err != nil {
 			return err
 		}
-		if removed.Eth1Data != nil || removed.Deposits != nil {
-			return errors.New("heze beacon body contains removed field eth1_data or deposits")
+		removed := []string{"eth1_data", "deposits"}
+		if b.Version >= clparams.PQVersion {
+			removed = append(removed, "voluntary_exits", "sync_aggregate", "bls_to_execution_changes", "payload_attestations")
+		}
+		for field := range fields {
+			// encoding/json matches field names without case.
+			if i := slices.IndexFunc(removed, func(name string) bool { return strings.EqualFold(name, field) }); i >= 0 {
+				return fmt.Errorf("%s beacon body contains removed field %s", b.Version, removed[i])
+			}
 		}
 	}
 
@@ -1118,6 +1124,10 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}); err != nil {
 		return err
 	}
+	tmp.Attestations.Range(func(_ int, att *solid.Attestation, _ int) bool {
+		att.SetVersion(b.Version)
+		return true
+	})
 	if b.beaconCfg != nil && b.Version.AfterOrEqual(clparams.ElectraVersion) {
 		if err := solid.RangeErr(tmp.Attestations, func(_ int, att *solid.Attestation, _ int) error {
 			return att.ValidateForConfig(b.beaconCfg, b.Version)
@@ -1125,8 +1135,24 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 			return err
 		}
 	}
+	var randaoReveal common.Bytes96
+	var vrfProof *VRFProof
+	if b.Version >= clparams.PQVersion {
+		vrfProof = &VRFProof{}
+		if err := json.Unmarshal(tmp.RandaoReveal, vrfProof); err != nil {
+			return fmt.Errorf("pq beacon body randao_reveal: %w", err)
+		}
+		if tmp.Proof == nil {
+			return errors.New("pq beacon body contains null proof")
+		}
+	} else if tmp.RandaoReveal != nil {
+		if err := json.Unmarshal(tmp.RandaoReveal, &randaoReveal); err != nil {
+			return err
+		}
+	}
 
-	b.RandaoReveal = tmp.RandaoReveal
+	b.RandaoReveal = randaoReveal
+	b.VRFProof = vrfProof
 	b.Graffiti = tmp.Graffiti
 	b.ProposerSlashings = tmp.ProposerSlashings
 	b.AttesterSlashings = tmp.AttesterSlashings
@@ -1151,6 +1177,9 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		b.PayloadAttestations = tmp.PayloadAttestations
 		b.ParentExecutionRequests = tmp.ParentExecutionRequests
 	}
+	if b.Version >= clparams.PQVersion {
+		b.Proof = tmp.Proof
+	}
 	return nil
 }
 
@@ -1163,7 +1192,10 @@ func (b *BeaconBody) GetPayloadHeader() (*Eth1Header, error) {
 }
 
 func (b *BeaconBody) GetVRFProof() []byte {
-	return b.VRFProof
+	if b.VRFProof == nil {
+		return nil
+	}
+	return b.VRFProof[:]
 }
 
 func (b *BeaconBody) GetAttestationProof() []byte {

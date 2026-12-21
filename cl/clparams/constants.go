@@ -8,7 +8,8 @@ const (
 	MaxSupportedValidatorsPerCommittee = (math.MaxInt - 31) / 8 / MaxSupportedCommitteesPerSlot
 	AttestationSubnetExtraBits         = uint64(0)
 	XMSSSignatureSize                  = 2404
-	VRFProofSize                       = 32 * 32 // VRF_TREE_DEPTH + 1 chunks
+	VRFProofChunkSize                  = 32
+	VRFProofSize                       = 32 * VRFProofChunkSize // VRF_TREE_DEPTH + 1 chunks
 	PreregistrationsLimit              = 1 << 19
 	AggregatorsPerCommittee            = 4
 

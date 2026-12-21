@@ -542,6 +542,22 @@ func (s *SignedExecutionPayloadBid) MarshalJSON() ([]byte, error) {
 	}{(*plain)(s), solid.SignatureJSON(s.Signature, s.XMSSSignature)})
 }
 
+// UnmarshalJSON decodes the BLS signature, or the XMSS signature of a PQ bid.
+func (s *SignedExecutionPayloadBid) UnmarshalJSON(data []byte) error {
+	type plain SignedExecutionPayloadBid
+	aux := struct {
+		*plain
+		Signature json.RawMessage `json:"signature"`
+	}{plain: (*plain)(s)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.Signature == nil {
+		return nil
+	}
+	return solid.UnmarshalSignatureJSON(signatureVersion(s.pq), aux.Signature, &s.Signature, &s.XMSSSignature)
+}
+
 func (s *SignedExecutionPayloadBid) signatureField() ([]byte, error) {
 	return solid.EncodeSignatureField(signatureVersion(s.pq), &s.Signature, s.XMSSSignature)
 }
