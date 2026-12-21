@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/eez/composer"
+	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
@@ -341,8 +342,7 @@ func TestFrontRefuses(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newFront(t, composer.Inbound)
-			records := make(chan *log.Record, 16)
-			h.front.Logger.SetHandler(log.ChannelHandler(records))
+			events := testfixtures.CaptureEvents(&h.front.Logger)
 			if c.setup != nil {
 				c.setup(h)
 			}
@@ -352,7 +352,7 @@ func TestFrontRefuses(t *testing.T) {
 			a := h.send(t, raw)
 			require.NotNil(t, a.Error)
 			require.Equal(t, before+1, refusals.GetValueUint64())
-			refused := loggedEvent(t, records, "eez.ingress.refused")
+			refused := events.Last("eez.ingress.refused")
 			require.Equal(t, c.reason, refused["reason"])
 			require.Equal(t, composer.Inbound, refused["direction"])
 			if tx, err := types.DecodeTransaction(raw); err == nil {
@@ -374,26 +374,6 @@ func TestFrontRefuses(t *testing.T) {
 	}
 }
 
-// loggedEvent returns the context of the first record of records naming
-// event.
-func loggedEvent(t *testing.T, records <-chan *log.Record, event string) map[string]any {
-	t.Helper()
-	for {
-		select {
-		case r := <-records:
-			ctx := map[string]any{}
-			for i := 0; i+1 < len(r.Ctx); i += 2 {
-				ctx[r.Ctx[i].(string)] = r.Ctx[i+1]
-			}
-			if ctx["event"] == event {
-				return ctx
-			}
-		default:
-			t.Fatalf("no %s logged", event)
-		}
-	}
-}
-
 // TestFrontBoundsASender: a sender's chain holds at most 16 transactions,
 // queued and in flight.
 func TestFrontBoundsASender(t *testing.T) {
@@ -401,12 +381,11 @@ func TestFrontBoundsASender(t *testing.T) {
 	for n := range uint64(16) {
 		require.Nil(t, h.send(t, h.sign(t, dynamic(n, 100_000, ptr(target)), chainID)).Error)
 	}
-	records := make(chan *log.Record, 16)
-	h.front.Logger.SetHandler(log.ChannelHandler(records))
+	events := testfixtures.CaptureEvents(&h.front.Logger)
 	a := h.send(t, h.sign(t, dynamic(16, 100_000, ptr(target)), chainID))
 	require.NotNil(t, a.Error)
 	require.Contains(t, a.Error.Message, "holds 16 transactions")
-	require.Equal(t, "sender_full", loggedEvent(t, records, "eez.ingress.refused")["reason"])
+	require.Equal(t, "sender_full", events.Last("eez.ingress.refused")["reason"])
 	require.Equal(t, 16, h.front.Pool.Len())
 }
 

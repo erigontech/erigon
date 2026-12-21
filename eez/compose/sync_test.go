@@ -18,9 +18,6 @@ package compose
 
 import (
 	"bytes"
-	"context"
-	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -29,8 +26,8 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/eez/systemtx"
@@ -149,9 +146,7 @@ func rich(c *testComposer, t *testing.T, tk *composepb.Ticket, r *composepb.Rich
 func TestRichTicketHoldsTheBest(t *testing.T) { overEachTransport(t, testRichTicketHoldsTheBest) }
 
 func testRichTicketHoldsTheBest(t *testing.T, h *harness) {
-	events := &logRecords{}
-	h.remote.logger = log.New()
-	h.remote.logger.SetHandler(events)
+	events := testfixtures.CaptureEvents(&h.remote.logger)
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	a, b := h.composer(t, 1), h.composer(t, 2)
@@ -161,7 +156,7 @@ func testRichTicketHoldsTheBest(t *testing.T, h *harness) {
 	require.NotNil(t, rich(b, t, b.ticket(t), heavy).GetAccepted())
 	got := answered(t, out).GetRich()
 	require.Equal(t, heavy.GetBlock(), got.GetBlock())
-	held := events.last("eez.sequencer.ticket.answered")
+	held := events.Last("eez.sequencer.ticket.answered")
 	require.Equal(t, "sync", held["kind"])
 	require.IsType(t, int64(0), held["elapsedMs"])
 	require.Empty(t, h.imported, "the settlement imports it")
@@ -367,37 +362,4 @@ func testDisposeGoesToTheBuilder(t *testing.T, h *harness) {
 	h.remote.mu.Unlock()
 	dispose(lost, charge)
 	require.Zero(t, struckUntil(), "the process came back in another session")
-}
-
-// logRecords keeps the context of each record logged to it.
-type logRecords struct {
-	mu   sync.Mutex
-	ctxs []map[string]any
-}
-
-func (r *logRecords) Log(rec *log.Record) error {
-	ctx := map[string]any{}
-	for i := 0; i+1 < len(rec.Ctx); i += 2 {
-		if k, ok := rec.Ctx[i].(string); ok {
-			ctx[k] = rec.Ctx[i+1]
-		}
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.ctxs = append(r.ctxs, ctx)
-	return nil
-}
-
-func (*logRecords) Enabled(context.Context, log.Lvl) bool { return true }
-
-// last returns the context of the last record naming event.
-func (r *logRecords) last(event string) map[string]any {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, ctx := range slices.Backward(r.ctxs) {
-		if ctx["event"] == event {
-			return ctx
-		}
-	}
-	return nil
 }

@@ -31,6 +31,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/seqsig"
 )
 
@@ -421,7 +422,7 @@ func TestHeldPoolDropFinalized(t *testing.T) {
 	p.logger.SetHandler(onLog(func(r *log.Record) {
 		require.True(t, p.mu.TryLock(), "logged under the pool's lock")
 		p.mu.Unlock()
-		ctx := recordContext(r)
+		ctx := testfixtures.LogContext(r)
 		logged[ctx["hash"]] = ctx["inFinalBlock"]
 	}))
 	swept := dropFinalized(p, 5, func(k HeldChain) (uint64, bool) {

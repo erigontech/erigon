@@ -452,12 +452,13 @@ func (f *crossFixture) holdOn(t *testing.T, nonce, onChain uint64, to common.Add
 func TestComposeDeliversAHeldCall(t *testing.T) {
 	f := newCrossFixture(t)
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
-	built := logged(f.c, "eez.composer.sync_slot.built")
+	events := testfixtures.CaptureEvents(&f.c.logger)
 	fx := f.compose(t)
 	require.NotNil(t, fx)
 	require.Equal(t, []*Held{trigger}, fx.held)
-	require.Equal(t, uint64(1), (*built)["ticket"])
-	require.Equal(t, []common.Hash{trigger.Hash}, (*built)["heldTxs"])
+	built := events.Last("eez.composer.sync_slot.built")
+	require.Equal(t, uint64(1), built["ticket"])
+	require.Equal(t, []common.Hash{trigger.Hash}, built["heldTxs"])
 	require.Equal(t, l1Parent.Hash, fx.anchor)
 	require.Len(t, fx.deliveries, 1)
 	require.Len(t, fx.txs, 1)
@@ -598,7 +599,7 @@ func TestComposeDropsALateComposition(t *testing.T) {
 		if strings.Contains(r.Msg, "cannot compose, evicted") {
 			time.Sleep(left + 200*time.Millisecond)
 		}
-		if ctx := recordContext(r); ctx["event"] == "eez.composer.compose.late" {
+		if ctx := testfixtures.LogContext(r); ctx["event"] == "eez.composer.compose.late" {
 			late = ctx
 		}
 	}))
@@ -905,31 +906,6 @@ func TestComposeLeavesTheEvictedChains(t *testing.T) {
 	require.NotNil(t, fx)
 	require.Equal(t, []*Held{first}, fx.held)
 	require.Equal(t, []*Held{second}, f.left(fx))
-}
-
-// recordContext is the context of r by key.
-func recordContext(r *log.Record) map[string]any {
-	ctx := map[string]any{}
-	for i := 0; i+1 < len(r.Ctx); i += 2 {
-		if k, ok := r.Ctx[i].(string); ok {
-			ctx[k] = r.Ctx[i+1]
-		}
-	}
-	return ctx
-}
-
-// logged has c log to a logger keeping the context of the last event it
-// names.
-func logged(c *Composer, event string) *map[string]any {
-	last := new(map[string]any)
-	l := log.New()
-	l.SetHandler(onLog(func(r *log.Record) {
-		if ctx := recordContext(r); ctx["event"] == event {
-			*last = ctx
-		}
-	}))
-	c.logger = l
-	return last
 }
 
 // onLog is a log handler calling f on each record.
