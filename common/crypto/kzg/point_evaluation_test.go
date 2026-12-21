@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -151,4 +152,83 @@ func TestVerifyKZGProofCustomSetup(t *testing.T) {
 			require.Error(t, verifyKZGProof(commitment, zero, zero, infinity))
 		})
 	}
+}
+
+// requireSameVerdict checks verifyKZGProof against go-eth-kzg's VerifyKZGProof, including the error text.
+func requireSameVerdict(t testing.TB, commitment goethkzg.KZGCommitment, z, y goethkzg.Scalar, proof goethkzg.KZGProof) error {
+	want := Ctx().VerifyKZGProof(commitment, z, y, proof)
+	got := verifyKZGProof(commitment, z, y, proof)
+	if want == nil || got == nil {
+		require.Equal(t, want, got)
+	} else {
+		require.EqualError(t, got, want.Error())
+	}
+	return got
+}
+
+// The verify_kzg_proof vectors of the consensus specs, as go-eth-kzg v1.5.0 ships them.
+func TestVerifyKZGProofVectors(t *testing.T) {
+	data, err := os.ReadFile("testdata/verify_kzg_proof.json")
+	require.NoError(t, err)
+	var cases []struct {
+		Name, Commitment, Z, Y, Proof string
+		Output                        *bool
+	}
+	require.NoError(t, json.Unmarshal(data, &cases))
+	require.Len(t, cases, 122)
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			var commitment goethkzg.KZGCommitment
+			var proof goethkzg.KZGProof
+			var z, y goethkzg.Scalar
+			for _, f := range []struct {
+				dst []byte
+				hex string
+			}{{commitment[:], tc.Commitment}, {z[:], tc.Z}, {y[:], tc.Y}, {proof[:], tc.Proof}} {
+				b, err := hex.DecodeString(strings.TrimPrefix(f.hex, "0x"))
+				if err != nil || len(b) != len(f.dst) {
+					require.Nil(t, tc.Output, "a malformed input must not verify")
+					return
+				}
+				copy(f.dst, b)
+			}
+			err := requireSameVerdict(t, commitment, z, y, proof)
+			switch {
+			case tc.Output == nil:
+				require.Error(t, err)
+			case *tc.Output:
+				require.NoError(t, err)
+			default:
+				require.EqualError(t, err, "can't verify opening proof")
+			}
+		})
+	}
+}
+
+func FuzzVerifyKZGProof(f *testing.F) {
+	ctx := Ctx()
+	blob := randBlob()
+	commitment, err := ctx.BlobToKZGCommitment(&blob, 0)
+	require.NoError(f, err)
+	z := goethkzg.Scalar(randFieldElement())
+	proof, y, err := ctx.ComputeKZGProof(&blob, z, 0)
+	require.NoError(f, err)
+	var notInG1 bls12381.G1Affine
+	notInG1.Y.SetUint64(2)
+	outside := notInG1.Bytes()
+	infinity := [48]byte{0xc0}
+	f.Add(commitment[:], z[:], y[:], proof[:])
+	f.Add(outside[:], z[:], y[:], proof[:])
+	f.Add(commitment[:], z[:], y[:], outside[:])
+	f.Add(infinity[:], z[:], y[:], infinity[:])
+	f.Fuzz(func(t *testing.T, c, zb, yb, p []byte) {
+		var commitment goethkzg.KZGCommitment
+		var proof goethkzg.KZGProof
+		var z, y goethkzg.Scalar
+		copy(commitment[:], c)
+		copy(z[:], zb)
+		copy(y[:], yb)
+		copy(proof[:], p)
+		_ = requireSameVerdict(t, commitment, z, y, proof)
+	})
 }
