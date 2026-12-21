@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
@@ -111,12 +112,13 @@ type GrpcServer struct {
 	db              kv.RoDB
 	newSlotsStreams *NewSlotsStreams
 
-	chainID uint256.Int
-	logger  log.Logger
+	chainID     uint256.Int
+	logger      log.Logger
+	senderCache *types.SenderCache
 }
 
-func NewGrpcServer(ctx context.Context, txPool txPool, db kv.RoDB, newSlotsStreams *NewSlotsStreams, chainID uint256.Int, logger log.Logger) *GrpcServer {
-	return &GrpcServer{ctx: ctx, txPool: txPool, db: db, newSlotsStreams: newSlotsStreams, chainID: chainID, logger: logger}
+func NewGrpcServer(ctx context.Context, txPool txPool, db kv.RoDB, newSlotsStreams *NewSlotsStreams, chainID uint256.Int, logger log.Logger, opts ...Option) *GrpcServer {
+	return &GrpcServer{ctx: ctx, txPool: txPool, db: db, newSlotsStreams: newSlotsStreams, chainID: chainID, logger: logger, senderCache: applyOpts(opts...).senderCache}
 }
 
 func (s *GrpcServer) Version(context.Context, *emptypb.Empty) (*typesproto.VersionReply, error) {
@@ -180,6 +182,7 @@ func (s *GrpcServer) FindUnknown(ctx context.Context, in *txpoolproto.TxHashes) 
 func (s *GrpcServer) Add(ctx context.Context, in *txpoolproto.AddRequest) (*txpoolproto.AddReply, error) {
 	var slots TxnSlots
 	parseCtx := NewTxnParseContext(s.chainID).ChainIDRequired().WithPoolRules()
+	parseCtx.senderCache = s.senderCache
 	parseCtx.ValidateRLP(ValidateSerializedTxn)
 	parseCtx.RejectPrefix(s.txPool.RejectFramePrefix)
 

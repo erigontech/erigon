@@ -636,8 +636,7 @@ func TestProduceBlockUsesConfiguredBuilderWhenLocalExecutionIsUnavailable(t *tes
 	handler.beaconChainCfg.FuluForkEpoch = 0
 	handler.beaconChainCfg.GloasForkEpoch = 0
 	handler.beaconChainCfg.InitializeForkSchedule()
-	require.NoError(t, postState.UpgradeToFulu())
-	require.NoError(t, postState.UpgradeToGloas())
+	copyUpgradedFixture(t, gloasPreparationState, postState)
 	postState.GetBuilders().Append(&cltypes.Builder{Pubkey: common.Bytes48{0x42}})
 
 	baseRoot := common.Hash{0x41}
@@ -699,8 +698,7 @@ func TestProduceBlockUsesP2PBidWhenLocalExecutionIsUnavailable(t *testing.T) {
 	handler.beaconChainCfg.FuluForkEpoch = 0
 	handler.beaconChainCfg.GloasForkEpoch = 0
 	handler.beaconChainCfg.InitializeForkSchedule()
-	require.NoError(t, postState.UpgradeToFulu())
-	require.NoError(t, postState.UpgradeToGloas())
+	copyUpgradedFixture(t, gloasPreparationState, postState)
 	postState.GetBuilders().Append(&cltypes.Builder{Pubkey: common.Bytes48{0x42}})
 
 	baseRoot := common.Hash{0x41}
@@ -782,8 +780,7 @@ func TestRequestConfiguredBuilderBidsAppliesLocalProposalPolicy(t *testing.T) {
 			handler.beaconChainCfg.FuluForkEpoch = 0
 			handler.beaconChainCfg.GloasForkEpoch = 0
 			handler.beaconChainCfg.InitializeForkSchedule()
-			require.NoError(t, postState.UpgradeToFulu())
-			require.NoError(t, postState.UpgradeToGloas())
+			copyUpgradedFixture(t, gloasPreparationState, postState)
 			postState.GetBuilders().Append(&cltypes.Builder{Pubkey: common.Bytes48{0x42}})
 			targetSlot := postState.Slot() + 1
 			proposerIndex, err := postState.GetBeaconProposerIndexForSlot(targetSlot)
@@ -4415,8 +4412,7 @@ func TestProduceBlockV4IncludesRequestPayloadAfterSharedCacheEviction(t *testing
 		handler.beaconChainCfg.GloasForkEpoch = 0
 		handler.beaconChainCfg.NumberOfColumns = 1
 		handler.beaconChainCfg.InitializeForkSchedule()
-		require.NoError(t, postState.UpgradeToFulu())
-		require.NoError(t, postState.UpgradeToGloas())
+		copyUpgradedFixture(t, gloasPreparationState, postState)
 
 		parentHash := common.HexToHash("0x1111")
 		emptyRequests := cltypes.NewExecutionRequestsWithVersion(handler.beaconChainCfg, clparams.GloasVersion)
@@ -6104,8 +6100,7 @@ func TestProduceBeaconBodyComputesWithdrawalsAtGloasTransition(t *testing.T) {
 	handler.beaconChainCfg.FuluForkEpoch = 0
 	handler.beaconChainCfg.GloasForkEpoch = 1
 	handler.beaconChainCfg.InitializeForkSchedule()
-	require.NoError(t, postState.UpgradeToFulu())
-	require.NoError(t, postState.UpgradeToGloas())
+	copyUpgradedFixture(t, gloasPreparationState, postState)
 	require.NoError(t, postState.SetSlot(handler.beaconChainCfg.SlotsPerEpoch))
 	parentHeader := postState.LatestBlockHeader()
 	parentHeader.Slot = handler.beaconChainCfg.SlotsPerEpoch - 1
@@ -7254,18 +7249,20 @@ func TestGetEthV1ValidatorAttestationDataWaitCapIsMemoized(t *testing.T) {
 	finishNextImport := fcu.BeginPayloadImport(attestationSlot + 1)
 	defer finishNextImport()
 
-	request := func(slot uint64) time.Duration {
-		start := time.Now()
-		status, data := requestAttestationData(t, handler, t.Context(), slot)
-		require.Equal(t, http.StatusOK, status)
-		require.Equal(t, root, data.BeaconBlockRoot)
-		return time.Since(start)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		request := func(slot uint64) time.Duration {
+			start := time.Now()
+			status, data := requestAttestationData(t, handler, t.Context(), slot)
+			require.Equal(t, http.StatusOK, status)
+			require.Equal(t, root, data.BeaconBlockRoot)
+			return time.Since(start)
+		}
 
-	require.GreaterOrEqual(t, request(attestationSlot), waitCap)
-	require.Less(t, request(attestationSlot), waitCap)
-	require.GreaterOrEqual(t, request(attestationSlot+1), waitCap)
-	require.Zero(t, calls)
+		require.GreaterOrEqual(t, request(attestationSlot), waitCap)
+		require.Less(t, request(attestationSlot), waitCap)
+		require.GreaterOrEqual(t, request(attestationSlot+1), waitCap)
+		require.Zero(t, calls)
+	})
 }
 
 func TestGetEthV1ValidatorAttestationDataConcurrentWaitReusesMemo(t *testing.T) {

@@ -164,13 +164,23 @@ func BenchmarkGetHeadGloas(b *testing.B) {
 	}
 	votes := newHeadBenchVotes(f, roots[len(roots)-32:], message)
 	f.checkpointStates.Store(v.justified, votes.cs)
-	runHeadBench(b, func(b *testing.B) {
+	getHead := func(b *testing.B) {
 		f.headHash = common.Hash{}
 		if _, _, err := f.getHeadGloas(false); err != nil {
 			b.Fatal(err)
 		}
-	}, func() {
+	}
+	runHeadBench(b, getHead, func() {
 		slot++
 		votes.recordBlockVotes(message)
+	})
+	b.Run("checkpoint-change", func(b *testing.B) {
+		next := *votes.cs
+		current, other := votes.cs, &next
+		for b.Loop() {
+			current, other = other, current
+			f.checkpointStates.Store(v.justified, current)
+			getHead(b)
+		}
 	})
 }

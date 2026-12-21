@@ -87,7 +87,7 @@ When the base block is not the latest, the `stateRoot` of the simulated blocks i
 
 `eth_getProof` returns Merkle proofs for account state and storage slots, as defined in [EIP-1186](https://eips.ethereum.org/EIPS/eip-1186). It is stable and production-ready as of Erigon v3.4.
 
-Without commitment history, `eth_getProof` serves only the latest executed block. To serve proofs for older blocks, activate commitment history storage at startup:
+Without commitment history, `eth_getProof` serves only the latest executed block. To serve proofs for older blocks, sync the node with:
 
 ```text
 --prune.include-commitment-history=true
@@ -192,21 +192,18 @@ return the empty witness.
 
 **Requirements**
 
-Both methods need commitment history for any block above genesis, so start the node with:
+Both methods need commitment history for any block above genesis, so sync the node with:
 
 ```text
 --prune.include-commitment-history
 ```
 
-The genesis block is the one exception: the empty witness is returned before the
-commitment-history check, so `eth_getWitness` and `eth_getTxWitness` succeed at block `0`
-on a node without commitment history. For every other block, without it the call fails
-with an error starting with `eth_getWitness requires commitment history`; the message
-continues with a restart hint that names the
-`--prune.experimental.include-commitment-history` alias rather than the canonical flag
-above. If the requested block is older than the retained commitment history, the call
-fails with an error starting with `commitment history pruned`, followed by the retained
-range.
+`eth_getWitness requires commitment history` means the node lacks commitment history.
+A node without commitment history that runs the head-capture witness cache
+(`--witness.cache.blocks` with `--witness.cache.head-capture`) reports
+`requested block is outside the head-capture witness cache window` instead, for every
+block above genesis. `commitment history pruned` gives the start of commitment history
+and the first transaction number of the requested block.
 
 ### eth\_fillTransaction
 

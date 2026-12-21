@@ -1413,7 +1413,7 @@ func requireLogRangesBeginAt(t *testing.T, apis pruneGatingAPIs, crit filters.Fi
 	tx, err := apis.rwDB.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	begin, _, err := apis.eth.resolveLogsRange(t.Context(), tx, crit, true)
+	begin, _, _, err := apis.eth.resolveLogsRange(t.Context(), tx, crit, true)
 	require.NoError(t, err)
 	require.Equal(t, want, begin, "eth_getLogs")
 	begin, _, err = logRangeLatestOrEarliest(t.Context(), tx, apis.erigon._blockReader, crit)

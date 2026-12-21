@@ -167,7 +167,7 @@ func TestRemoveValidatorPQRegistrationMatchesSpecAcrossCopies(t *testing.T) {
 			index := uint64(rng.Intn(validators))
 			switch op := rng.Intn(14); {
 			case op < 3:
-				registration := solid.ValidatorPQRegistration{ValidatorIndex: index, PQData: [72]byte{byte(step)}}
+				registration := solid.ValidatorPQRegistration{ValidatorIndex: index, PQData: [80]byte{byte(step)}}
 				position := slices.IndexFunc(m.spec, func(r solid.ValidatorPQRegistration) bool { return r.ValidatorIndex == index })
 				registrations := m.state.GetValidatorPQRegistrations()
 				if position >= 0 {
@@ -192,7 +192,9 @@ func TestRemoveValidatorPQRegistrationMatchesSpecAcrossCopies(t *testing.T) {
 				m.state.RemoveValidatorPQRegistration(validators)
 			}
 			for _, model := range models {
-				require.Equal(t, model.spec, validatorPQRegistrationsOf(model.state), "seed %d step %d", seed, step)
+				if got := validatorPQRegistrationsOf(model.state); !slices.Equal(model.spec, got) {
+					require.Equal(t, model.spec, got, "seed %d step %d", seed, step)
+				}
 			}
 		}
 		for _, model := range models {

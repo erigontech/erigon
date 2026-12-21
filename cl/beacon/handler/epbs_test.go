@@ -37,6 +37,7 @@ import (
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
+	blst "github.com/supranational/blst/bindings/go"
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -2919,25 +2920,37 @@ func TestPostExecutionPayloadEnvelopeRejectsPreGloasVersion(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), "Eth-Consensus-Version")
 }
 
-func TestPostExecutionPayloadEnvelopeDoesNotApplyLegacyJSONTransactionLimit(t *testing.T) {
-	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	handler.beaconChainCfg.MaxTransactionsPerPayload = 2
-	fcu.OnExecutionPayloadErr = errors.New("reached forkchoice")
-	envelope := validTestSignedExecutionPayloadEnvelope(handler.beaconChainCfg)
-	envelope.Message.BeaconBlockRoot = common.HexToHash("0x1234")
-	envelope.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}, {2}, {3}})
-	body, err := json.Marshal(envelope)
-	require.NoError(t, err)
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", strings.NewReader(string(body)))
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Eth-Consensus-Version", clparams.GloasVersion.String())
-	request.Header.Set("Eth-Blob-Data-Included", "false")
-	recorder := httptest.NewRecorder()
+func TestPostExecutionPayloadEnvelopeAppliesConfiguredJSONTransactionLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		transactions   [][]byte
+		wantStatus     int
+		wantForkchoice bool
+	}{
+		{"over limit", [][]byte{{1}, {2}, {3}}, http.StatusBadRequest, false},
+		{"at limit", [][]byte{{1}, {2}}, http.StatusAccepted, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			handler.beaconChainCfg.MaxTransactionsPerPayload = 2
+			fcu.OnExecutionPayloadErr = errors.New("reached forkchoice")
+			envelope := validTestSignedExecutionPayloadEnvelope(handler.beaconChainCfg)
+			envelope.Message.BeaconBlockRoot = common.HexToHash("0x1234")
+			envelope.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions(tc.transactions)
+			body, err := json.Marshal(envelope)
+			require.NoError(t, err)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelope", strings.NewReader(string(body)))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Eth-Consensus-Version", clparams.GloasVersion.String())
+			request.Header.Set("Eth-Blob-Data-Included", "false")
+			recorder := httptest.NewRecorder()
 
-	handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
+			handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
 
-	require.Equal(t, http.StatusAccepted, recorder.Code, recorder.Body.String())
-	require.True(t, fcu.OnExecutionPayloadCalled)
+			require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
+			require.Equal(t, tc.wantForkchoice, fcu.OnExecutionPayloadCalled)
+		})
+	}
 }
 
 func TestPostExecutionPayloadEnvelopeRejectsSecondJSONValueBeforeForkchoice(t *testing.T) {
@@ -3314,8 +3327,7 @@ func setupExecutionPayloadBidTestAt(t *testing.T, ctrl *gomock.Controller, versi
 		handler.beaconChainCfg.HezeForkEpoch = 0
 	}
 	handler.beaconChainCfg.InitializeForkSchedule()
-	require.NoError(t, postState.UpgradeToFulu())
-	require.NoError(t, postState.UpgradeToGloas())
+	copyUpgradedFixture(t, gloasPreparationState, postState)
 	if version >= clparams.HezeVersion {
 		require.NoError(t, postState.UpgradeToHeze())
 	}
@@ -3903,6 +3915,33 @@ func TestAggregatePayloadAttestationMessagesSkipsMalformedSignatureGroup(t *test
 	require.Equal(t, []int{1}, attestations.Get(0).AggregationBits.GetOnIndices())
 }
 
+func TestAggregatePayloadAttestationMessagesSkipsInfiniteAggregate(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.PtcSize = 3
+	cfg.MaxPayloadAttestations = 2
+	ptc := fixedPTCProvider{ptc: map[uint64][]uint64{12: {10, 11, 12}}}
+	root := common.HexToHash("0x1111")
+	first := newTestPayloadAttestationMessage(t, 10, root)
+	second := newTestPayloadAttestationMessage(t, 11, root)
+	affine := new(blst.P2Affine).Uncompress(first.Signature[:])
+	require.NotNil(t, affine)
+	second.Signature = common.Bytes96(new(blst.P2).Sub(affine).ToAffine().Compress())
+	surviving := newTestPayloadAttestationMessage(t, 12, root)
+	surviving.Data.PayloadPresent = !first.Data.PayloadPresent
+
+	attestations, err := aggregatePayloadAttestationMessages(&cfg, ptc, []*cltypes.PayloadAttestationMessage{
+		first,
+		second,
+		surviving,
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, 1, attestations.Len())
+	require.Equal(t, root, attestations.Get(0).Data.BeaconBlockRoot)
+	require.Equal(t, surviving.Data.PayloadPresent, attestations.Get(0).Data.PayloadPresent)
+	require.Equal(t, []int{2}, attestations.Get(0).AggregationBits.GetOnIndices())
+}
+
 func TestAggregatePayloadAttestationMessagesSkipsUnavailablePTC(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.PtcSize = 2
@@ -4327,7 +4366,8 @@ func TestPostValidatorProposerPreferencesGloasForkBoundary(t *testing.T) {
 			key, err := bls.GenerateKey()
 			require.NoError(t, err)
 			pubkey := common.Bytes48(bls.CompressPublicKey(key.PublicKey()))
-			require.NoError(t, depState.AddValidator(solid.NewValidatorFromParameters(pubkey, common.Hash{}, 0, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), 0))
+			balance := cfg.MaxEffectiveBalanceForVersion(depState.Version())
+			require.NoError(t, depState.AddValidator(solid.NewValidatorFromParameters(pubkey, common.Hash{}, balance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), balance))
 			depState.SetProposerLookahead(solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch)))
 			fc.StateAtBlockRootVal[root] = depState
 			fc.Headers[root] = &cltypes.BeaconBlockHeader{Slot: 63}
@@ -4891,7 +4931,10 @@ func TestPostExecutionPayloadEnvelopesAcceptsBloblessStatelessContents(t *testin
 }
 
 func TestPostExecutionPayloadEnvelopeRejectsTooManyWithdrawalsBeforeAdmission(t *testing.T) {
-	for _, contentType := range []string{"application/json", "application/octet-stream"} {
+	for contentType, wantMessage := range map[string]string{
+		"application/json":         "exceeds decoder resource limit",
+		"application/octet-stream": "list too big",
+	} {
 		t.Run(contentType, func(t *testing.T) {
 			_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 			fcu.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
@@ -4921,7 +4964,7 @@ func TestPostExecutionPayloadEnvelopeRejectsTooManyWithdrawalsBeforeAdmission(t 
 			handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
 
 			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-			require.Contains(t, recorder.Body.String(), "invalid execution payload withdrawals")
+			require.Contains(t, recorder.Body.String(), wantMessage)
 			require.False(t, fcu.ValidateExecutionPayloadEnvelopeForGossipCalled)
 		})
 	}
@@ -5400,18 +5443,18 @@ func TestPostExecutionPayloadEnvelopeChecksHeadersBeforeReadingBody(t *testing.T
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	for _, tc := range []struct {
 		name    string
-		target  string
+		query   string
 		headers map[string]string
 		want    string
 	}{
-		{"missing blob data header", "/eth/v1/beacon/execution_payload_envelopes", nil, "Eth-Blob-Data-Included header is required"},
-		{"invalid blob data header", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Blob-Data-Included": "maybe"}, "invalid Eth-Blob-Data-Included"},
-		{"invalid broadcast validation", "/eth/v1/beacon/execution_payload_envelopes?broadcast_validation=bogus", map[string]string{"Eth-Blob-Data-Included": "false"}, "broadcast_validation"},
-		{"invalid version header", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Blob-Data-Included": "false", "Eth-Consensus-Version": "bogus"}, "invalid Eth-Consensus-Version"},
-		{"version header before Gloas", "/eth/v1/beacon/execution_payload_envelopes", map[string]string{"Eth-Consensus-Version": "fulu"}, "predates Gloas"},
+		{"missing blob data header", "", nil, "Eth-Blob-Data-Included header is required"},
+		{"invalid blob data header", "", map[string]string{"Eth-Blob-Data-Included": "maybe"}, "invalid Eth-Blob-Data-Included"},
+		{"invalid broadcast validation", "?broadcast_validation=bogus", map[string]string{"Eth-Blob-Data-Included": "false"}, "broadcast_validation"},
+		{"invalid version header", "", map[string]string{"Eth-Blob-Data-Included": "false", "Eth-Consensus-Version": "bogus"}, "invalid Eth-Consensus-Version"},
+		{"version header before Gloas", "", map[string]string{"Eth-Consensus-Version": "fulu"}, "predates Gloas"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.target, readFailsBody{t})
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/execution_payload_envelopes"+tc.query, readFailsBody{t})
 			request.Header.Set("Content-Type", "application/json")
 			request.Header.Set("Eth-Consensus-Version", "gloas")
 			for k, v := range tc.headers {

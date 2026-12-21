@@ -618,6 +618,23 @@ func TestEthCallFullStateOverrideHidesStoredSlots(t *testing.T) {
 	}
 }
 
+func TestEthCallStateAndStateDiffOverrideIsInvalidParams(t *testing.T) {
+	m := execmoduletester.New(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	to := common.HexToAddress("0x2000")
+	empty := map[common.Hash]common.Hash{}
+	overrides := &ethapi.StateOverrides{accounts.InternAddress(to): {State: &empty, StateDiff: &empty}}
+
+	_, err := ethCall(api, context.Background(), ethapi.CallArgs{To: &to}, nil, overrides, nil)
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+
+	_, err = api.EstimateGas(context.Background(), &ethapi.CallArgs{To: &to}, nil, overrides, nil)
+	require.ErrorAs(t, err, &rpcErr)
+	require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+}
+
 func TestEthCallBlockOverridesBaseFeeAffectsGasPrice(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
@@ -758,6 +775,25 @@ func TestCreateAccessListTracesStorage(t *testing.T) {
 		// store() writes slots 0x00..0x10.
 		require.Len(t, (*res.Accesslist)[0].StorageKeys, 17)
 	}
+}
+
+func TestCallRejectsFeeCapBelowOverriddenBaseFeeNearMax(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	to := common.HexToAddress("0x00000000000000000000000000000000000000ee")
+	args := ethapi.CallArgs{
+		From:                 &bankAddr,
+		To:                   &to,
+		MaxFeePerGas:         (*hexutil.U256)(uint256.NewInt(1_000_000_000)),
+		MaxPriorityFeePerGas: (*hexutil.U256)(uint256.NewInt(1)),
+	}
+	blockOverrides := &ethapi.BlockOverrides{BaseFeePerGas: (*hexutil.U256)(new(uint256.Int).SetAllOne())}
+
+	_, err := ethCall(api, context.Background(), args, nil, nil, blockOverrides)
+	require.ErrorIs(t, err, protocol.ErrFeeCapTooLow)
+
+	_, err = api.EstimateGas(context.Background(), &args, nil, nil, blockOverrides)
+	require.ErrorIs(t, err, protocol.ErrFeeCapTooLow)
 }
 
 func TestCreateAccessList(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -33,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
@@ -2746,6 +2748,34 @@ func TestExecutionPayloadSourceRejectsHeadLookupFailure(t *testing.T) {
 	require.Zero(t, source, "a failed head lookup must not yield an EMPTY fallback")
 }
 
+// fuluPreparationState and gloasPreparationState are the Electra fixture post state upgraded to Fulu and Gloas.
+// The upgrades compute the proposer lookahead and the PTC window, which are slow under the race detector,
+// so they run once and each test copies the result with copyUpgradedFixture.
+var fuluPreparationState = sync.OnceValues(func() (*state.CachingBeaconState, error) {
+	_, _, postState := tests.GetElectraRandom()
+	return postState, postState.UpgradeToFulu()
+})
+
+var gloasPreparationState = sync.OnceValues(func() (*state.CachingBeaconState, error) {
+	fulu, err := fuluPreparationState()
+	if err != nil {
+		return nil, err
+	}
+	gloas, err := fulu.Copy()
+	if err != nil {
+		return nil, err
+	}
+	return gloas, gloas.UpgradeToGloas()
+})
+
+// copyUpgradedFixture overwrites dst, which must hold the unmodified Electra fixture post state, with its upgrade.
+func copyUpgradedFixture(t *testing.T, upgraded func() (*state.CachingBeaconState, error), dst *state.CachingBeaconState) {
+	t.Helper()
+	src, err := upgraded()
+	require.NoError(t, err)
+	require.NoError(t, src.CopyInto(dst))
+}
+
 func setupGloasPreparationTest(t *testing.T) (
 	*state.CachingBeaconState,
 	*ApiHandler,
@@ -2757,8 +2787,7 @@ func setupGloasPreparationTest(t *testing.T) (
 	_, _, _, _, postState, handler, _, syncedData, forkchoiceStore, validatorParams := setupTestingHandler(
 		t, clparams.ElectraVersion, log.Root(), false,
 	)
-	require.NoError(t, postState.UpgradeToFulu())
-	require.NoError(t, postState.UpgradeToGloas())
+	copyUpgradedFixture(t, gloasPreparationState, postState)
 	config := *handler.beaconChainCfg
 	currentEpoch := postState.Slot() / config.SlotsPerEpoch
 	config.FuluForkEpoch = currentEpoch

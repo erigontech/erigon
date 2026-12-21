@@ -151,7 +151,7 @@ func newBidParentState(cfg *clparams.BeaconChainConfig, dependentRoot common.Has
 	for i := range 8 {
 		var pk common.Bytes48
 		pk[0] = byte(i)
-		if err := s.AddValidator(solid.NewValidatorFromParameters(pk, common.Hash{}, 0, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.EffectiveBalanceIncrement); err != nil {
+		if err := s.AddValidator(solid.NewValidatorFromParameters(pk, common.Hash{}, cfg.MaxEffectiveBalanceElectra, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.EffectiveBalanceIncrement); err != nil {
 			panic(err)
 		}
 	}

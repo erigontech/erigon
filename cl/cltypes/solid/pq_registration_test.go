@@ -38,16 +38,17 @@ func TestPQRegistrationContainerSizes(t *testing.T) {
 	validatorRequest := &ValidatorPQRegistrationRequest{}
 	copy(validatorRequest.SourceAddress[:], filled(20, 1))
 	copy(validatorRequest.ValidatorPubkey[:], filled(48, 2))
-	copy(validatorRequest.PQData[:], filled(72, 3))
+	copy(validatorRequest.PQData[:], filled(80, 3))
+	validatorRequest.SweepThreshold = 0x0a0b
 	builderRequest := &BuilderPQRegistrationRequest{}
 	copy(builderRequest.SourceAddress[:], filled(20, 4))
 	copy(builderRequest.BuilderPubkey[:], filled(48, 5))
-	copy(builderRequest.PQData[:], filled(36, 6))
-	validatorRegistration := &ValidatorPQRegistration{ValidatorIndex: 0x0102030405060708}
-	copy(validatorRegistration.PQData[:], filled(72, 7))
-	builderRegistration := &BuilderPQRegistration{}
+	copy(builderRequest.PQData[:], filled(40, 6))
+	validatorRegistration := &ValidatorPQRegistration{ValidatorIndex: 0x0102030405060708, TargetIndex: 0x1112131415161718, SweepThreshold: 0x0c0d, Slot: 0x2122232425262728}
+	copy(validatorRegistration.PQData[:], filled(80, 7))
+	builderRegistration := &BuilderPQRegistration{Slot: 0x3132333435363738}
 	copy(builderRegistration.BuilderPubkey[:], filled(48, 8))
-	copy(builderRegistration.PQData[:], filled(36, 9))
+	copy(builderRegistration.PQData[:], filled(40, 9))
 
 	tests := []struct {
 		name   string
@@ -58,24 +59,24 @@ func TestPQRegistrationContainerSizes(t *testing.T) {
 		encode []byte
 	}{
 		{
-			"ValidatorPQRegistrationRequest", 140, validatorRequest, &ValidatorPQRegistrationRequest{},
-			common.HexToHash("64202aa4c9355f8a8bb131683d701423746f498ffcdb7073a9c7e53626e4da29"),
-			slices.Concat(validatorRequest.SourceAddress[:], validatorRequest.ValidatorPubkey[:], validatorRequest.PQData[:]),
+			"ValidatorPQRegistrationRequest", 150, validatorRequest, &ValidatorPQRegistrationRequest{},
+			common.HexToHash("b729ea493f2118dd2e3a8cc83fbfafcad00e91a56f4197a852b2cb14c5f3ee94"),
+			slices.Concat(validatorRequest.SourceAddress[:], validatorRequest.ValidatorPubkey[:], validatorRequest.PQData[:], []byte{0x0b, 0x0a}),
 		},
 		{
-			"BuilderPQRegistrationRequest", 104, builderRequest, &BuilderPQRegistrationRequest{},
-			common.HexToHash("a17e3871a7e556a9d9ec926d6b70a72e38fb14fcc91251a6121880613ad7f51a"),
+			"BuilderPQRegistrationRequest", 108, builderRequest, &BuilderPQRegistrationRequest{},
+			common.HexToHash("987464f03150ac433f99c23b9711ca7002c0d9f9fe4f62a83ec67b7d60b28f12"),
 			slices.Concat(builderRequest.SourceAddress[:], builderRequest.BuilderPubkey[:], builderRequest.PQData[:]),
 		},
 		{
-			"ValidatorPQRegistration", 80, validatorRegistration, &ValidatorPQRegistration{},
-			common.HexToHash("1fd080e950536d53c51bfb60f776eacd1b253b8f31a8c8afca11a18b4162b1a0"),
-			slices.Concat([]byte{8, 7, 6, 5, 4, 3, 2, 1}, validatorRegistration.PQData[:]),
+			"ValidatorPQRegistration", 106, validatorRegistration, &ValidatorPQRegistration{},
+			common.HexToHash("7eed02c0e3230d01650d5498557b42f41b3ba4f8e1dbc9475d166cc86b64c38f"),
+			slices.Concat([]byte{8, 7, 6, 5, 4, 3, 2, 1}, validatorRegistration.PQData[:], []byte{0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11}, []byte{0x0d, 0x0c}, []byte{0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21}),
 		},
 		{
-			"BuilderPQRegistration", 84, builderRegistration, &BuilderPQRegistration{},
-			common.HexToHash("fa74aee37259771ab221011783dfc58eef67621e33330d0f4ad1ff20d446b418"),
-			slices.Concat(builderRegistration.BuilderPubkey[:], builderRegistration.PQData[:]),
+			"BuilderPQRegistration", 96, builderRegistration, &BuilderPQRegistration{},
+			common.HexToHash("90c1af739eb9133726ccf82e441772bba236af38b3bde4388a6a4a865f97d555"),
+			slices.Concat(builderRegistration.BuilderPubkey[:], builderRegistration.PQData[:], []byte{0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31}),
 		},
 	}
 	for _, tt := range tests {
@@ -132,7 +133,7 @@ func TestPQRegistrationListsHashAsProgressiveLists(t *testing.T) {
 		list := NewBuilderPQRegistrationList(1 << 20)
 		for _, entries := range []int{0, 1} {
 			if entries == 1 {
-				list.Append(&BuilderPQRegistration{PQData: [36]byte{1}})
+				list.Append(&BuilderPQRegistration{PQData: [40]byte{1}})
 			}
 			got, err := list.HashSSZ()
 			require.NoError(t, err)

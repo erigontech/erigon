@@ -105,6 +105,15 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 	return slices.Clip(*buf), remaining, nil
 }
 
+// callOutputs holds the outputs of nested calls. Only the caller reads an output, and
+// only until its next call.
+type callOutputs struct {
+	byDepth [16][]byte // the output of a nested call at depth, a frame or a precompile
+	// lent is the memory of a nested frame whose output was too large for byDepth and
+	// was returned without a copy; the next frame takes this memory over.
+	lent []byte
+}
+
 // EVM is the Ethereum Virtual Machine base object and provides
 // the necessary tools to run a contract on the given state with
 // the provided context. It should be noted that any error
@@ -130,9 +139,7 @@ type EVM struct {
 	// A top-level Call or creation borrows this buffer from its transaction
 	// state for the duration of the call. Other top-level frames get a fresh copy.
 	txOutput *[]byte
-	// outputs[depth] receives the output of a nested call at depth, a frame or a
-	// precompile. Only the caller reads it, and only until its next call.
-	outputs *[16][]byte
+	outputs  *callOutputs
 
 	// chainConfig contains information about the current chain
 	chainConfig *chain.Config
@@ -851,11 +858,12 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	// Initialise a new contract and set the code that is to be used by the EVM.
 	// The contract is a scoped environment for this execution context only.
 	contract := Contract{
-		caller:   caller,
-		addr:     address,
-		value:    value,
-		Code:     codeAndHash.code,
-		CodeHash: codeAndHash.hash,
+		caller:     caller,
+		addr:       address,
+		value:      value,
+		Code:       codeAndHash.code,
+		CodeHash:   codeAndHash.hash,
+		isInitCode: true,
 	}
 
 	if evm.config.NoRecursion && depth > 0 {

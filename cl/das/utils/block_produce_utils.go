@@ -78,8 +78,8 @@ func GetDataColumnSidecarsGloas(
 
 	// Initialize sidecars for each column
 	for columnIndex := uint64(0); columnIndex < cfg.NumberOfColumns; columnIndex++ {
-		columnCells := solid.NewStaticProgressiveListSSZ[*cltypes.Cell](int(cfg.MaxBlobCommittmentsPerBlock), cltypes.BytesPerCell)
-		columnProofs := solid.NewStaticProgressiveListSSZ[*cltypes.KZGProof](int(cfg.MaxBlobCommittmentsPerBlock), 48)
+		columnCells := solid.NewStaticProgressiveListSSZ[*cltypes.Cell](cltypes.MaxBlobCommitmentsForConfig(cfg), cltypes.BytesPerCell)
+		columnProofs := solid.NewStaticProgressiveListSSZ[*cltypes.KZGProof](cltypes.MaxBlobCommitmentsForConfig(cfg), 48)
 
 		// For each blob, extract the cell and proof for this column
 		for blobIndex := range cellsAndKZGProofs {

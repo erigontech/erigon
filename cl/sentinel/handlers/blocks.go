@@ -59,6 +59,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 	// later blocks. Search up to MAX_REQUEST_BLOCKS_DENEB slots and answer with at most
 	// MaxRequestsBlocks blocks; the spec allows a response with fewer blocks than requested.
 	endSlot := req.StartSlot + min(req.Count, c.beaconConfig.MaxRequestBlocksDeneb)
+	encoder := ssz_snappy.NewEncoder(s)
 	written := 0
 	for slot := req.StartSlot; slot < endSlot && written < MaxRequestsBlocks; slot++ {
 		block, err := c.beaconDB.ReadBlockBySlot(c.ctx, tx, slot)
@@ -85,7 +86,7 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			return err
 		}
 		// obtain block and write
-		if err := ssz_snappy.EncodeAndWrite(s, block); err != nil {
+		if err := encoder.Encode(block); err != nil {
 			return err
 		}
 		written++
