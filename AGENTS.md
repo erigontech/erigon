@@ -13,7 +13,8 @@ Explicit task requirements and Erigon's guidelines take precedence, including TD
 
 ## Build & Test
 
-Build: `make erigon`. Regenerate code: `make gen`.
+Build: `make erigon`. Regenerate code: `make gen`. Model-check the `spec/tla`
+state machines: `make tla`.
 
 ### Local verification
 

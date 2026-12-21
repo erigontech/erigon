@@ -129,6 +129,25 @@ PROTOC_VERSION = 36.0
 PROTOC_INCLUDE = build/include/google
 PROTO_PATH = node/interfaces
 
+# TLC needs a JVM, which nothing else here builds against, so both it and the
+# checker are installed under build/ like protoc, and `clean` covers them.
+TLA_VERSION = 1.8.0
+JDK_VERSION = 21
+JDK_DIR = build/jdk
+TLA_JAR = $(GOBINREL)/tla2tools-$(TLA_VERSION).jar
+ifeq ($(OS),Darwin)
+JDK_OS = mac
+endif
+ifeq ($(OS),Linux)
+JDK_OS = linux
+endif
+ifeq ($(ARCH),x86_64)
+JDK_ARCH = x64
+else
+JDK_ARCH = aarch64
+endif
+JAVA = $(CURDIR)/$(JDK_DIR)/bin/java
+
 default: all
 
 ## go-version:                        print and verify go version
@@ -565,6 +584,39 @@ protoc-all: $(GOBINREL)/protoc-$(PROTOC_VERSION).stamp $(PROTOC_INCLUDE) $(GOBIN
 protoc-clean:
 	rm -f "$(GOBIN)/protoc"*
 	rm -rf "$(PROTOC_INCLUDE)"
+
+# Pinned in the filename, so a version bump installs a new jar rather than
+# leaving make satisfied with an old checker.
+$(TLA_JAR): | $(GOBINREL)
+	curl -sSL https://github.com/tlaplus/tlaplus/releases/download/v$(TLA_VERSION)/tla2tools.jar -o "$@"
+
+# release is the JDK's own version file, so it marks a complete extraction.
+$(JDK_DIR)/release:
+	$(eval JDK_TMP := $(shell mktemp -d))
+	curl -sSL "https://api.adoptium.net/v3/binary/latest/$(JDK_VERSION)/ga/$(JDK_OS)/$(JDK_ARCH)/jdk/hotspot/normal/eclipse" -o "$(JDK_TMP)/jdk.tar.gz"
+	tar -xzf "$(JDK_TMP)/jdk.tar.gz" -C "$(JDK_TMP)"
+	mkdir -p "$(JDK_DIR)"
+	cp -R "$(JDK_TMP)"/jdk-*/Contents/Home/. "$(JDK_DIR)" 2>/dev/null || cp -R "$(JDK_TMP)"/jdk-*/. "$(JDK_DIR)"
+
+## tla-tools:                         install TLC and a JVM to run it with
+tla-tools: $(TLA_JAR) $(JDK_DIR)/release
+
+## tla:                               model-check every spec/tla model with TLC
+# A config named <Module>_Defect_<what>.cfg is one the model must still refuse:
+# it holds a known-bad variant, so TLC reporting a violation is the pass. That
+# is how a fix stays proven rather than asserted - break the fix and the defect
+# config starts passing, which fails the target.
+tla: tla-tools
+	@for cfg in spec/tla/*.cfg; do \
+		name=$$(basename "$$cfg" .cfg); \
+		case "$$name" in *_Defect_*) want=fail;; *) want=pass;; esac; \
+		echo "[tla] $$name (expect $$want)"; \
+		if (cd spec/tla && "$(JAVA)" -XX:+UseParallelGC -cp "$(CURDIR)/$(TLA_JAR)" \
+			tlc2.TLC -config "$$name.cfg" -cleanup "$${name%%_*}.tla"); \
+			then got=pass; else got=fail; fi; \
+		if [ "$$got" != "$$want" ]; then \
+			echo "[tla] $$name: expected $$want, got $$got"; exit 1; fi; \
+	done
 
 # The devtools target installs tools required for 'go generate'.
 # You need to put $GOBIN (or $GOPATH/bin) in your PATH to use 'go generate'.

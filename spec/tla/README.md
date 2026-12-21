@@ -21,10 +21,34 @@ interleavings a restart produces are explored rather than soaked for.
   Indexed file returns as Downloaded and the gate starts waiting again.
 - The gate's exits, with the pause exit behind `StuckPauseFix`.
 
-`StuckPauseFix = FALSE` is the gate before that exit existed. The expected result
-is a `GateAlwaysDecides` violation whose trace is a validator choosing the pause
-arm every sweep — the defect `0944e080b8` fixed, as a counterexample instead of
-a 16-hour soak.
+`Lifecycle_Defect_NoPauseExit.cfg` sets `StuckPauseFix = FALSE`, which is the
+gate before that exit existed. TLC reports a `GateAlwaysDecides` violation there
+— the defect `0944e080b8` fixed, as a counterexample in a second rather than a
+16-hour soak and a 45G reproducer.
+
+A config named `<Module>_Defect_<what>.cfg` is one the model must keep refusing,
+so a violation is its pass. Break the fix and that config starts passing, which
+fails `make tla`: the fix stays proven rather than asserted.
+
+## What writing it changed
+
+Two things were wrong in the first draft, and TLC found both.
+
+**A pause modelled as one outcome a handler might pick hides the defect.** With
+the three outcomes drawn freshly each sweep, weak fairness obliges the handler
+to eventually pick a different one, and the saturated pause counter makes the
+pause arm a stuttering step — not a step at all. The no-fix model passed. A
+pause is not a coin flip: it reports state that is not coming, so it is a
+property of the file, which is what `wedged` now carries.
+
+**An unbounded external stimulus starves every counter the driver keeps.** With
+`ChangeSet` enabled forever, TLC drove fail/clear/fail/clear and the quarantine
+threshold was never reached, so even the fixed gate waited forever. Bounding it
+is the honest model — a node cannot make a ChangeSet happen — but the finding
+stands on its own and is **not yet addressed in the code**: the pause exit counts
+sweeps, which nothing resets, while the quarantine exit counts failures, which
+any ChangeSet resets. Under a policy that re-fetches a failed file, each retry
+is a ChangeSet. A counter something else resets is not an exit.
 
 ## What is not modelled
 
@@ -34,11 +58,12 @@ file *contains*. Those belong to other specs or to Lean.
 
 ## Running
 
-Needs a JVM and `tla2tools.jar`; neither is in this repo and neither should be
-committed.
+    make tla
 
-    java -cp tla2tools.jar tlc2.TLC -config Lifecycle.cfg Lifecycle.tla
-    java -cp tla2tools.jar tlc2.TLC -config LifecycleNoPauseExit.cfg Lifecycle.tla
+`make tla-tools` installs TLC and a JVM under `build/`, the way `protoc` is
+installed, so nothing has to be on the developer's PATH and nothing is
+committed. `make clean` covers both. TLC's own run artifacts land in
+`spec/tla/` and are gitignored.
 
 ## Traceability
 

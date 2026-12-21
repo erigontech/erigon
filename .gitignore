@@ -157,3 +157,7 @@ test-fixtures-cache
 
 # golangci-lint cache, when GOLANGCI_LINT_CACHE points inside the worktree
 /.golangci-cache/
+
+# TLC run artifacts
+spec/tla/states/
+spec/tla/*_TTrace_*
