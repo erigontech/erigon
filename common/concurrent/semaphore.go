@@ -22,10 +22,11 @@ import (
 	"sync/atomic"
 )
 
-// Semaphore limits how many callers hold a permit at once. Acquire and Release take no lock.
-// Free permits are counted per P, so callers on different Ps do not share a cache line;
-// Release puts the permit on its own P's shard, so the sum over shards stays exact.
-// Unlike semaphore.Weighted it is not FIFO: a new caller can take a permit before a waiter.
+// Semaphore limits how many callers hold a permit at once. While no caller waits, Acquire and
+// Release take no lock. Free permits are counted per P, so callers on different Ps do not share
+// a cache line; Release puts the permit on its own P's shard, so the sum over shards stays exact.
+// A new caller takes no permit while another waits, as in semaphore.Weighted, but waiters are
+// woken in no fixed order.
 type Semaphore struct {
 	shards  []semaphoreShard
 	waiters atomic.Int64
@@ -50,8 +51,13 @@ func NewSemaphore(permits int64) *Semaphore {
 	return s
 }
 
-// TryAcquire takes a permit from the current P's shard first, then from the others.
+// TryAcquire takes a free permit unless a caller is waiting for one.
 func (s *Semaphore) TryAcquire() bool {
+	return s.waiters.Load() == 0 && s.take()
+}
+
+// take takes a permit from the current P's shard first, then from the others.
+func (s *Semaphore) take() bool {
 	start := currentP()
 	for i := range s.shards {
 		free := &s.shards[(start+i)%len(s.shards)].free
@@ -73,7 +79,7 @@ func (s *Semaphore) Acquire(ctx context.Context) error {
 	s.waiters.Add(1)
 	defer s.waiters.Add(-1)
 	for {
-		if s.TryAcquire() {
+		if s.take() {
 			if s.waiters.Load() > 1 {
 				s.signal()
 			}
@@ -81,6 +87,10 @@ func (s *Semaphore) Acquire(ctx context.Context) error {
 		}
 		select {
 		case <-s.wake:
+			if err := ctx.Err(); err != nil {
+				s.signal() // the wake-up was meant for a waiter that can still take the permit
+				return err
+			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
