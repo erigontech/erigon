@@ -370,6 +370,8 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 			// A file that failed to go may still be there; let the files answer for this
 			// root again.
 			s.bitmaps.forget(blockRoot)
+			// A loose file that went also uncovers its frame when the pack rewrite fails.
+			s.earliest.removalFailed()
 		}
 	}()
 	for _, index := range columnIndices {

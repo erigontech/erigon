@@ -940,16 +940,17 @@ func TestEarliestStoredSlotIgnoresPackedColumnsShadowedByUndecodableLooseFiles(t
 }
 
 func TestEarliestStoredSlotDoesNotOpenThePackOfARootWithAReadableLooseColumn(t *testing.T) {
-	failing := &readFailingOnceFs{Fs: afero.NewMemMapFs(), match: func(name string) bool { return strings.HasSuffix(name, packSuffix) }}
-	fs := newCountingFs(failing)
+	fs := &openHookFs{Fs: afero.NewMemMapFs()}
 	s := newBatchHarness(t, fs).storage
 	root := common.Hash{1}
 	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(35_123, 1, 2)))
 	writeLoose(t, s, root, 35_123)
-	failing.armed = true
+	var opened []string
+	fs.setOnOpen(func(name string) { opened = append(opened, name) })
 
 	requireEarliest(t, s, 35_123)
-	requireNoRescanFor(t, s, fs, 35_123)
+	require.Contains(t, opened, "3/"+root.String()+"_0")
+	require.NotContains(t, opened, "3/packs/"+root.String()+packSuffix)
 }
 
 type statFailingFs struct {
@@ -976,6 +977,25 @@ func TestEarliestStoredSlotRetriesAfterALooseColumnFailsToStat(t *testing.T) {
 	fs.prefix = ""
 	for range earliestRescanCalls - 1 {
 		requireEarliest(t, s, 38_000)
+	}
+	requireEarliest(t, s, 35_123)
+}
+
+func TestEarliestStoredSlotRetriesAfterAFailedRemovalUncoversAPackedColumn(t *testing.T) {
+	mem := afero.NewMemMapFs()
+	s := newBatchHarness(t, mem).storage
+	root := common.Hash{1}
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(35_123, 0, 1)))
+	for _, idx := range []string{"_0", "_1"} {
+		require.NoError(t, afero.WriteFile(mem, "3/"+root.String()+idx, []byte("x"), 0o644))
+	}
+	writeLoose(t, s, common.Hash{2}, 45_500)
+	s = newBatchHarness(t, newRenameFailingFs(mem, syscall.EIO)).storage
+	requireEarliest(t, s, 45_500)
+
+	require.Error(t, s.RemoveColumnSidecars(t.Context(), 35_123, root, 0))
+	for range earliestRescanCalls - 1 {
+		requireEarliest(t, s, 45_500)
 	}
 	requireEarliest(t, s, 35_123)
 }
