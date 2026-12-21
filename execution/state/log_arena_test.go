@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -248,7 +249,7 @@ func TestLogPoolReusesLargeDataAcrossTxs(t *testing.T) {
 		ts.WithTxContext(1, txIndex)
 		lp := ts.AllocLog(common.HexToAddress("0x2"), 0, dataSize)
 		require.Same(t, first, lp, "tx %d", txIndex)
-		require.Equal(t, firstData, &lp.Data[0], "tx %d reallocated the buffer", txIndex)
+		require.Same(t, firstData, &lp.Data[0], "tx %d reallocated the buffer", txIndex)
 		ts.Reset()
 	}
 	require.Len(t, releasedLogs(ts), 1)
@@ -297,6 +298,30 @@ func TestResetDropsARunPastTheCap(t *testing.T) {
 }
 
 // releasedLogs is what the arena keeps for reuse: the entries past the run.
+// What one transaction's gas can buy, under the EIP-7825 cap.
+const (
+	maxLogsPerTxn     = int(params.MaxTxnGasLimit / params.LogGas)     // 44739
+	maxLogBytesPerTxn = int(params.MaxTxnGasLimit / params.LogDataGas) // 2MB
+)
+
+// EndTransaction folds the logs into the block's receipts; OnLog still gets block-wide indices.
+func TestOnLogIndexAcrossEndTransaction(t *testing.T) {
+	t.Parallel()
+
+	ibs := New(NewNoopReader())
+	var indices []uint
+	ibs.SetHooks(&tracing.Hooks{OnLog: func(l *types.Log) { indices = append(indices, uint(l.Index)) }})
+
+	ibs.WithTxContext(1, 0)
+	ibs.AddLog(&types.Log{Address: common.Address{0x11}})
+	ibs.AddLog(&types.Log{Address: common.Address{0x12}})
+	ibs.EndTransaction()
+	ibs.WithTxContext(1, 1)
+	ibs.AddLog(&types.Log{Address: common.Address{0x22}})
+
+	require.Equal(t, []uint{0, 1, 2}, indices)
+}
+
 func releasedLogs(ts *TransactionState) types.Logs {
 	var released types.Logs
 	run := ts.logs.entries

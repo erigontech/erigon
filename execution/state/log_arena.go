@@ -26,7 +26,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
-	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -35,10 +34,6 @@ import (
 // unit of work — a transaction for the executor and the trace workers, a block
 // for the assembler and the tooling, which reset once it is built.
 const (
-	// What one transaction's gas can buy, under the EIP-7825 cap.
-	maxLogsPerTxn     = int(params.MaxTxnGasLimit / params.LogGas)     // 44739
-	maxLogBytesPerTxn = int(params.MaxTxnGasLimit / params.LogDataGas) // 2MB
-
 	// What reset keeps for the next unit of work: room for a transaction that
 	// emits all the logs its gas buys. A run holding more is dropped whole.
 	maxKeptLogBytes = 16 * datasize.MB
@@ -46,7 +41,8 @@ const (
 )
 
 // logArena owns a block's log entries and reuses them in place after reset or
-// truncate, so what it holds follows the largest transaction.
+// truncate. Each released entry keeps its largest Topics and Data, so the arena
+// can hold more than one unit of work did; reset bounds it by maxKeptLogBytes.
 type logArena struct {
 	entries      types.Logs // the block so far, in order; past len, released entries alloc reuses
 	bufferBytes  int        // Topics and Data the released entries hold; live ones are summed on release, as callers may grow Data
