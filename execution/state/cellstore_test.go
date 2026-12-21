@@ -17,6 +17,8 @@
 package state
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -58,12 +60,15 @@ func TestCellStoreBasic(t *testing.T) {
 	c, _ = s.Get(3)
 	require.Equal(t, 999, c.Value)
 
-	// Middle insert keeps order.
-	s.Delete(1)
-	s.Set(1, cell(0, 11))
+	// Middle insert keeps order: a lower txIdx written after a higher one (an out-of-order re-run
+	// write) lands between existing cells, not at the end.
+	var mi cellStore[int]
+	mi.Set(0, cell(0, 0))
+	mi.Set(2, cell(0, 20))
+	mi.Set(1, cell(0, 11))
 	got := []int{}
-	s.Descend(1<<30, func(_ int, v *WriteCell[int]) bool { got = append(got, v.Value); return true })
-	require.Equal(t, []int{40, 999, 20, 11, 0}, got, "descending by txIdx 4,3,2,1,0")
+	mi.Descend(1<<30, func(_ int, v *WriteCell[int]) bool { got = append(got, v.Value); return true })
+	require.Equal(t, []int{20, 11, 0}, got, "descending by txIdx 2,1,0")
 
 	s.reset()
 	require.Equal(t, 0, s.Len())
@@ -80,6 +85,64 @@ func TestCellStorePromotesPastBackstop(t *testing.T) {
 	c, ok := s.Get(cellLinearMax + 5)
 	require.True(t, ok)
 	require.Equal(t, cellLinearMax+5, c.Value)
+}
+
+// Readers of a promoted path see ordered, consistent cells while a writer replaces cells in place.
+func TestCellStorePromotedConcurrentReadWrite(t *testing.T) {
+	var s cellStore[int]
+	n := cellLinearMax + 64
+	for i := range n {
+		s.Set(i, cell(0, i))
+	}
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for !stop.Load() {
+				if c, ok := s.Get(n / 2); ok && c.Value != n/2 {
+					t.Errorf("Get: key %d holds %d", n/2, c.Value)
+					return
+				}
+				prev := n + 1
+				s.Descend(n, func(k int, v *WriteCell[int]) bool {
+					if k >= prev || v.Value != k {
+						t.Errorf("Descend: k=%d prev=%d v=%d", k, prev, v.Value)
+					}
+					prev = k
+					return true
+				})
+				prev = -1
+				s.Scan(func(k int, v *WriteCell[int]) bool {
+					if k <= prev || v.Value != k {
+						t.Errorf("Scan: k=%d prev=%d v=%d", k, prev, v.Value)
+					}
+					prev = k
+					return true
+				})
+				_ = s.Len()
+			}
+		})
+	}
+	for round := range 100 {
+		for i := range n {
+			s.Set(i, cell(Incarnation(round+1), i))
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+}
+
+func TestCellStorePromotedWriteDoesNotCopy(t *testing.T) {
+	var s cellStore[int]
+	for i := range cellLinearMax + 10 {
+		s.Set(i, cell(0, i))
+	}
+	c := cell(1, 0)
+	allocs := testing.AllocsPerRun(50, func() { s.Set(cellLinearMax+5, c) })
+	require.Zero(t, allocs)
+	got, ok := s.Get(cellLinearMax + 5)
+	require.True(t, ok)
+	require.Same(t, c, got)
 }
 
 // After the backing has grown, reset keeps it (length 0, capacity retained) and re-appending the

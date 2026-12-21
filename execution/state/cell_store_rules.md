@@ -1,16 +1,16 @@
 # Cell-store rules (draft contract)
 
-> **Status note (carrier discriminator required).** A cell-less balance/nonce/code-hash
+> **Status note (source discriminator required).** A cell-less balance/nonce/code-hash
 > read is served from the `ValuesPath` account record (`accountValues`) and validated
 > against that record **at its recorded version** via the `recordOverride` dispatch
 > (`versionmap.go:recordOverride` + the `source == MapRead && recordOverride(path)` case in
-> `validateReadImpl`). **The carrier that served the read must be recorded (R5) and
-> validation must dispatch on it (R7).** R8 binds a value to a version *per carrier*; it
-> does **not** make the field value a function of version *across* carriers: the R12
+> `validateReadImpl`). **The source that served the read must be recorded (R5) and
+> validation must dispatch on it (R7).** R8 binds a value to a version *per source*; it
+> does **not** make the field value a function of version *across* sources: the R12
 > incarnation frontier can drop a dedicated field cell while the `ValuesPath` record
 > persists at the same version, so a field read **served by a cell** must not fall through
 > to the record — the record may hold a different value at that version. The `fromRecord`
-> boolean was removed prematurely on the mistaken premise that R8 made the carrier
+> boolean was removed prematurely on the mistaken premise that R8 made the source
 > irrelevant; the discriminator is reinstated as `ReadHeader.recordServed` (a read the
 > record itself served), consistent with R5/R7. The R9 relative-balance /
 > `resolveRelativeBalance` / deferred-credit material remains **forward-looking** — it
@@ -30,9 +30,13 @@ by a write-side test.
 ## Entry classification
 
 - **R1 — `account` is a READ.** It is the committed DB baseline at **origin**
-  (immutable). It is never stamped at a tx version, with one documented exception —
-  the coinbase fee-revival materialized record (see the R6 refinement below), which
-  the relative-balance work removes at its root.
+  (immutable), resolved by R4 when no field cell covers the read. One production path
+  breaks the "origin-only" reading and is part of the contract, not a footnote: the
+  coinbase fee-revival path materializes an in-block `account` (`ValuesPath`) record
+  stamped at a tx version, carrying real field values (R6 refinement). So an
+  `account`-sourced read is **not** always the origin baseline, and validation must not
+  assume it is — the recordServed discriminator (R5/R7) tells a record-served read from
+  a field-cell read. The relative-balance work removes this materialized record at its root.
 - **R2 — `selfDestruct` / `createContract` are WRITES.** Lifecycle, at the tx
   version. Existence, creation, and destruction are answered *here*.
 - **R3 — field cells (balance/nonce/incarnation/codeHash/code/storage) are
@@ -54,7 +58,7 @@ by a write-side test.
   `TestR6Refinement_InBlockMaterializedRecordServesRealCellLessField`).** The store
   as it stands also materializes an in-block `account` record carrying *real* field
   values at a tx version, outside creation: the coinbase fee-revival path
-  (`exec3_parallel.go`) writes an AddressPath account with the credited balance and
+  (`exec3_parallel.go`) writes a `ValuesPath` account record with the credited balance and
   the live nonce, and does not always emit companion field cells (e.g. on Amsterdam,
   or when the version-map floor nonce already matches). A later cell-less field read
   then resolves that record's real value, at an in-block version — identical in shape
@@ -65,7 +69,7 @@ by a write-side test.
   cell-less balance/nonce/code-hash read is served from the `ValuesPath` record and validated
   against that record at its recorded version (`recordOverride` dispatch) **only when the
   record served it** — carried by `ReadHeader.recordServed`. R8 ties a value to a version
-  *per carrier*, not across carriers, so a read served by a field *cell* the frontier later
+  *per source*, not across sources, so a read served by a field *cell* the frontier later
   drops must invalidate rather than match the surviving record — see "Extraction status" below.
 
 ## Validation
@@ -211,9 +215,9 @@ in `validateReadImpl` (`versionmap.go:2897`) re-validates the field against the 
 record at the read's recorded version. The discriminator moved from a flag to the recorded
 source, exactly as R5 specified.
 
-## Extraction status (`recordOverride` dispatches; the carrier is recorded on the read)
+## Extraction status (`recordOverride` dispatches; the source is recorded on the read)
 
-The characterization pass found that the carrier discriminator was load-bearing for **two**
+The characterization pass found that the source discriminator was load-bearing for **two**
 write-side shapes, not one:
 
 1. **Created account** (fresh, empty record at the creation tx) — the R6 target.
@@ -224,11 +228,11 @@ write-side shapes, not one:
 
 Both record-served shapes resolve the field from the `ValuesPath` record and validate against
 that record at its recorded version (`recordOverride` dispatch), gated on `ReadHeader.recordServed`
-so only a record-served read takes the fall-through. R8 ties a value to a version **per carrier**:
-it does not make the field value a function of version across carriers, so a read served by a
+so only a record-served read takes the fall-through. R8 ties a value to a version **per source**:
+it does not make the field value a function of version across sources, so a read served by a
 field *cell* the frontier later drops must invalidate — it cannot borrow the surviving record's
 value at the same version. The `fromRecord` bool was removed on the mistaken premise that R8 made
-the carrier irrelevant; the discriminator is reinstated as `ReadHeader.recordServed` (R5/R7). The
+the source irrelevant; the discriminator is reinstated as `ReadHeader.recordServed` (R5/R7). The
 write-side removal of the materialized record itself is the separate R9 relative-balance work
 (forward, `mh/balance-delta-pr2-build`).
 
@@ -435,20 +439,44 @@ tests only for genuine gaps. Representative existing coverage per rule:
   one checkable fact about the Go read path). Status: SPEC states the invariant; the code
   (incarnation-gated read, one-time origin seed, removal of the drop/reset machinery) follows it.
 
-- **R12 a floor read binds only to the writing tx's latest incarnation** — the single invariant R11
-  reduces to. A per-txIdx **frontier** `live(txIdx)` holds that tx's latest incarnation (monotone,
-  bumped on re-run, appended — it mutates no cell). `readFloor` returns a cell at writer W only when
-  its incarnation equals `live(W)`; a cell below the frontier is **superseded** and invisible, the
-  read falling through to the seed. Three consequences follow from this one rule — retraction
-  (a dropped write is invisible with nothing removed), **only estimates can be dropped** (a committed
-  Done cell is at its tx's live incarnation, so the frontier can never hide it; only in-flight
-  estimates are ever retracted — structural, not a remembered rule), and the **validation clash**
-  (a recorded read is invalid once `live(W)` moves past the incarnation it saw). This replaces the
-  reader-side mutation (`deleteCell` marking `flagDeleted` in place, which lock-free floor readers
-  race — the two `versionmap.go` panics) with a reader-side **read** of the frontier: it joins,
-  rather than re-opens, this PR's reader-side-mutation removal. Formal: `spec/cellstore/CellStore.lean`
-  `AppendOnly.superseded_invisible` + `done_never_hidden` (only-estimates) + `revalidate_clash_on_move`.
-  Status: SPEC; the frontier + gated `readFloor`/`validateReadImpl` is the code migration that follows.
+- **R12 a floor read skips a superseded cell by reading the frontier, not by mutating the store** —
+  the single invariant R11 reduces to. The per-txIdx **frontier** `hw(txIdx)` is a HIGH-WATER
+  RUN-COUNT: the highest incarnation a run of the tx has flushed (monotone, bumped on re-run,
+  appended — it mutates no cell). `hiddenFromFloor` decides visibility: a **Done cell is never hidden,
+  at any incarnation** (the flag is checked before the frontier, so a committed cell below the
+  high-water is still visible); any other cell is hidden iff the run that flushed it is below the
+  frontier. `readFloor` descends the cells, **skipping a hidden cell and continuing to the next lower
+  cell** — a hidden cell does not fall straight to the seed; the seed is reached only when every cell
+  is hidden. Consequences: retraction (a superseded write is invisible with nothing removed), **only
+  estimates can be dropped** (a Done cell is visible regardless of incarnation — structural, not a
+  remembered rule), and the **validation clash** (a recorded read is invalid once the live cell's
+  version moves past the incarnation it saw). This replaces the reader-side mutation (`deleteCell`
+  marking a cell deleted in place, which lock-free floor readers race — the two `versionmap.go`
+  panics) with a reader-side **read** of the frontier; no delete flag remains.
+
+- **R12 refinement — the incarnation is a version for validation and a run-count for the frontier.**
+  A cell's incarnation (`WriteCell.state`) is a VERSION: a value-equality class the validator compares,
+  never comparing the value (value-free validation, R8 / `value_tiebreaker_redundant`). The frontier
+  needs a different quantity — which run flushed the cell — so the cell also carries that run as
+  `WriteCell.flushInc`, and `hiddenFromFloor` compares `flushInc`, not the version, to `hw`. The two
+  coincide for an ordinary cell and diverge only for a **keep-version flush**: an equal-value re-run
+  keeps its predecessor's version (so a reader of the unchanged value stays valid without a value
+  compare) but records the current run as `flushInc`, so the frontier it raised does not hide the
+  cell — the latest run did write this value. The flusher is the discriminator, not the version: a
+  slot the latest run re-wrote (same value) stays visible (`flushInc = hw`), while a slot the latest
+  run did **not** write is hidden (`flushInc < hw`) — both leave the version below the frontier, so
+  only the flusher tells "wrote the same value again" from "did not write it", and the re-run's
+  omission is itself the retraction (nothing is removed). Without this split the frontier would hide an
+  equal-value re-run's write, so a later reader would fall through to base and validation would accept
+  the stale read (sound only because the finalize re-validation (R12a) re-runs it). Model fidelity
+  (these are definitional — each is a single `simp` of the definitions; they establish that the Lean
+  `hidden`/`readFloor` faithfully mirror the Go `hiddenFromFloor` + descending scan, NOT that the
+  frontier is correct — a mutant with the old `cell.inc < hw` check fails them): `spec/cellstore/CellStore.lean`
+  `AppendOnly` — `done_never_hidden` (any incarnation), `superseded_invisible` +
+  `scan_continues_below_hidden`, `equal_value_rerun_visible` + `keep_version_visible_and_valid` (the
+  refinement), `flusher_not_version_discriminates` (the abandoned-vs-keep-version contrast),
+  `revalidate_clash_on_move` (version-based validation).
+  Status: SPEC + code (the frontier, `flushInc`, and gated `readFloor`/`validateReadImpl` are in `versionmap.go`).
 
 - **R12a a committed write is valid only if its read-set re-validates against the FINAL predecessor
   state — validated unconditionally at the finalize boundary, never assumed from dirty-tracking.** A
@@ -482,19 +510,23 @@ tests only for genuine gaps. Representative existing coverage per rule:
   `resetToSeed` (which publishes a fresh cell — append-shaped — but from `DropWrite`, not flush).
   `deleteCell`/`DropWrite`/`resetToSeed`/`clearLifecycleCell` and the mid-block `cells.Delete` are
   all mutations outside flush, hence all invalid. Enforcement: flush is the only exported mutator;
-  `putCell`/state-advance are unexported and called only by flush; the read-path store exposes no
-  `Delete` (the seam uses a wholesale `reset()` when no readers exist); a ruleguard flags any
-  version-map write outside the flush implementation as `spec:R13`, and an `AssertEnabled` guard
-  panics on a non-flush mutation at runtime. Status: SPEC; the surface-narrowing is the code
-  migration — consolidating the scattered write surface is what makes R11/R12 checkable at all.
+  `putCell`/state-advance are unexported and called only by flush; the store has no mid-block cell
+  delete at all (the method is removed — `delete_required_iff_read_is_blind` proves it unnecessary
+  under gated reads; the seam uses a wholesale `reset()` when no readers exist). The remaining
+  enforcement is not yet built: a ruleguard flagging any version-map write outside the flush
+  implementation as
+  `spec:R13`, and an `AssertEnabled` guard panicking on a non-flush mutation at runtime. Status:
+  SPEC — the surface-narrowing (unexported mutators, `FlushWrites` the only exported entry) is the
+  realized code migration that makes R11/R12 checkable at all; the ruleguard + runtime assert are
+  the intended enforcement and are not yet present.
 
 - **R14 the BAL is a read-only input; execution never writes it** — the Block Access List is an
   input to execution, invariant throughout. It seeds the version map **exactly once**, at block
-  setup (`SeedEmptyRemovals`/`SeedAdoptedCode`/BAL pre-population: BAL + pre-block base → origin
+  setup (`SeedEmptyRemovals`/BAL pre-population: BAL + pre-block base → origin
   cells). Thereafter it is a read-only **validation oracle** (`validateAccountAtSeed` compares
   execution output to it per index); no execution-phase path writes BAL-derived values into the
   version map. `resetToSeed` violated this: it ran during execution (from `DropWrite`) and re-read
-  the BAL (balance/nonce/code changes, the derived storage seed, the adopted code)
+  the BAL (balance/nonce/code changes, the derived storage seed)
   to re-inject a per-tx value into a dropped cell — a second, mid-execution
   consumption of the input. This is strictly worse than `deleteCell`: beyond the reader-side
   mutation (R13), it couples the input oracle into the mutable execution path, so execution stops
@@ -598,16 +630,22 @@ tests only for genuine gaps. Representative existing coverage per rule:
   the tx's post-state, authoritative); conformance oracle = EEST `tests-bal` via `make eest-devnet`.
   See R14's provenance note.**
 
-- **R10 revert is a left-inverse** — reverting a committed burning self-destruct (one that
-  allocated the account's ValuesPath cell) must drop that cell, so the account reads its
-  committed base again; a content-less bare marker left behind reads as a removal. The create and
-  repeat-destruct paths revert by other journal entries (`deleteAddr`, `updateSelfDestruct(prev)`)
-  and never leave this leftover, so the rule is scoped to the allocating self-destruct.
+- **R10 revert is a left-inverse** — reverting a self-destruct must restore the marker to its
+  pre-destruct value, and drop the account's ValuesPath cell when that leaves it contentless, so the
+  account reads its committed base again; a content-less bare marker left behind reads as a removal.
+  The create path reverts separately by `deleteAddr` (`kindCreateObject`).
   Formal: `spec/cellstore/CellStore.lean` `Revert.revert_restores_base` stated over `existsRead`
   (the Go read) + `Revert.revertBuggy_breaks_law` (falsifiability — the regressed revert fails
-  it). Shared check: `accountValues.contentless()` (DelSelfDestruct + clearLifecycleCell).
-  Coverage: `TestBurnSelfDestructRevert_AccountSurvives`, `reverted_create_phantom_test.go`
-  (`TestRevertedFreshCreate_NoPhantom`/`TestRevertedRecreate_NoPhantom`),
+  it). Code: `WriteSet.restoreSelfDestruct` sets the marker to `prev` and drops the cell iff
+  `accountValues.contentless()`, called once from the `kindSelfdestruct` revert (`journal.go`). The
+  allocating destruct (`prev=false`) clears the marker and drops the now-contentless cell; a repeat
+  destruct (`prev=true`) restores the marker, which is never contentless, so the cell is kept. One
+  cleanup path, so the drop no longer depends on how the revert routed here (previously two
+  functions — `DelSelfDestruct` dropped, `updateSelfDestruct` did not — safe only via the
+  `committed == !prev` invariant). Coverage: `TestRestoreSelfDestruct_DropsIffContentless` (the
+  unified contract), `TestBurnSelfDestructRevert_AccountSurvives`,
+  `TestNoMaterialize_RevertedRepeatDestructAfterBurnKeepsBalanceDeleted` (the repeat-destruct path),
+  `reverted_create_phantom_test.go` (`TestRevertedFreshCreate_NoPhantom`/`TestRevertedRecreate_NoPhantom`),
   `TestEIP8246PreserveSelfDestructRevert`.
 - **R8 one-value-per-version / drop** — `TestOneValuePerVersion_WriteSide/StorageCell…`,
   `TestDropWrite*` (re-seed on drop).

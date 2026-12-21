@@ -695,8 +695,8 @@ func TestFeeHistoryRejectsUnknownNegativeBlockNumber(t *testing.T) {
 		IgnorePrice: gaspricecfg.DefaultIgnorePrice,
 	}, jsonrpc.NewGasPriceCache(), gasprice.NewFeeHistoryCache(), log.New())
 
-	_, _, _, _, _, _, err := oracle.FeeHistory(t.Context(), 4, rpc.BlockNumber(-6), nil)
-	require.EqualError(t, err, "invalid block number -6")
+	_, _, _, _, _, _, err := oracle.FeeHistory(t.Context(), 4, rpc.EarliestBlockNumber-1, nil)
+	require.EqualError(t, err, "invalid block number -7")
 }
 
 // TestSuggestTipCap_EmptyBlocksFallbackMatchesGeth verifies that on a chain
@@ -857,4 +857,30 @@ func TestSuggestTipCap_AllEmptyBlocks(t *testing.T) {
 	// With no transactions anywhere, the oracle returns (nil, nil): no price, no error.
 	_, err = oracle.SuggestTipCap(context.Background())
 	require.NoError(t, err)
+}
+
+type batchFeeBackend struct {
+	*mockOracleBackend
+	from   uint64
+	hashes []common.Hash
+}
+
+func (b *batchFeeBackend) FeeHistoryHeaders(_ context.Context, from uint64, hashes []common.Hash) ([]*types.Header, error) {
+	b.from, b.hashes = from, hashes
+	return nil, errors.New("range unavailable")
+}
+
+func TestFeeHistoryHeaderRangeFallback(t *testing.T) {
+	head := types.NewEmptyHeaderForAssembling()
+	head.Number.SetUint64(10)
+	head.GasLimit = 30_000_000
+	head.BaseFee = uint256.NewInt(1_000_000_000)
+	backend := &batchFeeBackend{mockOracleBackend: &mockOracleBackend{head: head}}
+	oracle := gasprice.NewOracle(backend, gaspricecfg.Config{Blocks: 2, Percentile: 60}, jsonrpc.NewGasPriceCache(), gasprice.NewFeeHistoryCache(), log.New())
+	_, _, baseFee, _, _, _, err := oracle.FeeHistory(t.Context(), 2, rpc.LatestBlockNumber, nil)
+	require.NoError(t, err)
+	require.Len(t, baseFee, 3)
+	require.Equal(t, uint64(9), backend.from)
+	require.Equal(t, []common.Hash{mockHeightHash(9), mockHeightHash(10)}, backend.hashes)
+	require.EqualValues(t, 2, backend.headerCalls.Load())
 }

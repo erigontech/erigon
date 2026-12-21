@@ -164,14 +164,17 @@ func PersistedReceiptsServed() bool { return !rpcDisableRCache && !dbg.AssertEna
 var rpcDisableRLRU = dbg.EnvBool("RPC_DISABLE_RLRU", false)
 
 // PersistedReceipt returns the receipt from the persistent cache without generating it; ok is false
-// when the receipt is not served from there.
-func (g *Generator) PersistedReceipt(ctx context.Context, tx kv.TemporalTx, header *types.Header, txIndex int, txNum uint64) (*types.Receipt, bool, error) {
+// when the receipt is not served from there. A zero txnHash is read from the block.
+func (g *Generator) PersistedReceipt(ctx context.Context, tx kv.TemporalTx, header *types.Header, txIndex int, txNum uint64, txnHash common.Hash) (*types.Receipt, bool, error) {
 	if !PersistedReceiptsServed() {
 		return nil, false, nil
 	}
-	txnHash, ok, err := g.blockReader.TxnHashByIdxInBlock(ctx, tx, header.Number.Uint64(), txNum, txIndex)
-	if err != nil || !ok {
-		return nil, false, err
+	if txnHash == (common.Hash{}) {
+		h, ok, err := g.blockReader.TxnHashByIdxInBlock(ctx, tx, header.Number.Uint64(), txNum, txIndex)
+		if err != nil || !ok {
+			return nil, false, err
+		}
+		txnHash = h
 	}
 	view := g.filters.WithTemporalOverlay(tx)
 	receipt, ok, err := readPersistedReceipt(view, header.Number.Uint64(), header.Hash(), txnHash, txNum, txIndex)
@@ -395,6 +398,14 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 
 		// re-run previous txs of the block, each on its own state over the shared store
 		for txnIndex := range index {
+			if testHookBeforeReplayTx != nil {
+				testHookBeforeReplayTx(txnIndex)
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			default:
+			}
 			currTxn := postState.Txns[txnIndex]
 
 			cur := state.AcquireExec(reader, bs, blockNum, txnIndex)
@@ -403,7 +414,8 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("ReceiptGen.GetReceipts: bn=%d, txnIdx=%d, %w", blockNum, txnIndex, err)
 			}
-			if evm.Cancelled() {
+			// EVM.Reset clears a cancellation that fired before it, so check the context too
+			if evm.Cancelled() || ctx.Err() != nil {
 				state.ReleasePooled(cur)
 				return nil, fmt.Errorf("execution aborted (timeout = %v)", g.evmTimeout)
 			}
@@ -1023,6 +1035,10 @@ func (w *blockWrites) touchAll() error {
 // applyCancellable runs apply with the EVM wired to ctx: a cancelled context aborts it
 // mid-opcode, so a gas-heavy transaction does not run on after the caller has given up. The
 // callback is deregistered when apply returns, which a defer in the caller's loop would not do.
+// testHookBeforeReplayTx, when set by a test, runs before each transaction of the
+// commitment-history replay in GetReceipt.
+var testHookBeforeReplayTx func(txnIndex int)
+
 func applyCancellable(ctx context.Context, evm *vm.EVM, apply func() (*types.Receipt, error)) (*types.Receipt, error) {
 	defer context.AfterFunc(ctx, evm.Cancel)()
 	return apply()

@@ -89,11 +89,11 @@ func (s *anchorEnvelopeTestStore) HasEnvelope(root common.Hash) bool {
 	return root == s.root && s.envelope != nil
 }
 
-func (s *anchorEnvelopeTestStore) GetStateAtBlockRoot(root common.Hash) (*state2.CachingBeaconState, error) {
-	if root != s.root {
-		return nil, nil
+func (s *anchorEnvelopeTestStore) ViewStateAtBlockRoot(root common.Hash, fn func(*state2.CachingBeaconState) error) error {
+	if root != s.root || s.state == nil {
+		return errors.New("block state not found")
 	}
-	return s.state, nil
+	return fn(s.state)
 }
 
 func (s *selectedHeadEnvelopeTestStore) HasEnvelope(root common.Hash) bool {
@@ -1013,15 +1013,19 @@ func TestWaitForSelectedHeadEnvelopeDoesNotRequestUnclaimedHead(t *testing.T) {
 }
 
 func TestWaitForSelectedHeadEnvelopeBoundsEmptyPeerResponse(t *testing.T) {
-	store := &selectedHeadEnvelopeTestStore{envelopes: make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)}
-	requests := make(chan struct{}, 1)
-	waitForSelectedHeadEnvelope(context.Background(), store, func(requestCtx context.Context, _ [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
-		requests <- struct{}{}
-		<-requestCtx.Done()
-		return nil, requestCtx.Err()
-	}, common.HexToHash("0x1234"), 10*time.Millisecond, true, false, selectedHeadEnvelopeRequestHooks{})
+	synctest.Test(t, func(t *testing.T) {
+		store := &selectedHeadEnvelopeTestStore{envelopes: make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)}
+		requests := make(chan struct{}, 1)
+		start := time.Now()
+		waitForSelectedHeadEnvelope(context.Background(), store, func(requestCtx context.Context, _ [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
+			requests <- struct{}{}
+			<-requestCtx.Done()
+			return nil, requestCtx.Err()
+		}, common.HexToHash("0x1234"), 10*time.Millisecond, true, false, selectedHeadEnvelopeRequestHooks{})
 
-	require.Len(t, requests, 1)
+		require.Equal(t, 10*time.Millisecond, time.Since(start))
+		require.Len(t, requests, 1)
+	})
 }
 
 func TestWaitForSelectedHeadEnvelopeDoesNotJoinLateRequester(t *testing.T) {
@@ -2072,6 +2076,12 @@ func validAnchorEnvelopeFixture(t *testing.T, builderIndex uint64) (*clparams.Be
 
 	cfg := clparams.MainnetBeaconConfig
 	clparams.ApplyMinimalPreset(&cfg)
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
 	cfg.GloasForkEpoch = 0
 	cfg.GloasForkVersion = 0x80000038
 	cfg.InitializeForkSchedule()
@@ -2291,3 +2301,29 @@ func (t *testExecutionEngine) GetClientVersionV1(context.Context, *engine_types.
 }
 
 var _ execution_client.ExecutionEngine = (*testExecutionEngine)(nil)
+
+func TestValidateGloasEnvelopeAgainstBidRequiresRequestsVersionOfBidFork(t *testing.T) {
+	t.Run("heze slot with gloas requests", func(t *testing.T) {
+		cfg, _, bid, env, anchorRoot := validAnchorEnvelopeFixture(t, 1)
+		hezeCfg := *cfg
+		hezeCfg.HezeForkEpoch = 0
+		hezeCfg.HezeForkVersion = 0x90000038
+		hezeCfg.InitializeForkSchedule()
+
+		err := cltypes.ValidateGloasEnvelopeAgainstBid(&hezeCfg, anchorRoot, bid, env)
+		require.ErrorContains(t, err, "execution requests version")
+	})
+
+	t.Run("gloas slot with heze requests", func(t *testing.T) {
+		cfg, _, bid, env, anchorRoot := validAnchorEnvelopeFixture(t, 1)
+		require.NoError(t, cltypes.ValidateGloasEnvelopeAgainstBid(cfg, anchorRoot, bid, env))
+
+		env.Message.ExecutionRequests = env.Message.ExecutionRequests.ToHeze()
+		root, err := env.Message.ExecutionRequests.HashSSZ()
+		require.NoError(t, err)
+		bid.ExecutionRequestsRoot = root
+
+		err = cltypes.ValidateGloasEnvelopeAgainstBid(cfg, anchorRoot, bid, env)
+		require.ErrorContains(t, err, "execution requests version")
+	})
+}

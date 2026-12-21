@@ -399,11 +399,12 @@ end Lifecycle
 
   The law is stated over `existsRead` — the read the Go code actually performs — so it is
   falsifiable: the fixed `revert` satisfies it, the regressed `revertBuggy` does NOT
-  (`revertBuggy_breaks_law`). It is deliberately scoped to this case. The create path reverts
-  by `deleteAddr` (journal.go kindCreateObject) and a repeat destruct by `updateSelfDestruct
-  (prev)` (kindSelfdestruct, committed=false) — different journal entries that never leave this
-  leftover — so no single "clear-and-drop" models them; `TestZZReview4_RevertOfRepeatDestructKeepsFirst`
-  pins the repeat case the drop would wrongly erase.
+  (`revertBuggy_breaks_law`). The Go `kindSelfdestruct` revert is a single clear-and-drop,
+  `restoreSelfDestruct(prev)`: it sets the marker to `prev` and drops the cell iff contentless. The
+  allocating destruct (`prev=false`) drops; a repeat destruct (`prev=true`) restores a non-contentless
+  marker, so the gate keeps it — `TestNoMaterialize_RevertedRepeatDestructAfterBurnKeepsBalanceDeleted`
+  pins that the drop does not erase the repeat case. The create path reverts separately by `deleteAddr`
+  (journal.go kindCreateObject).
 -/
 namespace Revert
 
@@ -528,62 +529,114 @@ theorem delete_required_iff_read_is_blind :
   ⟨fun _ _ => rfl, fun _ _ h => h⟩
 
 /-
-  **The floor-read invariant: a floor read binds only to the writing tx's LATEST incarnation.**
+  **The floor-read frontier (R12), modelling the Go `hiddenFromFloor` + descending floor scan.**
 
-  This one rule generates the whole retraction model. The frontier `live : tx → incarnation` is the
-  per-tx latest incarnation (monotone, bumped on re-run, appended never mutated — it touches no
-  published cell). A cell written by tx `t` at incarnation `i` is CURRENT iff `i = live t`, and
-  SUPERSEDED (retracted, invisible) iff `i < live t`. The floor read consults the frontier, not a
-  tombstone — so retraction is a read, never a reader-side mutation.
+  The frontier `hw : tx → Incar` is the per-tx HIGH-WATER RUN-COUNT: the highest incarnation a run of
+  the tx has flushed (monotone, bumped on re-run, appended never mutated — it touches no published
+  cell). It is a RUN-COUNT, and is DISTINCT from a cell's VERSION incarnation (`inc`, a value-equality
+  class the validator compares, never the frontier). The two coincide for an ordinary cell and diverge
+  only for a keep-version flush: an equal-value re-run keeps its predecessor's `inc` for validation but
+  records the current run as the cell's `flushInc` (Go `WriteCell.flushInc`), so the frontier it raised
+  does not hide the cell — the latest run did write this value.
 
-  Three consequences, each a theorem below:
-    • retraction — `superseded_invisible`: a cell below its tx's live incarnation never shows its
-      value; the read falls through to the seed, exactly as if the write were dropped, with nothing
-      removed.
-    • only-estimates-droppable — `done_never_hidden`: a committed (Done) cell is at its tx's live
-      incarnation by definition, so the frontier can never hide it. Only not-at-live cells — in-flight
-      estimates — are ever retracted. "Only estimates can be dropped" is structural, not a rule to
-      remember.
-    • validation clash — `revalidate_clash_on_move`: once the writer's incarnation moves, re-reading
-      the floor returns something other than the originally-seen value, so the recorded read is
-      invalidated. Same floor==latest test, re-run at validation time.
+  `hidden` models `hiddenFromFloor`: a Done cell is NEVER hidden, at any incarnation (the Go checks
+  the flag before the frontier); an estimate cell is hidden iff the run that flushed it is below the
+  frontier. There is no delete flag — a superseded write is read past, never removed. `readFloor`
+  models the floor scan: it descends the cells
+  (highest tx first), SKIPPING hidden ones — a hidden cell does not fall straight to the seed, the scan
+  continues to the next lower cell — and reaches the seed only when every cell is hidden.
+
+  Consequences, each a theorem below:
+    • retraction — `superseded_invisible` + `scan_continues_below_hidden`: a below-frontier estimate is
+      hidden and the scan continues past it, exactly as the Go descends to the next lower cell.
+    • only-estimates-droppable — `done_never_hidden`: a Done cell is visible regardless of incarnation,
+      so retraction only ever touches estimates. Structural, not a remembered rule.
+    • keep-version visibility (R12 refinement) — `equal_value_rerun_visible`: a cell kept at an earlier
+      `inc` but flushed by the current run (`flushInc = hw`) is visible; the frontier sees the flushing
+      run, not the kept version. `keep_version_visible_and_valid` shows the two incarnations serve the
+      two roles — frontier visibility and version validation — without conflict.
+    • validation clash — `revalidate_clash_on_move`: validation compares the VERSION incarnation, so a
+      recorded read is invalid once the live cell's version moves past it (independent of the frontier).
 -/
 abbrev Incar := Nat
 abbrev Frontier := Nat → Incar
 
+inductive Flag where
+  | estimate   -- not committed (an estimate or a validated-but-unsealed write): subject to the frontier
+  | done
+  deriving DecidableEq
+
 structure Cell where
-  tx  : Nat
-  inc : Incar
-  val : Val
+  tx       : Nat
+  inc      : Incar   -- version incarnation (value class) — the validation identity
+  flushInc : Incar   -- the run that flushed the cell — the frontier's run-count; = inc but on a keep-version flush
+  flag     : Flag
+  val      : Val
 
-/-- The floor read, gated by the frontier: a cell shows its value only at its tx's live incarnation;
-    a superseded cell is invisible and the read falls through to the seed. No cell is touched. -/
-def readFloorGated (f : Frontier) (c : Option Cell) (seed : Val) : Val :=
-  match c with
-  | some cell => if cell.inc = f cell.tx then cell.val else seed
-  | none      => seed
+/-- `hiddenFromFloor`: Done ⇒ never hidden (any incarnation); otherwise hidden iff the flushing run is
+    below the frontier. (There is no delete flag — a superseded write is read past, never removed.) -/
+def hidden (hw : Frontier) (cell : Cell) : Bool :=
+  match cell.flag with
+  | .done     => false
+  | .estimate => decide (cell.flushInc < hw cell.tx)
 
-/-- **Retraction without removal.** A cell below its writer's live incarnation never shows its value. -/
-theorem superseded_invisible (f : Frontier) (cell : Cell) (seed : Val)
-    (hsup : cell.inc ≠ f cell.tx) :
-    readFloorGated f (some cell) seed = seed := by
-  simp only [readFloorGated]; exact if_neg hsup
+/-- The floor scan descends the cells, skipping hidden ones; a hidden cell does NOT fall to the seed —
+    the scan continues below. The seed is reached only when every cell is hidden. -/
+def readFloor (hw : Frontier) : List Cell → Val → Val
+  | [],           seed => seed
+  | cell :: rest, seed => if hidden hw cell then readFloor hw rest seed else cell.val
 
-/-- **Only estimates can be dropped (structural).** A Done cell — at its tx's live incarnation — is
-    never hidden by the frontier, so retraction only ever touches not-at-live (in-flight) cells. -/
-theorem done_never_hidden (f : Frontier) (cell : Cell) (seed : Val)
-    (hdone : cell.inc = f cell.tx) :
-    readFloorGated f (some cell) seed = cell.val := by
-  simp only [readFloorGated]; exact if_pos hdone
+/-- Validation of a recorded read compares the recorded VERSION incarnation to the live cell's, never
+    the value and never the frontier's `flushInc`. -/
+def validVersion (cell : Cell) (recordedInc : Incar) : Bool := decide (cell.inc = recordedInc)
 
-/-- **Validation clash on an incarnation move.** Once the writer's incarnation moves past the one a
-    read recorded, re-reading the floor no longer returns the seen value — the read is invalidated. -/
-theorem revalidate_clash_on_move (f : Frontier) (cell : Cell) (seed : Val)
-    (hmoved : cell.inc ≠ f cell.tx) (hval : cell.val ≠ seed) :
-    readFloorGated f (some cell) seed ≠ cell.val := by
-  have hs : readFloorGated f (some cell) seed = seed := by
-    simp only [readFloorGated]; exact if_neg hmoved
-  rw [hs]; exact fun h => hval h.symm
+/-- **A Done cell is never hidden — at any incarnation.** The Go checks the flag before the frontier,
+    so a committed cell below the high-water run-count is still visible. -/
+theorem done_never_hidden (hw : Frontier) (cell : Cell) (hd : cell.flag = Flag.done) :
+    hidden hw cell = false := by simp [hidden, hd]
+
+/-- **Retraction without removal.** A below-frontier estimate is hidden. -/
+theorem superseded_invisible (hw : Frontier) (cell : Cell)
+    (he : cell.flag = Flag.estimate) (hs : cell.flushInc < hw cell.tx) :
+    hidden hw cell = true := by simp [hidden, he, hs]
+
+/-- **The scan continues below a hidden cell** — it does not fall straight to the seed. -/
+theorem scan_continues_below_hidden (hw : Frontier) (cell : Cell) (rest : List Cell) (seed : Val)
+    (hh : hidden hw cell = true) :
+    readFloor hw (cell :: rest) seed = readFloor hw rest seed := by simp [readFloor, hh]
+
+/-- **Keep-version visibility (R12 refinement).** A cell kept at an earlier version incarnation but
+    flushed by the current run is visible: the frontier compares the flushing run, not the kept
+    version. This is the equal-value re-run fix (#1). -/
+theorem equal_value_rerun_visible (hw : Frontier) (cell : Cell)
+    (he : cell.flag = Flag.estimate) (hflush : cell.flushInc = hw cell.tx) :
+    hidden hw cell = false := by simp [hidden, he, hflush]
+
+/-- **Keep-version soundness.** The two incarnations serve the two roles without conflict: a
+    keep-version cell is visible (the frontier sees the flushing run) AND validates for a reader bound
+    to its kept version (validation compares `inc`). -/
+theorem keep_version_visible_and_valid (hw : Frontier) (cell : Cell)
+    (he : cell.flag = Flag.estimate) (hflush : cell.flushInc = hw cell.tx) :
+    hidden hw cell = false ∧ validVersion cell cell.inc = true := by
+  exact ⟨by simp [hidden, he, hflush], by simp [validVersion]⟩
+
+/-- **The flusher discriminates, not the version.** Two cells whose version sits below the frontier
+    are told apart by which run flushed them, not by the version (equal in both): a cell the latest
+    run flushed (`flushInc = hw` — a re-run that wrote the same value again) is visible; a cell an
+    earlier run flushed and the latest run did not (`flushInc < hw` — a slot written at an earlier run
+    but not re-written) is hidden. The re-run's omission is the retraction; nothing is removed. -/
+theorem flusher_not_version_discriminates (hw : Frontier) (rewrote abandoned : Cell)
+    (hr : rewrote.flag = Flag.estimate) (ha : abandoned.flag = Flag.estimate)
+    (hrf : rewrote.flushInc = hw rewrote.tx) (haf : abandoned.flushInc < hw abandoned.tx) :
+    hidden hw rewrote = false ∧ hidden hw abandoned = true :=
+  ⟨by simp [hidden, hr, hrf], by simp [hidden, ha, haf]⟩
+
+/-- **Validation clash on an incarnation move.** Validation compares the VERSION incarnation, not the
+    frontier: once the live cell's version moves past the one a read recorded, the recorded version no
+    longer matches, so the read is invalid. A re-run that wrote a NEW value moves the version and so
+    invalidates a reader of the old value; a keep-version re-run does not (`keep_version_visible_and_valid`). -/
+theorem revalidate_clash_on_move (cell : Cell) (recordedInc : Incar) (hmoved : cell.inc ≠ recordedInc) :
+    validVersion cell recordedInc = false := by simp [validVersion, hmoved]
 
 end AppendOnly
 
@@ -1114,76 +1167,8 @@ compares it is the SAME reader-catches-writer relation done redundantly after th
 the authority, and the scaffolding it needs (seeding a resumed block from block-start history) is
 not a correctness requirement of this model.
 
-A code write has two mutually-exclusive operating modes, like a balance cell's absolute/relative
-`Kind`: the mode selects what the single local write records, and therefore what its BAL entry is.
 -/
 namespace BAL
-
-/-- The two operating modes of a code write. `normal` records the bytecode; `adoption`
-    (EIP-8298 SETCODEFROM) records only the HASH — the bytes are not reprovided, the account
-    adopts existing code by reference. A distinct mode, not a special case. -/
-inductive CodeMode where | normal | adoption
-deriving DecidableEq, Repr
-
-/-- One local code write at a version: the mode plus the code identity. Exactly one such write
-    exists per (account, version) — the single authority the BAL is built from and the version map
-    compares and fails. `bytes` is the bytecode (meaningful in `normal`); `hash` is its code hash
-    (always known — the identity `adoption` records). -/
-structure CodeWrite where
-  mode  : CodeMode
-  bytes : Val
-  hash  : Val
-deriving Repr
-
-/-- A BAL code entry: the bytecode OR the hash, never both — the mode selects which. -/
-structure CodeChange where
-  bytecode : Option Val
-  codeHash : Option Val
-deriving Repr, DecidableEq
-
-/-- **The representation rule.** `normal` ⇒ record the bytecode; `adoption` ⇒ record the hash and
-    NOT the bytecode. This is exactly the Go `applyToCode` adoption branch
-    (`w.CodeReason == CodeChangeAdoption ⇒ Bytecode, CodeHash = nil, w.Val.Hash`). -/
-def codeChangeOf (w : CodeWrite) : CodeChange :=
-  match w.mode with
-  | .normal   => { bytecode := some w.bytes, codeHash := none }
-  | .adoption => { bytecode := none, codeHash := some w.hash }
-
-/-- An adoption records the hash, never the bytecode. -/
-theorem adoption_records_hash_only (w : CodeWrite) (h : w.mode = .adoption) :
-    (codeChangeOf w).bytecode = none ∧ (codeChangeOf w).codeHash = some w.hash := by
-  simp [codeChangeOf, h]
-
-/-- A normal write records the bytecode, never a hash. -/
-theorem normal_records_bytecode_only (w : CodeWrite) (h : w.mode = .normal) :
-    (codeChangeOf w).bytecode = some w.bytes ∧ (codeChangeOf w).codeHash = none := by
-  simp [codeChangeOf, h]
-
-/-- The representation is exclusive: an entry never carries both a bytecode and a hash. -/
-theorem representation_is_exclusive (w : CodeWrite) :
-    (codeChangeOf w).bytecode = none ∨ (codeChangeOf w).codeHash = none := by
-  cases h : w.mode <;> simp [codeChangeOf, h]
-
-/-- The net-zero filter: the FIRST code change back to empty, when the pre-block code was already
-    empty, is a net-zero diff and omitted. An ADOPTION is never net-zero — it changes the code
-    identity (by hash) though it carries no bytes — so the filter must NOT drop it. This is the Go
-    filter's `!value.IsAdoption()` guard; without it an adoption into a fresh account vanishes. -/
-def isDropped (initialCodeEmpty : Bool) (w : CodeWrite) : Bool :=
-  match w.mode with
-  | .adoption => false
-  | .normal   => initialCodeEmpty && decide (w.bytes = 0)
-
-/-- **Adoption is never dropped by the net-zero filter.** -/
-theorem adoption_never_dropped (initialCodeEmpty : Bool) (w : CodeWrite)
-    (h : w.mode = .adoption) : isDropped initialCodeEmpty w = false := by
-  simp [isDropped, h]
-
-/-- Coverage: the mode partition is exhaustive — every code write is `normal` or `adoption`, so
-    `codeChangeOf` is total over it (mirrors the `Coverage` namespace's totality discipline). -/
-def allCodeModes : List CodeMode := [.normal, .adoption]
-
-theorem codeMode_exhaustive (m : CodeMode) : m ∈ allCodeModes := by
-  cases m <;> simp [allCodeModes]
 
 /-
   **R8 payload = (value, status); R16 a listed BAL value is immutable.**

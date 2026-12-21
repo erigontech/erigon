@@ -119,7 +119,7 @@ func (tt *TransactionTest) Run(chainID *uint256.Int) error {
 		}
 
 		// EIP-2681: Limit account nonce to 2^64-1
-		if msg.Nonce()+1 < msg.Nonce() && tx.Type() != types.FrameTxType {
+		if msg.Nonce()+1 < msg.Nonce() {
 			return nil, nil, requiredGas, fmt.Errorf("%w: nonce: %d", protocol.ErrNonceMax, msg.Nonce())
 		}
 		h := tx.Hash()

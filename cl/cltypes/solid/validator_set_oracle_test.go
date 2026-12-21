@@ -31,12 +31,16 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 )
 
-// validatorModel is a cache-free reference registry: flat validators plus
-// per-validator leaf roots, hashed with the stock helpers.
+// validatorModel is a reference registry: flat validators plus per-validator leaf roots, hashed with the stock
+// helpers. It memoizes its encoding and roots until the next write, because the oracle checks every set after
+// each step and most sets do not change.
 type validatorModel struct {
 	vals  []Validator
 	roots [][32]byte
 	limit int
+
+	encoded   []byte
+	rootsMemo map[bool][32]byte
 }
 
 func newValidatorModel(limit int) *validatorModel {
@@ -52,11 +56,13 @@ func validatorLeafRoot(v Validator) [32]byte {
 }
 
 func (m *validatorModel) append(v Validator) {
+	m.encoded, m.rootsMemo = nil, nil
 	m.vals = append(m.vals, bytes.Clone(v))
 	m.roots = append(m.roots, validatorLeafRoot(v))
 }
 
 func (m *validatorModel) set(i int, v Validator) {
+	m.encoded, m.rootsMemo = nil, nil
 	m.vals[i] = bytes.Clone(v)
 	m.roots[i] = validatorLeafRoot(v)
 }
@@ -76,14 +82,29 @@ func (m *validatorModel) clone() *validatorModel {
 }
 
 func (m *validatorModel) encode() []byte {
-	out := make([]byte, 0, len(m.vals)*ValidatorSize)
-	for _, v := range m.vals {
-		out = append(out, v...)
+	if m.encoded == nil {
+		m.encoded = make([]byte, 0, len(m.vals)*ValidatorSize)
+		for _, v := range m.vals {
+			m.encoded = append(m.encoded, v...)
+		}
 	}
-	return out
+	return m.encoded
 }
 
 func (m *validatorModel) root(t testing.TB, progressive bool) [32]byte {
+	t.Helper()
+	if root, ok := m.rootsMemo[progressive]; ok {
+		return root
+	}
+	root := m.computeRoot(t, progressive)
+	if m.rootsMemo == nil {
+		m.rootsMemo = map[bool][32]byte{}
+	}
+	m.rootsMemo[progressive] = root
+	return root
+}
+
+func (m *validatorModel) computeRoot(t testing.TB, progressive bool) [32]byte {
 	t.Helper()
 	lengthRoot := merkle_tree.Uint64Root(uint64(len(m.vals)))
 	roots := slices.Clone(m.roots) // the merkleization helpers hash in place

@@ -58,10 +58,11 @@ type pendingBlock struct {
 	rootMismatch bool
 }
 
-// computedAheadCount counts BAL compute-ahead computations across all calculators;
-// only tests read it (to assert compute-ahead actually engaged rather than
-// silently degrading to incremental).
-var computedAheadCount atomic.Int64
+// Tests use these counters to check which commitment path actually ran.
+var (
+	computedAheadCount atomic.Int64
+	batchedBlockCount  atomic.Int64
+)
 
 // computeAheadAttempts counts entries to computeBlockFromBAL — a compute-ahead that
 // ran, whether it matched the header, deferred to incremental, or failed. Only tests
@@ -82,6 +83,10 @@ var commitmentIntraBlockTxs = dbg.EnvInt("COMMITMENT_INTRABLOCK_TXS", 0)
 // performed so far; ResetComputedAheadForTest zeroes it. Test-only observability.
 func ComputedAheadCountForTest() int64 { return computedAheadCount.Load() }
 func ResetComputedAheadForTest()       { computedAheadCount.Store(0) }
+
+// BatchedBlockCountForTest counts blocks whose commitment was still pending
+// when the calculator reached the end of the next block.
+func BatchedBlockCountForTest() int64 { return batchedBlockCount.Load() }
 
 // commitmentCalculator receives the same txResult/blockResult stream as the
 // apply loop (via a fan-out channel), accumulates key touches, and decides when
@@ -501,6 +506,10 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 		// apply loop's Err return and mask the original validation diagnostic.
 		if r.Err != nil {
 			return
+		}
+
+		if cc.shouldComputeOnRequest() {
+			batchedBlockCount.Add(1)
 		}
 
 		// lastBlockResultSeen opens the compute-ahead gate for the next block

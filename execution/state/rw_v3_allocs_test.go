@@ -643,3 +643,30 @@ func TestApplyWritesSkipsCategoriesTheTxDidNotWrite(t *testing.T) {
 	})
 	require.Less(t, allocs, 30.0, "a balance and nonce write costs %v allocations", allocs)
 }
+
+func TestApplyGroupReset(t *testing.T) {
+	group := applyGroups.Get().(*applyGroup)
+	for _, n := range []int{2, 2 * vwMaxCells, 1} {
+		for i := range n {
+			addr := toAddr([]byte{byte(i >> 8), byte(i)})
+			entry := group.ensure(addr)
+			require.Equal(t, addrState{addr: addr}, *entry)
+			entry.code = []byte{1}
+			entry.storage = []foldedSlot{{prev: []byte{2}}}
+			entry.selfDestruct = true
+		}
+		require.Len(t, group.byAddr, n)
+		for _, entry := range group.entries[:n] {
+			require.Same(t, entry, group.ensure(entry.addr))
+		}
+		group.reset()
+		if n > vwMaxCells {
+			require.Less(t, cap(group.entries), n)
+		}
+		require.Empty(t, group.byAddr)
+		require.LessOrEqual(t, len(group.entries), vwMaxCells)
+		for _, entry := range group.entries {
+			require.Zero(t, *entry)
+		}
+	}
+}

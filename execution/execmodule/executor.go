@@ -277,11 +277,18 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		return nil
 	}
 
+	// The module's cache is bound only after startup (see processFrozenBlocks), so the batches get their own. The
+	// module already guards the aggregator of this db for a fill-enabled cache.
+	stateCache := newDomainStateCache(0)
+	if stateCache != nil {
+		defer stateCache.Close()
+	}
 	doms, err := execctx.NewSharedDomains(ctx, tx, pe.logger)
 	if err != nil {
 		return err
 	}
 	defer func() { doms.Close() }() // RunLoop rotates doms; close whichever is current at exit
+	doms.SetStateCache(stateCache)
 
 	var finishStageBeforeSync uint64
 	if hook != nil {
@@ -307,7 +314,10 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 				return err
 			}
 			// The spent SD is closed by RunLoop; a fresh one opens for the next cycle.
-			if err := sd.Commit(ctx, tx, resolve); err != nil {
+			if err := sd.Commit(ctx, tx, resolve, func(kv.RwTx) error {
+				pe.observeStateTransition(ctx, StateTransitionStartupCommitReady)
+				return nil
+			}); err != nil {
 				return nil, nil, fmt.Errorf("ProcessFrozenBlocks: flush+commit: %w", err)
 			}
 			restoreNotifications = nil
@@ -329,6 +339,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			if err != nil {
 				return nil, nil, err
 			}
+			newSD.SetStateCache(stateCache)
 			hook.NotifySyncState(newTx)
 			return newTx, newSD, nil
 		},

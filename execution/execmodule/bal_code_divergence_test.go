@@ -31,7 +31,6 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 // TestValidateChainReportsBALCodeDivergence pins the precedence spec (P2b over P3,
@@ -75,9 +74,7 @@ func TestValidateChainReportsBALCodeDivergence(t *testing.T) {
 	require.NotEqual(t, -1, idx, "the created contract must have a BAL entry")
 	require.NotEmpty(t, bal[idx].CodeChanges, "the created contract must have a BAL code change")
 	wrong := []byte{0x60, 0x99}
-	// A creation deploy is a non-adoption code change: Bytecode set, CodeHash nil.
 	bal[idx].CodeChanges[0].Bytecode = wrong
-	bal[idx].CodeChanges[0].CodeHash = accounts.CodeHash{}
 	require.NoError(t, bal.Validate())
 	require.NoError(t, bal.ValidateMaxItems(block.GasLimit()))
 	header := block.Header()

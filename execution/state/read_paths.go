@@ -978,9 +978,9 @@ func rmNonce(r *readPathResult) uint64   { return r.mapNonceVal }
 func acNonce(a *accounts.Account) uint64 { return a.Nonce }
 
 // readNonce returns the nonce using the version-aware read pipeline.
-func readNonce(s *TransactionState, addr accounts.Address, committed bool) (uint64, ReadSource, Version, error) {
+func readNonce(s *TransactionState, addr accounts.Address) (uint64, ReadSource, Version, error) {
 	_, ownNonce := s.writes.GetNonce(addr)
-	return readFieldCore(s, addr, NoncePath, &s.reads.nonce, committed, false, committed || !ownNonce,
+	return readFieldCore(s, addr, NoncePath, &s.reads.nonce, false, false, !ownNonce,
 		wsNonce, rmNonce, acNonce, 0, 0)
 }
 
@@ -1167,6 +1167,15 @@ func (ts *TransactionState) recordedCode(addr accounts.Address, tr VersionedRead
 	code, err := ts.originCodeDirect(addr)
 	if err != nil {
 		return accounts.Code{}, err
+	}
+	// The code is gone since the read: keep the record without bytes, so validation checks whether a lower tx removed it.
+	if code.IsEmpty() {
+		return code, nil
+	}
+	// A write since the segment read can pair new bytes with the old hash.
+	// Rehash for jump bitmap reuse but keep the original version for validation.
+	if _, _, priorWrite := ts.blockState.ReadCode(addr, ts.txIndex); priorWrite {
+		code = accounts.NewCode(code.Bytes)
 	}
 	tr.Val = code
 	ts.reads.SetCode(addr, tr)

@@ -175,6 +175,7 @@ func (e *EngineServer) Start(
 	eth rpchelper.ApiBackend,
 	mining txpoolproto.MiningClient,
 	events *shards.Events,
+	listening chan<- struct{},
 ) error {
 	e.filters = filters
 	e.events = events
@@ -204,7 +205,7 @@ func (e *EngineServer) Start(
 
 	eg.Go(func() error {
 		defer e.logger.Debug("[EngineServer] engine rpc server goroutine terminated")
-		err := cli.StartRpcServerWithJwtAuthentication(ctx, httpConfig, apiList, e.logger)
+		err := cli.StartRpcServerWithJwtAuthentication(ctx, httpConfig, apiList, listening, e.logger)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			e.logger.Error("[EngineServer] rpc server background goroutine failed", "err", err)
 		}
@@ -538,7 +539,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 
 	var sendersRecovery *exec.SendersRecovery
 	if headerErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 {
-		sendersRecovery = exec.StartSendersRecovery(ctx, types.MakeSigner(e.config, req.BlockNumber.Uint64(), uint64(req.Timestamp)), transactions)
+		sendersRecovery = exec.StartSendersRecovery(ctx, e.executionService.SenderCache(), types.MakeSigner(e.config, req.BlockNumber.Uint64(), uint64(req.Timestamp)), transactions)
 	}
 	header.TxHash = types.DeriveSha(types.BinaryTransactions(txs))
 

@@ -2126,6 +2126,59 @@ func TestStartBlockSeedsAgainstUncommittedPrevBlock(t *testing.T) {
 	require.Equal(t, state.LifecycleLive, lc)
 }
 
+func TestStartBlockSeedsRemovalsAgainstBlockStart(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xd7a5"))
+	av := addr.Value()
+	atBlock := accounts.NewAccount()
+	atBlock.Balance = *uint256.NewInt(5)
+	revived := accounts.NewAccount()
+	revived.Nonce = 1
+	db := newResumeTestDB(t)
+	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+		if err := putter.DomainPut(kv.AccountsDomain, av[:], accounts.SerialiseV3(&atBlock), 0, nil); err != nil {
+			return err
+		}
+		if err := putter.DomainDel(kv.AccountsDomain, av[:], 101, nil); err != nil {
+			return err
+		}
+		return putter.DomainPut(kv.AccountsDomain, av[:], accounts.SerialiseV3(&revived), 102, nil)
+	})
+	config := chain.AllProtocolChanges
+	pe, roTx := newResumeTestExec(t, db, config)
+	pe.applyTx = roTx
+	pe.blockExecMetrics = newBlockExecMetrics()
+	pe.workersCtx = t.Context()
+	bal := types.BlockAccessList{{
+		Address:        av,
+		BalanceChanges: []*types.BalanceChange{{Index: 1, Value: uint256.Int{}}},
+		NonceChanges:   []*types.NonceChange{{Index: 2, Value: 1}},
+	}}
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	for name, task := range map[string]*exec.TxTask{
+		"historical block": {BlockContext: &exec.BlockContext{Header: header, Config: config, HistoryExecution: true}, TxNum: 100, TxIndex: -1},
+		"after revival":    {BlockContext: &exec.BlockContext{Header: header, Config: config}, TxNum: 103, TxIndex: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			block := newBlockExec(1, common.Hash{}, nil, bal, nil, false, nil)
+			block.tasks = []*exec.TxTask{task}
+			require.NoError(t, pe.startBlock(block))
+			lc, _, _, _ := block.blockState.AccountLifecycleAt(addr, 1)
+			require.NotEqual(t, state.LifecycleLive, lc, "the account was empty before its nonce increased")
+		})
+	}
+}
+
+func TestStartBlockRequiresHistoryBeforeSeedingRemovals(t *testing.T) {
+	config := chain.AllProtocolChanges
+	pe, roTx := newResumeTestExec(t, newResumeTestDB(t), config)
+	pe.applyTx = roTx
+	bal := types.BlockAccessList{{Address: common.Address{1}, BalanceChanges: []*types.BalanceChange{{Index: 1}}}}
+	block := newBlockExec(1, common.Hash{}, nil, bal, nil, false, nil)
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	block.tasks = []*exec.TxTask{{BlockContext: &exec.BlockContext{Header: header, Config: config}, TxNum: 103, TxIndex: 2}}
+	require.ErrorIs(t, pe.startBlock(block), state.ErrPruned)
+}
+
 // processRequest must map a mid-block step edge to the right TxIndex: a view at the edge excludes the later write.
 func TestProcessRequestSetsVersionMapBase(t *testing.T) {
 	config := chain.AllProtocolChanges

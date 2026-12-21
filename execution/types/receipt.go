@@ -141,7 +141,7 @@ func (r *Receipt) SetLogs(logs Logs) {
 // EncodeRLP implements rlp.Encoder, and flattens the consensus fields of a receipt
 // into an RLP stream. If no post state is present, byzantium fork is assumed.
 func (r *Receipt) EncodeRLP(w io.Writer) error {
-	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
+	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
 	if r.Type == LegacyTxType {
 		return rlp.Encode(w, data)
 	}
@@ -187,7 +187,7 @@ func (r *Receipt) MarshalBinary() ([]byte, error) {
 	if r.Type != FrameTxType && !hasStandardReceiptPayload(r.Type) {
 		return nil, ErrTxTypeNotSupported
 	}
-	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
+	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
 	var buf bytes.Buffer
 	err := r.encodeTyped(data, &buf)
 	return buf.Bytes(), err
@@ -455,8 +455,9 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	if !storableReceiptType(r.Type) {
 		return fmt.Errorf("invalid receipt type %d", r.Type)
 	}
-	if r.FirstLogIndexWithinBlock == 0 && len(r.Logs) > 0 {
-		r.FirstLogIndexWithinBlock = uint32(r.Logs[0].Index)
+	firstLogIndex := r.FirstLogIndexWithinBlock
+	if firstLogIndex == 0 && len(r.Logs) > 0 {
+		firstLogIndex = uint32(r.Logs[0].Index)
 	}
 
 	b := rlp.NewEncodingBuf()
@@ -464,7 +465,7 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	status := (*Receipt)(r).statusEncoding()
 	logsLen := r.Logs.payloadSize()
 	payloadLen := rlp.U64Len(uint64(r.Type)) + rlp.StringLen(status) + rlp.U64Len(r.CumulativeGasUsed) +
-		rlp.U64Len(uint64(r.FirstLogIndexWithinBlock)) + rlp.ListLen(logsLen) + rlp.U64Len(uint64(r.TransactionIndex)) +
+		rlp.U64Len(uint64(firstLogIndex)) + rlp.ListLen(logsLen) + rlp.U64Len(uint64(r.TransactionIndex)) +
 		rlp.StringLen(r.ContractAddress[:]) + rlp.U64Len(r.GasUsed)
 	if err := rlp.EncodeListPrefix(payloadLen, w, b[:]); err != nil {
 		return err
@@ -478,7 +479,7 @@ func (r *ReceiptForStorage) EncodeRLP(w io.Writer) error {
 	if err := rlp.EncodeU64(r.CumulativeGasUsed, w, b[:]); err != nil {
 		return err
 	}
-	if err := rlp.EncodeU64(uint64(r.FirstLogIndexWithinBlock), w, b[:]); err != nil {
+	if err := rlp.EncodeU64(uint64(firstLogIndex), w, b[:]); err != nil {
 		return err
 	}
 	if err := r.Logs.encodeRLP(logsLen, w, b[:]); err != nil {
@@ -678,7 +679,7 @@ func (rs Receipts) Copy() Receipts {
 // EncodeIndex encodes the i'th receipt to w.
 func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
 	r := rs[i]
-	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
+	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
 	if r.Type == LegacyTxType {
 		if err := rlp.Encode(w, data); err != nil {
 			panic(err)

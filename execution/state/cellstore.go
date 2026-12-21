@@ -17,6 +17,8 @@
 package state
 
 import (
+	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/erigontech/erigon/common/dbg"
@@ -26,10 +28,10 @@ import (
 // cellLinearMax is the per-path version count up to which a cellStore keeps its cells in a flat
 // sorted slice. A flat slice is the fastest representation for the floor-read hot path at every
 // realistic size (contiguous binary search beats btree pointer-chasing, and a plain atomic load
-// beats an RWMutex RLock whose atomic-RMW serialises concurrent readers), so production — where a
-// per-block path holds only a handful of versions — stays on it, lock-free. The threshold only
-// keeps a pathologically long path O(log n) by promoting it to a btree; that never fires in
-// production. Tunable (CELL_LINEAR_MAX).
+// beats an RWMutex RLock whose atomic-RMW serialises concurrent readers), so a path with a handful
+// of versions per block stays on it, lock-free. The threshold only keeps a long path, such as a
+// sender with hundreds of txs in one block, O(log n) by promoting it to a btree, which is read
+// under its own lock. Tunable (CELL_LINEAR_MAX).
 var cellLinearMax = dbg.EnvInt("CELL_LINEAR_MAX", 256)
 
 const cellInitCap = 4
@@ -38,26 +40,35 @@ const cellInitCap = 4
 // is the cellStore's only representation — the store is just an atomic pointer to it. idx/cells
 // are a shared backing array sized to capacity; n is the live length, so the live cells are
 // idx[:n]/cells[:n]. Above cellLinearMax a btree replaces the flat slice. Readers load the snap
-// and then its length with no lock.
+// and then its length with no lock; a btree is read under its read lock.
 //
 // The common mutation, appending a higher-txIdx cell, extends the snap in place: it writes the
 // next backing slot and then releases n (n.Store). A reader that has not yet observed the new n
 // cannot read the slot — it is invisible until the length moves — so the append needs no copy and
-// no new snap. Every other mutation (grow past capacity, middle insert, same-txIdx replace,
+// no new snap. Every other flat mutation (grow past capacity, middle insert, same-txIdx replace,
 // delete, promote) publishes a fresh snap, leaving the one older readers hold untouched.
 type cellSnap[T any] struct {
 	idx   []int
 	cells []*WriteCell[T]
 	n     atomic.Int64
-	tree  *btree.Map[int, *WriteCell[T]]
+	tree  *cellTree[T]
+}
+
+// cellTree is a promoted path. It is changed in place under mu: copying the tree on every write
+// costs a hot path, written by most txs of a block, several node copies per write.
+type cellTree[T any] struct {
+	mu sync.RWMutex
+	m  btree.Map[int, *WriteCell[T]]
 }
 
 func (s *cellSnap[T]) length() int {
 	if s == nil {
 		return 0
 	}
-	if s.tree != nil {
-		return s.tree.Len()
+	if t := s.tree; t != nil {
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+		return t.m.Len()
 	}
 	return int(s.n.Load())
 }
@@ -76,40 +87,29 @@ type cellStore[T any] struct {
 func (s *cellStore[T]) newCell() *WriteCell[T] {
 	n := len(s.free)
 	if n == 0 {
-		return &WriteCell[T]{}
+		c := &WriteCell[T]{}
+		c.flushInc.Store(-1)
+		return c
 	}
 	c := s.free[n-1]
 	s.free[n-1] = nil
 	s.free = s.free[:n-1]
+	c.flushInc.Store(-1)
 	return c
 }
 
 // linearFloor returns the position of the highest key <= pivot in a sorted slice, or -1.
 func linearFloor(idx []int, pivot int) int {
-	lo, hi := 0, len(idx)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if idx[mid] <= pivot {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
+	i, found := slices.BinarySearch(idx, pivot)
+	if found {
+		return i
 	}
-	return lo - 1
+	return i - 1
 }
 
 // linearAt returns the insertion position of txIdx and whether it is already present.
 func linearAt(idx []int, txIdx int) (int, bool) {
-	lo, hi := 0, len(idx)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if idx[mid] < txIdx {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return lo, lo < len(idx) && idx[lo] == txIdx
+	return slices.BinarySearch(idx, txIdx)
 }
 
 func (s *cellStore[T]) Len() int { return s.pub.Load().length() }
@@ -119,8 +119,10 @@ func (s *cellStore[T]) Get(txIdx int) (*WriteCell[T], bool) {
 	if snap == nil {
 		return nil, false
 	}
-	if snap.tree != nil {
-		return snap.tree.Get(txIdx)
+	if t := snap.tree; t != nil {
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+		return t.m.Get(txIdx)
 	}
 	n := int(snap.n.Load())
 	if i, ok := linearAt(snap.idx[:n], txIdx); ok {
@@ -136,8 +138,10 @@ func (s *cellStore[T]) Scan(iter func(k int, v *WriteCell[T]) bool) {
 	if snap == nil {
 		return
 	}
-	if snap.tree != nil {
-		snap.tree.Scan(iter)
+	if t := snap.tree; t != nil {
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+		t.m.Scan(iter)
 		return
 	}
 	n := int(snap.n.Load())
@@ -155,8 +159,10 @@ func (s *cellStore[T]) Descend(pivot int, iter func(k int, v *WriteCell[T]) bool
 	if snap == nil {
 		return
 	}
-	if snap.tree != nil {
-		snap.tree.Descend(pivot, iter)
+	if t := snap.tree; t != nil {
+		t.mu.RLock()
+		defer t.mu.RUnlock()
+		t.m.Descend(pivot, iter)
 		return
 	}
 	n := int(snap.n.Load())
@@ -174,12 +180,13 @@ func (s *cellStore[T]) Descend(pivot int, iter func(k int, v *WriteCell[T]) bool
 func (s *cellStore[T]) Set(txIdx int, c *WriteCell[T]) {
 	cur := s.pub.Load()
 	if cur != nil && cur.tree != nil {
-		if old, ok := cur.tree.Get(txIdx); ok && c.loadInc() > old.loadInc() {
+		t := cur.tree
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if old, ok := t.m.Get(txIdx); ok && c.loadInc() > old.loadInc() {
 			old.state.Or(supersededCell)
 		}
-		nt := cur.tree.Copy()
-		nt.Set(txIdx, c)
-		s.pub.Store(&cellSnap[T]{tree: nt})
+		t.m.Set(txIdx, c)
 		return
 	}
 
@@ -203,53 +210,40 @@ func (s *cellStore[T]) Set(txIdx int, c *WriteCell[T]) {
 		return
 	}
 
-	if i == n {
-		if n+1 > cellLinearMax {
-			s.promoteAppend(idx[:n], cells[:n], txIdx, c)
-			return
-		}
-		if cur != nil && n < len(idx) {
-			// Append in place: write the slot, then release n. The new cell is invisible to a
-			// reader until it observes the moved length, and no reader scans a slot past n, so no
-			// copy and no new snap are needed.
-			idx[n] = txIdx
-			cells[n] = c
-			cur.n.Store(int64(n + 1))
-			return
-		}
-		// Grow the backing (or allocate the first one), copying the live prefix.
-		ncap := growCap(len(idx), n+1)
-		nidx := make([]int, ncap)
-		ncells := make([]*WriteCell[T], ncap)
-		copy(nidx, idx[:n])
-		copy(ncells, cells[:n])
-		nidx[n] = txIdx
-		ncells[n] = c
-		s.publish(nidx, ncells, n+1)
+	if i == n && cur != nil && n < len(idx) && n+1 <= cellLinearMax {
+		// Append in place: write the slot, then release n. The new cell is invisible to a reader
+		// until it observes the moved length, and no reader scans a slot past n, so no copy and no
+		// new snap are needed.
+		idx[n] = txIdx
+		cells[n] = c
+		cur.n.Store(int64(n + 1))
 		return
 	}
 
-	// Middle insert: shift the live tail up, into a fresh backing.
+	// Otherwise build a fresh backing with c inserted at i (i == n is an append, so its tail copy is
+	// empty; i < n shifts the live tail up). Promote to a btree past the backstop, else publish flat.
 	if n+1 > cellLinearMax {
 		nidx := make([]int, n+1)
 		ncells := make([]*WriteCell[T], n+1)
-		copy(nidx, idx[:i])
-		copy(ncells, cells[:i])
-		nidx[i], ncells[i] = txIdx, c
-		copy(nidx[i+1:], idx[i:n])
-		copy(ncells[i+1:], cells[i:n])
+		insertCells(nidx, ncells, idx, cells, i, n, txIdx, c)
 		s.promote(nidx, ncells)
 		return
 	}
 	ncap := growCap(len(idx), n+1)
 	nidx := make([]int, ncap)
 	ncells := make([]*WriteCell[T], ncap)
+	insertCells(nidx, ncells, idx, cells, i, n, txIdx, c)
+	s.publish(nidx, ncells, n+1)
+}
+
+// insertCells fills nidx/ncells with idx/cells[:n] and c inserted at position i, keeping ascending
+// order. i == n appends (the tail copy is empty); i < n shifts the live tail up by one.
+func insertCells[T any](nidx []int, ncells []*WriteCell[T], idx []int, cells []*WriteCell[T], i, n, txIdx int, c *WriteCell[T]) {
 	copy(nidx, idx[:i])
 	copy(ncells, cells[:i])
 	nidx[i], ncells[i] = txIdx, c
 	copy(nidx[i+1:], idx[i:n])
 	copy(ncells[i+1:], cells[i:n])
-	s.publish(nidx, ncells, n+1)
 }
 
 // publish stores a fresh linear snap over backing idx/cells with live length n.
@@ -265,49 +259,13 @@ func growCap(old, need int) int {
 }
 
 // promote moves the store from the flat slice to a btree once the path grows past cellLinearMax.
-// Caller holds the write lock. Never fires in production.
+// Caller holds the write lock.
 func (s *cellStore[T]) promote(idx []int, cells []*WriteCell[T]) {
-	tree := &btree.Map[int, *WriteCell[T]]{}
+	tree := &cellTree[T]{}
 	for i := range idx {
-		tree.Set(idx[i], cells[i])
+		tree.m.Set(idx[i], cells[i])
 	}
 	s.pub.Store(&cellSnap[T]{tree: tree})
-}
-
-// promoteAppend promotes with one extra highest cell appended. Never fires in production.
-func (s *cellStore[T]) promoteAppend(idx []int, cells []*WriteCell[T], txIdx int, c *WriteCell[T]) {
-	nidx := make([]int, len(idx)+1)
-	ncells := make([]*WriteCell[T], len(cells)+1)
-	copy(nidx, idx)
-	copy(ncells, cells)
-	nidx[len(idx)], ncells[len(cells)] = txIdx, c
-	s.promote(nidx, ncells)
-}
-
-// Delete removes the cell at txIdx if present. Caller holds the account write lock.
-func (s *cellStore[T]) Delete(txIdx int) {
-	cur := s.pub.Load()
-	if cur == nil {
-		return
-	}
-	if cur.tree != nil {
-		nt := cur.tree.Copy()
-		nt.Delete(txIdx)
-		s.pub.Store(&cellSnap[T]{tree: nt})
-		return
-	}
-	n := int(cur.n.Load())
-	i, found := linearAt(cur.idx[:n], txIdx)
-	if !found {
-		return
-	}
-	nidx := make([]int, n-1)
-	ncells := make([]*WriteCell[T], n-1)
-	copy(nidx, cur.idx[:i])
-	copy(ncells, cur.cells[:i])
-	copy(nidx[i:], cur.idx[i+1:n])
-	copy(ncells[i:], cur.cells[i+1:n])
-	s.publish(nidx, ncells, n-1)
 }
 
 // reset returns the store to empty so its AccountEntry can back a different address next block.

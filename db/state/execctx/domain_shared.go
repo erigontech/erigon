@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -47,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
+	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -1734,6 +1736,12 @@ func (sd *SharedDomains) codeForSegment(tx kv.TemporalTx, view cache.ReadView, a
 	return v, true, nil
 }
 
+// CodeHashForAddr resolves the latest code hash for addr, reading through
+// the shared domains' cache view.
+func (sd *SharedDomains) CodeHashForAddr(tx kv.TemporalTx, addr []byte, txNum uint64) []byte {
+	return sd.codeHashForAddr(tx, sd.cacheReader(), addr, txNum)
+}
+
 // codeHashForAddr returns the Ethereum codeHash for an account, or nil if the
 // account cannot be resolved or has no code. Reads the account through this
 // SD's normal layered lookup chain so the AccountsDomain cache absorbs the
@@ -1747,12 +1755,6 @@ func (sd *SharedDomains) codeForSegment(tx kv.TemporalTx, view cache.ReadView, a
 // committed account frontier that established the absence of code. The value
 // is passed in by the caller rather than read from sd.txNum, which the parallel
 // execution loop advances concurrently.
-// CodeHashForAddr resolves the code hash for addr as of txNum, reading through
-// the shared domains' cache view.
-func (sd *SharedDomains) CodeHashForAddr(tx kv.TemporalTx, addr []byte, txNum uint64) []byte {
-	return sd.codeHashForAddr(tx, sd.cacheReader(), addr, txNum)
-}
-
 func (sd *SharedDomains) codeHashForAddr(tx kv.TemporalTx, view cache.ReadView, addr []byte, txNum uint64) []byte {
 	if len(addr) == 0 {
 		return nil
@@ -2038,6 +2040,9 @@ func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.cacheUnwind.pending {
 		return errors.New("EnableInMemStorageWipes: state has a pending unwind")
 	}
+	if sd.sdCtx.HasPendingUpdate() {
+		return errors.New("EnableInMemStorageWipes: commitment update is pending")
+	}
 	if sd.wipedStorage == nil {
 		sd.wipedStorage = map[string]uint64{}
 	}
@@ -2069,8 +2074,14 @@ func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, p
 		if len(prefix) != length.Addr {
 			return fmt.Errorf("DomainDelPrefix: a storage wipe needs an address, got %d bytes", len(prefix))
 		}
+		if sd.sdCtx.HasPendingUpdate() {
+			return errors.New("DomainDelPrefix: commitment update is pending")
+		}
 		sd.wipedStorage[string(prefix)] = txNum
 		sd.DeleteStorageSubtree(prefix)
+		if err := sd.mem.DomainDel(kv.CommitmentDomain, string(v3.StorageNodeKey(crypto.Keccak256Hash(prefix), nil, nil)), txNum, nil); err != nil {
+			return err
+		}
 	}
 
 	type tuple struct {

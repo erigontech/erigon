@@ -591,16 +591,10 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						pe.txExecutor.lastCommittedBlockNum.Store(lastBlockResult.BlockNum)
 						pe.txExecutor.lastCommittedTxNum.Store(lastBlockResult.lastTxNum)
 					}
-					// Completeness check: every block whose tx-results arrived must also
-					// have produced a blockResult, else the per-block validator never
-					// fired for it and an invalid block could become canonical.
-					// txResultBlocks minus appliedBlocks is that silent-failure set.
-					//
-					// Surface the earliest recorded failure ahead of the missing-blocks
-					// check: a deliberate cancel manufactures a missing-block condition
-					// that would otherwise mask it. A deferred commit wrong-root does its
-					// unwind here (not inline) so a !initialCycle reorg marks the bad
-					// block with the implicated block's OWN hash.
+					// Stopping after a failure can leave later blocks without a final
+					// result. Report the earliest recorded failure before checking for
+					// missing results. For a trie root mismatch, keep the block's hash
+					// so the stage can identify the rejected block if it schedules an unwind.
 					opStop, _ := stopCauseOf(executorContext)
 					if fail.set {
 						// A generic commit wrong-root can be a symptom of a concurrent
@@ -625,19 +619,19 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					if opStop != nil && opStop.kind == stopOperational {
 						return opStop.err
 					}
-					// A plain (non-stopCause) context cancellation — shutdown, or the CL
-					// cancelling the payload — is operational, not a block verdict: return
-					// it raw before the missing-block guard, which a cancel would otherwise
-					// trip into a spurious ErrInvalidBlock reported to the CL as INVALID.
-					// A stopCause cancellation falls through to the switch below, which
-					// maps stopReachedMax/stopMoreWork to their proper results.
+					// External cancellation can interrupt a block, so return its cause
+					// before checking completeness. A normal batch stop still requires
+					// a final result for every block that produced transaction results.
 					if _, isStop := stopCauseOf(executorContext); !isStop && executorContext.Err() != nil {
 						return context.Cause(executorContext)
 					}
 					if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
-						pe.verdict = &blockVerdict{blockNum: lastBlockResult.BlockNum, err: fmt.Errorf("%w: apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
-							rules.ErrInvalidBlock, lastBlockResult.BlockNum, pe.maxBlockNum, len(missing), missing)}
-						return nil
+						// Blocks produced tx-results but the loop exited before their final
+						// result: an incomplete run, not a block verdict. Return it raw
+						// (retryable, no unwind, not ErrInvalidBlock) so forkchoice re-executes;
+						// a genuinely invalid block surfaces its real verdict on the re-run.
+						return fmt.Errorf("apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
+							lastBlockResult.BlockNum, pe.maxBlockNum, len(missing), missing)
 					}
 					// The stop kind rides in the shared context's cause: stopReachedMax
 					// is a clean batch end (nil), stopMoreWork a partial batch to resume
@@ -651,10 +645,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 							return nil
 						}
 					}
-					// Fallback for exit paths that publish no cause (single-block
-					// fork-validation, or shutdown via context.Canceled). A fully-applied
-					// range — or an empty loop that executed nothing because the range was
-					// already applied — is a clean end; otherwise there is more work.
+					// Without a stop cause, the range is complete if the loop applied
+					// the last block or the range was already applied before it started.
 					if applyLoopCloseIsClean(lastBlockResult.BlockNum, pe.maxBlockNum, len(txResultBlocks)) {
 						return nil
 					}
@@ -784,6 +776,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						// after the other per-result work has run alongside it.
 						blockValidatorWaiter = newBlockValidator(pe.cfg.engine, applyResult.BlockGasUsed, applyResult.BlobGasUsed, checkReceipts, checkBloom, applyResult.Receipts,
 							lastHeader, txs, pe.cfg.chainConfig, pe.logger)
+					} else if applyResult.BlockNum > 0 && applyResult.isPartial && len(applyResult.Receipts) > 0 {
+						receipts.DeriveFields(applyResult.Receipts, applyResult.BlockHash)
 					}
 
 					isAmsterdam := pe.cfg.chainConfig.IsAmsterdam(applyResult.BlockTime)
@@ -817,9 +811,10 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						}
 					}
 
-					if applyResult.BlockNum > 0 && applyResult.receiptsComplete && applyResult.Header != nil &&
+					receiptsRetained := applyResult.BlockNum > 0 && applyResult.receiptsComplete && applyResult.Header != nil &&
 						pe.cfg.notifications != nil && pe.cfg.notifications.RecentReceipts != nil &&
-						(!initialCycle || pe.cfg.notifications.Events.HasReceiptOrLogSubscribers()) {
+						(!initialCycle || pe.cfg.notifications.Events.HasReceiptOrLogSubscribers())
+					if receiptsRetained {
 						pe.cfg.notifications.RecentReceipts.Add(applyResult.Receipts, applyResult.Txs, applyResult.Header)
 					}
 
@@ -860,7 +855,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					// read-set components are done and can return to the pool for reuse.
 					// Write-sets + versionMap wait for committed(N) — commitment is a later
 					// consumer.
-					pe.io.applied(applyResult.BlockNum)
+					pe.io.applied(applyResult.BlockNum, !receiptsRetained)
 
 					// A commit wrong-root deferred for this (or an earlier) block: exec
 					// has now applied it cleanly, so the divergence is real. Finalize on
@@ -920,13 +915,9 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		}
 	}
 
-	// Commitment is computed per-block by the calculator. Stage progress
-	// is updated in handleCommitResult when results are consumed.
-
-	// execErr now carries only an operational failure or cancellation — a block
-	// verdict and a resumable boundary ride pe.verdict / pe.exhausted as data. A
-	// concurrent operational failure (incl. a worker drain error joined above)
-	// therefore outranks a recorded verdict at the stage boundary.
+	// Sender recovery can fail before the apply loop receives a block result.
+	// In that case pe.wait() returns an error wrapping rules.ErrInvalidBlock
+	// even when pe.verdict is nil.
 	if execErr != nil {
 		if !errors.Is(execErr, context.Canceled) {
 			if lastHeader != nil {
@@ -1041,8 +1032,10 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		default:
 			pe.logger.Debug("[" + pe.logPrefix + "] exec loop exit")
 		}
-		// The errgroup cancels with err only after closeApplyChannels; publish it first
-		// so the apply loop does not read the leftover tx results as an invalid block.
+		// The errgroup receives this loop's error only after the deferred calls
+		// close the result channels. Publish operational errors first so the
+		// apply loop can report the original cause even if the interruption
+		// leaves missing results or causes a trie root mismatch.
 		if err != nil && !errors.Is(err, rules.ErrInvalidBlock) {
 			pe.cancelOperational(0, err)
 		}
@@ -1224,6 +1217,9 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 							kind = stopReachedMax
 						}
 						pe.cancelExecLoop(&stopCause{block: blockResult.BlockNum, kind: kind})
+						if drop := pe.chaosFaults.DropLastBlockResult; pe.enableChaosMonkey && drop != nil && drop(blockResult.BlockNum) {
+							return nil
+						}
 					}
 				}
 
@@ -1345,7 +1341,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 		executor.tasks = append(executor.tasks, t)
 		if len(executor.tasks) == 1 {
 			v := t.Version()
-			executor.blockState.SetBaseTxNum(v.TxNum - uint64(v.TxIndex) - 1)
+			executor.blockState.SetBaseTxNum(v.BlockStartTxNum())
 		}
 		executor.slots = append(executor.slots, taskSlot{})
 		executor.execFailed = append(executor.execFailed, 0)
@@ -1463,16 +1459,6 @@ func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), blockStartTxNum)
 		}
 		base := pe.prevBlockBase(reader, be.blockNum)
-		if err := be.blockState.SeedAdoptedCode(base); err != nil {
-			if !errors.Is(err, types.ErrInvalidBlockAccessList) {
-				return fmt.Errorf("seed adopted code for block %d: %w", be.blockNum, err)
-			}
-			result := be.invalidBlockResult(fmt.Errorf("%w: block %d: %w", rules.ErrInvalidBlock, be.blockNum, err))
-			if err := be.sendResult(pe.workersCtx, result, false); err != nil {
-				return err
-			}
-			return errBlockRejectionSent
-		}
 		if err := be.blockState.SeedEmptyRemovals(
 			be.blockNum != 0 && pe.cfg.chainConfig.IsEIP161Enabled(be.blockNum),
 			pe.cfg.chainConfig.Aura != nil,
@@ -1616,19 +1602,10 @@ func (pe *parallelExecutor) closeApplyChannels() (closedOrder []string) {
 	return pe.consumers.close()
 }
 
-// execLoopExitCheck enforces the completeness invariant for the exec loop's clean
-// exit paths: pe.blockExecutors must be drained. A non-empty map means a block was
-// scheduled but never produced a blockResult (post-validation never fired, so an
-// invalid block could be accepted) — surface it as a loud InvalidBlock error. The
-// reason argument tags the call site in the failure log.
+// A clean exit requires a result for every scheduled block. If work is
+// missing, fork choice must be able to retry the same head.
 func (pe *parallelExecutor) execLoopExitCheck(ctx context.Context, reason string) error {
-	// A deliberate stopCause, or any context cancellation (shutdown, parent/CL
-	// cancel), explains the exit — pending blocks are then not a silent miss.
-	// Cancellation is operational, never a block-validity verdict. Only an
-	// uncancelled exit with blocks still pending is a genuine silent miss.
-	if _, ok := stopCauseOf(ctx); ok {
-		return nil
-	}
+	// A deliberate stop or cancellation explains any pending work.
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -1640,8 +1617,8 @@ func (pe *parallelExecutor) execLoopExitCheck(ctx context.Context, reason string
 	}
 	pe.RUnlock()
 	if pendingBlocks > 0 {
-		return fmt.Errorf("%w: parallel exec loop exited with %d block(s) still pending in pe.blockExecutors %v (reason=%s)",
-			rules.ErrInvalidBlock, pendingBlocks, pendingNums, reason)
+		return fmt.Errorf("parallel exec loop exited with %d block(s) still pending in pe.blockExecutors %v (reason=%s)",
+			pendingBlocks, pendingNums, reason)
 	}
 	return nil
 }
@@ -2262,9 +2239,22 @@ func (result *execResult) calcFees(
 		}
 	}
 	if emitBurnt {
-		emitResolvedBalance(addWrites, vm, burntAddr, taskVersion, txIndex,
+		burntAddrAcc := emitResolvedBalance(addWrites, vm, burntAddr, taskVersion, txIndex,
 			newBurntBalance, burntAcc, burntNonce, accounts.EmptyCodeHash,
 			burntNetDestructed, burntSelfdestructed, burntWasContract, false, chainRules.IsAmsterdam)
+		if burntCreatedContract {
+			// Mirror the coinbase branch: the credit resolved the record from the floor (pre-recreate)
+			// account at incarnation 0; the worker recreated the burnt recipient this tx, so re-stamp
+			// its incarnation and create flag so the merge keeps them.
+			if wv, ok := result.TxOut.GetAccountValues(burntAddr); ok {
+				burntAddrAcc.Incarnation = wv.Val.Incarnation()
+			}
+			addWrites.SetAccountValues(burntAddr, state.NewAccountValuesWrite(burntAddr, taskVersion, burntAddrAcc))
+			addWrites.SetCreateContract(burntAddr, &state.VersionedWrite[bool]{
+				WriteHeader: state.WriteHeader{Address: burntAddr, Path: state.CreateContractPath, Version: taskVersion},
+				Val:         true,
+			})
+		}
 	}
 
 	return addWrites, nil
@@ -2363,6 +2353,7 @@ func (result *execResult) runPostApplyMessageOnMinTS(
 	defer ts.Close()
 	postApplyMessageFunc(ts, message.From(), result.Coinbase, &execResult, chainRules)
 	result.Logs = append(result.Logs, ts.GetLogs(task.TxIndex, task.TxHash(), blockNum, task.BlockHash())...)
+	result.LogsBuf = nil
 	return nil
 }
 
@@ -3400,7 +3391,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 				// Per-tx contribution for progress / uncommittedGas tracking.
 				applyResult.blockGasUsed = int64(result.Receipt.GasUsed)
 
-				applyResult.receipt = result.Receipt.Copy()
+				applyResult.receipt = result.Receipt
 				applyResult.logs = applyResult.receipt.Logs
 				pe.executedGas.Add(int64(applyResult.blockGasUsed))
 			}
@@ -3467,7 +3458,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 		receiptsComplete := !isPartial
 		if isPartial && be.blockNum > 0 && header != nil {
 			startTxIndex := be.tasks[0].Version().TxIndex
-			blockStartTxNum := be.tasks[0].Version().TxNum - uint64(startTxIndex) - 1
+			blockStartTxNum := be.tasks[0].Version().BlockStartTxNum()
 			receiptsComplete = startTxIndex == 0
 			if startTxIndex > 0 && len(txs) > 0 {
 				priorReceipts, err := pe.reconstructPriorReceipts(ctx, applyTx, header, txs, startTxIndex, blockStartTxNum+1)
@@ -3479,10 +3470,6 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 					receiptsComplete = true
 				}
 			}
-			// The post-exec validator fills receipt blooms for full blocks but skips
-			// partial ones — do it here (the suffix receipts still need blooms).
-			receipts.DeriveFields(blockReceipts, be.blockHash)
-
 			if pe.cfg.chainConfig.IsAmsterdam(header.Time) {
 				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, be.tasks[0].Version().TxNum)
 				var block *types.Block
@@ -3557,6 +3544,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 						return nil, err
 					}
 					lastResult.Logs = append(lastResult.Logs, syscallTS.GetRawLogs(tt.TxIndex)...)
+					lastResult.LogsBuf = nil
 					return ret, err
 				}
 

@@ -1932,6 +1932,55 @@ func storageWriteSet(addr accounts.Address, slot accounts.StorageKey, incarnatio
 	return ws
 }
 
+// A re-run that writes the same value again still writes it: the keep-version flush holds the
+// cell at its earlier version for validation, but the frontier the re-run raised must not then
+// hide that cell — a later reader must still see the re-run's value, not fall through to base.
+func TestEqualValueRerunWriteStaysVisible(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
+	slot := accounts.InternKey(common.Hash{0x04})
+	vm := NewVersionMap(nil)
+	vm.InitStamps(2)
+
+	vm.FlushWrites(storageWriteSet(addr, slot, 0, 9, ValueChanged), false)
+	val, _, ok := vm.ReadStorage(addr, slot, 2)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(9), val)
+
+	vm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
+	vm.FlushWrites(storageWriteSet(addr, slot, 1, 9, ValueChanged), false)
+
+	val, _, ok = vm.ReadStorage(addr, slot, 2)
+	require.True(t, ok, "tx 1 incarnation 1 wrote slot = 9; the read must not fall through to base")
+	require.Equal(t, *uint256.NewInt(9), val)
+}
+
+// A reader that missed the re-run's equal-value write read base; validation must reject it.
+func TestReadMissingEqualValueRerunWriteIsInvalid(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xbe, 0xef})
+	slot := accounts.InternKey(common.Hash{0x04})
+	base := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: {Nonce: 1, CodeHash: accounts.EmptyCodeHash}}}
+	vm := NewVersionMap(nil)
+	vm.InitStamps(2)
+	vm.FlushWrites(storageWriteSet(addr, slot, 0, 9, ValueChanged), false)
+	vm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
+	run := storageWriteSet(addr, slot, 1, 9, ValueChanged)
+	vm.FlushWrites(run, false)
+
+	reader := NewWithVersionMap(base, vm)
+	defer reader.Close()
+	reader.WithTxContext(1, 2)
+	v, err := reader.GetState(addr, slot)
+	require.NoError(t, err)
+	reads := *reader.Reads()
+	vm.MarkWritesValidated(run, nil)
+	if v.IsZero() {
+		require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, reads, validateEqualVersion, false, ""),
+			"tx 2 read slot = 0 while tx 1 wrote 9")
+	}
+}
+
 // On a BAL block a net-zero storage write is not materialized, so a later reader resolves the
 // floor. A cell that an earlier run of the tx left with a changed value must go too, whether it is
 // still an estimate or already validated: the reader would wait for it forever, or take its stale
@@ -2734,4 +2783,70 @@ func TestNetAbsentDestructIgnoresFieldsWrittenBeforeDeletion(t *testing.T) {
 			require.Equal(t, tc.absent, vm.netAbsentDestruct(addr, 3))
 		})
 	}
+}
+
+// createSupersedesField compares the tx index only: a field at the creation's own tx is NOT
+// superseded here (the frontier hides a re-run's abandoned cell; the creation cell re-versions),
+// so an incarnation compare at the same tx would pass a stale read after a re-run (P1).
+func TestCreateSupersedesField_TxIndexOnly(t *testing.T) {
+	life := lifecycleVerdict{createdAt: 5, createInc: 1}
+	require.True(t, createSupersedesField(life, Version{TxIndex: 4, Incarnation: 9}), "a field below the creation tx is superseded")
+	require.False(t, createSupersedesField(life, Version{TxIndex: 5, Incarnation: 0}), "a field at the creation tx is not superseded by an incarnation compare (stale-read guard)")
+	require.False(t, createSupersedesField(life, Version{TxIndex: 6, Incarnation: 0}), "a field above the creation tx is not superseded")
+	require.False(t, createSupersedesField(lifecycleVerdict{createdAt: UnknownDep, createInc: -1}, Version{TxIndex: 1}), "no creation never supersedes")
+}
+
+func TestDependencyReadCancelsTheRun(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xca"))
+	read := func(set bool) (*TransactionState, int) {
+		vm := NewVersionMap(nil)
+		vm.WriteBalance(addr, Version{TxIndex: 1}, *uint256.NewInt(1), false) // tx 1 still runs
+		ts := NewWithVersionMap(NewNoopReader(), vm)
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, 2)
+		var cancels int
+		ts.SetCancel(func() { cancels++ })
+		if !set {
+			ts.SetCancel(nil)
+		}
+		_, err := ts.GetBalance(addr)
+		require.NoError(t, err)
+		return ts, cancels
+	}
+
+	ts, cancels := read(true)
+	require.True(t, ts.HadInvalidRead())
+	require.Equal(t, 1, cancels, "a run that records a dependency is cancelled")
+	_, cancels = read(false)
+	require.Zero(t, cancels, "a cleared cancel is not called")
+}
+
+func TestValidateReadSetKeepsAnEstimateInvalid(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(1)
+	vm := NewVersionMap(nil)
+	writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 1}, *uint256.NewInt(5), false)
+	reads := ReadSet{}
+	reads.SetHeader(addr, BalancePath, accounts.NilKey, ReadHeader{Source: MapRead, Version: Version{TxIndex: 0}})
+
+	accept := func(Version, Version) VersionValidity { return VersionValid }
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(2, reads, accept, false, ""), "an unresolved Estimate must stay invalid")
+
+	var writer Version
+	collect := func(_, wv Version) VersionValidity { writer = wv; return VersionStale }
+	require.Equal(t, VersionStale, vm.ValidateReadSet(2, reads, collect, false, ""))
+	require.Equal(t, 1, writer.TxIndex, "a callback that collects stale writers must see the Estimate writer")
+}
+
+func flushPath(vm *VersionMap, addr accounts.Address, tx int, path AccountPath) *WriteSet {
+	h := WriteHeader{Address: addr, Version: Version{TxIndex: tx}, Path: path}
+	var ws *WriteSet
+	switch path {
+	case CreateContractPath, SelfDestructPath:
+		ws = newWriteSet(&VersionedWrite[bool]{WriteHeader: h, Val: true})
+	default:
+		ws = newWriteSet(&VersionedWrite[uint256.Int]{WriteHeader: h, Val: *uint256.NewInt(1)})
+	}
+	vm.FlushWrites(ws, false)
+	return ws
 }

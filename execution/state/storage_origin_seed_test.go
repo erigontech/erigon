@@ -99,6 +99,21 @@ func TestStorageCommittedReadSeedsOrigin(t *testing.T) {
 	require.Equal(t, committed, got)
 }
 
+// SetNoOrigins marks a run whose writes are never finalized (e.g. eth_call);
+// FinalizedWrites must refuse to produce a write set for it.
+func TestNoOriginsRunCannotFinalize(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
+	acc := accounts.NewAccount()
+	acc.Nonce = 1
+
+	ts := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
+	ts.SetNoOrigins()
+
+	_, err := ts.FinalizedWrites(nil)
+	require.Error(t, err)
+}
+
 // A state reused across the txs of a block must publish each origin once:
 // FinalizedWrites hands the tx's origin cells to the versionMap, so the next
 // tx does not publish them again.
@@ -149,4 +164,35 @@ func TestFinalizedWritesHandsOverAccountOrigin(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, acc.Nonce, got.Nonce)
 	require.Equal(t, acc.Balance, got.Balance)
+}
+
+func TestNoOriginsCollectsNoOrigins(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
+	key := accounts.InternKey([32]byte{0x03})
+	acc := accounts.NewAccount()
+	acc.Nonce = 1
+	acc.Balance = *uint256.NewInt(7)
+	committed := *uint256.NewInt(11)
+
+	reader := &storageReader{
+		addr:    addr,
+		account: &acc,
+		storage: map[accounts.StorageKey]uint256.Int{key: committed},
+	}
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
+	ts.SetNoOrigins()
+
+	got, err := ts.GetState(addr, key)
+	require.NoError(t, err)
+	require.Equal(t, committed, got)
+	balance, err := ts.GetBalance(addr)
+	require.NoError(t, err)
+	require.Equal(t, acc.Balance, balance)
+	require.True(t, ts.origins.IsEmpty())
+
+	ts.Reset()
+	_, err = ts.GetState(addr, key)
+	require.NoError(t, err)
+	require.False(t, ts.origins.IsEmpty(), "Reset must end the run without origins")
 }

@@ -140,7 +140,7 @@ func TestTransientStale_GetDelegatedDesignation(t *testing.T) {
 	ts.WithTxContext(100, 2)
 	ts.SetVersion(0)
 
-	got, ok, err := ts.GetDelegatedDesignation(authority)
+	got, ok, err := ts.GetDelegatedDesignation(authority, false)
 	require.NoError(t, err)
 	require.True(t, ok, "delegation must be visible via the CodePath cell, not the stale ValuesPath codehash")
 	assert.Equal(t, target, got)

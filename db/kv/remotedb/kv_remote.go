@@ -75,7 +75,6 @@ type tx struct {
 	streams                []kv.Closer
 	viewID, id             uint64
 	historyFilesGeneration *uint64
-	streamingRequested     bool
 }
 
 type remoteCursor struct {
@@ -181,7 +180,11 @@ func (db *DB) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 	default:
 	}
 
-	if semErr := db.roTxsLimiter.Acquire(ctx, 1); semErr != nil {
+	if kv.IsNonBlockingAcquire(ctx) {
+		if !db.roTxsLimiter.TryAcquire(1) {
+			return nil, kv.ErrReadTxLimitExceeded
+		}
+	} else if semErr := db.roTxsLimiter.Acquire(ctx, 1); semErr != nil {
 		return nil, fmt.Errorf("remotedb.DB.BeginRo: roTxsLimiter error %w", semErr)
 	}
 
@@ -782,31 +785,15 @@ func (tx *tx) closeGrpcStream() {
 	}
 	defer tx.streamCancelFn() // hard cancel stream if graceful wasn't successful
 
-	if tx.streamingRequested {
-		// if streaming is in progress, can't use `CloseSend` - because
-		// server will not read it right not - it busy with streaming data
-		// TODO: set flag 'tx.streamingRequested' to false when got terminator from server (nil key or os.EOF)
-		tx.streamCancelFn()
-	} else {
-		// try graceful close stream
-		err := tx.stream.CloseSend()
-		if err != nil {
-			doLog := !grpcutil.IsEndOfStream(err)
-			if doLog {
-				log.Warn("couldn't send msg CloseSend to server", "err", err)
-			}
-		} else {
-			_, err = tx.stream.Recv()
-			if err != nil {
-				doLog := !grpcutil.IsEndOfStream(err)
-				if doLog {
-					log.Warn("received unexpected error from server after CloseSend", "err", err)
-				}
-			}
+	// try graceful close stream
+	if err := tx.stream.CloseSend(); err != nil {
+		if !grpcutil.IsEndOfStream(err) {
+			log.Warn("couldn't send msg CloseSend to server", "err", err)
 		}
+	} else if _, err := tx.stream.Recv(); err != nil && !grpcutil.IsEndOfStream(err) {
+		log.Warn("received unexpected error from server after CloseSend", "err", err)
 	}
 	tx.stream = nil
-	tx.streamingRequested = false
 }
 
 func (c *remoteCursor) Close() {

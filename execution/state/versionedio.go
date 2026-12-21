@@ -22,7 +22,6 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -136,8 +135,6 @@ type ReadSet struct {
 func (s *ReadSet) entries() int {
 	n := len(s.accountValues) + len(s.balance) + len(s.nonce) + len(s.selfDestruct) +
 		len(s.createContract) + len(s.code) + len(s.codeHash) + len(s.codeSize)
-	// Slots, not addresses: one contract's slot map is what a reused set keeps,
-	// and a map never shrinks back.
 	for _, inner := range s.storage {
 		n += len(inner)
 	}
@@ -743,9 +740,6 @@ type WriteHeader struct {
 	Version   Version
 	Path      AccountPath
 	valStatus valueStatus
-	// spec:BAL.CodeMode (spec/cellstore/CellStore.lean) — the operating mode of a CodePath write:
-	// adoption records the hash, a normal write records the bytecode.
-	CodeReason tracing.CodeChangeReason
 }
 
 func (h WriteHeader) String() string {
@@ -1140,17 +1134,6 @@ func (ws *WriteSet) AccountValuesRecord(addr accounts.Address) (*accounts.Accoun
 		return nil, false
 	}
 	return vw.Val.toAccount(), true
-}
-
-// AccountValuesLifecycle returns the selfDestruct and createContract facts on addr's single
-// ValuesPath write and the version carrying them, and whether that write exists, for callers
-// outside this package that cannot name the folded cell value.
-func (ws *WriteSet) AccountValuesLifecycle(addr accounts.Address) (selfDestruct, createContract bool, version Version, ok bool) {
-	vw, ok := ws.accountValues[addr]
-	if !ok {
-		return false, false, Version{}, false
-	}
-	return vw.Val.selfDestruct, vw.Val.createContract, vw.Version, true
 }
 
 // NewAccountValuesWrite builds a ValuesPath write carrying the account record, for
@@ -1730,13 +1713,6 @@ func eachWriteHeaderOf[T any](m map[accounts.Address]*VersionedWrite[T], yield f
 	return true
 }
 
-func (ws *WriteSet) txIndex() int {
-	for h := range ws.AllHeaders() {
-		return h.Version.TxIndex
-	}
-	panic("write stamp: empty write set")
-}
-
 // version returns the tx index and incarnation this write set was produced at; every write in a set
 // shares the one run's version.
 func (ws *WriteSet) version() (int, Incarnation) {
@@ -1856,16 +1832,19 @@ func (ws *WriteSet) DelNonce(addr accounts.Address) {
 	delCell(ws, ws.nonce, addr, releaseVWNonce)
 }
 
-func (ws *WriteSet) DelSelfDestruct(addr accounts.Address) {
+// restoreSelfDestruct sets addr's selfDestruct marker back to its pre-destruct value prev on
+// revert, and drops the ValuesPath cell when that leaves it contentless. A self-destruct that
+// allocated the cell only to carry its marker (prev=false) is dropped so the account reads its
+// committed base again; a lingering bare marker (nil address, no record) otherwise reads as a
+// removal, leaving the reverted account absent. A destruct over an already-destructed account
+// (prev=true) keeps the marker — the cell is not contentless — so it is never dropped. One path,
+// so the drop does not depend on how the revert routed here (R10).
+func (ws *WriteSet) restoreSelfDestruct(addr accounts.Address, prev bool) {
 	vw, ok := ws.accountValues[addr]
 	if !ok {
 		return
 	}
-	vw.Val.selfDestruct = false
-	// The destruct allocated this ValuesPath cell only to carry its marker. With the marker
-	// cleared and nothing else on it, drop the cell so the account reads from its committed
-	// base again; a lingering bare marker (nil address) otherwise reads as a removal, which
-	// would leave a reverted self-destruct's account absent.
+	vw.Val.selfDestruct = prev
 	if vw.Val.contentless() {
 		ws.DelAccountValues(addr)
 	}
@@ -1931,12 +1910,6 @@ func (ws *WriteSet) updateStorage(addr accounts.Address, key accounts.StorageKey
 func (ws *WriteSet) updateNonce(addr accounts.Address, val uint64) {
 	if vw, ok := ws.nonce[addr]; ok {
 		vw.Val = val
-	}
-}
-
-func (ws *WriteSet) updateSelfDestruct(addr accounts.Address, val bool) {
-	if vw, ok := ws.accountValues[addr]; ok {
-		vw.Val.selfDestruct = val
 	}
 }
 
@@ -2483,8 +2456,12 @@ func AllTxIO(io TxIO) iter.Seq[TxIOEntry] {
 // BlockAccessListBuilder assembles the block access list one tx index at a time,
 // so a block's list can be built while its txs are published.
 type BlockAccessListBuilder struct {
-	ac   map[accounts.Address]*accountState
-	next int
+	ac    map[accounts.Address]*accountState
+	next  int
+	slots int
+
+	reserved      map[accounts.Address][]slotRange
+	reservedItems uint64
 }
 
 func NewBlockAccessListBuilder() *BlockAccessListBuilder {
@@ -2493,6 +2470,106 @@ func NewBlockAccessListBuilder() *BlockAccessListBuilder {
 
 // Next is the tx index Add expects; indexes start at -1, the pre-block system calls.
 func (b *BlockAccessListBuilder) Next() int { return b.next }
+
+// ItemCount counts distinct addresses and (address, storage key) pairs under EIP-7928.
+func (b *BlockAccessListBuilder) ItemCount() uint64 { return uint64(len(b.ac) + b.slots) }
+
+type slotRange struct {
+	first uint256.Int
+	count uint64
+}
+
+// Reserve sets aside an address and count consecutive slots starting at first.
+// A zero count reserves just the address. Only actual accesses appear in the built list.
+func (b *BlockAccessListBuilder) Reserve(addr accounts.Address, first uint256.Int, count uint64) {
+	if b.reserved == nil {
+		b.reserved = make(map[accounts.Address][]slotRange)
+	}
+	ranges, exists := b.reserved[addr]
+	if !exists {
+		b.reserved[addr] = nil
+		b.reservedItems++
+	}
+	if count == 0 {
+		return
+	}
+
+	// Keep ranges disjoint. Slot arithmetic wraps at 256 bits, as in the EVM.
+	keep := ranges[:0]
+	for _, r := range ranges {
+		var offset uint256.Int
+		switch {
+		case offset.Sub(&first, &r.first).LtUint64(r.count):
+			count = max(r.count, offset.Uint64()+count)
+			first = r.first
+		case offset.Sub(&r.first, &first).LtUint64(count):
+			count = max(count, offset.Uint64()+r.count)
+		default:
+			keep = append(keep, r)
+			continue
+		}
+		b.reservedItems -= r.count
+	}
+	b.reserved[addr] = append(keep, slotRange{first, count})
+	b.reservedItems += count
+}
+
+// ReservedItems counts the distinct addresses and slots reserved for finalization.
+func (b *BlockAccessListBuilder) ReservedItems() uint64 { return b.reservedItems }
+
+// CanAdd reports whether the next transaction and finalization fit without changing the list.
+func (b *BlockAccessListBuilder) CanAdd(rs ReadSet, writes *WriteSet, maxItems uint64) bool {
+	// Each path can add one item, plus the address for each group of storage keys.
+	items := b.ItemCount()
+	upper := rs.Len() + len(rs.storage) + len(rs.access)
+	if writes != nil {
+		upper += writes.Count() + len(writes.storage)
+	}
+	if items+uint64(upper)+b.reservedItems <= maxItems {
+		return true
+	}
+
+	// Near the limit, use Add's inclusion rules to deduplicate just this candidate.
+	candidate := NewBlockAccessListBuilder()
+	candidate.Add(candidate.Next(), rs, writes)
+	for addr, incoming := range candidate.ac {
+		accepted := b.ac[addr]
+		if accepted == nil {
+			items += uint64(1 + incoming.slotCount())
+		} else {
+			for key := range incoming.slots {
+				if !accepted.hasSlot(key) {
+					items++
+				}
+			}
+		}
+		if items > maxItems {
+			return false
+		}
+	}
+	items += b.reservedItems
+	if items <= maxItems {
+		return true
+	}
+
+	// Count shared entries once. Checking the slots already touched against
+	// the reserved ranges avoids enumerating every slot in a long queue.
+	for addr, ranges := range b.reserved {
+		accepted, incoming := b.ac[addr], candidate.ac[addr]
+		if accepted == nil && incoming == nil {
+			continue
+		}
+		items--
+		if len(ranges) != 0 {
+			items -= accepted.reservedSlots(ranges, nil)
+			items -= incoming.reservedSlots(ranges, accepted)
+		}
+		if items <= maxItems {
+			return true
+		}
+	}
+	return false
+}
 
 // AddRemaining adds every index of io from Next on.
 // WriteView returns the tx's writes as a WriteSetView. When the block has a
@@ -2544,12 +2621,18 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes WriteSetVie
 		if addr.IsNil() {
 			continue
 		}
+		account := ac[addr]
+		before := account.slotCount()
 		for key, tr := range inner {
 			if tr.internal {
 				continue
 			}
-			ensureAccountState(ac, addr).updateReadStorage(key, tr.Val)
+			if account == nil {
+				account = ensureAccountState(ac, addr)
+			}
+			account.updateReadStorage(key, tr.Val)
 		}
+		b.slots += account.slotCount() - before
 	}
 	for addr, tr := range rs.accountValues {
 		if addr.IsNil() || tr.internal {
@@ -2638,22 +2721,18 @@ func (b *BlockAccessListBuilder) Add(txIndex int, rs ReadSet, writes WriteSetVie
 			if tr, ok := rs.accountValues[addr]; ok && (tr.Val == nil || tr.Val.IsNil()) || rs.selfDestruct[addr].Val {
 				account.initialCodeEmpty = true
 			}
-			// spec:BAL.codeChangeOf (spec/cellstore/CellStore.lean) — the mode selects the
-			// representation: an adoption records the hash and not the bytecode.
-			change := types.CodeChange{Index: w.Version.blockAccessIndex(), Bytecode: w.Val.Bytes}
-			if w.CodeReason == tracing.CodeChangeAdoption {
-				change.Bytecode, change.CodeHash = nil, w.Val.Hash
-			}
-			account.applyWriteCode(change)
+			account.applyWriteCode(w.Val, w.Version.blockAccessIndex())
 		}
 		for addr, byKey := range writes.Storages() {
 			if addr.IsNil() {
 				continue
 			}
 			account := ensureAccountState(ac, addr)
+			before := account.slotCount()
 			for key, w := range byKey {
 				account.applyWriteStorage(key, w.Val, w.Version.blockAccessIndex())
 			}
+			b.slots += account.slotCount() - before
 		}
 		// EIP-7928 requires every touched address to appear; these paths carry
 		// no value the loops above record.
@@ -2756,7 +2835,7 @@ type accountState struct {
 	changes             types.AccountChanges
 	balance             fieldTracker[uint256.Int]
 	nonce               fieldTracker[uint64]
-	code                fieldTracker[types.CodeChange]
+	code                fieldTracker[accounts.Code]
 	balanceValue        g.Option[uint256.Int]               // tracks latest seen balance
 	initialBalanceValue g.Option[uint256.Int]               // tracks pre-block balance for net-zero detection
 	storageReadValues   map[accounts.StorageKey]uint256.Int // original read values for net-zero detection
@@ -2859,23 +2938,22 @@ func applyToNonce(nt *fieldTracker[uint64], ac *types.AccountChanges) {
 	})
 }
 
-func applyToCode(ct *fieldTracker[types.CodeChange], ac *types.AccountChanges, initialCodeEmpty bool) {
+func applyToCode(ct *fieldTracker[accounts.Code], ac *types.AccountChanges, initialCodeEmpty bool) {
 	// A first code change back to empty when pre-block code was already empty
 	// (e.g. an EIP-7702 delegation set then cleared in the same tx) is a net-zero
 	// change and is omitted, matching EELS's post-vs-pre code-hash diff.
 	firstFiltered := false
-	ct.changes.apply(func(_ uint32, value types.CodeChange) {
+	ct.changes.apply(func(idx uint32, value accounts.Code) {
 		if !firstFiltered {
 			firstFiltered = true
-			// spec:BAL.adoption_never_dropped (spec/cellstore/CellStore.lean) — an adoption
-			// changes the code identity by hash though it carries no bytes, so it is never a
-			// net-zero diff and must not be filtered out.
-			if initialCodeEmpty && !value.IsAdoption() && len(value.Bytecode) == 0 {
+			if initialCodeEmpty && len(value.Bytes) == 0 {
 				return
 			}
 		}
-		value.Bytecode = bytes.Clone(value.Bytecode)
-		ac.CodeChanges = append(ac.CodeChanges, &value)
+		ac.CodeChanges = append(ac.CodeChanges, &types.CodeChange{
+			Index:    idx,
+			Bytecode: bytes.Clone(value.Bytes),
+		})
 	})
 }
 
@@ -2930,6 +3008,52 @@ func ensureAccountState(accounts map[accounts.Address]*accountState, addr accoun
 	return account
 }
 
+func (account *accountState) slotCount() int {
+	if account == nil {
+		return 0
+	}
+	return len(account.storageReads) + len(account.changes.StorageChanges)
+}
+
+func (account *accountState) slots(yield func(accounts.StorageKey) bool) {
+	if account == nil {
+		return
+	}
+	for _, key := range account.storageReads {
+		if !yield(key) {
+			return
+		}
+	}
+	for _, change := range account.changes.StorageChanges {
+		if !yield(change.Slot) {
+			return
+		}
+	}
+}
+
+func (account *accountState) reservedSlots(ranges []slotRange, alreadyCounted *accountState) uint64 {
+	var count uint64
+	for key := range account.slots {
+		if alreadyCounted != nil && alreadyCounted.hasSlot(key) {
+			continue
+		}
+		slot := key.Value().U256()
+		for _, r := range ranges {
+			var offset uint256.Int
+			if offset.Sub(&slot, &r.first).LtUint64(r.count) {
+				count++
+				break
+			}
+		}
+	}
+	return count
+}
+
+func (account *accountState) hasSlot(key accounts.StorageKey) bool {
+	_, read := account.storageReadValues[key]
+	return read || account.hasStorageWrite(key)
+}
+
 func (account *accountState) applyWriteStorage(key accounts.StorageKey, val uint256.Int, accessIndex uint32) {
 	// Skip intra-tx net-zero storage writes: if this is the first write
 	// to the slot (no prior tx wrote to it) and the written value equals
@@ -2947,8 +3071,8 @@ func (account *accountState) applyWriteNonce(val uint64, accessIndex uint32) {
 	account.nonce.recordWrite(accessIndex, val)
 }
 
-func (account *accountState) applyWriteCode(change types.CodeChange) {
-	account.code.recordWrite(change.Index, change)
+func (account *accountState) applyWriteCode(val accounts.Code, accessIndex uint32) {
+	account.code.recordWrite(accessIndex, val)
 }
 
 func (account *accountState) applyWriteBalance(val uint256.Int, accessIndex uint32) {

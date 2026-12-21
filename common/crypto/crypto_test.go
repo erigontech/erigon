@@ -449,7 +449,7 @@ func TestKeccak256HashMatchesReference(t *testing.T) {
 }
 
 func TestPrefaultKeepsBucketsInUse(t *testing.T) {
-	buckets := new([1 << 17]keccakBucket)
+	buckets := new([keccakCacheLen]keccakBucket)
 	buckets[0].seq.Store(5)
 	buckets[0].tag.Store(7)
 	prefault(buckets)

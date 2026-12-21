@@ -1277,10 +1277,12 @@ func TestAddChainSegmentDoesNotExcludeLifecycleReaders(t *testing.T) {
 	statePublished := make(chan struct{})
 	go func() {
 		for {
-			_, _, published := f.GetSyncCommittees(f.beaconCfg.SyncCommitteePeriod(block.Block.Slot))
-			if published {
-				close(statePublished)
-				return
+			if _, ok := f.GetBlockRewards(common.Hash(blockRoot)); ok {
+				if !f.lifecycleMu.TryRLock() {
+					close(statePublished)
+					return
+				}
+				f.lifecycleMu.RUnlock()
 			}
 			runtime.Gosched()
 		}
@@ -1730,11 +1732,11 @@ func TestReadEnvelopeValidatesDecodedEnvelopeAgainstConfig(t *testing.T) {
 	writeEnvelopeTestFile(t, fs, root, clparams.GloasVersion, encoded)
 
 	_, err = f.ReadEnvelopeFromDisk(root)
-	require.ErrorContains(t, err, "withdrawals: list has 17 elements, max 1")
+	require.ErrorContains(t, err, "list too big")
 	require.False(t, f.HasEnvelope(root))
 }
 
-func TestReadEnvelopeRejectsRequestsPastConsensusLimitWithinDecoderGuard(t *testing.T) {
+func TestReadEnvelopeRejectsRequestsPastConsensusLimit(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxWithdrawalRequestsPerPayload = 1
@@ -1749,7 +1751,7 @@ func TestReadEnvelopeRejectsRequestsPastConsensusLimitWithinDecoderGuard(t *test
 	writeEnvelopeTestFile(t, fs, root, clparams.GloasVersion, encoded)
 
 	_, err = f.ReadEnvelopeFromDisk(root)
-	require.ErrorContains(t, err, "withdrawals")
+	require.ErrorContains(t, err, "list too big")
 	require.False(t, f.HasEnvelope(root))
 	_, invalid := f.invalidEnvelopes.Load(root)
 	require.True(t, invalid)
@@ -1985,7 +1987,7 @@ func TestDumpEnvelopeRejectsPrunedRoot(t *testing.T) {
 	require.False(t, exists)
 }
 
-func TestDumpEnvelopeDoesNotApplyLegacyTransactionLimit(t *testing.T) {
+func TestDumpEnvelopeAppliesConfiguredTransactionLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxTransactionsPerPayload = 1
 	fs := afero.NewMemMapFs()
@@ -1999,10 +2001,13 @@ func TestDumpEnvelopeDoesNotApplyLegacyTransactionLimit(t *testing.T) {
 	envelope.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 	envelope.Payload.BlockAccessList = solid.NewByteListSSZ(cfg.MaxBytesPerTransaction)
 
+	require.ErrorContains(t, f.DumpEnvelopeOnDisk(root, &cltypes.SignedExecutionPayloadEnvelope{Message: envelope}), "too many transactions")
+
+	envelope.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
 	require.NoError(t, f.DumpEnvelopeOnDisk(root, &cltypes.SignedExecutionPayloadEnvelope{Message: envelope}))
 	decoded, err := f.ReadEnvelopeFromDisk(root)
 	require.NoError(t, err)
-	require.Len(t, decoded.Message.Payload.Transactions.UnderlyngReference(), 2)
+	require.Len(t, decoded.Message.Payload.Transactions.UnderlyngReference(), 1)
 }
 
 func TestDumpEnvelopeAcceptsProtocolValidProgressiveDepositCount(t *testing.T) {
@@ -2363,4 +2368,29 @@ func TestHeadFastPathRechecksRootAfterHeadMoves(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, uint64(1), out.Slot())
+}
+
+func TestPhase0ChainSegmentCommittees(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	parent := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+	require.NoError(t, utils.DecodeSSZSnappy(parent, block1, int(clparams.Phase0Version)))
+	cfg.AltairForkEpoch = parent.Block.Slot/cfg.SlotsPerEpoch + 1
+	st := state.New(&cfg)
+	require.NoError(t, utils.DecodeSSZSnappy(st, anchor, int(clparams.Phase0Version)))
+	graph, err := NewForkGraphDisk(st, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{Beacon: true})
+	require.NoError(t, err)
+	_, result, err := graph.AddChainSegment(parent, true)
+	require.NoError(t, err)
+	require.Equal(t, Success, result)
+	t.Run("cache", func(t *testing.T) {
+		_, _, ok := graph.GetSyncCommittees(cfg.SyncCommitteePeriod(parent.Block.Slot))
+		require.False(t, ok)
+	})
+	t.Run("first Altair block", func(t *testing.T) {
+		child := cltypes.NewSignedBeaconBlock(&cfg, clparams.AltairVersion)
+		child.Block.Slot = cfg.AltairForkEpoch * cfg.SlotsPerEpoch
+		child.Block.ParentRoot = mustBlockRoot(t, parent)
+		seg := beginStartedSegment(t, graph.(*forkGraphDisk), child)
+		require.False(t, seg.buildLCUpdate)
+	})
 }

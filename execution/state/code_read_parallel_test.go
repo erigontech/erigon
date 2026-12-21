@@ -74,7 +74,7 @@ func TestCodeReadParallel_EmptyCodeHashIgnoresStaleCode(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, sz, "empty codehash must yield zero code size")
 
-	_, ok, err := ts.GetDelegatedDesignation(addr)
+	_, ok, err := ts.GetDelegatedDesignation(addr, false)
 	require.NoError(t, err)
 	assert.False(t, ok, "an empty-codehash account must not read as 7702-delegated")
 }
@@ -238,6 +238,7 @@ func newSegmentRead(t *testing.T, vm *VersionMap) (*TransactionState, *segmentCo
 	acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	reader := &segmentCodeReader{codeReader: codeReader{addr: addr, account: &acc, code: code}}
 	ts := NewWithVersionMap(reader, vm)
+	t.Cleanup(ts.Close)
 	ts.WithTxContext(100, 5)
 	ts.SetVersion(0)
 	return ts, reader, addr, code
@@ -301,14 +302,13 @@ func TestCodeSegment_LaterReadSeesFullCode(t *testing.T) {
 
 func TestCodeSegment_LowerTxCodeWriteInvalidatesTheRead(t *testing.T) {
 	vm := NewVersionMap(nil)
-	ts, _, addr, _ := newSegmentRead(t, vm)
+	ts, reader, addr, _ := newSegmentRead(t, vm)
 	_, err := segmentOf(ts, addr, 5)
 	require.NoError(t, err)
 
-	ws := &WriteSet{}
 	lowerCode := accounts.NewCode([]byte{0x60, 0x00})
-	ws.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath, Version: Version{TxIndex: 1}, valStatus: ValueChanged}, Val: lowerCode})
-	vm.FlushWrites(ws, true)
+	vm.WriteCode(addr, Version{TxIndex: ts.TxIndex() - 1}, lowerCode, true)
+	reader.account.CodeHash, reader.code = lowerCode.Hash, lowerCode.Bytes
 
 	require.Equal(t, VersionInvalid, vm.ValidateReadSet(5, *ts.Reads(), validateEqualVersion, false, ""))
 }
@@ -402,4 +402,22 @@ func TestCodeSegment_VersionedReaderKeepsTheFirstReadCode(t *testing.T) {
 	size, err := vr.ReadAccountCodeSize(addr)
 	require.NoError(t, err)
 	require.Equal(t, len(code), size)
+}
+
+func TestCodeSegment_LowerTxSelfDestructInvalidatesTheFilledRead(t *testing.T) {
+	vm := NewVersionMap(nil)
+	ts, reader, addr, code := newSegmentRead(t, vm)
+	got, err := segmentOf(ts, addr, len(code))
+	require.NoError(t, err)
+	require.Equal(t, code, got)
+
+	ws := &WriteSet{}
+	ws.SetSelfDestruct(addr, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath, Version: Version{TxIndex: 1}}, Val: true})
+	vm.FlushWrites(ws, true)
+	reader.account, reader.code = &accounts.Account{}, nil
+
+	resolved, err := ts.ResolveCode(addr, false)
+	require.NoError(t, err)
+	require.Empty(t, resolved.Bytes)
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(ts.TxIndex(), *ts.Reads(), validateEqualVersion, false, ""))
 }

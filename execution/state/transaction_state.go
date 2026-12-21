@@ -70,6 +70,7 @@ func (r *revisions) snapshot(journal *journal, logCount int) int {
 	id := r.nextId
 	r.nextId++
 	r.valid = append(r.valid, revision{id, journal.length(), logCount})
+	journal.slotEpoch++
 	return id
 }
 
@@ -604,12 +605,24 @@ func (ts *TransactionState) AddLog(log *types.Log) {
 // arena reuses the entry.
 func (ts *TransactionState) GetLogs(txIndex int, txnHash common.Hash, blockNumber uint64, blockHash common.Hash) types.Logs {
 	logs := ts.logs.forTx(txIndex).Copy()
+	setLogTxFields(logs, txnHash, blockHash, blockNumber)
+	return logs
+}
+
+// GetLogsPooled is GetLogs drawing the copy from a pool; the returned LogsBuf
+// must be recycled once nothing references the logs.
+func (ts *TransactionState) GetLogsPooled(txIndex int, txnHash common.Hash, blockNumber uint64, blockHash common.Hash) (types.Logs, *types.LogsBuf) {
+	logs, buf := ts.logs.forTx(txIndex).CopyPooled()
+	setLogTxFields(logs, txnHash, blockHash, blockNumber)
+	return logs, buf
+}
+
+func setLogTxFields(logs types.Logs, txnHash, blockHash common.Hash, blockNumber uint64) {
 	for _, l := range logs {
 		l.TxHash = txnHash
 		l.BlockHash = blockHash
 		l.BlockNumber = hexutil.Uint64(blockNumber)
 	}
-	return logs
 }
 
 // GetRawLogs - is like GetLogs, but allow postpone calculation of `txn.Hash()`.
@@ -819,7 +832,7 @@ func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ts *TransactionState) GetNonce(addr accounts.Address) (uint64, error) {
-	nonce, _, _, err := readNonce(ts, addr, false)
+	nonce, _, _, err := readNonce(ts, addr)
 
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) GetNonce %x: %d\n", ts.blockNum, ts.txIndex, ts.version, addr, nonce)
@@ -956,34 +969,32 @@ func (ts *TransactionState) GetCommittedCodeHash(addr accounts.Address) (account
 	return hash, nil
 }
 
-// ResolveCode returns the code a call to addr executes. With followDelegation set, it follows an
-// EIP-7702 delegation; otherwise a delegation designator is ordinary code. The code hash comes
-// from the same read as the code.
+// ResolveCode returns the account's code, following one EIP-7702 delegation if requested.
 func (ts *TransactionState) ResolveCode(addr accounts.Address, followDelegation bool) (accounts.Code, error) {
-	// committed=false so the tx's own writes (e.g. EIP-7702 authorization) are
-	// visible rather than stale delegation code from the version map.
+	// An EIP-7702 authorization in this transaction may already have changed the delegation.
 	code, err := ts.getCode(addr)
-	if followDelegation {
-		if delegation, ok := types.ParseDelegation(code.Bytes); ok {
-			return ts.getCode(delegation)
-		}
-	}
 	if err != nil {
 		return accounts.Code{}, err
+	}
+	if followDelegation {
+		if delegation, ok := types.ParseECDSAEnabledDelegation(code.Bytes); ok {
+			return ts.getCode(delegation)
+		}
 	}
 	return code, nil
 }
 
-func (ts *TransactionState) GetDelegatedDesignation(addr accounts.Address) (accounts.Address, bool, error) {
-	// eip-7702 - for account read recording we don't count this as
-	// it may not result in an actual gas recorded access - if it
-	// is it will be marked via a direct call
+// GetDelegatedDesignation returns the target stored in the account's raw code.
+// EIP-7851 execution accepts both indicators. ECDSA authorization accepts only EIP-7702.
+func (ts *TransactionState) GetDelegatedDesignation(addr accounts.Address, allowECDSADisabled bool) (accounts.Address, bool, error) {
+	// Parallel execution tracks the authority's code read for conflict detection.
+	// The caller handles any gas charge and warming for the delegate.
 	code, _, _, err := readCode(ts, addr)
 	if err != nil {
 		return accounts.ZeroAddress, false, err
 	}
 	ts.callCodeAccessHook(addr, code.Bytes)
-	if delegation, ok := types.ParseDelegation(code.Bytes); ok {
+	if delegation, ok := types.ParseDelegationForExecution(code.Bytes, allowECDSADisabled); ok {
 		return delegation, true, nil
 	}
 	return accounts.ZeroAddress, false, nil
@@ -1167,7 +1178,7 @@ func (ts *TransactionState) eip8246PreservedAccount(addr accounts.Address) (*acc
 	if err != nil {
 		return nil, err
 	}
-	nonce, _, _, err := readNonce(ts, addr, false)
+	nonce, _, _, err := readNonce(ts, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -1490,64 +1501,76 @@ func (ts *TransactionState) SetCode(addr accounts.Address, code []byte, reason t
 	return ts.writeCode(addr, canonical, reason)
 }
 
-// AdoptCode sets addr's code to an adopted hash and bytecode (EIP-8298 SETCODEFROM).
-// It keeps the source's hash and owns one copy of the bytes per hash, shared across
-// accounts and undo entries, because a write can outlive the reader that supplied them.
-func (ts *TransactionState) AdoptCode(addr accounts.Address, code accounts.Code) error {
+// PendingDelegation returns NilAddress until the authority records a delegate in this top-level frame.
+func (ts *TransactionState) PendingDelegation(authority accounts.Address) accounts.Address {
+	return ts.journal.pendingDelegations[authority]
+}
+
+// SetPendingDelegation records the last delegate chosen by this authority.
+// The change remains invisible to account reads until the top-level frame succeeds.
+func (ts *TransactionState) SetPendingDelegation(authority, delegate accounts.Address) {
 	j := ts.journal
-	if j.adoptedCode == nil {
-		j.adoptedCode = make(map[accounts.CodeHash][]byte)
+	if j.pendingDelegations == nil {
+		j.pendingDelegations = make(map[accounts.Address]accounts.Address)
 	}
-	owned, ok := j.adoptedCode[code.Hash]
-	if !ok {
-		owned = bytes.Clone(code.Bytes)
-		j.adoptedCode[code.Hash] = owned
+	if prev := j.pendingDelegations[authority]; prev != delegate {
+		j.pendingDelegationChange(authority, prev)
+		j.pendingDelegations[authority] = delegate
 	}
-	code.Bytes = owned
-	if !ts.warmReadable(addr) && ts.hasWrite(addr, ValuesPath, accounts.NilKey) && !ts.accountLifecycle(addr) {
-		return ts.setCreatedCode(addr, code, tracing.CodeChangeAdoption)
+}
+
+// CommitPendingDelegations makes the new delegates visible to later frames.
+// An enclosing atomic batch can still roll back these changes.
+func (ts *TransactionState) CommitPendingDelegations() error {
+	j := ts.journal
+	if len(j.pendingDelegations) == 0 {
+		return nil
 	}
-	return ts.writeCode(addr, code, tracing.CodeChangeAdoption)
+	authorities := make([]accounts.Address, 0, len(j.pendingDelegations))
+	authorities = slices.AppendSeq(authorities, maps.Keys(j.pendingDelegations))
+	// Write in address order so tracing is deterministic.
+	slices.SortFunc(authorities, accounts.Address.Cmp)
+	for _, authority := range authorities {
+		delegate := j.pendingDelegations[authority]
+		if err := ts.SetCode(authority, types.AddressToECDSADisabledDelegation(delegate), tracing.CodeChangeSelfDelegation); err != nil {
+			return err
+		}
+		j.pendingDelegationChange(authority, delegate)
+		delete(j.pendingDelegations, authority)
+	}
+	return nil
 }
 
 // writeCodeCells records code as this tx's Code, CodeHash and CodeSize writes, or
 // drops those writes when the code is unchanged.
-func (ts *TransactionState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool, reason tracing.CodeChangeReason) {
+func (ts *TransactionState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool) {
 	if unchanged {
 		ts.writes.DelCode(addr)
 		ts.writes.DelCodeHash(addr)
 		ts.writes.DelCodeSize(addr)
 		return
 	}
-	ts.recordWriteCode(addr, code, reason)
+	ts.recordWriteCode(addr, code)
 	ts.recordWriteCodeHash(addr, code.Hash)
 	ts.recordWriteCodeSize(addr, code.Len())
 }
 
 // journalCodeChange journals a code change and calls the tracing hooks.
-func (ts *TransactionState) journalCodeChange(addr accounts.Address, prevHash accounts.CodeHash, prevCode []byte, code accounts.Code, wasCommited bool, reason tracing.CodeChangeReason) {
-	entry := ts.journal.codeChange(addr, prevCode, prevHash, wasCommited)
-	// aux is the reason a revert restores the prev code with — the prev write's own
-	// representation (still on its cell here, before this write overwrites it), not
-	// this write's reason. Reverting a SETCODEFROM adoption onto a normal (bytes) prev
-	// must restore it as normal; re-tagging it adoption records a hash in the BAL.
-	restoreReason := tracing.CodeChangeUnspecified
-	if vw, ok := ts.writes.GetCode(addr); ok {
-		restoreReason = vw.CodeReason
-	}
-	entry.aux = uint64(restoreReason)
+func (ts *TransactionState) journalCodeChange(addr accounts.Address, prev, code accounts.Code, reason tracing.CodeChangeReason) {
+	_, hadWrite := ts.writes.GetCode(addr)
+	entry := ts.journal.codeChange(addr, prev, !hadWrite)
 	if tracker, ok := ts.stateReader.(codeChangeTracker); ok {
 		if undo := tracker.OnCodeChange(code); undo != nil {
 			if entry.extra == nil {
-				entry.extra = &journalExtra{prevhash: accounts.EmptyCodeHash}
+				entry.extra = &journalExtra{prevCode: accounts.EmptyCode}
 			}
 			entry.extra.undoCodeChange = undo
 		}
 	}
 	if ts.tracingHooks != nil && ts.tracingHooks.OnCodeChangeV2 != nil {
-		ts.tracingHooks.OnCodeChangeV2(addr, prevHash, prevCode, code.Hash, code.Bytes, reason)
+		ts.tracingHooks.OnCodeChangeV2(addr, prev.Hash, prev.Bytes, code.Hash, code.Bytes, reason)
 	} else if ts.tracingHooks != nil && ts.tracingHooks.OnCodeChange != nil {
-		ts.tracingHooks.OnCodeChange(addr, prevHash, prevCode, code.Hash, code.Bytes)
+		ts.tracingHooks.OnCodeChange(addr, prev.Hash, prev.Bytes, code.Hash, code.Bytes)
 	}
 }
 
@@ -1575,8 +1598,8 @@ func (ts *TransactionState) setCreatedCode(addr accounts.Address, code accounts.
 	if prev.Hash == code.Hash && bytes.Equal(prev.Bytes, code.Bytes) {
 		return nil
 	}
-	ts.journalCodeChange(addr, prev.Hash, prev.Bytes, code, !hadCode, reason)
-	ts.writeCodeCells(addr, code, code.Hash == prev.Hash, reason)
+	ts.journalCodeChange(addr, prev, code, reason)
+	ts.writeCodeCells(addr, code, code.Hash == prev.Hash)
 	return nil
 }
 
@@ -1629,7 +1652,7 @@ func (ts *TransactionState) writeCode(addr accounts.Address, code accounts.Code,
 	// Pass seed.Hash (the actual previous code's hash), not baseCodeHash (the
 	// CodeHashPath cell, which can lag this tx's own Code write), so a revert restores
 	// exactly what the materialized path restored.
-	ts.journalCodeChange(addr, seed.Hash, seed.Bytes, code, !ts.hasWrite(addr, CodePath, accounts.NilKey), reason)
+	ts.journalCodeChange(addr, seed, code, reason)
 	// Skip when the new code matches either the value seen by this SetCode call
 	// (revert to in-tx base) or the pre-tx original (cumulative net-zero, e.g. an
 	// EIP-7702 delegate-then-reset in the same tx). The net-zero case is disabled
@@ -1646,7 +1669,7 @@ func (ts *TransactionState) writeCode(addr accounts.Address, code accounts.Code,
 				ts.blockNum, ts.txIndex, ts.version, addr, code.Hash, baseCodeHash, len(code.Bytes))
 		}
 	}
-	ts.writeCodeCells(addr, code, unchanged, reason)
+	ts.writeCodeCells(addr, code, unchanged)
 	return nil
 }
 
@@ -1719,7 +1742,7 @@ func (ts *TransactionState) SetStorage(addr accounts.Address, storage Storage) e
 		return err
 	}
 	if code.Len() > 0 {
-		ts.writeCodeCells(addr, code, false, tracing.CodeChangeUnspecified)
+		ts.writeCodeCells(addr, code, false)
 	}
 	// The own-createContract cell gives the account fresh storage and code: a slot or
 	// code without a newer cell reads empty, so the code is written again above. This is
@@ -1839,7 +1862,7 @@ func (ts *TransactionState) IsNewContract(addr accounts.Address) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, delegated := types.ParseDelegation(code)
+	_, delegated := types.ParseDelegationForExecution(code, false)
 	return !delegated, nil
 }
 
@@ -1863,8 +1886,14 @@ func (ts *TransactionState) SetTransientState(addr accounts.Address, key *Transi
 	ts.transientStorage.Set(ts.journal, addr, key, value)
 }
 
+// HasTransientSlots reports whether addr has any allocated transient slots.
+// A cleared or reverted slot can remain allocated with a zero value.
+func (ts *TransactionState) HasTransientSlots(addr accounts.Address) bool {
+	return ts.transientStorage[addr] != nil
+}
+
 // GetTransientState gets transient storage for a given account.
-func (ts *TransactionState) GetTransientState(addr accounts.Address, key TransientKey) uint256.Int {
+func (ts *TransactionState) GetTransientState(addr accounts.Address, key *TransientKey) uint256.Int {
 	return ts.transientStorage.Get(addr, key)
 }
 
@@ -2158,8 +2187,8 @@ func (ts *TransactionState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet,
 		return nil, errors.New("FinalizedWrites: SetNoOrigins marked this run as never finalized, so it collected no origins")
 	}
 	// Publish this tx's cold-read committed origins to the versionMap before EIP-161
-	// composition below reads it (encodeExistingEmptyRemovals builds a versionMap-backed
-	// account view). Every FinalizedWrites caller is covered here, so no read path needs
+	// composition below reads it (encodeExistingEmptyRemovals reads the pre-tx account
+	// fields). Every FinalizedWrites caller is covered here, so no read path needs
 	// to remember to publish separately.
 	ts.PublishOrigins()
 	writes := ts.writes.Finalize()
@@ -2232,7 +2261,7 @@ func (ts *TransactionState) publishCreateDestructAsBalances(writes *WriteSet) ma
 	return replaced
 }
 
-// createdSelfDestructEmpty decides emptiness without an account view for an account this tx created as a contract
+// createdSelfDestructEmpty decides emptiness without a state read for an account this tx created as a contract
 // and really self-destructed: the create collision rule means it had nonce 0 and no code before the tx, so its
 // balance write is the only field left to check.
 func createdSelfDestructEmpty(writes *WriteSet, realSelfDestruct map[accounts.Address]struct{}, addr accounts.Address) (empty, known bool) {
@@ -2266,25 +2295,7 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 			}
 			continue
 		}
-		view := NewVersionedAccountView(addr, ts.txIndex, ts.blockState.VersionMap, ts.stateReader)
-		if err := view.Err(); err != nil {
-			// A failed base read zeroes the composed fields, which would read as
-			// an EIP-161 empty and delete a live account. Surface the error and
-			// leave the account's writes intact instead.
-			ts.RecordStateReadError(err)
-			continue
-		}
-		bal, nonce, codeHash := view.GetBalance(), view.GetNonce(), view.GetCodeHash()
-		if w, ok := writes.GetBalance(addr); ok {
-			bal = w.Val
-		}
-		if w, ok := writes.GetNonce(addr); ok {
-			nonce = w.Val
-		}
-		if w, ok := writes.GetCodeHash(addr); ok {
-			codeHash = w.Val
-		}
-		if !bal.IsZero() || nonce != 0 || !codeHash.IsEmpty() {
+		if !ts.endsEmpty(addr, writes) {
 			continue
 		}
 		// Clear the whole account footprint, not just the fields: a surviving ValuesPath
@@ -2299,6 +2310,31 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 			writes.SetEmptyRemoval(addr, ts.Version())
 		}
 	}
+}
+
+func (ts *TransactionState) endsEmpty(addr accounts.Address, writes *WriteSet) bool {
+	bal, hasBal := writes.GetBalance(addr)
+	nonce, hasNonce := writes.GetNonce(addr)
+	codeHash, hasCodeHash := writes.GetCodeHash(addr)
+	if (hasBal && !bal.Val.IsZero()) || (hasNonce && nonce.Val != 0) || (hasCodeHash && !codeHash.Val.IsEmpty()) {
+		return false
+	}
+	if !hasCodeHash {
+		if h, _, _, err := readCodeHash(ts, addr, false); err != nil || !h.IsEmpty() {
+			return false
+		}
+	}
+	if !hasNonce {
+		if n, _, _, err := readNonce(ts, addr); err != nil || n != 0 {
+			return false
+		}
+	}
+	if !hasBal {
+		if b, _, _, err := readBalance(ts, addr); err != nil || !b.IsZero() {
+			return false
+		}
+	}
+	return true
 }
 
 // withholdCreatedEmptyAccounts drops the writes of accounts the tx observed as absent
@@ -2690,17 +2726,16 @@ func (ts *TransactionState) recordWriteCreateContract(addr accounts.Address, val
 	traceWrite(ts, vw)
 }
 
-func (ts *TransactionState) recordWriteCode(addr accounts.Address, val accounts.Code, reason tracing.CodeChangeReason) {
+func (ts *TransactionState) recordWriteCode(addr accounts.Address, val accounts.Code) {
 	ts.MarkAddressAccess(addr, true)
 	if vw, ok := ts.writes.GetCode(addr); ok {
 		vw.Version = ts.Version()
 		vw.Val = val
-		vw.CodeReason = reason
 		traceWrite(ts, vw)
 		return
 	}
 	vw := ts.writes.newVWCode()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: CodePath, Version: ts.Version(), CodeReason: reason}
+	vw.WriteHeader = WriteHeader{Address: addr, Path: CodePath, Version: ts.Version()}
 	vw.Val = val
 	ts.writes.SetCode(addr, vw)
 	traceWrite(ts, vw)
