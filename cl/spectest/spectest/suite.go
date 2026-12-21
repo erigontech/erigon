@@ -14,7 +14,7 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 	cases, err := ReadTestCases(root)
 	require.NoError(t, err, "reading cases")
 	runLevel(t, cases, 0, func(t *testing.T, value TestCase) {
-		if value.ForkPhaseName == "whisk" || value.ForkPhaseName == "eip7594" || value.ForkPhaseName == "heze" {
+		if value.ForkPhaseName == "whisk" || value.ForkPhaseName == "eip7594" {
 			t.Skipf("skipping %s", value.ForkPhaseName)
 		}
 		t.Run(value.CaseName, func(t *testing.T) {

@@ -28,6 +28,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
@@ -93,25 +94,27 @@ func (api *ErigonImpl) GetLogsByHash(ctx context.Context, hash common.Hash) ([]t
 	return logs, nil
 }
 
-// logRangeLatestOnly resolves a filter range where the only negative tag accepted for
-// FromBlock/ToBlock is "latest"; other tags (pending, safe, finalized) are rejected.
-func logRangeLatestOnly(tx kv.Tx, crit filters.FilterCriteria) (begin, end uint64, err error) {
+// logRangeLatestOrEarliest resolves a filter range where the only tags accepted for
+// FromBlock/ToBlock are "latest" and "earliest"; other tags (pending, safe,
+// finalized) are rejected.
+func logRangeLatestOrEarliest(ctx context.Context, tx kv.Tx, br dbservices.FullBlockReader, crit filters.FilterCriteria) (begin, end uint64, err error) {
 	latest, err := rpchelper.GetLatestBlockNumber(tx)
 	if err != nil {
 		return 0, 0, err
 	}
-	begin, err = resolveLogBound(crit.FromBlock, 0, latest, "FromBlock")
+	earliest := func() (uint64, error) { return rpchelper.ResolveEarliestBlock(ctx, tx, br) }
+	begin, err = resolveLogBound(crit.FromBlock, 0, latest, earliest, "FromBlock")
 	if err != nil {
 		return 0, 0, err
 	}
-	end, err = resolveLogBound(crit.ToBlock, latest, latest, "ToBlock")
+	end, err = resolveLogBound(crit.ToBlock, latest, latest, earliest, "ToBlock")
 	if err != nil {
 		return 0, 0, err
 	}
 	return begin, end, nil
 }
 
-func resolveLogBound(bound *big.Int, def, latest uint64, name string) (uint64, error) {
+func resolveLogBound(bound *big.Int, def, latest uint64, earliest func() (uint64, error), name string) (uint64, error) {
 	switch {
 	case bound == nil:
 		return def, nil
@@ -119,6 +122,8 @@ func resolveLogBound(bound *big.Int, def, latest uint64, name string) (uint64, e
 		return bound.Uint64(), nil
 	case bound.IsInt64() && bound.Int64() == int64(rpc.LatestBlockNumber):
 		return latest, nil
+	case bound.IsInt64() && bound.Int64() == int64(rpc.EarliestBlockNumber):
+		return earliest()
 	default:
 		return 0, &rpc.CustomError{Message: fmt.Sprintf("negative value for %s: %v", name, bound), Code: rpc.ErrCodeInvalidParams}
 	}
@@ -137,6 +142,7 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 		return nil, beginErr
 	}
 	defer tx.Rollback()
+	tx = rpchelper.PinToOverlay(tx, nil)
 
 	if crit.BlockHash != nil {
 		number, err := api.BaseAPI.resolveLogsBlockHash(ctx, tx, *crit.BlockHash)
@@ -146,7 +152,7 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 		begin, end = number, number
 	} else {
 		var err error
-		begin, end, err = logRangeLatestOnly(tx, crit)
+		begin, end, err = logRangeLatestOrEarliest(ctx, tx, api._blockReader, crit)
 		if err != nil {
 			return nil, err
 		}
@@ -219,7 +225,7 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		begin = number
 		end = number
 	} else {
-		begin, end, err = logRangeLatestOnly(tx, crit)
+		begin, end, err = logRangeLatestOrEarliest(ctx, tx, api._blockReader, crit)
 		if err != nil {
 			return nil, err
 		}
@@ -292,6 +298,7 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 
 	var blockHash common.Hash
 	var header *types.Header
+	var block *types.Block
 	var blockCount, timestamp uint64
 	checkRange := api.checkPruneBlocksRange
 	// Block-count queries must not return a partial block when older
@@ -322,11 +329,8 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 					return nil, err
 				}
 			}
-			if header, err = api._blockReader.HeaderByNumber(ctx, tx, blockNum); err != nil {
+			if header, block, err = api.logHeader(ctx, tx, blockNum); err != nil {
 				return nil, err
-			}
-			if header == nil {
-				return nil, fmt.Errorf("header not found: %d", blockNum)
 			}
 			blockHash = header.Hash()
 			timestamp = header.Time
@@ -334,12 +338,9 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		if isSystemTxn {
 			continue
 		}
-		txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, txIndex)
+		txn, err := api.logTxn(ctx, tx, blockNum, txIndex, block)
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("transaction not found at block %d, index %d", blockNum, txIndex)
 		}
 
 		if rangeErr != nil && logOptions.LogCount != 0 {

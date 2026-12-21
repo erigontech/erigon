@@ -34,6 +34,8 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -856,6 +858,68 @@ func TestFeeHistoryEmpty(t *testing.T) {
 	got, err := jsonstream.Marshal(result)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"oldestBlock":"0x0","baseFeePerGas":[],"gasUsedRatio":[]}`, string(got))
+}
+
+func TestFeeHistoryRemoteHeaderRange(t *testing.T) {
+	m := newLogsTestModule(t)
+	chain, err := m.GenerateChain(3, logTopicAt(t, 1, common.Hash{1}))
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	db, _ := remoteHistoryDB(t, m.DB)
+	base := NewBaseApi(nil, m.StateCache, rpcdaemonBlockReader(t, m, true), m.Engine, nil)
+	hash := chain.Blocks[1].Hash()
+	perBlock := fmt.Errorf("unexpected per-block header read")
+	reader := base._blockReader
+	for i, block := range chain.Blocks {
+		base._blockReader = failHeaderReadBlockReader{FullBlockReader: base._blockReader, blockNumber: uint64(i + 1), hash: block.Hash(), err: perBlock}
+	}
+	local := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	want, err := local.FeeHistory(t.Context(), 3, 3, nil)
+	require.NoError(t, err)
+	require.Len(t, want.GasUsedRatio, 3)
+	api := newEthApiForTest(base, db, nil, nil)
+	got, err := api.FeeHistory(t.Context(), 3, 3, nil)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	again, err := api.FeeHistory(t.Context(), 1, 2, nil)
+	require.NoError(t, err)
+	require.Equal(t, want.GasUsedRatio[1:2], again.GasUsedRatio)
+	writeSibling := func(extra byte) common.Hash {
+		t.Helper()
+		h := chain.Blocks[0].Header()
+		h.Extra = []byte{extra}
+		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+			return rawdb.WriteHeader(tx, h)
+		}))
+		return h.Hash()
+	}
+	writeSibling(1)
+	got, err = newEthApiForTest(base, db, nil, nil).FeeHistory(t.Context(), 3, 3, nil)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	extra := []common.Hash{writeSibling(2), writeSibling(3), writeSibling(4)}
+	_, err = newEthApiForTest(base, db, nil, nil).FeeHistory(t.Context(), 3, 3, nil)
+	require.ErrorIs(t, err, perBlock)
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, h := range extra {
+			rawdb.DeleteHeader(tx, h, 1)
+		}
+		return nil
+	}))
+
+	base._blockReader = reader
+	for _, body := range [][]byte{{0xff}, nil} {
+		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+			if body == nil {
+				rawdb.DeleteBody(tx, hash, 2)
+				return nil
+			}
+			return tx.Put(kv.BlockBody, dbutils.BlockBodyKey(2, hash), body)
+		}))
+		got, err = newEthApiForTest(base, db, nil, nil).FeeHistory(t.Context(), 3, 3, nil)
+		require.NoError(t, err)
+		require.Equal(t, want.GasUsedRatio[:1], got.GasUsedRatio)
+	}
 }
 
 func TestFeeHistoryHugeBlockCount(t *testing.T) {

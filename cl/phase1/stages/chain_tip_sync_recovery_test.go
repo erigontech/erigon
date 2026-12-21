@@ -459,13 +459,57 @@ func TestChainTipSyncVerifiesStoredGloasPayloadWhileBehind(t *testing.T) {
 	require.False(t, found)
 
 	targetSlot := headBlock.Block.Slot + 1
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	err = chainTipSync(ctx, log.Root(), cfg, Args{seenSlot: targetSlot - 1, targetSlot: targetSlot})
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		err = chainTipSync(ctx, log.Root(), cfg, Args{seenSlot: targetSlot - 1, targetSlot: targetSlot})
 
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
 	require.Equal(t, 1, engine.newPayloadCalls)
 	require.True(t, cfg.forkChoice.IsPayloadVerified(headRoot))
+}
+
+// expiringContext is expired, but contexts derived from it are never notified.
+type expiringContext struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c *expiringContext) Done() <-chan struct{} { return c.done }
+
+func (c *expiringContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *expiringContext) AfterFunc(func()) func() bool { return func() bool { return false } }
+
+func TestChainTipSyncReportsTimeoutWhenFetchEndsFirst(t *testing.T) {
+	cfg, graph, headRoot, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	targetSlot := graph.parents[headRoot].Block.Slot + 2
+	synctest.Test(t, func(t *testing.T) {
+		ctx := &expiringContext{Context: context.Background(), done: make(chan struct{})}
+		fetch := &chainTipFetch{
+			blocks: make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock]),
+			cancel: func() {},
+		}
+		cfg.pendingTipFetch = fetch
+		time.AfterFunc(time.Second, func() {
+			close(ctx.done)
+			close(fetch.blocks)
+		})
+
+		started := time.Now()
+		err := chainTipSync(ctx, log.Root(), cfg, Args{seenSlot: targetSlot - 1, targetSlot: targetSlot})
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Less(t, time.Since(started), chainTipTimeout)
+	})
 }
 
 func TestChainTipSyncRecoversExecutionWhileSafeUpdatePending(t *testing.T) {
@@ -1949,6 +1993,7 @@ func TestChainTipBatchSwitchesHeadToTheHeavierFetchedBranch(t *testing.T) {
 	head, _, err := f.cfg.forkChoice.GetHead(nil)
 	require.NoError(t, err)
 	require.Equal(t, ownRoot, head, "the fetched branch has no votes yet")
+	f.tickTo(tip.Block.Slot + 1)
 	require.Equal(t, tipRoot, vote(tipRoot, tip.Block.Slot))
 }
 

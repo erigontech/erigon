@@ -574,6 +574,11 @@ type gloasHistoricalStateFixture struct {
 
 func seedGloasHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slot uint64) *gloasHistoricalStateFixture {
 	t.Helper()
+	return seedHistoricalState(t, cfg, slot, clparams.GloasVersion)
+}
+
+func seedHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slot uint64, version clparams.StateVersion) *gloasHistoricalStateFixture {
+	t.Helper()
 	require.Zero(t, slot%cfg.SlotsPerEpoch)
 
 	genesisState, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
@@ -629,7 +634,7 @@ func seedGloasHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slo
 	expectedPtcWindow.Get(2).Set(5, 42)
 
 	slotData := &state_accessors.SlotData{
-		Version:                      clparams.GloasVersion,
+		Version:                      version,
 		ValidatorLength:              numValidators,
 		Eth1Data:                     genesisState.Eth1Data(),
 		Eth1DepositIndex:             genesisState.Eth1DepositIndex(),
@@ -651,7 +656,7 @@ func seedGloasHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slo
 		HistoricalRootsLength:       0,
 		ProposerLookahead:           solid.NewUint64VectorSSZ(int((1 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch)),
 		BeaconConfig:                cfg,
-		Version:                     clparams.GloasVersion,
+		Version:                     version,
 	}
 
 	var slotDataBuf bytes.Buffer
@@ -666,7 +671,7 @@ func seedGloasHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slo
 	genesisKey := base_encoding.Encode64ToBytes4(0)
 	dumpKey := base_encoding.Encode64ToBytes4(slot - slot%clparams.SlotsPerDump)
 
-	block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+	block := cltypes.NewSignedBeaconBlock(cfg, version)
 	block.Block.Slot = slot
 	block.Block.ProposerIndex = 0
 	block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
@@ -950,4 +955,316 @@ func validatorLeafRoots(t *testing.T, validators *solid.ValidatorSet) [][32]byte
 		roots[i] = root
 	}
 	return roots
+}
+
+func TestReadHistoricalState_HezePQRegistrations(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0
+	slot := cfg.SlotsPerEpoch
+	fixture := seedHistoricalState(t, &cfg, slot, clparams.HezeVersion)
+
+	expected := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	expected.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 3, PQData: common.Bytes80{1}})
+	expected.Builders.Append(&solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{2}, PQData: common.Bytes40{3}})
+
+	tx, err := fixture.db.BeginRw(context.Background())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	genesisKey := base_encoding.Encode64ToBytes4(0)
+	buildersSSZ, err := fixture.expectedBuilders.EncodeSSZ(nil)
+	require.NoError(t, err)
+	bpwSSZ, err := fixture.expectedBPW.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, tx.Put(kv.BuildersDump, genesisKey, compressRawSSZ(t, buildersSSZ)))
+	require.NoError(t, tx.Put(kv.Builders, base_encoding.Encode64ToBytes4(slot), encodeBuildersRow(t, fixture.expectedBuilders, fixture.expectedBuilders)))
+	require.NoError(t, tx.Put(kv.BuilderPendingWithdrawalsDump, genesisKey, compressRawSSZ(t, bpwSSZ)))
+	require.NoError(t, tx.Put(kv.PayloadExpectedWithdrawalsDump, genesisKey, compressRawSSZ(t, nil)))
+	require.NoError(t, tx.Put(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot-1), pqRow(t, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow, expected)))
+	require.NoError(t, tx.Commit())
+
+	roTx, err := fixture.db.BeginRo(context.Background())
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	reconstructed, err := fixture.reader.ReadHistoricalState(context.Background(), roTx, slot)
+	require.NoError(t, err)
+	require.Equal(t, clparams.HezeVersion, reconstructed.Version())
+	wantValidators, err := expected.Validators.HashSSZ()
+	require.NoError(t, err)
+	gotValidators, err := reconstructed.GetValidatorPQRegistrations().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantValidators, gotValidators)
+	wantBuilders, err := expected.Builders.HashSSZ()
+	require.NoError(t, err)
+	gotBuilders, err := reconstructed.GetBuilderPQRegistrations().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantBuilders, gotBuilders)
+}
+
+func TestReadPQRegistrationsMissingRow(t *testing.T) {
+	getter := mockGetValFn(map[string]map[string][]byte{})
+	out := solid.NewPQRegistrations(clparams.MainnetBeaconConfig.ValidatorRegistryLimit, clparams.MainnetBeaconConfig.BuilderRegistryLimit)
+	err := ReadPQRegistrations(getter, 5, out)
+	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+}
+
+func TestReadPQRegistrationsRejectsNonCanonicalOffsets(t *testing.T) {
+	raw := make([]byte, 8+solid.SizeValidatorPQRegistration)
+	binary.LittleEndian.PutUint32(raw[0:], uint32(len(raw)))
+	binary.LittleEndian.PutUint32(raw[4:], uint32(len(raw)))
+	getter := mockGetValFn(map[string]map[string][]byte{
+		kv.PQRegistrations: {string(base_encoding.Encode64ToBytes4(0)): pqRawRow(t, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow, raw)},
+	})
+	out := solid.NewPQRegistrations(clparams.MainnetBeaconConfig.ValidatorRegistryLimit, clparams.MainnetBeaconConfig.BuilderRegistryLimit)
+	require.Error(t, ReadPQRegistrations(getter, 0, out))
+}
+
+func TestReadPQRegistrationsFailsOnOldestBadDiffBeforeDecompressingLater(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	base := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	base.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
+	growsWithoutWrites := make([]byte, 16)
+	binary.LittleEndian.PutUint32(growsWithoutWrites, 5)
+	getter := mockGetValFn(map[string]map[string][]byte{
+		kv.PQRegistrations: {
+			string(base_encoding.Encode64ToBytes4(0)): pqRow(t, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow, base),
+			string(base_encoding.Encode64ToBytes4(1)): pqRawRow(t, base_encoding.PQRegistrationsRowDiff, 0, growsWithoutWrites),
+			string(base_encoding.Encode64ToBytes4(2)): append(base_encoding.AppendPQRegistrationsRowHeader(nil, base_encoding.PQRegistrationsRowDiff, 1), 0xff, 0xff),
+		},
+	})
+	err := ReadPQRegistrations(getter, 2, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
+	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+	require.ErrorContains(t, err, "diff row at slot 1")
+	require.NotContains(t, err.Error(), "slot 2")
+}
+
+func pqRawRow(t *testing.T, kind byte, previousSlot uint64, payload []byte) []byte {
+	t.Helper()
+	return append(base_encoding.AppendPQRegistrationsRowHeader(nil, kind, previousSlot), compressRawSSZ(t, payload)...)
+}
+
+func pqRow(t *testing.T, kind byte, previousSlot uint64, lists *solid.PQRegistrations) []byte {
+	t.Helper()
+	raw, err := lists.EncodeSSZ(nil)
+	require.NoError(t, err)
+	return pqRawRow(t, kind, previousSlot, raw)
+}
+
+func pqDiffRow(t *testing.T, previousSlot uint64, pre, post *solid.PQRegistrations) []byte {
+	t.Helper()
+	payload, err := base_encoding.EncodePQRegistrationsDiff(pre, post)
+	require.NoError(t, err)
+	return pqRawRow(t, base_encoding.PQRegistrationsRowDiff, previousSlot, payload)
+}
+
+func copyPQLists(t *testing.T, p *solid.PQRegistrations) *solid.PQRegistrations {
+	t.Helper()
+	raw, err := p.EncodeSSZ(nil)
+	require.NoError(t, err)
+	cpy := solid.NewPQRegistrations(uint64(p.Validators.Cap()), uint64(p.Builders.Cap()))
+	require.NoError(t, cpy.DecodeSSZ(raw, 0))
+	return cpy
+}
+
+func TestReadPQRegistrationsAppliesDiffsOnFullRow(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	newLists := func() *solid.PQRegistrations {
+		return solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	}
+	validator := func(index uint64, data byte) *solid.ValidatorPQRegistration {
+		r := &solid.ValidatorPQRegistration{ValidatorIndex: index}
+		r.PQData[0] = data
+		return r
+	}
+	builder := func(pubkey byte) *solid.BuilderPQRegistration {
+		return &solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{pubkey}, PQData: common.Bytes40{1}}
+	}
+
+	// slot -> lists live at that slot; the row stored at the slot is a full row for slot 0 and a diff otherwise.
+	live := map[uint64]*solid.PQRegistrations{}
+	cur := newLists()
+	cur.Validators.Append(validator(1, 1))
+	cur.Validators.Append(validator(2, 1))
+	cur.Validators.Append(validator(3, 1))
+	cur.Builders.Append(builder(1))
+	live[0] = copyPQLists(t, cur)
+	edits := map[uint64]func(l *solid.PQRegistrations){
+		2: func(l *solid.PQRegistrations) { l.Validators.Append(validator(9, 1)) },
+		4: func(l *solid.PQRegistrations) { l.Validators.Set(0, validator(1, 2)) },
+		5: func(l *solid.PQRegistrations) {
+			l.Validators.Set(1, l.Validators.Get(l.Validators.Len()-1))
+			l.Validators.Truncate(l.Validators.Len() - 1)
+		},
+		7: func(l *solid.PQRegistrations) { l.Builders.Append(builder(4)) },
+		8: func(l *solid.PQRegistrations) { l.Validators.Set(0, validator(1, 3)) },
+	}
+	rows := map[string][]byte{string(base_encoding.Encode64ToBytes4(0)): pqRow(t, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow, cur)}
+	previousRow := uint64(0)
+	for slot := uint64(1); slot <= 9; slot++ {
+		if edit := edits[slot]; edit != nil {
+			prev := copyPQLists(t, cur)
+			edit(cur)
+			rows[string(base_encoding.Encode64ToBytes4(slot))] = pqDiffRow(t, previousRow, prev, cur)
+			previousRow = slot
+		}
+		live[slot] = copyPQLists(t, cur)
+	}
+	getter := mockGetValFn(map[string]map[string][]byte{kv.PQRegistrations: rows})
+
+	for slot, want := range live {
+		got := newLists()
+		require.NoError(t, ReadPQRegistrations(getter, slot, got), "slot %d", slot)
+		wantRaw, err := want.EncodeSSZ(nil)
+		require.NoError(t, err)
+		gotRaw, err := got.EncodeSSZ(nil)
+		require.NoError(t, err)
+		require.Equal(t, wantRaw, gotRaw, "slot %d", slot)
+	}
+}
+
+func TestReadPQRegistrationsDiffWithoutFullRow(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	pre := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	post := copyPQLists(t, pre)
+	post.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
+	getter := mockGetValFn(map[string]map[string][]byte{
+		kv.PQRegistrations: {string(base_encoding.Encode64ToBytes4(3)): pqDiffRow(t, base_encoding.PQRegistrationsNoPreviousRow, pre, post)},
+	})
+	err := ReadPQRegistrations(getter, 5, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
+	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+}
+
+func TestReadPQRegistrationsNamesTheSlotOfACorruptDiff(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	empty := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	one := copyPQLists(t, empty)
+	one.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
+	corrupt := map[string][]byte{
+		"invalid diff layout": pqRawRow(t, base_encoding.PQRegistrationsRowDiff, 1, []byte{1, 2, 3}),
+		"invalid compression": append(base_encoding.AppendPQRegistrationsRowHeader(nil, base_encoding.PQRegistrationsRowDiff, 1), 1, 2, 3),
+	}
+	for name, row := range corrupt {
+		t.Run(name, func(t *testing.T) {
+			getter := mockGetValFn(map[string]map[string][]byte{
+				kv.PQRegistrations: {
+					string(base_encoding.Encode64ToBytes4(0)): pqRow(t, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow, empty),
+					string(base_encoding.Encode64ToBytes4(1)): pqDiffRow(t, 0, empty, one),
+					string(base_encoding.Encode64ToBytes4(2)): row,
+					string(base_encoding.Encode64ToBytes4(3)): pqDiffRow(t, 2, empty, one),
+				},
+			})
+			err := ReadPQRegistrations(getter, 4, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
+			require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+			require.ErrorContains(t, err, "diff row at slot 2")
+		})
+	}
+}
+
+func TestReadPQRegistrationsRejectsUnknownRowKind(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	getter := mockGetValFn(map[string]map[string][]byte{
+		kv.PQRegistrations: {
+			string(base_encoding.Encode64ToBytes4(0)): {0xFF, 1, 2, 3},
+		},
+	})
+	err := ReadPQRegistrations(getter, 0, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
+	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+}
+
+func TestReadPQRegistrationsClassifiesCorruptFullRows(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	empty := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	post := copyPQLists(t, empty)
+	post.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
+	diff := pqDiffRow(t, 0, empty, post)
+
+	fullRows := map[string][]byte{
+		"invalid compression": append(base_encoding.AppendPQRegistrationsRowHeader(nil, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow), 1, 2, 3),
+		"invalid SSZ":         pqRawRow(t, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow, []byte{1, 2, 3}),
+	}
+	for name, full := range fullRows {
+		for _, withDiff := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/diff=%t", name, withDiff), func(t *testing.T) {
+				rows := map[string][]byte{string(base_encoding.Encode64ToBytes4(0)): full}
+				if withDiff {
+					rows[string(base_encoding.Encode64ToBytes4(1))] = diff
+				}
+				getter := mockGetValFn(map[string]map[string][]byte{kv.PQRegistrations: rows})
+				err := ReadPQRegistrations(getter, 1, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
+				require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+				require.ErrorContains(t, err, "slot 0")
+			})
+		}
+	}
+}
+
+func TestReadPQRegistrationsRejectsBrokenChain(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	const dump = clparams.SlotsPerDump
+	cur := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	cur.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
+	rows := map[string][]byte{string(base_encoding.Encode64ToBytes4(dump)): pqRow(t, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow, cur)}
+	for slot := uint64(dump + 1); slot <= dump+3; slot++ {
+		prev := copyPQLists(t, cur)
+		cur.Validators.Set(0, &solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes80{byte(slot)}})
+		rows[string(base_encoding.Encode64ToBytes4(slot))] = pqDiffRow(t, slot-1, prev, cur)
+	}
+	read := func(slot uint64) error {
+		getter := mockGetValFn(map[string]map[string][]byte{kv.PQRegistrations: rows})
+		return ReadPQRegistrations(getter, slot, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
+	}
+	require.NoError(t, read(dump+3))
+
+	delete(rows, string(base_encoding.Encode64ToBytes4(dump+2)))
+	require.NoError(t, read(dump+1), "the interval before the lost row is intact")
+	for _, slot := range []uint64{dump + 3, dump + 4} {
+		err := read(slot)
+		require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired, "slot %d", slot)
+		require.ErrorContains(t, err, fmt.Sprintf("slot %d", dump+3))
+		require.ErrorContains(t, err, fmt.Sprintf("slot %d", dump+2))
+	}
+	err := read(dump + 2)
+	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired, "the read slot is the lost row")
+	require.ErrorContains(t, err, fmt.Sprintf("slot %d", dump+3))
+	require.ErrorContains(t, err, fmt.Sprintf("slot %d", dump+1))
+
+	rows[string(base_encoding.Encode64ToBytes4(dump+2))] = pqDiffRow(t, dump+1, copyPQLists(t, cur), cur)
+	rows[string(base_encoding.Encode64ToBytes4(dump+3))] = []byte{0xFF, 1, 2, 3, 4, 5}
+	err = read(dump + 2)
+	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired, "the first row after the read slot is unreadable")
+	require.ErrorContains(t, err, fmt.Sprintf("slot %d", dump+3))
+}
+
+func TestReadPQRegistrationsRejectsUnreadableRowAfterGenesisRow(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	cur := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	rows := map[string][]byte{
+		string(base_encoding.Encode64ToBytes4(0)): pqRow(t, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow, cur),
+		string(base_encoding.Encode64ToBytes4(5)): {0xFF, 1, 2, 3, 4, 5},
+	}
+	getter := mockGetValFn(map[string]map[string][]byte{kv.PQRegistrations: rows})
+	err := ReadPQRegistrations(getter, 2, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
+	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
+}
+
+func TestReadPQRegistrationsRejectsLostLastDiffOfInterval(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	const dump = clparams.SlotsPerDump
+	cur := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	cur.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
+	rows := map[string][]byte{string(base_encoding.Encode64ToBytes4(dump)): pqRow(t, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow, cur)}
+	for slot := uint64(dump + 1); slot <= dump+2; slot++ {
+		prev := copyPQLists(t, cur)
+		cur.Validators.Set(0, &solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes80{byte(slot)}})
+		rows[string(base_encoding.Encode64ToBytes4(slot))] = pqDiffRow(t, slot-1, prev, cur)
+	}
+	rows[string(base_encoding.Encode64ToBytes4(2*dump))] = pqRow(t, base_encoding.PQRegistrationsRowFull, dump+2, cur)
+	delete(rows, string(base_encoding.Encode64ToBytes4(dump+2)))
+	for _, slot := range []uint64{dump + 2, dump + 100} {
+		getter := mockGetValFn(map[string]map[string][]byte{kv.PQRegistrations: rows})
+		err := ReadPQRegistrations(getter, slot, solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit))
+		require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired, "slot %d", slot)
+	}
 }

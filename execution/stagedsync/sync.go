@@ -59,6 +59,14 @@ type Timing struct {
 	took     time.Duration
 }
 
+// PruneCopy returns a copy whose RunPrune can run while s runs its stages.
+func (s *Sync) PruneCopy() *Sync {
+	c := *s
+	c.timings = nil
+	c.metricsCache = newMetricsCache()
+	return &c
+}
+
 func (s *Sync) Len() int {
 	return len(s.stages)
 }

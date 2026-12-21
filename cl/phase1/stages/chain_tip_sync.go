@@ -2198,5 +2198,9 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 		}
 		return nil
 	}
+	if err == nil {
+		// The fetch can end before importCtx sees that ctx is done.
+		return ctx.Err()
+	}
 	return err
 }
