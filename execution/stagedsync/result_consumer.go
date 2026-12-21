@@ -59,6 +59,16 @@ func (s *resultStream) publish(ctx context.Context, r applyResult, mustDeliver b
 	return nil
 }
 
+// queued reports whether a consumer has results it has not taken yet.
+func (s *resultStream) queued() bool {
+	for _, sink := range s.sinks {
+		if len(sink.ch) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // sendControl delivers an out-of-band message to a single named consumer,
 // blocking until it lands.
 func (s *resultStream) sendControl(name string, r applyResult) {

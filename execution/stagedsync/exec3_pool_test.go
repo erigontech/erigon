@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -218,6 +219,8 @@ func TestPoolDependencyChainRunsBoundedByNamedReruns(t *testing.T) {
 // "abort on an unfinished write" that the exec_discards_total{abort} metric counts.
 // Without the counter increment at that site, abortCount stays dead at zero.
 func TestPoolAbortCountsReadsOfUnfinishedWrites(t *testing.T) {
+	// Workers must speculate while the exec loop runs the lowest tx; with one P they cannot.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(max(4, runtime.GOMAXPROCS(0))))
 	var aborts atomic.Int64
 	poolOnAbort = func() { aborts.Add(1) }
 	t.Cleanup(func() { poolOnAbort = nil })
