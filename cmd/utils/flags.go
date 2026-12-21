@@ -1658,7 +1658,11 @@ func setDataDir(ctx *cli.Command, cfg *nodecfg.Config) error {
 
 	cfg.Dirs.Log = logging.LogDirPath(ctx)
 
-	cfg.MdbxPageSize = flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	pageSize, err := flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	if err != nil {
+		return err
+	}
+	cfg.MdbxPageSize = pageSize
 	if err := cfg.MdbxDBSizeLimit.UnmarshalText([]byte(ctx.String(DbSizeLimitFlag.Name))); err != nil {
 		return fmt.Errorf("failed to parse --%s: %w", DbSizeLimitFlag.Name, err)
 	}
