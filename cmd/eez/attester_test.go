@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -36,6 +37,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -311,6 +313,22 @@ func TestAttesterServesStatus(t *testing.T) {
 		}
 	}
 	require.Equal(t, []string{"eez.stream.opened", "eez.proof_signer.listening"}, names)
+	// A page whose name was made to resolve to the listener is refused.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+rpcAddr, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eez_attesterStatus"}`))
+	require.NoError(t, err)
+	req.Host = "example.com"
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+	require.Equal(t, http.StatusForbidden, res.StatusCode)
+}
+
+// TestAttesterRPCAddress: the JSON-RPC server listens on loopback only.
+func TestAttesterRPCAddress(t *testing.T) {
+	for _, addr := range []string{"0.0.0.0:0", ":0", "[::]:0", "192.0.2.1:0", "127.0.0.1"} {
+		require.ErrorContains(t, serveRPC(t.Context(), addr, eezrpc.NewAPI(), log.New()), "--rpc: ", addr)
+	}
 }
 
 // pemCert writes to dir name.pem and name.key, a certificate for 127.0.0.1
