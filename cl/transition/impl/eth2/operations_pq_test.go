@@ -49,12 +49,12 @@ func TestProcessRandaoPQMixesVRFSecret(t *testing.T) {
 	prevMix := common.Hash{0xaa}
 	require.NoError(t, s.SetRandaoMixAt(1, prevMix))
 	proof := bytes.Repeat([]byte{0x22}, clparams.VRFProofSize)
-	copy(proof, bytes.Repeat([]byte{0x11}, 32))
+	copy(proof, bytes.Repeat([]byte{0x11}, clparams.VRFProofChunkSize))
 
 	require.NoError(t, (&eth2.Impl{}).ProcessRandao(s, proof, 0))
 
 	domain := s.BeaconConfig().DomainRandao
-	want := sha256.Sum256(append(append(prevMix[:], proof[:32]...), domain[:]...))
+	want := sha256.Sum256(append(append(prevMix[:], proof[:clparams.VRFProofChunkSize]...), domain[:]...))
 	require.Equal(t, want, s.GetRandaoMixes(1))
 	require.Error(t, (&eth2.Impl{}).ProcessRandao(s, proof[:96], 0))
 }

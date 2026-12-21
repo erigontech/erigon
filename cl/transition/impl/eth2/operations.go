@@ -1628,7 +1628,7 @@ func (imp *impl) ProcessRandao(s abstract.BeaconState, reveal []byte, proposerIn
 			}
 		}
 		domain := s.BeaconConfig().DomainRandao
-		return s.SetRandaoMixAt(index, crypto.Sha256(randaoMixes[:], reveal[:length.Hash], domain[:]))
+		return s.SetRandaoMixAt(index, crypto.Sha256(randaoMixes[:], reveal[:clparams.VRFProofChunkSize], domain[:]))
 	}
 	randaoHash := crypto.Sha256(reveal)
 	mix := [32]byte{}
