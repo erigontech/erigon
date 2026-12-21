@@ -22,16 +22,16 @@ package leansphincs
 // WOTS+C parameters: chains of chainLength positions (4-bit digits) whose
 // digits must sum to targetSum, found by grinding a 4-byte counter.
 const (
-	chains      = 36
+	chains      = 40
 	chainLength = 16
-	targetSum   = 340
+	targetSum   = 375
 	counterLen  = 4
 
 	wotsSigSize = counterLen + chains*n
 )
 
 // digits are the chain positions a one-time key at (layer, tree, leaf) signs
-// for m under counter: the first 144 bits of Keccak-256(P || ADRSc || m ||
+// for m under counter: the first 160 bits of Keccak-256(P || ADRSc || m ||
 // counter), 4 bits each, most significant first.
 func (h *hasher) digits(layer byte, tree uint64, leaf uint32, m *node, counter []byte) (x [chains]byte, sum int) {
 	h.setAdrs(layer, tree, adrsEncoding, leaf, 0, 0)
