@@ -467,12 +467,12 @@ func TestPeerDasPruneBelowUpdatesEarliestAvailableSlot(t *testing.T) {
 		wantReadFloor  uint64
 	}{
 		{name: "advances", initial: 0, floor: 100, want: 100, wantReadFloor: 100},
-		{name: "advances to the lowest stored bucket above the floor", initial: 0, floor: 100, stored: 150, found: true, want: 150, wantReadFloor: 150},
+		{name: "advances to the lowest stored bucket above the floor", initial: 0, floor: 100, stored: 150, found: true, want: 150, wantReadFloor: 100},
 		{name: "ignores a stored bucket below the floor", initial: 0, floor: 100, stored: 50, found: true, want: 100, wantReadFloor: 100},
-		{name: "follows the lowest stored bucket down", initial: 300, floor: 100, stored: 150, found: true, want: 150, wantReadFloor: 150},
-		{name: "does not move backwards on a store error", initial: 100, floor: 50, storedErr: errors.New("readdir failed"), want: 100, wantReadFloor: 100},
+		{name: "follows the lowest stored bucket down", initial: 300, floor: 100, stored: 150, found: true, want: 150, wantReadFloor: 100},
+		{name: "does not move backwards on a store error", initial: 100, floor: 50, storedErr: errors.New("readdir failed"), want: 100, wantReadFloor: 50},
 		{name: "advances to the floor on a store error", initial: 0, floor: 100, storedErr: errors.New("readdir failed"), want: 100, wantReadFloor: 100},
-		{name: "zero floor resets to the lowest stored bucket", initial: 100, floor: 0, stored: 150, found: true, want: 150, wantReadFloor: 150},
+		{name: "zero floor resets to the lowest stored bucket", initial: 100, floor: 0, stored: 150, found: true, want: 150, wantReadFloor: 0},
 		{name: "store starting in bucket zero resets to zero", initial: 100, floor: 0, found: true, want: 0, wantReadFloor: 0},
 		{name: "empty store keeps the slot above a zero floor", initial: 100, floor: 0, want: 100, wantReadFloor: 0},
 		{name: "empty store does not move down to the floor", initial: 300, floor: 100, want: 300, wantReadFloor: 100},

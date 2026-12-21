@@ -288,7 +288,7 @@ func (s *dataColumnStorageImpl) ReadColumnSidecarByColumnIndex(ctx context.Conte
 		log.Warn("[blob_storage] discarding undecodable column sidecar", "slot", slot, "block_root", blockRoot.String(), "column", column, "err", err)
 		return nil, os.ErrNotExist
 	}
-	// BlockRoot and Slot are not part of SSZ schema, set them from parameters
+	// The SSZ schema has no BlockRoot, and Slot only from Gloas on, so set both from the parameters.
 	data.BlockRoot = blockRoot
 	data.Slot = slot
 	return data, nil

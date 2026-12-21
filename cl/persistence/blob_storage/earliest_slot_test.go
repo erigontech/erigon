@@ -906,8 +906,8 @@ func (f *readdirFailingFile) Readdir(n int) ([]os.FileInfo, error) {
 func TestEarliestStoredSlotKeepsTheColumnsFoundBeforeABucketListingFails(t *testing.T) {
 	mem := afero.NewMemMapFs()
 	s := newBatchHarness(t, mem).storage
-	writeLoose(t, s, common.Hash{1}, 35_123)
-	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), common.Hash{2}, batchTestSidecars(35_000, 0, 1)))
+	writeLoose(t, s, common.Hash{1}, 35_000)
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), common.Hash{2}, batchTestSidecars(35_123, 0, 1)))
 	writeLoose(t, s, common.Hash{3}, 45_500)
 
 	slot, found, err := newBatchHarness(t, &readdirFailingFs{Fs: mem, dir: "3"}).storage.EarliestStoredSlot()
@@ -937,4 +937,45 @@ func TestEarliestStoredSlotIgnoresPackedColumnsShadowedByUndecodableLooseFiles(t
 	}
 
 	requireEarliest(t, newBatchHarness(t, mem).storage, 38_000)
+}
+
+func TestEarliestStoredSlotDoesNotReadThePackOfARootWithAReadableLooseColumn(t *testing.T) {
+	failing := &readFailingOnceFs{Fs: afero.NewMemMapFs(), skipReads: 2, match: func(name string) bool { return strings.HasSuffix(name, packSuffix) }}
+	fs := newCountingFs(failing)
+	s := newBatchHarness(t, fs).storage
+	root := common.Hash{1}
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(35_123, 1, 2)))
+	writeLoose(t, s, root, 35_123)
+	failing.armed = true
+
+	requireEarliest(t, s, 35_123)
+	requireNoRescanFor(t, s, fs, 35_123)
+}
+
+type statFailingFs struct {
+	afero.Fs
+	prefix string
+}
+
+func (f *statFailingFs) Stat(name string) (os.FileInfo, error) {
+	if f.prefix != "" && strings.HasPrefix(name, f.prefix) {
+		return nil, syscall.EIO
+	}
+	return f.Fs.Stat(name)
+}
+
+func TestEarliestStoredSlotRetriesAfterALooseColumnFailsToStat(t *testing.T) {
+	fs := &statFailingFs{Fs: afero.NewMemMapFs()}
+	s := newBatchHarness(t, fs).storage
+	root := common.Hash{1}
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(35_123, 0, 1)))
+	writeLoose(t, s, common.Hash{2}, 38_000)
+	fs.prefix = "3/" + root.String()
+
+	requireEarliest(t, s, 38_000)
+	fs.prefix = ""
+	for range earliestRescanCalls - 1 {
+		requireEarliest(t, s, 38_000)
+	}
+	requireEarliest(t, s, 35_123)
 }
