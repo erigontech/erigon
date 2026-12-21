@@ -217,3 +217,26 @@ func TestCreateBloomMatchesAdd(t *testing.T) {
 	require.Equal(t, want, got)
 	require.Equal(t, want, CreateBloom(receipts))
 }
+
+// CreateBloom stores the digests of its batch misses in the cache Keccak256Hash reads,
+// so each stored digest must be the full hash of its own input.
+func TestCreateBloomCachesFullDigests(t *testing.T) {
+	tr := NewTRand()
+	receipt := &Receipt{}
+	var inputs [][]byte
+	for range 40 {
+		l := &Log{Address: tr.RandAddress(), Topics: []common.Hash{tr.RandHash(), tr.RandHash()}}
+		receipt.Logs = append(receipt.Logs, l)
+		inputs = append(inputs, l.Address[:], l.Topics[0][:], l.Topics[1][:])
+	}
+	CreateBloom(Receipts{receipt})
+	hits := 0
+	for i, d := range inputs {
+		if h, ok := crypto.Keccak256Cached(d); ok {
+			hits++
+			require.Equal(t, common.Hash(keccak.Sum256(d)), h, "input %d", i)
+		}
+		require.Equal(t, common.Hash(keccak.Sum256(d)), crypto.Keccak256Hash(d), "input %d", i)
+	}
+	require.Positive(t, hits)
+}

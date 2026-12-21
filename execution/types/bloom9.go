@@ -182,7 +182,6 @@ func (bb *bloomBatch) flush() {
 		bb.bloom.setHashBits(&bb.hashes[i])
 		crypto.Keccak256CachePut(bb.msgs[i], bb.hashes[i])
 	}
-	clear(bb.msgs[:bb.n])
 	bb.n = 0
 }
 
