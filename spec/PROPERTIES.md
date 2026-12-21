@@ -14,24 +14,40 @@ names the entities a model must carry to express it, which is how the modelling
 order is decided: a module exists because a property needs it, never because a
 subsystem looked interesting.
 
-## The two inputs everything is relative to
+## What everything is relative to
 
-**Chain position** — the tip. It moves forward as the node syncs and *backward*
-when it unwinds, so nothing derived from it is monotone.
+**The tip** — the chain head. It moves forward only.
 
-**Retention policy** — the prune flags. Static configuration, but the frontier it
-implies is computed against the moving position, so the frontier moves whenever
-the position does.
+**The markers derived from it** — the archive point and the prune point, each the
+tip less a policy distance. Both inherit the tip's monotonicity: they advance as
+it advances and never retreat. Retention is static configuration; the marker it
+implies is not static, but it is monotone.
 
-Everything else is derived from these two: which files a node should hold, which
-namespaces it can answer for, which `(type, range)` instances exist at all. An
-entity set is never a given.
+Every position the fleet shares therefore moves one way.
 
-That is the most load-bearing sentence here. A model whose instance set is a
-constant cannot express a whole class of our defects, because the class is
-*instances arriving and leaving while their lifecycle is in progress*. Both
-directions matter, and the backward one is the one that surprises: an unwind
-removes ranges from the governed set that a node is part-way through importing.
+**Coverage** — what a node holds and can answer for. This is the only non-monotone
+quantity in the system: it advances by syncing and retreats by unwinding, and it
+is node-local.
+
+An unwind is consequently not a position moving backward. It is a **gap** between
+a node's coverage and the tip — the same state as a node syncing from genesis, a
+consumer lagging, and a node restarting behind its last flush. One shape, four
+causes.
+
+Everything else derives from these: which files a node is expected to hold, which
+it does hold, which namespaces it can answer for, which `(type, range)` instances
+exist at all. An entity set is never a given.
+
+Two of those sets move differently, and collapsing them is a mistake. The
+**governed** set — what a node is expected to hold — loses entries only at the
+bottom, as the prune point advances past them, so the tip's monotonicity makes
+that a one-way exit. The **held** set is non-monotone, because an unwind removes
+files the node is still expected to hold.
+
+An unwind does not shrink what is governed. It shrinks what is held and leaves
+the difference **owed**. That is the class a constant instance set cannot express:
+not instances leaving, but instances becoming owed and absent while their
+lifecycle is still in progress.
 
 ## The properties
 
@@ -106,7 +122,7 @@ Holding is therefore the cheap case of obtaining, not a precondition for it.
 Where it comes from: a rebuild that required its own history locally and so
 refused every range an offer would have answered.
 
-Entities: retention and position, the dependency, the offer.
+Entities: the prune point and coverage, the dependency, the offer.
 
 Status: Lean carries the acquisition rules. The unwind path's use of them is not
 modelled.
@@ -121,35 +137,57 @@ Where it comes from: an unwind cutting a canonical range whose name the merge
 ladder then rebuilds from other pieces; a frontier lowered across three phases
 with the real one after commit; a cache and an unwind that were never reconciled.
 
-Entities: position, range, producer, offer — four, which makes this the hardest
+Entities: coverage against the tip, range, producer, offer — four, which makes this the hardest
 to keep checkable. It almost certainly has to be split before it can be modelled,
 and the split is itself a design decision.
 
 Status: unclaimed. This is the property the soak is currently testing by brute
 force.
 
-### P6 — The governed set tracks the position
+### P6 — The governed set tracks the prune point, and a gap stays owed
 
-When the position moves, in either direction, every instance whose range has left
-the governed set reaches an exit, and nothing is left stranded mid-lifecycle.
+Two halves, because the set has two edges.
 
-Concretely: a file that is declared but not yet on disk when the retention
-frontier rises past it, or when an unwind cuts the range it covers, must not stay
-declared for ever.
+At the bottom: when the prune point advances past an instance's range, that
+instance reaches an exit and is not left stranded mid-lifecycle. The marker is
+monotone, so this is a one-way exit — an instance that has left never returns.
+
+At the top: when an unwind opens a gap, every range between the node's coverage
+and the tip stays governed and stays owed. Nothing silently stops being expected
+just because it stopped being held.
+
+And the gap closes. An unwind is transitory — not a state the node settles in but
+a perturbation it recovers from, by refilling what it owes until its coverage
+reaches the fleet's tip again. That is the liveness half of the top edge, and it
+has to be stated per range rather than against the tip itself: the tip advances
+forever, so "coverage equals the tip" is a moving target no node ever holds for
+long, while "every range that became owed is eventually held" is a property a
+model can actually check.
+
+Stated that way it also names our worst open defect exactly. When an unwind cuts
+a canonical range and the merge ladder rebuilds that name from other pieces, the
+name no longer determines its bytes, so the gap cannot be closed by fetching from
+a peer. The defect *is* an unwind that was not transitory.
+
+The second half is why the driver's reconciliation against disk skips entries
+that are not yet local: an owed-but-not-held entry must survive a sweep, and
+`TestSweep_KeepsDeclaredEntryNotYetOnDisk` pins exactly that. Under a model where
+an unwind lowered the position, that skip looked like a missing exit; under this
+one it is the correct behaviour, and the question it raised dissolves.
+
+What remains open is the other edge: nothing yet establishes that an entry still
+declared when the prune point rises past its range reaches an exit at all. The
+prune point is also not a concept the code names — it exists as retention flags
+and derived frontiers, not as a marker.
 
 This composes with P1 rather than replacing it. "Every entry has an exit" has to
-include exiting because the range went away, not only because the work finished.
+include exiting because the range fell below the floor, not only because the work
+finished.
 
-Where it comes from: the retention frontier is placed once and does not move when
-an unwind lowers the node's position. Open and unanswered: the lifecycle driver's
-reconciliation against disk skips entries that are not yet local, so an entry
-whose range leaves the set while it is still declared is not dropped there, and
-it is not established what else would drop it.
+Entities: the tip, the prune point, coverage, and the file lifecycle.
 
-Entities: position, retention, and the file lifecycle.
-
-Status: unclaimed, and the first candidate — it is small, it has a known open
-question, and it is reachable from the unwind path.
+Status: unclaimed, and the first candidate — it is small, both halves are
+reachable from the unwind path, and the bottom edge has an open question.
 
 ## Deriving a module from a property
 
@@ -157,8 +195,8 @@ question, and it is reachable from the unwind path.
 2. Take the smallest entity set that can express it, and never fewer than two —
    a seam has to be in scope from the first module or the model cannot see the
    defect class.
-3. Derive the instance set from position and retention. Do not declare it as a
-   constant unless the property genuinely does not involve either.
+3. Derive the instance set from the tip and the markers it implies. Do not
+   declare it as a constant unless the property genuinely involves none of them.
 4. Name the module for the entity whose states it carries and the question it
    answers. Not "lifecycle": a file has one, so does a namespace, a dependency, a
    `(type, range)` and the manifest, so the word names a shape and not a subject.
