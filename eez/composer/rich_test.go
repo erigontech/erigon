@@ -20,11 +20,15 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/protocol"
+	"github.com/erigontech/erigon/eez/protocol/da"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -48,6 +52,7 @@ func TestRichBlockRoundTrip(t *testing.T) {
 	source, err := protocol.DecodeCanonicalBatch(c.GetSourceBatch())
 	require.NoError(t, err)
 	require.Len(t, source.Entries, 1)
+	require.Equal(t, uint64(1), source.Entries[0].DestinationRollupID)
 	deferred := inboundEntry(fx.deliveries[0].Sidecar)
 	want, err := protocol.ExecutionEntryHash(&deferred)
 	require.NoError(t, err)
@@ -85,23 +90,56 @@ func TestRichBlockRoundTrip(t *testing.T) {
 	require.Equal(t, encode(direct), encode(re.fx))
 }
 
-// TestRichHash: a rich Sync block's block is named by its header alone,
-// whether or not the rest reads; a block holding no item names none.
-func TestRichHash(t *testing.T) {
-	f := newCrossFixture(t)
-	f.hold(t, 0, f.call.Source, f.call.Data)
-	fx := f.compose(t)
-	require.NotNil(t, fx)
-	sync := f.sealed(t, fx.txs)
-	rich, err := fx.richBlock(sync, 1)
+// TestCompositionEncodings: the batches a composition carries encode to the
+// hashes composition_batch_encodings_are_stable pins in eez-rollup0's
+// eez-protocol: the calls' entries on their source, rollup 1, which wait
+// there with a seed alone, and the delivery on rollup 2.
+func TestCompositionEncodings(t *testing.T) {
+	repeat := func(b byte) common.Address { return common.Address(bytes.Repeat([]byte{b}, length.Addr)) }
+	toL1, err := protocol.EntryFromAction(&da.Action{
+		SourceRollupID: 1, TargetRollupID: protocol.MainnetRollupID, SourceAddress: repeat(0xb1), TargetAddress: repeat(0xa1),
+		Value: *uint256.NewInt(5), Data: []byte{1, 2, 3}, Success: true, ReturnData: []byte{4, 5},
+	}, protocol.MainnetRollupID)
 	require.NoError(t, err)
-	require.Equal(t, sync.Hash(), richHash(rich))
-	rich.L1Context = nil
-	require.Equal(t, sync.Hash(), richHash(rich))
-	for _, block := range [][]byte{nil, {0x80}, {0xc0}} {
-		rich.Block = block
-		require.Zero(t, richHash(rich), "%x", block)
+	toL2, err := protocol.EntryFromAction(&da.Action{
+		SourceRollupID: 1, TargetRollupID: 2, SourceAddress: repeat(0xb2), TargetAddress: repeat(0xa2),
+		Value: *uint256.NewInt(8), Data: []byte{6, 7}, Success: true, ReturnData: []byte{9, 10},
+	}, 2)
+	require.NoError(t, err)
+	source := []protocol.ExecutionEntry{inboundEntry(toL1), inboundEntry(toL2)}
+	for i := range source {
+		seed := protocol.L2EntrySeed(source[i].ProxyEntryHash)
+		source[i].RollingHash = seed.Sum()
 	}
+	for _, c := range []struct {
+		entries []protocol.ExecutionEntry
+		want    string
+	}{
+		{source, "280a4e30c195b4f4f21c66889b1a6acb0c0b30f18b5efd435348b39fc986d56b"},
+		{[]protocol.ExecutionEntry{*toL2}, "486f05e9bf5d8294de7a7f2295e0a0d630b3bef4abea866ced107f0faba42dae"},
+	} {
+		enc, err := protocol.EncodeBatch(entriesBatch(c.entries))
+		require.NoError(t, err)
+		require.Equal(t, common.HexToHash(c.want), crypto.Keccak256Hash(enc))
+	}
+}
+
+// TestPrefixesOfNativeWindow: the prefixes named for window 210's Sync block
+// are the blocks its recorded batch's entries settle, the block itself last
+// and not assembled again.
+func TestPrefixesOfNativeWindow(t *testing.T) {
+	f := newCrossFixture(t)
+	sync := f.w.sync
+	assembled := 0
+	f.onAssemble = func() { assembled++ }
+	r := &composepb.RichSyncBlock{}
+	require.NoError(t, f.c.prefixes(t.Context(), r, nil, sync.Transactions(), sync))
+	var roots [][]byte
+	for _, e := range f.w.batch.Entries {
+		roots = append(roots, e.RollupUpdates[0].NewRoot[:])
+	}
+	require.Equal(t, roots, append([][]byte{r.Anchor}, r.PerEffect...))
+	require.Equal(t, len(roots)-1, assembled)
 }
 
 // TestReadRichRefuses: a rich Sync block missing what the settlement reads

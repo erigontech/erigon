@@ -308,6 +308,14 @@ func TestTimingCatchupWithinBudget(t *testing.T) {
 	}
 }
 
+func TestTimingOnSyncGrid(t *testing.T) {
+	tm := mainnet()
+	for h := uint64(0); h <= 24; h++ {
+		want := h == 5 || h == 11 || h == 17 || h == 23
+		require.Equal(t, want, tm.OnSyncGrid(h, 11), "height %d", h)
+	}
+}
+
 func TestTimingChunkBoundary(t *testing.T) {
 	tm := mainnet()
 	k := tm.K()

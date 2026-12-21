@@ -54,6 +54,12 @@ func DialRPC(ctx context.Context, url string, logger log.Logger) (*RPC, error) {
 	return &RPC{client: client}, nil
 }
 
+// DialInProc connects to server in the same process; its methods run under
+// ctx.
+func DialInProc(ctx context.Context, server *rpc.Server, logger log.Logger) *RPC {
+	return &RPC{client: rpc.DialInProcWithContext(ctx, server, logger)}
+}
+
 // Close releases the connection.
 func (r *RPC) Close() { r.client.Close() }
 

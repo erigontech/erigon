@@ -31,10 +31,9 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Compose_Subscribe_FullMethodName   = "/compose.v1.Compose/Subscribe"
-	Compose_Submit_FullMethodName      = "/compose.v1.Compose/Submit"
-	Compose_Acknowledge_FullMethodName = "/compose.v1.Compose/Acknowledge"
-	Compose_Blocks_FullMethodName      = "/compose.v1.Compose/Blocks"
+	Compose_Subscribe_FullMethodName = "/compose.v1.Compose/Subscribe"
+	Compose_Submit_FullMethodName    = "/compose.v1.Compose/Submit"
+	Compose_Blocks_FullMethodName    = "/compose.v1.Compose/Blocks"
 )
 
 // ComposeClient is the client API for Compose service.
@@ -49,9 +48,6 @@ type ComposeClient interface {
 	// The answer to a ticket. Every connected composer gets each ticket; the
 	// sequencer takes the best block among the answers.
 	Submit(ctx context.Context, in *Answer, opts ...grpc.CallOption) (*SubmitReply, error)
-	// The composer has applied every outcome and dispose frame up to a
-	// sequence number.
-	Acknowledge(ctx context.Context, in *Acknowledgement, opts ...grpc.CallOption) (*Unit, error)
 	// The blocks under a head the composer cannot place on its chain.
 	Blocks(ctx context.Context, in *BlocksRequest, opts ...grpc.CallOption) (*BlocksReply, error)
 }
@@ -93,16 +89,6 @@ func (c *composeClient) Submit(ctx context.Context, in *Answer, opts ...grpc.Cal
 	return out, nil
 }
 
-func (c *composeClient) Acknowledge(ctx context.Context, in *Acknowledgement, opts ...grpc.CallOption) (*Unit, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(Unit)
-	err := c.cc.Invoke(ctx, Compose_Acknowledge_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *composeClient) Blocks(ctx context.Context, in *BlocksRequest, opts ...grpc.CallOption) (*BlocksReply, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(BlocksReply)
@@ -125,9 +111,6 @@ type ComposeServer interface {
 	// The answer to a ticket. Every connected composer gets each ticket; the
 	// sequencer takes the best block among the answers.
 	Submit(context.Context, *Answer) (*SubmitReply, error)
-	// The composer has applied every outcome and dispose frame up to a
-	// sequence number.
-	Acknowledge(context.Context, *Acknowledgement) (*Unit, error)
 	// The blocks under a head the composer cannot place on its chain.
 	Blocks(context.Context, *BlocksRequest) (*BlocksReply, error)
 	mustEmbedUnimplementedComposeServer()
@@ -145,9 +128,6 @@ func (UnimplementedComposeServer) Subscribe(*SubscribeRequest, grpc.ServerStream
 }
 func (UnimplementedComposeServer) Submit(context.Context, *Answer) (*SubmitReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method Submit not implemented")
-}
-func (UnimplementedComposeServer) Acknowledge(context.Context, *Acknowledgement) (*Unit, error) {
-	return nil, status.Error(codes.Unimplemented, "method Acknowledge not implemented")
 }
 func (UnimplementedComposeServer) Blocks(context.Context, *BlocksRequest) (*BlocksReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method Blocks not implemented")
@@ -202,24 +182,6 @@ func _Compose_Submit_Handler(srv interface{}, ctx context.Context, dec func(inte
 	return interceptor(ctx, in, info, handler)
 }
 
-func _Compose_Acknowledge_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(Acknowledgement)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ComposeServer).Acknowledge(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Compose_Acknowledge_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ComposeServer).Acknowledge(ctx, req.(*Acknowledgement))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _Compose_Blocks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(BlocksRequest)
 	if err := dec(in); err != nil {
@@ -248,10 +210,6 @@ var Compose_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Submit",
 			Handler:    _Compose_Submit_Handler,
-		},
-		{
-			MethodName: "Acknowledge",
-			Handler:    _Compose_Acknowledge_Handler,
 		},
 		{
 			MethodName: "Blocks",

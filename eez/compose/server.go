@@ -49,6 +49,9 @@ const (
 	blockFieldOverhead = 16
 	// subscriberQueue bounds the frames queued for one subscriber.
 	subscriberQueue = 64
+	// inProcess names the composer in the sequencer's own process in the
+	// logs, where the address of another is.
+	inProcess = "in-process"
 	// sendWait is how long a writer waits for room in its subscriber's
 	// queue before it ends the subscription.
 	sendWait = 5 * time.Second
@@ -114,7 +117,7 @@ func (s *Server) GRPC(creds credentials.TransportCredentials) *grpc.Server {
 // config that differs from the sequencer's, aborted when the same process
 // subscribes again, its frames overflow, or its queue stays full.
 func (s *Server) Subscribe(r *composepb.SubscribeRequest, stream grpc.ServerStreamingServer[composepb.Frame]) error {
-	remote := "unknown"
+	remote := inProcess
 	if p, ok := peer.FromContext(stream.Context()); ok {
 		remote = p.Addr.String()
 	}
@@ -140,11 +143,11 @@ func (s *Server) Subscribe(r *composepb.SubscribeRequest, stream grpc.ServerStre
 		return refuse(err)
 	}
 	defer s.remote.unsubscribe(j.id)
-	s.logger.Info("[eez] composer subscribed to the signed heads", "event", "eez.sequencer.composer.connected",
-		"remote", remote, "instance", instance, "name", j.name, "numbering", j.numbering)
+	s.logger.Info("[eez] composer subscribed", "event", "eez.sequencer.composer.connected",
+		"remote", remote, "instance", instance, "name", j.name, "session", j.session)
 	version := uint32(Version)
 	welcome := &composepb.Frame{RollupId: &s.config.RollupID, Kind: &composepb.Frame_Welcome{Welcome: &composepb.Welcome{
-		Version: &version, Sequencer: s.sequencer[:], Instance: s.remote.instance[:], Numbering: &j.numbering,
+		Version: &version, Sequencer: s.sequencer[:], Instance: s.remote.instance[:],
 	}}}
 	w := &writer{server: s, stream: stream, joined: j, remote: remote, frames: make(chan *composepb.Frame, subscriberQueue), failed: make(chan error, 1)}
 	return w.run(welcome)
@@ -153,27 +156,6 @@ func (s *Server) Subscribe(r *composepb.SubscribeRequest, stream grpc.ServerStre
 // Submit takes a composer's answer to a ticket.
 func (s *Server) Submit(_ context.Context, a *composepb.Answer) (*composepb.SubmitReply, error) {
 	return s.remote.answer(a), nil
-}
-
-// Acknowledge drops the frames a composer process applied.
-func (s *Server) Acknowledge(_ context.Context, a *composepb.Acknowledgement) (*composepb.Unit, error) {
-	var sequencer Instance
-	if err := fixed("secret", a.GetSecret(), make([]byte, length.Hash)); err != nil {
-		return nil, err
-	}
-	if err := fixed("sequencer_instance", a.GetSequencerInstance(), sequencer[:]); err != nil {
-		return nil, err
-	}
-	switch {
-	case a.Numbering == nil:
-		return nil, status.Error(codes.InvalidArgument, "numbering is missing")
-	case a.Through == nil:
-		return nil, status.Error(codes.InvalidArgument, "through is missing")
-	}
-	if err := s.remote.acknowledge(a.GetSecret(), sequencer, a.GetNumbering(), a.GetThrough()); err != nil {
-		return nil, status.Error(codes.FailedPrecondition, err.Error())
-	}
-	return &composepb.Unit{}, nil
 }
 
 // Blocks returns up to count canonical blocks from from_hash down, newest
@@ -253,10 +235,6 @@ type writer struct {
 	// next head signed.
 	lastHead *common.Hash
 	signed   <-chan struct{}
-	// pushed closes at the next frame pushed; sentThrough is the last
-	// outcome or dispose frame sent.
-	pushed      <-chan struct{}
-	sentThrough uint64
 	// waiting is a ticket whose parent's head has not been sent yet.
 	waiting *ticketOut
 	// ended: the subscriber closed the subscription.
@@ -278,11 +256,12 @@ func (w *writer) run(welcome *composepb.Frame) error {
 				return err
 			}
 		}
-		if err := w.sendFrames(); err != nil {
-			return err
-		}
 		if out := w.waiting; out != nil && w.lastHead != nil && common.BytesToHash(out.ticket.GetParent().GetHash()) == *w.lastHead {
 			w.waiting = nil
+			// The frames issued before the ticket are queued already.
+			if err := w.sendFrames(); err != nil {
+				return err
+			}
 			if err := w.sendTicket(*out); err != nil {
 				return err
 			}
@@ -320,7 +299,8 @@ func (w *writer) wait(withhold <-chan time.Time, headChanged *bool) error {
 	case <-withhold:
 		w.withheld(*w.waiting)
 		w.waiting = nil
-	case <-w.pushed:
+	case f := <-w.joined.frames:
+		return w.queue(f)
 	case reason := <-w.joined.ended:
 		return status.Error(codes.Aborted, reason)
 	case err := <-w.failed:
@@ -394,27 +374,18 @@ func (w *writer) sendHead() error {
 	return nil
 }
 
-// sendFrames queues the outcome and dispose frames not sent yet; an error
-// once the subscription is over or replaced.
+// sendFrames queues the outcome and dispose frames waiting.
 func (w *writer) sendFrames() error {
-	w.pushed = w.server.remote.pushedChan()
-	frames, ok := w.server.remote.framesAfter(w.joined.id, w.sentThrough)
-	if !ok {
-		// Ended by a newer subscription or a refusal, which logged it.
+	for {
 		select {
-		case reason := <-w.joined.ended:
-			return status.Error(codes.Aborted, reason)
+		case f := <-w.joined.frames:
+			if err := w.queue(f); err != nil {
+				return err
+			}
 		default:
-			return status.Error(codes.Aborted, "the composer's subscription ended")
+			return nil
 		}
 	}
-	for _, f := range frames {
-		if err := w.queue(f); err != nil {
-			return err
-		}
-		w.sentThrough = f.GetSeq()
-	}
-	return nil
 }
 
 // sendTicket queues out's ticket with the time left to its deadline, or
@@ -448,9 +419,10 @@ func (w *writer) withheld(out ticketOut) {
 		"parent", t.GetParent().GetNumber(), "parentHash", common.BytesToHash(t.GetParent().GetHash()), "lastHead", last)
 }
 
-// disconnected logs a subscription the subscriber closed.
+// disconnected logs a subscription the subscriber closed; the composer in
+// this process closes its own only as the node stops.
 func (w *writer) disconnected() {
-	if w.server.remote.isCurrent(w.joined.id) {
+	if w.remote != inProcess && w.server.remote.isCurrent(w.joined.id) {
 		w.server.logger.Warn("[eez] composer closed its subscription", "event", "eez.sequencer.composer.disconnected", "remote", w.remote)
 	}
 }

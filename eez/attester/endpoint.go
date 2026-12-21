@@ -82,16 +82,13 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	return &Endpoint{addr: addr, creds: creds, admission: cfg.Admission, stop: stopTimeout}, nil
 }
 
-// Serve serves s until ctx ends.
-func (e *Endpoint) Serve(ctx context.Context, s *Service) error {
-	lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", e.addr.String())
-	if err != nil {
-		return err
-	}
-	return e.serve(ctx, s, lis)
+// Listen opens the listener Serve takes.
+func (e *Endpoint) Listen(ctx context.Context) (net.Listener, error) {
+	return (&net.ListenConfig{}).Listen(ctx, "tcp", e.addr.String())
 }
 
-func (e *Endpoint) serve(ctx context.Context, s *Service, lis net.Listener) error {
+// Serve serves s on lis until ctx ends.
+func (e *Endpoint) Serve(ctx context.Context, s *Service, lis net.Listener) error {
 	opts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(int(min(s.limits.Bytes, maxRequestMessage))),
 		grpc.MaxSendMsgSize(maxReply),
@@ -115,6 +112,11 @@ func (e *Endpoint) serve(ctx context.Context, s *Service, lis net.Listener) erro
 		return err
 	}
 	return nil
+}
+
+// InProcess returns s as the server of a composer in the same process.
+func (s *Service) InProcess() provepb.ProverServer {
+	return &guarded{svc: s, clients: newClients(DefaultAdmission, s.logger)}
 }
 
 // guarded is a Service under admission.

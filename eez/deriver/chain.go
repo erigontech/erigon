@@ -128,13 +128,13 @@ func (c *ExecChain) Refusals() *Refusals { return c.refused }
 
 // dropped returns the cross-chain user transactions of the canonical blocks
 // above h's highest canonical ancestor, which a fork choice of h drops, and
-// the highest of those blocks. A head above the current one extends it.
+// the highest of those blocks.
 func (c *ExecChain) dropped(ctx context.Context, h *types.Header) ([]common.Hash, uint64, error) {
 	if h == nil {
 		return nil, 0, nil
 	}
 	cur, err := c.Head(ctx)
-	if err != nil || cur.Hash() == h.Hash() || h.Number.Uint64() > cur.Number.Uint64() {
+	if err != nil || cur.Hash() == h.Hash() || cur.Hash() == h.ParentHash {
 		return nil, 0, err
 	}
 	for {
@@ -246,8 +246,16 @@ func (c *ExecChain) CanonicalBlock(ctx context.Context, hash common.Hash) (b *ty
 	return b, err
 }
 
-func (c *ExecChain) Nonce(ctx context.Context, number uint64, addr common.Address) (nonce uint64, err error) {
-	err = c.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+func (c *ExecChain) Nonce(ctx context.Context, number uint64, addr common.Address) (uint64, error) {
+	nonces, err := c.Nonces(ctx, number, []common.Address{addr})
+	return nonces[addr], err
+}
+
+// Nonces returns the nonces of addrs in the state after canonical block
+// number.
+func (c *ExecChain) Nonces(ctx context.Context, number uint64, addrs []common.Address) (map[common.Address]uint64, error) {
+	nonces := make(map[common.Address]uint64, len(addrs))
+	err := c.db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
 		executed, err := stages.GetStageProgress(tx, stages.Execution)
 		if err != nil {
 			return err
@@ -260,14 +268,22 @@ func (c *ExecChain) Nonce(ctx context.Context, number uint64, addr common.Addres
 		if err != nil {
 			return err
 		}
-		a, err := r.ReadAccountData(accounts.InternAddress(addr))
-		if err != nil || a == nil {
-			return err
+		for _, addr := range addrs {
+			a, err := r.ReadAccountData(accounts.InternAddress(addr))
+			if err != nil {
+				return err
+			}
+			nonces[addr] = 0
+			if a != nil {
+				nonces[addr] = a.Nonce
+			}
 		}
-		nonce = a.Nonce
 		return nil
 	})
-	return nonce, err
+	if err != nil {
+		return nil, err
+	}
+	return nonces, nil
 }
 
 func (c *ExecChain) Storage(ctx context.Context, number uint64, addr common.Address, slot common.Hash) (value common.Hash, err error) {
@@ -510,6 +526,13 @@ func (c *ExecChain) assemble(ctx context.Context, number uint64, params *builder
 }
 
 func (c *ExecChain) Insert(ctx context.Context, blocks []*types.Block) error {
+	// The module keeps the state of a block it validated for the fork choice,
+	// and inserting drops it.
+	if len(blocks) == 1 && c.exec.IsValidated(blocks[0].Hash()) {
+		if h, err := c.HeaderByHash(ctx, blocks[0].Hash()); err != nil || h != nil {
+			return err
+		}
+	}
 	status, err := retryBusy(ctx, func() (execmodule.ExecutionStatus, bool, error) {
 		s, err := c.exec.InsertBlocks(ctx, blocks)
 		return s, s == execmodule.ExecutionStatusBusy, err
@@ -565,6 +588,10 @@ func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common
 	if err != nil {
 		return fmt.Errorf("fork choice %x: %w", head, err)
 	}
+	// The module tells the pool of the blocks dropped before it answers. A
+	// refused fork choice leaves them in the chain, where refusing their
+	// transactions is harmless.
+	c.refused.Refuse(dropped, last)
 	r, err := retryBusy(ctx, func() (execmodule.ForkChoiceResult, bool, error) {
 		r, err := c.exec.UpdateForkChoice(ctx, head, safe, finalized)
 		return r, r.Status == execmodule.ExecutionStatusBusy, err
@@ -578,9 +605,6 @@ func (c *ExecChain) ForkChoice(ctx context.Context, head, safe, finalized common
 		return fmt.Errorf("%w: %w: fork choice %x: %s", ErrForkChoiceRefused, ErrBadBlock, head, r.ValidationError)
 	default:
 		return fmt.Errorf("%w: fork choice %x: %s %s", ErrForkChoiceRefused, head, r.Status, r.ValidationError)
-	}
-	if len(dropped) > 0 {
-		c.refused.Refuse(dropped, last)
 	}
 	if h != nil {
 		c.refused.Advance(h.Number.Uint64())

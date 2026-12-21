@@ -53,7 +53,12 @@ type Effects struct {
 // inboundEntry is the batch entry of an inbound sidecar: deferred, it
 // waits for the trigger that consumes it.
 func inboundEntry(sc *protocol.ExecutionEntry) protocol.ExecutionEntry {
-	return protocol.ExecutionEntry{ProxyEntryHash: sc.ProxyEntryHash, ReturnData: bytes.Clone(sc.ReturnData), Success: true}
+	return protocol.ExecutionEntry{
+		ProxyEntryHash:      sc.ProxyEntryHash,
+		DestinationRollupID: sc.DestinationRollupID,
+		Success:             true,
+		ReturnData:          bytes.Clone(sc.ReturnData),
+	}
 }
 
 // AnchorBatch returns the anchor-only batch settling blocks, the local chain

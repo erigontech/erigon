@@ -112,11 +112,12 @@ func newClients(limits Admission, logger log.Logger) *clients {
 }
 
 // identify returns the certificate hash of the peer of ctx, empty without a
-// certificate, and the name logs give it.
+// certificate, and the name logs give it. Only a stream in process has no
+// peer.
 func identify(ctx context.Context) (id, name string) {
 	p, ok := peer.FromContext(ctx)
 	if !ok {
-		return "", "unknown"
+		return "", "in-process"
 	}
 	if info, ok := p.AuthInfo.(credentials.TLSInfo); ok && len(info.State.PeerCertificates) > 0 {
 		cert := info.State.PeerCertificates[0]

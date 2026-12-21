@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -30,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/follower"
+	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/overlay"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/execution/chain"
@@ -60,32 +62,27 @@ func dialSequencer(ctx context.Context, chainConfig *chain.Config, chain *derive
 }
 
 // buildProcess has p build its blocks on f from the pool of backend and
-// compose their effects under engine, and returns the fronts of c taking the
-// cross-chain transactions, and the release of the composer's L1 node.
-func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Config, engine rules.Engine, c *eez.ComposerProcessConfig, backend *eth.Ethereum, chain *deriver.ExecChain, f *follower.Follower, logger log.Logger) ([]front, func(), error) {
+// compose the effects of the transactions held under engine, for the
+// sequencer of c, this node's own when c names none. It returns the fronts of
+// c taking the cross-chain transactions, and the composer's stop. node, l1RPC
+// and l2Node are newComposer's.
+func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Config, engine rules.Engine, c *eez.ComposerProcessConfig, node l1.Node, l1RPC http.Handler, l2Node localNode, backend *eth.Ethereum, held *composer.HeldPool, chain *deriver.ExecChain, f *follower.Follower, l1Moved <-chan struct{}, logger log.Logger) ([]front, func(), error) {
 	pool := backend.TxPool()
 	if pool == nil {
-		return nil, nil, errors.New("the composer process needs the txpool")
+		return nil, nil, errors.New("the composer needs the txpool")
 	}
-	l2 := chainConfig.L2.(*config.L2Config)
-	budget := processBudget(l2, c)
-	held := composer.NewHeldPool()
-	proposer, err := sequencer.NewProposer(chainConfig, sequencer.ProposerConfig{FeeRecipient: c.FeeRecipient, DABudget: budget, Held: held.Holds, Refused: chain.Refusals().Refuses}, f, pool, logger)
+	proposer, err := sequencer.NewProposer(chainConfig, sequencer.ProposerConfig{
+		FeeRecipient: c.FeeRecipient, DABudget: processBudget(chainConfig.L2.(*config.L2Config), c), Held: held.Holds, Refused: chain.Refusals().Refuses,
+	}, f, pool, logger)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 	}
-	// The node has yet to start the pool, so the limit applies to the
-	// transactions it reloads too.
-	pool.SetMaxTxnSize(sequencer.MaxTxnSize(budget))
-	refuseInPool(pool, held.Holds, chain.Refusals())
-	comp, fronts, closeL1, err := newComposer(ctx, chainConfig, engine, c.Fronts, proposer.Inputs, f, chain, held, logger)
+	comp, fronts, stop, err := newComposer(ctx, chainConfig, engine, c.Fronts, node, l1RPC, l2Node, proposer.Inputs, f, chain, held, l1Moved, c.Sequencer != "", logger)
 	if err != nil {
 		return nil, nil, err
 	}
 	p.Produce(compose.ProducerConfig{Header: chain.HeaderByHash, Propose: proposer.Propose, Composer: comp, Refuse: chain.Refusals().Refuse})
-	logger.Info("[eez] composer process mode", "sequencer", c.Sequencer, "mutualTLS", c.SequencerTLS != nil, "instance", p.Client().Instance(), "name", c.Name,
-		"feeRecipient", c.FeeRecipient, "maxGas", c.MaxGas, "l1Front", c.L1Front, "l2Front", c.L2Front)
-	return fronts, closeL1, nil
+	return fronts, stop, nil
 }
 
 // processBudget is the DA budget of a block of the composer process of c:

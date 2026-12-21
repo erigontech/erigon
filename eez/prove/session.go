@@ -345,7 +345,9 @@ func (c *Client) recv(a *attachment, p *pending, id []byte, epoch uint64) (*prov
 // open opens a stream with first, a Begin or a Resume of session id, and
 // returns it with the reply.
 func (c *Client) open(ctx context.Context, first *pending, id []byte) (*attachment, outcome, error) {
-	c.conn.ResetConnectBackoff()
+	if c.conn != nil {
+		c.conn.ResetConnectBackoff()
+	}
 	// The stream outlives the request: the session's next request reuses it.
 	sctx, cancel := context.WithCancel(c.life)
 	unwatch := context.AfterFunc(ctx, cancel)

@@ -36,6 +36,9 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/config"
 	"github.com/erigontech/erigon/eez/l1"
@@ -168,7 +171,7 @@ var (
 
 	ComposerFlag = cli.BoolFlag{
 		Name:  "eez.composer",
-		Usage: "Settle the sequencer's blocks on L1 with anchor-only batches; with --eez.composer.sequencer, build a remote sequencer's blocks instead",
+		Usage: "Settle the sequencer's blocks on L1, with the cross-chain transactions its composers take; with --eez.composer.sequencer, build a remote sequencer's blocks instead",
 	}
 	PosterKeyFileFlag = cli.StringFlag{
 		Name:  "eez.poster.keyfile",
@@ -176,7 +179,7 @@ var (
 	}
 	AttestersFlag = cli.StringFlag{
 		Name:  "eez.attesters",
-		Usage: "Provers attesting the batches: one http(s)://host:port with --eez.attester.address and --eez.proofsystem, or up to 16 comma-separated url=attester=proofsystem",
+		Usage: "Provers attesting the batches: one http(s)://host:port with --eez.attester.address and --eez.proofsystem, or up to 16 comma-separated url=attester=proofsystem; local in place of a URL is the attester in this node (--eez.attester.keyfile)",
 	}
 	AttestersCACertFlag = cli.StringFlag{
 		Name:  "eez.attesters.tls.cacert",
@@ -194,13 +197,37 @@ var (
 		Name:  "eez.attester.address",
 		Usage: "Address whose signature attests the batches",
 	}
+	AttesterKeyFileFlag = cli.StringFlag{
+		Name:  "eez.attester.keyfile",
+		Usage: "File holding the private key of the attester in this node, 64 hex characters, accessible to its owner only. It replays and checks the batches, but is not independent of the node that composes them",
+	}
+	AttesterVKeyFlag = cli.StringFlag{
+		Name:  "eez.attester.vkey",
+		Usage: "Verification key, in the rollup manager, of the proof system the attester in this node attests for, 32 bytes hex",
+	}
+	AttesterListenFlag = cli.StringFlag{
+		Name:  "eez.attester.listen",
+		Usage: "host:port where the attester in this node also serves other composers, on a second service with sessions of its own beside the node's; beyond loopback it requires the --eez.attester.tls flags",
+	}
+	AttesterTLSCACertFlag = cli.StringFlag{
+		Name:  "eez.attester.tls.cacert",
+		Usage: "PEM file of the authorities signing the certificates --eez.attester.listen requires of composers",
+	}
+	AttesterTLSCertFlag = cli.StringFlag{
+		Name:  "eez.attester.tls.cert",
+		Usage: "PEM certificate --eez.attester.listen serves",
+	}
+	AttesterTLSKeyFlag = cli.StringFlag{
+		Name:  "eez.attester.tls.key",
+		Usage: "PEM private key of --eez.attester.tls.cert",
+	}
 	ProofSystemFlag = cli.StringFlag{
 		Name:  "eez.proofsystem",
 		Usage: "L1 address of the proof system verifying the batches",
 	}
 	L1BuilderFlag = cli.StringFlag{
 		Name:  "eez.l1.builder",
-		Usage: "eth_sendBundle endpoint the batches are sent to; --eez.l1.rpc when unset, whose pool takes them when it has no bundles",
+		Usage: "eth_sendBundle endpoint the batches are sent to; --eez.l1.rpc when unset, or with --eez.chain the L1 chain of this node. An L1 node without bundles takes them in its pool, for development only",
 	}
 	L1PriorityFeeFlag = cli.Uint64Flag{
 		Name:  "eez.l1.priorityfee",
@@ -219,7 +246,7 @@ var (
 	}
 	ComposerL1FrontFlag = cli.StringFlag{
 		Name:  "eez.composer.l1front",
-		Usage: "host:port of the L1 front, where wallets send the L1 transactions that call into the chain; set, steady Sync blocks carry their effects. Forwards other requests to an http(s) --eez.l1.rpc",
+		Usage: "host:port of the L1 front, where wallets send the L1 transactions that call into the chain; set, steady Sync blocks carry their effects. Forwards other requests to an http(s) --eez.l1.rpc, or with --eez.chain to the L1 chain of this node",
 	}
 	ComposerExpectExternalFlag = cli.BoolFlag{
 		Name:  "eez.composer.expectexternal",
@@ -227,11 +254,11 @@ var (
 	}
 	ComposerL2FrontFlag = cli.StringFlag{
 		Name:  "eez.composer.l2front",
-		Usage: "host:port of the L2 front, where wallets send the chain's transactions that call L1, with --eez.composer.l2rpc; rollup0 chains only",
+		Usage: "host:port of the L2 front, where wallets send the chain's transactions that call L1; rollup0 chains only",
 	}
 	ComposeListenFlag = cli.StringFlag{
 		Name:  "eez.compose.listen",
-		Usage: "host:port where composer processes subscribe over compose.v1 and build the sequencer's blocks; requires --eez.sequencer.keyfile, whose heads they follow, and leaves out --eez.composer.l1front and --eez.composer.l2front",
+		Usage: "host:port where composer processes subscribe over compose.v1 and build the sequencer's blocks; requires --eez.sequencer.keyfile, whose heads they follow, beside its own composer, when that has a front",
 	}
 	ComposeTicketTimeoutFlag = cli.DurationFlag{
 		Name:  "eez.compose.tickettimeout",
@@ -276,7 +303,7 @@ var (
 	}
 	ComposerL2RPCFlag = cli.StringFlag{
 		Name:  "eez.composer.l2rpc",
-		Usage: "http(s) URL of the chain's JSON-RPC, which the L2 front reads and forwards to",
+		Usage: "http(s) URL of the chain's JSON-RPC, which the L2 front reads and forwards to; this node's own eth API when unset",
 	}
 	BatchMaxGasFlag = cli.Uint64Flag{
 		Name:  "eez.batch.maxgas",
@@ -318,7 +345,8 @@ var Flags = []cli.Flag{
 	&P2PListenFlag, &P2PPeersFlag, &SequencerAddressFlag,
 	&ChainFlag, &HTTPPortFlag, &HTTPAPIFlag, &PortFlag, &BootnodesFlag, &StaticPeersFlag, &TrustedPeersFlag,
 	&SequencerFlag, &ProofTimeFlag, &SubmissionSlackFlag, &ComposeTimeFlag, &SequencerMaxDepthFlag, &SequencerFeeRecipientFlag, &SequencerKeyFileFlag,
-	&ComposerFlag, &PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag,
+	&ComposerFlag, &PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag,
+	&AttesterKeyFileFlag, &AttesterVKeyFlag, &AttesterListenFlag, &AttesterTLSCACertFlag, &AttesterTLSCertFlag, &AttesterTLSKeyFlag, &L1BuilderFlag, &L1PriorityFeeFlag,
 	&BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag,
 	&ComposeListenFlag, &ComposeTicketTimeoutFlag, &ComposeTLSCACertFlag, &ComposeTLSCertFlag, &ComposeTLSKeyFlag,
 	&ComposerSequencerFlag, &ComposerSequencerTLSCACertFlag, &ComposerSequencerTLSCertFlag, &ComposerSequencerTLSKeyFlag, &ComposerNameFlag, &ComposerFeeRecipientFlag,
@@ -386,6 +414,8 @@ type ComposerConfig struct {
 	Attesters []Attester
 	// AttestersTLS reaches the https attesters.
 	AttestersTLS *tls.Config
+	// OwnAttester is the one of Attesters in this node, if any.
+	OwnAttester *OwnAttester
 	// Builder takes the bundles; PriorityFee is a posting's tip in wei.
 	Builder     string
 	PriorityFee uint64
@@ -396,23 +426,32 @@ type ComposerConfig struct {
 	// MaxTxs bounds the held transactions one Sync block takes.
 	MaxTxs int
 	// ComposeListen, when set, is where composer processes subscribe over
-	// compose.v1; TicketTimeout bounds the wait for a block's answers.
+	// compose.v1; TicketTimeout bounds the wait for a block's answers, this
+	// node's own composer's included.
 	ComposeListen string
 	TicketTimeout time.Duration
 	// ComposeTLS, when set, secures compose.v1 with mutual TLS.
 	ComposeTLS credentials.TransportCredentials
 }
 
+// Composes reports whether composers build the sequencer's blocks: its own,
+// which needs a front, or the composer processes it serves.
+func (c *ComposerConfig) Composes() bool { return c.Takes() || c.ComposeListen != "" }
+
 // Fronts is where a composer reads L1 and takes cross-chain transactions.
 type Fronts struct {
-	// L1 is the URL of the L1 node the composer reads.
+	// L1 is the URL of the L1 node the composer reads, empty for the L1 chain
+	// of an all-in-one node.
 	L1 string
 	// L1Front, when set, is where the L1 front listens.
 	L1Front string
 	// L2Front, when set, is where the L2 front listens; it reads and
-	// forwards to the chain's JSON-RPC at L2RPC.
+	// forwards to the chain's JSON-RPC at L2RPC, or to this node's own.
 	L2Front, L2RPC string
 }
+
+// Takes reports whether f takes cross-chain transactions, on either side.
+func (f Fronts) Takes() bool { return f.L1Front != "" || f.L2Front != "" }
 
 // fronts reads the fronts' flags, reading L1 at node.
 func fronts(cmd *cli.Command, node string) Fronts {
@@ -441,6 +480,22 @@ type ComposerProcessConfig struct {
 type Attester struct {
 	URL                  string
 	Address, ProofSystem common.Address
+}
+
+// local is the URL of the attester in this node.
+const local = "local"
+
+// Own reports the attester in this node.
+func (a Attester) Own() bool { return a.URL == local }
+
+// OwnAttester is the configuration of the attester in this node.
+type OwnAttester struct {
+	Attester
+	Key *ecdsa.PrivateKey
+	// VKey is the proof system's verification key in the rollup manager.
+	VKey common.Hash
+	// Endpoint, when set, serves other composers too.
+	Endpoint *attester.Endpoint
 }
 
 // maxAttesters bounds a batch's proof systems.
@@ -478,10 +533,14 @@ func attesters(cmd *cli.Command) ([]Attester, error) {
 		for i := range parts {
 			parts[i] = strings.TrimSpace(parts[i])
 		}
-		if _, _, err := prove.Target(parts[0]); err != nil {
-			return nil, fmt.Errorf("%w: --%s: %w", ErrConfig, AttestersFlag.Name, err)
-		}
 		a := Attester{URL: parts[0]}
+		if !a.Own() {
+			if _, _, err := prove.Target(a.URL); err != nil {
+				return nil, fmt.Errorf("%w: --%s: %w", ErrConfig, AttestersFlag.Name, err)
+			}
+		} else if slices.ContainsFunc(out, Attester.Own) {
+			return nil, fmt.Errorf("%w: --%s: more than one attester in this node", ErrConfig, AttestersFlag.Name)
+		}
 		for _, x := range []struct {
 			flag *cli.StringFlag
 			v    string
@@ -502,6 +561,58 @@ func attesters(cmd *cli.Command) ([]Attester, error) {
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+var ownAttesterFlags = []*cli.StringFlag{&AttesterKeyFileFlag, &AttesterVKeyFlag, &AttesterListenFlag, &AttesterTLSCACertFlag, &AttesterTLSCertFlag, &AttesterTLSKeyFlag}
+
+// ownAttester reads the flags of the attester in this node, nil when none of
+// attesters is.
+func ownAttester(cmd *cli.Command, attesters []Attester) (*OwnAttester, error) {
+	i := slices.IndexFunc(attesters, Attester.Own)
+	if i < 0 {
+		for _, f := range ownAttesterFlags {
+			if cmd.IsSet(f.Name) {
+				return nil, fmt.Errorf("%w: --%s without a %s attester in --%s", ErrConfig, f.Name, local, AttestersFlag.Name)
+			}
+		}
+		return nil, nil
+	}
+	for _, f := range ownAttesterFlags[:2] {
+		if !cmd.IsSet(f.Name) {
+			return nil, fmt.Errorf("%w: the %s attester of --%s requires --%s", ErrConfig, local, AttestersFlag.Name, f.Name)
+		}
+	}
+	a := &OwnAttester{Attester: attesters[i]}
+	var err error
+	if a.Key, err = loadKey(cmd.String(AttesterKeyFileFlag.Name)); err != nil {
+		return nil, fmt.Errorf("%w: --%s: %w", ErrConfig, AttesterKeyFileFlag.Name, err)
+	}
+	if address := crypto.PubkeyToAddress(a.Key.PublicKey); address != a.Address {
+		return nil, fmt.Errorf("%w: --%s holds the key of %x, not of the attester %x", ErrConfig, AttesterKeyFileFlag.Name, address, a.Address)
+	}
+	vkey, err := hexutil.Decode(cmd.String(AttesterVKeyFlag.Name))
+	if err != nil || len(vkey) != length.Hash {
+		return nil, fmt.Errorf("%w: --%s is not 32 bytes hex", ErrConfig, AttesterVKeyFlag.Name)
+	}
+	a.VKey = common.BytesToHash(vkey)
+	files, err := tlsFiles(cmd, &AttesterTLSCACertFlag, &AttesterTLSCertFlag, &AttesterTLSKeyFlag)
+	listen := cmd.String(AttesterListenFlag.Name)
+	switch {
+	case err != nil:
+		return nil, err
+	case files != nil && listen == "":
+		return nil, fmt.Errorf("%w: --%s requires --%s", ErrConfig, AttesterTLSCertFlag.Name, AttesterListenFlag.Name)
+	case listen == "":
+		return a, nil
+	}
+	endpoint := attester.EndpointConfig{Listen: listen, Admission: attester.DefaultAdmission}
+	if files != nil {
+		endpoint.CACert, endpoint.Cert, endpoint.Key = files[0], files[1], files[2]
+	}
+	if a.Endpoint, err = attester.NewEndpoint(endpoint); err != nil {
+		return nil, fmt.Errorf("%w: --%s: %w", ErrConfig, AttesterListenFlag.Name, err)
+	}
+	return a, nil
 }
 
 // attestersTLS reads the --eez.attesters.tls flags, which concern an https
@@ -741,7 +852,7 @@ func sequencerConfig(cmd *cli.Command) (*SequencerConfig, error) {
 	return s, nil
 }
 
-var composerFlags = []cli.Flag{&PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &L1BuilderFlag, &L1PriorityFeeFlag, &BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag, &ComposeListenFlag, &ComposeTicketTimeoutFlag, &ComposeTLSCACertFlag, &ComposeTLSCertFlag, &ComposeTLSKeyFlag}
+var composerFlags = []cli.Flag{&PosterKeyFileFlag, &AttestersFlag, &AttestersCACertFlag, &AttestersCertFlag, &AttestersKeyFlag, &AttesterAddressFlag, &ProofSystemFlag, &AttesterKeyFileFlag, &AttesterVKeyFlag, &AttesterListenFlag, &AttesterTLSCACertFlag, &AttesterTLSCertFlag, &AttesterTLSKeyFlag, &L1BuilderFlag, &L1PriorityFeeFlag, &BatchMaxBlocksFlag, &BatchMaxTxsFlag, &BatchMaxGasFlag, &ComposerL1FrontFlag, &ComposerL2FrontFlag, &ComposerL2RPCFlag, &ComposerExpectExternalFlag, &ComposeListenFlag, &ComposeTicketTimeoutFlag, &ComposeTLSCACertFlag, &ComposeTLSCertFlag, &ComposeTLSKeyFlag}
 
 // composerConfig reads the composer flags, nil without --eez.composer.
 func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
@@ -753,11 +864,9 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		}
 		return nil, nil
 	}
-	if cmd.String(ChainFlag.Name) != "" {
-		return nil, fmt.Errorf("%w: --%s runs on a node of its own, not beside its L1 (--%s)", ErrConfig, ComposerFlag.Name, ChainFlag.Name)
-	}
+	// Beside its L1, the composer posts through that chain.
 	node := cmd.String(L1RPCFlag.Name)
-	if node == "" {
+	if node == "" && cmd.String(ChainFlag.Name) == "" {
 		return nil, fmt.Errorf("%w: --%s posts through the L1 node of --%s", ErrConfig, ComposerFlag.Name, L1RPCFlag.Name)
 	}
 	c := &ComposerConfig{
@@ -778,11 +887,8 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		return nil, err
 	}
 	switch {
-	case c.ComposeListen == "" && cmd.IsSet(ComposeTicketTimeoutFlag.Name):
-		return nil, fmt.Errorf("%w: --%s requires --%s", ErrConfig, ComposeTicketTimeoutFlag.Name, ComposeListenFlag.Name)
-	case c.ComposeListen != "" && (c.L1Front != "" || c.L2Front != ""):
-		// The sequencer's own composer joins its link with the direct client.
-		return nil, fmt.Errorf("%w: --%s leaves the composing to the composer processes, not --%s or --%s", ErrConfig, ComposeListenFlag.Name, ComposerL1FrontFlag.Name, ComposerL2FrontFlag.Name)
+	case !c.Composes() && cmd.IsSet(ComposeTicketTimeoutFlag.Name):
+		return nil, fmt.Errorf("%w: --%s requires a composer to wait for: --%s, --%s or --%s", ErrConfig, ComposeTicketTimeoutFlag.Name, ComposeListenFlag.Name, ComposerL1FrontFlag.Name, ComposerL2FrontFlag.Name)
 	case c.TicketTimeout < 100*time.Millisecond:
 		return nil, fmt.Errorf("%w: --%s %s is under 100ms, the least time a ticket gets", ErrConfig, ComposeTicketTimeoutFlag.Name, c.TicketTimeout)
 	}
@@ -801,7 +907,7 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		c.Builder = node
 	}
 	// eth_sendBundle goes over HTTP.
-	if !isHTTP(c.Builder) {
+	if c.Builder != "" && !isHTTP(c.Builder) {
 		return nil, fmt.Errorf("%w: --%s %q is not an http(s) URL; set it beside a websocket --%s", ErrConfig, L1BuilderFlag.Name, l1.RedactURL(c.Builder), L1RPCFlag.Name)
 	}
 	for _, f := range []*cli.StringFlag{&PosterKeyFileFlag, &AttestersFlag} {
@@ -810,6 +916,9 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 		}
 	}
 	if c.Attesters, err = attesters(cmd); err != nil {
+		return nil, err
+	}
+	if c.OwnAttester, err = ownAttester(cmd, c.Attesters); err != nil {
 		return nil, err
 	}
 	key, err := loadKey(cmd.String(PosterKeyFileFlag.Name))
@@ -838,7 +947,8 @@ func composerConfig(cmd *cli.Command) (*ComposerConfig, error) {
 }
 
 // check checks the fronts' addresses and upstreams: the L1 front forwards
-// to L1, the L2 front reads and forwards to L2RPC.
+// to L1, the L2 front reads and forwards to L2RPC, each to the chain in this
+// process when unset.
 func (f Fronts) check() error {
 	for _, a := range []struct {
 		flag *cli.StringFlag
@@ -849,13 +959,11 @@ func (f Fronts) check() error {
 		}
 	}
 	switch {
-	case f.L2Front != "" && f.L2RPC == "":
-		return fmt.Errorf("%w: --%s reads the chain through --%s", ErrConfig, ComposerL2FrontFlag.Name, ComposerL2RPCFlag.Name)
 	case f.L2RPC != "" && f.L2Front == "":
 		return fmt.Errorf("%w: --%s serves --%s", ErrConfig, ComposerL2RPCFlag.Name, ComposerL2FrontFlag.Name)
 	case f.L2RPC != "" && !isHTTP(f.L2RPC):
 		return fmt.Errorf("%w: --%s %q is not an http(s) URL", ErrConfig, ComposerL2RPCFlag.Name, l1.RedactURL(f.L2RPC))
-	case f.L1Front != "" && !isHTTP(f.L1):
+	case f.L1Front != "" && f.L1 != "" && !isHTTP(f.L1):
 		// The front forwards over HTTP.
 		return fmt.Errorf("%w: --%s forwards to --%s over http(s), not %s", ErrConfig, ComposerL1FrontFlag.Name, L1RPCFlag.Name, l1.RedactURL(f.L1))
 	}
@@ -883,11 +991,9 @@ func composerProcessConfig(cmd *cli.Command) (*ComposerProcessConfig, error) {
 		return nil, fmt.Errorf("%w: --%s requires --%s", ErrConfig, ComposerSequencerFlag.Name, ComposerFlag.Name)
 	case cmd.Bool(SequencerFlag.Name):
 		return nil, fmt.Errorf("%w: --%s names a remote sequencer; with --%s the composer runs in the sequencer's process", ErrConfig, ComposerSequencerFlag.Name, SequencerFlag.Name)
-	case cmd.String(ChainFlag.Name) != "":
-		return nil, fmt.Errorf("%w: --%s runs on a node of its own, not beside its L1 (--%s)", ErrConfig, ComposerSequencerFlag.Name, ChainFlag.Name)
 	case !cmd.IsSet(SequencerAddressFlag.Name):
 		return nil, fmt.Errorf("%w: --%s requires --%s: the composer follows only the heads the sequencer signs", ErrConfig, ComposerSequencerFlag.Name, SequencerAddressFlag.Name)
-	case node == "":
+	case node == "" && cmd.String(ChainFlag.Name) == "":
 		return nil, fmt.Errorf("%w: --%s composes against the L1 node of --%s", ErrConfig, ComposerSequencerFlag.Name, L1RPCFlag.Name)
 	}
 	for _, f := range append(slices.Clone(composerFlags), &P2PListenFlag, &P2PPeersFlag, &SequencerRPCFlag) {

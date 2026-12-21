@@ -369,21 +369,37 @@ func chainID(ctx context.Context, url string) uint64 {
 	return uint64(id)
 }
 
+// creation returns the user's transaction at nonce on chain id creating an
+// empty contract.
+func creation(t *testing.T, id, nonce uint64) hexutil.Bytes {
+	t.Helper()
+	return sign(t, &types.DynamicFeeTransaction{
+		CommonTx: types.CommonTx{Nonce: nonce, GasLimit: 100_000},
+		ChainID:  *uint256.NewInt(id), TipCap: *uint256.NewInt(common.GWei), FeeCap: *uint256.NewInt(10 * common.GWei),
+	})
+}
+
+// sign returns the encoding of tx signed by the user.
+func sign(t *testing.T, tx *types.DynamicFeeTransaction) hexutil.Bytes {
+	t.Helper()
+	signed, err := types.SignTx(tx, *types.LatestSignerForChainID(&tx.ChainID), derivertest.UserKey)
+	require.NoError(t, err)
+	var encoded bytes.Buffer
+	require.NoError(t, signed.MarshalBinary(&encoded))
+	return encoded.Bytes()
+}
+
 // devnetTx returns the user's transaction to bob on eez-devnet at nonce,
 // carrying value wei and data zero bytes.
 func devnetTx(t *testing.T, nonce, value, data uint64) hexutil.Bytes {
 	t.Helper()
 	chainID := networks.Devnet.Config.ChainID
-	signed, err := types.SignTx(&types.DynamicFeeTransaction{
+	return sign(t, &types.DynamicFeeTransaction{
 		CommonTx: types.CommonTx{Nonce: nonce, GasLimit: 21_000 + 10*data, To: &bob, Value: *uint256.NewInt(value), Data: make([]byte, data)},
 		ChainID:  *uint256.MustFromBig(chainID.ToBig()),
 		TipCap:   *uint256.NewInt(1),
 		FeeCap:   *uint256.NewInt(10 * common.GWei),
-	}, *types.LatestSignerForChainID(chainID), derivertest.UserKey)
-	require.NoError(t, err)
-	var encoded bytes.Buffer
-	require.NoError(t, signed.MarshalBinary(&encoded))
-	return encoded.Bytes()
+	})
 }
 
 // inclusion is where eth_getTransactionReceipt places a transaction.
@@ -1076,7 +1092,9 @@ func TestSequencerBinaryHaltsOffTheL1Grid(t *testing.T) {
 // blocks later, follows the heads the sequencer signs and publishes on the
 // overlay, fetching the blocks it lacks from the EEZ chain's sentry on
 // --eez.port over eth/69. The EEZ chain's debug API serves the witnesses the
-// sequencer captures.
+// sequencer captures. The composer beside the sequencer builds its blocks, and
+// its fronts serve both chains from the process: each forwards to its chain's
+// eth API and pool, and reads there the target of a cross-chain transaction.
 func TestAllInOneSequencerBinary(t *testing.T) {
 	bin := os.Getenv("EEZ_ERIGON")
 	if bin == "" {
@@ -1087,6 +1105,7 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 	const l1ChainID, l1BlockTime = 31337, 6
 	l1Genesis := chainspec.DeveloperGenesisBlock()
 	l1Genesis.Config.ChainID = uint256.NewInt(l1ChainID)
+	l1Genesis.Alloc[crypto.PubkeyToAddress(derivertest.UserKey.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
 	raw, err := json.Marshal(l1Genesis)
 	require.NoError(t, err)
 	l1GenesisFile := filepath.Join(t.TempDir(), "l1.json")
@@ -1114,14 +1133,18 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 	secret[0] = 1
 	jwt := filepath.Join(t.TempDir(), "jwt.hex")
 	require.NoError(t, os.WriteFile(jwt, []byte(hex.EncodeToString(secret)), 0o600))
-	l1HTTP, l2HTTP := freePort(t), freePort(t)
+	l1HTTP, l2HTTP, l1Front, l2Front := freePort(t), freePort(t), freePort(t), freePort(t)
+	posterFile := filepath.Join(t.TempDir(), "poster.key")
+	require.NoError(t, crypto.SaveECDSA(posterFile, newKey(t)))
 	l2URL := "http://127.0.0.1:" + l2HTTP
 	s := start(t, bin, l1HTTP, "--datadir", dir, "--networkid", strconv.FormatUint(l1ChainID, 10), "--externalcl",
 		"--authrpc.jwtsecret", jwt, "--http.api=eth", "--port", freePort(t), "--nat=none", "--nodiscover",
 		"--eez.enabled", "--eez.chain=eez-devnet", "--eez.sync.l1only=true", "--eez.http.port", l2HTTP, "--eez.http.api=eth,debug,eez,admin",
 		"--eez.port", l2P2P, "--eez.l1.poll=200ms", "--eez.sequencer", "--eez.proof.time=2s", "--eez.submission.slack=500ms",
 		"--eez.sequencer.maxdepth=0", "--eez.sequencer.keyfile", keyFile, "--eez.p2p.listen=/ip4/127.0.0.1/tcp/"+seqOverlay,
-		"--eez.trustedpeers", enodeURL(signedNode, signedP2P))
+		"--eez.trustedpeers", enodeURL(signedNode, signedP2P),
+		"--eez.composer", "--eez.poster.keyfile", posterFile, "--eez.composer.l1front=127.0.0.1:"+l1Front, "--eez.composer.l2front=127.0.0.1:"+l2Front,
+		"--eez.attesters=http://127.0.0.1:1", "--eez.attester.address=0x0000000000000000000000000000000000000a01", "--eez.proofsystem=0x0000000000000000000000000000000000000a02")
 	s.waitFor("the L1's RPC", func() bool { return chainID(t.Context(), s.url) == l1ChainID })
 	s.waitFor("the EEZ chain's RPC", func() bool { return chainID(t.Context(), l2URL) == networks.Devnet.Config.ChainID.Uint64() })
 	f := start(t, bin, freePort(t), "--eez.enabled", "--chain=eez-devnet", "--datadir", followerDir, "--eez.l1.rpc", s.url,
@@ -1165,6 +1188,25 @@ func TestAllInOneSequencerBinary(t *testing.T) {
 		h, err := blockHash(t.Context(), f.url, receipt.BlockNumber.String())
 		return err == nil && h == receipt.BlockHash
 	})
+
+	// Each front answers for its chain, and sends what is no cross-chain call
+	// to that chain's pool.
+	l2ChainID := networks.Devnet.Config.ChainID.Uint64()
+	for _, c := range []struct {
+		front, chain string
+		id, nonce    uint64
+	}{{"http://127.0.0.1:" + l1Front, s.url, l1ChainID, 0}, {"http://127.0.0.1:" + l2Front, l2URL, l2ChainID, 1}} {
+		require.Equal(t, c.id, chainID(t.Context(), c.front))
+		err := call(t.Context(), c.front, "eth_sendRawTransaction", new(common.Hash), sign(t, &types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{Nonce: c.nonce, GasLimit: 100_000, To: &bob},
+			ChainID:  *uint256.NewInt(c.id), TipCap: *uint256.NewInt(common.GWei), FeeCap: *uint256.NewInt(10 * common.GWei),
+		}))
+		require.ErrorContains(t, err, "no code on the source chain", "chain %d", c.id)
+		created := creation(t, c.id, c.nonce)
+		require.NoError(t, call(t.Context(), c.front, "eth_sendRawTransaction", new(common.Hash), created), "chain %d", c.id)
+		s.included(c.chain, crypto.Keccak256Hash(created))
+	}
+	require.Contains(t, s.output.String(), "eez.composer.block.built")
 
 	// Started blocks later, the follower of signed heads gets the earlier
 	// blocks over devp2p alone: the overlay carries the head's block only,

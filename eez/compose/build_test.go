@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/eez/systemtx"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -148,8 +149,9 @@ func TestRank(t *testing.T) {
 // TestBuildTakesTheBestBlock: every connected composer gets the ticket after
 // its parent's head; the ticket closes once each answered, and the block
 // claiming the most gas is imported first and taken.
-func TestBuildTakesTheBestBlock(t *testing.T) {
-	h := newHarness(t)
+func TestBuildTakesTheBestBlock(t *testing.T) { overEachTransport(t, testBuildTakesTheBestBlock) }
+
+func testBuildTakesTheBestBlock(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	a, b := h.composer(t, 1), h.composer(t, 2)
@@ -168,8 +170,9 @@ func TestBuildTakesTheBestBlock(t *testing.T) {
 
 // TestBuildStrikesARefusedBlock: a block the node refuses strikes its
 // composer, whose blocks then rank last, and the next block is taken.
-func TestBuildStrikesARefusedBlock(t *testing.T) {
-	h := newHarness(t)
+func TestBuildStrikesARefusedBlock(t *testing.T) { overEachTransport(t, testBuildStrikesARefusedBlock) }
+
+func testBuildStrikesARefusedBlock(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	a, b := h.composer(t, 1), h.composer(t, 2)
@@ -194,8 +197,9 @@ func TestBuildStrikesARefusedBlock(t *testing.T) {
 
 // TestBuildUnavailable: with no composer connected, or none giving a block,
 // Build fails ErrComposerUnavailable naming why.
-func TestBuildUnavailable(t *testing.T) {
-	h := newHarness(t)
+func TestBuildUnavailable(t *testing.T) { overEachTransport(t, testBuildUnavailable) }
+
+func testBuildUnavailable(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	got := wait(t, h.build(t, parent, 0))
@@ -299,7 +303,10 @@ func TestSubmitRefuses(t *testing.T) {
 // more DA bytes than a block may, over which its slot could not settle in
 // one batch, is refused.
 func TestSubmitRefusesABlockOverTheDABudget(t *testing.T) {
-	h := newHarness(t)
+	overEachTransport(t, testSubmitRefusesABlockOverTheDABudget)
+}
+
+func testSubmitRefusesABlockOverTheDABudget(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	c := h.composer(t, 1)
@@ -312,10 +319,38 @@ func TestSubmitRefusesABlockOverTheDABudget(t *testing.T) {
 	require.ErrorIs(t, wait(t, done).err, sequencer.ErrComposerUnavailable)
 }
 
+// TestOversizedBlockRefused: a block over the size one may have is refused,
+// plain or rich.
+func TestOversizedBlockRefused(t *testing.T) { overEachTransport(t, testOversizedBlockRefused) }
+
+func testOversizedBlockRefused(t *testing.T, h *harness) {
+	parent := testChain(1)[0]
+	h.heads.sign(parent)
+	c := h.composer(t, 1)
+	header := child(parent, 1, 1).Header()
+	header.Extra = make([]byte, params.MaxRlpBlockSize)
+	big := types.NewBlockWithHeader(header, nil)
+	done := h.build(t, parent, 10*time.Second)
+	replies := []*composepb.SubmitReply{c.answerBlock(t, c.ticket(t), big)}
+	require.ErrorIs(t, wait(t, done).err, sequencer.ErrComposerUnavailable)
+
+	enc, err := rlp.EncodeToBytes(big)
+	require.NoError(t, err)
+	out := h.asked(t, parent)
+	replies = append(replies, rich(c, t, c.ticket(t), &composepb.RichSyncBlock{Block: enc}))
+	require.NotEmpty(t, answered(t, out).GetFailed())
+	for _, reply := range replies {
+		require.Equal(t, composepb.SubmitRefusal_SUBMIT_REFUSAL_INVALID, reply.GetRefused())
+		require.Contains(t, reply.GetDetail(), "bytes, over the")
+	}
+	require.Empty(t, h.imported)
+}
+
 // TestSubmitLate: an answer to a ticket that closed early, on another
 // composer's block, is refused LATE.
-func TestSubmitLate(t *testing.T) {
-	h := newHarness(t)
+func TestSubmitLate(t *testing.T) { overEachTransport(t, testSubmitLate) }
+
+func testSubmitLate(t *testing.T, h *harness) {
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	a, b := h.composer(t, 1), h.composer(t, 2)

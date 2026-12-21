@@ -98,7 +98,7 @@ func produce(t *testing.T, h *harness, pool txnprovider.TxnProvider, budget int)
 	t.Helper()
 	s, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: devnet(), DABudget: budget}, h.follower, pool, log.New())
 	require.NoError(t, err)
-	require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 6}))
+	require.NoError(t, s.LiveBlock(t.Context()))
 	return hashes(h.block(t, 1).Transactions())
 }
 

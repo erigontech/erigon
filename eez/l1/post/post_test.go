@@ -327,6 +327,7 @@ func TestSend(t *testing.T) {
 		refuse  map[int]bool
 		down    map[int]bool
 		dead    bool   // the builder does not listen
+		none    bool   // there is no builder
 		params  string // the bundle's request params; empty when none is sent
 		unsure  bool   // the error leaves the posting possibly sent
 		sent    Sent
@@ -399,6 +400,12 @@ func TestSend(t *testing.T) {
 			params: `{"txs":["%s"],"blockNumber":"0x64"}`, err: "eth_sendBundle",
 		},
 		{
+			name: "no builder", txs: 2, target: Target{Block: 100, Time: 1234}, none: true, sent: Sent{Block: 100, Pooled: true}, mempool: 2, tries: 2,
+		},
+		{
+			name: "no builder for a posting over the pool's limit", txs: 1, input: 128 * 1024, target: Target{Block: 100}, none: true, err: "eth_sendBundle",
+		},
+		{
 			name: "a block L1 has passed", txs: 1, target: Target{Block: 90}, answer: accepted,
 			params: `{"txs":["%s"],"blockNumber":"0x64"}`, sent: Sent{Block: 100},
 		},
@@ -418,6 +425,9 @@ func TestSend(t *testing.T) {
 			url := serve(t, b)
 			if c.dead {
 				url = "http://127.0.0.1:1"
+			}
+			if c.none {
+				url = ""
 			}
 			p := poster(t, n, url)
 			var txs []types.Transaction

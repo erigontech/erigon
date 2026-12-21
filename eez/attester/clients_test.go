@@ -303,7 +303,7 @@ func TestEndpointStops(t *testing.T) {
 	lis := localListener(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- e.serve(ctx, svc, lis) }()
+	go func() { done <- e.Serve(ctx, svc, lis) }()
 	s, err := dialProver(t, lis.Addr().String()).ProveStream(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, s.Send(&provepb.ClientFrame{RequestId: 1}))

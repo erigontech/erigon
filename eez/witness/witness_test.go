@@ -62,6 +62,39 @@ func (p *pool) ProvideTxns(context.Context, ...txnprovider.ProvideOption) ([]typ
 	return txs, nil
 }
 
+// ticker is a sequencer that builds one block per tick.
+type ticker struct {
+	*sequencer.Sequencer
+	c sequencer.Committer
+	// now is its clock.
+	now uint64
+}
+
+func newTicker(t *testing.T, cfg sequencer.Config, c sequencer.Committer, p txnprovider.TxnProvider) *ticker {
+	t.Helper()
+	tk := &ticker{c: c}
+	cfg.Timing = sequencer.Timing{L1: 12 * time.Second, L2: 2 * time.Second, Proof: 4 * time.Second, Slack: 1500 * time.Millisecond}
+	cfg.Now = func() time.Time { return time.Unix(int64(tk.now), 0) }
+	s, err := sequencer.New(derivertest.Config(), cfg, c, p, log.New())
+	require.NoError(t, err)
+	tk.Sequencer = s
+	return tk
+}
+
+// tick handles the Live tick at the timestamp of the head's child, after a
+// first trigger with no block to build.
+func (s *ticker) tick(ctx context.Context) error {
+	head, err := s.c.Head(ctx)
+	if err != nil {
+		return err
+	}
+	s.now = head.Time + 2
+	if err := s.Handle(ctx, sequencer.SyncSlot{}); err != nil {
+		return err
+	}
+	return s.Handle(ctx, sequencer.LiveTick{})
+}
+
 // user signs the devnet user's transactions.
 type user struct {
 	t     *testing.T
@@ -118,9 +151,7 @@ func TestRecordValidated(t *testing.T) {
 	builder := jsonrpc.NewHeadWitnesses(m.DB, m.BlockReader, m.Engine)
 	none := func() uint64 { return 0 }
 	early, late := witness.NewCapture(builder, validated, none), witness.NewCapture(builder, committed, none)
-	timing := sequencer.Timing{L1: 12 * time.Second, L2: 2 * time.Second, Proof: 4 * time.Second, Slack: 1500 * time.Millisecond}
-	s, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: timing}, f, &pool{}, log.New())
-	require.NoError(t, err)
+	s := newTicker(t, sequencer.Config{}, f, &pool{})
 
 	head, err := f.Head(ctx)
 	require.NoError(t, err)
@@ -206,9 +237,7 @@ func TestCapture(t *testing.T) {
 		}
 	})
 	p := &pool{}
-	timing := sequencer.Timing{L1: 12 * time.Second, L2: 2 * time.Second, Proof: 4 * time.Second, Slack: 1500 * time.Millisecond}
-	s, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: timing, Witnesses: capture}, f, p, log.New())
-	require.NoError(t, err)
+	s := newTicker(t, sequencer.Config{Witnesses: capture}, f, p)
 
 	u := &user{t: t}
 	// A contract storing calldata word 1 at the slot calldata word 0 names.
@@ -226,7 +255,7 @@ func TestCapture(t *testing.T) {
 		p.mu.Lock()
 		p.txs = txs
 		p.mu.Unlock()
-		require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 1_000}))
+		require.NoError(t, s.tick(t.Context()))
 		head, err := f.Head(t.Context())
 		require.NoError(t, err)
 		require.Equal(t, uint64(i+1), head.Number.Uint64())
@@ -257,7 +286,7 @@ func TestCapture(t *testing.T) {
 
 	// The next block's record prunes what finality covers.
 	finalized = 3
-	require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 1_000}))
+	require.NoError(t, s.tick(t.Context()))
 	for n := uint64(1); n <= uint64(len(blocks))+1; n++ {
 		block, err := chain.BlockByNumber(t.Context(), n)
 		require.NoError(t, err)
@@ -338,13 +367,11 @@ func TestCaptureUnexecutedGenesis(t *testing.T) {
 		execute: func(ctx context.Context) error { return chain.ForkChoice(ctx, g, g, g) },
 	}
 	p := &pool{}
-	timing := sequencer.Timing{L1: 12 * time.Second, L2: 2 * time.Second, Proof: 4 * time.Second, Slack: 1500 * time.Millisecond}
-	s, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: timing, Witnesses: capture}, f, p, log.New())
-	require.NoError(t, err)
+	s := newTicker(t, sequencer.Config{Witnesses: capture}, f, p)
 
 	u := &user{t: t}
 	p.txs = []types.Transaction{u.tx(&common.Address{1}, nil)}
-	require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 1_000}))
+	require.NoError(t, s.tick(t.Context()))
 	require.NoError(t, capture.err)
 	block, err := chain.BlockByNumber(t.Context(), 1)
 	require.NoError(t, err)
@@ -385,24 +412,30 @@ func TestCaptureWhileStopping(t *testing.T) {
 	seqCtx, stop := context.WithCancel(t.Context())
 	u := &user{t: t}
 	p := &stopping{stop: stop, txs: []types.Transaction{u.tx(&common.Address{1}, nil)}}
-	timing := sequencer.Timing{L1: 12 * time.Second, L2: 2 * time.Second, Proof: 4 * time.Second, Slack: 1500 * time.Millisecond}
-	s, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: timing, Witnesses: capture}, f, p, log.New())
-	require.NoError(t, err)
+	s := newTicker(t, sequencer.Config{Witnesses: capture}, f, p)
 
-	require.NoError(t, s.Handle(seqCtx, sequencer.LiveTick{SyncHeight: 1_000}))
+	if err := s.tick(seqCtx); err != nil {
+		require.ErrorIs(t, err, context.Canceled, "the tick's next look at the head")
+	}
 	block, err := chain.BlockByNumber(t.Context(), 1)
 	require.NoError(t, err)
 	require.Len(t, block.Transactions(), 1)
 	replay(t, st, m.Engine, block)
 }
 
-// replaced has each produced block replaced as soon as the command that
-// committed it ends, as derivation can replace it.
+// replaced has the first produced block replaced as soon as the command that
+// committed it ends, as derivation can replace it, and the next build find
+// the head moved.
 type replaced struct {
 	*follower.Follower
+	done bool
 }
 
-func (r replaced) Produce(ctx context.Context, in deriver.HeaderInputs, txs txnprovider.TxnProvider, hook follower.CommitHook) (*types.BlockWithReceipts, error) {
+func (r *replaced) Produce(ctx context.Context, in deriver.HeaderInputs, txs txnprovider.TxnProvider, hook follower.CommitHook) (*types.BlockWithReceipts, error) {
+	if r.done {
+		return nil, follower.ErrStaleParent
+	}
+	r.done = true
 	built, err := r.Follower.Produce(ctx, in, txs, hook)
 	if err != nil {
 		return nil, err
@@ -427,11 +460,9 @@ func TestCaptureBeforeDerivation(t *testing.T) {
 	capture := witness.NewCapture(jsonrpc.NewHeadWitnesses(m.DB, m.BlockReader, m.Engine), st, func() uint64 { return 0 })
 	u := &user{t: t}
 	p := &pool{txs: []types.Transaction{u.tx(&common.Address{1}, nil)}}
-	timing := sequencer.Timing{L1: 12 * time.Second, L2: 2 * time.Second, Proof: 4 * time.Second, Slack: 1500 * time.Millisecond}
-	s, err := sequencer.New(derivertest.Config(), sequencer.Config{Timing: timing, Witnesses: capture}, replaced{f}, p, log.New())
-	require.NoError(t, err)
+	s := newTicker(t, sequencer.Config{Witnesses: capture}, &replaced{Follower: f}, p)
 
-	require.NoError(t, s.Handle(t.Context(), sequencer.LiveTick{SyncHeight: 1_000}))
+	require.NoError(t, s.tick(t.Context()))
 	produced := s.Status().Last
 	require.NotNil(t, produced)
 	head, err := f.Head(t.Context())

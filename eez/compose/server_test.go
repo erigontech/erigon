@@ -201,6 +201,18 @@ func newHarnessOf(t *testing.T, signer common.Address) *harness {
 	return h
 }
 
+// overEachTransport runs test against a harness whose composers connect over
+// gRPC, then against one whose composers are in the sequencer's process.
+func overEachTransport(t *testing.T, test func(*testing.T, *harness)) {
+	t.Helper()
+	t.Run("grpc", func(t *testing.T) { test(t, newHarness(t)) })
+	t.Run("direct", func(t *testing.T) {
+		h := newHarness(t)
+		h.client = NewDirectClient(h.server)
+		test(t, h)
+	})
+}
+
 func secretOf(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
 
 // subscribe subscribes the composer holding secret with c.
@@ -245,10 +257,13 @@ func headOf(t *testing.T, f *composepb.Frame) common.Hash {
 }
 
 // TestSubscribeWelcomesThenTheHead: a composer whose config matches is
-// welcomed with the protocol version, the signer, the sequencer process and
-// its numbering, then gets the latest signed head and each newer one.
+// welcomed with the protocol version, the signer and the sequencer process,
+// then gets the latest signed head and each newer one.
 func TestSubscribeWelcomesThenTheHead(t *testing.T) {
-	h := newHarness(t)
+	overEachTransport(t, testSubscribeWelcomesThenTheHead)
+}
+
+func testSubscribeWelcomesThenTheHead(t *testing.T, h *harness) {
 	chain := testChain(2)
 	h.heads.sign(chain[0])
 	stream := h.subscribe(t, testConfig, secretOf(1))
@@ -257,7 +272,6 @@ func TestSubscribeWelcomesThenTheHead(t *testing.T) {
 	require.Equal(t, uint32(Version), w.GetVersion())
 	require.Equal(t, func() []byte { a := common.Address{0x5e}; return a[:] }(), w.GetSequencer())
 	require.Equal(t, h.remote.Instance(), Instance(w.GetInstance()))
-	require.Equal(t, uint64(1), w.GetNumbering())
 	require.Equal(t, chain[0].Hash(), headOf(t, next(t, stream)))
 	h.heads.sign(chain[1])
 	require.Equal(t, chain[1].Hash(), headOf(t, next(t, stream)))
@@ -266,8 +280,9 @@ func TestSubscribeWelcomesThenTheHead(t *testing.T) {
 // TestSubscribeRefusesAMismatch: a composer whose config differs is refused
 // FAILED_PRECONDITION naming the field; one without a secret,
 // INVALID_ARGUMENT.
-func TestSubscribeRefusesAMismatch(t *testing.T) {
-	h := newHarness(t)
+func TestSubscribeRefusesAMismatch(t *testing.T) { overEachTransport(t, testSubscribeRefusesAMismatch) }
+
+func testSubscribeRefusesAMismatch(t *testing.T, h *harness) {
 	theirs := testConfig
 	theirs.ChainSpecDigest = common.Hash{9}
 	_, err := h.subscribe(t, theirs, secretOf(1)).Recv()
@@ -279,52 +294,64 @@ func TestSubscribeRefusesAMismatch(t *testing.T) {
 }
 
 // TestResubscribeAbortsTheOlder: a process subscribing again keeps its
-// session's numbering, and its older subscription ends ABORTED.
-func TestResubscribeAbortsTheOlder(t *testing.T) {
-	h := newHarness(t)
+// session, and its older subscription ends ABORTED.
+func TestResubscribeAbortsTheOlder(t *testing.T) { overEachTransport(t, testResubscribeAbortsTheOlder) }
+
+func testResubscribeAbortsTheOlder(t *testing.T, h *harness) {
 	first := h.subscribe(t, testConfig, secretOf(1))
-	require.Equal(t, uint64(1), next(t, first).GetWelcome().GetNumbering())
+	require.NotNil(t, next(t, first).GetWelcome())
 	second := h.subscribe(t, testConfig, secretOf(1))
-	require.Equal(t, uint64(1), next(t, second).GetWelcome().GetNumbering())
+	require.NotNil(t, next(t, second).GetWelcome())
+	h.remote.sendFrame(InstanceOf(secretOf(1)), 1, disposing(1))
+	require.NotNil(t, next(t, second).GetDispose(), "the session it had")
 	_, err := first.Recv()
 	require.Equal(t, codes.Aborted, status.Code(err))
 	require.ErrorContains(t, err, "subscribed again")
 }
 
-// TestFramesResentUntilAcknowledged: outcome and dispose frames go out in
-// sequence order and again on a resubscription, until acknowledged in their
-// numbering; an acknowledgement for another sequencer process or numbering is
-// refused.
-func TestFramesResentUntilAcknowledged(t *testing.T) {
-	h := newHarness(t)
-	stream := h.subscribe(t, testConfig, secretOf(1))
-	welcome := next(t, stream).GetWelcome()
+// TestFramesSentOnce: an outcome or dispose frame goes out as it is issued,
+// also while a ticket waits for its parent's head, and once: not to a process
+// connected since, nor in a session another took the place of.
+func TestFramesSentOnce(t *testing.T) { overEachTransport(t, testFramesSentOnce) }
+
+func testFramesSentOnce(t *testing.T, h *harness) {
+	chain := testChain(2)
+	h.heads.sign(chain[0])
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream, err := h.client.Subscribe(ctx, testConfig.Request(secretOf(1)))
+	require.NoError(t, err)
+	require.NotNil(t, next(t, stream).GetWelcome())
+	headOf(t, next(t, stream))
+	n, hash := chain[1].NumberU64(), chain[1].Hash()
+	waiting := &composepb.Ticket{Parent: &composepb.BlockRef{Number: &n, Hash: hash[:]}, Kind: &composepb.Ticket_Live{Live: &composepb.Unit{}}}
+	o, reason := h.remote.issueTicket(waiting, false, inputs(chain[1].Header()), time.Now().Add(time.Minute), time.Minute)
+	require.NotNil(t, o, reason)
 	composer := InstanceOf(secretOf(1))
-	for range 2 {
-		_, ok := h.remote.pushFrame(composer, welcome.GetNumbering(), &composepb.Frame{Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{}}})
-		require.True(t, ok)
-	}
-	require.Equal(t, uint64(1), next(t, stream).GetSeq())
-	require.Equal(t, uint64(2), next(t, stream).GetSeq())
-	ack := func(sequencer []byte, numbering uint64) error {
-		through := uint64(1)
-		_, err := h.client.Acknowledge(t.Context(), &composepb.Acknowledgement{Through: &through, SequencerInstance: sequencer, Numbering: &numbering, Secret: secretOf(1)})
-		return err
-	}
-	other := make([]byte, 16)
-	require.Equal(t, codes.FailedPrecondition, status.Code(ack(other, welcome.GetNumbering())))
-	require.Equal(t, codes.FailedPrecondition, status.Code(ack(welcome.GetInstance(), welcome.GetNumbering()+1)))
-	require.NoError(t, ack(welcome.GetInstance(), welcome.GetNumbering()))
+	h.remote.sendFrame(composer, 1, disposing(1))
+	require.NotNil(t, next(t, stream).GetDispose(), "the ticket still waits")
+
+	cancel()
+	require.Eventually(t, func() bool {
+		h.remote.mu.Lock()
+		defer h.remote.mu.Unlock()
+		return !h.remote.sessions.get(composer).connected()
+	}, 5*time.Second, 5*time.Millisecond)
+	h.remote.sendFrame(composer, 1, disposing(2))
 	again := h.subscribe(t, testConfig, secretOf(1))
 	require.NotNil(t, next(t, again).GetWelcome())
-	require.Equal(t, uint64(2), next(t, again).GetSeq(), "only the frame not acknowledged")
+	headOf(t, next(t, again))
+	h.remote.sendFrame(composer, 2, disposing(3))
+	h.remote.sendFrame(composer, 1, disposing(4))
+	require.Equal(t, disposing(4).GetDispose().GetDispositions()[0].GetBatchId(), next(t, again).GetDispose().GetDispositions()[0].GetBatchId())
 }
 
-// TestTicketAfterItsParentsHead: a ticket goes out right after the head of
-// its parent, with the time left to its deadline; one whose parent's head
-// does not go out by its deadline is withheld.
-func TestTicketAfterItsParentsHead(t *testing.T) {
-	h := newHarness(t)
+// TestTicketAfterItsParentsHead: a ticket goes out after the head of its
+// parent and the frames issued before it, with the time left to its deadline;
+// one whose parent's head does not go out by its deadline is withheld.
+func TestTicketAfterItsParentsHead(t *testing.T) { overEachTransport(t, testTicketAfterItsParentsHead) }
+
+func testTicketAfterItsParentsHead(t *testing.T, h *harness) {
 	chain := testChain(3)
 	h.heads.sign(chain[0])
 	stream := h.subscribe(t, testConfig, secretOf(1))
@@ -337,7 +364,13 @@ func TestTicketAfterItsParentsHead(t *testing.T) {
 		require.NotNil(t, o, reason)
 		return tk.GetId()
 	}
+	for b := range byte(3) {
+		h.remote.sendFrame(InstanceOf(secretOf(1)), 1, disposing(b))
+	}
 	id := ticket(chain[1], time.Minute)
+	for range 3 {
+		require.NotNil(t, next(t, stream).GetDispose())
+	}
 	h.heads.sign(chain[1])
 	require.Equal(t, chain[1].Hash(), headOf(t, next(t, stream)))
 	f := next(t, stream).GetTicket()
@@ -354,8 +387,9 @@ func TestTicketAfterItsParentsHead(t *testing.T) {
 // TestBlocksNewestFirst: Blocks walks down from a canonical block by parent
 // hash, newest first, up to count, and stops off the canonical chain; a count
 // of 0 is refused.
-func TestBlocksNewestFirst(t *testing.T) {
-	h := newHarness(t)
+func TestBlocksNewestFirst(t *testing.T) { overEachTransport(t, testBlocksNewestFirst) }
+
+func testBlocksNewestFirst(t *testing.T, h *harness) {
 	chain := testChain(3)
 	for _, b := range chain[1:] {
 		h.blocks[b.Hash()] = b

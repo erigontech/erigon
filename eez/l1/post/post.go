@@ -118,7 +118,8 @@ type signed struct {
 }
 
 // New returns a poster of key's calls to the contract at to, tipping
-// priority, whose bundles go to the eth_sendBundle endpoint builder.
+// priority, whose bundles go to the eth_sendBundle endpoint builder; with
+// none, they go to node's pool.
 func New(ctx context.Context, key *ecdsa.PrivateKey, to common.Address, priority uint64, builder string, node L1, logger log.Logger) (*Poster, error) {
 	cctx, cancel := context.WithTimeout(ctx, nodeTimeout)
 	id, err := node.ChainID(cctx)
@@ -293,7 +294,9 @@ func (p *Poster) Send(ctx context.Context, txs []types.Transaction, target Targe
 			block = head.Number + nextBlockSlack
 		}
 	}
-	err = p.bundle(ctx, raw, block, target.Time)
+	if err = errNoBundles; p.builder != "" {
+		err = p.bundle(ctx, raw, block, target.Time)
+	}
 	switch {
 	case err == nil:
 		return Sent{Block: block, Time: target.Time}, nil
@@ -307,7 +310,7 @@ func (p *Poster) Send(ctx context.Context, txs []types.Transaction, target Targe
 			"size", size, "limit", maxPooled)
 		return Sent{}, fmt.Errorf("posting of %d bytes over the %d an L1 pool admits: settling it needs a builder with eth_sendBundle", size, maxPooled)
 	}
-	p.logger.Warn("[eez] builder has no eth_sendBundle, sending through the mempool", "event", "eez.poster.mempool",
+	p.logger.Warn("[eez] no builder with eth_sendBundle, sending through the mempool", "event", "eez.poster.mempool",
 		"block", block, "txs", len(raw))
 	// Taken, refused or unanswered, the posting leaves its nonce to a pool's
 	// replacement rule.

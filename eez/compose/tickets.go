@@ -77,10 +77,10 @@ func (c checked) usable() bool { return c.kind == answerBlock || c.kind == answe
 // received is one composer's answer to a ticket, checked.
 type received struct {
 	composer Instance
-	// numbering is that of the composer's session when it arrived, which
-	// its outcome is sent in.
-	numbering uint64
-	name      string
+	// session is the composer's when it arrived, the only one its outcome is
+	// sent in.
+	session uint64
+	name    string
 	// arrival is its place among the ticket's answers, from 0.
 	arrival uint32
 	gasUsed uint64
@@ -185,13 +185,13 @@ func (o *openTicket) closed(deadline time.Time) closedTicket {
 
 // arrived is an answer whose arrival was taken, to be checked.
 type arrived struct {
-	ticket    *composepb.Ticket
-	rich      bool
-	inputs    deriver.HeaderInputs
-	composer  Instance
-	numbering uint64
-	name      string
-	arrival   uint32
+	ticket   *composepb.Ticket
+	rich     bool
+	inputs   deriver.HeaderInputs
+	composer Instance
+	session  uint64
+	name     string
+	arrival  uint32
 	// closedEarly is why it is late: its ticket closed early, so it only
 	// says whether its composer keeps up.
 	closedEarly string
@@ -390,7 +390,7 @@ func (r *Remote) arrive(a *composepb.Answer) (arrived, *composepb.SubmitReply) {
 	if s == nil {
 		return arrived{}, refusal(composepb.SubmitRefusal_SUBMIT_REFUSAL_UNKNOWN_SESSION, "no session of this sequencer process belongs to the secret")
 	}
-	in := arrived{composer: composer, numbering: s.outbox.numbering, name: s.name}
+	in := arrived{composer: composer, session: s.id, name: s.name}
 	const notATarget = "the ticket did not go to this composer"
 	now := time.Now()
 	o := r.openTicket
@@ -453,7 +453,7 @@ func (r *Remote) record(in arrived, reply *composepb.SubmitReply, c checked) *co
 	}
 	// An answer counts for the session it arrived in, the only one its
 	// outcome reaches.
-	if s := r.sessions.get(in.composer); s == nil || s.outbox.numbering != in.numbering {
+	if r.sessions.in(in.composer, in.session) == nil {
 		if t != nil {
 			t.answering = sessionEnded
 			o.wake()
@@ -473,7 +473,7 @@ func (r *Remote) record(in arrived, reply *composepb.SubmitReply, c checked) *co
 		if t != nil {
 			t.answering = recorded
 		}
-		o.answers = append(o.answers, received{composer: in.composer, numbering: in.numbering, name: in.name, arrival: in.arrival, gasUsed: gas, answer: c})
+		o.answers = append(o.answers, received{composer: in.composer, session: in.session, name: in.name, arrival: in.arrival, gasUsed: gas, answer: c})
 		o.wake()
 	case reply.GetAccepted() != nil:
 		reason := in.closedEarly

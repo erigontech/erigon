@@ -29,9 +29,10 @@ import (
 // requestQueue bounds the frames waiting for the producer.
 const requestQueue = 64
 
-// Process is a composer process's link to its sequencer: the client, whose
-// verified heads and blocks the follower takes, and the producer of the
-// blocks the sequencer asks for. A sequencer that refuses it halts it.
+// Process is a composer's link to its sequencer, in the same process or
+// another: the client, whose verified heads and blocks the follower of another
+// process takes, and the producer of the blocks the sequencer asks for. A
+// sequencer that refuses it halts it.
 type Process struct {
 	client   *Client
 	heads    chan *seqsig.VerifiedHead
@@ -49,12 +50,17 @@ type Process struct {
 }
 
 // NewProcess returns the process of client, handing up to heads verified
-// heads to the follower ahead of it; halt receives the sequencer's refusal.
+// heads to the follower ahead of it, none with zero, on the sequencer's own
+// chain; halt receives the sequencer's refusal.
 func NewProcess(client *Client, heads int, halt func(error), logger log.Logger) *Process {
-	return &Process{
-		client: client, heads: make(chan *seqsig.VerifiedHead, heads), requests: make(chan Request, requestQueue),
+	p := &Process{
+		client: client, requests: make(chan Request, requestQueue),
 		newest: NewNewestTicket(), watch: NewHeadWatch(), halt: halt, logger: logger,
 	}
+	if heads > 0 {
+		p.heads = make(chan *seqsig.VerifiedHead, heads)
+	}
+	return p
 }
 
 // Heads returns the sequencer's verified heads, for the follower.
@@ -64,7 +70,7 @@ func (p *Process) Heads() <-chan *seqsig.VerifiedHead { return p.heads }
 // heads.
 func (p *Process) Client() *Client { return p.client }
 
-// Moved takes the follower's report of a head move; it does not block.
+// Moved takes the report of a move of the chain's head; it does not block.
 func (p *Process) Moved(hash common.Hash) { p.watch.Moved(hash) }
 
 // Produce has the process build and compose with cfg; it must be called

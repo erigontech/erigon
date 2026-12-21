@@ -145,7 +145,7 @@ func listenUnder(t *testing.T, svc *Service, admission Admission) string {
 	// stopTimeout.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- e.serve(ctx, svc, lis) }()
+	go func() { done <- e.Serve(ctx, svc, lis) }()
 	t.Cleanup(func() {
 		cancel()
 		require.NoError(t, <-done)
@@ -493,18 +493,32 @@ func TestSessionLimits(t *testing.T) {
 }
 
 // TestClientRoundTrip: Erigon's composer client proves each recorded live
-// or timeless settlement against the service, and gets the mined proof.
+// or timeless settlement against the service, dialled or in its process, and
+// gets the mined proof, again for the same window on the session it keeps.
 func TestClientRoundTrip(t *testing.T) {
+	signer := common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
 	for _, name := range []string{"captured-devnet-anchor-402", "native-devnet-inbound-204", "native-devnet-outbound-216", "native-devnet-mixed-210"} {
-		t.Run(name, func(t *testing.T) {
-			w := loadWindow(t, name)
-			client, err := prove.Dial("http://"+listen(t, w, DefaultLimits), common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"), w.vkey(), nil)
-			require.NoError(t, err)
-			defer client.Close()
-			sig, err := client.Prove(t.Context(), w.proved(t))
-			require.NoError(t, err)
-			require.Equal(t, common.Bytes2Hex(w.minedProof), common.Bytes2Hex(sig))
-		})
+		for transport, connect := range map[string]func(*testing.T, *window) *prove.Client{
+			"dialled": func(t *testing.T, w *window) *prove.Client {
+				client, err := prove.Dial("http://"+listen(t, w, DefaultLimits), signer, w.vkey(), nil)
+				require.NoError(t, err)
+				return client
+			},
+			"in process": func(t *testing.T, w *window) *prove.Client {
+				return prove.NewInProcess(newService(t, w, DefaultLimits).InProcess(), signer, w.vkey())
+			},
+		} {
+			t.Run(name+" "+transport, func(t *testing.T) {
+				w := loadWindow(t, name)
+				client := connect(t, w)
+				defer client.Close()
+				for range 2 {
+					sig, err := client.Prove(t.Context(), w.proved(t))
+					require.NoError(t, err)
+					require.Equal(t, common.Bytes2Hex(w.minedProof), common.Bytes2Hex(sig))
+				}
+			})
+		}
 	}
 }
 

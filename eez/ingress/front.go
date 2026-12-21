@@ -73,8 +73,8 @@ type Front struct {
 	ChainID   uint64
 	Pool      *composer.HeldPool
 	Source    Source
-	// Upstream is the source chain's JSON-RPC endpoint.
-	Upstream string
+	// Upstream serves the source chain's JSON-RPC.
+	Upstream http.Handler
 	// GasCap returns the source chain's EIP-7825 transaction gas limit, false
 	// when it has none.
 	GasCap func() (uint64, bool, error)
@@ -84,8 +84,7 @@ type Front struct {
 
 	ready atomic.Bool
 	// bound reports a Source checked to be the chain of ChainID.
-	bound  atomic.Bool
-	client http.Client
+	bound atomic.Bool
 }
 
 // Ready opens the front to submissions.
@@ -314,27 +313,44 @@ func (f *Front) bind(ctx context.Context) error {
 	return nil
 }
 
-// forward relays body to the source chain.
+// forward has the source chain answer body.
 func (f *Front) forward(w http.ResponseWriter, ctx context.Context, body []byte) {
 	ctx, cancel := context.WithTimeout(ctx, forwardTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.Upstream, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := f.client.Do(req)
-	if err != nil {
-		f.Logger.Warn("[eez] cross-chain front upstream failed", "event", "eez.ingress.upstream", "err", l1.RedactTransport(err))
-		http.Error(w, "upstream error", http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	f.Upstream.ServeHTTP(w, req)
+}
+
+// Remote returns the handler that relays JSON-RPC requests to the endpoint at
+// url.
+func Remote(url string, logger log.Logger) http.Handler {
+	client := new(http.Client)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, url, r.Body)
+		if err != nil {
+			http.Error(w, "upstream error", http.StatusBadGateway)
+			return
+		}
+		// GetBody lets the client retry on a connection the endpoint closed.
+		req.ContentLength, req.GetBody = r.ContentLength, r.GetBody
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			logger.Warn("[eez] cross-chain front upstream failed", "event", "eez.ingress.upstream", "err", l1.RedactTransport(err))
+			http.Error(w, "upstream error", http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	})
 }
 
 // Info returns eez_composerInfo's answer: the EEZ contracts on each side and

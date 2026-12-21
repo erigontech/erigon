@@ -17,7 +17,6 @@
 package composer
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -27,6 +26,8 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/seqsig"
 )
 
 // Direction is the way a held transaction crosses.
@@ -46,15 +47,15 @@ func (d Direction) String() string {
 	return "inbound"
 }
 
-// Held is a cross-chain transaction waiting for a Sync block.
+// Held is a cross-chain transaction held from its submission until its nonce,
+// or the block it is built into, is final.
 type Held struct {
 	// Raw is the signed transaction, EIP-2718 encoded; Hash its hash.
 	Raw  []byte
 	Hash common.Hash
-	// Attempts counts the bundles that carried it and failed for it.
-	Attempts uint32
-	// Exclusions counts the bundles that carried it and missed their target.
-	Exclusions uint32
+	// Attempts counts the failed settlements, proofs and fundings it was
+	// charged; Exclusions the bundles that carried it and missed their target.
+	Attempts, Exclusions uint32
 	// Deferred counts the compositions it waited out since it last composed:
 	// its nonce ahead of its sender's on its network, or no room behind the
 	// window.
@@ -66,12 +67,6 @@ type Held struct {
 	Tip       uint256.Int
 	// Cost is its upfront cost: value plus gas limit times max fee.
 	Cost uint256.Int
-	// sync is the committed Sync block that last held it, whose replacement
-	// returns it to the rollup's pool; zero for none.
-	sync uint64
-	// seq orders the copies of a hash by when the pool took them: the
-	// latest one owns the hash's hold.
-	seq uint64
 }
 
 // NonceError refuses a transaction whose nonce does not extend its sender's
@@ -100,29 +95,11 @@ func (e *UnderpricedError) Error() string {
 	return fmt.Sprintf("replacement underpriced: max fee %s, %s required; tip %s, %s required", &e.MaxFee, &e.RequiredMaxFee, &e.Tip, &e.RequiredTip)
 }
 
-type chainKey struct {
-	sender    common.Address
-	direction Direction
-}
-
-type reservation struct {
-	chainKey
-	nonce uint64
-	slots int
-	cost  uint256.Int
-	sync  uint64
-	// owner is the transaction the reservation is for: a copy of it sent
-	// again after it left the pool has its own.
-	owner *Held
-}
-
-// tomb records an outbound transaction discarded after a committed Sync
-// block held it.
-type tomb struct {
-	sender common.Address
-	nonce  uint64
-	// sync is the last committed Sync block that held it.
-	sync uint64
+// HeldChain names the held transactions of a sender in a direction, whose
+// nonces are contiguous.
+type HeldChain struct {
+	Sender    common.Address
+	Direction Direction
 }
 
 const (
@@ -132,11 +109,14 @@ const (
 	// MaxHeldTxSize is the largest transaction encoding the pool holds, the
 	// largest L1 transaction pools take.
 	MaxHeldTxSize = 4 * heldSlotSize
-	// maxHeldSlots bounds the pool's queued and in-flight transactions:
-	// 4,096 of them at most, 128 MiB of encodings at most.
+	// maxHeldSlots bounds the transactions no block has taken: 4,096 of them
+	// at most, 128 MiB of encodings at most. With those a block has taken, or
+	// whose nonce has passed, which wait for finality alone, the pool holds
+	// twice that: room for the full Sync blocks L1 takes to finalize one, and
+	// a bound while it finalizes none.
 	maxHeldSlots = 4096
-	// maxHeldPerChain is the most transactions a sender's chain holds, queued
-	// and in flight: the per-account slots of the transaction pool.
+	// maxHeldPerChain is the most transactions a sender's chain holds that its
+	// network has yet to pass: the per-account slots of the transaction pool.
 	maxHeldPerChain = 16
 )
 
@@ -153,26 +133,47 @@ var (
 // slotsOf returns the slots of a transaction encoded as raw.
 func slotsOf(raw []byte) int { return max(1, (len(raw)+heldSlotSize-1)/heldSlotSize) }
 
-// HeldPool holds cross-chain transactions in arrival order, each sender's
-// nonces contiguous per direction. A drained transaction stays reserved,
-// in flight, until its batch resolves.
+// Canonical returns the hash of the rollup's canonical block at a height,
+// false above the head.
+type Canonical func(number uint64) (common.Hash, bool, error)
+
+// heldEntry is a held transaction and what the pool knows of it.
+type heldEntry struct {
+	Held
+	// block is the block this composer built it into, until a drain finds
+	// that block off its ticket's chain; nil for none.
+	block *seqsig.BlockID
+	// waiting: the last drain that read its sender's nonce found it passed.
+	waiting bool
+}
+
+// copied returns the transaction as the pool hands it out.
+func (e *heldEntry) copied() *Held {
+	tx := e.Held
+	return &tx
+}
+
+// in reports whether e is built into b.
+func (e *heldEntry) in(b seqsig.BlockID) bool { return e.block != nil && *e.block == b }
+
+// HeldPool holds cross-chain transactions in admission order, each sender's
+// nonces contiguous per direction. One keeps its place until an eviction or
+// the finality sweep removes it. The pool records the block this composer
+// built each into; whether that block stands, and whether a nonce has passed,
+// is read from the chains.
+//
+// The lock is not held over the chain reads of a drain or a sweep, which
+// apply what they read only to a transaction still as it was then.
 type HeldPool struct {
-	mu       sync.Mutex
-	txs      []*Held
-	byHash   map[common.Hash]bool
-	inFlight map[common.Hash]reservation
-	// slots bounds the slots of the queued and in-flight transactions.
+	canonical Canonical
+	logger    log.Logger
+
+	mu      sync.Mutex
+	entries []*heldEntry
+	byHash  map[common.Hash]*heldEntry
+	// slots bounds the slots of the transactions no block has taken, twice it
+	// those of all.
 	slots int
-	// discarded are the outbound transactions evicted or replaced after a
-	// committed Sync block held them: a replaced Sync block may have returned
-	// them to the rollup's pool. Kept until Prune.
-	discarded map[common.Hash]tomb
-	// settled are the outbound transactions of settlements L1 has yet to
-	// finalize, which an L2 rewind may return to the rollup's pool, each
-	// with the copy whose settlement holds it.
-	settled map[common.Hash]*Held
-	// pushed counts the transactions taken, for Held.seq.
-	pushed uint64
 }
 
 // replaceBump is the percentage a replacement raises both fees by.
@@ -191,20 +192,48 @@ func minReplacement(fee *uint256.Int) uint256.Int {
 	return *sum
 }
 
-// NewHeldPool returns an empty pool.
-func NewHeldPool() *HeldPool {
-	return &HeldPool{byHash: map[common.Hash]bool{}, inFlight: map[common.Hash]reservation{}, slots: maxHeldSlots, discarded: map[common.Hash]tomb{}, settled: map[common.Hash]*Held{}}
+// NewHeldPool returns an empty pool of the rollup whose chain canonical
+// reads.
+func NewHeldPool(canonical Canonical, logger log.Logger) *HeldPool {
+	return &HeldPool{canonical: canonical, logger: logger, byHash: map[common.Hash]*heldEntry{}, slots: maxHeldSlots}
+}
+
+// stands reports whether b is canonical.
+func (p *HeldPool) stands(b seqsig.BlockID) bool {
+	hash, ok, err := p.canonical(b.Number)
+	return err == nil && ok && hash == b.Hash
+}
+
+// mayStand reports whether b is canonical or its height cannot be read.
+func (p *HeldPool) mayStand(b seqsig.BlockID) bool {
+	hash, ok, err := p.canonical(b.Number)
+	if err != nil {
+		p.logger.Warn("[eez] canonical block not read, the held transactions built at its height stay as they are", "event", "eez.composer.drain.canonical_unread",
+			"number", b.Number, "hash", b.Hash, "err", err)
+	}
+	return err != nil || ok && hash == b.Hash
+}
+
+// replaceable reports whether another transaction may take e's nonce: no
+// block holds e, or another one is canonical at its block's height.
+func (p *HeldPool) replaceable(e *heldEntry) bool {
+	if e.block == nil {
+		return true
+	}
+	hash, ok, err := p.canonical(e.block.Number)
+	return err == nil && ok && hash != e.block.Hash
 }
 
 // Push admits tx, whose sender has nonce onChain on its network: the next
-// nonce of its chain, or a replacement of a queued one raising both fees,
+// nonce of its chain, or a replacement of a held one raising both fees,
 // within the size, chain and pool limits. A transaction already held is
-// admitted again without effect.
+// admitted again without effect, also once its nonce is spent: it stays held
+// until that is final.
 func (p *HeldPool) Push(tx *Held, onChain uint64) error { return p.push(tx, onChain, nil) }
 
 // PushFunded admits tx as Push does while balance, its sender's on its
-// network, covers the upfront cost of its chain from onChain with it: the
-// queued and in-flight transactions', a replaced one's aside.
+// network, covers the upfront cost of its chain from onChain with it, a
+// replaced one's aside.
 func (p *HeldPool) PushFunded(tx *Held, onChain uint64, balance *uint256.Int) error {
 	return p.push(tx, onChain, balance)
 }
@@ -212,450 +241,450 @@ func (p *HeldPool) PushFunded(tx *Held, onChain uint64, balance *uint256.Int) er
 func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, ok := p.inFlight[tx.Hash]; ok || p.byHash[tx.Hash] {
+	if p.byHash[tx.Hash] != nil {
 		return nil
 	}
 	if len(tx.Raw) > MaxHeldTxSize {
 		return ErrHeldTooLarge
 	}
-	k := chainKey{tx.Sender, tx.Direction}
-	refuse := func() error {
-		next, ok := p.nextNonce(k, onChain)
-		if !ok {
-			next = ^uint64(0)
-		}
-		return &NonceError{Expected: next, OnChain: onChain}
+	k := tx.chain()
+	next, ok := p.nextNonce(k, onChain)
+	refused := &NonceError{Expected: next, OnChain: onChain}
+	if !ok {
+		refused.Expected = ^uint64(0)
 	}
 	if tx.Nonce < onChain {
-		return refuse()
+		return refused
 	}
-	for i, queued := range p.txs {
-		if queued.chainKey() != k || queued.Nonce != tx.Nonce {
-			continue
+	at := slices.IndexFunc(p.entries, func(e *heldEntry) bool { return e.chain() == k && e.Nonce == tx.Nonce })
+	if at >= 0 {
+		old := p.entries[at]
+		if !p.replaceable(old) {
+			return refused
 		}
-		maxFee, tip := minReplacement(&queued.MaxFee), minReplacement(&queued.Tip)
+		maxFee, tip := minReplacement(&old.MaxFee), minReplacement(&old.Tip)
 		if tx.MaxFee.Lt(&maxFee) || tx.Tip.Lt(&tip) {
 			return &UnderpricedError{MaxFee: tx.MaxFee, RequiredMaxFee: maxFee, Tip: tx.Tip, RequiredTip: tip}
 		}
-		if err := p.funds(k, onChain, queued.Hash, tx, balance); err != nil {
+		if err := p.funds(k, onChain, old, tx, balance); err != nil {
 			return err
 		}
-		if p.used()-slotsOf(queued.Raw)+slotsOf(tx.Raw) > p.slots {
+		if !p.fits(tx, old) {
 			return ErrHeldPoolFull
 		}
-		p.tomb(queued.Hash, k, queued.Nonce, queued.sync)
-		delete(p.byHash, queued.Hash)
-		p.admit(tx)
-		p.txs[i] = tx
+		delete(p.byHash, old.Hash)
+		p.entries[at] = &heldEntry{Held: *tx}
+		p.byHash[tx.Hash] = p.entries[at]
 		return nil
 	}
-	// A nonce in flight lies below the next one, so it is refused here.
-	if next, ok := p.nextNonce(k, onChain); !ok || tx.Nonce != next {
-		return refuse()
-	}
 	switch {
-	case p.held(k) >= maxHeldPerChain:
+	case !ok || tx.Nonce != next:
+		return refused
+	case p.unpassed(k, onChain) >= maxHeldPerChain:
 		return ErrHeldChainFull
-	case p.used()+slotsOf(tx.Raw) > p.slots:
+	case !p.fits(tx, nil):
 		return ErrHeldPoolFull
 	}
-	if err := p.funds(k, onChain, common.Hash{}, tx, balance); err != nil {
+	if err := p.funds(k, onChain, nil, tx, balance); err != nil {
 		return err
 	}
-	p.admit(tx)
-	p.txs = append(p.txs, tx)
+	e := &heldEntry{Held: *tx}
+	p.entries, p.byHash[tx.Hash] = append(p.entries, e), e
 	return nil
 }
 
-// admit marks tx queued, the latest copy of its hash.
-func (p *HeldPool) admit(tx *Held) {
-	p.pushed++
-	tx.seq = p.pushed
-	p.byHash[tx.Hash] = true
-}
-
 // funds checks that balance, when set, covers the upfront cost of k's chain
-// from onChain with tx, the transaction of replaced aside.
-func (p *HeldPool) funds(k chainKey, onChain uint64, replaced common.Hash, tx *Held, balance *uint256.Int) error {
+// from onChain with tx, replaced aside.
+func (p *HeldPool) funds(k HeldChain, onChain uint64, replaced *heldEntry, tx *Held, balance *uint256.Int) error {
 	if balance == nil {
 		return nil
 	}
 	need, overflow := tx.Cost, false
-	add := func(c *uint256.Int) {
-		if !overflow {
-			_, overflow = need.AddOverflow(&need, c)
+	for _, e := range p.entries {
+		if e.chain() == k && e.Nonce >= onChain && e != replaced && !overflow {
+			_, overflow = need.AddOverflow(&need, &e.Cost)
 		}
 	}
-	for _, q := range p.txs {
-		if q.chainKey() == k && q.Nonce >= onChain && q.Hash != replaced {
-			add(&q.Cost)
-		}
-	}
-	for _, r := range p.inFlight {
-		if r.chainKey == k && r.nonce >= onChain {
-			add(&r.cost)
-		}
+	if overflow {
+		need.SetAllOne()
 	}
 	if overflow || balance.Lt(&need) {
-		if overflow {
-			need.SetAllOne()
-		}
 		return &FundsError{Balance: *balance, Need: need}
 	}
 	return nil
 }
 
-// used returns the slots of the queued and in-flight transactions.
-func (p *HeldPool) used() int {
-	n := 0
-	for _, tx := range p.txs {
-		n += slotsOf(tx.Raw)
+// fits reports whether the pool has the slots for tx, replaced aside.
+func (p *HeldPool) fits(tx *Held, replaced *heldEntry) bool {
+	open := slotsOf(tx.Raw)
+	all := open
+	for _, e := range p.entries {
+		if e == replaced {
+			continue
+		}
+		n := slotsOf(e.Raw)
+		all += n
+		if e.block == nil && !e.waiting {
+			open += n
+		}
 	}
-	for _, r := range p.inFlight {
-		n += r.slots
+	return open <= p.slots && all <= 2*p.slots
+}
+
+// unpassed returns how many transactions k's chain holds from onChain on.
+func (p *HeldPool) unpassed(k HeldChain, onChain uint64) int {
+	n := 0
+	for _, e := range p.entries {
+		if e.chain() == k && e.Nonce >= onChain {
+			n++
+		}
 	}
 	return n
 }
 
-// held returns how many transactions k's chain holds, queued and in flight.
-func (p *HeldPool) held(k chainKey) int {
-	n := 0
-	for _, tx := range p.txs {
-		if tx.chainKey() == k {
-			n++
-		}
-	}
-	for _, r := range p.inFlight {
-		if r.chainKey == k {
-			n++
-		}
-	}
-	return n
-}
+func (tx *Held) chain() HeldChain { return HeldChain{Sender: tx.Sender, Direction: tx.Direction} }
 
-func (tx *Held) chainKey() chainKey { return chainKey{tx.Sender, tx.Direction} }
-
-// PushFront returns recovered, drained earlier, to the front in their order,
-// releasing their reservations; a chain queued behind them keeps its nonces
-// ascending. A replacement of one of them, queued or in flight, wins: that
-// one and the rest of its chain are dropped. One sent again since and in
-// flight or settled belongs to that copy, which keeps it.
-func (p *HeldPool) PushFront(recovered []*Held) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	conflict := p.replaced(recovered)
-	front := make([]*Held, 0, len(recovered))
-	for _, tx := range recovered {
-		p.unreserve(tx)
-		if n, ok := conflict[tx.chainKey()]; ok && tx.Nonce >= n {
-			// Its ledger entry is gone: nothing would forget it as settled.
-			p.unsettle(tx)
-			p.tomb(tx.Hash, tx.chainKey(), tx.Nonce, tx.sync)
-			continue
-		}
-		p.unsettle(tx)
-		if p.resubmitted(tx) || p.yieldToLater(tx) {
-			continue
-		}
-		p.byHash[tx.Hash] = true
-		front = append(front, tx)
-	}
-	p.txs = append(front, p.txs...)
-	p.order(front)
-}
-
-// order puts the queued transactions of each chain of txs in nonce order,
-// in the places the chain holds: a batch recovered after a later one of its
-// chain, or after a replacement of its nonces taken while it was released,
-// would otherwise queue ahead of it.
-func (p *HeldPool) order(txs []*Held) {
-	if len(txs) == 0 {
-		return
-	}
-	chains := map[chainKey][]int{}
-	for _, tx := range txs {
-		chains[tx.chainKey()] = nil
-	}
-	for i, tx := range p.txs {
-		if at, ok := chains[tx.chainKey()]; ok {
-			chains[tx.chainKey()] = append(at, i)
-		}
-	}
-	for _, at := range chains {
-		chain := make([]*Held, len(at))
-		for j, i := range at {
-			chain[j] = p.txs[i]
-		}
-		slices.SortStableFunc(chain, func(a, b *Held) int { return cmp.Compare(a.Nonce, b.Nonce) })
-		for j, i := range at {
-			p.txs[i] = chain[j]
-		}
-	}
-}
-
-// resubmitted reports whether tx's hash is queued, sent again while tx was
-// out of the pool, and gives that transaction the Sync block tx last
-// composed in and the attempts and waits tx counted.
-func (p *HeldPool) resubmitted(tx *Held) bool {
-	if !p.byHash[tx.Hash] {
-		return false
-	}
-	for _, q := range p.txs {
-		if q.Hash == tx.Hash {
-			q.sync = max(q.sync, tx.sync)
-			q.Attempts, q.Deferred = max(q.Attempts, tx.Attempts), max(q.Deferred, tx.Deferred)
-			break
-		}
-	}
-	return true
-}
-
-// replaced returns, for each chain of txs a replacement queued or in flight
-// owns part of, the lowest nonce of txs it owns.
-func (p *HeldPool) replaced(txs []*Held) map[chainKey]uint64 {
-	conflict := map[chainKey]uint64{}
-	own := func(k chainKey, nonce uint64) {
-		if n, ok := conflict[k]; !ok || nonce < n {
-			conflict[k] = nonce
-		}
-	}
-	for _, tx := range txs {
-		k := tx.chainKey()
-		for _, queued := range p.txs {
-			if queued.chainKey() == k && queued.Nonce == tx.Nonce && queued.Hash != tx.Hash {
-				own(k, tx.Nonce)
-			}
-		}
-		for h, r := range p.inFlight {
-			if r.chainKey == k && r.nonce == tx.Nonce && h != tx.Hash {
-				own(k, tx.Nonce)
+// nextNonce is the nonce that extends k's chain on onChain: one past its
+// highest held nonce at or above onChain, else onChain; false past the last
+// nonce.
+func (p *HeldPool) nextNonce(k HeldChain, onChain uint64) (uint64, bool) {
+	next, ok := onChain, true
+	for _, e := range p.entries {
+		if e.chain() == k && e.Nonce >= onChain && e.Nonce >= next {
+			next, ok = e.Nonce+1, e.Nonce != ^uint64(0)
+			if !ok {
+				return 0, false
 			}
 		}
 	}
-	return conflict
+	return next, ok
 }
 
-// yieldToLater reports whether a copy of tx sent again since holds its
-// hash and leaves it to that copy: tx lets go of its settled hold, and a
-// copy in flight takes the Sync block tx last composed in, which its
-// eviction tombs. A settled copy's own Sync block is the later.
-func (p *HeldPool) yieldToLater(tx *Held) bool {
-	if !p.heldByLater(tx) {
-		return false
+// Drained is what a drain found among the held transactions.
+type Drained struct {
+	// Usable are copies of those a Sync block may carry, in admission order.
+	Usable []*Held
+	// Standing counts those whose block stands on the ticket's chain, Waiting
+	// those whose nonce has passed, Skipped those whose sender's nonce could
+	// not be read.
+	Standing, Waiting, Skipped int
+}
+
+// found is what a drain found of one held transaction.
+type found uint8
+
+const (
+	foundUsable found = iota
+	foundStanding
+	foundWaiting
+	foundUnread
+)
+
+// Drain classifies every held transaction for a Sync ticket. One whose block
+// stands on the ticket's parent's chain is not usable. Of the others, nonces
+// reads the senders' next nonces on their networks at the ticket's parent: one
+// passed waits, held, and one nonces leaves out is skipped. A usable
+// transaction above a lower nonce of its chain that is neither passed nor
+// usable is not taken: it cannot run without it. Nothing leaves the pool, and
+// nothing changes in it when nonces fails.
+func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonces func([]HeldChain) (map[HeldChain]uint64, error)) (Drained, error) {
+	p.mu.Lock()
+	held := make([]heldEntry, len(p.entries))
+	for i, e := range p.entries {
+		held[i] = *e
 	}
-	if r, ok := p.inFlight[tx.Hash]; ok && r.owner != tx {
-		r.sync, r.owner.sync = max(r.sync, tx.sync), max(r.owner.sync, tx.sync)
-		p.inFlight[tx.Hash] = r
+	p.mu.Unlock()
+	type class struct {
+		block *seqsig.BlockID
+		found found
 	}
-	p.unsettle(tx)
-	return true
+	classes := make(map[common.Hash]class, len(held))
+	asked := map[HeldChain]struct{}{}
+	for i := range held {
+		e := &held[i]
+		if e.block != nil && stands(*e.block) {
+			classes[e.Hash] = class{e.block, foundStanding}
+		} else {
+			asked[e.chain()] = struct{}{}
+		}
+	}
+	next, err := nonces(slices.Collect(maps.Keys(asked)))
+	if err != nil {
+		return Drained{}, err
+	}
+	for i := range held {
+		e := &held[i]
+		if _, ok := classes[e.Hash]; ok {
+			continue
+		}
+		c := class{e.block, foundUsable}
+		switch n, ok := next[e.chain()]; {
+		case !ok:
+			c.found = foundUnread
+		case n > e.Nonce:
+			c.found = foundWaiting
+		}
+		classes[e.Hash] = c
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var d Drained
+	// left are the chains with a nonce, not passed, this drain leaves.
+	left := map[HeldChain]bool{}
+	for _, e := range p.entries {
+		k := e.chain()
+		c, ok := classes[e.Hash]
+		// Admitted, replaced or built into another block meanwhile, it waits for
+		// the next drain.
+		known := ok && c.block == e.block
+		taken := known && c.found == foundUsable && !left[k]
+		if n, ok := next[k]; !taken && ok && n <= e.Nonce {
+			left[k] = true
+		}
+		if !known {
+			continue
+		}
+		switch c.found {
+		case foundStanding:
+			d.Standing++
+		case foundUnread:
+			d.Skipped++
+		case foundWaiting:
+			if !e.waiting {
+				p.logger.Info("[eez] held transaction's nonce has passed, held until that is final", "event", "eez.composer.held.waiting",
+					"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "onChain", next[k])
+			}
+			e.block, e.waiting = nil, true
+			d.Waiting++
+		case foundUsable:
+			if e.block != nil {
+				p.logger.Info("[eez] held transaction usable again: the block that carried it is not on the ticket's chain", "event", "eez.composer.held.returned",
+					"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "block", e.block.Number, "blockHash", e.block.Hash)
+			}
+			e.block, e.waiting = nil, false
+			if taken {
+				d.Usable = append(d.Usable, e.copied())
+			}
+		}
+	}
+	return d, nil
 }
 
-// heldByLater reports whether a copy of tx sent again since holds its
-// hash, in flight or settled.
-func (p *HeldPool) heldByLater(tx *Held) bool {
-	r, inFlight := p.inFlight[tx.Hash]
-	s := p.settled[tx.Hash]
-	return (inFlight && r.owner != tx && r.owner.seq > tx.seq) || (s != nil && s != tx && s.seq > tx.seq)
-}
-
-// Release ends the reservations of txs, which a batch settled or a failed
-// one spent; an outbound one stays held until Forget.
-func (p *HeldPool) Release(txs []*Held) {
+// RecordBlock records block as the one this composer built txs into, in
+// place of any recorded before.
+func (p *HeldPool) RecordBlock(txs []*Held, block seqsig.BlockID) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, tx := range txs {
-		p.unreserve(tx)
-		if s := p.settled[tx.Hash]; tx.Direction == Outbound && (s == nil || s.seq <= tx.seq) {
-			p.settled[tx.Hash] = tx
+		if e := p.byHash[tx.Hash]; e != nil {
+			e.block, e.waiting = &block, false
 		}
 	}
 }
 
-// unreserve ends tx's reservation; a copy sent again keeps its own.
-func (p *HeldPool) unreserve(tx *Held) {
-	if r, ok := p.inFlight[tx.Hash]; ok && r.owner == tx {
-		delete(p.inFlight, tx.Hash)
-	}
-}
-
-// Reserved reports whether tx holds its reservation: a batch L1 settled or a
-// failed one spent no longer does.
-func (p *HeldPool) Reserved(tx *Held) bool {
+// BuiltInto returns copies of the held transactions built into block, in
+// admission order.
+func (p *HeldPool) BuiltInto(block seqsig.BlockID) []*Held {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	r, ok := p.inFlight[tx.Hash]
-	return ok && r.owner == tx
-}
-
-// unsettle lets go of tx as settled; a copy sent again keeps its hold.
-func (p *HeldPool) unsettle(tx *Held) {
-	if s := p.settled[tx.Hash]; s == tx {
-		delete(p.settled, tx.Hash)
+	var txs []*Held
+	for _, e := range p.entries {
+		if e.in(block) {
+			txs = append(txs, e.copied())
+		}
 	}
+	return txs
 }
 
-// Drop ends the reservations of txs, whose nonces are spent elsewhere.
-func (p *HeldPool) Drop(txs []*Held) {
+// KeepCounts records the counts of txs, copies a composition charged or
+// deferred.
+func (p *HeldPool) KeepCounts(txs []*Held) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, tx := range txs {
-		p.unreserve(tx)
+		if e := p.byHash[tx.Hash]; e != nil {
+			e.Attempts, e.Exclusions, e.Deferred = tx.Attempts, tx.Exclusions, tx.Deferred
+		}
 	}
 }
 
-// Forget lets go of txs, released and final on L1.
-func (p *HeldPool) Forget(txs []*Held) {
+// Charge counts a failure about block, an exclusion or else an attempt,
+// against the held transaction hash, unless it is built into another block,
+// and returns a copy as counted: nil when it is not held, or with the block
+// that holds it when it was not counted.
+func (p *HeldPool) Charge(hash common.Hash, block seqsig.BlockID, exclusion bool) (*Held, *seqsig.BlockID) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, tx := range txs {
-		p.unsettle(tx)
+	e := p.byHash[hash]
+	switch {
+	case e == nil:
+		return nil, nil
+	case e.block != nil && *e.block != block:
+		return e.copied(), e.block
+	case exclusion:
+		e.Exclusions++
+	default:
+		e.Attempts++
 	}
+	return e.copied(), nil
 }
 
-// Evict removes the queued transactions and reservations of sender's chain
-// in direction from nonce on, returning the queued ones.
-func (p *HeldPool) Evict(sender common.Address, direction Direction, nonce uint64) []*Held {
+// Evict removes the held transaction hash with the later nonces of its
+// chain, and returns them. One built into a block other than charged, the
+// block whose failure evicts them, stays while that block stands or its
+// height cannot be read; so does all of the chain when hash is such a one.
+// charged is nil for an eviction no block decided. A hash no longer held
+// evicts nothing: its nonce leaves no gap.
+func (p *HeldPool) Evict(hash common.Hash, charged *seqsig.BlockID) []*Held {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	k := chainKey{sender, direction}
+	root := p.byHash[hash]
+	if root == nil {
+		return nil
+	}
+	standing := map[seqsig.BlockID]bool{}
+	spared := func(e *heldEntry) bool {
+		if e.block == nil || charged != nil && *e.block == *charged {
+			return false
+		}
+		s, ok := standing[*e.block]
+		if !ok {
+			s = p.mayStand(*e.block)
+			standing[*e.block] = s
+		}
+		if s {
+			p.logger.Warn("[eez] held transaction not evicted: the block that carries it stands, or its height cannot be read", "event", "eez.composer.held.eviction_spared",
+				"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "gapAt", root.Nonce, "block", e.block.Number, "blockHash", e.block.Hash)
+		}
+		return s
+	}
+	if spared(root) {
+		return nil
+	}
 	var evicted []*Held
-	kept := p.txs[:0]
-	for _, tx := range p.txs {
-		if tx.chainKey() == k && tx.Nonce >= nonce {
-			delete(p.byHash, tx.Hash)
-			evicted = append(evicted, tx)
-			p.tomb(tx.Hash, k, tx.Nonce, tx.sync)
-			continue
+	p.entries = slices.DeleteFunc(p.entries, func(e *heldEntry) bool {
+		if e.chain() != root.chain() || e.Nonce < root.Nonce || e != root && spared(e) {
+			return false
 		}
-		kept = append(kept, tx)
-	}
-	clear(p.txs[len(kept):])
-	p.txs = kept
-	for h, r := range p.inFlight {
-		if r.chainKey == k && r.nonce >= nonce {
-			delete(p.inFlight, h)
-			p.tomb(h, k, r.nonce, r.sync)
-		}
-	}
+		delete(p.byHash, e.Hash)
+		evicted = append(evicted, e.copied())
+		return true
+	})
 	return evicted
 }
 
-// PopN drains up to n transactions from the front, reserving them.
-func (p *HeldPool) PopN(n int) []*Held {
+// Blocks returns the blocks held transactions are built into.
+func (p *HeldPool) Blocks() []seqsig.BlockID {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	n = min(max(n, 0), len(p.txs))
-	drained := slices.Clone(p.txs[:n])
-	p.txs = slices.Delete(p.txs, 0, n)
-	for _, tx := range drained {
-		delete(p.byHash, tx.Hash)
-		if _, ok := p.inFlight[tx.Hash]; !ok {
-			p.inFlight[tx.Hash] = reservation{tx.chainKey(), tx.Nonce, slotsOf(tx.Raw), tx.Cost, tx.sync, tx}
+	var blocks []seqsig.BlockID
+	for _, e := range p.entries {
+		if e.block != nil && !slices.Contains(blocks, *e.block) {
+			blocks = append(blocks, *e.block)
 		}
 	}
-	return drained
+	return blocks
 }
 
-// Composed marks txs, which the committed Sync block sync holds.
-func (p *HeldPool) Composed(txs []*Held, sync uint64) {
+// OutsideStanding reports whether a transaction is held that no block stands
+// finds standing carries: one a drain classifies by its nonce.
+func (p *HeldPool) OutsideStanding(stands func(seqsig.BlockID) bool) bool {
+	return p.anyOutside(stands, func(*heldEntry) bool { return true })
+}
+
+// Drainable reports whether a drain may take a held transaction: it is built
+// into no canonical block and does not wait for its passed nonce.
+func (p *HeldPool) Drainable() bool {
+	return p.anyOutside(p.stands, func(e *heldEntry) bool { return !e.waiting })
+}
+
+// anyOutside reports whether one of the transactions which selects is built
+// into no block stands finds standing; stands runs without the lock.
+func (p *HeldPool) anyOutside(stands func(seqsig.BlockID) bool, which func(*heldEntry) bool) bool {
+	blocks := map[seqsig.BlockID]bool{}
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, tx := range txs {
-		tx.sync = sync
-		if r, ok := p.inFlight[tx.Hash]; ok {
-			r.sync = sync
-			p.inFlight[tx.Hash] = r
-		}
-		delete(p.discarded, tx.Hash)
-	}
-}
-
-// tomb records hash as discarded when it is outbound and the committed Sync
-// block sync held it: no other discarded transaction can reach the rollup's
-// pool.
-func (p *HeldPool) tomb(hash common.Hash, k chainKey, nonce, sync uint64) {
-	if k.direction == Outbound && sync != 0 {
-		p.discarded[hash] = tomb{k.sender, nonce, sync}
-	}
-}
-
-// Prune drops the discarded transactions whose Sync block is at or below
-// finalized and whose nonce is below their sender's next one, as nonce
-// returns it. Either that final Sync block includes the transaction, or
-// another transaction spent the nonce and the rollup's pool dropped this one
-// for good.
-func (p *HeldPool) Prune(nonce func(common.Address) (uint64, error), finalized uint64) error {
-	p.mu.Lock()
-	discarded := maps.Clone(p.discarded)
-	p.mu.Unlock()
-	onChain := map[common.Address]uint64{}
-	var spent []common.Hash
-	for h, t := range discarded {
-		if t.sync > finalized {
+	for _, e := range p.entries {
+		if !which(e) {
 			continue
 		}
-		n, ok := onChain[t.sender]
-		if !ok {
-			var err error
-			if n, err = nonce(t.sender); err != nil {
-				return err
-			}
-			onChain[t.sender] = n
+		if e.block == nil {
+			p.mu.Unlock()
+			return true
 		}
-		if t.nonce < n {
-			spent = append(spent, h)
+		blocks[*e.block] = true
+	}
+	p.mu.Unlock()
+	for b := range blocks {
+		if !stands(b) {
+			return true
 		}
+	}
+	return false
+}
+
+// Swept is what a finality sweep dropped.
+type Swept struct {
+	Inbound, Outbound int
+	// InFinalBlock counts those of them a final block holds.
+	InFinalBlock int
+}
+
+// DropFinalized drops each held transaction that has run for good: its
+// sender's nonce at the finalized block of its network, as nonces reads it,
+// has passed it, or the block it is built into is canonical at or below
+// finalizedL2. One nonces leaves out drops nothing.
+func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) map[HeldChain]uint64) Swept {
+	asked, blocks := map[HeldChain]struct{}{}, map[seqsig.BlockID]bool{}
+	p.mu.Lock()
+	for _, e := range p.entries {
+		asked[e.chain()] = struct{}{}
+		if e.block != nil && e.block.Number <= finalizedL2 {
+			blocks[*e.block] = false
+		}
+	}
+	p.mu.Unlock()
+	next := nonces(slices.Collect(maps.Keys(asked)))
+	for b := range blocks {
+		blocks[b] = p.stands(b)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, h := range spent {
-		delete(p.discarded, h)
-	}
-	return nil
+	var s Swept
+	p.entries = slices.DeleteFunc(p.entries, func(e *heldEntry) bool {
+		// A finalized nonce stays past e's, whenever e was admitted.
+		final := e.block != nil && blocks[*e.block]
+		if !final && next[e.chain()] <= e.Nonce {
+			return false
+		}
+		p.logger.Debug("[eez] held transaction dropped: its nonce or its block is final", "event", "eez.composer.held.dropped",
+			"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "inFinalBlock", final)
+		delete(p.byHash, e.Hash)
+		if e.Direction == Inbound {
+			s.Inbound++
+		} else {
+			s.Outbound++
+		}
+		if final {
+			s.InFinalBlock++
+		}
+		return true
+	})
+	return s
 }
 
-// Holds reports whether the pool holds the transaction of hash, queued or
-// in flight, or as outbound settled short of finality or discarded once
-// composed: the rollup takes such a transaction from the composer alone,
-// never as a plain one.
+// Holds reports whether the pool holds the transaction of hash, in any
+// state: the rollup takes such a transaction from the composer alone, never
+// as a plain one.
 func (p *HeldPool) Holds(hash common.Hash) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, inFlight := p.inFlight[hash]
-	_, discarded := p.discarded[hash]
-	return inFlight || p.byHash[hash] || discarded || p.settled[hash] != nil
+	return p.byHash[hash] != nil
 }
 
-// Len is the number of queued transactions.
+// Len is the number of held transactions.
 func (p *HeldPool) Len() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.txs)
-}
-
-// nextNonce is the nonce that extends k's chain on onChain: one past its
-// highest reservation or queued transaction at or above onChain, else
-// onChain; false past the last nonce.
-func (p *HeldPool) nextNonce(k chainKey, onChain uint64) (uint64, bool) {
-	highest, found := uint64(0), false
-	take := func(n uint64) {
-		if n >= onChain && (!found || n > highest) {
-			highest, found = n, true
-		}
-	}
-	for _, tx := range p.txs {
-		if tx.chainKey() == k {
-			take(tx.Nonce)
-		}
-	}
-	for _, r := range p.inFlight {
-		if r.chainKey == k {
-			take(r.nonce)
-		}
-	}
-	if !found {
-		return onChain, true
-	}
-	return highest + 1, highest != ^uint64(0)
+	return len(p.entries)
 }

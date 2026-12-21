@@ -62,6 +62,25 @@ func TestLedger(t *testing.T) {
 		l.MarkFailed(10, posting(0xa), false)
 		require.False(t, repend(0xa), "failed")
 	})
+	t.Run("a batch with transactions awaits its verdict until settled or passed", func(t *testing.T) {
+		l := NewLedger[int]()
+		begin(l, 6, 0xa)
+		require.False(t, l.AwaitsVerdict(0), "one without moves no block")
+		begin(l, 12, 0xb, 1)
+		require.True(t, l.AwaitsVerdict(6))
+		l.MarkSettledPartial(12, posting(0xb))
+		require.True(t, l.AwaitsVerdict(6), "derivation has yet to rebuild its block")
+		require.False(t, l.AwaitsVerdict(12), "the cursor covers it")
+		begin(l, 18, 0xc, 2)
+		l.MarkFailed(18, posting(0xc), false)
+		require.True(t, l.AwaitsVerdict(12), "its block has yet to be replaced")
+		begin(l, 18, 0xd, 2)
+		l.MarkSettled(18, posting(0xd))
+		require.False(t, l.AwaitsVerdict(12))
+		_, ok := l.Repend(18, posting(0xd))
+		require.True(t, ok)
+		require.True(t, l.AwaitsVerdict(12), "L1 dropped its settlement")
+	})
 	t.Run("a recreated posting takes a new watch", func(t *testing.T) {
 		l := NewLedger[int]()
 		first := l.Begin(Posted[int]{Height: 10, Post: posting(0xa)})
@@ -92,46 +111,48 @@ func TestLedger(t *testing.T) {
 		_, ok = l.TakeFailed(5)
 		require.True(t, ok)
 	})
-	t.Run("a rolled-out batch is no longer known superseded", func(t *testing.T) {
-		l := NewLedger[int]()
-		begin(l, 10, 0xa)
-		l.ResolveBelowCursor(10)
-		p, ok := l.PartialToDispose(10)
-		require.True(t, ok)
-		require.True(t, l.ClaimPartial(p.Height, p.Post, nil, true))
-		_, ok = l.Repend(10, posting(0xa))
-		require.True(t, ok)
-		l.MarkSettled(10, posting(0xa))
-		l.ResolveBelowCursor(10)
-		out := l.TakeFinalized(10, 0)
-		require.Len(t, out, 1)
-		require.False(t, out[0].Superseded, "settled again by its own posting")
-	})
-	t.Run("finality hands out only landed postings as landed", func(t *testing.T) {
-		landed := func(f func(l *Ledger[int])) bool {
+	t.Run("a rollout frees the batches posted on it", func(t *testing.T) {
+		for _, c := range []struct {
+			name  string
+			judge func(l *Ledger[int])
+		}{
+			{"judged before", func(l *Ledger[int]) { l.MarkFailed(14, posting(0xb), false) }},
+			{"judged after", func(*Ledger[int]) {}},
+		} {
 			l := NewLedger[int]()
 			begin(l, 10, 0xa)
-			f(l)
-			l.ResolveBelowCursor(10)
-			if p, ok := l.PartialToDispose(10); ok {
-				require.True(t, l.ClaimPartial(p.Height, p.Post, nil, false))
-			}
-			out := l.TakeFinalized(10, 0)
-			require.Len(t, out, 1)
-			return out[0].Landed
-		}
-		require.True(t, landed(func(l *Ledger[int]) { l.MarkSettled(10, posting(0xa)) }))
-		require.True(t, landed(func(l *Ledger[int]) { l.MarkSettledPartial(10, posting(0xa)) }))
-		require.True(t, landed(func(l *Ledger[int]) {
-			l.ResolveBelowCursor(10)
-			l.MarkSettledPartial(10, posting(0xa))
-		}), "a verdict after the cursor's")
-		require.False(t, landed(func(*Ledger[int]) {}), "the cursor passed a pending posting")
-		require.False(t, landed(func(l *Ledger[int]) { l.MarkFailed(10, posting(0xa), false) }))
-		require.False(t, landed(func(l *Ledger[int]) {
 			l.MarkSettled(10, posting(0xa))
-			require.True(t, l.Unsettle(10, posting(0xa)))
-		}), "L1 dropped it")
+			l.ResolveBelowCursor(10)
+			watch := l.Begin(Posted[int]{Height: 14, Post: posting(0xb), Txs: []int{1}})
+			c.judge(l)
+			_, ok := l.Repend(10, posting(0xa))
+			require.True(t, ok)
+			l.Report(14, posting(0xb), watch, Dropped, false)
+			failed, ok := l.TakeFailed(5)
+			require.True(t, ok, c.name)
+			require.Equal(t, uint64(14), failed.Height)
+			require.True(t, failed.SlotSkipped, c.name)
+			require.False(t, failed.Excluded, c.name)
+		}
+	})
+	t.Run("a batch leaves at finality once confirmed", func(t *testing.T) {
+		l := NewLedger[int]()
+		begin(l, 10, 0xa)
+		l.MarkSettled(10, posting(0xa))
+		begin(l, 11, 0xb)
+		l.MarkSettledPartial(11, posting(0xb))
+		begin(l, 15, 0xc)
+		l.DropFinalized(12)
+		require.Len(t, l.entries, 3, "unconfirmed")
+		l.ResolveBelowCursor(12)
+		l.DropFinalized(9)
+		require.Len(t, l.entries, 3, "not final")
+		l.DropFinalized(12)
+		require.Len(t, l.entries, 2, "disposal owns a partial settlement")
+		require.True(t, l.ClaimPartial(11, posting(0xb)))
+		l.DropFinalized(12)
+		require.Len(t, l.entries, 1)
+		require.Equal(t, uint64(15), blocking(t, l, 0))
 	})
 	t.Run("the gate waits for the cursor even when settled", func(t *testing.T) {
 		l := NewLedger[int]()
@@ -141,7 +162,7 @@ func TestLedger(t *testing.T) {
 		require.Equal(t, uint64(10), blocking(t, l, 5))
 		require.Zero(t, blocking(t, l, 10))
 	})
-	t.Run("the cursor does not release a partial settlement", func(t *testing.T) {
+	t.Run("the cursor does not confirm a partial settlement", func(t *testing.T) {
 		l := NewLedger[int]()
 		begin(l, 10, 0xa, 1, 2)
 		l.MarkSettledPartial(10, posting(0xa))
@@ -153,7 +174,7 @@ func TestLedger(t *testing.T) {
 		require.False(t, swept.SlotSkipped)
 		_, ok = l.PartialToDispose(10)
 		require.True(t, ok, "a failed disposal retries")
-		require.True(t, l.ClaimPartial(10, posting(0xa), nil, false))
+		require.True(t, l.ClaimPartial(10, posting(0xa)))
 		_, ok = l.PartialToDispose(10)
 		require.False(t, ok, "disposed once")
 	})
@@ -176,9 +197,10 @@ func TestLedger(t *testing.T) {
 		l := NewLedger[int]()
 		begin(l, 10, 0xa, 1, 2)
 		l.MarkSettledPartial(10, posting(0xa))
-		require.Equal(t, []int{1, 2}, l.TakeRolledOut(9))
-		require.Zero(t, blocking(t, l, 9))
-		_, ok := l.PartialToDispose(10)
+		require.Equal(t, []int{1, 2}, txsOf(l.RolledOut(9)))
+		_, ok := l.Repend(10, posting(0xa))
+		require.True(t, ok)
+		_, ok = l.PartialToDispose(10)
 		require.False(t, ok)
 	})
 	t.Run("a verdict on a replaced batch is ignored", func(t *testing.T) {
@@ -196,7 +218,7 @@ func TestLedger(t *testing.T) {
 		failed, ok := l.TakeFailed(0)
 		require.True(t, ok)
 		require.Equal(t, posting(0xb), failed.Post)
-		require.False(t, l.ClaimPartial(10, posting(0xa), nil, false), "taken")
+		require.False(t, l.ClaimPartial(10, posting(0xa)), "taken")
 	})
 	t.Run("a settlement verdict during disposal wins over the claim", func(t *testing.T) {
 		l := NewLedger[int]()
@@ -205,10 +227,9 @@ func TestLedger(t *testing.T) {
 		p, ok := l.PartialToDispose(10)
 		require.True(t, ok)
 		l.Report(10, posting(0xa), watch, Settled, false)
-		require.False(t, l.ClaimPartial(p.Height, p.Post, []int{1}, false))
-		require.Empty(t, l.TakeFinalized(10, 0), "the audit does not release")
-		require.Equal(t, []int{1, 2}, txsOf(l.ResolveBelowCursor(10)))
-		require.Len(t, l.TakeFinalized(10, 0), 1)
+		require.False(t, l.ClaimPartial(p.Height, p.Post))
+		l.DropFinalized(10)
+		require.Equal(t, []int{1, 2}, txsOf(l.ResolveBelowCursor(10)), "unconfirmed, it stays past finality")
 	})
 	t.Run("a partial settlement waits for derivation", func(t *testing.T) {
 		l := NewLedger[int]()
@@ -260,7 +281,7 @@ func TestLedger(t *testing.T) {
 		require.True(t, ok)
 		require.Zero(t, blocking(t, l, 10))
 	})
-	t.Run("the cursor releases a settlement once", func(t *testing.T) {
+	t.Run("the cursor confirms a settlement once", func(t *testing.T) {
 		l := NewLedger[int]()
 		begin(l, 10, 0xa, 1, 2)
 		l.MarkSettled(10, posting(0xa))
@@ -272,8 +293,7 @@ func TestLedger(t *testing.T) {
 		begin(l, 10, 0xa, 1)
 		l.MarkSettled(10, posting(0xa))
 		begin(l, 15, 0xb, 2)
-		require.Equal(t, []int{1}, l.TakeRolledOut(8))
-		require.Equal(t, uint64(15), blocking(t, l, 8))
+		require.Equal(t, []int{1}, txsOf(l.RolledOut(8)))
 	})
 	t.Run("a settlement L1 dropped is a failure", func(t *testing.T) {
 		l := NewLedger[int]()
@@ -293,39 +313,11 @@ func TestLedger(t *testing.T) {
 		l.ResolveBelowCursor(10)
 		require.False(t, l.Unsettle(10, posting(0xc)), "derivation confirmed it")
 	})
-	t.Run("an audit awaiting L1 finality waits for it", func(t *testing.T) {
-		l := NewLedger[int]()
-		l.ReinsertFinalized(Posted[int]{Height: 10, Post: posting(0xa), Txs: []int{1}, AuditAt: 101})
-		require.Empty(t, l.TakeFinalized(12, 100))
-		final := l.TakeFinalized(12, 101)
-		require.Len(t, final, 1)
-		require.Equal(t, uint64(101), final[0].AuditAt)
-	})
-	t.Run("finality hands settlements to the audit", func(t *testing.T) {
-		l := NewLedger[int]()
-		begin(l, 10, 0xa, 1)
-		l.MarkSettled(10, posting(0xa))
-		begin(l, 11, 0xc, 3)
-		l.MarkSettledPartial(11, posting(0xc))
-		begin(l, 15, 0xb, 2)
-		require.Empty(t, l.TakeFinalized(12, 0), "the cursor releases it first")
-		require.Equal(t, []int{1}, txsOf(l.ResolveBelowCursor(12)))
-		final := l.TakeFinalized(12, 0)
-		require.Len(t, final, 1)
-		require.Equal(t, uint64(10), final[0].Height)
-		require.Equal(t, posting(0xa), final[0].Post)
-		require.Equal(t, []int{1}, final[0].Txs)
-		require.Empty(t, l.TakeFinalized(12, 0))
-		_, ok := l.PartialToDispose(12)
-		require.True(t, ok, "disposal owns a partial settlement")
-		require.Equal(t, []int{3}, l.TakeRolledOut(0))
-		require.Equal(t, uint64(15), blocking(t, l, 12))
-	})
 }
 
 // TestLedgerInvariants drives random sequences through the gate: at most one
 // batch above the cursor is unresolved, the gate is the lowest height above
-// the cursor, and a transaction is released at most once.
+// the cursor, and a batch leaves once.
 func TestLedgerInvariants(t *testing.T) {
 	for seed := range uint64(192) {
 		r := rand.New(rand.NewPCG(seed, 0))
@@ -335,7 +327,7 @@ func TestLedgerInvariants(t *testing.T) {
 		released := map[int]bool{}
 		release := func(txs []int) {
 			for _, tx := range txs {
-				require.False(t, released[tx], "seed %d: transaction %d released twice", seed, tx)
+				require.False(t, released[tx], "seed %d: batch %d left twice", seed, tx)
 				released[tx] = true
 			}
 		}
@@ -366,17 +358,24 @@ func TestLedgerInvariants(t *testing.T) {
 							break
 						}
 						release(p.Txs)
-						require.True(t, l.ClaimPartial(p.Height, p.Post, p.Txs, false))
+						require.True(t, l.ClaimPartial(p.Height, p.Post))
 					}
 				}
 			case 4:
-				if failed, ok := l.TakeFailed(cursor); ok && flag {
-					l.ReinsertFailed(failed)
+				if failed, ok := l.TakeFailed(cursor); ok {
+					if flag {
+						l.ReinsertFailed(failed)
+					} else {
+						release(failed.Txs)
+					}
 				}
 			case 5:
-				l.TakeFinalized(cursor, 0)
+				l.DropFinalized(cursor)
 			default:
-				l.TakeRolledOut(cursor)
+				for _, p := range l.SettledAbove(cursor) {
+					_, ok := l.Repend(p.Height, p.Post)
+					require.True(t, ok, "seed %d", seed)
+				}
 			}
 			unresolved, lowest := 0, uint64(0)
 			for h, e := range l.entries {

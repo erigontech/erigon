@@ -251,7 +251,7 @@ func (t Timing) Compose(head, sync, maxCatchup uint64) Composition {
 	future, k := t.Future(), t.K()
 	liveEnd := sync - min(sync, future+1)
 	if head >= liveEnd {
-		// A previous trigger overshot into the Future blocks.
+		// Live ticks built up to the clock before a late trigger.
 		return Composition{Shape: Slot, Future: future - min(future, head-liveEnd)}
 	}
 	if live := liveEnd - head; live <= k-min(k, future+1) {
@@ -263,6 +263,12 @@ func (t Timing) Compose(head, sync, maxCatchup uint64) Composition {
 		return Composition{}
 	}
 	return Composition{Shape: Catchup, Live: sync - snap - head - 1}
+}
+
+// OnSyncGrid reports whether height lies on the grid of the Sync heights, K
+// blocks apart, that sync is one of.
+func (t Timing) OnSyncGrid(height, sync uint64) bool {
+	return (max(height, sync)-min(height, sync))%t.K() == 0
 }
 
 // ChunkBoundary returns the Sync block of a settlement chunk bounded by cap:

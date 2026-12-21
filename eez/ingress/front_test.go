@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/composer"
+	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -115,15 +116,29 @@ type harness struct {
 	capError error
 }
 
+// noBlock is the canonical chain of a rollup without a block.
+func noBlock(uint64) (common.Hash, bool, error) { return common.Hash{}, false, nil }
+
+// held returns the transactions the pool holds, on a source whose nonces are
+// zero.
+func (h *harness) held() []*composer.Held {
+	d, _ := h.front.Pool.Drain(func(seqsig.BlockID) bool { return false }, func(chains []composer.HeldChain) (map[composer.HeldChain]uint64, error) {
+		nonces := map[composer.HeldChain]uint64{}
+		for _, k := range chains {
+			nonces[k] = 0
+		}
+		return nonces, nil
+	})
+	return d.Usable
+}
+
 func newFront(t *testing.T, direction composer.Direction) *harness {
 	t.Helper()
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	h := &harness{src: &source{chainID: chainID, balance: math.MaxUint64}, up: &upstream{}, key: key, cap: 16_777_216, capped: true}
-	up := httptest.NewServer(h.up)
-	t.Cleanup(up.Close)
 	h.front = &Front{
-		Direction: direction, ChainID: chainID, Pool: composer.NewHeldPool(), Source: h.src, Upstream: up.URL,
+		Direction: direction, ChainID: chainID, Pool: composer.NewHeldPool(noBlock, log.New()), Source: h.src, Upstream: h.up,
 		GasCap: func() (uint64, bool, error) { return h.cap, h.capped, h.capError },
 		Info:   json.RawMessage(`{"version":"test"}`), Logger: log.New(),
 	}
@@ -213,7 +228,7 @@ func TestFrontHolds(t *testing.T) {
 				var hash common.Hash
 				require.NoError(t, json.Unmarshal(a.Result, &hash))
 				require.Equal(t, crypto.Keccak256Hash(raw), hash)
-				held := h.front.Pool.PopN(math.MaxInt)
+				held := h.held()
 				require.Len(t, held, 1)
 				require.Equal(t, raw, held[0].Raw)
 				require.Equal(t, crypto.PubkeyToAddress(h.key.PublicKey), held[0].Sender)
@@ -244,7 +259,7 @@ func TestFrontHolds(t *testing.T) {
 		require.NotNil(t, a.Error)
 		require.Contains(t, a.Error.Message, "underpriced")
 		require.Nil(t, h.send(t, h.sign(t, legacy(0, 110, ptr(target)), chainID)).Error)
-		held := h.front.Pool.PopN(math.MaxInt)
+		held := h.held()
 		require.Len(t, held, 1)
 		require.Equal(t, uint256.NewInt(110), &held[0].MaxFee)
 		require.Equal(t, uint256.NewInt(110), &held[0].Tip)
@@ -366,8 +381,6 @@ func TestFrontFundsTheChain(t *testing.T) {
 	require.Equal(t, 1, h.front.Pool.Len())
 }
 
-// TestFrontReservations: a nonce drained for a batch is not taken again, and
-// the chain continues above it.
 // TestFrontBindsOnce: the source's chain id is read for the first
 // transaction held, not for the next.
 func TestFrontBindsOnce(t *testing.T) {
@@ -377,10 +390,13 @@ func TestFrontBindsOnce(t *testing.T) {
 	require.Equal(t, 1, h.src.ids)
 }
 
+// TestFrontReservations: the nonce of a transaction built into a Sync block
+// is not taken again while no other block stands at its height, and the chain
+// continues above it.
 func TestFrontReservations(t *testing.T) {
 	h := newFront(t, composer.Inbound)
 	require.Nil(t, h.send(t, h.sign(t, dynamic(0, 100_000, ptr(target)), chainID)).Error)
-	require.Len(t, h.front.Pool.PopN(math.MaxInt), 1)
+	h.front.Pool.RecordBlock(h.held(), seqsig.BlockID{Number: 8, Hash: common.Hash{8}})
 	a := h.send(t, h.sign(t, func() types.Transaction {
 		tx := dynamic(0, 100_000, ptr(target))
 		tx.FeeCap.SetUint64(200)
@@ -481,13 +497,14 @@ func TestFrontRouting(t *testing.T) {
 	})
 }
 
-// TestFrontAnswersCrossOrigin: an answer the front gives itself is
-// readable cross-origin, as a forwarded one is.
+// TestFrontAnswersCrossOrigin: an answer, the front's or forwarded, is
+// readable cross-origin.
 func TestFrontAnswersCrossOrigin(t *testing.T) {
 	h := newFront(t, composer.Inbound)
 	for _, body := range []string{
 		`{"jsonrpc":"2.0","id":1,"method":"eez_composerInfo"}`,
 		`{"jsonrpc":"2.0","id":1,"method":"net_version"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`,
 		`[]`,
 	} {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, h.url, strings.NewReader(body))
@@ -502,14 +519,39 @@ func TestFrontAnswersCrossOrigin(t *testing.T) {
 	require.Equal(t, -32600, a.Error.Code)
 }
 
+// TestRemote: a remote source chain gets the request as it came and its
+// answer goes back as it is, its status included.
+func TestRemote(t *testing.T) {
+	const body = `{"jsonrpc":"2.0","id":3,"method":"eth_blockNumber","params":[]}`
+	var got *http.Request
+	var raw []byte
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		raw, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"busy":true}`)
+	}))
+	t.Cleanup(up.Close)
+	h := newFront(t, composer.Inbound)
+	h.front.Upstream = Remote(up.URL+"/v1", log.New())
+	status, _, answer := h.post(t, body)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	require.JSONEq(t, `{"busy":true}`, answer)
+	require.Equal(t, body, string(raw))
+	require.Equal(t, http.MethodPost, got.Method)
+	require.Equal(t, "/v1", got.URL.Path)
+	require.Equal(t, int64(len(body)), got.ContentLength)
+	require.Equal(t, "application/json", got.Header.Get("Content-Type"))
+}
+
 // TestFrontRedactsItsUpstream: a failed forward logs no part of the
 // upstream's URL past its host.
 func TestFrontRedactsItsUpstream(t *testing.T) {
 	h := newFront(t, composer.Inbound)
 	var logs bytes.Buffer
-	h.front.Logger = log.New()
-	h.front.Logger.SetHandler(log.StreamHandler(&logs, log.TerminalFormatNoColor()))
-	h.front.Upstream = "http://127.0.0.1:1/v1/secret-key"
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&logs, log.TerminalFormatNoColor()))
+	h.front.Upstream = Remote("http://127.0.0.1:1/v1/secret-key", logger)
 	status, _, _ := h.post(t, `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"}`)
 	require.Equal(t, http.StatusBadGateway, status)
 	require.Contains(t, logs.String(), "eez.ingress.upstream")

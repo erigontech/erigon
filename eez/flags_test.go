@@ -530,16 +530,12 @@ func TestApplyGenesis(t *testing.T) {
 	require.ErrorIs(t, none.L2.Check(&chain.Config{}), ErrConfig, "not an EEZ chain")
 }
 
-// TestComposerFlags: --eez.composer settles the sequencer's blocks, posting
-// with the key of --eez.poster.keyfile the attestations of the prover at
-// --eez.attesters, which the attester --eez.attester.address signs for the
-// proof system --eez.proofsystem. Each flag needs it, and it needs the
-// sequencer and an L1 node to post through, on a node of its own.
 // TestComposeListenFlags: --eez.compose.listen serves the sequencer's
 // composer processes over compose.v1, each block's ticket waiting the
 // ticket timeout, 500ms by default. It requires --eez.composer and the
-// sequencer's key, whose heads the composers follow, and leaves out the
-// fronts.
+// sequencer's key, whose heads the composers follow. The sequencer's own
+// composer, which needs a front, joins them, or answers alone without the
+// listener and the key.
 func TestComposeListenFlags(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name string) string {
@@ -564,6 +560,23 @@ func TestComposeListenFlags(t *testing.T) {
 	require.Equal(t, 300*time.Millisecond, cfg.Sequencer.Composer.TicketTimeout)
 
 	require.Nil(t, cfg.Sequencer.Composer.ComposeTLS)
+	require.True(t, cfg.Sequencer.Composer.Composes())
+	require.False(t, cfg.Sequencer.Composer.Takes())
+
+	front := "--eez.composer.l1front=127.0.0.1:8547"
+	cfg, err = parse(t, append(slices.Clone(listen), front)...)
+	require.NoError(t, err)
+	require.True(t, cfg.Sequencer.Composer.Takes())
+	cfg, err = parse(t, append(slices.Clone(composer), front, "--eez.compose.tickettimeout=300ms")...)
+	require.NoError(t, err)
+	require.True(t, cfg.Sequencer.Composer.Composes())
+	require.Equal(t, 300*time.Millisecond, cfg.Sequencer.Composer.TicketTimeout)
+	cfg, err = parse(t, append(slices.Clone(composer), "--eez.composer.l2front=127.0.0.1:8548", "--eez.composer.l2rpc=http://127.0.0.1:8545")...)
+	require.NoError(t, err)
+	require.True(t, cfg.Sequencer.Composer.Composes())
+	cfg, err = parse(t, composer...)
+	require.NoError(t, err)
+	require.False(t, cfg.Sequencer.Composer.Composes())
 
 	// Mutual TLS takes the composers' CA, the certificate and its key.
 	ca := testfixtures.PEMCert(t, dir, "ca", nil)
@@ -575,12 +588,11 @@ func TestComposeListenFlags(t *testing.T) {
 	require.NotNil(t, cfg.Sequencer.Composer.ComposeTLS)
 
 	refused := map[string][]string{
-		"requires --eez.sequencer.keyfile":     append(slices.Clone(composer), "--eez.compose.listen=127.0.0.1:9550"),
-		"not --eez.composer.l1front":           append(slices.Clone(listen), "--eez.composer.l1front=127.0.0.1:8547"),
-		"tickettimeout requires --eez.compose": append(slices.Clone(composer), "--eez.compose.tickettimeout=300ms"),
-		"is under 100ms":                       append(slices.Clone(listen), "--eez.compose.tickettimeout=50ms"),
-		"is not host:port":                     append(slices.Clone(composer), "--eez.compose.listen=nohost"),
-		"listen requires --eez.composer":       {"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.compose.listen=127.0.0.1:9550"},
+		"requires --eez.sequencer.keyfile":  append(slices.Clone(composer), "--eez.compose.listen=127.0.0.1:9550"),
+		"tickettimeout requires a composer": append(slices.Clone(composer), "--eez.compose.tickettimeout=300ms"),
+		"is under 100ms":                    append(slices.Clone(listen), "--eez.compose.tickettimeout=50ms"),
+		"is not host:port":                  append(slices.Clone(composer), "--eez.compose.listen=nohost"),
+		"listen requires --eez.composer":    {"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.compose.listen=127.0.0.1:9550"},
 	}
 	// The TLS files go together, with the listener, on the sequencer.
 	refused["--eez.compose.tls.key not set"] = append(slices.Clone(listen), tlsFlags[:2]...)
@@ -595,6 +607,12 @@ func TestComposeListenFlags(t *testing.T) {
 	}
 }
 
+// TestComposerFlags: --eez.composer settles the sequencer's blocks, posting
+// with the key of --eez.poster.keyfile the attestations of the prover at
+// --eez.attesters, which the attester --eez.attester.address signs for the
+// proof system --eez.proofsystem. Each flag needs it, and it needs the
+// sequencer and an L1 node to post through, the L1 chain of the same process
+// with --eez.chain.
 func TestComposerFlags(t *testing.T) {
 	dir := t.TempDir()
 	key, err := crypto.GenerateKey()
@@ -644,6 +662,9 @@ func TestComposerFlags(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "127.0.0.1:8548", cfg.Sequencer.Composer.L2Front)
 	require.Equal(t, "http://127.0.0.1:8545", cfg.Sequencer.Composer.L2RPC)
+	cfg, err = parse(t, append(slices.Clone(composer), "--eez.composer.l2front=127.0.0.1:8548")...)
+	require.NoError(t, err)
+	require.Empty(t, cfg.Sequencer.Composer.L2RPC, "the node's own")
 
 	cfg, err = parse(t, sequencer...)
 	require.NoError(t, err)
@@ -662,6 +683,21 @@ func TestComposerFlags(t *testing.T) {
 		}
 		return out
 	}
+	// Beside its L1, the composer reads, forwards to and posts through that
+	// chain alone.
+	beside := append([]string{"--eez.enabled", "--eez.chain=eez-devnet", "--eez.composer.l1front=127.0.0.1:8547", "--eez.composer.l2front=127.0.0.1:8548"}, without("--eez.enabled", "--eez.l1.rpc")...)
+	cfg, err = parse(t, beside...)
+	require.NoError(t, err)
+	require.NoError(t, cfg.CheckNode())
+	require.Empty(t, cfg.Sequencer.Composer.L1)
+	require.Empty(t, cfg.Sequencer.Composer.Builder, "its pool")
+	cfg, err = parse(t, append(slices.Clone(beside), "--eez.l1.builder=https://builder.example")...)
+	require.NoError(t, err)
+	require.Equal(t, "https://builder.example", cfg.Sequencer.Composer.Builder)
+	cfg, err = parse(t, append(slices.Clone(beside), "--eez.l1.rpc=http://l1:8545")...)
+	require.NoError(t, err)
+	require.ErrorIs(t, cfg.CheckNode(), ErrConfig)
+
 	const second = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
 	quorum := "--eez.attesters=http://127.0.0.1:50061=" + attester + "=" + proofSystem + ",https://attester.example:443=" + second + "=0x0000000000000000000000000000000000000042"
 	listed := func(extra ...string) []string {
@@ -743,7 +779,7 @@ func TestComposerFlags(t *testing.T) {
 			append(slices.Clone(composer), "--eez.attesters=https://127.0.0.1:50061", "--eez.attesters.tls.cert="+keyFile),
 			"--eez.attesters.tls",
 		},
-		"beside its L1":             {append(slices.Clone(composer), "--eez.chain=eez-devnet"), "--eez.composer runs on a node of its own, not beside its L1 (--eez.chain)"},
+		"bad builder beside its L1": {append(slices.Clone(beside), "--eez.l1.builder=ws://builder"), "--eez.l1.builder"},
 		"bad attester":              {append(without("--eez.attester.address"), "--eez.attester.address=0x12"), "--eez.attester.address"},
 		"bad proof system":          {append(without("--eez.proofsystem"), "--eez.proofsystem=0x12"), "--eez.proofsystem"},
 		"bad prover":                {append(without("--eez.attesters"), "--eez.attesters=127.0.0.1:50061"), "--eez.attesters"},
@@ -760,7 +796,6 @@ func TestComposerFlags(t *testing.T) {
 		"front over a hostless L1":  {append([]string{"--eez.enabled", "--eez.l1.rpc=http:l1", "--eez.l1.builder=http://builder", "--eez.composer.l1front=127.0.0.1:8547"}, without("--eez.enabled", "--eez.l1.rpc")...), "--eez.composer.l1front forwards to --eez.l1.rpc over http(s)"},
 		"external without composer": {append(slices.Clone(sequencer), "--eez.composer.expectexternal"), "--eez.composer.expectexternal requires --eez.composer"},
 		"bad L2 front":              {append(slices.Clone(composer), "--eez.composer.l2front=8548", "--eez.composer.l2rpc=http://127.0.0.1:8545"), "--eez.composer.l2front"},
-		"L2 front without RPC":      {append(slices.Clone(composer), "--eez.composer.l2front=127.0.0.1:8548"), "--eez.composer.l2rpc"},
 		"L2 RPC without front":      {append(slices.Clone(composer), "--eez.composer.l2rpc=http://127.0.0.1:8545"), "--eez.composer.l2front"},
 		"bad L2 RPC":                {append(slices.Clone(composer), "--eez.composer.l2front=127.0.0.1:8548", "--eez.composer.l2rpc=ws://127.0.0.1:8546"), "--eez.composer.l2rpc"},
 		"L2 front without composer": {append(slices.Clone(sequencer), "--eez.composer.l2front=127.0.0.1:8548"), "--eez.composer.l2front requires --eez.composer"},
@@ -786,6 +821,80 @@ func TestComposerFlags(t *testing.T) {
 		require.ErrorIs(t, err, ErrConfig, name)
 		require.NotContains(t, err.Error(), "secret", name)
 		require.NotContains(t, err.Error(), "KEY", name)
+	}
+}
+
+// TestOwnAttesterFlags: a local entry of --eez.attesters is the attester in
+// this node, which needs its key and its proof system's verification key and
+// can serve other composers, beyond loopback over mutual TLS only. Its flags
+// need that entry, of which there is one at most.
+func TestOwnAttesterFlags(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string) (file string, address string) {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		file = filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(file, []byte(hex.EncodeToString(crypto.FromECDSA(key))), 0o600))
+		return file, crypto.PubkeyToAddress(key.PublicKey).Hex()
+	}
+	posterKey, poster := write("poster")
+	attesterKey, attester := write("attester")
+	const proofSystem, vkey = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512", "0x00000000000000000000000000000000000000000000000000000000000000ab"
+	base := []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.sequencer", "--eez.proof.time=5s", "--eez.composer", "--eez.poster.keyfile=" + posterKey}
+	alone := []string{"--eez.attesters=local", "--eez.attester.address=" + attester, "--eez.proofsystem=" + proofSystem}
+	remote := "http://127.0.0.1:50061=0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC=0x0000000000000000000000000000000000000042"
+	beside := []string{"--eez.attesters=" + remote + ", local = " + attester + " = " + proofSystem}
+	keys := []string{"--eez.attester.keyfile=" + attesterKey, "--eez.attester.vkey=" + vkey}
+	for name, c := range map[string]struct{ args, of []string }{"alone": {alone, nil}, "beside a remote one": {beside, []string{"http://127.0.0.1:50061"}}} {
+		cfg, err := parse(t, slices.Concat(base, c.args, keys)...)
+		require.NoError(t, err, name)
+		composer := cfg.Sequencer.Composer
+		own := composer.OwnAttester
+		require.NotNil(t, own, name)
+		require.True(t, own.Own())
+		require.Equal(t, attester, own.Address.Hex())
+		require.Equal(t, proofSystem, own.ProofSystem.Hex())
+		require.Equal(t, vkey, own.VKey.Hex())
+		require.Equal(t, attester, crypto.PubkeyToAddress(own.Key.PublicKey).Hex())
+		require.Nil(t, own.Endpoint)
+		require.Len(t, composer.Attesters, len(c.of)+1)
+		require.Equal(t, own.Attester, composer.Attesters[len(c.of)])
+		for i, url := range c.of {
+			require.Equal(t, url, composer.Attesters[i].URL)
+			require.False(t, composer.Attesters[i].Own())
+		}
+	}
+	cfg, err := parse(t, slices.Concat(base, alone, keys, []string{"--eez.attester.listen=127.0.0.1:50061"})...)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Sequencer.Composer.OwnAttester.Endpoint)
+	cfg, err = parse(t, slices.Concat(base, []string{"--eez.attesters=" + remote})...)
+	require.NoError(t, err)
+	require.Nil(t, cfg.Sequencer.Composer.OwnAttester)
+
+	for name, c := range map[string]struct {
+		args []string
+		want string
+	}{
+		"no key":                  {slices.Concat(base, alone, keys[1:]), "requires --eez.attester.keyfile"},
+		"no verification key":     {slices.Concat(base, alone, keys[:1]), "requires --eez.attester.vkey"},
+		"no local entry":          {slices.Concat(base, []string{"--eez.attesters=" + remote}, keys), "--eez.attester.keyfile without a local attester"},
+		"listener without entry":  {slices.Concat(base, []string{"--eez.attesters=" + remote, "--eez.attester.listen=127.0.0.1:0"}), "--eez.attester.listen without a local attester"},
+		"no composer":             {slices.Concat(base[:4], keys), "--eez.attester.keyfile requires --eez.composer"},
+		"two local entries":       {slices.Concat(base, []string{beside[0] + ",local=" + attester + "=0x0000000000000000000000000000000000000043"}, keys), "more than one attester in this node"},
+		"missing key file":        {slices.Concat(base, alone, keys[1:], []string{"--eez.attester.keyfile=" + attesterKey + ".none"}), "--eez.attester.keyfile"},
+		"another attester's key":  {slices.Concat(base, []string{alone[0], "--eez.attester.address=0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC", alone[2]}, keys), "not of the attester"},
+		"the poster's key":        {slices.Concat(base, []string{alone[0], "--eez.attester.address=" + poster, alone[2], "--eez.attester.keyfile=" + posterKey}, keys[1:]), "separate authorities"},
+		"short verification key":  {slices.Concat(base, alone, keys[:1], []string{"--eez.attester.vkey=0xab"}), "--eez.attester.vkey is not 32 bytes hex"},
+		"bare verification key":   {slices.Concat(base, alone, keys[:1], []string{"--eez.attester.vkey=" + vkey[2:]}), "--eez.attester.vkey is not 32 bytes hex"},
+		"bad listen address":      {slices.Concat(base, alone, keys, []string{"--eez.attester.listen=50061"}), "--eez.attester.listen"},
+		"plaintext past loopback": {slices.Concat(base, alone, keys, []string{"--eez.attester.listen=0.0.0.0:50061"}), "not a loopback address"},
+		"partial TLS":             {slices.Concat(base, alone, keys, []string{"--eez.attester.listen=0.0.0.0:50061", "--eez.attester.tls.cert=" + posterKey}), "--eez.attester.tls.cacert and --eez.attester.tls.key not set"},
+		"TLS without a listener":  {slices.Concat(base, alone, keys, []string{"--eez.attester.tls.cacert=a", "--eez.attester.tls.cert=b", "--eez.attester.tls.key=c"}), "requires --eez.attester.listen"},
+		"unreadable certificates": {slices.Concat(base, alone, keys, []string{"--eez.attester.listen=0.0.0.0:50061", "--eez.attester.tls.cacert=a", "--eez.attester.tls.cert=b", "--eez.attester.tls.key=c"}), "TLS"},
+	} {
+		_, err := parse(t, c.args...)
+		require.ErrorIs(t, err, ErrConfig, name)
+		require.ErrorContains(t, err, c.want, name)
 	}
 }
 
@@ -816,6 +925,13 @@ func TestComposerProcessFlags(t *testing.T) {
 		return slices.DeleteFunc(slices.Clone(process), func(a string) bool { return strings.HasPrefix(a, flag) })
 	}
 
+	// Beside its L1, it composes against that chain; its L2 front reads its
+	// own.
+	cfg, err = parse(t, append(without("--eez.l1.rpc"), "--eez.chain=eez-devnet", "--eez.composer.l2front=127.0.0.1:8602")...)
+	require.NoError(t, err)
+	require.NoError(t, cfg.CheckNode())
+	require.Equal(t, Fronts{L2Front: "127.0.0.1:8602"}, cfg.Composer.Fronts)
+
 	// An https sequencer is reached over mutual TLS.
 	dir := t.TempDir()
 	ca := testfixtures.PEMCert(t, dir, "ca", nil)
@@ -844,7 +960,6 @@ func TestComposerProcessFlags(t *testing.T) {
 		{"the sequencer's key", append(slices.Clone(process), "--eez.sequencer.keyfile=/k")},
 		{"the overlay", append(slices.Clone(process), "--eez.p2p.listen=/ip4/0.0.0.0/tcp/9100")},
 		{"another head source", append(slices.Clone(process), "--eez.sequencer.rpc=http://seq:8545")},
-		{"beside its L1", append(slices.Clone(process), "--eez.chain=chiado-699169")},
 		{"https without TLS", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://127.0.0.1:9550")},
 		{"http with TLS", append(slices.Clone(process), tlsFlags...)},
 		{"part of TLS", append(append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://127.0.0.1:9550"), tlsFlags[1:]...)},
@@ -854,7 +969,6 @@ func TestComposerProcessFlags(t *testing.T) {
 		{"a path", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://127.0.0.1:9550/x")},
 		{"credentials", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=http://user:secret@127.0.0.1:9550")},
 		{"credentials over TLS", append(without("--eez.composer.sequencer"), "--eez.composer.sequencer=https://user:secret@127.0.0.1:9550")},
-		{"an L2 front without its RPC", append(slices.Clone(process), "--eez.composer.l2front=127.0.0.1:8602")},
 		{"a batch gas limit out of range", append(slices.Clone(process), "--eez.batch.maxgas=1000")},
 		{"a name without a sequencer", []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.composer.name=east"}},
 		{"a fee recipient without a sequencer", []string{"--eez.enabled", "--eez.l1.rpc=http://l1:8545", "--eez.composer.feerecipient=0xfee0000000000000000000000000000000000000"}},

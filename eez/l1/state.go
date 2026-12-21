@@ -19,7 +19,9 @@ package l1
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/holiman/uint256"
@@ -31,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/rpc"
 )
 
 // States reads L1's state after a canonical block.
@@ -38,6 +41,10 @@ type States interface {
 	// ViewState runs read on the header of the canonical block with hash and
 	// the state after it.
 	ViewState(ctx context.Context, hash common.Hash, read func(*types.Header, state.StateReader) error) error
+	// Nonces returns the nonces of addrs after the canonical block with hash,
+	// without those it could not read, which the error names: nil when it read
+	// none.
+	Nonces(ctx context.Context, hash common.Hash, addrs []common.Address) (map[common.Address]uint64, error)
 }
 
 var (
@@ -47,6 +54,59 @@ var (
 
 func (r *Native) ViewState(ctx context.Context, hash common.Hash, read func(*types.Header, state.StateReader) error) error {
 	return r.stateAt(ctx, hash, func(_ kv.TemporalTx, h *types.Header, st state.StateReader) error { return read(h, st) })
+}
+
+func (r *Native) Nonces(ctx context.Context, hash common.Hash, addrs []common.Address) (map[common.Address]uint64, error) {
+	nonces := make(map[common.Address]uint64, len(addrs))
+	err := r.ViewState(ctx, hash, func(_ *types.Header, st state.StateReader) error {
+		for _, addr := range addrs {
+			a, err := st.ReadAccountData(accounts.InternAddress(addr))
+			if err != nil {
+				return fmt.Errorf("nonce of %x at block %x: %w", addr, hash, err)
+			}
+			nonces[addr] = 0
+			if a != nil {
+				nonces[addr] = a.Nonce
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return nonces, nil
+}
+
+// maxBatch is the most requests in one batch: Erigon's default
+// --rpc.batch.limit.
+const maxBatch = 100
+
+func (r *RPC) Nonces(ctx context.Context, hash common.Hash, addrs []common.Address) (map[common.Address]uint64, error) {
+	nonces := make(map[common.Address]uint64, len(addrs))
+	var unread []error
+	left := len(addrs)
+	for part := range slices.Chunk(addrs, maxBatch) {
+		read, batch := make([]hexutil.Uint64, len(part)), make([]rpc.BatchElem, len(part))
+		for i, addr := range part {
+			batch[i] = rpc.BatchElem{Method: "eth_getTransactionCount", Args: []any{addr, canonicalAt(hash)}, Result: &read[i]}
+		}
+		if err := r.client.BatchCallContext(ctx, batch); err != nil {
+			unread = append(unread, mapError(err, fmt.Sprintf("%d nonces at block %x", left, hash)))
+			break
+		}
+		left -= len(part)
+		for i, addr := range part {
+			if err := batch[i].Error; err != nil {
+				unread = append(unread, mapError(err, fmt.Sprintf("nonce of %x at block %x", addr, hash)))
+				continue
+			}
+			nonces[addr] = uint64(read[i])
+		}
+	}
+	if len(nonces) == 0 && len(unread) > 0 {
+		return nil, unread[0]
+	}
+	return nonces, errors.Join(unread...)
 }
 
 func (r *RPC) ViewState(ctx context.Context, hash common.Hash, read func(*types.Header, state.StateReader) error) error {

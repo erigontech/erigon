@@ -88,16 +88,9 @@ type TxDisposition int32
 
 const (
 	TxDisposition_TX_DISPOSITION_UNSPECIFIED TxDisposition = 0
-	// Its nonce is spent: free its reservation.
-	TxDisposition_TX_DISPOSITION_RELEASE TxDisposition = 1
-	// Back to the pool, no attempt counted.
-	TxDisposition_TX_DISPOSITION_REQUEUE TxDisposition = 2
-	// Back to the pool, one failed attempt counted.
+	// One failed attempt counted.
 	TxDisposition_TX_DISPOSITION_CHARGE TxDisposition = 3
-	// The ledger no longer holds it: drop its body, leave the pool.
-	TxDisposition_TX_DISPOSITION_FORGET TxDisposition = 4
-	// Back to the pool, one exclusion counted: its bundle was accepted and
-	// missed its target.
+	// One exclusion counted: its bundle was accepted and missed its target.
 	TxDisposition_TX_DISPOSITION_EXCLUDE TxDisposition = 5
 )
 
@@ -105,18 +98,12 @@ const (
 var (
 	TxDisposition_name = map[int32]string{
 		0: "TX_DISPOSITION_UNSPECIFIED",
-		1: "TX_DISPOSITION_RELEASE",
-		2: "TX_DISPOSITION_REQUEUE",
 		3: "TX_DISPOSITION_CHARGE",
-		4: "TX_DISPOSITION_FORGET",
 		5: "TX_DISPOSITION_EXCLUDE",
 	}
 	TxDisposition_value = map[string]int32{
 		"TX_DISPOSITION_UNSPECIFIED": 0,
-		"TX_DISPOSITION_RELEASE":     1,
-		"TX_DISPOSITION_REQUEUE":     2,
 		"TX_DISPOSITION_CHARGE":      3,
-		"TX_DISPOSITION_FORGET":      4,
 		"TX_DISPOSITION_EXCLUDE":     5,
 	}
 )
@@ -255,7 +242,7 @@ type SubscribeRequest struct {
 	Name string `protobuf:"bytes,11,opt,name=name,proto3" json:"name,omitempty"`
 	// 32 random bytes the composer process chose when it started; their
 	// keccak256's first 16 bytes are its instance, which keys its session.
-	// Submit and Acknowledge carry it too. Neither side logs it.
+	// Submit carries it too. Neither side logs it.
 	Secret []byte `protobuf:"bytes,12,opt,name=secret,proto3" json:"secret,omitempty"`
 	// Optional: the feeCollector of the L2 genesis config, which neither the
 	// genesis hash nor the chain spec digest covers. Empty when the config has
@@ -389,7 +376,10 @@ func (x *SubscribeRequest) GetFeeCollector() []byte {
 
 // The first frame is the welcome; every later one is a head, a ticket, an
 // outcome or a dispose frame. A ticket comes after the head of its parent and
-// after every outcome and dispose frame issued before it.
+// after every outcome and dispose frame issued before it. An outcome or
+// dispose frame is sent once, when it is issued, and is lost when it cannot
+// be sent then: it only charges held txs, and the composer reads everything
+// else from the chains.
 type Frame struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	RollupId *uint64                `protobuf:"varint,1,opt,name=rollup_id,json=rollupId,proto3,oneof" json:"rollup_id,omitempty"`
@@ -400,12 +390,7 @@ type Frame struct {
 	//	*Frame_Ticket
 	//	*Frame_Outcome
 	//	*Frame_Dispose
-	Kind isFrame_Kind `protobuf_oneof:"kind"`
-	// Outcome and dispose frames only: the frame's place in the welcome's
-	// numbering, from 1. A frame is known by the welcome's instance and
-	// numbering with this number. Each is kept until acknowledged and sent
-	// again, in order, when the same process subscribes again.
-	Seq           *uint64 `protobuf:"varint,7,opt,name=seq,proto3,oneof" json:"seq,omitempty"`
+	Kind          isFrame_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -499,13 +484,6 @@ func (x *Frame) GetDispose() *Dispose {
 	return nil
 }
 
-func (x *Frame) GetSeq() uint64 {
-	if x != nil && x.Seq != nil {
-		return *x.Seq
-	}
-	return 0
-}
-
 type isFrame_Kind interface {
 	isFrame_Kind()
 }
@@ -548,16 +526,7 @@ type Welcome struct {
 	// The address that signs the heads.
 	Sequencer []byte `protobuf:"bytes,2,opt,name=sequencer,proto3" json:"sequencer,omitempty"`
 	// 16 random bytes the sequencer process chose when it started.
-	Instance []byte `protobuf:"bytes,3,opt,name=instance,proto3" json:"instance,omitempty"`
-	// The numbering of this process's outcome and dispose frames, one per
-	// session; each sequencer process counts its numberings from 1 again. A
-	// process whose session was dropped gets a new numbering, and the frames it
-	// had not acknowledged are lost. On a welcome with another instance or
-	// another numbering than the last, the composer drops the rich Sync block
-	// awaiting an outcome and re-queues, uncharged, every tx it holds in flight,
-	// that block's and those of the batches it built: no later frame says what
-	// became of them.
-	Numbering     *uint64 `protobuf:"varint,4,opt,name=numbering,proto3,oneof" json:"numbering,omitempty"`
+	Instance      []byte `protobuf:"bytes,3,opt,name=instance,proto3" json:"instance,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -611,13 +580,6 @@ func (x *Welcome) GetInstance() []byte {
 		return x.Instance
 	}
 	return nil
-}
-
-func (x *Welcome) GetNumbering() uint64 {
-	if x != nil && x.Numbering != nil {
-		return *x.Numbering
-	}
-	return 0
 }
 
 type Unit struct {
@@ -1517,7 +1479,8 @@ type RichSyncBlock struct {
 	PerEffect [][]byte `protobuf:"bytes,3,rep,name=per_effect,json=perEffect,proto3" json:"per_effect,omitempty"`
 	// Each inbound tx's composition, in drain order.
 	Compositions []*Composition `protobuf:"bytes,4,rep,name=compositions,proto3" json:"compositions,omitempty"`
-	// Outbound settlement entries, each an ABI-encoded ExecutionEntry.
+	// Outbound settlement entry groups, one per outbound tx, each an
+	// ABI-encoded ExecutionEntry[] of that tx's sibling calls.
 	OutboundEntries [][]byte `protobuf:"bytes,5,rep,name=outbound_entries,json=outboundEntries,proto3" json:"outbound_entries,omitempty"`
 	// The block's outbound user txs, in block order, EIP-2718 encoded.
 	OutboundUserTxs [][]byte `protobuf:"bytes,6,rep,name=outbound_user_txs,json=outboundUserTxs,proto3" json:"outbound_user_txs,omitempty"`
@@ -1878,7 +1841,10 @@ func (x *BatchTx) GetNonce() uint64 {
 }
 
 // What became of a Sync block with cross-chain effects that the sequencer
-// accepted. A refused answer gets none: its composer releases the block.
+// took and did not stage, as far as it charges the txs built into it. A
+// block that was staged, not taken or refused at Submit gets none, nor does
+// one whose postBatch could not be built or that missed the proof-start
+// cutoff: the composer reads from the chain whether it joined.
 type Outcome struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	TicketId *uint64                `protobuf:"varint,1,opt,name=ticket_id,json=ticketId,proto3,oneof" json:"ticket_id,omitempty"`
@@ -1886,8 +1852,6 @@ type Outcome struct {
 	Block *BlockRef `protobuf:"bytes,2,opt,name=block,proto3" json:"block,omitempty"`
 	// Types that are valid to be assigned to Kind:
 	//
-	//	*Outcome_Staged
-	//	*Outcome_NotPosted
 	//	*Outcome_ProverFailed
 	//	*Outcome_Rejected
 	//	*Outcome_BlockRefused
@@ -1947,24 +1911,6 @@ func (x *Outcome) GetKind() isOutcome_Kind {
 	return nil
 }
 
-func (x *Outcome) GetStaged() []byte {
-	if x != nil {
-		if x, ok := x.Kind.(*Outcome_Staged); ok {
-			return x.Staged
-		}
-	}
-	return nil
-}
-
-func (x *Outcome) GetNotPosted() *Unit {
-	if x != nil {
-		if x, ok := x.Kind.(*Outcome_NotPosted); ok {
-			return x.NotPosted
-		}
-	}
-	return nil
-}
-
 func (x *Outcome) GetProverFailed() *ProverFailed {
 	if x != nil {
 		if x, ok := x.Kind.(*Outcome_ProverFailed); ok {
@@ -1996,17 +1942,6 @@ type isOutcome_Kind interface {
 	isOutcome_Kind()
 }
 
-type Outcome_Staged struct {
-	// Its postBatch is signed and staged: the postBatch's hash.
-	Staged []byte `protobuf:"bytes,3,opt,name=staged,proto3,oneof"`
-}
-
-type Outcome_NotPosted struct {
-	// No postBatch was built for it, or another block was taken: its txs
-	// re-queue uncharged.
-	NotPosted *Unit `protobuf:"bytes,4,opt,name=not_posted,json=notPosted,proto3,oneof"`
-}
-
 type Outcome_ProverFailed struct {
 	ProverFailed *ProverFailed `protobuf:"bytes,5,opt,name=prover_failed,json=proverFailed,proto3,oneof"`
 }
@@ -2017,13 +1952,9 @@ type Outcome_Rejected struct {
 
 type Outcome_BlockRefused struct {
 	// The sequencer's reth refused the block when it imported it: each tx is
-	// charged an attempt and re-queues.
+	// charged an attempt.
 	BlockRefused *Unit `protobuf:"bytes,7,opt,name=block_refused,json=blockRefused,proto3,oneof"`
 }
-
-func (*Outcome_Staged) isOutcome_Kind() {}
-
-func (*Outcome_NotPosted) isOutcome_Kind() {}
 
 func (*Outcome_ProverFailed) isOutcome_Kind() {}
 
@@ -2032,7 +1963,7 @@ func (*Outcome_Rejected) isOutcome_Kind() {}
 func (*Outcome_BlockRefused) isOutcome_Kind() {}
 
 // The prover could not finish its proof: it was unavailable, ran out of time
-// or aborted. Its txs re-queue.
+// or aborted.
 type ProverFailed struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Whether each tx is charged an attempt.
@@ -2079,8 +2010,8 @@ func (x *ProverFailed) GetChargeAttempt() bool {
 }
 
 // The prover rejected it. With a culprit, the composer evicts that held tx's
-// nonce suffix and re-queues the rest uncharged for the next Sync slot;
-// without one, each tx is charged an attempt.
+// nonce suffix and charges the rest nothing; without one, each tx is charged
+// an attempt.
 type Rejected struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Optional: the held tx the rejection names.
@@ -2126,7 +2057,8 @@ func (x *Rejected) GetCulprit() []byte {
 	return nil
 }
 
-// Recovery's decisions on the held txs of settled or failed batches.
+// Recovery's charges on the held txs of batches that failed on L1 or were
+// not included.
 type Dispose struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Dispositions  []*BatchDisposition    `protobuf:"bytes,1,rep,name=dispositions,proto3" json:"dispositions,omitempty"`
@@ -2175,14 +2107,11 @@ type BatchDisposition struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The batch's postBatch hash.
 	BatchId []byte `protobuf:"bytes,1,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`
-	// Optional: the Sync block height the txs come back from; the composer
-	// refuses them there.
-	RefuseAt *uint64 `protobuf:"varint,2,opt,name=refuse_at,json=refuseAt,proto3,oneof" json:"refuse_at,omitempty"`
-	// Each tx's disposition, in batch order.
-	Txs []*DisposedTx `protobuf:"bytes,3,rep,name=txs,proto3" json:"txs,omitempty"`
-	// The ledger still holds the released txs, so the composer keeps their
-	// bodies.
-	KeepReleased  *bool `protobuf:"varint,4,opt,name=keep_released,json=keepReleased,proto3,oneof" json:"keep_released,omitempty"`
+	// The batch's Sync block, which the charges are about. The composer
+	// charges a held tx unless it is built into another block since.
+	Block *BlockRef `protobuf:"bytes,5,opt,name=block,proto3" json:"block,omitempty"`
+	// Each charged tx, in batch order.
+	Txs           []*DisposedTx `protobuf:"bytes,3,rep,name=txs,proto3" json:"txs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2224,11 +2153,11 @@ func (x *BatchDisposition) GetBatchId() []byte {
 	return nil
 }
 
-func (x *BatchDisposition) GetRefuseAt() uint64 {
-	if x != nil && x.RefuseAt != nil {
-		return *x.RefuseAt
+func (x *BatchDisposition) GetBlock() *BlockRef {
+	if x != nil {
+		return x.Block
 	}
-	return 0
+	return nil
 }
 
 func (x *BatchDisposition) GetTxs() []*DisposedTx {
@@ -2236,13 +2165,6 @@ func (x *BatchDisposition) GetTxs() []*DisposedTx {
 		return x.Txs
 	}
 	return nil
-}
-
-func (x *BatchDisposition) GetKeepReleased() bool {
-	if x != nil && x.KeepReleased != nil {
-		return *x.KeepReleased
-	}
-	return false
 }
 
 type DisposedTx struct {
@@ -2297,80 +2219,6 @@ func (x *DisposedTx) GetDisposition() TxDisposition {
 	return TxDisposition_TX_DISPOSITION_UNSPECIFIED
 }
 
-type Acknowledgement struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Every outcome and dispose frame up to and including this sequence number
-	// is applied.
-	Through *uint64 `protobuf:"varint,1,opt,name=through,proto3,oneof" json:"through,omitempty"`
-	// The sequencer process that sent the frames, as its welcome's instance
-	// named it.
-	SequencerInstance []byte `protobuf:"bytes,2,opt,name=sequencer_instance,json=sequencerInstance,proto3" json:"sequencer_instance,omitempty"`
-	// The numbering the frames belong to, as the welcome named it.
-	Numbering *uint64 `protobuf:"varint,3,opt,name=numbering,proto3,oneof" json:"numbering,omitempty"`
-	// The composer process's secret, as in its SubscribeRequest.
-	Secret        []byte `protobuf:"bytes,4,opt,name=secret,proto3" json:"secret,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *Acknowledgement) Reset() {
-	*x = Acknowledgement{}
-	mi := &file_compose_proto_msgTypes[24]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *Acknowledgement) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*Acknowledgement) ProtoMessage() {}
-
-func (x *Acknowledgement) ProtoReflect() protoreflect.Message {
-	mi := &file_compose_proto_msgTypes[24]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use Acknowledgement.ProtoReflect.Descriptor instead.
-func (*Acknowledgement) Descriptor() ([]byte, []int) {
-	return file_compose_proto_rawDescGZIP(), []int{24}
-}
-
-func (x *Acknowledgement) GetThrough() uint64 {
-	if x != nil && x.Through != nil {
-		return *x.Through
-	}
-	return 0
-}
-
-func (x *Acknowledgement) GetSequencerInstance() []byte {
-	if x != nil {
-		return x.SequencerInstance
-	}
-	return nil
-}
-
-func (x *Acknowledgement) GetNumbering() uint64 {
-	if x != nil && x.Numbering != nil {
-		return *x.Numbering
-	}
-	return 0
-}
-
-func (x *Acknowledgement) GetSecret() []byte {
-	if x != nil {
-		return x.Secret
-	}
-	return nil
-}
-
 type SubmitReply struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Outcome:
@@ -2390,7 +2238,7 @@ type SubmitReply struct {
 
 func (x *SubmitReply) Reset() {
 	*x = SubmitReply{}
-	mi := &file_compose_proto_msgTypes[25]
+	mi := &file_compose_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2402,7 +2250,7 @@ func (x *SubmitReply) String() string {
 func (*SubmitReply) ProtoMessage() {}
 
 func (x *SubmitReply) ProtoReflect() protoreflect.Message {
-	mi := &file_compose_proto_msgTypes[25]
+	mi := &file_compose_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2415,7 +2263,7 @@ func (x *SubmitReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitReply.ProtoReflect.Descriptor instead.
 func (*SubmitReply) Descriptor() ([]byte, []int) {
-	return file_compose_proto_rawDescGZIP(), []int{25}
+	return file_compose_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *SubmitReply) GetOutcome() isSubmitReply_Outcome {
@@ -2487,7 +2335,7 @@ type BlocksRequest struct {
 
 func (x *BlocksRequest) Reset() {
 	*x = BlocksRequest{}
-	mi := &file_compose_proto_msgTypes[26]
+	mi := &file_compose_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2499,7 +2347,7 @@ func (x *BlocksRequest) String() string {
 func (*BlocksRequest) ProtoMessage() {}
 
 func (x *BlocksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_compose_proto_msgTypes[26]
+	mi := &file_compose_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2512,7 +2360,7 @@ func (x *BlocksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlocksRequest.ProtoReflect.Descriptor instead.
 func (*BlocksRequest) Descriptor() ([]byte, []int) {
-	return file_compose_proto_rawDescGZIP(), []int{26}
+	return file_compose_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *BlocksRequest) GetFromHash() []byte {
@@ -2542,7 +2390,7 @@ type BlocksReply struct {
 
 func (x *BlocksReply) Reset() {
 	*x = BlocksReply{}
-	mi := &file_compose_proto_msgTypes[27]
+	mi := &file_compose_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2554,7 +2402,7 @@ func (x *BlocksReply) String() string {
 func (*BlocksReply) ProtoMessage() {}
 
 func (x *BlocksReply) ProtoReflect() protoreflect.Message {
-	mi := &file_compose_proto_msgTypes[27]
+	mi := &file_compose_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2567,7 +2415,7 @@ func (x *BlocksReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlocksReply.ProtoReflect.Descriptor instead.
 func (*BlocksReply) Descriptor() ([]byte, []int) {
-	return file_compose_proto_rawDescGZIP(), []int{27}
+	return file_compose_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *BlocksReply) GetBlocks() [][]byte {
@@ -2605,28 +2453,23 @@ const file_compose_proto_rawDesc = "" +
 	"\f_l2_chain_idB\x13\n" +
 	"\x11_l1_block_time_msB\x13\n" +
 	"\x11_l2_block_time_msB\x16\n" +
-	"\x14_block_rules_version\"\xb5\x02\n" +
+	"\x14_block_rules_version\"\x96\x02\n" +
 	"\x05Frame\x12 \n" +
 	"\trollup_id\x18\x01 \x01(\x04H\x01R\brollupId\x88\x01\x01\x12/\n" +
 	"\awelcome\x18\x02 \x01(\v2\x13.compose.v1.WelcomeH\x00R\awelcome\x12\x14\n" +
 	"\x04head\x18\x03 \x01(\fH\x00R\x04head\x12,\n" +
 	"\x06ticket\x18\x04 \x01(\v2\x12.compose.v1.TicketH\x00R\x06ticket\x12/\n" +
 	"\aoutcome\x18\x05 \x01(\v2\x13.compose.v1.OutcomeH\x00R\aoutcome\x12/\n" +
-	"\adispose\x18\x06 \x01(\v2\x13.compose.v1.DisposeH\x00R\adispose\x12\x15\n" +
-	"\x03seq\x18\a \x01(\x04H\x02R\x03seq\x88\x01\x01B\x06\n" +
+	"\adispose\x18\x06 \x01(\v2\x13.compose.v1.DisposeH\x00R\adisposeB\x06\n" +
 	"\x04kindB\f\n" +
 	"\n" +
-	"_rollup_idB\x06\n" +
-	"\x04_seq\"\x9f\x01\n" +
+	"_rollup_id\"n\n" +
 	"\aWelcome\x12\x1d\n" +
 	"\aversion\x18\x01 \x01(\rH\x00R\aversion\x88\x01\x01\x12\x1c\n" +
 	"\tsequencer\x18\x02 \x01(\fR\tsequencer\x12\x1a\n" +
-	"\binstance\x18\x03 \x01(\fR\binstance\x12!\n" +
-	"\tnumbering\x18\x04 \x01(\x04H\x01R\tnumbering\x88\x01\x01B\n" +
+	"\binstance\x18\x03 \x01(\fR\binstanceB\n" +
 	"\n" +
-	"\b_versionB\f\n" +
-	"\n" +
-	"_numbering\"\x06\n" +
+	"\b_version\"\x06\n" +
 	"\x04Unit\"F\n" +
 	"\bBlockRef\x12\x1b\n" +
 	"\x06number\x18\x01 \x01(\x04H\x00R\x06number\x88\x01\x01\x12\x12\n" +
@@ -2747,13 +2590,10 @@ const file_compose_proto_rawDesc = "" +
 	"\x06sender\x18\x02 \x01(\fR\x06sender\x123\n" +
 	"\tdirection\x18\x03 \x01(\x0e2\x15.compose.v1.DirectionR\tdirection\x12\x19\n" +
 	"\x05nonce\x18\x04 \x01(\x04H\x00R\x05nonce\x88\x01\x01B\b\n" +
-	"\x06_nonce\"\xe8\x02\n" +
+	"\x06_nonce\"\x9b\x02\n" +
 	"\aOutcome\x12 \n" +
 	"\tticket_id\x18\x01 \x01(\x04H\x01R\bticketId\x88\x01\x01\x12*\n" +
-	"\x05block\x18\x02 \x01(\v2\x14.compose.v1.BlockRefR\x05block\x12\x18\n" +
-	"\x06staged\x18\x03 \x01(\fH\x00R\x06staged\x121\n" +
-	"\n" +
-	"not_posted\x18\x04 \x01(\v2\x10.compose.v1.UnitH\x00R\tnotPosted\x12?\n" +
+	"\x05block\x18\x02 \x01(\v2\x14.compose.v1.BlockRefR\x05block\x12?\n" +
 	"\rprover_failed\x18\x05 \x01(\v2\x18.compose.v1.ProverFailedH\x00R\fproverFailed\x122\n" +
 	"\brejected\x18\x06 \x01(\v2\x14.compose.v1.RejectedH\x00R\brejected\x127\n" +
 	"\rblock_refused\x18\a \x01(\v2\x10.compose.v1.UnitH\x00R\fblockRefusedB\x06\n" +
@@ -2766,28 +2606,15 @@ const file_compose_proto_rawDesc = "" +
 	"\bRejected\x12\x18\n" +
 	"\aculprit\x18\x01 \x01(\fR\aculprit\"K\n" +
 	"\aDispose\x12@\n" +
-	"\fdispositions\x18\x01 \x03(\v2\x1c.compose.v1.BatchDispositionR\fdispositions\"\xc3\x01\n" +
+	"\fdispositions\x18\x01 \x03(\v2\x1c.compose.v1.BatchDispositionR\fdispositions\"\x83\x01\n" +
 	"\x10BatchDisposition\x12\x19\n" +
-	"\bbatch_id\x18\x01 \x01(\fR\abatchId\x12 \n" +
-	"\trefuse_at\x18\x02 \x01(\x04H\x00R\brefuseAt\x88\x01\x01\x12(\n" +
-	"\x03txs\x18\x03 \x03(\v2\x16.compose.v1.DisposedTxR\x03txs\x12(\n" +
-	"\rkeep_released\x18\x04 \x01(\bH\x01R\fkeepReleased\x88\x01\x01B\f\n" +
-	"\n" +
-	"_refuse_atB\x10\n" +
-	"\x0e_keep_released\"]\n" +
+	"\bbatch_id\x18\x01 \x01(\fR\abatchId\x12*\n" +
+	"\x05block\x18\x05 \x01(\v2\x14.compose.v1.BlockRefR\x05block\x12(\n" +
+	"\x03txs\x18\x03 \x03(\v2\x16.compose.v1.DisposedTxR\x03txs\"]\n" +
 	"\n" +
 	"DisposedTx\x12\x12\n" +
 	"\x04hash\x18\x01 \x01(\fR\x04hash\x12;\n" +
-	"\vdisposition\x18\x02 \x01(\x0e2\x19.compose.v1.TxDispositionR\vdisposition\"\xb4\x01\n" +
-	"\x0fAcknowledgement\x12\x1d\n" +
-	"\athrough\x18\x01 \x01(\x04H\x00R\athrough\x88\x01\x01\x12-\n" +
-	"\x12sequencer_instance\x18\x02 \x01(\fR\x11sequencerInstance\x12!\n" +
-	"\tnumbering\x18\x03 \x01(\x04H\x01R\tnumbering\x88\x01\x01\x12\x16\n" +
-	"\x06secret\x18\x04 \x01(\fR\x06secretB\n" +
-	"\n" +
-	"\b_throughB\f\n" +
-	"\n" +
-	"_numbering\"\xb8\x01\n" +
+	"\vdisposition\x18\x02 \x01(\x0e2\x19.compose.v1.TxDispositionR\vdisposition\"\xb8\x01\n" +
 	"\vSubmitReply\x12.\n" +
 	"\baccepted\x18\x01 \x01(\v2\x10.compose.v1.UnitH\x00R\baccepted\x125\n" +
 	"\arefused\x18\x02 \x01(\x0e2\x19.compose.v1.SubmitRefusalH\x00R\arefused\x12\x16\n" +
@@ -2804,13 +2631,10 @@ const file_compose_proto_rawDesc = "" +
 	"\tDirection\x12\x19\n" +
 	"\x15DIRECTION_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11DIRECTION_INBOUND\x10\x01\x12\x16\n" +
-	"\x12DIRECTION_OUTBOUND\x10\x02*\xb9\x01\n" +
+	"\x12DIRECTION_OUTBOUND\x10\x02*f\n" +
 	"\rTxDisposition\x12\x1e\n" +
-	"\x1aTX_DISPOSITION_UNSPECIFIED\x10\x00\x12\x1a\n" +
-	"\x16TX_DISPOSITION_RELEASE\x10\x01\x12\x1a\n" +
-	"\x16TX_DISPOSITION_REQUEUE\x10\x02\x12\x19\n" +
-	"\x15TX_DISPOSITION_CHARGE\x10\x03\x12\x19\n" +
-	"\x15TX_DISPOSITION_FORGET\x10\x04\x12\x1a\n" +
+	"\x1aTX_DISPOSITION_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15TX_DISPOSITION_CHARGE\x10\x03\x12\x1a\n" +
 	"\x16TX_DISPOSITION_EXCLUDE\x10\x05*\xab\x02\n" +
 	"\rSubmitRefusal\x12\x1e\n" +
 	"\x1aSUBMIT_REFUSAL_UNSPECIFIED\x10\x00\x12!\n" +
@@ -2821,11 +2645,10 @@ const file_compose_proto_rawDesc = "" +
 	"\x1eSUBMIT_REFUSAL_WRONG_SEQUENCER\x10\x05\x12\"\n" +
 	"\x1eSUBMIT_REFUSAL_UNKNOWN_SESSION\x10\x06\x12\x1a\n" +
 	"\x16SUBMIT_REFUSAL_INVALID\x10\a\x12\x1e\n" +
-	"\x1aSUBMIT_REFUSAL_REFUSED_TXS\x10\b2\xfc\x01\n" +
+	"\x1aSUBMIT_REFUSAL_REFUSED_TXS\x10\b2\xbe\x01\n" +
 	"\aCompose\x12>\n" +
 	"\tSubscribe\x12\x1c.compose.v1.SubscribeRequest\x1a\x11.compose.v1.Frame0\x01\x125\n" +
 	"\x06Submit\x12\x12.compose.v1.Answer\x1a\x17.compose.v1.SubmitReply\x12<\n" +
-	"\vAcknowledge\x12\x1b.compose.v1.Acknowledgement\x1a\x10.compose.v1.Unit\x12<\n" +
 	"\x06Blocks\x12\x19.compose.v1.BlocksRequest\x1a\x17.compose.v1.BlocksReplyb\x06proto3"
 
 var (
@@ -2841,7 +2664,7 @@ func file_compose_proto_rawDescGZIP() []byte {
 }
 
 var file_compose_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_compose_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
+var file_compose_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_compose_proto_goTypes = []any{
 	(Direction)(0),            // 0: compose.v1.Direction
 	(TxDisposition)(0),        // 1: compose.v1.TxDisposition
@@ -2870,10 +2693,9 @@ var file_compose_proto_goTypes = []any{
 	(*Dispose)(nil),           // 24: compose.v1.Dispose
 	(*BatchDisposition)(nil),  // 25: compose.v1.BatchDisposition
 	(*DisposedTx)(nil),        // 26: compose.v1.DisposedTx
-	(*Acknowledgement)(nil),   // 27: compose.v1.Acknowledgement
-	(*SubmitReply)(nil),       // 28: compose.v1.SubmitReply
-	(*BlocksRequest)(nil),     // 29: compose.v1.BlocksRequest
-	(*BlocksReply)(nil),       // 30: compose.v1.BlocksReply
+	(*SubmitReply)(nil),       // 27: compose.v1.SubmitReply
+	(*BlocksRequest)(nil),     // 28: compose.v1.BlocksRequest
+	(*BlocksReply)(nil),       // 29: compose.v1.BlocksReply
 }
 var file_compose_proto_depIdxs = []int32{
 	5,  // 0: compose.v1.Frame.welcome:type_name -> compose.v1.Welcome
@@ -2900,25 +2722,23 @@ var file_compose_proto_depIdxs = []int32{
 	18, // 21: compose.v1.Composition.targets:type_name -> compose.v1.TargetBatch
 	0,  // 22: compose.v1.BatchTx.direction:type_name -> compose.v1.Direction
 	7,  // 23: compose.v1.Outcome.block:type_name -> compose.v1.BlockRef
-	6,  // 24: compose.v1.Outcome.not_posted:type_name -> compose.v1.Unit
-	22, // 25: compose.v1.Outcome.prover_failed:type_name -> compose.v1.ProverFailed
-	23, // 26: compose.v1.Outcome.rejected:type_name -> compose.v1.Rejected
-	6,  // 27: compose.v1.Outcome.block_refused:type_name -> compose.v1.Unit
-	25, // 28: compose.v1.Dispose.dispositions:type_name -> compose.v1.BatchDisposition
+	22, // 24: compose.v1.Outcome.prover_failed:type_name -> compose.v1.ProverFailed
+	23, // 25: compose.v1.Outcome.rejected:type_name -> compose.v1.Rejected
+	6,  // 26: compose.v1.Outcome.block_refused:type_name -> compose.v1.Unit
+	25, // 27: compose.v1.Dispose.dispositions:type_name -> compose.v1.BatchDisposition
+	7,  // 28: compose.v1.BatchDisposition.block:type_name -> compose.v1.BlockRef
 	26, // 29: compose.v1.BatchDisposition.txs:type_name -> compose.v1.DisposedTx
 	1,  // 30: compose.v1.DisposedTx.disposition:type_name -> compose.v1.TxDisposition
 	6,  // 31: compose.v1.SubmitReply.accepted:type_name -> compose.v1.Unit
 	2,  // 32: compose.v1.SubmitReply.refused:type_name -> compose.v1.SubmitRefusal
 	3,  // 33: compose.v1.Compose.Subscribe:input_type -> compose.v1.SubscribeRequest
 	15, // 34: compose.v1.Compose.Submit:input_type -> compose.v1.Answer
-	27, // 35: compose.v1.Compose.Acknowledge:input_type -> compose.v1.Acknowledgement
-	29, // 36: compose.v1.Compose.Blocks:input_type -> compose.v1.BlocksRequest
-	4,  // 37: compose.v1.Compose.Subscribe:output_type -> compose.v1.Frame
-	28, // 38: compose.v1.Compose.Submit:output_type -> compose.v1.SubmitReply
-	6,  // 39: compose.v1.Compose.Acknowledge:output_type -> compose.v1.Unit
-	30, // 40: compose.v1.Compose.Blocks:output_type -> compose.v1.BlocksReply
-	37, // [37:41] is the sub-list for method output_type
-	33, // [33:37] is the sub-list for method input_type
+	28, // 35: compose.v1.Compose.Blocks:input_type -> compose.v1.BlocksRequest
+	4,  // 36: compose.v1.Compose.Subscribe:output_type -> compose.v1.Frame
+	27, // 37: compose.v1.Compose.Submit:output_type -> compose.v1.SubmitReply
+	29, // 38: compose.v1.Compose.Blocks:output_type -> compose.v1.BlocksReply
+	36, // [36:39] is the sub-list for method output_type
+	33, // [33:36] is the sub-list for method input_type
 	33, // [33:33] is the sub-list for extension type_name
 	33, // [33:33] is the sub-list for extension extendee
 	0,  // [0:33] is the sub-list for field type_name
@@ -2972,27 +2792,23 @@ func file_compose_proto_init() {
 	file_compose_proto_msgTypes[16].OneofWrappers = []any{}
 	file_compose_proto_msgTypes[17].OneofWrappers = []any{}
 	file_compose_proto_msgTypes[18].OneofWrappers = []any{
-		(*Outcome_Staged)(nil),
-		(*Outcome_NotPosted)(nil),
 		(*Outcome_ProverFailed)(nil),
 		(*Outcome_Rejected)(nil),
 		(*Outcome_BlockRefused)(nil),
 	}
 	file_compose_proto_msgTypes[19].OneofWrappers = []any{}
-	file_compose_proto_msgTypes[22].OneofWrappers = []any{}
-	file_compose_proto_msgTypes[24].OneofWrappers = []any{}
-	file_compose_proto_msgTypes[25].OneofWrappers = []any{
+	file_compose_proto_msgTypes[24].OneofWrappers = []any{
 		(*SubmitReply_Accepted)(nil),
 		(*SubmitReply_Refused)(nil),
 	}
-	file_compose_proto_msgTypes[26].OneofWrappers = []any{}
+	file_compose_proto_msgTypes[25].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_compose_proto_rawDesc), len(file_compose_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   28,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

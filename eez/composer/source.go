@@ -25,9 +25,13 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/chain"
 	core "github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -110,6 +114,35 @@ func NewSource(config *chain.Config, header *types.Header, reader state.StateRea
 	ibs := state.New(r)
 	ibs.SetTxContext(header.Number.Uint64(), 0)
 	return &Source{config: config, header: header, ibs: ibs, reads: r, blockHash: r.blockHash(blockHash), manager: accounts.InternAddress(manager), rollup: rollup, rules: rules}
+}
+
+// startBlock makes the writes the block starts with, on parent.
+func (s *Source) startBlock(parent *types.Header, logger log.Logger) error {
+	err := core.InitializeBlockExecutionWithHash(l1Engine, onlyHeader{h: parent}, s.header, s.config, s.ibs, logger, nil, s.blockHash)
+	// A failed system call fails no block, but a failed read is not one.
+	if failed := s.reads.failed(); failed != nil {
+		return failed
+	}
+	if err != nil {
+		return err
+	}
+	return s.finalize()
+}
+
+// l1Engine starts L1's blocks, all past the merge.
+var l1Engine = merge.New(ethash.NewFaker())
+
+// onlyHeader is a chain of which only h is known.
+type onlyHeader struct {
+	rules.ChainHeaderReader
+	h *types.Header
+}
+
+func (c onlyHeader) GetHeader(hash common.Hash, _ uint64) *types.Header {
+	if c.h.Hash() != hash {
+		return nil
+	}
+	return c.h
 }
 
 // proxyAt returns the manager's record of addr, ok when addr is a

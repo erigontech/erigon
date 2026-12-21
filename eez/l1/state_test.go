@@ -18,7 +18,11 @@ package l1_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -26,11 +30,14 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/l1/l1test"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/rpc"
 )
 
 // view is what a state reader reports of a few accounts at one block.
@@ -118,6 +125,102 @@ func TestStatesAgree(t *testing.T) {
 	}
 	err = rpc.ViewState(ctx, common.Hash{0xbe, 0xef}, func(*types.Header, state.StateReader) error { return nil })
 	require.ErrorIs(t, err, l1.ErrNotFound)
+}
+
+// TestNoncesAgree: both nodes read the nonces of more accounts than one batch
+// takes, those of absent accounts as zero, and none at a block they lack.
+func TestNoncesAgree(t *testing.T) {
+	m, model := l1test.ErigonL1(t)
+	head, err := model.Head(t.Context())
+	require.NoError(t, err)
+	key, err := crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
+	require.NoError(t, err)
+	addrs := make([]common.Address, 100, 101)
+	for i := range addrs {
+		addrs[i] = common.Address{0xde, byte(i)}
+	}
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	addrs = append(addrs, sender)
+	for name, s := range map[string]l1.States{"native": l1.NewNative(m.DB, m.BlockReader, m.ReceiptsReader, m.Engine, m.ChainConfig), "rpc": erigonRPC(t, m)} {
+		nonces, err := s.Nonces(t.Context(), head.Hash, addrs)
+		require.NoError(t, err, name)
+		require.Len(t, nonces, len(addrs), name)
+		require.NotZero(t, nonces[sender], name)
+		require.Equal(t, read(t, s, head.Hash, addrs[100:]).accounts[sender].Nonce, nonces[sender], name)
+		nonces, err = s.Nonces(t.Context(), common.Hash{0xbe, 0xef}, addrs)
+		require.ErrorIs(t, err, l1.ErrNotFound, name)
+		require.Nil(t, nonces, name)
+	}
+}
+
+// counts serves the nonce 7 of every account but unread.
+type counts struct{ unread common.Address }
+
+func (c counts) GetTransactionCount(_ context.Context, addr common.Address, _ rpc.BlockNumberOrHash) (*hexutil.Uint64, error) {
+	if addr == c.unread {
+		return nil, errors.New("over the rate limit")
+	}
+	n := hexutil.Uint64(7)
+	return &n, nil
+}
+
+// TestRPCNoncesWithoutTheUnread: one nonce a node does not read leaves the
+// others, and an error.
+func TestRPCNoncesWithoutTheUnread(t *testing.T) {
+	a, b := common.Address{1}, common.Address{2}
+	r := serveRPC(t, counts{unread: b})
+	nonces, err := r.Nonces(t.Context(), common.Hash{1}, []common.Address{a, b})
+	require.ErrorContains(t, err, "over the rate limit")
+	require.Equal(t, map[common.Address]uint64{a: 7}, nonces)
+	nonces, err = r.Nonces(t.Context(), common.Hash{1}, []common.Address{b})
+	require.Error(t, err)
+	require.Nil(t, nonces)
+}
+
+// TestRPCNoncesInBatches: more nonces than a node takes in one batch.
+func TestRPCNoncesInBatches(t *testing.T) {
+	addrs := make([]common.Address, 201)
+	for i := range addrs {
+		addrs[i] = common.Address{1, byte(i)}
+	}
+	nonces, err := serveRPC(t, counts{}).Nonces(t.Context(), common.Hash{1}, addrs)
+	require.NoError(t, err)
+	require.Len(t, nonces, len(addrs))
+}
+
+// TestRPCNoncesOfTheBatchesRead: a batch that fails as a whole leaves the
+// nonces of those before it, and an error counting the rest.
+func TestRPCNoncesOfTheBatchesRead(t *testing.T) {
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	server.SetBatchLimit(100)
+	require.NoError(t, server.RegisterName("eth", counts{}))
+	t.Cleanup(server.Stop)
+	var posts atomic.Int32
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if posts.Add(1) > 1 {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		server.ServeHTTP(w, r)
+	}))
+	t.Cleanup(httpServer.Close)
+	r, err := l1.DialRPC(t.Context(), httpServer.URL, log.New())
+	require.NoError(t, err)
+	t.Cleanup(r.Close)
+	addrs := make([]common.Address, 250)
+	for i := range addrs {
+		addrs[i] = common.Address{1, byte(i)}
+	}
+	nonces, err := r.Nonces(t.Context(), common.Hash{1}, addrs)
+	require.ErrorContains(t, err, "150 nonces")
+	require.Len(t, nonces, 100)
+	for _, addr := range addrs[:100] {
+		require.Equal(t, uint64(7), nonces[addr])
+	}
+	require.Equal(t, int32(2), posts.Load())
+	nonces, err = r.Nonces(t.Context(), common.Hash{1}, addrs)
+	require.ErrorContains(t, err, "250 nonces")
+	require.Nil(t, nonces)
 }
 
 func describe(a *accounts.Account) string {

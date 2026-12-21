@@ -21,19 +21,84 @@ package compose
 import (
 	"context"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/seqsig"
 )
 
-// Composer is a composer as the sequencer's settlement sees it: compose.v1's
-// tickets, outcome and dispose frames, without their transport.
+// Composer is the sequencer's side of the link as its settlement uses it:
+// Remote, which asks the composers connected.
 type Composer interface {
 	// Ticket answers t within its time left.
 	Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer
-	// Outcome applies what became of a rich Sync block the sequencer took,
-	// and returns another rich Sync block to take in its place, nil for
-	// none.
-	Outcome(o *composepb.Outcome) *composepb.RichSyncBlock
-	// Dispose applies recovery's decisions on the held transactions of
-	// settled or failed batches. It may run while a ticket is answered.
-	Dispose(d *composepb.Dispose)
+	// Outcome takes what became of the rich Sync block Ticket or Outcome
+	// answered last, and returns another to take in its place, nil for none.
+	Outcome(o SyncOutcome) *composepb.RichSyncBlock
+	// Dispose applies recovery's charges on the held transactions of the
+	// batch it names, named once. It may run while a ticket is answered.
+	Dispose(b *composepb.BatchDisposition)
+}
+
+// OutcomeKind is what became of a rich Sync block the settlement took.
+type OutcomeKind uint8
+
+const (
+	// NotPosted: its batch could not be built or posted in time.
+	NotPosted OutcomeKind = iota
+	// Staged: its batch is signed and staged.
+	Staged
+	// ProverFailed: the provers could not finish its proof.
+	ProverFailed
+	// Rejected: the provers rejected it.
+	Rejected
+	// BlockRefused: the node refused to import its block.
+	BlockRefused
+)
+
+func (k OutcomeKind) String() string {
+	switch k {
+	case Staged:
+		return "staged"
+	case ProverFailed:
+		return "prover_failed"
+	case Rejected:
+		return "rejected"
+	case BlockRefused:
+		return "block_refused"
+	}
+	return "not_posted"
+}
+
+// SyncOutcome is what became of a rich Sync block.
+type SyncOutcome struct {
+	Kind OutcomeKind
+	// Batch is the staged batch, by its posting's hash.
+	Batch common.Hash
+	// Charge reports a provers' failure each of the block's transactions is
+	// charged for.
+	Charge bool
+	// Culprit is the held transaction a rejection names, zero for none.
+	Culprit common.Hash
+}
+
+// Frame returns the outcome frame of o, block's, for its composer's ticket, nil
+// when o charges none of the block's transactions: the composer reads from the
+// chain whether the block joined it.
+func (o SyncOutcome) Frame(ticket uint64, block seqsig.BlockID) *composepb.Outcome {
+	f := &composepb.Outcome{TicketId: &ticket, Block: &composepb.BlockRef{Number: &block.Number, Hash: block.Hash[:]}}
+	switch o.Kind {
+	case ProverFailed:
+		f.Kind = &composepb.Outcome_ProverFailed{ProverFailed: &composepb.ProverFailed{ChargeAttempt: &o.Charge}}
+	case Rejected:
+		r := &composepb.Rejected{}
+		if o.Culprit != (common.Hash{}) {
+			r.Culprit = o.Culprit[:]
+		}
+		f.Kind = &composepb.Outcome_Rejected{Rejected: r}
+	case BlockRefused:
+		f.Kind = &composepb.Outcome_BlockRefused{BlockRefused: &composepb.Unit{}}
+	default:
+		return nil
+	}
+	return f
 }

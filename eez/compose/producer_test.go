@@ -34,11 +34,10 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-// fakeLink records the answers and acknowledgements a producer sends, and
-// replies to each answer with reply, accepted when nil.
+// fakeLink records the answers a producer sends, and replies to each with
+// reply, accepted when nil.
 type fakeLink struct {
 	answers chan *composepb.Answer
-	acks    chan FrameNumber
 	reply   func(*composepb.Answer) *composepb.SubmitReply
 }
 
@@ -50,16 +49,12 @@ func (l *fakeLink) Submit(_ context.Context, a *composepb.Answer) (*composepb.Su
 	return &composepb.SubmitReply{Outcome: &composepb.SubmitReply_Accepted{Accepted: &composepb.Unit{}}}, nil
 }
 
-func (l *fakeLink) Acknowledge(_ context.Context, n FrameNumber) { l.acks <- n }
-
 func (l *fakeLink) Remember(*types.Block) {}
 
 // fakeComposer records what a producer has it do, in order.
 type fakeComposer struct {
 	mu     sync.Mutex
 	events []string
-	// outcomes are the outcomes applied.
-	outcomes []*composepb.Outcome
 	// awaits reports whether a rich Sync ticket waits for its L1 parent.
 	awaits atomic.Bool
 	// rich is the block a rich Sync ticket is answered with, nil for none.
@@ -90,35 +85,11 @@ func (c *fakeComposer) Ticket(_ context.Context, t *composepb.Ticket) *composepb
 	return &composepb.Answer{Kind: &composepb.Answer_Rich{Rich: &composepb.RichSyncBlock{Block: enc}}}
 }
 
-func (c *fakeComposer) Outcome(o *composepb.Outcome) *composepb.RichSyncBlock {
-	c.note("outcome " + kindOf(o))
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.outcomes = append(c.outcomes, o)
-	return nil
-}
+func (c *fakeComposer) Outcome(*composepb.Outcome) { c.note("outcome") }
 
 func (c *fakeComposer) Dispose(*composepb.Dispose) { c.note("dispose") }
 
 func (c *fakeComposer) AwaitsL1Parent(context.Context, sequencer.L1Ref) bool { return c.awaits.Load() }
-
-func (c *fakeComposer) Release(*composepb.RichSyncBlock) { c.note("release") }
-
-// kindOf names o's kind.
-func kindOf(o *composepb.Outcome) string {
-	switch o.GetKind().(type) {
-	case *composepb.Outcome_Staged:
-		return "staged"
-	case *composepb.Outcome_NotPosted:
-		return "not_posted"
-	}
-	return "other"
-}
-
-func (c *fakeComposer) Requeue() (int, int, int) {
-	c.note("requeue")
-	return 0, 0, 0
-}
 
 // producing is a running producer with its fakes.
 type producing struct {
@@ -139,7 +110,7 @@ func newProducing(t *testing.T) *producing {
 	t.Helper()
 	parent := &types.Header{Number: *uint256.NewInt(7), Time: 14, GasLimit: testGasLimit}
 	x := &producing{
-		link:     &fakeLink{answers: make(chan *composepb.Answer, 8), acks: make(chan FrameNumber, 8)},
+		link:     &fakeLink{answers: make(chan *composepb.Answer, 8)},
 		composer: &fakeComposer{}, requests: make(chan Request, 8), newest: NewNewestTicket(), heads: NewHeadWatch(),
 		parent: parent, refused: make(chan []common.Hash, 1),
 	}
@@ -237,17 +208,16 @@ func TestProducerSupersededTicketUnanswered(t *testing.T) {
 	x.none(t)
 }
 
-// TestProducerAppliesFramesBeforeTheTicket: a frame passed on before a
-// ticket is applied, and acknowledged, before the ticket's block is built.
+// TestProducerAppliesFramesBeforeTheTicket: frames passed on before a ticket
+// are applied in their order before the ticket's block is built.
 func TestProducerAppliesFramesBeforeTheTicket(t *testing.T) {
 	x := newProducing(t)
 	x.heads.Moved(x.parent.Hash())
-	n := FrameNumber{Sequencer: Instance{9}, Numbering: 1, Seq: 1}
-	x.requests <- Request{Frame: n, Dispose: &composepb.Dispose{}}
+	x.requests <- Request{Dispose: &composepb.Dispose{}}
+	x.requests <- Request{Outcome: &composepb.Outcome{}}
 	x.ticket(1, x.parent.Hash(), 5*time.Second, nil)
 	receive(t, x.link.answers)
-	require.Equal(t, []string{"dispose", "propose"}, x.composer.seen())
-	require.Equal(t, n, receive(t, x.link.acks))
+	require.Equal(t, []string{"dispose", "outcome", "propose"}, x.composer.seen())
 }
 
 // TestProducerRefusesCarriedTransactions: a block refused for transactions
@@ -274,18 +244,9 @@ func richSync() *composepb.SyncTicket {
 	return &composepb.SyncTicket{L1Parent: &composepb.L1BlockRef{Number: &n, Hash: []byte{0x30}, Timestamp: &ts}}
 }
 
-// outcomeOf is o for b, answered to ticket id.
-func outcomeOf(id uint64, b *types.Block, o *composepb.Outcome) *composepb.Outcome {
-	n, hash := b.NumberU64(), b.Hash()
-	o.TicketId, o.Block = &id, &composepb.BlockRef{Number: &n, Hash: hash[:]}
-	return o
-}
-
-var notPosted = &composepb.Outcome_NotPosted{NotPosted: &composepb.Unit{}}
-
 // TestProducerRichSync: a rich Sync ticket waits for the L1 node to reach
-// its L1 parent, then is answered with the composed block; outcome frames
-// reach the composer, which keeps the block, and are acknowledged.
+// its L1 parent, then is answered with the composed block; a frame taken
+// after it reaches the composer without another ticket.
 func TestProducerRichSync(t *testing.T) {
 	x := newProducing(t)
 	x.composer.rich = x.richBlock()
@@ -296,40 +257,9 @@ func TestProducerRichSync(t *testing.T) {
 	x.composer.awaits.Store(false)
 	require.NotNil(t, receive(t, x.link.answers).GetRich())
 
-	n := FrameNumber{Sequencer: Instance{9}, Numbering: 1, Seq: 1}
-	x.requests <- Request{Frame: n, Outcome: outcomeOf(1, x.composer.rich, &composepb.Outcome{Kind: &composepb.Outcome_Staged{Staged: []byte{0xf}}})}
-	require.Equal(t, n, receive(t, x.link.acks))
-	require.Equal(t, []string{"ticket", "outcome staged"}, x.composer.seen())
-}
-
-// TestProducerReleasesARefusedRichAnswer: a refused rich Sync answer gets
-// no outcome; its block's transactions return to the pool uncharged.
-func TestProducerReleasesARefusedRichAnswer(t *testing.T) {
-	x := newProducing(t)
-	x.composer.rich = x.richBlock()
-	x.link.reply = func(*composepb.Answer) *composepb.SubmitReply {
-		return &composepb.SubmitReply{Outcome: &composepb.SubmitReply_Refused{Refused: composepb.SubmitRefusal_SUBMIT_REFUSAL_LATE}}
-	}
-	x.heads.Moved(x.parent.Hash())
-	x.ticket(1, x.parent.Hash(), 5*time.Second, richSync())
-	receive(t, x.link.answers)
+	x.requests <- Request{Outcome: &composepb.Outcome{}}
 	require.Eventually(t, func() bool { return len(x.composer.seen()) == 2 }, 5*time.Second, 10*time.Millisecond)
-	require.Equal(t, []string{"ticket", "release"}, x.composer.seen())
-}
-
-// TestProducerRestarted: a sequencer restart requeues what is in flight; the
-// frame after it is applied and acknowledged as any other.
-func TestProducerRestarted(t *testing.T) {
-	x := newProducing(t)
-	x.composer.rich = x.richBlock()
-	x.heads.Moved(x.parent.Hash())
-	x.ticket(1, x.parent.Hash(), 5*time.Second, richSync())
-	receive(t, x.link.answers)
-	x.requests <- Request{Restarted: "test"}
-	n := FrameNumber{Sequencer: Instance{9}, Numbering: 1, Seq: 1}
-	x.requests <- Request{Frame: n, Outcome: outcomeOf(1, x.composer.rich, &composepb.Outcome{Kind: notPosted})}
-	require.Equal(t, n, receive(t, x.link.acks))
-	require.Equal(t, []string{"ticket", "requeue", "outcome not_posted"}, x.composer.seen())
+	require.Equal(t, []string{"ticket", "outcome"}, x.composer.seen())
 }
 
 // TestComposerProcessBuildsTheSequencersBlock: across the link, a composer

@@ -29,11 +29,15 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
 )
 
 // memState is a state reader over maps.
@@ -520,4 +524,53 @@ func TestSourceRefuses(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), f.nonce(t))
 	})
+}
+
+// The EIP-4788 beacon roots and EIP-2935 history storage contracts.
+var (
+	beaconRootsCode    = common.FromHex("0x3373fffffffffffffffffffffffffffffffffffffffe14604d57602036146024575f5ffd5b5f35801560495762001fff810690815414603c575f5ffd5b62001fff01545f5260205ff35b5f5ffd5b62001fff42064281555f359062001fff015500")
+	historyStorageCode = common.FromHex("0x3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500")
+)
+
+// TestSourceStartsItsBlock: a block starts with its parent's hash in the
+// history contract and a beacon root at its time, zero, in the roots
+// contract, which has none before, and with the rewrites of a fork it opens; a
+// failed read is no write left out.
+func TestSourceStartsItsBlock(t *testing.T) {
+	m := newMemState()
+	roots, history := params.BeaconRootsAddress.Value(), params.HistoryStorageAddress.Value()
+	m.deploy(roots, beaconRootsCode)
+	m.deploy(history, historyStorageCode)
+	parent := &types.Header{Number: *uint256.NewInt(100), Time: 1_800_000_000, GasLimit: 30_000_000, BaseFee: uint256.NewInt(1)}
+	header := child(chain.TestChainOsakaConfig, parent, 1_800_000_012)
+	source := func(r state.StateReader) *Source {
+		return NewSource(chain.TestChainOsakaConfig, header, r, func(uint64) (common.Hash, error) { return common.Hash{}, nil }, manager, 0)
+	}
+	read := func(s *Source, contract common.Address, key uint64) ([]byte, error) {
+		s.Posting(0)
+		out, _, err := s.frame(addr(1), contract, num(key), uint256.Int{}, nil, nil)
+		return out, err
+	}
+	_, err := read(source(m), roots, header.Time)
+	require.Error(t, err)
+	s := source(m)
+	require.NoError(t, s.startBlock(parent, log.New()))
+	out, err := read(s, roots, header.Time)
+	require.NoError(t, err)
+	require.Equal(t, num(0), out)
+	out, err = read(s, history, 100)
+	require.NoError(t, err)
+	require.Equal(t, header.ParentHash[:], out)
+
+	// The first Balancer block rewrites the contracts its fork names.
+	balancer, rewritten := *chain.TestChainOsakaConfig, addr(0x7e)
+	balancer.BalancerTime = &header.Time
+	balancer.BalancerRewriteBytecode = map[common.Address]hexutil.Bytes{rewritten: {byte(vm.STOP)}}
+	s = NewSource(&balancer, header, m, func(uint64) (common.Hash, error) { return common.Hash{}, nil }, manager, 0)
+	require.NoError(t, s.startBlock(parent, log.New()))
+	code, err := s.ibs.GetCode(accounts.InternAddress(rewritten))
+	require.NoError(t, err)
+	require.Equal(t, []byte{byte(vm.STOP)}, code)
+
+	require.ErrorIs(t, source(&failing{StateReader: m, addr: history, armed: true}).startBlock(parent, log.New()), ErrStateRead)
 }

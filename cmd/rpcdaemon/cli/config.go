@@ -654,19 +654,25 @@ func StartRpcServerWithJwtAuthentication(ctx context.Context, cfg *httpcfg.HttpC
 	return ctx.Err()
 }
 
+// NewRpcServer returns a server without APIs, under the limits and the method allow list of cfg.
+func NewRpcServer(cfg *httpcfg.HttpCfg, logger log.Logger) (*rpc.Server, error) {
+	allowList, err := parseAllowListForRPC(cfg.RpcAllowListFilePath)
+	if err != nil {
+		return nil, err
+	}
+	srv := rpc.NewServer(cfg.RpcBatchConcurrency, cfg.TraceRequests, cfg.DebugSingleRequest, cfg.RpcStreamingDisable, logger, cfg.RPCSlowLogThreshold)
+	srv.SetAllowList(allowList)
+	srv.SetBatchLimit(cfg.BatchLimit)
+	srv.SetSubscriptionLimit(cfg.SubscriptionLimit)
+	return srv, nil
+}
+
 func startRegularRpcServer(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []rpc.API, logger log.Logger) error {
 	// register apis and create handler stack
-	srv := rpc.NewServer(cfg.RpcBatchConcurrency, cfg.TraceRequests, cfg.DebugSingleRequest, cfg.RpcStreamingDisable, logger, cfg.RPCSlowLogThreshold)
-
-	allowListForRPC, err := parseAllowListForRPC(cfg.RpcAllowListFilePath)
+	srv, err := NewRpcServer(cfg, logger)
 	if err != nil {
 		return err
 	}
-	srv.SetAllowList(allowListForRPC)
-
-	srv.SetBatchLimit(cfg.BatchLimit)
-	srv.SetSubscriptionLimit(cfg.SubscriptionLimit)
-
 	defer srv.Stop()
 
 	var defaultAPIList []rpc.API
@@ -725,16 +731,7 @@ func startRegularRpcServer(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []r
 		logger.Info("Socket Endpoint opened", "url", socketUrl)
 	}
 
-	// RPC admission limit: -1 = unlimited, 0 = use db.read.concurrency, >0 = explicit limit.
-	var rpcConcurrencyLimit int64
-	switch {
-	case cfg.RpcMaxConcurrentRequests == -1:
-		rpcConcurrencyLimit = 0 // disabled
-	case cfg.RpcMaxConcurrentRequests > 0:
-		rpcConcurrencyLimit = int64(cfg.RpcMaxConcurrentRequests)
-	default:
-		rpcConcurrencyLimit = int64(cfg.DBReadConcurrency)
-	}
+	rpcConcurrencyLimit := cfg.RpcConcurrencyLimit()
 	if rpcConcurrencyLimit == 0 {
 		logger.Info("RPC admission control disabled (unlimited concurrent requests)")
 	} else {

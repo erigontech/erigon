@@ -122,8 +122,9 @@ type Config struct {
 	// batches it had in flight.
 	DropUnsettledTail bool
 	// OnHead, when set, receives from Run the L1 head boot caught up to, then
-	// every new one; it must not block.
-	OnHead func(l1.Header)
+	// every new one; derived reports that derivation has reached its parent. It
+	// must not block.
+	OnHead func(h l1.Header, derived bool)
 	// OnL2Head, when set, receives from Run the hash of the head boot ended
 	// at, then that of every head the local chain moves to, whichever writer
 	// moves it; it must not block.
@@ -453,7 +454,7 @@ func (f *Follower) Run(ctx context.Context) error {
 		f.funnel.start(ctx)
 	}
 	if f.cfg.OnHead != nil {
-		f.cfg.OnHead(f.watcher.Tip())
+		f.cfg.OnHead(f.watcher.Tip(), true)
 	}
 	events := make(chan l1.Event, 64)
 	watched := make(chan error, 1)
@@ -748,7 +749,7 @@ func (f *Follower) Handle(ctx context.Context, e l1.Event) error {
 	case l1.NewHead:
 		f.target = max(f.target, e.Head.Number)
 		if f.cfg.OnHead != nil {
-			f.cfg.OnHead(e.Head)
+			f.cfg.OnHead(e.Head, f.scanned+1 >= e.Head.Number)
 		}
 	case l1.Reorg:
 		f.logger.Info("[eez] L1 reorg", "event", "eez.l1_watcher.reorg.detected", "ancestor", e.Ancestor.Number, "oldHead", e.OldHead.Number)

@@ -49,8 +49,7 @@ const (
 	// up to reconnectMax and starts over after a welcomed subscription.
 	reconnectMin = 250 * time.Millisecond
 	reconnectMax = 5 * time.Second
-	// submitTimeout bounds a Submit or an Acknowledge call, blocksTimeout a
-	// Blocks call.
+	// submitTimeout bounds a Submit call, blocksTimeout a Blocks call.
 	submitTimeout = 2 * time.Second
 	blocksTimeout = 5 * time.Second
 	// builtBlocks bounds the blocks this process built that Blocks serves
@@ -59,69 +58,23 @@ const (
 )
 
 // ErrRefused reports a sequencer that refused this composer: for its
-// config, for frames it left unacknowledged, or with a welcome of another
-// version, rollup or signer. No retry fixes it.
+// config, or with a welcome of another version, rollup or signer. No retry
+// fixes it.
 var ErrRefused = errors.New("the sequencer refused this composer")
 
-// FrameNumber is an outcome or dispose frame's place in the numbering of
-// the sequencer process that sent it.
-type FrameNumber struct {
-	Sequencer Instance
-	Numbering uint64
-	Seq       uint64
-}
-
-// Request is an outcome or dispose frame for the producer, or what it must
-// know of their numbering, in the order the client took them. Exactly one of
-// Outcome, Dispose, Resent and Restarted is set.
+// Request is an outcome or dispose frame for the producer; one of its fields
+// is set.
 type Request struct {
-	Frame   FrameNumber
 	Outcome *composepb.Outcome
 	Dispose *composepb.Dispose
-	// Resent is a frame taken before, sent again: it is acknowledged again
-	// once applied.
-	Resent bool
-	// Restarted says why nothing the sequencer sends from now on says what
-	// became of what this process holds in flight: another sequencer process
-	// took the place of the last one, or the same one numbers this process's
-	// frames afresh.
-	Restarted string
-}
-
-// framePosition is how far the client got in one sequencer process's
-// numbering of this process's frames.
-type framePosition struct {
-	// sequencer is zero before the first welcome: instances are hashes.
-	sequencer Instance
-	numbering uint64
-	// through is the last sequence number taken.
-	through uint64
-}
-
-// follow takes the frames sequencer numbers in numbering, counting from 1
-// unless they are the numbering taken last, and returns why the producer
-// must drop what it holds in flight, empty when it need not.
-func (p *framePosition) follow(sequencer Instance, numbering uint64) string {
-	var reason string
-	switch {
-	case p.sequencer == Instance{}:
-	case p.sequencer != sequencer:
-		reason = fmt.Sprintf("sequencer process %s took the place of %s", sequencer, p.sequencer)
-	case p.numbering != numbering:
-		reason = fmt.Sprintf("sequencer process %s numbers this process's frames afresh in numbering %d; frames of numbering %d after %d are lost",
-			sequencer, numbering, p.numbering, p.through)
-	default:
-		return ""
-	}
-	*p = framePosition{sequencer: sequencer, numbering: numbering}
-	return reason
 }
 
 // Client is a composer process's side of compose.v1. Follow takes the
-// sequencer's signed heads, tickets and frames; Submit answers a ticket,
-// Acknowledge the frames applied, and Blocks reads the blocks under a head.
+// sequencer's signed heads, tickets and frames; Submit answers a ticket, and
+// Blocks reads the blocks under a head.
 type Client struct {
-	target    string
+	target string
+	// conn is nil for a sequencer in the same process.
 	conn      *grpc.ClientConn
 	rpc       composepb.ComposeClient
 	config    Config
@@ -165,33 +118,46 @@ func NewClient(url string, tlsConfig *tls.Config, config Config, sequencer commo
 	if err != nil {
 		return nil, fmt.Errorf("sequencer %s: %w", target, err)
 	}
+	c := newClient(target, composepb.NewComposeClient(conn), config, sequencer, name, logger)
+	c.conn, c.domain = conn, domain
+	return c, nil
+}
+
+// NewLocalClient returns the client of the sequencer server serves in the
+// same process, subscribing as name, with a place kept for it. The two share
+// one chain: the client follows no heads and reads no blocks.
+func NewLocalClient(server *Server, name string, logger log.Logger) *Client {
+	c := newClient(inProcess, NewDirectClient(server), server.config, server.sequencer, name, logger)
+	server.remote.reserve(c.instance)
+	return c
+}
+
+func newClient(target string, rpc composepb.ComposeClient, config Config, sequencer common.Address, name string, logger log.Logger) *Client {
 	secret := make([]byte, length.Hash)
-	if _, err := rand.Read(secret); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return &Client{
-		target: target, conn: conn, rpc: composepb.NewComposeClient(conn), config: config, sequencer: sequencer, domain: domain,
-		secret: secret, instance: InstanceOf(secret), name: name, logger: logger,
-	}, nil
+	_, _ = rand.Read(secret)
+	return &Client{target: target, rpc: rpc, config: config, sequencer: sequencer, secret: secret, instance: InstanceOf(secret), name: name, logger: logger}
 }
 
 // Instance is this composer process as the sequencer knows it.
 func (c *Client) Instance() Instance { return c.instance }
 
 // Close closes the connection.
-func (c *Client) Close() error { return c.conn.Close() }
+func (c *Client) Close() error {
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
 
-// Follow feeds the sequencer's verified heads to heads, its tickets to
-// newest, each in place of the one not taken, and its outcome and dispose
-// frames to requests, each once, and subscribes again after every lost
+// Follow feeds the sequencer's verified heads to heads, unless nil, its
+// tickets to newest, each in place of the one not taken, and its outcome and
+// dispose frames to requests, and subscribes again after every lost
 // subscription. It returns once ctx ends, and ErrRefused once the sequencer
 // refuses this composer.
 func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, requests chan<- Request, newest *NewestTicket) error {
-	var position framePosition
 	retry := reconnectMin
 	for {
-		err := c.subscribe(ctx, heads, requests, newest, &position)
+		err := c.subscribe(ctx, heads, requests, newest)
 		welcomed := c.welcomed.Swap(false)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -211,15 +177,17 @@ func (c *Client) Follow(ctx context.Context, heads chan<- *seqsig.VerifiedHead, 
 		case <-time.After(retry):
 		}
 		retry = min(2*retry, reconnectMax)
-		// A connection in its own backoff fails the next subscription without
-		// dialling: this retry schedule is the link's.
-		c.conn.ResetConnectBackoff()
+		if c.conn != nil {
+			// A connection in its own backoff fails the next subscription
+			// without dialling: this retry schedule is the link's.
+			c.conn.ResetConnectBackoff()
+		}
 	}
 }
 
 // subscribe runs one subscription, from the welcome until it ends, and
 // returns why it ended; welcomed is set while it is past the welcome.
-func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHead, requests chan<- Request, newest *NewestTicket, position *framePosition) error {
+func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHead, requests chan<- Request, newest *NewestTicket) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r := c.config.Request(c.secret)
@@ -232,18 +200,13 @@ func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHea
 	if err != nil {
 		return refusedErr(err)
 	}
-	sequencer, numbering, err := c.checkWelcome(first)
+	sequencer, err := c.checkWelcome(first)
 	if err != nil {
 		return err
 	}
-	if reason := position.follow(sequencer, numbering); reason != "" {
-		if !send(ctx, requests, Request{Restarted: reason}) {
-			return ctx.Err()
-		}
-	}
 	c.welcomed.Store(true)
-	c.logger.Info("[eez] subscribed to the sequencer's signed heads", "event", "eez.composer.sequencer.connected",
-		"target", c.target, "sequencer", c.sequencer, "instance", c.instance, "numbering", numbering)
+	c.logger.Info("[eez] subscribed to the sequencer", "event", "eez.composer.sequencer.connected",
+		"target", c.target, "sequencer", c.sequencer, "instance", c.instance)
 	for {
 		f, err := stream.Recv()
 		if err != nil {
@@ -254,12 +217,21 @@ func (c *Client) subscribe(ctx context.Context, heads chan<- *seqsig.VerifiedHea
 		}
 		switch k := f.GetKind().(type) {
 		case *composepb.Frame_Head:
-			c.head(k.Head, heads)
+			if heads != nil {
+				c.head(k.Head, heads)
+			}
 		case *composepb.Frame_Ticket:
 			c.handOver(sequencer, k.Ticket, newest)
 		case *composepb.Frame_Outcome, *composepb.Frame_Dispose:
-			if err := c.take(ctx, f, position, requests); err != nil {
-				return err
+			r := Request{Outcome: f.GetOutcome(), Dispose: f.GetDispose()}
+			if err := wellFormed(r); err != nil {
+				c.logger.Error("[eez] malformed frame skipped", "event", "eez.composer.sequencer.frame_malformed", "err", err)
+				continue
+			}
+			select {
+			case requests <- r:
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		case *composepb.Frame_Welcome:
 			return errors.New("a second welcome")
@@ -278,21 +250,21 @@ func refusedErr(err error) error {
 	return err
 }
 
-// checkWelcome returns the sequencer process and frame numbering f
-// welcomes this composer with; ErrRefused for another version, rollup or
+// checkWelcome returns the sequencer process f welcomes this composer
+// to; ErrRefused for another version, rollup or
 // signer.
-func (c *Client) checkWelcome(f *composepb.Frame) (Instance, uint64, error) {
+func (c *Client) checkWelcome(f *composepb.Frame) (Instance, error) {
 	w := f.GetWelcome()
 	if w == nil {
-		return Instance{}, 0, errors.New("the first frame is not a welcome")
+		return Instance{}, errors.New("the first frame is not a welcome")
 	}
 	var instance Instance
 	var sequencer common.Address
 	switch {
-	case f.RollupId == nil || w.Version == nil || w.Numbering == nil:
-		return Instance{}, 0, errors.New("malformed welcome: rollup_id, version or numbering is missing")
+	case f.RollupId == nil || w.Version == nil:
+		return Instance{}, errors.New("malformed welcome: rollup_id or version is missing")
 	case len(w.GetInstance()) != len(instance) || len(w.GetSequencer()) != len(sequencer):
-		return Instance{}, 0, errors.New("malformed welcome: instance or sequencer is not of its length")
+		return Instance{}, errors.New("malformed welcome: instance or sequencer is not of its length")
 	}
 	copy(instance[:], w.GetInstance())
 	copy(sequencer[:], w.GetSequencer())
@@ -301,9 +273,9 @@ func (c *Client) checkWelcome(f *composepb.Frame) (Instance, uint64, error) {
 		mismatch("rollup_id", c.config.RollupID, f.GetRollupId()),
 		mismatch("sequencer", c.sequencer, sequencer),
 	); len(m) > 0 {
-		return Instance{}, 0, fmt.Errorf("%w: welcomed with %s", ErrRefused, Describe(m))
+		return Instance{}, fmt.Errorf("%w: welcomed with %s", ErrRefused, Describe(m))
 	}
-	return instance, w.GetNumbering(), nil
+	return instance, nil
 }
 
 // head hands enc, a signed head, to heads once verified; a full queue drops
@@ -342,39 +314,6 @@ func (c *Client) handOver(sequencer Instance, t *composepb.Ticket, newest *Newes
 	}
 }
 
-// take passes an outcome or dispose frame f on once: a frame sent again is
-// skipped, passed on to be acknowledged again when it is the last one taken;
-// a gap ends the subscription so that the sequencer sends what is missing.
-// A malformed frame is skipped, logged.
-func (c *Client) take(ctx context.Context, f *composepb.Frame, position *framePosition, requests chan<- Request) error {
-	seq := f.GetSeq()
-	if seq == 0 {
-		return fmt.Errorf("an outcome or dispose frame numbered %v, not from 1", f.Seq)
-	}
-	n := FrameNumber{Sequencer: position.sequencer, Numbering: position.numbering, Seq: seq}
-	switch {
-	case seq <= position.through:
-		if seq == position.through && !send(ctx, requests, Request{Frame: n, Resent: true}) {
-			return ctx.Err()
-		}
-		return nil
-	case seq != position.through+1:
-		c.logger.Error("[eez] frames missing, subscribing again", "event", "eez.composer.sequencer.frames_missing", "seq", seq, "through", position.through)
-		return fmt.Errorf("frame %d arrived after %d", seq, position.through)
-	}
-	r := Request{Frame: n, Outcome: f.GetOutcome(), Dispose: f.GetDispose()}
-	if err := wellFormed(r); err != nil {
-		c.logger.Error("[eez] malformed frame skipped", "event", "eez.composer.sequencer.frame_malformed", "seq", seq, "err", err)
-		position.through = seq
-		return nil
-	}
-	if !send(ctx, requests, r) {
-		return ctx.Err()
-	}
-	position.through = seq
-	return nil
-}
-
 // wellFormed reports why r's outcome or dispose frame is malformed: a field
 // missing, or a hash not 32 bytes, which the held pool would pad into
 // another.
@@ -387,20 +326,16 @@ func wellFormed(r Request) error {
 		case !isHash(o.GetBlock().GetHash()):
 			return errors.New("an outcome's block hash is not 32 bytes")
 		}
-		switch k := o.GetKind().(type) {
-		case *composepb.Outcome_Staged:
-			if !isHash(k.Staged) {
-				return errors.New("a staged batch id is not 32 bytes")
-			}
-		case *composepb.Outcome_Rejected:
-			if c := k.Rejected.GetCulprit(); len(c) > 0 && !isHash(c) {
-				return errors.New("a culprit is not 32 bytes")
-			}
+		if c := o.GetRejected().GetCulprit(); len(c) > 0 && !isHash(c) {
+			return errors.New("a culprit is not 32 bytes")
 		}
 	}
 	for _, b := range r.Dispose.GetDispositions() {
 		if !isHash(b.GetBatchId()) {
 			return errors.New("a disposed batch id is not 32 bytes")
+		}
+		if !isHash(b.GetBlock().GetHash()) {
+			return errors.New("a disposed batch's block hash is not 32 bytes")
 		}
 		for _, tx := range b.GetTxs() {
 			if !isHash(tx.GetHash()) {
@@ -411,33 +346,12 @@ func wellFormed(r Request) error {
 	return nil
 }
 
-// send sends r on requests unless ctx ends first.
-func send(ctx context.Context, requests chan<- Request, r Request) bool {
-	select {
-	case requests <- r:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
 // Submit answers a ticket with this process's secret.
 func (c *Client) Submit(ctx context.Context, a *composepb.Answer) (*composepb.SubmitReply, error) {
 	a.Secret = c.secret
 	ctx, cancel := context.WithTimeout(ctx, submitTimeout)
 	defer cancel()
 	return c.rpc.Submit(ctx, a)
-}
-
-// Acknowledge acknowledges every frame through n. A failed call is logged;
-// the next acknowledgement covers it.
-func (c *Client) Acknowledge(ctx context.Context, n FrameNumber) {
-	ctx, cancel := context.WithTimeout(ctx, submitTimeout)
-	defer cancel()
-	_, err := c.rpc.Acknowledge(ctx, &composepb.Acknowledgement{Through: &n.Seq, SequencerInstance: n.Sequencer[:], Numbering: &n.Numbering, Secret: c.secret})
-	if err != nil {
-		c.logger.Warn("[eez] frame not acknowledged", "event", "eez.composer.sequencer.acknowledge_failed", "target", c.target, "seq", n.Seq, "err", err)
-	}
 }
 
 // Peers counts the sequencer as the one peer while subscribed to it.

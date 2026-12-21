@@ -19,7 +19,6 @@ package compose
 import (
 	"context"
 	"crypto/tls"
-	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -150,22 +149,28 @@ func TestClientFollowsTheSequencer(t *testing.T) {
 	}
 }
 
+// disposing returns a dispose frame charging nothing for batch b.
+func disposing(b byte) *composepb.Frame {
+	batch, n := common.Hash{b}, uint64(8)
+	return &composepb.Frame{Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{Dispositions: []*composepb.BatchDisposition{
+		{BatchId: batch[:], Block: &composepb.BlockRef{Number: &n, Hash: batch[:]}},
+	}}}}
+}
+
 // TestClientPassesFramesOnInOrder: outcome and dispose frames reach the
-// producer in their order, numbered in the session's numbering.
+// producer in their order.
 func TestClientPassesFramesOnInOrder(t *testing.T) {
 	h := signedHarness(t)
 	chain := sealedChain(1)
 	h.heads.sign(chain[0])
 	f := follow(t, h, testConfig, testSequencer)
 	receive(t, f.heads)
-	for range 2 {
-		_, ok := h.remote.pushFrame(f.client.Instance(), 1, &composepb.Frame{Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{}}})
-		require.True(t, ok)
+	for b := byte(1); b <= 2; b++ {
+		h.remote.sendFrame(f.client.Instance(), 1, disposing(b))
 	}
-	for seq := uint64(1); seq <= 2; seq++ {
+	for b := byte(1); b <= 2; b++ {
 		r := receive(t, f.requests)
-		require.NotNil(t, r.Dispose)
-		require.Equal(t, FrameNumber{Sequencer: h.remote.instance, Numbering: 1, Seq: seq}, r.Frame)
+		require.Equal(t, common.Hash{b}, common.BytesToHash(r.Dispose.GetDispositions()[0].GetBatchId()))
 	}
 }
 
@@ -199,55 +204,6 @@ func TestClientRejectsHeadsOfAnotherSigner(t *testing.T) {
 	h.heads.signWith(testKey)
 	h.heads.sign(chain[2])
 	require.Equal(t, chain[2].Hash(), receive(t, f.heads).Head.BlockHash)
-}
-
-// TestFramesPassedOnOnce: each frame reaches the producer once, one sent
-// again only to be acknowledged again; a gap or a frame numbered 0 ends the
-// subscription; another sequencer process, or a new numbering of the same,
-// counts from 1 again and is reported first.
-func TestFramesPassedOnOnce(t *testing.T) {
-	c := &Client{logger: log.New()}
-	requests := make(chan Request, 16)
-	var position framePosition
-	first, second := Instance{1}, Instance{2}
-	require.Empty(t, position.follow(first, 1))
-	dispose := func(seq uint64) *composepb.Frame {
-		return &composepb.Frame{Seq: &seq, Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{}}}
-	}
-	take := func(seqs ...uint64) {
-		t.Helper()
-		for _, seq := range seqs {
-			require.NoError(t, c.take(t.Context(), dispose(seq), &position, requests), "frame %d", seq)
-		}
-	}
-	passed := func() []string {
-		var out []string
-		for {
-			select {
-			case r := <-requests:
-				kind := "taken"
-				if r.Resent {
-					kind = "resent"
-				}
-				out = append(out, fmt.Sprint(kind, " ", r.Frame.Seq))
-			default:
-				return out
-			}
-		}
-	}
-	take(1, 2, 1, 2, 3)
-	require.Equal(t, []string{"taken 1", "taken 2", "resent 2", "taken 3"}, passed())
-	for _, seq := range []uint64{5, 0} {
-		require.Error(t, c.take(t.Context(), dispose(seq), &position, requests))
-	}
-	require.Empty(t, passed())
-	require.Empty(t, position.follow(first, 1), "the same numbering goes on")
-	take(2, 3, 4)
-	require.Equal(t, []string{"resent 3", "taken 4"}, passed())
-	require.Contains(t, position.follow(second, 1), "took the place of")
-	take(1)
-	require.Equal(t, []string{"taken 1"}, passed())
-	require.Contains(t, position.follow(second, 3), "afresh in numbering 3")
 }
 
 // TestClientReconnectsWithinItsRetryBound: after a sequencer outage the
@@ -303,7 +259,6 @@ func TestClientHandsOverAHeadDroppedAtAFullQueue(t *testing.T) {
 	// The sequencer ends the subscription; the composer subscribes again.
 	h.remote.mu.Lock()
 	h.remote.sessions.get(f.client.Instance()).end("test")
-	h.remote.notify()
 	h.remote.mu.Unlock()
 	require.Equal(t, chain[8].Hash(), receive(t, f.heads).Head.BlockHash, "the head dropped at the full queue")
 }
@@ -323,51 +278,44 @@ func TestClientServesTheBlocksItBuilt(t *testing.T) {
 	require.Equal(t, []*types.Block{chain[1]}, blocks, "the sequencer serves neither")
 }
 
-// TestClientSkipsMalformedFrames: an outcome or dispose frame whose hashes
-// are not 32 bytes is skipped, counted as taken, never passed on: a staged
-// batch id, a block hash, a culprit, a disposed batch id or transaction.
-func TestClientSkipsMalformedFrames(t *testing.T) {
-	c := &Client{logger: log.New()}
+// TestWellFormed: an outcome or dispose frame whose hashes are not 32 bytes
+// is malformed: a block hash, a culprit, a disposed batch id, its block or
+// transaction.
+func TestWellFormed(t *testing.T) {
 	id, n := uint64(3), uint64(8)
 	hash, short := make([]byte, 32), []byte{0xf}
-	outcome := func(block []byte, kind any) *composepb.Frame {
-		o := &composepb.Outcome{TicketId: &id, Block: &composepb.BlockRef{Number: &n, Hash: block}}
-		switch k := kind.(type) {
-		case *composepb.Outcome_Staged:
-			o.Kind = k
-		case *composepb.Outcome_Rejected:
-			o.Kind = k
-		}
-		return &composepb.Frame{Kind: &composepb.Frame_Outcome{Outcome: o}}
+	rejected := func(block, culprit []byte) Request {
+		return Request{Outcome: &composepb.Outcome{
+			TicketId: &id, Block: &composepb.BlockRef{Number: &n, Hash: block},
+			Kind: &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{Culprit: culprit}},
+		}}
 	}
-	dispose := func(batch, tx []byte) *composepb.Frame {
-		return &composepb.Frame{Kind: &composepb.Frame_Dispose{Dispose: &composepb.Dispose{Dispositions: []*composepb.BatchDisposition{
-			{BatchId: batch, Txs: []*composepb.DisposedTx{{Hash: tx}}},
-		}}}}
+	dispose := func(batch, block, tx []byte) Request {
+		return Request{Dispose: &composepb.Dispose{Dispositions: []*composepb.BatchDisposition{
+			{BatchId: batch, Block: &composepb.BlockRef{Number: &n, Hash: block}, Txs: []*composepb.DisposedTx{{Hash: tx}}},
+		}}}
 	}
-	for _, c2 := range []struct {
-		name  string
-		frame *composepb.Frame
-		ok    bool
+	for _, c := range []struct {
+		name    string
+		request Request
+		ok      bool
 	}{
-		{"staged", outcome(hash, &composepb.Outcome_Staged{Staged: hash}), true},
-		{"rejected without a culprit", outcome(hash, &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{}}), true},
-		{"disposed", dispose(hash, hash), true},
-		{"a short staged batch id", outcome(hash, &composepb.Outcome_Staged{Staged: short}), false},
-		{"a short block hash", outcome(short, &composepb.Outcome_Staged{Staged: hash}), false},
-		{"a short culprit", outcome(hash, &composepb.Outcome_Rejected{Rejected: &composepb.Rejected{Culprit: short}}), false},
-		{"a short disposed batch id", dispose(short, hash), false},
-		{"a short disposed transaction", dispose(hash, short), false},
+		{"rejected for a culprit", rejected(hash, hash), true},
+		{"rejected without a culprit", rejected(hash, nil), true},
+		{"disposed", dispose(hash, hash, hash), true},
+		{"an outcome without a kind", Request{Outcome: &composepb.Outcome{TicketId: &id, Block: &composepb.BlockRef{Number: &n, Hash: hash}}}, false},
+		{"a short block hash", rejected(short, nil), false},
+		{"a short culprit", rejected(hash, short), false},
+		{"a short disposed batch id", dispose(short, hash, hash), false},
+		{"a short disposed block hash", dispose(hash, short, hash), false},
+		{"a short disposed transaction", dispose(hash, hash, short), false},
 	} {
-		t.Run(c2.name, func(t *testing.T) {
-			requests := make(chan Request, 1)
-			var position framePosition
-			position.follow(Instance{1}, 1)
-			seq := uint64(1)
-			c2.frame.Seq = &seq
-			require.NoError(t, c.take(t.Context(), c2.frame, &position, requests))
-			require.Equal(t, uint64(1), position.through, "taken")
-			require.Len(t, requests, map[bool]int{true: 1, false: 0}[c2.ok])
+		t.Run(c.name, func(t *testing.T) {
+			if err := wellFormed(c.request); c.ok {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
 		})
 	}
 }
