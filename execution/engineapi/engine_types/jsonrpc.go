@@ -23,6 +23,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -84,9 +85,10 @@ func cutHexFields(input []byte) (rest []byte, f payloadHexFields, ok bool) {
 		case !ok:
 		case string(key) == "transactions":
 			ok = f.txs == nil
-			f.txs = decodeHexList(value, &ok)
+			f.txs = decodeHexList(value)
+			ok = ok && f.txs != nil
 		case string(key) == "blockAccessList":
-			ok = ok && f.bal == nil
+			ok = f.bal == nil
 			f.bal = new(hexutil.Bytes)
 			ok = ok && f.bal.UnmarshalJSON(value) == nil
 		default:
@@ -102,32 +104,23 @@ func cutHexFields(input []byte) (rest []byte, f payloadHexFields, ok bool) {
 	if f.txs == nil && f.bal == nil {
 		return input, f, true
 	}
-	size := len(kept) + 1
-	for _, member := range kept {
-		size += len(member)
-	}
-	rest = append(make([]byte, 0, size), '{')
-	for i, member := range kept {
-		if i > 0 {
-			rest = append(rest, ',')
-		}
-		rest = append(rest, member...)
-	}
-	return append(rest, '}'), f, true
+	return slices.Concat([]byte{'{'}, bytes.Join(kept, []byte{','}), []byte{'}'}), f, true
 }
 
-// decodeHexList decodes a JSON array of hex strings; it clears ok when value is anything else.
-func decodeHexList(value []byte, ok *bool) []hexutil.Bytes {
+// decodeHexList decodes a JSON array of hex strings, or returns nil when value is anything else.
+func decodeHexList(value []byte) []hexutil.Bytes {
 	if len(value) == 0 || value[0] != '[' {
-		*ok = false
 		return nil
 	}
 	list := []hexutil.Bytes{}
 	rpc.ForEachJSONElement(value, func(elem []byte) bool {
 		var b hexutil.Bytes
-		*ok = *ok && b.UnmarshalJSON(elem) == nil
+		if b.UnmarshalJSON(elem) != nil {
+			list = nil
+			return false
+		}
 		list = append(list, b)
-		return *ok
+		return true
 	})
 	return list
 }

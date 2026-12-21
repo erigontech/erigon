@@ -176,7 +176,6 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 // which beats a core per message on hyper-threaded cores, unless that leaves fewer than two groups.
 // The goroutines get copies of msgs and out, so that the caller's arrays stay on its stack.
 func sumManyParallel(msgs [][]byte, out [][32]byte) {
-	procs := runtime.GOMAXPROCS(0)
 	group := keccak.SumManyLanes()
 	if len(msgs) < 2*group {
 		group = 1
@@ -184,7 +183,7 @@ func sumManyParallel(msgs [][]byte, out [][32]byte) {
 	in, sums := slices.Clone(msgs), make([][32]byte, len(msgs))
 	var next atomic.Int64
 	var wg sync.WaitGroup
-	for range min(procs, (len(in)+group-1)/group) {
+	for range min(runtime.GOMAXPROCS(0), (len(in)+group-1)/group) {
 		wg.Go(func() {
 			for i := int(next.Add(int64(group))) - group; i < len(in); i = int(next.Add(int64(group))) - group {
 				j := min(i+group, len(in))

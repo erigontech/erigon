@@ -81,3 +81,36 @@ func TestCutHexFieldsTakesPlainFields(t *testing.T) {
 	require.NotContains(t, string(rest), "blockAccessList")
 	require.True(t, json.Valid(rest))
 }
+
+// The rpc server hands UnmarshalJSON a subslice of the request, whose capacity runs past the payload.
+func TestExecutionPayloadUnmarshalJSONSubslice(t *testing.T) {
+	payload := testPayloadJSON(t)
+	frame := []byte(`[` + payload + `,{"transactions":["0xff"]}]`)
+	want, err := decodeWithoutFastPath(payload)
+	require.NoError(t, err)
+	var got ExecutionPayload
+	require.NoError(t, got.UnmarshalJSON(frame[1:1+len(payload)]))
+	require.Equal(t, want, &got)
+}
+
+func FuzzExecutionPayloadUnmarshalJSON(f *testing.F) {
+	payload := testPayloadJSON(&testing.T{})
+	f.Add(payload)
+	f.Add(strings.Replace(payload, `"0x0102"`, `"0x01\u00302"`, 1))
+	f.Add(strings.Replace(payload, `{`, `{"transactions":[],`, 1))
+	f.Add(strings.Replace(payload, `"blockAccessList":"0xc0"`, `"blockAccessList":null`, 1))
+	f.Fuzz(func(t *testing.T, input string) {
+		if !json.Valid([]byte(input)) {
+			return // UnmarshalJSON is given valid JSON only
+		}
+		want, wantErr := decodeWithoutFastPath(input)
+		var got ExecutionPayload
+		err := got.UnmarshalJSON([]byte(input))
+		if (err == nil) != (wantErr == nil) {
+			t.Fatalf("fast path err %v, slow path err %v", err, wantErr)
+		}
+		if err == nil {
+			require.Equal(t, want, &got)
+		}
+	})
+}
