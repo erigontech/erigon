@@ -56,14 +56,10 @@ type BackwardBlockDownloader struct {
 
 type BackwardBlockDownloaderOption func(*BackwardBlockDownloader)
 
-func WithBALFetcher(balFetcher BALFetcher) BackwardBlockDownloaderOption {
+// WithBALFetcher takes the chain config because the BAL item limit depends on the fork.
+func WithBALFetcher(balFetcher BALFetcher, chainConfig *chain.Config) BackwardBlockDownloaderOption {
 	return func(bbd *BackwardBlockDownloader) {
 		bbd.balFetcher = balFetcher
-	}
-}
-
-func WithChainConfig(chainConfig *chain.Config) BackwardBlockDownloaderOption {
-	return func(bbd *BackwardBlockDownloader) {
 		bbd.chainConfig = chainConfig
 	}
 }

@@ -171,12 +171,8 @@ func TestBlockAccessListSidecarMemoizesValidation(t *testing.T) {
 }
 
 func TestBlockAccessListSidecarValidationCacheKeyIncludesFork(t *testing.T) {
-	const gasLimit = 10 * BalItemCost
-	bal := make(BlockAccessList, 11)
-	for i := range bal {
-		binary.BigEndian.PutUint32(bal[i].Address[16:], uint32(i+1))
-	}
-	sidecar := NewBlockAccessListSidecar(bal)
+	const gasLimit = BalItemCost - 1
+	sidecar := NewBlockAccessListSidecar(BlockAccessList{{Address: common.Address{1}}})
 	if err := sidecar.ValidateForBlock(gasLimit, 0, true); err != nil {
 		t.Fatalf("validate under Bogota: %v", err)
 	}
