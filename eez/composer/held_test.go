@@ -675,3 +675,21 @@ func TestHeldPoolPushesConcurrently(t *testing.T) {
 	require.NoError(t, errors.Join(errs...))
 	require.Len(t, drain(t, p, on(), nonces(0)).Usable, len(errs))
 }
+
+// TestHeldGaugesAfterConcurrentPushes: the gauges end at the pool's counts,
+// whatever the order the pushes return in.
+func TestHeldGaugesAfterConcurrentPushes(t *testing.T) {
+	for round := range 500 {
+		p := poolOn()
+		var wg sync.WaitGroup
+		for h := byte(1); h <= 64; h++ {
+			wg.Go(func() {
+				if err := p.Push(held(addr(h), 0, Inbound, h), 0); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		require.Equal(t, float64(64), heldGauges()[Inbound].queued.GetValue(), "round %d", round)
+	}
+}

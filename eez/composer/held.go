@@ -202,6 +202,7 @@ func minReplacement(fee *uint256.Int) uint256.Int {
 // NewHeldPool returns an empty pool of the rollup whose chain canonical
 // reads.
 func NewHeldPool(canonical Canonical, logger log.Logger) *HeldPool {
+	heldGauges()
 	return &HeldPool{canonical: canonical, logger: logger, byHash: map[common.Hash]*heldEntry{}, slots: maxHeldSlots}
 }
 
@@ -247,7 +248,7 @@ func (p *HeldPool) PushFunded(tx *Held, onChain uint64, balance *uint256.Int) er
 
 func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 	p.mu.Lock()
-	defer p.unlock()
+	defer p.mu.Unlock()
 	if p.byHash[tx.Hash] != nil {
 		return nil
 	}
@@ -282,6 +283,7 @@ func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 		delete(p.byHash, old.Hash)
 		p.entries[at] = &heldEntry{Held: *tx, received: time.Now()}
 		p.byHash[tx.Hash] = p.entries[at]
+		p.publish()
 		return nil
 	}
 	switch {
@@ -297,6 +299,7 @@ func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 	}
 	e := &heldEntry{Held: *tx, received: time.Now()}
 	p.entries, p.byHash[tx.Hash] = append(p.entries, e), e
+	p.publish()
 	return nil
 }
 
@@ -435,7 +438,7 @@ func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonces func([]HeldCha
 	}
 
 	p.mu.Lock()
-	defer p.unlock()
+	defer p.mu.Unlock()
 	var d Drained
 	// left are the chains with a nonce, not passed, this drain leaves.
 	left := map[HeldChain]bool{}
@@ -475,6 +478,7 @@ func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonces func([]HeldCha
 			}
 		}
 	}
+	p.publish()
 	return d, nil
 }
 
@@ -482,12 +486,13 @@ func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonces func([]HeldCha
 // place of any recorded before.
 func (p *HeldPool) RecordBlock(txs []*Held, block seqsig.BlockID) {
 	p.mu.Lock()
-	defer p.unlock()
+	defer p.mu.Unlock()
 	for _, tx := range txs {
 		if e := p.byHash[tx.Hash]; e != nil {
 			e.block, e.waiting = &block, false
 		}
 	}
+	p.publish()
 }
 
 // BuiltInto returns copies of the held transactions built into block, in
@@ -545,7 +550,7 @@ func (p *HeldPool) Charge(hash common.Hash, block seqsig.BlockID, exclusion bool
 // evicts nothing: its nonce leaves no gap.
 func (p *HeldPool) Evict(hash common.Hash, charged *seqsig.BlockID) []*Held {
 	p.mu.Lock()
-	defer p.unlock()
+	defer p.mu.Unlock()
 	root := p.byHash[hash]
 	if root == nil {
 		return nil
@@ -578,6 +583,7 @@ func (p *HeldPool) Evict(hash common.Hash, charged *seqsig.BlockID) []*Held {
 		evicted = append(evicted, e.copied())
 		return true
 	})
+	p.publish()
 	return evicted
 }
 
@@ -658,7 +664,7 @@ func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) ma
 		blocks[b] = p.stands(b)
 	}
 	p.mu.Lock()
-	defer p.unlock()
+	defer p.mu.Unlock()
 	var s Swept
 	p.entries = slices.DeleteFunc(p.entries, func(e *heldEntry) bool {
 		// A finalized nonce stays past e's, whenever e was admitted.
@@ -682,6 +688,9 @@ func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) ma
 		}
 		return true
 	})
+	if s.Inbound+s.Outbound > 0 {
+		p.publish()
+	}
 	return s
 }
 
@@ -709,11 +718,9 @@ func (p *HeldPool) Count() [2]HeldCount {
 	return p.count()
 }
 
-// unlock releases p after a change, publishing its counts.
-func (p *HeldPool) unlock() {
-	c := p.count()
-	p.mu.Unlock()
-	g := heldGauges()
+// publish sets the gauges to p's counts after a change; mu is held.
+func (p *HeldPool) publish() {
+	c, g := p.count(), heldGauges()
 	for d := range c {
 		g[d].queued.SetInt(c[d].Queued)
 		g[d].inFlight.SetInt(c[d].InFlight)
