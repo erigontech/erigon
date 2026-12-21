@@ -20,6 +20,7 @@ import (
 	"context"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
@@ -332,11 +334,11 @@ func TestGetLogsLatestFollowsNewHead(t *testing.T) {
 	}
 	slot, ok := latestToLatestSlot(latestToLatest())
 	require.True(t, ok)
-	cached := api.latestLogs[slot].last.Load()
+	cached := api.latestLogs[slot].Load()
 	require.NotNil(t, cached, "the query keeps the head logs under the current key")
-	empty, err := newHeadBlockLogs(cached.value.hash, cached.value.num, nil)
+	empty, err := newHeadBlockLogs(cached.head.hash, cached.head.num, nil)
 	require.NoError(t, err)
-	api.latestLogs[slot].last.Store(&latestEntry[*headBlockLogs]{key: cached.key, value: empty})
+	api.latestLogs[slot].Store(&latestHeadLogs{key: cached.key, head: empty})
 	res, err := api.GetLogs(m.Ctx, latestToLatest())
 	require.NoError(t, err)
 	require.Empty(t, res.Logs, "a query on the same head is answered from the cached value, without reading the block")
@@ -375,4 +377,67 @@ func TestGetLogsLatestAfterReorg(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.Logs, 1)
 	require.Equal(t, fork.Blocks[1].Hash(), res.Logs[0].BlockHash)
+}
+
+// countingDB counts the read txs opened on it and refuses the refuse-th one, as a full read-tx
+// semaphore does. It has no commit generation, as the database of a separate rpcdaemon.
+type countingDB struct {
+	kv.TemporalRoDB
+	begins atomic.Int64
+	refuse int64
+}
+
+func (d *countingDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	if d.begins.Add(1) == d.refuse {
+		return nil, kv.ErrReadTxLimitExceeded
+	}
+	return d.TemporalRoDB.BeginTemporalRo(ctx)
+}
+
+type keyedCountingDB struct {
+	*countingDB
+	gen commitGenerator
+}
+
+func (d keyedCountingDB) CommitGeneration() (uint64, bool) { return d.gen.CommitGeneration() }
+
+// TestGetLogsLatestUnkeyedOpensOneTx pins that a latest-to-latest query on a database without a
+// commit generation opens one read tx, also when the head logs cannot answer it.
+func TestGetLogsLatestUnkeyedOpensOneTx(t *testing.T) {
+	t.Parallel()
+	m := newLatestLogsTestChain(t)
+	db := &countingDB{TemporalRoDB: m.DB}
+	api := newEthApiForTest(newBaseApiWithLimits(m, 0, 1, 0), db, nil, nil)
+	crit := latestToLatest()
+	crit.Topics = [][]common.Hash{{{0x22}}}
+
+	_, err := api.GetLogs(m.Ctx, crit)
+	require.NoError(t, err)
+	before := db.begins.Load()
+	res, err := api.GetLogs(m.Ctx, crit)
+	require.NoError(t, err)
+	require.Len(t, res.Logs, 1)
+	require.Equal(t, int64(1), db.begins.Load()-before)
+}
+
+// TestGetLogsLatestRefusedFillKeepsFastPath pins that a head fill refused for want of a read-tx
+// slot does not keep the next queries on the same head from being answered without a read tx.
+func TestGetLogsLatestRefusedFillKeepsFastPath(t *testing.T) {
+	t.Parallel()
+	m := newLatestLogsTestChain(t)
+	gen, ok := m.DB.(commitGenerator)
+	require.True(t, ok)
+	db := keyedCountingDB{countingDB: &countingDB{TemporalRoDB: m.DB, refuse: 2}, gen: gen}
+	api := newEthApiForTest(newBaseApiForTest(m), db, nil, nil)
+
+	for range 2 {
+		res, err := api.GetLogs(m.Ctx, latestToLatest())
+		require.NoError(t, err)
+		require.Len(t, res.Logs, 3)
+	}
+	before := db.begins.Load()
+	res, err := api.GetLogs(m.Ctx, latestToLatest())
+	require.NoError(t, err)
+	require.Len(t, res.Logs, 3)
+	require.Zero(t, db.begins.Load()-before, "the head is answered without a read tx")
 }

@@ -155,10 +155,10 @@ type EthAPI interface {
 }
 
 type BaseAPI struct {
-	// latestLogs holds the head logs that answer latest-to-latest log queries,
+	// latestLogs holds the head logs that answer latest-to-latest log queries without a read tx,
 	// one slot each for the queries that use the log index and for those that do not,
 	// which pass different availability checks.
-	latestLogs [2]latestValue[*headBlockLogs]
+	latestLogs [2]atomic.Pointer[latestHeadLogs]
 
 	// all caches are thread-safe
 	stateCache kvcache.Cache
@@ -280,7 +280,6 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 	}
 
 	api := &BaseAPI{
-		latestLogs:        [2]latestValue[*headBlockLogs]{{filters: f}, {filters: f}},
 		filters:           f,
 		stateCache:        stateCache,
 		blocksLRU:         blocksLRU,

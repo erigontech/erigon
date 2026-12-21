@@ -83,32 +83,33 @@ func newHeadBlockLogs(hash common.Hash, num uint64, logs types.Logs) (*headBlock
 // filter returns the logs matching addrs and f, in block order, with their JSON. f must be built
 // from addrs: only the logs of addrs are checked against it.
 func (h *headBlockLogs) filter(addrs []common.Address, f *types.LogFilter) LogsResult {
+	if len(addrs) == 0 {
+		return matchLogs(h.logs, h.encoded, f)
+	}
 	positions := h.positions(addrs)
 	candidates := make(types.Logs, len(positions))
+	encoded := make([][]byte, len(positions))
 	for k, i := range positions {
-		candidates[k] = h.logs[i]
+		candidates[k], encoded[k] = h.logs[i], h.encoded[i]
 	}
-	matched := candidates.FilterWith(f, 0)
+	return matchLogs(candidates, encoded, f)
+}
+
+// matchLogs returns the logs matching f, with encoded[i] as the JSON of logs[i].
+func matchLogs(logs types.Logs, encoded [][]byte, f *types.LogFilter) LogsResult {
+	matched := logs.FilterWith(f, 0)
 	res := LogsResult{Logs: matched, encoded: make([][]byte, 0, len(matched))}
-	for k, j := 0, 0; j < len(matched); k++ {
-		if candidates[k] == matched[j] {
-			res.encoded = append(res.encoded, h.encoded[positions[k]])
+	for i, j := 0, 0; j < len(matched); i++ {
+		if logs[i] == matched[j] {
+			res.encoded = append(res.encoded, encoded[i])
 			j++
 		}
 	}
 	return res
 }
 
-// positions returns the positions of the logs of addrs in block order, or of every log when addrs
-// is empty.
+// positions returns the positions of the logs of addrs, a non-empty list, in block order.
 func (h *headBlockLogs) positions(addrs []common.Address) []int {
-	if len(addrs) == 0 {
-		all := make([]int, len(h.logs))
-		for i := range all {
-			all[i] = i
-		}
-		return all
-	}
 	if len(addrs) == 1 {
 		return h.byAddress[addrs[0]]
 	}

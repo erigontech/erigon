@@ -69,3 +69,18 @@ func TestHeadBlockLogsFilterMatchesFullScan(t *testing.T) {
 		})
 	}
 }
+
+// TestHeadBlockLogsFilterNoAddressAllocs pins that a query without addresses allocates only its
+// result, not block-size copies of the logs.
+func TestHeadBlockLogsFilterNoAddressAllocs(t *testing.T) {
+	logs := make(types.Logs, 1000)
+	for i := range logs {
+		logs[i] = &types.Log{Address: common.Address{byte(i)}, Topics: []common.Hash{{byte(i % 2)}}, Index: hexutil.Uint(i)}
+	}
+	head, err := newHeadBlockLogs(common.Hash{0xaa}, 1, logs)
+	require.NoError(t, err)
+	f := types.NewLogFilter(nil, [][]common.Hash{{{1}}})
+
+	allocs := testing.AllocsPerRun(10, func() { head.filter(nil, f) })
+	require.LessOrEqual(t, allocs, 2.0)
+}

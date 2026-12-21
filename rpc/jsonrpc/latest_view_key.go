@@ -17,9 +17,6 @@
 package jsonrpc
 
 import (
-	"context"
-	"sync/atomic"
-
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
@@ -47,38 +44,4 @@ func currentLatestViewKey(filters *rpchelper.Filters, db kv.TemporalRoDB) (lates
 	}
 	_, overlay := filters.OverlaySnapshot()
 	return latestViewKey{db: db, commit: commit, overlay: overlay}, true
-}
-
-// latestValue keeps a value computed on the "latest" view under one
-// latestViewKey, so a caller skips the read tx while the head does not move.
-type latestValue[T any] struct {
-	filters *rpchelper.Filters
-	last    atomic.Pointer[latestEntry[T]]
-}
-
-type latestEntry[T any] struct {
-	key   latestViewKey
-	value T
-}
-
-// get returns the value cached under the current key, or the one read returns,
-// which it caches when the head did not move while read ran.
-func (c *latestValue[T]) get(ctx context.Context, db kv.TemporalRoDB, read func(context.Context) (T, error)) (T, error) {
-	key, keyed := currentLatestViewKey(c.filters, db)
-	if keyed {
-		if last := c.last.Load(); last != nil && last.key == key {
-			return last.value, nil
-		}
-	}
-	value, err := read(ctx)
-	if err != nil {
-		var zero T
-		return zero, err
-	}
-	if keyed {
-		if now, ok := currentLatestViewKey(c.filters, db); ok && now == key {
-			c.last.Store(&latestEntry[T]{key: key, value: value})
-		}
-	}
-	return value, nil
 }
