@@ -23,6 +23,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,7 +42,7 @@ func TestSemaphoreAcquireWaitsForRelease(t *testing.T) {
 		require.True(t, s.TryAcquire())
 		acquired := make(chan struct{})
 		go func() {
-			require.NoError(t, s.Acquire(context.Background()))
+			assert.NoError(t, s.Acquire(context.Background()))
 			close(acquired)
 		}()
 		synctest.Wait()
@@ -83,7 +84,9 @@ func TestSemaphoreParallelNeverExceedsLimit(t *testing.T) {
 	for range 16 {
 		wg.Go(func() {
 			for range 5_000 {
-				require.NoError(t, s.Acquire(context.Background()))
+				if !assert.NoError(t, s.Acquire(context.Background())) {
+					return
+				}
 				n := held.Add(1)
 				for m := maxHeld.Load(); n > m && !maxHeld.CompareAndSwap(m, n); m = maxHeld.Load() {
 				}
