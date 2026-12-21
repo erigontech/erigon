@@ -192,3 +192,16 @@ func TestProcessEffectiveBalanceUpdatesHookChangesFork(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, high*2, got)
 }
+
+func TestProcessEffectiveBalanceUpdatesShortBalances(t *testing.T) {
+	s := newRewardsTestState(t, 2053)
+	cfg := s.BeaconConfig()
+	low := cfg.MinActivationBalance - 2*cfg.EffectiveBalanceIncrement
+	setEffectiveBalanceCase(t, s, 0, cfg.MinActivationBalance, low, common.Hash{})
+	s.Balances().Pop()
+
+	require.ErrorIs(t, ProcessEffectiveBalanceUpdates(s), raw.ErrInvalidValidatorIndex)
+	got, err := s.ValidatorEffectiveBalance(0)
+	require.NoError(t, err)
+	require.Equal(t, low, got)
+}
