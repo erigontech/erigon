@@ -255,7 +255,7 @@ func (i *beaconStatesCollector) addGenesisState(state *state.CachingBeaconState)
 			return err
 		}
 	}
-	if state.Version().IsHezeLineage() {
+	if state.Version() == clparams.HezeVersion {
 		if err := i.collectPQRegistrations(slot, state, true); err != nil {
 			return err
 		}

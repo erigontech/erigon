@@ -18,6 +18,7 @@ package cltypes
 
 import (
 	"encoding/binary"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -124,6 +125,30 @@ func TestExecutionRequestsPQSSZ(t *testing.T) {
 		requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{})
 	}
 	require.ErrorContains(t, requests.validateForConfig(&clparams.MainnetBeaconConfig), "voluntary exits")
+}
+
+func TestPQBodyRootSkipsRemovedFields(t *testing.T) {
+	body := newPQTestBlock(t).Block.Body
+	progressiveRoot := func(f func(func(*solid.Attestation) ([32]byte, error)) ([32]byte, error)) []byte {
+		root, err := f(func(att *solid.Attestation) ([32]byte, error) { return att.HashSSZProgressive() })
+		require.NoError(t, err)
+		return root[:]
+	}
+	proposerSlashings, err := body.ProposerSlashings.HashSSZProgressive(nil)
+	require.NoError(t, err)
+	attesterSlashings, err := body.AttesterSlashings.HashSSZProgressive(func(s *AttesterSlashing) ([32]byte, error) { return s.HashSSZProgressive() })
+	require.NoError(t, err)
+	active := make([]bool, 14)
+	for i := range active {
+		active[i] = !slices.Contains([]int{1, 6, 7, 8, 9, 11}, i)
+	}
+	want, err := merkle_tree.ProgressiveContainerRoot(active,
+		body.VRFProof, body.Graffiti[:], proposerSlashings[:], attesterSlashings[:], progressiveRoot(body.Attestations.HashSSZProgressive),
+		body.SignedExecutionPayloadBid, body.ParentExecutionRequests, body.Proof)
+	require.NoError(t, err)
+	got, err := body.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
 
 func TestNewPQBodyHasTheEmptySelfBuildBidSignature(t *testing.T) {

@@ -712,7 +712,7 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 			return fmt.Errorf("ApplyParentExecutionPayload: ProcessBuilderExitRequest: %w", err)
 		}
 	}
-	if s.Version().IsHezeLineage() {
+	if s.Version() == clparams.HezeVersion {
 		if requests.ValidatorPQRegistrations != nil {
 			if err := ProcessValidatorPQRegistrations(s, requests.ValidatorPQRegistrations); err != nil {
 				return fmt.Errorf("ApplyParentExecutionPayload: ProcessValidatorPQRegistrations: %w", err)

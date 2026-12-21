@@ -36,7 +36,7 @@ const (
 )
 
 func (v StateVersion) IsHezeLineage() bool {
-	return v == HezeVersion
+	return v == HezeVersion || v == PQVersion
 }
 
 func (v StateVersion) String() string {

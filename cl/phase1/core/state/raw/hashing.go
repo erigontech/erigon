@@ -29,10 +29,7 @@ import (
 )
 
 var pqStateActiveFields = func() []bool {
-	active := make([]bool, StateLeafSizePQ)
-	for i := range active {
-		active[i] = true
-	}
+	active := append(slices.Clone(hezeStateActiveFields), true, true, true)
 	active[CurrentSyncCommitteeLeafIndex] = false
 	active[NextSyncCommitteeLeafIndex] = false
 	active[46] = false
@@ -398,7 +395,7 @@ func (b *BeaconState) computeDirtyLeaves() error {
 		beaconStateHasher.add(PtcWindowLeafIndex, b.ptcWindow)
 	}
 
-	if b.version.IsHezeLineage() {
+	if b.version == clparams.HezeVersion {
 		beaconStateHasher.addHash(ValidatorPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.validatorPQRegistrations.HashSSZProgressive(nil) })
 		beaconStateHasher.addHash(BuilderPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.builderPQRegistrations.HashSSZProgressive(nil) })
 	}

@@ -277,6 +277,8 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 		for _, removed := range []string{"eth1_data", "eth1_data_votes", "eth1_deposit_index", "deposit_requests_start_index"} {
 			delete(obj, removed)
 		}
+	}
+	if b.version == clparams.HezeVersion {
 		obj["validator_pq_registrations"] = b.validatorPQRegistrations
 		obj["builder_pq_registrations"] = b.builderPQRegistrations
 	}

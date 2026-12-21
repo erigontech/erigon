@@ -629,7 +629,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 				return err
 			}
 		}
-		if s.currentState.Version().IsHezeLineage() {
+		if s.currentState.Version() == clparams.HezeVersion {
 			if err := stateAntiquaryCollector.collectPQRegistrations(slot, s.currentState, snapshotsync.PQRegistrationsRowRequired(s.cfg, slot)); err != nil {
 				return err
 			}

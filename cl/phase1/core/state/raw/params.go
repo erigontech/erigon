@@ -77,7 +77,7 @@ const (
 	// Heze
 	ValidatorPQRegistrationsLeafIndex StateLeafIndex = 46
 	BuilderPQRegistrationsLeafIndex   StateLeafIndex = 47
-	// PQ: sync committee leaves 22 and 23 and leaves 46 and 47 are gaps
+	// PQ: the Heze gaps plus sync committee leaves 22 and 23 and the Heze registration leaves 46 and 47 are gaps
 	ValidatorPreregistrationsLeafIndex  StateLeafIndex = 48
 	BuilderPreregistrationsLeafIndex    StateLeafIndex = 49
 	AggregationCommitteeWindowLeafIndex StateLeafIndex = 50

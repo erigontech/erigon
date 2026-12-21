@@ -398,7 +398,7 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	}
 	ret.SetPtcWindow(ptcWindow)
 
-	if !ret.Version().IsHezeLineage() {
+	if ret.Version() != clparams.HezeVersion {
 		return ret, nil
 	}
 	pqRegistrations := solid.NewPQRegistrations(r.cfg.ValidatorRegistryLimit, r.cfg.BuilderRegistryLimit)

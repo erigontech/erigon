@@ -736,7 +736,7 @@ func (b *BeaconBody) HashSSZ() ([32]byte, error) {
 
 // pqBodyActiveFields keeps the slots of voluntary_exits, sync_aggregate, bls_to_execution_changes
 // and payload_attestations as gaps.
-var pqBodyActiveFields = []bool{true, true, true, true, true, true, true, false, false, false, true, false, true, true}
+var pqBodyActiveFields = []bool{true, false, true, true, true, true, false, false, false, false, true, false, true, true}
 
 func (b *BeaconBody) hashSSZGloas() ([32]byte, error) {
 	schema, err := b.gloasHashSchema()
@@ -975,17 +975,15 @@ func (b *BeaconBody) marshalPQJSON() ([]byte, error) {
 	}
 	return json.Marshal(struct {
 		RandaoReveal              []common.Hash                      `json:"randao_reveal"`
-		Eth1Data                  *Eth1Data                          `json:"eth1_data"`
 		Graffiti                  common.Hash                        `json:"graffiti"`
 		ProposerSlashings         *solid.ListSSZ[*ProposerSlashing]  `json:"proposer_slashings"`
 		AttesterSlashings         *solid.ListSSZ[*AttesterSlashing]  `json:"attester_slashings"`
 		Attestations              *solid.ListSSZ[*solid.Attestation] `json:"attestations"`
-		Deposits                  *solid.ListSSZ[*Deposit]           `json:"deposits"`
 		SignedExecutionPayloadBid *SignedExecutionPayloadBid         `json:"signed_execution_payload_bid"`
 		ParentExecutionRequests   *ExecutionRequests                 `json:"parent_execution_requests"`
 		Proof                     *solid.ByteListSSZ                 `json:"proof"`
 	}{
-		vrfProof, b.Eth1Data, b.Graffiti, b.ProposerSlashings, b.AttesterSlashings, b.Attestations, b.Deposits,
+		vrfProof, b.Graffiti, b.ProposerSlashings, b.AttesterSlashings, b.Attestations,
 		b.SignedExecutionPayloadBid, b.ParentExecutionRequests, b.Proof,
 	})
 }

@@ -18,6 +18,7 @@ package raw
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -69,18 +70,17 @@ func pqStateRoot(t *testing.T, s *BeaconState) [32]byte {
 	t.Helper()
 	active := make([]bool, 51)
 	for i := range active {
-		active[i] = i != 22 && i != 23 && i != 46 && i != 47
+		active[i] = !slices.Contains([]int{8, 9, 10, 22, 23, 28, 46, 47}, i)
 	}
 	fields := []any{
 		s.genesisTime, s.genesisValidatorsRoot[:], s.slot, s.fork, s.latestBlockHeader, s.blockRoots, s.stateRoots, s.historicalRoots,
-		s.eth1Data, s.eth1DataVotes, s.eth1DepositIndex,
 		hashOf(t, s.validators.HashSSZProgressive), hashOf(t, func() ([32]byte, error) { return hashUint64ListProgressive(s.balances) }),
 		s.randaoMixes, s.slashings,
 		hashOf(t, s.previousEpochParticipation.HashSSZProgressive), hashOf(t, s.currentEpochParticipation.HashSSZProgressive),
 		hashOf(t, s.justificationBits.HashSSZ), &s.previousJustifiedCheckpoint, &s.currentJustifiedCheckpoint, &s.finalizedCheckpoint,
 		hashOf(t, func() ([32]byte, error) { return hashUint64ListProgressive(s.inactivityScores) }),
 		s.latestBlockHash[:], s.nextWithdrawalIndex, s.nextWithdrawalValidatorIndex, s.historicalSummaries,
-		s.depositRequestsStartIndex, s.depositBalanceToConsume, s.exitBalanceToConsume, s.earliestExitEpoch,
+		s.depositBalanceToConsume, s.exitBalanceToConsume, s.earliestExitEpoch,
 		s.consolidationBalanceToConsume, s.earliestConsolidationEpoch,
 		hashOf(t, func() ([32]byte, error) { return s.pendingDeposits.HashSSZProgressive(nil) }),
 		hashOf(t, func() ([32]byte, error) { return s.pendingPartialWithdrawals.HashSSZProgressive(nil) }),

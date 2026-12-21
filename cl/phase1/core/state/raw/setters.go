@@ -773,7 +773,7 @@ func (b *BeaconState) SetValidatorPQRegistrations(registrations *solid.ListSSZ[*
 // last entry into its place.
 func (b *BeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
 	registrations := b.validatorPQRegistrations
-	if !b.version.IsHezeLineage() || registrations.Len() == 0 {
+	if b.version != clparams.HezeVersion || registrations.Len() == 0 {
 		return
 	}
 	if b.validatorPQPositions == nil {
@@ -836,7 +836,7 @@ func (b *BeaconState) SetBuilderPQRegistrations(registrations *solid.ListSSZ[*so
 // RemoveBuilderPQRegistration drops the PQ registration of the builder, if any, by moving the
 // last entry into its place.
 func (b *BeaconState) RemoveBuilderPQRegistration(builderPubkey common.Bytes48) {
-	if !b.version.IsHezeLineage() {
+	if b.version != clparams.HezeVersion {
 		return
 	}
 	registrations := b.builderPQRegistrations

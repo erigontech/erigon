@@ -29,7 +29,7 @@ func TestHezeLineage(t *testing.T) {
 		FuluVersion:      false,
 		GloasVersion:     false,
 		HezeVersion:      true,
-		PQVersion:        false,
+		PQVersion:        true,
 	}
 	if len(want) != int(HighestStateVersion)+1 {
 		t.Fatal("missing lineage expectation for a state version")

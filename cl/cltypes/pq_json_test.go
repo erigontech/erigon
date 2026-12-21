@@ -61,8 +61,8 @@ func TestSignedBeaconBlockPQJSON(t *testing.T) {
 	require.Equal(t, hexutil.Encode(block.XMSSSignature), got["signature"])
 
 	body := got["message"].(map[string]any)["body"].(map[string]any)
-	requireJSONKeys(t, body, "randao_reveal", "eth1_data", "graffiti", "proposer_slashings", "attester_slashings", "attestations",
-		"deposits", "signed_execution_payload_bid", "parent_execution_requests", "proof")
+	requireJSONKeys(t, body, "randao_reveal", "graffiti", "proposer_slashings", "attester_slashings", "attestations",
+		"signed_execution_payload_bid", "parent_execution_requests", "proof")
 	reveal := body["randao_reveal"].([]any)
 	require.Len(t, reveal, clparams.VRFProofSize/32)
 	for i, chunk := range reveal {
