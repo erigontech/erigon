@@ -334,7 +334,16 @@ func (e *ExecutionRequests) HashSSZ() ([32]byte, error) {
 	if e.effectiveVersion() < clparams.GloasVersion {
 		return merkle_tree.HashTreeRoot(e.schema()...)
 	}
-	return merkle_tree.ProgressiveContainerRootAll(e.schema()...)
+	fields := e.schema()
+	var roots [10]any
+	for i, field := range fields {
+		root, err := field.(interface{ ProgressiveHashSSZ() ([32]byte, error) }).ProgressiveHashSSZ()
+		if err != nil {
+			return [32]byte{}, err
+		}
+		roots[i] = root[:]
+	}
+	return merkle_tree.ProgressiveContainerRootAll(roots[:len(fields)]...)
 }
 
 func (e *ExecutionRequests) Static() bool {

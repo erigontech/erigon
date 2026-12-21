@@ -17,8 +17,10 @@
 package cltypes_test
 
 import (
+	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -40,6 +42,50 @@ func TestExecutionRequestsEncodingSizeSSZ(t *testing.T) {
 			encoded, err := requests.EncodeSSZ(nil)
 			require.NoError(t, err)
 			require.Len(t, encoded, requests.EncodingSizeSSZ())
+		})
+	}
+}
+
+func TestExecutionRequestsConvertedFromElectraRoot(t *testing.T) {
+	electra := newFilledRequests(t, clparams.ElectraVersion)
+	for _, test := range []struct {
+		version   clparams.StateVersion
+		converted *cltypes.ExecutionRequests
+	}{
+		{clparams.GloasVersion, electra.ToGloas()},
+		{clparams.HezeVersion, electra.ToHeze()},
+	} {
+		t.Run(test.version.String(), func(t *testing.T) {
+			want := cltypes.NewExecutionRequestsWithVersion(&clparams.MainnetBeaconConfig, test.version)
+			want.Deposits.Append(electra.Deposits.Get(0))
+			want.Withdrawals.Append(electra.Withdrawals.Get(0))
+			want.Consolidations.Append(electra.Consolidations.Get(0))
+			wantRoot, err := want.HashSSZ()
+			require.NoError(t, err)
+			root, err := test.converted.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, wantRoot, root)
+		})
+	}
+}
+
+func TestExecutionRequestsConcurrentHash(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			requests := newFilledRequests(t, version)
+			var wg sync.WaitGroup
+			roots := make([][32]byte, 4)
+			for i := range roots {
+				wg.Go(func() {
+					root, err := requests.HashSSZ()
+					assert.NoError(t, err)
+					roots[i] = root
+				})
+			}
+			wg.Wait()
+			for _, root := range roots[1:] {
+				require.Equal(t, roots[0], root)
+			}
 		})
 	}
 }

@@ -274,6 +274,12 @@ func (l *ListSSZ[T]) HashSSZ() ([32]byte, error) {
 	return l.root, err
 }
 
+// ProgressiveHashSSZ returns the progressive root, also for a bounded list. Its signature has no type parameter, so
+// callers can reach it through an interface.
+func (l *ListSSZ[T]) ProgressiveHashSSZ() ([32]byte, error) {
+	return l.HashSSZProgressive(nil)
+}
+
 func (l *ListSSZ[T]) HashSSZProgressive(hashElement func(T) ([32]byte, error)) ([32]byte, error) {
 	var cache *progressiveRootCache[T]
 	if hashElement == nil {
