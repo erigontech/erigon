@@ -18,7 +18,6 @@ package composer
 
 import (
 	"fmt"
-	"strings"
 	"sync"
 
 	"github.com/erigontech/erigon/common"
@@ -73,5 +72,5 @@ func postingNotSent() { metrics.GetOrCreateCounter("eez_poster_send_failures_tot
 
 // postingJudged counts a posting's verdict.
 func postingJudged(r Resolution) {
-	metrics.GetOrCreateCounter(fmt.Sprintf(`eez_poster_verdicts_total{verdict=%q}`, strings.ReplaceAll(r.String(), " ", "_"))).Inc()
+	metrics.GetOrCreateCounter(fmt.Sprintf(`eez_poster_verdicts_total{verdict=%q}`, r)).Inc()
 }

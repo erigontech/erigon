@@ -308,18 +308,6 @@ type BatchStatus struct {
 	State string `json:"state"`
 }
 
-func batchState(r composer.Resolution) string {
-	switch r {
-	case composer.Settled:
-		return "settled"
-	case composer.SettledPartial:
-		return "settled_partially"
-	case composer.Failed, composer.Dropped:
-		return "failed"
-	}
-	return "pending"
-}
-
 // SequencerStatus is eez_sequencerStatus: what the sequencer produced.
 func (a *API) SequencerStatus(context.Context) (*SequencerStatus, error) {
 	s := a.sequencer.Load()
@@ -340,7 +328,7 @@ func (a *API) SequencerStatus(context.Context) (*SequencerStatus, error) {
 	if settlement := a.settlement.Load(); settlement != nil {
 		out.Batches = []BatchStatus{}
 		for _, b := range settlement.Batches() {
-			bs := BatchStatus{To: hexutil.Uint64(b.Height), Post: b.Post, State: batchState(b.Resolution)}
+			bs := BatchStatus{To: hexutil.Uint64(b.Height), Post: b.Post, State: b.Resolution.String()}
 			if b.Target != 0 {
 				n := hexutil.Uint64(b.Target)
 				bs.L1Block = &n

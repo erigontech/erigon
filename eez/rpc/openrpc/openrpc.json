@@ -3309,10 +3309,10 @@
             "enum": [
               "settled",
               "failed",
-              "settled partially",
+              "settled_partially",
               "dropped"
             ],
-            "description": "settled partially: L1 kept part of the batch; dropped: the posting can no longer land."
+            "description": "settled_partially: L1 kept part of the batch; dropped: the posting can no longer land."
           }
         },
         "required": [

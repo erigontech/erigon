@@ -72,7 +72,7 @@ func (r Resolution) String() string {
 	case Failed:
 		return "failed"
 	case SettledPartial:
-		return "settled partially"
+		return "settled_partially"
 	case Dropped:
 		return "dropped"
 	}
