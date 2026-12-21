@@ -175,9 +175,9 @@ func TestClosingWaitGroup_RefusedTryAddsDoNotBlockWait(t *testing.T) {
 	}
 	g.BeginClose()
 	stop := make(chan struct{})
-	var spinners sync.WaitGroup
+	var wg sync.WaitGroup
 	for range 64 {
-		spinners.Go(func() {
+		wg.Go(func() {
 			for {
 				select {
 				case <-stop:
@@ -193,7 +193,7 @@ func TestClosingWaitGroup_RefusedTryAddsDoNotBlockWait(t *testing.T) {
 	}
 	defer func() {
 		close(stop)
-		spinners.Wait()
+		wg.Wait()
 	}()
 	g.Done()
 	waited := make(chan struct{})
