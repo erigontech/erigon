@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 )
 
@@ -34,23 +33,32 @@ var heldGauges = sync.OnceValue(func() (g [2]struct{ queued, inFlight metrics.Ga
 	return g
 })
 
+// exitReason is why a held transaction left the pool unsettled.
+type exitReason string
+
+const (
+	// exitRefused: the provers refused its batch for it.
+	exitRefused exitReason = "refused"
+	// exitAttempts and exitExclusions: its blocks or bundles failed, or its
+	// bundles missed their target, too often.
+	exitAttempts   exitReason = "attempts"
+	exitExclusions exitReason = "exclusions"
+	// exitCannotCompose: its effects cannot compose or be posted.
+	exitCannotCompose exitReason = "cannot_compose"
+	// exitNonceSpent: its nonce is final, spent outside this composer's
+	// blocks.
+	exitNonceSpent exitReason = "nonce_spent"
+	// exitBehindRefused and exitBehindEvicted: one ahead of it in its chain
+	// left as refused, or for another reason.
+	exitBehindRefused exitReason = "behind_refused"
+	exitBehindEvicted exitReason = "behind_evicted"
+)
+
 // exited counts n held transactions that left the pool unsettled, for
 // reason.
-func exited(reason string, n int) {
+func exited(reason exitReason, n int) {
 	if n > 0 {
 		metrics.GetOrCreateCounter(fmt.Sprintf(`eez_held_exits_total{reason=%q}`, reason)).AddInt(n)
-	}
-}
-
-// evictedFor counts evicted, the held transaction hash and the later nonces of
-// its chain: hash left for reason, the others for behind.
-func evictedFor(reason, behind string, hash common.Hash, evicted []*Held) {
-	for _, tx := range evicted {
-		if tx.Hash == hash {
-			exited(reason, 1)
-		} else {
-			exited(behind, 1)
-		}
 	}
 }
 

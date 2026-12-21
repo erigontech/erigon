@@ -521,9 +521,7 @@ func (c *Composer) evictFailed(sync *types.Block, fx *effects, culprit *Held) {
 	block := seqsig.BlockID{Number: sync.NumberU64(), Hash: sync.Hash()}
 	var charged, evicted int
 	if culprit != nil {
-		gone := c.x.Pool.Evict(culprit.Hash, nil)
-		evictedFor("cannot_compose", "behind_evicted", culprit.Hash, gone)
-		evicted = len(gone)
+		evicted = len(c.x.Pool.Evict(culprit.Hash, nil, exitCannotCompose))
 	} else {
 		charged, evicted = charge(c.x.Pool, c.logger, hashesOf(fx.held), block, false)
 	}

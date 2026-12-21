@@ -206,7 +206,7 @@ func TestHeldPoolCount(t *testing.T) {
 	require.False(t, got[Inbound].Oldest.Before(before) || got[Inbound].Oldest.After(after))
 	g := heldGauges()
 	require.Equal(t, []float64{1, 2, 1, 0}, []float64{g[Inbound].queued.GetValue(), g[Inbound].inFlight.GetValue(), g[Outbound].queued.GetValue(), g[Outbound].inFlight.GetValue()})
-	p.Evict(common.Hash{1}, nil)
+	p.Evict(common.Hash{1}, nil, exitCannotCompose)
 	require.Equal(t, []float64{0, 1}, []float64{g[Inbound].queued.GetValue(), g[Inbound].inFlight.GetValue()})
 }
 
@@ -259,11 +259,11 @@ func TestHeldPoolEviction(t *testing.T) {
 		}
 		p.RecordBlock([]*Held{{Hash: common.Hash{5}}}, at(5, 0x55))
 		p.RecordBlock([]*Held{{Hash: common.Hash{2}}}, at(6, 0x66))
-		require.Equal(t, []common.Hash{{2}, {6}}, hashesOf(p.Evict(common.Hash{2}, nil)))
+		require.Equal(t, []common.Hash{{2}, {6}}, hashesOf(p.Evict(common.Hash{2}, nil, exitCannotCompose)))
 		require.Equal(t, []common.Hash{{1}, {3}, {4}, {5}}, hashesOf(all(p)))
 		push(t, p, held(b, 1, Inbound, 7), 0)
 		push(t, p, held(b, 0, Inbound, 8), 0)
-		require.Empty(t, p.Evict(common.Hash{4}, nil), "replaced")
+		require.Empty(t, p.Evict(common.Hash{4}, nil, exitCannotCompose), "replaced")
 		require.Equal(t, []common.Hash{{1}, {3}, {8}, {5}, {7}}, hashesOf(all(p)))
 	})
 	t.Run("an unread block is spared", func(t *testing.T) {
@@ -271,7 +271,7 @@ func TestHeldPoolEviction(t *testing.T) {
 		push(t, p, held(a, 0, Inbound, 1), 0)
 		push(t, p, held(a, 1, Inbound, 2), 0)
 		p.RecordBlock([]*Held{{Hash: common.Hash{2}}}, at(6, 0x66))
-		require.Equal(t, []common.Hash{{1}}, hashesOf(p.Evict(common.Hash{1}, nil)))
+		require.Equal(t, []common.Hash{{1}}, hashesOf(p.Evict(common.Hash{1}, nil, exitCannotCompose)))
 		require.Equal(t, []common.Hash{{2}}, hashesOf(all(p)))
 	})
 	t.Run("one spared keeps its later nonces", func(t *testing.T) {
@@ -279,10 +279,10 @@ func TestHeldPoolEviction(t *testing.T) {
 		push(t, p, held(a, 0, Inbound, 1), 0)
 		push(t, p, held(a, 1, Inbound, 2), 0)
 		p.RecordBlock([]*Held{{Hash: common.Hash{1}}}, at(5, 0x55))
-		require.Empty(t, p.Evict(common.Hash{1}, nil))
+		require.Empty(t, p.Evict(common.Hash{1}, nil, exitCannotCompose))
 		require.Equal(t, 2, p.Len())
 		block := at(5, 0x55)
-		require.Len(t, p.Evict(common.Hash{1}, &block), 2, "the block charged")
+		require.Len(t, p.Evict(common.Hash{1}, &block, exitCannotCompose), 2, "the block charged")
 	})
 }
 
@@ -434,7 +434,7 @@ func TestHeldPoolDropFinalized(t *testing.T) {
 		}
 		return 0, true
 	})
-	require.Equal(t, Swept{Inbound: 1, Outbound: 1, InFinalBlock: 1, Unbuilt: 1}, swept)
+	require.Equal(t, Swept{Inbound: 1, Outbound: 1, InFinalBlock: 1}, swept)
 	require.Equal(t, map[any]any{final.Hash: true, passed.Hash: false}, logged)
 	require.Equal(t, []common.Hash{above.Hash, off.Hash, unread.Hash}, hashesOf(all(p)))
 	require.True(t, p.Holds(above.Hash))
@@ -629,7 +629,7 @@ func TestHeldPoolInvariants(t *testing.T) {
 				}
 				tx := txs[r.IntN(len(txs))]
 				if r.IntN(3) > 0 {
-					for _, e := range p.Evict(tx.Hash, built(p, tx)) {
+					for _, e := range p.Evict(tx.Hash, built(p, tx), exitCannotCompose) {
 						delete(live, e.Hash)
 					}
 					break

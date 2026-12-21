@@ -543,12 +543,12 @@ func (p *HeldPool) Charge(hash common.Hash, block seqsig.BlockID, exclusion bool
 }
 
 // Evict removes the held transaction hash with the later nonces of its
-// chain, and returns them. One built into a block other than charged, the
+// chain, counted for reason, and returns them. One built into a block other than charged, the
 // block whose failure evicts them, stays while that block stands or its
 // height cannot be read; so does all of the chain when hash is such a one.
 // charged is nil for an eviction no block decided. A hash no longer held
 // evicts nothing: its nonce leaves no gap.
-func (p *HeldPool) Evict(hash common.Hash, charged *seqsig.BlockID) []*Held {
+func (p *HeldPool) Evict(hash common.Hash, charged *seqsig.BlockID, reason exitReason) []*Held {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	root := p.byHash[hash]
@@ -583,6 +583,12 @@ func (p *HeldPool) Evict(hash common.Hash, charged *seqsig.BlockID) []*Held {
 		evicted = append(evicted, e.copied())
 		return true
 	})
+	behind := exitBehindEvicted
+	if reason == exitRefused {
+		behind = exitBehindRefused
+	}
+	exited(reason, 1)
+	exited(behind, len(evicted)-1)
 	p.publish()
 	return evicted
 }
@@ -639,10 +645,8 @@ func (p *HeldPool) anyOutside(stands func(seqsig.BlockID) bool, which func(*held
 // Swept is what a finality sweep dropped.
 type Swept struct {
 	Inbound, Outbound int
-	// InFinalBlock counts those of them a final block holds, Unbuilt those no
-	// block this composer built does: another transaction spent their nonce, or
-	// another composer's block carried them.
-	InFinalBlock, Unbuilt int
+	// InFinalBlock counts those of them a final block holds.
+	InFinalBlock int
 }
 
 // DropFinalized drops each held transaction that has run for good: its
@@ -665,6 +669,9 @@ func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) ma
 	}
 	var s Swept
 	var dropped []*heldEntry
+	// unbuilt counts those in no block this composer built: another
+	// transaction spent their nonce, or another composer's block carried them.
+	unbuilt := 0
 	p.mu.Lock()
 	p.entries = slices.DeleteFunc(p.entries, func(e *heldEntry) bool {
 		// A finalized nonce stays past e's, whenever e was admitted.
@@ -683,11 +690,12 @@ func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) ma
 		case final:
 			s.InFinalBlock++
 		case e.block == nil:
-			s.Unbuilt++
+			unbuilt++
 		}
 		return true
 	})
 	if len(dropped) > 0 {
+		exited(exitNonceSpent, unbuilt)
 		p.publish()
 	}
 	p.mu.Unlock()

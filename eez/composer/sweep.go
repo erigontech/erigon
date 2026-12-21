@@ -73,7 +73,6 @@ func (c *Composer) sweep(ctx context.Context, l1Final, l2Final uint64) bool {
 		complete = len(nonces) == len(chains)
 		return nonces
 	})
-	exited("nonce_spent", swept.Unbuilt)
 	c.logger.Info("[eez] held transactions swept at the finalized blocks", "event", "eez.composer.held.swept", "l1Finalized", l1Final, "l2Finalized", l2Final,
 		"inbound", swept.Inbound, "outbound", swept.Outbound, "inFinalBlock", swept.InFinalBlock, "held", pool.Len())
 	return complete
