@@ -77,9 +77,9 @@ Prometheus metrics of the EEZ roles, served at the node's metrics endpoint (`--m
 
 | Name | Type | Labels | Meaning |
 |---|---|---|---|
-| `eez_poster_sent_total` | counter | `kind`: `effects`, `anchor`, `chunk` | Postings handed to L1 |
+| `eez_poster_sent_total` | counter | `kind`: `effects`, `anchor`, `chunk` | Postings handed to L1, those whose send ended without an answer included |
 | `eez_poster_send_failures_total` | counter | | Postings not sent |
-| `eez_poster_verdicts_total` | counter | `verdict`: `settled`, `settled_partially`, `failed`, `dropped` | Verdicts on sent postings: landed for `settled` and `settled_partially`, missed for `failed` and `dropped` |
+| `eez_poster_verdicts_total` | counter | `verdict`: `settled`, `settled_partially`, `failed`, `dropped` | Verdicts on sent postings, but those on a batch rebuilt or watched anew since: landed for `settled` and `settled_partially`, missed for `failed` and `dropped` |
 
 ## Prover client
 

@@ -650,6 +650,8 @@ func (s *Settlement) send(kind emitKind, cursor uint64, terminal *types.Header, 
 			// Failing it would have the next posting take the following nonce
 			// from the same cursor while this one may still land; no builder
 			// accepted it, so its failure is not charged.
+			s.ledger.Sent(to, hash, watch, sent.Block)
+			postingSent(kind)
 			s.logger.Warn("[eez] batch may have been sent, watching it", "event", "eez.composer.batch.unsure", "to", to, "post", hash,
 				"l1Block", sent.Block, "err", err)
 		case err != nil:
@@ -692,7 +694,9 @@ func (s *Settlement) observe(to uint64, hash common.Hash, watch uint64, batch *p
 		return
 	}
 	failed := verdict == Failed || verdict == Dropped
-	s.ledger.Report(to, hash, watch, verdict, failed && (free || s.missed(sent)))
+	if s.ledger.Report(to, hash, watch, verdict, failed && (free || s.missed(sent))) {
+		postingJudged(verdict)
+	}
 	lvl := log.LvlInfo
 	switch {
 	case verdict == SettledPartial:
@@ -700,7 +704,6 @@ func (s *Settlement) observe(to uint64, hash common.Hash, watch uint64, batch *p
 	case failed:
 		lvl = log.LvlError
 	}
-	postingJudged(verdict)
 	s.logger.Log(lvl, "[eez] batch verdict", "event", "eez.composer.bundle.observed", "to", to, "post", hash, "verdict", verdict)
 }
 

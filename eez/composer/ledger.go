@@ -268,13 +268,17 @@ func (l *Ledger[T]) MarkFailed(height uint64, post common.Hash, slotSkipped bool
 }
 
 // Report records r, the verdict on post's batch of its watch watch, as the
-// Mark methods do; a watch older than the latest Repend began is stale.
-func (l *Ledger[T]) Report(height uint64, post common.Hash, watch uint64, r Resolution, slotSkipped bool) {
+// Mark methods do, and reports whether it holds: a watch of a batch rebuilt,
+// or older than the latest Repend began, is stale.
+func (l *Ledger[T]) Report(height uint64, post common.Hash, watch uint64, r Resolution, slotSkipped bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if e := l.find(height, post); e != nil && e.watch == watch {
-		e.mark(r, slotSkipped)
+	e := l.find(height, post)
+	if e == nil || e.watch != watch {
+		return false
 	}
+	e.mark(r, slotSkipped)
+	return true
 }
 
 // settled reports a batch L1 settled, whole or in part.

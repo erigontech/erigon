@@ -63,7 +63,7 @@ func syncSlotAnswered(outcome SlotOutcome) {
 // postingKinds name the postings of each emission kind.
 var postingKinds = map[emitKind]string{emitAnchor: "anchor", emitChunk: "chunk", emitEffects: "effects"}
 
-// postingSent counts a posting of kind handed to L1.
+// postingSent counts a posting of kind handed to L1, or that may have been.
 func postingSent(kind emitKind) {
 	metrics.GetOrCreateCounter(fmt.Sprintf(`eez_poster_sent_total{kind=%q}`, postingKinds[kind])).Inc()
 }

@@ -697,16 +697,19 @@ func TestComposerChunkReadsOnce(t *testing.T) {
 }
 
 // TestComposerWatchesAnUnsureSend: a posting whose send failed without an
-// answer may have reached L1: it holds the gate while the node has it, and
-// fails once the node has lost it.
+// answer may have reached L1: it counts as sent, for its L1 block, holds the
+// gate while the node has it, and fails once the node has lost it.
 func TestComposerWatchesAnUnsureSend(t *testing.T) {
 	node := &rolling{}
 	node.head.Store(99)
 	node.has.Store(true)
 	h := newHarness(t, newTestChain(t, 12), 12, node)
 	h.poster.fail(fmt.Errorf("%w: connection reset", post.ErrUnsure))
+	sent := counterValue(`eez_poster_sent_total{kind="anchor"}`)
 	h.slot(t, 8, 50, sequencer.ModeSteady)
 	require.Eventually(t, func() bool { return node.asked.Load() > 20 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, sent+1, counterValue(`eez_poster_sent_total{kind="anchor"}`))
+	require.Equal(t, uint64(99), h.c.Batches()[0].Target, "the block the poster sent it for")
 	r, ok := h.resolution(8)
 	require.True(t, ok)
 	require.Equal(t, Pending, r)
