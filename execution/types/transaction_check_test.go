@@ -48,16 +48,11 @@ func checkTransactionSamples(t *testing.T) [][]byte {
 			AccessList: accessList,
 		}
 	}
-	frame := func(nonceKeys []uint256.Int, nonce uint64, limits ...mdgas.MdGas) *FrameTransaction {
+	frame := func(nonce uint64, limits ...mdgas.MdGas) *FrameTransaction {
 		txn := &FrameTransaction{
-			ChainID:       *uint256.NewInt(1),
-			NonceKeys:     nonceKeys,
-			Nonce:         nonce,
-			SenderAddress: sender,
-			Signatures: []FrameSignature{
-				{Scheme: FrameSignatureSecp256k1, Signer: to[:], Message: bytes.Repeat([]byte{0x3}, 32), Signature: []byte{1, 0, 2}},
-				{Scheme: FrameSignatureP256, Signature: []byte{0, 0}},
-			},
+			ChainID:             *uint256.NewInt(1),
+			Nonce:               nonce,
+			SenderAddress:       sender,
 			Fees:                FrameFees{MaxFee: *uint256.NewInt(1000), TipCap: *uint256.NewInt(1)},
 			BlobVersionedHashes: []common.Hash{{0x1, 0x2}},
 		}
@@ -82,11 +77,11 @@ func checkTransactionSamples(t *testing.T) [][]byte {
 		new(dynamicFee()),
 		blob,
 		setCode,
-		frame(nil, 1, mdgas.MdGas{Execution: 1000, State: 5}, mdgas.MdGas{Execution: 7}),
-		frame([]uint256.Int{*uint256.NewInt(0), *uint256.NewInt(0x1234)}, math.MaxUint64, mdgas.MdGas{Execution: 1}),
-		frame(nil, 1, mdgas.MdGas{Execution: math.MaxUint64 - 100_000}),
-		frame(nil, 1, mdgas.MdGas{Execution: math.MaxUint64}, mdgas.MdGas{Execution: 1}),
-		frame(nil, 1, mdgas.MdGas{Execution: math.MaxUint64 / 2}, mdgas.MdGas{State: math.MaxUint64 / 2}),
+		frame(1, mdgas.MdGas{Execution: 1000, State: 5}, mdgas.MdGas{Execution: 7}),
+		frame(math.MaxUint64, mdgas.MdGas{Execution: 1}),
+		frame(1, mdgas.MdGas{Execution: math.MaxUint64 - 100_000}),
+		frame(1, mdgas.MdGas{Execution: math.MaxUint64}, mdgas.MdGas{Execution: 1}),
+		frame(1, mdgas.MdGas{Execution: math.MaxUint64 / 2}, mdgas.MdGas{State: math.MaxUint64 / 2}),
 	}
 	samples := make([][]byte, len(txns))
 	for i, txn := range txns {
@@ -118,7 +113,7 @@ func decodeTransactionBinary(data []byte) ([]common.Hash, error) {
 	if err != nil {
 		return nil, err
 	}
-	if frame, ok := txn.(*FrameTransaction); ok {
+	if frame, ok := txn.Unwrap().(*FrameTransaction); ok {
 		if _, _, _, err := frame.GasLimits(); err != nil {
 			return nil, err
 		}
@@ -156,8 +151,58 @@ func TestCheckTransactionBinaryRegisteredType(t *testing.T) {
 	require.ErrorIs(t, CheckTransactionBinary([]byte{0x7b, 0xc0}, func(common.Hash) {}), ErrTxTypeNotSupported)
 }
 
+const frameWrapperTxType = 0x7d
+
+// frameWrapperTx is a registered type that unwraps to a frame transaction.
+type frameWrapperTx struct {
+	*FrameTransaction
+}
+
+func (tx *frameWrapperTx) Unwrap() Transaction { return tx.FrameTransaction }
+
+// A registered type that unwraps to a frame transaction is checked like one.
+func TestCheckTransactionBinaryRegisteredFrameWrapper(t *testing.T) {
+	RegisterTxType(frameWrapperTxType, TxTypeSpec{New: func() Transaction { return &frameWrapperTx{new(FrameTransaction)} }})
+	t.Cleanup(func() { unregisterTxType(frameWrapperTxType) })
+	encode := func(limits ...mdgas.MdGas) []byte {
+		txn := &FrameTransaction{ChainID: *uint256.NewInt(1), SenderAddress: common.Address{0x2}, BlobVersionedHashes: []common.Hash{{0x1}}}
+		for _, l := range limits {
+			txn.Frames = append(txn.Frames, Frame{Mode: FrameSender, Limits: l})
+		}
+		var buf bytes.Buffer
+		require.NoError(t, txn.MarshalBinary(&buf))
+		data := buf.Bytes()
+		data[0] = frameWrapperTxType
+		return data
+	}
+
+	var hashes []common.Hash
+	require.NoError(t, CheckTransactionBinary(encode(mdgas.MdGas{Execution: 21_000}), func(h common.Hash) { hashes = append(hashes, h) }))
+	require.Equal(t, []common.Hash{{0x1}}, hashes)
+
+	overflow := encode(mdgas.MdGas{Execution: math.MaxUint64}, mdgas.MdGas{Execution: 1})
+	_, err := UnmarshalTransactionFromBinary(overflow, false)
+	require.NoError(t, err)
+	require.ErrorContains(t, CheckTransactionBinary(overflow, func(common.Hash) {}), "frame gas limit overflow")
+}
+
+// A transaction type byte of zero is not a legacy transaction: the decoder rejects it.
+func TestCheckTransactionBinaryRejectsZeroTypeByte(t *testing.T) {
+	legacy := checkTransactionSamples(t)[0]
+	require.GreaterOrEqual(t, legacy[0], byte(0xc0))
+	data := append([]byte{LegacyTxType}, legacy...)
+	_, wantErr := decodeTransactionBinary(data)
+	require.ErrorIs(t, wantErr, ErrTxTypeNotSupported)
+	require.ErrorIs(t, CheckTransactionBinary(data, func(common.Hash) {}), ErrTxTypeNotSupported)
+}
+
+// Legacy and built-in typed transactions are checked without allocating. Other types, frame transactions included,
+// are decoded.
 func TestCheckTransactionBinaryDoesNotAllocate(t *testing.T) {
 	for _, sample := range checkTransactionSamples(t) {
+		if sample[0] == FrameTxType {
+			continue
+		}
 		var count int
 		allocs := testing.AllocsPerRun(10, func() {
 			_ = CheckTransactionBinary(sample, func(common.Hash) { count++ })
@@ -167,7 +212,6 @@ func TestCheckTransactionBinaryDoesNotAllocate(t *testing.T) {
 }
 
 func blockAccessListSamples(t *testing.T) [][]byte {
-	adopted := accounts.InternCodeHash(common.Hash{0x5})
 	bals := []BlockAccessList{
 		{},
 		{{Address: common.Address{0x1}}},
@@ -181,7 +225,7 @@ func blockAccessListSamples(t *testing.T) [][]byte {
 				StorageReads:   []common.Hash{{31: 0x7f}, {0x1}},
 				BalanceChanges: []*BalanceChange{{Index: 1, Value: *uint256.NewInt(7)}, {Index: 4}},
 				NonceChanges:   []*NonceChange{{Index: 2, Value: 1}},
-				CodeChanges:    []*CodeChange{{Index: 1, Bytecode: []byte{0x60, 0}}, {Index: 2, CodeHash: adopted}},
+				CodeChanges:    []*CodeChange{{Index: 1, Bytecode: []byte{0x60, 0}}, {Index: 2}},
 			},
 			{Address: common.Address{0x2}, StorageReads: []common.Hash{{31: 0x2}}, CodeChanges: []*CodeChange{{Index: 3}}},
 		},

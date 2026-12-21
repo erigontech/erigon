@@ -17,21 +17,17 @@
 package types
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 
-	"github.com/holiman/uint256"
-
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
-	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/rlp"
 )
 
 // CheckTransactionBinary returns an error if UnmarshalTransactionFromBinary(data, false) fails, or if data is a frame
-// transaction whose GasLimits fail. It passes each blob versioned hash to blobHash in order. The built-in types are
-// checked without allocating; a registered type is decoded.
+// transaction whose GasLimits fail. It passes each blob versioned hash to blobHash in order. Legacy transactions and
+// the built-in typed transactions are checked without allocating; any other type is decoded.
 func CheckTransactionBinary(data []byte, blobHash func(common.Hash)) error {
 	if len(data) <= 1 {
 		return fmt.Errorf("short input: %v", len(data))
@@ -39,30 +35,25 @@ func CheckTransactionBinary(data []byte, blobHash func(common.Hash)) error {
 	txType, body := byte(LegacyTxType), data
 	if data[0] < 0x80 {
 		txType, body = data[0], data[1:]
+		switch txType {
+		case AccessListTxType, DynamicFeeTxType, BlobTxType, SetCodeTxType:
+		default:
+			return checkDecodedTransaction(data, blobHash)
+		}
 	}
 	top := rlpReader{rest: body}
-	var txn rlpReader
+	txn := top.list()
 	switch txType {
 	case LegacyTxType:
-		txn = top.list()
 		checkLegacyTx(&txn)
 	case AccessListTxType:
-		txn = top.list()
 		checkAccessListTx(&txn)
 	case DynamicFeeTxType:
-		txn = top.list()
 		checkDynamicFeeTx(&txn)
 	case BlobTxType:
-		txn = top.list()
 		checkBlobTx(&txn, blobHash)
 	case SetCodeTxType:
-		txn = top.list()
 		checkSetCodeTx(&txn)
-	case FrameTxType:
-		txn = top.list()
-		checkFrameTx(&txn, blobHash)
-	default:
-		return checkRegisteredTransaction(data, blobHash)
 	}
 	top.end(&txn)
 	if top.err != nil {
@@ -74,13 +65,15 @@ func CheckTransactionBinary(data []byte, blobHash func(common.Hash)) error {
 	return nil
 }
 
-func checkRegisteredTransaction(data []byte, blobHash func(common.Hash)) error {
-	if _, ok := registeredTxType(data[0]); !ok {
-		return ErrTxTypeNotSupported
-	}
+func checkDecodedTransaction(data []byte, blobHash func(common.Hash)) error {
 	txn, err := UnmarshalTransactionFromBinary(data, false /* blobTxnsAreWrappedWithBlobs */)
 	if err != nil {
 		return err
+	}
+	if frame, ok := txn.Unwrap().(*FrameTransaction); ok {
+		if _, _, _, err := frame.GasLimits(); err != nil {
+			return err
+		}
 	}
 	for _, h := range txn.GetBlobHashes() {
 		blobHash(h)
@@ -189,64 +182,6 @@ func checkSignatureValues(r *rlpReader) {
 	r.uint(32) // v
 	r.uint(32) // r
 	r.uint(32) // s
-}
-
-// checkFrameTx follows the field order of FrameTransaction and computes its GasLimits.
-func checkFrameTx(r *rlpReader, blobHash func(common.Hash)) {
-	var g frameGasLimits
-	r.uint(32) // chain id
-	keys := r.list()
-	var nonceKeys int
-	for r.err == nil && keys.more() {
-		if content := keys.uint(32); keys.err == nil {
-			var key uint256.Int
-			key.SetBytes(content)
-			g.addNonceKey(&key)
-			nonceKeys++
-		}
-	}
-	r.end(&keys)
-	nonce := r.uint64()
-	sender := r.fixed(length.Addr)
-	g.addNonce(nonce, nonceKeys)
-
-	frames := r.list()
-	for r.err == nil && frames.more() {
-		frame := frames.list()
-		frame.uint(1) // mode
-		frame.uint(1) // flags
-		target := frame.optionalFixed(length.Addr)
-		limitsList := frame.list()
-		limits := mdgas.MdGas{Execution: limitsList.uint64(), State: limitsList.uint64()}
-		frame.end(&limitsList)
-		value := frame.uint(32)
-		data := frame.bytes()
-		g.addFrame(limits, len(value) != 0 && target != nil && !bytes.Equal(target, sender), data)
-		frames.end(&frame)
-	}
-	r.end(&frames)
-
-	signatures := r.list()
-	for r.err == nil && signatures.more() {
-		sig := signatures.list()
-		var scheme uint8
-		if content := sig.uint(1); len(content) == 1 {
-			scheme = content[0]
-		}
-		signer, message, signature := sig.bytes(), sig.bytes(), sig.bytes()
-		g.addSignature(scheme, signer, message, signature)
-		signatures.end(&sig)
-	}
-	r.end(&signatures)
-
-	fees := r.list()
-	fees.uint(32) // max fee
-	fees.uint(32) // tip cap
-	r.end(&fees)
-	checkBlobHashes(r, blobHash)
-	if r.err == nil {
-		_, _, _, r.err = g.result()
-	}
 }
 
 // rlpReader walks the values of an RLP list body with the checks of rlp.Stream, without allocating. The first error

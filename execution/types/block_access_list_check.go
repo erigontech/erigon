@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/rlp"
 )
@@ -123,7 +122,7 @@ func checkBlockAccessChanges(r *rlpReader, maxIndex uint64, value changeValue) e
 		case uint64Change:
 			change.uint(8)
 		case codeChange:
-			checkCodeChange(&change)
+			change.bytes()
 		}
 		r.end(&change)
 		if r.err != nil {
@@ -140,22 +139,6 @@ func checkBlockAccessChanges(r *rlpReader, maxIndex uint64, value changeValue) e
 		lastIndex = index
 	}
 	return r.err
-}
-
-// checkCodeChange checks the bytecode and optional code hash of a CodeChange.
-func checkCodeChange(r *rlpReader) {
-	bytecode := r.bytes()
-	if !r.more() {
-		return
-	}
-	hash := r.fixed(length.Hash)
-	switch {
-	case r.err != nil:
-	case len(bytecode) != 0:
-		r.err = fmt.Errorf("%w: adopted code change contains bytecode", ErrInvalidBlockAccessList)
-	case bytes.Equal(hash, empty.CodeHash[:]):
-		r.err = fmt.Errorf("%w: cannot adopt the empty code hash", ErrInvalidBlockAccessList)
-	}
 }
 
 // compareRLPInts compares the contents of two canonical RLP integers.
