@@ -39,7 +39,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/coder/websocket"
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/pool"
