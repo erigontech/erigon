@@ -81,7 +81,7 @@ func (v TxnInclusionVerifier) VerifyTxnsInclusion(
 	err := errors.New("txns not found in block")
 	inclusionHashes.Each(func(txnHash common.Hash) bool {
 		err = fmt.Errorf("%w: %s", err, txnHash)
-		return true // continue
+		return false
 	})
 	return err
 }

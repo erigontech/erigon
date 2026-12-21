@@ -200,15 +200,14 @@ func (s *Server) serveSingleRequest(ctx context.Context, codec ServerCodec, stre
 	return nil
 }
 
-// Stop stops reading new requests, waits for stopPendingRequestTimeout to allow pending
-// requests to finish, then closes all codecs which will cancel pending requests and
+// Stop stops reading new requests and closes all codecs, which cancels pending requests and
 // subscriptions.
 func (s *Server) Stop() {
 	if s.run.CompareAndSwap(true, false) {
 		s.logger.Info("RPC server shutting down")
 		s.codecs.Each(func(c ServerCodec) bool {
 			c.Close()
-			return true
+			return false
 		})
 	}
 }
