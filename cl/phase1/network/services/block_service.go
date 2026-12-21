@@ -824,10 +824,8 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 			}
 		}
 	}
-	for i := range msg.Block.Body.AttesterSlashings.Len() {
-		if b.forkchoiceStore.AttesterSlashingOversized(msg.Block.Body.AttesterSlashings.Get(i), msg.Block.Slot) {
-			return forkchoice.ErrAttesterSlashingOversized
-		}
+	if forkchoice.HasAttesterSlashings(msg.Block) && b.forkchoiceStore.RejectsAttesterSlashings(msg.Block.Slot) {
+		return forkchoice.ErrAttesterSlashingsDisabled
 	}
 	if msg.Block.ProposerIndex != validationContext.expectedProposer {
 		return fmt.Errorf("block proposer index %d does not match expected proposer %d", msg.Block.ProposerIndex, validationContext.expectedProposer)

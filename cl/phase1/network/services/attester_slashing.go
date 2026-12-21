@@ -39,8 +39,5 @@ func (s *attesterSlashingService) DecodeGossipMessage(_ peer.ID, data []byte, ve
 }
 
 func (s *attesterSlashingService) ProcessMessage(ctx context.Context, subnet *uint64, msg *cltypes.AttesterSlashing) error {
-	if s.forkchoiceStore.AttesterSlashingOversized(msg, s.forkchoiceStore.Slot()) {
-		return ErrIgnore
-	}
 	return s.forkchoiceStore.OnAttesterSlashing(msg, false)
 }

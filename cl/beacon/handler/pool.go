@@ -372,8 +372,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttesterSlashings(w http.ResponseWriter,
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	if a.forkchoiceStore.AttesterSlashingOversized(req, a.forkchoiceStore.Slot()) {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("attester slashing lists more than one attesting index in an attestation, which exceeds the EIP-8560 limit")).WriteTo(w)
+	if a.forkchoiceStore.RejectsAttesterSlashings(a.forkchoiceStore.Slot()) {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, forkchoice.ErrAttesterSlashingsDisabled).WriteTo(w)
 		return
 	}
 	if err := a.forkchoiceStore.OnAttesterSlashing(req, false); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {

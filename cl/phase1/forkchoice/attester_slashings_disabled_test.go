@@ -1,0 +1,132 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package forkchoice
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+)
+
+func singleIndexAttesterSlashing() *cltypes.AttesterSlashing {
+	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
+	slashing.Attestation_1.AttestingIndices.Append(1)
+	slashing.Attestation_2.AttestingIndices.Append(1)
+	return slashing
+}
+
+func newAttesterSlashingsDisabledTestStore(t *testing.T, gloasEpoch uint64) *ForkChoiceStore {
+	t.Helper()
+	store, _ := newHeadSnapshotTestStore()
+	store.beaconCfg.GloasForkEpoch = gloasEpoch
+	store.beaconCfg.InitializeForkSchedule()
+	return store
+}
+
+func newBlockWithAttesterSlashing(store *ForkChoiceStore, version clparams.StateVersion, slot uint64, slashings int) *cltypes.SignedBeaconBlock {
+	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, version)
+	block.Block.Slot = slot
+	for range slashings {
+		block.Block.Body.AttesterSlashings.Append(singleIndexAttesterSlashing())
+	}
+	return block
+}
+
+func TestRejectsAttesterSlashings(t *testing.T) {
+	store := newAttesterSlashingsDisabledTestStore(t, 2)
+	slotsPerEpoch := store.beaconCfg.SlotsPerEpoch
+
+	for _, test := range []struct {
+		name   string
+		slot   uint64
+		accept bool
+		want   bool
+	}{
+		{name: "slot before Gloas", slot: 2*slotsPerEpoch - 1},
+		{name: "first Gloas slot", slot: 2 * slotsPerEpoch, want: true},
+		{name: "later Gloas slot", slot: 4 * slotsPerEpoch, want: true},
+		{name: "enforcement off", slot: 2 * slotsPerEpoch, accept: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store.acceptAttesterSlashings = test.accept
+			require.Equal(t, test.want, store.RejectsAttesterSlashings(test.slot))
+		})
+	}
+}
+
+func TestBlockAdmissionAttesterSlashings(t *testing.T) {
+	const blockSlot = 12 // above the finalized slot 0 and at the store slot
+	for _, test := range []struct {
+		name         string
+		gloasEpoch   uint64
+		version      clparams.StateVersion
+		slashings    int
+		accept       bool
+		storeAtGloas bool
+		rejected     bool
+	}{
+		{name: "Gloas block with a slashing", version: clparams.GloasVersion, slashings: 1, rejected: true},
+		{name: "Gloas block without slashings", version: clparams.GloasVersion},
+		{name: "enforcement off", version: clparams.GloasVersion, slashings: 1, accept: true},
+		{name: "pre-Gloas block while the store is in Gloas", gloasEpoch: 1, version: clparams.FuluVersion, slashings: 1, storeAtGloas: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := newAttesterSlashingsDisabledTestStore(t, test.gloasEpoch)
+			store.acceptAttesterSlashings = test.accept
+			if test.storeAtGloas {
+				store.timeMs.Store(slotStartTimeMs(store, test.gloasEpoch*store.beaconCfg.SlotsPerEpoch))
+			}
+			block := newBlockWithAttesterSlashing(store, test.version, blockSlot, test.slashings)
+
+			store.mu.RLock()
+			_, _, err := store.validateBlockAdmissionLocked(block, false, false)
+			store.mu.RUnlock()
+
+			if test.rejected {
+				require.ErrorIs(t, err, ErrBlockInvalid)
+				require.ErrorIs(t, err, ErrAttesterSlashingsDisabled)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestOnBlockRejectsAttesterSlashings(t *testing.T) {
+	store := newAttesterSlashingsDisabledTestStore(t, 0)
+	block := newBlockWithAttesterSlashing(store, clparams.GloasVersion, 12, 1)
+
+	err := store.OnBlock(context.Background(), block, false, false, false)
+
+	require.ErrorIs(t, err, ErrAttesterSlashingsDisabled)
+}
+
+func TestAttesterSlashingsAtFinalizedHorizonIsNoOp(t *testing.T) {
+	store := newAttesterSlashingsDisabledTestStore(t, 0)
+	block := newBlockWithAttesterSlashing(store, clparams.GloasVersion, 0, 1)
+
+	store.mu.RLock()
+	_, _, err := store.validateBlockAdmissionLocked(block, false, false)
+	store.mu.RUnlock()
+	require.ErrorIs(t, err, errBlockAtFinalizedHorizon)
+
+	require.NoError(t, store.OnBlock(context.Background(), block, false, false, false))
+}

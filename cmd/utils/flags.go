@@ -1001,9 +1001,9 @@ var (
 		Usage: "Enable caplin validator monitoring metrics",
 		Value: false,
 	}
-	CaplinAttesterSlashingLimitDisableFlag = cli.BoolFlag{
-		Name:  "caplin.attester-slashing-limit.disable",
-		Usage: "disable EIP-8560 enforcement: accept blocks and attester slashings with more than one attesting index per attestation",
+	CaplinAcceptAttesterSlashingsFlag = cli.BoolFlag{
+		Name:  "caplin.accept-attester-slashings",
+		Usage: "Accept attester slashings from Gloas on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.",
 	}
 	CaplinPayloadPreparationDisableFlag = cli.BoolFlag{
 		Name:  "caplin.payload-preparation.disable",
@@ -1882,7 +1882,7 @@ func setBeaconAPI(ctx *cli.Command, cfg *ethconfig.Config) error {
 }
 
 func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
-	cfg.CaplinConfig.DisableAttesterSlashingLimit = ctx.Bool(CaplinAttesterSlashingLimitDisableFlag.Name)
+	cfg.CaplinConfig.AcceptAttesterSlashings = ctx.Bool(CaplinAcceptAttesterSlashingsFlag.Name)
 	cfg.CaplinConfig.EnableEngineAPI = ctx.Bool(CaplinUseEngineApiFlag.Name)
 	cfg.CaplinConfig.DisableIPBlockLimits = ctx.Bool(CaplinIPBlockLimitsDisableFlag.Name)
 	trustedCIDRs := ctx.StringSlice(CaplinIPBlockLimitsTrustedCIDRsFlag.Name)

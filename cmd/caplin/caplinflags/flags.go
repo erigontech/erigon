@@ -41,7 +41,7 @@ var CliFlags = []cli.Flag{
 	&utils.BeaconApiAllowCredentialsFlag,
 	&utils.BeaconApiPreserveGraffitiFlag,
 	&utils.CaplinPayloadPreparationDisableFlag,
-	&utils.CaplinAttesterSlashingLimitDisableFlag,
+	&utils.CaplinAcceptAttesterSlashingsFlag,
 	&utils.BeaconApiAllowMethodsFlag,
 	&utils.BeaconApiAllowOriginsFlag,
 	&utils.CaplinCheckpointSyncUrlFlag,

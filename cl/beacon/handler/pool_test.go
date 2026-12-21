@@ -42,6 +42,7 @@ import (
 	clgossip "github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	mock_services2 "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
@@ -1889,15 +1890,15 @@ func TestPoolSyncCommitteesPublishesTheLastSlotOfAPeriodOnTheNextCommitteeSubnet
 	require.Equal(t, []string{clgossip.TopicNameSyncCommittee(1)}, topics)
 }
 
-func TestPoolAttesterSlashingRefusesOversizedSlashing(t *testing.T) {
+func TestPoolAttesterSlashingRefusesSlashingFromGloas(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		oversizedFromSlot uint64
-		status            int
-		pooled            int
+		name            string
+		rejectsFromSlot uint64
+		status          int
+		pooled          int
 	}{
-		{name: "oversized", oversizedFromSlot: 50, status: http.StatusBadRequest},
-		{name: "limit starts after the store slot", oversizedFromSlot: 101, status: http.StatusOK, pooled: 1},
+		{name: "disabled", rejectsFromSlot: 50, status: http.StatusBadRequest},
+		{name: "rule starts after the store slot", rejectsFromSlot: 101, status: http.StatusOK, pooled: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -1905,19 +1906,23 @@ func TestPoolAttesterSlashingRefusesOversizedSlashing(t *testing.T) {
 			clock.EXPECT().GetCurrentEpoch().Return(uint64(0))
 			slashing := cltypes.NewAttesterSlashing(clparams.Phase0Version)
 			slashing.Attestation_1.AttestingIndices.Append(1)
-			slashing.Attestation_1.AttestingIndices.Append(2)
+			slashing.Attestation_2.AttestingIndices.Append(1)
 			store := mock_services2.NewForkChoiceStorageMock(t)
 			store.Pool = pool.NewOperationsPool(&clparams.MainnetBeaconConfig)
 			store.SlotVal = 100
-			store.AttesterSlashingOversizedFn = func(_ *cltypes.AttesterSlashing, slot uint64) bool {
-				return slot >= tc.oversizedFromSlot
+			store.RejectsAttesterSlashingsFn = func(slot uint64) bool {
+				return slot >= tc.rejectsFromSlot
 			}
+			publisher := gossip_mock.NewMockGossip(ctrl)
+			publisher.EXPECT().Publish(gomock.Any(), clgossip.TopicNameAttesterSlashing, gomock.Any()).Return(nil).Times(tc.pooled)
 			handler := &ApiHandler{
 				logger:          log.Root(),
 				beaconChainCfg:  &clparams.MainnetBeaconConfig,
 				ethClock:        clock,
 				forkchoiceStore: store,
 				operationsPool:  store.Pool,
+				sentinel:        &nonNilSentinelClient{},
+				gossipManager:   publisher,
 			}
 			body, err := json.Marshal(slashing)
 			require.NoError(t, err)
@@ -1929,7 +1934,7 @@ func TestPoolAttesterSlashingRefusesOversizedSlashing(t *testing.T) {
 			require.Equal(t, tc.status, recorder.Code)
 			require.Len(t, store.Pool.AttesterSlashingsPool.Raw(), tc.pooled)
 			if tc.status == http.StatusBadRequest {
-				require.Contains(t, recorder.Body.String(), "more than one attesting index")
+				require.Contains(t, recorder.Body.String(), forkchoice.ErrAttesterSlashingsDisabled.Error())
 			}
 		})
 	}
