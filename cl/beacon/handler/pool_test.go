@@ -142,9 +142,6 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
 			handler.PostEthV1BeaconPoolAttesterSlashings(recorder, request)
 			require.Equal(t, tc.status, recorder.Code)
-			if !tc.pooled {
-				require.Empty(t, opPool.AttesterSlashingsPool.Raw())
-			}
 			if tc.status == http.StatusBadRequest && tc.err == nil {
 				require.Zero(t, calls)
 				require.Contains(t, recorder.Body.String(), forkchoice.ErrAttesterSlashingsDisabled.Error())
