@@ -36,3 +36,12 @@ func TestVerifyTxnsOrderedInclusionReportsMissingTxnIndexes(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "txns missing")
 }
+
+func TestVerifyTxnsInclusionNamesEveryMissingTxn(t *testing.T) {
+	verifier := NewTxnInclusionVerifier(nil)
+	payload := &enginetypes.ExecutionPayload{}
+	first, second := common.HexToHash("0x01"), common.HexToHash("0x02")
+	err := verifier.VerifyTxnsInclusion(t.Context(), payload, first, second)
+	require.ErrorContains(t, err, first.String())
+	require.ErrorContains(t, err, second.String())
+}
