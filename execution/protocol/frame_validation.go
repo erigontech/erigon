@@ -367,8 +367,20 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 	case vm.BLOCKHASH, vm.COINBASE, vm.NUMBER, vm.SLOTNUM, vm.DIFFICULTY, vm.GASLIMIT,
 		vm.GASPRICE, vm.BASEFEE, vm.BLOBBASEFEE,
 		vm.BALANCE, vm.SELFBALANCE,
-		vm.INVALID, vm.SELFDESTRUCT, vm.SETSELFDELEGATE:
+		vm.INVALID, vm.SELFDESTRUCT:
 		banned = true
+	case vm.SETSELFDELEGATE:
+		// Banned except while tx.sender is being created inside the first deploy
+		// frame, where installing the sender's code is the purpose of the frame.
+		banned = true
+		if deploying && scope.Address().Value() == ctx.Transaction.SenderAddress {
+			created, err := v.evm.TransactionState().IsBeingCreated(scope.Address())
+			if err != nil {
+				v.fail(err)
+				return
+			}
+			banned = !created
+		}
 	case vm.TIMESTAMP:
 		frame := &ctx.Transaction.Frames[ctx.Index]
 		banned = !frame.IsExpiryVerifier() || scope.Address().Value() != types.FrameExpiryVerifier || !bytes.Equal(scope.Code(), frameExpiryCode)

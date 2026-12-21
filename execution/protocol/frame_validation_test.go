@@ -579,3 +579,36 @@ func TestFrameValidationAllowsECDSADisabledSenderAndFixedHelper(t *testing.T) {
 	_, err = ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "delegated validation target")
 }
+
+func TestFrameValidationAllowsSetSelfDelegateDeployingSender(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	factory := common.HexToAddress("0x2000")
+	wallet := accounts.InternAddress(common.HexToAddress("0x4000"))
+	// The sender's initcode installs an ECDSA-disabled delegation to the wallet.
+	initcode := program.New().Push(wallet.Value()).Op(vm.SETSELFDELEGATE).Bytes()
+	tx.SenderAddress = types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initcode)))
+	from := accounts.InternAddress(factory)
+	require.NoError(t, ts.SetBalance(accounts.InternAddress(tx.SenderAddress), *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetNonce(from, 1, tracing.NonceChangeUnspecified))
+	// Once deployed, the sender follows its delegation to the wallet, which approves.
+	require.NoError(t, ts.SetCode(wallet, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeContractCreation))
+	factoryCode := program.New().Mstore(initcode, 0).Push0().Push(len(initcode)).Push0().Push0().Op(vm.CREATE2, vm.POP, vm.STOP)
+	require.NoError(t, ts.SetCode(from, factoryCode.Bytes(), tracing.CodeChangeUnspecified))
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameDefault, Target: &factory, Limits: mdgas.MdGas{Execution: 80_000, State: 400_000}},
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 20_000}},
+	}
+	result, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
+	require.Equal(t, tx.SenderAddress, result.Payer)
+}
+
+func TestFrameValidationRejectsSetSelfDelegateDeployingNonSender(t *testing.T) {
+	evm, tx, _ := frameFactoryTestEnv(t, vm.CREATE2, 0)
+	// The deploy frame runs SETSELFDELEGATE with the factory, not tx.sender, as the
+	// execution-context address, so the deploy-frame exception does not apply.
+	prependCode(t, evm.TransactionState(), common.HexToAddress("0x2000"), program.New().Push0().Op(vm.SETSELFDELEGATE).Bytes())
+	_, err := ValidateFrameTransaction(evm, tx)
+	require.ErrorContains(t, err, "opcode SETSELFDELEGATE is not allowed in frame validation")
+}
