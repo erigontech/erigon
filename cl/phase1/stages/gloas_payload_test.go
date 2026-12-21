@@ -1095,7 +1095,6 @@ func TestChainTipGapDownloadPartRecoversTheAnchorEnvelope(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, _, _ := newAnchorGateFixture(t)
-			f.cfg.caplinConfig.DisabledCheckpointSync = true
 			fork := f.full
 			if tc.empty {
 				fork = f.empty

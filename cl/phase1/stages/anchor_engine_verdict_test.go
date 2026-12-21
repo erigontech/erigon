@@ -44,6 +44,17 @@ func answerWith(status execution_client.PayloadStatus, err error) func(context.C
 	}
 }
 
+// validatedAfterFetchDeadline answers VALID only after fetchDeadline has passed, so a test can show that payload
+// validation does not run under the fetch deadline.
+func validatedAfterFetchDeadline(fetchDeadline time.Duration) func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+	return func(ctx context.Context, _ *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
+		if err := common.Sleep(ctx, 2*fetchDeadline); err != nil {
+			return execution_client.PayloadStatusNone, err
+		}
+		return execution_client.PayloadStatusValidated, nil
+	}
+}
+
 func requireNoAnchorVerdict(t *testing.T, store *forkchoice.ForkChoiceStore, root common.Hash) {
 	t.Helper()
 	require.False(t, store.HasEnvelope(root))

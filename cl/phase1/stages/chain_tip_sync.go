@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -459,7 +460,7 @@ type chainTipGap struct {
 	searchParts   int
 	pendingParts  int
 	flushFails    int // consecutive parts that could not flush their payloads
-	envelopeFails int // the parts whose fetch of the fork parent's envelope failed
+	envelopeFails int // the parts that could not recover the fork parent's envelope
 }
 
 // Partial answers from one peer can advance the search without proving a link.
@@ -468,8 +469,8 @@ const chainTipGapSearchParts = 3
 // A queued envelope can wait for columns independently of failed fetches.
 const chainTipGapPendingParts = 3
 
-// chainTipGapEnvelopeFails is the number of parts whose fetch of the fork parent's envelope failed, after which a gap
-// ends as unlinked.
+// chainTipGapEnvelopeFails is the number of parts that could not recover the fork parent's envelope, after which a gap
+// ends.
 const chainTipGapEnvelopeFails = 3
 
 // A failed flush leaves the cursor in place. Replaying a known prefix can
@@ -521,11 +522,7 @@ func endChainTipGap(cfg *Cfg, unlinked bool) {
 	slot := max(cfg.ethClock.GetCurrentSlot(), cfg.chainTipGapRetrySlot)
 	slotsPerEpoch := cfg.beaconCfg.SlotsPerEpoch
 	cfg.chainTipGapRetrySlot = slot + slotsPerEpoch
-	for peer, retry := range cfg.chainTipGapPeerRetrySlot {
-		if retry <= slot {
-			delete(cfg.chainTipGapPeerRetrySlot, peer)
-		}
-	}
+	maps.DeleteFunc(cfg.chainTipGapPeerRetrySlot, func(_ string, retry uint64) bool { return retry <= slot })
 	if unlinked {
 		if cfg.chainTipGapPeerRetrySlot == nil {
 			cfg.chainTipGapPeerRetrySlot = make(map[string]uint64)
@@ -654,10 +651,10 @@ func waitForForkParentEnvelope(ctx context.Context, cfg *Cfg, root common.Hash) 
 		if next.IsZero() || cfg.forkChoice.HasEnvelope(root) {
 			return nil
 		}
-		select {
-		case <-waitCtx.Done():
-		case <-time.After(time.Until(next)):
-		}
+		_ = common.Sleep(waitCtx, time.Until(next))
+	}
+	if cfg.forkChoice.HasEnvelope(root) {
+		return nil
 	}
 	return errForkParentEnvelopePending
 }

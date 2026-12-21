@@ -252,7 +252,8 @@ func chainTipGapPart(ctx context.Context, logger log.Logger, cfg *Cfg) bool {
 				break
 			}
 			logger.Info("[Caplin] Forward sync: the envelope of the fork block's parent of a chain-tip gap stays missing", "orphanSlot", gap.slot, "err", err)
-			endChainTipGap(cfg, true)
+			// An engine without an answer does not show that the peer served an unlinked branch.
+			endChainTipGap(cfg, !errors.Is(err, forkchoice.ErrNewPayloadNoStatus))
 		}
 		return false
 	}
@@ -612,11 +613,6 @@ func ensureAnchorEnvelopeOnce(fetchCtx, ctx context.Context, cfg *Cfg, child *cl
 	if anchorBlockPredatesGloas(anchorState) {
 		return nil
 	}
-	return recoverAnchorEnvelope(fetchCtx, ctx, cfg, anchorState, child)
-}
-
-func recoverAnchorEnvelope(fetchCtx, ctx context.Context, cfg *Cfg, anchorState *state.CachingBeaconState, child *cltypes.SignedBeaconBlock) error {
-	anchorRoot, anchorSlot := cfg.forkChoice.AnchorRoot(), cfg.forkChoice.AnchorSlot()
 	bid := anchorState.GetLatestExecutionPayloadBid()
 	if bid == nil {
 		return nil
