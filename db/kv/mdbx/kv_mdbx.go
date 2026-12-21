@@ -469,7 +469,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		buckets:      kv.TableCfg{},
 		txSize:       dirtyPagesLimit * opts.pageSize.Bytes(),
 		roTxsLimiter: opts.roTxsLimiter,
-		roTxPool:     make(chan *mdbx.Txn, roTxPoolSize),
+		roTxPool:     newRoTxPool(roTxPoolSize, runtime.GOMAXPROCS(0)),
 
 		txsCountMutex:         txsCountMutex,
 		txsAllDoneOnCloseCond: sync.NewCond(txsCountMutex),
@@ -568,7 +568,7 @@ type MdbxKV struct {
 	buckets      kv.TableCfg
 	roTxsLimiter *semaphore.Weighted // does limit amount of concurrent Ro transactions - in most casess runtime.NumCPU() is good value for this channel capacity - this channel can be shared with other components (like Decompressor)
 	// roTxPool holds reset read txns: Renew reuses their bound reader slot, BeginTxn locks the reader table to bind one.
-	roTxPool chan *mdbx.Txn
+	roTxPool roTxPool
 	opts     MdbxOpts
 	txSize   uint64
 	closed   atomic.Bool
@@ -577,7 +577,8 @@ type MdbxKV struct {
 	syncerStop chan struct{}
 	syncerDone chan struct{} // nil when no background sync runs; closed when it has returned
 
-	txsCount              uint
+	// txsCount is atomic so BeginRo and Rollback take no lock.
+	txsCount              atomic.Int64
 	txsCountMutex         *sync.Mutex
 	txsAllDoneOnCloseCond *sync.Cond
 
@@ -664,15 +665,14 @@ type liveTxInfo struct {
 	stack    string
 }
 
+// trackTxBegin counts the tx before it checks closed, so Close either sees the count or the tx sees closed.
 func (db *MdbxKV) trackTxBegin() bool {
-	db.txsCountMutex.Lock()
-	defer db.txsCountMutex.Unlock()
-
-	isOpen := !db.closed.Load()
-	if isOpen {
-		db.txsCount++
+	db.txsCount.Add(1)
+	if db.closed.Load() {
+		db.trackTxEnd()
+		return false
 	}
-	return isOpen
+	return true
 }
 
 // registerLiveTx records an open chaindata tx with its stack so concurrent-tx
@@ -698,7 +698,7 @@ func (db *MdbxKV) registerLiveTx(tx *MdbxTx, readOnly bool) {
 		openedAt: openedAt,
 		stack:    stack,
 	}
-	count := db.txsCount
+	count := db.txsCount.Load()
 	db.txsCountMutex.Unlock()
 
 	db.log.Trace("MDBX_TX_OPEN", "id", id, "kind", kind, "count", count, "stack", stack)
@@ -715,7 +715,7 @@ func (db *MdbxKV) unregisterLiveTx(tx *MdbxTx, event string) {
 	if ok {
 		delete(db.liveTxs, tx)
 	}
-	count := db.txsCount
+	count := db.txsCount.Load()
 	db.txsCountMutex.Unlock()
 
 	if !ok {
@@ -752,21 +752,18 @@ func (db *MdbxKV) dumpConcurrentTxs(committer *MdbxTx) {
 }
 
 func (db *MdbxKV) hasTxsAllDoneAndClosed() bool {
-	return (db.txsCount == 0) && db.closed.Load()
+	return (db.txsCount.Load() == 0) && db.closed.Load()
 }
 
 func (db *MdbxKV) trackTxEnd() {
-	db.txsCountMutex.Lock()
-	defer db.txsCountMutex.Unlock()
-
-	if db.txsCount > 0 {
-		db.txsCount--
-	} else {
+	n := db.txsCount.Add(-1)
+	if n < 0 {
 		panic("MdbxKV: unmatched trackTxEnd")
 	}
-
-	if db.hasTxsAllDoneAndClosed() {
+	if n == 0 && db.closed.Load() {
+		db.txsCountMutex.Lock()
 		db.txsAllDoneOnCloseCond.Signal()
+		db.txsCountMutex.Unlock()
 	}
 }
 
@@ -876,37 +873,76 @@ func (db *MdbxKV) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 }
 
 func (db *MdbxKV) beginRoTxn() (*mdbx.Txn, error) {
-	select {
-	case tx := <-db.roTxPool:
+	if tx := db.roTxPool.get(); tx != nil {
 		if err := tx.Renew(); err == nil {
 			return tx, nil
 		}
 		tx.Abort()
-	default:
 	}
 	return db.env.BeginTxn(nil, mdbx.Readonly)
 }
 
 func (db *MdbxKV) drainRoTxPool() {
-	for {
-		select {
-		case tx := <-db.roTxPool:
-			tx.Abort()
-		default:
-			return
-		}
+	for tx := db.roTxPool.get(); tx != nil; tx = db.roTxPool.get() {
+		tx.Abort()
 	}
 }
 
 func (db *MdbxKV) releaseRoTxn(tx *mdbx.Txn) {
-	if cap(db.roTxPool) > 0 && tx.Reset() == nil {
+	if len(db.roTxPool) > 0 && tx.Reset() == nil && db.roTxPool.put(tx) {
+		return
+	}
+	tx.Abort()
+}
+
+// roTxPool is sharded by P because one channel serializes every BeginRo and Rollback on its lock.
+// A probe of an empty (get) or full (put) shard takes no lock.
+type roTxPool []chan *mdbx.Txn
+
+//go:linkname procPin runtime.procPin
+func procPin() int
+
+//go:linkname procUnpin runtime.procUnpin
+func procUnpin()
+
+// currentP is the id of the P this goroutine runs on; it may be stale by the time it is used.
+func currentP() int {
+	id := procPin()
+	procUnpin()
+	return id
+}
+
+func newRoTxPool(size, shards int) roTxPool {
+	shards = min(shards, size)
+	p := make(roTxPool, shards)
+	for i := range p {
+		p[i] = make(chan *mdbx.Txn, size/shards)
+	}
+	return p
+}
+
+func (p roTxPool) get() *mdbx.Txn {
+	start := currentP()
+	for i := range p {
 		select {
-		case db.roTxPool <- tx:
-			return
+		case tx := <-p[(start+i)%len(p)]:
+			return tx
 		default:
 		}
 	}
-	tx.Abort()
+	return nil
+}
+
+func (p roTxPool) put(tx *mdbx.Txn) bool {
+	start := currentP()
+	for i := range p {
+		select {
+		case p[(start+i)%len(p)] <- tx:
+			return true
+		default:
+		}
+	}
+	return false
 }
 
 func (db *MdbxKV) BeginRw(ctx context.Context) (kv.RwTx, error) {
@@ -1426,7 +1462,7 @@ func (tx *MdbxTx) Commit() error {
 	// investigating GC / openTxs behavior. Gated behind the same env var so
 	// production runs don't get a log line per chaindata commit.
 	if mdbxTraceTx && tx.db.opts.label == dbcfg.ChainDB {
-		openTxs := tx.db.txsCount
+		openTxs := tx.db.txsCount.Load()
 		tx.db.opts.log.Info(
 			"[mdbx] commit",
 			"whole", latency.Whole,
