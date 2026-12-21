@@ -163,7 +163,7 @@ func TestVersionedRead_B_WarmStorageReadReturnsReadSetTuple(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ts.warmReadable(addr), "fast path is armed")
 
-	v, source, gotVersion, clean, err := readStateForSet(ts, addr, key)
+	v, source, gotVersion, clean, err := readStateForSet(ts, addr, key, false)
 	require.NoError(t, err)
 	assert.EqualValues(t, 99, v.Uint64())
 	assert.Equal(t, MapRead, source)

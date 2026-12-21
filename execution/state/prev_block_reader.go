@@ -86,6 +86,10 @@ func (o *PrevBlockReader) ReadAccountStorage(a accounts.Address, k accounts.Stor
 	return o.chain.ReadAccountStorage(a, k)
 }
 
+func (o *PrevBlockReader) ReadAccountStorageForWrite(a accounts.Address, k accounts.StorageKey) (uint256.Int, bool, error) {
+	return readAccountStorageForWrite(o.chain, a, k)
+}
+
 // ReadAccountCodeSegmentTo reads a segment only when no prior block is layered over the base reader.
 func (o *PrevBlockReader) ReadAccountCodeSegmentTo(a accounts.Address, from uint64, dst []byte) (bool, error) {
 	if segmentReader, ok := o.chain.(codeSegmentReader); ok {

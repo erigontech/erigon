@@ -1427,7 +1427,7 @@ type getLatestOptions struct {
 	codeHash    []byte
 	buf         []byte
 	hashFromMem bool
-	noFill      bool // decode the code into buf and leave the cache as it is
+	noFill      bool // leave the cache as it is; a code read decodes into buf
 }
 
 // getLatest is the read implementation. wm is the caller's lock-free

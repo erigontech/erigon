@@ -462,6 +462,7 @@ type GetLatestOptions struct {
 	maxStep     Step
 	hasMaxStep  bool
 	branchCache bool
+	noCacheFill bool
 	buf         []byte
 }
 
@@ -490,6 +491,14 @@ func (opts GetLatestOptions) WithBranchCache() GetLatestOptions {
 	opts.branchCache = true
 	return opts
 }
+
+// WithoutCacheFill reads past the shared state cache without adding the value to it.
+func (opts GetLatestOptions) WithoutCacheFill() GetLatestOptions {
+	opts.noCacheFill = true
+	return opts
+}
+
+func (opts GetLatestOptions) NoCacheFill() bool { return opts.noCacheFill }
 
 func (opts GetLatestOptions) Metrics() (GetLatestMetrics, time.Time) {
 	return opts.metrics, opts.start

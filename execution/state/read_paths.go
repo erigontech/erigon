@@ -27,7 +27,7 @@ const originIndex = -2
 // originStorageDirect reads a storage slot's pre-block origin value straight from the
 // state reader, no stateObject. A contract this tx created (own CreateContract cell)
 // has fresh storage, so a cold slot reads zero rather than a prior incarnation's value.
-func (ts *TransactionState) originStorageDirect(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error) {
+func (ts *TransactionState) originStorageDirect(addr accounts.Address, key accounts.StorageKey, forWrite bool) (uint256.Int, error) {
 	if cc, ok := ts.ownCreateContract(addr); ok && cc {
 		return uint256.Int{}, nil
 	}
@@ -38,7 +38,14 @@ func (ts *TransactionState) originStorageDirect(addr accounts.Address, key accou
 	if dbg.KVReadLevelledMetrics {
 		readStart = time.Now()
 	}
-	res, ok, err := ts.stateReader.ReadAccountStorage(addr, key)
+	var res uint256.Int
+	var ok bool
+	var err error
+	if forWrite {
+		res, ok, err = readAccountStorageForWrite(ts.stateReader, addr, key)
+	} else {
+		res, ok, err = ts.stateReader.ReadAccountStorage(addr, key)
+	}
 	if dbg.KVReadLevelledMetrics {
 		ts.storageReadDuration += time.Since(readStart)
 	}
@@ -177,6 +184,8 @@ const (
 // the typed extraction and records the read via ReadSet.SetX when r.recordVR is true.
 type readPathResult struct {
 	outcome readPathOutcome
+
+	forWrite bool // input: a cold storage read is for a write, see storageWriteReader
 
 	// Per-typed write pointers (only the read path's is set on outcomeWriteSetHit)
 	// avoid the any-boxing a single AnyVersionedWrite field would force on the hot path.
@@ -675,7 +684,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		var err error
 		switch path {
 		case StoragePath:
-			r.mapStorageVal, err = s.originStorageDirect(addr, key)
+			r.mapStorageVal, err = s.originStorageDirect(addr, key, r.forWrite)
 		case CodePath:
 			r.mapCodeVal, err = s.originCodeDirect(addr)
 		case CodeSizePath:
@@ -1434,25 +1443,17 @@ func refreshCodeHash(s *TransactionState, addr accounts.Address, currentHash acc
 	}
 }
 
-// readState reads a storage slot; it is readStateForSet without the
-// SetState-only "clean" bool.
-func readState(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, error) {
-	v, source, version, _, err := readStateForSet(s, addr, key)
-	return v, source, version, err
-}
-
-// readStateForSet is the SetState-specific variant.  Returns the
-// additional "clean" bool (the second return of stateObject.GetState),
-// which SetState uses to decide between deleting vs. updating the
-// versioned write on revert.
-func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, bool, error) {
+// readStateForSet reads a storage slot. The extra "clean" bool (the second
+// return of stateObject.GetState) tells SetState whether to delete or update
+// the versioned write on revert.
+func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.StorageKey, forWrite bool) (uint256.Int, ReadSource, Version, bool, error) {
 	if vw, ok := s.writes.GetStorage(addr, key); ok {
 		return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, false, nil
 	}
 	if tr, ok := s.reads.GetStorage(addr, key); ok && warmSource(tr.Source) {
 		return tr.Val, tr.Source, tr.Version, true, nil
 	}
-	var r readPathResult
+	r := readPathResult{forWrite: forWrite}
 	readCore(s, addr, StoragePath, key, false, false, &r)
 	if r.err != nil {
 		return uint256.Int{}, r.source, r.version, false, r.err

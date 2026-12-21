@@ -1210,3 +1210,29 @@ func TestValidationCommitAppliesDeferredBranchUnwind(t *testing.T) {
 	_, _, ok = branches.Get(key)
 	require.False(t, ok, "commit must apply the deferred unwind to the shared branch cache")
 }
+
+func TestReadFill_WithoutCacheFillLeavesCacheAsItIs(t *testing.T) {
+	t.Parallel()
+	db := newTestDb(t, 16)
+	sc := newSmallStateCache()
+	t.Cleanup(sc.Close)
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	sd.BindStateCache(sc)
+	getter := sd.AsGetter(tx)
+
+	skipped, filled := make([]byte, 52), make([]byte, 52)
+	skipped[0], filled[0] = 1, 2
+	_, _, err = getter.GetLatest(kv.StorageDomain, skipped, kv.GetLatestOptions{}.WithoutCacheFill())
+	require.NoError(t, err)
+	_, _, err = getter.GetLatest(kv.StorageDomain, filled, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	_, ok := sc.View(nil).Get(kv.StorageDomain, skipped)
+	require.False(t, ok, "a read without cache fill must not add the value to the state cache")
+	_, ok = sc.View(nil).Get(kv.StorageDomain, filled)
+	require.True(t, ok, "a plain read still fills the state cache")
+}

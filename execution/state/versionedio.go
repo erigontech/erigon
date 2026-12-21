@@ -2153,6 +2153,14 @@ func (vr versionedStateReader) ReadAccountDataForDebug(address accounts.Address)
 }
 
 func (vr versionedStateReader) ReadAccountStorage(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
+	return vr.readAccountStorage(address, key, false)
+}
+
+func (vr versionedStateReader) ReadAccountStorageForWrite(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
+	return vr.readAccountStorage(address, key, true)
+}
+
+func (vr versionedStateReader) readAccountStorage(address accounts.Address, key accounts.StorageKey, forWrite bool) (uint256.Int, bool, error) {
 	if r, ok := vr.reads.GetStorage(address, key); ok {
 		return r.Val, true, nil
 	}
@@ -2165,6 +2173,9 @@ func (vr versionedStateReader) ReadAccountStorage(address accounts.Address, key 
 	}
 
 	if vr.stateReader != nil {
+		if forWrite {
+			return readAccountStorageForWrite(vr.stateReader, address, key)
+		}
 		return vr.stateReader.ReadAccountStorage(address, key)
 	}
 

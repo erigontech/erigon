@@ -994,12 +994,20 @@ func (r *ReaderV3) ReadAccountStorage(address accounts.Address, key accounts.Sto
 	return r.ReadAccountStorageByPlainKey(address, key.Value())
 }
 
+func (r *ReaderV3) ReadAccountStorageForWrite(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
+	return r.readAccountStorage(address, key.Value(), kv.GetLatestOptions{}.WithoutCacheFill())
+}
+
 // ReadAccountStorageByPlainKey is ReadAccountStorage for a slot that is not interned.
 func (r *ReaderV3) ReadAccountStorageByPlainKey(address accounts.Address, keyValue common.Hash) (uint256.Int, bool, error) {
+	return r.readAccountStorage(address, keyValue, kv.GetLatestOptions{})
+}
+
+func (r *ReaderV3) readAccountStorage(address accounts.Address, keyValue common.Hash, opts kv.GetLatestOptions) (uint256.Int, bool, error) {
 	addressValue := address.Value()
 	copy(r.composite[:length.Addr], addressValue[:])
 	copy(r.composite[length.Addr:], keyValue[:])
-	enc, _, err := r.getter.GetLatest(kv.StorageDomain, r.composite[:], kv.GetLatestOptions{})
+	enc, _, err := r.getter.GetLatest(kv.StorageDomain, r.composite[:], opts)
 	if err != nil {
 		return uint256.Int{}, false, err
 	}

@@ -90,7 +90,7 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			current = callContext.slots.val[cached]
 		} else {
 			word := *callContext.Stack.peek()
-			current, _ = ts.GetState(callContext.Address(), slot)
+			current, _ = ts.GetStateForWrite(callContext.Address(), slot)
 			if callContext.slots.on {
 				stamp, _ := ts.ReadStamp()
 				callContext.slots.put(stamp, word, slot, current)

@@ -52,6 +52,19 @@ type StateReader interface {
 	TracePrefix() string
 }
 
+// storageWriteReader reads a slot its caller is about to overwrite. The value stays out of
+// the shared state cache, since the write supersedes it.
+type storageWriteReader interface {
+	ReadAccountStorageForWrite(address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error)
+}
+
+func readAccountStorageForWrite(r StateReader, address accounts.Address, key accounts.StorageKey) (uint256.Int, bool, error) {
+	if w, ok := r.(storageWriteReader); ok {
+		return w.ReadAccountStorageForWrite(address, key)
+	}
+	return r.ReadAccountStorage(address, key)
+}
+
 // CodeByHash is a code store shared across requests. Code is content-addressed, so a reader at
 // any txNum may serve from it.
 type CodeByHash interface {

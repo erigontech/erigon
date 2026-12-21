@@ -165,7 +165,7 @@ func gasSStore(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, mem
 	}
 	value := callContext.Stack.back(1)
 	key := callContext.peekStorageKey(evm)
-	current, _ := evm.TransactionState().GetState(callContext.Address(), key)
+	current, _ := evm.TransactionState().GetStateForWrite(callContext.Address(), key)
 	// The legacy gas metering only takes into consideration the current state
 	// Legacy rules should be applied if we are in Petersburg (removal of EIP-1283)
 	// OR Constantinople is not active
@@ -256,7 +256,7 @@ func gasSStoreEIP2200(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
 	// Gas sentry honoured, do the actual gas calculation based on the stored value
 	value := callContext.Stack.back(1)
 	key := callContext.peekStorageKey(evm)
-	current, _ := evm.TransactionState().GetState(callContext.Address(), key)
+	current, _ := evm.TransactionState().GetStateForWrite(callContext.Address(), key)
 
 	if current.Eq(value) { // noop (1)
 		return mdgas.MdGasCost{Execution: params.SloadGasEIP2200}, nil
