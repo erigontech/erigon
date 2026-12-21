@@ -148,7 +148,8 @@ func framePoolSlotWithInvalidProof(t *testing.T, sender common.Address) *TxnSlot
 	t.Helper()
 	tx := framePoolTransaction(sender, 0, 1, 2)
 	require.NoError(t, tx.Validate())
-	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}
+	claimKey, claimMsg := common.Hash{1}, common.Hash{}
+	claim := types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], claimMsg[:])
 	proof := claim.ProofFrame(make([]byte, crypto.SignatureLength), 3_100)
 	tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 	return framePoolSlotFromTransaction(t, tx)
@@ -202,7 +203,8 @@ func TestFramePoolPrecheckBeforeProofs(t *testing.T) {
 			frame.Frames[0].Limits = tc.limits
 			proofs := make([]types.Frame, tc.proofs)
 			for i := range proofs {
-				proofs[i] = (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}).ProofFrame(nil, 7000)
+				claimKey, claimMsg := common.Hash{1}, common.Hash{}
+				proofs[i] = types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], claimMsg[:]).ProofFrame(nil, 7000)
 			}
 			frame.Frames = slices.Concat(proofs, frame.Frames)
 			var encoded bytes.Buffer
@@ -298,8 +300,10 @@ func TestFramePoolBudgetDoesNotRestrictMinedTransactions(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	signer := crypto.PubkeyToAddress(key.PublicKey)
-	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(signer[:]), Message: common.Hash{1}}
-	sig, err := crypto.Sign(claim.Message[:], key)
+	msg := common.Hash{1}
+	claimKey := common.BytesToHash(signer[:])
+	claim := types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], msg[:])
+	sig, err := crypto.Sign(msg[:], key)
 	require.NoError(t, err)
 	witness := append([]byte{sig[crypto.RecoveryIDOffset]}, sig[:crypto.RecoveryIDOffset]...)
 	frame := framePoolTransaction(sender, 0, 1, 2)
@@ -3166,7 +3170,8 @@ func TestFramePoolExpiry(t *testing.T) {
 					Fees: types.FrameFees{TipCap: *uint256.NewInt(1)},
 				}
 				if tc.withProof {
-					proof := (types.FrameClaim{Verifier: common.Address{9}, Key: common.Hash{1}}).ProofFrame(nil, 5000)
+					claimKey, claimMsg := common.Hash{1}, common.Hash{}
+					proof := types.NewFrameClaim(common.Address{9}, claimKey[:], claimMsg[:]).ProofFrame(nil, 5000)
 					tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 				}
 				tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())

@@ -114,21 +114,39 @@ func opFrameParam(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error
 	return pc, nil, nil
 }
 
+// opHasClaim implements HASCLAIM(verifier, offset, length). It pushes 1 if a
+// proof frame of the transaction proved the claim in memory[offset:offset+length]
+// under verifier, comparing resolved claims byte for byte.
 func opHasClaim(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 	ctx := evm.FrameContext
 	if ctx == nil {
 		return pc, nil, ErrFrameContext
 	}
-	verifier, key, msg := call.Stack.pop2Peek1()
-	found := verifier.BitLen() <= 160 && ctx.HasClaim(types.FrameClaim{
-		Verifier: common.Address(verifier.Bytes20()), Key: common.Hash(key.Bytes32()), Message: common.Hash(msg.Bytes32()),
-	})
+	verifier, offset, size := call.Stack.pop2Peek1()
+	found := false
+	if n, ok := hasClaimLength(size); ok && verifier.BitLen() <= 160 {
+		slice := call.Memory.GetPtr(offset.Uint64(), n)
+		if end, ok := types.FrameClaimLength(slice); ok && uint64(end) == n {
+			claim := types.ResolveFrameClaim(slice, ctx.WideSigningHash)
+			found = ctx.HasClaim(types.FrameClaim{Verifier: common.Address(verifier.Bytes20()), Claim: string(claim)})
+		}
+	}
 	if found {
-		msg.SetOne()
+		size.SetOne()
 	} else {
-		msg.Clear()
+		size.Clear()
 	}
 	return pc, nil, nil
+}
+
+// hasClaimLength reports whether HASCLAIM reads memory: only lengths that
+// can hold a claim do.
+func hasClaimLength(size *uint256.Int) (uint64, bool) {
+	if !size.IsUint64() {
+		return 0, false
+	}
+	n := size.Uint64()
+	return n, n >= types.FrameClaimMinSize && n <= types.FrameClaimMaxSize
 }
 
 func frameDataAt(frames []types.Frame, index *uint256.Int) ([]byte, error) {

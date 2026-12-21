@@ -3132,7 +3132,7 @@ func TestOeTracerCoversInstructionSet(t *testing.T) {
 			ex := tracer.r.VmTrace.Ops[1].Ex
 			require.Len(t, ex.Push, jt[op].NumPush())
 			switch op {
-			case vm.KECCAK256, vm.LOG0, vm.LOG1, vm.LOG2, vm.LOG3, vm.LOG4, vm.RETURN, vm.REVERT, vm.APPROVE:
+			case vm.KECCAK256, vm.LOG0, vm.LOG1, vm.LOG2, vm.LOG3, vm.LOG4, vm.RETURN, vm.REVERT, vm.APPROVE, vm.HASCLAIM:
 				require.Nil(t, ex.Mem)
 			default:
 				require.Equal(t, jt[op].UsesMemory(), ex.Mem != nil)

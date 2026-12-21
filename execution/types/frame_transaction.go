@@ -18,6 +18,8 @@ package types
 
 import (
 	"bytes"
+	"crypto/sha3"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -49,6 +51,7 @@ const (
 	FrameApproveExecution = 2
 	FrameApproveBoth      = 3
 	FrameAtomicBatch      = 4
+	FrameElided           = 0x40
 	FrameMaxCount         = 64
 )
 
@@ -284,8 +287,8 @@ func (tx *FrameTransaction) validateStructure() error {
 			if i > 0 && tx.Frames[i-1].Mode != FrameProof {
 				return fmt.Errorf("invalid frame %d mode or flags: PROOF frames must precede all other modes", i)
 			}
-			if frame.Limits.State != 0 || len(frame.Data) < FrameProofHeaderSize || common.Hash(frame.Data[:length.Hash]) == (common.Hash{}) {
-				return fmt.Errorf("invalid frame %d mode or flags: PROOF requires a nonzero key, a message field and zero state gas", i)
+			if _, ok := FrameClaimLength(frame.Data); !ok || frame.Limits.State != 0 {
+				return fmt.Errorf("invalid frame %d mode or flags: PROOF requires a valid claim with a nonzero key and zero state gas", i)
 			}
 		}
 		if frame.Mode != FrameSender && !frame.Value.IsZero() {
@@ -545,60 +548,39 @@ type frameTxSigHash struct {
 	NonceKeys           FrameNonceKeys
 	Nonce               uint64
 	SenderAddress       *common.Address
-	Frames              []any // *Frame or *proofFrameSigHash
+	Frames              []Frame
 	Fees                *FrameFees
 	BlobVersionedHashes []common.Hash
 }
 
-type proofFrameSigHash struct {
-	Mode   uint8
-	Flags  uint8
-	Target *common.Address `rlp:"nil"`
-	Limits *mdgas.MdGas
-	Value  *uint256.Int
-	Data   proofDataSigHash
-}
-
-type proofDataSigHash struct {
-	Header     []byte
-	WitnessLen uint64
-}
-
-// SigningHash replaces each PROOF frame's data with its claim header and
-// witness length. All other fields keep their wire encoding. This lets a
-// prover compute the signing hash before generating a witness over that hash.
-func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
-	// Hashing can precede validation, so we cannot assume proofs form a prefix.
-	for i := range tx.Frames {
-		if tx.Frames[i].Mode == FrameProof {
-			return tx.signingHashWithProofs()
-		}
+// elided returns the frame as the signature hash preimage commits to it. A
+// PROOF frame keeps its claim, encoded before message substitution, and
+// replaces its proof with uint32be(len(proof)), with FrameElided set. Every
+// other frame, and a frame that is already elided, is hashed unchanged.
+func (frame *Frame) elided() Frame {
+	if frame.Mode != FrameProof || frame.Flags&FrameElided != 0 {
+		return *frame
 	}
-	return prefixedRlpHash(FrameTxType, (*frameTransactionRLP)(tx))
+	claim, proof, _ := frame.proofParts()
+	data := make([]byte, len(claim)+4)
+	copy(data, claim)
+	binary.BigEndian.PutUint32(data[len(claim):], uint32(len(proof)))
+	elided := *frame
+	elided.Flags |= FrameElided
+	elided.Data = data
+	return elided
 }
 
-func (tx *FrameTransaction) signingHashWithProofs() common.Hash {
-	frames := make([]any, len(tx.Frames))
+// SigningPreimage returns FRAME_TX_TYPE || rlp(tx) with each proof elided.
+// Without proof frames it is the full typed transaction.
+func (tx *FrameTransaction) SigningPreimage() []byte {
+	frames := make([]Frame, len(tx.Frames))
 	for i := range tx.Frames {
-		frame := &tx.Frames[i]
-		header, witness, ok := frame.proofParts()
-		if !ok {
-			frames[i] = frame
-			continue
-		}
-		frames[i] = &proofFrameSigHash{
-			Mode:   frame.Mode,
-			Flags:  frame.Flags,
-			Target: frame.Target,
-			Limits: &frame.Limits,
-			Value:  &frame.Value,
-			Data: proofDataSigHash{
-				Header:     header,
-				WitnessLen: uint64(len(witness)),
-			},
-		}
+		frames[i] = tx.Frames[i].elided()
 	}
-	return prefixedRlpHash(FrameTxType, &frameTxSigHash{
+	var buf bytes.Buffer
+	buf.WriteByte(FrameTxType)
+	if err := rlp.Encode(&buf, &frameTxSigHash{
 		ChainID:             &tx.ChainID,
 		NonceKeys:           tx.NonceKeys,
 		Nonce:               tx.Nonce,
@@ -606,5 +588,24 @@ func (tx *FrameTransaction) signingHashWithProofs() common.Hash {
 		Frames:              frames,
 		Fees:                &tx.Fees,
 		BlobVersionedHashes: tx.BlobVersionedHashes,
-	})
+	}); err != nil {
+		panic(err) // encoding in-memory values cannot fail
+	}
+	return buf.Bytes()
+}
+
+// WideSigningHash returns the 40-byte signature hash, compute_sig_hash_40 in
+// EIP-8141: SHAKE256 of the signing preimage with a 320-bit output. A prover can compute it before generating a
+// proof over it, since it commits to each proof's length but not its bytes.
+func (tx *FrameTransaction) WideSigningHash() [FrameWideSigHashSize]byte {
+	var hash [FrameWideSigHashSize]byte
+	copy(hash[:], sha3.SumSHAKE256(tx.SigningPreimage(), FrameWideSigHashSize))
+	return hash
+}
+
+// SigningHash returns the canonical 32-byte signature hash, the first 32 bytes
+// of WideSigningHash. It is not Keccak-256 of the preimage.
+func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
+	hash := tx.WideSigningHash()
+	return common.Hash(hash[:length.Hash])
 }

@@ -111,7 +111,7 @@ func newBogotaInstructionSet() JumpTable {
 	instructionSet[FRAMEDATALOAD] = operation{execute: opFrameDataLoad, constantGas: 3, numPop: 2, numPush: 1}
 	instructionSet[FRAMEDATACOPY] = operation{execute: opFrameDataCopy, constantGas: 3, dynamicGas: gasCallDataCopy, memorySize: memoryCallDataCopy, numPop: 4}
 	instructionSet[FRAMEPARAM] = operation{execute: opFrameParam, constantGas: 2, numPop: 2, numPush: 1}
-	instructionSet[HASCLAIM] = operation{execute: opHasClaim, constantGas: 3, numPop: 3, numPush: 1}
+	instructionSet[HASCLAIM] = operation{execute: opHasClaim, constantGas: 3, dynamicGas: gasHasClaim, memorySize: memoryHasClaim, numPop: 3, numPush: 1}
 	validateAndFillMaxStack(&instructionSet)
 	return instructionSet
 }

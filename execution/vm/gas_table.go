@@ -885,3 +885,17 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
 	}
 	return gas, nil
 }
+
+// gasHasClaim charges 3 gas per word of a claim-sized slice plus memory
+// expansion. Other lengths cost only the constant 3 gas.
+func gasHasClaim(_ *EVM, callContext *CallContext, _ mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
+	n, ok := hasClaimLength(callContext.Stack.back(2))
+	if !ok {
+		return mdgas.MdGasCost{}, nil
+	}
+	gas, err := memoryGasCost(callContext, memorySize)
+	if err != nil {
+		return mdgas.MdGasCost{}, err
+	}
+	return mdgas.MdGasCost{Execution: gas + 3*ToWordSize(n)}, nil
+}

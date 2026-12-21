@@ -194,17 +194,18 @@ func TestFrameCallTracerDefaultVerification(t *testing.T) {
 	require.NoError(t, err)
 	tx.SenderAddress = crypto.PubkeyToAddress(key.PublicKey)
 	require.NoError(t, evm.TransactionState().SetBalance(accounts.InternAddress(tx.SenderAddress), uint256.Int{10_000_000}, tracing.BalanceChangeUnspecified))
-	proof := (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.BytesToHash(tx.SenderAddress[:])}).ProofFrame(make([]byte, 65), 3100)
+	claimKey, claimMsg := common.BytesToHash(tx.SenderAddress[:]), common.Hash{}
+	proof := types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], claimMsg[:]).ProofFrame(make([]byte, 65), 3100)
 	tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 	hash := tx.SigningHash(nil)
 	sig, err := crypto.Sign(hash[:], key)
 	require.NoError(t, err)
-	copy(tx.Frames[0].Data[64:], append([]byte{sig[64]}, sig[:64]...))
+	copy(tx.Frames[0].Data[66:], append([]byte{sig[64]}, sig[:64]...))
 	var trace frameCallTrace
 	require.NoError(t, json.Unmarshal(traceFrameRPC(t, evm, tx, "callTracer", json.RawMessage(`{}`)), &trace))
 	require.Len(t, trace.Calls, 3)
 	require.Equal(t, types.FrameSecp256k1Verifier, trace.Calls[0].To)
-	require.Equal(t, hash, common.Hash(trace.Calls[0].Input[32:64]))
+	require.Equal(t, hash, common.Hash(trace.Calls[0].Input[34:types.FrameClaim32Size]))
 	require.EqualValues(t, 3100, trace.Calls[0].GasUsed)
 	require.Equal(t, "STATICCALL", trace.Calls[1].Type)
 	require.Equal(t, tx.SenderAddress, trace.Calls[1].To)
@@ -223,7 +224,8 @@ func TestFrameContractProofTracing(t *testing.T) {
 		code := program.New().StaticCall(uint256.NewInt(1000), target, 0, 0, 0, 0).Op(vm.POP).
 			Mstore(wantOutput, 0).Push(len(wantOutput)).Push0().Op(exit).Bytes()
 		require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(verifier), code, tracing.CodeChangeUnspecified))
-		proof := (types.FrameClaim{Verifier: verifier, Key: common.Hash{1}}).ProofFrame(nil, 8000)
+		claimKey, claimMsg := common.Hash{1}, common.Hash{}
+		proof := types.NewFrameClaim(verifier, claimKey[:], claimMsg[:]).ProofFrame(nil, 8000)
 		tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 		return evm, tx
 	}

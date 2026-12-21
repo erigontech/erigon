@@ -84,9 +84,10 @@ func BenchmarkFrameTransactionValidateArbitrary(b *testing.B) {
 			if mixed {
 				tx, _ = signedFrameTransaction(b, nil)
 				hash := tx.SigningHash(nil)
-				copy(tx.Frames[0].Data[32:64], hash[:])
+				copy(tx.Frames[0].Data[34:66], hash[:])
 			}
-			proof := (FrameClaim{Key: common.Hash{1}}).ProofFrame(make([]byte, 128<<10), 10_000)
+			claimKey, claimMsg := common.Hash{1}, common.Hash{}
+			proof := NewFrameClaim(common.Address{}, claimKey[:], claimMsg[:]).ProofFrame(make([]byte, 128<<10), 10_000)
 			tx.Frames = append([]Frame{proof}, tx.Frames...)
 			require.NoError(b, tx.Validate())
 			b.ReportAllocs()

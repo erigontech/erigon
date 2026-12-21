@@ -39,46 +39,133 @@ var (
 	leanSphincsVerifier = accounts.InternAddress(FrameLeanSphincsVerifier)
 )
 
-// FrameProofHeaderSize covers the claim key and message that precede the witness.
-const FrameProofHeaderSize = 2 * length.Hash
+// Claim length bytes: k and m are each between these bounds, inclusive.
+const (
+	FrameClaimMinLen = 32
+	FrameClaimMaxLen = 64
 
-// Hashing can precede validation. A short PROOF frame is invalid, but its
-// hashes still use all available data as the header and an empty witness.
-func (frame *Frame) proofParts() (header, witness []byte, ok bool) {
+	// FrameClaimMinSize and FrameClaimMaxSize bound an encoded claim,
+	// k || m || key || msg, including both length bytes.
+	FrameClaimMinSize = 2 + 2*FrameClaimMinLen
+	FrameClaimMaxSize = 2 + 2*FrameClaimMaxLen
+)
+
+// FrameWideSigHashSize is the size in bytes of the wide signature hash. The canonical
+// 32-byte signature hash is its prefix.
+const FrameWideSigHashSize = 40
+
+// FrameClaimLength returns the length of the claim that starts data:
+// k (1 byte) || m (1 byte) || key (k bytes) || msg (m bytes). It reports false
+// if the lengths are out of range, data is too short or the key is all zero.
+func FrameClaimLength(data []byte) (int, bool) {
+	if len(data) < 2 {
+		return 0, false
+	}
+	k, m := int(data[0]), int(data[1])
+	if k < FrameClaimMinLen || k > FrameClaimMaxLen || m < FrameClaimMinLen || m > FrameClaimMaxLen {
+		return 0, false
+	}
+	end := 2 + k + m
+	if len(data) < end || isZero(data[2:2+k]) {
+		return 0, false
+	}
+	return end, true
+}
+
+// ResolveFrameClaim returns the claim at the start of data with a msg of
+// exactly 32 or 40 zero bytes replaced by the signature hash of that length.
+// Every other msg is literal. data must hold a valid claim.
+func ResolveFrameClaim(data []byte, wideSigHash func() [FrameWideSigHashSize]byte) []byte {
+	end, ok := FrameClaimLength(data)
+	if !ok {
+		panic("ResolveFrameClaim: invalid claim")
+	}
+	start := 2 + int(data[0])
+	m := int(data[1])
+	if (m == length.Hash || m == FrameWideSigHashSize) && isZero(data[start:end]) {
+		hash := wideSigHash()
+		claim := make([]byte, end)
+		copy(claim, data[:start])
+		copy(claim[start:], hash[:m])
+		return claim
+	}
+	return data[:end]
+}
+
+func isZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Hashing and gas accounting can precede validation. For a PROOF frame whose
+// claim does not parse, the whole data counts as the claim and the proof is empty.
+func (frame *Frame) proofParts() (claim, proof []byte, ok bool) {
 	if frame.Mode != FrameProof {
 		return nil, nil, false
 	}
-	headerLen := min(len(frame.Data), FrameProofHeaderSize)
-	return frame.Data[:headerLen], frame.Data[headerLen:], true
-}
-
-// FrameClaim identifies exactly what one verifier has authorized.
-type FrameClaim struct {
-	Verifier     common.Address
-	Key, Message common.Hash
-}
-
-// ProofFrame encodes a claim and its witness. A zero Message selects the transaction's signing hash.
-func (claim FrameClaim) ProofFrame(witness []byte, gas uint64) Frame {
-	data := make([]byte, FrameProofHeaderSize+len(witness))
-	copy(data, claim.Key[:])
-	copy(data[length.Hash:FrameProofHeaderSize], claim.Message[:])
-	copy(data[FrameProofHeaderSize:], witness)
-	return Frame{Mode: FrameProof, Target: &claim.Verifier, Limits: mdgas.MdGas{Execution: gas}, Data: data}
-}
-
-// Claim reads a structurally valid proof frame. Only a zero message needs
-// the signing hash, which can require hashing the data of every other frame.
-func (frame *Frame) Claim(sender common.Address, signingHash func() common.Hash) FrameClaim {
-	msg := common.Hash(frame.Data[length.Hash:FrameProofHeaderSize])
-	if msg == (common.Hash{}) {
-		msg = signingHash()
+	end, valid := FrameClaimLength(frame.Data)
+	if !valid {
+		end = len(frame.Data)
 	}
+	return frame.Data[:end], frame.Data[end:], true
+}
+
+// FrameClaim identifies exactly what one verifier has authorized. Claim is the
+// resolved encoding k || m || key || msg, so two claims are equal when their
+// verifiers match and their resolved encodings match byte for byte.
+type FrameClaim struct {
+	Verifier common.Address
+	Claim    string
+}
+
+// NewFrameClaim encodes a claim. A msg of exactly 32 or 40 zero bytes encodes
+// a claim over the signature hash of that length.
+func NewFrameClaim(verifier common.Address, key, msg []byte) FrameClaim {
+	return FrameClaim{Verifier: verifier, Claim: string(EncodeFrameClaim(key, msg))}
+}
+
+// FrameClaim32Size is the encoded size of a claim with a 32-byte key and msg.
+const FrameClaim32Size = 2 + 2*length.Hash
+
+// EncodeFrameClaim returns k || m || key || msg. It does not check the lengths.
+func EncodeFrameClaim(key, msg []byte) []byte {
+	claim := make([]byte, 0, 2+len(key)+len(msg))
+	claim = append(claim, byte(len(key)), byte(len(msg)))
+	claim = append(claim, key...)
+	return append(claim, msg...)
+}
+
+// ProofFrame encodes a claim and its proof. A msg of exactly 32 or 40 zero
+// bytes selects the transaction's signature hash of that length.
+func (claim FrameClaim) ProofFrame(proof []byte, gas uint64) Frame {
+	data := make([]byte, len(claim.Claim)+len(proof))
+	copy(data, claim.Claim)
+	copy(data[len(claim.Claim):], proof)
+	verifier := claim.Verifier
+	return Frame{Mode: FrameProof, Target: &verifier, Limits: mdgas.MdGas{Execution: gas}, Data: data}
+}
+
+// Claim reads a structurally valid proof frame. Only a zero message of 32 or
+// 40 bytes needs the signature hash, which hashes the data of every other frame.
+func (frame *Frame) Claim(sender common.Address, wideSigHash func() [FrameWideSigHashSize]byte) FrameClaim {
 	return FrameClaim{
 		Verifier: frame.ResolvedTarget(sender),
-		Key:      common.Hash(frame.Data[:length.Hash]),
-		Message:  msg,
+		Claim:    string(ResolveFrameClaim(frame.Data, wideSigHash)),
 	}
+}
+
+// ProofInput is the verifier input of a structurally valid proof frame:
+// the resolved claim followed by the proof.
+func (frame *Frame) ProofInput(wideSigHash func() [FrameWideSigHashSize]byte) []byte {
+	claim := ResolveFrameClaim(frame.Data, wideSigHash)
+	input := make([]byte, len(frame.Data))
+	copy(input, claim)
+	copy(input[len(claim):], frame.Data[len(claim):])
+	return input
 }
 
 // IsProtocolVerifier reports whether addr names a native proof verifier.
@@ -87,20 +174,21 @@ func IsProtocolVerifier(addr accounts.Address) bool {
 	return verify != nil
 }
 
-func frameVerifier(addr accounts.Address) (gas uint64, verify func(FrameClaim, []byte) bool) {
+func frameVerifier(addr accounts.Address) (gas uint64, verify func(input []byte) bool) {
 	switch addr {
 	case secp256k1Verifier:
-		return params.Secp256k1VerifyGasEIP8141, FrameClaim.verifySecp256k1
+		return params.Secp256k1VerifyGasEIP8141, verifySecp256k1
 	case leanSphincsVerifier:
-		return params.LeanSphincsVerifyGas, FrameClaim.verifyLeanSphincs
+		return params.LeanSphincsVerifyGas, verifyLeanSphincs
 	}
 	return 0, nil
 }
 
-// Contract witnesses can change the transaction ID while the inputs to native verification stay the same.
+// Native verification depends only on the verifier, the resolved claim and the proof.
 type nativeProofKey struct {
-	claim       FrameClaim
-	witnessHash common.Hash
+	verifier  common.Address
+	claimHash common.Hash
+	proofHash common.Hash
 }
 
 func (tx *FrameTransaction) validateProtocolProofs() error {
@@ -108,12 +196,13 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 	if previous := tx.verifiedProofs.Load(); previous != nil {
 		cached = *previous
 	}
-	var hash common.Hash
-	signingHash := func() common.Hash {
-		if hash == (common.Hash{}) {
-			hash = tx.SigningHash(nil)
+	var hash *[FrameWideSigHashSize]byte
+	wideSigHash := func() [FrameWideSigHashSize]byte {
+		if hash == nil {
+			h := tx.WideSigningHash()
+			hash = &h
 		}
-		return hash
+		return *hash
 	}
 	var updated []nativeProofKey
 	matched := 0
@@ -129,14 +218,16 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 		if f.Limits.Execution < params.WarmStorageReadCostEIP2929+cost {
 			return fmt.Errorf("verification frame %d failed: insufficient execution gas for native proof", i)
 		}
-		claim := f.Claim(tx.SenderAddress, signingHash)
-		witness := f.Data[FrameProofHeaderSize:]
-		key := nativeProofKey{claim, crypto.Keccak256Hash(witness)}
+		claim := ResolveFrameClaim(f.Data, wideSigHash)
+		proof := f.Data[len(claim):]
+		key := nativeProofKey{f.ResolvedTarget(tx.SenderAddress), crypto.Keccak256Hash(claim), crypto.Keccak256Hash(proof)}
 		if updated == nil && matched < len(cached) && cached[matched] == key {
 			matched++
 			continue
 		}
-		if !verify(claim, witness) {
+		input := make([]byte, 0, len(f.Data))
+		input = append(append(input, claim...), proof...)
+		if !verify(input) {
 			return fmt.Errorf("verification frame %d failed: invalid native proof", i)
 		}
 		if updated == nil {
@@ -151,27 +242,27 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 	return nil
 }
 
-func (claim FrameClaim) verifySecp256k1(proof []byte) bool {
-	if len(proof) != 65 {
+// secp256k1Verifier input: claim [32, 32, key (32), msg (32)] || v || r || s.
+// The key is the signer address left-padded to 32 bytes, v is the recovery id
+// (0 or 1), and r and s must be canonical with low s (EIP-2).
+func verifySecp256k1(input []byte) bool {
+	const claimSize = 2 + 2*length.Hash
+	if len(input) != claimSize+65 || input[0] != length.Hash || input[1] != length.Hash {
 		return false
 	}
+	key, msg, proof := input[2:2+length.Hash], input[2+length.Hash:claimSize], input[claimSize:]
 	var r, s uint256.Int
 	r.SetBytes(proof[1:33])
 	s.SetBytes(proof[33:])
-	signer, err := recoverSignerFromHash(claim.Message, proof[0], r, s)
-	return err == nil && common.BytesToHash(signer[:]) == claim.Key
+	signer, err := recoverSignerFromHash(common.Hash(msg), proof[0], r, s)
+	return err == nil && common.BytesToHash(signer[:]) == common.Hash(key)
 }
 
-func (claim FrameClaim) verifyLeanSphincs(proof []byte) bool {
-	if len(proof) != leansphincs.PublicKeySize+leansphincs.SignatureSize {
+// leanSphincsVerifier input: claim [40, 40, public key (40), msg (40)] || signature.
+func verifyLeanSphincs(input []byte) bool {
+	const k, m = leansphincs.PublicKeySize, leansphincs.MessageSize
+	if len(input) != 2+k+m+leansphincs.SignatureSize || input[0] != k || input[1] != m {
 		return false
 	}
-	pub := proof[:leansphincs.PublicKeySize]
-	if crypto.Keccak256Hash(pub) != claim.Key {
-		return false
-	}
-	// EIP-8141 right-pads the 32-byte claim message with four zero bytes.
-	var message [leansphincs.MessageSize]byte
-	copy(message[:], claim.Message[:])
-	return leansphincs.Verify(pub, message[:], proof[leansphincs.PublicKeySize:])
+	return leansphincs.Verify(input[2:2+k], input[2+k:2+k+m], input[2+k+m:])
 }

@@ -40,9 +40,9 @@ type FrameContext struct {
 	claims         map[types.FrameClaim]struct{}
 	storageOwners  map[frameStorageSlot]uint8 // Charging frame index plus one; zero means no outstanding charge.
 
-	// The signing hash depends only on transaction data and survives frame reverts.
-	signingHash    common.Hash
-	signingHashSet bool
+	// The signature hash depends only on transaction data and survives frame reverts.
+	wideSigHash    [types.FrameWideSigHashSize]byte
+	wideSigHashSet bool
 }
 
 type frameStorageSlot struct {
@@ -57,12 +57,19 @@ func (ts *TransactionState) NewFrameContext(tx *types.FrameTransaction, maxCost 
 	return ctx
 }
 
-func (ctx *FrameContext) SigningHash() common.Hash {
-	if !ctx.signingHashSet {
-		ctx.signingHash = ctx.Transaction.SigningHash(nil)
-		ctx.signingHashSet = true
+// WideSigningHash returns the transaction's 40-byte signature hash.
+func (ctx *FrameContext) WideSigningHash() [types.FrameWideSigHashSize]byte {
+	if !ctx.wideSigHashSet {
+		ctx.wideSigHash = ctx.Transaction.WideSigningHash()
+		ctx.wideSigHashSet = true
 	}
-	return ctx.signingHash
+	return ctx.wideSigHash
+}
+
+// SigningHash returns the canonical 32-byte signature hash.
+func (ctx *FrameContext) SigningHash() common.Hash {
+	hash := ctx.WideSigningHash()
+	return common.Hash(hash[:32])
 }
 
 // RecordClaim makes a verified claim available to later frames. PROOF frames
@@ -82,7 +89,9 @@ func (ctx *FrameContext) HasClaim(claim types.FrameClaim) bool {
 
 // HasSecp256k1TransactionSignature checks for a verified claim over this transaction's signing hash.
 func (ctx *FrameContext) HasSecp256k1TransactionSignature(address common.Address) bool {
-	return ctx.HasClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: address.Hash(), Message: ctx.SigningHash()})
+	hash := ctx.SigningHash()
+	key := address.Hash()
+	return ctx.HasClaim(types.NewFrameClaim(types.FrameSecp256k1Verifier, key[:], hash[:]))
 }
 
 // ResetFrameTransientStorage isolates transient storage between transaction frames.
