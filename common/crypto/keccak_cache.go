@@ -78,6 +78,33 @@ func Keccak256Hash(data []byte) common.Hash {
 		return keccak.Sum256(data)
 	}
 	key := maphash.Bytes(keccakCacheSeed, data)
+	if h, ok := keccakCacheGet(data, key); ok {
+		return h
+	}
+	h := keccak.Sum256(data)
+	keccakCachePut(data, key, h)
+	return h
+}
+
+// Keccak256Cached returns the hash of a non-empty data of at most 87 bytes when the cache holds it.
+// A caller that hashes the misses itself, such as in a SumMany256 batch, stores them with
+// Keccak256CachePut.
+func Keccak256Cached(data []byte) (common.Hash, bool) {
+	if len(data) == 0 || len(data) > keccakCacheMaxInput {
+		return common.Hash{}, false
+	}
+	return keccakCacheGet(data, maphash.Bytes(keccakCacheSeed, data))
+}
+
+// Keccak256CachePut stores h as the hash of data; data longer than the cache takes is ignored.
+func Keccak256CachePut(data []byte, h common.Hash) {
+	if len(data) == 0 || len(data) > keccakCacheMaxInput {
+		return
+	}
+	keccakCachePut(data, maphash.Bytes(keccakCacheSeed, data), h)
+}
+
+func keccakCacheGet(data []byte, key uint64) (common.Hash, bool) {
 	b := &keccakCacheBuckets[key&(uint64(len(keccakCacheBuckets))-1)]
 	tag := key&^0xff | uint64(len(data))
 	words := (len(data) + 7) / 8
@@ -97,11 +124,18 @@ func Keccak256Hash(data []byte) common.Hash {
 			binary.LittleEndian.PutUint64(h[16:], b.hash[2].Load())
 			binary.LittleEndian.PutUint64(h[24:], b.hash[3].Load())
 			if b.seq.Load() == seq {
-				return h
+				return h, true
 			}
 		}
 	}
-	h := keccak.Sum256(data)
+	return common.Hash{}, false
+}
+
+func keccakCachePut(data []byte, key uint64, h common.Hash) {
+	b := &keccakCacheBuckets[key&(uint64(len(keccakCacheBuckets))-1)]
+	tag := key&^0xff | uint64(len(data))
+	words := (len(data) + 7) / 8
+	full := len(data) / 8
 	if seq := b.seq.Load(); seq&1 == 0 && b.seq.CompareAndSwap(seq, seq+1) {
 		b.tag.Store(tag)
 		for i := range full {
@@ -115,5 +149,4 @@ func Keccak256Hash(data []byte) common.Hash {
 		}
 		b.seq.Store(seq + 2)
 	}
-	return h
 }
