@@ -175,6 +175,12 @@ func TestDumpPQRegistrationsAllowsEmptyPreForkRange(t *testing.T) {
 	require.Len(t, files, 1)
 }
 
+func TestDumpPQRegistrationsRequiresNoRowsFromPQFork(t *testing.T) {
+	cfg := hezeAtSlot4Config()
+	cfg.PQForkEpoch = pqDump / cfg.SlotsPerEpoch
+	require.Len(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: pqFullRow}, pqRange), 1)
+}
+
 func TestRequirePQRegistrationsRowsNilConfigChecksNothing(t *testing.T) {
 	getter := requirePQRegistrationsRows(nil, func(uint64) ([]byte, []byte, error) {
 		return nil, []byte{1, 2, 3}, nil

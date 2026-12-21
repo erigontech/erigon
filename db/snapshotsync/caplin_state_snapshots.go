@@ -96,9 +96,12 @@ func getKvGetterForStateTable(db kv.RoDB, tableName string) KeyValueGetter {
 }
 
 // PQRegistrationsRowRequired reports whether the PQRegistrations table must have a row at the slot: the Heze fork slot
-// and every dump slot from it, each as a full row. The fork row is the baseline for reads between the fork and the next dump slot.
+// and every dump slot from it until the PQ fork, which removes the registration lists, each as a full row. The fork row is the baseline for reads between the fork and the next dump slot.
 func PQRegistrationsRowRequired(cfg *clparams.BeaconChainConfig, slot uint64) bool {
 	hezeForkSlot := forkSlot(cfg, cfg.HezeForkEpoch)
+	if slot >= forkSlot(cfg, cfg.PQForkEpoch) {
+		return false
+	}
 	return slot == hezeForkSlot || slot%clparams.SlotsPerDump == 0 && slot >= hezeForkSlot
 }
 
