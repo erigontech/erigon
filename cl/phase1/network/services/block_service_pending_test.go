@@ -1709,7 +1709,7 @@ func scheduleOrphan(t *testing.T, service *blockService, block *cltypes.SignedBe
 	t.Helper()
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
-	job, _ := service.scheduleBlockRootForLaterProcessing(block, root, nil, false, false, true)
+	job, _ := service.scheduleBlockRootForLaterProcessing(block, root, nil, false, false, true, false)
 	return job
 }
 
@@ -1773,9 +1773,7 @@ func TestGossipRetryKeepsImportClaimOfPendingBlockWrite(t *testing.T) {
 	service, child, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 0)
 	service.processScheduledBlock(t.Context(), root, job, time.Now())
 	require.NotNil(t, job.finishPayloadImport)
-	job.mu.Lock()
-	job.pendingBlockWrite = child
-	job.mu.Unlock()
+	service.scheduleBlockForLaterProcessing(child, nil, true, true)
 	service.db = &blockDBError{RwDB: service.db, viewErr: context.Canceled}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -1799,4 +1797,83 @@ func TestFailingPublicationAttemptKeepsImportClaim(t *testing.T) {
 	require.EqualError(t, job.lastAttempt.err, "publication failed")
 	require.NotNil(t, job.finishPayloadImport)
 	require.True(t, store.PayloadImportInProgress(child.Block.Slot))
+}
+
+func TestStaleRetryKeepsImportClaimAndColumnWaitRefreshedDuringAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		panics bool
+	}{
+		{name: "local error"},
+		{name: "panic", panics: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, block, store, root := newAcceptFixture(t)
+			service.startGossipImport = func(f func()) { f() }
+			inner := store.onBlockErrorStore
+			inner.err = errors.New("local failure")
+			job, _ := service.scheduleBlockForLaterProcessing(block, nil, true, false)
+			require.NotNil(t, job.finishPayloadImport)
+			service.forkchoiceStore = &afterOnBlockStore{onBlockErrorStore: inner, after: func() {
+				service.forkchoiceStore = inner
+				inner.err = forkchoice.ErrEIP7594ColumnDataNotAvailable
+				require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
+				if tc.panics {
+					panic("stale attempt panics")
+				}
+			}}
+			slot := block.Block.Slot
+
+			service.processScheduledBlock(t.Context(), root, job, time.Now().Add(blockRetryMaxDelay))
+
+			if tc.panics {
+				require.ErrorIs(t, job.lastAttempt.err, errGossipImportPanicked)
+			} else {
+				require.EqualError(t, job.lastAttempt.err, "local failure")
+			}
+			queued, ok := service.blocksScheduledForLaterExecution.Load([32]byte(root))
+			require.True(t, ok, "a stale attempt must not end the refreshed job")
+			require.Same(t, job, queued)
+			_, _, ok = inner.TryBeginPayloadPreparation(t.Context(), slot, slot+1)
+			require.False(t, ok, "a stale attempt must not release the claim a refresh brought")
+			require.True(t, job.waitsForColumns)
+
+			inner.err = errors.New("local failure")
+			service.processScheduledBlock(t.Context(), root, job, time.Now().Add(4*blockRetryMaxDelay))
+
+			_, finish, ok := inner.TryBeginPayloadPreparation(t.Context(), slot, slot+1)
+			require.True(t, ok, "a failed retry with no refresh must release its claim")
+			finish()
+			require.False(t, job.waitsForColumns)
+		})
+	}
+}
+
+func TestLoopRunsReadyImportWhileOlderPendingWritesKeepFailing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, block, store, root := newAcceptFixture(t)
+		db := &blockWriteOutageDB{RwDB: service.db}
+		db.failing.Store(true)
+		service.db = db
+		service.forkchoiceStore = store.onBlockErrorStore
+		for i := range 18 {
+			pending := copyBlockWithStateRoot(t, service, block, common.Hash{byte(i + 1)})
+			service.scheduleBlockForLaterProcessing(pending, nil, false, true)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go service.loop(ctx)
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+
+		service.scheduleBlockForLaterProcessing(block, nil, true, false)
+		time.Sleep(blockJobExpiry)
+		synctest.Wait()
+		db.failing.Store(false)
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+
+		require.Positive(t, store.onBlockErrorStore.calls.Load(), "older pending writes must not keep a ready import from running")
+		require.True(t, blockPersisted(t, service, root))
+	})
 }

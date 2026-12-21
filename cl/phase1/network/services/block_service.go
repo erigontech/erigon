@@ -122,6 +122,8 @@ type blockJob struct {
 	waitsForColumns     bool
 	storageErrorLogged  bool
 	finishPayloadImport func()
+	// An attempt must not release a claim that a schedule brought while the attempt ran.
+	claimRefreshed bool
 	// Block roots exclude the block signature, so different signed copies can share a job.
 	// Retain the accepted copy to preserve its validated signature on retries.
 	pendingBlockWrite *cltypes.SignedBeaconBlock
@@ -193,8 +195,9 @@ func newBlockJob(block *cltypes.SignedBeaconBlock, store func(context.Context) e
 	}
 }
 
-func newFailedBlockJob(block *cltypes.SignedBeaconBlock, store func(context.Context) error, err error) *blockJob {
+func newFailedBlockJob(block *cltypes.SignedBeaconBlock, store func(context.Context) error, afterAccept bool, err error) *blockJob {
 	job := newBlockJob(block, store)
+	job.afterAccept = afterAccept
 	job.terminateLocked(err)
 	return job
 }
@@ -520,8 +523,7 @@ func (b *blockService) runAcceptedImport(msg *cltypes.SignedBeaconBlock, finishP
 			log.Error("Panic while importing an accepted gossip block", "slot", msg.Block.Slot, "proposer", msg.Block.ProposerIndex, "panic", r, "stack", string(debug.Stack()))
 			if root, err := msg.Block.HashSSZ(); err == nil {
 				_, accepted := b.forkchoiceStore.GetHeader(root)
-				job, _ := b.scheduleBlockForLaterProcessing(msg, nil, false, accepted)
-				job.markAfterAccept()
+				b.scheduleBlockAfterAccept(msg, nil, false, accepted, true)
 			}
 		}
 	}()
@@ -544,10 +546,7 @@ func (b *blockService) importGossipBlock(ctx context.Context, msg *cltypes.Signe
 	}
 	if err != nil {
 		if waitsForBlockDependency(err) {
-			job, _ := b.scheduleBlockForLaterProcessing(msg, nil, true, false)
-			if afterAccept {
-				job.markAfterAccept()
-			}
+			job, _ := b.scheduleBlockAfterAccept(msg, nil, true, false, afterAccept)
 			if errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
 				job.mu.Lock()
 				job.waitsForColumns = true
@@ -563,10 +562,7 @@ func (b *blockService) importGossipBlock(ctx context.Context, msg *cltypes.Signe
 			return gossipImportInvalid, err
 		}
 		// Gossip validation has already marked the block as seen, so any other failure is retried.
-		job, _ := b.scheduleBlockForLaterProcessing(msg, nil, shouldRetainBlockImportClaim(err), accepted)
-		if afterAccept {
-			job.markAfterAccept()
-		}
+		job, _ := b.scheduleBlockAfterAccept(msg, nil, shouldRetainBlockImportClaim(err), accepted, afterAccept)
 		job.logStorageErrorOnce(err)
 		if accepted {
 			return gossipImportRetry, nil
@@ -1515,14 +1511,12 @@ func (b *blockService) queueGossipBlock(block *cltypes.SignedBeaconBlock, check 
 			return
 		}
 	}
-	job, _ := b.scheduleBlockRootForLaterProcessing(block, root, nil, false, false, true)
+	job, _ := b.scheduleBlockRootForLaterProcessing(block, root, nil, false, false, true, false)
 	job.applyProposerCheck(check)
 }
 
-func (job *blockJob) markAfterAccept() {
-	job.mu.Lock()
-	job.afterAccept = true
-	job.mu.Unlock()
+func (job *blockJob) isGossipImportRetryLocked() bool {
+	return job.store == nil && job.pendingBlockWrite == nil
 }
 
 func (job *blockJob) applyProposerCheck(check proposerCheck) {
@@ -1586,16 +1580,20 @@ func (b *blockService) SchedulePublishedBlockForLaterProcessing(block *cltypes.S
 }
 
 func (b *blockService) scheduleBlockForLaterProcessing(block *cltypes.SignedBeaconBlock, store func(context.Context) error, holdImport, accepted bool) (*blockJob, uint64) {
+	return b.scheduleBlockAfterAccept(block, store, holdImport, accepted, false)
+}
+
+func (b *blockService) scheduleBlockAfterAccept(block *cltypes.SignedBeaconBlock, store func(context.Context) error, holdImport, accepted, afterAccept bool) (*blockJob, uint64) {
 	blockRoot, err := block.Block.HashSSZ()
 	if err != nil {
 		log.Debug("Failed to hash block", "block", block, "error", err)
-		job := newFailedBlockJob(block, store, err)
+		job := newFailedBlockJob(block, store, afterAccept, err)
 		return job, job.storeGeneration
 	}
-	return b.scheduleBlockRootForLaterProcessing(block, blockRoot, store, holdImport, accepted, false)
+	return b.scheduleBlockRootForLaterProcessing(block, blockRoot, store, holdImport, accepted, false, afterAccept)
 }
 
-func (b *blockService) scheduleBlockRootForLaterProcessing(block *cltypes.SignedBeaconBlock, blockRoot [32]byte, store func(context.Context) error, holdImport, accepted, orphan bool) (*blockJob, uint64) {
+func (b *blockService) scheduleBlockRootForLaterProcessing(block *cltypes.SignedBeaconBlock, blockRoot [32]byte, store func(context.Context) error, holdImport, accepted, orphan, afterAccept bool) (*blockJob, uint64) {
 	// [Modified in Gloas:EIP7732] ExecutionPayload is not in block.body for GLOAS
 	var blockNum uint64
 	if block.Block.Body.ExecutionPayload != nil {
@@ -1604,6 +1602,7 @@ func (b *blockService) scheduleBlockRootForLaterProcessing(block *cltypes.Signed
 	log.Trace("Block scheduled for later processing", "slot", block.Block.Slot, "block", blockNum)
 	job := newBlockJob(block, store)
 	job.gossip = orphan
+	job.afterAccept = afterAccept
 	if accepted {
 		job.pendingBlockWrite = block
 	}
@@ -1611,7 +1610,7 @@ func (b *blockService) scheduleBlockRootForLaterProcessing(block *cltypes.Signed
 	b.blockJobsLifecycleMu.RLock()
 	defer b.blockJobsLifecycleMu.RUnlock()
 	if b.blockJobsStopped {
-		job = newFailedBlockJob(block, store, ErrPublishedBlockJobStopped)
+		job.terminateLocked(ErrPublishedBlockJobStopped)
 		return job, job.storeGeneration
 	}
 	if holdImport {
@@ -1655,14 +1654,18 @@ func (b *blockService) reuseScheduledBlockJob(key [32]byte, existing, job *block
 	if !ok || current != existing {
 		return nil, 0
 	}
-	if existing.finishPayloadImport == nil && job.finishPayloadImport != nil {
-		existing.finishPayloadImport = job.finishPayloadImport
-		job.finishPayloadImport = nil
+	if job.finishPayloadImport != nil {
+		existing.claimRefreshed = true
+		if existing.finishPayloadImport == nil {
+			existing.finishPayloadImport = job.finishPayloadImport
+			job.finishPayloadImport = nil
+		}
 	}
 	if job.pendingBlockWrite != nil {
 		existing.pendingBlockWrite = job.pendingBlockWrite
 	}
 	existing.gossip = existing.gossip && job.gossip
+	existing.afterAccept = existing.afterAccept || job.afterAccept
 	if store == nil {
 		return existing, existing.storeGeneration
 	}
@@ -1820,7 +1823,7 @@ func (b *blockService) loop(ctx context.Context) {
 	// A gossip import retry may wait on the execution client, so it runs on a retry slot instead of holding the loop.
 	processScheduled := func(root [32]byte, job *blockJob, now time.Time) {
 		job.mu.Lock()
-		importRetry := job.store == nil && job.pendingBlockWrite == nil
+		importRetry := job.isGossipImportRetryLocked()
 		running := job.running
 		notDue := running || job.terminal || now.Before(job.retryAfter)
 		job.mu.Unlock()
@@ -1862,17 +1865,30 @@ func (b *blockService) loop(ctx context.Context) {
 				continue
 			}
 			type scheduledJob struct {
-				root [32]byte
-				job  *blockJob
+				root        [32]byte
+				job         *blockJob
+				importRetry bool
 			}
 			var scheduled []scheduledJob
 			b.blocksScheduledForLaterExecution.Range(func(key, value any) bool {
-				scheduled = append(scheduled, scheduledJob{key.([32]byte), value.(*blockJob)})
+				job := value.(*blockJob)
+				job.mu.Lock()
+				importRetry := job.isGossipImportRetryLocked()
+				job.mu.Unlock()
+				scheduled = append(scheduled, scheduledJob{key.([32]byte), job, importRetry})
 				return true
 			})
-			// Jobs that wait on a dependency are due again on every tick, so the longest waiting go first
-			// to keep them from holding every retry slot.
-			slices.SortFunc(scheduled, func(x, y scheduledJob) int { return x.job.waitingSince.Compare(y.job.waitingSince) })
+			// Import retries run on their own slots, so they go first and cannot be starved by jobs that run on the
+			// loop. Within a group the longest waiting go first to keep them from holding every retry slot.
+			slices.SortFunc(scheduled, func(x, y scheduledJob) int {
+				if x.importRetry != y.importRetry {
+					if x.importRetry {
+						return -1
+					}
+					return 1
+				}
+				return x.job.waitingSince.Compare(y.job.waitingSince)
+			})
 			for _, s := range scheduled {
 				now := time.Now()
 				// Storage failures delay further attempts for scheduled jobs, but expiry
@@ -1981,6 +1997,8 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 		return nil
 	}
 	job.running = true
+	job.claimRefreshed = false
+	job.waitsForColumns = false
 	store := job.store
 	generation := job.storeGeneration
 	attempt := job.attempt
@@ -2051,7 +2069,7 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	job.logStorageErrorOnce(err)
 	job.mu.Lock()
 	job.running = false
-	job.waitsForColumns = errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable)
+	job.waitsForColumns = job.waitsForColumns || errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable)
 	job.prioritized = job.prioritized || authenticated
 	if job.terminal && job.completedGeneration >= generation {
 		job.mu.Unlock()
@@ -2082,14 +2100,14 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 		}
 		job.retryAfter = time.Now().Add(job.retryDelay)
 	}
-	terminal := latest && job.pendingBlockWrite == nil && (err == nil || errors.Is(err, forkchoice.ErrBlockInvalid) || errors.Is(err, errGossipImportPanicked))
+	terminal := latest && job.pendingBlockWrite == nil && (err == nil || errors.Is(err, forkchoice.ErrBlockInvalid) || (errors.Is(err, errGossipImportPanicked) && !job.claimRefreshed))
 	if !terminal && authenticated && shouldRetainBlockImportClaim(err) && job.finishPayloadImport == nil {
 		current, ok := b.blocksScheduledForLaterExecution.Load(key)
 		if ok && current == job {
 			job.finishPayloadImport = b.forkchoiceStore.BeginPayloadImport(job.block.Block.Slot)
 		}
 	}
-	if gossipImport && latest && !needsImportClaim && job.pendingBlockWrite == nil && !shouldRetainBlockImportClaim(err) {
+	if gossipImport && !job.claimRefreshed && !needsImportClaim && job.pendingBlockWrite == nil && !shouldRetainBlockImportClaim(err) {
 		job.finishPayloadImport()
 		job.finishPayloadImport = nil
 	}

@@ -2790,10 +2790,13 @@ func TestPublishedBlockJobHashFailureWaitIsReplayable(t *testing.T) {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	hashErr := errors.New("hash failure")
 	service := &blockService{}
-	job := newFailedBlockJob(block, func(context.Context) error { return nil }, hashErr)
+	before := afterAcceptCounts()
+	job := newFailedBlockJob(block, func(context.Context) error { return nil }, true, hashErr)
 	handle := &publishedBlockJobHandle{job: job, generation: job.storeGeneration}
 	require.EqualError(t, handle.Wait(t.Context()), hashErr.Error())
 	require.EqualError(t, handle.Wait(t.Context()), hashErr.Error())
+	before[gossipImportDropped]++
+	require.Equal(t, before, afterAcceptCounts())
 	count := 0
 	service.blocksScheduledForLaterExecution.Range(func(_, _ any) bool {
 		count++

@@ -398,9 +398,16 @@ func TestColumnNotificationsRetryOnlyOnceCustodyIsComplete(t *testing.T) {
 		var available atomic.Bool
 		var availabilityChecks atomic.Int32
 		peerDas.EXPECT().IsDataAvailable(block.Block.Slot, root).DoAndReturn(func(uint64, common.Hash) (bool, error) {
-			availabilityChecks.Add(1)
-			return available.Load(), nil
-		}).Times(2)
+			wasAvailable := available.Load()
+			if availabilityChecks.Add(1) == 2 {
+				// The loop is inside this check, so it drains the whole burst at once.
+				available.Store(true)
+				for range 8 {
+					service.emitter.NotifyDataColumnStored(root)
+				}
+			}
+			return wasAvailable, nil
+		}).Times(3)
 
 		service.ScheduleBlockForLaterProcessing(block)
 		job := serviceJob(t, service, root)
@@ -417,13 +424,10 @@ func TestColumnNotificationsRetryOnlyOnceCustodyIsComplete(t *testing.T) {
 		require.Equal(t, int32(1), processing.calls.Load())
 		require.Equal(t, int32(1), availabilityChecks.Load())
 
-		available.Store(true)
-		for range 8 {
-			service.emitter.NotifyDataColumnStored(root)
-		}
+		service.emitter.NotifyDataColumnStored(root)
 		synctest.Wait()
 		require.Equal(t, int32(2), processing.calls.Load())
-		require.Equal(t, int32(2), availabilityChecks.Load())
+		require.Equal(t, int32(3), availabilityChecks.Load())
 	})
 }
 
