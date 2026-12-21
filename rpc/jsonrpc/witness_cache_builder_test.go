@@ -27,11 +27,11 @@ import (
 	"github.com/holiman/uint256"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -390,7 +390,7 @@ func TestOpenRollingPinWarmTxsOnlyForV3(t *testing.T) {
 func TestOpenRollingPinWithFullReadTxLimiter(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	rawDB := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).
-		RoTxsLimiter(semaphore.NewWeighted(2)).MustOpen()
+		RoTxsLimiter(concurrent.NewSemaphore(2)).MustOpen()
 	agg := state.NewTest(datadir.New(t.TempDir())).MustOpen(t.Context())
 	db, err := temporal.New(rawDB, agg, nil)
 	require.NoError(t, err)
