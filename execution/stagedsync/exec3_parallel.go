@@ -2905,6 +2905,15 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 		if txVersion.TxIndex >= 0 && !txTask.IsBlockEnd() && txResult.Err == nil {
 			if !be.validateNow(txVersion.TxIndex) {
 				be.cntFinalizeReval++
+				if rs := be.slotReads(txVersion.TxIndex); rs != nil {
+					be.blockState.ValidateReadSet(txVersion.TxIndex, *rs, func(rv, wv state.Version) state.VersionValidity {
+						if rv != wv {
+							fmt.Printf("FINREVAL blk=%d tx=%d cb=%x read=%d.%d write=%d.%d\n", be.blockNum, tx, be.coinbase.Value(), rv.TxIndex, rv.Incarnation, wv.TxIndex, wv.Incarnation)
+							return state.VersionInvalid
+						}
+						return state.VersionValid
+					}, true, fmt.Sprintf("FINREVAL blk=%d tx=%d", be.blockNum, tx))
+				}
 				if onFinalizeReval != nil {
 					onFinalizeReval()
 				}
