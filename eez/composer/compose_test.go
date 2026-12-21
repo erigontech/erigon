@@ -586,26 +586,26 @@ func TestComposeDropsALateComposition(t *testing.T) {
 	poison.key = key
 	poison.hold(t, 0, unproxied, nil)
 	next := f.hold(t, 1, f.call.Source, f.call.Data)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	left := 300 * time.Millisecond
+	tk := c.syncTicket(&emission{cursor: 204, target: post.Target{Block: 101, Time: ts}}, chain.syncParent(f), ts, l1Parent, left)
 	// The deadline passes as the poison one is evicted, after the first
 	// composed.
 	var late map[string]any
 	l := log.New()
 	l.SetHandler(onLog(func(r *log.Record) {
 		if strings.Contains(r.Msg, "cannot compose, evicted") {
-			cancel()
+			time.Sleep(left + 200*time.Millisecond)
 		}
 		if ctx := recordContext(r); ctx["event"] == "eez.composer.compose.late" {
 			late = ctx
 		}
 	}))
 	f.c.logger = l
-	sync := f.w.sync.Header()
-	fx, err := f.c.compose(ctx, 9, sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget())
-	require.NoError(t, err)
-	require.Nil(t, fx)
-	require.Equal(t, uint64(9), late["ticket"])
+	require.NotNil(t, f.c.Ticket(t.Context(), tk).GetNothing())
+	require.Equal(t, SlotLate, f.c.Status().SyncSlot.Outcome)
+	require.Equal(t, tk.GetId(), late["ticket"])
 	require.Equal(t, 1, late["composed"])
 	require.Equal(t, []*Held{first, next}, all(f.pool))
 }
@@ -2136,7 +2136,7 @@ func TestTicketBudgetBoundsTheDrain(t *testing.T) {
 	require.Len(t, rich.GetTxs(), 1)
 	require.Equal(t, first.Hash[:], rich.GetTxs()[0].GetHash())
 	slot := f.c.Status().SyncSlot
-	require.Equal(t, SyncSlot{Number: chain.syncParent(f).Number.Uint64() + 1, Time: ts, Ticket: tk.GetId(), Outcome: "built", Held: 1, Answered: slot.Answered}, *slot)
+	require.Equal(t, SyncSlot{Number: chain.syncParent(f).Number.Uint64() + 1, Time: ts, Ticket: tk.GetId(), Outcome: SlotBuilt, Held: 1, Answered: slot.Answered}, *slot)
 	require.NotNil(t, built(f.pool, first))
 	require.Nil(t, built(f.pool, second))
 }
@@ -2159,19 +2159,19 @@ func TestTicketAnswers(t *testing.T) {
 	f.c.x.L1Head = down
 	require.Nil(t, f.c.Status().SyncSlot)
 	outcomes := func() (n [5]uint64) {
-		for i, o := range []string{"built", "nothing", "late", "failed", "not_ready"} {
+		for i, o := range []SlotOutcome{SlotBuilt, SlotNothing, SlotLate, SlotFailed, SlotNotReady} {
 			n[i] = counterValue(fmt.Sprintf(`eez_composer_sync_slots_total{outcome=%q}`, o))
 		}
 		return n
 	}
 	before := outcomes()
 	require.NotNil(t, f.c.Ticket(t.Context(), sync()).GetNothing(), "an empty pool")
-	require.Equal(t, "nothing", f.c.Status().SyncSlot.Outcome)
-	late := sync()
+	require.Equal(t, SlotNothing, f.c.Status().SyncSlot.Outcome)
+	short := sync()
 	none := uint64(0)
-	late.TimeLeftMs = &none
-	require.NotNil(t, f.c.Ticket(t.Context(), late).GetNothing())
-	require.Equal(t, "late", f.c.Status().SyncSlot.Outcome)
+	short.TimeLeftMs = &none
+	require.NotNil(t, f.c.Ticket(t.Context(), short).GetNothing())
+	require.Equal(t, SlotNothing, f.c.Status().SyncSlot.Outcome, "nothing composed to be late")
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	f.pool.RecordBlock([]*Held{trigger}, seqsig.BlockID{Number: 208, Hash: chain[208].Hash()})
 	require.NotNil(t, f.c.Ticket(t.Context(), sync()).GetNothing(), "its block stands")
@@ -2183,11 +2183,11 @@ func TestTicketAnswers(t *testing.T) {
 	live := sync()
 	live.Kind = &composepb.Ticket_Live{Live: &composepb.Unit{}}
 	require.NotEmpty(t, f.c.Ticket(t.Context(), live).GetFailed())
-	require.Equal(t, "failed", f.c.Status().SyncSlot.Outcome)
+	require.Equal(t, SlotFailed, f.c.Status().SyncSlot.Outcome)
 	other := sync()
 	other.Parent.Hash = []byte{0xe}
 	require.NotEmpty(t, f.c.Ticket(t.Context(), other).GetNotReady())
-	require.Equal(t, "not_ready", f.c.Status().SyncSlot.Outcome)
+	require.Equal(t, SlotNotReady, f.c.Status().SyncSlot.Outcome)
 	require.Contains(t, lines.String(), "event=eez.composer.drain.parent_not_canonical")
 	unread := sync()
 	above := uint64(300)
@@ -2198,7 +2198,27 @@ func TestTicketAnswers(t *testing.T) {
 	require.NotNil(t, rich, "built into a block that does not stand")
 	answered := blockOf(rich)
 	require.Equal(t, &answered, built(f.pool, trigger))
-	require.Equal(t, [5]uint64{before[0] + 1, before[1] + 2, before[2] + 1, before[3] + 3, before[4] + 1}, outcomes())
+	require.Equal(t, [5]uint64{before[0] + 1, before[1] + 3, before[2], before[3] + 3, before[4] + 1}, outcomes())
+}
+
+// TestDeclinedTicketRecorded: a rich Sync ticket the producer answered in
+// the composer's place is the latest slot, with its outcome.
+func TestDeclinedTicketRecorded(t *testing.T) {
+	f := newCrossFixture(t)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	tk := c.syncTicket(&emission{cursor: 204, target: post.Target{Block: 101, Time: ts}}, chain.syncParent(f), ts, l1Parent, time.Minute)
+	for outcome, a := range map[SlotOutcome]*composepb.Answer{
+		SlotNotReady: {Kind: &composepb.Answer_NotReady{NotReady: "the parent was not adopted in time"}},
+		SlotFailed:   {Kind: &composepb.Answer_Failed{Failed: errDown.Error()}},
+	} {
+		series := fmt.Sprintf(`eez_composer_sync_slots_total{outcome=%q}`, outcome)
+		before := counterValue(series)
+		f.c.Declined(tk, a)
+		slot := f.c.Status().SyncSlot
+		require.Equal(t, SyncSlot{Number: chain.syncParent(f).Number.Uint64() + 1, Time: ts, Ticket: tk.GetId(), Outcome: outcome, Answered: slot.Answered}, *slot)
+		require.Equal(t, before+1, counterValue(series))
+	}
 }
 
 // TestTicketPrefixes: with Prefixes an answer names its Sync block's prefixes,

@@ -102,12 +102,30 @@ type Composer struct {
 	last atomic.Pointer[SyncSlot]
 }
 
+// SlotOutcome is how a rich Sync ticket was answered.
+type SlotOutcome string
+
+const (
+	// SlotBuilt: with a rich Sync block.
+	SlotBuilt SlotOutcome = "built"
+	// SlotNothing: with nothing, none of the held transactions composing.
+	SlotNothing SlotOutcome = "nothing"
+	// SlotLate: with nothing, what composed being dropped past the ticket's
+	// deadline.
+	SlotLate SlotOutcome = "late"
+	// SlotNotReady: as not ready, a parent of the Sync block not being here
+	// before the ticket's deadline.
+	SlotNotReady SlotOutcome = "not_ready"
+	// SlotFailed: as failed, a chain not being read or the block not
+	// assembled.
+	SlotFailed SlotOutcome = "failed"
+)
+
 // SyncSlot is a rich Sync ticket a composer answered.
 type SyncSlot struct {
 	// Number and Time are the Sync block's.
 	Number, Time, Ticket uint64
-	// Outcome is built, nothing, late, not_ready or failed.
-	Outcome string
+	Outcome              SlotOutcome
 	// Held counts the held transactions composed.
 	Held     int
 	Answered time.Time
@@ -130,6 +148,9 @@ var _ compose.RichComposer = (*Composer)(nil)
 func NewComposer(batcher *Batcher, chain Chain, x *CrossChain, logger log.Logger) *Composer {
 	return &Composer{batcher: batcher, chain: chain, x: x, logger: logger}
 }
+
+// errLate reports a composition dropped past its ticket's deadline.
+var errLate = errors.New("composition past its ticket's deadline")
 
 // effects is a Sync block's composition: the held transactions it settles,
 // their deliveries and its transactions.
@@ -166,8 +187,9 @@ type effects struct {
 // behind it compose. An outbound transaction popped after a trigger ran waits
 // for the next slot, in the count. The drain charges against budget, the
 // slot's batch's. Nil when none composes, or when the L1 node's best block is
-// not l1Parent, the block the bundle is built on; an error when the chains
-// cannot be read for the drain. ticket is the rich Sync ticket it answers.
+// not l1Parent, the block the bundle is built on; errLate when ctx ended
+// after one composed; another error when the chains cannot be read for the
+// drain. ticket is the rich Sync ticket it answers.
 func (c *Composer) compose(ctx context.Context, ticket, cursor uint64, parent *types.Header, l1Parent sequencer.L1Ref, ts uint64, budget *composepb.BatchBudget) (*effects, error) {
 	held := c.x.Pool.Len()
 	drained := func(d Drained) {
@@ -271,7 +293,7 @@ func (c *Composer) compose(ctx context.Context, ticket, cursor uint64, parent *t
 		// time.
 		c.logger.Warn("[eez] composition past its deadline dropped, its transactions wait", "event", "eez.composer.compose.late",
 			"ticket", ticket, "composed", len(fx.held))
-		return nil, nil
+		return nil, errLate
 	}
 	fx.projected, fx.targetGas = k.gas.projected, k.gas.target
 	c.logger.Info("[eez] Sync block composed", "event", "eez.composer.sync_slot.built", "ticket", ticket, "held", len(fx.held), "outbound", len(fx.outbound),
@@ -406,36 +428,41 @@ func (c *Composer) AwaitsL1Parent(ctx context.Context, p sequencer.L1Ref) bool {
 // not ready when t's parent is not canonical here; failed when a chain cannot
 // be read or the block fails to assemble, its transactions waiting uncharged.
 func (c *Composer) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
-	deadline := time.Now().Add(time.Duration(t.GetTimeLeftMs()) * time.Millisecond)
-	a := c.ticket(ctx, t)
-	slot := &SyncSlot{Number: t.GetParent().GetNumber() + 1, Time: t.GetSync().GetTarget().GetExact().GetTimestamp(), Ticket: t.GetId(), Answered: time.Now()}
-	switch {
-	case a.GetRich() != nil:
-		slot.Outcome, slot.Held = "built", len(a.GetRich().GetTxs())
-	case a.GetNothing() != nil && slot.Answered.After(deadline):
-		slot.Outcome = "late"
-	case a.GetNothing() != nil:
-		slot.Outcome = "nothing"
-	case a.GetNotReady() != "":
-		slot.Outcome = "not_ready"
-	default:
-		slot.Outcome = "failed"
-	}
-	c.last.Store(slot)
-	syncSlotAnswered(slot.Outcome)
+	a, outcome := c.ticket(ctx, t)
+	c.answered(t, outcome, len(a.GetRich().GetTxs()))
 	return a
 }
 
-func (c *Composer) ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer {
+// Declined records a, the producer's answer to rich Sync ticket t in the
+// composer's place.
+func (c *Composer) Declined(t *composepb.Ticket, a *composepb.Answer) {
+	outcome := SlotNotReady
+	if a.GetFailed() != "" {
+		outcome = SlotFailed
+	}
+	c.answered(t, outcome, 0)
+}
+
+// answered records that t was answered with outcome, held transactions
+// composed.
+func (c *Composer) answered(t *composepb.Ticket, outcome SlotOutcome, held int) {
+	c.last.Store(&SyncSlot{
+		Number: t.GetParent().GetNumber() + 1, Time: t.GetSync().GetTarget().GetExact().GetTimestamp(), Ticket: t.GetId(),
+		Outcome: outcome, Held: held, Answered: time.Now(),
+	})
+	syncSlotAnswered(outcome)
+}
+
+func (c *Composer) ticket(ctx context.Context, t *composepb.Ticket) (*composepb.Answer, SlotOutcome) {
 	id := t.GetId()
 	a := &composepb.Answer{TicketId: &id}
-	fail := func(err error) *composepb.Answer {
+	fail := func(err error) (*composepb.Answer, SlotOutcome) {
 		a.Kind = &composepb.Answer_Failed{Failed: err.Error()}
-		return a
+		return a, SlotFailed
 	}
-	nothing := func() *composepb.Answer {
+	nothing := func(outcome SlotOutcome) (*composepb.Answer, SlotOutcome) {
 		a.Kind = &composepb.Answer_Nothing{Nothing: &composepb.Unit{}}
-		return a
+		return a, outcome
 	}
 	s := t.GetSync()
 	if s == nil {
@@ -449,7 +476,7 @@ func (c *Composer) ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 		c.logger.Warn("[eez] ticket's parent is not canonical here, nothing drained", "event", "eez.composer.drain.parent_not_canonical",
 			"number", t.GetParent().GetNumber(), "hash", want)
 		a.Kind = &composepb.Answer_NotReady{NotReady: fmt.Sprintf("the parent %d %x is not this composer's canonical block", t.GetParent().GetNumber(), want)}
-		return a
+		return a, SlotNotReady
 	}
 	l1 := s.GetL1Parent()
 	l1Parent := sequencer.L1Ref{Number: l1.GetNumber(), Hash: common.BytesToHash(l1.GetHash()), Time: l1.GetTimestamp()}
@@ -459,17 +486,19 @@ func (c *Composer) ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 	defer cancel()
 	fx, err := c.compose(ctx, id, s.GetCursor(), parent, l1Parent, s.GetTarget().GetExact().GetTimestamp(), s.GetBudget())
 	switch {
+	case errors.Is(err, errLate):
+		return nothing(SlotLate)
 	case err != nil:
 		return fail(err)
 	case fx == nil:
-		return nothing()
+		return nothing(SlotNothing)
 	}
 	built, err := c.x.Assemble(ctx, parent, fx.txs)
 	var rich *composepb.RichSyncBlock
 	if err == nil {
 		if culprit, failed := fx.failedEffect(built.Receipts); failed {
 			c.evictFailed(built.Block, fx, culprit)
-			return nothing()
+			return nothing(SlotNothing)
 		}
 		if rich, err = fx.richBlock(built.Block, c.batcher.RollupID); err == nil && c.x.Prefixes {
 			err = c.prefixes(ctx, rich, parent, fx.txs, built.Block)
@@ -482,7 +511,7 @@ func (c *Composer) ticket(ctx context.Context, t *composepb.Ticket) *composepb.A
 	}
 	c.x.Pool.RecordBlock(fx.held, seqsig.BlockID{Number: built.Block.NumberU64(), Hash: built.Block.Hash()})
 	a.Kind = &composepb.Answer_Rich{Rich: rich}
-	return a
+	return a, SlotBuilt
 }
 
 // evictFailed evicts culprit, the held transaction whose effect failed in

@@ -85,6 +85,14 @@ func (c *fakeComposer) Ticket(_ context.Context, t *composepb.Ticket) *composepb
 	return &composepb.Answer{Kind: &composepb.Answer_Rich{Rich: &composepb.RichSyncBlock{Block: enc}}}
 }
 
+func (c *fakeComposer) Declined(_ *composepb.Ticket, a *composepb.Answer) {
+	if a.GetNotReady() != "" {
+		c.note("not ready")
+		return
+	}
+	c.note("failed")
+}
+
 func (c *fakeComposer) Outcome(*composepb.Outcome) { c.note("outcome") }
 
 func (c *fakeComposer) Dispose(*composepb.Dispose) { c.note("dispose") }
@@ -194,6 +202,27 @@ func TestProducerNotReady(t *testing.T) {
 	a := receive(t, x.link.answers)
 	require.NotEmpty(t, a.GetNotReady())
 	require.Less(t, time.Since(start), 300*time.Millisecond)
+}
+
+// TestProducerDeclinesToTheComposer: the composer learns of each rich Sync
+// ticket answered in its place, and of no other ticket.
+func TestProducerDeclinesToTheComposer(t *testing.T) {
+	x := newProducing(t)
+	x.ticket(1, x.parent.Hash(), 200*time.Millisecond, nil)
+	require.NotEmpty(t, receive(t, x.link.answers).GetNotReady())
+	require.Empty(t, x.composer.seen())
+	x.ticket(2, x.parent.Hash(), 200*time.Millisecond, richSync())
+	require.Contains(t, receive(t, x.link.answers).GetNotReady(), "not adopted")
+	x.ticket(3, x.parent.Hash(), 0, richSync())
+	require.Contains(t, receive(t, x.link.answers).GetNotReady(), "no time")
+	x.composer.awaits.Store(true)
+	x.heads.Moved(x.parent.Hash())
+	x.ticket(4, x.parent.Hash(), 200*time.Millisecond, richSync())
+	require.Contains(t, receive(t, x.link.answers).GetNotReady(), "L1 parent")
+	x.heads.Moved(common.Hash{0xd})
+	x.ticket(5, common.Hash{0xd}, 5*time.Second, richSync())
+	require.Contains(t, receive(t, x.link.answers).GetFailed(), "not stored")
+	require.Equal(t, []string{"not ready", "not ready", "not ready", "failed"}, x.composer.seen())
 }
 
 // TestProducerSupersededTicketUnanswered: a later ticket ends the wait for

@@ -1185,7 +1185,7 @@
                       "not_ready",
                       "failed"
                     ],
-                    "description": "built: a rich Sync block was answered; nothing: nothing composed; late: nothing, answered past the ticket's deadline; not_ready: the ticket's parent is not the composer's canonical block; failed: the ticket could not be answered."
+                    "description": "built: a rich Sync block was answered; nothing: no held transaction composed; late: nothing, what composed being dropped past the ticket's deadline; not_ready: the Sync block's parent or the L1 parent was not here before the deadline; failed: a chain could not be read or the block not assembled."
                   },
                   "held": {
                     "allOf": [

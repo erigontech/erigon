@@ -427,7 +427,7 @@ func (a *API) ComposerStatus(context.Context) (*ComposerStatus, error) {
 		}
 	}
 	if s := st.SyncSlot; s != nil {
-		out.LastSyncSlot = &SyncSlotStatus{Number: hexutil.Uint64(s.Number), Timestamp: hexutil.Uint64(s.Time), Ticket: hexutil.Uint64(s.Ticket), Outcome: s.Outcome, Held: hexutil.Uint64(s.Held), AgeMs: ageMs(s.Answered, now)}
+		out.LastSyncSlot = &SyncSlotStatus{Number: hexutil.Uint64(s.Number), Timestamp: hexutil.Uint64(s.Time), Ticket: hexutil.Uint64(s.Ticket), Outcome: string(s.Outcome), Held: hexutil.Uint64(s.Held), AgeMs: ageMs(s.Answered, now)}
 	}
 	return out, nil
 }

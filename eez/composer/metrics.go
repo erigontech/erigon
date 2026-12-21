@@ -56,7 +56,7 @@ func evictedFor(reason, behind string, hash common.Hash, evicted []*Held) {
 }
 
 // syncSlotAnswered counts a rich Sync ticket answered with outcome.
-func syncSlotAnswered(outcome string) {
+func syncSlotAnswered(outcome SlotOutcome) {
 	metrics.GetOrCreateCounter(fmt.Sprintf(`eez_composer_sync_slots_total{outcome=%q}`, outcome)).Inc()
 }
 
