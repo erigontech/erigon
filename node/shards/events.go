@@ -57,7 +57,8 @@ type Events struct {
 	pendingBlockSubscriptions   map[int]PendingBlockSubscription
 	pendingTxsSubscriptions     map[int]PendingTxsSubscription
 	logsSubscriptions           map[int]chan []*notifications.LogNotification
-	hasLogSubscriptions         bool
+	hasLogSubscriptions         bool // gRPC subscribers of the backend server
+	hasInProcessLogSubscribers  bool // log filters of an embedded RPC daemon
 	receiptsSubscriptions       map[int]chan []*notifications.ReceiptNotification
 	hasReceiptSubscriptions     bool
 	lock                        sync.RWMutex
@@ -263,10 +264,16 @@ func (e *Events) EmptyLogSubscription(empty bool) {
 	e.hasLogSubscriptions = !empty
 }
 
+func (e *Events) SetInProcessLogSubscribers(has bool) {
+	e.lock.Lock()
+	defer e.lock.Unlock()
+	e.hasInProcessLogSubscribers = has
+}
+
 func (e *Events) HasLogSubscriptions() bool {
 	e.lock.RLock()
 	defer e.lock.RUnlock()
-	return e.hasLogSubscriptions
+	return e.hasLogSubscriptions || e.hasInProcessLogSubscribers
 }
 
 func (e *Events) AddPendingLogsSubscription(s PendingLogsSubscription) {

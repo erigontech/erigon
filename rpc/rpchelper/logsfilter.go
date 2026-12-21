@@ -17,11 +17,13 @@
 package rpchelper
 
 import (
+	"iter"
 	"slices"
 	"sync"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/concurrent"
+	"github.com/erigontech/erigon/execution/notifications"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
@@ -281,24 +283,56 @@ func (a *LogsFilterAggregator) getAggMaps() (map[common.Address]int, map[common.
 // distributeLog processes an event log and distributes it to all subscribed log filters.
 // It checks each filter to determine if the log should be sent based on the filter's address and topic settings.
 func (a *LogsFilterAggregator) distributeLog(eventLog *remoteproto.SubscribeLogsReply) {
-	// The same log instance is sent to every matching subscriber, each reading it from
-	// its own goroutine, so it must not be mutated after the first Send.
 	lg := ethutils.RPCLogFromProto(eventLog)
-	addr, topics := lg.Address, lg.Topics
-
 	a.logsFilterLock.RLock()
 	defer a.logsFilterLock.RUnlock()
+	for filter := range a.matchingFiltersLocked(lg.Address, lg.Topics) {
+		filter.sender.Send(lg)
+	}
+}
 
-	for _, filter := range a.anyAddrFilters {
-		if a.chooseTopics(filter, topics) {
+// distributeNotifications delivers a block's logs straight from the in-process
+// notifier, copying a log only when some filter wants it.
+func (a *LogsFilterAggregator) distributeNotifications(logs []*notifications.LogNotification) {
+	a.logsFilterLock.RLock()
+	defer a.logsFilterLock.RUnlock()
+	for _, n := range logs {
+		var lg *types.Log
+		for filter := range a.matchingFiltersLocked(n.Address, n.Topics) {
+			if lg == nil {
+				lg = rpcLogFromNotification(n)
+			}
 			filter.sender.Send(lg)
 		}
 	}
-	for _, filter := range a.filtersByAddr[addr] {
-		if a.chooseTopics(filter, topics) {
-			filter.sender.Send(lg)
+}
+
+// The same log instance goes to every matching subscriber, each reading it from
+// its own goroutine, so it must not be mutated after the first Send.
+func (a *LogsFilterAggregator) matchingFiltersLocked(addr common.Address, topics []common.Hash) iter.Seq[*LogsFilter] {
+	return func(yield func(*LogsFilter) bool) {
+		for _, filter := range a.anyAddrFilters {
+			if a.chooseTopics(filter, topics) && !yield(filter) {
+				return
+			}
+		}
+		for _, filter := range a.filtersByAddr[addr] {
+			if a.chooseTopics(filter, topics) && !yield(filter) {
+				return
+			}
 		}
 	}
+}
+
+// rpcLogFromNotification copies the log so the receipt cache it comes from stays
+// untouched, and fills it as RPCLogFromProto does for the gRPC stream.
+func rpcLogFromNotification(n *notifications.LogNotification) *types.Log {
+	lg := types.StampedLog(n.Log, n.BlockTimestamp)
+	lg.Removed = n.Removed
+	if lg.Topics == nil {
+		lg.Topics = []common.Hash{}
+	}
+	return lg
 }
 
 // chooseTopics checks if the log topics match the filter's topics.

@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/membatchwithdb"
 	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/execution/notifications"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces"
@@ -187,9 +188,13 @@ func New(ctx context.Context, config FiltersConfig, ethBackend ApiBackend, txPoo
 		}
 	}()
 
+	if events != nil {
+		logsCh, cleanLogs := events.AddLogsSubscription()
+		go ff.distributeInProcessLogs(ctx, logsCh, cleanLogs)
+	}
 	go func() {
 		defer dbg.LogPanic()
-		if ethBackend == nil {
+		if ethBackend == nil || events != nil {
 			return
 		}
 		activeSubscriptionsLogsClientGauge.With(prometheus.Labels{clientLabelName: "ethBackend_Logs"}).Inc()
@@ -884,6 +889,21 @@ func (ff *Filters) removeLogsSubscription(id LogsSubID, pushRemote bool) bool {
 	return true
 }
 
+// distributeInProcessLogs serves an embedded daemon from the notifier's log
+// batches, skipping the gRPC stream and its per-log protobuf round trip.
+func (ff *Filters) distributeInProcessLogs(ctx context.Context, logs <-chan []*notifications.LogNotification, clean func()) {
+	defer dbg.LogPanic()
+	defer clean()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case batch := <-logs:
+			ff.logsSubs.distributeNotifications(batch)
+		}
+	}
+}
+
 // updateRemoteLogsFilter pushes the aggregated filter state to the remote log source.
 func (ff *Filters) updateRemoteLogsFilter() {
 	if err := ff.pushRemoteLogsFilter(false); err != nil {
@@ -900,6 +920,10 @@ func (ff *Filters) pushRemoteLogsFilter(ack bool) error {
 	lfr := ff.logsSubs.createFilterRequest()
 	lfr.Ack = ack
 	addresses, topics := ff.logsSubs.getAggMaps()
+	if ff.events != nil {
+		ff.events.SetInProcessLogSubscribers(lfr.AllAddresses || lfr.AllTopics || len(addresses) > 0 || len(topics) > 0)
+		return nil
+	}
 	for addr := range addresses {
 		lfr.Addresses = append(lfr.Addresses, gointerfaces.ConvertAddressToH160(addr))
 	}
