@@ -31,7 +31,7 @@ import (
 	"testing"
 
 	"github.com/c2h5oh/datasize"
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
