@@ -21,6 +21,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -351,11 +352,12 @@ func TestRunAfterTopLevelPrecompileKeepsItsOutput(t *testing.T) {
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 	prepareTx(evm, ts, addr)
 	gas := mdgas.MdGas{Execution: 100_000}
-	first, _, _, err := evm.Call(accounts.ZeroAddress, addr, []byte("one"), gas, uint256.Int{}, false)
+	want := bytes.Repeat([]byte{1}, 32)
+	first, _, _, err := evm.Call(accounts.ZeroAddress, addr, want, gas, uint256.Int{}, false)
 	require.NoError(t, err)
 	_, _, _, err = evm.Run(Contract{Code: []byte{byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}}, gas, nil, false)
 	require.NoError(t, err)
-	require.Equal(t, []byte("one"), first)
+	require.Equal(t, want, first)
 }
 
 // A top-level frame that writes no output does not leave the transaction output buffer to a later direct Run.
@@ -468,6 +470,67 @@ func TestCallWithoutPrepareAfterAnEmptyOutput(t *testing.T) {
 	_, _, _, err = evm.Call(accounts.ZeroAddress, identity, []byte("next tx"), gas, uint256.Int{}, false)
 	require.NoError(t, err)
 	require.Equal(t, []byte("system"), kept)
+}
+
+// A prepared call that fails before its frame starts still uses up the claim on the transaction output buffer.
+func TestCallWithoutPrepareAfterAFailedCodeLookup(t *testing.T) {
+	target := accounts.InternAddress(common.HexToAddress("0x1000"))
+	echo := accounts.InternAddress(common.HexToAddress("0x2000"))
+	identity := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	boom := errors.New("account read failed")
+	ts := state.New(beneficiaryErrReader{StateReader: state.NewNoopReader(), fail: target, err: boom})
+	defer ts.Close()
+	require.NoError(t, ts.SetCode(echo, []byte{byte(CALLDATASIZE), byte(PUSH0), byte(PUSH0), byte(CALLDATACOPY), byte(CALLDATASIZE), byte(PUSH0), byte(RETURN)}, tracing.CodeChangeUnspecified))
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	gas := mdgas.MdGas{Execution: 100_000}
+
+	prepareTx(evm, ts, target)
+	_, _, _, err := evm.Call(accounts.ZeroAddress, target, nil, gas, uint256.Int{}, false)
+	require.ErrorIs(t, err, boom)
+	kept, _, _, err := evm.Call(accounts.ZeroAddress, echo, []byte("system"), gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	prepareTx(evm, ts, identity)
+	_, _, _, err = evm.Call(accounts.ZeroAddress, identity, []byte("next tx"), gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.Equal(t, []byte("system"), kept)
+}
+
+// Only a top-level call or creation borrows the transaction output buffer; other top-level frames get a fresh output.
+func TestTopLevelFramesOtherThanCallGetAFreshOutput(t *testing.T) {
+	echo := accounts.InternAddress(common.HexToAddress("0x2000"))
+	gas := mdgas.MdGas{Execution: 100_000}
+	first, second := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	for _, tc := range []struct {
+		name  string
+		enter func(evm *EVM) ([]byte, error)
+	}{
+		{"staticcall", func(evm *EVM) ([]byte, error) {
+			ret, _, _, err := evm.StaticCall(accounts.ZeroAddress, echo, first, gas)
+			return ret, err
+		}},
+		{"callcode", func(evm *EVM) ([]byte, error) {
+			ret, _, _, err := evm.CallCode(accounts.ZeroAddress, echo, first, gas, uint256.Int{})
+			return ret, err
+		}},
+		{"delegatecall", func(evm *EVM) ([]byte, error) {
+			ret, _, _, err := evm.DelegateCall(accounts.ZeroAddress, accounts.ZeroAddress, echo, first, uint256.Int{}, gas)
+			return ret, err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetCode(echo, []byte{byte(CALLDATASIZE), byte(PUSH0), byte(PUSH0), byte(CALLDATACOPY), byte(CALLDATASIZE), byte(PUSH0), byte(RETURN)}, tracing.CodeChangeUnspecified))
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+			prepareTx(evm, ts, echo)
+			out, err := tc.enter(evm)
+			require.NoError(t, err)
+			prepareTx(evm, ts, echo)
+			_, _, _, err = evm.Call(accounts.ZeroAddress, echo, second, gas, uint256.Int{}, false)
+			require.NoError(t, err)
+			require.Equal(t, first, out)
+		})
+	}
 }
 
 func TestNestedIdentityKeepsGrownOutputBuffer(t *testing.T) {
