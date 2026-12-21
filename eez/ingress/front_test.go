@@ -277,7 +277,7 @@ func TestFrontRefuses(t *testing.T) {
 		setup func(h *harness)
 		want  []string
 		// reason is the code eez.ingress.refused names.
-		reason string
+		reason Reason
 		// reads reports that the refusal needed the source chain.
 		reads bool
 	}{
@@ -385,7 +385,7 @@ func TestFrontBoundsASender(t *testing.T) {
 	a := h.send(t, h.sign(t, dynamic(16, 100_000, ptr(target)), chainID))
 	require.NotNil(t, a.Error)
 	require.Contains(t, a.Error.Message, "holds 16 transactions")
-	require.Equal(t, "sender_full", events.Last("eez.ingress.refused")["reason"])
+	require.Equal(t, RefusedSenderFull, events.Last("eez.ingress.refused")["reason"])
 	require.Equal(t, 16, h.front.Pool.Len())
 }
 
