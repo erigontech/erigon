@@ -106,6 +106,11 @@ func CheckCaplinStateWithBlocks(ctx context.Context, snapshots *snapshotsync.Cap
 					return checkCaplinStateTableWord(beaconCfg, table.Enum(), fileName, from+ordinal, word, wordLength, dense)
 				}
 			}
+			if table.Enum() == snaptype.ValidatorEffectiveBalance.Enum() {
+				wordCheck = func(ordinal uint64, word []byte) error {
+					return checkEffectiveBalanceWord(beaconCfg, view, from+ordinal, word)
+				}
+			}
 			jobs = append(jobs, validationJob{name: name, segment: segment, wordCheck: wordCheck})
 		}
 		_, to, _ := caplinVisibleRange(visible)
@@ -205,6 +210,27 @@ func caplinStateNeedsWordCheck(table snaptype.Enum, wordLength int) bool {
 	default:
 		return wordLength > 0
 	}
+}
+
+func checkEffectiveBalanceWord(cfg *clparams.BeaconChainConfig, view *snapshotsync.CaplinStateView, slot uint64, word []byte) error {
+	if len(word) != 0 {
+		return nil
+	}
+	required, err := snapshotsync.EffectiveBalanceDiffRequired(cfg, slot, func(slot uint64) ([]byte, bool, error) {
+		segment, ok := view.VisibleSegment(slot, kv.SlotData)
+		if !ok {
+			return nil, false, nil
+		}
+		word, err := segment.Get(slot)
+		return word, true, err
+	})
+	if err != nil {
+		return fmt.Errorf("state table %s slot %d: %w", kv.ValidatorEffectiveBalance, slot, err)
+	}
+	if required {
+		return fmt.Errorf("state table %s slot %d: required row is missing", kv.ValidatorEffectiveBalance, slot)
+	}
+	return nil
 }
 
 func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.Enum, fileName string, slot uint64, word []byte, wordLength int, dense bool) error {

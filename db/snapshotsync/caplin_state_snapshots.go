@@ -207,6 +207,7 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) 
 		Compression:   map[string]bool{},
 		GloasForkSlot: gloasForkSlot,
 		HezeForkSlot:  hezeForkSlot,
+		beaconCfg:     cfg,
 	}
 }
 
@@ -228,6 +229,8 @@ type SnapshotTypes struct {
 	Compression     map[string]bool
 	GloasForkSlot   uint64
 	HezeForkSlot    uint64
+	// beaconCfg enables the ValidatorEffectiveBalance row check of the dump; nil disables it.
+	beaconCfg *clparams.BeaconChainConfig
 }
 
 // NewCaplinStateSnapshots - opens all snapshots. But to simplify everything:
@@ -674,9 +677,15 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 		coverage[name] = s.coveredRangesForType(name)
 	}
 
+	view := s.View()
+	defer view.Close()
 	for _, job := range planStateDump(coverage, toSlot, blocksPerFile) {
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
-		if err := dumpCaplinState(ctx, job.name, s.snapshotTypes.KeyValueGetters[job.name], job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name]); err != nil {
+		getter := s.snapshotTypes.KeyValueGetters[job.name]
+		if job.name == kv.ValidatorEffectiveBalance {
+			getter = s.requireEffectiveBalanceRows(view, getter)
+		}
+		if err := dumpCaplinState(ctx, job.name, getter, job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name]); err != nil {
 			if errors.Is(err, errIncompleteStateRange) {
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue

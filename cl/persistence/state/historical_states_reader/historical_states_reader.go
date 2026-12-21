@@ -674,9 +674,8 @@ func replayedList(list []byte, exact bool, validatorSetLength, slot uint64) ([]b
 	return list[:want], nil
 }
 
-// requiredEffectiveBalanceDiffs returns the slots in (from, to] where the antiquary always writes an
-// effective balance diff: a block slot whose epoch or validator count differs from the previous block
-// (or the genesis state if there is none).
+// requiredEffectiveBalanceDiffs returns the slots in (from, to] where snapshotsync.EffectiveBalanceDiffRequired
+// holds, using the genesis state for the first block.
 func (r *HistoricalStatesReader) requiredEffectiveBalanceDiffs(tx kv.Tx, kvGetter state_accessors.GetValFn, from, to uint64) (map[uint64]bool, error) {
 	prevSlot, prevLength := r.genesisState.Slot(), uint64(r.genesisState.ValidatorLength())
 	for s := from; s > r.genesisState.Slot(); s-- {
