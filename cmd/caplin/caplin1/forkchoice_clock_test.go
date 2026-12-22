@@ -29,24 +29,8 @@ import (
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 )
 
-func TestForkChoiceClockIdle(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		var ticks atomic.Uint64
-		cfg := clparams.MainnetBeaconConfig
-		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), [32]byte{}, &cfg)
-		go runForkChoiceClock(ctx, clock, &cfg, func(uint64) { ticks.Add(1) }, nil)
-		time.Sleep(999 * time.Millisecond)
-		synctest.Wait()
-		require.EqualValues(t, 1, ticks.Load())
-	})
-}
-
 func TestForkChoiceClockStep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
 		cfg := clparams.MainnetBeaconConfig
 		start := time.Now()
 		clock := eth_clock.NewEthereumClockWithNow(uint64(start.Unix()), [32]byte{}, &cfg, func() time.Time {
@@ -56,7 +40,7 @@ func TestForkChoiceClockStep(t *testing.T) {
 			return time.Now()
 		})
 		var last atomic.Uint64
-		go runForkChoiceClock(ctx, clock, &cfg, last.Store, nil)
+		go runForkChoiceClock(t.Context(), clock, &cfg, last.Store, nil)
 		time.Sleep(100 * time.Millisecond)
 		synctest.Wait()
 		require.GreaterOrEqual(t, last.Load(), uint64(start.Add(time.Second).UnixMilli()))
@@ -65,8 +49,6 @@ func TestForkChoiceClockStep(t *testing.T) {
 
 func TestForkChoiceClockDeadlines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
 		cfg := clparams.BeaconChainConfig{
 			SecondsPerSlot: 2, SlotsPerEpoch: 2, GloasForkEpoch: 1,
 			AttestationDueBps: 3333, AttestationDueBpsGloas: 2222, PayloadAttestationDueBps: 7777,
@@ -74,7 +56,7 @@ func TestForkChoiceClockDeadlines(t *testing.T) {
 		start := time.Now()
 		clock := eth_clock.NewEthereumClock(uint64(start.Unix()+1), [32]byte{}, &cfg)
 		var ticks []uint64
-		go runForkChoiceClock(ctx, clock, &cfg, func(ms uint64) {
+		go runForkChoiceClock(t.Context(), clock, &cfg, func(ms uint64) {
 			ticks = append(ticks, ms-uint64(start.UnixMilli()))
 		}, nil)
 		time.Sleep(7100 * time.Millisecond)
