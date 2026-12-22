@@ -1447,6 +1447,9 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		{"IZAR_FORK_EPOCH", &beaconCfg.IzarForkEpoch, beaconCfg.IzarForkVersion},
 	}
 	prevKey, prevEpoch, unscheduledKey := "", uint64(0), ""
+	if beaconCfg.SlotsPerEpoch == 0 {
+		return BeaconChainConfig{}, NetworkConfig{}, errors.New("SLOTS_PER_EPOCH must be positive")
+	}
 	type versionUse struct {
 		key   string
 		epoch uint64
@@ -1462,8 +1465,8 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 			}
 			continue
 		}
-		if fork.epoch == &beaconCfg.HezeForkEpoch && unscheduledKey != "" {
-			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("HEZE_FORK_EPOCH requires %s", unscheduledKey)
+		if unscheduledKey != "" && (fork.epoch == &beaconCfg.HezeForkEpoch || fork.epoch == &beaconCfg.IzarForkEpoch) {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s requires %s", fork.key, unscheduledKey)
 		}
 		if *fork.epoch < prevEpoch {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s %d is before %s %d", fork.key, *fork.epoch, prevKey, prevEpoch)

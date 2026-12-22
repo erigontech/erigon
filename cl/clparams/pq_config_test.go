@@ -18,7 +18,9 @@ package clparams
 
 import (
 	"math"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -74,4 +76,33 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(8), cfg.PreregistrationExpiryEpochs)
 	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(HezeVersion))
 	require.Equal(t, uint64(8), cfg.PtcSizeForVersion(IzarVersion))
+}
+
+const allForksBeforeIzarAtGenesis = `
+ALTAIR_FORK_EPOCH: 0
+BELLATRIX_FORK_EPOCH: 0
+CAPELLA_FORK_EPOCH: 0
+DENEB_FORK_EPOCH: 0
+ELECTRA_FORK_EPOCH: 0
+FULU_FORK_EPOCH: 0
+GLOAS_FORK_EPOCH: 0
+HEZE_FORK_EPOCH: 0
+`
+
+func loadConfigString(t *testing.T, content string) (BeaconChainConfig, error) {
+	t.Helper()
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(content), 0o644))
+	cfg, _, err := CustomConfig(configPath)
+	return cfg, err
+}
+
+func TestCustomConfigPQRequiresHeze(t *testing.T) {
+	_, err := loadConfigString(t, strings.TrimSuffix(allForksBeforeIzarAtGenesis, "HEZE_FORK_EPOCH: 0\n")+"IZAR_FORK_EPOCH: 5\n")
+	require.ErrorContains(t, err, "IZAR_FORK_EPOCH requires HEZE_FORK_EPOCH")
+}
+
+func TestCustomConfigZeroEpochLength(t *testing.T) {
+	_, err := loadConfigString(t, allForksBeforeIzarAtGenesis+"IZAR_FORK_EPOCH: 0\nSLOTS_PER_EPOCH: 0\n")
+	require.ErrorContains(t, err, "SLOTS_PER_EPOCH")
 }
