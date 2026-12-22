@@ -1173,22 +1173,28 @@ func TestBeaconBlocksByRootChecksRequestedBlocks(t *testing.T) {
 	roots := [][32]byte{gloasRoot, pqRoot, {1}}
 	for _, tc := range []struct {
 		name  string
+		ask   [][32]byte
 		reply [][]byte
 		valid bool
 	}{
-		{"partial unordered", [][]byte{pq, gloas}, true},
-		{"unrequested", [][]byte{gloas, heze}, false},
-		{"repeated", [][]byte{pq, pq}, false},
+		{"partial unordered", roots, [][]byte{pq, gloas}, true},
+		{"requested twice", [][32]byte{pqRoot, pqRoot}, [][]byte{pq, pq}, true},
+		{"unrequested", roots, [][]byte{gloas, heze}, false},
+		{"repeated", roots, [][]byte{pq, pq}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sentinel := &blockResponseSentinel{response: bytes.Join(tc.reply, []byte{0})}
 			client.sentinel = sentinel
-			blocks, peer, err := client.SendBeaconBlocksByRootReq(t.Context(), roots)
+			blocks, peer, err := client.SendBeaconBlocksByRootReq(t.Context(), tc.ask)
 			if tc.valid {
 				require.NoError(t, err)
 				require.Len(t, blocks, 2)
 				require.Equal(t, clparams.PQVersion, blocks[0].Version())
-				require.Equal(t, uint64(0), blocks[1].Block.Slot)
+				second, err := blocks[1].Block.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, tc.ask[0], second)
+				require.Empty(t, sentinel.bannedPeer)
+				require.Empty(t, sentinel.softBannedPeer)
 				require.Equal(t, []string{peer}, sentinel.rewardedPeers)
 				return
 			}

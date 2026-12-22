@@ -91,6 +91,10 @@ func TestBeaconBlocksByRangePQChunkLimits(t *testing.T) {
 			blocks, peer, err := client.SendBeaconBlocksByRangeReq(t.Context(), slot-1, 2)
 			require.ErrorIs(t, err, tc.wantErr)
 			require.Equal(t, tc.ban, peer == sentinel.bannedPeer)
+			if !tc.ban {
+				require.Empty(t, sentinel.bannedPeer)
+				require.Empty(t, sentinel.softBannedPeer)
+			}
 			if tc.wantErr != nil {
 				require.Nil(t, blocks)
 				require.Empty(t, sentinel.rewardedPeers)
