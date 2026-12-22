@@ -20,6 +20,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -88,6 +89,16 @@ func loadConfigString(t *testing.T, content string) (BeaconChainConfig, error) {
 	require.NoError(t, os.WriteFile(configPath, []byte(content), 0o644))
 	cfg, _, err := CustomConfig(configPath)
 	return cfg, err
+}
+
+func TestCustomConfigPQRequiresHeze(t *testing.T) {
+	_, err := loadConfigString(t, strings.TrimSuffix(allForksBeforePQAtGenesis, "HEZE_FORK_EPOCH: 0\n")+"PQ_FORK_EPOCH: 5\n")
+	require.ErrorContains(t, err, "PQ_FORK_EPOCH requires HEZE_FORK_EPOCH")
+}
+
+func TestCustomConfigZeroEpochLength(t *testing.T) {
+	_, err := loadConfigString(t, pqAtGenesis+"SLOTS_PER_EPOCH: 0\n")
+	require.ErrorContains(t, err, "SLOTS_PER_EPOCH")
 }
 
 func TestCustomConfigCommitteeCountsDisabled(t *testing.T) {

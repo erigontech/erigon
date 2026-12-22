@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -68,10 +69,31 @@ func writePQEnvelope(t *testing.T, dir string, slot uint64) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", slot)), buf, 0o644))
 }
 
-func TestPQReplayForkSchedule(t *testing.T) {
+func TestPQReplayGloasBlock(t *testing.T) {
+	fixture := tests.GetGloasFixture("finality_no_updates_at_genesis", false, 0)
 	dir := t.TempDir()
-	config := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(config, []byte(`PRESET_BASE: minimal
+	r := &PQReplay{Config: filepath.Join(dir, "config.yaml"), State: filepath.Join(dir, "state.ssz"), Blocks: dir}
+	require.NoError(t, os.WriteFile(r.Config, []byte(replaySchedule), 0o644))
+	data, err := fixture.PreState.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(r.State, data, 0o644))
+	block := fixture.Blocks[0]
+	data, err = block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.ssz", block.Block.Slot)), data, 0o644))
+	require.NoError(t, r.Run(t.Context()))
+	r.Checks = true
+	require.NoError(t, r.Run(t.Context()))
+	envelope := cltypes.NewSignedExecutionPayloadEnvelope(fixture.Config, clparams.GloasVersion)
+	data, err = envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", block.Block.Slot)), data, 0o644))
+	require.ErrorContains(t, r.Run(t.Context()), "process envelope:")
+	r.Checks = false
+	require.ErrorContains(t, r.Run(t.Context()), "process envelope:")
+}
+
+const replaySchedule = `
 ALTAIR_FORK_EPOCH: 0
 BELLATRIX_FORK_EPOCH: 0
 CAPELLA_FORK_EPOCH: 0
@@ -81,29 +103,37 @@ FULU_FORK_EPOCH: 0
 GLOAS_FORK_EPOCH: 0
 HEZE_FORK_EPOCH: 1
 PQ_FORK_EPOCH: 5
-`), 0o644))
+`
+
+func TestPQReplayForkSchedule(t *testing.T) {
+	dir := t.TempDir()
+	config := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(config, []byte("PRESET_BASE: minimal\n"+replaySchedule), 0o644))
 	cfg, _, err := clparams.CustomConfig(config)
 	require.NoError(t, err)
 	for _, tc := range []struct {
-		epoch   uint64
-		version clparams.StateVersion
+		slot uint64
+		from clparams.StateVersion
+		to   clparams.StateVersion
 	}{
-		{0, clparams.GloasVersion},
-		{1, clparams.HezeVersion},
-		{5, clparams.PQVersion},
+		{0, clparams.GloasVersion, clparams.GloasVersion},
+		{cfg.SlotsPerEpoch - 1, clparams.GloasVersion, clparams.HezeVersion},
+		{cfg.SlotsPerEpoch, clparams.HezeVersion, clparams.HezeVersion},
+		{5*cfg.SlotsPerEpoch - 1, clparams.HezeVersion, clparams.PQVersion},
+		{5 * cfg.SlotsPerEpoch, clparams.PQVersion, clparams.PQVersion},
 	} {
-		t.Run(tc.version.String(), func(t *testing.T) {
-			slot := tc.epoch * cfg.SlotsPerEpoch
+		t.Run(tc.from.String()+" to "+tc.to.String(), func(t *testing.T) {
+			slot := tc.slot
 			r := &PQReplay{Config: config, State: filepath.Join(dir, "state.ssz"), Blocks: t.TempDir()}
 			s := state.New(&cfg)
-			s.SetVersion(tc.version)
+			s.SetVersion(tc.from)
 			require.NoError(t, s.SetSlot(slot))
 			data, err := s.EncodeSSZ(nil)
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(r.State, data, 0o644))
 			require.NoError(t, r.Run(t.Context()))
 
-			block := cltypes.NewSignedBeaconBlock(&cfg, tc.version)
+			block := cltypes.NewSignedBeaconBlock(&cfg, tc.to)
 			block.Block.Slot = slot + 1
 			path := filepath.Join(r.Blocks, fmt.Sprintf("%d.ssz", block.Block.Slot))
 			data, err = block.EncodeSSZ(nil)
@@ -121,6 +151,13 @@ PQ_FORK_EPOCH: 5
 			require.ErrorContains(t, r.Run(t.Context()), "block slot does not match")
 		})
 	}
+}
+
+func TestPQReplayShortState(t *testing.T) {
+	dir := t.TempDir()
+	r := &PQReplay{Config: pqDevnetConfig, State: filepath.Join(dir, "state.ssz"), Blocks: dir}
+	require.NoError(t, os.WriteFile(r.State, make([]byte, 47), 0o644))
+	require.ErrorContains(t, r.Run(t.Context()), "decode start state: serialized beacon state too short")
 }
 
 func TestPQBlockSlots(t *testing.T) {

@@ -34,9 +34,6 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 )
 
-// PQReplay applies PQ blocks (N.ssz) and payload envelopes (N.envelope.ssz) from a directory to a
-// start state, and stops at the first slot that fails. Checks turns on the signature and proof checks.
-// To, if not 0, is the last slot to replay.
 type PQReplay struct {
 	Config string
 	State  string
