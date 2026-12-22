@@ -996,6 +996,63 @@ func (a *ArchiveSanitizer) Run(ctx context.Context) error {
 	return nil
 }
 
+type CompareRoots struct {
+	Ref, Target string
+	From, To    uint64
+	OutCSV      string
+}
+
+func (c *CompareRoots) Run(ctx context.Context) (err error) {
+	if c.From >= c.To {
+		return errors.New("--from must be less than --to")
+	}
+	out, err := os.Create(c.OutCSV)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, out.Close()) }()
+	if _, err := fmt.Fprintln(out, "slot,result,ref_root,target_root,ref_ns,target_ns"); err != nil {
+		return err
+	}
+	nodes := [...]struct{ name, url string }{{"ref", c.Ref}, {"target", c.Target}}
+	order := [2]int{0, 1}
+	var mismatched, missing uint64
+	for slot := c.From; slot < c.To; slot++ {
+		var roots [2]string
+		var elapsed [2]time.Duration
+		for _, i := range order {
+			reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			start := time.Now()
+			root, err := getStateRootAtSlot(reqCtx, nodes[i].url, slot)
+			elapsed[i] = time.Since(start)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%s: %w", nodes[i].name, err)
+			}
+			if root != (common.Hash{}) {
+				roots[i] = root.Hex()
+			}
+		}
+		order[0], order[1] = order[1], order[0]
+		result := "match"
+		switch {
+		case roots[0] == "" || roots[1] == "":
+			result = "missing"
+			missing++
+		case roots[0] != roots[1]:
+			result = "mismatch"
+			mismatched++
+		}
+		if _, err := fmt.Fprintf(out, "%d,%s,%s,%s,%d,%d\n", slot, result, roots[0], roots[1], elapsed[0].Nanoseconds(), elapsed[1].Nanoseconds()); err != nil {
+			return err
+		}
+	}
+	if mismatched != 0 || missing != 0 {
+		return fmt.Errorf("state roots: %d mismatched, %d missing", mismatched, missing)
+	}
+	return nil
+}
+
 type BenchmarkNode struct {
 	chainCfg
 	BaseURL  string
