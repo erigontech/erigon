@@ -68,6 +68,61 @@ func writePQEnvelope(t *testing.T, dir string, slot uint64) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", slot)), buf, 0o644))
 }
 
+func TestPQReplayForkSchedule(t *testing.T) {
+	dir := t.TempDir()
+	config := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(config, []byte(`PRESET_BASE: minimal
+ALTAIR_FORK_EPOCH: 0
+BELLATRIX_FORK_EPOCH: 0
+CAPELLA_FORK_EPOCH: 0
+DENEB_FORK_EPOCH: 0
+ELECTRA_FORK_EPOCH: 0
+FULU_FORK_EPOCH: 0
+GLOAS_FORK_EPOCH: 0
+HEZE_FORK_EPOCH: 1
+PQ_FORK_EPOCH: 5
+`), 0o644))
+	cfg, _, err := clparams.CustomConfig(config)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		epoch   uint64
+		version clparams.StateVersion
+	}{
+		{0, clparams.GloasVersion},
+		{1, clparams.HezeVersion},
+		{5, clparams.PQVersion},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			slot := tc.epoch * cfg.SlotsPerEpoch
+			r := &PQReplay{Config: config, State: filepath.Join(dir, "state.ssz"), Blocks: t.TempDir()}
+			s := state.New(&cfg)
+			s.SetVersion(tc.version)
+			require.NoError(t, s.SetSlot(slot))
+			data, err := s.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(r.State, data, 0o644))
+			require.NoError(t, r.Run(t.Context()))
+
+			block := cltypes.NewSignedBeaconBlock(&cfg, tc.version)
+			block.Block.Slot = slot + 1
+			path := filepath.Join(r.Blocks, fmt.Sprintf("%d.ssz", block.Block.Slot))
+			data, err = block.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, data, 0o644))
+			require.ErrorContains(t, r.Run(t.Context()), "process block:")
+			r.Checks = true
+			require.ErrorContains(t, r.Run(t.Context()), "process block:")
+			block.Block.Slot++
+			data, err = block.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, data, 0o644))
+			require.ErrorContains(t, r.Run(t.Context()), "block slot does not match")
+			r.Checks = false
+			require.ErrorContains(t, r.Run(t.Context()), "block slot does not match")
+		})
+	}
+}
+
 func TestPQBlockSlots(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"10.ssz", "10.envelope.ssz", "10.json", "9.ssz", "100.ssz", "missing.txt", "x.ssz"} {

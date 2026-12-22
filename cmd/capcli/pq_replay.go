@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/utils"
 )
 
 // PQReplay applies PQ blocks (N.ssz) and payload envelopes (N.envelope.ssz) from a directory to a
@@ -53,15 +54,18 @@ func (r *PQReplay) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	startSlot, err := utils.ExtractSlotFromSerializedBeaconState(buf)
+	if err != nil {
+		return fmt.Errorf("decode start state: %w", err)
+	}
 	s := state.New(&cfg)
-	if err := s.DecodeSSZ(buf, int(clparams.PQVersion)); err != nil {
+	if err := s.DecodeSSZ(buf, int(cfg.GetCurrentStateVersion(startSlot/cfg.SlotsPerEpoch))); err != nil {
 		return fmt.Errorf("decode start state: %w", err)
 	}
 	slots, err := pqBlockSlots(r.Blocks)
 	if err != nil {
 		return err
 	}
-	startSlot := s.Slot()
 	replayed := 0
 	start := time.Now()
 	for _, slot := range slots {
@@ -96,9 +100,13 @@ func (r *PQReplay) replaySlot(cfg *clparams.BeaconChainConfig, s *state.CachingB
 	if err != nil {
 		return err
 	}
-	block := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
-	if err := block.DecodeSSZ(buf, int(clparams.PQVersion)); err != nil {
+	version := cfg.GetCurrentStateVersion(slot / cfg.SlotsPerEpoch)
+	block := cltypes.NewSignedBeaconBlock(cfg, version)
+	if err := block.DecodeSSZ(buf, int(version)); err != nil {
 		return fmt.Errorf("decode block: %w", err)
+	}
+	if block.Block.Slot != slot {
+		return fmt.Errorf("block slot does not match file slot: got %d, want %d", block.Block.Slot, slot)
 	}
 	if r.Checks {
 		err = transition.TransitionState(s, block, nil, true)
@@ -123,8 +131,8 @@ func (r *PQReplay) replaySlot(cfg *clparams.BeaconChainConfig, s *state.CachingB
 	if err != nil {
 		return err
 	}
-	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.PQVersion)}
-	if err := envelope.DecodeSSZ(buf, int(clparams.PQVersion)); err != nil {
+	envelope := cltypes.NewSignedExecutionPayloadEnvelope(cfg, version)
+	if err := envelope.DecodeSSZ(buf, int(version)); err != nil {
 		return fmt.Errorf("decode envelope: %w", err)
 	}
 	machine := transition.DefaultMachine
