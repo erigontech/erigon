@@ -24,6 +24,8 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/p2p"
+	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/p2p/enr"
@@ -69,60 +71,34 @@ func (c *ConsensusHandlers) goodbyeHandler(s network.Stream) error {
 	return nil
 }
 
-func (c *ConsensusHandlers) metadataV1Handler(s network.Stream) error {
-	subnetField := [8]byte{}
-	attSubEnr := enr.WithEntry(c.netCfg.AttSubnetKey, &subnetField)
-	if err := c.me.Node().Load(attSubEnr); err != nil {
-		return err
-	}
-	//me.Load()
-	return ssz_snappy.EncodeAndWrite(s, &cltypes.Metadata{
-		SeqNumber: c.me.Seq(),
-		Attnets:   subnetField,
-	}, SuccessfulResponsePrefix)
-}
-
-func (c *ConsensusHandlers) metadataV2Handler(s network.Stream) error {
-	subnetField := [8]byte{}
-	syncnetField := [1]byte{}
-	attSubEnr := enr.WithEntry(c.netCfg.AttSubnetKey, &subnetField)
-	syncNetEnr := enr.WithEntry(c.netCfg.SyncCommsSubnetKey, &syncnetField)
-	if err := c.me.Node().Load(attSubEnr); err != nil {
-		return err
-	}
-	if err := c.me.Node().Load(syncNetEnr); err != nil {
-		return err
-	}
-
-	return ssz_snappy.EncodeAndWrite(s, &cltypes.Metadata{
-		SeqNumber: c.me.Seq(),
-		Attnets:   subnetField,
-		Syncnets:  &syncnetField,
-	}, SuccessfulResponsePrefix)
-}
-
-func (c *ConsensusHandlers) metadataV3Handler(s network.Stream) error {
-	if c.ethClock.GetCurrentEpoch() < c.beaconConfig.FuluForkEpoch {
+func (c *ConsensusHandlers) metadataHandler(s network.Stream) error {
+	topic := string(s.Protocol())
+	version := c.beaconConfig.GetCurrentStateVersion(c.ethClock.GetCurrentEpoch())
+	if topic == communication.MetadataProtocolV3 && version < clparams.FuluVersion ||
+		topic == communication.MetadataProtocolV4 && version < clparams.PQVersion {
 		return nil
 	}
-	subnetField := [8]byte{}
-	syncnetField := [1]byte{}
-	attSubEnr := enr.WithEntry(c.netCfg.AttSubnetKey, &subnetField)
-	syncNetEnr := enr.WithEntry(c.netCfg.SyncCommsSubnetKey, &syncnetField)
-	if err := c.me.Node().Load(attSubEnr); err != nil {
-		return err
-	}
-	if err := c.me.Node().Load(syncNetEnr); err != nil {
-		return err
-	}
 
-	cgc := c.peerdasStateReader.GetAdvertisedCgc()
-	return ssz_snappy.EncodeAndWrite(s, &cltypes.Metadata{
-		SeqNumber:         c.me.Seq(),
-		Attnets:           subnetField,
-		Syncnets:          &syncnetField,
-		CustodyGroupCount: &cgc,
-	}, SuccessfulResponsePrefix)
+	node := c.me.Node()
+	metadata := &cltypes.Metadata{SeqNumber: node.Seq()}
+	if err := node.Load(enr.WithEntry(c.netCfg.AttSubnetKey, &metadata.Attnets)); err != nil {
+		return err
+	}
+	if version >= clparams.PQVersion {
+		p2p.LimitAttnets(metadata.Attnets[:], c.beaconConfig.AttestationSubnetCountPQ)
+	}
+	if topic == communication.MetadataProtocolV2 || topic == communication.MetadataProtocolV3 {
+		metadata.Syncnets = new([1]byte)
+		if version < clparams.PQVersion {
+			if err := node.Load(enr.WithEntry(c.netCfg.SyncCommsSubnetKey, metadata.Syncnets)); err != nil {
+				return err
+			}
+		}
+	}
+	if topic == communication.MetadataProtocolV3 || topic == communication.MetadataProtocolV4 {
+		metadata.CustodyGroupCount = new(c.peerdasStateReader.GetAdvertisedCgc())
+	}
+	return ssz_snappy.EncodeAndWrite(s, metadata, SuccessfulResponsePrefix)
 }
 
 func (c *ConsensusHandlers) statusHandler(s network.Stream) error {

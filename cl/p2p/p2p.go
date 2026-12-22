@@ -80,8 +80,9 @@ type p2pManager struct {
 	udpv5    *discover.UDPv5
 	ethClock eth_clock.EthereumClock
 
-	syncnetsMu sync.Mutex
-	syncnets   bitfield.Bitvector4
+	subnetsMu sync.Mutex
+	attnets   bitfield.Bitvector64
+	syncnets  bitfield.Bitvector4
 }
 
 func loadOrGenerateKey(dataDir string) (*ecdsa.PrivateKey, error) {
@@ -335,20 +336,19 @@ func (p *p2pManager) setupENR() error {
 	if err != nil {
 		return err
 	}
-	initialAttnets := bitfield.NewBitvector64()
+	p.attnets = bitfield.NewBitvector64()
 	p.syncnets = bitfield.NewBitvector4()
 	if p.cfg.SubscribeAllTopics {
 		// Advertise every attestation and sync committee subnet of the current fork
 		// so that peers see us as a useful node and keep us connected.
 		epoch := p.ethClock.GetCurrentEpoch()
 		for i := range p.cfg.BeaconConfig.AttestationSubnetCountAtEpoch(epoch, p.cfg.NetworkConfig) {
-			initialAttnets.SetBitAt(i, true)
+			p.attnets.SetBitAt(i, true)
 		}
 		p.syncnets[0] = 0x0f
 	}
 	node.Set(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, forkId))
-	node.Set(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, initialAttnets.Bytes()))
-	p.publishSyncnets()
+	p.publishSubnets()
 	node.Set(enr.WithEntry(p.cfg.NetworkConfig.CgcKey, peerdasstate.EncodeCgc(p.cfg.BeaconConfig.CustodyRequirement)))
 	node.Set(enr.WithEntry(p.cfg.NetworkConfig.NfdKey, nfd))
 	return nil
@@ -365,9 +365,12 @@ func (p *p2pManager) updateENR() {
 			break
 		}
 		// sleep until next fork epoch
-		wakeupTime := p.ethClock.GetSlotTime(nextForkEpoch * p.cfg.BeaconConfig.SlotsPerEpoch).Add(time.Second)
+		wakeupTime := p.ethClock.GetSlotTime(nextForkEpoch * p.cfg.BeaconConfig.SlotsPerEpoch)
+		if nextForkEpoch != p.cfg.BeaconConfig.PQForkEpoch {
+			wakeupTime = wakeupTime.Add(time.Second)
+		}
 		log.Info("[Sentinel] Sleeping until next fork epoch", "nextForkEpoch", nextForkEpoch, "wakeupTime", wakeupTime)
-		time.Sleep(time.Until(wakeupTime)) // add 1 second for safety
+		time.Sleep(time.Until(wakeupTime))
 		nfd, err := p.ethClock.NextForkDigest()
 		if err != nil {
 			log.Warn("[Sentinel] Could not get next fork digest", "err", err)
@@ -380,38 +383,56 @@ func (p *p2pManager) updateENR() {
 			break
 		}
 		node.Set(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, forkId))
-		p.syncnetsMu.Lock()
-		p.publishSyncnets()
-		p.syncnetsMu.Unlock()
+		p.subnetsMu.Lock()
+		p.publishSubnets()
+		p.subnetsMu.Unlock()
 		log.Info("[Sentinel] Updated fork id, nfd and syncnets")
 	}
 }
 
 func (p *p2pManager) SetENRAttSubnets(subnets []uint64) {
-	attnets := bitfield.NewBitvector64()
+	p.subnetsMu.Lock()
+	defer p.subnetsMu.Unlock()
+	clear(p.attnets)
 	for _, subnet := range subnets {
-		attnets.SetBitAt(subnet, true)
+		p.attnets.SetBitAt(subnet, true)
 	}
-	p.udpv5.LocalNode().Set(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, attnets.Bytes()))
+	p.publishSubnets()
 }
 
 func (p *p2pManager) UpdateENRSyncNets(subnetIndex int, on bool) {
-	p.syncnetsMu.Lock()
-	defer p.syncnetsMu.Unlock()
+	p.subnetsMu.Lock()
+	defer p.subnetsMu.Unlock()
 	// Sync committee subnets use Bitvector4 (1 byte for 4 subnets).
 	if subnetIndex < 0 || uint64(subnetIndex) >= p.syncnets.Len() {
 		log.Error("[Sentinel] Sync subnet index out of range", "subnetIndex", subnetIndex)
 		return
 	}
 	p.syncnets.SetBitAt(uint64(subnetIndex), on)
-	p.publishSyncnets()
+	p.publishSubnets()
 	log.Debug("[Sentinel] Updated sync subnet", "subnetIndex", subnetIndex, "on", on)
 }
 
-func (p *p2pManager) publishSyncnets() {
-	subnets := p.syncnets.Bytes()
-	if !p.cfg.BeaconConfig.GetCurrentStateVersion(p.ethClock.GetCurrentEpoch()).HasSyncCommittee() {
-		subnets[0] = 0
+func (p *p2pManager) publishSubnets() {
+	node := p.udpv5.LocalNode()
+	cfg := p.cfg.NetworkConfig
+	version := p.cfg.BeaconConfig.GetCurrentStateVersion(p.ethClock.GetCurrentEpoch())
+	if version >= clparams.PQVersion {
+		clear(p.syncnets)
+		node.Delete(enr.WithEntry(cfg.SyncCommsSubnetKey, nil))
+		LimitAttnets(p.attnets, p.cfg.BeaconConfig.AttestationSubnetCountPQ)
+	} else {
+		subnets := p.syncnets.Bytes()
+		if !version.HasSyncCommittee() {
+			subnets[0] = 0
+		}
+		node.Set(enr.WithEntry(cfg.SyncCommsSubnetKey, subnets))
 	}
-	p.udpv5.LocalNode().Set(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, subnets))
+	node.Set(enr.WithEntry(cfg.AttSubnetKey, p.attnets.Bytes()))
+}
+
+func LimitAttnets(attnets bitfield.Bitvector64, count uint64) {
+	for i := count; i < attnets.Len(); i++ {
+		attnets.SetBitAt(i, false)
+	}
 }

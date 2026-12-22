@@ -179,9 +179,12 @@ func (a *ApiHandler) GetEthV1NodeIdentity(w http.ResponseWriter, r *http.Request
 	metadata := map[string]any{
 		"seq_number": strconv.FormatUint(id.Metadata.Seq, 10),
 		"attnets":    "0x" + id.Metadata.Attnets,
-		"syncnets":   "0x" + id.Metadata.Syncnets,
 	}
-	if a.ethClock.GetCurrentEpoch() >= a.beaconChainCfg.FuluForkEpoch {
+	epoch := a.ethClock.GetCurrentEpoch()
+	if epoch < a.beaconChainCfg.PQForkEpoch && id.Metadata.Syncnets != "" {
+		metadata["syncnets"] = "0x" + id.Metadata.Syncnets
+	}
+	if epoch >= a.beaconChainCfg.FuluForkEpoch {
 		metadata["custody_group_count"] = strconv.FormatUint(a.peerDas.StateReader().GetAdvertisedCgc(), 10)
 	}
 	return newBeaconResponse(map[string]any{

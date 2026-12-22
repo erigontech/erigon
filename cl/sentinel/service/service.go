@@ -407,6 +407,10 @@ func (s *SentinelServer) SendPeerRequest(ctx context.Context, reqWithPeer *senti
 func (s *SentinelServer) Identity(ctx context.Context, in *sentinelproto.EmptyMessage) (*sentinelproto.IdentityResponse, error) {
 	// call s.sentinel.Identity()
 	pid, enr, p2pAddresses, discoveryAddresses, metadata := s.sentinel.Identity()
+	var syncnets string
+	if metadata.Syncnets != nil {
+		syncnets = fmt.Sprintf("%x", *metadata.Syncnets)
+	}
 	return &sentinelproto.IdentityResponse{
 		Pid:                pid,
 		Enr:                enr,
@@ -415,7 +419,7 @@ func (s *SentinelServer) Identity(ctx context.Context, in *sentinelproto.EmptyMe
 		Metadata: &sentinelproto.Metadata{
 			Seq:      metadata.SeqNumber,
 			Attnets:  fmt.Sprintf("%x", metadata.Attnets),
-			Syncnets: fmt.Sprintf("%x", *metadata.Syncnets),
+			Syncnets: syncnets,
 		},
 	}, nil
 }

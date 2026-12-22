@@ -19,10 +19,12 @@ package rpc
 import (
 	"bytes"
 	"context"
-	"maps"
+	"encoding/binary"
+	"errors"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -30,7 +32,6 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/cltypes"
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -48,34 +49,48 @@ func (s *metadataResponseSentinel) SendPeerRequest(_ context.Context, req *senti
 	return &sentinelproto.ResponseData{Data: s.response, Peer: &sentinelproto.Peer{Pid: req.Pid}}, nil
 }
 
-func requestMetadata(t *testing.T, response []byte) (*cltypes.Metadata, error) {
-	t.Helper()
-	peers := &columnDataPeers{sentinel: &metadataResponseSentinel{response: response}}
-	metadata := &cltypes.Metadata{Syncnets: new([1]byte), CustodyGroupCount: new(uint64)}
-	return metadata, peers.simpleReuqest(t.Context(), "peer", "topic", metadata, nil)
-}
-
 func encodedMetadata(t *testing.T, size int, cgc uint64) []byte {
 	t.Helper()
-	raw, err := (&cltypes.Metadata{SeqNumber: 1, Syncnets: &[1]byte{}, CustodyGroupCount: &cgc}).EncodeSSZ(nil)
-	require.NoError(t, err)
-	raw = append(raw, make([]byte, 100)...)[:size]
+	raw := make([]byte, max(size, 25))
+	raw[0] = 1
+	offset := 17
+	if size == 24 {
+		offset = 16
+	}
+	binary.LittleEndian.PutUint64(raw[offset:], cgc)
 	var body bytes.Buffer
-	require.NoError(t, ssz_snappy.EncodeAndWrite(&body, rawSSZBytes(raw)))
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&body, rawSSZBytes(raw[:size])))
 	return body.Bytes()
 }
 
-// The peer selector requests MetaData v3, which encodes to 25 bytes.
-func TestPeerMetadataRequestAcceptsOnlyMetadataV3Size(t *testing.T) {
-	metadata, err := requestMetadata(t, encodedMetadata(t, 25, 4))
-	require.NoError(t, err)
-	require.Equal(t, uint64(4), *metadata.CustodyGroupCount)
-	for size := 16; size <= 26; size++ {
-		if size == 25 {
-			continue
-		}
-		_, err = requestMetadata(t, encodedMetadata(t, size, 4))
-		require.Error(t, err, "size %d", size)
+func TestPeerMetadataRequestSizes(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		pq   bool
+		size int
+	}{
+		{"v3", false, 25},
+		{"v4", true, 24},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &metadataResponseSentinel{}
+			peers := &columnDataPeers{sentinel: s}
+			key := peerDataKey{pid: "peer", pq: tt.pq}
+			for size := 15; size <= 26; size++ {
+				s.response = encodedMetadata(t, size, 4)
+				metadata, err := peers.requestMetadata(t.Context(), key)
+				if size != tt.size {
+					require.Error(t, err, "size %d", size)
+					continue
+				}
+				require.NoError(t, err)
+				require.Equal(t, tt.pq, metadata.Syncnets == nil)
+				require.Equal(t, uint64(4), *metadata.CustodyGroupCount)
+				s.response = s.response[:len(s.response)-1]
+				_, err = peers.requestMetadata(t.Context(), key)
+				require.Error(t, err)
+			}
+		})
 	}
 }
 
@@ -85,58 +100,84 @@ func TestPeerMetadataRequestRejectsOversizedResponseBeforeDecompressing(t *testi
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	_, err := requestMetadata(t, body.Bytes())
+	peers := &columnDataPeers{sentinel: &metadataResponseSentinel{response: body.Bytes()}}
+	_, err := peers.requestMetadata(t.Context(), peerDataKey{pid: "peer"})
 	runtime.ReadMemStats(&after)
 	require.Error(t, err)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(clparams.MaxPayloadSize)/4, "the response must not be decompressed")
 }
 
 type connectedPeerSentinel struct {
-	metadataResponseSentinel
-	enodeID string
-	topics  chan string
+	sentinelproto.SentinelClient
+	enodeID   string
+	topics    chan string
+	responses map[string][]byte
 }
 
 func (s *connectedPeerSentinel) PeersInfo(context.Context, *sentinelproto.PeersInfoRequest, ...grpc.CallOption) (*sentinelproto.PeersInfoResponse, error) {
 	return &sentinelproto.PeersInfoResponse{Peers: []*sentinelproto.Peer{{Pid: "peer", EnodeId: s.enodeID}}}, nil
 }
 
-func (s *connectedPeerSentinel) SendPeerRequest(ctx context.Context, req *sentinelproto.RequestDataWithPeer, opts ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
+func (s *connectedPeerSentinel) SendPeerRequest(_ context.Context, req *sentinelproto.RequestDataWithPeer, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
 	s.topics <- req.Topic
-	return s.metadataResponseSentinel.SendPeerRequest(ctx, req, opts...)
+	data, ok := s.responses[req.Topic]
+	if !ok || len(req.Data) != 0 {
+		return nil, errors.New("unexpected metadata request")
+	}
+	return &sentinelproto.ResponseData{Data: data, Peer: &sentinelproto.Peer{Pid: req.Pid}}, nil
 }
 
-func TestPeerSelectorAddsAPeerFromItsMetadataV3(t *testing.T) {
+func TestPeerSelectorMetadata(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	if clparams.GetBeaconConfig() == nil {
 		clparams.InitGlobalStaticConfig(&cfg)
 	}
-	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
-	clock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.FuluVersion).AnyTimes()
 	// Neither the custody requirement nor the full custody, so the mask shows that the advertised count is used.
 	const cgc = 8
 	require.NotEqual(t, uint64(cgc), cfg.CustodyRequirement)
-	enodeID := strings.Repeat("01", 32)
-	want, err := peerdasutils.GetCustodyColumns(enode.HexID(enodeID), cgc)
-	require.NoError(t, err)
-	require.Len(t, want, cgc)
-	sentinel := &connectedPeerSentinel{
-		metadataResponseSentinel: metadataResponseSentinel{response: encodedMetadata(t, 25, cgc)},
-		enodeID:                  enodeID,
-		topics:                   make(chan string, 1),
+	const v4 = "/eth2/beacon_chain/req/metadata/4/ssz_snappy"
+	for _, start := range []clparams.StateVersion{clparams.FuluVersion, clparams.HezeVersion, clparams.PQVersion} {
+		t.Run(start.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fork := time.Now().Add(peersCandidateRefreshInterval)
+				clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+				clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+				clock.EXPECT().StateVersionByEpoch(gomock.Any()).DoAndReturn(func(uint64) clparams.StateVersion {
+					if time.Now().Before(fork) {
+						return start
+					}
+					return clparams.PQVersion
+				}).AnyTimes()
+				s := &connectedPeerSentinel{
+					enodeID:   strings.Repeat("01", 32),
+					topics:    make(chan string, 2),
+					responses: map[string][]byte{v4: encodedMetadata(t, 24, 12)},
+				}
+				if start < clparams.PQVersion {
+					s.responses[communication.MetadataProtocolV3] = encodedMetadata(t, 25, cgc)
+				}
+				peers := newColumnPeers(t.Context(), s, &cfg, clock)
+				check := func(topic string, count uint64) {
+					t.Helper()
+					synctest.Wait()
+					require.Len(t, s.topics, 1)
+					require.Equal(t, topic, <-s.topics)
+					want, err := peerdasutils.GetCustodyColumns(enode.HexID(s.enodeID), count)
+					require.NoError(t, err)
+					require.Len(t, want, int(count))
+					peers.peersMutex.RLock()
+					defer peers.peersMutex.RUnlock()
+					require.Equal(t, []peerData{{pid: "peer", mask: want}}, peers.peersQueue)
+				}
+				if start < clparams.PQVersion {
+					check(communication.MetadataProtocolV3, cgc)
+					time.Sleep(peersCandidateRefreshInterval)
+				}
+				check(v4, 12)
+				time.Sleep(peersCandidateRefreshInterval)
+				synctest.Wait()
+				require.Empty(t, s.topics)
+			})
+		})
 	}
-
-	peers := newColumnPeers(t.Context(), sentinel, &cfg, clock)
-	select {
-	case topic := <-sentinel.topics:
-		require.Equal(t, communication.MetadataProtocolV3, topic)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the peer selector did not request the peer's metadata")
-	}
-	require.Eventually(t, func() bool {
-		peers.peersMutex.RLock()
-		defer peers.peersMutex.RUnlock()
-		return len(peers.peersQueue) == 1 && peers.peersQueue[0].pid == "peer" && maps.Equal(peers.peersQueue[0].mask, want)
-	}, 5*time.Second, 10*time.Millisecond)
 }

@@ -19,6 +19,7 @@ package p2p
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/OffchainLabs/go-bitfield"
@@ -76,6 +77,7 @@ func TestSetupENRAttestationSubnets(t *testing.T) {
 		{name: "phase0 subscribe all", subscribeAll: true, phase0: true, wantAttnets: 64},
 		{name: "phase0 persistent subnets", phase0: true},
 		{name: "subscribe all at pq", subscribeAll: true, pq: true, wantAttnets: 16},
+		{name: "persistent subnets at pq", pq: true},
 	}
 
 	for _, tt := range tests {
@@ -105,14 +107,82 @@ func TestSetupENRAttestationSubnets(t *testing.T) {
 			require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, &attnets)))
 			require.Equal(t, tt.wantAttnets, attnets.Count())
 			var syncnets bitfield.Bitvector4
+			if tt.pq {
+				requireNoSyncnets(t, p)
+				p.UpdateENRSyncNets(1, true)
+				requireNoSyncnets(t, p)
+				return
+			}
 			require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &syncnets)))
 			require.Equal(t, []byte{tt.wantSyncnets}, syncnets.Bytes())
 			p.UpdateENRSyncNets(1, true)
 			require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &syncnets)))
-			if tt.phase0 || tt.pq {
+			if tt.phase0 {
 				require.Equal(t, []byte{0}, syncnets.Bytes())
 			} else {
 				require.Equal(t, []byte{tt.wantSyncnets | 0x02}, syncnets.Bytes())
+			}
+		})
+	}
+}
+
+func requireNoSyncnets(t *testing.T, p *p2pManager) {
+	t.Helper()
+	var syncnets [1]byte
+	err := p.udpv5.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &syncnets))
+	require.True(t, enr.IsNotFound(err), "syncnets=%x err=%v", syncnets, err)
+}
+
+func TestENRSubnetsAtPQ(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		all  bool
+		want [8]byte
+	}{
+		{"subscribe all", true, [8]byte{0xff, 0xff}},
+		{"dynamic", false, [8]byte{0x02, 0x80}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p, listener := newENRTestP2P(t, tt.all)
+			cfg := p.cfg.BeaconConfig
+			cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = cfg.FuluForkEpoch, cfg.FuluForkEpoch, cfg.FuluForkEpoch+1
+			epoch := cfg.PQForkEpoch - 1
+			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 { return epoch }).AnyTimes()
+			clock.EXPECT().ForkId().Return(make([]byte, 16), nil).Times(2)
+			clock.EXPECT().NextForkDigest().Return(common.Bytes4{}, nil).Times(2)
+			clock.EXPECT().NextForkEpochIncludeBPO().Return(cfg.PQForkEpoch)
+			clock.EXPECT().GetSlotTime(cfg.PQForkEpoch * cfg.SlotsPerEpoch).DoAndReturn(func(uint64) time.Time {
+				epoch = cfg.PQForkEpoch
+				return time.Now()
+			})
+			clock.EXPECT().NextForkEpochIncludeBPO().Return(cfg.FarFutureEpoch)
+			p.ethClock = clock
+			require.NoError(t, p.setupENR())
+			if !tt.all {
+				p.SetENRAttSubnets([]uint64{1, 15, 16, 63})
+				p.UpdateENRSyncNets(2, true)
+			}
+			var syncnets [1]byte
+			require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &syncnets)))
+			require.NotZero(t, syncnets)
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				p.updateENR()
+				require.Zero(t, time.Since(start), "PQ ENR update was delayed after the fork")
+			})
+			requireNoSyncnets(t, p)
+			var attnets [8]byte
+			require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, &attnets)))
+			require.Equal(t, tt.want, attnets)
+			p.UpdateENRSyncNets(2, false)
+			requireNoSyncnets(t, p)
+			p.UpdateENRSyncNets(1, true)
+			requireNoSyncnets(t, p)
+			if !tt.all {
+				p.SetENRAttSubnets([]uint64{8, 17, 63})
+				require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, &attnets)))
+				require.Equal(t, [8]byte{0, 1}, attnets)
 			}
 		})
 	}

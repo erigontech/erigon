@@ -16,7 +16,6 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/common/ssz"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 	"github.com/erigontech/erigon/p2p/enode"
 )
@@ -72,6 +71,7 @@ func newColumnPeers(
 
 type peerDataKey struct {
 	pid string
+	pq  bool
 }
 
 type peerData struct {
@@ -97,16 +97,15 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 		var newPeers []peerData
 		for _, peer := range peers.Peers {
 			pid := peer.Pid
-			peerKey := peerDataKey{pid: pid}
+			peerKey := peerDataKey{pid: pid, pq: currentVersion >= clparams.PQVersion}
 			if data, ok := c.peerMetaCache.Get(peerKey); ok {
 				newPeers = append(newPeers, *data)
 				continue
 			}
 
 			// request metadata
-			// Only MetaData v3 carries the custody group count.
-			metadata := &cltypes.Metadata{Syncnets: new([1]byte), CustodyGroupCount: new(uint64)}
-			if err := c.simpleReuqest(ctx, pid, communication.MetadataProtocolV3, metadata, []byte{}); err != nil {
+			metadata, err := c.requestMetadata(ctx, peerKey)
+			if err != nil {
 				log.Debug("[peerSelector] failed to request peer metadata", "peer", pid, "err", err)
 				continue
 			}
@@ -160,20 +159,23 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 	}
 }
 
-func (c *columnDataPeers) simpleReuqest(ctx context.Context, pid string, topic string, respContainer ssz.EncodableSSZ, payload []byte) error {
+func (c *columnDataPeers) requestMetadata(ctx context.Context, key peerDataKey) (*cltypes.Metadata, error) {
+	topic, version, size := communication.MetadataProtocolV3, clparams.FuluVersion, uint64(25)
+	if key.pq {
+		topic, version, size = communication.MetadataProtocolV4, clparams.PQVersion, 24
+	}
 	resp, err := c.sentinel.SendPeerRequest(ctx, &sentinelproto.RequestDataWithPeer{
-		Pid:   pid,
-		Data:  payload,
+		Pid:   key.pid,
 		Topic: topic,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	rawData := resp.GetData()
-	if err := ssz_snappy.DecodeAndReadNoForkDigestExact(bytes.NewReader(rawData), respContainer, clparams.FuluVersion, uint64(respContainer.EncodingSizeSSZ())); err != nil {
-		return err
+	var metadata cltypes.Metadata
+	if err := ssz_snappy.DecodeAndReadNoForkDigestExact(bytes.NewReader(resp.GetData()), &metadata, version, size); err != nil {
+		return nil, err
 	}
-	return nil
+	return &metadata, nil
 }
 
 func (c *columnDataPeers) pickPeerRoundRobin(

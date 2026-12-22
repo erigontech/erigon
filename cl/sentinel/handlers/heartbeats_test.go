@@ -22,6 +22,7 @@ import (
 	"crypto/ecdsa"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -262,116 +263,59 @@ func TestGoodbyeRejectsMaxDeclaredLength(t *testing.T) {
 	requireResponseCode(t, stream, byte(InvalidRequestPrefix))
 }
 
-func TestMetadataV2(t *testing.T) {
-	ctx := context.Background()
-
-	host, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+func TestMetadataProtocols(t *testing.T) {
+	ctx := t.Context()
+	server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	require.NoError(t, err)
-	t.Cleanup(func() { host.Close() })
-
-	host1, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	t.Cleanup(func() { server.Close() })
+	client, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	require.NoError(t, err)
-	t.Cleanup(func() { host1.Close() })
+	t.Cleanup(func() { client.Close() })
+	require.NoError(t, client.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
 
-	err = host.Connect(ctx, peer.AddrInfo{
-		ID:    host1.ID(),
-		Addrs: host1.Addrs(),
-	})
-	require.NoError(t, err)
-
-	beaconDB, indiciesDB := setupStore(t)
-
-	f := forkchoicemock.NewForkChoiceStorageMock(t)
-	ethClock := getEthClock(t)
-	nc := clparams.NetworkConfigs[chainspec.MainnetChainID]
-	_, beaconCfg := clparams.GetConfigsByNetwork(1)
-	c := NewConsensusHandlers(
-		ctx,
-		beaconDB,
-		indiciesDB,
-		host,
-		&nc,
-		testLocalNode(t),
-		beaconCfg,
-		ethClock,
-		nil, f, nil, nil, nil, true, nil,
-	)
+	netCfg, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = cfg.FuluForkEpoch, cfg.FuluForkEpoch, cfg.FuluForkEpoch+1
+	var epoch atomic.Uint64
+	epoch.Store(cfg.PQForkEpoch - 1)
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetCurrentEpoch().DoAndReturn(epoch.Load).AnyTimes()
+	cgc := uint64(8)
+	das := peerdasstatemock.NewMockPeerDasStateReader(ctrl)
+	das.EXPECT().GetAdvertisedCgc().Return(cgc).AnyTimes()
+	node := testLocalNode(t)
+	c := NewConsensusHandlers(ctx, nil, nil, server, netCfg, node, cfg, clock, nil, nil, nil, nil, das, false, nil)
 	c.Start()
+	const v4 = "/eth2/beacon_chain/req/metadata/4/ssz_snappy"
+	open := func(topic string) network.Stream {
+		t.Helper()
+		stream, err := client.NewStream(ctx, server.ID(), protocol.ID(topic))
+		require.NoError(t, err)
+		require.NoError(t, stream.CloseWrite())
+		return stream
+	}
+	check := func(topic string, size uint64, attnets [8]byte, syncnets *[1]byte, custody *uint64) {
+		t.Helper()
+		stream := open(topic)
+		requireResponseCode(t, stream, SuccessfulResponsePrefix)
+		var got cltypes.Metadata
+		require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigestExact(stream, &got, cfg.GetCurrentStateVersion(epoch.Load()), size))
+		require.Equal(t, cltypes.Metadata{SeqNumber: node.Node().Seq(), Attnets: attnets, Syncnets: syncnets, CustodyGroupCount: custody}, got)
+	}
+	check(communication.MetadataProtocolV1, 16, attnetsTestVal, nil, nil)
+	check(communication.MetadataProtocolV2, 17, attnetsTestVal, &syncnetsTestVal, nil)
+	check(communication.MetadataProtocolV3, 25, attnetsTestVal, &syncnetsTestVal, &cgc)
+	_, err = open(v4).Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
 
-	stream, err := host1.NewStream(ctx, host.ID(), protocol.ID(communication.MetadataProtocolV2))
-	require.NoError(t, err)
-
-	_, err = stream.Write(nil)
-	require.NoError(t, err)
-
-	firstByte := make([]byte, 1)
-	_, err = stream.Read(firstByte)
-	require.NoError(t, err)
-	require.Equal(t, firstByte[0], byte(0))
-
-	p := &cltypes.Metadata{}
-
-	err = ssz_snappy.DecodeAndReadNoForkDigest(stream, p, clparams.Phase0Version)
-	require.NoError(t, err)
-
-	require.Equal(t, attnetsTestVal, p.Attnets)
-	require.Equal(t, &syncnetsTestVal, p.Syncnets)
-}
-
-func TestMetadataV1(t *testing.T) {
-	ctx := context.Background()
-
-	host, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-	require.NoError(t, err)
-	t.Cleanup(func() { host.Close() })
-
-	host1, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-	require.NoError(t, err)
-	t.Cleanup(func() { host1.Close() })
-
-	err = host.Connect(ctx, peer.AddrInfo{
-		ID:    host1.ID(),
-		Addrs: host1.Addrs(),
-	})
-	require.NoError(t, err)
-
-	beaconDB, indiciesDB := setupStore(t)
-
-	f := forkchoicemock.NewForkChoiceStorageMock(t)
-
-	nc := clparams.NetworkConfigs[chainspec.MainnetChainID]
-	ethClock := getEthClock(t)
-	_, beaconCfg := clparams.GetConfigsByNetwork(1)
-	c := NewConsensusHandlers(
-		ctx,
-		beaconDB,
-		indiciesDB,
-		host,
-		&nc,
-		testLocalNode(t),
-		beaconCfg,
-		ethClock,
-		nil, f, nil, nil, nil, true, nil,
-	)
-	c.Start()
-
-	stream, err := host1.NewStream(ctx, host.ID(), protocol.ID(communication.MetadataProtocolV1))
-	require.NoError(t, err)
-
-	_, err = stream.Write(nil)
-	require.NoError(t, err)
-
-	firstByte := make([]byte, 1)
-	_, err = stream.Read(firstByte)
-	require.NoError(t, err)
-	require.Equal(t, firstByte[0], byte(0))
-
-	p := &cltypes.Metadata{}
-
-	err = ssz_snappy.DecodeAndReadNoForkDigest(stream, p, clparams.Phase0Version)
-	require.NoError(t, err)
-
-	require.Equal(t, attnetsTestVal, p.Attnets)
+	epoch.Store(cfg.PQForkEpoch)
+	attnets := [8]byte{1, 5}
+	check(communication.MetadataProtocolV3, 25, attnets, &[1]byte{}, &cgc)
+	node.Delete(enr.WithEntry(netCfg.SyncCommsSubnetKey, nil))
+	check(v4, 24, attnets, nil, &cgc)
+	check(communication.MetadataProtocolV1, 16, attnets, nil, nil)
+	check(communication.MetadataProtocolV2, 17, attnets, &[1]byte{}, nil)
+	require.Equal(t, c.rateLimiter.protocolLimits[communication.MetadataProtocolV3], c.rateLimiter.protocolLimits[v4])
 }
 
 func newStatusTestStream(t *testing.T, protocolID protocol.ID) (network.Stream, *cltypes.Status) {
