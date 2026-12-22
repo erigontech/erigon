@@ -15,6 +15,7 @@ import (
 
 	p2p "github.com/erigontech/erigon/cl/p2p"
 	discover "github.com/erigontech/erigon/p2p/discover"
+	enode "github.com/erigontech/erigon/p2p/enode"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	host "github.com/libp2p/go-libp2p/core/host"
 	metrics "github.com/libp2p/go-libp2p/core/metrics"
@@ -165,6 +166,28 @@ func (m *MockP2PManager) SetENRAttSubnets(subnets []uint64) {
 func (mr *MockP2PManagerMockRecorder) SetENRAttSubnets(subnets any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetENRAttSubnets", reflect.TypeOf((*MockP2PManager)(nil).SetENRAttSubnets), subnets)
+}
+
+func (m *MockP2PManager) LocalENR() *enode.Node {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LocalENR")
+	ret0, _ := ret[0].(*enode.Node)
+	return ret0
+}
+
+func (mr *MockP2PManagerMockRecorder) LocalENR() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LocalENR", reflect.TypeOf((*MockP2PManager)(nil).LocalENR))
+}
+
+func (m *MockP2PManager) StopENR() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "StopENR")
+}
+
+func (mr *MockP2PManagerMockRecorder) StopENR() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StopENR", reflect.TypeOf((*MockP2PManager)(nil).StopENR))
 }
 
 // UDPv5Listener mocks base method.

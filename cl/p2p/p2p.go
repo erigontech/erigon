@@ -22,6 +22,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	elp2p "github.com/erigontech/erigon/p2p"
@@ -81,8 +82,12 @@ type p2pManager struct {
 	udpv5    *discover.UDPv5
 	ethClock eth_clock.EthereumClock
 
-	syncnetsMu sync.Mutex
-	syncnets   bitfield.Bitvector4
+	enrMu     sync.Mutex
+	enrEpoch  uint64
+	cancelENR context.CancelFunc
+	enrWG     sync.WaitGroup
+	attnets   bitfield.Bitvector64
+	syncnets  bitfield.Bitvector4
 }
 
 func loadOrGenerateKey(dataDir string) (*ecdsa.PrivateKey, error) {
@@ -223,7 +228,9 @@ func NewP2Pmanager(ctx context.Context, cfg *P2PConfig, logger log.Logger, ethCl
 		"quic_port", cfg.QUICPort,
 		"enr_quic", enrQUIC,
 		"advertised_addrs", host.Addrs())
-	go p.updateENR()
+	enrCtx, cancelENR := context.WithCancel(p2pCtx)
+	p.cancelENR = cancelENR
+	p.enrWG.Go(func() { p.updateENR(enrCtx) })
 	go p.peerMonitor(p2pCtx)
 	initialized = true
 	return &p, nil
@@ -328,98 +335,137 @@ func (p *p2pManager) setupENR() error {
 			node.Set(enr.QUIC6(p.cfg.QUICPort))
 		}
 	}
-	forkId, err := p.ethClock.ForkId()
-	if err != nil {
-		return err
-	}
-	nfd, err := p.ethClock.NextForkDigest()
-	if err != nil {
-		return err
-	}
-	initialAttnets := bitfield.NewBitvector64()
+	p.attnets = bitfield.NewBitvector64()
 	p.syncnets = bitfield.NewBitvector4()
 	if p.cfg.SubscribeAllTopics {
 		// Advertise every attestation and sync committee subnet of the current fork
 		// so that peers see us as a useful node and keep us connected.
 		epoch := p.ethClock.GetCurrentEpoch()
 		for i := range p.cfg.BeaconConfig.AttestationSubnetCountAtEpoch(epoch, p.cfg.NetworkConfig) {
-			initialAttnets.SetBitAt(i, true)
+			p.attnets.SetBitAt(i, true)
 		}
 		p.syncnets[0] = 0x0f
 	}
-	node.Set(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, forkId))
-	node.Set(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, initialAttnets.Bytes()))
-	p.publishSyncnets()
 	node.Set(enr.WithEntry(p.cfg.NetworkConfig.CgcKey, peerdasstate.EncodeCgc(p.cfg.BeaconConfig.CustodyRequirement)))
-	node.Set(enr.WithEntry(p.cfg.NetworkConfig.NfdKey, nfd))
-	return nil
+	p.enrEpoch = math.MaxUint64
+	return p.publishENR()
 }
 
-func (p *p2pManager) updateENR() {
-	node := p.udpv5.LocalNode()
-	if node == nil {
-		panic("local node is nil")
+func (p *p2pManager) StopENR() {
+	p.cancelENR()
+	p.enrWG.Wait()
+}
+
+func (p *p2pManager) LocalENR() *enode.Node {
+	p.refreshENR()
+	return p.udpv5.LocalNode().Node()
+}
+
+func (p *p2pManager) refreshENR() {
+	p.enrMu.Lock()
+	defer p.enrMu.Unlock()
+	if p.enrEpoch != p.ethClock.GetCurrentEpoch() {
+		if err := p.publishENR(); err != nil {
+			log.Warn("[Sentinel] Could not refresh ENR", "err", err)
+		}
 	}
+}
+
+func (p *p2pManager) updateENR(ctx context.Context) {
 	cfg := p.cfg.BeaconConfig
 	genesis := p.ethClock.GenesisTime()
 	maxUnix := uint64(math.MaxInt64 + time.Time{}.Unix())
-	if genesis >= maxUnix {
-		return
-	}
-	lastWakeEpoch := (maxUnix - genesis - 1) / cfg.SecondsPerSlot / cfg.SlotsPerEpoch
-	for {
+	for ctx.Err() == nil {
 		nextForkEpoch := p.ethClock.NextForkEpochIncludeBPO()
+		p.refreshENR()
+		delaySeconds := uint64(1)
+		if nextForkEpoch == cfg.PQForkEpoch {
+			delaySeconds = 0
+		}
+		if genesis > maxUnix-delaySeconds {
+			return
+		}
+		lastWakeEpoch := (maxUnix - delaySeconds - genesis) / cfg.SecondsPerSlot / cfg.SlotsPerEpoch
 		if nextForkEpoch > lastWakeEpoch {
-			break
+			return
 		}
 		// sleep until next fork epoch
-		wakeupTime := p.ethClock.GetSlotTime(nextForkEpoch * cfg.SlotsPerEpoch).Add(time.Second)
+		wakeupTime := p.ethClock.GetSlotTime(nextForkEpoch * cfg.SlotsPerEpoch).Add(time.Duration(delaySeconds) * time.Second)
 		log.Info("[Sentinel] Sleeping until next fork epoch", "nextForkEpoch", nextForkEpoch, "wakeupTime", wakeupTime)
-		time.Sleep(time.Until(wakeupTime)) // add 1 second for safety
-		nfd, err := p.ethClock.NextForkDigest()
-		if err != nil {
-			log.Warn("[Sentinel] Could not get next fork digest", "err", err)
-			break
+		if common.Sleep(ctx, time.Until(wakeupTime)) != nil {
+			return
 		}
-		node.Set(enr.WithEntry(p.cfg.NetworkConfig.NfdKey, nfd))
-		forkId, err := p.ethClock.ForkId()
-		if err != nil {
-			log.Warn("[Sentinel] Could not get fork id", "err", err)
-			break
-		}
-		node.Set(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, forkId))
-		p.syncnetsMu.Lock()
-		p.publishSyncnets()
-		p.syncnetsMu.Unlock()
-		log.Info("[Sentinel] Updated fork id, nfd and syncnets")
 	}
 }
 
 func (p *p2pManager) SetENRAttSubnets(subnets []uint64) {
-	attnets := bitfield.NewBitvector64()
+	p.enrMu.Lock()
+	defer p.enrMu.Unlock()
+	clear(p.attnets)
 	for _, subnet := range subnets {
-		attnets.SetBitAt(subnet, true)
+		p.attnets.SetBitAt(subnet, true)
 	}
-	p.udpv5.LocalNode().Set(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, attnets.Bytes()))
+	if err := p.publishENR(); err != nil {
+		log.Warn("[Sentinel] Could not publish attnets", "err", err)
+	}
 }
 
 func (p *p2pManager) UpdateENRSyncNets(subnetIndex int, on bool) {
-	p.syncnetsMu.Lock()
-	defer p.syncnetsMu.Unlock()
+	p.enrMu.Lock()
+	defer p.enrMu.Unlock()
 	// Sync committee subnets use Bitvector4 (1 byte for 4 subnets).
 	if subnetIndex < 0 || uint64(subnetIndex) >= p.syncnets.Len() {
 		log.Error("[Sentinel] Sync subnet index out of range", "subnetIndex", subnetIndex)
 		return
 	}
 	p.syncnets.SetBitAt(uint64(subnetIndex), on)
-	p.publishSyncnets()
+	if err := p.publishENR(); err != nil {
+		log.Warn("[Sentinel] Could not publish syncnets", "err", err)
+	}
 	log.Debug("[Sentinel] Updated sync subnet", "subnetIndex", subnetIndex, "on", on)
 }
 
-func (p *p2pManager) publishSyncnets() {
-	subnets := p.syncnets.Bytes()
-	if !p.cfg.BeaconConfig.GetCurrentStateVersion(p.ethClock.GetCurrentEpoch()).HasSyncCommittee() {
-		subnets[0] = 0
+func (p *p2pManager) publishENR() error {
+	node := p.udpv5.LocalNode()
+	cfg := p.cfg.NetworkConfig
+	epoch := p.ethClock.GetCurrentEpoch()
+	var entries, remove []enr.Entry
+	for epoch != p.enrEpoch {
+		id, err := p.ethClock.ForkId()
+		if err != nil {
+			return err
+		}
+		digest, err := p.ethClock.NextForkDigest()
+		if err != nil {
+			return err
+		}
+		if current := p.ethClock.GetCurrentEpoch(); epoch != current {
+			epoch = current
+			continue
+		}
+		entries = append(entries, enr.WithEntry(cfg.Eth2key, id), enr.WithEntry(cfg.NfdKey, digest))
+		break
 	}
-	p.udpv5.LocalNode().Set(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, subnets))
+	version := p.cfg.BeaconConfig.GetCurrentStateVersion(epoch)
+	if version >= clparams.PQVersion {
+		clear(p.syncnets)
+		remove = append(remove, enr.WithEntry(cfg.SyncCommsSubnetKey, nil))
+		LimitAttnets(p.attnets, p.cfg.BeaconConfig.AttestationSubnetCountPQ)
+	} else {
+		subnets := p.syncnets.Bytes()
+		if !version.HasSyncCommittee() {
+			subnets[0] = 0
+		}
+		entries = append(entries, enr.WithEntry(cfg.SyncCommsSubnetKey, subnets))
+	}
+	entries = append(entries, enr.WithEntry(cfg.AttSubnetKey, p.attnets.Bytes()))
+	node.Update(entries, remove...)
+	p.enrEpoch = epoch
+	return nil
+}
+
+func LimitAttnets(attnets bitfield.Bitvector64, count uint64) {
+	for i := count; i < attnets.Len(); i++ {
+		attnets.SetBitAt(i, false)
+	}
 }

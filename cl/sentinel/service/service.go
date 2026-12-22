@@ -118,6 +118,7 @@ func responseBodyWeight(topic string, maxBytes uint64) int64 {
 }
 
 type peerRequestBackend interface {
+	AtPQFork() bool
 	GetPeersCount() (active int, connected int, disconnected int)
 	MarkPeerUseful(pid peer.ID)
 	ConsumeDuplicateLoss(pid peer.ID) bool
@@ -294,6 +295,12 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 			StatusCode: resp.StatusCode,
 			Body:       string(errBody),
 		}
+		if strings.Contains(errorMessage.Body, "protocols not supported") {
+			if req.Topic != communication.MetadataProtocolV4 || !s.peerRequestBackend.AtPQFork() {
+				s.peerRequestBackend.BanPeer(pid)
+			}
+			return nil, errorMessage
+		}
 		//if strings.Contains(errorMessage.Error(), "Read Code: EOF") {
 		// don't ban the peer.
 		//	return nil, errorMessage
@@ -372,10 +379,6 @@ func (s *SentinelServer) SendRequest(ctx context.Context, req *sentinelproto.Req
 
 	resp, err := s.requestPeer(ctx, pid, req)
 	if err != nil {
-		if strings.Contains(err.Error(), "protocols not supported") {
-			s.dropPeer(pid)
-			s.sentinel.Peers().SetBanStatus(pid, true)
-		}
 		s.logger.Trace("[sentinel] peer gave us bad data", "peer", pid, "err", err, "topic", req.Topic)
 		return nil, err
 	}
@@ -394,10 +397,6 @@ func (s *SentinelServer) SendPeerRequest(ctx context.Context, reqWithPeer *senti
 	}
 	resp, err := s.requestPeer(ctx, pid, req)
 	if err != nil {
-		if strings.Contains(err.Error(), "protocols not supported") {
-			s.dropPeer(pid)
-			s.sentinel.Peers().SetBanStatus(pid, true)
-		}
 		s.logger.Trace("[sentinel] peer gave us bad data", "peer", pid, "err", err, "topic", req.Topic)
 		return nil, err
 	}
@@ -407,6 +406,10 @@ func (s *SentinelServer) SendPeerRequest(ctx context.Context, reqWithPeer *senti
 func (s *SentinelServer) Identity(ctx context.Context, in *sentinelproto.EmptyMessage) (*sentinelproto.IdentityResponse, error) {
 	// call s.sentinel.Identity()
 	pid, enr, p2pAddresses, discoveryAddresses, metadata := s.sentinel.Identity()
+	var syncnets string
+	if metadata.Syncnets != nil {
+		syncnets = fmt.Sprintf("%x", *metadata.Syncnets)
+	}
 	return &sentinelproto.IdentityResponse{
 		Pid:                pid,
 		Enr:                enr,
@@ -415,7 +418,7 @@ func (s *SentinelServer) Identity(ctx context.Context, in *sentinelproto.EmptyMe
 		Metadata: &sentinelproto.Metadata{
 			Seq:      metadata.SeqNumber,
 			Attnets:  fmt.Sprintf("%x", metadata.Attnets),
-			Syncnets: fmt.Sprintf("%x", *metadata.Syncnets),
+			Syncnets: syncnets,
 		},
 	}, nil
 }

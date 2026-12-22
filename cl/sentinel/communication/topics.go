@@ -34,6 +34,7 @@ const (
 	Schema1 = "/1"
 	Schema2 = "/2"
 	Schema3 = "/3"
+	Schema4 = "/4"
 )
 
 // Request and Response topics
@@ -71,6 +72,7 @@ var (
 	MetadataProtocolV1 = ProtocolPrefix + MetadataTopic + Schema1 + EncodingProtocol
 	MetadataProtocolV2 = ProtocolPrefix + MetadataTopic + Schema2 + EncodingProtocol
 	MetadataProtocolV3 = ProtocolPrefix + MetadataTopic + Schema3 + EncodingProtocol
+	MetadataProtocolV4 = ProtocolPrefix + MetadataTopic + Schema4 + EncodingProtocol
 
 	StatusProtocolV1 = ProtocolPrefix + StatusTopic + Schema1 + EncodingProtocol
 	StatusProtocolV2 = ProtocolPrefix + StatusTopic + Schema2 + EncodingProtocol
@@ -129,6 +131,7 @@ var AllProtocols = []struct {
 	{MetadataProtocolV1, false},
 	{MetadataProtocolV2, false},
 	{MetadataProtocolV3, false},
+	{MetadataProtocolV4, false},
 	{StatusProtocolV1, false},
 	{StatusProtocolV2, false},
 	{LightClientOptimisticUpdateProtocolV1, false},

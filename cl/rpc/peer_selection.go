@@ -16,7 +16,6 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/common/ssz"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 	"github.com/erigontech/erigon/p2p/enode"
 )
@@ -72,6 +71,7 @@ func newColumnPeers(
 
 type peerDataKey struct {
 	pid string
+	pq  bool
 }
 
 type peerData struct {
@@ -80,10 +80,12 @@ type peerData struct {
 }
 
 func (c *columnDataPeers) refreshPeers(ctx context.Context) {
-	run := func() {
-		currentVersion := c.ethClock.StateVersionByEpoch(c.ethClock.GetCurrentEpoch())
-		if currentVersion < clparams.FuluVersion {
-			return
+	version := func() clparams.StateVersion {
+		return c.ethClock.StateVersionByEpoch(c.ethClock.GetCurrentEpoch())
+	}
+	run := func() (retry bool) {
+		if version() < clparams.FuluVersion {
+			return false
 		}
 		begin := time.Now()
 		state := "connected"
@@ -92,21 +94,24 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 		})
 		if err != nil {
 			log.Warn("[peerSelector] failed to get peers info", "err", err)
-			return
+			return false
 		}
+		pq := version() >= clparams.PQVersion
 		var newPeers []peerData
 		for _, peer := range peers.Peers {
 			pid := peer.Pid
-			peerKey := peerDataKey{pid: pid}
+			peerKey := peerDataKey{pid: pid, pq: pq}
 			if data, ok := c.peerMetaCache.Get(peerKey); ok {
 				newPeers = append(newPeers, *data)
 				continue
 			}
 
 			// request metadata
-			// Only MetaData v3 carries the custody group count.
-			metadata := &cltypes.Metadata{Syncnets: new([1]byte), CustodyGroupCount: new(uint64)}
-			if err := c.simpleReuqest(ctx, pid, communication.MetadataProtocolV3, metadata, []byte{}); err != nil {
+			if pq != (version() >= clparams.PQVersion) {
+				return true
+			}
+			metadata, err := c.requestMetadata(ctx, peerKey)
+			if err != nil {
 				log.Debug("[peerSelector] failed to request peer metadata", "peer", pid, "err", err)
 				continue
 			}
@@ -130,6 +135,10 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 			log.Trace("[peerSelector] added peer", "peer", pid, "custodies", len(custodyIndices))
 		}
 		c.peersMutex.Lock()
+		if pq != (version() >= clparams.PQVersion) {
+			c.peersMutex.Unlock()
+			return true
+		}
 		c.peersQueue = newPeers
 		c.peersIndex = 0
 		for pid, until := range c.coolingUntil {
@@ -144,36 +153,41 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 		//}
 		//log.Debug("[peerSelector] updated peers", "totalPeers", len(peers.Peers), "peerCount", len(newPeers), "custodies", custodies, "elapsedTime", time.Since(begin))
 		log.Debug("[peerSelector] updated peers", "totalPeers", len(peers.Peers), "peerCount", len(newPeers), "elapsedTime", time.Since(begin))
+		return false
 	}
 
 	// begin
 	ticker := time.NewTicker(peersCandidateRefreshInterval)
 	defer ticker.Stop()
-	run()
-	for {
+	for ctx.Err() == nil {
+		if run() {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			run()
 		}
 	}
 }
 
-func (c *columnDataPeers) simpleReuqest(ctx context.Context, pid string, topic string, respContainer ssz.EncodableSSZ, payload []byte) error {
+func (c *columnDataPeers) requestMetadata(ctx context.Context, key peerDataKey) (*cltypes.Metadata, error) {
+	topic, version, size := communication.MetadataProtocolV3, clparams.FuluVersion, uint64(25)
+	if key.pq {
+		topic, version, size = communication.MetadataProtocolV4, clparams.PQVersion, 24
+	}
 	resp, err := c.sentinel.SendPeerRequest(ctx, &sentinelproto.RequestDataWithPeer{
-		Pid:   pid,
-		Data:  payload,
+		Pid:   key.pid,
 		Topic: topic,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	rawData := resp.GetData()
-	if err := ssz_snappy.DecodeAndReadNoForkDigestExact(bytes.NewReader(rawData), respContainer, clparams.FuluVersion, uint64(respContainer.EncodingSizeSSZ())); err != nil {
-		return err
+	var metadata cltypes.Metadata
+	if err := ssz_snappy.DecodeAndReadNoForkDigestExact(bytes.NewReader(resp.GetData()), &metadata, version, size); err != nil {
+		return nil, err
 	}
-	return nil
+	return &metadata, nil
 }
 
 func (c *columnDataPeers) pickPeerRoundRobin(
