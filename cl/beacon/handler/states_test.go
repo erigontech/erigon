@@ -780,15 +780,6 @@ func TestPrunedSyncCommitteesAcrossPQ(t *testing.T) {
 	syncCommitteeRequest(t, h, rewards, filter, http.StatusNotFound)
 }
 
-type branchBalanceStore struct {
-	forkchoice.ForkChoiceStorage
-	balance uint64
-}
-
-func (s branchBalanceStore) TotalActiveBalance(common.Hash) (uint64, bool) {
-	return s.balance, true
-}
-
 func TestSyncCommitteesByBranch(t *testing.T) {
 	db, blocks, _, _, post, h, _, synced, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	cfg := h.beaconChainCfg
@@ -842,7 +833,6 @@ func TestSyncCommitteesByBranch(t *testing.T) {
 	reader := tests.NewMockBlockReader()
 	reader.U[slot] = block
 	h.blockReader = reader
-	h.forkchoiceStore = branchBalanceStore{fcu, side.GetTotalActiveBalance()}
 	path := "states/" + block.Block.StateRoot.Hex() + "/sync_committees"
 	rewards := "rewards/sync_committee/" + common.Hash(root).Hex()
 	filter := fmt.Sprintf("[%q]", member.String())
