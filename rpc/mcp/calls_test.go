@@ -34,6 +34,9 @@ func (f *fakeCaller) CallContext(ctx context.Context, result any, method string,
 
 func callTool(t *testing.T, e *ErigonMCPServer, name string, args map[string]any) string {
 	t.Helper()
+	if args == nil {
+		args = map[string]any{} // mcp-go rejects "arguments": null against an object schema
+	}
 	argsJSON, err := json.Marshal(args)
 	require.NoError(t, err)
 	msg := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, argsJSON)
@@ -362,7 +365,7 @@ func TestTracerAllowlist(t *testing.T) {
 		require.Contains(t, got, "unsupported tracer")
 	}
 
-	for _, tracer := range []string{"prestateTracer", "keccak256PreimageTracer"} {
+	for _, tracer := range []string{"prestateTracer", "keccak256PreimageTracer", "erc7562Tracer"} {
 		caller.method = ""
 		callTool(t, e, "debug_traceTransaction", map[string]any{"txHash": "0x1", "tracer": tracer})
 		require.Equal(t, "debug_traceTransaction", caller.method, "%s: built-in tracer must be accepted", tracer)

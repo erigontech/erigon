@@ -342,6 +342,9 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 		}
 	}
 
+	if cfg.WaitPublicIp != nil {
+		cfg.WaitPublicIp()
+	}
 	m, torrentClient, err := newTorrentClient(cfg.Dirs.Snap, cfg.ClientConfig)
 	if err != nil {
 		return nil, fmt.Errorf("newTorrentClient: %w", err)
@@ -385,6 +388,7 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrents int, err error) {
 	d.log(log.LvlInfo, "Adding torrents from disk")
 	var newTorrents []*torrent.Torrent
+	var refused []error
 	defer func() {
 		d.log(log.LvlInfo, "Finished adding torrents from disk", "new", len(newTorrents))
 		go func() {
@@ -395,41 +399,72 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 	}()
 	// The fs module should use forward slash style paths only. We need this guarantee for how we use
 	// the metainfo.Info.Name field for nested snapshot names.
-	err = fs.WalkDir(
-		os.DirFS(d.snapDir()),
-		".",
-		func(path string, de fs.DirEntry, err error) error {
-			if ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
+	snapFS := os.DirFS(d.snapDir())
+	var visitedDirs []fs.FileInfo
+	walkErr := func(path string, err error) {
+		d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
+		if d.cfg.ManualDataVerification {
+			refused = append(refused, fmt.Errorf("%w: snapshot path %q: %w", errRefusedSnapshotPath, path, err))
+		}
+	}
+	var walkFn fs.WalkDirFunc
+	walkFn = func(path string, de fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if err != nil {
+			walkErr(path, err)
+			return nil
+		}
+		if de.IsDir() {
+			fi, err := fs.Stat(snapFS, path)
 			if err != nil {
-				d.log(log.LvlWarn, "error walking snapshots dir", "path", path, "err", err)
-				return nil
+				walkErr(path, err)
+				return fs.SkipDir
 			}
-			if de.IsDir() {
-				return nil
+			if slices.ContainsFunc(visitedDirs, func(v fs.FileInfo) bool { return os.SameFile(v, fi) }) {
+				return fs.SkipDir
 			}
-			// Don't need relative file path here because we did it with os.DirFS.
-			name, ok := strings.CutSuffix(path, ".torrent")
-			if !ok {
-				return nil
-			}
-			t, complete, new, err := d.addTorrentIfComplete(name)
-			if err != nil {
-				d.log(log.LvlWarn, "add torrents from disk: skipping malformed torrent", "path", path, "err", err)
-				return nil
-			}
-			if !complete {
-				d.log(log.LvlDebug, "add torrents from disk: skipping incomplete torrent",
-					"name", name)
-				incompleteTorrents++
-			}
-			if new {
-				newTorrents = append(newTorrents, t)
+			visitedDirs = append(visitedDirs, fi)
+			return nil
+		}
+		if !de.Type().IsRegular() && !strings.HasSuffix(path, ".torrent") {
+			fi, err := fs.Stat(snapFS, path)
+			switch {
+			case err == nil && fi.IsDir():
+				return fs.WalkDir(snapFS, path, walkFn)
+			case err != nil && filepath.Ext(path) == "":
+				walkErr(path, err)
 			}
 			return nil
-		},
-	)
+		}
+		// Don't need relative file path here because we did it with os.DirFS.
+		name, ok := strings.CutSuffix(path, ".torrent")
+		if !ok {
+			return nil
+		}
+		t, complete, new, err := d.addTorrentIfComplete(name)
+		if err != nil {
+			if d.cfg.ManualDataVerification && errors.Is(err, errRefusedSnapshotPath) {
+				refused = append(refused, err)
+			}
+			d.log(log.LvlWarn, "add torrents from disk: skipping malformed torrent", "path", path, "err", err)
+			return nil
+		}
+		if !complete {
+			d.log(log.LvlDebug, "add torrents from disk: skipping incomplete torrent",
+				"name", name)
+			incompleteTorrents++
+		}
+		if new {
+			newTorrents = append(newTorrents, t)
+		}
+		return nil
+	}
+	err = fs.WalkDir(snapFS, ".", walkFn)
+	if len(refused) > 0 {
+		err = errors.Join(append(refused, err)...)
+	}
 	return
 }
 
@@ -831,6 +866,9 @@ func (d *Downloader) VerifyData(
 // have .torrent no .seg => get .seg file from .torrent
 // have .seg no .torrent => get .torrent from .seg
 func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error {
+	if err := checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
+		return err
+	}
 	// if we don't have the torrent file we build it if we have the .seg file
 	_, err := BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
 	if err != nil {
@@ -1111,6 +1149,9 @@ func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metai
 	// the correct size as being complete.
 	from := d.filePathForName(name)
 	to := d.filePathForName(name + ".part")
+	if err = checkSnapshotFilePath(d.snapDir(), from); err != nil {
+		return
+	}
 	err = os.Rename(from, to)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1158,8 +1199,9 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 				"name", name,
 				"existing_infohash", existingT.InfoHash().HexString(),
 				"preverified_infohash", preverifiedInfoHash.HexString())
-			snapshotTorrent.Set(existingT)
-			err = nil
+			if err = d.checkUnopenedSnapshotPath(existingT, name); err == nil {
+				snapshotTorrent.Set(existingT)
+			}
 			return
 		}
 		return
@@ -1174,11 +1216,20 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 		}
 		panicif.False(isNew)
 		t = addedTorrent.Value
+	} else if err = d.checkUnopenedSnapshotPath(t, name); err != nil {
+		return
 	}
 	g.MakeMapIfNil(&d.downloads)
 	firstDownloader = !g.MapInsert(d.downloads, t, struct{}{}).Ok
 	snapshotTorrent.Set(t)
 	return
+}
+
+func (d *Downloader) checkUnopenedSnapshotPath(t *torrent.Torrent, name string) error {
+	if t.Info() != nil {
+		return nil
+	}
+	return checkSnapshotFilePath(d.snapDir(), d.filePathForName(name))
 }
 
 func (d *Downloader) addTorrentForPreverifiedSnapshot(
@@ -1387,9 +1438,10 @@ func (d *Downloader) applyMetainfo(
 	if err != nil {
 		return
 	}
-	// The only field which can be verified, and isn't erigon-wide configuration (for now). If it
-	// errors we also don't currently care, it's BitTorrent v2, and we're not using it.
-	t.AddPieceLayers(mi.PieceLayers)
+	// The only field which can be verified, and isn't erigon-wide configuration (for now).
+	for _, layerErr := range t.AddPieceLayers(mi.PieceLayers) {
+		d.logger.Warn("[Downloader] invalid piece layer in metainfo", "name", t.Name(), "err", layerErr)
+	}
 	return
 }
 
@@ -1498,6 +1550,15 @@ func (d *Downloader) addTorrentIfComplete(
 		err = nil
 		return
 	}
+	if infoName, err := ensureCantLeaveDir(info.Name, d.snapDir()); err == nil {
+		if infoName = path.Clean(infoName); infoName != name {
+			walked, walkedErr := os.Stat(d.metainfoFilePathForName(name))
+			named, namedErr := os.Stat(d.metainfoFilePathForName(infoName))
+			if walkedErr == nil && namedErr == nil && os.SameFile(walked, named) {
+				name = infoName
+			}
+		}
+	}
 	t, new, err = d.addCompleteTorrentFromMetainfo(name, mi)
 	complete = err == nil
 	return
@@ -1538,8 +1599,9 @@ func (d *Downloader) addCompleteTorrentFromMetainfo(
 
 func (d *Downloader) saveMetainfoFromTorrent(t *torrent.Torrent) error {
 	mi := t.Metainfo()
+	mi.AnnounceList = Trackers
 	// This checks for existence last I checked, which isn't really what we want.
-	created, err := d.torrentFS.CreateWithMetaInfo(t.Info(), &mi)
+	created, err := d.torrentFS.Create(t.Info().Name, &mi)
 	if err == nil && !created {
 		err = fs.ErrExist
 	}
@@ -1632,6 +1694,76 @@ func openMdbx(
 	return dbCfg.Open(ctx)
 }
 
+type regularFilesStorage struct {
+	storage.ClientImplCloser
+	dir string
+}
+
+func snapshotFilePath(opts storage.FilePathMakerOpts) string {
+	var parts []string
+	if name := opts.Info.BestName(); name != metainfo.NoName {
+		parts = append(parts, name)
+	}
+	return filepath.Join(append(parts, opts.File.BestPath()...)...)
+}
+
+func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {
+	for f := range info.UpvertedFilesIter() {
+		p := filepath.Join(s.dir, snapshotFilePath(storage.FilePathMakerOpts{Info: info, File: &f}))
+		if err := checkSnapshotFilePath(s.dir, p); err != nil {
+			return storage.TorrentImpl{}, err
+		}
+	}
+	return s.ClientImplCloser.OpenTorrent(ctx, info, infoHash)
+}
+
+func checkSnapshotFilePath(dir, p string) error {
+	rel, err := filepath.Rel(dir, p)
+	if err != nil {
+		return err
+	}
+	parent := dir
+	for comp := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if exists, err := checkSnapshotDir(parent); err != nil || !exists {
+			return err
+		}
+		parent = filepath.Join(parent, comp)
+	}
+	for _, path := range []string{p, p + ".part"} {
+		fi, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("checking snapshot file %q: %w", path, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("snapshot file %q is not a regular file: symlink its directory instead", path)
+		}
+	}
+	return nil
+}
+
+func checkSnapshotDir(path string) (exists bool, err error) {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("checking snapshot dir %q: %w", path, err)
+	}
+	if !fi.IsDir() {
+		fi, err = os.Stat(path)
+		if err != nil {
+			return false, fmt.Errorf("resolving snapshot dir symlink %q: %w", path, err)
+		}
+	}
+	if !fi.IsDir() {
+		return false, fmt.Errorf("snapshot dir %q is not a directory", path)
+	}
+	return true, nil
+}
+
 // This used to return the MDBX database. Instead, that's opened separately now and should be passed
 // in if it's revived.
 func newTorrentClient(
@@ -1648,11 +1780,16 @@ func newTorrentClient(
 	// We're using part-file-only piece completion. This requires hashing incomplete files at
 	// start-up, but the expectation is that files should not be partial. Also managing separate
 	// piece completion complicates user management of snapshots.
-	m = storage.NewFileOpts(storage.NewFileClientOpts{
-		ClientBaseDir: snapDir,
-		UsePartFiles:  g.Some(true),
-		Logger:        cfg.Slogger.With("names", "storage"),
-	})
+	m = regularFilesStorage{
+		ClientImplCloser: storage.NewFileOpts(storage.NewFileClientOpts{
+			ClientBaseDir:                 snapDir,
+			UsePartFiles:                  g.Some(true),
+			Logger:                        cfg.Slogger.With("names", "storage"),
+			FilePathMaker:                 snapshotFilePath,
+			FollowSymlinksOutOfTorrentDir: true,
+		}),
+		dir: snapDir,
+	}
 	cfg.DefaultStorage = m
 
 	defer func() {
@@ -1886,11 +2023,17 @@ func (d *Downloader) getExistingSnapshotTorrent(name string, infoHash metainfo.H
 	return
 }
 
+var errRefusedSnapshotPath = errors.New("refused snapshot path")
+
 // Central function through which all must pass. Does name and infoHash validation (in
 // getExistingSnapshotTorrent).
 func (d *Downloader) addTorrent(name string, infoHash metainfo.Hash) (t *torrent.Torrent, new bool, err error) {
 	t, ok, err := d.getExistingSnapshotTorrent(name, infoHash)
 	if err != nil || ok {
+		return
+	}
+	if err = checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
+		err = fmt.Errorf("%w: %w", errRefusedSnapshotPath, err)
 		return
 	}
 	opts := d.makeAddTorrentOpts(infoHash)

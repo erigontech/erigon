@@ -53,10 +53,11 @@ type pendingBlock struct {
 	txSeen bool
 }
 
-// computedAheadCount counts BAL compute-ahead computations across all calculators;
-// only tests read it (to assert compute-ahead actually engaged rather than
-// silently degrading to incremental).
-var computedAheadCount atomic.Int64
+// Tests use these counters to check which commitment path actually ran.
+var (
+	computedAheadCount atomic.Int64
+	batchedBlockCount  atomic.Int64
+)
 
 // logNpPhases emits the per-block additive newPayload phase breakdown
 // (stage/exec/commit/overlap/gap/residual) for perf attribution.
@@ -72,6 +73,10 @@ var commitmentIntraBlockTxs = dbg.EnvInt("COMMITMENT_INTRABLOCK_TXS", 0)
 // performed so far; ResetComputedAheadForTest zeroes it. Test-only observability.
 func ComputedAheadCountForTest() int64 { return computedAheadCount.Load() }
 func ResetComputedAheadForTest()       { computedAheadCount.Store(0) }
+
+// BatchedBlockCountForTest counts blocks whose commitment was still pending
+// when the calculator reached the end of the next block.
+func BatchedBlockCountForTest() int64 { return batchedBlockCount.Load() }
 
 // commitmentCalculator receives the same txResult/blockResult stream as the
 // apply loop (via a fan-out channel), accumulates key touches, and decides when
@@ -488,6 +493,10 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 			return
 		}
 
+		if cc.shouldComputeOnRequest() {
+			batchedBlockCount.Add(1)
+		}
+
 		// lastBlockResultSeen opens the compute-ahead gate for the next block
 		// (its baseline is now in sd.mem).
 		cc.lastBlockResult = r
@@ -779,7 +788,6 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 // compute(). Used by BAL compute-ahead, which supplies its own BAL-folded updates
 // buffer rather than compute()'s shared one.
 func (cc *commitmentCalculator) computeRootFromUpdates(ctx context.Context, t commitTarget, updates *commitment.Updates, reader *asOfStateReader) ([]byte, func() error, error) {
-	cc.finishPrefetch()
 	sdCtx := cc.doms.GetCommitmentContext()
 	if cc.branchPrefetch != nil {
 		sdCtx.SetFeed(&cc.feed.Feed)
@@ -800,7 +808,6 @@ func (cc *commitmentCalculator) computeRootFromUpdates(ctx context.Context, t co
 // incremental root. BALShadowCompute only.
 func (cc *commitmentCalculator) shadowCrossCheck(ctx context.Context, r *blockResult) {
 	balRoot := cc.balRoots[r.BlockNum]
-	cc.finishPrefetch()
 	// Recompute block r the raw-view way (emitTouched over the version map) to
 	// cross-check against the BAL-driven root.
 	cc.asOfReader.txNum = r.lastTxNum + 1
@@ -918,20 +925,10 @@ func (cc *commitmentCalculator) prefetchKey(ctx context.Context, plainKey []byte
 	cc.prefetch.WarmKey(commitment.KeyToHexNibbleHash(plainKey), 0, 0)
 }
 
-func (cc *commitmentCalculator) finishPrefetch() {
-	if cc.prefetch == nil {
-		return
-	}
-	_ = cc.prefetch.WaitBufferFree(0)
-	cc.prefetch.CloseAndWait()
-	cc.prefetch = nil
-}
-
 // compute is the shared prologue/compute/footer for every calculator commitment
 // path; the per-call differences live in m.
 
 func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m computeMode) {
-	cc.finishPrefetch()
 	if cc.computeErr != nil {
 		if m.midBlock {
 			cc.clearFoldedKeys()

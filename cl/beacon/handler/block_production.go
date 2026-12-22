@@ -53,6 +53,7 @@ import (
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/merkle_tree"
+	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -1087,13 +1088,9 @@ func (a *ApiHandler) GetEthV3ValidatorBlock(
 				log.Warn("Failed to compute beacon block root for self-build envelope", "err", err)
 			} else {
 				if cached := gloasOptions.selfBuildPayload; cached != nil {
-					cachedReqs := cached.ExecutionRequests
-					if cachedReqs == nil {
-						cachedReqs = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
-					}
 					envelope := &cltypes.ExecutionPayloadEnvelope{
 						Payload:               cached.Payload,
-						ExecutionRequests:     cachedReqs,
+						ExecutionRequests:     cached.ExecutionRequests,
 						BuilderIndex:          clparams.BuilderIndexSelfBuild,
 						BeaconBlockRoot:       beaconBlockRoot,
 						ParentBeaconBlockRoot: denebBlock.Block.ParentRoot,
@@ -1360,6 +1357,8 @@ func (a *ApiHandler) produceBlock(
 			if localErr != nil {
 				return nil, localErr
 			}
+		} else if stateVersion.AfterOrEqual(clparams.BellatrixVersion) {
+			observeLocalWithoutBid(builderErr)
 		}
 
 		block.BeaconBody = beaconBody
@@ -1403,7 +1402,48 @@ func (a *ApiHandler) produceBlock(
 			SetExecutionRequests(builderHeader.Data.Message.ExecutionRequests)
 		block.ExecutionValue = builderValue
 	}
+	observePayloadSelection(useLocalExec, localErr, localExecValue, builderValue)
 	return block, nil
+}
+
+// Keep lookup failures distinct from rejected bids without changing the logged error.
+type builderLookupError struct{ error }
+
+func (e builderLookupError) Unwrap() error { return e.error }
+
+func observeLocalWithoutBid(err error) {
+	_, lookupFailed := errors.AsType[builderLookupError](err)
+	switch {
+	case errors.Is(err, errBuilderNotEnabled):
+		monitor.LocalBuilderDisabled.Inc()
+	case errors.Is(err, builder.ErrNoContent):
+		monitor.LocalNoBid.Inc()
+	case lookupFailed:
+		monitor.LocalBuilderError.Inc()
+	default:
+		monitor.LocalInvalidBid.Inc()
+	}
+}
+
+func observePayloadSelection(useLocalExec bool, localErr error, localValue, builderValue *big.Int) {
+	if localErr != nil {
+		monitor.BuilderLocalUnavailable.Inc()
+		return
+	}
+	// The boost factor only explains the choice when it changed the winner.
+	cmp := localValue.Cmp(builderValue)
+	switch {
+	case useLocalExec && cmp < 0:
+		monitor.LocalByBoost.Inc()
+	case useLocalExec && cmp == 0:
+		monitor.LocalTie.Inc()
+	case useLocalExec:
+		monitor.LocalHigherValue.Inc()
+	case cmp >= 0:
+		monitor.BuilderByBoost.Inc()
+	default:
+		monitor.BuilderHigherValue.Inc()
+	}
 }
 
 func shouldRequestBuilderHeader(stateVersion clparams.StateVersion) bool {
@@ -1758,17 +1798,17 @@ func (a *ApiHandler) getBuilderPayload(
 
 	proposerIndex, err := baseState.GetBeaconProposerIndexForSlot(targetSlot)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, builderLookupError{err}
 	}
 	// pub key of the proposer
 	pubKey, err := baseState.ValidatorPublicKey(int(proposerIndex))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, builderLookupError{err}
 	}
 	parentHash := baseState.LatestExecutionPayloadHeader().BlockHash
 	header, err := a.builderClient.GetHeader(ctx, int64(targetSlot), parentHash, pubKey)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, builderLookupError{err}
 	} else if header == nil {
 		return nil, nil, errors.New("no error but nil header")
 	}
@@ -1819,11 +1859,11 @@ func (a *ApiHandler) getBuilderPayload(
 		// Withdrawals are fixed by the beacon state; the relay cannot choose a different list.
 		expected, err := state.GetExpectedWithdrawals(baseState, targetEpoch)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, builderLookupError{err}
 		}
 		expectedRoot, err := merkle_tree.ListObjectSSZRoot(expected.Withdrawals, a.beaconChainCfg.MaxWithdrawalsPerPayload)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, builderLookupError{err}
 		}
 		if message.Header.WithdrawalsRoot != expectedRoot {
 			return nil, nil, fmt.Errorf("builder payload withdrawals root %s does not match expected %s", message.Header.WithdrawalsRoot, common.Hash(expectedRoot))
@@ -1907,6 +1947,9 @@ func (a *ApiHandler) produceBeaconBody(
 	beaconBody.RandaoReveal = randaoReveal
 	beaconBody.Graffiti = graffiti
 	beaconBody.Version = stateVersion
+	if stateVersion.AfterOrEqual(clparams.FuluVersion) && !stateVersion.IsHezeLineage() {
+		beaconBody.Eth1Data = baseState.Eth1Data().Copy()
+	}
 
 	payloadSource, err := a.resolveExecutionPayloadSource(baseState, baseBlockRoot, targetSlot, stateVersion)
 	if err != nil {
@@ -1966,7 +2009,7 @@ func (a *ApiHandler) produceBeaconBody(
 	// Always initialize for GLOAS so EncodeSSZ never sees nil sub-fields.
 	var gloasExecRequests *cltypes.ExecutionRequests
 	if stateVersion.AfterOrEqual(clparams.GloasVersion) {
-		gloasExecRequests = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
+		gloasExecRequests = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, stateVersion)
 	}
 
 	blockRoot := baseBlockRoot
@@ -2208,6 +2251,9 @@ func (a *ApiHandler) produceBeaconBody(
 	})
 	// process the sync aggregate in parallel
 	wg.Go(func() {
+		if !stateVersion.HasSyncCommittee() {
+			return
+		}
 		start := time.Now()
 		defer func() {
 			log.Info("BlockProduction: GetSyncAggregate took", "duration", time.Since(start))
@@ -2290,13 +2336,9 @@ func (a *ApiHandler) produceBeaconBody(
 		beaconBody.SignedExecutionPayloadBid.Signature = common.Bytes96(bls.InfiniteSignature)
 
 		// Retain the payload until the validator publishes its signed envelope.
-		cachedExecReqs := gloasExecRequests
-		if cachedExecReqs == nil {
-			cachedExecReqs = cltypes.NewExecutionRequestsWithVersion(a.beaconChainCfg, clparams.GloasVersion)
-		}
 		cachedPayload := &selfBuildPayload{
 			Payload:           executionPayload,
-			ExecutionRequests: cachedExecReqs,
+			ExecutionRequests: gloasExecRequests,
 			BlobBundles:       gloasBlobBundles,
 		}
 		options := gloasBlockOptionsFromContext(ctx)
@@ -2817,8 +2859,10 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 	// submit and unblind the signedBlindedBlock
 	blockPayload, blobsBundle, executionRequests, err := a.builderClient.SubmitBlindedBlocks(r.Context(), signedBlindedBlock)
 	if err != nil {
+		monitor.BlindedSubmissionError.Inc()
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
+	monitor.BlindedSubmissionSuccess.Inc()
 
 	if signedBlindedBlock.Version().AfterOrEqual(clparams.FuluVersion) {
 		log.Info("Successfully submitted blinded block", "block_num", signedBlindedBlock.Block.Body.ExecutionPayload.BlockNumber, "api_version", apiVersion)
@@ -3070,17 +3114,22 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
-	// Chunks grow like in io.ReadAll but stop at 1 MiB: a large body wastes at most
-	// 1 MiB, and a body over the limit is never joined.
-	body := io.LimitReader(r.Body, limit+1)
+	body, err := readChunked(limitedRequestBody(nil, r, limit))
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
+	}
+	return body, err
+}
+
+// readChunked is io.ReadAll with chunks that stop growing at 1 MiB: a large body wastes at most
+// 1 MiB, and a body that ends in an error is never joined.
+func readChunked(r io.Reader) ([]byte, error) {
 	size := 512
 	var chunks [][]byte
-	var n int64
 	c := make([]byte, 0, size)
 	for {
-		k, err := body.Read(c[len(c):cap(c)])
+		k, err := r.Read(c[len(c):cap(c)])
 		c = c[:len(c)+k]
-		n += int64(k)
 		if err == io.EOF {
 			break
 		}
@@ -3092,9 +3141,6 @@ func readBoundedBody(r *http.Request, limit int64) ([]byte, error) {
 			size = min(size+size/2, 1<<20)
 			c = make([]byte, 0, size)
 		}
-	}
-	if n > limit {
-		return nil, fmt.Errorf("request body exceeds %d bytes", limit)
 	}
 	if len(c) > 0 || len(chunks) == 0 {
 		chunks = append(chunks, c)
@@ -3305,10 +3351,16 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 	}
 	job := a.blockService.SchedulePublishedBlockForLaterProcessing(blk, store)
 
-	if blk.Version() < clparams.FuluVersion {
+	if blk.Version() < clparams.FuluVersion && len(blobsSidecarsBytes) > 0 {
+		// Blob topics exist only on pre-Fulu digests, so a late pre-Fulu block's sidecars go to its own digest.
+		blockDigest, err := a.ethClock.ComputeForkDigest(blk.Block.Slot / a.beaconChainCfg.SlotsPerEpoch)
+		if err != nil {
+			return err
+		}
 		for idx, blob := range blobsSidecarsBytes {
-			if err := a.publishGossip(ctx, gossip.TopicNameBlobSidecar(uint64(idx)), blob); err != nil {
-				return err
+			topic := gossip.TopicNameBlobSidecar(uint64(idx))
+			if err := a.gossipManager.PublishToForkDigest(ctx, blockDigest, topic, blob); err != nil {
+				return fmt.Errorf("publish %s: %w", topic, err)
 			}
 		}
 	}
@@ -3873,8 +3925,7 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 		for i := range maxAtts {
 			att := mergeAttByCommittees(root, i)
 			if att == nil {
-				// No more attestations to merge for this root at higher indices, so we can stop checking
-				break
+				continue
 			}
 			mergedCandidates[root] = append(mergedCandidates[root], att)
 		}
@@ -3937,7 +3988,7 @@ func (a *ApiHandler) denebMergedAttestationCandidates(s abstract.BeaconState) (m
 		}
 		if !mergeAny {
 			// no merge case, just append. It might be merged with other attestation later.
-			hashToAtts[dataRoot] = append(hashToAtts[dataRoot], candidate)
+			hashToAtts[dataRoot] = append(hashToAtts[dataRoot], candidate.Copy())
 		}
 	}
 	return hashToAtts, nil

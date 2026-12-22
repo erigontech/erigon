@@ -32,8 +32,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
@@ -108,7 +110,8 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	rootCmd.PersistentFlags().StringVar(&cfg.PrivateApiAddr, "private.api.addr", "127.0.0.1:9090", "Erigon's components (txpool, rpcdaemon, sentry, downloader, ...) can be deployed as independent Processes on same/another server. Then components will connect to erigon by this internal grpc API. Example: 127.0.0.1:9090")
 	flags.DirVar(rootCmd.PersistentFlags(), &cfg.DataDir, "datadir", "", "path to Erigon working directory")
 	rootCmd.PersistentFlags().BoolVar(&cfg.GraphQLEnabled, "graphql", false, "enables graphql endpoint (disabled by default)")
-	rootCmd.PersistentFlags().Uint64Var(&cfg.Gascap, "rpc.gascap", 50_000_000, "Sets a cap on gas that can be used in eth_call/estimateGas")
+	addGasPriceOracleFlags(rootCmd.PersistentFlags(), cfg)
+	rootCmd.PersistentFlags().Uint64Var(&cfg.Gascap, utils.RpcGasCapFlag.Name, uint64(utils.RpcGasCapFlag.Value), utils.RpcGasCapFlag.Usage)
 
 	rootCmd.PersistentFlags().StringVar(&cfg.RpcAllowListFilePath, utils.RpcAccessListFlag.Name, "", "Specify granular (method-by-method) API allowlist")
 	rootCmd.PersistentFlags().UintVar(&cfg.RpcBatchConcurrency, utils.RpcBatchConcurrencyFlag.Name, 2, utils.RpcBatchConcurrencyFlag.Usage)
@@ -613,11 +616,14 @@ func StartRpcServer(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []rpc.API,
 	return nil
 }
 
-func StartRpcServerWithJwtAuthentication(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []rpc.API, logger log.Logger) error {
+// StartRpcServerWithJwtAuthentication closes listening once the Engine API listener is bound, or once binding it failed.
+func StartRpcServerWithJwtAuthentication(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []rpc.API, listening chan<- struct{}, logger log.Logger) error {
 	if len(rpcAPI) == 0 {
+		close(listening)
 		return nil
 	}
 	engineInfo, err := startAuthenticatedRpcServer(cfg, rpcAPI, logger)
+	close(listening)
 	if err != nil {
 		return err
 	}
@@ -966,12 +972,17 @@ func listenHostPort(host string, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
+// engineBodyLimit is above the user RPC limit: a newPayload carries the block access list,
+// which can outgrow it.
+const engineBodyLimit = int64(128 * datasize.MB)
+
 func createEngineListener(cfg *httpcfg.HttpCfg, engineApi []rpc.API, logger log.Logger) (*http.Server, *rpc.Server, string, error) {
 	engineHttpEndpoint := "tcp://" + listenHostPort(cfg.AuthRpcHTTPListenAddress, cfg.AuthRpcPort)
 
 	engineSrv := rpc.NewServer(cfg.RpcBatchConcurrency, cfg.TraceRequests, cfg.DebugSingleRequest, true, logger, cfg.RPCSlowLogThreshold)
 	engineSrv.SetBatchLimit(cfg.BatchLimit)
 	engineSrv.SetSubscriptionLimit(cfg.SubscriptionLimit)
+	engineSrv.SetBodyLimit(engineBodyLimit)
 
 	if err := node.RegisterApisFromWhitelist(engineApi, nil, engineSrv, true, logger); err != nil {
 		return nil, nil, "", fmt.Errorf("could not start register RPC engine api: %w", err)
@@ -1206,4 +1217,13 @@ func readChainConfigFromDB(ctx context.Context, db kv.RoDB) (*chain.Config, erro
 		return nil, errors.New("chain config not found in db")
 	}
 	return cc, nil
+}
+
+// addGasPriceOracleFlags registers --gpo.blocks and --gpo.percentile, the
+// settings eth_gasPrice and eth_maxPriorityFeePerGas sample with.
+func addGasPriceOracleFlags(fs *pflag.FlagSet, cfg *httpcfg.HttpCfg) {
+	gpo := ethconfig.Defaults.GPO
+	cfg.GasPriceOracle = &gpo
+	fs.IntVar(&gpo.Blocks, utils.GpoBlocksFlag.Name, gpo.Blocks, utils.GpoBlocksFlag.Usage)
+	fs.IntVar(&gpo.Percentile, utils.GpoPercentileFlag.Name, gpo.Percentile, utils.GpoPercentileFlag.Usage)
 }

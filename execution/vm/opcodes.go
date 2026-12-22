@@ -112,8 +112,8 @@ const (
 )
 
 const (
-	SETCODEFROM OpCode = 0xa7
-	APPROVE     OpCode = 0xaa
+	SETSELFDELEGATE OpCode = 0xa7
+	APPROVE         OpCode = 0xaa
 )
 
 const (
@@ -121,10 +121,7 @@ const (
 	FRAMEDATALOAD
 	FRAMEDATACOPY
 	FRAMEPARAM
-	SIGPARAM
-	SIGDATACOPY
-	TXTRACE
-	EVENTDATACOPY
+	HASCLAIM
 )
 
 // 0x50 range - 'storage' and execution.
@@ -245,8 +242,7 @@ const (
 	SELFDESTRUCT OpCode = 0xff
 )
 
-// Since the opcodes aren't all in order we can't use a regular slice.
-var opCodeToString = map[OpCode]string{
+var opCodeToString = [256]string{
 	// 0x0 range - arithmetic ops.
 	STOP:       "STOP",
 	ADD:        "ADD",
@@ -312,16 +308,12 @@ var opCodeToString = map[OpCode]string{
 	BLOBHASH:      "BLOBHASH",
 	BLOBBASEFEE:   "BLOBBASEFEE",
 	SLOTNUM:       "SLOTNUM",
-	SETCODEFROM:   "SETCODEFROM",
 	APPROVE:       "APPROVE",
 	TXPARAM:       "TXPARAM",
 	FRAMEDATALOAD: "FRAMEDATALOAD",
 	FRAMEDATACOPY: "FRAMEDATACOPY",
 	FRAMEPARAM:    "FRAMEPARAM",
-	SIGPARAM:      "SIGPARAM",
-	SIGDATACOPY:   "SIGDATACOPY",
-	TXTRACE:       "TXTRACE",
-	EVENTDATACOPY: "EVENTDATACOPY",
+	HASCLAIM:      "HASCLAIM",
 
 	// 0x50 range - 'storage' and execution.
 	POP: "POP",
@@ -432,6 +424,8 @@ var opCodeToString = map[OpCode]string{
 	REVERT:       "REVERT",
 	INVALID:      "INVALID",
 	SELFDESTRUCT: "SELFDESTRUCT",
+
+	SETSELFDELEGATE: "SETSELFDELEGATE",
 }
 
 func (op OpCode) String() string {
@@ -485,16 +479,12 @@ var stringToOp = map[string]OpCode{
 	"BLOBHASH":       BLOBHASH,
 	"BLOBBASEFEE":    BLOBBASEFEE,
 	"SLOTNUM":        SLOTNUM,
-	"SETCODEFROM":    SETCODEFROM,
 	"APPROVE":        APPROVE,
 	"TXPARAM":        TXPARAM,
 	"FRAMEDATALOAD":  FRAMEDATALOAD,
 	"FRAMEDATACOPY":  FRAMEDATACOPY,
 	"FRAMEPARAM":     FRAMEPARAM,
-	"SIGPARAM":       SIGPARAM,
-	"SIGDATACOPY":    SIGDATACOPY,
-	"TXTRACE":        TXTRACE,
-	"EVENTDATACOPY":  EVENTDATACOPY,
+	"HASCLAIM":       HASCLAIM,
 	"DELEGATECALL":   DELEGATECALL,
 	"STATICCALL":     STATICCALL,
 	"CODESIZE":       CODESIZE,
@@ -608,6 +598,8 @@ var stringToOp = map[string]OpCode{
 	"REVERT":         REVERT,
 	"INVALID":        INVALID,
 	"SELFDESTRUCT":   SELFDESTRUCT,
+
+	"SETSELFDELEGATE": SETSELFDELEGATE,
 }
 
 // StringToOp returns the opcode for an uppercase mnemonic.

@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
@@ -390,11 +391,29 @@ func emitHeadEventsIfCurrent(emitter *beaconevents.EventEmitter, headEvent *beac
 }
 
 func emitNextPaylodAttributesEvent(cfg *Cfg, headSlot uint64, headRoot common.Hash, s *state.CachingBeaconState) error {
+	// Without a payload_attributes subscriber the event goes nowhere, so the state copy is skipped.
+	if !cfg.emitter.HasPayloadAttributesSubscribers() {
+		return nil
+	}
 	nextSlot := headSlot + 1
 	epoch := cfg.ethClock.GetEpochAtSlot(nextSlot)
 	version := cfg.beaconCfg.GetCurrentStateVersion(epoch)
 	if version.AfterOrEqual(clparams.GloasVersion) {
 		return nil
+	}
+	// The attributes are those of a block at nextSlot, so they are read from the state at that slot.
+	// Within an epoch, slot processing changes none of the fields read here.
+	// Across an epoch boundary, epoch processing changes the balances, the pending partial
+	// withdrawals and the randao mix of the new epoch, so a copy of the head state is advanced.
+	if state.Epoch(s) != epoch {
+		advanced, err := s.Copy()
+		if err != nil {
+			return err
+		}
+		if err := transition.DefaultMachine.ProcessSlots(advanced, nextSlot); err != nil {
+			return err
+		}
+		s = advanced
 	}
 	headPayloadHeader := s.LatestExecutionPayloadHeader().Copy()
 	randaoMix := s.GetRandaoMixes(epoch)
@@ -513,31 +532,31 @@ func syncDirectory(path string) error {
 
 // saveFinalizedStateOnDiskIfNeeded persists the node's own most-recently-finalized state so a
 // later restart can resume from a locally-provable, reorg-immune anchor. It reuses the head-state
-// save cadence and skips a finalized root that is already saved. Fetching the finalized state is
-// best-effort: a miss or error is non-fatal and leaves savedRoot unchanged, so the next save on the
-// cadence retries.
-func saveFinalizedStateOnDiskIfNeeded(fc forkchoice.ForkChoiceStorageReader, beaconCfg *clparams.BeaconChainConfig, dirs datadir.Dirs, headSlot uint64, savedRoot *common.Hash) error {
+// save cadence and skips a finalized root that is already saved. The file is only a restart aid, so
+// the save is best-effort: a failed lookup or write is logged and leaves savedRoot unchanged, so the
+// next save on the cadence retries, and callers go on either way.
+func saveFinalizedStateOnDiskIfNeeded(fc forkchoice.ForkChoiceStorageReader, beaconCfg *clparams.BeaconChainConfig, dirs datadir.Dirs, headSlot uint64, savedRoot *common.Hash) {
 	epochFrequency := uint64(5)
 	if headSlot%(beaconCfg.SlotsPerEpoch*epochFrequency) != 0 {
-		return nil
+		return
 	}
 	finalizedRoot := fc.FinalizedCheckpoint().Root
 	if finalizedRoot == *savedRoot {
-		return nil
+		return
 	}
 	st, err := fc.GetStateAtBlockRoot(finalizedRoot)
 	if err != nil {
 		log.Debug("[Caplin] could not fetch finalized state to persist (non-fatal)", "err", err)
-		return nil
+		return
 	}
 	if st == nil {
-		return nil
+		return
 	}
 	if err := writeFinalizedStateFile(dirs, st); err != nil {
-		return err
+		log.Warn("[Caplin] failed to save finalized state on disk, continuing", "finalizedRoot", finalizedRoot, "slot", st.Slot(), "err", err)
+		return
 	}
 	*savedRoot = finalizedRoot
-	return nil
 }
 
 // postForkchoiceOperations performs the post fork choice operations such as updating the head state, producing and caching attestation data,
@@ -616,9 +635,7 @@ func postForkchoiceOperations(tx kv.RwTx, logger log.Logger, cfg *Cfg, headSlot 
 	}); err != nil {
 		return err
 	}
-	if err := saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, headSlot, &cfg.savedFinalizedRoot); err != nil {
-		return fmt.Errorf("failed to save finalized state on disk: %w", err)
-	}
+	saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, headSlot, &cfg.savedFinalizedRoot)
 	return nil
 }
 
@@ -749,10 +766,9 @@ func publishHeadBeforeExecution(beaconCfg *clparams.BeaconChainConfig, store for
 var workingPreCacheNextShuffledValidatorSet atomic.Bool
 
 func preCacheNextShuffledValidatorSet(logger log.Logger, cfg *Cfg, b *state.CachingBeaconState) {
-	if workingPreCacheNextShuffledValidatorSet.Load() {
+	if cfg.beaconCfg.MaxSeedLookahead == 0 || !workingPreCacheNextShuffledValidatorSet.CompareAndSwap(false, true) {
 		return
 	}
-	workingPreCacheNextShuffledValidatorSet.Store(true)
 	currentEpoch := state.Epoch(b)
 	beaconConfig := cfg.beaconCfg
 
@@ -772,6 +788,10 @@ func preCacheNextShuffledValidatorSet(logger log.Logger, cfg *Cfg, b *state.Cach
 		if in, ok := shuffleInputForEpoch(logger, beaconConfig, b, epoch); ok {
 			inputs = append(inputs, in)
 		}
+	}
+	if len(inputs) == 0 {
+		workingPreCacheNextShuffledValidatorSet.Store(false)
+		return
 	}
 	go func() {
 		defer workingPreCacheNextShuffledValidatorSet.Store(false)
@@ -795,7 +815,7 @@ func shuffleInputForEpoch(logger log.Logger, beaconConfig *clparams.BeaconChainC
 	if epoch == 0 || refSlot >= b.Slot() {
 		return shuffleInput{}, false
 	}
-	// Get the block root at the beginning of the previous epoch
+	// Get the block root at the last slot before the previous epoch
 	blockRootAtBegginingPrevEpoch, err := b.GetBlockRootAtSlot(refSlot)
 	if err != nil {
 		logger.Warn("failed to get block root at slot for pre-caching shuffled set", "err", err)
@@ -806,6 +826,9 @@ func shuffleInputForEpoch(logger log.Logger, beaconConfig *clparams.BeaconChainC
 
 	// Pre-cache active validators if not already cached
 	preCacheActiveValidatorsForEpoch(b, epoch, blockRootAtBegginingPrevEpoch, stateRoot)
+	if beaconConfig.MinSeedLookahead == 0 {
+		return shuffleInput{}, false
+	}
 
 	// Skip if the shuffled set is already pre-cached
 	if _, ok := caches.ShuffledIndiciesCacheGlobal.Get(epoch, blockRootAtBegginingPrevEpoch); ok {

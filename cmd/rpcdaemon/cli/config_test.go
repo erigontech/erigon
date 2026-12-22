@@ -34,10 +34,12 @@ import (
 	"github.com/coder/websocket"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/holiman/uint256"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
+	"github.com/erigontech/erigon/common/freeport"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -426,4 +428,64 @@ func TestRootCommandRejectsInvalidCommitmentV3Env(t *testing.T) {
 	t.Setenv("ERIGON_COMMITMENT_V3", "0")
 	cmd, _ := RootCommand()
 	require.ErrorContains(t, cmd.PersistentPreRunE(cmd, nil), "accepted values are true or false")
+}
+
+func TestStartRpcServerWithJwtAuthenticationSignalsListening(t *testing.T) {
+	port, err := freeport.NextFreePort()
+	require.NoError(t, err)
+	cfg := &httpcfg.HttpCfg{
+		AuthRpcHTTPListenAddress: "127.0.0.1",
+		AuthRpcPort:              port,
+		JWTSecretPath:            filepath.Join(t.TempDir(), "jwt.hex"),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	listening := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- StartRpcServerWithJwtAuthentication(ctx, cfg, []rpc.API{{Namespace: "test", Service: subscribingService{}}}, listening, log.New())
+	}()
+	t.Cleanup(func() {
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+
+	select {
+	case <-listening:
+	case <-time.After(10 * time.Second):
+		t.Fatal("listening was not signalled")
+	}
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+}
+
+func TestStartRpcServerWithJwtAuthenticationSignalsListeningOnFailure(t *testing.T) {
+	busy, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = busy.Close() })
+	cfg := &httpcfg.HttpCfg{
+		AuthRpcHTTPListenAddress: "127.0.0.1",
+		AuthRpcPort:              busy.Addr().(*net.TCPAddr).Port,
+		JWTSecretPath:            filepath.Join(t.TempDir(), "jwt.hex"),
+	}
+	listening := make(chan struct{})
+	require.Error(t, StartRpcServerWithJwtAuthentication(t.Context(), cfg, []rpc.API{{Namespace: "test", Service: subscribingService{}}}, listening, log.New()))
+	<-listening
+}
+
+func TestGasPriceOracleFlags(t *testing.T) {
+	parse := func(args ...string) *httpcfg.HttpCfg {
+		cfg := &httpcfg.HttpCfg{}
+		fs := pflag.NewFlagSet("rpcdaemon", pflag.ContinueOnError)
+		addGasPriceOracleFlags(fs, cfg)
+		require.NoError(t, fs.Parse(args))
+		return cfg
+	}
+
+	require.Equal(t, ethconfig.Defaults.GPO, *parse().GasPriceOracle)
+
+	want := ethconfig.Defaults.GPO
+	want.Blocks, want.Percentile = 7, 33
+	require.Equal(t, want, *parse("--gpo.blocks=7", "--gpo.percentile=33").GasPriceOracle)
+	require.Equal(t, 20, ethconfig.Defaults.GPO.Blocks, "flags must not modify the shared defaults")
 }

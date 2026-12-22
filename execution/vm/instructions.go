@@ -32,7 +32,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -170,22 +169,44 @@ func opExp(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		}
 	case base[0]&1 != 0 && !exponent.IsUint64():
 		expOdd(exponent, base, exponent)
-	default:
-		if base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64 {
-			result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
-			for power != 0 {
-				if power&1 != 0 {
-					result *= factor
-				}
-				factor *= factor
-				power >>= 1
+	case base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64:
+		result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
+		for power != 0 {
+			if power&1 != 0 {
+				result *= factor
 			}
-			exponent.SetUint64(result)
-		} else {
-			exponent.Exp(base, exponent)
+			factor *= factor
+			power >>= 1
 		}
+		exponent.SetUint64(result)
+	case base[0]&1 == 0 && expEven(exponent, base, exponent):
+	default:
+		exponent.Exp(base, exponent)
 	}
 	return pc, nil, nil
+}
+
+// expEven sets z = b**e mod 2**256 for even b = 2**k * m with odd m, and e >= 2, when the result is zero
+// (k*e >= 256) or a shift (m = 1), and reports whether it did.
+func expEven(z, b, e *uint256.Int) bool {
+	if !e.LtUint64(256) {
+		z.Clear()
+		return true
+	}
+	i := 0
+	for b[i] == 0 {
+		i++
+	}
+	k := uint64(i*64 + bits.TrailingZeros64(b[i]))
+	switch n := k * e.Uint64(); {
+	case n >= 256:
+		z.Clear()
+	case b.BitLen() == int(k)+1:
+		z.SetOne().Lsh(z, uint(n))
+	default:
+		return false
+	}
+	return true
 }
 
 // expOdd sets z = b**e mod 2**256 for odd b. Then p = b**(2**62) = 1 + u with u = 0 mod 2**64,
@@ -1159,8 +1180,7 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	if suberr == nil {
 		res, addr, returnGas, childGasUsed, suberr = evm.createPrepared(scope.Contract.Address(), codeAndHash, gas, value, address, typ, preparation)
 	} else if forwarded {
-		tracer := evm.Config().Tracer
-		traced := tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO
+		traced := evm.callTracingEnabled()
 		evm.enterFrame(traced, evm.depth, typ, scope.Contract.Address(), address, false, codeAndHash.code, gas, value, nil)
 		if traced {
 			evm.captureEnd(evm.depth, typ, scope.Contract.Address(), address, returnGas, childGasUsed, nil, suberr)
@@ -1408,26 +1428,44 @@ func (evm *EVM) output(mem *Memory, offset, size uint64) []byte {
 		*buf = append((*buf)[:0], mem.GetPtr(offset, size)...)
 		return slices.Clip(*buf)
 	}
+	if size > maxKeptCallOutput && evm.reusesOutput(evm.depth) {
+		ret := mem.store[offset : offset+size : offset+size]
+		evm.callOutputs().lent, mem.store = mem.store[:0], nil
+		return ret
+	}
 	return mem.GetCopy(offset, size)
 }
 
 // outputBuffer returns where the output of a frame at depth goes, or nil for a fresh copy.
-// Tracers that see outputs may keep them, and a buffer that outgrows the cap is not kept.
+// Tracers that see outputs may keep them, and a nested output above the cap is not kept.
 // maxKeptCallOutput bounds each per-depth output buffer; an EVM keeps one per depth, up to 16.
 const maxKeptCallOutput = uint64(256 * datasize.KB)
 
 func (evm *EVM) outputBuffer(depth int, size uint64) *[]byte {
+	if t := evm.config.Tracer; t.HasExitHook() || t.HasOpcodeHook() {
+		return nil
+	}
 	if depth == 1 {
 		return evm.txOutput
 	}
-	t := evm.config.Tracer
-	if depth >= len(evm.outputs) || size > maxKeptCallOutput || t.HasExitHook() || t.HasOpcodeHook() {
+	if depth >= len(callOutputs{}.byDepth) || size > maxKeptCallOutput {
 		return nil
 	}
+	return &evm.callOutputs().byDepth[depth]
+}
+
+// reusesOutput reports whether the output of a nested frame at depth may live in memory the EVM
+// reuses after the caller's next call. Tracers that see outputs may keep them.
+func (evm *EVM) reusesOutput(depth int) bool {
+	t := evm.config.Tracer
+	return depth > 1 && !t.HasExitHook() && !t.HasOpcodeHook()
+}
+
+func (evm *EVM) callOutputs() *callOutputs {
 	if evm.outputs == nil {
-		evm.outputs = new([16][]byte)
+		evm.outputs = new(callOutputs)
 	}
-	return &evm.outputs[depth]
+	return evm.outputs
 }
 
 func opReturn(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
@@ -1450,16 +1488,17 @@ func opStop(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	return pc, nil, errStopToken
 }
 
-func opSetCodeFrom(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
-	if scope.adoption.IsEmpty() {
-		scope.Stack.peek().Clear()
-		return pc, nil, nil
+func opSetSelfDelegate(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+	if !scope.hasDelegation {
+		return pc, nil, ErrSelfDelegateWithoutDelegation
 	}
-	scope.Stack.peek().SetOne()
-	if scope.writeAdoption {
-		return pc, nil, evm.TransactionState().AdoptCode(scope.Address(), scope.adoption)
+	delegate := scope.peekAddress(evm)
+	scope.Stack.drop()
+	if delegate == accounts.ZeroAddress {
+		return pc, nil, ErrSelfDelegateToZeroAddress
 	}
-	return pc, nil, nil
+	evm.TransactionState().SetPendingDelegation(scope.Address(), delegate)
+	return pc, nil, errStopToken
 }
 
 func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {

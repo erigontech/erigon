@@ -83,7 +83,7 @@ func TestBlobDumpPlan(t *testing.T) {
 		{name: "skips a segment on disk", to: 50_000, onDisk: []string{v10}, want: []uint64{20_000, 40_000}},
 		{name: "skips a pinned segment", to: 50_000, pinned: []string{v11}, want: []uint64{20_000, 40_000}},
 		{name: "--overwrite rewrites a current-version segment", to: 50_000, onDisk: []string{v11}, overwrite: true, want: []uint64{20_000, 30_000, 40_000}},
-		{name: "--overwrite refuses a pinned segment", to: 50_000, onDisk: []string{v11}, pinned: []string{v11}, overwrite: true, wantErr: datadir.PreverifiedFileName},
+		{name: "--overwrite refuses a pinned segment", to: 50_000, onDisk: []string{v11}, pinned: []string{v11}, overwrite: true, wantErr: v11 + " pins slots 30000-40000 in preverified.toml; rebuild it with capcli blob-snapshots-repair"},
 		{name: "--overwrite refuses a segment at a lower version", to: 50_000, onDisk: []string{v11, v10}, overwrite: true, wantErr: v10},
 		{name: "--overwrite refuses a segment at a newer version", to: 50_000, onDisk: []string{v12}, overwrite: true, wantErr: v12},
 	}

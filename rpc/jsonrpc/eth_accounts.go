@@ -71,6 +71,11 @@ func (api *BaseAPI) stateReaderAt(ctx context.Context, db kv.TemporalRoDB, block
 	return tx, reader, nil
 }
 
+// Accounts implements eth_accounts. Erigon holds no keys, so the list is always empty.
+func (api *APIImpl) Accounts(_ context.Context) ([]common.Address, error) {
+	return []common.Address{}, nil
+}
+
 // GetBalance implements eth_getBalance. Returns the balance of an account for a given address.
 func (api *APIImpl) GetBalance(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*hexutil.U256, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
@@ -147,16 +152,52 @@ func (api *APIImpl) code(ctx context.Context, address common.Address, blockNrOrH
 	if err != nil {
 		return err
 	}
-	if acc == nil || acc.IsEmptyCodeHash() {
-		use(nil)
-		return nil
-	}
-	res, err := reader.ReadAccountCode(addr)
+	res, err := readCode(reader, addr, acc)
 	if err != nil {
 		return err
 	}
 	use(res)
 	return nil
+}
+
+// readCode reads the code of acc, read before from reader; nil for a missing account or one without code.
+func readCode(reader state.StateReader, addr accounts.Address, acc *accounts.Account) ([]byte, error) {
+	if acc == nil || acc.IsEmptyCodeHash() {
+		return nil, nil
+	}
+	return reader.ReadAccountCode(addr)
+}
+
+// AccountInfo is eth_getAccountInfo's answer.
+type AccountInfo struct {
+	Balance hexutil.U256   `json:"balance"`
+	Nonce   hexutil.Uint64 `json:"nonce"`
+	Code    hexutil.Bytes  `json:"code"`
+}
+
+// GetAccountInfo implements eth_getAccountInfo. Returns the balance, nonce and code of an account, which are zero for an
+// account that does not exist.
+func (api *APIImpl) GetAccountInfo(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*AccountInfo, error) {
+	tx, reader, err := api.stateReaderAt(ctx, api.db, blockOrLatest(blockNrOrHashArg))
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	addr := accounts.InternAddress(address)
+	acc, err := reader.ReadAccountData(addr)
+	if err != nil {
+		return nil, err
+	}
+	if acc == nil {
+		return &AccountInfo{}, nil
+	}
+	code, err := readCode(reader, addr, acc)
+	if err != nil {
+		return nil, err
+	}
+	// The code may reference transaction-scoped mmap memory, so detach before rollback.
+	return &AccountInfo{Balance: hexutil.U256(acc.Balance), Nonce: hexutil.Uint64(acc.Nonce), Code: bytes.Clone(code)}, nil
 }
 
 // GetStorageValues implements eth_getStorageValues. Returns the values of multiple

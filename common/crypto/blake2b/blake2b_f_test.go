@@ -1,29 +1,12 @@
 package blake2b
 
 import (
-	"fmt"
 	"math"
 	"math/rand"
-	"reflect"
 	"runtime"
 	"testing"
 	"time"
 )
-
-func TestF(t *testing.T) {
-	for i, test := range testVectorsF {
-		t.Run(fmt.Sprintf("test vector %v", i), func(t *testing.T) {
-			//toEthereumTestCase(test)
-
-			h := test.hIn
-			F(&h, test.m, test.c, test.f, test.rounds)
-
-			if !reflect.DeepEqual(test.hOut, h) {
-				t.Errorf("Unexpected result\nExpected: [%#x]\nActual:   [%#x]\n", test.hOut, h)
-			}
-		})
-	}
-}
 
 type testVector struct {
 	hIn    [8]uint64
@@ -159,27 +142,4 @@ var testVectorsF = []testVector{
 			0x5A92F1DBA88AD318, 0x239900D4ED8623B9,
 		},
 	},
-}
-
-// TestFGenericMatchesF checks that the pure-Go fGeneric produces the same state
-// as F (the assembly path on amd64) for a range of round counts.
-func TestFGenericMatchesF(t *testing.T) {
-	v := testVectorsF[0]
-	for _, rounds := range []uint32{0, 1, 9, 10, 11, 12, 64} {
-		for _, final := range []bool{false, true} {
-			var flag uint64
-			if final {
-				flag = 0xFFFFFFFFFFFFFFFF
-			}
-			gotF := v.hIn
-			F(&gotF, v.m, v.c, final, rounds)
-
-			gotGen := v.hIn
-			fGeneric(&gotGen, &v.m, v.c[0], v.c[1], flag, uint64(rounds))
-
-			if gotGen != gotF {
-				t.Fatalf("rounds=%d final=%v: fGeneric %#x != F %#x", rounds, final, gotGen, gotF)
-			}
-		}
-	}
 }

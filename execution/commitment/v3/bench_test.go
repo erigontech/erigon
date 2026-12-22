@@ -247,7 +247,7 @@ func BenchmarkWitness(b *testing.B) {
 		keys.plain = append(keys.plain, bed.accounts[rng.Intn(len(bed.accounts))], bed.slots[rng.Intn(len(bed.slots))])
 	}
 	for range 20 {
-		keys.plain = append(keys.plain, craftKey(rng, length.Addr, nil, accountNibbles))
+		keys.plain = append(keys.plain, craftKey(rng, length.Addr, nil))
 	}
 	var batch []commitmenttest.Op
 	for i := range 1200 {
@@ -258,7 +258,7 @@ func BenchmarkWitness(b *testing.B) {
 			batch = append(batch, commitmenttest.DeleteAt(bed.slots[rng.Intn(len(bed.slots))]))
 		default:
 			addr := bed.accounts[rng.Intn(len(bed.accounts))]
-			batch = append(batch, commitmenttest.Op{Key: append(bytes.Clone(addr), craftKey(rng, length.Hash, nil, slotNibbles(addr))...), Storage: commitmenttest.RandomStorage(rng)})
+			batch = append(batch, commitmenttest.Op{Key: append(bytes.Clone(addr), craftKey(rng, length.Hash, nil)...), Storage: commitmenttest.RandomStorage(rng)})
 		}
 	}
 	ctx := context.Background()
@@ -344,6 +344,29 @@ func BenchmarkWitness(b *testing.B) {
 		reader, _ := bed.v3Mem.Open(ctx)
 		for b.Loop() {
 			require.NoError(b, traceCollapsesDeletes(reader, items, func([]byte, []byte) {}))
+		}
+	})
+}
+
+func BenchmarkHashFeed(b *testing.B) {
+	b.Run("warm", func(b *testing.B) {
+		items := feedKeys(4096, 1)
+		b.ReportAllocs()
+		for b.Loop() {
+			hashFeed(items, 1)
+		}
+	})
+	// 64 feeds of distinct keys: more inputs than the keccak cache holds, so most hashes miss it.
+	b.Run("cold", func(b *testing.B) {
+		feeds := make([][]feedEntry, 64)
+		for i := range feeds {
+			feeds[i] = feedKeys(4096, int64(i+2))
+		}
+		b.ReportAllocs()
+		i := 0
+		for b.Loop() {
+			hashFeed(feeds[i%len(feeds)], 1)
+			i++
 		}
 	})
 }

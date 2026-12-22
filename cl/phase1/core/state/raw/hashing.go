@@ -75,7 +75,7 @@ var gloasStateActiveFields = slices.Repeat([]bool{true}, StateLeafSizeGloas)
 
 // hezeStateActiveFields marks the leaves removed in Heze as gaps.
 var hezeStateActiveFields = func() []bool {
-	active := slices.Clone(gloasStateActiveFields)
+	active := slices.Repeat([]bool{true}, StateLeafSizeHeze)
 	for _, gap := range []StateLeafIndex{Eth1DataLeafIndex, Eth1DataVotesLeafIndex, Eth1DepositIndexLeafIndex, DepositRequestsStartIndexLeafIndex} {
 		active[gap] = false
 	}
@@ -85,8 +85,13 @@ var hezeStateActiveFields = func() []bool {
 // progressiveSchema returns the active-fields mask and the leaves of the active fields.
 func (b *BeaconState) progressiveSchema() ([]bool, []any) {
 	activeFields := gloasStateActiveFields
-	if b.version >= clparams.HezeVersion {
+	if b.version.IsHezeLineage() {
 		activeFields = hezeStateActiveFields
+	}
+	if !b.version.HasSyncCommittee() {
+		activeFields = slices.Clone(activeFields)
+		activeFields[CurrentSyncCommitteeLeafIndex] = false
+		activeFields[NextSyncCommitteeLeafIndex] = false
 	}
 	schema := make([]any, 0, len(activeFields))
 	for i, active := range activeFields {
@@ -316,8 +321,10 @@ func (b *BeaconState) computeDirtyLeaves() error {
 		} else {
 			beaconStateHasher.add(InactivityScoresLeafIndex, b.inactivityScores)
 		}
-		beaconStateHasher.add(CurrentSyncCommitteeLeafIndex, b.currentSyncCommittee)
-		beaconStateHasher.add(NextSyncCommitteeLeafIndex, b.nextSyncCommittee)
+		if b.version.HasSyncCommittee() {
+			beaconStateHasher.add(CurrentSyncCommitteeLeafIndex, b.currentSyncCommittee)
+			beaconStateHasher.add(NextSyncCommitteeLeafIndex, b.nextSyncCommittee)
+		}
 	}
 
 	if b.version >= clparams.BellatrixVersion {
@@ -368,6 +375,11 @@ func (b *BeaconState) computeDirtyLeaves() error {
 		beaconStateHasher.add(LatestExecutionPayloadBidLeafIndex, b.latestExecutionPayloadBid)
 		beaconStateHasher.addHash(PayloadExpectedWithdrawalsLeafIndex, func() ([32]byte, error) { return b.payloadExpectedWithdrawals.HashSSZProgressive(nil) })
 		beaconStateHasher.add(PtcWindowLeafIndex, b.ptcWindow)
+	}
+
+	if b.version.IsHezeLineage() {
+		beaconStateHasher.addHash(ValidatorPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.validatorPQRegistrations.HashSSZProgressive(nil) })
+		beaconStateHasher.addHash(BuilderPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.builderPQRegistrations.HashSSZProgressive(nil) })
 	}
 
 	return beaconStateHasher.run()

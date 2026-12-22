@@ -79,7 +79,7 @@ func ReadBeaconState(root fs.FS, version clparams.StateVersion, name string) (*s
 	if version >= clparams.GloasVersion {
 		config.GloasForkEpoch = 0
 	}
-	if version >= clparams.HezeVersion {
+	if version.IsHezeLineage() {
 		config.HezeForkEpoch = 0
 	}
 	if configBytes, err := fs.ReadFile(root, "config.yaml"); err == nil {

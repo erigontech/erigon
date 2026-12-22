@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -320,6 +321,12 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		targetEpoch = att.SingleAttestation.Data.Target.Epoch
 		signature = att.SingleAttestation.Signature
 		data = att.SingleAttestation.Data
+		// [IGNORE] There has been no other valid attestation seen on an attestation subnet that has an identical
+		// attestation.data.target.epoch and participating validator index.
+		// Since Electra the attester index is in the message, and the spec runs this check before the REJECT checks.
+		if s.validatorVotes.seen(att.SingleAttestation.AttesterIndex, targetEpoch) {
+			return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
+		}
 	} else {
 		// deneb and before case
 		if att.Attestation == nil {
@@ -373,7 +380,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	if !ok {
 		if !att.ImmediateProcess {
 			s.awaitingBlock.add(root, func(ctx context.Context) {
-				if err := s.ProcessMessage(ctx, subnet, att); errors.Is(err, ErrInvalidBlsSignature) {
+				if err := s.ProcessMessage(ctx, subnet, att); err != nil && !serviceinterface.IsIgnore(err) {
 					s.batchSignatureVerifier.banPeer(att.Receiver)
 				}
 			})
@@ -521,13 +528,21 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		SignRoots:   [][]byte{signingRoot[:]},
 		Pks:         [][]byte{pubKey[:]},
 		SendingPeer: att.Receiver,
+		// Claimed only now: a message dropped before its signature was
+		// verified must not consume the validator's slot for the epoch.
+		Claim: func() error {
+			if !s.validatorVotes.claim(vIndex, targetEpoch) {
+				return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
+			}
+			return nil
+		},
 	}
 	applyVote := s.enableFastConfirmation && blockHeader.Slot <= slot
 	aggregateVerificationData.F = func() {
 		if applyVote {
 			s.forkchoiceStore.ProcessAttestingIndicies(attestation, []uint64{vIndex})
 		}
-		s.onVerifiedAttestation(vIndex, targetEpoch, attestation, att, aggregateVerificationData.VerifiedSignature(0))
+		s.onVerifiedAttestation(attestation, att, aggregateVerificationData.VerifiedSignature(0))
 	}
 
 	if att.ImmediateProcess {
@@ -546,14 +561,9 @@ func contains[T uint32 | uint64](target uint64, slices []T) int {
 	return -1
 }
 
-func (s *attestationService) onVerifiedAttestation(vIndex, targetEpoch uint64, attestation *solid.Attestation, att *AttestationForGossip, sig *bls.Signature) {
+func (s *attestationService) onVerifiedAttestation(attestation *solid.Attestation, att *AttestationForGossip, sig *bls.Signature) {
 	start := time.Now()
 	defer monitor.ObserveAggregateAttestation(start)
-	// Claimed only now: a message dropped before its signature was
-	// verified must not consume the validator's slot for the epoch.
-	if !s.validatorVotes.claim(vIndex, targetEpoch) {
-		return
-	}
 	if err := s.aggregationPool.AddVerifiedAttestation(attestation, sig); errors.Is(err, aggregation.ErrPoolLimit) || errors.Is(err, aggregation.ErrVoterAlreadyCounted) {
 		dataRoot, _ := attestation.Data.HashSSZ()
 		log.Debug("aggregation pool refused attestation", "slot", attestation.Data.Slot,

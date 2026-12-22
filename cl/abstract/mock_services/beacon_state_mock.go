@@ -744,6 +744,46 @@ func (c *MockBeaconStateBlockRootsCall) DoAndReturn(f func() solid.HashVectorSSZ
 	return c
 }
 
+// CachedTargetBalances mocks base method.
+func (m *MockBeaconState) CachedTargetBalances() (uint64, uint64, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CachedTargetBalances")
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(uint64)
+	ret2, _ := ret[2].(bool)
+	return ret0, ret1, ret2
+}
+
+// CachedTargetBalances indicates an expected call of CachedTargetBalances.
+func (mr *MockBeaconStateMockRecorder) CachedTargetBalances() *MockBeaconStateCachedTargetBalancesCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CachedTargetBalances", reflect.TypeOf((*MockBeaconState)(nil).CachedTargetBalances))
+	return &MockBeaconStateCachedTargetBalancesCall{Call: call}
+}
+
+// MockBeaconStateCachedTargetBalancesCall wrap *gomock.Call
+type MockBeaconStateCachedTargetBalancesCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateCachedTargetBalancesCall) Return(previous, current uint64, ok bool) *MockBeaconStateCachedTargetBalancesCall {
+	c.Call = c.Call.Return(previous, current, ok)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateCachedTargetBalancesCall) Do(f func() (uint64, uint64, bool)) *MockBeaconStateCachedTargetBalancesCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateCachedTargetBalancesCall) DoAndReturn(f func() (uint64, uint64, bool)) *MockBeaconStateCachedTargetBalancesCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // Clone mocks base method.
 func (m *MockBeaconState) Clone() clonable.Clonable {
 	m.ctrl.T.Helper()
@@ -1123,6 +1163,45 @@ func (c *MockBeaconStateCurrentSyncCommitteeCall) Do(f func() *solid.SyncCommitt
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateCurrentSyncCommitteeCall) DoAndReturn(f func() *solid.SyncCommittee) *MockBeaconStateCurrentSyncCommitteeCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// CurrentSyncCommitteeIndices mocks base method.
+func (m *MockBeaconState) CurrentSyncCommitteeIndices() ([]uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CurrentSyncCommitteeIndices")
+	ret0, _ := ret[0].([]uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CurrentSyncCommitteeIndices indicates an expected call of CurrentSyncCommitteeIndices.
+func (mr *MockBeaconStateMockRecorder) CurrentSyncCommitteeIndices() *MockBeaconStateCurrentSyncCommitteeIndicesCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CurrentSyncCommitteeIndices", reflect.TypeOf((*MockBeaconState)(nil).CurrentSyncCommitteeIndices))
+	return &MockBeaconStateCurrentSyncCommitteeIndicesCall{Call: call}
+}
+
+// MockBeaconStateCurrentSyncCommitteeIndicesCall wrap *gomock.Call
+type MockBeaconStateCurrentSyncCommitteeIndicesCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateCurrentSyncCommitteeIndicesCall) Return(arg0 []uint64, arg1 error) *MockBeaconStateCurrentSyncCommitteeIndicesCall {
+	c.Call = c.Call.Return(arg0, arg1)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateCurrentSyncCommitteeIndicesCall) Do(f func() ([]uint64, error)) *MockBeaconStateCurrentSyncCommitteeIndicesCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateCurrentSyncCommitteeIndicesCall) DoAndReturn(f func() ([]uint64, error)) *MockBeaconStateCurrentSyncCommitteeIndicesCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -1996,6 +2075,44 @@ func (c *MockBeaconStateGetBlockRootAtSlotCall) Do(f func(uint64) (common.Hash, 
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateGetBlockRootAtSlotCall) DoAndReturn(f func(uint64) (common.Hash, error)) *MockBeaconStateGetBlockRootAtSlotCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// GetBuilderPQRegistrations mocks base method.
+func (m *MockBeaconState) GetBuilderPQRegistrations() *solid.ListSSZ[*solid.BuilderPQRegistration] {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetBuilderPQRegistrations")
+	ret0, _ := ret[0].(*solid.ListSSZ[*solid.BuilderPQRegistration])
+	return ret0
+}
+
+// GetBuilderPQRegistrations indicates an expected call of GetBuilderPQRegistrations.
+func (mr *MockBeaconStateMockRecorder) GetBuilderPQRegistrations() *MockBeaconStateGetBuilderPQRegistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetBuilderPQRegistrations", reflect.TypeOf((*MockBeaconState)(nil).GetBuilderPQRegistrations))
+	return &MockBeaconStateGetBuilderPQRegistrationsCall{Call: call}
+}
+
+// MockBeaconStateGetBuilderPQRegistrationsCall wrap *gomock.Call
+type MockBeaconStateGetBuilderPQRegistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateGetBuilderPQRegistrationsCall) Return(arg0 *solid.ListSSZ[*solid.BuilderPQRegistration]) *MockBeaconStateGetBuilderPQRegistrationsCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateGetBuilderPQRegistrationsCall) Do(f func() *solid.ListSSZ[*solid.BuilderPQRegistration]) *MockBeaconStateGetBuilderPQRegistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateGetBuilderPQRegistrationsCall) DoAndReturn(f func() *solid.ListSSZ[*solid.BuilderPQRegistration]) *MockBeaconStateGetBuilderPQRegistrationsCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -2953,6 +3070,44 @@ func (c *MockBeaconStateGetValidatorChurnLimitCall) DoAndReturn(f func() uint64)
 	return c
 }
 
+// GetValidatorPQRegistrations mocks base method.
+func (m *MockBeaconState) GetValidatorPQRegistrations() *solid.ListSSZ[*solid.ValidatorPQRegistration] {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetValidatorPQRegistrations")
+	ret0, _ := ret[0].(*solid.ListSSZ[*solid.ValidatorPQRegistration])
+	return ret0
+}
+
+// GetValidatorPQRegistrations indicates an expected call of GetValidatorPQRegistrations.
+func (mr *MockBeaconStateMockRecorder) GetValidatorPQRegistrations() *MockBeaconStateGetValidatorPQRegistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetValidatorPQRegistrations", reflect.TypeOf((*MockBeaconState)(nil).GetValidatorPQRegistrations))
+	return &MockBeaconStateGetValidatorPQRegistrationsCall{Call: call}
+}
+
+// MockBeaconStateGetValidatorPQRegistrationsCall wrap *gomock.Call
+type MockBeaconStateGetValidatorPQRegistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateGetValidatorPQRegistrationsCall) Return(arg0 *solid.ListSSZ[*solid.ValidatorPQRegistration]) *MockBeaconStateGetValidatorPQRegistrationsCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateGetValidatorPQRegistrationsCall) Do(f func() *solid.ListSSZ[*solid.ValidatorPQRegistration]) *MockBeaconStateGetValidatorPQRegistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateGetValidatorPQRegistrationsCall) DoAndReturn(f func() *solid.ListSSZ[*solid.ValidatorPQRegistration]) *MockBeaconStateGetValidatorPQRegistrationsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // HashSSZ mocks base method.
 func (m *MockBeaconState) HashSSZ() ([32]byte, error) {
 	m.ctrl.T.Helper()
@@ -3596,6 +3751,42 @@ func (c *MockBeaconStateRandaoMixesCall) DoAndReturn(f func() solid.HashVectorSS
 	return c
 }
 
+// RemoveValidatorPQRegistration mocks base method.
+func (m *MockBeaconState) RemoveValidatorPQRegistration(validatorIndex uint64) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "RemoveValidatorPQRegistration", validatorIndex)
+}
+
+// RemoveValidatorPQRegistration indicates an expected call of RemoveValidatorPQRegistration.
+func (mr *MockBeaconStateMockRecorder) RemoveValidatorPQRegistration(validatorIndex any) *MockBeaconStateRemoveValidatorPQRegistrationCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveValidatorPQRegistration", reflect.TypeOf((*MockBeaconState)(nil).RemoveValidatorPQRegistration), validatorIndex)
+	return &MockBeaconStateRemoveValidatorPQRegistrationCall{Call: call}
+}
+
+// MockBeaconStateRemoveValidatorPQRegistrationCall wrap *gomock.Call
+type MockBeaconStateRemoveValidatorPQRegistrationCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateRemoveValidatorPQRegistrationCall) Return() *MockBeaconStateRemoveValidatorPQRegistrationCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateRemoveValidatorPQRegistrationCall) Do(f func(uint64)) *MockBeaconStateRemoveValidatorPQRegistrationCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateRemoveValidatorPQRegistrationCall) DoAndReturn(f func(uint64)) *MockBeaconStateRemoveValidatorPQRegistrationCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // ResetCurrentEpochAttestations mocks base method.
 func (m *MockBeaconState) ResetCurrentEpochAttestations() {
 	m.ctrl.T.Helper()
@@ -3892,6 +4083,42 @@ func (c *MockBeaconStateSetBlockRootAtCall) DoAndReturn(f func(int, common.Hash)
 	return c
 }
 
+// SetBuilderPQRegistrations mocks base method.
+func (m *MockBeaconState) SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration]) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetBuilderPQRegistrations", registrations)
+}
+
+// SetBuilderPQRegistrations indicates an expected call of SetBuilderPQRegistrations.
+func (mr *MockBeaconStateMockRecorder) SetBuilderPQRegistrations(registrations any) *MockBeaconStateSetBuilderPQRegistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetBuilderPQRegistrations", reflect.TypeOf((*MockBeaconState)(nil).SetBuilderPQRegistrations), registrations)
+	return &MockBeaconStateSetBuilderPQRegistrationsCall{Call: call}
+}
+
+// MockBeaconStateSetBuilderPQRegistrationsCall wrap *gomock.Call
+type MockBeaconStateSetBuilderPQRegistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateSetBuilderPQRegistrationsCall) Return() *MockBeaconStateSetBuilderPQRegistrationsCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateSetBuilderPQRegistrationsCall) Do(f func(*solid.ListSSZ[*solid.BuilderPQRegistration])) *MockBeaconStateSetBuilderPQRegistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateSetBuilderPQRegistrationsCall) DoAndReturn(f func(*solid.ListSSZ[*solid.BuilderPQRegistration])) *MockBeaconStateSetBuilderPQRegistrationsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // SetBuilderPendingPayments mocks base method.
 func (m *MockBeaconState) SetBuilderPendingPayments(arg0 *solid.VectorSSZ[*cltypes.BuilderPendingPayment]) {
 	m.ctrl.T.Helper()
@@ -3996,6 +4223,42 @@ func (c *MockBeaconStateSetBuildersCall) Do(f func(*solid.ListSSZ[*cltypes.Build
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateSetBuildersCall) DoAndReturn(f func(*solid.ListSSZ[*cltypes.Builder])) *MockBeaconStateSetBuildersCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetCachedTargetBalances mocks base method.
+func (m *MockBeaconState) SetCachedTargetBalances(previous, current uint64) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetCachedTargetBalances", previous, current)
+}
+
+// SetCachedTargetBalances indicates an expected call of SetCachedTargetBalances.
+func (mr *MockBeaconStateMockRecorder) SetCachedTargetBalances(previous, current any) *MockBeaconStateSetCachedTargetBalancesCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetCachedTargetBalances", reflect.TypeOf((*MockBeaconState)(nil).SetCachedTargetBalances), previous, current)
+	return &MockBeaconStateSetCachedTargetBalancesCall{Call: call}
+}
+
+// MockBeaconStateSetCachedTargetBalancesCall wrap *gomock.Call
+type MockBeaconStateSetCachedTargetBalancesCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateSetCachedTargetBalancesCall) Return() *MockBeaconStateSetCachedTargetBalancesCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateSetCachedTargetBalancesCall) Do(f func(uint64, uint64)) *MockBeaconStateSetCachedTargetBalancesCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateSetCachedTargetBalancesCall) DoAndReturn(f func(uint64, uint64)) *MockBeaconStateSetCachedTargetBalancesCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -5494,6 +5757,44 @@ func (c *MockBeaconStateSetValidatorBalanceCall) DoAndReturn(f func(int, uint64)
 	return c
 }
 
+// SetValidatorBalances mocks base method.
+func (m *MockBeaconState) SetValidatorBalances(indices, balances []uint64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetValidatorBalances", indices, balances)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetValidatorBalances indicates an expected call of SetValidatorBalances.
+func (mr *MockBeaconStateMockRecorder) SetValidatorBalances(indices, balances any) *MockBeaconStateSetValidatorBalancesCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetValidatorBalances", reflect.TypeOf((*MockBeaconState)(nil).SetValidatorBalances), indices, balances)
+	return &MockBeaconStateSetValidatorBalancesCall{Call: call}
+}
+
+// MockBeaconStateSetValidatorBalancesCall wrap *gomock.Call
+type MockBeaconStateSetValidatorBalancesCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateSetValidatorBalancesCall) Return(arg0 error) *MockBeaconStateSetValidatorBalancesCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateSetValidatorBalancesCall) Do(f func([]uint64, []uint64) error) *MockBeaconStateSetValidatorBalancesCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateSetValidatorBalancesCall) DoAndReturn(f func([]uint64, []uint64) error) *MockBeaconStateSetValidatorBalancesCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // SetValidatorInactivityScore mocks base method.
 func (m *MockBeaconState) SetValidatorInactivityScore(index int, score uint64) error {
 	m.ctrl.T.Helper()
@@ -5832,6 +6133,42 @@ func (c *MockBeaconStateSetValidatorMinPreviousInclusionDelayAttestationCall) Do
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateSetValidatorMinPreviousInclusionDelayAttestationCall) DoAndReturn(f func(int, *solid.PendingAttestation) error) *MockBeaconStateSetValidatorMinPreviousInclusionDelayAttestationCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetValidatorPQRegistrations mocks base method.
+func (m *MockBeaconState) SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration]) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetValidatorPQRegistrations", registrations)
+}
+
+// SetValidatorPQRegistrations indicates an expected call of SetValidatorPQRegistrations.
+func (mr *MockBeaconStateMockRecorder) SetValidatorPQRegistrations(registrations any) *MockBeaconStateSetValidatorPQRegistrationsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetValidatorPQRegistrations", reflect.TypeOf((*MockBeaconState)(nil).SetValidatorPQRegistrations), registrations)
+	return &MockBeaconStateSetValidatorPQRegistrationsCall{Call: call}
+}
+
+// MockBeaconStateSetValidatorPQRegistrationsCall wrap *gomock.Call
+type MockBeaconStateSetValidatorPQRegistrationsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateSetValidatorPQRegistrationsCall) Return() *MockBeaconStateSetValidatorPQRegistrationsCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateSetValidatorPQRegistrationsCall) Do(f func(*solid.ListSSZ[*solid.ValidatorPQRegistration])) *MockBeaconStateSetValidatorPQRegistrationsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateSetValidatorPQRegistrationsCall) DoAndReturn(f func(*solid.ListSSZ[*solid.ValidatorPQRegistration])) *MockBeaconStateSetValidatorPQRegistrationsCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

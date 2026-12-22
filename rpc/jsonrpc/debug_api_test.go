@@ -26,12 +26,12 @@ import (
 	"math"
 	"math/big"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/davecgh/go-spew/spew"
@@ -1131,6 +1131,9 @@ func TestTraceBlockErrorBeforeWrite(t *testing.T) {
 		require.Contains(t, obj, "txHash", "tx entry %d missing txHash", i)
 		require.Contains(t, obj, "error", "tx entry %d: error must be inside the tx object, not at array level", i)
 		require.NotContains(t, obj, "result", "tx entry %d: result must not be written when error occurs before any write", i)
+		var reason string
+		require.NoError(t, json.Unmarshal(obj["error"], &reason), "tx entry %d: error must be a string, not an RPC error object: %s", i, obj["error"])
+		require.Contains(t, reason, "garbage", "tx entry %d", i)
 	}
 }
 
@@ -1145,13 +1148,14 @@ func TestTraceBlockErrorAfterWrite(t *testing.T) {
 	s.WriteObjectStart()
 	s.Field("txHash")
 	s.WriteString("0xdeadbeef")
-	err := rpc.WriteFieldOrError(s, "result", func(*jsonstream.Stream) error {
+	err := rpc.WriteFieldOrRewind(s, "result", func(*jsonstream.Stream) error {
 		s.WriteObjectStart()
 		s.Field("from")
 		s.WriteString("0xabcd")
 		return errors.New("partial write error")
 	})
 	require.Error(t, err)
+	s.Field("error").WriteString(err.Error())
 	s.WriteObjectEnd()
 
 	s.WriteArrayEnd()
@@ -1165,6 +1169,9 @@ func TestTraceBlockErrorAfterWrite(t *testing.T) {
 	require.Contains(t, obj, "txHash")
 	require.Contains(t, obj, "result", "a result the tracer started must be kept")
 	require.Contains(t, obj, "error", "error must be inside the tx object, not at array level")
+	var reason string
+	require.NoError(t, json.Unmarshal(obj["error"], &reason), "error must be a string: %s", obj["error"])
+	require.Equal(t, "partial write error", reason)
 	var resultObj map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(obj["result"], &resultObj), "result must be valid JSON: %s", obj["result"])
 }
@@ -1845,7 +1852,7 @@ func TestGetBadBlocks(t *testing.T) {
 	}
 	defer tx.Rollback()
 
-	putBlock := func(number uint64) common.Hash {
+	putBlock := func(number uint64, extra ...types.Transaction) common.Hash {
 		// prepare db so it works with our test
 		signer1 := types.MakeSigner(chainspec.Mainnet.Config, number, number-1)
 		body := &types.Body{
@@ -1855,6 +1862,7 @@ func TestGetBadBlocks(t *testing.T) {
 			},
 			Uncles: []*types.Header{{Extra: []byte("test header")}},
 		}
+		body.Transactions = append(body.Transactions, extra...)
 
 		header := &types.Header{Number: *uint256.NewInt(number)}
 		require.NoError(rawdb.WriteCanonicalHash(tx, header.Hash(), number))
@@ -1874,7 +1882,12 @@ func TestGetBadBlocks(t *testing.T) {
 	}
 	hash1 := putBlock(i)
 	hash2 := putBlock(i + 1)
-	hash3 := putBlock(i + 2)
+	var keys types.FrameNonceKeys
+	require.NoError(rlp.DecodeBytes([]byte{0xc2, 1, 2}, &keys))
+	hash3 := putBlock(i+2, &types.FrameTransaction{
+		NonceKeys: keys,
+		Frames:    []types.Frame{{Mode: types.FrameSender}},
+	})
 	hash4 := putBlock(i + 3)
 	require.NoError(rawdb.TruncateCanonicalHash(tx, i, true)) // trim since i
 
@@ -1895,6 +1908,10 @@ func TestGetBadBlocks(t *testing.T) {
 	require.Equal(data[1]["hash"], hash3)
 	require.Equal(data[2]["hash"], hash2)
 	require.Equal(data[3]["hash"], hash1)
+
+	encoded, err := json.Marshal(data)
+	require.NoError(err)
+	require.Contains(string(encoded), `"nonceKeys":["0x01","0x02"]`)
 }
 
 func TestGetRawTransaction(t *testing.T) {
@@ -3069,11 +3086,11 @@ func TestIntermediateRootsTimeout(t *testing.T) {
 }
 
 // intermediateRootsTransferChain returns a chain of two blocks with two transfers each, with commitment history.
-func intermediateRootsTransferChain(t *testing.T) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
+func intermediateRootsTransferChain(t *testing.T, config *chain.Config) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
-	gspec := &types.Genesis{Config: chain.TestChainOsakaConfig.Copy(), Alloc: types.GenesisAlloc{
+	gspec := &types.Genesis{Config: config, Alloc: types.GenesisAlloc{
 		testAddr: {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(common.Ether))},
 	}}
 	m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(gspec))
@@ -3094,7 +3111,7 @@ func intermediateRootsTransferChain(t *testing.T) (*execmoduletester.ExecModuleT
 }
 
 func TestIntermediateRootsRejectsTxNumBoundsNotMatchingBody(t *testing.T) {
-	m, chain := intermediateRootsTransferChain(t)
+	m, chain := intermediateRootsTransferChain(t, chain.TestChainOsakaConfig.Copy())
 	block := chain.Blocks[1]
 	// Moving the parent's last txNum by one moves this block's first txNum, so the bounds hold one transaction less.
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
@@ -3237,14 +3254,18 @@ var (
 	registerOpcodeCounter sync.Once
 	opcodeCountsMu        sync.Mutex
 	opcodeCounts          []*opcodeCount
-	// cancelAfterOps cancels the request once the traced transaction has run 100 opcodes, when set.
-	cancelAfterOps atomic.Pointer[context.CancelFunc]
 )
+
+type opcodeHookKey struct{}
+
+func onHundredthOpcode(ctx context.Context, run func()) context.Context {
+	return context.WithValue(ctx, opcodeHookKey{}, run)
+}
 
 // useOpcodeCounter registers the opcodeCounter tracer and forgets the counts of earlier traces.
 func useOpcodeCounter() {
 	registerOpcodeCounter.Do(func() {
-		tracers.RegisterLookup(false, func(name string, _ *tracers.Context, _ json.RawMessage) (*tracers.Tracer, error) {
+		tracers.RegisterLookup(false, func(name string, ctx *tracers.Context, _ json.RawMessage) (*tracers.Tracer, error) {
 			if name != "opcodeCounter" {
 				return nil, errors.New("not opcodeCounter")
 			}
@@ -3253,12 +3274,11 @@ func useOpcodeCounter() {
 			opcodeCountsMu.Lock()
 			opcodeCounts = append(opcodeCounts, c)
 			opcodeCountsMu.Unlock()
+			onOpcode, _ := ctx.Ctx.Value(opcodeHookKey{}).(func())
 			return &tracers.Tracer{
 				Hooks: &tracing.Hooks{OnOpcodeV2: func(uint64, byte, mdgas.MdGas, mdgas.MdGasCost, tracing.OpContext, []byte, int, error) {
-					if c.ops.Add(1) == 100 {
-						if cancel := cancelAfterOps.Load(); cancel != nil {
-							(*cancel)()
-						}
+					if c.ops.Add(1) == 100 && onOpcode != nil {
+						onOpcode()
 					}
 				}},
 				GetResult: func() (json.RawMessage, error) {
@@ -3302,9 +3322,15 @@ func traceTimeoutChain(t *testing.T) (*execmoduletester.ExecModuleTester, *types
 	return m, pack.TopBlock, bank
 }
 
-// TestTraceTimeoutStopsTheTransaction runs every debug trace method on a loop that runs until its gas limit, with a
-// 20 ms trace timeout. The request fails with the timeout, the loop stops soon after it, and a block trace stops at
-// the transaction that timed out, whose state changes are partial.
+type slowTraceWriter struct{ delay time.Duration }
+
+func (w slowTraceWriter) Write(p []byte) (int, error) {
+	time.Sleep(w.delay)
+	return len(p), nil
+}
+
+// A trace timeout must stop the running transaction. Sequential replay must stop there too,
+// because the transaction that timed out leaves partial state.
 func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 	m, block, bank := traceTimeoutChain(t)
 	useOpcodeCounter()
@@ -3313,9 +3339,13 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 	require.NoError(t, full.TraceTransaction(m.Ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard)))
 	require.Len(t, opcodeCounts, 1)
 	fullOps := opcodeCounts[0].ops.Load()
-	require.Greater(t, fullOps, int64(1000), "the loop must run long enough to outlast the timeout")
+	require.Greater(t, fullOps, int64(1000), "the control trace must run well past the 100th opcode")
 
-	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: 20 * time.Millisecond}), m.DB, nil, &rpccfg.DebugApiConfig{})
+	const timeout = 20 * time.Millisecond
+	// Fake time advances while the trace is blocked. Sleeping past the deadline lets
+	// the cancellation callbacks finish before the EVM resumes.
+	const tracePause = 2 * timeout
+	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: timeout}), m.DB, nil, &rpccfg.DebugApiConfig{})
 	gas := hexutil.Uint64(params.MaxTxnGasLimit)
 	data := hexutil.Bytes(traceTimeoutLoop)
 	call := ethapi.CallArgs{From: &bank, Gas: &gas, Data: &data}
@@ -3323,26 +3353,25 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		cpus  int // block methods: 1 traces the transactions in turn, 16 in parallel
-		block bool
-		trace func(ctx context.Context, config *tracersConfig.TraceConfig) error
+		trace func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
 	}{
-		{name: "debug_traceTransaction", trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceTransaction(ctx, block.Transactions()[0].Hash(), config, jsonstream.New(io.Discard))
+		{name: "debug_traceTransaction", trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceTransaction(ctx, block.Transactions()[0].Hash(), config, stream)
 		}},
-		{name: "debug_traceCall", trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceCall(ctx, call, &at, (*DebugTraceCallConfig)(config), jsonstream.New(io.Discard))
+		{name: "debug_traceCall", trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceCall(ctx, call, &at, (*DebugTraceCallConfig)(config), stream)
 		}},
-		{name: "debug_traceCallMany", trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceCallMany(ctx, []Bundle{{Transactions: []ethapi.CallArgs{call, call}}}, StateContext{BlockNumber: at}, config, jsonstream.New(io.Discard))
+		{name: "debug_traceCallMany", trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceCallMany(ctx, []Bundle{{Transactions: []ethapi.CallArgs{call, call}}}, StateContext{BlockNumber: at}, config, stream)
 		}},
-		{name: "debug_traceBlockByNumber", cpus: 1, block: true, trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceBlockByNumber(ctx, rpc.BlockNumber(block.NumberU64()), config, jsonstream.New(io.Discard))
+		{name: "debug_traceBlockByNumber", cpus: 1, trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceBlockByNumber(ctx, rpc.BlockNumber(block.NumberU64()), config, stream)
 		}},
-		{name: "debug_traceBlockByHash", cpus: 1, block: true, trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceBlockByHash(ctx, block.Hash(), config, jsonstream.New(io.Discard))
+		{name: "debug_traceBlockByHash", cpus: 1, trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceBlockByHash(ctx, block.Hash(), config, stream)
 		}},
-		{name: "debug_traceBlockByNumber parallel", cpus: 16, block: true, trace: func(ctx context.Context, config *tracersConfig.TraceConfig) error {
-			return api.TraceBlockByNumber(ctx, rpc.BlockNumber(block.NumberU64()), config, jsonstream.New(io.Discard))
+		{name: "debug_traceBlockByNumber parallel", cpus: 16, trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceBlockByNumber(ctx, rpc.BlockNumber(block.NumberU64()), config, stream)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3351,15 +3380,19 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 			}
 			t.Run("opcodeCounter", func(t *testing.T) {
 				useOpcodeCounter()
-				err := tc.trace(m.Ctx, &tracersConfig.TraceConfig{Tracer: &counter})
-				// Without the stop the loop runs ~95% of its opcodes after the timeout.
+				var err error
+				synctest.Test(t, func(t *testing.T) {
+					ctx := onHundredthOpcode(t.Context(), func() { time.Sleep(tracePause) })
+					err = tc.trace(ctx, &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
+				})
+				// Stop runs on a separate goroutine. synctest waits for it before returning.
 				for _, c := range opcodeCounts {
-					// Stop runs on its own goroutine and can come after the trace returns.
-					require.Eventually(t, func() bool { return c.opsAtStop.Load() != -1 }, 5*time.Second, time.Millisecond)
+					require.NotEqual(t, int64(-1), c.opsAtStop.Load(), "the tracer must receive Stop")
 					require.Less(t, c.ops.Load()-c.opsAtStop.Load(), fullOps/10, "opcodes run after the timeout")
 				}
 				if tc.cpus != 16 {
 					require.Len(t, opcodeCounts, 1, "no transaction is traced after the one that timed out")
+					require.Equal(t, int64(100), opcodeCounts[0].opsAtStop.Load(), "the deadline must fire during the first transaction")
 				}
 				require.EqualError(t, err, "execution timeout")
 			})
@@ -3367,7 +3400,10 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 				return
 			}
 			t.Run("structLogger", func(t *testing.T) {
-				require.EqualError(t, tc.trace(m.Ctx, nil), "execution timeout")
+				synctest.Test(t, func(t *testing.T) {
+					stream := jsonstream.New(slowTraceWriter{delay: tracePause})
+					require.EqualError(t, tc.trace(t.Context(), nil, stream), "execution timeout")
+				})
 			})
 		})
 	}
@@ -3376,8 +3412,6 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 // TestTraceCancelStopsTheTransaction cancels the request while the traced loop runs: the request fails with the
 // cancellation, not as a timeout, and the loop stops soon after it.
 func TestTraceCancelStopsTheTransaction(t *testing.T) {
-	// The cancel stops the EVM from another goroutine; with one P that goroutine waits until the EVM is preempted.
-	withReplayCPUs(t, max(2, runtime.GOMAXPROCS(0)))
 	m, block, _ := traceTimeoutChain(t)
 	useOpcodeCounter()
 	counter := "opcodeCounter"
@@ -3387,12 +3421,17 @@ func TestTraceCancelStopsTheTransaction(t *testing.T) {
 	fullOps := opcodeCounts[0].ops.Load()
 
 	useOpcodeCounter()
-	ctx, cancel := context.WithCancel(m.Ctx)
-	defer cancel()
-	cancelAfterOps.Store(&cancel)
-	defer cancelAfterOps.Store(nil)
-	err := api.TraceTransaction(ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
-	require.ErrorIs(t, err, context.Canceled)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx = onHundredthOpcode(ctx, func() {
+			cancel()
+			// A separate goroutine stops the EVM. Let it finish before the next opcode.
+			synctest.Wait()
+		})
+		err := api.TraceTransaction(ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
+		require.ErrorIs(t, err, context.Canceled)
+	})
 	require.Len(t, opcodeCounts, 1)
 	require.Less(t, opcodeCounts[0].ops.Load(), fullOps/2, "opcodes run after the cancel")
 }
@@ -3407,13 +3446,11 @@ func TestTraceBlockCancelInLastTransaction(t *testing.T) {
 	ctx, cancel := context.WithCancel(m.Ctx)
 	defer cancel()
 	var started atomic.Int32
-	cancelInLast := context.CancelFunc(func() {
+	ctx = onHundredthOpcode(ctx, func() {
 		if int(started.Add(1)) == len(block.Transactions()) {
 			cancel()
 		}
 	})
-	cancelAfterOps.Store(&cancelInLast)
-	defer cancelAfterOps.Store(nil)
 	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: 5 * time.Minute}), m.DB, nil, &rpccfg.DebugApiConfig{})
 	err := api.TraceBlockByHash(ctx, block.Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
 	require.ErrorIs(t, err, context.Canceled)
