@@ -364,6 +364,8 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 ) (answer *engine_types.PayloadStatus, _ error) {
 	defer engineNewPayloadDuration.ObserveDuration(time.Now())
 	defer func() { e.recordAnswer(answer) }()
+	npPre.start()
+	defer npPre.done(e.logger)
 	if req == nil {
 		return nil, &rpc.InvalidParamsError{Message: "missing payload"}
 	}
@@ -515,6 +517,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		return nil, &rpc.UnsupportedForkError{Message: "Unsupported fork"}
 	}
 
+	npPre.mark("bal")
 	minTxBlockGas := mdgas.MinTxBlockGas(e.config.IsLondon(header.Number.Uint64()), e.config.IsPrague(header.Time), e.config.IsAmsterdam(header.Time))
 	if uint64(len(req.Transactions)) > header.GasLimit/minTxBlockGas {
 		err := fmt.Errorf("%w: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(req.Transactions), minTxBlockGas)
@@ -535,7 +538,9 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		}
 	}
 
+	npPre.mark("hdr")
 	txs, transactions, invalidTransactionStatus := e.decodePayloadTransactions(req.Transactions, uint64(req.GasLimit), e.config.IsAmsterdam(uint64(req.Timestamp)))
+	npPre.mark("decode")
 
 	var sendersRecovery *exec.SendersRecovery
 	if headerErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 {
@@ -589,7 +594,9 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		}
 	}
 
+	npPre.mark("hash")
 	possibleStatus, err := e.getQuickPayloadStatusIfPossible(ctx, blockHash, uint64(req.BlockNumber), header.ParentHash, parent, true, defaultReadinessWait)
+	npPre.mark("quick")
 	if err != nil {
 		return nil, err
 	}
@@ -612,6 +619,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	}()
 	e.lock.Lock()
 	defer e.lock.Unlock()
+	npPre.mark("lock")
 
 	// Pass `txs` (the binary tx encodings from the CL) through as the Block's
 	// binaryTransactions cache so the downstream Block.RawBody() invocation
@@ -1219,16 +1227,20 @@ func (e *EngineServer) HandleNewPayload(
 		}
 	}
 
+	npPre.mark("pre-insert")
 	if err := e.chainRW.InsertBlockWithCheck(ctx, block, checkRejection); err != nil {
 		return e.payloadStatusFromError(ctx, headerHash, header.ParentHash, err)
 	}
+	npPre.mark("insert")
 
 	if math.AbsoluteDifference(*currentHeadNumber, headerNumber) >= e.maxReorgDepth {
 		return &engine_types.PayloadStatus{Status: engine_types.AcceptedStatus}, nil
 	}
 
 	e.logger.Trace(fmt.Sprintf("[%s] New payload begin verification", logPrefix))
+	npPre.mark("pre-validate")
 	result, err := e.validateChain(ctx, block, witness)
+	npPre.mark("validate")
 	e.logger.Trace(fmt.Sprintf("[%s] New payload verification ended", logPrefix), "status", result.ValidationStatus.String(), "err", err)
 	if err != nil {
 		missingBlkHash, isMissingChainErr := execmodule.GetBlockHashFromMissingSegmentError(err)
