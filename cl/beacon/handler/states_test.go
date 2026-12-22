@@ -608,6 +608,75 @@ func TestGetStateSyncCommitteesHistorical(t *testing.T) {
 	}
 }
 
+func TestSyncCommitteesAcrossPQ(t *testing.T) {
+	db, blocks, _, _, post, h, _, synced, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := h.beaconChainCfg
+	slot := post.Slot()
+	epoch := slot / cfg.SlotsPerEpoch
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = epoch+1, epoch+1, epoch+1
+	cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = epoch+1, epoch+1, epoch+1, epoch+2
+	cfg.InitializeForkSchedule()
+	pqSlot := cfg.PQForkEpoch * cfg.SlotsPerEpoch
+	period := cfg.SyncCommitteePeriod(slot)
+	require.Equal(t, period, cfg.SyncCommitteePeriod(pqSlot))
+	root, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.StateAtBlockRootVal[root] = post
+	fcu.GetSyncCommitteesVal[period] = [2]*solid.SyncCommittee{post.CurrentSyncCommittee(), post.NextSyncCommittee()}
+	fcu.FinalizedSlotVal = slot + 1
+	setDutiesClockEpoch(h, epoch)
+
+	request := func(t *testing.T, path, body string, code int) string {
+		t.Helper()
+		method := http.MethodGet
+		if body != "" {
+			method = http.MethodPost
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), method, "/eth/v1/beacon/"+path, strings.NewReader(body)))
+		require.Equal(t, code, rec.Code, rec.Body.String())
+		return rec.Body.String()
+	}
+	path := fmt.Sprintf("states/%d/sync_committees", slot)
+	rewards := fmt.Sprintf("rewards/sync_committee/%d", slot)
+	key := post.CurrentSyncCommittee().PublicKeyAt(0)
+	filter := fmt.Sprintf("[%q]", key.String())
+	want := request(t, path, "", http.StatusOK)
+	wantRewards := request(t, rewards, filter, http.StatusOK)
+	require.Contains(t, wantRewards, "validator_index")
+	index, found := post.ValidatorIndexByPubkey(key)
+	require.True(t, found)
+	require.Equal(t, wantRewards, request(t, rewards, fmt.Sprintf(`["%d"]`, index), http.StatusOK))
+
+	pq := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
+	pq.Block.Slot = pqSlot
+	pq.Block.ParentRoot = root
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, pq, true)
+	}))
+	pqRoot, err := pq.Block.HashSSZ()
+	require.NoError(t, err)
+	head := pqDutiesState(t)
+	require.NoError(t, head.SetSlot(pqSlot))
+	require.NoError(t, synced.OnHeadStateWithBlockRoot(head, pqRoot))
+	setDutiesClockEpoch(h, cfg.PQForkEpoch)
+	request(t, fmt.Sprintf("states/%d/sync_committees", pqSlot), "", http.StatusBadRequest)
+	request(t, fmt.Sprintf("%s?epoch=%d", path, cfg.PQForkEpoch), "", http.StatusBadRequest)
+	t.Run("cached committee", func(t *testing.T) {
+		require.Equal(t, want, request(t, path, "", http.StatusOK))
+	})
+	delete(fcu.GetSyncCommitteesVal, period)
+	delete(fcu.StateAtBlockRootVal, root)
+	t.Run("archived committee", func(t *testing.T) {
+		require.Equal(t, want, request(t, path, "", http.StatusOK))
+	})
+	t.Run("archived rewards by public key", func(t *testing.T) {
+		require.Equal(t, wantRewards, request(t, rewards, filter, http.StatusOK))
+	})
+	synced.UnsetHeadState()
+	request(t, rewards, "[]", http.StatusNotFound)
+}
+
 func TestMissingSyncCommitteesBeforeInvalidEpoch(t *testing.T) {
 	db, blocks, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	cfg := h.beaconChainCfg

@@ -541,16 +541,16 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 	if next {
 		committee = nextSyncCommittee
 	}
-	response, err := a.listSyncCommittee(committee.GetCommittee())
-	if err != nil {
-		return nil, err
-	}
 	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
 	if err != nil {
 		return nil, err
 	}
+	indices, err := a.syncCommitteeIndices(ctx, tx, blockRoot, *slot, canonicalRoot == blockRoot, committee)
+	if err != nil {
+		return nil, err
+	}
 
-	return newBeaconResponse(response).
+	return newBeaconResponse(a.listSyncCommittee(indices)).
 		WithOptimistic(isOptimistic).
 		WithFinalized(canonicalRoot == blockRoot && *slot <= a.forkchoiceStore.FinalizedSlot()), nil
 }
@@ -571,11 +571,11 @@ func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r 
 	if next {
 		committee = st.NextSyncCommittee()
 	}
-	response, err := a.listSyncCommittee(committee.GetCommittee())
+	indices, err := committeeIndices(st, committee)
 	if err != nil {
 		return nil, err
 	}
-	return a.emptySlotResponse(response, empty), nil
+	return a.emptySlotResponse(a.listSyncCommittee(indices), empty), nil
 }
 
 // nextSyncCommitteeRequested reports whether the epoch of the request is in the
@@ -598,22 +598,60 @@ func (a *ApiHandler) nextSyncCommitteeRequested(r *http.Request, stateSlot uint6
 	return false, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
 }
 
-func (a *ApiHandler) listSyncCommittee(committee []common.Bytes48) (*syncCommitteesResponse, error) {
+func (a *ApiHandler) syncCommitteeIndices(ctx context.Context, tx kv.Tx, root common.Hash, slot uint64, canonical bool, committee *solid.SyncCommittee) ([]uint64, error) {
+	var indices []uint64
+	err := a.syncedData.ViewHeadState(func(head *state.CachingBeaconState) error {
+		if !head.Version().HasSyncCommittee() {
+			return nil
+		}
+		var err error
+		indices, err = committeeIndices(head, committee)
+		return err
+	})
+	if err != nil || indices != nil {
+		return indices, err
+	}
+
+	st, err := a.forkchoiceStore.GetStateAtBlockRoot(root)
+	if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
+		return nil, err
+	}
+	if canonical && (st == nil || st.Slot() != slot) {
+		st, err = a.stateReader.ReadHistoricalState(ctx, tx, slot)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if st == nil || st.Slot() != slot {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read state at slot %d", slot))
+	}
+	return committeeIndices(st, committee)
+}
+
+func committeeIndices(st *state.CachingBeaconState, committee *solid.SyncCommittee) ([]uint64, error) {
+	if !st.Version().HasSyncCommittee() {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, state.ErrSyncCommitteeNotInState)
+	}
+	indices := make([]uint64, committee.CommitteeSize())
+	for i := range indices {
+		key := committee.PublicKeyAt(i)
+		index, found := st.ValidatorIndexByPubkey(key)
+		if !found {
+			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("unknown sync committee public key %x", key))
+		}
+		indices[i] = index
+	}
+	return indices, nil
+}
+
+func (a *ApiHandler) listSyncCommittee(indices []uint64) *syncCommitteesResponse {
 	// Lastly construct the response
 	validatorsPerSubcommittee := a.beaconChainCfg.SyncCommitteeSize / a.beaconChainCfg.SyncCommitteeSubnetCount
 	response := syncCommitteesResponse{
 		Validators:          make([]string, a.beaconChainCfg.SyncCommitteeSize),
 		ValidatorAggregates: make([][]string, a.beaconChainCfg.SyncCommitteeSubnetCount),
 	}
-	for i, publicKey := range committee {
-		// get the validator index of the committee
-		validatorIndex, found, err := a.syncedData.ValidatorIndexByPublicKey(publicKey)
-		if err != nil {
-			return nil, fmt.Errorf("could not read validator index: %x. %w", publicKey, err)
-		}
-		if !found {
-			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("unknown sync committee public key %x", publicKey))
-		}
+	for i, validatorIndex := range indices {
 		idx := strconv.FormatInt(int64(validatorIndex), 10)
 		response.Validators[i] = idx
 		// add the index to the subcommittee
@@ -623,7 +661,7 @@ func (a *ApiHandler) listSyncCommittee(committee []common.Bytes48) (*syncCommitt
 		}
 		response.ValidatorAggregates[subCommitteeIndex][uint64(i)%validatorsPerSubcommittee] = idx
 	}
-	return &response, nil
+	return &response
 }
 
 type randaoResponse struct {

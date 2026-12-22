@@ -25,6 +25,7 @@ import (
 	"slices"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
@@ -126,7 +127,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
 	}
-	filterIndicies, err := parseQueryValidatorIndicies(a.syncedData, req)
+	filter, err := parseValidatorIdentityFilter(req)
 	if err != nil {
 		return nil, err
 	}
@@ -200,29 +201,26 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("non-finalized total active balance not found"))
 		}
 	}
-	committee := syncCommittee.GetCommittee()
-	rewards := make([]syncCommitteeReward, 0, len(committee))
+	indices, err := a.syncCommitteeIndices(ctx, tx, root, slot, isCanonical, syncCommittee)
+	if errors.Is(err, synced_data.ErrNotSynced) {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("sync committee public key not found: %w", err))
+	}
+	if err != nil {
+		return nil, err
+	}
+	rewards := make([]syncCommitteeReward, 0, len(indices))
 
 	syncAggregate := blk.Block.Body.SyncAggregate
 
-	filterIndiciesSet := make(map[uint64]struct{})
-	for _, v := range filterIndicies {
-		filterIndiciesSet[v] = struct{}{}
-	}
 	// validator index -> accumulated rewards
 	accumulatedRewards := map[uint64]int64{}
 	participantReward := int64(a.syncParticipantReward(totalActiveBalance))
 
-	for committeeIdx, v := range committee {
-		idx, found, err := a.syncedData.ValidatorIndexByPublicKey(v)
-		if err != nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("sync committee public key not found: %w", err))
-		}
-		if !found {
-			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("unknown sync committee public key %x", v))
-		}
-		if len(filterIndiciesSet) > 0 {
-			if _, ok := filterIndiciesSet[idx]; !ok {
+	for committeeIdx, idx := range indices {
+		if !filter.empty() {
+			_, byIndex := filter.indices[idx]
+			_, byKey := filter.pubkeys[syncCommittee.PublicKeyAt(committeeIdx)]
+			if !byIndex && !byKey {
 				continue
 			}
 		}

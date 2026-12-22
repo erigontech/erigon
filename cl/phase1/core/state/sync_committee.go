@@ -49,6 +49,9 @@ func SyncCommitteeForMessageSlot(s *CachingBeaconState, slot uint64) (*solid.Syn
 }
 
 func (b *CachingBeaconState) CurrentSyncCommitteeIndices() ([]uint64, error) {
+	if !b.Version().HasSyncCommittee() {
+		return nil, ErrSyncCommitteeNotInState
+	}
 	committee := b.CurrentSyncCommittee()
 	if committee == nil {
 		return nil, errors.New("nil current sync committee in s")
