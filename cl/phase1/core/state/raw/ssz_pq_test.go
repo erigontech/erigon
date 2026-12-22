@@ -101,8 +101,28 @@ func pqStateRoot(t *testing.T, s *BeaconState) [32]byte {
 	return root
 }
 
+func TestPQWindowKeepsHezePrefix(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	s := New(&cfg)
+	s.SetVersion(clparams.HezeVersion)
+	for i := range s.GetPtcWindow().Length() {
+		row := s.GetPtcWindow().Get(i)
+		require.Equal(t, 512, row.Length())
+		row.Set(31, uint64(i+1))
+		row.Set(32, uint64(i+2))
+	}
+	s.SetVersion(clparams.PQVersion)
+	for i := range s.GetPtcWindow().Length() {
+		row := s.GetPtcWindow().Get(i)
+		require.Equal(t, 32, row.Length())
+		require.Equal(t, uint64(i+1), row.Get(31))
+	}
+}
+
 func TestBeaconStatePQSSZ(t *testing.T) {
 	s := newTestPQState(t)
+	require.Equal(t, 32, s.GetPtcWindow().Get(0).Length())
+	s.GetPtcWindow().Get(0).Set(31, 2)
 	root, err := s.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, pqStateRoot(t, s), root)
@@ -133,6 +153,11 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 
 	cpy, err := decoded.Copy()
 	require.NoError(t, err)
+	require.Equal(t, 32, cpy.GetPtcWindow().Get(0).Length())
+	require.Equal(t, uint64(2), cpy.GetPtcWindow().Get(0).Get(31))
+	copied, err := cpy.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, enc, copied)
 	cpyRoot, err := cpy.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, root, cpyRoot)

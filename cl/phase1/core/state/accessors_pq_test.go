@@ -98,6 +98,31 @@ func TestAttestationParticipationFlagsPQ(t *testing.T) {
 	require.Equal(t, []uint8{source, target}, flags)
 }
 
+func TestPQPayloadCommittee(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = 0
+	s := New(&cfg)
+	s.SetVersion(clparams.PQVersion)
+	for i := range cfg.SlotsPerEpoch {
+		v := solid.NewValidatorPQ()
+		v.SetPublicKey(PadXMSSPubkey(common.Bytes40{byte(i + 1)}))
+		v.SetEffectiveBalance(cfg.MaxEffectiveBalance)
+		v.SetExitEpoch(cfg.FarFutureEpoch)
+		require.NoError(t, s.AddValidator(v, cfg.MaxEffectiveBalance))
+	}
+	require.NoError(t, s.InitializePtcWindow())
+	require.Equal(t, 32, s.GetPtcWindow().Get(0).Length())
+	ptc, err := s.GetPTC(0)
+	require.NoError(t, err)
+	require.Len(t, ptc, 32)
+	att := &cltypes.PayloadAttestation{AggregationBits: solid.NewBitVector(32), Data: &cltypes.PayloadAttestationData{}}
+	require.NoError(t, att.AggregationBits.SetBitAt(31, true))
+	indexed, err := s.GetIndexedPayloadAttestation(att)
+	require.NoError(t, err)
+	require.Equal(t, 32, indexed.AttestingIndices.Cap())
+	require.Equal(t, ptc[31], indexed.AttestingIndices.Get(0))
+}
+
 func TestCommitteeCountPQCap(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.TargetCommitteeSize = 1

@@ -169,14 +169,19 @@ func New(cfg *clparams.BeaconChainConfig) *BeaconState {
 		builderPendingWithdrawals:    solid.NewStaticListSSZ[*cltypes.BuilderPendingWithdrawal](int(cfg.BuilderPendingWithdrawalsLimit), new(cltypes.BuilderPendingWithdrawal).EncodingSizeSSZ()),
 		latestBlockHash:              common.Hash{},
 		payloadExpectedWithdrawals:   solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ()),
-		ptcWindow:                    solid.NewUint64VectorOfVectors(int((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch), int(cfg.PtcSize)),
 		// heze
 		validatorPQRegistrations: solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit),
 		builderPQRegistrations:   solid.NewBuilderPQRegistrationList(cfg.BuilderRegistryLimit),
 	}
+	state.ptcWindow = state.newPtcWindow(state.version)
 	state.allocatePQFields()
 	state.init()
 	return state
+}
+
+func (b *BeaconState) newPtcWindow(version clparams.StateVersion) *solid.VectorSSZ[solid.Uint64VectorSSZ] {
+	cfg := b.beaconConfig
+	return solid.NewUint64VectorOfVectors(int((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch), int(cfg.PtcSizeForVersion(version)))
 }
 
 func (b *BeaconState) allocatePQFields() {

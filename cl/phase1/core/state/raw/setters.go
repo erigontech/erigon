@@ -48,6 +48,14 @@ func (b *BeaconState) SetVersion(version clparams.StateVersion) {
 		b.validators.SetPQLayout(version >= clparams.PQVersion)
 		b.builders = solid.NewStaticListSSZ[*cltypes.Builder](int(b.beaconConfig.BuilderRegistryLimit), cltypes.BuilderEncodingSize(version))
 		b.markLeaf(ValidatorsLeafIndex, BuildersLeafIndex)
+		window := b.newPtcWindow(version)
+		for i := range window.Length() {
+			src, dst := b.ptcWindow.Get(i), window.Get(i)
+			for j := range min(src.Length(), dst.Length()) {
+				dst.Set(j, src.Get(j))
+			}
+		}
+		b.SetPtcWindow(window)
 	}
 	b.version = version
 	b.invalidateTargetBalances()
