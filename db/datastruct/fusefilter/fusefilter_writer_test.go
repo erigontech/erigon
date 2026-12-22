@@ -280,9 +280,16 @@ func TestWriterShardedForceInMem(t *testing.T) {
 	r, _, err := NewReaderShardedOnBytes(buf.Bytes(), "test")
 	require.NoError(err)
 
+	require.False(r.InMem())
+	require.True(r.ContainsHashProbe(42, nil))
 	sz := r.ForceInMem()
+	clear(buf.Bytes())
 	require.Greater(uint64(sz), uint64(0))
+	require.True(r.InMem())
 	require.True(r.ContainsHash(42))
+	require.True(r.ContainsHashProbe(42, nil))
+	require.False(r.ContainsHash(1 << 56))
+	require.False(r.ContainsHashProbe(1<<56, nil))
 }
 
 func TestWriterShardedSingleShard(t *testing.T) {
