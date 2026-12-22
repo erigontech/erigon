@@ -25,6 +25,7 @@ import (
 	"slices"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
@@ -126,29 +127,32 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
 	}
-	filterIndicies, err := parseQueryValidatorIndicies(a.syncedData, req)
-	if err != nil {
-		return nil, err
+	filterIndicies, filterErr := parseQueryValidatorIndicies(a.syncedData, req)
+	if filterErr != nil && !errors.Is(filterErr, synced_data.ErrNotSynced) {
+		return nil, filterErr
 	}
 
 	blockId, err := beaconhttp.BlockIdFromRequest(r)
 	if err != nil {
-		return nil, err
+		return nil, cmp.Or(filterErr, err)
 	}
 	root, err := a.rootFromBlockId(tx, blockId)
 	if err != nil {
-		return nil, err
+		return nil, cmp.Or(filterErr, err)
 	}
 	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
-	if err != nil {
-		return nil, err
+	if err == nil && blk == nil {
+		err = beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
 	}
-	if blk == nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
+	if err != nil {
+		return nil, cmp.Or(filterErr, err)
 	}
 	slot := blk.Block.Slot
 	if err := a.requireSyncCommittee(slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
 		return nil, err
+	}
+	if filterErr != nil {
+		return nil, filterErr
 	}
 	// retrieve the state we need -----------------------------------------------
 	// We need:

@@ -123,8 +123,10 @@ func TestPhase0SyncEndpoints(t *testing.T) {
 	slot := blocks[0].Block.Slot
 	id := strconv.FormatUint(slot, 10)
 	h.syncMessagePool = sync_contribution_pool.NewSyncContributionPool(cfg)
+	pk, err := post.ValidatorPublicKey(0)
+	require.NoError(t, err)
 	check := func(t *testing.T) {
-		testPhase0SyncEndpoints(t, h, id)
+		testPhase0SyncEndpoints(t, h, id, pk)
 	}
 	t.Run("empty store", check)
 
@@ -143,7 +145,7 @@ func TestPhase0SyncEndpoints(t *testing.T) {
 	t.Run("missing head", check)
 }
 
-func testPhase0SyncEndpoints(t *testing.T, h *ApiHandler, id string) {
+func testPhase0SyncEndpoints(t *testing.T, h *ApiHandler, id string, pk common.Bytes48) {
 	cfg := h.beaconChainCfg
 	syncCommitteeMessage, err := json.Marshal(&cltypes.SyncCommitteeMessage{})
 	require.NoError(t, err)
@@ -165,6 +167,9 @@ func testPhase0SyncEndpoints(t *testing.T, h *ApiHandler, id string) {
 		{name: "sync committee pool item", path: "/beacon/pool/sync_committees", body: "[" + string(syncCommitteeMessage) + "]", code: http.StatusBadRequest, failures: true},
 		{name: "contributions and proofs item", path: "/validator/contribution_and_proofs", body: "[" + string(contributionAndProof) + "]", code: http.StatusBadRequest, failures: true},
 		{name: "sync rewards", path: "/beacon/rewards/sync_committee/" + id, body: "[]", code: http.StatusBadRequest},
+		{name: "sync rewards by public key", path: "/beacon/rewards/sync_committee/" + id, body: `["` + pk.Hex() + `"]`, code: http.StatusBadRequest},
+		{name: "sync rewards for unknown block", path: "/beacon/rewards/sync_committee/999999", body: "[]", code: http.StatusNotFound},
+		{name: "invalid validator before unknown block", path: "/beacon/rewards/sync_committee/999999", body: `["invalid"]`, code: http.StatusBadRequest},
 		{name: "light client bootstrap", path: "/beacon/light_client/bootstrap/" + id, code: http.StatusNotFound},
 		{name: "malformed light client bootstrap", path: "/beacon/light_client/bootstrap/not-a-block-id", code: http.StatusBadRequest},
 		{name: "light client optimistic update", path: "/beacon/light_client/optimistic_update", code: http.StatusNotFound},
@@ -210,6 +215,46 @@ func TestPhase0StateSharesAltairPeriod(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.mux.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+}
+
+func TestSyncCommitteeQueryBeforeAltair(t *testing.T) {
+	db, blocks, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := h.beaconChainCfg
+	slot := blocks[len(blocks)-1].Block.Slot
+	epoch := slot / cfg.SlotsPerEpoch
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = epoch, epoch
+	require.Equal(t, cfg.SyncCommitteePeriod(slot), cfg.SyncCommitteePeriod((epoch-1)*cfg.SlotsPerEpoch))
+	path := "/eth/v1/beacon/states/" + strconv.FormatUint(slot, 10) + "/sync_committees?epoch="
+	check := func(t *testing.T, query string, code int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path+query, nil))
+		require.Equal(t, code, rec.Code, rec.Body.String())
+	}
+	disabled := strconv.FormatUint(epoch-1, 10)
+	check(t, disabled, http.StatusBadRequest)
+	check(t, "invalid", http.StatusBadRequest)
+	key := base_encoding.Encode64ToBytes4(cfg.RoundSlotToSyncCommitteePeriod(slot))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.CurrentSyncCommittee, key)
+	}))
+	check(t, "invalid", http.StatusNotFound)
+	check(t, strconv.FormatUint(epoch, 10), http.StatusNotFound)
+	check(t, disabled, http.StatusBadRequest)
+}
+
+func TestSyncRewardsMissingHead(t *testing.T) {
+	_, blocks, _, _, post, h, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	pk, err := post.ValidatorPublicKey(0)
+	require.NoError(t, err)
+	h.syncedData.UnsetHeadState()
+	for _, id := range []string{strconv.FormatUint(blocks[0].Block.Slot, 10), "invalid", "999999", (common.Hash{}).Hex()} {
+		path := "/eth/v1/beacon/rewards/sync_committee/" + id
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["`+pk.Hex()+`"]`)))
+		require.Equal(t, http.StatusNotFound, rec.Code, id)
+		require.Contains(t, rec.Body.String(), "validator not found: not synced", id)
+	}
 }
 
 func TestUnknownSyncCommitteeKey(t *testing.T) {

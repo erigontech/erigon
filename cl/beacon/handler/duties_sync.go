@@ -18,6 +18,7 @@ package handler
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -35,9 +36,11 @@ type syncDutyResponse struct {
 	ValidatorSyncCommitteeIndicies []string       `json:"validator_sync_committee_indices"`
 }
 
+var errSyncCommitteeDisabled = errors.New("sync committees are disabled")
+
 func (a *ApiHandler) requireSyncCommittee(epoch uint64) *beaconhttp.EndpointError {
 	if !a.beaconChainCfg.GetCurrentStateVersion(epoch).HasSyncCommittee() {
-		return beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("sync committees are disabled at epoch %d", epoch))
+		return beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("%w at epoch %d", errSyncCommitteeDisabled, epoch))
 	}
 	return nil
 }
