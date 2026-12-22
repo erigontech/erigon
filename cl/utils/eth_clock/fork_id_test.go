@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -120,4 +121,59 @@ func TestForkIdNextForkVersionWithForksAtSameEpoch(t *testing.T) {
 
 func genesisAtEpoch(cfg *clparams.BeaconChainConfig, epoch uint64) uint64 {
 	return uint64(time.Now().Unix()) - epoch*cfg.SlotsPerEpoch*cfg.SecondsPerSlot
+}
+
+func TestNextForkWithCustomFarFutureEpoch(t *testing.T) {
+	const (
+		gloas = uint64(411393)
+		heze  = gloas + 1
+		later = heze + 1
+		none  = uint64(math.MaxUint64)
+	)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = gloas
+	cfg.HezeForkEpoch = heze
+	for _, tc := range []struct {
+		name        string
+		current     uint64
+		farFuture   uint64
+		pq          uint64
+		blob        uint64
+		wantEpoch   uint64
+		wantVersion clparams.ConfigForkVersion
+	}{
+		{"default", gloas, none, none, later, heze, cfg.HezeForkVersion},
+		{"Heze", gloas, heze, none, later, heze, cfg.HezeForkVersion},
+		{"blob only", heze, later, none, later, later, cfg.HezeForkVersion},
+		{"PQ", heze, later, later, none, later, cfg.PQForkVersion},
+		{"PQ and blob", heze, later, later, later, later, cfg.PQForkVersion},
+		{"disabled PQ and blob", heze, later, none, none, none, cfg.HezeForkVersion},
+		{"zero", heze, 0, none, none, none, cfg.HezeForkVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := cfg
+			cfg.FarFutureEpoch = tc.farFuture
+			cfg.PQForkEpoch = tc.pq
+			cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: tc.blob, MaxBlobsPerBlock: 15}}
+			cfg.InitializeForkSchedule()
+			clock := NewEthereumClockWithNow(0, common.Hash{}, &cfg, func() time.Time {
+				return time.Unix(int64(tc.current*cfg.SlotsPerEpoch*cfg.SecondsPerSlot), 0)
+			})
+			assert.Equal(t, tc.wantEpoch, clock.NextForkEpochIncludeBPO())
+			digest, err := clock.NextForkDigest()
+			require.NoError(t, err)
+			if tc.wantEpoch != none {
+				wantDigest, err := clock.ComputeForkDigest(tc.wantEpoch)
+				require.NoError(t, err)
+				require.NotZero(t, wantDigest)
+				assert.Equal(t, wantDigest, digest)
+			} else {
+				assert.Zero(t, digest)
+			}
+			id, err := clock.ForkId()
+			require.NoError(t, err)
+			assert.Equal(t, uint32(tc.wantVersion), binary.BigEndian.Uint32(id[4:8]))
+			assert.Equal(t, tc.wantEpoch, binary.LittleEndian.Uint64(id[8:]))
+		})
+	}
 }
