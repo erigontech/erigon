@@ -175,9 +175,6 @@ linters:
         - newexpr
         - embedlit
     staticcheck:
-      # The only place staticcheck checks are turned off. A text: exclusion runs
-      # the check and drops its output, which is how the SA/S1 gap this list
-      # replaces went unnoticed.
       checks:
         - all
         - -QF1001
@@ -318,41 +315,45 @@ linters:
           )$"
       - linters:
           - staticcheck
-        text: '^SA1019: (\(\*github\.com/anacrolix/torrent/metainfo\.MetaInfo\)\.Magnet) '
-        path: "^cmd/downloader/main\\.go$"
-      - linters:
-          - staticcheck
-        text: '^SA1019: (\(\*github\.com/erigontech/erigon/p2p/enode\.Node\)\.ValidateComplete) '
-        path: "^(\
-          p2p/discover/table\\.go\
-          |p2p/discover/v4_udp\\.go\
-          )$"
-      - linters:
-          - staticcheck
-        text: '^SA1019: (\(crypto/ecdsa\.PrivateKey\)\.D|\(crypto/ecdsa\.PublicKey\)\.X|\(crypto/ecdsa\.PublicKey\)\.Y) '
+        text: '^SA1019: (\(crypto/ecdsa\.PrivateKey\)\.D) '
         path: "^(\
           common/crypto/.*\
           |cl/clparams/devgenesis/devgenesis_test\\.go\
           |cl/p2p/config\\.go\
           |cl/p2p/config_test\\.go\
-          |cl/p2p/utils\\.go\
-          |p2p/discover/v4wire/v4wire\\.go\
           |p2p/discover/v5wire/crypto\\.go\
           |p2p/discover/v5wire/crypto_test\\.go\
           |p2p/discover/v5wire/encoding_test\\.go\
           |p2p/enode/idscheme_test\\.go\
-          |p2p/enode/urlv4\\.go\
           |txnprovider/shutter/block_building_integration_test\\.go\
           |txnprovider/shutter/decryption_keys_source\\.go\
           )$"
       - linters:
           - staticcheck
-        text: '^SA1019: (\(crypto/elliptic\.Curve\)\.IsOnCurve|\(crypto/elliptic\.Curve\)\.ScalarMult) '
+        text: '^SA1019: (\(crypto/ecdsa\.PublicKey\)\.X|\(crypto/ecdsa\.PublicKey\)\.Y) '
+        path: "^(\
+          common/crypto/.*\
+          |cl/p2p/utils\\.go\
+          |p2p/discover/v4wire/v4wire\\.go\
+          |p2p/discover/v5wire/crypto\\.go\
+          |p2p/enode/urlv4\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (\(crypto/elliptic\.Curve\)\.IsOnCurve) '
         path: "^(\
           common/crypto/ecies/ecies\\.go\
           |common/crypto/secp256r1/publickey\\.go\
           |p2p/discover/v4wire/v4wire\\.go\
           )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (\(crypto/elliptic\.Curve\)\.ScalarMult) '
+        path: "^common/crypto/ecies/ecies\\.go$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (\(\*github\.com/anacrolix/torrent/metainfo\.MetaInfo\)\.Magnet) '
+        path: "^cmd/downloader/main\\.go$"
       - linters:
           - staticcheck
         text: '^SA1019: (github\.com/containerd/cgroups/v3/cgroup1\.WithHiearchy) '
@@ -378,6 +379,13 @@ linters:
           - staticcheck
         text: '^SA1019: (github\.com/erigontech/erigon/db/rawdb\.ReadStorageBodyRLP) '
         path: "^db/snapshotsync/freezeblocks/block_snapshots\\.go$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (\(\*github\.com/erigontech/erigon/p2p/enode\.Node\)\.ValidateComplete) '
+        path: "^(\
+          p2p/discover/table\\.go\
+          |p2p/discover/v4_udp\\.go\
+          )$"
       - linters:
           - staticcheck
         text: '^SA1019: (github\.com/erigontech/erigon/p2p/enode\.OpenDB) '
@@ -408,25 +416,44 @@ linters:
         path: "^db/downloader/downloader\\.go$"
       - linters:
           - staticcheck
-        text: '^SA1019: (google\.golang\.org/grpc\.Dial|google\.golang\.org/grpc\.DialContext|google\.golang\.org/grpc\.WithInsecure) '
+        text: '^SA1019: (google\.golang\.org/grpc\.Dial) '
         path: "^(\
           cmd/capcli/cli\\.go\
-          |cmd/rpcdaemon/rpcdaemontest/test_util\\.go\
-          |db/downloader/downloadergrpc/client\\.go\
           |db/kv/mdbx/kv_abstract_test\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (google\.golang\.org/grpc\.DialContext) '
+        path: "^(\
+          cmd/rpcdaemon/rpcdaemontest/test_util\\.go\
+          |db/downloader/downloadergrpc/client\\.go\
           |node/gointerfaces/grpcutil/utils\\.go\
           |p2p/sentry/sentry_multi_client/sentry_multi_client\\.go\
           )$"
       - linters:
           - staticcheck
-        text: '^SA1019: (math/rand\.Read|math/rand\.Seed) '
+        text: '^SA1019: (google\.golang\.org/grpc\.WithInsecure) '
+        path: "^(\
+          cmd/capcli/cli\\.go\
+          |db/kv/mdbx/kv_abstract_test\\.go\
+          |node/gointerfaces/grpcutil/utils\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (math/rand\.Read) '
         path: "^(\
           db/seg/decompress_test\\.go\
           |execution/commitment/commitmentdb/commitment_context_test\\.go\
           |execution/commitment/v2/commitment_test\\.go\
           |execution/commitment/v2/testutil_test\\.go\
-          |execution/types/transaction_test\\.go\
           |rpc/jsonrpc/eth_filters_test\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (math/rand\.Seed) '
+        path: "^(\
+          db/seg/decompress_test\\.go\
+          |execution/types/transaction_test\\.go\
           )$"
       - linters:
           - gosec
