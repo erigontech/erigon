@@ -60,6 +60,7 @@ type ForkChoiceStorageMock struct {
 	RandaoMixVal                          map[common.Hash]map[uint64]common.Hash
 	HeadVal                               common.Hash
 	HeadSlotVal                           uint64
+	IsHeadOptimisticVal                   bool
 	HeadPayloadStatusVal                  cltypes.PayloadStatus
 	lastExecutionHead                     atomic.Value
 	BlockProcessingVal                    bool
@@ -1021,7 +1022,7 @@ func (f *ForkChoiceStorageMock) IsNodeOptimistic(node forkchoice.ForkChoiceNode)
 }
 
 func (f *ForkChoiceStorageMock) IsHeadOptimistic() bool {
-	return false
+	return f.IsHeadOptimisticVal
 }
 
 func (f *ForkChoiceStorageMock) SelectedHeadOptimism(root common.Hash) (bool, bool) {

@@ -35,10 +35,12 @@ import (
 // dispatches the requested method.
 type EngineAPIRPCClient struct {
 	client *rpc.Client
+	reach  *reachability
 }
 
 func NewEngineAPIRPCClient(jwtSecret []byte, addr string, port int) (*EngineAPIRPCClient, *rpc.Client, error) {
-	roundTripper := jwt.NewHttpRoundTripper(http.DefaultTransport, jwtSecret)
+	reach := &reachability{}
+	roundTripper := jwt.NewHttpRoundTripper(reach.transport(http.DefaultTransport.(*http.Transport)), jwtSecret)
 	httpClient := &http.Client{Timeout: DefaultRPCHTTPTimeout, Transport: roundTripper}
 
 	hasScheme := strings.HasPrefix(addr, "http")
@@ -54,7 +56,7 @@ func NewEngineAPIRPCClient(jwtSecret []byte, addr string, port int) (*EngineAPIR
 		return nil, nil, err
 	}
 
-	return &EngineAPIRPCClient{client: rpcClient}, rpcClient, nil
+	return &EngineAPIRPCClient{client: rpcClient, reach: reach}, rpcClient, nil
 }
 
 func call[T any](ctx context.Context, client *rpc.Client, method string, args ...any) (*T, error) {

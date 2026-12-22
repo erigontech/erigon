@@ -20,11 +20,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"runtime"
 	"slices"
 	"strconv"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -45,6 +47,14 @@ type peer struct {
 }
 
 func (a *ApiHandler) GetEthV1NodeHealth(w http.ResponseWriter, r *http.Request) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err == nil && query.Has("syncing_status") && query.Get("syncing_status") == "" {
+		err = errors.New("syncing_status is empty")
+	}
+	if err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		return
+	}
 	syncingStatus, err := beaconhttp.Uint64FromQueryParams(r, "syncing_status")
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
@@ -58,7 +68,7 @@ func (a *ApiHandler) GetEthV1NodeHealth(w http.ResponseWriter, r *http.Request) 
 		}
 		syncingCode = int(*syncingStatus)
 	}
-	if a.headLagsBehind() {
+	if a.headLagsBehind() || a.forkchoiceStore.IsHeadOptimistic() || a.elOffline() {
 		w.WriteHeader(syncingCode)
 		return
 	}
@@ -206,8 +216,13 @@ func (a *ApiHandler) GetEthV1NodeSyncing(w http.ResponseWriter, r *http.Request)
 			"head_slot":     strconv.FormatUint(headSlot, 10),
 			"sync_distance": strconv.FormatUint(syncDistance, 10),
 			"is_syncing":    a.headLagsBehind(),
-			"is_optimistic": false, // needs to change
-			"el_offline":    false,
+			"is_optimistic": a.forkchoiceStore.IsHeadOptimistic(),
+			"el_offline":    a.elOffline(),
 		},
 	), nil
+}
+
+func (a *ApiHandler) elOffline() bool {
+	reporter, ok := a.engine.(execution_client.OfflineReporter)
+	return ok && reporter.IsOffline()
 }
