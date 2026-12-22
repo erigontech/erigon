@@ -240,8 +240,8 @@ func TestProcessBlockBatchRejectsInfiniteAggregatePayloadPublicKey(t *testing.T)
 	setSelfBuildBid(block)
 	require.NoError(t, machine.ProcessBlock(blockSignatureProcessor{}, s, block))
 
-	keys := setComplementaryValidatorKeys(t, s)
-	signPayloadAttestation(t, s, block.Body.PayloadAttestations.Get(0), keys)
+	setComplementaryValidatorKeys(t, s)
+	block.Body.PayloadAttestations.Get(0).Signature = common.Bytes96(bls.InfiniteSignature)
 
 	err := machine.ProcessBlock(blockSignatureProcessor{}, s, block)
 	require.ErrorIs(t, err, bls.ErrInfinitePublicKey)
@@ -446,7 +446,7 @@ func setPTC(t testing.TB, s *state.CachingBeaconState, indices ...uint64) {
 	s.SetPtcWindow(window)
 }
 
-func setComplementaryValidatorKeys(t testing.TB, s *state.CachingBeaconState) []*bls.PrivateKey {
+func setComplementaryValidatorKeys(t testing.TB, s *state.CachingBeaconState) {
 	t.Helper()
 	first := deterministicBLSKey(t, 100)
 	order, ok := new(big.Int).SetString("52435875175126190479447740508185965837690552500527637822603658699938581184513", 10)
@@ -461,7 +461,6 @@ func setComplementaryValidatorKeys(t testing.TB, s *state.CachingBeaconState) []
 		require.NoError(t, err)
 		copy(validator.PublicKeyBytes(), bls.CompressPublicKey(key.PublicKey()))
 	}
-	return keys
 }
 
 func signRandao(t testing.TB, s *state.CachingBeaconState, block *cltypes.BeaconBlock, key *bls.PrivateKey) {
