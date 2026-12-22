@@ -2111,14 +2111,20 @@ func TestChainTipAncestorLookupAsksNothingWhenTheWindowIsEmpty(t *testing.T) {
 }
 
 func TestChainTipAncestorLookupRequestsSmallerRangesAtPQ(t *testing.T) {
-	f := newAncestorLookupFixture(t)
-	orphan, _ := f.child(f.parent, 200)
-	f.cfg.beaconCfg.GloasForkEpoch, f.cfg.beaconCfg.HezeForkEpoch, f.cfg.beaconCfg.PQForkEpoch = 0, 0, 0
+	pq := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&pq)
+	pq.AltairForkEpoch, pq.BellatrixForkEpoch, pq.CapellaForkEpoch, pq.DenebForkEpoch = 0, 0, 0, 0
+	pq.ElectraForkEpoch, pq.FuluForkEpoch, pq.GloasForkEpoch, pq.HezeForkEpoch, pq.PQForkEpoch = 0, 0, 0, 0, 0
+	pq.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &pq)
+	sentinel := &chainTipAncestorSentinel{t: t, clock: clock, cfg: &pq}
+	cfg := &Cfg{beaconCfg: &pq, ethClock: clock, rpc: rpc.NewBeaconRpcP2P(t.Context(), sentinel, &pq, clock)}
+	orphan := &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: 200}}
 
-	_, err := fetchLinkedAncestors(t.Context(), f.cfg, ancestorPeer, orphan, 136)
+	_, err := fetchLinkedAncestors(t.Context(), cfg, ancestorPeer, orphan, 136)
 
 	require.Error(t, err)
-	require.Equal(t, []ancestorRequest{{pid: ancestorPeer, start: 136, count: maxChainTipRequestCount / 4}}, f.sentinel.requests)
+	require.Equal(t, []ancestorRequest{{pid: ancestorPeer, start: 136, count: maxChainTipRequestCount / 4}}, sentinel.requests)
 }
 
 func TestChainTipAncestorLookupDropsAResponseOutsideTheRange(t *testing.T) {
