@@ -84,3 +84,29 @@ func TestHeadBlockLogsFilterNoAddressAllocs(t *testing.T) {
 	allocs := testing.AllocsPerRun(10, func() { head.filter(nil, f) })
 	require.LessOrEqual(t, allocs, 2.0)
 }
+
+// TestHeadBlockLogsFilterDuplicateAddressesAllocs pins that a repeated address is looked up once:
+// its positions are not appended and sorted once per copy.
+func TestHeadBlockLogsFilterDuplicateAddressesAllocs(t *testing.T) {
+	a, b := common.Address{1}, common.Address{2}
+	logs := make(types.Logs, 1000)
+	for i := range logs {
+		addr := a
+		if i%2 == 1 {
+			addr = b
+		}
+		logs[i] = &types.Log{Address: addr, Index: hexutil.Uint(i)}
+	}
+	head, err := newHeadBlockLogs(common.Hash{0xaa}, 1, logs)
+	require.NoError(t, err)
+	addrs := make([]common.Address, 1000)
+	for i := range addrs {
+		addrs[i] = a
+	}
+	addrs[len(addrs)-1] = b
+	f := types.NewLogFilter(addrs, nil)
+
+	require.Len(t, head.filter(addrs, f).Logs, len(logs))
+	allocs := testing.AllocsPerRun(10, func() { head.filter(addrs, f) })
+	require.LessOrEqual(t, allocs, 7.0)
+}

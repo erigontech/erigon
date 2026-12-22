@@ -338,7 +338,7 @@ func TestGetLogsLatestFollowsNewHead(t *testing.T) {
 	require.NotNil(t, cached, "the query keeps the head logs under the current key")
 	empty, err := newHeadBlockLogs(cached.head.hash, cached.head.num, nil)
 	require.NoError(t, err)
-	api.latestLogs[slot].Store(&latestHeadLogs{key: cached.key, head: empty})
+	api.latestLogs[slot].Store(&latestHeadLogs{viewID: cached.viewID, head: empty})
 	res, err := api.GetLogs(m.Ctx, latestToLatest())
 	require.NoError(t, err)
 	require.Empty(t, res.Logs, "a query on the same head is answered from the cached value, without reading the block")
@@ -379,8 +379,8 @@ func TestGetLogsLatestAfterReorg(t *testing.T) {
 	require.Equal(t, fork.Blocks[1].Hash(), res.Logs[0].BlockHash)
 }
 
-// countingDB counts the read txs opened on it and refuses the refuse-th one, as a full read-tx
-// semaphore does. It has no commit generation, as the database of a separate rpcdaemon.
+// countingDB counts the temporal read txs opened on it and refuses the refuse-th one, as a full
+// read-tx semaphore does. It does not expose its database, as a remote one.
 type countingDB struct {
 	kv.TemporalRoDB
 	begins atomic.Int64
@@ -394,16 +394,17 @@ func (d *countingDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error)
 	return d.TemporalRoDB.BeginTemporalRo(ctx)
 }
 
-type keyedCountingDB struct {
+// localCountingDB is a countingDB that exposes its database, as a local one.
+type localCountingDB struct {
 	*countingDB
-	gen commitGenerator
+	local kv.RwDB
 }
 
-func (d keyedCountingDB) CommitGeneration() (uint64, bool) { return d.gen.CommitGeneration() }
+func (d localCountingDB) InternalDB() kv.RwDB { return d.local }
 
-// TestGetLogsLatestUnkeyedOpensOneTx pins that a latest-to-latest query on a database without a
-// commit generation opens one read tx, also when the head logs cannot answer it.
-func TestGetLogsLatestUnkeyedOpensOneTx(t *testing.T) {
+// TestGetLogsLatestRemoteOpensOneTx pins that a latest-to-latest query on a remote database opens
+// one read tx, also when the head logs cannot answer it.
+func TestGetLogsLatestRemoteOpensOneTx(t *testing.T) {
 	t.Parallel()
 	m := newLatestLogsTestChain(t)
 	db := &countingDB{TemporalRoDB: m.DB}
@@ -421,13 +422,14 @@ func TestGetLogsLatestUnkeyedOpensOneTx(t *testing.T) {
 }
 
 // TestGetLogsLatestRefusedFillKeepsFastPath pins that a head fill refused for want of a read-tx
-// slot does not keep the next queries on the same head from being answered without a read tx.
+// slot does not keep the next queries on the same head from being answered without a temporal
+// read tx.
 func TestGetLogsLatestRefusedFillKeepsFastPath(t *testing.T) {
 	t.Parallel()
 	m := newLatestLogsTestChain(t)
-	gen, ok := m.DB.(commitGenerator)
+	local, ok := m.DB.(interface{ InternalDB() kv.RwDB })
 	require.True(t, ok)
-	db := keyedCountingDB{countingDB: &countingDB{TemporalRoDB: m.DB, refuse: 2}, gen: gen}
+	db := localCountingDB{countingDB: &countingDB{TemporalRoDB: m.DB, refuse: 2}, local: local.InternalDB()}
 	api := newEthApiForTest(newBaseApiForTest(m), db, nil, nil)
 
 	for range 2 {
@@ -439,5 +441,36 @@ func TestGetLogsLatestRefusedFillKeepsFastPath(t *testing.T) {
 	res, err := api.GetLogs(m.Ctx, latestToLatest())
 	require.NoError(t, err)
 	require.Len(t, res.Logs, 3)
-	require.Zero(t, db.begins.Load()-before, "the head is answered without a read tx")
+	require.Zero(t, db.begins.Load()-before, "the head is answered without a temporal read tx")
+}
+
+// TestGetLogsLatestSlotPerAvailabilityCheck pins that the queries that use the log index and those
+// that do not keep their head logs apart, as they pass different availability checks.
+func TestGetLogsLatestSlotPerAvailabilityCheck(t *testing.T) {
+	t.Parallel()
+	m := newLatestLogsTestChain(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	byTopic := latestToLatest()
+	byTopic.Topics = [][]common.Hash{{{0x22}}}
+	plainSlot, _ := latestToLatestSlot(latestToLatest())
+	topicSlot, _ := latestToLatestSlot(byTopic)
+	empty := func(slot int) {
+		kept := api.latestLogs[slot].Load()
+		require.NotNil(t, kept)
+		head, err := newHeadBlockLogs(kept.head.hash, kept.head.num, nil)
+		require.NoError(t, err)
+		api.latestLogs[slot].Store(&latestHeadLogs{viewID: kept.viewID, head: head})
+	}
+
+	_, err := api.GetLogs(m.Ctx, latestToLatest())
+	require.NoError(t, err)
+	empty(plainSlot)
+	res, err := api.GetLogs(m.Ctx, byTopic)
+	require.NoError(t, err)
+	require.Len(t, res.Logs, 1, "a query that uses the log index is not answered from the other slot")
+
+	empty(topicSlot)
+	res, err = api.GetLogs(m.Ctx, byTopic)
+	require.NoError(t, err)
+	require.Empty(t, res.Logs, "a query that uses the log index is answered from its own slot")
 }

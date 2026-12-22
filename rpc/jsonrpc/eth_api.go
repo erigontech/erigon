@@ -155,11 +155,6 @@ type EthAPI interface {
 }
 
 type BaseAPI struct {
-	// latestLogs holds the head logs that answer latest-to-latest log queries without a read tx,
-	// one slot each for the queries that use the log index and for those that do not,
-	// which pass different availability checks.
-	latestLogs [2]atomic.Pointer[latestHeadLogs]
-
 	// all caches are thread-safe
 	stateCache kvcache.Cache
 	blocksLRU  *cache.HashByteLRU[*types.Block]
@@ -1425,6 +1420,11 @@ type APIImpl struct {
 	headBlockFull               atomic.Pointer[ethapi.RPCBlock]
 	headBlockHashes             atomic.Pointer[ethapi.RPCBlock]
 	headBlockFill               singleflight.Group
+
+	// latestLogs holds the head logs that answered latest-to-latest log queries, with the view
+	// they were read from: one slot each for the queries that use the log index and for those that
+	// do not, which pass different availability checks.
+	latestLogs [2]atomic.Pointer[latestHeadLogs]
 }
 
 // NewEthAPI returns APIImpl instance

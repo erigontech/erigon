@@ -223,13 +223,9 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (L
 	}
 
 	slot, latestQuery := latestToLatestSlot(crit)
-	var key latestViewKey
-	keyed := false
 	if latestQuery {
-		if key, keyed = currentLatestViewKey(api.filters, api.db); keyed {
-			if last := api.latestLogs[slot].Load(); last != nil && last.key == key {
-				return last.head.filter(crit.Addresses, types.NewLogFilter(crit.Addresses, crit.Topics)), nil
-			}
+		if res, ok, err := api.latestLogsResult(ctx, slot, crit); err != nil || ok {
+			return res, err
 		}
 	}
 
@@ -238,6 +234,7 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (L
 		return LogsResult{}, beginErr
 	}
 	defer tx.Rollback()
+	viewID := tx.ViewID()
 	// Committed view only: GetReceipt must not wrap this tx in a newer overlay.
 	tx = rpchelper.PinToOverlay(tx, nil)
 
@@ -275,11 +272,8 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (L
 
 	if begin == latestExecuted && end == latestExecuted {
 		res, head, err := api.headLogsResult(ctx, tx, begin, crit)
-		if err == nil && keyed && head != nil {
-			// The key did not move since before the tx was opened, so the tx saw the commit it names.
-			if now, ok := currentLatestViewKey(api.filters, api.db); ok && now == key {
-				api.latestLogs[slot].Store(&latestHeadLogs{key: key, head: head})
-			}
+		if err == nil && latestQuery && head != nil {
+			api.latestLogs[slot].Store(&latestHeadLogs{viewID: viewID, head: head})
 		}
 		return res, err
 	}
@@ -290,14 +284,39 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (L
 	return LogsResult{Logs: logs}, nil
 }
 
-// latestHeadLogs is the head block logs that answered a latest-to-latest query under key.
+// latestHeadLogs is the head block logs that answered a latest-to-latest query on the committed
+// view viewID.
 type latestHeadLogs struct {
-	key  latestViewKey
-	head *headBlockLogs
+	viewID uint64
+	head   *headBlockLogs
+}
+
+// latestLogsResult answers a latest-to-latest query from the head logs kept in slot, when a new
+// read tx still sees the view they were read from. That check opens only a database read tx,
+// which is cheap, not the temporal one of the full path. A remote database is never checked: there
+// the extra read tx would cost a round trip.
+func (api *APIImpl) latestLogsResult(ctx context.Context, slot int, crit filters.FilterCriteria) (LogsResult, bool, error) {
+	last := api.latestLogs[slot].Load()
+	if last == nil {
+		return LogsResult{}, false, nil
+	}
+	local, ok := api.db.(interface{ InternalDB() kv.RwDB })
+	if !ok {
+		return LogsResult{}, false, nil
+	}
+	tx, err := local.InternalDB().BeginRo(ctx)
+	if err != nil {
+		return LogsResult{}, false, err
+	}
+	defer tx.Rollback()
+	if tx.ViewID() != last.viewID {
+		return LogsResult{}, false, nil
+	}
+	return last.head.filter(crit.Addresses, types.NewLogFilter(crit.Addresses, crit.Topics)), true, nil
 }
 
 // latestToLatestSlot reports whether crit asks for the logs of "latest" only, and its slot in
-// BaseAPI.latestLogs.
+// APIImpl.latestLogs.
 func latestToLatestSlot(crit filters.FilterCriteria) (slot int, ok bool) {
 	latest := int64(rpc.LatestBlockNumber)
 	if crit.BlockHash != nil || crit.FromBlock == nil || crit.ToBlock == nil ||

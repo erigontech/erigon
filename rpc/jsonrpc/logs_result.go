@@ -110,13 +110,22 @@ func matchLogs(logs types.Logs, encoded [][]byte, f *types.LogFilter) LogsResult
 
 // positions returns the positions of the logs of addrs, a non-empty list, in block order.
 func (h *headBlockLogs) positions(addrs []common.Address) []int {
+	if len(addrs) > 1 {
+		addrs = slices.Clone(addrs)
+		slices.SortFunc(addrs, func(a, b common.Address) int { return bytes.Compare(a[:], b[:]) })
+		addrs = slices.Compact(addrs)
+	}
 	if len(addrs) == 1 {
 		return h.byAddress[addrs[0]]
 	}
-	var positions []int
+	n := 0
+	for _, a := range addrs {
+		n += len(h.byAddress[a])
+	}
+	positions := make([]int, 0, n)
 	for _, a := range addrs {
 		positions = append(positions, h.byAddress[a]...)
 	}
 	slices.Sort(positions)
-	return slices.Compact(positions)
+	return positions
 }
