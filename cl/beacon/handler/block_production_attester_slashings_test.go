@@ -36,13 +36,14 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 		blockVersion         clparams.StateVersion
 		epoch                uint64
 		maxCommitteesPerSlot uint64
+		excluded             bool
 	}{
-		{"Deneb into Electra", clparams.DenebVersion, clparams.ElectraVersion, 1, 0},
-		{"Deneb into Fulu", clparams.DenebVersion, clparams.FuluVersion, 2, 0},
-		{"Electra into Gloas", clparams.ElectraVersion, clparams.GloasVersion, 3, 0},
-		{"Deneb into Electra with configured limits", clparams.DenebVersion, clparams.ElectraVersion, 1, 4},
-		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4},
-		{"Electra into Gloas with configured limits", clparams.ElectraVersion, clparams.GloasVersion, 3, 4},
+		{"Deneb into Electra", clparams.DenebVersion, clparams.ElectraVersion, 1, 0, false},
+		{"Deneb into Fulu", clparams.DenebVersion, clparams.FuluVersion, 2, 0, false},
+		{"Electra into Gloas", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, true},
+		{"Electra into Heze", clparams.ElectraVersion, clparams.HezeVersion, 4, 0, true},
+		{"Deneb into Electra with configured limits", clparams.DenebVersion, clparams.ElectraVersion, 1, 4, false},
+		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
@@ -56,6 +57,7 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 			cfg.ElectraForkEpoch = 1
 			cfg.FuluForkEpoch = 2
 			cfg.GloasForkEpoch = 3
+			cfg.HezeForkEpoch = 4
 			s := state.New(&cfg)
 			s.SetVersion(tc.blockVersion)
 			validator := solid.NewValidatorFromParameters(common.Bytes48{}, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
@@ -74,6 +76,10 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 			handler := &ApiHandler{beaconChainCfg: &cfg, operationsPool: opPool}
 
 			slashings, _, _, _ := handler.getBlockOperations(s, tc.epoch*cfg.SlotsPerEpoch)
+			if tc.excluded {
+				require.Zero(t, slashings.Len())
+				return
+			}
 			require.Equal(t, 1, slashings.Len())
 			body := cltypes.NewBeaconBody(&cfg, tc.blockVersion)
 			body.AttesterSlashings = slashings

@@ -243,6 +243,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if block == nil || block.Block == nil || block.Block.Body == nil {
 		return invalidBlockError(errors.New("missing beacon block"))
 	}
+	if block.Version().AttesterSlashingsDisabled() && block.Block.Body.AttesterSlashings.Len() > 0 {
+		return invalidBlockError(errors.New("block contains attester slashings"))
+	}
 	knownRoot, err := block.Block.HashSSZ()
 	if err != nil {
 		return invalidBlockError(err)

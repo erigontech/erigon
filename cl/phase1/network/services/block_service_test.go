@@ -2484,20 +2484,20 @@ func TestValidateGloasBlockBodyLimitsRejectsOversizedOperationAndRequests(t *tes
 	body := cltypes.NewBeaconBody(&cfg, clparams.GloasVersion)
 	body.ProposerSlashings.Append(&cltypes.ProposerSlashing{})
 	body.ProposerSlashings.Append(&cltypes.ProposerSlashing{})
-	require.Error(t, validateGloasBlockBodyLimits(&cfg, body))
+	require.Error(t, validateGloasBlockBodyLimits(&cfg, clparams.GloasVersion, body))
 
 	body = cltypes.NewBeaconBody(&cfg, clparams.GloasVersion)
 	body.ParentExecutionRequests.BuilderDeposits.Append(&solid.BuilderDepositRequest{})
 	body.ParentExecutionRequests.BuilderDeposits.Append(&solid.BuilderDepositRequest{})
-	require.Error(t, validateGloasBlockBodyLimits(&cfg, body))
+	require.Error(t, validateGloasBlockBodyLimits(&cfg, clparams.GloasVersion, body))
 }
 
 func TestValidateGloasBlockBodyLimitsRejectsDeposit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	body := cltypes.NewBeaconBody(&cfg, clparams.GloasVersion)
-	require.NoError(t, validateGloasBlockBodyLimits(&cfg, body))
+	require.NoError(t, validateGloasBlockBodyLimits(&cfg, clparams.GloasVersion, body))
 	body.Deposits.Append(&cltypes.Deposit{})
-	require.ErrorContains(t, validateGloasBlockBodyLimits(&cfg, body), "deposits")
+	require.ErrorContains(t, validateGloasBlockBodyLimits(&cfg, clparams.GloasVersion, body), "deposits")
 }
 
 func TestBlockServiceDecodeGossipMessageStrict(t *testing.T) {
@@ -2915,4 +2915,18 @@ func serviceJob(t *testing.T, service *blockService, root [32]byte) *blockJob {
 	job, ok := service.blocksScheduledForLaterExecution.Load(root)
 	require.True(t, ok)
 	return job.(*blockJob)
+}
+
+func TestValidateGloasBlockBodyLimitsRejectsAttesterSlashingsUntilIzar(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion, clparams.IzarVersion} {
+		body := cltypes.NewBeaconBody(&cfg, version)
+		body.AttesterSlashings.Append(cltypes.NewAttesterSlashing(version))
+		err := validateGloasBlockBodyLimits(&cfg, version, body)
+		if version == clparams.IzarVersion {
+			require.NoError(t, err)
+		} else {
+			require.ErrorContains(t, err, "block contains attester slashings", version.String())
+		}
+	}
 }

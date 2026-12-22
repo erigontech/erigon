@@ -2408,8 +2408,12 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	attesterSlashings := solid.NewDynamicListSSZ[*cltypes.AttesterSlashing](int(maxAttesterSlashings))
 	slashedIndicies := []uint64{}
 	// AttesterSlashings
+	pooledAttesterSlashings := a.operationsPool.AttesterSlashingsPool.Raw()
+	if targetVersion.AttesterSlashingsDisabled() {
+		pooledAttesterSlashings = nil
+	}
 AttLoop:
-	for _, slashing := range a.operationsPool.AttesterSlashingsPool.Raw() {
+	for _, slashing := range pooledAttesterSlashings {
 		idxs := slashing.Attestation_1.AttestingIndices
 		rawIdxs := []uint64{}
 		for i := 0; i < idxs.Length(); i++ {

@@ -39,6 +39,11 @@ func (v StateVersion) IsHezeLineage() bool {
 	return v == HezeVersion || v == IzarVersion
 }
 
+// AttesterSlashingsDisabled reports whether blocks at v must not carry attester slashings and gossip ignores them.
+func (v StateVersion) AttesterSlashingsDisabled() bool {
+	return v >= GloasVersion && v < IzarVersion
+}
+
 func (v StateVersion) String() string {
 	switch v {
 	case Phase0Version:

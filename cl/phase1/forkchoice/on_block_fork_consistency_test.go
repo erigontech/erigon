@@ -130,3 +130,17 @@ func TestValidateBlockForPublishingClassifiesClockBoundaryAsInvalid(t *testing.T
 	require.ErrorIs(t, err, ErrBlockTooEarly)
 	require.ErrorIs(t, err, ErrBlockInvalid)
 }
+
+func TestOnBlockRejectsAttesterSlashingsFromGloasUntilIzar(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	store := buildExAnteStore(t)
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion} {
+		block := cltypes.NewSignedBeaconBlock(cfg, version)
+		block.Block.Slot = 1
+		block.Block.Body.AttesterSlashings.Append(cltypes.NewAttesterSlashing(version))
+
+		err := store.OnBlock(context.Background(), block, false, true, true)
+		require.ErrorIs(t, err, ErrBlockInvalid, version.String())
+		require.ErrorContains(t, err, "block contains attester slashings", version.String())
+	}
+}
