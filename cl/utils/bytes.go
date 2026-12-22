@@ -203,7 +203,7 @@ func BitsOnCount(b []byte) int {
 
 func ExtractSlotFromSerializedBeaconState(beaconState []byte) (uint64, error) {
 	if len(beaconState) < 48 {
-		return 0, errors.New("checkpoint sync read failed, too short")
+		return 0, errors.New("serialized beacon state too short")
 	}
 	return binary.LittleEndian.Uint64(beaconState[40:48]), nil
 }

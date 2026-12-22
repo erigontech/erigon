@@ -17,6 +17,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -31,11 +32,9 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/utils"
 )
 
-// PQReplay applies PQ blocks (N.ssz) and payload envelopes (N.envelope.ssz) from a directory to a
-// start state, and stops at the first slot that fails. Checks turns on the signature and proof checks.
-// To, if not 0, is the last slot to replay.
 type PQReplay struct {
 	Config string
 	State  string
@@ -49,19 +48,34 @@ func (r *PQReplay) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	for v := clparams.AltairVersion; v <= clparams.HighestStateVersion; v++ {
+		if cfg.GetForkEpochByVersion(v) < cfg.GetForkEpochByVersion(v-1) {
+			return fmt.Errorf("%s_FORK_EPOCH requires %s_FORK_EPOCH", strings.ToUpper(v.String()), strings.ToUpper((v - 1).String()))
+		}
+	}
 	buf, err := os.ReadFile(r.State)
 	if err != nil {
 		return err
 	}
-	s := state.New(&cfg)
-	if err := s.DecodeSSZ(buf, int(clparams.PQVersion)); err != nil {
+	startSlot, err := utils.ExtractSlotFromSerializedBeaconState(buf)
+	if err != nil {
 		return fmt.Errorf("decode start state: %w", err)
+	}
+	s := state.New(&cfg)
+	version := cfg.GetCurrentStateVersion(startSlot / cfg.SlotsPerEpoch)
+	if err := s.BeaconState.DecodeCanonicalSSZFrom(bytes.NewReader(buf), len(buf), int(version)); err != nil {
+		return fmt.Errorf("decode start state: %w", err)
+	}
+	if got, want := utils.Bytes4ToUint32(s.Fork().CurrentVersion), cfg.GetForkVersionByVersion(version); got != want {
+		return fmt.Errorf("start state fork version at slot %d: got %#08x, want %#08x", startSlot, got, want)
+	}
+	if err := s.InitBeaconState(); err != nil {
+		return fmt.Errorf("initialize start state: %w", err)
 	}
 	slots, err := pqBlockSlots(r.Blocks)
 	if err != nil {
 		return err
 	}
-	startSlot := s.Slot()
 	replayed := 0
 	start := time.Now()
 	for _, slot := range slots {
@@ -96,9 +110,13 @@ func (r *PQReplay) replaySlot(cfg *clparams.BeaconChainConfig, s *state.CachingB
 	if err != nil {
 		return err
 	}
-	block := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
-	if err := block.DecodeSSZ(buf, int(clparams.PQVersion)); err != nil {
+	version := cfg.GetCurrentStateVersion(slot / cfg.SlotsPerEpoch)
+	block := cltypes.NewSignedBeaconBlock(cfg, version)
+	if err := block.DecodeSSZStrict(buf, int(version)); err != nil {
 		return fmt.Errorf("decode block: %w", err)
+	}
+	if block.Block.Slot != slot {
+		return fmt.Errorf("block slot does not match file slot: got %d, want %d", block.Block.Slot, slot)
 	}
 	if r.Checks {
 		err = transition.TransitionState(s, block, nil, true)
@@ -123,8 +141,11 @@ func (r *PQReplay) replaySlot(cfg *clparams.BeaconChainConfig, s *state.CachingB
 	if err != nil {
 		return err
 	}
-	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.PQVersion)}
-	if err := envelope.DecodeSSZ(buf, int(clparams.PQVersion)); err != nil {
+	if err := cltypes.ValidateExecutionPayloadEnvelopeVersion(version); err != nil {
+		return fmt.Errorf("decode envelope: %w", err)
+	}
+	envelope := cltypes.NewSignedExecutionPayloadEnvelope(cfg, version)
+	if err := envelope.DecodeSSZStrict(buf, int(version)); err != nil {
 		return fmt.Errorf("decode envelope: %w", err)
 	}
 	machine := transition.DefaultMachine
