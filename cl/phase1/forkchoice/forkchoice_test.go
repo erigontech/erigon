@@ -2942,6 +2942,48 @@ func TestGloasRejectionKeepsJustifiedForwardSyncedCopy(t *testing.T) {
 	}
 }
 
+func TestGloasRejectedJustifiedPayloadCutsOffChild(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newPayload bool
+		malformed  bool
+	}{
+		{name: "newPayload", newPayload: true},
+		{name: "forward sync"},
+		{name: "forward sync, malformed payload", malformed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, validHash := newForkBoundaryTree(t)
+			f := v.store
+			justified, child := v.justified.Root, common.Hash{2}
+			delete(v.graph.acceptedPayloads, justified)
+			payload := v.addInlinePayload(t, justified, common.Hash{}, 32, validHash, tc.malformed)
+			if tc.newPayload {
+				f.trackOptimisticPayloadLocked(justified, payload, payloadInBeaconBlock)
+			}
+			v.addForkBoundaryBlock(child, justified, 65, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: payload.BlockHash})
+			f.setLatestMessage(0, LatestMessage{Slot: 65, Root: child})
+			requireHead := func(want common.Hash) {
+				t.Helper()
+				head, _, err := f.GetHeadNode()
+				require.NoError(t, err)
+				require.Equal(t, want, head.Root)
+				require.True(t, f.IsHeadOptimistic())
+			}
+			requireHead(child)
+
+			require.True(t, f.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
+			requireHead(justified)
+			require.Equal(t, tc.newPayload, f.IsBlockInvalid(justified))
+
+			// A recorded INVALID stays in force.
+			f.ApplyGloasHeadVerdict(payload.BlockHash, true, nil)
+			requireHead(justified)
+			require.True(t, f.executionHashMarkedInvalid(payload.BlockHash))
+		})
+	}
+}
+
 func TestLongHeadVerdictKeepsExecutionHashes(t *testing.T) {
 	v, parentHash := newForkBoundaryTree(t)
 	f := v.store

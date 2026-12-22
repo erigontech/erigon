@@ -433,7 +433,8 @@ func (f *ForkChoiceStore) getFilteredNodeTree(justifiedCheckpoint solid.Checkpoi
 	}
 	bid := f.executionPayloadBid(base)
 	baseVersion := f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(baseHeader.Slot))
-	onInvalidBranch := f.invalidPreGloasBlock(base, baseVersion) || (bid != nil && f.executionHashMarkedInvalid(bid.ParentBlockHash))
+	baseBlock, _ := f.forkGraph.GetBlock(base)
+	onInvalidBranch := f.invalidPreGloasBlock(base, baseVersion, baseBlock) || (bid != nil && f.executionHashMarkedInvalid(bid.ParentBlockHash))
 	finalizedCheckpoint := f.finalizedCheckpoint.Load().(solid.Checkpoint)
 	genesisEpoch := f.beaconCfg.GenesisEpoch
 	finalizedSlot := f.computeStartSlotAtEpoch(finalizedCheckpoint.Epoch)
