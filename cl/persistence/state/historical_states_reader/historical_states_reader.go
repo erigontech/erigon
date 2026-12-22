@@ -877,6 +877,15 @@ func (r *HistoricalStatesReader) ReadValidatorsForHistoricalState(tx kv.Tx, kvGe
 	if sd == nil {
 		return nil, nil
 	}
+	if slot == r.cfg.GenesisSlot && r.genesisState != nil && slot == r.genesisState.Slot() {
+		validators := r.genesisState.ValidatorSet()
+		if uint64(validators.Length()) != sd.ValidatorLength {
+			return nil, fmt.Errorf("%w: genesis has %d validators, slot %d has %d", state_accessors.ErrHistoryRebuildRequired, validators.Length(), slot, sd.ValidatorLength)
+		}
+		out := solid.NewValidatorSet(validators.Cap())
+		validators.CopyTo(out)
+		return out, nil
+	}
 	validatorSetLength := sd.ValidatorLength
 
 	// Read the static validator field which are hot in memory (this is > 70% of the whole beacon state)

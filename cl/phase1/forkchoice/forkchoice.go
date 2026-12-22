@@ -227,6 +227,7 @@ type ForkChoiceStore struct {
 	preverifiedSizes    *lru.Cache[common.Hash, preverifiedAppendListsSizes]
 	finalityCheckpoints *lru.Cache[common.Hash, finalityCheckpoints]
 	totalActiveBalances *lru.Cache[common.Hash, uint64]
+	prePQCommittees     *lru.Cache[common.Hash, prePQCommittees]
 	// Randao mixes
 	randaoMixesLists *lru.Cache[common.Hash, []byte]
 	ancestors        *lru.Cache[ancestorKey, ForkChoiceNode]
@@ -555,6 +556,11 @@ func NewForkChoiceStore(
 		payloadAttestationContexts:     payloadAttestationContexts,
 		db:                             db,
 	}
+	f.prePQCommittees, err = lru.New[common.Hash, prePQCommittees](checkpointsPerCache)
+	if err != nil {
+		return nil, err
+	}
+	f.rememberPrePQCommittees(anchorRoot, common.Hash{}, anchorState, anchorTotalActiveBalance)
 	// Cache operations that can evict a root require f.mu because the callback updates executionPayloadRoots.
 	f.verifiedExecutionPayloadHashes, err = f.newVerifiedExecutionPayloadHashes(65536)
 	if err != nil {
@@ -1084,8 +1090,67 @@ func (f *ForkChoiceStore) GetFinalityCheckpoints(blockRoot common.Hash) (solid.C
 	return solid.Checkpoint{}, solid.Checkpoint{}, solid.Checkpoint{}, false
 }
 
+type prePQCommittees struct {
+	slot, balance uint64
+	current, next []state.SyncCommitteeMember
+}
+
+func (f *ForkChoiceStore) rememberPrePQCommittees(root, parent common.Hash, st *state.CachingBeaconState, balance uint64) {
+	if f.prePQCommittees == nil || !st.Version().HasSyncCommittee() {
+		return
+	}
+	entry, ok := f.prePQCommittees.Peek(parent)
+	if !ok || f.beaconCfg.SyncCommitteePeriod(entry.slot) != f.beaconCfg.SyncCommitteePeriod(st.Slot()) {
+		var err error
+		entry.current, err = st.SyncCommitteeMembers(st.CurrentSyncCommittee())
+		if err != nil {
+			return
+		}
+		entry.next, err = st.SyncCommitteeMembers(st.NextSyncCommittee())
+		if err != nil {
+			return
+		}
+	}
+	entry.slot, entry.balance = st.Slot(), balance
+	f.prePQCommittees.Add(root, entry)
+}
+
+func (f *ForkChoiceStore) SyncCommitteeStateSlot(root common.Hash) (uint64, bool) {
+	f.mu.RLock()
+	if st := f.forkGraph.CurrentStateLocked(root); st != nil {
+		defer f.mu.RUnlock()
+		return st.Slot(), st.Version().HasSyncCommittee()
+	}
+	f.mu.RUnlock()
+	graph, ok := f.forkGraph.(interface {
+		SyncCommitteeStateSlot(common.Hash) (uint64, bool)
+	})
+	if !ok {
+		return 0, false
+	}
+	return graph.SyncCommitteeStateSlot(root)
+}
+
+func (f *ForkChoiceStore) PrePQSyncCommittee(root common.Hash, slot uint64, next bool) ([]state.SyncCommitteeMember, uint64) {
+	if f.prePQCommittees == nil {
+		return nil, 0
+	}
+	entry, ok := f.prePQCommittees.Peek(root)
+	if !ok || entry.slot != slot {
+		return nil, 0
+	}
+	if next {
+		return slices.Clone(entry.next), entry.balance
+	}
+	return slices.Clone(entry.current), entry.balance
+}
+
 func (f *ForkChoiceStore) GetSyncCommittees(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, bool) {
 	return f.forkGraph.GetSyncCommittees(period)
+}
+
+func (f *ForkChoiceStore) SyncCommitteesWithSource(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, common.Hash, uint64) {
+	return f.forkGraph.SyncCommitteesWithSource(period)
 }
 
 func (f *ForkChoiceStore) BlockRewards(root common.Hash) (*eth2.BlockRewardsCollector, bool) {

@@ -2395,6 +2395,10 @@ func (g *getFinalizedExecutionHashForkGraph) GetSyncCommittees(uint64) (*solid.S
 	panic("not used")
 }
 
+func (g *getFinalizedExecutionHashForkGraph) SyncCommitteesWithSource(uint64) (*solid.SyncCommittee, *solid.SyncCommittee, common.Hash, uint64) {
+	panic("not used")
+}
+
 func (g *getFinalizedExecutionHashForkGraph) MarkHeaderAsInvalid(common.Hash) {
 	panic("not used")
 }

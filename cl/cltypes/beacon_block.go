@@ -784,8 +784,12 @@ func (b *BeaconBody) activeFields() []bool {
 type lazyRoot func() ([32]byte, error)
 
 func (b *BeaconBody) gloasHashSchema() ([]any, error) {
+	var randao any = b.RandaoReveal[:]
+	if b.Version >= clparams.PQVersion {
+		randao = b.VRFProof
+	}
 	schema := keepActive(b.activeFields(), []any{
-		b.randaoField(), b.Eth1Data, b.Graffiti[:],
+		randao, b.Eth1Data, b.Graffiti[:],
 		lazyRoot(func() ([32]byte, error) { return b.ProposerSlashings.HashSSZProgressive(nil) }),
 		lazyRoot(func() ([32]byte, error) {
 			return b.AttesterSlashings.HashSSZProgressive(func(slashing *AttesterSlashing) ([32]byte, error) {

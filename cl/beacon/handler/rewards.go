@@ -23,10 +23,13 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/utils"
 )
@@ -126,7 +129,12 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
 	}
-	filterIndicies, err := parseQueryValidatorIndicies(a.syncedData, req)
+	for _, id := range req {
+		if strings.HasPrefix(id, "0X") {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("invalid validator id"))
+		}
+	}
+	filter, err := parseValidatorIdentityFilter(req)
 	if err != nil {
 		return nil, err
 	}
@@ -139,90 +147,58 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	if err != nil {
 		return nil, err
 	}
-	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
+	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	if err != nil {
+		return nil, err
+	}
+	if slot == nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
+	}
+	if err := a.requireSyncCommittee(*slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
+		return nil, err
+	}
+	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
+	if err != nil {
+		return nil, err
+	}
+	canonical := canonicalRoot == root
+	var blk *cltypes.SignedBeaconBlock
+	if canonical {
+		blk, err = a.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, *slot)
+	} else {
+		blk, err = a.blockReader.ReadBlockByRoot(ctx, tx, root)
+	}
+	if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, err)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if blk == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
 	}
-	slot := blk.Block.Slot
-	if err := a.requireSyncCommittee(slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
-		return nil, err
+	isFinalized := canonical && *slot <= a.forkchoiceStore.FinalizedSlot()
+	members, totalActiveBalance, err := a.syncCommitteeAtBlock(r, tx, nil, root, *slot, canonical)
+	if errors.Is(err, synced_data.ErrNotSynced) {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("sync committee public key not found: %w", err))
 	}
-	// retrieve the state we need -----------------------------------------------
-	// We need:
-	// - sync committee of the block
-	// - total active balance of the block
-	canonicalBlockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, blk.Block.Slot)
 	if err != nil {
 		return nil, err
 	}
-
-	isCanonical := canonicalBlockRoot == root
-
-	isFinalized := blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()
-	var (
-		syncCommittee      *solid.SyncCommittee
-		totalActiveBalance uint64
-	)
-
-	snRoTx := a.caplinStateSnapshots.View()
-	defer snRoTx.Close()
-	getter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
-	if slot < a.forkchoiceStore.LowestAvailableSlot() {
-		if !isCanonical {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("non-canonical finalized block not found"))
-		}
-		epochData, err := state_accessors.ReadEpochData(getter, a.beaconChainCfg.RoundSlotToEpoch(blk.Block.Slot), a.beaconChainCfg)
-		if err != nil {
-			return nil, err
-		}
-		if epochData == nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("could not read historical sync committee rewards, node may not be archive or it still processing historical states"))
-		}
-		totalActiveBalance = epochData.TotalActiveBalance
-		syncCommittee, err = state_accessors.ReadCurrentSyncCommittee(getter, a.beaconChainCfg.RoundSlotToSyncCommitteePeriod(blk.Block.Slot))
-		if err != nil {
-			return nil, err
-		}
-		if syncCommittee == nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("could not read historical sync committee, node may not be archive or it still processing historical states"))
-		}
-	} else {
-		var ok bool
-		syncCommittee, _, ok = a.forkchoiceStore.GetSyncCommittees(a.beaconChainCfg.SyncCommitteePeriod(slot))
-		if !ok {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("non-finalized sync committee not found"))
-		}
-		totalActiveBalance, ok = a.forkchoiceStore.TotalActiveBalance(root)
-		if !ok {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("non-finalized total active balance not found"))
-		}
-	}
-	committee := syncCommittee.GetCommittee()
-	rewards := make([]syncCommitteeReward, 0, len(committee))
+	rewards := make([]syncCommitteeReward, 0, len(members))
 
 	syncAggregate := blk.Block.Body.SyncAggregate
 
-	filterIndiciesSet := make(map[uint64]struct{})
-	for _, v := range filterIndicies {
-		filterIndiciesSet[v] = struct{}{}
-	}
 	// validator index -> accumulated rewards
 	accumulatedRewards := map[uint64]int64{}
 	participantReward := int64(a.syncParticipantReward(totalActiveBalance))
 
-	for committeeIdx, v := range committee {
-		idx, found, err := a.syncedData.ValidatorIndexByPublicKey(v)
-		if err != nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("sync committee public key not found: %w", err))
-		}
-		if !found {
-			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("unknown sync committee public key %x", v))
-		}
-		if len(filterIndiciesSet) > 0 {
-			if _, ok := filterIndiciesSet[idx]; !ok {
+	for committeeIdx, member := range members {
+		idx := member.Index
+		if !filter.empty() {
+			_, byIndex := filter.indices[idx]
+			_, byKey := filter.pubkeys[member.PublicKey]
+			if !byIndex && !byKey {
 				continue
 			}
 		}
