@@ -311,7 +311,7 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 }
 
 // A nested call without a tracer takes the stateful path too: a signer with code gives an empty result after
-// the code read, and the cold check costs 6,100 gas in all.
+// the code size check, and the cold check costs 6,100 gas in all.
 func TestNestedEcrecoverRejectsSignerWithCode(t *testing.T) {
 	fixtures, err := loadJson("ecRecover")
 	require.NoError(t, err)
@@ -350,7 +350,7 @@ func TestNestedEcrecoverRejectsSignerWithCode(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.success, out[31], "status")
 			require.Zero(t, out[63], "return data size")
-			require.Equal(t, tc.success == 1, reader.codeReads[signer] > 0, "signer code read")
+			require.Zero(t, reader.codeReads[signer], "code that is not delegation-sized is not read")
 		})
 	}
 }
