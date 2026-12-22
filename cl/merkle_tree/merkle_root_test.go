@@ -34,7 +34,7 @@ var beaconState []byte
 
 func TestHashTreeRoot(t *testing.T) {
 	bs := state.New(&clparams.MainnetBeaconConfig)
-	require.NoError(t, utils.DecodeSSZSnappy(bs, beaconState, int(clparams.DenebVersion)))
+	require.NoError(t, utils.DecodeSSZSnappy(bs.BeaconState, beaconState, int(clparams.DenebVersion)))
 	root, err := bs.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, common.Hash(root), common.HexToHash("0x9f684cf34c4ac8eb9056051f93498c552b59de6b0977c453ee099be68e58d90c"))

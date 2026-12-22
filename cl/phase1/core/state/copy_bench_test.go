@@ -132,7 +132,7 @@ func benchmarkBeaconStateWithSize(b testing.TB, version clparams.StateVersion, c
 	state.SetCurrentEpochParticipation(currentParticipation)
 	require.NoError(b, state.InitBeaconState())
 	for i := range benchmarkValidatorDelta {
-		require.NoError(b, state.AddValidator(activeValidatorWithIndex(uint64(count+i)), 32_000_000_000))
+		require.NoError(b, addValidator(state, activeValidatorWithIndex(uint64(count+i)), 32_000_000_000))
 	}
 	_, err := state.HashSSZ()
 	require.NoError(b, err)

@@ -173,13 +173,13 @@ func TestCurrentSyncCommitteeIndicesDuplicateAppend(t *testing.T) {
 	require.NoError(t, s.SetCurrentSyncCommittee(c1))
 	requireCommitteeIndices(t, s, syncCommitteeMembers)
 
-	require.NoError(t, s.AddValidator(activeValidatorWithIndex(3), 32_000_000_000))
+	require.NoError(t, addValidator(s, activeValidatorWithIndex(3), 32_000_000_000))
 	requireCommitteeIndices(t, s, []uint64{5, 64, 64, 60, 0, 17, 42, 9})
 }
 
 func TestCurrentSyncCommitteeIndicesSamePrefixMember(t *testing.T) {
 	s := syncCommitteeTestState(t)
-	require.NoError(t, s.AddValidator(collidingValidator(5, 1), 32_000_000_000))
+	require.NoError(t, addValidator(s, collidingValidator(5, 1), 32_000_000_000))
 	aggregate := common.Bytes48{0xee}
 	c1 := syncCommitteeOf(aggregate, syncCommitteeMembers...)
 	require.NoError(t, s.SetCurrentSyncCommittee(c1))
