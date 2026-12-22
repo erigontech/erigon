@@ -1586,17 +1586,14 @@ func TestSignedEnvelopeFileReopen(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion, clparams.PQVersion} {
 		t.Run(version.String(), func(t *testing.T) {
 			dir := t.TempDir()
-			block := cltypes.NewSignedBeaconBlock(cfg, version)
-			block.Block.Slot = 1
-			root, err := block.Block.HashSSZ()
-			require.NoError(t, err)
+			root := common.Hash{1}
 			open := func() *forkGraphDisk {
 				f := &forkGraphDisk{fs: afero.NewBasePathFs(afero.NewOsFs(), dir), beaconCfg: cfg}
-				f.headers.Store(common.Hash(root), block.SignedBeaconBlockHeader().Header)
+				f.headers.Store(root, &cltypes.BeaconBlockHeader{Slot: 1})
 				return f
 			}
 			envelope := testEnvelopeWithVersion(root, []byte{1, 2, 3}, version)
-			envelope.Message.Payload.SlotNumber = block.Block.Slot
+			envelope.Message.Payload.SlotNumber = 1
 			signature := bytes.Repeat([]byte{0xa5}, solid.SignatureSize(version))
 			require.NoError(t, envelope.SetSignatureBytes(signature))
 			want, err := envelope.HashSSZ()

@@ -113,13 +113,8 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 	buffer := pool.GetBuffer()
 	defer pool.PutBuffer(buffer)
 
-	// Read the metadata
-	metadataSlab := make([]byte, 33)
-	v, _, err := readMetadataForBlock(r, metadataSlab)
+	v, _, err := readStoredBlock(r, buffer)
 	if err != nil {
-		return nil, err
-	}
-	if err := readLengthPrefixed(r, buffer, v); err != nil {
 		return nil, err
 	}
 
