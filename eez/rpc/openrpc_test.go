@@ -33,10 +33,12 @@ import (
 	"testing"
 	"unicode"
 
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/compose"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/ingress"
@@ -235,6 +237,51 @@ func TestOpenRPCSchemas(t *testing.T) {
 	}
 	c.compare("events options", reflect.TypeFor[eezrpc.EventsOptions](), schema{Ref: "EventsOptions"}, false)
 	require.ElementsMatch(t, values(ingress.Reasons), c.schemas["IngressRefused"].Properties["reason"].Enum)
+}
+
+// TestOpenRPCEventsOptions: the server takes every events option the schema
+// admits, those partly filled included.
+func TestOpenRPCEventsOptions(t *testing.T) {
+	f, err := os.Open("openrpc/openrpc.json")
+	require.NoError(t, err)
+	defer f.Close()
+	doc, err := jsonschema.UnmarshalJSON(f)
+	require.NoError(t, err)
+	compiler := jsonschema.NewCompiler()
+	require.NoError(t, compiler.AddResource("file:///openrpc.json", doc))
+	options, err := compiler.Compile("file:///openrpc.json#/components/schemas/EventsOptions")
+	require.NoError(t, err)
+
+	logger := log.New()
+	logger.SetHandler(log.DiscardHandler())
+	api := eezrpc.NewAPI()
+	api.AttachEvents(eezrpc.TapEvents(logger))
+	client := eventsClient(t, api)
+	stream := next(t, subscribe(t, client, nil)).Fields["stream"].(string)
+	for o, admitted := range map[string]bool{
+		`{}`:                               true,
+		`{"after":{"seq":0}}`:              true,
+		`{"after":{"stream":"","seq":0}}`:  true,
+		`{"after":{"stream":"S","seq":3}}`: true,
+		`{"after":{"stream":"x","seq":3}}`: true,
+		`{"after":{"seq":3}}`:              false,
+		`{"after":{"stream":"","seq":3}}`:  false,
+		`{"events":[]}`:                    true,
+		`{"events":["eez.composer."]}`:     true,
+		`{"level":"warn"}`:                 true,
+		`{"level":"loud"}`:                 false,
+	} {
+		o = strings.ReplaceAll(o, `"S"`, strconv.Quote(stream))
+		instance, err := jsonschema.UnmarshalJSON(strings.NewReader(o))
+		require.NoError(t, err)
+		require.Equal(t, admitted, options.Validate(instance) == nil, o)
+		if !admitted {
+			continue
+		}
+		sub, err := client.Subscribe(t.Context(), "eez", make(chan json.RawMessage, 16), "events", json.RawMessage(o))
+		require.NoError(t, err, o)
+		sub.Unsubscribe()
+	}
 }
 
 // added are the fields of typed events that their log calls do not name:

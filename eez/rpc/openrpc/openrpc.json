@@ -1401,7 +1401,7 @@
             "properties": {
               "stream": {
                 "type": "string",
-                "description": "The stream of the last event received; required but with seq 0."
+                "description": "The stream of the last event received; required unless seq is 0."
               },
               "seq": {
                 "allOf": [
@@ -1414,7 +1414,27 @@
             },
             "required": [
               "seq"
-            ]
+            ],
+            "if": {
+              "properties": {
+                "seq": {
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "seq"
+              ]
+            },
+            "then": {
+              "properties": {
+                "stream": {
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "stream"
+              ]
+            }
           },
           "events": {
             "type": "array",
