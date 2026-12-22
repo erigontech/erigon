@@ -644,7 +644,7 @@ func TestSharedDomain_MergeFlushesValuesInWriteOrder(t *testing.T) {
 	}
 }
 
-func TestSharedDomain_FlushBufferedThenFlushKeepsWriteOrder(t *testing.T) {
+func TestSharedDomain_HandOffBufferedThenFlushKeepsWriteOrder(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	ctx := t.Context()
 	db := newTestDb(t, 4)
@@ -654,15 +654,24 @@ func TestSharedDomain_FlushBufferedThenFlushKeepsWriteOrder(t *testing.T) {
 	sd, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
 	require.NoError(t, err)
 	defer sd.Close()
+	out := make(chan kv.BufferedWrites, 1)
+	sd.SetBufferedOut(out, 0)
 
 	addr := common.HexToAddress("0xdac17f958d2ee523a2206206994597c13d831ec7")
 	key := addr[:]
+	branchKey := []byte{0x01}
 	older, newest := []byte{0x14}, []byte{0x15}
 	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, key, older, 4, nil))
-	require.NoError(t, sd.FlushBuffered(ctx, rwTx))
+	require.NoError(t, sd.DomainPut(kv.CommitmentDomain, rwTx, branchKey, older, 4, nil))
+	sd.HandOffBuffered()
+	require.Len(t, out, 1)
+	require.NoError(t, (<-out).Flush(ctx, rwTx))
 	got, _, err := rwTx.GetLatest(kv.AccountsDomain, key, kv.GetLatestOptions{})
 	require.NoError(t, err)
-	require.Equal(t, older, got, "FlushBuffered writes the buffered value")
+	require.Equal(t, older, got, "the handed-off writes are flushed")
+	got, _, err = rwTx.GetLatest(kv.CommitmentDomain, branchKey, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	require.Empty(t, got, "commitment writes stay in the batch")
 
 	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, key, newest, 5, older))
 	require.NoError(t, sd.Flush(ctx, rwTx))
@@ -672,10 +681,13 @@ func TestSharedDomain_FlushBufferedThenFlushKeepsWriteOrder(t *testing.T) {
 	got, ok, err := rwTx.GetAsOf(kv.AccountsDomain, key, 5)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, older, got, "history written by FlushBuffered")
+	require.Equal(t, older, got, "history written by the hand-off")
+	got, _, err = rwTx.GetLatest(kv.CommitmentDomain, branchKey, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	require.Equal(t, older, got, "Flush writes the commitment")
 }
 
-func TestSharedDomain_FlushBufferedRefusesAnUnwoundBatch(t *testing.T) {
+func TestSharedDomain_HandOffBufferedSkipsAFullChannelAndAnUnwoundBatch(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	ctx := t.Context()
 	db := newTestDb(t, 4)
@@ -685,12 +697,20 @@ func TestSharedDomain_FlushBufferedRefusesAnUnwoundBatch(t *testing.T) {
 	sd, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
 	require.NoError(t, err)
 	defer sd.Close()
+	out := make(chan kv.BufferedWrites, 1)
+	sd.SetBufferedOut(out, 0)
 
 	addr := common.HexToAddress("0xdac17f958d2ee523a2206206994597c13d831ec7")
 	key := addr[:]
 	require.NoError(t, sd.DomainPut(kv.AccountsDomain, rwTx, key, []byte{1}, 4, nil))
+	sd.HandOffBuffered()
+	sd.HandOffBuffered() // returns although out is full
+	require.Len(t, out, 1)
+	(<-out).Close()
+
 	sd.Unwind(6, nil)
-	require.Error(t, sd.FlushBuffered(ctx, rwTx))
+	sd.HandOffBuffered()
+	require.Empty(t, out, "an unwound batch hands nothing off")
 }
 
 func TestSharedDomain_MergeKeepsReceiverRowsWrittenAfterItsUnwind(t *testing.T) {

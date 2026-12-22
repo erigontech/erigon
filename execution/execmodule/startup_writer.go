@@ -28,23 +28,24 @@ import (
 const startupFlushEvery = time.Second
 
 // startupWriter owns the only write tx while a startup batch executes over a read-only tx. It prunes and commits
-// first, so MDBX can reuse the freed pages later. Then it opens the batch's write tx and flushes the batch's buffered
-// writes into it as they come; the batch commits in that tx, once, at its end. MDBX binds a write tx to its OS
-// thread, so the commit runs on the writer's goroutine.
+// first, so MDBX can reuse the freed pages later. Then it opens the batch's write tx and flushes into it the writes
+// the exec loop hands off on buffered; the batch commits in that tx, once, at its end. MDBX binds a write tx to its
+// OS thread, so the commit runs on the writer's goroutine.
 type startupWriter struct {
-	commit chan func(kv.TemporalRwTx) error
-	done   chan error
-	cancel context.CancelFunc
+	commit   chan func(kv.TemporalRwTx) error
+	done     chan error
+	cancel   context.CancelFunc
+	buffered <-chan kv.BufferedWrites
 }
 
-func startWriter(ctx context.Context, db kv.TemporalRwDB, prune, flush func(context.Context, kv.RwTx) error) *startupWriter {
+func startWriter(ctx context.Context, db kv.TemporalRwDB, prune func(context.Context, kv.RwTx) error, buffered <-chan kv.BufferedWrites) *startupWriter {
 	ctx, cancel := context.WithCancel(ctx)
-	w := &startupWriter{commit: make(chan func(kv.TemporalRwTx) error), done: make(chan error, 1), cancel: cancel}
-	go func() { w.done <- w.run(ctx, db, prune, flush) }()
+	w := &startupWriter{commit: make(chan func(kv.TemporalRwTx) error), done: make(chan error, 1), cancel: cancel, buffered: buffered}
+	go func() { w.done <- w.run(ctx, db, prune) }()
 	return w
 }
 
-func (w *startupWriter) run(ctx context.Context, db kv.TemporalRwDB, prune, flush func(context.Context, kv.RwTx) error) error {
+func (w *startupWriter) run(ctx context.Context, db kv.TemporalRwDB, prune func(context.Context, kv.RwTx) error) error {
 	if err := pruneAndCommit(ctx, db, prune); err != nil {
 		return fmt.Errorf("prune: %w", err)
 	}
@@ -53,16 +54,22 @@ func (w *startupWriter) run(ctx context.Context, db kv.TemporalRwDB, prune, flus
 		return err
 	}
 	defer tx.Rollback()
-	tick := time.NewTicker(startupFlushEvery)
-	defer tick.Stop()
 	for {
 		select {
-		case commit := <-w.commit:
-			return commit(tx)
-		case <-tick.C:
-			if err := flush(ctx, tx); err != nil {
+		case b := <-w.buffered:
+			if err := b.Flush(ctx, tx); err != nil {
 				return fmt.Errorf("flush: %w", err)
 			}
+		case commit := <-w.commit:
+			// The exec loop is done: writes it handed off last are older than the batch's own.
+			select {
+			case b := <-w.buffered:
+				if err := b.Flush(ctx, tx); err != nil {
+					return fmt.Errorf("flush: %w", err)
+				}
+			default:
+			}
+			return commit(tx)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -84,6 +91,7 @@ func pruneAndCommit(ctx context.Context, db kv.TemporalRwDB, prune func(context.
 // commitBatch runs commit in the batch's write tx and returns its result. Call commitBatch or stop once. It does not
 // cancel the context: block retirement started by the prune keeps running on it.
 func (w *startupWriter) commitBatch(commit func(kv.TemporalRwTx) error) error {
+	defer w.dropBuffered()
 	select {
 	case w.commit <- commit:
 		return <-w.done
@@ -99,4 +107,14 @@ func (w *startupWriter) commitBatch(commit func(kv.TemporalRwTx) error) error {
 func (w *startupWriter) stop() {
 	w.cancel()
 	<-w.done
+	w.dropBuffered()
+}
+
+// dropBuffered closes writes the writer ended without flushing. Call it once the exec loop and the writer are done.
+func (w *startupWriter) dropBuffered() {
+	select {
+	case b := <-w.buffered:
+		b.Close()
+	default:
+	}
 }

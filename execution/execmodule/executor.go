@@ -379,9 +379,9 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 				newSD.Close()
 				return nil, nil, err
 			}
-			writer = startWriter(ctx, pe.db, prune, func(ctx context.Context, tx kv.RwTx) error {
-				return newSD.FlushBuffered(ctx, tx)
-			})
+			buffered := make(chan kv.BufferedWrites, 1)
+			newSD.SetBufferedOut(buffered, startupFlushEvery)
+			writer = startWriter(ctx, pe.db, prune, buffered)
 			tx = newSD.BlockOverlay()
 			hook.NotifySyncState(roTx)
 			return tx, newSD, nil

@@ -697,6 +697,13 @@ type TemporalMemBatch interface {
 	InMemHistoryReads() bool
 }
 
+// BufferedWrites are writes detached from a TemporalMemBatch. Flush them before the batch's own Flush: the batch holds
+// newer values.
+type BufferedWrites interface {
+	Flush(ctx context.Context, tx RwTx) error
+	Close()
+}
+
 type WithFreezeInfo interface {
 	FreezeInfo() FreezeInfo
 }

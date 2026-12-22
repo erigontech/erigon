@@ -791,6 +791,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						uncommittedBlocks++
 						pe.doms.SetTxNum(applyResult.lastTxNum)
 						lastBlockResult = *applyResult
+						pe.doms.HandOffBuffered()
 					}
 
 					blockUpdateCount = 0

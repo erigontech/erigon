@@ -255,6 +255,10 @@ type SharedDomains struct {
 	metrics           kvmetrics.DomainMetrics
 	nonExecMetrics    kvmetrics.DomainMetrics
 
+	bufferedOut   chan<- kv.BufferedWrites
+	bufferedEvery time.Duration
+	bufferedAt    time.Time
+
 	commitmentNanos atomic.Int64
 
 	// blockOverlay is an in-memory overlay for block-level metadata writes (headers, bodies,
@@ -1151,6 +1155,32 @@ func (sd *SharedDomains) Close() {
 // the StateCache directly through its own ReadView, under the same
 // admission.
 
+type bufferedDetacher interface {
+	DetachBuffered() kv.BufferedWrites
+}
+
+// SetBufferedOut makes HandOffBuffered send the buffered writes to out, at most once per every. HandOffBuffered never
+// blocks: it skips a hand-off while out is full, so out needs a buffer.
+func (sd *SharedDomains) SetBufferedOut(out chan<- kv.BufferedWrites, every time.Duration) {
+	sd.bufferedOut, sd.bufferedEvery = out, every
+}
+
+// HandOffBuffered detaches the domain and index writes buffered so far and sends them to the SetBufferedOut channel.
+// The exec loop calls it at a block end: it is the goroutine that writes them, so the hand-off needs no lock.
+func (sd *SharedDomains) HandOffBuffered() {
+	if sd.bufferedOut == nil || len(sd.bufferedOut) == cap(sd.bufferedOut) || time.Since(sd.bufferedAt) < sd.bufferedEvery {
+		return
+	}
+	detacher, ok := sd.mem.(bufferedDetacher)
+	if !ok {
+		return
+	}
+	sd.bufferedAt = time.Now()
+	if b := detacher.DetachBuffered(); b != nil {
+		sd.bufferedOut <- b
+	}
+}
+
 // Flush writes the in-memory batch into tx without committing. It deliberately
 // does NOT touch the caches: plain Flush leaves the commit to the caller (who
 // may still roll back), so it must not warm a cache with state that could be
@@ -1165,16 +1195,6 @@ func (sd *SharedDomains) Close() {
 // commit — and Commit collects its cache updates only from its own flush, so
 // an earlier plain Flush's keys would never be applied. Cache-less callers
 // may Flush and commit themselves.
-type bufferedFlusher interface {
-	FlushBuffered(ctx context.Context, tx kv.RwTx) error
-}
-
-// FlushBuffered writes the domain and index writes buffered so far to tx while execution goes on. tx is not
-// committed: Commit writes the rest and commits once.
-func (sd *SharedDomains) FlushBuffered(ctx context.Context, tx kv.RwTx) error {
-	return sd.mem.(bufferedFlusher).FlushBuffered(ctx, tx)
-}
-
 func (sd *SharedDomains) Flush(ctx context.Context, tx kv.RwTx) error {
 	defer mxFlushTook.ObserveDuration(time.Now())
 	return sd.flushMem(ctx, tx)
