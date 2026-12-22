@@ -55,7 +55,7 @@ Prometheus metrics of the EEZ roles, served at the node's metrics endpoint (`--m
 
 | Name | Type | Labels | Meaning |
 |---|---|---|---|
-| `eez_sequencer_answer_seconds` | histogram | `kind`: `live`, `future`, `sync_plain`, `sync` | From issuing a ticket to taking a composer's answer |
+| `eez_sequencer_answer_seconds` | histogram | `kind`: `live`, `future`, `sync_plain`, `sync` | From issuing a ticket to taking a composer's block |
 
 ## Cross-chain fronts
 

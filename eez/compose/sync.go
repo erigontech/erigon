@@ -111,7 +111,7 @@ func (r *Remote) Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Ans
 	}
 	if s.nothing != "" {
 		r.logger.Info("[eez] composer has nothing to compose", "event", "eez.sequencer.ticket.answered", "ticket", issued.GetId(), "kind", "sync",
-			"composer", s.nothing, "answer", "nothing")
+			"composer", s.nothing, "answer", "nothing", "elapsedMs", time.Since(started).Milliseconds(), "ranToDeadline", s.ranToDeadline)
 		return nothing()
 	}
 	reason = "no composer answered"

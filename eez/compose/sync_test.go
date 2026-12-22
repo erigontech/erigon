@@ -258,6 +258,7 @@ func testRichNotPostedStrikes(t *testing.T, h *harness) {
 func TestRichTicketWithoutABlock(t *testing.T) { overEachTransport(t, testRichTicketWithoutABlock) }
 
 func testRichTicketWithoutABlock(t *testing.T, h *harness) {
+	events := testfixtures.CaptureEvents(&h.remote.logger)
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	c := h.composer(t, 1)
@@ -265,6 +266,9 @@ func testRichTicketWithoutABlock(t *testing.T, h *harness) {
 	out := h.asked(t, parent)
 	c.submit(t, c.ticket(t), &composepb.Answer{Kind: &composepb.Answer_Nothing{Nothing: &composepb.Unit{}}})
 	require.NotNil(t, answered(t, out).GetNothing())
+	nothing := events.Last("eez.sequencer.ticket.answered")
+	require.Equal(t, "nothing", nothing["answer"])
+	require.IsType(t, int64(0), nothing["elapsedMs"])
 
 	out = h.asked(t, parent)
 	c.submit(t, c.ticket(t), &composepb.Answer{Kind: &composepb.Answer_Failed{Failed: "no L1 node"}})
