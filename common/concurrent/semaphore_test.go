@@ -178,21 +178,31 @@ func TestSemaphoreTryAcquireLeavesAFreePermitToAWaiter(t *testing.T) {
 }
 
 func TestSemaphoreCancelledWaiterGetsNoPermit(t *testing.T) {
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1)) // the granted waiter runs only once the test blocks, after the cancel
 	synctest.Test(t, func(t *testing.T) {
-		for range 64 {
-			s := NewSemaphore(1)
-			require.True(t, s.TryAcquire())
-			ctx, cancel := context.WithCancel(t.Context())
-			res := make(chan error, 1)
-			go func() { res <- s.Acquire(ctx) }()
-			synctest.Wait()
-			s.Release()
-			cancel()
-			require.ErrorIs(t, <-res, context.Canceled)
-			require.True(t, s.TryAcquire(), "the cancelled waiter kept the permit")
-		}
+		s := NewSemaphore(1)
+		require.True(t, s.TryAcquire())
+		ctx := &cancelWithoutDone{Context: context.Background()}
+		res := make(chan error, 1)
+		go func() { res <- s.Acquire(ctx) }()
+		synctest.Wait()
+		ctx.cancelled.Store(true)
+		s.Release()
+		require.ErrorIs(t, <-res, context.Canceled)
+		require.True(t, s.TryAcquire(), "the cancelled waiter kept the permit")
 	})
+}
+
+// cancelWithoutDone reports a cancel from Err but never closes Done, so a waiter wakes only through a grant.
+type cancelWithoutDone struct {
+	context.Context
+	cancelled atomic.Bool
+}
+
+func (c *cancelWithoutDone) Err() error {
+	if c.cancelled.Load() {
+		return context.Canceled
+	}
+	return nil
 }
 
 func TestSemaphoreReleaseServesTheOldestWaiter(t *testing.T) {
