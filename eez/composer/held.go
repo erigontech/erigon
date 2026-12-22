@@ -654,29 +654,36 @@ type Swept struct {
 // has passed it, or the block it is built into is canonical at or below
 // finalizedL2. One nonces leaves out drops nothing.
 func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) map[HeldChain]uint64) Swept {
-	asked, blocks := map[HeldChain]struct{}{}, map[seqsig.BlockID]bool{}
+	asked, standing := map[HeldChain]struct{}{}, map[seqsig.BlockID]bool{}
 	p.mu.Lock()
 	for _, e := range p.entries {
 		asked[e.chain()] = struct{}{}
-		if e.block != nil && e.block.Number <= finalizedL2 {
-			blocks[*e.block] = false
+		if e.block != nil {
+			standing[*e.block] = false
 		}
 	}
 	p.mu.Unlock()
 	next := nonces(slices.Collect(maps.Keys(asked)))
-	for b := range blocks {
-		blocks[b] = p.stands(b)
+	for b := range standing {
+		standing[b] = p.stands(b)
+	}
+	final := func(e *heldEntry) bool {
+		return e.block != nil && e.block.Number <= finalizedL2 && standing[*e.block]
+	}
+	// A block recorded after the reads is neither final nor replaced.
+	replaced := func(e *heldEntry) bool {
+		stands, read := standing[*e.block]
+		return read && !stands
 	}
 	var s Swept
 	var dropped []*heldEntry
-	// unbuilt counts those in no block this composer built: another
+	// spent counts those in no standing block this composer built: another
 	// transaction spent their nonce, or another composer's block carried them.
-	unbuilt := 0
+	spent := 0
 	p.mu.Lock()
 	p.entries = slices.DeleteFunc(p.entries, func(e *heldEntry) bool {
 		// A finalized nonce stays past e's, whenever e was admitted.
-		final := e.block != nil && blocks[*e.block]
-		if !final && next[e.chain()] <= e.Nonce {
+		if !final(e) && next[e.chain()] <= e.Nonce {
 			return false
 		}
 		dropped = append(dropped, e)
@@ -687,22 +694,22 @@ func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) ma
 			s.Outbound++
 		}
 		switch {
-		case final:
+		case final(e):
 			s.InFinalBlock++
-		case e.block == nil:
-			unbuilt++
+		case e.block == nil || replaced(e):
+			spent++
 		}
 		return true
 	})
 	if len(dropped) > 0 {
-		exited(exitNonceSpent, unbuilt)
+		exited(exitNonceSpent, spent)
 		p.publish()
 	}
 	p.mu.Unlock()
 	// Without the lock, which a sweep of a full pool would hold for long.
 	for _, e := range dropped {
 		p.logger.Debug("[eez] held transaction dropped: its nonce or its block is final", "event", "eez.composer.held.dropped",
-			"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "inFinalBlock", e.block != nil && blocks[*e.block])
+			"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "inFinalBlock", final(e))
 	}
 	return s
 }
