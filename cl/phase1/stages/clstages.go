@@ -446,7 +446,7 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					downloader.SetGloasSuccessorValidator(network2.NewGloasSuccessorValidator(cfg.state, startingRoot))
 					downloader.SetGloasEnvelopeSignatureValidator(cfg.state)
 					if checkpoint_sync.RemoteCheckpointSyncEnabled(cfg.caplinConfig) {
-						if urls := clparams.GetAllCheckpointSyncEndpoints(cfg.caplinConfig.NetworkId); len(urls) > 0 {
+						if urls := clparams.GetCustomCheckpointSyncEndpoints(); len(urls) > 0 {
 							downloader.SetHTTPFallbackURL(urls[0])
 						}
 					}

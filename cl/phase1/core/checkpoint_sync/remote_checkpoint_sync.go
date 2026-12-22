@@ -129,7 +129,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 
 // FetchFinalizedEnvelope fetches the finalized execution payload envelope from the checkpoint sync endpoint.
 func (r *RemoteCheckpointSync) FetchFinalizedEnvelope(ctx context.Context) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-	uris := clparams.GetAllCheckpointSyncEndpoints(r.net)
+	uris := clparams.GetCustomCheckpointSyncEndpoints()
 	for _, uri := range uris {
 		env, err := r.fetchEnvelope(ctx, uri)
 		if err != nil {
