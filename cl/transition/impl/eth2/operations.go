@@ -792,7 +792,16 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 		return errors.New("ProcessParentExecutionPayload: parent was full but parent_execution_requests is nil")
 	}
 	committedRequests := parentExecutionRequests
-	if s.Version().IsHezeLineage() && parentBid.Slot/s.BeaconConfig().SlotsPerEpoch < s.BeaconConfig().HezeForkEpoch {
+	cfg := s.BeaconConfig()
+	parentEpoch := parentBid.Slot / cfg.SlotsPerEpoch
+	if s.Version() == clparams.PQVersion && parentEpoch < cfg.PQForkEpoch {
+		if nilSafeLen(parentExecutionRequests.ValidatorPreregistrations) > 0 ||
+			nilSafeLen(parentExecutionRequests.BuilderPreregistrations) > 0 ||
+			nilSafeLen(parentExecutionRequests.VoluntaryExits) > 0 {
+			return errors.New("ProcessParentExecutionPayload: pre-PQ parent cannot carry preregistrations or voluntary exits")
+		}
+		committedRequests = parentExecutionRequests.ToHeze()
+	} else if s.Version().IsHezeLineage() && parentEpoch < cfg.HezeForkEpoch {
 		if parentExecutionRequests.HasPQRegistrations() {
 			return errors.New("ProcessParentExecutionPayload: pre-fork parent cannot carry PQ registration requests")
 		}

@@ -119,6 +119,65 @@ func TestProcessParentExecutionPayloadPQRejectsRequestsOfEmptyParent(t *testing.
 	require.ErrorContains(t, err, "parent was empty but parent_execution_requests is not empty")
 }
 
+func TestProcessParentExecutionPayloadPQFork(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.HezeForkEpoch = 1
+	cfg.PQForkEpoch = 5
+	forkSlot := cfg.PQForkEpoch * cfg.SlotsPerEpoch
+	for _, tc := range []struct {
+		name    string
+		slot    uint64
+		commit  clparams.StateVersion
+		extra   string
+		wantErr string
+	}{
+		{"Heze parent", forkSlot - 1, clparams.HezeVersion, "", ""},
+		{"Heze parent with PQ root", forkSlot - 1, clparams.PQVersion, "", "does not match"},
+		{"validator preregistration", forkSlot - 1, clparams.HezeVersion, "validator", "pre-PQ parent"},
+		{"builder preregistration", forkSlot - 1, clparams.HezeVersion, "builder", "pre-PQ parent"},
+		{"voluntary exit", forkSlot - 1, clparams.HezeVersion, "exit", "pre-PQ parent"},
+		{"first PQ parent", forkSlot, clparams.PQVersion, "", ""},
+		{"PQ parent with Heze root", forkSlot, clparams.HezeVersion, "", "does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := state.New(&cfg)
+			s.SetVersion(clparams.PQVersion)
+			require.NoError(t, s.SetSlot(forkSlot+1))
+			s.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: tc.slot})
+			block := cltypes.NewBeaconBlock(&cfg, clparams.PQVersion)
+			block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = common.Hash{1}
+			requests := block.Body.ParentExecutionRequests
+			parent := cltypes.NewExecutionRequestsWithVersion(&cfg, tc.commit)
+			if tc.slot < forkSlot {
+				for _, r := range []*cltypes.ExecutionRequests{parent, requests} {
+					r.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{ValidatorPubkey: common.Bytes48{1}})
+					r.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{BuilderPubkey: common.Bytes48{2}})
+				}
+			}
+			switch tc.extra {
+			case "validator":
+				requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{})
+			case "builder":
+				requests.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{})
+			case "exit":
+				requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{})
+			}
+			root, err := parent.HashSSZ()
+			require.NoError(t, err)
+			s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{Slot: tc.slot, BlockHash: common.Hash{1}, ExecutionRequestsRoot: root})
+			err = (&eth2.Impl{}).ProcessParentExecutionPayload(s, block)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.False(t, s.GetExecutionPayloadAvailability().GetBitAt(int(tc.slot)))
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, s.GetExecutionPayloadAvailability().GetBitAt(int(tc.slot)))
+			require.Equal(t, common.Hash{1}, s.GetLatestBlockHash())
+		})
+	}
+}
+
 func TestApplyParentExecutionPayloadPQRequestLimits(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	for _, tc := range []struct {
