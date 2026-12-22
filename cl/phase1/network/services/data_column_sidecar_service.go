@@ -42,6 +42,7 @@ var (
 	errGloasSidecarBlockUnavailable = fmt.Errorf("%w: data column sidecar block unavailable", ErrIgnore)
 	errInvalidGloasSidecar          = errors.New("data column sidecar proven invalid against its block")
 	errGloasVerificationBudget      = errors.New("pending data column sidecar verification budget exhausted")
+	errGloasSidecarWrite            = fmt.Errorf("%w: failed to write data column sidecar", ErrIgnore)
 
 	verifyDataColumnSidecarInclusionProof           = das.VerifyDataColumnSidecarInclusionProof
 	verifyDataColumnSidecarKZGProofs                = das.VerifyDataColumnSidecarKZGProofs
@@ -123,6 +124,8 @@ type dataColumnSidecarService struct {
 	bannedInPass      map[peer.ID]struct{}
 	relayDeadlines    map[common.Hash]time.Time
 	relaysLeft        int
+	// writeFailed holds the queued sidecars that passed validation but were not written.
+	writeFailed map[common.Hash]struct{}
 }
 
 // seenSidecarKey is used for Fulu (pre-GLOAS) seen tracking
@@ -213,6 +216,7 @@ func NewDataColumnSidecarService(
 		},
 		bannedInPass:   make(map[peer.ID]struct{}),
 		relayDeadlines: make(map[common.Hash]time.Time),
+		writeFailed:    make(map[common.Hash]struct{}),
 	}
 	s.expectedProposer = newExpectedProposers(ctx, cfg, forkChoice, syncDataManager).get
 	s.pendingGloasSidecars = s.newPendingGloasSidecarQueue(ctx)
@@ -240,6 +244,7 @@ func (s *dataColumnSidecarService) newPendingGloasSidecarQueue(ctx context.Conte
 				s.relaysLeft = gossipmgr.RelayQueueSize
 			}
 			q.onRemoved = func(root common.Hash, pending pendingGloasSidecar) {
+				delete(s.writeFailed, root)
 				if _, waiting := s.relayDeadlines[root]; waiting {
 					delete(s.relayDeadlines, root)
 				} else if pending.source.known() {
@@ -625,8 +630,14 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 		return fmt.Errorf("%w: invalid kzg proofs for data column sidecar", errInvalidGloasSidecar)
 	}
 
+	return s.storeGloasSidecar(ctx, msg, store)
+}
+
+// storeGloasSidecar claims a validated sidecar as seen, then writes it, or only emits its event if store is false.
+func (s *dataColumnSidecarService) storeGloasSidecar(ctx context.Context, msg *cltypes.DataColumnSidecar, store bool) error {
+	slot, blockRoot := msg.Slot, msg.BeaconBlockRoot
 	// Another writer may have claimed the key during validation.
-	release, claimed := s.seenGloas.claim(seenKey)
+	release, claimed := s.seenGloas.claim(seenGloasSidecarKey{beaconBlockRoot: blockRoot, index: msg.Index})
 	if !claimed {
 		return ErrIgnore
 	}
@@ -642,7 +653,7 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 		}
 	}()
 	if err := s.columnSidecarStorage.WriteColumnSidecars(ctx, blockRoot, int64(msg.Index), msg); err != nil {
-		return fmt.Errorf("%w: failed to write data column sidecar: %w", ErrIgnore, err)
+		return fmt.Errorf("%w: %w", errGloasSidecarWrite, err)
 	}
 	written = true
 
@@ -763,8 +774,25 @@ func (s *dataColumnSidecarService) tryProcessPendingGloasSidecar(
 		}
 		return pendingJobKeep
 	}
-	// Subnet validation already ran before queue admission.
-	if err := s.processGloasMessage(ctx, nil, sidecar, true); err != nil {
+	var err error
+	if _, validated := s.writeFailed[root]; validated {
+		// The verification budget does not limit these writes, so the relay capacity must.
+		if s.relaysLeft <= len(s.relayDeadlines) {
+			return pendingJobKeep
+		}
+		var store bool
+		if store, err = s.shouldStore(sidecar.Slot, sidecar.BeaconBlockRoot, sidecar.Index); err == nil {
+			err = s.storeGloasSidecar(ctx, sidecar, store)
+		}
+	} else {
+		// Subnet validation already ran before queue admission.
+		err = s.processGloasMessage(ctx, nil, sidecar, true)
+	}
+	if err != nil {
+		if errors.Is(err, errGloasSidecarWrite) {
+			s.writeFailed[root] = struct{}{}
+			return pendingJobKeep
+		}
 		if errors.Is(err, errGloasSidecarBlockUnavailable) || errors.Is(err, errGloasVerificationBudget) {
 			return pendingJobKeep
 		}

@@ -18,15 +18,94 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cmd/caplin/caplincli"
+	"github.com/erigontech/erigon/cmd/caplin/caplinflags"
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelcli"
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelflags"
+	"github.com/erigontech/erigon/cmd/utils"
+	"github.com/erigontech/erigon/node/logging"
 )
+
+func TestCaplinEngineStartup(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		secret string
+		want   string
+	}{
+		{"missing path", "", "missing jwt secret path"},
+		{"short secret", "0123", "invalid JWT secret"},
+		{"truncated secret", strings.Repeat("a", 63), "invalid JWT secret"},
+		{"invalid host", strings.Repeat("ab", 32), "start Engine API"},
+		{"invalid hex", strings.Repeat("zz", 32), "invalid JWT secret"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			args := []string{"caplin", "--datadir=" + dir, "--engine.api", "--engine.api.host=http://["}
+			if test.secret != "" {
+				path := filepath.Join(dir, "jwt.hex")
+				require.NoError(t, os.WriteFile(path, []byte(test.secret), 0o600))
+				args = append(args, "--engine.api.jwtsecret="+path)
+			}
+			data, verbosity := utils.DataDirFlag, logging.LogVerbosityFlag
+			engine, host, jwt := caplinflags.RunEngineAPI, caplinflags.EngineApiHostFlag, caplinflags.JwtSecret
+			cmd := &cli.Command{
+				Flags:  []cli.Flag{&data, &verbosity, &engine, &host, &jwt},
+				Action: runCaplinNode,
+			}
+			require.ErrorContains(t, cmd.Run(t.Context(), args), test.want)
+		})
+	}
+}
+
+func TestCaplinEngineJWTSecret(t *testing.T) {
+	want := []byte("0123456789abcdefghijklmnopqrstuv")
+	encoded := hex.EncodeToString(want)
+	for name, secret := range map[string]string{"plain": encoded, "prefixed": "0x" + encoded + "\n"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "jwt.hex")
+			require.NoError(t, os.WriteFile(path, []byte(secret), 0o600))
+			data, verbosity := utils.DataDirFlag, logging.LogVerbosityFlag
+			engine, jwt := caplinflags.RunEngineAPI, caplinflags.JwtSecret
+			cmd := &cli.Command{
+				Flags: []cli.Flag{&data, &verbosity, &engine, &jwt},
+				Action: func(_ context.Context, cmd *cli.Command) error {
+					cfg, err := caplincli.SetupCaplinCli(cmd)
+					require.NoError(t, err)
+					require.True(t, cfg.RunEngineAPI)
+					require.Equal(t, want, cfg.JwtSecret)
+					return nil
+				},
+			}
+			require.NoError(t, cmd.Run(t.Context(), []string{"caplin", "--datadir=" + dir, "--engine.api", "--engine.api.jwtsecret=" + path}))
+		})
+	}
+}
+
+func TestCaplinWithoutEngine(t *testing.T) {
+	data, verbosity := utils.DataDirFlag, logging.LogVerbosityFlag
+	engine := caplinflags.RunEngineAPI
+	cmd := &cli.Command{
+		Flags: []cli.Flag{&data, &verbosity, &engine},
+		Action: func(_ context.Context, cmd *cli.Command) error {
+			cfg, err := caplincli.SetupCaplinCli(cmd)
+			require.NoError(t, err)
+			require.False(t, cfg.RunEngineAPI)
+			require.Nil(t, cfg.JwtSecret)
+			return nil
+		},
+	}
+	require.NoError(t, cmd.Run(t.Context(), []string{"caplin", "--datadir=" + t.TempDir()}))
+}
 
 func TestCaplinSentinelBindFlags(t *testing.T) {
 	for _, test := range []struct {
