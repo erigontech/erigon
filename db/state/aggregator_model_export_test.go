@@ -25,7 +25,8 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
-// PruneForTest runs one prune pass of at most limit rows per table, as one small batch of PruneSmallBatches does.
+// PruneForTest runs one prune pass with limit, as one small batch of PruneSmallBatches does. The table-scanning prune
+// of an inverted index ignores limit.
 func PruneForTest(ctx context.Context, tx kv.RwTx, limit uint64) (prunedNothing bool, err error) {
 	stat, err := AggTx(tx).prune(ctx, tx, limit, false, nil)
 	return stat == nil || stat.PrunedNothing(), err

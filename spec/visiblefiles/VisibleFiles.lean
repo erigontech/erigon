@@ -1,6 +1,6 @@
 /-! Visible files in db/state, checked with Lean 4 (core only, no Mathlib).
 
-    lean spec/visiblefiles/VisibleFiles.lean
+    cd spec/visiblefiles && lean VisibleFiles.lean
 
 Proves:
 1. `CalcVisible.build_sub`: every visible file is a dirty file.

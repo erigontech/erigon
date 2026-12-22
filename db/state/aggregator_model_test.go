@@ -544,6 +544,7 @@ func (r *aggModelRun) checkReader(m *aggModel) {
 func (r *aggModelRun) holdReader() func() {
 	tx, err := r.db.BeginTemporalRo(r.ctx) //nolint:gocritic // the reader stays open across the operation
 	r.noErr(err)
+	r.t.Cleanup(tx.Rollback) // a failed check must not leave the tx open: closing the DB would wait for it
 	before := r.reads(tx)
 	return func() {
 		defer tx.Rollback()
