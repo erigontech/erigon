@@ -66,12 +66,12 @@ func (*pqBlockProcessor) ProcessPayloadAttestation(abstract.BeaconState, *cltype
 func TestProcessBlockPQ(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	s := corestate.New(&cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	require.NoError(t, s.SetSlot(65))
 	require.NoError(t, s.AddValidator(solid.NewValidatorPQ(), 0))
 	s.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: 63})
 	s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{})
-	block := cltypes.NewBeaconBlock(&cfg, clparams.PQVersion)
+	block := cltypes.NewBeaconBlock(&cfg, clparams.IzarVersion)
 	block.Slot = 65
 	block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = clparams.BuilderIndexSelfBuild
 	block.Body.VRFProof = (*cltypes.VRFProof)(bytes.Repeat([]byte{7}, clparams.VRFProofSize))
@@ -88,8 +88,8 @@ func TestProcessBlockPQ(t *testing.T) {
 func TestProcessOperationsPQAttestationLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	s := corestate.New(&cfg)
-	s.SetVersion(clparams.PQVersion)
-	body := cltypes.NewBeaconBody(&cfg, clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
+	body := cltypes.NewBeaconBody(&cfg, clparams.IzarVersion)
 	for range cfg.MaxAttestationsPQ {
 		body.Attestations.Append(&solid.Attestation{})
 	}
@@ -104,9 +104,9 @@ func TestProcessOperationsPQAttestationLimit(t *testing.T) {
 func TestProcessOperationsPQProposerSlashingSkipsBLSBatch(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	s := corestate.New(&cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	require.NoError(t, s.AddValidator(solid.NewValidatorPQ(), 0))
-	body := cltypes.NewBeaconBody(&cfg, clparams.PQVersion)
+	body := cltypes.NewBeaconBody(&cfg, clparams.IzarVersion)
 	body.ProposerSlashings.Append(&cltypes.ProposerSlashing{
 		Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}},
 		Header2: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{BodyRoot: common.Hash{1}}},
@@ -134,18 +134,18 @@ func TestVerifyPQSignatures(t *testing.T) {
 	}
 
 	s := corestate.New(&cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	require.NoError(t, s.SetSlot(slot))
 	validator := solid.NewValidatorPQ()
 	validator.SetPublicKey(statePubkey)
 	require.NoError(t, s.AddValidator(validator, 0))
-	builders := solid.NewStaticListSSZ[*cltypes.Builder](64, cltypes.BuilderEncodingSize(clparams.PQVersion))
+	builders := solid.NewStaticListSSZ[*cltypes.Builder](64, cltypes.BuilderEncodingSize(clparams.IzarVersion))
 	builder := &cltypes.Builder{Pubkey: statePubkey}
-	builder.SetStateVersion(clparams.PQVersion)
+	builder.SetStateVersion(clparams.IzarVersion)
 	builders.Append(builder)
 	s.SetBuilders(builders)
 
-	body := cltypes.NewBeaconBody(&cfg, clparams.PQVersion)
+	body := cltypes.NewBeaconBody(&cfg, clparams.IzarVersion)
 	signedBid := body.SignedExecutionPayloadBid
 	signedBid.Message.BuilderIndex = 0
 	domain, err := s.GetDomain(cfg.DomainBeaconBuilder, 1)
@@ -183,12 +183,12 @@ func TestProcessBlockPQVerifiesXMSSSignaturesWithSignatureValidation(t *testing.
 	cfg := clparams.MainnetBeaconConfig
 	newState := func() *corestate.CachingBeaconState {
 		s := corestate.New(&cfg)
-		s.SetVersion(clparams.PQVersion)
+		s.SetVersion(clparams.IzarVersion)
 		require.NoError(t, s.SetSlot(65))
 		require.NoError(t, s.AddValidator(solid.NewValidatorPQ(), 0))
 		return s
 	}
-	block := cltypes.NewBeaconBlock(&cfg, clparams.PQVersion)
+	block := cltypes.NewBeaconBlock(&cfg, clparams.IzarVersion)
 	block.Slot = 65
 	block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = clparams.BuilderIndexSelfBuild
 	block.Body.ProposerSlashings.Append(&cltypes.ProposerSlashing{
@@ -210,7 +210,7 @@ func newPQAttestationState(t *testing.T) (*corestate.CachingBeaconState, []*lean
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	s := corestate.New(&cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	require.NoError(t, s.SetSlot(2))
 	newValidator := func() solid.Validator {
 		v := solid.NewValidatorPQ()
@@ -271,7 +271,7 @@ func TestProcessOperationsPQVerifiesProof(t *testing.T) {
 	proof, err := aggregate.Bytes()
 	require.NoError(t, err)
 
-	body := cltypes.NewBeaconBody(&cfg, clparams.PQVersion)
+	body := cltypes.NewBeaconBody(&cfg, clparams.IzarVersion)
 	body.Attestations.Append(attestation)
 	require.NoError(t, body.Proof.SetBytes(proof))
 	_, _, _, err = ProcessOperations(validatingOperationProcessor{}, s, body, 0)

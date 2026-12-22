@@ -88,7 +88,7 @@ func (c *CommitteeSubscribeMgmt) AddAttestationSubscription(ctx context.Context,
 		slot   = p.Slot
 		cIndex = p.CommitteeIndex
 	)
-	isPQ := c.beaconConfig.GetCurrentStateVersion(slot/c.beaconConfig.SlotsPerEpoch) >= clparams.PQVersion
+	isPQ := c.beaconConfig.GetCurrentStateVersion(slot/c.beaconConfig.SlotsPerEpoch) >= clparams.IzarVersion
 	if p.IsAggregator && !isPQ {
 		c.aggregationPool.AddAggregatorDuty(slot, cIndex)
 	}

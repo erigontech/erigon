@@ -44,7 +44,7 @@ func verifyExecutionPayloadEnvelopeSignature(s abstract.BeaconState, signedEnvel
 	if err != nil {
 		return false, fmt.Errorf("verifyExecutionPayloadEnvelopeSignature: failed to compute signing root: %w", err)
 	}
-	if s.Version() >= clparams.PQVersion {
+	if s.Version() >= clparams.IzarVersion {
 		return pq.XMSSVerify(state.RequestXMSSPubkey(pk), pq.SigningMessage(signingRoot), signedEnvelope.XMSSSignature) == nil, nil
 	}
 	return bls.Verify(signedEnvelope.Signature[:], signingRoot[:], pk[:])

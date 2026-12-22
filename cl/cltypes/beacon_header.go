@@ -97,7 +97,7 @@ func (b *SignedBeaconBlockHeader) EncodeSSZ(dst []byte) ([]byte, error) {
 
 func (b *SignedBeaconBlockHeader) DecodeSSZ(buf []byte, version int) error {
 	b.Header = new(BeaconBlockHeader)
-	b.pq = version >= int(clparams.PQVersion)
+	b.pq = version >= int(clparams.IzarVersion)
 	return ssz2.UnmarshalSSZ(buf, version, b.Header, solid.DecodeSignatureField(clparams.StateVersion(version), &b.Signature, &b.XMSSSignature))
 }
 

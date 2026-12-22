@@ -116,13 +116,13 @@ func (s *rangeStartSentinel) SendRequest(ctx context.Context, req *sentinelproto
 func TestStartFetchingBlocksMissedByGossipCrossesSkippedSlots(t *testing.T) {
 	pq := clparams.MainnetBeaconConfig
 	pq.AltairForkEpoch, pq.BellatrixForkEpoch, pq.CapellaForkEpoch, pq.DenebForkEpoch = 0, 0, 0, 0
-	pq.ElectraForkEpoch, pq.FuluForkEpoch, pq.GloasForkEpoch, pq.HezeForkEpoch, pq.PQForkEpoch = 0, 0, 0, 0, 0
+	pq.ElectraForkEpoch, pq.FuluForkEpoch, pq.GloasForkEpoch, pq.HezeForkEpoch, pq.IzarForkEpoch = 0, 0, 0, 0, 0
 	for name, tc := range map[string]struct {
 		cfg   clparams.BeaconChainConfig
 		count uint64
 	}{
 		"mainnet": {clparams.MainnetBeaconConfig, maxChainTipRequestCount},
-		"pq":      {pq, maxChainTipRequestCount / 4},
+		"izar":    {pq, maxChainTipRequestCount / 4},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

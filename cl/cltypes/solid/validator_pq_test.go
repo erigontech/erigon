@@ -75,7 +75,7 @@ func pqValidatorSSZ(i int) []byte {
 func TestValidatorPQ(t *testing.T) {
 	enc := pqValidatorSSZ(7)
 	v := NewValidatorPQ()
-	require.NoError(t, v.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, v.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	require.Equal(t, ValidatorSizePQ, v.EncodingSizeSSZ())
 
 	require.Equal(t, pqBytes40(7), v.XMSSPublicKey())
@@ -140,8 +140,8 @@ func TestValidatorSetPQ(t *testing.T) {
 				return s
 			}
 			decoded, streamed, appended := newSet(), newSet(), newSet()
-			require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.PQVersion)))
-			require.NoError(t, streamed.DecodeSSZFrom(bytes.NewReader(enc), len(enc), int(clparams.PQVersion)))
+			require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.IzarVersion)))
+			require.NoError(t, streamed.DecodeSSZFrom(bytes.NewReader(enc), len(enc), int(clparams.IzarVersion)))
 			for i := range n {
 				appended.Append(Validator(pqValidatorSSZ(i)))
 			}
@@ -164,7 +164,7 @@ func TestValidatorSetPQ(t *testing.T) {
 			mutated := bytes.Clone(enc)
 			binary.LittleEndian.PutUint64(mutated[len(mutated)-16:], 99)
 			fresh := newSet()
-			require.NoError(t, fresh.DecodeSSZ(mutated, int(clparams.PQVersion)))
+			require.NoError(t, fresh.DecodeSSZ(mutated, int(clparams.IzarVersion)))
 			want, err := fresh.HashSSZProgressive()
 			require.NoError(t, err)
 			got, err := copied.HashSSZProgressive()
@@ -179,11 +179,11 @@ func TestValidatorSetPQ(t *testing.T) {
 func TestValidatorSetPQRejects(t *testing.T) {
 	s := NewValidatorSet(1 << 40)
 	s.SetPQLayout(true)
-	require.Error(t, s.DecodeSSZ(make([]byte, ValidatorSize), int(clparams.PQVersion)))
+	require.Error(t, s.DecodeSSZ(make([]byte, ValidatorSize), int(clparams.IzarVersion)))
 
 	enc := pqValidatorSSZ(0)
 	enc[120] = 2
-	require.ErrorContains(t, s.DecodeSSZFrom(bytes.NewReader(enc), len(enc), int(clparams.PQVersion)), "slashed byte")
+	require.ErrorContains(t, s.DecodeSSZFrom(bytes.NewReader(enc), len(enc), int(clparams.IzarVersion)), "slashed byte")
 }
 
 func TestValidatorSetPQLayoutDropsRecords(t *testing.T) {

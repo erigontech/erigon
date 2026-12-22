@@ -71,7 +71,7 @@ func TestMaxUncompressedSizeMatchesLargestEncoding(t *testing.T) {
 func TestMaxUncompressedSizePQ(t *testing.T) {
 	net := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	mainnet := clparams.MainnetBeaconConfig
-	mainnet.PQForkEpoch = 0
+	mainnet.IzarForkEpoch = 0
 	minimal := mainnet
 	clparams.ApplyMinimalPreset(&minimal)
 
@@ -84,12 +84,12 @@ func TestMaxUncompressedSizePQ(t *testing.T) {
 	require.Equal(t, uint64(199100), gossip.MaxUncompressedSize(gossip.TopicNameExecutionPayloadBid, &minimal, &net))
 
 	header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}}
-	require.NoError(t, header.DecodeSSZ(make([]byte, 112+clparams.XMSSSignatureSize), int(clparams.PQVersion)))
+	require.NoError(t, header.DecodeSSZ(make([]byte, 112+clparams.XMSSSignatureSize), int(clparams.IzarVersion)))
 	proposerSlashing := &cltypes.ProposerSlashing{Header1: header, Header2: header}
 	require.Equal(t, uint64(proposerSlashing.EncodingSizeSSZ()), gossip.MaxUncompressedSize(gossip.TopicNameProposerSlashing, &mainnet, &net))
 
 	attestation := &solid.SingleAttestation{}
-	require.NoError(t, attestation.DecodeSSZ(make([]byte, 16+128+clparams.XMSSSignatureSize), int(clparams.PQVersion)))
+	require.NoError(t, attestation.DecodeSSZ(make([]byte, 16+128+clparams.XMSSSignatureSize), int(clparams.IzarVersion)))
 	require.Equal(t, uint64(attestation.EncodingSizeSSZ()), gossip.MaxUncompressedSize(gossip.TopicNameBeaconAttestation(3), &mainnet, &net))
 }
 

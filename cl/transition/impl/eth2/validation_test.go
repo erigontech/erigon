@@ -51,7 +51,7 @@ func TestVerifyBlockSignaturePQ(t *testing.T) {
 	validator := solid.NewValidatorPQ()
 	validator.SetPublicKey(pubkey)
 	require.NoError(t, s.AddValidator(validator, 0))
-	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.PQVersion)
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.IzarVersion)
 	block.Block.Slot = slot
 	domain, err := s.GetDomain(cfg.DomainBeaconProposer, 0)
 	require.NoError(t, err)

@@ -34,7 +34,7 @@ func newTestPQState(t *testing.T) *BeaconState {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	s := New(&cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	s.slot = 77
 	s.latestBlockHash = common.HexToHash("0x33")
 	for i := range 3 {
@@ -49,8 +49,8 @@ func newTestPQState(t *testing.T) *BeaconState {
 		s.currentEpochParticipation.Append(2)
 	}
 	builder := &cltypes.Builder{}
-	builderSSZ := append(bytes.Repeat([]byte{7}, 32), make([]byte, cltypes.BuilderEncodingSize(clparams.PQVersion)-32)...)
-	require.NoError(t, builder.DecodeSSZ(builderSSZ, int(clparams.PQVersion)))
+	builderSSZ := append(bytes.Repeat([]byte{7}, 32), make([]byte, cltypes.BuilderEncodingSize(clparams.IzarVersion)-32)...)
+	require.NoError(t, builder.DecodeSSZ(builderSSZ, int(clparams.IzarVersion)))
 	s.builders.Append(builder)
 	s.validatorPreregistrations.Append(&solid.ValidatorPreregistration{PubKey: common.Bytes40{1}, VrfRoot: common.Bytes40{2}, ExpiryEpoch: 300})
 	s.builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Bytes40{3}, ExpiryEpoch: 400})
@@ -113,7 +113,7 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 
 	cfg := clparams.MainnetBeaconConfig
 	decoded := New(&cfg)
-	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	require.Equal(t, 3, decoded.validators.Length())
 	require.Equal(t, common.Bytes40{0: 3}, decoded.validators.Get(2).VrfRoot())
 	require.Equal(t, uint64(300), decoded.validatorPreregistrations.Get(0).ExpiryEpoch)
@@ -126,7 +126,7 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 	require.Equal(t, enc, reenc)
 
 	streamed := New(&cfg)
-	require.NoError(t, streamed.DecodeCanonicalSSZFrom(bytes.NewReader(enc), len(enc), int(clparams.PQVersion)))
+	require.NoError(t, streamed.DecodeCanonicalSSZFrom(bytes.NewReader(enc), len(enc), int(clparams.IzarVersion)))
 	var out bytes.Buffer
 	require.NoError(t, streamed.EncodeSSZTo(&out))
 	require.Equal(t, enc, out.Bytes())

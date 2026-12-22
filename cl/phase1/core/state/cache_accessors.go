@@ -310,7 +310,7 @@ func (b *CachingBeaconState) GetAttestationParticipationFlagIndicies(
 			payloadMatch = true
 		} else {
 			blockSlot := parentSlot
-			if b.Version() >= clparams.PQVersion {
+			if b.Version() >= clparams.IzarVersion {
 				if blockSlot, err = GetLatestBlockSlot(b, data.Slot, parentSlot); err != nil {
 					return nil, err
 				}

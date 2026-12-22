@@ -57,10 +57,10 @@ func TestReadBuildersSSZDumpChangesAndAppends(t *testing.T) {
 func TestReadBuildersSSZPQ(t *testing.T) {
 	dumpSlot := uint64(clparams.SlotsPerDump)
 	pqBuilders := func(values ...uint64) *solid.ListSSZ[*cltypes.Builder] {
-		builders := solid.NewStaticListSSZ[*cltypes.Builder](readerBuilderLimit, cltypes.BuilderEncodingSize(clparams.PQVersion))
+		builders := solid.NewStaticListSSZ[*cltypes.Builder](readerBuilderLimit, cltypes.BuilderEncodingSize(clparams.IzarVersion))
 		for i, value := range values {
 			builder := &cltypes.Builder{Pubkey: common.Bytes48{16: byte(i + 1)}, Balance: value}
-			builder.SetStateVersion(clparams.PQVersion)
+			builder.SetStateVersion(clparams.IzarVersion)
 			builders.Append(builder)
 		}
 		return builders
@@ -73,7 +73,7 @@ func TestReadBuildersSSZPQ(t *testing.T) {
 	})
 
 	got := pqBuilders()
-	require.NoError(t, ReadBuildersSSZ(getter, dumpSlot+1, 0, readerBuilderLimit, clparams.PQVersion, got))
+	require.NoError(t, ReadBuildersSSZ(getter, dumpSlot+1, 0, readerBuilderLimit, clparams.IzarVersion, got))
 	wantRoot, err := post.HashSSZ()
 	require.NoError(t, err)
 	gotRoot, err := got.HashSSZ()

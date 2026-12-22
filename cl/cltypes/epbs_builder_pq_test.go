@@ -35,10 +35,10 @@ const (
 
 func TestBuilderPQSSZ(t *testing.T) {
 	enc := hexutil.MustDecode(builderPQSSZ)
-	require.Len(t, enc, BuilderEncodingSize(clparams.PQVersion))
+	require.Len(t, enc, BuilderEncodingSize(clparams.IzarVersion))
 
 	b := &Builder{}
-	require.NoError(t, b.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, b.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	require.Equal(t, common.Bytes48(append(make([]byte, 8), enc[:40]...)), b.Pubkey)
 	require.Equal(t, uint8(3), b.Version)
 	require.Equal(t, uint64(5), b.DepositEpoch)
@@ -55,8 +55,8 @@ func TestBuilderPQSSZ(t *testing.T) {
 
 func TestBuilderPQList(t *testing.T) {
 	enc := hexutil.MustDecode(builderPQSSZ)
-	list := solid.NewStaticListSSZ[*Builder](16, BuilderEncodingSize(clparams.PQVersion))
-	require.NoError(t, list.DecodeSSZ(append(append([]byte{}, enc...), enc...), int(clparams.PQVersion)))
+	list := solid.NewStaticListSSZ[*Builder](16, BuilderEncodingSize(clparams.IzarVersion))
+	require.NoError(t, list.DecodeSSZ(append(append([]byte{}, enc...), enc...), int(clparams.IzarVersion)))
 	require.Equal(t, 2, list.Len())
 	out, err := list.EncodeSSZ(nil)
 	require.NoError(t, err)

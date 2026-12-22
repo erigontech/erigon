@@ -208,10 +208,10 @@ func TestNormalizeCheckpointURL(t *testing.T) {
 	}
 }
 
-func TestCycleDetectVersionReadsPQHeader(t *testing.T) {
-	version, ok := cycleDetectVersion("pq")
+func TestCycleDetectVersionReadsIzarHeader(t *testing.T) {
+	version, ok := cycleDetectVersion("izar")
 	assert.True(t, ok)
-	assert.Equal(t, clparams.PQVersion, version)
+	assert.Equal(t, clparams.IzarVersion, version)
 }
 
 func TestRemoteCheckpointSyncFetchEnvelopeUsesStandardPath(t *testing.T) {

@@ -59,7 +59,7 @@ type pqSSZ interface {
 func checkPQSSZ(t *testing.T, obj pqSSZ, enc []byte, sha, root string) {
 	t.Helper()
 	require.Equal(t, sha, fmt.Sprintf("%x", sha256.Sum256(enc)))
-	require.NoError(t, obj.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, obj.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	require.Equal(t, len(enc), obj.EncodingSizeSSZ())
 	out, err := obj.EncodeSSZ(nil)
 	require.NoError(t, err)
@@ -79,7 +79,7 @@ func TestAggregateAndProofPQSSZ(t *testing.T) {
 	require.Equal(t, pqFill(300, 0x33), a.Proof.Bytes())
 
 	built := &AggregateAndProof{Aggregate: a.Aggregate}
-	built.SetVersion(clparams.PQVersion)
+	built.SetVersion(clparams.IzarVersion)
 	_, err := built.HashSSZ()
 	require.NoError(t, err)
 }
@@ -104,7 +104,7 @@ func TestPayloadAttestationMessagePQSSZ(t *testing.T) {
 		"0x0c8b215144a956c6c5379a04246bbf93488ac7b6894623950eeff5046dd63ff1")
 	require.Equal(t, uint64(42), p.ValidatorIndex)
 	require.True(t, p.Data.PayloadPresent)
-	require.NoError(t, p.Clone().(*PayloadAttestationMessage).DecodeSSZStrict(enc, int(clparams.PQVersion)))
+	require.NoError(t, p.Clone().(*PayloadAttestationMessage).DecodeSSZStrict(enc, int(clparams.IzarVersion)))
 }
 
 func TestSignedProposerPreferencesPQSSZ(t *testing.T) {
@@ -123,5 +123,5 @@ func TestSignedProposerPreferencesPQSSZ(t *testing.T) {
 	out, err := clone.EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Equal(t, enc, out)
-	require.NoError(t, clone.DecodeSSZStrict(enc, int(clparams.PQVersion)))
+	require.NoError(t, clone.DecodeSSZStrict(enc, int(clparams.IzarVersion)))
 }

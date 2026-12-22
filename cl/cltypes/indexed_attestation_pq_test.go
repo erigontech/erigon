@@ -38,8 +38,8 @@ const (
 
 func TestIndexedAttestationPQSSZ(t *testing.T) {
 	enc := hexutil.MustDecode(pqIndexedAttestationSSZ)
-	ia := NewIndexedAttestation(clparams.PQVersion)
-	require.NoError(t, ia.DecodeSSZStrict(enc, int(clparams.PQVersion)))
+	ia := NewIndexedAttestation(clparams.IzarVersion)
+	require.NoError(t, ia.DecodeSSZStrict(enc, int(clparams.IzarVersion)))
 	require.Equal(t, []uint64{3, 17, 400}, []uint64{ia.AttestingIndices.Get(0), ia.AttestingIndices.Get(1), ia.AttestingIndices.Get(2)})
 	require.Equal(t, pqIndexedAttestationProof, ia.Proof.Len())
 	require.Equal(t, len(enc), ia.EncodingSizeSSZ())
@@ -57,7 +57,7 @@ func TestIndexedAttestationPQRejectsOversizedProof(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxStarkProofSize = pqIndexedAttestationProof - 1
 	ia := &IndexedAttestation{}
-	require.Error(t, ia.DecodeSSZWithConfig(hexutil.MustDecode(pqIndexedAttestationSSZ), int(clparams.PQVersion), &cfg))
+	require.Error(t, ia.DecodeSSZWithConfig(hexutil.MustDecode(pqIndexedAttestationSSZ), int(clparams.IzarVersion), &cfg))
 }
 
 func TestIndexedAttestationPQJSONKeepsProof(t *testing.T) {
@@ -65,7 +65,7 @@ func TestIndexedAttestationPQJSONKeepsProof(t *testing.T) {
 	require.NoError(t, ia.UnmarshalJSON([]byte(`{"attesting_indices":["1"],"data":{},"proof":"0x0102"}`)))
 	require.Equal(t, []byte{1, 2}, ia.Proof.Bytes())
 
-	ia = NewIndexedAttestation(clparams.PQVersion)
+	ia = NewIndexedAttestation(clparams.IzarVersion)
 	tooBig := `{"attesting_indices":[],"data":{},"proof":"0x` + strings.Repeat("00", int(clparams.MainnetBeaconConfig.MaxStarkProofSize)+1) + `"}`
 	require.Error(t, ia.UnmarshalJSON([]byte(tooBig)))
 }
@@ -73,7 +73,7 @@ func TestIndexedAttestationPQJSONKeepsProof(t *testing.T) {
 func TestAttesterSlashingPQSSZ(t *testing.T) {
 	enc := hexutil.MustDecode(pqAttesterSlashingSSZ)
 	s := &AttesterSlashing{}
-	require.NoError(t, s.DecodeSSZStrict(enc, int(clparams.PQVersion)))
+	require.NoError(t, s.DecodeSSZStrict(enc, int(clparams.IzarVersion)))
 	require.Equal(t, len(enc), s.EncodingSizeSSZ())
 
 	out, err := s.EncodeSSZ(nil)

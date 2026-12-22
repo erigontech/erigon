@@ -50,7 +50,7 @@ import (
 func pqConfig() *clparams.BeaconChainConfig {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
 	cfg.InitializeForkSchedule()
 	return &cfg
 }
@@ -93,8 +93,8 @@ func pqProductionState(t *testing.T) (*state.CachingBeaconState, map[uint64]*lea
 	t.Helper()
 	cfg := pqConfig()
 	s := state.New(cfg)
-	s.SetVersion(clparams.PQVersion)
-	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.PQForkVersion))
+	s.SetVersion(clparams.IzarVersion)
+	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.IzarForkVersion))
 	s.SetFork(&cltypes.Fork{PreviousVersion: pqForkVersion, CurrentVersion: pqForkVersion})
 	newValidator := func(pubkey common.Bytes48) solid.Validator {
 		v := solid.NewValidatorPQ()
@@ -159,7 +159,7 @@ func committeeAggregate(t *testing.T, s *state.CachingBeaconState, keys map[uint
 		CommitteeBits:   committeeBits,
 		AggregationBits: solid.BitlistFromBytes([]byte{0b111}, int(cfg.MaxValidatorsPerCommittee*cfg.MaxCommitteesPerSlotPQ)),
 	}
-	att.SetVersion(clparams.PQVersion)
+	att.SetVersion(clparams.IzarVersion)
 	statements, err := state.GetAttestationStatements(s, att)
 	require.NoError(t, err)
 	proof, err := pq.ProveAggregates(statements, [][][]byte{signatures})
@@ -182,8 +182,8 @@ func TestPostEthV4ValidatorBlockReadsTheVRFProofAtPQ(t *testing.T) {
 		name, version, randaoReveal, wantErr string
 	}{
 		// The request passes parsing and stops at the slot check.
-		{"VRF proof", "pq", vrfProof, "block slot 10 is after the next slot 1"},
-		{"BLS reveal", "pq", blsReveal, "invalid randao_reveal"},
+		{"VRF proof", "izar", vrfProof, "block slot 10 is after the next slot 1"},
+		{"BLS reveal", "izar", blsReveal, "invalid randao_reveal"},
 		{"gloas version", "gloas", vrfProof, "consensus version"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -235,7 +235,7 @@ func TestProducedPQBlockPassesTheStateTransition(t *testing.T) {
 	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
 	handler.ethClock = clock
 
-	payload := cltypes.NewEth1Block(clparams.PQVersion, cfg)
+	payload := cltypes.NewEth1Block(clparams.IzarVersion, cfg)
 	payload.ParentHash = parentHash
 	payload.BlockHash = common.HexToHash("0x3333")
 	payload.PrevRandao = baseState.GetRandaoMixes(0)
@@ -244,9 +244,9 @@ func TestProducedPQBlockPassesTheStateTransition(t *testing.T) {
 	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 	engine := execution_client.NewMockExecutionEngine(ctrl)
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), parentHash, gomock.Any(), clparams.PQVersion).
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), parentHash, gomock.Any(), clparams.IzarVersion).
 		Return([]byte{1}, nil).Times(2)
-	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.PQVersion).
+	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.IzarVersion).
 		Return(payload, &engine_types.BlobsBundle{}, nil, big.NewInt(1), nil).Times(2)
 	handler.engine = engine
 
@@ -267,13 +267,13 @@ func TestProducedPQBlockPassesTheStateTransition(t *testing.T) {
 	block, err := handler.produceBlock(ctx, 100, 0, baseBlockRoot, baseState, targetSlot, common.Bytes96{}, common.Hash{})
 	require.NoError(t, err)
 	require.Equal(t, uint64(targetSlot), packer.slot)
-	require.Equal(t, slotStart.Add(attestationDue(cfg, clparams.PQVersion)*3/4), packer.deadline)
+	require.Equal(t, slotStart.Add(attestationDue(cfg, clparams.IzarVersion)*3/4), packer.deadline)
 	postState, _, err := handler.processProducedBlock(baseState, block)
 	require.NoError(t, err)
 	block.StateRoot, err = postState.HashSSZ()
 	require.NoError(t, err)
 
-	pqRequestsRoot, err := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.PQVersion).HashSSZ()
+	pqRequestsRoot, err := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion).HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, common.Hash(pqRequestsRoot), block.BeaconBody.SignedExecutionPayloadBid.Message.ExecutionRequestsRoot)
 	envelopeRequestsRoot, err := options.selfBuildPayload.ExecutionRequests.HashSSZ()
@@ -282,8 +282,8 @@ func TestProducedPQBlockPassesTheStateTransition(t *testing.T) {
 
 	encoded, err := block.ToExecution().Block.EncodeSSZ(nil)
 	require.NoError(t, err)
-	decoded := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
-	require.NoError(t, decoded.Block.DecodeSSZ(encoded, int(clparams.PQVersion)))
+	decoded := cltypes.NewSignedBeaconBlock(cfg, clparams.IzarVersion)
+	require.NoError(t, decoded.Block.DecodeSSZ(encoded, int(clparams.IzarVersion)))
 	domain, err := baseState.GetDomain(cfg.DomainBeaconProposer, 0)
 	require.NoError(t, err)
 	signingRoot, err := fork.ComputeSigningRoot(decoded.Block, domain)

@@ -82,10 +82,10 @@ func TestBuildersDiffRoundTrip(t *testing.T) {
 }
 
 func pqBuildersList(values ...uint64) *solid.ListSSZ[*cltypes.Builder] {
-	builders := solid.NewStaticListSSZ[*cltypes.Builder](testBuilderRegistryLimit, cltypes.BuilderEncodingSize(clparams.PQVersion))
+	builders := solid.NewStaticListSSZ[*cltypes.Builder](testBuilderRegistryLimit, cltypes.BuilderEncodingSize(clparams.IzarVersion))
 	for i, value := range values {
 		builder := &cltypes.Builder{Pubkey: common.Bytes48{8: byte(i + 1), 47: 0xee}, Balance: value, DepositEpoch: uint64(i + 10)}
-		builder.SetStateVersion(clparams.PQVersion)
+		builder.SetStateVersion(clparams.IzarVersion)
 		builders.Append(builder)
 	}
 	return builders
@@ -100,7 +100,7 @@ func TestBuildersDiffRoundTripPQ(t *testing.T) {
 	require.NoError(t, writer.WriteDiff(&row, post))
 	require.Len(t, row.Bytes(), 26+(8+85)*2)
 
-	require.NoError(t, ApplyBuildersDiff(row.Bytes(), pre, testBuilderRegistryLimit, clparams.PQVersion))
+	require.NoError(t, ApplyBuildersDiff(row.Bytes(), pre, testBuilderRegistryLimit, clparams.IzarVersion))
 	require.Equal(t, post.Len(), pre.Len())
 	for i := range post.Len() {
 		require.Equal(t, *post.Get(i), *pre.Get(i))

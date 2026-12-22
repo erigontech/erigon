@@ -309,7 +309,7 @@ func VerifyEnvelopeSignature(signedEnvelope *cltypes.SignedExecutionPayloadEnvel
 	if err != nil {
 		return fmt.Errorf("failed to compute signing root: %w", err)
 	}
-	if payload := signedEnvelope.Message.Payload; payload.Version() >= clparams.PQVersion {
+	if payload := signedEnvelope.Message.Payload; payload.Version() >= clparams.IzarVersion {
 		return pq.XMSSVerify(state.RequestXMSSPubkey(pk), pq.SigningMessage(signingRoot), signedEnvelope.XMSSSignature)
 	}
 

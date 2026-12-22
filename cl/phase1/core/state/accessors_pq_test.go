@@ -35,7 +35,7 @@ import (
 func newPQStateWithBlockRoots(t *testing.T, cfg *clparams.BeaconChainConfig) *CachingBeaconState {
 	t.Helper()
 	s := New(cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	require.NoError(t, s.SetSlot(10))
 	for slot := range 10 {
 		root := common.Hash{byte(slot)}
@@ -103,7 +103,7 @@ func TestCommitteeCountPQCap(t *testing.T) {
 	cfg.TargetCommitteeSize = 1
 	cfg.XMaxCommitteeCountPerSlot = 3
 	s := New(&cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	for range 4 * cfg.SlotsPerEpoch {
 		v := solid.NewValidatorPQ()
 		v.SetExitEpoch(cfg.FarFutureEpoch)
@@ -118,7 +118,7 @@ func TestCommitteeCountPQRotation(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.XCommitteeCounts = []uint64{4, 1}
 	s := New(&cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 
 	for _, tc := range []struct{ epoch, want uint64 }{{0, 4}, {7, 4}, {8, 1}, {15, 1}, {16, 4}} {
 		require.Equal(t, tc.want, s.CommitteeCount(tc.epoch), "epoch %d", tc.epoch)
@@ -130,7 +130,7 @@ func TestMinAttestationInclusionDelay(t *testing.T) {
 	s := New(&cfg)
 	s.SetVersion(clparams.GloasVersion)
 	require.Equal(t, uint64(1), MinAttestationInclusionDelay(s))
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	require.Equal(t, uint64(2), MinAttestationInclusionDelay(s))
 }
 
@@ -140,14 +140,14 @@ func TestMaxIndexedAttestationIndicesPQ(t *testing.T) {
 	pqLimit := cfg.MaxValidatorsPerCommittee * cfg.MaxCommitteesPerSlotPQ
 	require.Equal(t, electraLimit, MaxIndexedAttestationIndices(&cfg, clparams.HezeVersion))
 	require.Equal(t, electraLimit, MaxIndexedAttestationIndices(&cfg, clparams.GloasVersion))
-	require.Equal(t, pqLimit, MaxIndexedAttestationIndices(&cfg, clparams.PQVersion))
+	require.Equal(t, pqLimit, MaxIndexedAttestationIndices(&cfg, clparams.IzarVersion))
 }
 
 func TestIsValidIndexedAttestationPQ(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	cfg.PQForkEpoch = 0
+	cfg.IzarForkEpoch = 0
 	s := New(&cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{1}, 0, 0)
 	require.NoError(t, err)
 	defer key.Close()
@@ -159,7 +159,7 @@ func TestIsValidIndexedAttestationPQ(t *testing.T) {
 	validator.SetPublicKey(statePubkey)
 	require.NoError(t, s.AddValidator(validator, 0))
 
-	attestation := cltypes.NewIndexedAttestationWithConfig(clparams.PQVersion, &cfg)
+	attestation := cltypes.NewIndexedAttestationWithConfig(clparams.IzarVersion, &cfg)
 	attestation.AttestingIndices.Append(0)
 	attestation.Data.Target.Epoch = 3
 	domain, err := s.GetDomain(cfg.DomainBeaconAttester, 3)
@@ -200,7 +200,7 @@ func TestGetAggregationCommittee(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	const stateEpoch = 5
 	s := New(&cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	require.NoError(t, s.SetSlot(stateEpoch*cfg.SlotsPerEpoch+3))
 	window := solid.NewAggregationCommitteeWindow(int((2 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
 	for i := range window.Length() {

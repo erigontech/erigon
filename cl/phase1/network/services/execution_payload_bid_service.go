@@ -494,7 +494,7 @@ func (s *executionPayloadBidService) validateBidAuthentication(ctx context.Conte
 		}
 		for _, request := range exits {
 			exitPubkey := request.PubKey
-			if parentVersion >= clparams.PQVersion {
+			if parentVersion >= clparams.IzarVersion {
 				exitPubkey = state.PadXMSSPubkey(state.RequestXMSSPubkey(request.PubKey))
 			}
 			if exitPubkey == builderPubkey && request.SourceAddress == builderAddress {
@@ -849,7 +849,7 @@ func validateBuilderBidSignature(msg *cltypes.SignedExecutionPayloadBid, domain 
 	if err != nil {
 		return fmt.Errorf("failed to compute signing root: %w", err)
 	}
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		return pq.XMSSVerify(state.RequestXMSSPubkey(builderPubkey), pq.SigningMessage(signingRoot), msg.XMSSSignature)
 	}
 	valid, err := blsVerify(msg.Signature[:], signingRoot[:], builderPubkey[:])

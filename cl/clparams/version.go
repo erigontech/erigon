@@ -30,13 +30,13 @@ const (
 	FuluVersion      StateVersion = 6
 	GloasVersion     StateVersion = 7
 	HezeVersion      StateVersion = 8
-	PQVersion        StateVersion = 9
+	IzarVersion      StateVersion = 9
 
-	HighestStateVersion = PQVersion
+	HighestStateVersion = IzarVersion
 )
 
 func (v StateVersion) IsHezeLineage() bool {
-	return v == HezeVersion || v == PQVersion
+	return v == HezeVersion || v == IzarVersion
 }
 
 func (v StateVersion) String() string {
@@ -59,8 +59,8 @@ func (v StateVersion) String() string {
 		return "gloas"
 	case HezeVersion:
 		return "heze"
-	case PQVersion:
-		return "pq"
+	case IzarVersion:
+		return "izar"
 	default:
 		panic("unsupported fork version")
 	}
@@ -107,8 +107,8 @@ func StringToClVersion(s string) (StateVersion, error) {
 		return GloasVersion, nil
 	case "heze":
 		return HezeVersion, nil
-	case "pq":
-		return PQVersion, nil
+	case "izar":
+		return IzarVersion, nil
 	default:
 		return 0, fmt.Errorf("unsupported fork version %s", s)
 	}
@@ -119,9 +119,9 @@ func ClVersionToString(s StateVersion) string {
 }
 
 func (v StateVersion) HasSyncCommittee() bool {
-	return v >= AltairVersion && v != PQVersion
+	return v >= AltairVersion && v != IzarVersion
 }
 
 func (v StateVersion) HasLightClient() bool {
-	return v >= AltairVersion && v != PQVersion
+	return v >= AltairVersion && v != IzarVersion
 }

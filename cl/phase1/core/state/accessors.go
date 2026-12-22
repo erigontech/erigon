@@ -172,7 +172,7 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 		return false, fmt.Errorf("unable to get signing root: %w", err)
 	}
 
-	if b.Version() >= clparams.PQVersion {
+	if b.Version() >= clparams.IzarVersion {
 		statement := pq.Statement{Message: pq.SigningMessage(signingRoot)}
 		if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
 			val, err := b.ValidatorForValidatorIndex(int(v))
@@ -299,7 +299,7 @@ func MaxIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clpar
 		return limit
 	}
 	committees := cfg.MaxCommitteesPerSlot
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		committees = cfg.MaxCommitteesPerSlotPQ
 	}
 	if committees != 0 && limit > ^uint64(0)/committees {

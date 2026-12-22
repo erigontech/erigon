@@ -763,7 +763,7 @@ func TestPayloadAttestationEventVersionFollowsTheFork(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetEpochAtSlot(uint64(100)).Return(uint64(3))
-	clock.EXPECT().StateVersionByEpoch(uint64(3)).Return(clparams.PQVersion)
+	clock.EXPECT().StateVersionByEpoch(uint64(3)).Return(clparams.IzarVersion)
 	seenCache, err := lru.New[seenPayloadAttestationKey, struct{}]("seen_payload_attestations", seenPayloadAttestationCacheSize)
 	require.NoError(t, err)
 	emitter := beaconevents.NewEventEmitter()
@@ -774,7 +774,7 @@ func TestPayloadAttestationEventVersionFollowsTheFork(t *testing.T) {
 	msg := newTestPayloadAttestationMessage(100, 7, common.Hash{1})
 
 	service.commitPayloadAttestation(seenPayloadAttestationKey{slot: 100, validatorIndex: 7}, msg)
-	require.Equal(t, &beaconevents.VersionedPayloadAttestationMessage{Version: "pq", Data: msg}, (<-events).Data)
+	require.Equal(t, &beaconevents.VersionedPayloadAttestationMessage{Version: "izar", Data: msg}, (<-events).Data)
 }
 
 func TestPayloadAttestationServiceRejectsPreGloasSlot(t *testing.T) {

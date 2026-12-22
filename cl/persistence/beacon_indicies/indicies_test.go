@@ -439,7 +439,7 @@ func TestReadBeaconBlockHeader(t *testing.T) {
 func TestPQBlockHeaderKeepsXMSSSignature(t *testing.T) {
 	_, tx := mdbxtest.NewTestTx(t)
 
-	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.PQVersion)
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.IzarVersion)
 	block.Block.Slot = 56
 	block.Block.ParentRoot = common.Hash{1}
 	block.XMSSSignature = bytes.Repeat([]byte{0x90}, clparams.XMSSSignatureSize)

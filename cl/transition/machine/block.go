@@ -82,7 +82,7 @@ func ProcessBlockWithSignatureValidation(impl BlockProcessor, s abstract.BeaconS
 			return fmt.Errorf("processBlock: failed to process execution payload bid: %w", err)
 		}
 		signedBid := body.GetSignedExecutionPayloadBid()
-		if signedBid.Message.BuilderIndex != clparams.BuilderIndexSelfBuild && version < clparams.PQVersion {
+		if signedBid.Message.BuilderIndex != clparams.BuilderIndexSelfBuild && version < clparams.IzarVersion {
 			bidSignature, bidMessage, bidPublicKey, err = state.ExecutionPayloadBidSignatureSet(s, signedBid)
 			if err != nil {
 				return fmt.Errorf("processBlock: failed to get execution payload bid signature set: %w", err)
@@ -144,7 +144,7 @@ func ProcessBlockWithSignatureValidation(impl BlockProcessor, s abstract.BeaconS
 	signatures, messages, publicKeys = append(signatures, sigs...), append(messages, msgs...), append(publicKeys, pubKeys...)
 
 	// process signature validation
-	if validateSignatures && version >= clparams.PQVersion {
+	if validateSignatures && version >= clparams.IzarVersion {
 		if err := verifyPQSignatures(s, body); err != nil {
 			return fmt.Errorf("processBlock: %w", err)
 		}
@@ -224,7 +224,7 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 	}
 
 	// PQ removes voluntary exits, BLS-to-execution changes and payload attestations from the block
-	if s.Version() >= clparams.PQVersion {
+	if s.Version() >= clparams.IzarVersion {
 		if impl.FullValidate() {
 			err = processStark(s, blockBody)
 		}
@@ -354,7 +354,7 @@ func processPayloadAttestations(impl BlockOperationProcessor, s abstract.BeaconS
 
 func validateGloasOperationCounts(blockBody cltypes.GenericBeaconBody, cfg *clparams.BeaconChainConfig, version clparams.StateVersion) error {
 	attestationsLimit := cfg.MaxAttestationsElectra
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		attestationsLimit = cfg.MaxAttestationsPQ
 	}
 	operationCounts := []struct {
@@ -390,7 +390,7 @@ func forEachProcess[T solid.EncodableHashableSSZ](
 func processRandao(impl BlockProcessor, s abstract.BeaconState, body cltypes.GenericBeaconBody, block cltypes.GenericBeaconBlock) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {
 	// Process RANDAO reveal.
 	proposerIndex := block.GetProposerIndex()
-	if s.Version() >= clparams.PQVersion {
+	if s.Version() >= clparams.IzarVersion {
 		if err = impl.ProcessRandao(s, body.GetVRFProof(), proposerIndex); err != nil {
 			return nil, nil, nil, fmt.Errorf("processBlock: failed to process RANDAO reveal: %w", err)
 		}
@@ -423,7 +423,7 @@ func processRandao(impl BlockProcessor, s abstract.BeaconState, body cltypes.Gen
 
 func processProposerSlashings(impl BlockOperationProcessor, s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {
 	// From PQ, ProcessBlock verifies the XMSS header signatures in verifyPQSignatures
-	if s.Version() >= clparams.PQVersion {
+	if s.Version() >= clparams.IzarVersion {
 		if err = forEachProcess(s, blockBody.GetProposerSlashings(), impl.ProcessProposerSlashing); err != nil {
 			err = fmt.Errorf("ProcessProposerSlashing: %w", err)
 		}

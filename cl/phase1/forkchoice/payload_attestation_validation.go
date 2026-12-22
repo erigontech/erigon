@@ -214,7 +214,7 @@ func buildPayloadAttestationValidationContext(blockState *state.CachingBeaconSta
 		slot:       slot,
 		positions:  make(map[uint64][]int, len(ptc)),
 		publicKeys: make(map[uint64]common.Bytes48, len(ptc)),
-		pq:         blockState.Version() >= clparams.PQVersion,
+		pq:         blockState.Version() >= clparams.IzarVersion,
 	}
 	copy(validationContext.domain[:], domain)
 	for position, validatorIndex := range ptc {

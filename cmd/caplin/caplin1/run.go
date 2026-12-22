@@ -158,8 +158,8 @@ func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
 // actualVersion to targetVersion. This is needed when the genesis tool produces SSZ at
 // an older fork (e.g. Fulu) but the beacon config expects a newer fork at epoch 0 (e.g. GLOAS).
 func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVersion) error {
-	if from < clparams.PQVersion && to >= clparams.PQVersion {
-		return fmt.Errorf("no genesis state upgrade to %s", clparams.PQVersion)
+	if from < clparams.IzarVersion && to >= clparams.IzarVersion {
+		return fmt.Errorf("no genesis state upgrade to %s", clparams.IzarVersion)
 	}
 	for v := from + 1; v <= to; v++ {
 		switch v {
@@ -204,7 +204,7 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 
 // The state archive tables have no PQ validator layout, preregistrations or aggregation committee window.
 func disableStatesArchiveAtPQ(config *clparams.CaplinConfig, beaconConfig *clparams.BeaconChainConfig, logger log.Logger) {
-	if config.ArchiveStates && beaconConfig.PQForkEpoch != beaconConfig.FarFutureEpoch {
+	if config.ArchiveStates && beaconConfig.IzarForkEpoch != beaconConfig.FarFutureEpoch {
 		logger.Warn("[Caplin] The state archive does not support PQ networks, historical states stay off")
 		config.ArchiveStates = false
 	}
@@ -440,7 +440,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	clTelemetry := telemetry.NewCL(emitter, telemetryChain)
 	forkChoice.SetTelemetry(clTelemetry)
 	var pqTelemetry *telemetry.PQ
-	if beaconConfig.PQForkEpoch != beaconConfig.FarFutureEpoch {
+	if beaconConfig.IzarForkEpoch != beaconConfig.FarFutureEpoch {
 		pqTelemetry = telemetry.NewPQ(emitter, telemetry.PQContext{Network: beaconConfig.ConfigName, Chain: telemetryChain, ProverThreads: config.PQProverThreads})
 	}
 	var pubsubTracer pubsub.RawTracer
@@ -570,7 +570,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	pqAggregator.SetTelemetry(pqTelemetry)
 	pqBlockProofs := pq_aggregator.NewBlockProofs(ctx, beaconConfig, ethClock, syncedDataManager, pool.PQAttestations, validatorParameters.HasAttachedValidator)
 	pqBlockProofs.SetTelemetry(pqTelemetry)
-	if beaconConfig.PQForkEpoch != beaconConfig.FarFutureEpoch {
+	if beaconConfig.IzarForkEpoch != beaconConfig.FarFutureEpoch {
 		go pqBlockProofs.Run()
 	}
 	committeeSub := committee_subscription.NewCommitteeSubscribeManagement(beaconConfig, networkConfig, syncedDataManager, gossipManager, aggregationPool, ethClock, validatorParameters, pqAggregator)

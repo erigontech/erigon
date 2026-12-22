@@ -63,7 +63,7 @@ func testAggregate(t *testing.T) (*cltypes.SignedAggregateAndProof, string) {
 		},
 		XMSSSignature: make([]byte, 2404),
 	}
-	signed.SetVersion(clparams.PQVersion)
+	signed.SetVersion(clparams.IzarVersion)
 	root, err := data.HashSSZ()
 	require.NoError(t, err)
 	return signed, hexBytes(root[:])

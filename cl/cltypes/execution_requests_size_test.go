@@ -70,7 +70,7 @@ func TestExecutionRequestsConvertedFromElectraRoot(t *testing.T) {
 }
 
 func TestExecutionRequestsConcurrentHash(t *testing.T) {
-	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion, clparams.PQVersion} {
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion, clparams.IzarVersion} {
 		t.Run(version.String(), func(t *testing.T) {
 			requests := newFilledRequests(t, version)
 			var wg sync.WaitGroup

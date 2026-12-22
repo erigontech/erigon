@@ -81,7 +81,7 @@ type SignedBeaconBlock struct {
 
 func NewSignedBeaconBlock(beaconCfg *clparams.BeaconChainConfig, version clparams.StateVersion) *SignedBeaconBlock {
 	b := &SignedBeaconBlock{Block: NewBeaconBlock(beaconCfg, version)}
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		b.XMSSSignature = make([]byte, clparams.XMSSSignatureSize)
 	}
 	return b
@@ -111,7 +111,7 @@ func (b *SignedBeaconBlock) SignedBeaconBlockHeaderWithBodyRoot(bodyRoot common.
 	return &SignedBeaconBlockHeader{
 		Signature:     b.Signature,
 		XMSSSignature: bytes.Clone(b.XMSSSignature),
-		pq:            b.Version() >= clparams.PQVersion,
+		pq:            b.Version() >= clparams.IzarVersion,
 		Header: &BeaconBlockHeader{
 			Slot:          b.Block.Slot,
 			ProposerIndex: b.Block.ProposerIndex,
@@ -364,7 +364,7 @@ func NewBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparams.State
 		}
 		body.ParentExecutionRequests = NewExecutionRequestsWithVersion(beaconCfg, version)
 	}
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		body.VRFProof = &VRFProof{}
 		body.Proof = newAttestationProof(beaconCfg)
 		body.SignedExecutionPayloadBid.pq = true
@@ -432,7 +432,7 @@ func beaconBodyLimitsForConfig(beaconCfg *clparams.BeaconChainConfig, version cl
 		limits.attesterSlashings = saturatingPositiveInt(beaconCfg.MaxAttesterSlashings, limits.attesterSlashings)
 		limits.attestations = saturatingPositiveInt(beaconCfg.MaxAttestations, limits.attestations)
 	}
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		limits.attestations = saturatingPositiveInt(beaconCfg.MaxAttestationsPQ, limits.attestations)
 	}
 	return limits
@@ -574,7 +574,7 @@ func (b *BeaconBody) ensureNilFields() {
 			b.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 		}
 	}
-	if b.Version >= clparams.PQVersion {
+	if b.Version >= clparams.IzarVersion {
 		if b.VRFProof == nil {
 			b.VRFProof = &VRFProof{}
 		}
@@ -654,7 +654,7 @@ func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
 		}
 		b.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 	}
-	if b.Version >= clparams.PQVersion {
+	if b.Version >= clparams.IzarVersion {
 		b.VRFProof = &VRFProof{}
 		b.Proof = newAttestationProof(b.beaconCfg)
 	}
@@ -771,7 +771,7 @@ var hezeBodyActiveFields = func() []bool {
 }()
 
 func (b *BeaconBody) activeFields() []bool {
-	if b.Version >= clparams.PQVersion {
+	if b.Version >= clparams.IzarVersion {
 		return pqBodyActiveFields
 	}
 	if b.Version.IsHezeLineage() {
@@ -828,7 +828,7 @@ func (b *BeaconBody) progressiveFields() []any {
 
 // randaoField returns the field at the randao_reveal position: from PQ on, the VRF proof takes it.
 func (b *BeaconBody) randaoField() any {
-	if b.Version >= clparams.PQVersion {
+	if b.Version >= clparams.IzarVersion {
 		return b.VRFProof[:]
 	}
 	return b.RandaoReveal[:]
@@ -883,7 +883,7 @@ func (b *BeaconBody) ExecutionBlockHashMerkleProof() ([][32]byte, error) {
 	if b.Version < clparams.GloasVersion || b.SignedExecutionPayloadBid == nil || b.SignedExecutionPayloadBid.Message == nil {
 		return nil, errors.New("execution block hash merkle proof requires a GLOAS execution payload bid")
 	}
-	if b.Version >= clparams.PQVersion {
+	if b.Version >= clparams.IzarVersion {
 		return nil, errors.New("execution block hash merkle proof is not supported for PQ blocks")
 	}
 	// The Gloas execution proof targets ParentBlockHash through bid, signed-bid, and body layers.
@@ -962,7 +962,7 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 	if body.Version < clparams.DenebVersion {
 		body.BlobKzgCommitments = nil
 	}
-	if body.Version >= clparams.PQVersion {
+	if body.Version >= clparams.IzarVersion {
 		body.ExecutionChanges, body.PayloadAttestations = nil, nil
 	}
 	b = &body
@@ -978,7 +978,7 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 		Deposits       *solid.ListSSZ[*Deposit]             `json:"deposits,omitempty"`
 		VoluntaryExits *solid.ListSSZ[*SignedVoluntaryExit] `json:"voluntary_exits,omitempty"`
 	}{plain: (*plain)(b), RandaoReveal: b.RandaoReveal, VoluntaryExits: b.VoluntaryExits}
-	if b.Version >= clparams.PQVersion {
+	if b.Version >= clparams.IzarVersion {
 		out.RandaoReveal, out.VoluntaryExits = b.VRFProof, nil
 	}
 	return json.Marshal(out)
@@ -1040,12 +1040,12 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 			Message: &ExecutionPayloadBid{
 				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(b.beaconCfg), 48),
 			},
-			pq: b.Version >= clparams.PQVersion,
+			pq: b.Version >= clparams.IzarVersion,
 		}
 		tmp.PayloadAttestations = solid.NewStaticProgressiveListSSZ[*PayloadAttestation](maxPayloadAttestationsForConfig(b.beaconCfg), PayloadAttestationSSZSizeWithPtcSize(ptcSize))
 		tmp.ParentExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 	}
-	if b.Version >= clparams.PQVersion {
+	if b.Version >= clparams.IzarVersion {
 		tmp.Proof = newAttestationProof(b.beaconCfg)
 	}
 
@@ -1057,7 +1057,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 			return err
 		}
 		removed := []string{"eth1_data", "deposits"}
-		if b.Version >= clparams.PQVersion {
+		if b.Version >= clparams.IzarVersion {
 			removed = append(removed, "voluntary_exits", "sync_aggregate", "bls_to_execution_changes", "payload_attestations")
 		}
 		for field := range fields {
@@ -1137,7 +1137,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}
 	var randaoReveal common.Bytes96
 	var vrfProof *VRFProof
-	if b.Version >= clparams.PQVersion {
+	if b.Version >= clparams.IzarVersion {
 		vrfProof = &VRFProof{}
 		if err := json.Unmarshal(tmp.RandaoReveal, vrfProof); err != nil {
 			return fmt.Errorf("pq beacon body randao_reveal: %w", err)
@@ -1177,7 +1177,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		b.PayloadAttestations = tmp.PayloadAttestations
 		b.ParentExecutionRequests = tmp.ParentExecutionRequests
 	}
-	if b.Version >= clparams.PQVersion {
+	if b.Version >= clparams.IzarVersion {
 		b.Proof = tmp.Proof
 	}
 	return nil

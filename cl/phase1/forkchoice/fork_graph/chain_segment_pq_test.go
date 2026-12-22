@@ -32,15 +32,15 @@ import (
 func TestChainSegmentPQBuildsNoLightClientData(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
 	anchorState := state.New(&cfg)
-	anchorState.SetVersion(clparams.PQVersion)
+	anchorState.SetVersion(clparams.IzarVersion)
 	graph, err := NewForkGraphDisk(anchorState, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{Beacon: true})
 	require.NoError(t, err)
 	g := graph.(*forkGraphDisk)
-	g.blocks.Store(g.anchorRoot, cltypes.NewSignedBeaconBlock(&cfg, clparams.PQVersion))
+	g.blocks.Store(g.anchorRoot, cltypes.NewSignedBeaconBlock(&cfg, clparams.IzarVersion))
 
-	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.PQVersion)
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.IzarVersion)
 	block.Block.Slot = 1
 	block.Block.ParentRoot = g.anchorRoot
 	seg, result, err := g.BeginChainSegment(block, mustBlockRoot(t, block), true)

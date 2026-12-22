@@ -39,7 +39,7 @@ func bytes96(i int) common.Bytes96 {
 // PQ slashings carry no BLS signatures, so their keys must come from their XMSS signatures and proofs.
 func TestSlashingKeysPQ(t *testing.T) {
 	attesterSlashing := func(proof byte) *cltypes.AttesterSlashing {
-		s := cltypes.NewAttesterSlashing(clparams.PQVersion)
+		s := cltypes.NewAttesterSlashing(clparams.IzarVersion)
 		require.NoError(t, s.Attestation_1.Proof.SetBytes([]byte{proof}))
 		require.NoError(t, s.Attestation_2.Proof.SetBytes([]byte{2}))
 		return s

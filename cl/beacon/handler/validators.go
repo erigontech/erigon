@@ -852,7 +852,7 @@ func (a *ApiHandler) GetEthV2ValidatorAggregateAttestation(w http.ResponseWriter
 
 	attDataRootHash := common.HexToHash(attDataRoot)
 	version := a.ethClock.StateVersionByEpoch(slotNum / a.beaconChainCfg.SlotsPerEpoch)
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		return a.pqAggregateAttestation(r.Context(), slotNum, committeeIndexNum, attDataRootHash)
 	}
 	var att *solid.Attestation
@@ -890,7 +890,7 @@ func (a *ApiHandler) pqAggregateAttestation(ctx context.Context, slot, committee
 	return newBeaconResponse(struct {
 		Aggregate *solid.Attestation `json:"aggregate"`
 		Proof     hexutil.Bytes      `json:"proof"`
-	}{aggregate.Attestation, aggregate.Proof}).WithVersion(clparams.PQVersion), nil
+	}{aggregate.Attestation, aggregate.Proof}).WithVersion(clparams.IzarVersion), nil
 }
 
 func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {

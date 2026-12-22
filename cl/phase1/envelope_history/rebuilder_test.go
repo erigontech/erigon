@@ -122,15 +122,15 @@ func TestRebuildRoundTrip(t *testing.T) {
 }
 
 func TestRebuildPQKeepsXMSSSignature(t *testing.T) {
-	fixture := newRebuildFixtureWithVersion(t, []byte{12, 13, 14}, clparams.PQVersion)
+	fixture := newRebuildFixtureWithVersion(t, []byte{12, 13, 14}, clparams.IzarVersion)
 	rebuilt, err := fixture.rebuild(t, t.Context())
 	require.NoError(t, err)
 	require.NotNil(t, rebuilt)
 
 	gotSSZ, err := rebuilt.EncodeSSZ(nil)
 	require.NoError(t, err)
-	decoded := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(&clparams.MainnetBeaconConfig, clparams.PQVersion)}
-	require.NoError(t, decoded.DecodeSSZ(gotSSZ, int(clparams.PQVersion)))
+	decoded := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(&clparams.MainnetBeaconConfig, clparams.IzarVersion)}
+	require.NoError(t, decoded.DecodeSSZ(gotSSZ, int(clparams.IzarVersion)))
 	require.Equal(t, fixture.want.XMSSSignature, decoded.XMSSSignature)
 	wantRoot, err := fixture.want.HashSSZ()
 	require.NoError(t, err)
@@ -526,8 +526,8 @@ func newRebuildFixtureWithVersion(t *testing.T, bal []byte, version clparams.Sta
 	if version >= clparams.HezeVersion {
 		cfg.HezeForkEpoch = 0
 	}
-	if version >= clparams.PQVersion {
-		cfg.PQForkEpoch = 0
+	if version >= clparams.IzarVersion {
+		cfg.IzarForkEpoch = 0
 	}
 	cfg.InitializeForkSchedule()
 	reader := tests.NewMockBlockReader()

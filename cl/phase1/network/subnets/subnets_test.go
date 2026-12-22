@@ -67,12 +67,12 @@ func TestComputeSubscribedSubnets(t *testing.T) {
 	}
 }
 
-// Vectors from Prysm's computeSubscribedSubnet with PQ_FORK_EPOCH 0.
+// Vectors from Prysm's computeSubscribedSubnet with IZAR_FORK_EPOCH 0.
 func TestComputeSubscribedSubnetsPQ(t *testing.T) {
 	networkConfig, mainnet := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	beaconConfig := *mainnet
 	beaconConfig.AltairForkEpoch, beaconConfig.BellatrixForkEpoch, beaconConfig.CapellaForkEpoch, beaconConfig.DenebForkEpoch = 0, 0, 0, 0
-	beaconConfig.ElectraForkEpoch, beaconConfig.FuluForkEpoch, beaconConfig.GloasForkEpoch, beaconConfig.HezeForkEpoch, beaconConfig.PQForkEpoch = 0, 0, 0, 0, 0
+	beaconConfig.ElectraForkEpoch, beaconConfig.FuluForkEpoch, beaconConfig.GloasForkEpoch, beaconConfig.HezeForkEpoch, beaconConfig.IzarForkEpoch = 0, 0, 0, 0, 0
 	tests := []struct {
 		nodeID      string
 		epoch       uint64

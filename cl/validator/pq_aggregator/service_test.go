@@ -108,10 +108,10 @@ func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
 	s := state.New(&cfg)
-	s.SetVersion(clparams.PQVersion)
-	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.PQForkVersion))
+	s.SetVersion(clparams.IzarVersion)
+	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.IzarForkVersion))
 	s.SetFork(&cltypes.Fork{PreviousVersion: pqForkVersion, CurrentVersion: pqForkVersion})
 	require.NoError(t, s.SetSlot(2))
 	newValidator := func() solid.Validator {

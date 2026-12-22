@@ -601,7 +601,7 @@ func (s *SignedExecutionPayloadBid) decodeSSZ(buf []byte, version int, strict bo
 			BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(clparams.GetBeaconConfig()), 48),
 		}
 	}
-	s.pq = version >= int(clparams.PQVersion)
+	s.pq = version >= int(clparams.IzarVersion)
 	sig := solid.DecodeSignatureField(clparams.StateVersion(version), &s.Signature, &s.XMSSSignature)
 	if strict {
 		return ssz2.UnmarshalSSZStrict(buf, version, s.Message, sig)
@@ -875,7 +875,7 @@ func NewSignedExecutionPayloadEnvelope(cfg *clparams.BeaconChainConfig, version 
 	return &SignedExecutionPayloadEnvelope{
 		Message:   NewExecutionPayloadEnvelopeWithVersion(cfg, version),
 		beaconCfg: cfg,
-		pq:        version >= clparams.PQVersion,
+		pq:        version >= clparams.IzarVersion,
 	}
 }
 
@@ -1033,7 +1033,7 @@ func (s *SignedExecutionPayloadEnvelope) decodeSSZ(buf []byte, version int, stri
 	if s.Message == nil {
 		s.Message = NewExecutionPayloadEnvelope(s.beaconCfg)
 	}
-	s.pq = version >= int(clparams.PQVersion)
+	s.pq = version >= int(clparams.IzarVersion)
 	sig := solid.DecodeSignatureField(clparams.StateVersion(version), &s.Signature, &s.XMSSSignature)
 	if strict {
 		return ssz2.UnmarshalSSZStrict(buf, version, s.Message, sig)

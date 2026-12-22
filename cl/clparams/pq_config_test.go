@@ -28,21 +28,21 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
-func TestPQVersionFollowsHeze(t *testing.T) {
-	require.True(t, PQVersion.After(HezeVersion))
-	require.Equal(t, HighestStateVersion, PQVersion)
-	require.Equal(t, "pq", PQVersion.String())
-	v, err := StringToClVersion("pq")
+func TestIzarVersionFollowsHeze(t *testing.T) {
+	require.True(t, IzarVersion.After(HezeVersion))
+	require.Equal(t, HighestStateVersion, IzarVersion)
+	require.Equal(t, "izar", IzarVersion.String())
+	v, err := StringToClVersion("izar")
 	require.NoError(t, err)
-	require.Equal(t, PQVersion, v)
+	require.Equal(t, IzarVersion, v)
 }
 
 func TestCustomConfigLoadsPQDevnetConfig(t *testing.T) {
 	cfg, _, err := CustomConfig(filepath.Join("testdata", "pq_devnet_config.yaml"))
 	require.NoError(t, err)
 
-	require.Equal(t, ConfigForkVersion(0xe0770090), cfg.PQForkVersion)
-	require.Equal(t, uint64(0), cfg.PQForkEpoch)
+	require.Equal(t, ConfigForkVersion(0xe0770090), cfg.IzarForkVersion)
+	require.Equal(t, uint64(0), cfg.IzarForkEpoch)
 	require.Equal(t, uint64(16384), cfg.UnregisteredValidatorWithdrawabilityDelay)
 	require.Equal(t, uint64(16), cfg.AttestationSubnetCountPQ)
 	require.Equal(t, uint64(4000), cfg.AggregationCutoffBps)
@@ -55,10 +55,10 @@ func TestCustomConfigLoadsPQDevnetConfig(t *testing.T) {
 	require.Equal(t, uint64(708091750), cfg.DepositChainID)
 	require.Equal(t, uint64(65536), cfg.MinGenesisActiveValidatorCount)
 
-	require.Equal(t, PQVersion, cfg.GetCurrentStateVersion(0))
-	require.Equal(t, uint32(0xe0770090), cfg.GetForkVersionByVersion(PQVersion))
-	require.Equal(t, uint64(0), cfg.GetForkEpochByVersion(PQVersion))
-	require.Equal(t, VersionScheduleEntry{0, PQVersion}, cfg.ForkVersionSchedule[utils.Uint32ToBytes4(0xe0770090)])
+	require.Equal(t, IzarVersion, cfg.GetCurrentStateVersion(0))
+	require.Equal(t, uint32(0xe0770090), cfg.GetForkVersionByVersion(IzarVersion))
+	require.Equal(t, uint64(0), cfg.GetForkEpochByVersion(IzarVersion))
+	require.Equal(t, VersionScheduleEntry{0, IzarVersion}, cfg.ForkVersionSchedule[utils.Uint32ToBytes4(0xe0770090)])
 }
 
 func TestPQPresetDefaults(t *testing.T) {
@@ -71,7 +71,7 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(4), cfg.MaxBuilderPreregistrationRequestsPerPayload)
 	require.Equal(t, uint64(16), cfg.MaxVoluntaryExitRequestsPerPayload)
 	require.Equal(t, uint64(8192), cfg.PreregistrationExpiryEpochs)
-	require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch)
+	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)
 	require.Empty(t, cfg.XCommitteeCounts)
 
 	ApplyMinimalPreset(&cfg)
@@ -80,7 +80,7 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(8), cfg.PreregistrationExpiryEpochs)
 }
 
-const pqAtGenesis = allForksBeforePQAtGenesis + "PQ_FORK_EPOCH: 0\n"
+const pqAtGenesis = allForksBeforePQAtGenesis + "IZAR_FORK_EPOCH: 0\n"
 
 func loadConfigString(t *testing.T, content string) (BeaconChainConfig, error) {
 	t.Helper()
@@ -113,8 +113,8 @@ func TestCustomConfigRejectsInvalidCommitteeCounts(t *testing.T) {
 		{"negative", pqAtGenesis + "X_COMMITTEE_COUNTS: [-1]\n", ""},
 		{"not an integer", pqAtGenesis + "X_COMMITTEE_COUNTS: [a]\n", ""},
 		{"not a list", pqAtGenesis + "X_COMMITTEE_COUNTS: 4\n", ""},
-		{"pq fork after genesis", allForksBeforePQAtGenesis + "PQ_FORK_EPOCH: 1\nX_COMMITTEE_COUNTS: [1]\n", "PQ_FORK_EPOCH"},
-		{"pq fork unscheduled", allForksBeforePQAtGenesis + "X_COMMITTEE_COUNTS: [1]\n", "PQ_FORK_EPOCH"},
+		{"pq fork after genesis", allForksBeforePQAtGenesis + "IZAR_FORK_EPOCH: 1\nX_COMMITTEE_COUNTS: [1]\n", "IZAR_FORK_EPOCH"},
+		{"pq fork unscheduled", allForksBeforePQAtGenesis + "X_COMMITTEE_COUNTS: [1]\n", "IZAR_FORK_EPOCH"},
 		{"zero cap", pqAtGenesis + "X_MAX_COMMITTEE_COUNT_PER_SLOT: 0\n", "X_MAX_COMMITTEE_COUNT_PER_SLOT"},
 		{"cap above preset", pqAtGenesis + "X_MAX_COMMITTEE_COUNT_PER_SLOT: 17\n", "MAX_COMMITTEES_PER_SLOT_PQ"},
 	} {
@@ -145,7 +145,7 @@ func TestCommitteeCountPerSlotRotation(t *testing.T) {
 	for _, tc := range []struct{ epoch, want uint64 }{
 		{0, 16}, {7, 16}, {8, 8}, {15, 8}, {16, 4}, {24, 2}, {32, 1}, {39, 1}, {40, 16}, {48, 8},
 	} {
-		require.Equal(t, tc.want, cfg.CommitteeCountPerSlot(PQVersion, tc.epoch, activeValidators), "epoch %d", tc.epoch)
+		require.Equal(t, tc.want, cfg.CommitteeCountPerSlot(IzarVersion, tc.epoch, activeValidators), "epoch %d", tc.epoch)
 	}
 	require.Equal(t, uint64(64), cfg.CommitteeCountPerSlot(GloasVersion, 32, 64*32*128))
 }
@@ -156,7 +156,7 @@ func TestCommitteeCountPerSlotStaticCap(t *testing.T) {
 	} {
 		cfg := MainnetBeaconConfig
 		cfg.XMaxCommitteeCountPerSlot = tc.maxCount
-		require.Equal(t, tc.want, cfg.CommitteeCountPerSlot(PQVersion, 5, tc.activeValidators), "%d validators, cap %d", tc.activeValidators, tc.maxCount)
+		require.Equal(t, tc.want, cfg.CommitteeCountPerSlot(IzarVersion, 5, tc.activeValidators), "%d validators, cap %d", tc.activeValidators, tc.maxCount)
 	}
 }
 
@@ -191,7 +191,7 @@ func TestAttestationSubnetCountAtEpoch(t *testing.T) {
 	network := NetworkConfigs[chainspec.MainnetChainID]
 	cfg := MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 1, 5
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 1, 5
 	require.Equal(t, network.AttestationSubnetCount, cfg.AttestationSubnetCountAtEpoch(4, &network))
 	require.Equal(t, uint64(16), cfg.AttestationSubnetCountAtEpoch(5, &network))
 }

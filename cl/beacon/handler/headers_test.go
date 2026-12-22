@@ -222,7 +222,7 @@ func TestGetHeaderByRootUsesImportedBlockBeforePersistence(t *testing.T) {
 
 func TestGetHeaderByRootKeepsXMSSSignatureOfImportedBlock(t *testing.T) {
 	_, blocks, _, _, _, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
-	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.PQVersion)
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.IzarVersion)
 	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
 	block.XMSSSignature = bytes.Repeat([]byte{0x5a}, clparams.XMSSSignatureSize)
 	root, err := block.Block.HashSSZ()

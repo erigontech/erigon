@@ -203,7 +203,7 @@ func TestHandleEndpointStateSSZ(t *testing.T) {
 				st.SetLatestExecutionPayloadHeader(cltypes.NewEth1Header(version))
 			}
 			v := solid.NewValidator()
-			if version >= clparams.PQVersion {
+			if version >= clparams.IzarVersion {
 				v = solid.NewValidatorPQ()
 			}
 			v.SetEffectiveBalance(32_000_000_000)

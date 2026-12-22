@@ -99,7 +99,7 @@ func VerifyBlockSignature(s abstract.BeaconState, block *cltypes.SignedBeaconBlo
 	if err != nil {
 		return false, err
 	}
-	if block.Version() >= clparams.PQVersion {
+	if block.Version() >= clparams.IzarVersion {
 		return pq.XMSSVerify(proposer.XMSSPublicKey(), pq.SigningMessage(sigRoot), block.XMSSSignature) == nil, nil
 	}
 	pk := proposer.PublicKey()

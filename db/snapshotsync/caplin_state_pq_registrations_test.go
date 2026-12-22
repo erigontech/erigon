@@ -177,7 +177,7 @@ func TestDumpPQRegistrationsAllowsEmptyPreForkRange(t *testing.T) {
 
 func TestDumpPQRegistrationsRequiresNoRowsFromPQFork(t *testing.T) {
 	cfg := hezeAtSlot4Config()
-	cfg.PQForkEpoch = pqDump / cfg.SlotsPerEpoch
+	cfg.IzarForkEpoch = pqDump / cfg.SlotsPerEpoch
 	require.Len(t, dumpPQRegistrationsTestRange(t, cfg, map[uint64][]byte{4: pqFullRow}, pqRange), 1)
 }
 

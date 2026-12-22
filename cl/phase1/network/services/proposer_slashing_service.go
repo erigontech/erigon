@@ -135,7 +135,7 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 			if err != nil {
 				return fmt.Errorf("unable to compute signing root: %w", err)
 			}
-			if state.Version() >= clparams.PQVersion {
+			if state.Version() >= clparams.IzarVersion {
 				if err := pq.XMSSVerify(proposer.XMSSPublicKey(), pq.SigningMessage(signingRoot), signedHeader.XMSSSignature); err != nil {
 					return fmt.Errorf("proposer slashing: %w", err)
 				}

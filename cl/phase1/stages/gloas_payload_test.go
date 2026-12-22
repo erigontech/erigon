@@ -1582,7 +1582,7 @@ func TestVerifyAnchorEnvelopeSignature(t *testing.T) {
 func TestVerifyAnchorEnvelopeSignaturePQ(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
 	slot := cfg.SlotsPerEpoch
 
 	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{1}, 0, 0)
@@ -1594,15 +1594,15 @@ func TestVerifyAnchorEnvelopeSignaturePQ(t *testing.T) {
 	copy(pubkey[8:], xmssPubkey[:])
 
 	st := state2.New(&cfg)
-	st.SetVersion(clparams.PQVersion)
-	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.PQForkVersion))
+	st.SetVersion(clparams.IzarVersion)
+	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.IzarForkVersion))
 	st.SetFork(&cltypes.Fork{PreviousVersion: pqForkVersion, CurrentVersion: pqForkVersion})
 	require.NoError(t, st.SetSlot(slot))
 	proposer := solid.NewValidatorPQ()
 	proposer.SetPublicKey(pubkey)
 	require.NoError(t, st.AddValidator(proposer, cfg.MaxEffectiveBalance))
 
-	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, clparams.PQVersion)
+	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, clparams.IzarVersion)
 	envelope.BuilderIndex = clparams.BuilderIndexSelfBuild
 	envelope.Payload.SlotNumber = slot
 	domain, err := st.GetDomain(cfg.DomainBeaconBuilder, state2.GetEpochAtSlot(&cfg, slot))

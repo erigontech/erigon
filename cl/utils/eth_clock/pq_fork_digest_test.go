@@ -55,5 +55,5 @@ func TestPQGenesisForkIdMatchesBootnodeENR(t *testing.T) {
 
 	version, err := clock.StateVersionByForkDigest(digest)
 	require.NoError(t, err)
-	require.Equal(t, clparams.PQVersion, version)
+	require.Equal(t, clparams.IzarVersion, version)
 }

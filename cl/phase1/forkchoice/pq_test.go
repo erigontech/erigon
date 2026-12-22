@@ -38,14 +38,14 @@ import (
 func pqTestConfig() *clparams.BeaconChainConfig {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
 	return &cfg
 }
 
 func TestCheckpointStateCommitteeCountPQCap(t *testing.T) {
 	pqCfg := pqTestConfig()
 	preCfg := *pqCfg
-	preCfg.PQForkEpoch = clparams.MainnetBeaconConfig.FarFutureEpoch
+	preCfg.IzarForkEpoch = clparams.MainnetBeaconConfig.FarFutureEpoch
 	activeValidators := pqCfg.MaxCommitteesPerSlot * pqCfg.SlotsPerEpoch * pqCfg.TargetCommitteeSize
 
 	pre := &checkpointState{beaconConfig: &preCfg, epoch: 1}
@@ -146,7 +146,7 @@ func newXMSSTestKey(t *testing.T) (*leanpq.XmssSecretKey, common.Bytes48) {
 func TestVerifyEnvelopeSignaturePQ(t *testing.T) {
 	const slot = 3
 	key, pubkey := newXMSSTestKey(t)
-	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(pqTestConfig(), clparams.PQVersion)
+	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(pqTestConfig(), clparams.IzarVersion)
 	envelope.Payload.SlotNumber = slot
 	domain := common.Hash{0xd2}
 	signingRoot, err := fork.ComputeSigningRoot(envelope, domain[:])
@@ -193,7 +193,7 @@ func TestTargetAggregationCommitteeUsesCheckpointState(t *testing.T) {
 	target := solid.Checkpoint{Epoch: 3, Root: common.Hash{0xa1}}
 	store := newPQAttestationTestStore(t, solid.Checkpoint{Epoch: 1, Root: common.Hash{0xb1}})
 	baseState := state.New(cfg)
-	baseState.SetVersion(clparams.PQVersion)
+	baseState.SetVersion(clparams.IzarVersion)
 	require.NoError(t, baseState.SetSlot(target.Epoch*cfg.SlotsPerEpoch))
 	window := solid.NewAggregationCommitteeWindow(int((2 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
 	for i := range window.Length() {

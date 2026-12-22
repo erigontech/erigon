@@ -729,8 +729,8 @@ type BeaconChainConfig struct {
 	GloasForkEpoch       uint64            `yaml:"GLOAS_FORK_EPOCH" spec:"true" json:"GLOAS_FORK_EPOCH,string"`         // GloasForkEpoch is used to represent the assigned fork epoch for Gloas (Glamsterdam).
 	HezeForkVersion      ConfigForkVersion `yaml:"HEZE_FORK_VERSION" spec:"true" json:"HEZE_FORK_VERSION"`              // HezeForkVersion is used to represent the fork version for Heze.
 	HezeForkEpoch        uint64            `yaml:"HEZE_FORK_EPOCH" spec:"true" json:"HEZE_FORK_EPOCH,string"`           // HezeForkEpoch is used to represent the assigned fork epoch for Heze.
-	PQForkVersion        ConfigForkVersion `yaml:"PQ_FORK_VERSION" spec:"true" json:"PQ_FORK_VERSION"`
-	PQForkEpoch          uint64            `yaml:"PQ_FORK_EPOCH" spec:"true" json:"PQ_FORK_EPOCH,string"`
+	IzarForkVersion      ConfigForkVersion `yaml:"IZAR_FORK_VERSION" spec:"true" json:"IZAR_FORK_VERSION"`
+	IzarForkEpoch        uint64            `yaml:"IZAR_FORK_EPOCH" spec:"true" json:"IZAR_FORK_EPOCH,string"`
 
 	ForkVersionSchedule map[common.Bytes4]VersionScheduleEntry `json:"-"` // Schedule of fork epochs by version.
 
@@ -967,7 +967,7 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 		b.FuluForkEpoch,
 		b.GloasForkEpoch,
 		b.HezeForkEpoch,
-		b.PQForkEpoch,
+		b.IzarForkEpoch,
 	}
 	stateVersion := Phase0Version
 	for _, forkEpoch := range forkEpochList {
@@ -993,8 +993,8 @@ func (b *BeaconChainConfig) ForkSchemaMatchesSlot(slot uint64, decodedVersion St
 // bodySchema returns the first fork of the body layout that v uses.
 func bodySchema(v StateVersion) StateVersion {
 	switch {
-	case v == PQVersion:
-		return PQVersion
+	case v == IzarVersion:
+		return IzarVersion
 	case v.IsHezeLineage():
 		return HezeVersion
 	case v >= GloasVersion:
@@ -1067,7 +1067,7 @@ func configForkSchedule(b *BeaconChainConfig) map[common.Bytes4]VersionScheduleE
 	add(b.FuluForkVersion, b.FuluForkEpoch, FuluVersion)
 	add(b.GloasForkVersion, b.GloasForkEpoch, GloasVersion)
 	add(b.HezeForkVersion, b.HezeForkEpoch, HezeVersion)
-	add(b.PQForkVersion, b.PQForkEpoch, PQVersion)
+	add(b.IzarForkVersion, b.IzarForkEpoch, IzarVersion)
 	return fvs
 }
 
@@ -1244,8 +1244,8 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	GloasForkEpoch:       math.MaxUint64,
 	HezeForkVersion:      0x08000000,
 	HezeForkEpoch:        math.MaxUint64,
-	PQForkVersion:        0xe0000000,
-	PQForkEpoch:          math.MaxUint64,
+	IzarForkVersion:      0x09000000,
+	IzarForkEpoch:        math.MaxUint64,
 
 	// New values introduced in Altair hard fork 1.
 	// Participation flag indices.
@@ -1440,7 +1440,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		{"FULU_FORK_EPOCH", &beaconCfg.FuluForkEpoch, beaconCfg.FuluForkVersion},
 		{"GLOAS_FORK_EPOCH", &beaconCfg.GloasForkEpoch, beaconCfg.GloasForkVersion},
 		{"HEZE_FORK_EPOCH", &beaconCfg.HezeForkEpoch, beaconCfg.HezeForkVersion},
-		{"PQ_FORK_EPOCH", &beaconCfg.PQForkEpoch, beaconCfg.PQForkVersion},
+		{"IZAR_FORK_EPOCH", &beaconCfg.IzarForkEpoch, beaconCfg.IzarForkVersion},
 	}
 	prevKey, prevEpoch, unscheduledKey := "", uint64(0), ""
 	type versionUse struct {
@@ -1496,8 +1496,8 @@ func (b *BeaconChainConfig) validateCommitteeCounts() error {
 	if b.XMaxCommitteeCountPerSlot < 1 || b.XMaxCommitteeCountPerSlot > b.MaxCommitteesPerSlotPQ {
 		return fmt.Errorf("X_MAX_COMMITTEE_COUNT_PER_SLOT is %d: it must be between 1 and MAX_COMMITTEES_PER_SLOT_PQ (%d)", b.XMaxCommitteeCountPerSlot, b.MaxCommitteesPerSlotPQ)
 	}
-	if len(b.XCommitteeCounts) > 0 && b.PQForkEpoch != 0 {
-		return fmt.Errorf("X_COMMITTEE_COUNTS is set: PQ_FORK_EPOCH (%d) must be the genesis epoch", b.PQForkEpoch)
+	if len(b.XCommitteeCounts) > 0 && b.IzarForkEpoch != 0 {
+		return fmt.Errorf("X_COMMITTEE_COUNTS is set: IZAR_FORK_EPOCH (%d) must be the genesis epoch", b.IzarForkEpoch)
 	}
 	for i, count := range b.XCommitteeCounts {
 		if count == 0 || count&(count-1) != 0 {
@@ -1514,7 +1514,7 @@ func (b *BeaconChainConfig) validateCommitteeCounts() error {
 }
 
 func (b *BeaconChainConfig) AttestationSubnetCountAtEpoch(epoch uint64, network *NetworkConfig) uint64 {
-	if b.GetCurrentStateVersion(epoch) >= PQVersion {
+	if b.GetCurrentStateVersion(epoch) >= IzarVersion {
 		return b.AttestationSubnetCountPQ
 	}
 	return network.AttestationSubnetCount
@@ -1523,7 +1523,7 @@ func (b *BeaconChainConfig) AttestationSubnetCountAtEpoch(epoch uint64, network 
 // CommitteeCountPerSlot implements get_committee_count_per_slot for a state of version at epoch.
 func (b *BeaconChainConfig) CommitteeCountPerSlot(version StateVersion, epoch, activeValidators uint64) uint64 {
 	maxCommittees := b.MaxCommitteesPerSlot
-	if version >= PQVersion {
+	if version >= IzarVersion {
 		if len(b.XCommitteeCounts) > 0 {
 			return b.XCommitteeCounts[epoch/committeeCountStageEpochs%uint64(len(b.XCommitteeCounts))]
 		}
@@ -1869,7 +1869,7 @@ func (b *BeaconChainConfig) GetMinSlashingPenaltyQuotient(version StateVersion) 
 		return b.MinSlashingPenaltyQuotientBellatrix
 	case DenebVersion:
 		return b.MinSlashingPenaltyQuotientBellatrix
-	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, PQVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, IzarVersion:
 		return b.MinSlashingPenaltyQuotientElectra
 	default:
 		panic("not implemented")
@@ -1889,7 +1889,7 @@ func (b *BeaconChainConfig) GetProportionalSlashingMultiplier(version StateVersi
 		return b.ProportionalSlashingMultiplier
 	case AltairVersion:
 		return b.ProportionalSlashingMultiplierAltair
-	case BellatrixVersion, CapellaVersion, DenebVersion, ElectraVersion, FuluVersion, GloasVersion, HezeVersion, PQVersion:
+	case BellatrixVersion, CapellaVersion, DenebVersion, ElectraVersion, FuluVersion, GloasVersion, HezeVersion, IzarVersion:
 		return b.ProportionalSlashingMultiplierBellatrix
 	default:
 		panic("not implemented")
@@ -1908,7 +1908,7 @@ func (b *BeaconChainConfig) GetPenaltyQuotient(version StateVersion) uint64 {
 		return b.InactivityPenaltyQuotientBellatrix
 	case DenebVersion:
 		return b.InactivityPenaltyQuotientBellatrix
-	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, PQVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, IzarVersion:
 		return b.InactivityPenaltyQuotientBellatrix
 	default:
 		panic("not implemented")
@@ -1949,7 +1949,7 @@ func (b *BeaconChainConfig) MaxEffectiveBalanceForVersion(version StateVersion) 
 	switch version {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.MaxEffectiveBalance
-	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, PQVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, IzarVersion:
 		return b.MaxEffectiveBalanceElectra
 	default:
 		panic("invalid version")
@@ -1960,7 +1960,7 @@ func (b *BeaconChainConfig) MaxBlobsPerBlockByVersion(v StateVersion) uint64 {
 	switch v {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.MaxBlobsPerBlock
-	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, PQVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, IzarVersion:
 		return b.MaxBlobsPerBlockElectra
 	}
 	panic("invalid version")
@@ -1990,7 +1990,7 @@ func (b *BeaconChainConfig) BlobSidecarSubnetCountByVersion(v StateVersion) uint
 	switch v {
 	case Phase0Version, AltairVersion, BellatrixVersion, CapellaVersion, DenebVersion:
 		return b.BlobSidecarSubnetCount
-	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, PQVersion:
+	case ElectraVersion, FuluVersion, GloasVersion, HezeVersion, IzarVersion:
 		return b.BlobSidecarSubnetCountElectra
 	}
 	panic("invalid version")
@@ -2016,8 +2016,8 @@ func (b *BeaconChainConfig) GetForkVersionByVersion(v StateVersion) uint32 {
 		return uint32(b.GloasForkVersion)
 	case HezeVersion:
 		return uint32(b.HezeForkVersion)
-	case PQVersion:
-		return uint32(b.PQForkVersion)
+	case IzarVersion:
+		return uint32(b.IzarForkVersion)
 	}
 	panic("invalid version")
 }
@@ -2042,8 +2042,8 @@ func (b *BeaconChainConfig) GetForkEpochByVersion(v StateVersion) uint64 {
 		return b.GloasForkEpoch
 	case HezeVersion:
 		return b.HezeForkEpoch
-	case PQVersion:
-		return b.PQForkEpoch
+	case IzarVersion:
+		return b.IzarForkEpoch
 	}
 	panic("invalid version")
 }

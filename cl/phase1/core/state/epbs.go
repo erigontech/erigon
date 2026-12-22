@@ -396,7 +396,7 @@ func ApplyBuilderDepositRequest(s abstract.BeaconState, request *solid.BuilderDe
 	if !IsBuilderWithdrawalCredential(request.WithdrawalCredentials, s.BeaconConfig()) {
 		return nil
 	}
-	isPQ := s.Version() >= clparams.PQVersion
+	isPQ := s.Version() >= clparams.IzarVersion
 	pubkey := request.PubKey
 	if isPQ {
 		xmssPubkey := ComputeDepositPubkey(request.PubKey)

@@ -404,7 +404,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 			if s.validatorVotes.seen(validatorIndex, targetEpoch) {
 				return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
 			}
-			if clVersion >= clparams.PQVersion {
+			if clVersion >= clparams.IzarVersion {
 				return verifyAttestationXMSS(s.syncedDataManager, s.beaconCfg, data, validatorIndex, att.SingleAttestation.XMSSSignature)
 			}
 			pubKey, signingRoot, err := attestationSignatureData(
@@ -526,7 +526,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		return fmt.Errorf("invalid finalized checkpoint %w", ErrIgnore)
 	}
 
-	if clVersion >= clparams.PQVersion {
+	if clVersion >= clparams.IzarVersion {
 		return s.processPQAttestation(vIndex, att)
 	}
 

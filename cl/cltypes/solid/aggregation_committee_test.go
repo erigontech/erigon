@@ -40,7 +40,7 @@ const (
 func TestAggregationCommitteesSSZ(t *testing.T) {
 	enc := hexutil.MustDecode(aggregationCommitteesSSZ)
 	c := &AggregationCommittees{}
-	require.NoError(t, c.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, c.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	require.Equal(t, [][]uint64{{1, 2, 3, 4}, {9}, {}}, c.Committees)
 	require.Equal(t, len(enc), c.EncodingSizeSSZ())
 
@@ -53,7 +53,7 @@ func TestAggregationCommitteesSSZ(t *testing.T) {
 	require.Equal(t, common.HexToHash(aggregationCommitteesRoot), common.Hash(root))
 
 	empty := &AggregationCommittees{}
-	require.NoError(t, empty.DecodeSSZ(nil, int(clparams.PQVersion)))
+	require.NoError(t, empty.DecodeSSZ(nil, int(clparams.IzarVersion)))
 	require.Zero(t, empty.EncodingSizeSSZ())
 	root, err = empty.HashSSZ()
 	require.NoError(t, err)
@@ -69,7 +69,7 @@ func TestAggregationCommitteesRejectsBadOffsets(t *testing.T) {
 		"partial index":     "0x0400000001",
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.Error(t, (&AggregationCommittees{}).DecodeSSZ(hexutil.MustDecode(enc), int(clparams.PQVersion)))
+			require.Error(t, (&AggregationCommittees{}).DecodeSSZ(hexutil.MustDecode(enc), int(clparams.IzarVersion)))
 		})
 	}
 }
@@ -96,7 +96,7 @@ func TestAggregationCommitteeWindowSSZ(t *testing.T) {
 	require.Equal(t, common.HexToHash(aggregationWindowRoot), common.Hash(root))
 
 	decoded := NewAggregationCommitteeWindow(96)
-	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	root, err = decoded.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, common.HexToHash(aggregationWindowRoot), common.Hash(root))

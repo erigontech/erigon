@@ -83,7 +83,7 @@ func TestSignedBeaconBlockPQJSONRoundTrip(t *testing.T) {
 	enc, err := json.Marshal(block)
 	require.NoError(t, err)
 
-	decoded := NewSignedBeaconBlock(cfg, clparams.PQVersion)
+	decoded := NewSignedBeaconBlock(cfg, clparams.IzarVersion)
 	require.NoError(t, json.Unmarshal(enc, decoded))
 	got, err := decoded.EncodeSSZ(nil)
 	require.NoError(t, err)
@@ -93,7 +93,7 @@ func TestSignedBeaconBlockPQJSONRoundTrip(t *testing.T) {
 	body["voluntary_exits"] = []any{}
 	enc, err = json.Marshal(body)
 	require.NoError(t, err)
-	require.ErrorContains(t, json.Unmarshal(enc, NewBeaconBody(cfg, clparams.PQVersion)), "removed field voluntary_exits")
+	require.ErrorContains(t, json.Unmarshal(enc, NewBeaconBody(cfg, clparams.IzarVersion)), "removed field voluntary_exits")
 }
 
 func TestVRFProofJSON(t *testing.T) {
@@ -110,7 +110,7 @@ func TestVRFProofJSON(t *testing.T) {
 }
 
 func TestSignedExecutionPayloadEnvelopePQJSON(t *testing.T) {
-	env := NewSignedExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig, clparams.PQVersion)
+	env := NewSignedExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig, clparams.IzarVersion)
 	env.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 5)
 	got := toJSONMap(t, env)
 	require.Len(t, env.XMSSSignature, clparams.XMSSSignatureSize)
@@ -121,7 +121,7 @@ func TestSignedExecutionPayloadEnvelopePQJSON(t *testing.T) {
 // PQ envelope JSON decodes to the same envelope, with the XMSS signature and the PQ request lists.
 func TestSignedExecutionPayloadEnvelopePQJSONRoundTrip(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
-	env := NewSignedExecutionPayloadEnvelope(cfg, clparams.PQVersion)
+	env := NewSignedExecutionPayloadEnvelope(cfg, clparams.IzarVersion)
 	env.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 5)
 	requests := env.Message.ExecutionRequests
 	requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Bytes40{1}, VrfRoot: common.Bytes40{2}})
@@ -132,7 +132,7 @@ func TestSignedExecutionPayloadEnvelopePQJSONRoundTrip(t *testing.T) {
 	enc, err := json.Marshal(env)
 	require.NoError(t, err)
 
-	decoded := NewSignedExecutionPayloadEnvelope(cfg, clparams.PQVersion)
+	decoded := NewSignedExecutionPayloadEnvelope(cfg, clparams.IzarVersion)
 	require.NoError(t, json.Unmarshal(enc, decoded))
 	got, err := decoded.EncodeSSZ(nil)
 	require.NoError(t, err)
@@ -144,7 +144,7 @@ func TestSignedExecutionPayloadEnvelopePQJSONRoundTrip(t *testing.T) {
 func TestBlockContentsPQJSON(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	block := newPQTestBlock(t)
-	env := NewSignedExecutionPayloadEnvelope(cfg, clparams.PQVersion)
+	env := NewSignedExecutionPayloadEnvelope(cfg, clparams.IzarVersion)
 	contents := NewGloasBlockContents(cfg, 0)
 	contents.Block, contents.ExecutionPayloadEnvelope = block.Block, env.Message
 
@@ -160,11 +160,11 @@ func TestPQSignedMessagesJSON(t *testing.T) {
 	xmss := hexutil.Encode(pqFill(clparams.XMSSSignatureSize, 0x90))
 
 	header := &SignedBeaconBlockHeader{}
-	require.NoError(t, header.DecodeSSZ(pqSignedHeaderSSZ(0xD0), int(clparams.PQVersion)))
+	require.NoError(t, header.DecodeSSZ(pqSignedHeaderSSZ(0xD0), int(clparams.IzarVersion)))
 	require.Equal(t, xmss, toJSONMap(t, header)["signature"])
 
 	slashing := &ProposerSlashing{}
-	require.NoError(t, slashing.DecodeSSZ(append(pqSignedHeaderSSZ(0xD0), pqSignedHeaderSSZ(0xE0)...), int(clparams.PQVersion)))
+	require.NoError(t, slashing.DecodeSSZ(append(pqSignedHeaderSSZ(0xD0), pqSignedHeaderSSZ(0xE0)...), int(clparams.IzarVersion)))
 	got := toJSONMap(t, slashing)
 	require.Equal(t, xmss, got["signed_header_1"].(map[string]any)["signature"])
 	require.Equal(t, xmss, got["signed_header_2"].(map[string]any)["signature"])
@@ -172,7 +172,7 @@ func TestPQSignedMessagesJSON(t *testing.T) {
 	enc := binary.LittleEndian.AppendUint32(nil, 4+clparams.XMSSSignatureSize)
 	enc = append(append(enc, pqFill(clparams.XMSSSignatureSize, 0x90)...), pqAggregateAndProofSSZ()...)
 	aggregate := &SignedAggregateAndProof{}
-	require.NoError(t, aggregate.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, aggregate.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	got = toJSONMap(t, aggregate)
 	require.Equal(t, xmss, got["signature"])
 	message := got["message"].(map[string]any)
@@ -181,7 +181,7 @@ func TestPQSignedMessagesJSON(t *testing.T) {
 	aggregateJSON, err := json.Marshal(aggregate)
 	require.NoError(t, err)
 	decodedAggregate := &SignedAggregateAndProof{}
-	decodedAggregate.SetVersion(clparams.PQVersion)
+	decodedAggregate.SetVersion(clparams.IzarVersion)
 	require.NoError(t, json.Unmarshal(aggregateJSON, decodedAggregate))
 	reencoded, err := decodedAggregate.EncodeSSZ(nil)
 	require.NoError(t, err)
@@ -191,7 +191,7 @@ func TestPQSignedMessagesJSON(t *testing.T) {
 	enc = binary.LittleEndian.AppendUint64(append(enc, pqFill(32, 0xA0)...), 11)
 	enc = append(append(enc, 1, 0), pqFill(clparams.XMSSSignatureSize, 0x90)...)
 	payloadAttestation := &PayloadAttestationMessage{}
-	require.NoError(t, payloadAttestation.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, payloadAttestation.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	require.Equal(t, xmss, toJSONMap(t, payloadAttestation)["signature"])
 
 	enc = binary.LittleEndian.AppendUint64(pqFill(32, 0xB0), 100)
@@ -199,13 +199,13 @@ func TestPQSignedMessagesJSON(t *testing.T) {
 	enc = binary.LittleEndian.AppendUint64(append(enc, pqFill(20, 0xC0)...), 60_000_000)
 	enc = append(enc, pqFill(clparams.XMSSSignatureSize, 0x90)...)
 	preferences := &SignedProposerPreferences{}
-	require.NoError(t, preferences.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, preferences.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	require.Equal(t, xmss, toJSONMap(t, preferences)["signature"])
 }
 
 func TestAttesterSlashingPQJSON(t *testing.T) {
 	s := &AttesterSlashing{}
-	require.NoError(t, s.DecodeSSZStrict(hexutil.MustDecode(pqAttesterSlashingSSZ), int(clparams.PQVersion)))
+	require.NoError(t, s.DecodeSSZStrict(hexutil.MustDecode(pqAttesterSlashingSSZ), int(clparams.IzarVersion)))
 	got := toJSONMap(t, s)
 	for _, key := range []string{"attestation_1", "attestation_2"} {
 		requireJSONKeys(t, got[key], "attesting_indices", "data", "proof")

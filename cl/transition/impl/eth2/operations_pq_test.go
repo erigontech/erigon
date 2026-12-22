@@ -39,7 +39,7 @@ func newPQState(t *testing.T, slot uint64) *state.CachingBeaconState {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	s := state.New(&cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	require.NoError(t, s.SetSlot(slot))
 	return s
 }
@@ -62,7 +62,7 @@ func TestProcessRandaoPQMixesVRFSecret(t *testing.T) {
 func TestProcessExecutionPayloadBidPQSelfBuildSignature(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	newBlock := func() *cltypes.BeaconBlock {
-		block := cltypes.NewBeaconBlock(&cfg, clparams.PQVersion)
+		block := cltypes.NewBeaconBlock(&cfg, clparams.IzarVersion)
 		block.Slot = 1
 		signedBid := block.Body.SignedExecutionPayloadBid
 		signedBid.Message.Slot = 1
@@ -110,7 +110,7 @@ func TestProcessParentExecutionPayloadPQRejectsRequestsOfEmptyParent(t *testing.
 	cfg := clparams.MainnetBeaconConfig
 	s := newPQState(t, 2)
 	s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{BlockHash: common.Hash{1}})
-	block := cltypes.NewBeaconBlock(&cfg, clparams.PQVersion)
+	block := cltypes.NewBeaconBlock(&cfg, clparams.IzarVersion)
 	block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = common.Hash{2}
 	block.Body.ParentExecutionRequests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{})
 
@@ -139,7 +139,7 @@ func TestApplyParentExecutionPayloadPQRequestLimits(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newPQState(t, 2)
 			s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{})
-			requests := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.PQVersion)
+			requests := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.IzarVersion)
 			for range tc.limit + 1 {
 				tc.append(requests)
 			}
@@ -205,9 +205,9 @@ func TestProcessExecutionPayloadEnvelopePQVerifiesXMSSSignature(t *testing.T) {
 	validator := solid.NewValidatorPQ()
 	validator.SetPublicKey(pubkey)
 	require.NoError(t, s.AddValidator(validator, 0))
-	builders := solid.NewStaticListSSZ[*cltypes.Builder](64, cltypes.BuilderEncodingSize(clparams.PQVersion))
+	builders := solid.NewStaticListSSZ[*cltypes.Builder](64, cltypes.BuilderEncodingSize(clparams.IzarVersion))
 	builder := &cltypes.Builder{Pubkey: pubkey}
-	builder.SetStateVersion(clparams.PQVersion)
+	builder.SetStateVersion(clparams.IzarVersion)
 	builders.Append(builder)
 	s.SetBuilders(builders)
 	s.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: slot})
@@ -215,7 +215,7 @@ func TestProcessExecutionPayloadEnvelopePQVerifiesXMSSSignature(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, builderIndex := range []uint64{clparams.BuilderIndexSelfBuild, 0} {
-		envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, clparams.PQVersion)}
+		envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, clparams.IzarVersion)}
 		envelope.Message.BuilderIndex = builderIndex
 		envelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(nil)
 		signingRoot, err := fork.ComputeSigningRoot(envelope.Message, domain)

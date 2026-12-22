@@ -506,7 +506,7 @@ func (imp *impl) ProcessExecutionPayloadBid(s abstract.BeaconState, block cltype
 		if amount != 0 {
 			return invalidExecutionPayloadBid("processExecutionPayloadBid: self-build bid must have zero value")
 		}
-		if s.Version() >= clparams.PQVersion {
+		if s.Version() >= clparams.IzarVersion {
 			if !bytes.Equal(signedBid.XMSSSignature, make([]byte, clparams.XMSSSignatureSize)) {
 				return invalidExecutionPayloadBid("processExecutionPayloadBid: self-build bid must have zero signature")
 			}
@@ -1162,7 +1162,7 @@ func (imp *impl) ProcessAttestations(
 	}
 	var valid bool
 	// From PQ, attestations carry no signature.
-	if imp.FullValidation && s.Version() < clparams.PQVersion {
+	if imp.FullValidation && s.Version() < clparams.IzarVersion {
 		start := time.Now()
 		valid, err = verifyAttestations(s, attestations, attestingIndiciesSet)
 		if err != nil {
@@ -1614,7 +1614,7 @@ func (imp *impl) ProcessRandao(s abstract.BeaconState, reveal []byte, proposerIn
 	epoch := state.Epoch(s)
 	randaoMixes := s.GetRandaoMixes(epoch)
 	index := int(epoch % s.BeaconConfig().EpochsPerHistoricalVector)
-	if s.Version() >= clparams.PQVersion {
+	if s.Version() >= clparams.IzarVersion {
 		if len(reveal) != clparams.VRFProofSize {
 			return fmt.Errorf("ProcessRandao: VRF proof has %d bytes, want %d", len(reveal), clparams.VRFProofSize)
 		}
@@ -1748,7 +1748,7 @@ func (imp *impl) ProcessDepositRequest(s abstract.BeaconState, depositRequest *s
 			s.SetDepositRequestsStartIndex(depositRequest.Index)
 		}
 	}
-	if s.Version() >= clparams.PQVersion {
+	if s.Version() >= clparams.IzarVersion {
 		pubkey := state.ComputeDepositPubkey(depositRequest.PubKey)
 		if preregistration := state.GetValidatorPreregistration(s, pubkey); preregistration != nil {
 			if depositRequest.WithdrawalCredentials != preregistration.WithdrawalCredentials ||
@@ -1852,7 +1852,7 @@ func (imp *impl) ProcessBuilderExitRequest(s abstract.BeaconState, req *solid.Bu
 		return errors.New("ProcessBuilderExitRequest: nil request")
 	}
 	pubkey := req.PubKey
-	if s.Version() >= clparams.PQVersion {
+	if s.Version() >= clparams.IzarVersion {
 		pubkey = state.PadXMSSPubkey(state.RequestXMSSPubkey(req.PubKey))
 	}
 	builderIndex, ok := state.BuilderIndexByPubkey(s, pubkey)

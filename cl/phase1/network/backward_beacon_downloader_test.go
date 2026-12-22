@@ -157,7 +157,7 @@ func TestValidateBackfilledGloasEnvelopeSignature(t *testing.T) {
 func TestValidateBackfilledPQEnvelopeSignature(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
 	envelopeSlot := 2 * cfg.SlotsPerEpoch
 
 	key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{1}, 0, 0)
@@ -169,16 +169,16 @@ func TestValidateBackfilledPQEnvelopeSignature(t *testing.T) {
 	copy(pubkey[8:], xmssPubkey[:])
 
 	anchorState := state.New(&cfg)
-	anchorState.SetVersion(clparams.PQVersion)
+	anchorState.SetVersion(clparams.IzarVersion)
 	require.NoError(t, anchorState.SetSlot(envelopeSlot+cfg.SlotsPerEpoch))
 	anchorState.SetGenesisValidatorsRoot(common.HexToHash("0x01"))
 	proposer := solid.NewValidatorPQ()
 	proposer.SetPublicKey(pubkey)
 	require.NoError(t, anchorState.AddValidator(proposer, cfg.MaxEffectiveBalance))
 
-	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.PQVersion)
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.IzarVersion)
 	block.Block.Slot = envelopeSlot
-	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, clparams.PQVersion)
+	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, clparams.IzarVersion)
 	envelope.BuilderIndex = clparams.BuilderIndexSelfBuild
 	envelope.Payload.SlotNumber = envelopeSlot
 	domain, err := fork.ComputeDomainAtEpoch(&cfg, cfg.DomainBeaconBuilder, state.GetEpochAtSlot(&cfg, envelopeSlot), anchorState.GenesisValidatorsRoot())

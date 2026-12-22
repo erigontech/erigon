@@ -100,7 +100,7 @@ func (t *dataColumnSidecarTestSuite) SetupTest() {
 		FuluForkEpoch:           0,
 		GloasForkEpoch:          100000,
 		HezeForkEpoch:           math.MaxUint64,
-		PQForkEpoch:             math.MaxUint64,
+		IzarForkEpoch:           math.MaxUint64,
 		MaxBlobsPerBlockElectra: 9,
 		SecondsPerSlot:          12,
 	}

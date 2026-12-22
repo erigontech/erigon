@@ -44,7 +44,7 @@ func GetValidatorFromDeposit(s abstract.BeaconState, pubkey [48]byte, withdrawal
 	version := s.Version()
 
 	validator := solid.NewValidator()
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		validator = solid.NewValidatorPQ()
 	}
 	validator.SetPublicKey(pubkey)
@@ -184,7 +184,7 @@ func QueueExcessActiveBalance(s abstract.BeaconState, vindex uint64, validator s
 			Amount:                excessBalance,
 			Slot:                  s.BeaconConfig().GenesisSlot,
 		}
-		if s.Version() < clparams.PQVersion {
+		if s.Version() < clparams.IzarVersion {
 			deposit.Signature = bls.InfiniteSignature
 		}
 		s.AppendPendingDeposit(deposit)
@@ -229,7 +229,7 @@ func IsAttestationSameSlot(s abstract.BeaconState, data *solid.AttestationData) 
 }
 
 func MinAttestationInclusionDelay(s abstract.BeaconState) uint64 {
-	if s.Version() >= clparams.PQVersion {
+	if s.Version() >= clparams.IzarVersion {
 		return s.BeaconConfig().MinAttestationInclusionDelayPQ
 	}
 	return s.BeaconConfig().MinAttestationInclusionDelay

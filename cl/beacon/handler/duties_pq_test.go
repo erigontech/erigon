@@ -49,8 +49,8 @@ func pqDutiesState(t *testing.T) *state.CachingBeaconState {
 	t.Helper()
 	cfg := pqConfig()
 	s := state.New(cfg)
-	s.SetVersion(clparams.PQVersion)
-	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.PQForkVersion))
+	s.SetVersion(clparams.IzarVersion)
+	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.IzarForkVersion))
 	s.SetFork(&cltypes.Fork{PreviousVersion: pqForkVersion, CurrentVersion: pqForkVersion})
 	for i := range 256 {
 		v := solid.NewValidatorPQ()

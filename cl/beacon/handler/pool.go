@@ -314,7 +314,7 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 	}
 
 	itemBytes := uint64(singleAttestationJSONBytes)
-	if clVersion >= clparams.PQVersion {
+	if clVersion >= clparams.IzarVersion {
 		itemBytes += 2 * clparams.XMSSSignatureSize
 	}
 	req, err := decodeVersionedPoolJSONList[solid.SingleAttestation](w, r, maxAttestationsPerSlot(a.beaconChainCfg), itemBytes, clVersion)
@@ -657,7 +657,7 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 		}
-		if version >= clparams.PQVersion {
+		if version >= clparams.IzarVersion {
 			// A PQ aggregate carries a proof of up to MAX_STARK_PROOF_SIZE bytes: bound the hex request like the SSZ one.
 			maxBytes = poolJSONOverhead + 2*maxAggregateAndProofsSSZSize
 		}

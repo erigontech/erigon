@@ -1611,7 +1611,7 @@ func TestDumpEnvelopeRejectsMismatchedNestedVersions(t *testing.T) {
 	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig}
 	root := common.HexToHash("0x1234")
 	addEnvelopeTestBlock(f, root, 1)
-	envelope := testEnvelopeWithVersion(root, []byte{1}, clparams.PQVersion)
+	envelope := testEnvelopeWithVersion(root, []byte{1}, clparams.IzarVersion)
 	envelope.Message.ExecutionRequests = cltypes.NewExecutionRequestsWithVersion(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
 
 	require.ErrorContains(t, f.DumpEnvelopeOnDisk(root, envelope), "versions differ")

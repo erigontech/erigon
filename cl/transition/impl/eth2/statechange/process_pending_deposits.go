@@ -50,7 +50,7 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 		}
 
 		switch {
-		case isValidatorWithdrawn || (s.Version() >= clparams.PQVersion && state.IsLegacyPubkey(d.PubKey)):
+		case isValidatorWithdrawn || (s.Version() >= clparams.IzarVersion && state.IsLegacyPubkey(d.PubKey)):
 			// Deposited balance will never become active. Increase balance but do not consume churn
 			if applyErr = applyPendingDeposit(s, d); applyErr != nil {
 				return false
@@ -96,14 +96,14 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 
 // depositPubkey returns the key that a deposit is for, in the form of the validator pubkey index.
 func depositPubkey(s abstract.BeaconState, d *solid.PendingDeposit) common.Bytes48 {
-	if s.Version() >= clparams.PQVersion {
+	if s.Version() >= clparams.IzarVersion {
 		return state.PadXMSSPubkey(state.ComputeDepositPubkey(d.PubKey))
 	}
 	return d.PubKey
 }
 
 func applyPendingDeposit(s abstract.BeaconState, d *solid.PendingDeposit) error {
-	if s.Version() >= clparams.PQVersion {
+	if s.Version() >= clparams.IzarVersion {
 		return applyPendingDepositPQ(s, d)
 	}
 	vindex, exist := s.ValidatorIndexByPubkey(d.PubKey)

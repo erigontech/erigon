@@ -86,7 +86,7 @@ func addPQBuilder(s *state.CachingBeaconState, key common.Bytes40) {
 		Balance:           pqMaxEffectiveBal,
 		WithdrawableEpoch: farFutureEp,
 	}
-	builder.SetStateVersion(clparams.PQVersion)
+	builder.SetStateVersion(clparams.IzarVersion)
 	builders := s.GetBuilders()
 	builders.Append(builder)
 	s.SetBuilders(builders)
@@ -95,7 +95,7 @@ func addPQBuilder(s *state.CachingBeaconState, key common.Bytes40) {
 func applyPQRequests(t *testing.T, s *state.CachingBeaconState, fill func(*cltypes.ExecutionRequests)) {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
-	requests := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.PQVersion)
+	requests := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.IzarVersion)
 	fill(requests)
 	require.NoError(t, (&eth2.Impl{}).ApplyParentExecutionPayload(s, requests))
 }
@@ -221,7 +221,7 @@ func TestProcessBuilderDepositRequestPQ(t *testing.T) {
 		require.Equal(t, paddedKey(pqKeyA), builder.Pubkey)
 		require.Equal(t, uint64(5), builder.Balance)
 		require.Equal(t, farFutureEp, builder.WithdrawableEpoch)
-		require.Equal(t, cltypes.BuilderEncodingSize(clparams.PQVersion), builder.EncodingSizeSSZ())
+		require.Equal(t, cltypes.BuilderEncodingSize(clparams.IzarVersion), builder.EncodingSizeSSZ())
 	})
 	t.Run("legacy key registers its derived key and exits", func(t *testing.T) {
 		s := newPQRequestsState(t)

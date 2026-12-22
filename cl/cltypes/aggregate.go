@@ -46,7 +46,7 @@ type AggregateAndProof struct {
 
 func (a *AggregateAndProof) SetVersion(version clparams.StateVersion) {
 	a.version = version
-	if version >= clparams.PQVersion && a.Proof == nil {
+	if version >= clparams.IzarVersion && a.Proof == nil {
 		a.Proof = newAttestationProof(nil)
 	}
 	if a.Aggregate != nil {
@@ -56,7 +56,7 @@ func (a *AggregateAndProof) SetVersion(version clparams.StateVersion) {
 
 func (a *AggregateAndProof) MarshalJSON() ([]byte, error) {
 	type plain AggregateAndProof
-	if a.version < clparams.PQVersion {
+	if a.version < clparams.IzarVersion {
 		return json.Marshal((*plain)(a))
 	}
 	return json.Marshal(struct {
@@ -91,7 +91,7 @@ func (a *AggregateAndProof) UnmarshalJSON(data []byte) error {
 		}
 	}
 	proof := a.Proof
-	if raw, ok := fields["proof"]; ok && a.version >= clparams.PQVersion {
+	if raw, ok := fields["proof"]; ok && a.version >= clparams.IzarVersion {
 		proof = newAttestationProof(nil)
 		if err := json.Unmarshal(raw, proof); err != nil {
 			return err
@@ -108,7 +108,7 @@ func (a *AggregateAndProof) UnmarshalJSON(data []byte) error {
 }
 
 func (a *AggregateAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
-	if a.version >= clparams.PQVersion {
+	if a.version >= clparams.IzarVersion {
 		return ssz2.MarshalSSZ(dst, a.AggregatorIndex, a.Aggregate, a.Proof)
 	}
 	return ssz2.MarshalSSZ(dst, a.AggregatorIndex, a.Aggregate, a.SelectionProof[:])
@@ -121,7 +121,7 @@ func (a *AggregateAndProof) Static() bool {
 func (a *AggregateAndProof) DecodeSSZ(buf []byte, version int) error {
 	a.version = clparams.StateVersion(version)
 	a.Aggregate = new(solid.Attestation)
-	if a.version >= clparams.PQVersion {
+	if a.version >= clparams.IzarVersion {
 		a.Proof = newAttestationProof(nil)
 		return ssz2.UnmarshalSSZ(buf, version, &a.AggregatorIndex, a.Aggregate, a.Proof)
 	}
@@ -129,14 +129,14 @@ func (a *AggregateAndProof) DecodeSSZ(buf []byte, version int) error {
 }
 
 func (a *AggregateAndProof) EncodingSizeSSZ() int {
-	if a.version >= clparams.PQVersion {
+	if a.version >= clparams.IzarVersion {
 		return 8 + 4 + a.Aggregate.EncodingSizeSSZ() + 4 + a.Proof.EncodingSizeSSZ()
 	}
 	return 108 + a.Aggregate.EncodingSizeSSZ()
 }
 
 func (a *AggregateAndProof) HashSSZ() ([32]byte, error) {
-	if a.version >= clparams.PQVersion {
+	if a.version >= clparams.IzarVersion {
 		return merkle_tree.HashTreeRoot(a.AggregatorIndex, a.Aggregate, a.Proof)
 	}
 	return merkle_tree.HashTreeRoot(a.AggregatorIndex, a.Aggregate, a.SelectionProof[:])

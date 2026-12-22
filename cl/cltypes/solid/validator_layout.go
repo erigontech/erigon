@@ -71,7 +71,7 @@ func LayoutForVersion(version int) (ValidatorLayout, error) {
 	if version < 0 || version > int(clparams.HighestStateVersion) {
 		return ValidatorLayout{}, fmt.Errorf("unknown state version %d", version)
 	}
-	if version >= int(clparams.PQVersion) {
+	if version >= int(clparams.IzarVersion) {
 		return pqValidatorLayout, nil
 	}
 	return blsValidatorLayout, nil

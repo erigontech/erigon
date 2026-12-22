@@ -52,7 +52,7 @@ type Builder struct {
 const builderTailSize = 1 + length.Addr + 8 + 8 + 8
 
 func BuilderEncodingSize(version clparams.StateVersion) int {
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		return length.Bytes40 + builderTailSize
 	}
 	return length.Bytes48 + builderTailSize
@@ -60,7 +60,7 @@ func BuilderEncodingSize(version clparams.StateVersion) int {
 
 // SetStateVersion sets the SSZ layout of a builder that was not decoded.
 func (b *Builder) SetStateVersion(version clparams.StateVersion) {
-	b.pq = version >= clparams.PQVersion
+	b.pq = version >= clparams.IzarVersion
 }
 
 func (b *Builder) pubkey() []byte {
@@ -83,7 +83,7 @@ func (b *Builder) EncodeSSZ(buf []byte) ([]byte, error) {
 }
 
 func (b *Builder) DecodeSSZ(buf []byte, version int) error {
-	b.pq = version >= int(clparams.PQVersion)
+	b.pq = version >= int(clparams.IzarVersion)
 	b.Pubkey = common.Bytes48{}
 	versionBuf := make([]byte, 1)
 	if err := ssz2.UnmarshalSSZ(buf, version, b.pubkey(), versionBuf, b.ExecutionAddress[:], &b.Balance, &b.DepositEpoch, &b.WithdrawableEpoch); err != nil {

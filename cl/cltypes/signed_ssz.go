@@ -25,7 +25,7 @@ import (
 // the flag instead of their version, so pre-PQ values compare equal whether decoded or built.
 func signatureVersion(pq bool) clparams.StateVersion {
 	if pq {
-		return clparams.PQVersion
+		return clparams.IzarVersion
 	}
 	return clparams.Phase0Version
 }

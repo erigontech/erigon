@@ -35,7 +35,7 @@ import (
 func newPQTestBlock(t *testing.T) *SignedBeaconBlock {
 	t.Helper()
 	cfg := &clparams.MainnetBeaconConfig
-	block := NewSignedBeaconBlock(cfg, clparams.PQVersion)
+	block := NewSignedBeaconBlock(cfg, clparams.IzarVersion)
 	block.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 1)
 	block.Block.Body.VRFProof = (*VRFProof)(pqFill(clparams.VRFProofSize, 2))
 	block.Block.Body.SignedExecutionPayloadBid.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 3)
@@ -45,7 +45,7 @@ func newPQTestBlock(t *testing.T) *SignedBeaconBlock {
 		Data:            &solid.AttestationData{},
 		CommitteeBits:   solid.NewBitVector(int(cfg.MaxCommitteesPerSlotPQ)),
 	}
-	attestation.SetVersion(clparams.PQVersion)
+	attestation.SetVersion(clparams.IzarVersion)
 	block.Block.Body.Attestations.Append(attestation)
 	return block
 }
@@ -70,12 +70,12 @@ func TestProposerSlashingPQSSZ(t *testing.T) {
 	checkPQSSZ(t, &ProposerSlashing{}, enc,
 		"d19aeaf02e8b759dd251d69f3bb21a9941bcecc17af98324aa3553cdac5314fe",
 		"0xb01bf8e191d4da4d85ce9035d6df79e2777325ef553e9b552aedf0ce672010d6")
-	require.Equal(t, len(enc), proposerSlashingSize(clparams.PQVersion))
+	require.Equal(t, len(enc), proposerSlashingSize(clparams.IzarVersion))
 }
 
 func TestExecutionRequestsPQSSZ(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
-	requests := NewExecutionRequestsWithVersion(cfg, clparams.PQVersion)
+	requests := NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion)
 	requests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
 	requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Bytes40{1}, VrfRoot: common.Bytes40{2}})
 	requests.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{PubKey: common.Bytes40{3}})
@@ -87,7 +87,7 @@ func TestExecutionRequestsPQSSZ(t *testing.T) {
 	require.Equal(t, len(enc), requests.EncodingSizeSSZ())
 
 	requests = NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
-	require.NoError(t, requests.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, requests.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	out, err := requests.EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Equal(t, enc, out)
@@ -120,7 +120,7 @@ func TestExecutionRequestsPQSSZ(t *testing.T) {
 	require.NoError(t, requests.DecodeSSZ(hexutil.MustDecode("0x1400000014000000140000001400000014000000"), int(clparams.GloasVersion)))
 	require.Nil(t, requests.VoluntaryExits)
 
-	requests = NewExecutionRequestsWithVersion(&clparams.MainnetBeaconConfig, clparams.PQVersion)
+	requests = NewExecutionRequestsWithVersion(&clparams.MainnetBeaconConfig, clparams.IzarVersion)
 	for range clparams.MainnetBeaconConfig.MaxVoluntaryExitRequestsPerPayload + 1 {
 		requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{})
 	}
@@ -152,7 +152,7 @@ func TestPQBodyRootSkipsRemovedFields(t *testing.T) {
 }
 
 func TestNewPQBodyHasTheEmptySelfBuildBidSignature(t *testing.T) {
-	bid := NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.PQVersion).SignedExecutionPayloadBid
+	bid := NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.IzarVersion).SignedExecutionPayloadBid
 	require.Equal(t, make([]byte, clparams.XMSSSignatureSize), bid.XMSSSignature)
 	enc, err := bid.EncodeSSZ(nil)
 	require.NoError(t, err)
@@ -160,7 +160,7 @@ func TestNewPQBodyHasTheEmptySelfBuildBidSignature(t *testing.T) {
 }
 
 func TestBuiltSignedBeaconBlockPQRoundTrip(t *testing.T) {
-	block := NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.PQVersion)
+	block := NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.IzarVersion)
 	_, err := block.HashSSZ()
 	require.NoError(t, err)
 	block.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 1)
@@ -168,8 +168,8 @@ func TestBuiltSignedBeaconBlockPQRoundTrip(t *testing.T) {
 	enc, err := block.EncodeSSZ(nil)
 	require.NoError(t, err)
 
-	decoded := NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.PQVersion)
-	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.PQVersion)))
+	decoded := NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.IzarVersion)
+	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	require.Equal(t, block.Block.Body.SignedExecutionPayloadBid.XMSSSignature, decoded.Block.Body.SignedExecutionPayloadBid.XMSSSignature)
 	want, err := block.HashSSZ()
 	require.NoError(t, err)

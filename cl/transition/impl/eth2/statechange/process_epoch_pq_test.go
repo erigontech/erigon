@@ -43,7 +43,7 @@ func pqEpochTestState(tb testing.TB, validatorCount int) *state.CachingBeaconSta
 	tb.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	s := state.New(&cfg)
-	s.SetVersion(clparams.PQVersion)
+	s.SetVersion(clparams.IzarVersion)
 	for i := range validatorCount {
 		v := solid.NewValidatorPQ()
 		v.SetPublicKey(pqKey(i))
@@ -67,7 +67,7 @@ func requireRootMatchesReencoded(t *testing.T, s *state.CachingBeaconState) {
 	enc, err := s.EncodeSSZ(nil)
 	require.NoError(t, err)
 	decoded := state.New(s.BeaconConfig())
-	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	decodedRoot, err := decoded.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, decodedRoot, root)

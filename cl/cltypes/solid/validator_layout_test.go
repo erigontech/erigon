@@ -60,7 +60,7 @@ func TestLayoutForVersion(t *testing.T) {
 		layout, err := LayoutForVersion(version)
 		require.NoError(t, err)
 		want := ValidatorSize
-		if version >= int(clparams.PQVersion) {
+		if version >= int(clparams.IzarVersion) {
 			want = ValidatorSizePQ
 		}
 		require.Equal(t, want, layout.RecordSize())

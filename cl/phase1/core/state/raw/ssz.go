@@ -147,7 +147,7 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 		size += uint32((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch) * uint32(cfg.PtcSize) * 8               // ptc_window (Vector[Vector[uint64, PTC_SIZE]])
 	}
 
-	if b.version >= clparams.PQVersion {
+	if b.version >= clparams.IzarVersion {
 		size += 4 // validator_preregistrations offset
 		size += 4 // builder_preregistrations offset
 		size += 4 // aggregation_committee_window offset
@@ -212,7 +212,7 @@ func (b *BeaconState) getSchema() []any {
 	if b.version == clparams.HezeVersion {
 		s = append(s, b.validatorPQRegistrations, b.builderPQRegistrations)
 	}
-	if b.version >= clparams.PQVersion {
+	if b.version >= clparams.IzarVersion {
 		s = append(s, b.validatorPreregistrations, b.builderPreregistrations, b.aggregationCommitteeWindow)
 	}
 	return s
@@ -253,10 +253,10 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 		b.validatorPQRegistrations = solid.NewValidatorPQRegistrationList(b.beaconConfig.ValidatorRegistryLimit)
 		b.builderPQRegistrations = solid.NewBuilderPQRegistrationList(b.beaconConfig.BuilderRegistryLimit)
 	}
-	if version >= int(clparams.PQVersion) {
+	if version >= int(clparams.IzarVersion) {
 		b.allocatePQFields()
 	}
-	b.validators.SetPQLayout(b.version >= clparams.PQVersion)
+	b.validators.SetPQLayout(b.version >= clparams.IzarVersion)
 	progressive := b.version >= clparams.GloasVersion
 	b.validators.SetProgressiveHashing(progressive)
 	setUint64ListProgressiveHashing(b.balances, progressive)
@@ -343,7 +343,7 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 		size += b.validatorPQRegistrations.EncodingSizeSSZ()
 		size += b.builderPQRegistrations.EncodingSizeSSZ()
 	}
-	if b.version >= clparams.PQVersion {
+	if b.version >= clparams.IzarVersion {
 		size += b.validatorPreregistrations.EncodingSizeSSZ()
 		size += b.builderPreregistrations.EncodingSizeSSZ()
 		size += b.aggregationCommitteeWindow.EncodingSizeSSZ()

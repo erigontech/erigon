@@ -273,7 +273,7 @@ func TestPreDenebDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
 }
 
 func TestPQDigestSubscribesOnlyPQTopics(t *testing.T) {
-	h := newForkTopicsHarness(t, clparams.PQVersion, (topicTestFuluEpoch-5)*topicTestSlots, true)
+	h := newForkTopicsHarness(t, clparams.IzarVersion, (topicTestFuluEpoch-5)*topicTestSlots, true)
 	names := h.topicNames(topicTestElectraDigest)
 	for _, removed := range []string{
 		clgossip.TopicNameVoluntaryExit,

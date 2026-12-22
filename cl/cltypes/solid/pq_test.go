@@ -43,7 +43,7 @@ func TestAttestationPQSSZ(t *testing.T) {
 	for name, cfg := range map[string]*clparams.BeaconChainConfig{"no config": nil, "mainnet": &mainnet} {
 		t.Run(name, func(t *testing.T) {
 			a := &Attestation{}
-			require.NoError(t, a.DecodeSSZStrictWithConfig(enc, int(clparams.PQVersion), cfg))
+			require.NoError(t, a.DecodeSSZStrictWithConfig(enc, int(clparams.IzarVersion), cfg))
 			require.Equal(t, 16, a.CommitteeBits.BitCap())
 			require.Equal(t, []int{3}, a.CommitteeBits.GetOnIndices())
 			require.Equal(t, 10, a.AggregationBits.Bits())
@@ -58,7 +58,7 @@ func TestAttestationPQSSZ(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, common.HexToHash(pqAttestationRoot), common.Hash(root))
 
-			require.NoError(t, a.ValidateForConfig(&mainnet, clparams.PQVersion))
+			require.NoError(t, a.ValidateForConfig(&mainnet, clparams.IzarVersion))
 			require.Equal(t, common.HexToHash(pqAttestationRoot), common.Hash(mustHash(t, a.Copy())))
 		})
 	}
@@ -68,9 +68,9 @@ func TestAttestationPQRejectsGloasCommitteeBitsWidth(t *testing.T) {
 	enc := hexutil.MustDecode(pqAttestationSSZ)
 	mainnet := clparams.MainnetBeaconConfig
 	a := &Attestation{}
-	require.NoError(t, a.DecodeSSZWithConfig(enc, int(clparams.PQVersion), &mainnet))
+	require.NoError(t, a.DecodeSSZWithConfig(enc, int(clparams.IzarVersion), &mainnet))
 	a.CommitteeBits = NewBitVector(int(mainnet.MaxCommitteesPerSlot))
-	require.Error(t, a.ValidateForConfig(&mainnet, clparams.PQVersion))
+	require.Error(t, a.ValidateForConfig(&mainnet, clparams.IzarVersion))
 }
 
 func mustHash(t *testing.T, o interface{ HashSSZ() ([32]byte, error) }) [32]byte {
@@ -132,12 +132,12 @@ func TestPQRequestAndPreregistrationSSZ(t *testing.T) {
 			enc := hexutil.MustDecode(tt.ssz)
 			require.True(t, tt.obj.Static())
 			require.Equal(t, len(enc), tt.obj.EncodingSizeSSZ())
-			require.NoError(t, tt.obj.DecodeSSZ(enc, int(clparams.PQVersion)))
+			require.NoError(t, tt.obj.DecodeSSZ(enc, int(clparams.IzarVersion)))
 			out, err := tt.obj.EncodeSSZ(nil)
 			require.NoError(t, err)
 			require.Equal(t, enc, out)
 			require.Equal(t, common.HexToHash(tt.root), common.Hash(mustHash(t, tt.obj)))
-			require.Error(t, tt.obj.Clone().(pqStaticSSZ).DecodeSSZ(enc[1:], int(clparams.PQVersion)))
+			require.Error(t, tt.obj.Clone().(pqStaticSSZ).DecodeSSZ(enc[1:], int(clparams.IzarVersion)))
 		})
 	}
 }
@@ -158,7 +158,7 @@ func TestSingleAttestationPQSSZ(t *testing.T) {
 	require.Equal(t, "19883f95fc8d5524685e5e90a6dc73af96b7e7b8ffdad98f01fdd995af9ee27e", fmt.Sprintf("%x", sha256.Sum256(enc)))
 
 	s := &SingleAttestation{}
-	require.NoError(t, s.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, s.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	require.Equal(t, uint64(5), s.CommitteeIndex)
 	require.Equal(t, uint64(1234), s.AttesterIndex)
 	require.Equal(t, uint64(9), s.Data.Slot)
@@ -168,7 +168,7 @@ func TestSingleAttestationPQSSZ(t *testing.T) {
 	require.Equal(t, enc, out)
 	require.Equal(t, common.HexToHash("0x261ff8b5a65143d1d18d3169c7a62cdd29556963e1a8900fa1766a8805fc9151"), common.Hash(mustHash(t, s)))
 
-	require.Error(t, s.Clone().(*SingleAttestation).DecodeSSZ(enc[:len(enc)-1], int(clparams.PQVersion)))
+	require.Error(t, s.Clone().(*SingleAttestation).DecodeSSZ(enc[:len(enc)-1], int(clparams.IzarVersion)))
 
 	s.XMSSSignature = s.XMSSSignature[1:]
 	_, err = s.EncodeSSZ(nil)
@@ -181,7 +181,7 @@ func TestSingleAttestationPQJSON(t *testing.T) {
 	enc = binary.LittleEndian.AppendUint64(enc, 1234)
 	enc = append(append(enc, data...), pqFill(clparams.XMSSSignatureSize, 0x90)...)
 	s := &SingleAttestation{}
-	require.NoError(t, s.DecodeSSZ(enc, int(clparams.PQVersion)))
+	require.NoError(t, s.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	out, err := json.Marshal(s)
 	require.NoError(t, err)
 	var got map[string]any
@@ -189,14 +189,14 @@ func TestSingleAttestationPQJSON(t *testing.T) {
 	require.Equal(t, hexutil.Encode(s.XMSSSignature), got["signature"])
 
 	decoded := &SingleAttestation{}
-	decoded.SetVersion(clparams.PQVersion)
+	decoded.SetVersion(clparams.IzarVersion)
 	require.NoError(t, json.Unmarshal(out, decoded))
 	reencoded, err := decoded.EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Equal(t, enc, reencoded)
 
 	bls := &SingleAttestation{}
-	bls.SetVersion(clparams.PQVersion)
+	bls.SetVersion(clparams.IzarVersion)
 	got["signature"] = hexutil.Encode(make([]byte, 96))
 	blsJSON, err := json.Marshal(got)
 	require.NoError(t, err)
@@ -206,14 +206,14 @@ func TestSingleAttestationPQJSON(t *testing.T) {
 func TestSingleAttestationToAttestationPQ(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
 	single := &SingleAttestation{CommitteeIndex: 15, Data: &AttestationData{}}
 
 	att, err := single.ToAttestation(3, 8, &cfg)
 	require.NoError(t, err)
 	require.Equal(t, int(cfg.MaxCommitteesPerSlotPQ), att.CommitteeBits.BitCap())
 	require.True(t, att.CommitteeBits.GetBitAt(15))
-	require.NoError(t, att.ValidateForConfig(&cfg, clparams.PQVersion))
+	require.NoError(t, att.ValidateForConfig(&cfg, clparams.IzarVersion))
 
 	single.CommitteeIndex = 16
 	_, err = single.ToAttestation(3, 8, &cfg)

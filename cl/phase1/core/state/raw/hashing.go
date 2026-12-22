@@ -72,7 +72,7 @@ func (b *BeaconState) HashSSZ() (out [32]byte, err error) {
 	if b.Version() >= clparams.FuluVersion {
 		endIndex = StateLeafSizeFulu * 32
 	}
-	if b.Version() >= clparams.PQVersion {
+	if b.Version() >= clparams.IzarVersion {
 		var schema []any
 		for i, active := range pqStateActiveFields {
 			if active {
@@ -399,7 +399,7 @@ func (b *BeaconState) computeDirtyLeaves() error {
 		beaconStateHasher.addHash(ValidatorPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.validatorPQRegistrations.HashSSZProgressive(nil) })
 		beaconStateHasher.addHash(BuilderPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.builderPQRegistrations.HashSSZProgressive(nil) })
 	}
-	if b.version >= clparams.PQVersion {
+	if b.version >= clparams.IzarVersion {
 		beaconStateHasher.addHash(ValidatorPreregistrationsLeafIndex, func() ([32]byte, error) { return b.validatorPreregistrations.HashSSZProgressive(nil) })
 		beaconStateHasher.addHash(BuilderPreregistrationsLeafIndex, func() ([32]byte, error) { return b.builderPreregistrations.HashSSZProgressive(nil) })
 		beaconStateHasher.add(AggregationCommitteeWindowLeafIndex, b.aggregationCommitteeWindow)

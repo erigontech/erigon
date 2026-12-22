@@ -36,7 +36,7 @@ import (
 func ComputeSubscribedSubnets(beaconConfig *clparams.BeaconChainConfig, networkConfig *clparams.NetworkConfig, nodeID enode.ID, epoch uint64) ([]uint64, error) {
 	subnetCount := beaconConfig.AttestationSubnetCountAtEpoch(epoch, networkConfig)
 	prefixBits := networkConfig.AttestationSubnetPrefixBits
-	if beaconConfig.GetCurrentStateVersion(epoch) >= clparams.PQVersion {
+	if beaconConfig.GetCurrentStateVersion(epoch) >= clparams.IzarVersion {
 		prefixBits = uint64(bits.Len64(subnetCount-1)) + clparams.AttestationSubnetExtraBits
 	}
 	nodeIDInt := uint256.NewInt(0).SetBytes(nodeID.Bytes())

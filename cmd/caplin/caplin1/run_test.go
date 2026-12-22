@@ -26,7 +26,7 @@ import (
 )
 
 func TestUpgradeGenesisStateRejectsForkWithoutUpgrade(t *testing.T) {
-	require.ErrorContains(t, upgradeGenesisState(nil, clparams.GloasVersion, clparams.PQVersion), "pq")
+	require.ErrorContains(t, upgradeGenesisState(nil, clparams.GloasVersion, clparams.IzarVersion), "izar")
 }
 
 func TestStatesArchiveIsOffOnAPQNetwork(t *testing.T) {
@@ -35,7 +35,7 @@ func TestStatesArchiveIsOffOnAPQNetwork(t *testing.T) {
 	require.True(t, config.ArchiveStates)
 
 	pq := clparams.MainnetBeaconConfig
-	pq.PQForkEpoch = 0
+	pq.IzarForkEpoch = 0
 	disableStatesArchiveAtPQ(&config, &pq, log.New())
 	require.False(t, config.ArchiveStates)
 }

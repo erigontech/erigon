@@ -405,7 +405,7 @@ func TestWriteDownloadedBlockStoresOnlyVerifiableSignaturesForSnapshottedBlock(t
 
 func TestWriteDownloadedBlockStoresXMSSEnvelopeSignature(t *testing.T) {
 	cfg, _, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
-	block := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.IzarVersion)
 	block.Block.Slot = bid.Slot
 	block.Block.Body.GetSignedExecutionPayloadBid().Message = bid
 	blockRoot, err := block.Block.HashSSZ()

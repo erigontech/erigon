@@ -1820,7 +1820,7 @@ func (t *attestationTestSuite) TestGloasAttestationIndexValidation() {
 		ElectraForkEpoch:   0,
 		FuluForkEpoch:      0,
 		GloasForkEpoch:     0,
-		PQForkEpoch:        math.MaxUint64,
+		IzarForkEpoch:      math.MaxUint64,
 	}
 
 	type args struct {

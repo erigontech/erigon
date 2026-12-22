@@ -81,7 +81,7 @@ func (f *ForkChoiceStore) onAttestationLocked(
 	var err error
 	target := data.Target
 	// From PQ, attestations carry no signature: gossip validation and process_stark check it.
-	pq := f.beaconCfg.GetCurrentStateVersion(target.Epoch) >= clparams.PQVersion
+	pq := f.beaconCfg.GetCurrentStateVersion(target.Epoch) >= clparams.IzarVersion
 	skipSignature := fromBlock || pq
 
 	useCheckpointState := f.syncedDataManager.Syncing()

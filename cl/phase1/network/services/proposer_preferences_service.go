@@ -376,7 +376,7 @@ func VerifyProposerPreferencesSignature(
 	if err != nil {
 		return fmt.Errorf("failed to compute signing root: %w", err)
 	}
-	if cfg.GetCurrentStateVersion(proposalEpoch) >= clparams.PQVersion {
+	if cfg.GetCurrentStateVersion(proposalEpoch) >= clparams.IzarVersion {
 		return pq.XMSSVerify(state.RequestXMSSPubkey(pubkey), pq.SigningMessage(signingRoot), msg.XMSSSignature)
 	}
 	valid, err := blsVerify(msg.Signature[:], signingRoot[:], pubkey[:])

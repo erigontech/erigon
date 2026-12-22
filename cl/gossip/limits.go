@@ -38,7 +38,7 @@ func ExtractTopicName(topic string) string {
 // here use the network limit alone.
 func MaxUncompressedSize(topicName string, beacon *clparams.BeaconChainConfig, network *clparams.NetworkConfig) uint64 {
 	limit := MaxSSZSize(topicName, beacon)
-	if pqLimit, ok := maxSSZSizePQ(topicName, beacon); ok && beacon.PQForkEpoch != beacon.FarFutureEpoch {
+	if pqLimit, ok := maxSSZSizePQ(topicName, beacon); ok && beacon.IzarForkEpoch != beacon.FarFutureEpoch {
 		limit = pqLimit
 	}
 	return min(limit, network.GossipMaxSize)

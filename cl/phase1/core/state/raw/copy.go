@@ -128,7 +128,7 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 		dst.validatorPQRegistrations = b.validatorPQRegistrations.ShallowCopy()
 		dst.builderPQRegistrations = b.builderPQRegistrations.ShallowCopy()
 	}
-	if b.version >= clparams.PQVersion {
+	if b.version >= clparams.IzarVersion {
 		dst.validatorPreregistrations = b.validatorPreregistrations.ShallowCopy()
 		dst.builderPreregistrations = b.builderPreregistrations.ShallowCopy()
 		for i := range b.aggregationCommitteeWindow.Length() {

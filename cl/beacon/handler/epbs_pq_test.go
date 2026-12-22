@@ -42,7 +42,7 @@ import (
 )
 
 func pqTestSignedExecutionPayloadEnvelope(cfg *clparams.BeaconChainConfig) *cltypes.SignedExecutionPayloadEnvelope {
-	envelope := cltypes.NewSignedExecutionPayloadEnvelope(cfg, clparams.PQVersion)
+	envelope := cltypes.NewSignedExecutionPayloadEnvelope(cfg, clparams.IzarVersion)
 	payload := envelope.Message.Payload
 	payload.Extra = solid.NewExtraData()
 	payload.Transactions = solid.NewProgressiveTransactionsSSZ()
@@ -63,7 +63,7 @@ func TestPostExecutionPayloadEnvelopeContentsPQ(t *testing.T) {
 	envelope.Message.BeaconBlockRoot = root
 	envelope.Message.BuilderIndex = clparams.BuilderIndexSelfBuild
 	fcu.Blocks = map[common.Hash]*cltypes.SignedBeaconBlock{
-		root: {Block: &cltypes.BeaconBlock{Slot: 12, Body: cltypes.NewBeaconBody(cfg, clparams.PQVersion)}},
+		root: {Block: &cltypes.BeaconBlock{Slot: 12, Body: cltypes.NewBeaconBody(cfg, clparams.IzarVersion)}},
 	}
 	fcu.Blocks[root].Block.Body.GetSignedExecutionPayloadBid().Message.BuilderIndex = clparams.BuilderIndexSelfBuild
 	var validated *cltypes.SignedExecutionPayloadEnvelope
@@ -89,7 +89,7 @@ func TestPostExecutionPayloadEnvelopeContentsPQ(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 	require.Nil(t, validated)
 
-	recorder = post(clparams.PQVersion)
+	recorder = post(clparams.IzarVersion)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	require.NotNil(t, validated)
 	want, err := envelope.HashSSZ()
@@ -103,7 +103,7 @@ func TestPostExecutionPayloadEnvelopeContentsPQ(t *testing.T) {
 func TestParseRequestBeaconBlockSSZPQ(t *testing.T) {
 	cfg := pqConfig()
 	handler := &ApiHandler{beaconChainCfg: cfg}
-	block := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.IzarVersion)
 	block.Block.Slot = 3
 	block.XMSSSignature = pqXMSSSignature()
 	encoded, err := block.EncodeSSZ(nil)
@@ -111,7 +111,7 @@ func TestParseRequestBeaconBlockSSZPQ(t *testing.T) {
 
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks", bytes.NewReader(encoded))
 	request.Header.Set("Content-Type", "application/octet-stream")
-	parsed, err := handler.parseRequestBeaconBlock(clparams.PQVersion, request)
+	parsed, err := handler.parseRequestBeaconBlock(clparams.IzarVersion, request)
 	require.NoError(t, err)
 	require.Equal(t, block.XMSSSignature, parsed.SignedBlock.XMSSSignature)
 	want, err := block.HashSSZ()
@@ -158,13 +158,13 @@ func TestPostPayloadAttestationsPQ(t *testing.T) {
 	recorder := post(clparams.GloasVersion, "application/json", []byte(jsonBody))
 	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 	unsigned := fmt.Sprintf(`[{"validator_index":"5","data":{"beacon_block_root":%q,"slot":"12"}}]`, common.Hash{1}.Hex())
-	recorder = post(clparams.PQVersion, "application/json", []byte(unsigned))
+	recorder = post(clparams.IzarVersion, "application/json", []byte(unsigned))
 	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 	require.Empty(t, received)
 
-	recorder = post(clparams.PQVersion, "application/json", []byte(jsonBody))
+	recorder = post(clparams.IzarVersion, "application/json", []byte(jsonBody))
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	recorder = post(clparams.PQVersion, "application/octet-stream", wantSSZ)
+	recorder = post(clparams.IzarVersion, "application/octet-stream", wantSSZ)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	require.Len(t, received, 2)
 	for _, msg := range received {
@@ -200,7 +200,7 @@ func TestPostValidatorProposerPreferencesPQ(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 	require.Empty(t, received)
 
-	recorder = postVersioned(t, handler.PostEthV1ValidatorProposerPreferences, path, clparams.PQVersion, jsonBody)
+	recorder = postVersioned(t, handler.PostEthV1ValidatorProposerPreferences, path, clparams.IzarVersion, jsonBody)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	require.Len(t, received, 1)
 	require.Equal(t, message, received[0].Message)

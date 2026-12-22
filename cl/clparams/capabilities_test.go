@@ -25,7 +25,7 @@ import (
 func TestSyncCommitteeCapability(t *testing.T) {
 	for version := Phase0Version; version <= HighestStateVersion; version++ {
 		t.Run(version.String(), func(t *testing.T) {
-			require.Equal(t, version >= AltairVersion && version != PQVersion, version.HasSyncCommittee())
+			require.Equal(t, version >= AltairVersion && version != IzarVersion, version.HasSyncCommittee())
 		})
 	}
 }
@@ -33,7 +33,7 @@ func TestSyncCommitteeCapability(t *testing.T) {
 func TestLightClientCapability(t *testing.T) {
 	for version := Phase0Version; version <= HighestStateVersion; version++ {
 		t.Run(version.String(), func(t *testing.T) {
-			require.Equal(t, version >= AltairVersion && version != PQVersion, version.HasLightClient())
+			require.Equal(t, version >= AltairVersion && version != IzarVersion, version.HasLightClient())
 		})
 	}
 }

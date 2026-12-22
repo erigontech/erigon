@@ -80,7 +80,7 @@ func TestPoolAttestationsPQ(t *testing.T) {
 	digest, err := clock.ComputeForkDigest(0)
 	require.NoError(t, err)
 	want := &solid.SingleAttestation{CommitteeIndex: 1, AttesterIndex: 8, Data: pqAttestationData(), XMSSSignature: pqXMSSSignature()}
-	want.SetVersion(clparams.PQVersion)
+	want.SetVersion(clparams.IzarVersion)
 	wantSSZ, err := want.EncodeSSZ(nil)
 	require.NoError(t, err)
 
@@ -107,7 +107,7 @@ func TestPoolAttestationsPQ(t *testing.T) {
 
 	body := fmt.Sprintf(`[{"committee_index":"1","attester_index":"8","data":%s,"signature":%q}]`,
 		pqAttestationDataJSON, hexutil.Encode(want.XMSSSignature))
-	recorder := postVersioned(t, h.PostEthV2BeaconPoolAttestations, "/eth/v2/beacon/pool/attestations", clparams.PQVersion, body)
+	recorder := postVersioned(t, h.PostEthV2BeaconPoolAttestations, "/eth/v2/beacon/pool/attestations", clparams.IzarVersion, body)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 }
 
@@ -132,7 +132,7 @@ func TestPoolAggregatesAndProofsPQ(t *testing.T) {
 		},
 		XMSSSignature: pqXMSSSignature(),
 	}
-	want.SetVersion(clparams.PQVersion)
+	want.SetVersion(clparams.IzarVersion)
 	wantSSZ, err := want.EncodeSSZ(nil)
 	require.NoError(t, err)
 
@@ -171,7 +171,7 @@ func TestPoolAggregatesAndProofsPQ(t *testing.T) {
 	for _, wantRecords := range [][]string{{"pq/accepted", "duty/published"}, {"duty/suppressed"}, nil} {
 		schedule := telemetry.CommitteeSchedule{Slot: 3, CommitteeIndex: 1, Members: 4, CommitteesPerSlot: 2}
 		source.link, source.aggregator = telemetry.DutyLink{Duty: pq.ScheduleCommittee(schedule), Operation: "pq-prove-1"}, 0
-		recorder := postVersioned(t, h.PostEthV1ValidatorAggregatesAndProof, "/eth/v2/validator/aggregate_and_proofs", clparams.PQVersion, body)
+		recorder := postVersioned(t, h.PostEthV1ValidatorAggregatesAndProof, "/eth/v2/validator/aggregate_and_proofs", clparams.IzarVersion, body)
 		require.Equal(t, wantRecords, take())
 		if wantRecords == nil {
 			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
@@ -220,7 +220,7 @@ func TestAggregateAttestationPQ(t *testing.T) {
 		Data:            pqAttestationData(),
 		CommitteeBits:   committeeBits,
 	}
-	aggregate.SetVersion(clparams.PQVersion)
+	aggregate.SetVersion(clparams.IzarVersion)
 	source := &fakePQAggregates{aggregate: &pool.PQAggregate{Attestation: aggregate, Proof: []byte{0x33, 0x44}}}
 	h := &ApiHandler{
 		logger:         log.Root(),
@@ -252,7 +252,7 @@ func TestAggregateAttestationPQ(t *testing.T) {
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-	require.Equal(t, "pq", response.Version)
+	require.Equal(t, "izar", response.Version)
 	require.Equal(t, "0x3344", response.Data.Proof)
 	require.Len(t, response.Data.Aggregate, 3)
 	require.JSONEq(t, `"0x0b"`, string(response.Data.Aggregate["aggregation_bits"]))

@@ -239,7 +239,7 @@ func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
 
 func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip) error {
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
-	if a.beaconCfg.GetCurrentStateVersion(signedAggregate.Message.Aggregate.Data.Target.Epoch) >= clparams.PQVersion {
+	if a.beaconCfg.GetCurrentStateVersion(signedAggregate.Message.Aggregate.Data.Target.Epoch) >= clparams.IzarVersion {
 		return a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 			return verifyAggregatorXMSS(headState, signedAggregate)
 		})
@@ -346,7 +346,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		pqAttempt.Note(telemetry.ReasonDuplicate)
 		return seenErr
 	}
-	if clversion >= clparams.PQVersion {
+	if clversion >= clparams.IzarVersion {
 		if seenErr != nil {
 			pqAttempt.Note(telemetry.ReasonDuplicate)
 			return seenErr
@@ -471,7 +471,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if a.test {
 		return nil
 	}
-	if clversion >= clparams.PQVersion {
+	if clversion >= clparams.IzarVersion {
 		if err := a.verifyPQAggregate(pqAttempt, aggregateAndProof.SignedAggregateAndProof, committeeIndex, attestingIndices); err != nil {
 			return err
 		}

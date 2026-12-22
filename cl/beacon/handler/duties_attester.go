@@ -271,7 +271,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		if err != nil {
 			return err
 		}
-		if s.Version() < clparams.PQVersion {
+		if s.Version() < clparams.IzarVersion {
 			return nil
 		}
 		if epoch <= headEpoch+s.BeaconConfig().MinSeedLookahead {

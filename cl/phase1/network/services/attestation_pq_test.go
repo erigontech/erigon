@@ -63,10 +63,10 @@ func newPQGossipFixture(t *testing.T) *pqGossipFixture {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
 	s := state.New(&cfg)
-	s.SetVersion(clparams.PQVersion)
-	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.PQForkVersion))
+	s.SetVersion(clparams.IzarVersion)
+	pqForkVersion := utils.Uint32ToBytes4(uint32(cfg.IzarForkVersion))
 	s.SetFork(&cltypes.Fork{PreviousVersion: pqForkVersion, CurrentVersion: pqForkVersion})
 	require.NoError(t, s.SetSlot(2))
 	newValidator := func() solid.Validator {
@@ -196,11 +196,11 @@ func TestAggregateAndProofServicePQ(t *testing.T) {
 
 	newAggregate := func(aggregatorIndex uint64, proof []byte, signer uint64) *SignedAggregateAndProofForGossip {
 		message := &cltypes.AggregateAndProof{AggregatorIndex: aggregatorIndex, Aggregate: aggregate}
-		message.SetVersion(clparams.PQVersion)
+		message.SetVersion(clparams.IzarVersion)
 		require.NoError(t, message.Proof.SetBytes(proof))
 		sig := f.sign(t, signer, f.signingRoot(t, message, f.cfg.DomainAggregateAndProof))
 		signedAggregate := &cltypes.SignedAggregateAndProof{Message: message, XMSSSignature: sig[:]}
-		signedAggregate.SetVersion(clparams.PQVersion)
+		signedAggregate.SetVersion(clparams.IzarVersion)
 		return &SignedAggregateAndProofForGossip{SignedAggregateAndProof: signedAggregate, ImmediateProcess: true}
 	}
 	newServiceWithPool := func(t *testing.T) (AggregateAndProofService, *pool.PQAttestationPool) {
@@ -326,11 +326,11 @@ func TestPQAggregatorAggregatePassesGossip(t *testing.T) {
 	require.NotNil(t, aggregate)
 
 	message := &cltypes.AggregateAndProof{AggregatorIndex: aggregator, Aggregate: aggregate.Attestation}
-	message.SetVersion(clparams.PQVersion)
+	message.SetVersion(clparams.IzarVersion)
 	require.NoError(t, message.Proof.SetBytes(aggregate.Proof))
 	sig := f.sign(t, aggregator, f.signingRoot(t, message, f.cfg.DomainAggregateAndProof))
 	signed := &cltypes.SignedAggregateAndProof{Message: message, XMSSSignature: sig[:]}
-	signed.SetVersion(clparams.PQVersion)
+	signed.SetVersion(clparams.IzarVersion)
 	service := NewAggregateAndProofService(ctx, f.syncedData, f.fc, f.clock, f.cfg, &clparams.NetworkConfig{}, opPool, false, NewBatchSignatureVerifier(ctx, nil), false)
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, &SignedAggregateAndProofForGossip{SignedAggregateAndProof: signed, ImmediateProcess: true}))
 	require.Equal(t, []pool.PQAggregate{*aggregate}, opPool.PQAttestations.Aggregates())

@@ -934,7 +934,7 @@ func (a *ApiHandler) GetEthV3ValidatorBlock(
 	}
 	// From PQ the randao reveal is a VRF proof, not a BLS signature.
 	revealSize := len(common.Bytes96{})
-	if targetVersion >= clparams.PQVersion {
+	if targetVersion >= clparams.IzarVersion {
 		revealSize = clparams.VRFProofSize
 	}
 	if len(randaoRevealBytes) != revealSize {
@@ -943,7 +943,7 @@ func (a *ApiHandler) GetEthV3ValidatorBlock(
 	}
 	var randaoReveal common.Bytes96
 	switch {
-	case targetVersion >= clparams.PQVersion:
+	case targetVersion >= clparams.IzarVersion:
 		gloasOptions.vrfProof = randaoRevealBytes
 	case query.Has("skip_randao_verification"):
 		randaoReveal = common.Bytes96{0xc0} // infinity bls signature
@@ -2300,7 +2300,7 @@ func (a *ApiHandler) produceBeaconBody(
 			targetSlot,
 		)
 		beaconBody.AttesterSlashings, beaconBody.ProposerSlashings = attesterSlashings, proposerSlashings
-		if stateVersion >= clparams.PQVersion {
+		if stateVersion >= clparams.IzarVersion {
 			if options := gloasBlockOptionsFromContext(ctx); options == nil || !options.bidRequest {
 				a.packPQAttestations(operationsState, baseBlockRoot, targetSlot, beaconBody)
 			}
@@ -2324,7 +2324,7 @@ func (a *ApiHandler) produceBeaconBody(
 	// The spec requires data.slot + 1 == state.slot, so we collect PTC votes
 	// for slot targetSlot-1 (= state.slot - 1), NOT baseBlockSlot. When slots
 	// are skipped the two differ and using baseBlockSlot produces invalid blocks.
-	if stateVersion.AfterOrEqual(clparams.GloasVersion) && stateVersion < clparams.PQVersion {
+	if stateVersion.AfterOrEqual(clparams.GloasVersion) && stateVersion < clparams.IzarVersion {
 		start := time.Now()
 		beaconBody.PayloadAttestations = a.aggregatePayloadAttestations(baseState, targetSlot-1, baseBlockRoot)
 		log.Debug("BlockProduction: aggregatePayloadAttestations took", "duration", time.Since(start), "selectedPAs", beaconBody.PayloadAttestations.Len())
@@ -2357,7 +2357,7 @@ func (a *ApiHandler) produceBeaconBody(
 		bid.ExecutionRequestsRoot = executionRequestsRoot
 		// BlobKzgCommitments are already populated during bundle processing above.
 		// From PQ a new body already has the empty XMSS signature of a self-build bid.
-		if stateVersion < clparams.PQVersion {
+		if stateVersion < clparams.IzarVersion {
 			beaconBody.SignedExecutionPayloadBid.Signature = common.Bytes96(bls.InfiniteSignature)
 		}
 

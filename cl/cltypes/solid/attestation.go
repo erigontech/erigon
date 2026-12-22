@@ -46,9 +46,9 @@ func maxCommitteesPerSlot(cfg *clparams.BeaconChainConfig, version clparams.Stat
 	switch {
 	case cfg == nil:
 		return 0
-	case version >= clparams.PQVersion && cfg.MaxCommitteesPerSlotPQ == 0:
+	case version >= clparams.IzarVersion && cfg.MaxCommitteesPerSlotPQ == 0:
 		return maxCommitteesPerSlotMainnet(version)
-	case version >= clparams.PQVersion:
+	case version >= clparams.IzarVersion:
 		return int(cfg.MaxCommitteesPerSlotPQ)
 	default:
 		return int(cfg.MaxCommitteesPerSlot)
@@ -56,14 +56,14 @@ func maxCommitteesPerSlot(cfg *clparams.BeaconChainConfig, version clparams.Stat
 }
 
 func maxCommitteesPerSlotMainnet(version clparams.StateVersion) int {
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		return int(clparams.MainnetBeaconConfig.MaxCommitteesPerSlotPQ)
 	}
 	return clparams.MaxSupportedCommitteesPerSlot
 }
 
 func (a *Attestation) signatureSize() int {
-	if a.version >= clparams.PQVersion {
+	if a.version >= clparams.IzarVersion {
 		return 0
 	}
 	return length.Bytes96
@@ -221,7 +221,7 @@ func (a *Attestation) decodeSSZWithConfig(buf []byte, version int, cfg *clparams
 		a.Data = &AttestationData{}
 		a.CommitteeBits = NewBitVector(committeeBitsLimit)
 		schema := []any{a.AggregationBits, a.Data, a.Signature[:], a.CommitteeBits}
-		if clversion >= clparams.PQVersion {
+		if clversion >= clparams.IzarVersion {
 			schema = []any{a.AggregationBits, a.Data, a.CommitteeBits}
 		}
 		if strict {
@@ -244,7 +244,7 @@ func (a *Attestation) decodeSSZWithConfig(buf []byte, version int, cfg *clparams
 
 // EncodeSSZ encodes the Attestation instance into the provided buffer.
 func (a *Attestation) EncodeSSZ(dst []byte) ([]byte, error) {
-	if a.version >= clparams.PQVersion {
+	if a.version >= clparams.IzarVersion {
 		return ssz2.MarshalSSZ(dst, a.AggregationBits, a.Data, a.CommitteeBits)
 	}
 	if a.CommitteeBits != nil {
@@ -271,7 +271,7 @@ func (a *Attestation) HashSSZProgressive() ([32]byte, error) {
 	if err != nil {
 		return [32]byte{}, err
 	}
-	if a.version >= clparams.PQVersion {
+	if a.version >= clparams.IzarVersion {
 		return merkle_tree.ProgressiveContainerRoot(pqAttestationActiveFields, aggregationBitsRoot[:], a.Data, a.CommitteeBits)
 	}
 	if a.CommitteeBits != nil {
@@ -287,7 +287,7 @@ func (a *Attestation) Clone() clonable.Clonable {
 
 func (a *Attestation) MarshalJSON() ([]byte, error) {
 	type plain Attestation
-	if a.version < clparams.PQVersion {
+	if a.version < clparams.IzarVersion {
 		return json.Marshal((*plain)(a))
 	}
 	return json.Marshal(struct {
@@ -361,7 +361,7 @@ var errXMSSSignatureSize = fmt.Errorf("XMSS signature must be %d bytes", clparam
 // EncodeSignatureField returns the SSZ signature field of a container that has a BLS
 // signature before PQ and an XMSS signature from PQ.
 func EncodeSignatureField(version clparams.StateVersion, bls *common.Bytes96, xmss []byte) ([]byte, error) {
-	if version < clparams.PQVersion {
+	if version < clparams.IzarVersion {
 		return bls[:], nil
 	}
 	if len(xmss) != clparams.XMSSSignatureSize {
@@ -372,7 +372,7 @@ func EncodeSignatureField(version clparams.StateVersion, bls *common.Bytes96, xm
 
 // DecodeSignatureField is EncodeSignatureField for decoding: from PQ it allocates *xmss.
 func DecodeSignatureField(version clparams.StateVersion, bls *common.Bytes96, xmss *[]byte) []byte {
-	if version < clparams.PQVersion {
+	if version < clparams.IzarVersion {
 		return bls[:]
 	}
 	*xmss = make([]byte, clparams.XMSSSignatureSize)
@@ -390,7 +390,7 @@ func SignatureJSON(bls common.Bytes96, xmss []byte) hexutil.Bytes {
 // UnmarshalSignatureJSON is DecodeSignatureField for JSON. A missing (nil) raw signature leaves a zero BLS
 // signature, but is an error from PQ: a container without its XMSS signature cannot be encoded.
 func UnmarshalSignatureJSON(version clparams.StateVersion, raw json.RawMessage, bls *common.Bytes96, xmss *[]byte) error {
-	if version < clparams.PQVersion {
+	if version < clparams.IzarVersion {
 		if raw == nil {
 			return nil
 		}
@@ -435,7 +435,7 @@ func (s *SingleAttestation) UnmarshalJSON(data []byte) error {
 
 // SignatureSize returns the SSZ size of a validator signature in version.
 func SignatureSize(version clparams.StateVersion) int {
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		return clparams.XMSSSignatureSize
 	}
 	return length.Bytes96

@@ -109,7 +109,7 @@ func TestExecutionPayloadBidAuthenticationPQ(t *testing.T) {
 		sig, err := key.Sign(pq.SigningMessage(signingRoot), 0)
 		require.NoError(t, err)
 		msg.XMSSSignature = sig[:]
-		entry := &bidValidationStateEntry{view: view, parentSlot: 99, parentVersion: clparams.PQVersion, parentRandao: msg.Message.PrevRandao}
+		entry := &bidValidationStateEntry{view: view, parentSlot: 99, parentVersion: clparams.IzarVersion, parentRandao: msg.Message.PrevRandao}
 		bidBuilder, err := entry.builderForBid(msg.Message, service.beaconCfg)
 		require.NoError(t, err)
 		return service.validateBidAuthentication(t.Context(), msg, entry, bidBuilder, time.Now())

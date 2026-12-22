@@ -277,7 +277,7 @@ func (s *Service) build(key dutyKey, d *duty, record *telemetry.CommitteeDuty, p
 			return err
 		}
 		att = &solid.Attestation{AggregationBits: aggregationBits, Data: data, CommitteeBits: committeeBits}
-		att.SetVersion(clparams.PQVersion)
+		att.SetVersion(clparams.IzarVersion)
 		statements, err = state.GetAttestationStatements(headState, att)
 		return err
 	}); err != nil {

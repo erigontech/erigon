@@ -54,7 +54,7 @@ func (r *PQReplay) Run(ctx context.Context) error {
 		return err
 	}
 	s := state.New(&cfg)
-	if err := s.DecodeSSZ(buf, int(clparams.PQVersion)); err != nil {
+	if err := s.DecodeSSZ(buf, int(clparams.IzarVersion)); err != nil {
 		return fmt.Errorf("decode start state: %w", err)
 	}
 	slots, err := pqBlockSlots(r.Blocks)
@@ -96,8 +96,8 @@ func (r *PQReplay) replaySlot(cfg *clparams.BeaconChainConfig, s *state.CachingB
 	if err != nil {
 		return err
 	}
-	block := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
-	if err := block.DecodeSSZ(buf, int(clparams.PQVersion)); err != nil {
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.IzarVersion)
+	if err := block.DecodeSSZ(buf, int(clparams.IzarVersion)); err != nil {
 		return fmt.Errorf("decode block: %w", err)
 	}
 	if r.Checks {
@@ -123,8 +123,8 @@ func (r *PQReplay) replaySlot(cfg *clparams.BeaconChainConfig, s *state.CachingB
 	if err != nil {
 		return err
 	}
-	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.PQVersion)}
-	if err := envelope.DecodeSSZ(buf, int(clparams.PQVersion)); err != nil {
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.IzarVersion)}
+	if err := envelope.DecodeSSZ(buf, int(clparams.IzarVersion)); err != nil {
 		return fmt.Errorf("decode envelope: %w", err)
 	}
 	machine := transition.DefaultMachine

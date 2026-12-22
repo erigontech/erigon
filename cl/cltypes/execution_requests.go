@@ -112,7 +112,7 @@ func (e *ExecutionRequests) ensureLists() {
 	if e.BuilderPQRegistrations == nil {
 		e.BuilderPQRegistrations = newBuilderPQRegistrationRequests(e.cfg)
 	}
-	if e.effectiveVersion() < clparams.PQVersion {
+	if e.effectiveVersion() < clparams.IzarVersion {
 		return
 	}
 	if e.ValidatorPreregistrations == nil {
@@ -135,7 +135,7 @@ func (e *ExecutionRequests) schema() []any {
 		e.ValidatorPreregistrations, e.BuilderPreregistrations, e.VoluntaryExits,
 	}
 	switch v := e.effectiveVersion(); {
-	case v >= clparams.PQVersion:
+	case v >= clparams.IzarVersion:
 		return fields[:10]
 	case v >= clparams.HezeVersion:
 		return fields[:7]
@@ -197,7 +197,7 @@ func (e *ExecutionRequests) initializeDecodeLists(version int) {
 		e.ValidatorPQRegistrations = nil
 		e.BuilderPQRegistrations = nil
 	}
-	if decodedVersion < clparams.PQVersion {
+	if decodedVersion < clparams.IzarVersion {
 		e.ValidatorPreregistrations = nil
 		e.BuilderPreregistrations = nil
 		e.VoluntaryExits = nil
@@ -237,7 +237,7 @@ func (e *ExecutionRequests) withVersion(version clparams.StateVersion) *Executio
 		out.ValidatorPQRegistrations = e.ValidatorPQRegistrations
 		out.BuilderPQRegistrations = e.BuilderPQRegistrations
 	}
-	if version >= clparams.PQVersion {
+	if version >= clparams.IzarVersion {
 		out.ValidatorPreregistrations = e.ValidatorPreregistrations
 		out.BuilderPreregistrations = e.BuilderPreregistrations
 		out.VoluntaryExits = e.VoluntaryExits
@@ -308,7 +308,7 @@ func (e *ExecutionRequests) Clone() clonable.Clonable {
 		out.BuilderPQRegistrations.Append(&copied)
 		return true
 	})
-	if e.effectiveVersion() >= clparams.PQVersion {
+	if e.effectiveVersion() >= clparams.IzarVersion {
 		appendRequestCopies(out.ValidatorPreregistrations, e.ValidatorPreregistrations)
 		appendRequestCopies(out.BuilderPreregistrations, e.BuilderPreregistrations)
 		appendRequestCopies(out.VoluntaryExits, e.VoluntaryExits)
@@ -374,7 +374,7 @@ func (e *ExecutionRequests) validateForConfig(cfg *clparams.BeaconChainConfig) e
 			return fmt.Errorf("builder pq registrations: %w", err)
 		}
 	}
-	if e.effectiveVersion() >= clparams.PQVersion {
+	if e.effectiveVersion() >= clparams.IzarVersion {
 		if err := e.ValidatorPreregistrations.ValidateBounds(int(cfg.MaxValidatorPreregistrationRequestsPerPayload)); err != nil {
 			return fmt.Errorf("validator preregistrations: %w", err)
 		}
@@ -412,7 +412,7 @@ func (e *ExecutionRequests) validateListsPresent() error {
 			return errors.New("nil builder pq registration requests")
 		}
 	}
-	if e.effectiveVersion() >= clparams.PQVersion && (e.ValidatorPreregistrations == nil || e.BuilderPreregistrations == nil || e.VoluntaryExits == nil) {
+	if e.effectiveVersion() >= clparams.IzarVersion && (e.ValidatorPreregistrations == nil || e.BuilderPreregistrations == nil || e.VoluntaryExits == nil) {
 		return errors.New("nil pq execution requests")
 	}
 	return nil
@@ -443,7 +443,7 @@ func (e *ExecutionRequests) validateListElements() error {
 	if err := solid.RangeErr(e.BuilderPQRegistrations, rejectNilRequest("builder pq registration", func(request *solid.BuilderPQRegistrationRequest) bool { return request == nil })); err != nil {
 		return err
 	}
-	if e.effectiveVersion() < clparams.PQVersion {
+	if e.effectiveVersion() < clparams.IzarVersion {
 		return nil
 	}
 	if err := solid.RangeErr(e.ValidatorPreregistrations, rejectNilRequest("validator preregistration", func(request *solid.ValidatorPreregistrationRequest) bool { return request == nil })); err != nil {
@@ -482,7 +482,7 @@ func (e *ExecutionRequests) validateForPersistence(cfg *clparams.BeaconChainConf
 			return fmt.Errorf("builder pq registrations exceed decoder resource limit: %w", err)
 		}
 	}
-	if e.effectiveVersion() >= clparams.PQVersion {
+	if e.effectiveVersion() >= clparams.IzarVersion {
 		if err := e.ValidatorPreregistrations.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeValidatorPreregistrationRequest)); err != nil {
 			return fmt.Errorf("validator preregistrations exceed decoder resource limit: %w", err)
 		}
@@ -607,7 +607,7 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	if !e.isHeze() && (c.ValidatorPQRegistrations.Len() > 0 || c.BuilderPQRegistrations.Len() > 0) {
 		return errors.New("pq registration execution requests before heze")
 	}
-	if e.effectiveVersion() < clparams.PQVersion {
+	if e.effectiveVersion() < clparams.IzarVersion {
 		return nil
 	}
 	e.ValidatorPreregistrations, e.BuilderPreregistrations, e.VoluntaryExits = nil, nil, nil

@@ -48,7 +48,7 @@ func TestAttestationSubnetScoringUsesPQSubnetCount(t *testing.T) {
 	networkConfig, mainnet := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	cfg := *mainnet
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
 	g := &GossipManager{beaconConfig: &cfg, networkConfig: networkConfig, ethClock: newTestClock(&cfg), activeIndicies: 65536}
 	params := g.defaultAggregateSubnetTopicParams()
 	require.NotNil(t, params)

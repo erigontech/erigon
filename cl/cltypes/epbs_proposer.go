@@ -108,7 +108,7 @@ func (s *SignedProposerPreferences) MarshalJSON() ([]byte, error) {
 }
 
 func (s *SignedProposerPreferences) SetVersion(version clparams.StateVersion) {
-	s.pq = version >= clparams.PQVersion
+	s.pq = version >= clparams.IzarVersion
 }
 
 // UnmarshalJSON decodes the signature of the version set by SetVersion.
@@ -159,7 +159,7 @@ func (s *SignedProposerPreferences) DecodeSSZStrict(buf []byte, version int) err
 
 func (s *SignedProposerPreferences) decodeSSZ(buf []byte, version int, strict bool) error {
 	s.Message = new(ProposerPreferences)
-	s.pq = version >= int(clparams.PQVersion)
+	s.pq = version >= int(clparams.IzarVersion)
 	sig := solid.DecodeSignatureField(clparams.StateVersion(version), &s.Signature, &s.XMSSSignature)
 	if strict {
 		return ssz2.UnmarshalSSZStrict(buf, version, s.Message, sig)

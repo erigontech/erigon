@@ -167,7 +167,7 @@ var prefetchAttemptTimeout = 10 * time.Second
 // BlocksPerRangeRequest scales a by-range block count down at PQ, where the STARK proof makes a block about four times
 // larger, so one response takes about as long as before.
 func BlocksPerRangeRequest(cfg *clparams.BeaconChainConfig, slot, count uint64) uint64 {
-	if cfg != nil && cfg.GetCurrentStateVersion(slot/cfg.SlotsPerEpoch) >= clparams.PQVersion {
+	if cfg != nil && cfg.GetCurrentStateVersion(slot/cfg.SlotsPerEpoch) >= clparams.IzarVersion {
 		return count / 4
 	}
 	return count

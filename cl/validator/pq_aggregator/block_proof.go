@@ -129,7 +129,7 @@ func (b *BlockProofs) Run() {
 // prepare builds the slot proof of voteSlot from three quarters into the slot until its votes can be included, if a
 // local validator proposes in the slots that can include them.
 func (b *BlockProofs) prepare(voteSlot uint64) {
-	if b.cfg.GetCurrentStateVersion(voteSlot/b.cfg.SlotsPerEpoch) < clparams.PQVersion {
+	if b.cfg.GetCurrentStateVersion(voteSlot/b.cfg.SlotsPerEpoch) < clparams.IzarVersion {
 		return
 	}
 	b.mu.Lock()
@@ -222,7 +222,7 @@ func (b *BlockProofs) onChainAggregate(v *vote) *solid.Attestation {
 		Data:            v.data,
 		CommitteeBits:   committeeBits,
 	}
-	att.SetVersion(clparams.PQVersion)
+	att.SetVersion(clparams.IzarVersion)
 	return att
 }
 

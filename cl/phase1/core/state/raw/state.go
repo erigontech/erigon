@@ -266,7 +266,7 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 		obj["payload_expected_withdrawals"] = b.payloadExpectedWithdrawals
 		obj["ptc_window"] = b.ptcWindow
 	}
-	if b.version >= clparams.PQVersion {
+	if b.version >= clparams.IzarVersion {
 		delete(obj, "current_sync_committee")
 		delete(obj, "next_sync_committee")
 		obj["validator_preregistrations"] = b.validatorPreregistrations

@@ -1782,7 +1782,7 @@ func TestPQBlocksRoundTripThroughTheBlockSnapshot(t *testing.T) {
 	var parentRoot common.Hash
 	// One block every 1000 slots keeps the dump below its limit of skipped slots in a row.
 	for slot := uint64(0); slot < snaptype.CaplinMergeLimit; slot += 1000 {
-		block := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
+		block := cltypes.NewSignedBeaconBlock(cfg, clparams.IzarVersion)
 		block.Block.Slot = slot
 		block.Block.ProposerIndex = slot + 7
 		block.Block.ParentRoot = parentRoot
@@ -1815,7 +1815,7 @@ func TestPQBlocksRoundTripThroughTheBlockSnapshot(t *testing.T) {
 			bySlot, err := reader.ReadBlockBySlot(t.Context(), tx, slot)
 			require.NoError(t, err, "slot %d", slot)
 			require.NotNil(t, bySlot, "slot %d", slot)
-			require.Equal(t, clparams.PQVersion, bySlot.Version())
+			require.Equal(t, clparams.IzarVersion, bySlot.Version())
 			gotSSZ, err := bySlot.EncodeSSZ(nil)
 			require.NoError(t, err)
 			require.Equal(t, wantSSZ, gotSSZ, "slot %d", slot)
