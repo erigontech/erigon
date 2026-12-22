@@ -1782,7 +1782,9 @@ func TestPQBlocksRoundTripThroughTheBlockSnapshot(t *testing.T) {
 	opts := mdbx.New(dbcfg.CaplinDB, log.New()).Path(dirs.CaplinIndexing)
 	db := opts.MustOpen()
 	t.Cleanup(db.Close)
-	signature := bytes.Repeat([]byte{0xa5}, clparams.XMSSSignatureSize)
+	envelopeSignature := func(slot uint64) []byte {
+		return bytes.Repeat([]byte{0xa5 + byte(slot/1000)}, clparams.XMSSSignatureSize)
+	}
 	var blocks []*cltypes.SignedBeaconBlock
 	var parentRoot common.Hash
 	// One block every 1000 slots keeps the dump below its limit of skipped slots in a row.
@@ -1798,7 +1800,7 @@ func TestPQBlocksRoundTripThroughTheBlockSnapshot(t *testing.T) {
 			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
 				return err
 			}
-			return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, slot, root, signature)
+			return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, slot, root, envelopeSignature(slot))
 		}))
 		parentRoot = root
 		blocks = append(blocks, block)
@@ -1842,7 +1844,7 @@ func TestPQBlocksRoundTripThroughTheBlockSnapshot(t *testing.T) {
 			stored, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, slot, root)
 			require.NoError(t, err)
 			require.True(t, found)
-			require.Equal(t, signature, stored)
+			require.Equal(t, envelopeSignature(slot), stored, "slot %d", slot)
 
 			header, err := reader.ReadHeaderByRoot(t.Context(), tx, root)
 			require.NoError(t, err)

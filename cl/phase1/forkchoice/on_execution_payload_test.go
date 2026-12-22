@@ -1485,6 +1485,38 @@ func TestRetryPendingExecutionPayloadEnvelopesKeepsNextSlotWithinClockDisparity(
 	require.True(t, pending.Contains(blockRoot))
 }
 
+func TestExecutionPayloadIngressRejectsInconsistentSignatureBeforeQueue(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	root := common.Hash{1}
+	message := cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.PQVersion)
+	message.BeaconBlockRoot = root
+	message.Payload.Extra = solid.NewExtraData()
+	message.Payload.Transactions = &solid.TransactionsSSZ{}
+	message.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: message, XMSSSignature: make([]byte, clparams.XMSSSignatureSize)}
+	require.NoError(t, envelope.ValidateForConfig(cfg))
+	pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+	require.NoError(t, err)
+	local, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+	require.NoError(t, err)
+	f := &ForkChoiceStore{
+		forkGraph:                      pendingRetryForkGraph{},
+		beaconCfg:                      cfg,
+		pendingEnvelopes:               pending,
+		pendingLocalSelfBuildEnvelopes: local,
+	}
+	t.Run("remote", func(t *testing.T) {
+		err := f.OnExecutionPayload(t.Context(), envelope, false, true)
+		require.False(t, pending.Contains(root), "queued envelope, error %v", err)
+		require.ErrorContains(t, err, "signature")
+	})
+	t.Run("local", func(t *testing.T) {
+		err := f.ApplyLocalSelfBuildEnvelope(t.Context(), envelope)
+		require.False(t, local.Contains(root), "queued envelope, error %v", err)
+		require.ErrorContains(t, err, "signature")
+	})
+}
+
 func TestMissingBlockExecutionPayloadEnvelopeQueuesAtIngress(t *testing.T) {
 	for _, missingState := range []bool{false, true} {
 		for _, localOrigin := range []bool{false, true} {

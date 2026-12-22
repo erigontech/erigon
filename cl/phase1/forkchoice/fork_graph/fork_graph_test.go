@@ -1581,7 +1581,7 @@ func TestConcurrentEnvelopeReadAndDump(t *testing.T) {
 	require.NoError(t, dumpErr)
 }
 
-func TestSignedEnvelopeAfterRestart(t *testing.T) {
+func TestSignedEnvelopeFileReopen(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion, clparams.PQVersion} {
 		t.Run(version.String(), func(t *testing.T) {

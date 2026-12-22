@@ -410,10 +410,6 @@ func (f *forkGraphDisk) DumpEnvelopeOnDisk(blockRoot common.Hash, envelope *clty
 	if validateErr := envelope.ValidateForPersistence(f.beaconCfg); validateErr != nil {
 		return fmt.Errorf("cannot persist invalid envelope: %w", validateErr)
 	}
-	version := envelope.Message.Payload.Version()
-	if size := len(envelope.SignatureBytes()); size != solid.SignatureSize(version) {
-		return fmt.Errorf("cannot persist %s envelope with signature length %d", version, size)
-	}
 	if envelope.Message.BeaconBlockRoot != blockRoot {
 		return fmt.Errorf("cannot persist envelope for root %x with embedded root %x", blockRoot, envelope.Message.BeaconBlockRoot)
 	}
@@ -477,7 +473,7 @@ func (f *forkGraphDisk) DumpEnvelopeOnDisk(blockRoot common.Hash, envelope *clty
 		defer snappypool.PutWriter(sw)
 		length := make([]byte, 8)
 		binary.BigEndian.PutUint64(length, uint64(len(f.envelopeSSZBuffer)))
-		if _, writeErr := sw.Write([]byte{byte(version)}); writeErr != nil {
+		if _, writeErr := sw.Write([]byte{byte(envelope.Message.Payload.Version())}); writeErr != nil {
 			log.Error("failed to write envelope version", "err", writeErr)
 			return writeErr
 		}

@@ -133,6 +133,8 @@ func (f *rebuildFixture) setPQChild() {
 	f.child.Block.Slot = f.cfg.SlotsPerEpoch
 	f.child.Block.ParentRoot = f.root
 	f.child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = f.want.Message.Payload.BlockHash
+	f.child.Block.Body.ParentExecutionRequests.ValidatorPQRegistrations = f.want.Message.ExecutionRequests.ValidatorPQRegistrations
+	f.child.Block.Body.ParentExecutionRequests.BuilderPQRegistrations = f.want.Message.ExecutionRequests.BuilderPQRegistrations
 }
 
 func TestRebuildRejectsPQRequestsForHezeParent(t *testing.T) {
@@ -638,6 +640,10 @@ func newRebuildFixtureWithVersion(t *testing.T, bal []byte, version clparams.Sta
 	reader := tests.NewMockBlockReader()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	requests := cltypes.NewExecutionRequestsWithVersion(&cfg, version)
+	if version == clparams.HezeVersion {
+		requests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{PQData: common.Bytes80{1}})
+		requests.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{PQData: common.Bytes40{2}})
+	}
 	payload := cltypes.NewEth1Block(version, &cfg)
 	payload.ParentHash = common.Hash{1}
 	payload.FeeRecipient = common.Address{2}

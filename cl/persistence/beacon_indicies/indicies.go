@@ -226,15 +226,9 @@ func WriteExecutionPayloadEnvelopeSignature(tx kv.RwTx, slot uint64, blockRoot c
 }
 
 func WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx kv.RwTx, slot uint64, blockRoot common.Hash, signature []byte) error {
-	stored, found, err := ReadExecutionPayloadEnvelopeSignature(tx, slot, blockRoot)
-	if err != nil || (found && len(stored) == len(signature)) {
+	_, found, err := ReadExecutionPayloadEnvelopeSignature(tx, slot, blockRoot)
+	if err != nil || found {
 		return err
-	}
-	if found {
-		header, _, err := ReadSignedHeaderByBlockRoot(tx, blockRoot)
-		if err != nil || header == nil || header.EncodingSizeSSZ() != header.Header.EncodingSizeSSZ()+len(signature) {
-			return err
-		}
 	}
 	return WriteExecutionPayloadEnvelopeSignature(tx, slot, blockRoot, signature)
 }

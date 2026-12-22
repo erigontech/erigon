@@ -257,35 +257,6 @@ func TestWriteExecutionPayloadEnvelopeSignatureIfAbsent(t *testing.T) {
 	}
 }
 
-func TestBackfillKeepsEnvelopeSignatureMatchingSignedHeader(t *testing.T) {
-	_, tx := mdbxtest.NewTestTx(t)
-	bls := bytes.Repeat([]byte{1}, len(common.Bytes96{}))
-	xmss := bytes.Repeat([]byte{2}, clparams.XMSSSignatureSize)
-	for _, tc := range []struct {
-		version clparams.StateVersion
-		want    []byte
-		wrong   []byte
-	}{
-		{clparams.HezeVersion, bls, xmss},
-		{clparams.PQVersion, xmss, bls},
-	} {
-		t.Run(tc.version.String(), func(t *testing.T) {
-			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, tc.version)
-			root, err := block.Block.HashSSZ()
-			require.NoError(t, err)
-			require.NoError(t, WriteBeaconBlockAndIndicies(tx, block, true))
-			require.NoError(t, WriteExecutionPayloadEnvelopeSignature(tx, 0, root, tc.wrong))
-			require.NoError(t, WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx, 0, root, tc.want))
-			require.NoError(t, WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx, 0, root, tc.wrong))
-			got, found, err := ReadExecutionPayloadEnvelopeSignature(tx, 0, root)
-			require.NoError(t, err)
-			require.True(t, found)
-			require.Len(t, got, len(tc.want))
-			require.Equal(t, tc.want, got)
-		})
-	}
-}
-
 func TestWriteBlockRoot(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
