@@ -947,6 +947,23 @@ func TestPostPayloadAttestationsRejectsNonCanonicalSSZAndTrailingJSON(t *testing
 	}
 }
 
+func TestPostPayloadAttestationsCapsIzarJSONCardinality(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	izarMax := int(handler.beaconChainCfg.PtcSizeIzar)
+	for _, count := range []int{izarMax, izarMax + 1} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			body := "[" + strings.TrimSuffix(strings.Repeat("{},", count), ",") + "]"
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/payload_attestations", strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Eth-Consensus-Version", clparams.IzarVersion.String())
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Equal(t, count > izarMax, strings.Contains(recorder.Body.String(), "exceeds"), recorder.Body.String())
+		})
+	}
+}
+
 func TestPostPayloadAttestationsCapsJSONCardinality(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	maxItems := int(handler.beaconChainCfg.PtcSize)
@@ -3867,7 +3884,7 @@ func TestAggregatePayloadAttestationMessagesFiltersAndLimits(t *testing.T) {
 		newTestPayloadAttestationMessage(t, 14, third),
 	}
 
-	attestations, err := aggregatePayloadAttestationMessages(&cfg, ptc, messages)
+	attestations, err := aggregatePayloadAttestationMessages(&cfg, clparams.GloasVersion, ptc, messages)
 
 	require.NoError(t, err)
 	require.Equal(t, 2, attestations.Len())
@@ -3877,6 +3894,21 @@ func TestAggregatePayloadAttestationMessagesFiltersAndLimits(t *testing.T) {
 	require.Equal(t, []int{2}, attestations.Get(1).AggregationBits.GetOnIndices())
 }
 
+func TestAggregatePayloadAttestationMessagesUsesIzarPtcSize(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.PtcSizeIzar = 3
+	ptc := fixedPTCProvider{ptc: map[uint64][]uint64{12: {10, 11, 12}}}
+
+	attestations, err := aggregatePayloadAttestationMessages(&cfg, clparams.IzarVersion, ptc, []*cltypes.PayloadAttestationMessage{
+		newTestPayloadAttestationMessage(t, 11, common.HexToHash("0x1111")),
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, 1, attestations.Len())
+	require.Equal(t, 3, attestations.Get(0).AggregationBits.BitCap())
+	require.Equal(t, []int{1}, attestations.Get(0).AggregationBits.GetOnIndices())
+}
+
 func TestAggregatePayloadAttestationMessagesIncludesDuplicatePTCPositions(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.PtcSize = 3
@@ -3884,7 +3916,7 @@ func TestAggregatePayloadAttestationMessagesIncludesDuplicatePTCPositions(t *tes
 	ptc := fixedPTCProvider{ptc: map[uint64][]uint64{12: {10, 10, 11}}}
 	root := common.HexToHash("0x1111")
 
-	attestations, err := aggregatePayloadAttestationMessages(&cfg, ptc, []*cltypes.PayloadAttestationMessage{
+	attestations, err := aggregatePayloadAttestationMessages(&cfg, clparams.GloasVersion, ptc, []*cltypes.PayloadAttestationMessage{
 		newTestPayloadAttestationMessage(t, 10, root),
 		newTestPayloadAttestationMessage(t, 11, root),
 	})
@@ -3904,7 +3936,7 @@ func TestAggregatePayloadAttestationMessagesSkipsMalformedSignatureGroup(t *test
 	bad := newTestPayloadAttestationMessage(t, 10, badRoot)
 	bad.Signature = common.Bytes96{0x01}
 
-	attestations, err := aggregatePayloadAttestationMessages(&cfg, ptc, []*cltypes.PayloadAttestationMessage{
+	attestations, err := aggregatePayloadAttestationMessages(&cfg, clparams.GloasVersion, ptc, []*cltypes.PayloadAttestationMessage{
 		bad,
 		newTestPayloadAttestationMessage(t, 11, goodRoot),
 	})
@@ -3929,7 +3961,7 @@ func TestAggregatePayloadAttestationMessagesSkipsInfiniteAggregate(t *testing.T)
 	surviving := newTestPayloadAttestationMessage(t, 12, root)
 	surviving.Data.PayloadPresent = !first.Data.PayloadPresent
 
-	attestations, err := aggregatePayloadAttestationMessages(&cfg, ptc, []*cltypes.PayloadAttestationMessage{
+	attestations, err := aggregatePayloadAttestationMessages(&cfg, clparams.GloasVersion, ptc, []*cltypes.PayloadAttestationMessage{
 		first,
 		second,
 		surviving,
@@ -3954,7 +3986,7 @@ func TestAggregatePayloadAttestationMessagesSkipsUnavailablePTC(t *testing.T) {
 	skipped := newTestPayloadAttestationMessage(t, 10, common.HexToHash("0x2222"))
 	skipped.Data.Slot = 13
 
-	attestations, err := aggregatePayloadAttestationMessages(&cfg, ptc, []*cltypes.PayloadAttestationMessage{
+	attestations, err := aggregatePayloadAttestationMessages(&cfg, clparams.GloasVersion, ptc, []*cltypes.PayloadAttestationMessage{
 		skipped,
 		newTestPayloadAttestationMessage(t, 10, goodRoot),
 	})

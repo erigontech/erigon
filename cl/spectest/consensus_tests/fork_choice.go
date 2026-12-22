@@ -564,9 +564,8 @@ func doCheck(t *testing.T, stepstr string, store *forkchoice.ForkChoiceStore, e 
 	}
 }
 
-func expectedPTCVotes(t *testing.T, stepstr string, votes *ForkChoicePTCVotes) [clparams.PtcSize]int8 {
-	require.Len(t, votes.Votes, int(clparams.PtcSize), stepstr)
-	var expected [clparams.PtcSize]int8
+func expectedPTCVotes(t *testing.T, stepstr string, votes *ForkChoicePTCVotes) []int8 {
+	expected := make([]int8, len(votes.Votes))
 	for i, vote := range votes.Votes {
 		switch {
 		case vote == nil:

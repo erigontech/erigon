@@ -337,7 +337,7 @@ func (a *ApiHandler) GetEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter
 
 	results := solid.NewStaticListSSZ[*cltypes.PayloadAttestation](
 		int(a.beaconChainCfg.MaxPayloadAttestations),
-		cltypes.PayloadAttestationSSZSizeWithPtcSize(a.beaconChainCfg.PtcSize),
+		cltypes.PayloadAttestationSSZSizeWithPtcSize(a.beaconChainCfg.PtcSizeForVersion(version)),
 	)
 
 	if a.epbsPool == nil {
@@ -366,7 +366,7 @@ func (a *ApiHandler) GetEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter
 	})
 	if err == nil {
 		var aggregated *solid.ListSSZ[*cltypes.PayloadAttestation]
-		if aggregated, err = aggregatePayloadAttestationMessages(a.beaconChainCfg, ptcProvider, messages); err == nil {
+		if aggregated, err = aggregatePayloadAttestationMessages(a.beaconChainCfg, version, ptcProvider, messages); err == nil {
 			results = aggregated
 		}
 	}
@@ -401,12 +401,14 @@ func snapshotPayloadAttestationPTCs(
 
 func aggregatePayloadAttestationMessages(
 	cfg *clparams.BeaconChainConfig,
+	version clparams.StateVersion,
 	ptcProvider payloadAttestationPTCProvider,
 	messages []*cltypes.PayloadAttestationMessage,
 ) (*solid.ListSSZ[*cltypes.PayloadAttestation], error) {
+	ptcSize := cfg.PtcSizeForVersion(version)
 	result := solid.NewStaticListSSZ[*cltypes.PayloadAttestation](
 		int(cfg.MaxPayloadAttestations),
-		cltypes.PayloadAttestationSSZSizeWithPtcSize(cfg.PtcSize),
+		cltypes.PayloadAttestationSSZSizeWithPtcSize(ptcSize),
 	)
 
 	type dataKey struct {
@@ -472,7 +474,7 @@ func aggregatePayloadAttestationMessages(
 	}
 	candidates := make([]candidate, 0, len(groups))
 	for _, group := range groups {
-		bits := solid.NewBitVector(int(cfg.PtcSize))
+		bits := solid.NewBitVector(int(ptcSize))
 		signatures := make([][]byte, 0, len(group.sigs))
 		for ptcIndex, signature := range group.sigs {
 			if err := bits.SetBitAt(ptcIndex, true); err != nil {
@@ -574,7 +576,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 	empty := &cltypes.PayloadAttestationMessage{Data: new(cltypes.PayloadAttestationData)}
 	empty.SetVersion(version)
 	msgSize := empty.EncodingSizeSSZ()
-	maxSSZSize := int64(a.beaconChainCfg.PtcSize) * int64(msgSize)
+	ptcSize := a.beaconChainCfg.PtcSizeForVersion(version)
+	maxSSZSize := int64(ptcSize) * int64(msgSize)
 	switch contentType {
 	case "application/octet-stream":
 		octets, err := io.ReadAll(limitedRequestBody(w, r, maxSSZSize))
@@ -612,14 +615,14 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("request body contains trailing data")).WriteTo(w)
 			return
 		}
+		if uint64(len(raws)) > ptcSize {
+			beaconhttp.NewEndpointError(http.StatusBadRequest,
+				fmt.Errorf("payload attestation count %d exceeds %d", len(raws), ptcSize)).WriteTo(w)
+			return
+		}
 		req, err = decodeVersionedJSONElements[cltypes.PayloadAttestationMessage](raws, version)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
-			return
-		}
-		if uint64(len(req)) > a.beaconChainCfg.PtcSize {
-			beaconhttp.NewEndpointError(http.StatusBadRequest,
-				fmt.Errorf("payload attestation count %d exceeds %d", len(req), a.beaconChainCfg.PtcSize)).WriteTo(w)
 			return
 		}
 	default:

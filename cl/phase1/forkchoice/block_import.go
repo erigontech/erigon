@@ -157,8 +157,7 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	// [New in Gloas:EIP7732] GLOAS-specific on_block logic (post state transition)
 	if blockVersion >= clparams.GloasVersion {
 		// Initialize payload timeliness and data availability votes for this block
-		f.payloadTimelinessVote.Store(blockRoot, [clparams.PtcSize]int8{})
-		f.payloadDataAvailabilityVote.Store(blockRoot, [clparams.PtcSize]int8{})
+		f.initPayloadVotes(blockRoot, blockVersion)
 		if block.Body.PayloadAttestations != nil {
 			f.notifyPtcMessages(postState, block.Body.PayloadAttestations)
 		}

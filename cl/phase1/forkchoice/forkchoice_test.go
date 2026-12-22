@@ -162,7 +162,7 @@ func TestGloasAnchorStartsWithoutPtcVotes(t *testing.T) {
 	for _, votes := range []*sync.Map{&store.payloadTimelinessVote, &store.payloadDataAvailabilityVote} {
 		value, ok := votes.Load(common.Hash(root))
 		require.True(t, ok)
-		require.Equal(t, [clparams.PtcSize]int8{}, value)
+		require.Equal(t, make([]int8, clparams.PtcSize), value)
 	}
 }
 

@@ -199,8 +199,8 @@ func buildPayloadAttestationValidationContext(blockState *state.CachingBeaconSta
 	if err != nil {
 		return nil, err
 	}
-	if len(ptc) != int(blockState.BeaconConfig().PtcSize) {
-		return nil, fmt.Errorf("invalid PTC length %d, expected %d", len(ptc), blockState.BeaconConfig().PtcSize)
+	if ptcSize := blockState.BeaconConfig().PtcSizeForVersion(blockState.Version()); uint64(len(ptc)) != ptcSize {
+		return nil, fmt.Errorf("invalid PTC length %d, expected %d", len(ptc), ptcSize)
 	}
 	domain, err := blockState.GetDomain(blockState.BeaconConfig().DomainPtcAttester, state.GetEpochAtSlot(blockState.BeaconConfig(), slot))
 	if err != nil {

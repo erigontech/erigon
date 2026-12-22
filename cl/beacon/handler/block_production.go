@@ -4247,7 +4247,7 @@ func (a *ApiHandler) aggregatePayloadAttestations(
 		return result
 	}
 
-	aggregated, err := aggregatePayloadAttestationMessages(a.beaconChainCfg, baseState, msgs)
+	aggregated, err := aggregatePayloadAttestationMessages(a.beaconChainCfg, baseState.Version(), baseState, msgs)
 	if err != nil {
 		log.Warn("BlockProduction: failed to aggregate payload attestations", "slot", parentSlot, "err", err)
 		return result

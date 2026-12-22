@@ -125,25 +125,12 @@ func (f *ForkChoiceStore) recordPayloadAttestationVotes(
 	f.ptcVoteMu.Lock()
 	defer f.ptcVoteMu.Unlock()
 
-	var timelinessVotes [clparams.PtcSize]int8
-	if existing, ok := f.payloadTimelinessVote.Load(blockRoot); ok {
-		timelinessVotes = existing.([clparams.PtcSize]int8)
-	}
-	var dataAvailabilityVotes [clparams.PtcSize]int8
-	if existing, ok := f.payloadDataAvailabilityVote.Load(blockRoot); ok {
-		dataAvailabilityVotes = existing.([clparams.PtcSize]int8)
-	}
 	if firstValidOnly {
 		if err := f.claimFirstValidPayloadAttestation(validatorIndex, data.Slot, data.Slot); err != nil {
 			return err
 		}
 	}
-	for _, idx := range ptcIndices {
-		timelinessVotes[idx] = boolToVote(data.PayloadPresent)
-		dataAvailabilityVotes[idx] = boolToVote(data.BlobDataAvailable)
-	}
-	f.payloadTimelinessVote.Store(blockRoot, timelinessVotes)
-	f.payloadDataAvailabilityVote.Store(blockRoot, dataAvailabilityVotes)
+	f.storePayloadVotesLocked(ptcIndices, data, blockRoot)
 	return nil
 }
 

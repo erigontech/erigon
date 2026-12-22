@@ -453,8 +453,28 @@ func TestPayloadAttestationValidationContextRejectsOutOfRangeValidator(t *testin
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
+func TestPayloadAttestationValidationContextUsesIzarPtcSize(t *testing.T) {
+	f, _, blockState, root, _ := newPayloadAttestationValidationContextTestStoreAt(t, clparams.IzarVersion, []uint64{1, 0, 1}, 2)
+	require.NotEqual(t, blockState.BeaconConfig().PtcSize, blockState.BeaconConfig().PtcSizeIzar)
+
+	validationContext, err := f.payloadAttestationValidationContext(t.Context(), root, blockState.Slot())
+
+	require.NoError(t, err)
+	require.Equal(t, map[uint64][]int{0: {1}, 1: {0, 2}}, validationContext.positions)
+}
+
 func newPayloadAttestationValidationContextTestStore(
 	t *testing.T,
+	ptc []uint64,
+	validatorCount int,
+) (*ForkChoiceStore, *getFinalizedExecutionHashForkGraph, *state.CachingBeaconState, common.Hash, []common.Bytes48) {
+	t.Helper()
+	return newPayloadAttestationValidationContextTestStoreAt(t, clparams.GloasVersion, ptc, validatorCount)
+}
+
+func newPayloadAttestationValidationContextTestStoreAt(
+	t *testing.T,
+	version clparams.StateVersion,
 	ptc []uint64,
 	validatorCount int,
 ) (*ForkChoiceStore, *getFinalizedExecutionHashForkGraph, *state.CachingBeaconState, common.Hash, []common.Bytes48) {
@@ -462,9 +482,14 @@ func newPayloadAttestationValidationContextTestStore(
 	cfg := clparams.MainnetBeaconConfig
 	clparams.ApplyMinimalPreset(&cfg)
 	cfg.GloasForkEpoch = 0
-	cfg.PtcSize = uint64(len(ptc))
+	if version >= clparams.IzarVersion {
+		cfg.IzarForkEpoch = 0
+		cfg.PtcSizeIzar = uint64(len(ptc))
+	} else {
+		cfg.PtcSize = uint64(len(ptc))
+	}
 	blockState := state.New(&cfg)
-	blockState.SetVersion(clparams.GloasVersion)
+	blockState.SetVersion(version)
 	const slot = uint64(5)
 	require.NoError(t, blockState.SetSlot(slot))
 	ptcWindow := solid.NewUint64VectorOfVectors(int(3*cfg.SlotsPerEpoch), len(ptc))
@@ -475,7 +500,6 @@ func newPayloadAttestationValidationContextTestStore(
 	blockState.SetPtcWindow(ptcWindow)
 	publicKeys := make([]common.Bytes48, validatorCount)
 	for validatorIndex := range validatorCount {
-		publicKeys[validatorIndex][0] = byte(validatorIndex + 1)
 		validator := solid.NewValidatorFromParameters(
 			publicKeys[validatorIndex],
 			common.Hash{},
@@ -486,6 +510,14 @@ func newPayloadAttestationValidationContextTestStore(
 			cfg.FarFutureEpoch,
 			cfg.FarFutureEpoch,
 		)
+		if version >= clparams.IzarVersion {
+			validator = solid.NewValidatorPQ()
+			validator.SetEffectiveBalance(cfg.MaxEffectiveBalance)
+			validator.SetExitEpoch(cfg.FarFutureEpoch)
+			validator.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+		}
+		publicKeys[validatorIndex][len(common.Bytes48{})-1] = byte(validatorIndex + 1)
+		validator.SetPublicKey(publicKeys[validatorIndex])
 		require.NoError(t, blockState.AddValidator(validator, cfg.MaxEffectiveBalance))
 	}
 	contexts, err := newPayloadAttestationValidationContexts()
@@ -590,10 +622,10 @@ func addGossipPayloadAttestationSigner(
 		publicKeys: map[uint64]common.Bytes48{validatorIndex: publicKey},
 	})
 	if _, ok := f.payloadTimelinessVote.Load(root); !ok {
-		f.payloadTimelinessVote.Store(root, [clparams.PtcSize]int8{})
+		f.payloadTimelinessVote.Store(root, make([]int8, clparams.PtcSize))
 	}
 	if _, ok := f.payloadDataAvailabilityVote.Load(root); !ok {
-		f.payloadDataAvailabilityVote.Store(root, [clparams.PtcSize]int8{})
+		f.payloadDataAvailabilityVote.Store(root, make([]int8, clparams.PtcSize))
 	}
 	sign := func(payloadPresent bool) *cltypes.PayloadAttestationMessage {
 		data := &cltypes.PayloadAttestationData{
@@ -648,8 +680,8 @@ func TestOnGossipPayloadAttestationMessageInjectedVerifierErrorRejects(t *testin
 	require.NotErrorIs(t, err, ErrIgnore)
 	require.NotContains(t, strings.ToLower(err.Error()), "ignore")
 	timeliness, dataAvailability, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
-	require.Equal(t, [clparams.PtcSize]int8{}, dataAvailability)
+	require.Equal(t, make([]int8, clparams.PtcSize), timeliness)
+	require.Equal(t, make([]int8, clparams.PtcSize), dataAvailability)
 	require.NoError(t, f.OnGossipPayloadAttestationMessage(context.Background(), msg, func(context.Context, []byte, []byte, []byte) error {
 		return nil
 	}))
@@ -675,8 +707,8 @@ func TestOnGossipPayloadAttestationMessageDoesNotCountLateMessage(t *testing.T) 
 	require.ErrorIs(t, err, ErrPayloadAttestationNotCurrentSlot)
 	require.NotErrorIs(t, err, ErrIgnore)
 	timeliness, dataAvailability, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
-	require.Equal(t, [clparams.PtcSize]int8{}, dataAvailability)
+	require.Equal(t, make([]int8, clparams.PtcSize), timeliness)
+	require.Equal(t, make([]int8, clparams.PtcSize), dataAvailability)
 }
 
 func TestOnGossipPayloadAttestationMessageDoesNotCountVoteAppliedAfterSlotTick(t *testing.T) {
@@ -699,7 +731,7 @@ func TestOnGossipPayloadAttestationMessageDoesNotCountVoteAppliedAfterSlotTick(t
 
 	require.ErrorIs(t, <-result, ErrPayloadAttestationNotCurrentSlot)
 	timeliness, _, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
+	require.Equal(t, make([]int8, clparams.PtcSize), timeliness)
 }
 
 func TestOnGossipPayloadAttestationMessageCurrentSlotConflictingMessagesHaveOneWinner(t *testing.T) {
@@ -859,5 +891,5 @@ func TestPayloadAttestationSlotMismatchIsNoOpOnlyForSpecHandler(t *testing.T) {
 	require.NoError(t, f.OnPayloadAttestationMessage(context.Background(), msg))
 	require.ErrorIs(t, f.OnGossipPayloadAttestationMessage(context.Background(), msg, nil), ErrIgnore)
 	timeliness, _, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
+	require.Equal(t, make([]int8, clparams.PtcSize), timeliness)
 }
