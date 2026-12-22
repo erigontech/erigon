@@ -528,6 +528,8 @@ const nextForkBanner = `
 
 func (e *ExecModule) ValidateChain(ctx context.Context, block *types.Block) (ValidationResult, error) {
 	defer validateChainDuration.ObserveDuration(time.Now())
+	vcProbe.start()
+	defer vcProbe.done(e.logger)
 	if !e.semaphore.TryAcquire(1) {
 		e.logger.Trace("ethereumExecutionModule.ValidateChain: ExecutionStatus_Busy")
 		return ValidationResult{
@@ -544,9 +546,12 @@ func (e *ExecModule) ValidateChainAndView(ctx context.Context, block *types.Bloc
 	if committed, view, err := e.viewCommittedBlock(ctx, blockHash, block.NumberU64(), fn); err != nil || committed {
 		return valid, view, err
 	}
+	vcProbe.start()
+	defer vcProbe.done(e.logger)
 	acquireCtx, cancel := context.WithTimeout(ctx, wait)
 	err := e.semaphore.Acquire(acquireCtx, 1)
 	cancel()
+	vcProbe.mark("sem")
 	if err != nil {
 		// A forkchoice update is answered before its commit, which can land while the module stays busy.
 		if committed, view, err := e.viewCommittedBlock(ctx, blockHash, block.NumberU64(), fn); err != nil || committed {
@@ -562,6 +567,7 @@ func (e *ExecModule) ValidateChainAndView(ctx context.Context, block *types.Bloc
 	if committed, view, err := e.viewCommittedBlock(ctx, blockHash, block.NumberU64(), fn); err != nil || committed {
 		return valid, view, err
 	}
+	vcProbe.mark("tipview")
 	start := time.Now()
 	result, err := e.validateChain(ctx, block, true)
 	validateChainDuration.ObserveDuration(start)
@@ -583,6 +589,7 @@ func closeWithoutView(view *func() error, close func()) {
 // validator holds its state.
 func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, revalidate bool) (ValidationResult, error) {
 	e.stopMempoolWarmup()
+	vcProbe.mark("stopwarm")
 	blockHash, blockNumber := block.Hash(), block.NumberU64()
 	if e.readAheader != nil {
 		defer e.readAheader.CancelWarmup()
@@ -590,6 +597,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	e.hook.LastNewBlockSeen(blockNumber) // used by eth_syncing
 	e.currentContext.ResetPendingUpdates()
 	e.forkValidator.ClearWithUnwind()
+	vcProbe.mark("clear")
 	e.logger.Trace("[execmodule] validating chain", "number", blockNumber, "hash", blockHash)
 	header, body := block.HeaderNoCopy(), block.Body()
 	var (
@@ -653,6 +661,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 			return ValidationResult{ValidationStatus: ExecutionStatusMissingSegment}, nil
 		}
 	}
+	vcProbe.mark("view")
 	if math.AbsoluteDifference(*currentBlockNumber, blockNumber) >= e.syncCfg.MaxReorgDepth {
 		return ValidationResult{
 			ValidationStatus: ExecutionStatusTooFarAway,
@@ -697,6 +706,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		return ValidationResult{}, fmt.Errorf("ValidateChain: init block overlay: %w", err)
 	}
 	var tx kv.TemporalRwTx = doms.BlockOverlay()
+	vcProbe.mark("doms")
 	// Chain the validation SD to the canonical generation (e.currentContext) for
 	// any payload with a parent, not just head-extending ones: head-extending
 	// payloads read its not-yet-committed domain state instead of stale MDBX, and
@@ -719,6 +729,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 			return ValidationResult{}, fmt.Errorf("ValidateChain: flush overlay to validation tx: %w", err)
 		}
 	}
+	vcProbe.mark("flush")
 	// Set state cache in SharedDomains for use during state reading
 	doms.SetStateCache(e.stateCache)
 	// Either unwind path may run, and both can run in one validation. Share one
@@ -730,7 +741,9 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	ensureReadAheadSuspended := func() error {
 		suspendReadAheadOnce.Do(func() {
 			e.waitMempoolWarmup()
+			vcProbe.mark("waitwarm")
 			resumeReadAhead, suspendReadAheadErr = e.suspendReadAhead(ctx)
+			vcProbe.mark("suspend")
 		})
 		return suspendReadAheadErr
 	}
@@ -744,7 +757,9 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		doms.Close()
 		return ValidationResult{}, err
 	}
+	vcProbe.mark("unwind")
 	status, lvh, validationError, criticalError := e.forkValidator.ValidatePayload(ctx, doms, tx, header, body, revalidate, ensureReadAheadSuspended, e.logger)
+	vcProbe.mark("validate")
 	if criticalError != nil {
 		return ValidationResult{}, criticalError
 	}
