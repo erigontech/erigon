@@ -488,3 +488,57 @@ func TestProcessVoluntaryExitRequestPQ(t *testing.T) {
 		require.Equal(t, farFutureEp, exitEpoch(t, s, index))
 	})
 }
+
+func TestProcessSetSweepThresholdRequest(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	const balance = pqMaxEffectiveBal + 1_000_000_000
+	request := func(address common.Address, key common.Bytes40, threshold uint64) solid.SetSweepThresholdRequest {
+		return solid.SetSweepThresholdRequest{SourceAddress: address, PubKey: key, Threshold: threshold}
+	}
+	for _, tc := range []struct {
+		name      string
+		maxEB     uint64
+		request   solid.SetSweepThresholdRequest
+		exiting   bool
+		wantMaxEB uint64
+	}{
+		{"lowers the threshold", cfg.MaxEffectiveBalanceIzar, request(pqAddress, pqKeyA, 64_000_000_000), false, 64_000_000_000},
+		{"threshold equal to the balance", cfg.MaxEffectiveBalanceIzar, request(pqAddress, pqKeyA, balance), false, balance},
+		{"raises the threshold to the max", 64_000_000_000, request(pqAddress, pqKeyA, cfg.MaxEffectiveBalanceIzar), false, cfg.MaxEffectiveBalanceIzar},
+		{"unknown key", cfg.MaxEffectiveBalanceIzar, request(pqAddress, pqKeyB, 64_000_000_000), false, cfg.MaxEffectiveBalanceIzar},
+		{"other source address", cfg.MaxEffectiveBalanceIzar, request(common.Address{0x01}, pqKeyA, 64_000_000_000), false, cfg.MaxEffectiveBalanceIzar},
+		{"exiting validator", cfg.MaxEffectiveBalanceIzar, request(pqAddress, pqKeyA, 64_000_000_000), true, cfg.MaxEffectiveBalanceIzar},
+		{"below the balance", cfg.MaxEffectiveBalanceIzar, request(pqAddress, pqKeyA, pqMaxEffectiveBal), false, cfg.MaxEffectiveBalanceIzar},
+		{"not a multiple of the increment", cfg.MaxEffectiveBalanceIzar, request(pqAddress, pqKeyA, 64_000_000_001), false, cfg.MaxEffectiveBalanceIzar},
+		{"above the max", cfg.MaxEffectiveBalanceIzar, request(pqAddress, pqKeyA, cfg.MaxEffectiveBalanceIzar+cfg.EffectiveBalanceIncrement), false, cfg.MaxEffectiveBalanceIzar},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newPQRequestsState(t)
+			index := addPQValidator(t, s, pqKeyA)
+			require.NoError(t, s.SetValidatorBalance(int(index), balance))
+			require.NoError(t, s.SetMaxEffectiveBalanceForValidatorAtIndex(int(index), tc.maxEB))
+			if tc.exiting {
+				require.NoError(t, s.SetExitEpochForValidatorAtIndex(int(index), pqRequestsEpoch+10))
+			}
+			applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
+				r.SweepThresholds.Append(&tc.request)
+			})
+			validator, err := s.ValidatorForValidatorIndex(int(index))
+			require.NoError(t, err)
+			require.Equal(t, tc.wantMaxEB, validator.MaxEffectiveBalance())
+		})
+	}
+}
+
+func TestProcessSetSweepThresholdRequestBelowMinActivationBalance(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	s := newPQRequestsState(t)
+	index := addPQValidator(t, s, pqKeyA)
+	require.NoError(t, s.SetValidatorBalance(int(index), 16_000_000_000))
+	applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
+		r.SweepThresholds.Append(&solid.SetSweepThresholdRequest{SourceAddress: pqAddress, PubKey: pqKeyA, Threshold: cfg.MinActivationBalance - cfg.EffectiveBalanceIncrement})
+	})
+	validator, err := s.ValidatorForValidatorIndex(int(index))
+	require.NoError(t, err)
+	require.Equal(t, cfg.MaxEffectiveBalanceIzar, validator.MaxEffectiveBalance())
+}

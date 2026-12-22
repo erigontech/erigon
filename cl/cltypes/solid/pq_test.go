@@ -112,6 +112,12 @@ func TestPQRequestAndPreregistrationSSZ(t *testing.T) {
 			root: "0x8573286097af891ad80ecf0a50576a1fe018e0ecf1867d0667cebfb23d10378c",
 		},
 		{
+			name: "SetSweepThresholdRequest",
+			obj:  &SetSweepThresholdRequest{},
+			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041424344",
+			root: "0xc6270d0f927c0cc2ae083b3a4a364ae6cdcc18ff50aea0740eba09be388d730a",
+		},
+		{
 			name: "VoluntaryExitRequest",
 			obj:  &VoluntaryExitRequest{},
 			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",

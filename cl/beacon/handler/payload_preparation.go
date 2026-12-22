@@ -1057,7 +1057,9 @@ func (a *ApiHandler) executionPayloadSourceForGloasPath(
 			fallbackCause: err,
 		}
 	}
-	if baseState.Version().IsHezeLineage() && !requests.Version().IsHezeLineage() {
+	if baseState.Version() >= clparams.IzarVersion && requests.Version() < clparams.IzarVersion {
+		requests = requests.ToIzar()
+	} else if baseState.Version().IsHezeLineage() && !requests.Version().IsHezeLineage() {
 		requests = requests.ToHeze()
 	}
 	return executionPayloadSource{

@@ -820,17 +820,21 @@ type BeaconChainConfig struct {
 	BlobSidecarSubnetCountElectra                uint64 `yaml:"BLOB_SIDECAR_SUBNET_COUNT_ELECTRA" spec:"true" json:"BLOB_SIDECAR_SUBNET_COUNT_ELECTRA,string"` // BlobSidecarSubnetCountElectra defines the number of sidecars in the blob subnet for Electra.
 
 	// Constants for the Electra fork.
-	UnsetDepositRequestsStartIndex     uint64     `yaml:"UNSET_DEPOSIT_REQUESTS_START_INDEX" spec:"true" json:"UNSET_DEPOSIT_REQUESTS_START_INDEX,string"`  // UnsetDepositRequestsStartIndex defines the start index for unset deposit requests.
-	FullExitRequestAmount              uint64     `yaml:"FULL_EXIT_REQUEST_AMOUNT" spec:"true" json:"FULL_EXIT_REQUEST_AMOUNT,string"`                      // FullExitRequestAmount defines the amount for a full exit request.
-	CompoundingWithdrawalPrefix        ConfigByte `yaml:"COMPOUNDING_WITHDRAWAL_PREFIX" spec:"true" json:"COMPOUNDING_WITHDRAWAL_PREFIX"`                   // CompoundingWithdrawalPrefix is the prefix for compounding withdrawals.
-	DepositRequestType                 ConfigByte `yaml:"DEPOSIT_REQUEST_TYPE" spec:"true" json:"DEPOSIT_REQUEST_TYPE"`                                     // DepositRequestType is the type for deposit requests.
-	WithdrawalRequestType              ConfigByte `yaml:"WITHDRAWAL_REQUEST_TYPE" spec:"true" json:"WITHDRAWAL_REQUEST_TYPE"`                               // WithdrawalRequestType is the type for withdrawal requests.
-	ConsolidationRequestType           ConfigByte `yaml:"CONSOLIDATION_REQUEST_TYPE" spec:"true" json:"CONSOLIDATION_REQUEST_TYPE"`                         // ConsolidationRequestType is the type for consolidation requests.
-	BuilderDepositRequestType          ConfigByte `yaml:"BUILDER_DEPOSIT_REQUEST_TYPE" spec:"true" json:"BUILDER_DEPOSIT_REQUEST_TYPE"`                     // BuilderDepositRequestType is the type for builder deposit requests.
-	BuilderExitRequestType             ConfigByte `yaml:"BUILDER_EXIT_REQUEST_TYPE" spec:"true" json:"BUILDER_EXIT_REQUEST_TYPE"`                           // BuilderExitRequestType is the type for builder exit requests.
-	ValidatorPQRegistrationRequestType ConfigByte `yaml:"VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE" spec:"true" json:"VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE"` // ValidatorPQRegistrationRequestType is the type for validator PQ registration requests.
-	BuilderPQRegistrationRequestType   ConfigByte `yaml:"BUILDER_PQ_REGISTRATION_REQUEST_TYPE" spec:"true" json:"BUILDER_PQ_REGISTRATION_REQUEST_TYPE"`     // BuilderPQRegistrationRequestType is the type for builder PQ registration requests.
-	PayloadBuilderVersion              uint8      `yaml:"PAYLOAD_BUILDER_VERSION" spec:"true" json:"PAYLOAD_BUILDER_VERSION,string"`                        // PayloadBuilderVersion is the version for execution payload builders.
+	UnsetDepositRequestsStartIndex      uint64     `yaml:"UNSET_DEPOSIT_REQUESTS_START_INDEX" spec:"true" json:"UNSET_DEPOSIT_REQUESTS_START_INDEX,string"`  // UnsetDepositRequestsStartIndex defines the start index for unset deposit requests.
+	FullExitRequestAmount               uint64     `yaml:"FULL_EXIT_REQUEST_AMOUNT" spec:"true" json:"FULL_EXIT_REQUEST_AMOUNT,string"`                      // FullExitRequestAmount defines the amount for a full exit request.
+	CompoundingWithdrawalPrefix         ConfigByte `yaml:"COMPOUNDING_WITHDRAWAL_PREFIX" spec:"true" json:"COMPOUNDING_WITHDRAWAL_PREFIX"`                   // CompoundingWithdrawalPrefix is the prefix for compounding withdrawals.
+	DepositRequestType                  ConfigByte `yaml:"DEPOSIT_REQUEST_TYPE" spec:"true" json:"DEPOSIT_REQUEST_TYPE"`                                     // DepositRequestType is the type for deposit requests.
+	WithdrawalRequestType               ConfigByte `yaml:"WITHDRAWAL_REQUEST_TYPE" spec:"true" json:"WITHDRAWAL_REQUEST_TYPE"`                               // WithdrawalRequestType is the type for withdrawal requests.
+	ConsolidationRequestType            ConfigByte `yaml:"CONSOLIDATION_REQUEST_TYPE" spec:"true" json:"CONSOLIDATION_REQUEST_TYPE"`                         // ConsolidationRequestType is the type for consolidation requests.
+	BuilderDepositRequestType           ConfigByte `yaml:"BUILDER_DEPOSIT_REQUEST_TYPE" spec:"true" json:"BUILDER_DEPOSIT_REQUEST_TYPE"`                     // BuilderDepositRequestType is the type for builder deposit requests.
+	BuilderExitRequestType              ConfigByte `yaml:"BUILDER_EXIT_REQUEST_TYPE" spec:"true" json:"BUILDER_EXIT_REQUEST_TYPE"`                           // BuilderExitRequestType is the type for builder exit requests.
+	ValidatorPQRegistrationRequestType  ConfigByte `yaml:"VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE" spec:"true" json:"VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE"` // ValidatorPQRegistrationRequestType is the type for validator PQ registration requests.
+	BuilderPQRegistrationRequestType    ConfigByte `yaml:"BUILDER_PQ_REGISTRATION_REQUEST_TYPE" spec:"true" json:"BUILDER_PQ_REGISTRATION_REQUEST_TYPE"`     // BuilderPQRegistrationRequestType is the type for builder PQ registration requests.
+	ValidatorPreregistrationRequestType ConfigByte `yaml:"VALIDATOR_PREREGISTRATION_REQUEST_TYPE" spec:"true" json:"VALIDATOR_PREREGISTRATION_REQUEST_TYPE"`
+	BuilderPreregistrationRequestType   ConfigByte `yaml:"BUILDER_PREREGISTRATION_REQUEST_TYPE" spec:"true" json:"BUILDER_PREREGISTRATION_REQUEST_TYPE"`
+	VoluntaryExitRequestType            ConfigByte `yaml:"VOLUNTARY_EXIT_REQUEST_TYPE" spec:"true" json:"VOLUNTARY_EXIT_REQUEST_TYPE"`
+	SweepThresholdRequestType           ConfigByte `yaml:"SWEEP_THRESHOLD_REQUEST_TYPE" spec:"true" json:"SWEEP_THRESHOLD_REQUEST_TYPE"`
+	PayloadBuilderVersion               uint8      `yaml:"PAYLOAD_BUILDER_VERSION" spec:"true" json:"PAYLOAD_BUILDER_VERSION,string"` // PayloadBuilderVersion is the version for execution payload builders.
 
 	// EIP7892 - Blob Schedule
 	BlobSchedule []BlobParameters `yaml:"BLOB_SCHEDULE" spec:"true" json:"BLOB_SCHEDULE"` // Schedule of blob limits per epoch
@@ -859,6 +863,7 @@ type BeaconChainConfig struct {
 	MaxValidatorPreregistrationRequestsPerPayload uint64 `yaml:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
 	MaxBuilderPreregistrationRequestsPerPayload   uint64 `yaml:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
 	MaxVoluntaryExitRequestsPerPayload            uint64 `yaml:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,string"`
+	MaxSetSweepThresholdRequestsPerPayload        uint64 `yaml:"MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,string"`
 	PreregistrationExpiryEpochs                   uint64 `yaml:"PREREGISTRATION_EXPIRY_EPOCHS" spec:"true" json:"PREREGISTRATION_EXPIRY_EPOCHS,string"`
 	MaxEffectiveBalanceIzar                       uint64 `yaml:"MAX_EFFECTIVE_BALANCE_IZAR" spec:"true" json:"MAX_EFFECTIVE_BALANCE_IZAR,string"`
 }
@@ -1309,17 +1314,21 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	MaxBlobsPerBlockElectra:                      9,
 	BlobSidecarSubnetCountElectra:                9,
 	// Electra constants.
-	UnsetDepositRequestsStartIndex:     ^uint64(0), // 2**64 - 1
-	FullExitRequestAmount:              0,
-	CompoundingWithdrawalPrefix:        0x02,
-	DepositRequestType:                 0x00,
-	WithdrawalRequestType:              0x01,
-	ConsolidationRequestType:           0x02,
-	BuilderDepositRequestType:          0x03,
-	BuilderExitRequestType:             0x04,
-	ValidatorPQRegistrationRequestType: 0x05,
-	BuilderPQRegistrationRequestType:   0x06,
-	PayloadBuilderVersion:              0,
+	UnsetDepositRequestsStartIndex:      ^uint64(0), // 2**64 - 1
+	FullExitRequestAmount:               0,
+	CompoundingWithdrawalPrefix:         0x02,
+	DepositRequestType:                  0x00,
+	WithdrawalRequestType:               0x01,
+	ConsolidationRequestType:            0x02,
+	BuilderDepositRequestType:           0x03,
+	BuilderExitRequestType:              0x04,
+	ValidatorPQRegistrationRequestType:  0x05,
+	BuilderPQRegistrationRequestType:    0x06,
+	ValidatorPreregistrationRequestType: 0x07,
+	BuilderPreregistrationRequestType:   0x08,
+	VoluntaryExitRequestType:            0x09,
+	SweepThresholdRequestType:           0x0a,
+	PayloadBuilderVersion:               0,
 
 	// Fulu
 	ValidatorCustodyRequirement:      8,
@@ -1349,6 +1358,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	MaxValidatorPreregistrationRequestsPerPayload: 64,
 	MaxBuilderPreregistrationRequestsPerPayload:   4,
 	MaxVoluntaryExitRequestsPerPayload:            16,
+	MaxSetSweepThresholdRequestsPerPayload:        16,
 	MaxEffectiveBalanceIzar:                       8192 * 1e9,
 }
 

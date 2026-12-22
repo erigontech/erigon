@@ -58,6 +58,8 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(64), cfg.MaxValidatorPreregistrationRequestsPerPayload)
 	require.Equal(t, uint64(4), cfg.MaxBuilderPreregistrationRequestsPerPayload)
 	require.Equal(t, uint64(16), cfg.MaxVoluntaryExitRequestsPerPayload)
+	require.Equal(t, uint64(16), cfg.MaxSetSweepThresholdRequestsPerPayload)
+	require.Equal(t, []ConfigByte{0x07, 0x08, 0x09, 0x0a}, []ConfigByte{cfg.ValidatorPreregistrationRequestType, cfg.BuilderPreregistrationRequestType, cfg.VoluntaryExitRequestType, cfg.SweepThresholdRequestType})
 	require.Equal(t, uint64(8192), cfg.PreregistrationExpiryEpochs)
 	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)
 	require.Equal(t, uint64(8_192_000_000_000), cfg.MaxEffectiveBalanceIzar)

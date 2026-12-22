@@ -77,3 +77,29 @@ func processVoluntaryExitRequest(s abstract.BeaconState, request *solid.Voluntar
 	}
 	return s.InitiateValidatorExit(index)
 }
+
+func processSetSweepThresholdRequest(s abstract.BeaconState, request *solid.SetSweepThresholdRequest) error {
+	index, ok := s.ValidatorIndexByPubkey(state.PadXMSSPubkey(request.PubKey))
+	if !ok {
+		return nil
+	}
+	validator, err := s.ValidatorForValidatorIndex(int(index))
+	if err != nil {
+		return err
+	}
+	balance, err := s.ValidatorBalance(int(index))
+	if err != nil {
+		return err
+	}
+	cfg := s.BeaconConfig()
+	if validator.ExecutionAddress() != request.SourceAddress ||
+		validator.ExitEpoch() != cfg.FarFutureEpoch ||
+		validator.MaxEffectiveBalance() == request.Threshold ||
+		request.Threshold < balance ||
+		request.Threshold%cfg.EffectiveBalanceIncrement != 0 ||
+		request.Threshold < cfg.MinActivationBalance ||
+		request.Threshold > cfg.MaxEffectiveBalanceIzar {
+		return nil
+	}
+	return s.SetMaxEffectiveBalanceForValidatorAtIndex(int(index), request.Threshold)
+}

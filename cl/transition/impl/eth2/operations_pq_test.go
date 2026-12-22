@@ -119,6 +119,60 @@ func TestProcessParentExecutionPayloadPQRejectsRequestsOfEmptyParent(t *testing.
 	require.ErrorContains(t, err, "parent was empty but parent_execution_requests is not empty")
 }
 
+func TestProcessParentExecutionPayloadIzarChecksThePreForkType(t *testing.T) {
+	root := func(t *testing.T, r *cltypes.ExecutionRequests) common.Hash {
+		h, err := r.HashSSZ()
+		require.NoError(t, err)
+		return h
+	}
+	hezeRoot := func(t *testing.T, r *cltypes.ExecutionRequests) common.Hash { return root(t, r.ToHeze()) }
+	for _, tt := range []struct {
+		name         string
+		parentEpoch  uint64
+		withIzar     bool
+		committed    func(*testing.T, *cltypes.ExecutionRequests) common.Hash
+		wantErrorMsg string
+	}{
+		{"pre-fork parent committed to the Heze type", 1, false, hezeRoot, ""},
+		{"pre-fork parent committed to the Izar type", 1, false, root, "does not match"},
+		{"pre-fork parent with Izar requests", 1, true, hezeRoot, "pre-fork parent cannot carry Izar execution requests"},
+		{"post-fork parent committed to the Izar type", 2, true, root, ""},
+		{"post-fork parent committed to the Heze type", 2, false, hezeRoot, "does not match"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			cfg.HezeForkEpoch = 0
+			cfg.IzarForkEpoch = 2
+			s := state.New(&cfg)
+			s.SetVersion(clparams.IzarVersion)
+			require.NoError(t, s.SetSlot(3*cfg.SlotsPerEpoch))
+			parentSlot := tt.parentEpoch*cfg.SlotsPerEpoch + 1
+			s.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: parentSlot})
+			requests := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.IzarVersion)
+			requests.Withdrawals.Append(&solid.WithdrawalRequest{ValidatorPubKey: common.Bytes48{9}})
+			if tt.withIzar {
+				requests.SweepThresholds.Append(&solid.SetSweepThresholdRequest{PubKey: common.Bytes40{9}})
+			}
+			s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{
+				Slot:                  parentSlot,
+				BlockHash:             common.Hash{1},
+				ExecutionRequestsRoot: tt.committed(t, requests),
+			})
+			block := cltypes.NewBeaconBlock(&cfg, clparams.IzarVersion)
+			block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = common.Hash{1}
+			block.Body.ParentExecutionRequests = requests
+
+			err := (&eth2.Impl{}).ProcessParentExecutionPayload(s, block)
+			if tt.wantErrorMsg != "" {
+				require.ErrorContains(t, err, tt.wantErrorMsg)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, s.GetExecutionPayloadAvailability().GetBitAt(int(parentSlot)))
+		})
+	}
+}
+
 func TestApplyParentExecutionPayloadPQRequestLimits(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	for _, tc := range []struct {
@@ -134,6 +188,9 @@ func TestApplyParentExecutionPayloadPQRequestLimits(t *testing.T) {
 		}},
 		{"voluntary exit", cfg.MaxVoluntaryExitRequestsPerPayload, func(r *cltypes.ExecutionRequests) {
 			r.VoluntaryExits.Append(&solid.VoluntaryExitRequest{})
+		}},
+		{"sweep threshold", cfg.MaxSetSweepThresholdRequestsPerPayload, func(r *cltypes.ExecutionRequests) {
+			r.SweepThresholds.Append(&solid.SetSweepThresholdRequest{})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

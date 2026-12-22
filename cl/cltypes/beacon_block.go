@@ -1291,6 +1291,20 @@ func GetExecutionRequestsList(beaconCfg *clparams.BeaconChainConfig, r *Executio
 			return nil
 		}
 	}
+	if r.effectiveVersion() >= clparams.IzarVersion {
+		if r.ValidatorPreregistrations != nil && !appendRequests(byte(beaconCfg.ValidatorPreregistrationRequestType), r.ValidatorPreregistrations) {
+			return nil
+		}
+		if r.BuilderPreregistrations != nil && !appendRequests(byte(beaconCfg.BuilderPreregistrationRequestType), r.BuilderPreregistrations) {
+			return nil
+		}
+		if r.VoluntaryExits != nil && !appendRequests(byte(beaconCfg.VoluntaryExitRequestType), r.VoluntaryExits) {
+			return nil
+		}
+		if r.SweepThresholds != nil && !appendRequests(byte(beaconCfg.SweepThresholdRequestType), r.SweepThresholds) {
+			return nil
+		}
+	}
 	return ret
 }
 
