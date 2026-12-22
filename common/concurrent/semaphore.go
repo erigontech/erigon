@@ -27,11 +27,11 @@ import (
 // Semaphore limits how many callers hold a permit at once. While no caller waits, Acquire and
 // Release take no lock. Free permits are counted per P: a caller takes from its own P's shard
 // first and from the others only when that one is empty, and Release puts the permit on its own
-// P's shard, so the sum over shards stays exact. As in semaphore.Weighted, a new caller takes no
-// permit while another waits, and waiters get permits in the order they came.
+// P's shard, so the sum over shards stays exact. As in semaphore.Weighted, a new caller that sees a
+// waiter takes no permit, and waiters get permits in the order they came.
 type Semaphore struct {
 	shards  []semaphoreShard
-	waiters atomic.Int64 // queued callers, plus one that is about to queue; while it is 0, nobody takes mu
+	waiters atomic.Int64 // queued callers, plus one that is about to queue; while it is 0, Release takes no mu
 
 	mu    sync.Mutex
 	queue list.List // of chan struct{}, in arrival order; Release takes a permit for the head and closes its channel

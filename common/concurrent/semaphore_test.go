@@ -177,11 +177,22 @@ func TestSemaphoreTryAcquireLeavesAFreePermitToAWaiter(t *testing.T) {
 	require.True(t, s.TryAcquire())
 }
 
-func freePermits(s *Semaphore) (n int64) {
-	for i := range s.shards {
-		n += s.shards[i].free.Load()
-	}
-	return n
+func TestSemaphoreCancelledWaiterGetsNoPermit(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1)) // the granted waiter runs only once the test blocks, after the cancel
+	synctest.Test(t, func(t *testing.T) {
+		for range 64 {
+			s := NewSemaphore(1)
+			require.True(t, s.TryAcquire())
+			ctx, cancel := context.WithCancel(t.Context())
+			res := make(chan error, 1)
+			go func() { res <- s.Acquire(ctx) }()
+			synctest.Wait()
+			s.Release()
+			cancel()
+			require.ErrorIs(t, <-res, context.Canceled)
+			require.True(t, s.TryAcquire(), "the cancelled waiter kept the permit")
+		}
+	})
 }
 
 func TestSemaphoreReleaseServesTheOldestWaiter(t *testing.T) {
@@ -223,8 +234,6 @@ func TestSemaphoreCancelledOldestWaiterLeavesTheQueue(t *testing.T) {
 	})
 }
 
-// Release hands the permit over before the waiter runs, so a caller that comes after the Release
-// cannot take it.
 func TestSemaphoreReleaseGrantsBeforeTheWaiterRuns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := NewSemaphore(1)
@@ -233,7 +242,9 @@ func TestSemaphoreReleaseGrantsBeforeTheWaiterRuns(t *testing.T) {
 		go func() { first <- s.Acquire(t.Context()) }()
 		synctest.Wait()
 		s.Release()
-		require.Zero(t, freePermits(s))
+		for i := range s.shards {
+			require.Zero(t, s.shards[i].free.Load())
+		}
 		require.False(t, s.TryAcquire())
 		go func() { second <- s.Acquire(t.Context()) }()
 		synctest.Wait()
@@ -244,10 +255,8 @@ func TestSemaphoreReleaseGrantsBeforeTheWaiterRuns(t *testing.T) {
 	})
 }
 
-// A granted waiter that has not run yet no longer counts as waiting, so a permit released after
-// the grant is free for TryAcquire.
 func TestSemaphoreGrantedWaiterDoesNotBlockTryAcquire(t *testing.T) {
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1)) // keeps the granted waiter from running before the TryAcquire
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1)) // makes it likely that the granted waiter has not run yet at the TryAcquire
 	synctest.Test(t, func(t *testing.T) {
 		s := NewSemaphore(2)
 		require.True(t, s.TryAcquire())
@@ -275,37 +284,28 @@ func TestSemaphoreGrantRacingCancelKeepsEveryPermit(t *testing.T) {
 }
 
 func grantRacingCancel(t *testing.T, concurrentRelease bool) {
-	for range 10_000 {
-		s := NewSemaphore(1)
-		require.True(t, s.TryAcquire())
-		ctx, cancel := context.WithCancel(context.Background())
-		res := make(chan error, 1)
-		go func() { res <- s.Acquire(ctx) }()
-		for {
-			s.mu.Lock()
-			queued := s.queue.Len()
-			s.mu.Unlock()
-			if queued == 1 {
-				break
-			}
-			runtime.Gosched()
-		}
-		if concurrentRelease {
-			released := make(chan struct{})
-			go func() {
+	synctest.Test(t, func(t *testing.T) {
+		for range 10_000 {
+			s := NewSemaphore(1)
+			require.True(t, s.TryAcquire())
+			ctx, cancel := context.WithCancel(t.Context())
+			res := make(chan error, 1)
+			go func() { res <- s.Acquire(ctx) }()
+			synctest.Wait()
+			if concurrentRelease {
+				var release sync.WaitGroup
+				release.Go(s.Release)
+				cancel()
+				release.Wait()
+			} else {
 				s.Release()
-				close(released)
-			}()
-			cancel()
-			<-released
-		} else {
-			s.Release()
-			cancel()
+				cancel()
+			}
+			if err := <-res; err == nil {
+				s.Release()
+			}
+			require.True(t, s.TryAcquire(), "a permit was lost")
+			require.False(t, s.TryAcquire(), "a permit was counted twice")
 		}
-		if err := <-res; err == nil {
-			s.Release()
-		}
-		require.True(t, s.TryAcquire(), "a permit was lost")
-		require.False(t, s.TryAcquire(), "a permit was counted twice")
-	}
+	})
 }
