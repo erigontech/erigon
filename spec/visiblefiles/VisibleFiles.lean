@@ -2,36 +2,37 @@
 
     lean spec/visiblefiles/VisibleFiles.lean
 
-`CalcVisible`: `calcVisibleFiles` (db/state/dirty_files.go). Dirty files arrive sorted by
-`filesItemLess` with no two equal ranges (the btree is keyed by it); each pops the newest
-visible files that are proper subsets of it, then is pushed.
-- Every visible file is a dirty file (`build_sub`).
-- Visible files are sorted and never overlap (`build_desc`) if each dirty file has start ≤ end
-  (scanDirtyFiles drops start > end) and any two dirty files are nested or disjoint
-  (`Laminar`). Nothing in the Go checks `Laminar`: merges keep it only by aligning to
-  power-of-two step spans and clipping to visible files (merge.go), and a partly
-  overlapping dirty file makes two overlapping files visible (the third `example`).
-The filters before the loop (toTxNum, canDelete, accessors, checker) drop input files
-and keep every hypothesis, so the theorems hold for the files that pass them: a visible
-file may be a proper subset of a dirty file that failed a filter (a merged file
-whose index is not built yet).
+Proves:
+1. `CalcVisible.build_sub`: every visible file is a dirty file.
+2. `CalcVisible.build_desc`: visible files are sorted and never overlap, if every dirty file
+   has start ≤ end and any two dirty files are nested or disjoint (`Laminar`).
+3. `Readers.reader_files_alive`: no file of a live reader is closed or deleted.
 
-`Readers`: a live reader's files are never closed or deleted (db/state/aggregator.go:
-acquireVisibleFiles, releaseVisibleFiles, recalcVisibleFiles, reclaimRetiredLocked, Pin).
-Generations 0..cur are published bundles; `cur` is `a.visible`. A reader pins with
-Load, refcnt.Add(1), re-Load, and releases and retries on a mismatch. `Pin` and
-`AggregatorFilesPin.BeginFilesRo` add a holder to a generation the caller already holds.
-A file removed from dirty files is retired with the generation current at removal and
-closed once `oldestVisible` walks past it. Steps fire in any order, so every
-reader/writer interleaving is covered. Assumed, not modeled: a removed `FilesItem` never
-comes back and is retired once (retire skips items no longer in dirty files); no file
-is closed outside reclaim (DirtyFiles.CloseIf/CloseItems close directly).
+Assumes, and the Go does not check:
+- `Laminar`. Merges keep it only by aligning to power-of-two step spans and clipping to
+  visible files (merge.go). A partly overlapping dirty file makes two overlapping files
+  visible (the third `example`).
+- A removed `FilesItem` never comes back and is retired once (retire skips items no longer
+  in dirty files).
+- No file is closed outside reclaim (DirtyFiles.CloseIf/CloseItems close directly).
 
-`TestCalcVisibleFilesLean` (db/state/dirty_files_test.go) checks the `CalcVisible`
-theorems on the real `calcVisibleFiles`; `FuzzAggregatorModel` checks the visible files
-and the `Readers` theorem on a running aggregator. -/
+`TestCalcVisibleFilesLean` (db/state/dirty_files_test.go) checks 1 and 2 on the real
+`calcVisibleFiles`; `FuzzAggregatorModel` checks the visible files and 3 on a running
+aggregator.
+
+To review, read the definitions, `example`s and theorem statements. Lean checks the
+proofs; they need no reading. -/
 
 namespace CalcVisible
+
+/-! ## Model of `calcVisibleFiles` (db/state/dirty_files.go)
+
+Dirty files arrive sorted by `filesItemLess` with no two equal ranges (the btree is keyed by
+it); each pops the newest visible files that are proper subsets of it, then is pushed.
+The filters before the loop (toTxNum, canDelete, accessors, checker) only drop input files
+and keep every hypothesis, so the theorems hold for the files that pass them: a visible file
+may be a proper subset of a dirty file that failed a filter (a merged file whose index is not
+built yet). -/
 
 structure F where
   s : Nat
@@ -77,6 +78,8 @@ def Desc : List F → Prop
   | a :: b :: rest => b.e ≤ a.s ∧ Desc (b :: rest)
   | _ => True
 
+/-! ## Proofs -/
+
 theorem desc_tail {a : F} {t : List F} (h : Desc (a :: t)) : Desc t := by
   cases t with
   | nil => trivial
@@ -116,8 +119,7 @@ theorem survivor_before {v x : F} (_hv : Valid v) (hx : Valid x) (hb : Before v 
   unfold Valid at hx; unfold Before at hb; unfold Laminar at hl
   omega
 
-/-- Visible files never overlap and come out sorted. -/
-theorem build_desc : ∀ (xs acc : List F),
+theorem build_desc_gen : ∀ (xs acc : List F),
     (∀ f ∈ acc, Valid f) → (∀ f ∈ xs, Valid f) →
     Desc acc →
     (∀ v ∈ acc, ∀ x ∈ xs, Before v x ∧ Laminar v x) →
@@ -128,7 +130,7 @@ theorem build_desc : ∀ (xs acc : List F),
     simp only [build]
     have hx : Valid x := hvx x (List.mem_cons_self ..)
     have hp' := List.pairwise_cons.mp hp
-    apply build_desc xs
+    apply build_desc_gen xs
     · intro f hf
       cases List.mem_cons.mp hf with
       | inl h => exact h ▸ hx
@@ -149,20 +151,42 @@ theorem build_desc : ∀ (xs acc : List F),
       | inr h => exact hacc v (popSubs_mem h) y (List.mem_cons_of_mem _ hy)
     · exact hp'.2
 
-/-- Every visible file is a dirty file. -/
-theorem build_sub : ∀ (xs acc : List F) (f : F), f ∈ build acc xs → f ∈ acc ∨ f ∈ xs
+theorem build_sub_gen : ∀ (xs acc : List F) (f : F), f ∈ build acc xs → f ∈ acc ∨ f ∈ xs
   | [], _, _, h => .inl h
   | x :: xs, acc, f, h => by
     simp only [build] at h
-    rcases build_sub xs _ f h with h | h
+    rcases build_sub_gen xs _ f h with h | h
     · rcases List.mem_cons.mp h with h | h
       · exact .inr (h ▸ List.mem_cons_self ..)
       · exact .inl (popSubs_mem h)
     · exact .inr (List.mem_cons_of_mem _ h)
 
+/-! ## Theorems -/
+
+/-- Every visible file is a dirty file. -/
+theorem build_sub {dirty : List F} {f : F} (h : f ∈ visible dirty) : f ∈ dirty := by
+  simpa using build_sub_gen dirty [] f (List.mem_reverse.mp h)
+
+/-- Visible files never overlap and come out sorted (`build` keeps them newest first). -/
+theorem build_desc {dirty : List F}
+    (valid : ∀ f ∈ dirty, Valid f)
+    (sorted_laminar : dirty.Pairwise (fun a b => Before a b ∧ Laminar a b)) :
+    Desc (build [] dirty) :=
+  build_desc_gen dirty [] (by simp) valid trivial (by simp) sorted_laminar
+
 end CalcVisible
 
 namespace Readers
+
+/-! ## Model of reader pins (db/state/aggregator.go: acquireVisibleFiles, releaseVisibleFiles,
+recalcVisibleFiles, reclaimRetiredLocked, Pin)
+
+Generations 0..cur are published bundles; `cur` is `a.visible`. A reader pins with Load,
+refcnt.Add(1), re-Load, and releases and retries on a mismatch. `Pin` and
+`AggregatorFilesPin.BeginFilesRo` add a holder to a generation the caller already holds.
+A file removed from dirty files is retired with the generation current at removal and closed
+once `oldestVisible` walks past it. Steps fire in any order, so every reader/writer
+interleaving is covered. -/
 
 structure S where
   cur       : Nat
@@ -223,69 +247,42 @@ structure RInv (s : S) : Prop where
   /-- a file retired with generation r is in no generation after r -/
   retired   : ∀ g f r, f ∈ s.files g → s.retiredIn f = some r → g ≤ r
 
-/-- No step breaks `RInv`: one case per step, each shows the counters and lists it
-changes keep every fact. -/
+/-! ## Proofs -/
+
+/-- No step breaks `RInv`. -/
 theorem inv_step {s t : S} (i : RInv s) (hs : Step s t) : RInv t := by
   obtain ⟨i1, i2, i3, i4, i5⟩ := i
-  cases hs with
-  | remove f h =>
+  cases hs
+  case remove f h =>
     refine ⟨i1, i2, i3, i4, fun g x r hx hr => ?_⟩
     by_cases hxf : x = f
     · subst hxf; simp [upd] at hr; subst hr
       exact Nat.not_lt.mp fun hlt => by simp [i4 g hlt] at hx
     · simp [upd, hxf] at hr; exact i5 g x r hx hr
-  | publish L h =>
+  case publish L h =>
     refine ⟨by simp; omega, i2, i3, fun g hg => ?_, fun g f r hf hr => ?_⟩
     · simp only at hg; simp [upd, show g ≠ s.cur + 1 by omega, i4 g (by omega)]
     · by_cases hg : g = s.cur + 1
       · subst hg; simp [upd] at hf; simp [h f hf] at hr
       · simp [upd, hg] at hf; exact i5 g f r hf hr
-  | pin g h =>
-    refine ⟨i1, fun x => ?_, i3, i4, i5⟩
-    have := i2 x; by_cases hx : x = g
-    · subst hx; simp [upd]; omega
-    · simp [upd, hx]; omega
-  | checkOk g hp hc =>
-    refine ⟨i1, fun x => ?_, fun x hx' => ?_, i4, i5⟩
-    · have := i2 x; by_cases hx : x = g
-      · subst hx; simp [upd]; omega
-      · simp [upd, hx]; omega
-    · by_cases hx : x = g
-      · subst hx; simp only; omega
-      · simp [upd, hx] at hx'; exact i3 x hx'
-  | checkFail g hp hc =>
-    refine ⟨i1, fun x => ?_, i3, i4, i5⟩
-    have := i2 x; by_cases hx : x = g
-    · subst hx; simp [upd]; omega
-    · simp [upd, hx]; omega
-  | hold g ha =>
-    refine ⟨i1, fun x => ?_, fun x hx' => ?_, i4, i5⟩
-    · have := i2 x; by_cases hx : x = g
-      · subst hx; simp [upd]; omega
-      · simp [upd, hx]; omega
-    · by_cases hx : x = g
-      · subst hx; exact i3 x ha
-      · simp [upd, hx] at hx'; exact i3 x hx'
-  | close g ha =>
-    refine ⟨i1, fun x => ?_, fun x hx' => ?_, i4, i5⟩
-    · have := i2 x; by_cases hx : x = g
-      · subst hx; simp [upd]; omega
-      · simp [upd, hx]; omega
-    · by_cases hx : x = g
-      · subst hx; simp [upd] at hx'; exact i3 x (by omega)
-      · simp [upd, hx] at hx'; exact i3 x hx'
-  | reclaim h1 h2 =>
+  case reclaim h1 h2 =>
     refine ⟨by simp; omega, i2, fun g hg => ?_, i4, i5⟩
     simp only at hg ⊢
     have := i3 g hg; have := i2 g
     have : g ≠ s.oldest := fun he => by subst he; omega
     omega
+  -- pin, checkOk, checkFail, hold, close change only `refcnt` and `active` of one generation
+  all_goals
+    refine ⟨i1, fun x => ?_, fun x hx => ?_, i4, i5⟩ <;> have := i2 x <;> have := i3 x <;>
+      simp only [upd] at * <;> (try split at *) <;> (try subst_vars) <;> omega
 
 /-- `RInv` holds at the start and every step keeps it, so it holds in every reachable state. -/
 theorem inv_reachable {s : S} (h : Reachable s) : RInv s := by
   induction h with
   | init => exact ⟨Nat.le_refl _, by simp [init], by simp [init], by simp [init], by simp [init]⟩
   | step _ hs ih => exact inv_step ih hs
+
+/-! ## Theorem -/
 
 /-- No file of a live reader's generation is ever closed or deleted. -/
 theorem reader_files_alive {s : S} (h : Reachable s) {g f : Nat}
