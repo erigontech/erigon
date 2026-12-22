@@ -271,6 +271,15 @@ func (s *spoolService) Big(n int, stream *jsonstream.Stream) error {
 	return nil
 }
 
+// Plain answers with n copies of the payload as an ordinary result, which reaches the stream in one piece.
+func (s *spoolService) Plain(n int) []hexutil.Bytes {
+	out := make([]hexutil.Bytes, n)
+	for i := range out {
+		out[i] = s.payload
+	}
+	return out
+}
+
 // BigThenFail fails after writing n copies of the payload, without flushing.
 func (s *spoolService) BigThenFail(n int, stream *jsonstream.Stream) error {
 	s.write(n, stream)
@@ -576,6 +585,7 @@ func TestServerSpoolGivesSameAnswers(t *testing.T) {
 				{spoolCall(1, "big", "[1]"), true, true},
 				{spoolCall(2, "big", "[64]"), true, false},
 				{spoolCall(3, "bigThenFail", "[64]"), true, false},
+				{spoolCall(7, "plain", "[64]"), true, false},
 				{`{"jsonrpc":"2.0","method":"spool_big","params":[64]}`, false, false},
 				{"[" + spoolCall(5, "big", "[64]") + "," + spoolCall(6, "big", "[1]") + "]", true, true},
 			} {
@@ -597,6 +607,21 @@ func TestServerSpoolGivesSameAnswers(t *testing.T) {
 			waitSpoolDone(t, on.srv, on.srv.spool.limit)
 		})
 	}
+}
+
+// A spooled answer leaves a WS connection in pieces of the stream's flush threshold, also when the stream
+// that built it never filled its buffer, as with a result that reaches it in one piece.
+func TestServerSpoolCopiesInLargePieces(t *testing.T) {
+	r := newSpoolRig(t, spoolRigConfig{dir: t.TempDir()})
+	c := r.dial(t, "ws")
+	runtime.GC()
+	runtime.GC() // empties the stream pool, so the call gets a stream with a small buffer
+	writes := r.writes.Load()
+	c.send(t, spoolCall(1, "plain", "[64]"))
+	msg, err := c.read()
+	require.NoError(t, err)
+	// A piece is one frame, which takes at most two socket writes.
+	require.LessOrEqual(t, r.writes.Load()-writes, int64(2*(len(msg)/jsonstream.FlushThreshold+1)+1))
 }
 
 // While an answer is still being built in the spool, the connection answers other calls.

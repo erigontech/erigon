@@ -19,6 +19,7 @@ package rpc
 import (
 	"io"
 	"os"
+	"slices"
 	"sync/atomic"
 
 	"github.com/c2h5oh/datasize"
@@ -52,7 +53,7 @@ type spooledAnswer struct {
 	f      *os.File
 	size   int64  // bytes in f
 	mem    []byte // bytes after f, or all of them while there is no f
-	buf    []byte // copies f to the connection
+	buf    []byte // the stream's buffer, to copy f to a connection that does not take the file
 	named  bool   // f still has its name, as where an open file cannot be removed
 	noFile bool   // the disk or the dir cannot take a file, so this answer does not try again
 }
@@ -116,7 +117,9 @@ func (a *spooledAnswer) writeTo(w io.Writer) error {
 		if c, ok := w.(*heldConn); ok {
 			err = c.writeFile(a.f)
 		} else {
-			_, err = io.CopyBuffer(w, io.NewSectionReader(a.f, 0, a.size), a.buf)
+			// A stream that never filled its buffer has a small one, which would copy the file in small pieces.
+			buf := slices.Grow(a.buf, jsonstream.FlushThreshold)
+			_, err = io.CopyBuffer(w, io.NewSectionReader(a.f, 0, a.size), buf[:cap(buf)])
 		}
 		if err != nil {
 			return err

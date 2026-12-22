@@ -325,8 +325,7 @@ func (h *handler) answerBuffered(cp *callProc, msg *jsonrpcMessage) {
 		// Without a file the whole answer is in memory and leaves as it does without the spool.
 		answer = rawResponse(spooled.mem)
 		if spooled.f != nil {
-			buf := stream.Buffer()
-			spooled.buf, answer = buf[:cap(buf)], spooled
+			spooled.buf, answer = stream.Buffer(), spooled
 		}
 	}
 	if err := h.conn.WriteJSON(cp.ctx, answer); err != nil {
