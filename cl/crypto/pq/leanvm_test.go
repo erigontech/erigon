@@ -70,10 +70,11 @@ type xmssReferenceCase struct {
 //go:embed testdata/xmss_reference.hex
 var xmssReference string
 
-func readXMSSReference(t *testing.T) []xmssReferenceCase {
+func readXMSSReference(t *testing.T, reference string) []xmssReferenceCase {
 	t.Helper()
 	var cases []xmssReferenceCase
-	for lineNumber, line := range strings.Split(xmssReference, "\n") {
+	reference = strings.ReplaceAll(reference, "\r\n", "\n")
+	for lineNumber, line := range strings.Split(reference, "\n") {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -134,8 +135,14 @@ func readXMSSReference(t *testing.T) []xmssReferenceCase {
 	return cases
 }
 
+func TestXMSSReferenceLineEndings(t *testing.T) {
+	lf := strings.ReplaceAll(xmssReference, "\r\n", "\n")
+	crlf := strings.ReplaceAll(lf, "\n", "\r\n")
+	require.Equal(t, readXMSSReference(t, lf), readXMSSReference(t, crlf))
+}
+
 func TestXMSSVerifyReference(t *testing.T) {
-	cases := readXMSSReference(t)
+	cases := readXMSSReference(t, xmssReference)
 	accepts := 0
 	for _, tc := range cases {
 		if tc.accept {
