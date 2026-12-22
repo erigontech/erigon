@@ -24,9 +24,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	das_mock_services "github.com/erigontech/erigon/cl/das/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -101,6 +104,32 @@ func TestForwardSyncFlushesBlockCollectorAfterInsertion(t *testing.T) {
 			require.Equal(t, test.wantFlushes, collector.flushCalls)
 		})
 	}
+}
+
+func TestForwardSyncStartSlot(t *testing.T) {
+	require.EqualValues(t, 700, forwardSyncStartSlot(1000, 64, 63, nil), "maxReorgRange below the highest seen slot")
+	require.EqualValues(t, 100, forwardSyncStartSlot(200, 64, 100, nil), "not below the anchor")
+	require.EqualValues(t, 500, forwardSyncStartSlot(1000, 64, 63, &chainTipGap{next: 500}), "a chain-tip gap part starts where its download continues")
+	require.EqualValues(t, 64, forwardSyncStartSlot(1000, 64, 63, &chainTipGap{next: 10}), "not below the finalized slot")
+}
+
+func TestForwardSyncEndsAChainTipGapWithoutProgress(t *testing.T) {
+	cfg, _, _, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	anchorSlot := cfg.forkChoice.AnchorSlot()
+	cfg.beaconCfg.GloasForkEpoch = anchorSlot/cfg.beaconCfg.SlotsPerEpoch + 1
+	cfg.beaconCfg.InitializeForkSchedule()
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentEpoch().Return(anchorSlot / cfg.beaconCfg.SlotsPerEpoch).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(anchorSlot).AnyTimes()
+	cfg.ethClock = clock
+	fork := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
+	fork.Block.Slot = anchorSlot + 1
+	cfg.chainTipGap = &chainTipGap{peer: ancestorPeer, parent: common.Hash{1}, slot: anchorSlot + 10, fork: fork, next: anchorSlot}
+
+	require.NoError(t, forwardSync(t.Context(), log.Root(), cfg, Args{}))
+
+	require.Nil(t, cfg.chainTipGap)
+	require.Equal(t, anchorSlot+chainTipGapUnlinkedBackoffEpochs*cfg.beaconCfg.SlotsPerEpoch, cfg.chainTipGapPeerRetrySlot[ancestorPeer])
 }
 
 // Forward sync imports blocks without their columns, so it asks for a backfill of the range it

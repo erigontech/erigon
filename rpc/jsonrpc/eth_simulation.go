@@ -201,17 +201,17 @@ type SimulatedBlockResult = *ethapi.RPCBlock
 type SimulationResult = ethapi.RPCBlocks
 
 // SimulateV1 implements the eth_simulateV1 JSON-RPC method.
-func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockParameter rpc.BlockNumberOrHash) (SimulationResult, error) {
+func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockNrOrHash *rpc.BlockNumberOrHash) (SimulationResult, error) {
 	if len(req.BlockStateCalls) == 0 {
 		return nil, &rpc.InvalidParamsError{Message: "empty input"}
 	}
 	if err := validateSimulationRequest(req.BlockStateCalls); err != nil {
 		return nil, err
 	}
-	// Default to the latest block if no block parameter is given.
-	if blockParameter.BlockHash == nil && blockParameter.BlockNumber == nil {
-		latestBlock := rpc.LatestBlockNumber
-		blockParameter.BlockNumber = &latestBlock
+	// The block parameter is optional: omitted or null, it is latest.
+	blockParameter := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	if blockNrOrHash != nil && (blockNrOrHash.BlockHash != nil || blockNrOrHash.BlockNumber != nil) {
+		blockParameter = *blockNrOrHash
 	}
 	if err := rejectPendingState(blockParameter); err != nil {
 		return nil, err
