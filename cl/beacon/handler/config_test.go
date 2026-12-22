@@ -50,7 +50,7 @@ func TestGetSpecIncludesGasLimitSchedule(t *testing.T) {
 		customConfig string
 		schedule     string
 	}{
-		{name: "mainnet", network: chainspec.MainnetChainID, schedule: `[]`},
+		{name: "mainnet", network: chainspec.MainnetChainID, schedule: `[{"EPOCH":"505600","GAS_LIMIT":"200000000"}]`},
 		{name: "sepolia", network: chainspec.SepoliaChainID, schedule: `[{"EPOCH":"353024","GAS_LIMIT":"200000000"}]`},
 		{name: "custom omitted", customConfig: "GLOAS_FORK_EPOCH: 10\n", schedule: `[]`},
 		{name: "custom empty value", customConfig: "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE:\n", schedule: `[]`},
@@ -84,6 +84,15 @@ func TestGetSpecHoodiGlamsterdam(t *testing.T) {
 	require.JSONEq(t, `"143616"`, string(spec["GLOAS_FORK_EPOCH"]))
 	require.JSONEq(t, `"0x80000910"`, string(spec["GLOAS_FORK_VERSION"]))
 	require.JSONEq(t, `[{"EPOCH":"143616","GAS_LIMIT":"200000000"}]`, string(spec["GAS_LIMIT_SCHEDULE"]))
+}
+
+func TestGetSpecMainnetGlamsterdam(t *testing.T) {
+	network, config := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	spec := specData(t, config, network)
+
+	require.JSONEq(t, `"505600"`, string(spec["GLOAS_FORK_EPOCH"]))
+	require.JSONEq(t, `"0x07000000"`, string(spec["GLOAS_FORK_VERSION"]))
+	require.JSONEq(t, `[{"EPOCH":"505600","GAS_LIMIT":"200000000"}]`, string(spec["GAS_LIMIT_SCHEDULE"]))
 }
 
 func TestGetSpecIncludesMissingKeys(t *testing.T) {
@@ -247,9 +256,9 @@ func TestNamedNetworkRuntimeConfigDefaults(t *testing.T) {
 			require.Equal(t, mainnetConfig.ContributionDueBpsGloas, config.ContributionDueBpsGloas)
 			require.Equal(t, mainnetConfig.PayloadAttestationDueBps, config.PayloadAttestationDueBps)
 			require.Equal(t, mainnetConfig.ReorgHeadWeightThreshold, config.ReorgHeadWeightThreshold)
-			require.Equal(t, config.SecondsPerSlot*config.AttestationDueBps/(clparams.BpsFactor/1000), config.AttestationDueMs(false))
-			require.Equal(t, config.SecondsPerSlot*config.AttestationDueBpsGloas/(clparams.BpsFactor/1000), config.AttestationDueMs(true))
-			require.Equal(t, config.SecondsPerSlot*config.PayloadAttestationDueBps/(clparams.BpsFactor/1000), config.PayloadAttestationDueMs())
+			require.Equal(t, config.BpsToMs(config.AttestationDueBps), config.AttestationDueMs(false))
+			require.Equal(t, config.BpsToMs(config.AttestationDueBpsGloas), config.AttestationDueMs(true))
+			require.Equal(t, config.BpsToMs(config.PayloadAttestationDueBps), config.PayloadAttestationDueMs())
 		})
 	}
 }

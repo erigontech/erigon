@@ -1089,7 +1089,7 @@ func (b *BackwardBeaconDownloader) fetchGloasEnvelopes(ctx context.Context, resp
 	// P2P envelopes have already passed validateGloasEnvelope. Keep HTTP results
 	// separate to avoid repeating those expensive checks on P2P results.
 	if b.httpFallbackURL != "" && len(envelopes) < len(fullRoots) {
-		missingRoots := filterReceived(fullRoots, envelopes)
+		missingRoots := FilterReceived(fullRoots, envelopes)
 		httpEnvelopes := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, len(missingRoots))
 		result := fetchEnvelopesFromBeaconAPI(ctx, b.httpFallbackURL, responses, missingRoots, httpEnvelopes, b.beaconCfg)
 		b.discardInvalidGloasEnvelopes(responses, httpEnvelopes)

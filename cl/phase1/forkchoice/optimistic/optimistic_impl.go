@@ -119,25 +119,25 @@ func (impl *optimisticStoreImpl) validateChainLocked(blockRoot common.Hash) {
 }
 
 func (impl *optimisticStoreImpl) InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error {
-	// When a block transitions from NOT_VALIDATED -> INVALIDATED, all descendants of the block MUST also transition
-	// from NOT_VALIDATED -> INVALIDATED.
 	if block.Body.ExecutionPayload == nil || *block.Body.ExecutionPayload == (cltypes.Eth1Block{}) {
 		return nil
 	}
+	impl.InvalidateSubtree(blockRoot)
+	return nil
+}
+
+// InvalidateSubtree removes the block and its optimistic descendants.
+func (impl *optimisticStoreImpl) InvalidateSubtree(blockRoot common.Hash) {
 	impl.opMutex.Lock()
 	defer impl.opMutex.Unlock()
-	// start from the block to be invalidated, and remove all its descendants
 	toRemoves := []common.Hash{blockRoot}
 	for len(toRemoves) > 0 {
 		curRoot := toRemoves[0]
 		toRemoves = toRemoves[1:]
-		if node, ok := impl.optimisticRoots.Load(curRoot); ok {
-			// remove the invalidated block from the store
-			impl.optimisticRoots.Delete(curRoot)
+		if node, ok := impl.optimisticRoots.LoadAndDelete(curRoot); ok {
 			toRemoves = append(toRemoves, node.(*opNode).children...)
 		}
 	}
-	return nil
 }
 
 func (impl *optimisticStoreImpl) IsOptimistic(root common.Hash) bool {

@@ -41,15 +41,15 @@ import (
 )
 
 // devnetBlock1 returns the eez-devnet genesis state and the header of block 1.
-func devnetBlock1(t *testing.T) (*chain.Config, *state.IntraBlockState, *types.Header) {
+func devnetBlock1(t *testing.T) (*chain.Config, *state.TransactionState, *types.Header) {
 	t.Helper()
 	return block1(t, networks.Devnet)
 }
 
 // block1 returns the genesis state of spec and the header of block 1.
-func block1(t *testing.T, spec chainspec.Spec) (*chain.Config, *state.IntraBlockState, *types.Header) {
+func block1(t *testing.T, spec chainspec.Spec) (*chain.Config, *state.TransactionState, *types.Header) {
 	t.Helper()
-	g := spec.Genesis
+	g := spec.Genesis()
 	ibs := state.New(state.NewNoopReader())
 	t.Cleanup(ibs.Close)
 	for addr, acc := range g.Alloc {
@@ -85,8 +85,8 @@ func block1(t *testing.T, spec chainspec.Spec) (*chain.Config, *state.IntraBlock
 	return g.Config, ibs, header
 }
 
-func syscalls(cfg *chain.Config, e *Engine, header *types.Header, ibs *state.IntraBlockState) (rules.SysCallCustom, rules.SystemCall) {
-	custom := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
+func syscalls(cfg *chain.Config, e *Engine, header *types.Header, ibs *state.TransactionState) (rules.SysCallCustom, rules.SystemCall) {
+	custom := func(contract accounts.Address, data []byte, ibs *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
 		return protocol.SysCallContract(contract, data, cfg, ibs, header, e, constCall, vm.Config{}, nil)
 	}
 	plain := func(contract accounts.Address, data []byte) ([]byte, error) {

@@ -32,23 +32,36 @@ import (
 	"github.com/erigontech/erigon/common/crypto/kzg"
 )
 
-func randomBlobCells(t testing.TB, rng *rand.Rand) (blob goethkzg.Blob, cells []cltypes.Cell, proofs []cltypes.KZGProof) {
-	t.Helper()
-	for i := range blob {
-		blob[i] = byte(rng.Uint32())
-	}
-	for i := 0; i < len(blob); i += goethkzg.SerializedScalarSize {
-		blob[i] &= 0x3f // keeps each big-endian field element below the modulus
-	}
-	cells, proofs, err := ComputeCellsAndKZGProofs(blob[:])
-	require.NoError(t, err)
-	return blob, cells, proofs
+type blobCells struct {
+	blob   goethkzg.Blob
+	cells  []cltypes.Cell
+	proofs []cltypes.KZGProof
 }
 
-// randomCells returns the given columns, ascending, of the cells of a random blob.
+// testBlobCells is one random blob with its cells and proofs, computed once because it is slow under the race detector.
+var testBlobCells = sync.OnceValues(func() (b blobCells, err error) {
+	rng := rand.New(rand.NewPCG(5, 6))
+	for i := range b.blob {
+		b.blob[i] = byte(rng.Uint32())
+	}
+	for i := 0; i < len(b.blob); i += goethkzg.SerializedScalarSize {
+		b.blob[i] &= 0x3f // keeps each big-endian field element below the modulus
+	}
+	b.cells, b.proofs, err = ComputeCellsAndKZGProofs(b.blob[:])
+	return b, err
+})
+
+func randomBlobCells(t testing.TB) (blob goethkzg.Blob, cells []cltypes.Cell, proofs []cltypes.KZGProof) {
+	t.Helper()
+	b, err := testBlobCells()
+	require.NoError(t, err)
+	return b.blob, slices.Clone(b.cells), slices.Clone(b.proofs)
+}
+
+// randomCells returns the given random columns, ascending, of the cells of a random blob.
 func randomCells(t testing.TB, rng *rand.Rand, given int) (indices []ColumnIndex, givenCells []cltypes.Cell) {
 	t.Helper()
-	_, cells, _ := randomBlobCells(t, rng)
+	_, cells, _ := randomBlobCells(t)
 	for _, column := range slices.Sorted(slices.Values(rng.Perm(len(cells))[:given])) {
 		indices = append(indices, ColumnIndex(column))
 		givenCells = append(givenCells, cells[column])
@@ -101,7 +114,7 @@ func TestRecoverCellsAndKZGProofsMatchesGoEthKZG(t *testing.T) {
 // cell proofs (the first 64 monomial G1 points and the G2 point [τ^64]).
 func TestCkzgDefaultSettingsMatchGoEthKZG(t *testing.T) {
 	require.NoError(t, ckzgReady())
-	blob, cells, proofs := randomBlobCells(t, rand.New(rand.NewPCG(5, 6)))
+	blob, cells, proofs := randomBlobCells(t)
 	wantCommitment, err := kzg.Ctx().BlobToKZGCommitment(&blob, 0 /* numGoRoutines */)
 	require.NoError(t, err)
 

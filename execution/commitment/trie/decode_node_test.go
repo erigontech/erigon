@@ -232,13 +232,13 @@ func TestDecodeStateNodeRoundTrip(t *testing.T) {
 	tr := NewInMemoryTrie(NewHashNode(root[:]))
 	// In key order, so that the flips replay from the seed.
 	for _, k := range slices.Sorted(maps.Keys(nonces)) {
-		require.NoError(t, tr.Resolve(nibblizeKey([]byte(k), false), resolve))
+		require.NoError(t, tr.Resolve(nibblizeKey([]byte(k)), resolve))
 		acc, ok := tr.GetAccount([]byte(k))
 		require.True(t, ok)
 		require.Equal(t, nonces[k], acc.Nonce)
 	}
 	for _, k := range slices.Sorted(maps.Keys(values)) {
-		require.NoError(t, tr.Resolve(nibblizeKey([]byte(k), false), resolve))
+		require.NoError(t, tr.Resolve(nibblizeKey([]byte(k)), resolve))
 		got, ok := tr.Get([]byte(k))
 		require.True(t, ok)
 		require.Equal(t, values[k], got)
@@ -282,7 +282,7 @@ func TestResolve(t *testing.T) {
 		n, _, err := DecodeStateNode(enc, len(path), storage)
 		return n, err
 	}
-	path := func(key []byte) []byte { return nibblizeKey(key, false) }
+	path := nibblizeKey
 
 	tr := NewInMemoryTrie(NewHashNode(root[:]))
 	_, ok := tr.GetAccount(keys[0])
@@ -338,4 +338,13 @@ func TestResolve(t *testing.T) {
 		err := tr.Resolve(path(concat(keys[0], slot...)), func([]byte, common.Hash, bool) (Node, error) { return nil, failing })
 		require.ErrorIs(t, err, failing)
 	})
+}
+
+// nibblizeKey expands each byte of k into two nibbles.
+func nibblizeKey(k []byte) []byte {
+	out := make([]byte, 0, 2*len(k))
+	for _, b := range k {
+		out = append(out, b/16, b%16)
+	}
+	return out
 }

@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/vm"
@@ -419,7 +420,7 @@ func (api *APIImpl) MaxPriorityFeePerGas(ctx context.Context) (*hexutil.U256, er
 type feeHistoryResult struct {
 	OldestBlock      *hexutil.Big     `json:"oldestBlock"`
 	Reward           [][]hexutil.U256 `json:"reward,omitempty"`
-	BaseFee          []hexutil.U256   `json:"baseFeePerGas,omitempty"`
+	BaseFee          []hexutil.U256   `json:"baseFeePerGas"`
 	GasUsedRatio     []float64        `json:"gasUsedRatio"`
 	BlobBaseFee      []hexutil.U256   `json:"baseFeePerBlobGas,omitempty"`
 	BlobGasUsedRatio []float64        `json:"blobGasUsedRatio,omitempty"`
@@ -441,10 +442,8 @@ func (r *feeHistoryResult) MarshalFastJSONTo(s *jsonstream.Stream) error {
 		s.Field("reward")
 		jsonstream.ArrayValue(s, r.Reward, writeU256s)
 	}
-	if len(r.BaseFee) > 0 {
-		s.Field("baseFeePerGas")
-		writeU256s(s, &r.BaseFee)
-	}
+	s.Field("baseFeePerGas")
+	writeU256s(s, &r.BaseFee)
 	s.Field("gasUsedRatio")
 	jsonstream.ArrayValue(s, r.GasUsedRatio, writeJSONFloat)
 	if len(r.BlobBaseFee) > 0 {
@@ -498,9 +497,14 @@ func (api *APIImpl) FeeHistory(ctx context.Context, blockCount rpc.DecimalOrHex,
 	defer tx.Rollback()
 	oracle := api.newGasOracle(tx)
 
-	oldest, reward, baseFee, gasUsed, blobBaseFee, blobGasUsedRatio, err := oracle.FeeHistory(ctx, int(blockCount), lastBlock, rewardPercentiles)
+	oldest, reward, baseFee, gasUsed, blobBaseFee, blobGasUsedRatio, err := oracle.FeeHistory(ctx, int(min(uint64(blockCount), math.MaxInt)), lastBlock, rewardPercentiles)
 	if err != nil {
 		return nil, err
+	}
+	// The spec requires baseFeePerGas and gasUsedRatio, so a range with no blocks
+	// returns empty arrays instead of omitting them or returning null.
+	if gasUsed == nil {
+		baseFee, gasUsed = []hexutil.U256{}, []float64{}
 	}
 	return &feeHistoryResult{
 		OldestBlock:      (*hexutil.Big)(oldest),
@@ -825,6 +829,61 @@ func (b *GasPriceOracleBackend) CanonicalHashes(_ context.Context, from, to uint
 // no longer change, because unwinding into the snapshots is not allowed.
 func (b *GasPriceOracleBackend) FrozenBlocks() uint64 {
 	return b.baseApi._blockReader.FrozenBlocks()
+}
+
+func (b *GasPriceOracleBackend) FeeHistoryHeaders(ctx context.Context, from uint64, hashes []common.Hash) ([]*types.Header, error) {
+	if !b.baseApi.remoteBlocks {
+		return nil, nil
+	}
+	start, end := hexutil.EncodeTs(from), hexutil.EncodeTs(from+uint64(len(hashes)))
+	headers := make([]*types.Header, len(hashes))
+	read := func(table string) error {
+		it, err := b.tx.Range(table, start, end, order.Asc, 2*len(hashes))
+		if err != nil {
+			return err
+		}
+		defer it.Close()
+		i := 0
+		for it.HasNext() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			k, v, err := it.Next()
+			if err != nil {
+				return err
+			}
+			if len(k) != 8+length.Hash || binary.BigEndian.Uint64(k) != from+uint64(i) || common.BytesToHash(k[8:]) != hashes[i] {
+				continue
+			}
+			if table == kv.BlockBody {
+				var body types.BodyForStorage
+				if err := rlp.DecodeBytes(v, &body); err != nil {
+					return err
+				}
+				if body.TxCount < 2 {
+					return fmt.Errorf("invalid body transaction count %d", body.TxCount)
+				}
+			} else {
+				h := new(types.Header)
+				if err := types.DecodeHeader(v, h); err != nil {
+					return err
+				}
+				headers[i] = types.NewHeaderFromStorage(hashes[i], h)
+			}
+			i++
+			if i == len(hashes) {
+				return nil
+			}
+		}
+		return fmt.Errorf("missing %s at block %d", table, from+uint64(i))
+	}
+	if err := read(kv.BlockBody); err != nil {
+		return nil, err
+	}
+	if err := read(kv.Headers); err != nil {
+		return nil, err
+	}
+	return headers, nil
 }
 
 func (b *GasPriceOracleBackend) HeaderByHashNumber(ctx context.Context, hash common.Hash, number uint64) (*types.Header, error) {

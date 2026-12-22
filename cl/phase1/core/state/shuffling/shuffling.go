@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
@@ -106,6 +107,8 @@ func computeProposerIndexElectra[T uint32 | uint64](b *raw.BeaconState, indices 
 	}
 }
 
+var ErrNoUnslashedProposers = errors.New("ComputeProposerIndices: no unslashed validators")
+
 func ComputeProposerIndices[T uint32 | uint64](b *raw.BeaconState, epoch uint64, seed [32]byte, indices []T) ([]uint64, error) {
 	startSlot := epoch * b.BeaconConfig().SlotsPerEpoch
 	proposerIndices := make([]uint64, b.BeaconConfig().SlotsPerEpoch)
@@ -118,30 +121,35 @@ func ComputeProposerIndices[T uint32 | uint64](b *raw.BeaconState, epoch uint64,
 			return nil, err
 		}
 		if len(indices) == 0 {
-			return nil, errors.New("ComputeProposerIndices: no unslashed validators")
+			return nil, ErrNoUnslashedProposers
 		}
 	}
 	// Generate seed for each slot
-	input := make([]byte, 40)
-	copy(input, seed[:])
-	for i := uint64(0); i < b.BeaconConfig().SlotsPerEpoch; i++ {
-		// Hash seed + slot to get per-slot seed
-		binary.LittleEndian.PutUint64(input[32:], startSlot+i)
-		slotSeed := crypto.Sha256(input)
-
-		if clVersion >= clparams.GloasVersion {
-			indicies, err := ComputeBalanceWeightedSelection(b, indices, slotSeed, 1, true)
-			if err != nil {
-				return nil, err
+	var wg sync.WaitGroup
+	errs := make([]error, len(proposerIndices))
+	for i := range proposerIndices {
+		wg.Go(func() {
+			var input [40]byte
+			copy(input[:], seed[:])
+			// Hash seed + slot to get per-slot seed
+			binary.LittleEndian.PutUint64(input[32:], startSlot+uint64(i))
+			slotSeed := crypto.Sha256(input[:])
+			if clVersion >= clparams.GloasVersion {
+				selected, err := ComputeBalanceWeightedSelection(b, indices, slotSeed, 1, true)
+				errs[i] = err
+				if err == nil {
+					proposerIndices[i] = selected[0]
+				}
+			} else {
+				// Compute proposer index for this slot
+				proposerIndices[i], errs[i] = ComputeProposerIndex(b, indices, slotSeed)
 			}
-			proposerIndices[i] = indicies[0]
-		} else {
-			// Compute proposer index for this slot
-			proposerIndex, err := ComputeProposerIndex(b, indices, slotSeed)
-			if err != nil {
-				return nil, err
-			}
-			proposerIndices[i] = proposerIndex
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
 		}
 	}
 

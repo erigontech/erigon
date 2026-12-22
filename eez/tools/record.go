@@ -262,7 +262,10 @@ func (r *Recording) Replay(endpoint string) http.Handler {
 			out[i] = rpcResponse{JSONRPC: "2.0", ID: qs[i].ID}
 			answers := r.RPC[key]
 			if len(answers) == 0 {
-				out[i].Error, _ = json.Marshal(map[string]any{"code": -32000, "message": "not recorded: " + key})
+				if out[i].Error, err = json.Marshal(map[string]any{"code": -32000, "message": "not recorded: " + key}); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
 				continue
 			}
 			var a rpcResponse

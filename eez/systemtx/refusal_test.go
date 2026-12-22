@@ -148,7 +148,7 @@ func TestInboundRefused(t *testing.T) {
 	}
 
 	// Disabled for every type.
-	_, err = api.Sign(ctx, common.Address{}, hexutil.Bytes{0x45})
+	_, err = api.Sign(ctx, common.Address{}, hexutil.Bytes{0x45}) //nolint:staticcheck // SA1019: eth_sign is still served
 	require.ErrorContains(t, err, "eth_sign")
 	_, err = api.SignTransaction(ctx, map[string]any{"type": "0x45"})
 	require.ErrorContains(t, err, "eth_signTransaction")

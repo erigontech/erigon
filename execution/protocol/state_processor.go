@@ -36,23 +36,23 @@ import (
 )
 
 // PostProcessTx runs the per-transaction rule of engine, when it has one,
-// after txs[i] executed on ibs.
-func PostProcessTx(engine rules.EngineReader, config *chain.Config, ibs *state.IntraBlockState, txs types.Transactions, i int) error {
+// after txs[i] executed on ts.
+func PostProcessTx(engine rules.EngineReader, config *chain.Config, ts *state.TransactionState, txs types.Transactions, i int) error {
 	p, ok := engine.(rules.TxPostProcessor)
 	if !ok {
 		return nil
 	}
-	return p.PostProcessTx(config, ibs, txs, i)
+	return p.PostProcessTx(config, ts, txs, i)
 }
 
 // TxPostProcess returns PostProcessTx of txs[i] for the postProcess argument
 // of the Apply*PostProcessed functions, nil when engine has no rule.
-func TxPostProcess(engine rules.EngineReader, config *chain.Config, ibs *state.IntraBlockState, txs types.Transactions, i int) func() error {
+func TxPostProcess(engine rules.EngineReader, config *chain.Config, ts *state.TransactionState, txs types.Transactions, i int) func() error {
 	p, ok := engine.(rules.TxPostProcessor)
 	if !ok {
 		return nil
 	}
-	return func() error { return p.PostProcessTx(config, ibs, txs, i) }
+	return func() error { return p.PostProcessTx(config, ts, txs, i) }
 }
 
 // BindTxGas returns txn with the gas limit engine binds it to when gp is its
@@ -110,7 +110,7 @@ func SetGasUsed(h *types.Header, gu *GasUsed) {
 // for the transaction, gas used and an error if the transaction failed,
 // indicating the block was invalid. A non-nil postProcess runs on the state the
 // transaction left, before the transaction ends.
-func applyTransaction(config *chain.Config, engine rules.EngineReader, gp *GasPool, ibs *state.IntraBlockState,
+func applyTransaction(config *chain.Config, engine rules.EngineReader, gp *GasPool, ts *state.TransactionState,
 	header *types.Header, txn types.Transaction, gasUsed *GasUsed,
 	evm *vm.EVM, cfg vm.Config, postProcess func() error,
 ) (*types.Receipt, error) {
@@ -149,7 +149,7 @@ func applyTransaction(config *chain.Config, engine rules.EngineReader, gp *GasPo
 	txContext := NewEVMTxContext(msg)
 
 	// Update the evm with the new transaction context.
-	evm.Reset(txContext, ibs)
+	evm.Reset(txContext, ts)
 	result, err = ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 	if err != nil {
 		return nil, err
@@ -167,14 +167,14 @@ func applyTransaction(config *chain.Config, engine rules.EngineReader, gp *GasPo
 	// based on the eip phase, we're passing whether the root touch-delete accounts.
 	if !cfg.NoReceipts {
 		// by the txn
-		receipt = MakeReceipt(&header.Number, header.Hash(), txn, gasUsed.Receipt, result, ibs, evm)
+		receipt = MakeReceipt(&header.Number, header.Hash(), txn, gasUsed.Receipt, result, ts, evm)
 	}
 	// EndTransaction clears the journal that lets reads see the tx's own versioned writes,
 	// so the tracer's tx-end hook fires first.
 	if cfg.Tracer.HasTxEndHook() {
 		cfg.Tracer.EmitTxEnd(receipt, result.TxnGasUsage, nil)
 	}
-	ibs.EndTransaction()
+	ts.EndTransaction()
 
 	return receipt, nil
 }
@@ -184,46 +184,46 @@ func applyTransaction(config *chain.Config, engine rules.EngineReader, gp *GasPo
 // for the transaction, gas used and an error if the transaction failed,
 // indicating the block was invalid.
 func ApplyTransaction(config *chain.Config, blockHashFunc func(n uint64) (common.Hash, error), engine rules.EngineReader,
-	author accounts.Address, gp *GasPool, ibs *state.IntraBlockState,
+	author accounts.Address, gp *GasPool, ts *state.TransactionState,
 	header *types.Header, txn types.Transaction, gasUsed *GasUsed, cfg vm.Config,
 ) (*types.Receipt, error) {
-	return ApplyTransactionPostProcessed(config, blockHashFunc, engine, author, gp, ibs, header, txn, gasUsed, cfg, nil)
+	return ApplyTransactionPostProcessed(config, blockHashFunc, engine, author, gp, ts, header, txn, gasUsed, cfg, nil)
 }
 
 // ApplyTransactionPostProcessed is ApplyTransaction with postProcess run on the
 // state txn left, before the transaction ends: ended, the state answers a read
 // with what the transaction read, not what it wrote.
 func ApplyTransactionPostProcessed(config *chain.Config, blockHashFunc func(n uint64) (common.Hash, error), engine rules.EngineReader,
-	author accounts.Address, gp *GasPool, ibs *state.IntraBlockState,
+	author accounts.Address, gp *GasPool, ts *state.TransactionState,
 	header *types.Header, txn types.Transaction, gasUsed *GasUsed, cfg vm.Config, postProcess func() error,
 ) (*types.Receipt, error) {
 	// Create a new context to be used in the EVM environment
 	blockContext := NewEVMBlockContext(header, blockHashFunc, engine, author, config)
-	vmenv := vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, cfg)
+	vmenv := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, cfg)
 
-	return applyTransaction(config, engine, gp, ibs, header, txn, gasUsed, vmenv, cfg, postProcess)
+	return applyTransaction(config, engine, gp, ts, header, txn, gasUsed, vmenv, cfg, postProcess)
 }
 
-func CreateEVM(config *chain.Config, blockHashFunc func(n uint64) (common.Hash, error), engine rules.EngineReader, author accounts.Address, ibs *state.IntraBlockState, header *types.Header, cfg vm.Config) *vm.EVM {
+func CreateEVM(config *chain.Config, blockHashFunc func(n uint64) (common.Hash, error), engine rules.EngineReader, author accounts.Address, ts *state.TransactionState, header *types.Header, cfg vm.Config) *vm.EVM {
 	// Create a new context to be used in the EVM environment
 	blockContext := NewEVMBlockContext(header, blockHashFunc, engine, author, config)
-	return vm.NewEVM(blockContext, evmtypes.TxContext{}, ibs, config, cfg)
+	return vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, cfg)
 }
 
 func ApplyTransactionWithEVM(config *chain.Config, engine rules.EngineReader, gp *GasPool,
-	ibs *state.IntraBlockState, header *types.Header, txn types.Transaction, gasUsed *GasUsed,
+	ts *state.TransactionState, header *types.Header, txn types.Transaction, gasUsed *GasUsed,
 	cfg vm.Config, vmenv *vm.EVM,
 ) (*types.Receipt, error) {
-	return ApplyTransactionWithEVMPostProcessed(config, engine, gp, ibs, header, txn, gasUsed, cfg, vmenv, nil)
+	return ApplyTransactionWithEVMPostProcessed(config, engine, gp, ts, header, txn, gasUsed, cfg, vmenv, nil)
 }
 
 // ApplyTransactionWithEVMPostProcessed is ApplyTransactionWithEVM with
 // postProcess run on the state txn left, before the transaction ends.
 func ApplyTransactionWithEVMPostProcessed(config *chain.Config, engine rules.EngineReader, gp *GasPool,
-	ibs *state.IntraBlockState, header *types.Header, txn types.Transaction, gasUsed *GasUsed,
+	ts *state.TransactionState, header *types.Header, txn types.Transaction, gasUsed *GasUsed,
 	cfg vm.Config, vmenv *vm.EVM, postProcess func() error,
 ) (*types.Receipt, error) {
-	return applyTransaction(config, engine, gp, ibs, header, txn, gasUsed, vmenv, cfg, postProcess)
+	return applyTransaction(config, engine, gp, ts, header, txn, gasUsed, vmenv, cfg, postProcess)
 }
 
 func MakeReceipt(
@@ -232,7 +232,7 @@ func MakeReceipt(
 	txn types.Transaction,
 	cumulativeGasUsed uint64,
 	result *evmtypes.ExecutionResult,
-	ibs *state.IntraBlockState,
+	ts *state.TransactionState,
 	evm *vm.EVM,
 ) *types.Receipt {
 	receipt := &types.Receipt{Type: txn.Type(), CumulativeGasUsed: cumulativeGasUsed, Payer: result.Payer, FrameReceipts: result.FrameReceipts}
@@ -249,9 +249,12 @@ func MakeReceipt(
 		receipt.ContractAddress = types.CreateAddress(evm.Origin.Value(), txn.GetNonce())
 	}
 	// Set the receipt logs and create a bloom for filtering
-	receipt.SetLogs(ibs.GetLogs(ibs.TxnIndex(), txn.Hash(), blockNumber.Uint64(), blockHash))
+	receipt.SetLogs(ts.GetLogs(ts.TxnIndex(), txn.Hash(), blockNumber.Uint64(), blockHash))
+	// Number the logs with their block-wide indices; EndTransaction then folds them into
+	// the block aggregate, advancing the count this stamp reads.
+	ts.StampReceipt(receipt)
 	receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
 	receipt.BlockNumber = blockNumber
-	receipt.TransactionIndex = uint(ibs.TxnIndex())
+	receipt.TransactionIndex = uint(ts.TxnIndex())
 	return receipt
 }

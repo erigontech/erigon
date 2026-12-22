@@ -170,13 +170,12 @@ func allInOneConfigs(ctx context.Context, l1Node *nodecfg.Config, l1Eth *ethconf
 
 	e := *l1Eth
 	e.Dirs = n.Dirs
-	e.Genesis = spec.Genesis
+	e.Genesis = spec.Genesis()
 	e.NetworkID = cmp.Or(spec.NetworkID, spec.Config.ChainID.Uint64())
 	e.EthDiscoveryURLs = nil
 	e.BadBlockHash = common.Hash{}
 	e.Snapshot.ChainName = spec.Name
 	e.Snapshot.DownloaderAddr = ""
-	e.Downloader = nil
 	e.ExternalSnapshotDownloaderAddr = ""
 	e.Whitelist = nil
 	e.OverrideOsakaTime, e.OverrideAmsterdamTime = nil, nil
@@ -222,7 +221,7 @@ func startAllInOne(ctx context.Context, l1Node *node.ErigonNode, l1Cfg, nodeCfg 
 	if err != nil {
 		return nil, err
 	}
-	l2Node, err := node.New(ctx, nodeCfg, ethCfg, logger.New("chain", cfg.Chain), tracer)
+	l2Node, err := node.New(ctx, nodeCfg, ethCfg, nil, logger.New("chain", cfg.Chain), tracer)
 	if err != nil {
 		return nil, err
 	}

@@ -24,7 +24,7 @@ func BenchmarkSnailtracer(b *testing.B) {
 	input := common.FromHex(snailtracerSelector)
 
 	vmenv := benchConfig(b, 1_000_000_000)
-	statedb := vmenv.IntraBlockState()
+	statedb := vmenv.TransactionState()
 	deployContract(b, statedb, addrContract, code)
 
 	// callComplete checks the call did work; only this benchmark also has a

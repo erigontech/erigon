@@ -36,14 +36,14 @@ import (
 
 var bystander = accounts.InternAddress(common.HexToAddress("0xb0b"))
 
-func fund(t *testing.T, ibs *state.IntraBlockState, amount uint64, addrs ...accounts.Address) {
+func fund(t *testing.T, ibs *state.TransactionState, amount uint64, addrs ...accounts.Address) {
 	t.Helper()
 	for _, a := range addrs {
 		require.NoError(t, ibs.AddBalance(a, *uint256.NewInt(amount), tracing.BalanceChangeUnspecified))
 	}
 }
 
-func requireBalance(t *testing.T, ibs *state.IntraBlockState, want uint64, addrs ...accounts.Address) {
+func requireBalance(t *testing.T, ibs *state.TransactionState, want uint64, addrs ...accounts.Address) {
 	t.Helper()
 	for _, a := range addrs {
 		b, err := ibs.GetBalance(a)
@@ -88,7 +88,7 @@ func TestRollupXBlockStartBurn(t *testing.T) {
 func TestRollupXVerifyHeader(t *testing.T) {
 	cfg, _, header := block1(t, networks.Chiado699069)
 	e, reader := newTestEngine(t, cfg)
-	genesis, _, err := genesiswrite.GenesisToBlock(networks.Chiado699069.Genesis)
+	genesis, _, err := genesiswrite.GenesisToBlock(networks.Chiado699069.Genesis())
 	require.NoError(t, err)
 	reader.headers[genesis.Hash()] = genesis.Header()
 

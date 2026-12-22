@@ -11,6 +11,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
@@ -44,6 +45,7 @@ func TestParseExecutionPayloadEnvelopeVersion(t *testing.T) {
 
 func TestValidateExecutionPayloadEnvelopeVersion(t *testing.T) {
 	require.NoError(t, ValidateExecutionPayloadEnvelopeVersion(clparams.GloasVersion))
+	require.NoError(t, ValidateExecutionPayloadEnvelopeVersion(clparams.HezeVersion))
 	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.FuluVersion))
 	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.StateVersion(255)))
 }
@@ -200,6 +202,8 @@ func TestExecutionPayloadEnvelopeValidationSeparatesProtocolAndPersistenceBounds
 	progressiveTransactions := validTestExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)
 	progressiveTransactions.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}, {2}})
 	require.NoError(t, progressiveTransactions.ValidateForConfig(&cfg))
+	require.Error(t, progressiveTransactions.ValidateForPersistence(&cfg))
+	progressiveTransactions.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
 	require.NoError(t, progressiveTransactions.ValidateForPersistence(&cfg))
 
 	for _, test := range []struct {
@@ -231,7 +235,7 @@ func TestExecutionPayloadEnvelopeValidateForPersistenceRejectsOversizedEncoding(
 	require.ErrorContains(t, err, "exceeds max")
 }
 
-func TestExecutionPayloadEnvelopeValidateForPersistenceAllowsProgressiveListsPastConfiguredLimit(t *testing.T) {
+func TestExecutionPayloadEnvelopeValidateForPersistenceRejectsProgressiveListsPastConfiguredLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxWithdrawalRequestsPerPayload = 1
 	cfg.MaxConsolidationRequestsPerPayload = 1
@@ -263,7 +267,7 @@ func TestExecutionPayloadEnvelopeValidateForPersistenceAllowsProgressiveListsPas
 			envelope := validTestExecutionPayloadEnvelope(&cfg)
 			test.mutate(envelope)
 
-			require.NoError(t, envelope.ValidateForPersistence(&cfg))
+			require.Error(t, envelope.ValidateForPersistence(&cfg))
 		})
 	}
 }
@@ -371,7 +375,7 @@ func TestBuilderPendingPaymentCloneCopiesFields(t *testing.T) {
 func TestExecutionPayloadBidDecodePreservesProgressiveLimit(t *testing.T) {
 	encoded := encodedExecutionPayloadBidWithCommitments(t, 17)
 	target := &ExecutionPayloadBid{
-		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](1, 48),
+		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](2, 48),
 	}
 
 	require.ErrorIs(t, target.DecodeSSZ(encoded, 0), ssz.ErrTooBigList)
@@ -437,7 +441,7 @@ func TestExecutionPayloadBidJSONPreservesPreseededProgressiveLimit(t *testing.T)
 	input, err := json.Marshal(executionPayloadBidWithCommitments(2))
 	require.NoError(t, err)
 	target := &ExecutionPayloadBid{
-		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](1, 48),
+		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](2, 48),
 	}
 	require.NoError(t, json.Unmarshal(input, target))
 
@@ -599,4 +603,17 @@ func TestIndexedPayloadAttestationCloneZeroLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, expectedRoot, root)
 	require.Equal(t, 0, source.AttestingIndices.Cap())
+}
+
+func TestGloasExecutionHeaderHashesBlockAccessListBytes(t *testing.T) {
+	payload := NewEth1Block(clparams.GloasVersion, &clparams.MainnetBeaconConfig)
+	payload.Withdrawals = solid.NewStaticListSSZ[*Withdrawal](16, 44)
+	payload.Transactions = solid.NewProgressiveTransactionsSSZ()
+	payload.Extra = solid.NewExtraData()
+	for _, encoded := range [][]byte{{}, {0xc0}} {
+		require.NoError(t, payload.BlockAccessList.SetBytes(encoded))
+		header, err := payload.rlpHeader(&common.Hash{}, common.Hash{}, nil)
+		require.NoError(t, err)
+		require.Equal(t, crypto.Keccak256Hash(encoded), *header.BlockAccessListHash)
+	}
 }

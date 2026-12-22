@@ -48,6 +48,10 @@ import (
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
+// ErrTraceTimeout is returned when a transaction trace runs out of time. The transaction may then have run in
+// part only, so its state changes must not be used.
+var ErrTraceTimeout = errors.New("execution timeout")
+
 type BlockGetter interface {
 	// GetBlockByHash retrieves a block from the database by hash, caching it if found.
 	GetBlockByHash(hash common.Hash) (*types.Block, error)
@@ -60,7 +64,7 @@ type BlockGetter interface {
 func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header *types.Header, cfg *chain.Config,
 	headerReader dbservices.HeaderReader, stateCache kvcache.Cache, txNumsReader rawdbv3.TxNumsReader, dbtx kv.TemporalTx,
 	txIndex int,
-) (*state.IntraBlockState, evmtypes.BlockContext, state.StateReader, *chain.Rules, *types.Signer, error) {
+) (*state.TransactionState, evmtypes.BlockContext, state.StateReader, *chain.Rules, *types.Signer, error) {
 	var reader state.StateReader
 	if stateCache != nil {
 		cacheView, err := stateCache.View(ctx, dbtx)
@@ -95,9 +99,9 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 }
 
 // ComputeTxContext returns the execution environment of a certain transaction.
-func ComputeTxContext(statedb *state.IntraBlockState, rules *chain.Rules, signer *types.Signer, block *types.Block, txIndex int) (protocol.Message, evmtypes.TxContext, error) {
+func ComputeTxContext(statedb *state.TransactionState, rules *chain.Rules, signer *types.Signer, block *types.Block, txIndex int) (protocol.Message, evmtypes.TxContext, error) {
 	txn := block.Transactions()[txIndex]
-	statedb.SetTxContext(block.NumberU64(), txIndex)
+	statedb.WithTxContext(block.NumberU64(), txIndex)
 	msg, err := txn.AsMessage(*signer, block.BaseFee(), rules)
 	if err != nil {
 		return nil, evmtypes.TxContext{}, fmt.Errorf("convert transaction at index %d (%s) to message: %w", txIndex, txn.Hash(), err)
@@ -106,9 +110,8 @@ func ComputeTxContext(statedb *state.IntraBlockState, rules *chain.Rules, signer
 	return msg, txContext, nil
 }
 
-// TraceTx writes the transaction trace to stream and returns its gas usage.
-// blockGasLeft is the gas its block has left before it, nil outside a
-// block; a message that takes its gas from the block runs with it.
+// TraceTx writes the transaction trace to stream and returns its gas usage. gp is the gas pool the
+// transaction shares with its block; with nil it gets a pool of its own gas.
 // postProcess, nil outside a block, runs on the state a successful message
 // left, before the tracer ends the transaction, so the trace holds its changes.
 func TraceTx(
@@ -121,26 +124,24 @@ func TraceTx(
 	blockNumber *uint256.Int,
 	blockHash common.Hash,
 	txnIndex int,
-	ibs *state.IntraBlockState,
-	blockGasLeft *uint64,
+	ts *state.TransactionState,
 	postProcess func() error,
 	config *tracersConfig.TraceConfig,
 	chainConfig *chain.Config,
 	stream *jsonstream.Stream,
 	callTimeout time.Duration,
 	precompiles vm.PrecompiledContracts,
+	gp *protocol.GasPool,
 ) (txnGasUsage mdgas.TxnGasUsage, err error) {
-	tracer, streaming, cancel, err := AssembleTracer(ctx, config, txCtx.TxHash, blockNumber, blockHash, txnIndex, stream, callTimeout)
+	tracer, streaming, traceCtx, cancel, err := AssembleTracer(ctx, config, txCtx.TxHash, blockNumber, blockHash, txnIndex, stream, callTimeout)
 	if err != nil {
 		return mdgas.TxnGasUsage{}, err
 	}
 	defer cancel()
 	execCb := func(evm *vm.EVM, refunds bool) (*evmtypes.ExecutionResult, error) {
-		gas := message.Gas()
-		if blockGasLeft != nil && protocol.TakesGasFromBlock(message) {
-			gas = *blockGasLeft
+		if gp == nil {
+			gp = new(protocol.GasPool).AddGas(message.Gas()).AddBlobGas(message.BlobGas())
 		}
-		gp := new(protocol.GasPool).AddGas(gas).AddBlobGas(message.BlobGas())
 		if tracer != nil && tracer.OnTxStart != nil {
 			tracer.OnTxStart(evm.GetVMContext(), tx, message.From())
 		}
@@ -162,7 +163,7 @@ func TraceTx(
 		}
 		return result, err
 	}
-	err = ExecuteTraceTx(blockCtx, txCtx, ibs, config, chainConfig, stream, tracer, streaming, precompiles, execCb)
+	err = ExecuteTraceTx(traceCtx, blockCtx, txCtx, ts, config, chainConfig, stream, tracer, streaming, precompiles, execCb)
 	return txnGasUsage, err
 }
 
@@ -187,14 +188,14 @@ func AssembleTracer(
 	txnIndex int,
 	stream *jsonstream.Stream,
 	callTimeout time.Duration,
-) (*tracers.Tracer, bool, context.CancelFunc, error) {
+) (*tracers.Tracer, bool, context.Context, context.CancelFunc, error) {
 	// Assemble the structured logger or the JavaScript tracer
 	switch {
 	case config != nil && config.Tracer != nil:
 		// Define a meaningful timeout of a single transaction trace
 		timeout, err := traceTimeout(callTimeout, config.Timeout)
 		if err != nil {
-			return nil, false, func() {}, err
+			return nil, false, nil, func() {}, err
 		}
 
 		// Construct the JavaScript tracer to execute with
@@ -206,35 +207,37 @@ func AssembleTracer(
 		tracer, err := tracers.New(*config.Tracer, &tracers.Context{TxHash: txHash, TxIndex: txnIndex, BlockHash: blockHash, Ctx: deadlineCtx, BlockNumber: blockNumber}, cfg)
 		if err != nil {
 			if deadlineCtx.Err() != nil {
-				err = errors.New("execution timeout")
+				err = ErrTraceTimeout
 			}
 			cancel()
-			return nil, false, func() {}, err
+			return nil, false, nil, func() {}, err
 		}
 
 		// Handle timeouts and RPC cancellations
 		go func() {
 			<-deadlineCtx.Done()
-			tracer.Stop(errors.New("execution timeout"))
+			tracer.Stop(ErrTraceTimeout)
 		}()
 
-		return tracer, false, cancel, nil
+		return tracer, false, deadlineCtx, cancel, nil
 	case config == nil:
 		ctx, cancel := context.WithTimeout(ctx, callTimeout)
-		return logger.NewJsonStreamLogger(nil, ctx, stream).Tracer(), true, cancel, nil
+		return logger.NewJsonStreamLogger(nil, ctx, stream).Tracer(), true, ctx, cancel, nil
 	default:
 		if config.LogConfig != nil && config.LogConfig.Limit < 0 {
-			return nil, false, func() {}, &rpc.InvalidParamsError{Message: "limit must not be negative"}
+			return nil, false, nil, func() {}, &rpc.InvalidParamsError{Message: "limit must not be negative"}
 		}
 		ctx, cancel := context.WithTimeout(ctx, callTimeout)
-		return logger.NewJsonStreamLogger(config.LogConfig, ctx, stream).Tracer(), true, cancel, nil
+		return logger.NewJsonStreamLogger(config.LogConfig, ctx, stream).Tracer(), true, ctx, cancel, nil
 	}
 }
 
+// ExecuteTraceTx runs the transaction under the tracer AssembleTracer built, until ctx, the context it returned, ends.
 func ExecuteTraceTx(
+	ctx context.Context,
 	blockCtx evmtypes.BlockContext,
 	txCtx evmtypes.TxContext,
-	ibs *state.IntraBlockState,
+	ts *state.TransactionState,
 	config *tracersConfig.TraceConfig,
 	chainConfig *chain.Config,
 	stream *jsonstream.Stream,
@@ -244,10 +247,10 @@ func ExecuteTraceTx(
 	execCb func(evm *vm.EVM, refunds bool) (*evmtypes.ExecutionResult, error),
 ) error {
 	// Set the tracer hooks to the intra-block state before execute, so the OnLog hook may be set correctly.
-	ibs.SetHooks(tracer.Hooks)
+	ts.SetHooks(tracer.Hooks)
 	// Run the transaction with tracing enabled.
 	vmConfig := vm.Config{Tracer: tracer.Hooks, NoBaseFee: true, NoBAL: true}
-	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, ibs, chainConfig, vmConfig)
+	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, ts, chainConfig, vmConfig)
 	refunds := true
 	if config != nil && config.NoRefunds != nil && *config.NoRefunds {
 		refunds = false
@@ -255,8 +258,16 @@ func ExecuteTraceTx(
 	if precompiles != nil {
 		evm.SetPrecompiles(precompiles)
 	}
+	defer context.AfterFunc(ctx, evm.Cancel)()
 
 	result, err := execCb(evm, refunds)
+	// The tracers stop recording once ctx ends, so their output may be cut even if the EVM was not yet stopped.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return ErrTraceTimeout
+		}
+		return ctxErr
+	}
 	if err != nil {
 		return fmt.Errorf("tracing failed: %w", err)
 	}
@@ -305,4 +316,14 @@ func writeTracerResult(tracer *tracers.Tracer, stream *jsonstream.Stream) error 
 	}
 	stream.WriteRawBytes(r)
 	return nil
+}
+
+// BlockGasPool returns gp or, without it, for a message that takes its gas
+// from the block, a pool of blockGasLeft, the gas its block has left before it,
+// when known.
+func BlockGasPool(gp *protocol.GasPool, msg protocol.Message, blockGasLeft *uint64) *protocol.GasPool {
+	if gp != nil || blockGasLeft == nil || !protocol.TakesGasFromBlock(msg) {
+		return gp
+	}
+	return new(protocol.GasPool).AddGas(*blockGasLeft).AddBlobGas(msg.BlobGas())
 }

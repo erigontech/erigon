@@ -406,7 +406,7 @@ func TestCheckChainRefusesOverlay(t *testing.T) {
 	plain, err := parse(t, "--eez.enabled", "--eez.l1.rpc=http://l1:8545")
 	require.NoError(t, err)
 
-	signedHeads := networks.Devnet.Genesis.Config
+	signedHeads := networks.Devnet.Genesis().Config
 	require.Equal(t, config.Rollup0, signedHeads.L2.(*config.L2Config).RuleSet())
 	require.NoError(t, overlay.CheckChain(signedHeads))
 	require.NoError(t, plain.CheckChain(signedHeads))
@@ -445,7 +445,7 @@ func TestCheckChainRefusesOutbound(t *testing.T) {
 	dir := t.TempDir()
 	cfg, err := parse(t, append(composerArgs(t, dir), "--eez.composer.l2front=127.0.0.1:8548", "--eez.composer.l2rpc=http://127.0.0.1:8545")...)
 	require.NoError(t, err)
-	rollup0 := networks.Devnet.Genesis.Config
+	rollup0 := networks.Devnet.Genesis().Config
 	require.NoError(t, cfg.CheckChain(rollup0))
 	l2 := *rollup0.L2.(*config.L2Config)
 	l2.RollupX = &config.RollupXConfig{FeeCollector: &common.Address{1}}
@@ -486,13 +486,13 @@ func TestInitGenesis(t *testing.T) {
 
 	// A section carried with another gas limit than the genesis block's.
 	carried := plain()
-	carried.Config.L2 = networks.Devnet.Genesis.Config.L2
+	carried.Config.L2 = networks.Devnet.Genesis().Config.L2
 	carried.GasLimit = 29_000_000
 	require.ErrorIs(t, initGenesis(t, carried, "--eez.enabled"), ErrConfig)
 }
 
 func TestApplyGenesis(t *testing.T) {
-	devnet := networks.Devnet.Genesis.Config.L2.(*config.L2Config)
+	devnet := networks.Devnet.Genesis().Config.L2.(*config.L2Config)
 	cfg, err := parse(t, "--eez.enabled", "--eez.l1.chainid=7331", "--eez.registry=0x5fbdb2315678afecb367f032d93f642f64180aa3",
 		"--eez.registry.deployblock=12", "--eez.rollupid=1", "--eez.l1.blocktime=12s", "--eez.l2.blocktime=2s")
 	require.NoError(t, err)
@@ -525,8 +525,8 @@ func TestApplyGenesis(t *testing.T) {
 	require.Nil(t, empty.L2)
 
 	// A running node only checks the flags against the section.
-	require.ErrorIs(t, moved.L2.Check(networks.Devnet.Genesis.Config), ErrConfig)
-	require.NoError(t, partial.L2.Check(networks.Devnet.Genesis.Config))
+	require.ErrorIs(t, moved.L2.Check(networks.Devnet.Genesis().Config), ErrConfig)
+	require.NoError(t, partial.L2.Check(networks.Devnet.Genesis().Config))
 	require.ErrorIs(t, none.L2.Check(&chain.Config{}), ErrConfig, "not an EEZ chain")
 }
 

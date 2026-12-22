@@ -65,7 +65,7 @@ func eezChainConfig() *chain.Config {
 
 type execEnv struct {
 	cfg *chain.Config
-	ibs *state.IntraBlockState
+	ibs *state.TransactionState
 	evm *vm.EVM
 }
 

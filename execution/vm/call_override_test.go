@@ -53,7 +53,7 @@ func callTarget(op OpCode, target uint16, value byte) []byte {
 // targetCode writes slot 0 = 1 and logs, so any execution of the callee is visible.
 var targetCode = []byte{byte(PUSH1), 1, byte(PUSH0), byte(SSTORE), byte(PUSH0), byte(PUSH0), byte(LOG0), byte(STOP)}
 
-func ovState(t *testing.T, callerCode []byte) *state.IntraBlockState {
+func ovState(t *testing.T, callerCode []byte) *state.TransactionState {
 	t.Helper()
 	ibs := state.New(state.NewNoopReader())
 	t.Cleanup(ibs.Close)
@@ -63,14 +63,14 @@ func ovState(t *testing.T, callerCode []byte) *state.IntraBlockState {
 	return ibs
 }
 
-func ovRun(t *testing.T, ibs *state.IntraBlockState, cfg Config, to accounts.Address) (mdgas.MdGas, error) {
+func ovRun(t *testing.T, ibs *state.TransactionState, cfg Config, to accounts.Address) (mdgas.MdGas, error) {
 	t.Helper()
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, cfg)
 	_, left, _, err := evm.Call(accounts.ZeroAddress, to, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
 	return left, err
 }
 
-func ovGet(t *testing.T, ibs *state.IntraBlockState, a accounts.Address, i byte) uint64 {
+func ovGet(t *testing.T, ibs *state.TransactionState, a accounts.Address, i byte) uint64 {
 	t.Helper()
 	v, err := ibs.GetState(a, ovSlot(i))
 	require.NoError(t, err)
@@ -239,7 +239,7 @@ func TestCallOverrideStateVisibleToCaller(t *testing.T) {
 		if calls%2 == 1 {
 			return nil, true, nil
 		}
-		return nil, true, evm.IntraBlockState().SetState(caller, ovSlot(0), *uint256.NewInt(7))
+		return nil, true, evm.TransactionState().SetState(caller, ovSlot(0), *uint256.NewInt(7))
 	}
 	// CALL (warms the target), SLOAD slot0 (caches it), CALL (hook writes), SLOAD slot0 → slot1.
 	body := append(callTarget(CALL, 0x2000, 0), byte(POP), byte(PUSH0), byte(SLOAD), byte(POP))

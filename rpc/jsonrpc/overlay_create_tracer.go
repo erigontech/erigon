@@ -30,7 +30,7 @@ import (
 
 type OverlayCreateTracer struct {
 	contractAddress accounts.Address
-	statedb         *state.IntraBlockState
+	statedb         *state.TransactionState
 	isCapturing     bool
 	depth           int
 	err             error

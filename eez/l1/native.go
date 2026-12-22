@@ -205,18 +205,19 @@ func (r *Native) CallAt(ctx context.Context, call Call, blockHash common.Hash) (
 		gas := hexutil.Uint64(callGas)
 		data := hexutil.Bytes(call.Data)
 		args := ethapi.CallArgs{To: &call.To, Gas: &gas, Data: &data}
-		res, err := transactions.DoCall(ctx, r.engine, args, tx, rpc.BlockNumberOrHashWithHash(blockHash, true), header,
+		res, release, err := transactions.DoCall(ctx, r.engine, args, tx, rpc.BlockNumberOrHashWithHash(blockHash, true), header,
 			nil, nil, callGas, r.config, st, r.blocks, 0)
 		if err != nil {
 			return fmt.Errorf("call to %x at block %x: %w", call.To, blockHash, err)
 		}
+		defer release()
 		if errors.Is(res.Err, vm.ErrExecutionReverted) {
 			return fmt.Errorf("%w: call to %x at block %x: %x", ErrReverted, call.To, blockHash, res.Revert())
 		}
 		if res.Err != nil {
 			return fmt.Errorf("call to %x at block %x: %w", call.To, blockHash, res.Err)
 		}
-		out = res.ReturnData
+		out = bytes.Clone(res.ReturnData)
 		return nil
 	})
 	return out, err

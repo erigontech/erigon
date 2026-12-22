@@ -71,15 +71,6 @@ func NewInMemoryTrie(root Node) *Trie {
 	return trie
 }
 
-func NewInMemoryTrieRLPEncoded(root Node) *Trie {
-	trie := &Trie{
-		newHasherFunc:        func() *hasher { return newHasher( /*valueNodesRlpEncoded = */ true) },
-		RootNode:             root,
-		valueNodesRLPEncoded: true,
-	}
-	return trie
-}
-
 // NewTestRLPTrie treats all the data provided to `Update` function as rlp-encoded.
 // it is usually used for testing purposes.
 func NewTestRLPTrie(root common.Hash) *Trie {
@@ -687,14 +678,6 @@ func concat(s1 []byte, s2 ...byte) []byte {
 	copy(r, s1)
 	copy(r[len(s1):], s2)
 	return r
-}
-
-// Root returns the root hash of the trie.
-//
-// Deprecated: use Hash instead.
-func (t *Trie) Root() []byte {
-	h := t.Hash()
-	return h[:]
 }
 
 // Hash returns the root hash of the trie. It does not write to the

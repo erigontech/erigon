@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
@@ -224,7 +225,7 @@ func TestIndexedStateReadUsesPinnedCanonicalBlock(t *testing.T) {
 					config := &tracersConfig.TraceConfig{Tracer: new("callTracer"), TxIndex: new(hexutil.Uint(0))}
 					return streamedResult(func(stream *jsonstream.Stream) error {
 						if endpoint == "traceCall" {
-							return api.TraceCall(ctx, args, &block, config, stream)
+							return api.TraceCall(ctx, args, &block, (*DebugTraceCallConfig)(config), stream)
 						}
 						return api.TraceCallMany(ctx, []Bundle{{Transactions: []ethapi.CallArgs{args}}}, StateContext{BlockNumber: block, TransactionIndex: new(0)}, config, stream)
 					})
@@ -328,7 +329,7 @@ func TestIndexedTraceBlockHashUsesPinnedView(t *testing.T) {
 			if endpoint == "traceCall" {
 				var trace struct{ Output string }
 				readGasTrace(t, &trace, func(stream *jsonstream.Stream) error {
-					return api.TraceCall(ctx, args, &block, config, stream)
+					return api.TraceCall(ctx, args, &block, (*DebugTraceCallConfig)(config), stream)
 				})
 				require.Equal(t, parent.Hash().Hex(), trace.Output)
 			} else {
@@ -515,7 +516,7 @@ func TestTraceBlockHashDoesNotRenewStateView(t *testing.T) {
 				if endpoint == "traceCall" {
 					var trace struct{ Output string }
 					readGasTrace(t, &trace, func(stream *jsonstream.Stream) error {
-						return api.TraceCall(ctx, args, &block, config, stream)
+						return api.TraceCall(ctx, args, &block, (*DebugTraceCallConfig)(config), stream)
 					})
 					require.Equal(t, hexutil.Encode(want), trace.Output)
 				} else {
@@ -564,7 +565,7 @@ func TestIndexedTraceRevalidatesAfterRemoteRenewal(t *testing.T) {
 				bundles, simulate := pruneGatingBundle(ref.num)
 				config := &tracersConfig.TraceConfig{Tracer: new("callTracer"), TxIndex: new(hexutil.Uint(1))}
 				if endpoint == "traceCall" {
-					return apis.debug.TraceCall(t.Context(), bundles[0].Transactions[0], &simulate.BlockNumber, config, stream)
+					return apis.debug.TraceCall(t.Context(), bundles[0].Transactions[0], &simulate.BlockNumber, (*DebugTraceCallConfig)(config), stream)
 				}
 				simulate.TransactionIndex = new(1)
 				return apis.debug.TraceCallMany(t.Context(), bundles, simulate, config, stream)
@@ -629,7 +630,7 @@ func TestIndexedStateReadFollowsRemoteRenewal(t *testing.T) {
 					simulate.TransactionIndex = new(0)
 					return streamedResult(func(stream *jsonstream.Stream) error {
 						if endpoint == "traceCall" {
-							return apis.debug.TraceCall(ctx, bundles[0].Transactions[0], &simulate.BlockNumber, &tracersConfig.TraceConfig{TxIndex: new(hexutil.Uint(0))}, stream)
+							return apis.debug.TraceCall(ctx, bundles[0].Transactions[0], &simulate.BlockNumber, &DebugTraceCallConfig{TxIndex: new(hexutil.Uint(0))}, stream)
 						}
 						return apis.debug.TraceCallMany(ctx, bundles, simulate, nil, stream)
 					})
@@ -722,4 +723,46 @@ func (c *renewingBoundsCursor) Close() {
 	c.tx.trigger("close")
 	c.Cursor.Close()
 	c.tx.boundsClosed = true
+}
+
+func TestRemoteDBMethodsNeedingDomainsReturnError(t *testing.T) {
+	// Before Byzantium, receipts carry the post-state root, which the commitment trie computes.
+	config := chain.TestChainBerlinConfig.Copy()
+	config.ByzantiumBlock, config.ConstantinopleBlock, config.PetersburgBlock, config.IstanbulBlock, config.MuirGlacierBlock, config.BerlinBlock = nil, nil, nil, nil, nil, nil
+	m, blocks := intermediateRootsTransferChain(t, config)
+	db, _ := remoteHistoryDB(t, m.DB)
+	base := NewBaseApi(nil, m.StateCache, rpcdaemonBlockReader(t, m, true), m.Engine, &rpccfg.BaseApiConfig{})
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("eth", EthAPI(newEthApiForTest(base, db, nil, nil))))
+	require.NoError(t, server.RegisterName("debug", PrivateDebugAPI(NewPrivateDebugAPI(base, db, nil, &rpccfg.DebugApiConfig{}))))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() { client.Close(); server.Stop() })
+
+	simulate := map[string]any{"blockStateCalls": []any{map[string]any{"calls": []any{map[string]any{"from": testAddr, "to": common.Address{0xaa}, "value": "0x1"}}}}}
+	for _, tc := range []struct {
+		method string
+		params []any
+	}{
+		{"eth_getProof", []any{testAddr, []string{}, "latest"}},
+		{"eth_getProof", []any{testAddr, []string{}, "0x1"}},
+		{"eth_getAccount", []any{testAddr, "latest"}},
+		{"eth_getAccount", []any{testAddr, "0x1"}},
+		{"eth_simulateV1", []any{simulate, "latest"}},
+		{"eth_simulateV1", []any{simulate, "0x1"}},
+		{"eth_getWitness", []any{"0x2"}},
+		{"eth_getTxWitness", []any{"0x2", "0x0"}},
+		{"eth_getBlockReceipts", []any{"0x2"}},
+		{"eth_getTransactionReceipt", []any{blocks.Blocks[1].Transactions()[0].Hash()}},
+		{"debug_intermediateRoots", []any{blocks.Blocks[1].Hash()}},
+		{"debug_executionWitness", []any{"0x2"}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			var result any
+			err := client.CallContext(t.Context(), &result, tc.method, tc.params...)
+			coded, ok := errors.AsType[rpc.Error](err)
+			require.True(t, ok, "error carries no RPC code: %v", err)
+			require.Equal(t, rpc.ErrCodeDefault, coded.ErrorCode())
+			require.Equal(t, execctx.ErrRemoteDB.Error(), coded.Error())
+		})
+	}
 }

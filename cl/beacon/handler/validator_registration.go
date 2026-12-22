@@ -18,9 +18,11 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -29,16 +31,46 @@ type ValidatorPreparationPayload struct {
 	FeeRecipient   common.Address `json:"fee_recipient"`
 }
 
+func (p *ValidatorPreparationPayload) UnmarshalJSON(data []byte) error {
+	var value struct {
+		ValidatorIndex *uint64         `json:"validator_index,string"`
+		FeeRecipient   *common.Address `json:"fee_recipient"`
+	}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	switch {
+	case value.ValidatorIndex == nil:
+		return errors.New("missing validator_index")
+	case value.FeeRecipient == nil:
+		return errors.New("missing fee_recipient")
+	}
+	*p = ValidatorPreparationPayload{ValidatorIndex: *value.ValidatorIndex, FeeRecipient: *value.FeeRecipient}
+	return nil
+}
+
 func (a *ApiHandler) PostEthV1ValidatorPrepareBeaconProposal(w http.ResponseWriter, r *http.Request) {
-	req := []ValidatorPreparationPayload{}
-	// decode request with json
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	req, err := decodeValidatorObjectList[ValidatorPreparationPayload](w, r, maxValidatorObjectListRequestSize)
+	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
+	registryLength, _ := a.validatorRegistryLength()
 	for _, v := range req {
+		if v.ValidatorIndex >= registryLength {
+			continue
+		}
 		a.logger.Trace("[Caplin] Registered new proposer", "index", v.ValidatorIndex, "fee_recipient", v.FeeRecipient.String())
 		a.validatorParams.SetFeeRecipient(v.ValidatorIndex, v.FeeRecipient)
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+func (a *ApiHandler) validatorRegistryLength() (uint64, error) {
+	var length uint64
+	err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
+		length = uint64(headState.ValidatorLength())
+		return nil
+	})
+	return length, err
 }

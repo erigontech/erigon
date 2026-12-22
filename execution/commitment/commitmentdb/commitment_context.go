@@ -368,7 +368,7 @@ func (sdc *SharedDomainsCommitmentContext) TouchKeyFromState(tx kv.TemporalTx, p
 	return sdc.TouchKeyValue(plainKey, val)
 }
 
-// TouchKeyValue is TouchKeyFromState for a caller that already holds the key's latest value.
+// TouchKeyValue uses the latest value only in ModeUpdate and ModeCollect.
 func (sdc *SharedDomainsCommitmentContext) TouchKeyValue(plainKey, val []byte) error {
 	d, err := plainKeyDomain(plainKey)
 	if err != nil {
@@ -860,13 +860,22 @@ func (sdc *SharedDomainsCommitmentContext) warmupTrieContextFactory(db kv.Tempor
 	}
 }
 
-// concurrentTrieContextFactory is like warmupTrieContextFactory but blocking, and also creates a per-goroutine
-// etl.Collector for each context so that PutBranch writes are isolated (no shared writer race).
-// Returns the factory and a drain function that collects all created collectors.
+// concurrentTrieContextFactory takes no read-tx slot for readers that share the source.
+// Otherwise it waits for a slot or, in v3 with kv.WithNonBlockingAcquire, returns nil, nil at the limit.
+// The drain function collects the etl.Collector each worker creates on its first PutBranch.
 func (sdc *SharedDomainsCommitmentContext) concurrentTrieContextFactory(foldCtx context.Context, db kv.TemporalRoDB, pin kv.TemporalFilesPin, tx kv.TemporalTx, txNum uint64, main *TrieContext) (commitment.TrieContextFactory, func() []*etl.Collector) {
 	stepSize := sdc.sharedDomains.StepSize()
 	var mu sync.Mutex
 	var collectors []*etl.Collector
+	newCollector := func() *etl.Collector {
+		collector := etl.NewCollector("[concurrent_branch]", sdc.tmpDir, etl.NewSortableBuffer(etl.BufferOptimalSize/16), log.Root()) //nolint:gocritic
+		collector.LogLvl(log.LvlDebug)
+
+		mu.Lock()
+		collectors = append(collectors, collector)
+		mu.Unlock()
+		return collector
+	}
 
 	// A custom reader whose clones keep their own source hands every worker the
 	// same transaction; only the worker's own view is per-worker.
@@ -907,26 +916,16 @@ func (sdc *SharedDomainsCommitmentContext) concurrentTrieContextFactory(foldCtx 
 			}
 		}
 
-		collector := etl.NewCollector("[concurrent_branch]", sdc.tmpDir, etl.NewSortableBuffer(etl.BufferOptimalSize/16), log.Root()) //nolint:gocritic
-		collector.LogLvl(log.LvlDebug)
-
-		mu.Lock()
-		collectors = append(collectors, collector)
-		mu.Unlock()
-
 		// Concurrent mounts run in parallel; each gets its own lock-free metrics
 		// accumulator via a per-worker context so they don't share metrics state
 		// (a race) or take the global metrics lock. Folded in at teardown.
 		wm := kvmetrics.NewDomainMetrics()
 		workerCtx := kvmetrics.ContextWithMetrics(ctx, wm)
 		warmupCtx := &TrieContext{
-			stepSize:       stepSize,
-			txNum:          txNum,
-			localCollector: collector,
-			traceW:         sdc.traceW,
-		}
-		if roTx != nil {
-			warmupCtx.putter = sdc.sharedDomains.AsPutDel(roTx)
+			stepSize:     stepSize,
+			txNum:        txNum,
+			newCollector: newCollector,
+			traceW:       sdc.traceW,
 		}
 		switch {
 		case pinned != nil && caller.mayDrift(roTx):
@@ -1022,6 +1021,16 @@ func (sdc *SharedDomainsCommitmentContext) LatestCommitmentState(trieContext *Tr
 	return blockNum, txNum, bytes.Clone(state), nil
 }
 
+func OtherTrieMismatch(v3 bool) (mismatch, selected, selectHeld string) {
+	held, selected, flag := "legacy commitment", "commitment v3", "--experimental.commitment-v3=false"
+	if !v3 {
+		held, selected, flag = "commitment v3", "legacy commitment", "--experimental.commitment-v3"
+	}
+	mismatch = fmt.Sprintf("%s state, but the %s trie is selected", held, selected)
+	selectHeld = fmt.Sprintf("select the %s trie with %s (erigon seg and the other tools: ERIGON_COMMITMENT_V3=%t, or COMMITMENT_V3=%t where it is set)", held, flag, !v3, !v3)
+	return mismatch, selected, selectHeld
+}
+
 // SeekCommitment searches for last encoded state from DomainCommitted
 // and if state found, sets it up to current domain
 func (sdc *SharedDomainsCommitmentContext) SeekCommitment(ctx context.Context, tx kv.TemporalTx) (txNum, blockNum uint64, err error) {
@@ -1038,16 +1047,18 @@ func (sdc *SharedDomainsCommitmentContext) SeekCommitment(ctx context.Context, t
 		}
 		return txNum, blockNum, nil
 	}
-	otherKey, otherErr := commitment.KeyCommitmentV3State, "the datadir holds commitment v3 records: start erigon with --experimental.commitment-v3 (other tools: ERIGON_COMMITMENT_V3=true)"
-	if sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3 {
-		otherKey, otherErr = KeyCommitmentState, "commitment v3 is enabled, but the datadir holds legacy commitment: convert it with `integration commitment convert --v3` first, or start erigon with --experimental.commitment-v3=false (other tools: ERIGON_COMMITMENT_V3=false)"
+	v3 := sdc.patriciaTrie.Variant() == commitment.VariantCommitmentV3
+	otherKey := commitment.KeyCommitmentV3State
+	if v3 {
+		otherKey = KeyCommitmentState
 	}
 	other, _, err := tx.GetLatest(kv.CommitmentDomain, otherKey, kv.GetLatestOptions{})
 	if err != nil {
 		return 0, 0, err
 	}
 	if len(other) > 0 {
-		return 0, 0, errors.New(otherErr)
+		mismatch, _, selectHeld := OtherTrieMismatch(v3)
+		return 0, 0, fmt.Errorf("the datadir holds %s: %s", mismatch, selectHeld)
 	}
 	// handle case when we have no commitment, but have executed blocks
 	bnBytes, err := tx.GetOne(kv.SyncStageProgress, []byte("Execution"))
@@ -1202,6 +1213,7 @@ type TrieContext struct {
 	stepSize       uint64
 	traceW         io.Writer // nil = disabled; traces branch reads/writes (see [SDC] lines)
 	stateReader    StateReader
+	newCollector   func() *etl.Collector
 	localCollector *etl.Collector // per-goroutine collector for concurrent PutBranch
 
 	branchBuf []byte // reused across Branch calls; see the ownership note on Branch
@@ -1279,10 +1291,13 @@ func (sdc *TrieContext) PutBranch(prefix []byte, data []byte, prevData []byte) e
 	if sdc.traceW != nil {
 		fmt.Fprintf(sdc.traceW, "[SDC] PutBranch %x: %x\n", prefix, data)
 	}
-	if sdc.localCollector != nil {
-		return sdc.localCollector.Collect(prefix, data)
+	if sdc.newCollector == nil {
+		return sdc.putter.DomainPut(kv.CommitmentDomain, prefix, data, sdc.txNum, prevData)
 	}
-	return sdc.putter.DomainPut(kv.CommitmentDomain, prefix, data, sdc.txNum, prevData)
+	if sdc.localCollector == nil {
+		sdc.localCollector = sdc.newCollector()
+	}
+	return sdc.localCollector.Collect(prefix, data)
 }
 
 // readDomain reads data from domain, dereferences key and returns encoded value and step.

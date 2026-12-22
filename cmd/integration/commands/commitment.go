@@ -329,8 +329,8 @@ var cmdCommitmentRebuild = &cobra.Command{
 		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
 		// The rebuild writes a file per shard and per merge; in-memory existence filters and hash indexes of those files grow the heap until the run ends.
 		statecfg.Schema.CommitmentDomain.ExistenceFilter = statecfg.ExistenceFilterRandom
-		commitmentRebuildOpen = true
-		defer func() { commitmentRebuildOpen = false }()
+		commitmentRebuildOpen, clearsCommitmentState = true, !resume && !reset
+		defer func() { commitmentRebuildOpen, clearsCommitmentState = false, false }()
 		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), true, logger)
 		if err != nil {
 			return fmt.Errorf("opening DB: %w", err)
@@ -340,7 +340,7 @@ var cmdCommitmentRebuild = &cobra.Command{
 	},
 }
 
-var commitmentRebuildOpen bool
+var commitmentRebuildOpen, clearsCommitmentState bool
 
 func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error {
 	if clearCommitment && resume {

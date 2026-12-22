@@ -170,7 +170,7 @@ func (e *Engine) verifyHeader(config *chain.Config, header, parent *types.Header
 // burns the balances of EEZL2 and the system address: EEZL2's is mint its
 // last block did not consume, and the system address only receives.
 func (e *Engine) Initialize(cc *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
-	ibs *state.IntraBlockState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+	ibs *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
 ) error {
 	if err := e.Merge.Initialize(cc, chain, header, ibs, syscall, logger, tracer); err != nil {
 		return err
@@ -182,7 +182,7 @@ func (e *Engine) Initialize(cc *chain.Config, chain rules.ChainHeaderReader, hea
 }
 
 // burn zeroes the balances of addrs; accounts without one stay untouched.
-func burn(ibs *state.IntraBlockState, addrs ...accounts.Address) error {
+func burn(ibs *state.TransactionState, addrs ...accounts.Address) error {
 	for _, addr := range addrs {
 		balance, err := ibs.GetBalance(addr)
 		if err != nil {
@@ -200,14 +200,14 @@ func burn(ibs *state.IntraBlockState, addrs ...accounts.Address) error {
 // burnProtocolBalances is the rollupX v0.1 cleanup after a cross-chain group
 // and at the end of every block: it burns what EEZL2 and the native system
 // address hold.
-func (e *Engine) burnProtocolBalances(ibs *state.IntraBlockState) error {
+func (e *Engine) burnProtocolBalances(ibs *state.TransactionState) error {
 	return burn(ibs, accounts.InternAddress(protocol.RollupXEEZL2Address), nativeSystemAddress)
 }
 
 // PostProcessTx burns the protocol balances under rollupX v0.1 once
 // txs[i] completes a cross-chain group: a delivery on its own, or the user
 // transaction after a load.
-func (e *Engine) PostProcessTx(_ *chain.Config, ibs *state.IntraBlockState, txs types.Transactions, i int) error {
+func (e *Engine) PostProcessTx(_ *chain.Config, ibs *state.TransactionState, txs types.Transactions, i int) error {
 	if e.l2.RuleSet() != config.RollupXV01 || !systemtx.EndsGroup(txs, i) {
 		return nil
 	}
@@ -244,7 +244,7 @@ func nativeCall(txn types.Transaction) [4]byte {
 // Finalize rejects withdrawals, which only a beacon chain could issue, burns
 // the protocol balances under rollupX v0.1, and collects the requests of the
 // contracts present in state.
-func (e *Engine) Finalize(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e *Engine) Finalize(config *chain.Config, header *types.Header, ibs *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chain rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -254,7 +254,7 @@ func (e *Engine) Finalize(config *chain.Config, header *types.Header, ibs *state
 	return e.Merge.Finalize(config, header, ibs, uncles, receipts, withdrawals, chain, syscall, skipReceiptsEval, logger)
 }
 
-func (e *Engine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ibs *state.IntraBlockState,
+func (e *Engine) FinalizeAndAssemble(config *chain.Config, header *types.Header, ibs *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chain rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {
@@ -264,7 +264,7 @@ func (e *Engine) FinalizeAndAssemble(config *chain.Config, header *types.Header,
 	return e.Merge.FinalizeAndAssemble(config, header, ibs, txs, uncles, receipts, withdrawals, chain, syscall, call, logger)
 }
 
-func (e *Engine) finalize(ibs *state.IntraBlockState, withdrawals []*types.Withdrawal) error {
+func (e *Engine) finalize(ibs *state.TransactionState, withdrawals []*types.Withdrawal) error {
 	if len(withdrawals) > 0 {
 		return fmt.Errorf("%w: %w: %d withdrawals", rules.ErrInvalidBlock, rules.ErrUnexpectedWithdrawals, len(withdrawals))
 	}

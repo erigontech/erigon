@@ -76,11 +76,5 @@ The user can now restart erigon.
 
 - A crashed run can leave a `<db>/compacting/` directory behind. The next run
   deletes it, so no cleanup is needed.
-- To change `--db.pagesize` you need a copy, not a compaction: the destination
-  keeps whatever page size it was created with, and `mdbx_to_mdbx` passes a
-  `targetPageSize` of 0, so it inherits the source's. Pre-create the new db with
-  `ONLY_CREATE_DB=true erigon --datadir=<new> --chain=<chain> --db.pagesize=8kb`,
-  then `integration mdbx_to_mdbx --datadir=<old> --chaindata=<old>/chaindata --chaindata.to=<new>/chaindata`.
-  Both `--chaindata` flags name a database directory, not a datadir root, and
-  `--datadir` is required even though the copy does not read it — the full
-  recipe is in `cmd/integration/Readme.md`.
+- To change the page size of `chaindata`, add `--db.pagesize=16kb`. The other
+  databases keep theirs.

@@ -18,6 +18,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -346,6 +347,28 @@ func TestRunnersSkipAnExcludedUnreadableFile(t *testing.T) {
 			require.NoError(t, json.Unmarshal(stdout, &results))
 			require.Len(t, results, 1)
 			require.True(t, results[0].Pass, results[0].Error)
+		})
+	}
+}
+
+// A malformed errorCode is bad input, not a failed payload, so the run exits 2.
+// An omitted errorCode stays valid.
+func TestEngineTestRejectsMalformedErrorCode(t *testing.T) {
+	if testing.Short() {
+		t.Skip("too slow for testing.Short")
+	}
+	const engineFixture = "../../execution/tests/testdata/engine/bal_cross_block_ripemd160_state_leak.json"
+	for _, code := range []string{"", "x"} {
+		t.Run(fmt.Sprintf("%q", code), func(t *testing.T) {
+			path := writeEditedFixture(t, engineFixture, func(fixture map[string]any) {
+				fixture["engineNewPayloads"].([]any)[1].(map[string]any)["errorCode"] = code
+			})
+			tt := cmdtest.NewTestCmd(t, nil)
+			tt.Run("evm-test", "enginetest", "--jsonout", path)
+			tt.Output()
+			tt.WaitExit()
+			require.Equal(t, exitIncompleteRun, tt.ExitStatus())
+			require.Contains(t, tt.StderrText(), "invalid errorCode")
 		})
 	}
 }

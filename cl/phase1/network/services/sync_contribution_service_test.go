@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -58,7 +59,7 @@ func setupSyncContributionServiceTest(t *testing.T, ctrl *gomock.Controller) (Sy
 }
 
 func getObjectsForSyncContributionServiceTest() (*state.CachingBeaconState, *SignedContributionAndProofForGossip) {
-	_, _, state := tests.GetBellatrixRandom()
+	state := syncCommitteeTestHead()
 	br, _ := state.BlockRoot()
 	aggBits := make([]byte, 16)
 	aggBits[0] = 1
@@ -88,6 +89,39 @@ func TestSyncContributionServiceUnsynced(t *testing.T) {
 	_, msg := getObjectsForSyncContributionServiceTest()
 	err := s.ProcessMessage(context.TODO(), nil, msg)
 	require.Error(t, err)
+}
+
+func TestSyncContributionIgnorePhase0(t *testing.T) {
+	s, synced, clock := setupSyncContributionServiceTest(t, gomock.NewController(t))
+	cfg := &clparams.MainnetBeaconConfig
+	require.NoError(t, synced.OnOwnedHeadStateWithBlockRoot(state.New(cfg), common.Hash{}))
+	clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(uint64(0)).Return(true).AnyTimes()
+	bits := make([]byte, cfg.SyncCommitteeAggregationBitsSize())
+	bits[0] = 1
+	msg := &SignedContributionAndProofForGossip{SignedContributionAndProof: &cltypes.SignedContributionAndProof{
+		Message: &cltypes.ContributionAndProof{Contribution: &cltypes.Contribution{AggregationBits: bits}},
+	}}
+	require.ErrorIs(t, s.ProcessMessage(t.Context(), nil, msg), ErrIgnore)
+}
+
+func TestSyncContributionIgnorePhase0SlotAtAltair(t *testing.T) {
+	for _, mode := range []string{"batched", "immediate"} {
+		t.Run(mode, func(t *testing.T) {
+			tc := setupGossipContributionTest(t, 1)
+			head, clock := altairSyncCommitteeTestHead(t)
+			altair := head.Slot()
+			require.NoError(t, tc.s.syncedDataManager.OnOwnedHeadStateWithBlockRoot(head, common.Hash{}))
+			tc.s.ethClock = clock
+			tc.msg.ImmediateVerification = mode == "immediate"
+			contribution := tc.msg.SignedContributionAndProof.Message.Contribution
+			contribution.Slot = altair - 1
+			require.ErrorIs(t, tc.s.ProcessMessage(t.Context(), nil, tc.msg), ErrIgnore)
+			tc.requireEvents(t, 0)
+			contribution.Slot = altair
+			require.NoError(t, tc.s.ProcessMessage(t.Context(), nil, tc.msg))
+			tc.requireEvents(t, 1)
+		})
+	}
 }
 
 func TestSyncContributionServiceBadTiming(t *testing.T) {
@@ -315,7 +349,7 @@ func setupGossipContributionTest(t *testing.T, stored int) *gossipContributionTe
 	require.NoError(t, syncedDataManager.OnHeadState(state))
 	ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).DoAndReturn(func(uint64) bool { return !tc.slotEnded.Load() }).AnyTimes()
 	pool.EXPECT().AddSyncContribution(gomock.Any()).Return(nil).Times(stored)
-	// Feed.Send blocks, so the channel holds more events than any test sends.
+	// The channel holds more events than any test sends, so the test subscriber never misses one.
 	tc.events = make(chan *beaconevents.EventStream, 64)
 	t.Cleanup(s.emitters.Operation().Subscribe(tc.events).Unsubscribe)
 	msg.ImmediateVerification = false
@@ -417,6 +451,24 @@ func TestSyncContributionAPIResubmissionMustMatchTheVerifiedContribution(t *test
 	tc.requireEvents(t, 1)
 }
 
+// The contribution event goes to Beacon API subscribers before the gossip validator returns, so a subscriber that
+// does not read must not hold the validation back.
+func TestSyncContributionGossipIsNotBlockedByAStalledEventSubscriber(t *testing.T) {
+	tc := setupGossipContributionTest(t, 1)
+	stalled := make(chan *beaconevents.EventStream)
+	t.Cleanup(tc.s.emitters.Operation().Subscribe(stalled).Unsubscribe)
+
+	done := make(chan error, 1)
+	go func() { done <- tc.s.ProcessMessage(t.Context(), nil, tc.msg) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("a stalled event subscriber blocked the gossip validation")
+	}
+	tc.requireEvents(t, 1)
+}
+
 // From Fulu the proposer lookahead holds the proposers of the current and the next epoch, so nothing is computed.
 func TestSyncContributionLocalProposerIsReadFromTheLookahead(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
@@ -430,8 +482,13 @@ func TestSyncContributionLocalProposerIsReadFromTheLookahead(t *testing.T) {
 	}
 	headState.SetProposerLookahead(lookahead)
 
-	s := NewSyncContributionService(nil, &cfg, nil, nil, nil, nil, nil, true).(*syncContributionService)
-	require.True(t, s.isLocalValidatorProposer(headState, []uint64{1003}), "a proposer of the current epoch")
-	require.True(t, s.isLocalValidatorProposer(headState, []uint64{1040}), "a proposer of the next epoch")
-	require.False(t, s.isLocalValidatorProposer(headState, []uint64{7}))
+	isLocalProposer := func(attached uint64) bool {
+		params := validator_params.NewValidatorParams()
+		params.AddAttachedValidator(attached)
+		s := NewSyncContributionService(nil, &cfg, nil, nil, nil, nil, params, true).(*syncContributionService)
+		return s.isLocalValidatorProposer(headState)
+	}
+	require.True(t, isLocalProposer(1003), "a proposer of the current epoch")
+	require.True(t, isLocalProposer(1040), "a proposer of the next epoch")
+	require.False(t, isLocalProposer(7))
 }

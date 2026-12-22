@@ -75,7 +75,7 @@ func newAmsterdamReplay(t *testing.T, slots byte) *amsterdamReplay {
 	eezl2 := protocol.RollupXEEZL2Address
 	filler := common.HexToAddress("0x00000000000000000000000000000000000f111e")
 	spec := networks.Chiado699169
-	genesis := *spec.Genesis
+	genesis := *spec.Genesis()
 	genesis.Alloc = maps.Clone(genesis.Alloc)
 	genesis.Alloc[derivertest.UserAddress()] = types.GenesisAccount{Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(21), nil)}
 	// JUMPDEST PUSH1 0 JUMP: EEZL2 burns all the gas it gets.
@@ -88,7 +88,7 @@ func newAmsterdamReplay(t *testing.T, slots byte) *amsterdamReplay {
 		byte(vm.DUP1), byte(vm.PUSH1), 3, byte(vm.JUMPI),
 		byte(vm.STOP),
 	}}
-	spec.Genesis = &genesis
+	spec.Genesis = func() *types.Genesis { return &genesis }
 	l2 := genesis.Config.L2.(*config.L2Config)
 	require.Equal(t, config.RollupXV01, l2.RuleSet())
 	m, execChain := derivertest.NewL2Of(t, spec)
@@ -176,7 +176,7 @@ func generatedReceiptGas(t *testing.T, m *execmoduletester.ExecModuleTester, cc 
 		require.NoError(t, err)
 		// Transaction i is at first+1+i.
 		txNum := first + 1 + uint64(index)
-		_, persisted, err := gen.PersistedReceipt(t.Context(), tx, block.HeaderNoCopy(), index, txNum)
+		_, persisted, err := gen.PersistedReceipt(t.Context(), tx, block.HeaderNoCopy(), index, txNum, common.Hash{}, false)
 		require.NoError(t, err)
 		require.False(t, persisted, "a persisted receipt would not re-execute")
 		receipt, genErr = gen.GetReceipt(t.Context(), cc, tx, block.HeaderNoCopy(), block.Transactions()[index], index, txNum, nil)
@@ -531,7 +531,7 @@ func TestExecutionWitnessGasFromBlock(t *testing.T) {
 	code = storeBalance(append(code, byte(vm.JUMPDEST)), high)
 
 	spec := networks.Chiado699069
-	genesis := *spec.Genesis
+	genesis := *spec.Genesis()
 	genesis.Alloc = maps.Clone(genesis.Alloc)
 	genesis.Alloc[derivertest.UserAddress()] = types.GenesisAccount{Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(21), nil)}
 	genesis.Alloc[eezl2] = types.GenesisAccount{Code: code}
@@ -539,7 +539,7 @@ func TestExecutionWitnessGasFromBlock(t *testing.T) {
 	genesis.Alloc[burner] = types.GenesisAccount{Code: []byte{byte(vm.JUMPDEST), byte(vm.PUSH1), 0, byte(vm.JUMP)}}
 	genesis.Alloc[low] = types.GenesisAccount{Balance: big.NewInt(1)}
 	genesis.Alloc[high] = types.GenesisAccount{Balance: big.NewInt(2)}
-	spec.Genesis = &genesis
+	spec.Genesis = func() *types.Genesis { return &genesis }
 	l2 := genesis.Config.L2.(*config.L2Config)
 	require.Equal(t, config.RollupX, l2.RuleSet())
 	m, execChain := derivertest.NewL2Of(t, spec)
@@ -626,13 +626,13 @@ func TestOverlayCallConstructorGasFromBlock(t *testing.T) {
 		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN))
 
 	spec := networks.Chiado699069
-	genesis := *spec.Genesis
+	genesis := *spec.Genesis()
 	genesis.Alloc = maps.Clone(genesis.Alloc)
 	genesis.Alloc[derivertest.UserAddress()] = types.GenesisAccount{Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(21), nil)}
 	genesis.Alloc[eezl2] = types.GenesisAccount{Code: code}
 	// JUMPDEST PUSH1 0 JUMP: burns all the gas it gets.
 	genesis.Alloc[burner] = types.GenesisAccount{Code: []byte{byte(vm.JUMPDEST), byte(vm.PUSH1), 0, byte(vm.JUMP)}}
-	spec.Genesis = &genesis
+	spec.Genesis = func() *types.Genesis { return &genesis }
 	l2 := genesis.Config.L2.(*config.L2Config)
 	require.Equal(t, config.RollupX, l2.RuleSet())
 	m, execChain := derivertest.NewL2Of(t, spec)

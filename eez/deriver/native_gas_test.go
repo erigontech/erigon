@@ -61,10 +61,10 @@ import (
 // block can spare for the cap is built with the gas the block has left.
 func TestExtendNativeGasLeft(t *testing.T) {
 	spec := networks.Chiado699169
-	genesis := *spec.Genesis
+	genesis := *spec.Genesis()
 	genesis.Alloc = maps.Clone(genesis.Alloc)
 	genesis.Alloc[derivertest.UserAddress()] = types.GenesisAccount{Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(21), nil)}
-	spec.Genesis = &genesis
+	spec.Genesis = func() *types.Genesis { return &genesis }
 	_, chain := derivertest.NewL2Of(t, spec)
 	l2 := genesis.Config.L2.(*config.L2Config)
 	signer := types.LatestSignerForChainID(genesis.Config.ChainID)
@@ -150,7 +150,7 @@ func newStateGasBlock(t *testing.T, slots byte, amsterdam bool) *stateGasBlock {
 	eez.Register()
 	eezl2 := protocol.RollupXEEZL2Address
 	filler := common.HexToAddress("0x00000000000000000000000000000000000f111e")
-	genesis := *networks.Chiado699169.Genesis
+	genesis := *networks.Chiado699169.Genesis()
 	genesis.Alloc = maps.Clone(genesis.Alloc)
 	genesis.Alloc[derivertest.UserAddress()] = types.GenesisAccount{Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(21), nil)}
 	// JUMPDEST PUSH1 0 JUMP: EEZL2 burns all the gas it gets.

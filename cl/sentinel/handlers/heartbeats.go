@@ -130,7 +130,10 @@ func (c *ConsensusHandlers) statusHandler(s network.Stream) error {
 	if err := ssz_snappy.DecodeAndReadNoForkDigestExact(s, peerStatus, clparams.Phase0Version, uint64(peerStatus.EncodingSizeSSZ())); err != nil {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
-	status := c.hs.Status()
+	status, err := c.hs.Status()
+	if err != nil {
+		return err
+	}
 	status.EarliestAvailableSlot = nil
 	return ssz_snappy.EncodeAndWrite(s, status, SuccessfulResponsePrefix)
 }
@@ -140,12 +143,10 @@ func (c *ConsensusHandlers) statusV2Handler(s network.Stream) error {
 	if err := ssz_snappy.DecodeAndReadNoForkDigestExact(s, peerStatus, clparams.FuluVersion, uint64(peerStatus.EncodingSizeSSZ())); err != nil {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
-	status := c.hs.Status()
-	forkDigest, err := c.ethClock.CurrentForkDigest()
+	status, err := c.hs.Status()
 	if err != nil {
 		return err
 	}
-	copy(status.ForkDigest[:], forkDigest[:])
 	// StatusV2 requires EarliestAvailableSlot (92 bytes total).
 	// Without it, peers like Prysm reject the 84-byte response as malformed.
 	if status.EarliestAvailableSlot == nil {

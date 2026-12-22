@@ -90,7 +90,7 @@ type Dispatcher func(c *Call) ([]byte, error)
 type Source struct {
 	config    *chain.Config
 	header    *types.Header
-	ibs       *state.IntraBlockState
+	ibs       *state.TransactionState
 	reads     *reads
 	blockHash func(uint64) (common.Hash, error)
 	manager   accounts.Address
@@ -112,7 +112,7 @@ func NewSource(config *chain.Config, header *types.Header, reader state.StateRea
 	blockCtx := core.NewEVMBlockContext(header, blockHash, nil, accounts.InternAddress(header.Coinbase), config)
 	rules := blockCtx.Rules(config)
 	ibs := state.New(r)
-	ibs.SetTxContext(header.Number.Uint64(), 0)
+	ibs.WithTxContext(header.Number.Uint64(), 0)
 	return &Source{config: config, header: header, ibs: ibs, reads: r, blockHash: r.blockHash(blockHash), manager: accounts.InternAddress(manager), rollup: rollup, rules: rules}
 }
 

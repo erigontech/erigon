@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/migrations"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/node/debug"
 	"github.com/erigontech/erigon/node/logging"
 )
@@ -109,6 +110,8 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 	if _, ok := migrationDBs[opts.GetLabel()]; !ok {
 		panic(opts.GetLabel())
 	}
+	var migrator *migrations.Migrator
+	var applyExclusive func() error
 	// Apply migrations BEFORE the accede-mode open. In accede mode MDBX cannot
 	// create new tables, so if a table was added to the schema after the DB was
 	// originally created (e.g. BlockAccessList) the open would panic. The
@@ -121,7 +124,16 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 			return nil, fmt.Errorf("open migrations db: %w", err)
 		}
 		defer migrationsDB.Close()
-		migrator := migrations.NewMigrator(opts.GetLabel())
+		migrator = migrations.NewMigrator(opts.GetLabel())
+		applyExclusive = func() error {
+			logger.Info("Re-Opening DB in exclusive mode to apply DB migrations")
+			rawDBExcl, err := migrations.ExclusiveOpts(opts.Accede(false)).Open(ctx)
+			if err != nil {
+				return fmt.Errorf("upgrade needs exclusive access, stop Erigon and other users of the DB: %w", err)
+			}
+			defer rawDBExcl.Close()
+			return migrator.Apply(rawDBExcl, migrationsDB, datadirCli, "", logger)
+		}
 		has, err := migrator.HasPendingMigrations(migrationsDB)
 		if err != nil {
 			return nil, err
@@ -130,27 +142,35 @@ func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, log
 			if err := checkExistingDB(opts); err != nil {
 				return nil, err
 			}
-			logger.Info("Re-Opening DB in exclusive mode to apply DB migrations")
-			rawDBExcl, err := opts.Accede(false).Exclusive(true).Open(ctx)
-			if err != nil {
+			if err := applyExclusive(); err != nil {
 				return nil, err
 			}
-			if err := migrator.Apply(rawDBExcl, migrationsDB, datadirCli, "", logger); err != nil {
-				rawDBExcl.Close()
-				return nil, err
-			}
-			rawDBExcl.Close()
 		}
 	}
 	db, err := opts.Open(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if applyMigrations && opts.GetLabel() == dbcfg.ChainDB {
-		if err := migrations.NewMigrator(dbcfg.ChainDB).StampVersion(db, ""); err != nil {
-			db.Close()
+	if !applyMigrations || opts.GetLabel() != dbcfg.ChainDB {
+		return db, nil
+	}
+	needsUpgrade, err := migrations.NeedsUpgrade(db)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	if needsUpgrade {
+		db.Close()
+		if err := applyExclusive(); err != nil {
 			return nil, err
 		}
+		if db, err = opts.Open(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if err := migrator.StampVersion(db, ""); err != nil {
+		db.Close()
+		return nil, err
 	}
 	return db, nil
 }
@@ -171,9 +191,15 @@ func openDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, logger
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, rawDB); err != nil {
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		rawDB.Close()
 		return nil, err
+	}
+	if !clearsCommitmentState {
+		if err := dbstate.CheckChaindataTrie(ctx, rawDB, dirs); err != nil {
+			rawDB.Close()
+			return nil, err
+		}
 	}
 	if err := CheckSaltFilesExist(dirs); err != nil {
 		rawDB.Close()

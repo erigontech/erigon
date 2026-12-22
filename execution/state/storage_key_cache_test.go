@@ -57,39 +57,39 @@ func assertMemoMatches[H comparable](t *testing.T, rounds int, memo func(*uint25
 }
 
 func TestInternStorageKeyMatchesInternKey(t *testing.T) {
-	ibs := &IntraBlockState{}
-	assertMemoMatches(t, storageKeyCacheMinOps+10, ibs.InternStorageKey,
+	ts := &TransactionState{}
+	assertMemoMatches(t, storageKeyCacheMinOps+10, ts.InternStorageKey,
 		func(w *uint256.Int) accounts.StorageKey { return accounts.InternKey(w.Bytes32()) })
 }
 
 func TestInternAddressMatchesInternAddress(t *testing.T) {
-	ibs := &IntraBlockState{}
-	assertMemoMatches(t, addressCacheMinOps+10, ibs.InternAddress,
+	ts := &TransactionState{}
+	assertMemoMatches(t, addressCacheMinOps+10, ts.InternAddress,
 		func(w *uint256.Int) accounts.Address { return accounts.InternAddress(w.Bytes20()) })
 }
 
 func TestStorageKeyCacheNotAllocatedForShortLivedState(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ts := &TransactionState{}
 	word := uint256.NewInt(7)
 	for range storageKeyCacheMinOps {
-		ibs.InternStorageKey(word)
+		ts.InternStorageKey(word)
 	}
-	assert.Nil(t, ibs.internCache)
+	assert.Nil(t, ts.internCache)
 
-	ibs.InternStorageKey(word)
-	assert.NotNil(t, ibs.internCache)
+	ts.InternStorageKey(word)
+	assert.NotNil(t, ts.internCache)
 }
 
 func TestAddressCacheNotAllocatedForShortLivedState(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ts := &TransactionState{}
 	word := uint256.NewInt(7)
 	for range addressCacheMinOps {
-		ibs.InternAddress(word)
+		ts.InternAddress(word)
 	}
-	assert.Nil(t, ibs.addrCache)
+	assert.Nil(t, ts.addrCache)
 
-	ibs.InternAddress(word)
-	assert.NotNil(t, ibs.addrCache)
+	ts.InternAddress(word)
+	assert.NotNil(t, ts.addrCache)
 }
 
 // poisonEntry replaces the table entry holding want with sentinel and returns
@@ -107,18 +107,18 @@ func poisonEntry[H comparable](handles []H, want, sentinel H) int {
 }
 
 func TestInternAddressServesHitsFromTheTable(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ts := &TransactionState{}
 	word := uint256.Int{0x1122334455667788, 0x99aabbccddeeff00, 0x12345678, 0}
 	for range addressCacheMinOps + 1 {
-		ibs.InternAddress(&word)
+		ts.InternAddress(&word)
 	}
-	require.NotNil(t, ibs.addrCache)
+	require.NotNil(t, ts.addrCache)
 
 	sentinel := accounts.InternAddress(common.HexToAddress("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"))
-	require.Equal(t, 1, poisonEntry(ibs.addrCache.handles[:], accounts.InternAddress(word.Bytes20()), sentinel),
+	require.Equal(t, 1, poisonEntry(ts.addrCache.handles[:], accounts.InternAddress(word.Bytes20()), sentinel),
 		"the warmed word must occupy exactly one entry")
 
-	require.True(t, sentinel == ibs.InternAddress(&word),
+	require.True(t, sentinel == ts.InternAddress(&word),
 		"a repeat word must be served from the table, not interned again")
 }
 
@@ -127,19 +127,19 @@ func TestInternAddressServesHitsFromTheTable(t *testing.T) {
 // bytes hold. Keying on the whole word would leave the two forms fighting over
 // one bucket, each evicting the other.
 func TestInternAddressSharesOneEntryPerAddress(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ts := &TransactionState{}
 	clean := uint256.Int{0x1122334455667788, 0x99aabbccddeeff00, 0x12345678, 0}
 	dirty := clean
 	dirty[2] |= 0xffffffff00000000
 	dirty[3] = 0xdeadbeefdeadbeef
 
 	for range addressCacheMinOps + 1 {
-		ibs.InternAddress(&clean)
+		ts.InternAddress(&clean)
 	}
 	sentinel := accounts.InternAddress(common.HexToAddress("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"))
-	require.Equal(t, 1, poisonEntry(ibs.addrCache.handles[:], accounts.InternAddress(clean.Bytes20()), sentinel))
+	require.Equal(t, 1, poisonEntry(ts.addrCache.handles[:], accounts.InternAddress(clean.Bytes20()), sentinel))
 
-	require.True(t, sentinel == ibs.InternAddress(&dirty),
+	require.True(t, sentinel == ts.InternAddress(&dirty),
 		"a word with dirt above the address must hit the entry its clean form filled")
 }
 
@@ -148,19 +148,19 @@ func TestInternAddressSharesOneEntryPerAddress(t *testing.T) {
 // serve a probe with the clean form. Storing the raw word still passes
 // TestInternAddressSharesOneEntryPerAddress and misses here.
 func TestInternAddressFillClearsBitsAboveTheAddress(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ts := &TransactionState{}
 	clean := uint256.Int{0x1122334455667788, 0x99aabbccddeeff00, 0x12345678, 0}
 	dirty := clean
 	dirty[2] |= 0xffffffff00000000
 	dirty[3] = 0xdeadbeefdeadbeef
 
 	for range addressCacheMinOps + 1 {
-		ibs.InternAddress(&dirty)
+		ts.InternAddress(&dirty)
 	}
 	sentinel := accounts.InternAddress(common.HexToAddress("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"))
-	require.Equal(t, 1, poisonEntry(ibs.addrCache.handles[:], accounts.InternAddress(dirty.Bytes20()), sentinel))
+	require.Equal(t, 1, poisonEntry(ts.addrCache.handles[:], accounts.InternAddress(dirty.Bytes20()), sentinel))
 
-	require.True(t, sentinel == ibs.InternAddress(&clean),
+	require.True(t, sentinel == ts.InternAddress(&clean),
 		"a clean word must hit the entry its dirty form filled")
 }
 
@@ -181,18 +181,18 @@ func TestInternAddressSeparatesAddressesSharingABucket(t *testing.T) {
 		{"2", uint256.Int{first[0], first[1], 0x12345778, 0}},
 	} {
 		t.Run("limb_"+tc.limb, func(t *testing.T) {
-			ibs := &IntraBlockState{}
+			ts := &TransactionState{}
 			second := tc.second
 			require.Equal(t, addrIndex(&first), addrIndex(&second), "the pair must collide to test the compare")
 			require.NotEqual(t, first.Bytes20(), second.Bytes20())
 
 			for range addressCacheMinOps + 1 {
-				ibs.InternAddress(&first)
+				ts.InternAddress(&first)
 			}
 			sentinel := accounts.InternAddress(common.HexToAddress("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"))
-			require.Equal(t, 1, poisonEntry(ibs.addrCache.handles[:], accounts.InternAddress(first.Bytes20()), sentinel))
+			require.Equal(t, 1, poisonEntry(ts.addrCache.handles[:], accounts.InternAddress(first.Bytes20()), sentinel))
 
-			require.True(t, accounts.InternAddress(second.Bytes20()) == ibs.InternAddress(&second),
+			require.True(t, accounts.InternAddress(second.Bytes20()) == ts.InternAddress(&second),
 				"a different address in the same bucket must not be served the resident entry")
 		})
 	}
@@ -203,39 +203,39 @@ func TestInternAddressSeparatesAddressesSharingABucket(t *testing.T) {
 // limb: without the guard the caller is handed the zero handle, which means "no
 // address" rather than address 0x0.
 func TestInternAddressInternsTheZeroAddressOnAnEmptyBucket(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ts := &TransactionState{}
 	var zero uint256.Int
 
 	// Warm past the delay with words that leave the zero word's bucket empty.
 	for i := range uint64(addressCacheMinOps + 1) {
 		word := uint256.Int{i + 1, 0, 0, 0}
 		require.NotEqual(t, addrIndex(&zero), addrIndex(&word))
-		ibs.InternAddress(&word)
+		ts.InternAddress(&word)
 	}
-	require.NotNil(t, ibs.addrCache)
-	require.Equal(t, accounts.NilAddress, ibs.addrCache.handles[addrIndex(&zero)],
+	require.NotNil(t, ts.addrCache)
+	require.Equal(t, accounts.NilAddress, ts.addrCache.handles[addrIndex(&zero)],
 		"the zero word must probe an entry nothing has filled")
 
-	require.True(t, accounts.InternAddress(common.Address{}) == ibs.InternAddress(&zero),
+	require.True(t, accounts.InternAddress(common.Address{}) == ts.InternAddress(&zero),
 		"the zero address must intern, not read as the empty entry it collides with")
 }
 
 // TestInternStorageKeyInternsTheZeroKeyOnAnEmptyBucket is the same guard on the
 // key table: slot 0 is a legitimate key, and an empty entry holds its word.
 func TestInternStorageKeyInternsTheZeroKeyOnAnEmptyBucket(t *testing.T) {
-	ibs := &IntraBlockState{}
+	ts := &TransactionState{}
 	var zero uint256.Int
 
 	for i := range uint64(storageKeyCacheMinOps + 1) {
 		word := uint256.Int{i + 1, 0, 0, 0}
 		require.NotEqual(t, slotIndex(&zero), slotIndex(&word))
-		ibs.InternStorageKey(&word)
+		ts.InternStorageKey(&word)
 	}
-	require.NotNil(t, ibs.internCache)
-	require.Equal(t, accounts.NilKey, ibs.internCache.handles[slotIndex(&zero)],
+	require.NotNil(t, ts.internCache)
+	require.Equal(t, accounts.NilKey, ts.internCache.handles[slotIndex(&zero)],
 		"the zero word must probe an entry nothing has filled")
 
-	require.True(t, accounts.InternKey(common.Hash{}) == ibs.InternStorageKey(&zero),
+	require.True(t, accounts.InternKey(common.Hash{}) == ts.InternStorageKey(&zero),
 		"slot 0 must intern, not read as the empty entry it collides with")
 }
 
@@ -244,40 +244,40 @@ func TestInternStorageKeyInternsTheZeroKeyOnAnEmptyBucket(t *testing.T) {
 // calls and clearing it would throw away exactly the reuse the table exists for.
 func TestInternAddressSurvivesPooling(t *testing.T) {
 	withSlotPool(t)
-	ibs := NewPooled(NewNoopReader())
+	ts := NewPooled(NewNoopReader())
 	word := uint256.Int{0x1122334455667788, 0x99aabbccddeeff00, 0x12345678, 0}
 	for range addressCacheMinOps + 1 {
-		ibs.InternAddress(&word)
+		ts.InternAddress(&word)
 	}
 	sentinel := accounts.InternAddress(common.HexToAddress("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"))
-	require.Equal(t, 1, poisonEntry(ibs.addrCache.handles[:], accounts.InternAddress(word.Bytes20()), sentinel))
+	require.Equal(t, 1, poisonEntry(ts.addrCache.handles[:], accounts.InternAddress(word.Bytes20()), sentinel))
 
-	ibs.Reset()
-	require.True(t, sentinel == ibs.InternAddress(&word), "a warmed address must still hit after Reset")
+	ts.Reset()
+	require.True(t, sentinel == ts.InternAddress(&word), "a warmed address must still hit after Reset")
 
-	ReleasePooled(ibs)
+	ReleasePooled(ts)
 	next := NewPooled(NewNoopReader())
-	require.Same(t, ibs, next)
+	require.Same(t, ts, next)
 	require.True(t, sentinel == next.InternAddress(&word),
 		"a warmed address must still hit in the next call on the pooled state")
 }
 
 func TestInternStorageKeySurvivesPooling(t *testing.T) {
 	withSlotPool(t)
-	ibs := NewPooled(NewNoopReader())
+	ts := NewPooled(NewNoopReader())
 	word := uint256.Int{0x1122334455667788, 0x99aabbccddeeff00, 0x12345678, 0x9abcdef0}
 	for range storageKeyCacheMinOps + 1 {
-		ibs.InternStorageKey(&word)
+		ts.InternStorageKey(&word)
 	}
 	sentinel := accounts.InternKey(common.HexToHash("0xdeadbeef"))
-	require.Equal(t, 1, poisonEntry(ibs.internCache.handles[:], accounts.InternKey(word.Bytes32()), sentinel))
+	require.Equal(t, 1, poisonEntry(ts.internCache.handles[:], accounts.InternKey(word.Bytes32()), sentinel))
 
-	ibs.Reset()
-	require.True(t, sentinel == ibs.InternStorageKey(&word), "a warmed key must still hit after Reset")
+	ts.Reset()
+	require.True(t, sentinel == ts.InternStorageKey(&word), "a warmed key must still hit after Reset")
 
-	ReleasePooled(ibs)
+	ReleasePooled(ts)
 	next := NewPooled(NewNoopReader())
-	require.Same(t, ibs, next)
+	require.Same(t, ts, next)
 	require.True(t, sentinel == next.InternStorageKey(&word),
 		"a warmed key must still hit in the next call on the pooled state")
 }

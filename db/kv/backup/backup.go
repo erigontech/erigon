@@ -46,16 +46,12 @@ const (
 	compactDirName = "compacting"
 )
 
-func OpenPair(from, to string, label kv.Label, targetPageSize datasize.ByteSize, logger log.Logger) (kv.RoDB, kv.RwDB) {
+func OpenPair(from, to string, label kv.Label, targetPageSize datasize.ByteSize, logger log.Logger) (kv.RoDB, kv.RwDB, error) {
 	var size int64
 	if st, err := os.Stat(filepath.Join(from, dataFileName)); err == nil { // a db we can't stat fails the open below anyway
 		size = st.Size()
 	}
-	src, dst, err := openPair(context.Background(), from, to, label, false, targetPageSize, growthStepFor(size), kv.TablesCfgByLabel(label), logger)
-	if err != nil {
-		panic(err)
-	}
-	return src, dst
+	return openPair(context.Background(), from, to, label, false, targetPageSize, growthStepFor(size), logger)
 }
 
 // growthStepFor scales the growth step with the db. A bulk copy wants few file
@@ -67,17 +63,13 @@ func growthStepFor(size int64) datasize.ByteSize {
 
 // openPair opens src and creates dst with src's map size, growthStep, and
 // targetPageSize or else src's page size.
-// exclusive makes mdbx refuse a src another process still has open. A nil tables
-// takes the set from src's file instead of the label's schema.
-func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bool, targetPageSize, growthStep datasize.ByteSize, tables kv.TableCfg, logger log.Logger) (_ kv.RoDB, _ kv.RwDB, err error) {
+// exclusive makes mdbx refuse a src another process still has open. dst gets the
+// tables and flags of src's file, not of the label's schema.
+func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bool, targetPageSize, growthStep datasize.ByteSize, logger log.Logger) (_ kv.RoDB, _ kv.RwDB, err error) {
 	const ThreadsHardLimit = 9_000
-	srcCfg := tables
-	if srcCfg == nil {
-		srcCfg = kv.TableCfg{} // src opens bare, then reports what the file holds
-	}
 	src, err := mdbx2.New(label, logger).Path(from).
 		RoTxsLimiter(semaphore.NewWeighted(ThreadsHardLimit)).
-		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return srcCfg }).
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).
 		Accede(true).
 		Exclusive(exclusive).
 		Open(ctx)
@@ -89,10 +81,9 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 			src.Close()
 		}
 	}()
-	if tables == nil {
-		if tables, err = tablesOnDisk(ctx, src); err != nil {
-			return nil, nil, err
-		}
+	tables, err := tablesOnDisk(ctx, src)
+	if err != nil {
+		return nil, nil, err
 	}
 	if targetPageSize <= 0 {
 		targetPageSize = src.PageSize()
@@ -101,9 +92,13 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	if err != nil {
 		return nil, nil, err
 	}
+	err = checkDst(ctx, from, to, label, tables, logger)
+	if err != nil {
+		return nil, nil, err
+	}
 	dst, err := mdbx2.New(label, logger).Path(to).
 		PageSize(targetPageSize).
-		MapSize(datasize.ByteSize(info.Geo.Upper)).
+		MapSize(min(datasize.ByteSize(info.Geo.Upper), targetPageSize<<31)). // mdbx allows at most 2^31 pages
 		GrowthStep(growthStep).
 		WriteMap(true).
 		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return tables }).
@@ -114,10 +109,37 @@ func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bo
 	return src, dst, nil
 }
 
+// checkDst refuses an existing db at to when the copy would keep the flags of one of its tables, or all rows of a table that src doesn't have.
+func checkDst(ctx context.Context, from, to string, label kv.Label, srcTables kv.TableCfg, logger log.Logger) error {
+	exists, err := dir.FileExist(filepath.Join(to, dataFileName))
+	if err != nil || !exists {
+		return err
+	}
+	dst, err := mdbx2.New(label, logger).Path(to).
+		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).
+		Accede(true). // without it, the open changes the geometry of dst
+		Open(ctx)
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	dstTables, err := tablesOnDisk(ctx, dst)
+	if err != nil {
+		return err
+	}
+	for name, cfg := range dstTables {
+		if srcCfg, ok := srcTables[name]; !ok || cfg.Flags != srcCfg.Flags {
+			return fmt.Errorf("table %s in %s is missing or has other flags in %s: copy to a new directory", name, to, from)
+		}
+	}
+	return nil
+}
+
 // CompactInPlace rewrites the mdbx db at dbDir without its free pages: it copies
 // into a subdirectory, then moves the result back over the original. Needs free
 // space for a second copy of the live data, and the db must not be in use.
-func CompactInPlace(ctx context.Context, dbDir string, label kv.Label, logger log.Logger) error {
+// A pageSize of 0 keeps the db's page size.
+func CompactInPlace(ctx context.Context, dbDir string, label kv.Label, pageSize datasize.ByteSize, logger log.Logger) error {
 	dataFile := filepath.Join(dbDir, dataFileName)
 	before, err := os.Stat(dataFile)
 	if err != nil {
@@ -144,7 +166,7 @@ func CompactInPlace(ctx context.Context, dbDir string, label kv.Label, logger lo
 	}
 
 	start := time.Now()
-	src, err := copyToDir(ctx, dbDir, tmpDir, label, growthStepFor(before.Size()), logger)
+	src, err := copyToDir(ctx, dbDir, tmpDir, label, pageSize, growthStepFor(before.Size()), logger)
 	if err != nil {
 		return err
 	}
@@ -186,8 +208,8 @@ func moveOver(copied, original string, before os.FileInfo) error {
 }
 
 // copyToDir closes the copy before it returns and returns src still open.
-func copyToDir(ctx context.Context, from, to string, label kv.Label, growthStep datasize.ByteSize, logger log.Logger) (kv.RoDB, error) {
-	src, dst, err := openPair(ctx, from, to, label, true, 0, growthStep, nil, logger)
+func copyToDir(ctx context.Context, from, to string, label kv.Label, pageSize, growthStep datasize.ByteSize, logger log.Logger) (kv.RoDB, error) {
+	src, dst, err := openPair(ctx, from, to, label, true, pageSize, growthStep, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -377,11 +399,6 @@ func clearTable(ctx context.Context, db kv.RoDB, tx kv.RwTx, table string) error
 		return tx.ClearTable(table)
 	}
 
-	dr, ok := tx.(kv.HasDeleteRange)
-	if !ok { // backend has no range-delete: drop the whole table
-		return tx.ClearTable(table)
-	}
-
 	bounds, size, err := kv.DistributeBounds(tx, table)
 	if err != nil {
 		return err
@@ -404,7 +421,7 @@ func clearTable(ctx context.Context, db kv.RoDB, tx kv.RwTx, table string) error
 	for i := 0; i+1 < len(bounds); i++ {
 		ra.SetPos(bounds[i])
 		t := time.Now()
-		n, err := dr.DeleteRange(table, bounds[i], bounds[i+1])
+		n, err := tx.DeleteRange(table, bounds[i], bounds[i+1], 0)
 		if took := time.Since(t); took > 500*time.Millisecond {
 			log.Warn("[clear] delete", "table", table, "took", took)
 		}

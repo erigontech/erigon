@@ -69,13 +69,13 @@ func TestBlockStartBurnTraceReplay(t *testing.T) {
 		byte(vm.PUSH1), size, byte(vm.PUSH1), 0, byte(vm.RETURN))
 
 	spec := networks.Chiado699069
-	genesis := *spec.Genesis
+	genesis := *spec.Genesis()
 	genesis.Alloc = maps.Clone(genesis.Alloc)
 	genesis.Alloc[derivertest.UserAddress()] = types.GenesisAccount{Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(21), nil)}
 	// STOP: EEZL2 takes value.
 	genesis.Alloc[eezl2] = types.GenesisAccount{Code: []byte{byte(vm.STOP)}}
 	genesis.Alloc[reader] = types.GenesisAccount{Code: code}
-	spec.Genesis = &genesis
+	spec.Genesis = func() *types.Genesis { return &genesis }
 	l2 := genesis.Config.L2.(*eezconfig.L2Config)
 	require.Equal(t, eezconfig.RollupX, l2.RuleSet())
 	m, execChain := derivertest.NewL2Of(t, spec)

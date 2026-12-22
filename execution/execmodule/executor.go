@@ -22,12 +22,14 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	commonerrors "github.com/erigontech/erigon/common/errors"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execfinality"
@@ -50,6 +52,7 @@ type PipelineExecutor struct {
 	engine                  rules.Engine
 	validationSync          *stagedsync.Sync
 	validationNotifications *shards.Notifications
+	stateTransitionObserver StateTransitionObserver
 	dispatcher              *Dispatcher
 	logger                  log.Logger
 }
@@ -134,7 +137,9 @@ func (pe *PipelineExecutor) pruneStages(ctx context.Context, tx kv.RwTx, initial
 	return retireToBlock, pe.sync.RunPrune(ctx, tx, initialCycle, retireToBlock, timeout)
 }
 
-// Commits sd and, if another iteration follows, returns a fresh tx+SD to run it on; (nil,nil,nil) leaves the loop unchanged.
+// CommitCycleFn commits the cycle. If another cycle will run after ShouldBreak,
+// hasMore is true. The callback can return a fresh transaction and shared domains
+// or leave either nil to keep the current one.
 type CommitCycleFn func(ctx context.Context, hasMore bool, sd *execctx.SharedDomains) (kv.TemporalRwTx, *execctx.SharedDomains, error)
 
 // PruneFn replaces the in-loop pe.sync.RunPrune call. It is called after
@@ -158,8 +163,7 @@ type RunLoopConfig struct {
 // Exits when Run returns hasMore=false, ShouldBreak returns true, or on error.
 // Returns the final tx and operational SD, owned by the caller (commit if CommitCycle didn't, then close). Intermediate SDs are closed here.
 func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalRwTx, cfg RunLoopConfig) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
-	stop := false
-	for hasMore := true; hasMore && !stop; {
+	for hasMore := true; hasMore; {
 		var err error
 		hasMore, err = pe.sync.Run(sd, tx, cfg.InitialCycle, cfg.FirstCycle)
 		if err != nil {
@@ -171,10 +175,11 @@ func (pe *PipelineExecutor) RunLoop(ctx context.Context, sd *execctx.SharedDomai
 		}
 
 		if cfg.ShouldBreak != nil {
-			stop, err = cfg.ShouldBreak(tx)
+			stop, err := cfg.ShouldBreak(tx)
 			if err != nil {
 				return tx, sd, err
 			}
+			hasMore = hasMore && !stop
 		}
 
 		newTx, newSD, err := cfg.CommitCycle(ctx, hasMore, sd)
@@ -208,9 +213,11 @@ func (e *initialSyncPublicationError) Unwrap() error {
 	return e.err
 }
 
-// ProcessFrozenBlocks runs the pipeline over snapshot blocks at startup.
-// It downloads block files, then executes them in a hasMore loop until
-// all frozen blocks are processed.
+// ProcessFrozenBlocks downloads block snapshots at startup. Unless onlySnapDownload
+// is set, it also executes pending canonical blocks, including those recorded by
+// an interrupted forkchoice. After a rejection, startup can keep the last committed
+// execution checkpoint if discarding the unexecuted suffix preserves frozen blocks
+// and the last accepted chain.
 func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stageloop.Hook, onlySnapDownload bool) error {
 	sawZeroBlocksTimes := 0
 	tx, err := pe.db.BeginTemporalRw(ctx)
@@ -223,10 +230,10 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 
 	// Notifications follow database commit boundaries. Earlier committed cycles
 	// must survive a later failure.
-	restoreStateChanges := hook.CheckpointStateChanges()
+	restoreNotifications := hook.CheckpointNotifications()
 	defer func() {
-		if restoreStateChanges != nil {
-			restoreStateChanges()
+		if restoreNotifications != nil {
+			restoreNotifications()
 		}
 	}()
 
@@ -266,15 +273,22 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		if err := tx.Commit(); err != nil {
 			return err
 		}
-		restoreStateChanges = nil
+		restoreNotifications = nil
 		return nil
 	}
 
+	// The module's cache is bound only after startup (see processFrozenBlocks), so the batches get their own. The
+	// module already guards the aggregator of this db for a fill-enabled cache.
+	stateCache := newDomainStateCache(0)
+	if stateCache != nil {
+		defer stateCache.Close()
+	}
 	doms, err := execctx.NewSharedDomains(ctx, tx, pe.logger)
 	if err != nil {
 		return err
 	}
 	defer func() { doms.Close() }() // RunLoop rotates doms; close whichever is current at exit
+	doms.SetStateCache(stateCache)
 
 	var finishStageBeforeSync uint64
 	if hook != nil {
@@ -286,42 +300,103 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 	}
 
 	const initialCycle = true
+	pruner := *pe
+	pruner.sync = pe.sync.PruneCopy()
+	prune := func(ctx context.Context, tx kv.RwTx) error {
+		_, err := pruner.pruneStages(ctx, tx, initialCycle, 0)
+		return err
+	}
+	// From the second batch on, a batch executes over roTx while pruning prunes and commits in its own write tx. The
+	// batch then commits in a new write tx.
+	var roTx kv.TemporalTx
+	var pruning *startupPrune
+	releaseRoTx := func() {
+		if roTx != nil {
+			roTx.Rollback()
+			roTx = nil
+		}
+	}
+	stopPrune := func() {
+		if pruning != nil {
+			pruning.stop()
+			pruning = nil
+		}
+		releaseRoTx()
+	}
+	defer stopPrune()
+	commitInNewTx := func(commit func(kv.TemporalRwTx) error) error {
+		err := pruning.wait()
+		pruning = nil
+		if err != nil {
+			return fmt.Errorf("prune: %w", err)
+		}
+		// While the batch's read tx is open, MDBX can not reuse the pages that prune freed.
+		releaseRoTx()
+		tx, err := pe.db.BeginTemporalRw(ctx) //nolint:gocritic
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		return commit(tx)
+	}
 	tx, doms, err = pe.RunLoop(ctx, doms, tx, RunLoopConfig{
 		InitialCycle: initialCycle,
 		PruneFn: func(ctx context.Context, initialCycle bool, rwtx kv.TemporalRwTx, sd *execctx.SharedDomains) error {
-			_, err := pe.pruneStages(ctx, rwtx, initialCycle, 0)
-			return err
+			if roTx != nil {
+				return nil
+			}
+			return prune(ctx, rwtx)
 		},
 		CommitCycle: func(ctx context.Context, hasMore bool, sd *execctx.SharedDomains) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
 			// The boundary is read after the flush: the batch's own changesets keep their blocks out of the files.
 			var collateToTxNum uint64
-			resolve := func(tx kv.RwTx) (err error) {
-				collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, pe.sync.Cfg().MaxReorgDepth, initialCycle, pe.blockReader.TxnumReader())
-				return err
+			commit := func(tx kv.TemporalRwTx) error {
+				return sd.Commit(ctx, tx, func(tx kv.RwTx) (err error) {
+					collateToTxNum, err = execfinality.ResolveTxNum(ctx, tx, pe.sync.Cfg().MaxReorgDepth, initialCycle, pe.blockReader.TxnumReader())
+					return err
+				}, func(kv.RwTx) error {
+					pe.observeStateTransition(ctx, StateTransitionStartupCommitReady)
+					return nil
+				})
 			}
 			// The spent SD is closed by RunLoop; a fresh one opens for the next cycle.
-			if err := sd.Commit(ctx, tx, resolve); err != nil {
+			var err error
+			if roTx == nil {
+				err = commit(tx)
+			} else {
+				err = commitInNewTx(commit)
+			}
+			releaseRoTx()
+			if err != nil {
 				return nil, nil, fmt.Errorf("ProcessFrozenBlocks: flush+commit: %w", err)
 			}
-			restoreStateChanges = hook.CheckpointStateChanges()
-			// Prune runs via PruneFn (sync.RunPrune); kick file building so
-			// snapshot files advance as PFB processes frozen blocks.
+			restoreNotifications = nil
+			pe.observeStateTransition(ctx, StateTransitionStartupCommitComplete)
+			// Kick file building so snapshot files advance as PFB processes frozen blocks.
 			pe.db.BuildFilesInBackground(collateToTxNum)
-			// Last iter: skip BeginTemporalRw — no next iter will use it.
+			// Only another execution cycle needs a rollback checkpoint and a prune.
 			if !hasMore {
 				return nil, nil, nil
 			}
-			newTx, err := pe.db.BeginTemporalRw(ctx) //nolint:gocritic
+			restoreNotifications = hook.CheckpointNotifications()
+			newRoTx, err := pe.db.BeginTemporalRo(ctx) //nolint:gocritic
 			if err != nil {
 				return nil, nil, err
 			}
-			tx = newTx
-			newSD, err := execctx.NewSharedDomains(ctx, newTx, pe.logger)
+			roTx = newRoTx
+			newSD, err := execctx.NewSharedDomains(ctx, roTx, pe.logger)
 			if err != nil {
 				return nil, nil, err
 			}
-			hook.NotifySyncState(newTx)
-			return newTx, newSD, nil
+			newSD.SetStateCache(stateCache)
+			if err := newSD.InitBlockOverlay(roTx); err != nil {
+				newSD.Close()
+				return nil, nil, err
+			}
+			pruning = startPrune(ctx, pe.db, prune)
+			tx = newSD.BlockOverlay()
+			hook.NotifySyncState(roTx)
+			return tx, newSD, nil
 		},
 		ShouldBreak: func(curTx kv.TemporalRwTx) (bool, error) {
 			if pe.blockReader.FrozenBlocks() > 0 {
@@ -335,8 +410,27 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			return sawZeroBlocksTimes > 2, nil
 		},
 	})
+	stopPrune() // the rejected-tail cleanup needs the write tx
 	if err != nil {
-		return fmt.Errorf("ProcessFrozenBlocks: %w", err)
+		bad, ok := errors.AsType[*stagedsync.RejectedBlockError](err)
+		if !ok {
+			return fmt.Errorf("ProcessFrozenBlocks: %w", err)
+		}
+		// Drop the failed cycle before reading the durable checkpoint. Earlier
+		// cycles still have committed notifications to publish below.
+		doms.Close()
+		tx.Rollback()
+		checkpoint, cleanupErr := pe.discardRejectedCanonicalTail(ctx, bad.Number, bad.Hash)
+		if cleanupErr != nil {
+			return fmt.Errorf("ProcessFrozenBlocks: %w", cleanupErr)
+		}
+		if checkpoint == nil {
+			return fmt.Errorf("ProcessFrozenBlocks: %w", err)
+		}
+		pe.logger.Warn("Discarded unexecuted catch-up blocks at startup", "rejectedBlock", bad.Number, "hash", bad.Hash)
+		if restoreNotifications != nil {
+			restoreNotifications()
+		}
 	}
 
 	if hook != nil {
@@ -351,7 +445,7 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 				return err
 			}
 			// Restoring after publication would send the same changes again.
-			restoreStateChanges = nil
+			restoreNotifications = nil
 			if err := hook.UpdateHead(tx, finishStageBeforeSync, false); err != nil {
 				return err
 			}
@@ -361,6 +455,108 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 		}
 	}
 	return nil
+}
+
+// A committed batch records the proposed chain beyond Finish. Return the checkpoint
+// only after the transaction that discards the rejected suffix commits.
+func (pe *PipelineExecutor) discardRejectedCanonicalTail(ctx context.Context, number uint64, rejected common.Hash) (*canonicalEntry, error) {
+	var checkpoint *canonicalEntry
+	err := pe.db.Update(ctx, func(tx kv.RwTx) error {
+		hash, err := rawdb.ReadCanonicalHash(tx, number)
+		if err != nil {
+			return err
+		}
+		if hash == (common.Hash{}) || hash != rejected {
+			return nil
+		}
+
+		finish, aligned, err := stages.GetStageProgressIfAllEqual(tx, stages.Finish, stages.Execution)
+		if err != nil {
+			return err
+		}
+		if !aligned || number <= finish || finish < pe.blockReader.FrozenBlocksInView(tx) {
+			return nil
+		}
+
+		safe, err := pe.preservesAcceptedChain(ctx, tx, finish, number)
+		if err != nil {
+			return err
+		}
+		if !safe {
+			return nil
+		}
+
+		head, err := pe.resetCanonicalToCheckpoint(ctx, tx, finish)
+		if err == nil {
+			checkpoint = &canonicalEntry{hash: head, number: finish}
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return checkpoint, nil
+}
+
+// Keep downloaded blocks by hash so a later forkchoice can select their valid prefix.
+func (pe *PipelineExecutor) resetCanonicalToCheckpoint(ctx context.Context, tx kv.RwTx, finish uint64) (common.Hash, error) {
+	head, ok, err := pe.blockReader.CanonicalHash(ctx, tx, finish)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if !ok {
+		return common.Hash{}, fmt.Errorf("missing canonical hash at committed block %d", finish)
+	}
+	if err := truncateCanonicalAfter(tx, finish); err != nil {
+		return common.Hash{}, err
+	}
+	for _, stage := range []stages.SyncStage{stages.Headers, stages.BlockHashes, stages.Bodies, stages.Senders} {
+		if err := stages.SaveStageProgress(tx, stage, finish); err != nil {
+			return common.Hash{}, err
+		}
+	}
+	// Startup follows these two heads. The consensus client's forkchoice stays at its last accepted update.
+	rawdb.WriteHeadBlockHash(tx, head)
+	return head, rawdb.WriteHeadHeaderHash(tx, head)
+}
+
+func (pe *PipelineExecutor) preservesAcceptedChain(ctx context.Context, tx kv.Tx, finish, rejectedHeight uint64) (bool, error) {
+	accepted := rawdb.ReadForkchoiceHead(tx)
+	if accepted == (common.Hash{}) {
+		// Catch-up commits the proposed header head and Headers progress together.
+		// With no accepted forkchoice markers, these records identify the proposal
+		// on disk even if a later request names a different tip.
+		markers, err := tx.Count(kv.LastForkchoice)
+		if err != nil || markers != 0 {
+			return false, err
+		}
+		headers, err := stages.GetStageProgress(tx, stages.Headers)
+		if err != nil || headers < rejectedHeight {
+			return false, err
+		}
+		proposedHead, err := rawdb.ReadCanonicalHash(tx, headers)
+		if err != nil {
+			return false, err
+		}
+		return proposedHead != (common.Hash{}) && rawdb.ReadHeadHeaderHash(tx) == proposedHead, nil
+	}
+	number, err := pe.blockReader.HeaderNumber(ctx, tx, accepted)
+	if err != nil || number == nil {
+		return false, err
+	}
+	// Refuse to trim if the accepted chain contains a canonical block higher than Finish.
+	for height := *number; height > finish; height-- {
+		canonical, err := rawdb.ReadCanonicalHash(tx, height)
+		if err != nil || accepted == canonical {
+			return false, err
+		}
+		header, err := pe.blockReader.Header(ctx, tx, accepted, height)
+		if err != nil || header == nil {
+			return false, err
+		}
+		accepted = header.ParentHash
+	}
+	return true, nil
 }
 
 // lastValidationExecStageTiming reports the Execution stage duration of the most

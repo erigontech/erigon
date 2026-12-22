@@ -74,7 +74,7 @@ func NewL2(t testing.TB) (*execmoduletester.ExecModuleTester, *deriver.ExecChain
 func NewL2Of(t testing.TB, spec chainspec.Spec, opts ...execmoduletester.Option) (*execmoduletester.ExecModuleTester, *deriver.ExecChain) {
 	t.Helper()
 	eez.Register()
-	genesis := *spec.Genesis
+	genesis := *spec.Genesis()
 	engine, err := eezrules.New(genesis.Config)
 	require.NoError(t, err)
 	m := execmoduletester.New(t, append([]execmoduletester.Option{

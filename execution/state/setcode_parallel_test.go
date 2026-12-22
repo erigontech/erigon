@@ -1,14 +1,14 @@
 package state
 
 import (
+	"errors"
 	"testing"
-
-	"github.com/erigontech/erigon/execution/tracing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -86,7 +86,7 @@ func TestSetCodeParallel_RevertToOriginalBug(t *testing.T) {
 	// -----------------------------------------------------------
 	ibs88 := NewWithVersionMap(reader, vm)
 	defer ibs88.Close()
-	ibs88.SetTxContext(100, 88)
+	ibs88.WithTxContext(100, 88)
 	ibs88.SetVersion(0)
 
 	err := ibs88.SetCode(addr, nil, tracing.CodeChangeUnspecified) // clear code
@@ -107,7 +107,7 @@ func TestSetCodeParallel_RevertToOriginalBug(t *testing.T) {
 	// -----------------------------------------------------------
 	ibs90 := NewWithVersionMap(reader, vm)
 	defer ibs90.Close()
-	ibs90.SetTxContext(100, 90)
+	ibs90.WithTxContext(100, 90)
 	ibs90.SetVersion(0)
 
 	err = ibs90.SetCode(addr, delegationCode, tracing.CodeChangeUnspecified)
@@ -169,7 +169,7 @@ func TestSetCodeParallel_ValidatedFloorNotSuppressed(t *testing.T) {
 	// TX 17: re-delegate to B, flushed as Validated (pre-seal early-break state).
 	ibs17 := NewWithVersionMap(reader, vm)
 	defer ibs17.Close()
-	ibs17.SetTxContext(100, 17)
+	ibs17.WithTxContext(100, 17)
 	ibs17.SetVersion(0)
 	require.NoError(t, ibs17.SetCode(addr, delegationCodeB, tracing.CodeChangeAuthorization))
 	writes17 := ibs17.Writes()
@@ -184,7 +184,7 @@ func TestSetCodeParallel_ValidatedFloorNotSuppressed(t *testing.T) {
 	// TX 46: re-delegate back to A. A != Validated floor B, so the write stands.
 	ibs46 := NewWithVersionMap(reader, vm)
 	defer ibs46.Close()
-	ibs46.SetTxContext(100, 46)
+	ibs46.WithTxContext(100, 46)
 	ibs46.SetVersion(0)
 	require.NoError(t, ibs46.SetCode(addr, delegationCodeA, tracing.CodeChangeAuthorization))
 
@@ -222,18 +222,18 @@ func TestSetCodeParallel_NoMaterialize_DelegateThenRevoke(t *testing.T) {
 	acc.Nonce = 1
 	reader := &codeReader{addr: addr, account: &acc}
 
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
-	require.NoError(t, ibs.SetCode(addr, delegationCode, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(addr, nil, tracing.CodeChangeUnspecified)) // revoke
+	require.NoError(t, ts.SetCode(addr, delegationCode, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(addr, nil, tracing.CodeChangeUnspecified)) // revoke
 
-	code, err := ibs.GetCode(addr)
+	code, err := ts.GetCode(addr)
 	require.NoError(t, err)
 	assert.Empty(t, code, "delegate-then-revoke must leave the code empty")
 
-	writes := ibs.Writes()
+	writes := ts.Writes()
 	_, hasCodeWrite := writes.GetCode(addr)
 	assert.False(t, hasCodeWrite, "net-zero delegate-then-revoke must fold away the CodePath write")
 }
@@ -244,14 +244,14 @@ func TestSetCodeParallel_NoMaterialize_DelegateThenRevoke(t *testing.T) {
 func TestSetCodeParallel_NoMaterialize_DelegateThenRevokeAbsentAccount(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xDE, 0xAD})
 	delegation := types.AddressToDelegation(accounts.InternAddress([20]byte{0x01}))
-	ibs := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
+	ts := NewWithVersionMap(&emptyReader{}, NewVersionMap(nil))
 
-	_, err := ibs.GetCodeHash(addr)
+	_, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
-	require.NoError(t, ibs.SetCode(addr, delegation, tracing.CodeChangeAuthorization))
-	require.NoError(t, ibs.SetCode(addr, nil, tracing.CodeChangeAuthorizationClear))
+	require.NoError(t, ts.SetCode(addr, delegation, tracing.CodeChangeAuthorization))
+	require.NoError(t, ts.SetCode(addr, nil, tracing.CodeChangeAuthorizationClear))
 
-	codeHash, err := ibs.GetCodeHash(addr)
+	codeHash, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	assert.Equal(t, accounts.EmptyCodeHash, codeHash)
 }
@@ -268,22 +268,18 @@ func TestSetCodeParallel_NoMaterialize_DelegateThenRevokeBALCreatedAccount(t *te
 	}}
 	vm := NewVersionMap(bal)
 	vm.WriteAddress(addr, Version{TxIndex: 0}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
-	ibs := NewWithVersionMap(&emptyReader{}, vm)
-	ibs.SetTxContext(100, 1)
+	ts := NewWithVersionMap(&emptyReader{}, vm)
+	ts.WithTxContext(100, 1)
 
-	require.NoError(t, ibs.SetCode(addr, delegation, tracing.CodeChangeAuthorization))
-	require.NoError(t, ibs.SetCode(addr, nil, tracing.CodeChangeAuthorizationClear))
+	require.NoError(t, ts.SetCode(addr, delegation, tracing.CodeChangeAuthorization))
+	require.NoError(t, ts.SetCode(addr, nil, tracing.CodeChangeAuthorizationClear))
 
-	_, hasCodeWrite := ibs.Writes().GetCode(addr)
+	_, hasCodeWrite := ts.Writes().GetCode(addr)
 	assert.False(t, hasCodeWrite)
 }
 
-// TestGetDelegatedDesignationParallel_NoMaterialize_OwnWrite pins the multi-hop
-// EIP-7702 case: a delegation set earlier in the same tx must be visible to
-// GetDelegatedDesignation (used for the auth state-gas refund). On the
-// noMaterialize path stateObject.Code() resolves via the versionMap floor
-// (prior-tx only) and would miss this tx's own SetCode without the code seed in
-// reconstructCellFlags.
+// A later EIP-7702 authorization must see a delegation set earlier in the
+// same transaction, even before the write reaches the version map.
 func TestGetDelegatedDesignationParallel_NoMaterialize_OwnWrite(t *testing.T) {
 	target := accounts.InternAddress([20]byte{0xBB, 0xBB})
 	delegationCode := types.AddressToDelegation(target)
@@ -293,13 +289,13 @@ func TestGetDelegatedDesignationParallel_NoMaterialize_OwnWrite(t *testing.T) {
 	acc.Nonce = 1
 	reader := &codeReader{addr: addr, account: &acc}
 
-	ibs := NewWithVersionMap(reader, NewVersionMap(nil))
-	ibs.SetTxContext(100, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	ts.WithTxContext(100, 5)
+	ts.SetVersion(0)
 
-	require.NoError(t, ibs.SetCode(addr, delegationCode, tracing.CodeChangeAuthorization))
+	require.NoError(t, ts.SetCode(addr, delegationCode, tracing.CodeChangeAuthorization))
 
-	got, ok, err := ibs.GetDelegatedDesignation(addr)
+	got, ok, err := ts.GetDelegatedDesignation(addr, false)
 	require.NoError(t, err)
 	assert.True(t, ok, "own-tx delegation must be visible to GetDelegatedDesignation")
 	assert.Equal(t, target, got)
@@ -322,17 +318,17 @@ func TestGetDelegatedDesignation_TracksSplitCodePublish(t *testing.T) {
 	vm := NewVersionMap(nil)
 	priorVersion := Version{TxIndex: 0, Incarnation: 0}
 	vm.WriteCodeHash(authority, priorVersion, delegation.Hash, true)
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 1)
-	ibs.SetVersion(0)
-	hash, err := ibs.GetCodeHash(authority)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 1)
+	ts.SetVersion(0)
+	hash, err := ts.GetCodeHash(authority)
 	require.NoError(t, err)
 	require.Equal(t, delegation.Hash, hash)
-	_, delegated, err := ibs.GetDelegatedDesignation(authority)
+	_, delegated, err := ts.GetDelegatedDesignation(authority, false)
 	require.NoError(t, err)
 	require.False(t, delegated)
-	reads := ibs.Reads()
+	reads := ts.Reads()
 	_, tracked := reads.GetCode(authority)
 	require.True(t, tracked)
 	io := NewVersionedIO(1)
@@ -355,9 +351,78 @@ func TestResolveCodeTakesTheHashFromTheRead(t *testing.T) {
 	code := []byte{0x60, 0x00, 0x60, 0x00, 0xf3}
 	hash := accounts.InternCodeHash([32]byte{0x12, 0x34})
 	r := &codeReader{addr: addr, account: &accounts.Account{CodeHash: hash, Incarnation: 1}, code: code}
-	ibs := NewWithVersionMap(r, NewVersionMap(nil))
-	got, err := ibs.ResolveCode(addr, true)
+	ts := NewWithVersionMap(r, NewVersionMap(nil))
+	got, err := ts.ResolveCode(addr, true)
 	require.NoError(t, err)
 	require.Equal(t, code, got.Bytes)
 	require.Equal(t, hash, got.Hash)
+}
+
+func TestSetCodeTracesPrecedingTransactionCode(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{1})
+	old, preceding := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})
+	account := accounts.NewAccount()
+	account.CodeHash = old.Hash
+	reader := &codeReader{addr: addr, account: &account, code: old.Bytes}
+	vm := NewVersionMap(nil)
+	vm.WriteCode(addr, Version{TxIndex: 0}, preceding, true)
+	vm.WriteCodeHash(addr, Version{TxIndex: 0}, preceding.Hash, true)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 1)
+	var previous accounts.Code
+	ts.SetHooks(&tracing.Hooks{OnCodeChangeV2: func(_ accounts.Address, hash accounts.CodeHash, code []byte, _ accounts.CodeHash, _ []byte, _ tracing.CodeChangeReason) {
+		previous = accounts.Code{Hash: hash, Bytes: code}
+	}})
+	require.NoError(t, ts.SetCode(addr, []byte{3}, tracing.CodeChangeSelfDelegation))
+	require.Equal(t, preceding, previous)
+}
+
+func TestRevertOfWriteBackToOriginalCode(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{1})
+	original, replacement := accounts.NewCode([]byte{1}), accounts.NewCode([]byte{2})
+	account := accounts.NewAccount()
+	account.CodeHash = original.Hash
+	ts := NewWithVersionMap(&codeReader{addr: addr, account: &account, code: original.Bytes}, NewVersionMap(nil))
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
+
+	require.NoError(t, ts.SetCode(addr, replacement.Bytes, tracing.CodeChangeSelfDelegation))
+	snapshot := ts.PushSnapshot()
+	require.NoError(t, ts.SetCode(addr, original.Bytes, tracing.CodeChangeSelfDelegation))
+	_, written := ts.writes.GetCode(addr)
+	require.False(t, written)
+	ts.RevertToSnapshot(snapshot, errors.New("revert"))
+	ts.PopSnapshot(snapshot)
+
+	hash, err := ts.GetCodeHash(addr)
+	require.NoError(t, err)
+	require.Equal(t, replacement.Hash, hash)
+	write, written := ts.writes.GetCode(addr)
+	require.True(t, written)
+	require.Equal(t, replacement, write.Val)
+}
+
+func TestPendingDelegationRevertsAndResets(t *testing.T) {
+	ts := New(NewNoopReader())
+	defer ts.Close()
+	authority := accounts.InternAddress([20]byte{1})
+	first := accounts.InternAddress([20]byte{2})
+	second := accounts.InternAddress([20]byte{3})
+	ts.SetPendingDelegation(authority, first)
+	snapshot := ts.PushSnapshot()
+	ts.SetPendingDelegation(authority, second)
+	ts.RevertToSnapshot(snapshot, errors.New("revert"))
+	ts.PopSnapshot(snapshot)
+	require.NoError(t, ts.CommitPendingDelegations())
+	got, err := ts.GetCode(authority)
+	require.NoError(t, err)
+	require.Equal(t, types.AddressToECDSADisabledDelegation(first), got)
+
+	ts.SetPendingDelegation(authority, second)
+	ts.Reset()
+	require.NoError(t, ts.CommitPendingDelegations())
+	got, err = ts.GetCode(authority)
+	require.NoError(t, err)
+	require.Empty(t, got)
 }

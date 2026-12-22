@@ -50,12 +50,12 @@ func mintingMsg(value *uint256.Int, txType byte) *types.Message {
 	return msg
 }
 
-func applyMinting(t *testing.T, ibs *state.IntraBlockState, msg *types.Message) (*evmtypes.ExecutionResult, error) {
+func applyMinting(t *testing.T, ibs *state.TransactionState, msg *types.Message) (*evmtypes.ExecutionResult, error) {
 	t.Helper()
 	return ApplyMessage(newTestEVM(ibs, chain.TestChainOsakaConfig, 30_000_000), msg, new(GasPool).AddGas(30_000_000), true, false, nil)
 }
 
-func balance(t *testing.T, ibs *state.IntraBlockState, addr accounts.Address) uint256.Int {
+func balance(t *testing.T, ibs *state.TransactionState, addr accounts.Address) uint256.Int {
 	t.Helper()
 	b, err := ibs.GetBalance(addr)
 	require.NoError(t, err)

@@ -225,7 +225,7 @@ func TestDecodeRejects(t *testing.T) {
 	require.Error(t, err)
 
 	// An int192 word that is not sign-extended reads above the int192 range;
-	// Solidity reverts on it.
+	// Solidity reverts on it, and the ABI decoder rejects it.
 	marker := big.NewInt(-0x123456789)
 	g := newValueGen(2)
 	b := g.batch()
@@ -238,8 +238,7 @@ func TestDecodeRejects(t *testing.T) {
 	require.Positive(t, at)
 	clear(enc[at : at+8])
 	_, err = DecodePostAndVerifyBatch(enc)
-	require.ErrorIs(t, err, ErrIntegerRange)
-	require.ErrorContains(t, err, "entries[0].rollupUpdates[0].etherDelta")
+	require.ErrorContains(t, err, "improperly encoded integer")
 }
 
 // TestDecodeCanonical accepts the canonical encodings only.

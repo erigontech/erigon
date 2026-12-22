@@ -27,6 +27,9 @@ func GetDataColumnSidecars(
 		return nil, fmt.Errorf("number of cells/proofs entries (%d) does not match number of KZG commitments (%d)", len(cellsAndKZGProofs), kzgCommitments.Len())
 	}
 
+	if len(cellsAndKZGProofs) == 0 {
+		return nil, nil
+	}
 	cfg := clparams.GetBeaconConfig()
 	sidecars := make([]*cltypes.DataColumnSidecar, cfg.NumberOfColumns)
 
@@ -68,12 +71,15 @@ func GetDataColumnSidecarsGloas(
 	beaconBlockRoot common.Hash,
 	cellsAndKZGProofs []CellsAndKZGProofs,
 ) ([]*cltypes.DataColumnSidecar, error) {
+	if len(cellsAndKZGProofs) == 0 {
+		return nil, nil
+	}
 	sidecars := make([]*cltypes.DataColumnSidecar, cfg.NumberOfColumns)
 
 	// Initialize sidecars for each column
 	for columnIndex := uint64(0); columnIndex < cfg.NumberOfColumns; columnIndex++ {
-		columnCells := solid.NewStaticProgressiveListSSZ[*cltypes.Cell](int(cfg.MaxBlobCommittmentsPerBlock), cltypes.BytesPerCell)
-		columnProofs := solid.NewStaticProgressiveListSSZ[*cltypes.KZGProof](int(cfg.MaxBlobCommittmentsPerBlock), 48)
+		columnCells := solid.NewStaticProgressiveListSSZ[*cltypes.Cell](cltypes.MaxBlobCommitmentsForConfig(cfg), cltypes.BytesPerCell)
+		columnProofs := solid.NewStaticProgressiveListSSZ[*cltypes.KZGProof](cltypes.MaxBlobCommitmentsForConfig(cfg), 48)
 
 		// For each blob, extract the cell and proof for this column
 		for blobIndex := range cellsAndKZGProofs {

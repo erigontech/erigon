@@ -270,7 +270,7 @@ func (c *GenericCache[T]) CapacityBytes() datasize.ByteSize {
 }
 
 // PrintStatsAndReset prints cache statistics and resets counters.
-func (c *GenericCache[T]) PrintStatsAndReset(name string) {
+func (c *GenericCache[T]) PrintStatsAndReset(name string, lvl log.Lvl) {
 	hits := c.hits.Swap(0)
 	misses := c.misses.Swap(0)
 	inserts := c.inserts.Swap(0)
@@ -282,7 +282,7 @@ func (c *GenericCache[T]) PrintStatsAndReset(name string) {
 		hitRate = float64(hits) / float64(total) * 100
 	}
 	sizeBytes := c.data.SizeBytes()
-	log.Debug(
+	log.Log(lvl,
 		name+" cache stats",
 		"mode", c.mode.String(),
 		"hits", hits, "misses", misses, "hit_rate", hitRate,

@@ -71,13 +71,13 @@ func TestStorageAfterBlock(t *testing.T) {
 // contract creates a contract on each call, so each block raises its nonce.
 func TestNonceAfterBlock(t *testing.T) {
 	spec := networks.Chiado699169
-	genesis := *spec.Genesis
+	genesis := *spec.Genesis()
 	genesis.Alloc = maps.Clone(genesis.Alloc)
 	history := params.HistoryStorageAddress.Value()
 	genesis.Alloc[history] = types.GenesisAccount{Nonce: 1, Code: []byte{
 		byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.CREATE), byte(vm.POP), byte(vm.STOP),
 	}}
-	spec.Genesis = &genesis
+	spec.Genesis = func() *types.Genesis { return &genesis }
 	l2 := spec.Config.L2.(*config.L2Config)
 	_, chain := derivertest.NewL2Of(t, spec)
 	parent, err := chain.HeaderByNumber(t.Context(), 0)

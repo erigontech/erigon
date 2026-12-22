@@ -36,7 +36,7 @@ import (
 // testing/kurtosis/l2-genesis-profile.json at d15778bf; the genesis hash is
 // what the reference's genesis_block_hash computes for this genesis.
 func TestDevnetGenesis(t *testing.T) {
-	block, ibs, err := genesiswrite.GenesisToBlock(Devnet.Genesis)
+	block, ibs, err := genesiswrite.GenesisToBlock(Devnet.Genesis())
 	require.NoError(t, err)
 	require.Equal(t, common.HexToHash("0x7d55b3e3b358507b006d2ab73e347e939985d126be7eb865f29e0c49d4988517"), block.Root())
 	require.Equal(t, Devnet.GenesisStateRoot, block.Root())
@@ -62,8 +62,8 @@ func TestDevnetRegistered(t *testing.T) {
 	Register()
 	spec, err := chainspec.ChainSpecByName("eez-devnet")
 	require.NoError(t, err)
-	require.Same(t, Devnet.Genesis.Config, spec.Config)
-	require.Same(t, spec.Config, spec.Genesis.Config)
+	require.Same(t, Devnet.Genesis().Config, spec.Config)
+	require.Same(t, spec.Config, spec.Genesis().Config)
 	require.Equal(t, "eez-devnet", chainspec.NetworkNameByID[6290])
 
 	cfg := spec.Config
@@ -77,7 +77,7 @@ func TestDevnetRegistered(t *testing.T) {
 	require.Equal(t, uint64(6), l2.BlocksPerL1Block())
 	require.Equal(t, uint64(2), cfg.SecondsPerSlot())
 	require.Equal(t, cfg.L2.Name(), config.Name)
-	require.Equal(t, l2.BlockGasLimit, spec.Genesis.GasLimit)
+	require.Equal(t, l2.BlockGasLimit, spec.Genesis().GasLimit)
 }
 
 // TestRollupXGenesis is T-GEN-1 for the eez-rollupX networks: the hashes and
@@ -87,7 +87,7 @@ func TestDevnetRegistered(t *testing.T) {
 func TestRollupXGenesis(t *testing.T) {
 	for _, spec := range []chainspec.Spec{Chiado699169, Chiado916969, Chiado699069, Chiado906969, Mainnet} {
 		t.Run(spec.Name, func(t *testing.T) {
-			block, ibs, err := genesiswrite.GenesisToBlock(spec.Genesis)
+			block, ibs, err := genesiswrite.GenesisToBlock(spec.Genesis())
 			require.NoError(t, err)
 			require.Equal(t, spec.GenesisHash, block.Hash())
 			require.Equal(t, spec.GenesisStateRoot, block.Root())
@@ -117,7 +117,7 @@ func TestRollupXV01Genesis(t *testing.T) {
 			require.Equal(t, uint64(2), *l2.RollupX.HistoryUpdateOffset)
 			require.Equal(t, accounts.InternAddress(*l2.RollupX.FeeCollector), spec.Config.GetFeeCollector())
 
-			history, ok := spec.Genesis.Alloc[protocol.HistoryAddress]
+			history, ok := spec.Genesis().Alloc[protocol.HistoryAddress]
 			require.True(t, ok)
 			require.Equal(t, uint64(2), history.Nonce)
 			require.Equal(t, map[common.Hash]common.Hash{

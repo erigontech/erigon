@@ -328,8 +328,7 @@ func (args *CallArgs) ToMessage(globalGasCap uint64, baseFee *uint256.Int) (*typ
 			// Backfill the legacy gasPrice for EVM execution, unless we're all zeroes
 			gasPrice = new(uint256.Int)
 			if !gasFeeCap.IsZero() || !gasTipCap.IsZero() {
-				min := u256.Min(*new(uint256.Int).Add(gasTipCap, baseFee), *gasFeeCap)
-				gasPrice = &min
+				setEffectiveGasPrice(gasPrice, gasTipCap, baseFee, gasFeeCap)
 			}
 		}
 		if args.MaxFeePerBlobGas != nil {
@@ -640,6 +639,8 @@ type RPCBlock struct {
 	TransactionCount *uint64       `json:"transactionCount,omitempty"`
 	TotalDifficulty  *hexutil.U256 `json:"totalDifficulty,omitempty"`
 	Calls            []CallResult  `json:"calls,omitzero"`
+
+	encoded []byte
 }
 
 // CallResult represents the result of a single call in the simulation.
@@ -751,6 +752,20 @@ func RPCMarshalBlockWithFramePrices(block *types.Block, inclTx, fullTx bool, blo
 		}
 	}
 
+	return newRPCBlock(block, uint64(block.Size()), transactions)
+}
+
+// RPCMarshalBlockTxnHashes is RPCMarshalBlock(block, true, false) for a block read without its
+// txns: txnHashes are their hashes and size is the encoded size of the whole block.
+func RPCMarshalBlockTxnHashes(block *types.Block, txnHashes []common.Hash, size uint64) *RPCBlock {
+	transactions := noTxHashes
+	if len(txnHashes) > 0 {
+		transactions = txnHashes
+	}
+	return newRPCBlock(block, size, transactions)
+}
+
+func newRPCBlock(block *types.Block, size uint64, transactions any) *RPCBlock {
 	uncles := block.Uncles()
 	uncleHashes := make([]common.Hash, len(uncles))
 	for i, uncle := range uncles {
@@ -758,7 +773,7 @@ func RPCMarshalBlockWithFramePrices(block *types.Block, inclTx, fullTx bool, blo
 	}
 
 	result := &RPCBlock{
-		Size:         hexutil.Uint64(block.Size()),
+		Size:         hexutil.Uint64(size),
 		Transactions: transactions,
 		Uncles:       uncleHashes,
 	}
@@ -850,7 +865,6 @@ type RPCTransaction struct {
 	NonceKeys            *types.FrameNonceKeys   `json:"nonceKeys,omitempty" ethjson:"objects"`
 	Sender               *common.Address         `json:"sender,omitempty" ethjson:"data"`
 	Frames               types.Frames            `json:"frames,omitempty" ethjson:"objects"`
-	Signatures           *types.FrameSignatures  `json:"signatures,omitempty" ethjson:"objects"`
 	BlockHash            *common.Hash            `json:"blockHash" ethjson:"data"`
 	BlockNumber          *hexutil.U256           `json:"blockNumber" ethjson:"quantity"`
 	BlockTimestamp       *hexutil.Uint64         `json:"blockTimestamp" ethjson:"quantity"`
@@ -957,14 +971,8 @@ func newRPCTransaction(txn types.Transaction, baseFee, blobBaseFee *uint256.Int,
 		case types.FrameTxType:
 			frame := txn.(*types.FrameTransaction)
 			result.Sender = &frame.SenderAddress
-			keys := types.FrameNonceKeys(frame.NonceKeys)
-			result.NonceKeys = &keys
+			result.NonceKeys = &frame.NonceKeys
 			result.Frames = frame.Frames
-			signatures := types.FrameSignatures(frame.Signatures)
-			if signatures == nil {
-				signatures = types.FrameSignatures{}
-			}
-			result.Signatures = &signatures
 			result.MaxFee = (*hexutil.U256)(&frame.Fees.MaxFee)
 			result.BlobVersionedHashes = frame.BlobVersionedHashes
 			result.Accesses, result.YParity, result.V, result.R, result.S = nil, nil, nil, nil, nil
@@ -1001,6 +1009,16 @@ func newRPCTransaction(txn types.Transaction, baseFee, blobBaseFee *uint256.Int,
 	return result
 }
 
+// setEffectiveGasPrice sets z to min(tip + baseFee, feeCap) and returns z. A sum
+// that overflows 256 bits is above any fee cap, so z becomes the fee cap. z must
+// not alias feeCap.
+func setEffectiveGasPrice(z, tip, baseFee, feeCap *uint256.Int) *uint256.Int {
+	if _, overflow := z.AddOverflow(tip, baseFee); overflow || z.Gt(feeCap) {
+		z.Set(feeCap)
+	}
+	return z
+}
+
 // In a block with a base fee, a frame's settled price can exceed its GASPRICE
 // estimate. Use receipt gas usage when available. Leave the price unset if the
 // budget cannot cover base fees or a blob-carrying frame's blob base fee is unknown.
@@ -1031,7 +1049,7 @@ func (r *RPCTransaction) setGasPrice(txn types.Transaction, baseFee, blobBaseFee
 			r.computedGasPrice = hexutil.U256(budget.GasPrice)
 		}
 	} else {
-		r.computedGasPrice = hexutil.U256(u256.Min(u256.Add(*txn.GetTipCap(), *baseFee), *txn.GetFeeCap()))
+		setEffectiveGasPrice((*uint256.Int)(&r.computedGasPrice), txn.GetTipCap(), baseFee, txn.GetFeeCap())
 	}
 	r.GasPrice = &r.computedGasPrice
 }

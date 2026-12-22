@@ -19,6 +19,7 @@ package state_accessors
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -87,6 +88,8 @@ func ReadSlotData(getFn GetValFn, slot uint64) (*SlotData, error) {
 	return sd, err
 }
 
+// ReadEpochData reads the epoch row stored at slot; callers pass an epoch-start slot.
+// ProposerLookahead is nil for a pre-upgrade row; see IsPreUpgradeEpochBoundary.
 func ReadEpochData(getFn GetValFn, slot uint64, beaconConfig *clparams.BeaconChainConfig) (*EpochData, error) {
 	ed := &EpochData{
 		BeaconConfig: beaconConfig,
@@ -98,6 +101,9 @@ func ReadEpochData(getFn GetValFn, slot uint64, beaconConfig *clparams.BeaconCha
 	}
 	if len(v) == 0 {
 		return nil, nil
+	}
+	if IsPreUpgradeEpochBoundary(beaconConfig, slot) && ValidateEpochDataWord(v, clparams.ElectraVersion, beaconConfig) == nil {
+		ed.Version = clparams.ElectraVersion
 	}
 	buf := bytes.NewBuffer(v)
 
@@ -159,6 +165,12 @@ func ReadValidatorsTable(tx kv.Tx, out *StaticValidatorTable) error {
 	var buf bytes.Buffer
 	k, v, err := cursor.First()
 	for ; err == nil && k != nil; k, v, err = cursor.Next() {
+		if len(k) != 4 {
+			return fmt.Errorf("%w at index %d", ErrValidatorTableTruncated, len(out.validatorTable))
+		}
+		if base_encoding.Decode64FromBytes4(k) != uint64(len(out.validatorTable)) {
+			break
+		}
 		staticValidator := &StaticValidator{}
 		buf.Reset()
 		if _, err := buf.Write(v); err != nil {
@@ -177,6 +189,7 @@ func ReadValidatorsTable(tx kv.Tx, out *StaticValidatorTable) error {
 		return err
 	}
 	out.slot = slot
+	out.repairPending = true
 	return err
 }
 
@@ -191,4 +204,16 @@ func ReadActiveIndicies(getFn GetValFn, slot uint64) ([]uint64, error) {
 	}
 	buf := bytes.NewBuffer(v)
 	return base_encoding.ReadRabbits(nil, buf)
+}
+
+func LoadStaticValidatorTable(tx kv.Tx, archiveStates, replayEnabled bool) (*StaticValidatorTable, error) {
+	table := NewStaticValidatorTable()
+	table.archiveStatesDisabled = !archiveStates
+	table.SetReplayEnabled(replayEnabled)
+	if archiveStates {
+		if err := ReadValidatorsTable(tx, table); err != nil {
+			return nil, err
+		}
+	}
+	return table, nil
 }

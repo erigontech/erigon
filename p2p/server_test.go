@@ -24,11 +24,14 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"net"
 	"reflect"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +39,7 @@ import (
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/mclock"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
 	"github.com/erigontech/erigon/p2p/rlpx"
@@ -721,4 +725,156 @@ func syncAddPeer(srv *Server, node *enode.Node) bool {
 			return false
 		}
 	}
+}
+
+// listenWithUDPTaken listens on a TCP port whose UDP counterpart is in use.
+func listenWithUDPTaken(t *testing.T) func(network, addr string) (net.Listener, error) {
+	return func(network, addr string) (net.Listener, error) {
+		// Windows reserves port ranges per protocol, and a run of ephemeral ports from one
+		// protocol can all fall into a range reserved for the other, so alternate which picks.
+		var err error
+		for i := range 50 {
+			var listener net.Listener
+			var udp *net.UDPConn
+			if listener, udp, err = listenTCPAndUDP(network, i%2 == 0); err == nil {
+				t.Cleanup(func() { udp.Close() })
+				return listener, nil
+			}
+		}
+		return nil, fmt.Errorf("no port free for both TCP and UDP: %w", err)
+	}
+}
+
+func listenTCPAndUDP(network string, tcpFirst bool) (net.Listener, *net.UDPConn, error) {
+	loopback := net.IPv4(127, 0, 0, 1)
+	if tcpFirst {
+		listener, err := net.Listen(network, "127.0.0.1:0") //nolint:noctx
+		if err != nil {
+			return nil, nil, err
+		}
+		udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: loopback, Port: listener.Addr().(*net.TCPAddr).Port})
+		if err != nil {
+			listener.Close()
+			return nil, nil, err
+		}
+		return listener, udp, nil
+	}
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: loopback})
+	if err != nil {
+		return nil, nil, err
+	}
+	listener, err := net.Listen(network, net.JoinHostPort("127.0.0.1", strconv.Itoa(udp.LocalAddr().(*net.UDPAddr).Port))) //nolint:noctx
+	if err != nil {
+		udp.Close()
+		return nil, nil, err
+	}
+	return listener, udp, nil
+}
+
+func TestServerAnyPortWithUDPTaken(t *testing.T) {
+	srv := &Server{
+		Config: Config{
+			PrivateKey:      newkey(),
+			MaxPeers:        1,
+			MaxPendingPeers: 1,
+			NoDial:          true,
+			DiscoveryV5:     true,
+			ListenAddr:      "127.0.0.1:0",
+			TmpDir:          t.TempDir(),
+		},
+		listenFunc: listenWithUDPTaken(t),
+	}
+	t.Cleanup(srv.Stop)
+	require.NoError(t, srv.TestStart(log.New()))
+	self := srv.Self()
+	require.Equal(t, srv.listener.Addr().(*net.TCPAddr).Port, self.TCP())
+	require.NotZero(t, self.UDP())
+	require.NotEqual(t, self.TCP(), self.UDP())
+}
+
+func TestServerStartFailureReleasesListeners(t *testing.T) {
+	for _, v5 := range []bool{false, true} {
+		incomplete := []*enode.Node{newNode(randomID(), "")}
+		srv := &Server{Config: Config{
+			PrivateKey:       newkey(),
+			MaxPeers:         1,
+			MaxPendingPeers:  1,
+			NoDial:           true,
+			DiscoveryV4:      !v5,
+			DiscoveryV5:      v5,
+			BootstrapNodes:   incomplete,
+			BootstrapNodesV5: incomplete,
+			ListenAddr:       "127.0.0.1:0",
+			TmpDir:           t.TempDir(),
+		}}
+		require.ErrorContains(t, srv.TestStart(log.New()), "bad bootstrap node")
+		require.Error(t, srv.quitCtx.Err())
+
+		// Unlike Accept, SetDeadline does not block on a listener left open.
+		require.ErrorIs(t, srv.listener.(*net.TCPListener).SetDeadline(time.Now()), net.ErrClosed)
+		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srv.localnode.Node().UDP()})
+		require.NoError(t, err, "the discovery socket is still open")
+		conn.Close()
+	}
+}
+
+// slowNAT answers ExternalIP late.
+type slowNAT struct{ answered atomic.Bool }
+
+func (n *slowNAT) ExternalIP() (net.IP, error) {
+	time.Sleep(200 * time.Millisecond)
+	n.answered.Store(true)
+	return nil, errors.New("no external IP")
+}
+func (n *slowNAT) AddMapping(string, int, int, string, time.Duration) error { return nil }
+func (n *slowNAT) DeleteMapping(string, int, int) error                     { return nil }
+func (n *slowNAT) SupportsMapping() bool                                    { return true }
+func (n *slowNAT) String() string                                           { return "slowNAT" }
+
+func TestServerStartFailureWaitsForNAT(t *testing.T) {
+	slow := new(slowNAT)
+	srv := &Server{Config: Config{
+		PrivateKey:       newkey(),
+		MaxPeers:         1,
+		MaxPendingPeers:  1,
+		NoDial:           true,
+		DiscoveryV5:      true,
+		BootstrapNodesV5: []*enode.Node{newNode(randomID(), "")},
+		ListenAddr:       "127.0.0.1:0",
+		NAT:              slow,
+		TmpDir:           t.TempDir(),
+	}}
+	require.ErrorContains(t, srv.TestStart(log.New()), "bad bootstrap node")
+	require.True(t, slow.answered.Load(), "Start returned before its NAT goroutine")
+}
+
+// When a node is listed more than once in StaticNodes, dials and inbound connections use the first entry.
+func TestServerDuplicateStaticNodes(t *testing.T) {
+	t.Parallel()
+
+	key := &newkey().PublicKey
+	first := enode.NewV4(key, net.IP{127, 0, 0, 1}, 30303, 30303)
+	second := enode.NewV4(key, net.IP{127, 0, 0, 2}, 30303, 30303)
+	clock := new(mclock.Simulated)
+	dialer := newDialTestDialer()
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        10,
+		MaxPendingPeers: 10,
+		NoDiscovery:     true,
+		Protocols:       []Protocol{discard},
+		StaticNodes:     []*enode.Node{first, second},
+		Dialer:          dialer,
+		TmpDir:          t.TempDir(),
+		clock:           clock,
+	}}
+	require.NoError(t, srv.Start(t.Context(), log.New()))
+	defer srv.Stop()
+
+	require.Equal(t, first, srv.dialsched.lookupStatic(first.ID()))
+	require.NoError(t, dialer.waitForDials([]*enode.Node{first}))
+	require.NoError(t, dialer.completeDials([]enode.ID{first.ID()}, errors.New("dial failed")))
+	clock.WaitForTimers(1)
+	clock.Run(dialHistoryExpiration + time.Second)
+	require.NoError(t, dialer.waitForDials([]*enode.Node{first}))
 }

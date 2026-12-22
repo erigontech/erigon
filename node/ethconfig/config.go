@@ -35,7 +35,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
 	"github.com/erigontech/erigon/execution/chain"
@@ -44,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/txnprovider/shutter/shuttercfg"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
@@ -102,7 +102,7 @@ var Defaults = Config{
 	NetworkID:   1,
 	Prune:       prune.DefaultMode,
 	TxPool:      txpoolcfg.DefaultConfig,
-	RPCGasCap:   50000000,
+	RPCGasCap:   rpccfg.DefaultGasCap,
 	GPO:         FullNodeGPO,
 	RPCTxFeeCap: 1, // 1 ether
 	Snapshot: BlocksFreezing{
@@ -112,7 +112,6 @@ var Defaults = Config{
 	},
 	FcuTimeout:         1 * time.Second,
 	FcuBackgroundPrune: true,
-	ExperimentalBAL:    false,
 	WarmupKzgCtxOnInit: true,
 }
 
@@ -212,7 +211,6 @@ type Config struct {
 	BadBlockHash common.Hash // hash of the block marked as bad
 
 	Snapshot     BlocksFreezing
-	Downloader   *downloadercfg.Cfg
 	CaplinConfig clparams.CaplinConfig
 
 	Dirs datadir.Dirs
@@ -247,8 +245,6 @@ type Config struct {
 	RPCTxFeeCap float64 `toml:",omitempty"`
 
 	StateStream bool
-
-	ExperimentalBAL bool
 
 	// Ethstats service
 	Ethstats string

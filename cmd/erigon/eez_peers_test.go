@@ -128,7 +128,7 @@ func followerConfigs(t *testing.T, dir string, args ...string) (*nodecfg.Config,
 		n, err = erigonnode.NewNodConfigUrfave(cmd, nil, log.New())
 		require.NoError(t, err)
 		require.NoError(t, configureFollowerNode(n))
-		e = erigonnode.NewEthConfigUrfave(ctx, cmd, n, log.New())
+		e, _ = erigonnode.NewEthConfigUrfave(ctx, cmd, n, log.New())
 		err = configureFollowerNetwork(ctx, cmd, n, e, log.New())
 		return nil
 	}}

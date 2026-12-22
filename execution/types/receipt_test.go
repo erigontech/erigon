@@ -615,7 +615,20 @@ func TestReceiptSizeCountsRetainedPointers(t *testing.T) {
 	require.Equal(t, empty+int(unsafe.Sizeof(common.Address{})), (&Receipt{Payer: new(common.Address)}).Size())
 	require.Equal(t, empty+int(unsafe.Sizeof(FrameReceipt{})), (&Receipt{FrameReceipts: []FrameReceipt{{}}}).Size())
 	require.Equal(t, empty+int(unsafe.Sizeof(uint256.Int{})), (&Receipt{BlockNumber: new(uint256.Int)}).Size())
-	require.Equal(t, empty+int(unsafe.Sizeof(Log{}))+int(unsafe.Sizeof((*Log)(nil))), (&Receipt{Logs: Logs{{}}}).Size())
+	withLog := &Receipt{Logs: Logs{{}}, Bloom: Bloom{1}}
+	require.Equal(t, empty+int(unsafe.Sizeof(Log{}))+int(unsafe.Sizeof((*Log)(nil))), withLog.Size())
+}
+
+func TestReceiptSizeCountsDerivedBloom(t *testing.T) {
+	t.Parallel()
+	withBloom := &Receipt{Logs: Logs{{Address: common.Address{1}}}, Bloom: Bloom{1}}
+	derived := &Receipt{Logs: Logs{{Address: common.Address{1}}}}
+	require.Equal(t, withBloom.Size()+BloomByteLength, derived.Size())
+
+	// The weight does not change when LogsBloom derives the bloom after the receipt is weighed.
+	before := derived.Size()
+	derived.LogsBloom()
+	require.Equal(t, before, derived.Size())
 }
 
 func TestReceiptLogsBloomCachesDerivedBloom(t *testing.T) {
@@ -637,16 +650,43 @@ func TestReceiptLogsBloomCachesDerivedBloom(t *testing.T) {
 	require.Equal(t, Bloom{1}, *withBloom.LogsBloom())
 }
 
+func TestReceiptEncodingsDeriveMissingBloom(t *testing.T) {
+	t.Parallel()
+	for _, typ := range []byte{LegacyTxType, DynamicFeeTxType} {
+		logs := Logs{{Address: common.Address{1}, Topics: []common.Hash{{2}}, Data: []byte{}}}
+		withBloom := &Receipt{Type: typ, Status: ReceiptStatusSuccessful, Logs: logs}
+		withBloom.Bloom = CreateBloom(Receipts{withBloom})
+		withoutBloom := &Receipt{Type: typ, Status: ReceiptStatusSuccessful, Logs: logs}
+
+		wantBin, err := withBloom.MarshalBinary()
+		require.NoError(t, err)
+		gotBin, err := withoutBloom.MarshalBinary()
+		require.NoError(t, err)
+		require.Equal(t, wantBin, gotBin, "MarshalBinary, type %d", typ)
+
+		wantRLP, err := rlp.EncodeToBytes(withBloom)
+		require.NoError(t, err)
+		gotRLP, err := rlp.EncodeToBytes(withoutBloom)
+		require.NoError(t, err)
+		require.Equal(t, wantRLP, gotRLP, "EncodeRLP, type %d", typ)
+
+		var wantIdx, gotIdx bytes.Buffer
+		Receipts{withBloom}.EncodeIndex(0, &wantIdx)
+		Receipts{withoutBloom}.EncodeIndex(0, &gotIdx)
+		require.Equal(t, wantIdx.Bytes(), gotIdx.Bytes(), "EncodeIndex, type %d", typ)
+	}
+}
+
 func TestReceiptDecodeClearsDerivedBloom(t *testing.T) {
 	t.Parallel()
 	next := &Receipt{
 		Status: ReceiptStatusSuccessful, TxHash: common.Hash{9},
 		Logs: Logs{{Address: common.Address{2}, Topics: []common.Hash{{3}}, Data: []byte{}}},
 	}
-	rlpEnc, err := rlp.EncodeToBytes(next)
+	// A zero bloom on the wire keeps Bloom unset after the decode, so LogsBloom reads derivedBloom.
+	rlpEnc, err := rlp.EncodeToBytes(&receiptRLP{next.statusEncoding(), next.CumulativeGasUsed, Bloom{}, next.Logs})
 	require.NoError(t, err)
-	binEnc, err := next.MarshalBinary()
-	require.NoError(t, err)
+	binEnc := rlpEnc // a legacy receipt has the same RLP and binary encoding
 	jsonEnc, err := json.Marshal(next)
 	require.NoError(t, err)
 

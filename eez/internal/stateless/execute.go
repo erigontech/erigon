@@ -178,7 +178,7 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	logger := log.Root()
 	evm := protocol.CreateEVM(chainConfig, headers.blockHash, engine, accounts.InternAddress(header.Coinbase), ibs, header, vm.Config{})
 	chainRules := evm.ChainRules()
-	ibs.SetTxContext(block.NumberU64(), -1)
+	ibs.WithTxContext(block.NumberU64(), -1)
 	if err := protocol.InitializeBlockExecutionWithHash(engine, headers, header, chainConfig, ibs, logger, nil, headers.blockHash); err != nil {
 		return nil, fmt.Errorf("block %d: initialize: %w", block.NumberU64(), err)
 	}
@@ -194,7 +194,7 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
 	var gasUsed protocol.GasUsed
 	for i, txn := range txs {
-		ibs.SetTxContext(block.NumberU64(), i)
+		ibs.WithTxContext(block.NumberU64(), i)
 		if err := protocol.CheckTxGas(engine, chainRules.IsAmsterdam, txn, gp); err != nil {
 			return nil, fmt.Errorf("block %d: transaction %d: %w", block.NumberU64(), i, err)
 		}
@@ -224,7 +224,7 @@ func Execute(chainConfig *chain.Config, engine rules.Engine, block *types.Block,
 	syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 		return protocol.SysCallContract(contract, data, chainConfig, ibs, header, engine, false, vm.Config{}, headers.blockHash)
 	}
-	ibs.SetTxContext(block.NumberU64(), len(block.Transactions()))
+	ibs.WithTxContext(block.NumberU64(), len(block.Transactions()))
 	_, err = engine.Finalize(chainConfig, types.CopyHeader(header), ibs, block.Uncles(), res.Receipts, block.Withdrawals(),
 		nil, syscall, false, logger)
 	// A witness miss is reported before the error it caused.

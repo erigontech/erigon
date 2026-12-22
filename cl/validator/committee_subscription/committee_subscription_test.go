@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -85,6 +86,36 @@ func TestAddAttestationSubscriptionSubscribesAggregator(t *testing.T) {
 	})
 
 	require.NoError(t, err)
+}
+
+func TestAddAttestationSubscriptionUsesSuppliedCommitteesAtSlot(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	netCfg := clparams.NetworkConfig{AttestationSubnetCount: 64}
+	ctrl := gomock.NewController(t)
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadStateWithBlockRoot(state.New(&cfg), common.Hash{1}))
+	p := &cltypes.BeaconCommitteeSubscription{
+		ValidatorIndex:   1,
+		CommitteeIndex:   0,
+		CommitteesAtSlot: 2,
+		Slot:             cfg.SlotsPerEpoch + 1,
+		IsAggregator:     true,
+	}
+	wantSubnet := subnets.ComputeSubnetForAttestation(p.CommitteesAtSlot, p.Slot, p.CommitteeIndex, cfg.SlotsPerEpoch, netCfg.AttestationSubnetCount)
+	require.NotEqual(t, subnets.ComputeSubnetForAttestation(1, p.Slot, p.CommitteeIndex, cfg.SlotsPerEpoch, netCfg.AttestationSubnetCount), wantSubnet)
+	pool := aggregation_mock.NewMockAggregationPool(ctrl)
+	pool.EXPECT().AddAggregatorDuty(p.Slot, p.CommitteeIndex).Times(1)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	gossipManager.EXPECT().SubscribeWithExpiry(gossip.TopicNameBeaconAttestation(wantSubnet), gomock.Any()).Times(1)
+	c := &CommitteeSubscribeMgmt{
+		beaconConfig:    &cfg,
+		netConfig:       &netCfg,
+		syncedData:      syncedData,
+		gossipManager:   gossipManager,
+		aggregationPool: pool,
+	}
+
+	require.NoError(t, c.AddAttestationSubscription(t.Context(), p))
 }
 
 // The REST layer turns this into 503 CurrentlySyncing by matching the sentinel, so a bare error

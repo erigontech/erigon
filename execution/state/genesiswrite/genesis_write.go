@@ -168,11 +168,11 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 
 	// Check whether the genesis block is already written.
 	if genesis != nil {
-		block, ibs, err1 := GenesisToBlock(genesis)
+		block, ts, err1 := GenesisToBlock(genesis)
 		if err1 != nil {
 			return genesis.Config, nil, err1
 		}
-		ibs.Close()
+		ts.Close()
 		hash := block.Hash()
 		if hash != storedHash {
 			return genesis.Config, block, &GenesisMismatchError{Stored: storedHash, New: hash}
@@ -182,7 +182,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	number := rawdb.ReadHeaderNumber(tx, storedHash)
 	if number != nil {
 		var err error
-		storedGenesis, _, err = rawdb.ReadBlockWithSenders(tx, storedHash, *number)
+		storedGenesis, _, err = rawdb.ReadBlockWithSenders(tx, storedHash, *number, false)
 		if err != nil {
 			return genesis.Config, nil, err
 		}
@@ -240,23 +240,16 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	// are returned to the caller unless we're already at block zero.
 	headHash := rawdb.ReadHeadHeaderHash(tx)
 	if height := rawdb.ReadHeaderNumber(tx, headHash); height != nil && *height != 0 {
-		compatCfg := newCfg
-		if storedGenesis != nil && storedCfg.IsBogota(storedGenesis.Time()) && newCfg.IsBogota(storedGenesis.Time()) {
-			// No block applies the nonce migration when Bogota is active at genesis,
-			// so its account list cannot change historical state.
-			compatCfg = newCfg.Copy()
-			compatCfg.ZeroNonceStorageAccounts = storedCfg.ZeroNonceStorageAccounts
-		}
 		// Changes to timestamp-based rules require the head's time, not its number.
 		// An unreadable head header does not prevent startup when those rules are unchanged.
 		var headTime uint64
-		if !storedCfg.SameTimestampRules(compatCfg) {
+		if !storedCfg.SameTimestampForks(newCfg) {
 			var err error
 			if headTime, err = headTimestamp(tx, headHash, *height, chainName, dirs, logger); err != nil {
 				return newCfg, storedGenesis, err
 			}
 		}
-		toleratedForks, compatibilityErr := checkCompatibleTolerating(storedCfg, compatCfg, *height, headTime)
+		toleratedForks, compatibilityErr := checkCompatibleTolerating(storedCfg, newCfg, *height, headTime)
 		if compatibilityErr != nil {
 			return newCfg, storedGenesis, compatibilityErr
 		}
@@ -426,7 +419,7 @@ func WriteGenesisBesideState(block *types.Block, tx kv.RwTx, g *types.Genesis) e
 // GenesisToBlock creates the genesis block from a genesis specification, computing its
 // state root from the genesis allocation alone — block 0 has no prior state, so the
 // root follows from the version map with no database.
-func GenesisToBlock(g *types.Genesis) (*types.Block, *state.IntraBlockState, error) {
+func GenesisToBlock(g *types.Genesis) (*types.Block, *state.TransactionState, error) {
 	_ = g.Alloc //nil-check
 
 	head, withdrawals := GenesisWithoutStateToBlock(g)
@@ -461,11 +454,10 @@ func genesisStateRoot(writes *state.WriteSet, vm *state.VersionMap) ([]byte, err
 }
 
 // GenesisState builds the state the genesis allocation commits to into a fresh versioned
-// IntraBlockState, returning it with the finalized write set already published to the
+// TransactionState, returning it with the finalized write set already published to the
 // state's version map.
-func GenesisState(g *types.Genesis, head *types.Header) (*state.IntraBlockState, *state.WriteSet, error) {
+func GenesisState(g *types.Genesis, head *types.Header) (*state.TransactionState, *state.WriteSet, error) {
 	statedb := state.New(state.NewNoopReader())
-	statedb.SetTxContext(0, 0)
 	statedb.SetTrace(false)
 
 	hasConstructorAllocation := false

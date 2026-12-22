@@ -97,7 +97,7 @@ func (e *feeEnv) run(t *testing.T, tx types.Transaction) (gasUsed uint64, failed
 	e.ibs.FlushWritesToVersionMap(writes)
 	e.ibs.EndTransaction()
 	e.ibs.ResetIO()
-	e.ibs.SetTxContext(e.ibs.BlockNumber(), e.ibs.TxnIndex()+1)
+	e.ibs.WithTxContext(e.ibs.BlockNumber(), e.ibs.TxnIndex()+1)
 	return res.ReceiptGasUsed, res.Failed()
 }
 

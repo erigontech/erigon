@@ -79,7 +79,7 @@ func TestReferenceGoldenBlocks(t *testing.T) {
 		t.Run(s.Name, func(t *testing.T) {
 			var genesis types.Genesis
 			require.NoError(t, json.Unmarshal(s.Genesis, &genesis))
-			l2 := *networks.Devnet.Genesis.Config.L2.(*config.L2Config)
+			l2 := *networks.Devnet.Genesis().Config.L2.(*config.L2Config)
 			l2.BlockGasLimit = genesis.GasLimit
 			genesis.Config.L2 = &l2
 			engine, err := eezrules.New(genesis.Config)

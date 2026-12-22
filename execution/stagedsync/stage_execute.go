@@ -82,29 +82,15 @@ type ExecuteBlockCfg struct {
 	syncCfg   ethconfig.Sync
 	genesis   *types.Genesis
 
-	experimentalBAL bool
-	readAheader     *exec.BlockReadAheader
+	readAheader *exec.BlockReadAheader
 	// discardCommitment runs execution without computing/persisting commitment
 	// (exec-only). Initialized from dbg.DiscardCommitment() at the stage boundary;
 	// the ephemeral single-block replay harness sets it directly since the env is
 	// read only at package init.
 	discardCommitment bool
 
-	// balSink, when set, receives the BAL derived from each executed block's
-	// VersionedIO (see ProcessBAL). Test-only seam: lets the block-replay
-	// harness capture the derived BAL for a block whose header carries no BAL
-	// hash (pre-Amsterdam), so the harness can own the pre-seed==post-output
-	// reference instead of the header.
-	balSink func(blockNum uint64, bal types.BlockAccessList)
-
 	// workers keeps the idle exec workers between calls; see ShareWorkers.
 	workers *atomic.Pointer[[]*exec.WorkerContext]
-}
-
-// SetBALSink registers a callback receiving each executed block's derived BAL.
-// Test-only.
-func (cfg *ExecuteBlockCfg) SetBALSink(sink func(blockNum uint64, bal types.BlockAccessList)) {
-	cfg.balSink = sink
 }
 
 // ShareWorkers makes cfg keep its idle exec workers in c; nil keeps cfg's own. A worker
@@ -132,7 +118,6 @@ func StageExecuteBlocksCfg(
 	blockReader dbservices.FullBlockReader,
 	genesis *types.Genesis,
 	syncCfg ethconfig.Sync,
-	experimentalBAL bool,
 	readAheader *exec.BlockReadAheader,
 ) ExecuteBlockCfg {
 	if dirs.SnapDomain == "" {
@@ -154,7 +139,6 @@ func StageExecuteBlocksCfg(
 		genesis:           genesis,
 		historyV3:         true,
 		syncCfg:           syncCfg,
-		experimentalBAL:   experimentalBAL,
 		readAheader:       readAheader,
 		discardCommitment: dbg.DiscardCommitment(),
 		workers:           new(atomic.Pointer[[]*exec.WorkerContext]),
@@ -163,9 +147,6 @@ func StageExecuteBlocksCfg(
 
 // ChainConfig returns the chain configuration.
 func (cfg ExecuteBlockCfg) ChainConfig() *chain.Config { return cfg.chainConfig }
-
-// IsExperimentalBAL returns whether experimental BAL is enabled.
-func (cfg ExecuteBlockCfg) IsExperimentalBAL() bool { return cfg.experimentalBAL }
 
 // BlockReader returns the block reader.
 func (cfg ExecuteBlockCfg) BlockReader() dbservices.FullBlockReader { return cfg.blockReader }
@@ -519,32 +500,24 @@ func savesExecProgress(execErr error, out execV3Outcome) bool {
 	return execErr == nil && out.verdict == nil
 }
 
-// renderExecOutcome converts the parallel executor's typed outcome back to the
-// stage's error contracts. Precedence is fixed by the order of the checks: an
-// operational failure (execErr) outranks a verdict, which outranks a resumable
-// boundary. A non-initial-cycle wrong trie root binary-searches the bad-block
-// unwind from the implicated block; any other verdict propagates for the caller to
-// unwind. Under badBlockHalt (in-memory fork validation), or on the initial cycle,
-// it unwinds nothing and returns the verdict unchanged.
+// renderExecOutcome gives operational errors priority over block verdicts and
+// block verdicts priority over a resumable batch boundary. Only a wrong trie
+// root outside the initial cycle and fork validation can schedule a binary-search
+// unwind to locate the bad block. For other verdicts, return a RejectedBlockError
+// only when the hash identifies the block for recovery.
 func renderExecOutcome(execErr error, out execV3Outcome, cfg ExecuteBlockCfg, s *StageState, u Unwinder, logger log.Logger) error {
 	if execErr != nil {
 		return execErr
 	}
 
 	if v := out.verdict; v != nil {
-		if errors.Is(v.err, ErrWrongTrieRoot) && !cfg.badBlockHalt && u != nil {
-			// During the initial cycle a wrong trie root is fatal: there is no fork to
-			// recover from, and handleIncorrectRootHashError can return nil (hiding the
-			// mismatch) or unwind a canonical block. Propagate it instead.
-			if !s.CurrentSyncCycle.IsInitialCycle {
-				return handleIncorrectRootHashError(v.blockNum, v.blockHash, out.applyTx, cfg, s, logger, u)
-			}
+		if !s.CurrentSyncCycle.IsInitialCycle && errors.Is(v, ErrWrongTrieRoot) && !cfg.badBlockHalt && u != nil {
+			return handleIncorrectRootHashError(v.Number, v.Hash, out.applyTx, s, logger, u)
 		}
-		// A plain invalid block propagates the error without setting a stage unwind
-		// point — the caller owns the unwind. Setting one here would leave a stale
-		// bad-block verdict that blocks a fresh canonical block at the same height
-		// from being re-executed on the next fork-choice.
-		return v.err
+		if v.Hash == (common.Hash{}) {
+			return v.Err
+		}
+		return v
 	}
 
 	if out.exhausted != nil {
@@ -578,7 +551,7 @@ func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDom
 		return err
 	}
 
-	if lvl := execLogLvl(s.SyncMode() == stages.ModeForkValidation); logger.Enabled(ctx, lvl) {
+	if lvl := execLogLvl(s.SyncMode() == stages.ModeForkValidation, log.LvlInfo); logger.Enabled(ctx, lvl) {
 		logger.Log(lvl, fmt.Sprintf("[%s] Unwind Execution", u.LogPrefix()), "from", s.BlockNumber, "to", u.UnwindPoint)
 	}
 

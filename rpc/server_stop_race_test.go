@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -47,7 +47,7 @@ func TestServeCodecRegisteredAfterStopIsClosed(t *testing.T) {
 	defer clientConn.Close()
 	done := make(chan struct{})
 	go func() {
-		server.ServeCodec(NewCodec(serverConn), 0)
+		server.ServeCodec(NewCodec(serverConn))
 		close(done)
 	}()
 

@@ -58,6 +58,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/downloader"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/kvcache"
@@ -233,9 +234,13 @@ func checkAndSetCommitmentHistoryFlag(tx kv.RwTx, dirs datadir.Dirs, cfg *ethcon
 		return nil
 	}
 	if cfg.KeepExecutionProofs != isCommitmentHistoryEnabled {
+		distanceHint := ""
+		if !isCommitmentHistoryEnabled {
+			distanceHint = " and without --prune.commitment-history.distance"
+		}
 		return fmt.Errorf(
-			"flag '--prune.experimental.include-commitment-history' mismatch: db: %v; config: %v. please restart Erigon '--prune.experimental.include-commitment-history=%v' or delete the chaindata folder: %s",
-			isCommitmentHistoryEnabled, cfg.KeepExecutionProofs, cfg.KeepExecutionProofs, dirs.Chaindata,
+			"flag '--prune.include-commitment-history' mismatch: db: %v; config: %v. restart Erigon with --prune.include-commitment-history=%v%s or delete the chaindata folder: %s",
+			isCommitmentHistoryEnabled, cfg.KeepExecutionProofs, isCommitmentHistoryEnabled, distanceHint, dirs.Chaindata,
 		)
 	}
 	if err := rawdb.WriteDBCommitmentHistoryEnabled(tx, cfg.KeepExecutionProofs); err != nil {
@@ -273,6 +278,7 @@ func New(
 	ctx context.Context,
 	stack *node.Node,
 	config *ethconfig.Config,
+	downloaderCfg *downloadercfg.Cfg,
 	logger log.Logger,
 	tracer *tracers.Tracer,
 	opts ...NewOption,
@@ -412,7 +418,7 @@ func New(
 	// are registered inside storage.Provider.Initialize (see BuildStorage
 	// call further below), not in backend.go.
 	backend.components = nodebuilder.New()
-	if err := backend.components.BuildDownloader(ctx, config.Downloader, config.Snapshot, config.Dirs, logger, stack.Config().DebugMux); err != nil {
+	if err := backend.components.BuildDownloader(ctx, downloaderCfg, config.Snapshot, config.Dirs, logger, stack.Config().DebugMux); err != nil {
 		return nil, err
 	}
 	backend.downloaderClient = backend.components.Downloader.Client
@@ -669,6 +675,7 @@ func New(
 			blockBuilderNotifyNewTxns,
 			logger,
 			direct.NewEthBackendClientDirect(backend.ethBackendRPC),
+			txpool.WithSenderCache(backend.readAheader.SenderCache()),
 		)
 		if err != nil {
 			return nil, err
@@ -759,7 +766,6 @@ func New(
 			blockReader,
 			config.Genesis,
 			config.Sync,
-			config.ExperimentalBAL,
 			backend.readAheader,
 		),
 		backend.notifications.Events,
@@ -860,7 +866,7 @@ func New(
 	pipelineStages := stageloop.NewPipelineStages(ctx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient, blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader, execWorkers)
 	backend.pipelineStagedSync = stagedsync.New(config.Sync, pipelineStages, stagedsync.PipelineUnwindOrder, stagedsync.PipelinePruneOrder, logger, stages.ModeApplyingBlocks)
 
-	validationNotifications := shards.NewNotifications(nil)
+	validationNotifications := backend.notifications.ForForkValidation()
 	validationSync := stageloop.NewInMemoryExecution(backend.sentryCtx, backend.chainDB, config, backend.sentryProvider.Client,
 		validationNotifications, blockReader, blockWriter, logger, backend.readAheader, execWorkers)
 	pipelineExecutor := execmodule.NewPipelineExecutor(backend.pipelineStagedSync, backend.chainDB, blockReader, chainConfig, backend.engine, validationSync, validationNotifications, dispatcher, logger)
@@ -1053,7 +1059,7 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 		} else {
 			enableWitnessCache, headCaptureMode = jsonrpc.WitnessCacheMode(httpRpcCfg.WitnessCacheBlocks, commitmentHistory, httpRpcCfg.WitnessCacheHeadCapture)
 			if !enableWitnessCache {
-				s.logger.Warn("[witness-cache] --witness.cache.blocks set but commitment history is disabled and --witness.cache.head-capture is off; cache disabled (restart with --prune.experimental.include-commitment-history or --witness.cache.head-capture)")
+				s.logger.Warn("[witness-cache] --witness.cache.blocks set but commitment history is disabled and --witness.cache.head-capture is off; cache disabled (restart with --witness.cache.head-capture, or sync a new datadir with --prune.include-commitment-history)")
 			}
 		}
 	}
@@ -1102,7 +1108,14 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 		})
 	}
 
+	// Clients take the open RPC port as a sign that the Engine API is ready too.
+	engineListening := make(chan struct{})
 	s.bgComponentsEg.Go(func() error {
+		select {
+		case <-engineListening:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		err := rpcdaemoncli.StartRpcServer(ctx, &httpRpcCfg, s.apiList, s.logger)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			s.logger.Error("cli.StartRpcServer error", "err", err)
@@ -1113,12 +1126,14 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 	if !config.NoEngineAPI {
 		s.bgComponentsEg.Go(func() error {
 			defer s.logger.Debug("[EngineServer] goroutine terminated")
-			err := s.engineBackendRPC.Start(ctx, &httpRpcCfg, s.chainDB, s.blockReader, s.rpcFilters, s.rpcDaemonStateCache, s.engine, s.ethRpcClient, s.miningRpcClient, s.notifications.Events)
+			err := s.engineBackendRPC.Start(ctx, &httpRpcCfg, s.chainDB, s.blockReader, s.rpcFilters, s.rpcDaemonStateCache, s.engine, s.ethRpcClient, s.miningRpcClient, s.notifications.Events, engineListening)
 			if err != nil && !errors.Is(err, context.Canceled) {
 				s.logger.Error("[EngineServer] background goroutine failed", "err", err)
 			}
 			return err
 		})
+	} else {
+		close(engineListening)
 	}
 
 	// Register the backend on the node
@@ -1327,6 +1342,11 @@ func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConf
 		agg, openErr := aggOpts.Open(ctx)
 		if openErr != nil {
 			return nil, nil, nil, nil, openErr
+		}
+		if err := state.CheckChaindataTrie(ctx, db, dirs); err != nil {
+			agg.Close()
+			allSnapshots.Close()
+			return nil, nil, nil, nil, err
 		}
 		agg.SetSnapshotBuildSema(blockSnapBuildSema)
 		agg.SetProduceMod(snConfig.Snapshot.ProduceE3)
@@ -1550,10 +1570,6 @@ func (s *Ethereum) Stop() error {
 
 	if s.execModule != nil {
 		s.execModule.Close()
-	}
-
-	if s.config.Downloader != nil {
-		_ = s.config.Downloader.CloseTorrentLogFile()
 	}
 
 	return nil

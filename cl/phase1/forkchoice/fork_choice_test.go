@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func TestOnBlockHashMismatchPreservesVerifiedPayload(t *testing.T) {
@@ -178,6 +179,30 @@ func TestOnBlockRejectsKnownInvalidPayloadWithoutRepeatingEngineCall(t *testing.
 
 	require.Error(t, store.OnBlock(context.Background(), block, true, true, false))
 	require.Error(t, store.OnBlock(context.Background(), block, true, true, false))
+}
+
+func TestOnBlockLeavesMalformedNonBlobTransactionToEngine(t *testing.T) {
+	blocks, anchorState, _ := tests.GetElectraRandom()
+	encoded, err := blocks[0].EncodeSSZ(nil)
+	require.NoError(t, err)
+	block := cltypes.NewSignedBeaconBlock(anchorState.BeaconConfig(), blocks[0].Version())
+	require.NoError(t, block.DecodeSSZ(encoded, int(blocks[0].Version())))
+	payload := block.Block.Body.ExecutionPayload
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{types.DynamicFeeTxType, 0xc0}})
+	payload.BlobGasUsed = 0
+	block.Block.Body.BlobKzgCommitments = solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48)
+	requestsHash := cltypes.ComputeExecutionRequestHash(block.Block.Body.GetExecutionRequestsList())
+	payload.BlockHash, err = payload.ComputeBlockHash(&block.Block.ParentRoot, requestsHash, nil)
+	require.NoError(t, err)
+
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	invalidTransaction := errors.New("invalid transaction")
+	engine.EXPECT().NewPayload(gomock.Any(), payload, gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(execution_client.PayloadStatusInvalidated, invalidTransaction)
+	store := newBellatrixForkChoiceStore(t, anchorState, engine)
+	store.OnTick((anchorState.GenesisTime() + block.Block.Slot*anchorState.BeaconConfig().SecondsPerSlot) * 1000)
+
+	require.ErrorIs(t, store.OnBlock(t.Context(), block, true, true, false), forkchoice.ErrBlockInvalid)
 }
 
 func TestOnBlockKnownInvalidRetryClearsOptimisticCandidate(t *testing.T) {
@@ -589,10 +614,10 @@ func TestForkChoiceChainBellatrix(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(0x511ad), rewards.Attestations)
 	// test randao mix
-	mixes := solid.NewHashVector(int(clparams.MainnetBeaconConfig.EpochsPerHistoricalVector))
-	require.True(t, store.RandaoMixes(intermediaryBlockRoot, mixes))
-	for i := 0; i < mixes.Length(); i++ {
-		require.Equal(t, mixes.Get(i), intermediaryState.RandaoMixes().Get(i), "mixes mismatch at index %d, have: %x, expected: %x", i, mixes.Get(i), intermediaryState.RandaoMixes().Get(i))
+	for i := 0; i <= int(intermediaryState.Slot()/cfg.SlotsPerEpoch); i++ {
+		mix, ok := store.RandaoMix(intermediaryBlockRoot, uint64(i))
+		require.True(t, ok)
+		require.Equal(t, intermediaryState.RandaoMixes().Get(i), mix, "mixes mismatch at index %d, have: %x, expected: %x", i, mix, intermediaryState.RandaoMixes().Get(i))
 	}
 	currentIntermediarySyncCommittee, nextIntermediarySyncCommittee, ok := store.GetSyncCommittees(cfg.SyncCommitteePeriod(store.HighestSeen()))
 	require.True(t, ok)
@@ -617,6 +642,8 @@ func TestOnBlockWithoutFullValidationRejectsBadSlashingSignature(t *testing.T) {
 	err := store.OnBlock(t.Context(), block, false, false, false)
 	require.Error(t, err, "OnBlock imported a new block with an invalid proposer-slashing signature")
 	require.ErrorContains(t, err, "signature")
+	require.Equal(t, store.AnchorSlot(), store.HighestSeen())
+	require.Equal(t, store.AnchorRoot(), store.HighestSeenRoot())
 }
 
 // A VALID forkchoice update for an optimistic head means the EL validated the head and its ancestors.
@@ -664,12 +691,22 @@ func TestHeadPayloadValidatedClearsOptimisticHeadAndAncestors(t *testing.T) {
 			require.EqualValues(t, execution_client.PayloadStatusNotValidated, payloadStatus(store, root))
 		}
 	})
-	// A VALID NewPayload marks only its own block, so a validated head can sit above a NotValidated parent.
 	t.Run("validated head above an optimistic parent", func(t *testing.T) {
-		store, _ := newStore(t, execution_client.PayloadStatusValidated, execution_client.PayloadStatusNotValidated, execution_client.PayloadStatusValidated)
+		store, _ := newStore(t, optimisticHead...)
+		headHash := blocks[2].Block.Body.ExecutionPayload.BlockHash
+		store.MarkPayloadVerified(roots[2], headHash)
 		require.EqualValues(t, execution_client.PayloadStatusNotValidated, payloadStatus(store, roots[1]))
-		store.OnHeadPayloadValidated(roots[2], blocks[2].Block.Body.ExecutionPayload.BlockHash)
+		store.OnHeadPayloadValidated(roots[2], headHash)
 		require.EqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, roots[1]))
+	})
+	// A head imported without NewPayload is not optimistic, but the EL has not validated it either.
+	t.Run("head imported without NewPayload", func(t *testing.T) {
+		store, _ := newStore(t)
+		for i, block := range blocks[:len(roots)] {
+			require.NoError(t, store.OnBlock(t.Context(), block, false, true, false), i)
+		}
+		require.False(t, store.IsRootOptimistic(roots[2]))
+		require.NotEqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, roots[2]))
 	})
 	// A VALID answer for a head the store holds as INVALIDATED contradicts it, so nothing is promoted.
 	t.Run("invalidated head", func(t *testing.T) {
@@ -688,7 +725,10 @@ func TestHeadPayloadValidatedClearsOptimisticHeadAndAncestors(t *testing.T) {
 		require.NoError(t, err)
 		fork := cltypes.NewSignedBeaconBlock(anchorState.BeaconConfig(), blocks[1].Version())
 		require.NoError(t, fork.DecodeSSZ(enc, int(blocks[1].Version())))
-		fork.Block.Body.Graffiti[0] ^= 0xff
+		payload := fork.Block.Body.ExecutionPayload
+		payload.FeeRecipient[0] ^= 0xff
+		payload.BlockHash, err = payload.ComputeBlockHash(&fork.Block.ParentRoot, common.Hash{}, nil)
+		require.NoError(t, err)
 		forkRoot, err := fork.Block.HashSSZ()
 		require.NoError(t, err)
 		require.NoError(t, store.OnBlock(t.Context(), fork, true, false, false))

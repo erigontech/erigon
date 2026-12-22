@@ -61,7 +61,7 @@ func BenchmarkERC20Transfer(b *testing.B) {
 	b.Run("transfer/100M", func(b *testing.B) {
 		b.ReportAllocs()
 		vmenv := benchConfig(b, 100_000_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		setStorage(b, statedb, addrContract, slots)
 		callOOG(b, vmenv, addrContract)
@@ -104,7 +104,7 @@ func BenchmarkERC20TransferFrom(b *testing.B) {
 	b.Run("transferFrom/100M", func(b *testing.B) {
 		b.ReportAllocs()
 		vmenv := benchConfig(b, 100_000_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		setStorage(b, statedb, addrContract, slots)
 		callOOG(b, vmenv, addrContract)
@@ -129,7 +129,7 @@ func BenchmarkERC20BalanceOf(b *testing.B) {
 	b.Run("balanceOf/100M", func(b *testing.B) {
 		b.ReportAllocs()
 		vmenv := benchConfig(b, 100_000_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		setStorage(b, statedb, addrContract, slots)
 		callOOG(b, vmenv, addrContract)
@@ -167,7 +167,7 @@ func BenchmarkERC20BatchTransfers(b *testing.B) {
 			// Each transfer ~= 2 SLOAD + 2 SSTORE
 			gas := uint64(n)*30_000 + 100_000
 			vmenv := benchConfig(b, gas)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			setStorage(b, statedb, addrContract, slots)
 			callComplete(b, vmenv, addrContract, nil)

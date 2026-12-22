@@ -39,7 +39,7 @@ type postProcessor struct {
 	fail int
 }
 
-func (p *postProcessor) PostProcessTx(_ *chain.Config, _ *state.IntraBlockState, txs types.Transactions, i int) error {
+func (p *postProcessor) PostProcessTx(_ *chain.Config, _ *state.TransactionState, txs types.Transactions, i int) error {
 	p.ran = append(p.ran, i)
 	if i == p.fail {
 		return errPostProcess

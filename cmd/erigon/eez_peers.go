@@ -187,5 +187,5 @@ func followerChain(ctx context.Context, dirs datadir.Dirs, e *ethconfig.Config, 
 	if e.Genesis == nil {
 		return nil, false, nil
 	}
-	return e.Genesis.Config, e.Genesis == spec.Genesis, nil
+	return e.Genesis.Config, e.Genesis == spec.Genesis(), nil
 }

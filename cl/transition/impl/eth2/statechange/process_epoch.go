@@ -19,6 +19,7 @@ package statechange
 import (
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -31,9 +32,13 @@ func GetUnslashedIndiciesSet(cfg *clparams.BeaconChainConfig, previousEpoch uint
 		flagsUnslashedIndiciesSet[i] = make([]bool, validatorSet.Length())
 	}
 
-	for validatorIndex := range validatorSet.Length() {
+	for validatorIndex, validator := range validatorSet.All(0, validatorSet.Length()) {
+		if !validator.Active(previousEpoch) || validator.Slashed() {
+			continue
+		}
+		participation := cltypes.ParticipationFlags(previousEpochParticipation.Get(validatorIndex))
 		for i := range weights {
-			flagsUnslashedIndiciesSet[i][validatorIndex] = state.IsUnslashedParticipatingIndex(validatorSet, previousEpochParticipation, previousEpoch, uint64(validatorIndex), i)
+			flagsUnslashedIndiciesSet[i][validatorIndex] = participation.HasFlag(i)
 		}
 	}
 
@@ -43,11 +48,7 @@ func GetUnslashedIndiciesSet(cfg *clparams.BeaconChainConfig, previousEpoch uint
 // ProcessEpoch process epoch transition.
 func ProcessEpoch(s abstract.BeaconState) error {
 	defer monitor.ObserveElaspedTime(monitor.EpochProcessingTime).End()
-	eligibleValidators := state.EligibleValidatorsIndicies(s)
-	var unslashedIndiciesSet [][]bool
-	if s.Version() >= clparams.AltairVersion {
-		unslashedIndiciesSet = GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
-	}
+	eligibleValidators, unslashedIndiciesSet := state.EligibleValidatorsAndParticipation(s)
 	if err := ProcessJustificationBitsAndFinality(s, unslashedIndiciesSet); err != nil {
 		return err
 	}
@@ -62,15 +63,18 @@ func ProcessEpoch(s abstract.BeaconState) error {
 		return err
 	}
 
-	if err := ProcessRegistryUpdates(s); err != nil {
+	candidates, err := processEpochRegistryUpdates(s)
+	if err != nil {
 		return err
 	}
 
-	if err := ProcessSlashings(s); err != nil {
+	if err := processSlashings(s, candidates); err != nil {
 		return err
 	}
 
-	ProcessEth1DataReset(s)
+	if !s.Version().IsHezeLineage() {
+		ProcessEth1DataReset(s)
+	}
 	if s.Version() >= clparams.ElectraVersion {
 		if err := ProcessPendingDeposits(s); err != nil {
 			return err
@@ -109,6 +113,8 @@ func ProcessEpoch(s abstract.BeaconState) error {
 		if err := ProcessParticipationFlagUpdates(s); err != nil {
 			return err
 		}
+	}
+	if s.Version().HasSyncCommittee() {
 		if err := ProcessSyncCommitteeUpdate(s); err != nil {
 			return err
 		}

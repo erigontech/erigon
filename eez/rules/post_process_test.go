@@ -47,7 +47,7 @@ type creditingEngine struct {
 	credited accounts.Address
 }
 
-func (e creditingEngine) PostProcessTx(_ *chain.Config, ibs *state.IntraBlockState, _ types.Transactions, _ int) error {
+func (e creditingEngine) PostProcessTx(_ *chain.Config, ibs *state.TransactionState, _ types.Transactions, _ int) error {
 	return ibs.AddBalance(e.credited, *uint256.NewInt(7), tracing.BalanceChangeUnspecified)
 }
 
@@ -69,7 +69,7 @@ func TestPostProcessorKeepsAccount(t *testing.T) {
 		credited:                  {Code: []byte{byte(vm.STOP)}, Nonce: 5, Balance: uint256.NewInt(1).ToBig()},
 		reader:                    {Code: code},
 	})
-	engine, err := eezrules.New(c.spec.Genesis.Config)
+	engine, err := eezrules.New(c.spec.Genesis().Config)
 	require.NoError(t, err)
 	withEngine := execmoduletester.WithEngine(creditingEngine{Engine: engine, credited: accounts.InternAddress(credited)})
 

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
@@ -60,6 +61,12 @@ type Query struct {
 	Headers  dbservices.HeaderReader
 	Txns     dbservices.TxnReader
 	Receipts *receipts.Generator
+	// Block, when set, reads a block in place of Headers: its header and, when
+	// read whole, the block, whose transactions then come from it.
+	Block func(ctx context.Context, tx kv.TemporalTx, number uint64) (*types.Header, *types.Block, error)
+	// TxnHashes, when set, returns the cached transaction hashes of a block,
+	// nil when it has none.
+	TxnHashes func(blockHash common.Hash) []common.Hash
 }
 
 // Logs returns the logs of blocks [begin, end] that match crit, in order.
@@ -76,6 +83,9 @@ func (q *Query) Logs(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, b
 	defer it.Close()
 
 	var header *types.Header
+	var block *types.Block
+	var txnHashes []common.Hash
+	var cacheable bool
 	for it.HasNext() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -85,12 +95,14 @@ func (q *Query) Logs(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, b
 			return nil, err
 		}
 		if blockNumChanged {
-			if header, err = q.Headers.HeaderByNumber(ctx, tx, blockNum); err != nil {
+			if header, block, err = q.header(ctx, tx, blockNum); err != nil {
 				return nil, err
 			}
-			if header == nil {
-				return nil, &MissingError{Block: blockNum, TxIndex: -1}
+			txnHashes = nil
+			if q.TxnHashes != nil {
+				txnHashes = q.TxnHashes(header.Hash())
 			}
+			cacheable = q.Receipts.ReceiptCacheable(ctx, tx, header)
 		}
 		if isSystemTxn {
 			continue
@@ -102,17 +114,25 @@ func (q *Query) Logs(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, b
 			}
 			continue
 		}
-		r, ok, err := q.Receipts.PersistedReceipt(ctx, tx, header, txIndex, txNum)
+		var txn types.Transaction
+		var txnHash common.Hash
+		if txIndex >= 0 && txIndex < len(txnHashes) {
+			txnHash = txnHashes[txIndex]
+		} else if block != nil {
+			if txn, err = q.txn(ctx, tx, blockNum, txIndex, block); err != nil {
+				return nil, err
+			}
+			txnHash = txn.Hash()
+		}
+		r, ok, err := q.Receipts.PersistedReceipt(ctx, tx, header, txIndex, txNum, txnHash, cacheable)
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
-			var txn types.Transaction
-			if txn, ok, err = q.Txns.TxnByIdxInBlock(ctx, tx, blockNum, txIndex); err != nil {
-				return nil, err
-			}
-			if !ok {
-				return nil, &MissingError{Block: blockNum, TxIndex: txIndex}
+			if txn == nil {
+				if txn, err = q.txn(ctx, tx, blockNum, txIndex, block); err != nil {
+					return nil, err
+				}
 			}
 			if r, err = q.Receipts.GetReceipt(ctx, cfg, tx, header, txn, txIndex, txNum, nil); err != nil {
 				return nil, err
@@ -123,6 +143,31 @@ func (q *Query) Logs(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, b
 		}
 	}
 	return logs, nil
+}
+
+func (q *Query) header(ctx context.Context, tx kv.TemporalTx, number uint64) (header *types.Header, block *types.Block, err error) {
+	if q.Block != nil {
+		header, block, err = q.Block(ctx, tx, number)
+	} else {
+		header, err = q.Headers.HeaderByNumber(ctx, tx, number)
+	}
+	if err == nil && header == nil {
+		err = &MissingError{Block: number, TxIndex: -1}
+	}
+	return header, block, err
+}
+
+// txn returns the transaction at index of block number, from block when set.
+func (q *Query) txn(ctx context.Context, tx kv.TemporalTx, number uint64, index int, block *types.Block) (types.Transaction, error) {
+	if block == nil {
+		txn, ok, err := q.Txns.TxnByIdxInBlock(ctx, tx, number, index)
+		if err != nil || ok {
+			return txn, err
+		}
+	} else if index >= 0 && index < len(block.Transactions()) {
+		return block.Transactions()[index], nil
+	}
+	return nil, &MissingError{Block: number, TxIndex: index}
 }
 
 // AppendLogs appends the receiptLogs that match filter to logs; a positive

@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/diagnostics/syscheck"
 	"github.com/erigontech/erigon/eez"
 	eezrpc "github.com/erigontech/erigon/eez/rpc"
+	"github.com/erigontech/erigon/execution/types"
 	erigoncli "github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/debug"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -78,6 +79,7 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 
 	syscheck.CheckKernelAllocationHints(ctx, logger)
 	go crypto.PrefaultKeccakCache()
+	go types.PrefaultSenderCache()
 
 	debugMux := cmp.Or(metricsMux, pprofMux)
 
@@ -104,7 +106,7 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 		return err
 	}
 
-	ethCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
+	ethCfg, downloaderCfg := node.NewEthConfigUrfave(ctx, cliCtx, nodeCfg, logger)
 	var eezAPI *eezrpc.API
 	var l2NodeCfg *nodecfg.Config
 	var l2EthCfg *ethconfig.Config
@@ -130,7 +132,7 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 		}
 	}
 
-	ethNode, err := node.New(ctx, nodeCfg, ethCfg, logger, tracer)
+	ethNode, err := node.New(ctx, nodeCfg, ethCfg, downloaderCfg, logger, tracer)
 	if err != nil {
 		log.Error("Erigon startup", "err", err)
 		return err

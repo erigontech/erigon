@@ -66,7 +66,7 @@ type Draft struct {
 	reads      *reads
 	blockHash  func(uint64) (common.Hash, error)
 	chainRules *chain.Rules
-	ibs        *state.IntraBlockState
+	ibs        *state.TransactionState
 	gp         *core.GasPool
 	gasUsed    core.GasUsed
 	txs        []types.Transaction
@@ -84,7 +84,7 @@ func NewDraft(config *chain.Config, engine rules.Engine, header *types.Header, p
 	blockCtx := core.NewEVMBlockContext(d.header, d.blockHash, engine, accounts.InternAddress(d.header.Coinbase), config)
 	d.chainRules = blockCtx.Rules(config)
 	d.gp = new(core.GasPool).AddGas(header.GasLimit).AddBlobGas(config.GetMaxBlobGasPerBlock(header.Time))
-	d.ibs.SetTxContext(d.header.Number.Uint64(), -1)
+	d.ibs.WithTxContext(d.header.Number.Uint64(), -1)
 	err := core.InitializeBlockExecutionWithHash(engine, pre.Headers, d.header, config, d.ibs, log.Root(), nil, d.blockHash)
 	// A system call that failed to read is not reported by the engine.
 	if err = errors.Join(r.failed(), err); err != nil {
@@ -98,12 +98,12 @@ func NewDraft(config *chain.Config, engine rules.Engine, header *types.Header, p
 
 // endTx ends the transaction ibs ran, publishing its writes to the version
 // map, and moves ibs to the next transaction, which reads them.
-func endTx(ibs *state.IntraBlockState, rules *chain.Rules) error {
+func endTx(ibs *state.TransactionState, rules *chain.Rules) error {
 	ibs.EndTransaction()
 	if err := receipts.EndTx(ibs, rules, nil); err != nil {
 		return err
 	}
-	ibs.SetTxContext(ibs.BlockNumber(), ibs.TxnIndex()+1)
+	ibs.WithTxContext(ibs.BlockNumber(), ibs.TxnIndex()+1)
 	return nil
 }
 

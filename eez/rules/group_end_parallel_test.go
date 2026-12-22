@@ -61,10 +61,10 @@ func newGroupEndChain(t *testing.T, alloc types.GenesisAlloc) *groupEndChain {
 	prevWorkers := ethconfig.Defaults.Sync.ExecWorkerCount
 	t.Cleanup(func() { ethconfig.Defaults.Sync.ExecWorkerCount = prevWorkers })
 	spec := networks.Chiado699169
-	genesis := *spec.Genesis
+	genesis := *spec.Genesis()
 	genesis.Alloc = maps.Clone(genesis.Alloc)
 	maps.Copy(genesis.Alloc, alloc)
-	spec.Genesis = &genesis
+	spec.Genesis = func() *types.Genesis { return &genesis }
 	return &groupEndChain{t: t, spec: spec}
 }
 
@@ -96,17 +96,16 @@ func (c *groupEndChain) nativeTx(selector [4]byte, value uint64) types.Transacti
 	return tx
 }
 
-// serial builds block 1 with txs and coinbase with one worker,
-// unless opts ask for block access lists.
-func (c *groupEndChain) serial(coinbase common.Address, txs []types.Transaction, opts ...execmoduletester.Option) (*deriver.ExecChain, *types.BlockWithReceipts) {
-	_, chain, built := c.build(coinbase, txs, opts...)
+// serial builds block 1 with txs and coinbase with one worker.
+func (c *groupEndChain) serial(coinbase common.Address, txs []types.Transaction) (*deriver.ExecChain, *types.BlockWithReceipts) {
+	_, chain, built := c.build(coinbase, txs)
 	return chain, built
 }
 
 // build is serial with the tester holding the chain.
-func (c *groupEndChain) build(coinbase common.Address, txs []types.Transaction, opts ...execmoduletester.Option) (*execmoduletester.ExecModuleTester, *deriver.ExecChain, *types.BlockWithReceipts) {
+func (c *groupEndChain) build(coinbase common.Address, txs []types.Transaction) (*execmoduletester.ExecModuleTester, *deriver.ExecChain, *types.BlockWithReceipts) {
 	ethconfig.Defaults.Sync.ExecWorkerCount = 1
-	m, chain := derivertest.NewL2Of(c.t, c.spec, opts...)
+	m, chain := derivertest.NewL2Of(c.t, c.spec)
 	parent, err := chain.HeaderByNumber(c.t.Context(), 0)
 	require.NoError(c.t, err)
 	built, err := chain.Extend(c.t.Context(), parent, deriver.HeaderInputs{
@@ -319,9 +318,8 @@ func TestGroupEndBurnRevalidatesReaders(t *testing.T) {
 	}
 }
 
-// TestGroupEndBurnBlockAccessList checks that building block access lists,
-// which makes assembly run on a versioned state, leaves the assembled block
-// unchanged, and that parallel import derives the access list assembly built.
+// TestGroupEndBurnBlockAccessList checks that parallel import derives the
+// access list that rederiving the block from history gives.
 func TestGroupEndBurnBlockAccessList(t *testing.T) {
 	cases := make([]groupEndCase, 0, 13)
 	for _, tc := range afterFeesCases() {
@@ -347,34 +345,29 @@ func TestGroupEndBurnBlockAccessList(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newGroupEndChain(t, tc.alloc)
-			_, plain := c.serial(tc.coinbase, tc.txs(c))
-			m, _, built := c.build(tc.coinbase, tc.txs(c), execmoduletester.WithExperimentalBAL())
-			require.Equal(t, plain.Block.Hash(), built.Block.Hash(), "assembled with block access lists")
-			require.NotEmpty(t, built.BlockAccessList)
-
-			t.Run("rederived", func(t *testing.T) {
-				var vio *state.VersionedIO
-				require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-					start, err := m.BlockReader.TxnumReader().Min(t.Context(), tx, 1)
-					if err != nil {
-						return err
-					}
-					vio, err = bal.RederiveFromHistory(t.Context(), m.ChainConfig, m.Engine, m.BlockReader, tx, built.Block, start, log.New())
+			m, _, built := c.build(tc.coinbase, tc.txs(c))
+			var vio *state.VersionedIO
+			require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+				start, err := m.BlockReader.TxnumReader().Min(t.Context(), tx, 1)
+				if err != nil {
 					return err
-				}))
-				require.Equal(t, built.BlockAccessList.DebugString(), vio.AsBlockAccessList().DebugString())
-			})
+				}
+				vio, err = bal.RederiveFromHistory(t.Context(), m.ChainConfig, m.Engine, m.BlockReader, tx, built.Block, start, log.New())
+				return err
+			}))
+			want := vio.AsBlockAccessList()
+			require.NotEmpty(t, want)
 
 			for _, workers := range []int{1, 2, 4, 8} {
 				t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
 					var derived atomic.Pointer[types.BlockAccessList]
-					c.parallel(t, workers, built.Block, execmoduletester.WithExperimentalBAL(), execmoduletester.WithBALSink(func(number uint64, bal types.BlockAccessList) {
+					c.parallel(t, workers, built.Block, execmoduletester.WithBALSink(func(number uint64, bal types.BlockAccessList) {
 						if number == 1 {
 							derived.Store(&bal)
 						}
 					}))
 					require.NotNil(t, derived.Load())
-					require.Equal(t, built.BlockAccessList.DebugString(), derived.Load().DebugString())
+					require.Equal(t, want.DebugString(), derived.Load().DebugString())
 				})
 			}
 		})

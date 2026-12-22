@@ -65,7 +65,7 @@ func siblingHashes(block *types.Block, res *Result, prefixes []int) ([]common.Ha
 	// The tries and the bloom take each transaction and its receipt once, in
 	// order: each root rehashes only the paths the prefix adds.
 	txs := block.Transactions()
-	txTrie, receiptTrie := trie.NewInMemoryTrieRLPEncoded(nil), trie.NewInMemoryTrieRLPEncoded(nil)
+	txTrie, receiptTrie := trie.NewTestRLPTrie(common.Hash{}), trie.NewTestRLPTrie(common.Hash{})
 	var bloom types.Bloom
 	var buf bytes.Buffer
 	var key []byte

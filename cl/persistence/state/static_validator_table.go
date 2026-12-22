@@ -54,7 +54,7 @@ type StaticValidator struct {
 
 // NewStaticValidatorFromValidator creates a new StaticValidator from a given Validator and Slot,
 // initializing the fields with the current state of the Validator at the given Slot.
-func NewStaticValidatorFromValidator(v solid.Validator, slot uint64) *StaticValidator {
+func NewStaticValidatorFromValidator(v solid.ValidatorView, slot uint64) *StaticValidator {
 	return &StaticValidator{
 		// Initializes each field with the current state of the validator.
 		publicKeys:            []staticValidatorField[common.Bytes48]{{slot, v.PublicKey()}},
@@ -273,9 +273,14 @@ type staticValidatorField[V any] struct {
 // StaticValidatorTable is a structure to manage a collection of StaticValidators.
 // It is used for tracking multiple validators and their state changes.
 type StaticValidatorTable struct {
-	validatorTable []*StaticValidator
-	slot           uint64
-	sync           sync.RWMutex // Mutex for safe concurrent access.
+	validatorTable        []*StaticValidator
+	slot                  uint64
+	replayDisabled        bool
+	archiveStatesDisabled bool
+	sync                  sync.RWMutex // Mutex for safe concurrent access.
+	// repairPending is set by the startup load, whose slot comes from the persisted progress rather than
+	// from a replay, and cleared once the replay moves the table.
+	repairPending bool
 }
 
 // NewStaticValidatorTable creates a new instance of StaticValidatorTable.
@@ -285,7 +290,15 @@ func NewStaticValidatorTable() *StaticValidatorTable {
 	}
 }
 
-func (s *StaticValidatorTable) AddValidator(v solid.Validator, validatorIndex, slot uint64) error {
+func (s *StaticValidatorTable) SetReplayEnabled(enabled bool) {
+	s.replayDisabled = !enabled
+}
+
+func (s *StaticValidatorTable) ReplayEnabled() bool {
+	return !s.replayDisabled
+}
+
+func (s *StaticValidatorTable) AddValidator(v solid.ValidatorView, validatorIndex, slot uint64) error {
 	s.sync.Lock()
 	defer s.sync.Unlock()
 	// Idempotency is by index, not slot: guarding on slot leaves a table restored
@@ -379,6 +392,45 @@ func (s *StaticValidatorTable) AddWithdrawableEpoch(validatorIndex, slot uint64,
 	return nil
 }
 
+var (
+	// ErrValidatorTableBehind reports a slot the table will reach once the replay finishes.
+	ErrValidatorTableBehind = errors.New("static validator table is still replaying")
+	// ErrValidatorTableHistoryDisabled reports a slot the table never covers because
+	// the datadir does not retain history.
+	ErrValidatorTableHistoryDisabled = errors.New("static validator table does not retain history")
+	// ErrValidatorTableTruncated reports a table shorter than the canonical validator
+	// set for a slot it claims to cover.
+	ErrValidatorTableTruncated = errors.New("static validator table is truncated")
+	// ErrValidatorTableRepairPending accompanies ErrValidatorTableTruncated while the replay
+	// has not yet moved the table set by the startup load.
+	ErrValidatorTableRepairPending = errors.New("static validator table repair is pending")
+)
+
+func (s *StaticValidatorTable) CopyValidatorsAtSlot(slot, length uint64, limit int, progressive bool) (*solid.ValidatorSet, error) {
+	s.sync.RLock()
+	defer s.sync.RUnlock()
+	if s.archiveStatesDisabled || slot > s.slot && s.replayDisabled {
+		return nil, fmt.Errorf("%w at slot %d", ErrValidatorTableHistoryDisabled, slot)
+	}
+	if slot > s.slot {
+		return nil, fmt.Errorf("static validator table does not yet cover slot %d: %w", slot, ErrValidatorTableBehind)
+	}
+	if uint64(len(s.validatorTable)) < length {
+		err := fmt.Errorf("%w at slot %d: have %d validators, want %d", ErrValidatorTableTruncated, slot, len(s.validatorTable), length)
+		if s.repairPending && !s.replayDisabled {
+			err = fmt.Errorf("%w: %w", err, ErrValidatorTableRepairPending)
+		}
+		return nil, err
+	}
+	out := solid.NewValidatorSetWithLength(limit, int(length), progressive)
+	scratch := solid.NewValidator()
+	for i, validator := range s.validatorTable[:length] {
+		validator.ToValidator(scratch, slot)
+		out.Set(i, scratch)
+	}
+	return out, nil
+}
+
 func (s *StaticValidatorTable) ForEach(fn func(validatorIndex uint64, validator *StaticValidator) bool) {
 	s.sync.RLock()
 	defer s.sync.RUnlock()
@@ -395,6 +447,7 @@ func (s *StaticValidatorTable) SetSlot(slot uint64) {
 	defer s.sync.Unlock()
 	s.resetTable(slot)
 	s.slot = slot
+	s.repairPending = false
 }
 
 func (s *StaticValidatorTable) resetTable(slot uint64) {

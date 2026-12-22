@@ -36,7 +36,7 @@ var Devnet = chainspec.Spec{
 	Name:             "eez-devnet",
 	GenesisHash:      common.HexToHash("0x82b48e879f564e9831266af0638edc8e1687d72567b07c10d256d5c652fdec35"),
 	GenesisStateRoot: common.HexToHash("0x7d55b3e3b358507b006d2ab73e347e939985d126be7eb865f29e0c49d4988517"),
-	Genesis: mustGenesis(devnetGenesis, &config.L2Config{
+	Genesis: decoded(mustGenesis(devnetGenesis, &config.L2Config{
 		RollupID:            1,
 		L1ChainID:           7331,
 		Registry:            common.HexToAddress("0x5fbdb2315678afecb367f032d93f642f64180aa3"),
@@ -44,7 +44,7 @@ var Devnet = chainspec.Spec{
 		BlockInterval:       2,
 		L1BlockTime:         12,
 		BlockGasLimit:       30_000_000,
-	}),
+	})),
 }
 
 // devnetGenesis is genesis.json of eez-association/eez-rollup0 at
@@ -60,7 +60,7 @@ var Chiado699169 = chainspec.Spec{
 	Name:             "eez-chiado",
 	GenesisHash:      common.HexToHash("0x283b471b65276c23867b5351fe1973fc9438310d865b6f833d1cd6666478ccb0"),
 	GenesisStateRoot: common.HexToHash("0x2e09b0500a7fc5d147f7a4ec7f3fa8b447cb89b131585689f8625e0556fab321"),
-	Genesis: mustRollupXGenesis(chiado699169Genesis, &config.L2Config{
+	Genesis: decoded(mustRollupXGenesis(chiado699169Genesis, &config.L2Config{
 		RollupID:            2,
 		L1ChainID:           10200,
 		Registry:            common.HexToAddress("0x6258189d3a04eb31a196a8931077dfe001a9f6fd"),
@@ -68,7 +68,7 @@ var Chiado699169 = chainspec.Spec{
 		BlockInterval:       1,
 		L1BlockTime:         5,
 		BlockGasLimit:       config.RollupXBlockGasLimit,
-	}),
+	})),
 }
 
 // Chiado916969 is eez.asuscomm.com, rollup 4 of a registry it shares on
@@ -79,7 +79,7 @@ var Chiado916969 = chainspec.Spec{
 	Name:             "eez-chiado-asus",
 	GenesisHash:      common.HexToHash("0xbb9e52d97581ec62134cdfd6a4c21330de6002557f66fb8bd49b3e2f800d80ae"),
 	GenesisStateRoot: common.HexToHash("0x0b4679c7fa435b5f542d605212abb50165397164ae0aa43badf21e2fae7f8549"),
-	Genesis: mustRollupXGenesis(chiado916969Genesis, &config.L2Config{
+	Genesis: decoded(mustRollupXGenesis(chiado916969Genesis, &config.L2Config{
 		RollupID:            4,
 		L1ChainID:           10200,
 		Registry:            common.HexToAddress("0x3b1d212f8f352c2d9334733aa31cf7546f15c239"),
@@ -87,7 +87,7 @@ var Chiado916969 = chainspec.Spec{
 		BlockInterval:       1,
 		L1BlockTime:         5,
 		BlockGasLimit:       config.RollupXBlockGasLimit,
-	}),
+	})),
 }
 
 // Chiado699069 is eez.dev until 2026-10-28, the eez-rollupX v0.0.1 network
@@ -96,7 +96,7 @@ var Chiado699069 = chainspec.Spec{
 	Name:             "eez-chiado-699069",
 	GenesisHash:      common.HexToHash("0x05227a1af51a988231b625b276c6b29594f0a93090efd93463934cd1bf6e606e"),
 	GenesisStateRoot: common.HexToHash("0x8255029550a16e602838f463ca67bfc560ff9841d576905e2412844de258c18e"),
-	Genesis: mustRollupXGenesis(chiado699069Genesis, &config.L2Config{
+	Genesis: decoded(mustRollupXGenesis(chiado699069Genesis, &config.L2Config{
 		RollupID:            1,
 		L1ChainID:           10200,
 		Registry:            common.HexToAddress("0x96d6617629b90bdf275dd1d4888170ad5266fa33"),
@@ -104,7 +104,7 @@ var Chiado699069 = chainspec.Spec{
 		BlockInterval:       1,
 		L1BlockTime:         5,
 		BlockGasLimit:       config.RollupXBlockGasLimit,
-	}),
+	})),
 }
 
 // Chiado906969 is eez.asuscomm.com until 2026-10-28, the eez-rollupX v0.0.1
@@ -114,7 +114,7 @@ var Chiado906969 = chainspec.Spec{
 	Name:             "eez-chiado-906969",
 	GenesisHash:      common.HexToHash("0x10c9ab15fb55a85ca101320e9bf842a67946704b36b98f5ae18ecac8ba8ffcd5"),
 	GenesisStateRoot: common.HexToHash("0xc0082ef15873213ec8a9217c0bfd503c0058dd73422c8e318cc98625f0ebac5e"),
-	Genesis: mustRollupXGenesis(chiado906969Genesis, &config.L2Config{
+	Genesis: decoded(mustRollupXGenesis(chiado906969Genesis, &config.L2Config{
 		RollupID:            1,
 		L1ChainID:           10200,
 		Registry:            common.HexToAddress("0x3c81284dae576d5152c9ca290668537618c44e5e"),
@@ -122,7 +122,7 @@ var Chiado906969 = chainspec.Spec{
 		BlockInterval:       1,
 		L1BlockTime:         5,
 		BlockGasLimit:       config.RollupXBlockGasLimit,
-	}),
+	})),
 }
 
 // Mainnet is mainnet.eez.dev, the eez-rollupX network on Ethereum. Its
@@ -132,7 +132,7 @@ var Mainnet = chainspec.Spec{
 	Name:             "eez-mainnet",
 	GenesisHash:      common.HexToHash("0xb8d94a6bdaee075d59df35f5577825944f7804dd8cb33c036832ed9daa1309e0"),
 	GenesisStateRoot: common.HexToHash("0x162938959b86e35ccd215f51c57501ab39db5688dd3553fcb0586075e176eef0"),
-	Genesis: mustRollupXGenesis(ethereum696990Genesis, &config.L2Config{
+	Genesis: decoded(mustRollupXGenesis(ethereum696990Genesis, &config.L2Config{
 		RollupID:            1,
 		L1ChainID:           1,
 		Registry:            common.HexToAddress("0x4b2760f84b83d6b3829e30a7573b0172b6d6402c"),
@@ -140,7 +140,7 @@ var Mainnet = chainspec.Spec{
 		BlockInterval:       2,
 		L1BlockTime:         12,
 		BlockGasLimit:       config.RollupXBlockGasLimit,
-	}),
+	})),
 }
 
 // chiado699169Genesis and chiado916969Genesis are rebuilt from the state
@@ -177,8 +177,14 @@ var all = []*chainspec.Spec{&Devnet, &Chiado699169, &Chiado916969, &Chiado699069
 
 func init() {
 	for _, spec := range all {
-		spec.Config = spec.Genesis.Config
+		spec.Config = spec.Genesis().Config
 	}
+}
+
+// decoded returns g as a chain spec's genesis; the EEZ genesis files are small
+// enough to decode at start.
+func decoded(g *types.Genesis) func() *types.Genesis {
+	return func() *types.Genesis { return g }
 }
 
 var registerOnce sync.Once

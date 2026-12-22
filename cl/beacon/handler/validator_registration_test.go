@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -31,7 +32,7 @@ import (
 )
 
 func TestPostEthV1ValidatorPreparation(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, vp := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	_, _, _, _, _, handler, _, _, _, vp := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	server := httptest.NewServer(handler.mux)
 	defer server.Close()
 	req := []ValidatorPreparationPayload{
@@ -61,4 +62,18 @@ func TestPostEthV1ValidatorPreparation(t *testing.T) {
 
 	require.Equal(t, common.Address{1}, a1)
 	require.Equal(t, common.Address{2}, a2)
+}
+
+func TestPostEthV1ValidatorPreparationAcceptsFieldNamesInAnyCase(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, vp := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/prepare_beacon_proposer",
+		strings.NewReader(`[{"Validator_Index":"1","Fee_Recipient":"0x0100000000000000000000000000000000000000"}]`))
+
+	handler.mux.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	feeRecipient, found := vp.GetFeeRecipient(1)
+	require.True(t, found)
+	require.Equal(t, common.Address{1}, feeRecipient)
 }

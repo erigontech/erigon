@@ -176,7 +176,7 @@ func TestAttesterConfigL2Section(t *testing.T) {
 	require.NoError(t, err)
 	var genesis map[string]any
 	require.NoError(t, json.Unmarshal(raw, &genesis))
-	l2 := networks.Devnet.Genesis.Config.L2
+	l2 := networks.Devnet.Genesis().Config.L2
 	genesis["config"].(map[string]any)["l2"] = l2
 	raw, err = json.Marshal(genesis)
 	require.NoError(t, err)

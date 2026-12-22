@@ -34,7 +34,8 @@ const (
 	// maxPendingGloasSidecars caps the number of sidecars queued for later processing
 	maxPendingGloasSidecars = 4096
 	// maxPendingGloasVerificationsPerPass bounds the KZG work of one retry pass: the columns of one mainnet block.
-	maxPendingGloasVerificationsPerPass = 128
+	// It equals the relay burst limit, so the relay queue can hold the relays of a whole pass.
+	maxPendingGloasVerificationsPerPass = gossipmgr.RelayQueueSize
 )
 
 var (
@@ -109,6 +110,9 @@ type dataColumnSidecarService struct {
 	expectedProposer     func(ctx context.Context, parentRoot common.Hash, parentSlot, slot uint64) (uint64, error)
 	ctx                  context.Context
 	backgroundWrites     chan struct{}
+	// startELColumnsImport, when set, is called with each accepted Fulu column, so the block's columns can be built
+	// from the EL's blobs before the block arrives.
+	startELColumnsImport func(context.Context, *cltypes.DataColumnSidecar)
 
 	// Key by the full sidecar root so an unverified candidate cannot suppress
 	// another candidate for the same block and column.
@@ -117,6 +121,8 @@ type dataColumnSidecarService struct {
 	// verificationsLeft and bannedInPass are only used by the queue's processing goroutine.
 	verificationsLeft int
 	bannedInPass      map[peer.ID]struct{}
+	relayDeadlines    map[common.Hash]time.Time
+	relaysLeft        int
 }
 
 // seenSidecarKey is used for Fulu (pre-GLOAS) seen tracking
@@ -205,7 +211,8 @@ func NewDataColumnSidecarService(
 			limit: pendingGloasSidecarQuota(cfg),
 			used:  make(map[pendingSidecarSource]int),
 		},
-		bannedInPass: make(map[peer.ID]struct{}),
+		bannedInPass:   make(map[peer.ID]struct{}),
+		relayDeadlines: make(map[common.Hash]time.Time),
 	}
 	s.expectedProposer = newExpectedProposers(ctx, cfg, forkChoice, syncDataManager).get
 	s.pendingGloasSidecars = s.newPendingGloasSidecarQueue(ctx)
@@ -230,9 +237,12 @@ func (s *dataColumnSidecarService) newPendingGloasSidecarQueue(ctx context.Conte
 			q.beforePass = func() {
 				s.verificationsLeft = maxPendingGloasVerificationsPerPass
 				clear(s.bannedInPass)
+				s.relaysLeft = gossipmgr.RelayQueueSize
 			}
-			q.onRemoved = func(_ common.Hash, pending pendingGloasSidecar) {
-				if pending.source.known() {
+			q.onRemoved = func(root common.Hash, pending pendingGloasSidecar) {
+				if _, waiting := s.relayDeadlines[root]; waiting {
+					delete(s.relayDeadlines, root)
+				} else if pending.source.known() {
 					s.pendingQuota.release(pending.source)
 				}
 			}
@@ -302,11 +312,6 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return fmt.Errorf("failed to get block root: %w", err)
 	}
 
-	store, err := s.shouldStore(blockHeader.Slot, blockRoot, msg.Index)
-	if err != nil {
-		return err
-	}
-
 	blobParameters := s.cfg.GetBlobParameters(blockHeader.Slot / s.cfg.SlotsPerEpoch)
 	if msg.Column.Len() > int(blobParameters.MaxBlobsPerBlock) {
 		log.Warn("invalid column sidecar length", "blockRoot", blockRoot, "columnIndex", msg.Index, "columnLen", msg.Column.Len())
@@ -341,17 +346,19 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return ErrIgnore
 	}
 
+	// [IGNORE] The sidecar's block's parent has been seen. Checked before the signature: the signature does not cover
+	// the column, so one signed header with an unknown parent could be sent with any number of columns, each one
+	// verified and then ignored without a score penalty.
+	parentHeader, ok := s.forkChoice.GetHeader(blockHeader.ParentRoot)
+	if !ok {
+		return ErrIgnore
+	}
+
 	// [REJECT] The proposer signature is valid
 	if pass, err := s.verifyProposerSignature(blockHeader.ProposerIndex, msg.SignedBlockHeader); err != nil {
 		return fmt.Errorf("invalid proposer signature for data column sidecar: %w", err)
 	} else if !pass {
 		return errors.New("invalid proposer signature for data column sidecar")
-	}
-
-	// [IGNORE] The sidecar's block's parent has been seen
-	parentHeader, ok := s.forkChoice.GetHeader(blockHeader.ParentRoot)
-	if !ok {
-		return ErrIgnore
 	}
 
 	// [REJECT] The sidecar is from a higher slot than parent
@@ -387,6 +394,13 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		}
 	}
 
+	// Archive mode reads stored columns here, so it runs after every other IGNORE and REJECT check. Only the seen claim
+	// comes later, so that a failed lookup does not mark the sidecar as seen.
+	store, err := s.shouldStore(blockHeader.Slot, blockRoot, msg.Index)
+	if err != nil {
+		return err
+	}
+
 	// Claim the tuple atomically: columns built from EL blobs may have claimed it during validation.
 	if seen, _ := s.seenSidecar.ContainsOrAdd(seenKey, struct{}{}); seen {
 		return ErrIgnore
@@ -394,6 +408,9 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 	msg.BlockRoot = blockRoot
 	msg.Slot = blockHeader.Slot
 	s.emitters.Operation().SendDataColumnSidecar(beaconevents.NewDataColumnSidecarData(msg))
+	if s.startELColumnsImport != nil {
+		s.startELColumnsImport(ctx, msg)
+	}
 	if !store {
 		return nil
 	}
@@ -446,6 +463,10 @@ func (s *dataColumnSidecarService) shouldStore(slot uint64, blockRoot common.Has
 // already. The sidecars must be on subnets this node subscribes to.
 func (s *dataColumnSidecarService) PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar) {
 	s.ClaimColumns(sidecars)(ctx)
+}
+
+func (s *dataColumnSidecarService) SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar)) {
+	s.startELColumnsImport = start
 }
 
 // ClaimColumns marks the unseen sidecars of one block as seen. The returned function publishes the claimed ones and
@@ -727,9 +748,12 @@ func (s *dataColumnSidecarService) scheduleSidecarForLaterProcessing(ctx context
 
 func (s *dataColumnSidecarService) tryProcessPendingGloasSidecar(
 	ctx context.Context,
-	_ common.Hash,
+	root common.Hash,
 	pending pendingGloasSidecar,
 ) pendingJobDecision {
+	if _, waiting := s.relayDeadlines[root]; waiting {
+		return s.tryRelayDeferredSidecar(root, pending)
+	}
 	sidecar := pending.sidecar
 	if _, ok, notImportable := s.lookupBlock(sidecar.Slot, sidecar.BeaconBlockRoot); !ok && !s.forkChoice.IsBlockInvalid(sidecar.BeaconBlockRoot) {
 		if notImportable {
@@ -761,5 +785,46 @@ func (s *dataColumnSidecarService) tryProcessPendingGloasSidecar(
 	}
 	log.Debug("[dataColumnSidecarService] successfully processed pending GLOAS sidecar",
 		"slot", sidecar.Slot, "blockRoot", sidecar.BeaconBlockRoot.String(), "index", sidecar.Index)
-	return pendingJobRemove
+	return s.tryRelayDeferredSidecar(root, pending)
+}
+
+func (s *dataColumnSidecarService) tryRelayDeferredSidecar(root common.Hash, pending pendingGloasSidecar) pendingJobDecision {
+	deadline, waiting := s.relayDeadlines[root]
+	if !waiting {
+		deadline = time.Now().Add(pendingGloasSidecarExpiry)
+	}
+	if s.relaysLeft > 0 {
+		s.relaysLeft--
+		if !errors.Is(s.relayDeferredSidecar(pending.sidecar, deadline), gossipmgr.ErrPublishQueueFull) {
+			return pendingJobRemove
+		}
+		s.relaysLeft = 0
+	}
+	if !waiting {
+		if len(s.relayDeadlines) >= gossipmgr.RelayQueueSize {
+			return pendingJobRemove
+		}
+		s.relayDeadlines[root] = deadline
+		if pending.source.known() {
+			s.pendingQuota.release(pending.source)
+		}
+	}
+	return pendingJobKeep
+}
+
+// relayDeferredSidecar publishes a sidecar that gossip validation ignored for its missing block and that then
+// validated. Gossipsub did not forward the first copy, so the node publishes it itself.
+func (s *dataColumnSidecarService) relayDeferredSidecar(sidecar *cltypes.DataColumnSidecar, deadline time.Time) error {
+	encoded, err := sidecar.EncodeSSZ(nil)
+	if err != nil {
+		log.Debug("[dataColumnSidecarService] failed to encode a pending GLOAS sidecar for relay", "slot", sidecar.Slot, "index", sidecar.Index, "err", err)
+		return err
+	}
+	forkDigest, err := s.ethClock.ComputeForkDigest(sidecar.Slot / s.cfg.SlotsPerEpoch)
+	if err != nil {
+		log.Debug("[dataColumnSidecarService] failed to compute the fork digest of a pending GLOAS sidecar", "slot", sidecar.Slot, "index", sidecar.Index, "err", err)
+		return err
+	}
+	return s.gossipManager.RelayBackground(forkDigest, gossip.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
+		encoded, deadline, "slot", sidecar.Slot, "index", sidecar.Index)
 }

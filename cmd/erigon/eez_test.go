@@ -33,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/eez"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/config"
@@ -94,7 +93,6 @@ func l1Configs(t *testing.T, id uint64) (*nodecfg.Config, *ethconfig.Config) {
 	e.Genesis = &types.Genesis{Config: &chain.Config{ChainID: uint256.NewInt(id)}}
 	e.NetworkID = id
 	e.Snapshot.ChainName = "l1"
-	e.Downloader = &downloadercfg.Cfg{}
 	e.InternalCL = true
 	e.MCPAddress = "127.0.0.1:8553"
 	e.Ethstats = "node:secret@stats"
@@ -168,12 +166,11 @@ func TestAllInOneConfigs(t *testing.T) {
 	require.False(t, n.Http.HttpsServerEnabled)
 	require.Equal(t, cfg.HTTPAPI, n.Http.API)
 
-	require.Same(t, networks.Devnet.Genesis, e.Genesis)
+	require.Same(t, networks.Devnet.Genesis(), e.Genesis)
 	require.Equal(t, networks.Devnet.Config.ChainID.Uint64(), e.NetworkID)
 	require.Equal(t, networks.Devnet.Name, e.Snapshot.ChainName)
 	require.Equal(t, e.Snapshot, n.Http.Snap)
 	require.True(t, e.Snapshot.NoDownloader)
-	require.Nil(t, e.Downloader)
 	require.False(t, e.InternalCL)
 	require.True(t, e.NoEngineAPI)
 	require.True(t, e.TxPool.Disable)
@@ -218,7 +215,7 @@ func TestAllInOneConfigs(t *testing.T) {
 		"testing API":   func(c *eez.Config, _ *ethconfig.Config) { c.HTTPAPI = []string{"eth", "testing"} },
 		"unknown chain": func(c *eez.Config, _ *ethconfig.Config) { c.Chain = "eez-nowhere" },
 		"L1 chain":      func(c *eez.Config, _ *ethconfig.Config) { c.Chain = "mainnet" },
-		"EEZ as L1":     func(_ *eez.Config, e *ethconfig.Config) { e.Genesis = networks.Devnet.Genesis },
+		"EEZ as L1":     func(_ *eez.Config, e *ethconfig.Config) { e.Genesis = networks.Devnet.Genesis() },
 	} {
 		c := *cfg
 		l1Node, l1Eth := l1Configs(t, l2.L1ChainID)

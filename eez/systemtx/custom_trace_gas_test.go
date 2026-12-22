@@ -59,12 +59,12 @@ import (
 func TestCustomTraceGasFromBlock(t *testing.T) {
 	eezl2 := protocol.RollupXEEZL2Address
 	spec := networks.Chiado699069
-	genesis := *spec.Genesis
+	genesis := *spec.Genesis()
 	genesis.Alloc = maps.Clone(genesis.Alloc)
 	genesis.Alloc[derivertest.UserAddress()] = types.GenesisAccount{Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(21), nil)}
 	// JUMPDEST PUSH1 0 JUMP: EEZL2 burns all the gas it gets.
 	genesis.Alloc[eezl2] = types.GenesisAccount{Code: []byte{byte(vm.JUMPDEST), byte(vm.PUSH1), 0, byte(vm.JUMP)}}
-	spec.Genesis = &genesis
+	spec.Genesis = func() *types.Genesis { return &genesis }
 	l2 := genesis.Config.L2.(*config.L2Config)
 	require.Equal(t, config.RollupX, l2.RuleSet())
 	m, chain := derivertest.NewL2Of(t, spec)
@@ -158,7 +158,7 @@ func systemTxAfter(t *testing.T, to common.Address, data []byte) (*execmoduletes
 	t.Helper()
 	eezl2 := protocol.RollupXEEZL2Address
 	spec := networks.Chiado699069
-	genesis := *spec.Genesis
+	genesis := *spec.Genesis()
 	genesis.Alloc = maps.Clone(genesis.Alloc)
 	genesis.Alloc[derivertest.UserAddress()] = types.GenesisAccount{Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(21), nil)}
 	// JUMPDEST PUSH1 0 JUMP: EEZL2 burns all the gas it gets.
@@ -171,7 +171,7 @@ func systemTxAfter(t *testing.T, to common.Address, data []byte) (*execmoduletes
 		},
 		Storage: map[common.Hash]common.Hash{{}: common.BigToHash(big.NewInt(1))},
 	}
-	spec.Genesis = &genesis
+	spec.Genesis = func() *types.Genesis { return &genesis }
 	l2 := genesis.Config.L2.(*config.L2Config)
 	m, chain := derivertest.NewL2Of(t, spec)
 
@@ -280,20 +280,17 @@ func TestTraceBlockGasFromBlockSpent(t *testing.T) {
 	}, stream))
 	require.NoError(t, stream.Flush())
 	var traces []struct {
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Error  string `json:"error"`
 		Result struct {
 			GasUsed hexutil.Uint64 `json:"gasUsed"`
 		} `json:"result"`
 	}
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &traces), buf.String())
 	require.Len(t, traces, 3)
-	require.Nil(t, traces[0].Error)
-	require.Nil(t, traces[1].Error)
+	require.Empty(t, traces[0].Error)
+	require.Empty(t, traces[1].Error)
 	require.Equal(t, l2.BlockGasLimit, uint64(traces[0].Result.GasUsed+traces[1].Result.GasUsed))
-	require.NotNil(t, traces[2].Error, buf.String())
-	require.Contains(t, traces[2].Error.Message, execprotocol.ErrIntrinsicGas.Error())
+	require.Contains(t, traces[2].Error, execprotocol.ErrIntrinsicGas.Error(), buf.String())
 }
 
 // traceBlockGasUsed returns the gas debug_traceBlockByNumber reports for each

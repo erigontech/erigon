@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/maphash"
 	"github.com/erigontech/erigon/db/kv"
@@ -192,9 +193,18 @@ func NewFetch(
 	if pool != nil {
 		f.pooledTxnsParseCtx.RejectPrefix(pool.RejectFramePrefix)
 	}
+	f.pooledTxnsParseCtx.senderCache = options.senderCache
+	f.stateChangesParseCtx.senderCache = options.senderCache
+	f.stateChangesParseCtx.WithSender(false)
 	f.stateChangesParseCtx.ValidateRLP(ValidateSerializedTxn)
 
 	return f
+}
+
+// ConvertH512ToHash dereferences all four parts, which may be absent in a sentry message.
+func isFullPeerID(id *typesproto.H512) bool {
+	hi, lo := id.GetHi(), id.GetLo()
+	return hi.GetHi() != nil && hi.GetLo() != nil && lo.GetHi() != nil && lo.GetLo() != nil
 }
 
 // peerHash maps a peer's H512 id to the 64-bit hash we use as part of the
@@ -968,6 +978,13 @@ func (f *Fetch) receiveMessage(ctx context.Context, sentryClient sentryproto.Sen
 			return nil
 		}
 
+		if !isFullPeerID(req.PeerId) {
+			if f.wg != nil {
+				f.wg.Done()
+			}
+			continue
+		}
+
 		if req.Id == sentryproto.MessageId_POOLED_TRANSACTIONS_66 {
 			if id, err := pooledTransactions66RequestID(req.Data); err == nil {
 				f.releaseRetry(fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}, id)
@@ -1007,6 +1024,55 @@ func (f *Fetch) receiveMessage(ctx context.Context, sentryClient sentryproto.Sen
 		batchBytes += len(req.Data)
 		batchLock.Unlock()
 	}
+}
+
+func (f *Fetch) encodePooledReply(tx kv.Tx, hashes Hashes, requestID uint64) ([]byte, error) {
+	const minBatchHashes = 64
+	// limit to max 256 transactions in a reply
+	const maxReplyTxns = 256
+	hashes = hashes[:min(len(hashes), maxReplyTxns*length.Hash)]
+	n := hashes.Len()
+	var slots []*TxnSlot
+	var raw [][]byte
+	pool, _ := f.pool.(*TxPool)
+	if pool != nil && n >= minBatchHashes {
+		slots = make([]*TxnSlot, n, maxReplyTxns)
+		raw = make([][]byte, n, maxReplyTxns)
+		n = pool.capturePooledReply(hashes, slots, raw)
+	}
+
+	txns := raw[:0]
+	size, i := 0, 0
+	for ; i < n && size < p2pTxPacketLimit; i++ {
+		var data []byte
+		var err error
+		switch {
+		case raw == nil:
+			data, err = f.pool.GetRlp(tx, hashes.At(i))
+		case pool.refused(hashes.At(i)):
+			// The batch bypasses GetRlp, which serves nothing the node refuses.
+		case raw[i] != nil:
+			data = raw[i]
+		default:
+			data, err = readTxnRlp(tx, hashes.At(i), slots[i], nil)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if data != nil {
+			txns = append(txns, data)
+			size += len(data)
+		}
+	}
+	processed := i * length.Hash
+	encodedRequest := EncodePooledTransactions66(txns, requestID, nil)
+	if processed < len(hashes) {
+		log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply truncated to fit p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
+	}
+	if len(encodedRequest) > p2pTxPacketLimit {
+		log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply exceeds p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
+	}
+	return encodedRequest, nil
 }
 
 func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *sentryproto.InboundMessage, sentryClient sentryproto.SentryClient) (err error) {
@@ -1083,9 +1149,6 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 		}
 	case sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66:
 		// TODO: handleInboundMessage is single-threaded - means it can accept as argument couple buffers (or analog of txParseContext). Protobuf encoding will copy data anyway, but DirectClient doesn't
-		var encodedRequest []byte
-		var messageID sentryproto.MessageId
-		messageID = sentryproto.MessageId_POOLED_TRANSACTIONS_66
 		requestID, hashes, _, err := ParseGetPooledTransactions66(req.Data, 0, nil)
 		if err != nil {
 			f.logger.Debug("[txpool] penalizing peer for malformed GetPooledTransactions66", "peer", req.PeerId, "err", err)
@@ -1093,41 +1156,13 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 			return nil
 		}
 
-		// limit to max 256 transactions in a reply
-		const hashSize = 32
-		hashes = hashes[:min(len(hashes), 256*hashSize)]
-
-		var txns [][]byte
-		responseSize := 0
-		processed := len(hashes)
-
-		for i := 0; i < len(hashes); i += hashSize {
-			if responseSize >= p2pTxPacketLimit {
-				processed = i
-				log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply truncated to fit p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
-				break
-			}
-
-			txnHash := hashes[i:min(i+hashSize, len(hashes))]
-			txn, err := f.pool.GetRlp(tx, txnHash)
-			if err != nil {
-				return err
-			}
-			if txn == nil {
-				continue
-			}
-
-			txns = append(txns, txn)
-			responseSize += len(txn)
-		}
-
-		encodedRequest = EncodePooledTransactions66(txns, requestID, nil)
-		if len(encodedRequest) > p2pTxPacketLimit {
-			log.Trace("txpool.Fetch.handleInboundMessage PooledTransactions reply exceeds p2pTxPacketLimit", "requested", len(hashes), "processed", processed)
+		encodedRequest, err := f.encodePooledReply(tx, hashes, requestID)
+		if err != nil {
+			return err
 		}
 
 		if _, err := sentryClient.SendMessageById(f.ctx, &sentryproto.SendMessageByIdRequest{
-			Data:   &sentryproto.OutboundMessageData{Id: messageID, Data: encodedRequest},
+			Data:   &sentryproto.OutboundMessageData{Id: sentryproto.MessageId_POOLED_TRANSACTIONS_66, Data: encodedRequest},
 			PeerId: req.PeerId,
 		}, &grpc.EmptyCallOption{}); err != nil {
 			return err
@@ -1217,11 +1252,6 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 	return nil
 }
 
-// frameTxnBodyFields is the number of fields in a bare frame transaction body:
-// chain id, nonce keys, nonce, sender, frames, signatures, fees and blob
-// versioned hashes.
-const frameTxnBodyFields = 8
-
 // hasBlobTxn reports whether a Transactions payload contains a blob transaction
 // or a frame transaction that carries blobs, wrapped or bare. Malformed payloads, and payloads
 // over maxTransactionsPerPacket, report false and are left to the regular parser.
@@ -1266,9 +1296,8 @@ func isBlobEnvelope(txBytes []byte) bool {
 		var lastIsList bool
 		fields := 0
 		for pos, end := bodyPos, bodyPos+bodyLen; pos < end; fields++ {
-			// A bare frame body has exactly frameTxnBodyFields fields; leave
-			// anything longer to the regular parser.
-			if fields == frameTxnBodyFields {
+			// Leave oversized lists to the regular parser.
+			if fields == types.FrameTxPayloadFields {
 				return false
 			}
 			dataPos, dataLen, isList, err := rlp.Prefix(txBytes, pos)
@@ -1278,7 +1307,7 @@ func isBlobEnvelope(txBytes []byte) bool {
 			lastLen, lastIsList = dataLen, isList
 			pos = dataPos + dataLen
 		}
-		return lastIsList && lastLen > 0
+		return fields == types.FrameTxPayloadFields && lastIsList && lastLen > 0
 	}
 	return false
 }
@@ -1326,6 +1355,11 @@ func (f *Fetch) receivePeerLoop(sentryClient sentryproto.SentryClient) {
 func (f *Fetch) receivePeer(sentryClient sentryproto.SentryClient) error {
 	streamCtx, cancel := context.WithCancel(f.ctx)
 	defer cancel()
+	defer func() {
+		if f.ctx.Err() == nil { // the stream is opened again
+			f.pool.PeerEventsEnded(sentryClient)
+		}
+	}()
 
 	stream, err := sentryClient.PeerEvents(streamCtx, &sentryproto.PeerEventsRequest{})
 	if err != nil {
@@ -1355,16 +1389,17 @@ func (f *Fetch) receivePeer(sentryClient sentryproto.SentryClient) error {
 }
 
 func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentryproto.PeerEvent) error {
-	if req == nil {
+	if !isFullPeerID(req.GetPeerId()) {
 		return nil
 	}
 	switch req.EventId {
 	case sentryproto.PeerEvent_Connect:
-		f.pool.AddNewGoodPeer(req.PeerId)
+		f.pool.AddNewGoodPeer(sentryClient, req.PeerId)
 		f.requestedLock.Lock()
 		delete(f.disconnected, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 		f.requestedLock.Unlock()
 	case sentryproto.PeerEvent_Disconnect:
+		f.pool.PeerDisconnected(sentryClient, req.PeerId)
 		f.dropAlternate(fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 	}
 	return nil
@@ -1415,11 +1450,11 @@ func (f *Fetch) handleStateChanges(ctx context.Context, client StateChangesClien
 		batch, err := stream.Recv()
 		if refreshTimer != nil {
 			if !refreshTimer.Stop() {
-				// The callback may still cancel the stream after Recv returns.
-				// Keep transaction and activation observations, but recover state through a fresh subscription.
+				// The timer callback may still cancel the stream after Recv returns.
+				// Keep the received batch's mined and unwound transactions until the
+				// pool successfully applies a state update after reconnecting.
 				if batch != nil {
 					f.collectStateChangeTxns(batch)
-					f.pool.RetainBogotaActivation(batch)
 				}
 				return errRefreshStateSnapshot
 			}
@@ -1471,20 +1506,17 @@ func (f *Fetch) handleStateChangesRequest(ctx context.Context, req *remoteproto.
 
 func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 	changes := f.pendingTxnChanges
-	// A transaction can be mined and unwound within one batch. Pool membership
-	// follows its last direction, while state deltas must retain their full order.
-	lastChange := make(map[[32]byte]int, len(changes))
-	for i, change := range changes {
-		lastChange[change.txn.IDHash] = i
-	}
+	start := len(changes)
+	var hashes Hashes
 	for _, change := range req.ChangeBatch {
 		if change.Direction != remoteproto.Direction_FORWARD && change.Direction != remoteproto.Direction_UNWIND {
 			continue
 		}
+		opts := txnParseOptions{mined: change.Direction == remoteproto.Direction_FORWARD}
 		for i, rlp := range change.Txs {
 			parsed := txnChange{txn: &TxnSlot{}, direction: change.Direction}
 			if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
-				_, err := parseContext.ParseTransaction(rlp, 0, parsed.txn, parsed.sender[:], false /* hasEnvelope */, false /* wrappedWithBlobs */, nil)
+				_, err := parseContext.parseTransaction(rlp, 0, parsed.txn, nil, opts)
 				return err
 			}); err != nil {
 				if !errors.Is(err, context.Canceled) {
@@ -1493,9 +1525,35 @@ func (f *Fetch) collectStateChangeTxns(req *remoteproto.StateChangeBatch) {
 				}
 				continue // 1 txn handling error must not stop batch processing
 			}
-			lastChange[parsed.txn.IDHash] = len(changes)
 			changes = append(changes, parsed)
+			hashes = append(hashes, parsed.txn.IDHash[:]...)
 		}
+	}
+
+	if len(changes) > start {
+		kept := changes[:start]
+		for i, addr := range f.pool.PooledSenders(hashes) {
+			change := &changes[start+i]
+			if !addr.IsNil() {
+				change.sender = addr.Value()
+				change.txn.Txn.SetSender(addr)
+			} else if err := f.threadSafeParseStateChangeTxn(func(parseContext *TxnParseContext) error {
+				return parseContext.recoverSender(change.txn.Txn, change.txn.IDHash, change.sender[:])
+			}); err != nil {
+				f.logger.Debug("[txpool.fetch] stream.Recv", "dir", change.direction, "txnType", change.txn.Txn.Type(), "hash", common.Hash(change.txn.IDHash), "err", err)
+				continue
+			}
+			kept = append(kept, changes[start+i])
+		}
+		clear(changes[len(kept):])
+		changes = kept
+	}
+
+	// A transaction can be mined and unwound within one batch. Pool membership
+	// follows its last direction, while state deltas must retain their full order.
+	lastChange := make(map[[32]byte]int, len(changes))
+	for i, change := range changes {
+		lastChange[change.txn.IDHash] = i
 	}
 
 	pending := changes[:0]

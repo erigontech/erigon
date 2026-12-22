@@ -19,6 +19,7 @@ package p2p
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -631,6 +632,44 @@ func TestFetcherFetchBodiesPreservesEmptyBlobHashesForValidation(t *testing.T) {
 		_, err = result.Data[0].Transactions[0].AsMessage(*types.LatestSignerForChainID(nil), nil, &chain.Rules{IsCancun: true})
 		require.ErrorIs(t, err, types.ErrBlobTxnEmptyBlobs)
 		require.ErrorContains(t, err, "a blob stx must contain at least one blob")
+	})
+}
+
+func TestFetcherFetchBodiesPreservesInvalidFrameNoncesForValidation(t *testing.T) {
+	t.Parallel()
+	peerID := PeerIdFromUint64(1)
+	const requestID = uint64(1234)
+	var nonEmptyKeys types.FrameNonceKeys
+	require.NoError(t, rlp.DecodeBytes([]byte{0xc2, 1, 2}, &nonEmptyKeys))
+	body := &types.Body{
+		Transactions: []types.Transaction{
+			&types.FrameTransaction{NonceKeys: nonEmptyKeys, Frames: []types.Frame{{}}},
+			&types.FrameTransaction{Nonce: math.MaxUint64, Frames: []types.Frame{{}}},
+		},
+		Withdrawals: []*types.Withdrawal{},
+	}
+	header := newMockHeaderForBody(1, body)
+	test := newFetcherTest(t, newMockRequestGenerator(requestID))
+	test.mockSentryStreams(requestResponseMock{
+		requestId: requestID,
+		mockResponseInboundMessages: []*sentryproto.InboundMessage{{
+			Id: sentryproto.MessageId_BLOCK_BODIES_66, PeerId: peerID.H512(),
+			Data: newMockBlockBodiesPacketBytes(t, requestID, body),
+		}},
+		wantRequestPeerId: peerID,
+		wantRequestHashes: []common.Hash{header.Hash()},
+	})
+	test.run(func(ctx context.Context, t *testing.T) {
+		result, err := test.fetcher.FetchBodies(ctx, []*types.Header{header}, peerID)
+		require.NoError(t, err)
+		require.Len(t, result.Data, 1)
+		require.NoError(t, result.Data[0].MatchesHeader(header))
+		txns := result.Data[0].Transactions
+		require.Len(t, txns, 2)
+		for i, wantErr := range []string{"nonce keys must be empty", "nonce has max value"} {
+			_, err = txns[i].AsMessage(*types.LatestSignerForChainID(nil), nil, &chain.Rules{IsBogota: true})
+			require.ErrorContains(t, err, wantErr)
+		}
 	})
 }
 

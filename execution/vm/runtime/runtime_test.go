@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/big"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -107,6 +108,21 @@ func TestExecute(t *testing.T) {
 	if num.Cmp(big.NewInt(10)) != 0 {
 		t.Error("Expected 10, got", num)
 	}
+}
+
+// The second SSTORE to a slot in one snapshot adds no journal entry, so only the epoch tells the
+// frame slot cache that the slot changed.
+func TestSloadSeesSecondSstoreInOneSnapshot(t *testing.T) {
+	t.Parallel()
+	ret, _, err := Execute([]byte{
+		byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.PUSH1), 2, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), new(uint256.Int).SetBytes(ret).Uint64())
 }
 
 func TestLogNotStoredWithoutReceipts(t *testing.T) {
@@ -217,6 +233,92 @@ func TestCallDropsAnOversizedOutputBuffer(t *testing.T) {
 	require.NotSame(t, unsafe.SliceData(large), unsafe.SliceData(small))
 }
 
+// Inner frames that return more than a kept output buffer hand their memory to the caller, and the
+// next frame reuses it, so a run of 1 MiB returns allocates about one buffer, not one per call.
+func TestLargeInnerOutputsReuseOneBuffer(t *testing.T) {
+	statedb := state.New(state.NewNoopReader())
+	defer statedb.Close()
+	const size, calls = 1 << 20, 6
+	callee := accounts.InternAddress(common.HexToAddress("0xbb"))
+	calleeCode := program.New().Push(size).Push0().Push0().Op(vm.CODECOPY).Push(size).Push0().Op(vm.RETURN).Bytes()
+	require.NoError(t, statedb.SetCode(callee, calleeCode, tracing.CodeChangeUnspecified))
+	p := program.New()
+	for range calls {
+		p.StaticCall(nil, callee.Value(), 0, 0, 0, 0).Op(vm.POP)
+	}
+	p.Push(32).Push0().Push0().Op(vm.RETURNDATACOPY).Return(0, 32)
+	caller := accounts.InternAddress(common.HexToAddress("0xaa"))
+	require.NoError(t, statedb.SetCode(caller, p.Bytes(), tracing.CodeChangeUnspecified))
+	cfg := &Config{State: statedb}
+
+	var before, after goruntime.MemStats
+	goruntime.ReadMemStats(&before)
+	out, _, err := Call(caller, nil, cfg)
+	goruntime.ReadMemStats(&after)
+	require.NoError(t, err)
+	require.Equal(t, calleeCode, out[:len(calleeCode)])
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(3*size))
+}
+
+// A large nested output handed to the caller stays intact while the caller reads it, does not
+// leak into the next frame's fresh memory, and is not handed over when a tracer may keep it.
+func TestCRLentOutputCopyThenCall(t *testing.T) {
+	const size, marker = 300 << 10, uint64(0xc0ffee)
+	offsets := []int{0, 128 << 10, size - 32}
+	a := program.New()
+	for _, off := range offsets {
+		a.Push(marker).Push(off).Op(vm.MSTORE)
+	}
+	a.Return(0, size)
+	b := program.New().Push(offsets[0]).Op(vm.MLOAD)
+	for _, off := range offsets[1:] {
+		b.Push(off).Op(vm.MLOAD).Op(vm.OR)
+	}
+	b.Push0().Op(vm.MSTORE).Return(0, 32)
+	addrA := accounts.InternAddress(common.HexToAddress("0xa1"))
+	addrB := accounts.InternAddress(common.HexToAddress("0xb1"))
+	c := program.New().StaticCall(nil, addrA.Value(), 0, 0, 0, 0).Op(vm.POP).
+		Push(32).Push(offsets[1]).Push(32).Op(vm.RETURNDATACOPY).
+		StaticCall(nil, addrB.Value(), 0, 0, 0, 32).Op(vm.POP).
+		Return(0, 64)
+	markerWord := uint256.NewInt(marker).Bytes32()
+	want := append(make([]byte, 32), markerWord[:]...)
+
+	var kept []byte
+	keepOutput := &tracing.Hooks{OnExit: func(_ int, output []byte, _ uint64, _ error, _ bool) {
+		if len(output) == size {
+			kept = output
+		}
+	}}
+	for _, tc := range []struct {
+		name  string
+		hooks *tracing.Hooks
+	}{
+		{"no tracer", nil},
+		{"exit hook keeps output", keepOutput},
+		{"struct logger", logger.NewStructLogger(&logger.LogConfig{}).Hooks()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statedb := state.New(state.NewNoopReader())
+			defer statedb.Close()
+			caller := accounts.InternAddress(common.HexToAddress("0xc1"))
+			for addr, code := range map[accounts.Address][]byte{addrA: a.Bytes(), addrB: b.Bytes(), caller: c.Bytes()} {
+				require.NoError(t, statedb.SetCode(addr, code, tracing.CodeChangeUnspecified))
+			}
+			kept = nil
+			out, _, err := Call(caller, nil, &Config{State: statedb, EVMConfig: vm.Config{Tracer: tc.hooks}})
+			require.NoError(t, err)
+			require.Equal(t, want, out)
+			if tc.hooks == keepOutput {
+				require.Len(t, kept, size)
+				for _, off := range offsets {
+					require.Equal(t, markerWord[:], kept[off:off+32], "kept output at %d", off)
+				}
+			}
+		})
+	}
+}
+
 // A system call runs without Prepare and keeps its output, as the EIP-7002 requests do.
 func TestCallWithoutPrepareGetsItsOwnOutput(t *testing.T) {
 	t.Parallel()
@@ -232,6 +334,26 @@ func TestCallWithoutPrepareGetsItsOwnOutput(t *testing.T) {
 	_, _, _, err = NewEnv(cfg).Call(cfg.Origin, address, second, mdgas.MdGas{Execution: cfg.GasLimit}, uint256.Int{}, false)
 	require.NoError(t, err)
 	require.Equal(t, first, out)
+}
+
+func TestTopLevelStaticCallKeepsEarlierOutput(t *testing.T) {
+	t.Parallel()
+	statedb := state.New(state.NewNoopReader())
+	defer statedb.Close()
+	address := accounts.InternAddress(common.HexToAddress("0xaa"))
+	require.NoError(t, statedb.SetCode(address, returnCalldata32, tracing.CodeChangeUnspecified))
+	cfg := &Config{State: statedb}
+	setDefaults(cfg)
+	evm := NewEnv(cfg)
+	statedb.Prepare(evm.ChainRules(), cfg.Origin, cfg.Coinbase, address, nil, nil)
+	gas := mdgas.MdGas{Execution: cfg.GasLimit}
+	first, second := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	a, _, _, err := evm.Call(cfg.Origin, address, first, gas, uint256.Int{}, false)
+	require.NoError(t, err)
+	b, _, _, err := evm.StaticCall(cfg.Origin, address, second, gas)
+	require.NoError(t, err)
+	require.Equal(t, second, b)
+	require.Equal(t, first, a)
 }
 
 func TestCreatedCodeOutlivesNextTransaction(t *testing.T) {
@@ -253,8 +375,13 @@ func TestCreatedCodeOutlivesNextTransaction(t *testing.T) {
 	_, _, _, err := vmenv.Call(cfg.Origin, address, nil, gas, uint256.Int{}, false)
 	require.NoError(t, err)
 	statedb.Prepare(rules, cfg.Origin, cfg.Coinbase, accounts.NilAddress, vm.ActivePrecompiles(rules), nil)
-	_, created, _, _, err := vmenv.Create(cfg.Origin, initCode, gas, uint256.Int{}, nil, false)
+	deployed, created, _, _, err := vmenv.Create(cfg.Origin, initCode, gas, uint256.Int{}, nil, false)
 	require.NoError(t, err)
+	reader := vm.NewContract(cfg.Origin, address, uint256.Int{})
+	reader.Code = returnCalldata32
+	_, _, _, err = vmenv.Run(*reader, gas, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, code, deployed)
 	_, _, err = Call(address, bytes.Repeat([]byte{2}, 32), cfg)
 	require.NoError(t, err)
 
@@ -507,7 +634,7 @@ func TestDelegationDesignatorIsFollowedOnlyFromPrague(t *testing.T) {
 	const gasLimit = uint64(1_000_000)
 	childGas := uint256.NewInt(0x10000)
 
-	newState := func(t *testing.T, callerCode []byte) *state.IntraBlockState {
+	newState := func(t *testing.T, callerCode []byte) *state.TransactionState {
 		statedb := state.New(state.NewNoopReader())
 		t.Cleanup(statedb.Close)
 		require.NoError(t, statedb.SetCode(recipient, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
@@ -989,7 +1116,7 @@ func TestGasTracingNoUnderflowOnStateGas(t *testing.T) {
 // runZeroValueSystemCall executes a zero-value system call (caller =
 // SystemAddress) to a trivial contract and returns the state, the call-level
 // BAL and the balance-change tracer events seen on SystemAddress.
-func runZeroValueSystemCall(t *testing.T, aura bool) (*state.IntraBlockState, types.BlockAccessList, int) {
+func runZeroValueSystemCall(t *testing.T, aura bool) (*state.TransactionState, types.BlockAccessList, int) {
 	t.Helper()
 
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
@@ -1094,14 +1221,14 @@ func TestSystemCallZeroValueTouchesCallerOnAura(t *testing.T) {
 	require.Zero(t, balChanges, "no balance-change events expected for SYSTEM_ADDRESS on zero-value syscall")
 }
 
-// LOG's BlockNumber comes from the EVM context. Entry points that do not go
-// through SetTxContext leave the state's block number at zero, so the opcode
+// LOG's BlockNumber comes from the EVM context. Entry points that do not set a
+// transaction context leave the state's block number at zero, so the opcode
 // must not source it from there.
 func TestLogBlockNumberFromEVMContext(t *testing.T) {
 	t.Parallel()
 
 	cfg := &Config{BlockNumber: 42}
-	_, ibs, err := Execute([]byte{
+	_, ts, err := Execute([]byte{
 		byte(vm.PUSH1), 0,
 		byte(vm.PUSH1), 0,
 		byte(vm.LOG0),
@@ -1109,7 +1236,7 @@ func TestLogBlockNumberFromEVMContext(t *testing.T) {
 
 	require.NoError(t, err)
 
-	logs := ibs.GetRawLogs(0)
+	logs := ts.GetRawLogs(0)
 	require.Len(t, logs, 1)
 	require.Equal(t, hexutil.Uint64(42), logs[0].BlockNumber)
 }
@@ -1229,7 +1356,7 @@ func TestStorageCachesMatchVersionedPath(t *testing.T) {
 	loadTo(p, 1, 160)
 	p.Return(0, 192)
 
-	run := func(statedb *state.IntraBlockState) (uint64, []byte) {
+	run := func(statedb *state.TransactionState) (uint64, []byte) {
 		t.Helper()
 		defer statedb.Close()
 		top := accounts.InternAddress(common.HexToAddress("0x2000"))
@@ -1241,9 +1368,9 @@ func TestStorageCachesMatchVersionedPath(t *testing.T) {
 		require.NoError(t, err)
 		return gasLimit - left.Total(), ret
 	}
-	versioned := func() *state.IntraBlockState {
-		ibs := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
-		return ibs
+	versioned := func() *state.TransactionState {
+		ts := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
+		return ts
 	}
 	was := dbg.TraceTransactionIO
 	t.Cleanup(func() { dbg.TraceTransactionIO = was })
@@ -1251,7 +1378,7 @@ func TestStorageCachesMatchVersionedPath(t *testing.T) {
 	wantGas, want := run(versioned())
 	dbg.TraceTransactionIO = false
 	require.Equal(t, uint64(5), new(uint256.Int).SetBytes(want[96:128]).Uint64(), "a reverted DELEGATECALL wrote the slot")
-	for name, statedb := range map[string]*state.IntraBlockState{"versioned": versioned(), "serial": state.New(state.NewNoopReader())} {
+	for name, statedb := range map[string]*state.TransactionState{"versioned": versioned(), "serial": state.New(state.NewNoopReader())} {
 		gas, got := run(statedb)
 		require.Equal(t, want, got, name)
 		require.Equal(t, wantGas, gas, name)
@@ -1297,16 +1424,16 @@ func TestCallCreatesItsOriginWithoutEIP161(t *testing.T) {
 			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 			tx, domains := temporaltest.NewTestTxSD(t, db)
 
-			ibs := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-			defer ibs.Close()
+			ts := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+			defer ts.Close()
 			address := accounts.InternAddress(common.HexToAddress("0xaa"))
-			require.NoError(t, ibs.SetCode(address, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(address, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 
 			origin := accounts.InternAddress(common.HexToAddress("0xf00d"))
-			_, _, err := Call(address, nil, &Config{State: ibs, Origin: origin, ChainConfig: tc.cfg})
+			_, _, err := Call(address, nil, &Config{State: ts, Origin: origin, ChainConfig: tc.cfg})
 			require.NoError(t, err)
 
-			exists, err := ibs.Exist(origin)
+			exists, err := ts.Exist(origin)
 			require.NoError(t, err)
 			require.True(t, exists, "the origin must exist in the post-state")
 		})
@@ -1418,11 +1545,85 @@ func TestExecuteStorageReachesWriterOnCommit(t *testing.T) {
 func TestExecuteKeepsCallerTxIndexOnFirstRun(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	tx, sd := temporaltest.NewTestTxSD(t, db)
-	ibs := state.NewWithVersionMap(state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewVersionMap(nil))
-	defer ibs.Close()
-	ibs.SetTxContext(42, 7)
-	_, _, err := Execute(program.New().Push(0).Push(0).Op(vm.LOG0).Bytes(), nil, &Config{State: ibs})
+	ts := state.NewWithVersionMap(state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{})), state.NewVersionMap(nil))
+	defer ts.Close()
+	ts.WithTxContext(42, 7)
+	_, _, err := Execute(program.New().Push(0).Push(0).Op(vm.LOG0).Bytes(), nil, &Config{State: ts})
 	require.NoError(t, err)
-	require.Equal(t, 7, ibs.TxnIndex())
-	require.Len(t, ibs.GetRawLogs(7), 1)
+	require.Equal(t, 7, ts.TxnIndex())
+	require.Len(t, ts.GetRawLogs(7), 1)
+}
+
+// The trace index records every frame an enter hook sees, with or without a user tracer.
+func TestTraceAddressesRecordEveryEnteredFrame(t *testing.T) {
+	addr := func(a uint64) accounts.Address {
+		return accounts.InternAddress(common.BytesToAddress(uint256.NewInt(a).Bytes()))
+	}
+	top, inner, lib, codeLib, reverter, destructor, creator := addr(0xaa), addr(0xbb), addr(0xcc), addr(0xcd), addr(0xdd), addr(0xee), addr(0xf0)
+	revertingInit := []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)}
+	created := accounts.InternAddress(types.CreateAddress(creator.Value(), 0))
+	created2 := accounts.InternAddress(types.CreateAddress2(creator.Value(), uint256.NewInt(1).Bytes32(), accounts.InternCodeHash(crypto.Keccak256Hash(revertingInit))))
+	codes := map[accounts.Address][]byte{
+		top: program.New().
+			Call(nil, 0xbb, 0, 0, 0, 0, 0).Op(vm.POP).
+			Call(nil, 0xdd, 0, 0, 0, 0, 0).Op(vm.POP).
+			Call(nil, 0xee, 0, 0, 0, 0, 0).Op(vm.POP).
+			Call(nil, 0xf0, 0, 0, 0, 0, 0).Op(vm.POP).
+			Push(0).Push(0).Push(1).Op(vm.CREATE).Op(vm.POP). // no balance for the value
+			Bytes(),
+		inner: program.New().
+			StaticCall(nil, 0x4, 0, 0, 0, 0).Op(vm.POP).
+			DelegateCall(nil, 0xcc, 0, 0, 0, 0).Op(vm.POP).
+			CallCode(nil, 0xcd, 0, 0, 0, 0, 0).Op(vm.POP).
+			Bytes(),
+		lib:        program.New().Op(vm.STOP).Bytes(),
+		codeLib:    program.New().Op(vm.STOP).Bytes(),
+		reverter:   program.New().Push0().Push0().Op(vm.REVERT).Bytes(),
+		destructor: program.New().Selfdestruct(0xff).Bytes(),
+		creator: program.New().
+			Push(0).Push(0).Push(0).Op(vm.CREATE).Op(vm.POP).
+			Mstore(revertingInit, 0).
+			Push(1).Push(len(revertingInit)).Push(0).Push(0).Op(vm.CREATE2).Op(vm.POP).
+			Bytes(),
+	}
+	// Amsterdam, Osaka, Shanghai: the last two forward a CREATE that fails on balance, Shanghai has the pre-EIP-6780 SELFDESTRUCT.
+	for _, forks := range []int{0, 1, 4} {
+		run := func(hooks *tracing.Hooks) (froms, tos map[accounts.Address]struct{}) {
+			statedb := state.New(state.NewNoopReader())
+			defer statedb.Close()
+			for a, code := range codes {
+				require.NoError(t, statedb.SetCode(a, code, tracing.CodeChangeUnspecified))
+			}
+			cfg := &Config{State: statedb}
+			setDefaults(cfg)
+			for _, fork := range []**uint64{&cfg.ChainConfig.AmsterdamTime, &cfg.ChainConfig.OsakaTime, &cfg.ChainConfig.PragueTime, &cfg.ChainConfig.CancunTime}[:forks] {
+				*fork = nil
+			}
+			cfg.EVMConfig = vm.Config{Tracer: hooks}
+			vmenv := NewEnv(cfg)
+			rules := vmenv.ChainRules()
+			statedb.Prepare(rules, cfg.Origin, cfg.Coinbase, top, vm.ActivePrecompiles(rules), nil)
+			vmenv.RecordTraceAddresses()
+			_, _, _, err := vmenv.Call(cfg.Origin, top, nil, mdgas.SplitTxnGasLimit(cfg.GasLimit, 0, rules, false), cfg.Value, false)
+			require.NoError(t, err)
+			return vmenv.TakeTraceAddresses()
+		}
+		froms, tos := map[accounts.Address]struct{}{}, map[accounts.Address]struct{}{}
+		withHooksFroms, withHooksTos := run(&tracing.Hooks{OnEnterV2: func(_ int, _ byte, from, to accounts.Address, _ bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
+			froms[from], tos[to] = struct{}{}, struct{}{}
+		}})
+		for _, a := range []accounts.Address{inner, lib, codeLib, reverter, destructor, addr(0x4), addr(0xff), creator, created, created2} {
+			require.Contains(t, tos, a)
+		}
+		if forks == 0 {
+			require.Len(t, tos, 11)
+		} else {
+			require.Len(t, tos, 12, "the forwarded CREATE that fails on balance is entered too")
+		}
+		require.Equal(t, froms, withHooksFroms)
+		require.Equal(t, tos, withHooksTos)
+		withoutHooksFroms, withoutHooksTos := run(nil)
+		require.Equal(t, froms, withoutHooksFroms)
+		require.Equal(t, tos, withoutHooksTos)
+	}
 }

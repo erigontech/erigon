@@ -103,6 +103,8 @@ type Aggregator struct {
 
 	// To keep DB small - need move data to small files ASAP.
 	// It means goroutine which creating small files - can't be locked by merge or indexing.
+	// A build that starts a merge sets mergingFiles before it clears buildingFiles, so
+	// WaitForBuildAndMerge never sees both flags clear while a merge is still to start.
 	buildingFiles atomic.Bool
 	mergingFiles  atomic.Bool
 
@@ -960,13 +962,16 @@ func (a *Aggregator) WaitForBuildAndMerge(ctx context.Context) chan struct{} {
 	go func() {
 		defer close(res)
 
-		chkEvery := time.NewTicker(3 * time.Second)
+		chkEvery := time.NewTicker(50 * time.Millisecond)
 		defer chkEvery.Stop()
+		logEvery := time.NewTicker(3 * time.Second)
+		defer logEvery.Stop()
 		for a.buildingFiles.Load() || a.mergingFiles.Load() {
 			select {
 			case <-ctx.Done():
 				return
 			case <-chkEvery.C:
+			case <-logEvery.C:
 				a.logger.Trace("[agg] waiting for files",
 					"buildingFiles", a.buildingFiles.Load(),
 					"mergingFiles", a.mergingFiles.Load())
@@ -1204,12 +1209,14 @@ func (a *Aggregator) BuildFiles2(ctx context.Context, db kv.RoDB, fromStep, toSt
 			a.onFilesChange(nil)
 		}
 
-		if doMerge {
-			a.background.TryGo(func() {
-				if err := a.mergeLoop(ctx); err != nil {
+		if doMerge && a.tryStartMerge() {
+			if !a.background.TryGo(func() {
+				if err := a.runMergeLoop(ctx); err != nil {
 					panic(err)
 				}
-			})
+			}) {
+				a.mergingFiles.Store(false)
+			}
 		}
 	})
 	if !started {
@@ -1243,7 +1250,11 @@ func (a *Aggregator) mergeLoopStep(ctx context.Context, toTxNum uint64) (somethi
 		in.Close()
 		return true, err
 	}
+	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceMergeFilesBuilt})
 	a.integrateMergedDirtyFiles(in)
+	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceMergeFilesPublished})
+	aggTx.Close()
+	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceMergeComplete})
 	return true, nil
 }
 
@@ -1257,14 +1268,19 @@ func (a *Aggregator) MergeLoop(ctx context.Context) error {
 		return nil
 	}
 	defer a.background.Done()
-	return a.mergeLoop(ctx)
+	if !a.tryStartMerge() {
+		return nil
+	}
+	return a.runMergeLoop(ctx)
 }
 
-func (a *Aggregator) mergeLoop(ctx context.Context) (err error) {
-	if dbg.NoMerge() || !a.mergingFiles.CompareAndSwap(false, true) {
-		return nil // currently merging or merge is prohibited
-	}
+// tryStartMerge sets mergingFiles, false when a merge is running or merging is off.
+func (a *Aggregator) tryStartMerge() bool {
+	return !dbg.NoMerge() && a.mergingFiles.CompareAndSwap(false, true)
+}
 
+// runMergeLoop must be called after a successful tryStartMerge and clears mergingFiles on return.
+func (a *Aggregator) runMergeLoop(ctx context.Context) (err error) {
 	// Pin worker counts for the duration of the merge; mergeFiles reads
 	// per-domain CompressorCfg.Workers that ExecV3's Preset* calls would race.
 	a.LockWorkersEditing()
@@ -2391,13 +2407,13 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 			}
 			a.onFilesChange(nil)
 		}
-		if !doMerge {
+		if !doMerge || !a.tryStartMerge() {
 			close(fin)
 			return
 		}
 		merged := a.background.TryGo(func() {
 			defer close(fin)
-			if err := a.mergeLoop(a.ctx); err != nil {
+			if err := a.runMergeLoop(a.ctx); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, common.ErrStopped) {
 					return
 				}
@@ -2405,6 +2421,7 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 			}
 		})
 		if !merged {
+			a.mergingFiles.Store(false)
 			close(fin)
 			return
 		}
@@ -2516,6 +2533,7 @@ type AggregatorRoTx struct {
 	d        [kv.DomainLen]*DomainRoTx
 	iis      [kv.StandaloneIdxLen]*InvertedIndexRoTx
 	iisCount int
+	arena    *aggRoTxArena
 
 	_leakID uint64 // set only if TRACE_AGG=true
 }
@@ -2660,9 +2678,12 @@ func (p *AggregatorFilesPin) Close() {
 	}
 }
 
-// aggRoTxArena lets one AggregatorRoTx and its children come from a single allocation.
+// aggRoTxArena holds the children of one AggregatorRoTx. It is pooled: it is large and full of
+// pointers, so allocating and collecting one per read tx costs more than the rest of BeginFilesRo.
+// The AggregatorRoTx itself is never reused, so a second Close of a closed tx touches no other tx.
+var aggRoTxArenas sync.Pool // of *aggRoTxArena
+
 type aggRoTxArena struct {
-	at  AggregatorRoTx
 	d   [kv.DomainLen]DomainRoTx
 	h   [kv.DomainLen]HistoryRoTx
 	hii [kv.DomainLen]InvertedIndexRoTx
@@ -2673,12 +2694,11 @@ type aggRoTxArena struct {
 // over the already-pinned visible generation v (caller owns the refcnt on v,
 // released by AggregatorRoTx.Close).
 func (a *Aggregator) beginFilesRoOn(v *aggregatorVisible) *AggregatorRoTx {
-	arena := &aggRoTxArena{}
-	ac := &arena.at
-	ac.a = a
-	ac.visible = v
-	ac.iisCount = a.iisCount
-	ac._leakID = a.leakDetector.Add()
+	arena, _ := aggRoTxArenas.Get().(*aggRoTxArena)
+	if arena == nil {
+		arena = &aggRoTxArena{}
+	}
+	ac := &AggregatorRoTx{a: a, visible: v, iisCount: a.iisCount, arena: arena, _leakID: a.leakDetector.Add()}
 
 	for id, iv := range v.iis {
 		if iv == nil {
@@ -3049,6 +3069,10 @@ func (at *AggregatorRoTx) Close() {
 		a.releaseVisibleFiles(at.visible)
 		at.visible = nil
 	}
+	at.d, at.iis = [kv.DomainLen]*DomainRoTx{}, [kv.StandaloneIdxLen]*InvertedIndexRoTx{}
+	*at.arena = aggRoTxArena{}
+	aggRoTxArenas.Put(at.arena)
+	at.arena = nil
 }
 
 func lastIdInDB(db kv.RoDB, domain *Domain) (lstInDb kv.Step) {

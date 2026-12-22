@@ -17,12 +17,13 @@
 package pool
 
 import (
+	"golang.org/x/crypto/blake2b"
+
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto/blake2b"
 )
 
 // Pool capacities are gossip retention windows bounded by finalized-state pruning and eviction.
@@ -133,15 +134,15 @@ func (o *OperationsPool) PruneFinalized(finalizedState abstract.BeaconState, fin
 	}
 }
 
-func validatorFromState(finalizedState abstract.BeaconState, validatorIndex uint64) (solid.Validator, bool) {
+func validatorFromState(finalizedState abstract.BeaconState, validatorIndex uint64) (solid.ValidatorView, bool) {
 	if validatorIndex >= uint64(finalizedState.ValidatorLength()) {
-		return nil, false
+		return solid.ValidatorView{}, false
 	}
 	validator, err := finalizedState.ValidatorForValidatorIndex(int(validatorIndex))
-	return validator, err == nil && validator != nil
+	return validator, err == nil
 }
 
-func slashingTerminal(validator solid.Validator, finalizedEpoch uint64) bool {
+func slashingTerminal(validator solid.ValidatorView, finalizedEpoch uint64) bool {
 	return validator.Slashed() || validator.WithdrawableEpoch() <= finalizedEpoch
 }
 

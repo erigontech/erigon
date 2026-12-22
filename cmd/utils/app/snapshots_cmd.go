@@ -34,6 +34,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	g "github.com/anacrolix/generics"
@@ -43,6 +44,7 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
@@ -1658,6 +1660,33 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		return fmt.Errorf("read integrity config: %w", err)
 	}
 
+	type genesisRoots struct {
+		block *common.Hash
+		state *common.Hash
+	}
+	loadGenesisRoots := sync.OnceValues(func() (genesisRoots, error) {
+		if res.BeaconConfig == nil {
+			return genesisRoots{}, fmt.Errorf("beacon snapshot integrity: beacon chain config is missing")
+		}
+		genesisState, err := genesisdb.NewGenesisDB(res.BeaconConfig, dirs.CaplinGenesis).ReadGenesisState()
+		if err == nil {
+			stateRoot, stateRootErr := genesisState.HashSSZ()
+			if stateRootErr != nil {
+				return genesisRoots{}, fmt.Errorf("compute caplin genesis state root: %w", stateRootErr)
+			}
+			stateRootHash := common.Hash(stateRoot)
+			root, rootErr := genesisState.BlockRoot()
+			if rootErr != nil {
+				return genesisRoots{}, fmt.Errorf("compute caplin genesis block root: %w", rootErr)
+			}
+			rootHash := common.Hash(root)
+			return genesisRoots{block: &rootHash, state: &stateRootHash}, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return genesisRoots{}, fmt.Errorf("read caplin genesis state: %w", err)
+		}
+		return genesisRoots{}, nil
+	})
+
 	runCheck := func(ctx context.Context, chk integrity.Check) error {
 		switch chk {
 		case integrity.BlocksTxnID:
@@ -1672,6 +1701,8 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 			return integrity.E3EfFiles(ctx, db, failFast, fromStep)
 		case integrity.HistoryVi:
 			return integrity.HistoryValueAccessorFiles(ctx, db, failFast, fromStep, logger)
+		case integrity.AccessorSalt:
+			return integrity.CheckAccessorSalt(ctx, db, failFast, fromStep, logger)
 		case integrity.HistoryNoSystemTxs:
 			return integrity.HistoryCheckNoSystemTxs(ctx, db, blockReader)
 		case integrity.StateProgress:
@@ -1682,6 +1713,18 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 			return integrity.CheckCaplinStateRoots(ctx, dirs, failFast, logger)
 		case integrity.CaplinBlobSidecars:
 			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, blobsFromSlot, failFast, cache, logger)
+		case integrity.CaplinBlocks:
+			roots, err := loadGenesisRoots()
+			if err != nil {
+				return err
+			}
+			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, failFast, logger)
+		case integrity.CaplinState:
+			roots, err := loadGenesisRoots()
+			if err != nil {
+				return err
+			}
+			return integrity.CheckCaplinStateWithBlocks(ctx, res.CaplinStateSnaps, res.CaplinSnaps, res.BeaconConfig, roots.block, roots.state, failFast, logger)
 		case integrity.ReceiptsNoDups:
 			return integrity.CheckReceiptsNoDups(ctx, sc, db, blockReader, failFast)
 		case integrity.RCacheNoDups:
@@ -1929,7 +1972,10 @@ func doVerifyState(ctx context.Context, cliCtx *cli.Command, logger log.Logger) 
 	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).RoTxsLimiter(limiterB).MustOpen()
 	defer chainDB.Close()
 
-	agg := openAgg(ctx, dirs, chainDB, logger)
+	agg, err := tryOpenAgg(ctx, dirs, chainDB, true, logger)
+	if err != nil {
+		return err
+	}
 	defer agg.Close()
 	db, err := temporal.New(chainDB, agg, nil)
 	if err != nil {
@@ -2056,7 +2102,7 @@ func checkIfCaplinSnapshotsPublishable(dirs datadir.Dirs, emptyOk bool, beaconCo
 
 	to := int64(-1)
 	for table := range stateSnapTypes.KeyValueGetters {
-		if table == kv.PtcWindowEpochTable {
+		if table == kv.PtcWindowEpochTable || table == kv.PQRegistrations {
 			continue
 		}
 		uto, empty, err := CheckFilesForSchema(caplinSchema.GetState(table), CheckFilesParams{
@@ -2072,16 +2118,21 @@ func checkIfCaplinSnapshotsPublishable(dirs datadir.Dirs, emptyOk bool, beaconCo
 		to = int64(uto)
 	}
 
-	ptcWindowEpochRequired := to >= 0 && uint64(to) > stateSnapTypes.GloasForkSlot
-	ptcWindowEpochTo := int64(-1)
-	if ptcWindowEpochRequired {
-		ptcWindowEpochTo = to
-	}
-	if _, _, err := CheckFilesForSchema(caplinSchema.GetState(kv.PtcWindowEpochTable), CheckFilesParams{
-		checkLastFileTo: ptcWindowEpochTo,
-		emptyOk:         !ptcWindowEpochRequired,
-	}); err != nil {
-		return err
+	for table, forkSlot := range map[string]uint64{
+		kv.PtcWindowEpochTable: stateSnapTypes.GloasForkSlot,
+		kv.PQRegistrations:     stateSnapTypes.HezeForkSlot,
+	} {
+		required := to >= 0 && uint64(to) > forkSlot
+		requiredTo := int64(-1)
+		if required {
+			requiredTo = to
+		}
+		if _, _, err := CheckFilesForSchema(caplinSchema.GetState(table), CheckFilesParams{
+			checkLastFileTo: requiredTo,
+			emptyOk:         !required,
+		}); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -2592,7 +2643,7 @@ func doPublishable(ctx context.Context, dat datadir.Dirs, chainDB kv.RoDB) error
 	if chainDB == nil {
 		chainDB = dbCfg(dbcfg.ChainDB, dat.Chaindata).MustOpen()
 		defer chainDB.Close()
-		if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dat, log.Root(), chainDB); err != nil {
+		if _, _, _, err := utils.SetCommitmentV3FromFiles(dat); err != nil {
 			return err
 		}
 	}
@@ -2628,11 +2679,11 @@ func doPublishable(ctx context.Context, dat datadir.Dirs, chainDB kv.RoDB) error
 
 	var beaconConfig *clparams.BeaconChainConfig
 	if chainName == "" {
-		log.Warn("[publishable] PtcWindowEpoch content check skipped", "reason", "chain config is missing")
+		log.Warn("[publishable] sparse Caplin state table content check skipped", "reason", "chain config is missing")
 	} else {
 		_, resolvedBeaconConfig, _, err := clparams.GetConfigsByNetworkName(chainName)
 		if err != nil {
-			log.Warn("[publishable] PtcWindowEpoch content check skipped", "chain", chainName, "err", err)
+			log.Warn("[publishable] sparse Caplin state table content check skipped", "chain", chainName, "err", err)
 		} else {
 			beaconConfig = resolvedBeaconConfig
 		}
@@ -2646,6 +2697,9 @@ func doPublishable(ctx context.Context, dat datadir.Dirs, chainDB kv.RoDB) error
 	}
 	if beaconConfig != nil {
 		if err := integrity.CheckPtcWindowEpoch(ctx, dat, beaconConfig); err != nil {
+			return err
+		}
+		if err := integrity.CheckPQRegistrations(ctx, dat, beaconConfig); err != nil {
 			return err
 		}
 	}
@@ -2802,7 +2856,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 	if strings.HasSuffix(fname, ".seg") || strings.HasSuffix(fname, ".kv") || strings.HasSuffix(fname, ".v") || strings.HasSuffix(fname, ".ef") {
 		src, err := seg.NewDecompressor(fname)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer src.Close()
 		var keysSize, valsSize datasize.ByteSize
@@ -2820,7 +2874,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 		kvFPath := before + ".kv"
 		src, err := seg.NewDecompressor(kvFPath)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer src.Close()
 		bt, err := btindex.OpenBtreeIndexWithDecompressor(fname, seg.NewReader(src.MakeGetter(), seg.CompressNone))
@@ -2853,7 +2907,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 	} else if strings.HasSuffix(fname, ".kvi") || strings.HasSuffix(fname, ".idx") || strings.HasSuffix(fname, ".efi") || strings.HasSuffix(fname, ".vi") {
 		idx, err := recsplit.OpenIndex(fname)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer idx.Close()
 		total, offsets, ef, golombRice, existence, layer1 := idx.Sizes()
@@ -2990,6 +3044,9 @@ func doIndicesCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dir
 	}
 	chainDB := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
+	if err := checkChaindataTrie(ctx, chainDB, dirs); err != nil {
+		return err
+	}
 
 	if rebuild {
 		if err := removeAccessorsForRebuild(dirs, logger); err != nil {
@@ -3058,7 +3115,7 @@ func lsDatadir(ctx context.Context, dirs datadir.Dirs, logger log.Logger) error 
 	defer blockSnaps.Close()
 	blockSnaps.Ls()
 
-	if agg, err := tryOpenAgg(ctx, dirs, chainDB, logger); err == nil {
+	if agg, err := tryOpenAgg(ctx, dirs, chainDB, false, logger); err == nil {
 		defer agg.Close()
 		agg.LS()
 	} else {
@@ -3110,8 +3167,23 @@ func openSnaps(ctx context.Context, cfg ethconfig.BlocksFreezing, dirs datadir.D
 	err error,
 ) {
 	defer func() {
-		if err != nil && res.CaplinIndexDB != nil {
+		if err == nil {
+			return
+		}
+		if res.CaplinIndexDB != nil {
 			res.CaplinIndexDB.Close()
+		}
+		if res.Aggregator != nil {
+			res.Aggregator.Close()
+		}
+		if res.CaplinStateSnaps != nil {
+			res.CaplinStateSnaps.Close()
+		}
+		if res.CaplinSnaps != nil {
+			res.CaplinSnaps.Close()
+		}
+		if res.BlockSnaps != nil {
+			res.BlockSnaps.Close()
 		}
 	}()
 	if _, err = features.EnableSyncCfg(chainDB, ethconfig.Sync{}); err != nil {
@@ -3155,7 +3227,10 @@ func openSnaps(ctx context.Context, cfg ethconfig.BlocksFreezing, dirs datadir.D
 	blockWriter := blockio.NewBlockWriter()
 	blockSnapBuildSema := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
 
-	res.Aggregator = openAgg(ctx, dirs, chainDB, logger, aggOpts...)
+	res.Aggregator, err = tryOpenAgg(ctx, dirs, chainDB, true, logger, aggOpts...)
+	if err != nil {
+		return
+	}
 	res.Aggregator.SetSnapshotBuildSema(blockSnapBuildSema)
 
 	res.TemporalDB, err = temporal.New(chainDB, res.Aggregator, res.BlockSnaps)
@@ -3705,16 +3780,19 @@ func dbCfg(label kv.Label, path string) mdbx.MdbxOpts {
 		Accede(true) // integration tool: open db without creation and without blocking erigon
 }
 
-func openAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) *state.Aggregator {
-	agg, err := tryOpenAgg(ctx, dirs, chainDB, logger, aggOpts...)
-	if err != nil {
-		panic(err)
+func checkChaindataTrie(ctx context.Context, db kv.RoDB, dirs datadir.Dirs) error {
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		return err
 	}
-	return agg
+	return state.CheckChaindataTrie(ctx, db, dirs)
 }
 
-func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) (*state.Aggregator, error) {
-	if _, _, err := utils.SetCommitmentV3FromDatadir(ctx, dirs, logger, chainDB); err != nil {
+func tryOpenAgg(ctx context.Context, dirs datadir.Dirs, chainDB kv.RwDB, checkTrie bool, logger log.Logger, aggOpts ...func(state.AggOpts) state.AggOpts) (*state.Aggregator, error) {
+	if checkTrie {
+		if err := checkChaindataTrie(ctx, chainDB, dirs); err != nil {
+			return nil, err
+		}
+	} else if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return nil, err
 	}
 	erigonDBSettings, err := state.ResolveErigonDBSettings(dirs, logger, false)

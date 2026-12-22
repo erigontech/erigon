@@ -229,7 +229,7 @@ func commitBlock(t *testing.T, win *window, header *types.Header, txn types.Tran
 	defer ibs.Close()
 	evm := protocol.CreateEVM(win.config, headers.blockHash, win.engine, accounts.InternAddress(header.Coinbase), ibs, header, vm.Config{})
 	var gasUsed protocol.GasUsed
-	ibs.SetTxContext(header.Number.Uint64(), 0)
+	ibs.WithTxContext(header.Number.Uint64(), 0)
 	receipt, err := protocol.ApplyTransactionWithEVM(win.config, win.engine, new(protocol.GasPool).AddGas(header.GasLimit), ibs,
 		header, txn, &gasUsed, vm.Config{}, evm)
 	require.NoError(t, err)

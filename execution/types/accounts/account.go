@@ -608,69 +608,65 @@ func (a *Account) Equals(acc *Account) bool {
 		a.Incarnation == acc.Incarnation
 }
 
+func v3Field(enc []byte, pos int) ([]byte, int, bool) {
+	if pos >= len(enc) {
+		return nil, pos, false
+	}
+	end := pos + 1 + int(enc[pos])
+	if end > len(enc) {
+		return nil, pos, false
+	}
+	return enc[pos+1 : end], end, true
+}
+
 // DeserialiseV3 - method to deserialize accounts in Erigon22 history
 func DeserialiseV3(a *Account, enc []byte) error {
 	a.Reset()
 	//if len(enc) == 0 {
 	//	return nil
 	//}
+	var fields [4][]byte
 	pos := 0
-	nonceBytes := int(enc[pos])
-	pos++
-	if nonceBytes > 0 {
-		a.Nonce = common.BytesToUint64(enc[pos : pos+nonceBytes])
-		pos += nonceBytes
+	for i := range fields {
+		var ok bool
+		if fields[i], pos, ok = v3Field(enc, pos); !ok {
+			return fmt.Errorf("invalid account encoding at byte %d", pos)
+		}
 	}
-	balanceBytes := int(enc[pos])
-	pos++
-	if balanceBytes > 0 {
-		a.Balance.SetBytes(enc[pos : pos+balanceBytes])
-		pos += balanceBytes
+	nonce, balance, codeHash, incarnation := fields[0], fields[1], fields[2], fields[3]
+	if len(nonce) > 0 {
+		a.Nonce = common.BytesToUint64(nonce)
 	}
-	codeHashBytes := int(enc[pos])
-	pos++
-	if codeHashBytes > 0 {
+	if len(balance) > 0 {
+		a.Balance.SetBytes(balance)
+	}
+	if len(codeHash) > 0 {
 		var codeHashValue common.Hash
-		copy(codeHashValue[:], enc[pos:pos+codeHashBytes])
+		copy(codeHashValue[:], codeHash)
 		a.CodeHash = InternCodeHash(codeHashValue)
-		pos += codeHashBytes
 	}
-	if pos >= len(enc) {
-		return fmt.Errorf("deserialse2: %d >= %d ", pos, len(enc))
-	}
-	incBytes := int(enc[pos])
-	pos++
-	if incBytes > 0 {
-		a.Incarnation = common.BytesToUint64(enc[pos : pos+incBytes])
+	if len(incarnation) > 0 {
+		a.Incarnation = common.BytesToUint64(incarnation)
 	}
 	return nil
 }
 
-// DeserialiseV3CodeHash extracts just the codeHash field from a
-// SerialiseV3-encoded account, skipping the full decode (balance parse,
-// codeHash interning) that DeserialiseV3 pays. It parses only up to and
-// including the codeHash field — later fields are not validated. Returns a
-// subslice of enc — valid only while enc is — or nil when the record is
-// malformed up to that field or the account has no code (including
-// non-canonical spellings of the empty or zero sentinel, which
-// CodeHash.IsEmpty treats as no-code).
+// DeserialiseV3CodeHash returns the code hash as a subslice of enc.
+// It skips the nonce and balance using their length prefixes and ignores
+// later fields. It returns nil for a missing, truncated, zero or empty code
+// hash, or if the encoded hash length differs from 32 bytes.
 func DeserialiseV3CodeHash(enc []byte) []byte {
 	pos := 0
 	for range 2 { // skip the length-prefixed nonce and balance fields
-		if pos >= len(enc) {
+		var ok bool
+		if _, pos, ok = v3Field(enc, pos); !ok {
 			return nil
 		}
-		pos += 1 + int(enc[pos])
 	}
-	if pos >= len(enc) {
+	h, _, ok := v3Field(enc, pos)
+	if !ok || len(h) != length.Hash {
 		return nil
 	}
-	codeHashBytes := int(enc[pos])
-	pos++
-	if codeHashBytes != length.Hash || pos+codeHashBytes > len(enc) {
-		return nil
-	}
-	h := enc[pos : pos+codeHashBytes]
 	if ch := common.Hash(h); ch == (common.Hash{}) || ch == empty.CodeHash {
 		return nil
 	}

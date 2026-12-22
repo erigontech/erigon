@@ -140,9 +140,7 @@ func TestDeepFold_BranchSurvivorCollapse(t *testing.T) {
 	mk, mu := buildMixedCorpus(0xC0FFEE, 4000)
 	k1 := append(append([][]byte{}, mk...), wk1...)
 	u1 := append(append([]commitment.Update{}, mu...), wu1...)
-	for _, w := range []int{1, 4, 8} {
-		requireAllEnginesParity(t, k1, u1, wk2, wu2, w)
-	}
+	requireAllEnginesParity(t, k1, u1, wk2, wu2, 1, 4, 8)
 }
 
 // Leaf hash must be the storage root, not the leaf cell's zero hash.
@@ -152,9 +150,7 @@ func TestDeepFold_LeafSurvivorCollapse(t *testing.T) {
 	mk, mu := buildMixedCorpus(0x5EED, 3000)
 	k1 := append(append([][]byte{}, mk...), wk1...)
 	u1 := append(append([]commitment.Update{}, mu...), wu1...)
-	for _, w := range []int{1, 4, 8} {
-		requireAllEnginesParity(t, k1, u1, wk2, wu2, w)
-	}
+	requireAllEnginesParity(t, k1, u1, wk2, wu2, 1, 4, 8)
 }
 
 // Account-only re-touch must keep the singleton's storage slot; cross-engine parity is
@@ -805,9 +801,7 @@ func TestDeepFold_SingleSlotSurvivorNotLoaded(t *testing.T) {
 	}
 	k2, u2 := b2.Build()
 
-	for _, wk := range []int{1, 4, 8} {
-		requireAllEnginesParity(t, k1, u1, k2, u2, wk)
-	}
+	requireAllEnginesParity(t, k1, u1, k2, u2, 1, 4, 8)
 }
 
 func TestDeepIntegration_BranchParity(t *testing.T) {
@@ -960,10 +954,11 @@ func concurrentAccountRoot(ms *MockState, addr, accHash []byte, accNib int, accU
 }
 
 func TestDeepConcurrent_WhaleParity(t *testing.T) {
-	addr, accHash, accNib, accUpd, pk, upds, groups := whaleByNibble(750_000)
+	addr, accHash, accNib, accUpd, pk, upds, groups := whaleByNibble(100_000)
 
 	ms := NewMockState(t)
 	seq := NewHexPatriciaHashed(length.Addr, ms, commitment.DefaultTrieConfig())
+	seq.branchEncoder.maxDeferredUpdates = 10_000 // the fold must also resume after a capacity flush
 	seqRoot := processBatch(t, ms, seq, pk, upds)
 
 	conRoot, err := concurrentAccountRoot(ms, addr, accHash, accNib, accUpd, groups, true)

@@ -237,11 +237,11 @@ func sameRun(a, b *Draft, ra, rb *types.Receipt, w *writes) (bool, error) {
 
 // sameAccount reports whether addr has the same balance, nonce and code in
 // a and b.
-func sameAccount(a, b *state.IntraBlockState, addr accounts.Address) (bool, error) {
-	for _, read := range []func(*state.IntraBlockState) (any, error){
-		func(s *state.IntraBlockState) (any, error) { return s.GetBalance(addr) },
-		func(s *state.IntraBlockState) (any, error) { return s.GetNonce(addr) },
-		func(s *state.IntraBlockState) (any, error) { return s.GetCodeHash(addr) },
+func sameAccount(a, b *state.TransactionState, addr accounts.Address) (bool, error) {
+	for _, read := range []func(*state.TransactionState) (any, error){
+		func(s *state.TransactionState) (any, error) { return s.GetBalance(addr) },
+		func(s *state.TransactionState) (any, error) { return s.GetNonce(addr) },
+		func(s *state.TransactionState) (any, error) { return s.GetCodeHash(addr) },
 	} {
 		x, err := read(a)
 		if err != nil {

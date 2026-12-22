@@ -3,6 +3,7 @@ package p2p
 import (
 	"encoding/hex"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -17,9 +18,8 @@ const (
 	gossipSubDout = 1  // topic stable mesh target out degree. // Dout must be set below Dlo, and must not exceed D / 2.
 
 	// gossip parameters
-	gossipSubMcacheLen    = 6   // number of windows to retain full messages in cache for `IWANT` responses
-	gossipSubMcacheGossip = 3   // number of windows to gossip about
-	gossipSubSeenTTL      = 550 // number of heartbeat intervals to retain message IDs
+	gossipSubMcacheLen    = 6 // number of windows to retain full messages in cache for `IWANT` responses
+	gossipSubMcacheGossip = 3 // number of windows to gossip about
 	// heartbeat interval
 	gossipSubHeartbeatInterval = 700 * time.Millisecond // frequency of heartbeat, milliseconds
 )
@@ -39,6 +39,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 	}
 	oneSlotDuration := time.Duration(beaconConfig.SecondsPerSlot) * time.Second
 	oneEpochDuration := time.Duration(beaconConfig.SlotsPerEpoch) * oneSlotDuration
+	seenTTL := 2 * oneEpochDuration // seen_ttl of the consensus p2p spec
 
 	thresholds := &pubsub.PeerScoreThresholds{
 		GossipThreshold:             -4000,
@@ -63,11 +64,13 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		DecayInterval:               oneSlotDuration,
 		DecayToZero:                 gossip.DecayToZero,
 		RetainScore:                 100 * oneEpochDuration, // Retain for 100 epochs
+		SeenMsgTTL:                  seenTTL,
 	}
 	pubsubQueueSize := 600
 	psOpts := []pubsub.Option{
 		pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign),
 		pubsub.WithMessageIdFn(p.msgId),
+		pubsub.WithSeenMessagesTTL(seenTTL),
 		pubsub.WithNoAuthor(),
 		pubsub.WithPeerOutboundQueueSize(pubsubQueueSize),
 		pubsub.WithMaxMessageSize(int(p.cfg.NetworkConfig.MaxGossipMessageSize())),
@@ -76,6 +79,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		pubsub.WithGossipSubParams(pubsubGossipParam()),
 		pubsub.WithSubscriptionFilter(gossipSubscriptionFilter(forkDigests, gossipTopicNames(p.cfg.NetworkConfig, beaconConfig))),
 		pubsub.WithMessagePriority(gossipMessageHasPriority),
+		pubsub.WithMaxOutboundSubscriptionsPerRPC(maxOutboundSubscriptionsPerRPC),
 	}
 	return psOpts, nil
 }
@@ -87,6 +91,10 @@ func gossipMessageHasPriority(m *pubsub.Message) bool {
 
 // maxSubscriptionsPerRPC is above what an honest peer sends for all subnets of two fork digests.
 const maxSubscriptionsPerRPC = 500
+
+// maxOutboundSubscriptionsPerRPC keeps each RPC under the limit of peers that ignore the subscriptions of an RPC above
+// twice their topic count per fork. Every fork has at least 69 topics.
+const maxOutboundSubscriptionsPerRPC = 128
 
 // gossipTopicNames lists every gossip topic name. Gossipsub keeps each topic a peer subscribes to until it
 // disconnects, so the accepted set has to be finite. A topic missing here can be neither joined nor seen from peers.
@@ -125,7 +133,7 @@ func gossipTopicNames(networkConfig *clparams.NetworkConfig, beaconConfig *clpar
 }
 
 // scheduledForkDigests returns the digest of every fork and blob parameter change in the schedule.
-func (p *p2pManager) scheduledForkDigests(beaconConfig *clparams.BeaconChainConfig) ([]string, error) {
+func (p *p2pManager) scheduledForkDigests(beaconConfig *clparams.BeaconChainConfig) (map[string]clparams.StateVersion, error) {
 	epochs := make([]uint64, 0, len(beaconConfig.ForkVersionSchedule)+len(beaconConfig.BlobSchedule))
 	for _, fork := range beaconConfig.ForkVersionSchedule {
 		if fork.Epoch != beaconConfig.FarFutureEpoch {
@@ -135,22 +143,28 @@ func (p *p2pManager) scheduledForkDigests(beaconConfig *clparams.BeaconChainConf
 	for _, blobParameters := range beaconConfig.BlobSchedule {
 		epochs = append(epochs, blobParameters.Epoch)
 	}
-	digests := make([]string, 0, len(epochs))
+	digests := make(map[string]clparams.StateVersion, len(epochs))
 	for _, epoch := range epochs {
 		digest, err := p.ethClock.ComputeForkDigest(epoch)
 		if err != nil {
 			return nil, err
 		}
-		digests = append(digests, hex.EncodeToString(digest[:]))
+		digests[hex.EncodeToString(digest[:])] = beaconConfig.GetCurrentStateVersion(epoch)
 	}
 	return digests, nil
 }
 
 // gossipSubscriptionFilter accepts only gossip topics of the scheduled forks and refuses oversized batches.
-func gossipSubscriptionFilter(forkDigests, topicNames []string) pubsub.SubscriptionFilter {
+func gossipSubscriptionFilter(forkDigests map[string]clparams.StateVersion, topicNames []string) pubsub.SubscriptionFilter {
 	topics := make([]string, 0, len(forkDigests)*len(topicNames))
-	for _, digest := range forkDigests {
+	for digest, version := range forkDigests {
 		for _, name := range topicNames {
+			if !version.HasSyncCommittee() && strings.HasPrefix(name, "sync_committee_") {
+				continue
+			}
+			if !version.HasLightClient() && (name == gossip.TopicNameLightClientFinalityUpdate || name == gossip.TopicNameLightClientOptimisticUpdate) {
+				continue
+			}
 			topics = append(topics, "/eth2/"+digest+"/"+name+"/"+gossip.SSZSnappyCodec)
 		}
 	}

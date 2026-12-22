@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -241,10 +243,7 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 	realVerifyMultipleSignatures := blsVerifyMultipleSignatures
 	firstBatchSize := make(chan int, 1)
 	var recordFirstBatch sync.Once
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, []bls.Signature, error) {
-		recordFirstBatch.Do(func() { firstBatchSize <- len(signatures) })
-		return realVerifyMultipleSignatures(signatures, signRoots, pks)
-	}
+	ours := make(map[string]bool, count)
 
 	root := make([]byte, 32)
 	otherRoot := make([]byte, 32)
@@ -279,6 +278,7 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 			signature[0] = 0xc0
 			signature[len(signature)-1] = 1
 		}
+		ours[string(signature)] = true
 		valid, _ := bls.VerifyAggregate(signature, signingRoot, [][]byte{publicKey})
 		expectedValid = append(expectedValid, valid)
 		entries = append(entries, &AggregateVerificationData{
@@ -289,39 +289,57 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 		})
 	}
 
-	verifier := NewBatchSignatureVerifier(t.Context(), nil)
-	results := make([]chan error, count)
-	for i := range entries {
-		results[i] = make(chan error, 1)
-		go func() {
-			results[i] <- verifier.VerifyPayloadAttestation(t.Context(), entries[i])
-		}()
+	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, []bls.Signature, error) {
+		// A verifier left running by an earlier test can call this hook too: count only batches with this test's entries.
+		// Installed after ours is filled, so that verifier never reads the map while it is written.
+		if slices.ContainsFunc(signatures, func(s []byte) bool { return ours[string(s)] }) {
+			recordFirstBatch.Do(func() { firstBatchSize <- len(signatures) })
+		}
+		return realVerifyMultipleSignatures(signatures, signRoots, pks)
 	}
-	waitForQueuedVerification(t, verifier.payloadAttestationVerify, count)
-	verifier.Start()
 
-	deadline := time.NewTimer(5 * time.Second)
-	defer deadline.Stop()
-	for i := range entries {
-		var err error
+	// Fake time: the 20 ms flush tick cannot fire while the queued entries are drained.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+		verifier := NewBatchSignatureVerifier(ctx, nil)
+		results := make([]chan error, count)
+		for i := range entries {
+			results[i] = make(chan error, 1)
+			go func() {
+				results[i] <- verifier.VerifyPayloadAttestation(t.Context(), entries[i])
+			}()
+		}
+		synctest.Wait()
+		require.Len(t, verifier.payloadAttestationVerify, count)
+		verifier.Start()
+
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for i := range entries {
+			var err error
+			select {
+			case err = <-results[i]:
+			case <-deadline.C:
+				t.Fatalf("timed out waiting for payload attestation result %d", i)
+			}
+			if expectedValid[i] {
+				require.NoError(t, err, "entry %d", i)
+				continue
+			}
+			require.Error(t, err, "entry %d", i)
+			require.NotErrorIs(t, err, ErrIgnore, "entry %d", i)
+		}
 		select {
-		case err = <-results[i]:
+		case size := <-firstBatchSize:
+			require.Equal(t, count, size)
 		case <-deadline.C:
-			t.Fatalf("timed out waiting for payload attestation result %d", i)
+			t.Fatal("timed out waiting for first payload attestation batch size")
 		}
-		if expectedValid[i] {
-			require.NoError(t, err, "entry %d", i)
-			continue
-		}
-		require.Error(t, err, "entry %d", i)
-		require.NotErrorIs(t, err, ErrIgnore, "entry %d", i)
-	}
-	select {
-	case size := <-firstBatchSize:
-		require.Equal(t, count, size)
-	case <-deadline.C:
-		t.Fatal("timed out waiting for first payload attestation batch size")
-	}
+	})
 }
 
 func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T) {
@@ -506,27 +524,32 @@ func TestBatchSignatureVerifierBoundsBlockingBans(t *testing.T) {
 	})
 	verifier.Start()
 
-	queueInvalidBatch := func() {
+	// Each batch comes from its own peer, so banPeer does not skip its ban as a
+	// duplicate and the bans fill and overflow peerBanQueue.
+	queueInvalidBatch := func(batch int) {
 		for range batchSignatureVerificationThreshold {
 			verifier.syncContributionVerify <- &AggregateVerificationData{
 				Signatures:  [][]byte{{2}},
 				SignRoots:   [][]byte{{2}},
 				Pks:         [][]byte{{2}},
 				F:           func() {},
-				SendingPeer: &sentinelproto.Peer{Pid: "invalid-peer"},
+				SendingPeer: &sentinelproto.Peer{Pid: fmt.Sprintf("invalid-peer-%d", batch)},
 			}
 		}
 	}
 
-	queueInvalidBatch()
+	queueInvalidBatch(0)
 	select {
 	case <-banStarted:
 	case <-time.After(time.Second):
 		t.Fatal("peer ban did not start")
 	}
 	baselineGoroutines := runtime.NumGoroutine()
-	for range 319 {
-		queueInvalidBatch()
+	// One ban blocks in BanPeer and peerBanQueueSize wait in the queue; the
+	// remaining batches find the queue full.
+	const invalidBatches = peerBanQueueSize + 64
+	for batch := 1; batch < invalidBatches; batch++ {
+		queueInvalidBatch(batch)
 	}
 
 	validResult := make(chan error, 1)
@@ -543,6 +566,14 @@ func TestBatchSignatureVerifierBoundsBlockingBans(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("later batch did not report its result")
 	}
+
+	// The valid entry is verified after every invalid batch before it, so all
+	// of their bans have been offered to the queue by now.
+	require.Len(t, verifier.peerBanQueue, peerBanQueueSize, "peer ban queue was not saturated")
+	verifier.pendingPeerBansMu.Lock()
+	pendingBans := len(verifier.pendingPeerBans)
+	verifier.pendingPeerBansMu.Unlock()
+	require.Equal(t, peerBanQueueSize+1, pendingBans, "only the blocked ban and the queued bans are pending")
 
 	require.LessOrEqual(t, runtime.NumGoroutine(), baselineGoroutines+4)
 }
@@ -806,6 +837,21 @@ func TestBatchSignatureVerifierWaitReturnsIgnoreOnContextCancel(t *testing.T) {
 	require.ErrorIs(t, err, ErrIgnore)
 }
 
+func TestBatchSignatureVerifierFlushWaitsForAttestationCallbacks(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	verifier := NewBatchSignatureVerifier(t.Context(), nil)
+	applied := make(chan struct{}, 2)
+	for _, queue := range []chan *AggregateVerificationData{verifier.attVerifyAndExecute, verifier.aggregateProofVerify} {
+		entry := newRepeatedSignatureEntry(1, 1)
+		entry.F = func() { applied <- struct{}{} }
+		queue <- entry
+		verifier.startVerifier(queue, time.Hour)
+	}
+	require.NoError(t, verifier.FlushAttestations(t.Context()))
+	require.Len(t, applied, 2)
+}
+
 func TestBatchVerificationHandsEachItemItsDecompressedSignatures(t *testing.T) {
 	root := make([]byte, 32)
 	items := make([]*AggregateVerificationData, 3)
@@ -828,4 +874,88 @@ func TestBatchVerificationHandsEachItemItsDecompressedSignatures(t *testing.T) {
 		require.Equal(t, item.Signatures[0], item.VerifiedSignature(0).Bytes())
 		require.Nil(t, item.VerifiedSignature(1))
 	}
+}
+
+func TestBatchSignatureVerifierQueuesOneBanPerPeer(t *testing.T) {
+	verifier := NewBatchSignatureVerifier(t.Context(), &recordingBanSentinel{})
+
+	for range 2 * peerBanQueueSize {
+		verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	}
+	require.Len(t, verifier.peerBanQueue, 1)
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "other-peer"})
+	require.Len(t, verifier.peerBanQueue, 2)
+}
+
+func TestBatchSignatureVerifierSkipsPeerWhileItsBanRuns(t *testing.T) {
+	banStarted := make(chan struct{})
+	releaseBan := make(chan struct{})
+	t.Cleanup(func() { close(releaseBan) })
+	verifier := NewBatchSignatureVerifier(t.Context(), &blockingBanSentinel{
+		started: banStarted,
+		release: releaseBan,
+	})
+	verifier.Start()
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	select {
+	case <-banStarted:
+	case <-time.After(time.Second):
+		t.Fatal("peer ban did not start")
+	}
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	require.Empty(t, verifier.peerBanQueue)
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "other-peer"})
+	require.Len(t, verifier.peerBanQueue, 1)
+}
+
+func TestBatchSignatureVerifierQueuesPeerAgainAfterItsBan(t *testing.T) {
+	sentinel := &recordingBanSentinel{banned: make(chan string, 2)}
+	verifier := NewBatchSignatureVerifier(t.Context(), sentinel)
+	verifier.Start()
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	require.Equal(t, "repeated-peer", <-sentinel.banned)
+
+	require.Eventually(t, func() bool {
+		verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+		select {
+		case pid := <-sentinel.banned:
+			return pid == "repeated-peer"
+		default:
+			return false
+		}
+	}, time.Second, time.Millisecond)
+}
+
+func flushVerifier(verifier *BatchSignatureVerifier, queue chan *AggregateVerificationData) error {
+	verifier.startVerifier(queue, time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return verifier.flush(ctx, queue)
+}
+
+func requireFlushVerifier(t *testing.T, verifier *BatchSignatureVerifier, queue chan *AggregateVerificationData, queued int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(queue) == queued }, 5*time.Second, time.Millisecond)
+	require.NoError(t, flushVerifier(verifier, queue))
+}
+
+func processInOneBatch(t *testing.T, verifier *BatchSignatureVerifier, queue chan *AggregateVerificationData, calls ...func() error) []error {
+	t.Helper()
+	results := make([]chan error, len(calls))
+	for i, call := range calls {
+		results[i] = make(chan error, 1)
+		go func() { results[i] <- call() }()
+		require.Eventually(t, func() bool { return len(queue) == i+1 }, 5*time.Second, time.Millisecond)
+	}
+	requireFlushVerifier(t, verifier, queue, len(calls))
+	errs := make([]error, len(calls))
+	for i := range results {
+		errs[i] = <-results[i]
+	}
+	return errs
 }

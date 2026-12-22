@@ -10,17 +10,15 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/dbcfg"
-	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 )
 
 // AggOpts is an Aggregator builder and contains only runtime-changeable configs (which may vary between Erigon nodes)
@@ -255,47 +253,59 @@ func CheckMixedCommitmentFiles(d datadir.Dirs) error {
 	return nil
 }
 
-// CommitmentV3OfDatadir opens chaindata itself when db is nil.
-func CommitmentV3OfDatadir(ctx context.Context, d datadir.Dirs, logger log.Logger, db kv.RoDB) (v3, found bool, err error) {
-	if v3, found, err = CommitmentV3OfFiles(d); err != nil || found {
-		return v3, found, err
+// CheckChaindataSchema refuses a chaindata whose domain values still have the old keys.
+func CheckChaindataSchema(db kv.RoDB) error {
+	if !kv.HasLegacyDomainVals(db) {
+		return nil
 	}
-	if db != nil {
-		return commitmentV3OfDB(ctx, db)
-	}
-	return commitmentV3OfChaindata(ctx, d.Chaindata, logger)
+	return fmt.Errorf("%s has an older DB schema: start Erigon once to upgrade it to %d.%d", db.Path(), kv.DBSchemaVersion.Major, kv.DBSchemaVersion.Minor)
 }
 
-func commitmentV3OfChaindata(ctx context.Context, path string, logger log.Logger) (v3, found bool, err error) {
-	exists, err := dir.FileExist(filepath.Join(path, "mdbx.dat"))
-	if err != nil || !exists {
-		return false, false, err
-	}
-	db, err := mdbx.New(dbcfg.ChainDB, logger).Path(path).Accede(true).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg {
-			return kv.TableCfg{kv.TblCommitmentVals: {Flags: kv.DupSort, IsDeprecated: true}}
-		}).Open(ctx)
-	if err != nil {
-		return false, false, fmt.Errorf("opening chaindata to read its commitment state: %w", err)
-	}
-	defer db.Close()
-	return commitmentV3OfDB(ctx, db)
-}
-
-func commitmentV3OfDB(ctx context.Context, db kv.RoDB) (v3, found bool, err error) {
-	err = db.View(ctx, func(tx kv.Tx) (err error) {
-		exists, err := tx.(kv.BucketMigrator).ExistsTable(kv.TblCommitmentVals)
-		if err != nil || !exists {
-			return err
-		}
-		if v3, err = tx.Has(kv.TblCommitmentVals, commitment.KeyCommitmentV3State); err != nil || v3 {
-			found = v3
-			return err
-		}
-		found, err = tx.Has(kv.TblCommitmentVals, commitment.KeyCommitmentState)
+func CheckChaindataTrie(ctx context.Context, db kv.RoDB, d datadir.Dirs) error {
+	if err := CheckChaindataSchema(db); err != nil {
 		return err
-	})
-	return v3, found, err
+	}
+	v3 := statecfg.ExperimentalCommitmentV3
+	ownKey, otherKey := commitment.KeyCommitmentState, commitment.KeyCommitmentV3State
+	if v3 {
+		ownKey, otherKey = otherKey, ownKey
+	}
+	var ownFound, otherFound bool
+	if err := db.View(ctx, func(tx kv.Tx) (err error) {
+		c, err := tx.Cursor(kv.TblCommitmentVals)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		if _, _, otherFound, err = seekVals(c, nil, otherKey, 0, kv.NoStepBound); err != nil || !otherFound {
+			return err
+		}
+		_, _, ownFound, err = seekVals(c, nil, ownKey, 0, kv.NoStepBound)
+		return err
+	}); err != nil || !otherFound {
+		return err
+	}
+	if err := CheckExecResetDone(d); err != nil {
+		return err
+	}
+	filesV3, filesFound, err := CommitmentV3OfFiles(d)
+	if err != nil {
+		return err
+	}
+	mismatch, selected, selectHeld := commitmentdb.OtherTrieMismatch(v3)
+	path := db.Path()
+	if filesFound && filesV3 != v3 {
+		msg := fmt.Sprintf("chaindata %s and the commitment files hold %s: %s", path, mismatch, selectHeld)
+		if v3 {
+			msg += ", or convert the files with `integration commitment convert --v3` and run `integration stage_exec --reset`"
+		}
+		return errors.New(msg)
+	}
+	msg := fmt.Sprintf("chaindata %s holds %s: to run with the %s trie, either run `integration stage_exec --reset` or remove chaindata (`rm -rf '%s'`)", path, mismatch, selected, strings.ReplaceAll(path, "'", `'\''`))
+	if !filesFound && !ownFound {
+		msg += "; or " + selectHeld
+	}
+	return errors.New(msg)
 }
 
 func CommitmentV3OfFiles(d datadir.Dirs) (v3, found bool, err error) {

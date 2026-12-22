@@ -35,7 +35,6 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
-	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -121,6 +120,8 @@ type peerRequestBackend interface {
 	GetPeersCount() (active int, connected int, disconnected int)
 	MarkPeerUseful(pid peer.ID)
 	ConsumeDuplicateLoss(pid peer.ID) bool
+	BanPeer(pid peer.ID)
+	DropPeer(pid peer.ID)
 	Config() *sentinel.SentinelConfig
 	ReqRespHandler() http.Handler
 }
@@ -143,14 +144,7 @@ func NewSentinelServer(ctx context.Context, sentinel *sentinel.Sentinel, logger 
 // dropPeer disconnects pid and forgets it, so the same failing peer is not
 // picked again for the next request.
 func (s *SentinelServer) dropPeer(pid peer.ID) {
-	s.sentinel.Host().Peerstore().RemovePeer(pid)
-	s.closePeer(pid)
-}
-
-func (s *SentinelServer) closePeer(pid peer.ID) {
-	if err := s.sentinel.Host().Network().ClosePeer(pid); err != nil {
-		s.logger.Trace("[sentinel] failed to close peer", "peer", pid, "err", err)
-	}
+	s.peerRequestBackend.DropPeer(pid)
 }
 
 func (s *SentinelServer) BanPeer(ctx context.Context, p *sentinelproto.Peer) (*sentinelproto.EmptyMessage, error) {
@@ -169,10 +163,13 @@ func (s *SentinelServer) BanPeerForInvalidData(_ context.Context, p *sentinelpro
 	if err := pid.UnmarshalText([]byte(p.GetPid())); err != nil {
 		return nil, err
 	}
-	s.logger.Debug("[Sentinel] Banning peer", "peer", pid)
-	s.sentinel.Peers().SetBanStatus(pid, true)
-	s.dropPeer(pid)
+	s.banPeerForInvalidData(pid)
 	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func (s *SentinelServer) banPeerForInvalidData(pid peer.ID) {
+	s.logger.Debug("[Sentinel] Banning peer", "peer", pid)
+	s.peerRequestBackend.BanPeer(pid)
 }
 
 // RewardPeer records that the peer answered one of our data requests with data that decoded.
@@ -204,6 +201,36 @@ func (s *SentinelServer) dropFailedPeer(pid peer.ID, err error) {
 	if s.dropOnFailure(pid, err) {
 		s.dropPeer(pid)
 	}
+}
+
+// dropFailedRead handles a response body that could not be read. A response over a cap that bounds every valid
+// response to the request is invalid data, so the peer is banned whatever the peer count.
+func (s *SentinelServer) dropFailedRead(pid peer.ID, err error, capBoundsValidResponses bool) {
+	if capBoundsValidResponses && errors.Is(err, httpreqresp.ErrResponseTooLarge) {
+		s.banPeerForInvalidData(pid)
+		return
+	}
+	s.dropFailedPeer(pid, err)
+}
+
+// capBoundsValidResponses reports whether the response cap bounds all valid responses of the negotiated protocol,
+// as the reqresp handler sizes the cap by it. A multi-chunk request without a budget, or with a budget above the
+// local ceiling, gets a smaller cap, and an unknown protocol gets the single-object cap.
+func capBoundsValidResponses(negotiatedTopic string, maxResponseBytes uint64) bool {
+	for _, p := range communication.AllProtocols {
+		if p.ID == negotiatedTopic {
+			return !p.MultiChunk ||
+				(maxResponseBytes > 0 && httpreqresp.MaxResponseBodySize(negotiatedTopic, maxResponseBytes) == maxResponseBytes)
+		}
+	}
+	return false
+}
+
+// capBoundsValidErrorResponses reports whether the response cap bounds all valid responses and also fits every valid
+// error message, which can be longer than a small caller budget.
+func capBoundsValidErrorResponses(negotiatedTopic string, maxResponseBytes uint64) bool {
+	return capBoundsValidResponses(negotiatedTopic, maxResponseBytes) &&
+		httpreqresp.MaxResponseBodySize(negotiatedTopic, maxResponseBytes) >= httpreqresp.MaxErrorResponseBytes
 }
 
 func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sentinelproto.RequestData) (*sentinelproto.ResponseData, error) {
@@ -281,7 +308,7 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			s.dropFailedPeer(pid, err)
+			s.dropFailedRead(pid, err, capBoundsValidErrorResponses(resp.Header.Get("REQRESP-TOPIC"), req.MaxResponseBytes))
 			return nil, err
 		}
 		peerErr := &PeerResponseError{
@@ -300,10 +327,9 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		// An over-cap flood surfaces here as ErrResponseTooLarge rather than a non-2xx status, so
-		// drop the peer as the status path above would.
+		// An over-cap flood surfaces here as ErrResponseTooLarge rather than a non-2xx status.
 		if errors.Is(err, httpreqresp.ErrResponseTooLarge) {
-			s.dropFailedPeer(pid, err)
+			s.dropFailedRead(pid, err, capBoundsValidResponses(resp.Header.Get("REQRESP-TOPIC"), req.MaxResponseBytes))
 		}
 		return nil, err
 	}
@@ -383,9 +409,7 @@ func (s *SentinelServer) Identity(ctx context.Context, in *sentinelproto.EmptyMe
 }
 
 func (s *SentinelServer) SetStatus(_ context.Context, req *sentinelproto.Status) (*sentinelproto.EmptyMessage, error) {
-	// Send the request and get the data if we get an answer.
 	s.sentinel.SetStatus(&cltypes.Status{
-		ForkDigest:     utils.Uint32ToBytes4(req.ForkDigest),
 		FinalizedRoot:  gointerfaces.ConvertH256ToHash(req.FinalizedRoot),
 		HeadRoot:       gointerfaces.ConvertH256ToHash(req.HeadRoot),
 		FinalizedEpoch: req.FinalizedEpoch,

@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/abstract"
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
@@ -44,6 +43,7 @@ func NewEpochProcessing(fn func(s abstract.BeaconState) error) *EpochProcessing 
 func (b *EpochProcessing) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err error) {
 	testState, err := spectest.ReadBeaconState(root, c.Version(), spectest.PreSsz)
 	require.NoError(t, err)
+	freezeSibling(t, testState)
 
 	var expectedError bool
 	expectedState, err := spectest.ReadBeaconState(root, c.Version(), spectest.PostSsz)
@@ -79,11 +79,8 @@ var eth1DataResetTest = NewEpochProcessing(func(s abstract.BeaconState) error {
 var historicalRootsUpdateTest = NewEpochProcessing(statechange.ProcessHistoricalRootsUpdate)
 
 var inactivityUpdateTest = NewEpochProcessing(func(s abstract.BeaconState) error {
-	var unslashedIndiciesSet [][]bool
-	if s.Version() >= clparams.AltairVersion {
-		unslashedIndiciesSet = statechange.GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
-	}
-	return statechange.ProcessInactivityScores(s, state.EligibleValidatorsIndicies(s), unslashedIndiciesSet)
+	eligible, flags := state.EligibleValidatorsAndParticipation(s)
+	return statechange.ProcessInactivityScores(s, eligible, flags)
 })
 
 var justificationFinalizationTest = NewEpochProcessing(func(s abstract.BeaconState) error {
@@ -100,11 +97,8 @@ var randaoMixesTest = NewEpochProcessing(statechange.ProcessRandaoMixesReset)
 var registryUpdatesTest = NewEpochProcessing(statechange.ProcessRegistryUpdates)
 
 var rewardsAndPenaltiesTest = NewEpochProcessing(func(s abstract.BeaconState) error {
-	var unslashedIndiciesSet [][]bool
-	if s.Version() >= clparams.AltairVersion {
-		unslashedIndiciesSet = statechange.GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
-	}
-	return statechange.ProcessRewardsAndPenalties(s, state.EligibleValidatorsIndicies(s), unslashedIndiciesSet)
+	eligible, flags := state.EligibleValidatorsAndParticipation(s)
+	return statechange.ProcessRewardsAndPenalties(s, eligible, flags)
 })
 
 var slashingsTest = NewEpochProcessing(statechange.ProcessSlashings)
