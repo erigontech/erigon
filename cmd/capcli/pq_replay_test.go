@@ -344,7 +344,16 @@ func TestPQReplayEnvelope(t *testing.T) {
 
 			envelope.Message.BeaconBlockRoot[0] ^= 1
 			writeReplaySSZ(t, path, envelope)
-			checkReplayError(t, r, "process envelope:", nil)
+			for _, checks := range []bool{false, true} {
+				t.Run(fmt.Sprintf("process envelope:/checks=%t", checks), func(t *testing.T) {
+					r.Checks = checks
+					want := "invalid envelope signature"
+					if !checks {
+						want = fmt.Sprintf("beacon_block_root %v does not match latest_block_header root", envelope.Message.BeaconBlockRoot)
+					}
+					require.ErrorContains(t, r.Run(t.Context()), "process envelope: ProcessExecutionPayloadEnvelope: "+want)
+				})
+			}
 
 			writeReplaySSZ(t, path, cltypes.NewSignedExecutionPayloadEnvelope(&cfg, clparams.GloasVersion))
 			checkReplayError(t, r, "decode envelope:", ssz.ErrLowBufferSize)
