@@ -303,7 +303,7 @@ func TestPubkeyIndexSharedBaseConcurrentMutation(t *testing.T) {
 func validatorWithIndex(index uint64) solid.Validator {
 	validator := solid.NewValidator()
 	var publicKey [48]byte
-	binary.LittleEndian.PutUint64(publicKey[:8], index+1)
+	binary.LittleEndian.PutUint64(publicKey[40:], index+1)
 	validator.SetPublicKey(publicKey)
 	return validator
 }
@@ -424,7 +424,7 @@ func TestInitBeaconStateSharingWithDuplicateKeyBeyondTheLimitMatchesDecodeSSZ(t 
 func collidingValidator(index uint64, variant byte) solid.Validator {
 	validator := activeValidatorWithIndex(index)
 	key := validator.PublicKey()
-	key[8] = variant
+	key[39] = variant
 	validator.SetPublicKey(key)
 	return validator
 }
@@ -557,7 +557,7 @@ func FuzzPubkeyIndexMatchesRegistry(f *testing.F) {
 		f.Add(seed)
 	}
 	fuzzKey := func(prefix, suffix byte) (key [48]byte) {
-		key[0], key[8] = prefix+1, suffix
+		key[40], key[39] = prefix+1, suffix
 		return key
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -674,15 +674,34 @@ func TestPubkeyIndexBaseKeepsFullKeysOnlyForSharedPrefixes(t *testing.T) {
 
 	require.Nil(t, newPubkeyIndex(validatorSet(1, 2, 3, 4, 5, 6, 7, 8)).base.collided)
 
-	byteSeven := activeValidatorWithIndex(1)
-	key := byteSeven.PublicKey()
-	key[7] = 1
-	byteSeven.SetPublicKey(key)
-	beaconState := stateOf(t, activeValidatorWithIndex(1), byteSeven)
+	lastPrefixByte := activeValidatorWithIndex(1)
+	key := lastPrefixByte.PublicKey()
+	key[47] = 1
+	lastPrefixByte.SetPublicKey(key)
+	beaconState := stateOf(t, activeValidatorWithIndex(1), lastPrefixByte)
 	require.Len(t, beaconState.publicKeyIndices.base.prefixes, 2)
 	require.Nil(t, beaconState.publicKeyIndices.base.collided)
 	requireIndex(t, beaconState, activeValidatorWithIndex(1), 0)
-	requireIndex(t, beaconState, byteSeven, 1)
+	requireIndex(t, beaconState, lastPrefixByte, 1)
 
 	require.GreaterOrEqual(t, uint64(collidedPrefix), clparams.MainnetBeaconConfig.ValidatorRegistryLimit)
+}
+
+func TestPubkeyIndexPQKeysDoNotCollide(t *testing.T) {
+	validators := solid.NewValidatorSetWithSize(16, solid.ValidatorSizePQ)
+	for i := range 4 {
+		v := solid.NewValidatorPQ()
+		var key [48]byte
+		binary.LittleEndian.PutUint64(key[40:], uint64(i)+1)
+		v.SetPublicKey(key)
+		validators.Append(v)
+	}
+
+	index := newPubkeyIndex(validators)
+	require.Empty(t, index.base.collided)
+	for i := range validators.Length() {
+		got, ok := index.get(validators.Get(i).PublicKey(), validators)
+		require.True(t, ok)
+		require.Equal(t, uint64(i), got)
+	}
 }
