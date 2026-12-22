@@ -1323,6 +1323,37 @@ func TestAuthenticatedGossipBlockWaitingForColumnsKeepsItsPlace(t *testing.T) {
 	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
 }
 
+func TestAuthenticatedGossipBlockThatCannotBeImportedGivesItsPlace(t *testing.T) {
+	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
+	service, child, signOrphan, expect := newGossipOrphanFixture(t, proposers+1)
+	slot := child.Block.Slot
+	fcu := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
+	root, job := parkUnknownParentBlock(t, service, child, fcu, true)
+	require.ErrorContains(t, service.ProcessMessage(t.Context(), nil, child), "parent payload is not verified")
+	require.True(t, job.prioritized)
+	fcu.PayloadStatusByRootMap[child.Block.ParentRoot] = execution_client.PayloadStatusInvalidated
+	require.ErrorContains(t, service.ProcessMessage(t.Context(), nil, child), "parent payload is not verified")
+	require.False(t, job.prioritized, "a block that cannot be imported must lose its priority")
+	service.db = &blockDBError{RwDB: service.db, viewErr: errors.New("database unavailable")}
+	service.processScheduledBlock(t.Context(), root, job, time.Now())
+	require.ErrorIs(t, job.lastAttempt.err, errBlockStorage)
+	require.False(t, job.terminal)
+	require.False(t, job.prioritized, "processing must not give priority to a block that cannot be imported")
+
+	for i := range maxQueuedGossipBlocks - 1 {
+		block := signOrphan(slot, uint64(1+i/maxQueuedGossipBlocksPerProposer), byte(i%maxQueuedGossipBlocksPerProposer))
+		requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, block))
+	}
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+
+	expect(slot+1, proposers+1)
+	expected := signOrphan(slot+1, proposers+1, 0)
+	requireOrphanIgnored(t, service.ProcessMessage(t.Context(), nil, expected))
+	require.True(t, isScheduled(t, service, expected))
+	require.False(t, isScheduled(t, service, child), "a block that cannot be imported must give its place")
+	require.Equal(t, maxQueuedGossipBlocks, scheduledBlockCount(t, service))
+}
+
 func TestGossipQueueCountsEachRefusedLimit(t *testing.T) {
 	const proposers = maxQueuedGossipBlocks / maxQueuedGossipBlocksPerProposer
 	queueFull := pendingJobQueueRejectedCounter.WithLabelValues("gossip_block")
@@ -1376,17 +1407,19 @@ func TestEvictingGossipBlockThatProcessingRemovedFreesItsPlace(t *testing.T) {
 func TestRepeatedGossipBlockTakesTheNewProposerCheck(t *testing.T) {
 	for _, tc := range []struct {
 		name                      string
-		check                     proposerCheck
+		first, check              proposerCheck
 		prioritized, cannotImport bool
 	}{
 		{name: "unchecked", check: proposerUnchecked},
 		{name: "confirmed", check: proposerConfirmed, prioritized: true},
 		{name: "cannot import", check: proposerCannotImport, cannotImport: true},
+		{name: "confirmed, then cannot import", first: proposerConfirmed, check: proposerCannotImport, cannotImport: true},
+		{name: "cannot import, then confirmed", first: proposerCannotImport, check: proposerConfirmed, cannotImport: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service := newWakeTestService(t)
 			block, _ := wakeTestBlock(t, 1)
-			service.queueGossipBlock(block, proposerUnchecked)
+			service.queueGossipBlock(block, tc.first)
 			service.queueGossipBlock(block, tc.check)
 
 			job := gossipJob(t, service, block)

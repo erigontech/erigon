@@ -111,8 +111,8 @@ type blockJob struct {
 	// Retain the accepted copy to preserve its validated signature on retries.
 	pendingBlockWrite *cltypes.SignedBeaconBlock
 	// gossip marks a job that queueGossipBlock bounds: added by queueGossipBlock and not yet reused by a published or
-	// accepted block. prioritized marks one whose proposer the parent state confirmed. cannotImport marks a
-	// proposerCannotImport block, which the head lookahead never protects.
+	// accepted block. prioritized marks one whose proposer the parent state confirmed and that is not marked cannotImport.
+	// cannotImport marks a proposerCannotImport block, which the head lookahead never protects.
 	gossip       bool
 	prioritized  bool
 	cannotImport bool
@@ -1261,8 +1261,10 @@ func (b *blockService) publishBlockGossipEvent(block *cltypes.SignedBeaconBlock)
 
 // queueGossipBlock queues a gossip block that cannot be validated yet: its parent, the parent's state or the parent's
 // payload is not available. Any validator key can sign many such blocks, so the queue is bounded, and one proposer can
-// take only a part of it. When the queue is full, a block of the expected proposer replaces the oldest block whose
-// proposer is not confirmed, and a block of the head lookahead proposer replaces the oldest block without priority.
+// take only a part of it. When the queue is full, a proposerConfirmed block replaces the oldest idle gossip block without
+// priority. A proposerUnchecked block of the head lookahead proposer replaces the oldest such block that the lookahead
+// does not protect. The lookahead protects none from a proposerConfirmed block, as the parent state is the stronger
+// check. A proposerCannotImport block replaces none.
 func (b *blockService) queueGossipBlock(block *cltypes.SignedBeaconBlock, check proposerCheck) {
 	root, err := block.Block.HashSSZ()
 	if err != nil {
@@ -1329,9 +1331,10 @@ func (job *blockJob) applyProposerCheck(check proposerCheck) {
 	defer job.mu.Unlock()
 	switch check {
 	case proposerConfirmed:
-		job.prioritized = true
+		job.prioritized = !job.cannotImport
 	case proposerCannotImport:
 		job.cannotImport = true
+		job.prioritized = false
 	}
 }
 
@@ -1343,8 +1346,8 @@ type gossipEvictionCandidate struct {
 	lookahead    bool
 }
 
-// evictOldestGossipBlock replaces the oldest candidate whose proposer is not the lookahead proposer. A candidate that got
-// priority or started processing after the scan is skipped.
+// evictOldestGossipBlock replaces the oldest candidate that is not marked lookahead. A candidate that got priority or
+// started processing after the scan is skipped.
 func (b *blockService) evictOldestGossipBlock(candidates []gossipEvictionCandidate) bool {
 	slices.SortFunc(candidates, func(x, y gossipEvictionCandidate) int { return cmp.Compare(x.sequence, y.sequence) })
 	for _, c := range candidates {
@@ -1776,7 +1779,7 @@ func (b *blockService) processScheduledBlock(ctx context.Context, key [32]byte, 
 	job.mu.Lock()
 	job.running = false
 	job.waitsForColumns = errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable)
-	job.prioritized = job.prioritized || authenticated
+	job.prioritized = job.prioritized || (authenticated && !job.cannotImport)
 	if job.terminal && job.completedGeneration >= generation {
 		job.mu.Unlock()
 		return attempt
