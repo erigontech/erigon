@@ -226,9 +226,15 @@ func WriteExecutionPayloadEnvelopeSignature(tx kv.RwTx, slot uint64, blockRoot c
 }
 
 func WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx kv.RwTx, slot uint64, blockRoot common.Hash, signature []byte) error {
-	_, found, err := ReadExecutionPayloadEnvelopeSignature(tx, slot, blockRoot)
-	if err != nil || found {
+	stored, found, err := ReadExecutionPayloadEnvelopeSignature(tx, slot, blockRoot)
+	if err != nil || (found && len(stored) == len(signature)) {
 		return err
+	}
+	if found {
+		header, _, err := ReadSignedHeaderByBlockRoot(tx, blockRoot)
+		if err != nil || header == nil || header.EncodingSizeSSZ() != header.Header.EncodingSizeSSZ()+len(signature) {
+			return err
+		}
 	}
 	return WriteExecutionPayloadEnvelopeSignature(tx, slot, blockRoot, signature)
 }
@@ -541,8 +547,12 @@ func ReadSignedHeaderByBlockRoot(tx kv.Tx, blockRoot common.Hash) (*cltypes.Sign
 		return nil, false, nil
 	}
 	version := clparams.Phase0Version
-	if len(headerBytes) == h.Header.EncodingSizeSSZ()+clparams.XMSSSignatureSize {
+	switch size := len(headerBytes) - h.Header.EncodingSizeSSZ(); size {
+	case len(h.Signature):
+	case clparams.XMSSSignatureSize:
 		version = clparams.PQVersion
+	default:
+		return nil, false, fmt.Errorf("invalid beacon header signature length %d", size)
 	}
 	if err := h.DecodeSSZ(headerBytes, int(version)); err != nil {
 		return nil, false, fmt.Errorf("failed to decode BeaconHeader: %w", err)

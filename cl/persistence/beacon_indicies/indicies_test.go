@@ -257,6 +257,35 @@ func TestWriteExecutionPayloadEnvelopeSignatureIfAbsent(t *testing.T) {
 	}
 }
 
+func TestBackfillKeepsEnvelopeSignatureMatchingSignedHeader(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	bls := bytes.Repeat([]byte{1}, len(common.Bytes96{}))
+	xmss := bytes.Repeat([]byte{2}, clparams.XMSSSignatureSize)
+	for _, tc := range []struct {
+		version clparams.StateVersion
+		want    []byte
+		wrong   []byte
+	}{
+		{clparams.HezeVersion, bls, xmss},
+		{clparams.PQVersion, xmss, bls},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, tc.version)
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			require.NoError(t, WriteBeaconBlockAndIndicies(tx, block, true))
+			require.NoError(t, WriteExecutionPayloadEnvelopeSignature(tx, 0, root, tc.wrong))
+			require.NoError(t, WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx, 0, root, tc.want))
+			require.NoError(t, WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx, 0, root, tc.wrong))
+			got, found, err := ReadExecutionPayloadEnvelopeSignature(tx, 0, root)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Len(t, got, len(tc.want))
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestWriteBlockRoot(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -456,6 +485,24 @@ func TestPQBlockHeaderKeepsXMSSSignature(t *testing.T) {
 	gotRoot, err := header.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, wantRoot, gotRoot)
+}
+
+func TestReadSignedHeaderRejectsWrongSignatureSize(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.PQVersion)
+	header := block.SignedBeaconBlockHeader()
+	root, err := header.Header.HashSSZ()
+	require.NoError(t, err)
+	for _, size := range []int{97, clparams.XMSSSignatureSize - 1, 2404} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			encoded, err := header.Header.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.NoError(t, tx.Put(kv.BeaconBlockHeaders, root[:], append(encoded, make([]byte, size)...)))
+			got, _, err := ReadSignedHeaderByBlockRoot(tx, root)
+			require.ErrorContains(t, err, "signature")
+			require.Nil(t, got)
+		})
+	}
 }
 
 func TestWriteExecutionBlockNumber(t *testing.T) {
