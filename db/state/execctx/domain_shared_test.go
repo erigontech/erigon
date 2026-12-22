@@ -763,7 +763,11 @@ func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
 		sd.HandOffBuffered()
 	}
 	close(out)
-	final <- func(tx kv.RwTx) error { return sd.Flush(ctx, tx) }
+	select {
+	case final <- func(tx kv.RwTx) error { return sd.Flush(ctx, tx) }:
+	case err := <-flushed:
+		require.FailNow(t, "the flush goroutine ended before the final flush", "%v", err)
+	}
 	require.NoError(t, <-flushed)
 	require.Positive(t, handedOff)
 
