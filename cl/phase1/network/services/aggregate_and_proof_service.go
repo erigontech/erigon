@@ -353,15 +353,17 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		return err
 	}
 
+	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
 	// [REJECT] The aggregate attestation's epoch matches its target -- i.e. aggregate.data.target.epoch == compute_epoch_at_slot(aggregate.data.slot)
-	if aggregateData.Target.Epoch != epoch {
+	// Checked only for a block that has been seen. That includes a block that failed validation, which may have no header.
+	if aggregateData.Target.Epoch != epoch && (blockHeaderOK || a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot)) {
 		return errors.New("invalid target epoch in aggregate and proof")
 	}
 	// [IGNORE] The block being voted for (aggregate.data.beacon_block_root) has been seen (via both gossip and non-gossip sources) (a client MAY queue aggregates for processing once block is retrieved).
 	// Checked before the finalized ancestor, which an unknown block always fails.
-	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
 	if !blockHeaderOK {
-		if !aggregateAndProof.ImmediateProcess {
+		// An aggregate with a wrong target epoch can never become valid, so it must not take a queue entry.
+		if !aggregateAndProof.ImmediateProcess && aggregateData.Target.Epoch == epoch {
 			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) { _ = a.ProcessMessage(ctx, nil, aggregateAndProof) })
 		}
 		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, aggregateData.BeaconBlockRoot)
