@@ -57,7 +57,7 @@ type FrameValidation struct {
 // FrameSignerDependency records a recovered signer's paid ECRECOVER code read,
 // including reads that reject the signer. CodeAllowed means the raw code is
 // empty or an EIP-7702 delegation indicator.
-// Canonical means the digest equals TXPARAM(0x08); Paymaster means the recovery
+// Canonical means the digest equals the signature hash; Paymaster means the recovery
 // occurred in the separate payment frame.
 type FrameSignerDependency struct {
 	Address     common.Address

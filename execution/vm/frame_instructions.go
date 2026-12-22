@@ -51,9 +51,6 @@ func opTxParam(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 		param.Set(&tx.Fees.MaxFee)
 	case 7:
 		param.SetUint64(uint64(len(tx.BlobVersionedHashes)))
-	case 8:
-		hash := ctx.SigningHash()
-		param.SetBytes(hash[:])
 	case 9:
 		param.SetUint64(uint64(len(tx.Frames)))
 	case 10:

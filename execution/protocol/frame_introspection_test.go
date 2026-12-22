@@ -94,14 +94,7 @@ func TestFrameIntrospection(t *testing.T) {
 		want := uint256.NewInt(1).Bytes32()
 		require.Equal(t, want[:], got)
 	})
-	t.Run("signing hash", func(t *testing.T) {
-		evm, tx := introspectionEnv(t, word(program.New().Push(8).Op(txparam)))
-		got, _, err := evm.ExecuteTransactionFrame()
-		require.NoError(t, err)
-		want := tx.SigningHash(nil)
-		require.Equal(t, want[:], got)
-	})
-	for _, selector := range []int{5, 6, 12, 13, 14, 15, 16} {
+	for _, selector := range []int{5, 6, 8, 12, 13, 14, 15, 16} {
 		t.Run(fmt.Sprintf("undefined selector %d", selector), func(t *testing.T) {
 			evm, _ := introspectionEnv(t, word(program.New().Push(selector).Op(txparam)))
 			_, _, err := evm.ExecuteTransactionFrame()
