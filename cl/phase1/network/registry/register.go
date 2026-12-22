@@ -55,7 +55,9 @@ func RegisterGossipServices(
 	// For the topics registered without a per-peer limiter, see withRateLimiterByPeer.
 	add(gossip.RegisterGossipService(gm, blockService))
 	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion), gossip.WithEndVersion(clparams.IzarVersion)))
-	add(gossip.RegisterGossipService(gm, aggregateAndProofService, stallWaitReady, gossip.WithEndVersion(clparams.IzarVersion), withAggregateAndProofRateLimiter(beaconCfg)))
+	add(gossip.RegisterGossipService(gm, aggregateAndProofService, stallWaitReady, gossip.WithTopicFilter(func(_ string, version clparams.StateVersion) bool {
+		return version < clparams.IzarVersion
+	}), withAggregateAndProofRateLimiter(beaconCfg)))
 	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion), gossip.WithEndVersion(clparams.IzarVersion), withSyncCommitteeMessageRateLimiter(beaconCfg)))
 	// Attester slashings keep a per-peer limiter: the fork-choice store verifies their signatures one slashing at a time.
 	acceptsAttesterSlashings := func(peer.ID, *pubsub.Message, clparams.StateVersion) bool {
