@@ -33,11 +33,13 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -207,7 +209,18 @@ func (s *Antiquary) Loop() error {
 	log.Info("[Caplin] Stat", "blocks-static", s.sn.BlocksAvailable(), "states-static", stateBlocksAvailable, "blobs-static", s.sn.FrozenBlobs(),
 		"state-history-enabled", s.states, "block-history-enabled", s.blocks, "blob-history-enabled", s.blobs, "snapgen", s.snapgen)
 
-	if err := pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, indexedTo, indexedTo, snaptype.CaplinMergeLimit); err != nil {
+	pruneFrom := indexedTo
+	view := s.sn.View()
+	if segments := view.BeaconBlocks(); len(segments) != 0 {
+		pruneFrom = segments[0].From()
+	}
+	view.Close()
+	if pruneFrom < indexedTo {
+		if err := dir.FsyncDir(s.dirs.Snap); err != nil {
+			return err
+		}
+	}
+	if err := pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, pruneFrom, indexedTo, indexedTo, snaptype.CaplinMergeLimit); err != nil {
 		return err
 	}
 
@@ -379,7 +392,7 @@ func indexBeaconSnapshotBatch(tx kv.RwTx, from, to uint64, readHeader readBeacon
 	return nil
 }
 
-func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneTo, progress, batchLimit uint64) error {
+func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneFrom, pruneTo, progress, batchLimit uint64) error {
 	if batchLimit == 0 {
 		batchLimit = snaptype.CaplinMergeLimit
 	}
@@ -389,7 +402,7 @@ func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneTo,
 		start := time.Now()
 		if err := db.Update(ctx, func(tx kv.RwTx) error {
 			if pruneTo != 0 {
-				deleted, more, err := beacon_indicies.PruneBlocksLimit(tx, pruneTo, int(batchLimit))
+				deleted, more, err := beacon_indicies.PruneBlocksLimit(tx, pruneFrom, pruneTo, int(batchLimit))
 				if err != nil {
 					return err
 				}
@@ -474,13 +487,7 @@ func (s *Antiquary) antiquate() error {
 	if err := freezeblocks.DumpBeaconBlocks(s.ctx, s.mainDB, from, to, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger); err != nil {
 		return err
 	}
-	if err := s.sn.OpenFolder(); err != nil {
-		return err
-	}
-	if err := pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, to, to-1, snaptype.CaplinMergeLimit); err != nil {
-		return err
-	}
-	if err := s.sn.OpenFolder(); err != nil {
+	if err := s.reopenAndPruneBlocks(to); err != nil {
 		return err
 	}
 	s.removeBlockOverlaps()
@@ -496,11 +503,30 @@ func (s *Antiquary) antiquate() error {
 	return nil
 }
 
+func (s *Antiquary) reopenAndPruneBlocks(to uint64) error {
+	if err := s.sn.OpenFolder(); err != nil {
+		return err
+	}
+	view := s.sn.View()
+	segments := view.BeaconBlocks()
+	if len(segments) == 0 || segments[len(segments)-1].To() < to {
+		view.Close()
+		s.logger.Warn("[Antiquary] Visible beacon segments do not reach the dump, prune skipped", "to", to, "segments", len(segments))
+		return nil
+	}
+	pruneFrom := segments[0].From()
+	view.Close()
+	if err := dir.FsyncDir(s.dirs.Snap); err != nil {
+		return err
+	}
+	return pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, pruneFrom, to, to-1, snaptype.CaplinMergeLimit)
+}
+
 func (s *Antiquary) mergeBlocks() error {
 	if !s.snapgen {
 		return nil
 	}
-	merger := snapshotsync.NewMerger(s.dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
+	merger := snapshotsync.NewMerger(s.dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, snapcfg.KnownCfgOrDevnet(""), s.logger)
 	ranges := merger.FindMergeRanges(s.sn.Ranges(false), snaptype.CaplinEnums.BeaconBlocks)
 	if len(ranges) == 0 {
 		return nil

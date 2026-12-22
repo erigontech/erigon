@@ -141,6 +141,8 @@ func (c CaplinConfig) HaveInvalidDevnetParams() bool {
 func (c CaplinConfig) ApplyNetworkOverrides(networkConfig *NetworkConfig) {
 	if len(c.BootstrapNodes) > 0 {
 		networkConfig.BootNodes = c.BootstrapNodes
+	} else if c.CustomConfigPath != "" {
+		networkConfig.BootNodes = nil
 	}
 	if c.StaticPeers != nil {
 		networkConfig.StaticPeers = c.StaticPeers

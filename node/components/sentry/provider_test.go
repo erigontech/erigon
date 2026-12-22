@@ -27,7 +27,16 @@ import (
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/state/genesiswrite"
+	"github.com/erigontech/erigon/node/direct"
+	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	"github.com/erigontech/erigon/p2p"
+	"github.com/erigontech/erigon/p2p/enode"
+	"github.com/erigontech/erigon/p2p/protocols/eth"
 	"github.com/erigontech/erigon/p2p/sentry"
 )
 
@@ -195,4 +204,51 @@ func TestProviderClose_StopsSharedP2PServer(t *testing.T) {
 	_, err = dialer.DialContext(dialCtx2, "tcp", addr)
 	dialCancel2()
 	require.Error(t, err, "Provider.Close must shut the shared p2p.Server's listener down")
+}
+
+func TestSentryBootnodeOverridesAgree(t *testing.T) {
+	spec := chainspec.Sepolia
+	require.NotEmpty(t, spec.Bootnodes)
+	dirs := datadir.New(t.TempDir())
+	db := temporaltest.NewTestDB(t, dirs)
+	block := genesiswrite.MustCommitGenesis(spec.Genesis(), db)
+	require.Equal(t, spec.GenesisHash, block.Hash())
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	for _, name := range []string{"empty_v4", "empty_v5"} {
+		t.Run(name, func(t *testing.T) {
+			cfg := p2p.Config{
+				PrivateKey: key, ProtocolVersion: []uint{direct.ETH69},
+				NoDiscovery: true, NoDial: true, MaxPeers: 1, MaxPendingPeers: 1,
+			}
+			want := len(spec.Bootnodes)
+			if name == "empty_v4" {
+				cfg.BootstrapNodes = []*enode.Node{}
+			} else {
+				cfg.BootstrapNodesV5 = []*enode.Node{}
+				want = 0
+			}
+			p := &Provider{}
+			p.Configure(Config{
+				SentryCtx: t.Context(), Logger: log.New(), P2P: cfg, NodesDir: dirs.Nodes,
+				ChainDB: db, ChainConfig: spec.Config, ChainName: spec.Name,
+				Genesis: block, GenesisHash: block.Hash(), NetworkID: spec.NetworkIDOrChainID(),
+			})
+			require.NoError(t, p.Initialize(t.Context()))
+			defer func() { require.NoError(t, p.Close()) }()
+			shared := p.Servers[0].GetP2PServer()
+			require.Len(t, shared.BootstrapNodesV5, want)
+
+			single := sentry.NewGrpcServer(t.Context(), nil, func() *eth.NodeInfo { return nil },
+				&cfg, direct.ETH69, log.New(), spec.Bootnodes, spec.DNSNetwork)
+			defer single.Close()
+			_, err := single.SetStatus(t.Context(), &sentryproto.StatusData{
+				NetworkId: spec.NetworkIDOrChainID(), ForkData: &sentryproto.Forks{Genesis: gointerfaces.ConvertHashToH256(block.Hash())},
+			})
+			require.NoError(t, err)
+			if got := len(single.GetP2PServer().BootstrapNodesV5); got != want {
+				t.Errorf("V5 bootnodes: per-protocol=%d shared=%d, want both %d", got, len(shared.BootstrapNodesV5), want)
+			}
+		})
+	}
 }

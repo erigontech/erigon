@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/kvcache"
@@ -344,16 +345,17 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 		return err
 	})
 
-	chainDB, err := node.OpenDatabase(ctx, ethNode.Config(), dbcfg.ChainDB, "", false, logger)
-	if err != nil {
-		return EngineApiTester{}, fmt.Errorf("open chain db: %w", err)
+	if !args.NoGenesisCommit {
+		chainDB, err := node.OpenDatabase(ctx, ethNode.Config(), dbcfg.ChainDB, "", false, logger)
+		if err != nil {
+			return EngineApiTester{}, fmt.Errorf("open chain db: %w", err)
+		}
+		_, _, err = genesiswrite.CommitGenesisBlock(chainDB, genesis, networkname.Mainnet, ethNode.Config().Dirs, logger)
+		chainDB.Close()
+		if err != nil {
+			return EngineApiTester{}, fmt.Errorf("commit genesis block: %w", err)
+		}
 	}
-	addCleanup(func() error { chainDB.Close(); return nil })
-	_, genesisBlock, err := genesiswrite.CommitGenesisBlock(chainDB, genesis, networkname.Mainnet, ethNode.Config().Dirs, logger)
-	if err != nil {
-		return EngineApiTester{}, fmt.Errorf("commit genesis block: %w", err)
-	}
-	chainDB.Close()
 
 	// note we need to create jwt secret before calling ethBackend.Init to avoid race conditions
 	jwtSecret, err := cli.ObtainJWTSecret(&httpConfig, logger)
@@ -364,7 +366,7 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 		ctx,
 		ethNode,
 		&ethConfig,
-		nil,
+		args.DownloaderCfg,
 		logger,
 		nil,
 		eth.WithStateTransitionObserver(args.StateTransitionObserver),
@@ -389,6 +391,8 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 	if err != nil {
 		return EngineApiTester{}, fmt.Errorf("ethBackend.Init: %w", err)
 	}
+	genesisBlock := ethBackend.GenesisBlock()
+	chainConfig := ethBackend.ChainConfig()
 	err = ethNode.Start()
 	if err != nil {
 		return EngineApiTester{}, fmt.Errorf("ethNode.Start: %w", err)
@@ -424,9 +428,9 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 	}
 	var mockCl *MockCl
 	if args.MockClState != nil {
-		mockCl = NewMockCl(logger, engineApiClient, genesisBlock, args.Genesis.Config, WithMockClState(args.MockClState))
+		mockCl = NewMockCl(logger, engineApiClient, genesisBlock, chainConfig, WithMockClState(args.MockClState))
 	} else {
-		mockCl = NewMockCl(logger, engineApiClient, genesisBlock, args.Genesis.Config)
+		mockCl = NewMockCl(logger, engineApiClient, genesisBlock, chainConfig)
 	}
 	pool := ethBackend.TxPool()
 	if pool != nil {
@@ -453,7 +457,7 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 	return EngineApiTester{
 		GenesisBlock:         genesisBlock,
 		CoinbaseKey:          args.CoinbaseKey,
-		ChainConfig:          genesis.Config,
+		ChainConfig:          chainConfig,
 		EngineApiClient:      engineApiClient,
 		JsonRpcUrl:           "http://" + rpcDaemonHttpUrl,
 		EngineApiUrl:         engineApiUrl,
@@ -461,7 +465,7 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 		RpcApiClient:         rpcApiClient,
 		ContractBackend:      contractBackend,
 		MockCl:               mockCl,
-		Transactor:           NewTransactor(rpcApiClient, genesis.Config.ChainID),
+		Transactor:           NewTransactor(rpcApiClient, chainConfig.ChainID),
 		TxnInclusionVerifier: NewTxnInclusionVerifier(rpcApiClient),
 		Node:                 ethNode,
 		NodeKey:              nodeKey,
@@ -489,6 +493,8 @@ type EngineApiTesterInitArgs struct {
 	MaintenanceObserver     state.MaintenanceObserver
 	EnableTestingAPI        bool
 	EnableDebugAPI          bool
+	DownloaderCfg           *downloadercfg.Cfg
+	NoGenesisCommit         bool
 }
 
 type EngineApiTester struct {

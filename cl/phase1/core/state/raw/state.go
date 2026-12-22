@@ -18,6 +18,7 @@ package raw
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -40,6 +41,37 @@ const (
 	// slot offset in the state = genesis time + genesis validators root
 	SlotOffsetSSZ = 8 + length.Hash
 )
+
+type GenesisValidatorsRootMismatchError struct {
+	Expected common.Hash
+	Actual   common.Hash
+	Endpoint string
+}
+
+func (e *GenesisValidatorsRootMismatchError) Error() string {
+	if e.Endpoint != "" {
+		return fmt.Sprintf("caplin genesis validators root mismatch: endpoint %s serves a state of another network: expected %s, got %s", e.Endpoint, e.Expected, e.Actual)
+	}
+	return fmt.Sprintf("caplin genesis validators root mismatch: expected %s, got %s; state is from a different network; remove the caplin folder and resync", e.Expected, e.Actual)
+}
+
+func GenesisValidatorsRootFromSSZ(encoded []byte) (common.Hash, error) {
+	if len(encoded) < SlotOffsetSSZ {
+		return common.Hash{}, fmt.Errorf("beacon state is too short: %d bytes, need %d for the genesis validators root", len(encoded), SlotOffsetSSZ)
+	}
+	return common.BytesToHash(encoded[8:SlotOffsetSSZ]), nil
+}
+
+func ValidateGenesisValidatorsRootSSZ(expected common.Hash, encoded []byte, endpoint string) error {
+	actual, err := GenesisValidatorsRootFromSSZ(encoded)
+	if err != nil {
+		return err
+	}
+	if expected == actual {
+		return nil
+	}
+	return &GenesisValidatorsRootMismatchError{Expected: expected, Actual: actual, Endpoint: endpoint}
+}
 
 type BeaconState struct {
 	// State fields
