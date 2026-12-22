@@ -70,6 +70,7 @@ func tailWord(rest []byte) uint64 {
 	return binary.LittleEndian.Uint64(w[:])
 }
 
+// Keccak256Hash repeats the lookup of Keccak256Cached inline: the call makes a hit about 3 ns slower.
 func Keccak256Hash(data []byte) common.Hash {
 	if len(data) == 0 {
 		return empty.CodeHash
@@ -102,6 +103,57 @@ func Keccak256Hash(data []byte) common.Hash {
 		}
 	}
 	h := keccak.Sum256(data)
+	keccakCacheStore(b, tag, data, h)
+	return h
+}
+
+// Keccak256Cached returns the hash of a non-empty data of at most 87 bytes when the cache holds it.
+// A caller that hashes the misses itself, such as in a SumMany256 batch, stores them with
+// Keccak256CachePut.
+func Keccak256Cached(data []byte) (common.Hash, bool) {
+	if len(data) == 0 || len(data) > keccakCacheMaxInput {
+		return common.Hash{}, false
+	}
+	key := maphash.Bytes(keccakCacheSeed, data)
+	b := &keccakCacheBuckets[key&(uint64(len(keccakCacheBuckets))-1)]
+	tag := key&^0xff | uint64(len(data))
+	words := (len(data) + 7) / 8
+	full := len(data) / 8
+	if seq := b.seq.Load(); seq&1 == 0 && b.tag.Load() == tag {
+		hit := true
+		for i := 0; i < full && hit; i++ {
+			hit = b.in[i].Load() == binary.LittleEndian.Uint64(data[i*8:])
+		}
+		if hit && full < words {
+			hit = b.in[full].Load() == tailWord(data[full*8:])
+		}
+		if hit {
+			var h common.Hash
+			binary.LittleEndian.PutUint64(h[0:], b.hash[0].Load())
+			binary.LittleEndian.PutUint64(h[8:], b.hash[1].Load())
+			binary.LittleEndian.PutUint64(h[16:], b.hash[2].Load())
+			binary.LittleEndian.PutUint64(h[24:], b.hash[3].Load())
+			if b.seq.Load() == seq {
+				return h, true
+			}
+		}
+	}
+	return common.Hash{}, false
+}
+
+// Keccak256CachePut stores h as the hash of data; data longer than the cache takes is ignored.
+func Keccak256CachePut(data []byte, h common.Hash) {
+	if len(data) == 0 || len(data) > keccakCacheMaxInput {
+		return
+	}
+	key := maphash.Bytes(keccakCacheSeed, data)
+	keccakCacheStore(&keccakCacheBuckets[key&(uint64(len(keccakCacheBuckets))-1)], key&^0xff|uint64(len(data)), data, h)
+}
+
+// keccakCacheStore writes data and its hash h into bucket b unless another writer holds it.
+func keccakCacheStore(b *keccakBucket, tag uint64, data []byte, h common.Hash) {
+	words := (len(data) + 7) / 8
+	full := len(data) / 8
 	if seq := b.seq.Load(); seq&1 == 0 && b.seq.CompareAndSwap(seq, seq+1) {
 		b.tag.Store(tag)
 		for i := range full {
@@ -115,5 +167,4 @@ func Keccak256Hash(data []byte) common.Hash {
 		}
 		b.seq.Store(seq + 2)
 	}
-	return h
 }

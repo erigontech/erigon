@@ -33,7 +33,7 @@ import (
 
 	"github.com/anacrolix/chansync"
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/go-stack/stack"
 	"github.com/google/btree"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
@@ -724,15 +724,31 @@ func (p *TxPool) kickKZGOffenders(ctx context.Context, txns []txnAdmission) {
 // GetRlp returns the wire encoding for hash, or nil if it is unavailable.
 // Callers can keep or modify the returned bytes after tx ends.
 func (p *TxPool) GetRlp(tx kv.Tx, hash []byte) ([]byte, error) {
-	var slot *TxnSlot
-	var raw []byte
 	p.lock.Lock()
-	if mt := p.byHash[string(hash)]; mt != nil {
-		slot = mt.TxnSlot
-		raw = slot.Rlp
-	}
+	slot, raw := p.txnRlpLocked(hash)
 	p.lock.Unlock()
 	return readTxnRlp(tx, hash, slot, raw)
+}
+
+func (p *TxPool) txnRlpLocked(hash []byte) (*TxnSlot, []byte) {
+	if mt := p.byHash[string(hash)]; mt != nil {
+		return mt.TxnSlot, mt.TxnSlot.Rlp
+	}
+	return nil, nil
+}
+
+func (p *TxPool) capturePooledReply(hashes Hashes, slots []*TxnSlot, raw [][]byte) int {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	size := 0
+	for i := range slots {
+		slots[i], raw[i] = p.txnRlpLocked(hashes.At(i))
+		size += len(raw[i])
+		if size >= p2pTxPacketLimit {
+			return i + 1
+		}
+	}
+	return len(slots)
 }
 
 // readTxnRlp returns caller-owned wire bytes. Capture raw with slot under the pool lock

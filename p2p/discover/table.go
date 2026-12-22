@@ -764,6 +764,8 @@ func (tab *Table) waitForNodes(ctx context.Context, n int) error {
 		sub := tab.nodeFeed.Subscribe(newnode)
 		go func() {
 			defer close(notify)
+			// The waiter may be blocked on Table.mutex while the mutex holder sends on nodeFeed.
+			defer sub.Unsubscribe()
 			for {
 				select {
 				case <-newnode:
