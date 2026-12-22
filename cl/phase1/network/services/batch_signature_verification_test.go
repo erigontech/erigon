@@ -367,6 +367,40 @@ func TestBatchSignatureVerifierSleepsWhileIdle(t *testing.T) {
 	})
 }
 
+func TestBatchSignatureVerifierKeepsTickDuringSlowBatch(t *testing.T) {
+	saveSignatureGlobals(t)
+	synctest.Test(t, func(t *testing.T) {
+		const interval = payloadAttestationBatchCheckInterval
+		blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
+			if signatures[0][0] == 1 {
+				time.Sleep(interval + interval/2)
+			}
+			return true, nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		verifier := NewBatchSignatureVerifier(ctx, nil)
+		verifier.startVerifier(verifier.payloadAttestationVerify, interval)
+		results := make(chan error, 2)
+		submit := func(id byte) {
+			results <- verifier.VerifyPayloadAttestation(ctx, &AggregateVerificationData{
+				Signatures: [][]byte{{id}},
+				SignRoots:  [][]byte{{1}},
+				Pks:        [][]byte{{1}},
+				F:          func() {},
+			})
+		}
+		go submit(1)
+		time.Sleep(interval + interval/2)
+		go submit(2)
+		time.Sleep(interval)
+		synctest.Wait()
+		require.Len(t, results, 2)
+		require.NoError(t, <-results)
+		require.NoError(t, <-results)
+	})
+}
+
 func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
