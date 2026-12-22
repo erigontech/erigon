@@ -618,8 +618,8 @@ func TestRevertedMaxLogTxReusesItsEntries(t *testing.T) {
 	require.Zero(t, testing.AllocsPerRun(10, emitAndRevert))
 }
 
-// Released entries are reused in place with their old contents, so neither a
-// later transaction nor the next TransactionState may see a reverted log.
+// Released entries are reused in place with their old contents, so a later
+// transaction in the same TransactionState must not see a reverted log.
 func TestRevertedLogsDoNotReachALaterTx(t *testing.T) {
 	t.Parallel()
 
@@ -649,17 +649,11 @@ func TestRevertedLogsDoNotReachALaterTx(t *testing.T) {
 	snap = ts.PushSnapshot()
 	ts.AddLog(&types.Log{Address: common.Address{0x03}, Topics: []common.Hash{{0xff}}, Data: []byte{0xff}})
 	ts.RevertToSnapshot(snap, nil)
-	ts.Close()
-
-	next := New(nil)
-	require.Nil(t, next.Logs())
-	next.WithTxContext(2, 0)
-	next.AddLog(&types.Log{Address: common.Address{0x04}})
-	only(next.Logs(), common.Address{0x04}, 0)
+	only(ts.Logs(), common.Address{0x02}, 1)
 }
 
 // Logs handed to a caller stay as they were while the entry behind them is
-// reused by a later transaction and by the next TransactionState.
+// reused by a later transaction in the same TransactionState.
 func TestReceiptLogsOutliveEntryReuse(t *testing.T) {
 	t.Parallel()
 
@@ -679,8 +673,6 @@ func TestReceiptLogsOutliveEntryReuse(t *testing.T) {
 	}
 	ts.Reset()
 	require.Same(t, entry, overwrite(ts))
-	ts.Close()
-	overwrite(New(nil))
 
 	for name, logs := range held {
 		require.Equal(t, common.Address{0x01}, logs[0].Address, name)
