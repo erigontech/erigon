@@ -210,7 +210,10 @@ func (api *APIImpl) GetTransactionByBlockHashAndIndex(ctx context.Context, block
 
 	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithHash(blockHash, true), tx, api._blockReader)
 	if err != nil {
-		return nil, nil
+		if isUnresolvedBlock(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
@@ -232,7 +235,10 @@ func (api *APIImpl) GetRawTransactionByBlockHashAndIndex(ctx context.Context, bl
 
 	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithHash(blockHash, true), tx, api._blockReader)
 	if err != nil {
-		return nil, nil
+		if isUnresolvedBlock(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)

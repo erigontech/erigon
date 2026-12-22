@@ -25,6 +25,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
@@ -434,6 +435,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r 
 	}
 	if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameVoluntaryExit, encodedSSZ); err != nil {
 		a.logger.Debug("[Beacon REST] failed to publish voluntary exit to gossip", "err", err)
+		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+		return
 	}
 	// Only write 200
 	w.WriteHeader(http.StatusOK)
@@ -502,6 +505,8 @@ func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Reque
 		}
 		if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameAttesterSlashing, encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish attester slashing to gossip", "err", err)
+			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+			return
 		}
 	}
 	// Only write 200
@@ -509,17 +514,23 @@ func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Reque
 }
 
 func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter, r *http.Request) {
-	req := cltypes.ProposerSlashing{}
-	if err := readJSONBody(w, r, poolJSONOverhead+proposerSlashingJSONBytes, &req); err != nil {
+	req := &cltypes.ProposerSlashing{}
+	if err := readJSONBody(w, r, poolJSONOverhead+proposerSlashingJSONBytes, req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, &req)
+	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, req)
 	if errors.Is(err, services.ErrIgnore) {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if err != nil {
+		pooled := a.operationsPool.ProposerSlashingsPool.Raw()
+		i := slices.IndexFunc(pooled, func(s *cltypes.ProposerSlashing) bool {
+			return s.Header1.Header.ProposerIndex == req.Header1.Header.ProposerIndex
+		})
+		if i < 0 {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		req = pooled[i]
+	} else if err != nil {
 		poolSubmissionError(err).WriteTo(w)
 		return
 	}
@@ -532,6 +543,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter,
 		}
 		if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameProposerSlashing, encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish proposer slashing to gossip", "err", err)
+			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+			return
 		}
 	}
 	// Only write 200
@@ -595,6 +608,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolBlsToExecutionChanges(w http.ResponseWri
 		}
 		if err := a.gossipManager.Publish(ctx, gossip.TopicNameBlsToExecutionChange, encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish bls-to-execution-change to gossip", "err", err)
+			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 		}
 	}
 
@@ -688,7 +702,7 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 		switch {
 		case errors.Is(err, services.ErrAggregatorAlreadySeen):
 			// The service validated this exact aggregate earlier; its publication may have failed.
-		case errors.Is(err, services.ErrAggregatorAlreadyKnown):
+		case errors.Is(err, services.ErrAggregatorAlreadyKnown), errors.Is(err, services.ErrAggregateAlreadyCovered):
 			log.Debug("[Beacon REST] aggregate ignored", "err", err, "slot", v.Message.Aggregate.Data.Slot)
 			continue
 		case errors.Is(err, services.ErrIgnore):
@@ -824,7 +838,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r 
 	w.WriteHeader(http.StatusOK)
 }
 
-// PostEthV1ValidatorContributionsAndProofs is a handler for POST /eth/v1/validator/contributions_and_proofs.
+// PostEthV1ValidatorContributionsAndProofs is a handler for POST /eth/v1/validator/contribution_and_proofs.
 // it receives a list of signed contributions and proofs and adds them to the sync committee pool.
 func (a *ApiHandler) PostEthV1ValidatorContributionsAndProofs(w http.ResponseWriter, r *http.Request) {
 	contributionBytes := contributionAndProofJSONBytes + 2*uint64(a.beaconChainCfg.SyncCommitteeAggregationBitsSize())
@@ -873,6 +887,7 @@ func (a *ApiHandler) PostEthV1ValidatorContributionsAndProofs(w http.ResponseWri
 
 		if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameSyncCommitteeContributionAndProof, encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish sync committee contribution to gossip", "err", err)
+			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 		}
 	}
 

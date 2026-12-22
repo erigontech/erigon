@@ -31,9 +31,8 @@ import (
 
 var ErrPruned = errors.New("old data not available due to pruning")
 
-// HistoryReaderV3 implements StateReader and StateWriter. Reads chain from
-// most-recent to persisted: sd's as-of read (in-batch memory, the shared state cache, ttx) → ttx.GetAsOf (DB
-// history + snapshots). When sd is nil the reader serves strictly persisted history.
+// HistoryReaderV3 reads state as of a transaction number. Without shared
+// domains it reads through the supplied transaction, including any overlay.
 type HistoryReaderV3 struct {
 	ttx         kv.TemporalTx
 	sd          execctx.DomainReader
@@ -49,10 +48,9 @@ func NewHistoryReaderV3(ttx kv.TemporalTx, txNum uint64) *HistoryReaderV3 {
 	return &HistoryReaderV3{ttx: ttx, txNum: txNum}
 }
 
-// NewHistoryReaderV3WithSharedDomains is the in-batch variant used by the
-// parallel executor. Reads chain sd.GetAsOf (in-memory batch state) then
-// fall back to ttx.GetAsOf so a tx can see prior-tx writes from the same
-// batch that have not yet been flushed to the history index.
+// NewHistoryReaderV3WithSharedDomains lets the parallel executor read earlier
+// writes in the same batch. With in-memory history enabled it checks batch
+// history, the shared state cache, then the supplied transaction.
 func NewHistoryReaderV3WithSharedDomains(ttx kv.TemporalTx, sd execctx.DomainReader, txNum uint64) *HistoryReaderV3 {
 	return &HistoryReaderV3{ttx: ttx, sd: sd, txNum: txNum}
 }
@@ -196,8 +194,6 @@ func (hr *HistoryReaderV3) ReadAccountStorage(address accounts.Address, key acco
 }
 
 func (hr *HistoryReaderV3) ReadAccountCode(address accounts.Address) ([]byte, error) {
-	//  must pass key2=Nil here: because Erigon4 does concatinate key1+key2 under the hood
-	// code, _, err := hr.ttx.GetAsOf(kv.CodeDomain, address.Bytes(), codeHash.Bytes(), hr.txNum)
 	hr.addr = address.Value()
 	code, _, err := hr.getAsOf(kv.CodeDomain, hr.addr[:])
 	if hr.trace {
@@ -223,7 +219,7 @@ func (hr *HistoryReaderV3) ReadAccountIncarnation(address accounts.Address) (uin
 		return 0, err
 	}
 	var a accounts.Account
-	if err := a.DecodeForStorage(enc); err != nil {
+	if err := accounts.DeserialiseV3(&a, enc); err != nil {
 		return 0, fmt.Errorf("%sread account incarnation (hist)[%x]: %w", hr.tracePrefix, address, err)
 	}
 	if a.Incarnation == 0 {

@@ -404,7 +404,11 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		if hasWrite := s.writeHit(addr, path, key, r); hasWrite {
 			if res.Status() == MVReadResultDone {
 				if prHeader, prOK := s.reads.getHeader(addr, path, key); prOK {
-					if hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
+					// An earlier read recorded wiped at an in-block destruct still holds over a floor
+					// at or below it, even after a revival has written false to the SelfDestruct cell.
+					wipedRead := r.life.state != LifecycleLive && hdr.Version.TxIndex <= r.life.destroyedAt &&
+						prHeader.Version == Version{TxIndex: r.life.destroyedAt, Incarnation: r.life.wipeInc}
+					if !wipedRead && hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
 						s.recordDep(hdr.Version.TxIndex)
 						if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
 							fmt.Printf("%d (%d.%d) WR DEP (%d.%d)!=(%d.%d) %x %s\n",
@@ -1250,6 +1254,15 @@ func (ts *TransactionState) recordedCode(addr accounts.Address, tr VersionedRead
 	code, err := ts.originCodeDirect(addr)
 	if err != nil {
 		return accounts.Code{}, err
+	}
+	// The code is gone since the read: keep the record without bytes, so validation checks whether a lower tx removed it.
+	if code.IsEmpty() {
+		return code, nil
+	}
+	// A write since the segment read can pair new bytes with the old hash.
+	// Rehash for jump bitmap reuse but keep the original version for validation.
+	if _, _, priorWrite := ts.blockState.ReadCode(addr, ts.txIndex); priorWrite {
+		code = accounts.NewCode(code.Bytes)
 	}
 	tr.Val = code
 	ts.reads.SetCode(addr, tr)

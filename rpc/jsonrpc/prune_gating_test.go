@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -177,6 +178,15 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	{"eth_getStorageValues", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
 		return apis.eth.GetStorageValues(ctx, map[common.Address]StorageKeys{testAddr: {{}}}, &bnh)
+	}},
+	{"eth_getAccountInfo", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
+		info, err := apis.eth.GetAccountInfo(ctx, testAddr, &bnh)
+		// It reads the same state as eth_getBalance, so it must fail with the same error.
+		if _, balanceErr := apis.eth.GetBalance(ctx, testAddr, &bnh); fmt.Sprint(err) != fmt.Sprint(balanceErr) {
+			return nil, fmt.Errorf("eth_getAccountInfo error %q, eth_getBalance error %q", fmt.Sprint(err), fmt.Sprint(balanceErr))
+		}
+		return info, err
 	}},
 	{"eth_exist", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.eth.Exist(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
@@ -421,7 +431,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"eth_simulateV1", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		req := SimulationRequest{BlockStateCalls: []SimulatedBlock{{Calls: []ethapi.CallArgs{pruneGatingCallArgs()}}}}
-		return apis.eth.SimulateV1(ctx, req, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
+		return apis.eth.SimulateV1(ctx, req, new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))))
 	}},
 	{"graphql_call", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.graphql.Call(ctx, rpc.BlockNumber(ref.num), pruneGatingCallArgs())

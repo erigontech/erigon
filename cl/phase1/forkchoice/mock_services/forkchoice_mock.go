@@ -157,6 +157,8 @@ type ForkChoiceStorageMock struct {
 	PayloadStatusByRootMap    map[common.Hash]execution_client.PayloadStatus
 	// [New in Gloas:EIP7732] Execution payload gas limit by execution block hash
 	ExecutionPayloadGasLimitMap map[common.Hash]uint64
+	// GossipExecutionPayloadGasLimitMap holds payloads whose envelope passed gossip validation.
+	GossipExecutionPayloadGasLimitMap map[common.Hash]uint64
 }
 
 func (f *ForkChoiceStorageMock) BeginPayloadImport(slot uint64) func() {
@@ -285,37 +287,38 @@ func NewForkChoiceStorageMock(t *testing.T) *ForkChoiceStorageMock {
 		AnyTimes()
 
 	return &ForkChoiceStorageMock{
-		Ancestors:                   make(map[uint64]forkchoice.ForkChoiceNode),
-		AnchorSlotVal:               0,
-		FinalizedCheckpointVal:      solid.Checkpoint{},
-		FinalizedSlotVal:            0,
-		HeadVal:                     common.Hash{},
-		HeadPayloadStatusVal:        cltypes.PayloadStatusFull,
-		HighestSeenVal:              0,
-		JustifiedCheckpointVal:      solid.Checkpoint{},
-		JustifiedSlotVal:            0,
-		ProposerBoostRootVal:        common.Hash{},
-		SlotVal:                     0,
-		TimeVal:                     0,
-		StateAtBlockRootVal:         make(map[common.Hash]*state.CachingBeaconState),
-		StateAtSlotVal:              make(map[uint64]*state.CachingBeaconState),
-		GetSyncCommitteesVal:        make(map[uint64][2]*solid.SyncCommittee),
-		GetFinalityCheckpointsVal:   make(map[common.Hash][3]solid.Checkpoint),
-		LightClientBootstraps:       make(map[common.Hash]*cltypes.LightClientBootstrap),
-		LCUpdates:                   make(map[uint64]*cltypes.LightClientUpdate),
-		Headers:                     make(map[common.Hash]*cltypes.BeaconBlockHeader),
-		Blocks:                      make(map[common.Hash]*cltypes.SignedBeaconBlock),
-		Envelopes:                   make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope),
-		ExecutionPayloadReceivedAt:  make(map[common.Hash]time.Time),
-		PendingEnvelopeRoots:        make(map[common.Hash]struct{}),
-		GetBeaconCommitteeMock:      nil,
-		Eth1Hashes:                  make(map[common.Hash]common.Hash),
-		ShouldExtendPayloadVal:      true,
-		SyncContributionPool:        makeSyncContributionPoolMock(t),
-		MockPeerDas:                 mockPeerDas,
-		ExecutionPayloadStatusMap:   make(map[common.Hash]execution_client.PayloadStatus),
-		PayloadStatusByRootMap:      make(map[common.Hash]execution_client.PayloadStatus),
-		ExecutionPayloadGasLimitMap: make(map[common.Hash]uint64),
+		Ancestors:                         make(map[uint64]forkchoice.ForkChoiceNode),
+		AnchorSlotVal:                     0,
+		FinalizedCheckpointVal:            solid.Checkpoint{},
+		FinalizedSlotVal:                  0,
+		HeadVal:                           common.Hash{},
+		HeadPayloadStatusVal:              cltypes.PayloadStatusFull,
+		HighestSeenVal:                    0,
+		JustifiedCheckpointVal:            solid.Checkpoint{},
+		JustifiedSlotVal:                  0,
+		ProposerBoostRootVal:              common.Hash{},
+		SlotVal:                           0,
+		TimeVal:                           0,
+		StateAtBlockRootVal:               make(map[common.Hash]*state.CachingBeaconState),
+		StateAtSlotVal:                    make(map[uint64]*state.CachingBeaconState),
+		GetSyncCommitteesVal:              make(map[uint64][2]*solid.SyncCommittee),
+		GetFinalityCheckpointsVal:         make(map[common.Hash][3]solid.Checkpoint),
+		LightClientBootstraps:             make(map[common.Hash]*cltypes.LightClientBootstrap),
+		LCUpdates:                         make(map[uint64]*cltypes.LightClientUpdate),
+		Headers:                           make(map[common.Hash]*cltypes.BeaconBlockHeader),
+		Blocks:                            make(map[common.Hash]*cltypes.SignedBeaconBlock),
+		Envelopes:                         make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope),
+		ExecutionPayloadReceivedAt:        make(map[common.Hash]time.Time),
+		PendingEnvelopeRoots:              make(map[common.Hash]struct{}),
+		GetBeaconCommitteeMock:            nil,
+		Eth1Hashes:                        make(map[common.Hash]common.Hash),
+		ShouldExtendPayloadVal:            true,
+		SyncContributionPool:              makeSyncContributionPoolMock(t),
+		MockPeerDas:                       mockPeerDas,
+		ExecutionPayloadStatusMap:         make(map[common.Hash]execution_client.PayloadStatus),
+		PayloadStatusByRootMap:            make(map[common.Hash]execution_client.PayloadStatus),
+		ExecutionPayloadGasLimitMap:       make(map[common.Hash]uint64),
+		GossipExecutionPayloadGasLimitMap: make(map[common.Hash]uint64),
 	}
 }
 
@@ -527,6 +530,10 @@ func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 		attesterSlashing,
 	)
 	return nil
+}
+
+func (f *ForkChoiceStorageMock) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
+	return f.OnAttesterSlashing(attesterSlashing, false, false)
 }
 
 func (f *ForkChoiceStorageMock) OnBlock(
@@ -1068,5 +1075,18 @@ func (f *ForkChoiceStorageMock) GetRecentExecutionPayloadStatusByRoot(blockRoot 
 // [New in Gloas:EIP7732]
 func (f *ForkChoiceStorageMock) GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
 	gasLimit, ok := f.ExecutionPayloadGasLimitMap[executionBlockHash]
+	return gasLimit, ok
+}
+
+func (f *ForkChoiceStorageMock) RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64) {
+	f.executionPayloadMu.Lock()
+	defer f.executionPayloadMu.Unlock()
+	f.GossipExecutionPayloadGasLimitMap[executionBlockHash] = gasLimit
+}
+
+func (f *ForkChoiceStorageMock) GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
+	f.executionPayloadMu.RLock()
+	defer f.executionPayloadMu.RUnlock()
+	gasLimit, ok := f.GossipExecutionPayloadGasLimitMap[executionBlockHash]
 	return gasLimit, ok
 }

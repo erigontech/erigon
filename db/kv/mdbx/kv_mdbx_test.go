@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -875,6 +876,40 @@ func TestCloseWaitsAfterTxBegin(t *testing.T) {
 			func(tx kv.Getter) error { tx.Rollback(); return nil },
 		)
 	})
+}
+
+func TestCloseRacesBeginRo(t *testing.T) {
+	for range 200 {
+		db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).MustOpen()
+		start := make(chan struct{})
+		var reads atomic.Int64
+		var wg sync.WaitGroup
+		for range 8 {
+			read := func() bool {
+				tx, err := db.BeginRo(context.Background())
+				if err != nil {
+					assert.EqualError(t, err, "db closed")
+					return false
+				}
+				defer tx.Rollback()
+				_, err = tx.GetOne(kv.Sequence, []byte("k"))
+				assert.NoError(t, err)
+				reads.Add(1)
+				return true
+			}
+			wg.Go(func() {
+				<-start
+				for read() {
+				}
+			})
+		}
+		close(start)
+		for reads.Load() < 8 { // Close only once readers are running
+			runtime.Gosched()
+		}
+		db.Close()
+		wg.Wait()
+	}
 }
 
 // u64tob converts a uint64 into an 8-byte slice.

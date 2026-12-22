@@ -33,9 +33,8 @@ import (
 
 func TestProcessRewardsAndPenaltiesWritesBalancesSeriallyInEligibleOrder(t *testing.T) {
 	s := newRewardsTestState(t, 4096)
-	eligible := state.EligibleValidatorsIndicies(s)
+	eligible, flags := state.EligibleValidatorsAndParticipation(s)
 	require.Less(t, len(eligible), s.ValidatorLength())
-	flags := GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
 
 	var mu sync.Mutex
 	written := make([]uint64, 0, len(eligible))
@@ -55,8 +54,7 @@ func TestProcessRewardsAndPenaltiesWritesBalancesSeriallyInEligibleOrder(t *test
 
 func TestProcessRewardsAndPenaltiesComputeErrorWritesNoBalance(t *testing.T) {
 	s := newRewardsTestState(t, 4096)
-	eligible := state.EligibleValidatorsIndicies(s)
-	flags := GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
+	eligible, flags := state.EligibleValidatorsAndParticipation(s)
 	valid := uint64(1)
 	require.Contains(t, eligible, valid)
 
@@ -84,9 +82,8 @@ func TestProcessRewardsAndPenaltiesClampsEachDeltaSet(t *testing.T) {
 	cfg := s.BeaconConfig()
 	const index = 2
 	require.NoError(t, s.SetValidatorBalance(index, 1))
-	eligible := state.EligibleValidatorsIndicies(s)
+	eligible, flags := state.EligibleValidatorsAndParticipation(s)
 	require.Contains(t, eligible, uint64(index))
-	flags := GetUnslashedIndiciesSet(cfg, state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
 	require.False(t, flags[cfg.TimelySourceFlagIndex][index])
 	require.True(t, flags[cfg.TimelyTargetFlagIndex][index])
 	require.False(t, flags[cfg.TimelyHeadFlagIndex][index])

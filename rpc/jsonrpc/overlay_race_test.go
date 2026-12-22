@@ -1283,7 +1283,7 @@ func TestSimulateV1RejectsBlockAheadOfExecution(t *testing.T) {
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}
 
-	_, err := api.SimulateV1(m.Ctx, request, rpc.BlockNumberOrHashWithHash(aheadHash, false))
+	_, err := api.SimulateV1(m.Ctx, request, new(rpc.BlockNumberOrHashWithHash(aheadHash, false)))
 	require.ErrorContains(t, err, "not executed")
 }
 
@@ -1458,7 +1458,7 @@ func TestResolveLogsRangeBlockHashDoesNotDecodeBody(t *testing.T) {
 	defer tx.Rollback()
 	hash := chainPack.TopBlock.Hash()
 
-	begin, end, err := base.resolveLogsRange(m.Ctx, tx, filters.FilterCriteria{BlockHash: &hash}, true)
+	begin, end, _, err := base.resolveLogsRange(m.Ctx, tx, filters.FilterCriteria{BlockHash: &hash}, true)
 	require.NoError(t, err)
 	require.Equal(t, chainPack.TopBlock.NumberU64(), begin)
 	require.Equal(t, begin, end)

@@ -1428,26 +1428,44 @@ func (evm *EVM) output(mem *Memory, offset, size uint64) []byte {
 		*buf = append((*buf)[:0], mem.GetPtr(offset, size)...)
 		return slices.Clip(*buf)
 	}
+	if size > maxKeptCallOutput && evm.reusesOutput(evm.depth) {
+		ret := mem.store[offset : offset+size : offset+size]
+		evm.callOutputs().lent, mem.store = mem.store[:0], nil
+		return ret
+	}
 	return mem.GetCopy(offset, size)
 }
 
 // outputBuffer returns where the output of a frame at depth goes, or nil for a fresh copy.
-// Tracers that see outputs may keep them, and a buffer that outgrows the cap is not kept.
+// Tracers that see outputs may keep them, and a nested output above the cap is not kept.
 // maxKeptCallOutput bounds each per-depth output buffer; an EVM keeps one per depth, up to 16.
 const maxKeptCallOutput = uint64(256 * datasize.KB)
 
 func (evm *EVM) outputBuffer(depth int, size uint64) *[]byte {
+	if t := evm.config.Tracer; t.HasExitHook() || t.HasOpcodeHook() {
+		return nil
+	}
 	if depth == 1 {
 		return evm.txOutput
 	}
-	t := evm.config.Tracer
-	if depth >= len(evm.outputs) || size > maxKeptCallOutput || t.HasExitHook() || t.HasOpcodeHook() {
+	if depth >= len(callOutputs{}.byDepth) || size > maxKeptCallOutput {
 		return nil
 	}
+	return &evm.callOutputs().byDepth[depth]
+}
+
+// reusesOutput reports whether the output of a nested frame at depth may live in memory the EVM
+// reuses after the caller's next call. Tracers that see outputs may keep them.
+func (evm *EVM) reusesOutput(depth int) bool {
+	t := evm.config.Tracer
+	return depth > 1 && !t.HasExitHook() && !t.HasOpcodeHook()
+}
+
+func (evm *EVM) callOutputs() *callOutputs {
 	if evm.outputs == nil {
-		evm.outputs = new([16][]byte)
+		evm.outputs = new(callOutputs)
 	}
-	return &evm.outputs[depth]
+	return evm.outputs
 }
 
 func opReturn(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
@@ -1470,16 +1488,17 @@ func opStop(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	return pc, nil, errStopToken
 }
 
-func opSetCodeFrom(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
-	if scope.adoption.IsEmpty() {
-		scope.Stack.peek().Clear()
-		return pc, nil, nil
+func opSetSelfDelegate(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+	if !scope.hasDelegation {
+		return pc, nil, ErrSelfDelegateWithoutDelegation
 	}
-	scope.Stack.peek().SetOne()
-	if scope.writeAdoption {
-		return pc, nil, evm.TransactionState().AdoptCode(scope.Address(), scope.adoption)
+	delegate := scope.peekAddress(evm)
+	scope.Stack.drop()
+	if delegate == accounts.ZeroAddress {
+		return pc, nil, ErrSelfDelegateToZeroAddress
 	}
-	return pc, nil, nil
+	evm.TransactionState().SetPendingDelegation(scope.Address(), delegate)
+	return pc, nil, errStopToken
 }
 
 func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {

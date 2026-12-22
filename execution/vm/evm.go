@@ -48,13 +48,13 @@ func (evm *EVM) IsProtocolVerifier(addr accounts.Address) bool {
 	return evm.chainRules.IsBogota && types.IsProtocolVerifier(addr)
 }
 
-// CallDelegation returns the designation used to price a call. A protocol
+// CallDelegation returns the delegate used to price a call. A protocol
 // verifier rejects ordinary calls without consulting the code at its address.
 func (evm *EVM) CallDelegation(addr accounts.Address) (accounts.Address, bool, error) {
 	if evm.IsProtocolVerifier(addr) {
 		return accounts.NilAddress, false, nil
 	}
-	return evm.intraBlockState.GetDelegatedDesignation(addr)
+	return evm.intraBlockState.GetDelegatedDesignation(addr, evm.chainRules.IsBogota)
 }
 
 func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
@@ -68,7 +68,7 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	if err != nil {
 		return accounts.Code{}, err
 	}
-	target, delegated := types.ParseDelegation(code.Bytes)
+	target, delegated := types.ParseDelegationForExecution(code.Bytes, true)
 	if !delegated {
 		return code, nil
 	}
@@ -80,15 +80,28 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	return evm.intraBlockState.ResolveCode(target, false)
 }
 
-// runPrecompile puts the identity output into the buffer a RETURN of the callee frame would use.
+// runPrecompile puts the output of a precompile that can append it into the buffer a RETURN of the
+// callee frame would use. At the top level only identity does: the input there can be the previous
+// transaction's output in that buffer, and only the copy of identity is safe when output and input overlap.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if limit := evm.precompileGasCap; limit != 0 && p.RequiredGas(input) > uint64(limit) {
 		return nil, gas, ErrOutOfGas
 	}
-	if _, identity := p.(*dataCopy); !identity || len(input) == 0 {
+	_, identity := p.(*dataCopy)
+	var appender outputAppender
+	if !identity && evm.depth > 0 {
+		if _, stateful := p.(StatefulPrecompiledContract); !stateful {
+			appender, _ = p.(outputAppender)
+		}
+	}
+	if identity && len(input) == 0 || !identity && appender == nil {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
-	buf := evm.outputBuffer(evm.depth+1, uint64(len(input)))
+	var size uint64 // an appender's output size is known only after it runs; the cap is checked then
+	if identity {
+		size = uint64(len(input))
+	}
+	buf := evm.outputBuffer(evm.depth+1, size)
 	if buf == nil {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
@@ -101,8 +114,24 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 	if tracer.HasGasChangeHook() {
 		tracer.EmitGasChange(gas, remaining, tracing.GasChangeCallPrecompiledContract)
 	}
-	*buf = append((*buf)[:0], input...)
-	return slices.Clip(*buf), remaining, nil
+	if identity {
+		*buf = append((*buf)[:0], input...)
+		return slices.Clip(*buf), remaining, nil
+	}
+	out, err := appender.RunAppend((*buf)[:0], input)
+	if err == nil && uint64(len(out)) <= maxKeptCallOutput {
+		*buf = out
+	}
+	return slices.Clip(out), remaining, err
+}
+
+// callOutputs holds the outputs of nested calls. Only the caller reads an output, and
+// only until its next call.
+type callOutputs struct {
+	byDepth [16][]byte // the output of a nested call at depth, a frame or a precompile
+	// lent is the memory of a nested frame whose output was too large for byDepth and
+	// was returned without a copy; the next frame takes this memory over.
+	lent []byte
 }
 
 // EVM is the Ethereum Virtual Machine base object and provides
@@ -130,9 +159,7 @@ type EVM struct {
 	// A top-level Call or creation borrows this buffer from its transaction
 	// state for the duration of the call. Other top-level frames get a fresh copy.
 	txOutput *[]byte
-	// outputs[depth] receives the output of a nested call at depth, a frame or a
-	// precompile. Only the caller reads it, and only until its next call.
-	outputs *[16][]byte
+	outputs  *callOutputs
 
 	// chainConfig contains information about the current chain
 	chainConfig *chain.Config
@@ -456,6 +483,9 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 		// The contract is a scoped environment for this execution context only.
 		contract := Contract{caller: caller, addr: addr, value: value, Code: code.Bytes, CodeHash: code.Hash}
 		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, false)
+	}
+	if err == nil && depth == 0 {
+		err = evm.commitPendingDelegations()
 	}
 	// When an error was returned by the EVM or when setting the creation code
 	// above we revert to the snapshot and consume any gas remaining. Additionally
@@ -848,11 +878,12 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	// Initialise a new contract and set the code that is to be used by the EVM.
 	// The contract is a scoped environment for this execution context only.
 	contract := Contract{
-		caller:   caller,
-		addr:     address,
-		value:    value,
-		Code:     codeAndHash.code,
-		CodeHash: codeAndHash.hash,
+		caller:     caller,
+		addr:       address,
+		value:      value,
+		Code:       codeAndHash.code,
+		CodeHash:   codeAndHash.hash,
+		isInitCode: true,
 	}
 
 	if evm.config.NoRecursion && depth > 0 {
@@ -860,22 +891,6 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	}
 
 	ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, nil, false)
-
-	// If initcode leaves adopted code installed, report it as the deployed code.
-	// The discarded initcode output needs neither validation nor a code-deposit charge.
-	if err == nil && evm.chainRules.IsBogota {
-		hash, readErr := evm.intraBlockState.GetCodeHash(address)
-		if readErr == nil && !hash.IsEmpty() {
-			var deployed []byte
-			deployed, readErr = evm.intraBlockState.GetCode(address)
-			if readErr == nil {
-				return slices.Clone(deployed), address, gasRemaining, gasUsed, nil
-			}
-		}
-		if readErr != nil {
-			err = fmt.Errorf("%w: %w", ErrTransactionStateFailed, readErr)
-		}
-	}
 
 	// EIP-170: Contract code size limit
 	if err == nil {
@@ -935,6 +950,9 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 		}
 	}
 
+	if err == nil && depth == 0 {
+		err = evm.commitPendingDelegations()
+	}
 	// When an error was returned by the EVM or when setting the creation code
 	// above, we revert to the snapshot and consume any gas remaining. Additionally,
 	// when we're in Homestead, this also counts for code storage gas errors.
@@ -943,6 +961,17 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
 	}
 
 	return ret, address, gasRemaining, gasUsed, err
+}
+
+// Pending delegations become visible when an ordinary transaction, an EIP-8141 frame,
+// or a protocol system call ends successfully.
+func (evm *EVM) commitPendingDelegations() error {
+	if evm.chainRules.IsBogota {
+		if err := evm.intraBlockState.CommitPendingDelegations(); err != nil {
+			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		}
+	}
+	return nil
 }
 
 // Create creates a new contract using code as deployment code.
