@@ -44,7 +44,7 @@ func TestRunErigonDevIgnoresOverriddenCaplinPaths(t *testing.T) {
 	cmd := app.MakeApp("erigon", runErigon, erigoncli.DefaultFlags)
 	cmd.ExitErrHandler = func(context.Context, *cli.Command, error) {}
 	err := cmd.Run(t.Context(), []string{
-		"erigon", "--chain=dev", "--datadir=" + t.TempDir(), "--db.pagesize=3",
+		"erigon", "--chain=dev", "--datadir=" + t.TempDir(), "--log.dir.disable", "--db.pagesize=3",
 		"--caplin.custom-config=../../cl/clparams/testdata/pq.yaml",
 	})
 	require.ErrorContains(t, err, "invalid --db.pagesize")
