@@ -45,6 +45,10 @@ type ExecutionBlockReaderByNumber interface {
 	CacheBody(blockNumber uint64, blockHash common.Hash, transactions [][]byte, withdrawals []*types.Withdrawal)
 }
 
+type executionBodyReader interface {
+	TransactionsAndWithdrawals(number uint64, hash common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error)
+}
+
 // WriteBlockForSnapshot writes a block to the given writer in the format expected by the snapshot.
 // buf is just a reusable buffer. if it had to grow it will be returned back as grown.
 //
@@ -156,15 +160,23 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 	if blockHash == (common.Hash{}) {
 		return blindedBlock.Full(nil, nil), nil
 	}
-	txs, err := executionReader.Transactions(blockNumber, blockHash)
-	if err != nil {
-		return nil, err
-	}
-	ws, err := executionReader.Withdrawals(blockNumber, blockHash)
+	txs, ws, err := readExecutionBody(executionReader, blockNumber, blockHash)
 	if err != nil {
 		return nil, err
 	}
 	return blindedBlock.Full(txs, ws), nil
+}
+
+func readExecutionBody(reader ExecutionBlockReaderByNumber, number uint64, hash common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
+	if r, ok := reader.(executionBodyReader); ok {
+		return r.TransactionsAndWithdrawals(number, hash)
+	}
+	txs, err := reader.Transactions(number, hash)
+	if err != nil {
+		return nil, nil, err
+	}
+	ws, err := reader.Withdrawals(number, hash)
+	return txs, ws, err
 }
 
 // ReadBlockHeaderFromSnapshotWithExecutionData reads the beacon block header and the EL block number and block hash.

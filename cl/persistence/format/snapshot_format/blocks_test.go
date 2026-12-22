@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format/getters"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/types"
@@ -122,6 +123,38 @@ func TestBlockSnapshotEncoding(t *testing.T) {
 		}
 		require.Equal(t, hash3, hash2)
 	}
+}
+
+func TestReadBlockFromSnapshotFetchesBodyOnce(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.DenebVersion)
+	require.NoError(t, utils.DecodeSSZSnappy(block, denebBlockSSZSnappy, int(clparams.DenebVersion)))
+	frame := writeBlockFrame(t, block)
+	payload := block.Block.Body.ExecutionPayload
+	body := payload.Body()
+	require.NotEmpty(t, body.Transactions)
+	require.NotEmpty(t, body.Withdrawals)
+	engine := &countingBodyFetcher{hash: payload.BlockHash, body: body}
+	reader := getters.NewExecutionEngineReader(t.Context(), engine)
+	reader.SetBeaconChainConfig(cfg)
+
+	for i := 1; i <= 2; i++ {
+		got, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, cfg)
+		require.NoError(t, err)
+		require.Equal(t, body, got.Block.Body.ExecutionPayload.Body())
+		require.Equal(t, i, engine.calls)
+	}
+
+	engine.body = nil
+	_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, cfg)
+	require.ErrorIs(t, err, snapshot_format.ErrExecutionBodyNotFound)
+	require.Equal(t, 3, engine.calls)
+
+	reader.CacheBody(payload.BlockNumber, payload.BlockHash, body.Transactions, body.Withdrawals)
+	got, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, cfg)
+	require.NoError(t, err)
+	require.Equal(t, body, got.Block.Body.ExecutionPayload.Body())
+	require.Equal(t, 3, engine.calls)
 }
 
 func TestSnapshotBlockJSONBeforeBellatrix(t *testing.T) {
