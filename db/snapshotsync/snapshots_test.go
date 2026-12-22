@@ -2178,8 +2178,8 @@ func TestCloseKeepsSegmentPinnedByOlderGeneration(t *testing.T) {
 	require.NoError(s.OpenFolder())
 	g2 := s.visible.Load()
 	require.NotSame(g1, g2, "OpenFolder must have published a new generation")
-	require.Zero(g2.refs.Sum(), "G2 must be unpinned")
-	require.Equal(int64(1), g1.refs.Sum(), "G1 must still be pinned by the live View")
+	require.Zero(g2.refcnt.Sum(), "G2 must be unpinned")
+	require.Equal(int64(1), g1.refcnt.Sum(), "G1 must still be pinned by the live View")
 
 	s.Close()
 

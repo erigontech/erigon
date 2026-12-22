@@ -530,7 +530,7 @@ type snapshotVisible struct {
 	segmentsMax uint64            // max visible (indexed, non-subsumed, gap-free) segment height across all types
 	generation  uint64            // identity of this published immutable view
 
-	refs    concurrent.ShardedCounter // live readers pinning this generation
+	refcnt  concurrent.ShardedCounter // live readers pinning this generation
 	retired retiredSegments           // segments this generation is the last to reference; unlinked on head-drain
 	next    *snapshotVisible          // oldest->newest chain link (set under dirtyLock)
 }
@@ -986,11 +986,11 @@ func (s *BaseRoSnapshots) recalcVisibleFiles(alignMin bool, retired retiredSegme
 func (s *BaseRoSnapshots) acquireVisible() *snapshotVisible {
 	for {
 		v := s.visible.Load()
-		v.refs.Add(1)
+		v.refcnt.Add(1)
 		if s.visible.Load() == v {
 			return v
 		}
-		v.refs.Add(-1)
+		v.refcnt.Add(-1)
 		s.reclaimRetired()
 	}
 }
@@ -999,7 +999,7 @@ func (s *BaseRoSnapshots) acquireVisible() *snapshotVisible {
 // triggers reclamation of drained generations' retired files; while v is current, the publisher
 // reclaims after it swaps in the next one.
 func (s *BaseRoSnapshots) releaseVisible(v *snapshotVisible) {
-	v.refs.Add(-1)
+	v.refcnt.Add(-1)
 	if s.visible.Load() != v {
 		s.reclaimRetired()
 	}
@@ -1074,7 +1074,7 @@ func (s *BaseRoSnapshots) reclaimRetiredLocked() {
 	cur := s.visible.Load()
 	var held map[string]bool
 	var toDelete retiredSegments
-	for h := s.oldestVisible; h != cur && h.refs.Sum() == 0; h = h.next {
+	for h := s.oldestVisible; h != cur && h.refcnt.Sum() == 0; h = h.next {
 		if len(h.retired) != 0 && held == nil {
 			held = s.retainedIndexPaths()
 		}
