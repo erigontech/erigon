@@ -70,9 +70,9 @@ func TestFilesPin_PinsSourceGeneration(t *testing.T) {
 	fresh.Close()
 
 	// Refcnt: a txn from the pin takes a pin on the source generation that Close releases.
-	before := genV1.refcnt.Load()
+	before := genV1.refs.Sum()
 	w2 := pin.BeginFilesRo()
-	require.Equal(t, before+1, genV1.refcnt.Load(), "pin.BeginFilesRo increments the source generation refcnt")
+	require.Equal(t, before+1, genV1.refs.Sum(), "pin.BeginFilesRo increments the source generation refcnt")
 	w2.Close()
-	require.Equal(t, before, genV1.refcnt.Load(), "Close releases the pin")
+	require.Equal(t, before, genV1.refs.Sum(), "Close releases the pin")
 }

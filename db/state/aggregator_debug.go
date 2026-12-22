@@ -46,7 +46,7 @@ func (a *Aggregator) DebugBeginDirtyFilesRo() *aggDirtyFilesRoTx {
 	// even ones absent from the visible set: such a file can only be retired at a
 	// generation >= this, and oldest-first reclaim won't delete it until Close.
 	ac.visible = a.visible.Load()
-	ac.visible.refcnt.Add(1)
+	ac.visible.refs.Add(1)
 	for i, d := range a.d {
 		ac.domain[i] = d.DebugBeginDirtyFilesRo()
 	}

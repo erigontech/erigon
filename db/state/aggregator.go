@@ -1837,9 +1837,9 @@ type aggregatorVisible struct {
 	visibleEnd   uint64                          // every list is cut here; below filesEnd means a gap
 	filesEnd     uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
 
-	refcnt  atomic.Int32       // live readers
-	retired retiredFiles       // mappings detached when the next generation was published
-	next    *aggregatorVisible // oldest→newest linked-list link (set under dirtyFilesLock)
+	refs    concurrent.ShardedCounter // live readers
+	retired retiredFiles              // mappings detached when the next generation was published
+	next    *aggregatorVisible        // oldest→newest linked-list link (set under dirtyFilesLock)
 }
 
 // recalcVisibleFiles must be called with dirtyFilesLock held (writers are
@@ -2590,18 +2590,22 @@ func (a *Aggregator) acquireVisibleFiles() (v *aggregatorVisible) {
 	// Hazard pointer concept: https://github.com/facebook/folly/blob/main/folly/synchronization/Hazptr.h#L27C5-L27C22
 	for {
 		v = a.visible.Load()
-		v.refcnt.Add(1)
+		shard := v.refs.Add(1)
 		if a.visible.Load() == v {
 			break
 		}
-		a.releaseVisibleFiles(v) // mis-pinned a superseded generation; drop and retry
+		v.refs.AddAt(shard, -1) // mis-pinned a superseded generation; undone on its own shard, see ShardedCounter
+		a.reclaimRetired()
 	}
 	return v
 }
 
 // releaseVisibleFiles drops a pin taken by acquireVisibleFiles.
+// Only a superseded generation can be reclaimed, and the publisher reclaims after it swaps in
+// the next one, so a release that still sees v current leaves the reclaim to the publisher.
 func (a *Aggregator) releaseVisibleFiles(v *aggregatorVisible) {
-	if v.refcnt.Add(-1) == 0 {
+	v.refs.Add(-1)
+	if a.visible.Load() != v {
 		a.reclaimRetired()
 	}
 }
@@ -2610,7 +2614,7 @@ func (a *Aggregator) releaseVisibleFiles(v *aggregatorVisible) {
 // The caller holds dirtyFilesLock during collection and closes the returned files.
 func (a *Aggregator) reclaimRetiredLocked() (toReclaim retiredFiles) {
 	cur := a.visible.Load()
-	for h := a.oldestVisible; h != cur && h.refcnt.Load() == 0; h = h.next {
+	for h := a.oldestVisible; h != cur && h.refs.Sum() == 0; h = h.next {
 		toReclaim = append(toReclaim, h.retired...)
 		h.retired = nil
 		a.oldestVisible = h.next
@@ -2658,14 +2662,14 @@ type AggregatorFilesPin struct {
 // generation cannot be reclaimed between the load and the bump because this tx
 // already holds a pin on it.
 func (at *AggregatorRoTx) Pin() *AggregatorFilesPin {
-	at.visible.refcnt.Add(1)
+	at.visible.refs.Add(1)
 	return &AggregatorFilesPin{a: at.a, v: at.visible}
 }
 
 // BeginFilesRo opens a fresh AggregatorRoTx (its own cursors) pinned to the
 // pin's generation.
 func (p *AggregatorFilesPin) BeginFilesRo() *AggregatorRoTx {
-	p.v.refcnt.Add(1)
+	p.v.refs.Add(1)
 	return p.a.beginFilesRoOn(p.v)
 }
 
