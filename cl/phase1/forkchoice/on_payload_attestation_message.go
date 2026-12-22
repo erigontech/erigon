@@ -43,8 +43,6 @@ func (f *ForkChoiceStore) OnPayloadAttestationMessage(
 	return f.onPayloadAttestationMessage(ctx, msg, false, nil)
 }
 
-// OnGossipPayloadAttestationMessage is OnPayloadAttestationMessage for a gossip message,
-// which must also be the first valid message from its validator in the slot.
 func (f *ForkChoiceStore) OnGossipPayloadAttestationMessage(
 	ctx context.Context,
 	msg *cltypes.PayloadAttestationMessage,

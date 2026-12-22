@@ -48,12 +48,17 @@ type payloadAttestationValidationContext struct {
 	pq         bool
 }
 
+type payloadAttestationContextKey struct {
+	root common.Hash
+	slot uint64
+	head bool
+}
+
 type payloadAttestationValidationContexts struct {
-	cache          *lru.Cache[common.Hash, *payloadAttestationValidationContext]
+	cache          *lru.Cache[payloadAttestationContextKey, *payloadAttestationValidationContext]
 	buildAdmission chan struct{}
-	pendingBuilds  chan struct{}
 	mu             sync.Mutex
-	builds         map[common.Hash]*payloadAttestationValidationContextBuild
+	builds         map[payloadAttestationContextKey]*payloadAttestationValidationContextBuild
 }
 
 type payloadAttestationValidationContextBuild struct {
@@ -64,7 +69,7 @@ type payloadAttestationValidationContextBuild struct {
 }
 
 func newPayloadAttestationValidationContexts() (*payloadAttestationValidationContexts, error) {
-	cache, err := lru.New[common.Hash, *payloadAttestationValidationContext](
+	cache, err := lru.New[payloadAttestationContextKey, *payloadAttestationValidationContext](
 		"payload_attestation_validation_contexts",
 		payloadAttestationValidationContextCacheSize,
 	)
@@ -74,22 +79,22 @@ func newPayloadAttestationValidationContexts() (*payloadAttestationValidationCon
 	return &payloadAttestationValidationContexts{
 		cache:          cache,
 		buildAdmission: make(chan struct{}, maxConcurrentValidationContextBuilds),
-		pendingBuilds:  make(chan struct{}, maxPendingValidationContextBuilds),
-		builds:         make(map[common.Hash]*payloadAttestationValidationContextBuild),
+		builds:         make(map[payloadAttestationContextKey]*payloadAttestationValidationContextBuild),
 	}, nil
 }
 
 func (c *payloadAttestationValidationContexts) get(
 	ctx context.Context,
-	blockRoot common.Hash,
+	key payloadAttestationContextKey,
 	build func() (*payloadAttestationValidationContext, error),
 ) (*payloadAttestationValidationContext, error) {
 	for {
-		if validationContext, ok := c.cache.Get(blockRoot); ok {
+		c.mu.Lock()
+		if validationContext, ok := c.cache.Get(key); ok {
+			c.mu.Unlock()
 			return validationContext, nil
 		}
-		c.mu.Lock()
-		if current, ok := c.builds[blockRoot]; ok {
+		if current, ok := c.builds[key]; ok {
 			c.mu.Unlock()
 			validationContext, err, retry := waitForPayloadAttestationValidationContext(ctx, current)
 			if retry && ctx.Err() == nil {
@@ -97,37 +102,26 @@ func (c *payloadAttestationValidationContexts) get(
 			}
 			return validationContext, err
 		}
-		c.mu.Unlock()
-		select {
-		case c.pendingBuilds <- struct{}{}:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		if len(c.builds) >= maxPendingValidationContextBuilds {
+			c.mu.Unlock()
 			return nil, fmt.Errorf("%w: payload attestation validation backlog full", ErrIgnore)
 		}
-		c.mu.Lock()
-		if current, ok := c.builds[blockRoot]; ok {
-			c.mu.Unlock()
-			<-c.pendingBuilds
-			validationContext, err, retry := waitForPayloadAttestationValidationContext(ctx, current)
-			if retry && ctx.Err() == nil {
-				continue
-			}
-			return validationContext, err
-		}
 		current := &payloadAttestationValidationContextBuild{done: make(chan struct{})}
-		c.builds[blockRoot] = current
+		c.builds[key] = current
 		c.mu.Unlock()
-		return c.build(ctx, blockRoot, current, build)
+		return c.build(ctx, key, current, build)
 	}
 }
 
-func (c *payloadAttestationValidationContexts) build(ctx context.Context, blockRoot common.Hash, current *payloadAttestationValidationContextBuild, build func() (*payloadAttestationValidationContext, error)) (*payloadAttestationValidationContext, error) {
-	defer func() { <-c.pendingBuilds }()
+func (c *payloadAttestationValidationContexts) build(ctx context.Context, key payloadAttestationContextKey, current *payloadAttestationValidationContextBuild, build func() (*payloadAttestationValidationContext, error)) (*payloadAttestationValidationContext, error) {
 	select {
 	case c.buildAdmission <- struct{}{}:
 	case <-ctx.Done():
-		c.complete(blockRoot, current, nil, ctx.Err(), true)
+		c.complete(key, current, nil, ctx.Err(), true)
 		return nil, ctx.Err()
 	}
 	var validationContext *payloadAttestationValidationContext
@@ -142,9 +136,9 @@ func (c *payloadAttestationValidationContexts) build(ctx context.Context, blockR
 		err = fmt.Errorf("payload attestation validation context build panicked: %v", panicValue)
 	}
 	if err == nil {
-		c.cache.Add(blockRoot, validationContext)
+		c.cache.Add(key, validationContext)
 	}
-	c.complete(blockRoot, current, validationContext, err, false)
+	c.complete(key, current, validationContext, err, false)
 	if panicValue != nil {
 		panic(panicValue)
 	}
@@ -160,13 +154,13 @@ func waitForPayloadAttestationValidationContext(ctx context.Context, build *payl
 	}
 }
 
-func (c *payloadAttestationValidationContexts) complete(blockRoot common.Hash, build *payloadAttestationValidationContextBuild, validationContext *payloadAttestationValidationContext, err error, retry bool) {
+func (c *payloadAttestationValidationContexts) complete(key payloadAttestationContextKey, build *payloadAttestationValidationContextBuild, validationContext *payloadAttestationValidationContext, err error, retry bool) {
 	c.mu.Lock()
 	build.validationContext = validationContext
 	build.err = err
 	build.retry = retry
-	if c.builds[blockRoot] == build {
-		delete(c.builds, blockRoot)
+	if c.builds[key] == build {
+		delete(c.builds, key)
 	}
 	close(build.done)
 	c.mu.Unlock()
@@ -184,7 +178,8 @@ func (f *ForkChoiceStore) payloadAttestationValidationContext(
 	blockRoot common.Hash,
 	slot uint64,
 ) (*payloadAttestationValidationContext, error) {
-	voted, err := f.payloadAttestationContexts.get(ctx, blockRoot, func() (*payloadAttestationValidationContext, error) {
+	key := payloadAttestationContextKey{root: blockRoot}
+	voted, err := f.payloadAttestationContexts.get(ctx, key, func() (*payloadAttestationValidationContext, error) {
 		var validationContext *payloadAttestationValidationContext
 		var buildErr error
 		if err := f.ViewStateAtBlockRoot(blockRoot, func(blockState *state.CachingBeaconState) error {
@@ -211,16 +206,19 @@ func (f *ForkChoiceStore) payloadAttestationHeadContext(ctx context.Context, slo
 	if headSlot == slot {
 		return f.payloadAttestationValidationContext(ctx, root, slot)
 	}
-	var head *payloadAttestationValidationContext
-	err = f.ViewStateAtBlockRoot(root, func(s *state.CachingBeaconState) error {
-		var err error
-		head, err = buildPayloadAttestationValidationContext(s, slot)
-		return err
+	key := payloadAttestationContextKey{root: root, slot: slot, head: true}
+	return f.payloadAttestationContexts.get(ctx, key, func() (*payloadAttestationValidationContext, error) {
+		var head *payloadAttestationValidationContext
+		err := f.ViewStateAtBlockRoot(root, func(s *state.CachingBeaconState) error {
+			var err error
+			head, err = buildPayloadAttestationValidationContext(s, slot)
+			return err
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%w: payload attestation head state unavailable: %w", ErrIgnore, err)
+		}
+		return head, nil
 	})
-	if err != nil {
-		return nil, fmt.Errorf("%w: payload attestation head state unavailable: %w", ErrIgnore, err)
-	}
-	return head, nil
 }
 
 func buildPayloadAttestationValidationContext(blockState *state.CachingBeaconState, slot uint64) (*payloadAttestationValidationContext, error) {

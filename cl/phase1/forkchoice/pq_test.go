@@ -220,6 +220,45 @@ func TestPayloadAttestationPQUsesHeadForGossipAndVotedBlockForVotes(t *testing.T
 	store, err := NewForkChoiceStore(nil, voted, nil, pool.OperationsPool{}, graph, nil, nil, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
 	require.NoError(t, err)
 	store.headHash, store.headSlot = headRoot, slot-1
+	t.Run("canceled cross-slot head build", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		store.payloadAttestationContexts.buildAdmission <- struct{}{}
+		_, err := store.payloadAttestationHeadContext(ctx, slot)
+		<-store.payloadAttestationContexts.buildAdmission
+		require.ErrorIs(t, err, context.Canceled)
+	})
+	t.Run("cross-slot head shares build limit", func(t *testing.T) {
+		results := make(chan payloadAttestationValidationContextResult, 2)
+		func() {
+			store.payloadAttestationContexts.buildAdmission <- struct{}{}
+			defer func() { <-store.payloadAttestationContexts.buildAdmission }()
+			for range 2 {
+				ctx := newPayloadAttestationObservedContext(t.Context())
+				go func() {
+					head, err := store.payloadAttestationHeadContext(ctx, slot)
+					results <- payloadAttestationValidationContextResult{head, err}
+				}()
+				waitForPayloadAttestationWaiter(t, ctx)
+			}
+		}()
+		first, second := <-results, <-results
+		require.NoError(t, first.err)
+		require.NoError(t, second.err)
+		require.Same(t, first.validationContext, second.validationContext)
+	})
+	t.Run("cross-slot head cache separates slots and voted blocks", func(t *testing.T) {
+		first, err := store.payloadAttestationHeadContext(t.Context(), slot)
+		require.NoError(t, err)
+		second, err := store.payloadAttestationHeadContext(t.Context(), slot)
+		require.NoError(t, err)
+		require.Same(t, first, second)
+		next, err := store.payloadAttestationHeadContext(t.Context(), slot+1)
+		require.NoError(t, err)
+		require.Equal(t, uint64(slot+1), next.slot)
+		_, err = store.payloadAttestationValidationContext(t.Context(), headRoot, slot)
+		require.ErrorIs(t, err, errPayloadAttestationSlotMismatch)
+	})
 	msg := &cltypes.PayloadAttestationMessage{ValidatorIndex: 1, Data: &cltypes.PayloadAttestationData{
 		BeaconBlockRoot: root, Slot: slot, PayloadPresent: true,
 	}}
@@ -248,13 +287,18 @@ func TestPayloadAttestationPQUsesHeadForGossipAndVotedBlockForVotes(t *testing.T
 	timeliness, availability, _, _ := store.PayloadAttestationVotes(root)
 	require.Equal(t, make([]int8, 8), timeliness)
 	require.Equal(t, make([]int8, 8), availability)
-	require.NoError(t, store.OnPayloadAttestationMessage(t.Context(), msg))
-	checkVotes := func() {
+	checkVotes := func(t *testing.T, store *ForkChoiceStore) {
+		t.Helper()
 		timeliness, availability, _, _ := store.PayloadAttestationVotes(root)
 		require.Equal(t, []int8{0, 1, 0, 0, 0, 0, 0, 1}, timeliness)
 		require.Equal(t, []int8{0, -1, 0, 0, 0, 0, 0, -1}, availability)
 	}
-	checkVotes()
+	t.Run("direct handler", func(t *testing.T) {
+		direct, err := NewForkChoiceStore(nil, voted, nil, pool.OperationsPool{}, graph, nil, nil, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+		require.NoError(t, err)
+		require.NoError(t, direct.OnPayloadAttestationMessage(t.Context(), msg))
+		checkVotes(t, direct)
+	})
 	store.headHash = common.Hash{3}
 	wrongDomain := newState(slot-1, 4)
 	wrongDomain.SetFork(&cltypes.Fork{CurrentVersion: common.Bytes4{1}})
@@ -263,7 +307,7 @@ func TestPayloadAttestationPQUsesHeadForGossipAndVotedBlockForVotes(t *testing.T
 	store.headHash = common.Hash{4}
 	graph.states[store.headHash] = newState(slot-1, 4)
 	require.NoError(t, store.OnGossipPayloadAttestationMessage(t.Context(), msg, nil))
-	checkVotes()
+	checkVotes(t, store)
 	require.ErrorIs(t, store.OnGossipPayloadAttestationMessage(t.Context(), msg, nil), ErrIgnore)
 }
 

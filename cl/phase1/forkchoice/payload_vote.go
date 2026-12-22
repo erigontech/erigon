@@ -115,7 +115,7 @@ func (f *ForkChoiceStore) notifyPtcMessages(
 
 func (f *ForkChoiceStore) initPayloadVotes(root common.Hash, version clparams.StateVersion) {
 	size := f.beaconCfg.PtcSizeForVersion(version)
-	if size == 0 {
+	if version < clparams.PQVersion && size == 0 {
 		size = clparams.MaxPtcSize
 	}
 	f.payloadTimelinessVote.Store(root, make([]int8, size))

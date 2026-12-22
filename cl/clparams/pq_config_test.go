@@ -89,6 +89,13 @@ func TestCustomConfigPQCommitteeSize(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(128), cfg.PtcSizeForVersion(GloasVersion))
 	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(PQVersion))
+
+	cfg, err = loadConfigString(t, allForksBeforePQAtGenesis+"PQ_FORK_EPOCH: 1\nPTC_SIZE: 16\nPTC_SIZE_PQ: 16\n")
+	require.NoError(t, err)
+	require.Equal(t, cfg.PtcSize, cfg.PtcSizeForVersion(PQVersion))
+
+	_, err = loadConfigString(t, allForksBeforePQAtGenesis+"PTC_SIZE_PQ: 0\n")
+	require.NoError(t, err)
 }
 
 const pqAtGenesis = allForksBeforePQAtGenesis + "PQ_FORK_EPOCH: 0\n"
@@ -117,6 +124,8 @@ func TestCustomConfigKeepsCommitteeCountsOrder(t *testing.T) {
 
 func TestCustomConfigRejectsInvalidCommitteeCounts(t *testing.T) {
 	for _, test := range []struct{ name, content, err string }{
+		{"zero PQ committee", pqAtGenesis + "PTC_SIZE_PQ: 0\n", "PTC_SIZE_PQ"},
+		{"PQ committee exceeds predecessor", allForksBeforePQAtGenesis + "PQ_FORK_EPOCH: 1\nPTC_SIZE: 16\nPTC_SIZE_PQ: 32\n", "PTC_SIZE_PQ"},
 		{"not a power of two", pqAtGenesis + "X_COMMITTEE_COUNTS: [2, 3]\n", "power of two"},
 		{"zero", pqAtGenesis + "X_COMMITTEE_COUNTS: [0]\n", "power of two"},
 		{"duplicate", pqAtGenesis + "X_COMMITTEE_COUNTS: [2, 1, 2]\n", "distinct"},

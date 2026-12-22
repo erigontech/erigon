@@ -101,7 +101,7 @@ type BeaconState struct {
 	builderPendingWithdrawals    *solid.ListSSZ[*cltypes.BuilderPendingWithdrawal] // List[BuilderPendingWithdrawal, BUILDER_PENDING_WITHDRAWALS_LIMIT]
 	latestBlockHash              common.Hash                                       // latest_block_hash
 	payloadExpectedWithdrawals   *solid.ListSSZ[*cltypes.Withdrawal]               // List[Withdrawal, MAX_WITHDRAWALS_PER_PAYLOAD]
-	ptcWindow                    *solid.VectorSSZ[solid.Uint64VectorSSZ]           // Vector[Vector[uint64, PTC_SIZE], (2 + MIN_SEED_LOOKAHEAD) * SLOTS_PER_EPOCH]
+	ptcWindow                    *solid.VectorSSZ[solid.Uint64VectorSSZ]
 
 	// Heze
 	validatorPQRegistrations *solid.ListSSZ[*solid.ValidatorPQRegistration] // ProgressiveList[ValidatorPQRegistration]

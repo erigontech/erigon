@@ -322,7 +322,6 @@ func (a *ApiHandler) GetEthV1ValidatorPayloadAttestationData(w http.ResponseWrit
 
 // ---- Payload Attestation Pool ----
 
-// GetEthV1BeaconPoolPayloadAttestations returns payload attestations from the pool.
 // GET /eth/v1/beacon/pool/payload_attestations
 // [New in Gloas:EIP7732]
 func (a *ApiHandler) GetEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {

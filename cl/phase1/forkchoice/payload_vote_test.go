@@ -255,6 +255,34 @@ func TestPayloadAttestationVotesReportsPresence(t *testing.T) {
 	require.True(t, dataAvailabilityPresent)
 }
 
+func TestPayloadAttestationVotesPQDoesNotUseLegacyFallback(t *testing.T) {
+	cfg := pqTestConfig()
+	cfg.PtcSizePQ = 0
+	f := &ForkChoiceStore{beaconCfg: cfg}
+	root := common.Hash{1}
+	f.initPayloadVotes(root, clparams.PQVersion)
+	timeliness, availability, haveTime, haveData := f.PayloadAttestationVotes(root)
+	require.True(t, haveTime && haveData)
+	require.Len(t, timeliness, 0)
+	require.Len(t, availability, 0)
+}
+
+func TestPayloadAttestationVotesSnapshot(t *testing.T) {
+	root := common.Hash{1}
+	f := &ForkChoiceStore{beaconCfg: pqTestConfig()}
+	f.initPayloadVotes(root, clparams.PQVersion)
+	beforeTime, beforeData, _, _ := f.PayloadAttestationVotes(root)
+	f.applyPayloadAttestationVotes([]int{31}, &cltypes.PayloadAttestationData{PayloadPresent: true}, root)
+	require.Equal(t, make([]int8, 32), beforeTime)
+	require.Equal(t, make([]int8, 32), beforeData)
+
+	timeliness, availability, _, _ := f.PayloadAttestationVotes(root)
+	timeliness[31], availability[31] = 0, 0
+	timeliness, availability, _, _ = f.PayloadAttestationVotes(root)
+	require.Equal(t, int8(1), timeliness[31])
+	require.Equal(t, int8(-1), availability[31])
+}
+
 func TestPtcPayloadTimelinessVoteCounting(t *testing.T) {
 	root := common.HexToHash("0x01")
 	f := newPtcVoteTestStore(root)

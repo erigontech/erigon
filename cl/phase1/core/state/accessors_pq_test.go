@@ -112,15 +112,25 @@ func TestPQPayloadCommittee(t *testing.T) {
 	}
 	require.NoError(t, s.InitializePtcWindow())
 	require.Equal(t, 32, s.GetPtcWindow().Get(0).Length())
-	ptc, err := s.GetPTC(0)
-	require.NoError(t, err)
-	require.Len(t, ptc, 32)
+	for slot := range cfg.SlotsPerEpoch {
+		committee, err := s.GetBeaconCommitee(slot, 0)
+		require.NoError(t, err)
+		require.Len(t, committee, 1)
+		ptc, err := s.GetPTC(slot)
+		require.NoError(t, err)
+		require.Len(t, ptc, 32)
+		for i, index := range ptc {
+			require.Equal(t, uint64(committee[0]), index, "slot %d, position %d", slot, i)
+		}
+	}
 	att := &cltypes.PayloadAttestation{AggregationBits: solid.NewBitVector(32), Data: &cltypes.PayloadAttestationData{}}
 	require.NoError(t, att.AggregationBits.SetBitAt(31, true))
 	indexed, err := s.GetIndexedPayloadAttestation(att)
 	require.NoError(t, err)
 	require.Equal(t, 32, indexed.AttestingIndices.Cap())
-	require.Equal(t, ptc[31], indexed.AttestingIndices.Get(0))
+	committee, err := s.GetBeaconCommitee(0, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(committee[0]), indexed.AttestingIndices.Get(0))
 }
 
 func TestCommitteeCountPQCap(t *testing.T) {

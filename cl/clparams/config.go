@@ -1495,6 +1495,9 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 }
 
 func (b *BeaconChainConfig) validateCommitteeCounts() error {
+	if b.PQForkEpoch != math.MaxUint64 && (b.PtcSizePQ == 0 || b.PtcSizePQ > b.PtcSize) {
+		return fmt.Errorf("PTC_SIZE_PQ is %d: it must be between 1 and PTC_SIZE (%d)", b.PtcSizePQ, b.PtcSize)
+	}
 	if b.XMaxCommitteeCountPerSlot < 1 || b.XMaxCommitteeCountPerSlot > b.MaxCommitteesPerSlotPQ {
 		return fmt.Errorf("X_MAX_COMMITTEE_COUNT_PER_SLOT is %d: it must be between 1 and MAX_COMMITTEES_PER_SLOT_PQ (%d)", b.XMaxCommitteeCountPerSlot, b.MaxCommitteesPerSlotPQ)
 	}
