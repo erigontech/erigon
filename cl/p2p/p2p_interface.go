@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/p2p/discover"
+	"github.com/erigontech/erigon/p2p/enode"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/metrics"
@@ -17,6 +18,8 @@ type P2PManager interface {
 	SetDialPolicy(func(peer.ID) bool)
 	BandwidthCounter() *metrics.BandwidthCounter
 	UDPv5Listener() *discover.UDPv5
+	LocalENR() *enode.Node
+	StopENR()
 	SetENRAttSubnets(subnets []uint64)
 	UpdateENRSyncNets(subnetIndex int, on bool)
 	// MarkPeerUseful records that pid just gave us something: a first copy of a valid gossip message

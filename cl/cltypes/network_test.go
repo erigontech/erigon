@@ -94,12 +94,46 @@ func TestMetadataDecodeAcceptsOnlyItsVersionSizes(t *testing.T) {
 	for size := range 27 {
 		err := (&cltypes.Metadata{}).DecodeSSZ(make([]byte, size), 0)
 		switch {
-		case size == 16 || size == 17 || size == 25:
+		case size == 16 || size == 17 || size == 24 || size == 25:
 			require.NoError(t, err, "size %d", size)
 		case size > 25:
 			require.ErrorIs(t, err, ssz.ErrTrailingBytes, "size %d", size)
 		default:
 			require.ErrorIs(t, err, ssz.ErrLowBufferSize, "size %d", size)
 		}
+	}
+}
+
+func TestMetadataWireLayouts(t *testing.T) {
+	const base = "0102030405060708090a000000000000"
+	const custody = "1112131415161718"
+	cgc := uint64(0x1817161514131211)
+	syncnets := [1]byte{0x0f}
+	for _, tt := range []struct {
+		name     string
+		wire     string
+		syncnets *[1]byte
+		cgc      *uint64
+	}{
+		{"v1", base, nil, nil},
+		{"v2", base + "0f", &syncnets, nil},
+		{"v3", base + "0f" + custody, &syncnets, &cgc},
+		{"v4", base + custody, nil, &cgc},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			metadata := cltypes.Metadata{Syncnets: &[1]byte{1}, CustodyGroupCount: new(uint64)}
+			raw := common.Hex2Bytes(tt.wire)
+			require.NoError(t, metadata.DecodeSSZ(raw, 0))
+			require.Equal(t, cltypes.Metadata{
+				SeqNumber:         0x0807060504030201,
+				Attnets:           [8]byte{9, 10},
+				Syncnets:          tt.syncnets,
+				CustodyGroupCount: tt.cgc,
+			}, metadata)
+			require.Equal(t, len(raw), metadata.EncodingSizeSSZ())
+			encoded, err := metadata.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Equal(t, raw, encoded)
+		})
 	}
 }

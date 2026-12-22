@@ -26,6 +26,8 @@ import (
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
+	"github.com/erigontech/erigon/p2p/enode"
+	"github.com/erigontech/erigon/p2p/enr"
 )
 
 /*
@@ -179,10 +181,21 @@ func (a *ApiHandler) GetEthV1NodeIdentity(w http.ResponseWriter, r *http.Request
 	metadata := map[string]any{
 		"seq_number": strconv.FormatUint(id.Metadata.Seq, 10),
 		"attnets":    "0x" + id.Metadata.Attnets,
-		"syncnets":   "0x" + id.Metadata.Syncnets,
 	}
-	if a.ethClock.GetCurrentEpoch() >= a.beaconChainCfg.FuluForkEpoch {
-		metadata["custody_group_count"] = strconv.FormatUint(a.peerDas.StateReader().GetAdvertisedCgc(), 10)
+	epoch := a.ethClock.GetCurrentEpoch()
+	if epoch < a.beaconChainCfg.IzarForkEpoch && id.Metadata.Syncnets != "" {
+		metadata["syncnets"] = "0x" + id.Metadata.Syncnets
+	}
+	if epoch >= a.beaconChainCfg.FuluForkEpoch {
+		node, err := enode.Parse(enode.ValidSchemes, id.Enr)
+		if err != nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+		}
+		var count uint64
+		if err := node.Load(enr.WithEntry(a.netConfig.CgcKey, &count)); err != nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+		}
+		metadata["custody_group_count"] = strconv.FormatUint(count, 10)
 	}
 	return newBeaconResponse(map[string]any{
 		"peer_id":             id.Pid,

@@ -24,13 +24,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/OffchainLabs/go-bitfield"
 	"github.com/go-chi/chi/v5"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/p2p"
@@ -223,6 +223,7 @@ func (s *Sentinel) updatePeerMetrics() {
 func (s *Sentinel) Stop() {
 	//s.listener.Close()
 	s.cancel()
+	s.p2p.StopENR()
 	s.p2p.Host().Close()
 }
 
@@ -335,14 +336,15 @@ func (s *Sentinel) GetPeersInfos() *sentinelproto.PeersInfoResponse {
 
 func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddresses []string, metadata *cltypes.Metadata) {
 	pid = s.p2p.Host().ID().String()
-	enrStr = s.listener.LocalNode().Node().String()
+	node := s.p2p.LocalENR()
+	enrStr = node.String()
 	p2pAddresses = make([]string, 0, len(s.p2p.Host().Addrs()))
 	for _, addr := range s.p2p.Host().Addrs() {
 		p2pAddresses = append(p2pAddresses, fmt.Sprintf("%s/p2p/%s", addr.String(), pid))
 	}
 	discoveryAddresses = []string{}
 
-	nodeIP := s.listener.LocalNode().Node().IP()
+	nodeIP := node.IP()
 	if nodeIP == nil {
 		s.logger.Warn("[Sentinel] Discovery node has nil IP address, skipping discovery address advertisement. Check caplin.discovery.addr configuration and host IPv6 setup")
 	} else {
@@ -350,31 +352,28 @@ func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddres
 		if nodeIP.To4() == nil {
 			protocol = "ip6"
 		}
-		if s.listener.LocalNode().Node().TCP() != 0 {
-			port := s.listener.LocalNode().Node().TCP()
+		if port := node.TCP(); port != 0 {
 			discoveryAddresses = append(discoveryAddresses, fmt.Sprintf("/%s/%s/tcp/%d/p2p/%s", protocol, nodeIP, port, pid))
 		}
-		if s.listener.LocalNode().Node().UDP() != 0 {
-			port := s.listener.LocalNode().Node().UDP()
+		if port := node.UDP(); port != 0 {
 			discoveryAddresses = append(discoveryAddresses, fmt.Sprintf("/%s/%s/udp/%d/p2p/%s", protocol, nodeIP, port, pid))
 		}
 	}
-	subnetField := bitfield.NewBitvector64()
-	syncnetField := bitfield.NewBitvector8()
-	attSubEnr := enr.WithEntry(s.cfg.NetworkConfig.AttSubnetKey, &subnetField)
-	syncNetEnr := enr.WithEntry(s.cfg.NetworkConfig.SyncCommsSubnetKey, &syncnetField)
-	if err := s.listener.LocalNode().Node().Load(attSubEnr); err != nil {
+	metadata = &cltypes.Metadata{
+		SeqNumber:         node.Seq(),
+		CustodyGroupCount: new(uint64),
+	}
+	if err := node.Load(enr.WithEntry(s.cfg.NetworkConfig.CgcKey, metadata.CustodyGroupCount)); err != nil {
+		s.logger.Debug("[IDENTITY] Could not load custody group count", "err", err)
+	}
+	if err := node.Load(enr.WithEntry(s.cfg.NetworkConfig.AttSubnetKey, &metadata.Attnets)); err != nil {
 		s.logger.Debug("[IDENTITY] Could not load att subnet", "err", err)
 	}
-	if err := s.listener.LocalNode().Node().Load(syncNetEnr); err != nil {
-		s.logger.Debug("[IDENTITY] Could not load sync subnet", "err", err)
-	}
-	cgc := s.peerDasStateReader.GetAdvertisedCgc()
-	metadata = &cltypes.Metadata{
-		SeqNumber:         s.listener.LocalNode().Seq(),
-		Attnets:           [8]byte(subnetField),
-		Syncnets:          (*[1]byte)(syncnetField),
-		CustodyGroupCount: &cgc,
+	if s.cfg.BeaconConfig.GetCurrentStateVersion(s.ethClock.GetCurrentEpoch()) < clparams.IzarVersion {
+		metadata.Syncnets = new([1]byte)
+		if err := node.Load(enr.WithEntry(s.cfg.NetworkConfig.SyncCommsSubnetKey, metadata.Syncnets)); err != nil {
+			s.logger.Debug("[IDENTITY] Could not load sync subnet", "err", err)
+		}
 	}
 	return
 }
@@ -393,6 +392,10 @@ func (s *Sentinel) Peers() *peers.Pool {
 
 func (s *Sentinel) Config() *SentinelConfig {
 	return s.cfg
+}
+
+func (s *Sentinel) AtPQFork() bool {
+	return s.ethClock.GetCurrentEpoch() == s.cfg.BeaconConfig.IzarForkEpoch
 }
 
 func (s *Sentinel) PeersList() []peer.AddrInfo {

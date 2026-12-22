@@ -185,6 +185,7 @@ func newPeerRateLimiter() *peerRateLimiter {
 	rl.protocolLimits[communication.MetadataProtocolV1] = metadataRate
 	rl.protocolLimits[communication.MetadataProtocolV2] = metadataRate
 	rl.protocolLimits[communication.MetadataProtocolV3] = metadataRate
+	rl.protocolLimits[communication.MetadataProtocolV4] = metadataRate
 	rl.protocolLimits[communication.LightClientOptimisticUpdateProtocolV1] = lcRate
 	rl.protocolLimits[communication.LightClientFinalityUpdateProtocolV1] = lcRate
 	rl.protocolLimits[communication.LightClientBootstrapProtocolV1] = lcRate
