@@ -162,7 +162,109 @@ func TestGloasAnchorStartsWithoutPtcVotes(t *testing.T) {
 	for _, votes := range []*sync.Map{&store.payloadTimelinessVote, &store.payloadDataAvailabilityVote} {
 		value, ok := votes.Load(common.Hash(root))
 		require.True(t, ok)
-		require.Equal(t, [clparams.PtcSize]int8{}, value)
+		require.Equal(t, make([]int8, clparams.MaxPtcSize), value)
+	}
+}
+
+func TestPayloadVotesAcrossPQ(t *testing.T) {
+	for _, tc := range []struct {
+		preset        string
+		before, after int
+	}{{"minimal", 16, 8}, {"mainnet", 512, 32}} {
+		t.Run(tc.preset, func(t *testing.T) {
+			cfg := pqTestConfig()
+			if tc.preset == "minimal" {
+				clparams.ApplyMinimalPreset(cfg)
+			}
+			cfg.PQForkEpoch = 1
+			cfg.InitializeForkSchedule()
+			forkSlot := cfg.SlotsPerEpoch
+			graph := ptcVoteForkGraph{
+				ForkGraph:        &getFinalizedExecutionHashForkGraph{},
+				blocks:           make(map[common.Hash]*cltypes.SignedBeaconBlock),
+				envelopes:        make(map[common.Hash]bool),
+				acceptedPayloads: make(map[common.Hash]bool),
+			}
+			newStore := func(slot, headerSlot uint64) (*ForkChoiceStore, common.Hash) {
+				anchor := state.New(cfg)
+				anchor.SetVersion(cfg.GetCurrentStateVersion(slot / cfg.SlotsPerEpoch))
+				require.NoError(t, anchor.SetSlot(slot))
+				anchor.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: headerSlot, Root: common.Hash{1}})
+				root, err := anchor.BlockRoot()
+				require.NoError(t, err)
+				store, err := NewForkChoiceStore(nil, anchor, nil, pool.OperationsPool{}, graph, nil, nil, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+				require.NoError(t, err)
+				return store, root
+			}
+			checkSize := func(store *ForkChoiceStore, root common.Hash, size int) {
+				t.Helper()
+				timeliness, availability, haveTime, haveData := store.PayloadAttestationVotes(root)
+				require.True(t, haveTime && haveData)
+				assert.Equal(t, size, len(timeliness))
+				assert.Equal(t, size, len(availability))
+			}
+			pqStore, pqAnchor := newStore(forkSlot, forkSlot)
+			checkSize(pqStore, pqAnchor, tc.after)
+			advanced, oldAnchor := newStore(forkSlot, forkSlot-1)
+			checkSize(advanced, oldAnchor, tc.before)
+			store, parent := newStore(0, 0)
+			checkSize(store, parent, tc.before)
+			importBlock := func(slot uint64, version clparams.StateVersion, parent common.Hash) common.Hash {
+				block := cltypes.NewSignedBeaconBlock(cfg, version)
+				block.Block.Slot, block.Block.ParentRoot = slot, parent
+				root, err := block.Block.HashSSZ()
+				require.NoError(t, err)
+				graph.blocks[root] = block
+				post := state.New(cfg)
+				post.SetVersion(version)
+				require.NoError(t, post.SetSlot(slot))
+				if version == clparams.PQVersion {
+					bits := solid.NewBitVector(tc.before)
+					require.NoError(t, bits.SetBitAt(0, true))
+					block.Block.Body.PayloadAttestations = cltypes.NewBeaconBody(cfg, clparams.HezeVersion).PayloadAttestations
+					block.Block.Body.PayloadAttestations.Append(&cltypes.PayloadAttestation{
+						AggregationBits: bits, Data: &cltypes.PayloadAttestationData{Slot: slot - 1, BeaconBlockRoot: parent},
+					})
+				}
+				store.setTimeWithSlotStartsRun(slot * cfg.SecondsPerSlot * 1000)
+				store.mu.Lock()
+				_, err = store.applyBlockImportLocked(block.Block, root, common.Hash{}, store.timeMs.Load(), post, preparePostState(post, block.Block))
+				store.mu.Unlock()
+				require.NoError(t, err)
+				return root
+			}
+			oldRoot := importBlock(forkSlot-1, clparams.HezeVersion, parent)
+			newRoot := importBlock(forkSlot, clparams.PQVersion, oldRoot)
+			timeliness, availability, _, _ := store.PayloadAttestationVotes(oldRoot)
+			assert.Zero(t, timeliness[0])
+			assert.Zero(t, availability[0])
+			for root, size := range map[common.Hash]int{oldRoot: tc.before, newRoot: tc.after} {
+				checkSize(store, root, size)
+				graph.envelopes[root], graph.acceptedPayloads[root] = true, true
+				require.True(t, store.isPayloadAvailable(root))
+				positions := make([]int, size/2)
+				for i := range positions {
+					positions[i] = i
+				}
+				for _, vote := range []bool{true, false} {
+					data := &cltypes.PayloadAttestationData{BeaconBlockRoot: root, PayloadPresent: vote, BlobDataAvailable: vote}
+					store.applyPayloadAttestationVotes(positions, data, root)
+					require.False(t, store.payloadTimeliness(root, vote))
+					require.False(t, store.payloadDataAvailability(root, vote))
+					require.False(t, store.PayloadVotesRuleOutFull(root))
+					store.applyPayloadAttestationVotes([]int{size / 2}, data, root)
+					assert.True(t, store.payloadTimeliness(root, vote))
+					assert.True(t, store.payloadDataAvailability(root, vote))
+					assert.Equal(t, !vote, store.PayloadVotesRuleOutFull(root))
+					graph.envelopes[root] = false
+					for _, want := range []bool{true, false} {
+						require.Equal(t, !want, store.payloadTimeliness(root, want))
+						require.Equal(t, !want, store.payloadDataAvailability(root, want))
+					}
+					graph.envelopes[root] = true
+				}
+			}
+		})
 	}
 }
 

@@ -66,11 +66,7 @@ func (f *ForkChoiceStore) onPayloadAttestationMessage(
 	data := msg.Data
 	blockRoot := data.BeaconBlockRoot
 
-	validationContext, err := f.payloadAttestationValidationContext(ctx, blockRoot, data.Slot)
-	var ptcIndices []int
-	if err == nil {
-		ptcIndices, err = validationContext.ptcPositions(msg)
-	}
+	voted, err := f.payloadAttestationValidationContext(ctx, blockRoot, data.Slot)
 	if !firstValidOnly && errors.Is(err, errPayloadAttestationSlotMismatch) {
 		return nil
 	}
@@ -78,8 +74,30 @@ func (f *ForkChoiceStore) onPayloadAttestationMessage(
 		return err
 	}
 
-	if err := validationContext.validateSignature(ctx, msg, verifySignature); err != nil {
+	validation := voted
+	if firstValidOnly && voted.pq {
+		validation, err = f.payloadAttestationHeadContext(ctx, data.Slot)
+		if err != nil {
+			return err
+		}
+		if !validation.pq {
+			return fmt.Errorf("%w: PQ payload attestation before a PQ head", ErrIgnore)
+		}
+	}
+	ptcIndices, err := validation.ptcPositions(msg)
+	if err != nil {
 		return err
+	}
+	if err := validation.validateSignature(ctx, msg, verifySignature); err != nil {
+		return err
+	}
+	if validation != voted {
+		ptcIndices = voted.positions[msg.ValidatorIndex]
+		if len(ptcIndices) > 0 && (voted.domain != validation.domain || voted.publicKeys[msg.ValidatorIndex] != validation.publicKeys[msg.ValidatorIndex]) {
+			if err := voted.validateSignature(ctx, msg, nil); err != nil {
+				ptcIndices = nil
+			}
+		}
 	}
 	return f.applyWirePayloadAttestation(msg.ValidatorIndex, ptcIndices, data, blockRoot, firstValidOnly)
 }
@@ -101,9 +119,6 @@ func (f *ForkChoiceStore) applyWirePayloadAttestation(
 	if data.Slot > currentSlot {
 		return fmt.Errorf("%w: payload attestation slot %d is after the current slot %d", ErrIgnore, data.Slot, currentSlot)
 	}
-	if data.Slot == currentSlot {
-		return f.recordPayloadAttestationVotes(validatorIndex, ptcIndices, data, blockRoot, firstValidOnly)
-	}
 	if firstValidOnly {
 		f.ptcVoteMu.Lock()
 		err := f.claimFirstValidPayloadAttestation(validatorIndex, data.Slot, currentSlot)
@@ -112,38 +127,12 @@ func (f *ForkChoiceStore) applyWirePayloadAttestation(
 			return err
 		}
 	}
-	return fmt.Errorf("%w: slot %d, current slot %d", ErrPayloadAttestationNotCurrentSlot, data.Slot, currentSlot)
-}
-
-func (f *ForkChoiceStore) recordPayloadAttestationVotes(
-	validatorIndex uint64,
-	ptcIndices []int,
-	data *cltypes.PayloadAttestationData,
-	blockRoot common.Hash,
-	firstValidOnly bool,
-) error {
-	f.ptcVoteMu.Lock()
-	defer f.ptcVoteMu.Unlock()
-
-	var timelinessVotes [clparams.PtcSize]int8
-	if existing, ok := f.payloadTimelinessVote.Load(blockRoot); ok {
-		timelinessVotes = existing.([clparams.PtcSize]int8)
+	if data.Slot != currentSlot {
+		return fmt.Errorf("%w: slot %d, current slot %d", ErrPayloadAttestationNotCurrentSlot, data.Slot, currentSlot)
 	}
-	var dataAvailabilityVotes [clparams.PtcSize]int8
-	if existing, ok := f.payloadDataAvailabilityVote.Load(blockRoot); ok {
-		dataAvailabilityVotes = existing.([clparams.PtcSize]int8)
+	if len(ptcIndices) > 0 {
+		f.applyPayloadAttestationVotes(ptcIndices, data, blockRoot)
 	}
-	if firstValidOnly {
-		if err := f.claimFirstValidPayloadAttestation(validatorIndex, data.Slot, data.Slot); err != nil {
-			return err
-		}
-	}
-	for _, idx := range ptcIndices {
-		timelinessVotes[idx] = boolToVote(data.PayloadPresent)
-		dataAvailabilityVotes[idx] = boolToVote(data.BlobDataAvailable)
-	}
-	f.payloadTimelinessVote.Store(blockRoot, timelinessVotes)
-	f.payloadDataAvailabilityVote.Store(blockRoot, dataAvailabilityVotes)
 	return nil
 }
 

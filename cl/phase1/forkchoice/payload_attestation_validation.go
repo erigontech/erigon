@@ -172,35 +172,64 @@ func (c *payloadAttestationValidationContexts) complete(blockRoot common.Hash, b
 	c.mu.Unlock()
 }
 
+func checkPayloadAttestationSlot(slot, blockSlot uint64) error {
+	if slot != blockSlot {
+		return fmt.Errorf("%w: %w: attestation slot %d, block slot %d", ErrIgnore, errPayloadAttestationSlotMismatch, slot, blockSlot)
+	}
+	return nil
+}
+
 func (f *ForkChoiceStore) payloadAttestationValidationContext(
 	ctx context.Context,
 	blockRoot common.Hash,
 	slot uint64,
 ) (*payloadAttestationValidationContext, error) {
-	return f.payloadAttestationContexts.get(ctx, blockRoot, func() (*payloadAttestationValidationContext, error) {
+	voted, err := f.payloadAttestationContexts.get(ctx, blockRoot, func() (*payloadAttestationValidationContext, error) {
 		var validationContext *payloadAttestationValidationContext
 		var buildErr error
 		if err := f.ViewStateAtBlockRoot(blockRoot, func(blockState *state.CachingBeaconState) error {
-			validationContext, buildErr = buildPayloadAttestationValidationContext(blockState, slot)
+			if buildErr = checkPayloadAttestationSlot(slot, blockState.Slot()); buildErr == nil {
+				validationContext, buildErr = buildPayloadAttestationValidationContext(blockState, slot)
+			}
 			return nil
 		}); err != nil {
 			return nil, fmt.Errorf("%w: block state unavailable for root %v: %w", ErrIgnore, blockRoot, err)
 		}
 		return validationContext, buildErr
 	})
+	if err != nil {
+		return nil, err
+	}
+	return voted, checkPayloadAttestationSlot(slot, voted.slot)
+}
+
+func (f *ForkChoiceStore) payloadAttestationHeadContext(ctx context.Context, slot uint64) (*payloadAttestationValidationContext, error) {
+	root, headSlot, err := f.GetHead(nil)
+	if err != nil {
+		return nil, fmt.Errorf("%w: payload attestation head unavailable: %w", ErrIgnore, err)
+	}
+	if headSlot == slot {
+		return f.payloadAttestationValidationContext(ctx, root, slot)
+	}
+	var head *payloadAttestationValidationContext
+	err = f.ViewStateAtBlockRoot(root, func(s *state.CachingBeaconState) error {
+		var err error
+		head, err = buildPayloadAttestationValidationContext(s, slot)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: payload attestation head state unavailable: %w", ErrIgnore, err)
+	}
+	return head, nil
 }
 
 func buildPayloadAttestationValidationContext(blockState *state.CachingBeaconState, slot uint64) (*payloadAttestationValidationContext, error) {
-	if slot != blockState.Slot() {
-		return nil, fmt.Errorf("%w: %w: attestation slot %d, block slot %d", ErrIgnore, errPayloadAttestationSlotMismatch, slot, blockState.Slot())
-	}
-
 	ptc, err := blockState.GetPTC(slot)
 	if err != nil {
 		return nil, err
 	}
-	if len(ptc) != int(blockState.BeaconConfig().PtcSize) {
-		return nil, fmt.Errorf("invalid PTC length %d, expected %d", len(ptc), blockState.BeaconConfig().PtcSize)
+	if size := blockState.BeaconConfig().PtcSizeForVersion(blockState.Version()); uint64(len(ptc)) != size {
+		return nil, fmt.Errorf("invalid PTC length %d, expected %d", len(ptc), size)
 	}
 	domain, err := blockState.GetDomain(blockState.BeaconConfig().DomainPtcAttester, state.GetEpochAtSlot(blockState.BeaconConfig(), slot))
 	if err != nil {
@@ -235,8 +264,8 @@ func buildPayloadAttestationValidationContext(blockState *state.CachingBeaconSta
 }
 
 func (c *payloadAttestationValidationContext) ptcPositions(msg *cltypes.PayloadAttestationMessage) ([]int, error) {
-	if msg.Data.Slot != c.slot {
-		return nil, fmt.Errorf("%w: %w: attestation slot %d, block slot %d", ErrIgnore, errPayloadAttestationSlotMismatch, msg.Data.Slot, c.slot)
+	if err := checkPayloadAttestationSlot(msg.Data.Slot, c.slot); err != nil {
+		return nil, err
 	}
 	positions, ok := c.positions[msg.ValidatorIndex]
 	if !ok {

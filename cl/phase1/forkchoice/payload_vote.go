@@ -18,6 +18,7 @@ package forkchoice
 
 import (
 	"errors"
+	"slices"
 	"sync"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -78,14 +79,11 @@ func (f *ForkChoiceStore) notifyPtcMessages(
 			if err != nil {
 				continue
 			}
-			ptcSize := f.beaconCfg.PtcSize
-			if ptcSize == 0 {
-				ptcSize = clparams.MaxPtcSize
+			votes, ok := f.payloadTimelinessVote.Load(blockRoot)
+			if !ok {
+				continue
 			}
-			ptcSize = min(ptcSize, clparams.MaxPtcSize)
-			if uint64(len(ptc)) > ptcSize {
-				ptc = ptc[:int(ptcSize)]
-			}
+			ptc = ptc[:min(len(ptc), len(votes.([]int8)))]
 			positions := make(map[uint64][]int, len(ptc))
 			for position, validatorIndex := range ptc {
 				positions[validatorIndex] = append(positions[validatorIndex], position)
@@ -115,6 +113,15 @@ func (f *ForkChoiceStore) notifyPtcMessages(
 	}
 }
 
+func (f *ForkChoiceStore) initPayloadVotes(root common.Hash, version clparams.StateVersion) {
+	size := f.beaconCfg.PtcSizeForVersion(version)
+	if size == 0 {
+		size = clparams.MaxPtcSize
+	}
+	f.payloadTimelinessVote.Store(root, make([]int8, size))
+	f.payloadDataAvailabilityVote.Store(root, make([]int8, size))
+}
+
 func (f *ForkChoiceStore) applyPayloadAttestationVotes(
 	ptcIndices []int,
 	data *cltypes.PayloadAttestationData,
@@ -123,14 +130,10 @@ func (f *ForkChoiceStore) applyPayloadAttestationVotes(
 	// Atomically update PTC vote arrays under mutex to prevent concurrent
 	// Load→modify→Store from losing votes. See also OnPayloadAttestationMessage.
 	f.ptcVoteMu.Lock()
-
-	var timelinessVotes [clparams.PtcSize]int8
-	if existing, ok := f.payloadTimelinessVote.Load(blockRoot); ok {
-		timelinessVotes = existing.([clparams.PtcSize]int8)
-	}
-	var dataAvailabilityVotes [clparams.PtcSize]int8
-	if existing, ok := f.payloadDataAvailabilityVote.Load(blockRoot); ok {
-		dataAvailabilityVotes = existing.([clparams.PtcSize]int8)
+	defer f.ptcVoteMu.Unlock()
+	timelinessVotes, dataAvailabilityVotes, haveTime, haveData := f.payloadAttestationVotesLocked(blockRoot)
+	if !haveTime || !haveData {
+		return
 	}
 	for _, ptcIndex := range ptcIndices {
 		timelinessVotes[ptcIndex] = boolToVote(data.PayloadPresent)
@@ -138,24 +141,29 @@ func (f *ForkChoiceStore) applyPayloadAttestationVotes(
 	}
 	f.payloadTimelinessVote.Store(blockRoot, timelinessVotes)
 	f.payloadDataAvailabilityVote.Store(blockRoot, dataAvailabilityVotes)
-
-	f.ptcVoteMu.Unlock()
 }
 
 // PayloadAttestationVotes returns the PTC timeliness and data availability votes
 // for the block root (1=true, -1=false, 0=no vote), and whether each vote entry exists.
 func (f *ForkChoiceStore) PayloadAttestationVotes(root common.Hash) (
-	timeliness, dataAvailability [clparams.PtcSize]int8,
+	timeliness, dataAvailability []int8,
 	timelinessPresent, dataAvailabilityPresent bool,
 ) {
 	f.ptcVoteMu.Lock()
 	defer f.ptcVoteMu.Unlock()
+	return f.payloadAttestationVotesLocked(root)
+}
+
+func (f *ForkChoiceStore) payloadAttestationVotesLocked(root common.Hash) (
+	timeliness, dataAvailability []int8,
+	timelinessPresent, dataAvailabilityPresent bool,
+) {
 	if votes, ok := f.payloadTimelinessVote.Load(root); ok {
-		timeliness = votes.([clparams.PtcSize]int8)
+		timeliness = slices.Clone(votes.([]int8))
 		timelinessPresent = true
 	}
 	if votes, ok := f.payloadDataAvailabilityVote.Load(root); ok {
-		dataAvailability = votes.([clparams.PtcSize]int8)
+		dataAvailability = slices.Clone(votes.([]int8))
 		dataAvailabilityPresent = true
 	}
 	return timeliness, dataAvailability, timelinessPresent, dataAvailabilityPresent
@@ -173,7 +181,7 @@ func (f *ForkChoiceStore) payloadTimeliness(root common.Hash, timely bool) bool 
 	if !f.isPayloadAvailable(root) {
 		return !timely
 	}
-	return f.ptcMajority(voteRaw.([clparams.PtcSize]int8), timely)
+	return ptcMajority(voteRaw.([]int8), timely)
 }
 
 // payloadDataAvailability returns whether the PTC voted blob data as available (available=true)
@@ -188,19 +196,19 @@ func (f *ForkChoiceStore) payloadDataAvailability(root common.Hash, available bo
 	if !f.isPayloadAvailable(root) {
 		return !available
 	}
-	return f.ptcMajority(voteRaw.([clparams.PtcSize]int8), available)
+	return ptcMajority(voteRaw.([]int8), available)
 }
 
 // ptcMajority reports whether more than half of the PTC members cast vote in votes.
-func (f *ForkChoiceStore) ptcMajority(votes [clparams.PtcSize]int8, vote bool) bool {
+func ptcMajority(votes []int8, vote bool) bool {
 	target := boolToVote(vote)
-	count := uint64(0)
+	count := 0
 	for i := range votes {
 		if votes[i] == target {
 			count++
 		}
 	}
-	return count > f.beaconCfg.PtcSize/2
+	return count > len(votes)/2
 }
 
 // PayloadVotesRuleOutFull reports whether the PTC votes recorded for root already mark its payload
@@ -211,7 +219,7 @@ func (f *ForkChoiceStore) PayloadVotesRuleOutFull(root common.Hash) bool {
 	f.ptcVoteMu.Lock()
 	defer f.ptcVoteMu.Unlock()
 	for _, votes := range []*sync.Map{&f.payloadTimelinessVote, &f.payloadDataAvailabilityVote} {
-		if raw, ok := votes.Load(root); ok && f.ptcMajority(raw.([clparams.PtcSize]int8), false) {
+		if raw, ok := votes.Load(root); ok && ptcMajority(raw.([]int8), false) {
 			return true
 		}
 	}

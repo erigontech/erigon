@@ -270,8 +270,8 @@ type ForkChoiceStore struct {
 
 	// [New in Gloas:EIP7732]
 	ptcVoteMu                    sync.Mutex // protects live payload vote updates, paired reads, and first-valid gossip tracking
-	payloadTimelinessVote        sync.Map   // map[common.Hash][clparams.PtcSize]int8 (0=unvoted, 1=true, -1=false)
-	payloadDataAvailabilityVote  sync.Map   // map[common.Hash][clparams.PtcSize]int8 (0=unvoted, 1=true, -1=false)
+	payloadTimelinessVote        sync.Map
+	payloadDataAvailabilityVote  sync.Map
 	payloadAttestationSeen       map[payloadAttestationSeenKey]struct{}
 	payloadAttestationPrunedSlot uint64
 	payloadAttestationContexts   *payloadAttestationValidationContexts
@@ -580,10 +580,8 @@ func NewForkChoiceStore(
 	f.timeMs.Store(utils.SecondsToMilliseconds(anchorState.GenesisTime() + anchorState.BeaconConfig().SecondsPerSlot*anchorState.Slot()))
 	f.slotStartsRunThrough = f.Slot()
 
-	var anchorTimelinessVotes [clparams.PtcSize]int8
-	var anchorDataAvailabilityVotes [clparams.PtcSize]int8
-	f.payloadTimelinessVote.Store(common.Hash(anchorRoot), anchorTimelinessVotes)
-	f.payloadDataAvailabilityVote.Store(common.Hash(anchorRoot), anchorDataAvailabilityVotes)
+	blockEpoch := f.computeEpochAtSlot(anchorState.LatestBlockHeader().Slot)
+	f.initPayloadVotes(anchorRoot, f.beaconCfg.GetCurrentStateVersion(blockEpoch))
 
 	f.gloasWeightTree = newGloasWeightTree(f)
 

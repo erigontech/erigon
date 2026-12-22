@@ -418,6 +418,10 @@ func TestPayloadAttestationValidationContextIgnoresSlotMismatch(t *testing.T) {
 
 			require.ErrorIs(t, err, ErrIgnore)
 			require.ErrorIs(t, err, errPayloadAttestationSlotMismatch)
+			_, err = f.payloadAttestationValidationContext(t.Context(), root, blockState.Slot())
+			require.NoError(t, err)
+			_, err = f.payloadAttestationValidationContext(t.Context(), root, blockState.Slot()+1)
+			require.ErrorIs(t, err, errPayloadAttestationSlotMismatch)
 		})
 	}
 }
@@ -431,6 +435,17 @@ func TestPayloadAttestationValidationContextIgnoresReplayError(t *testing.T) {
 
 	require.ErrorIs(t, err, ErrIgnore)
 	require.ErrorIs(t, err, replayErr)
+}
+
+func TestPayloadAttestationIgnoresSlotMismatchBeforeCommitteeLookup(t *testing.T) {
+	f, _, blockState, root, _ := newPayloadAttestationValidationContextTestStore(t, []uint64{0}, 1)
+	blockState.BeaconConfig().GloasForkEpoch = 1
+	blockState.SetVersion(clparams.FuluVersion)
+	msg := &cltypes.PayloadAttestationMessage{Data: &cltypes.PayloadAttestationData{
+		Slot: blockState.BeaconConfig().SlotsPerEpoch, BeaconBlockRoot: root,
+	}}
+	require.NoError(t, f.OnPayloadAttestationMessage(t.Context(), msg))
+	require.ErrorIs(t, f.OnGossipPayloadAttestationMessage(t.Context(), msg, nil), errPayloadAttestationSlotMismatch)
 }
 
 func TestPayloadAttestationValidationContextKeepsDuplicatePTCPositions(t *testing.T) {
@@ -590,10 +605,10 @@ func addGossipPayloadAttestationSigner(
 		publicKeys: map[uint64]common.Bytes48{validatorIndex: publicKey},
 	})
 	if _, ok := f.payloadTimelinessVote.Load(root); !ok {
-		f.payloadTimelinessVote.Store(root, [clparams.PtcSize]int8{})
+		f.payloadTimelinessVote.Store(root, make([]int8, clparams.MaxPtcSize))
 	}
 	if _, ok := f.payloadDataAvailabilityVote.Load(root); !ok {
-		f.payloadDataAvailabilityVote.Store(root, [clparams.PtcSize]int8{})
+		f.payloadDataAvailabilityVote.Store(root, make([]int8, clparams.MaxPtcSize))
 	}
 	sign := func(payloadPresent bool) *cltypes.PayloadAttestationMessage {
 		data := &cltypes.PayloadAttestationData{
@@ -648,8 +663,8 @@ func TestOnGossipPayloadAttestationMessageInjectedVerifierErrorRejects(t *testin
 	require.NotErrorIs(t, err, ErrIgnore)
 	require.NotContains(t, strings.ToLower(err.Error()), "ignore")
 	timeliness, dataAvailability, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
-	require.Equal(t, [clparams.PtcSize]int8{}, dataAvailability)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), timeliness)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), dataAvailability)
 	require.NoError(t, f.OnGossipPayloadAttestationMessage(context.Background(), msg, func(context.Context, []byte, []byte, []byte) error {
 		return nil
 	}))
@@ -675,8 +690,8 @@ func TestOnGossipPayloadAttestationMessageDoesNotCountLateMessage(t *testing.T) 
 	require.ErrorIs(t, err, ErrPayloadAttestationNotCurrentSlot)
 	require.NotErrorIs(t, err, ErrIgnore)
 	timeliness, dataAvailability, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
-	require.Equal(t, [clparams.PtcSize]int8{}, dataAvailability)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), timeliness)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), dataAvailability)
 }
 
 func TestOnGossipPayloadAttestationMessageDoesNotCountVoteAppliedAfterSlotTick(t *testing.T) {
@@ -699,7 +714,7 @@ func TestOnGossipPayloadAttestationMessageDoesNotCountVoteAppliedAfterSlotTick(t
 
 	require.ErrorIs(t, <-result, ErrPayloadAttestationNotCurrentSlot)
 	timeliness, _, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), timeliness)
 }
 
 func TestOnGossipPayloadAttestationMessageCurrentSlotConflictingMessagesHaveOneWinner(t *testing.T) {
@@ -859,5 +874,5 @@ func TestPayloadAttestationSlotMismatchIsNoOpOnlyForSpecHandler(t *testing.T) {
 	require.NoError(t, f.OnPayloadAttestationMessage(context.Background(), msg))
 	require.ErrorIs(t, f.OnGossipPayloadAttestationMessage(context.Background(), msg, nil), ErrIgnore)
 	timeliness, _, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), timeliness)
 }
