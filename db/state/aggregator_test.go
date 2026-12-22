@@ -152,6 +152,28 @@ func testDbAndAggregatorv3(tb testing.TB, stepSize uint64) (kv.RwDB, *Aggregator
 	return db, agg
 }
 
+// The children of a closed ro-tx are reused by the next one, so a second Close of the closed tx
+// must leave the next tx intact.
+func TestAggregatorRoTxSecondCloseLeavesTheNextTxAlone(t *testing.T) {
+	_, agg := testDbAndAggregatorv3(t, 16)
+	for range 100 {
+		first := agg.BeginFilesRo()
+		children := first.arena
+		first.Close()
+		second := agg.BeginFilesRo()
+		if second.arena != children {
+			second.Close()
+			continue
+		}
+		first.Close()
+		require.NotNil(t, second.d[kv.AccountsDomain])
+		require.Same(t, agg.d[kv.AccountsDomain], second.d[kv.AccountsDomain].d)
+		second.Close()
+		return
+	}
+	t.Fatal("BeginFilesRo never reused the children of a closed tx")
+}
+
 // TestReferencesInCommitmentBranchesConcurrent exercises the lock guarding the runtime-mutable
 // commitment flag against the reload-writes-while-merge-reads race; meaningful under -race.
 func TestReferencesInCommitmentBranchesConcurrent(t *testing.T) {

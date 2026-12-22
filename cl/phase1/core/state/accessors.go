@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -109,50 +110,67 @@ func InactivityLeaking(b abstract.BeaconState) bool {
 }
 
 // EligibleValidatorsIndicies Implementation of get_eligible_validator_indices as defined in the eth 2.0 specs.
-func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []uint64) {
+func EligibleValidatorsIndicies(b abstract.BeaconState) []uint64 {
+	return eligibleValidators(b, nil, nil)
+}
+
+func EligibleValidatorsAndParticipation(b abstract.BeaconState) ([]uint64, [][]bool) {
+	if b.Version() < clparams.AltairVersion {
+		return EligibleValidatorsIndicies(b), nil
+	}
+	flags := make([][]bool, len(b.BeaconConfig().ParticipationWeights()))
+	for i := range flags {
+		flags[i] = make([]bool, b.ValidatorLength())
+	}
+	eligible := eligibleValidators(b, b.PreviousEpochParticipation(), flags)
+	return eligible, flags
+}
+
+func eligibleValidators(b abstract.BeaconState, participation *solid.ParticipationBitList, flags [][]bool) []uint64 {
 	/* This is a parallel implementation of get_eligible_validator_indices*/
 
 	// We divide computation into multiple threads to speed up the process.
 	numThreads := runtime.NumCPU()
 	wp := threading.NewParallelExecutor()
-	eligibleValidatorsShards := make([][]uint64, numThreads)
-	shardSize := b.ValidatorLength() / numThreads
-	for i := range eligibleValidatorsShards {
-		eligibleValidatorsShards[i] = make([]uint64, 0, shardSize)
-	}
+	shards := make([][]uint64, numThreads)
+	buffer := make([]uint64, b.ValidatorLength())
+	shardSize := len(buffer) / numThreads
 	previousEpoch := PreviousEpoch(b)
-	// Iterate over all validators and include the active ones that have flag_index enabled and are not slashed.
-	for i := range numThreads {
-		workerID := i
+	// Collect eligible indices and record participation for active, unslashed validators.
+	for workerID := range numThreads {
 		wp.AddWork(func() error {
 			from := workerID * shardSize
 			to := (workerID + 1) * shardSize
 			if workerID == numThreads-1 {
-				to = b.ValidatorLength()
+				to = len(buffer)
 			}
+			indices := buffer[from:from:to]
 			for j, validator := range b.ValidatorSet().All(from, to) {
-				if validator.Active(previousEpoch) || (validator.Slashed() && previousEpoch+1 < validator.WithdrawableEpoch()) {
-					eligibleValidatorsShards[workerID] = append(eligibleValidatorsShards[workerID], uint64(j))
+				active, slashed := validator.Active(previousEpoch), validator.Slashed()
+				if active || (slashed && previousEpoch+1 < validator.WithdrawableEpoch()) {
+					indices = append(indices, uint64(j))
+				}
+				if active && !slashed && flags != nil {
+					bits := cltypes.ParticipationFlags(participation.Get(j))
+					for k := range flags {
+						flags[k][j] = bits.HasFlag(k)
+					}
 				}
 			}
+			shards[workerID] = indices
 			return nil
 		})
 	}
 	_ = wp.Execute()
 	// Merge the results from all threads.
-	total := 0
-	for i := range eligibleValidatorsShards {
-		total += len(eligibleValidatorsShards[i])
+	eligible := buffer[:0]
+	for _, shard := range shards {
+		eligible = append(eligible, shard...)
 	}
-	if total == 0 {
+	if len(eligible) == 0 {
 		return nil
 	}
-	eligibleValidators = make([]uint64, 0, total)
-	for i := range eligibleValidatorsShards {
-		eligibleValidators = append(eligibleValidators, eligibleValidatorsShards[i]...)
-	}
-
-	return
+	return slices.Clip(eligible)
 }
 
 func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {

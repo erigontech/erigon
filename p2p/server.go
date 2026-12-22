@@ -256,7 +256,8 @@ func (srv *Server) PeerCount() int {
 
 // AddPeer adds the given node to the static node set. When there is room in the peer set,
 // the server will connect to the node. If the connection fails for any reason, the server
-// will attempt to reconnect the peer.
+// will attempt to reconnect the peer. Adding a node again with a new endpoint makes later
+// dials use that endpoint.
 func (srv *Server) AddPeer(node *enode.Node) {
 	srv.dialsched.addStatic(node)
 }
@@ -655,7 +656,10 @@ func (srv *Server) setupDialScheduler() {
 	}
 	srv.dialsched = newDialScheduler(config, srv.discmix, srv.SetupConn, subProtocolVersion)
 	for _, n := range srv.StaticNodes {
-		srv.dialsched.addStatic(n)
+		// The first entry for a node wins.
+		if srv.dialsched.lookupStatic(n.ID()) == nil {
+			srv.dialsched.addStatic(n)
+		}
 	}
 }
 
