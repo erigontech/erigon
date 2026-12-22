@@ -99,8 +99,10 @@ func (a *spooledAnswer) create(need int64) bool {
 	}
 	if a.f == nil {
 		a.noFile = true
+		spoolNoDisk.Inc()
 		return false
 	}
+	spoolFile.Inc()
 	// The open file outlives its name, so nothing is left if the process dies.
 	a.named = dir.RemoveFile(a.f.Name()) != nil
 	return true
@@ -137,5 +139,7 @@ func (a *spooledAnswer) close() {
 			_ = dir.RemoveFile(a.f.Name())
 		}
 		a.spool.left.Add(a.size)
+	} else if !a.noFile && len(a.mem) >= jsonstream.FlushThreshold {
+		spoolNoRoom.Inc() // it asked for a file at every write and the room never had it
 	}
 }

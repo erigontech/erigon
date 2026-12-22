@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
@@ -42,6 +43,13 @@ func spooledBytes(t *testing.T, a *spooledAnswer) []byte {
 		assert.NoError(t, err) // also called off the test goroutine
 	}
 	return append(b, a.mem...)
+}
+
+// spoolCounts is how many answers the spool counted so far, by what became of them.
+func spoolCounts() map[metrics.Counter]uint64 {
+	return map[metrics.Counter]uint64{
+		spoolFile: spoolFile.GetValueUint64(), spoolNoRoom: spoolNoRoom.GetValueUint64(), spoolNoDisk: spoolNoDisk.GetValueUint64(),
+	}
 }
 
 func newTestSpool(dir string, room int64) *answerSpool {
@@ -94,22 +102,28 @@ func TestSpooledAnswerNoFile(t *testing.T) {
 		name        string
 		dir         string
 		limit, room int64
+		counted     metrics.Counter
 	}{
-		{"free space below the limit", t.TempDir(), 1 << 62, 1 << 20},
-		{"free space below the limit and room", t.TempDir(), free / 4 * 3, free / 2},
-		{"dir is a file", notDir, 1 << 30, 1 << 30},
-		{"limit 0", t.TempDir(), 0, 0},
+		{"free space below the limit", t.TempDir(), 1 << 62, 1 << 20, spoolNoDisk},
+		{"free space below the limit and room", t.TempDir(), free / 4 * 3, free / 2, spoolNoDisk},
+		{"dir is a file", notDir, 1 << 30, 1 << 30, spoolNoDisk},
+		{"limit 0", t.TempDir(), 0, 0, spoolNoRoom},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			spool := newTestSpool(tt.dir, tt.room)
 			spool.limit = tt.limit
+			counts := spoolCounts()
 			a := &spooledAnswer{spool: spool}
-			_, err := a.Write(answer)
-			require.NoError(t, err)
+			for range 2 { // the second write asks for a file again only if the first found no room
+				_, err := a.Write(answer[:len(answer)/2])
+				require.NoError(t, err)
+			}
 			require.Nil(t, a.f)
 			require.Equal(t, string(answer), string(a.mem))
 			a.close()
 			require.Equal(t, tt.room, spool.left.Load())
+			counts[tt.counted]++
+			require.Equal(t, counts, spoolCounts())
 		})
 	}
 }
@@ -137,6 +151,7 @@ func TestSpooledAnswerKeepsOrder(t *testing.T) {
 // An answer stays in memory until it outgrows the stream's buffer, then all of it goes to the file.
 func TestSpooledAnswerSmallStaysInMemory(t *testing.T) {
 	spool := newTestSpool(t.TempDir(), 1<<20)
+	counts := spoolCounts()
 	a := &spooledAnswer{spool: spool}
 	defer a.close()
 	piece := bytes.Repeat([]byte("ab"), jsonstream.FlushThreshold/8) // four make the threshold
@@ -147,10 +162,18 @@ func TestSpooledAnswerSmallStaysInMemory(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, a.f)
 	}
+	require.Equal(t, counts, spoolCounts())
 	answer = append(answer, piece...)
 	_, err := a.Write(piece)
 	require.NoError(t, err)
 	require.NotNil(t, a.f)
+	counts[spoolFile]++
+	require.Equal(t, counts, spoolCounts())
+	small := &spooledAnswer{spool: spool}
+	_, err = small.Write(piece)
+	require.NoError(t, err)
+	small.close() // an answer that never outgrew the buffer is not counted
+	require.Equal(t, counts, spoolCounts())
 	require.Nil(t, a.mem)
 	require.Equal(t, string(answer), string(spooledBytes(t, a)))
 	require.Equal(t, int64(1<<20-len(answer)), spool.left.Load())
