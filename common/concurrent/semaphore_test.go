@@ -191,3 +191,42 @@ func TestSemaphoreCancelledWaiterGetsNoPermit(t *testing.T) {
 		}
 	})
 }
+
+// A new blocking caller queues behind a waiter that a Release already woke, as in semaphore.Weighted.
+func TestSemaphoreNewAcquireQueuesBehindAWokenWaiter(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1)) // the woken waiter runs only after the new caller
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSemaphore(1)
+		require.True(t, s.TryAcquire())
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- s.Acquire(t.Context()) }()
+		synctest.Wait()
+		s.Release()
+		go func() { second <- s.Acquire(t.Context()) }()
+		synctest.Wait()
+		require.Len(t, first, 1, "the waiter that was there first got no permit")
+		require.Empty(t, second)
+		require.NoError(t, <-first)
+		s.Release()
+		require.NoError(t, <-second)
+	})
+}
+
+// A cancelled waiter that a Release picked passes the permit to the next waiter.
+func TestSemaphoreCancelledWaiterPassesThePermitOn(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1)) // the woken waiter runs only once the test blocks
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSemaphore(1)
+		require.True(t, s.TryAcquire())
+		ctx, cancel := context.WithCancel(t.Context())
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- s.Acquire(ctx) }()
+		synctest.Wait()
+		go func() { second <- s.Acquire(t.Context()) }()
+		synctest.Wait()
+		s.Release()
+		cancel()
+		require.ErrorIs(t, <-first, context.Canceled)
+		require.NoError(t, <-second)
+	})
+}
