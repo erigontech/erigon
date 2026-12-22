@@ -318,7 +318,7 @@ func TestOrdinaryBlockReadersAcceptNonCanonicalSSZ(t *testing.T) {
 	}
 }
 
-func writeBlockFrame(t *testing.T, block *cltypes.SignedBeaconBlock) []byte {
+func writeBlockFrame(t testing.TB, block *cltypes.SignedBeaconBlock) []byte {
 	t.Helper()
 	var raw bytes.Buffer
 	_, err := snapshot_format.WriteBlockForSnapshot(&raw, block, nil)

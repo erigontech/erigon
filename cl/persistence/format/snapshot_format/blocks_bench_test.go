@@ -34,15 +34,13 @@ func BenchmarkReadBlockFromSnapshotEngine(b *testing.B) {
 	cfg := &clparams.MainnetBeaconConfig
 	block := cltypes.NewSignedBeaconBlock(cfg, clparams.DenebVersion)
 	require.NoError(b, utils.DecodeSSZSnappy(block, denebBlockSSZSnappy, int(clparams.DenebVersion)))
-	var frame bytes.Buffer
-	_, err := snapshot_format.WriteBlockForSnapshot(&frame, block, nil)
-	require.NoError(b, err)
+	frame := writeBlockFrame(b, block)
 	payload := block.Block.Body.ExecutionPayload
 	engine := &countingBodyFetcher{hash: payload.BlockHash, body: payload.Body()}
 	reader := getters.NewExecutionEngineReader(b.Context(), engine)
 	reader.SetBeaconChainConfig(cfg)
 	for b.Loop() {
-		if _, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame.Bytes()), reader, cfg); err != nil {
+		if _, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, cfg); err != nil {
 			b.Fatal(err)
 		}
 	}
