@@ -244,7 +244,8 @@ type httpServerConn struct {
 	r *http.Request
 }
 
-func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec {
+// upfront is how much of a declared body size readAllBody may allocate before the bytes arrive.
+func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader, upfront int) ServerCodec {
 	conn := &httpServerConn{Writer: w, r: r}
 	// if the request is a GET request, and the body is empty, we turn the request into fake json rpc request, see below
 	// https://www.jsonrpc.org/historical/json-rpc-over-http.html#encoded-parameters
@@ -280,7 +281,7 @@ func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec
 		if encodeErr != nil {
 			return nil, nil, encodeErr
 		}
-		frame, err := readAllBody(conn, int(max(r.ContentLength, 0)))
+		frame, err := readAllBody(conn, int(max(r.ContentLength, 0)), upfront)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -294,13 +295,16 @@ func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec
 	return newFuncCodec(conn, newJSONEncoder(conn), nil, readFrame)
 }
 
+// untrustedUpfront keeps an unauthenticated declared size within the uncharged smallBodyLimit.
+const untrustedUpfront = int(smallBodyLimit) + 1
+
 // readAllBody reads r to the end. size is the declared body size, 0 when unknown.
 // A declared size costs the peer nothing until the bytes arrive, so it sizes the buffer only
-// up to the uncharged smallBodyLimit. Past that each step doubles the bytes already read, or goes
+// up to upfront bytes. Past that each step doubles the bytes already read, or goes
 // straight to size+1 when that is at most 2.5x of them, so an honest body has no small last step.
 // The byte past the size lets a body of exactly size bytes see EOF without one more grow.
-func readAllBody(r io.Reader, size int) ([]byte, error) {
-	buf := make([]byte, 0, max(min(size, int(smallBodyLimit)+1)+1, 512))
+func readAllBody(r io.Reader, size, upfront int) ([]byte, error) {
+	buf := make([]byte, 0, max(min(size, upfront)+1, 512))
 	for {
 		if len(buf) == cap(buf) {
 			grow := len(buf)
@@ -411,7 +415,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", contentType)
 	sent := &sentWriter{w: w}
-	codec := newHTTPServerConn(r, sent, body)
+	upfront := untrustedUpfront
+	if s.trustContentLength {
+		upfront = int(s.bodyLimit)
+	}
+	codec := newHTTPServerConn(r, sent, body, upfront)
 	defer codec.Close()
 	var stream *jsonstream.Stream
 	if !s.disableStreaming {

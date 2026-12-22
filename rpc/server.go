@@ -55,6 +55,7 @@ type Server struct {
 	rpcSlowLogThreshold time.Duration
 	ingress             ingressBudget
 	bodyLimit           int64
+	trustContentLength  bool
 }
 
 // NewServer creates a new server instance with no registered handlers.
@@ -92,6 +93,12 @@ func (s *Server) SetBatchLimit(limit int) {
 // SetBodyLimit sets the largest HTTP request body this server reads.
 func (s *Server) SetBodyLimit(limit int64) {
 	s.bodyLimit = limit
+}
+
+// SetTrustContentLength lets a declared HTTP body size allocate the whole read buffer before
+// the bytes arrive. Use it only where the peer is authenticated before ServeHTTP.
+func (s *Server) SetTrustContentLength(trust bool) {
+	s.trustContentLength = trust
 }
 
 // SetSubscriptionLimit sets how many subscriptions one connection may hold at a time; 0 removes the limit.
