@@ -260,32 +260,39 @@ func TestStartupWriterCommitsPruneBeforeTheBatch(t *testing.T) {
 }
 
 func TestStartupWriterFlushesIntoTheBatchTx(t *testing.T) {
-	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	buffered := make(chan kv.BufferedWrites, 1)
-	flushed := make(chan struct{})
-	writes := saveExecProgress(7)
-	save := writes.flush
-	writes.flush = func(tx kv.RwTx) error {
-		defer close(flushed)
-		return save(tx)
+	for name, toHandOffs := range map[string]func(chan kv.BufferedWrites) handOffs{
+		"buffered":   func(c chan kv.BufferedWrites) handOffs { return handOffs{buffered: c} },
+		"commitment": func(c chan kv.BufferedWrites) handOffs { return handOffs{commitment: c} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+			handOff := make(chan kv.BufferedWrites, 1)
+			flushed := make(chan struct{})
+			writes := saveExecProgress(7)
+			save := writes.flush
+			writes.flush = func(tx kv.RwTx) error {
+				defer close(flushed)
+				return save(tx)
+			}
+			w := startWriter(t.Context(), db, noPrune, toHandOffs(handOff))
+			handOff <- writes
+			select {
+			case <-flushed:
+			case err := <-w.done:
+				require.FailNow(t, "the writer ended before the flush", "%v", err)
+			}
+			require.Zero(t, stageProgress(t, db, stages.Execution), "flushed writes stay invisible until the batch commits")
+			var inBatchTx uint64
+			require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) (err error) {
+				if inBatchTx, err = stages.GetStageProgress(tx, stages.Execution); err != nil {
+					return err
+				}
+				return tx.Commit()
+			}))
+			require.Equal(t, uint64(7), inBatchTx, "the batch commits in the tx the flush wrote to")
+			require.Equal(t, uint64(7), stageProgress(t, db, stages.Execution))
+		})
 	}
-	w := startWriter(t.Context(), db, noPrune, handOffs{buffered: buffered})
-	buffered <- writes
-	select {
-	case <-flushed:
-	case err := <-w.done:
-		require.FailNow(t, "the writer ended before the flush", "%v", err)
-	}
-	require.Zero(t, stageProgress(t, db, stages.Execution), "flushed writes stay invisible until the batch commits")
-	var inBatchTx uint64
-	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) (err error) {
-		if inBatchTx, err = stages.GetStageProgress(tx, stages.Execution); err != nil {
-			return err
-		}
-		return tx.Commit()
-	}))
-	require.Equal(t, uint64(7), inBatchTx, "the batch commits in the tx the flush wrote to")
-	require.Equal(t, uint64(7), stageProgress(t, db, stages.Execution))
 }
 
 // The writer picks the hand-off or the commit at random when both are ready, so the test runs many batches to reach

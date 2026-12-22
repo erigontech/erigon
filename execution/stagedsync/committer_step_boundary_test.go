@@ -2020,3 +2020,27 @@ func TestComputeAhead_FailureStopsLaterRootChecks(t *testing.T) {
 		})
 	}
 }
+
+// A step checkpoint publishes nothing, so in a batch without a block access list the calculator must hand off the
+// commitment writes itself.
+func TestStepCheckpointHandsOffCommitmentWrites(t *testing.T) {
+	ctx := context.Background()
+	db, tx, doms := setupStepTest(t)
+	handOffs := make(chan kv.BufferedWrites, 1)
+	doms.SetBufferedOut(nil, handOffs, 0)
+	out := make(chan commitmentResult, 64)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, make(chan applyResult, 64), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	require.NoError(t, err)
+	defer cc.Stop()
+
+	vm := newRawViewVM(1)
+	const stepEdgeTxNum = uint64(15)
+	for txNum := uint64(1); txNum <= stepEdgeTxNum; txNum++ {
+		addr := accounts.InternAddress([20]byte{byte(txNum)})
+		putSeedAccount(t, doms, tx, addr, txNum)
+		cc.handleMessage(ctx, recordTx(vm, 1, common.Hash{1}, txNum, &chain.Rules{}, nonceBalanceWrites(addr, txNum, *uint256.NewInt(txNum))))
+	}
+	require.Empty(t, out)
+	require.Len(t, handOffs, 1)
+	(<-handOffs).Close()
+}

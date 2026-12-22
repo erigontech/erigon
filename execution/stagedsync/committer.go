@@ -256,9 +256,9 @@ func newCommitmentCalculator(
 	}
 
 	// Persistent read-only tx for lazy-loading state, living for the calculator's
-	// lifetime. Rolled back in Stop() (not deferred here); it never spans a prune,
-	// since Stop() runs before the stageloop commit and prune only fires between
-	// batches.
+	// lifetime. Rolled back in Stop() (not deferred here). At startup the prune of
+	// the previous batch runs while it is open, so MDBX reuses the pages that prune
+	// frees only after Stop().
 	roTx, err := db.BeginTemporalRo(workCtx) //nolint:gocritic
 	if err != nil {
 		// A cancellation here often carries a richer cause (why the batch aborted);
@@ -977,6 +977,10 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 			cc.publish(ctx, commitmentResult{blockNum: t.blockNum, txNum: t.lastTxNum, err: cc.computeErr})
 			return
 		}
+	}
+
+	if !mismatch {
+		cc.doms.HandOffCommitment()
 	}
 
 	if !m.midBlock {

@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -760,7 +761,11 @@ func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
 					return err
 				}
 			}
-			if err := (<-final)(tx); err != nil {
+			commit, ok := <-final
+			if !ok {
+				return errors.New("no final flush")
+			}
+			if err := commit(tx); err != nil {
 				return err
 			}
 			return tx.Commit()
@@ -770,12 +775,15 @@ func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
 	const keys, txs = 10, 300
 	branches := make([][]byte, keys)
 	calculated := make(chan error, 1)
+	calcTx, err := db.BeginTemporalRo(ctx) // a kv.Tx needs serialized access, so the calculator reads through its own
+	require.NoError(t, err)
+	defer calcTx.Rollback()
 	go func() {
 		defer close(commitmentOut)
 		calculated <- func() error {
 			for txNum := uint64(1); txNum <= txs; txNum++ {
 				v := binary.BigEndian.AppendUint64(nil, txNum)
-				if err := sd.DomainPutCommitmentDiff(roTx, []byte{0xc0, byte(txNum % keys)}, v, txNum, branches[txNum%keys], nil); err != nil {
+				if err := sd.DomainPutCommitmentDiff(calcTx, []byte{0xc0, byte(txNum % keys)}, v, txNum, branches[txNum%keys], nil); err != nil {
 					return err
 				}
 				branches[txNum%keys] = v
@@ -797,7 +805,10 @@ func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
 		sd.HandOffBuffered()
 	}
 	close(out)
-	require.NoError(t, <-calculated)
+	if err := <-calculated; err != nil {
+		close(final)
+		require.NoError(t, err)
+	}
 	sd.SetChangesetAccumulator(nil)
 	select {
 	case final <- func(tx kv.RwTx) error { return sd.Flush(ctx, tx) }:
