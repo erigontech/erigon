@@ -293,16 +293,30 @@ func (a *LogsFilterAggregator) distributeLog(eventLog *remoteproto.SubscribeLogs
 
 // distributeNotifications delivers a block's logs straight from the in-process
 // notifier, copying a log only when some filter wants it.
+// Address filters are served first: they match a few logs of the batch, and
+// would otherwise wait behind every log sent to the any-address filters.
 func (a *LogsFilterAggregator) distributeNotifications(logs []*notifications.LogNotification) {
 	a.logsFilterLock.RLock()
 	defer a.logsFilterLock.RUnlock()
-	for _, n := range logs {
-		var lg *types.Log
-		for filter := range a.matchingFiltersLocked(n.Address, n.Topics) {
-			if lg == nil {
-				lg = rpcLogFromNotification(n)
+	copies := make([]*types.Log, len(logs))
+	copyOf := func(i int) *types.Log {
+		if copies[i] == nil {
+			copies[i] = rpcLogFromNotification(logs[i])
+		}
+		return copies[i]
+	}
+	for i, n := range logs {
+		for _, filter := range a.filtersByAddr[n.Address] {
+			if a.chooseTopics(filter, n.Topics) {
+				filter.sender.Send(copyOf(i))
 			}
-			filter.sender.Send(lg)
+		}
+	}
+	for i, n := range logs {
+		for _, filter := range a.anyAddrFilters {
+			if a.chooseTopics(filter, n.Topics) {
+				filter.sender.Send(copyOf(i))
+			}
 		}
 	}
 }
