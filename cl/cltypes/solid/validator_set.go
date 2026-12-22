@@ -312,14 +312,14 @@ func (v *ValidatorSet) SamePubkeys(ref *ValidatorSet, k int) bool {
 	if !ok {
 		return false
 	}
-	keySize := layout.PubKeySize
+	keyStart, keyEnd := layout.pubKeyOffset(), layout.pubKeyOffset()+layout.PubKeySize
 	sameLayout := v.list.layout == ref.list.layout
 	for i := 0; i < k; {
 		ci, off := v.list.locate(i)
 		count := min(v.list.layout.chunkLeaves()-off, k-i)
 		if !sameLayout || v.list.chunks[ci].Load() != ref.list.chunks[ci].Load() {
 			for j := i; j < i+count; j++ {
-				if !bytes.Equal(v.list.elem(j)[:keySize], ref.list.elem(j)[:keySize]) {
+				if !bytes.Equal(v.list.elem(j)[keyStart:keyEnd], ref.list.elem(j)[keyStart:keyEnd]) {
 					return false
 				}
 			}

@@ -457,3 +457,18 @@ func TestValidatorSetJSONRejectsWidthMismatch(t *testing.T) {
 	require.ErrorContains(t, blsSet.UnmarshalJSON(mixed), "record size")
 	require.Equal(t, 1, blsSet.Length())
 }
+
+func TestValidatorSetSamePubkeysIzarComparesTheWholeKey(t *testing.T) {
+	newSet := func(version uint8, lastKeyByte byte) *ValidatorSet {
+		key := pqKey(0x41)
+		key[len(key)-1] = lastKeyByte
+		v := pqValidator(key, 0x42, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64)
+		v.SetVersion(version)
+		set := NewValidatorSetWithSize(16, MaxValidatorSize)
+		set.Append(v)
+		return set
+	}
+
+	require.False(t, newSet(0, 1).SamePubkeys(newSet(0, 2), 1))
+	require.True(t, newSet(0, 1).SamePubkeys(newSet(7, 1), 1))
+}
