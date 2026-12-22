@@ -189,7 +189,7 @@ func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoo
 
 func ValidateDownloadedGloasEnvelope(beaconCfg *clparams.BeaconChainConfig, block *cltypes.SignedBeaconBlock, env *cltypes.SignedExecutionPayloadEnvelope) error {
 	if block == nil || block.Block == nil || block.Block.Body == nil {
-		return errors.New("nil Gloas beacon block")
+		return ErrEnvelopeBlockUnknown
 	}
 	signedBid := block.Block.Body.GetSignedExecutionPayloadBid()
 	if signedBid == nil || signedBid.Message == nil {

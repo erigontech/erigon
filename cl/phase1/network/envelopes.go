@@ -29,6 +29,9 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
+// RequestEnvelopesFrantically stops asking for a root with this error and does not ban the peer.
+var ErrEnvelopeBlockUnknown = errors.New("beacon block of the envelope is not known")
+
 var (
 	requestEnvelopeBatchExpiration = 30 * time.Second
 	requestEnvelopeAttemptTimeout  = 21 * time.Second
@@ -93,7 +96,7 @@ func RequestEnvelopesFrantically(
 			rangeCtx, cancelRange := context.WithTimeout(requestCtx, requestEnvelopeAttemptTimeout)
 			requestEnvelopesByRangeWithValidator(rangeCtx, r, fullBlocks, requestedRoots, received, validate, ban)
 			cancelRange()
-			needed = FilterReceived(needed, received)
+			needed = remainingEnvelopeRoots(needed, requestedRoots, received)
 			if len(needed) == 0 {
 				break
 			}
@@ -103,7 +106,7 @@ func RequestEnvelopesFrantically(
 		err := requestEnvelopesByRoot(attemptCtx, r, needed, requestedRoots, received, validate, ban)
 		attemptTimedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded) && requestCtx.Err() == nil
 		cancelAttempt()
-		needed = FilterReceived(needed, received)
+		needed = remainingEnvelopeRoots(needed, requestedRoots, received)
 		if len(needed) == 0 {
 			break
 		}
@@ -179,6 +182,11 @@ func acceptEnvelopeResponsesWithValidator(
 			continue
 		}
 		if err := validate(env); err != nil {
+			if errors.Is(err, ErrEnvelopeBlockUnknown) {
+				log.Debug("RequestEnvelopesFrantically: not requesting envelope again", "root", env.Message.BeaconBlockRoot, "err", err)
+				delete(requestedRoots, env.Message.BeaconBlockRoot)
+				continue
+			}
 			log.Debug("RequestEnvelopesFrantically: ignoring invalid envelope", "root", env.Message.BeaconBlockRoot, "err", err)
 			rejected = true
 			continue
@@ -190,6 +198,13 @@ func acceptEnvelopeResponsesWithValidator(
 	if rejected && banPeer != nil && pid != "" {
 		banPeer(pid)
 	}
+}
+
+func remainingEnvelopeRoots(needed [][32]byte, requestedRoots map[common.Hash]struct{}, received map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) [][32]byte {
+	return slices.DeleteFunc(FilterReceived(needed, received), func(root [32]byte) bool {
+		_, requested := requestedRoots[root]
+		return !requested
+	})
 }
 
 func FilterReceived(needed [][32]byte, received map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) [][32]byte {

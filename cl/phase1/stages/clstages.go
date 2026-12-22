@@ -79,6 +79,7 @@ type Cfg struct {
 	gloasEnvelopeRecoveryHead    common.Hash
 	gloasEnvelopeRecoveryPending []common.Hash
 	gloasEnvelopeRecoveryReplace int
+	gloasEnvelopeRecoveryBusy    atomic.Bool
 	gloasHeadEnvelopeRequestMu   sync.Mutex
 	gloasHeadEnvelopeRequestID   uint64
 	gloasHeadEnvelopeRequests    map[common.Hash]uint64
