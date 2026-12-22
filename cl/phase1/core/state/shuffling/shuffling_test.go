@@ -19,6 +19,7 @@ package shuffling_test
 import (
 	"crypto/sha256"
 	_ "embed"
+	"encoding/binary"
 	"runtime"
 	"slices"
 	"testing"
@@ -30,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/utils/eth2shuffle"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 )
 
 func TestShuffling(t *testing.T) {
@@ -69,8 +71,47 @@ func TestComputeUnslashedBalanceWeightedSelectionFiltersSlashedValidators(t *tes
 	require.Equal(t, []uint64{2, 2, 2, 2}, indices)
 }
 
+func TestComputeProposerIndicesSlotOrder(t *testing.T) {
+	s := raw.GetTestState()
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+	const epoch = 22
+	seed := [32]byte{4, 1, 2}
+	slots := s.BeaconConfig().SlotsPerEpoch
+	for _, fork := range []clparams.StateVersion{clparams.DenebVersion, clparams.FuluVersion, clparams.GloasVersion} {
+		s.SetVersion(fork)
+		selectOne := shuffling.ComputeProposerIndex[uint32]
+		if fork >= clparams.GloasVersion {
+			selectOne = shuffling.ComputeUnslashedBalanceWeightedProposerIndex[uint32]
+		}
+		for _, ids := range [][]uint32{{1, 2, 3, 4, 5, 6, 7, 8}, {1}, {}, {uint32(s.ValidatorLength() + 1), uint32(s.ValidatorLength() + 2)}} {
+			got, err := shuffling.ComputeProposerIndices(s, epoch, seed, ids)
+			if fork >= clparams.GloasVersion && len(ids) <= 1 {
+				require.ErrorIs(t, err, shuffling.ErrNoUnslashedProposers)
+				require.Nil(t, got)
+				continue
+			}
+			want := make([]uint64, slots)
+			var slotErr error
+			for i := range slots {
+				input := binary.LittleEndian.AppendUint64(seed[:], epoch*slots+i)
+				want[i], slotErr = selectOne(s, ids, crypto.Sha256(input))
+				if slotErr != nil {
+					break
+				}
+			}
+			if slotErr != nil {
+				require.EqualError(t, err, slotErr.Error())
+				require.Nil(t, got)
+				continue
+			}
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}
+	}
+}
+
 func TestShuffledIndicesMatchReference(t *testing.T) {
-	for _, n := range []int{65_535, 65_536, 65_537, 131_071} {
+	for _, n := range []int{0, 1, 2, 3, 255, 256, 257, 65_535, 65_536, 65_537, 131_071} {
 		checkShuffledIndices[uint32](t, n)
 		checkShuffledIndices[uint64](t, n)
 	}

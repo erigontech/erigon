@@ -399,12 +399,15 @@ func (g *GossipManager) addService(gossipSrv GossipService, forkDigest common.By
 	g.servicesMu.Lock()
 	defer g.servicesMu.Unlock()
 	g.registeredServices = append(g.registeredServices, gossipSrv)
-	inRange, err := g.serviceInRange(&gossipSrv, forkDigest)
+	inRange, version, err := g.serviceInRange(&gossipSrv, forkDigest)
 	if err != nil {
 		return
 	}
 	if inRange {
 		for _, name := range gossipSrv.names {
+			if !gossipSrv.hasTopic(name, version) {
+				continue
+			}
 			var topic string
 			if topic, err = g.joinTopic(forkDigest, name, gossipSrv.validator); err != nil {
 				return
@@ -424,15 +427,15 @@ func (g *GossipManager) addService(gossipSrv GossipService, forkDigest common.By
 	return subscribed, expired, nil
 }
 
-func (g *GossipManager) serviceInRange(service *GossipService, digest common.Bytes4) (bool, error) {
-	if service.beginVersion == 0 && service.endVersion == 0 {
-		return true, nil
+func (g *GossipManager) serviceInRange(service *GossipService, digest common.Bytes4) (bool, clparams.StateVersion, error) {
+	if service.beginVersion == 0 && service.endVersion == 0 && service.topicFilter == nil {
+		return true, 0, nil
 	}
 	version, err := g.ethClock.StateVersionByForkDigest(digest)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return service.inVersionRange(version), nil
+	return service.inVersionRange(version), version, nil
 }
 
 // joinTopic joins the topic of name on the fork digest and adds it to the subscriptions, not yet subscribed.
@@ -771,7 +774,7 @@ func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, names ...s
 	}
 	for i := range g.registeredServices {
 		service := &g.registeredServices[i]
-		inRange, err := g.serviceInRange(service, digest)
+		inRange, version, err := g.serviceInRange(service, digest)
 		if err != nil {
 			return err
 		}
@@ -779,7 +782,7 @@ func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, names ...s
 			continue
 		}
 		for _, name := range service.names {
-			if len(names) > 0 && !slices.Contains(names, name) {
+			if len(names) > 0 && !slices.Contains(names, name) || !service.hasTopic(name, version) {
 				continue
 			}
 			newTopic := composeTopic(digest, name)

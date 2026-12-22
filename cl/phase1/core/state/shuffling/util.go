@@ -23,7 +23,6 @@ import (
 	"sync"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/utils/eth2shuffle"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 )
@@ -84,39 +83,37 @@ func ComputeShuffledIndicies[T uint32 | uint64](beaconConfig *clparams.BeaconCha
 	copy(out, indicies)
 	epoch := slot / beaconConfig.SlotsPerEpoch
 	seed := GetSeed(mix, epoch, beaconConfig.DomainBeaconAttester)
-	workers := min(runtime.GOMAXPROCS(0), len(out)/32_768)
-	if workers > 1 {
-		unshuffleRanges(out, uint8(beaconConfig.ShuffleRoundCount), seed, workers)
-		return out
-	}
-	var hashed common.Hash
-	eth2ShuffleHashFunc := func(data []byte) []byte {
-		hashed = crypto.Sha256(data)
-		return hashed[:]
-	}
-	eth2shuffle.UnshuffleList(eth2ShuffleHashFunc, out, uint8(beaconConfig.ShuffleRoundCount), seed)
+	UnshuffleList(out, uint8(beaconConfig.ShuffleRoundCount), seed)
 	return out
 }
 
-func unshuffleRanges[T uint32 | uint64](out []T, rounds uint8, seed [32]byte, workers int) {
+func UnshuffleList[T uint32 | uint64](out []T, rounds uint8, seed [32]byte) {
 	n := len(out)
-	var input [33]byte
+	if n < 2 {
+		return
+	}
+	workers := max(1, min(runtime.GOMAXPROCS(0), n/32_768))
+	var input [37]byte
 	copy(input[:], seed[:])
 	var wg sync.WaitGroup
 	for r := rounds; r > 0; r-- {
 		input[32] = r - 1
-		h := crypto.Sha256(input[:])
+		h := crypto.Sha256(input[:33])
 		pivot := int(binary.LittleEndian.Uint64(h[:8]) % uint64(n))
+		if workers == 1 {
+			unshuffleRound(out, pivot, 0, 1, input)
+			continue
+		}
 		for k := range workers {
-			wg.Go(func() {
-				var buf [37]byte
-				copy(buf[:], input[:])
-				unshuffleRange(out, 0, pivot+1, k, workers, buf)
-				unshuffleRange(out, pivot+1, n, k, workers, buf)
-			})
+			wg.Go(func() { unshuffleRound(out, pivot, k, workers, input) })
 		}
 		wg.Wait()
 	}
+}
+
+func unshuffleRound[T uint32 | uint64](out []T, pivot, k, workers int, buf [37]byte) {
+	unshuffleRange(out, 0, pivot+1, k, workers, buf)
+	unshuffleRange(out, pivot+1, len(out), k, workers, buf)
 }
 
 func unshuffleRange[T uint32 | uint64](out []T, lo, hi, k, workers int, buf [37]byte) {
