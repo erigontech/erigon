@@ -190,7 +190,7 @@ func TestPhase0StateSharesAltairPeriod(t *testing.T) {
 }
 
 func TestUnknownSyncCommitteeKey(t *testing.T) {
-	_, _, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	_, blocks, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	committee := solid.NewSyncCommittee()
 	fcu.GetSyncCommitteesVal[0] = [2]*solid.SyncCommittee{committee, committee}
 	t.Run("duties", func(t *testing.T) {
@@ -205,7 +205,13 @@ func TestUnknownSyncCommitteeKey(t *testing.T) {
 		require.Empty(t, out.Data)
 	})
 	t.Run("state", func(t *testing.T) {
-		fcu.GetSyncCommitteesVal[h.beaconChainCfg.SyncCommitteePeriod(post.Slot())] = [2]*solid.SyncCommittee{committee, committee}
+		period := h.beaconChainCfg.SyncCommitteePeriod(post.Slot())
+		fcu.GetSyncCommitteesVal[period] = [2]*solid.SyncCommittee{committee, committee}
+		root, err := blocks[len(blocks)-1].Block.HashSSZ()
+		require.NoError(t, err)
+		h.forkchoiceStore = periodCommitteeStore{fcu, map[uint64]periodCommitteeSource{
+			period: {post.Slot(), root, committee, committee},
+		}}
 		path := "/eth/v1/beacon/states/" + strconv.FormatUint(post.Slot(), 10) + "/sync_committees"
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))

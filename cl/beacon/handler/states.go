@@ -529,17 +529,17 @@ func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r 
 	if err != nil {
 		return nil, err
 	}
-	parentPeriod := a.beaconChainCfg.SyncCommitteePeriod(empty.parentSlot)
-	period := a.beaconChainCfg.SyncCommitteePeriod(empty.slot)
-	if next {
-		period++
+	members, _, err := a.cachedSyncCommittee(tx, empty.parentRoot, empty.parentSlot, empty.slot, next, false)
+	if err != nil {
+		return nil, err
 	}
-	if period == parentPeriod || period == parentPeriod+1 {
-		if members, _ := a.prePQSyncCommittee(empty.parentRoot, empty.parentSlot, period != parentPeriod); members != nil {
-			return a.emptySlotResponse(a.listSyncCommittee(members), empty), nil
-		}
+	if members != nil {
+		return a.emptySlotResponse(a.listSyncCommittee(members), empty), nil
 	}
 	st, err := a.emptySlotState(ctx, tx, empty)
+	if errors.Is(err, historical_states_reader.ErrDumpNotFound) {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -547,7 +547,7 @@ func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r 
 	if next {
 		committee = st.NextSyncCommittee()
 	}
-	members, err := st.SyncCommitteeMembers(committee)
+	members, err = st.SyncCommitteeMembers(committee)
 	if err != nil {
 		return nil, err
 	}
@@ -574,18 +574,48 @@ func (a *ApiHandler) nextSyncCommitteeRequested(r *http.Request, stateSlot uint6
 	return false, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
 }
 
-func (a *ApiHandler) prePQSyncCommittee(root common.Hash, slot uint64, next bool) ([]state.SyncCommitteeMember, uint64) {
-	store, ok := a.forkchoiceStore.(interface {
-		PrePQSyncCommittee(common.Hash, uint64, bool) ([]state.SyncCommitteeMember, uint64)
-	})
-	if !ok {
-		return nil, 0
+func (a *ApiHandler) cachedSyncCommittee(tx kv.Tx, root common.Hash, blockSlot, stateSlot uint64, next, rewards bool) ([]state.SyncCommitteeMember, uint64, error) {
+	cfg := a.beaconChainCfg
+	blockPeriod := cfg.SyncCommitteePeriod(blockSlot)
+	period := cfg.SyncCommitteePeriod(stateSlot)
+	wantPeriod := period
+	if next {
+		wantPeriod++
 	}
-	return store.PrePQSyncCommittee(root, slot, next)
+	if store, ok := a.forkchoiceStore.(interface {
+		PrePQSyncCommittee(common.Hash, uint64, bool) ([]state.SyncCommitteeMember, uint64)
+	}); ok && (wantPeriod == blockPeriod || wantPeriod == blockPeriod+1) {
+		if members, balance := store.PrePQSyncCommittee(root, blockSlot, wantPeriod != blockPeriod); members != nil {
+			return members, balance, nil
+		}
+	}
+	if cfg.PQForkEpoch != cfg.FarFutureEpoch {
+		return nil, 0, nil
+	}
+	committee, err := a.cachedCanonicalSyncCommittee(tx, period, next)
+	if err == nil && committee == nil && !next && period == blockPeriod+1 {
+		committee, err = a.cachedCanonicalSyncCommittee(tx, blockPeriod, true)
+	}
+	if err != nil || committee == nil {
+		return nil, 0, err
+	}
+	var balance uint64
+	if rewards {
+		var ok bool
+		balance, ok = a.forkchoiceStore.TotalActiveBalance(root)
+		if !ok || balance == 0 {
+			return nil, 0, nil
+		}
+	}
+	members, err := a.syncCommitteeMembersAtHead(tx, committee)
+	if err != nil {
+		return nil, 0, nil
+	}
+	return members, balance, nil
 }
 
 func (a *ApiHandler) syncCommitteeAtBlock(r *http.Request, tx kv.Tx, stateID *beaconhttp.SegmentID, root common.Hash, slot uint64, canonical bool) ([]state.SyncCommitteeMember, uint64, error) {
-	named := stateID != nil && stateID.GetSlot() == nil && stateID.GetRoot() == nil
+	named := stateID != nil && (stateID.Head() || stateID.Finalized() || stateID.Justified())
 	var st *state.CachingBeaconState
 	var err error
 	if named {
@@ -606,7 +636,11 @@ func (a *ApiHandler) syncCommitteeAtBlock(r *http.Request, tx kv.Tx, stateID *be
 		next, queryErr = a.nextSyncCommitteeRequested(r, slot)
 	}
 	if st == nil && canonical {
-		if members, balance := a.prePQSyncCommittee(root, slot, next); members != nil {
+		members, balance, err := a.cachedSyncCommittee(tx, root, slot, slot, next, stateID == nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		if members != nil {
 			return members, balance, queryErr
 		}
 	}
@@ -643,6 +677,52 @@ func (a *ApiHandler) syncCommitteeAtBlock(r *http.Request, tx kv.Tx, stateID *be
 	return members, balance, queryErr
 }
 
+func (a *ApiHandler) cachedCanonicalSyncCommittee(tx kv.Tx, period uint64, next bool) (*solid.SyncCommittee, error) {
+	store, ok := a.forkchoiceStore.(interface {
+		SyncCommitteesWithSource(uint64) (*solid.SyncCommittee, *solid.SyncCommittee, common.Hash, uint64)
+	})
+	if !ok {
+		return nil, nil
+	}
+	current, following, root, slot := store.SyncCommitteesWithSource(period)
+	if root == (common.Hash{}) || a.beaconChainCfg.SyncCommitteePeriod(slot) != period {
+		return nil, nil
+	}
+	canonical, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+	if err != nil || canonical != root {
+		return nil, err
+	}
+	if next {
+		return following, nil
+	}
+	return current, nil
+}
+
+func (a *ApiHandler) syncCommitteeMembersAtHead(tx kv.Tx, committee *solid.SyncCommittee) ([]state.SyncCommitteeMember, error) {
+	var members []state.SyncCommitteeMember
+	err := a.syncedData.ViewHeadStateWithIdentity(func(head *state.CachingBeaconState, root common.Hash, _ uint64) error {
+		if !head.Version().HasSyncCommittee() || root == (common.Hash{}) {
+			return nil
+		}
+		header := head.LatestBlockHeader()
+		canonical, err := beacon_indicies.ReadCanonicalBlockRoot(tx, header.Slot)
+		if err != nil {
+			return err
+		}
+		if canonical == (common.Hash{}) {
+			slot, tip, err := beacon_indicies.ReadCanonicalHead(tx)
+			if err != nil || tip == (common.Hash{}) || slot >= header.Slot || header.ParentRoot != tip {
+				return err
+			}
+		} else if canonical != root {
+			return nil
+		}
+		members, err = head.SyncCommitteeMembers(committee)
+		return err
+	})
+	return members, err
+}
+
 func (a *ApiHandler) historicalSyncCommittee(tx kv.Tx, root common.Hash, slot uint64, next, rewards bool) ([]state.SyncCommitteeMember, uint64, error) {
 	sn := a.caplinStateSnapshots.View()
 	defer sn.Close()
@@ -652,12 +732,9 @@ func (a *ApiHandler) historicalSyncCommittee(tx kv.Tx, root common.Hash, slot ui
 	var committee *solid.SyncCommittee
 	var err error
 	if cfg.PQForkEpoch == cfg.FarFutureEpoch && (!rewards || slot >= a.forkchoiceStore.LowestAvailableSlot()) {
-		current, following, ok := a.forkchoiceStore.GetSyncCommittees(cfg.SyncCommitteePeriod(slot))
-		if ok {
-			committee = current
-			if next {
-				committee = following
-			}
+		committee, err = a.cachedCanonicalSyncCommittee(tx, cfg.SyncCommitteePeriod(slot), next)
+		if err != nil {
+			return nil, 0, err
 		}
 	}
 	if committee == nil {
@@ -690,15 +767,7 @@ func (a *ApiHandler) historicalSyncCommittee(tx kv.Tx, root common.Hash, slot ui
 			return nil, 0, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("total active balance not found"))
 		}
 	}
-	var members []state.SyncCommitteeMember
-	err = a.syncedData.ViewHeadState(func(head *state.CachingBeaconState) error {
-		if !head.Version().HasSyncCommittee() {
-			return nil
-		}
-		var err error
-		members, err = head.SyncCommitteeMembers(committee)
-		return err
-	})
+	members, err := a.syncCommitteeMembersAtHead(tx, committee)
 	if err != nil || members != nil {
 		return members, balance, err
 	}
@@ -717,6 +786,9 @@ func (a *ApiHandler) historicalSyncCommittee(tx kv.Tx, root common.Hash, slot ui
 		return nil, 0, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read sync committees at slot %d", slot))
 	}
 	validators, err := a.stateReader.ReadValidatorsForHistoricalState(tx, getter, slot)
+	if errors.Is(err, historical_states_reader.ErrDumpNotFound) {
+		return nil, 0, beaconhttp.NewEndpointError(http.StatusNotFound, err)
+	}
 	if err != nil {
 		return nil, 0, historicalValidatorsError(err)
 	}

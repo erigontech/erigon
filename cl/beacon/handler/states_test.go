@@ -698,6 +698,35 @@ func TestSyncCommitteesAcrossPQ(t *testing.T) {
 	t.Run("archived rewards by public key", func(t *testing.T) {
 		require.Equal(t, wantRewards, syncCommitteeRequest(t, h, rewards, filter, http.StatusOK))
 	})
+	empty := fmt.Sprintf("states/%d/sync_committees", slot+1)
+	dumpKey := base_encoding.Encode64ToBytes4(slot - slot%clparams.SlotsPerDump)
+	var validDump []byte
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		data, err := tx.GetOne(kv.EffectiveBalancesDump, dumpKey)
+		require.NoError(t, err)
+		require.NotEmpty(t, data)
+		validDump = bytes.Clone(data)
+		return tx.Put(kv.EffectiveBalancesDump, dumpKey, []byte("corrupt"))
+	}))
+	syncCommitteeRequest(t, h, path, "", http.StatusInternalServerError)
+	syncCommitteeRequest(t, h, rewards, filter, http.StatusInternalServerError)
+	syncCommitteeRequest(t, h, empty, "", http.StatusInternalServerError)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.EffectiveBalancesDump, dumpKey)
+	}))
+	t.Run("committee without effective balances", func(t *testing.T) {
+		syncCommitteeRequest(t, h, path, "", http.StatusNotFound)
+	})
+	t.Run("empty slot without effective balances", func(t *testing.T) {
+		syncCommitteeRequest(t, h, empty, "", http.StatusNotFound)
+	})
+	t.Run("rewards without effective balances", func(t *testing.T) {
+		syncCommitteeRequest(t, h, rewards, filter, http.StatusNotFound)
+	})
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.EffectiveBalancesDump, dumpKey, validDump)
+	}))
+	syncCommitteeRequest(t, h, empty, "", http.StatusOK)
 	snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{}, cfg, datadir.New(t.TempDir()), log.Root())
 	t.Cleanup(snapshots.Close)
 	h.blockReader = freezeblocks.NewBeaconSnapshotReader(snapshots, nil, cfg)
@@ -783,6 +812,14 @@ func TestGenesisSyncCommitteeAcrossPQ(t *testing.T) {
 	require.NoError(t, synced.OnHeadStateWithBlockRoot(head, common.Hash{2}))
 	setDutiesClockEpoch(h, cfg.PQForkEpoch)
 	require.Equal(t, want, syncCommitteeRequest(t, h, path, "", http.StatusOK))
+	t.Run("advanced genesis anchor", func(t *testing.T) {
+		fcu.StateAtBlockRootVal[root] = head
+		t.Cleanup(func() { delete(fcu.StateAtBlockRootVal, root) })
+		fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: cfg.PQForkEpoch, Root: root}
+		syncCommitteeRequest(t, h, "states/finalized/sync_committees", "", http.StatusBadRequest)
+		require.Equal(t, want, syncCommitteeRequest(t, h, path, "", http.StatusOK))
+		require.Equal(t, want, syncCommitteeRequest(t, h, "states/genesis/sync_committees", "", http.StatusOK))
+	})
 
 	fcu.FinalizedSlotVal = 1
 	for _, count := range []uint64{9, 7} {
@@ -812,12 +849,119 @@ func (s *syncCommitteeStateReads) GetStateAtBlockRoot(root common.Hash) (*state.
 	return s.ForkChoiceStore.GetStateAtBlockRoot(root)
 }
 
+func (s *syncCommitteeStateReads) GetOwnedStateAtBlockRoot(root common.Hash, reuse *state.CachingBeaconState) (*state.CachingBeaconState, error) {
+	s.reads++
+	return s.ForkChoiceStore.GetOwnedStateAtBlockRoot(root, reuse)
+}
+
+type prunedCommitteeStore struct {
+	*syncCommitteeStateReads
+	balanceRoot common.Hash
+	noBalance   bool
+}
+
+func (*prunedCommitteeStore) PrePQSyncCommittee(common.Hash, uint64, bool) ([]state.SyncCommitteeMember, uint64) {
+	return nil, 0
+}
+
+func (s *prunedCommitteeStore) TotalActiveBalance(root common.Hash) (uint64, bool) {
+	s.balanceRoot = root
+	if s.noBalance {
+		return 0, false
+	}
+	return s.ForkChoiceStore.TotalActiveBalance(root)
+}
+
 func TestPrunedSyncCommitteesAcrossPQ(t *testing.T) {
+	testRetainedSyncCommittees(t, true)
+}
+
+func TestRetainedSyncCommitteesWithoutPQ(t *testing.T) {
+	testRetainedSyncCommittees(t, false)
+}
+
+type periodCommitteeStore struct {
+	forkchoice.ForkChoiceStorage
+	sources map[uint64]periodCommitteeSource
+}
+
+type periodCommitteeSource struct {
+	slot          uint64
+	root          common.Hash
+	current, next *solid.SyncCommittee
+}
+
+func (s periodCommitteeStore) SyncCommitteesWithSource(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, common.Hash, uint64) {
+	source := s.sources[period]
+	return source.current, source.next, source.root, source.slot
+}
+
+func TestEmptySlotSyncCommitteesFromNewPeriod(t *testing.T) {
+	db, _, _, _, post, h, _, synced, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := h.beaconChainCfg
+	period := cfg.SyncCommitteePeriod(post.Slot()) + 1
+	empty := period * cfg.EpochsPerSyncCommitteePeriod * cfg.SlotsPerEpoch
+	parent := cltypes.NewSignedBeaconBlock(cfg, clparams.BellatrixVersion)
+	parent.Block.Slot = empty - 1
+	child := cltypes.NewSignedBeaconBlock(cfg, clparams.BellatrixVersion)
+	child.Block.Slot = empty + 1
+	var err error
+	child.Block.ParentRoot, err = parent.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, parent, true))
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, child, true)
+	}))
+	root, err := child.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, post.SetSlot(child.Block.Slot))
+	post.SetLatestBlockHeader(child.SignedBeaconBlockHeader().Header)
+	require.NoError(t, synced.OnHeadStateWithBlockRoot(post, root))
+	reads := 0
+	fcu.GetStateAtBlockRootFn = func(common.Hash) (*state.CachingBeaconState, error) {
+		reads++
+		return nil, nil
+	}
+	path := fmt.Sprintf("states/%d/sync_committees", empty)
+	check := func(t *testing.T, path string, committee *solid.SyncCommittee) []string {
+		t.Helper()
+		members, err := post.SyncCommitteeMembers(committee)
+		require.NoError(t, err)
+		var response struct {
+			Data syncCommitteesResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(syncCommitteeRequest(t, h, path, "", http.StatusOK)), &response))
+		require.Equal(t, h.listSyncCommittee(members), &response.Data)
+		require.Zero(t, reads)
+		return response.Data.Validators
+	}
+	sources := make(map[uint64]periodCommitteeSource)
+	h.forkchoiceStore = periodCommitteeStore{fcu, sources}
+	currentCommittee := post.CurrentSyncCommittee()
+	nextCommittee := currentCommittee.Copy()
+	keys := nextCommittee.GetCommittee()
+	require.NotEqual(t, keys[0], keys[1])
+	keys[0], keys[1] = keys[1], keys[0]
+	nextCommittee.SetCommittee(keys)
+	sources[period-1] = periodCommitteeSource{parent.Block.Slot, child.Block.ParentRoot, nextCommittee, currentCommittee}
+	current := check(t, path, currentCommittee)
+	sources[period] = periodCommitteeSource{child.Block.Slot, root, currentCommittee, nextCommittee}
+	require.Equal(t, current, check(t, path, currentCommittee))
+	delete(sources, period-1)
+	next := check(t, fmt.Sprintf("%s?epoch=%d", path, (period+1)*cfg.EpochsPerSyncCommitteePeriod), nextCommittee)
+	require.NotEqual(t, current, next)
+}
+
+func testRetainedSyncCommittees(t *testing.T, scheduled bool) {
+	t.Helper()
 	db, blocks, _, pre, post, h, ops, synced, _, validators := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	cfg := h.beaconChainCfg
 	epoch := post.Slot() / cfg.SlotsPerEpoch
 	cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = epoch+1, epoch+1, epoch+1
 	cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = epoch+1, epoch+1, epoch+1, epoch+2
+	if !scheduled {
+		cfg.PQForkEpoch = cfg.FarFutureEpoch
+	}
 	cfg.InitializeForkSchedule()
 	anchor := state.New(cfg)
 	require.NoError(t, pre.CopyInto(anchor))
@@ -848,20 +992,74 @@ func TestPrunedSyncCommitteesAcrossPQ(t *testing.T) {
 	require.Equal(t, 2, reference.reads)
 	h.forkchoiceStore = store
 	require.Contains(t, wantRewards, "validator_index")
-	t.Run("retained committee cache", func(t *testing.T) {
-		tracked := &syncCommitteeStateReads{ForkChoiceStore: store}
-		h.forkchoiceStore = tracked
-		t.Cleanup(func() { h.forkchoiceStore = store })
+	checkCached := func(t *testing.T) {
+		t.Helper()
 		byRoot := "states/" + blocks[0].Block.StateRoot.Hex() + "/sync_committees"
 		require.Equal(t, want, syncCommitteeRequest(t, h, path, "", http.StatusOK))
 		require.Equal(t, want, syncCommitteeRequest(t, h, byRoot, "", http.StatusOK))
 		require.Equal(t, wantRewards, syncCommitteeRequest(t, h, rewards, filter, http.StatusOK))
-		syncCommitteeRequest(t, h, fmt.Sprintf("%s?epoch=%d", path, cfg.PQForkEpoch), "", http.StatusBadRequest)
+	}
+	t.Run("retained committee cache", func(t *testing.T) {
+		tracked := &syncCommitteeStateReads{ForkChoiceStore: store}
+		h.forkchoiceStore = tracked
+		t.Cleanup(func() { h.forkchoiceStore = store })
+		checkCached(t)
+		if scheduled {
+			syncCommitteeRequest(t, h, fmt.Sprintf("%s?epoch=%d", path, cfg.PQForkEpoch), "", http.StatusBadRequest)
+		}
 		require.Zero(t, tracked.reads)
 	})
-
 	last, err := blocks[2].Block.HashSSZ()
 	require.NoError(t, err)
+	pruned := &prunedCommitteeStore{syncCommitteeStateReads: &syncCommitteeStateReads{ForkChoiceStore: store}}
+	if !scheduled {
+		t.Run("period cache without retained root", func(t *testing.T) {
+			h.forkchoiceStore = pruned
+			t.Cleanup(func() { h.forkchoiceStore = store })
+			checkCached(t)
+			require.Zero(t, pruned.reads)
+			require.Equal(t, common.Hash(root), pruned.balanceRoot)
+			pruned.noBalance = true
+			require.Equal(t, wantRewards, syncCommitteeRequest(t, h, rewards, filter, http.StatusOK))
+			require.Equal(t, 1, pruned.reads)
+		})
+		t.Run("head moved to another branch", func(t *testing.T) {
+			side, err := post.Copy()
+			require.NoError(t, err)
+			index, ok := post.ValidatorIndexByPubkey(key)
+			require.True(t, ok)
+			side.SetValidatorAtIndex(int(index), post.ValidatorSet().Get(int(index^1)).Clone())
+			side.SetValidatorAtIndex(int(index^1), post.ValidatorSet().Get(int(index)).Clone())
+			require.NoError(t, synced.OnHeadStateWithBlockRoot(side, common.Hash{0x42}))
+			h.forkchoiceStore = &prunedCommitteeStore{syncCommitteeStateReads: &syncCommitteeStateReads{ForkChoiceStore: store}}
+			t.Cleanup(func() {
+				h.forkchoiceStore = store
+				require.NoError(t, synced.OnHeadState(post))
+			})
+			t.Run("committee", func(t *testing.T) {
+				require.Equal(t, want, syncCommitteeRequest(t, h, path, "", http.StatusOK))
+			})
+			t.Run("rewards", func(t *testing.T) {
+				require.Equal(t, wantRewards, syncCommitteeRequest(t, h, rewards, filter, http.StatusOK))
+			})
+		})
+		t.Run("empty slot", func(t *testing.T) {
+			parentSlot := blocks[2].Block.Slot
+			child := cltypes.NewSignedBeaconBlock(cfg, clparams.BellatrixVersion)
+			child.Block.ParentRoot = last
+			child.Block.Slot = parentSlot + 2
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				require.NoError(t, tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(parentSlot+1)))
+				return beacon_indicies.WriteBeaconBlockAndIndicies(tx, child, true)
+			}))
+			pruned.reads = 0
+			h.forkchoiceStore = pruned
+			t.Cleanup(func() { h.forkchoiceStore = store })
+			empty := fmt.Sprintf("states/%d/sync_committees", parentSlot+1)
+			require.Equal(t, want, syncCommitteeRequest(t, h, empty, "", http.StatusOK))
+			require.Zero(t, pruned.reads)
+		})
+	}
 	tip, err := store.GetStateAtBlockRoot(last)
 	require.NoError(t, err)
 	require.NoError(t, graph.DumpBeaconStateOnDisk(last, tip, true))
@@ -885,6 +1083,30 @@ func TestPrunedSyncCommitteesAcrossPQ(t *testing.T) {
 		}
 		return nil
 	}))
+	if !scheduled {
+		h.forkchoiceStore = pruned
+		require.Equal(t, want, syncCommitteeRequest(t, h, path, "", http.StatusOK))
+		t.Run("head published before index commit", func(t *testing.T) {
+			extended, err := post.Copy()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, synced.OnHeadState(post)) })
+			nextSlot := cfg.RoundSlotToSyncCommitteePeriod(post.Slot()) + cfg.EpochsPerSyncCommitteePeriod*cfg.SlotsPerEpoch
+			require.NoError(t, extended.SetSlot(nextSlot))
+			extended.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: nextSlot, ParentRoot: common.Hash{0x42}})
+			require.NoError(t, synced.OnHeadState(extended))
+			syncCommitteeRequest(t, h, path, "", http.StatusNotFound)
+			tipRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+			require.NoError(t, err)
+			extended.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: nextSlot, ParentRoot: tipRoot})
+			require.NoError(t, synced.OnHeadState(extended))
+			require.Equal(t, want, syncCommitteeRequest(t, h, path, "", http.StatusOK))
+		})
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.MarkRootCanonical(tx, blocks[2].Block.Slot, common.Hash{1})
+		}))
+		syncCommitteeRequest(t, h, path, "", http.StatusNotFound)
+		return
+	}
 	head := pqDutiesState(t)
 	require.NoError(t, head.SetSlot(cfg.PQForkEpoch*cfg.SlotsPerEpoch))
 	require.NoError(t, synced.OnHeadStateWithBlockRoot(head, common.Hash{1}))
@@ -937,10 +1159,21 @@ func TestSyncCommitteesByBranch(t *testing.T) {
 		earlier := blocks[0].Block.Slot
 		require.Equal(t, period, cfg.SyncCommitteePeriod(earlier))
 		path := fmt.Sprintf("states/%d/sync_committees", earlier)
-		t.Run("archived", func(t *testing.T) {
+		checkArchived := func(t *testing.T) {
 			index, ok := post.ValidatorIndexByPubkey(post.CurrentSyncCommittee().PublicKeyAt(0))
 			require.True(t, ok)
 			require.Contains(t, syncCommitteeRequest(t, h, path, "", http.StatusOK), fmt.Sprintf(`"validators":["%d"`, index))
+		}
+		t.Run("archived", checkArchived)
+		t.Run("unscheduled", func(t *testing.T) {
+			pqEpoch := cfg.PQForkEpoch
+			t.Cleanup(func() {
+				cfg.PQForkEpoch = pqEpoch
+				cfg.InitializeForkSchedule()
+			})
+			cfg.PQForkEpoch = cfg.FarFutureEpoch
+			cfg.InitializeForkSchedule()
+			checkArchived(t)
 		})
 		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 			return tx.Delete(kv.CurrentSyncCommittee, base_encoding.Encode64ToBytes4(cfg.RoundSlotToSyncCommitteePeriod(earlier)))

@@ -49,6 +49,8 @@ const (
 type syncCommittees struct {
 	currentSyncCommittee *solid.SyncCommittee
 	nextSyncCommittee    *solid.SyncCommittee
+	root                 common.Hash
+	slot                 uint64
 }
 
 type validatedChildren struct {
@@ -825,12 +827,17 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 }
 
 func (f *forkGraphDisk) GetSyncCommittees(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, bool) {
+	current, next, _, _ := f.SyncCommitteesWithSource(period)
+	return current, next, current != nil
+}
+
+func (f *forkGraphDisk) SyncCommitteesWithSource(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, common.Hash, uint64) {
 	obj, has := f.syncCommittees.Load(period)
 	if !has {
-		return nil, nil, false
+		return nil, nil, common.Hash{}, 0
 	}
 	ret := obj.(syncCommittees)
-	return ret.currentSyncCommittee, ret.nextSyncCommittee, true
+	return ret.currentSyncCommittee, ret.nextSyncCommittee, ret.root, ret.slot
 }
 
 func (f *forkGraphDisk) GetBlockRewards(blockRoot common.Hash) (*eth2.BlockRewardsCollector, bool) {

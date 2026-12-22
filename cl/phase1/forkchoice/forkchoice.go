@@ -556,13 +556,11 @@ func NewForkChoiceStore(
 		payloadAttestationContexts:     payloadAttestationContexts,
 		db:                             db,
 	}
-	if f.beaconCfg.PQForkEpoch != f.beaconCfg.FarFutureEpoch {
-		f.prePQCommittees, err = lru.New[common.Hash, prePQCommittees](checkpointsPerCache)
-		if err != nil {
-			return nil, err
-		}
-		f.rememberPrePQCommittees(anchorRoot, common.Hash{}, anchorState, anchorTotalActiveBalance)
+	f.prePQCommittees, err = lru.New[common.Hash, prePQCommittees](checkpointsPerCache)
+	if err != nil {
+		return nil, err
 	}
+	f.rememberPrePQCommittees(anchorRoot, common.Hash{}, anchorState, anchorTotalActiveBalance)
 	// Cache operations that can evict a root require f.mu because the callback updates executionPayloadRoots.
 	f.verifiedExecutionPayloadHashes, err = f.newVerifiedExecutionPayloadHashes(65536)
 	if err != nil {
@@ -1133,6 +1131,10 @@ func (f *ForkChoiceStore) PrePQSyncCommittee(root common.Hash, slot uint64, next
 
 func (f *ForkChoiceStore) GetSyncCommittees(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, bool) {
 	return f.forkGraph.GetSyncCommittees(period)
+}
+
+func (f *ForkChoiceStore) SyncCommitteesWithSource(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, common.Hash, uint64) {
+	return f.forkGraph.SyncCommitteesWithSource(period)
 }
 
 func (f *ForkChoiceStore) BlockRewards(root common.Hash) (*eth2.BlockRewardsCollector, bool) {
