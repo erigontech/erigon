@@ -29,8 +29,7 @@ func BenchmarkProcessRewardsAndPenalties2400k(b *testing.B) {
 	upgradeTo(b, base, clparams.FuluVersion)
 	_, err := base.HashSSZ()
 	require.NoError(b, err)
-	eligible := state.EligibleValidatorsIndicies(base)
-	flags := GetUnslashedIndiciesSet(base.BeaconConfig(), state.PreviousEpoch(base), base.ValidatorSet(), base.PreviousEpochParticipation())
+	eligible, flags := state.EligibleValidatorsAndParticipation(base)
 	b.ReportAllocs()
 	for b.Loop() {
 		b.StopTimer()
