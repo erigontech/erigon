@@ -111,8 +111,7 @@ func (s *rangeStartSentinel) SendRequest(ctx context.Context, req *sentinelproto
 	return s.chainTipBatchEnvelopeSentinel.SendRequest(ctx, req, opts...)
 }
 
-// A run of skipped slots longer than one request must not make every poll ask for the same empty window. At PQ a
-// request asks for a quarter of the blocks.
+// A run of skipped slots longer than one request must not make every poll ask for the same empty window.
 func TestStartFetchingBlocksMissedByGossipCrossesSkippedSlots(t *testing.T) {
 	pq := clparams.MainnetBeaconConfig
 	pq.AltairForkEpoch, pq.BellatrixForkEpoch, pq.CapellaForkEpoch, pq.DenebForkEpoch = 0, 0, 0, 0
@@ -122,7 +121,7 @@ func TestStartFetchingBlocksMissedByGossipCrossesSkippedSlots(t *testing.T) {
 		count uint64
 	}{
 		"mainnet": {clparams.MainnetBeaconConfig, maxChainTipRequestCount},
-		"izar":    {pq, maxChainTipRequestCount / 4},
+		"izar":    {pq, maxChainTipRequestCount},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

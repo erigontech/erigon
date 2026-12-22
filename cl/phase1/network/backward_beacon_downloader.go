@@ -164,19 +164,6 @@ const (
 
 var prefetchAttemptTimeout = 10 * time.Second
 
-// BlocksPerRangeRequest scales a by-range block count down at PQ, where the STARK proof makes a block about four times
-// larger, so one response takes about as long as before.
-func BlocksPerRangeRequest(cfg *clparams.BeaconChainConfig, slot, count uint64) uint64 {
-	if cfg != nil && cfg.GetCurrentStateVersion(slot/cfg.SlotsPerEpoch) >= clparams.IzarVersion {
-		return count / 4
-	}
-	return count
-}
-
-func (b *BackwardBeaconDownloader) rangeSlots() uint64 {
-	return BlocksPerRangeRequest(b.beaconCfg, b.slotToDownload.Load(), slotsPerRange)
-}
-
 // NewGloasSuccessorValidator validates a direct successor from an immutable checkpoint state.
 func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash) func(*cltypes.SignedBeaconBlock) error {
 	return func(block *cltypes.SignedBeaconBlock) error {
@@ -444,7 +431,7 @@ func (b *BackwardBeaconDownloader) RequestMore(ctx context.Context) (err error) 
 // fetchBlockRange requests a range of blocks from peers and waits for a response.
 // Falls back to the beacon API when P2P is unavailable and an HTTP URL is configured.
 func (b *BackwardBeaconDownloader) fetchBlockRange(ctx context.Context) ([]*cltypes.SignedBeaconBlock, error) {
-	count := b.rangeSlots()
+	count := slotsPerRange
 	start, underflow := math.SafeSub(b.slotToDownload.Load(), count-1)
 	if underflow {
 		start = 0
@@ -534,7 +521,7 @@ func (b *BackwardBeaconDownloader) fetchBlockRange(ctx context.Context) ([]*clty
 }
 
 func (b *BackwardBeaconDownloader) recordLastRange(lo uint64, blocks []*cltypes.SignedBeaconBlock) {
-	b.lastRangeLo, b.lastRangeLowestSlot = lo, lo+b.rangeSlots()
+	b.lastRangeLo, b.lastRangeLowestSlot = lo, lo+slotsPerRange
 	for _, blk := range blocks {
 		b.lastRangeLowestSlot = min(b.lastRangeLowestSlot, blk.Block.Slot)
 	}
@@ -553,11 +540,11 @@ func (b *BackwardBeaconDownloader) prefetchRange(ctx context.Context, bottom uin
 	}
 	// No prefetch while ranges are scaled down: smaller ranges share the sentinel's small FIFO response budget, and
 	// prefetched history ranges would block the requests near the head.
-	if bottom == 0 || b.rangeSlots() < slotsPerRange || len(b.prefetched) >= maxPrefetchedRanges || b.requestBlocksByRange == nil {
+	if bottom == 0 || len(b.prefetched) >= maxPrefetchedRanges || b.requestBlocksByRange == nil {
 		return
 	}
 	hi := bottom - 1
-	lo := hi - min(hi, b.rangeSlots()-1)
+	lo := hi - min(hi, slotsPerRange-1)
 	reqCtx, cancel := context.WithCancel(ctx)
 	blocks := make(chan []*cltypes.SignedBeaconBlock, 1)
 	b.prefetched = append(b.prefetched, prefetchedRange{lo: lo, hi: hi, blocks: blocks, cancel: cancel})

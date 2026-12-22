@@ -2110,7 +2110,7 @@ func TestChainTipAncestorLookupAsksNothingWhenTheWindowIsEmpty(t *testing.T) {
 	}
 }
 
-func TestChainTipAncestorLookupRequestsSmallerRangesAtPQ(t *testing.T) {
+func TestChainTipAncestorLookupRequestsFullRangesAtIzar(t *testing.T) {
 	f := newAncestorLookupFixture(t)
 	orphan, _ := f.child(f.parent, 200)
 	f.cfg.beaconCfg.GloasForkEpoch, f.cfg.beaconCfg.HezeForkEpoch, f.cfg.beaconCfg.IzarForkEpoch = 0, 0, 0
@@ -2118,7 +2118,7 @@ func TestChainTipAncestorLookupRequestsSmallerRangesAtPQ(t *testing.T) {
 	_, err := fetchLinkedAncestors(t.Context(), f.cfg, ancestorPeer, orphan, 136)
 
 	require.Error(t, err)
-	require.Equal(t, []ancestorRequest{{pid: ancestorPeer, start: 136, count: maxChainTipRequestCount / 4}}, f.sentinel.requests)
+	require.Equal(t, []ancestorRequest{{pid: ancestorPeer, start: 136, count: maxChainTipRequestCount}}, f.sentinel.requests)
 }
 
 func TestChainTipAncestorLookupDropsAResponseOutsideTheRange(t *testing.T) {

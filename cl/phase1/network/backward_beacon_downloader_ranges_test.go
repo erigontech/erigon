@@ -554,7 +554,7 @@ func pqAtGenesisConfig() *clparams.BeaconChainConfig {
 	return &cfg
 }
 
-func TestBackwardBeaconDownloaderRequestsSmallerRangesAtPQ(t *testing.T) {
+func TestBackwardBeaconDownloaderRequestsFullRangesAtIzar(t *testing.T) {
 	blocks := denebChain(t, slotsUpTo(640, func(uint64) bool { return false }))
 	server := &slowRangeServer{blocks: blocks, calls: map[uint64]int{}}
 	downloader := newRangeDownloader(t, blocks[len(blocks)-1], server)
@@ -562,18 +562,8 @@ func TestBackwardBeaconDownloaderRequestsSmallerRangesAtPQ(t *testing.T) {
 
 	got, err := downloader.fetchBlockRange(t.Context())
 	require.NoError(t, err)
-	require.Len(t, got, 16)
-	require.Equal(t, uint64(624), got[0].Block.Slot)
-}
-
-func TestBackwardBeaconDownloaderKeepsOneRangeInFlightAtPQ(t *testing.T) {
-	blocks := denebChain(t, slotsUpTo(160, func(uint64) bool { return false }))
-	server := &slowRangeServer{blocks: blocks, delay: 20 * time.Millisecond, calls: map[uint64]int{}}
-	downloader := newRangeDownloader(t, blocks[len(blocks)-1], server)
-	downloader.beaconCfg = pqAtGenesisConfig()
-
-	require.Equal(t, descending(blocks), walkBackward(t, downloader))
-	require.Equal(t, int32(1), server.maxInFlight.Load())
+	require.Len(t, got, int(slotsPerRange))
+	require.Equal(t, uint64(576), got[0].Block.Slot)
 }
 
 func TestBackwardBeaconDownloaderPrefetchAttemptHasDeadline(t *testing.T) {
