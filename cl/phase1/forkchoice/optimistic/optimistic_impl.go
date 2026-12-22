@@ -51,26 +51,31 @@ func (impl *optimisticStoreImpl) AddOptimisticCandidate(blockRoot common.Hash, b
 	return nil
 }
 
-func (impl *optimisticStoreImpl) AddImportedBlock(blockRoot, parentRoot common.Hash) {
+func (impl *optimisticStoreImpl) AddImportedBlock(blockRoot, parentRoot common.Hash) bool {
 	impl.opMutex.Lock()
 	defer impl.opMutex.Unlock()
-	if _, ok := impl.optimisticRoots.Load(parentRoot); ok {
-		impl.addLocked(blockRoot, parentRoot, false)
+	if _, ok := impl.optimisticRoots.Load(parentRoot); !ok {
+		return false
 	}
+	return impl.addLocked(blockRoot, parentRoot, false)
 }
 
-func (impl *optimisticStoreImpl) addLocked(root, parentRoot common.Hash, optimistic bool) {
-	if existing, ok := impl.optimisticRoots.Load(root); ok {
-		if node := existing.(*opNode); optimistic && !node.optimistic {
-			// IsOptimistic reads nodes without opMutex, so store a new node instead of changing it.
-			impl.optimisticRoots.Store(root, &opNode{parent: node.parent, children: node.children, optimistic: true})
+// addLocked reports whether the root is new in the store.
+func (impl *optimisticStoreImpl) addLocked(root, parentRoot common.Hash, optimistic bool) bool {
+	existing, ok := impl.optimisticRoots.Load(root)
+	if !ok {
+		impl.optimisticRoots.Store(root, &opNode{parent: parentRoot, children: []common.Hash{}, optimistic: optimistic})
+	} else if node := existing.(*opNode); optimistic && !node.optimistic {
+		// IsOptimistic reads nodes without opMutex, so store a new node instead of changing it.
+		impl.optimisticRoots.Store(root, &opNode{parent: node.parent, children: node.children, optimistic: true})
+	}
+	// A parent can enter the store after its child.
+	if parent, found := impl.optimisticRoots.Load(parentRoot); found {
+		if node := parent.(*opNode); !slices.Contains(node.children, root) {
+			node.children = append(node.children, root)
 		}
-		return
 	}
-	impl.optimisticRoots.Store(root, &opNode{parent: parentRoot, children: []common.Hash{}, optimistic: optimistic})
-	if parent, ok := impl.optimisticRoots.Load(parentRoot); ok {
-		parent.(*opNode).children = append(parent.(*opNode).children, root)
-	}
+	return !ok
 }
 
 func (impl *optimisticStoreImpl) ValidateChain(blockRoot common.Hash) {

@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1278,4 +1279,36 @@ func TestChildImportClosesStallGateSelectedDuringValidation(t *testing.T) {
 	require.Equal(t, parentRoot, selected)
 	require.Falsef(t, store.StallObserved(child.Block.Slot) && store.syncedDataManager.SelectedHeadMatchesPublished(),
 		"stall gate open on parent slot %d after importing child at slot %d", parent.Block.Slot, child.Block.Slot)
+}
+
+func TestValidVerdictReachesBlockThatEnteredOptimisticStoreAfterItsDescendants(t *testing.T) {
+	for _, validHeadBeforeReply := range []bool{false, true} {
+		t.Run(fmt.Sprintf("validHeadBeforeReply=%t", validHeadBeforeReply), func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			p, m, v := blocks[0], blocks[1], blocks[2]
+			store := newBlockTestStore(t, anchor)
+			engine, entered, release := blockingEngine(t, 1, execution_client.PayloadStatusNotValidated, nil)
+			store.engine = engine
+			store.OnTick(slotStartTimeMs(store, v.Block.Slot))
+			done := make(chan error, 1)
+			go func() { done <- store.OnBlock(t.Context(), p, true, true, false) }()
+			awaitSignal(t, entered, "NewPayload(P)")
+			require.NoError(t, store.OnBlock(t.Context(), p, false, true, false))
+			require.NoError(t, store.OnBlock(t.Context(), m, false, true, false))
+			if validHeadBeforeReply {
+				store.OnHeadPayloadValidated(mustRoot(t, m), m.Block.Body.ExecutionPayload.BlockHash)
+			}
+			close(release)
+			require.NoError(t, awaitOnBlock(t, done))
+			// The early VALID forkchoice update already settles P by the spec, so only check it without one.
+			if !validHeadBeforeReply {
+				require.True(t, store.optimisticStore.IsOptimistic(mustRoot(t, p)))
+			}
+
+			store.engine = newReturningEngine(t, execution_client.PayloadStatusValidated, nil)
+			require.NoError(t, store.OnBlock(t.Context(), v, true, true, false))
+			require.False(t, store.optimisticStore.IsOptimistic(mustRoot(t, v)))
+			require.False(t, store.optimisticStore.IsOptimistic(mustRoot(t, p)))
+		})
+	}
 }

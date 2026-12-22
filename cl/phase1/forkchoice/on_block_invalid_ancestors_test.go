@@ -371,27 +371,45 @@ func optimisticAncestorsTestBlock(store *ForkChoiceStore, slot uint64, parent co
 	return block
 }
 
+func TestLinkImportedDescendantsSkipsGloasBlocks(t *testing.T) {
+	store, graph := invalidAncestorsFixture(t)
+	cfg := *store.beaconCfg
+	cfg.GloasForkEpoch = 1
+	store.beaconCfg = &cfg
+	// 3 (optimistic) <- 11 (pre-Gloas) <- 13 (pre-Gloas), 3 <- 12 (Gloas)
+	for _, b := range []struct {
+		root, parent common.Hash
+		slot         uint64
+	}{{common.Hash{11}, common.Hash{3}, 4}, {common.Hash{13}, common.Hash{11}, 5}, {common.Hash{12}, common.Hash{3}, cfg.SlotsPerEpoch}} {
+		graph.headers[b.root] = &cltypes.BeaconBlockHeader{Slot: b.slot, ParentRoot: b.parent}
+		store.updateChildren(b.slot-1, b.parent, b.root)
+	}
+
+	store.linkImportedDescendantsLocked(common.Hash{3})
+
+	store.optimisticStore.ValidateChain(common.Hash{12})
+	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{3}))
+	store.optimisticStore.ValidateChain(common.Hash{13})
+	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{3}))
+}
+
 func TestOnNewFinalizedKeepsOptimisticRoots(t *testing.T) {
 	store, graph := invalidAncestorsFixture(t)
 	// 1 <- 2 (optimistic) <- 3 (optimistic) <- 4 (pruned from the fork graph) <- 5 (optimistic, finalized)
-	//   <- side 9 (optimistic, slot 2)
-	// No payload here has a VALID or INVALID verdict, so finality does not change their status.
+	// The ancestor walk stops at the missing header 4, so finality keeps 2 and 3.
 	finalized := optimisticAncestorsTestBlock(store, 5, common.Hash{4})
 	addInvalidAncestorsBlock(graph, common.Hash{5}, finalized)
 	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{5}, finalized.Block))
-	side := optimisticAncestorsTestBlock(store, 2, common.Hash{1})
-	addInvalidAncestorsBlock(graph, common.Hash{9}, side)
-	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(common.Hash{9}, side.Block))
 
 	store.onNewFinalized(solid.Checkpoint{Epoch: 1, Root: common.Hash{5}})
 
 	var optimisticRoots []common.Hash
-	for _, root := range []common.Hash{{2}, {3}, {5}, {9}} {
+	for _, root := range []common.Hash{{2}, {3}, {5}} {
 		if store.optimisticStore.IsOptimistic(root) {
 			optimisticRoots = append(optimisticRoots, root)
 		}
 	}
-	require.Equal(t, []common.Hash{{2}, {3}, {5}, {9}}, optimisticRoots)
+	require.Equal(t, []common.Hash{{2}, {3}, {5}}, optimisticRoots)
 }
 
 func TestOnNewFinalizedDropsOptimisticRootsOfConflictingForks(t *testing.T) {
@@ -417,6 +435,28 @@ func TestOnNewFinalizedDropsOptimisticRootsOfConflictingForks(t *testing.T) {
 	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{9}))
 	// Above the finalized slot: dropped at a later finality.
 	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{10}))
+}
+
+func TestOnNewFinalizedReadsHeadersInLinearTime(t *testing.T) {
+	const n = 90
+	store, graph := invalidAncestorsFixture(t)
+	parent := common.Hash{3}
+	roots := []common.Hash{{2}, {3}}
+	for slot := uint64(4); slot <= n; slot++ {
+		root := common.Hash{byte(slot)}
+		block := optimisticAncestorsTestBlock(store, slot, parent)
+		addInvalidAncestorsBlock(graph, root, block)
+		require.NoError(t, store.optimisticStore.AddOptimisticCandidate(root, block.Block))
+		roots, parent = append(roots, root), root
+	}
+	graph.getHeaderCalls = 0
+
+	store.onNewFinalized(solid.Checkpoint{Epoch: 3, Root: parent})
+
+	require.LessOrEqual(t, graph.getHeaderCalls, 4*n)
+	for _, root := range roots {
+		require.True(t, store.optimisticStore.IsOptimistic(root), "root %x", root)
+	}
 }
 
 func TestInvalidPayloadStopsAtValidatedAncestor(t *testing.T) {
@@ -593,8 +633,8 @@ func TestPreGloasHeadIgnoresVotesForInvalidatedBlocks(t *testing.T) {
 	require.Equal(t, uint64(32), f.weights[b])
 }
 
-// A side root that never gets a verdict must not make the resolution of a payload chain quadratic.
-func TestValidPayloadChainResolutionIsLinearWithStaleSideRoot(t *testing.T) {
+// The resolution of a payload chain does not walk the fork graph, also with a side root that never gets a verdict.
+func TestValidPayloadChainResolutionDoesNotWalkForkGraph(t *testing.T) {
 	store, graph := invalidAncestorsFixture(t)
 	// side 9 (optimistic, slot 1, no verdict) and 1 <- 2 <- 3 <- 16 <- ... <- 16+n-1, all optimistic and tracked
 	side := optimisticAncestorsTestBlock(store, 1, common.Hash{})
@@ -617,7 +657,7 @@ func TestValidPayloadChainResolutionIsLinearWithStaleSideRoot(t *testing.T) {
 	graph.getHeaderCalls = 0
 	store.validateOptimisticPayloadChainLocked(payload)
 
-	require.LessOrEqual(t, graph.getHeaderCalls, n)
+	require.Zero(t, graph.getHeaderCalls)
 	require.False(t, store.optimisticStore.IsOptimistic(common.Hash{2}))
 	require.False(t, store.optimisticStore.IsOptimistic(parent))
 	require.True(t, store.optimisticStore.IsOptimistic(common.Hash{9}))

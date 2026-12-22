@@ -548,6 +548,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			if err := f.optimisticStore.AddOptimisticCandidate(blockRoot, block.Block); err != nil {
 				return fmt.Errorf("failed to add block to optimistic store: %w", err)
 			}
+			f.linkImportedDescendantsLocked(blockRoot)
 		case execution_client.PayloadStatusValidated:
 			f.optimisticStore.AddImportedBlock(blockRoot, block.Block.ParentRoot)
 			f.optimisticStore.ValidateChain(blockRoot)
@@ -642,6 +643,17 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 
 	return nil
+}
+
+// linkImportedDescendantsLocked links the imported pre-Gloas descendants of a block that entered the
+// optimistic store after them. Descendants of a child that is in the store already are there too.
+func (f *ForkChoiceStore) linkImportedDescendantsLocked(root common.Hash) {
+	for _, child := range f.children(root) {
+		header, ok := f.forkGraph.GetHeader(child)
+		if ok && f.computeEpochAtSlot(header.Slot) < f.beaconCfg.GloasForkEpoch && f.optimisticStore.AddImportedBlock(child, root) {
+			f.linkImportedDescendantsLocked(child)
+		}
+	}
 }
 
 // custodyColumnRead is a Fulu custody column availability read taken before f.mu, with the advertised custody group

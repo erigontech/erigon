@@ -229,11 +229,13 @@ func (t *optimisticTestSuite) TestAddImportedBlock() {
 }
 
 func (t *optimisticTestSuite) TestValidateChainRemovesLinksUnderValidatedBlocks() {
-	// mock1 (optimistic) -> mock2 (imported, link) -> 100 imported blocks
+	// mock1 (optimistic) -> mock2 (imported, link) -> {17} (imported, link)
+	//                                              -> 100 imported blocks, added after ValidateChain
 	//                    -> side (imported, VALID)
 	//                    -> mock3_1 (optimistic)
 	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1))
 	t.opStore.AddImportedBlock(mockBlock2Root, mockBlock1Root)
+	t.opStore.AddImportedBlock(common.Hash{17}, mockBlock2Root)
 	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock3Root, &cltypes.BeaconBlock{
 		ParentRoot: mockBlock1Root,
 		Body:       &cltypes.BeaconBody{ExecutionPayload: &cltypes.Eth1Block{BlockNumber: 2}},
@@ -250,6 +252,22 @@ func (t *optimisticTestSuite) TestValidateChainRemovesLinksUnderValidatedBlocks(
 	}
 	t.Require().True(t.opStore.IsOptimistic(mockBlock3Root))
 	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 1))
+}
+
+func (t *optimisticTestSuite) TestAddImportedBlockLinksChildStoredBeforeParent() {
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock2Root, mockBlock2))
+	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1))
+	t.Require().False(t.opStore.AddImportedBlock(mockBlock2Root, mockBlock1Root))
+	t.Require().False(t.opStore.AddImportedBlock(mockBlock2Root, mockBlock1Root))
+	t.Require().True(t.opStore.IsOptimistic(mockBlock2Root))
+	node, ok := t.opStore.optimisticRoots.Load(mockBlock1Root)
+	t.Require().True(ok)
+	t.Require().Equal([]common.Hash{mockBlock2Root}, node.(*opNode).children)
+	t.Require().True(t.opStore.AddImportedBlock(common.Hash{17}, mockBlock2Root))
+	t.Require().False(t.opStore.AddImportedBlock(common.Hash{18}, common.Hash{19}))
+
+	t.opStore.InvalidateSubtree(mockBlock1Root)
+	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 0))
 }
 
 func (t *optimisticTestSuite) TestPruneRoots() {
