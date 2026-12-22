@@ -151,25 +151,39 @@ func (s *syncContributionService) DecodeGossipMessage(pid peer.ID, data []byte, 
 // ProcessMessage processes a sync contribution message. A gossip contribution is accepted, and forwarded, only once its
 // signatures are verified; the verdict is awaited without the head state.
 func (s *syncContributionService) ProcessMessage(ctx context.Context, subnet *uint64, signedContribution *SignedContributionAndProofForGossip) error {
-	aggregateVerificationData, err := s.checkContribution(signedContribution)
-	if err != nil || aggregateVerificationData == nil {
-		return err
-	}
-	if signedContribution.ImmediateVerification {
-		err = s.batchSignatureVerifier.ImmediateVerification(aggregateVerificationData)
-	} else {
-		err = s.batchSignatureVerifier.VerifySyncContribution(ctx, aggregateVerificationData)
-	}
+	aggregateVerificationData, addToPool, err := s.checkContribution(signedContribution)
 	if err != nil {
 		return err
 	}
-	return s.storeVerifiedContribution(signedContribution)
+	if aggregateVerificationData != nil {
+		if signedContribution.ImmediateVerification {
+			err = s.batchSignatureVerifier.ImmediateVerification(aggregateVerificationData)
+		} else {
+			err = s.batchSignatureVerifier.VerifySyncContribution(ctx, aggregateVerificationData)
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.storeVerifiedContribution(signedContribution); err != nil {
+			return err
+		}
+	}
+	if !addToPool {
+		return nil
+	}
+	contribution := signedContribution.SignedContributionAndProof.Message.Contribution
+	if err := s.syncContributionPool.AddSyncContribution(contribution); err != nil && !errors.Is(err, sync_contribution_pool.ErrIsSuperset) {
+		log.Debug("failed to add sync contribution to pool", "err", err)
+	}
+	return nil
 }
 
 // checkContribution runs the gossip checks before the signature check and returns the signatures to verify, or nil for
-// a Beacon API resubmission of the verified contribution.
-func (s *syncContributionService) checkContribution(signedContribution *SignedContributionAndProofForGossip) (*AggregateVerificationData, error) {
+// a Beacon API resubmission of the verified contribution. It also reports whether the verified contribution goes into
+// the pool.
+func (s *syncContributionService) checkContribution(signedContribution *SignedContributionAndProofForGossip) (*AggregateVerificationData, bool, error) {
 	var aggregateVerificationData *AggregateVerificationData
+	var addToPool bool
 
 	contributionAndProof := signedContribution.SignedContributionAndProof.Message
 	selectionProof := contributionAndProof.SelectionProof
@@ -229,13 +243,13 @@ func (s *syncContributionService) checkContribution(signedContribution *SignedCo
 			return errors.New("aggregator's validator index is not in subcommittee")
 		}
 
+		// Contributions added with AddSyncContribution are only read to build a block, and only a sync committee message
+		// prunes them.
+		addToPool = signedContribution.ImmediateVerification || s.isLocalValidatorProposer(headState)
+
 		// [IGNORE] The sync committee contribution is the first valid contribution received for the aggregator with index contribution_and_proof.aggregator_index for the slot contribution.slot and subcommittee index contribution.subcommittee_index (this requires maintaining a cache of size SYNC_COMMITTEE_SIZE for this topic that can be flushed after each slot).
 		if verified, seen := s.seenSyncCommitteeContributions.Peek(contributionKey(contributionAndProof)); seen {
 			return duplicateContribution(signedContribution, verified)
-		}
-
-		if !signedContribution.ImmediateVerification && !s.isLocalValidatorProposer(headState) {
-			return ErrIgnore
 		}
 
 		aggregateVerificationData, err = s.GetSignaturesOnContributionSignatures(headState, contributionAndProof, signedContribution, subcommiteePubsKeys)
@@ -246,11 +260,11 @@ func (s *syncContributionService) checkContribution(signedContribution *SignedCo
 		aggregateVerificationData.F = func() {}
 		return nil
 	})
-	return aggregateVerificationData, err
+	return aggregateVerificationData, addToPool, err
 }
 
 // storeVerifiedContribution records a verified contribution as the first valid one of its aggregator, slot and
-// subcommittee, and ignores it if another one was recorded first.
+// subcommittee and emits its event, and ignores it if another one was recorded first.
 func (s *syncContributionService) storeVerifiedContribution(signedContribution *SignedContributionAndProofForGossip) error {
 	root, err := signedContribution.SignedContributionAndProof.HashSSZ()
 	if err != nil {
@@ -261,9 +275,6 @@ func (s *syncContributionService) storeVerifiedContribution(signedContribution *
 		return duplicateContribution(signedContribution, verified)
 	}
 	s.emitters.Operation().SendContributionProof(signedContribution.SignedContributionAndProof)
-	if err := s.syncContributionPool.AddSyncContribution(contributionAndProof.Contribution); err != nil && !errors.Is(err, sync_contribution_pool.ErrIsSuperset) {
-		log.Debug("failed to add sync contribution to pool", "err", err)
-	}
 	return nil
 }
 
