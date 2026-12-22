@@ -130,7 +130,6 @@ type Aggregator struct {
 
 	// next fields are set only if agg.doTraceCtx is true. can enable by env: TRACE_AGG=true
 	leakDetector *dbg.LeakDetector
-	roTxArenas   sync.Pool // of *aggRoTxArena
 	logger       log.Logger
 
 	produce bool
@@ -2682,6 +2681,8 @@ func (p *AggregatorFilesPin) Close() {
 // aggRoTxArena holds the children of one AggregatorRoTx. It is pooled: it is large and full of
 // pointers, so allocating and collecting one per read tx costs more than the rest of BeginFilesRo.
 // The AggregatorRoTx itself is never reused, so a second Close of a closed tx touches no other tx.
+var aggRoTxArenas sync.Pool // of *aggRoTxArena
+
 type aggRoTxArena struct {
 	d   [kv.DomainLen]DomainRoTx
 	h   [kv.DomainLen]HistoryRoTx
@@ -2693,7 +2694,7 @@ type aggRoTxArena struct {
 // over the already-pinned visible generation v (caller owns the refcnt on v,
 // released by AggregatorRoTx.Close).
 func (a *Aggregator) beginFilesRoOn(v *aggregatorVisible) *AggregatorRoTx {
-	arena, _ := a.roTxArenas.Get().(*aggRoTxArena)
+	arena, _ := aggRoTxArenas.Get().(*aggRoTxArena)
 	if arena == nil {
 		arena = &aggRoTxArena{}
 	}
@@ -3070,7 +3071,7 @@ func (at *AggregatorRoTx) Close() {
 	}
 	at.d, at.iis = [kv.DomainLen]*DomainRoTx{}, [kv.StandaloneIdxLen]*InvertedIndexRoTx{}
 	*at.arena = aggRoTxArena{}
-	a.roTxArenas.Put(at.arena)
+	aggRoTxArenas.Put(at.arena)
 	at.arena = nil
 }
 
