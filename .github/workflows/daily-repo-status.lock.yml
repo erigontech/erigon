@@ -52,7 +52,7 @@ jobs:
       comment_repo: ""
     steps:
       - name: Setup Scripts
-        uses: github/gh-aw/actions/setup@8320375318b28229673a6b518c5208d774f7f30c # v1.4.8
+        uses: github/gh-aw/actions/setup@3b881d0d905b233d6051ea3db0b5b96578eb94f5 # v1.4.10
         with:
           destination: /opt/gh-aw/actions
       - name: Check workflow file timestamps
@@ -81,7 +81,7 @@ jobs:
       secret_verification_result: ${{ steps.validate-secret.outputs.verification_result }}
     steps:
       - name: Setup Scripts
-        uses: github/gh-aw/actions/setup@8320375318b28229673a6b518c5208d774f7f30c # v1.4.8
+        uses: github/gh-aw/actions/setup@3b881d0d905b233d6051ea3db0b5b96578eb94f5 # v1.4.10
         with:
           destination: /opt/gh-aw/actions
       - name: Checkout .github and .agents folders

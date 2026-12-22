@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/common/bitutil"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/crypto/blake2b"
+	libbls12381 "github.com/erigontech/erigon/common/crypto/bls12381"
 	libbn254 "github.com/erigontech/erigon/common/crypto/bn254"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/crypto/secp256r1"
@@ -71,10 +72,11 @@ type PrecompiledContract interface {
 }
 
 // StatefulPrecompiledContract adds a state-dependent step after a successful Run.
-// RunState receives Run's output and remaining gas. This step also runs on cache
-// hits; its result must not be cached because the state can change between calls.
+// RunState receives the original input, Run's output and the remaining gas.
+// Only Run's result may be cached. RunState must run even on cache hits
+// because the state can change between calls.
 type StatefulPrecompiledContract interface {
-	RunState(ts *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
+	RunState(ts *state.TransactionState, input, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
 }
 
 // PrecompiledContracts contains the precompiled contracts supported at the given fork.
@@ -304,7 +306,7 @@ func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdg
 		return output, remaining, err
 	}
 	if stateful, ok := p.(StatefulPrecompiledContract); ok {
-		return stateful.RunState(ts, output, remaining, tracer)
+		return stateful.RunState(ts, input, output, remaining, tracer)
 	}
 	return output, remaining, nil
 }
@@ -312,13 +314,13 @@ func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdg
 // ECRECOVER implemented as a native contract.
 type ecrecover struct{}
 
+const ecRecoverInputLength = 128
+
 func (c *ecrecover) RequiredGas(input []byte) uint64 {
 	return params.EcrecoverGas
 }
 
 func (c *ecrecover) Run(input []byte) ([]byte, error) {
-	const ecRecoverInputLength = 128
-
 	input = common.RightPadBytes(input, ecRecoverInputLength)
 	// "input" is (hash, v, r, s), each 32 bytes
 	// but for ecrecover we want (r, s, v)
@@ -355,7 +357,7 @@ type ecrecoverAccountCode struct {
 	ecrecover
 }
 
-func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, input, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if len(output) == 0 {
 		return nil, gas, nil
 	}
@@ -370,10 +372,28 @@ func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, output []byte,
 	if err != nil {
 		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
-	if !types.EcrecoverCodeAllowed(code) {
+	if !types.EcrecoverCodeAllowed(code) && !hasEcrecoverVouch(ts, signer, input) {
 		return nil, remaining, nil
 	}
 	return output, remaining, nil
+}
+
+var ecrecoverVouchPrefix = crypto.Keccak256Hash([]byte("EIP-8151 vouch"))
+
+func hasEcrecoverVouch(ts *state.TransactionState, signer accounts.Address, input []byte) bool {
+	// Deriving the vouch key costs two Keccak permutations even on a recovery cache hit.
+	if !ts.HasTransientSlots(signer) {
+		return false
+	}
+
+	// A vouch covers the 128 bytes ECRECOVER reads. Inputs share a vouch if they
+	// match after right-padding with zeros or truncation to that length.
+	var preimage [len(ecrecoverVouchPrefix) + ecRecoverInputLength]byte
+	copy(preimage[:], ecrecoverVouchPrefix[:])
+	copy(preimage[len(ecrecoverVouchPrefix):], input)
+	key := state.TransientKey(crypto.Keccak256Hash(preimage[:]).U256())
+	vouch := ts.GetTransientState(signer, &key)
+	return !vouch.IsZero()
 }
 
 func codeAccessGas(ts *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) uint64 {
@@ -884,8 +904,20 @@ func runBn254Pairing(input []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// A pair with the identity on either side contributes one to the product.
+		if ai.IsInfinity() || bi.IsInfinity() {
+			continue
+		}
 		as = append(as, ai)
 		bs = append(bs, bi)
+	}
+	switch len(as) {
+	case 0:
+		return true32Byte, nil
+	case 1:
+		// The pairing is non-degenerate on the prime-order subgroups the decoding checked,
+		// so one pair of points other than the identity never pairs to one.
+		return false32Byte, nil
 	}
 
 	success, err := bn254.PairingCheck(as, bs)
@@ -1032,10 +1064,10 @@ func (c *bls12381G1Add) Run(input []byte) ([]byte, error) {
 	}
 
 	// Compute r = p_0 + p_1
-	p0.Add(&p0, &p1)
+	r := libbls12381.AddG1(&p0, &p1)
 
 	// Encode the G1 point result into 128 bytes
-	return encodePointG1(&p0), nil
+	return encodePointG1(&r), nil
 }
 
 func (c *bls12381G1Add) Name() string {
@@ -1142,8 +1174,7 @@ func (c *bls12381G2Add) Run(input []byte) ([]byte, error) {
 	}
 
 	// Compute r = p_0 + p_1
-	var r bls12381.G2Affine
-	r.Add(&p0, &p1)
+	r := libbls12381.AddG2(&p0, &p1)
 
 	// Encode the G2 point into 256 bytes
 	return encodePointG2(&r), nil

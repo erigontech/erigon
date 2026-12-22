@@ -23,10 +23,11 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 	"testing"
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -532,7 +533,8 @@ func TestBogotaRefreshesSenderCodeFromCommittedState(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
 
-			for i, code := range []accounts.Code{testDelegation, accounts.NewCode([]byte{0})} {
+			retired := accounts.NewCode(types.AddressToECDSADisabledDelegation(accounts.InternAddress(common.Address{2})))
+			for i, code := range []accounts.Code{testDelegation, retired} {
 				version := uint64(i + 1)
 				update := newBlockChangeForAccounts(common.Hash{byte(version + 1)}, uint64(i), sender, other)
 				update.ChangeBatch[0].BlockHeight = version
@@ -557,20 +559,20 @@ func TestBogotaRefreshesSenderCodeFromCommittedState(t *testing.T) {
 				if i == 0 {
 					require.Equal(t, 2, pool.pending.Len(), "delegation keeps the sender eligible")
 				} else {
-					require.Empty(t, pool.byHash, "adoption evicts the sender and the other account's nonce evicts its transaction")
+					require.Empty(t, pool.byHash, "retiring the key evicts the sender's transaction and the nonce change evicts the other transaction")
 				}
 			}
 		})
 	}
 }
 
-func TestBogotaEvictsTransactionsFromAdoptedSender(t *testing.T) {
+func TestBogotaEvictsTransactionsFromECDSADisabledSender(t *testing.T) {
 	for _, action := range []remoteproto.Action{remoteproto.Action_UPSERT_CODE, remoteproto.Action_CODE} {
-		t.Run(action.String(), func(t *testing.T) { testBogotaEvictsAdoptedSender(t, action) })
+		t.Run(action.String(), func(t *testing.T) { testBogotaEvictsECDSADisabledSender(t, action) })
 	}
 }
 
-func testBogotaEvictsAdoptedSender(t *testing.T, action remoteproto.Action) {
+func testBogotaEvictsECDSADisabledSender(t *testing.T, action remoteproto.Action) {
 	config := *chain.AllProtocolChanges
 	config.BogotaTime = common.NewUint64(0)
 	ctx, pool, poolDB, coreDB, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, &config)
@@ -599,7 +601,7 @@ func testBogotaEvictsAdoptedSender(t *testing.T, action remoteproto.Action) {
 	}
 	changeSenderCode(1, 1, remoteproto.Direction_FORWARD, testDelegation.Bytes)
 	require.Contains(t, pool.byHash, string(first.IDHash[:]))
-	changeSenderCode(2, 2, remoteproto.Direction_FORWARD, []byte{0})
+	changeSenderCode(2, 2, remoteproto.Direction_FORWARD, types.AddressToECDSADisabledDelegation(accounts.InternAddress(common.Address{19: 0x42})))
 	require.NotContains(t, pool.byHash, string(first.IDHash[:]))
 	txns.Txns[0] = newTestTxnSlot(0, 0, 2, 3, 21_000)
 	txns.Txns[0].IDHash[0]++
@@ -2443,6 +2445,32 @@ func makeBlobTxn() TxnSlot {
 	return blobTxn
 }
 
+type blobCellProofs struct {
+	commitment goethkzg.KZGCommitment
+	proofs     [goethkzg.CellsPerExtBlob]goethkzg.KZGProof
+}
+
+// testBlobCellProofs memoizes the commitment and cell proofs of a test blob filled with one byte value.
+// Computing cell proofs is slow under the race detector.
+var testBlobCellProofs sync.Map
+
+func cellProofsForTestBlob(fill byte) (blobCellProofs, error) {
+	compute, _ := testBlobCellProofs.LoadOrStore(fill, sync.OnceValues(func() (blobCellProofs, error) {
+		blob := new(goethkzg.Blob)
+		for i := range blob {
+			blob[i] = fill
+		}
+		kzgCtx := kzg.Ctx()
+		commitment, err := kzgCtx.BlobToKZGCommitment(blob, 0)
+		if err != nil {
+			return blobCellProofs{}, err
+		}
+		_, proofs, err := kzgCtx.ComputeCellsAndKZGProofs(blob, 4)
+		return blobCellProofs{commitment: commitment, proofs: proofs}, err
+	}))
+	return compute.(func() (blobCellProofs, error))()
+}
+
 func makeWrappedBlobTxnRlpWithCellProofs(t testing.TB, chainID *uint256.Int, blobCount int) []byte {
 	t.Helper()
 
@@ -2473,24 +2501,21 @@ func makeWrappedBlobTxnRlpWithCellProofs(t testing.TB, chainID *uint256.Int, blo
 		Proofs:         make(types.KZGProofs, 0, blobCount*int(params.CellsPerExtBlob)),
 	}
 
-	kzgCtx := kzg.Ctx()
 	for i := range blobCount {
 		for j := range wrapper.Blobs[i] {
 			wrapper.Blobs[i][j] = byte(i + 1)
 		}
-		commitment, err := kzgCtx.BlobToKZGCommitment((*goethkzg.Blob)(&wrapper.Blobs[i]), 0)
-		require.NoError(err)
-		_, cellProofs, err := kzgCtx.ComputeCellsAndKZGProofs((*goethkzg.Blob)(&wrapper.Blobs[i]), 4)
+		cached, err := cellProofsForTestBlob(byte(i + 1))
 		require.NoError(err)
 
-		copy(wrapper.Commitments[i][:], commitment[:])
-		for _, proof := range &cellProofs {
+		copy(wrapper.Commitments[i][:], cached.commitment[:])
+		for _, proof := range &cached.proofs {
 			var proofBytes types.KZGProof
 			copy(proofBytes[:], proof[:])
 			wrapper.Proofs = append(wrapper.Proofs, proofBytes)
 		}
 
-		wrapper.Tx.BlobVersionedHashes = append(wrapper.Tx.BlobVersionedHashes, common.Hash(kzg.KZGToVersionedHash(commitment)))
+		wrapper.Tx.BlobVersionedHashes = append(wrapper.Tx.BlobVersionedHashes, common.Hash(kzg.KZGToVersionedHash(cached.commitment)))
 	}
 
 	key, err := crypto.GenerateKey()

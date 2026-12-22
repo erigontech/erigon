@@ -116,6 +116,17 @@ func TestMarshalSSZToReturnsWriterError(t *testing.T) {
 	}
 }
 
+type rejectingValidatorWriter struct{ bytes.Buffer }
+
+func (*rejectingValidatorWriter) WriteValidators(*solid.ValidatorSet) error { return io.ErrClosedPipe }
+
+func TestMarshalSSZToRejectedValidators(t *testing.T) {
+	var w rejectingValidatorWriter
+	n, err := marshalSSZTo(&w, newTestValidators(2))
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Equal(t, w.Len(), n)
+}
+
 type panicEncoder struct{ fakeField }
 
 func (*panicEncoder) EncodeSSZ([]byte) ([]byte, error) { panic("encoder boom") }
@@ -254,6 +265,34 @@ func TestBeaconStateStreamMatchesSSZ(t *testing.T) {
 			require.Equal(t, wantRoot, gotRoot)
 
 			require.Error(t, New(&clparams.MainnetBeaconConfig).DecodeCanonicalSSZFrom(bytes.NewReader(want[:len(want)-1]), len(want), int(version)))
+		})
+	}
+}
+
+func TestPhase0RootAfterAltairReuse(t *testing.T) {
+	source := newTestState(clparams.Phase0Version)
+	want, err := source.HashSSZ()
+	require.NoError(t, err)
+	encoded, err := source.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	for name, reuse := range map[string]func(*BeaconState) error{
+		"CopyInto": source.CopyInto,
+		"DecodeSSZ": func(dst *BeaconState) error {
+			return dst.DecodeSSZ(encoded, int(clparams.Phase0Version))
+		},
+		"DecodeCanonicalSSZFrom": func(dst *BeaconState) error {
+			return dst.DecodeCanonicalSSZFrom(bytes.NewReader(encoded), len(encoded), int(clparams.Phase0Version))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst := newTestState(clparams.AltairVersion)
+			_, err := dst.HashSSZ()
+			require.NoError(t, err)
+			require.NoError(t, reuse(dst))
+			got, err := dst.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, want, got)
 		})
 	}
 }

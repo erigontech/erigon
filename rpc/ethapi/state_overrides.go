@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/rpc"
 )
 
 type StateOverrides map[accounts.Address]Account
@@ -54,7 +55,7 @@ func (so *StateOverrides) override(ts *state.TransactionState, addrs []accounts.
 			}
 		}
 		if account.State != nil && account.StateDiff != nil {
-			return fmt.Errorf("account %s has both 'state' and 'stateDiff'", addr)
+			return &rpc.InvalidParamsError{Message: fmt.Sprintf("account %s has both 'state' and 'stateDiff'", addr)}
 		}
 		// Replace entire state if caller requires.
 		if account.State != nil {
