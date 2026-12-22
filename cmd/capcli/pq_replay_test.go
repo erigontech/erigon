@@ -21,30 +21,50 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	leanpq "leanvm.org/go"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
+	"github.com/erigontech/erigon/cl/fork"
+	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
+	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
 var pqDevnetConfig = filepath.Join("..", "..", "cl", "clparams", "testdata", "pq_devnet_config.yaml")
 
+func replayState(t *testing.T, cfg *clparams.BeaconChainConfig, version clparams.StateVersion, slot uint64) *state.CachingBeaconState {
+	t.Helper()
+	s := state.New(cfg)
+	s.SetVersion(version)
+	s.SetFork(&cltypes.Fork{
+		CurrentVersion: utils.Uint32ToBytes4(cfg.GetForkVersionByVersion(version)),
+		Epoch:          cfg.GetForkEpochByVersion(version),
+	})
+	require.NoError(t, s.SetSlot(slot))
+	return s
+}
+
 func writePQState(t *testing.T, dir string, slot uint64) string {
 	t.Helper()
 	cfg, _, err := clparams.CustomConfig(pqDevnetConfig)
 	require.NoError(t, err)
-	s := state.New(&cfg)
-	s.SetVersion(clparams.PQVersion)
-	require.NoError(t, s.SetSlot(slot))
-	buf, err := s.EncodeSSZ(nil)
-	require.NoError(t, err)
 	path := filepath.Join(dir, "state.ssz")
-	require.NoError(t, os.WriteFile(path, buf, 0o644))
+	writeReplaySSZ(t, path, replayState(t, &cfg, clparams.PQVersion, slot))
 	return path
 }
 
@@ -54,9 +74,7 @@ func writePQBlock(t *testing.T, dir string, slot uint64) {
 	require.NoError(t, err)
 	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.PQVersion)
 	block.Block.Slot = slot
-	buf, err := block.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.ssz", slot)), buf, 0o644))
+	writeReplaySSZ(t, filepath.Join(dir, fmt.Sprintf("%d.ssz", slot)), block)
 }
 
 func writePQEnvelope(t *testing.T, dir string, slot uint64) {
@@ -65,9 +83,7 @@ func writePQEnvelope(t *testing.T, dir string, slot uint64) {
 	require.NoError(t, err)
 	envelope := cltypes.NewSignedExecutionPayloadEnvelope(&cfg, clparams.PQVersion)
 	envelope.XMSSSignature = make([]byte, clparams.XMSSSignatureSize)
-	buf, err := envelope.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", slot)), buf, 0o644))
+	writeReplaySSZ(t, filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", slot)), envelope)
 }
 
 func writeReplaySSZ(t *testing.T, path string, obj ssz.Marshaler) {
@@ -86,15 +102,16 @@ func TestPQReplayGloasBlock(t *testing.T) {
 	block := fixture.Blocks[0]
 	blockName := fmt.Sprintf("%d.ssz", block.Block.Slot)
 	writeReplaySSZ(t, filepath.Join(r.Blocks, blockName), block)
-	require.NoError(t, r.Run(t.Context()))
-	r.Checks = true
-	require.NoError(t, r.Run(t.Context()))
+	checkReplaySuccess(t, r, "block")
+
+	require.NoError(t, os.WriteFile(r.Config, []byte(replaySchedule+"GLOAS_FORK_VERSION: 0x07000001\n"), 0o644))
+	checkReplayError(t, r, "start state fork version at slot 0: got 0x07000000, want 0x07000001", nil)
+	require.NoError(t, os.WriteFile(r.Config, []byte(replaySchedule), 0o644))
+
 	envelope := cltypes.NewSignedExecutionPayloadEnvelope(fixture.Config, clparams.GloasVersion)
 	envelopePath := filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", block.Block.Slot))
 	writeReplaySSZ(t, envelopePath, envelope)
-	require.ErrorContains(t, r.Run(t.Context()), "process envelope:")
-	r.Checks = false
-	require.ErrorContains(t, r.Run(t.Context()), "process envelope:")
+	checkReplayError(t, r, "process envelope:", nil)
 
 	envelope.Message.ExecutionRequests = envelope.Message.ExecutionRequests.ToHeze()
 	writeReplaySSZ(t, envelopePath, envelope)
@@ -104,6 +121,16 @@ func TestPQReplayGloasBlock(t *testing.T) {
 	block.Block.Body.ParentExecutionRequests = block.Block.Body.ParentExecutionRequests.ToHeze()
 	writeReplaySSZ(t, filepath.Join(r.Blocks, blockName), block)
 	checkReplayError(t, r, "decode block:", ssz.ErrFirstOffset)
+}
+
+func checkReplaySuccess(t *testing.T, r PQReplay, name string) {
+	t.Helper()
+	for _, checks := range []bool{false, true} {
+		t.Run(fmt.Sprintf("%s/checks=%t", name, checks), func(t *testing.T) {
+			r.Checks = checks
+			require.NoError(t, r.Run(t.Context()))
+		})
+	}
 }
 
 func checkReplayError(t *testing.T, r PQReplay, want string, cause error) {
@@ -135,6 +162,8 @@ HEZE_FORK_EPOCH: 1
 PQ_FORK_EPOCH: 5
 `
 
+const minimalReplaySchedule = "PRESET_BASE: minimal\n" + replaySchedule
+
 func TestPQReplayElectraStartState(t *testing.T) {
 	dir := t.TempDir()
 	r := PQReplay{Config: filepath.Join(dir, "config.yaml"), State: filepath.Join(dir, "state.ssz"), Blocks: dir}
@@ -165,7 +194,7 @@ func TestPQReplayElectraStartState(t *testing.T) {
 func TestPQReplayForkSchedule(t *testing.T) {
 	dir := t.TempDir()
 	config := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(config, []byte("PRESET_BASE: minimal\n"+replaySchedule), 0o644))
+	require.NoError(t, os.WriteFile(config, []byte(minimalReplaySchedule), 0o644))
 	cfg, _, err := clparams.CustomConfig(config)
 	require.NoError(t, err)
 	for _, tc := range []struct {
@@ -181,31 +210,144 @@ func TestPQReplayForkSchedule(t *testing.T) {
 	} {
 		t.Run(tc.from.String()+" to "+tc.to.String(), func(t *testing.T) {
 			slot := tc.slot
-			r := &PQReplay{Config: config, State: filepath.Join(dir, "state.ssz"), Blocks: t.TempDir()}
-			s := state.New(&cfg)
-			s.SetVersion(tc.from)
-			require.NoError(t, s.SetSlot(slot))
-			data, err := s.EncodeSSZ(nil)
-			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(r.State, data, 0o644))
+			r := PQReplay{Config: config, State: filepath.Join(dir, "state.ssz"), Blocks: t.TempDir()}
+			writeReplaySSZ(t, r.State, replayState(t, &cfg, tc.from, slot))
 			require.NoError(t, r.Run(t.Context()))
 
 			block := cltypes.NewSignedBeaconBlock(&cfg, tc.to)
 			block.Block.Slot = slot + 1
 			path := filepath.Join(r.Blocks, fmt.Sprintf("%d.ssz", block.Block.Slot))
-			data, err = block.EncodeSSZ(nil)
-			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(path, data, 0o644))
-			require.ErrorContains(t, r.Run(t.Context()), "process block:")
-			r.Checks = true
-			require.ErrorContains(t, r.Run(t.Context()), "process block:")
+			writeReplaySSZ(t, path, block)
+			checkReplayError(t, r, "process block:", nil)
 			block.Block.Slot++
-			data, err = block.EncodeSSZ(nil)
+			writeReplaySSZ(t, path, block)
+			checkReplayError(t, r, "block slot does not match", nil)
+		})
+	}
+}
+
+func writeSignedReplayBlock(t *testing.T, r PQReplay, cfg *clparams.BeaconChainConfig, version clparams.StateVersion) *cltypes.SignedExecutionPayloadEnvelope {
+	t.Helper()
+	epoch := cfg.GetForkEpochByVersion(version)
+	s := replayState(t, cfg, version, epoch*cfg.SlotsPerEpoch)
+	s.SetLatestBlockHash(common.Hash{1})
+	slot := s.Slot() + 1
+	block := cltypes.NewSignedBeaconBlock(cfg, version)
+	body := block.Block.Body
+	bid := body.SignedExecutionPayloadBid.Message
+	bid.BuilderIndex = clparams.BuilderIndexSelfBuild
+	bid.ParentBlockHash = s.GetLatestBlockHash()
+	bid.BlockHash = common.Hash{2}
+	bid.Slot = slot
+
+	var blsKey *bls.PrivateKey
+	var xmssKey *leanpq.XmssSecretKey
+	var err error
+	if version == clparams.PQVersion {
+		xmssKey, err = leanpq.XmssSecretKeyFromSeedPruned([32]byte{1}, 0, 1)
+		require.NoError(t, err)
+		t.Cleanup(xmssKey.Close)
+		pubkey, err := xmssKey.PublicKey()
+		require.NoError(t, err)
+		vrf, err := leanpq.VrfKeyFromSeedPruned([32]byte{2}, uint32(slot), uint32(slot))
+		require.NoError(t, err)
+		t.Cleanup(vrf.Close)
+		root, err := vrf.Root()
+		require.NoError(t, err)
+		proof, err := vrf.Proof(uint32(slot))
+		require.NoError(t, err)
+		require.NoError(t, statechange.AddValidatorToRegistry(s, state.PadXMSSPubkey(pubkey), root, common.Hash{}, cfg.MaxEffectiveBalance))
+		copy(body.VRFProof[:], proof[:])
+	} else {
+		blsKey, err = bls.NewPrivateKeyFromIKM(make([]byte, 32))
+		require.NoError(t, err)
+		pubkey := common.Bytes48(bls.CompressPublicKey(blsKey.PublicKey()))
+		require.NoError(t, statechange.AddValidatorToRegistry(s, pubkey, common.Bytes40{}, common.Hash{}, cfg.MaxEffectiveBalance))
+		committee := slices.Repeat([]common.Bytes48{pubkey}, int(cfg.SyncCommitteeSize))
+		require.NoError(t, s.SetCurrentSyncCommittee(solid.NewSyncCommitteeFromParameters(committee, common.Bytes48{})))
+		body.SyncAggregate = cltypes.NewSyncAggregateWithSize(int(cfg.SyncCommitteeSize) / 8)
+		body.SyncAggregate.SyncCommiteeSignature = common.Bytes96(bls.InfiniteSignature)
+		body.SignedExecutionPayloadBid.Signature = common.Bytes96(bls.InfiniteSignature)
+		domain, err := s.GetDomain(cfg.DomainRandao, epoch)
+		require.NoError(t, err)
+		epochRoot := merkle_tree.Uint64Root(epoch)
+		reveal := crypto.Sha256(epochRoot[:], domain)
+		body.RandaoReveal = common.Bytes96(blsKey.Sign(reveal[:]).Bytes())
+	}
+	require.NoError(t, s.SetActivationEligibilityEpochForValidatorAtIndex(0, 0))
+	require.NoError(t, s.SetActivationEpochForValidatorAtIndex(0, 0))
+	writeReplaySSZ(t, r.State, s)
+
+	envelope := cltypes.NewSignedExecutionPayloadEnvelope(cfg, version)
+	msg := envelope.Message
+	bid.ExecutionRequestsRoot, err = msg.ExecutionRequests.HashSSZ()
+	require.NoError(t, err)
+	block.Block.Slot = slot
+	block.Block.ParentRoot, err = s.BlockRoot()
+	require.NoError(t, err)
+	bid.ParentBlockRoot = block.Block.ParentRoot
+	require.NoError(t, transition.TransitionStateForReplay(s, block, nil))
+	block.Block.StateRoot, err = s.HashSSZ()
+	require.NoError(t, err)
+	msg.BeaconBlockRoot, err = block.Block.HashSSZ()
+	require.NoError(t, err)
+	msg.BuilderIndex = bid.BuilderIndex
+	msg.ParentBeaconBlockRoot = bid.ParentBlockRoot
+	msg.Payload.SlotNumber = slot
+	msg.Payload.Time = state.ComputeTimestampAtSlot(s, slot)
+	msg.Payload.ParentHash = bid.ParentBlockHash
+	msg.Payload.BlockHash = bid.BlockHash
+
+	signingRoot := func(obj ssz.HashableSSZ, domainType [4]byte) [32]byte {
+		domain, err := s.GetDomain(domainType, epoch)
+		require.NoError(t, err)
+		root, err := fork.ComputeSigningRoot(obj, domain)
+		require.NoError(t, err)
+		return root
+	}
+	blockRoot := signingRoot(block.Block, cfg.DomainBeaconProposer)
+	envelopeRoot := signingRoot(msg, cfg.DomainBeaconBuilder)
+	if version == clparams.PQVersion {
+		blockSig, err := xmssKey.Sign(pq.SigningMessage(blockRoot), 0)
+		require.NoError(t, err)
+		envelopeSig, err := xmssKey.Sign(pq.SigningMessage(envelopeRoot), 1)
+		require.NoError(t, err)
+		block.XMSSSignature = blockSig[:]
+		envelope.XMSSSignature = envelopeSig[:]
+	} else {
+		block.Signature = common.Bytes96(blsKey.Sign(blockRoot[:]).Bytes())
+		envelope.Signature = common.Bytes96(blsKey.Sign(envelopeRoot[:]).Bytes())
+	}
+	writeReplaySSZ(t, filepath.Join(r.Blocks, fmt.Sprintf("%d.ssz", slot)), block)
+	return envelope
+}
+
+func TestPQReplayEnvelope(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.HezeVersion, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			r := PQReplay{Config: filepath.Join(dir, "config.yaml"), State: filepath.Join(dir, "state.ssz"), Blocks: dir}
+			require.NoError(t, os.WriteFile(r.Config, []byte(minimalReplaySchedule), 0o644))
+			cfg, _, err := clparams.CustomConfig(r.Config)
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(path, data, 0o644))
-			require.ErrorContains(t, r.Run(t.Context()), "block slot does not match")
-			r.Checks = false
-			require.ErrorContains(t, r.Run(t.Context()), "block slot does not match")
+			envelope := writeSignedReplayBlock(t, r, &cfg, version)
+			path := filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", envelope.Message.Payload.SlotNumber))
+			checkReplaySuccess(t, r, "block")
+			writeReplaySSZ(t, path, envelope)
+			checkReplaySuccess(t, r, "block and envelope")
+
+			mismatch := r
+			mismatch.Config = filepath.Join(dir, "mismatch.yaml")
+			wrongVersion := strings.ToUpper(version.String()) + "_FORK_VERSION: 0x12345678\n"
+			require.NoError(t, os.WriteFile(mismatch.Config, []byte(minimalReplaySchedule+wrongVersion), 0o644))
+			checkReplayError(t, mismatch, "start state fork version", nil)
+
+			envelope.Message.BeaconBlockRoot[0] ^= 1
+			writeReplaySSZ(t, path, envelope)
+			checkReplayError(t, r, "process envelope:", nil)
+
+			writeReplaySSZ(t, path, cltypes.NewSignedExecutionPayloadEnvelope(&cfg, clparams.GloasVersion))
+			checkReplayError(t, r, "decode envelope:", ssz.ErrLowBufferSize)
 		})
 	}
 }

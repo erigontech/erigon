@@ -66,6 +66,9 @@ func (r *PQReplay) Run(ctx context.Context) error {
 	if err := s.BeaconState.DecodeCanonicalSSZFrom(bytes.NewReader(buf), len(buf), int(version)); err != nil {
 		return fmt.Errorf("decode start state: %w", err)
 	}
+	if got, want := utils.Bytes4ToUint32(s.Fork().CurrentVersion), cfg.GetForkVersionByVersion(version); got != want {
+		return fmt.Errorf("start state fork version at slot %d: got %#08x, want %#08x", startSlot, got, want)
+	}
 	if err := s.InitBeaconState(); err != nil {
 		return fmt.Errorf("initialize start state: %w", err)
 	}
