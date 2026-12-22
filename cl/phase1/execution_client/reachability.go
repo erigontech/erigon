@@ -74,9 +74,10 @@ func (r *reachability) failed(start, end time.Time) {
 func (r *reachability) responded(at time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if at.After(r.lastResponse) {
-		r.lastResponse = at
+	if !at.After(r.lastResponse) {
+		return
 	}
+	r.lastResponse = at
 	r.failStart, r.failEnd = time.Time{}, time.Time{}
 }
 

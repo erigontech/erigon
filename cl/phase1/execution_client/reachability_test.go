@@ -122,6 +122,17 @@ func TestReachabilityUnreachableFor(t *testing.T) {
 	require.Zero(t, r.unreachableFor(), "an older response recorded late")
 }
 
+func TestReachabilityOldResponseKeepsNewerFailures(t *testing.T) {
+	now := time.Now()
+	at := func(s int) time.Time { return now.Add(time.Duration(s) * time.Second) }
+
+	var r reachability
+	r.responded(at(60))
+	r.failed(at(61), at(74))
+	r.responded(at(50))
+	require.Equal(t, 13*time.Second, r.unreachableFor())
+}
+
 func TestReachabilityIgnoresCanceledDial(t *testing.T) {
 	var r reachability
 	ctx, cancel := context.WithCancel(t.Context())
