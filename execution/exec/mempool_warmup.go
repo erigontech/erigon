@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -62,6 +63,14 @@ const (
 const mempoolWarmupMaxBranchPaths = 50_000
 
 var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
+
+// WarmupProbe (probe only) maps a pending tx hash to the last time the warmup finished it and how: 1 applied, 2 apply error, 3 no message.
+var WarmupProbe sync.Map
+
+type WarmupProbeRec struct {
+	At     time.Time
+	Status int
+}
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
 
@@ -233,6 +242,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				running = hash
 				msg, err := txn.AsMessage(*signer, child.BaseFee, evm.ChainRules())
 				if err != nil {
+					WarmupProbe.Store(hash, WarmupProbeRec{time.Now(), 3})
 					continue
 				}
 				msg.SetCheckNonce(false)
@@ -257,6 +267,11 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				if err := ts.StateReadError(); err != nil {
 					return err
 				}
+				st := 1
+				if applyErr != nil {
+					st = 2
+				}
+				WarmupProbe.Store(hash, WarmupProbeRec{time.Now(), st})
 			}
 			running = common.Hash{}
 			return walkMempoolV3Branches(workerCtx, tx, &stats[worker], v3Paths)
