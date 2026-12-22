@@ -19,21 +19,22 @@ package concurrent
 import (
 	"context"
 	"runtime"
+	"slices"
+	"sync"
 	"sync/atomic"
 )
 
 // Semaphore limits how many callers hold a permit at once. While no caller waits, Acquire and
 // Release take no lock. Free permits are counted per P, so callers on different Ps do not share
 // a cache line; Release puts the permit on its own P's shard, so the sum over shards stays exact.
-// A new caller takes no permit while another waits, as in semaphore.Weighted, but waiters are
-// woken in no fixed order.
+// As in semaphore.Weighted, a new caller takes no permit while another waits, and waiters get
+// permits in the order they came.
 type Semaphore struct {
 	shards  []semaphoreShard
-	waiters atomic.Int64
-	// wake holds at most one pending wake-up, so a Release wakes one waiter, not all of them.
-	// A woken waiter that gets a permit passes the wake-up on, so releases that came while
-	// one wake-up was pending still reach other waiters.
-	wake chan struct{}
+	waiters atomic.Int64 // callers in the slow path of Acquire; while it is 0, nobody takes mu
+
+	mu    sync.Mutex
+	queue []chan struct{} // waiters in arrival order; Release takes a permit for the head and closes its channel
 }
 
 type semaphoreShard struct {
@@ -42,7 +43,7 @@ type semaphoreShard struct {
 }
 
 func NewSemaphore(permits int64) *Semaphore {
-	s := &Semaphore{shards: make([]semaphoreShard, runtime.GOMAXPROCS(0)), wake: make(chan struct{}, 1)}
+	s := &Semaphore{shards: make([]semaphoreShard, runtime.GOMAXPROCS(0))}
 	n := int64(len(s.shards))
 	for i := range s.shards {
 		s.shards[i].free.Store(permits / n)
@@ -75,38 +76,49 @@ func (s *Semaphore) Acquire(ctx context.Context) error {
 	if s.TryAcquire() {
 		return nil
 	}
-	// The waiter counts itself before it re-checks free, so Release either sees the waiter or the waiter sees the permit.
+	// The waiter counts itself before it checks free under mu, so Release either sees the waiter or the waiter sees the permit.
 	s.waiters.Add(1)
 	defer s.waiters.Add(-1)
-	for {
-		if s.take() {
-			if s.waiters.Load() > 1 {
-				s.signal()
-			}
-			return nil
-		}
-		select {
-		case <-s.wake:
-			if err := ctx.Err(); err != nil {
-				s.signal() // the wake-up was meant for a waiter that can still take the permit
-				return err
-			}
-		case <-ctx.Done():
+	s.mu.Lock()
+	if len(s.queue) == 0 && s.take() {
+		s.mu.Unlock()
+		return nil
+	}
+	ready := make(chan struct{})
+	s.queue = append(s.queue, ready)
+	s.mu.Unlock()
+
+	select {
+	case <-ready:
+		if ctx.Err() != nil {
+			s.Release()
 			return ctx.Err()
 		}
+		return nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		select {
+		case <-ready: // granted while ctx was done
+			s.mu.Unlock()
+			s.Release()
+		default:
+			s.queue = slices.DeleteFunc(s.queue, func(c chan struct{}) bool { return c == ready })
+			s.mu.Unlock()
+		}
+		return ctx.Err()
 	}
 }
 
 func (s *Semaphore) Release() {
 	s.shards[currentP()%len(s.shards)].free.Add(1)
-	if s.waiters.Load() > 0 {
-		s.signal()
+	if s.waiters.Load() == 0 {
+		return
 	}
-}
-
-func (s *Semaphore) signal() {
-	select {
-	case s.wake <- struct{}{}:
-	default:
+	s.mu.Lock()
+	for len(s.queue) > 0 && s.take() {
+		close(s.queue[0])
+		s.queue[0] = nil
+		s.queue = s.queue[1:]
 	}
+	s.mu.Unlock()
 }
