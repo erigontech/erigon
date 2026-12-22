@@ -241,6 +241,8 @@ func TestSyncCommitteeQueryBeforeAltair(t *testing.T) {
 	check(t, "invalid", http.StatusNotFound)
 	check(t, strconv.FormatUint(epoch, 10), http.StatusNotFound)
 	check(t, disabled, http.StatusBadRequest)
+	cfg.EpochsPerSyncCommitteePeriod = epoch
+	check(t, disabled, http.StatusNotFound)
 }
 
 func TestSyncRewardsMissingHead(t *testing.T) {
@@ -255,6 +257,23 @@ func TestSyncRewardsMissingHead(t *testing.T) {
 		require.Equal(t, http.StatusNotFound, rec.Code, id)
 		require.Contains(t, rec.Body.String(), "validator not found: not synced", id)
 	}
+}
+
+func TestPhase0SyncRewardsBeforePersistence(t *testing.T) {
+	_, blocks, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot++
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root] = block
+	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header
+	pk, err := post.ValidatorPublicKey(0)
+	require.NoError(t, err)
+	h.syncedData.UnsetHeadState()
+	path := "/eth/v1/beacon/rewards/sync_committee/" + common.Hash(root).Hex()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["`+pk.Hex()+`"]`)))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 }
 
 func TestUnknownSyncCommitteeKey(t *testing.T) {
@@ -285,19 +304,21 @@ func TestSyncDutiesHeadGate(t *testing.T) {
 	fcu.HighestImportedDescendantVal = post.Slot() + h.beaconChainCfg.SlotsPerEpoch + 1
 	require.ErrorIs(t, h.headLag(), errHeadBehindForkChoice)
 	for _, tc := range []struct {
-		name               string
-		current, requested uint64
-		code               int
+		name      string
+		current   uint64
+		requested string
+		code      int
 	}{
-		{"current fork disabled", 0, 1, http.StatusBadRequest},
-		{"requested fork disabled", 1, 0, http.StatusBadRequest},
-		{"both enabled", 1, 1, http.StatusServiceUnavailable},
+		{"current fork disabled", 0, "1", http.StatusBadRequest},
+		{"requested fork disabled", 1, "0", http.StatusBadRequest},
+		{"both enabled", 1, "1", http.StatusServiceUnavailable},
+		{"malformed epoch", 1, "invalid", http.StatusServiceUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 			clock.EXPECT().GetCurrentEpoch().Return(tc.current).AnyTimes()
 			h.ethClock = clock
-			path := "/eth/v1/validator/duties/sync/" + strconv.FormatUint(tc.requested, 10)
+			path := "/eth/v1/validator/duties/sync/" + tc.requested
 			rec := httptest.NewRecorder()
 			h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0"]`)))
 			require.Equal(t, tc.code, rec.Code, rec.Body.String())

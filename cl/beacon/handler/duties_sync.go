@@ -48,17 +48,14 @@ func (a *ApiHandler) requireSyncCommittee(epoch uint64) *beaconhttp.EndpointErro
 func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	epoch, err := beaconhttp.EpochFromRequest(r)
 	if err != nil {
-		return nil, err
+		return nil, cmp.Or(a.refuseLaggingHead(), err)
 	}
 	currentEpoch := a.ethClock.GetCurrentEpoch()
-	if err := a.requireSyncCommittee(currentEpoch); err != nil {
-		return nil, err
-	}
-	if err := a.requireSyncCommittee(epoch); err != nil {
-		return nil, err
-	}
-	if err := a.refuseLaggingHead(); err != nil {
-		return nil, err
+	forkErr := cmp.Or(a.requireSyncCommittee(currentEpoch), a.requireSyncCommittee(epoch))
+	if forkErr == nil {
+		if err := a.refuseLaggingHead(); err != nil {
+			return nil, err
+		}
 	}
 
 	// compute the sync committee period
@@ -70,6 +67,9 @@ func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*bea
 	var idxsStr []string
 	if err := readJSONBody(w, r, maxValidatorListRequestSize, &idxsStr); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("could not decode request body: %w. request body is required", err))
+	}
+	if forkErr != nil {
+		return nil, forkErr
 	}
 	if len(idxsStr) == 0 {
 		return newBeaconResponse([]string{}).WithOptimistic(a.forkchoiceStore.IsHeadOptimistic()), nil

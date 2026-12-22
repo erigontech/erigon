@@ -142,6 +142,11 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	}
 	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
 	if err == nil && blk == nil {
+		if live, liveErr := a.readLiveBlockByRoot(root); liveErr == nil && live != nil {
+			if err := a.requireSyncCommittee(live.Block.Slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
+				return nil, err
+			}
+		}
 		err = beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
 	}
 	if err != nil {
