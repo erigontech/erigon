@@ -1089,17 +1089,11 @@ func (b *bufferedWrites) Close() {
 	}
 }
 
-// DetachBuffered detaches the writes buffered so far and leaves empty buffers in their place. Only the goroutine
-// that writes the domains and indexes may call it. The commitment writer has its own goroutine, so its writes stay
-// for Flush. It returns nil for a batch with merged or unwound writers: Flush writes those first, so they would
-// overwrite newer values.
+// DetachBuffered detaches the domain and index writes buffered so far, except commitment, and leaves empty buffers in
+// their place. Only the goroutine that writes them may call it. It returns nil for a batch with merged or unwound
+// writers: Flush writes those first, so they would overwrite newer values.
 func (sd *TemporalMemBatch) DetachBuffered() kv.BufferedWrites {
-	sd.rlockAllDomains()
-	merged := sd.unwindToTxNum != 0 || len(sd.pastIIWriters) > 0 || len(sd.preUnwindIIWriters) > 0 ||
-		slices.ContainsFunc(sd.pastDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 }) ||
-		slices.ContainsFunc(sd.preUnwindDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 })
-	sd.runlockAllDomains()
-	if merged {
+	if sd.hasMergedWriters() {
 		return nil
 	}
 	b := &bufferedWrites{iis: make([]*InvertedIndexBufferedWriter, 0, len(sd.iiWriters))}
@@ -1114,6 +1108,26 @@ func (sd *TemporalMemBatch) DetachBuffered() kv.BufferedWrites {
 		}
 	}
 	return b
+}
+
+// DetachCommitment is DetachBuffered for the commitment writes. Only the goroutine that writes them may call it, and
+// it must hold the lock that guards the commitment writer's diff.
+func (sd *TemporalMemBatch) DetachCommitment() kv.BufferedWrites {
+	w := sd.domainWriters[kv.CommitmentDomain]
+	if w == nil || sd.hasMergedWriters() {
+		return nil
+	}
+	b := &bufferedWrites{}
+	b.domains[kv.CommitmentDomain] = []*DomainBufferedWriter{w.detach()}
+	return b
+}
+
+func (sd *TemporalMemBatch) hasMergedWriters() bool {
+	sd.rlockAllDomains()
+	defer sd.runlockAllDomains()
+	return sd.unwindToTxNum != 0 || len(sd.pastIIWriters) > 0 || len(sd.preUnwindIIWriters) > 0 ||
+		slices.ContainsFunc(sd.pastDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 }) ||
+		slices.ContainsFunc(sd.preUnwindDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 })
 }
 
 func (sd *TemporalMemBatch) flushDiffSet(_ context.Context, tx kv.RwTx) error {

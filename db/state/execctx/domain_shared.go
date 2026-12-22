@@ -255,9 +255,8 @@ type SharedDomains struct {
 	metrics           kvmetrics.DomainMetrics
 	nonExecMetrics    kvmetrics.DomainMetrics
 
-	bufferedOut   chan<- kv.BufferedWrites
-	bufferedEvery time.Duration
-	bufferedAt    time.Time
+	bufferedOut, commitmentOut handOff
+	bufferedEvery              time.Duration
 
 	commitmentNanos atomic.Int64
 
@@ -1157,28 +1156,54 @@ func (sd *SharedDomains) Close() {
 
 type withDetachBuffered interface {
 	DetachBuffered() kv.BufferedWrites
+	DetachCommitment() kv.BufferedWrites
 }
 
-// SetBufferedOut makes HandOffBuffered send the buffered writes to out, at most once per every. HandOffBuffered never
-// blocks: it skips a hand-off while out is full, so out needs a buffer.
-func (sd *SharedDomains) SetBufferedOut(out chan<- kv.BufferedWrites, every time.Duration) {
-	sd.bufferedOut, sd.bufferedEvery = out, every
+// handOff sends detached writes to out. It is owned by the one goroutine that writes them, so a channel that is not
+// full has room for its send.
+type handOff struct {
+	out chan<- kv.BufferedWrites
+	at  time.Time
 }
 
-// HandOffBuffered detaches the domain and index writes buffered so far and sends them to the SetBufferedOut channel.
-// The exec loop calls it at a block end: it is the goroutine that writes them, so the hand-off needs no lock.
-func (sd *SharedDomains) HandOffBuffered() {
-	if sd.bufferedOut == nil || len(sd.bufferedOut) == cap(sd.bufferedOut) || time.Since(sd.bufferedAt) < sd.bufferedEvery {
+func (h *handOff) send(every time.Duration, detach func() kv.BufferedWrites) {
+	if h.out == nil || len(h.out) == cap(h.out) || time.Since(h.at) < every {
 		return
 	}
+	h.at = time.Now()
+	if b := detach(); b != nil {
+		h.out <- b
+	}
+}
+
+// SetBufferedOut makes HandOffBuffered and HandOffCommitment send the buffered writes to out and commitmentOut, each
+// at most once per every. They never block: they skip a hand-off while the channel is full, so it needs a buffer.
+func (sd *SharedDomains) SetBufferedOut(out, commitmentOut chan<- kv.BufferedWrites, every time.Duration) {
+	sd.bufferedOut, sd.commitmentOut, sd.bufferedEvery = handOff{out: out}, handOff{out: commitmentOut}, every
+}
+
+// HandOffBuffered detaches the domain and index writes buffered so far, except commitment, and sends them to the
+// SetBufferedOut channel. The exec loop calls it at a block end: it is the goroutine that writes them, so the
+// hand-off needs no lock.
+func (sd *SharedDomains) HandOffBuffered() {
+	if mem, ok := sd.mem.(withDetachBuffered); ok {
+		sd.bufferedOut.send(sd.bufferedEvery, mem.DetachBuffered)
+	}
+}
+
+// HandOffCommitment is HandOffBuffered for the commitment writes. The commitment calculator calls it after a block:
+// it is the goroutine that writes them. The exec loop sets the commitment writer's diff, so the detach takes
+// changesetMu.
+func (sd *SharedDomains) HandOffCommitment() {
 	mem, ok := sd.mem.(withDetachBuffered)
 	if !ok {
 		return
 	}
-	sd.bufferedAt = time.Now()
-	if b := mem.DetachBuffered(); b != nil {
-		sd.bufferedOut <- b
-	}
+	sd.commitmentOut.send(sd.bufferedEvery, func() kv.BufferedWrites {
+		sd.changesetMu.Lock()
+		defer sd.changesetMu.Unlock()
+		return mem.DetachCommitment()
+	})
 }
 
 // Flush writes the in-memory batch into tx without committing. It deliberately

@@ -228,7 +228,6 @@ func stageProgress(t *testing.T, db kv.RoDB, stage stages.SyncStage) (progress u
 
 func noPrune(context.Context, kv.RwTx) error { return nil }
 
-// testWrites are handed-off writes: Flush runs flush.
 type testWrites struct {
 	flush  func(kv.RwTx) error
 	closed bool
@@ -245,7 +244,7 @@ func TestStartupWriterCommitsPruneBeforeTheBatch(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	w := startWriter(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
 		return stages.SaveStageProgress(tx, stages.Execution, 1)
-	}, nil)
+	}, handOffs{})
 	// The callbacks run on the writer goroutine, where a failed require would leave commitBatch waiting.
 	var committed uint64
 	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) error {
@@ -270,9 +269,13 @@ func TestStartupWriterFlushesIntoTheBatchTx(t *testing.T) {
 		defer close(flushed)
 		return save(tx)
 	}
-	w := startWriter(t.Context(), db, noPrune, buffered)
+	w := startWriter(t.Context(), db, noPrune, handOffs{buffered: buffered})
 	buffered <- writes
-	<-flushed
+	select {
+	case <-flushed:
+	case err := <-w.done:
+		require.FailNow(t, "the writer ended before the flush", "%v", err)
+	}
 	require.Zero(t, stageProgress(t, db, stages.Execution), "flushed writes stay invisible until the batch commits")
 	var inBatchTx uint64
 	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) (err error) {
@@ -285,19 +288,28 @@ func TestStartupWriterFlushesIntoTheBatchTx(t *testing.T) {
 	require.Equal(t, uint64(7), stageProgress(t, db, stages.Execution))
 }
 
-func TestStartupWriterFlushesTheLastHandOffBeforeTheCommit(t *testing.T) {
+// The writer picks the hand-off or the commit at random when both are ready, so the test runs many batches to reach
+// the commit that comes first.
+func TestStartupWriterFlushesTheLastHandOffsBeforeTheCommit(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	buffered := make(chan kv.BufferedWrites, 1)
-	w := startWriter(t.Context(), db, noPrune, buffered)
-	buffered <- saveExecProgress(7)
-	var inBatchTx uint64
-	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) (err error) {
-		if inBatchTx, err = stages.GetStageProgress(tx, stages.Execution); err != nil {
-			return err
-		}
-		return tx.Commit()
-	}))
-	require.Equal(t, uint64(7), inBatchTx)
+	for batch := uint64(1); batch <= 32; batch++ {
+		buffered, commitment := make(chan kv.BufferedWrites, 1), make(chan kv.BufferedWrites, 1)
+		w := startWriter(t.Context(), db, noPrune, handOffs{buffered: buffered, commitment: commitment})
+		buffered <- saveExecProgress(batch)
+		commitment <- &testWrites{flush: func(tx kv.RwTx) error { return stages.SaveStageProgress(tx, stages.Senders, batch) }}
+		var exec, senders uint64
+		require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) (err error) {
+			if exec, err = stages.GetStageProgress(tx, stages.Execution); err != nil {
+				return err
+			}
+			if senders, err = stages.GetStageProgress(tx, stages.Senders); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}))
+		require.Equal(t, batch, exec, "batch %d", batch)
+		require.Equal(t, batch, senders, "batch %d: the commitment hand-off", batch)
+	}
 }
 
 func TestStartupWriterRollsBackWhenPruneFails(t *testing.T) {
@@ -311,7 +323,7 @@ func TestStartupWriterRollsBackWhenPruneFails(t *testing.T) {
 			return err
 		}
 		return pruneErr
-	}, buffered)
+	}, handOffs{buffered: buffered})
 	var committed bool
 	require.ErrorIs(t, w.commitBatch(func(kv.TemporalRwTx) error {
 		committed = true
@@ -329,7 +341,7 @@ func TestStartupWriterStopCancelsIt(t *testing.T) {
 		close(pruning)
 		<-ctx.Done()
 		return ctx.Err()
-	}, nil)
+	}, handOffs{})
 	<-pruning
 	stopped := make(chan struct{})
 	go func() {
@@ -349,7 +361,7 @@ func TestStartupWriterCommitKeepsBackgroundWorkRunning(t *testing.T) {
 	w := startWriter(t.Context(), db, func(ctx context.Context, _ kv.RwTx) error {
 		pruneCtxErr = ctx.Err
 		return nil
-	}, nil)
+	}, handOffs{})
 	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) error { return tx.Commit() }))
 	require.NoError(t, pruneCtxErr(), "block retirement started by the prune runs on its context")
 }

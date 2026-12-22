@@ -29,18 +29,22 @@ const startupFlushEvery = time.Second
 
 // startupWriter owns the only write tx while a startup batch executes over a read-only tx. It prunes and commits
 // first, so MDBX can reuse the freed pages later. Then it opens the batch's write tx and flushes into it the writes
-// the exec loop hands off on buffered; the batch commits in that tx, once, at its end. MDBX binds a write tx to its
-// OS thread, so the commit runs on the writer's goroutine.
+// that the exec loop and the commitment calculator hand off; the batch commits in that tx, once, at its end. MDBX
+// binds a write tx to its OS thread, so the commit runs on the writer's goroutine.
 type startupWriter struct {
 	commit   chan func(kv.TemporalRwTx) error
 	done     chan error
 	cancel   context.CancelFunc
-	buffered <-chan kv.BufferedWrites
+	handOffs handOffs
 }
 
-func startWriter(ctx context.Context, db kv.TemporalRwDB, prune func(context.Context, kv.RwTx) error, buffered <-chan kv.BufferedWrites) *startupWriter {
+// handOffs are the channels of SharedDomains.SetBufferedOut. Each has one sender, so the writes on one channel flush
+// in the order they were handed off.
+type handOffs struct{ buffered, commitment <-chan kv.BufferedWrites }
+
+func startWriter(ctx context.Context, db kv.TemporalRwDB, prune func(context.Context, kv.RwTx) error, handOffs handOffs) *startupWriter {
 	ctx, cancel := context.WithCancel(ctx)
-	w := &startupWriter{commit: make(chan func(kv.TemporalRwTx) error), done: make(chan error, 1), cancel: cancel, buffered: buffered}
+	w := &startupWriter{commit: make(chan func(kv.TemporalRwTx) error), done: make(chan error, 1), cancel: cancel, handOffs: handOffs}
 	go func() { w.done <- w.run(ctx, db, prune) }()
 	return w
 }
@@ -56,24 +60,37 @@ func (w *startupWriter) run(ctx context.Context, db kv.TemporalRwDB, prune func(
 	defer tx.Rollback()
 	for {
 		select {
-		case b := <-w.buffered:
-			if err := b.Flush(ctx, tx); err != nil {
-				return fmt.Errorf("flush: %w", err)
+		case b := <-w.handOffs.buffered:
+			if err := flush(ctx, tx, b); err != nil {
+				return err
+			}
+		case b := <-w.handOffs.commitment:
+			if err := flush(ctx, tx, b); err != nil {
+				return err
 			}
 		case commit := <-w.commit:
-			// The exec loop is done: writes it handed off last are older than the batch's own.
-			select {
-			case b := <-w.buffered:
-				if err := b.Flush(ctx, tx); err != nil {
-					return fmt.Errorf("flush: %w", err)
+			// The exec loop and the calculator are done: writes they handed off last are older than the batch's own.
+			for _, queued := range []<-chan kv.BufferedWrites{w.handOffs.buffered, w.handOffs.commitment} {
+				select {
+				case b := <-queued:
+					if err := flush(ctx, tx, b); err != nil {
+						return err
+					}
+				default:
 				}
-			default:
 			}
 			return commit(tx)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
+}
+
+func flush(ctx context.Context, tx kv.RwTx, b kv.BufferedWrites) error {
+	if err := b.Flush(ctx, tx); err != nil {
+		return fmt.Errorf("flush: %w", err)
+	}
+	return nil
 }
 
 func pruneAndCommit(ctx context.Context, db kv.TemporalRwDB, prune func(context.Context, kv.RwTx) error) error {
@@ -112,9 +129,11 @@ func (w *startupWriter) stop() {
 
 // dropBuffered closes writes the writer ended without flushing. Call it once the exec loop and the writer are done.
 func (w *startupWriter) dropBuffered() {
-	select {
-	case b := <-w.buffered:
-		b.Close()
-	default:
+	for _, queued := range []<-chan kv.BufferedWrites{w.handOffs.buffered, w.handOffs.commitment} {
+		select {
+		case b := <-queued:
+			b.Close()
+		default:
+		}
 	}
 }

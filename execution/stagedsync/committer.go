@@ -1064,6 +1064,9 @@ func (cc *commitmentCalculator) publish(ctx context.Context, r commitmentResult)
 		!errors.Is(r.err, context.DeadlineExceeded) {
 		cc.logger.Warn("["+cc.logPrefix+"] commitment compute failed", "block", r.blockNum, "txNum", r.txNum, "err", r.err)
 	}
+	if r.err == nil {
+		cc.doms.HandOffCommitment()
+	}
 	select {
 	case cc.out <- r:
 	case <-ctx.Done():

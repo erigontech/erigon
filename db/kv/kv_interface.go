@@ -698,7 +698,7 @@ type TemporalMemBatch interface {
 }
 
 // BufferedWrites are writes detached from a TemporalMemBatch. Flush them before the batch's own Flush: the batch holds
-// newer values.
+// newer values. Flush releases the writes, also when it fails; Close releases writes that are not flushed.
 type BufferedWrites interface {
 	Flush(ctx context.Context, tx RwTx) error
 	Close()
