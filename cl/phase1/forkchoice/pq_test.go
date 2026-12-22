@@ -203,12 +203,10 @@ func TestPayloadAttestationPQUsesHeadForGossipAndVotedBlockForVotes(t *testing.T
 			validator.SetPublicKey(pk)
 			require.NoError(t, s.AddValidator(validator, cfg.MaxEffectiveBalance))
 		}
-		window := solid.NewUint64VectorOfVectors(int(3*cfg.SlotsPerEpoch), 8)
-		committee := window.Get(int(cfg.SlotsPerEpoch + slot))
+		committee := s.GetPtcWindow().Get(int(cfg.SlotsPerEpoch + slot))
 		for _, i := range positions {
 			committee.Set(i, 1)
 		}
-		s.SetPtcWindow(window)
 		return s
 	}
 	voted := newState(slot, 1, 7)

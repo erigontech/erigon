@@ -221,7 +221,6 @@ func TestPayloadVotesAcrossPQ(t *testing.T) {
 				if version == clparams.PQVersion {
 					bits := solid.NewBitVector(tc.before)
 					require.NoError(t, bits.SetBitAt(0, true))
-					block.Block.Body.PayloadAttestations = cltypes.NewBeaconBody(cfg, clparams.HezeVersion).PayloadAttestations
 					block.Block.Body.PayloadAttestations.Append(&cltypes.PayloadAttestation{
 						AggregationBits: bits, Data: &cltypes.PayloadAttestationData{Slot: slot - 1, BeaconBlockRoot: parent},
 					})

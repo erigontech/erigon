@@ -118,10 +118,7 @@ func (f *ForkChoiceStore) applyWirePayloadAttestation(
 		return fmt.Errorf("%w: payload attestation slot %d is after the current slot %d", ErrIgnore, data.Slot, currentSlot)
 	}
 	if firstValidOnly {
-		f.ptcVoteMu.Lock()
-		err := f.claimFirstValidPayloadAttestation(validatorIndex, data.Slot, currentSlot)
-		f.ptcVoteMu.Unlock()
-		if err != nil {
+		if err := f.claimFirstValidPayloadAttestation(validatorIndex, data.Slot, currentSlot); err != nil {
 			return err
 		}
 	}
@@ -139,9 +136,6 @@ type payloadAttestationSeenKey struct {
 	validatorIndex uint64
 }
 
-// claimFirstValidPayloadAttestation records the first valid gossip message from a validator
-// in the store's current or previous slot. The caller must hold ptcVoteMu so that concurrent
-// candidates have one winner.
 func (f *ForkChoiceStore) claimFirstValidPayloadAttestation(validatorIndex, slot, currentSlot uint64) error {
 	if currentSlot > slot && currentSlot-slot > 1 {
 		return fmt.Errorf("%w: payload attestation slot %d is before the previous store slot", ErrIgnore, slot)

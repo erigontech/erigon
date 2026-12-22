@@ -269,7 +269,7 @@ type ForkChoiceStore struct {
 	probabilisticHeadGetter bool
 
 	// [New in Gloas:EIP7732]
-	ptcVoteMu                    sync.Mutex // protects live payload vote updates, paired reads, and first-valid gossip tracking
+	ptcVoteMu                    sync.Mutex
 	payloadTimelinessVote        sync.Map
 	payloadDataAvailabilityVote  sync.Map
 	payloadAttestationSeen       map[payloadAttestationSeenKey]struct{}
