@@ -191,6 +191,7 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 		f.proposerLookahead.Add(blockEpoch, prepared.proposerLookahead)
 	}
 	f.totalActiveBalances.Add(blockRoot, prepared.totalActiveBalance)
+	f.rememberPrePQCommittees(blockRoot, block.ParentRoot, postState, prepared.totalActiveBalance)
 	// Update checkpoints
 	f.updateCheckpoints(prepared.finalityCheckpoints.currentJustifiedCheckpoint, prepared.finalityCheckpoints.finalizedCheckpoint)
 	if prepared.pullupErr != nil {

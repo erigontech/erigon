@@ -22,13 +22,49 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
+
+func TestLightClientUpdatesAcrossPQ(t *testing.T) {
+	_, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := pqConfig()
+	cfg.HezeForkEpoch, cfg.PQForkEpoch = 1, 5
+	cfg.InitializeForkSchedule()
+	h.beaconChainCfg = cfg
+	slot := cfg.PQForkEpoch * cfg.SlotsPerEpoch
+	period := cfg.SyncCommitteePeriod(slot - 1)
+	require.Equal(t, period, cfg.SyncCommitteePeriod(slot))
+	update := cltypes.NewLightClientUpdate(clparams.HezeVersion, cfg)
+	update.SignatureSlot = slot - 1
+	fcu.LCUpdates[period] = update
+	fcu.NewestLCUpdate, fcu.NewestLCFinalityUpdate = update, update
+
+	require.Equal(t, uint64(160), slot)
+	for _, now := range []uint64{slot - 1, slot} {
+		h.ethClock = eth_clock.NewEthereumClockWithNow(0, common.Hash{}, cfg, func() time.Time {
+			return time.Unix(int64(now*cfg.SecondsPerSlot), 0)
+		})
+		require.Equal(t, now, h.ethClock.GetCurrentSlot())
+		want, code := []uint64{slot - 1}, http.StatusOK
+		if now == slot {
+			want, code = []uint64{}, http.StatusNotFound
+		}
+		require.Equal(t, want, fetchLightClientUpdatePeriods(t, h, period, 1))
+		for _, endpoint := range []string{"optimistic_update", "finality_update"} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/light_client/"+endpoint, nil))
+			require.Equal(t, code, rec.Code, endpoint)
+		}
+	}
+}
 
 func TestGetLightClientUpdatesRange(t *testing.T) {
 	_, _, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
