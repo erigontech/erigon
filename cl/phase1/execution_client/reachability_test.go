@@ -133,13 +133,88 @@ func TestReachabilityOldResponseKeepsNewerFailures(t *testing.T) {
 	require.Equal(t, 13*time.Second, r.unreachableFor())
 }
 
+func TestReachabilityResponseClearsOnlyEarlierFailures(t *testing.T) {
+	now := time.Now()
+	at := func(s int) time.Time { return now.Add(time.Duration(s) * time.Second) }
+	early := func(r *reachability) { r.failed(at(50), at(51)) }
+	late := func(r *reachability) { r.failed(at(101), at(102)) }
+	response := func(r *reachability) { r.responded(at(100)) }
+
+	for name, events := range map[string][]func(*reachability){
+		"in order":               {early, response, late},
+		"response recorded last": {early, late, response},
+		"early failure last":     {response, late, early},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var r reachability
+			r.responded(at(0))
+			for _, record := range events {
+				record(&r)
+			}
+			require.Equal(t, time.Second, r.unreachableFor())
+			r.failed(at(112), at(113))
+			require.Equal(t, 12*time.Second, r.unreachableFor())
+		})
+	}
+}
+
+func TestReachabilityLongOutageIsBounded(t *testing.T) {
+	now := time.Now()
+	at := func(s int) time.Time { return now.Add(time.Duration(s) * time.Second) }
+
+	var r reachability
+	for s := range 10 * maxTrackedFailures {
+		r.failed(at(s), at(s+1))
+	}
+	require.Len(t, r.failures, maxTrackedFailures)
+	require.Equal(t, 10*maxTrackedFailures*time.Second, r.unreachableFor())
+
+	r.responded(at(10*maxTrackedFailures - 2))
+	require.Equal(t, 2*time.Second, r.unreachableFor(), "a response recorded late")
+}
+
+func TestReachabilityBoundKeepsOutOfOrderFailure(t *testing.T) {
+	now := time.Now()
+	at := func(s int) time.Time { return now.Add(time.Duration(s) * time.Second) }
+
+	var r reachability
+	r.failed(at(12), at(13))
+	r.failed(at(0), at(14))
+	for range maxTrackedFailures {
+		r.failed(at(12), at(13))
+	}
+	require.Equal(t, 14*time.Second, r.unreachableFor())
+}
+
+func TestRemoteExecutionClientUninstrumentedTransport(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`))
+	}))
+	defer server.Close()
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+
+	for name, transport := range map[string]http.RoundTripper{
+		"custom round tripper": roundTripperFunc(original.RoundTrip),
+		"zero value transport": &http.Transport{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			http.DefaultTransport = transport
+			cc := newTestRemoteClient(t, serverPort(server))
+			require.NoError(t, callEL(t.Context(), cc))
+			require.False(t, cc.IsOffline())
+		})
+	}
+}
+
 func TestReachabilityIgnoresCanceledDial(t *testing.T) {
 	var r reachability
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := r.dialContext((&net.Dialer{}).DialContext)(ctx, "tcp", "127.0.0.1:1")
 	require.ErrorIs(t, err, context.Canceled)
-	require.True(t, r.failStart.IsZero())
+	require.Empty(t, r.failures)
 }
 
 func TestLocalAndUnconfiguredExecutionClientsAreNotOffline(t *testing.T) {

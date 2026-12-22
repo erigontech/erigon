@@ -21,21 +21,42 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 )
 
 type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
+const maxTrackedFailures = 64
+
+type dialFailure struct{ start, end time.Time }
+
+func (f dialFailure) union(other dialFailure) dialFailure {
+	if other.start.Before(f.start) {
+		f.start = other.start
+	}
+	if other.end.After(f.end) {
+		f.end = other.end
+	}
+	return f
+}
+
 // reachability tracks whether the remote EL can be reached. Failures are recorded
 // per dial, not per request, so that a slow or busy EL never counts as one.
 type reachability struct {
-	mu                               sync.Mutex
-	lastResponse, failStart, failEnd time.Time
+	mu           sync.Mutex
+	lastResponse time.Time
+	failures     []dialFailure // started at or after lastResponse
 }
 
-func (r *reachability) transport(base *http.Transport) http.RoundTripper {
-	t := base.Clone()
+// transport returns base as it is when base has no dial function to observe.
+func (r *reachability) transport(base http.RoundTripper) http.RoundTripper {
+	t, ok := base.(*http.Transport)
+	if !ok || t.DialContext == nil {
+		return base
+	}
+	t = t.Clone()
 	t.DialContext = r.dialContext(t.DialContext)
 	return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		resp, err := t.RoundTrip(req)
@@ -63,14 +84,14 @@ func (r *reachability) failed(start, end time.Time) {
 	if start.Before(r.lastResponse) {
 		return
 	}
-	if r.failStart.IsZero() || start.Before(r.failStart) {
-		r.failStart = start
+	if len(r.failures) == maxTrackedFailures {
+		r.failures[1] = r.failures[0].union(r.failures[1])
+		r.failures = slices.Delete(r.failures, 0, 1)
 	}
-	if end.After(r.failEnd) {
-		r.failEnd = end
-	}
+	r.failures = append(r.failures, dialFailure{start, end})
 }
 
+// responded can run after a later failure is recorded, so it drops only the earlier ones.
 func (r *reachability) responded(at time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -78,14 +99,21 @@ func (r *reachability) responded(at time.Time) {
 		return
 	}
 	r.lastResponse = at
-	r.failStart, r.failEnd = time.Time{}, time.Time{}
+	r.failures = slices.DeleteFunc(r.failures, func(f dialFailure) bool { return f.start.Before(at) })
 }
 
 // unreachableFor is measured between observed failures only, never up to now.
 func (r *reachability) unreachableFor() time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.failEnd.Sub(r.failStart)
+	if len(r.failures) == 0 {
+		return 0
+	}
+	outage := r.failures[0]
+	for _, f := range r.failures[1:] {
+		outage = outage.union(f)
+	}
+	return outage.end.Sub(outage.start)
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

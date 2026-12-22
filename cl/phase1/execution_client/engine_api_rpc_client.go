@@ -40,7 +40,7 @@ type EngineAPIRPCClient struct {
 
 func NewEngineAPIRPCClient(jwtSecret []byte, addr string, port int) (*EngineAPIRPCClient, *rpc.Client, error) {
 	reach := &reachability{}
-	roundTripper := jwt.NewHttpRoundTripper(reach.transport(http.DefaultTransport.(*http.Transport)), jwtSecret)
+	roundTripper := jwt.NewHttpRoundTripper(reach.transport(http.DefaultTransport), jwtSecret)
 	httpClient := &http.Client{Timeout: DefaultRPCHTTPTimeout, Transport: roundTripper}
 
 	hasScheme := strings.HasPrefix(addr, "http")
