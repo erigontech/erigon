@@ -210,7 +210,7 @@ func newLockOrderFixtureWithConfig(t *testing.T, slot uint64, engine execution_c
 		beaconCfg.FuluForkEpoch = 0
 		beaconCfg.GloasForkEpoch = 0
 	} else {
-		beaconCfg.GloasForkEpoch = beaconCfg.FuluForkEpoch + 1
+		beaconCfg.GloasForkEpoch = beaconCfg.FuluForkEpoch + 16
 	}
 	beaconCfg.InitializeForkSchedule()
 	genesisTime := uint64(time.Now().Unix()) - slot*beaconCfg.SecondsPerSlot

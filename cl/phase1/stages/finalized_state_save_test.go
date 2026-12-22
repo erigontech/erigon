@@ -18,7 +18,6 @@ package stages
 
 import (
 	"errors"
-	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -425,8 +424,6 @@ func TestPostForkchoiceOperationsContinuesAfterSaveError(t *testing.T) {
 func newForwardSyncCadenceFixture(t *testing.T) (*Cfg, *chainTipBatchForkGraph, *cltypes.SignedBeaconBlock, uint64) {
 	t.Helper()
 	cfg, graph, block, _ := newForwardSyncPersistenceFixture(t)
-	cfg.beaconCfg.GloasForkEpoch = math.MaxUint64
-	cfg.beaconCfg.InitializeForkSchedule()
 	cfg.blockCollector = &gloasCollectorTest{}
 	cfg.dirs = datadir.New(t.TempDir())
 	cadence := cfg.beaconCfg.SlotsPerEpoch * 10
