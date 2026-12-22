@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
@@ -216,7 +217,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	lowestAvailableSlot := a.forkchoiceStore.LowestAvailableSlot()
 	var dependentRoot common.Hash
 	var servedHeadRoot common.Hash
-	var optimistic, useHistory, stallAdvance bool
+	var optimistic, useHistory, stallAdvance, crossesIzar bool
 
 	if err := a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
 		headEpoch := state.Epoch(s)
@@ -236,7 +237,8 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 			return err
 		}
 		dependentRoot = root
-		if stallAdvance {
+		crossesIzar = headEpoch < a.beaconChainCfg.IzarForkEpoch && epoch >= a.beaconChainCfg.IzarForkEpoch
+		if stallAdvance || crossesIzar {
 			return nil
 		}
 		committeeCount := s.CommitteeCount(epoch)
@@ -248,6 +250,13 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		return err
 	}); err != nil {
 		return nil, err
+	}
+	if crossesIzar {
+		resp, err := a.attesterDutiesAcrossIzarUpgrade(servedHeadRoot, idxSet, epoch)
+		if err != nil {
+			return nil, err
+		}
+		return newBeaconResponse(resp).WithOptimistic(optimistic).With("dependent_root", dependentRoot), nil
 	}
 	if stallAdvance {
 		// The store may evict a checkpoint state mid-walk, so resolve the target committees once.
@@ -425,4 +434,46 @@ func historicalDutiesStateGetter(tx kv.Tx, readiness historicalReadiness, cfg *c
 		}
 		return get(table, key)
 	}
+}
+
+// attesterDutiesAcrossIzarUpgrade reads the duties of an epoch at or after the Izar fork from the head state processed
+// to that epoch, because the upgrade exits validators and replaces their keys.
+func (a *ApiHandler) attesterDutiesAcrossIzarUpgrade(headRoot common.Hash, idxSet map[int]struct{}, epoch uint64) ([]attesterDutyResponse, error) {
+	expectedSlot := epoch * a.beaconChainCfg.SlotsPerEpoch
+	var resp []attesterDutyResponse
+	fill := func(s *state.CachingBeaconState) error {
+		committeeCount := s.CommitteeCount(epoch)
+		var err error
+		resp, err = appendEpochAttesterDuties([]attesterDutyResponse{}, idxSet, expectedSlot, a.beaconChainCfg.SlotsPerEpoch,
+			func(slot, committeeIndex uint64) ([]uint32, uint64, error) {
+				committee, err := s.GetBeaconCommitee(slot, committeeIndex)
+				return committee, committeeCount, err
+			})
+		if err != nil {
+			return err
+		}
+		for i := range resp {
+			publicKey, err := s.ValidatorPublicKey(int(resp[i].ValidatorIndex))
+			if err != nil {
+				return err
+			}
+			resp[i].Pubkey = validatorPubkey(publicKey)
+		}
+		return nil
+	}
+	precomputed, err := a.forkchoiceStore.ViewNextEpochState(headRoot, expectedSlot, fill)
+	if err != nil || precomputed {
+		return resp, err
+	}
+	var advanced *state.CachingBeaconState
+	if err := a.forkchoiceStore.ViewStateAtBlockRoot(headRoot, func(s *state.CachingBeaconState) error {
+		advanced, err = a.copyHeadStateForDuties(s)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	if err := transition.DefaultMachine.ProcessSlots(advanced, expectedSlot); err != nil {
+		return nil, err
+	}
+	return resp, fill(advanced)
 }

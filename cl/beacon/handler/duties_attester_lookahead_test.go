@@ -136,6 +136,11 @@ func newAttesterDutiesFixtureWithHead(t *testing.T, version clparams.StateVersio
 	if mutate != nil {
 		mutate(head)
 	}
+	return newAttesterDutiesFixtureForState(t, handler, syncedValue, &cfg, head)
+}
+
+func newAttesterDutiesFixtureForState(t *testing.T, handler *ApiHandler, syncedValue synced_data.SyncedData, cfg *clparams.BeaconChainConfig, head *state.CachingBeaconState) *attesterDutiesFixture {
+	t.Helper()
 	headRoot, err := head.BlockRoot()
 	require.NoError(t, err)
 
@@ -146,7 +151,7 @@ func newAttesterDutiesFixtureWithHead(t *testing.T, version clparams.StateVersio
 	synced := newGatedSyncedData(manager)
 	graph, err := fork_graph.NewForkGraphDisk(head, synced, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
 	require.NoError(t, err)
-	handler.beaconChainCfg = &cfg
+	handler.beaconChainCfg = cfg
 	handler.syncedData = synced
 	store, err := forkchoice.NewForkChoiceStore(
 		handler.ethClock,
