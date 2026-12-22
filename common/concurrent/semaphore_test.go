@@ -37,6 +37,10 @@ func TestSemaphoreTryAcquireIsBounded(t *testing.T) {
 	require.True(t, s.TryAcquire())
 }
 
+func TestNewSemaphoreRejectsNegativePermits(t *testing.T) {
+	require.PanicsWithValue(t, "concurrent: permits < 0", func() { NewSemaphore(-1) })
+}
+
 func TestSemaphoreAcquireWaitsForRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := NewSemaphore(1)

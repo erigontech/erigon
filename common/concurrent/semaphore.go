@@ -43,6 +43,9 @@ type semaphoreShard struct {
 }
 
 func NewSemaphore(permits int64) *Semaphore {
+	if permits < 0 {
+		panic("concurrent: permits < 0")
+	}
 	s := &Semaphore{shards: make([]semaphoreShard, runtime.GOMAXPROCS(0))}
 	n := int64(len(s.shards))
 	for i := range s.shards {
