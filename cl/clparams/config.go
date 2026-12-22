@@ -971,7 +971,7 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 	}
 	stateVersion := Phase0Version
 	for _, forkEpoch := range forkEpochList {
-		if forkEpoch > epoch {
+		if forkEpoch > epoch || forkEpoch == math.MaxUint64 {
 			return stateVersion
 		}
 		stateVersion++
@@ -1053,7 +1053,7 @@ func configForkSchedule(b *BeaconChainConfig) map[common.Bytes4]VersionScheduleE
 	add := func(version ConfigForkVersion, epoch uint64, stateVersion StateVersion) {
 		key := utils.Uint32ToBytes4(uint32(version))
 		// An unscheduled fork that reuses a fork version must not hide the fork that uses it.
-		if _, ok := fvs[key]; ok && epoch == b.FarFutureEpoch {
+		if _, ok := fvs[key]; ok && epoch == math.MaxUint64 {
 			return
 		}
 		fvs[key] = VersionScheduleEntry{epoch, stateVersion}
