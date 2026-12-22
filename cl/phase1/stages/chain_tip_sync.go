@@ -1045,28 +1045,17 @@ func parentEnvelopeNeedsRecovery(child, parent *cltypes.SignedBeaconBlock, store
 // fetchParentEnvelopes batch-fetches execution payload envelopes for the given roots into envelopes.
 func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, validate network.EnvelopeValidator) {
 	remaining := network.FilterReceived(roots, envelopes)
-
-	const maxAttempts = 10
-	for attempt := 0; attempt < maxAttempts && len(remaining) > 0; attempt++ {
-		if ctx.Err() != nil {
-			return
-		}
-		result, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, remaining, validate, nil)
-		for root, envelope := range result {
-			if _, stored := envelopes[root]; !stored {
-				envelopes[root] = envelope
-			}
-		}
-		if err != nil {
-			log.Debug("[chainTipSync] envelope fetch attempt failed", "err", err, "attempt", attempt+1, "remaining", len(remaining))
-		}
-		remaining = network.FilterReceived(remaining, envelopes)
-		if err == nil {
-			break
+	if len(remaining) == 0 {
+		return
+	}
+	result, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, remaining, validate, nil)
+	for root, envelope := range result {
+		if _, stored := envelopes[root]; !stored {
+			envelopes[root] = envelope
 		}
 	}
-	if len(remaining) > 0 {
-		log.Debug("[chainTipSync] some parent envelopes still missing after retries", "missing", len(remaining))
+	if missing := len(network.FilterReceived(remaining, envelopes)); missing > 0 {
+		log.Debug("[chainTipSync] some parent envelopes still missing", "missing", missing, "err", err)
 	}
 }
 
