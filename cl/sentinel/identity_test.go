@@ -20,17 +20,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.uber.org/mock/gomock"
 
-	peerdasstatemock "github.com/erigontech/erigon/cl/das/state/mock_services"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
 func TestIdentityBeforeForkChoiceHasPeerDas(t *testing.T) {
-	stateReader := peerdasstatemock.NewMockPeerDasStateReader(gomock.NewController(t))
-	stateReader.EXPECT().GetAdvertisedCgc().Return(uint64(8)).AnyTimes()
-	stateReader.EXPECT().GetEarliestAvailableSlot().Return(uint64(0)).AnyTimes()
-	sent := newTestSentinel(t, getEthClock(t), nil, nil, stateReader)
+	sent := newTestSentinel(t, getEthClock(t), nil, nil, newMockPeerDasStateReader(t))
 	sent.LocalNode().Set(enr.WithEntry(sent.cfg.NetworkConfig.CgcKey, uint64(8)))
 
 	_, _, _, _, metadata := sent.Identity()

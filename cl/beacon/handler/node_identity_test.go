@@ -63,10 +63,7 @@ func (c identitySentinelClient) Identity(context.Context, *sentinelproto.EmptyMe
 func identityMetadataJSON(t *testing.T, currentEpoch uint64) string {
 	ctrl := gomock.NewController(t)
 	cfg := clparams.MainnetBeaconConfig
-	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
-	cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0
-	cfg.FuluForkEpoch = 10
-	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 10, 11, 12
+	cfg.FuluForkEpoch, cfg.PQForkEpoch = 10, 12
 
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentEpoch().Return(currentEpoch).AnyTimes()
@@ -137,7 +134,6 @@ func testNodeIdentityAtPQ(t *testing.T, pqEpoch uint64) {
 	})
 	ctrl := gomock.NewController(t)
 	reader := das_state_mock.NewMockPeerDasStateReader(ctrl)
-	reader.EXPECT().GetAdvertisedCgc().Return(uint64(8)).AnyTimes()
 	reader.EXPECT().GetEarliestAvailableSlot().Return(uint64(0)).AnyTimes()
 	s, err := sentinel.New(t.Context(), setup, clock, nil, nil, nil, log.New(), nil, nil, reader, pm)
 	require.NoError(t, err)

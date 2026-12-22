@@ -277,9 +277,7 @@ func TestMetadataSnapshotAtPQ(t *testing.T) {
 				node.Delete(enr.WithEntry(netCfg.SyncCommsSubnetKey, nil))
 				return cfg.FuluForkEpoch
 			})
-			das := peerdasstatemock.NewMockPeerDasStateReader(ctrl)
-			das.EXPECT().GetAdvertisedCgc().Return(uint64(8)).AnyTimes()
-			c := &ConsensusHandlers{me: node, netCfg: netCfg, beaconConfig: cfg, ethClock: clock, peerdasStateReader: das}
+			c := &ConsensusHandlers{me: node, netCfg: netCfg, beaconConfig: cfg, ethClock: clock}
 			stream := &envelopeHandlerStream{protocol: protocol.ID(topic)}
 			require.NoError(t, c.metadataHandler(stream))
 			require.Equal(t, []byte{SuccessfulResponsePrefix}, stream.response.Next(1))
@@ -345,11 +343,9 @@ func TestMetadataProtocols(t *testing.T) {
 		return time.Unix(0, 0)
 	}).AnyTimes()
 	cgc := uint64(8)
-	das := peerdasstatemock.NewMockPeerDasStateReader(ctrl)
-	das.EXPECT().GetAdvertisedCgc().Return(cgc).AnyTimes()
 	node := testLocalNode(t)
 	node.Set(enr.WithEntry(netCfg.CgcKey, cgc))
-	c := NewConsensusHandlers(ctx, nil, nil, server, netCfg, node, cfg, clock, nil, nil, nil, nil, das, false, nil)
+	c := NewConsensusHandlers(ctx, nil, nil, server, netCfg, node, cfg, clock, nil, nil, nil, nil, nil, false, nil)
 	c.Start()
 	const v4 = "/eth2/beacon_chain/req/metadata/4/ssz_snappy"
 	open := func(topic string) network.Stream {
