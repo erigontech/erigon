@@ -137,6 +137,7 @@ func TestProcessParentExecutionPayloadPQFork(t *testing.T) {
 		{"builder preregistration", forkSlot - 1, clparams.HezeVersion, "builder", "pre-PQ parent"},
 		{"voluntary exit", forkSlot - 1, clparams.HezeVersion, "exit", "pre-PQ parent"},
 		{"first PQ parent", forkSlot, clparams.PQVersion, "", ""},
+		{"first PQ parent with preregistration", forkSlot, clparams.PQVersion, "validator", ""},
 		{"PQ parent with Heze root", forkSlot, clparams.HezeVersion, "", "does not match"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -156,7 +157,11 @@ func TestProcessParentExecutionPayloadPQFork(t *testing.T) {
 			}
 			switch tc.extra {
 			case "validator":
-				requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{})
+				req := &solid.ValidatorPreregistrationRequest{PubKey: pqKeyA}
+				requests.ValidatorPreregistrations.Append(req)
+				if tc.commit == clparams.PQVersion {
+					parent.ValidatorPreregistrations.Append(req)
+				}
 			case "builder":
 				requests.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{})
 			case "exit":
@@ -174,6 +179,10 @@ func TestProcessParentExecutionPayloadPQFork(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, s.GetExecutionPayloadAvailability().GetBitAt(int(tc.slot)))
 			require.Equal(t, common.Hash{1}, s.GetLatestBlockHash())
+			if tc.extra == "validator" {
+				require.Equal(t, 1, s.GetValidatorPreregistrations().Len())
+				require.Equal(t, pqKeyA, s.GetValidatorPreregistrations().Get(0).PubKey)
+			}
 		})
 	}
 }
