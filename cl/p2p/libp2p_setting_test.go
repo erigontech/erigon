@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/hex"
 	"io"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -154,7 +155,7 @@ func TestGossipSubscriptionFilter(t *testing.T) {
 	t.Parallel()
 	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName("mainnet")
 	require.NoError(t, err)
-	filter := gossipSubscriptionFilter(map[string]clparams.StateVersion{"4a26c58b": clparams.FuluVersion}, gossipTopicNames(networkConfig, beaconConfig))
+	filter := gossipSubscriptionFilter(map[string]clparams.StateVersion{"4a26c58b": clparams.FuluVersion}, networkConfig, beaconConfig)
 	require.True(t, filter.CanSubscribe("/eth2/4a26c58b/beacon_block/ssz_snappy"))
 	require.True(t, filter.CanSubscribe("/eth2/4a26c58b/data_column_sidecar_127/ssz_snappy"))
 	require.True(t, filter.CanSubscribe("/eth2/4a26c58b/beacon_attestation_63/ssz_snappy"))
@@ -176,6 +177,148 @@ func TestGossipSubscriptionFilter(t *testing.T) {
 	require.ErrorIs(t, err, pubsub.ErrTooManySubscriptions)
 }
 
+func TestGossipSubscriptionFilterPQ(t *testing.T) {
+	t.Parallel()
+	network, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0, 0, 1, 5
+	cfg.GasLimitSchedule = nil
+	cfg.BlobSchedule = []clparams.BlobParameters{
+		{Epoch: 3, MaxBlobsPerBlock: 15},
+		{Epoch: 5, MaxBlobsPerBlock: 18},
+		{Epoch: 6, MaxBlobsPerBlock: 21},
+		{Epoch: math.MaxUint64, MaxBlobsPerBlock: 24},
+	}
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: network, BeaconConfig: cfg}, ethClock: clock}
+	digests, err := manager.scheduledForkDigests(cfg)
+	require.NoError(t, err)
+	filter := gossipSubscriptionFilter(digests, network, cfg)
+	for _, epoch := range []uint64{0, 1, 3, 5, 6} {
+		digest, err := clock.ComputeForkDigest(epoch)
+		require.NoError(t, err)
+		check := func(name string, want bool) {
+			t.Helper()
+			topic := gossip.Topic(digest, name)
+			if got := filter.CanSubscribe(topic); got != want {
+				t.Errorf("epoch %d CanSubscribe(%s) = %t, want %t", epoch, topic, got, want)
+			}
+		}
+		for _, name := range []string{
+			gossip.TopicNameBeaconBlock, gossip.TopicNameProposerSlashing, gossip.TopicNameAttesterSlashing,
+			gossip.TopicNameExecutionPayload, gossip.TopicNameExecutionPayloadBid, gossip.TopicNamePayloadAttestation,
+			gossip.TopicNameProposerPreferences, gossip.TopicNameDataColumnSidecar(127),
+		} {
+			check(name, true)
+		}
+		for _, name := range []string{
+			gossip.TopicNameBeaconAggregateAndProof, gossip.TopicNameVoluntaryExit, gossip.TopicNameBlsToExecutionChange,
+			gossip.TopicNameSyncCommitteeContributionAndProof, gossip.TopicNameLightClientFinalityUpdate, gossip.TopicNameLightClientOptimisticUpdate,
+		} {
+			check(name, epoch < 5)
+		}
+		for i := range 4 {
+			check(gossip.TopicNameSyncCommittee(i), epoch < 5)
+		}
+		for i := range uint64(64) {
+			check(gossip.TopicNameBeaconAttestation(i), epoch < 5 || i < 16)
+		}
+	}
+
+	ps := newTestGossipSubForManager(t, manager)
+	active, err := clock.ComputeForkDigest(6)
+	require.NoError(t, err)
+	disabled, err := clock.ComputeForkDigest(math.MaxUint64)
+	require.NoError(t, err)
+	require.NotEqual(t, active, disabled)
+	_, err = ps.Join(gossip.Topic(active, gossip.TopicNameExecutionPayload))
+	require.NoError(t, err)
+	_, err = ps.Join(gossip.Topic(disabled, gossip.TopicNameExecutionPayload))
+	require.ErrorContains(t, err, "subscription filter")
+}
+
+func TestGossipSubscriptionFilterPQSubnetCount(t *testing.T) {
+	t.Parallel()
+	network, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = cfg.FuluForkEpoch+1, cfg.FuluForkEpoch+2, cfg.FuluForkEpoch+3
+	cfg.GasLimitSchedule = nil
+	cfg.BlobSchedule = nil
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: network, BeaconConfig: cfg}, ethClock: clock}
+	for _, count := range []uint64{0, network.AttestationSubnetCount + 1, 1 << 63} {
+		t.Run(strconv.FormatUint(count, 10), func(t *testing.T) {
+			cfg.AttestationSubnetCountPQ = count
+			_, err := manager.pubsubOptions(cfg)
+			require.ErrorContains(t, err, "ATTESTATION_SUBNET_COUNT_PQ")
+		})
+	}
+
+	cfg.AttestationSubnetCountPQ = 8
+	ps := newTestGossipSubForManager(t, manager)
+	heze, err := clock.ComputeForkDigest(cfg.HezeForkEpoch)
+	require.NoError(t, err)
+	pq, err := clock.ComputeForkDigest(cfg.PQForkEpoch)
+	require.NoError(t, err)
+	_, err = ps.Join(gossip.Topic(heze, gossip.TopicNameBeaconAttestation(8)))
+	require.NoError(t, err)
+	_, err = ps.Join(gossip.Topic(pq, gossip.TopicNameBeaconAttestation(7)))
+	require.NoError(t, err)
+	_, err = ps.Join(gossip.Topic(pq, gossip.TopicNameBeaconAttestation(8)))
+	require.ErrorContains(t, err, "subscription filter")
+}
+
+func TestScheduledForkDigestsExcludeMaxUint64(t *testing.T) {
+	t.Parallel()
+	network, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	cfg.FarFutureEpoch = cfg.FuluForkEpoch
+	cfg.AttestationSubnetCountPQ = 0
+	cfg.GasLimitSchedule = nil
+	cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: math.MaxUint64, MaxBlobsPerBlock: 15}}
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+	manager := &p2pManager{cfg: &P2PConfig{NetworkConfig: network, BeaconConfig: cfg}, ethClock: clock}
+	_, err := manager.pubsubOptions(cfg)
+	require.NoError(t, err)
+	digests, err := manager.scheduledForkDigests(cfg)
+	require.NoError(t, err)
+	filter := gossipSubscriptionFilter(digests, network, cfg)
+	active, err := clock.ComputeForkDigest(cfg.FuluForkEpoch)
+	require.NoError(t, err)
+	disabled, err := clock.ComputeForkDigest(math.MaxUint64)
+	require.NoError(t, err)
+	require.NotEqual(t, active, disabled)
+	require.True(t, filter.CanSubscribe(gossip.Topic(active, gossip.TopicNameBeaconBlock)))
+	require.False(t, filter.CanSubscribe(gossip.Topic(disabled, gossip.TopicNameBeaconBlock)))
+}
+
+func TestScheduledForkDigestsKeepSharedBlobDigest(t *testing.T) {
+	t.Parallel()
+	network, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch = cfg.FuluForkEpoch+1, cfg.FuluForkEpoch+2
+	cfg.PQForkVersion = cfg.HezeForkVersion
+	cfg.FarFutureEpoch = cfg.HezeForkEpoch
+	cfg.GasLimitSchedule = nil
+	cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: cfg.HezeForkEpoch + 1, MaxBlobsPerBlock: 15}}
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+	manager := &p2pManager{ethClock: clock}
+	digests, err := manager.scheduledForkDigests(cfg)
+	require.NoError(t, err)
+	active, err := clock.ComputeForkDigest(cfg.HezeForkEpoch + 1)
+	require.NoError(t, err)
+	disabled, err := clock.ComputeForkDigest(math.MaxUint64)
+	require.NoError(t, err)
+	require.Equal(t, active, disabled)
+	filter := gossipSubscriptionFilter(digests, network, cfg)
+	require.True(t, filter.CanSubscribe(gossip.Topic(active, gossip.TopicNameBeaconAggregateAndProof)))
+	heze, err := clock.ComputeForkDigest(cfg.HezeForkEpoch)
+	require.NoError(t, err)
+	require.NotEqual(t, active, heze)
+	require.True(t, filter.CanSubscribe(gossip.Topic(heze, gossip.TopicNameBeaconAggregateAndProof)))
+}
+
 func newTestManager(t *testing.T, network string) *p2pManager {
 	networkConfig, beaconConfig, _, err := clparams.GetConfigsByNetworkName(network)
 	require.NoError(t, err)
@@ -183,11 +326,14 @@ func newTestManager(t *testing.T, network string) *p2pManager {
 }
 
 func newTestGossipSub(t *testing.T, network string) *pubsub.PubSub {
+	return newTestGossipSubForManager(t, newTestManager(t, network))
+}
+
+func newTestGossipSubForManager(t *testing.T, manager *p2pManager) *pubsub.PubSub {
 	mn := mocknet.New()
 	t.Cleanup(func() { require.NoError(t, mn.Close()) })
 	host, err := mn.GenPeer()
 	require.NoError(t, err)
-	manager := newTestManager(t, network)
 	beaconConfig := manager.cfg.BeaconConfig
 	psOpts, err := manager.pubsubOptions(beaconConfig)
 	require.NoError(t, err)
@@ -439,7 +585,7 @@ func TestPubsubHelloSubscriptionsFitPeerLimits(t *testing.T) {
 	for _, epoch := range []uint64{beaconConfig.ElectraForkEpoch, beaconConfig.FuluForkEpoch} {
 		digest, err := manager.ethClock.ComputeForkDigest(epoch)
 		require.NoError(t, err)
-		for _, name := range gossipTopicNames(networkConfig, beaconConfig) {
+		for _, name := range gossipTopicNames(networkConfig, beaconConfig, beaconConfig.GetCurrentStateVersion(epoch)) {
 			topics = append(topics, "/eth2/"+hex.EncodeToString(digest[:])+"/"+name+"/"+gossip.SSZSnappyCodec)
 		}
 	}
