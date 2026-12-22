@@ -17,8 +17,8 @@
 package forkchoice
 
 import (
-	"bytes"
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 
@@ -44,11 +44,7 @@ type invalidTrackingGraph struct {
 
 func (g *invalidTrackingGraph) RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock)) {
 	g.scans++
-	roots := make([]common.Hash, 0, len(g.blocks))
-	for root := range g.blocks {
-		roots = append(roots, root)
-	}
-	slices.SortFunc(roots, func(a, b common.Hash) int { return bytes.Compare(a[:], b[:]) })
+	roots := slices.SortedFunc(maps.Keys(g.blocks), common.Hash.Cmp)
 	if g.descending {
 		slices.Reverse(roots)
 	}
@@ -143,35 +139,31 @@ func TestRetainedScanKeepsJustifiedBlockValid(t *testing.T) {
 }
 
 func TestRetainedScanKeepsAncestorOfJustifiedBlockValid(t *testing.T) {
-	for _, descending := range []bool{false, true} {
-		t.Run(map[bool]string{false: "ascending", true: "descending"}[descending], func(t *testing.T) {
-			testRetainedScanKeepsAncestorOfJustifiedBlockValid(t, descending)
+	for _, name := range []string{"ascending", "descending"} {
+		t.Run(name, func(t *testing.T) {
+			store, graph := invalidAncestorsFixture(t)
+			graph.descending = name == "descending"
+			ancestor, justified := common.Hash{0x20}, common.Hash{0x21}
+			addJustifiedTwinOfBlock2(store, graph, ancestor)
+			child := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
+			child.Block.Slot = 3
+			child.Block.ParentRoot = ancestor
+			addInvalidAncestorsBlock(graph, justified, child)
+			store.justifiedCheckpoint.Store(solid.Checkpoint{Root: justified})
+			for n := range byte(16) {
+				twin := *graph.blocks[common.Hash{2}]
+				block := *twin.Block
+				block.Slot = 4 + uint64(n)
+				twin.Block = &block
+				addInvalidAncestorsBlock(graph, common.Hash{0x30, n}, &twin)
+			}
+
+			store.MarkPayloadInvalid(common.Hash{2}, common.Hash{0xe, 2})
+
+			require.True(t, graph.invalid[common.Hash{0x30}])
+			require.False(t, graph.invalid[ancestor])
 		})
 	}
-}
-
-func testRetainedScanKeepsAncestorOfJustifiedBlockValid(t *testing.T, descending bool) {
-	store, graph := invalidAncestorsFixture(t)
-	graph.descending = descending
-	ancestor, justified := common.Hash{0x20}, common.Hash{0x21}
-	addJustifiedTwinOfBlock2(store, graph, ancestor)
-	child := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
-	child.Block.Slot = 3
-	child.Block.ParentRoot = ancestor
-	addInvalidAncestorsBlock(graph, justified, child)
-	store.justifiedCheckpoint.Store(solid.Checkpoint{Root: justified})
-	for n := range byte(16) {
-		twin := *graph.blocks[common.Hash{2}]
-		block := *twin.Block
-		block.Slot = 4 + uint64(n)
-		twin.Block = &block
-		addInvalidAncestorsBlock(graph, common.Hash{0x30, n}, &twin)
-	}
-
-	store.MarkPayloadInvalid(common.Hash{2}, common.Hash{0xe, 2})
-
-	require.True(t, graph.invalid[common.Hash{0x30}])
-	require.False(t, graph.invalid[ancestor])
 }
 
 func TestInvalidAncestorKeepsSelectedHeadValid(t *testing.T) {
