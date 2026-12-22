@@ -126,7 +126,7 @@ ifeq ($(OS),Linux)
 PROTOC_OS = linux
 endif
 
-PROTOC_VERSION = 36.0
+PROTOC_VERSION = 37.1
 PROTOC_INCLUDE = build/include/google
 PROTO_PATH = node/interfaces
 

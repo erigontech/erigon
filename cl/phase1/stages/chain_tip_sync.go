@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -208,6 +209,11 @@ const (
 	maxChainTipRequestCount   = httpreqresp.MaxResponseChunks/2 - 1
 	ancestorLookupWindow      = 64
 	maxAncestorLookupRequests = 4
+)
+
+var (
+	errAncestorsNotInWindow = errors.New("window does not link the orphan to a known block")
+	errAncestorRequestLimit = errors.New("ancestor lookup request limit reached")
 )
 
 // fetchBlocksFromReqResp requests blocks for a slot range, retrying on error while the context is active.
@@ -417,7 +423,8 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 		return batch.Data
 	}
 	finalizedStart := cfg.forkChoice.FinalizedCheckpoint().Epoch * cfg.beaconCfg.SlotsPerEpoch
-	start := max(max(orphan.Block.Slot, ancestorLookupWindow)-ancestorLookupWindow, finalizedStart+1, cfg.forkChoice.AnchorSlot()+1)
+	floor := max(finalizedStart+1, cfg.forkChoice.AnchorSlot()+1)
+	start := max(max(orphan.Block.Slot, ancestorLookupWindow)-ancestorLookupWindow, floor)
 	if start >= orphan.Block.Slot {
 		return batch.Data
 	}
@@ -430,9 +437,287 @@ func withMissingAncestors(ctx context.Context, cfg *Cfg, batch *peers.PeeredObje
 		if !cfg.safeUpdatePending || ctx.Err() == nil {
 			cfg.ancestorLookupFailedSlot = cfg.ethClock.GetCurrentSlot()
 		}
+		// A capped lookup still has unanswered slots even if the window starts at the floor.
+		if errors.Is(err, errAncestorRequestLimit) || (errors.Is(err, errAncestorsNotInWindow) && start > floor) {
+			recordChainTipGap(cfg, batch.Peer, orphan, start)
+		}
 		return batch.Data
 	}
 	return append(ancestors, batch.Data...)
+}
+
+// A chainTipGap keeps the fork point search and download cursors across ForwardSync parts.
+type chainTipGap struct {
+	parent        common.Hash                                // the block's missing parent
+	slot          uint64                                     // the block's slot
+	peer          string                                     // the peer that served the block
+	need          common.Hash                                // the lowest unknown root on the block's branch while the fork point is searched
+	low           uint64                                     // the searched branch has no unknown block below need from this slot up
+	rest          uint64                                     // the first slot of the unanswered rest of the page below low; zero for a new page
+	page          map[common.Hash]*cltypes.SignedBeaconBlock // the blocks answered so far for the page below low
+	fork          *cltypes.SignedBeaconBlock                 // the lowest unknown block on the branch; nil until it is found
+	next          uint64                                     // the first slot of the next download part
+	retriedHead   bool
+	searchParts   int
+	pendingParts  int
+	flushFails    int // consecutive parts that could not flush their payloads
+	envelopeFails int // the parts that could not recover the fork parent's envelope
+}
+
+// Partial answers from one peer can advance the search without proving a link.
+const chainTipGapSearchParts = 3
+
+// A queued envelope can wait for columns independently of failed fetches.
+const chainTipGapPendingParts = 3
+
+// chainTipGapEnvelopeFails is the number of parts that could not recover the fork parent's envelope, after which a gap
+// ends.
+const chainTipGapEnvelopeFails = 3
+
+// A failed flush leaves the cursor in place. Replaying a known prefix can
+// otherwise keep the gap open indefinitely.
+const chainTipGapFlushFails = 3
+
+const chainTipGapUnlinkedBackoffEpochs = 4
+
+func recordChainTipGap(cfg *Cfg, peer string, orphan *cltypes.SignedBeaconBlock, windowStart uint64) {
+	if chainTipGapOpen(cfg) {
+		return
+	}
+	if cfg.ethClock.GetCurrentSlot() < max(cfg.chainTipGapRetrySlot, cfg.chainTipGapPeerRetrySlot[peer]) {
+		return
+	}
+	log.Info("[chainTipSync] the ancestor lookup window does not link a chain-tip block, recording a gap for forward sync",
+		"orphanSlot", orphan.Block.Slot, "windowStart", windowStart)
+	cfg.chainTipGap = &chainTipGap{
+		parent: orphan.Block.ParentRoot,
+		slot:   orphan.Block.Slot,
+		peer:   peer,
+		need:   orphan.Block.ParentRoot,
+		low:    orphan.Block.Slot,
+	}
+}
+
+// chainTipGapOpen reports whether a recorded chain-tip gap still needs ForwardSync. It ends the gap once fork choice
+// knows the block's parent or the block's slot is finalized.
+func chainTipGapOpen(cfg *Cfg) bool {
+	gap := cfg.chainTipGap
+	if gap == nil {
+		return false
+	}
+	if _, linked := cfg.forkChoice.GetHeader(gap.parent); linked {
+		endChainTipGap(cfg, false)
+		return false
+	}
+	if gap.slot <= cfg.forkChoice.FinalizedCheckpoint().Epoch*cfg.beaconCfg.SlotsPerEpoch {
+		endChainTipGap(cfg, true)
+		return false
+	}
+	return true
+}
+
+// Only the peer that served an unlinked branch waits longer. Spacing gap
+// completions by at least one epoch bounds the map to four peers.
+func endChainTipGap(cfg *Cfg, unlinked bool) {
+	// This gap started at or after the previous deadline, even if the clock moved back.
+	slot := max(cfg.ethClock.GetCurrentSlot(), cfg.chainTipGapRetrySlot)
+	slotsPerEpoch := cfg.beaconCfg.SlotsPerEpoch
+	cfg.chainTipGapRetrySlot = slot + slotsPerEpoch
+	maps.DeleteFunc(cfg.chainTipGapPeerRetrySlot, func(_ string, retry uint64) bool { return retry <= slot })
+	if unlinked {
+		if cfg.chainTipGapPeerRetrySlot == nil {
+			cfg.chainTipGapPeerRetrySlot = make(map[string]uint64)
+		}
+		cfg.chainTipGapPeerRetrySlot[cfg.chainTipGap.peer] = slot + chainTipGapUnlinkedBackoffEpochs*slotsPerEpoch
+	}
+	cfg.chainTipGap = nil
+}
+
+var errChainTipGapNotLinked = errors.New("the branch of the chain-tip gap does not link to fork choice")
+
+// findChainTipGapForkPoint walks the gap's branch down from the block, one range page at a time, until a block's parent
+// is known to fork choice. A peer can answer with only the first blocks of a page, so the blocks of a page are kept and
+// the rest of the page is asked for, until the page holds gap.need, an answer is empty, or an answer reaches the top
+// of the page. Then the page is walked by parent roots. On a consistent chain every block of the page below the branch
+// is then on the walked part, so a block left over means the peer is on another branch. The search state stays in gap
+// when a request fails.
+func findChainTipGapForkPoint(ctx context.Context, cfg *Cfg, gap *chainTipGap) error {
+	floor := max(cfg.forkChoice.FinalizedCheckpoint().Epoch*cfg.beaconCfg.SlotsPerEpoch, cfg.forkChoice.AnchorSlot())
+	for gap.low > floor {
+		pageStart := max(gap.low-min(gap.low, maxChainTipRequestCount), floor)
+		start := max(pageStart, gap.rest)
+		blocks, err := cfg.rpc.SendBeaconBlocksByRangeReqToPeer(ctx, gap.peer, start, gap.low-start)
+		if err != nil {
+			return err
+		}
+		if gap.page == nil {
+			gap.page = make(map[common.Hash]*cltypes.SignedBeaconBlock)
+		}
+		answered := start
+		for _, signed := range blocks {
+			root, err := signed.Block.HashSSZ()
+			if err != nil {
+				return err
+			}
+			gap.page[root] = signed
+			answered = max(answered, signed.Block.Slot+1)
+		}
+		if _, hasNeed := gap.page[gap.need]; !hasNeed && answered > start && answered < gap.low {
+			gap.rest = answered
+			continue
+		}
+		for signed, ok := gap.page[gap.need]; ok; signed, ok = gap.page[gap.need] {
+			block := signed.Block
+			delete(gap.page, gap.need)
+			gap.low = block.Slot
+			if _, known := cfg.forkChoice.GetHeader(block.ParentRoot); known {
+				gap.fork = signed
+				gap.next = block.Slot - 1
+				gap.page = nil
+				return nil
+			}
+			gap.need = block.ParentRoot
+		}
+		for _, signed := range gap.page {
+			return fmt.Errorf("%w: the block at slot %d is on another branch", errChainTipGapNotLinked, signed.Block.Slot)
+		}
+		gap.low, gap.rest = pageStart, 0
+	}
+	return errChainTipGapNotLinked
+}
+
+var errForkParentEnvelopeMissing = errors.New("the envelope of the fork block's parent is missing")
+
+// forkParentEnvelopeMissing reports whether the fork block builds on its parent's payload and the parent's envelope is
+// not stored. The download can start above the parent, so no batch brings that envelope.
+func forkParentEnvelopeMissing(cfg *Cfg, fork *cltypes.SignedBeaconBlock) bool {
+	if cfg.forkChoice.HasEnvelope(common.Hash(fork.Block.ParentRoot)) {
+		return false
+	}
+	roots, _ := determineParentEnvelopeRoots(cfg, []*cltypes.SignedBeaconBlock{fork})
+	return len(roots) > 0
+}
+
+// A download can start above a FULL parent. Recover its envelope before
+// importing the child. Only a non-anchor parent has a block for custody backfill.
+func recoverForkParentEnvelope(partCtx, ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) error {
+	if fork.Block.ParentRoot == cfg.forkChoice.AnchorRoot() {
+		return recoverForkAnchorEnvelope(partCtx, ctx, cfg, fork)
+	}
+	if !forkParentEnvelopeMissing(cfg, fork) {
+		return nil
+	}
+	blocks, roots := []*cltypes.SignedBeaconBlock{fork}, [][32]byte{fork.Block.ParentRoot}
+	checked, _, invalid := admitParentEnvelopeFetches(cfg, blocks, roots, nil)
+	if err := invalid[fork]; err != nil {
+		return err
+	}
+	fetchCtx := partCtx
+	if len(checked) == 0 {
+		var cancel context.CancelFunc
+		fetchCtx, cancel = context.WithTimeout(partCtx, uncheckedEnvelopeFetchBudget(cfg))
+		defer cancel()
+	}
+	root := common.Hash(fork.Block.ParentRoot)
+	received := cfg.forkChoice.HasPendingExecutionPayloadEnvelope(root)
+	if !received {
+		received = fetchAndApplyEnvelopes(fetchCtx, ctx, cfg, roots)
+	}
+	if !cfg.forkChoice.HasEnvelope(root) && cfg.forkChoice.HasPendingExecutionPayloadEnvelope(root) {
+		if parent, ok := cfg.forkChoice.GetBlock(root); ok && cfg.peerDas != nil {
+			if err := cfg.peerDas.SyncColumnDataLater(parent); err != nil {
+				log.Warn("[chainTipSync] failed to schedule fork parent column download", "root", root, "err", err)
+			}
+		}
+		if err := waitForForkParentEnvelope(partCtx, ctx, cfg, root); err != nil {
+			return err
+		}
+	}
+	if forkParentEnvelopeMissing(cfg, fork) {
+		// A local import can fail without leaving a queued copy. In particular,
+		// a retry drops envelopes older than the finalized epoch start.
+		if received {
+			return errForkParentEnvelopePending
+		}
+		return errForkParentEnvelopeMissing
+	}
+	if parent, ok := cfg.forkChoice.GetBlock(root); ok && cfg.peerDas != nil {
+		cfg.peerDas.BackfillCustodyColumns(parent.Block.Slot, parent.Block.Slot)
+	}
+	return nil
+}
+
+// A pending envelope can also be waiting for a local engine verdict.
+// Only confirmed missing columns justify the longer wait for this peer.
+func forkParentColumnsMissing(cfg *Cfg, root common.Hash) bool {
+	parent, ok := cfg.forkChoice.GetBlock(root)
+	if !ok || cfg.peerDas == nil {
+		return false
+	}
+	if commitments := parent.GetBlobKzgCommitments(); commitments == nil || commitments.Len() == 0 {
+		return false
+	}
+	available, err := cfg.peerDas.IsDataAvailable(parent.Block.Slot, root)
+	return err == nil && !available
+}
+
+var errForkParentEnvelopePending = errors.New("fork parent envelope pending")
+
+// Give the column worker time to respond without spending a whole gap part waiting.
+func waitForForkParentEnvelope(partCtx, ctx context.Context, cfg *Cfg, root common.Hash) error {
+	waitCtx, cancel := context.WithTimeout(partCtx, time.Duration(cfg.beaconCfg.SecondsPerSlot)*time.Second)
+	defer cancel()
+	for waitCtx.Err() == nil {
+		next := cfg.forkChoice.RetryPendingExecutionPayloadEnvelope(ctx, root)
+		if next.IsZero() || cfg.forkChoice.HasEnvelope(root) {
+			return nil
+		}
+		_ = common.Sleep(waitCtx, time.Until(next))
+	}
+	if cfg.forkChoice.HasEnvelope(root) {
+		return nil
+	}
+	return errForkParentEnvelopePending
+}
+
+func recoverForkAnchorEnvelope(partCtx, ctx context.Context, cfg *Cfg, fork *cltypes.SignedBeaconBlock) error {
+	var recoveryErr error
+	resolved := ensureAnchorEnvelopeForChild(partCtx, cfg.forkChoice, func(recoveryCtx context.Context) error {
+		recoveryErr = ensureAnchorEnvelopeOnce(recoveryCtx, ctx, cfg, fork)
+		return recoveryErr
+	}, fork)
+	switch {
+	case resolved:
+		return nil
+	case recoveryErr != nil:
+		return fmt.Errorf("%w: %w", errForkParentEnvelopeMissing, recoveryErr)
+	default:
+		return errForkParentEnvelopeMissing
+	}
+}
+
+// A flush error requires replay. On success the collector owns any rows it kept for a later flush.
+func finishChainTipGapPart(cfg *Cfg, gap *chainTipGap, start, reached uint64, flushed, hadParentEnvelope bool) {
+	if !chainTipGapOpen(cfg) {
+		return
+	}
+	// A newly stored envelope is progress even when the first range request ran out of time.
+	if reached == start && !hadParentEnvelope && cfg.forkChoice.HasEnvelope(gap.fork.Block.ParentRoot) {
+		return
+	}
+	if reached <= start || reached >= gap.slot {
+		endChainTipGap(cfg, true)
+		return
+	}
+	if flushed {
+		gap.next = reached
+		gap.flushFails = 0
+		return
+	}
+	gap.flushFails++
+	if gap.flushFails >= chainTipGapFlushFails {
+		endChainTipGap(cfg, true)
+	}
 }
 
 // fetchLinkedAncestors requests slots from start through the slot before the orphan.
@@ -450,7 +735,7 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 			next += count
 			continue
 		case len(blocks) == 0:
-			return nil, fmt.Errorf("empty response, blocks fetched before: %d", len(fetched))
+			return nil, fmt.Errorf("%w: empty response, blocks fetched before: %d", errAncestorsNotInWindow, len(fetched))
 		}
 		fetched = append(fetched, blocks...)
 		if linked, ok := linkedAncestors(cfg, fetched, orphan.Block.ParentRoot); ok {
@@ -459,9 +744,9 @@ func fetchLinkedAncestors(ctx context.Context, cfg *Cfg, peer string, orphan *cl
 		next = blocks[len(blocks)-1].Block.Slot + 1
 	}
 	if next < end {
-		return nil, fmt.Errorf("request cap of %d reached", maxAncestorLookupRequests)
+		return nil, errAncestorRequestLimit
 	}
-	return nil, errors.New("window does not link the orphan to a known block")
+	return nil, errAncestorsNotInWindow
 }
 
 // linkedAncestors returns the blocks that chain by parent root from missing down to a block fork
@@ -566,7 +851,7 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 		blockRoot, _ := block.Block.HashSSZ() // Ignoring error as block would not process if HashSSZ failed
 		var anchorErr error
 		if !ensureAnchorEnvelopeForChild(fetchCtx, cfg.forkChoice, func(recoveryCtx context.Context) error {
-			anchorErr = ensureAnchorEnvelopeOnce(recoveryCtx, cfg, block)
+			anchorErr = ensureAnchorEnvelopeOnce(recoveryCtx, importCtx, cfg, block)
 			return anchorErr
 		}, block) {
 			cause := errAnchorEnvelopeUnavailable
@@ -671,18 +956,19 @@ func (s *importedSlots) requestCustodyBackfill(cfg *Cfg) {
 	}
 }
 
-// fetchAndApplyEnvelopes fetches missing execution payload envelopes from peers and applies them.
-func fetchAndApplyEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte) {
-	envelopes, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), cfg.rpc.BanPeerForInvalidData)
+// fetchAndApplyEnvelopes reports whether any requested envelope reached local import.
+func fetchAndApplyEnvelopes(fetchCtx, ctx context.Context, cfg *Cfg, roots [][32]byte) bool {
+	envelopes, err := network.RequestEnvelopesFrantically(fetchCtx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), cfg.rpc.BanPeerForInvalidData)
 	if err != nil {
 		log.Debug("[chainTipSync] failed to request GLOAS envelopes", "err", err)
-		return
+		return false
 	}
 	for _, env := range envelopes {
 		if err := cfg.forkChoice.OnExecutionPayload(ctx, env, true, canValidateGloasPayloads(cfg)); err != nil {
 			log.Debug("[chainTipSync] failed to apply recovered GLOAS envelope", "beaconBlockRoot", env.Message.BeaconBlockRoot, "err", err)
 		}
 	}
+	return len(envelopes) > 0
 }
 
 // determineParentEnvelopeRoots identifies FULL parent blocks whose envelopes are required.
@@ -919,7 +1205,7 @@ func recoverMissingEnvelopes(ctx context.Context, cfg *Cfg) {
 	missingRoots := nextGloasEnvelopeRecoveryBatch(cfg)
 	if len(missingRoots) > 0 {
 		log.Info("[chainTipSync] envelope recovery: fetching missing envelopes", "count", len(missingRoots))
-		fetchAndApplyEnvelopes(ctx, cfg, missingRoots)
+		fetchAndApplyEnvelopes(ctx, ctx, cfg, missingRoots)
 		finishGloasEnvelopeRecoveryBatch(cfg, missingRoots, isResolved)
 	}
 	advanceGloasEnvelopeRecoveryCursor(cfg, scanRoot, completedScan)
@@ -1065,6 +1351,13 @@ type anchorEnvelopeStore interface {
 
 type anchorEnvelopeRecoverer func(context.Context) error
 
+// A checkpoint can cross the fork on skipped slots. Its state then contains
+// a bid copied from the last inline payload, which has no envelope.
+func anchorBlockPredatesGloas(anchor *state.CachingBeaconState) bool {
+	cfg := anchor.BeaconConfig()
+	return state.GetEpochAtSlot(cfg, anchor.LatestBlockHeader().Slot) < cfg.GloasForkEpoch
+}
+
 // ensureAnchorEnvelopeForChild reports whether the child can proceed to block validation.
 // Only children that build on the anchor's FULL payload require envelope recovery.
 func ensureAnchorEnvelopeForChild(
@@ -1086,14 +1379,19 @@ func ensureAnchorEnvelopeForChild(
 	if envelopeResolved(store, anchorRoot) {
 		return true
 	}
+	var predatesGloas bool
 	var anchorBid *cltypes.ExecutionPayloadBid
 	if err := store.ViewStateAtBlockRoot(anchorRoot, func(s *state.CachingBeaconState) error {
+		predatesGloas = anchorBlockPredatesGloas(s)
 		if bid := s.GetLatestExecutionPayloadBid(); bid != nil {
 			anchorBid = bid.Copy()
 		}
 		return nil
 	}); err != nil {
 		return false
+	}
+	if predatesGloas {
+		return true
 	}
 	childBid := child.Block.Body.GetSignedExecutionPayloadBid()
 	if anchorBid == nil || childBid == nil || childBid.Message == nil {
@@ -1734,7 +2032,7 @@ func retryUnverifiedAnchorPayload(ctx context.Context, cfg *Cfg) {
 	}
 	if !cfg.forkChoice.HasEnvelope(anchorRoot) {
 		if anchorEnvelopeMatches(cfg.gloasHeldAnchor.envelope, anchorRoot) {
-			if err := ensureAnchorEnvelopeOnce(ctx, cfg, nil); err != nil {
+			if err := ensureAnchorEnvelopeOnce(ctx, ctx, cfg, nil); err != nil {
 				log.Warn("[chainTipSync] held anchor envelope not resolved", "anchorRoot", anchorRoot, "err", err)
 			}
 		}

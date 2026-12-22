@@ -151,7 +151,7 @@ func TestPersistedReceiptWithTxNumAsIndex(t *testing.T) {
 			require.NoError(t, err)
 			defer tx.Rollback()
 			for i := range 3 {
-				r, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, i, minTxNum+1+uint64(i), common.Hash{})
+				r, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, i, minTxNum+1+uint64(i), common.Hash{}, base.receiptsGenerator.ReceiptCacheable(m.Ctx, tx, header))
 				require.NoError(t, err)
 				require.Equal(t, i != 1 || tc.served, ok, "transaction %d", i)
 				if ok {
@@ -669,7 +669,10 @@ func TestGetBlockReceiptsByBlockHash(t *testing.T) {
 				return err
 			}
 
-			a, _ := json.Marshal(receiptsFromBlock)
+			a, err := json.Marshal(receiptsFromBlock)
+			if err != nil {
+				return err
+			}
 			assert.JSONEq(t, expect[block.Number.Uint64()], string(a))
 		}
 		return nil
@@ -1202,7 +1205,7 @@ func requirePersistedReceipt(t *testing.T, m *execmoduletester.ExecModuleTester,
 	require.NoError(t, err)
 	txNum, err := base._txNumReader.Min(m.Ctx, tx, 1)
 	require.NoError(t, err)
-	_, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, 0, txNum+1, common.Hash{})
+	_, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, 0, txNum+1, common.Hash{}, base.receiptsGenerator.ReceiptCacheable(m.Ctx, tx, header))
 	require.NoError(t, err)
 	require.True(t, ok)
 }
@@ -1234,6 +1237,11 @@ func TestErigonGetLatestLogsPinsOverlayView(t *testing.T) {
 	})
 	t.Run("eth_getLogs", func(t *testing.T) {
 		got, err := logsOf(newEthApiForTest(base, m.DB, nil, nil).GetLogs(m.Ctx, crit))
+		require.NoError(t, err)
+		require.Len(t, got, 3)
+	})
+	t.Run("erigon_getLogs", func(t *testing.T) {
+		got, err := NewErigonAPI(base, m.DB, nil).GetLogs(m.Ctx, crit)
 		require.NoError(t, err)
 		require.Len(t, got, 3)
 	})
@@ -1296,8 +1304,7 @@ func (r liveCanonicalReader) CanonicalHash(context.Context, kv.Getter, uint64) (
 	return r.hash, true, nil
 }
 
-func TestPersistedReceiptDoesNotCacheReceiptReadFromAnotherFork(t *testing.T) {
-	enableHistoricalRCache(t)
+func TestReceiptCacheableOnlyForBlockCanonicalInView(t *testing.T) {
 	m := newLatestLogsTestChain(t)
 	base, doms, _, _ := newPublishedOverlayTestBase(t, m)
 	tx, err := m.DB.BeginTemporalRo(m.Ctx)
@@ -1305,16 +1312,12 @@ func TestPersistedReceiptDoesNotCacheReceiptReadFromAnotherFork(t *testing.T) {
 	defer tx.Rollback()
 	header, err := base._blockReader.HeaderByNumber(m.Ctx, tx, 1)
 	require.NoError(t, err)
-	txNum, err := base._txNumReader.Min(m.Ctx, tx, 1)
-	require.NoError(t, err)
-	txNum++
 	require.NoError(t, rawdb.WriteCanonicalHash(doms.BlockOverlay(), common.Hash{0xf0}, 1))
+	overlay, _ := base.filters.OverlaySnapshot()
+	require.NotNil(t, overlay)
 
-	_, ok, err := base.receiptsGenerator.PersistedReceipt(m.Ctx, tx, header, 0, txNum, common.Hash{})
-	require.NoError(t, err)
-	require.True(t, ok)
-	_, cached := base.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, 0)
-	require.False(t, cached)
+	require.True(t, base.receiptsGenerator.ReceiptCacheable(m.Ctx, rpchelper.PinToOverlay(tx, nil), header))
+	require.False(t, base.receiptsGenerator.ReceiptCacheable(m.Ctx, rpchelper.PinToOverlay(tx, overlay), header))
 }
 
 func TestGetReceiptChecksCanonicalInReadViewNotLiveBackend(t *testing.T) {

@@ -26,18 +26,19 @@ import (
 // The stage transition function should skip ForwardSync and go directly to ChainTipSync.
 var ErrForwardSyncStale = errors.New("forward sync stale")
 
-// processDownloadedBlockBatches imports blocks and returns the updated download cursor.
-// The caller supplies blocks in ascending slot order. Overlapping requests can include older slots.
-// A retry can return initialProgress even after fork choice has accepted part of the batch.
+// processDownloadedBlockBatches imports blocks and returns the updated download cursor, and the highest slot of a block
+// that fork choice accepted, or zero. The caller supplies blocks in ascending slot order. Overlapping requests can
+// include older slots. A retry can return initialProgress even after fork choice has accepted part of the batch.
 func processDownloadedBlockBatches(
-	ctx context.Context, logger log.Logger, cfg *Cfg, initialProgress uint64, shouldInsert bool,
+	fetchCtx, ctx context.Context, logger log.Logger, cfg *Cfg, initialProgress uint64, shouldInsert bool,
 	blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope,
-) (uint64, error) {
+) (uint64, uint64, error) {
 	progress := initialProgress
+	var imported uint64
 	for _, block := range blocks {
 		blockRoot, err := block.Block.HashSSZ()
 		if err != nil {
-			return progress, fmt.Errorf("failed to hash block: %w", err)
+			return progress, imported, fmt.Errorf("failed to hash block: %w", err)
 		}
 
 		var wasCanonicalBeforeImport bool
@@ -45,7 +46,7 @@ func processDownloadedBlockBatches(
 			_, wasCanonicalBeforeImport, err = beacon_indicies.ReadSignedHeaderByBlockRoot(tx, blockRoot)
 			return err
 		}); err != nil {
-			return progress, fmt.Errorf("failed to read signed header: %w", err)
+			return progress, imported, fmt.Errorf("failed to read signed header: %w", err)
 		}
 
 		// From Bellatrix until Gloas, the collector reads execution payloads from block bodies.
@@ -59,31 +60,34 @@ func processDownloadedBlockBatches(
 				if collectExecution && cfg.pendingBlockWrite != previousWrite {
 					cfg.pendingBlockWrite.collectExecution = true
 				}
-				return progress, fmt.Errorf("%w: persist accepted block: %w", network2.ErrUnattributableProcess, err)
+				if _, accepted := cfg.forkChoice.GetHeader(blockRoot); accepted {
+					imported = max(imported, block.Block.Slot)
+				}
+				return progress, imported, fmt.Errorf("%w: persist accepted block: %w", network2.ErrUnattributableProcess, err)
 			}
 			if errors.Is(err, forkchoice.ErrMissingSegment) {
 				// Retry from the original cursor when the parent state is missing, even if earlier
 				// blocks were accepted. ChainTipSync takes over if retries make no progress.
 				logger.Debug("[Caplin] forward sync missing segment, will retry", "blockSlot", block.Block.Slot)
-				return initialProgress, nil
+				return initialProgress, imported, nil
 			}
 			anchorChild := block.Block.ParentRoot == cfg.forkChoice.AnchorRoot()
 			parentPending := errors.Is(err, forkchoice.ErrParentEnvelopePending)
 			if parentPending && anchorChild {
 				// The sync anchor's envelope is recovered separately from block batches.
-				if recoveryErr := ensureAnchorEnvelopeOnce(ctx, cfg, block); recoveryErr != nil {
+				if recoveryErr := ensureAnchorEnvelopeOnce(fetchCtx, ctx, cfg, block); recoveryErr != nil {
 					logger.Debug("[Caplin] forward sync: anchor envelope recovery failed", "err", recoveryErr)
 				}
 			}
 			parentPayloadFault := parentPending || errors.Is(err, forkchoice.ErrParentPayloadInvalid) || errors.Is(err, forkchoice.ErrParentEnvelopeRejected)
 			if anchorChild && parentPayloadFault && payloadInvalid(cfg.forkChoice, block.Block.ParentRoot) {
 				// The trusted anchor is at fault, not the peer that served its child.
-				return progress, fmt.Errorf("%w: anchor payload is invalid: %w", network2.ErrUnattributableProcess, err)
+				return progress, imported, fmt.Errorf("%w: anchor payload is invalid: %w", network2.ErrUnattributableProcess, err)
 			}
 			if parentPending {
 				// Keep progress from earlier blocks while this child waits for its parent's envelope.
 				logger.Debug("[Caplin] forward sync: parent envelope pending, will retry", "blockSlot", block.Block.Slot)
-				return progress, nil
+				return progress, imported, nil
 			}
 			if errors.Is(err, forkchoice.ErrNotFinalizedDescendant) {
 				// The parent may be missing or on another fork. Skip this block without advancing
@@ -91,7 +95,7 @@ func processDownloadedBlockBatches(
 				logger.Debug("[Caplin] forward sync: block not on finalized chain, skipping", "blockSlot", block.Block.Slot)
 				continue
 			}
-			return progress, fmt.Errorf("bad blocks segment received: %w", err)
+			return progress, imported, fmt.Errorf("bad blocks segment received: %w", err)
 		}
 
 		// Fork choice can ignore a block at or below the finalized checkpoint or sync anchor
@@ -99,6 +103,7 @@ func processDownloadedBlockBatches(
 		_, accepted := cfg.forkChoice.GetHeader(blockRoot)
 		if accepted {
 			progress = max(progress, block.Block.Slot)
+			imported = max(imported, block.Block.Slot)
 		}
 
 		if block.Version() >= clparams.GloasVersion {
@@ -114,12 +119,12 @@ func processDownloadedBlockBatches(
 					if storeErr == nil {
 						storeErr = errors.New("anchor envelope not stored")
 					}
-					return initialProgress, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, storeErr)
+					return initialProgress, imported, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, storeErr)
 				}
 			}
 			if ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
-					return initialProgress, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
+					return initialProgress, imported, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
 				}
 			}
 		}
@@ -131,7 +136,7 @@ func processDownloadedBlockBatches(
 				logger.Warn("[Caplin] Skipping restart checkpoint after state read error", "slot", block.Block.Slot, "root", common.Hash(blockRoot), "err", err)
 			} else if st != nil {
 				if err := cfg.forkChoice.DumpBeaconStateOnDisk(st); err != nil {
-					return progress, fmt.Errorf("%w: failed to dump state: %w", network2.ErrUnattributableProcess, err)
+					return progress, imported, fmt.Errorf("%w: failed to dump state: %w", network2.ErrUnattributableProcess, err)
 				}
 				saveFinalizedStateOnDiskIfNeeded(cfg.forkChoice, cfg.beaconCfg, cfg.dirs, st.Slot(), &cfg.savedFinalizedRoot)
 			}
@@ -141,10 +146,10 @@ func processDownloadedBlockBatches(
 			continue
 		}
 		if err = cfg.blockCollector.AddBlock(block.Block); err != nil {
-			return progress, fmt.Errorf("failed to add block to collector: %w", err)
+			return progress, imported, fmt.Errorf("failed to add block to collector: %w", err)
 		}
 	}
-	return progress, nil
+	return progress, imported, nil
 }
 
 type gloasBlockCollector interface {
@@ -200,31 +205,120 @@ func forwardSyncProgress(chainTipSlot, currentSlot, prevProgress uint64, secsPer
 	return
 }
 
+// maxReorgRange is how far below the highest seen slot ForwardSync starts, to cover reorgs.
+const maxReorgRange = 300
+
+// chainTipGapPartSlots limits requests and waits during gap recovery.
+// Envelope and block imports and the final flush use the stage context.
+const chainTipGapPartSlots = 4
+
+// forwardSyncStartSlot starts maxReorgRange slots below the highest seen slot, but not below the finalized slot or the
+// anchor. A part for a chain-tip gap starts where the gap's download continues.
+func forwardSyncStartSlot(highestSeen, finalizedSlot, anchorSlot uint64, gap *chainTipGap) uint64 {
+	if gap != nil {
+		return max(gap.next, finalizedSlot, anchorSlot)
+	}
+	var start uint64
+	if highestSeen > maxReorgRange {
+		start = highestSeen - maxReorgRange
+	}
+	return max(start, finalizedSlot, anchorSlot)
+}
+
+// chainTipGapPart reports whether the gap is ready to download. A failed envelope
+// fetch leaves the fork point in place for the next part.
+func chainTipGapPart(partCtx, ctx context.Context, logger log.Logger, cfg *Cfg) bool {
+	gap := cfg.chainTipGap
+	gap.retriedHead = false
+	if gap.fork != nil {
+		switch err := recoverForkParentEnvelope(partCtx, ctx, cfg, gap.fork); {
+		case err == nil:
+			return true
+		case errors.Is(err, errForkParentEnvelopePending):
+			gap.pendingParts++
+			if gap.pendingParts >= chainTipGapPendingParts {
+				logger.Info("[Caplin] Forward sync: fork parent envelope still pending", "orphanSlot", gap.slot)
+				endChainTipGap(cfg, forkParentColumnsMissing(cfg, gap.fork.Block.ParentRoot))
+			}
+		case errors.Is(err, errUnexpectedProposerSignature):
+			logger.Info("[Caplin] Forward sync: the fork block of a chain-tip gap has an invalid proposer signature", "orphanSlot", gap.slot)
+			endChainTipGap(cfg, true)
+		default:
+			gap.envelopeFails++
+			if gap.envelopeFails < chainTipGapEnvelopeFails {
+				logger.Debug("[Caplin] Forward sync: a chain-tip gap waits for the envelope of the fork block's parent", "orphanSlot", gap.slot, "err", err)
+				break
+			}
+			logger.Info("[Caplin] Forward sync: the envelope of the fork block's parent of a chain-tip gap stays missing", "orphanSlot", gap.slot, "err", err)
+			// An engine without an answer does not show that the peer served an unlinked branch.
+			endChainTipGap(cfg, !errors.Is(err, forkchoice.ErrNewPayloadNoStatus))
+		}
+		return false
+	}
+	gap.searchParts++
+	low, rest := gap.low, gap.rest
+	err := findChainTipGapForkPoint(partCtx, cfg, gap)
+	switch {
+	case !chainTipGapOpen(cfg):
+	case errors.Is(err, errChainTipGapNotLinked):
+		logger.Info("[Caplin] Forward sync: the chain-tip gap does not link", "orphanSlot", gap.slot, "err", err)
+		endChainTipGap(cfg, true)
+	case gap.fork != nil:
+		logger.Info("[Caplin] Forward sync: found the fork point of a chain-tip gap", "forkSlot", gap.fork.Block.Slot, "orphanSlot", gap.slot)
+	case gap.searchParts >= chainTipGapSearchParts:
+		logger.Info("[Caplin] Forward sync: fork point search limit reached", "orphanSlot", gap.slot)
+		endChainTipGap(cfg, true)
+	case gap.low == low && gap.rest == rest:
+		logger.Info("[Caplin] Forward sync: the fork point search of a chain-tip gap made no progress", "orphanSlot", gap.slot, "err", err)
+		endChainTipGap(cfg, false)
+	default:
+		logger.Debug("[Caplin] Forward sync: the fork point search of a chain-tip gap continues in the next part", "orphanSlot", gap.slot, "err", err)
+	}
+	return false
+}
+
 // forwardSync (MAIN ROUTINE FOR ForwardSync) performs the forward synchronization of beacon blocks.
 func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
+	// Epoch lag can also select ForwardSync while a gap is open.
+	pending := cfg.chainTipGapPartPending
+	cfg.chainTipGapPartPending = false
+	partCtx := ctx
+	var gap *chainTipGap
+	var hadParentEnvelope bool
+	if chainTipGapOpen(cfg) {
+		gap = cfg.chainTipGap
+		if gap.fork != nil {
+			hadParentEnvelope = cfg.forkChoice.HasEnvelope(gap.fork.Block.ParentRoot)
+		}
+		var cancel context.CancelFunc
+		partCtx, cancel = context.WithTimeout(ctx, chainTipGapPartSlots*time.Duration(cfg.beaconCfg.SecondsPerSlot)*time.Second)
+		defer cancel()
+		if !chainTipGapPart(partCtx, ctx, logger, cfg) {
+			return nil
+		}
+	} else if pending {
+		// The selected gap closed before this action started.
+		return nil
+	}
 	var (
 		shouldInsert  = cfg.executionClient != nil && cfg.executionClient.SupportInsertion() // Check if the execution client supports insertion
 		secsPerLog    = 30                                                                   // Interval in seconds for logging progress
 		logTicker     = time.NewTicker(time.Duration(secsPerLog) * time.Second)              // Ticker for logging progress
 		downloader    = network2.NewForwardBeaconDownloader(ctx, cfg.rpc, cfg.beaconCfg)     // Initialize a new forward beacon downloader
 		currentSlot   atomic.Uint64                                                          // Atomic variable to track the current slot
-		startSlot     = cfg.forkChoice.HighestSeen()
-		maxReorgRange = uint64(300) // if node falls too much out of sync, we allow a maximum reorg range of 300 slots
+		finalizedSlot = cfg.forkChoice.FinalizedCheckpoint().Epoch * cfg.beaconCfg.SlotsPerEpoch
 	)
-	// Start forwardsync a little bit behind the highest seen slot (account for potential reorgs)
-	if startSlot < maxReorgRange {
-		startSlot = 0
-	} else {
-		startSlot -= maxReorgRange
-	}
-
-	finalizedSlot := cfg.forkChoice.FinalizedCheckpoint().Epoch * cfg.beaconCfg.SlotsPerEpoch
-	startSlot = max(startSlot, finalizedSlot, cfg.forkChoice.AnchorSlot()) // we cap how low we go with the finalized slot and anchor slot
-
-	// [New in Gloas:EIP7732] Before starting forward sync, try to put the anchor's envelope
-	// on disk if the anchor was a FULL block. Children built on a FULL parent need it for
-	// ProcessParentExecutionPayload; with an external EL that has not answered, they wait.
-	if err := ensureAnchorEnvelopeOnce(ctx, cfg, nil); err != nil {
+	startSlot := forwardSyncStartSlot(cfg.forkChoice.HighestSeen(), finalizedSlot, cfg.forkChoice.AnchorSlot(), gap)
+	var flushErr error
+	minSlot := startSlot
+	if gap != nil {
+		// Keep the cursor below the first block, but exclude its known parent
+		// from overlapping requests that would require its envelope again.
+		minSlot = max(minSlot, gap.fork.Block.Slot)
+		defer func() {
+			finishChainTipGapPart(cfg, gap, startSlot, downloader.GetHighestProcessedSlot(), flushErr == nil, hadParentEnvelope)
+		}()
+	} else if err := ensureAnchorEnvelopeOnce(ctx, ctx, cfg, nil); err != nil {
 		if payloadInvalid(cfg.forkChoice, cfg.forkChoice.AnchorRoot()) {
 			logger.Warn("[Caplin] Anchor payload is invalid", "err", err)
 		} else {
@@ -239,28 +333,25 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 
 	currentSlot.Store(startSlot)
 	downloader.SetHighestProcessedSlot(currentSlot.Load())
-	downloader.SetMinSlot(startSlot)
+	downloader.SetMinSlot(minSlot)
 	downloader.SetCurrentSlotSampler(cfg.ethClock.GetCurrentSlot)
 	downloader.SetLocalEnvelopeSource(func(root common.Hash) *cltypes.SignedExecutionPayloadEnvelope {
 		return localAnchorEnvelope(cfg, root)
 	})
 
 	downloader.SetProcessFunction(func(initialProgress uint64, blocks []*cltypes.SignedBeaconBlock, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope) (uint64, error) {
-		progress, err := processDownloadedBlockBatches(ctx, logger, cfg, initialProgress, shouldInsert, blocks, envelopes)
+		progress, imported, err := processDownloadedBlockBatches(partCtx, ctx, logger, cfg, initialProgress, shouldInsert, blocks, envelopes)
+		// A failing or retried batch can have imported blocks before the downloader's cursor.
+		currentSlot.Store(max(currentSlot.Load(), progress, imported))
 		if err != nil {
 			logger.Warn("[Caplin] Failed to process block batch", "err", err)
 			return progress, err
 		}
-		currentSlot.Store(progress)
-		// Keep peers up to date as we catch up. During replay, the highest-seen root
-		// can belong to a later slot than this batch reached.
+		// Keep peers up to date as we catch up. During a replay, the highest seen block can be later than this batch.
 		if progress > initialProgress {
 			fc := cfg.forkChoice.FinalizedCheckpoint()
-			headRoot := cfg.forkChoice.HighestSeenRoot()
-			if headRoot == (common.Hash{}) {
-				headRoot = fc.Root
-			}
-			if err := cfg.rpc.SetStatus(fc.Root, fc.Epoch, headRoot, progress); err != nil {
+			headRoot, headSlot := highestSeenStatusHead(cfg, fc)
+			if err := cfg.rpc.SetStatus(fc.Root, fc.Epoch, headRoot, headSlot); err != nil {
 				logger.Debug("Could not update status during forward sync", "err", err)
 			}
 		}
@@ -314,25 +405,27 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 
 	// Run the log loop until the highest processed slot reaches the chain tip slot
 	for downloader.GetHighestProcessedSlot() < chainTipSlot {
-		if downloader.RequestMore(ctx) && downloader.ImportHeldGloasTip(ctx, gloasPayloadRetryBudget, importTip) {
+		atGloasTip := downloader.RequestMore(partCtx)
+		if ctx.Err() == nil && partCtx.Err() != nil {
+			break
+		}
+		if atGloasTip && downloader.ImportHeldGloasTip(partCtx, gloasPayloadRetryBudget, importTip) {
 			endedAtTip = true
 			logger.Info("[Caplin] Forward sync ended at a Gloas tip without a successor", "slot", downloader.GetHighestProcessedSlot())
 			break
 		}
 
-		// Detect stale progress: if no new slots processed for staleTimeout, exit.
-		// ChainTipSync will take over using gossip, which works better near the chain tip.
+		// Detect stale progress: if no new slots processed for staleTimeout, exit, so gossip can deliver the blocks.
 		if cur := currentSlot.Load(); cur > lastProgressSlot {
 			lastProgressSlot = cur
 			lastProgressTime = time.Now()
 		} else if time.Since(lastProgressTime) > staleTimeout {
-			logger.Info("[Caplin] Forward sync: no progress, handing off to ChainTipSync",
+			logger.Info("[Caplin] Forward sync: no progress, ending the run",
 				"progress", currentSlot.Load(), "targetSlot", chainTipSlot,
 				"stale", time.Since(lastProgressTime).Round(time.Second))
-			// Before handing off to ChainTipSync, try to set the head state so that
-			// gossip beacon_block messages won't be ignored (Syncing() becomes false).
+			// Set the head state, so that gossip beacon_block messages are not ignored (Syncing() becomes false).
 			setHeadStateFromForkChoice(cfg, logger)
-			// A failing batch does not advance currentSlot, but its earlier blocks were imported.
+			// Fork choice can hold blocks above the run's progress, for example from gossip.
 			requestCustodyBackfill(cfg, startSlot, max(currentSlot.Load(), cfg.forkChoice.HighestSeen()))
 			return ErrForwardSyncStale
 		}
@@ -359,8 +452,8 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 	}
 
 	if shouldInsert && ctx.Err() == nil {
-		if err := cfg.blockCollector.Flush(ctx); err != nil {
-			logger.Warn("[Caplin] Forward sync: failed to flush the block collector", "err", err)
+		if flushErr = cfg.blockCollector.Flush(ctx); flushErr != nil {
+			logger.Warn("[Caplin] Forward sync: failed to flush the block collector", "err", flushErr)
 		}
 	}
 	if endedAtTip {
@@ -475,7 +568,7 @@ func checkAnchorChild(cfg *Cfg, anchorRoot common.Hash, child *cltypes.SignedBea
 // It uses a stored or held envelope, or fetches one through HTTP with P2P fallback.
 // With an external EL, a new envelope is stored only after the EL answers; until then it is held.
 // Calls may be repeated; verified, rejected, or invalidated payloads return early.
-func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.SignedBeaconBlock) error {
+func ensureAnchorEnvelopeOnce(fetchCtx, ctx context.Context, cfg *Cfg, child *cltypes.SignedBeaconBlock) error {
 	anchorSlot := cfg.forkChoice.AnchorSlot()
 	epoch := anchorSlot / cfg.beaconCfg.SlotsPerEpoch
 	if cfg.beaconCfg.GetCurrentStateVersion(epoch) < clparams.GloasVersion {
@@ -490,12 +583,10 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.Sign
 	if status == execution_client.PayloadStatusInvalidated || cfg.forkChoice.IsBlockInvalid(anchorRoot) {
 		return fmt.Errorf("%w: anchor execution payload previously invalidated", forkchoice.ErrInvalidExecutionPayloadEnvelope)
 	}
-	anchorHeader, ok := cfg.forkChoice.GetHeader(anchorRoot)
-	if !ok {
+	if _, ok := cfg.forkChoice.GetHeader(anchorRoot); !ok {
 		log.Debug("[ensureAnchorEnvelopeOnce] anchor header not found, skipping")
 		return nil
 	}
-	_ = anchorHeader
 
 	if cfg.forkChoice.IsPayloadVerified(anchorRoot) {
 		return nil
@@ -517,11 +608,14 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.Sign
 		log.Debug("[ensureAnchorEnvelopeOnce] anchor state not available, skipping", "err", err)
 		return nil
 	}
+	if anchorBlockPredatesGloas(anchorState) {
+		return nil
+	}
 	bid := anchorState.GetLatestExecutionPayloadBid()
 	if bid == nil {
 		return nil
 	}
-	ctx, cancelValidation := context.WithCancelCause(ctx)
+	fetchCtx, cancelValidation := context.WithCancelCause(fetchCtx)
 	defer cancelValidation(nil)
 	validate := func(env *cltypes.SignedExecutionPayloadEnvelope) error {
 		terminal, err := validateAndRecordAnchorEnvelope(cfg, anchorState, anchorRoot, bid, env)
@@ -539,30 +633,35 @@ func ensureAnchorEnvelopeOnce(ctx context.Context, cfg *Cfg, child *cltypes.Sign
 	fromDisk := env != nil
 	if fromDisk {
 		cfg.gloasHeldAnchor = heldAnchorEnvelope{}
-	} else if child != nil {
-		if _, err := childProposerSignature(cfg.beaconCfg, anchorState, child)(); err != nil {
-			return err
+	} else {
+		if child != nil {
+			checked, err := childProposerSignature(cfg.beaconCfg, anchorState, child)()
+			if err != nil {
+				return err
+			}
+			if !checked {
+				var cancel context.CancelFunc
+				fetchCtx, cancel = context.WithTimeout(fetchCtx, uncheckedEnvelopeFetchBudget(cfg))
+				defer cancel()
+			}
 		}
-	}
-	if env == nil {
-		log.Info("[Caplin] Proactively fetching anchor envelope for GLOAS checkpoint sync",
-			"anchorSlot", anchorSlot, "anchorRoot", common.Hash(anchorRoot),
-			"bidBlockHash", bid.BlockHash)
-		// Try HTTP API first (checkpoint sync endpoint), then fall back to P2P.
-		// HTTP is more reliable on devnets with few peers. The checkpoint endpoint
-		// serves the server's current finalized envelope, which can be a newer block
-		// than our local resume anchor; accept it only when its root matches anchorRoot,
-		// otherwise request the anchor's envelope by root over P2P.
-		httpEnv := checkpoint_sync.FetchFinalizedEnvelope(ctx, cfg.beaconCfg, cfg.caplinConfig)
+		httpCtx := fetchCtx
+		if deadline, ok := fetchCtx.Deadline(); ok && child != nil {
+			// Reserve half of the remaining fetch time for the root-specific P2P request.
+			var cancel context.CancelFunc
+			httpCtx, cancel = context.WithTimeout(fetchCtx, time.Until(deadline)/2)
+			defer cancel()
+		}
+		httpEnv := checkpoint_sync.FetchFinalizedEnvelope(httpCtx, cfg.beaconCfg, cfg.caplinConfig)
 		if anchorEnvelopeMatches(httpEnv, anchorRoot) {
 			log.Info("[Caplin] Anchor envelope fetched via HTTP checkpoint sync", "anchorSlot", anchorSlot)
 			env = httpEnv
 		} else {
 			// Fall back to P2P (root-specific request)
 			log.Info("[Caplin] HTTP anchor envelope unavailable or ahead of local anchor, trying P2P...", "anchorSlot", anchorSlot)
-			envMap, err := network2.RequestEnvelopesFrantically(ctx, cfg.rpc, [][32]byte{anchorRoot}, validate, cfg.rpc.BanPeerForInvalidData)
+			envMap, err := network2.RequestEnvelopesFrantically(fetchCtx, cfg.rpc, [][32]byte{anchorRoot}, validate, cfg.rpc.BanPeerForInvalidData)
 			if err != nil {
-				if cause := context.Cause(ctx); cause != nil {
+				if cause := context.Cause(fetchCtx); cause != nil {
 					err = cause
 				}
 				return fmt.Errorf("failed to request anchor envelope: %w", err)

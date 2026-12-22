@@ -25,34 +25,42 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
-func ptcWindowEpochTestTypes(cfg *clparams.BeaconChainConfig, rows map[uint64][]byte) SnapshotTypes {
-	getter := func(slot uint64) ([]byte, []byte, error) {
-		return nil, rows[slot], nil
-	}
-	return SnapshotTypes{
-		KeyValueGetters: map[string]KeyValueGetter{kv.PtcWindowEpochTable: requirePtcWindowEpochRows(cfg, getter)},
+func dumpEpochRowsTestRange(t *testing.T, cfg *clparams.BeaconChainConfig, table string, rows map[uint64][]byte, to uint64) ([]string, error) {
+	t.Helper()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+		for slot, value := range rows {
+			if err := tx.Put(table, base_encoding.Encode64ToBytes4(slot), value); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	types := SnapshotTypes{
+		KeyValueGetters: map[string]KeyValueGetter{table: MakeCaplinStateSnapshotsTypes(db, cfg).KeyValueGetters[table]},
 		Compression:     map[string]bool{},
 	}
-}
-
-func dumpPtcWindowEpochTestRange(t *testing.T, cfg *clparams.BeaconChainConfig, rows map[uint64][]byte, to uint64) []string {
-	t.Helper()
 	dirs := datadir.New(t.TempDir())
 	require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
 	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
-	snapshots := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, ptcWindowEpochTestTypes(cfg, rows), log.New())
+	snapshots := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, types, log.New())
 	t.Cleanup(snapshots.Close)
-	require.NoError(t, snapshots.DumpCaplinState(context.Background(), to, to, 0, dirs, 1, log.LvlDebug, log.New()))
+	if err := snapshots.DumpCaplinState(context.Background(), to, to, 0, dirs, 1, log.LvlDebug, log.New()); err != nil {
+		return nil, err
+	}
 	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*.seg"))
 	require.NoError(t, err)
-	return files
+	return files, nil
 }
 
 func readSegmentWords(t *testing.T, path string) [][]byte {
@@ -73,7 +81,8 @@ func TestDumpPtcWindowEpochSkipsMissingPostForkRow(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.SlotsPerEpoch = 4
 	cfg.GloasForkEpoch = 1
-	files := dumpPtcWindowEpochTestRange(t, &cfg, nil, 8)
+	files, err := dumpEpochRowsTestRange(t, &cfg, kv.PtcWindowEpochTable, nil, 8)
+	require.NoError(t, err)
 	require.Empty(t, files)
 }
 
@@ -82,7 +91,8 @@ func TestDumpPtcWindowEpochWritesExactSparseWords(t *testing.T) {
 	cfg.SlotsPerEpoch = 4
 	cfg.GloasForkEpoch = 1
 	want := []byte("compressed-window")
-	files := dumpPtcWindowEpochTestRange(t, &cfg, map[uint64][]byte{4: want}, 8)
+	files, err := dumpEpochRowsTestRange(t, &cfg, kv.PtcWindowEpochTable, map[uint64][]byte{4: want}, 8)
+	require.NoError(t, err)
 	require.Len(t, files, 1)
 	words := readSegmentWords(t, files[0])
 	require.Len(t, words, 8)
@@ -99,7 +109,17 @@ func TestDumpPtcWindowEpochAllowsEmptyPreForkRange(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.SlotsPerEpoch = 4
 	cfg.GloasForkEpoch = 1
-	files := dumpPtcWindowEpochTestRange(t, &cfg, map[uint64][]byte{0: []byte("ignored"), 1: []byte("also-ignored")}, 4)
+	files, err := dumpEpochRowsTestRange(t, &cfg, kv.PtcWindowEpochTable, map[uint64][]byte{0: []byte("ignored"), 1: []byte("also-ignored")}, 4)
+	require.NoError(t, err)
 	require.Len(t, files, 1)
 	require.Equal(t, [][]byte{[]byte("ignored"), []byte("also-ignored"), nil, nil}, readSegmentWords(t, files[0]))
+}
+
+func TestDumpPtcWindowEpochWritesPreForkRangeWithoutRows(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = 4
+	cfg.GloasForkEpoch = 1
+	files, err := dumpEpochRowsTestRange(t, &cfg, kv.PtcWindowEpochTable, nil, 4)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
 }

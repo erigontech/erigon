@@ -308,6 +308,20 @@ func testEmptySlotFullState(t *testing.T, f *emptySlotFixture) {
 	})
 }
 
+func TestStateAtEmptySlotMissingRandaoMixReturns404(t *testing.T) {
+	const slot = 8300
+	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
+	cfg := f.handler.beaconChainCfg
+	row := base_encoding.Encode64ToBytes4((f.parent.Slot()/cfg.SlotsPerEpoch - 1) * cfg.SlotsPerEpoch)
+	require.NoError(t, f.handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.RandaoMixes, row)
+	}))
+
+	status, out := f.do(t, http.MethodGet, "/eth/v2/debug/beacon/states/"+strconv.FormatUint(slot, 10), nil, "application/octet-stream")
+	require.Equal(t, http.StatusNotFound, status, string(out))
+	require.Contains(t, string(out), "randao mix")
+}
+
 func TestStateAtEmptySlotInsideEpoch(t *testing.T) {
 	const slot = 8300
 	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
@@ -402,6 +416,20 @@ func TestStateAtEmptySlotProposerLookahead(t *testing.T) {
 
 	requireJSONData(t, proposerLookaheadIndices(f.state.GetProposerLookahead()), f.get(t, "/proposer_lookahead").Data)
 	testEmptySlotFullState(t, f)
+}
+
+func TestProposerLookaheadAtEmptySlotMissingRandaoMixReturns404(t *testing.T) {
+	const slot = 8288
+	f := newEmptySlotFixture(t, clparams.ElectraVersion, slot)
+	cfg := f.handler.beaconChainCfg
+	cfg.FuluForkEpoch = slot / cfg.SlotsPerEpoch
+	require.NoError(t, f.handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.IntraRandaoMixes, base_encoding.Encode64ToBytes4(f.parent.Slot()))
+	}))
+
+	status, out := f.do(t, http.MethodGet, f.path("/proposer_lookahead"), nil, "")
+	require.Equal(t, http.StatusNotFound, status, string(out))
+	require.Contains(t, string(out), "randao mix")
 }
 
 func TestEmptySlotResponseFlags(t *testing.T) {

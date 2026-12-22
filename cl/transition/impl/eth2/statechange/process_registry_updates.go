@@ -43,25 +43,25 @@ func ProcessRegistryUpdates(s abstract.BeaconState) error {
 	defer monitor.ObserveElaspedTime(monitor.ProcessRegistryUpdatesTime).End()
 	beaconConfig := s.BeaconConfig()
 	currentEpoch := state.Epoch(s)
+	finalizedEpoch := s.FinalizedCheckpoint().Epoch
 	// start also initializing the activation queue.
 	activationQueue := make([]minimizeQueuedValidator, 0)
 	// Process activation eligibility and ejections.
 	for i, validator := range s.ValidatorSet().All(0, s.ValidatorSet().Length()) {
-		if state.IsValidatorEligibleForActivationQueue(s, validator) {
+		if validator.ActivationEligibilityEpoch() == beaconConfig.FarFutureEpoch && state.IsValidatorEligibleForActivationQueue(s, validator) {
 			if err := s.SetActivationEligibilityEpochForValidatorAtIndex(i, currentEpoch+1); err != nil {
 				return err
 			}
 		}
-		effectivaBalance := validator.EffectiveBalance()
-		if validator.Active(currentEpoch) && effectivaBalance <= beaconConfig.EjectionBalance {
+		if validator.EffectiveBalance() <= beaconConfig.EjectionBalance && validator.Active(currentEpoch) {
 			if err := s.InitiateValidatorExit(uint64(i)); err != nil {
 				return err
 			}
 		}
 		// Insert in the activation queue in case.
 		activationEligibilityEpoch := validator.ActivationEligibilityEpoch()
-		if activationEligibilityEpoch <= s.FinalizedCheckpoint().Epoch &&
-			validator.ActivationEpoch() == s.BeaconConfig().FarFutureEpoch {
+		if activationEligibilityEpoch <= finalizedEpoch &&
+			validator.ActivationEpoch() == beaconConfig.FarFutureEpoch {
 			activationQueue = append(activationQueue, minimizeQueuedValidator{
 				validatorIndex:             uint64(i),
 				activationEligibilityEpoch: activationEligibilityEpoch,
