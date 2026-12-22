@@ -181,6 +181,16 @@ func waitForExecutionEngineToBeFinished(ctx context.Context, cfg *Cfg) (ready bo
 
 	// Loop to check the readiness status
 	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		ready, err := cfg.executionClient.Ready(ctx)
+		if err != nil {
+			return false, err
+		}
+		if ready {
+			return true, nil
+		}
 		select {
 		case <-ctx.Done():
 			// Context canceled or timed out
@@ -189,17 +199,6 @@ func waitForExecutionEngineToBeFinished(ctx context.Context, cfg *Cfg) (ready bo
 			// Timeout reached without the execution engine being ready
 			return false, nil
 		case <-readyInterval.C:
-			// Check the readiness of the execution engine
-			ready, err := cfg.executionClient.Ready(ctx)
-			if err != nil {
-				return false, err
-			}
-			if !ready {
-				// If not ready, continue checking in the next interval
-				continue
-			}
-			// Execution engine is ready
-			return true, nil
 		}
 	}
 }
