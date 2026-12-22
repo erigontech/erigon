@@ -684,6 +684,8 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 	}
 
 	slotLookahead := uint64(8)
+	// The consensus spec keeps the pre-fork topics until two epochs after the fork.
+	const oldForkDigestRetentionEpochs = 2
 	for {
 		// Wait for the next slot tick before checking. Topics registered after a
 		// tick are copied to the upcoming fork digest on a later tick.
@@ -709,7 +711,7 @@ func (g *GossipManager) goCheckForkAndResubscribe(ctx context.Context) {
 
 			// Start goroutine to unsubscribe old topics after delay
 			go func(oldForkDigest string) {
-				timer := time.NewTimer(2 * time.Duration(slotLookahead) * time.Duration(g.beaconConfig.SecondsPerSlot) * time.Second)
+				timer := time.NewTimer(time.Until(g.ethClock.GetSlotTime((epoch + oldForkDigestRetentionEpochs) * g.beaconConfig.SlotsPerEpoch)))
 				defer timer.Stop()
 
 				select {

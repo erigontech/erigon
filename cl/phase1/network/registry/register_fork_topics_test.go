@@ -103,6 +103,7 @@ func newForkTopicsHarness(t *testing.T, firstVersion clparams.StateVersion, star
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentSlot().DoAndReturn(slot.Load).AnyTimes()
 	clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 { return slot.Load() / topicTestSlots }).AnyTimes()
+	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(time.Hour)).AnyTimes()
 	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(s uint64) uint64 { return s / topicTestSlots }).AnyTimes()
 	clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
 		return topicTestDigestAt(epoch), nil
