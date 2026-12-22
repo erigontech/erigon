@@ -800,6 +800,8 @@ func TestFromDBKeepsRowWhenAuthorityReadFails(t *testing.T) {
 			has, err := tx.Has(kv.PoolTransaction, hash[:])
 			require.NoError(t, err)
 			require.True(t, has, "row of sender %x", from)
+			_, known := pool.senders.getID(from)
+			require.Equal(t, pool.byHash[string(hash[:])] != nil, known, "only a sender with a pooled transaction keeps its ID")
 		}
 		return nil
 	}))
@@ -820,6 +822,8 @@ func TestFromDBKeepsFrameRowWhenAuthorityReadFails(t *testing.T) {
 
 	require.NoError(t, pool.fromDB(ctx))
 	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
+	_, known := pool.senders.getID(authority)
+	require.False(t, known, "a sender without a pooled transaction must not keep its ID")
 	_, err := pool.flush(ctx)
 	require.NoError(t, err)
 

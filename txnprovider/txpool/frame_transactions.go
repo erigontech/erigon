@@ -149,6 +149,8 @@ func (p *TxPool) restoreFramesLocked(view kvcache.CacheView, blockNum uint64, tx
 		}
 		if !fromDB || reason != txpoolcfg.ErrGetSenderInfo {
 			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}, false, 0))
+		} else {
+			p.forgetUnusedSenders([]uint64{txn.SenderID})
 		}
 	}
 	return parked

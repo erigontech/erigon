@@ -3863,6 +3863,8 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 	for _, a := range txns {
 		if mt := p.byHash[string(a.txn.IDHash[:])]; mt != nil {
 			mt.announced = false
+		} else if a.reason == txpoolcfg.ErrGetSenderInfo {
+			p.forgetUnusedSenders([]uint64{a.txn.SenderID})
 		}
 	}
 
