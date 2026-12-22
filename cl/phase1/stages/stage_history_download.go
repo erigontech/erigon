@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -138,10 +139,15 @@ func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope
 			return err
 		}
 	}
-	if !signatureVerifiable {
+	signature := envelope.SignatureBytes()
+	if !signatureVerifiable || len(signature) != solid.SignatureSize(block.Version()) {
 		return nil
 	}
-	return beacon_indicies.WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx, block.Block.Slot, common.Hash(blockRoot), envelope.SignatureBytes())
+	stored, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot)
+	if err != nil || (found && len(stored) == len(signature)) {
+		return err
+	}
+	return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, blockRoot, signature)
 }
 
 // clampProgress derives (processed, total) for a backwards download, guarding the
