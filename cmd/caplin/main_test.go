@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,6 +64,31 @@ func TestCaplinEngineStartup(t *testing.T) {
 				Action: runCaplinNode,
 			}
 			require.ErrorContains(t, cmd.Run(t.Context(), args), test.want)
+		})
+	}
+}
+
+func TestCaplinEngineJWTSecret(t *testing.T) {
+	want := []byte("0123456789abcdefghijklmnopqrstuv")
+	encoded := hex.EncodeToString(want)
+	for name, secret := range map[string]string{"plain": encoded, "prefixed": "0x" + encoded + "\n"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "jwt.hex")
+			require.NoError(t, os.WriteFile(path, []byte(secret), 0o600))
+			data, verbosity := utils.DataDirFlag, logging.LogVerbosityFlag
+			engine, jwt := caplinflags.RunEngineAPI, caplinflags.JwtSecret
+			cmd := &cli.Command{
+				Flags: []cli.Flag{&data, &verbosity, &engine, &jwt},
+				Action: func(_ context.Context, cmd *cli.Command) error {
+					cfg, err := caplincli.SetupCaplinCli(cmd)
+					require.NoError(t, err)
+					require.True(t, cfg.RunEngineAPI)
+					require.Equal(t, want, cfg.JwtSecret)
+					return nil
+				},
+			}
+			require.NoError(t, cmd.Run(t.Context(), []string{"caplin", "--datadir=" + dir, "--engine.api", "--engine.api.jwtsecret=" + path}))
 		})
 	}
 }
