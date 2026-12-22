@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 )
@@ -74,7 +75,7 @@ func pqValidatorSSZ(i int) []byte {
 func TestValidatorPQ(t *testing.T) {
 	enc := pqValidatorSSZ(7)
 	v := NewValidatorPQ()
-	require.NoError(t, v.DecodeSSZ(enc, 0))
+	require.NoError(t, v.DecodeSSZ(enc, int(clparams.PQVersion)))
 	require.Equal(t, ValidatorSizePQ, v.EncodingSizeSSZ())
 
 	require.Equal(t, pqBytes40(7), v.XMSSPublicKey())
@@ -139,8 +140,8 @@ func TestValidatorSetPQ(t *testing.T) {
 				return s
 			}
 			decoded, streamed, appended := newSet(), newSet(), newSet()
-			require.NoError(t, decoded.DecodeSSZ(enc, 0))
-			require.NoError(t, streamed.DecodeSSZFrom(bytes.NewReader(enc), len(enc)))
+			require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.PQVersion)))
+			require.NoError(t, streamed.DecodeSSZFrom(bytes.NewReader(enc), len(enc), int(clparams.PQVersion)))
 			for i := range n {
 				appended.Append(Validator(pqValidatorSSZ(i)))
 			}
@@ -163,7 +164,7 @@ func TestValidatorSetPQ(t *testing.T) {
 			mutated := bytes.Clone(enc)
 			binary.LittleEndian.PutUint64(mutated[len(mutated)-16:], 99)
 			fresh := newSet()
-			require.NoError(t, fresh.DecodeSSZ(mutated, 0))
+			require.NoError(t, fresh.DecodeSSZ(mutated, int(clparams.PQVersion)))
 			want, err := fresh.HashSSZProgressive()
 			require.NoError(t, err)
 			got, err := copied.HashSSZProgressive()
@@ -178,11 +179,11 @@ func TestValidatorSetPQ(t *testing.T) {
 func TestValidatorSetPQRejects(t *testing.T) {
 	s := NewValidatorSet(1 << 40)
 	s.SetPQLayout(true)
-	require.Error(t, s.DecodeSSZ(make([]byte, ValidatorSize), 0))
+	require.Error(t, s.DecodeSSZ(make([]byte, ValidatorSize), int(clparams.PQVersion)))
 
 	enc := pqValidatorSSZ(0)
 	enc[120] = 2
-	require.ErrorContains(t, s.DecodeSSZFrom(bytes.NewReader(enc), len(enc)), "slashed byte")
+	require.ErrorContains(t, s.DecodeSSZFrom(bytes.NewReader(enc), len(enc), int(clparams.PQVersion)), "slashed byte")
 }
 
 func TestValidatorSetPQLayoutDropsRecords(t *testing.T) {

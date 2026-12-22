@@ -1025,7 +1025,7 @@ func newValidatorIdentities(validators *solid.ValidatorSet, filter *validatorIde
 	validators.Range(func(i int, v solid.ValidatorView, l int) bool {
 		if !filter.empty() {
 			_, byIndex := filter.indices[uint64(i)]
-			_, byPubkey := filter.pubkeys[common.Bytes48(v.PublicKey())]
+			_, byPubkey := filter.pubkeys[v.PublicKey()]
 			if !byIndex && !byPubkey {
 				return true
 			}

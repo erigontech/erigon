@@ -147,11 +147,13 @@ func (b *BeaconState) ValidatorBalance(index int) (uint64, error) {
 	return b.balances.Get(index), nil
 }
 
-func (b *BeaconState) ValidatorPublicKey(index int) (common.Bytes48, error) {
+// ValidatorPublicKey returns the 48-byte key in the form of solid.Validator.PublicKey.
+func (b *BeaconState) ValidatorPublicKey(index int) ([]byte, error) {
 	if index < 0 || index >= b.validators.Length() {
-		return common.Bytes48{}, ErrInvalidValidatorIndex
+		return nil, ErrInvalidValidatorIndex
 	}
-	return b.validators.Get(index).PublicKey(), nil
+	key := b.validators.Get(index).PublicKey()
+	return key[:], nil
 }
 
 func (b *BeaconState) ValidatorExitEpoch(index int) (uint64, error) {

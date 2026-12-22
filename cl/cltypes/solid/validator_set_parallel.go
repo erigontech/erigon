@@ -1,13 +1,12 @@
 package solid
 
 import (
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
 
 	"github.com/prysmaticlabs/gohashtree"
-
-	"github.com/erigontech/erigon/common/length"
 )
 
 const parallelMinChunks = 64
@@ -86,25 +85,41 @@ func validatorLeaf(elem, out []byte) {
 }
 
 func validatorRoot(validator Validator, out []byte, chunks *[16][32]byte) {
-	leaves := validator.hashLeaves()
-	clear(chunks[:leaves])
-	c := 1
-	if len(validator) == ValidatorSizePQ {
-		hashTwoChunks(chunks[0:], validator[:length.Bytes40])
-		hashTwoChunks(chunks[1:], validator[length.Bytes40:2*length.Bytes40])
-		c = 2
-	} else {
-		hashTwoChunks(chunks[0:], validator[:length.Bytes48])
+	layout, ok := LayoutForRecordLen(len(validator))
+	if !ok {
+		panic(fmt.Sprintf("validator leaf: %v: %d bytes", errUnknownValidatorLen, len(validator)))
 	}
-	t := validator.tail()
-	copy(chunks[c][:], validator[t:t+32])
-	copy(chunks[c+1][:8], validator[t+32:t+40])
-	chunks[c+2][0] = validator[t+40]
-	for i := range 4 {
-		copy(chunks[c+3+i][:8], validator[t+41+i*8:t+49+i*8])
+	count := layout.HashLeafCount()
+	padded := 1
+	for padded < count {
+		padded <<= 1
 	}
-	for n := leaves; n > 1; n /= 2 {
-		if err := gohashtree.Hash(chunks[:n/2], chunks[:n]); err != nil {
+	clear(chunks[:padded])
+	var pos, leaf int
+	hashTwoChunks(chunks[0:], validator[:layout.PubKeySize])
+	pos, leaf = layout.PubKeySize, 1
+	if layout.HasVrfRoot {
+		hashTwoChunks(chunks[leaf:], validator[pos:pos+validatorVrfRootSize])
+		pos, leaf = pos+validatorVrfRootSize, leaf+1
+	}
+	copy(chunks[leaf][:], validator[pos:pos+32])
+	pos, leaf = pos+32, leaf+1
+	copy(chunks[leaf][:8], validator[pos:pos+8])
+	pos, leaf = pos+8, leaf+1
+	chunks[leaf][0] = validator[pos]
+	pos, leaf = pos+1, leaf+1
+	for range 4 {
+		copy(chunks[leaf][:8], validator[pos:pos+8])
+		pos, leaf = pos+8, leaf+1
+	}
+
+	half := padded / 2
+	if err := gohashtree.Hash(chunks[:half], chunks[:padded]); err != nil {
+		panic(err)
+	}
+	for half > 1 {
+		half /= 2
+		if err := gohashtree.Hash(chunks[:half], chunks[:half*2]); err != nil {
 			panic(err)
 		}
 	}

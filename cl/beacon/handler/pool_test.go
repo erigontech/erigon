@@ -2378,7 +2378,7 @@ func TestPoolSyncCommitteesRejectsValidatorOutsideCommittee(t *testing.T) {
 	committee := s.CurrentSyncCommittee().Copy()
 	keys := committee.GetCommittee()
 	for i := range keys {
-		keys[i] = member
+		keys[i] = common.Bytes48(member)
 	}
 	committee.SetCommittee(keys)
 	require.NoError(t, s.SetCurrentSyncCommittee(committee))
@@ -3306,7 +3306,7 @@ func TestPoolSyncCommitteesPublishesTheLastSlotOfAPeriodOnTheNextCommitteeSubnet
 	without := func(committee *solid.SyncCommittee) []common.Bytes48 {
 		keys := committee.GetCommittee()
 		for i := range keys {
-			if keys[i] == publicKey {
+			if keys[i] == common.Bytes48(publicKey) {
 				keys[i] = common.Bytes48{}
 			}
 		}
@@ -3315,7 +3315,7 @@ func TestPoolSyncCommitteesPublishesTheLastSlotOfAPeriodOnTheNextCommitteeSubnet
 	current, next := s.CurrentSyncCommittee().Copy(), s.NextSyncCommittee().Copy()
 	current.SetCommittee(without(current))
 	nextKeys := without(next)
-	nextKeys[cfg.SyncCommitteeSize/cfg.SyncCommitteeSubnetCount] = publicKey // first member of subnet 1
+	nextKeys[cfg.SyncCommitteeSize/cfg.SyncCommitteeSubnetCount] = common.Bytes48(publicKey) // first member of subnet 1
 	next.SetCommittee(nextKeys)
 	require.NoError(t, s.SetCurrentSyncCommittee(current))
 	require.NoError(t, s.SetNextSyncCommittee(next))

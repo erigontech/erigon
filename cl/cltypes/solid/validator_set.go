@@ -63,8 +63,18 @@ func NewValidatorSet(c int) *ValidatorSet {
 	return v
 }
 
-func NewValidatorSetWithLength(c, l int, progressive bool) *ValidatorSet {
+// NewValidatorSetWithSize creates a set whose records use the given layout.
+func NewValidatorSetWithSize(c, recordSize int) *ValidatorSet {
+	if _, ok := LayoutForRecordLen(recordSize); !ok {
+		panic(fmt.Sprintf("unsupported validator record size %d", recordSize))
+	}
 	v := NewValidatorSet(c)
+	v.list.size = recordSize
+	return v
+}
+
+func NewValidatorSetWithLength(c, l int, progressive bool) *ValidatorSet {
+	v := NewValidatorSetWithSize(c, ValidatorSize)
 	v.SetProgressiveHashing(progressive)
 	v.list.reset(l, nil)
 	v.attesterBits = make([]byte, l)
@@ -72,7 +82,9 @@ func NewValidatorSetWithLength(c, l int, progressive bool) *ValidatorSet {
 }
 
 func (v *ValidatorSet) Append(val Validator) {
-	v.checkRecord(val)
+	if len(val) != v.list.elemSize() {
+		panic(fmt.Sprintf("ValidatorSet -- Append: record size %d, want %d", len(val), v.list.elemSize()))
+	}
 	v.list.append(val)
 	if v.phase0Data != nil {
 		v.phase0Data = append(v.phase0Data, Phase0Data{})
@@ -104,7 +116,8 @@ func (v *ValidatorSet) ClearPhase0Data() {
 
 func (v *ValidatorSet) Clone() clonable.Clonable {
 	clone := NewValidatorSet(v.list.limit())
-	clone.list.layout, clone.list.extra = v.list.layout, v.list.extra
+	clone.list.layout = v.list.layout
+	clone.list.size = v.list.size
 	return clone
 }
 
@@ -118,14 +131,14 @@ func (v *ValidatorSet) CopyTo(t *ValidatorSet) {
 	t.attesterBits = append(t.attesterBits[:0], v.attesterBits...)
 }
 
-func (v *ValidatorSet) checkEncodedLen(n int) error {
+func (v *ValidatorSet) checkEncodedLen(n, size int) error {
 	if n < 0 {
 		return fmt.Errorf("negative validator set length %d", n)
 	}
-	if n%v.list.elemSize() > 0 {
+	if n%size > 0 {
 		return ssz.ErrBufferNotRounded
 	}
-	if l := n / v.list.elemSize(); l > v.list.limit() {
+	if l := n / size; l > v.list.limit() {
 		return fmt.Errorf("validator set length exceeds limit: %d > %d", l, v.list.limit())
 	}
 	return nil
@@ -136,38 +149,67 @@ func (v *ValidatorSet) resetDerived() {
 	v.attesterBits = make([]byte, v.list.l)
 }
 
-func (v *ValidatorSet) DecodeSSZ(buf []byte, _ int) error {
-	if err := v.checkEncodedLen(len(buf)); err != nil {
+func (v *ValidatorSet) DecodeSSZ(buf []byte, version int) error {
+	layout, err := LayoutForVersion(version)
+	if err != nil {
 		return err
 	}
+	return v.decodeWithLayout(buf, layout)
+}
+
+func (v *ValidatorSet) decodeWithLayout(buf []byte, layout ValidatorLayout) error {
+	size := layout.RecordSize()
+	if err := v.checkEncodedLen(len(buf), size); err != nil {
+		return err
+	}
+	if err := checkSlashedBooleans(buf, size, 0); err != nil {
+		return err
+	}
+	v.list.size = size
 	v.list.decode(buf)
 	v.resetDerived()
 	return nil
 }
 
-// DecodeSSZFrom decodes exactly n bytes from r straight into chunk storage.
-func (v *ValidatorSet) DecodeSSZFrom(r io.Reader, n int) error {
-	if err := v.checkEncodedLen(n); err != nil {
-		return err
+// checkSlashedBooleans rejects record buffers whose slashed flag is not 0 or 1.
+// from is the index of the first record in buf.
+func checkSlashedBooleans(buf []byte, size, from int) error {
+	offset := size - 33
+	for i := offset; i < len(buf); i += size {
+		if buf[i] > 1 {
+			return fmt.Errorf("validator %d: slashed byte %d is not an SSZ boolean", from+i/size, buf[i])
+		}
 	}
-	var err error
-	size := v.list.elemSize()
-	chunks := v.list.build(v.list.layout, n/size, func(dst []byte, from int) {
-		if err != nil {
-			return
-		}
-		if _, err = io.ReadFull(r, dst); err != nil {
-			return
-		}
-		for i := size - validatorTailSize + 40; i < len(dst); i += size {
-			if dst[i] > 1 {
-				err = fmt.Errorf("validator %d: slashed byte %d is not an SSZ boolean", from+i/size, dst[i])
-				return
-			}
-		}
-	})
+	return nil
+}
+
+// DecodeSSZFrom decodes exactly n bytes from r straight into chunk storage.
+func (v *ValidatorSet) DecodeSSZFrom(r io.Reader, n int, version int) error {
+	layout, err := LayoutForVersion(version)
 	if err != nil {
 		return err
+	}
+	size := layout.RecordSize()
+	if err := v.checkEncodedLen(n, size); err != nil {
+		return err
+	}
+	previous := v.list.size
+	v.list.size = size
+	var readErr error
+	chunks := v.list.build(v.list.layout, n/size, func(dst []byte, from int) {
+		if readErr != nil {
+			return
+		}
+		if _, readErr = io.ReadFull(r, dst); readErr != nil {
+			return
+		}
+		if readErr = checkSlashedBooleans(dst, size, from); readErr != nil {
+			return
+		}
+	})
+	if readErr != nil {
+		v.list.size = previous
+		return readErr
 	}
 	v.list.chunks, v.list.l = chunks, n/size
 	v.list.dropTop()
@@ -229,7 +271,7 @@ func (v *ValidatorSet) hashWithLength() ([32]byte, error) {
 // Unlike CopyTo it does not wait for v's hashing, and v copies a chunk before its next write to it.
 func (v *ValidatorSet) SharingSnapshot() *ValidatorSet {
 	s := &ValidatorSet{}
-	s.list.layout, s.list.extra, s.list.l = v.list.layout, v.list.extra, v.list.l
+	s.list.layout, s.list.l, s.list.size = v.list.layout, v.list.l, v.list.size
 	s.list.chunks = make([]cowSlot, len(v.list.chunks))
 	copy(s.list.chunks, v.list.chunks)
 	s.list.owner.Store(new(cowOwner))
@@ -245,17 +287,25 @@ func (v *ValidatorSet) ShareChunks(ref *ValidatorSet) int {
 
 // SamePubkeys reports whether validators [0, k) have the same public keys in v and ref.
 func (v *ValidatorSet) SamePubkeys(ref *ValidatorSet, k int) bool {
-	if k > v.list.l || k > ref.list.l || v.list.extra != ref.list.extra {
+	if k > v.list.l || k > ref.list.l {
 		return false
 	}
+	vSize, refSize := v.list.elemSize(), ref.list.elemSize()
+	if vSize != refSize {
+		return false
+	}
+	layout, ok := LayoutForRecordLen(vSize)
+	if !ok {
+		return false
+	}
+	keySize := layout.PubKeySize
 	sameLayout := v.list.layout == ref.list.layout
-	n := pubkeySize(v.list.elemSize())
 	for i := 0; i < k; {
 		ci, off := v.list.locate(i)
 		count := min(v.list.layout.chunkLeaves()-off, k-i)
 		if !sameLayout || v.list.chunks[ci].Load() != ref.list.chunks[ci].Load() {
 			for j := i; j < i+count; j++ {
-				if !bytes.Equal(v.list.elem(j)[:n], ref.list.elem(j)[:n]) {
+				if !bytes.Equal(v.list.elem(j)[:keySize], ref.list.elem(j)[:keySize]) {
 					return false
 				}
 			}
@@ -265,6 +315,19 @@ func (v *ValidatorSet) SamePubkeys(ref *ValidatorSet, k int) bool {
 	return true
 }
 
+// SetPQLayout selects the PQ or the BLS validator record. Changing the record drops the validators.
+func (v *ValidatorSet) SetPQLayout(enabled bool) {
+	layout := blsValidatorLayout
+	if enabled {
+		layout = pqValidatorLayout
+	}
+	if v == nil || layout.RecordSize() == v.list.elemSize() {
+		return
+	}
+	v.Clear()
+	v.list.size = layout.RecordSize()
+}
+
 func (v *ValidatorSet) SetProgressiveHashing(enabled bool) {
 	if v == nil {
 		return
@@ -272,32 +335,13 @@ func (v *ValidatorSet) SetProgressiveHashing(enabled bool) {
 	v.list.setProgressive(enabled)
 }
 
-func (v *ValidatorSet) checkRecord(val Validator) {
-	if len(val) != v.list.elemSize() {
-		panic(fmt.Sprintf("ValidatorSet: record of %d bytes in a set of %d-byte records", len(val), v.list.elemSize()))
-	}
-}
-
-// SetPQLayout selects the PQ validator record. Changing the record drops the validators.
-func (v *ValidatorSet) SetPQLayout(enabled bool) {
-	if v == nil {
-		return
-	}
-	extra := 0
-	if enabled {
-		extra = ValidatorSizePQ - ValidatorSize
-	}
-	if extra != v.list.extra {
-		v.Clear()
-		v.list.extra = extra
-	}
-}
-
 func (v *ValidatorSet) Set(idx int, val Validator) {
 	if uint(idx) >= uint(v.list.l) {
 		panic("ValidatorSet -- Set: out of bounds")
 	}
-	v.checkRecord(val)
+	if len(val) != v.list.elemSize() {
+		panic(fmt.Sprintf("ValidatorSet -- Set: record size %d, want %d", len(val), v.list.elemSize()))
+	}
 	copy(v.list.write(idx), val)
 }
 
@@ -484,6 +528,15 @@ func (v *ValidatorSet) UnmarshalJSON(data []byte) error {
 	var validators []Validator
 	if err := json.Unmarshal(data, &validators); err != nil {
 		return err
+	}
+	size := v.list.elemSize()
+	if len(validators) > v.list.limit() {
+		return fmt.Errorf("validator set json: %d validators exceed limit %d", len(validators), v.list.limit())
+	}
+	for i, val := range validators {
+		if len(val) != size {
+			return fmt.Errorf("validator set json: validator %d: record size %d, want %d", i, len(val), size)
+		}
 	}
 	v.Clear()
 	for _, val := range validators {
