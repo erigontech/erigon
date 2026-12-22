@@ -1115,6 +1115,22 @@ func (f *ForkChoiceStore) rememberPrePQCommittees(root, parent common.Hash, st *
 	f.prePQCommittees.Add(root, entry)
 }
 
+func (f *ForkChoiceStore) SyncCommitteeStateSlot(root common.Hash) (uint64, bool) {
+	f.mu.RLock()
+	if st := f.forkGraph.CurrentStateLocked(root); st != nil {
+		defer f.mu.RUnlock()
+		return st.Slot(), st.Version().HasSyncCommittee()
+	}
+	f.mu.RUnlock()
+	graph, ok := f.forkGraph.(interface {
+		SyncCommitteeStateSlot(common.Hash) (uint64, bool)
+	})
+	if !ok {
+		return 0, false
+	}
+	return graph.SyncCommitteeStateSlot(root)
+}
+
 func (f *ForkChoiceStore) PrePQSyncCommittee(root common.Hash, slot uint64, next bool) ([]state.SyncCommitteeMember, uint64) {
 	if f.prePQCommittees == nil {
 		return nil, 0

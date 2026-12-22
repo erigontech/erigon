@@ -614,8 +614,35 @@ func (a *ApiHandler) cachedSyncCommittee(tx kv.Tx, root common.Hash, blockSlot, 
 	return members, balance, nil
 }
 
+func (a *ApiHandler) cachedNamedSyncCommittee(r *http.Request, tx kv.Tx, root common.Hash) ([]state.SyncCommitteeMember, uint64, error) {
+	store, ok := a.forkchoiceStore.(interface {
+		SyncCommitteeStateSlot(common.Hash) (uint64, bool)
+	})
+	if !ok {
+		return nil, 0, nil
+	}
+	slot, ok := store.SyncCommitteeStateSlot(root)
+	if !ok {
+		return nil, 0, nil
+	}
+	if err := a.requireSyncCommittee(slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
+		return nil, 0, err
+	}
+	next, queryErr := a.nextSyncCommitteeRequested(r, slot)
+	members, balance, err := a.cachedSyncCommittee(tx, root, slot, slot, next, false)
+	if err != nil || members == nil {
+		return nil, 0, err
+	}
+	return members, balance, queryErr
+}
+
 func (a *ApiHandler) syncCommitteeAtBlock(r *http.Request, tx kv.Tx, stateID *beaconhttp.SegmentID, root common.Hash, slot uint64, canonical bool) ([]state.SyncCommitteeMember, uint64, error) {
 	named := stateID != nil && (stateID.Head() || stateID.Finalized() || stateID.Justified())
+	if named && canonical {
+		if members, balance, err := a.cachedNamedSyncCommittee(r, tx, root); err != nil || members != nil {
+			return members, balance, err
+		}
+	}
 	var st *state.CachingBeaconState
 	var err error
 	if named {
