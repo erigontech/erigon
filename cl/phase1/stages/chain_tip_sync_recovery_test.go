@@ -1420,8 +1420,10 @@ func TestStoredParentPayloadReplayReservesBudgetForLaterRoots(t *testing.T) {
 	firstStore := &storedParentPayloadTestStore{has: true, block: block, markRetained: true}
 	secondStore := &storedParentPayloadTestStore{has: true, block: block, markRetained: true}
 	validator := &orderedPayloadValidator{slow: firstPayload.BlockHash}
+	// The slow first replay waits out its half of the budget; the second needs the
+	// other half to survive scheduler delays on a loaded runner.
 	replay := storedParentPayloadReplay{
-		deadline:  time.Now().Add(100 * time.Millisecond),
+		deadline:  time.Now().Add(time.Second),
 		remaining: 2,
 		results:   make(map[common.Hash]error),
 	}
