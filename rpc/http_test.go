@@ -620,6 +620,32 @@ func TestHTTPLargeBodyAllocations(t *testing.T) {
 	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(3*len(body)), "bytes allocated for a %d-byte body", len(body))
 }
 
+// TestHTTPTrustedBodyAllocations checks that a server trusting Content-Length reads a large
+// body into one buffer, and one that does not grows it.
+func TestHTTPTrustedBodyAllocations(t *testing.T) {
+	param := strings.Repeat("a", 5*int(smallBodyLimit)+12345)
+	body := `{"jsonrpc":"2.0","id":1,"method":"nosuch_method","params":["` + param + `"]}`
+	for _, trust := range []bool{false, true} {
+		srv := NewServer(1, false, false, false, log.New(), 0)
+		srv.SetTrustContentLength(trust)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("content-type", "application/json")
+		w := httptest.NewRecorder()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		srv.ServeHTTP(w, req)
+		runtime.ReadMemStats(&after)
+		srv.Stop()
+		require.Equal(t, http.StatusOK, w.Code)
+		alloc := after.TotalAlloc - before.TotalAlloc
+		if trust {
+			require.Less(t, alloc, uint64(len(body))*3/2, "trusted")
+		} else {
+			require.Greater(t, alloc, uint64(len(body))*2, "untrusted")
+		}
+	}
+}
+
 // TestReadAllBodyLyingSize checks that a declared size larger than the body does not
 // drive an allocation before the bytes arrive.
 func TestReadAllBodyLyingSize(t *testing.T) {
