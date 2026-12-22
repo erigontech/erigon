@@ -1,6 +1,8 @@
 package statechange
 
 import (
+	"errors"
+
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -8,17 +10,22 @@ import (
 	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/math"
 )
 
 func ProcessPendingDeposits(s abstract.BeaconState) error {
 	defer monitor.ObserveElaspedTime(monitor.ProcessPendingDepositsTime).End()
 
-	var (
-		nextEpoch              = s.Slot()/s.BeaconConfig().SlotsPerEpoch + 1
-		availableForProcessing = s.GetDepositBalanceToConsume() + state.GetActivationExitChurnLimit(s)
-	)
+	nextEpoch := s.Slot()/s.BeaconConfig().SlotsPerEpoch + 1
+	var churnLimit uint64
 	if s.Version() >= clparams.GloasVersion {
-		availableForProcessing = s.GetDepositBalanceToConsume() + state.GetActivationChurnLimit(s)
+		churnLimit = state.GetActivationChurnLimit(s)
+	} else {
+		churnLimit = state.GetActivationExitChurnLimit(s)
+	}
+	availableForProcessing, overflow := math.SafeAdd(s.GetDepositBalanceToConsume(), churnLimit)
+	if overflow {
+		return errors.New("pending deposit churn limit overflow")
 	}
 	var (
 		processAmount       = uint64(0)
@@ -60,12 +67,17 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 			depositToPostpone = append(depositToPostpone, d)
 		default:
 			// Check if deposit fits in the churn, otherwise, do no more deposit processing in this epoch.
-			isChurnLimitReached = processAmount+d.Amount > availableForProcessing
+			nextAmount, overflow := math.SafeAdd(processAmount, d.Amount)
+			if overflow {
+				applyErr = errors.New("pending deposit amount overflow")
+				return false
+			}
+			isChurnLimitReached = nextAmount > availableForProcessing
 			if isChurnLimitReached {
 				return false
 			}
 			// Consume churn and apply deposit.
-			processAmount += d.Amount
+			processAmount = nextAmount
 			if applyErr = applyPendingDeposit(s, d); applyErr != nil {
 				return false
 			}
