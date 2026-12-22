@@ -905,6 +905,20 @@ func TestNamedSyncCommitteeSyncedHeadChanges(t *testing.T) {
 	st, err := store.GetStateAtBlockRoot(first)
 	require.NoError(t, err)
 	require.NotNil(t, st)
+	other, err := store.GetStateAtBlockRoot(second)
+	require.NoError(t, err)
+	require.NotNil(t, other)
+	require.True(t, other.Version().HasSyncCommittee())
+	require.NoError(t, synced.OnHeadStateWithBlockRoot(st, first))
+	slot, ok := store.SyncCommitteeStateSlot(first)
+	require.True(t, ok)
+	require.Equal(t, st.Slot(), slot)
+	head.beforeView = func() {
+		require.NoError(t, synced.OnHeadStateWithBlockRoot(other, second))
+	}
+	_, ok = store.SyncCommitteeStateSlot(first)
+	require.Nil(t, head.beforeView)
+	require.False(t, ok)
 	require.NoError(t, synced.OnHeadStateWithBlockRoot(st, first))
 	h.enableMemoizedHeadState = true
 	tracked := &syncCommitteeStateReads{ForkChoiceStore: store}
