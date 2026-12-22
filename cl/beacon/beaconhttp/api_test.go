@@ -233,7 +233,12 @@ func TestHandleEndpointStateSSZ(t *testing.T) {
 func TestHandleEndpointStateSSZEncodingError(t *testing.T) {
 	st := state.New(&clparams.MainnetBeaconConfig)
 	st.SetVersion(clparams.FuluVersion)
-	st.SetLatestExecutionPayloadHeader(nil)
+	// A recovered nil dereference can crash Windows test binaries (golang/go#81238),
+	// so the encoder fails with a software panic: the extra data has no backing array.
+	header := cltypes.NewEth1Header(clparams.FuluVersion)
+	header.Extra = &solid.ExtraData{}
+	header.Extra.SetBytes([]byte{1})
+	st.SetLatestExecutionPayloadHeader(header)
 	h := HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*BeaconResponse, error) {
 		return NewBeaconResponse(st), nil
 	})
