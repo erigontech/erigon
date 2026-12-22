@@ -370,6 +370,9 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	// The block can be imported while this waits for the head state.
 	if !blockHeaderOK {
 		blockHeader, blockHeaderOK = a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
+		if blockHeaderOK && committeeIndex >= a.beaconCfg.MaxCommitteesPerSlot {
+			return errCommitteeIndexOutOfRange
+		}
 	}
 	// [IGNORE] The block being voted for (aggregate.data.beacon_block_root) has been seen (via both gossip and non-gossip sources) (a client MAY queue aggregates for processing once block is retrieved).
 	// Checked before the finalized ancestor, which an unknown block always fails.

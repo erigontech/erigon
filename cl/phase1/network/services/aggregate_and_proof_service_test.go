@@ -2309,6 +2309,7 @@ func TestAggregateAndProofFromAPIOutsideGossipSlotWindow(t *testing.T) {
 // headViewArrivalForkChoice imports the late block while the service reads the head state.
 type headViewArrivalForkChoice struct {
 	*lateBlockForkChoice
+	committeeComputed bool
 }
 
 func (f *headViewArrivalForkChoice) HighestSeen() uint64 {
@@ -2316,24 +2317,35 @@ func (f *headViewArrivalForkChoice) HighestSeen() uint64 {
 	return f.lateBlockForkChoice.HighestSeen()
 }
 
+func (f *headViewArrivalForkChoice) HeadStateHasTargetShuffling(headState *state.CachingBeaconState, headRoot common.Hash, target solid.Checkpoint) bool {
+	f.committeeComputed = true
+	return f.lateBlockForkChoice.HeadStateHasTargetShuffling(headState, headRoot, target)
+}
+
 func TestAggregateAndProofBlockArrivesDuringHeadStateView(t *testing.T) {
-	cfg := forkBoundaryConfig(clparams.GloasVersion)
 	for _, tc := range []struct {
 		name           string
+		fork           clparams.StateVersion
 		committeeIndex int
 		wantErr        error
 	}{
-		{name: "valid index"},
-		{name: "first invalid index", committeeIndex: 1, wantErr: errCommitteeIndexOutOfRange},
+		{name: "valid index", fork: clparams.GloasVersion},
+		{name: "first invalid index", fork: clparams.GloasVersion, committeeIndex: 1, wantErr: errCommitteeIndexOutOfRange},
+		{name: "index above protocol limit", fork: clparams.DenebVersion, committeeIndex: 64, wantErr: errCommitteeIndexOutOfRange},
 	} {
 		for _, immediate := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/immediate=%t", tc.name, immediate), func(t *testing.T) {
+				cfg := forkBoundaryConfig(tc.fork)
 				agg, s := getAggregateAndProofAndState()
 				agg.ImmediateProcess = immediate
 				aggregate := agg.SignedAggregateAndProof.Message.Aggregate
 				data := aggregate.Data
-				aggregate.CommitteeBits = solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
-				require.NoError(t, aggregate.CommitteeBits.SetBitAt(tc.committeeIndex, true))
+				if tc.fork >= clparams.ElectraVersion {
+					aggregate.CommitteeBits = solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+					require.NoError(t, aggregate.CommitteeBits.SetBitAt(tc.committeeIndex, true))
+				} else {
+					data.CommitteeIndex = uint64(tc.committeeIndex)
+				}
 
 				service, sd, fcu := setupAggregateAndProofTestWithConfig(t, &cfg)
 				impl := service.(*aggregateAndProofServiceImpl)
@@ -2342,12 +2354,14 @@ func TestAggregateAndProofBlockArrivesDuringHeadStateView(t *testing.T) {
 				fcu.Ancestors[s.FinalizedCheckpoint().Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 				fcu.Ancestors[data.Target.Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
 				fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
-				impl.forkchoiceStore = &headViewArrivalForkChoice{&lateBlockForkChoice{ForkChoiceStorageMock: fcu, root: data.BeaconBlockRoot}}
+				fc := &headViewArrivalForkChoice{lateBlockForkChoice: &lateBlockForkChoice{ForkChoiceStorageMock: fcu, root: data.BeaconBlockRoot}}
+				impl.forkchoiceStore = fc
 
 				err := service.ProcessMessage(t.Context(), nil, agg)
 				require.ErrorIs(t, err, tc.wantErr)
 				require.NotErrorIs(t, err, ErrIgnore)
 				require.Empty(t, impl.awaitingBlock.byRoot)
+				require.Equal(t, uint64(tc.committeeIndex) < cfg.MaxCommitteesPerSlot, fc.committeeComputed)
 			})
 		}
 	}
