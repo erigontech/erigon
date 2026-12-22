@@ -3,6 +3,7 @@ package bls
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	blst "github.com/supranational/blst/bindings/go"
 )
@@ -48,6 +49,19 @@ func newPublicKeyFromBytes(b []byte, loadInCache bool) (PublicKey, error) {
 	}
 
 	return p, nil
+}
+
+// AggregateValidatedPublicKeys sums keys that already passed KeyValidate, for example from NewPublicKeyFromBytes. The
+// sum is not subgroup-checked again, but an infinite sum is rejected as KeyValidate would.
+func AggregateValidatedPublicKeys(keys []PublicKey) (PublicKey, error) {
+	if len(keys) == 0 || slices.Contains(keys, nil) {
+		return nil, errors.New("nil or empty public keys")
+	}
+	sum := aggregatePublicKeys(keys).ToAffine()
+	if sum.Equals(new(blst.P1Affine)) {
+		return nil, ErrInfinitePublicKey
+	}
+	return sum, nil
 }
 
 func AggregatePublickKeys(pubs [][]byte) ([]byte, error) {

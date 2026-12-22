@@ -409,6 +409,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 				[][]byte{signature[:]},
 				[][]byte{signingRoot[:]},
 				[][]byte{pubKey[:]},
+				nil,
 			)
 			if err != nil {
 				return err

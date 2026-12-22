@@ -8,6 +8,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/stretchr/testify/require"
+	blst "github.com/supranational/blst/bindings/go"
 )
 
 // aggregateBenchmarkSizes adds the 32768-key case only outside short mode: building its inputs takes seconds.
@@ -83,6 +84,48 @@ func BenchmarkVerifyMultipleSignatures(b *testing.B) {
 				valid, err := bls.VerifyMultipleSignatures(sigs, msgs, publicKeys)
 				if err != nil || !valid {
 					b.Fatalf("VerifyMultipleSignatures() = %v, %v", valid, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkAggregatePublicKeys(b *testing.B) {
+	sizes := []int{128, 512, 1024}
+	_, publicKeyBytes, _ := generateAggregateInputs(b, slices.Max(sizes))
+
+	bls.SetEnabledCaching(true)
+	b.Cleanup(func() { bls.SetEnabledCaching(false) })
+	for _, size := range sizes {
+		keys := publicKeyBytes[:size]
+		for _, bytes := range keys {
+			_, err := bls.NewPublicKeyFromBytes(bytes)
+			require.NoError(b, err)
+		}
+		b.Run(fmt.Sprintf("compressed/keys=%d", size), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				sum, err := bls.AggregatePublickKeys(keys)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if p := new(blst.P1Affine).Uncompress(sum); p == nil || !p.KeyValidate() {
+					b.Fatal("invalid aggregate")
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("validated/keys=%d", size), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				decoded := make([]bls.PublicKey, size)
+				for i, bytes := range keys {
+					var err error
+					if decoded[i], err = bls.NewPublicKeyFromBytes(bytes); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if _, err := bls.AggregateValidatedPublicKeys(decoded); err != nil {
+					b.Fatal(err)
 				}
 			}
 		})
