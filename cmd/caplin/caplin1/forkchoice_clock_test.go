@@ -24,7 +24,44 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 )
+
+func TestForkChoiceClockIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var ticks atomic.Uint64
+		cfg := clparams.MainnetBeaconConfig
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), [32]byte{}, &cfg)
+		go runForkChoiceClock(ctx, clock, &cfg, func(uint64) { ticks.Add(1) }, nil)
+		time.Sleep(999 * time.Millisecond)
+		synctest.Wait()
+		require.EqualValues(t, 1, ticks.Load())
+	})
+}
+
+func TestForkChoiceClockDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cfg := clparams.BeaconChainConfig{
+			SecondsPerSlot: 2, SlotsPerEpoch: 1, GloasForkEpoch: 1,
+			AttestationDueBps: 3333, AttestationDueBpsGloas: 2222, PayloadAttestationDueBps: 7777,
+		}
+		start := time.Now()
+		clock := eth_clock.NewEthereumClock(uint64(start.Unix()+1), [32]byte{}, &cfg)
+		var ticks []uint64
+		go runForkChoiceClock(ctx, clock, &cfg, func(ms uint64) {
+			ticks = append(ticks, ms-uint64(start.UnixMilli()))
+		}, nil)
+		time.Sleep(5100 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, []uint64{0, 1000, 1667, 2000, 3000, 3444, 4000, 4555, 5000}, ticks)
+	})
+}
 
 func TestForkChoiceClock(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
@@ -44,7 +81,9 @@ func TestForkChoiceClock(t *testing.T) {
 						<-ctx.Done()
 					}
 				}
-				go runForkChoiceClock(ctx, func(uint64) { ticks.Add(1) }, onFastConfirmation)
+				cfg := clparams.BeaconChainConfig{SecondsPerSlot: 1, SlotsPerEpoch: 8, AttestationDueBps: 200, GloasForkEpoch: 1}
+				clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix()), [32]byte{}, &cfg)
+				go runForkChoiceClock(ctx, clock, &cfg, func(uint64) { ticks.Add(1) }, onFastConfirmation)
 				time.Sleep(10 * time.Millisecond)
 				synctest.Wait()
 				before := ticks.Load()

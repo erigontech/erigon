@@ -19,23 +19,58 @@ package caplin1
 import (
 	"context"
 	"time"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 )
 
-func runForkChoiceClock(ctx context.Context, onTick, onFastConfirmation func(uint64)) {
-	var confirmationTicks chan struct{}
-	if onFastConfirmation != nil {
-		confirmationTicks = make(chan struct{})
-		go func() {
-			for ctx.Err() == nil {
-				select {
-				case <-confirmationTicks:
-					onFastConfirmation(uint64(time.Now().UnixMilli()))
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
+func nextForkChoiceTick(now time.Time, clock eth_clock.EthereumClock, cfg *clparams.BeaconChainConfig) time.Time {
+	next := now.Truncate(time.Second).Add(time.Second)
+	if now.Before(clock.GetSlotTime(0)) {
+		return next
 	}
+	slot := clock.GetSlotByTime(now)
+	start := clock.GetSlotTime(slot)
+	gloas := clock.GetEpochAtSlot(slot) >= cfg.GloasForkEpoch
+	deadlines := []uint64{cfg.AttestationDueMs(gloas)}
+	if gloas {
+		deadlines = append(deadlines, cfg.PayloadAttestationDueMs())
+	}
+	for _, due := range deadlines {
+		deadline := start.Add(time.Duration(due) * time.Millisecond)
+		if deadline.After(now) && deadline.Before(next) {
+			next = deadline
+		}
+	}
+	return next
+}
+
+func runForkChoiceClock(ctx context.Context, clock eth_clock.EthereumClock, cfg *clparams.BeaconChainConfig, onTick, onFastConfirmation func(uint64)) {
+	if onFastConfirmation == nil {
+		timer := time.NewTimer(0)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				now := time.Now()
+				onTick(uint64(now.UnixMilli()))
+				timer.Reset(time.Until(nextForkChoiceTick(now, clock, cfg)))
+			}
+		}
+	}
+	confirmationTicks := make(chan struct{})
+	go func() {
+		for ctx.Err() == nil {
+			select {
+			case <-confirmationTicks:
+				onFastConfirmation(uint64(time.Now().UnixMilli()))
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
 	for {

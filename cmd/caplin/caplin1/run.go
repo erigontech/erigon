@@ -576,7 +576,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			}
 		}
 	}
-	go runForkChoiceClock(ctx, forkChoice.OnTick, onFastConfirmation)
+	go runForkChoiceClock(ctx, ethClock, beaconConfig, forkChoice.OnTick, onFastConfirmation)
 
 	logger.Info("Started Ethereum 2.0 Gossip Service")
 
