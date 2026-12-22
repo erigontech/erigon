@@ -109,22 +109,97 @@ func TestPeerMetadataRequestRejectsOversizedResponseBeforeDecompressing(t *testi
 
 type connectedPeerSentinel struct {
 	sentinelproto.SentinelClient
-	enodeID   string
-	topics    chan string
-	responses map[string][]byte
+	infoDelay, requestDelay time.Duration
+	secondPeer              bool
+	enodeID                 string
+	topics                  chan string
+	responses               map[string][]byte
 }
 
 func (s *connectedPeerSentinel) PeersInfo(context.Context, *sentinelproto.PeersInfoRequest, ...grpc.CallOption) (*sentinelproto.PeersInfoResponse, error) {
-	return &sentinelproto.PeersInfoResponse{Peers: []*sentinelproto.Peer{{Pid: "peer", EnodeId: s.enodeID}}}, nil
+	time.Sleep(s.infoDelay)
+	peers := []*sentinelproto.Peer{{Pid: "peer", EnodeId: s.enodeID}}
+	if s.secondPeer {
+		peers = append(peers, &sentinelproto.Peer{Pid: "second", EnodeId: s.enodeID})
+	}
+	return &sentinelproto.PeersInfoResponse{Peers: peers}, nil
 }
 
 func (s *connectedPeerSentinel) SendPeerRequest(_ context.Context, req *sentinelproto.RequestDataWithPeer, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
 	s.topics <- req.Topic
+	if req.Topic == communication.MetadataProtocolV3 {
+		time.Sleep(s.requestDelay)
+	}
 	data, ok := s.responses[req.Topic]
 	if !ok || len(req.Data) != 0 {
 		return nil, errors.New("unexpected metadata request")
 	}
 	return &sentinelproto.ResponseData{Data: data, Peer: &sentinelproto.Peer{Pid: req.Pid}}, nil
+}
+
+func metadataClock(t *testing.T, start clparams.StateVersion, fork time.Time) eth_clock.EthereumClock {
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().StateVersionByEpoch(gomock.Any()).DoAndReturn(func(uint64) clparams.StateVersion {
+		if time.Now().Before(fork) {
+			return start
+		}
+		return clparams.PQVersion
+	}).AnyTimes()
+	return clock
+}
+
+func TestPeerSelectorMetadataCrossesPQ(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	if clparams.GetBeaconConfig() == nil {
+		clparams.InitGlobalStaticConfig(&cfg)
+	}
+	for _, tt := range []struct {
+		name                    string
+		infoDelay, requestDelay time.Duration
+		secondPeer              bool
+	}{
+		{"peers info", time.Second, 0, false},
+		{"last response", 0, time.Second, false},
+		{"between requests", 0, time.Second, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clock := metadataClock(t, clparams.HezeVersion, time.Now().Add(time.Second))
+				s := &connectedPeerSentinel{
+					enodeID:      strings.Repeat("01", 32),
+					topics:       make(chan string, 4),
+					infoDelay:    tt.infoDelay,
+					requestDelay: tt.requestDelay,
+					secondPeer:   tt.secondPeer,
+					responses: map[string][]byte{
+						communication.MetadataProtocolV3: encodedMetadata(t, 25, 8),
+						communication.MetadataProtocolV4: encodedMetadata(t, 24, 12),
+					},
+				}
+				peers := newColumnPeers(t.Context(), s, &cfg, clock)
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if tt.requestDelay > 0 {
+					require.NotEmpty(t, s.topics)
+					require.Equal(t, communication.MetadataProtocolV3, <-s.topics)
+				}
+				want, err := peerdasutils.GetCustodyColumns(enode.HexID(s.enodeID), 12)
+				require.NoError(t, err)
+				queue := []peerData{{pid: "peer", mask: want}}
+				if tt.secondPeer {
+					queue = append(queue, peerData{pid: "second", mask: want})
+				}
+				require.Len(t, s.topics, len(queue))
+				for range queue {
+					require.Equal(t, communication.MetadataProtocolV4, <-s.topics)
+				}
+				peers.peersMutex.RLock()
+				defer peers.peersMutex.RUnlock()
+				require.Equal(t, queue, peers.peersQueue)
+			})
+		})
+	}
 }
 
 func TestPeerSelectorMetadata(t *testing.T) {
@@ -139,15 +214,7 @@ func TestPeerSelectorMetadata(t *testing.T) {
 	for _, start := range []clparams.StateVersion{clparams.FuluVersion, clparams.HezeVersion, clparams.PQVersion} {
 		t.Run(start.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				fork := time.Now().Add(peersCandidateRefreshInterval)
-				clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-				clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
-				clock.EXPECT().StateVersionByEpoch(gomock.Any()).DoAndReturn(func(uint64) clparams.StateVersion {
-					if time.Now().Before(fork) {
-						return start
-					}
-					return clparams.PQVersion
-				}).AnyTimes()
+				clock := metadataClock(t, start, time.Now().Add(peersCandidateRefreshInterval))
 				s := &connectedPeerSentinel{
 					enodeID:   strings.Repeat("01", 32),
 					topics:    make(chan string, 2),

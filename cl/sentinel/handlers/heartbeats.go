@@ -73,13 +73,13 @@ func (c *ConsensusHandlers) goodbyeHandler(s network.Stream) error {
 
 func (c *ConsensusHandlers) metadataHandler(s network.Stream) error {
 	topic := string(s.Protocol())
+	node := c.me.Node()
 	version := c.beaconConfig.GetCurrentStateVersion(c.ethClock.GetCurrentEpoch())
 	if topic == communication.MetadataProtocolV3 && version < clparams.FuluVersion ||
 		topic == communication.MetadataProtocolV4 && version < clparams.PQVersion {
 		return nil
 	}
 
-	node := c.me.Node()
 	metadata := &cltypes.Metadata{SeqNumber: node.Seq()}
 	if err := node.Load(enr.WithEntry(c.netCfg.AttSubnetKey, &metadata.Attnets)); err != nil {
 		return err
@@ -96,7 +96,10 @@ func (c *ConsensusHandlers) metadataHandler(s network.Stream) error {
 		}
 	}
 	if topic == communication.MetadataProtocolV3 || topic == communication.MetadataProtocolV4 {
-		metadata.CustodyGroupCount = new(c.peerdasStateReader.GetAdvertisedCgc())
+		metadata.CustodyGroupCount = new(uint64)
+		if err := node.Load(enr.WithEntry(c.netCfg.CgcKey, metadata.CustodyGroupCount)); err != nil {
+			return err
+		}
 	}
 	return ssz_snappy.EncodeAndWrite(s, metadata, SuccessfulResponsePrefix)
 }

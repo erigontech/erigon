@@ -26,18 +26,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	das_mock "github.com/erigontech/erigon/cl/das/mock_services"
 	das_state_mock "github.com/erigontech/erigon/cl/das/state/mock_services"
 	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/cl/sentinel"
+	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/service"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/direct"
@@ -48,10 +50,12 @@ import (
 
 type identitySentinelClient struct {
 	sentinelproto.SentinelClient
+	enr string
 }
 
-func (identitySentinelClient) Identity(context.Context, *sentinelproto.EmptyMessage, ...grpc.CallOption) (*sentinelproto.IdentityResponse, error) {
+func (c identitySentinelClient) Identity(context.Context, *sentinelproto.EmptyMessage, ...grpc.CallOption) (*sentinelproto.IdentityResponse, error) {
 	return &sentinelproto.IdentityResponse{
+		Enr:      c.enr,
 		Metadata: &sentinelproto.Metadata{Seq: 6, Attnets: "0000000000030000", Syncnets: "0f"},
 	}, nil
 }
@@ -66,12 +70,16 @@ func identityMetadataJSON(t *testing.T, currentEpoch uint64) string {
 
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentEpoch().Return(currentEpoch).AnyTimes()
-	stateReader := das_state_mock.NewMockPeerDasStateReader(ctrl)
-	stateReader.EXPECT().GetAdvertisedCgc().Return(uint64(7)).AnyTimes()
-	peerDas := das_mock.NewMockPeerDas(ctrl)
-	peerDas.EXPECT().StateReader().Return(stateReader).AnyTimes()
-
-	a := &ApiHandler{sentinel: identitySentinelClient{}, beaconChainCfg: &cfg, ethClock: clock, peerDas: peerDas}
+	netCfg := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	var record enr.Record
+	record.Set(enr.WithEntry(netCfg.CgcKey, uint64(7)))
+	record.SetSeq(6)
+	require.NoError(t, enode.SignV4(&record, key))
+	node, err := enode.New(enode.ValidSchemes, &record)
+	require.NoError(t, err)
+	a := &ApiHandler{sentinel: identitySentinelClient{enr: node.String()}, beaconChainCfg: &cfg, netConfig: &netCfg, ethClock: clock}
 	resp, err := a.GetEthV1NodeIdentity(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/node/identity", http.NoBody))
 	require.NoError(t, err)
 	metadata, err := json.Marshal(resp.Data.(map[string]any)["metadata"])
@@ -93,8 +101,8 @@ func TestNodeIdentityMetadataOmitsCustodyGroupCountBeforeFulu(t *testing.T) {
 		identityMetadataJSON(t, 9))
 }
 
-func TestNodeIdentityOmitsStaleSyncnetsAtPQ(t *testing.T) {
-	require.JSONEq(t, `{"seq_number":"6","attnets":"0x0000000000030000","custody_group_count":"7"}`,
+func TestNodeIdentityMasksStaleSubnetsAtPQ(t *testing.T) {
+	require.JSONEq(t, `{"seq_number":"6","attnets":"0x0000000000000000","custody_group_count":"7"}`,
 		identityMetadataJSON(t, 12))
 }
 
@@ -131,22 +139,23 @@ func testNodeIdentityAtPQ(t *testing.T, pqEpoch uint64) {
 	reader := das_state_mock.NewMockPeerDasStateReader(ctrl)
 	reader.EXPECT().GetAdvertisedCgc().Return(uint64(8)).AnyTimes()
 	reader.EXPECT().GetEarliestAvailableSlot().Return(uint64(0)).AnyTimes()
-	das := das_mock.NewMockPeerDas(ctrl)
-	das.EXPECT().StateReader().Return(reader).AnyTimes()
 	s, err := sentinel.New(t.Context(), setup, clock, nil, nil, nil, log.New(), nil, nil, reader, pm)
 	require.NoError(t, err)
 	t.Cleanup(s.Stop)
 	_, err = s.Start()
 	require.NoError(t, err)
+	if pqEpoch == 0 {
+		require.Contains(t, pm.Host().Mux().Protocols(), protocol.ID(communication.MetadataProtocolV4))
+	}
+	s.LocalNode().Set(enr.WithEntry(netCfg.CgcKey, uint64(8)))
 	client := direct.NewSentinelClientDirect(service.NewSentinelServer(t.Context(), s, log.New()))
-	a := &ApiHandler{sentinel: client, beaconChainCfg: cfg, ethClock: clock, peerDas: das}
+	a := &ApiHandler{sentinel: client, beaconChainCfg: cfg, netConfig: netCfg, ethClock: clock}
 	if pqEpoch > 0 {
 		before, err := client.Identity(t.Context(), &sentinelproto.EmptyMessage{})
 		require.NoError(t, err)
 		require.Equal(t, "0f", before.Metadata.Syncnets)
 		require.Equal(t, "ffffffffffffffff", before.Metadata.Attnets)
 		now.Store(clock.GetSlotTime(pqEpoch * cfg.SlotsPerEpoch).Unix())
-		pm.UpdateENRSyncNets(1, false)
 	}
 	resp, err := a.GetEthV1NodeIdentity(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/node/identity", http.NoBody))
 	require.NoError(t, err)
@@ -164,4 +173,8 @@ func testNodeIdentityAtPQ(t *testing.T, pqEpoch uint64) {
 	require.Equal(t, map[string]any{
 		"seq_number": strconv.FormatUint(node.Seq(), 10), "attnets": "0xffff000000000000", "custody_group_count": "8",
 	}, data["metadata"])
+	s.LocalNode().Set(enr.WithEntry(netCfg.CgcKey, uint64(9)))
+	resp, err = a.GetEthV1NodeIdentity(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/node/identity", http.NoBody))
+	require.NoError(t, err)
+	require.Equal(t, "9", resp.Data.(map[string]any)["metadata"].(map[string]any)["custody_group_count"])
 }

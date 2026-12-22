@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -263,6 +264,61 @@ func TestGoodbyeRejectsMaxDeclaredLength(t *testing.T) {
 	requireResponseCode(t, stream, byte(InvalidRequestPrefix))
 }
 
+func TestMetadataSnapshotAtPQ(t *testing.T) {
+	for _, topic := range []string{communication.MetadataProtocolV2, communication.MetadataProtocolV3} {
+		t.Run(topic, func(t *testing.T) {
+			netCfg, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+			node := testLocalNode(t)
+			node.Set(enr.WithEntry(netCfg.CgcKey, uint64(8)))
+			before := node.Node()
+			ctrl := gomock.NewController(t)
+			clock := eth_clock.NewMockEthereumClock(ctrl)
+			clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 {
+				node.Delete(enr.WithEntry(netCfg.SyncCommsSubnetKey, nil))
+				return cfg.FuluForkEpoch
+			})
+			das := peerdasstatemock.NewMockPeerDasStateReader(ctrl)
+			das.EXPECT().GetAdvertisedCgc().Return(uint64(8)).AnyTimes()
+			c := &ConsensusHandlers{me: node, netCfg: netCfg, beaconConfig: cfg, ethClock: clock, peerdasStateReader: das}
+			stream := &envelopeHandlerStream{protocol: protocol.ID(topic)}
+			require.NoError(t, c.metadataHandler(stream))
+			require.Equal(t, []byte{SuccessfulResponsePrefix}, stream.response.Next(1))
+			size := uint64(17)
+			if topic == communication.MetadataProtocolV3 {
+				size = 25
+			}
+			var got cltypes.Metadata
+			require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigestExact(&stream.response, &got, clparams.FuluVersion, size))
+			require.Equal(t, before.Seq(), got.SeqNumber)
+			require.Equal(t, &syncnetsTestVal, got.Syncnets)
+		})
+	}
+}
+
+func TestMetadataCustodySnapshot(t *testing.T) {
+	netCfg, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = cfg.FuluForkEpoch, cfg.FuluForkEpoch, cfg.FuluForkEpoch
+	node := testLocalNode(t)
+	node.Set(enr.WithEntry(netCfg.CgcKey, uint64(8)))
+	before := node.Node()
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetCurrentEpoch().Return(cfg.PQForkEpoch)
+	das := peerdasstatemock.NewMockPeerDasStateReader(ctrl)
+	das.EXPECT().GetAdvertisedCgc().DoAndReturn(func() uint64 {
+		node.Set(enr.WithEntry(netCfg.CgcKey, uint64(9)))
+		return 9
+	}).AnyTimes()
+	c := &ConsensusHandlers{me: node, netCfg: netCfg, beaconConfig: cfg, ethClock: clock, peerdasStateReader: das}
+	stream := &envelopeHandlerStream{protocol: protocol.ID(communication.MetadataProtocolV4)}
+	require.NoError(t, c.metadataHandler(stream))
+	require.Equal(t, []byte{SuccessfulResponsePrefix}, stream.response.Next(1))
+	var got cltypes.Metadata
+	require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigestExact(&stream.response, &got, clparams.PQVersion, 24))
+	require.Equal(t, before.Seq(), got.SeqNumber)
+	require.Equal(t, uint64(8), *got.CustodyGroupCount)
+}
+
 func TestMetadataProtocols(t *testing.T) {
 	ctx := t.Context()
 	server, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -276,14 +332,23 @@ func TestMetadataProtocols(t *testing.T) {
 	netCfg, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = cfg.FuluForkEpoch, cfg.FuluForkEpoch, cfg.FuluForkEpoch+1
 	var epoch atomic.Uint64
-	epoch.Store(cfg.PQForkEpoch - 1)
+	epoch.Store(cfg.FuluForkEpoch - 1)
 	ctrl := gomock.NewController(t)
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentEpoch().DoAndReturn(epoch.Load).AnyTimes()
+	activated := make(chan struct{})
+	clock.EXPECT().GetSlotTime(cfg.PQForkEpoch * cfg.SlotsPerEpoch).DoAndReturn(func(uint64) time.Time {
+		select {
+		case <-activated:
+		case <-ctx.Done():
+		}
+		return time.Unix(0, 0)
+	}).AnyTimes()
 	cgc := uint64(8)
 	das := peerdasstatemock.NewMockPeerDasStateReader(ctrl)
 	das.EXPECT().GetAdvertisedCgc().Return(cgc).AnyTimes()
 	node := testLocalNode(t)
+	node.Set(enr.WithEntry(netCfg.CgcKey, cgc))
 	c := NewConsensusHandlers(ctx, nil, nil, server, netCfg, node, cfg, clock, nil, nil, nil, nil, das, false, nil)
 	c.Start()
 	const v4 = "/eth2/beacon_chain/req/metadata/4/ssz_snappy"
@@ -302,13 +367,33 @@ func TestMetadataProtocols(t *testing.T) {
 		require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigestExact(stream, &got, cfg.GetCurrentStateVersion(epoch.Load()), size))
 		require.Equal(t, cltypes.Metadata{SeqNumber: node.Node().Seq(), Attnets: attnets, Syncnets: syncnets, CustodyGroupCount: custody}, got)
 	}
+	early, err := libp2p.New(libp2p.NoListenAddrs)
+	require.NoError(t, err)
+	t.Cleanup(func() { early.Close() })
+	require.NoError(t, early.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}))
+	stream, err := early.NewStream(ctx, server.ID(), protocol.ID(communication.MetadataProtocolV3))
+	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
+	_, err = stream.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+	epoch.Store(cfg.PQForkEpoch - 1)
+	stream, err = early.NewStream(ctx, server.ID(), v4, protocol.ID(communication.MetadataProtocolV3))
+	require.NoError(t, err)
+	require.Equal(t, protocol.ID(communication.MetadataProtocolV3), stream.Protocol())
+	require.NoError(t, stream.CloseWrite())
+	requireResponseCode(t, stream, SuccessfulResponsePrefix)
+	require.NotContains(t, server.Mux().Protocols(), protocol.ID(v4))
 	check(communication.MetadataProtocolV1, 16, attnetsTestVal, nil, nil)
 	check(communication.MetadataProtocolV2, 17, attnetsTestVal, &syncnetsTestVal, nil)
 	check(communication.MetadataProtocolV3, 25, attnetsTestVal, &syncnetsTestVal, &cgc)
-	_, err = open(v4).Read(make([]byte, 1))
-	require.ErrorIs(t, err, io.EOF)
+	_, err = client.NewStream(ctx, server.ID(), v4)
+	require.Error(t, err)
 
 	epoch.Store(cfg.PQForkEpoch)
+	close(activated)
+	require.Eventually(t, func() bool {
+		return slices.Contains(server.Mux().Protocols(), protocol.ID(v4))
+	}, time.Second, time.Millisecond)
 	attnets := [8]byte{1, 5}
 	check(communication.MetadataProtocolV3, 25, attnets, &[1]byte{}, &cgc)
 	node.Delete(enr.WithEntry(netCfg.SyncCommsSubnetKey, nil))

@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -25,7 +26,10 @@ import (
 	"strconv"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
+	"github.com/erigontech/erigon/p2p/enode"
+	"github.com/erigontech/erigon/p2p/enr"
 )
 
 /*
@@ -181,11 +185,26 @@ func (a *ApiHandler) GetEthV1NodeIdentity(w http.ResponseWriter, r *http.Request
 		"attnets":    "0x" + id.Metadata.Attnets,
 	}
 	epoch := a.ethClock.GetCurrentEpoch()
-	if epoch < a.beaconChainCfg.PQForkEpoch && id.Metadata.Syncnets != "" {
+	if epoch >= a.beaconChainCfg.PQForkEpoch {
+		attnets, err := hex.DecodeString(id.Metadata.Attnets)
+		if err != nil || len(attnets) != 8 {
+			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, errors.New("invalid attnets in local metadata"))
+		}
+		p2p.LimitAttnets(attnets, a.beaconChainCfg.AttestationSubnetCountPQ)
+		metadata["attnets"] = "0x" + hex.EncodeToString(attnets)
+	} else if id.Metadata.Syncnets != "" {
 		metadata["syncnets"] = "0x" + id.Metadata.Syncnets
 	}
 	if epoch >= a.beaconChainCfg.FuluForkEpoch {
-		metadata["custody_group_count"] = strconv.FormatUint(a.peerDas.StateReader().GetAdvertisedCgc(), 10)
+		node, err := enode.Parse(enode.ValidSchemes, id.Enr)
+		if err != nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+		}
+		var count uint64
+		if err := node.Load(enr.WithEntry(a.netConfig.CgcKey, &count)); err != nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+		}
+		metadata["custody_group_count"] = strconv.FormatUint(count, 10)
 	}
 	return newBeaconResponse(map[string]any{
 		"peer_id":             id.Pid,

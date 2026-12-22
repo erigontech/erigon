@@ -80,10 +80,12 @@ type peerData struct {
 }
 
 func (c *columnDataPeers) refreshPeers(ctx context.Context) {
-	run := func() {
-		currentVersion := c.ethClock.StateVersionByEpoch(c.ethClock.GetCurrentEpoch())
-		if currentVersion < clparams.FuluVersion {
-			return
+	version := func() clparams.StateVersion {
+		return c.ethClock.StateVersionByEpoch(c.ethClock.GetCurrentEpoch())
+	}
+	run := func() (retry bool) {
+		if version() < clparams.FuluVersion {
+			return false
 		}
 		begin := time.Now()
 		state := "connected"
@@ -92,18 +94,22 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 		})
 		if err != nil {
 			log.Warn("[peerSelector] failed to get peers info", "err", err)
-			return
+			return false
 		}
+		pq := version() >= clparams.PQVersion
 		var newPeers []peerData
 		for _, peer := range peers.Peers {
 			pid := peer.Pid
-			peerKey := peerDataKey{pid: pid, pq: currentVersion >= clparams.PQVersion}
+			peerKey := peerDataKey{pid: pid, pq: pq}
 			if data, ok := c.peerMetaCache.Get(peerKey); ok {
 				newPeers = append(newPeers, *data)
 				continue
 			}
 
 			// request metadata
+			if pq != (version() >= clparams.PQVersion) {
+				return true
+			}
 			metadata, err := c.requestMetadata(ctx, peerKey)
 			if err != nil {
 				log.Debug("[peerSelector] failed to request peer metadata", "peer", pid, "err", err)
@@ -129,6 +135,10 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 			log.Trace("[peerSelector] added peer", "peer", pid, "custodies", len(custodyIndices))
 		}
 		c.peersMutex.Lock()
+		if pq != (version() >= clparams.PQVersion) {
+			c.peersMutex.Unlock()
+			return true
+		}
 		c.peersQueue = newPeers
 		c.peersIndex = 0
 		for pid, until := range c.coolingUntil {
@@ -143,18 +153,20 @@ func (c *columnDataPeers) refreshPeers(ctx context.Context) {
 		//}
 		//log.Debug("[peerSelector] updated peers", "totalPeers", len(peers.Peers), "peerCount", len(newPeers), "custodies", custodies, "elapsedTime", time.Since(begin))
 		log.Debug("[peerSelector] updated peers", "totalPeers", len(peers.Peers), "peerCount", len(newPeers), "elapsedTime", time.Since(begin))
+		return false
 	}
 
 	// begin
 	ticker := time.NewTicker(peersCandidateRefreshInterval)
 	defer ticker.Stop()
-	run()
-	for {
+	for ctx.Err() == nil {
+		if run() {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			run()
 		}
 	}
 }

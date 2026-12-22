@@ -168,7 +168,7 @@ func TestENRSubnetsAtPQ(t *testing.T) {
 			require.NotZero(t, syncnets)
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
-				p.updateENR()
+				p.updateENR(t.Context())
 				require.Zero(t, time.Since(start), "PQ ENR update was delayed after the fork")
 			})
 			requireNoSyncnets(t, p)
@@ -186,6 +186,92 @@ func TestENRSubnetsAtPQ(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestENRUpdateAtPQ(t *testing.T) {
+	p, listener := newENRTestP2P(t, true)
+	cfg := p.cfg.BeaconConfig
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = cfg.FuluForkEpoch, cfg.FuluForkEpoch, cfg.FuluForkEpoch+1
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	p.ethClock = clock
+	epoch := cfg.FuluForkEpoch
+	clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 {
+		if epoch == cfg.PQForkEpoch {
+			node := listener.LocalNode().Node()
+			var id [16]byte
+			require.NoError(t, node.Load(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, &id)))
+			if id[0] == 1 {
+				requireNoSyncnets(t, p)
+			}
+		}
+		return epoch
+	}).AnyTimes()
+	clock.EXPECT().ForkId().Return(make([]byte, 16), nil)
+	pqID := [16]byte{1}
+	clock.EXPECT().ForkId().Return(pqID[:], nil)
+	clock.EXPECT().NextForkDigest().Return(common.Bytes4{}, nil).Times(2)
+	clock.EXPECT().NextForkEpochIncludeBPO().Return(cfg.PQForkEpoch)
+	clock.EXPECT().GetSlotTime(cfg.PQForkEpoch * cfg.SlotsPerEpoch).DoAndReturn(func(uint64) time.Time {
+		epoch = cfg.PQForkEpoch
+		return time.Unix(0, 0)
+	})
+	clock.EXPECT().NextForkEpochIncludeBPO().Return(cfg.FarFutureEpoch)
+	require.NoError(t, p.setupENR())
+	p.updateENR(t.Context())
+	requireNoSyncnets(t, p)
+	var got [16]byte
+	require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, &got)))
+	require.Equal(t, pqID, got)
+}
+
+func TestENRWaitCancelled(t *testing.T) {
+	p, _ := newENRTestP2P(t, true)
+	cfg := p.cfg.BeaconConfig
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	p.ethClock = clock
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+	clock.EXPECT().ForkId().Return(make([]byte, 16), nil).AnyTimes()
+	clock.EXPECT().NextForkDigest().Return(common.Bytes4{}, nil).AnyTimes()
+	clock.EXPECT().NextForkEpochIncludeBPO().Return(cfg.AltairForkEpoch)
+	clock.EXPECT().NextForkEpochIncludeBPO().Return(cfg.FarFutureEpoch).AnyTimes()
+	require.NoError(t, p.setupENR())
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		clock.EXPECT().GetSlotTime(cfg.AltairForkEpoch * cfg.SlotsPerEpoch).Return(start.Add(time.Hour))
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.updateENR(ctx)
+		}()
+		synctest.Wait()
+		cancel()
+		<-done
+		require.Zero(t, time.Since(start))
+	})
+}
+
+func TestENRStartupAcrossPQ(t *testing.T) {
+	p, listener := newENRTestP2P(t, true)
+	cfg := p.cfg.BeaconConfig
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = cfg.FuluForkEpoch, cfg.FuluForkEpoch, cfg.FuluForkEpoch+1
+	cfg.BlobSchedule, cfg.GasLimitSchedule = nil, nil
+	cfg.InitializeForkSchedule()
+	now := time.Unix(int64(cfg.FuluForkEpoch*cfg.SlotsPerEpoch*cfg.SecondsPerSlot), 0)
+	p.ethClock = eth_clock.NewEthereumClockWithNow(0, common.Hash{}, cfg, func() time.Time { return now })
+	require.NoError(t, p.setupENR())
+	now = p.ethClock.GetSlotTime(cfg.PQForkEpoch * cfg.SlotsPerEpoch)
+	p.updateENR(t.Context())
+	requireNoSyncnets(t, p)
+	node := listener.LocalNode().Node()
+	var attnets [8]byte
+	require.NoError(t, node.Load(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, &attnets)))
+	require.Equal(t, [8]byte{0xff, 0xff}, attnets)
+	var forkID []byte
+	require.NoError(t, node.Load(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, &forkID)))
+	want, err := p.ethClock.ForkId()
+	require.NoError(t, err)
+	require.Equal(t, want, forkID)
 }
 
 func TestENRSyncSubnetAtAltair(t *testing.T) {
@@ -207,7 +293,7 @@ func TestENRSyncSubnetAtAltair(t *testing.T) {
 	p.UpdateENRSyncNets(1, true)
 	var before, after bitfield.Bitvector4
 	require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &before)))
-	p.updateENR()
+	p.updateENR(t.Context())
 	require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &after)))
 	require.Equal(t, []byte{0}, before.Bytes())
 	require.Equal(t, []byte{0x02}, after.Bytes())

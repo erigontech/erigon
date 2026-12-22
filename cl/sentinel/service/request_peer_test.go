@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -102,6 +103,7 @@ type peerRequestBackendStub struct {
 	banned        *[]peer.ID
 	dropped       *[]peer.ID
 	active        int
+	pqFork        bool
 	lostDuplicate *atomic.Bool
 }
 
@@ -134,6 +136,39 @@ func (p peerRequestBackendStub) Config() *sentinel.SentinelConfig {
 	return config
 }
 func (p peerRequestBackendStub) ReqRespHandler() http.Handler { return p.handler }
+
+func (p peerRequestBackendStub) AtPQFork() bool { return p.pqFork }
+
+func TestMetadataV4NegotiationAtPQ(t *testing.T) {
+	key, _, err := crypto.GenerateEd25519Key(nil)
+	require.NoError(t, err)
+	pid, err := peer.IDFromPrivateKey(key)
+	require.NoError(t, err)
+	for _, tt := range []struct {
+		topic       string
+		atFork, ban bool
+	}{
+		{communication.MetadataProtocolV4, true, false},
+		{communication.MetadataProtocolV4, false, true},
+		{communication.MetadataProtocolV3, true, true},
+	} {
+		var dropped, banned []peer.ID
+		server := &SentinelServer{logger: log.Root(), peerRequestBackend: peerRequestBackendStub{
+			active: 1, pqFork: tt.atFork, dropped: &dropped, banned: &banned,
+			handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "protocols not supported", http.StatusBadRequest)
+			}),
+		}}
+		_, err := server.SendPeerRequest(t.Context(), &sentinelproto.RequestDataWithPeer{Pid: pid.String(), Topic: tt.topic})
+		require.ErrorContains(t, err, "protocols not supported")
+		if tt.ban {
+			require.Equal(t, []peer.ID{pid}, banned)
+		} else {
+			require.Empty(t, dropped)
+			require.Empty(t, banned)
+		}
+	}
+}
 
 // The server cannot tell valid data from junk, so it credits nothing itself; the caller reports a
 // decoded data answer through RewardPeer.

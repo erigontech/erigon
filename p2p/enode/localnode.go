@@ -154,6 +154,17 @@ func (ln *LocalNode) Set(e enr.Entry) {
 	ln.set(e)
 }
 
+func (ln *LocalNode) Update(entries []enr.Entry, remove ...enr.Entry) {
+	ln.mu.Lock()
+	defer ln.mu.Unlock()
+	for _, e := range entries {
+		ln.set(e)
+	}
+	for _, e := range remove {
+		ln.delete(e)
+	}
+}
+
 func (ln *LocalNode) set(e enr.Entry) {
 	val, exists := ln.entries[e.ENRKey()]
 	if !exists || !reflect.DeepEqual(val, e) {

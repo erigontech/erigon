@@ -118,6 +118,7 @@ func responseBodyWeight(topic string, maxBytes uint64) int64 {
 }
 
 type peerRequestBackend interface {
+	AtPQFork() bool
 	GetPeersCount() (active int, connected int, disconnected int)
 	MarkPeerUseful(pid peer.ID)
 	ConsumeDuplicateLoss(pid peer.ID) bool
@@ -294,6 +295,12 @@ func (s *SentinelServer) requestPeer(ctx context.Context, pid peer.ID, req *sent
 			StatusCode: resp.StatusCode,
 			Body:       string(errBody),
 		}
+		if strings.Contains(errorMessage.Body, "protocols not supported") {
+			if req.Topic != communication.MetadataProtocolV4 || !s.peerRequestBackend.AtPQFork() {
+				s.peerRequestBackend.BanPeer(pid)
+			}
+			return nil, errorMessage
+		}
 		//if strings.Contains(errorMessage.Error(), "Read Code: EOF") {
 		// don't ban the peer.
 		//	return nil, errorMessage
@@ -372,10 +379,6 @@ func (s *SentinelServer) SendRequest(ctx context.Context, req *sentinelproto.Req
 
 	resp, err := s.requestPeer(ctx, pid, req)
 	if err != nil {
-		if strings.Contains(err.Error(), "protocols not supported") {
-			s.dropPeer(pid)
-			s.sentinel.Peers().SetBanStatus(pid, true)
-		}
 		s.logger.Trace("[sentinel] peer gave us bad data", "peer", pid, "err", err, "topic", req.Topic)
 		return nil, err
 	}
@@ -394,10 +397,6 @@ func (s *SentinelServer) SendPeerRequest(ctx context.Context, reqWithPeer *senti
 	}
 	resp, err := s.requestPeer(ctx, pid, req)
 	if err != nil {
-		if strings.Contains(err.Error(), "protocols not supported") {
-			s.dropPeer(pid)
-			s.sentinel.Peers().SetBanStatus(pid, true)
-		}
 		s.logger.Trace("[sentinel] peer gave us bad data", "peer", pid, "err", err, "topic", req.Topic)
 		return nil, err
 	}

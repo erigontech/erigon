@@ -223,6 +223,7 @@ func (s *Sentinel) updatePeerMetrics() {
 func (s *Sentinel) Stop() {
 	//s.listener.Close()
 	s.cancel()
+	s.p2p.StopENR()
 	s.p2p.Host().Close()
 }
 
@@ -335,7 +336,7 @@ func (s *Sentinel) GetPeersInfos() *sentinelproto.PeersInfoResponse {
 
 func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddresses []string, metadata *cltypes.Metadata) {
 	pid = s.p2p.Host().ID().String()
-	node := s.listener.LocalNode().Node()
+	node := s.p2p.LocalENR()
 	enrStr = node.String()
 	p2pAddresses = make([]string, 0, len(s.p2p.Host().Addrs()))
 	for _, addr := range s.p2p.Host().Addrs() {
@@ -360,7 +361,10 @@ func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddres
 	}
 	metadata = &cltypes.Metadata{
 		SeqNumber:         node.Seq(),
-		CustodyGroupCount: new(s.peerDasStateReader.GetAdvertisedCgc()),
+		CustodyGroupCount: new(uint64),
+	}
+	if err := node.Load(enr.WithEntry(s.cfg.NetworkConfig.CgcKey, metadata.CustodyGroupCount)); err != nil {
+		s.logger.Debug("[IDENTITY] Could not load custody group count", "err", err)
 	}
 	if err := node.Load(enr.WithEntry(s.cfg.NetworkConfig.AttSubnetKey, &metadata.Attnets)); err != nil {
 		s.logger.Debug("[IDENTITY] Could not load att subnet", "err", err)
@@ -390,6 +394,10 @@ func (s *Sentinel) Peers() *peers.Pool {
 
 func (s *Sentinel) Config() *SentinelConfig {
 	return s.cfg
+}
+
+func (s *Sentinel) AtPQFork() bool {
+	return s.ethClock.GetCurrentEpoch() == s.cfg.BeaconConfig.PQForkEpoch
 }
 
 func (s *Sentinel) PeersList() []peer.AddrInfo {

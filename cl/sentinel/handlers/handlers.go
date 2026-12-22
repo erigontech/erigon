@@ -159,6 +159,21 @@ func NewConsensusHandlers(
 func (c *ConsensusHandlers) Start() {
 	c.rateLimiter.startCleanup(c.ctx)
 	for id, handler := range c.handlers {
+		if string(id) == communication.MetadataProtocolV4 {
+			epoch := c.beaconConfig.PQForkEpoch
+			if epoch == c.beaconConfig.FarFutureEpoch {
+				continue
+			}
+			if c.ethClock.GetCurrentEpoch() < epoch {
+				go func() {
+					start := c.ethClock.GetSlotTime(epoch * c.beaconConfig.SlotsPerEpoch)
+					if common.Sleep(c.ctx, time.Until(start)) == nil && c.ctx.Err() == nil {
+						c.host.SetStreamHandler(id, handler)
+					}
+				}()
+				continue
+			}
+		}
 		c.host.SetStreamHandler(id, handler)
 	}
 }
