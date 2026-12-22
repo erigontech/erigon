@@ -5857,7 +5857,7 @@ So `{"blockNumber": "null"}` is the only way to reach `latest` by that spelling 
 
 The standard spec does not say how long a filter lives. In Erigon, a filter created by `eth_newFilter`, `eth_newBlockFilter`, or `eth_newPendingTransactionFilter` is evicted once it has gone **5 minutes** without being polled. Only `eth_getFilterChanges` counts as a poll: it calls `TouchSubscription`, which resets the clock, so a filter stays alive on a quiet chain as long as the client keeps calling it. `eth_getFilterLogs` does **not** — it reads the stored criteria and serves them through the same path as `eth_getLogs`, without touching the deadline — so a client that only ever calls `eth_getFilterLogs` loses its filter after five idle minutes. `eth_getFilterChanges` and `eth_getFilterLogs` called on an evicted filter return `filter not found`, and `eth_uninstallFilter` returns `false`.
 
-Logs returned by `eth_getFilterChanges` for a log filter, and logs pushed by `eth_subscribe("logs")`, carry the block time as `blockTimestamp`, as `eth_getLogs` does.
+Logs returned by `eth_getFilterChanges` for a log filter, and logs pushed by `eth_subscribe("logs")`, carry the block time as `blockTimestamp`, as `eth_getLogs` does. They are only the logs inside the filter's block range: a block number as `fromBlock` or `toBlock` drops the logs of the blocks outside it, while a tag such as `latest` leaves that side open. `blockHash` does not limit them.
 
 Change the window, or turn eviction off entirely, with:
 
