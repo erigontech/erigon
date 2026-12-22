@@ -795,12 +795,6 @@ func TestCompareRoots(t *testing.T) {
 }
 
 func TestCompareRootsValidatesEndpointsBeforeWriting(t *testing.T) {
-	original := http.DefaultClient
-	http.DefaultClient = &http.Client{Transport: recordingTransport(func(r *http.Request) (*http.Response, error) {
-		body := `{"data":{"root":"0x` + strings.Repeat("a", 64) + `"}}`
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
-	})}
-	t.Cleanup(func() { http.DefaultClient = original })
 	for _, tc := range []struct{ flag, ref, target string }{
 		{"--ref", "http://h/%zz/key-secret", "http://target"},
 		{"--target", "http://ref", "http://:5052/key-secret"},
