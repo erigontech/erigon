@@ -2,8 +2,8 @@ package p2p
 
 import (
 	"encoding/hex"
+	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -33,6 +33,12 @@ func scoreDecay(totalDurationDecay time.Duration, beaconConfig *clparams.BeaconC
 }
 
 func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]pubsub.Option, error) {
+	if beaconConfig.PQForkEpoch != math.MaxUint64 {
+		count := beaconConfig.AttestationSubnetCountPQ
+		if count == 0 || count > p.cfg.NetworkConfig.AttestationSubnetCount {
+			return nil, fmt.Errorf("ATTESTATION_SUBNET_COUNT_PQ must be between 1 and %d, got %d", p.cfg.NetworkConfig.AttestationSubnetCount, count)
+		}
+	}
 	forkDigests, err := p.scheduledForkDigests(beaconConfig)
 	if err != nil {
 		return nil, err
@@ -77,7 +83,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		pubsub.WithValidateQueueSize(pubsubQueueSize),
 		pubsub.WithPeerScore(scoreParams, thresholds),
 		pubsub.WithGossipSubParams(pubsubGossipParam()),
-		pubsub.WithSubscriptionFilter(gossipSubscriptionFilter(forkDigests, gossipTopicNames(p.cfg.NetworkConfig, beaconConfig))),
+		pubsub.WithSubscriptionFilter(gossipSubscriptionFilter(forkDigests, p.cfg.NetworkConfig, beaconConfig)),
 		pubsub.WithMessagePriority(gossipMessageHasPriority),
 		pubsub.WithMaxOutboundSubscriptionsPerRPC(maxOutboundSubscriptionsPerRPC),
 	}
@@ -101,29 +107,37 @@ const maxOutboundSubscriptionsPerRPC = 128
 
 // gossipTopicNames lists every gossip topic name. Gossipsub keeps each topic a peer subscribes to until it
 // disconnects, so the accepted set has to be finite. A topic missing here can be neither joined nor seen from peers.
-func gossipTopicNames(networkConfig *clparams.NetworkConfig, beaconConfig *clparams.BeaconChainConfig) []string {
+func gossipTopicNames(networkConfig *clparams.NetworkConfig, beaconConfig *clparams.BeaconChainConfig, version clparams.StateVersion) []string {
 	fixedNames := []string{
 		gossip.TopicNameBeaconBlock,
-		gossip.TopicNameBeaconAggregateAndProof,
-		gossip.TopicNameVoluntaryExit,
 		gossip.TopicNameProposerSlashing,
 		gossip.TopicNameAttesterSlashing,
-		gossip.TopicNameBlsToExecutionChange,
-		gossip.TopicNameSyncCommitteeContributionAndProof,
-		gossip.TopicNameLightClientFinalityUpdate,
-		gossip.TopicNameLightClientOptimisticUpdate,
 		gossip.TopicNameExecutionPayload,
 		gossip.TopicNameExecutionPayloadBid,
 		gossip.TopicNamePayloadAttestation,
 		gossip.TopicNameProposerPreferences,
 	}
+	attestationSubnets := networkConfig.AttestationSubnetCount
+	if version >= clparams.PQVersion {
+		attestationSubnets = beaconConfig.AttestationSubnetCountPQ
+	} else {
+		fixedNames = append(fixedNames, gossip.TopicNameBeaconAggregateAndProof, gossip.TopicNameVoluntaryExit, gossip.TopicNameBlsToExecutionChange)
+	}
+	var syncSubnets uint64
+	if version.HasSyncCommittee() {
+		fixedNames = append(fixedNames, gossip.TopicNameSyncCommitteeContributionAndProof)
+		syncSubnets = beaconConfig.SyncCommitteeSubnetCount
+	}
+	if version.HasLightClient() {
+		fixedNames = append(fixedNames, gossip.TopicNameLightClientFinalityUpdate, gossip.TopicNameLightClientOptimisticUpdate)
+	}
 	blobSubnets := max(beaconConfig.BlobSidecarSubnetCount, beaconConfig.BlobSidecarSubnetCountElectra)
-	names := make([]string, 0, uint64(len(fixedNames))+networkConfig.AttestationSubnetCount+beaconConfig.SyncCommitteeSubnetCount+blobSubnets+beaconConfig.DataColumnSidecarSubnetCount)
+	names := make([]string, 0, uint64(len(fixedNames))+attestationSubnets+syncSubnets+blobSubnets+beaconConfig.DataColumnSidecarSubnetCount)
 	names = append(names, fixedNames...)
-	for i := range networkConfig.AttestationSubnetCount {
+	for i := range attestationSubnets {
 		names = append(names, gossip.TopicNameBeaconAttestation(i))
 	}
-	for i := range beaconConfig.SyncCommitteeSubnetCount {
+	for i := range syncSubnets {
 		names = append(names, gossip.TopicNameSyncCommittee(int(i)))
 	}
 	for i := range blobSubnets {
@@ -139,15 +153,16 @@ func gossipTopicNames(networkConfig *clparams.NetworkConfig, beaconConfig *clpar
 func (p *p2pManager) scheduledForkDigests(beaconConfig *clparams.BeaconChainConfig) (map[string]clparams.StateVersion, error) {
 	epochs := make([]uint64, 0, len(beaconConfig.ForkVersionSchedule)+len(beaconConfig.BlobSchedule))
 	for _, fork := range beaconConfig.ForkVersionSchedule {
-		if fork.Epoch != beaconConfig.FarFutureEpoch {
-			epochs = append(epochs, fork.Epoch)
-		}
+		epochs = append(epochs, fork.Epoch)
 	}
 	for _, blobParameters := range beaconConfig.BlobSchedule {
 		epochs = append(epochs, blobParameters.Epoch)
 	}
 	digests := make(map[string]clparams.StateVersion, len(epochs))
 	for _, epoch := range epochs {
+		if epoch == math.MaxUint64 {
+			continue
+		}
 		digest, err := p.ethClock.ComputeForkDigest(epoch)
 		if err != nil {
 			return nil, err
@@ -158,16 +173,10 @@ func (p *p2pManager) scheduledForkDigests(beaconConfig *clparams.BeaconChainConf
 }
 
 // gossipSubscriptionFilter accepts only gossip topics of the scheduled forks and refuses oversized batches.
-func gossipSubscriptionFilter(forkDigests map[string]clparams.StateVersion, topicNames []string) pubsub.SubscriptionFilter {
-	topics := make([]string, 0, len(forkDigests)*len(topicNames))
+func gossipSubscriptionFilter(forkDigests map[string]clparams.StateVersion, networkConfig *clparams.NetworkConfig, beaconConfig *clparams.BeaconChainConfig) pubsub.SubscriptionFilter {
+	var topics []string
 	for digest, version := range forkDigests {
-		for _, name := range topicNames {
-			if !version.HasSyncCommittee() && strings.HasPrefix(name, "sync_committee_") {
-				continue
-			}
-			if !version.HasLightClient() && (name == gossip.TopicNameLightClientFinalityUpdate || name == gossip.TopicNameLightClientOptimisticUpdate) {
-				continue
-			}
+		for _, name := range gossipTopicNames(networkConfig, beaconConfig, version) {
 			topics = append(topics, "/eth2/"+digest+"/"+name+"/"+gossip.SSZSnappyCodec)
 		}
 	}
