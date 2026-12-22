@@ -1125,12 +1125,11 @@ func TestBeaconBlocksRejectWrongSlotDigest(t *testing.T) {
 	current, err := client.ethClock.ComputeForkDigest(6)
 	require.NoError(t, err)
 	require.NotEqual(t, current, stale)
-	var response bytes.Buffer
-	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, stale[:]...))
+	response := encodeChunk(t, stale, block)
 
 	for _, method := range []string{"range", "directed range", "root"} {
 		t.Run(method, func(t *testing.T) {
-			sentinel := &blockResponseSentinel{response: response.Bytes()}
+			sentinel := &blockResponseSentinel{response: response}
 			client.sentinel = sentinel
 			var blocks []*cltypes.SignedBeaconBlock
 			var err error
@@ -1163,9 +1162,7 @@ func TestBeaconBlocksByRootChecksRequestedBlocks(t *testing.T) {
 		require.NoError(t, err)
 		digest, err := client.ethClock.ComputeForkDigest(epoch)
 		require.NoError(t, err)
-		var chunk bytes.Buffer
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&chunk, block, digest[:]...))
-		return root, chunk.Bytes()
+		return root, encodeChunk(t, digest, block)
 	}
 	gloasRoot, gloas := chunkFor(clparams.GloasVersion)
 	_, heze := chunkFor(clparams.HezeVersion)

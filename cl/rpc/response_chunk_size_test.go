@@ -35,8 +35,13 @@ func testClient(t *testing.T, fork clparams.StateVersion) (*BeaconRpcP2P, common
 
 func zeroChunk(t *testing.T, digest common.Bytes4, size int) []byte {
 	t.Helper()
+	return encodeChunk(t, digest, rawSSZBytes(make([]byte, size)))
+}
+
+func encodeChunk(t *testing.T, digest common.Bytes4, value ssz.Marshaler) []byte {
+	t.Helper()
 	var response bytes.Buffer
-	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, rawSSZBytes(make([]byte, size)), digest[:]...))
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, value, digest[:]...))
 	return response.Bytes()
 }
 
@@ -61,12 +66,8 @@ func TestBeaconBlocksByRangePQChunkLimits(t *testing.T) {
 	offset := binary.LittleEndian.Uint32(raw)
 	padded := slices.Insert(bytes.Clone(raw), int(offset), 0)
 	binary.LittleEndian.PutUint32(padded, offset+1)
-	encode := func(raw []byte) []byte {
-		var chunk bytes.Buffer
-		require.NoError(t, ssz_snappy.EncodeAndWrite(&chunk, rawSSZBytes(raw), pqDigest[:]...))
-		return chunk.Bytes()
-	}
-	valid := encode(raw)
+	hezeChunk := encodeChunk(t, hezeDigest, heze)
+	valid := encodeChunk(t, pqDigest, rawSSZBytes(raw))
 	oversize := binary.AppendUvarint(pqDigest[:], clparams.MaxPayloadSize+1)
 
 	for _, tc := range []struct {
@@ -76,17 +77,13 @@ func TestBeaconBlocksByRangePQChunkLimits(t *testing.T) {
 		ban     bool
 	}{
 		{"maximum proof", valid, nil, false},
-		{"oversize proof", encode(append(raw, 0)), ssz.ErrTooBigList, true},
-		{"padding before block", encode(padded), ssz.ErrFirstOffset, true},
+		{"oversize proof", encodeChunk(t, pqDigest, rawSSZBytes(append(raw, 0))), ssz.ErrTooBigList, true},
+		{"padding before block", encodeChunk(t, pqDigest, rawSSZBytes(padded)), ssz.ErrFirstOffset, true},
 		{"oversize chunk", oversize, errChunkTooLarge, true},
 		{"truncated chunk", valid[:len(valid)-1], ErrInvalidResponse, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var response bytes.Buffer
-			require.NoError(t, ssz_snappy.EncodeAndWrite(&response, heze, hezeDigest[:]...))
-			require.NoError(t, response.WriteByte(0))
-			response.Write(tc.chunk)
-			sentinel := &blockResponseSentinel{response: response.Bytes()}
+			sentinel := &blockResponseSentinel{response: bytes.Join([][]byte{hezeChunk, tc.chunk}, []byte{0})}
 			client.sentinel = sentinel
 			blocks, peer, err := client.SendBeaconBlocksByRangeReq(t.Context(), slot-1, 2)
 			require.ErrorIs(t, err, tc.wantErr)
