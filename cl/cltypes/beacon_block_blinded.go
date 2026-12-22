@@ -332,7 +332,28 @@ func (b *BlindedBeaconBody) UnmarshalJSON(buf []byte) error {
 	})
 }
 
+func withListLimit[T solid.EncodableHashableSSZ](list *solid.ListSSZ[T], limit int) *solid.ListSSZ[T] {
+	if list == nil || list.Cap() == limit {
+		return list
+	}
+	updated := solid.NewDynamicListSSZ[T](limit)
+	for i := range list.Len() {
+		updated.Append(list.Get(i))
+	}
+	return updated
+}
+
 func (b *BlindedBeaconBody) SetVersion(version clparams.StateVersion) *BlindedBeaconBody {
+	if b.Version.AfterOrEqual(clparams.ElectraVersion) != version.AfterOrEqual(clparams.ElectraVersion) {
+		limits := beaconBodyLimitsForConfig(b.beaconCfg, version)
+		b.AttesterSlashings = withListLimit(b.AttesterSlashings, limits.attesterSlashings)
+		b.Attestations = withListLimit(b.Attestations, limits.attestations)
+		if version < clparams.ElectraVersion {
+			b.ExecutionRequests = nil
+		} else if b.ExecutionRequests == nil && b.beaconCfg != nil {
+			b.ExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, version)
+		}
+	}
 	b.Version = version
 	if b.ExecutionPayload == nil {
 		b.ExecutionPayload = NewEth1Header(version)
@@ -426,7 +447,12 @@ func (b *BlindedBeaconBody) EncodingSizeSSZ() (size int) {
 }
 
 func (b *BlindedBeaconBody) DecodeSSZ(buf []byte, version int) error {
-	b.Version = clparams.StateVersion(version)
+	if v := clparams.StateVersion(version); v != b.Version {
+		*b = BlindedBeaconBody{Version: v, beaconCfg: b.beaconCfg}
+		if v.AfterOrEqual(clparams.ElectraVersion) && b.beaconCfg != nil {
+			b.ExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, v)
+		}
+	}
 
 	if len(buf) < b.EncodingSizeSSZ() {
 		return fmt.Errorf("[BeaconBody] err: %w", ssz.ErrLowBufferSize)

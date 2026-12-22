@@ -74,7 +74,6 @@ func SetStatePruneProgress(tx kv.RwTx, table string, slot uint64) error {
 }
 
 func ReadSlotData(getFn GetValFn, slot uint64) (*SlotData, error) {
-	sd := &SlotData{}
 	v, err := getFn(kv.SlotData, base_encoding.Encode64ToBytes4(slot))
 	if err != nil {
 		return nil, err
@@ -82,9 +81,11 @@ func ReadSlotData(getFn GetValFn, slot uint64) (*SlotData, error) {
 	if len(v) == 0 {
 		return nil, nil
 	}
-	buf := bytes.NewBuffer(v)
-
-	err = sd.Deserialize(buf)
+	if err := ValidateSlotDataWord(v); err != nil {
+		return nil, err
+	}
+	sd := &SlotData{}
+	err = sd.decode(clparams.StateVersion(v[0]), v[9:])
 	return sd, err
 }
 

@@ -108,27 +108,34 @@ func (m *SlotData) Serialize(w io.Writer) error {
 
 // Deserialize deserializes the state from a byte slice with zstd compression.
 func (m *SlotData) Deserialize(r io.Reader) error {
-	m.Eth1Data = &cltypes.Eth1Data{}
-	m.Fork = &cltypes.Fork{}
-
 	var header [9]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return err
 	}
 	version := clparams.StateVersion(header[0])
-	if err := validateSlotDataVersion(version); err != nil {
-		return err
-	}
-	m.Version = version
-	payloadLength := binary.BigEndian.Uint64(header[1:])
-	buf, err := io.ReadAll(io.LimitReader(r, int64(payloadLength)))
+	length := binary.BigEndian.Uint64(header[1:])
+	prefix, err := slotDataPrefixSize(version, length)
 	if err != nil {
 		return err
 	}
-	if uint64(len(buf)) != payloadLength {
-		return io.ErrUnexpectedEOF
+	buf := make([]byte, prefix)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return err
 	}
-	return ssz2.UnmarshalSSZ(buf, int(m.Version), m.getSchema()...)
+	if err := validateSlotDataQueues(buf, slotDataPayloadSizes[version], length); err != nil {
+		return err
+	}
+	if length > prefix {
+		if _, err := io.CopyN(io.Discard, r, int64(length-prefix)); err != nil {
+			return err
+		}
+	}
+	return m.decode(version, buf)
+}
+
+func (m *SlotData) decode(version clparams.StateVersion, payload []byte) error {
+	*m = SlotData{Version: version, Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}}
+	return ssz2.UnmarshalSSZ(payload[:slotDataPayloadSizes[version]], int(version), m.getSchema()...)
 }
 
 func (m *SlotData) getSchema() []any {

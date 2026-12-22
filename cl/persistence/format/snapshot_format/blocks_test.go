@@ -124,36 +124,70 @@ func TestBlockSnapshotEncoding(t *testing.T) {
 	}
 }
 
-func TestSnapshotBlockJSONBeforeBellatrix(t *testing.T) {
+func TestSnapshotBlockJSONForkFields(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
-	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
+	for version := clparams.Phase0Version; version <= clparams.HighestStateVersion; version++ {
 		t.Run(version.String(), func(t *testing.T) {
-			var buf bytes.Buffer
-			_, err := snapshot_format.WriteBlockForSnapshot(&buf, cltypes.NewSignedBeaconBlock(cfg, version), nil)
-			require.NoError(t, err)
-			block, err := snapshot_format.ReadBlockFromSnapshot(&buf, nil, cfg)
-			require.NoError(t, err)
-
-			if version == clparams.Phase0Version {
-				block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
-			}
-			blinded, err := block.Blinded()
-			require.NoError(t, err)
-			for _, value := range []any{block.Block.Body, blinded.Block.Body} {
+			check := func(value any, blinded bool) {
+				t.Helper()
 				data, err := json.Marshal(value)
 				require.NoError(t, err)
 				var body map[string]json.RawMessage
 				require.NoError(t, json.Unmarshal(data, &body))
-				require.Contains(t, body, "eth1_data")
-				_, hasAggregate := body["sync_aggregate"]
-				if hasAggregate != (version == clparams.AltairVersion) {
-					t.Errorf("%T: sync_aggregate present = %t", value, hasAggregate)
-				}
-				for _, field := range []string{"execution_payload", "execution_payload_header", "bls_to_execution_changes", "blob_kzg_commitments"} {
-					if _, ok := body[field]; ok {
-						t.Errorf("%T: unexpected field %s", value, field)
+				checkField := func(fields map[string]json.RawMessage, name string, want bool) {
+					t.Helper()
+					_, ok := fields[name]
+					if ok != want {
+						t.Errorf("%T: %s present = %t", value, name, ok)
 					}
 				}
+				gloas := version >= clparams.GloasVersion
+				payload := version >= clparams.BellatrixVersion && !gloas
+				checkField(body, "eth1_data", version < clparams.HezeVersion)
+				checkField(body, "deposits", version < clparams.HezeVersion)
+				checkField(body, "sync_aggregate", version >= clparams.AltairVersion)
+				checkField(body, "execution_payload", payload && !blinded)
+				checkField(body, "execution_payload_header", payload && blinded)
+				checkField(body, "bls_to_execution_changes", version >= clparams.CapellaVersion)
+				checkField(body, "blob_kzg_commitments", version >= clparams.DenebVersion && !gloas)
+				checkField(body, "execution_requests", version >= clparams.ElectraVersion && !gloas)
+				checkField(body, "signed_execution_payload_bid", gloas)
+				checkField(body, "payload_attestations", gloas)
+				checkField(body, "parent_execution_requests", gloas)
+				if payload {
+					key, withdrawals := "execution_payload", "withdrawals"
+					if blinded {
+						key, withdrawals = "execution_payload_header", "withdrawals_root"
+					}
+					var execution map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(body[key], &execution))
+					checkField(execution, withdrawals, version >= clparams.CapellaVersion)
+					checkField(execution, "blob_gas_used", version >= clparams.DenebVersion)
+					checkField(execution, "excess_blob_gas", version >= clparams.DenebVersion)
+				}
+			}
+			var buf bytes.Buffer
+			source := cltypes.NewSignedBeaconBlock(cfg, version)
+			reader := snapshot_format.MockBlockReader{Block: source.Block.Body.ExecutionPayload}
+			if version >= clparams.BellatrixVersion && version < clparams.GloasVersion {
+				reader.Block.BlockHash[0] = 1
+			}
+			_, err := snapshot_format.WriteBlockForSnapshot(&buf, source, nil)
+			require.NoError(t, err)
+			check(source.Block.Body, false)
+			block, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(buf.Bytes()), &reader, cfg)
+			require.NoError(t, err)
+			if version == clparams.Phase0Version {
+				block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
+			}
+			check(block.Block.Body, false)
+			if version < clparams.GloasVersion {
+				blinded, err := block.Blinded()
+				require.NoError(t, err)
+				check(blinded.Block.Body, true)
+				stored, err := snapshot_format.ReadBlindedBlockFromSnapshot(&buf, cfg)
+				require.NoError(t, err)
+				check(stored.Block.Body, true)
 			}
 		})
 	}

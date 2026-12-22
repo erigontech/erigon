@@ -355,6 +355,12 @@ func TestSlotDataReadSlotDataPreGloasReturnsZeroGloasFields(t *testing.T) {
 }
 
 func TestValidateSlotDataWordRejectsMalformedFrames(t *testing.T) {
+	reject := func(t *testing.T, raw []byte) {
+		t.Helper()
+		require.Error(t, ValidateSlotDataWord(raw))
+		_, err := ReadSlotData(func(string, []byte) ([]byte, error) { return raw, nil }, 0)
+		require.Error(t, err)
+	}
 	encode := func(t *testing.T, version clparams.StateVersion) []byte {
 		t.Helper()
 		var buf bytes.Buffer
@@ -374,26 +380,40 @@ func TestValidateSlotDataWordRejectsMalformedFrames(t *testing.T) {
 		require.EqualError(t, ValidateSlotDataWord(raw), want)
 		_, err := ReadSlotData(func(string, []byte) ([]byte, error) { return raw, nil }, 0)
 		require.EqualError(t, err, want)
+		reader := bytes.NewReader(raw)
+		require.EqualError(t, (&SlotData{}).Deserialize(reader), want)
+		require.Equal(t, 9, len(raw)-reader.Len())
 	})
 	t.Run("declared length", func(t *testing.T) {
 		raw := encode(t, clparams.ElectraVersion)
 		binary.BigEndian.PutUint64(raw[1:9], uint64(len(raw)))
-		require.Error(t, ValidateSlotDataWord(raw))
+		reject(t, raw)
 	})
 	t.Run("truncated payload", func(t *testing.T) {
 		raw := encode(t, clparams.ElectraVersion)
-		raw = raw[:len(raw)-1]
-		require.Error(t, ValidateSlotDataWord(raw))
+		reject(t, raw[:len(raw)-1])
+		require.Error(t, (&SlotData{}).Deserialize(bytes.NewReader(raw[:len(raw)-1])))
 	})
 	t.Run("trailing bytes", func(t *testing.T) {
 		raw := append(encode(t, clparams.ElectraVersion), 0)
-		require.Error(t, ValidateSlotDataWord(raw))
+		reject(t, raw)
 	})
 	t.Run("version without payload", func(t *testing.T) {
 		raw := encode(t, clparams.ElectraVersion)
 		raw[0] = byte(clparams.GloasVersion)
-		require.Error(t, ValidateSlotDataWord(raw))
+		reject(t, raw)
 	})
+	for version := clparams.Phase0Version; version <= clparams.HighestStateVersion; version++ {
+		t.Run(version.String(), func(t *testing.T) {
+			raw := append(encode(t, version), 0)
+			binary.BigEndian.PutUint64(raw[1:9], uint64(len(raw)-9))
+			t.Run("row", func(t *testing.T) { reject(t, raw) })
+			reader := bytes.NewReader(raw)
+			err := (&SlotData{}).Deserialize(reader)
+			require.Equal(t, 9, len(raw)-reader.Len())
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestSlotDataDeserializeAcceptsVersionedRows(t *testing.T) {
@@ -416,7 +436,7 @@ func TestSlotDataDeserializeAcceptsVersionedRows(t *testing.T) {
 			require.NoError(t, want.Serialize(&buf))
 			require.NoError(t, ValidateSlotDataWord(buf.Bytes()))
 
-			got := &SlotData{}
+			got := &SlotData{LatestBlockHash: common.Hash{1}, EarliestExitEpoch: 99}
 			require.NoError(t, got.Deserialize(&buf))
 			require.Equal(t, want, got)
 		})
@@ -478,13 +498,28 @@ func encodeElectraSlotDataWord(t *testing.T, legacy bool) []byte {
 func TestValidateSlotDataWordChecksLegacyQueueOffsets(t *testing.T) {
 	raw := encodeElectraSlotDataWord(t, true)
 	require.NoError(t, ValidateSlotDataWord(raw))
+	row, err := ReadSlotData(func(string, []byte) ([]byte, error) { return raw, nil }, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 42, row.ValidatorLength)
+	require.Error(t, (&SlotData{}).Deserialize(bytes.NewReader(raw[:len(raw)-1])))
 
 	invalid := bytes.Clone(raw)
 	offset := len(encodeElectraSlotDataWord(t, false))
 	binary.LittleEndian.PutUint32(invalid[offset:offset+4], 0)
 	require.Error(t, ValidateSlotDataWord(invalid))
+	reader := bytes.NewReader(invalid)
+	require.Error(t, (&SlotData{}).Deserialize(reader))
+	require.Equal(t, offset+12, len(invalid)-reader.Len())
 
 	invalid = raw[:len(raw)-1]
 	binary.BigEndian.PutUint64(invalid[1:9], uint64(len(invalid)-9))
 	require.Error(t, ValidateSlotDataWord(invalid))
+	reader = bytes.NewReader(invalid)
+	require.Error(t, (&SlotData{}).Deserialize(reader))
+	require.Equal(t, 9, len(invalid)-reader.Len())
+
+	binary.BigEndian.PutUint64(invalid[1:9], 1<<32+4)
+	reader = bytes.NewReader(invalid)
+	require.Error(t, (&SlotData{}).Deserialize(reader))
+	require.Equal(t, 9, len(invalid)-reader.Len())
 }

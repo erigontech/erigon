@@ -923,6 +923,72 @@ func TestBeaconBodyDepositsLimit(t *testing.T) {
 	}
 }
 
+func TestBeaconBodyForkReuse(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, tc := range []struct {
+		from, to clparams.StateVersion
+	}{
+		{clparams.ElectraVersion, clparams.DenebVersion},
+		{clparams.DenebVersion, clparams.ElectraVersion},
+		{clparams.FuluVersion, clparams.GloasVersion},
+		{clparams.GloasVersion, clparams.FuluVersion},
+	} {
+		t.Run(tc.from.String()+"To"+tc.to.String(), func(t *testing.T) {
+			check := func(t *testing.T, fresh, reused solid.EncodableHashableSSZ, decode func([]byte, int) error) {
+				t.Helper()
+				want, err := fresh.HashSSZ()
+				require.NoError(t, err)
+				encoded, err := fresh.EncodeSSZ(nil)
+				require.NoError(t, err)
+				_, err = reused.HashSSZ()
+				require.NoError(t, err)
+				require.NoError(t, decode(encoded, int(tc.to)))
+				got, err := reused.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, encoded, got)
+				root, err := reused.HashSSZ()
+				require.NoError(t, err)
+				assert.Equal(t, want, root)
+				expectedJSON, err := json.Marshal(fresh)
+				require.NoError(t, err)
+				actualJSON, err := json.Marshal(reused)
+				require.NoError(t, err)
+				assert.JSONEq(t, string(expectedJSON), string(actualJSON))
+			}
+			t.Run("full", func(t *testing.T) {
+				body := NewBeaconBody(cfg, tc.from)
+				check(t, NewBeaconBody(cfg, tc.to), body, body.DecodeSSZ)
+			})
+			t.Run("strict", func(t *testing.T) {
+				body := NewBeaconBody(cfg, tc.from)
+				check(t, NewBeaconBody(cfg, tc.to), body, body.DecodeSSZStrict)
+			})
+			if tc.from < clparams.GloasVersion && tc.to < clparams.GloasVersion {
+				t.Run("blinded", func(t *testing.T) {
+					body := NewBlindedBeaconBody(cfg, tc.from)
+					check(t, NewBlindedBeaconBody(cfg, tc.to), body, body.DecodeSSZ)
+				})
+			}
+		})
+	}
+}
+
+func TestBlindedBeaconBodySetVersion(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	body := NewBlindedBeaconBody(cfg, clparams.ElectraVersion)
+	_, err := body.HashSSZ()
+	require.NoError(t, err)
+	body.SetVersion(clparams.DenebVersion)
+	data, err := json.Marshal(body)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), `"execution_requests"`)
+	want, err := NewBlindedBeaconBody(cfg, clparams.DenebVersion).HashSSZ()
+	require.NoError(t, err)
+	got, err := body.HashSSZ()
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+}
+
 func TestBeaconBodyReusedGloasReceiverDecodesFuluDeposits(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	fulu := NewBeaconBody(cfg, clparams.FuluVersion)

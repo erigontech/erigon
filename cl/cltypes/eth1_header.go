@@ -179,9 +179,9 @@ func (h *Eth1Header) MarshalJSON() ([]byte, error) {
 		BaseFeePerGas    string           `json:"base_fee_per_gas"`
 		BlockHash        common.Hash      `json:"block_hash"`
 		TransactionsRoot common.Hash      `json:"transactions_root"`
-		WithdrawalsRoot  common.Hash      `json:"withdrawals_root"`
-		BlobGasUsed      uint64           `json:"blob_gas_used,string"`
-		ExcessBlobGas    uint64           `json:"excess_blob_gas,string"`
+		WithdrawalsRoot  *common.Hash     `json:"withdrawals_root,omitempty"`
+		BlobGasUsed      *uint64          `json:"blob_gas_used,string,omitempty"`
+		ExcessBlobGas    *uint64          `json:"excess_blob_gas,string,omitempty"`
 	}
 	base := basePayload{
 		ParentHash:       h.ParentHash,
@@ -198,9 +198,13 @@ func (h *Eth1Header) MarshalJSON() ([]byte, error) {
 		BaseFeePerGas:    baseFeePerGas.Dec(),
 		BlockHash:        h.BlockHash,
 		TransactionsRoot: h.TransactionsRoot,
-		WithdrawalsRoot:  h.WithdrawalsRoot,
-		BlobGasUsed:      h.BlobGasUsed,
-		ExcessBlobGas:    h.ExcessBlobGas,
+	}
+	if h.version >= clparams.CapellaVersion {
+		base.WithdrawalsRoot = &h.WithdrawalsRoot
+	}
+	if h.version >= clparams.DenebVersion {
+		base.BlobGasUsed = &h.BlobGasUsed
+		base.ExcessBlobGas = &h.ExcessBlobGas
 	}
 
 	return json.Marshal(base)
