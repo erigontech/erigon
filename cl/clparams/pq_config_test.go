@@ -63,6 +63,8 @@ func TestCustomConfigLoadsPQDevnetConfig(t *testing.T) {
 
 func TestPQPresetDefaults(t *testing.T) {
 	cfg := MainnetBeaconConfig
+	require.Equal(t, uint64(512), cfg.PtcSizeForVersion(HezeVersion))
+	require.Equal(t, uint64(32), cfg.PtcSizeForVersion(PQVersion))
 	require.Equal(t, uint64(16), cfg.MaxCommitteesPerSlotPQ)
 	require.Equal(t, uint64(2), cfg.MinAttestationInclusionDelayPQ)
 	require.Equal(t, uint64(1<<20), cfg.MaxStarkProofSize)
@@ -75,9 +77,18 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Empty(t, cfg.XCommitteeCounts)
 
 	ApplyMinimalPreset(&cfg)
+	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(HezeVersion))
+	require.Equal(t, uint64(8), cfg.PtcSizeForVersion(PQVersion))
 	require.Equal(t, uint64(4), cfg.MaxCommitteesPerSlotPQ)
 	require.Equal(t, uint64(4), cfg.XMaxCommitteeCountPerSlot)
 	require.Equal(t, uint64(8), cfg.PreregistrationExpiryEpochs)
+}
+
+func TestCustomConfigPQCommitteeSize(t *testing.T) {
+	cfg, err := loadConfigString(t, pqAtGenesis+"PTC_SIZE: 128\nPTC_SIZE_PQ: 16\n")
+	require.NoError(t, err)
+	require.Equal(t, uint64(128), cfg.PtcSizeForVersion(GloasVersion))
+	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(PQVersion))
 }
 
 const pqAtGenesis = allForksBeforePQAtGenesis + "PQ_FORK_EPOCH: 0\n"
