@@ -38,7 +38,6 @@ import (
 	networkgossip "github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
-	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -484,12 +483,8 @@ func (a *ApiHandler) readAttesterSlashing(w http.ResponseWriter, r *http.Request
 }
 
 func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Request, req *cltypes.AttesterSlashing) {
-	if err := a.forkchoiceStore.OnAttesterSlashing(req, false, true); errors.Is(err, forkchoice.ErrIgnore) {
-		// An API submission is validated before it is ignored, so without a pooled copy the request itself is broadcast.
-		if pooled, ok := a.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(req)); ok {
-			req = pooled
-		}
-	} else if err != nil {
+	// An API submission is validated before it is ignored, so an ignored one is broadcast too.
+	if err := a.forkchoiceStore.OnAttesterSlashing(req, false, true); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
 		poolSubmissionError(err).WriteTo(w)
 		return
 	}

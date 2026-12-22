@@ -107,6 +107,7 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 				tamperedSSZ, err := slashing.EncodeSSZ(nil)
 				require.NoError(t, err)
 				require.NotEqual(t, encoded, tamperedSSZ)
+				encoded = tamperedSSZ
 			}
 			body, err := json.Marshal(slashing)
 			require.NoError(t, err)
