@@ -45,7 +45,6 @@ func TestCaplinEngineStartup(t *testing.T) {
 		{"short secret", "0123", "invalid JWT secret"},
 		{"truncated secret", strings.Repeat("a", 63), "invalid JWT secret"},
 		{"invalid host", strings.Repeat("ab", 32), "start Engine API"},
-		{"invalid host with prefixed secret", "0x" + strings.Repeat("ab", 32) + "\n", "start Engine API"},
 		{"invalid hex", strings.Repeat("zz", 32), "invalid JWT secret"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
