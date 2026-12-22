@@ -1235,6 +1235,8 @@ func TestReadFill_DomainsWithoutFillsDoNotFill(t *testing.T) {
 	require.NoError(t, err)
 	_, _, err = noFills.GetLatest(kv.StorageDomain, tx, byNoFills)
 	require.NoError(t, err)
+	_, _, err = noFills.AsSnapshotGetter(tx).GetLatest(kv.StorageDomain, byNoFills, kv.GetLatestOptions{})
+	require.NoError(t, err)
 	_, _, err = other.AsGetter(tx).GetLatest(kv.StorageDomain, byOther, kv.GetLatestOptions{})
 	require.NoError(t, err)
 	_, ok := sc.View(nil).Get(kv.StorageDomain, byNoFills)
