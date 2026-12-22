@@ -1074,7 +1074,7 @@ func (s *BaseRoSnapshots) reclaimRetiredLocked() {
 	cur := s.visible.Load()
 	var held map[string]bool
 	var toDelete retiredSegments
-	for h := s.oldestVisible; h != cur && h.refcnt.Sum() == 0; h = h.next {
+	for h := s.oldestVisible; h != cur && h.refcnt.Load() == 0; h = h.next {
 		if len(h.retired) != 0 && held == nil {
 			held = s.retainedIndexPaths()
 		}

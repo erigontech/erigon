@@ -2614,7 +2614,7 @@ func (a *Aggregator) releaseVisibleFiles(v *aggregatorVisible) {
 // The caller holds dirtyFilesLock during collection and closes the returned files.
 func (a *Aggregator) reclaimRetiredLocked() (toReclaim retiredFiles) {
 	cur := a.visible.Load()
-	for h := a.oldestVisible; h != cur && h.refcnt.Sum() == 0; h = h.next {
+	for h := a.oldestVisible; h != cur && h.refcnt.Load() == 0; h = h.next {
 		toReclaim = append(toReclaim, h.retired...)
 		h.retired = nil
 		a.oldestVisible = h.next

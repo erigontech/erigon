@@ -26,12 +26,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestShardedCounterSumsAcrossShards(t *testing.T) {
+func TestShardedCounterLoadSumsShards(t *testing.T) {
 	var c ShardedCounter
-	require.Zero(t, c.Sum())
+	require.Zero(t, c.Load())
 	c.Add(3)
 	c.Add(-1)
-	require.Equal(t, int64(2), c.Sum())
+	require.Equal(t, int64(2), c.Load())
 }
 
 // Adds and releases on different Ps, and after GOMAXPROCS grows, still sum exactly.
@@ -52,15 +52,15 @@ func TestShardedCounterParallel(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	require.Equal(t, int64(32), c.Sum())
+	require.Equal(t, int64(32), c.Load())
 }
 
 // Holders on different Ps take turns: each drops the pin of the one before it, then takes a pin
 // for the one after it. The true count never falls below 1, but the subtraction and the add of a
 // turn land on a shard other than those of the next turn.
-func TestShardedCounterSumSeesAPinHandedOver(t *testing.T) {
+func TestShardedCounterLoadSeesAPinHandedOver(t *testing.T) {
 	holders := max(min(runtime.NumCPU()-2, 8), 2)
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(256)) // many shards make a Sum slow enough to span several turns
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(256)) // many shards make a Load slow enough to span several turns
 	var c ShardedCounter
 	c.Add(2)
 	var turn atomic.Int64
@@ -84,8 +84,8 @@ func TestShardedCounterSumSeesAPinHandedOver(t *testing.T) {
 	}()
 	deadline := time.Now().Add(time.Second)
 	for i := 0; time.Now().Before(deadline); i++ {
-		if sum := c.Sum(); sum < 1 {
-			t.Fatalf("Sum = %d at read %d, but a pin was always held", sum, i)
+		if sum := c.Load(); sum < 1 {
+			t.Fatalf("Load = %d at read %d, but a pin was always held", sum, i)
 		}
 	}
 }
