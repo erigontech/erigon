@@ -1370,7 +1370,7 @@ func (tx *MdbxTx) Commit() error {
 	// production runs don't get a log line per chaindata commit.
 	if mdbxTraceTx && tx.db.opts.label == dbcfg.ChainDB {
 		tx.db.liveTxsMu.Lock()
-		openTxs := len(tx.db.liveTxs) + 1 // the committer has already left liveTxs
+		openTxs := len(tx.db.liveTxs)
 		tx.db.liveTxsMu.Unlock()
 		tx.db.opts.log.Info(
 			"[mdbx] commit",

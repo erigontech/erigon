@@ -22,7 +22,8 @@ import (
 )
 
 // ShardedCounter is a counter split over per-P shards on separate cache lines, so adds on
-// different Ps write no shared line. Each shard counts adds and subtractions apart, and both only
+// different Ps write no shared line. The shards are sized to GOMAXPROCS at first use; Ps added
+// later share shards. Each shard counts adds and subtractions apart, and both only
 // grow. Load reads every subtraction before any add, so it never reports less than the count had at
 // some moment during the call. So while the count is never negative, a Load of 0 means it was 0
 // then, even while counts move between shards. The zero value is ready to use.

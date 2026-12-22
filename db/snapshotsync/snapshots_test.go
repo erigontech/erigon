@@ -2153,12 +2153,7 @@ func TestOpenListOpensOnlyNamedFiles(t *testing.T) {
 // Releasing a superseded generation that another reader still pins has nothing to reclaim, so
 // it must not wait for dirtyLock.
 func TestReleaseOfPinnedSupersededGenerationSkipsDirtyLock(t *testing.T) {
-	logger := log.New()
-	tmpDir := t.TempDir()
-	for _, snT := range snaptype2.BlockSnapshotTypes {
-		createTestSegmentFile(t, 0, 1_000, snT.Enum(), tmpDir, version.V1_0, logger)
-	}
-	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, tmpDir, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, t.TempDir(), snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, log.New())
 	defer s.Close()
 	require.NoError(t, s.OpenFolder())
 	first, second := s.View(), s.View()
