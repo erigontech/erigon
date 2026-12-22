@@ -17,8 +17,11 @@
 package shuffling_test
 
 import (
+	"crypto/sha256"
 	_ "embed"
 	"encoding/binary"
+	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +29,8 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
+	"github.com/erigontech/erigon/cl/utils/eth2shuffle"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 )
 
@@ -103,4 +108,33 @@ func TestComputeProposerIndicesSlotOrder(t *testing.T) {
 			require.Equal(t, want, got)
 		}
 	}
+}
+
+func TestShuffledIndicesMatchReference(t *testing.T) {
+	for _, n := range []int{0, 1, 2, 3, 255, 256, 257, 65_535, 65_536, 65_537, 131_071} {
+		checkShuffledIndices[uint32](t, n)
+		checkShuffledIndices[uint64](t, n)
+	}
+	previous := runtime.GOMAXPROCS(8)
+	defer runtime.GOMAXPROCS(previous)
+	checkShuffledIndices[uint32](t, 262_147)
+	checkShuffledIndices[uint64](t, 262_147)
+}
+
+func checkShuffledIndices[T uint32 | uint64](t *testing.T, n int) {
+	t.Helper()
+	cfg := &clparams.MainnetBeaconConfig
+	mix := common.Hash{byte(n), byte(n >> 8), 0xde}
+	input := make([]T, n)
+	for i := range input {
+		input[i] = T(i*17 + 13)
+	}
+	want := slices.Clone(input)
+	seed := shuffling.GetSeed(mix, 37, cfg.DomainBeaconAttester)
+	eth2shuffle.UnshuffleList(func(buf []byte) []byte {
+		h := sha256.Sum256(buf)
+		return h[:]
+	}, want, uint8(cfg.ShuffleRoundCount), seed)
+	got := shuffling.ComputeShuffledIndicies(cfg, mix, input, input, 37*cfg.SlotsPerEpoch)
+	require.True(t, slices.Equal(want, got), "in-place shuffle of %d %T entries", n, T(0))
 }
