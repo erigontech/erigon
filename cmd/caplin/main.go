@@ -59,6 +59,15 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 		log.Error("[Phase1] Could not initialize caplin", "err", err)
 		return err
 	}
+	var executionEngine execution_client.ExecutionEngine
+	if cfg.RunEngineAPI {
+		cc, err := execution_client.NewExecutionClientEngineRPC(cfg.JwtSecret, cfg.EngineAPIAddr, cfg.EngineAPIPort, nil)
+		if err != nil {
+			return fmt.Errorf("could not start Engine API client: %w", err)
+		}
+		defer cc.Close()
+		executionEngine = cc
+	}
 	if _, err := debug.SetupSimple(ctx, cliCtx, true /* root logger */); err != nil {
 		return err
 	}
@@ -80,6 +89,9 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	log.Root().SetHandler(log.LvlFilterHandler(log.Lvl(cfg.LogLvl), log.StderrHandler))
 	log.Info("[Phase1]", "chain", cliCtx.String(utils.ChainFlag.Name))
 	log.Info("[Phase1] Running Caplin")
+	if executionEngine != nil {
+		log.Info("Started Engine API RPC Client", "addr", cfg.EngineAPIAddr)
+	}
 
 	// setup periodic logging and prometheus updates
 	go mem.LogMemStats(ctx, log.Root())
@@ -89,17 +101,6 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	ctx, cn := context.WithCancel(ctx)
 	defer cn()
 
-	var executionEngine execution_client.ExecutionEngine
-	if cfg.RunEngineAPI {
-		cc, err := execution_client.NewExecutionClientEngineRPC(cfg.JwtSecret, cfg.EngineAPIAddr, cfg.EngineAPIPort, nil)
-		if err != nil {
-			log.Error("could not start engine api", "err", err)
-		} else {
-			log.Info("Started Engine API RPC Client", "addr", cfg.EngineAPIAddr)
-			defer cc.Close()
-			executionEngine = cc
-		}
-	}
 	chainName := cliCtx.String(utils.ChainFlag.Name)
 	_, _, networkId, err := clparams.GetConfigsByNetworkName(chainName)
 	if err != nil {
