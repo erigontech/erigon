@@ -30,6 +30,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 
@@ -38,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/clparams/devgenesis"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
@@ -737,6 +739,69 @@ func TestSyncCommitteesAcrossPQ(t *testing.T) {
 	})
 }
 
+func TestGenesisSyncCommitteeAcrossPQ(t *testing.T) {
+	db, _, _, _, _, h, _, synced, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := h.beaconChainCfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 1, 1, 1
+	cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 1, 1, 1, 2
+	cfg.InitializeForkSchedule()
+	genesis, _, err := devgenesis.BuildGenesisState("sync-committee", 8, cfg, 1, common.Hash{1})
+	require.NoError(t, err)
+	block := cltypes.NewSignedBeaconBlock(cfg, genesis.Version())
+	block.Block.StateRoot, err = genesis.HashSSZ()
+	require.NoError(t, err)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	key := base_encoding.Encode64ToBytes4(0)
+	putSlot := func(tx kv.RwTx, count uint64) error {
+		data := state_accessors.SlotDataFromBeaconState(genesis)
+		data.ValidatorLength = count
+		var row bytes.Buffer
+		if err := data.Serialize(&row); err != nil {
+			return err
+		}
+		return tx.Put(kv.SlotData, key, row.Bytes())
+	}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+			return err
+		}
+		require.NoError(t, putSlot(tx, uint64(genesis.ValidatorLength())))
+		require.NoError(t, tx.Put(kv.CurrentSyncCommittee, key, genesis.CurrentSyncCommittee().Bytes()))
+		table, err := state_accessors.LoadStaticValidatorTable(tx, false, false)
+		require.NoError(t, err)
+		h.stateReader = historical_states_reader.NewHistoricalStatesReader(cfg, nil, table, genesis, nil, synced)
+		return nil
+	}))
+	const path = "states/0/sync_committees"
+	fcu.StateAtBlockRootVal[root] = genesis
+	want := syncCommitteeRequest(t, h, path, "", http.StatusOK)
+	delete(fcu.StateAtBlockRootVal, root)
+	head := pqDutiesState(t)
+	require.NoError(t, head.SetSlot(cfg.PQForkEpoch*cfg.SlotsPerEpoch))
+	require.NoError(t, synced.OnHeadStateWithBlockRoot(head, common.Hash{2}))
+	setDutiesClockEpoch(h, cfg.PQForkEpoch)
+	require.Equal(t, want, syncCommitteeRequest(t, h, path, "", http.StatusOK))
+
+	fcu.FinalizedSlotVal = 1
+	for _, count := range []uint64{9, 7} {
+		t.Run(fmt.Sprintf("%d archived balances", count), func(t *testing.T) {
+			encoder, err := zstd.NewWriter(nil)
+			require.NoError(t, err)
+			dump := encoder.EncodeAll(make([]byte, count*8), nil)
+			encoder.Close()
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				require.NoError(t, putSlot(tx, count))
+				return tx.Put(kv.BalancesDump, key, dump)
+			}))
+			status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/v1/beacon/states/0/validators", "")
+			require.Equal(t, http.StatusInternalServerError, status, body)
+			require.Contains(t, body, state_accessors.ErrHistoryRebuildRequired.Error())
+		})
+	}
+}
+
 type syncCommitteeStateReads struct {
 	*forkchoice.ForkChoiceStore
 	reads int
@@ -776,8 +841,12 @@ func TestPrunedSyncCommitteesAcrossPQ(t *testing.T) {
 	filter := fmt.Sprintf("[%q]", key.String())
 	path := fmt.Sprintf("states/%d/sync_committees", slot)
 	rewards := fmt.Sprintf("rewards/sync_committee/%d", slot)
+	reference := &syncCommitteeStateReads{ForkChoiceStore: store}
+	h.forkchoiceStore = struct{ forkchoice.ForkChoiceStorage }{reference}
 	want := syncCommitteeRequest(t, h, path, "", http.StatusOK)
 	wantRewards := syncCommitteeRequest(t, h, rewards, filter, http.StatusOK)
+	require.Equal(t, 2, reference.reads)
+	h.forkchoiceStore = store
 	require.Contains(t, wantRewards, "validator_index")
 	t.Run("retained committee cache", func(t *testing.T) {
 		tracked := &syncCommitteeStateReads{ForkChoiceStore: store}
