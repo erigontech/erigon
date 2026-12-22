@@ -1,85 +1,230 @@
-# Erigon v3.9.0 — TBD
+# Erigon v3.9.0 — Xenial Xyloid — TBD
 
-### Breaking Changes
+Erigon 3.9.0 gets your node ready for **Glamsterdam on Ethereum mainnet**. It gives block execution
+a head start by warming the state cache between blocks. Smaller indexes help wallets and explorers
+find recent token transfers and other contract events faster.
 
-- rpc: remove the optional `gasBailOut` argument from `trace_replayTransaction`, `trace_replayBlockTransactions`, `trace_transaction`, `trace_get`, `trace_block`, and `trace_filter`. Historical replays always apply normal fee accounting. Remove that argument, including any `null` placeholder, from requests; the optional trace-settings object now follows the required arguments directly (#25602).
-- rpc, txpool: transaction submissions return `transaction pool is not ready; retry later` during startup or state recovery. Clients should retry these temporary failures (#25515).
-- cl/beacon: `GET /eth/v1/events` now subscribes to every `topics` query parameter, as the Beacon API declares it, and still splits each value on commas; previously only the first value was read. A request with no `topics`, or with an unknown or empty value in a later `topics` parameter, now gets `400` instead of a stream: `topics=head&topics=bogus` and `topics=head&topics=` used to open a `head` stream, and a request without `topics` opened a stream that never sent an event. A client that sends a topic Erigon does not support yet, such as `fast_confirmation`, in a later parameter now gets `400`. This can be a breaking change for clients that relied on the old stream (#24722) — by @0xShadowX
-- engine: REST-SSZ clients must migrate from the v3.8 draft API to the routes and wire formats in [execution-apis#793](https://github.com/ethereum/execution-apis/pull/793). Fork-scoped requests now use `/engine/v1/...` with the required `Eth-Execution-Version` header. Blob requests use `POST /engine/v1/blobs/v1` through `/engine/v1/blobs/v4`, replacing `/engine/v{1..3}/blobs`. Capabilities change from `POST` to `GET /engine/v1/capabilities`, returning a JSON object with supported forks, endpoint groups and request limits instead of an SSZ list. `engine_exchangeCapabilities` no longer advertises REST endpoints. Client identity moves from `POST /engine/v1/client/version` to `GET /engine/v1/identity`, and errors use `application/problem+json` (#21729) — by @yperbasis
-- cli: removed the `--vmdebug` flag. Nothing read it, so it had no effect. Remove it from startup arguments and configuration files, or startup will fail (#25788) — by @awskii
-- cli: removed the `--trace.maxtraces` flag. Nothing read it, so it had no effect. `trace_filter` ranges stay limited by `--rpc.blockrange.limit` (default 1000 blocks). remove the flag from startup arguments and configuration files, or startup will fail (#26471).
-- cli: removed the experimental `--aa` flag and `aa` configuration key. Remove them from startup arguments and configuration files, including `aa: false`, or startup will fail. EIP-8141 frame transactions replace RIP-7560 account abstraction and activate at the chain's Bogota fork (#25243).
-- rpc, txpool: the private ETHBACKEND API is now version 5.0.0, replacing `AAValidation` with `FrameValidation`. Upgrade standalone `rpcdaemon` and `txpool` together with `erigon` (#25243).
-- rpc, txpool: the private KV API is now version 7.4.0. State notifications include block slots and completeness; upgrade standalone `rpcdaemon` and `txpool` together with `erigon` (#25515).
-- chain: timestamp-based fork schedules now reject missing required predecessors. Update affected custom genesis configurations and fork overrides before startup; Bogota requires Amsterdam at the same or an earlier timestamp (#25243).
-- rpc: `debug_accountAt`, `debug_storageRangeAt`, `debug_traceCall`, and `debug_traceCallMany` validate transaction positions before checking history retention. Out-of-range positions return an invalid-parameters error instead of reading another block's state. The position after the last user transaction remains valid, and `debug_traceCallMany` keeps `-1` for post-block state. This can be a breaking change (#24388) — by @yperbasis
-- rpc: `vmTrace` operations no longer carry the Erigon-only `idx` member, a `<transaction>-<operation>-...` path string; before Amsterdam and outside `--trace.compat` each operation now has exactly `pc`, `cost`, `op`, `ex` and `sub`. The operation part of the path follows from each operation's position in `ops` and its nesting under `sub`; the transaction part is the envelope's position in a block replay. This can be a breaking change (#25030) — by @banteg
-- rpc: `trace_call` and `trace_callMany` now return `-32001` "block not found" instead of `-32000` for a block number past the head or a block hash that names no known block, as `trace_block` and `trace_replayBlockTransactions` do. A `safe` or `finalized` tag the node cannot resolve yet now returns `-32001` instead of `-39001` in `trace_block`, `trace_replayBlockTransactions`, `trace_call`, `trace_callMany` and the `trace_filter` bounds. This can be a breaking change for clients that match on the error code (#25030) — by @banteg
-- db: the `chaindata` log and trace indices now store txNums in chunks: these tables are 2-6x smaller and `eth_getLogs` over recent blocks is about 10x faster. Existing datadirs need no migration, but the DB schema version becomes 7.1, so older Erigon versions and an older local `rpcdaemon --datadir` refuse the datadir. To downgrade, remove `chaindata/`. Upgrade a local `rpcdaemon` together with `erigon`. This can be a breaking change (#25304) — by @AskAlexSharov
-- db/state, cli: commitment v3 is now the default trie. A datadir whose commitment files are legacy keeps the legacy trie in Erigon, `rpcdaemon`, `integration` and `erigon seg`, and Erigon logs the `erigon seg reset` command that moves it to v3, unless the chain publishes no snapshots, downloads are off, or the snapshot list is overridden; `--experimental.commitment-v3=false` silences the message (#26826). Moving a v3.8 datadir to v3 with `erigon seg reset` also downloads the storage and code domain files, published again as v2.1 (#26817), and the rcache history files, which v3.8 names v3.2 and the v3.9 set v3.1: on a Hoodi full node the reset kept 12 GiB of the 54 GiB snapshot set, and of the 42 GiB downloaded, 23 GiB were v3 commitment and 18 GiB storage, code and rcache history. Only the commitment file names select the trie now: a datadir with legacy commitment state in `chaindata` but no legacy commitment files starts as v3, and Erigon, `rpcdaemon`, `integration`, `erigon seg`, capcli and the downloader refuse its `chaindata`. To keep such a datadir, set `--experimental.commitment-v3=false` for Erigon or `ERIGON_COMMITMENT_V3=false` for the other tools; to move it to v3, run `integration stage_exec --reset` or remove `chaindata`. This can be a breaking change for datadirs upgraded from v3.8 (#27175) — by @awskii
-- rpc: `/health` on the authenticated Engine port now requires a valid JWT, like every other request on that port, and answers 403 without one. The public HTTP port is unchanged. Update monitoring that probes `/health` on the Engine port without a token. `/health` request bodies are limited to 4 KiB. This can be a breaking change (#25871) — by @lupin012
-- rpc: a known block hash that is not canonical no longer returns `-32603` in `trace_call`, `trace_callMany` and `trace_replayBlockTransactions`. `trace_call` and `trace_callMany` return `4444` because the node keeps no state for that block, or `-32001` with `requireCanonical: true`; `trace_replayBlockTransactions` returns `-32001`. This can be a breaking change for clients that match on the error code (#26090) — by @lupin012
-- rpc: `--rpc.batch.limit` now applies to the authenticated Engine port too; before, batches there had no size limit. A client that sends Engine batches with more requests than the limit (default 100) now gets a batch-limit error. This can be a breaking change (#25872) — by @lupin012
-- rpc: `trace_filter` now returns `-32602` instead of `-32000` for a block range wider than `--rpc.blockrange.limit`, as `eth_getLogs` does. This can be a breaking change for clients that match on the error code (#26094) — by @lupin012
-- rpc: an explicit gas of 0 in `eth_call`, `eth_callMany`, `debug_traceCallMany` and the GraphQL call is now a gas limit of 0 and fails with `intrinsic gas too low`, as in `debug_traceCall`, `trace_call` and other clients; before, the call ran with the RPC gas cap. In `eth_callMany` the whole request fails. Omit `gas` to get the gas cap. This can be a breaking change for clients that send 0 to mean the default (#27256) — by @Sahil-4555
-- rpc: `trace_call` and `trace_callMany` now return `-32602` for an unknown member in the override configuration object, such as a misspelled `stateOverride`; before, the member was ignored and the trace ran without the override. This can be a breaking change (#27205) — by @lupin012
-- rpc: `eth_simulateV1` now checks a call's `gas` against the gas left in its block before `--rpc.gascap` lowers it, and returns `-38015` when the call does not fit, as geth, reth and Nethermind do; before, such a call ran with the lowered gas. This can be a breaking change (#27391) — by @Sahil-4555
-- rpc: `debug_traceCall` now returns `-32602` for an unknown `blockOverrides` key, for two keys that differ only in case, and for a `difficulty` override after the merge, as `eth_simulateV1` does. `eth_call` and `debug_traceCall` return `-32602` for a block override `number` above 64 bits; before, they ran the call with its low 64 bits. This can be a breaking change (#26911, #27301) — by @yash251, @takinanton
-- cl/beacon: request bodies of the endpoints that take a list of validators are limited to 32 MiB; a larger body gets `400` with `http: request body too large`. It covers `POST /eth/v1/beacon/rewards/attestations/{epoch}`, `/eth/v1/beacon/rewards/sync_committee/{block_id}`, `/eth/v1/beacon/states/{state_id}/validators`, `/eth/v1/beacon/states/{state_id}/validator_balances`, `/eth/v1/validator/liveness/{epoch}`, `/eth/v1/validator/duties/attester/{epoch}`, `/eth/v1/validator/duties/sync/{epoch}` and `/eth/v1/validator/sync_committee_subscriptions`, which read bodies of any size before, and `/eth/v1/beacon/states/{state_id}/validator_identities`, which had 1 MiB. The `validators`, `validator_balances`, `liveness`, attester duties, sync duties and `sync_committee_subscriptions` endpoints now reject data other than whitespace after the JSON value, as the other three already did. Attestation rewards return each requested validator once, in index order, and skip unknown validators (#27416).
-- txpool: the default `--txpool.globalqueue` is now 10000 instead of 30000. A node on default settings with more queued txns keeps 10000 of them after the upgrade and discards the rest with `QueuedPoolOverflow`; set `--txpool.globalqueue=30000` to keep the old limit. A newly connected peer now gets at most 4096 hashes: pending txns first, then base-fee txns, and no queued txns. `--txpool.newpeer.announcements` sets the cap, and `0` removes it; queued txns are still not announced (#27742).
+### Glamsterdam on mainnet
 
-### Added
+**Upgrade mainnet nodes before 26 January 2027 at 14:40:23 UTC.** If you use an external consensus
+client, upgrade it to a release that supports the same activation.
 
-- txpool: support EIP-8272 recent-root verifier prefixes for frame transactions at the Bogota devnet-1 spec level, with dependency revalidation and root expiry (#25515).
-- execution, rpc: add EIP-7906 transaction assertions (`ASSERT`, `TXTRACE`, and `EVENTDATACOPY`) at the Bogota devnet-2 spec level. Activation requires EIP-8253's state cleanup (#26280) to be in effect (#25602).
-- execution: implement EIP-8253 at Bogota activation, setting the nonce of configured zero-nonce storage accounts to one. Mainnet and bloatnet use the published 28-account Mainnet list; other chains supply their own `zeroNonceStorageAccounts` list. For an existing custom-chain datadir, add the list to the genesis configuration and run `erigon init` again with the updated file before activation; upgrading the binary alone does not update the stored custom configuration (#26443).
-- execution: implement EIP-4758 SENDALL at the Bogota devnet-2 spec level. Opcode `0xff` transfers the account balance and halts without deleting code, storage, or nonce, including contracts created in the same transaction (#26458).
-- execution: implement EIP-8151 at the Bogota devnet-2 spec level. ECRECOVER charges for the recovered signer's account access and returns empty output if its code is neither empty nor an EIP-7702 delegation indicator (#26473).
-- tracing: prestate traces include the recovered ECRECOVER signer. JavaScript tracers can receive paid precompile account reads through the optional `accountRead(addr, db, ctx)` callback (#26473).
-- engine: the authenticated Engine port supports cleartext HTTP/2 (h2c) with prior knowledge alongside HTTP/1.1. JWT authentication applies to both protocols (#21729) — by @yperbasis
-- caplin: add `--caplin.blobs-archive-from-slot` to bound the blob archive; it implies `--caplin.blobs-archive` and cannot be combined with `--caplin.snapgen` (#25879) — by @awskii
-- caplin: add `--caplin.blobs-backfill-endpoint`, which makes the blob backfill fetch blobs from beacon API endpoints before peers and verify them before they are stored; repeat it for fallback endpoints. Without `--caplin.blobs-archive` the backfill covers only the blob retention window (4096 epochs, about 18 days on mainnet); with it, slots older than that need an archive-capable endpoint. `--caplin.blobs-backfill-endpoint-workers` sets how many KZG proofs, one CPU each, the backfill computes at a time for fetched blobs whose proof the endpoint left out (default: a quarter of the CPUs the process may use, which follows a container's CPU limit, at least 1); each worker uses about one CPU core, so set it to the cores the node can spare (#26408) — by @lystopad
-- db: add `--db.pagesize` to `erigon db compact`, which rewrites `chaindata` with that MDBX page size. Stop Erigon before running the command (#27184) — by @AskAlexSharov
+At epoch `505600` (slot `16179200`, timestamp `1800974423`), Amsterdam enables block-level access
+lists and Gloas introduces enshrined proposer-builder separation. Caplin follows `consensus-specs`
+v1.7.0 and sets a default gas-limit target of **200 million** for block proposals from that epoch
+(#28047, #28062) — by @domiwei
+[Mainnet fork schedule](https://github.com/eth-clients/mainnet/pull/20)
 
-### Changed
+### Caplin and validator clients
 
-- db/state: commitment always runs on the parallel trie. `--experimental.parallel-commitment` and the `COMMITMENT_PARALLEL` environment variable no longer select the sequential trie: `=false`, documented as the way back to sequential commitment, is now ignored with a deprecation warning at startup (#26336) — by @AskAlexSharov
-- rpc: `eth_subscribe("transactionReceipts")` now sends the first block after the node or `rpcdaemon` starts, or after `rpcdaemon` reconnects to the node, as one notification with all its receipts, as every later block. Before, that block went out as one notification per receipt (#26362) — by @lupin012
-- rpc: logs in `erigon_getBlockReceiptsByBlockHash`, `ots_searchTransactionsBefore`, `ots_searchTransactionsAfter` and `graphql_getBlockDetails` receipts now carry `blockTimestamp`, as in `eth_getTransactionReceipt`. Frame receipt logs in `ots_getBlockTransactions` carry it too. Receipt logs are no longer copied to remove the field (#26099) — by @lupin012
-- rpc: `eth_feeHistory` with no blocks to report, for example with `blockCount` 0, now returns `"baseFeePerGas":[]` and `"gasUsedRatio":[]`, as the execution-apis schema requires; before, it left out `baseFeePerGas` and returned `"gasUsedRatio":null` (#27235) — by @tcoratger
-- execution: the serial executor is removed, and the `EXEC3_PARALLEL` environment variable is no longer read. `EXEC3_PARALLEL=false`, documented through v3.8 as the way back to single-threaded execution, is now ignored and the node runs with the default worker count; use `--exec.serial` instead. `--exec.serial` does not bring back `OnTxEnd` for a `--vmtrace` tracer or the `TRACE_BLOCKS` commitment trace: both are gone with the serial executor (#26239, #26240) — by @AskAlexSharov
-- engine: testing block-building APIs require every supplied transaction in the requested order. If a transaction cannot be included, the request fails with its index, hash and cause instead of returning an incomplete block (#25752).
-- caplin: nodes without `--caplin.blobs-archive` no longer download blob sidecar indexes (`*-blocksidecars.idx`) (#25879) — by @awskii
-- cmd/utils: `--exec.no-prune` is renamed to `--debug.exec.no-prune`, and Erigon logs a warning at startup while pruning is disabled by this flag or `NO_PRUNE`. The setting is for diagnostics only: chaindata grows without bound and `--prune.mode` is not enforced. `--exec.no-prune` still works as a deprecated alias and will be removed in the next release (#25772) — by @awskii
-- execution, txpool: add EIP-8141 frame transactions and EIP-8250 keyed nonces at the Bogota devnet-2 spec level, activated at the chain's Bogota fork. Deploy the nonce manager before activation or include it in genesis (#25243).
-- rpc: reward records in `trace_block` and `trace_filter` now carry `"transactionHash": null` and `"transactionPosition": null`, so every record localized to a block has both members. Frames inside the `trace_call`, `trace_callMany`, `trace_rawTransaction` and `trace_replay*` envelopes still omit them (#25030) — by @banteg
-- rpc: historical requests now check available state history and block transactions as well as configured retention. Requests below the observed boundary return a pruning error, including while a wider retention window refills. Local and remote history-lookup failures now propagate to RPC callers. `eth_capabilities` reports these availability bounds without changing the configured deletion policy. Reward requests to `eth_feeHistory` stop at the first unavailable block; if the oldest requested block is unavailable, the result is empty without a pruning error. Header-only fee history remains available, and `eth_gasPrice` keeps its fallback behavior. Count-limited `erigon_getLatestLogs` queries can finish within retained history without requiring the full requested range. Unpruned MDBX-only nodes now advertise minimum block 0 to peers. This can be a breaking change (#23776) — by @yperbasis
-- db/datadir/reset: `erigon snapshots reset` now always removes `chaindata/`, and any leftover `heimdall/` and `polygon-bridge/`. `--keep-local-snapshots` keeps snapshot files the preverified set does not describe; `--local` is deprecated, and `--local=false` now means `--keep-local-snapshots` and no longer keeps `chaindata/`. A `.torrent` with a mismatched infohash is removed but its data file stays, so the next start re-hashes it and fetches only the differing pieces instead of the whole file. This can be a breaking change (#25104) — by @awskii
-- p2p: a body request that times out now moves the batch to another peer instead of retrying the same peer (#25337) — by @awskii
-- engine: `engine_newPayload` now answers `ACCEPTED` instead of a JSON-RPC error when execution lags the payload by more than one state step can run (the parallel executor's `--batchSize` cut or `--sync.loop.block.limit`), and `latestValidHash` is null unless the status is `VALID` or `INVALID` (#25382) — by @awskii
-- caplin: historical backfill now bans peers that serve invalid Gloas envelopes and retries other peers, even with fewer than 32 peers connected (#25528).
-- caplin: the blob backfill no longer requests blobs for a Gloas block whose payload the next canonical block skipped; such a block has no blobs on the network (#26408) — by @lystopad
-- rpc: HTTP-RPC responses to clients connecting from a loopback address (`127.0.0.1`, `::1`) are no longer compressed, because on loopback compression only adds CPU time and latency (4-30x slower round trips for 16 KB-8 MB responses). The check uses the client address, so it also applies when `--http.addr` is `0.0.0.0`. Requests with an `X-Forwarded-For` or `Forwarded` header are treated as remote, so a reverse proxy on the same host that sets one of them keeps compression. The new `--http.compression.loopback` flag restores compression for all loopback clients; set it when such a proxy sets neither header and does not compress responses itself. This can be a breaking change for such setups (#25626) — by @lupin012
-- build: the Linux release binaries and docker images are built with GCC 14.2 on Debian 13 instead of GCC 12.2 on Debian 12. They still need glibc 2.34 and the libstdc++ and libgcc_s of GCC 11 or newer, as shipped by RHEL 9, Amazon Linux 2023, Ubuntu 22.04 and Debian 12, and a release build now fails when a binary needs newer versions (#25742) — by @chfast
-- build: building from source requires Go 1.27 or newer (#27361) — by @anacrolix
+- **Block proposals.** Check that your validator client uses `POST /eth/v4/validator/blocks/{slot}`
+  before the first Gloas slot. Clients that only use `GET` will miss proposals. This already applies
+  on Hoodi and Sepolia (#26490) — by @domiwei
+- **Builder bids.** Before Gloas, Caplin can use a valid relay bid if local payload collection
+  fails. A winning bid no longer waits for the full local collection window
+  (#27317, #27458) — by @lystopad, @awskii
+- **Fork choice.** Caplin records sync progress only after accepting a block. It waits for the
+  execution engine to validate a Gloas checkpoint payload before storing its envelope and marks all
+  retained blocks with an invalid inline payload as invalid
+  (#27149, #27982, #28051) — by @yperbasis, @domiwei
+- **Bid validation.** Caplin checks the parent payload of a Gloas bid against payloads validated
+  through gossip. It records pre-Gloas payloads for bids only after block import
+  (#27986, #28094) — by @domiwei
+- **Startup.** Caplin can continue starting up if it cannot save the finalized state
+  (#27494) — by @awskii
+- **Peer connections.** Caplin keeps receiving gossip when a peer restarts with the same identity,
+  carries late subscriptions over to the next fork and limits each gossip greeting to 128
+  subscriptions (#28005, #28165, #27744) — by @domiwei
+- **Blob archives.** Set `--caplin.blobs-archive-from-slot` to start an archive at a chosen slot. It
+  implies `--caplin.blobs-archive` and conflicts with `--caplin.snapgen`. Repeat
+  `--caplin.blobs-backfill-endpoint` to try verified downloads from Beacon API servers before peers.
+  Use `--caplin.blobs-backfill-endpoint-workers` to limit CPU use when proofs are missing
+  (#25879, #26408) — by @awskii, @lystopad
+- **Historical sync.** Caplin retries invalid Gloas envelopes with other peers and rejects block
+  ranges with invalid or unordered slots. If all peers run Caplin 3.0.0 through 3.7.1, out-of-range
+  replies can stall catch-up without an HTTP fallback (#25528, #27510) — by @yperbasis
 
-- rpc: a JSON-RPC call sent over GET (`/?method=...&params=...`) now needs `Content-Type: application/json`, as a POST already does; without it the server answers 415. A cross-site page cannot set this header without a CORS preflight, so this also covers plain-HTTP, non-loopback addresses, where browsers send neither `Origin` nor `Sec-Fetch-Site`. The empty GET health check is unchanged. Callers such as `curl "http://host:8545/?method=..."` must add `-H 'Content-Type: application/json'`. This can be a breaking change (#24969) — by @lupin012
-- node, cl/sentinel, docker: SIGINT shuts Erigon down gracefully again. Once Caplin's sentinel started, SIGINT killed the process at once (Ctrl+C, systemd `KillSignal=SIGINT`, `docker stop` of the official image) or was ignored when Erigon ran as a background job of a script, and a shutdown signal that arrived while the node was starting never stopped it. The Docker image now stops with the default SIGTERM instead of `STOPSIGNAL 2`; give `docker stop`/Compose/Kubernetes enough stop time for a graceful shutdown; the example `docker-compose.yml` gives `erigon` 2 minutes (#26434) — by @lystopad
-- cl: discard the entire block-range reply if any slot falls outside the requested range or the slots are not strictly increasing. Sentinel bans the sender for 30 minutes if at least 32 peers are active. Peers running Caplin v3.0.0 through v3.7.1 can return blocks past the end of the range when a requested slot is empty. If all reachable peers run those versions and no HTTP fallback is available, repeated out-of-range replies can stall catch-up (#27510).
+### Breaking changes and upgrade notes
 
-### Changed
+**Most nodes can upgrade from 3.8 without a re-sync.** Stop Erigon and any services using its data
+directory. If you need a rollback option, back up the directory now. Upgrade the binaries together
+and restart with the same data directory.
 
-- rpc: `overlay_callConstructor` reports the retry's result after a rolled-back deployment. It returns `null` for deployments deleted by `SELFDESTRUCT` or rolled back by a failed `ASSERT` frame. Factory deployments now enforce the fork's initcode size limit and use the gas forwarded by `CREATE` or `CREATE2`, so storing a larger runtime can run out of gas (#26512) — by @yperbasis
-- p2p: the discovery endpoint predictor, which fills the local node record's IP and UDP port when they are not configured, now counts endpoint statements once per reporter network (IPv4 /24, IPv6 /48; hosts on the LAN individually) and ignores statements about an endpoint of the other address family. A node whose discovery peers all share one public /24 or /48 no longer predicts its endpoint from them (#24975) — by @mardgez13
+- **Database and snapshots.** Erigon keeps using your existing commitment files. You can safely skip
+  the suggested reset to switch formats. New nodes use the new format (commitment v3) by default.
+  Switching an existing node may require additional snapshot downloads
+  (#26826, #26817, #27972) — by @awskii, @sudeepdino008
+- **No reset is needed for a routine upgrade.** `erigon snapshots reset` (also `erigon seg reset`)
+  deletes `chaindata/`, `heimdall/` and `polygon-bridge/`. Neither `--keep-local-snapshots` nor the
+  deprecated `--local=false` protects the database (#25104) — by @awskii
+- **Downgrading.** Erigon 3.8 and its local `rpcdaemon` cannot open a database upgraded to schema
+  7.1.0. To go back, restore your backup or rebuild the database with the older version
+  (#25304) — by @AskAlexSharov
+- **Custom storage layouts.** If you kept the old database without its commitment files, use
+  `--experimental.commitment-v3=false` for Erigon and `ERIGON_COMMITMENT_V3=false` for standalone
+  tools. The downloader accepts symlinks to snapshot directories and refuses symlinks to individual
+  files (#27175, #27897, #27942) — by @awskii
+- **Standalone services.** Upgrade `rpcdaemon` and `txpool` together with Erigon. The private APIs
+  are now ETHBACKEND 5.0.1 and KV 7.4.0 (#25243, #26716, #25515) — by @yperbasis, @AskAlexSharov
+- **Startup flags.** Remove `--vmdebug`, `--trace.maxtraces` and `--aa` and their configuration
+  keys, including `aa: false`. If you enable `--tls`, supply both `--tls.cert` and `--tls.key` or
+  startup will fail
+  (#25788, #26471, #25243, #25818) — by @awskii, @lupin012, @yperbasis, @AskAlexSharov
+- **Transaction queue.** The default limit drops from 30,000 to 10,000 queued transactions. Set
+  `--txpool.globalqueue=30000` before restarting to avoid discarding entries above the new limit.
+  New peers receive up to 4,096 pending and base-fee transaction hashes.
+  `--txpool.newpeer.announcements=0` removes the cap. Queued transactions are excluded
+  (#27742, #27836) — by @lystopad
+- **Execution settings.** Replace `EXEC3_PARALLEL=false` with `--exec.serial` for one execution
+  worker. The old serial executor’s `OnTxEnd` hook and `TRACE_BLOCKS` output are gone. Commitment
+  always runs in parallel, even with `--experimental.parallel-commitment=false` or
+  `COMMITMENT_PARALLEL=false` (#26239, #26240, #26336) — by @AskAlexSharov
+- **Pruning.** `--debug.exec.no-prune` replaces `--exec.no-prune`, which remains a deprecated alias.
+  Use it only for diagnostics. Disabling pruning overrides `--prune.mode` and allows the database to
+  grow without bound (#25772) — by @awskii
+- **Building from source.** Use Go 1.27.4 or newer. Linux release binaries use GCC 14.2 on Debian 13
+  and still require glibc 2.34 and the GCC 11 or newer versions of libstdc++ and libgcc_s
+  (#27361, #27447, #25742) — by @anacrolix, @awskii, @chfast
+
+### Important fixes and improvements
+
+- **Contract events.** Erigon stores smaller indexes for contract addresses, event topics and
+  traces. In benchmarks on mainnet data, reading the indexes for `eth_getLogs` over recent blocks
+  was **9–16× faster**. The measurement covers the index lookups within a request. Erigon also
+  caches events from the latest block (#25304, #26631) — by @AskAlexSharov, @lupin012
+- **Block execution.** Between blocks, Erigon uses pending transactions to warm the state cache by
+  default. When the next payload arrives, execution can start without waiting for this work to
+  finish (#26921, #27068, #27321) — by @awskii, @AskAlexSharov
+- **RPC performance.** Erigon caches the encoded head block and transaction hashes, traces eligible
+  transactions in parallel in `debug_traceBlock*` and streams `flatCallTracer` results one frame at
+  a time (#27781, #27925, #25846, #27813) — by @lupin012, @Sahil-4555
+- **Block building.** A transaction with a nonce that is too high no longer prevents a builder from
+  including eligible transactions from other senders (#25334) — by @domiwei
+- **Transaction pool.** After a reorganization, Erigon restores mined blob transactions with their
+  blobs and requeues transactions from senders above the slot limit
+  (#25563, #26571) — by @AskAlexSharov, @yperbasis
+- **Block downloads.** Erigon retries timed-out body requests with another peer. Invalid block
+  access list replies no longer stall downloads (#25337, #27762) — by @awskii, @yperbasis
+- **Shutdown.** SIGINT shuts Erigon down gracefully again, including during startup. The Docker
+  image uses SIGTERM. The example Compose configuration allows two minutes for shutdown
+  (#26434) — by @lystopad
+- **Snapshots.** The downloader creates hybrid BitTorrent v1/v2 torrents with 16 MiB pieces by
+  default. Windows index builders use updated scratch file mappings
+  (#27683, #27767, #27466) — by @awskii, @anacrolix
+- **Database maintenance.** `erigon db compact --db.pagesize` lets you change the database page
+  size. Stop Erigon first and allow free space for the largest database (#27184) — by @AskAlexSharov
+
+### RPC and API changes
+
+- **Block queries.** `eth_getBlockReceipts` and `ots_getBlockTransactions` hash transactions in
+  batches. With a log or block count, `erigon_getLatestLogs` searches only the newest blocks allowed
+  by `--rpc.blockrange.limit` (#27344, #27923, #25995) — by @lupin012, @AskAlexSharov
+- **Timeouts.** Debug trace timeouts stop EVM execution. `eth_createAccessList` also respects the
+  EVM timeout (#27801, #25992) — by @Sahil-4555, @AskAlexSharov
+- **HTTP clients.** JSON-RPC calls over GET require `Content-Type: application/json`. Empty health
+  checks are unchanged. Loopback clients without forwarding headers receive uncompressed responses
+  by default. Use `--http.compression.loopback` if your local proxy needs compression
+  (#24969, #25626) — by @lupin012
+- **Engine API.** The authenticated port supports HTTP/2 with prior knowledge (h2c). REST-SSZ
+  clients must migrate to the routes and formats in
+  [execution-apis#793](https://github.com/ethereum/execution-apis/pull/793), including `/engine/v1/`
+  and `Eth-Execution-Version` for fork-specific requests. As in 3.8.2, `/health` on this port
+  requires a JWT and `--rpc.batch.limit` applies to batches
+  (#21729, #25871, #25872) — by @yperbasis, @lupin012
+- **Payload validation.** `engine_newPayload` returns `ACCEPTED` when execution is more than one
+  state step behind. The `latestValidHash` field is null unless the status is `VALID` or `INVALID`.
+  Testing APIs for block building require all supplied transactions in order and identify any
+  transaction they cannot include (#25382, #25752) — by @awskii, @yperbasis
+- **Transaction submission.** Retry requests that return
+  `transaction pool is not ready; retry later` during startup or state recovery
+  (#25515) — by @yperbasis
+- **Contract deployments.** `overlay_callConstructor` reports the retry result after a rolled-back
+  deployment and `ots_getContractCreator` returns `null` for genesis contracts and delegated
+  externally owned accounts (#26512, #24533, #24532) — by @yperbasis, @kriss39
+- **Historical queries.** `eth_capabilities` reports available history as it refills. Queries
+  outside that range can return a pruning error. Historical `eth_getProof` requires a node synced
+  with `--prune.include-commitment-history`. Adding the flag at restart cannot recover missing
+  history (#23776, #25135) — by @yperbasis, @MysticRyuujin
+- **Gas limits.** Omit `gas` to use the default. Explicit zero gas fails in `eth_call`,
+  `eth_callMany`, `debug_traceCallMany` and GraphQL calls. Calls in one `eth_callMany` share the RPC
+  gas cap, and each result must fit `--rpc.returndata.limit`. Unpriced calls follow the same rules
+  as `eth_call` (#27256, #25993, #27457) — by @Sahil-4555, @AskAlexSharov, @awskii
+- **Simulations.** `eth_simulateV1` checks remaining block gas and, when validation is enabled, the
+  transaction gas limit before applying the RPC cap. Exceeding those limits returns `-38015` and
+  `-32602` respectively. An exhausted RPC cap returns `-38013`. Oversized init code returns `-38025`
+  in simulations, `trace_call` and `trace_callMany` (#27391, #27811, #27800) — by @Sahil-4555
+- **Historical traces.** Remove `gasBailOut`, including any `null` placeholder, from
+  `trace_replayTransaction`, `trace_replayBlockTransactions`, `trace_transaction`, `trace_get`,
+  `trace_block` and `trace_filter`. Trace settings follow the required arguments directly
+  (#25602) — by @yperbasis
+- **Trace results.** `vmTrace` operations omit `idx`. Use the positions in `ops` and nested `sub`
+  arrays. Reward records in `trace_block` and `trace_filter` carry null transaction hashes and
+  positions (#25030) — by @banteg
+- **Call traces.** `trace_call` and `trace_callMany` accept positional block overrides. Amsterdam
+  call trace actions include `stateGasReservoir` (#27016, #27656) — by @lupin012
+- **Trace errors.** `trace_call` and `trace_callMany` return `-32001` for unknown blocks and `4444`
+  for known noncanonical blocks, or `-32001` with `requireCanonical: true`. `trace_filter` returns
+  `-32602` for ranges above `--rpc.blockrange.limit`
+  (#25030, #26090, #26094) — by @banteg, @lupin012
+- **Overrides and transaction positions.** Trace calls reject unknown override keys.
+  `debug_traceCall` also rejects duplicate keys differing only in case and post-Merge difficulty
+  overrides. Debug methods validate transaction positions before checking history retention
+  (#27205, #26911, #27301, #24388) — by @lupin012, @yash251, @takinanton, @yperbasis
+- **Receipts and fees.** `transactionReceipts` subscriptions send one notification for the first
+  block after startup or reconnection. More receipt methods include `blockTimestamp` in event logs.
+  Empty `eth_feeHistory` results include empty `baseFeePerGas` and `gasUsedRatio` arrays
+  (#26362, #26099, #27235) — by @lupin012, @tcoratger
+- **Beacon API.** `GET /eth/v1/events` reads all `topics` parameters. Missing, empty or unknown
+  topics return HTTP 400. Validator-list requests have a 32 MiB body limit. Attestation rewards skip
+  unknown validators and return each validator once in index order
+  (#24722, #27416) — by @0xShadowX, @lystopad
 
 ### Security
 
-- caplin: req/resp requests, and `Status` and `MetaData` responses, are checked against the largest size of their type before they are decompressed. `MetaData` with trailing bytes, and `Status` with surplus bytes in the snappy frame that ends it, are rejected (#27014) — by @lystopad
-- caplin: each req/resp response chunk is checked against the largest size of the requested item before it is decompressed, and a peer that sends a longer chunk is banned (#27012) — by @lystopad. Reported by @tcp-raw
-- caplin: a gossip sync committee contribution is accepted and relayed only after its signatures are verified, and another contribution of the same aggregator, slot and subcommittee is ignored. The Beacon API now answers 400 for such a contribution, and does not publish it (#27021) — by @lystopad. Reported by @DicksonWu654
-- caplin: every peer has its own attestation gossip budget, so one peer can no longer use up the budget of the other peers (#27023) — by @lystopad
-- caplin: the per-peer limiter on the `beacon_block` gossip topic is removed. It could ignore a block after gossipsub marked it as seen, so copies from other peers were dropped as duplicates (#27020) — by @DicksonWu654, @lystopad
-- caplin: a peer whose req/resp response goes over the size limit of the request while it is read is banned, also below the peer limit, when that limit bounds every valid response to the request. Before, it was dropped only at the peer limit and could send such responses again (#27089) — by @lystopad
+- **Standalone Caplin.** Sentinel honors `--sentinel.addr` and `--sentinel.port` and defaults to
+  `localhost:7777`. RPC handler panics return an error and the service continues running
+  (#26437) — by @yperbasis
+- **Validator votes.** Caplin ties cached attestation data to the selected head. If the head changes
+  within a slot, validators receive data for the new head (#26012) — by @yperbasis
+- **Peer and API requests.** Caplin rejects invalid validator indices, bounds builder responses and
+  bans peers that exceed the maximum valid response size for a request
+  (#27453, #27452, #27089) — by @lystopad
+- **Gossip.** Caplin skips aggregates whose signature is the point at infinity. It also includes the
+  signature checks, per-peer attestation budgets and block gossip fixes shipped in 3.8.3
+  (#28061, #27021, #27023, #27020, #27102) — by @domiwei, @lystopad, @DicksonWu654
+- **Light clients and peers.** Caplin verifies light client updates against the attested header’s
+  fork and checks peer request limits. These fixes also shipped in 3.8.2
+  (#26021, #25809) — by @lystopad, @yperbasis
+- **Peer responses.** As in 3.8.3, Caplin checks request and response sizes before decompression.
+  Discovery counts endpoint reports by network to prevent one network from dominating the prediction
+  (#27014, #27012, #27080, #24975) — by @lystopad, @yperbasis, @mardgez13
+
+Thank you to @tcp-raw for reporting the response-size issue and to @mardgez13 for reporting and
+fixing the discovery issue. Special thanks to @DicksonWu654 for reporting the sync committee and
+block gossip issues and contributing a fix and a test. We also thank @duongynhi000005-oss for the
+light client and peer validation reports addressed in 3.8.2 and included here.
+
+### Chain-specific changes
+
+**Bogotá devnets.** Bogotá is the execution-layer part of
+[Hegotá](https://ethereum.org/roadmap/hegota/), the Ethereum upgrade planned after Glamsterdam. Heze
+is its consensus-layer counterpart. The following features are for developers testing Bogotá. They
+remain inactive on Ethereum mainnet when Glamsterdam starts.
+
+- **Custom chains.** On a fresh chain, `--override.genesis <file>` loads the genesis file at startup
+  without a separate `erigon init`. Configure Amsterdam at or before Bogotá. Add
+  `zeroNonceStorageAccounts` to your genesis file for EIP-8253. For an existing custom chain, rerun
+  `erigon init` with the updated file before activation
+  (#25386, #25243, #26443) — by @danceratopz, @yperbasis
+- **Transactions.** EIP-8141 frames replace experimental RIP-7560 support. Erigon also supports
+  keyed nonces, recent-root verifier prefixes and transaction assertions. Deploy the nonce manager
+  before activation. Assertions require the state cleanup tracked in
+  [issue #26280](https://github.com/erigontech/erigon/issues/26280)
+  (#25243, #25515, #25602) — by @yperbasis
+- **Execution and tracing.** SENDALL preserves contract code, storage and nonce. ECRECOVER charges
+  for signer account access. Prestate traces include the signer (#26458, #26473) — by @yperbasis
+
+**Full Changelog** [v3.8.3…v3.9.0](https://github.com/erigontech/erigon/compare/v3.8.3...v3.9.0)
 
 ---
 
