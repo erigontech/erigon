@@ -22,16 +22,17 @@ import (
 )
 
 // ShardedCounter is a counter split over per-P shards on separate cache lines, so adds on
-// different Ps write no shared line. Sum reads the shards one by one, so an add that is undone
-// must be undone on the shard it went to: otherwise Sum can see the undo without the add.
-// The zero value is ready to use.
+// different Ps write no shared line. Each shard counts adds and subtractions apart, and both only
+// grow. Sum reads every subtraction before any add, so it never reports less than the count had at
+// some moment during the call: a Sum of 0 means the count was 0 then, even while counts move
+// between shards. The zero value is ready to use.
 type ShardedCounter struct {
 	shards atomic.Pointer[[]counterShard]
 }
 
 type counterShard struct {
-	n atomic.Int64
-	_ [120]byte // keep each counter on its own cache line
+	added, subtracted atomic.Int64
+	_                 [112]byte // keep each shard on its own cache line
 }
 
 func (c *ShardedCounter) load() []counterShard {
@@ -43,21 +44,25 @@ func (c *ShardedCounter) load() []counterShard {
 	return *c.shards.Load()
 }
 
-// Add adds delta on the current P's shard and returns that shard for AddAt.
-func (c *ShardedCounter) Add(delta int64) (shard int) {
+// Add adds delta on the current P's shard.
+func (c *ShardedCounter) Add(delta int64) {
 	s := c.load()
-	shard = currentP() % len(s)
-	s[shard].n.Add(delta)
-	return shard
+	shard := &s[currentP()%len(s)]
+	if delta >= 0 {
+		shard.added.Add(delta)
+	} else {
+		shard.subtracted.Add(-delta)
+	}
 }
-
-func (c *ShardedCounter) AddAt(shard int, delta int64) { c.load()[shard].n.Add(delta) }
 
 func (c *ShardedCounter) Sum() int64 {
 	s := c.load()
 	var sum int64
 	for i := range s {
-		sum += s[i].n.Load()
+		sum -= s[i].subtracted.Load()
+	}
+	for i := range s {
+		sum += s[i].added.Load()
 	}
 	return sum
 }

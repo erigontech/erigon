@@ -24,8 +24,8 @@ import (
 // ClosingWaitGroup counts registered callers and refuses new ones once BeginClose has latched.
 // TryAdd and Done take no lock: TryAdd counts itself before it checks the latch, so BeginClose
 // either sees the count or TryAdd sees the latch. The count is a ShardedCounter, so TryAdd and Done
-// on different Ps write no shared cache line; only a Done or refused TryAdd that sees a waiter
-// sums the shards. The mutex is taken only to wake Wait.
+// on different Ps write no shared cache line; only a Done that sees a waiter sums the shards.
+// The mutex is taken only to wake Wait.
 type ClosingWaitGroup struct {
 	n       ShardedCounter
 	closing atomic.Bool
@@ -39,10 +39,9 @@ func (g *ClosingWaitGroup) TryAdd() bool {
 	if g.closing.Load() {
 		return false // a refused caller must not touch the count, or a stream of them keeps Wait from seeing 0
 	}
-	shard := g.n.Add(1)
+	g.n.Add(1)
 	if g.closing.Load() {
-		g.n.AddAt(shard, -1)
-		g.wakeIfIdle()
+		g.Done()
 		return false
 	}
 	return true
@@ -50,10 +49,6 @@ func (g *ClosingWaitGroup) TryAdd() bool {
 
 func (g *ClosingWaitGroup) Done() {
 	g.n.Add(-1)
-	g.wakeIfIdle()
-}
-
-func (g *ClosingWaitGroup) wakeIfIdle() {
 	if g.waiters.Load() == 0 {
 		return
 	}

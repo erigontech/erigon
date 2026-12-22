@@ -214,15 +214,20 @@ func TestClosingWaitGroup_DoneOnAnotherGoroutine(t *testing.T) {
 		var g ClosingWaitGroup
 		var active atomic.Int64
 		handoff := make(chan struct{}, 64)
+		registered := make(chan struct{})
+		var firstRegistered sync.Once
 		var workers sync.WaitGroup
 		for range 8 {
 			workers.Go(func() {
 				for g.TryAdd() {
 					active.Add(1)
 					handoff <- struct{}{}
+					firstRegistered.Do(func() { close(registered) })
 				}
 			})
 		}
+		<-registered
+		g.BeginClose() // the consumers start only now, so at least one Done is still to come
 		var consumers sync.WaitGroup
 		for range 8 {
 			consumers.Go(func() {
@@ -232,7 +237,6 @@ func TestClosingWaitGroup_DoneOnAnotherGoroutine(t *testing.T) {
 				}
 			})
 		}
-		g.BeginClose()
 		g.Wait()
 		if n := active.Load(); n != 0 {
 			t.Fatalf("Wait returned with %d registered callers still running", n)

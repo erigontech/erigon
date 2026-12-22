@@ -986,11 +986,11 @@ func (s *BaseRoSnapshots) recalcVisibleFiles(alignMin bool, retired retiredSegme
 func (s *BaseRoSnapshots) acquireVisible() *snapshotVisible {
 	for {
 		v := s.visible.Load()
-		shard := v.refs.Add(1)
+		v.refs.Add(1)
 		if s.visible.Load() == v {
 			return v
 		}
-		v.refs.AddAt(shard, -1) // undone on its own shard, see ShardedCounter
+		v.refs.Add(-1)
 		s.reclaimRetired()
 	}
 }

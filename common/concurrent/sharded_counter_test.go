@@ -19,7 +19,9 @@ package concurrent
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -27,8 +29,8 @@ import (
 func TestShardedCounterSumsAcrossShards(t *testing.T) {
 	var c ShardedCounter
 	require.Zero(t, c.Sum())
-	shard := c.Add(3)
-	c.AddAt(shard, -1)
+	c.Add(3)
+	c.Add(-1)
 	require.Equal(t, int64(2), c.Sum())
 }
 
@@ -51,4 +53,39 @@ func TestShardedCounterParallel(t *testing.T) {
 	}
 	wg.Wait()
 	require.Equal(t, int64(32), c.Sum())
+}
+
+// Holders on different Ps take turns: each drops the pin of the one before it, then takes a pin
+// for the one after it. The true count never falls below 1, but the subtraction and the add of a
+// turn land on a shard other than those of the next turn.
+func TestShardedCounterSumSeesAPinHandedOver(t *testing.T) {
+	holders := max(min(runtime.NumCPU()-2, 8), 2)
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(256)) // many shards make a Sum slow enough to span several turns
+	var c ShardedCounter
+	c.Add(2)
+	var turn atomic.Int64
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for h := range holders {
+		wg.Go(func() {
+			for !stop.Load() {
+				if turn.Load() != int64(h) {
+					continue
+				}
+				c.Add(-1)
+				c.Add(1)
+				turn.Store(int64((h + 1) % holders))
+			}
+		})
+	}
+	defer func() {
+		stop.Store(true)
+		wg.Wait()
+	}()
+	deadline := time.Now().Add(time.Second)
+	for i := 0; time.Now().Before(deadline); i++ {
+		if sum := c.Sum(); sum < 1 {
+			t.Fatalf("Sum = %d at read %d, but a pin was always held", sum, i)
+		}
+	}
 }

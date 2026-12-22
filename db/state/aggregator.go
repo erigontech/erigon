@@ -2590,11 +2590,11 @@ func (a *Aggregator) acquireVisibleFiles() (v *aggregatorVisible) {
 	// Hazard pointer concept: https://github.com/facebook/folly/blob/main/folly/synchronization/Hazptr.h#L27C5-L27C22
 	for {
 		v = a.visible.Load()
-		shard := v.refs.Add(1)
+		v.refs.Add(1)
 		if a.visible.Load() == v {
 			break
 		}
-		v.refs.AddAt(shard, -1) // mis-pinned a superseded generation; undone on its own shard, see ShardedCounter
+		v.refs.Add(-1) // mis-pinned a superseded generation
 		a.reclaimRetired()
 	}
 	return v
