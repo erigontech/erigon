@@ -8,8 +8,11 @@ tests:
 clean:
 	rm -rf ../../test-fixtures-cache/cl_mainnet
 
+mainnet: SHELL := bash
 mainnet:
-	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run=/mainnet/ -v --timeout 30m
+	set -o pipefail && CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run=Test/mainnet/ -v --timeout 30m | \
+		awk -F/ '{ print } NF == 7 && $$1 ~ /--- PASS: Test$$/ && $$2 == "mainnet" { passed++ } \
+			END { print passed+0, "mainnet spec cases passed"; exit !passed }'
 
 whisk:
 	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run=/mainnet/whisk/ -v --timeout 30m
