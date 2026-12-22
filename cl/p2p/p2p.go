@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"fmt"
+	"math"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -359,13 +360,20 @@ func (p *p2pManager) updateENR() {
 	if node == nil {
 		panic("local node is nil")
 	}
+	cfg := p.cfg.BeaconConfig
+	genesis := p.ethClock.GenesisTime()
+	maxUnix := uint64(math.MaxInt64 + time.Time{}.Unix())
+	if genesis >= maxUnix {
+		return
+	}
+	lastWakeEpoch := (maxUnix - genesis - 1) / cfg.SecondsPerSlot / cfg.SlotsPerEpoch
 	for {
 		nextForkEpoch := p.ethClock.NextForkEpochIncludeBPO()
-		if nextForkEpoch == p.cfg.BeaconConfig.FarFutureEpoch {
+		if nextForkEpoch > lastWakeEpoch {
 			break
 		}
 		// sleep until next fork epoch
-		wakeupTime := p.ethClock.GetSlotTime(nextForkEpoch * p.cfg.BeaconConfig.SlotsPerEpoch).Add(time.Second)
+		wakeupTime := p.ethClock.GetSlotTime(nextForkEpoch * cfg.SlotsPerEpoch).Add(time.Second)
 		log.Info("[Sentinel] Sleeping until next fork epoch", "nextForkEpoch", nextForkEpoch, "wakeupTime", wakeupTime)
 		time.Sleep(time.Until(wakeupTime)) // add 1 second for safety
 		nfd, err := p.ethClock.NextForkDigest()
