@@ -2681,7 +2681,7 @@ func (p *AggregatorFilesPin) Close() {
 // aggRoTxArena holds the children of one AggregatorRoTx. It is pooled: it is large and full of
 // pointers, so allocating and collecting one per read tx costs more than the rest of BeginFilesRo.
 // The AggregatorRoTx itself is never reused, so a second Close of a closed tx touches no other tx.
-var aggRoTxArenas sync.Pool // of *aggRoTxArena
+var aggRoTxArenas = sync.Pool{New: func() any { return &aggRoTxArena{} }}
 
 type aggRoTxArena struct {
 	d   [kv.DomainLen]DomainRoTx
@@ -2694,10 +2694,7 @@ type aggRoTxArena struct {
 // over the already-pinned visible generation v (caller owns the refcnt on v,
 // released by AggregatorRoTx.Close).
 func (a *Aggregator) beginFilesRoOn(v *aggregatorVisible) *AggregatorRoTx {
-	arena, _ := aggRoTxArenas.Get().(*aggRoTxArena)
-	if arena == nil {
-		arena = &aggRoTxArena{}
-	}
+	arena := aggRoTxArenas.Get().(*aggRoTxArena)
 	ac := &AggregatorRoTx{a: a, visible: v, iisCount: a.iisCount, arena: arena, _leakID: a.leakDetector.Add()}
 
 	for id, iv := range v.iis {

@@ -152,8 +152,8 @@ func testDbAndAggregatorv3(tb testing.TB, stepSize uint64) (kv.RwDB, *Aggregator
 	return db, agg
 }
 
-// The children of a closed ro-tx are reused by the next one, so a second Close of the closed tx
-// must leave the next tx intact.
+// The children of a closed ro-tx are reused by the next one, so the closed tx must keep no pointer
+// to them, and a second Close of it must leave the next tx intact.
 func TestAggregatorRoTxSecondCloseLeavesTheNextTxAlone(t *testing.T) {
 	_, agg := testDbAndAggregatorv3(t, 16)
 	for range 100 {
@@ -165,6 +165,8 @@ func TestAggregatorRoTxSecondCloseLeavesTheNextTxAlone(t *testing.T) {
 			second.Close()
 			continue
 		}
+		require.Equal(t, [kv.DomainLen]*DomainRoTx{}, first.d)
+		require.Equal(t, [kv.StandaloneIdxLen]*InvertedIndexRoTx{}, first.iis)
 		first.Close()
 		require.NotNil(t, second.d[kv.AccountsDomain])
 		require.Same(t, agg.d[kv.AccountsDomain], second.d[kv.AccountsDomain].d)
