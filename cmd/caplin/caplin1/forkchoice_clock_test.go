@@ -43,12 +43,32 @@ func TestForkChoiceClockIdle(t *testing.T) {
 	})
 }
 
+func TestForkChoiceClockStep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cfg := clparams.MainnetBeaconConfig
+		start := time.Now()
+		clock := eth_clock.NewEthereumClockWithNow(uint64(start.Unix()), [32]byte{}, &cfg, func() time.Time {
+			if time.Since(start) >= 10*time.Millisecond {
+				return time.Now().Add(time.Second)
+			}
+			return time.Now()
+		})
+		var last atomic.Uint64
+		go runForkChoiceClock(ctx, clock, &cfg, last.Store, nil)
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		require.GreaterOrEqual(t, last.Load(), uint64(start.Add(time.Second).UnixMilli()))
+	})
+}
+
 func TestForkChoiceClockDeadlines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		cfg := clparams.BeaconChainConfig{
-			SecondsPerSlot: 2, SlotsPerEpoch: 1, GloasForkEpoch: 1,
+			SecondsPerSlot: 2, SlotsPerEpoch: 2, GloasForkEpoch: 1,
 			AttestationDueBps: 3333, AttestationDueBpsGloas: 2222, PayloadAttestationDueBps: 7777,
 		}
 		start := time.Now()
@@ -57,9 +77,9 @@ func TestForkChoiceClockDeadlines(t *testing.T) {
 		go runForkChoiceClock(ctx, clock, &cfg, func(ms uint64) {
 			ticks = append(ticks, ms-uint64(start.UnixMilli()))
 		}, nil)
-		time.Sleep(5100 * time.Millisecond)
+		time.Sleep(7100 * time.Millisecond)
 		synctest.Wait()
-		require.Equal(t, []uint64{0, 1000, 1667, 2000, 3000, 3444, 4000, 4555, 5000}, ticks)
+		require.Equal(t, []uint64{0, 1000, 1667, 2000, 3000, 3667, 4000, 5000, 5444, 6000, 6555, 7000}, ticks)
 	})
 }
 

@@ -47,6 +47,7 @@ func nextForkChoiceTick(now time.Time, clock eth_clock.EthereumClock, cfg *clpar
 
 func runForkChoiceClock(ctx context.Context, clock eth_clock.EthereumClock, cfg *clparams.BeaconChainConfig, onTick, onFastConfirmation func(uint64)) {
 	if onFastConfirmation == nil {
+		var next time.Time
 		timer := time.NewTimer(0)
 		defer timer.Stop()
 		for {
@@ -54,9 +55,12 @@ func runForkChoiceClock(ctx context.Context, clock eth_clock.EthereumClock, cfg 
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				now := time.Now()
-				onTick(uint64(now.UnixMilli()))
-				timer.Reset(time.Until(nextForkChoiceTick(now, clock, cfg)))
+				now := clock.Now()
+				if !now.Before(next) {
+					onTick(uint64(now.UnixMilli()))
+					next = nextForkChoiceTick(now, clock, cfg)
+				}
+				timer.Reset(min(next.Sub(clock.Now()), 100*time.Millisecond))
 			}
 		}
 	}
