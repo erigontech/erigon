@@ -196,6 +196,9 @@ func (logs Logs) CopyPooled() (Logs, *LogsBuf) {
 	}
 	b := logsBufPool.Get().(*LogsBuf)
 	b.topics = slices.Grow(b.topics[:0], totalTopics)[:totalTopics]
+	if b.topics == nil {
+		b.topics = []common.Hash{} // a log without topics serializes them as [], as Copy does
+	}
 	b.data = slices.Grow(b.data[:0], totalData)[:totalData]
 	b.backing = slices.Grow(b.backing[:0], len(logs))[:len(logs)]
 	b.out = slices.Grow(b.out[:0], len(logs))[:len(logs)]

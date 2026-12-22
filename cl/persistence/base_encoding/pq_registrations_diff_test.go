@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package state_accessors
+package base_encoding
 
 import (
 	"encoding/binary"
@@ -27,7 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -59,7 +58,7 @@ func pqStoredRow(payload []byte) []byte {
 	if err != nil {
 		panic(err)
 	}
-	return append([]byte{base_encoding.PQRegistrationsRowDiff}, enc.EncodeAll(payload, nil)...)
+	return append(AppendPQRegistrationsRowHeader(nil, PQRegistrationsRowDiff, 0), enc.EncodeAll(payload, nil)...)
 }
 
 func applyPQDiff(row []byte, lists *solid.PQRegistrations) error {
