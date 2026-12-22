@@ -1057,26 +1057,29 @@ func (b *BeaconChainConfig) InitializeForkSchedule() {
 }
 
 func configForkSchedule(b *BeaconChainConfig) map[common.Bytes4]VersionScheduleEntry {
-	fvs := map[common.Bytes4]VersionScheduleEntry{}
-	add := func(version ConfigForkVersion, epoch uint64, stateVersion StateVersion) {
-		key := utils.Uint32ToBytes4(uint32(version))
+	schedule := b.ForkSchedule()
+	fvs := make(map[common.Bytes4]VersionScheduleEntry, len(schedule))
+	for _, fork := range schedule {
+		key := utils.Uint32ToBytes4(b.GetForkVersionByVersion(fork.StateVersion))
 		// An unscheduled fork that reuses a fork version must not hide the fork that uses it.
-		if _, ok := fvs[key]; ok && epoch == math.MaxUint64 {
-			return
+		if _, ok := fvs[key]; ok && fork.Epoch == math.MaxUint64 {
+			continue
 		}
-		fvs[key] = VersionScheduleEntry{epoch, stateVersion}
+		fvs[key] = fork
 	}
-	add(b.GenesisForkVersion, b.GenesisSlot/b.SlotsPerEpoch, Phase0Version)
-	add(b.AltairForkVersion, b.AltairForkEpoch, AltairVersion)
-	add(b.BellatrixForkVersion, b.BellatrixForkEpoch, BellatrixVersion)
-	add(b.CapellaForkVersion, b.CapellaForkEpoch, CapellaVersion)
-	add(b.DenebForkVersion, b.DenebForkEpoch, DenebVersion)
-	add(b.ElectraForkVersion, b.ElectraForkEpoch, ElectraVersion)
-	add(b.FuluForkVersion, b.FuluForkEpoch, FuluVersion)
-	add(b.GloasForkVersion, b.GloasForkEpoch, GloasVersion)
-	add(b.HezeForkVersion, b.HezeForkEpoch, HezeVersion)
-	add(b.PQForkVersion, b.PQForkEpoch, PQVersion)
 	return fvs
+}
+
+func (b *BeaconChainConfig) ForkSchedule() []VersionScheduleEntry {
+	schedule := make([]VersionScheduleEntry, PQVersion+1)
+	schedule[Phase0Version] = VersionScheduleEntry{b.GenesisSlot / b.SlotsPerEpoch, Phase0Version}
+	for v := AltairVersion; v <= PQVersion; v++ {
+		schedule[v] = VersionScheduleEntry{b.GetForkEpochByVersion(v), v}
+	}
+	slices.SortStableFunc(schedule, func(a, b VersionScheduleEntry) int {
+		return cmp.Compare(a.Epoch, b.Epoch)
+	})
+	return schedule
 }
 
 func (b *BeaconChainConfig) ParticipationWeights() []uint64 {
@@ -1412,7 +1415,6 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 
 	// setup beacon chain config
 	beaconCfg.GasLimitSchedule = nil
-	beaconCfg.GloasForkEpoch = math.MaxUint64
 	if err := yaml.Unmarshal(b, &beaconCfg); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
@@ -1451,7 +1453,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 	versionUses := map[ConfigForkVersion]versionUse{beaconCfg.GenesisForkVersion: {"genesis", beaconCfg.GenesisSlot / beaconCfg.SlotsPerEpoch}}
 	for _, fork := range forkEpochs {
-		if _, ok := rawCfg[fork.key]; !ok {
+		if rawCfg[fork.key] == nil {
 			*fork.epoch = math.MaxUint64
 		}
 		if *fork.epoch == math.MaxUint64 {

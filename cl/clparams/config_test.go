@@ -289,6 +289,44 @@ func TestPQStartupGate(t *testing.T) {
 	require.EqualError(t, cfg.CheckForkSupport(), "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
 }
 
+func TestCustomConfigNullForkEpoch(t *testing.T) {
+	for _, preset := range []string{"mainnet", "minimal"} {
+		for _, fork := range []struct {
+			name      string
+			version   StateVersion
+			ancestors string
+			next      string
+		}{
+			{"ALTAIR", AltairVersion, "", "BELLATRIX"},
+			{"FULU", FuluVersion, forksThroughDeneb + "ELECTRA_FORK_EPOCH: 0\n", "GLOAS"},
+		} {
+			for _, value := range []string{"omitted", "null", "0"} {
+				t.Run(preset+"/"+fork.name+"/"+value, func(t *testing.T) {
+					path := filepath.Join(t.TempDir(), "config.yaml")
+					config := "PRESET_BASE: " + preset + "\n" + fork.ancestors
+					if value != "omitted" {
+						config += fork.name + "_FORK_EPOCH: " + value + "\n"
+					}
+					require.NoError(t, os.WriteFile(path, []byte(config), 0o644))
+					cfg, _, err := CustomConfig(path)
+					require.NoError(t, err)
+					epoch := cfg.GetForkEpochByVersion(fork.version)
+					config += fork.next + "_FORK_EPOCH: 411393\n"
+					require.NoError(t, os.WriteFile(path, []byte(config), 0o644))
+					_, _, err = CustomConfig(path)
+					if value == "0" {
+						require.Zero(t, epoch)
+						require.NoError(t, err)
+						return
+					}
+					assert.Equal(t, uint64(math.MaxUint64), epoch)
+					require.EqualError(t, err, fork.next+"_FORK_EPOCH requires "+fork.name+"_FORK_EPOCH")
+				})
+			}
+		}
+	}
+}
+
 func TestCustomConfigRejectsForkAfterUnscheduledFork(t *testing.T) {
 	for name, tc := range map[string]struct {
 		yaml string
