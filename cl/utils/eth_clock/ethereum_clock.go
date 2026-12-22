@@ -177,7 +177,7 @@ func (t *ethereumClockImpl) CurrentForkDigest() (common.Bytes4, error) {
 
 func (t *ethereumClockImpl) NextForkDigest() (common.Bytes4, error) {
 	nextForkEpoch := t.NextForkEpochIncludeBPO()
-	if nextForkEpoch == t.beaconCfg.FarFutureEpoch {
+	if nextForkEpoch == math.MaxUint64 {
 		return [4]byte{}, nil
 	}
 	return t.ComputeForkDigest(nextForkEpoch)
@@ -195,7 +195,7 @@ func (t *ethereumClockImpl) ForkId() ([]byte, error) {
 	// so it is the version in effect at next_fork_epoch (current if none is scheduled).
 	nextForkEpoch := t.nextForkEpochIncludeBPO(currentEpoch)
 	versionEpoch := currentEpoch
-	if nextForkEpoch != t.beaconCfg.FarFutureEpoch {
+	if nextForkEpoch != math.MaxUint64 {
 		versionEpoch = nextForkEpoch
 	}
 	nextForkVersion := utils.Uint32ToBytes4(t.beaconCfg.GetForkVersionByVersion(t.beaconCfg.GetCurrentStateVersion(versionEpoch)))
@@ -212,28 +212,18 @@ func (t *ethereumClockImpl) NextForkEpochIncludeBPO() uint64 {
 }
 
 func (t *ethereumClockImpl) nextForkEpochIncludeBPO(currentEpoch uint64) uint64 {
-	// collect all fork epochs
-	forkEpochs := make([]uint64, 0, len(t.beaconCfg.ForkVersionSchedule)+len(t.beaconCfg.BlobSchedule))
-	for _, fork := range forkList(t.beaconCfg.ForkVersionSchedule) {
-		forkEpochs = append(forkEpochs, fork.epoch)
-	}
-	// collect all BPO epochs
-	for _, blobSchedule := range t.beaconCfg.BlobSchedule {
-		forkEpochs = append(forkEpochs, blobSchedule.Epoch)
-	}
-	slices.Sort(forkEpochs)
-	// find the next fork epoch
-	nextForkEpoch := t.beaconCfg.FarFutureEpoch
-	for _, forkEpoch := range forkEpochs {
-		if forkEpoch > currentEpoch {
-			nextForkEpoch = forkEpoch
-			break
+	next := uint64(math.MaxUint64)
+	for _, fork := range t.beaconCfg.ForkVersionSchedule {
+		if fork.Epoch > currentEpoch {
+			next = min(next, fork.Epoch)
 		}
 	}
-	if nextForkEpoch == math.MaxUint64 {
-		nextForkEpoch = t.beaconCfg.FarFutureEpoch
+	for _, blob := range t.beaconCfg.BlobSchedule {
+		if blob.Epoch > currentEpoch {
+			next = min(next, blob.Epoch)
+		}
 	}
-	return nextForkEpoch
+	return next
 }
 
 func (t *ethereumClockImpl) LastFork() (common.Bytes4, error) {
