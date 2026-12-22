@@ -303,7 +303,7 @@ func TestPubkeyIndexSharedBaseConcurrentMutation(t *testing.T) {
 func validatorWithIndex(index uint64) solid.Validator {
 	validator := solid.NewValidator()
 	var publicKey [48]byte
-	binary.LittleEndian.PutUint64(publicKey[40:], index+1)
+	binary.LittleEndian.PutUint64(publicKey[8:16], index+1)
 	validator.SetPublicKey(publicKey)
 	return validator
 }
@@ -424,7 +424,7 @@ func TestInitBeaconStateSharingWithDuplicateKeyBeyondTheLimitMatchesDecodeSSZ(t 
 func collidingValidator(index uint64, variant byte) solid.Validator {
 	validator := activeValidatorWithIndex(index)
 	key := validator.PublicKey()
-	key[39] = variant
+	key[16] = variant
 	validator.SetPublicKey(key)
 	return validator
 }
@@ -557,7 +557,7 @@ func FuzzPubkeyIndexMatchesRegistry(f *testing.F) {
 		f.Add(seed)
 	}
 	fuzzKey := func(prefix, suffix byte) (key [48]byte) {
-		key[40], key[39] = prefix+1, suffix
+		key[8], key[16] = prefix+1, suffix
 		return key
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -676,7 +676,7 @@ func TestPubkeyIndexBaseKeepsFullKeysOnlyForSharedPrefixes(t *testing.T) {
 
 	lastPrefixByte := activeValidatorWithIndex(1)
 	key := lastPrefixByte.PublicKey()
-	key[47] = 1
+	key[15] = 1
 	lastPrefixByte.SetPublicKey(key)
 	beaconState := stateOf(t, activeValidatorWithIndex(1), lastPrefixByte)
 	require.Len(t, beaconState.publicKeyIndices.base.prefixes, 2)
@@ -689,12 +689,21 @@ func TestPubkeyIndexBaseKeepsFullKeysOnlyForSharedPrefixes(t *testing.T) {
 
 func TestPubkeyIndexPQKeysDoNotCollide(t *testing.T) {
 	validators := solid.NewValidatorSetWithSize(16, solid.ValidatorSizePQ)
-	for i := range 4 {
+	add := func(key common.Bytes40) {
 		v := solid.NewValidatorPQ()
-		var key [48]byte
-		binary.LittleEndian.PutUint64(key[40:], uint64(i)+1)
-		v.SetPublicKey(key)
+		v.SetPublicKey(PadXMSSPubkey(key))
 		validators.Append(v)
+	}
+	for i := range 4 {
+		add(ComputeLegacyXMSSPubkey(validatorWithIndex(uint64(i)).PublicKey()))
+	}
+	rng := randv2.New(randv2.NewPCG(1, 2))
+	for range 4 {
+		var key common.Bytes40
+		for j := range key {
+			key[j] = byte(rng.Uint32())
+		}
+		add(key)
 	}
 
 	index := newPubkeyIndex(validators)

@@ -25,8 +25,8 @@ import (
 
 // pubkeyIndexBase is immutable after construction and shared by a state and its copies.
 type pubkeyIndexBase struct {
-	// prefixes maps the last 8 key bytes to the index, or to collidedPrefix when several keys share them.
-	// The last bytes, because a PQ key in its 48-byte form starts with 8 zero bytes.
+	// prefixes maps key bytes 8..15 to the index, or to collidedPrefix when several keys share them.
+	// A PQ key in its 48-byte form starts with 8 zero bytes, and a legacy-derived XMSS key ends with 8 zero bytes.
 	prefixes   map[uint64]uint64
 	collided   map[[48]byte]uint64
 	length     int
@@ -35,7 +35,7 @@ type pubkeyIndexBase struct {
 
 const collidedPrefix = math.MaxUint64
 
-func pubkeyPrefix(key *[48]byte) uint64 { return binary.LittleEndian.Uint64(key[40:]) }
+func pubkeyPrefix(key *[48]byte) uint64 { return binary.LittleEndian.Uint64(key[8:16]) }
 
 func (b *pubkeyIndexBase) addCollided(key [48]byte, index uint64) {
 	if b.collided == nil {

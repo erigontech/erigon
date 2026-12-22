@@ -53,7 +53,7 @@ func BenchmarkPubkeyIndex2420k(b *testing.B) {
 	for i := range absent {
 		absent[i] = randomPubkey(rng)
 		if i%2 == 1 {
-			copy(absent[i][40:], keys[rng.IntN(len(keys))][40:])
+			copy(absent[i][8:16], keys[rng.IntN(len(keys))][8:16])
 		}
 	}
 	run := func(b *testing.B, probes [][48]byte, wantFound bool) {
