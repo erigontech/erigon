@@ -342,6 +342,31 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 	})
 }
 
+type verifierWaitContext struct {
+	context.Context
+	waits atomic.Int32
+}
+
+func (c *verifierWaitContext) Done() <-chan struct{} {
+	c.waits.Add(1)
+	return c.Context.Done()
+}
+
+func TestBatchSignatureVerifierSleepsWhileIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		wait := &verifierWaitContext{Context: ctx}
+		verifier := NewBatchSignatureVerifier(wait, nil)
+		go verifier.start(verifier.payloadAttestationVerify, nil, payloadAttestationBatchCheckInterval)
+		synctest.Wait()
+		before := wait.waits.Load()
+		time.Sleep(5 * payloadAttestationBatchCheckInterval)
+		synctest.Wait()
+		require.Equal(t, before, wait.waits.Load())
+	})
+}
+
 func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
@@ -446,6 +471,11 @@ func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T)
 		result := <-partialBatchResult
 		require.NoError(t, result.err)
 		require.Equal(t, payloadAttestationBatchCheckInterval, result.elapsed)
+
+		time.Sleep(3*payloadAttestationBatchCheckInterval + payloadAttestationBatchCheckInterval/2)
+		afterIdle := time.Now()
+		require.NoError(t, verifier.VerifyPayloadAttestation(ctx, newData(func() {})))
+		require.Equal(t, payloadAttestationBatchCheckInterval/2, time.Since(afterIdle))
 	})
 }
 

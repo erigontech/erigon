@@ -216,6 +216,10 @@ func (b *BatchSignatureVerifier) start(incoming chan *AggregateVerificationData,
 	defer ticker.Stop()
 	aggregateVerificationData := make([]*AggregateVerificationData, 0, reservedSize)
 	for {
+		var tick <-chan time.Time
+		if len(aggregateVerificationData) > 0 {
+			tick = ticker.C
+		}
 		select {
 		case <-b.ctx.Done():
 			return
@@ -232,6 +236,12 @@ func (b *BatchSignatureVerifier) start(incoming chan *AggregateVerificationData,
 				}
 				continue
 			}
+			if len(aggregateVerificationData) == 0 {
+				select {
+				case <-ticker.C:
+				default:
+				}
+			}
 			aggregateVerificationData = append(aggregateVerificationData, verification)
 			if len(aggregateVerificationData) >= batchSignatureVerificationThreshold {
 				if !b.processBatch(aggregateVerificationData, callbacks) {
@@ -241,10 +251,7 @@ func (b *BatchSignatureVerifier) start(incoming chan *AggregateVerificationData,
 				// clear the slice
 				aggregateVerificationData = make([]*AggregateVerificationData, 0, reservedSize)
 			}
-		case <-ticker.C:
-			if len(aggregateVerificationData) == 0 {
-				continue
-			}
+		case <-tick:
 			if !b.processBatch(aggregateVerificationData, callbacks) {
 				return
 			}
