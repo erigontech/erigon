@@ -207,3 +207,38 @@ func TestClosingWaitGroup_RefusedTryAddsDoNotBlockWait(t *testing.T) {
 		t.Fatal("Wait is blocked by refused TryAdds")
 	}
 }
+
+// A caller may call Done on another P than its TryAdd: Wait after BeginClose still joins every caller.
+func TestClosingWaitGroup_DoneOnAnotherGoroutine(t *testing.T) {
+	for range 200 {
+		var g ClosingWaitGroup
+		var active atomic.Int64
+		handoff := make(chan struct{}, 64)
+		var workers sync.WaitGroup
+		for range 8 {
+			workers.Go(func() {
+				for g.TryAdd() {
+					active.Add(1)
+					handoff <- struct{}{}
+				}
+			})
+		}
+		var consumers sync.WaitGroup
+		for range 8 {
+			consumers.Go(func() {
+				for range handoff {
+					active.Add(-1)
+					g.Done()
+				}
+			})
+		}
+		g.BeginClose()
+		g.Wait()
+		if n := active.Load(); n != 0 {
+			t.Fatalf("Wait returned with %d registered callers still running", n)
+		}
+		workers.Wait()
+		close(handoff)
+		consumers.Wait()
+	}
+}

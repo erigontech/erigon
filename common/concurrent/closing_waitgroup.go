@@ -23,9 +23,11 @@ import (
 
 // ClosingWaitGroup counts registered callers and refuses new ones once BeginClose has latched.
 // TryAdd and Done take no lock: TryAdd counts itself before it checks the latch, so BeginClose
-// either sees the count or TryAdd sees the latch. The mutex is taken only to wake Wait.
+// either sees the count or TryAdd sees the latch. The count is a ShardedCounter, so TryAdd and Done
+// on different Ps write no shared cache line; only a Done or refused TryAdd that sees a waiter
+// sums the shards. The mutex is taken only to wake Wait.
 type ClosingWaitGroup struct {
-	n       atomic.Int64
+	n       ShardedCounter
 	closing atomic.Bool
 	waiters atomic.Int64
 	mu      sync.Mutex
@@ -37,20 +39,29 @@ func (g *ClosingWaitGroup) TryAdd() bool {
 	if g.closing.Load() {
 		return false // a refused caller must not touch the count, or a stream of them keeps Wait from seeing 0
 	}
-	g.n.Add(1)
+	shard := g.n.Add(1)
 	if g.closing.Load() {
-		g.Done()
+		g.n.AddAt(shard, -1)
+		g.wakeIfIdle()
 		return false
 	}
 	return true
 }
 
 func (g *ClosingWaitGroup) Done() {
-	n := g.n.Add(-1)
+	g.n.Add(-1)
+	g.wakeIfIdle()
+}
+
+func (g *ClosingWaitGroup) wakeIfIdle() {
+	if g.waiters.Load() == 0 {
+		return
+	}
+	n := g.n.Sum()
 	if n < 0 {
 		panic("concurrent.ClosingWaitGroup: negative counter")
 	}
-	if n == 0 && g.waiters.Load() > 0 {
+	if n == 0 {
 		g.mu.Lock()
 		g.condLocked().Broadcast()
 		g.mu.Unlock()
@@ -58,7 +69,7 @@ func (g *ClosingWaitGroup) Done() {
 }
 
 // Len is the number of registered callers that have not called Done.
-func (g *ClosingWaitGroup) Len() int64 { return g.n.Load() }
+func (g *ClosingWaitGroup) Len() int64 { return g.n.Sum() }
 
 // TryGo is sync.WaitGroup.Go with the close latch: it runs f in a registered
 // goroutine, or returns false without running it once BeginClose has latched.
@@ -87,7 +98,7 @@ func (g *ClosingWaitGroup) Wait() {
 	defer g.waiters.Add(-1)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for g.n.Load() > 0 {
+	for g.n.Sum() > 0 {
 		g.condLocked().Wait()
 	}
 }
