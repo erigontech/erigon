@@ -73,7 +73,8 @@ var xmssReference string
 func readXMSSReference(t *testing.T) []xmssReferenceCase {
 	t.Helper()
 	var cases []xmssReferenceCase
-	for lineNumber, line := range strings.Split(xmssReference, "\n") {
+	reference := strings.ReplaceAll(xmssReference, "\r\n", "\n")
+	for lineNumber, line := range strings.Split(reference, "\n") {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
