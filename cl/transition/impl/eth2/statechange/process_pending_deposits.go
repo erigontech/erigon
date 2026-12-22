@@ -50,7 +50,7 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 		}
 
 		switch {
-		case isValidatorWithdrawn || (s.Version() >= clparams.IzarVersion && state.IsLegacyPubkey(d.PubKey)):
+		case isValidatorWithdrawn:
 			// Deposited balance will never become active. Increase balance but do not consume churn
 			if applyErr = applyPendingDeposit(s, d); applyErr != nil {
 				return false
@@ -97,7 +97,7 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 // depositPubkey returns the key that a deposit is for, in the form of the validator pubkey index.
 func depositPubkey(s abstract.BeaconState, d *solid.PendingDeposit) common.Bytes48 {
 	if s.Version() >= clparams.IzarVersion {
-		return state.PadXMSSPubkey(state.ComputeDepositPubkey(d.PubKey))
+		return state.PadXMSSPubkey(state.ComputeDepositPubkey(d.PubKey, d.WithdrawalCredentials))
 	}
 	return d.PubKey
 }
@@ -131,6 +131,9 @@ func applyPendingDepositPQ(s abstract.BeaconState, d *solid.PendingDeposit) erro
 	pubkey := depositPubkey(s, d)
 	if vindex, exist := s.ValidatorIndexByPubkey(pubkey); exist {
 		return state.IncreaseBalance(s, vindex, d.Amount)
+	}
+	if d.WithdrawalCredentials[0] == byte(s.BeaconConfig().BLSWithdrawalPrefixByte) {
+		return nil
 	}
 	if err := AddValidatorToRegistry(s, pubkey, state.ComputeDepositVrfRoot(d), d.WithdrawalCredentials, d.Amount); err != nil {
 		return err

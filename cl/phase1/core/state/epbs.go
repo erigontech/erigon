@@ -399,7 +399,7 @@ func ApplyBuilderDepositRequest(s abstract.BeaconState, request *solid.BuilderDe
 	isPQ := s.Version() >= clparams.IzarVersion
 	pubkey := request.PubKey
 	if isPQ {
-		xmssPubkey := ComputeDepositPubkey(request.PubKey)
+		xmssPubkey := ComputeDepositPubkey(request.PubKey, request.WithdrawalCredentials)
 		if preregistration := GetBuilderPreregistration(s, xmssPubkey); preregistration != nil {
 			if request.WithdrawalCredentials != preregistration.WithdrawalCredentials {
 				return nil
@@ -448,6 +448,10 @@ func ApplyBuilderDepositRequest(s abstract.BeaconState, request *solid.BuilderDe
 
 	builder := builders.Get(builderIndex)
 	if builder == nil {
+		return nil
+	}
+	// A legacy deposit tops up only a builder with its own address.
+	if isPQ && IsLegacyPubkey(request.PubKey) && builder.ExecutionAddress != common.BytesToAddress(request.WithdrawalCredentials[12:]) {
 		return nil
 	}
 	newBuilder := *builder

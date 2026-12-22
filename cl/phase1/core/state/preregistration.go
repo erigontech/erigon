@@ -17,17 +17,17 @@
 package state
 
 import (
-	"crypto/sha3"
-
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 )
 
 const (
 	legacyXMSSPubkeyDomain = 0x00
 	legacyVRFRootDomain    = 0x01
+	legacyDepositKeyDomain = 0x02
 
 	// xmssDepositPrefixSize is the length of the spec XMSS_DEPOSIT_PREFIX, the zero bytes before an XMSS key in a 48-byte pubkey.
 	xmssDepositPrefixSize = length.Bytes48 - length.Bytes40
@@ -43,10 +43,21 @@ func RequestXMSSPubkey(pubkey common.Bytes48) common.Bytes40 {
 	return common.Bytes40(pubkey[xmssDepositPrefixSize:])
 }
 
-// ComputeDepositPubkey returns the XMSS key that a deposit for pubkey is for.
-func ComputeDepositPubkey(pubkey common.Bytes48) common.Bytes40 {
+// ComputeLegacyXMSSPubkey returns the XMSS key derived from the BLS key pubkey.
+func ComputeLegacyXMSSPubkey(pubkey common.Bytes48) common.Bytes40 {
+	return legacyKey(pubkey[:], []byte{legacyXMSSPubkeyDomain})
+}
+
+// ComputeLegacyVrfRoot returns the VRF root derived from the BLS key pubkey.
+func ComputeLegacyVrfRoot(pubkey common.Bytes48) common.Bytes40 {
+	return legacyKey(pubkey[:], []byte{legacyVRFRootDomain})
+}
+
+// ComputeDepositPubkey returns the XMSS key that a deposit for pubkey with withdrawalCredentials is for.
+// The key of a legacy deposit is bound to its withdrawal credentials.
+func ComputeDepositPubkey(pubkey common.Bytes48, withdrawalCredentials common.Hash) common.Bytes40 {
 	if IsLegacyPubkey(pubkey) {
-		return shake256(pubkey[:], legacyXMSSPubkeyDomain)
+		return legacyKey(pubkey[:], withdrawalCredentials[:], []byte{legacyDepositKeyDomain})
 	}
 	return RequestXMSSPubkey(pubkey)
 }
@@ -55,17 +66,14 @@ func ComputeDepositPubkey(pubkey common.Bytes48) common.Bytes40 {
 // root at the start of the signature field.
 func ComputeDepositVrfRoot(deposit *solid.PendingDeposit) common.Bytes40 {
 	if IsLegacyPubkey(deposit.PubKey) {
-		return shake256(deposit.PubKey[:], legacyVRFRootDomain)
+		return ComputeLegacyVrfRoot(deposit.PubKey)
 	}
 	return common.Bytes40(deposit.Signature[:length.Bytes40])
 }
 
-// shake256 is the spec shake256 of data followed by the domain byte.
-func shake256(data []byte, domain byte) (out common.Bytes40) {
-	h := sha3.NewSHAKE256()
-	h.Write(data)
-	h.Write([]byte{domain})
-	h.Read(out[:])
+// legacyKey is the keccak256 of data followed by 8 zero bytes.
+func legacyKey(data ...[]byte) (out common.Bytes40) {
+	copy(out[:], crypto.Keccak256(data...))
 	return out
 }
 
@@ -78,7 +86,7 @@ func PadXMSSPubkey(pubkey common.Bytes40) (padded common.Bytes48) {
 // IsPendingValidatorPQ reports whether a pending deposit is for pubkey. PQ deposits carry no signature to check.
 func IsPendingValidatorPQ(pendingDeposits *solid.ListSSZ[*solid.PendingDeposit], pubkey common.Bytes40) bool {
 	for i := range pendingDeposits.Len() {
-		if ComputeDepositPubkey(pendingDeposits.Get(i).PubKey) == pubkey {
+		if deposit := pendingDeposits.Get(i); ComputeDepositPubkey(deposit.PubKey, deposit.WithdrawalCredentials) == pubkey {
 			return true
 		}
 	}

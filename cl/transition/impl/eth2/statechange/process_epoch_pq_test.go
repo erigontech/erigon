@@ -17,7 +17,6 @@
 package statechange_test
 
 import (
-	"crypto/sha3"
 	"encoding/binary"
 	"testing"
 
@@ -29,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 )
 
 const pqBalance = 32_000_000_000
@@ -113,22 +113,30 @@ func TestProcessPendingDepositsPQ(t *testing.T) {
 	newKey := pqKey(1000)
 	var newSignature common.Bytes96
 	newSignature[0], newSignature[39], newSignature[40] = 0x5a, 0x5b, 0xff
-	legacyKey := common.Bytes48{0x80, 0x01}
 	newCredentials := common.Hash{0x02, 64}
 	newCredentials[31] = 0xab
+	legacyKey := common.Bytes48{0x80, 0x01, 0x02}
+	legacyCredentials := common.Hash{0x01, 12: 0xee}
 	churn := state.GetActivationChurnLimit(s)
+	require.GreaterOrEqual(t, churn, uint64(1_000_000_000+3*pqBalance))
 
 	for _, d := range []*solid.PendingDeposit{
 		{PubKey: pqKey(3), Amount: 1_000_000_000},
 		{PubKey: newKey, WithdrawalCredentials: newCredentials, Amount: pqBalance, Signature: newSignature},
-		{PubKey: legacyKey, Amount: churn + 1, Signature: common.Bytes96{0xee}},
+		{PubKey: legacyKey, WithdrawalCredentials: legacyCredentials, Amount: pqBalance, Signature: common.Bytes96{0xee}},
+		// BLS withdrawal credentials create no validator.
+		{PubKey: pqKey(2000), Amount: pqBalance},
+		// A legacy deposit consumes churn.
+		{PubKey: common.Bytes48{0x80, 0x09}, WithdrawalCredentials: legacyCredentials, Amount: churn},
 	} {
 		s.AppendPendingDeposit(d)
 	}
 
 	require.NoError(t, statechange.ProcessPendingDeposits(s))
-	require.Zero(t, s.GetPendingDeposits().Len())
+	require.Equal(t, 1, s.GetPendingDeposits().Len())
+	require.Equal(t, common.Bytes48{0x80, 0x09}, s.GetPendingDeposits().Get(0).PubKey)
 	require.Equal(t, 66, s.ValidatorLength())
+	require.Equal(t, churn-1_000_000_000-3*pqBalance, s.GetDepositBalanceToConsume())
 
 	balance, err := s.ValidatorBalance(3)
 	require.NoError(t, err)
@@ -143,13 +151,12 @@ func TestProcessPendingDepositsPQ(t *testing.T) {
 	require.Equal(t, cfg.FarFutureEpoch, created.ExitEpoch())
 	require.Equal(t, uint64(pqBalance), created.EffectiveBalance())
 
+	// Vectors are computed by a Python reference of the Izar spec.
 	legacy := s.ValidatorSet().Get(65)
-	require.Equal(t, common.Bytes40(sha3.SumSHAKE256(append(legacyKey[:], 0x00), 40)), legacy.XMSSPublicKey())
-	require.Equal(t, common.Bytes40(sha3.SumSHAKE256(append(legacyKey[:], 0x01), 40)), legacy.VrfRoot())
+	require.Equal(t, common.Bytes40(hexutil.MustDecode("0x5475af0a7e770e2e37f501461a33a1e317e81b8173b790d54615453727a9ed8b0000000000000000")), legacy.XMSSPublicKey())
+	require.Equal(t, common.Bytes40(hexutil.MustDecode("0xcec9d5d9cd1a1e2ea0ae5a9f65bc66a4fe2dae1ae25fea38618f779bd3e26bcc0000000000000000")), legacy.VrfRoot())
 	require.Equal(t, epoch, legacy.ExitEpoch())
 	require.Equal(t, epoch+cfg.MinValidatorWithdrawabilityDelay, legacy.WithdrawableEpoch())
-
-	require.Zero(t, s.GetDepositBalanceToConsume(), "the legacy deposit does not consume churn")
 	requireRootMatchesReencoded(t, s)
 }
 

@@ -17,7 +17,6 @@
 package eth2_test
 
 import (
-	"crypto/sha3"
 	"fmt"
 	"testing"
 
@@ -29,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 )
 
 const (
@@ -39,13 +39,16 @@ const (
 )
 
 var (
-	pqKeyA      = common.Bytes40{0xa1}
-	pqKeyB      = common.Bytes40{0xb2}
-	pqAddress   = common.Address{0xee}
-	pqVrfRoot   = common.Bytes40{0x77}
-	legacyKey   = common.Bytes48{0x80, 0x01, 0x02}
-	legacyXMSS  = common.Bytes40(sha3.SumSHAKE256(append(legacyKey[:], 0x00), 40))
-	farFutureEp = clparams.MainnetBeaconConfig.FarFutureEpoch
+	pqKeyA    = common.Bytes40{0xa1}
+	pqKeyB    = common.Bytes40{0xb2}
+	pqAddress = common.Address{0xee}
+	pqVrfRoot = common.Bytes40{0x77}
+	legacyKey = common.Bytes48{0x80, 0x01, 0x02}
+	// Vectors are computed by a Python reference of the Izar spec: the deposit key of legacyKey with
+	// executionCredentials(0x01) and with the builder credentials.
+	legacyXMSS        = common.Bytes40(hexutil.MustDecode("0x5475af0a7e770e2e37f501461a33a1e317e81b8173b790d54615453727a9ed8b0000000000000000"))
+	legacyBuilderXMSS = common.Bytes40(hexutil.MustDecode("0xf97d00924aa6f1f378de93bd35d43ddbacb96fb1a857fc58864452463bb791440000000000000000"))
+	farFutureEp       = clparams.MainnetBeaconConfig.FarFutureEpoch
 )
 
 func paddedKey(key common.Bytes40) (out common.Bytes48) {
@@ -131,7 +134,7 @@ func TestProcessDepositRequestPQPreregistrationBinding(t *testing.T) {
 		{"other withdrawal credentials are ignored", paddedKey(pqKeyA), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqRequestsEpoch, false, true},
 		{"other vrf root is ignored", paddedKey(pqKeyA), pqKeyA, wc, common.Bytes40{0x78}, pqRequestsEpoch, false, true},
 		{"expired binding applies until the sweep removes it", paddedKey(pqKeyA), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqRequestsEpoch - 1, false, true},
-		{"legacy key binds its derived key", legacyKey, legacyXMSS, wc, pqVrfRoot, pqRequestsEpoch, true, false},
+		{"legacy key is ignored", legacyKey, legacyXMSS, wc, pqVrfRoot, pqRequestsEpoch, false, true},
 		{"other key is not bound", paddedKey(pqKeyB), pqKeyA, executionCredentials(0x02), pqVrfRoot, pqRequestsEpoch, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -254,16 +257,20 @@ func TestProcessConsolidationRequestPQ(t *testing.T) {
 	}
 }
 
-func TestProcessBuilderExitRequestPQMatchesKeyAfterPrefix(t *testing.T) {
+func TestProcessBuilderExitRequestPQIgnoresLegacyPubkey(t *testing.T) {
 	s := newPQRequestsState(t)
 	addPQBuilder(s, pqKeyA)
-	pubkey := paddedKey(pqKeyA)
-	pubkey[0] = 0x80
+	legacy := paddedKey(pqKeyA)
+	legacy[0] = 0x80
 
 	applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
-		r.BuilderExits.Append(&solid.BuilderExitRequest{SourceAddress: pqAddress, PubKey: pubkey})
+		r.BuilderExits.Append(&solid.BuilderExitRequest{SourceAddress: pqAddress, PubKey: legacy})
 	})
+	require.Equal(t, farFutureEp, s.GetBuilders().Get(0).WithdrawableEpoch)
 
+	applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
+		r.BuilderExits.Append(&solid.BuilderExitRequest{SourceAddress: pqAddress, PubKey: paddedKey(pqKeyA)})
+	})
 	require.NotEqual(t, farFutureEp, s.GetBuilders().Get(0).WithdrawableEpoch)
 }
 
@@ -291,8 +298,36 @@ func TestProcessBuilderDepositRequestPQ(t *testing.T) {
 
 		require.Equal(t, 1, s.GetBuilders().Len())
 		builder := s.GetBuilders().Get(0)
-		require.Equal(t, paddedKey(legacyXMSS), builder.Pubkey)
+		require.Equal(t, paddedKey(legacyBuilderXMSS), builder.Pubkey)
 		require.Equal(t, uint64(pqRequestsSlot/32)+cfg.MinBuilderWithdrawabilityDelay, builder.WithdrawableEpoch)
+	})
+	t.Run("legacy key tops up only a builder with its address", func(t *testing.T) {
+		otherWC := builderWC
+		otherWC[31] ^= 1
+		for _, tc := range []struct {
+			name        string
+			address     common.Address
+			wantBalance uint64
+		}{
+			{"same address", pqAddress, pqMaxEffectiveBal + 5},
+			{"other address", common.BytesToAddress(otherWC[12:]), pqMaxEffectiveBal},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := newPQRequestsState(t)
+				addPQBuilder(s, legacyBuilderXMSS)
+				builders := s.GetBuilders()
+				builder := *builders.Get(0)
+				builder.ExecutionAddress = tc.address
+				builders.Set(0, &builder)
+				s.SetBuilders(builders)
+
+				applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
+					r.BuilderDeposits.Append(&solid.BuilderDepositRequest{PubKey: legacyKey, WithdrawalCredentials: builderWC, Amount: 5})
+				})
+				require.Equal(t, 1, s.GetBuilders().Len())
+				require.Equal(t, tc.wantBalance, s.GetBuilders().Get(0).Balance)
+			})
+		}
 	})
 	t.Run("preregistration binds withdrawal credentials", func(t *testing.T) {
 		s := newPQRequestsState(t)
@@ -363,7 +398,7 @@ func TestProcessValidatorPreregistrationRequestPQ(t *testing.T) {
 	})
 	t.Run("pending legacy deposit of the derived key makes it a no-op", func(t *testing.T) {
 		s := newPQRequestsState(t)
-		s.AppendPendingDeposit(&solid.PendingDeposit{PubKey: legacyKey})
+		s.AppendPendingDeposit(&solid.PendingDeposit{PubKey: legacyKey, WithdrawalCredentials: executionCredentials(0x01)})
 		applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
 			r.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: legacyXMSS})
 		})

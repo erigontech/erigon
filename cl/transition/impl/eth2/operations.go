@@ -1749,7 +1749,10 @@ func (imp *impl) ProcessDepositRequest(s abstract.BeaconState, depositRequest *s
 		}
 	}
 	if s.Version() >= clparams.IzarVersion {
-		pubkey := state.ComputeDepositPubkey(depositRequest.PubKey)
+		if state.IsLegacyPubkey(depositRequest.PubKey) {
+			return nil
+		}
+		pubkey := state.ComputeDepositPubkey(depositRequest.PubKey, depositRequest.WithdrawalCredentials)
 		if preregistration := state.GetValidatorPreregistration(s, pubkey); preregistration != nil {
 			if depositRequest.WithdrawalCredentials != preregistration.WithdrawalCredentials ||
 				common.Bytes40(depositRequest.Signature[:length.Bytes40]) != preregistration.VrfRoot {
@@ -1850,6 +1853,9 @@ func (imp *impl) ProcessBuilderExitRequest(s abstract.BeaconState, req *solid.Bu
 	}
 	pubkey := req.PubKey
 	if s.Version() >= clparams.IzarVersion {
+		if state.IsLegacyPubkey(req.PubKey) {
+			return nil
+		}
 		pubkey = state.PadXMSSPubkey(state.RequestXMSSPubkey(req.PubKey))
 	}
 	builderIndex, ok := state.BuilderIndexByPubkey(s, pubkey)
