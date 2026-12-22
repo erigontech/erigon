@@ -458,6 +458,21 @@ func TestPQBlockHeaderKeepsXMSSSignature(t *testing.T) {
 	require.Equal(t, wantRoot, gotRoot)
 }
 
+func TestReadSignedHeaderRejectsWrongSignatureSize(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	var header cltypes.BeaconBlockHeader
+	root, err := header.HashSSZ()
+	require.NoError(t, err)
+	for _, size := range []int{97, clparams.XMSSSignatureSize - 1, 2404} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			require.NoError(t, tx.Put(kv.BeaconBlockHeaders, root[:], make([]byte, header.EncodingSizeSSZ()+size)))
+			got, _, err := ReadSignedHeaderByBlockRoot(tx, root)
+			require.ErrorContains(t, err, "signature")
+			require.Nil(t, got)
+		})
+	}
+}
+
 func TestWriteExecutionBlockNumber(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
