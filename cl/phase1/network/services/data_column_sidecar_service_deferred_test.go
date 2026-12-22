@@ -689,6 +689,108 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsStoredWhileItsRel
 	t.Empty(service.relayDeadlines)
 }
 
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsStoredAndRelayedAfterAFailedWrite() {
+	// Registered before setupDeferred, so it matches first.
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecars(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(errors.New("disk full"))
+	service, _, stored, gossip := t.setupDeferred()
+	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
+	t.admit(service, peerN(1), sidecar)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.Require().True(t.isQueued(service, sidecar))
+	t.Empty(*stored)
+	t.Equal(1, t.quotaUsed(service, peerN(1), 0))
+	t.Len(service.writeFailed, 1)
+
+	t.expectRelay(gossip, sidecar, common.Bytes4{1, 2, 3, 4})
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Equal([]storedColumn{{testBlockRoot, 0}}, *stored)
+	t.False(t.isQueued(service, sidecar))
+	t.Zero(t.quotaUsed(service, peerN(1), 0))
+	t.Empty(service.writeFailed)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredFailedWritesDoNotSpendTheBudgetAgain() {
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecars(gomock.Any(), testBlockRoot, gomock.Any(), gomock.Any()).
+		Return(errors.New("disk full")).AnyTimes()
+	service, counts, stored, gossip := t.setupDeferred()
+	t.importBlock(otherBlockRoot, createMockGloasBlock(testSlot))
+	for i := range maxPendingGloasVerificationsPerPass {
+		sidecar := deferredCandidate(0, testBlockRoot, i, true)
+		t.admit(service, peerN(i), sidecar)
+		t.backdate(service, sidecar, time.Second)
+	}
+	newer := deferredCandidate(0, otherBlockRoot, maxPendingGloasVerificationsPerPass, true)
+	t.admit(service, peerN(maxPendingGloasVerificationsPerPass), newer)
+	t.expectRelay(gossip, newer, common.Bytes4{1, 2, 3, 4})
+
+	for range 3 {
+		service.pendingGloasSidecars.processPending(t.T().Context())
+	}
+
+	t.Equal([]storedColumn{{otherBlockRoot, 0}}, *stored)
+	t.False(t.isQueued(service, newer))
+	t.Equal(maxPendingGloasVerificationsPerPass+1, counts.kzg)
+	t.Equal(int32(maxPendingGloasVerificationsPerPass), service.pendingGloasSidecars.count.Load())
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredRecoveredWritesAreAllRelayed() {
+	const failed = 2 * gossipmgr.RelayQueueSize
+	diskFull := true
+	var written []storedColumn
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecars(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, root common.Hash, index int64, _ *cltypes.DataColumnSidecar) error {
+			if diskFull {
+				return errors.New("disk full")
+			}
+			written = append(written, storedColumn{root, index})
+			return nil
+		}).AnyTimes()
+	service, _, _, gossip := t.setupDeferred()
+	relayed := map[string]int{}
+	t.mockEthClock.EXPECT().ComputeForkDigest(gomock.Any()).Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
+	gossip.EXPECT().RelayBackground(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ common.Bytes4, _ string, encoded []byte, _ time.Time, _ ...any) error {
+			relayed[string(encoded)]++
+			return nil
+		}).AnyTimes()
+	admitted := 0
+	admit := func(count int) {
+		for range count {
+			// Only the four custody columns are written, so the sidecars spread over many blocks.
+			root := common.Hash{0xbb, byte(admitted / 4)}
+			t.importBlock(root, createMockGloasBlock(testSlot))
+			t.admit(service, peerN(admitted), deferredCandidate(uint64(admitted%4), root, admitted, true))
+			admitted++
+		}
+	}
+	pass := func() { service.pendingGloasSidecars.processPending(t.T().Context()) }
+
+	admit(failed)
+	for range failed / maxPendingGloasVerificationsPerPass {
+		pass()
+	}
+	t.Require().Len(service.writeFailed, failed)
+
+	diskFull = false
+	// The fresh sidecars fill the wait slots, so the next pass starts with no slot free.
+	admit(maxPendingGloasVerificationsPerPass)
+	pass()
+	admit(1)
+	for range 3 {
+		pass()
+	}
+
+	t.Equal(admitted, len(written))
+	t.Equal(admitted, len(relayed))
+	for _, count := range relayed {
+		t.Equal(1, count)
+	}
+	t.Zero(service.pendingGloasSidecars.count.Load())
+}
+
 func (t *dataColumnSidecarTestSuite) TestGloasDeferredRelayIsDroppedWithItsExpiredEntry() {
 	service, _, stored, gossip := t.setupDeferred()
 	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
