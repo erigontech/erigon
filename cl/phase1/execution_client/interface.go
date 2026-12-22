@@ -73,7 +73,7 @@ type ExecutionEngine interface {
 	// headValid reports whether the EL returned VALID, even if the build failed.
 	// If headValid is false, check err to distinguish INVALID from a missing verdict.
 	// All versions report INVALID with [InvalidPayloadError] when latestValidHash is
-	// present and [ErrInvalidEnvelope] when it is null.
+	// present and [ErrInvalidEnvelope] when it is null or its lookup failed.
 	ForkChoiceUpdate(ctx context.Context, finalized, safe, head common.Hash, attributes *engine_types.PayloadAttributes, version clparams.StateVersion) (payloadID []byte, headValid bool, err error)
 	SupportInsertion() bool
 	InsertBlocks(ctx context.Context, blocks []*types.Block) error

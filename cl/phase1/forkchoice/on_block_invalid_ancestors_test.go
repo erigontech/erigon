@@ -222,6 +222,14 @@ func TestInvalidPayloadChainScansRetainedBlocksOnce(t *testing.T) {
 	}
 }
 
+func TestInvalidHeadVerdictMarksRetainedBlockOutsideCaches(t *testing.T) {
+	store, graph := invalidAncestorsFixture(t)
+
+	require.True(t, store.ApplyGloasHeadVerdict(common.Hash{0xe, 2}, false, execution_client.ErrInvalidEnvelope))
+
+	require.True(t, graph.invalid[common.Hash{2}])
+}
+
 func TestInvalidPayloadChainWithFullHashCacheScansRetainedBlocksOnce(t *testing.T) {
 	const lastRoot = 6
 	store, graph := invalidAncestorsFixture(t)

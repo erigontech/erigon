@@ -205,6 +205,10 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized
 }
 
 func (cc *ExecutionClientDirect) forkChoiceRejection(ctx context.Context, result execmodule.ForkChoiceResult) error {
+	var reason error
+	if result.ValidationError != "" {
+		reason = errors.New(result.ValidationError)
+	}
 	var latest *common.Hash
 	if rejected := result.RejectedHeaders; rejected != nil {
 		// A recovery checkpoint confirms the rejected block's parent only if
@@ -216,12 +220,8 @@ func (cc *ExecutionClientDirect) forkChoiceRejection(ctx context.Context, result
 			latest, err = cc.chainRW.KnownValidHash(ctx, rejected.ParentHash)
 		}
 		if err != nil {
-			return err
+			return errors.Join(invalidPayloadError(nil, reason), err)
 		}
-	}
-	var reason error
-	if result.ValidationError != "" {
-		reason = errors.New(result.ValidationError)
 	}
 	return invalidPayloadError(latest, reason)
 }

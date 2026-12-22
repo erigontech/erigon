@@ -47,7 +47,7 @@ func (f *ForkChoiceStore) executionHead(head ForkChoiceNode) (common.Hash, bool)
 }
 
 // GetHeadExecutionHash is the execution hash an FCU names for the head: the resolved bid hash,
-// or the block's cached hash when no bid resolves.
+// or the block's own execution hash when no bid resolves.
 func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash {
 	if hash, ok := f.GetExecutionHead(head); ok {
 		return hash
@@ -57,6 +57,8 @@ func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash 
 
 // ApplyGloasHeadVerdict applies the EL reply to the execution hash sent in forkchoiceUpdated.
 // For an EMPTY or PENDING head with a bid, this is the bid's ParentBlockHash.
+// An INVALID reply, with or without a latestValidHash, invalidates the payload and its
+// tracked execution descendants.
 // If discardHead is true, the caller must stop using this hash as the execution head.
 // For a known invalid hash, discardHead stays true when a retry returns SYNCING
 // or otherwise gives no verdict.
@@ -70,10 +72,11 @@ func (f *ForkChoiceStore) ApplyGloasHeadVerdict(hash common.Hash, engineReported
 	defer f.mu.Unlock()
 	if engineReportedValid {
 		// The engine confirms the hash even without a matching local payload.
+		f.validateOptimisticChainFromHashLocked(hash)
+		// Added after the walk, which can evict older entries from the cache.
 		if f.executionPayloadStatus != nil {
 			f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusValidated)
 		}
-		f.validateOptimisticChainFromHashLocked(hash)
 		return false
 	}
 

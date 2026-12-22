@@ -877,12 +877,24 @@ func (f *ForkChoiceStore) Engine() execution_client.ExecutionEngine {
 	return f.engine
 }
 
-// GetEth1Hash returns the cached execution hash of a beacon root, zero on a miss.
+// GetEth1Hash returns the execution hash of a beacon root, zero if it is unknown.
 func (f *ForkChoiceStore) GetEth1Hash(eth2Root common.Hash) common.Hash {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	ret, _ := f.eth2Roots.Get(eth2Root)
-	return ret
+	return f.blockExecutionHashLocked(eth2Root)
+}
+
+// A long verdict walk can evict eth2Roots entries that are still in use.
+func (f *ForkChoiceStore) blockExecutionHashLocked(eth2Root common.Hash) common.Hash {
+	if hash, ok := f.eth2Roots.Get(eth2Root); ok {
+		return hash
+	}
+	if block, ok := f.forkGraph.GetBlock(eth2Root); ok {
+		if payload := block.Block.Body.ExecutionPayload; payload != nil {
+			return payload.BlockHash
+		}
+	}
+	return common.Hash{}
 }
 
 // GetFinalizedExecutionHash returns the EL block hash for a finalized/justified checkpoint.
@@ -897,8 +909,7 @@ func (f *ForkChoiceStore) finalizedExecutionHashLocked(eth2Root common.Hash) com
 	if bid := f.executionPayloadBid(eth2Root); bid != nil {
 		return bid.ParentBlockHash
 	}
-	ret, _ := f.eth2Roots.Get(eth2Root)
-	return ret
+	return f.blockExecutionHashLocked(eth2Root)
 }
 
 // AnchorSlot returns the slot of the anchor state.

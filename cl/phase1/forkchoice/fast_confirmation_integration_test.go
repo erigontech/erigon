@@ -247,6 +247,7 @@ func TestFastConfirmationMissingSafeMappingUsesFinalized(t *testing.T) {
 	}
 	graph.blocks[confirmed].Block.Slot = 1
 	graph.blocks[confirmed].Block.ParentRoot = finalized.Root
+	graph.blocks[confirmed].Block.Body.ExecutionPayload.BlockHash = common.Hash{} // nothing to recover on a cache miss
 	graph.headers = map[common.Hash]*cltypes.BeaconBlockHeader{finalized.Root: {}, confirmed: {Slot: 1, ParentRoot: finalized.Root}}
 	store.finalizedCheckpoint.Store(solid.Checkpoint{Root: finalized.Root})
 	store.EnableFastConfirmation(store.FinalizedCheckpoint())

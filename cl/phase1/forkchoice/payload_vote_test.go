@@ -1563,8 +1563,9 @@ func TestGloasHeadVerdictSurvivesHashCacheEviction(t *testing.T) {
 	store.RecordGloasPayloadResult(parentRoot, parent, execution_client.PayloadStatusNotValidated, nil)
 	store.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)
 
-	// Validating the parent evicts the head from the one-entry caches.
 	require.False(t, store.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
+	// A later verdict evicts the head from the one-entry hash cache.
+	store.executionPayloadStatus.Add(parent.BlockHash, execution_client.PayloadStatusValidated)
 	require.False(t, store.executionPayloadStatus.Contains(payload.BlockHash))
 	require.True(t, store.IsPayloadVerified(root))
 	head := ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}

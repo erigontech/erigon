@@ -358,6 +358,10 @@ func TestDirectGloasForkChoiceUpdateCarriesInvalidVerdict(t *testing.T) {
 			name: "ancestor read failed after rejection", status: execmodule.ExecutionStatusBadBlock, checkpoint: parentHash,
 			lookupErr: context.DeadlineExceeded,
 		},
+		{
+			name: "known parent read failed after rejection", status: execmodule.ExecutionStatusBadBlock, checkpoint: common.Hash{99},
+			parentValid: true, lookupErr: context.DeadlineExceeded,
+		},
 		{name: "invalid forkchoice state", status: execmodule.ExecutionStatusInvalidForkchoice, checkpoint: parentHash, parentValid: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -377,9 +381,12 @@ func TestDirectGloasForkChoiceUpdateCarriesInvalidVerdict(t *testing.T) {
 			}
 			var invalid *InvalidPayloadError
 			switch {
-			case tc.lookupErr != nil || tc.status == execmodule.ExecutionStatusInvalidForkchoice:
+			case tc.status == execmodule.ExecutionStatusInvalidForkchoice:
 				require.NotErrorAs(t, err, &invalid)
 				require.NotErrorIs(t, err, ErrInvalidEnvelope)
+			case tc.lookupErr != nil:
+				require.NotErrorAs(t, err, &invalid)
+				require.ErrorIs(t, err, ErrInvalidEnvelope)
 			case tc.wantHash == nil:
 				require.ErrorIs(t, err, ErrInvalidEnvelope)
 			default:

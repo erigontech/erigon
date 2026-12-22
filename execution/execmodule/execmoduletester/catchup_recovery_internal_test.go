@@ -68,17 +68,22 @@ type failingRejectionReader struct {
 	hash      common.Hash
 	err       error
 	headerErr error
+	canonical bool
+	badHeader bool // Header answers with headerErr, or with a missing header when headerErr is nil
 }
 
 func (r *failingRejectionReader) IsCanonical(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (bool, error) {
 	if r.err != nil && hash == r.hash {
 		return false, r.err
 	}
+	if r.canonical && hash == r.hash {
+		return true, nil
+	}
 	return r.FullBlockReader.IsCanonical(ctx, tx, hash, number)
 }
 
 func (r *failingRejectionReader) Header(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Header, error) {
-	if r.headerErr != nil && hash == r.hash {
+	if r.badHeader && hash == r.hash {
 		return nil, r.headerErr
 	}
 	return r.FullBlockReader.Header(ctx, tx, hash, number)
@@ -90,12 +95,17 @@ func TestForkchoiceRetriesWithoutHeadRejection(t *testing.T) {
 		name      string
 		stageErr  error
 		readErr   error
+		badHeader bool
 		headerErr error
+		// The requested head is below the rejected block, which claims to be canonical.
+		aboveHead bool
 	}{
 		{name: "rejected block on another branch", stageErr: other},
 		{name: "failed to check the rejected block", stageErr: other, readErr: errors.New("canonical lookup failed")},
-		{name: "failed to read the rejected ancestor", headerErr: errors.New("header lookup failed")},
+		{name: "failed to read the rejected ancestor", badHeader: true, headerErr: errors.New("header lookup failed")},
 		{name: "head did not advance"},
+		{name: "rejected canonical block above the requested head", aboveHead: true},
+		{name: "rejected ancestor header is missing", badHeader: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -107,14 +117,21 @@ func TestForkchoiceRetriesWithoutHeadRejection(t *testing.T) {
 			chain, err := m.GenerateChain(2, nil)
 			require.NoError(t, err)
 			head := chain.TopBlock
+			if tc.aboveHead {
+				head = chain.Blocks[0]
+			}
 			requireBlocksInserted(t, m, chain.Blocks...)
 			firstAttempt := true
 			m.posStagedSync.MockExecFunc(stages.Finish, func(_ bool, s *stagedsync.StageState, _ stagedsync.Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
 				if firstAttempt {
 					firstAttempt = false
-					if tc.headerErr != nil {
-						reader.hash, reader.headerErr = chain.Blocks[0].Hash(), tc.headerErr
+					if tc.badHeader {
+						reader.hash, reader.badHeader, reader.headerErr = chain.Blocks[0].Hash(), true, tc.headerErr
 						return &stagedsync.RejectedBlockError{Number: 1, Hash: reader.hash, Err: rules.ErrInvalidBlock}
+					}
+					if tc.aboveHead {
+						reader.hash, reader.canonical = chain.Blocks[1].Hash(), true
+						return &stagedsync.RejectedBlockError{Number: 2, Hash: reader.hash, Err: rules.ErrInvalidBlock}
 					}
 					return tc.stageErr
 				}
@@ -130,8 +147,8 @@ func TestForkchoiceRetriesWithoutHeadRejection(t *testing.T) {
 			}
 			if tc.headerErr != nil {
 				require.ErrorIs(t, err, tc.headerErr)
-				reader.headerErr = nil
 			}
+			reader.canonical, reader.badHeader = false, false
 
 			result, err = m.UpdateForkChoice(ctx, head.Header())
 			require.NoError(t, err)

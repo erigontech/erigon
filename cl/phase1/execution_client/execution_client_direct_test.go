@@ -133,7 +133,7 @@ func TestDirectForkChoiceRetriesPurgedHeaderRejection(t *testing.T) {
 			client.chainRW = chainreader.NewChainReaderEth1(m.ChainConfig, failingModule, 0)
 			err = update(ctx, head.Hash())
 			require.ErrorIs(t, err, readErr)
-			require.NotErrorIs(t, err, ErrInvalidEnvelope)
+			require.ErrorIs(t, err, ErrInvalidEnvelope)
 			require.NotErrorAs(t, err, &invalid)
 			m.ExecModule.WaitIdle(ctx)
 

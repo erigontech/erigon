@@ -749,9 +749,11 @@ const (
 	// An optimistic NewPayload reply applies to this beacon root. Another bid can
 	// use the same hash, and checkpoint sync can store an envelope before the EL replies.
 	envelopeAcceptedByEL
-	// Forward sync can skip newPayload. The claimed hash identifies a copy
-	// to reject, but cannot establish a parent link or prove the copy valid.
-	uncheckedInline
+	// The sources of forward-synced copies come last. Pruning does not follow the parent
+	// link of a payload that has only such copies.
+	verifiedInline
+	// This copy does not produce its claimed hash, so it has no parent link and cannot become VALID.
+	mismatchedInline
 )
 
 type optimisticPayload struct {
@@ -773,13 +775,19 @@ func (f *ForkChoiceStore) trackInlinePayloadLocked(root common.Hash, payload *cl
 		f.markPayloadStatusLocked(root, payload.BlockHash, execution_client.PayloadStatusInvalidated)
 		return
 	}
+	// Forward sync can skip newPayload, so check the claimed hash here, once.
+	verified := f.verifiedInlinePayload(root, payload.BlockHash)
 	if !f.payloadValidatedLocked(root, payload.BlockHash) {
-		f.trackOptimisticPayloadLocked(root, payload, uncheckedInline)
+		source := verifiedInline
+		if verified == nil {
+			source = mismatchedInline
+		}
+		f.trackOptimisticPayloadLocked(root, payload, source)
 		return
 	}
 	// Head readers can see optimisticPayloads during import. A late copy must
 	// never make a confirmed execution hash look optimistic again.
-	if verified := f.verifiedInlinePayload(root, payload.BlockHash); verified != nil {
+	if verified != nil {
 		f.markPayloadStatusIfRetainedLocked(root, verified.BlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
 		f.validateOptimisticPayloadChainLocked(verified)
 	}
@@ -792,10 +800,10 @@ func (f *ForkChoiceStore) trackOptimisticPayloadLocked(root common.Hash, payload
 		f.optimisticPayloads.Store(payload.BlockHash, entry)
 	}
 	link := entry.(*optimisticPayload)
-	if source != uncheckedInline && link.parentHash == nil {
+	if source != mismatchedInline && link.parentHash == nil {
 		link.parentHash = new(payload.ParentHash)
 	}
-	if link.roots[root] != envelopeAcceptedByEL {
+	if previous, tracked := link.roots[root]; !tracked || (source < verifiedInline && previous != envelopeAcceptedByEL) {
 		link.roots[root] = source
 	}
 }
@@ -811,8 +819,8 @@ func (f *ForkChoiceStore) validateOptimisticChainFromHashLocked(hash common.Hash
 	}
 }
 
-// Different beacon blocks can claim the same execution hash. Check each
-// forward-synced copy before using its parent or applying a VALID verdict.
+// Different beacon blocks can claim the same execution hash. It returns nil
+// for a copy that does not produce hash.
 func (f *ForkChoiceStore) verifiedInlinePayload(root, hash common.Hash) *cltypes.Eth1Block {
 	block, ok := f.forkGraph.GetBlock(root)
 	if !ok || block.Block.Body.ExecutionPayload.BlockHash != hash {
@@ -824,31 +832,15 @@ func (f *ForkChoiceStore) verifiedInlinePayload(root, hash common.Hash) *cltypes
 	return block.Block.Body.ExecutionPayload
 }
 
-func (f *ForkChoiceStore) verifyInlineCopiesLocked(hash common.Hash, link *optimisticPayload) {
-	for root, source := range link.roots {
-		if source != uncheckedInline {
-			continue
-		}
-		if payload := f.verifiedInlinePayload(root, hash); payload != nil {
-			link.parentHash = new(payload.ParentHash)
-			link.roots[root] = payloadInBeaconBlock
-		}
-	}
-}
-
 func (f *ForkChoiceStore) invalidationParentLocked(hash common.Hash) *common.Hash {
 	entry, ok := f.optimisticPayloads.Load(hash)
 	if !ok {
 		entry, _ = f.invalidatedExecutionPayloads.Load(hash)
 	}
-	link, _ := entry.(*optimisticPayload)
-	if link == nil {
-		return nil
+	if link, _ := entry.(*optimisticPayload); link != nil {
+		return link.parentHash
 	}
-	if link.parentHash == nil {
-		f.verifyInlineCopiesLocked(hash, link)
-	}
-	return link.parentHash
+	return nil
 }
 
 func (f *ForkChoiceStore) invalidateGloasPayloadLocked(hash common.Hash, parentHash *common.Hash, invalid *execution_client.InvalidPayloadError) {
@@ -884,15 +876,6 @@ func (f *ForkChoiceStore) invalidateOptimisticPayloadsLocked(pending []common.Ha
 		hash, link := key.(common.Hash), entry.(*optimisticPayload)
 		if parent := link.parentHash; parent != nil {
 			childrenByParent[*parent] = append(childrenByParent[*parent], hash)
-			return true
-		}
-		// Use claimed parents to find candidates. Only hash the transactions
-		// when following a link from a rejected parent.
-		for root := range link.roots {
-			if block, ok := f.forkGraph.GetBlock(root); ok {
-				parent := block.Block.Body.ExecutionPayload.ParentHash
-				childrenByParent[parent] = append(childrenByParent[parent], hash)
-			}
 		}
 		return true
 	})
@@ -906,11 +889,7 @@ func (f *ForkChoiceStore) invalidateOptimisticPayloadsLocked(pending []common.Ha
 		if f.executionPayloadStatus != nil {
 			f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusInvalidated)
 		}
-		for _, child := range childrenByParent[hash] {
-			if parent := f.invalidationParentLocked(child); parent != nil && *parent == hash {
-				pending = append(pending, child)
-			}
-		}
+		pending = append(pending, childrenByParent[hash]...)
 		delete(childrenByParent, hash)
 	}
 	f.recordInvalidHashesLocked(invalid)
@@ -928,12 +907,10 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 		return nil
 	}
 	payload := entry.(*optimisticPayload)
-	if status == execution_client.PayloadStatusValidated {
-		f.verifyInlineCopiesLocked(hash, payload)
-	}
 	for root, source := range payload.roots {
-		if source == uncheckedInline {
-			if status == execution_client.PayloadStatusValidated {
+		if source >= verifiedInline {
+			// recordInvalidHashesLocked already applied INVALID and kept the justified chain.
+			if source == mismatchedInline || status != execution_client.PayloadStatusValidated {
 				continue
 			}
 			source = payloadInBeaconBlock
@@ -965,6 +942,15 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 	return payload.parentHash
 }
 
+func onlyForwardSynced(link *optimisticPayload) bool {
+	for _, source := range link.roots {
+		if source < verifiedInline {
+			return false
+		}
+	}
+	return len(link.roots) != 0
+}
+
 func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -992,7 +978,7 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 				return
 			}
 			delete(linksToPrune, hash)
-			if link.parentHash == nil {
+			if link.parentHash == nil || onlyForwardSynced(link) {
 				return
 			}
 			hash = *link.parentHash

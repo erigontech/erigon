@@ -341,12 +341,12 @@ func (e *ExecModule) rejectedBlockParent(
 	if bad.Number > head.Number.Uint64() || !onRequestedChain {
 		return common.Hash{}, fmt.Errorf("updateForkChoice: rejected block %d (%x) is outside the chain ending at %x", bad.Number, bad.Hash, headHash)
 	}
-	if bad.Hash == headHash {
-		return head.ParentHash, nil
-	}
 	failed, err := e.blockReader.Header(ctx, tx, bad.Hash, bad.Number)
-	if err != nil || failed == nil {
+	if err != nil {
 		return common.Hash{}, err
+	}
+	if failed == nil {
+		return common.Hash{}, fmt.Errorf("updateForkChoice: header of rejected block %d (%x) is missing", bad.Number, bad.Hash)
 	}
 	return failed.ParentHash, nil
 }
