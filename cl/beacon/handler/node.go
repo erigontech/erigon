@@ -48,25 +48,19 @@ type peer struct {
 
 func (a *ApiHandler) GetEthV1NodeHealth(w http.ResponseWriter, r *http.Request) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err == nil && query.Has("syncing_status") && query.Get("syncing_status") == "" {
-		err = errors.New("syncing_status is empty")
-	}
-	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
-		return
-	}
-	syncingStatus, err := beaconhttp.Uint64FromQueryParams(r, "syncing_status")
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 	syncingCode := http.StatusPartialContent
-	if syncingStatus != nil {
-		if *syncingStatus < 100 || *syncingStatus > 599 {
-			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("syncing_status must be between 100 and 599, got %d", *syncingStatus)).WriteTo(w)
+	if query.Has("syncing_status") {
+		status := query.Get("syncing_status")
+		code, err := strconv.ParseUint(status, 10, 64)
+		if err != nil || code < 100 || code > 599 {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("syncing_status must be between 100 and 599, got %q", status)).WriteTo(w)
 			return
 		}
-		syncingCode = int(*syncingStatus)
+		syncingCode = int(code)
 	}
 	if a.headLagsBehind() || a.forkchoiceStore.IsHeadOptimistic() || a.elOffline() {
 		w.WriteHeader(syncingCode)
