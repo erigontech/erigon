@@ -32,7 +32,7 @@
     "@docusaurus/module-type-aliases": "3.10.2",
     "@docusaurus/tsconfig": "3.10.2",
     "@docusaurus/types": "3.10.2",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-gfm": "3.1.0",
     "micromark-extension-gfm": "3.0.0",
@@ -80,6 +80,7 @@
     "postcss-selector-parser": "^7.1.6",
     "serve-handler": {
       "minimatch": "^11.0.4"
-    }
+    },
+    "css-what": "^8.1.0"
   }
 }

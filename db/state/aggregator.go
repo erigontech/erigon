@@ -1250,7 +1250,11 @@ func (a *Aggregator) mergeLoopStep(ctx context.Context, toTxNum uint64) (somethi
 		in.Close()
 		return true, err
 	}
+	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceMergeFilesBuilt})
 	a.integrateMergedDirtyFiles(in)
+	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceMergeFilesPublished})
+	aggTx.Close()
+	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceMergeComplete})
 	return true, nil
 }
 
@@ -2529,6 +2533,7 @@ type AggregatorRoTx struct {
 	d        [kv.DomainLen]*DomainRoTx
 	iis      [kv.StandaloneIdxLen]*InvertedIndexRoTx
 	iisCount int
+	arena    *aggRoTxArena
 
 	_leakID uint64 // set only if TRACE_AGG=true
 }
@@ -2673,9 +2678,12 @@ func (p *AggregatorFilesPin) Close() {
 	}
 }
 
-// aggRoTxArena lets one AggregatorRoTx and its children come from a single allocation.
+// aggRoTxArena holds the children of one AggregatorRoTx. It is pooled: it is large and full of
+// pointers, so allocating and collecting one per read tx costs more than the rest of BeginFilesRo.
+// The AggregatorRoTx itself is never reused, so a second Close of a closed tx touches no other tx.
+var aggRoTxArenas sync.Pool // of *aggRoTxArena
+
 type aggRoTxArena struct {
-	at  AggregatorRoTx
 	d   [kv.DomainLen]DomainRoTx
 	h   [kv.DomainLen]HistoryRoTx
 	hii [kv.DomainLen]InvertedIndexRoTx
@@ -2686,12 +2694,11 @@ type aggRoTxArena struct {
 // over the already-pinned visible generation v (caller owns the refcnt on v,
 // released by AggregatorRoTx.Close).
 func (a *Aggregator) beginFilesRoOn(v *aggregatorVisible) *AggregatorRoTx {
-	arena := &aggRoTxArena{}
-	ac := &arena.at
-	ac.a = a
-	ac.visible = v
-	ac.iisCount = a.iisCount
-	ac._leakID = a.leakDetector.Add()
+	arena, _ := aggRoTxArenas.Get().(*aggRoTxArena)
+	if arena == nil {
+		arena = &aggRoTxArena{}
+	}
+	ac := &AggregatorRoTx{a: a, visible: v, iisCount: a.iisCount, arena: arena, _leakID: a.leakDetector.Add()}
 
 	for id, iv := range v.iis {
 		if iv == nil {
@@ -3062,6 +3069,10 @@ func (at *AggregatorRoTx) Close() {
 		a.releaseVisibleFiles(at.visible)
 		at.visible = nil
 	}
+	at.d, at.iis = [kv.DomainLen]*DomainRoTx{}, [kv.StandaloneIdxLen]*InvertedIndexRoTx{}
+	*at.arena = aggRoTxArena{}
+	aggRoTxArenas.Put(at.arena)
+	at.arena = nil
 }
 
 func lastIdInDB(db kv.RoDB, domain *Domain) (lstInDb kv.Step) {

@@ -28,15 +28,16 @@ func (t *TestCase) path() [6]string {
 	return [6]string{t.ConfigName, t.ForkPhaseName, t.RunnerName, t.HandlerName, t.SuiteName, t.CaseName}
 }
 
-func ReadTestCases(root fs.FS, dir string) ([]TestCase, error) {
+func ReadTestCases(root fs.FS) ([]TestCase, error) {
 	var out []TestCase
-	err := fs.WalkDir(root, dir, func(path string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(root, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if !d.IsDir() {
 			return nil
 		}
+		// Skip hidden folders (those starting with '.')
 		if path != "." && strings.HasPrefix(d.Name(), ".") {
 			return fs.SkipDir
 		}

@@ -423,12 +423,7 @@ func (b *BeaconRpcP2P) Peers() (uint64, error) {
 }
 
 func (b *BeaconRpcP2P) SetStatus(finalizedRoot common.Hash, finalizedEpoch uint64, headRoot common.Hash, headSlot uint64) error {
-	forkDigest, err := b.ethClock.CurrentForkDigest()
-	if err != nil {
-		return err
-	}
-	_, err = b.sentinel.SetStatus(b.ctx, &sentinelproto.Status{
-		ForkDigest:     utils.Bytes4ToUint32(forkDigest),
+	_, err := b.sentinel.SetStatus(b.ctx, &sentinelproto.Status{
 		FinalizedRoot:  gointerfaces.ConvertHashToH256(finalizedRoot),
 		FinalizedEpoch: finalizedEpoch,
 		HeadRoot:       gointerfaces.ConvertHashToH256(headRoot),

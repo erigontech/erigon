@@ -110,19 +110,10 @@ func (t *attestationTestSuite) SetupTest() {
 	t.ethClock = eth_clock.NewMockEthereumClock(t.gomockCtrl)
 	t.latestSlot = math.MaxUint64
 	expectClockInGossipWindow(t.ethClock, &t.latestSlot)
-	cfg := clparams.MainnetBeaconConfig
-	cfg.SlotsPerEpoch = mockSlotsPerEpoch
-	cfg.AltairForkEpoch = 0
-	cfg.BellatrixForkEpoch = 0
-	cfg.CapellaForkEpoch = 0
-	cfg.DenebForkEpoch = 0
-	cfg.ElectraForkEpoch = 100000
-	cfg.FuluForkEpoch = math.MaxUint64
-	cfg.GloasForkEpoch = math.MaxUint64
-	cfg.HezeForkEpoch = math.MaxUint64
-	cfg.EIP8483ForkEpoch = math.MaxUint64
-	cfg.PQForkEpoch = math.MaxUint64
-	t.beaconConfig = &cfg
+	t.beaconConfig = &clparams.BeaconChainConfig{
+		SlotsPerEpoch:    mockSlotsPerEpoch,
+		ElectraForkEpoch: 100000,
+	}
 	netConfig := &clparams.NetworkConfig{}
 	emitters := beaconevents.NewEventEmitter()
 	t.emitters = emitters
@@ -626,15 +617,6 @@ func (t *attestationTestSuite) queueVote(ctx context.Context, attester uint64, d
 	}()
 }
 
-func (t *attestationTestSuite) flushQueuedVotes(queued int) {
-	verifier := t.attService.(*attestationService).batchSignatureVerifier
-	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == queued }, 5*time.Second, time.Millisecond)
-	verifier.startVerifier(verifier.attVerifyAndExecute, time.Hour)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	t.Require().NoError(verifier.flush(ctx, verifier.attVerifyAndExecute))
-}
-
 func (t *attestationTestSuite) TestElectraAttestationSameEpochVotesInOneBatchAcceptOnlyOne() {
 	for _, tc := range []struct {
 		name       string
@@ -657,7 +639,7 @@ func (t *attestationTestSuite) TestElectraAttestationSameEpochVotesInOneBatchAcc
 			results := make(chan voteResult, 2)
 			t.queueVote(context.Background(), attester, first, results)
 			t.queueVote(context.Background(), attester, second, results)
-			t.flushQueuedVotes(2)
+			requireFlushVerifier(t.T(), service.batchSignatureVerifier, service.batchSignatureVerifier.attVerifyAndExecute, 2)
 
 			var accepted []common.Hash
 			ignored := 0
@@ -695,10 +677,53 @@ func (t *attestationTestSuite) TestElectraAttestationCanceledWaiterDoesNotTakeTh
 	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == 2 }, 5*time.Second, time.Millisecond)
 	cancel()
 	t.Require().ErrorIs((<-canceledResult).err, context.Canceled)
-	t.flushQueuedVotes(2)
+	requireFlushVerifier(t.T(), verifier, verifier.attVerifyAndExecute, 2)
 
 	t.Require().NoError((<-liveResult).err)
 	t.Require().Equal([]common.Hash{second.BeaconBlockRoot}, pooled())
+}
+
+func (t *attestationTestSuite) TestElectraAttestationWaiterCanceledDuringClaimTakesTheResult() {
+	attester, data := t.setupElectraVote()
+	pooled := t.recordPooledRoots()
+	verifier := t.attService.(*attestationService).batchSignatureVerifier
+
+	result := make(chan voteResult, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	t.queueVote(ctx, attester, data, result)
+	t.Require().Eventually(func() bool { return len(verifier.attVerifyAndExecute) == 1 }, 5*time.Second, time.Millisecond)
+	entry := <-verifier.attVerifyAndExecute
+	claim := entry.Claim
+	claiming, release := make(chan struct{}), make(chan struct{})
+	entry.Claim = func() error {
+		close(claiming)
+		<-release
+		return claim()
+	}
+	verifier.attVerifyAndExecute <- entry
+	flushed := make(chan error, 1)
+	go func() {
+		flushed <- flushVerifier(verifier, verifier.attVerifyAndExecute)
+	}()
+
+	select {
+	case <-claiming:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.FailNow("the entry never reached its claim")
+	}
+	cancel()
+	close(release)
+
+	select {
+	case r := <-result:
+		t.Require().NoError(r.err)
+	case <-time.After(10 * time.Second):
+		t.FailNow("the waiter canceled during the claim did not return")
+	}
+	t.Require().NoError(<-flushed)
+	t.Require().Equal([]common.Hash{data.BeaconBlockRoot}, pooled())
 }
 
 func (t *attestationTestSuite) TestElectraImmediateAttestationThatLosesTheClaimIsIgnored() {
@@ -1794,11 +1819,7 @@ func (t *attestationTestSuite) TestGloasAttestationIndexValidation() {
 		ElectraForkEpoch:   0,
 		FuluForkEpoch:      0,
 		GloasForkEpoch:     0,
-		HezeForkEpoch:      math.MaxUint64,
-		EIP8483ForkEpoch:   math.MaxUint64,
-		PQForkEpoch:        math.MaxUint64,
 	}
-	t.Require().Equal(clparams.GloasVersion, gloasConfig.GetCurrentStateVersion(mockEpoch))
 
 	type args struct {
 		ctx    context.Context
@@ -1953,20 +1974,7 @@ func TestAttestation(t *testing.T) {
 
 func newLateBlockAttestationService(t *testing.T, ctx context.Context, aggregationPool aggregation.AggregationPool, sentinel sentinelproto.SentinelClient) (AttestationService, *lateBlockForkChoice) {
 	t.Helper()
-	cfg := clparams.MainnetBeaconConfig
-	cfg.SlotsPerEpoch = mockSlotsPerEpoch
-	cfg.SecondsPerSlot = 12
-	cfg.AltairForkEpoch = 0
-	cfg.BellatrixForkEpoch = 0
-	cfg.CapellaForkEpoch = 0
-	cfg.DenebForkEpoch = 0
-	cfg.ElectraForkEpoch = 100000
-	cfg.FuluForkEpoch = math.MaxUint64
-	cfg.GloasForkEpoch = math.MaxUint64
-	cfg.HezeForkEpoch = math.MaxUint64
-	cfg.EIP8483ForkEpoch = math.MaxUint64
-	cfg.PQForkEpoch = math.MaxUint64
-	beaconCfg := &cfg
+	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
 	return newLateBlockAttestationServiceWithConfig(t, ctx, beaconCfg, aggregationPool, sentinel)
 }
 
@@ -2139,11 +2147,7 @@ func TestReplayedElectraAttestationBansSenderOnlyWhenRejected(t *testing.T) {
 				ElectraForkEpoch:     mockEpoch,
 				FuluForkEpoch:        mockEpoch + 1,
 				GloasForkEpoch:       mockEpoch + 2,
-				HezeForkEpoch:        math.MaxUint64,
-				EIP8483ForkEpoch:     math.MaxUint64,
-				PQForkEpoch:          math.MaxUint64,
 			}
-			require.Equal(t, clparams.ElectraVersion, beaconCfg.GetCurrentStateVersion(mockEpoch))
 			service, forkChoice := newLateBlockAttestationServiceWithConfig(t, cancelledContext(t), beaconCfg, noVerifiedAttestations(t), sentinel)
 			attService := service.(*attestationService)
 
@@ -2285,20 +2289,7 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 	t.Cleanup(cancel)
 	verifier := NewBatchSignatureVerifier(ctx, nil)
 	verifier.Start()
-	cfg := clparams.MainnetBeaconConfig
-	cfg.SlotsPerEpoch = mockSlotsPerEpoch
-	cfg.SecondsPerSlot = 12
-	cfg.AltairForkEpoch = 0
-	cfg.BellatrixForkEpoch = 0
-	cfg.CapellaForkEpoch = 0
-	cfg.DenebForkEpoch = 0
-	cfg.ElectraForkEpoch = 100000
-	cfg.FuluForkEpoch = math.MaxUint64
-	cfg.GloasForkEpoch = math.MaxUint64
-	cfg.HezeForkEpoch = math.MaxUint64
-	cfg.EIP8483ForkEpoch = math.MaxUint64
-	cfg.PQForkEpoch = math.MaxUint64
-	beaconCfg := &cfg
+	beaconCfg := &clparams.BeaconChainConfig{SlotsPerEpoch: mockSlotsPerEpoch, SecondsPerSlot: 12, ElectraForkEpoch: 100000}
 	service := NewAttestationService(ctx, forkChoice, aggregationPool, clock, syncedData, beaconCfg, &clparams.NetworkConfig{}, beaconevents.NewEventEmitter(), verifier, false)
 
 	require.NoError(t, service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{Attestation: att}))

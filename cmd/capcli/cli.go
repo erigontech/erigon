@@ -33,7 +33,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/antiquary"
@@ -64,6 +63,7 @@ import (
 	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -85,6 +85,27 @@ type chainCfg struct {
 
 type outputFolder struct {
 	Datadir string
+}
+
+// lockDatadir takes the lock that a running node holds on the datadir, then creates the datadir's
+// directories. Call unlock only after every database in the datadir is closed.
+func (o outputFolder) lockDatadir() (dirs datadir.Dirs, unlock func(), err error) {
+	unlock, err = tryLockDatadir(datadir.Open(o.Datadir))
+	if err != nil {
+		return dirs, nil, err
+	}
+	return datadir.New(o.Datadir), unlock, nil
+}
+
+func tryLockDatadir(dirs datadir.Dirs) (unlock func(), err error) {
+	unlock, err = dirs.TryFlock()
+	if errors.Is(err, datadir.ErrDataDirLocked) {
+		return nil, fmt.Errorf("stop the node that uses the datadir first: %w", err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock the datadir: %w", err)
+	}
+	return unlock, nil
 }
 
 type withSentinel struct {
@@ -117,19 +138,22 @@ type Chain struct {
 }
 
 func (c *Chain) Run(ctx context.Context) error {
-	s, err := c.withSentinel.connectSentinel()
+	_, beaconConfig, networkType, err := clparams.GetConfigsByNetworkName(c.Chain)
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
-	_, beaconConfig, networkType, err := clparams.GetConfigsByNetworkName(c.Chain)
+	s, err := c.withSentinel.connectSentinel()
 	if err != nil {
 		return err
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
 
 	freezingCfg := ethconfig.Defaults.Snapshot
 	freezingCfg.ChainName = c.Chain
@@ -243,7 +267,11 @@ func (c *ChainEndpoint) Run(ctx context.Context) error {
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
-	dirs := datadir.New(c.Datadir)
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	db, blobDB, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return err
@@ -405,10 +433,14 @@ func (c *DumpSnapshots) Run(ctx context.Context) error {
 	if _, _, _, err := clparams.GetConfigsByNetworkName(c.Chain); err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -447,12 +479,16 @@ func (c *CheckSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain, "datadir", c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
-
-	dirs := datadir.New(c.Datadir)
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
@@ -531,16 +567,19 @@ type LoopSnapshots struct {
 }
 
 func (c *LoopSnapshots) Run(ctx context.Context) error {
-	c.withProfile()
-
 	_, beaconConfig, _, err := clparams.GetConfigsByNetworkName(c.Chain)
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -597,7 +636,11 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	dirs := datadir.New(r.Datadir)
+	dirs, unlock, err := r.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, _, _, err := cliutils.SetCommitmentV3FromFiles(dirs); err != nil {
 		return err
 	}
@@ -1071,10 +1114,14 @@ func (b *BlobArchiveStoreCheck) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := b.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 	log.Info("Started archive node checking", "chain", b.Chain)
-
-	dirs := datadir.New(b.Datadir)
 
 	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
@@ -1208,10 +1255,14 @@ func (c *DumpBlobsSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1304,7 +1355,7 @@ func blobDumpPlan(beaconConfig *clparams.BeaconChainConfig, from, to, frozenBloc
 				continue
 			}
 			if i := slices.IndexFunc(pinned, covers); i >= 0 {
-				return nil, fmt.Errorf("%s pins slots %d-%d in %s, so it is repaired by downloading it again, not by overwriting it", pinned[i].Name(), start, end, datadir.PreverifiedFileName)
+				return nil, fmt.Errorf("%s pins slots %d-%d in %s; rebuild it with capcli blob-snapshots-repair", pinned[i].Name(), start, end, datadir.PreverifiedFileName)
 			}
 			if i := slices.IndexFunc(onDisk, func(f snaptype.FileInfo) bool { return covers(f) && f.Version != current }); i >= 0 {
 				return nil, fmt.Errorf("%s covers slots %d-%d at a version other than %s, so overwriting it would leave two segments for one range", onDisk[i].Name(), start, end, current)
@@ -1315,20 +1366,31 @@ func blobDumpPlan(beaconConfig *clparams.BeaconChainConfig, from, to, frozenBloc
 	return starts, nil
 }
 
+func readPreverified(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	hashes, err := downloader.ParseChainToml(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return hashes, nil
+}
+
 func frozenBlobSegments(dirs datadir.Dirs) (onDisk, pinned []snaptype.FileInfo, lockFound bool, err error) {
 	onDisk, err = snaptype.Segments(dirs.Snap)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	lock, err := os.ReadFile(dirs.PreverifiedPath())
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	hashes, err := readPreverified(dirs.PreverifiedPath())
+	if err != nil {
 		return nil, nil, false, err
 	}
-	lockFound = err == nil
-	var hashes map[string]string
-	if err := toml.Unmarshal(lock, &hashes); err != nil {
-		return nil, nil, false, fmt.Errorf("%s: %w", dirs.PreverifiedPath(), err)
-	}
+	lockFound = hashes != nil
 	for name := range hashes {
 		if f, _, ok := snaptype.ParseFileName(dirs.Snap, name); ok {
 			pinned = append(pinned, f)
@@ -1351,10 +1413,15 @@ func (c *CheckBlobsSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, blobStorage, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1416,10 +1483,15 @@ func (c *CheckBlobsSnapshotsCount) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the checking process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1501,10 +1573,15 @@ func (c *DumpBlobsSnapshotsToStore) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	c.withProfile()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started the dumping process", "chain", c.Chain)
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, blobStore, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
@@ -1562,10 +1639,14 @@ func (c *DumpStateSnapshots) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dirs, unlock, err := c.lockDatadir()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlDebug, log.StderrHandler))
 	log.Info("Started chain download", "chain", c.Chain)
-
-	dirs := datadir.New(c.Datadir)
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlInfo, log.StderrHandler))
 
 	db, _, closeDBs, err := caplin1.OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)

@@ -17,6 +17,7 @@
 package rpchelper
 
 import (
+	"regexp"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -70,6 +71,18 @@ func TestFilters_GenerateSubscriptionID(t *testing.T) {
 			return
 		}
 		set[v] = struct{}{}
+	}
+}
+
+// eth_newFilter and the other filter methods return "0x" + the ID, which the spec
+// types as a uint: hex without leading zeros.
+func TestFilters_GenerateSubscriptionIDIsQuantity(t *testing.T) {
+	t.Parallel()
+	quantity := regexp.MustCompile(`^0x(0|[1-9a-f][0-9a-f]*)$`)
+	// The low byte of the counter leads the ID, so 256 IDs give it every value below 0x10.
+	for range 256 {
+		id := "0x" + string(generateSubscriptionID())
+		require.Regexp(t, quantity, id)
 	}
 }
 

@@ -1168,17 +1168,24 @@ func TestIsHeadWeakUsesConfiguredThreshold(t *testing.T) {
 
 func TestIsHeadWeakUsesHeadEpochShufflingCaches(t *testing.T) {
 	t.Run("decision slot filled", func(t *testing.T) {
-		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 1)
+		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 1, 1)
 	})
 	t.Run("decision slot empty", func(t *testing.T) {
-		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 2)
+		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 2, 1)
+	})
+	t.Run("MinSeedLookahead 0", func(t *testing.T) {
+		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 1, 0)
+	})
+	t.Run("MinSeedLookahead 2", func(t *testing.T) {
+		testIsHeadWeakUsesHeadEpochShufflingCaches(t, 1, 2)
 	})
 }
 
-func testIsHeadWeakUsesHeadEpochShufflingCaches(t *testing.T, slotsBeforeBoundary uint64) {
+func testIsHeadWeakUsesHeadEpochShufflingCaches(t *testing.T, slotsBeforeBoundary, minSeedLookahead uint64) {
 	f, headRoot, justifiedState := newHeadWeakCommitteeStore(t, false)
 	graph := f.forkGraph.(*headSnapshotForkGraph)
 	cfg := f.beaconCfg
+	cfg.MinSeedLookahead = minSeedLookahead
 
 	decisionRoot := common.Hash{0xdd, 0x01}
 	decisionBlock := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
@@ -1187,16 +1194,20 @@ func testIsHeadWeakUsesHeadEpochShufflingCaches(t *testing.T, slotsBeforeBoundar
 	graph.headers[decisionRoot] = decisionBlock.SignedBeaconBlockHeader().Header
 	graph.blocks[decisionRoot] = decisionBlock
 
+	headParent := decisionRoot
 	laterRoot := common.Hash{0xdd, 0x02}
-	laterBlock := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-	laterBlock.Block.Slot = cfg.SlotsPerEpoch
-	laterBlock.Block.ParentRoot = decisionRoot
-	graph.headers[laterRoot] = laterBlock.SignedBeaconBlockHeader().Header
-	graph.blocks[laterRoot] = laterBlock
+	if minSeedLookahead != 0 {
+		laterBlock := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+		laterBlock.Block.Slot = cfg.SlotsPerEpoch
+		laterBlock.Block.ParentRoot = decisionRoot
+		graph.headers[laterRoot] = laterBlock.SignedBeaconBlockHeader().Header
+		graph.blocks[laterRoot] = laterBlock
+		headParent = laterRoot
+	}
 
 	headBlock := graph.blocks[headRoot]
 	headBlock.Block.Slot = 2*cfg.SlotsPerEpoch + 8
-	headBlock.Block.ParentRoot = laterRoot
+	headBlock.Block.ParentRoot = headParent
 	graph.headers[headRoot] = headBlock.SignedBeaconBlockHeader().Header
 
 	previous := caches.ShuffledIndiciesCacheGlobal
@@ -1207,6 +1218,13 @@ func testIsHeadWeakUsesHeadEpochShufflingCaches(t *testing.T, slotsBeforeBoundar
 		headEpochSet[i] = uint32(len(headEpochSet) - 1 - i)
 	}
 	caches.ShuffledIndiciesCacheGlobal.Put(2, decisionRoot, headEpochSet)
+
+	got := f.headEpochCommitteeState(headRoot, headBlock.Block.Slot, justifiedState)
+	if minSeedLookahead == 0 {
+		require.Same(t, justifiedState, got)
+		return
+	}
+	require.Equal(t, headEpochSet, got.shuffledSet)
 
 	f.setUnequivocating(47)
 	require.False(t, f.isHeadWeakWith(headRoot, justifiedState, noAttestations))
@@ -1262,16 +1280,19 @@ func TestSlotTickDuringAdmissionRunsThatSlotStartFirst(t *testing.T) {
 	checkVote(slot + 1)
 }
 
-// queueVoteForSlotStart enables fast confirmation and queues a vote of voteSlot, which only the next slot start
-// applies. The returned check requires the slot starts to have run through slot and the vote to be applied.
+// queueVoteForSlotStart queues a vote of voteSlot, which only the next slot start applies. The returned check requires
+// the slot starts to have run through slot and the vote to be applied.
 func queueVoteForSlotStart(t *testing.T, f *ForkChoiceStore, voteSlot uint64) func(slot uint64) {
 	t.Helper()
-	f.EnableFastConfirmation(f.FinalizedCheckpoint())
 	vote := LatestMessage{Epoch: f.computeEpochAtSlot(voteSlot), Slot: voteSlot, Root: f.HighestSeenRoot()}
 	const voter = 3
+	f.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
+		Slot: voteSlot, BeaconBlockRoot: vote.Root, Target: solid.Checkpoint{Epoch: vote.Epoch},
+	}}, []uint64{voter})
 	f.mu.Lock()
-	f.fastConfirmation.queueVotes(vote, []uint64{voter})
+	pending, _ := f.getLatestMessage(voter)
 	f.mu.Unlock()
+	require.NotEqual(t, vote, pending)
 	return func(slot uint64) {
 		t.Helper()
 		f.mu.Lock()

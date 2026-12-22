@@ -19,6 +19,7 @@ package forkchoice_test
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"testing"
 	"time"
 
@@ -215,4 +216,38 @@ func TestSlotVotesFromGossipAggregatesKeepHeadOnNodeWithoutValidators(t *testing
 
 		require.Equal(t, scenario.rootC, scenario.headAfterTickToSlot4(t))
 	})
+}
+
+// The votes of a slot outweigh the boost of block C, but fork choice must not count them before the slot has passed.
+func TestCurrentSlotVotesWaitForTheNextSlot(t *testing.T) {
+	for _, fastConfirmation := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fast confirmation %t", fastConfirmation), func(t *testing.T) {
+			scenario := newReorgScenario(t)
+			store := scenario.store
+			store.SetSynced(true)
+			if fastConfirmation {
+				store.EnableFastConfirmation(store.FinalizedCheckpoint())
+			}
+			slot := store.Slot()
+			var voters []uint64
+			for index := range scenario.headState.CommitteeCount(0) {
+				committee, err := scenario.headState.GetBeaconCommitee(slot, index)
+				require.NoError(t, err)
+				for _, member := range committee {
+					voters = append(voters, uint64(member))
+				}
+			}
+
+			store.ProcessAttestingIndicies(&solid.Attestation{Data: &solid.AttestationData{
+				Slot: slot, BeaconBlockRoot: scenario.rootB, Target: store.JustifiedCheckpoint(),
+			}}, voters)
+			// A rejected attestation drops the cached head, so the next read selects it again.
+			require.Error(t, store.OnAttestation(&solid.Attestation{Data: &solid.AttestationData{Slot: slot, Target: solid.Checkpoint{Epoch: 1}}}, false, false))
+
+			head, _, err := store.GetHead(nil)
+			require.NoError(t, err)
+			require.Equal(t, scenario.rootC, head, "votes of the current slot must not count yet")
+			require.Equal(t, scenario.rootB, scenario.headAfterTickToSlot4(t), "the votes count once their slot has passed")
+		})
+	}
 }

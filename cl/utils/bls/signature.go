@@ -292,7 +292,11 @@ func AggregateSignatures(sigs [][]byte) ([]byte, error) {
 	// Note the checks could be moved from PublicKeyFromBytes into Aggregate
 	// and take advantage of multi-threading.
 	agg.Aggregate(mulP2, false)
-	return agg.ToAffine().Compress(), nil
+	aggregate := agg.ToAffine().Compress()
+	if bytes.Equal(aggregate, InfiniteSignature[:]) {
+		return nil, ErrInfiniteAggregate
+	}
+	return aggregate, nil
 }
 
 // SignatureAggregator keeps a running aggregate in uncompressed form. It does not group-check

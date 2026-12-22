@@ -3,11 +3,18 @@ package beaconhttp
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 )
 
 type testSSZResponse struct{}
@@ -171,4 +178,75 @@ func TestHandleEndpoint_DoesNotOverrideEthConsensusVersionHeader(t *testing.T) {
 	if got := rr.Header().Get("Eth-Consensus-Version"); got != "capella" {
 		t.Fatalf("Eth-Consensus-Version = %q, want %q", got, "capella")
 	}
+}
+
+type stateResponseWriter struct {
+	*httptest.ResponseRecorder
+	writes int
+	failAt int
+}
+
+func (w *stateResponseWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes == w.failAt {
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestHandleEndpointStateSSZ(t *testing.T) {
+	for version := clparams.Phase0Version; version <= clparams.HighestStateVersion; version++ {
+		t.Run(version.String(), func(t *testing.T) {
+			st := state.New(&clparams.MainnetBeaconConfig)
+			st.SetVersion(version)
+			if version >= clparams.BellatrixVersion {
+				st.SetLatestExecutionPayloadHeader(cltypes.NewEth1Header(version))
+			}
+			v := solid.NewValidator()
+			v.SetEffectiveBalance(32_000_000_000)
+			require.NoError(t, st.BeaconState.AddValidator(v, 32_000_000_000))
+			want, err := st.EncodeSSZ(nil)
+			require.NoError(t, err)
+			h := HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*BeaconResponse, error) {
+				return NewBeaconResponse(st).WithVersion(version), nil
+			})
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v2/debug/beacon/states/head", http.NoBody)
+			req.Header.Set("Accept", "application/octet-stream")
+			w := &stateResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+			h(w, req)
+			require.Equal(t, http.StatusOK, w.Code)
+			require.True(t, bytes.Equal(want, w.Body.Bytes()))
+			require.Greater(t, w.writes, 1)
+			require.Equal(t, strconv.Itoa(len(want)), w.Header().Get("Content-Length"))
+			w = &stateResponseWriter{ResponseRecorder: httptest.NewRecorder(), failAt: 1}
+			h(w, req)
+			require.Equal(t, 1, w.writes)
+			require.Empty(t, w.Body.Bytes())
+			w = &stateResponseWriter{ResponseRecorder: httptest.NewRecorder(), failAt: 2}
+			h(w, req)
+			require.Equal(t, 2, w.writes)
+			require.True(t, bytes.HasPrefix(want, w.Body.Bytes()))
+		})
+	}
+}
+
+func TestHandleEndpointStateSSZEncodingError(t *testing.T) {
+	st := state.New(&clparams.MainnetBeaconConfig)
+	st.SetVersion(clparams.FuluVersion)
+	// A recovered nil dereference can crash Windows test binaries (golang/go#81238),
+	// so the encoder fails with a software panic: the extra data has no backing array.
+	header := cltypes.NewEth1Header(clparams.FuluVersion)
+	header.Extra = &solid.ExtraData{}
+	header.Extra.SetBytes([]byte{1})
+	st.SetLatestExecutionPayloadHeader(header)
+	h := HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*BeaconResponse, error) {
+		return NewBeaconResponse(st), nil
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v2/debug/beacon/states/head", http.NoBody)
+	req.Header.Set("Accept", "application/octet-stream")
+	w := httptest.NewRecorder()
+	h(w, req)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	require.Empty(t, w.Header().Get("Content-Length"))
+	require.True(t, json.Valid(w.Body.Bytes()))
 }

@@ -362,6 +362,14 @@ func TestGetters_UnresolvedSafeOrFinalizedTag(t *testing.T) {
 					_, err := eth.GetBalance(ctx, common.Address{}, &sel)
 					return err
 				}},
+				{"eth_getAccountInfo", -39001, func() error {
+					_, err := eth.GetAccountInfo(ctx, common.Address{}, &sel)
+					return err
+				}},
+				{"eth_getAccount", -39001, func() error {
+					_, err := eth.GetAccount(ctx, common.Address{}, &sel)
+					return err
+				}},
 				{"debug_getRawBlockAccessList", -32001, func() error {
 					_, err := debugAPI.GetRawBlockAccessList(ctx, sel)
 					return err

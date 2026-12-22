@@ -29,12 +29,12 @@ import (
 
 func TestRunCaplinServiceRefusesPQ(t *testing.T) {
 	cfg := clparams.CaplinConfig{
-		CustomConfigPath:       "../../../cl/clparams/testdata/pq-devnet-2/config.yaml",
+		CustomConfigPath:       "../../../cl/clparams/testdata/pq.yaml",
 		CustomGenesisStatePath: filepath.Join(t.TempDir(), "genesis.ssz"),
 	}
 	dirs := datadir.Open(t.TempDir())
 	err := RunCaplinService(t.Context(), nil, cfg, dirs, nil, nil, nil, nil)
-	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 0")
+	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
 	files, err := os.ReadDir(dirs.DataDir)
 	require.NoError(t, err)
 	require.Empty(t, files)

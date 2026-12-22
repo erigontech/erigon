@@ -34,6 +34,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/holiman/uint256"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 
@@ -470,4 +471,21 @@ func TestStartRpcServerWithJwtAuthenticationSignalsListeningOnFailure(t *testing
 	listening := make(chan struct{})
 	require.Error(t, StartRpcServerWithJwtAuthentication(t.Context(), cfg, []rpc.API{{Namespace: "test", Service: subscribingService{}}}, listening, log.New()))
 	<-listening
+}
+
+func TestGasPriceOracleFlags(t *testing.T) {
+	parse := func(args ...string) *httpcfg.HttpCfg {
+		cfg := &httpcfg.HttpCfg{}
+		fs := pflag.NewFlagSet("rpcdaemon", pflag.ContinueOnError)
+		addGasPriceOracleFlags(fs, cfg)
+		require.NoError(t, fs.Parse(args))
+		return cfg
+	}
+
+	require.Equal(t, ethconfig.Defaults.GPO, *parse().GasPriceOracle)
+
+	want := ethconfig.Defaults.GPO
+	want.Blocks, want.Percentile = 7, 33
+	require.Equal(t, want, *parse("--gpo.blocks=7", "--gpo.percentile=33").GasPriceOracle)
+	require.Equal(t, 20, ethconfig.Defaults.GPO.Blocks, "flags must not modify the shared defaults")
 }

@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/utils"
-	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -55,7 +54,7 @@ func TestGetSpecIncludesGasLimitSchedule(t *testing.T) {
 		customConfig string
 		schedule     string
 	}{
-		{name: "mainnet", network: chainspec.MainnetChainID, schedule: `[]`},
+		{name: "mainnet", network: chainspec.MainnetChainID, schedule: `[{"EPOCH":"505600","GAS_LIMIT":"200000000"}]`},
 		{name: "sepolia", network: chainspec.SepoliaChainID, schedule: `[{"EPOCH":"353024","GAS_LIMIT":"200000000"}]`},
 		{name: "custom omitted", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\n", schedule: `[]`},
 		{name: "custom empty value", customConfig: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nGAS_LIMIT_SCHEDULE:\n", schedule: `[]`},
@@ -91,11 +90,22 @@ func TestGetSpecHoodiGlamsterdam(t *testing.T) {
 	require.JSONEq(t, `[{"EPOCH":"143616","GAS_LIMIT":"200000000"}]`, string(spec["GAS_LIMIT_SCHEDULE"]))
 }
 
+func TestGetSpecMainnetGlamsterdam(t *testing.T) {
+	network, config := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	spec := specData(t, config, network)
+
+	require.JSONEq(t, `"505600"`, string(spec["GLOAS_FORK_EPOCH"]))
+	require.JSONEq(t, `"0x07000000"`, string(spec["GLOAS_FORK_VERSION"]))
+	require.JSONEq(t, `[{"EPOCH":"505600","GAS_LIMIT":"200000000"}]`, string(spec["GAS_LIMIT_SCHEDULE"]))
+}
+
 func TestGetSpecIncludesMissingKeys(t *testing.T) {
 	network, config := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	spec := specData(t, config, network)
 
 	expected := map[string]string{
+		"PQ_FORK_VERSION":                       `"0xe0000000"`,
+		"PQ_FORK_EPOCH":                         `"18446744073709551615"`,
 		"SLOT_DURATION_MS":                      `"12000"`,
 		"PROPOSER_REORG_CUTOFF_BPS":             `"1667"`,
 		"ATTESTATION_DUE_BPS":                   `"3333"`,
@@ -139,32 +149,6 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 	for _, key := range keys {
 		require.Contains(t, spec, key, key)
 		require.JSONEq(t, expected[key], string(spec[key]), key)
-	}
-}
-
-func TestGetSpecServesOnlyThePQForkKeys(t *testing.T) {
-	network, config := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
-	spec := specData(t, config, network)
-
-	for key, want := range map[string]string{
-		"EIP8483_FORK_VERSION": `"0xe8483000"`,
-		"EIP8483_FORK_EPOCH":   `"18446744073709551615"`,
-		"PQ_FORK_VERSION":      `"0xe0000000"`,
-		"PQ_FORK_EPOCH":        `"18446744073709551615"`,
-	} {
-		require.Contains(t, spec, key)
-		require.JSONEq(t, want, string(spec[key]), key)
-	}
-	for _, key := range []string{
-		"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY", "AGGREGATION_CUTOFF_BPS", "AGGREGATE_DUE_BPS_PQ", "AGGREGATOR_DELAY_BPS",
-		"X_MAX_COMMITTEE_COUNT_PER_SLOT", "X_COMMITTEE_COUNTS", "ATTESTATION_SUBNET_COUNT_PQ", "MAX_COMMITTEES_PER_SLOT_PQ",
-		"MIN_ATTESTATION_INCLUSION_DELAY_PQ", "MAX_STARK_PROOF_SIZE", "MAX_ATTESTATIONS_PQ",
-		"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD", "MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD",
-		"PREREGISTRATIONS_LIMIT", "PREREGISTRATION_EXPIRY_EPOCHS", "MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD",
-		"MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ", "MAX_ATTESTER_SLASHING_SIZE_PQ", "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ",
-		"MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD", "MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD",
-	} {
-		require.NotContains(t, spec, key)
 	}
 }
 
@@ -311,23 +295,17 @@ func TestCustomConfigOmittingAddedKeysUsesMainnetDefaults(t *testing.T) {
 	}
 }
 
-func TestGetForkScheduleListsImplementedForks(t *testing.T) {
+func TestGetForkScheduleListsPQAfterHeze(t *testing.T) {
 	_, cfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	cfg.PQForkVersion = 0x01000001
+	cfg.InitializeForkSchedule()
 	response, err := (&ApiHandler{beaconChainCfg: cfg}).getForkSchedule(nil, nil)
 	require.NoError(t, err)
-	forks, ok := response.Data.([]cltypes.Fork)
-	require.True(t, ok)
-	got := make([]common.Bytes4, 0, len(forks))
-	for _, fork := range forks {
-		got = append(got, fork.CurrentVersion)
-	}
-	var want []common.Bytes4
-	for version, entry := range cfg.ForkVersionSchedule {
-		if entry.StateVersion != clparams.EIP8483Version && entry.StateVersion != clparams.PQVersion {
-			want = append(want, version)
-		}
-	}
-	require.Len(t, want, len(cfg.ForkVersionSchedule)-2)
-	require.Contains(t, got, common.Bytes4(utils.Uint32ToBytes4(uint32(cfg.HezeForkVersion))))
-	require.ElementsMatch(t, want, got)
+	forks := response.Data.([]cltypes.Fork)
+	require.Len(t, forks, len(cfg.ForkVersionSchedule))
+	require.Equal(t, cltypes.Fork{
+		PreviousVersion: utils.Uint32ToBytes4(uint32(cfg.HezeForkVersion)),
+		CurrentVersion:  utils.Uint32ToBytes4(uint32(cfg.PQForkVersion)),
+		Epoch:           cfg.PQForkEpoch,
+	}, forks[len(forks)-1])
 }

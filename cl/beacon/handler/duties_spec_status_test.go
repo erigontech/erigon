@@ -891,6 +891,9 @@ func TestHistoricalProposerShortBalanceDump(t *testing.T) {
 					if err := dumpRow.Serialize(&stored); err != nil {
 						return err
 					}
+					if err := tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(tc.slot-1), stored.Bytes()); err != nil {
+						return err
+					}
 					if err := tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(tc.dumpSlot), stored.Bytes()); err != nil {
 						return err
 					}
@@ -1176,6 +1179,60 @@ func TestHistoricalProposerTruncatedTableWithoutReplay(t *testing.T) {
 	for _, version := range []string{"v1", "v2"} {
 		t.Run(version, func(t *testing.T) {
 			status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/"+version+"/validator/duties/proposer/3", "")
+			require.Equal(t, http.StatusInternalServerError, status, body)
+			require.Contains(t, body, state_accessors.ErrValidatorTableTruncated.Error())
+		})
+	}
+}
+
+func TestHistoricalProposerTableGapRepairPending(t *testing.T) {
+	setup := func(t *testing.T, droppedValidators ...uint64) (*ApiHandler, *state_accessors.StaticValidatorTable) {
+		t.Helper()
+		db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+		fcu.FinalizedSlotVal = 127
+		lowest := uint64(97)
+		fcu.LowestAvailableSlotVal = &lowest
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			for _, index := range droppedValidators {
+				if err := tx.Delete(kv.StaticValidators, base_encoding.Encode64ToBytes4(index)); err != nil {
+					return err
+				}
+			}
+			for _, rootSlot := range []uint64{63, 95} {
+				if err := beacon_indicies.MarkRootCanonical(tx, rootSlot, common.Hash{1}); err != nil {
+					return err
+				}
+			}
+			return state_accessors.SetStateProcessingProgress(tx, 96)
+		}))
+		table := loadHistoricalDutiesTable(t, db, true, true)
+		h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
+		return h, table
+	}
+	for _, version := range []string{"v1", "v2"} {
+		path := "/eth/" + version + "/validator/duties/proposer/3"
+		t.Run(version+"/intact table", func(t *testing.T) {
+			h, _ := setup(t)
+			status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
+			require.Equal(t, http.StatusOK, status, body)
+		})
+		t.Run(version+"/gap waits for repair", func(t *testing.T) {
+			h, _ := setup(t, 1)
+			status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
+			require.Equal(t, http.StatusServiceUnavailable, status, body)
+			require.Contains(t, body, "static validator table is truncated at slot 96: have 1 validators, want 256: static validator table repair is pending")
+		})
+		t.Run(version+"/lost last row waits for repair", func(t *testing.T) {
+			h, _ := setup(t, 255)
+			status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
+			require.Equal(t, http.StatusServiceUnavailable, status, body)
+			require.Contains(t, body, "static validator table is truncated at slot 96: have 255 validators, want 256: static validator table repair is pending")
+		})
+		// Once the antiquary moves the table, a table still short of the validator set is lost data.
+		t.Run(version+"/gap left after replay moves the table", func(t *testing.T) {
+			h, table := setup(t, 1)
+			table.SetSlot(96)
+			status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
 			require.Equal(t, http.StatusInternalServerError, status, body)
 			require.Contains(t, body, state_accessors.ErrValidatorTableTruncated.Error())
 		})
@@ -1548,6 +1605,7 @@ func testHistoricalProposerDutiesForWholeMissedEpoch(t *testing.T, replay bool) 
 	mockBlocks := h.blockReader.(*tests.MockBlockReader)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(95)))
+		require.NoError(t, tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(95)))
 		for slot := uint64(128); slot < 160; slot++ {
 			delete(mockBlocks.U, slot)
 			if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot)); err != nil {
@@ -1589,6 +1647,7 @@ func TestHistoricalProposerDutiesForWholeMissedEpochArchiveOff(t *testing.T) {
 	mockBlocks := h.blockReader.(*tests.MockBlockReader)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(95)))
+		require.NoError(t, tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(95)))
 		for slot := uint64(128); slot < 160; slot++ {
 			delete(mockBlocks.U, slot)
 			if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot)); err != nil {
@@ -1619,6 +1678,9 @@ func TestHistoricalProposerDutiesForWholeMissedEpochMissingDump(t *testing.T) {
 					return err
 				}
 				if err := tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(95)); err != nil {
+					return err
+				}
+				if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(95)); err != nil {
 					return err
 				}
 				if err := tx.Delete(kv.EffectiveBalancesDump, base_encoding.Encode64ToBytes4(0)); err != nil {

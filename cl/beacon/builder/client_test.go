@@ -461,7 +461,7 @@ func TestSubmitBuilderPreferences(t *testing.T) {
 
 func TestBuilderRequestsUseForkOfProposalSlot(t *testing.T) {
 	const hezeSlot = 64
-	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 32, GloasForkEpoch: 0, HezeForkEpoch: 2, EIP8483ForkEpoch: math.MaxUint64, PQForkEpoch: math.MaxUint64}
+	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 32, GloasForkEpoch: 0, HezeForkEpoch: 2, PQForkEpoch: math.MaxUint64}
 	for _, test := range []struct {
 		slot         uint64
 		version      string
@@ -982,7 +982,7 @@ func publicBuilderTestClient(transport http.RoundTripper) *builderClient {
 		lookupIP: func(context.Context, string) ([]net.IPAddr, error) {
 			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
 		},
-		beaconConfig: &clparams.BeaconChainConfig{SlotsPerEpoch: 32, HezeForkEpoch: math.MaxUint64, EIP8483ForkEpoch: math.MaxUint64, PQForkEpoch: math.MaxUint64},
+		beaconConfig: &clparams.BeaconChainConfig{SlotsPerEpoch: 32, HezeForkEpoch: math.MaxUint64},
 	}
 }
 

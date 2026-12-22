@@ -54,6 +54,10 @@ func main() {
 }
 
 func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
+	if err := clparams.CheckDevnetConfig(cliCtx.String(caplinflags.CustomConfig.Name), cliCtx.String(caplinflags.CustomGenesisState.Name)); err != nil {
+		return err
+	}
+
 	cfg, err := caplincli.SetupCaplinCli(cliCtx)
 	if err != nil {
 		log.Error("[Phase1] Could not initialize caplin", "err", err)

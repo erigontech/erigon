@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -39,6 +40,10 @@ type ecrecoverAccessReader struct {
 	code         map[accounts.Address][]byte
 	accountReads map[accounts.Address]int
 	codeReads    map[accounts.Address]int
+}
+
+func (r *ecrecoverAccessReader) ReadAccountCodeSize(addr accounts.Address) (int, error) {
+	return len(r.code[addr]), nil
 }
 
 func (r *ecrecoverAccessReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
@@ -66,6 +71,7 @@ func TestRunPrecompiledEcrecoverState(t *testing.T) {
 	input, expected := common.FromHex(fixtures[index].Input), common.FromHex(fixtures[index].Expected)
 	signer := accounts.InternAddress(common.BytesToAddress(expected))
 	precompile := accounts.InternAddress(common.HexToAddress("0x01"))
+	ecdsaDisabledDelegation := types.AddressToECDSADisabledDelegation(accounts.ZeroAddress)
 	for _, fork := range []struct {
 		name   string
 		bogota bool
@@ -86,6 +92,7 @@ func TestRunPrecompiledEcrecoverState(t *testing.T) {
 				{name: "regular code", code: []byte{byte(STOP)}, gasUsed: 6100},
 				{name: "empty code", output: expected, gasUsed: 3200},
 				{name: "delegation", code: types.AddressToDelegation(accounts.ZeroAddress), output: expected, gasUsed: 3200},
+				{name: "ECDSA-disabled delegation", code: ecdsaDisabledDelegation, gasUsed: 3200},
 				{name: "regular code again", code: []byte{byte(STOP)}, gasUsed: 3200},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -243,10 +250,12 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 		{name: "reverted cold read", input: input, code: contractCode, gas: 6100, wantRead: true, revert: true},
 		{name: "reverted warm read", input: input, code: contractCode, gas: 3200, warm: true, wantRead: true, revert: true},
 		{name: "delegation", input: input, code: delegationCode, gas: 6100, wantRead: true, output: expected},
-		{name: "wrong delegation prefix", input: input, code: append([]byte{0xef, 0x01, 0x01}, delegationCode[3:]...), gas: 6100, wantRead: true},
+		{name: "ECDSA-disabled delegation", input: input, code: types.AddressToECDSADisabledDelegation(target), gas: 6100, wantRead: true},
 		{name: "delegation prefix only", input: input, code: delegationCode[:3], gas: 6100, wantRead: true},
 		{name: "short delegation", input: input, code: delegationCode[:22], gas: 6100, wantRead: true},
 		{name: "long delegation", input: input, code: append(slices.Clone(delegationCode), 0), gas: 6100, wantRead: true},
+		{name: "max-size code", input: input, code: make([]byte, params.MaxCodeSize), gas: 6100, wantRead: true},
+		{name: "delegation-size code", input: input, code: make([]byte, types.DelegateDesignationCodeSize), gas: 6100, wantRead: true},
 		{name: "reverted delegation", input: input, code: delegationCode, gas: 6100, wantRead: true, output: expected, revert: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -282,7 +291,7 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 			ts.PopSnapshot(snapshot)
 
 			require.Equal(t, tc.wantRead, reader.accountReads[signer] > 0, "signer account read")
-			require.Equal(t, tc.wantRead && len(tc.code) > 0, reader.codeReads[signer] > 0, "signer code read")
+			require.Equal(t, tc.wantRead && len(tc.code) == types.DelegateDesignationCodeSize, reader.codeReads[signer] > 0, "signer code read")
 			require.Equal(t, tc.warm || (tc.wantRead && !tc.revert), ts.AddressInAccessList(signer))
 			require.Zero(t, reader.accountReads[target])
 			require.Zero(t, reader.codeReads[target])

@@ -26,7 +26,9 @@ import (
 
 	"github.com/erigontech/erigon/common"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cmd/erigon/node"
+	"github.com/erigontech/erigon/cmd/utils"
 	erigonapp "github.com/erigontech/erigon/cmd/utils/app"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -34,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/diagnostics/syscheck"
+	"github.com/erigontech/erigon/execution/types"
 	erigoncli "github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/debug"
 )
@@ -56,6 +59,12 @@ func main() {
 }
 
 func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
+	if !cliCtx.Bool(utils.ExternalConsensusFlag.Name) {
+		if err := clparams.CheckDevnetConfig(cliCtx.String(utils.CaplinCustomConfigFlag.Name), cliCtx.String(utils.CaplinCustomGenesisFlag.Name)); err != nil {
+			return err
+		}
+	}
+
 	logger, tracer, metricsMux, pprofMux, err := debug.Setup(ctx, cliCtx, true /* rootLogger */)
 	if err != nil {
 		return
@@ -63,6 +72,7 @@ func runErigon(ctx context.Context, cliCtx *cli.Command) (err error) {
 
 	syscheck.CheckKernelAllocationHints(ctx, logger)
 	go crypto.PrefaultKeccakCache()
+	go types.PrefaultSenderCache()
 
 	debugMux := cmp.Or(metricsMux, pprofMux)
 

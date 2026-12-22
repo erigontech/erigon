@@ -63,6 +63,7 @@ type TxnParseContext struct {
 	chainIDRequired bool
 	poolRules       bool
 	rejectPrefix    func(common.Hash)
+	senderCache     *types.SenderCache
 }
 
 func NewTxnParseContext(chainID uint256.Int) *TxnParseContext {
@@ -94,15 +95,16 @@ func (ctx *TxnParseContext) RejectPrefix(f func(common.Hash)) { ctx.rejectPrefix
 // Set the with sender flag
 func (ctx *TxnParseContext) WithSender(v bool) { ctx.withSender = v }
 
-func (ctx *TxnParseContext) recoverSender(txn types.Transaction, sender []byte) error {
+func (ctx *TxnParseContext) recoverSender(txn types.Transaction, hash common.Hash, sender []byte) error {
 	signer := ctx.signer
 	if ctx.allowPreEip2s && txn.Type() == types.LegacyTxType {
 		signer = ctx.malleableSigner
 	}
-	addr, err := txn.Sender(*signer)
+	addr, err := ctx.senderCache.RecoverHashed(signer, txn, hash)
 	if err != nil {
 		return fmt.Errorf("%w: %w: recovering sender from signature: %w", ErrRejected, ErrParseTxn, err)
 	}
+	txn.SetSender(addr)
 	addrBytes := addr.Value()
 	copy(sender, addrBytes[:])
 	return nil
@@ -119,6 +121,11 @@ func (ctx *TxnParseContext) ChainIDRequired() *TxnParseContext {
 
 func (ctx *TxnParseContext) WithPoolRules() *TxnParseContext {
 	ctx.poolRules = true
+	return ctx
+}
+
+func (ctx *TxnParseContext) WithSenderCache(senders *types.SenderCache) *TxnParseContext {
+	ctx.senderCache = senders
 	return ctx
 }
 
@@ -513,7 +520,7 @@ func (ctx *TxnParseContext) parseTransaction(
 
 	// Step 8: Recover sender if needed.
 	if ctx.withSender {
-		return p, ctx.recoverSender(slot.Txn, sender)
+		return p, ctx.recoverSender(slot.Txn, slot.IDHash, sender)
 	}
 
 	return p, nil

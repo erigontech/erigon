@@ -220,9 +220,9 @@ func TestPreMergeBellatrixBlockSkipsExecutionLookup(t *testing.T) {
 func TestBlockReadersRejectUnsupportedVersion(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-	for _, version := range []clparams.StateVersion{clparams.EIP8483Version, clparams.PQVersion, clparams.PQVersion + 1} {
+	for _, version := range []clparams.StateVersion{clparams.PQVersion, clparams.PQVersion + 1} {
 		t.Run(strconv.Itoa(int(version)), func(t *testing.T) {
-			frame := bytes.Clone(writeBlockFrame(t, block))
+			frame := writeBlockFrame(t, block)
 			frame[0] = byte(version)
 
 			_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), nil, cfg)
@@ -378,7 +378,7 @@ func TestReadBlockHeaderForIntegrityAcceptsLegacyFlushedFrame(t *testing.T) {
 		{name: "last block without checksum", frame: lastBlockWithoutChecksum, wantErr: "zstd frame"},
 		{name: "block truncated", frame: truncatedBlock, wantErr: "zstd frame"},
 		{name: "payload truncated", frame: flushed(raw.Bytes()[:len(raw.Bytes())-1]), wantErr: "unexpected EOF"},
-		{name: "checksum mismatch", frame: checksumMismatch, wantErr: "zstd frame"},
+		{name: "checksum mismatch", frame: checksumMismatch, wantErr: zstd.ErrCRCMismatch.Error()},
 		{name: "extra decoded bytes", frame: flushed(append(raw.Bytes(), 0)), wantErr: "zstd frame has trailing data"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

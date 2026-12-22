@@ -19,7 +19,6 @@ package das
 import (
 	"context"
 	"maps"
-	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -27,9 +26,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
@@ -43,7 +44,7 @@ func (r *recoveryRun) blobsFromColumns(indices []uint64, withSidecars bool) ([]*
 }
 
 func TestBlobsFromColumnsMatchesTheEagerBlobSidecars(t *testing.T) {
-	r := startRecoveryWithPublisher(t, recoveryOptions{caplinConfig: &clparams.CaplinConfig{ColumnKeepSlots: 1}, supernode: true, unscheduled: true, blobs: 3})
+	r := startRecoveryWithPublisher(t, recoveryOptions{caplinConfig: &clparams.CaplinConfig{}, supernode: true, unscheduled: true, blobs: 3})
 	r.scheduleWithoutMetadata(t)
 	requireBlobRecoveryReleased(t, r.d, r.root)
 	eager, found, err := r.d.blobStorage.ReadBlobSidecars(t.Context(), recoveryTestSlot, r.root)
@@ -220,13 +221,8 @@ func TestBlobsFromColumnsRefusesANodeThatKeepsNoColumnsOfTheSlot(t *testing.T) {
 		supernode  bool
 		instrument func(r *recoveryRun)
 	}{
-		"not a supernode": {supernode: false, instrument: atFuluFromGenesis},
-		"slot before fulu": {supernode: true, instrument: func(r *recoveryRun) {
-			cfg := *r.d.beaconConfig
-			cfg.FuluForkEpoch = math.MaxUint64
-			cfg.InitializeForkSchedule()
-			r.d.beaconConfig = &cfg
-		}},
+		"not a supernode":  {supernode: false, instrument: atFuluFromGenesis},
+		"slot before fulu": {supernode: true},
 		"slot before the custody raise": {supernode: true, instrument: func(r *recoveryRun) {
 			atFuluFromGenesis(r)
 			r.d.state.SetCustodyRaiseSlot(recoveryTestSlot + 1)
@@ -266,19 +262,41 @@ func (g *gossipRecovery) requireBlobsRebuilt(t *testing.T) {
 	}
 }
 
+func testColumnRepairModes(t *testing.T, repair func(*testing.T, func(*recoveryRun)) *gossipRecovery) {
+	t.Helper()
+	for _, mode := range []string{"lazy", "eager"} {
+		t.Run(mode, func(t *testing.T) {
+			g := repair(t, func(r *recoveryRun) {
+				if mode == "eager" {
+					r.d.caplinConfig.ColumnKeepSlots = 1
+				}
+			})
+			require.Equal(t, mode == "lazy", g.d.lazyBlobSidecars(recoveryTestSlot))
+			requireBlobRecoveryReleased(t, g.d, g.root)
+			g.requireAllColumnsStored(t)
+			g.requireBlobsRebuilt(t)
+			if mode == "lazy" {
+				g.requireNoBlobSidecars(t)
+			} else {
+				g.requireStoredBlobs(t)
+			}
+		})
+	}
+}
+
 // TestBlobsFromColumnsRebuildsAMissingColumn checks that a missing column among the needed ones fails the request and
 // asks recovery to rebuild it from the others.
 func TestBlobsFromColumnsRebuildsAMissingColumn(t *testing.T) {
-	g := startGossipRecovery(t, false, atFuluFromGenesis)
-	require.NoError(t, g.d.columnStorage.RemoveColumnSidecars(t.Context(), recoveryTestSlot, g.root, 5))
-	g.storeColumn(t, 64)
+	testColumnRepairModes(t, func(t *testing.T, configure func(*recoveryRun)) *gossipRecovery {
+		g := startGossipRecovery(t, false, atFuluFromGenesis, configure)
+		require.NoError(t, g.d.columnStorage.RemoveColumnSidecars(t.Context(), recoveryTestSlot, g.root, 5))
+		g.storeColumn(t, 64)
 
-	_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
+		_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
 
-	require.ErrorIs(t, err, ErrBlobsUnavailable)
-	requireBlobRecoveryReleased(t, g.d, g.root)
-	g.requireAllColumnsStored(t)
-	g.requireBlobsRebuilt(t)
+		require.ErrorIs(t, err, ErrBlobsUnavailable)
+		return g
+	})
 }
 
 func (g *gossipRecovery) ownedRequest() recoverBlobsRequest {
@@ -359,62 +377,73 @@ func dropLastProof(s *cltypes.DataColumnSidecar) { s.KzgProofs.Truncate(s.KzgPro
 // TestBlobsFromColumnsRemovesAMalformedColumnAndRebuildsIt checks that a malformed column is removed, so recovery can
 // rebuild it, and that the request fails.
 func TestBlobsFromColumnsRemovesAMalformedColumnAndRebuildsIt(t *testing.T) {
-	var columns *damagedUntilRemovedStorage
-	g := startGossipRecovery(t, false, atFuluFromGenesis, func(r *recoveryRun) {
-		columns = &damagedUntilRemovedStorage{DataColumnStorage: r.d.columnStorage, column: 3, damage: dropLastProof}
-		r.d.columnStorage = columns
+	testColumnRepairModes(t, func(t *testing.T, configure func(*recoveryRun)) *gossipRecovery {
+		var columns *damagedUntilRemovedStorage
+		g := startGossipRecovery(t, false, configure, atFuluFromGenesis, func(r *recoveryRun) {
+			columns = &damagedUntilRemovedStorage{DataColumnStorage: r.d.columnStorage, column: 3, damage: dropLastProof}
+			r.d.columnStorage = columns
+		})
+		g.storeColumn(t, 64)
+
+		_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
+
+		require.ErrorIs(t, err, ErrBlobsUnavailable)
+		require.True(t, columns.removed.Load())
+		return g
 	})
-	g.storeColumn(t, 64)
-
-	_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
-
-	require.ErrorIs(t, err, ErrBlobsUnavailable)
-	require.True(t, columns.removed.Load())
-	requireBlobRecoveryReleased(t, g.d, g.root)
-	g.requireAllColumnsStored(t)
-	g.requireBlobsRebuilt(t)
 }
 
 // TestBlobsFromColumnsRemovesAGloasColumnOfAnotherBlock checks that a Gloas column that names another block is malformed.
 func TestBlobsFromColumnsRemovesAGloasColumnOfAnotherBlock(t *testing.T) {
-	var columns *damagedUntilRemovedStorage
-	g := startGossipRecovery(t, false, func(r *recoveryRun) {
-		forkToGloasAt(t, r, recoveryTestSlot/clparams.MainnetBeaconConfig.SlotsPerEpoch)
-		columns = &damagedUntilRemovedStorage{DataColumnStorage: r.d.columnStorage, column: 3, damage: func(s *cltypes.DataColumnSidecar) {
-			s.BeaconBlockRoot = common.HexToHash("0xabc")
-		}}
-		r.d.columnStorage = columns
+	testColumnRepairModes(t, func(t *testing.T, configure func(*recoveryRun)) *gossipRecovery {
+		var columns *damagedUntilRemovedStorage
+		g := startGossipRecovery(t, false, configure, func(r *recoveryRun) {
+			forkToGloasAt(t, r, recoveryTestSlot/clparams.MainnetBeaconConfig.SlotsPerEpoch)
+			r.d.columnStorage = blob_storage.NewDataColumnStore(afero.NewMemMapFs(), r.d.beaconConfig, beaconevents.NewEventEmitter())
+			for i, source := range r.columns {
+				column := cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion)
+				column.Index, column.Column, column.KzgProofs = source.Index, source.Column, source.KzgProofs
+				column.Slot, column.BeaconBlockRoot = recoveryTestSlot, r.root
+				r.columns[i] = column
+				if r.stored[column.Index] {
+					r.storeColumn(t, column.Index)
+				}
+			}
+			columns = &damagedUntilRemovedStorage{DataColumnStorage: r.d.columnStorage, column: 3, damage: func(s *cltypes.DataColumnSidecar) {
+				s.BeaconBlockRoot = common.HexToHash("0xabc")
+			}}
+			r.d.columnStorage = columns
+		})
+		g.storeColumn(t, 64)
+
+		_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
+
+		require.ErrorIs(t, err, ErrBlobsUnavailable)
+		require.True(t, columns.removed.Load())
+		return g
 	})
-	g.storeColumn(t, 64)
-
-	_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
-
-	require.ErrorIs(t, err, ErrBlobsUnavailable)
-	require.True(t, columns.removed.Load())
-	requireBlobRecoveryReleased(t, g.d, g.root)
-	g.requireAllColumnsStored(t)
 }
 
 // TestBlobsFromColumnsRemovesAnIndexedColumnThatCannotBeRead checks that a column that the index lists but the storage
 // cannot read is removed too. Recovery rebuilds no column that the index lists, so it would otherwise leave the block
 // without the column for good.
 func TestBlobsFromColumnsRemovesAnIndexedColumnThatCannotBeRead(t *testing.T) {
-	var columns *damagedUntilRemovedStorage
-	g := startGossipRecovery(t, false, atFuluFromGenesis, func(r *recoveryRun) {
-		columns = &damagedUntilRemovedStorage{DataColumnStorage: r.d.columnStorage, column: 7, readErr: os.ErrNotExist}
-		r.d.columnStorage = columns
+	testColumnRepairModes(t, func(t *testing.T, configure func(*recoveryRun)) *gossipRecovery {
+		var columns *damagedUntilRemovedStorage
+		g := startGossipRecovery(t, false, configure, atFuluFromGenesis, func(r *recoveryRun) {
+			columns = &damagedUntilRemovedStorage{DataColumnStorage: r.d.columnStorage, column: 7, readErr: os.ErrNotExist}
+			r.d.columnStorage = columns
+		})
+		for _, column := range g.unstoredColumns() {
+			g.storeColumn(t, column.Index)
+		}
+
+		_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
+
+		require.ErrorIs(t, err, ErrBlobsUnavailable)
+		require.True(t, columns.removed.Load())
+		return g
 	})
-	for _, column := range g.unstoredColumns() {
-		g.storeColumn(t, column.Index)
-	}
-
-	_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
-
-	require.ErrorIs(t, err, ErrBlobsUnavailable)
-	require.True(t, columns.removed.Load())
-	requireBlobRecoveryReleased(t, g.d, g.root)
-	g.requireAllColumnsStored(t)
-	g.requireBlobsRebuilt(t)
 }
 
 // TestBlobsFromColumnsKeepsAColumnThatAppearsAfterTheFirstFailedRead checks that a column that is there when the request

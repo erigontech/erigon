@@ -59,9 +59,12 @@ type PeerBanner interface {
 const (
 	minPublishQueueSize = 64
 	peerBanQueueSize    = 256
-	// RelayQueueSize is the capacity of the RelayBackground queue. A caller that
-	// relays in bursts must not exceed it in one burst.
+	// RelayQueueSize is the largest burst of RelayBackground calls a caller may
+	// make in one pass.
 	RelayQueueSize = 128
+	// relayQueueReserve is extra RelayBackground capacity above RelayQueueSize,
+	// so a full burst leaves room for relays outside it.
+	relayQueueReserve = 16
 )
 
 // publishQueueSizeFor sizes the background-publish queue to hold at least
@@ -84,9 +87,9 @@ var (
 	ErrPublishForkDigest     = errors.New("gossip: failed to resolve fork digest")
 )
 
-// publishQueueDroppedCounter counts messages that were never admitted to
-// the queue. publishAcceptedCounter and publishOutcomeCounter below track
-// admitted work separately: a message counted here was never accepted, so
+// publishQueueDroppedCounter counts publish attempts that were never admitted
+// to the queue. publishAcceptedCounter and publishOutcomeCounter below track
+// admitted work separately: an attempt counted here was never accepted, so
 // it must not also appear in publishOutcomeCounter, and vice versa.
 var publishQueueDroppedCounter = metrics.GetOrCreateCounterVec(
 	"caplin_gossip_publish_queue_rejected_total",
@@ -209,7 +212,7 @@ func NewGossipManager(
 		subscribeAll:       subscribeAll,
 		activeIndicies:     activeIndicies,
 		publishQueue:       make(chan publishJob, publishQueueSizeFor(beaconConfig)),
-		relayQueue:         make(chan publishJob, RelayQueueSize),
+		relayQueue:         make(chan publishJob, RelayQueueSize+relayQueueReserve),
 		peerBanQueue:       make(chan peerBan, peerBanQueueSize),
 		nowFunc:            time.Now,
 		lifetimeCtx:        cctx,
@@ -396,12 +399,15 @@ func (g *GossipManager) addService(gossipSrv GossipService, forkDigest common.By
 	g.servicesMu.Lock()
 	defer g.servicesMu.Unlock()
 	g.registeredServices = append(g.registeredServices, gossipSrv)
-	inRange, err := g.serviceInRange(&gossipSrv, forkDigest)
+	inRange, version, err := g.serviceInRange(&gossipSrv, forkDigest)
 	if err != nil {
 		return
 	}
 	if inRange {
 		for _, name := range gossipSrv.names {
+			if !gossipSrv.hasTopic(name, version) {
+				continue
+			}
 			var topic string
 			if topic, err = g.joinTopic(forkDigest, name, gossipSrv.validator); err != nil {
 				return
@@ -421,15 +427,15 @@ func (g *GossipManager) addService(gossipSrv GossipService, forkDigest common.By
 	return subscribed, expired, nil
 }
 
-func (g *GossipManager) serviceInRange(service *GossipService, digest common.Bytes4) (bool, error) {
-	if service.beginVersion == 0 && service.endVersion == 0 {
-		return true, nil
+func (g *GossipManager) serviceInRange(service *GossipService, digest common.Bytes4) (bool, clparams.StateVersion, error) {
+	if service.beginVersion == 0 && service.endVersion == 0 && service.topicFilter == nil {
+		return true, 0, nil
 	}
 	version, err := g.ethClock.StateVersionByForkDigest(digest)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return service.inVersionRange(version), nil
+	return service.inVersionRange(version), version, nil
 }
 
 // joinTopic joins the topic of name on the fork digest and adds it to the subscriptions, not yet subscribed.
@@ -768,7 +774,7 @@ func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, names ...s
 	}
 	for i := range g.registeredServices {
 		service := &g.registeredServices[i]
-		inRange, err := g.serviceInRange(service, digest)
+		inRange, version, err := g.serviceInRange(service, digest)
 		if err != nil {
 			return err
 		}
@@ -776,7 +782,7 @@ func (g *GossipManager) subscribeUpcomingTopics(digest common.Bytes4, names ...s
 			continue
 		}
 		for _, name := range service.names {
-			if len(names) > 0 && !slices.Contains(names, name) {
+			if len(names) > 0 && !slices.Contains(names, name) || !service.hasTopic(name, version) {
 				continue
 			}
 			newTopic := composeTopic(digest, name)

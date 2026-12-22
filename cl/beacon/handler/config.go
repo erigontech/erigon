@@ -17,7 +17,6 @@
 package handler
 
 import (
-	"bytes"
 	"cmp"
 	"net/http"
 	"slices"
@@ -84,12 +83,10 @@ func (a *ApiHandler) getDepositContract(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *ApiHandler) getForkSchedule(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
-	response := make([]cltypes.Fork, 0, len(a.beaconChainCfg.ForkVersionSchedule))
+	schedule := a.beaconChainCfg.ForkVersionSchedule
+	response := make([]cltypes.Fork, 0, len(schedule))
 	// create first response (unordered and incomplete)
-	for currentVersion, entry := range a.beaconChainCfg.ForkVersionSchedule {
-		if entry.StateVersion > clparams.HighestStateVersion {
-			continue
-		}
+	for currentVersion, entry := range schedule {
 		response = append(response, cltypes.Fork{
 			CurrentVersion: currentVersion,
 			Epoch:          entry.Epoch,
@@ -98,7 +95,7 @@ func (a *ApiHandler) getForkSchedule(w http.ResponseWriter, r *http.Request) (*b
 	// Sort the responses by epoch
 	slices.SortFunc(response, func(a, b cltypes.Fork) int {
 		if a.Epoch == b.Epoch {
-			return bytes.Compare(a.CurrentVersion[:], b.CurrentVersion[:])
+			return cmp.Compare(schedule[a.CurrentVersion].StateVersion, schedule[b.CurrentVersion].StateVersion)
 		}
 		return cmp.Compare(a.Epoch, b.Epoch)
 	})

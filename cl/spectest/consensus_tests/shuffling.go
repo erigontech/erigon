@@ -44,8 +44,15 @@ func (b *ShufflingCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err 
 	}
 
 	s := state.New(&clparams.MainnetBeaconConfig)
+	require.Len(t, meta.Mapping, meta.Count)
+	indices := make([]uint64, meta.Count)
+	for i := range indices {
+		indices[i] = uint64(i)
+	}
+	shuffling.UnshuffleList(indices, uint8(s.BeaconConfig().ShuffleRoundCount), meta.Seed)
 	preInputs := shuffling.ComputeShuffledIndexPreInputs(s.BeaconConfig(), meta.Seed)
 	for idx, v := range meta.Mapping {
+		assert.EqualValues(t, v, indices[idx])
 		shuffledIdx, err := shuffling.ComputeShuffledIndex(s.BeaconConfig(), uint64(idx), uint64(meta.Count), meta.Seed, preInputs, crypto.Sha256)
 		require.NoError(t, err)
 		assert.EqualValues(t, v, shuffledIdx)

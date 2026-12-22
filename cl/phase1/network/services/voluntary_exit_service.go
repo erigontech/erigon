@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
@@ -46,7 +45,7 @@ type voluntaryExitService struct {
 	beaconCfg              *clparams.BeaconChainConfig
 	ethClock               eth_clock.EthereumClock
 	batchSignatureVerifier *BatchSignatureVerifier
-	seen                   *lru.Cache[uint64, struct{}]
+	seen                   seenValidators
 	now                    func() time.Time
 }
 
@@ -65,10 +64,6 @@ func NewVoluntaryExitService(
 	ethClock eth_clock.EthereumClock,
 	batchSignatureVerifier *BatchSignatureVerifier,
 ) VoluntaryExitService {
-	seen, err := lru.New[uint64, struct{}]("voluntary_exit_seen", operationSeenCacheSize)
-	if err != nil {
-		panic(err)
-	}
 	return &voluntaryExitService{
 		operationsPool:         operationsPool,
 		emitters:               emitters,
@@ -76,7 +71,6 @@ func NewVoluntaryExitService(
 		beaconCfg:              beaconCfg,
 		ethClock:               ethClock,
 		batchSignatureVerifier: batchSignatureVerifier,
-		seen:                   seen,
 		now:                    time.Now,
 	}
 }
@@ -108,10 +102,8 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	voluntaryExit := msg.SignedVoluntaryExit.VoluntaryExit
 
 	// [IGNORE] The voluntary exit is the first valid voluntary exit received for the validator with index signed_voluntary_exit.message.validator_index.
-	if !msg.ImmediateVerification {
-		if _, seen := s.seen.Get(voluntaryExit.ValidatorIndex); seen || s.operationsPool.VoluntaryExitsPool.Has(voluntaryExit.ValidatorIndex) {
-			return ErrIgnore
-		}
+	if !msg.ImmediateVerification && s.seen.contains(voluntaryExit.ValidatorIndex) {
+		return ErrIgnore
 	}
 
 	currentEpoch := uint64(0)
@@ -199,42 +191,37 @@ func (s *voluntaryExitService) ProcessMessage(ctx context.Context, subnet *uint6
 	if err != nil {
 		return err
 	}
+	restore := false
 
-	stored := false
 	aggregateVerificationData := &AggregateVerificationData{
 		Signatures:  [][]byte{msg.SignedVoluntaryExit.Signature[:]},
 		SignRoots:   [][]byte{signingRoot[:]},
 		Pks:         [][]byte{pk[:]},
 		SendingPeer: msg.Receiver,
-		F: func() {
-			stored = s.storeVerifiedExit(msg.SignedVoluntaryExit)
+		Claim: func() error {
+			var err error
+			restore, err = s.seen.claimOrRestore(voluntaryExit.ValidatorIndex, msg.SignedVoluntaryExit.Signature, msg.ImmediateVerification)
+			return err
 		},
 	}
-
-	if !msg.ImmediateVerification {
-		return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
+	store := func() bool { return s.storeVerifiedExit(msg.SignedVoluntaryExit, restore) }
+	if msg.ImmediateVerification {
+		return s.batchSignatureVerifier.immediateVerificationAndStore(aggregateVerificationData, store)
 	}
-	if err := s.batchSignatureVerifier.ImmediateVerification(aggregateVerificationData); err != nil {
-		return err
-	}
-	// Only ImmediateVerification runs F before it returns; the batch path runs F on another goroutine.
-	if !stored {
-		return ErrIgnore
-	}
-	return nil
+	aggregateVerificationData.F = func() { store() }
+	return s.batchSignatureVerifier.VerifyVoluntaryExit(ctx, aggregateVerificationData)
 }
 
-func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit) bool {
-	index := exit.VoluntaryExit.ValidatorIndex
-	if s.operationsPool.VoluntaryExitsPool.Has(index) {
+func (s *voluntaryExitService) storeVerifiedExit(exit *cltypes.SignedVoluntaryExit, restore bool) bool {
+	p := s.operationsPool.VoluntaryExitsPool
+	insert := p.Insert
+	if restore {
+		insert = p.InsertAfterEviction
+	}
+	if !insert(exit.VoluntaryExit.ValidatorIndex, exit) {
 		return false
 	}
-	if seen, _ := s.seen.ContainsOrAdd(index, struct{}{}); seen {
-		return false
-	}
-	if !s.operationsPool.VoluntaryExitsPool.Insert(index, exit) {
-		return false
-	}
+	s.seen.remember(exit.VoluntaryExit.ValidatorIndex, exit.Signature)
 	s.emitters.Operation().SendVoluntaryExit(exit)
 	return true
 }

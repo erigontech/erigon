@@ -1137,6 +1137,43 @@ func TestVersionBoundsOfTheServiceForks(t *testing.T) {
 	}
 }
 
+func TestTopicFilterLimitsJoinedNamesPerFork(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	electraDigest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
+	fuluDigest := common.Bytes4{0xaa, 0xbb, 0xcc, 0xdd}
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().CurrentForkDigest().Return(electraDigest, nil).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(electraDigest, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(electraDigest).Return(clparams.ElectraVersion, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(fuluDigest).Return(clparams.FuluVersion, nil).AnyTimes()
+	clock.EXPECT().GetCurrentSlot().Return(uint64(320)).AnyTimes()
+	clock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(10)).AnyTimes()
+	gm, _ := newGossipManagerWithPubsubHook(t, ctrl, clock)
+
+	const both, electraOnly, fuluOnly = "both_forks", "electra_only", "fulu_only"
+	service := &mockService{namesFunc: func() []string { return []string{both, electraOnly, fuluOnly} }}
+	RegisterGossipService[any](gm, service, WithTopicFilter(func(name string, version clparams.StateVersion) bool {
+		switch name {
+		case electraOnly:
+			return version < clparams.FuluVersion
+		case fuluOnly:
+			return version >= clparams.FuluVersion
+		}
+		return true
+	}))
+	joined := func(digest common.Bytes4, name string) bool {
+		return gm.subscriptions.Get(composeTopic(digest, name)) != nil
+	}
+	require.True(t, joined(electraDigest, both))
+	require.True(t, joined(electraDigest, electraOnly))
+	require.False(t, joined(electraDigest, fuluOnly))
+
+	require.NoError(t, gm.subscribeUpcomingTopics(fuluDigest))
+	require.True(t, joined(fuluDigest, both))
+	require.False(t, joined(fuluDigest, electraOnly))
+	require.True(t, joined(fuluDigest, fuluOnly))
+}
+
 func TestGossipManagerSubscribesProposerPreferencesOneEpochEarly(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	const (
@@ -1935,6 +1972,47 @@ func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_DoesNotDelayPubli
 	case <-published:
 	case <-time.After(2 * time.Second):
 		s.FailNow("a blocked relay delayed a PublishBackground job")
+	}
+}
+
+// TestRelayBackground_AdmitsEnvelopeBehindFullColumnPass proves a full pass of
+// column relays queued behind a busy worker leaves room for an envelope relay.
+func (s *subscribeUpcomingTopicsTestSuite) TestRelayBackground_AdmitsEnvelopeBehindFullColumnPass() {
+	digest := common.Bytes4{0x11, 0x22, 0x33, 0x44}
+	columnTopic := gossipnames.TopicNameDataColumnSidecar(0)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	envelopePublished := make(chan struct{})
+	s.gm.publishHookForTest = func(name string, _ []byte) {
+		switch name {
+		case gossipnames.TopicNameExecutionPayload:
+			close(envelopePublished)
+		case columnTopic:
+			select {
+			case started <- struct{}{}:
+				<-release
+			default:
+			}
+		}
+	}
+
+	s.Require().NoError(s.gm.RelayBackground(digest, columnTopic, nil, time.Time{}))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		s.FailNow("the relay worker never started the relay")
+	}
+	for range RelayQueueSize {
+		s.Require().NoError(s.gm.RelayBackground(digest, columnTopic, nil, time.Time{}))
+	}
+
+	s.Require().NoError(s.gm.RelayBackground(digest, gossipnames.TopicNameExecutionPayload, nil, time.Time{}),
+		"a full column pass must not use up the envelope's queue capacity")
+	close(release)
+	select {
+	case <-envelopePublished:
+	case <-time.After(2 * time.Second):
+		s.FailNow("the queued envelope relay was never published")
 	}
 }
 

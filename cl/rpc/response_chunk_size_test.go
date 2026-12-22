@@ -3,7 +3,6 @@ package rpc
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -73,35 +72,78 @@ func TestParseResponseDataBoundsEachChunkByItemSize(t *testing.T) {
 	}
 }
 
-func clientForForkResponse(t *testing.T, fork clparams.StateVersion, value ssz.Marshaler) (*BeaconRpcP2P, *blockResponseSentinel) {
+func clientForForkResponse(t *testing.T, fork clparams.StateVersion, scheduled bool, value ssz.Marshaler) (*BeaconRpcP2P, *blockResponseSentinel) {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	cfg.GloasForkEpoch = cfg.FuluForkEpoch + 1
-	cfg.EIP8483ForkEpoch = cfg.GloasForkEpoch + 1
-	cfg.PQForkEpoch = cfg.EIP8483ForkEpoch + 1
+	cfg.HezeForkEpoch = cfg.GloasForkEpoch + 1
+	cfg.PQForkEpoch = cfg.BlobSchedule[len(cfg.BlobSchedule)-1].Epoch
 	cfg.InitializeForkSchedule()
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
 	digest, err := clock.ComputeForkDigest(cfg.GetForkEpochByVersion(fork))
 	require.NoError(t, err)
+	if !scheduled {
+		cfg.PQForkEpoch = math.MaxUint64
+		cfg.InitializeForkSchedule()
+		clock = eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+	}
 	var response bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, value, digest[:]...))
 	sentinel := &blockResponseSentinel{response: response.Bytes()}
 	return &BeaconRpcP2P{ctx: t.Context(), beaconConfig: &cfg, ethClock: clock, sentinel: sentinel}, sentinel
 }
 
+func TestRPCRejectsPQDigest(t *testing.T) {
+	sidecar := &cltypes.BlobSidecar{
+		SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}},
+		CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
+	}
+	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
+	req.Append(&cltypes.BlobIdentifier{})
+	for _, schedule := range []string{"scheduled", "unscheduled"} {
+		t.Run(schedule, func(t *testing.T) {
+			scheduled := schedule == "scheduled"
+			t.Run("blobs", func(t *testing.T) {
+				client, sentinel := clientForForkResponse(t, clparams.PQVersion, scheduled, sidecar)
+				blobs, _, err := client.SendBlobsSidecarByIdentifierReq(t.Context(), req)
+				require.ErrorContains(t, err, "unknown fork digest")
+				require.Empty(t, blobs)
+				require.Empty(t, sentinel.rewardedPeers)
+			})
+			t.Run("blocks", func(t *testing.T) {
+				block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+				client, sentinel := clientForForkResponse(t, clparams.PQVersion, scheduled, block)
+				blocks, _, err := client.SendBeaconBlocksByRangeReq(t.Context(), 0, 1)
+				require.ErrorContains(t, err, "unknown fork digest")
+				require.Empty(t, blocks)
+				require.Empty(t, sentinel.rewardedPeers)
+			})
+			t.Run("columns", func(t *testing.T) {
+				column := cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion)
+				client, sentinel := clientForForkResponse(t, clparams.PQVersion, scheduled, column)
+				client.columnDataPeers = &columnDataPeers{beaconConfig: client.beaconConfig, peersQueue: []peerData{{pid: "peer", mask: allCustodyIndices}}}
+				columns, _, err := client.SendColumnSidecarsByRootIdentifierReq(t.Context(), columnZeroRequest(client.beaconConfig))
+				require.ErrorContains(t, err, "unknown fork digest")
+				require.Empty(t, columns)
+				require.Empty(t, sentinel.rewardedPeers)
+			})
+		})
+	}
+}
+
 func TestExecutionPayloadEnvelopeResponseRejectsUnimplementedForkVersions(t *testing.T) {
 	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
 	envelope.Message.BeaconBlockRoot = common.Hash{1}
-	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.EIP8483Version, clparams.PQVersion} {
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.PQVersion} {
 		t.Run(version.String(), func(t *testing.T) {
-			client, sentinel := clientForForkResponse(t, version, envelope)
+			client, sentinel := clientForForkResponse(t, version, true, envelope)
 			got, _, err := client.SendExecutionPayloadEnvelopesByRootReq(t.Context(), [][32]byte{envelope.Message.BeaconBlockRoot})
 			if version == clparams.GloasVersion {
 				require.NoError(t, err)
 				require.Len(t, got, 1)
 				return
 			}
-			require.EqualError(t, err, fmt.Sprintf("invalid peer response: unsupported execution payload envelope consensus version %d", version))
+			require.ErrorContains(t, err, "unknown fork digest")
 			require.Empty(t, got)
 			require.Empty(t, sentinel.rewardedPeers)
 		})

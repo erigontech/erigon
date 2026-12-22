@@ -18,7 +18,6 @@ package caplin1
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -205,23 +204,19 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	isDevnet := config.IsDevnet()
 	if isDevnet {
 		config.NetworkId = clparams.CustomNetwork // Force custom network
-		if config.HaveInvalidDevnetParams() {
-			return errors.New("devnet config and genesis state paths must be set together")
-		}
-		customBeaconCfg, customNetworkCfg, err := clparams.CustomConfig(config.CustomConfigPath)
+		var err error
+		beaconConfig, networkConfig, err = config.LoadDevnetConfig()
 		if err != nil {
 			return err
 		}
-		beaconConfig = &customBeaconCfg
-		networkConfig = &customNetworkCfg
 	} else {
 		if _, ok := clparams.BeaconConfigs[config.NetworkId]; !ok {
 			return fmt.Errorf("unknown Caplin network ID: %d", config.NetworkId)
 		}
 		networkConfig, beaconConfig = clparams.GetConfigsByNetwork(config.NetworkId)
-	}
-	if err := beaconConfig.CheckForkSupport(); err != nil {
-		return err
+		if err := beaconConfig.CheckForkSupport(); err != nil {
+			return err
+		}
 	}
 
 	genesisDb := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
@@ -409,10 +404,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	go forkChoice.RunNextEpochPrecompute(ctx)
 	bls.SetEnabledCaching(true)
 
-	forkDigest, err := ethClock.CurrentForkDigest()
-	if err != nil {
-		return err
-	}
 	activeIndicies := state.GetActiveValidatorsIndices(state.Slot() / beaconConfig.SlotsPerEpoch)
 
 	// Parse --caplin.nat into a NAT interface so both P2P managers advertise the correct
@@ -499,7 +490,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			// us for head_root/head_slot mismatch (-20 score, eventually banned).
 			anchorRoot := forkChoice.AnchorRoot()
 			return &cltypes.Status{
-				ForkDigest:     forkDigest,
 				FinalizedRoot:  anchorRoot,
 				FinalizedEpoch: forkChoice.FinalizedCheckpoint().Epoch,
 				HeadSlot:       0,
@@ -689,6 +679,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			payloadAttestationService,
 			proposerPreferencesService,
 			envelopeRebuilder,
+			p2p.PeerHeads(),
 		)
 		apiHandler.StartPayloadPreparation(ctx)
 		apiHandler.StartPayloadAttributes(ctx)

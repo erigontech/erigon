@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/urfave/cli/v3"
 
@@ -64,6 +66,7 @@ func commands() []*cli.Command {
 		(&BenchmarkNode{}).command(),
 		(&BlobArchiveStoreCheck{}).command(),
 		(&BlobArchiveStoreFill{}).command(),
+		(&BlobSnapshotsRepair{}).command(),
 		(&DumpBlobsSnapshots{}).command(),
 		(&CheckBlobsSnapshots{}).command(),
 		(&CheckBlobsSnapshotsCount{}).command(),
@@ -279,6 +282,33 @@ func (b *BlobArchiveStoreFill) command() *cli.Command {
 				return err
 			}
 			return b.Run(ctx)
+		},
+	}
+}
+
+func (r *BlobSnapshotsRepair) command() *cli.Command {
+	endpoint := &cli.StringSliceFlag{Name: blobStoreFillEndpointFlag.Name, Usage: blobStoreFillEndpointFlag.Usage, Required: true}
+	to := &cli.Uint64Flag{Name: blobStoreFillToSlotFlag.Name, Usage: "first slot after the last segment to repair", Required: true}
+	return &cli.Command{
+		Name:  "blob-snapshots-repair",
+		Usage: "on a stopped node, rebuild whole frozen blob segments from beacon API endpoints and rewrite their pinned entries in preverified.toml. If the command is killed or reports a failed restore, keep the node stopped and run it again so it first restores any originals in <datadir>/blob-repair/, or in snapshots/blob-repair/ when snapshots/ is on another filesystem than the datadir.",
+		Flags: []cli.Flag{&cliutils.ChainFlag, &cliutils.DataDirFlag, endpoint, blobStoreFillFromSlotFlag, to},
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			r.chainCfg.fromCmd(cmd)
+			if err := r.outputFolder.fromCmd(cmd); err != nil {
+				return err
+			}
+			r.Endpoints = cmd.StringSlice(endpoint.Name)
+			r.FromSlot = cmd.Uint64(blobStoreFillFromSlotFlag.Name)
+			r.ToSlot = cmd.Uint64(to.Name)
+			signal.Ignore(syscall.SIGPIPE)
+			signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+			if !signal.Ignored(syscall.SIGHUP) {
+				signals = append(signals, syscall.SIGHUP)
+			}
+			ctx, stop := signal.NotifyContext(ctx, signals...)
+			defer stop()
+			return r.Run(ctx)
 		},
 	}
 }

@@ -30,14 +30,13 @@ const (
 	FuluVersion      StateVersion = 6
 	GloasVersion     StateVersion = 7
 	HezeVersion      StateVersion = 8
-	EIP8483Version   StateVersion = 9
-	PQVersion        StateVersion = 10
+	PQVersion        StateVersion = 9
 
 	HighestStateVersion = HezeVersion
 )
 
 func (v StateVersion) IsHezeLineage() bool {
-	return v == HezeVersion
+	return v == HezeVersion || v == PQVersion
 }
 
 func (v StateVersion) String() string {
@@ -60,8 +59,6 @@ func (v StateVersion) String() string {
 		return "gloas"
 	case HezeVersion:
 		return "heze"
-	case EIP8483Version:
-		return "eip8483"
 	case PQVersion:
 		return "pq"
 	default:

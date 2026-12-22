@@ -26,7 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/rpc/jsonstream"
@@ -54,6 +54,7 @@ type Server struct {
 	logger              log.Logger
 	rpcSlowLogThreshold time.Duration
 	ingress             ingressBudget
+	bodyLimit           int64
 }
 
 // NewServer creates a new server instance with no registered handlers.
@@ -66,6 +67,7 @@ func NewServer(batchConcurrency uint, traceRequests, debugSingleRequest, disable
 		disableStreaming: disableStreaming, traceRequests: traceRequests, debugSingleRequest: debugSingleRequest, logger: logger, rpcSlowLogThreshold: rpcSlowLogThreshold,
 		subscriptionLimit: rpccfg.DefaultSubscriptionLimit,
 		ingress:           ingressBudget{limit: defaultIngressBudget},
+		bodyLimit:         MaxRequestContentLength,
 	}
 	server.run.Store(true)
 	// Register the default service providing meta information about the RPC service such
@@ -85,6 +87,11 @@ func (s *Server) SetAllowList(allowList AllowList) {
 // SetBatchLimit sets limit of number of requests in a batch
 func (s *Server) SetBatchLimit(limit int) {
 	s.batchLimit = limit
+}
+
+// SetBodyLimit sets the largest HTTP request body this server reads.
+func (s *Server) SetBodyLimit(limit int64) {
+	s.bodyLimit = limit
 }
 
 // SetSubscriptionLimit sets how many subscriptions one connection may hold at a time; 0 removes the limit.
@@ -193,15 +200,14 @@ func (s *Server) serveSingleRequest(ctx context.Context, codec ServerCodec, stre
 	return nil
 }
 
-// Stop stops reading new requests, waits for stopPendingRequestTimeout to allow pending
-// requests to finish, then closes all codecs which will cancel pending requests and
+// Stop stops reading new requests and closes all codecs, which cancels pending requests and
 // subscriptions.
 func (s *Server) Stop() {
 	if s.run.CompareAndSwap(true, false) {
 		s.logger.Info("RPC server shutting down")
 		s.codecs.Each(func(c ServerCodec) bool {
 			c.Close()
-			return true
+			return false
 		})
 	}
 }

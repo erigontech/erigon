@@ -18,15 +18,30 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cmd/caplin/caplincli"
+	"github.com/erigontech/erigon/cmd/caplin/caplinflags"
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelcli"
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelflags"
+	"github.com/erigontech/erigon/cmd/utils/app"
 )
+
+func TestRunCaplinRefusesPQBeforeNodeSetup(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	cmd := app.MakeApp("caplin", runCaplinNode, append(caplinflags.CliFlags, sentinelflags.CliFlags...))
+	cmd.ExitErrHandler = func(context.Context, *cli.Command, error) {}
+	err := cmd.Run(t.Context(), []string{
+		"caplin", "--chain=hoodi", "--datadir=" + dir,
+		"--custom-config=../../cl/clparams/testdata/pq.yaml", "--custom-genesis-state=" + filepath.Join(dir, "genesis.ssz"),
+	})
+	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
+	require.NoDirExists(t, dir)
+}
 
 func TestCaplinSentinelBindFlags(t *testing.T) {
 	for _, test := range []struct {
