@@ -654,27 +654,28 @@ type Swept struct {
 // has passed it, or the block it is built into is canonical at or below
 // finalizedL2. One nonces leaves out drops nothing.
 func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) map[HeldChain]uint64) Swept {
-	asked, standing := map[HeldChain]struct{}{}, map[seqsig.BlockID]bool{}
+	type read struct{ stands, gone bool }
+	asked, blocks := map[HeldChain]struct{}{}, map[seqsig.BlockID]read{}
 	p.mu.Lock()
 	for _, e := range p.entries {
 		asked[e.chain()] = struct{}{}
 		if e.block != nil {
-			standing[*e.block] = false
+			blocks[*e.block] = read{}
 		}
 	}
 	p.mu.Unlock()
 	next := nonces(slices.Collect(maps.Keys(asked)))
-	for b := range standing {
-		standing[b] = p.stands(b)
+	for b := range blocks {
+		// A height that cannot be read leaves b neither standing nor gone.
+		hash, ok, err := p.canonical(b.Number)
+		stands := err == nil && ok && hash == b.Hash
+		blocks[b] = read{stands: stands, gone: err == nil && !stands}
 	}
+	// A block recorded after the reads is neither final nor gone.
 	final := func(e *heldEntry) bool {
-		return e.block != nil && e.block.Number <= finalizedL2 && standing[*e.block]
+		return e.block != nil && e.block.Number <= finalizedL2 && blocks[*e.block].stands
 	}
-	// A block recorded after the reads is neither final nor replaced.
-	replaced := func(e *heldEntry) bool {
-		stands, read := standing[*e.block]
-		return read && !stands
-	}
+	gone := func(e *heldEntry) bool { return e.block != nil && blocks[*e.block].gone }
 	var s Swept
 	var dropped []*heldEntry
 	// spent counts those in no standing block this composer built: another
@@ -696,7 +697,7 @@ func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) ma
 		switch {
 		case final(e):
 			s.InFinalBlock++
-		case e.block == nil || replaced(e):
+		case e.block == nil || gone(e):
 			spent++
 		}
 		return true

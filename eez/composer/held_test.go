@@ -406,20 +406,31 @@ func TestHeldPoolCharge(t *testing.T) {
 
 // TestHeldPoolDropFinalized: the sweep drops a transaction whose block stands
 // at or below the finalized block though its nonce has not passed, and one
-// whose finalized nonce has, counted spent unless a standing block holds it,
-// as before a drain; it keeps one whose block stands above it, one whose
-// height holds another block and one whose nonce cannot be read.
+// whose finalized nonce has, counted spent if it is in no block or its block
+// is read not to stand, as before a drain; it keeps one whose block stands
+// above it, one whose height holds another block and one whose nonce cannot
+// be read.
 func TestHeldPoolDropFinalized(t *testing.T) {
 	p := poolOn(at(5, 0x55), at(6, 0x66))
+	stands := p.canonical
+	p.canonical = func(n uint64) (common.Hash, bool, error) {
+		if n == 7 {
+			return common.Hash{}, false, errors.New("unread")
+		}
+		return stands(n)
+	}
 	final, above, off, passed, unread := held(addr(1), 0, Inbound, 1), held(addr(2), 0, Outbound, 2), held(addr(3), 0, Inbound, 3), held(addr(4), 0, Outbound, 4), held(addr(5), 0, Inbound, 5)
 	orphaned, spent := held(addr(6), 0, Outbound, 6), held(addr(7), 0, Inbound, 7)
-	for _, tx := range []*Held{final, above, off, passed, unread, orphaned, spent} {
+	unreadHeight, emptyHeight := held(addr(8), 0, Outbound, 8), held(addr(9), 0, Inbound, 9)
+	for _, tx := range []*Held{final, above, off, passed, unread, orphaned, spent, unreadHeight, emptyHeight} {
 		push(t, p, tx, 0)
 	}
 	p.RecordBlock([]*Held{final}, at(5, 0x55))
 	p.RecordBlock([]*Held{above, spent}, at(6, 0x66))
 	p.RecordBlock([]*Held{off}, at(5, 0xee))
 	p.RecordBlock([]*Held{orphaned}, at(6, 0xee))
+	p.RecordBlock([]*Held{unreadHeight}, at(7, 0x77))
+	p.RecordBlock([]*Held{emptyHeight}, at(8, 0x88))
 	logged := map[any]any{}
 	p.logger = log.New()
 	p.logger.SetHandler(onLog(func(r *log.Record) {
@@ -431,16 +442,16 @@ func TestHeldPoolDropFinalized(t *testing.T) {
 	before := exits("nonce_spent")[0]
 	swept := dropFinalized(p, 5, func(k HeldChain) (uint64, bool) {
 		switch k.Sender {
-		case passed.Sender, orphaned.Sender, spent.Sender:
+		case passed.Sender, orphaned.Sender, spent.Sender, unreadHeight.Sender, emptyHeight.Sender:
 			return 1, true
 		case unread.Sender:
 			return 0, false
 		}
 		return 0, true
 	})
-	require.Equal(t, Swept{Inbound: 2, Outbound: 2, InFinalBlock: 1}, swept)
-	require.Equal(t, before+2, exits("nonce_spent")[0], "passed and orphaned, not spent by a standing block")
-	require.Equal(t, map[any]any{final.Hash: true, passed.Hash: false, orphaned.Hash: false, spent.Hash: false}, logged)
+	require.Equal(t, Swept{Inbound: 3, Outbound: 3, InFinalBlock: 1}, swept)
+	require.Equal(t, before+3, exits("nonce_spent")[0], "not the one whose block's height cannot be read")
+	require.Equal(t, map[any]any{final.Hash: true, passed.Hash: false, orphaned.Hash: false, spent.Hash: false, unreadHeight.Hash: false, emptyHeight.Hash: false}, logged)
 	require.Equal(t, []common.Hash{above.Hash, off.Hash, unread.Hash}, hashesOf(all(p)))
 	require.True(t, p.Holds(above.Hash))
 	require.False(t, p.Holds(passed.Hash))
