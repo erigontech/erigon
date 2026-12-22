@@ -12,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common"
@@ -86,9 +87,18 @@ func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
 	cfg.CaplinConfig.CustomConfigPath = filepath.Join(dirs.DataDir, "config.yaml")
 	cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(dirs.DataDir, "genesis.ssz")
 	require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, []byte("PRESET_BASE: minimal\n"), 0o600))
+	devnet, err := clparams.ReadDevnetConfig(cfg.CaplinConfig.CustomConfigPath, cfg.CaplinConfig.CustomGenesisStatePath)
+	require.NoError(t, err)
 	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
 	require.ErrorContains(t, err, "clean tmp dir")
 	require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, pq, 0o600))
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
+	require.NoDirExists(t, dirs.Chaindata)
+
+	cfg.CaplinConfig.Devnet = devnet
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
 	err = caplin1.RunCaplinService(t.Context(), nil, cfg.CaplinConfig, dirs, nil, nil, nil, nil)
 	require.ErrorContains(t, err, "could not read provided genesis state file")
 	require.ErrorIs(t, err, os.ErrNotExist)

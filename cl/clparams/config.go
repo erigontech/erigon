@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	mathrand "math/rand"
 	"os"
@@ -169,6 +170,11 @@ func (c *CaplinConfig) LoadDevnetConfig() (*BeaconChainConfig, *NetworkConfig, e
 		c.Devnet = &DevnetConfig{path: c.CustomConfigPath, beacon: beacon, network: network}
 	}
 	beacon, network := c.Devnet.beacon, c.Devnet.network
+	beacon.ForkVersionSchedule = maps.Clone(beacon.ForkVersionSchedule)
+	beacon.BlobSchedule = slices.Clone(beacon.BlobSchedule)
+	beacon.GasLimitSchedule = slices.Clone(beacon.GasLimitSchedule)
+	network.BootNodes = slices.Clone(network.BootNodes)
+	network.StaticPeers = slices.Clone(network.StaticPeers)
 	return &beacon, &network, nil
 }
 

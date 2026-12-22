@@ -279,10 +279,11 @@ func New(
 	tracer *tracers.Tracer,
 	opts ...NewOption,
 ) (*Ethereum, error) {
+	caplinConfig := config.CaplinConfig
 	var devnetBeacon *clparams.BeaconChainConfig
-	if config.InternalCL && config.CaplinConfig.IsDevnet() {
+	if config.InternalCL && caplinConfig.IsDevnet() {
 		var err error
-		devnetBeacon, _, err = config.CaplinConfig.LoadDevnetConfig()
+		devnetBeacon, _, err = caplinConfig.LoadDevnetConfig()
 		if err != nil {
 			return nil, err
 		}
@@ -338,7 +339,7 @@ func New(
 			return err
 		}
 
-		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, config.CaplinConfig.BlobsArchiveFromSlot); err != nil {
+		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, caplinConfig.BlobsArchiveFromSlot); err != nil {
 			return err
 		}
 
@@ -930,7 +931,7 @@ func New(
 			config.Sync,
 			bbd,
 		),
-		config.InternalCL && !config.CaplinConfig.EnableEngineAPI, // If the chain supports the engine API, then we should not make the server fail.
+		config.InternalCL && !caplinConfig.EnableEngineAPI, // If the chain supports the engine API, then we should not make the server fail.
 		config.InternalCL, // Suppress "no CL" warning when any embedded CL is active.
 		config.Builder.EnabledPOS,
 		true, /* consuming */
@@ -941,10 +942,10 @@ func New(
 	)
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
-	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || config.CaplinConfig.IsDevnet()) {
-		config.CaplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
-		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
-		if config.CaplinConfig.EnableEngineAPI {
+	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet()) {
+		caplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
+		caplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
+		if caplinConfig.EnableEngineAPI {
 			executionEngine, err = executionclient.NewExecutionClientEngineLocal(
 				engineBackendRPC,
 				chainreader.NewChainReaderEth1(chainConfig, backend.execModule, config.FcuTimeout),
@@ -958,7 +959,7 @@ func New(
 		}
 		go func() {
 			eth1Getter := getters.NewExecutionSnapshotReader(ctx, blockReader, backend.chainDB)
-			if err := caplin1.RunCaplinService(ctx, executionEngine, config.CaplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
+			if err := caplin1.RunCaplinService(ctx, executionEngine, caplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					logger.Error("could not start caplin", "err", err)
 				}
@@ -966,18 +967,18 @@ func New(
 			ctxCancel()
 		}()
 		// Start embedded dev validator if configured.
-		if config.CaplinConfig.DevValidatorSeed != "" {
+		if caplinConfig.DevValidatorSeed != "" {
 			go func() {
-				beaconAddr := config.CaplinConfig.BeaconAPIRouter.Address
+				beaconAddr := caplinConfig.BeaconAPIRouter.Address
 				if beaconAddr == "" {
 					beaconAddr = "127.0.0.1:5555"
 				}
 				beaconURL := fmt.Sprintf("http://%s", beaconAddr)
-				validatorCount := config.CaplinConfig.DevValidatorCount
+				validatorCount := caplinConfig.DevValidatorCount
 				if validatorCount == 0 {
 					validatorCount = 64
 				}
-				svc, err := devvalidator.NewService(beaconURL, config.CaplinConfig.DevValidatorSeed, validatorCount, devnetBeacon, logger)
+				svc, err := devvalidator.NewService(beaconURL, caplinConfig.DevValidatorSeed, validatorCount, devnetBeacon, logger)
 				if err != nil {
 					logger.Error("[dev-validator] failed to create service", "err", err)
 					return

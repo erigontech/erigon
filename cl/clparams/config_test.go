@@ -23,9 +23,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
@@ -112,9 +114,15 @@ func TestDevnetConfigUsesValidatedSettings(t *testing.T) {
 		CustomConfigPath:       filepath.Join(root, "config.yaml"),
 		CustomGenesisStatePath: filepath.Join(root, "genesis.ssz"),
 	}
-	require.NoError(t, os.WriteFile(cfg.CustomConfigPath, []byte("PRESET_BASE: minimal\nMAX_PAYLOAD_SIZE: 20971520\n"), 0o600))
+	require.NoError(t, os.WriteFile(cfg.CustomConfigPath, []byte(`PRESET_BASE: minimal
+MAX_PAYLOAD_SIZE: 20971520
+BLOB_SCHEDULE: [{EPOCH: 4, MAX_BLOBS_PER_BLOCK: 9}]
+GAS_LIMIT_SCHEDULE: [{EPOCH: 5, GAS_LIMIT: 200000000}]
+`), 0o600))
 	devnet, err := ReadDevnetConfig(cfg.CustomConfigPath, cfg.CustomGenesisStatePath)
 	require.NoError(t, err)
+	devnet.network.BootNodes = []string{"boot"}
+	devnet.network.StaticPeers = []string{"static"}
 	cfg.Devnet = devnet
 	require.NoError(t, dir.RemoveFile(cfg.CustomConfigPath))
 
@@ -123,12 +131,24 @@ func TestDevnetConfigUsesValidatedSettings(t *testing.T) {
 	require.Equal(t, "minimal", beacon.PresetBase)
 	require.Equal(t, uint64(20_971_520), network.GossipMaxSize)
 	beacon.PQForkEpoch = 0
+	beacon.ForkVersionSchedule[common.Bytes4{}] = VersionScheduleEntry{StateVersion: PQVersion}
+	beacon.BlobSchedule[0].MaxBlobsPerBlock = 0
+	beacon.GasLimitSchedule[0].GasLimit = 0
 	network.GossipMaxSize = 0
+	network.BootNodes[0] = ""
+	network.StaticPeers[0] = ""
 
 	beacon, network, err = cfg.LoadDevnetConfig()
 	require.NoError(t, err)
 	require.NoError(t, beacon.CheckForkSupport())
 	require.Equal(t, uint64(20_971_520), network.GossipMaxSize)
+	genesis, ok := beacon.ForkVersionSchedule[common.Bytes4{}]
+	require.True(t, ok)
+	assert.Equal(t, Phase0Version, genesis.StateVersion)
+	assert.Equal(t, uint64(9), beacon.BlobSchedule[0].MaxBlobsPerBlock)
+	assert.Equal(t, uint64(200_000_000), beacon.GasLimitSchedule[0].GasLimit)
+	assert.Equal(t, []string{"boot"}, network.BootNodes)
+	assert.Equal(t, []string{"static"}, network.StaticPeers)
 
 	cfg.CustomConfigPath = "testdata/pq.yaml"
 	_, _, err = cfg.LoadDevnetConfig()
