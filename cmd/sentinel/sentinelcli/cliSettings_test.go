@@ -24,8 +24,39 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelflags"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/logging"
 )
+
+func TestSetupSentinelCliVerbosity(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want log.Lvl
+	}{
+		{"default", nil, log.LvlDebug},
+		{"numeric info", []string{"--verbosity=3"}, log.LvlInfo},
+		{"info", []string{"--verbosity=info"}, log.LvlInfo},
+		{"numeric crit", []string{"--verbosity=0"}, log.LvlCrit},
+		{"crit", []string{"--verbosity=crit"}, log.LvlCrit},
+		{"console", []string{"--log.console.verbosity=warn"}, log.LvlWarn},
+		{"console takes precedence", []string{"--verbosity=debug", "--log.console.verbosity=info"}, log.LvlInfo},
+		{"invalid console", []string{"--verbosity=trace", "--log.console.verbosity=invalid"}, log.LvlTrace},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			verbosity := logging.LogVerbosityFlag
+			console := logging.LogConsoleVerbosityFlag
+			cmd := &cli.Command{Flags: []cli.Flag{&verbosity, &console}}
+			cmd.Action = func(_ context.Context, cmd *cli.Command) error {
+				cfg, err := SetupSentinelCli(cmd)
+				require.NoError(t, err)
+				require.Equal(t, test.want, log.Lvl(cfg.LogLvl))
+				return nil
+			}
+			require.NoError(t, cmd.Run(t.Context(), append([]string{"caplin"}, test.args...)))
+		})
+	}
+}
 
 func TestSetupSentinelCliUsesIndependentQUICPort(t *testing.T) {
 	discoveryPort := sentinelflags.SentinelDiscoveryPort
