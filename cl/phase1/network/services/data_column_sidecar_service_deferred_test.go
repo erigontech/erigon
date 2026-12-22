@@ -594,6 +594,53 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsNotRelayedWhenIts
 	t.Zero(service.pendingGloasSidecars.count.Load())
 }
 
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsStoredAndRelayedAfterAFailedWrite() {
+	// Registered before setupDeferred, so it matches first.
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecars(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(errors.New("disk full"))
+	service, _, stored, gossip := t.setupDeferred()
+	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
+	t.admit(service, peerN(1), sidecar)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.Require().True(t.isQueued(service, sidecar))
+	t.Empty(*stored)
+	t.Equal(1, t.quotaUsed(service, peerN(1), 0))
+	t.Len(service.writeFailed, 1)
+
+	t.expectRelay(gossip, sidecar, common.Bytes4{1, 2, 3, 4})
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Equal([]storedColumn{{testBlockRoot, 0}}, *stored)
+	t.False(t.isQueued(service, sidecar))
+	t.Zero(t.quotaUsed(service, peerN(1), 0))
+	t.Empty(service.writeFailed)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredFailedWritesDoNotSpendTheBudgetAgain() {
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecars(gomock.Any(), testBlockRoot, gomock.Any(), gomock.Any()).
+		Return(errors.New("disk full")).AnyTimes()
+	service, counts, stored, gossip := t.setupDeferred()
+	t.importBlock(otherBlockRoot, createMockGloasBlock(testSlot))
+	for i := range maxPendingGloasVerificationsPerPass {
+		sidecar := deferredCandidate(0, testBlockRoot, i, true)
+		t.admit(service, peerN(i), sidecar)
+		t.backdate(service, sidecar, time.Second)
+	}
+	newer := deferredCandidate(0, otherBlockRoot, maxPendingGloasVerificationsPerPass, true)
+	t.admit(service, peerN(maxPendingGloasVerificationsPerPass), newer)
+	t.expectRelay(gossip, newer, common.Bytes4{1, 2, 3, 4})
+
+	for range 3 {
+		service.pendingGloasSidecars.processPending(t.T().Context())
+	}
+
+	t.Equal([]storedColumn{{otherBlockRoot, 0}}, *stored)
+	t.False(t.isQueued(service, newer))
+	t.Equal(maxPendingGloasVerificationsPerPass+1, counts.kzg)
+	t.Equal(int32(maxPendingGloasVerificationsPerPass), service.pendingGloasSidecars.count.Load())
+}
+
 // expectRelayOnNewGossipMock gives the service a gossip mock that expects the one relay of sidecar.
 func (t *dataColumnSidecarTestSuite) expectRelayOnNewGossipMock(service *dataColumnSidecarService, sidecar *cltypes.DataColumnSidecar) {
 	computeSubnetForDataColumnSidecar = func(index uint64) uint64 { return index }
