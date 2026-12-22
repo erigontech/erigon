@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/common/ssz"
 )
 
 var pqDevnetConfig = filepath.Join("..", "..", "cl", "clparams", "testdata", "pq_devnet_config.yaml")
@@ -69,41 +70,97 @@ func writePQEnvelope(t *testing.T, dir string, slot uint64) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", slot)), buf, 0o644))
 }
 
+func writeReplaySSZ(t *testing.T, path string, obj ssz.Marshaler) {
+	t.Helper()
+	data, err := obj.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, data, 0o644))
+}
+
 func TestPQReplayGloasBlock(t *testing.T) {
 	fixture := tests.GetGloasFixture("finality_no_updates_at_genesis", false, 0)
 	dir := t.TempDir()
-	r := &PQReplay{Config: filepath.Join(dir, "config.yaml"), State: filepath.Join(dir, "state.ssz"), Blocks: dir}
+	r := PQReplay{Config: filepath.Join(dir, "config.yaml"), State: filepath.Join(dir, "state.ssz"), Blocks: dir}
 	require.NoError(t, os.WriteFile(r.Config, []byte(replaySchedule), 0o644))
-	data, err := fixture.PreState.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(r.State, data, 0o644))
+	writeReplaySSZ(t, r.State, fixture.PreState)
 	block := fixture.Blocks[0]
-	data, err = block.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.ssz", block.Block.Slot)), data, 0o644))
+	blockName := fmt.Sprintf("%d.ssz", block.Block.Slot)
+	writeReplaySSZ(t, filepath.Join(r.Blocks, blockName), block)
 	require.NoError(t, r.Run(t.Context()))
 	r.Checks = true
 	require.NoError(t, r.Run(t.Context()))
 	envelope := cltypes.NewSignedExecutionPayloadEnvelope(fixture.Config, clparams.GloasVersion)
-	data, err = envelope.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", block.Block.Slot)), data, 0o644))
+	envelopePath := filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", block.Block.Slot))
+	writeReplaySSZ(t, envelopePath, envelope)
 	require.ErrorContains(t, r.Run(t.Context()), "process envelope:")
 	r.Checks = false
 	require.ErrorContains(t, r.Run(t.Context()), "process envelope:")
+
+	envelope.Message.ExecutionRequests = envelope.Message.ExecutionRequests.ToHeze()
+	writeReplaySSZ(t, envelopePath, envelope)
+	checkReplayError(t, r, "decode envelope:", ssz.ErrFirstOffset)
+
+	r.Blocks = t.TempDir()
+	block.Block.Body.ParentExecutionRequests = block.Block.Body.ParentExecutionRequests.ToHeze()
+	writeReplaySSZ(t, filepath.Join(r.Blocks, blockName), block)
+	checkReplayError(t, r, "decode block:", ssz.ErrFirstOffset)
 }
 
-const replaySchedule = `
+func checkReplayError(t *testing.T, r PQReplay, want string, cause error) {
+	t.Helper()
+	for _, checks := range []bool{false, true} {
+		t.Run(fmt.Sprintf("%s/checks=%t", want, checks), func(t *testing.T) {
+			r.Checks = checks
+			err := r.Run(t.Context())
+			require.ErrorContains(t, err, want)
+			if cause != nil {
+				require.ErrorIs(t, err, cause)
+			}
+		})
+	}
+}
+
+const replayThroughElectra = `
 ALTAIR_FORK_EPOCH: 0
 BELLATRIX_FORK_EPOCH: 0
 CAPELLA_FORK_EPOCH: 0
 DENEB_FORK_EPOCH: 0
 ELECTRA_FORK_EPOCH: 0
+`
+
+const replaySchedule = replayThroughElectra + `
 FULU_FORK_EPOCH: 0
 GLOAS_FORK_EPOCH: 0
 HEZE_FORK_EPOCH: 1
 PQ_FORK_EPOCH: 5
 `
+
+func TestPQReplayElectraStartState(t *testing.T) {
+	dir := t.TempDir()
+	r := PQReplay{Config: filepath.Join(dir, "config.yaml"), State: filepath.Join(dir, "state.ssz"), Blocks: dir}
+	blocks, s, _ := tests.GetElectraRandom()
+	writeReplaySSZ(t, r.State, s)
+	require.NoError(t, os.WriteFile(r.Config, []byte(replayThroughElectra+"GLOAS_FORK_EPOCH: 5\n"), 0o644))
+	checkReplayError(t, r, "GLOAS_FORK_EPOCH requires FULU_FORK_EPOCH", nil)
+
+	require.NoError(t, os.WriteFile(r.Config, []byte(replayThroughElectra), 0o644))
+	require.NoError(t, r.Run(t.Context()))
+	slot := blocks[0].Block.Slot
+	writeReplaySSZ(t, filepath.Join(dir, fmt.Sprintf("%d.ssz", slot)), blocks[0])
+	require.NoError(t, r.Run(t.Context()))
+	r.Checks = true
+	require.NoError(t, r.Run(t.Context()))
+	envelope := cltypes.NewSignedExecutionPayloadEnvelope(s.BeaconConfig(), clparams.ElectraVersion)
+	writeReplaySSZ(t, filepath.Join(dir, fmt.Sprintf("%d.envelope.ssz", slot)), envelope)
+	checkReplayError(t, r, "decode envelope: unsupported execution payload envelope consensus version", nil)
+
+	r.Blocks = t.TempDir()
+	require.NoError(t, s.UpgradeToFulu())
+	writeReplaySSZ(t, r.State, s)
+	checkReplayError(t, r, "decode start state:", ssz.ErrBadOffset)
+	require.NoError(t, os.WriteFile(r.Config, []byte(replayThroughElectra+"FULU_FORK_EPOCH: 0\n"), 0o644))
+	require.NoError(t, r.Run(t.Context()))
+}
 
 func TestPQReplayForkSchedule(t *testing.T) {
 	dir := t.TempDir()

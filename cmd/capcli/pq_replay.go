@@ -17,6 +17,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -47,6 +48,11 @@ func (r *PQReplay) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	for v := clparams.AltairVersion; v <= clparams.HighestStateVersion; v++ {
+		if cfg.GetForkEpochByVersion(v) < cfg.GetForkEpochByVersion(v-1) {
+			return fmt.Errorf("%s_FORK_EPOCH requires %s_FORK_EPOCH", strings.ToUpper(v.String()), strings.ToUpper((v - 1).String()))
+		}
+	}
 	buf, err := os.ReadFile(r.State)
 	if err != nil {
 		return err
@@ -56,8 +62,12 @@ func (r *PQReplay) Run(ctx context.Context) error {
 		return fmt.Errorf("decode start state: %w", err)
 	}
 	s := state.New(&cfg)
-	if err := s.DecodeSSZ(buf, int(cfg.GetCurrentStateVersion(startSlot/cfg.SlotsPerEpoch))); err != nil {
+	version := cfg.GetCurrentStateVersion(startSlot / cfg.SlotsPerEpoch)
+	if err := s.BeaconState.DecodeCanonicalSSZFrom(bytes.NewReader(buf), len(buf), int(version)); err != nil {
 		return fmt.Errorf("decode start state: %w", err)
+	}
+	if err := s.InitBeaconState(); err != nil {
+		return fmt.Errorf("initialize start state: %w", err)
 	}
 	slots, err := pqBlockSlots(r.Blocks)
 	if err != nil {
@@ -99,7 +109,7 @@ func (r *PQReplay) replaySlot(cfg *clparams.BeaconChainConfig, s *state.CachingB
 	}
 	version := cfg.GetCurrentStateVersion(slot / cfg.SlotsPerEpoch)
 	block := cltypes.NewSignedBeaconBlock(cfg, version)
-	if err := block.DecodeSSZ(buf, int(version)); err != nil {
+	if err := block.DecodeSSZStrict(buf, int(version)); err != nil {
 		return fmt.Errorf("decode block: %w", err)
 	}
 	if block.Block.Slot != slot {
@@ -128,8 +138,11 @@ func (r *PQReplay) replaySlot(cfg *clparams.BeaconChainConfig, s *state.CachingB
 	if err != nil {
 		return err
 	}
+	if err := cltypes.ValidateExecutionPayloadEnvelopeVersion(version); err != nil {
+		return fmt.Errorf("decode envelope: %w", err)
+	}
 	envelope := cltypes.NewSignedExecutionPayloadEnvelope(cfg, version)
-	if err := envelope.DecodeSSZ(buf, int(version)); err != nil {
+	if err := envelope.DecodeSSZStrict(buf, int(version)); err != nil {
 		return fmt.Errorf("decode envelope: %w", err)
 	}
 	machine := transition.DefaultMachine
