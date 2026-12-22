@@ -354,15 +354,12 @@ func (c *verifierWaitContext) Done() <-chan struct{} {
 
 func TestBatchSignatureVerifierSleepsWhileIdle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		wait := &verifierWaitContext{Context: ctx}
+		wait := &verifierWaitContext{Context: t.Context()}
 		verifier := NewBatchSignatureVerifier(wait, nil)
 		go verifier.start(verifier.payloadAttestationVerify, nil, payloadAttestationBatchCheckInterval)
 		synctest.Wait()
 		before := wait.waits.Load()
-		time.Sleep(5 * payloadAttestationBatchCheckInterval)
-		synctest.Wait()
+		synctest.Sleep(5 * payloadAttestationBatchCheckInterval)
 		require.Equal(t, before, wait.waits.Load())
 	})
 }
@@ -377,24 +374,18 @@ func TestBatchSignatureVerifierKeepsTickDuringSlowBatch(t *testing.T) {
 			}
 			return true, nil
 		})
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		verifier := NewBatchSignatureVerifier(ctx, nil)
+		verifier := NewBatchSignatureVerifier(t.Context(), nil)
 		verifier.startVerifier(verifier.payloadAttestationVerify, interval)
 		results := make(chan error, 2)
 		submit := func(id byte) {
-			results <- verifier.VerifyPayloadAttestation(ctx, &AggregateVerificationData{
-				Signatures: [][]byte{{id}},
-				SignRoots:  [][]byte{{1}},
-				Pks:        [][]byte{{1}},
-				F:          func() {},
-			})
+			entry := newRepeatedSignatureEntry(id, 1)
+			entry.F = func() {}
+			results <- verifier.VerifyPayloadAttestation(t.Context(), entry)
 		}
 		go submit(1)
 		time.Sleep(interval + interval/2)
 		go submit(2)
-		time.Sleep(interval)
-		synctest.Wait()
+		synctest.Sleep(interval)
 		require.Len(t, results, 2)
 		require.NoError(t, <-results)
 		require.NoError(t, <-results)
