@@ -46,6 +46,5 @@ func BenchmarkReadBlockFromSnapshotEngine(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	b.ReportMetric(0, "ns/op")
 	b.ReportMetric(float64(engine.calls)/float64(b.N), "fetches/op")
 }
