@@ -16,19 +16,41 @@ subsystem looked interesting.
 
 ## What everything is relative to
 
-**The fleet tip** — the high-water mark of what the fleet has attested to. It
-moves forward only, by construction: it is a maximum over history, so no node
-retreating can lower it. This is not a modelling convenience. "Canonical per the
-ledger, served by someone" is the same quantity, which is why the fleet tip is
-derived rather than assumed, and why the model needs no environment supplying a
-chain head from outside.
+**The finalized tip** — the anchor. It cannot retreat, and on a live network it
+must keep advancing. Both halves are load-bearing: the first makes every exit
+one-way, the second is what stops every liveness property below from being
+vacuous, because a marker that may stall for ever obliges nothing.
 
-**The markers derived from it** — the archive point and the prune point, each the
-fleet tip less a policy distance. Both inherit its monotonicity: they advance as
-it advances and never retreat. Retention is static configuration; the marker it
-implies is not static, but it is monotone.
+This is an assumption, not something the storage layer provides, and keeping it
+an assumption is the whole scope boundary. Consensus enters as **one monotone
+number and one fairness condition**, never as a mechanism. Nothing here models
+epochs, attestations, validators or the fault bound, and the test for whether
+scope has leaked is mechanical: a model may compare positions against the
+finalized tip and do nothing else with it. The moment anything needs to know
+*why* a block finalized, the boundary has been crossed.
 
-Every position the fleet shares therefore moves one way.
+A network that has stopped finalizing is out of scope. The storage layer's
+correct behaviour there is to publish nothing new, which costs it nothing to
+satisfy.
+
+**The archive runs at an offset to it.** Not just the prune point and the archive
+point — every position the archive maintains is the finalized tip less a policy
+distance. The structure is rigid: it translates along behind the anchor, it does
+not deform. So there is **one input**, a single monotone scalar, plus a set of
+static offsets. Retention is not a second input; it is one of the offsets.
+
+Every marker inherits both halves of the anchor: monotone because it is,
+advancing because it does. That is why they are sound to model as monotone
+markers without finality itself appearing as a variable — finality justifies the
+shape, it is not an element of it.
+
+It also moves a class of error out of the state space entirely. The offsets are
+ordered, and the ordering is a property of the constants, not of any reachable
+state: if the prune distance sits inside the publish distance, the archive
+publishes ranges it then prunes, and that is a configuration check costing no
+exploration at all.
+
+Every position the fleet shares therefore moves one way, and keeps moving.
 
 **The node tip** — where one node's coverage ends; what it holds and can answer
 for. This is the only non-monotone quantity in the system, and it is node-local.
@@ -36,17 +58,19 @@ It advances by syncing and retreats by unwinding, by restarting behind the last
 flush, or by starting from scratch.
 
 An unwind is consequently not a position moving backward. It is a **gap** between
-the node tip and the fleet tip — the same state as a node syncing from genesis, a
+the node tip and the chain head — the same state as a node syncing from genesis, a
 consumer lagging, and a node restarting behind its last flush. One shape, four
-causes.
+causes. The head itself is non-monotone and nothing is derived from it; only the
+finalized tip carries policy.
 
-With both tips named, the system closes. Every node action that lowers a node tip
-— unwind, restart, start from scratch — is an ordinary transition bounded above by
-the fleet tip, not a fault injected from outside, and the fleet tip is a maximum
-over the nodes' own history rather than an input. So there is no environment to
-make assumptions about: the model is closed, and the chaos the soak injects is in
-the state space by construction instead of one action at a time as someone
-remembers to add it.
+With the anchor outside and the tips named, the system closes to one input. Every
+node action that lowers a node tip — unwind, restart, start from scratch — is an
+ordinary transition, not a fault injected from outside, so the chaos the soak
+injects is in the state space by construction instead of one action at a time as
+someone remembers to add it. What remains outside is a single monotone number
+with no feedback into it, which is the cheapest environment there is: a nodes'
+high-water mark would have been *worse*, because nodes would then advance the
+quantity that bounds them.
 
 It also says what the soak's two legs are. Both start a node from scratch, so both
 open the same maximal gap; they differ in the **route** by which it closes —
@@ -58,7 +82,7 @@ exist at all. An entity set is never a given.
 
 Two of those sets move differently, and collapsing them is a mistake. The
 **governed** set — what a node is expected to hold — loses entries only at the
-bottom, as the prune point advances past them, so the fleet tip's monotonicity makes
+bottom, as the prune point advances past them, so the finalized tip's monotonicity makes
 that a one-way exit. The **held** set is non-monotone, because an unwind removes
 files the node is still expected to hold.
 
@@ -155,7 +179,7 @@ Where it comes from: an unwind cutting a canonical range whose name the merge
 ladder then rebuilds from other pieces; a frontier lowered across three phases
 with the real one after commit; a cache and an unwind that were never reconciled.
 
-Entities: the node tip against the fleet tip, range, producer, offer — four,
+Entities: the node tip against the chain head, range, producer, offer — four,
 which makes this the hardest to keep checkable. It almost certainly has to be split before it can be modelled,
 and the split is itself a design decision.
 
@@ -171,15 +195,15 @@ instance reaches an exit and is not left stranded mid-lifecycle. The marker is
 monotone, so this is a one-way exit — an instance that has left never returns.
 
 At the top: when an unwind opens a gap, every range between the node tip and the
-fleet tip stays governed and stays owed. Nothing silently stops being expected
+chain head stays governed and stays owed. Nothing silently stops being expected
 just because it stopped being held.
 
 And the gap closes. An unwind is transitory — not a state the node settles in but
 a perturbation it recovers from, by refilling what it owes until its coverage
 reaches the fleet's tip again. That is the liveness half of the top edge, and it
-has to be stated per range rather than against the fleet tip itself, which
-advances forever, so "the node tip equals the fleet tip" is a moving target no
-node holds for long, while "every range that became owed is eventually held" is a property a
+has to be stated per range rather than against the chain head itself, which
+advances forever, so "the node tip equals the head" is a moving target no node
+holds for long, while "every range that became owed is eventually held" is a property a
 model can actually check.
 
 Stated that way it also names our worst open defect exactly. When an unwind cuts
@@ -223,14 +247,16 @@ bytes. It needs a second producer that reached the range another way.
 Where it comes from: an unwind cuts a canonical range and the merge ladder
 rebuilds that name from other pieces. The current mitigation is to withhold.
 
-### F2 — What the fleet has attested to does not retreat
+### F2 — A published range is never unwound out from under a peer
 
-The fleet tip is monotone even though every node tip is not. No node's unwind,
-restart or wipe lowers what the fleet collectively claims.
+A range the fleet is serving stays valid. Safe below the finalized tip and at
+risk above it, so the publish frontier belongs at or below an unwind floor.
 
-Entities: two nodes and the ledger. This is the property that makes the fleet tip
-derivable rather than assumed, so a model that gets it wrong gets its own top-level
-input wrong.
+The code has no such floor. `MergeMinAgeSteps` holds merges back near the
+frontier, but its stated reason is giving peers time to finish downloading, not
+unwind safety, and it is off by default. The collision between a cut range and a
+rebuilt name is handled separately, by withholding. Two concerns, two unrelated
+mechanisms, neither derived from a position that cannot be unwound.
 
 ### F3 — An owed range can be obtained from someone
 
@@ -247,7 +273,7 @@ real and the route to closing it was not there.
 2. Take the smallest entity set that can express it, and never fewer than two —
    a seam has to be in scope from the first module or the model cannot see the
    defect class.
-3. Derive the instance set from the fleet tip and the markers it implies. Do not
+3. Derive the instance set from the finalized tip and the offsets to it. Do not
    declare it as a constant unless the property genuinely involves none of them.
 4. Name the module for the entity whose states it carries and the question it
    answers. Not "lifecycle": a file has one, so does a namespace, a dependency, a
