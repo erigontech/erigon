@@ -17,6 +17,7 @@
 package consensus_tests
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"testing"
@@ -42,22 +43,23 @@ func NewEpochProcessing(fn func(s abstract.BeaconState) error) *EpochProcessing 
 }
 
 func (b *EpochProcessing) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err error) {
-	testState, err := spectest.ReadBeaconState(root, c.Version(), spectest.PreSsz)
+	testState, err := c.ReadBeaconState(root, spectest.PreSsz)
 	require.NoError(t, err)
 	freezeSibling(t, testState)
 
-	var expectedError bool
-	expectedState, err := spectest.ReadBeaconState(root, c.Version(), spectest.PostSsz)
-	if os.IsNotExist(err) {
-		expectedError = true
-		err = nil
+	expectedState, err := c.ReadBeaconState(root, spectest.PostSsz)
+	expectedError := os.IsNotExist(err)
+	if err != nil && !expectedError {
+		return err
 	}
-	require.NoError(t, err)
 	if err := b.Fn(testState); err != nil {
 		if expectedError {
 			return nil
 		}
 		return err
+	}
+	if expectedError {
+		return errors.New("expected epoch processing to fail")
 	}
 
 	haveRoot, err := testState.HashSSZ()
@@ -126,3 +128,10 @@ var builderPendingPaymentsTest = NewEpochProcessing(func(s abstract.BeaconState)
 })
 
 var ptcWindowTest = NewEpochProcessing(statechange.ProcessPtcWindow)
+
+var aggregationCommitteeWindowTest = NewEpochProcessing(statechange.ProcessAggregationCommitteeWindow)
+
+var preregistrationExpiryTest = NewEpochProcessing(func(s abstract.BeaconState) error {
+	state.RemoveExpiredPreregistrations(s)
+	return nil
+})
