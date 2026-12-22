@@ -6751,17 +6751,6 @@ type cachedAttestationDataProducer struct {
 	produceCalls *int
 }
 
-type doneObservedContext struct {
-	context.Context
-	entered chan struct{}
-	once    sync.Once
-}
-
-func (c *doneObservedContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.entered) })
-	return c.Context.Done()
-}
-
 func (p cachedAttestationDataProducer) ProduceAndCacheAttestationData(*state.CachingBeaconState, common.Hash, uint64) (solid.AttestationData, error) {
 	if p.calls != nil {
 		(*p.calls)++
@@ -7287,38 +7276,33 @@ func TestGetEthV1ValidatorAttestationDataConcurrentWaitReusesMemo(t *testing.T) 
 	finishImport := fcu.BeginPayloadImport(attestationSlot)
 	defer finishImport()
 
-	type requestResult struct {
-		elapsed time.Duration
-		code    int
-		data    solid.AttestationData
-	}
-	request := func(ctx context.Context) requestResult {
-		start := time.Now()
-		status, data := requestAttestationData(t, handler, ctx, attestationSlot)
-		return requestResult{elapsed: time.Since(start), code: status, data: data}
-	}
+	synctest.Test(t, func(t *testing.T) {
+		type requestResult struct {
+			elapsed time.Duration
+			code    int
+			data    solid.AttestationData
+		}
+		request := func() requestResult {
+			start := time.Now()
+			status, data := requestAttestationData(t, handler, t.Context(), attestationSlot)
+			return requestResult{elapsed: time.Since(start), code: status, data: data}
+		}
 
-	firstEntered := make(chan struct{})
-	firstResult := make(chan requestResult, 1)
-	go func() {
-		firstResult <- request(&doneObservedContext{Context: t.Context(), entered: firstEntered})
-	}()
-	select {
-	case <-firstEntered:
-	case <-firstResult:
-		t.Fatal("first request returned without waiting")
-	}
-	secondResult := make(chan requestResult, 1)
-	time.AfterFunc(waitCap/2, func() { secondResult <- request(t.Context()) })
-	first := <-firstResult
-	second := <-secondResult
-	require.GreaterOrEqual(t, first.elapsed, waitCap)
-	require.Less(t, second.elapsed, waitCap)
-	for _, result := range []requestResult{first, second} {
-		require.Equal(t, http.StatusOK, result.code)
-		require.Equal(t, root, result.data.BeaconBlockRoot)
-	}
-	require.Zero(t, calls)
+		var first requestResult
+		var wg sync.WaitGroup
+		wg.Go(func() { first = request() })
+		time.Sleep(waitCap / 2)
+		second := request()
+		wg.Wait()
+
+		require.GreaterOrEqual(t, first.elapsed, waitCap)
+		require.Less(t, second.elapsed, waitCap)
+		for _, result := range []requestResult{first, second} {
+			require.Equal(t, http.StatusOK, result.code)
+			require.Equal(t, root, result.data.BeaconBlockRoot)
+		}
+		require.Zero(t, calls)
+	})
 }
 
 // Gloas attestation data uses index 1 for FULL blocks in the head's chain, 0 for EMPTY blocks or blocks from the
