@@ -50,41 +50,52 @@ func TestRemoteCheckpointSyncChecksStateVersion(t *testing.T) {
 	fixture := tests.GetGloasFixture("empty_epoch_transition", false, 0)
 	encoded, err := fixture.PreState.EncodeSSZ(nil)
 	require.NoError(t, err)
-	t.Run("no header", func(t *testing.T) {
-		var sent bool
-		server := newMockHttpServer(fixture.PreState, &sent)
-		defer server.Close()
-		setCheckpointURLs(t, server.URL)
-
-		cfg := *fixture.Config
-		cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0
-		require.Equal(t, clparams.PQVersion, cfg.GetCurrentStateVersion(fixture.PreState.Slot()/cfg.SlotsPerEpoch))
-		syncer := NewRemoteCheckpointSync(&cfg, chainspec.MainnetChainID)
-		got, err := syncer.GetLatestBeaconState(t.Context())
-		require.EqualError(t, err, fmt.Sprintf("checkpoint sync decode failed unknown state version %d", clparams.PQVersion))
-		require.Nil(t, got)
-	})
-	for _, header := range []string{"gloas", "glamsterdam", "pq", "PQ", "eip8483", "unknown-fork"} {
-		t.Run(header, func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		header string
+		pq     bool
+	}{
+		{name: "no header", pq: true},
+		{name: "gloas header at PQ", header: "gloas", pq: true},
+		{name: "glamsterdam header at PQ", header: "glamsterdam", pq: true},
+		{name: "gloas", header: "gloas"},
+		{name: "glamsterdam", header: "glamsterdam"},
+		{name: "pq", header: "pq"},
+		{name: "PQ", header: "PQ"},
+		{name: "eip8483", header: "eip8483"},
+		{name: "unknown-fork", header: "unknown-fork"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			mux := http.NewServeMux()
 			mux.HandleFunc(beaconStatePath, func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/octet-stream")
-				w.Header().Set("Eth-Consensus-Version", header)
+				if tc.header != "" {
+					w.Header().Set("Eth-Consensus-Version", tc.header)
+				}
 				_, _ = w.Write(encoded)
 			})
 			server := httptest.NewServer(mux)
 			defer server.Close()
 			setCheckpointURLs(t, server.URL)
 
-			syncer := NewRemoteCheckpointSync(fixture.Config, chainspec.MainnetChainID)
+			cfg := *fixture.Config
+			if tc.pq {
+				cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0
+				require.Equal(t, clparams.PQVersion, cfg.GetCurrentStateVersion(fixture.PreState.Slot()/cfg.SlotsPerEpoch))
+			}
+			syncer := NewRemoteCheckpointSync(&cfg, chainspec.MainnetChainID)
 			got, err := syncer.GetLatestBeaconState(t.Context())
-			if header == "gloas" || header == "glamsterdam" {
+			switch {
+			case tc.pq:
+				require.EqualError(t, err, fmt.Sprintf("checkpoint sync decode failed unknown state version %d", clparams.PQVersion))
+				require.Nil(t, got)
+			case tc.header == "gloas" || tc.header == "glamsterdam":
 				require.NoError(t, err)
 				assertSameRoot(t, fixture.PreState, got)
-				return
+			default:
+				require.ErrorContains(t, err, "unsupported fork version")
+				require.Nil(t, got)
 			}
-			require.ErrorContains(t, err, "unsupported fork version")
-			require.Nil(t, got)
 		})
 	}
 }

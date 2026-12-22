@@ -63,6 +63,23 @@ func TestExecutionPayloadEnvelopeDecodeRejectsUnimplementedVersions(t *testing.T
 	}
 }
 
+func TestUnsignedEnvelopeRejectsHezeBytesAsPQ(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	encoded, err := NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion).EncodeSSZ(nil)
+	require.NoError(t, err)
+	for name, decode := range map[string]func(*ExecutionPayloadEnvelope, []byte, int) error{
+		"DecodeSSZ":       (*ExecutionPayloadEnvelope).DecodeSSZ,
+		"DecodeSSZStrict": (*ExecutionPayloadEnvelope).DecodeSSZStrict,
+	} {
+		t.Run(name, func(t *testing.T) {
+			decoded := NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion)
+			require.NoError(t, decode(decoded, encoded, int(clparams.HezeVersion)))
+			require.EqualError(t, decode(decoded, encoded, int(clparams.PQVersion)), "unsupported execution payload envelope consensus version 9")
+			require.Equal(t, clparams.HezeVersion, decoded.Payload.Version())
+		})
+	}
+}
+
 func TestValidateExecutionPayloadEnvelopeBuilderIndex(t *testing.T) {
 	block := NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
 	envelope := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}

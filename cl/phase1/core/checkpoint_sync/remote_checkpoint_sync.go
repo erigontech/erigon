@@ -91,7 +91,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		// Prefer the Eth-Consensus-Version header from the checkpoint server when
 		// available. This is more reliable than deriving the version from the slot
 		// when running against devnets whose custom config may not be fully loaded.
-		if hdr := resp.Header.Get("Eth-Consensus-Version"); hdr != "" {
+		if hdr := resp.Header.Get("Eth-Consensus-Version"); hdr != "" && stateVersion <= clparams.HighestStateVersion {
 			hdrVersion, ok := cycleDetectVersion(hdr)
 			if !ok {
 				return nil, fmt.Errorf("checkpoint sync: unsupported fork version %s", hdr)

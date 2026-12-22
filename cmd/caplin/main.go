@@ -54,7 +54,8 @@ func main() {
 }
 
 func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
-	if err := clparams.CheckDevnetConfig(cliCtx.String(caplinflags.CustomConfig.Name), cliCtx.String(caplinflags.CustomGenesisState.Name)); err != nil {
+	devnet, err := clparams.ReadDevnetConfig(cliCtx.String(caplinflags.CustomConfig.Name), cliCtx.String(caplinflags.CustomGenesisState.Name))
+	if err != nil {
 		return err
 	}
 
@@ -114,6 +115,7 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	blockSnapBuildSema := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
 
 	config := newCaplinConfig(cliCtx, cfg)
+	config.Devnet = devnet
 	config.BeaconAPIRouter = rcfg
 	config.NetworkId = networkId
 	return caplin1.RunCaplinService(ctx, executionEngine, config, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema)

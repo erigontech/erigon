@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
@@ -103,6 +104,46 @@ func TestCustomConfigReadsMaxPayloadSize(t *testing.T) {
 	_, networkCfg, err := CustomConfig(configPath)
 	require.NoError(t, err)
 	require.Equal(t, uint64(20_971_520), networkCfg.GossipMaxSize)
+}
+
+func TestDevnetConfigUsesValidatedSettings(t *testing.T) {
+	root := t.TempDir()
+	cfg := CaplinConfig{
+		CustomConfigPath:       filepath.Join(root, "config.yaml"),
+		CustomGenesisStatePath: filepath.Join(root, "genesis.ssz"),
+	}
+	require.NoError(t, os.WriteFile(cfg.CustomConfigPath, []byte("PRESET_BASE: minimal\nMAX_PAYLOAD_SIZE: 20971520\n"), 0o600))
+	devnet, err := ReadDevnetConfig(cfg.CustomConfigPath, cfg.CustomGenesisStatePath)
+	require.NoError(t, err)
+	cfg.Devnet = devnet
+	require.NoError(t, dir.RemoveFile(cfg.CustomConfigPath))
+
+	beacon, network, err := cfg.LoadDevnetConfig()
+	require.NoError(t, err)
+	require.Equal(t, "minimal", beacon.PresetBase)
+	require.Equal(t, uint64(20_971_520), network.GossipMaxSize)
+	beacon.PQForkEpoch = 0
+	network.GossipMaxSize = 0
+
+	beacon, network, err = cfg.LoadDevnetConfig()
+	require.NoError(t, err)
+	require.NoError(t, beacon.CheckForkSupport())
+	require.Equal(t, uint64(20_971_520), network.GossipMaxSize)
+
+	cfg.CustomConfigPath = "testdata/pq.yaml"
+	_, _, err = cfg.LoadDevnetConfig()
+	require.ErrorContains(t, err, "PQ_FORK_EPOCH is scheduled at 5")
+}
+
+func TestCustomConfigRejectsZeroSlotsPerEpoch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, preset := range []string{"mainnet", "minimal"} {
+		t.Run(preset, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, []byte("PRESET_BASE: "+preset+"\nSLOTS_PER_EPOCH: 0\n"), 0o600))
+			_, _, err := CustomConfig(path)
+			require.ErrorContains(t, err, "SLOTS_PER_EPOCH must be positive")
+		})
+	}
 }
 
 func TestCustomConfigBlankGloasEpochIsUnscheduled(t *testing.T) {

@@ -2,7 +2,7 @@ package spectest
 
 import (
 	"io/fs"
-	"path"
+	"path/filepath"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/transition/machine"
@@ -28,8 +28,8 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 				if err != nil {
 					t.Fatalf("handler not found: %s/%s", value.RunnerName, value.HandlerName)
 				}
-				parts := value.path()
-				subfs, err := fs.Sub(root, path.Join(parts[:]...))
+				path := value.path()
+				subfs, err := fs.Sub(root, filepath.Join(path[:]...))
 				value.Machine = machineImpl
 				require.NoError(t, err)
 				err = handler.Run(t, subfs, value)

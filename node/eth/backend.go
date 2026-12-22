@@ -279,8 +279,11 @@ func New(
 	tracer *tracers.Tracer,
 	opts ...NewOption,
 ) (*Ethereum, error) {
+	var devnetBeacon *clparams.BeaconChainConfig
 	if config.InternalCL && config.CaplinConfig.IsDevnet() {
-		if _, _, err := config.CaplinConfig.LoadDevnetConfig(); err != nil {
+		var err error
+		devnetBeacon, _, err = config.CaplinConfig.LoadDevnetConfig()
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -974,13 +977,7 @@ func New(
 				if validatorCount == 0 {
 					validatorCount = 64
 				}
-				// Load the beacon config from the custom config path.
-				beaconCfg, _, err := clparams.CustomConfig(config.CaplinConfig.CustomConfigPath)
-				if err != nil {
-					logger.Error("[dev-validator] failed to load beacon config", "err", err)
-					return
-				}
-				svc, err := devvalidator.NewService(beaconURL, config.CaplinConfig.DevValidatorSeed, validatorCount, &beaconCfg, logger)
+				svc, err := devvalidator.NewService(beaconURL, config.CaplinConfig.DevValidatorSeed, validatorCount, devnetBeacon, logger)
 				if err != nil {
 					logger.Error("[dev-validator] failed to create service", "err", err)
 					return

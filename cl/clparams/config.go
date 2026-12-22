@@ -85,6 +85,7 @@ type CaplinConfig struct {
 	// Devnets config
 	CustomConfigPath       string
 	CustomGenesisStatePath string
+	Devnet                 *DevnetConfig `json:"-" toml:"-" yaml:"-"`
 
 	// Dev validator (embedded VC for --chain=dev)
 	DevValidatorSeed  string // deterministic BLS key seed; empty = disabled
@@ -138,27 +139,37 @@ func (c CaplinConfig) HaveInvalidDevnetParams() bool {
 	return c.CustomConfigPath == "" || c.CustomGenesisStatePath == ""
 }
 
-func (c CaplinConfig) LoadDevnetConfig() (*BeaconChainConfig, *NetworkConfig, error) {
+type DevnetConfig struct {
+	path    string
+	beacon  BeaconChainConfig
+	network NetworkConfig
+}
+
+func ReadDevnetConfig(configPath, genesisPath string) (*DevnetConfig, error) {
+	cfg := CaplinConfig{CustomConfigPath: configPath, CustomGenesisStatePath: genesisPath}
+	if !cfg.IsDevnet() {
+		return nil, nil
+	}
+	_, _, err := cfg.LoadDevnetConfig()
+	return cfg.Devnet, err
+}
+
+func (c *CaplinConfig) LoadDevnetConfig() (*BeaconChainConfig, *NetworkConfig, error) {
 	if c.HaveInvalidDevnetParams() {
 		return nil, nil, errors.New("devnet config and genesis state paths must be set together")
 	}
-	beacon, network, err := CustomConfig(c.CustomConfigPath)
-	if err != nil {
-		return nil, nil, err
+	if c.Devnet == nil || c.Devnet.path != c.CustomConfigPath {
+		beacon, network, err := CustomConfig(c.CustomConfigPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := beacon.CheckForkSupport(); err != nil {
+			return nil, nil, err
+		}
+		c.Devnet = &DevnetConfig{path: c.CustomConfigPath, beacon: beacon, network: network}
 	}
-	if err := beacon.CheckForkSupport(); err != nil {
-		return nil, nil, err
-	}
+	beacon, network := c.Devnet.beacon, c.Devnet.network
 	return &beacon, &network, nil
-}
-
-func CheckDevnetConfig(configPath, genesisPath string) error {
-	cfg := CaplinConfig{CustomConfigPath: configPath, CustomGenesisStatePath: genesisPath}
-	if !cfg.IsDevnet() {
-		return nil
-	}
-	_, _, err := cfg.LoadDevnetConfig()
-	return err
 }
 
 func (c CaplinConfig) ApplyNetworkOverrides(networkConfig *NetworkConfig) {
@@ -1398,6 +1409,9 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	beaconCfg.GloasForkEpoch = math.MaxUint64
 	if err := yaml.Unmarshal(b, &beaconCfg); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
+	}
+	if beaconCfg.SlotsPerEpoch == 0 {
+		return BeaconChainConfig{}, NetworkConfig{}, errors.New("SLOTS_PER_EPOCH must be positive")
 	}
 	if beaconCfg.GasLimitSchedule == nil {
 		beaconCfg.GasLimitSchedule = []GasLimitScheduleEntry{}

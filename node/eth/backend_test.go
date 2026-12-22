@@ -12,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
@@ -79,6 +80,18 @@ func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
 	cfg.CaplinConfig.CustomGenesisStatePath = ""
 	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
 	require.EqualError(t, err, "devnet config and genesis state paths must be set together")
+
+	pq, err := os.ReadFile(cfg.CaplinConfig.CustomConfigPath)
+	require.NoError(t, err)
+	cfg.CaplinConfig.CustomConfigPath = filepath.Join(dirs.DataDir, "config.yaml")
+	cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(dirs.DataDir, "genesis.ssz")
+	require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, []byte("PRESET_BASE: minimal\n"), 0o600))
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+	require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, pq, 0o600))
+	err = caplin1.RunCaplinService(t.Context(), nil, cfg.CaplinConfig, dirs, nil, nil, nil, nil)
+	require.ErrorContains(t, err, "could not read provided genesis state file")
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestRemoveContents(t *testing.T) {
