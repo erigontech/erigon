@@ -157,7 +157,7 @@ and restart with the same data directory.
   `trace_replayTransaction`, `trace_replayBlockTransactions`, `trace_transaction`, `trace_get`,
   `trace_block` and `trace_filter`. Trace settings follow the required arguments directly
   (#25602) — by @yperbasis
-- **Trace results.** `vmTrace` operations omit `idx`. Use the positions in `ops` and nested `sub`
+- **Trace results.** `vmTrace` operations omit `idx`. Use positions in `ops` and nested `sub.ops`
   arrays. Reward records in `trace_block` and `trace_filter` carry null transaction hashes and
   positions (#25030) — by @banteg
 - **Call traces.** `trace_call` and `trace_callMany` accept positional block overrides. Amsterdam
