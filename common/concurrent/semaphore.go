@@ -17,24 +17,24 @@
 package concurrent
 
 import (
+	"container/list"
 	"context"
 	"runtime"
-	"slices"
 	"sync"
 	"sync/atomic"
 )
 
 // Semaphore limits how many callers hold a permit at once. While no caller waits, Acquire and
-// Release take no lock. Free permits are counted per P, so callers on different Ps do not share
-// a cache line; Release puts the permit on its own P's shard, so the sum over shards stays exact.
-// As in semaphore.Weighted, a new caller takes no permit while another waits, and waiters get
-// permits in the order they came.
+// Release take no lock. Free permits are counted per P: a caller takes from its own P's shard
+// first and from the others only when that one is empty, and Release puts the permit on its own
+// P's shard, so the sum over shards stays exact. As in semaphore.Weighted, a new caller takes no
+// permit while another waits, and waiters get permits in the order they came.
 type Semaphore struct {
 	shards  []semaphoreShard
-	waiters atomic.Int64 // callers in the slow path of Acquire; while it is 0, nobody takes mu
+	waiters atomic.Int64 // queued callers, plus one that is about to queue; while it is 0, nobody takes mu
 
 	mu    sync.Mutex
-	queue []chan struct{} // waiters in arrival order; Release takes a permit for the head and closes its channel
+	queue list.List // of chan struct{}, in arrival order; Release takes a permit for the head and closes its channel
 }
 
 type semaphoreShard struct {
@@ -76,16 +76,16 @@ func (s *Semaphore) Acquire(ctx context.Context) error {
 	if s.TryAcquire() {
 		return nil
 	}
-	// The waiter counts itself before it checks free under mu, so Release either sees the waiter or the waiter sees the permit.
-	s.waiters.Add(1)
-	defer s.waiters.Add(-1)
 	s.mu.Lock()
-	if len(s.queue) == 0 && s.take() {
+	// The waiter counts itself before it checks free, so Release either sees the waiter or the waiter sees the permit.
+	s.waiters.Add(1)
+	if s.queue.Len() == 0 && s.take() {
+		s.waiters.Add(-1)
 		s.mu.Unlock()
 		return nil
 	}
 	ready := make(chan struct{})
-	s.queue = append(s.queue, ready)
+	waiter := s.queue.PushBack(ready)
 	s.mu.Unlock()
 
 	select {
@@ -102,7 +102,8 @@ func (s *Semaphore) Acquire(ctx context.Context) error {
 			s.mu.Unlock()
 			s.Release()
 		default:
-			s.queue = slices.DeleteFunc(s.queue, func(c chan struct{}) bool { return c == ready })
+			s.queue.Remove(waiter)
+			s.waiters.Add(-1)
 			s.mu.Unlock()
 		}
 		return ctx.Err()
@@ -115,10 +116,9 @@ func (s *Semaphore) Release() {
 		return
 	}
 	s.mu.Lock()
-	for len(s.queue) > 0 && s.take() {
-		close(s.queue[0])
-		s.queue[0] = nil
-		s.queue = s.queue[1:]
+	for s.queue.Len() > 0 && s.take() {
+		close(s.queue.Remove(s.queue.Front()).(chan struct{}))
+		s.waiters.Add(-1)
 	}
 	s.mu.Unlock()
 }
