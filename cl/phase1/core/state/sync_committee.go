@@ -83,10 +83,22 @@ func (b *CachingBeaconState) SyncCommitteeMembers(committee *solid.SyncCommittee
 	if !b.Version().HasSyncCommittee() || committee == nil {
 		return nil, ErrSyncCommitteeNotInState
 	}
+	return b.publicKeyIndices.syncCommitteeMembers(committee, b.ValidatorSet())
+}
+
+func SyncCommitteeMembersFromValidators(committee *solid.SyncCommittee, validators *solid.ValidatorSet) ([]SyncCommitteeMember, error) {
+	if committee == nil || validators == nil {
+		return nil, ErrSyncCommitteeNotInState
+	}
+	indices := newPubkeyIndex(validators)
+	return indices.syncCommitteeMembers(committee, validators)
+}
+
+func (p *pubkeyIndex) syncCommitteeMembers(committee *solid.SyncCommittee, validators *solid.ValidatorSet) ([]SyncCommitteeMember, error) {
 	members := make([]SyncCommitteeMember, committee.CommitteeSize())
 	for i := range members {
 		key := committee.PublicKeyAt(i)
-		index, found := b.ValidatorIndexByPubkey(key)
+		index, found := p.get(key, validators)
 		if !found {
 			return nil, fmt.Errorf("unknown sync committee public key %x", key)
 		}

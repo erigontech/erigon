@@ -585,15 +585,16 @@ func (a *ApiHandler) prePQSyncCommittee(root common.Hash, slot uint64, next bool
 }
 
 func (a *ApiHandler) syncCommitteeAtBlock(r *http.Request, tx kv.Tx, stateID *beaconhttp.SegmentID, root common.Hash, slot uint64, canonical bool) ([]state.SyncCommitteeMember, uint64, error) {
-	st, err := a.forkchoiceStore.GetStateAtBlockRoot(root)
-	if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
-		return nil, 0, err
-	}
-	if st != nil && st.Slot() != slot {
-		if stateID != nil && stateID.GetSlot() == nil && stateID.GetRoot() == nil {
+	named := stateID != nil && stateID.GetSlot() == nil && stateID.GetRoot() == nil
+	var st *state.CachingBeaconState
+	var err error
+	if named {
+		st, err = a.forkchoiceStore.GetStateAtBlockRoot(root)
+		if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
+			return nil, 0, err
+		}
+		if st != nil {
 			slot = st.Slot()
-		} else {
-			st = nil
 		}
 	}
 	if err := a.requireSyncCommittee(slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
@@ -603,6 +604,20 @@ func (a *ApiHandler) syncCommitteeAtBlock(r *http.Request, tx kv.Tx, stateID *be
 	var queryErr error
 	if stateID != nil {
 		next, queryErr = a.nextSyncCommitteeRequested(r, slot)
+	}
+	if st == nil && canonical {
+		if members, balance := a.prePQSyncCommittee(root, slot, next); members != nil {
+			return members, balance, queryErr
+		}
+	}
+	if !named {
+		st, err = a.forkchoiceStore.GetStateAtBlockRoot(root)
+		if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
+			return nil, 0, err
+		}
+		if st != nil && st.Slot() != slot {
+			st = nil
+		}
 	}
 	if st != nil {
 		if !st.Version().HasSyncCommittee() {
@@ -621,17 +636,14 @@ func (a *ApiHandler) syncCommitteeAtBlock(r *http.Request, tx kv.Tx, stateID *be
 	if !canonical {
 		return nil, 0, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read state for block %x", root))
 	}
-	if members, balance := a.prePQSyncCommittee(root, slot, next); members != nil {
-		return members, balance, queryErr
-	}
-	members, balance, err := a.historicalSyncCommittee(r.Context(), tx, root, slot, next, stateID == nil)
+	members, balance, err := a.historicalSyncCommittee(tx, root, slot, next, stateID == nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	return members, balance, queryErr
 }
 
-func (a *ApiHandler) historicalSyncCommittee(ctx context.Context, tx kv.Tx, root common.Hash, slot uint64, next, rewards bool) ([]state.SyncCommitteeMember, uint64, error) {
+func (a *ApiHandler) historicalSyncCommittee(tx kv.Tx, root common.Hash, slot uint64, next, rewards bool) ([]state.SyncCommitteeMember, uint64, error) {
 	sn := a.caplinStateSnapshots.View()
 	defer sn.Close()
 	getter := state_accessors.GetValFnTxAndSnapshot(tx, sn)
@@ -690,18 +702,25 @@ func (a *ApiHandler) historicalSyncCommittee(ctx context.Context, tx kv.Tx, root
 	if err != nil || members != nil {
 		return members, balance, err
 	}
-	st, err := a.stateReader.ReadHistoricalState(ctx, tx, slot)
+	ready, err := a.isStateReconstructed(tx, slot)
 	if err != nil {
 		return nil, 0, err
 	}
-	if st == nil || st.Slot() != slot {
+	if !ready || !a.stateReader.ValidatorTableCovers(slot) {
 		return nil, 0, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read state at slot %d", slot))
 	}
-	committee = st.CurrentSyncCommittee()
-	if next {
-		committee = st.NextSyncCommittee()
+	data, err := state_accessors.ReadSlotData(getter, slot)
+	if err != nil {
+		return nil, 0, err
 	}
-	members, err = st.SyncCommitteeMembers(committee)
+	if data == nil || !data.Version.HasSyncCommittee() {
+		return nil, 0, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read sync committees at slot %d", slot))
+	}
+	validators, err := a.stateReader.ReadValidatorsForHistoricalState(tx, getter, slot)
+	if err != nil {
+		return nil, 0, historicalValidatorsError(err)
+	}
+	members, err = state.SyncCommitteeMembersFromValidators(committee, validators)
 	return members, balance, err
 }
 

@@ -635,7 +635,7 @@ func syncCommitteeRequest(t *testing.T, h *ApiHandler, path, body string, code i
 }
 
 func TestSyncCommitteesAcrossPQ(t *testing.T) {
-	db, blocks, _, _, post, h, _, synced, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	db, blocks, _, pre, post, h, _, synced, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	cfg := h.beaconChainCfg
 	slot := post.Slot()
 	epoch := slot / cfg.SlotsPerEpoch
@@ -696,8 +696,55 @@ func TestSyncCommitteesAcrossPQ(t *testing.T) {
 	t.Run("archived rewards by public key", func(t *testing.T) {
 		require.Equal(t, wantRewards, syncCommitteeRequest(t, h, rewards, filter, http.StatusOK))
 	})
+	snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{}, cfg, datadir.New(t.TempDir()), log.Root())
+	t.Cleanup(snapshots.Close)
+	h.blockReader = freezeblocks.NewBeaconSnapshotReader(snapshots, nil, cfg)
+	validators := state_accessors.NewStaticValidatorTable()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		return state_accessors.ReadValidatorsTable(tx, validators)
+	}))
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(cfg, h.blockReader, validators, pre, nil, synced)
+	t.Run("archived committee without execution bodies", func(t *testing.T) {
+		require.Equal(t, want, syncCommitteeRequest(t, h, path, "", http.StatusOK))
+	})
+	t.Run("archived rewards without execution bodies", func(t *testing.T) {
+		require.Equal(t, wantRewards, syncCommitteeRequest(t, h, rewards, filter, http.StatusOK))
+	})
+	t.Run("archived index filter without execution bodies", func(t *testing.T) {
+		require.Equal(t, wantRewards, syncCommitteeRequest(t, h, rewards, fmt.Sprintf(`["%d"]`, index), http.StatusOK))
+	})
+	t.Run("missing validator history", func(t *testing.T) {
+		reader := h.stateReader
+		t.Cleanup(func() { h.stateReader = reader })
+		h.stateReader = historical_states_reader.NewHistoricalStatesReader(cfg, h.blockReader, state_accessors.NewStaticValidatorTable(), pre, nil, synced)
+		syncCommitteeRequest(t, h, path, "", http.StatusNotFound)
+		syncCommitteeRequest(t, h, rewards, filter, http.StatusNotFound)
+	})
 	synced.UnsetHeadState()
 	syncCommitteeRequest(t, h, rewards, "[]", http.StatusNotFound)
+	t.Run("archived slot without sync committees", func(t *testing.T) {
+		require.NoError(t, synced.OnHeadStateWithBlockRoot(head, pqRoot))
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			data, err := state_accessors.ReadSlotData(tx.GetOne, slot)
+			require.NoError(t, err)
+			require.NotNil(t, data)
+			data.Version = clparams.PQVersion
+			var row bytes.Buffer
+			require.NoError(t, data.Serialize(&row))
+			return tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(slot), row.Bytes())
+		}))
+		syncCommitteeRequest(t, h, path, "", http.StatusNotFound)
+	})
+}
+
+type syncCommitteeStateReads struct {
+	*forkchoice.ForkChoiceStore
+	reads int
+}
+
+func (s *syncCommitteeStateReads) GetStateAtBlockRoot(root common.Hash) (*state.CachingBeaconState, error) {
+	s.reads++
+	return s.ForkChoiceStore.GetStateAtBlockRoot(root)
 }
 
 func TestPrunedSyncCommitteesAcrossPQ(t *testing.T) {
@@ -732,6 +779,17 @@ func TestPrunedSyncCommitteesAcrossPQ(t *testing.T) {
 	want := syncCommitteeRequest(t, h, path, "", http.StatusOK)
 	wantRewards := syncCommitteeRequest(t, h, rewards, filter, http.StatusOK)
 	require.Contains(t, wantRewards, "validator_index")
+	t.Run("retained committee cache", func(t *testing.T) {
+		tracked := &syncCommitteeStateReads{ForkChoiceStore: store}
+		h.forkchoiceStore = tracked
+		t.Cleanup(func() { h.forkchoiceStore = store })
+		byRoot := "states/" + blocks[0].Block.StateRoot.Hex() + "/sync_committees"
+		require.Equal(t, want, syncCommitteeRequest(t, h, path, "", http.StatusOK))
+		require.Equal(t, want, syncCommitteeRequest(t, h, byRoot, "", http.StatusOK))
+		require.Equal(t, wantRewards, syncCommitteeRequest(t, h, rewards, filter, http.StatusOK))
+		syncCommitteeRequest(t, h, fmt.Sprintf("%s?epoch=%d", path, cfg.PQForkEpoch), "", http.StatusBadRequest)
+		require.Zero(t, tracked.reads)
+	})
 
 	last, err := blocks[2].Block.HashSSZ()
 	require.NoError(t, err)
