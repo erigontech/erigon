@@ -271,7 +271,10 @@ func TestWriterShardedForceInMem(t *testing.T) {
 	w, err := NewWriterSharded(filepath.Join(dir, "sharded_mem"))
 	require.NoError(err)
 	defer w.Close()
-	require.NoError(w.AddHash(42))
+	keys := []uint64{42, 127<<56 | 7, 255<<56 | 9}
+	for _, key := range keys {
+		require.NoError(w.AddHash(key))
+	}
 
 	var buf bytes.Buffer
 	_, err = w.BuildTo(&buf)
@@ -281,13 +284,19 @@ func TestWriterShardedForceInMem(t *testing.T) {
 	require.NoError(err)
 
 	require.False(r.InMem())
-	require.True(r.ContainsHashProbe(42, nil))
+	want := 0
+	for _, key := range keys {
+		require.True(r.ContainsHashProbe(key, nil))
+		want += len(r.shards[key>>56].Fingerprints)
+	}
 	sz := r.ForceInMem()
 	clear(buf.Bytes())
-	require.Greater(uint64(sz), uint64(0))
+	require.EqualValues(want, sz)
 	require.True(r.InMem())
-	require.True(r.ContainsHash(42))
-	require.True(r.ContainsHashProbe(42, nil))
+	for _, key := range keys {
+		require.True(r.ContainsHash(key))
+		require.True(r.ContainsHashProbe(key, nil))
+	}
 	require.False(r.ContainsHash(1 << 56))
 	require.False(r.ContainsHashProbe(1<<56, nil))
 }
