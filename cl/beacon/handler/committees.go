@@ -193,7 +193,7 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 				return nil, err
 			}
 			if s == nil && canonicalRoot == blockRoot {
-				if s, err = a.stateReader.ReadHistoricalState(ctx, tx, slot); err != nil {
+				if s, err = a.readHistoricalState(ctx, tx, slot); err != nil {
 					return nil, err
 				}
 			}

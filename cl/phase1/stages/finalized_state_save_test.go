@@ -444,7 +444,7 @@ func newForwardSyncCadenceFixture(t *testing.T) (*Cfg, *chainTipBatchForkGraph, 
 func TestForwardSyncContinuesAfterSaveError(t *testing.T) {
 	cfg, _, block, parentSlot := newForwardSyncCadenceFixture(t)
 
-	_, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, parentSlot, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	_, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, parentSlot, true, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.NoError(t, err)
 	require.Equal(t, common.Hash{}, cfg.savedFinalizedRoot, "a failed save must leave the root unsaved so the next save retries it")
 }
@@ -467,7 +467,7 @@ func TestForwardSyncStateDumpErrorDoesNotBanPeer(t *testing.T) {
 		cfg, graph, block, parentSlot := newForwardSyncCadenceFixture(t)
 		graph.ForkGraph = failingDumpForkGraph{ForkGraph: graph.ForkGraph, err: dumpErr}
 
-		_, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, parentSlot, true, []*cltypes.SignedBeaconBlock{block}, nil)
+		_, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, parentSlot, true, []*cltypes.SignedBeaconBlock{block}, nil)
 		require.ErrorIs(t, err, dumpErr)
 		require.ErrorIs(t, err, network2.ErrUnattributableProcess)
 	})
@@ -517,7 +517,7 @@ func TestForwardSyncStateDumpErrorDoesNotBanPeer(t *testing.T) {
 			dirs:           datadir.New(t.TempDir()),
 		}
 
-		_, err = processDownloadedBlockBatches(t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+		_, _, err = processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
 		require.ErrorIs(t, err, dumpErr)
 		require.ErrorIs(t, err, network2.ErrUnattributableProcess)
 	})
