@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -881,6 +882,7 @@ func TestCloseRacesBeginRo(t *testing.T) {
 	for range 200 {
 		db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).MustOpen()
 		start := make(chan struct{})
+		var reads atomic.Int64
 		var wg sync.WaitGroup
 		for range 8 {
 			read := func() bool {
@@ -892,6 +894,7 @@ func TestCloseRacesBeginRo(t *testing.T) {
 				defer tx.Rollback()
 				_, err = tx.GetOne(kv.Sequence, []byte("k"))
 				assert.NoError(t, err)
+				reads.Add(1)
 				return true
 			}
 			wg.Go(func() {
@@ -901,6 +904,9 @@ func TestCloseRacesBeginRo(t *testing.T) {
 			})
 		}
 		close(start)
+		for reads.Load() < 8 { // Close only once readers are running
+			runtime.Gosched()
+		}
 		db.Close()
 		wg.Wait()
 	}
