@@ -1155,7 +1155,7 @@ func (sd *SharedDomains) Close() {
 // the StateCache directly through its own ReadView, under the same
 // admission.
 
-type bufferedDetacher interface {
+type withDetachBuffered interface {
 	DetachBuffered() kv.BufferedWrites
 }
 
@@ -1171,12 +1171,12 @@ func (sd *SharedDomains) HandOffBuffered() {
 	if sd.bufferedOut == nil || len(sd.bufferedOut) == cap(sd.bufferedOut) || time.Since(sd.bufferedAt) < sd.bufferedEvery {
 		return
 	}
-	detacher, ok := sd.mem.(bufferedDetacher)
+	mem, ok := sd.mem.(withDetachBuffered)
 	if !ok {
 		return
 	}
 	sd.bufferedAt = time.Now()
-	if b := detacher.DetachBuffered(); b != nil {
+	if b := mem.DetachBuffered(); b != nil {
 		sd.bufferedOut <- b
 	}
 }

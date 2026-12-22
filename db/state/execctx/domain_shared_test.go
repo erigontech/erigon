@@ -713,6 +713,84 @@ func TestSharedDomain_HandOffBufferedSkipsAFullChannelAndAnUnwoundBatch(t *testi
 	require.Empty(t, out, "an unwound batch hands nothing off")
 }
 
+// The hand-off contract: writes go on over a read tx while another goroutine flushes the handed-off ones into its
+// own write tx, then the batch flushes the rest into the same tx.
+func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	ctx := t.Context()
+	db := newTestDb(t, 4)
+	roTx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	sd, err := execctx.NewSharedDomains(ctx, roTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	out := make(chan kv.BufferedWrites, 1)
+	sd.SetBufferedOut(out, 0)
+
+	final := make(chan func(kv.RwTx) error)
+	flushed := make(chan error, 1)
+	var handedOff int
+	go func() {
+		flushed <- func() error {
+			tx, err := db.BeginTemporalRw(ctx) //nolint:gocritic
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			for b := range out {
+				handedOff++
+				if err := b.Flush(ctx, tx); err != nil {
+					return err
+				}
+			}
+			if err := (<-final)(tx); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}()
+	}()
+
+	const keys, txs = 10, 300
+	addr := common.HexToAddress("0xdac17f958d2ee523a2206206994597c13d831ec7")
+	prev := make([][]byte, keys)
+	for txNum := uint64(1); txNum <= txs; txNum++ {
+		key := []byte{byte(txNum % keys)}
+		v := binary.BigEndian.AppendUint64(nil, txNum)
+		require.NoError(t, sd.DomainPut(kv.AccountsDomain, roTx, key, v, txNum, prev[txNum%keys]))
+		prev[txNum%keys] = v
+		require.NoError(t, sd.IndexAdd(kv.LogAddrIdx, addr[:], txNum))
+		sd.HandOffBuffered()
+	}
+	close(out)
+	final <- func(tx kv.RwTx) error { return sd.Flush(ctx, tx) }
+	require.NoError(t, <-flushed)
+	require.Positive(t, handedOff)
+
+	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		for k := range keys {
+			got, _, err := tx.GetLatest(kv.AccountsDomain, []byte{byte(k)}, kv.GetLatestOptions{})
+			require.NoError(t, err)
+			require.Equal(t, prev[k], got, "key %d", k)
+		}
+		got, ok, err := tx.GetAsOf(kv.AccountsDomain, []byte{1}, 12)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, binary.BigEndian.AppendUint64(nil, 11), got, "history of a handed-off write")
+		it, err := tx.IndexRange(kv.LogAddrIdx, addr[:], -1, -1, order.Asc, kv.Unlim)
+		require.NoError(t, err)
+		n := 0
+		for it.HasNext() {
+			txNum, err := it.Next()
+			require.NoError(t, err)
+			n++
+			require.Equal(t, uint64(n), txNum)
+		}
+		require.Equal(t, txs, n, "every index write is flushed once")
+		return nil
+	}))
+}
+
 func TestSharedDomain_MergeKeepsReceiverRowsWrittenAfterItsUnwind(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 
