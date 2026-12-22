@@ -211,7 +211,7 @@ func (sd *SharedDomains) cacheViewFor(tx kv.TemporalTx) cache.ReadView {
 }
 
 // cacheReader is a frontier-less view: admission-gated fills are disabled,
-// content-addressed fills still work. Safe on a nil cache.
+// content-addressed fills follow the sd fills switch. Safe on a nil cache.
 func (sd *SharedDomains) cacheReader() cache.ReadView {
 	return sd.withFillsSwitch(sd.stateCache.View(nil))
 }
@@ -290,9 +290,7 @@ type SharedDomains struct {
 	cacheUnwind      cacheUnwindState
 	localCacheUnwind bool
 	commitmentV3     bool
-	// noFills keeps reads through sd from filling stateCache: in payload
-	// validation warmup fills it ahead, and execution only reads it.
-	noFills bool
+	noFills          bool
 
 	// Backing frontiers stay fixed while writes and staged unwinds remain in
 	// mem; both reach the transaction during flush, which resets the memo.
