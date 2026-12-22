@@ -42,3 +42,7 @@ type Events struct {
 	OnAppendEth1Data                         func(data *cltypes.Eth1Data) error
 	OnResetParticipation                     func(previousParticipation *solid.ParticipationBitList) error
 }
+
+func (b *BeaconState) HasEffectiveBalanceHook() bool {
+	return b.events.OnNewValidatorEffectiveBalance != nil
+}
