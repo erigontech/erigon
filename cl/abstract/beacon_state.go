@@ -40,6 +40,7 @@ type BeaconStateUpgradable interface {
 	UpgradeToFulu() error
 	UpgradeToGloas() error
 	UpgradeToHeze() error
+	UpgradeToIzar() error
 }
 
 type BeaconStateExtension interface {

@@ -25,10 +25,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-func TestUpgradeGenesisStateRejectsForkWithoutUpgrade(t *testing.T) {
-	require.ErrorContains(t, upgradeGenesisState(nil, clparams.GloasVersion, clparams.IzarVersion), "izar")
-}
-
 func TestStatesArchiveIsOffOnAPQNetwork(t *testing.T) {
 	config := clparams.CaplinConfig{ArchiveStates: true}
 	disableStatesArchiveAtPQ(&config, &clparams.MainnetBeaconConfig, log.New())

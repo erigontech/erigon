@@ -250,3 +250,15 @@ func TestPrecachePromotesLookaheadActiveValidatorsAtEpochBoundary(t *testing.T) 
 	require.True(t, ok)
 	require.Same(t, unsafe.SliceData(lookahead), unsafe.SliceData(main))
 }
+
+func TestPrecacheSkipsEpochsAcrossTheIzarUpgrade(t *testing.T) {
+	h := newBoundaryHead(t)
+	cfg := *h.cfg
+	cfg.IzarForkEpoch = h.epoch
+
+	_, ok := shuffleInputForEpoch(log.Root(), &cfg, h.freshHead(t), h.epoch)
+
+	require.False(t, ok)
+	_, cached := caches.ActiveValidatorsCacheGlobal.Get(h.epoch, h.blockRoot)
+	require.False(t, cached)
+}

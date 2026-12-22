@@ -812,7 +812,7 @@ type shuffleInput struct {
 func shuffleInputForEpoch(logger log.Logger, beaconConfig *clparams.BeaconChainConfig, b *state.CachingBeaconState, epoch uint64) (shuffleInput, bool) {
 	// Check if any action is needed
 	refSlot := ((epoch - 1) * b.BeaconConfig().SlotsPerEpoch) - 1
-	if epoch == 0 || refSlot >= b.Slot() {
+	if epoch == 0 || refSlot >= b.Slot() || caches.CrossesIzarUpgrade(beaconConfig, epoch) {
 		return shuffleInput{}, false
 	}
 	// Get the block root at the last slot before the previous epoch

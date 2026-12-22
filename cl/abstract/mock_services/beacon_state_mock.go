@@ -7006,6 +7006,44 @@ func (c *MockBeaconStateUpgradeToHezeCall) DoAndReturn(f func() error) *MockBeac
 	return c
 }
 
+// UpgradeToIzar mocks base method.
+func (m *MockBeaconState) UpgradeToIzar() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpgradeToIzar")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpgradeToIzar indicates an expected call of UpgradeToIzar.
+func (mr *MockBeaconStateMockRecorder) UpgradeToIzar() *MockBeaconStateUpgradeToIzarCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpgradeToIzar", reflect.TypeOf((*MockBeaconState)(nil).UpgradeToIzar))
+	return &MockBeaconStateUpgradeToIzarCall{Call: call}
+}
+
+// MockBeaconStateUpgradeToIzarCall wrap *gomock.Call
+type MockBeaconStateUpgradeToIzarCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateUpgradeToIzarCall) Return(arg0 error) *MockBeaconStateUpgradeToIzarCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateUpgradeToIzarCall) Do(f func() error) *MockBeaconStateUpgradeToIzarCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateUpgradeToIzarCall) DoAndReturn(f func() error) *MockBeaconStateUpgradeToIzarCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // ValidatorBalance mocks base method.
 func (m *MockBeaconState) ValidatorBalance(index int) (uint64, error) {
 	m.ctrl.T.Helper()

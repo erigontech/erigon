@@ -100,6 +100,25 @@ func TestUpgradeGenesisStateToHeze(t *testing.T) {
 	require.Equal(t, clparams.HezeVersion, genesisState.Version())
 }
 
+func TestUpgradeGenesisStateToIzar(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	genesisState := state.New(&cfg)
+	genesisState.SetVersion(clparams.HezeVersion)
+	registrations := solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit)
+	for i := range uint64(64) {
+		validator := solid.NewValidatorFromParameters(common.Bytes48{0xa0, byte(i)}, common.Hash{}, cfg.MinActivationBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+		require.NoError(t, genesisState.AddValidator(validator, cfg.MinActivationBalance))
+		registrations.Append(&solid.ValidatorPQRegistration{ValidatorIndex: i, PQData: common.Bytes80{0x10, byte(i)}, TargetIndex: i})
+	}
+	genesisState.SetValidatorPQRegistrations(registrations)
+
+	require.NoError(t, upgradeGenesisState(genesisState, clparams.HezeVersion, clparams.IzarVersion))
+	require.Equal(t, clparams.IzarVersion, genesisState.Version())
+	validator, err := genesisState.ValidatorForValidatorIndex(3)
+	require.NoError(t, err)
+	require.Equal(t, common.Bytes40{0x10, 3}, validator.XMSSPublicKey())
+}
+
 func TestUpgradeGenesisStateRejectsUnknownVersion(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	genesisState := state.New(&cfg)

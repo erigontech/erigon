@@ -1754,6 +1754,12 @@ func (imp *impl) ProcessSlots(s abstract.BeaconState, slot uint64) error {
 				return err
 			}
 		}
+
+		if state.Epoch(s) == beaconConfig.IzarForkEpoch {
+			if err := s.UpgradeToIzar(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

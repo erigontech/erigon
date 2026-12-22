@@ -47,6 +47,12 @@ type decisionRootCache interface {
 	Get(epoch uint64, root common.Hash) ([]uint32, bool)
 }
 
+// CrossesIzarUpgrade reports whether the decision roots of epoch come before the Izar upgrade while epoch
+// comes after it. The upgrade changes the registry, so a value cached under those roots does not hold.
+func CrossesIzarUpgrade(cfg *clparams.BeaconChainConfig, epoch uint64) bool {
+	return epoch >= cfg.IzarForkEpoch && epoch-cfg.IzarForkEpoch <= 1
+}
+
 func getByDecisionRoots(
 	cfg *clparams.BeaconChainConfig,
 	epoch uint64,
@@ -54,7 +60,7 @@ func getByDecisionRoots(
 	rootsAtSlot func(slot uint64) (blockRoot, stateRoot common.Hash, ok bool),
 	gate, acceptEmpty bool,
 ) ([]uint32, common.Hash, bool) {
-	if !gate || epoch < 2 {
+	if !gate || epoch < 2 || CrossesIzarUpgrade(cfg, epoch) {
 		return nil, common.Hash{}, false
 	}
 	blockRoot, stateRoot, ok := rootsAtSlot((epoch-1)*cfg.SlotsPerEpoch - 1)

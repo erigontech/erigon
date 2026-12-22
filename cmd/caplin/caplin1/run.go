@@ -156,9 +156,6 @@ func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
 // actualVersion to targetVersion. This is needed when the genesis tool produces SSZ at
 // an older fork (e.g. Fulu) but the beacon config expects a newer fork at epoch 0 (e.g. GLOAS).
 func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVersion) error {
-	if from < clparams.IzarVersion && to >= clparams.IzarVersion {
-		return fmt.Errorf("no genesis state upgrade to %s", clparams.IzarVersion)
-	}
 	for v := from + 1; v <= to; v++ {
 		switch v {
 		case clparams.AltairVersion:
@@ -191,6 +188,10 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 			}
 		case clparams.HezeVersion:
 			if err := s.UpgradeToHeze(); err != nil {
+				return err
+			}
+		case clparams.IzarVersion:
+			if err := s.UpgradeToIzar(); err != nil {
 				return err
 			}
 		default:
