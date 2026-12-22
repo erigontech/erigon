@@ -196,7 +196,7 @@ func ComputeBalanceWeightedSelection[T uint32 | uint64](
 	}
 
 	maxRandomValue := uint64(1<<16 - 1)
-	maxEffectiveBalance := s.BeaconConfig().MaxEffectiveBalanceElectra
+	maxEffectiveBalance := s.BeaconConfig().MaxEffectiveBalanceForVersion(s.Version())
 
 	// Stack-allocate the hash input buffer: 32-byte seed + 8-byte counter.
 	var buf [40]byte

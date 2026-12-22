@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 )
@@ -62,4 +63,41 @@ func TestComputeUnslashedBalanceWeightedSelectionFiltersSlashedValidators(t *tes
 	indices, err := shuffling.ComputeUnslashedBalanceWeightedSelection(s, []uint64{1, 2}, [32]byte{1}, 4, true)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{2, 2, 2, 2}, indices)
+}
+
+// The expected selections come from the pyspec compute_balance_weighted_selection of each fork.
+func TestComputeBalanceWeightedSelectionUsesTheForkMaxEffectiveBalance(t *testing.T) {
+	balances := []uint64{8192, 2048, 4096, 32, 8192, 1024, 64, 6000}
+	var seed [32]byte
+	for i := range seed {
+		seed[i] = byte(i)
+	}
+	for _, tc := range []struct {
+		version           clparams.StateVersion
+		shuffled, inOrder []uint64
+	}{
+		{clparams.HezeVersion, []uint64{1, 2, 7, 0, 4, 1, 2, 7, 0, 4, 1, 2, 7, 5, 0, 4}, []uint64{0, 1, 2, 4, 5, 7, 0, 1, 2, 3, 4, 5, 7, 0, 1, 2}},
+		{clparams.IzarVersion, []uint64{2, 0, 4, 7, 0, 4, 2, 7, 0, 4, 2, 0, 4, 7, 0, 4}, []uint64{0, 1, 2, 4, 5, 7, 0, 2, 4, 5, 0, 1, 4, 7, 0, 2}},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			s := raw.New(&clparams.MainnetBeaconConfig)
+			s.SetVersion(tc.version)
+			indices := make([]uint64, len(balances))
+			for i, balance := range balances {
+				v := solid.NewValidator()
+				if tc.version >= clparams.IzarVersion {
+					v = solid.NewValidatorPQ()
+				}
+				v.SetEffectiveBalance(balance * 1_000_000_000)
+				require.NoError(t, s.AddValidator(v, balance*1_000_000_000))
+				indices[i] = uint64(i)
+			}
+			shuffled, err := shuffling.ComputeBalanceWeightedSelection(s, indices, seed, 16, true)
+			require.NoError(t, err)
+			require.Equal(t, tc.shuffled, shuffled)
+			inOrder, err := shuffling.ComputeBalanceWeightedSelection(s, indices, seed, 16, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.inOrder, inOrder)
+		})
+	}
 }
