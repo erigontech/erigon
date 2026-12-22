@@ -325,6 +325,13 @@ func (e *Events) subscribe(ctx context.Context, o *EventsOptions) (*erigonrpc.Su
 			return
 		}
 		for {
+			// A subscriber kept behind never waits below, where the
+			// unsubscription is otherwise seen.
+			select {
+			case <-sub.Err():
+				return
+			default:
+			}
 			evs, oldest, wake := e.read(cursor, eventsRead)
 			if oldest > cursor {
 				// The subscriber fell behind what the stream keeps.

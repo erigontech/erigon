@@ -17,12 +17,14 @@
 package rpc_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -116,4 +118,72 @@ func TestEventsSubscription(t *testing.T) {
 	require.ErrorContains(t, err, "unknown level")
 	_, err = client.Subscribe(t.Context(), "eez", make(chan json.RawMessage), "events", &eezrpc.EventsOptions{After: &eezrpc.EventsAfter{Seq: 1}})
 	require.ErrorContains(t, err, "after.stream")
+}
+
+// TestEventsUnsubscribeBehind: a subscriber behind a busy stream that
+// unsubscribes gets at most the batch being written after the reply.
+func TestEventsUnsubscribeBehind(t *testing.T) {
+	logger := log.New()
+	logger.SetHandler(log.DiscardHandler())
+	api := eezrpc.NewAPI()
+	api.AttachEvents(eezrpc.TapEvents(logger))
+	url := listen(t, api, func(s *erigonrpc.Server) http.Handler {
+		return s.WebsocketHandler([]string{"*"}, nil, false, log.New())
+	})
+	conn, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(url, "http"), nil)
+	if err != nil && resp != nil {
+		resp.Body.Close()
+	}
+	require.NoError(t, err)
+	defer func() { _ = conn.CloseNow() }()
+	send := func(msg string) {
+		require.NoError(t, conn.Write(t.Context(), websocket.MessageText, []byte(msg)))
+	}
+	type message struct {
+		ID     *int            `json:"id"`
+		Result json.RawMessage `json:"result"`
+	}
+	// A read that times out closes the connection.
+	read := func(timeout time.Duration) (message, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		_, raw, err := conn.Read(ctx)
+		if err != nil {
+			return message{}, err
+		}
+		var m message
+		require.NoError(t, json.Unmarshal(raw, &m))
+		return m, nil
+	}
+	send(`{"jsonrpc":"2.0","id":1,"method":"eez_subscribe","params":["events"]}`)
+	reply, err := read(10 * time.Second)
+	require.NoError(t, err)
+	var id string
+	require.NoError(t, json.Unmarshal(reply.Result, &id))
+	_, err = read(10 * time.Second) // eez.stream.opened
+	require.NoError(t, err)
+
+	// More than the socket buffers hold, so the stream is still writing when
+	// the unsubscription arrives.
+	pad := strings.Repeat("x", 1024)
+	for n := range 16384 {
+		logger.Info("[eez] busy", "event", "eez.test.busy", "n", n, "pad", pad)
+	}
+	send(`{"jsonrpc":"2.0","id":2,"method":"eez_unsubscribe","params":["` + id + `"]}`)
+	for {
+		m, err := read(10 * time.Second)
+		require.NoError(t, err)
+		if m.ID != nil {
+			break
+		}
+	}
+	after := 0
+	for {
+		if _, err := read(time.Second); err != nil {
+			break
+		}
+		after++
+	}
+	// A subscription writes 256 events at most at once.
+	require.LessOrEqual(t, after, 256, "events after the unsubscription's reply")
 }
