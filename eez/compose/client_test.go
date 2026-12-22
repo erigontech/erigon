@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/seqsig"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/execution/types"
@@ -59,7 +60,8 @@ type following struct {
 	heads    chan *seqsig.VerifiedHead
 	requests chan Request
 	newest   *NewestTicket
-	// done has Follow's return.
+	// stop ends Follow, whose return done has.
+	stop context.CancelFunc
 	done chan error
 }
 
@@ -77,8 +79,9 @@ func followAt(t *testing.T, h *harness, url string, tlsConfig *tls.Config, c Con
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
 	f := &following{harness: h, client: client, heads: make(chan *seqsig.VerifiedHead, 8), requests: make(chan Request, 8), newest: NewNewestTicket(), done: make(chan error, 1)}
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
+	var ctx context.Context
+	ctx, f.stop = context.WithCancel(t.Context())
+	t.Cleanup(f.stop)
 	go func() { f.done <- client.Follow(ctx, f.heads, f.requests, f.newest) }()
 	return f
 }
@@ -120,6 +123,11 @@ func TestClientFollowsTheSequencer(t *testing.T) {
 	head := receive(t, f.heads)
 	require.Equal(t, chain[0].Hash(), head.Head.BlockHash)
 	require.Equal(t, chain[0].Hash(), head.Block.Hash())
+	link := f.client.Link()
+	require.Equal(t, LinkConnected, link.State)
+	require.Equal(t, h.addr, link.Target)
+	require.Equal(t, f.client.Instance(), link.Instance)
+	require.Nil(t, link.Ticket)
 	h.heads.sign(chain[1])
 	require.Equal(t, chain[1].Hash(), receive(t, f.heads).Head.BlockHash)
 
@@ -136,6 +144,9 @@ func TestClientFollowsTheSequencer(t *testing.T) {
 	require.Equal(t, chain[1].Time()+2, in.Ticket.GetTimestamp())
 	require.WithinDuration(t, issued.Add(time.Second), in.Deadline, 200*time.Millisecond)
 	id := in.Ticket.GetId()
+	taken := f.client.Link().Ticket
+	require.NotNil(t, taken)
+	require.Equal(t, TakenTicket{ID: id, Parent: chain[1].NumberU64(), Timestamp: chain[1].Time() + 2, Kind: "live", Taken: taken.Taken}, *taken)
 	reply, err := f.client.Submit(t.Context(), &composepb.Answer{TicketId: &id, SequencerInstance: in.Sequencer[:], Kind: &composepb.Answer_NotReady{NotReady: "test"}})
 	require.NoError(t, err)
 	require.NotNil(t, reply.GetAccepted())
@@ -180,7 +191,9 @@ func TestClientRefused(t *testing.T) {
 	h := signedHarness(t)
 	other := testConfig
 	other.L2BlockTimeMs++
-	require.ErrorIs(t, receive(t, follow(t, h, other, testSequencer).done), ErrRefused)
+	f := follow(t, h, other, testSequencer)
+	require.ErrorIs(t, receive(t, f.done), ErrRefused)
+	require.Equal(t, LinkRefused, f.client.Link().State)
 	require.ErrorIs(t, receive(t, follow(t, h, testConfig, common.Address{0xba}).done), ErrRefused)
 }
 
@@ -206,6 +219,48 @@ func TestClientRejectsHeadsOfAnotherSigner(t *testing.T) {
 	require.Equal(t, chain[2].Hash(), receive(t, f.heads).Head.BlockHash)
 }
 
+// TestClientLinkDuringAnOutage: the link is disconnected from the end of a
+// subscription through every retry.
+func TestClientLinkDuringAnOutage(t *testing.T) {
+	h := signedHarness(t)
+	client, err := NewClient("http://"+h.addr, nil, testConfig, testSequencer, testDomain, "test", log.New())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	events := testfixtures.CaptureEvents(&client.logger)
+	failures := func() int { return len(events.All("eez.composer.sequencer.disconnected")) }
+	require.Equal(t, LinkConnecting, client.Link().State)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- client.Follow(ctx, make(chan *seqsig.VerifiedHead, 8), make(chan Request, 8), NewNewestTicket())
+	}()
+	require.Eventually(t, client.connected, 5*time.Second, 5*time.Millisecond)
+	h.grpc.Stop()
+	require.Eventually(t, func() bool { return failures() == 1 }, 5*time.Second, time.Millisecond)
+	down := client.Link()
+	require.Equal(t, LinkDisconnected, down.State)
+	require.Eventually(t, func() bool {
+		require.Equal(t, down, client.Link())
+		return failures() == 3
+	}, 5*time.Second, time.Millisecond)
+	cancel()
+	require.ErrorIs(t, receive(t, done), context.Canceled)
+	require.Equal(t, down, client.Link())
+}
+
+// TestClientLinkEndsWithFollow: the link of a subscribed client is
+// disconnected once Follow has returned.
+func TestClientLinkEndsWithFollow(t *testing.T) {
+	f := follow(t, signedHarness(t), testConfig, testSequencer)
+	require.Eventually(t, f.client.connected, 5*time.Second, 5*time.Millisecond)
+	require.Equal(t, uint64(1), f.client.Peers())
+	f.stop()
+	require.ErrorIs(t, receive(t, f.done), context.Canceled)
+	require.Equal(t, LinkDisconnected, f.client.Link().State)
+	require.Zero(t, f.client.Peers())
+}
+
 // TestClientReconnectsWithinItsRetryBound: after a sequencer outage the
 // composer subscribes again within its own retry bound of the sequencer's
 // return, not on the connection's slower backoff.
@@ -226,6 +281,7 @@ func TestClientReconnectsWithinItsRetryBound(t *testing.T) {
 	go func() {
 		_ = client.Follow(ctx, make(chan *seqsig.VerifiedHead, 8), make(chan Request, 8), NewNewestTicket())
 	}()
+	require.Eventually(t, func() bool { return client.Link().State == LinkDisconnected }, 10*time.Second, 10*time.Millisecond)
 	time.Sleep(30 * time.Second)
 	back, err := new(net.ListenConfig).Listen(t.Context(), "tcp", addr)
 	require.NoError(t, err)
@@ -233,7 +289,7 @@ func TestClientReconnectsWithinItsRetryBound(t *testing.T) {
 	go func() { _ = g.Serve(back) }()
 	t.Cleanup(g.Stop)
 	start := time.Now()
-	require.Eventually(t, client.welcomed.Load, 150*time.Second, 20*time.Millisecond)
+	require.Eventually(t, client.connected, 150*time.Second, 20*time.Millisecond)
 	require.LessOrEqual(t, time.Since(start), reconnectMax+time.Second)
 }
 

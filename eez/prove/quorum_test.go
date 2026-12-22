@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove/provepb"
@@ -358,6 +359,28 @@ func TestQuorumGrace(t *testing.T) {
 	require.Equal(t, []common.Address{a.ps, b.ps, late.ps}, proofSystemsOf(atts))
 	require.Less(t, time.Since(begin), 2*time.Second, "the stuck member is cancelled")
 	require.True(t, slices.IsSortedFunc(atts, func(x, y Attestation) int { return x.ProofSystem.Cmp(y.ProofSystem) }))
+}
+
+// TestProverFailuresCounted: a window counts once against a member that
+// failed it, however often it was asked, and not against one cancelled once
+// the others met the threshold.
+func TestProverFailuresCounted(t *testing.T) {
+	a, b, foreign := newAttester(t, 0xa, 0, nil), newAttester(t, 0xb, 0, nil), newAttester(t, 0xc, 0, nil)
+	stuck, away := newAttester(t, 0xd, 5*time.Second, nil), newAttester(t, 0xe, 0, status.Error(codes.Unavailable, "warming up"))
+	q := &Quorum{Members: members(a, b, foreign, stuck), Register: registered(2, a, b, foreign, stuck), Grace: 200 * time.Millisecond}
+	foreign.vkey = common.Hash{0xff}
+	_, err := q.ProveBy(t.Context(), quorumWindow(t, a.ps, b.ps, foreign.ps, stuck.ps), time.Now().Add(10*time.Second), 0)
+	require.NoError(t, err)
+	_, err = away.member.Client.ProveBy(t.Context(), quorumWindow(t, away.ps), time.Now().Add(500*time.Millisecond), 0)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	calls, _ := away.p.last()
+	require.Greater(t, calls, 1)
+	for want, attesters := range [][]*attester{{a, b, stuck}, {foreign, away}} {
+		for _, m := range attesters {
+			failures := metrics.GetOrCreateCounter(fmt.Sprintf(`eez_prover_failures_total{attester=%q}`, m.signer))
+			require.Equal(t, uint64(want), failures.GetValueUint64(), "%x", m.ps)
+		}
+	}
 }
 
 // TestQuorumErrorStatus: the status of a failed quorum, whatever order the

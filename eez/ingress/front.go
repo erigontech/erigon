@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/execution/types"
@@ -208,7 +209,15 @@ func (f *Front) intercept(w http.ResponseWriter, ctx context.Context, req reques
 	}
 	hash, err := f.admit(ctx, params[0], tx)
 	if err != nil {
-		f.Logger.Warn("[eez] cross-chain transaction refused at the front", "event", "eez.ingress.refused", "direction", f.Direction, "err", err)
+		logged := []any{"event", "eez.ingress.refused", "direction", f.Direction, "hash", tx.Hash()}
+		if r, ok := errors.AsType[*refusal](err); ok {
+			metrics.GetOrCreateCounter(fmt.Sprintf(`eez_ingress_refused_total{direction=%q,reason=%q}`, f.Direction, r.reason)).Inc()
+			logged = append(logged, "reason", r.reason)
+			if r.sender != (common.Address{}) {
+				logged = append(logged, "sender", r.sender)
+			}
+		}
+		f.Logger.Warn("[eez] cross-chain transaction refused at the front", append(logged, "err", err)...)
 		reply(w, req.ID, nil, &rpcError{Code: codeServerError, Message: err.Error()})
 		return true
 	}
@@ -216,67 +225,110 @@ func (f *Front) intercept(w http.ResponseWriter, ctx context.Context, req reques
 	return true
 }
 
+// Reason is why a front refused a cross-chain transaction.
+type Reason string
+
+const (
+	RefusedEncoding     Reason = "encoding"      // not the canonical EIP-2718 envelope
+	RefusedTooLarge     Reason = "too_large"     // over the size the held pool takes
+	RefusedTxType       Reason = "tx_type"       // a type the fronts do not take
+	RefusedChainID      Reason = "chain_id"      // no source-chain id, or another's
+	RefusedGasCap       Reason = "gas_cap"       // a gas limit over the source chain's cap
+	RefusedCostOverflow Reason = "cost_overflow" // an upfront cost over 256 bits
+	RefusedSignature    Reason = "signature"     // a sender not recoverable
+	RefusedNoCode       Reason = "no_code"       // a target without code
+	RefusedFunds        Reason = "funds"         // a balance short of the sender's held transactions
+	RefusedNonce        Reason = "nonce"         // not the sender's next nonce
+	RefusedUnderpriced  Reason = "underpriced"   // a replacement not raising both fees enough
+	RefusedSenderFull   Reason = "sender_full"   // a sender at its limit
+	RefusedPoolFull     Reason = "pool_full"     // a held pool at its limit
+	RefusedPool         Reason = "pool"          // another refusal of the held pool
+	RefusedLookup       Reason = "lookup"        // the source chain not read, or not the front's
+)
+
+// Reasons are the values of Reason.
+var Reasons = []Reason{
+	RefusedEncoding, RefusedTooLarge, RefusedTxType, RefusedChainID, RefusedGasCap, RefusedCostOverflow, RefusedSignature, RefusedNoCode,
+	RefusedFunds, RefusedNonce, RefusedUnderpriced, RefusedSenderFull, RefusedPoolFull, RefusedPool, RefusedLookup,
+}
+
+// refusal is a transaction a front refuses, under the reason code its
+// eez.ingress.refused event names, and its sender once recovered.
+type refusal struct {
+	reason Reason
+	sender common.Address
+	err    error
+}
+
+func (r *refusal) Error() string { return r.err.Error() }
+func (r *refusal) Unwrap() error { return r.err }
+
 // admit holds tx, raw as received, when its envelope, sender and target can
 // make a cross-chain call.
 func (f *Front) admit(ctx context.Context, raw []byte, tx types.Transaction) (common.Hash, error) {
+	var sender common.Address
+	refuse := func(reason Reason, err error) (common.Hash, error) {
+		return common.Hash{}, &refusal{reason: reason, sender: sender, err: err}
+	}
 	// The hash the sender is answered is the transaction's.
 	var canonical bytes.Buffer
 	if err := tx.MarshalBinary(&canonical); err != nil || !bytes.Equal(canonical.Bytes(), raw) {
-		return common.Hash{}, errors.New("non-canonical transaction encoding: send the EIP-2718 envelope")
+		return refuse(RefusedEncoding, errors.New("non-canonical transaction encoding: send the EIP-2718 envelope"))
 	}
 	if len(raw) > composer.MaxHeldTxSize {
-		return common.Hash{}, fmt.Errorf("%w: %d bytes", composer.ErrHeldTooLarge, len(raw))
+		return refuse(RefusedTooLarge, fmt.Errorf("%w: %d bytes", composer.ErrHeldTooLarge, len(raw)))
 	}
 	switch tx.Type() {
 	case types.LegacyTxType, types.AccessListTxType, types.DynamicFeeTxType:
 	default:
-		return common.Hash{}, fmt.Errorf("unsupported transaction type %d: cross-chain fronts take legacy (EIP-155), EIP-2930 and EIP-1559 transactions", tx.Type())
+		return refuse(RefusedTxType, fmt.Errorf("unsupported transaction type %d: cross-chain fronts take legacy (EIP-155), EIP-2930 and EIP-1559 transactions", tx.Type()))
 	}
 	if !tx.Protected() {
-		return common.Hash{}, errors.New("missing source-chain id: replay-unprotected transactions are refused")
+		return refuse(RefusedChainID, errors.New("missing source-chain id: replay-unprotected transactions are refused"))
 	}
 	if id := tx.GetChainID(); !id.IsUint64() || id.Uint64() != f.ChainID {
-		return common.Hash{}, fmt.Errorf("wrong source-chain id %s for the %s front: expected %d", id, f.Direction, f.ChainID)
+		return refuse(RefusedChainID, fmt.Errorf("wrong source-chain id %s for the %s front: expected %d", id, f.Direction, f.ChainID))
 	}
 	gasCap, capped, err := f.GasCap()
 	if err != nil {
-		return common.Hash{}, fmt.Errorf("source-chain transaction gas limit lookup failed: %w", err)
+		return refuse(RefusedLookup, fmt.Errorf("source-chain transaction gas limit lookup failed: %w", err))
 	}
 	if capped && tx.GetGasLimit() > gasCap {
-		return common.Hash{}, fmt.Errorf("declared gas limit %d exceeds the transaction gas limit cap %d", tx.GetGasLimit(), gasCap)
+		return refuse(RefusedGasCap, fmt.Errorf("declared gas limit %d exceeds the transaction gas limit cap %d", tx.GetGasLimit(), gasCap))
 	}
 	cost, overflow := new(uint256.Int).MulOverflow(uint256.NewInt(tx.GetGasLimit()), tx.GetFeeCap())
 	if !overflow {
 		_, overflow = cost.AddOverflow(cost, tx.GetValue())
 	}
 	if overflow {
-		return common.Hash{}, errors.New("upfront cost overflows: value + gas limit × max fee")
+		return refuse(RefusedCostOverflow, errors.New("upfront cost overflows: value + gas limit × max fee"))
 	}
 	from, err := tx.Sender(*types.LatestSignerForChainID(tx.GetChainID()))
 	if err != nil {
-		return common.Hash{}, fmt.Errorf("signature recovery failed: %w", err)
+		return refuse(RefusedSignature, fmt.Errorf("signature recovery failed: %w", err))
 	}
-	sender, to := from.Value(), *tx.GetTo()
+	to := *tx.GetTo()
+	sender = from.Value()
 	if err := f.bind(ctx); err != nil {
-		return common.Hash{}, err
+		return refuse(RefusedLookup, err)
 	}
 	code, err := f.Source.Code(ctx, to)
 	if err != nil {
-		return common.Hash{}, fmt.Errorf("source-chain code lookup failed for target %s: %w", to, err)
+		return refuse(RefusedLookup, fmt.Errorf("source-chain code lookup failed for target %s: %w", to, err))
 	}
 	if len(code) == 0 {
-		return common.Hash{}, fmt.Errorf("target %s has no code on the source chain: a cross-chain call targets a deployed contract or proxy; create the proxy first (createCrossChainProxy on the manager) or use the bridge, then resubmit", to)
+		return refuse(RefusedNoCode, fmt.Errorf("target %s has no code on the source chain: a cross-chain call targets a deployed contract or proxy; create the proxy first (createCrossChainProxy on the manager) or use the bridge, then resubmit", to))
 	}
 	balance, err := f.Source.Balance(ctx, sender)
 	if err != nil {
-		return common.Hash{}, fmt.Errorf("source-chain balance lookup failed: %w", err)
+		return refuse(RefusedLookup, fmt.Errorf("source-chain balance lookup failed: %w", err))
 	}
 	if balance.Lt(cost) {
-		return common.Hash{}, fmt.Errorf("insufficient balance for %s: have %s, need %s (value + gas limit × max fee)", sender, balance, cost)
+		return refuse(RefusedFunds, fmt.Errorf("insufficient balance for %s: have %s, need %s (value + gas limit × max fee)", sender, balance, cost))
 	}
 	onChain, err := f.Source.PendingNonce(ctx, sender)
 	if err != nil {
-		return common.Hash{}, fmt.Errorf("source-chain nonce lookup failed: %w", err)
+		return refuse(RefusedLookup, fmt.Errorf("source-chain nonce lookup failed: %w", err))
 	}
 	h := &composer.Held{Raw: raw, Hash: crypto.Keccak256Hash(raw), Sender: sender, Nonce: tx.GetNonce(), Direction: f.Direction}
 	h.MaxFee.Set(tx.GetFeeCap())
@@ -284,16 +336,33 @@ func (f *Front) admit(ctx context.Context, raw []byte, tx types.Transaction) (co
 	h.Cost.Set(cost)
 	if err := f.Pool.PushFunded(h, onChain, balance); err != nil {
 		if funds, ok := errors.AsType[*composer.FundsError](err); ok {
-			return common.Hash{}, fmt.Errorf("insufficient balance for %s: have %s, need %s (value + gas limit × max fee of its held transactions)", sender, &funds.Balance, &funds.Need)
+			return refuse(RefusedFunds, fmt.Errorf("insufficient balance for %s: have %s, need %s (value + gas limit × max fee of its held transactions)", sender, &funds.Balance, &funds.Need))
 		}
 		if nonce, ok := errors.AsType[*composer.NonceError](err); ok {
-			return common.Hash{}, fmt.Errorf("invalid nonce %d for %s: expected next unreserved nonce %d (source-chain nonce %d)", h.Nonce, sender, nonce.Expected, nonce.OnChain)
+			return refuse(RefusedNonce, fmt.Errorf("invalid nonce %d for %s: expected next unreserved nonce %d (source-chain nonce %d)", h.Nonce, sender, nonce.Expected, nonce.OnChain))
 		}
-		return common.Hash{}, fmt.Errorf("for %s nonce %d: %w", sender, h.Nonce, err)
+		return refuse(poolReason(err), fmt.Errorf("for %s nonce %d: %w", sender, h.Nonce, err))
 	}
+	metrics.GetOrCreateCounter(fmt.Sprintf(`eez_ingress_held_total{direction=%q}`, f.Direction)).Inc()
 	f.Logger.Info("[eez] cross-chain transaction held for the next Sync slot", "event", "eez.ingress.held",
 		"hash", h.Hash, "sender", sender, "nonce", h.Nonce, "direction", f.Direction)
 	return h.Hash, nil
+}
+
+// poolReason is the reason code of a refusal of the held pool's.
+func poolReason(err error) Reason {
+	switch {
+	case errors.Is(err, composer.ErrHeldTooLarge):
+		return RefusedTooLarge
+	case errors.Is(err, composer.ErrHeldChainFull):
+		return RefusedSenderFull
+	case errors.Is(err, composer.ErrHeldPoolFull):
+		return RefusedPoolFull
+	}
+	if _, ok := errors.AsType[*composer.UnderpricedError](err); ok {
+		return RefusedUnderpriced
+	}
+	return RefusedPool
 }
 
 // bind checks once that the source chain is the one transactions are

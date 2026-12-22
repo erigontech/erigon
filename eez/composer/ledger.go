@@ -72,7 +72,7 @@ func (r Resolution) String() string {
 	case Failed:
 		return "failed"
 	case SettledPartial:
-		return "settled partially"
+		return "settled_partially"
 	case Dropped:
 		return "dropped"
 	}
@@ -85,6 +85,8 @@ type Posted[T any] struct {
 	Height uint64
 	// Post is the hash of the L1 transaction posting the batch.
 	Post common.Hash
+	// Target is the L1 block the posting was sent for, zero before it was.
+	Target uint64
 	// Terminal is the header of the batch's terminal block.
 	Terminal *types.Header
 	// Batch is the posted batch without its DA and proofs, which judging its
@@ -146,6 +148,34 @@ func (l *Ledger[T]) Begin(p Posted[T]) uint64 {
 	l.watches++
 	l.entries[p.Height] = &entry[T]{Posted: p, watch: l.watches}
 	return l.watches
+}
+
+// Tracked is a batch the ledger tracks.
+type Tracked struct {
+	Height, Target uint64
+	Post           common.Hash
+	Resolution     Resolution
+}
+
+// Tracked returns the batches tracked, by height.
+func (l *Ledger[T]) Tracked() []Tracked {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]Tracked, 0, len(l.entries))
+	for _, h := range l.heights(0, ^uint64(0)) {
+		e := l.entries[h]
+		out = append(out, Tracked{Height: e.Height, Target: e.Target, Post: e.Post, Resolution: e.resolution})
+	}
+	return out
+}
+
+// Sent records the L1 block the posting of watch was sent for.
+func (l *Ledger[T]) Sent(height uint64, post common.Hash, watch, block uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e := l.find(height, post); e != nil && e.watch == watch {
+		e.Target = block
+	}
 }
 
 // Blocking returns the lowest height above cursor, in any state: only
@@ -238,13 +268,17 @@ func (l *Ledger[T]) MarkFailed(height uint64, post common.Hash, slotSkipped bool
 }
 
 // Report records r, the verdict on post's batch of its watch watch, as the
-// Mark methods do; a watch older than the latest Repend began is stale.
-func (l *Ledger[T]) Report(height uint64, post common.Hash, watch uint64, r Resolution, slotSkipped bool) {
+// Mark methods do, and reports whether it holds: a watch of a batch rebuilt,
+// or older than the latest Repend began, is stale.
+func (l *Ledger[T]) Report(height uint64, post common.Hash, watch uint64, r Resolution, slotSkipped bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if e := l.find(height, post); e != nil && e.watch == watch {
-		e.mark(r, slotSkipped)
+	e := l.find(height, post)
+	if e == nil || e.watch != watch {
+		return false
 	}
+	e.mark(r, slotSkipped)
+	return true
 }
 
 // settled reports a batch L1 settled, whole or in part.

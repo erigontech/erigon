@@ -201,6 +201,10 @@ func (s *Settlement) Settlements(settlements func(from, to uint64) []deriver.Rec
 	s.settlements = settlements
 }
 
+// Batches returns the batches s tracks, from their sending until L1
+// finalizes them or recovery takes them, by height.
+func (s *Settlement) Batches() []Tracked { return s.ledger.Tracked() }
+
 // Close stops the observers and prevalidations.
 func (s *Settlement) Close() {
 	s.closeMu.Lock()
@@ -646,14 +650,19 @@ func (s *Settlement) send(kind emitKind, cursor uint64, terminal *types.Header, 
 			// Failing it would have the next posting take the following nonce
 			// from the same cursor while this one may still land; no builder
 			// accepted it, so its failure is not charged.
+			s.ledger.Sent(to, hash, watch, sent.Block)
+			postingSent(kind)
 			s.logger.Warn("[eez] batch may have been sent, watching it", "event", "eez.composer.batch.unsure", "to", to, "post", hash,
 				"l1Block", sent.Block, "err", err)
 		case err != nil:
 			// A bundle the builder refused may be refused for what it holds.
 			s.ledger.Report(to, hash, watch, Failed, !errors.Is(err, post.ErrBundleRefused))
+			postingNotSent()
 			s.logger.Warn("[eez] batch not sent", "event", "eez.composer.bundle.observe_failed", "to", to, "post", hash, "err", err)
 			return
 		default:
+			s.ledger.Sent(to, hash, watch, sent.Block)
+			postingSent(kind)
 			s.logger.Info("[eez] batch posted", "event", dispatched[kind], "from", cursor+1, "to", to, "post", hash,
 				"l1Block", sent.Block, "pinned", sent.Time != 0, "triggers", len(bundle)-1)
 		}
@@ -685,7 +694,9 @@ func (s *Settlement) observe(to uint64, hash common.Hash, watch uint64, batch *p
 		return
 	}
 	failed := verdict == Failed || verdict == Dropped
-	s.ledger.Report(to, hash, watch, verdict, failed && (free || s.missed(sent)))
+	if s.ledger.Report(to, hash, watch, verdict, failed && (free || s.missed(sent))) {
+		postingJudged(verdict)
+	}
 	lvl := log.LvlInfo
 	switch {
 	case verdict == SettledPartial:

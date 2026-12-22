@@ -22,6 +22,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/holiman/uint256"
 
@@ -145,7 +146,13 @@ type heldEntry struct {
 	block *seqsig.BlockID
 	// waiting: the last drain that read its sender's nonce found it passed.
 	waiting bool
+	// received is when the pool took it.
+	received time.Time
 }
+
+// queued reports whether e waits for a block, no block having taken it nor its
+// nonce passed.
+func (e *heldEntry) queued() bool { return e.block == nil && !e.waiting }
 
 // copied returns the transaction as the pool hands it out.
 func (e *heldEntry) copied() *Held {
@@ -195,6 +202,7 @@ func minReplacement(fee *uint256.Int) uint256.Int {
 // NewHeldPool returns an empty pool of the rollup whose chain canonical
 // reads.
 func NewHeldPool(canonical Canonical, logger log.Logger) *HeldPool {
+	heldGauges()
 	return &HeldPool{canonical: canonical, logger: logger, byHash: map[common.Hash]*heldEntry{}, slots: maxHeldSlots}
 }
 
@@ -273,8 +281,9 @@ func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 			return ErrHeldPoolFull
 		}
 		delete(p.byHash, old.Hash)
-		p.entries[at] = &heldEntry{Held: *tx}
+		p.entries[at] = &heldEntry{Held: *tx, received: time.Now()}
 		p.byHash[tx.Hash] = p.entries[at]
+		p.publish()
 		return nil
 	}
 	switch {
@@ -288,8 +297,9 @@ func (p *HeldPool) push(tx *Held, onChain uint64, balance *uint256.Int) error {
 	if err := p.funds(k, onChain, nil, tx, balance); err != nil {
 		return err
 	}
-	e := &heldEntry{Held: *tx}
+	e := &heldEntry{Held: *tx, received: time.Now()}
 	p.entries, p.byHash[tx.Hash] = append(p.entries, e), e
+	p.publish()
 	return nil
 }
 
@@ -324,7 +334,7 @@ func (p *HeldPool) fits(tx *Held, replaced *heldEntry) bool {
 		}
 		n := slotsOf(e.Raw)
 		all += n
-		if e.block == nil && !e.waiting {
+		if e.queued() {
 			open += n
 		}
 	}
@@ -468,6 +478,7 @@ func (p *HeldPool) Drain(stands func(seqsig.BlockID) bool, nonces func([]HeldCha
 			}
 		}
 	}
+	p.publish()
 	return d, nil
 }
 
@@ -481,6 +492,7 @@ func (p *HeldPool) RecordBlock(txs []*Held, block seqsig.BlockID) {
 			e.block, e.waiting = &block, false
 		}
 	}
+	p.publish()
 }
 
 // BuiltInto returns copies of the held transactions built into block, in
@@ -531,12 +543,12 @@ func (p *HeldPool) Charge(hash common.Hash, block seqsig.BlockID, exclusion bool
 }
 
 // Evict removes the held transaction hash with the later nonces of its
-// chain, and returns them. One built into a block other than charged, the
+// chain, counted for reason, and returns them. One built into a block other than charged, the
 // block whose failure evicts them, stays while that block stands or its
 // height cannot be read; so does all of the chain when hash is such a one.
 // charged is nil for an eviction no block decided. A hash no longer held
 // evicts nothing: its nonce leaves no gap.
-func (p *HeldPool) Evict(hash common.Hash, charged *seqsig.BlockID) []*Held {
+func (p *HeldPool) Evict(hash common.Hash, charged *seqsig.BlockID, reason exitReason) []*Held {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	root := p.byHash[hash]
@@ -571,6 +583,13 @@ func (p *HeldPool) Evict(hash common.Hash, charged *seqsig.BlockID) []*Held {
 		evicted = append(evicted, e.copied())
 		return true
 	})
+	behind := exitBehindEvicted
+	if reason == exitRefused {
+		behind = exitBehindRefused
+	}
+	exited(reason, 1)
+	exited(behind, len(evicted)-1)
+	p.publish()
 	return evicted
 }
 
@@ -635,41 +654,64 @@ type Swept struct {
 // has passed it, or the block it is built into is canonical at or below
 // finalizedL2. One nonces leaves out drops nothing.
 func (p *HeldPool) DropFinalized(finalizedL2 uint64, nonces func([]HeldChain) map[HeldChain]uint64) Swept {
-	asked, blocks := map[HeldChain]struct{}{}, map[seqsig.BlockID]bool{}
+	type read struct{ stands, gone bool }
+	asked, blocks := map[HeldChain]struct{}{}, map[seqsig.BlockID]read{}
 	p.mu.Lock()
 	for _, e := range p.entries {
 		asked[e.chain()] = struct{}{}
-		if e.block != nil && e.block.Number <= finalizedL2 {
-			blocks[*e.block] = false
+		if e.block != nil {
+			blocks[*e.block] = read{}
 		}
 	}
 	p.mu.Unlock()
 	next := nonces(slices.Collect(maps.Keys(asked)))
 	for b := range blocks {
-		blocks[b] = p.stands(b)
+		// A height that cannot be read leaves b neither standing nor gone.
+		hash, ok, err := p.canonical(b.Number)
+		stands := err == nil && ok && hash == b.Hash
+		blocks[b] = read{stands: stands, gone: err == nil && !stands}
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	// A block recorded after the reads is neither final nor gone.
+	final := func(e *heldEntry) bool {
+		return e.block != nil && e.block.Number <= finalizedL2 && blocks[*e.block].stands
+	}
+	gone := func(e *heldEntry) bool { return e.block != nil && blocks[*e.block].gone }
 	var s Swept
+	var dropped []*heldEntry
+	// spent counts those in no standing block this composer built: another
+	// transaction spent their nonce, or another composer's block carried them.
+	spent := 0
+	p.mu.Lock()
 	p.entries = slices.DeleteFunc(p.entries, func(e *heldEntry) bool {
 		// A finalized nonce stays past e's, whenever e was admitted.
-		final := e.block != nil && blocks[*e.block]
-		if !final && next[e.chain()] <= e.Nonce {
+		if !final(e) && next[e.chain()] <= e.Nonce {
 			return false
 		}
-		p.logger.Debug("[eez] held transaction dropped: its nonce or its block is final", "event", "eez.composer.held.dropped",
-			"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "inFinalBlock", final)
+		dropped = append(dropped, e)
 		delete(p.byHash, e.Hash)
 		if e.Direction == Inbound {
 			s.Inbound++
 		} else {
 			s.Outbound++
 		}
-		if final {
+		switch {
+		case final(e):
 			s.InFinalBlock++
+		case e.block == nil || gone(e):
+			spent++
 		}
 		return true
 	})
+	if len(dropped) > 0 {
+		exited(exitNonceSpent, spent)
+		p.publish()
+	}
+	p.mu.Unlock()
+	// Without the lock, which a sweep of a full pool would hold for long.
+	for _, e := range dropped {
+		p.logger.Debug("[eez] held transaction dropped: its nonce or its block is final", "event", "eez.composer.held.dropped",
+			"hash", e.Hash, "sender", e.Sender, "direction", e.Direction, "nonce", e.Nonce, "inFinalBlock", final(e))
+	}
 	return s
 }
 
@@ -680,6 +722,46 @@ func (p *HeldPool) Holds(hash common.Hash) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.byHash[hash] != nil
+}
+
+// HeldCount is what the pool holds of one direction: the transactions queued,
+// those in flight, built into a block or past their nonce and waiting for
+// finality, and when the oldest of either arrived, zero for none.
+type HeldCount struct {
+	Queued, InFlight int
+	Oldest           time.Time
+}
+
+// Count returns what the pool holds of each direction.
+func (p *HeldPool) Count() [2]HeldCount {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.count()
+}
+
+// publish sets the gauges to p's counts after a change; mu is held.
+func (p *HeldPool) publish() {
+	c, g := p.count(), heldGauges()
+	for d := range c {
+		g[d].queued.SetInt(c[d].Queued)
+		g[d].inFlight.SetInt(c[d].InFlight)
+	}
+}
+
+func (p *HeldPool) count() [2]HeldCount {
+	var out [2]HeldCount
+	for _, e := range p.entries {
+		c := &out[e.Direction]
+		if e.queued() {
+			c.Queued++
+		} else {
+			c.InFlight++
+		}
+		if c.Oldest.IsZero() || e.received.Before(c.Oldest) {
+			c.Oldest = e.received
+		}
+	}
+	return out
 }
 
 // Len is the number of held transactions.

@@ -41,6 +41,23 @@ func blocking(t *testing.T, l *Ledger[int], cursor uint64) uint64 {
 	return h
 }
 
+// TestLedgerTracked lists the batches by height with their targets and
+// resolutions.
+func TestLedgerTracked(t *testing.T) {
+	l := NewLedger[int]()
+	require.Empty(t, l.Tracked())
+	l.Begin(Posted[int]{Height: 20, Post: posting(0xb)})
+	watch := l.Begin(Posted[int]{Height: 10, Post: posting(0xa)})
+	l.Sent(10, posting(0xa), watch, 100)
+	l.Sent(10, posting(0xa), watch+1, 102)
+	l.Sent(20, posting(0xb), watch-1, 101)
+	l.MarkSettled(10, posting(0xa))
+	require.Equal(t, []Tracked{
+		{Height: 10, Target: 100, Post: posting(0xa), Resolution: Settled},
+		{Height: 20, Target: 101, Post: posting(0xb), Resolution: Pending},
+	}, l.Tracked())
+}
+
 func TestLedger(t *testing.T) {
 	t.Run("a settlement whose posting left L1 is pending again", func(t *testing.T) {
 		l := NewLedger[int]()
@@ -89,10 +106,10 @@ func TestLedger(t *testing.T) {
 		require.True(t, ok)
 		again := l.Begin(Posted[int]{Height: 10, Post: posting(0xa)})
 		require.NotEqual(t, first, again)
-		l.Report(10, posting(0xa), first, Failed, false)
+		require.False(t, l.Report(10, posting(0xa), first, Failed, false))
 		_, ok = l.TakeFailed(5)
 		require.False(t, ok, "the removed entry's watch is stale")
-		l.Report(10, posting(0xa), again, Failed, false)
+		require.True(t, l.Report(10, posting(0xa), again, Failed, false))
 		_, ok = l.TakeFailed(5)
 		require.True(t, ok)
 	})
@@ -103,11 +120,11 @@ func TestLedger(t *testing.T) {
 		watch, ok := l.Repend(10, posting(0xa))
 		require.True(t, ok)
 		require.NotEqual(t, first, watch)
-		l.Report(10, posting(0xa), first, Failed, false)
+		require.False(t, l.Report(10, posting(0xa), first, Failed, false))
 		require.Equal(t, uint64(10), blocking(t, l, 5))
 		_, ok = l.TakeFailed(5)
 		require.False(t, ok, "the first watch's verdict is stale")
-		l.Report(10, posting(0xa), watch, Failed, false)
+		require.True(t, l.Report(10, posting(0xa), watch, Failed, false))
 		_, ok = l.TakeFailed(5)
 		require.True(t, ok)
 	})

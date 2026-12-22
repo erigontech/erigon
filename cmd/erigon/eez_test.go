@@ -332,20 +332,20 @@ func TestSettlementRefusesNoComposeTime(t *testing.T) {
 	node, err := l1.DialRPC(t.Context(), cfg.Composer.L1, log.New())
 	require.NoError(t, err)
 	defer node.Close()
-	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, log.New())
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, nil, log.New())
 	require.ErrorIs(t, err, eez.ErrConfig)
 	require.ErrorIs(t, err, sequencer.ErrTiming)
 	require.ErrorContains(t, err, eez.SubmissionSlackFlag.Name)
 	require.ErrorContains(t, err, eez.ComposeTimeFlag.Name)
 	require.ErrorContains(t, err, "set the compose time to at least 300ms")
 	cfg.Composer.L1Front, cfg.Composer.ComposeListen = "", "127.0.0.1:0"
-	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, log.New())
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, nil, log.New())
 	require.ErrorIs(t, err, sequencer.ErrTiming, "the composer processes it serves would get no ticket either")
 	cfg.ComposeTime = 300 * time.Millisecond
-	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, log.New())
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, nil, log.New())
 	require.NotErrorIs(t, err, sequencer.ErrTiming)
 	cfg.ComposeTime, cfg.Composer.ComposeListen = 0, ""
-	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, log.New())
+	_, _, err = newSettlement(t.Context(), networks.Devnet.Config, nil, cfg, node, nil, nil, nil, nil, log.New())
 	require.NotErrorIs(t, err, sequencer.ErrTiming)
 }
 

@@ -64,6 +64,7 @@ func (r *Remote) Build(ctx context.Context, kind sequencer.Kind, parent *types.H
 		return nil, err
 	}
 	if taken != nil {
+		timeAnswer(kindName(t), started)
 		r.logger.Info("[eez] composer's block taken", "event", "eez.sequencer.ticket.answered", "ticket", t.GetId(), "kind", kindName(t),
 			"composer", taken.name, "number", taken.answer.block.NumberU64(), "hash", taken.answer.block.Hash(),
 			"elapsedMs", time.Since(started).Milliseconds(), "ranToDeadline", s.ranToDeadline, "bytes", taken.answer.bytes)

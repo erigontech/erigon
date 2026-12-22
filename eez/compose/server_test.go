@@ -123,6 +123,7 @@ var testConfig = Config{
 
 type harness struct {
 	addr   string
+	grpc   *grpc.Server
 	server *Server
 	remote *Remote
 	heads  *testHeads
@@ -191,9 +192,9 @@ func newHarnessOf(t *testing.T, signer common.Address) *harness {
 	lis, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	h.addr = lis.Addr().String()
-	g := h.server.GRPC(nil)
-	go func() { _ = g.Serve(lis) }()
-	t.Cleanup(g.Stop)
+	h.grpc = h.server.GRPC(nil)
+	go func() { _ = h.grpc.Serve(lis) }()
+	t.Cleanup(h.grpc.Stop)
 	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })

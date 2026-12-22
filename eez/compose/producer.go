@@ -46,6 +46,9 @@ const (
 type RichComposer interface {
 	// Ticket answers t, a rich Sync ticket, within its time left.
 	Ticket(ctx context.Context, t *composepb.Ticket) *composepb.Answer
+	// Declined takes a, the producer's own answer to t, a rich Sync ticket
+	// it did not pass to Ticket.
+	Declined(t *composepb.Ticket, a *composepb.Answer)
 	// Outcome and Dispose charge held transactions as the sequencer's frames
 	// say, never while a ticket is answered.
 	Outcome(o *composepb.Outcome)
@@ -332,13 +335,21 @@ func (p *Producer) compose(ctx context.Context, in *ticketIn, ready <-chan time.
 func (p *Producer) notReady(in *ticketIn, reason string) {
 	p.logger.Warn("[eez] not ready for the ticket", "event", "eez.composer.ticket.not_ready",
 		"ticket", in.Ticket.GetId(), "kind", kindName(in.Ticket), "parent", in.Ticket.GetParent().GetNumber(), "reason", reason)
-	p.answer(in, &composepb.Answer{Kind: &composepb.Answer_NotReady{NotReady: reason}}, nil)
+	p.decline(in, &composepb.Answer{Kind: &composepb.Answer_NotReady{NotReady: reason}})
 }
 
 func (p *Producer) failed(in *ticketIn, err error) {
 	p.logger.Warn("[eez] could not build the ticket's block", "event", "eez.composer.ticket.failed",
 		"ticket", in.Ticket.GetId(), "kind", kindName(in.Ticket), "parent", in.Ticket.GetParent().GetNumber(), "err", err)
-	p.answer(in, &composepb.Answer{Kind: &composepb.Answer_Failed{Failed: err.Error()}}, nil)
+	p.decline(in, &composepb.Answer{Kind: &composepb.Answer_Failed{Failed: err.Error()}})
+}
+
+// decline answers in with a, no block.
+func (p *Producer) decline(in *ticketIn, a *composepb.Answer) {
+	if in.Ticket.GetSync() != nil {
+		p.cfg.Composer.Declined(in.Ticket, a)
+	}
+	p.answer(in, a, nil)
 }
 
 // answer sends a, in's answer, on a goroutine of its own, which hands the

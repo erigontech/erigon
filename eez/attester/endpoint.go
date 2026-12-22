@@ -130,7 +130,7 @@ func (g *guarded) ProveStream(stream provepb.Prover_ProveStreamServer) error {
 	id, name := identify(stream.Context())
 	ctx, a, err := g.clients.admit(stream.Context(), id, name, time.Now())
 	if err != nil {
-		rejections(status.Code(err)).Inc()
+		g.svc.reject(status.Code(err))
 		g.svc.logger.Debug("[eez] stream refused", "event", "eez.proof_signer.stream_refused", "client", name, "err", err)
 		return err
 	}

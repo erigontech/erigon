@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/eez/compose/composepb"
+	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/sequencer"
 	"github.com/erigontech/erigon/eez/systemtx"
@@ -145,6 +146,7 @@ func rich(c *testComposer, t *testing.T, tk *composepb.Ticket, r *composepb.Rich
 func TestRichTicketHoldsTheBest(t *testing.T) { overEachTransport(t, testRichTicketHoldsTheBest) }
 
 func testRichTicketHoldsTheBest(t *testing.T, h *harness) {
+	events := testfixtures.CaptureEvents(&h.remote.logger)
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	a, b := h.composer(t, 1), h.composer(t, 2)
@@ -154,6 +156,9 @@ func testRichTicketHoldsTheBest(t *testing.T, h *harness) {
 	require.NotNil(t, rich(b, t, b.ticket(t), heavy).GetAccepted())
 	got := answered(t, out).GetRich()
 	require.Equal(t, heavy.GetBlock(), got.GetBlock())
+	held := events.Last("eez.sequencer.ticket.answered")
+	require.Equal(t, "sync", held["kind"])
+	require.IsType(t, int64(0), held["elapsedMs"])
 	require.Empty(t, h.imported, "the settlement imports it")
 
 	post := common.Hash{0x9}
@@ -253,6 +258,7 @@ func testRichNotPostedStrikes(t *testing.T, h *harness) {
 func TestRichTicketWithoutABlock(t *testing.T) { overEachTransport(t, testRichTicketWithoutABlock) }
 
 func testRichTicketWithoutABlock(t *testing.T, h *harness) {
+	events := testfixtures.CaptureEvents(&h.remote.logger)
 	parent := testChain(1)[0]
 	h.heads.sign(parent)
 	c := h.composer(t, 1)
@@ -260,6 +266,9 @@ func testRichTicketWithoutABlock(t *testing.T, h *harness) {
 	out := h.asked(t, parent)
 	c.submit(t, c.ticket(t), &composepb.Answer{Kind: &composepb.Answer_Nothing{Nothing: &composepb.Unit{}}})
 	require.NotNil(t, answered(t, out).GetNothing())
+	nothing := events.Last("eez.sequencer.ticket.answered")
+	require.Equal(t, "nothing", nothing["answer"])
+	require.IsType(t, int64(0), nothing["elapsedMs"])
 
 	out = h.asked(t, parent)
 	c.submit(t, c.ticket(t), &composepb.Answer{Kind: &composepb.Answer_Failed{Failed: "no L1 node"}})

@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/eez/compose/composepb"
 	"github.com/erigontech/erigon/eez/deriver"
 	"github.com/erigontech/erigon/eez/follower"
@@ -696,16 +697,19 @@ func TestComposerChunkReadsOnce(t *testing.T) {
 }
 
 // TestComposerWatchesAnUnsureSend: a posting whose send failed without an
-// answer may have reached L1: it holds the gate while the node has it, and
-// fails once the node has lost it.
+// answer may have reached L1: it counts as sent, for its L1 block, holds the
+// gate while the node has it, and fails once the node has lost it.
 func TestComposerWatchesAnUnsureSend(t *testing.T) {
 	node := &rolling{}
 	node.head.Store(99)
 	node.has.Store(true)
 	h := newHarness(t, newTestChain(t, 12), 12, node)
 	h.poster.fail(fmt.Errorf("%w: connection reset", post.ErrUnsure))
+	sent := counterValue(`eez_poster_sent_total{kind="anchor"}`)
 	h.slot(t, 8, 50, sequencer.ModeSteady)
 	require.Eventually(t, func() bool { return node.asked.Load() > 20 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, sent+1, counterValue(`eez_poster_sent_total{kind="anchor"}`))
+	require.Equal(t, uint64(99), h.c.Batches()[0].Target, "the block the poster sent it for")
 	r, ok := h.resolution(8)
 	require.True(t, ok)
 	require.Equal(t, Pending, r)
@@ -1768,6 +1772,8 @@ func TestComposerDisposesOfItsOwnSettlementQuietly(t *testing.T) {
 	h.requireDisposed(t, common.Hash{0xf})
 }
 
+func counterValue(name string) uint64 { return metrics.GetOrCreateCounter(name).GetValueUint64() }
+
 // TestComposerEvents: a slot logs its invocation, and each posting its kind
 // as dispatched and its verdict as observed.
 func TestComposerEvents(t *testing.T) {
@@ -1775,11 +1781,20 @@ func TestComposerEvents(t *testing.T) {
 		chain := newTestChain(t, 8)
 		h := newHarness(t, chain, 8, newLanding(t, chain.blocks[8].Hash()))
 		lines := captureLogs(&h.c.logger)
+		sent, settled := counterValue(`eez_poster_sent_total{kind="anchor"}`), counterValue(`eez_poster_verdicts_total{verdict="settled"}`)
 		h.slot(t, 8, 50, sequencer.ModeSteady)
 		require.Eventually(t, func() bool { r, _ := h.resolution(8); return r == Settled }, 5*time.Second, time.Millisecond)
 		h.c.Close()
+		require.Equal(t, sent+1, counterValue(`eez_poster_sent_total{kind="anchor"}`))
+		require.Equal(t, settled+1, counterValue(`eez_poster_verdicts_total{verdict="settled"}`))
+		batches := h.c.Batches()
+		require.Len(t, batches, 1)
+		require.Equal(t, uint64(8), batches[0].Height)
+		require.Equal(t, Settled, batches[0].Resolution)
+		require.NotZero(t, batches[0].Target)
 		out := lines.String()
 		require.Regexp(t, `event=eez.composer.sync_slot.invoked .*mode=steady`, out)
+		require.Regexp(t, fmt.Sprintf(`event=eez.composer.phase1.bundle.dispatched .*l1Block=%d `, batches[0].Target), out)
 		require.Regexp(t, `event=eez.composer.phase1.bundle.dispatched .*to=8`, out)
 		require.Regexp(t, `INFO.*event=eez.composer.bundle.observed .*verdict=settled`, out)
 	})

@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/eez/protocol"
 	"github.com/erigontech/erigon/eez/prove/provepb"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -303,6 +304,7 @@ func (c *Client) attempt(ctx context.Context, w *Window, start time.Time) ([]byt
 	if got != want {
 		return nil, fmt.Errorf("%w: signed %x, the batch's public inputs hash is %x", ErrAttestation, got, want)
 	}
+	metrics.GetOrCreateHistogram(fmt.Sprintf(`eez_prover_attest_seconds{attester=%q}`, c.attester)).ObserveDuration(began)
 	c.log().Info("[eez] prover attested the window", "event", "eez.prover_client.attested", "from", w.From, "to", w.To, "sent", sent, "elapsed", time.Since(began))
 	return proof.Proof, nil
 }
@@ -369,7 +371,11 @@ var ErrTooLate = errors.New("too late to start a proof request")
 // request can start by start. Each request has per, or with per zero what is
 // left before start, and starts its proof, the Finalize, by start.
 func (c *Client) ProveBy(ctx context.Context, w *Window, start time.Time, per time.Duration) ([]byte, error) {
-	return retry(ctx, start, per, func(ctx context.Context) ([]byte, error) { return c.attempt(ctx, w, start) })
+	proof, err := retry(ctx, start, per, func(ctx context.Context) ([]byte, error) { return c.attempt(ctx, w, start) })
+	if err != nil && (charged(err) || errors.Is(err, ErrAttestation)) {
+		metrics.GetOrCreateCounter(fmt.Sprintf(`eez_prover_failures_total{attester=%q}`, c.attester)).Inc()
+	}
+	return proof, err
 }
 
 // Charged reports a failure of a request its composition answers for: a

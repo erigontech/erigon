@@ -298,7 +298,7 @@ func (f *crossFixture) compose(t *testing.T) *effects {
 // composeOn composes a Sync block on parent, the window settled from cursor.
 func (f *crossFixture) composeOn(t *testing.T, cursor uint64, parent *types.Header) *effects {
 	t.Helper()
-	fx, err := f.c.compose(t.Context(), cursor, parent, l1Parent, targetTime, f.budget())
+	fx, err := f.c.compose(t.Context(), 1, cursor, parent, l1Parent, targetTime, f.budget())
 	require.NoError(t, err)
 	return fx
 }
@@ -452,9 +452,13 @@ func (f *crossFixture) holdOn(t *testing.T, nonce, onChain uint64, to common.Add
 func TestComposeDeliversAHeldCall(t *testing.T) {
 	f := newCrossFixture(t)
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
+	events := testfixtures.CaptureEvents(&f.c.logger)
 	fx := f.compose(t)
 	require.NotNil(t, fx)
 	require.Equal(t, []*Held{trigger}, fx.held)
+	built := events.Last("eez.composer.sync_slot.built")
+	require.Equal(t, uint64(1), built["ticket"])
+	require.Equal(t, []common.Hash{trigger.Hash}, built["heldTxs"])
 	require.Equal(t, l1Parent.Hash, fx.anchor)
 	require.Len(t, fx.deliveries, 1)
 	require.Len(t, fx.txs, 1)
@@ -491,7 +495,7 @@ func TestComposeRefuses(t *testing.T) {
 		sync := f.w.sync.Header()
 		for name, fail := range map[string]*error{"its nonces": &f.l1.failed, "its state": &f.l1.unviewed} {
 			*fail = down
-			fx, err := f.c.compose(t.Context(), sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget())
+			fx, err := f.c.compose(t.Context(), 1, sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget())
 			require.ErrorIs(t, err, down, name)
 			require.Nil(t, fx, name)
 			require.Equal(t, []*Held{trigger}, all(f.pool), name)
@@ -564,7 +568,7 @@ func TestComposeStopsAtItsDeadline(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	sync := f.w.sync.Header()
-	fx, err := f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget())
+	fx, err := f.c.compose(ctx, 1, sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget())
 	require.NoError(t, err)
 	require.Nil(t, fx)
 	require.Equal(t, []*Held{trigger}, all(f.pool))
@@ -583,21 +587,27 @@ func TestComposeDropsALateComposition(t *testing.T) {
 	poison.key = key
 	poison.hold(t, 0, unproxied, nil)
 	next := f.hold(t, 1, f.call.Source, f.call.Data)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	left := 300 * time.Millisecond
+	tk := c.syncTicket(&emission{cursor: 204, target: post.Target{Block: 101, Time: ts}}, chain.syncParent(f), ts, l1Parent, left)
 	// The deadline passes as the poison one is evicted, after the first
 	// composed.
+	var late map[string]any
 	l := log.New()
 	l.SetHandler(onLog(func(r *log.Record) {
 		if strings.Contains(r.Msg, "cannot compose, evicted") {
-			cancel()
+			time.Sleep(left + 200*time.Millisecond)
+		}
+		if ctx := testfixtures.LogContext(r); ctx["event"] == "eez.composer.compose.late" {
+			late = ctx
 		}
 	}))
 	f.c.logger = l
-	sync := f.w.sync.Header()
-	fx, err := f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget())
-	require.NoError(t, err)
-	require.Nil(t, fx)
+	require.NotNil(t, f.c.Ticket(t.Context(), tk).GetNothing())
+	require.Equal(t, SlotLate, f.c.Status().SyncSlot.Outcome)
+	require.Equal(t, tk.GetId(), late["ticket"])
+	require.Equal(t, 1, late["composed"])
 	require.Equal(t, []*Held{first, next}, all(f.pool))
 }
 
@@ -1392,8 +1402,10 @@ func TestComposeOutboundRefuses(t *testing.T) {
 			var buf bytes.Buffer
 			f.c.logger = log.New()
 			f.c.logger.SetHandler(log.StreamHandler(&buf, log.TerminalFormatNoColor()))
+			before := exits("cannot_compose", "behind_evicted")
 			require.Nil(t, f.compose(t))
 			require.Contains(t, buf.String(), c.err)
+			require.Equal(t, []uint64{before[0] + 1, before[1] + 1}, exits("cannot_compose", "behind_evicted"))
 			require.Equal(t, 1, strings.Count(buf.String(), "event=eez.composer.cc_compose.poison_eviction_completed"), "evicted once, with its chain")
 			require.Zero(t, f.pool.Len())
 		})
@@ -1435,7 +1447,7 @@ func TestComposeOutboundPastTheDeadlineWaits(t *testing.T) {
 	}
 	h := f.holdOut(t, 0, outboundProxies[1], 7, nil)
 	sync := f.w.sync.Header()
-	fx, err := f.c.compose(ctx, sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget())
+	fx, err := f.c.compose(ctx, 1, sync.Number.Uint64(), sync, l1Parent, targetTime, f.budget())
 	require.NoError(t, err)
 	require.Nil(t, fx)
 	require.Equal(t, []*Held{h}, all(f.pool), "not evicted")
@@ -2099,6 +2111,8 @@ func TestTicketBudgetBoundsTheDrain(t *testing.T) {
 	require.NotNil(t, rich)
 	require.Len(t, rich.GetTxs(), 1)
 	require.Equal(t, first.Hash[:], rich.GetTxs()[0].GetHash())
+	slot := f.c.Status().SyncSlot
+	require.Equal(t, SyncSlot{Number: chain.syncParent(f).Number.Uint64() + 1, Time: ts, Ticket: tk.GetId(), Outcome: SlotBuilt, Held: 1, Answered: slot.Answered}, *slot)
 	require.NotNil(t, built(f.pool, first))
 	require.Nil(t, built(f.pool, second))
 }
@@ -2119,7 +2133,21 @@ func TestTicketAnswers(t *testing.T) {
 	best := f.c.x.L1Head
 	down := func(context.Context) (*l1.Header, error) { return nil, errDown }
 	f.c.x.L1Head = down
+	require.Nil(t, f.c.Status().SyncSlot)
+	outcomes := func() (n [5]uint64) {
+		for i, o := range []SlotOutcome{SlotBuilt, SlotNothing, SlotLate, SlotFailed, SlotNotReady} {
+			n[i] = counterValue(fmt.Sprintf(`eez_composer_sync_slots_total{outcome=%q}`, o))
+		}
+		return n
+	}
+	before := outcomes()
 	require.NotNil(t, f.c.Ticket(t.Context(), sync()).GetNothing(), "an empty pool")
+	require.Equal(t, SlotNothing, f.c.Status().SyncSlot.Outcome)
+	short := sync()
+	none := uint64(0)
+	short.TimeLeftMs = &none
+	require.NotNil(t, f.c.Ticket(t.Context(), short).GetNothing())
+	require.Equal(t, SlotNothing, f.c.Status().SyncSlot.Outcome, "nothing composed to be late")
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	f.pool.RecordBlock([]*Held{trigger}, seqsig.BlockID{Number: 208, Hash: chain[208].Hash()})
 	require.NotNil(t, f.c.Ticket(t.Context(), sync()).GetNothing(), "its block stands")
@@ -2131,9 +2159,11 @@ func TestTicketAnswers(t *testing.T) {
 	live := sync()
 	live.Kind = &composepb.Ticket_Live{Live: &composepb.Unit{}}
 	require.NotEmpty(t, f.c.Ticket(t.Context(), live).GetFailed())
+	require.Equal(t, SlotFailed, f.c.Status().SyncSlot.Outcome)
 	other := sync()
 	other.Parent.Hash = []byte{0xe}
 	require.NotEmpty(t, f.c.Ticket(t.Context(), other).GetNotReady())
+	require.Equal(t, SlotNotReady, f.c.Status().SyncSlot.Outcome)
 	require.Contains(t, lines.String(), "event=eez.composer.drain.parent_not_canonical")
 	unread := sync()
 	above := uint64(300)
@@ -2144,6 +2174,27 @@ func TestTicketAnswers(t *testing.T) {
 	require.NotNil(t, rich, "built into a block that does not stand")
 	answered := blockOf(rich)
 	require.Equal(t, &answered, built(f.pool, trigger))
+	require.Equal(t, [5]uint64{before[0] + 1, before[1] + 3, before[2], before[3] + 3, before[4] + 1}, outcomes())
+}
+
+// TestDeclinedTicketRecorded: a rich Sync ticket the producer answered in
+// the composer's place is the latest slot, with its outcome.
+func TestDeclinedTicketRecorded(t *testing.T) {
+	f := newCrossFixture(t)
+	c, _, _, chain := f.poster(t, nil)
+	ts := f.w.sync.Time()
+	tk := c.syncTicket(&emission{cursor: 204, target: post.Target{Block: 101, Time: ts}}, chain.syncParent(f), ts, l1Parent, time.Minute)
+	for outcome, a := range map[SlotOutcome]*composepb.Answer{
+		SlotNotReady: {Kind: &composepb.Answer_NotReady{NotReady: "the parent was not adopted in time"}},
+		SlotFailed:   {Kind: &composepb.Answer_Failed{Failed: errDown.Error()}},
+	} {
+		series := fmt.Sprintf(`eez_composer_sync_slots_total{outcome=%q}`, outcome)
+		before := counterValue(series)
+		f.c.Declined(tk, a)
+		slot := f.c.Status().SyncSlot
+		require.Equal(t, SyncSlot{Number: chain.syncParent(f).Number.Uint64() + 1, Time: ts, Ticket: tk.GetId(), Outcome: outcome, Answered: slot.Answered}, *slot)
+		require.Equal(t, before+1, counterValue(series))
+	}
 }
 
 // TestTicketPrefixes: with Prefixes an answer names its Sync block's prefixes,
@@ -2364,7 +2415,7 @@ func TestComposedSyncBlockWithAFailedDelivery(t *testing.T) {
 	trigger := f.hold(t, 0, f.call.Source, f.call.Data)
 	c, prover, _, chain := f.poster(t, nil)
 	ts := f.w.sync.Time()
-	fx, err := f.c.compose(t.Context(), 204, chain.syncParent(f), l1Parent, ts, c.budget())
+	fx, err := f.c.compose(t.Context(), 1, 204, chain.syncParent(f), l1Parent, ts, c.budget())
 	require.NoError(t, err)
 	require.NotNil(t, fx)
 	// The same delivery claiming another output reverts.

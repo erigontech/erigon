@@ -24,12 +24,14 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/eez/internal/testfixtures"
 	"github.com/erigontech/erigon/eez/seqsig"
 )
 
@@ -180,6 +182,34 @@ func TestHeldPoolReplacement(t *testing.T) {
 	})
 }
 
+// TestHeldPoolCount: each direction counts the transactions queued, those in
+// flight, built into a block or past their nonce, and the arrival of the
+// oldest.
+func TestHeldPoolCount(t *testing.T) {
+	p := poolOn()
+	require.Equal(t, [2]HeldCount{}, p.Count())
+	a, b := addr(7), addr(8)
+	before := time.Now()
+	push(t, p, held(a, 0, Inbound, 1), 0)
+	after := time.Now()
+	push(t, p, held(a, 1, Inbound, 2), 0)
+	push(t, p, held(b, 0, Inbound, 3), 0)
+	push(t, p, held(a, 0, Outbound, 4), 0)
+	p.RecordBlock(all(p)[:1], at(5, 0x55))
+	_, err := p.Drain(func(seqsig.BlockID) bool { return true }, func(chains []HeldChain) (map[HeldChain]uint64, error) {
+		return map[HeldChain]uint64{{a, Inbound}: 1, {b, Inbound}: 1, {a, Outbound}: 0}, nil
+	})
+	require.NoError(t, err)
+	got := p.Count()
+	require.Equal(t, [2]int{1, 2}, [2]int{got[Inbound].Queued, got[Inbound].InFlight})
+	require.Equal(t, [2]int{1, 0}, [2]int{got[Outbound].Queued, got[Outbound].InFlight})
+	require.False(t, got[Inbound].Oldest.Before(before) || got[Inbound].Oldest.After(after))
+	g := heldGauges()
+	require.Equal(t, []float64{1, 2, 1, 0}, []float64{g[Inbound].queued.GetValue(), g[Inbound].inFlight.GetValue(), g[Outbound].queued.GetValue(), g[Outbound].inFlight.GetValue()})
+	p.Evict(common.Hash{1}, nil, exitCannotCompose)
+	require.Equal(t, []float64{0, 1}, []float64{g[Inbound].queued.GetValue(), g[Inbound].inFlight.GetValue()})
+}
+
 // TestHeldPoolReplacementKeepsItsPlace: a replacement takes its predecessor's
 // place in admission order.
 func TestHeldPoolReplacementKeepsItsPlace(t *testing.T) {
@@ -229,11 +259,11 @@ func TestHeldPoolEviction(t *testing.T) {
 		}
 		p.RecordBlock([]*Held{{Hash: common.Hash{5}}}, at(5, 0x55))
 		p.RecordBlock([]*Held{{Hash: common.Hash{2}}}, at(6, 0x66))
-		require.Equal(t, []common.Hash{{2}, {6}}, hashesOf(p.Evict(common.Hash{2}, nil)))
+		require.Equal(t, []common.Hash{{2}, {6}}, hashesOf(p.Evict(common.Hash{2}, nil, exitCannotCompose)))
 		require.Equal(t, []common.Hash{{1}, {3}, {4}, {5}}, hashesOf(all(p)))
 		push(t, p, held(b, 1, Inbound, 7), 0)
 		push(t, p, held(b, 0, Inbound, 8), 0)
-		require.Empty(t, p.Evict(common.Hash{4}, nil), "replaced")
+		require.Empty(t, p.Evict(common.Hash{4}, nil, exitCannotCompose), "replaced")
 		require.Equal(t, []common.Hash{{1}, {3}, {8}, {5}, {7}}, hashesOf(all(p)))
 	})
 	t.Run("an unread block is spared", func(t *testing.T) {
@@ -241,7 +271,7 @@ func TestHeldPoolEviction(t *testing.T) {
 		push(t, p, held(a, 0, Inbound, 1), 0)
 		push(t, p, held(a, 1, Inbound, 2), 0)
 		p.RecordBlock([]*Held{{Hash: common.Hash{2}}}, at(6, 0x66))
-		require.Equal(t, []common.Hash{{1}}, hashesOf(p.Evict(common.Hash{1}, nil)))
+		require.Equal(t, []common.Hash{{1}}, hashesOf(p.Evict(common.Hash{1}, nil, exitCannotCompose)))
 		require.Equal(t, []common.Hash{{2}}, hashesOf(all(p)))
 	})
 	t.Run("one spared keeps its later nonces", func(t *testing.T) {
@@ -249,10 +279,10 @@ func TestHeldPoolEviction(t *testing.T) {
 		push(t, p, held(a, 0, Inbound, 1), 0)
 		push(t, p, held(a, 1, Inbound, 2), 0)
 		p.RecordBlock([]*Held{{Hash: common.Hash{1}}}, at(5, 0x55))
-		require.Empty(t, p.Evict(common.Hash{1}, nil))
+		require.Empty(t, p.Evict(common.Hash{1}, nil, exitCannotCompose))
 		require.Equal(t, 2, p.Len())
 		block := at(5, 0x55)
-		require.Len(t, p.Evict(common.Hash{1}, &block), 2, "the block charged")
+		require.Len(t, p.Evict(common.Hash{1}, &block, exitCannotCompose), 2, "the block charged")
 	})
 }
 
@@ -376,27 +406,52 @@ func TestHeldPoolCharge(t *testing.T) {
 
 // TestHeldPoolDropFinalized: the sweep drops a transaction whose block stands
 // at or below the finalized block though its nonce has not passed, and one
-// whose finalized nonce has; it keeps one whose block stands above it, one
-// whose height holds another block and one whose nonce cannot be read.
+// whose finalized nonce has, counted spent if it is in no block or its block
+// is read not to stand, as before a drain; it keeps one whose block stands
+// above it, one whose height holds another block and one whose nonce cannot
+// be read.
 func TestHeldPoolDropFinalized(t *testing.T) {
 	p := poolOn(at(5, 0x55), at(6, 0x66))
+	stands := p.canonical
+	p.canonical = func(n uint64) (common.Hash, bool, error) {
+		if n == 7 {
+			return common.Hash{}, false, errors.New("unread")
+		}
+		return stands(n)
+	}
 	final, above, off, passed, unread := held(addr(1), 0, Inbound, 1), held(addr(2), 0, Outbound, 2), held(addr(3), 0, Inbound, 3), held(addr(4), 0, Outbound, 4), held(addr(5), 0, Inbound, 5)
-	for _, tx := range []*Held{final, above, off, passed, unread} {
+	orphaned, spent := held(addr(6), 0, Outbound, 6), held(addr(7), 0, Inbound, 7)
+	unreadHeight, emptyHeight := held(addr(8), 0, Outbound, 8), held(addr(9), 0, Inbound, 9)
+	for _, tx := range []*Held{final, above, off, passed, unread, orphaned, spent, unreadHeight, emptyHeight} {
 		push(t, p, tx, 0)
 	}
 	p.RecordBlock([]*Held{final}, at(5, 0x55))
-	p.RecordBlock([]*Held{above}, at(6, 0x66))
+	p.RecordBlock([]*Held{above, spent}, at(6, 0x66))
 	p.RecordBlock([]*Held{off}, at(5, 0xee))
+	p.RecordBlock([]*Held{orphaned}, at(6, 0xee))
+	p.RecordBlock([]*Held{unreadHeight}, at(7, 0x77))
+	p.RecordBlock([]*Held{emptyHeight}, at(8, 0x88))
+	logged := map[any]any{}
+	p.logger = log.New()
+	p.logger.SetHandler(onLog(func(r *log.Record) {
+		require.True(t, p.mu.TryLock(), "logged under the pool's lock")
+		p.mu.Unlock()
+		ctx := testfixtures.LogContext(r)
+		logged[ctx["hash"]] = ctx["inFinalBlock"]
+	}))
+	before := exits("nonce_spent")[0]
 	swept := dropFinalized(p, 5, func(k HeldChain) (uint64, bool) {
 		switch k.Sender {
-		case passed.Sender:
+		case passed.Sender, orphaned.Sender, spent.Sender, unreadHeight.Sender, emptyHeight.Sender:
 			return 1, true
 		case unread.Sender:
 			return 0, false
 		}
 		return 0, true
 	})
-	require.Equal(t, Swept{Inbound: 1, Outbound: 1, InFinalBlock: 1}, swept)
+	require.Equal(t, Swept{Inbound: 3, Outbound: 3, InFinalBlock: 1}, swept)
+	require.Equal(t, before+3, exits("nonce_spent")[0], "not the one whose block's height cannot be read")
+	require.Equal(t, map[any]any{final.Hash: true, passed.Hash: false, orphaned.Hash: false, spent.Hash: false, unreadHeight.Hash: false, emptyHeight.Hash: false}, logged)
 	require.Equal(t, []common.Hash{above.Hash, off.Hash, unread.Hash}, hashesOf(all(p)))
 	require.True(t, p.Holds(above.Hash))
 	require.False(t, p.Holds(passed.Hash))
@@ -590,7 +645,7 @@ func TestHeldPoolInvariants(t *testing.T) {
 				}
 				tx := txs[r.IntN(len(txs))]
 				if r.IntN(3) > 0 {
-					for _, e := range p.Evict(tx.Hash, built(p, tx)) {
+					for _, e := range p.Evict(tx.Hash, built(p, tx), exitCannotCompose) {
 						delete(live, e.Hash)
 					}
 					break
@@ -645,4 +700,22 @@ func TestHeldPoolPushesConcurrently(t *testing.T) {
 	wg.Wait()
 	require.NoError(t, errors.Join(errs...))
 	require.Len(t, drain(t, p, on(), nonces(0)).Usable, len(errs))
+}
+
+// TestHeldGaugesAfterConcurrentPushes: the gauges end at the pool's counts,
+// whatever the order the pushes return in.
+func TestHeldGaugesAfterConcurrentPushes(t *testing.T) {
+	for round := range 500 {
+		p := poolOn()
+		var wg sync.WaitGroup
+		for h := byte(1); h <= 64; h++ {
+			wg.Go(func() {
+				if err := p.Push(held(addr(h), 0, Inbound, h), 0); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		require.Equal(t, float64(64), heldGauges()[Inbound].queued.GetValue(), "round %d", round)
+	}
 }

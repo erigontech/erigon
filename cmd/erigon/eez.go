@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/eez"
 	"github.com/erigontech/erigon/eez/announce"
+	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/compose"
 	"github.com/erigontech/erigon/eez/composer"
 	"github.com/erigontech/erigon/eez/config"
@@ -353,8 +354,8 @@ const registrationTimeout = 5 * time.Second
 // newSettlement returns the settlement of the blocks of chain, whose
 // witnesses are in witnesses, from the derivation state of f, under the
 // rollup's engine, through the L1 node node; stop ends it once the sequencer
-// has stopped.
-func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, cfg *eez.SequencerConfig, node l1.Node, chain *deriver.ExecChain, witnesses *witness.Store, f *follower.Follower, logger log.Logger) (s *composer.Settlement, stop func(), err error) {
+// has stopped. own is the attester of this node, nil when cfg names none.
+func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.Engine, cfg *eez.SequencerConfig, node l1.Node, chain *deriver.ExecChain, witnesses *witness.Store, f *follower.Follower, own *attester.Service, logger log.Logger) (s *composer.Settlement, stop func(), err error) {
 	c := cfg.Composer
 	l2 := chainConfig.L2.(*config.L2Config)
 	timing := sequencerTiming(l2, cfg)
@@ -386,11 +387,7 @@ func newSettlement(ctx context.Context, chainConfig *chain.Config, engine rules.
 		// The key each attestation is checked under is the manager's, read per batch.
 		var client *prove.Client
 		if a.Own() {
-			service, err := newAttester(ctx, chainConfig, c.OwnAttester, node, logger)
-			if err != nil {
-				return nil, nil, err
-			}
-			client = prove.NewInProcess(service.InProcess(), a.Address, common.Hash{})
+			client = prove.NewInProcess(own.InProcess(), a.Address, common.Hash{})
 			logger.Warn("[eez] this node attests the batches it composes: its attester replays and checks them, but is not independent of it",
 				"event", "eez.composer.attestation.own_member", "attester", a.Address, "proofSystem", a.ProofSystem)
 		} else if client, err = prove.Dial(a.URL, a.Address, common.Hash{}, c.AttestersTLS); err != nil {
@@ -942,9 +939,11 @@ func startFollower(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Con
 	}
 	if c := cfg.Composer; c != nil {
 		held := newHeldPool(ctx, chain, logger)
-		if fronts, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, c, l1Node, l1RPC, l2Node, backend, held, chain, f, l1Moved, logger); err != nil {
+		var comp *composer.Composer
+		if fronts, comp, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, c, l1Node, l1RPC, l2Node, backend, held, chain, f, l1Moved, logger); err != nil {
 			return nil, err
 		}
+		api.AttachComposer(comp, process.Client())
 		limitPool(backend.TxPool(), processBudget(chainConfig.L2.(*config.L2Config), c), held.Holds, chain.Refusals())
 		logger.Info("[eez] composer process mode", "sequencer", c.Sequencer, "mutualTLS", c.SequencerTLS != nil, "instance", process.Client().Instance(), "name", c.Name,
 			"feeRecipient", c.FeeRecipient, "maxGas", c.MaxGas, "l1Front", c.L1Front, "l2Front", c.L2Front)
@@ -968,10 +967,18 @@ func startFollower(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Con
 		var builder sequencer.BlockBuilder
 		var held func(common.Hash) bool
 		if c := cfg.Sequencer.Composer; c != nil {
-			if settlement, stopSettlement, err = newSettlement(ctx, chainConfig, engine, cfg.Sequencer, l1Node, chain, witnesses, f, logger); err != nil {
+			var own *attester.Service
+			if c.OwnAttester != nil {
+				if own, err = newAttester(ctx, chainConfig, c.OwnAttester, l1Node, logger); err != nil {
+					return nil, err
+				}
+				api.AttachAttester(own)
+			}
+			if settlement, stopSettlement, err = newSettlement(ctx, chainConfig, engine, cfg.Sequencer, l1Node, chain, witnesses, f, own, logger); err != nil {
 				return nil, err
 			}
 			slots = settlement
+			api.AttachSettlement(settlement)
 			capture.OnRecorded(settlement.Prevalidate)
 			settlement.ImportWith(func(ctx context.Context, block *types.Block) error {
 				return f.Import(ctx, block, func(blockTx kv.TemporalTx, parentState kv.TemporalGetter) error {
@@ -994,9 +1001,11 @@ func startFollower(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Con
 					held = pool.Holds
 					process = compose.NewProcess(compose.NewLocalClient(server, "in-process", logger), 0, func(error) { go stop.Close() }, logger)
 					own := &eez.ComposerProcessConfig{Fronts: c.Fronts, FeeRecipient: cfg.Sequencer.FeeRecipient, MaxGas: c.MaxGas}
-					if fronts, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, own, l1Node, l1RPC, l2Node, backend, pool, chain, f, l1Moved, logger); err != nil {
+					var comp *composer.Composer
+					if fronts, comp, stopComposer, err = buildProcess(ctx, process, chainConfig, engine, own, l1Node, l1RPC, l2Node, backend, pool, chain, f, l1Moved, logger); err != nil {
 						return nil, err
 					}
+					api.AttachComposer(comp, nil)
 				}
 			}
 		}
@@ -1048,7 +1057,7 @@ func startFollower(ctx context.Context, n *node.ErigonNode, nodeCfg *nodecfg.Con
 	}
 	if cfg.Sequencer != nil && cfg.Sequencer.Composer != nil {
 		if c := cfg.Sequencer.Composer; c.OwnAttester != nil && c.OwnAttester.Endpoint != nil {
-			n.RegisterLifecycle(newAttesterServer(ctx, chainConfig, c.OwnAttester, l1Node, logger))
+			n.RegisterLifecycle(newAttesterServer(ctx, chainConfig, c.OwnAttester, l1Node, api, logger))
 		}
 	}
 	if signer != nil {

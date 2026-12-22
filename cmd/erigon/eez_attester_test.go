@@ -35,12 +35,14 @@ import (
 	"github.com/erigontech/erigon/eez/l1"
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/prove/provepb"
+	eezrpc "github.com/erigontech/erigon/eez/rpc"
 	"github.com/erigontech/erigon/rpc"
 )
 
 // TestAttesterServer: the listener of this node's attester serves another
 // composer's session from the node's start to its stop, and an address in
-// use, another L1 or a wrong key keeps the node from starting.
+// use, another L1 or a wrong key keeps the node from starting. The API
+// reports on it together with the attester of this node's composer.
 func TestAttesterServer(t *testing.T) {
 	eez.Register()
 	chainConfig := networks.Devnet.Config
@@ -52,13 +54,14 @@ func TestAttesterServer(t *testing.T) {
 	addr := taken.Addr().String()
 	endpoint, err := attester.NewEndpoint(attester.EndpointConfig{Listen: addr, Admission: attester.DefaultAdmission})
 	require.NoError(t, err)
+	api := eezrpc.NewAPI()
 	server := func(l1ChainID uint64, address common.Address) *attesterServer {
 		server, _, err := serveEth([]rpc.API{{Namespace: "eth", Service: &chainService{id: l1ChainID}}}, &httpcfg.HttpCfg{}, "http.api", log.New())
 		require.NoError(t, err)
 		node := l1.DialInProc(t.Context(), server, log.New())
 		t.Cleanup(node.Close)
 		own := &eez.OwnAttester{Attester: eez.Attester{Address: address, ProofSystem: common.Address{1}}, Key: key, VKey: common.Hash{2}, Endpoint: endpoint}
-		return newAttesterServer(t.Context(), chainConfig, own, node, log.New())
+		return newAttesterServer(t.Context(), chainConfig, own, node, api, log.New())
 	}
 	signer := crypto.PubkeyToAddress(key.PublicKey)
 	require.ErrorContains(t, server(l2.L1ChainID, signer).Start(), addr, "in use")
@@ -67,6 +70,11 @@ func TestAttesterServer(t *testing.T) {
 	require.ErrorIs(t, server(l2.L1ChainID, common.Address{3}).Start(), eez.ErrConfig)
 
 	s := server(l2.L1ChainID, signer)
+	_, err = api.AttesterStatus(t.Context())
+	require.ErrorIs(t, err, eezrpc.ErrNoAttester)
+	own, err := s.service(t.Context())
+	require.NoError(t, err)
+	api.AttachAttester(own)
 	require.NoError(t, s.Start())
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
@@ -78,6 +86,10 @@ func TestAttesterServer(t *testing.T) {
 	r, err := stream.Recv()
 	require.NoError(t, err)
 	require.NotNil(t, r.GetReady(), "%v", r)
+	status, err := api.AttesterStatus(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, &signer, status.Attester)
+	require.Equal(t, eezrpc.AttesterSessions{Bound: 1}, status.Sessions)
 	require.NoError(t, conn.Close())
 	stopped := make(chan error, 1)
 	go func() { stopped <- s.Stop() }()

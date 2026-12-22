@@ -64,25 +64,25 @@ func dialSequencer(ctx context.Context, chainConfig *chain.Config, chain *derive
 // buildProcess has p build its blocks on f from the pool of backend and
 // compose the effects of the transactions held under engine, for the
 // sequencer of c, this node's own when c names none. It returns the fronts of
-// c taking the cross-chain transactions, and the composer's stop. node, l1RPC
+// c taking the cross-chain transactions, the composer and its stop. node, l1RPC
 // and l2Node are newComposer's.
-func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Config, engine rules.Engine, c *eez.ComposerProcessConfig, node l1.Node, l1RPC http.Handler, l2Node localNode, backend *eth.Ethereum, held *composer.HeldPool, chain *deriver.ExecChain, f *follower.Follower, l1Moved <-chan struct{}, logger log.Logger) ([]front, func(), error) {
+func buildProcess(ctx context.Context, p *compose.Process, chainConfig *chain.Config, engine rules.Engine, c *eez.ComposerProcessConfig, node l1.Node, l1RPC http.Handler, l2Node localNode, backend *eth.Ethereum, held *composer.HeldPool, chain *deriver.ExecChain, f *follower.Follower, l1Moved <-chan struct{}, logger log.Logger) ([]front, *composer.Composer, func(), error) {
 	pool := backend.TxPool()
 	if pool == nil {
-		return nil, nil, errors.New("the composer needs the txpool")
+		return nil, nil, nil, errors.New("the composer needs the txpool")
 	}
 	proposer, err := sequencer.NewProposer(chainConfig, sequencer.ProposerConfig{
 		FeeRecipient: c.FeeRecipient, DABudget: processBudget(chainConfig.L2.(*config.L2Config), c), Held: held.Holds, Refused: chain.Refusals().Refuses,
 	}, f, pool, logger)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
+		return nil, nil, nil, fmt.Errorf("%w: %w", eez.ErrConfig, err)
 	}
 	comp, fronts, stop, err := newComposer(ctx, chainConfig, engine, c.Fronts, node, l1RPC, l2Node, proposer.Inputs, f, chain, held, l1Moved, c.Sequencer != "", logger)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	p.Produce(compose.ProducerConfig{Header: chain.HeaderByHash, Propose: proposer.Propose, Composer: comp, Refuse: chain.Refusals().Refuse})
-	return fronts, stop, nil
+	return fronts, comp, stop, nil
 }
 
 // processBudget is the DA budget of a block of the composer process of c:

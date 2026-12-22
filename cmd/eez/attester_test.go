@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -36,6 +37,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -50,6 +52,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/freeport"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/eez/attester"
 	"github.com/erigontech/erigon/eez/config"
@@ -59,6 +62,8 @@ import (
 	"github.com/erigontech/erigon/eez/networks"
 	"github.com/erigontech/erigon/eez/prove"
 	"github.com/erigontech/erigon/eez/prove/provepb"
+	eezrpc "github.com/erigontech/erigon/eez/rpc"
+	erigonrpc "github.com/erigontech/erigon/rpc"
 )
 
 // devnetAttesterKey is Hardhat development account 1, the eez-rollup0
@@ -264,6 +269,66 @@ func TestAttesterServes(t *testing.T) {
 		require.NoError(t, self.Signal(syscall.SIGTERM))
 	}
 	require.NoError(t, <-done)
+}
+
+// TestAttesterServesStatus: with --rpc the command serves eez_attesterStatus
+// over HTTP and the event stream over WebSocket.
+func TestAttesterServesStatus(t *testing.T) {
+	addr, rpcAddr := freeAddr(t), freeAddr(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	args := attesterArgs(t, 0o600, "--attester.address", devnetAttesterAddr, "--listen", addr, "--rpc", rpcAddr)
+	done := make(chan error, 1)
+	go func() { done <- attesterApp(runAttester).Run(ctx, args) }()
+	defer func() {
+		cancel()
+		require.NoError(t, <-done)
+	}()
+	client, err := erigonrpc.DialContext(ctx, "http://"+rpcAddr, log.New())
+	require.NoError(t, err)
+	defer client.Close()
+	var status eezrpc.AttesterStatus
+	require.Eventually(t, func() bool { return client.CallContext(ctx, &status, "eez_attesterStatus") == nil }, 10*time.Second, 50*time.Millisecond)
+	require.Equal(t, common.HexToAddress("0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512"), status.ProofSystem)
+	require.Equal(t, common.HexToAddress(devnetAttesterAddr), *status.Attester)
+	require.Equal(t, hexutil.Uint64(1), status.RollupID)
+	require.False(t, status.Shadow)
+	require.Nil(t, status.LastWindow)
+
+	ws, err := erigonrpc.DialWebsocket(ctx, "ws://"+rpcAddr, "", log.New())
+	require.NoError(t, err)
+	defer ws.Close()
+	events := make(chan json.RawMessage, 16)
+	sub, err := ws.Subscribe(ctx, "eez", events, "events", &eezrpc.EventsOptions{After: &eezrpc.EventsAfter{}, Events: []string{"eez.proof_signer."}})
+	require.NoError(t, err)
+	defer sub.Unsubscribe()
+	var names []string
+	for len(names) < 2 {
+		select {
+		case raw := <-events:
+			var ev struct{ Event string }
+			require.NoError(t, json.Unmarshal(raw, &ev))
+			names = append(names, ev.Event)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("events %v", names)
+		}
+	}
+	require.Equal(t, []string{"eez.stream.opened", "eez.proof_signer.listening"}, names)
+	// A page whose name was made to resolve to the listener is refused.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+rpcAddr, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eez_attesterStatus"}`))
+	require.NoError(t, err)
+	req.Host = "example.com"
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+	require.Equal(t, http.StatusForbidden, res.StatusCode)
+}
+
+// TestAttesterRPCAddress: the JSON-RPC server listens on loopback only.
+func TestAttesterRPCAddress(t *testing.T) {
+	for _, addr := range []string{"0.0.0.0:0", ":0", "[::]:0", "192.0.2.1:0", "127.0.0.1"} {
+		require.ErrorContains(t, serveRPC(t.Context(), addr, eezrpc.NewAPI(), log.New()), "--rpc: ", addr)
+	}
 }
 
 // pemCert writes to dir name.pem and name.key, a certificate for 127.0.0.1
