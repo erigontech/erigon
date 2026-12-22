@@ -10,17 +10,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func runSuiteTest(t *testing.T) ([]byte, error) {
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), "ERIGON_SPECTEST_CHILD="+t.Name())
+	return cmd.CombinedOutput()
+}
+
 func TestRunCasesReadsFixture(t *testing.T) {
+	if os.Getenv("ERIGON_SPECTEST_CHILD") != t.Name() {
+		output, err := runSuiteTest(t)
+		require.NoError(t, err, "%s", output)
+		return
+	}
+
 	root := fstest.MapFS{
 		"mainnet/gloas/fork/fork/pyspec_tests/case/meta.yaml": {Data: []byte("value: 42")},
 	}
+	var data []byte
+	t.Cleanup(func() { require.Equal(t, "value: 42", string(data)) })
 	app := Appendix{}
 	app.Add("fork").WithFn("fork", func(t *testing.T, root fs.FS, c TestCase) error {
 		require.Equal(t, "case", c.CaseName)
-		data, err := fs.ReadFile(root, "meta.yaml")
-		require.NoError(t, err)
-		require.Equal(t, "value: 42", string(data))
-		return nil
+		var err error
+		data, err = fs.ReadFile(root, "meta.yaml")
+		return err
 	})
 	RunCases(t, app, nil, root)
 }
@@ -51,7 +64,7 @@ func TestReadTestCasesMissingRoot(t *testing.T) {
 }
 
 func TestRunCasesFailsOnUnregisteredRunnerOrHandler(t *testing.T) {
-	if os.Getenv("ERIGON_SPECTEST_UNREGISTERED_RUNNER_OR_HANDLER_CHILD") == "1" {
+	if os.Getenv("ERIGON_SPECTEST_CHILD") == t.Name() {
 		fsys := fstest.MapFS{
 			"mainnet/gloas/networking/gossip_unregistered/pyspec_tests/case/meta.yaml": {},
 			"mainnet/gloas/unregistered_runner/handler/pyspec_tests/case/meta.yaml":    {},
@@ -60,9 +73,7 @@ func TestRunCasesFailsOnUnregisteredRunnerOrHandler(t *testing.T) {
 		return
 	}
 
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunCasesFailsOnUnregisteredRunnerOrHandler$")
-	cmd.Env = append(os.Environ(), "ERIGON_SPECTEST_UNREGISTERED_RUNNER_OR_HANDLER_CHILD=1")
-	output, err := cmd.CombinedOutput()
+	output, err := runSuiteTest(t)
 	require.Error(t, err)
 	require.Contains(t, string(output), "handler not found: networking/gossip_unregistered")
 	require.Contains(t, string(output), "runner not found: unregistered_runner")
