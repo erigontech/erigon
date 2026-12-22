@@ -900,8 +900,9 @@ var ErrAttemptToDeleteNonDeprecatedBucket = errors.New("only buckets from dbutil
 //DbGcSelfPnlMergeVolume = metrics.NewCounter(`db_gc_pnl{phase="self_merge_volume"}`)               //nolint
 //DbGcSelfPnlMergeCalls  = metrics.NewCounter(`db_gc_pnl{phase="slef_merge_calls"}`)                //nolint
 
-// ErrReadTxLimitExceeded is returned by BeginRo when the read-tx semaphore is full and no slot is
-// available for a new concurrent read transaction. The RPC layer remaps this to HTTP 503 / JSON-RPC -32005.
+// ErrReadTxLimitExceeded is returned by a non-blocking BeginRo that gets no read-tx permit: the limit
+// is reached, another caller waits, or a free permit moved between shards during the scan.
+// The RPC layer remaps this to HTTP 503 / JSON-RPC -32005.
 var ErrReadTxLimitExceeded = errors.New("read-tx limit exceeded: too many concurrent read transactions")
 
 // ErrPrefetchIncomplete reports a batch prefetch that stopped with key lookups still pending.
@@ -915,8 +916,8 @@ var ErrInMemHistoryDisabled = errors.New("GetAsOf called on TemporalMemBatch wit
 type nonBlockingAcquireKey struct{}
 
 // WithNonBlockingAcquire tags ctx to request fail-fast semaphore acquisition in BeginRo.
-// When set, BeginRo uses TryAcquire and returns ErrReadTxLimitExceeded immediately if the
-// read-tx semaphore is full, instead of blocking until a slot is available.
+// When set, BeginRo uses TryAcquire and returns ErrReadTxLimitExceeded immediately if it gets
+// no read-tx permit, instead of blocking until one is free.
 func WithNonBlockingAcquire(ctx context.Context) context.Context {
 	return context.WithValue(ctx, nonBlockingAcquireKey{}, struct{}{})
 }
