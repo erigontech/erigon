@@ -18,6 +18,7 @@ package statechange
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -56,35 +57,37 @@ func TestProcessEpochWarmRootMatchesColdRoot(t *testing.T) {
 
 func TestEpochRegistryAndSlashingCandidates(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.FuluVersion} {
-		t.Run(version.String(), func(t *testing.T) {
-			s := newRewardsTestState(t, 32_771)
-			upgradeTo(t, s, version)
-			cfg := s.BeaconConfig()
-			s.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: state.PreviousEpoch(s)})
-			for _, i := range []int{63, 64, 8192, 32_770} {
-				require.NoError(t, s.SetValidatorSlashed(i, true))
-				require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(i, state.Epoch(s)+cfg.EpochsPerSlashingsVector/2))
-			}
-			require.NoError(t, s.SetSlashingSegmentAt(1, cfg.MinActivationBalance*1024))
-			require.NoError(t, s.SetActivationEligibilityEpochForValidatorAtIndex(4, cfg.FarFutureEpoch))
-			require.NoError(t, s.SetActivationEpochForValidatorAtIndex(4, cfg.FarFutureEpoch))
-			require.NoError(t, s.SetEffectiveBalanceForValidatorAtIndex(5, cfg.EjectionBalance))
-			require.NoError(t, s.SetActivationEpochForValidatorAtIndex(6, cfg.FarFutureEpoch))
-			require.NoError(t, s.InitBeaconState())
-			full, err := s.Copy()
-			require.NoError(t, err)
-			full.SetEvents(raw.Events{OnNewValidatorActivationEpoch: func(int, uint64) error { return nil }})
-			require.Nil(t, epochCandidates(full))
-			require.NotNil(t, epochCandidates(s))
-			require.NoError(t, ProcessEpoch(full))
-			require.NoError(t, ProcessEpoch(s))
-			want, err := full.HashSSZ()
-			require.NoError(t, err)
-			got, err := s.HashSSZ()
-			require.NoError(t, err)
-			require.Equal(t, want, got)
-			requireWarmRootEqualsColdRoot(t, s)
-		})
+		for _, count := range []int{2051, 32_771} {
+			t.Run(fmt.Sprintf("%s/%d", version, count), func(t *testing.T) {
+				s := newRewardsTestState(t, count)
+				upgradeTo(t, s, version)
+				cfg := s.BeaconConfig()
+				s.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: state.PreviousEpoch(s)})
+				for _, i := range []int{63, 64, count / 4, count - 1} {
+					require.NoError(t, s.SetValidatorSlashed(i, true))
+					require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(i, state.Epoch(s)+cfg.EpochsPerSlashingsVector/2))
+				}
+				require.NoError(t, s.SetSlashingSegmentAt(1, cfg.MinActivationBalance*1024))
+				require.NoError(t, s.SetActivationEligibilityEpochForValidatorAtIndex(4, cfg.FarFutureEpoch))
+				require.NoError(t, s.SetActivationEpochForValidatorAtIndex(4, cfg.FarFutureEpoch))
+				require.NoError(t, s.SetEffectiveBalanceForValidatorAtIndex(5, cfg.EjectionBalance))
+				require.NoError(t, s.SetActivationEpochForValidatorAtIndex(6, cfg.FarFutureEpoch))
+				require.NoError(t, s.InitBeaconState())
+				full, err := s.Copy()
+				require.NoError(t, err)
+				full.SetEvents(raw.Events{OnNewValidatorActivationEpoch: func(int, uint64) error { return nil }})
+				require.Nil(t, epochCandidates(full))
+				require.NotNil(t, epochCandidates(s))
+				require.NoError(t, ProcessEpoch(full))
+				require.NoError(t, ProcessEpoch(s))
+				want, err := full.HashSSZ()
+				require.NoError(t, err)
+				got, err := s.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+				requireWarmRootEqualsColdRoot(t, s)
+			})
+		}
 	}
 }
 

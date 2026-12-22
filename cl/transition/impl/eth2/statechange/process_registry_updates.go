@@ -76,7 +76,7 @@ func (words validatorBitmap) all(s abstract.BeaconState) iter.Seq2[int, solid.Va
 
 func epochCandidates(s abstract.BeaconState) validatorBitmap {
 	b, ok := s.(*state.CachingBeaconState)
-	if !ok || b.HasRegistryHooks() || b.ValidatorLength() < 32_768 {
+	if !ok || b.HasRegistryHooks() {
 		return nil
 	}
 	cfg := b.BeaconConfig()
