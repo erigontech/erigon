@@ -3364,11 +3364,9 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 	}
 	job := a.blockService.SchedulePublishedBlockForLaterProcessing(blk, store)
 
-	if blk.Version() < clparams.FuluVersion {
-		for idx, blob := range blobsSidecarsBytes {
-			if err := publish(gossip.TopicNameBlobSidecar(uint64(idx)), blob); err != nil {
-				return err
-			}
+	for idx, blob := range blobsSidecarsBytes {
+		if err := publish(gossip.TopicNameBlobSidecar(uint64(idx)), blob); err != nil {
+			return err
 		}
 	}
 
