@@ -22,11 +22,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -44,10 +47,14 @@ func TestLightClientUpdatesAcrossPQ(t *testing.T) {
 	fcu.LCUpdates[period] = update
 	fcu.NewestLCUpdate, fcu.NewestLCFinalityUpdate = update, update
 
-	for _, epoch := range []uint64{cfg.PQForkEpoch - 1, cfg.PQForkEpoch} {
-		setDutiesClockEpoch(h, epoch)
+	require.Equal(t, uint64(160), slot)
+	for _, now := range []uint64{slot - 1, slot} {
+		h.ethClock = eth_clock.NewEthereumClockWithNow(0, common.Hash{}, cfg, func() time.Time {
+			return time.Unix(int64(now*cfg.SecondsPerSlot), 0)
+		})
+		require.Equal(t, now, h.ethClock.GetCurrentSlot())
 		want, code := []uint64{slot - 1}, http.StatusOK
-		if epoch == cfg.PQForkEpoch {
+		if now == slot {
 			want, code = []uint64{}, http.StatusNotFound
 		}
 		require.Equal(t, want, fetchLightClientUpdatePeriods(t, h, period, 1))

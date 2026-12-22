@@ -506,53 +506,19 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read block slot: %x", blockRoot))
 	}
 
-	if err := a.requireSyncCommittee(*slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
-		return nil, err
-	}
-
-	snRoTx := a.caplinStateSnapshots.View()
-	defer snRoTx.Close()
-
-	stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
-
-	// Code here
-	currentSyncCommittee, nextSyncCommittee, ok := a.forkchoiceStore.GetSyncCommittees(a.beaconChainCfg.SyncCommitteePeriod(*slot))
-	if !ok {
-		syncCommitteeSlot := a.beaconChainCfg.RoundSlotToSyncCommitteePeriod(*slot)
-		// Check the main database if it cannot be found in the forkchoice store
-		currentSyncCommittee, err = state_accessors.ReadCurrentSyncCommittee(stateGetter, syncCommitteeSlot)
-		if err != nil {
-			return nil, err
-		}
-		nextSyncCommittee, err = state_accessors.ReadNextSyncCommittee(stateGetter, syncCommitteeSlot)
-		if err != nil {
-			return nil, err
-		}
-		if currentSyncCommittee == nil || nextSyncCommittee == nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read sync committees: %x, %d", blockRoot, *slot))
-		}
-	}
-	// Now fetch the data we need
-	next, err := a.nextSyncCommitteeRequested(r, *slot)
-	if err != nil {
-		return nil, err
-	}
-	committee := currentSyncCommittee
-	if next {
-		committee = nextSyncCommittee
-	}
 	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
 	if err != nil {
 		return nil, err
 	}
-	indices, err := a.syncCommitteeIndices(ctx, tx, blockRoot, *slot, canonicalRoot == blockRoot, committee)
+	canonical := canonicalRoot == blockRoot
+	members, _, err := a.syncCommitteeAtBlock(r, tx, blockId, blockRoot, *slot, canonical)
 	if err != nil {
 		return nil, err
 	}
 
-	return newBeaconResponse(a.listSyncCommittee(indices)).
+	return newBeaconResponse(a.listSyncCommittee(members)).
 		WithOptimistic(isOptimistic).
-		WithFinalized(canonicalRoot == blockRoot && *slot <= a.forkchoiceStore.FinalizedSlot()), nil
+		WithFinalized(canonical && *slot <= a.forkchoiceStore.FinalizedSlot()), nil
 }
 
 func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r *http.Request, empty *emptySlot) (*beaconhttp.BeaconResponse, error) {
@@ -563,6 +529,16 @@ func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r 
 	if err != nil {
 		return nil, err
 	}
+	parentPeriod := a.beaconChainCfg.SyncCommitteePeriod(empty.parentSlot)
+	period := a.beaconChainCfg.SyncCommitteePeriod(empty.slot)
+	if next {
+		period++
+	}
+	if period == parentPeriod || period == parentPeriod+1 {
+		if members, _ := a.prePQSyncCommittee(empty.parentRoot, empty.parentSlot, period != parentPeriod); members != nil {
+			return a.emptySlotResponse(a.listSyncCommittee(members), empty), nil
+		}
+	}
 	st, err := a.emptySlotState(ctx, tx, empty)
 	if err != nil {
 		return nil, err
@@ -571,11 +547,11 @@ func (a *ApiHandler) syncCommitteesAtEmptySlot(ctx context.Context, tx kv.Tx, r 
 	if next {
 		committee = st.NextSyncCommittee()
 	}
-	indices, err := committeeIndices(st, committee)
+	members, err := st.SyncCommitteeMembers(committee)
 	if err != nil {
 		return nil, err
 	}
-	return a.emptySlotResponse(a.listSyncCommittee(indices), empty), nil
+	return a.emptySlotResponse(a.listSyncCommittee(members), empty), nil
 }
 
 // nextSyncCommitteeRequested reports whether the epoch of the request is in the
@@ -598,61 +574,146 @@ func (a *ApiHandler) nextSyncCommitteeRequested(r *http.Request, stateSlot uint6
 	return false, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
 }
 
-func (a *ApiHandler) syncCommitteeIndices(ctx context.Context, tx kv.Tx, root common.Hash, slot uint64, canonical bool, committee *solid.SyncCommittee) ([]uint64, error) {
-	var indices []uint64
-	err := a.syncedData.ViewHeadState(func(head *state.CachingBeaconState) error {
+func (a *ApiHandler) prePQSyncCommittee(root common.Hash, slot uint64, next bool) ([]state.SyncCommitteeMember, uint64) {
+	store, ok := a.forkchoiceStore.(interface {
+		PrePQSyncCommittee(common.Hash, uint64, bool) ([]state.SyncCommitteeMember, uint64)
+	})
+	if !ok {
+		return nil, 0
+	}
+	return store.PrePQSyncCommittee(root, slot, next)
+}
+
+func (a *ApiHandler) syncCommitteeAtBlock(r *http.Request, tx kv.Tx, stateID *beaconhttp.SegmentID, root common.Hash, slot uint64, canonical bool) ([]state.SyncCommitteeMember, uint64, error) {
+	st, err := a.forkchoiceStore.GetStateAtBlockRoot(root)
+	if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
+		return nil, 0, err
+	}
+	if st != nil && st.Slot() != slot {
+		if stateID != nil && stateID.GetSlot() == nil && stateID.GetRoot() == nil {
+			slot = st.Slot()
+		} else {
+			st = nil
+		}
+	}
+	if err := a.requireSyncCommittee(slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
+		return nil, 0, err
+	}
+	var next bool
+	var queryErr error
+	if stateID != nil {
+		next, queryErr = a.nextSyncCommitteeRequested(r, slot)
+	}
+	if st != nil {
+		if !st.Version().HasSyncCommittee() {
+			return nil, 0, beaconhttp.NewEndpointError(http.StatusBadRequest, state.ErrSyncCommitteeNotInState)
+		}
+		if queryErr != nil {
+			return nil, 0, queryErr
+		}
+		committee := st.CurrentSyncCommittee()
+		if next {
+			committee = st.NextSyncCommittee()
+		}
+		members, err := st.SyncCommitteeMembers(committee)
+		return members, st.GetTotalActiveBalance(), err
+	}
+	if !canonical {
+		return nil, 0, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read state for block %x", root))
+	}
+	if members, balance := a.prePQSyncCommittee(root, slot, next); members != nil {
+		return members, balance, queryErr
+	}
+	members, balance, err := a.historicalSyncCommittee(r.Context(), tx, root, slot, next, stateID == nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	return members, balance, queryErr
+}
+
+func (a *ApiHandler) historicalSyncCommittee(ctx context.Context, tx kv.Tx, root common.Hash, slot uint64, next, rewards bool) ([]state.SyncCommitteeMember, uint64, error) {
+	sn := a.caplinStateSnapshots.View()
+	defer sn.Close()
+	getter := state_accessors.GetValFnTxAndSnapshot(tx, sn)
+	cfg := a.beaconChainCfg
+	var balance uint64
+	var committee *solid.SyncCommittee
+	var err error
+	if cfg.PQForkEpoch == cfg.FarFutureEpoch && (!rewards || slot >= a.forkchoiceStore.LowestAvailableSlot()) {
+		current, following, ok := a.forkchoiceStore.GetSyncCommittees(cfg.SyncCommitteePeriod(slot))
+		if ok {
+			committee = current
+			if next {
+				committee = following
+			}
+		}
+	}
+	if committee == nil {
+		start := cfg.RoundSlotToSyncCommitteePeriod(slot)
+		if next {
+			committee, err = state_accessors.ReadNextSyncCommittee(getter, start)
+		} else {
+			committee, err = state_accessors.ReadCurrentSyncCommittee(getter, start)
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		if committee == nil {
+			return nil, 0, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read sync committees at slot %d", slot))
+		}
+	}
+	if rewards {
+		if slot < a.forkchoiceStore.LowestAvailableSlot() {
+			data, err := state_accessors.ReadEpochData(getter, cfg.RoundSlotToEpoch(slot), cfg)
+			if err != nil {
+				return nil, 0, err
+			}
+			if data != nil {
+				balance = data.TotalActiveBalance
+			}
+		} else {
+			balance, _ = a.forkchoiceStore.TotalActiveBalance(root)
+		}
+		if balance == 0 {
+			return nil, 0, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("total active balance not found"))
+		}
+	}
+	var members []state.SyncCommitteeMember
+	err = a.syncedData.ViewHeadState(func(head *state.CachingBeaconState) error {
 		if !head.Version().HasSyncCommittee() {
 			return nil
 		}
 		var err error
-		indices, err = committeeIndices(head, committee)
+		members, err = head.SyncCommitteeMembers(committee)
 		return err
 	})
-	if err != nil || indices != nil {
-		return indices, err
+	if err != nil || members != nil {
+		return members, balance, err
 	}
-
-	st, err := a.forkchoiceStore.GetStateAtBlockRoot(root)
-	if err != nil && !errors.Is(err, fork_graph.ErrStateNotFound) {
-		return nil, err
-	}
-	if canonical && (st == nil || st.Slot() != slot) {
-		st, err = a.stateReader.ReadHistoricalState(ctx, tx, slot)
-		if err != nil {
-			return nil, err
-		}
+	st, err := a.stateReader.ReadHistoricalState(ctx, tx, slot)
+	if err != nil {
+		return nil, 0, err
 	}
 	if st == nil || st.Slot() != slot {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read state at slot %d", slot))
+		return nil, 0, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read state at slot %d", slot))
 	}
-	return committeeIndices(st, committee)
+	committee = st.CurrentSyncCommittee()
+	if next {
+		committee = st.NextSyncCommittee()
+	}
+	members, err = st.SyncCommitteeMembers(committee)
+	return members, balance, err
 }
 
-func committeeIndices(st *state.CachingBeaconState, committee *solid.SyncCommittee) ([]uint64, error) {
-	if !st.Version().HasSyncCommittee() {
-		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, state.ErrSyncCommitteeNotInState)
-	}
-	indices := make([]uint64, committee.CommitteeSize())
-	for i := range indices {
-		key := committee.PublicKeyAt(i)
-		index, found := st.ValidatorIndexByPubkey(key)
-		if !found {
-			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("unknown sync committee public key %x", key))
-		}
-		indices[i] = index
-	}
-	return indices, nil
-}
-
-func (a *ApiHandler) listSyncCommittee(indices []uint64) *syncCommitteesResponse {
+func (a *ApiHandler) listSyncCommittee(members []state.SyncCommitteeMember) *syncCommitteesResponse {
 	// Lastly construct the response
 	validatorsPerSubcommittee := a.beaconChainCfg.SyncCommitteeSize / a.beaconChainCfg.SyncCommitteeSubnetCount
 	response := syncCommitteesResponse{
 		Validators:          make([]string, a.beaconChainCfg.SyncCommitteeSize),
 		ValidatorAggregates: make([][]string, a.beaconChainCfg.SyncCommitteeSubnetCount),
 	}
-	for i, validatorIndex := range indices {
-		idx := strconv.FormatInt(int64(validatorIndex), 10)
+	for i, member := range members {
+		idx := strconv.FormatUint(member.Index, 10)
 		response.Validators[i] = idx
 		// add the index to the subcommittee
 		subCommitteeIndex := uint64(i) / validatorsPerSubcommittee

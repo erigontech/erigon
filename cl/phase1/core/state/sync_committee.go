@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/common"
 )
 
 // ErrSyncCommitteeNotInState reports a slot whose sync committee is neither the current nor the next one of the state.
@@ -71,4 +72,25 @@ func (b *CachingBeaconState) CurrentSyncCommitteeIndices() ([]uint64, error) {
 	}
 	b.publicKeyIndices.syncCommittee = &syncCommitteeIndices{committee: bytes.Clone(data), indices: indices}
 	return indices, nil
+}
+
+type SyncCommitteeMember struct {
+	Index     uint64
+	PublicKey common.Bytes48
+}
+
+func (b *CachingBeaconState) SyncCommitteeMembers(committee *solid.SyncCommittee) ([]SyncCommitteeMember, error) {
+	if !b.Version().HasSyncCommittee() || committee == nil {
+		return nil, ErrSyncCommitteeNotInState
+	}
+	members := make([]SyncCommitteeMember, committee.CommitteeSize())
+	for i := range members {
+		key := committee.PublicKeyAt(i)
+		index, found := b.ValidatorIndexByPubkey(key)
+		if !found {
+			return nil, fmt.Errorf("unknown sync committee public key %x", key)
+		}
+		members[i] = SyncCommitteeMember{Index: index, PublicKey: key}
+	}
+	return members, nil
 }
