@@ -26,11 +26,12 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/ssz"
 )
 
 func TestGloasBodyRootCacheNestedMutation(t *testing.T) {
 	body := gloasBodyRootCacheTestBody(t)
-	previous := requireBodyRoot(t, body)
+	previous := requireSSZRoot(t, body)
 
 	attestation := body.Attestations.Get(0)
 	attestation.AggregationBits.Set(0, attestation.AggregationBits.Get(0)|0b10)
@@ -39,23 +40,23 @@ func TestGloasBodyRootCacheNestedMutation(t *testing.T) {
 
 func TestGloasBodyRootCacheStructCopy(t *testing.T) {
 	body := gloasBodyRootCacheTestBody(t)
-	originalRoot := requireBodyRoot(t, body)
+	originalRoot := requireSSZRoot(t, body)
 
 	cp := *body
 	cp.Graffiti[0]++
 
 	requireRootChanged(t, &cp, originalRoot)
-	require.Equal(t, originalRoot, requireBodyRoot(t, body))
+	require.Equal(t, originalRoot, requireSSZRoot(t, body))
 	require.Equal(t, requireFreshBodyRoot(t, body), originalRoot)
 }
 
 func TestGloasBodyRootCacheHit(t *testing.T) {
 	body := gloasBodyRootCacheTestBody(t)
-	firstRoot := requireBodyRoot(t, body)
+	firstRoot := requireSSZRoot(t, body)
 	firstEntry := body.rootCache.Load()
 	require.NotNil(t, firstEntry)
 
-	require.Equal(t, firstRoot, requireBodyRoot(t, body))
+	require.Equal(t, firstRoot, requireSSZRoot(t, body))
 	require.Same(t, firstEntry, body.rootCache.Load())
 
 	body.Graffiti[0]++
@@ -186,7 +187,7 @@ func gloasBodyRootCacheTestPayloadAttestation(t testing.TB, value byte, allBits 
 	return attestation
 }
 
-func requireBodyRoot(t testing.TB, body *BeaconBody) [32]byte {
+func requireSSZRoot(t testing.TB, body ssz.HashableSSZ) [32]byte {
 	t.Helper()
 	root, err := body.HashSSZ()
 	require.NoError(t, err)
@@ -202,7 +203,7 @@ func requireFreshBodyRoot(t testing.TB, body *BeaconBody) [32]byte {
 
 func requireRootChanged(t testing.TB, body *BeaconBody, previous [32]byte) {
 	t.Helper()
-	root := requireBodyRoot(t, body)
+	root := requireSSZRoot(t, body)
 	require.Equal(t, requireFreshBodyRoot(t, body), root)
 	require.NotEqual(t, previous, root)
 }
