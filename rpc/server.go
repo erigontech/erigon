@@ -102,8 +102,8 @@ func (s *Server) SetTrustContentLength(trust bool) {
 	s.trustContentLength = trust
 }
 
-// SetReuseBodyBuffer keeps the last HTTP request body buffer for the next request. Use it only
-// where no method keeps a slice of its params after it returns.
+// SetReuseBodyBuffer keeps the largest HTTP request body buffer for later requests, until the
+// server stops. Use it only where no method keeps a slice of its params after it returns.
 func (s *Server) SetReuseBodyBuffer() {
 	s.bodyBuf = &bodyBuffer{}
 }
