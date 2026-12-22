@@ -4100,7 +4100,7 @@ func (a *ApiHandler) findBestAttestationsForBlockProduction(
 		maxAttLen = int(a.beaconChainCfg.MaxAttestationsElectra)
 	}
 	ret := solid.NewDynamicListSSZ[*solid.Attestation](maxAttLen)
-	selected := selectAttestations(attestationCandidates, s.BeaconConfig().ParticipationWeights(), proposerRewardDenominator(s.BeaconConfig()), maxAttLen)
+	selected := selectAttestations(attestationCandidates, s.BeaconConfig().ParticipationWeightsForVersion(s.Version()), proposerRewardDenominator(s.BeaconConfig()), maxAttLen)
 	for _, att := range attestationsValidForProposal(s, selected) {
 		ret.Append(att)
 	}

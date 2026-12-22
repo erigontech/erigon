@@ -1296,7 +1296,7 @@ func (imp *impl) processAttestationPostAltair(
 		baseReward := (val / beaconConfig.EffectiveBalanceIncrement) * baseRewardPerIncrement
 		hadNoParticipation := s.EpochParticipationForValidatorIndex(isCurrentEpoch, int(attesterIndex)) == 0
 		willSetNewFlag := false // [New in Gloas:EIP7732]
-		for flagIndex, weight := range beaconConfig.ParticipationWeights() {
+		for flagIndex, weight := range beaconConfig.ParticipationWeightsForVersion(s.Version()) {
 			flagParticipation := s.EpochParticipationForValidatorIndex(
 				isCurrentEpoch,
 				int(attesterIndex),

@@ -64,6 +64,9 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)
 	require.Equal(t, uint64(8_192_000_000_000), cfg.MaxEffectiveBalanceIzar)
 	require.Equal(t, uint64(32), cfg.PtcSizeIzar)
+	require.Equal(t, []uint64{15, 26, 15}, cfg.ParticipationWeightsForVersion(IzarVersion))
+	require.Equal(t, []uint64{14, 26, 14}, cfg.ParticipationWeightsForVersion(HezeVersion))
+	require.Equal(t, cfg.WeightDenominator, uint64(15+26+15)+cfg.ProposerWeight)
 	require.Equal(t, uint64(512), cfg.PtcSizeForVersion(HezeVersion))
 	require.Equal(t, uint64(32), cfg.PtcSizeForVersion(IzarVersion))
 

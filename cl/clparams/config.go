@@ -867,6 +867,8 @@ type BeaconChainConfig struct {
 	PreregistrationExpiryEpochs                   uint64 `yaml:"PREREGISTRATION_EXPIRY_EPOCHS" spec:"true" json:"PREREGISTRATION_EXPIRY_EPOCHS,string"`
 	MaxEffectiveBalanceIzar                       uint64 `yaml:"MAX_EFFECTIVE_BALANCE_IZAR" spec:"true" json:"MAX_EFFECTIVE_BALANCE_IZAR,string"`
 	PtcSizeIzar                                   uint64 `yaml:"PTC_SIZE_IZAR" spec:"true" json:"PTC_SIZE_IZAR,string"`
+	TimelySourceWeightIzar                        uint64 `yaml:"TIMELY_SOURCE_WEIGHT_IZAR" spec:"true" json:"TIMELY_SOURCE_WEIGHT_IZAR,string"`
+	TimelyHeadWeightIzar                          uint64 `yaml:"TIMELY_HEAD_WEIGHT_IZAR" spec:"true" json:"TIMELY_HEAD_WEIGHT_IZAR,string"`
 }
 
 // GetBlobParameters returns the blob parameters at a given epoch
@@ -1061,6 +1063,17 @@ func (b *BeaconChainConfig) ParticipationWeights() []uint64 {
 		b.TimelyTargetWeight,
 		b.TimelyHeadWeight,
 	}
+}
+
+func (b *BeaconChainConfig) ParticipationWeightsForVersion(version StateVersion) []uint64 {
+	if version >= IzarVersion {
+		return []uint64{
+			b.TimelySourceWeightIzar,
+			b.TimelyTargetWeight,
+			b.TimelyHeadWeightIzar,
+		}
+	}
+	return b.ParticipationWeights()
 }
 
 var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
@@ -1362,6 +1375,8 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	MaxSetSweepThresholdRequestsPerPayload:        16,
 	MaxEffectiveBalanceIzar:                       8192 * 1e9,
 	PtcSizeIzar:                                   32,
+	TimelySourceWeightIzar:                        15,
+	TimelyHeadWeightIzar:                          15,
 }
 
 func mainnetConfig() BeaconChainConfig {

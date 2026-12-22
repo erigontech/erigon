@@ -82,7 +82,7 @@ func (b *RewardsCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) error {
 		preState.ValidatorSet(),
 		preState.PreviousEpochParticipation(),
 	)
-	weights := preState.BeaconConfig().ParticipationWeights()
+	weights := preState.BeaconConfig().ParticipationWeightsForVersion(preState.Version())
 	activeIncrements := preState.GetTotalActiveBalance() / preState.BeaconConfig().EffectiveBalanceIncrement
 	if activeIncrements == 0 {
 		return errors.New("active balance has no effective balance increments")

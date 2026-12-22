@@ -77,7 +77,7 @@ func getFlagsTotalBalances(s abstract.BeaconState, flagsUnslashedIndiciesSet [][
 
 func processRewardsAndPenaltiesPostAltair(s abstract.BeaconState, eligibleValidators []uint64, flagsUnslashedIndiciesSet [][]bool) (err error) {
 	beaconConfig := s.BeaconConfig()
-	weights := beaconConfig.ParticipationWeights()
+	weights := beaconConfig.ParticipationWeightsForVersion(s.Version())
 
 	// Initialize variables
 	totalActiveBalance := s.GetTotalActiveBalance()

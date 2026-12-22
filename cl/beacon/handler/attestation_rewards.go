@@ -250,7 +250,7 @@ func (a *ApiHandler) computeAttestationsRewardsForAltair(validatorSet *solid.Val
 		prevEpoch = epoch - 1
 	}
 	flagsUnslashedIndiciesSet := statechange.GetUnslashedIndiciesSet(a.beaconChainCfg, prevEpoch, validatorSet, previousParticipation)
-	weights := a.beaconChainCfg.ParticipationWeights()
+	weights := a.beaconChainCfg.ParticipationWeightsForVersion(a.beaconChainCfg.GetCurrentStateVersion(epoch))
 	flagsTotalBalances := make([]uint64, len(weights))
 
 	validatorSet.Range(func(validatorIndex int, v solid.ValidatorView, l int) bool {
