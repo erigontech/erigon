@@ -53,6 +53,9 @@ jobs:
             echo "::warning::consensus spec test setup failed; skipping mainnet tests"
           fi
 
+      - name: Check that mainnet rejects an empty run
+        run: make -C cl/spectest check-mainnet-guard
+
       - uses: ./.github/actions/cleanup-erigon
         if: always()
 
@@ -101,6 +104,9 @@ jobs:
         run: |
           cd cl/spectest && make tests
           make mainnet 2>&1 | ../../tools/filter-test-output | tee run.log
+
+      - name: Check that mainnet rejects an empty run
+        run: make -C cl/spectest check-mainnet-guard
 
       - uses: ./.github/actions/cleanup-erigon
         if: always()
