@@ -16,54 +16,85 @@
 
 package concurrent
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
-// ClosingWaitGroup is a sync.WaitGroup with a close latch. Every goroutine
-// registers via TryAdd, which refuses once BeginClose has latched, so an Add
-// can't race Wait on a zero counter (WaitGroup reuse). The WaitGroup is a named
-// field, not embedded, so no bare Add can bypass the latch.
+// ClosingWaitGroup counts registered callers and refuses new ones once BeginClose has latched.
+// TryAdd and Done take no lock: TryAdd counts itself before it checks the latch, so BeginClose
+// either sees the count or TryAdd sees the latch. The mutex is taken only to wake Wait.
 type ClosingWaitGroup struct {
-	wg      sync.WaitGroup
+	n       atomic.Int64
+	closing atomic.Bool
+	waiters atomic.Int64
 	mu      sync.Mutex
-	closing bool
+	cond    sync.Cond // L is set lazily under mu, so the zero value is ready to use
 }
 
 // TryAdd registers the caller on the group unless BeginClose has latched.
 func (g *ClosingWaitGroup) TryAdd() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.closing {
+	if g.closing.Load() {
+		return false // a refused caller must not touch the count, or a stream of them keeps Wait from seeing 0
+	}
+	g.n.Add(1)
+	if g.closing.Load() {
+		g.Done()
 		return false
 	}
-	g.wg.Add(1)
 	return true
 }
 
-func (g *ClosingWaitGroup) Done() { g.wg.Done() }
+func (g *ClosingWaitGroup) Done() {
+	n := g.n.Add(-1)
+	if n < 0 {
+		panic("concurrent.ClosingWaitGroup: negative counter")
+	}
+	if n == 0 && g.waiters.Load() > 0 {
+		g.mu.Lock()
+		g.condLocked().Broadcast()
+		g.mu.Unlock()
+	}
+}
 
-func (g *ClosingWaitGroup) Wait() { g.wg.Wait() }
+// Len is the number of registered callers that have not called Done.
+func (g *ClosingWaitGroup) Len() int64 { return g.n.Load() }
 
 // TryGo is sync.WaitGroup.Go with the close latch: it runs f in a registered
 // goroutine, or returns false without running it once BeginClose has latched.
 func (g *ClosingWaitGroup) TryGo(f func()) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.closing {
+	if !g.TryAdd() {
 		return false
 	}
-	g.wg.Go(f)
+	go func() {
+		defer g.Done()
+		f()
+	}()
 	return true
 }
 
 // BeginClose latches the group closed, returning false if it was already latched
-// so Close is idempotent. Latching before Close's Wait makes every TryAdd either
-// register before Wait or get refused.
+// so Close is idempotent.
 func (g *ClosingWaitGroup) BeginClose() bool {
+	return g.closing.CompareAndSwap(false, true)
+}
+
+// Wait returns once every registered caller has called Done. After BeginClose the count only falls,
+// so a Wait that follows BeginClose joins every caller.
+func (g *ClosingWaitGroup) Wait() {
+	// The waiter counts itself before it checks the count, so Done either sees the waiter or the waiter sees 0.
+	g.waiters.Add(1)
+	defer g.waiters.Add(-1)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.closing {
-		return false
+	for g.n.Load() > 0 {
+		g.condLocked().Wait()
 	}
-	g.closing = true
-	return true
+}
+
+func (g *ClosingWaitGroup) condLocked() *sync.Cond {
+	if g.cond.L == nil {
+		g.cond.L = &g.mu
+	}
+	return &g.cond
 }

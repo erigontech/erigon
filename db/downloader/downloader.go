@@ -56,6 +56,7 @@ import (
 	"github.com/anacrolix/torrent/webseed"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -1688,7 +1689,7 @@ func openMdbx(
 		GrowthStep(16 * datasize.MB).
 		MapSize(16 * datasize.GB).
 		PageSize(4 * datasize.KB).
-		RoTxsLimiter(semaphore.NewWeighted(9_000)).
+		RoTxsLimiter(concurrent.NewSemaphore(9_000)).
 		Path(dbDir).
 		WriteMap(writeMap)
 	return dbCfg.Open(ctx)
