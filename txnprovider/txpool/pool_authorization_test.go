@@ -831,19 +831,37 @@ func TestFromDBKeepsFrameRowWhenAuthorityReadFails(t *testing.T) {
 	}))
 }
 
-func TestUnwindFailsWhenAuthorityReadFails(t *testing.T) {
-	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
-	auth, authority := newTestAuthorization(t, pool, 0)
-	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, authority, 0, testDelegation.Bytes)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
-	pool._stateCache = &failingCodeCache{Cache: pool._stateCache, addr: authority, err: errors.New("code read failed")}
+func TestUnwindDropsOnlyTxnWhoseAuthorityReadFails(t *testing.T) {
+	for name, frame := range map[string]bool{"ordinary": false, "frame": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			if frame {
+				ctx, pool, sender = framePoolEnv(t)
+				pool.chainID.SetUint64(1)
+			}
+			auth, authority := newTestAuthorization(t, pool, 0)
+			announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, authority, 0, testDelegation.Bytes)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
+			pool._stateCache = &failingCodeCache{Cache: pool._stateCache, addr: authority, err: errors.New("code read failed")}
 
-	var unwound TxnSlots
-	unwound.Append(newTestSenderTxnSlot(t, authority, 0), authority[:], false)
-	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
-	change.ChangeBatch[0].BlockHeight = 2
-	require.Error(t, pool.OnNewBlock(ctx, change, unwound, TxnSlots{}, TxnSlots{}),
-		"the block update must be retried instead of dropping the unwound transaction")
+			txn := newTestSenderTxnSlot(t, authority, 0)
+			if frame {
+				txn = framePoolSlot(t, authority, 1, 2)
+			}
+			var unwound TxnSlots
+			unwound.Append(txn, authority[:], false)
+			change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
+			change.ChangeBatch[0].BlockHeight = 2
+			require.NoError(t, pool.OnNewBlock(ctx, change, unwound, TxnSlots{}, TxnSlots{}),
+				"one unreadable authority must not stop the block update")
+			require.NotContains(t, pool.byHash, string(txn.IDHash[:]))
+
+			_, err := pool.flush(ctx)
+			require.NoError(t, err)
+			_, known := pool.senders.getID(authority)
+			require.False(t, known, "flush must release the sender ID of the dropped transaction")
+		})
+	}
 }
 
 func TestAuthorityWithMissingCodeRejectsOnlyItsTransaction(t *testing.T) {

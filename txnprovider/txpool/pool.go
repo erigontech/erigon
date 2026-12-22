@@ -567,7 +567,7 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	if err := p.removeMined(p.all, minedTxns.Txns); err != nil {
 		return frames, err
 	}
-	p.restoreFramesLocked(cacheView, block, unwindFrames)
+	p.restoreFramesLocked(cacheView, block, unwindFrames, false)
 
 	var announcements Announcements
 	announcements, err = p.addTxnsOnNewBlock(block, cacheView, stateChanges, unwindTxns, unwindCells, stateVersion)
@@ -2514,9 +2514,6 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 		}
 		mt := newMetaTxn(txn, newTxns.IsLocal[i], blockNum)
 		if reason := p.addLocked(cacheView, mt, &announcements, cells); reason != txpoolcfg.NotSet {
-			if reason == txpoolcfg.ErrGetSenderInfo {
-				return announcements, fmt.Errorf("restoring unwound txn %x: %s", txn.IDHash, reason)
-			}
 			p.deletedTxns = append(p.deletedTxns, mt)
 			continue
 		}
@@ -3834,7 +3831,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 	}
 
 	immediate, frames := p.splitRestoredTxns(restored)
-	parked := p.restoreFramesLocked(cacheView, p.lastSeenBlock.Load(), frames)
+	parked := p.restoreFramesLocked(cacheView, p.lastSeenBlock.Load(), frames, true)
 	txns := make([]txnAdmission, 0, len(immediate.Txns))
 	cells := make(blobCells)
 	view := admissionView{state: cacheView}
