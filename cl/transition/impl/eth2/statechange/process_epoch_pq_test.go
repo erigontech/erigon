@@ -199,6 +199,23 @@ func TestProcessPendingDepositsPQ(t *testing.T) {
 	requireRootMatchesReencoded(t, s)
 }
 
+func requirePendingDeposits(t *testing.T, s *state.CachingBeaconState, carry uint64, want ...*solid.PendingDeposit) {
+	t.Helper()
+	require.Equal(t, carry, s.GetDepositBalanceToConsume())
+	pending := s.GetPendingDeposits()
+	require.Equal(t, len(want), pending.Len())
+	for i, deposit := range want {
+		require.Equal(t, deposit, pending.Get(i))
+	}
+}
+
+func requireValidatorBalance(t *testing.T, s *state.CachingBeaconState, index int, want uint64) {
+	t.Helper()
+	got, err := s.ValidatorBalance(index)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 func TestProcessPendingDepositsPQChurn(t *testing.T) {
 	for _, test := range []struct {
 		name          string
@@ -218,23 +235,16 @@ func TestProcessPendingDepositsPQChurn(t *testing.T) {
 
 			require.NoError(t, statechange.ProcessPendingDeposits(s))
 			require.Equal(t, 2, s.ValidatorLength())
-			require.Equal(t, 2, s.GetPendingDeposits().Len())
-			require.Equal(t, over, s.GetPendingDeposits().Get(0))
-			require.Equal(t, tail, s.GetPendingDeposits().Get(1))
-			require.Zero(t, s.GetDepositBalanceToConsume())
+			requirePendingDeposits(t, s, 0, over, tail)
 
 			require.NoError(t, s.SetSlot(s.Slot()+s.BeaconConfig().SlotsPerEpoch))
 			require.NoError(t, statechange.ProcessPendingDeposits(s))
-			require.Equal(t, 2, s.GetPendingDeposits().Len())
-			require.Equal(t, limit, s.GetDepositBalanceToConsume())
+			requirePendingDeposits(t, s, limit, over, tail)
 
 			require.NoError(t, s.SetSlot(s.Slot()+s.BeaconConfig().SlotsPerEpoch))
 			require.NoError(t, statechange.ProcessPendingDeposits(s))
-			require.Zero(t, s.GetPendingDeposits().Len())
-			require.Zero(t, s.GetDepositBalanceToConsume())
-			balance, err := s.ValidatorBalance(2)
-			require.NoError(t, err)
-			require.Equal(t, over.Amount, balance)
+			requirePendingDeposits(t, s, 0)
+			requireValidatorBalance(t, s, 2, over.Amount)
 		})
 	}
 }
@@ -251,24 +261,14 @@ func TestProcessPendingDepositsPQMixedChurn(t *testing.T) {
 
 	require.NoError(t, statechange.ProcessPendingDeposits(s))
 	require.Equal(t, 2, s.ValidatorLength())
-	require.Equal(t, 2, s.GetPendingDeposits().Len())
-	require.Equal(t, legacy, s.GetPendingDeposits().Get(0))
-	require.Equal(t, topUp, s.GetPendingDeposits().Get(1))
-	require.Equal(t, uint64(1), s.GetDepositBalanceToConsume())
-	balance, err := s.ValidatorBalance(1)
-	require.NoError(t, err)
-	require.Equal(t, prefixed.Amount, balance)
+	requirePendingDeposits(t, s, 1, legacy, topUp)
+	requireValidatorBalance(t, s, 1, prefixed.Amount)
 
 	require.NoError(t, s.SetSlot(s.Slot()+s.BeaconConfig().SlotsPerEpoch))
 	require.NoError(t, statechange.ProcessPendingDeposits(s))
-	require.Zero(t, s.GetPendingDeposits().Len())
-	require.Zero(t, s.GetDepositBalanceToConsume())
-	balance, err = s.ValidatorBalance(2)
-	require.NoError(t, err)
-	require.Equal(t, legacy.Amount, balance)
-	balance, err = s.ValidatorBalance(0)
-	require.NoError(t, err)
-	require.Equal(t, pqBalance+topUp.Amount, balance)
+	requirePendingDeposits(t, s, 0)
+	requireValidatorBalance(t, s, 2, legacy.Amount)
+	requireValidatorBalance(t, s, 0, pqBalance+topUp.Amount)
 }
 
 func TestProcessPendingDepositsChurnOverflow(t *testing.T) {
@@ -289,10 +289,8 @@ func TestProcessPendingDepositsChurnOverflow(t *testing.T) {
 			deposit := &solid.PendingDeposit{PubKey: pqKey(1), WithdrawalCredentials: common.Hash{0x01}, Amount: math.MaxUint64}
 			s.AppendPendingDeposit(deposit)
 			require.NoError(t, statechange.ProcessPendingDeposits(s))
-			require.Equal(t, 1, s.GetPendingDeposits().Len())
-			require.Equal(t, deposit, s.GetPendingDeposits().Get(0))
-			limit := s.GetDepositBalanceToConsume()
-			require.Equal(t, cfg.MinPerEpochChurnLimitElectra, limit)
+			limit := cfg.MinPerEpochChurnLimitElectra
+			requirePendingDeposits(t, s, limit, deposit)
 
 			s.SetDepositBalanceToConsume(math.MaxUint64 - limit + 1)
 			require.ErrorContains(t, statechange.ProcessPendingDeposits(s), "overflow")
@@ -311,9 +309,7 @@ func TestProcessPendingDepositsPQRejectsNewBLSCredentials(t *testing.T) {
 
 			require.NoError(t, statechange.ProcessPendingDeposits(s))
 			require.Equal(t, 1, s.ValidatorLength())
-			require.Equal(t, 1, s.GetPendingDeposits().Len())
-			require.Equal(t, topUp, s.GetPendingDeposits().Get(0))
-			require.Equal(t, uint64(1), s.GetDepositBalanceToConsume())
+			requirePendingDeposits(t, s, 1, topUp)
 		})
 	}
 }
@@ -342,24 +338,15 @@ func TestProcessPendingDepositsPQPostponesExitingValidators(t *testing.T) {
 	_, err := s.HashSSZ()
 	require.NoError(t, err)
 	require.NoError(t, statechange.ProcessPendingDeposits(s))
-	require.Zero(t, s.GetDepositBalanceToConsume())
-	require.Equal(t, 4, s.GetPendingDeposits().Len())
-	for i, d := range []*solid.PendingDeposit{unfinalized, tail, first, second} {
-		require.Equal(t, d, s.GetPendingDeposits().Get(i))
-	}
+	requirePendingDeposits(t, s, 0, unfinalized, tail, first, second)
 	requireRootMatchesReencoded(t, s)
 
 	require.NoError(t, s.SetSlot(s.Slot()+cfg.SlotsPerEpoch))
 	s.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: 2})
 	require.NoError(t, statechange.ProcessPendingDeposits(s))
-	require.Zero(t, s.GetPendingDeposits().Len())
-	require.Zero(t, s.GetDepositBalanceToConsume())
-	balance, err := s.ValidatorBalance(1)
-	require.NoError(t, err)
-	require.Equal(t, pqBalance+first.Amount, balance)
-	balance, err = s.ValidatorBalance(0)
-	require.NoError(t, err)
-	require.Equal(t, pqBalance+tail.Amount+second.Amount, balance)
+	requirePendingDeposits(t, s, 0)
+	requireValidatorBalance(t, s, 1, pqBalance+first.Amount)
+	requireValidatorBalance(t, s, 0, pqBalance+tail.Amount+second.Amount)
 }
 
 func TestProcessPendingDepositsPQCountLimit(t *testing.T) {
@@ -373,12 +360,8 @@ func TestProcessPendingDepositsPQCountLimit(t *testing.T) {
 	s.SetDepositBalanceToConsume(5)
 
 	require.NoError(t, statechange.ProcessPendingDeposits(s))
-	require.Equal(t, 1, s.GetPendingDeposits().Len())
-	require.Equal(t, last, s.GetPendingDeposits().Get(0))
-	require.Zero(t, s.GetDepositBalanceToConsume())
-	balance, err := s.ValidatorBalance(0)
-	require.NoError(t, err)
-	require.Equal(t, pqBalance+maxDeposits, balance)
+	requirePendingDeposits(t, s, 0, last)
+	requireValidatorBalance(t, s, 0, pqBalance+maxDeposits)
 }
 
 func TestQueueExcessActiveBalancePQ(t *testing.T) {
