@@ -55,7 +55,7 @@ func RegisterGossipServices(
 	// For the topics registered without a per-peer limiter, see withRateLimiterByPeer.
 	add(gossip.RegisterGossipService(gm, blockService))
 	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion), gossip.WithEndVersion(clparams.IzarVersion)))
-	add(gossip.RegisterGossipService(gm, aggregateAndProofService, stallWaitReady, withAggregateAndProofRateLimiter(beaconCfg)))
+	add(gossip.RegisterGossipService(gm, aggregateAndProofService, stallWaitReady, gossip.WithEndVersion(clparams.IzarVersion), withAggregateAndProofRateLimiter(beaconCfg)))
 	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion), gossip.WithEndVersion(clparams.IzarVersion), withSyncCommitteeMessageRateLimiter(beaconCfg)))
 	// Attester slashings keep a per-peer limiter: their signatures are verified under the fork-choice write lock.
 	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady, withRateLimiterByPeer(2, 8)))
@@ -63,7 +63,7 @@ func RegisterGossipServices(
 	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady, gossip.WithBeginVersion(clparams.CapellaVersion), gossip.WithEndVersion(clparams.IzarVersion)))
 	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady))
 	attestationWindow := 6 * time.Second
-	add(gossip.RegisterGossipService(gm, attestationService, stallWaitReady, withAttestationSubnetsOfFork(beaconCfg), withPeerTimeBasedRateLimiter(attestationWindow, func() int {
+	add(gossip.RegisterGossipService(gm, attestationService, stallWaitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
 		return max(250, int(gm.ExpectedAttestations(attestationWindow, activeValidatorCount())*3/2))
 	})))
 	add(gossip.RegisterGossipService(gm, blobService, gossip.WithBeginVersion(clparams.DenebVersion), gossip.WithEndVersion(clparams.FuluVersion), withBlobSidecarSubnetsOfFork(beaconCfg), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
@@ -84,14 +84,6 @@ func withBlobSidecarSubnetsOfFork(beaconCfg *clparams.BeaconChainConfig) gossip.
 		var subnet uint64
 		_, err := fmt.Sscanf(name, clgossip.TopicNamePrefixBlobSidecar, &subnet)
 		return err == nil && subnet < beaconCfg.BlobSidecarSubnetCountByVersion(version)
-	})
-}
-
-func withAttestationSubnetsOfFork(beaconCfg *clparams.BeaconChainConfig) gossip.ServiceOption {
-	return gossip.WithTopicFilter(func(name string, version clparams.StateVersion) bool {
-		var subnet uint64
-		_, err := fmt.Sscanf(name, clgossip.TopicNamePrefixBeaconAttestation, &subnet)
-		return err == nil && (version < clparams.IzarVersion || subnet < beaconCfg.AttestationSubnetCountPQ)
 	})
 }
 

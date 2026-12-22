@@ -17,24 +17,14 @@
 package services
 
 import (
-	"errors"
 	"fmt"
-	"slices"
-	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/crypto/pq"
-	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/forkchoice"
-	"github.com/erigontech/erigon/cl/telemetry"
-	"github.com/erigontech/erigon/common"
 )
-
-var errNotAggregator = errors.New("validator is not in the aggregation committee")
 
 // verifyAttestationXMSS is the signature check of the PQ beacon_attestation gossip rule.
 func verifyAttestationXMSS(syncedData synced_data.SyncedData, cfg *clparams.BeaconChainConfig, data *solid.AttestationData, validatorIndex uint64, sig []byte) error {
@@ -58,77 +48,4 @@ func (s *attestationService) processPQAttestation(validatorIndex uint64, att *At
 	s.pqAttestations.AddSingle(single)
 	s.emitters.Operation().SendSingleAttestation(single)
 	return nil
-}
-
-// aggregationCommittee reads the aggregation committee from the state that beaconCommittee reads the committee from.
-func aggregationCommittee(fc forkchoice.ForkChoiceStorageReader, syncedData synced_data.SyncedData, target solid.Checkpoint, slot, committeeIndex uint64) ([]uint64, error) {
-	var (
-		aggregators    []uint64
-		useTargetState bool
-	)
-	err := syncedData.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
-		if !fc.HeadStateHasTargetShuffling(headState, headRoot, target) {
-			useTargetState = true
-			return nil
-		}
-		var err error
-		aggregators, err = state.GetAggregationCommittee(headState, slot, committeeIndex)
-		return err
-	})
-	if err != nil || !useTargetState {
-		return aggregators, err
-	}
-	aggregators, err = fc.TargetAggregationCommittee(target, slot, committeeIndex)
-	if err != nil {
-		return nil, fmt.Errorf("%w: target aggregation committee: %w", ErrIgnore, err)
-	}
-	return aggregators, nil
-}
-
-// verifyAggregatorXMSS is the aggregator signature check of the PQ beacon_aggregate_and_proof gossip rule.
-func verifyAggregatorXMSS(headState *state.CachingBeaconState, signedAggregate *cltypes.SignedAggregateAndProof) error {
-	_, signingRoot, pubkey, err := AggregatorSignature(headState, signedAggregate)
-	if err != nil {
-		return err
-	}
-	return pq.XMSSVerify(state.RequestXMSSPubkey(common.Bytes48(pubkey)), pq.SigningMessage([32]byte(signingRoot)), signedAggregate.XMSSSignature)
-}
-
-// verifyPQAggregate runs the aggregator, signature and STARK checks of the PQ beacon_aggregate_and_proof gossip
-// rule. attestingIndices are in committee order, so they give the keys of the aggregate's single statement.
-func (a *aggregateAndProofServiceImpl) verifyPQAggregate(attempt *telemetry.AggregateAttempt, signedAggregate *cltypes.SignedAggregateAndProof, committeeIndex uint64, attestingIndices []uint64) error {
-	data := signedAggregate.Message.Aggregate.Data
-	aggregators, err := aggregationCommittee(a.forkchoiceStore, a.syncedDataManager, data.Target, data.Slot, committeeIndex)
-	if err != nil {
-		return err
-	}
-	if !slices.Contains(aggregators, signedAggregate.Message.AggregatorIndex) {
-		return errNotAggregator
-	}
-	statement := pq.Statement{Pubkeys: make([][pq.XMSSPublicKeySize]byte, 0, len(attestingIndices))}
-	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
-		if err := verifyAggregatorXMSS(headState, signedAggregate); err != nil {
-			return err
-		}
-		for _, index := range attestingIndices {
-			validator, err := headState.ValidatorForValidatorIndex(int(index))
-			if err != nil {
-				return err
-			}
-			statement.Pubkeys = append(statement.Pubkeys, validator.XMSSPublicKey())
-		}
-		domain, err := fork.ComputeDomainAtEpoch(a.beaconCfg, a.beaconCfg.DomainBeaconAttester, data.Target.Epoch, headState.GenesisValidatorsRoot())
-		if err != nil {
-			return err
-		}
-		signingRoot, err := fork.ComputeSigningRoot(data, domain)
-		statement.Message = pq.SigningMessage(signingRoot)
-		return err
-	}); err != nil {
-		return err
-	}
-	start := time.Now()
-	err = pq.AggregateVerify(pq.Claims([]pq.Statement{statement}), signedAggregate.Message.Proof.Bytes())
-	attempt.ProofVerified(time.Since(start))
-	return err
 }

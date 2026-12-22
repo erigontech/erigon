@@ -23,7 +23,6 @@ import (
 	lru "github.com/hashicorp/golang-lru/v2"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
@@ -470,9 +469,6 @@ func (f *ForkChoiceStore) buildCheckpointState(checkpoint solid.Checkpoint, base
 	f.publicKeysRegistry.AddState(checkpoint, baseState)
 	checkpointState := newCheckpointState(f.beaconCfg, f.publicKeysRegistry, baseState.ValidatorSet(),
 		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork(), getUnslashedActiveBalance(baseState), epoch, checkpoint, shuffledSet)
-	if baseState.Version() >= clparams.IzarVersion {
-		checkpointState.aggregationCommitteeWindow = baseState.GetAggregationCommitteeWindow()
-	}
 	if f.belowFinalized(checkpoint) {
 		return checkpointState, nil
 	}

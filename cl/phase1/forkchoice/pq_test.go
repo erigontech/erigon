@@ -30,7 +30,6 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/common"
 )
@@ -40,30 +39,6 @@ func pqTestConfig() *clparams.BeaconChainConfig {
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
 	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
 	return &cfg
-}
-
-func TestCheckpointStateCommitteeCountPQCap(t *testing.T) {
-	pqCfg := pqTestConfig()
-	preCfg := *pqCfg
-	preCfg.IzarForkEpoch = clparams.MainnetBeaconConfig.FarFutureEpoch
-	activeValidators := pqCfg.MaxCommitteesPerSlot * pqCfg.SlotsPerEpoch * pqCfg.TargetCommitteeSize
-
-	pre := &checkpointState{beaconConfig: &preCfg, epoch: 1}
-	pq := &checkpointState{beaconConfig: pqCfg, epoch: 1}
-
-	require.Equal(t, pqCfg.MaxCommitteesPerSlot, pre.committeeCount(activeValidators))
-	require.Equal(t, pqCfg.XMaxCommitteeCountPerSlot, pq.committeeCount(activeValidators))
-}
-
-func TestCheckpointStateCommitteeCountPQRotation(t *testing.T) {
-	cfg := pqTestConfig()
-	cfg.XCommitteeCounts = []uint64{1, 16}
-	activeValidators := cfg.MaxCommitteesPerSlot * cfg.SlotsPerEpoch * cfg.TargetCommitteeSize
-
-	for _, tc := range []struct{ epoch, want uint64 }{{1, 1}, {8, 16}, {16, 1}} {
-		c := &checkpointState{beaconConfig: cfg, epoch: tc.epoch}
-		require.Equal(t, tc.want, c.committeeCount(activeValidators), "epoch %d", tc.epoch)
-	}
 }
 
 // newPQAttestationTestStore returns a syncing store, so attestations use the checkpoint state of target, whose
@@ -97,7 +72,7 @@ func TestOnAttestationPQ(t *testing.T) {
 	target := solid.Checkpoint{Epoch: 1, Root: common.Hash{0xa1}}
 	// With 64 validators there is one committee per slot and two validators per committee; slot 33 has 2 and 3.
 	newAttestation := func(attesters ...int) *solid.Attestation {
-		committeeBits := solid.NewBitVector(int(clparams.MainnetBeaconConfig.MaxCommitteesPerSlotPQ))
+		committeeBits := solid.NewBitVector(int(clparams.MainnetBeaconConfig.MaxCommitteesPerSlot))
 		require.NoError(t, committeeBits.SetBitAt(0, true))
 		return &solid.Attestation{
 			AggregationBits: aggregationBits(2, int(clparams.MainnetBeaconConfig.MaxValidatorsPerCommittee), attesters...),
@@ -186,27 +161,4 @@ func TestPayloadAttestationPQVerifiesXMSSSignature(t *testing.T) {
 	flipped[100] ^= 1
 	msg.XMSSSignature = flipped
 	require.ErrorIs(t, validationContext.validateSignature(t.Context(), msg, nil), pq.ErrInvalidSignature)
-}
-
-func TestTargetAggregationCommitteeUsesCheckpointState(t *testing.T) {
-	cfg := pqTestConfig()
-	target := solid.Checkpoint{Epoch: 3, Root: common.Hash{0xa1}}
-	store := newPQAttestationTestStore(t, solid.Checkpoint{Epoch: 1, Root: common.Hash{0xb1}})
-	baseState := state.New(cfg)
-	baseState.SetVersion(clparams.IzarVersion)
-	require.NoError(t, baseState.SetSlot(target.Epoch*cfg.SlotsPerEpoch))
-	window := solid.NewAggregationCommitteeWindow(int((2 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
-	for i := range window.Length() {
-		window.Set(i, &solid.AggregationCommittees{Committees: [][]uint64{{uint64(i)}}})
-	}
-	baseState.SetAggregationCommitteeWindow(window)
-	_, err := store.buildCheckpointState(target, baseState)
-	require.NoError(t, err)
-
-	slot := target.Epoch*cfg.SlotsPerEpoch + 5
-	aggregators, err := store.TargetAggregationCommittee(target, slot, 0)
-	require.NoError(t, err)
-	require.Equal(t, []uint64{cfg.SlotsPerEpoch + 5}, aggregators)
-	_, err = store.TargetAggregationCommittee(target, slot, 1)
-	require.Error(t, err)
 }

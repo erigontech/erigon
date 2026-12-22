@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"runtime"
 
-	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
@@ -162,34 +161,9 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 		return false, err
 	}
 
-	domain, err := b.GetDomain(b.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
-	if err != nil {
-		return false, fmt.Errorf("unable to get the domain: %w", err)
-	}
-
-	signingRoot, err := fork.ComputeSigningRoot(att.Data, domain)
-	if err != nil {
-		return false, fmt.Errorf("unable to get signing root: %w", err)
-	}
-
 	if b.Version() >= clparams.IzarVersion {
-		statement := pq.Statement{Message: pq.SigningMessage(signingRoot)}
-		if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
-			val, err := b.ValidatorForValidatorIndex(int(v))
-			if err != nil {
-				return err
-			}
-			statement.Pubkeys = append(statement.Pubkeys, val.XMSSPublicKey())
-			return nil
-		}); err != nil {
-			return false, err
-		}
-		var proof []byte
-		if att.Proof != nil {
-			proof = att.Proof.Bytes()
-		}
-		if err := pq.AggregateVerify(pq.Claims([]pq.Statement{statement}), proof); err != nil {
-			return false, err
+		if last := inds.Get(inds.Length() - 1); last >= uint64(b.ValidatorLength()) {
+			return false, fmt.Errorf("isValidIndexedAttestation: attesting index %d is out of range", last)
 		}
 		return true, nil
 	}
@@ -207,6 +181,16 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 		return false, err
 	}
 
+	domain, err := b.GetDomain(b.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
+	if err != nil {
+		return false, fmt.Errorf("unable to get the domain: %w", err)
+	}
+
+	signingRoot, err := fork.ComputeSigningRoot(att.Data, domain)
+	if err != nil {
+		return false, fmt.Errorf("unable to get signing root: %w", err)
+	}
+
 	valid, err := bls.VerifyAggregate(att.Signature[:], signingRoot[:], pks)
 	if err != nil {
 		return false, fmt.Errorf("error while validating signature: %w", err)
@@ -215,66 +199,6 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 		return false, errors.New("invalid aggregate signature")
 	}
 	return true, nil
-}
-
-// GetAttestationStatements is the spec get_attestation_statements: one statement per committee of the
-// attestation, over the XMSS keys of its attesters in committee order.
-func GetAttestationStatements(s abstract.BeaconState, attestation *solid.Attestation) ([]pq.Statement, error) {
-	data := attestation.Data
-	domain, err := s.GetDomain(s.BeaconConfig().DomainBeaconAttester, data.Target.Epoch)
-	if err != nil {
-		return nil, fmt.Errorf("unable to get the domain: %w", err)
-	}
-	message, err := fork.ComputeSigningRoot(data, domain)
-	if err != nil {
-		return nil, fmt.Errorf("unable to get signing root: %w", err)
-	}
-	committeeIndices := attestation.CommitteeBits.GetOnIndices()
-	statements := make([]pq.Statement, 0, len(committeeIndices))
-	committeeOffset := 0
-	for _, committeeIndex := range committeeIndices {
-		committee, err := s.GetBeaconCommitee(data.Slot, uint64(committeeIndex))
-		if err != nil {
-			return nil, err
-		}
-		statement := pq.Statement{Message: pq.SigningMessage(message)}
-		for i, validatorIndex := range committee {
-			if !attestation.AggregationBits.GetBitAt(committeeOffset + i) {
-				continue
-			}
-			validator, err := s.ValidatorForValidatorIndex(int(validatorIndex))
-			if err != nil {
-				return nil, err
-			}
-			statement.Pubkeys = append(statement.Pubkeys, validator.XMSSPublicKey())
-		}
-		statements = append(statements, statement)
-		committeeOffset += len(committee)
-	}
-	return statements, nil
-}
-
-// GetAggregationCommittee is the spec get_aggregation_committee.
-func GetAggregationCommittee(s abstract.BeaconState, slot, index uint64) ([]uint64, error) {
-	return AggregationCommitteeFromWindow(s.BeaconConfig(), s.GetAggregationCommitteeWindow(), Epoch(s), slot, index)
-}
-
-// AggregationCommitteeFromWindow is GetAggregationCommittee for a state at stateEpoch with the given
-// aggregation_committee_window.
-func AggregationCommitteeFromWindow(cfg *clparams.BeaconChainConfig, window *solid.VectorSSZ[*solid.AggregationCommittees], stateEpoch, slot, index uint64) ([]uint64, error) {
-	epoch := GetEpochAtSlot(cfg, slot)
-	if epoch+1 < stateEpoch || epoch > stateEpoch+cfg.MinSeedLookahead {
-		return nil, fmt.Errorf("aggregation committee of epoch %d is outside the window of epoch %d", epoch, stateEpoch)
-	}
-	position := int((epoch+1-stateEpoch)*cfg.SlotsPerEpoch + slot%cfg.SlotsPerEpoch)
-	if window == nil || position >= window.Length() {
-		return nil, fmt.Errorf("aggregation committee window has no entry %d", position)
-	}
-	committees := window.Get(position).Committees
-	if index >= uint64(len(committees)) {
-		return nil, fmt.Errorf("aggregation committee index %d out of range for %d committees", index, len(committees))
-	}
-	return committees[index], nil
 }
 
 func ValidateIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, inds *solid.RawUint64List) error {
@@ -299,9 +223,6 @@ func MaxIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clpar
 		return limit
 	}
 	committees := cfg.MaxCommitteesPerSlot
-	if version >= clparams.IzarVersion {
-		committees = cfg.MaxCommitteesPerSlotPQ
-	}
 	if committees != 0 && limit > ^uint64(0)/committees {
 		return ^uint64(0)
 	}

@@ -79,7 +79,7 @@ func (r *PQReplay) command() *cli.Command {
 	startState := &cli.StringFlag{Name: "state", Usage: "path to the SSZ start state", Required: true}
 	blocks := &cli.StringFlag{Name: "blocks", Usage: "directory with N.ssz blocks and N.envelope.ssz payload envelopes", Required: true}
 	to := &cli.Uint64Flag{Name: "to", Usage: "last slot to replay (0: all blocks)"}
-	checks := &cli.BoolFlag{Name: "checks", Usage: "verify signatures, VRF reveals and STARK proofs"}
+	checks := &cli.BoolFlag{Name: "checks", Usage: "verify signatures and VRF reveals"}
 	return &cli.Command{
 		Name:  "pq-replay",
 		Usage: "replay PQ blocks on a start state and report the first slot that fails",

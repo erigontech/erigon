@@ -54,8 +54,6 @@ type checkpointState struct {
 	unslashedActiveBalance uint64
 	epoch                  uint64
 	checkpoint             solid.Checkpoint
-	// aggregationCommitteeWindow is set from PQ.
-	aggregationCommitteeWindow *solid.VectorSSZ[*solid.AggregationCommittees]
 }
 
 func writeToBitset(bitset []byte, i int, value bool) {
@@ -183,7 +181,7 @@ func (c *checkpointState) getActiveIndicies() (activeIndicies []uint32) {
 
 // committeeCount retrieves the number of beacon committees per slot.
 func (c *checkpointState) committeeCount(lenIndicies uint64) uint64 {
-	return c.beaconConfig.CommitteeCountPerSlot(c.beaconConfig.GetCurrentStateVersion(c.epoch), c.epoch, lenIndicies)
+	return max(min(c.beaconConfig.MaxCommitteesPerSlot, lenIndicies/c.beaconConfig.SlotsPerEpoch/c.beaconConfig.TargetCommitteeSize), 1)
 }
 
 func (c *checkpointState) getDomain(domainType [4]byte, epoch uint64) ([]byte, error) {

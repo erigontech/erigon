@@ -2043,7 +2043,7 @@ func TestPoolAggregatesAndProofsDoesNotPublishIgnoredAggregate(t *testing.T) {
 
 // A known aggregator and an aggregate covered by a seen one are ignored without a failure and are not published.
 func TestPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t *testing.T) {
-	for _, known := range []error{services.ErrAggregatorAlreadyKnown, services.ErrAggregateAlreadyCovered, services.ErrAggregateCovered} {
+	for _, known := range []error{services.ErrAggregatorAlreadyKnown, services.ErrAggregateAlreadyCovered} {
 		t.Run(known.Error(), func(t *testing.T) {
 			testPoolAggregatesAndProofsDoesNotPublishKnownAggregate(t, known)
 		})

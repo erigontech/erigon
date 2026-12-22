@@ -54,7 +54,6 @@ func newTestPQState(t *testing.T) *BeaconState {
 	s.builders.Append(builder)
 	s.validatorPreregistrations.Append(&solid.ValidatorPreregistration{PubKey: common.Bytes40{1}, VrfRoot: common.Bytes40{2}, ExpiryEpoch: 300})
 	s.builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Bytes40{3}, ExpiryEpoch: 400})
-	s.aggregationCommitteeWindow.Set(5, &solid.AggregationCommittees{Committees: [][]uint64{{1, 2}, {}}})
 	return s
 }
 
@@ -68,7 +67,7 @@ func hashOf(t *testing.T, f func() ([32]byte, error)) []byte {
 // pqStateRoot hashes the PQ container from its field objects, independent of the state's leaf cache.
 func pqStateRoot(t *testing.T, s *BeaconState) [32]byte {
 	t.Helper()
-	active := make([]bool, 51)
+	active := make([]bool, 50)
 	for i := range active {
 		active[i] = !slices.Contains([]int{8, 9, 10, 22, 23, 28, 46, 47}, i)
 	}
@@ -94,7 +93,6 @@ func pqStateRoot(t *testing.T, s *BeaconState) [32]byte {
 		s.ptcWindow,
 		hashOf(t, func() ([32]byte, error) { return s.validatorPreregistrations.HashSSZProgressive(nil) }),
 		hashOf(t, func() ([32]byte, error) { return s.builderPreregistrations.HashSSZProgressive(nil) }),
-		s.aggregationCommitteeWindow,
 	}
 	root, err := merkle_tree.ProgressiveContainerRoot(active, fields...)
 	require.NoError(t, err)
@@ -117,7 +115,6 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 	require.Equal(t, 3, decoded.validators.Length())
 	require.Equal(t, common.Bytes40{0: 3}, decoded.validators.Get(2).VrfRoot())
 	require.Equal(t, uint64(300), decoded.validatorPreregistrations.Get(0).ExpiryEpoch)
-	require.Equal(t, [][]uint64{{1, 2}, {}}, decoded.aggregationCommitteeWindow.Get(5).Committees)
 	decodedRoot, err := decoded.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, root, decodedRoot)
@@ -136,9 +133,6 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 	cpyRoot, err := cpy.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, root, cpyRoot)
-
-	cpy.aggregationCommitteeWindow.Get(5).Committees[0][0] = 99
-	require.Equal(t, uint64(1), decoded.aggregationCommitteeWindow.Get(5).Committees[0][0])
 }
 
 func TestPQPreregistrationSettersUpdateRoot(t *testing.T) {

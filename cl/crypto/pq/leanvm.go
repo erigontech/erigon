@@ -43,28 +43,3 @@ func VRFVerify(root [VRFRootSize]byte, slot uint64, proof []byte) error {
 	}
 	return nil
 }
-
-// AggregateVerify checks that proof shows that exactly the distinct XMSS public key and message pairs in claims were signed; a repeated claim counts once, and the XMSS leaf index is not checked.
-// No claims and an empty proof are valid.
-func AggregateVerify(claims []Claim, proof []byte) error {
-	if len(proof) > MaxSTARKProofSize {
-		return fmt.Errorf("%w: aggregate proof length is %d, max %d", ErrInvalidProof, len(proof), MaxSTARKProofSize)
-	}
-	if len(claims) == 0 && len(proof) == 0 {
-		return nil
-	}
-	aggregate, err := leanpq.AggregateFromBytes(proof, leanClaims(claims), nil)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidProof, err)
-	}
-	aggregate.Close()
-	return nil
-}
-
-func leanClaims(claims []Claim) []leanpq.Claim {
-	xmssClaims := make([]leanpq.Claim, len(claims))
-	for i, claim := range claims {
-		xmssClaims[i] = leanpq.Claim(claim)
-	}
-	return xmssClaims
-}

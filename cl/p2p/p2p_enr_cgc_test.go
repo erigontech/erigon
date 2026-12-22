@@ -75,7 +75,7 @@ func TestSetupENRAttestationSubnets(t *testing.T) {
 		{name: "subscribe all", subscribeAll: true, wantAttnets: 64, wantSyncnets: 0x0f},
 		{name: "phase0 subscribe all", subscribeAll: true, phase0: true, wantAttnets: 64},
 		{name: "phase0 persistent subnets", phase0: true},
-		{name: "subscribe all at pq", subscribeAll: true, pq: true, wantAttnets: 16},
+		{name: "subscribe all at pq", subscribeAll: true, pq: true, wantAttnets: 64},
 	}
 
 	for _, tt := range tests {

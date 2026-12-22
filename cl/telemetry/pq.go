@@ -193,9 +193,6 @@ func aggregateClaims(signed *cltypes.SignedAggregateAndProof) (vote, sizes []att
 	}
 	signers, bits := aggregationBits(aggregate.AggregationBits)
 	proof := attribute.KeyValue{Key: "proof_bytes", Value: missing("not_exposed")}
-	if signed.Message.Proof != nil {
-		proof = attribute.Int("proof_bytes", signed.Message.Proof.Len())
-	}
 	return []attribute.KeyValue{wireInteger("slot", aggregate.Data.Slot), committeeIndex, dataRoot, signers, bits},
 		[]attribute.KeyValue{attribute.Int("ssz_bytes", signed.EncodingSizeSSZ()), proof}
 }

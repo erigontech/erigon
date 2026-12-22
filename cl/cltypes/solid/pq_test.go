@@ -33,7 +33,7 @@ import (
 
 // Vectors are computed by an SSZ reference written in Python from the PQ spec containers.
 const (
-	pqAttestationSSZ  = "0x8600000009000000000000000000000000000000101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0100000000000000303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f0200000000000000505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f08008204"
+	pqAttestationSSZ  = "0x8c00000009000000000000000000000000000000101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0100000000000000303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f0200000000000000505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f08000000000000008204"
 	pqAttestationRoot = "0x633f99c2edd7ed1ad791258dcccb3ee3b41b0885ebe4b010b7aadd6679520abf"
 )
 
@@ -44,7 +44,7 @@ func TestAttestationPQSSZ(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a := &Attestation{}
 			require.NoError(t, a.DecodeSSZStrictWithConfig(enc, int(clparams.IzarVersion), cfg))
-			require.Equal(t, 16, a.CommitteeBits.BitCap())
+			require.Equal(t, 64, a.CommitteeBits.BitCap())
 			require.Equal(t, []int{3}, a.CommitteeBits.GetOnIndices())
 			require.Equal(t, 10, a.AggregationBits.Bits())
 			require.Equal(t, uint64(9), a.Data.Slot)
@@ -62,15 +62,6 @@ func TestAttestationPQSSZ(t *testing.T) {
 			require.Equal(t, common.HexToHash(pqAttestationRoot), common.Hash(mustHash(t, a.Copy())))
 		})
 	}
-}
-
-func TestAttestationPQRejectsGloasCommitteeBitsWidth(t *testing.T) {
-	enc := hexutil.MustDecode(pqAttestationSSZ)
-	mainnet := clparams.MainnetBeaconConfig
-	a := &Attestation{}
-	require.NoError(t, a.DecodeSSZWithConfig(enc, int(clparams.IzarVersion), &mainnet))
-	a.CommitteeBits = NewBitVector(int(mainnet.MaxCommitteesPerSlot))
-	require.Error(t, a.ValidateForConfig(&mainnet, clparams.IzarVersion))
 }
 
 func mustHash(t *testing.T, o interface{ HashSSZ() ([32]byte, error) }) [32]byte {
@@ -207,15 +198,15 @@ func TestSingleAttestationToAttestationPQ(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
 	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
-	single := &SingleAttestation{CommitteeIndex: 15, Data: &AttestationData{}}
+	single := &SingleAttestation{CommitteeIndex: 63, Data: &AttestationData{}}
 
 	att, err := single.ToAttestation(3, 8, &cfg)
 	require.NoError(t, err)
-	require.Equal(t, int(cfg.MaxCommitteesPerSlotPQ), att.CommitteeBits.BitCap())
-	require.True(t, att.CommitteeBits.GetBitAt(15))
+	require.Equal(t, int(cfg.MaxCommitteesPerSlot), att.CommitteeBits.BitCap())
+	require.True(t, att.CommitteeBits.GetBitAt(63))
 	require.NoError(t, att.ValidateForConfig(&cfg, clparams.IzarVersion))
 
-	single.CommitteeIndex = 16
+	single.CommitteeIndex = 64
 	_, err = single.ToAttestation(3, 8, &cfg)
 	require.Error(t, err)
 }

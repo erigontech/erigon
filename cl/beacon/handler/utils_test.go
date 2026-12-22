@@ -319,8 +319,6 @@ func setupTestingHandlerWithPeerHeads(t *testing.T, v clparams.StateVersion, log
 		nil,
 		nil,
 		nil,
-		nil,
-		nil,
 		peerHeads,
 	) // TODO: add tests
 	h.o.Do(h.init)

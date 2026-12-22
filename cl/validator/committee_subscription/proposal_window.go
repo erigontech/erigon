@@ -59,8 +59,7 @@ func (c *CommitteeSubscribeMgmt) subscribeForUpcomingProposal() {
 	}
 	// Topic expiries only grow, so the duty and persistent subnets keep theirs, and windows of close proposals merge.
 	expiry := c.ethClock.GetSlotTime(proposalSlot + 1)
-	subnetCount := c.beaconConfig.AttestationSubnetCountAtEpoch(proposalSlot/c.beaconConfig.SlotsPerEpoch, c.netConfig)
-	for subnet := range subnetCount {
+	for subnet := range c.netConfig.AttestationSubnetCount {
 		if err := c.gossipManager.SubscribeWithExpiry(gossip.TopicNameBeaconAttestation(subnet), expiry); err != nil {
 			log.Debug("[CommitteeSubscribeMgmt] failed to subscribe attestation subnet for a local proposal", "subnet", subnet, "proposalSlot", proposalSlot, "err", err)
 		}

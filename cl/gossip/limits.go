@@ -80,21 +80,12 @@ func MaxSSZSize(topicName string, beacon *clparams.BeaconChainConfig) uint64 {
 	}
 }
 
-// maxSSZSizePQ gives the bounds of the PQ types with XMSS signatures and STARK proofs. Each is at least the
+// maxSSZSizePQ gives the bounds of the PQ types with XMSS signatures. Each is at least the
 // bound of the type it replaces, so a network that schedules PQ can use it for every fork digest.
 func maxSSZSizePQ(topicName string, beacon *clparams.BeaconChainConfig) (uint64, bool) {
-	committees, validators := beacon.MaxCommitteesPerSlotPQ, beacon.MaxValidatorsPerCommittee
-	proof := sszOffsetSize + beacon.MaxStarkProofSize
 	switch {
-	case topicName == TopicNameBeaconAggregateAndProof:
-		attestation := sszOffsetSize + attestationDataSize + (committees+7)/8 + bitlistSize(committees*validators)
-		aggregateAndProof := 8 + sszOffsetSize + attestation + proof
-		return sszOffsetSize + clparams.XMSSSignatureSize + aggregateAndProof, true
 	case IsTopicBeaconAttestation(topicName):
 		return 2*8 + attestationDataSize + clparams.XMSSSignatureSize, true
-	case topicName == TopicNameAttesterSlashing:
-		indexedAttestation := sszOffsetSize + 8*committees*validators + attestationDataSize + proof
-		return 2*sszOffsetSize + 2*indexedAttestation, true
 	case topicName == TopicNameProposerSlashing:
 		return 2 * (beaconBlockHeaderSize + clparams.XMSSSignatureSize), true
 	case topicName == TopicNameExecutionPayloadBid:

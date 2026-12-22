@@ -52,12 +52,6 @@ type CommitteeSubscribeMgmt struct {
 	aggregationPool aggregation.AggregationPool
 	ethClock        eth_clock.EthereumClock
 	validatorParams *validator_params.ValidatorParams
-	pqAggregator    pqAggregatorDuties
-}
-
-// pqAggregatorDuties schedules the aggregates of local PQ aggregators.
-type pqAggregatorDuties interface {
-	AddDuty(slot, committeeIndex, validatorIndex uint64) error
 }
 
 func NewCommitteeSubscribeManagement(
@@ -68,7 +62,6 @@ func NewCommitteeSubscribeManagement(
 	aggregationPool aggregation.AggregationPool,
 	ethClock eth_clock.EthereumClock,
 	validatorParams *validator_params.ValidatorParams,
-	pqAggregator pqAggregatorDuties,
 ) *CommitteeSubscribeMgmt {
 	c := &CommitteeSubscribeMgmt{
 		beaconConfig:    beaconConfig,
@@ -78,7 +71,6 @@ func NewCommitteeSubscribeManagement(
 		aggregationPool: aggregationPool,
 		ethClock:        ethClock,
 		validatorParams: validatorParams,
-		pqAggregator:    pqAggregator,
 	}
 	return c
 }
@@ -102,13 +94,7 @@ func (c *CommitteeSubscribeMgmt) AddAttestationSubscription(ctx context.Context,
 	if !p.IsAggregator {
 		return nil
 	}
-	if isPQ {
-		if err := c.pqAggregator.AddDuty(slot, cIndex, p.ValidatorIndex); err != nil {
-			log.Warn("Could not add a PQ aggregator duty", "slot", slot, "committeeIndex", cIndex, "validatorIndex", p.ValidatorIndex, "err", err)
-		}
-	}
-	subnetCount := c.beaconConfig.AttestationSubnetCountAtEpoch(slot/c.beaconConfig.SlotsPerEpoch, c.netConfig)
-	subnetId := subnets.ComputeSubnetForAttestation(p.CommitteesAtSlot, slot, cIndex, c.beaconConfig.SlotsPerEpoch, subnetCount)
+	subnetId := subnets.ComputeSubnetForAttestation(p.CommitteesAtSlot, slot, cIndex, c.beaconConfig.SlotsPerEpoch, c.netConfig.AttestationSubnetCount)
 
 	epochDuration := 2 * time.Duration(c.beaconConfig.SlotsPerEpoch) * time.Duration(c.beaconConfig.SecondsPerSlot) * time.Second
 	// set sentinel gossip expiration by subnet id

@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"slices"
 	"strconv"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
@@ -33,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
-	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
@@ -53,9 +51,6 @@ type attesterDutyResponse struct {
 	ValidatorCommitteeIndex uint64          `json:"validator_committee_index,string"`
 	CommitteesAtSlot        uint64          `json:"committees_at_slot,string"`
 	Slot                    uint64          `json:"slot,string"`
-	// From PQ: whether the validator is in the aggregation committee, and its position there.
-	IsAggregator       *bool  `json:"is_aggregator,omitempty"`
-	AggregatorPosition string `json:"aggregator_position,omitempty"`
 }
 
 func computeDependentRootSlot(epoch, slotsPerEpoch uint64, usePreviousEpochRule bool) uint64 {
@@ -179,22 +174,6 @@ func appendEpochAttesterDuties(resp []attesterDutyResponse, idxSet map[int]struc
 	return resp, nil
 }
 
-func setAggregatorDuties(s *state.CachingBeaconState, duties []attesterDutyResponse) error {
-	for i := range duties {
-		committee, err := state.GetAggregationCommittee(s, duties[i].Slot, duties[i].CommitteeIndex)
-		if err != nil {
-			return err
-		}
-		position := slices.Index(committee, duties[i].ValidatorIndex)
-		isAggregator := position >= 0
-		duties[i].IsAggregator = &isAggregator
-		if isAggregator {
-			duties[i].AggregatorPosition = strconv.Itoa(position)
-		}
-	}
-	return nil
-}
-
 func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	if err := a.refuseLaggingHead(); err != nil {
 		return nil, err
@@ -238,8 +217,6 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 	var dependentRoot common.Hash
 	var servedHeadRoot common.Hash
 	var optimistic, useHistory, stallAdvance bool
-	var advanced *state.CachingBeaconState
-	var advancedToSlot uint64
 
 	if err := a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
 		headEpoch := state.Epoch(s)
@@ -268,18 +245,6 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 				committee, err := s.GetBeaconCommitee(slot, committeeIndex)
 				return committee, committeeCount, err
 			})
-		if err != nil {
-			return err
-		}
-		if s.Version() < clparams.IzarVersion {
-			return nil
-		}
-		if epoch <= headEpoch+s.BeaconConfig().MinSeedLookahead {
-			return setAggregatorDuties(s, resp)
-		}
-		// The aggregation committees of this epoch enter the window at the next epoch transition.
-		advanced, err = a.copyHeadStateForDuties(s)
-		advancedToSlot = (headEpoch + 1) * a.beaconChainCfg.SlotsPerEpoch
 		return err
 	}); err != nil {
 		return nil, err
@@ -299,14 +264,6 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 				return committee, committeesAtSlot, nil
 			})
 		if err != nil {
-			return nil, err
-		}
-	}
-	if advanced != nil {
-		if err := transition.DefaultMachine.ProcessSlots(advanced, advancedToSlot); err != nil {
-			return nil, err
-		}
-		if err := setAggregatorDuties(advanced, resp); err != nil {
 			return nil, err
 		}
 	}
@@ -354,7 +311,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("active validator indices not found for slot %d", expectedSlot))
 	}
 
-	committeesPerSlot := a.beaconChainCfg.CommitteeCountPerSlot(a.beaconChainCfg.GetCurrentStateVersion(epoch), epoch, uint64(len(activeIdxs)))
+	committeesPerSlot := max(min(a.beaconChainCfg.MaxCommitteesPerSlot, uint64(len(activeIdxs))/a.beaconChainCfg.SlotsPerEpoch/a.beaconChainCfg.TargetCommitteeSize), 1)
 
 	mixPosition := (epoch + a.beaconChainCfg.EpochsPerHistoricalVector - a.beaconChainCfg.MinSeedLookahead - 1) % a.beaconChainCfg.EpochsPerHistoricalVector
 	mix, err := a.stateReader.ReadRandaoMixBySlotAndIndex(stateGetter, expectedSlot, mixPosition)

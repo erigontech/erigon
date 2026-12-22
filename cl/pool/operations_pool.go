@@ -64,10 +64,19 @@ func ComputeKeyForProposerSlashing(slashing *cltypes.ProposerSlashing) common.By
 
 func ComputeKeyForAttesterSlashing(slashing *cltypes.AttesterSlashing) common.Bytes96 {
 	a1, a2 := slashing.Attestation_1, slashing.Attestation_2
-	if a1.Proof != nil {
-		return doubleSignatureKey(a1.Proof.Bytes(), a2.Proof.Bytes())
+	if a1.Version() >= clparams.IzarVersion {
+		return doubleSignatureKey(indexedAttestationRoot(a1), indexedAttestationRoot(a2))
 	}
 	return doubleSignatureKey(a1.Signature[:], a2.Signature[:])
+}
+
+// indexedAttestationRoot identifies an indexed attestation that has no signature to key it by.
+func indexedAttestationRoot(att *cltypes.IndexedAttestation) []byte {
+	root, err := att.HashSSZ()
+	if err != nil {
+		return nil
+	}
+	return root[:]
 }
 
 // OperationsPool is the collection of all gossip-collectable operations.

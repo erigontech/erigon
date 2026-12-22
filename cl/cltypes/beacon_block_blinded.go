@@ -562,10 +562,6 @@ func (b *BlindedBeaconBody) GetVRFProof() []byte {
 	return nil
 }
 
-func (b *BlindedBeaconBody) GetAttestationProof() []byte {
-	return nil
-}
-
 func (b *BlindedBeaconBody) GetRandaoReveal() common.Bytes96 {
 	return b.RandaoReveal
 }

@@ -228,36 +228,6 @@ func IsAttestationSameSlot(s abstract.BeaconState, data *solid.AttestationData) 
 	return blockRoot == slotBlockRoot && blockRoot != prevBlockRoot, nil
 }
 
-func MinAttestationInclusionDelay(s abstract.BeaconState) uint64 {
-	if s.Version() >= clparams.IzarVersion {
-		return s.BeaconConfig().MinAttestationInclusionDelayPQ
-	}
-	return s.BeaconConfig().MinAttestationInclusionDelay
-}
-
-// GetLatestBlockSlot returns the slot of the latest block at or before slot, where parentSlot is the slot of
-// the parent of the block being processed. Implements PQ get_latest_block_slot.
-func GetLatestBlockSlot(s abstract.BeaconState, slot, parentSlot uint64) (uint64, error) {
-	if parentSlot <= slot {
-		return parentSlot, nil
-	}
-	blockRoot, err := s.GetBlockRootAtSlot(slot)
-	if err != nil {
-		return 0, err
-	}
-	for slot > 0 && slot+s.BeaconConfig().SlotsPerHistoricalRoot > s.Slot() {
-		prevRoot, err := s.GetBlockRootAtSlot(slot - 1)
-		if err != nil {
-			return 0, err
-		}
-		if prevRoot != blockRoot {
-			break
-		}
-		slot--
-	}
-	return slot, nil
-}
-
 // CheckValidatorCountFitsUint32 panics when a registry of n entries has an index that does not fit in uint32, i.e. n > 1<<32.
 func CheckValidatorCountFitsUint32(n int) {
 	if uint64(n) > 1<<32 {

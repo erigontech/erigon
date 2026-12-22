@@ -201,7 +201,7 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 		return nil, nil, nil, errors.New("old-style deposits are not allowed after Fulu")
 	}
 	if s.Version() >= clparams.GloasVersion {
-		if err := validateGloasOperationCounts(blockBody, s.BeaconConfig(), s.Version()); err != nil {
+		if err := validateGloasOperationCounts(blockBody, s.BeaconConfig()); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -225,9 +225,6 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 
 	// PQ removes voluntary exits, BLS-to-execution changes and payload attestations from the block
 	if s.Version() >= clparams.IzarVersion {
-		if impl.FullValidate() {
-			err = processStark(s, blockBody)
-		}
 		return
 	}
 
@@ -315,22 +312,6 @@ func verifyPQSignatures(s abstract.BeaconState, body cltypes.GenericBeaconBody) 
 	})
 }
 
-// processStark is the PQ process_stark: the block proof covers the signatures of all its attestations.
-func processStark(s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) error {
-	var statements []pq.Statement
-	if err := solid.RangeErr[*solid.Attestation](blockBody.GetAttestations(), func(_ int, attestation *solid.Attestation, _ int) error {
-		attestationStatements, err := state.GetAttestationStatements(s, attestation)
-		statements = append(statements, attestationStatements...)
-		return err
-	}); err != nil {
-		return fmt.Errorf("processStark: %w", err)
-	}
-	if err := pq.AggregateVerify(pq.Claims(statements), blockBody.GetAttestationProof()); err != nil {
-		return fmt.Errorf("processStark: %w", err)
-	}
-	return nil
-}
-
 func processPayloadAttestations(impl BlockOperationProcessor, s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {
 	err = solid.RangeErr[*cltypes.PayloadAttestation](blockBody.GetPayloadAttestations(), func(index int, attestation *cltypes.PayloadAttestation, length int) error {
 		if err := impl.ProcessPayloadAttestation(s, attestation); err != nil {
@@ -352,11 +333,7 @@ func processPayloadAttestations(impl BlockOperationProcessor, s abstract.BeaconS
 	return
 }
 
-func validateGloasOperationCounts(blockBody cltypes.GenericBeaconBody, cfg *clparams.BeaconChainConfig, version clparams.StateVersion) error {
-	attestationsLimit := cfg.MaxAttestationsElectra
-	if version >= clparams.IzarVersion {
-		attestationsLimit = cfg.MaxAttestationsPQ
-	}
+func validateGloasOperationCounts(blockBody cltypes.GenericBeaconBody, cfg *clparams.BeaconChainConfig) error {
 	operationCounts := []struct {
 		name  string
 		count int
@@ -364,7 +341,7 @@ func validateGloasOperationCounts(blockBody cltypes.GenericBeaconBody, cfg *clpa
 	}{
 		{"proposer slashings", blockBody.GetProposerSlashings().Len(), cfg.MaxProposerSlashings},
 		{"attester slashings", blockBody.GetAttesterSlashings().Len(), cfg.MaxAttesterSlashingsElectra},
-		{"attestations", blockBody.GetAttestations().Len(), attestationsLimit},
+		{"attestations", blockBody.GetAttestations().Len(), cfg.MaxAttestationsElectra},
 		{"voluntary exits", blockBody.GetVoluntaryExits().Len(), cfg.MaxVoluntaryExits},
 		{"BLS-to-execution changes", blockBody.GetExecutionChanges().Len(), cfg.MaxBlsToExecutionChanges},
 		{"payload attestations", blockBody.GetPayloadAttestations().Len(), cfg.MaxPayloadAttestations},

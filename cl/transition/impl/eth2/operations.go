@@ -1465,7 +1465,7 @@ func IsAttestationApplicable(s abstract.BeaconState, attestation *solid.Attestat
 		return errors.New("ProcessAttestation: attestation slot not in range")
 	}
 	if s.Version() >= clparams.DenebVersion &&
-		data.Slot+state.MinAttestationInclusionDelay(s) > stateSlot {
+		data.Slot+beaconConfig.MinAttestationInclusionDelay > stateSlot {
 		return errors.New("ProcessAttestation: attestation slot not in range")
 	}
 	cIndex := data.CommitteeIndex

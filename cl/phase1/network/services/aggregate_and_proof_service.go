@@ -239,11 +239,6 @@ func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
 
 func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip) error {
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
-	if a.beaconCfg.GetCurrentStateVersion(signedAggregate.Message.Aggregate.Data.Target.Epoch) >= clparams.IzarVersion {
-		return a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
-			return verifyAggregatorXMSS(headState, signedAggregate)
-		})
-	}
 	var signature1, signingRoot1, pubKey1, signature2, signingRoot2, pubKey2 []byte
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		var err error
@@ -302,6 +297,9 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 			return fmt.Errorf("%w: aggregate fork digest does not match topic", ErrIgnore)
 		}
 	}
+	if clversion >= clparams.IzarVersion {
+		return errors.New("izar has no aggregates")
+	}
 	aggregateAndProof.SignedAggregateAndProof.SetVersion(clversion)
 	if err := aggregate.ValidateForConfig(a.beaconCfg, clversion); err != nil {
 		return err
@@ -345,21 +343,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if seenErr != nil && !errors.Is(seenErr, ErrAggregatorAlreadySeen) {
 		pqAttempt.Note(telemetry.ReasonDuplicate)
 		return seenErr
-	}
-	if clversion >= clparams.IzarVersion {
-		if seenErr != nil {
-			pqAttempt.Note(telemetry.ReasonDuplicate)
-			return seenErr
-		}
-		// [IGNORE] A valid aggregate with a superset of aggregation bits has not already been seen
-		covering, err := a.opPool.PQAttestations.Covering(aggregate)
-		if err != nil {
-			return err
-		}
-		if covering != nil {
-			pqAttempt.Note(telemetry.ReasonAlreadyCovered)
-			return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateCovered)
-		}
 	}
 
 	currentSlot := a.ethClock.GetCurrentSlot()
@@ -471,33 +454,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if a.test {
 		return nil
 	}
-	if clversion >= clparams.IzarVersion {
-		if err := a.verifyPQAggregate(pqAttempt, aggregateAndProof.SignedAggregateAndProof, committeeIndex, attestingIndices); err != nil {
-			return err
-		}
-		if err := a.seenAggreatorIndexes.add(seenIndex, aggregateRoot, seenData, bits, aggregateAndProof.ImmediateProcess); err != nil {
-			pqAttempt.Note(telemetry.ReasonDuplicate)
-			return err
-		}
-		topic, gossipID := pqAttempt.Message()
-		added, err := a.opPool.PQAttestations.AddAggregate(pool.PQAggregate{
-			Attestation: aggregate,
-			Proof:       aggregateAndProof.SignedAggregateAndProof.Message.Proof.Bytes(),
-			Topic:       topic,
-			GossipID:    gossipID,
-		})
-		pqAttempt.Pooled(added, err)
-		if err != nil {
-			return err
-		}
-		// A superset can arrive while this aggregate is verified.
-		if !added {
-			return fmt.Errorf("%w: %w", ErrIgnore, ErrAggregateCovered)
-		}
-		a.forkchoiceStore.ProcessAttestingIndicies(aggregate, attestingIndices)
-		return nil
-	}
-
 	// [REJECT] aggregate_and_proof.selection_proof selects the validator as an aggregator for the slot -- i.e. is_aggregator(state, aggregate.data.slot, index, aggregate_and_proof.selection_proof) returns True.
 	if !state.IsAggregator(a.beaconCfg, uint64(len(committee)), selectionProof) {
 		log.Warn("receveived aggregate and proof from invalid aggregator")

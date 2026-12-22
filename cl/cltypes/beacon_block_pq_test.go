@@ -30,8 +30,8 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
-// newPQTestBlock returns a PQ block with the PQ-only fields set: the XMSS signatures, the VRF proof, the block proof
-// and one attestation.
+// newPQTestBlock returns a PQ block with the PQ-only fields set: the XMSS signatures and the VRF proof, and one
+// attestation.
 func newPQTestBlock(t *testing.T) *SignedBeaconBlock {
 	t.Helper()
 	cfg := &clparams.MainnetBeaconConfig
@@ -39,11 +39,10 @@ func newPQTestBlock(t *testing.T) *SignedBeaconBlock {
 	block.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 1)
 	block.Block.Body.VRFProof = (*VRFProof)(pqFill(clparams.VRFProofSize, 2))
 	block.Block.Body.SignedExecutionPayloadBid.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 3)
-	require.NoError(t, block.Block.Body.Proof.SetBytes(pqFill(64, 4)))
 	attestation := &solid.Attestation{
-		AggregationBits: solid.BitlistFromBytes([]byte{1}, int(cfg.MaxCommitteesPerSlotPQ*cfg.MaxValidatorsPerCommittee)),
+		AggregationBits: solid.BitlistFromBytes([]byte{1}, int(cfg.MaxCommitteesPerSlot*cfg.MaxValidatorsPerCommittee)),
 		Data:            &solid.AttestationData{},
-		CommitteeBits:   solid.NewBitVector(int(cfg.MaxCommitteesPerSlotPQ)),
+		CommitteeBits:   solid.NewBitVector(int(cfg.MaxCommitteesPerSlot)),
 	}
 	attestation.SetVersion(clparams.IzarVersion)
 	block.Block.Body.Attestations.Append(attestation)
@@ -138,13 +137,13 @@ func TestPQBodyRootSkipsRemovedFields(t *testing.T) {
 	require.NoError(t, err)
 	attesterSlashings, err := body.AttesterSlashings.HashSSZProgressive(func(s *AttesterSlashing) ([32]byte, error) { return s.HashSSZProgressive() })
 	require.NoError(t, err)
-	active := make([]bool, 14)
+	active := make([]bool, 13)
 	for i := range active {
 		active[i] = !slices.Contains([]int{1, 6, 7, 8, 9, 11}, i)
 	}
 	want, err := merkle_tree.ProgressiveContainerRoot(active,
 		body.VRFProof[:], body.Graffiti[:], proposerSlashings[:], attesterSlashings[:], progressiveRoot(body.Attestations.HashSSZProgressive),
-		body.SignedExecutionPayloadBid, body.ParentExecutionRequests, body.Proof)
+		body.SignedExecutionPayloadBid, body.ParentExecutionRequests)
 	require.NoError(t, err)
 	got, err := body.HashSSZ()
 	require.NoError(t, err)

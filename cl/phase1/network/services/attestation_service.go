@@ -439,8 +439,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		return fmt.Errorf("committee index out of range, %d >= %d", committeeIndex, committeesPerSlot)
 	}
 	// [REJECT] The attestation is for the correct subnet -- i.e. compute_subnet_for_attestation(committees_per_slot, attestation.data.slot, index) == subnet_id
-	subnetCount := s.beaconCfg.AttestationSubnetCountAtEpoch(slot/s.beaconCfg.SlotsPerEpoch, s.netCfg)
-	subnetID := computeSubnetForAttestation(committeesPerSlot, slot, committeeIndex, s.beaconCfg.SlotsPerEpoch, subnetCount)
+	subnetID := computeSubnetForAttestation(committeesPerSlot, slot, committeeIndex, s.beaconCfg.SlotsPerEpoch, s.netCfg.AttestationSubnetCount)
 	switch {
 	case subnet == nil && att.ImmediateProcess:
 		att.SubnetID = subnetID

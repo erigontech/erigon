@@ -41,25 +41,12 @@ const (
 
 var pqAttestationActiveFields = []bool{true, true, false, true}
 
-// maxCommitteesPerSlot returns the CommitteeBits width of version in cfg, or 0 without one.
-func maxCommitteesPerSlot(cfg *clparams.BeaconChainConfig, version clparams.StateVersion) int {
-	switch {
-	case cfg == nil:
+// maxCommitteesPerSlot returns the CommitteeBits width in cfg, or 0 without one.
+func maxCommitteesPerSlot(cfg *clparams.BeaconChainConfig) int {
+	if cfg == nil {
 		return 0
-	case version >= clparams.IzarVersion && cfg.MaxCommitteesPerSlotPQ == 0:
-		return maxCommitteesPerSlotMainnet(version)
-	case version >= clparams.IzarVersion:
-		return int(cfg.MaxCommitteesPerSlotPQ)
-	default:
-		return int(cfg.MaxCommitteesPerSlot)
 	}
-}
-
-func maxCommitteesPerSlotMainnet(version clparams.StateVersion) int {
-	if version >= clparams.IzarVersion {
-		return int(clparams.MainnetBeaconConfig.MaxCommitteesPerSlotPQ)
-	}
-	return clparams.MaxSupportedCommitteesPerSlot
+	return int(cfg.MaxCommitteesPerSlot)
 }
 
 func (a *Attestation) signatureSize() int {
@@ -101,7 +88,7 @@ func (a *Attestation) SetBeaconConfig(cfg *clparams.BeaconChainConfig) {
 	if a == nil || cfg == nil || a.AggregationBits == nil || a.CommitteeBits == nil {
 		return
 	}
-	a.AggregationBits.SetLimit(maxCommitteesPerSlot(cfg, a.version) * maxValidatorsPerCommittee)
+	a.AggregationBits.SetLimit(maxCommitteesPerSlot(cfg) * maxValidatorsPerCommittee)
 }
 
 func (a *Attestation) ValidateForConfig(cfg *clparams.BeaconChainConfig, version clparams.StateVersion) error {
@@ -110,7 +97,7 @@ func (a *Attestation) ValidateForConfig(cfg *clparams.BeaconChainConfig, version
 	}
 	aggregationBitsLimit := maxValidatorsPerCommittee
 	if version >= clparams.ElectraVersion {
-		aggregationBitsLimit = maxCommitteesPerSlot(cfg, version) * maxValidatorsPerCommittee
+		aggregationBitsLimit = maxCommitteesPerSlot(cfg) * maxValidatorsPerCommittee
 	}
 	if a.AggregationBits.Bits() > aggregationBitsLimit {
 		return fmt.Errorf("aggregation bits length exceeds limit: %d > %d", a.AggregationBits.Bits(), aggregationBitsLimit)
@@ -125,7 +112,7 @@ func (a *Attestation) ValidateForConfig(cfg *clparams.BeaconChainConfig, version
 	if a.CommitteeBits == nil {
 		return errors.New("missing committee bits after Electra")
 	}
-	if err := a.CommitteeBits.ValidateSize(maxCommitteesPerSlot(cfg, version)); err != nil {
+	if err := a.CommitteeBits.ValidateSize(maxCommitteesPerSlot(cfg)); err != nil {
 		return fmt.Errorf("invalid committee bits: %w", err)
 	}
 	return nil
@@ -203,17 +190,17 @@ func (a *Attestation) decodeSSZWithConfig(buf []byte, version int, cfg *clparams
 			return ssz.ErrLowBufferSize
 		}
 		committeeBitsLimit := committeeBitsBytes * 8
-		committees := maxCommitteesPerSlot(cfg, clversion)
+		committees := maxCommitteesPerSlot(cfg)
 		if committees > 0 {
 			committeeBitsLimit = committees
 			expectedBytes := (committeeBitsLimit + 7) / 8
 			if committeeBitsBytes != expectedBytes {
 				return fmt.Errorf("invalid committee bits byte length: %d != %d", committeeBitsBytes, expectedBytes)
 			}
-		} else if committeeBitsBytes > (maxCommitteesPerSlotMainnet(clversion)+7)/8 {
+		} else if committeeBitsBytes > (clparams.MaxSupportedCommitteesPerSlot+7)/8 {
 			return errCommitteeBitsTooWide
 		}
-		aggrBitsLimit := maxCommitteesPerSlotMainnet(clversion) * maxValidatorsPerCommittee
+		aggrBitsLimit := aggregationBitsSizeElectra
 		if committees > 0 {
 			aggrBitsLimit = committees * maxValidatorsPerCommittee
 		}
@@ -485,9 +472,9 @@ func (s *SingleAttestation) ToAttestation(memberIndexInCommittee int, committeeL
 	if versionKnown {
 		version = cfg.GetCurrentStateVersion(s.Data.Slot / cfg.SlotsPerEpoch)
 	}
-	maxCommittees := maxCommitteesPerSlot(cfg, version)
+	maxCommittees := maxCommitteesPerSlot(cfg)
 	if maxCommittees == 0 {
-		maxCommittees = maxCommitteesPerSlotMainnet(version)
+		maxCommittees = clparams.MaxSupportedCommitteesPerSlot
 	}
 	committeeBits := NewBitVector(maxCommittees)
 	if err := committeeBits.SetBitAt(int(s.CommitteeIndex), true); err != nil {

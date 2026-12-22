@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -32,7 +31,6 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -43,8 +41,7 @@ func xmssPubkey(i int) common.Bytes40 {
 	return common.Bytes40{byte(i + 1), 0xaa}
 }
 
-// pqDutiesState is a PQ head state at slot 0 with 256 validators (8 per committee, one committee per slot) and the
-// aggregation committees of epochs 0 and 1.
+// pqDutiesState is a PQ head state at slot 0 with 256 validators (8 per committee, one committee per slot).
 func pqDutiesState(t *testing.T) *state.CachingBeaconState {
 	t.Helper()
 	cfg := pqConfig()
@@ -62,16 +59,6 @@ func pqDutiesState(t *testing.T) *state.CachingBeaconState {
 		s.AddCurrentEpochParticipationFlags(0)
 		s.AddPreviousEpochParticipationFlags(0)
 	}
-	window := solid.NewAggregationCommitteeWindow(int((2 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
-	for i := range window.Length() {
-		window.Set(i, &solid.AggregationCommittees{Committees: [][]uint64{{}}})
-	}
-	for slot := range 2 * cfg.SlotsPerEpoch {
-		committees, err := s.ComputeAggregationCommittees(slot)
-		require.NoError(t, err)
-		window.Set(int(cfg.SlotsPerEpoch+slot), committees)
-	}
-	s.SetAggregationCommitteeWindow(window)
 	return s
 }
 
@@ -118,19 +105,12 @@ func TestValidatorIdIsTheXMSSPubkeyAtPQ(t *testing.T) {
 	require.Contains(t, filter.pubkeys, padded)
 }
 
-// requireAttesterDutiesAtPQ asks for the attester duties of every validator at epoch and checks the 32-byte keys and
-// the aggregators against the aggregation committees of want.
-func requireAttesterDutiesAtPQ(t *testing.T, h *ApiHandler, epoch uint64, want *state.CachingBeaconState) {
+// requireAttesterDutiesAtPQ asks for the attester duties of every validator at epoch and checks the 32-byte keys.
+// Validators do not aggregate, so no duty is an aggregator duty.
+func requireAttesterDutiesAtPQ(t *testing.T, h *ApiHandler, epoch uint64) {
 	t.Helper()
 	var attester struct {
-		Data []struct {
-			Pubkey             string `json:"pubkey"`
-			ValidatorIndex     uint64 `json:"validator_index,string"`
-			Slot               uint64 `json:"slot,string"`
-			CommitteeIndex     uint64 `json:"committee_index,string"`
-			IsAggregator       *bool  `json:"is_aggregator"`
-			AggregatorPosition string `json:"aggregator_position"`
-		} `json:"data"`
+		Data []map[string]json.RawMessage `json:"data"`
 	}
 	ids := make([]string, 256)
 	for i := range ids {
@@ -141,40 +121,21 @@ func requireAttesterDutiesAtPQ(t *testing.T, h *ApiHandler, epoch uint64, want *
 	path := "/eth/v1/validator/duties/attester/" + strconv.FormatUint(epoch, 10)
 	require.NoError(t, json.Unmarshal(postDuties(t, h, path, string(body)), &attester))
 	require.Len(t, attester.Data, 256)
-	aggregators := 0
 	for _, duty := range attester.Data {
-		require.Equal(t, xmssPubkey(int(duty.ValidatorIndex)).String(), duty.Pubkey)
-		committee, err := state.GetAggregationCommittee(want, duty.Slot, duty.CommitteeIndex)
+		var index string
+		require.NoError(t, json.Unmarshal(duty["validator_index"], &index))
+		validatorIndex, err := strconv.Atoi(index)
 		require.NoError(t, err)
-		position := slices.Index(committee, duty.ValidatorIndex)
-		require.NotNil(t, duty.IsAggregator)
-		require.Equal(t, position >= 0, *duty.IsAggregator, "validator %d", duty.ValidatorIndex)
-		if position >= 0 {
-			aggregators++
-			require.Equal(t, strconv.Itoa(position), duty.AggregatorPosition)
-		} else {
-			require.Empty(t, duty.AggregatorPosition)
-		}
+		require.JSONEq(t, strconv.Quote(xmssPubkey(validatorIndex).String()), string(duty["pubkey"]))
+		require.NotContains(t, duty, "is_aggregator")
+		require.NotContains(t, duty, "aggregator_position")
 	}
-	require.Equal(t, 32*clparams.AggregatorsPerCommittee, aggregators)
 }
 
-// The aggregation committees of the epoch after next are not in the head state window yet: they come from a copy of
-// the head state advanced to the next epoch, as the epoch transition will compute them.
-func TestAttesterDutiesTwoEpochsAheadOfTheHeadAtPQ(t *testing.T) {
-	h, s := setupPQDutiesHandler(t)
-	setDutiesClockEpoch(h, 1)
-	advanced, err := h.copyHeadStateForDuties(s)
-	require.NoError(t, err)
-	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, h.beaconChainCfg.SlotsPerEpoch))
-	requireAttesterDutiesAtPQ(t, h, 2, advanced)
-}
-
-// At PQ the duties give the 32-byte XMSS key, and attester duties tell which validators aggregate and at which
-// position of their aggregation committee.
+// At PQ the duties give the 32-byte XMSS key.
 func TestDutiesAtPQ(t *testing.T) {
-	h, s := setupPQDutiesHandler(t)
-	requireAttesterDutiesAtPQ(t, h, 0, s)
+	h, _ := setupPQDutiesHandler(t)
+	requireAttesterDutiesAtPQ(t, h, 0)
 
 	var proposer struct {
 		Data []struct {

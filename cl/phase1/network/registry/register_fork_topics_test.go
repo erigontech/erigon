@@ -272,7 +272,7 @@ func TestPreDenebDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
 	}
 }
 
-func TestPQDigestSubscribesOnlyPQTopics(t *testing.T) {
+func TestIzarDigestSubscribesOnlyIzarTopics(t *testing.T) {
 	h := newForkTopicsHarness(t, clparams.IzarVersion, (topicTestFuluEpoch-5)*topicTestSlots, true)
 	names := h.topicNames(topicTestElectraDigest)
 	for _, removed := range []string{
@@ -280,13 +280,12 @@ func TestPQDigestSubscribesOnlyPQTopics(t *testing.T) {
 		clgossip.TopicNameBlsToExecutionChange,
 		clgossip.TopicNameSyncCommitteeContributionAndProof,
 		clgossip.TopicNameSyncCommittee(0),
-		clgossip.TopicNameBeaconAttestation(clparams.MainnetBeaconConfig.AttestationSubnetCountPQ),
+		clgossip.TopicNameBeaconAggregateAndProof,
 	} {
 		require.NotContains(t, names, removed)
 	}
-	require.Equal(t, int(clparams.MainnetBeaconConfig.AttestationSubnetCountPQ), countPrefix(names, "beacon_attestation_"))
+	require.Equal(t, int(clparams.NetworkConfigs[chainspec.MainnetChainID].AttestationSubnetCount), countPrefix(names, "beacon_attestation_"))
 	require.Contains(t, names, clgossip.TopicNameBeaconBlock)
-	require.Contains(t, names, clgossip.TopicNameBeaconAggregateAndProof)
 }
 
 func TestNewForkTopicsKeepRequestedExpiry(t *testing.T) {

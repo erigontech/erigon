@@ -28,7 +28,6 @@ import (
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
@@ -40,30 +39,14 @@ type AggregateAndProof struct {
 	AggregatorIndex uint64             `json:"aggregator_index,string"`
 	Aggregate       *solid.Attestation `json:"aggregate"`
 	SelectionProof  common.Bytes96     `json:"selection_proof"`
-	Proof           *solid.ByteListSSZ `json:"proof,omitempty"` // replaces SelectionProof from PQ
 	version         clparams.StateVersion
 }
 
 func (a *AggregateAndProof) SetVersion(version clparams.StateVersion) {
 	a.version = version
-	if version >= clparams.IzarVersion && a.Proof == nil {
-		a.Proof = newAttestationProof(nil)
-	}
 	if a.Aggregate != nil {
 		a.Aggregate.SetVersion(version)
 	}
-}
-
-func (a *AggregateAndProof) MarshalJSON() ([]byte, error) {
-	type plain AggregateAndProof
-	if a.version < clparams.IzarVersion {
-		return json.Marshal((*plain)(a))
-	}
-	return json.Marshal(struct {
-		AggregatorIndex uint64             `json:"aggregator_index,string"`
-		Aggregate       *solid.Attestation `json:"aggregate"`
-		Proof           *solid.ByteListSSZ `json:"proof"`
-	}{a.AggregatorIndex, a.Aggregate, a.Proof})
 }
 
 func (a *AggregateAndProof) UnmarshalJSON(data []byte) error {
@@ -90,17 +73,9 @@ func (a *AggregateAndProof) UnmarshalJSON(data []byte) error {
 			}
 		}
 	}
-	proof := a.Proof
-	if raw, ok := fields["proof"]; ok && a.version >= clparams.IzarVersion {
-		proof = newAttestationProof(nil)
-		if err := json.Unmarshal(raw, proof); err != nil {
-			return err
-		}
-	}
 	a.AggregatorIndex = decoded.AggregatorIndex
 	a.Aggregate = aggregate
 	a.SelectionProof = decoded.SelectionProof
-	a.Proof = proof
 	if a.Aggregate != nil {
 		a.Aggregate.SetVersion(a.version)
 	}
@@ -108,9 +83,6 @@ func (a *AggregateAndProof) UnmarshalJSON(data []byte) error {
 }
 
 func (a *AggregateAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
-	if a.version >= clparams.IzarVersion {
-		return ssz2.MarshalSSZ(dst, a.AggregatorIndex, a.Aggregate, a.Proof)
-	}
 	return ssz2.MarshalSSZ(dst, a.AggregatorIndex, a.Aggregate, a.SelectionProof[:])
 }
 
@@ -121,32 +93,21 @@ func (a *AggregateAndProof) Static() bool {
 func (a *AggregateAndProof) DecodeSSZ(buf []byte, version int) error {
 	a.version = clparams.StateVersion(version)
 	a.Aggregate = new(solid.Attestation)
-	if a.version >= clparams.IzarVersion {
-		a.Proof = newAttestationProof(nil)
-		return ssz2.UnmarshalSSZ(buf, version, &a.AggregatorIndex, a.Aggregate, a.Proof)
-	}
 	return ssz2.UnmarshalSSZ(buf, version, &a.AggregatorIndex, a.Aggregate, a.SelectionProof[:])
 }
 
 func (a *AggregateAndProof) EncodingSizeSSZ() int {
-	if a.version >= clparams.IzarVersion {
-		return 8 + 4 + a.Aggregate.EncodingSizeSSZ() + 4 + a.Proof.EncodingSizeSSZ()
-	}
 	return 108 + a.Aggregate.EncodingSizeSSZ()
 }
 
 func (a *AggregateAndProof) HashSSZ() ([32]byte, error) {
-	if a.version >= clparams.IzarVersion {
-		return merkle_tree.HashTreeRoot(a.AggregatorIndex, a.Aggregate, a.Proof)
-	}
 	return merkle_tree.HashTreeRoot(a.AggregatorIndex, a.Aggregate, a.SelectionProof[:])
 }
 
 type SignedAggregateAndProof struct {
-	Message       *AggregateAndProof `json:"message"`
-	Signature     common.Bytes96     `json:"signature"`
-	XMSSSignature []byte             `json:"-"` // replaces Signature from PQ
-	version       clparams.StateVersion
+	Message   *AggregateAndProof `json:"message"`
+	Signature common.Bytes96     `json:"signature"`
+	version   clparams.StateVersion
 }
 
 func (a *SignedAggregateAndProof) SetVersion(version clparams.StateVersion) {
@@ -156,24 +117,16 @@ func (a *SignedAggregateAndProof) SetVersion(version clparams.StateVersion) {
 	}
 }
 
-func (a *SignedAggregateAndProof) MarshalJSON() ([]byte, error) {
-	type plain SignedAggregateAndProof
-	return json.Marshal(struct {
-		*plain
-		Signature hexutil.Bytes `json:"signature"`
-	}{(*plain)(a), solid.SignatureJSON(a.Signature, a.XMSSSignature)})
-}
-
 func (a *SignedAggregateAndProof) UnmarshalJSON(data []byte) error {
+	decoded := struct {
+		Signature common.Bytes96 `json:"signature"`
+	}{Signature: a.Signature}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
 	fields := make(map[string]json.RawMessage)
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
-	}
-	signature, xmssSignature := a.Signature, a.XMSSSignature
-	if raw, ok := fields["signature"]; ok {
-		if err := solid.UnmarshalSignatureJSON(a.version, raw, &signature, &xmssSignature); err != nil {
-			return err
-		}
 	}
 	message := a.Message
 	if raw, ok := fields["message"]; ok {
@@ -188,7 +141,7 @@ func (a *SignedAggregateAndProof) UnmarshalJSON(data []byte) error {
 		}
 	}
 	a.Message = message
-	a.Signature, a.XMSSSignature = signature, xmssSignature
+	a.Signature = decoded.Signature
 	if a.Message != nil {
 		a.Message.SetVersion(a.version)
 	}
@@ -196,29 +149,21 @@ func (a *SignedAggregateAndProof) UnmarshalJSON(data []byte) error {
 }
 
 func (a *SignedAggregateAndProof) EncodeSSZ(dst []byte) ([]byte, error) {
-	sig, err := solid.EncodeSignatureField(a.version, &a.Signature, a.XMSSSignature)
-	if err != nil {
-		return nil, err
-	}
-	return ssz2.MarshalSSZ(dst, a.Message, sig)
+	return ssz2.MarshalSSZ(dst, a.Message, a.Signature[:])
 }
 
 func (a *SignedAggregateAndProof) DecodeSSZ(buf []byte, version int) error {
 	a.version = clparams.StateVersion(version)
 	a.Message = new(AggregateAndProof)
-	return ssz2.UnmarshalSSZ(buf, version, a.Message, solid.DecodeSignatureField(a.version, &a.Signature, &a.XMSSSignature))
+	return ssz2.UnmarshalSSZ(buf, version, a.Message, a.Signature[:])
 }
 
 func (a *SignedAggregateAndProof) EncodingSizeSSZ() int {
-	return 4 + a.Message.EncodingSizeSSZ() + solid.SignatureSize(a.version)
+	return 4 + signedStaticSize(a.Message.EncodingSizeSSZ())
 }
 
 func (a *SignedAggregateAndProof) HashSSZ() ([32]byte, error) {
-	sig, err := solid.EncodeSignatureField(a.version, &a.Signature, a.XMSSSignature)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return merkle_tree.HashTreeRoot(a.Message, sig)
+	return merkle_tree.HashTreeRoot(a.Message, a.Signature[:])
 }
 
 // Default mainnet sync committee bits size in bytes (512 / 8).

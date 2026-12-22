@@ -62,13 +62,12 @@ func TestSignedBeaconBlockPQJSON(t *testing.T) {
 
 	body := got["message"].(map[string]any)["body"].(map[string]any)
 	requireJSONKeys(t, body, "randao_reveal", "graffiti", "proposer_slashings", "attester_slashings", "attestations",
-		"signed_execution_payload_bid", "parent_execution_requests", "proof")
+		"signed_execution_payload_bid", "parent_execution_requests")
 	reveal := body["randao_reveal"].([]any)
 	require.Len(t, reveal, clparams.VRFProofSize/clparams.VRFProofChunkSize)
 	for i, chunk := range reveal {
 		require.Equal(t, hexutil.Encode(block.Block.Body.VRFProof[i*clparams.VRFProofChunkSize:(i+1)*clparams.VRFProofChunkSize]), chunk)
 	}
-	require.Equal(t, hexutil.Encode(block.Block.Body.Proof.Bytes()), body["proof"])
 	requireJSONKeys(t, body["attestations"].([]any)[0], "aggregation_bits", "data", "committee_bits")
 	bid := body["signed_execution_payload_bid"].(map[string]any)
 	require.Equal(t, hexutil.Encode(block.Block.Body.SignedExecutionPayloadBid.XMSSSignature), bid["signature"])
@@ -169,25 +168,7 @@ func TestPQSignedMessagesJSON(t *testing.T) {
 	require.Equal(t, xmss, got["signed_header_1"].(map[string]any)["signature"])
 	require.Equal(t, xmss, got["signed_header_2"].(map[string]any)["signature"])
 
-	enc := binary.LittleEndian.AppendUint32(nil, 4+clparams.XMSSSignatureSize)
-	enc = append(append(enc, pqFill(clparams.XMSSSignatureSize, 0x90)...), pqAggregateAndProofSSZ()...)
-	aggregate := &SignedAggregateAndProof{}
-	require.NoError(t, aggregate.DecodeSSZ(enc, int(clparams.IzarVersion)))
-	got = toJSONMap(t, aggregate)
-	require.Equal(t, xmss, got["signature"])
-	message := got["message"].(map[string]any)
-	requireJSONKeys(t, message, "aggregator_index", "aggregate", "proof")
-	requireJSONKeys(t, message["aggregate"], "aggregation_bits", "data", "committee_bits")
-	aggregateJSON, err := json.Marshal(aggregate)
-	require.NoError(t, err)
-	decodedAggregate := &SignedAggregateAndProof{}
-	decodedAggregate.SetVersion(clparams.IzarVersion)
-	require.NoError(t, json.Unmarshal(aggregateJSON, decodedAggregate))
-	reencoded, err := decodedAggregate.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.Equal(t, enc, reencoded)
-
-	enc = binary.LittleEndian.AppendUint64(nil, 42)
+	enc := binary.LittleEndian.AppendUint64(nil, 42)
 	enc = binary.LittleEndian.AppendUint64(append(enc, pqFill(32, 0xA0)...), 11)
 	enc = append(append(enc, 1, 0), pqFill(clparams.XMSSSignatureSize, 0x90)...)
 	payloadAttestation := &PayloadAttestationMessage{}
@@ -208,7 +189,6 @@ func TestAttesterSlashingPQJSON(t *testing.T) {
 	require.NoError(t, s.DecodeSSZStrict(hexutil.MustDecode(pqAttesterSlashingSSZ), int(clparams.IzarVersion)))
 	got := toJSONMap(t, s)
 	for _, key := range []string{"attestation_1", "attestation_2"} {
-		requireJSONKeys(t, got[key], "attesting_indices", "data", "proof")
+		requireJSONKeys(t, got[key], "attesting_indices", "data")
 	}
-	require.Equal(t, hexutil.Encode(s.Attestation_1.Proof.Bytes()), got["attestation_1"].(map[string]any)["proof"])
 }

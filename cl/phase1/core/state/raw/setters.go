@@ -875,8 +875,3 @@ func (b *BeaconState) SetBuilderPreregistrations(preregistrations *solid.ListSSZ
 	b.builderPreregistrations = preregistrations
 	b.markLeaf(BuilderPreregistrationsLeafIndex)
 }
-
-func (b *BeaconState) SetAggregationCommitteeWindow(window *solid.VectorSSZ[*solid.AggregationCommittees]) {
-	b.aggregationCommitteeWindow = window
-	b.markLeaf(AggregationCommitteeWindowLeafIndex)
-}

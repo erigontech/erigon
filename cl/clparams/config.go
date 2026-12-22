@@ -100,7 +100,6 @@ type CaplinConfig struct {
 	SentinelPort                uint64
 	SubscribeAllTopics          bool
 	MaxPeerCount                uint64
-	PQProverThreads             int // 0 is one per physical core
 	TelemetryEvents             string
 	DisableIPBlockLimits        bool
 	TrustedCIDRs                []string
@@ -857,22 +856,10 @@ type BeaconChainConfig struct {
 
 	// PQ
 	UnregisteredValidatorWithdrawabilityDelay     uint64 `yaml:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY" spec:"true" json:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY,string"`
-	AttestationSubnetCountPQ                      uint64 `yaml:"ATTESTATION_SUBNET_COUNT_PQ" spec:"true" json:"ATTESTATION_SUBNET_COUNT_PQ,string"`
-	AggregationCutoffBps                          uint64 `yaml:"AGGREGATION_CUTOFF_BPS" spec:"true" json:"AGGREGATION_CUTOFF_BPS,string"`
-	AggregateDueBpsPQ                             uint64 `yaml:"AGGREGATE_DUE_BPS_PQ" spec:"true" json:"AGGREGATE_DUE_BPS_PQ,string"`
-	AggregatorDelayBps                            uint64 `yaml:"AGGREGATOR_DELAY_BPS" spec:"true" json:"AGGREGATOR_DELAY_BPS,string"`
-	XMaxCommitteeCountPerSlot                     uint64 `yaml:"X_MAX_COMMITTEE_COUNT_PER_SLOT" spec:"true" json:"X_MAX_COMMITTEE_COUNT_PER_SLOT,string"`
-	MaxCommitteesPerSlotPQ                        uint64 `yaml:"MAX_COMMITTEES_PER_SLOT_PQ" spec:"true" json:"MAX_COMMITTEES_PER_SLOT_PQ,string"`
-	MinAttestationInclusionDelayPQ                uint64 `yaml:"MIN_ATTESTATION_INCLUSION_DELAY_PQ" spec:"true" json:"MIN_ATTESTATION_INCLUSION_DELAY_PQ,string"`
-	MaxStarkProofSize                             uint64 `yaml:"MAX_STARK_PROOF_SIZE" spec:"true" json:"MAX_STARK_PROOF_SIZE,string"`
-	MaxAttestationsPQ                             uint64 `yaml:"MAX_ATTESTATIONS_PQ" spec:"true" json:"MAX_ATTESTATIONS_PQ,string"`
 	MaxValidatorPreregistrationRequestsPerPayload uint64 `yaml:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
 	MaxBuilderPreregistrationRequestsPerPayload   uint64 `yaml:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
 	MaxVoluntaryExitRequestsPerPayload            uint64 `yaml:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,string"`
 	PreregistrationExpiryEpochs                   uint64 `yaml:"PREREGISTRATION_EXPIRY_EPOCHS" spec:"true" json:"PREREGISTRATION_EXPIRY_EPOCHS,string"`
-	// XCommitteeCounts holds the committee count per slot of each 8-epoch stage from PQ genesis, wrapping
-	// around; empty disables the rotation.
-	XCommitteeCounts []uint64 `yaml:"X_COMMITTEE_COUNTS" spec:"true" json:"-"`
 }
 
 // GetBlobParameters returns the blob parameters at a given epoch
@@ -1019,16 +1006,6 @@ func (b *BeaconChainConfig) AttestationDueMs(gloas bool) uint64 {
 // A half millisecond rounds up.
 func (b *BeaconChainConfig) BpsToMs(bps uint64) uint64 {
 	return (b.SecondsPerSlot*bps*1000 + BpsFactor/2) / BpsFactor
-}
-
-// AggregationCutoffMs is the spec get_aggregation_cutoff_ms: when the aggregator at position stops collecting.
-func (b *BeaconChainConfig) AggregationCutoffMs(position uint64) uint64 {
-	return b.BpsToMs(b.AggregationCutoffBps) + position*b.BpsToMs(b.AggregatorDelayBps)
-}
-
-// AggregateDueMsPQ is the PQ spec get_aggregate_due_ms: when the aggregator at position broadcasts.
-func (b *BeaconChainConfig) AggregateDueMsPQ(position uint64) uint64 {
-	return b.BpsToMs(b.AggregateDueBpsPQ) + position*b.BpsToMs(b.AggregatorDelayBps)
 }
 
 // PayloadAttestationDueMs returns the Gloas PTC deadline in milliseconds from slot start.
@@ -1367,16 +1344,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 
 	// PQ
 	UnregisteredValidatorWithdrawabilityDelay:     1 << 14,
-	AttestationSubnetCountPQ:                      16,
-	AggregationCutoffBps:                          4000,
-	AggregateDueBpsPQ:                             6000,
-	AggregatorDelayBps:                            500,
-	XMaxCommitteeCountPerSlot:                     16,
 	PreregistrationExpiryEpochs:                   1 << 13,
-	MaxCommitteesPerSlotPQ:                        16,
-	MinAttestationInclusionDelayPQ:                2,
-	MaxStarkProofSize:                             1 << 20,
-	MaxAttestationsPQ:                             16,
 	MaxValidatorPreregistrationRequestsPerPayload: 64,
 	MaxBuilderPreregistrationRequestsPerPayload:   4,
 	MaxVoluntaryExitRequestsPerPayload:            16,
@@ -1481,75 +1449,12 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if beaconCfg.MaxValidatorsPerCommittee > MaxSupportedValidatorsPerCommittee {
 		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("MAX_VALIDATORS_PER_COMMITTEE exceeds supported limit: %d > %d", beaconCfg.MaxValidatorsPerCommittee, uint64(MaxSupportedValidatorsPerCommittee))
 	}
-	if err := beaconCfg.validateCommitteeCounts(); err != nil {
-		return BeaconChainConfig{}, NetworkConfig{}, err
-	}
 
 	// setup network config
 	if err := yaml.Unmarshal(b, &networkConfig); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
 	return *beaconCfg, *networkConfig, nil
-}
-
-func (b *BeaconChainConfig) validateCommitteeCounts() error {
-	if b.XMaxCommitteeCountPerSlot < 1 || b.XMaxCommitteeCountPerSlot > b.MaxCommitteesPerSlotPQ {
-		return fmt.Errorf("X_MAX_COMMITTEE_COUNT_PER_SLOT is %d: it must be between 1 and MAX_COMMITTEES_PER_SLOT_PQ (%d)", b.XMaxCommitteeCountPerSlot, b.MaxCommitteesPerSlotPQ)
-	}
-	if len(b.XCommitteeCounts) > 0 && b.IzarForkEpoch != 0 {
-		return fmt.Errorf("X_COMMITTEE_COUNTS is set: IZAR_FORK_EPOCH (%d) must be the genesis epoch", b.IzarForkEpoch)
-	}
-	for i, count := range b.XCommitteeCounts {
-		if count == 0 || count&(count-1) != 0 {
-			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: it must be a power of two", i, count)
-		}
-		if count > b.XMaxCommitteeCountPerSlot {
-			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: it must be at most X_MAX_COMMITTEE_COUNT_PER_SLOT (%d)", i, count, b.XMaxCommitteeCountPerSlot)
-		}
-		if slices.Contains(b.XCommitteeCounts[:i], count) {
-			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: the entries must be distinct", i, count)
-		}
-	}
-	return nil
-}
-
-func (b *BeaconChainConfig) AttestationSubnetCountAtEpoch(epoch uint64, network *NetworkConfig) uint64 {
-	if b.GetCurrentStateVersion(epoch) >= IzarVersion {
-		return b.AttestationSubnetCountPQ
-	}
-	return network.AttestationSubnetCount
-}
-
-// CommitteeCountPerSlot implements get_committee_count_per_slot for a state of version at epoch.
-func (b *BeaconChainConfig) CommitteeCountPerSlot(version StateVersion, epoch, activeValidators uint64) uint64 {
-	maxCommittees := b.MaxCommitteesPerSlot
-	if version >= IzarVersion {
-		if len(b.XCommitteeCounts) > 0 {
-			return b.XCommitteeCounts[epoch/committeeCountStageEpochs%uint64(len(b.XCommitteeCounts))]
-		}
-		maxCommittees = b.XMaxCommitteeCountPerSlot
-	}
-	return max(min(maxCommittees, activeValidators/b.SlotsPerEpoch/b.TargetCommitteeSize), 1)
-}
-
-const committeeCountStageEpochs = 8
-
-// ValidateCommitteeCountsAtGenesis checks X_COMMITTEE_COUNTS against the number of active validators at genesis.
-func (b *BeaconChainConfig) ValidateCommitteeCountsAtGenesis(activeValidators uint64) error {
-	limit := max(1, min(b.XMaxCommitteeCountPerSlot, activeValidators/b.SlotsPerEpoch/b.TargetCommitteeSize))
-	for i, count := range b.XCommitteeCounts {
-		if count > limit {
-			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: it must be at most %d with %d active validators at genesis", i, count, limit, activeValidators)
-		}
-		committees := b.SlotsPerEpoch * count
-		if activeValidators < committees {
-			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: %d active validators at genesis cannot fill %d committees per epoch", i, count, activeValidators, committees)
-		}
-		if size := (activeValidators + committees - 1) / committees; size > b.MaxValidatorsPerCommittee {
-			return fmt.Errorf("X_COMMITTEE_COUNTS[%d] is %d: committees of %d validators exceed MAX_VALIDATORS_PER_COMMITTEE (%d)", i, count, size, b.MaxValidatorsPerCommittee)
-		}
-	}
-	return nil
 }
 
 // ApplyMinimalPreset overrides the mainnet base config with values from the
@@ -1601,8 +1506,6 @@ func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 	cfg.MaxBuildersPerWithdrawalsSweep = 16
 
 	// PQ preset differences
-	cfg.MaxCommitteesPerSlotPQ = 4
-	cfg.XMaxCommitteeCountPerSlot = 4
 	cfg.PreregistrationExpiryEpochs = 8
 }
 

@@ -162,17 +162,8 @@ func TestAddAttestationSubscriptionRegistersAggregatorDuties(t *testing.T) {
 	}
 }
 
-type pqDuty struct{ slot, committeeIndex, validatorIndex uint64 }
-
-type fakePQAggregator struct{ duties []pqDuty }
-
-func (f *fakePQAggregator) AddDuty(slot, committeeIndex, validatorIndex uint64) error {
-	f.duties = append(f.duties, pqDuty{slot, committeeIndex, validatorIndex})
-	return nil
-}
-
-// At PQ an aggregator subscription schedules the proof of the aggregate; the BLS pool keeps nothing for it.
-func TestAddAttestationSubscriptionAddsPQAggregatorDuty(t *testing.T) {
+// At PQ the BLS pool keeps no aggregator duty, since validators do not aggregate.
+func TestAddAttestationSubscriptionAddsNoPQAggregatorDuty(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
 	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
@@ -182,14 +173,12 @@ func TestAddAttestationSubscriptionAddsPQAggregatorDuty(t *testing.T) {
 	require.NoError(t, syncedData.OnHeadStateWithBlockRoot(state.New(&cfg), common.Hash{1}))
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	gossipManager.EXPECT().SubscribeWithExpiry(gomock.Any(), gomock.Any()).Times(1)
-	pqAggregator := &fakePQAggregator{}
 	c := &CommitteeSubscribeMgmt{
 		beaconConfig:    &cfg,
 		netConfig:       &netCfg,
 		syncedData:      syncedData,
 		gossipManager:   gossipManager,
 		aggregationPool: aggregation_mock.NewMockAggregationPool(ctrl),
-		pqAggregator:    pqAggregator,
 	}
 
 	for _, isAggregator := range []bool{true, false} {
@@ -201,5 +190,4 @@ func TestAddAttestationSubscriptionAddsPQAggregatorDuty(t *testing.T) {
 			IsAggregator:     isAggregator,
 		}))
 	}
-	require.Equal(t, []pqDuty{{slot: 40, committeeIndex: 3, validatorIndex: 7}}, pqAggregator.duties)
 }

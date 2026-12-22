@@ -64,7 +64,7 @@ func TestPQAggregatePublicationAccepted(t *testing.T) {
 			"aggregation_bits": {"bit_length": 10, "ssz": "0x0906"},
 			"committee": {"missing": "not_exposed"}
 		},
-		"sizes": {"ssz_bytes": `+strconv.Itoa(signed.EncodingSizeSSZ())+`, "compressed_payload_bytes": 1234, "proof_bytes": 5}
+		"sizes": {"ssz_bytes": `+strconv.Itoa(signed.EncodingSizeSSZ())+`, "compressed_payload_bytes": 1234, "proof_bytes": {"missing": "not_exposed"}}
 	}`, records[0])
 }
 

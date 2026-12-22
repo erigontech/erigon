@@ -38,7 +38,7 @@ func (r *HistoricalStatesReader) attestingIndicies(attestation *solid.Attestatio
 	if clversion.BeforeOrEqual(clparams.DenebVersion) {
 		// Deneb and earlier
 		aggregationBits := attestation.AggregationBits.Bytes()
-		committeesPerSlot := r.cfg.CommitteeCountPerSlot(clversion, epoch, uint64(len(idxs)))
+		committeesPerSlot := committeeCount(r.cfg, idxs)
 		committeeIndex := attestation.Data.CommitteeIndex
 		index := (slot%r.cfg.SlotsPerEpoch)*committeesPerSlot + committeeIndex
 		count := committeesPerSlot * r.cfg.SlotsPerEpoch
@@ -75,7 +75,7 @@ func (r *HistoricalStatesReader) attestingIndicies(attestation *solid.Attestatio
 	)
 	committeeOffset := 0
 	for _, committeeIndex := range committeeBits.GetOnIndices() {
-		committeesPerSlot := r.cfg.CommitteeCountPerSlot(clversion, epoch, uint64(len(idxs)))
+		committeesPerSlot := committeeCount(r.cfg, idxs)
 		index := (slot%r.cfg.SlotsPerEpoch)*committeesPerSlot + uint64(committeeIndex)
 		count := committeesPerSlot * r.cfg.SlotsPerEpoch
 		committee, err := r.ComputeCommittee(mix, idxs, slot, count, index)
@@ -113,6 +113,11 @@ func (r *HistoricalStatesReader) ComputeCommittee(mix common.Hash, indicies []ui
 	}
 
 	return shuffledIndicies[start:end], nil
+}
+
+func committeeCount(cfg *clparams.BeaconChainConfig, idxs []uint64) uint64 {
+	committeCount := max(min(cfg.MaxCommitteesPerSlot, uint64(len(idxs))/cfg.SlotsPerEpoch/cfg.TargetCommitteeSize), 1)
+	return committeCount
 }
 
 func (r *HistoricalStatesReader) readHistoricalBlockRoot(kvGetter state_accessors.GetValFn, slot, index uint64) (common.Hash, error) {

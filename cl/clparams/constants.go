@@ -11,7 +11,6 @@ const (
 	VRFProofChunkSize                  = 40
 	VRFProofSize                       = 33 * VRFProofChunkSize // VRF_TREE_DEPTH + 1 chunks
 	PreregistrationsLimit              = 1 << 19
-	AggregatorsPerCommittee            = 4
 
 	// non-configurable constants
 	// For Gloas

@@ -91,18 +91,18 @@ func TestProcessExecutionPayloadBidPQSelfBuildSignature(t *testing.T) {
 	require.ErrorContains(t, (&eth2.Impl{}).ProcessExecutionPayloadBid(newState(), block), "self-build bid must have zero signature")
 }
 
-func TestIsAttestationApplicablePQInclusionDelay(t *testing.T) {
+func TestIsAttestationApplicableIzarInclusionDelay(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	s := newPQState(t, 10)
 	attestation := &solid.Attestation{
-		Data:            &solid.AttestationData{Slot: 9},
-		CommitteeBits:   solid.NewBitVector(int(cfg.MaxCommitteesPerSlotPQ)),
+		Data:            &solid.AttestationData{Slot: 10},
+		CommitteeBits:   solid.NewBitVector(int(cfg.MaxCommitteesPerSlot)),
 		AggregationBits: solid.NewBitList(0, 1),
 	}
 	require.NoError(t, attestation.CommitteeBits.SetBitAt(0, true))
 
 	require.ErrorContains(t, eth2.IsAttestationApplicable(s, attestation), "attestation slot not in range")
-	attestation.Data.Slot = 8
+	attestation.Data.Slot = 9
 	require.NoError(t, eth2.IsAttestationApplicable(s, attestation))
 }
 

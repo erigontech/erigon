@@ -115,9 +115,8 @@ type BeaconState struct {
 	validatorPQRemoved   bool // a removal has already scanned the list
 
 	// PQ
-	validatorPreregistrations  *solid.ListSSZ[*solid.ValidatorPreregistration]
-	builderPreregistrations    *solid.ListSSZ[*solid.BuilderPreregistration]
-	aggregationCommitteeWindow *solid.VectorSSZ[*solid.AggregationCommittees] // Vector[AggregationCommittees, (MIN_SEED_LOOKAHEAD + 2) * SLOTS_PER_EPOCH]
+	validatorPreregistrations *solid.ListSSZ[*solid.ValidatorPreregistration]
+	builderPreregistrations   *solid.ListSSZ[*solid.BuilderPreregistration]
 
 	//  leaves for computing hashes
 	leaves        []byte          // Pre-computed leaves.
@@ -182,7 +181,6 @@ func New(cfg *clparams.BeaconChainConfig) *BeaconState {
 func (b *BeaconState) allocatePQFields() {
 	b.validatorPreregistrations = solid.NewStaticProgressiveListSSZ[*solid.ValidatorPreregistration](clparams.PreregistrationsLimit, new(solid.ValidatorPreregistration).EncodingSizeSSZ())
 	b.builderPreregistrations = solid.NewStaticProgressiveListSSZ[*solid.BuilderPreregistration](clparams.PreregistrationsLimit, new(solid.BuilderPreregistration).EncodingSizeSSZ())
-	b.aggregationCommitteeWindow = solid.NewAggregationCommitteeWindow(int((b.beaconConfig.MinSeedLookahead + 2) * b.beaconConfig.SlotsPerEpoch))
 }
 
 func (b *BeaconState) SetValidatorSet(validatorSet *solid.ValidatorSet) {
@@ -271,7 +269,6 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 		delete(obj, "next_sync_committee")
 		obj["validator_preregistrations"] = b.validatorPreregistrations
 		obj["builder_preregistrations"] = b.builderPreregistrations
-		obj["aggregation_committee_window"] = b.aggregationCommitteeWindow
 	}
 	if b.version.IsHezeLineage() {
 		for _, removed := range []string{"eth1_data", "eth1_data_votes", "eth1_deposit_index", "deposit_requests_start_index"} {

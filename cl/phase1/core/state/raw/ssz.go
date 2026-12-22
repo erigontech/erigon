@@ -150,7 +150,6 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 	if b.version >= clparams.IzarVersion {
 		size += 4 // validator_preregistrations offset
 		size += 4 // builder_preregistrations offset
-		size += 4 // aggregation_committee_window offset
 	}
 	if b.version.IsHezeLineage() {
 		size -= 72 + 4 + 8 + 8 // eth1_data, eth1_data_votes offset, eth1_deposit_index, deposit_requests_start_index
@@ -213,7 +212,7 @@ func (b *BeaconState) getSchema() []any {
 		s = append(s, b.validatorPQRegistrations, b.builderPQRegistrations)
 	}
 	if b.version >= clparams.IzarVersion {
-		s = append(s, b.validatorPreregistrations, b.builderPreregistrations, b.aggregationCommitteeWindow)
+		s = append(s, b.validatorPreregistrations, b.builderPreregistrations)
 	}
 	return s
 }
@@ -346,7 +345,6 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 	if b.version >= clparams.IzarVersion {
 		size += b.validatorPreregistrations.EncodingSizeSSZ()
 		size += b.builderPreregistrations.EncodingSizeSSZ()
-		size += b.aggregationCommitteeWindow.EncodingSizeSSZ()
 	}
 	return
 }

@@ -53,15 +53,11 @@ func testAggregate(t *testing.T) (*cltypes.SignedAggregateAndProof, string) {
 	committeeBits := solid.NewBitVector(16)
 	require.NoError(t, committeeBits.SetBitAt(2, true))
 	data := &solid.AttestationData{Slot: 33, BeaconBlockRoot: common.Hash{7}, Target: solid.Checkpoint{Epoch: 1, Root: common.Hash{8}}}
-	proof := solid.NewByteListSSZ(1 << 20)
-	require.NoError(t, proof.SetBytes([]byte{1, 2, 3, 4, 5}))
 	signed := &cltypes.SignedAggregateAndProof{
 		Message: &cltypes.AggregateAndProof{
 			AggregatorIndex: 4,
 			Aggregate:       &solid.Attestation{AggregationBits: solid.BitlistFromBytes([]byte{0x09, 0x06}, 2048), Data: data, CommitteeBits: committeeBits},
-			Proof:           proof,
 		},
-		XMSSSignature: make([]byte, 2404),
 	}
 	signed.SetVersion(clparams.IzarVersion)
 	root, err := data.HashSSZ()
@@ -184,7 +180,7 @@ func TestPQAggregateAcceptedAndPooled(t *testing.T) {
 			"aggregation_bits": {"bit_length": 10, "ssz": "0x0906"},
 			"committee": {"members": 10, "state_root": {"missing": "not_exposed"}}
 		},
-		"sizes": {"ssz_bytes": `+strconv.Itoa(signed.EncodingSizeSSZ())+`, "compressed_payload_bytes": 1234, "proof_bytes": 5},
+		"sizes": {"ssz_bytes": `+strconv.Itoa(signed.EncodingSizeSSZ())+`, "compressed_payload_bytes": 1234, "proof_bytes": {"missing": "not_exposed"}},
 		"proof_verify_ns": "15000000",
 		"proof_verify_scope": "caller",
 		"closed": {"at": "<point>", "cause": "resolved"}

@@ -26,12 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/hexutil"
 )
-
-// Vectors are computed by an SSZ reference written in Python from the PQ spec containers.
-// The encodings hold a 2,264-byte signature, so the tests build them and pin their sha256.
-const pqAttestationSSZ = "0x8600000009000000000000000000000000000000101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0100000000000000303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f0200000000000000505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f08008204"
 
 func pqFill(n int, start byte) []byte {
 	b := make([]byte, n)
@@ -39,14 +34,6 @@ func pqFill(n int, start byte) []byte {
 		b[i] = start + byte(i)
 	}
 	return b
-}
-
-func pqAggregateAndProofSSZ() []byte {
-	att := hexutil.MustDecode(pqAttestationSSZ)
-	enc := binary.LittleEndian.AppendUint64(nil, 77)
-	enc = binary.LittleEndian.AppendUint32(enc, 16)
-	enc = binary.LittleEndian.AppendUint32(enc, uint32(16+len(att)))
-	return append(append(enc, att...), pqFill(300, 0x33)...)
 }
 
 type pqSSZ interface {
@@ -67,31 +54,6 @@ func checkPQSSZ(t *testing.T, obj pqSSZ, enc []byte, sha, root string) {
 	got, err := obj.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, common.HexToHash(root), common.Hash(got))
-}
-
-func TestAggregateAndProofPQSSZ(t *testing.T) {
-	a := &AggregateAndProof{}
-	checkPQSSZ(t, a, pqAggregateAndProofSSZ(),
-		"6c3563305bcc000f596e89783b944dfee4f79c832f6f15ef87e8caa5bcf3e4a5",
-		"0xbc1c547f8d394dedea19532d1e74e01375dcb53662bf8552b81f042b25f1a5cb")
-	require.Equal(t, uint64(77), a.AggregatorIndex)
-	require.Equal(t, []int{3}, a.Aggregate.CommitteeBits.GetOnIndices())
-	require.Equal(t, pqFill(300, 0x33), a.Proof.Bytes())
-
-	built := &AggregateAndProof{Aggregate: a.Aggregate}
-	built.SetVersion(clparams.IzarVersion)
-	_, err := built.HashSSZ()
-	require.NoError(t, err)
-}
-
-func TestSignedAggregateAndProofPQSSZ(t *testing.T) {
-	enc := binary.LittleEndian.AppendUint32(nil, 4+clparams.XMSSSignatureSize)
-	enc = append(append(enc, pqFill(clparams.XMSSSignatureSize, 0x90)...), pqAggregateAndProofSSZ()...)
-	s := &SignedAggregateAndProof{}
-	checkPQSSZ(t, s, enc,
-		"bb0ab7678b4642848f6cb2dc8da11fb96603e8e93575b7b87edd058850820832",
-		"0x79f41402b9c80e30f05489af44eff4cd73060ade46104da8bdf3660dc1d606e3")
-	require.Equal(t, uint64(77), s.Message.AggregatorIndex)
 }
 
 func TestPayloadAttestationMessagePQSSZ(t *testing.T) {

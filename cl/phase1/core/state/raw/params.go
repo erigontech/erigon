@@ -78,9 +78,8 @@ const (
 	ValidatorPQRegistrationsLeafIndex StateLeafIndex = 46
 	BuilderPQRegistrationsLeafIndex   StateLeafIndex = 47
 	// PQ: the Heze gaps plus sync committee leaves 22 and 23 and the Heze registration leaves 46 and 47 are gaps
-	ValidatorPreregistrationsLeafIndex  StateLeafIndex = 48
-	BuilderPreregistrationsLeafIndex    StateLeafIndex = 49
-	AggregationCommitteeWindowLeafIndex StateLeafIndex = 50
+	ValidatorPreregistrationsLeafIndex StateLeafIndex = 48
+	BuilderPreregistrationsLeafIndex   StateLeafIndex = 49
 )
 
 const (
@@ -89,7 +88,7 @@ const (
 	StateLeafSizeFulu    = 38
 	StateLeafSizeGloas   = 46
 	StateLeafSizeHeze    = 48
-	StateLeafSizePQ      = 51
+	StateLeafSizePQ      = 50
 
 	StateLeafSizeLatest = StateLeafSizePQ
 

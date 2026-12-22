@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/cl/aggregation/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
 )
 
@@ -139,5 +140,5 @@ func TestBlockInclusionAttestationsIncludesLocalAggregates(t *testing.T) {
 	aggregationPool.EXPECT().Aggregates().Return([]*solid.Attestation{localAggregate})
 	a := &ApiHandler{operationsPool: opPool, aggregatePool: aggregationPool}
 
-	require.ElementsMatch(t, []*solid.Attestation{gossipAggregate, localAggregate}, a.blockInclusionAttestations())
+	require.ElementsMatch(t, []*solid.Attestation{gossipAggregate, localAggregate}, a.blockInclusionAttestations(state.New(&cfg)))
 }

@@ -39,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/das"
 	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	clp2p "github.com/erigontech/erigon/cl/p2p"
@@ -71,7 +70,6 @@ import (
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/attestation_producer"
 	"github.com/erigontech/erigon/cl/validator/committee_subscription"
-	"github.com/erigontech/erigon/cl/validator/pq_aggregator"
 	"github.com/erigontech/erigon/cl/validator/sync_contribution_pool"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
@@ -313,12 +311,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			return err
 		}
 	}
-	if len(beaconConfig.XCommitteeCounts) > 0 {
-		activeValidators := uint64(len(genesisState.GetActiveValidatorsIndices(beaconConfig.GenesisEpoch)))
-		if err := beaconConfig.ValidateCommitteeCountsAtGenesis(activeValidators); err != nil {
-			return err
-		}
-	}
 	var emitter *telemetry.Emitter
 	if config.TelemetryEvents != "" {
 		if emitter, err = telemetry.New(ctx, telemetry.Config{Events: config.TelemetryEvents}); err != nil {
@@ -441,7 +433,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	forkChoice.SetTelemetry(clTelemetry)
 	var pqTelemetry *telemetry.PQ
 	if beaconConfig.IzarForkEpoch != beaconConfig.FarFutureEpoch {
-		pqTelemetry = telemetry.NewPQ(emitter, telemetry.PQContext{Network: beaconConfig.ConfigName, Chain: telemetryChain, ProverThreads: config.PQProverThreads})
+		pqTelemetry = telemetry.NewPQ(emitter, telemetry.PQContext{Network: beaconConfig.ConfigName, Chain: telemetryChain})
 	}
 	var pubsubTracer pubsub.RawTracer
 	if traffic := telemetry.NewAggregateTraffic(pqTelemetry); traffic != nil {
@@ -563,17 +555,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	peerDas := das.NewPeerDas(beaconRpc, beaconConfig, &config, columnStorage, blobStorage, sentinel, localNode.ID(), ethClock, peerDasState, gossipManager, rcsn, indexDB)
 	forkChoice.InitPeerDas(peerDas)   // hack init
 	peerDas.SetForkChoice(forkChoice) // [New in Gloas:EIP7732] Set forkChoice for GLOAS kzg_commitments lookup
-	if err := pq.SetProverThreads(config.PQProverThreads); err != nil {
-		return err
-	}
-	pqAggregator := pq_aggregator.NewService(ctx, beaconConfig, ethClock, syncedDataManager, pool.PQAttestations)
-	pqAggregator.SetTelemetry(pqTelemetry)
-	pqBlockProofs := pq_aggregator.NewBlockProofs(ctx, beaconConfig, ethClock, syncedDataManager, pool.PQAttestations, validatorParameters.HasAttachedValidator)
-	pqBlockProofs.SetTelemetry(pqTelemetry)
-	if beaconConfig.IzarForkEpoch != beaconConfig.FarFutureEpoch {
-		go pqBlockProofs.Run()
-	}
-	committeeSub := committee_subscription.NewCommitteeSubscribeManagement(beaconConfig, networkConfig, syncedDataManager, gossipManager, aggregationPool, ethClock, validatorParameters, pqAggregator)
+	committeeSub := committee_subscription.NewCommitteeSubscribeManagement(beaconConfig, networkConfig, syncedDataManager, gossipManager, aggregationPool, ethClock, validatorParameters)
 	go committeeSub.RunProposalWindows(ctx)
 	batchSignatureVerifier := services.NewBatchSignatureVerifier(ctx, sentinel)
 	// Define gossip services
@@ -743,8 +725,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			payloadAttestationService,
 			proposerPreferencesService,
 			envelopeRebuilder,
-			pqBlockProofs,
-			pqAggregator,
 			p2p.PeerHeads(),
 		)
 		apiHandler.SetTelemetry(clTelemetry)

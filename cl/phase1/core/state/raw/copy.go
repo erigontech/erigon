@@ -131,9 +131,6 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 	if b.version >= clparams.IzarVersion {
 		dst.validatorPreregistrations = b.validatorPreregistrations.ShallowCopy()
 		dst.builderPreregistrations = b.builderPreregistrations.ShallowCopy()
-		for i := range b.aggregationCommitteeWindow.Length() {
-			dst.aggregationCommitteeWindow.Set(i, b.aggregationCommitteeWindow.Get(i).Copy())
-		}
 	}
 	// Now sync internals: copy the cached leaf hashes but mark every leaf
 	// dirty so the destination will recompute them on the next HashSSZ().

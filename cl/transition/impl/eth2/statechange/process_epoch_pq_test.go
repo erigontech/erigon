@@ -19,7 +19,6 @@ package statechange_test
 import (
 	"crypto/sha3"
 	"encoding/binary"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -71,53 +70,6 @@ func requireRootMatchesReencoded(t *testing.T, s *state.CachingBeaconState) {
 	decodedRoot, err := decoded.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, decodedRoot, root)
-}
-
-func TestProcessAggregationCommitteeWindowPQ(t *testing.T) {
-	useFreshValidatorCaches(t)
-	s := pqEpochTestState(t, 4*32*128)
-	cfg := s.BeaconConfig()
-	_, err := s.HashSSZ()
-	require.NoError(t, err)
-
-	window := s.GetAggregationCommitteeWindow()
-	for i := range window.Length() {
-		window.Set(i, &solid.AggregationCommittees{Committees: [][]uint64{{uint64(i)}}})
-	}
-	s.SetAggregationCommitteeWindow(window)
-	before := make([]*solid.AggregationCommittees, window.Length())
-	for i := range before {
-		before[i] = window.Get(i).Copy()
-	}
-
-	require.NoError(t, statechange.ProcessAggregationCommitteeWindow(s))
-
-	after := s.GetAggregationCommitteeWindow()
-	slotsPerEpoch := int(cfg.SlotsPerEpoch)
-	shifted := after.Length() - slotsPerEpoch
-	for i := range shifted {
-		require.Equal(t, before[i+slotsPerEpoch], after.Get(i), "entry %d", i)
-	}
-	fillEpoch := state.Epoch(s) + cfg.MinSeedLookahead + 1
-	committeeCount := s.CommitteeCount(fillEpoch)
-	require.Equal(t, uint64(4), committeeCount)
-	for i := range slotsPerEpoch {
-		slot := fillEpoch*cfg.SlotsPerEpoch + uint64(i)
-		committees := after.Get(shifted + i).Committees
-		require.Len(t, committees, int(committeeCount))
-		for index, aggregators := range committees {
-			members, err := s.GetBeaconCommitee(slot, uint64(index))
-			require.NoError(t, err)
-			require.Len(t, aggregators, clparams.AggregatorsPerCommittee)
-			sorted := slices.Clone(aggregators)
-			slices.Sort(sorted)
-			require.Len(t, slices.Compact(sorted), clparams.AggregatorsPerCommittee, "aggregators must be distinct")
-			for _, aggregator := range aggregators {
-				require.Contains(t, members, uint32(aggregator))
-			}
-		}
-	}
-	requireRootMatchesReencoded(t, s)
 }
 
 func TestRemoveExpiredPreregistrationsPQ(t *testing.T) {

@@ -264,7 +264,10 @@ func (b *CachingBeaconState) SyncRewards() (proposerReward, participantReward ui
 
 // CommitteeCount returns current number of committee for epoch.
 func (b *CachingBeaconState) CommitteeCount(epoch uint64) uint64 {
-	return b.BeaconConfig().CommitteeCountPerSlot(b.Version(), epoch, uint64(len(b.GetActiveValidatorsIndices(epoch))))
+	committeCount := max(min(b.BeaconConfig().MaxCommitteesPerSlot, uint64(
+		len(b.GetActiveValidatorsIndices(epoch)),
+	)/b.BeaconConfig().SlotsPerEpoch/b.BeaconConfig().TargetCommitteeSize), 1)
+	return committeCount
 }
 
 func (b *CachingBeaconState) GetAttestationParticipationFlagIndicies(
@@ -309,13 +312,7 @@ func (b *CachingBeaconState) GetAttestationParticipationFlagIndicies(
 			}
 			payloadMatch = true
 		} else {
-			blockSlot := parentSlot
-			if b.Version() >= clparams.IzarVersion {
-				if blockSlot, err = GetLatestBlockSlot(b, data.Slot, parentSlot); err != nil {
-					return nil, err
-				}
-			}
-			slotIndex := blockSlot % b.BeaconConfig().SlotsPerHistoricalRoot
+			slotIndex := parentSlot % b.BeaconConfig().SlotsPerHistoricalRoot
 			aval := b.GetExecutionPayloadAvailability()
 			payloadAvailable := aval.GetBitAt(int(slotIndex))
 			payloadMatch = (data.CommitteeIndex == 1) == payloadAvailable
@@ -343,7 +340,7 @@ func (b *CachingBeaconState) GetAttestationParticipationFlagIndicies(
 			b.BeaconConfig().TimelyTargetFlagIndex,
 		)
 	}
-	if matchingHead && inclusionDelay == MinAttestationInclusionDelay(b) {
+	if matchingHead && inclusionDelay == b.BeaconConfig().MinAttestationInclusionDelay {
 		participationFlagIndicies = append(
 			participationFlagIndicies,
 			b.BeaconConfig().TimelyHeadFlagIndex,
@@ -683,47 +680,6 @@ func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 	}
 
 	return ptcIndices, nil
-}
-
-// ComputeAggregationCommittees returns the aggregators of each beacon committee at slot, in committee order.
-func (b *CachingBeaconState) ComputeAggregationCommittees(slot uint64) (*solid.AggregationCommittees, error) {
-	cfg := b.BeaconConfig()
-	epoch := GetEpochAtSlot(cfg, slot)
-	mixPosition := (epoch + cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1) % cfg.EpochsPerHistoricalVector
-	epochSeed := shuffling.GetSeed(b.GetRandaoMix(int(mixPosition)), epoch, cfg.DomainSelectionProof)
-	committees := make([][]uint64, b.CommitteeCount(epoch))
-	for index := range committees {
-		var err error
-		if committees[index], err = b.computeAggregationCommittee(epochSeed, slot, uint64(index)); err != nil {
-			return nil, err
-		}
-	}
-	return &solid.AggregationCommittees{Committees: committees}, nil
-}
-
-// computeAggregationCommittee samples AggregatorsPerCommittee distinct members of a beacon committee by
-// effective balance.
-func (b *CachingBeaconState) computeAggregationCommittee(epochSeed common.Hash, slot, index uint64) ([]uint64, error) {
-	seedInput := binary.LittleEndian.AppendUint64(epochSeed[:], slot)
-	seedInput = binary.LittleEndian.AppendUint64(seedInput, index)
-	seed := crypto.Sha256(seedInput)
-
-	committee, err := b.GetBeaconCommitee(slot, index)
-	if err != nil {
-		return nil, err
-	}
-	candidates := slices.Clone(committee)
-	aggregators := make([]uint64, 0, clparams.AggregatorsPerCommittee)
-	for len(aggregators) < clparams.AggregatorsPerCommittee && len(candidates) > 0 {
-		roundSeed := crypto.Sha256(binary.LittleEndian.AppendUint64(seed[:], uint64(len(aggregators))))
-		selected, err := shuffling.ComputeBalanceWeightedSelection(b.BeaconState, candidates, roundSeed, 1, false)
-		if err != nil {
-			return nil, err
-		}
-		aggregators = append(aggregators, selected[0])
-		candidates = slices.DeleteFunc(candidates, func(c uint32) bool { return uint64(c) == selected[0] })
-	}
-	return aggregators, nil
 }
 
 // InitializePtcWindow populates the ptc_window for a fork upgrade to Gloas.

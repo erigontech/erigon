@@ -44,17 +44,6 @@ func TestAttestationSubnetScoringWithFewValidatorsPerMeshPeer(t *testing.T) {
 	}
 }
 
-func TestAttestationSubnetScoringUsesPQSubnetCount(t *testing.T) {
-	networkConfig, mainnet := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
-	cfg := *mainnet
-	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
-	g := &GossipManager{beaconConfig: &cfg, networkConfig: networkConfig, ethClock: newTestClock(&cfg), activeIndicies: 65536}
-	params := g.defaultAggregateSubnetTopicParams()
-	require.NotNil(t, params)
-	require.Equal(t, float64(attestationTotalWeight)/16, params.TopicWeight)
-}
-
 func newTestClock(cfg *clparams.BeaconChainConfig) eth_clock.EthereumClock {
 	return eth_clock.NewEthereumClock(uint64(time.Now().Unix()), common.Hash{}, cfg)
 }

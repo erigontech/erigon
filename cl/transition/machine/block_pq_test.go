@@ -90,7 +90,7 @@ func TestProcessOperationsPQAttestationLimit(t *testing.T) {
 	s := corestate.New(&cfg)
 	s.SetVersion(clparams.IzarVersion)
 	body := cltypes.NewBeaconBody(&cfg, clparams.IzarVersion)
-	for range cfg.MaxAttestationsPQ {
+	for range cfg.MaxAttestationsElectra {
 		body.Attestations.Append(&solid.Attestation{})
 	}
 	_, _, _, err := ProcessOperations(noopBlockOperationProcessor{}, s, body, 0)
@@ -203,84 +203,3 @@ func TestProcessBlockPQVerifiesXMSSSignaturesWithSignatureValidation(t *testing.
 type validatingOperationProcessor struct{ noopBlockOperationProcessor }
 
 func (validatingOperationProcessor) FullValidate() bool { return true }
-
-// newPQAttestationState returns a PQ state at slot 2 with 64 active validators, so each slot of epoch 0
-// has one committee of 2 validators. The members of the slot 0 committee get XMSS keys.
-func newPQAttestationState(t *testing.T) (*corestate.CachingBeaconState, []*leanpq.XmssSecretKey) {
-	t.Helper()
-	cfg := clparams.MainnetBeaconConfig
-	s := corestate.New(&cfg)
-	s.SetVersion(clparams.IzarVersion)
-	require.NoError(t, s.SetSlot(2))
-	newValidator := func() solid.Validator {
-		v := solid.NewValidatorPQ()
-		v.SetEffectiveBalance(cfg.MaxEffectiveBalance)
-		v.SetExitEpoch(cfg.FarFutureEpoch)
-		v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
-		return v
-	}
-	for range 64 {
-		require.NoError(t, s.AddValidator(newValidator(), cfg.MaxEffectiveBalance))
-	}
-	committee, err := s.GetBeaconCommitee(0, 0)
-	require.NoError(t, err)
-	require.Len(t, committee, 2)
-	keys := make([]*leanpq.XmssSecretKey, len(committee))
-	for i, index := range committee {
-		key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{byte(i + 1)}, 0, 0)
-		require.NoError(t, err)
-		t.Cleanup(key.Close)
-		pubkey, err := key.PublicKey()
-		require.NoError(t, err)
-		var padded common.Bytes48
-		copy(padded[8:], pubkey[:])
-		v := newValidator()
-		v.SetPublicKey(padded)
-		s.SetValidatorAtIndex(int(index), v)
-		keys[i] = key
-	}
-	return s, keys
-}
-
-func TestProcessOperationsPQVerifiesProof(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	s, keys := newPQAttestationState(t)
-	attestation := &solid.Attestation{
-		Data:          &solid.AttestationData{Slot: 0, Target: solid.Checkpoint{Epoch: 0}},
-		CommitteeBits: solid.NewBitVector(int(cfg.MaxCommitteesPerSlotPQ)),
-		// both members of the committee, then the length bit
-		AggregationBits: solid.BitlistFromBytes([]byte{0b111}, int(cfg.MaxValidatorsPerCommittee)),
-	}
-	require.NoError(t, attestation.CommitteeBits.SetBitAt(0, true))
-	domain, err := s.GetDomain(cfg.DomainBeaconAttester, 0)
-	require.NoError(t, err)
-	message, err := fork.ComputeSigningRoot(attestation.Data, domain)
-	require.NoError(t, err)
-	signed := make([]leanpq.XmssSignedMessage, len(keys))
-	for i, key := range keys {
-		pubkey, err := key.PublicKey()
-		require.NoError(t, err)
-		sig, err := key.Sign(pq.SigningMessage(message), 0)
-		require.NoError(t, err)
-		signed[i] = leanpq.XmssSignedMessage{PublicKey: pubkey, Message: pq.SigningMessage(message), Signature: sig}
-	}
-	require.NoError(t, leanpq.Setup(0))
-	aggregate, err := leanpq.AggregateSignatures(nil, signed, nil)
-	require.NoError(t, err)
-	defer aggregate.Close()
-	proof, err := aggregate.Bytes()
-	require.NoError(t, err)
-
-	body := cltypes.NewBeaconBody(&cfg, clparams.IzarVersion)
-	body.Attestations.Append(attestation)
-	require.NoError(t, body.Proof.SetBytes(proof))
-	_, _, _, err = ProcessOperations(validatingOperationProcessor{}, s, body, 0)
-	require.NoError(t, err)
-
-	proof[len(proof)/2] ^= 1
-	require.NoError(t, body.Proof.SetBytes(proof))
-	_, _, _, err = ProcessOperations(validatingOperationProcessor{}, s, body, 0)
-	require.ErrorIs(t, err, pq.ErrInvalidProof)
-	_, _, _, err = ProcessOperations(noopBlockOperationProcessor{}, s, body, 0)
-	require.NoError(t, err)
-}

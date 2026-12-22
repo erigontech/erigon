@@ -92,8 +92,6 @@ type BeaconStateExtension interface {
 	GetBuilderPQRegistrations() *solid.ListSSZ[*solid.BuilderPQRegistration]
 	GetPTC(slot uint64) ([]uint64, error)
 	ComputePTC(slot uint64) ([]uint64, error)
-	GetAggregationCommitteeWindow() *solid.VectorSSZ[*solid.AggregationCommittees]
-	ComputeAggregationCommittees(slot uint64) (*solid.AggregationCommittees, error)
 }
 
 type BeaconStateBasic interface {
@@ -180,7 +178,6 @@ type BeaconStateMutator interface {
 	SetBuilderPreregistrations(preregistrations *solid.ListSSZ[*solid.BuilderPreregistration])
 	SetLatestExecutionPayloadBid(bid *cltypes.ExecutionPayloadBid)
 	SetPtcWindow(ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ])
-	SetAggregationCommitteeWindow(window *solid.VectorSSZ[*solid.AggregationCommittees])
 	SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration])
 	SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration])
 	RemoveValidatorPQRegistration(validatorIndex uint64)

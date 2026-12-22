@@ -76,11 +76,7 @@ func TestMaxUncompressedSizePQ(t *testing.T) {
 	clparams.ApplyMinimalPreset(&minimal)
 
 	// MAX_*_SIZE_PQ values of the mainnet and minimal presets
-	require.Equal(t, uint64(1055091), gossip.MaxUncompressedSize(gossip.TopicNameBeaconAggregateAndProof, &mainnet, &net))
-	require.Equal(t, uint64(2621720), gossip.MaxUncompressedSize(gossip.TopicNameAttesterSlashing, &mainnet, &net))
 	require.Equal(t, uint64(199100), gossip.MaxUncompressedSize(gossip.TopicNameExecutionPayloadBid, &mainnet, &net))
-	require.Equal(t, uint64(1052018), gossip.MaxUncompressedSize(gossip.TopicNameBeaconAggregateAndProof, &minimal, &net))
-	require.Equal(t, uint64(2228504), gossip.MaxUncompressedSize(gossip.TopicNameAttesterSlashing, &minimal, &net))
 	require.Equal(t, uint64(199100), gossip.MaxUncompressedSize(gossip.TopicNameExecutionPayloadBid, &minimal, &net))
 
 	header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{}}

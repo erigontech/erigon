@@ -340,8 +340,7 @@ func (p *p2pManager) setupENR() error {
 	if p.cfg.SubscribeAllTopics {
 		// Advertise every attestation and sync committee subnet of the current fork
 		// so that peers see us as a useful node and keep us connected.
-		epoch := p.ethClock.GetCurrentEpoch()
-		for i := range p.cfg.BeaconConfig.AttestationSubnetCountAtEpoch(epoch, p.cfg.NetworkConfig) {
+		for i := range p.cfg.NetworkConfig.AttestationSubnetCount {
 			initialAttnets.SetBitAt(i, true)
 		}
 		p.syncnets[0] = 0x0f

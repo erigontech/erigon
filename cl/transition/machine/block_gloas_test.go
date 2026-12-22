@@ -166,7 +166,7 @@ func TestProcessOperationsRejectsOversizedGloasLists(t *testing.T) {
 			for range test.limit {
 				test.append(body)
 			}
-			require.NoError(t, validateGloasOperationCounts(body, &cfg, clparams.GloasVersion))
+			require.NoError(t, validateGloasOperationCounts(body, &cfg))
 			test.append(body)
 
 			_, _, _, err := ProcessOperations(noopBlockOperationProcessor{}, s, body, 0)

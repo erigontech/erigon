@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -53,19 +54,6 @@ func pqConfig() *clparams.BeaconChainConfig {
 	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
 	cfg.InitializeForkSchedule()
 	return &cfg
-}
-
-// fakeBlockProofs packs fixed attestations and proof, and keeps the state and deadline it was asked for.
-type fakeBlockProofs struct {
-	attestations []*solid.Attestation
-	proof        []byte
-	slot         uint64
-	deadline     time.Time
-}
-
-func (f *fakeBlockProofs) Pack(s *state.CachingBeaconState, _ common.Hash, deadline time.Time) ([]*solid.Attestation, []byte, error) {
-	f.slot, f.deadline = s.Slot(), deadline
-	return f.attestations, f.proof, nil
 }
 
 func newXMSSKey(t *testing.T, seed byte) (*leanpq.XmssSecretKey, common.Bytes48) {
@@ -137,8 +125,8 @@ func pqProductionState(t *testing.T) (*state.CachingBeaconState, map[uint64]*lea
 	return s, keys, vrfKey
 }
 
-// committeeAggregate is the slot 1 committee vote for root with a proof of both signatures.
-func committeeAggregate(t *testing.T, s *state.CachingBeaconState, keys map[uint64]*leanpq.XmssSecretKey, root common.Hash) (*solid.Attestation, []byte) {
+// committeeSingles are the single attestations of the slot 1 committee members for root.
+func committeeSingles(t *testing.T, s *state.CachingBeaconState, keys map[uint64]*leanpq.XmssSecretKey, root common.Hash) []*solid.SingleAttestation {
 	t.Helper()
 	cfg := s.BeaconConfig()
 	data := &solid.AttestationData{Slot: 1, BeaconBlockRoot: root, Target: solid.Checkpoint{Root: root}}
@@ -148,23 +136,15 @@ func committeeAggregate(t *testing.T, s *state.CachingBeaconState, keys map[uint
 	require.NoError(t, err)
 	committee, err := s.GetBeaconCommitee(1, 0)
 	require.NoError(t, err)
-	var signatures [][]byte
+	singles := make([]*solid.SingleAttestation, 0, len(committee))
 	for _, index := range committee {
-		signatures = append(signatures, signXMSS(t, keys[uint64(index)], message))
+		singles = append(singles, &solid.SingleAttestation{
+			AttesterIndex: uint64(index),
+			Data:          data,
+			XMSSSignature: signXMSS(t, keys[uint64(index)], message),
+		})
 	}
-	committeeBits := solid.NewBitVector(int(cfg.MaxCommitteesPerSlotPQ))
-	require.NoError(t, committeeBits.SetBitAt(0, true))
-	att := &solid.Attestation{
-		Data:            data,
-		CommitteeBits:   committeeBits,
-		AggregationBits: solid.BitlistFromBytes([]byte{0b111}, int(cfg.MaxValidatorsPerCommittee*cfg.MaxCommitteesPerSlotPQ)),
-	}
-	att.SetVersion(clparams.IzarVersion)
-	statements, err := state.GetAttestationStatements(s, att)
-	require.NoError(t, err)
-	proof, err := pq.ProveAggregates(statements, [][][]byte{signatures})
-	require.NoError(t, err)
-	return att, proof
+	return singles
 }
 
 // At PQ the v4 request carries the pq consensus version and a VRF proof as the randao reveal.
@@ -205,7 +185,7 @@ func TestPostEthV4ValidatorBlockReadsTheVRFProofAtPQ(t *testing.T) {
 }
 
 // A block produced at PQ, signed by the proposer, passes the state transition with every check: the VRF reveal, the
-// XMSS block signature, the empty self-build bid signature and the STARK proof of its attestations.
+// XMSS block signature and the empty self-build bid signature. Its attestation joins the pooled single attestations.
 func TestProducedPQBlockPassesTheStateTransition(t *testing.T) {
 	_, handler, _, forkchoiceStore, _ := setupGloasPreparationTest(t)
 	preState, keys, vrfKey := pqProductionState(t)
@@ -245,20 +225,16 @@ func TestProducedPQBlockPassesTheStateTransition(t *testing.T) {
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 	engine := execution_client.NewMockExecutionEngine(ctrl)
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), parentHash, gomock.Any(), clparams.IzarVersion).
-		Return([]byte{1}, nil).Times(2)
+		Return([]byte{1}, nil)
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.IzarVersion).
-		Return(payload, &engine_types.BlobsBundle{}, nil, big.NewInt(1), nil).Times(2)
+		Return(payload, &engine_types.BlobsBundle{}, nil, big.NewInt(1), nil)
 	handler.engine = engine
 
-	att, proof := committeeAggregate(t, baseState, keys, baseBlockRoot)
-	packer := &fakeBlockProofs{attestations: []*solid.Attestation{att}, proof: proof}
-	handler.pqBlockProofs = packer
+	handler.operationsPool.PQAttestations = pool.NewPQAttestationPool()
+	for _, single := range committeeSingles(t, baseState, keys, baseBlockRoot) {
+		require.True(t, handler.operationsPool.PQAttestations.AddSingle(single))
+	}
 
-	// A bid request needs only the payload, so it does not pack the attestations.
-	bidCtx := context.WithValue(t.Context(), gloasBlockProductionOptionsKey{}, &gloasBlockProductionOptions{bidRequest: true, deferPayloadCache: true})
-	_, _, err = handler.produceBeaconBody(bidCtx, 0, baseBlockRoot, baseState, targetSlot, common.Bytes96{}, common.Hash{})
-	require.NoError(t, err)
-	require.Zero(t, packer.slot)
 	vrfProof, err := vrfKey.Proof(targetSlot)
 	require.NoError(t, err)
 	options := &gloasBlockProductionOptions{vrfProof: vrfProof[:]}
@@ -266,8 +242,6 @@ func TestProducedPQBlockPassesTheStateTransition(t *testing.T) {
 
 	block, err := handler.produceBlock(ctx, 100, 0, baseBlockRoot, baseState, targetSlot, common.Bytes96{}, common.Hash{})
 	require.NoError(t, err)
-	require.Equal(t, uint64(targetSlot), packer.slot)
-	require.Equal(t, slotStart.Add(attestationDue(cfg, clparams.IzarVersion)*3/4), packer.deadline)
 	postState, _, err := handler.processProducedBlock(baseState, block)
 	require.NoError(t, err)
 	block.StateRoot, err = postState.HashSSZ()
@@ -291,6 +265,8 @@ func TestProducedPQBlockPassesTheStateTransition(t *testing.T) {
 	decoded.XMSSSignature = signXMSS(t, keys[block.ProposerIndex], signingRoot)
 
 	require.Equal(t, 1, decoded.Block.Body.Attestations.Len())
-	require.Equal(t, proof, decoded.Block.Body.Proof.Bytes())
+	bits := decoded.Block.Body.Attestations.Get(0).AggregationBits
+	require.Equal(t, 2, bits.Bits())
+	require.True(t, bits.GetBitAt(0) && bits.GetBitAt(1))
 	require.NoError(t, transition.TransitionState(preState, decoded, nil, true))
 }

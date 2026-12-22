@@ -657,10 +657,6 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 		}
-		if version >= clparams.IzarVersion {
-			// A PQ aggregate carries a proof of up to MAX_STARK_PROOF_SIZE bytes: bound the hex request like the SSZ one.
-			maxBytes = poolJSONOverhead + 2*maxAggregateAndProofsSSZSize
-		}
 		// In committees smaller than twice TARGET_AGGREGATORS_PER_COMMITTEE, every member qualifies.
 		// Allow twice the target in JSON within the same byte budget. SSZ uses the Beacon API list limit.
 		items, err := decodeVersionedJSONList[cltypes.SignedAggregateAndProof](w, r, maxBytes, 2*targetPerSlot, version)
@@ -682,15 +678,6 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 	return req, nil
-}
-
-// pqDutyLink links an aggregate the validator client submitted and the aggregate validation took to the local duty of
-// its aggregator. A rejected submission leaves the duty open: the validator client may submit again.
-func (a *ApiHandler) pqDutyLink(v *cltypes.SignedAggregateAndProof) telemetry.DutyLink {
-	if a.pqTelemetry == nil || a.pqAggregates == nil {
-		return telemetry.DutyLink{}
-	}
-	return a.pqAggregates.Link(v.Message.AggregatorIndex, v.Message.Aggregate)
 }
 
 func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter, r *http.Request) {
@@ -739,11 +726,6 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 			// The service validated this exact aggregate earlier; its publication may have failed.
 		case errors.Is(err, services.ErrAggregatorAlreadyKnown), errors.Is(err, services.ErrAggregateAlreadyCovered):
 			log.Debug("[Beacon REST] aggregate ignored", "err", err, "slot", v.Message.Aggregate.Data.Slot)
-			a.pqDutyLink(v).Duty.Complete("suppressed", telemetry.ReasonDuplicate)
-			continue
-		case errors.Is(err, services.ErrAggregateCovered):
-			log.Debug("[Beacon REST] aggregate ignored", "err", err, "slot", v.Message.Aggregate.Data.Slot)
-			a.pqDutyLink(v).Duty.Complete("suppressed", telemetry.ReasonAlreadyCovered)
 			continue
 		case errors.Is(err, services.ErrIgnore):
 			log.Debug("[Beacon REST] aggregate ignored", "err", err, "slot", v.Message.Aggregate.Data.Slot)
@@ -754,7 +736,7 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 			continue
 		}
-		publishCtx, publication := a.pqTelemetry.SubmitAggregate(r.Context(), v, gossip.Topic(topicForkDigest, gossip.TopicNameBeaconAggregateAndProof), a.pqDutyLink(v))
+		publishCtx, publication := a.pqTelemetry.SubmitAggregate(r.Context(), v, gossip.Topic(topicForkDigest, gossip.TopicNameBeaconAggregateAndProof), telemetry.DutyLink{})
 		err = a.gossipManager.PublishToForkDigest(publishCtx, topicForkDigest, gossip.TopicNameBeaconAggregateAndProof, encodedSSZ)
 		publication.Abandon()
 		if err != nil {

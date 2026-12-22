@@ -583,11 +583,7 @@ func (g *GossipManager) ExpectedAttestations(window time.Duration, activeValidat
 	slotDuration := time.Duration(g.beaconConfig.SecondsPerSlot) * time.Second
 	slotBursts := uint64((window + slotDuration - 1) / slotDuration)
 	return g.subscriptions.subscribedAttestationSubnetCount() * activeValidators * slotBursts /
-		(g.beaconConfig.SlotsPerEpoch * g.attestationSubnetCount())
-}
-
-func (g *GossipManager) attestationSubnetCount() uint64 {
-	return g.beaconConfig.AttestationSubnetCountAtEpoch(g.ethClock.GetCurrentEpoch(), g.networkConfig)
+		(g.beaconConfig.SlotsPerEpoch * g.networkConfig.AttestationSubnetCount)
 }
 
 func (g *GossipManager) Publish(ctx context.Context, name string, data []byte) error {
@@ -901,7 +897,7 @@ func (g *GossipManager) observeBandwidth(ctx context.Context, maxInboundTrafficP
 
 		multiplierForAdaptableTraffic := 1.0
 		if adaptableTrafficRequirements {
-			multiplierForAdaptableTraffic = ((float64(countAttSubnetsSubscribed) / float64(g.attestationSubnetCount())) * 8) + 1
+			multiplierForAdaptableTraffic = ((float64(countAttSubnetsSubscribed) / float64(g.networkConfig.AttestationSubnetCount)) * 8) + 1
 			multiplierForAdaptableTraffic += ((float64(countColumnSidecarSubscribed) / float64(g.beaconConfig.NumberOfColumns)) * 16)
 		}
 		select {

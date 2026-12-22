@@ -793,7 +793,7 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		committeesPerSlot := a.syncedData.CommitteeCount(epoch)
 		subnet := subnets.ComputeSubnetForAttestation(
 			committeesPerSlot, *slot, *committeeIndex,
-			a.beaconChainCfg.SlotsPerEpoch, a.beaconChainCfg.AttestationSubnetCountAtEpoch(epoch, a.netConfig),
+			a.beaconChainCfg.SlotsPerEpoch, a.netConfig.AttestationSubnetCount,
 		)
 		a.logger.Debug("Produced Attestation", "slot", *slot,
 			"committee_index", *committeeIndex, "subnet", subnet, "cached", cached, "beacon_block_root",
@@ -2300,13 +2300,9 @@ func (a *ApiHandler) produceBeaconBody(
 			targetSlot,
 		)
 		beaconBody.AttesterSlashings, beaconBody.ProposerSlashings = attesterSlashings, proposerSlashings
-		if stateVersion >= clparams.IzarVersion {
-			if options := gloasBlockOptionsFromContext(ctx); options == nil || !options.bidRequest {
-				a.packPQAttestations(operationsState, baseBlockRoot, targetSlot, beaconBody)
-			}
-			return
+		if stateVersion < clparams.IzarVersion {
+			beaconBody.VoluntaryExits, beaconBody.ExecutionChanges = voluntaryExits, executionChanges
 		}
-		beaconBody.VoluntaryExits, beaconBody.ExecutionChanges = voluntaryExits, executionChanges
 		beaconBody.Attestations = a.findBestAttestationsForBlockProduction(operationsState)
 	})
 	wg.Wait()
@@ -2380,26 +2376,6 @@ func (a *ApiHandler) produceBeaconBody(
 
 	beaconBody.ExecutionPayload = executionPayload
 	return beaconBody, executionValue, nil
-}
-
-// packPQAttestations sets the attestations and their proof from the prepared block proofs. A join of proofs runs at most
-// until three quarters of the attestation due time, so the block is signed and published in time.
-func (a *ApiHandler) packPQAttestations(s *state.CachingBeaconState, parentRoot common.Hash, targetSlot uint64, body *cltypes.BeaconBody) {
-	if a.pqBlockProofs == nil {
-		return
-	}
-	deadline := a.ethClock.GetSlotTime(targetSlot).Add(attestationDue(a.beaconChainCfg, body.Version) * 3 / 4)
-	attestations, proof, err := a.pqBlockProofs.Pack(s, parentRoot, deadline)
-	if err == nil {
-		err = body.Proof.SetBytes(proof)
-	}
-	if err != nil {
-		a.logger.Warn("BlockProduction: no PQ attestations packed", "slot", targetSlot, "err", err)
-		return
-	}
-	for _, attestation := range attestations {
-		body.Attestations.Append(attestation)
-	}
 }
 
 func (a *ApiHandler) payloadBuildFinalityHashes(baseState *state.CachingBeaconState, headRoot, parentHash common.Hash) (common.Hash, common.Hash) {
@@ -3250,11 +3226,7 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 	}
 	publishCtx, publication := a.telemetry.SubmitBlock(ctx, blk.Block, blockRoot)
 	defer publication.Abandon()
-	var proof []byte
-	if blk.Block.Body.Proof != nil {
-		proof = blk.Block.Body.Proof.Bytes()
-	}
-	publishCtx, proposal := a.pqTelemetry.SubmitBlock(publishCtx, blk.Block.Slot, blk.Block.ParentRoot, proof)
+	publishCtx, proposal := a.pqTelemetry.SubmitBlock(publishCtx, blk.Block.Slot, blk.Block.ParentRoot, nil)
 	defer proposal.Abandon()
 	blkSSZ, err := blk.EncodeSSZ(nil)
 	if err != nil {
@@ -3763,10 +3735,35 @@ func includableSource(s abstract.BeaconState, targetEpoch uint64) solid.Checkpoi
 
 // blockInclusionAttestations returns the gossip aggregates together with the aggregates
 // built locally from attestations received on subscribed subnets.
-func (a *ApiHandler) blockInclusionAttestations() []*solid.Attestation {
+func (a *ApiHandler) blockInclusionAttestations(s abstract.BeaconState) []*solid.Attestation {
 	attestations := a.operationsPool.AttestationsPool.Raw()
 	if a.aggregatePool != nil {
 		attestations = append(attestations, a.aggregatePool.Aggregates()...)
+	}
+	if s.Version() >= clparams.IzarVersion && a.operationsPool.PQAttestations != nil {
+		attestations = append(attestations, izarSingleAttestations(s, a.operationsPool.PQAttestations.Singles())...)
+	}
+	return attestations
+}
+
+// izarSingleAttestations turns single attestations into attestations with one aggregation bit, by the committees of s.
+// A single attestation whose committee s cannot give is left out.
+func izarSingleAttestations(s abstract.BeaconState, singles []*solid.SingleAttestation) []*solid.Attestation {
+	attestations := make([]*solid.Attestation, 0, len(singles))
+	for _, single := range singles {
+		committee, err := s.GetBeaconCommitee(single.Data.Slot, single.CommitteeIndex)
+		if err != nil {
+			continue
+		}
+		member := slices.Index(committee, uint32(single.AttesterIndex))
+		if member < 0 {
+			continue
+		}
+		att, err := single.ToAttestation(member, len(committee), s.BeaconConfig())
+		if err != nil {
+			continue
+		}
+		attestations = append(attestations, att)
 	}
 	return attestations
 }
@@ -3775,7 +3772,8 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 	pool := map[common.Hash]map[uint64][]*solid.Attestation{} // map root -> committee -> att candidates
 	// step 1: Group attestations by data root and committee index for merging
 	// so after this step, pool[dataRoot][committeeIndex] will contain all the attestation candidates for that data root and committee index
-	for _, candidate := range a.blockInclusionAttestations() {
+	izar := s.Version() >= clparams.IzarVersion
+	for _, candidate := range a.blockInclusionAttestations(s) {
 		if err := eth2.IsAttestationApplicable(s, candidate); err != nil {
 			continue // attestation not applicable skip
 		}
@@ -3821,13 +3819,17 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 			}
 
 			if !utils.IsOverlappingSSZBitlist(currAggregationBitsBytes, candAggrBits) {
-				// merge signatures
-				candidateSig := candidate.Signature
-				curSig := curAtt.Signature
-				mergeSig, err := bls.AggregateSignatures([][]byte{candidateSig[:], curSig[:]})
-				if err != nil {
-					log.Warn("[Block Production] Cannot merge signatures", "err", err)
-					continue
+				// From Izar, attestations carry no signature to merge.
+				var mergeSig []byte
+				if !izar {
+					candidateSig := candidate.Signature
+					curSig := curAtt.Signature
+					var err error
+					mergeSig, err = bls.AggregateSignatures([][]byte{candidateSig[:], curSig[:]})
+					if err != nil {
+						log.Warn("[Block Production] Cannot merge signatures", "err", err)
+						continue
+					}
 				}
 				// merge aggregation bits
 				mergedAggBits, err := curAtt.AggregationBits.Merge(candidate.AggregationBits)
@@ -3835,9 +3837,11 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 					log.Warn("[Block Production] Cannot merge aggregation bits", "err", err)
 					continue
 				}
-				var buf [96]byte
-				copy(buf[:], mergeSig)
-				curAtt.Signature = buf
+				if !izar {
+					var buf [96]byte
+					copy(buf[:], mergeSig)
+					curAtt.Signature = buf
+				}
 				curAtt.AggregationBits = mergedAggBits
 				appendCandidate = false
 			}
@@ -3949,11 +3953,12 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 		}
 		// aggregate signatures
 		var buf [96]byte
-		switch len(signatures) {
-		case 0:
+		switch {
+		case len(signatures) == 0:
 			// no candidates to merge
 			return nil
-		case 1:
+		case izar:
+		case len(signatures) == 1:
 			copy(buf[:], signatures[0])
 		default:
 			aggSig, err := bls.AggregateSignatures(signatures)
@@ -3969,6 +3974,9 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 			Signature:       buf,
 			Data:            attData,
 			CommitteeBits:   commiteeBits,
+		}
+		if izar {
+			att.SetVersion(s.Version())
 		}
 		return att
 	}

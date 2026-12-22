@@ -29,7 +29,7 @@ import (
 )
 
 var pqStateActiveFields = func() []bool {
-	active := append(slices.Clone(hezeStateActiveFields), true, true, true)
+	active := append(slices.Clone(hezeStateActiveFields), true, true)
 	active[CurrentSyncCommitteeLeafIndex] = false
 	active[NextSyncCommitteeLeafIndex] = false
 	active[46] = false
@@ -402,7 +402,6 @@ func (b *BeaconState) computeDirtyLeaves() error {
 	if b.version >= clparams.IzarVersion {
 		beaconStateHasher.addHash(ValidatorPreregistrationsLeafIndex, func() ([32]byte, error) { return b.validatorPreregistrations.HashSSZProgressive(nil) })
 		beaconStateHasher.addHash(BuilderPreregistrationsLeafIndex, func() ([32]byte, error) { return b.builderPreregistrations.HashSSZProgressive(nil) })
-		beaconStateHasher.add(AggregationCommitteeWindowLeafIndex, b.aggregationCommitteeWindow)
 	}
 
 	return beaconStateHasher.run()

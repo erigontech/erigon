@@ -36,12 +36,10 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
 	"github.com/erigontech/erigon/cl/p2p"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/envelope_history"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -301,22 +299,8 @@ type ApiHandler struct {
 	// Keyed by envelope root: it covers the block root and builder index, so a second envelope for the same block and builder does not hide the first.
 	executionPayloadEnvelopeBroadcasts *lru.Cache[[32]byte, struct{}]
 
-	pqBlockProofs pqBlockPacker
-	pqAggregates  pqAggregateSource
-	telemetry     *telemetry.CL
-	pqTelemetry   *telemetry.PQ
-}
-
-// pqBlockPacker gives the attestations and the proof of a PQ block for the parent state advanced to the block slot.
-type pqBlockPacker interface {
-	Pack(s *state.CachingBeaconState, parentRoot common.Hash, deadline time.Time) ([]*solid.Attestation, []byte, error)
-}
-
-// pqAggregateSource gives the aggregate the node proved for a committee and data root, or nil if it has none, and links
-// a submitted aggregate to its local duty.
-type pqAggregateSource interface {
-	Aggregate(ctx context.Context, slot, committeeIndex uint64, dataRoot common.Hash) (*pool.PQAggregate, error)
-	Link(aggregatorIndex uint64, att *solid.Attestation) telemetry.DutyLink
+	telemetry   *telemetry.CL
+	pqTelemetry *telemetry.PQ
 }
 
 type envelopeRebuilder interface {
@@ -366,8 +350,6 @@ func NewApiHandler(
 	payloadAttestationService services.PayloadAttestationService,
 	proposerPreferencesService services.ProposerPreferencesService,
 	rebuilder envelopeRebuilder,
-	pqBlockProofs pqBlockPacker,
-	pqAggregates pqAggregateSource,
 	peerHeads *p2p.PeerHeads,
 ) *ApiHandler {
 	blobBundles, err := lru.New[common.Bytes48, BlobBundle]("blobs", blobBundleCacheSize(beaconChainConfig))
@@ -461,8 +443,6 @@ func NewApiHandler(
 		builderRoutes:                      builderRoutes,
 		parentExecutionRequests:            parentExecutionRequests,
 		executionPayloadEnvelopeBroadcasts: executionPayloadEnvelopeBroadcasts,
-		pqBlockProofs:                      pqBlockProofs,
-		pqAggregates:                       pqAggregates,
 	}
 }
 

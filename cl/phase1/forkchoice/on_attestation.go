@@ -80,7 +80,7 @@ func (f *ForkChoiceStore) onAttestationLocked(
 	var attestationIndicies []uint64
 	var err error
 	target := data.Target
-	// From PQ, attestations carry no signature: gossip validation and process_stark check it.
+	// From Izar, attestations carry no signature.
 	pq := f.beaconCfg.GetCurrentStateVersion(target.Epoch) >= clparams.IzarVersion
 	skipSignature := fromBlock || pq
 
@@ -171,17 +171,6 @@ func (f *ForkChoiceStore) TargetBeaconCommittee(target solid.Checkpoint, slot, c
 	}
 	committee, committeesPerSlot := view(slot, committeeIndex)
 	return committee, committeesPerSlot, nil
-}
-
-// TargetAggregationCommittee returns an aggregation committee from the cached target checkpoint state, which
-// TargetBeaconCommittee builds. It never builds the state, so it needs no build claim.
-func (f *ForkChoiceStore) TargetAggregationCommittee(target solid.Checkpoint, slot, committeeIndex uint64) ([]uint64, error) {
-	cached, ok := f.checkpointStates.Load(target)
-	if !ok {
-		return nil, errors.New("target state is not cached")
-	}
-	targetState := cached.(*checkpointState)
-	return state.AggregationCommitteeFromWindow(f.beaconCfg, targetState.aggregationCommitteeWindow, targetState.epoch, slot, committeeIndex)
 }
 
 type targetStateBuild struct {
