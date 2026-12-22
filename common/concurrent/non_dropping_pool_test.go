@@ -25,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPoolIsBoundedAndKeepsItems(t *testing.T) {
+func TestNonDroppingPoolIsBoundedAndKeepsItems(t *testing.T) {
 	p := newNonDroppingPool[int](8, 3)
 	for i := range 8 {
 		require.True(t, p.Put(i))
@@ -40,14 +40,14 @@ func TestPoolIsBoundedAndKeepsItems(t *testing.T) {
 	require.Len(t, seen, 8)
 }
 
-func TestPoolDisabled(t *testing.T) {
+func TestNonDroppingPoolDisabled(t *testing.T) {
 	p := NewNonDroppingPool[int](0)
 	require.False(t, p.Put(1))
 	_, ok := p.Get()
 	require.False(t, ok)
 }
 
-func TestPoolParallelLosesNothing(t *testing.T) {
+func TestNonDroppingPoolParallelLosesNothing(t *testing.T) {
 	const size = 64
 	p := newNonDroppingPool[*int](size, 16)
 	for range size {

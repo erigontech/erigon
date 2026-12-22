@@ -17,6 +17,7 @@
 package concurrent
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -110,26 +111,31 @@ func TestClosingWaitGroup_WaitJoinsInFlight(t *testing.T) {
 	})
 }
 
-// Every TryAdd that succeeds while BeginClose races it must be joined by Wait.
+// Every TryAdd that succeeds while BeginClose races it must be joined by Wait: none is accepted
+// after Wait returns.
 func TestClosingWaitGroup_TryAddRacesClose(t *testing.T) {
-	for range 1000 {
+	for range 10_000 {
 		var g ClosingWaitGroup
-		var active atomic.Int64
+		var accepted, waited atomic.Bool
 		var workers sync.WaitGroup
 		for range 4 {
 			workers.Go(func() {
 				for g.TryAdd() {
-					active.Add(1)
-					active.Add(-1)
+					if waited.Load() {
+						t.Error("TryAdd accepted a caller after Wait returned")
+					}
+					accepted.Store(true)
 					g.Done()
+					runtime.Gosched() // lets BeginClose run between registrations on one P
 				}
 			})
 		}
+		for !accepted.Load() {
+			runtime.Gosched()
+		}
 		g.BeginClose()
 		g.Wait()
-		if n := active.Load(); n != 0 {
-			t.Fatalf("Wait returned with %d registered callers still running", n)
-		}
+		waited.Store(true)
 		workers.Wait()
 	}
 }
@@ -174,6 +180,7 @@ func TestClosingWaitGroup_RefusedTryAddsDoNotBlockWait(t *testing.T) {
 		t.Fatal("TryAdd should succeed")
 	}
 	g.BeginClose()
+	var refused atomic.Int64
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for range 64 {
@@ -188,6 +195,7 @@ func TestClosingWaitGroup_RefusedTryAddsDoNotBlockWait(t *testing.T) {
 					t.Error("TryAdd succeeded after BeginClose")
 					g.Done()
 				}
+				refused.Add(1)
 			}
 		})
 	}
@@ -195,6 +203,9 @@ func TestClosingWaitGroup_RefusedTryAddsDoNotBlockWait(t *testing.T) {
 		close(stop)
 		wg.Wait()
 	}()
+	for refused.Load() < 64 {
+		runtime.Gosched()
+	}
 	g.Done()
 	waited := make(chan struct{})
 	go func() {
