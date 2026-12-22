@@ -456,7 +456,7 @@ func (a *wsConnAdapter) readFrame() ([]byte, func(), error) {
 		return nil, nil, err
 	}
 	body := a.budget.reader(r)
-	data, err := readAllBody(body, 0, 0)
+	data, err := readAllBody(body, nil, 0, 0)
 	if err != nil {
 		body.release()
 		if errors.Is(err, errServerOverloaded) {

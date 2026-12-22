@@ -245,7 +245,8 @@ type httpServerConn struct {
 }
 
 // upfront is how much of a declared body size readAllBody may allocate before the bytes arrive.
-func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader, upfront int) ServerCodec {
+// The body is read into bodyBuf's buffer when it is big enough, and the buffer goes back once the message is handled.
+func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader, upfront int, bodyBuf *bodyBuffer) ServerCodec {
 	conn := &httpServerConn{Writer: w, r: r}
 	// if the request is a GET request, and the body is empty, we turn the request into fake json rpc request, see below
 	// https://www.jsonrpc.org/historical/json-rpc-over-http.html#encoded-parameters
@@ -281,16 +282,21 @@ func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader, upfront int
 		if encodeErr != nil {
 			return nil, nil, encodeErr
 		}
-		frame, err := readAllBody(conn, int(max(r.ContentLength, 0)), upfront)
+		frame, err := readAllBody(conn, bodyBuf.take(), int(max(r.ContentLength, 0)), upfront)
 		if err != nil {
+			bodyBuf.put(frame)
 			return nil, nil, err
 		}
 		if skipJSONSpace(frame, 0) == len(frame) {
+			bodyBuf.put(frame)
 			// An empty body carries no message, which is not an error. The decoder
 			// used to report this as EOF and callers rely on that.
 			return nil, nil, io.EOF
 		}
-		return frame, nil, nil
+		if bodyBuf == nil {
+			return frame, nil, nil
+		}
+		return frame, func() { bodyBuf.put(frame) }, nil
 	}
 	return newFuncCodec(conn, newJSONEncoder(conn), nil, readFrame)
 }
@@ -303,8 +309,12 @@ const untrustedUpfront = int(smallBodyLimit) + 1
 // up to upfront bytes. Past that each step doubles the bytes already read, or goes
 // straight to size+1 when that is at most 2.5x of them, so an honest body has no small last step.
 // The byte past the size lets a body of exactly size bytes see EOF without one more grow.
-func readAllBody(r io.Reader, size, upfront int) ([]byte, error) {
-	buf := make([]byte, 0, max(min(size, upfront)+1, 512))
+// buf is read into when it has the capacity readAllBody would allocate.
+func readAllBody(r io.Reader, buf []byte, size, upfront int) ([]byte, error) {
+	if want := max(min(size, upfront)+1, 512); cap(buf) < want {
+		buf = make([]byte, 0, want)
+	}
+	buf = buf[:0]
 	for {
 		if len(buf) == cap(buf) {
 			grow := len(buf)
@@ -419,7 +429,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.trustContentLength {
 		upfront = int(s.bodyLimit)
 	}
-	codec := newHTTPServerConn(r, sent, body, upfront)
+	codec := newHTTPServerConn(r, sent, body, upfront, s.bodyBuf)
 	defer codec.Close()
 	var stream *jsonstream.Stream
 	if !s.disableStreaming {

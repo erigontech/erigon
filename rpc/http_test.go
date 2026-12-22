@@ -597,7 +597,7 @@ func TestReadAllBody(t *testing.T) {
 		}
 		// an oversized hint is what a lying Content-Length produces
 		for _, hint := range []int{0, size, size * 2, 1, int(smallBodyLimit)} {
-			got, err := readAllBody(bytes.NewReader(want), hint, untrustedUpfront)
+			got, err := readAllBody(bytes.NewReader(want), nil, hint, untrustedUpfront)
 			require.NoError(t, err)
 			require.Equal(t, want, got, "size %d hint %d", size, hint)
 		}
@@ -610,7 +610,7 @@ func TestHTTPLargeBodyAllocations(t *testing.T) {
 	param := strings.Repeat("a", 5*int(smallBodyLimit)+12345)
 	body := `{"jsonrpc":"2.0","id":1,"method":"test_echo","params":["` + param + `"]}`
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
-	codec := newHTTPServerConn(req, io.Discard, req.Body, untrustedUpfront)
+	codec := newHTTPServerConn(req, io.Discard, req.Body, untrustedUpfront, nil)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	msgs, _, err := codec.ReadBatch(0)
@@ -646,12 +646,48 @@ func TestHTTPTrustedBodyAllocations(t *testing.T) {
 	}
 }
 
+// TestHTTPReusedBodyBuffer checks that a server reusing its body buffer reads the next body
+// of the same size without a new buffer.
+func TestHTTPReusedBodyBuffer(t *testing.T) {
+	param := strings.Repeat("a", 5*int(smallBodyLimit)+12345)
+	body := `{"jsonrpc":"2.0","id":1,"method":"nosuch_method","params":["` + param + `"]}`
+	srv := NewServer(1, false, false, false, log.New(), 0)
+	defer srv.Stop()
+	srv.SetTrustContentLength(true)
+	srv.SetReuseBodyBuffer()
+	serve := func() uint64 {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("content-type", "application/json")
+		w := httptest.NewRecorder()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		srv.ServeHTTP(w, req)
+		runtime.ReadMemStats(&after)
+		require.Equal(t, http.StatusOK, w.Code)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	require.Greater(t, serve(), uint64(len(body)), "first request")
+	require.Less(t, serve(), uint64(len(body))/2, "second request")
+}
+
+// TestBodyBufferKeepsLargest checks that a smaller buffer given back does not replace a larger one.
+func TestBodyBufferKeepsLargest(t *testing.T) {
+	var b bodyBuffer
+	b.put(make([]byte, 0, 100))
+	b.put(make([]byte, 0, 10))
+	require.Equal(t, 100, cap(b.take()))
+	require.Nil(t, b.take())
+	var none *bodyBuffer
+	none.put(make([]byte, 1))
+	require.Nil(t, none.take())
+}
+
 // TestReadAllBodyLyingSize checks that a declared size larger than the body does not
 // drive an allocation before the bytes arrive.
 func TestReadAllBodyLyingSize(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	got, err := readAllBody(strings.NewReader("{}"), MaxRequestContentLength, untrustedUpfront)
+	got, err := readAllBody(strings.NewReader("{}"), nil, MaxRequestContentLength, untrustedUpfront)
 	runtime.ReadMemStats(&after)
 	require.NoError(t, err)
 	require.Equal(t, "{}", string(got))
@@ -689,7 +725,7 @@ func TestReadAllBodyLarge(t *testing.T) {
 		for _, size := range []int{n, 0, n / 2, n * 2, lim} {
 			for _, chunk := range []int{1 << 15, 4093, 1 << 20} {
 				for _, eof := range []bool{false, true} {
-					got, err := readAllBody(&chunkReader{data: want, chunk: chunk, eofWithData: eof}, size, untrustedUpfront)
+					got, err := readAllBody(&chunkReader{data: want, chunk: chunk, eofWithData: eof}, nil, size, untrustedUpfront)
 					require.NoError(t, err)
 					require.True(t, bytes.Equal(want, got), "n %d size %d chunk %d: content differs", n, size, chunk)
 					if size == n {
@@ -734,7 +770,7 @@ func TestReadAllBodyGrowthBound(t *testing.T) {
 	n := 5*int(smallBodyLimit) + 300_000
 	for _, size := range []int{n, 0, 1 << 25} {
 		r := &capReader{data: make([]byte, n)}
-		_, err := readAllBody(r, size, untrustedUpfront)
+		_, err := readAllBody(r, nil, size, untrustedUpfront)
 		require.NoError(t, err)
 		require.LessOrEqual(t, r.maxRatio, 2.5, "size %d", size)
 	}
@@ -745,7 +781,7 @@ func TestReadAllBodyTrueSizeGrows(t *testing.T) {
 	lim := int(smallBodyLimit)
 	for _, tc := range []struct{ n, grows int }{{lim, 0}, {lim + 1, 0}, {2*lim + 10, 1}, {5*lim + 300_000, 3}} {
 		r := &capReader{data: make([]byte, tc.n)}
-		_, err := readAllBody(r, tc.n, untrustedUpfront)
+		_, err := readAllBody(r, nil, tc.n, untrustedUpfront)
 		require.NoError(t, err)
 		require.Equal(t, tc.grows, r.grows, "n %d", tc.n)
 	}
@@ -755,7 +791,7 @@ func TestReadAllBodyTrueSizeGrows(t *testing.T) {
 func TestReadAllBodyTrustedSize(t *testing.T) {
 	n := 5*int(smallBodyLimit) + 300_000
 	r := &capReader{data: make([]byte, n)}
-	got, err := readAllBody(r, n, n)
+	got, err := readAllBody(r, nil, n, n)
 	require.NoError(t, err)
 	require.Len(t, got, n)
 	require.Zero(t, r.grows)
@@ -765,7 +801,7 @@ func TestReadAllBodyTrustedSize(t *testing.T) {
 // TestReadAllBodyError checks that a read failure is reported rather than
 // treated as the end of the body.
 func TestReadAllBodyError(t *testing.T) {
-	_, err := readAllBody(&errReader{}, 0, untrustedUpfront)
+	_, err := readAllBody(&errReader{}, nil, 0, untrustedUpfront)
 	require.ErrorIs(t, err, io.ErrClosedPipe)
 }
 
