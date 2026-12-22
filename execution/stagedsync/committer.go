@@ -304,6 +304,10 @@ func newCommitmentCalculator(
 			}
 		}
 		cc.branchPrefetch = newBranchPrefetcher(workCtx, db)
+		cc.branchPrefetch.mem = func(key []byte) ([]byte, bool) {
+			v, maxStep, inMem := doms.GetLatestFromMemory(kv.CommitmentDomain, key)
+			return v, inMem || maxStep != kv.NoStepBound
+		}
 		asOfReader.prefetched = cc.branchPrefetch
 	}
 	if dbg.BALCommitmentWarmupReaders() > 0 {
@@ -327,7 +331,8 @@ func (cc *commitmentCalculator) Stop() {
 	cc.wg.Wait()
 	if p := cc.branchPrefetch; p != nil {
 		p.close()
-		cc.logger.Log(execLogLvl(cc.isForkValidation, log.LvlDebug), "["+cc.logPrefix+"] commitment branch prefetch", "bytes", p.bytes.Load(), "dropped", p.dropped.Load())
+		cc.logger.Info("["+cc.logPrefix+"] commitment branch prefetch", "mode", prefetchMode, "bytes", p.bytes.Load(), "dropped", p.dropped.Load(),
+			"reads", p.reads.Load(), "mapHits", p.mapHits.Load(), "memHits", p.memHits.Load(), "dbReads", p.dbReads.Load(), "capped", p.capped.Load())
 		if commitmentdb.ParentReadsWanted() {
 			if r := cc.parentRecords(); r != nil {
 				commitmentdb.PublishParentRecords(r)

@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	v3 "github.com/erigontech/erigon/execution/commitment/v3"
@@ -69,7 +70,13 @@ type branchPrefetcher struct {
 	bytes  atomic.Int64
 
 	dropped atomic.Uint64
+
+	mem                                      func(key []byte) ([]byte, bool)
+	reads, mapHits, memHits, dbReads, capped atomic.Uint64
 }
+
+// dbg: PREFETCH_MODE=base (read every branch from the db), skipmem (walk a branch held in the batch from memory), off.
+var prefetchMode = dbg.EnvString("PREFETCH_MODE", "base")
 
 func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB) *branchPrefetcher {
 	p := newPrefetchRecords()
@@ -94,6 +101,10 @@ func newPrefetchRecords() *branchPrefetcher {
 }
 
 func (p *branchPrefetcher) add(it prefetchItem) {
+	if prefetchMode == "off" {
+		p.dropped.Add(1)
+		return
+	}
 	select {
 	case p.work <- it:
 	default:
@@ -147,6 +158,7 @@ func (p *branchPrefetcher) leafRefs(key, data []byte) *commitment.LeafRefs {
 // put stores the record, then queues its leaf refs in refs; a record another worker stored first is not hashed again.
 func (p *branchPrefetcher) put(key, data []byte, step kv.Step, refs *pathLeafRefs) []byte {
 	if p.bytes.Load() >= branchPrefetchMaxBytes {
+		p.capped.Add(1)
 		return data
 	}
 	data = bytes.Clone(data)
@@ -219,9 +231,20 @@ func (p *branchPrefetcher) run(ctx context.Context, db kv.TemporalRoDB) {
 			continue
 		}
 		read := func(key []byte) []byte {
+			p.reads.Add(1)
 			if data, _, ok := p.get(key); ok {
+				p.mapHits.Add(1)
 				return data
 			}
+			if p.mem != nil {
+				if v, ok := p.mem(key); ok {
+					p.memHits.Add(1)
+					if prefetchMode == "skipmem" {
+						return v
+					}
+				}
+			}
+			p.dbReads.Add(1)
 			data, step, err := tx.GetLatest(kv.CommitmentDomain, key, kv.GetLatestOptions{})
 			if err != nil {
 				return nil
