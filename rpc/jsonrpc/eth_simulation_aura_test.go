@@ -116,7 +116,7 @@ func (c *auraChain) simulate(t *testing.T, engine *aura.AuRa, base uint64, signe
 func (c *auraChain) simulateBlocks(t *testing.T, engine *aura.AuRa, base uint64, blocks []SimulatedBlock) (SimulationResult, error) {
 	api := newBaseApiForTest(c.m)
 	api._engine = merge.New(engine)
-	return newEthApiForTest(api, c.m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: blocks}, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(base)))
+	return newEthApiForTest(api, c.m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: blocks}, new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(base))))
 }
 
 // extend imports one block per signer; the import executes each block and checks its root.
@@ -324,7 +324,7 @@ func TestSimulateV1AuRaPrunedHistory(t *testing.T) {
 	api := newBaseApiForTest(c.m)
 	api._engine = merge.New(c.engine)
 	api._pruneMode.Store(&prune.Mode{Initialised: true, History: prune.Distance(2), Blocks: prune.KeepAllBlocksPruneMode})
-	_, err := newEthApiForTest(api, c.m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}, rpc.BlockNumberOrHashWithNumber(4))
+	_, err := newEthApiForTest(api, c.m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}, new(rpc.BlockNumberOrHashWithNumber(4)))
 	require.ErrorIs(t, err, state.ErrPruned)
 }
 
@@ -367,12 +367,12 @@ func TestSimulateV1AuRaMissingGenesisMarker(t *testing.T) {
 	api._engine = merge.New(c.engine)
 	eth := newEthApiForTest(api, c.m.DB, nil, nil)
 	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{simulatedBlock(a, nil, 0)}}
-	_, err := eth.SimulateV1(t.Context(), request, rpc.BlockNumberOrHashWithNumber(2))
+	_, err := eth.SimulateV1(t.Context(), request, new(rpc.BlockNumberOrHashWithNumber(2)))
 	require.NoError(t, err)
 	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 		return tx.Delete(kv.HeaderCanonical, hexutil.EncodeTs(0))
 	}))
-	_, err = eth.SimulateV1(t.Context(), request, rpc.BlockNumberOrHashWithNumber(2))
+	_, err = eth.SimulateV1(t.Context(), request, new(rpc.BlockNumberOrHashWithNumber(2)))
 	require.ErrorIs(t, err, protocolrules.ErrUnknownAncestor)
 }
 

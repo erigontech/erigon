@@ -1699,7 +1699,7 @@ func TestSimulateV1AuRa(t *testing.T) {
 					results[i], err = api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
 						{BlockOverrides: &ethapi.BlockOverrides{GasLimit: tc.gasLimit}},
 						{BlockOverrides: &ethapi.BlockOverrides{GasLimit: tc.gasLimit}},
-					}}, rpc.BlockNumberOrHashWithNumber(0))
+					}}, new(rpc.BlockNumberOrHashWithNumber(0)))
 					return err
 				})
 			}
@@ -1745,7 +1745,7 @@ func TestSimulateV1AuRaWithoutEpochData(t *testing.T) {
 	simulate := func(engine *aura.AuRa) (SimulationResult, error) {
 		base := newBaseApiForTest(m)
 		base._engine = merge.New(engine)
-		return newEthApiForTest(base, m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{}, {}}}, rpc.BlockNumberOrHashWithNumber(1))
+		return newEthApiForTest(base, m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{}, {}}}, new(rpc.BlockNumberOrHashWithNumber(1)))
 	}
 	result, err := simulate(engine)
 	require.NoError(t, err)
@@ -1788,7 +1788,7 @@ func TestSimulateV1AuRaValidatorContract(t *testing.T) {
 		for i := range calls {
 			calls[i].BlockOverrides = &ethapi.BlockOverrides{FeeRecipient: &validator}
 		}
-		return newEthApiForTest(api, m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: calls}, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(base)))
+		return newEthApiForTest(api, m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: calls}, new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(base))))
 	}
 	parent := genesisBlock.Header()
 	var roots []common.Hash
@@ -1847,7 +1847,7 @@ func TestSimulateV1AuRaValidatorSetChange(t *testing.T) {
 	for i := range blocks {
 		blocks[i].BlockOverrides = &ethapi.BlockOverrides{FeeRecipient: &validator}
 	}
-	result, err := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: blocks}, rpc.BlockNumberOrHashWithNumber(0))
+	result, err := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: blocks}, new(rpc.BlockNumberOrHashWithNumber(0)))
 	require.NoError(t, err)
 	require.Len(t, result, 3)
 }
