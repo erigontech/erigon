@@ -1283,7 +1283,7 @@ func TestSimulateV1RejectsBlockAheadOfExecution(t *testing.T) {
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}
 
-	_, err := api.SimulateV1(m.Ctx, request, rpc.BlockNumberOrHashWithHash(aheadHash, false))
+	_, err := api.SimulateV1(m.Ctx, request, new(rpc.BlockNumberOrHashWithHash(aheadHash, false)))
 	require.ErrorContains(t, err, "not executed")
 }
 

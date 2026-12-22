@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -40,6 +41,10 @@ type ecrecoverAccessReader struct {
 	code         map[accounts.Address][]byte
 	accountReads map[accounts.Address]int
 	codeReads    map[accounts.Address]int
+}
+
+func (r *ecrecoverAccessReader) ReadAccountCodeSize(addr accounts.Address) (int, error) {
+	return len(r.code[addr]), nil
 }
 
 func (r *ecrecoverAccessReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
@@ -250,6 +255,8 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 		{name: "delegation prefix only", input: input, code: delegationCode[:3], gas: 6100, wantRead: true},
 		{name: "short delegation", input: input, code: delegationCode[:22], gas: 6100, wantRead: true},
 		{name: "long delegation", input: input, code: append(slices.Clone(delegationCode), 0), gas: 6100, wantRead: true},
+		{name: "max-size code", input: input, code: make([]byte, params.MaxCodeSize), gas: 6100, wantRead: true},
+		{name: "delegation-size code", input: input, code: make([]byte, types.DelegateDesignationCodeSize), gas: 6100, wantRead: true},
 		{name: "reverted delegation", input: input, code: delegationCode, gas: 6100, wantRead: true, output: expected, revert: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -285,7 +292,7 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 			ts.PopSnapshot(snapshot)
 
 			require.Equal(t, tc.wantRead, reader.accountReads[signer] > 0, "signer account read")
-			require.Equal(t, tc.wantRead && len(tc.code) > 0, reader.codeReads[signer] > 0, "signer code read")
+			require.Equal(t, tc.wantRead && len(tc.code) == types.DelegateDesignationCodeSize, reader.codeReads[signer] > 0, "signer code read")
 			require.Equal(t, tc.warm || (tc.wantRead && !tc.revert), ts.AddressInAccessList(signer))
 			require.Zero(t, reader.accountReads[target])
 			require.Zero(t, reader.codeReads[target])

@@ -255,6 +255,26 @@ test-short: test-filtered
 test-all: override GO_FLAGS := -timeout $(default_test_timeout) $(GO_FLAGS)
 test-all: test-filtered
 
+## test-cl-crypto-pq:                 test and lint cl/crypto/pq with and without leanvm
+ifneq ($(filter test-cl-crypto-pq,$(MAKECMDGOALS)),)
+$(call check_tools,yq,test-cl-crypto-pq target)
+endif
+.PHONY: test-cl-crypto-pq
+ifeq ($(shell uname -s),Linux)
+CL_CRYPTO_PQ_LINK := ldflags=$$($(GO) -C cl/crypto/pq env CGO_LDFLAGS) && CGO_LDFLAGS="$$ldflags -Wl,--no-relax"
+endif
+test-cl-crypto-pq: export CGO_ENABLED := 1
+test-cl-crypto-pq:
+	$(GO) -C cl/crypto/pq mod tidy -diff
+	$(GO) -C cl/crypto/pq test ./...
+	$(CL_CRYPTO_PQ_LINK) $(GO) -C cl/crypto/pq test -tags leanvm ./...
+	set -e; cd cl/crypto/pq; \
+	cfg=$$(mktemp ../../../golangci-pq-XXXXXX); \
+	trap 'rm -f "$$cfg"' EXIT; \
+	yq '.linters.settings.gocritic.enabled-checks -= ["ruleguard"] | del(.linters.settings.gocritic.settings.ruleguard)' ../../../.golangci.yml > "$$cfg"; \
+	$(GO) tool -modfile=../../../golangci-lint.mod golangci-lint run --config "$$cfg" ./...; \
+	$(GO) tool -modfile=../../../golangci-lint.mod golangci-lint run --config "$$cfg" --build-tags leanvm ./...
+
 ## test-unwind:                       execution suites affected by commitment batching
 .PHONY: test-unwind
 test-unwind: override GOTEST_PACKAGES = ./execution/engineapi ./execution/execmodule ./execution/execmodule/execmoduletester ./execution/stagedsync ./execution/stagedsync/stageloop

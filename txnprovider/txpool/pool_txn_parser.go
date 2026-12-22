@@ -124,6 +124,11 @@ func (ctx *TxnParseContext) WithPoolRules() *TxnParseContext {
 	return ctx
 }
 
+func (ctx *TxnParseContext) WithSenderCache(senders *types.SenderCache) *TxnParseContext {
+	ctx.senderCache = senders
+	return ctx
+}
+
 // decodeTxn decodes a transaction from raw bytes using the reusable bytes.Reader
 // on the context to avoid per-call allocations. It dispatches to the right
 // transaction type's DecodeRLP directly instead of going through

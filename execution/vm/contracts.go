@@ -380,14 +380,24 @@ func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, input, output 
 		return nil, gas, ErrOutOfGas
 	}
 	recordCodeAccess(ts, signer, tracer)
-	code, err := ts.GetCode(signer)
+	allowed, err := ecrecoverCodeAllowed(ts, signer)
 	if err != nil {
 		return nil, remaining, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
-	if !types.EcrecoverCodeAllowed(code) && !hasEcrecoverVouch(ts, signer, input) {
+	if !allowed && !hasEcrecoverVouch(ts, signer, input) {
 		return nil, remaining, nil
 	}
 	return output, remaining, nil
+}
+
+// ecrecoverCodeAllowed reads the code only when its size fits a delegation indicator.
+func ecrecoverCodeAllowed(ts *state.TransactionState, signer accounts.Address) (bool, error) {
+	size, err := ts.GetCodeSize(signer)
+	if err != nil || size != types.DelegateDesignationCodeSize {
+		return size == 0, err
+	}
+	code, err := ts.GetCode(signer)
+	return types.EcrecoverCodeAllowed(code), err
 }
 
 var ecrecoverVouchPrefix = crypto.Keccak256Hash([]byte("EIP-8151 vouch"))
