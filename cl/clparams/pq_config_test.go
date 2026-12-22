@@ -55,6 +55,39 @@ func TestCustomConfigLoadsPQDevnetConfig(t *testing.T) {
 	require.Equal(t, VersionScheduleEntry{0, IzarVersion}, cfg.ForkVersionSchedule[utils.Uint32ToBytes4(0xe0770090)])
 }
 
+func TestPQForkScheduleSharedVersion(t *testing.T) {
+	cfg := MainnetBeaconConfig
+	cfg.GloasForkEpoch = cfg.FuluForkEpoch + 1
+	cfg.HezeForkEpoch = cfg.GloasForkEpoch + 1
+	cfg.FarFutureEpoch = cfg.HezeForkEpoch
+	cfg.IzarForkVersion = cfg.HezeForkVersion
+	cfg.BlobSchedule = nil
+	key := utils.Uint32ToBytes4(uint32(cfg.HezeForkVersion))
+
+	t.Run("unscheduled PQ", func(t *testing.T) {
+		cfg.InitializeForkSchedule()
+		require.Equal(t, VersionScheduleEntry{cfg.HezeForkEpoch, HezeVersion}, cfg.ForkVersionSchedule[key])
+	})
+	t.Run("simultaneous PQ", func(t *testing.T) {
+		cfg.IzarForkEpoch = cfg.HezeForkEpoch
+		cfg.InitializeForkSchedule()
+		require.Equal(t, VersionScheduleEntry{cfg.IzarForkEpoch, IzarVersion}, cfg.ForkVersionSchedule[key])
+	})
+}
+
+func TestCurrentStateVersionStopsAtUnscheduledFork(t *testing.T) {
+	cfg := MainnetBeaconConfig
+	require.Equal(t, FuluVersion, cfg.GetCurrentStateVersion(math.MaxUint64))
+
+	gap, err := loadConfigString(t, "GLOAS_FORK_EPOCH: 5\n")
+	require.NoError(t, err)
+	require.Equal(t, uint64(math.MaxUint64), gap.AltairForkEpoch)
+	require.Equal(t, uint64(5), gap.GloasForkEpoch)
+	require.Equal(t, Phase0Version, gap.GetCurrentStateVersion(5))
+	require.Equal(t, Phase0Version, gap.GetCurrentStateVersion(math.MaxUint64-1))
+	require.Equal(t, Phase0Version, gap.GetCurrentStateVersion(math.MaxUint64))
+}
+
 func TestPQPresetDefaults(t *testing.T) {
 	cfg := MainnetBeaconConfig
 	require.Equal(t, uint64(64), cfg.MaxValidatorPreregistrationRequestsPerPayload)
