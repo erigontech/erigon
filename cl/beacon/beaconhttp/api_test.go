@@ -251,3 +251,16 @@ func TestHandleEndpointStateSSZEncodingError(t *testing.T) {
 	require.Empty(t, w.Header().Get("Content-Length"))
 	require.True(t, json.Valid(w.Body.Bytes()))
 }
+
+type panicOnSizeRoots struct{ solid.HashListSSZ }
+
+func (panicOnSizeRoots) EncodingSizeSSZ() int {
+	panic("cannot size historical roots")
+}
+
+func TestStateSSZPrepareRecoversSizePanic(t *testing.T) {
+	st := state.New(&clparams.MainnetBeaconConfig)
+	st.SetHistoricalRoots(panicOnSizeRoots{solid.NewHashList(1)})
+	var s stateSSZ
+	require.False(t, s.prepare(st))
+}
