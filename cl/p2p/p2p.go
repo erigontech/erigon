@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"fmt"
+	"math"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -346,7 +347,7 @@ func (p *p2pManager) setupENR() error {
 		p.syncnets[0] = 0x0f
 	}
 	node.Set(enr.WithEntry(p.cfg.NetworkConfig.CgcKey, peerdasstate.EncodeCgc(p.cfg.BeaconConfig.CustodyRequirement)))
-	p.enrEpoch = p.cfg.BeaconConfig.FarFutureEpoch
+	p.enrEpoch = math.MaxUint64
 	return p.publishENR()
 }
 

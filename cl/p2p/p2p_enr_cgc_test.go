@@ -18,11 +18,14 @@ package p2p
 
 import (
 	"context"
+	"encoding/binary"
+	"math"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/OffchainLabs/go-bitfield"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -61,6 +64,46 @@ func newENRTestP2P(t *testing.T, subscribeAll bool) (*p2pManager, *discover.UDPv
 		udpv5:    listener,
 		ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig),
 	}, listener
+}
+
+func TestSetupENRForkFields(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		epoch, far      uint64
+		digest, version uint32
+		nextEpoch       uint64
+		nextDigest      uint32
+	}{
+		{"finite", 411393, 411393, 0xe4ae6998, 0x08000000, 411394, 0x69b56110},
+		{"zero", 0, 0, 0xf5a5fd42, 0x01000000, 74240, 0x16abab34},
+		{"control", 411393, math.MaxUint64, 0xe4ae6998, 0x08000000, 411394, 0x69b56110},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p, listener := newENRTestP2P(t, false)
+			cfg := p.cfg.BeaconConfig
+			cfg.GloasForkEpoch, cfg.HezeForkEpoch = 411393, 411394
+			cfg.FarFutureEpoch = tt.far
+			cfg.BlobSchedule = nil
+			cfg.InitializeForkSchedule()
+			now := time.Unix(int64(tt.epoch*cfg.SlotsPerEpoch*cfg.SecondsPerSlot), 0)
+			p.ethClock = eth_clock.NewEthereumClockWithNow(0, common.Hash{}, cfg, func() time.Time { return now })
+			require.Equal(t, tt.epoch, p.ethClock.GetCurrentEpoch())
+			require.NoError(t, p.setupENR())
+
+			node := listener.LocalNode().Node()
+			var id [16]byte
+			if assert.NoError(t, node.Load(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, &id))) {
+				require.Equal(t, tt.digest, binary.BigEndian.Uint32(id[:4]))
+				require.Equal(t, tt.version, binary.BigEndian.Uint32(id[4:8]))
+				require.Equal(t, tt.nextEpoch, binary.LittleEndian.Uint64(id[8:]))
+			}
+			var nfd [4]byte
+			if assert.NoError(t, node.Load(enr.WithEntry(p.cfg.NetworkConfig.NfdKey, &nfd))) {
+				require.Equal(t, tt.nextDigest, binary.BigEndian.Uint32(nfd[:]))
+			}
+			require.Same(t, node, p.LocalENR())
+		})
+	}
 }
 
 func TestSetupENRAttestationSubnets(t *testing.T) {
