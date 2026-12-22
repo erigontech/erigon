@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common"
@@ -184,7 +185,7 @@ func TestLoadedValidatorTableChecks(t *testing.T) {
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				table, err := LoadStaticValidatorTable(tx, tc.archive, tc.replay)
 				require.NoError(t, err)
-				validators, err := table.CopyValidatorsAtSlot(tc.slot, tc.length, 10, false)
+				validators, err := table.CopyValidatorsAtSlot(tc.slot, tc.length, 10, clparams.Phase0Version)
 				if tc.want != nil {
 					require.ErrorIs(t, err, tc.want)
 				} else {
@@ -237,7 +238,7 @@ func TestLoadedValidatorTableGapRepairPending(t *testing.T) {
 			if tc.moveTable {
 				table.SetSlot(96)
 			}
-			_, err := table.CopyValidatorsAtSlot(96, tc.length, 10, false)
+			_, err := table.CopyValidatorsAtSlot(96, tc.length, 10, clparams.Phase0Version)
 			require.Equal(t, tc.wantTruncated, errors.Is(err, ErrValidatorTableTruncated), "err: %v", err)
 			require.Equal(t, tc.wantPending, errors.Is(err, ErrValidatorTableRepairPending), "err: %v", err)
 			if !tc.wantTruncated {
@@ -263,8 +264,39 @@ func TestZeroValueValidatorTableRejectsGap(t *testing.T) {
 		var table StaticValidatorTable
 		require.NoError(t, ReadValidatorsTable(tx, &table))
 		require.Equal(t, uint64(96), table.Slot())
-		_, err := table.CopyValidatorsAtSlot(96, 3, 10, false)
+		_, err := table.CopyValidatorsAtSlot(96, 3, 10, clparams.Phase0Version)
 		require.ErrorIs(t, err, ErrValidatorTableTruncated)
 		return nil
 	}))
+}
+
+func TestCopyValidatorsAtSlotIzar(t *testing.T) {
+	v := solid.NewValidatorPQ()
+	v.SetVersion(1)
+	v.SetPublicKey(common.Bytes48{8: 0x11, 47: 0x22})
+	v.SetVrfRoot(common.Bytes40{0x33})
+	v.SetExecutionAddress(common.Address{0x44})
+	v.SetMaxEffectiveBalance(64_000_000_000)
+	v.SetSlashed(true)
+	v.SetActivationEligibilityEpoch(1)
+	v.SetActivationEpoch(2)
+	v.SetExitEpoch(3)
+	v.SetWithdrawableEpoch(4)
+
+	var data bytes.Buffer
+	require.NoError(t, NewStaticValidatorFromValidator(v.View(), 0).Serialize(&data))
+	stored := &StaticValidator{}
+	require.NoError(t, stored.Deserialize(&data))
+	table := NewStaticValidatorTable()
+	table.validatorTable = append(table.validatorTable, stored)
+
+	validators, err := table.CopyValidatorsAtSlot(0, 1, 10, clparams.IzarVersion)
+	require.NoError(t, err)
+	require.Equal(t, v, validators.Get(0).Clone())
+	_, err = validators.HashSSZProgressive()
+	require.NoError(t, err)
+
+	bls, err := table.CopyValidatorsAtSlot(0, 1, 10, clparams.HezeVersion)
+	require.NoError(t, err)
+	require.Len(t, bls.Get(0).Clone(), solid.ValidatorSize)
 }

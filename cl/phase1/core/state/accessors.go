@@ -297,11 +297,10 @@ func GetPendingPartialWithdrawals(b abstract.BeaconState, withdrawalIndex uint64
 			balance > cfg.MinActivationBalance {
 
 			withdrawalAmount := min(balance-cfg.MinActivationBalance, w.Amount)
-			wd := validator.WithdrawalCredentials()
 			withdrawals = append(withdrawals, &cltypes.Withdrawal{
 				Index:     withdrawalIndex,
 				Validator: w.ValidatorIndex,
-				Address:   common.BytesToAddress(wd[12:]),
+				Address:   withdrawalAddress(b, validator),
 				Amount:    withdrawalAmount,
 			})
 			withdrawalIndex++
@@ -315,6 +314,14 @@ func GetPendingPartialWithdrawals(b abstract.BeaconState, withdrawalIndex uint64
 		return nil, withdrawalIndex, 0, rangeErr
 	}
 	return withdrawals, withdrawalIndex, processedCount, nil
+}
+
+func withdrawalAddress(b abstract.BeaconState, validator solid.ValidatorView) common.Address {
+	if b.Version() >= clparams.IzarVersion {
+		return validator.ExecutionAddress()
+	}
+	wc := validator.WithdrawalCredentials()
+	return common.BytesToAddress(wc[12:])
 }
 
 // getBalanceAfterWithdrawals returns a validator's balance minus the total amount
@@ -437,13 +444,11 @@ func GetValidatorsSweepWithdrawals(b abstract.BeaconState, withdrawalIndex uint6
 		} else {
 			balance, _ = b.ValidatorBalance(int(validatorIndex))
 		}
-		wd := validator.WithdrawalCredentials()
-
 		if isFullyWithdrawableValidator(b, validator, balance, epoch) {
 			withdrawals = append(withdrawals, &cltypes.Withdrawal{
 				Index:     withdrawalIndex,
 				Validator: validatorIndex,
-				Address:   common.BytesToAddress(wd[12:]),
+				Address:   withdrawalAddress(b, validator),
 				Amount:    balance,
 			})
 			withdrawalIndex++
@@ -453,7 +458,7 @@ func GetValidatorsSweepWithdrawals(b abstract.BeaconState, withdrawalIndex uint6
 			withdrawals = append(withdrawals, &cltypes.Withdrawal{
 				Index:     withdrawalIndex,
 				Validator: validatorIndex,
-				Address:   common.BytesToAddress(wd[12:]),
+				Address:   withdrawalAddress(b, validator),
 				Amount:    balance - maxEffectiveBalance,
 			})
 			withdrawalIndex++

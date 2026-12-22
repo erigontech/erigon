@@ -50,7 +50,7 @@ import (
 func TestShouldBackoffTruncatedValidatorTable(t *testing.T) {
 	table := state_accessors.NewStaticValidatorTable()
 	table.SetSlot(96)
-	_, err := table.CopyValidatorsAtSlot(96, 1, 10, false)
+	_, err := table.CopyValidatorsAtSlot(96, 1, 10, clparams.Phase0Version)
 	require.Error(t, err)
 	require.True(t, shouldBackoffHistoricalStateRead(err))
 }
@@ -446,7 +446,7 @@ func TestRestartRepairsStaticValidatorTableGap(t *testing.T) {
 			recovery := NewAntiquary(t.Context(), nil, preState, restored, &cfg, dirs, nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, nil)
 			require.NoError(t, recovery.IncrementBeaconState(t.Context(), to))
 			require.Equal(t, postState.ValidatorLength(), restored.Length())
-			_, err = restored.CopyValidatorsAtSlot(restored.Slot(), uint64(restored.Length())+1, restored.Length()+1, false)
+			_, err = restored.CopyValidatorsAtSlot(restored.Slot(), uint64(restored.Length())+1, restored.Length()+1, clparams.Phase0Version)
 			require.ErrorIs(t, err, state_accessors.ErrValidatorTableTruncated)
 			require.NotErrorIs(t, err, state_accessors.ErrValidatorTableRepairPending)
 

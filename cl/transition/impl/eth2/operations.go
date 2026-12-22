@@ -1789,11 +1789,7 @@ func (imp *impl) ProcessWithdrawalRequest(s abstract.BeaconState, req *solid.Wit
 	if err != nil {
 		return fmt.Errorf("ProcessWithdrawalRequest: validator not found for index %d", vindex)
 	}
-	// Verify withdrawal credentials
-	hasCorrectCredential := state.HasExecutionWithdrawalCredential(validator, s.BeaconConfig())
-	wc := validator.WithdrawalCredentials()
-	isCorrectSourceAddress := bytes.Equal(req.SourceAddress[:], wc[12:])
-	if !(isCorrectSourceAddress && hasCorrectCredential) {
+	if !hasExecutionSource(s, validator, req.SourceAddress) {
 		return nil
 	}
 	// check validator is active
@@ -1823,8 +1819,9 @@ func (imp *impl) ProcessWithdrawalRequest(s abstract.BeaconState, req *solid.Wit
 	}
 	hasSufficientEffectiveBalance := validator.EffectiveBalance() >= s.BeaconConfig().MinActivationBalance
 	hasExcessBalance := vbalance > s.BeaconConfig().MinActivationBalance+pendingBalanceToWithdraw
-	// Only allow partial withdrawals with compounding withdrawal credentials
-	if state.HasCompoundingWithdrawalCredential(validator, s.BeaconConfig()) && hasSufficientEffectiveBalance && hasExcessBalance {
+	// Before Izar, only allow partial withdrawals with compounding withdrawal credentials
+	hasCompounding := s.Version() >= clparams.IzarVersion || state.HasCompoundingWithdrawalCredential(validator, s.BeaconConfig())
+	if hasCompounding && hasSufficientEffectiveBalance && hasExcessBalance {
 		toWithdraw := min(
 			vbalance-s.BeaconConfig().MinActivationBalance-pendingBalanceToWithdraw,
 			amount,
@@ -2096,8 +2093,18 @@ func ProcessBuilderPQRegistrations(s abstract.BeaconState, requests *solid.ListS
 	return nil
 }
 
+// hasExecutionSource reports whether sourceAddress controls validator: its execution address from Izar,
+// and its execution withdrawal credentials before.
+func hasExecutionSource(s abstract.BeaconState, validator solid.ValidatorView, sourceAddress common.Address) bool {
+	if s.Version() >= clparams.IzarVersion {
+		return validator.ExecutionAddress() == sourceAddress
+	}
+	wc := validator.WithdrawalCredentials()
+	return state.HasExecutionWithdrawalCredential(validator, s.BeaconConfig()) && bytes.Equal(sourceAddress[:], wc[12:])
+}
+
 func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidationRequest *solid.ConsolidationRequest) error {
-	if isValidSwitchToCompoundingRequest(s, consolidationRequest) {
+	if s.Version() < clparams.IzarVersion && isValidSwitchToCompoundingRequest(s, consolidationRequest) {
 		// source index
 		sourceIndex, exist := s.ValidatorIndexByPubkey(consolidationRequest.SourcePubKey)
 		if !exist {
@@ -2141,15 +2148,23 @@ func (imp *impl) ProcessConsolidationRequest(s abstract.BeaconState, consolidati
 		return err
 	}
 
-	// Verify source withdrawal credentials
-	hasCorrectCredential := state.HasExecutionWithdrawalCredential(sourceValidator, s.BeaconConfig())
-	sourceWc := sourceValidator.WithdrawalCredentials()
-	isCorrectSourceAddress := bytes.Equal(consolidationRequest.SourceAddress[:], sourceWc[12:])
-	if !(isCorrectSourceAddress && hasCorrectCredential) {
+	if !hasExecutionSource(s, sourceValidator, consolidationRequest.SourceAddress) {
 		return nil
 	}
-	// Verify that target has compounding withdrawal credentials
-	if !state.HasCompoundingWithdrawalCredential(targetValidator, s.BeaconConfig()) {
+	if s.Version() >= clparams.IzarVersion {
+		sourceBalance, err := s.ValidatorBalance(int(sourceIndex))
+		if err != nil {
+			return err
+		}
+		targetBalance, err := s.ValidatorBalance(int(targetIndex))
+		if err != nil {
+			return err
+		}
+		if sourceBalance+targetBalance > targetValidator.MaxEffectiveBalance()+s.BeaconConfig().EffectiveBalanceIncrement {
+			return nil
+		}
+	} else if !state.HasCompoundingWithdrawalCredential(targetValidator, s.BeaconConfig()) {
+		// Verify that target has compounding withdrawal credentials
 		return nil
 	}
 	// Verify the source and the target are active

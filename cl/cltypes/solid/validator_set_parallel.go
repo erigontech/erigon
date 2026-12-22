@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 
 	"github.com/prysmaticlabs/gohashtree"
+
+	"github.com/erigontech/erigon/cl/merkle_tree"
 )
 
 const parallelMinChunks = 64
@@ -89,41 +91,59 @@ func validatorRoot(validator Validator, out []byte, chunks *[16][32]byte) {
 	if !ok {
 		panic(fmt.Sprintf("validator leaf: %v: %d bytes", errUnknownValidatorLen, len(validator)))
 	}
-	count := layout.HashLeafCount()
-	padded := 1
-	for padded < count {
-		padded <<= 1
+	if layout.Izar {
+		izarValidatorRoot(validator, out, chunks)
+		return
 	}
-	clear(chunks[:padded])
-	var pos, leaf int
-	hashTwoChunks(chunks[0:], validator[:layout.PubKeySize])
-	pos, leaf = layout.PubKeySize, 1
-	if layout.HasVrfRoot {
-		hashTwoChunks(chunks[leaf:], validator[pos:pos+validatorVrfRootSize])
-		pos, leaf = pos+validatorVrfRootSize, leaf+1
-	}
-	copy(chunks[leaf][:], validator[pos:pos+32])
-	pos, leaf = pos+32, leaf+1
-	copy(chunks[leaf][:8], validator[pos:pos+8])
-	pos, leaf = pos+8, leaf+1
-	chunks[leaf][0] = validator[pos]
-	pos, leaf = pos+1, leaf+1
-	for range 4 {
-		copy(chunks[leaf][:8], validator[pos:pos+8])
-		pos, leaf = pos+8, leaf+1
-	}
+	clear(chunks[:8])
+	hashTwoChunks(chunks[0:], validator[:48])
+	copy(chunks[1][:], validator[48:80])
+	fillTailChunks(chunks[2:8], validator[80:])
+	hashChunkLayers(chunks[:8])
+	copy(out, chunks[0][:])
+}
 
-	half := padded / 2
-	if err := gohashtree.Hash(chunks[:half], chunks[:padded]); err != nil {
-		panic(err)
+// izarValidatorRoot hashes the 11 fields of an Izar record as a progressive
+// container: subtrees of 1, 4 and 16 leaves, then the active fields.
+func izarValidatorRoot(validator Validator, out []byte, chunks *[16][32]byte) {
+	clear(chunks[:])
+	chunks[0][0] = validator[0]
+	hashTwoChunks(chunks[1:], validator[izarPubKeyOffset:izarVrfRootOffset])
+	hashTwoChunks(chunks[2:], validator[izarVrfRootOffset:izarExecutionAddressOffset])
+	copy(chunks[3][:], validator[izarExecutionAddressOffset:izarMaxEffectiveBalanceOffset])
+	copy(chunks[4][:8], validator[izarMaxEffectiveBalanceOffset:izarHeadSize])
+	fillTailChunks(chunks[5:11], validator[izarHeadSize:])
+
+	hashChunkLayers(chunks[5:13])
+	chunks[6] = merkle_tree.ZeroHashes[3]
+	hashChunkLayers(chunks[5:7])
+	chunks[6] = [32]byte{}
+	hashChunkLayers(chunks[5:7])
+
+	hashChunkLayers(chunks[1:5])
+	chunks[2] = chunks[5]
+	hashChunkLayers(chunks[1:3])
+	hashChunkLayers(chunks[0:2])
+	chunks[1] = izarValidatorActiveFields
+	hashChunkLayers(chunks[0:2])
+	copy(out, chunks[0][:])
+}
+
+func fillTailChunks(chunks [][32]byte, tail []byte) {
+	copy(chunks[0][:8], tail[0:8])
+	chunks[1][0] = tail[8]
+	for i := range 4 {
+		copy(chunks[2+i][:8], tail[9+8*i:17+8*i])
 	}
-	for half > 1 {
-		half /= 2
-		if err := gohashtree.Hash(chunks[:half], chunks[:half*2]); err != nil {
+}
+
+// hashChunkLayers hashes a power-of-two number of chunks in place down to chunks[0].
+func hashChunkLayers(chunks [][32]byte) {
+	for n := len(chunks); n > 1; n /= 2 {
+		if err := gohashtree.Hash(chunks[:n/2], chunks[:n]); err != nil {
 			panic(err)
 		}
 	}
-	copy(out, chunks[0][:])
 }
 
 // hashTwoChunks writes the SSZ root of b, a byte vector of 33 to 64 bytes, to out[0].

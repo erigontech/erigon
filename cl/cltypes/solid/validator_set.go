@@ -24,6 +24,7 @@ import (
 	"io"
 	"iter"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
@@ -74,7 +75,20 @@ func NewValidatorSetWithSize(c, recordSize int) *ValidatorSet {
 }
 
 func NewValidatorSetWithLength(c, l int, progressive bool) *ValidatorSet {
-	v := NewValidatorSetWithSize(c, ValidatorSize)
+	return newValidatorSetWithLength(c, l, ValidatorSize, progressive)
+}
+
+// NewValidatorSetForVersion creates a set of l zero records with the record layout and hashing of the state version.
+func NewValidatorSetForVersion(c, l int, version clparams.StateVersion) *ValidatorSet {
+	layout, err := LayoutForVersion(int(version))
+	if err != nil {
+		panic(err)
+	}
+	return newValidatorSetWithLength(c, l, layout.RecordSize(), version >= clparams.GloasVersion)
+}
+
+func newValidatorSetWithLength(c, l, recordSize int, progressive bool) *ValidatorSet {
+	v := NewValidatorSetWithSize(c, recordSize)
 	v.SetProgressiveHashing(progressive)
 	v.list.reset(l, nil)
 	v.attesterBits = make([]byte, l)

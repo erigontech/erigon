@@ -48,8 +48,7 @@ func AddValidatorToRegistry(
 	withdrawalCredentials common.Hash,
 	amount uint64,
 ) error {
-	validator := state.GetValidatorFromDeposit(s, pubkey, withdrawalCredentials, amount)
-	validator.SetVrfRoot(vrfRoot)
+	validator := state.GetValidatorFromDeposit(s, pubkey, vrfRoot, withdrawalCredentials, amount)
 	if err := s.AddValidator(validator, amount); err != nil {
 		return err
 	}

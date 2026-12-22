@@ -273,12 +273,8 @@ func TestValidatorRootMatchesSerialReference(t *testing.T) {
 		_, err := rng.Read(validator)
 		require.NoError(t, err)
 
-		layout, err := validator.Layout()
+		want, err := validator.HashSSZ()
 		require.NoError(t, err)
-		hashBuffer := make([]byte, layout.HashLeafCount()*32)
-		require.NoError(t, validator.CopyHashBufferTo(hashBuffer))
-		var want [32]byte
-		require.NoError(t, merkle_tree.MerkleRootFromFlatLeaves(hashBuffer, want[:]))
 
 		var got [32]byte
 		validatorRoot(validator, got[:], &chunks)

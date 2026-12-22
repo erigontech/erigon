@@ -114,11 +114,13 @@ func TestProcessPendingDepositsPQ(t *testing.T) {
 	var newSignature common.Bytes96
 	newSignature[0], newSignature[39], newSignature[40] = 0x5a, 0x5b, 0xff
 	legacyKey := common.Bytes48{0x80, 0x01}
+	newCredentials := common.Hash{0x02, 64}
+	newCredentials[31] = 0xab
 	churn := state.GetActivationChurnLimit(s)
 
 	for _, d := range []*solid.PendingDeposit{
 		{PubKey: pqKey(3), Amount: 1_000_000_000},
-		{PubKey: newKey, Amount: pqBalance, Signature: newSignature},
+		{PubKey: newKey, WithdrawalCredentials: newCredentials, Amount: pqBalance, Signature: newSignature},
 		{PubKey: legacyKey, Amount: churn + 1, Signature: common.Bytes96{0xee}},
 	} {
 		s.AppendPendingDeposit(d)
@@ -136,6 +138,8 @@ func TestProcessPendingDepositsPQ(t *testing.T) {
 	require.Len(t, created.Clone(), solid.ValidatorSizePQ)
 	require.Equal(t, newKey, common.Bytes48(created.PublicKey()))
 	require.Equal(t, common.Bytes40(newSignature[:40]), created.VrfRoot())
+	require.Equal(t, common.BytesToAddress(newCredentials[12:]), created.ExecutionAddress())
+	require.Equal(t, uint64(64_000_000_000), created.MaxEffectiveBalance())
 	require.Equal(t, cfg.FarFutureEpoch, created.ExitEpoch())
 	require.Equal(t, uint64(pqBalance), created.EffectiveBalance())
 

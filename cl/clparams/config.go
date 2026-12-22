@@ -860,6 +860,7 @@ type BeaconChainConfig struct {
 	MaxBuilderPreregistrationRequestsPerPayload   uint64 `yaml:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
 	MaxVoluntaryExitRequestsPerPayload            uint64 `yaml:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,string"`
 	PreregistrationExpiryEpochs                   uint64 `yaml:"PREREGISTRATION_EXPIRY_EPOCHS" spec:"true" json:"PREREGISTRATION_EXPIRY_EPOCHS,string"`
+	MaxEffectiveBalanceIzar                       uint64 `yaml:"MAX_EFFECTIVE_BALANCE_IZAR" spec:"true" json:"MAX_EFFECTIVE_BALANCE_IZAR,string"`
 }
 
 // GetBlobParameters returns the blob parameters at a given epoch
@@ -1348,6 +1349,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	MaxValidatorPreregistrationRequestsPerPayload: 64,
 	MaxBuilderPreregistrationRequestsPerPayload:   4,
 	MaxVoluntaryExitRequestsPerPayload:            16,
+	MaxEffectiveBalanceIzar:                       8192 * 1e9,
 }
 
 func mainnetConfig() BeaconChainConfig {

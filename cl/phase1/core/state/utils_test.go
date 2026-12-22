@@ -78,7 +78,7 @@ func TestValidatorFromDeposit(t *testing.T) {
 	mockBeaconState.EXPECT().BeaconConfig().Return(&clparams.MainnetBeaconConfig).AnyTimes()
 	mockBeaconState.EXPECT().Version().Return(clparams.DenebVersion).Times(1)
 
-	validator := GetValidatorFromDeposit(mockBeaconState, [48]byte{69}, common.Hash{}, uint64(99999))
+	validator := GetValidatorFromDeposit(mockBeaconState, [48]byte{69}, common.Bytes40{}, common.Hash{}, uint64(99999))
 	require.Equal(t, [48]byte{69}, validator.PublicKey())
 	ctrl.Finish()
 }

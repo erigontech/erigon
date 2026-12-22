@@ -880,7 +880,7 @@ func (r *HistoricalStatesReader) ReadValidatorsForHistoricalState(tx kv.Tx, kvGe
 	validatorSetLength := sd.ValidatorLength
 
 	// Read the static validator field which are hot in memory (this is > 70% of the whole beacon state)
-	out, err := r.validatorTable.CopyValidatorsAtSlot(slot, validatorSetLength, int(r.cfg.ValidatorRegistryLimit), sd.Version >= clparams.GloasVersion)
+	out, err := r.validatorTable.CopyValidatorsAtSlot(slot, validatorSetLength, int(r.cfg.ValidatorRegistryLimit), sd.Version)
 	if err != nil {
 		return nil, err
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 )
@@ -61,8 +62,7 @@ func (v ValidatorView) PublicKeyBytes() []byte {
 	return slices.Clip(Validator(v.b).PublicKeyBytes())
 }
 
-// PublicKey returns the key of a BLS record. It panics on any other layout:
-// layout-generic callers must use PublicKeyBytes.
+// PublicKey returns the 48-byte key; see Validator.PublicKey.
 func (v ValidatorView) PublicKey() [48]byte {
 	return Validator(v.b).PublicKey()
 }
@@ -73,6 +73,18 @@ func (v ValidatorView) XMSSPublicKey() common.Bytes40 {
 
 func (v ValidatorView) VrfRoot() common.Bytes40 {
 	return Validator(v.b).VrfRoot()
+}
+
+func (v ValidatorView) Version() uint8 {
+	return Validator(v.b).Version()
+}
+
+func (v ValidatorView) ExecutionAddress() common.Address {
+	return Validator(v.b).ExecutionAddress()
+}
+
+func (v ValidatorView) MaxEffectiveBalance() uint64 {
+	return Validator(v.b).MaxEffectiveBalance()
 }
 
 func (v ValidatorView) WithdrawalCredentials() common.Hash {
@@ -119,7 +131,7 @@ func NewValidator() Validator {
 	return make([]byte, ValidatorSize)
 }
 
-// NewValidatorPQ returns an empty PQ record.
+// NewValidatorPQ returns an empty Izar record.
 func NewValidatorPQ() Validator {
 	return make(Validator, ValidatorSizePQ)
 }
@@ -136,46 +148,8 @@ func NewValidatorFromParameters(
 	exitEpoch uint64,
 	withdrawableEpoch uint64,
 ) Validator {
-	return newValidatorWithLayout(blsValidatorLayout, publicKey[:], withdrawalCredentials, effectiveBalance, slashed, activationEligibilityEpoch, activationEpoch, exitEpoch, withdrawableEpoch)
-}
-
-// NewValidatorWithKey creates a Validator whose layout follows the public key
-// length: 48 bytes selects BLS, 32 bytes selects the PQ layout with a vrf root.
-func NewValidatorWithKey(
-	publicKey []byte,
-	withdrawalCredentials [32]byte,
-	effectiveBalance uint64,
-	slashed bool,
-	activationEligibilityEpoch uint64,
-	activationEpoch uint64,
-	exitEpoch uint64,
-	withdrawableEpoch uint64,
-) Validator {
-	var layout ValidatorLayout
-	switch len(publicKey) {
-	case blsValidatorLayout.PubKeySize:
-		layout = blsValidatorLayout
-	case pqValidatorLayout.PubKeySize:
-		layout = pqValidatorLayout
-	default:
-		panic(fmt.Sprintf("unsupported validator public key size %d", len(publicKey)))
-	}
-	return newValidatorWithLayout(layout, publicKey, withdrawalCredentials, effectiveBalance, slashed, activationEligibilityEpoch, activationEpoch, exitEpoch, withdrawableEpoch)
-}
-
-func newValidatorWithLayout(
-	layout ValidatorLayout,
-	publicKey []byte,
-	withdrawalCredentials [32]byte,
-	effectiveBalance uint64,
-	slashed bool,
-	activationEligibilityEpoch uint64,
-	activationEpoch uint64,
-	exitEpoch uint64,
-	withdrawableEpoch uint64,
-) Validator {
-	v := make(Validator, layout.RecordSize())
-	v.SetPublicKeyBytes(publicKey)
+	v := NewValidator()
+	v.SetPublicKey(publicKey)
 	v.SetWithdrawalCredentials(withdrawalCredentials)
 	v.SetEffectiveBalance(effectiveBalance)
 	v.SetSlashed(slashed)
@@ -213,6 +187,9 @@ func (v Validator) HashSSZ() ([32]byte, error) {
 	hashBuffer := make([]byte, layout.HashLeafCount()*32)
 	if err := v.CopyHashBufferTo(hashBuffer); err != nil {
 		return [32]byte{}, err
+	}
+	if layout.Izar {
+		return izarValidatorRootFromLeaves(hashBuffer)
 	}
 	if err := merkle_tree.MerkleRootFromFlatLeaves(hashBuffer, hashBuffer); err != nil {
 		return [32]byte{}, err
@@ -255,7 +232,8 @@ func (v Validator) PublicKeyBytes() []byte {
 	if !ok {
 		return nil
 	}
-	return v[:layout.PubKeySize]
+	off := layout.pubKeyOffset()
+	return v[off : off+layout.PubKeySize]
 }
 
 // PublicKey returns the 48-byte public key. A PQ record returns its XMSS key after 8 zero bytes, the form
@@ -278,56 +256,108 @@ func (v Validator) SetPublicKey(o [48]byte) {
 	v.SetPublicKeyBytes(o[len(o)-layout.PubKeySize:])
 }
 
-// XMSSPublicKey returns the key of a PQ record.
+// XMSSPublicKey returns the key of an Izar record.
 func (v Validator) XMSSPublicKey() (o common.Bytes40) {
-	copy(o[:], v[:pqValidatorLayout.PubKeySize])
+	copy(o[:], v[izarPubKeyOffset:izarVrfRootOffset])
 	return o
 }
 
-// VrfRoot returns the VRF root of a PQ record, and zero for a BLS record.
+func (v Validator) isIzar() bool {
+	return len(v) == ValidatorSizePQ
+}
+
+// Version returns the version of an Izar record, and zero for a BLS record.
+func (v Validator) Version() uint8 {
+	if !v.isIzar() {
+		return 0
+	}
+	return v[0]
+}
+
+// SetVersion writes the version of an Izar record. It does nothing on a BLS record.
+func (v Validator) SetVersion(version uint8) {
+	if v.isIzar() {
+		v[0] = version
+	}
+}
+
+// VrfRoot returns the VRF root of an Izar record, and zero for a BLS record.
 func (v Validator) VrfRoot() (o common.Bytes40) {
-	if layout, ok := LayoutForRecordLen(len(v)); ok && layout.HasVrfRoot {
-		copy(o[:], v[layout.PubKeySize:layout.PubKeySize+validatorVrfRootSize])
+	if v.isIzar() {
+		copy(o[:], v[izarVrfRootOffset:izarExecutionAddressOffset])
 	}
 	return o
 }
 
-// SetVrfRoot writes the VRF root of a PQ record. It does nothing on a BLS record.
+// SetVrfRoot writes the VRF root of an Izar record. It does nothing on a BLS record.
 func (v Validator) SetVrfRoot(o common.Bytes40) {
-	if layout, ok := LayoutForRecordLen(len(v)); ok && layout.HasVrfRoot {
-		copy(v[layout.PubKeySize:layout.PubKeySize+validatorVrfRootSize], o[:])
+	if v.isIzar() {
+		copy(v[izarVrfRootOffset:izarExecutionAddressOffset], o[:])
 	}
 }
 
+// ExecutionAddress returns the execution address of an Izar record, and zero for a BLS record.
+func (v Validator) ExecutionAddress() (o common.Address) {
+	if v.isIzar() {
+		copy(o[:], v[izarExecutionAddressOffset:izarMaxEffectiveBalanceOffset])
+	}
+	return o
+}
+
+// SetExecutionAddress writes the execution address of an Izar record. It does nothing on a BLS record.
+func (v Validator) SetExecutionAddress(o common.Address) {
+	if v.isIzar() {
+		copy(v[izarExecutionAddressOffset:izarMaxEffectiveBalanceOffset], o[:])
+	}
+}
+
+// MaxEffectiveBalance returns the max effective balance of an Izar record, and zero for a BLS record.
+func (v Validator) MaxEffectiveBalance() uint64 {
+	if !v.isIzar() {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(v[izarMaxEffectiveBalanceOffset:izarHeadSize])
+}
+
+// SetMaxEffectiveBalance writes the max effective balance of an Izar record. It does nothing on a BLS record.
+func (v Validator) SetMaxEffectiveBalance(i uint64) {
+	if v.isIzar() {
+		binary.LittleEndian.PutUint64(v[izarMaxEffectiveBalanceOffset:izarHeadSize], i)
+	}
+}
+
+// WithdrawalCredentials returns the withdrawal credentials of a BLS record, and zero for an Izar record.
 func (v Validator) WithdrawalCredentials() (o common.Hash) {
-	off := len(v) - validatorTailSize
-	copy(o[:], v[off:off+32])
+	if len(v) == ValidatorSize {
+		off := len(v) - validatorTailSize - validatorWithdrawalCredentialsSize
+		copy(o[:], v[off:off+validatorWithdrawalCredentialsSize])
+	}
 	return o
 }
 
 func (v Validator) EffectiveBalance() uint64 {
-	off := len(v) - validatorTailSize + 32
+	off := len(v) - validatorTailSize
 	return binary.LittleEndian.Uint64(v[off : off+8])
 }
 
 func (v Validator) Slashed() bool {
-	return v[len(v)-validatorTailSize+40] != 0
+	return v[len(v)-validatorTailSize+8] != 0
 }
 
 func (v Validator) ActivationEligibilityEpoch() uint64 {
-	return v.epochAt(41)
+	return v.epochAt(9)
 }
 
 func (v Validator) ActivationEpoch() uint64 {
-	return v.epochAt(49)
+	return v.epochAt(17)
 }
 
 func (v Validator) ExitEpoch() uint64 {
-	return v.epochAt(57)
+	return v.epochAt(25)
 }
 
 func (v Validator) WithdrawableEpoch() uint64 {
-	return v.epochAt(65)
+	return v.epochAt(33)
 }
 
 func (v Validator) epochAt(offset int) uint64 {
@@ -347,28 +377,28 @@ func (v Validator) CopyHashBufferTo(o []byte) error {
 	}
 
 	var pos, dst int
-	if layout.PubKeySize == 48 {
+	if layout.Izar {
+		clear(o[:32])
+		o[0] = v[0]
+		if err := bytesVectorRoot(o[32:64], v[izarPubKeyOffset:izarVrfRootOffset]); err != nil {
+			return err
+		}
+		if err := bytesVectorRoot(o[64:96], v[izarVrfRootOffset:izarExecutionAddressOffset]); err != nil {
+			return err
+		}
+		clear(o[96:160])
+		copy(o[96:128], v[izarExecutionAddressOffset:izarMaxEffectiveBalanceOffset])
+		copy(o[128:160], v[izarMaxEffectiveBalanceOffset:izarHeadSize])
+		pos, dst = izarHeadSize, 160
+	} else {
 		clear(o[:64])
 		copy(o[:48], v[:48])
 		if err := merkle_tree.InPlaceRoot(o[:64]); err != nil {
 			return err
 		}
-		pos, dst = 48, 32
-	} else {
-		if err := bytesVectorRoot(o[:32], v[:layout.PubKeySize]); err != nil {
-			return err
-		}
-		pos, dst = layout.PubKeySize, 32
+		copy(o[32:64], v[48:80])
+		pos, dst = 80, 64
 	}
-	if layout.HasVrfRoot {
-		if err := bytesVectorRoot(o[dst:dst+32], v[pos:pos+validatorVrfRootSize]); err != nil {
-			return err
-		}
-		pos, dst = pos+validatorVrfRootSize, dst+32
-	}
-
-	copy(o[dst:dst+32], v[pos:pos+32])
-	pos, dst = pos+32, dst+32
 
 	clear(o[dst : dst+32])
 	copy(o[dst:dst+8], v[pos:pos+8])
@@ -384,6 +414,21 @@ func (v Validator) CopyHashBufferTo(o []byte) error {
 		pos, dst = pos+8, dst+32
 	}
 	return nil
+}
+
+// izarValidatorActiveFields is the packed active_fields bitvector of the Izar Validator: all 11 fields are active.
+var izarValidatorActiveFields = [32]byte{0xff, 0x07}
+
+func izarValidatorRootFromLeaves(leaves []byte) ([32]byte, error) {
+	chunks := make([][32]byte, pqValidatorLayout.HashLeafCount())
+	for i := range chunks {
+		copy(chunks[i][:], leaves[i*32:])
+	}
+	root, err := merkle_tree.MerkleizeProgressive(chunks)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return crypto.Sha256(root[:], izarValidatorActiveFields[:]), nil
 }
 
 // bytesVectorRoot writes the SSZ root of b, a byte vector of 33 to 64 bytes, to out.
@@ -406,21 +451,25 @@ func (v Validator) SetPublicKeyBytes(key []byte) {
 	if len(key) != layout.PubKeySize {
 		panic(fmt.Sprintf("validator public key size %d does not match layout %d", len(key), layout.PubKeySize))
 	}
-	copy(v[:layout.PubKeySize], key)
+	off := layout.pubKeyOffset()
+	copy(v[off:off+layout.PubKeySize], key)
 }
 
+// SetWithdrawalCredentials writes the withdrawal credentials of a BLS record. It does nothing on an Izar record.
 func (v Validator) SetWithdrawalCredentials(o common.Hash) {
-	off := len(v) - validatorTailSize
-	copy(v[off:off+32], o[:])
+	if len(v) == ValidatorSize {
+		off := len(v) - validatorTailSize - validatorWithdrawalCredentialsSize
+		copy(v[off:off+validatorWithdrawalCredentialsSize], o[:])
+	}
 }
 
 func (v Validator) SetEffectiveBalance(i uint64) {
-	off := len(v) - validatorTailSize + 32
+	off := len(v) - validatorTailSize
 	binary.LittleEndian.PutUint64(v[off:off+8], i)
 }
 
 func (v Validator) SetSlashed(b bool) {
-	off := len(v) - validatorTailSize + 40
+	off := len(v) - validatorTailSize + 8
 	if b {
 		v[off] = 1
 		return
@@ -429,19 +478,19 @@ func (v Validator) SetSlashed(b bool) {
 }
 
 func (v Validator) SetActivationEligibilityEpoch(i uint64) {
-	v.setEpochAt(41, i)
+	v.setEpochAt(9, i)
 }
 
 func (v Validator) SetActivationEpoch(i uint64) {
-	v.setEpochAt(49, i)
+	v.setEpochAt(17, i)
 }
 
 func (v Validator) SetExitEpoch(i uint64) {
-	v.setEpochAt(57, i)
+	v.setEpochAt(25, i)
 }
 
 func (v Validator) SetWithdrawableEpoch(i uint64) {
-	v.setEpochAt(65, i)
+	v.setEpochAt(33, i)
 }
 
 func (v Validator) setEpochAt(offset int, i uint64) {
@@ -458,71 +507,119 @@ func (v Validator) IsSlashable(epoch uint64) bool {
 	return !v.Slashed() && (v.ActivationEpoch() <= epoch) && (epoch < v.WithdrawableEpoch())
 }
 
-func (v Validator) MarshalJSON() ([]byte, error) {
-	var vrfRoot hexutil.Bytes
-	if layout, ok := LayoutForRecordLen(len(v)); ok && layout.HasVrfRoot {
-		vrfRoot = hexutil.Bytes(v[layout.PubKeySize : layout.PubKeySize+validatorVrfRootSize])
-	}
-	return json.Marshal(struct {
-		PublicKey                  hexutil.Bytes `json:"pubkey"`
-		VrfRoot                    hexutil.Bytes `json:"vrf_root,omitempty"`
-		WithdrawalCredentials      common.Hash   `json:"withdrawal_credentials"`
-		EffectiveBalance           uint64        `json:"effective_balance,string"`
-		Slashed                    bool          `json:"slashed"`
-		ActivationEligibilityEpoch uint64        `json:"activation_eligibility_epoch,string"`
-		ActivationEpoch            uint64        `json:"activation_epoch,string"`
-		ExitEpoch                  uint64        `json:"exit_epoch,string"`
-		WithdrawableEpoch          uint64        `json:"withdrawable_epoch,string"`
-	}{
-		PublicKey:                  v.PublicKeyBytes(),
-		VrfRoot:                    vrfRoot,
-		WithdrawalCredentials:      v.WithdrawalCredentials(),
+type validatorJSONTail struct {
+	EffectiveBalance           uint64 `json:"effective_balance,string"`
+	Slashed                    bool   `json:"slashed"`
+	ActivationEligibilityEpoch uint64 `json:"activation_eligibility_epoch,string"`
+	ActivationEpoch            uint64 `json:"activation_epoch,string"`
+	ExitEpoch                  uint64 `json:"exit_epoch,string"`
+	WithdrawableEpoch          uint64 `json:"withdrawable_epoch,string"`
+}
+
+type blsValidatorJSON struct {
+	PublicKey             hexutil.Bytes `json:"pubkey"`
+	WithdrawalCredentials common.Hash   `json:"withdrawal_credentials"`
+	validatorJSONTail
+}
+
+type izarValidatorJSON struct {
+	Version             uint8          `json:"version,string"`
+	PublicKey           hexutil.Bytes  `json:"pubkey"`
+	VrfRoot             common.Bytes40 `json:"vrf_root"`
+	ExecutionAddress    common.Address `json:"execution_address"`
+	MaxEffectiveBalance uint64         `json:"max_effective_balance,string"`
+	validatorJSONTail
+}
+
+func (v Validator) jsonTail() validatorJSONTail {
+	return validatorJSONTail{
 		EffectiveBalance:           v.EffectiveBalance(),
 		Slashed:                    v.Slashed(),
 		ActivationEligibilityEpoch: v.ActivationEligibilityEpoch(),
 		ActivationEpoch:            v.ActivationEpoch(),
 		ExitEpoch:                  v.ExitEpoch(),
 		WithdrawableEpoch:          v.WithdrawableEpoch(),
+	}
+}
+
+func (v Validator) setJSONTail(t validatorJSONTail) {
+	v.SetEffectiveBalance(t.EffectiveBalance)
+	v.SetSlashed(t.Slashed)
+	v.SetActivationEligibilityEpoch(t.ActivationEligibilityEpoch)
+	v.SetActivationEpoch(t.ActivationEpoch)
+	v.SetExitEpoch(t.ExitEpoch)
+	v.SetWithdrawableEpoch(t.WithdrawableEpoch)
+}
+
+func (v Validator) MarshalJSON() ([]byte, error) {
+	if v.isIzar() {
+		return json.Marshal(izarValidatorJSON{
+			Version:             v.Version(),
+			PublicKey:           v.PublicKeyBytes(),
+			VrfRoot:             v.VrfRoot(),
+			ExecutionAddress:    v.ExecutionAddress(),
+			MaxEffectiveBalance: v.MaxEffectiveBalance(),
+			validatorJSONTail:   v.jsonTail(),
+		})
+	}
+	return json.Marshal(blsValidatorJSON{
+		PublicKey:             v.PublicKeyBytes(),
+		WithdrawalCredentials: v.WithdrawalCredentials(),
+		validatorJSONTail:     v.jsonTail(),
 	})
 }
 
+// UnmarshalJSON picks the layout from the public key size: 48 bytes is a BLS record, 40 bytes an Izar record.
 func (v *Validator) UnmarshalJSON(input []byte) error {
-	var tmp struct {
-		PublicKey                  hexutil.Bytes `json:"pubkey"`
-		VrfRoot                    hexutil.Bytes `json:"vrf_root"`
-		WithdrawalCredentials      common.Hash   `json:"withdrawal_credentials"`
-		EffectiveBalance           uint64        `json:"effective_balance,string"`
-		Slashed                    bool          `json:"slashed"`
-		ActivationEligibilityEpoch uint64        `json:"activation_eligibility_epoch,string"`
-		ActivationEpoch            uint64        `json:"activation_epoch,string"`
-		ExitEpoch                  uint64        `json:"exit_epoch,string"`
-		WithdrawableEpoch          uint64        `json:"withdrawable_epoch,string"`
-	}
-	if err := json.Unmarshal(input, &tmp); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(input, &fields); err != nil {
 		return err
 	}
-	key := tmp.PublicKey
-	if key == nil {
+	var key hexutil.Bytes
+	if raw, ok := fields["pubkey"]; ok {
+		if err := json.Unmarshal(raw, &key); err != nil {
+			return err
+		}
+	} else {
 		key = make([]byte, blsValidatorLayout.PubKeySize)
 	}
-	var layout ValidatorLayout
 	switch len(key) {
 	case blsValidatorLayout.PubKeySize:
-		layout = blsValidatorLayout
-		if len(tmp.VrfRoot) != 0 {
-			return errors.New("validator json: vrf_root is not part of the BLS layout")
+		for _, name := range []string{"version", "vrf_root", "execution_address", "max_effective_balance"} {
+			if _, ok := fields[name]; ok {
+				return fmt.Errorf("validator json: %s is not part of the BLS layout", name)
+			}
 		}
+		var tmp blsValidatorJSON
+		if err := json.Unmarshal(input, &tmp); err != nil {
+			return err
+		}
+		*v = NewValidator()
+		v.SetPublicKeyBytes(key)
+		v.SetWithdrawalCredentials(tmp.WithdrawalCredentials)
+		v.setJSONTail(tmp.validatorJSONTail)
 	case pqValidatorLayout.PubKeySize:
-		layout = pqValidatorLayout
-		if len(tmp.VrfRoot) != validatorVrfRootSize {
-			return fmt.Errorf("validator json: vrf_root size %d, want %d", len(tmp.VrfRoot), validatorVrfRootSize)
+		for _, name := range []string{"version", "vrf_root", "execution_address", "max_effective_balance"} {
+			if _, ok := fields[name]; !ok {
+				return fmt.Errorf("validator json: %s is missing", name)
+			}
 		}
+		if _, ok := fields["withdrawal_credentials"]; ok {
+			return errors.New("validator json: withdrawal_credentials is not part of the Izar layout")
+		}
+		var tmp izarValidatorJSON
+		if err := json.Unmarshal(input, &tmp); err != nil {
+			return err
+		}
+		*v = NewValidatorPQ()
+		v.SetVersion(tmp.Version)
+		v.SetPublicKeyBytes(key)
+		v.SetVrfRoot(tmp.VrfRoot)
+		v.SetExecutionAddress(tmp.ExecutionAddress)
+		v.SetMaxEffectiveBalance(tmp.MaxEffectiveBalance)
+		v.setJSONTail(tmp.validatorJSONTail)
 	default:
 		return fmt.Errorf("validator json: unsupported public key size %d", len(key))
-	}
-	*v = newValidatorWithLayout(layout, key, tmp.WithdrawalCredentials, tmp.EffectiveBalance, tmp.Slashed, tmp.ActivationEligibilityEpoch, tmp.ActivationEpoch, tmp.ExitEpoch, tmp.WithdrawableEpoch)
-	if layout.HasVrfRoot {
-		copy((*v)[layout.PubKeySize:], tmp.VrfRoot)
 	}
 	return nil
 }

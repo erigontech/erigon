@@ -60,6 +60,7 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(16), cfg.MaxVoluntaryExitRequestsPerPayload)
 	require.Equal(t, uint64(8192), cfg.PreregistrationExpiryEpochs)
 	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)
+	require.Equal(t, uint64(8_192_000_000_000), cfg.MaxEffectiveBalanceIzar)
 
 	ApplyMinimalPreset(&cfg)
 	require.Equal(t, uint64(8), cfg.PreregistrationExpiryEpochs)

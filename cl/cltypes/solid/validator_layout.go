@@ -13,44 +13,55 @@ var (
 )
 
 // ValidatorLayout describes the record layout of one Validator container.
-// The record tail is the same across layouts; only the key fields at the
-// front differ.
+// Every layout ends with the same tail; only the fields before it differ.
 type ValidatorLayout struct {
 	PubKeySize int
-	HasVrfRoot bool
+	// Izar selects the Izar ProgressiveContainer: version, XMSS key, VRF root,
+	// execution address and max effective balance instead of withdrawal credentials.
+	Izar bool
 }
 
 const (
-	validatorTailSize    = 32 + 8 + 1 + 8 + 8 + 8 + 8 // withdrawal credentials, balance, slashed, four epochs
-	validatorVrfRootSize = 40
+	validatorTailSize                  = 8 + 1 + 8 + 8 + 8 + 8 // effective balance, slashed, four epochs
+	validatorWithdrawalCredentialsSize = 32
+	validatorVrfRootSize               = 40
+
+	izarPubKeyOffset              = 1
+	izarVrfRootOffset             = izarPubKeyOffset + 40
+	izarExecutionAddressOffset    = izarVrfRootOffset + validatorVrfRootSize
+	izarMaxEffectiveBalanceOffset = izarExecutionAddressOffset + 20
+	izarHeadSize                  = izarMaxEffectiveBalanceOffset + 8
 
 	// ValidatorSize is the BLS Validator record size.
-	ValidatorSize = 48 + validatorTailSize
-	// ValidatorSizePQ is the PQ Validator record size: a 40-byte XMSS key and a 40-byte VRF root.
-	ValidatorSizePQ = 40 + validatorVrfRootSize + validatorTailSize
+	ValidatorSize = 48 + validatorWithdrawalCredentialsSize + validatorTailSize
+	// ValidatorSizePQ is the Izar Validator record size.
+	ValidatorSizePQ = izarHeadSize + validatorTailSize
 	// MaxValidatorSize bounds the record size of every registered layout.
 	MaxValidatorSize = ValidatorSizePQ
 )
 
 var (
 	blsValidatorLayout = ValidatorLayout{PubKeySize: 48}
-	pqValidatorLayout  = ValidatorLayout{PubKeySize: 40, HasVrfRoot: true}
+	pqValidatorLayout  = ValidatorLayout{PubKeySize: 40, Izar: true}
 )
 
-func (l ValidatorLayout) vrfRootSize() int {
-	if l.HasVrfRoot {
-		return validatorVrfRootSize
+func (l ValidatorLayout) RecordSize() int {
+	if l.Izar {
+		return ValidatorSizePQ
+	}
+	return l.PubKeySize + validatorWithdrawalCredentialsSize + validatorTailSize
+}
+
+func (l ValidatorLayout) pubKeyOffset() int {
+	if l.Izar {
+		return izarPubKeyOffset
 	}
 	return 0
 }
 
-func (l ValidatorLayout) RecordSize() int {
-	return l.PubKeySize + l.vrfRootSize() + validatorTailSize
-}
-
 func (l ValidatorLayout) HashLeafCount() int {
-	if l.HasVrfRoot {
-		return 9
+	if l.Izar {
+		return 11
 	}
 	return 8
 }

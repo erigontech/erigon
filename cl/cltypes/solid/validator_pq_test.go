@@ -32,26 +32,21 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
-// Vectors are computed by an SSZ reference written in Python from the PQ spec containers.
-const pqValidator7Root = "0x883a658e825ce1130df6251f5426973aba4f8040a2709492af20eb9760be7ce4"
+// Vectors are computed by an SSZ reference written in Python from the Izar spec containers.
+const pqValidator7Root = "0x628de7b509ec955d35df67a9f2373d5f8475d6934a6c83790286b52a8dcac811"
+
+const pqValidator7SSZ = "0x030708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e4748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e8788898a8b8c8d8e8f909192939495969798999a070050d6dc01000007405973070000000107000000000000000800000000000000ffffffffffffffff0a00000000000000"
 
 var pqValidatorSetRoots = map[int]string{
-	1:   "0xfa09e25b21c7a1dbc96ee475d3de353f62b9b45aff7d2ad86a03b1202c78489b",
-	85:  "0x2d1d2d20c219cf84cc1bf7bf39c36f40de450348a872de8ecc607d4511eab9e0",
-	400: "0x5d48f5e2ed5ac2fbaebe2bddcbef9ec9f9d8ad72e209daeba0a4febc05c62ba2",
+	1:   "0xaebd4643dcb608f76242d67d3cdf49894de1dc6321d863dd0fd32aab8baafb6f",
+	85:  "0x587d83d1e2a5163893c1dd03ab13ff7bb92acfd9404200508e8a566cbff54cc9",
+	400: "0x6044854a3cf8600c35ef6f5e67a424059a58c5e3c4eb61f76e0db3459ebae4e6",
 }
 
 var pqValidatorSetSHA256 = map[int]string{
-	1:   "0xc8b188e1331d79ce27fb13ed2d45742c95ba09f0cc03df4ae7678d47eca8c369",
-	85:  "0xf9c155a1c0d380695d7bc9d26a18cb00a8b1a5d98390196f05dabc290e925f53",
-	400: "0xd0d11a4fe068746e22e31210ab692b8dccc29522343e6d1bfb249a2d4a9a66cb",
-}
-
-func pqBytes32(b int) (o [32]byte) {
-	for i := range o {
-		o[i] = byte(b + i)
-	}
-	return o
+	1:   "0xfc6d91aea1030c6a5462b7843399dbaa9b0b289da267b7dbf2baa22e11748f57",
+	85:  "0x99e8f486d6398fc09f010f5fa6928f11e306a9f1b7d32d94f69a398271376cf0",
+	400: "0xaa9ec36c2707110f324ed27a4df1ba21b97c90db3dd26883809524c710e9f1ae",
 }
 
 func pqBytes40(b int) (o common.Bytes40) {
@@ -61,9 +56,18 @@ func pqBytes40(b int) (o common.Bytes40) {
 	return o
 }
 
+func pqAddress(b int) (o common.Address) {
+	for i := range o {
+		o[i] = byte(b + i)
+	}
+	return o
+}
+
 func pqValidatorSSZ(i int) []byte {
-	pk, vrf, wc := pqBytes40(i), pqBytes40(i+0x40), pqBytes32(i+0x80)
-	enc := append(append(append([]byte{}, pk[:]...), vrf[:]...), wc[:]...)
+	pk, vrf, addr := pqBytes40(i), pqBytes40(i+0x40), pqAddress(i+0x80)
+	enc := []byte{byte(i % 4)}
+	enc = append(append(append(enc, pk[:]...), vrf[:]...), addr[:]...)
+	enc = binary.LittleEndian.AppendUint64(enc, 2048_000_000_000+uint64(i))
 	enc = binary.LittleEndian.AppendUint64(enc, 32_000_000_000+uint64(i))
 	enc = append(enc, byte(i%2))
 	for _, e := range []uint64{uint64(i), uint64(i + 1), math.MaxUint64, uint64(i + 3)} {
@@ -74,16 +78,21 @@ func pqValidatorSSZ(i int) []byte {
 
 func TestValidatorPQ(t *testing.T) {
 	enc := pqValidatorSSZ(7)
+	require.Equal(t, pqValidator7SSZ, hexutil.Encode(enc))
 	v := NewValidatorPQ()
 	require.NoError(t, v.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	require.Equal(t, ValidatorSizePQ, v.EncodingSizeSSZ())
 
+	require.Equal(t, uint8(3), v.Version())
 	require.Equal(t, pqBytes40(7), v.XMSSPublicKey())
+	require.Equal(t, enc[1:41], v.PublicKeyBytes())
 	var requestKey [48]byte
-	copy(requestKey[8:], enc[:40])
+	copy(requestKey[8:], enc[1:41])
 	require.Equal(t, requestKey, v.PublicKey())
 	require.Equal(t, pqBytes40(7+0x40), v.VrfRoot())
-	require.Equal(t, common.Hash(pqBytes32(7+0x80)), v.WithdrawalCredentials())
+	require.Equal(t, pqAddress(7+0x80), v.ExecutionAddress())
+	require.Equal(t, uint64(2048_000_000_007), v.MaxEffectiveBalance())
+	require.Equal(t, common.Hash{}, v.WithdrawalCredentials())
 	require.Equal(t, uint64(32_000_000_007), v.EffectiveBalance())
 	require.True(t, v.Slashed())
 	require.Equal(t, uint64(7), v.ActivationEligibilityEpoch())
@@ -91,18 +100,29 @@ func TestValidatorPQ(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), v.ExitEpoch())
 	require.Equal(t, uint64(10), v.WithdrawableEpoch())
 
+	view := v.View()
+	require.Equal(t, uint8(3), view.Version())
+	require.Equal(t, pqAddress(7+0x80), view.ExecutionAddress())
+	require.Equal(t, uint64(2048_000_000_007), view.MaxEffectiveBalance())
+
 	root, err := v.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, common.HexToHash(pqValidator7Root), common.Hash(root))
+	var leaf [32]byte
+	validatorLeaf(v, leaf[:])
+	require.Equal(t, root, leaf)
 
 	out, err := v.EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Equal(t, enc, out)
 
 	built := NewValidatorPQ()
+	built.SetVersion(3)
 	built.SetPublicKey(requestKey)
 	built.SetVrfRoot(pqBytes40(7 + 0x40))
-	built.SetWithdrawalCredentials(pqBytes32(7 + 0x80))
+	built.SetExecutionAddress(pqAddress(7 + 0x80))
+	built.SetMaxEffectiveBalance(2048_000_000_007)
+	built.SetWithdrawalCredentials(common.Hash{0x01})
 	built.SetEffectiveBalance(32_000_000_007)
 	built.SetSlashed(true)
 	built.SetActivationEligibilityEpoch(7)
@@ -111,6 +131,23 @@ func TestValidatorPQ(t *testing.T) {
 	built.SetWithdrawableEpoch(10)
 	require.Equal(t, v, built)
 	require.Len(t, v.Clone().(Validator), ValidatorSizePQ)
+
+	copied := NewValidatorPQ()
+	v.CopyTo(copied)
+	require.Equal(t, v, copied)
+}
+
+func TestValidatorBLSHasNoIzarFields(t *testing.T) {
+	v := goldenValidator(0x11, 0x22, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64)
+	before := v.Clone().(Validator)
+	copy(before, v)
+	v.SetVersion(1)
+	v.SetExecutionAddress(common.Address{0x01})
+	v.SetMaxEffectiveBalance(1)
+	require.Equal(t, before, v)
+	require.Zero(t, v.Version())
+	require.Equal(t, common.Address{}, v.ExecutionAddress())
+	require.Zero(t, v.MaxEffectiveBalance())
 }
 
 func TestValidatorPQJSON(t *testing.T) {
@@ -118,10 +155,14 @@ func TestValidatorPQJSON(t *testing.T) {
 	require.NoError(t, v.DecodeSSZ(pqValidatorSSZ(7), 0))
 	enc, err := json.Marshal(v)
 	require.NoError(t, err)
-	pk, vrf, wc := pqBytes40(7), pqBytes40(7+0x40), pqBytes32(7+0x80)
-	require.JSONEq(t, `{"pubkey":"`+hexutil.Encode(pk[:])+`","vrf_root":"`+hexutil.Encode(vrf[:])+`","withdrawal_credentials":"`+hexutil.Encode(wc[:])+
-		`","effective_balance":"32000000007","slashed":true,"activation_eligibility_epoch":"7","activation_epoch":"8",`+
+	pk, vrf, addr := pqBytes40(7), pqBytes40(7+0x40), pqAddress(7+0x80)
+	require.JSONEq(t, `{"version":"3","pubkey":"`+hexutil.Encode(pk[:])+`","vrf_root":"`+hexutil.Encode(vrf[:])+`","execution_address":"`+hexutil.Encode(addr[:])+
+		`","max_effective_balance":"2048000000007","effective_balance":"32000000007","slashed":true,"activation_eligibility_epoch":"7","activation_epoch":"8",`+
 		`"exit_epoch":"18446744073709551615","withdrawable_epoch":"10"}`, string(enc))
+
+	var decoded Validator
+	require.NoError(t, json.Unmarshal(enc, &decoded))
+	require.Equal(t, v, decoded)
 }
 
 func TestValidatorSetPQ(t *testing.T) {
@@ -182,7 +223,7 @@ func TestValidatorSetPQRejects(t *testing.T) {
 	require.Error(t, s.DecodeSSZ(make([]byte, ValidatorSize), int(clparams.IzarVersion)))
 
 	enc := pqValidatorSSZ(0)
-	enc[120] = 2
+	enc[ValidatorSizePQ-33] = 2
 	require.ErrorContains(t, s.DecodeSSZFrom(bytes.NewReader(enc), len(enc), int(clparams.IzarVersion)), "slashed byte")
 }
 

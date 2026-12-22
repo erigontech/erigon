@@ -71,7 +71,8 @@ func addPQValidator(t *testing.T, s *state.CachingBeaconState, key common.Bytes4
 	t.Helper()
 	v := solid.NewValidatorPQ()
 	v.SetPublicKey(paddedKey(key))
-	v.SetWithdrawalCredentials(executionCredentials(0x01))
+	v.SetExecutionAddress(pqAddress)
+	v.SetMaxEffectiveBalance(clparams.MainnetBeaconConfig.MaxEffectiveBalanceIzar)
 	v.SetEffectiveBalance(pqMaxEffectiveBal)
 	v.SetExitEpoch(farFutureEp)
 	v.SetWithdrawableEpoch(farFutureEp)
@@ -173,25 +174,84 @@ func TestProcessWithdrawalRequestPQIgnoresLegacyPubkey(t *testing.T) {
 	require.NotEqual(t, farFutureEp, exitEpoch)
 }
 
-func TestProcessConsolidationRequestPQIgnoresLegacyPubkey(t *testing.T) {
-	s := newPQRequestsState(t)
-	index := addPQValidator(t, s, pqKeyA)
+func TestProcessWithdrawalRequestPQPartial(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		sourceAddress common.Address
+		want          bool
+	}{
+		{"execution address", pqAddress, true},
+		{"other address", common.Address{0x01}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newPQRequestsState(t)
+			index := addPQValidator(t, s, pqKeyA)
+			require.NoError(t, s.SetValidatorBalance(int(index), pqMaxEffectiveBal+5_000_000_000))
+
+			applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
+				r.Withdrawals.Append(&solid.WithdrawalRequest{SourceAddress: tc.sourceAddress, ValidatorPubKey: paddedKey(pqKeyA), Amount: 1_000_000_000})
+			})
+			if !tc.want {
+				require.Zero(t, s.GetPendingPartialWithdrawals().Len())
+				return
+			}
+			require.Equal(t, 1, s.GetPendingPartialWithdrawals().Len())
+			withdrawal := s.GetPendingPartialWithdrawals().Get(0)
+			require.Equal(t, index, withdrawal.ValidatorIndex)
+			require.Equal(t, uint64(1_000_000_000), withdrawal.Amount)
+		})
+	}
+}
+
+func TestProcessConsolidationRequestPQ(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
 	legacy := paddedKey(pqKeyA)
 	legacy[0] = 0x80
+	for _, tc := range []struct {
+		name          string
+		sourceAddress common.Address
+		source        common.Bytes48
+		target        common.Bytes48
+		targetMaxEB   uint64
+		want          bool
+	}{
+		{"consolidates", pqAddress, paddedKey(pqKeyA), paddedKey(pqKeyB), cfg.MaxEffectiveBalanceIzar, true},
+		{"target max effective balance plus one increment", pqAddress, paddedKey(pqKeyA), paddedKey(pqKeyB), 2*pqMaxEffectiveBal - cfg.EffectiveBalanceIncrement, true},
+		{"target max effective balance too low", pqAddress, paddedKey(pqKeyA), paddedKey(pqKeyB), 2*pqMaxEffectiveBal - 2*cfg.EffectiveBalanceIncrement, false},
+		{"other source address", common.Address{0x01}, paddedKey(pqKeyA), paddedKey(pqKeyB), cfg.MaxEffectiveBalanceIzar, false},
+		{"same source and target", pqAddress, paddedKey(pqKeyA), paddedKey(pqKeyA), cfg.MaxEffectiveBalanceIzar, false},
+		{"legacy source", pqAddress, legacy, paddedKey(pqKeyB), cfg.MaxEffectiveBalanceIzar, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newPQRequestsState(t)
+			// Enough active balance for a consolidation churn above MIN_ACTIVATION_BALANCE.
+			for i := range 300 {
+				index := addPQValidator(t, s, common.Bytes40{0xc0, byte(i), byte(i >> 8)})
+				require.NoError(t, s.SetEffectiveBalanceForValidatorAtIndex(int(index), cfg.MaxEffectiveBalanceIzar))
+			}
+			sourceIndex := addPQValidator(t, s, pqKeyA)
+			targetIndex := addPQValidator(t, s, pqKeyB)
+			target, err := s.ValidatorForValidatorIndex(int(targetIndex))
+			require.NoError(t, err)
+			updated := target.Clone()
+			updated.SetMaxEffectiveBalance(tc.targetMaxEB)
+			s.ValidatorSet().Set(int(targetIndex), updated)
 
-	applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
-		r.Consolidations.Append(&solid.ConsolidationRequest{SourceAddress: pqAddress, SourcePubKey: legacy, TargetPubKey: legacy})
-	})
-	validator, err := s.ValidatorForValidatorIndex(int(index))
-	require.NoError(t, err)
-	require.Equal(t, byte(0x01), validator.WithdrawalCredentials()[0])
-
-	applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
-		r.Consolidations.Append(&solid.ConsolidationRequest{SourceAddress: pqAddress, SourcePubKey: paddedKey(pqKeyA), TargetPubKey: paddedKey(pqKeyA)})
-	})
-	validator, err = s.ValidatorForValidatorIndex(int(index))
-	require.NoError(t, err)
-	require.Equal(t, byte(0x02), validator.WithdrawalCredentials()[0])
+			applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
+				r.Consolidations.Append(&solid.ConsolidationRequest{SourceAddress: tc.sourceAddress, SourcePubKey: tc.source, TargetPubKey: tc.target})
+			})
+			exitEpoch, err := s.ValidatorExitEpoch(int(sourceIndex))
+			require.NoError(t, err)
+			if !tc.want {
+				require.Equal(t, farFutureEp, exitEpoch)
+				require.Zero(t, s.GetPendingConsolidations().Len())
+				return
+			}
+			require.NotEqual(t, farFutureEp, exitEpoch)
+			require.Equal(t, 1, s.GetPendingConsolidations().Len())
+			require.Equal(t, &solid.PendingConsolidation{SourceIndex: sourceIndex, TargetIndex: targetIndex}, s.GetPendingConsolidations().Get(0))
+		})
+	}
 }
 
 func TestProcessBuilderExitRequestPQMatchesKeyAfterPrefix(t *testing.T) {

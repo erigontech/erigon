@@ -17,6 +17,7 @@
 package state
 
 import (
+	"encoding/binary"
 	"fmt"
 	"slices"
 
@@ -39,16 +40,21 @@ func GetIndexedAttestation(attestation *solid.Attestation, attestingIndicies []u
 	}
 }
 
-func GetValidatorFromDeposit(s abstract.BeaconState, pubkey [48]byte, withdrawalCredentials common.Hash, amount uint64) solid.Validator {
+func GetValidatorFromDeposit(s abstract.BeaconState, pubkey [48]byte, vrfRoot common.Bytes40, withdrawalCredentials common.Hash, amount uint64) solid.Validator {
 	conf := s.BeaconConfig()
 	version := s.Version()
 
-	validator := solid.NewValidator()
+	var validator solid.Validator
 	if version >= clparams.IzarVersion {
 		validator = solid.NewValidatorPQ()
+		validator.SetVrfRoot(vrfRoot)
+		validator.SetExecutionAddress(common.BytesToAddress(withdrawalCredentials[12:]))
+		validator.SetMaxEffectiveBalance(depositSweepThreshold(conf, withdrawalCredentials))
+	} else {
+		validator = solid.NewValidator()
+		validator.SetWithdrawalCredentials(withdrawalCredentials)
 	}
 	validator.SetPublicKey(pubkey)
-	validator.SetWithdrawalCredentials(withdrawalCredentials)
 	validator.SetActivationEligibilityEpoch(conf.FarFutureEpoch)
 	validator.SetActivationEpoch(conf.FarFutureEpoch)
 	validator.SetExitEpoch(conf.FarFutureEpoch)
@@ -59,6 +65,16 @@ func GetValidatorFromDeposit(s abstract.BeaconState, pubkey [48]byte, withdrawal
 	effectiveBalance := min(amount-amount%conf.EffectiveBalanceIncrement, maxEffectiveBalance)
 	validator.SetEffectiveBalance(effectiveBalance)
 	return validator
+}
+
+// depositSweepThreshold reads the sweep threshold, in effective balance increments, from bytes 1-2 of the withdrawal
+// credentials. A value outside [MIN_ACTIVATION_BALANCE, MAX_EFFECTIVE_BALANCE_IZAR] selects the maximum.
+func depositSweepThreshold(conf *clparams.BeaconChainConfig, withdrawalCredentials common.Hash) uint64 {
+	threshold := uint64(binary.LittleEndian.Uint16(withdrawalCredentials[1:3])) * conf.EffectiveBalanceIncrement
+	if threshold < conf.MinActivationBalance || threshold > conf.MaxEffectiveBalanceIzar {
+		return conf.MaxEffectiveBalanceIzar
+	}
+	return threshold
 }
 
 func HasEth1WithdrawalCredential(validator solid.ValidatorView, conf *clparams.BeaconChainConfig) bool {
@@ -78,6 +94,11 @@ func HasExecutionWithdrawalCredential(validator solid.ValidatorView, conf *clpar
 // Check whether a validator is fully withdrawable at the given epoch.
 func isFullyWithdrawableValidator(b abstract.BeaconState, validator solid.ValidatorView, balance uint64, epoch uint64) bool {
 	conf := b.BeaconConfig()
+	if b.Version() >= clparams.IzarVersion {
+		return validator.ExecutionAddress() != (common.Address{}) &&
+			validator.WithdrawableEpoch() <= epoch &&
+			balance > 0
+	}
 	if b.Version().BeforeOrEqual(clparams.DenebVersion) {
 		return HasEth1WithdrawalCredential(validator, conf) &&
 			validator.WithdrawableEpoch() <= epoch &&
@@ -103,12 +124,20 @@ func GetMaxEffectiveBalanceByVersion(v solid.ValidatorView, conf *clparams.Beaco
 	if version.BeforeOrEqual(clparams.DenebVersion) {
 		return conf.MaxEffectiveBalance
 	}
+	if version >= clparams.IzarVersion {
+		return v.MaxEffectiveBalance()
+	}
 	return getMaxEffectiveBalanceElectra(v, conf)
 }
 
 // Check whether a validator is partially withdrawable.
 func isPartiallyWithdrawableValidator(b abstract.BeaconState, validator solid.ValidatorView, balance uint64) bool {
 	conf := b.BeaconConfig()
+	if b.Version() >= clparams.IzarVersion {
+		return validator.ExecutionAddress() != (common.Address{}) &&
+			validator.EffectiveBalance() == validator.MaxEffectiveBalance() &&
+			balance > validator.MaxEffectiveBalance()
+	}
 	withdrawalCredentials := validator.WithdrawalCredentials()
 	if b.Version().BeforeOrEqual(clparams.DenebVersion) {
 		return withdrawalCredentials[0] == byte(conf.ETH1AddressWithdrawalPrefixByte) &&

@@ -36,7 +36,10 @@ func TestValidatorResponsesUseValidatorJSON(t *testing.T) {
 			}
 			validator.SetPublicKey(pubkey)
 			if name == "pq" {
+				validator.SetVersion(1)
 				validator.SetVrfRoot(common.Bytes40{0xaa})
+				validator.SetExecutionAddress(common.Address{0xcc})
+				validator.SetMaxEffectiveBalance(64_000_000_000)
 			}
 			validator.SetWithdrawalCredentials(common.Hash{0xbb})
 			validator.SetEffectiveBalance(32_000_000_000)

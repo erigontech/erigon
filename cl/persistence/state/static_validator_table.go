@@ -22,6 +22,7 @@ import (
 	"io"
 	"sync"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/cbor"
@@ -50,6 +51,11 @@ type StaticValidator struct {
 	activationEpoch       []staticValidatorField[uint64]         // Tracks changes in activation epoch.
 	exitEpoch             []staticValidatorField[uint64]         // Tracks changes in exit epoch.
 	withdrawableEpoch     []staticValidatorField[uint64]         // Tracks changes in withdrawable epoch.
+	// Fields of the Izar record, zero for a BLS record.
+	version             uint8
+	vrfRoot             common.Bytes40
+	executionAddress    common.Address
+	maxEffectiveBalance uint64
 }
 
 // NewStaticValidatorFromValidator creates a new StaticValidator from a given Validator and Slot,
@@ -64,6 +70,10 @@ func NewStaticValidatorFromValidator(v solid.ValidatorView, slot uint64) *Static
 		activationEpoch:       []staticValidatorField[uint64]{{slot, v.ActivationEpoch()}},
 		exitEpoch:             []staticValidatorField[uint64]{{slot, v.ExitEpoch()}},
 		withdrawableEpoch:     []staticValidatorField[uint64]{{slot, v.WithdrawableEpoch()}},
+		version:               v.Version(),
+		vrfRoot:               v.VrfRoot(),
+		executionAddress:      v.ExecutionAddress(),
+		maxEffectiveBalance:   v.MaxEffectiveBalance(),
 	}
 }
 
@@ -82,6 +92,10 @@ type cborStaticValidator struct {
 	ActivationEpoch       []staticValidatorField[uint64]
 	ExitEpoch             []staticValidatorField[uint64]
 	WithdrawableEpoch     []staticValidatorField[uint64]
+	Version               uint8
+	VrfRoot               common.Bytes40
+	ExecutionAddress      common.Address
+	MaxEffectiveBalance   uint64
 }
 
 // Serialize encodes the StaticValidator data into CBOR format and writes it to the given writer.
@@ -94,6 +108,10 @@ func (s *StaticValidator) Serialize(w io.Writer) error {
 		ActivationEpoch:       s.activationEpoch,
 		ExitEpoch:             s.exitEpoch,
 		WithdrawableEpoch:     s.withdrawableEpoch,
+		Version:               s.version,
+		VrfRoot:               s.vrfRoot,
+		ExecutionAddress:      s.executionAddress,
+		MaxEffectiveBalance:   s.maxEffectiveBalance,
 	})
 }
 
@@ -110,6 +128,10 @@ func (s *StaticValidator) Deserialize(r io.Reader) error {
 	s.exitEpoch = tmp.ExitEpoch
 	s.withdrawableEpoch = tmp.WithdrawableEpoch
 	s.publicKeys = tmp.PublicKeys
+	s.version = tmp.Version
+	s.vrfRoot = tmp.VrfRoot
+	s.executionAddress = tmp.ExecutionAddress
+	s.maxEffectiveBalance = tmp.MaxEffectiveBalance
 	return nil
 }
 
@@ -218,6 +240,10 @@ func (s *StaticValidator) ToValidator(v solid.Validator, slot uint64) {
 	v.SetActivationEpoch(s.ActivationEpoch(slot))
 	v.SetExitEpoch(s.ExitEpoch(slot))
 	v.SetWithdrawableEpoch(s.WithdrawableEpoch(slot))
+	v.SetVersion(s.version)
+	v.SetVrfRoot(s.vrfRoot)
+	v.SetExecutionAddress(s.executionAddress)
+	v.SetMaxEffectiveBalance(s.maxEffectiveBalance)
 }
 
 func (s *StaticValidator) Reset(slot uint64) {
@@ -406,7 +432,7 @@ var (
 	ErrValidatorTableRepairPending = errors.New("static validator table repair is pending")
 )
 
-func (s *StaticValidatorTable) CopyValidatorsAtSlot(slot, length uint64, limit int, progressive bool) (*solid.ValidatorSet, error) {
+func (s *StaticValidatorTable) CopyValidatorsAtSlot(slot, length uint64, limit int, version clparams.StateVersion) (*solid.ValidatorSet, error) {
 	s.sync.RLock()
 	defer s.sync.RUnlock()
 	if s.archiveStatesDisabled || slot > s.slot && s.replayDisabled {
@@ -422,8 +448,11 @@ func (s *StaticValidatorTable) CopyValidatorsAtSlot(slot, length uint64, limit i
 		}
 		return nil, err
 	}
-	out := solid.NewValidatorSetWithLength(limit, int(length), progressive)
+	out := solid.NewValidatorSetForVersion(limit, int(length), version)
 	scratch := solid.NewValidator()
+	if version >= clparams.IzarVersion {
+		scratch = solid.NewValidatorPQ()
+	}
 	for i, validator := range s.validatorTable[:length] {
 		validator.ToValidator(scratch, slot)
 		out.Set(i, scratch)
