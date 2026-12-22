@@ -75,8 +75,7 @@ func benchmarkEpochProcessing(b *testing.B, validators int, version clparams.Sta
 	_, err := base.HashSSZ()
 	require.NoError(b, err)
 	requireEffectiveBalanceWrites(b, base, validators, len(writes))
-	eligible := state.EligibleValidatorsIndicies(base)
-	flags := GetUnslashedIndiciesSet(base.BeaconConfig(), state.PreviousEpoch(base), base.ValidatorSet(), base.PreviousEpochParticipation())
+	eligible, flags := state.EligibleValidatorsAndParticipation(base)
 
 	b.Run("RewardsAndPenalties", func(b *testing.B) {
 		b.ReportAllocs()

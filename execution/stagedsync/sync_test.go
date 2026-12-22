@@ -207,6 +207,26 @@ func TestRunStartsAtFirstStageAfterPruneError(t *testing.T) {
 	require.Equal(t, []stages.SyncStage{stages.Headers, stages.Bodies}, flow)
 }
 
+func TestPruneCopyDoesNotMoveTheRunningStage(t *testing.T) {
+	var state *Sync
+	var flow []stages.SyncStage
+	_, tx := temporaltest.NewTestTx(t)
+	forward := func(_ bool, s *StageState, _ Unwinder, _ *execctx.SharedDomains, _ kv.TemporalRwTx, _ log.Logger) error {
+		flow = append(flow, s.ID)
+		return state.PruneCopy().RunPrune(t.Context(), tx, false, 0, 0)
+	}
+	prune := func(context.Context, *PruneState, kv.RwTx, time.Duration, log.Logger) error { return nil }
+	state = New(ethconfig.Defaults.Sync, []*Stage{
+		{ID: stages.Headers, Forward: forward},
+		{ID: stages.Bodies, Forward: forward},
+		{ID: stages.Senders, Forward: forward, Prune: prune},
+	}, nil, PruneOrder{stages.Senders}, log.New(), stages.ModeApplyingBlocks)
+
+	_, err := state.Run(nil, tx, false, false)
+	require.NoError(t, err)
+	require.Equal(t, []stages.SyncStage{stages.Headers, stages.Bodies, stages.Senders}, flow)
+}
+
 // Rolling back the transaction restores stage progress in the database. The caller
 // reuses the same Sync, even after recovering a stage panic, so the next run must
 // start at the first forward stage without replaying the failed unwind.

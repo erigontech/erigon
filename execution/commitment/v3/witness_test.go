@@ -24,6 +24,7 @@ import (
 	"slices"
 	"testing"
 
+	keccak "github.com/erigontech/fastkeccak"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
@@ -184,7 +185,7 @@ func craftKey(rng *rand.Rand, size int, prefix []byte) []byte {
 	key := make([]byte, size)
 	for {
 		_, _ = rng.Read(key)
-		h := crypto.Keccak256Hash(key)
+		h := keccak.Sum256(key)
 		if PackedMatches(h[:PackedLen(len(prefix))], prefix) {
 			return key
 		}

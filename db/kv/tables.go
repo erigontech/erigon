@@ -272,7 +272,7 @@ const (
 	// End GLOAS
 
 	// Heze
-	PQRegistrations = "PQRegistrations" // slot => kind byte (full or diff) + zstd(ssz of both lists, or diff against the previous row)
+	PQRegistrations = "PQRegistrations" // slot => kind byte (full or diff) + previous row slot (4 bytes) + zstd(ssz of both lists, or diff against the previous row)
 	// End Heze
 
 	StatesProcessingProgress = "StatesProcessingProgress"

@@ -88,7 +88,7 @@ func TestSimulateV1FullStateOverrideKeepsCode(t *testing.T) {
 							{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(tc.target): tc.override}, Calls: call},
 							{Calls: call},
 						},
-					}, base.base)
+					}, new(base.base))
 					require.NoError(t, err)
 					require.Len(t, result, 2)
 					want := hexutil.Encode(common.LeftPadBytes([]byte{tc.want}, 32))
@@ -132,7 +132,7 @@ func TestSimulateV1EmptyFullStateOverrideClearsStorage(t *testing.T) {
 						}
 						result, err := api.SimulateV1(context.Background(), SimulationRequest{
 							BlockStateCalls: []SimulatedBlock{first, {Calls: call}},
-						}, base.base)
+						}, new(base.base))
 						require.NoError(t, err)
 						require.Len(t, result, 2)
 						for i, block := range result {
@@ -203,7 +203,7 @@ func TestSimulateV1RemovesLargeStorageWithCommitmentV3(t *testing.T) {
 						StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &readSlot1}},
 						Calls:          []ethapi.CallArgs{{From: &bank, To: &contract, Gas: &gas}},
 					},
-				}}, base.base)
+				}}, new(base.base))
 				if removal.limited {
 					require.ErrorContains(t, err, fmt.Sprintf("more than %d storage slots", maxSimReplacedSlots))
 					return
@@ -241,7 +241,7 @@ func TestSimulateV1RepeatedStateOverrideChargesStorageOnce(t *testing.T) {
 				"stored slots":  {replace(contract, nil), replace(contract, nil)},
 				"written slots": {replace(empty, storage), replace(empty, nil), replace(empty, nil)},
 			} {
-				_, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks}, base.base)
+				_, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks}, new(base.base))
 				require.NoError(t, err, "%s, %s", name, base.name)
 			}
 		}
@@ -376,7 +376,7 @@ func TestSimulateV1StorageRemovalMatchesAcrossCommitments(t *testing.T) {
 		for _, sc := range scenarios {
 			for _, base := range simulateBases {
 				name := fmt.Sprintf("%s/%s/commitment_history_%t", sc.name, base.name, history)
-				result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, base.base)
+				result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, new(base.base))
 				require.NoError(t, err, "%s v3=%v", name, v3)
 				results[name] = result
 			}
@@ -429,13 +429,13 @@ func TestSimulateV1RemovalOnAHistoricalBaseWithoutHeadStorage(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, m.InsertChain(chainPack))
 		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-		head, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{removal.read(1)}}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+		head, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{removal.read(1)}}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 		require.NoError(t, err)
 		require.Equal(t, common.Hash{}.Hex(), head[0].Calls[0].ReturnData, "the head block clears the storage")
 		results := map[string]SimulationResult{}
 		for _, sc := range scenarios() {
 			name := fmt.Sprintf("%s/commitment_history_%t", sc.name, history)
-			result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, rpc.BlockNumberOrHashWithNumber(0))
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: sc.blocks}, new(rpc.BlockNumberOrHashWithNumber(0)))
 			require.NoError(t, err, "%s v3=%v", name, v3)
 			results[name] = result
 		}
