@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/common/event"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/mclock"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/p2p/discover"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
@@ -615,19 +616,26 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 		}
 	}
 
-	// Set up default non-protocol-specific discovery feeds if no protocol
-	// has configured discovery.
-	if len(added) == 0 {
-		if srv.discv4 != nil {
-			it := srv.discv4.RandomNodes()
-			srv.discmix.AddSource(it)
-		}
-		if srv.discv5 != nil {
-			it := srv.discv5.RandomNodes()
-			srv.discmix.AddSource(it)
-		}
+	// Dial DHT peers too, next to any protocol-specific candidates such as DNS discovery.
+	// discv4 records carry no protocol entries, so those nodes stay unfiltered.
+	if srv.discv4 != nil {
+		srv.discmix.AddSource(srv.discv4.RandomNodes())
+	}
+	// The discv5 DHT is shared with consensus clients and other networks.
+	if srv.discv5 != nil {
+		srv.discmix.AddSource(enode.Filter(srv.discv5.RandomNodes(), srv.hasProtocolEntry))
 	}
 	return nil
+}
+
+// hasProtocolEntry reports whether the node record advertises one of the server's protocols.
+func (srv *Server) hasProtocolEntry(n *enode.Node) bool {
+	for _, p := range srv.Protocols {
+		if n.Load(enr.WithEntry(p.Name, new(rlp.RawValue))) == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (srv *Server) setupDialScheduler() {

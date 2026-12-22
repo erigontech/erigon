@@ -114,24 +114,48 @@ func newCachedPrecompile(p PrecompiledContract, normalize func([]byte) ([]byte, 
 }
 
 func (c *cachedPrecompile) Run(input []byte) ([]byte, error) {
+	return c.runCached(nil, input, false)
+}
+
+func (c *cachedPrecompile) RunAppend(dst, input []byte) ([]byte, error) {
+	return c.runCached(dst, input, true)
+}
+
+// runCached appends the output to dst. Without appendOutput, dst is nil and a precompile that cannot append
+// returns its own output, as it does without the cache.
+func (c *cachedPrecompile) runCached(dst, input []byte, appendOutput bool) ([]byte, error) {
 	in, ok := c.normalize(input)
 	if !ok || len(in) > maxCachedPrecompileInput {
-		return c.PrecompiledContract.Run(input)
+		return c.run(dst, input, appendOutput)
 	}
 	gas := c.RequiredGas(input)
 	// Below its key length a call costs less than the insert a miss pays.
 	if gas < uint64(len(in)) {
-		return c.PrecompiledContract.Run(input)
+		return c.run(dst, input, appendOutput)
 	}
 	key, check := maphash.Bytes(precompileSeed, in)^c.domainHash, maphash.Bytes(precompileCheckSeed, in)
 	if output, ok := lookupPrecompileResult(key, check, &c.domain); ok {
-		return bytes.Clone(output), nil
+		return append(dst, output...), nil
 	}
-	output, err := c.PrecompiledContract.Run(input)
-	if err == nil && len(output) <= 1024 && admit(key, gas) {
+	out, err := c.run(dst, input, appendOutput)
+	if err != nil {
+		return out, err
+	}
+	if output := out[len(dst):]; len(output) <= 1024 && admit(key, gas) {
 		storePrecompileResult(&precompileResult{key: key, check: check, domain: c.domain, output: bytes.Clone(output)})
 	}
-	return output, err
+	return out, nil
+}
+
+func (c *cachedPrecompile) run(dst, input []byte, appendOutput bool) ([]byte, error) {
+	if appender, ok := c.PrecompiledContract.(outputAppender); ok {
+		return appender.RunAppend(dst, input)
+	}
+	out, err := c.PrecompiledContract.Run(input)
+	if err != nil || !appendOutput {
+		return out, err
+	}
+	return append(dst, out...), nil
 }
 
 func admit(key, gas uint64) bool {
