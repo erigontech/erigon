@@ -48,7 +48,8 @@ func spooledBytes(t *testing.T, a *spooledAnswer) []byte {
 // spoolCounts is how many answers the spool counted so far, by what became of them.
 func spoolCounts() map[metrics.Counter]uint64 {
 	return map[metrics.Counter]uint64{
-		spoolFile: spoolFile.GetValueUint64(), spoolNoRoom: spoolNoRoom.GetValueUint64(), spoolNoDisk: spoolNoDisk.GetValueUint64(),
+		spoolFile: spoolFile.GetValueUint64(), spoolPartial: spoolPartial.GetValueUint64(),
+		spoolNoRoom: spoolNoRoom.GetValueUint64(), spoolNoDisk: spoolNoDisk.GetValueUint64(),
 	}
 }
 
@@ -62,6 +63,7 @@ func newTestSpool(dir string, room int64) *answerSpool {
 func TestSpooledAnswerRoom(t *testing.T) {
 	const room = 1 << 20
 	spool := newTestSpool(t.TempDir(), room)
+	counts := spoolCounts()
 	answer := bytes.Repeat([]byte("0123456789abcdef"), 32<<10) // 512 KiB: 16 answers ask 8 times the room
 	const piece = 64 << 10
 	var onDisk, peak atomic.Int64
@@ -87,6 +89,11 @@ func TestSpooledAnswerRoom(t *testing.T) {
 	wg.Wait()
 	require.LessOrEqual(t, peak.Load(), int64(room))
 	require.Equal(t, int64(room), spool.left.Load())
+	var counted uint64
+	for c, n := range spoolCounts() {
+		counted += n - counts[c]
+	}
+	require.EqualValues(t, 16, counted) // each answer once, whatever became of it
 }
 
 // The spool keeps an answer in memory when the disk would go below the limit free with all its room
@@ -102,20 +109,23 @@ func TestSpooledAnswerNoFile(t *testing.T) {
 		name        string
 		dir         string
 		limit, room int64
+		size        int
 		counted     metrics.Counter
 	}{
-		{"free space below the limit", t.TempDir(), 1 << 62, 1 << 20, spoolNoDisk},
-		{"free space below the limit and room", t.TempDir(), free / 4 * 3, free / 2, spoolNoDisk},
-		{"dir is a file", notDir, 1 << 30, 1 << 30, spoolNoDisk},
-		{"limit 0", t.TempDir(), 0, 0, spoolNoRoom},
+		{"free space below the limit", t.TempDir(), 1 << 62, 1 << 20, len(answer), spoolNoDisk},
+		{"free space below the limit and room", t.TempDir(), free / 4 * 3, free / 2, len(answer), spoolNoDisk},
+		{"dir is a file", notDir, 1 << 30, 1 << 30, len(answer), spoolNoDisk},
+		{"limit 0", t.TempDir(), 0, 0, len(answer), spoolNoRoom},
+		{"limit 0, an answer of exactly the threshold", t.TempDir(), 0, 0, jsonstream.FlushThreshold, spoolNoRoom},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			spool := newTestSpool(tt.dir, tt.room)
 			spool.limit = tt.limit
 			counts := spoolCounts()
 			a := &spooledAnswer{spool: spool}
-			for range 2 { // the second write asks for a file again only if the first found no room
-				_, err := a.Write(answer[:len(answer)/2])
+			answer := answer[:tt.size]
+			for i := range 2 { // the second write asks for a file again only if the first found no room
+				_, err := a.Write(answer[i*len(answer)/2 : (i+1)*len(answer)/2])
 				require.NoError(t, err)
 			}
 			require.Nil(t, a.f)
@@ -132,8 +142,8 @@ func TestSpooledAnswerNoFile(t *testing.T) {
 func TestSpooledAnswerKeepsOrder(t *testing.T) {
 	const piece = 256 << 10
 	spool := newTestSpool(t.TempDir(), piece+piece/2)
+	counts := spoolCounts()
 	a := &spooledAnswer{spool: spool}
-	defer a.close()
 	var answer []byte
 	for i := range 3 {
 		p := bytes.Repeat([]byte{'a' + byte(i)}, piece)
@@ -146,6 +156,9 @@ func TestSpooledAnswerKeepsOrder(t *testing.T) {
 	}
 	require.Equal(t, int64(piece), a.size)
 	require.Equal(t, string(answer), string(spooledBytes(t, a)))
+	a.close()
+	counts[spoolPartial]++
+	require.Equal(t, counts, spoolCounts())
 }
 
 // An answer stays in memory until it outgrows the stream's buffer, then all of it goes to the file.
@@ -153,7 +166,6 @@ func TestSpooledAnswerSmallStaysInMemory(t *testing.T) {
 	spool := newTestSpool(t.TempDir(), 1<<20)
 	counts := spoolCounts()
 	a := &spooledAnswer{spool: spool}
-	defer a.close()
 	piece := bytes.Repeat([]byte("ab"), jsonstream.FlushThreshold/8) // four make the threshold
 	var answer []byte
 	for range 3 {
@@ -167,16 +179,17 @@ func TestSpooledAnswerSmallStaysInMemory(t *testing.T) {
 	_, err := a.Write(piece)
 	require.NoError(t, err)
 	require.NotNil(t, a.f)
-	counts[spoolFile]++
-	require.Equal(t, counts, spoolCounts())
+	require.Nil(t, a.mem)
+	require.Equal(t, string(answer), string(spooledBytes(t, a)))
+	require.Equal(t, int64(1<<20-len(answer)), spool.left.Load())
 	small := &spooledAnswer{spool: spool}
 	_, err = small.Write(piece)
 	require.NoError(t, err)
 	small.close() // an answer that never outgrew the buffer is not counted
 	require.Equal(t, counts, spoolCounts())
-	require.Nil(t, a.mem)
-	require.Equal(t, string(answer), string(spooledBytes(t, a)))
-	require.Equal(t, int64(1<<20-len(answer)), spool.left.Load())
+	a.close() // counted when it ends, once it is known whether the file took all of it
+	counts[spoolFile]++
+	require.Equal(t, counts, spoolCounts())
 }
 
 // What a failing file does not take stays in memory, and its room is given back.
@@ -186,6 +199,7 @@ func TestSpooledAnswerWriteError(t *testing.T) {
 	f, err := os.Open(path) // read only: every write fails
 	require.NoError(t, err)
 	spool := newTestSpool(t.TempDir(), 1<<20)
+	counts := spoolCounts()
 	a := &spooledAnswer{spool: spool, f: f}
 	answer := bytes.Repeat([]byte("ab"), 300<<10)
 	n, err := a.Write(answer)
@@ -198,6 +212,8 @@ func TestSpooledAnswerWriteError(t *testing.T) {
 	require.Equal(t, int64(1<<20), spool.left.Load())
 	a.close()
 	require.Equal(t, int64(1<<20), spool.left.Load())
+	counts[spoolPartial]++
+	require.Equal(t, counts, spoolCounts())
 }
 
 // The spool file has no name while it is open where the system allows it, and none after close.

@@ -389,11 +389,12 @@ func (s *spoolService) write(n int, stream *jsonstream.Stream) {
 // spoolRig serves one server over WS and IPC with the codecs the node uses.
 type spoolRig struct {
 	spoolRigConfig
-	srv    *Server
-	svc    *spoolService
-	ws     *httptest.Server
-	writes atomic.Int64             // socket writes of the server
-	held   atomic.Pointer[heldConn] // the server side of the last IPC connection
+	srv     *Server
+	svc     *spoolService
+	ws      *httptest.Server
+	writes  atomic.Int64             // socket writes of the server
+	held    atomic.Pointer[heldConn] // the server side of the last IPC connection
+	serving atomic.Int32             // connections being served
 }
 
 type spoolRigConfig struct {
@@ -427,6 +428,8 @@ func newSpoolRig(t *testing.T, cfg spoolRigConfig) *spoolRig {
 	t.Cleanup(func() {
 		r.srv.Stop()
 		r.ws.Close()
+		// Every call has ended, so the next test sees none of this one's spool counts.
+		require.Eventually(t, func() bool { return r.serving.Load() == 0 }, 10*time.Second, time.Millisecond)
 	})
 	return r
 }
@@ -435,6 +438,8 @@ func (r *spoolRig) serve(c *jsonCodec, codec ServerCodec) {
 	if r.writeTimeout > 0 {
 		c.writeTimeout = r.writeTimeout
 	}
+	r.serving.Add(1)
+	defer r.serving.Add(-1)
 	r.srv.ServeCodec(codec)
 }
 

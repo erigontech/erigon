@@ -56,6 +56,7 @@ type spooledAnswer struct {
 	buf    []byte // the stream's buffer, to copy f to a connection that does not take the file
 	named  bool   // f still has its name, as where an open file cannot be removed
 	noFile bool   // the disk or the dir cannot take a file, so this answer does not try again
+	partly bool   // a part is in memory after the file: the room ran out or a write failed
 }
 
 // Write keeps an answer in memory until it outgrows the stream's buffer, as a block trace that flushes
@@ -68,6 +69,7 @@ func (a *spooledAnswer) Write(p []byte) (int, error) {
 	if a.f != nil && len(a.mem) == 0 {
 		p = a.toFile(p)
 	}
+	a.partly = a.partly || a.f != nil && len(a.mem)+len(p) > 0
 	a.mem = append(a.mem, p...)
 	return n, nil
 }
@@ -102,7 +104,6 @@ func (a *spooledAnswer) create(need int64) bool {
 		spoolNoDisk.Inc()
 		return false
 	}
-	spoolFile.Inc()
 	// The open file outlives its name, so nothing is left if the process dies.
 	a.named = dir.RemoveFile(a.f.Name()) != nil
 	return true
@@ -139,6 +140,11 @@ func (a *spooledAnswer) close() {
 			_ = dir.RemoveFile(a.f.Name())
 		}
 		a.spool.left.Add(a.size)
+		if a.partly {
+			spoolPartial.Inc()
+		} else {
+			spoolFile.Inc()
+		}
 	} else if !a.noFile && len(a.mem) >= jsonstream.FlushThreshold {
 		spoolNoRoom.Inc() // it asked for a file at every write and the room never had it
 	}
