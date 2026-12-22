@@ -27,10 +27,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/c2h5oh/datasize"
 	mapset "github.com/deckarep/golang-set/v3"
@@ -773,26 +774,48 @@ func TestCompareRoots(t *testing.T) {
 	original := http.DefaultClient
 	http.DefaultClient = &http.Client{Transport: recordingTransport(func(r *http.Request) (*http.Response, error) {
 		paths = append(paths, r.URL.String())
+		time.Sleep(time.Duration(len(paths)) * time.Microsecond)
 		body := `{"data":{"root":"` + root + `"}}`
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
 	t.Cleanup(func() { http.DefaultClient = original })
-	out, err := runCompareRoots(t, "http://ref", "http://target", "7", "9")
-	require.NoError(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		out, err := runCompareRoots(t, "http://ref", "http://target", "7", "9")
+		require.NoError(t, err)
+		require.Equal(t, [][]string{
+			{"slot", "result", "ref_root", "target_root", "ref_ns", "target_ns"},
+			{"7", "match", root, root, "1000", "2000"},
+			{"8", "match", root, root, "4000", "3000"},
+		}, readRootCSV(t, out))
+	})
 	require.Equal(t, []string{
 		"http://ref/eth/v1/beacon/states/7/root", "http://target/eth/v1/beacon/states/7/root",
 		"http://target/eth/v1/beacon/states/8/root", "http://ref/eth/v1/beacon/states/8/root",
 	}, paths)
-	rows := readRootCSV(t, out)
-	require.Len(t, rows, 3)
-	require.Equal(t, []string{"slot", "result", "ref_root", "target_root", "ref_ns", "target_ns"}, rows[0])
-	for i, row := range rows[1:] {
-		require.Equal(t, []string{strconv.Itoa(i + 7), "match", root, root}, row[:4])
-		for _, elapsed := range row[4:] {
-			ns, err := strconv.ParseInt(elapsed, 10, 64)
-			require.NoError(t, err)
-			require.Positive(t, ns)
-		}
+}
+
+func TestCompareRootsValidatesEndpointsBeforeWriting(t *testing.T) {
+	original := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: recordingTransport(func(r *http.Request) (*http.Response, error) {
+		body := `{"data":{"root":"0x` + strings.Repeat("a", 64) + `"}}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	t.Cleanup(func() { http.DefaultClient = original })
+	for _, tc := range []struct{ flag, ref, target string }{
+		{"--ref", "http://h/%zz/key-secret", "http://target"},
+		{"--target", "http://ref", "http://:5052/key-secret"},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "roots.csv")
+			require.NoError(t, os.WriteFile(out, []byte("previous report"), 0o600))
+			c := CompareRoots{Ref: tc.ref, Target: tc.target, To: 1, OutCSV: out}
+			err := c.Run(t.Context())
+			data, readErr := os.ReadFile(out)
+			require.NoError(t, readErr)
+			require.Equal(t, "previous report", string(data))
+			require.ErrorContains(t, err, tc.flag)
+			require.NotContains(t, err.Error(), "key-secret")
+		})
 	}
 }
 
@@ -827,6 +850,10 @@ func TestCompareRootsReportsEverySlot(t *testing.T) {
 	require.Equal(t, []string{"3", "missing", "", a}, rows[4][:4])
 	require.Equal(t, []string{"4", "match", a, a}, rows[5][:4])
 
+	_, err = runCompareRoots(t, ref, target, "0", "1")
+	require.ErrorContains(t, err, "1 mismatched, 0 missing")
+	_, err = runCompareRoots(t, ref, target, "1", "2")
+	require.ErrorContains(t, err, "0 mismatched, 1 missing")
 	_, err = runCompareRoots(t, ref, target, "5", "6")
 	require.ErrorContains(t, err, "target: beacon eth/v1/beacon/states/5/root: no state root found")
 	_, err = runCompareRoots(t, ref, target, "6", "7")

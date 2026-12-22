@@ -1006,6 +1006,12 @@ func (c *CompareRoots) Run(ctx context.Context) (err error) {
 	if c.From >= c.To {
 		return errors.New("--from must be less than --to")
 	}
+	nodes := [...]struct{ name, url string }{{"ref", c.Ref}, {"target", c.Target}}
+	for _, node := range nodes {
+		if !blobfetch.ValidEndpoint(node.url) {
+			return fmt.Errorf("--%s is not an http or https URL with a host", node.name)
+		}
+	}
 	out, err := os.Create(c.OutCSV)
 	if err != nil {
 		return err
@@ -1014,7 +1020,6 @@ func (c *CompareRoots) Run(ctx context.Context) (err error) {
 	if _, err := fmt.Fprintln(out, "slot,result,ref_root,target_root,ref_ns,target_ns"); err != nil {
 		return err
 	}
-	nodes := [...]struct{ name, url string }{{"ref", c.Ref}, {"target", c.Target}}
 	order := [2]int{0, 1}
 	var mismatched, missing uint64
 	for slot := c.From; slot < c.To; slot++ {
