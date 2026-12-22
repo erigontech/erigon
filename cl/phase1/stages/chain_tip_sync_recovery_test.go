@@ -2119,8 +2119,7 @@ func TestChainTipAncestorLookupRequestsSmallerRangesAtPQ(t *testing.T) {
 	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &pq)
 	sentinel := &chainTipAncestorSentinel{t: t, clock: clock, cfg: &pq}
 	cfg := &Cfg{beaconCfg: &pq, ethClock: clock, rpc: rpc.NewBeaconRpcP2P(t.Context(), sentinel, &pq, clock)}
-	orphan := cltypes.NewSignedBeaconBlock(&pq, clparams.PQVersion)
-	orphan.Block.Slot = 200
+	orphan := &cltypes.SignedBeaconBlock{Block: &cltypes.BeaconBlock{Slot: 200}}
 
 	_, err := fetchLinkedAncestors(t.Context(), cfg, ancestorPeer, orphan, 136)
 
