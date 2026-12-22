@@ -302,6 +302,29 @@ func TestCopyValidatorsAtSlotIzar(t *testing.T) {
 	require.Len(t, bls.Get(0).Clone(), solid.ValidatorSize)
 }
 
+func TestCopyValidatorsAtSlotClearsIzarFieldsOfBLSRows(t *testing.T) {
+	izar := solid.NewValidatorPQ()
+	izar.SetVersion(1)
+	izar.SetPublicKey(common.Bytes48{8: 0x11})
+	izar.SetVrfRoot(common.Bytes40{0x33})
+	izar.SetExecutionAddress(common.Address{0x44})
+	izar.SetMaxEffectiveBalance(64_000_000_000)
+	bls := solid.NewValidatorFromParameters(common.Bytes48{1}, common.Hash{2}, 32_000_000_000, false, 1, 2, 3, 4)
+
+	table := NewStaticValidatorTable()
+	require.NoError(t, table.AddValidator(izar.View(), 0, 0))
+	require.NoError(t, table.AddValidator(bls.View(), 1, 0))
+	require.Nil(t, table.validatorTable[1].izar)
+
+	validators, err := table.CopyValidatorsAtSlot(0, 2, 10, clparams.IzarVersion)
+	require.NoError(t, err)
+	got := validators.Get(1)
+	require.Zero(t, got.MaxEffectiveBalance())
+	require.Equal(t, common.Address{}, got.ExecutionAddress())
+	require.Equal(t, common.Bytes40{}, got.VrfRoot())
+	require.Zero(t, got.Version())
+}
+
 func TestStaticValidatorIzarMaxEffectiveBalanceHistory(t *testing.T) {
 	v := solid.NewValidatorPQ()
 	v.SetPublicKey(common.Bytes48{8: 0x11})

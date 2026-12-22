@@ -503,6 +503,7 @@ func (s *StaticValidatorTable) CopyValidatorsAtSlot(slot, length uint64, limit i
 		scratch = solid.NewValidatorPQ()
 	}
 	for i, validator := range s.validatorTable[:length] {
+		clear(scratch)
 		validator.ToValidator(scratch, slot)
 		out.Set(i, scratch)
 	}
