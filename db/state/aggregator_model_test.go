@@ -436,7 +436,7 @@ func (r *aggModelRun) refillReceipts() {
 	}
 	realign := r.agg.Unalign(kv.ReceiptDomain)
 	r.noErr(r.agg.BuildFiles2(r.ctx, r.db, 0, kv.Step(r.committed.model.head/r.agg.StepSize()), r.final-1, false))
-	<-r.agg.WaitForBuildAndMerge(r.ctx)
+	r.agg.WaitBackgroundForTest()
 	realign()
 }
 

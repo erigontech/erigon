@@ -31,6 +31,9 @@ func PruneForTest(ctx context.Context, tx kv.RwTx, limit uint64) (prunedNothing 
 	return stat == nil || stat.PrunedNothing(), err
 }
 
+// WaitBackgroundForTest waits for the background build and merge without WaitForBuildAndMerge's 50 ms polling.
+func (a *Aggregator) WaitBackgroundForTest() { a.background.Wait() }
+
 // visibleLists calls fn for every visible list of a generation with the dirty files and filters it was built from.
 func (a *Aggregator) visibleLists(v *aggregatorVisible, fn func(name string, files visibleFiles, dirty *DirtyFiles, l statecfg.Accessors, checker func(startTxNum, endTxNum uint64) bool) error) error {
 	for id, d := range a.d {
