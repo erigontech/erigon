@@ -1193,6 +1193,10 @@ func validateGloasBlockBodyLimits(cfg *clparams.BeaconChainConfig, body *cltypes
 		body.VoluntaryExits == nil || body.ExecutionChanges == nil || body.PayloadAttestations == nil {
 		return errors.New("missing Gloas block body operation list")
 	}
+	attestationsLimit := cfg.MaxAttestationsElectra
+	if body.Version >= clparams.PQVersion {
+		attestationsLimit = cfg.MaxAttestationsPQ
+	}
 	checks := []struct {
 		name  string
 		count int
@@ -1200,7 +1204,7 @@ func validateGloasBlockBodyLimits(cfg *clparams.BeaconChainConfig, body *cltypes
 	}{
 		{"proposer slashings", body.ProposerSlashings.Len(), cfg.MaxProposerSlashings},
 		{"attester slashings", body.AttesterSlashings.Len(), cfg.MaxAttesterSlashingsElectra},
-		{"attestations", body.Attestations.Len(), cfg.MaxAttestationsElectra},
+		{"attestations", body.Attestations.Len(), attestationsLimit},
 		{"voluntary exits", body.VoluntaryExits.Len(), cfg.MaxVoluntaryExits},
 		{"BLS to execution changes", body.ExecutionChanges.Len(), cfg.MaxBlsToExecutionChanges},
 		{"payload attestations", body.PayloadAttestations.Len(), cfg.MaxPayloadAttestations},
