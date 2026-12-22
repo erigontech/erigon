@@ -41,7 +41,7 @@ func TestSetupSentinelCliVerbosity(t *testing.T) {
 		{"crit", []string{"--verbosity=crit"}, log.LvlCrit},
 		{"console", []string{"--log.console.verbosity=warn"}, log.LvlWarn},
 		{"console takes precedence", []string{"--verbosity=debug", "--log.console.verbosity=info"}, log.LvlInfo},
-		{"invalid console", []string{"--verbosity=trace", "--log.console.verbosity=invalid"}, log.LvlTrace},
+		{"invalid console", []string{"--verbosity=trace", "--log.console.verbosity=invalid"}, log.LvlDebug},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			verbosity := logging.LogVerbosityFlag

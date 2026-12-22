@@ -59,15 +59,14 @@ func SetupSentinelCli(ctx *cli.Command) (*SentinelCliCfg, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid --%s value %q: %w", logging.LogVerbosityFlag.Name, verbosity, err)
 	}
-	if !ctx.IsSet(logging.LogVerbosityFlag.Name) {
-		lvl = log.LvlDebug
-	}
+	cfg.LogLvl = uint(log.LvlDebug)
 	if ctx.IsSet(logging.LogConsoleVerbosityFlag.Name) {
 		if console, err := logging.GetLogLevel(ctx.String(logging.LogConsoleVerbosityFlag.Name)); err == nil {
-			lvl = console
+			cfg.LogLvl = uint(console)
 		}
+	} else if ctx.IsSet(logging.LogVerbosityFlag.Name) {
+		cfg.LogLvl = uint(lvl)
 	}
-	cfg.LogLvl = uint(lvl)
 	cfg.NoDiscovery = ctx.Bool(sentinelflags.NoDiscovery.Name)
 	cfg.LocalDiscovery = ctx.Bool(sentinelflags.LocalDiscovery.Name)
 
