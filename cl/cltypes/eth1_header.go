@@ -55,7 +55,8 @@ type Eth1Header struct {
 	BlockAccessListRoot common.Hash `json:"block_access_list_root,omitempty"` // [New in Gloas:EIP7928]
 	SlotNumber          uint64      `json:"slot_number,string"`               // [New in Gloas:EIP7843]
 	// internals
-	version clparams.StateVersion
+	version         clparams.StateVersion
+	versionInferred bool
 }
 
 // NewEth1Header creates new header with given version.
@@ -68,6 +69,7 @@ func NewEth1Header(version clparams.StateVersion) *Eth1Header {
 
 func (h *Eth1Header) SetVersion(v clparams.StateVersion) {
 	h.version = v
+	h.versionInferred = false
 }
 
 func (h *Eth1Header) Copy() *Eth1Header {
@@ -82,13 +84,13 @@ func (h *Eth1Header) Copy() *Eth1Header {
 
 // Capella converts the header to capella version.
 func (h *Eth1Header) Capella() {
-	h.version = clparams.CapellaVersion
+	h.SetVersion(clparams.CapellaVersion)
 	h.WithdrawalsRoot = common.Hash{}
 }
 
 // Deneb converts the header to deneb version.
 func (h *Eth1Header) Deneb() {
-	h.version = clparams.DenebVersion
+	h.SetVersion(clparams.DenebVersion)
 	h.BlobGasUsed = 0
 	h.ExcessBlobGas = 0
 }
@@ -112,7 +114,7 @@ func (h *Eth1Header) EncodeSSZ(dst []byte) ([]byte, error) {
 
 // DecodeSSZ decodes given SSZ slice.
 func (h *Eth1Header) DecodeSSZ(buf []byte, version int) error {
-	h.version = clparams.StateVersion(version)
+	h.SetVersion(clparams.StateVersion(version))
 	if len(buf) < h.EncodingSizeSSZ() {
 		return fmt.Errorf("[Eth1Header] err: %w", ssz.ErrLowBufferSize)
 	}
@@ -212,28 +214,34 @@ func (h *Eth1Header) MarshalJSON() ([]byte, error) {
 
 func (h *Eth1Header) UnmarshalJSON(data []byte) error {
 	var aux struct {
-		ParentHash          common.Hash    `json:"parent_hash"`
-		FeeRecipient        common.Address `json:"fee_recipient"`
-		StateRoot           common.Hash    `json:"state_root"`
-		ReceiptsRoot        common.Hash    `json:"receipts_root"`
-		LogsBloom           hexutil.Bytes  `json:"logs_bloom"`
-		PrevRandao          common.Hash    `json:"prev_randao"`
-		BlockNumber         uint64         `json:"block_number,string"`
-		GasLimit            uint64         `json:"gas_limit,string"`
-		GasUsed             uint64         `json:"gas_used,string"`
-		Time                uint64         `json:"timestamp,string"`
-		Extra               hexutil.Bytes  `json:"extra_data"`
-		BaseFeePerGas       string         `json:"base_fee_per_gas"`
-		BlockHash           common.Hash    `json:"block_hash"`
-		TransactionsRoot    common.Hash    `json:"transactions_root"`
-		WithdrawalsRoot     common.Hash    `json:"withdrawals_root"`
-		BlobGasUsed         uint64         `json:"blob_gas_used,string"`
-		ExcessBlobGas       uint64         `json:"excess_blob_gas,string"`
-		BlockAccessListRoot common.Hash    `json:"block_access_list_root"`
-		SlotNumber          uint64         `json:"slot_number,string"`
+		ParentHash          common.Hash     `json:"parent_hash"`
+		FeeRecipient        common.Address  `json:"fee_recipient"`
+		StateRoot           common.Hash     `json:"state_root"`
+		ReceiptsRoot        common.Hash     `json:"receipts_root"`
+		LogsBloom           hexutil.Bytes   `json:"logs_bloom"`
+		PrevRandao          common.Hash     `json:"prev_randao"`
+		BlockNumber         uint64          `json:"block_number,string"`
+		GasLimit            uint64          `json:"gas_limit,string"`
+		GasUsed             uint64          `json:"gas_used,string"`
+		Time                uint64          `json:"timestamp,string"`
+		Extra               hexutil.Bytes   `json:"extra_data"`
+		BaseFeePerGas       string          `json:"base_fee_per_gas"`
+		BlockHash           common.Hash     `json:"block_hash"`
+		TransactionsRoot    common.Hash     `json:"transactions_root"`
+		WithdrawalsRoot     json.RawMessage `json:"withdrawals_root"`
+		BlobGasUsed         *uint64         `json:"blob_gas_used,string"`
+		ExcessBlobGas       *uint64         `json:"excess_blob_gas,string"`
+		BlockAccessListRoot common.Hash     `json:"block_access_list_root"`
+		SlotNumber          uint64          `json:"slot_number,string"`
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
+	}
+	var withdrawalsRoot common.Hash
+	if aux.WithdrawalsRoot != nil {
+		if err := withdrawalsRoot.UnmarshalJSON(aux.WithdrawalsRoot); err != nil {
+			return err
+		}
 	}
 	extra := solid.NewExtraData()
 	extra.SetBytes(aux.Extra)
@@ -255,10 +263,21 @@ func (h *Eth1Header) UnmarshalJSON(data []byte) error {
 	_, _ = tmp.MarshalSSZAppend(h.BaseFeePerGas[:0])
 	h.BlockHash = aux.BlockHash
 	h.TransactionsRoot = aux.TransactionsRoot
-	h.WithdrawalsRoot = aux.WithdrawalsRoot
-	h.BlobGasUsed = aux.BlobGasUsed
-	h.ExcessBlobGas = aux.ExcessBlobGas
+	h.WithdrawalsRoot = withdrawalsRoot
+	h.BlobGasUsed = common.Deref(aux.BlobGasUsed)
+	h.ExcessBlobGas = common.Deref(aux.ExcessBlobGas)
 	h.BlockAccessListRoot = aux.BlockAccessListRoot
 	h.SlotNumber = aux.SlotNumber
+	if h.version == 0 || h.versionInferred {
+		h.versionInferred = true
+		switch {
+		case aux.BlobGasUsed != nil || aux.ExcessBlobGas != nil:
+			h.version = clparams.DenebVersion
+		case aux.WithdrawalsRoot != nil:
+			h.version = clparams.CapellaVersion
+		default:
+			h.version = clparams.BellatrixVersion
+		}
+	}
 	return nil
 }
