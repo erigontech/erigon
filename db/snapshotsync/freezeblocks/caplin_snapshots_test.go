@@ -47,6 +47,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
@@ -1777,7 +1778,13 @@ func TestBeaconReadersOutsideSegmentBounds(t *testing.T) {
 
 func TestPQBlocksRoundTripThroughTheBlockSnapshot(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	dirs := datadir.New(t.TempDir())
+	opts := mdbx.New(dbcfg.CaplinDB, log.New()).Path(dirs.CaplinIndexing)
+	db := opts.MustOpen()
+	t.Cleanup(db.Close)
+	envelopeSignature := func(slot uint64) []byte {
+		return bytes.Repeat([]byte{0xa5 + byte(slot/1000)}, clparams.XMSSSignatureSize)
+	}
 	var blocks []*cltypes.SignedBeaconBlock
 	var parentRoot common.Hash
 	// One block every 1000 slots keeps the dump below its limit of skipped slots in a row.
@@ -1787,17 +1794,27 @@ func TestPQBlocksRoundTripThroughTheBlockSnapshot(t *testing.T) {
 		block.Block.ProposerIndex = slot + 7
 		block.Block.ParentRoot = parentRoot
 		block.XMSSSignature = bytes.Repeat([]byte{byte(slot/1000) + 1}, clparams.XMSSSignatureSize)
-		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true)
-		}))
 		root, err := block.Block.HashSSZ()
 		require.NoError(t, err)
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+				return err
+			}
+			return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, slot, root, envelopeSignature(slot))
+		}))
 		parentRoot = root
 		blocks = append(blocks, block)
 	}
 
-	dirs := datadir.New(t.TempDir())
 	require.NoError(t, DumpBeaconBlocks(t.Context(), db, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New()))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		deleted, _, err := beacon_indicies.PruneBlocksLimit(tx, snaptype.CaplinMergeLimit, len(blocks))
+		require.Equal(t, len(blocks), deleted)
+		return err
+	}))
+	db.Close()
+	db = opts.MustOpen()
+	t.Cleanup(db.Close)
 	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
 	t.Cleanup(snapshots.Close)
 	require.NoError(t, snapshots.OpenFolder())
@@ -1824,6 +1841,10 @@ func TestPQBlocksRoundTripThroughTheBlockSnapshot(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, byRoot, "slot %d", slot)
 			require.Equal(t, want.XMSSSignature, byRoot.XMSSSignature)
+			stored, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, slot, root)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, envelopeSignature(slot), stored, "slot %d", slot)
 
 			header, err := reader.ReadHeaderByRoot(t.Context(), tx, root)
 			require.NoError(t, err)

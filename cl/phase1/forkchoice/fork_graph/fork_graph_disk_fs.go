@@ -179,6 +179,16 @@ func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.C
 		return err
 	}
 	renamed = true
+	f.lifecycleMu.Lock()
+	f.dumpGeneration++
+	f.replayedStates.getCache().Remove(blockRoot)
+	if original, ok := f.importedSyncCommitteeSlot(blockRoot); ok && (original != slot || !bs.Version().HasSyncCommittee()) {
+		if f.changedStateDumps == nil {
+			f.changedStateDumps = make(map[common.Hash]struct{})
+		}
+		f.changedStateDumps[blockRoot] = struct{}{}
+	}
+	f.lifecycleMu.Unlock()
 	// Prune raises the boundary before it removes state files, so either that Prune or this check removes the file.
 	if f.isPrunedRoot(blockRoot, bs) {
 		if err := f.fs.Remove(filename); err != nil && !errors.Is(err, os.ErrNotExist) {

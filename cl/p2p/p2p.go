@@ -372,17 +372,25 @@ func (p *p2pManager) refreshENR() {
 }
 
 func (p *p2pManager) updateENR(ctx context.Context) {
+	cfg := p.cfg.BeaconConfig
+	genesis := p.ethClock.GenesisTime()
+	maxUnix := uint64(math.MaxInt64 + time.Time{}.Unix())
 	for ctx.Err() == nil {
 		nextForkEpoch := p.ethClock.NextForkEpochIncludeBPO()
 		p.refreshENR()
-		if nextForkEpoch == p.cfg.BeaconConfig.FarFutureEpoch {
+		delaySeconds := uint64(1)
+		if nextForkEpoch == cfg.PQForkEpoch {
+			delaySeconds = 0
+		}
+		if genesis > maxUnix-delaySeconds {
+			return
+		}
+		lastWakeEpoch := (maxUnix - delaySeconds - genesis) / cfg.SecondsPerSlot / cfg.SlotsPerEpoch
+		if nextForkEpoch > lastWakeEpoch {
 			return
 		}
 		// sleep until next fork epoch
-		wakeupTime := p.ethClock.GetSlotTime(nextForkEpoch * p.cfg.BeaconConfig.SlotsPerEpoch)
-		if nextForkEpoch != p.cfg.BeaconConfig.PQForkEpoch {
-			wakeupTime = wakeupTime.Add(time.Second)
-		}
+		wakeupTime := p.ethClock.GetSlotTime(nextForkEpoch * cfg.SlotsPerEpoch).Add(time.Duration(delaySeconds) * time.Second)
 		log.Info("[Sentinel] Sleeping until next fork epoch", "nextForkEpoch", nextForkEpoch, "wakeupTime", wakeupTime)
 		if common.Sleep(ctx, time.Until(wakeupTime)) != nil {
 			return

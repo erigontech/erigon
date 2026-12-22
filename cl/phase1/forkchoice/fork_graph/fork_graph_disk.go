@@ -49,6 +49,8 @@ const (
 type syncCommittees struct {
 	currentSyncCommittee *solid.SyncCommittee
 	nextSyncCommittee    *solid.SyncCommittee
+	root                 common.Hash
+	slot                 uint64
 }
 
 type validatedChildren struct {
@@ -137,6 +139,8 @@ type forkGraphDisk struct {
 
 	currentState          *state.CachingBeaconState
 	currentStateBlockRoot common.Hash // block root of the last processed block (avoids BlockRoot() zeroed-StateRoot issue)
+	dumpGeneration        uint64
+	changedStateDumps     map[common.Hash]struct{}
 	replayedStates        replayStateCache
 	nextEpochParentRoot   common.Hash
 	nextEpochState        *state.CachingBeaconState
@@ -160,6 +164,7 @@ type forkGraphDisk struct {
 	// highest block seen
 	anchorSlot           uint64
 	anchorRoot           common.Hash
+	anchorHasCommittee   bool
 	lowestAvailableBlock atomic.Uint64
 
 	newestLightClientUpdate atomic.Value
@@ -239,13 +244,14 @@ func NewForkGraphDisk(anchorState *state.CachingBeaconState, syncedData synced_d
 		currentState:          anchorState,
 		currentStateBlockRoot: anchorRoot,
 		// configuration
-		beaconCfg:   anchorState.BeaconConfig(),
-		genesisTime: anchorState.GenesisTime(),
-		anchorSlot:  anchorState.Slot(),
-		anchorRoot:  anchorRoot,
-		rcfg:        rcfg,
-		syncedData:  syncedData,
-		children:    make(map[common.Hash]*validatedChildren),
+		beaconCfg:          anchorState.BeaconConfig(),
+		genesisTime:        anchorState.GenesisTime(),
+		anchorSlot:         anchorState.Slot(),
+		anchorRoot:         anchorRoot,
+		anchorHasCommittee: anchorState.Version().HasSyncCommittee(),
+		rcfg:               rcfg,
+		syncedData:         syncedData,
+		children:           make(map[common.Hash]*validatedChildren),
 	}
 	f.lowestAvailableBlock.Store(anchorState.Slot())
 	f.headers.Store(common.Hash(anchorRoot), &anchorHeader)
@@ -442,6 +448,38 @@ func (f *forkGraphDisk) ReplayState(blockRoot common.Hash) (*state.CachingBeacon
 	return replayed, err
 }
 
+func (f *forkGraphDisk) SyncCommitteeStateSlot(root common.Hash) (uint64, bool) {
+	if _, ok := f.GetHeader(root); !ok {
+		return 0, false
+	}
+	if f.syncedData != nil && f.syncedData.HeadRoot() == root {
+		var slot uint64
+		var ok bool
+		err := f.syncedData.ViewHeadStateWithIdentity(func(head *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
+			slot, ok = head.Slot(), headRoot == root && head.Version().HasSyncCommittee()
+			return nil
+		})
+		return slot, ok && err == nil
+	}
+	f.lifecycleMu.RLock()
+	defer f.lifecycleMu.RUnlock()
+	if _, changed := f.changedStateDumps[root]; changed {
+		return 0, false
+	}
+	return f.importedSyncCommitteeSlot(root)
+}
+
+func (f *forkGraphDisk) importedSyncCommitteeSlot(root common.Hash) (uint64, bool) {
+	if root == f.anchorRoot {
+		return f.anchorSlot, f.anchorHasCommittee
+	}
+	block, ok := f.GetBlock(root)
+	if !ok || block.Block.Body == nil {
+		return 0, false
+	}
+	return block.Block.Slot, block.Version().HasSyncCommittee()
+}
+
 func (f *forkGraphDisk) ReplayStateWithOwnership(blockRoot common.Hash) (*state.CachingBeaconState, bool, error) {
 	if _, ok := f.GetHeader(blockRoot); !ok {
 		return nil, false, nil
@@ -525,6 +563,7 @@ func (f *forkGraphDisk) useCachedStateIfPossible(blockRoot common.Hash, in *stat
 }
 
 func (f *forkGraphDisk) replayState(blockRoot common.Hash, addChainSegment bool) (*state.CachingBeaconState, error) {
+	var generation uint64
 	if addChainSegment {
 		if state, ok, err := f.useCachedStateIfPossible(blockRoot, f.currentState); ok {
 			return state, err
@@ -532,6 +571,7 @@ func (f *forkGraphDisk) replayState(blockRoot common.Hash, addChainSegment bool)
 	} else {
 		var cached *state.CachingBeaconState
 		f.lifecycleMu.RLock()
+		generation = f.dumpGeneration
 		if f.retainedBlock(blockRoot) {
 			cached, _ = f.replayedStates.get(blockRoot)
 		}
@@ -539,7 +579,7 @@ func (f *forkGraphDisk) replayState(blockRoot common.Hash, addChainSegment bool)
 		if cached != nil {
 			if cachedCopy, copyErr := cached.Copy(); copyErr == nil {
 				f.lifecycleMu.RLock()
-				retained := f.retainedBlock(blockRoot)
+				retained := generation == f.dumpGeneration && f.retainedBlock(blockRoot)
 				f.lifecycleMu.RUnlock()
 				if retained {
 					return cachedCopy, nil
@@ -619,7 +659,7 @@ func (f *forkGraphDisk) replayState(blockRoot common.Hash, addChainSegment bool)
 		cacheCopy, copyErr := copyReferencedState.Copy()
 		if copyErr == nil {
 			f.lifecycleMu.RLock()
-			if f.retainedBlock(blockRoot) {
+			if generation == f.dumpGeneration && f.retainedBlock(blockRoot) {
 				f.replayedStates.add(blockRoot, cacheCopy)
 			}
 			f.lifecycleMu.RUnlock()
@@ -790,6 +830,7 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 			f.currentJustifiedCheckpoints.Delete(root)
 			f.finalizedCheckpoints.Delete(root)
 			f.headers.Delete(root)
+			delete(f.changedStateDumps, root)
 			f.blockRewards.Delete(root)
 			f.envelopeExists.Delete(root)
 			f.envelopeMissing.Delete(root)
@@ -825,12 +866,17 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 }
 
 func (f *forkGraphDisk) GetSyncCommittees(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, bool) {
+	current, next, _, _ := f.SyncCommitteesWithSource(period)
+	return current, next, current != nil
+}
+
+func (f *forkGraphDisk) SyncCommitteesWithSource(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, common.Hash, uint64) {
 	obj, has := f.syncCommittees.Load(period)
 	if !has {
-		return nil, nil, false
+		return nil, nil, common.Hash{}, 0
 	}
 	ret := obj.(syncCommittees)
-	return ret.currentSyncCommittee, ret.nextSyncCommittee, true
+	return ret.currentSyncCommittee, ret.nextSyncCommittee, ret.root, ret.slot
 }
 
 func (f *forkGraphDisk) GetBlockRewards(blockRoot common.Hash) (*eth2.BlockRewardsCollector, bool) {

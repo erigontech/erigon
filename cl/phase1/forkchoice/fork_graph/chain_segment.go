@@ -280,6 +280,8 @@ func (s *ChainSegment) transition() error {
 			s.syncCommittees = syncCommittees{
 				currentSyncCommittee: newState.CurrentSyncCommittee().Copy(),
 				nextSyncCommittee:    newState.NextSyncCommittee().Copy(),
+				root:                 s.blockRoot,
+				slot:                 newState.Slot(),
 			}
 		}
 		if block.Version().HasLightClient() && newState.Version().HasLightClient() {

@@ -30,6 +30,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	leanpq "leanvm.org/go"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -37,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -2475,6 +2477,93 @@ func TestImportBlockOperationsLeavesAttestationsToOnBlock(t *testing.T) {
 	service.importBlockOperations(block)
 
 	require.Zero(t, store.attestations)
+}
+
+func TestBlockServiceGossipAttestationLimit(t *testing.T) {
+	mainnet := clparams.MainnetBeaconConfig
+	mainnet.AltairForkEpoch, mainnet.BellatrixForkEpoch, mainnet.CapellaForkEpoch, mainnet.DenebForkEpoch = 0, 0, 0, 0
+	mainnet.ElectraForkEpoch, mainnet.FuluForkEpoch, mainnet.GloasForkEpoch = 0, 0, 0
+	mainnet.HezeForkEpoch, mainnet.PQForkEpoch = 1, 5
+	minimal := mainnet
+	clparams.ApplyMinimalPreset(&minimal)
+	for _, cfg := range []*clparams.BeaconChainConfig{&mainnet, &minimal} {
+		for _, tc := range []struct {
+			epoch uint64
+			count int
+			want  string
+		}{
+			{0, 8, ""},
+			{0, 9, "attestations count 9 exceeds limit 8"},
+			{4, 8, ""},
+			{4, 9, "attestations count 9 exceeds limit 8"},
+			{5, 9, ""},
+			{5, 16, ""},
+			{5, 17, "attestations count 17 exceeds limit 16"},
+		} {
+			version := cfg.GetCurrentStateVersion(tc.epoch)
+			t.Run(fmt.Sprintf("%s/%s/%d", cfg.PresetBase, version, tc.count), func(t *testing.T) {
+				slot := tc.epoch*cfg.SlotsPerEpoch + 2
+				parent := state.New(cfg)
+				parent.SetVersion(version)
+				parent.SetFork(&cltypes.Fork{CurrentVersion: utils.Uint32ToBytes4(cfg.GetForkVersionByVersion(version))})
+				require.NoError(t, parent.SetSlot(slot-1))
+				parent.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{BlockHash: common.Hash{2}})
+				block := cltypes.NewSignedBeaconBlock(cfg, version)
+				block.Block.Slot = slot
+				block.Block.ParentRoot = common.Hash{1}
+				block.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockRoot = block.Block.ParentRoot
+				single := &solid.SingleAttestation{Data: &solid.AttestationData{Slot: slot - 2}}
+				att, err := single.ToAttestation(0, 1, cfg)
+				require.NoError(t, err)
+				for range tc.count {
+					block.Block.Body.Attestations.Append(att)
+				}
+				domain, err := parent.GetDomain(cfg.DomainBeaconProposer, tc.epoch)
+				require.NoError(t, err)
+				root, err := fork.ComputeSigningRoot(block.Block, domain)
+				require.NoError(t, err)
+				var validator solid.Validator
+				if version >= clparams.PQVersion {
+					key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{byte(tc.count), byte(cfg.SlotsPerEpoch)}, 0, 0)
+					require.NoError(t, err)
+					t.Cleanup(key.Close)
+					pubkey, err := key.PublicKey()
+					require.NoError(t, err)
+					validator = solid.NewValidatorPQ()
+					validator.SetPublicKey(state.PadXMSSPubkey(pubkey))
+					sig, err := key.Sign(pq.SigningMessage(root), 0)
+					require.NoError(t, err)
+					block.XMSSSignature = sig[:]
+				} else {
+					key, err := bls.GenerateKey()
+					require.NoError(t, err)
+					validator = solid.NewValidator()
+					validator.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
+					copy(block.Signature[:], key.Sign(root[:]).Bytes())
+				}
+				require.NoError(t, parent.AddValidator(validator, cfg.MaxEffectiveBalance))
+				head := synced_data.NewSyncedDataManager(cfg, true)
+				require.NoError(t, head.OnHeadState(parent))
+				clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+				clock.EXPECT().GetCurrentSlot().Return(slot)
+				fc := mock_services.NewForkChoiceStorageMock(t)
+				fc.AnchorRootVal = block.Block.ParentRoot
+				fc.Headers[fc.AnchorRootVal] = &cltypes.BeaconBlockHeader{Slot: parent.Slot()}
+				fc.StateAtBlockRootVal[fc.AnchorRootVal] = parent
+				service := newBlockService(nil, fc, head, clock, cfg, nil)
+				if tc.want != "" {
+					require.EqualError(t, service.ValidateGossip(t.Context(), block), tc.want)
+					return
+				}
+				encoded, err := block.EncodeSSZ(nil)
+				require.NoError(t, err)
+				decoded, err := service.DecodeGossipMessage("", encoded, version)
+				require.NoError(t, err)
+				require.Equal(t, tc.count, decoded.Block.Body.Attestations.Len())
+				require.NoError(t, service.ValidateGossip(t.Context(), decoded))
+			})
+		}
+	}
 }
 
 func TestValidateGloasBlockBodyLimitsRejectsOversizedOperationAndRequests(t *testing.T) {

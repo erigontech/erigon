@@ -2064,7 +2064,7 @@ func TestRelayBackground_ForwardsAfterIgnore(t *testing.T) {
 	mockClock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(0)).AnyTimes()
 	mockClock.EXPECT().StateVersionByForkDigest(forkDigest).Return(clparams.FuluVersion, nil).AnyTimes()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	beaconConfig := &clparams.BeaconChainConfig{SlotsPerEpoch: 32, SecondsPerSlot: 12}
 	networkConfig := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	msgIDFn := func(pmsg *pb.Message) string { return p2p.MsgID(pmsg, beaconConfig, &networkConfig) }
@@ -2105,7 +2105,7 @@ func TestRelayBackground_ForwardsAfterIgnore(t *testing.T) {
 		false, 0, datasize.ByteSize(1024*1024), datasize.ByteSize(1024*1024), false)
 	defer gm.Close()
 
-	ignored := make(chan []byte, 16)
+	ignored := make(chan []byte, 1)
 	service := &mockService{
 		decodeFunc: func(_ peer.ID, data []byte, _ clparams.StateVersion) (any, error) { return data, nil },
 		processFunc: func(_ context.Context, _ *uint64, msg any) error {
@@ -2120,31 +2120,25 @@ func TestRelayBackground_ForwardsAfterIgnore(t *testing.T) {
 	require.NoError(t, psA.RegisterTopicValidator(topic, validator))
 	require.NoError(t, gm.subscriptions.Add(topic, topicA, validator))
 
+	meshTag := "pubsub:" + topic
 	require.Eventually(t, func() bool {
-		return len(psA.ListPeers(topic)) == 2 && len(psB.ListPeers(topic)) > 0 && len(psC.ListPeers(topic)) > 0
-	}, 5*time.Second, 10*time.Millisecond, "gossip topic never became known to all hosts")
+		return len(psA.ListPeers(topic)) == 2 && len(psB.ListPeers(topic)) > 0 && len(psC.ListPeers(topic)) > 0 &&
+			hostB.ConnManager().IsProtected(hostA.ID(), meshTag) && hostA.ConnManager().IsProtected(hostC.ID(), meshTag)
+	}, 5*time.Second, 10*time.Millisecond, "gossip mesh never formed from B through A to C")
 
-	// B may publish before gossipsub has grafted A into its mesh, so retry
-	// with fresh payloads until A's validator has seen one.
-	var payload []byte
-	require.Eventually(t, func() bool {
-		attempt := []byte("deferred-sidecar-payload-" + strconv.Itoa(int(time.Now().UnixNano())))
-		if err := topicB.Publish(ctx, utils.CompressSnappy(attempt)); err != nil {
-			return false
-		}
-		select {
-		case data := <-ignored:
-			payload = data
-			return true
-		case <-time.After(300 * time.Millisecond):
-			return false
-		}
-	}, 10*time.Second, 10*time.Millisecond, "A never validated a message published by B")
+	payload := []byte("deferred-sidecar-payload")
+	require.NoError(t, topicB.Publish(ctx, utils.CompressSnappy(payload)))
+	select {
+	case data := <-ignored:
+		require.Equal(t, payload, data)
+	case <-time.After(10 * time.Second):
+		t.Fatal("A never validated a message published by B")
+	}
 
 	noMsgCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	_, err := subC.Next(noMsgCtx)
-	require.Error(t, err, "C must not receive the message before A publishes it")
+	require.ErrorIs(t, err, context.DeadlineExceeded, "C must not receive the message before A publishes it")
 
 	require.NoError(t, gm.RelayBackground(forkDigest, topicName, payload, time.Time{}))
 	recvCtx, cancelRecv := context.WithTimeout(ctx, 5*time.Second)

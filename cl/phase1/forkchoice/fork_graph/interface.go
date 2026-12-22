@@ -58,6 +58,7 @@ type ForkGraph interface {
 	GetCurrentJustifiedCheckpoint(blockRoot common.Hash) (solid.Checkpoint, bool)
 	GetFinalizedCheckpoint(blockRoot common.Hash) (solid.Checkpoint, bool)
 	GetSyncCommittees(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, bool)
+	SyncCommitteesWithSource(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, common.Hash, uint64)
 	MarkHeaderAsInvalid(blockRoot common.Hash)
 	IsBlockInvalid(blockRoot common.Hash) bool
 	MarkPayloadUnavailable(blockRoot common.Hash)

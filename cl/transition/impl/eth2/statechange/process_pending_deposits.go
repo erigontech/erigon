@@ -1,6 +1,8 @@
 package statechange
 
 import (
+	"errors"
+
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -8,17 +10,22 @@ import (
 	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/math"
 )
 
 func ProcessPendingDeposits(s abstract.BeaconState) error {
 	defer monitor.ObserveElaspedTime(monitor.ProcessPendingDepositsTime).End()
 
-	var (
-		nextEpoch              = s.Slot()/s.BeaconConfig().SlotsPerEpoch + 1
-		availableForProcessing = s.GetDepositBalanceToConsume() + state.GetActivationExitChurnLimit(s)
-	)
+	nextEpoch := s.Slot()/s.BeaconConfig().SlotsPerEpoch + 1
+	var churnLimit uint64
 	if s.Version() >= clparams.GloasVersion {
-		availableForProcessing = s.GetDepositBalanceToConsume() + state.GetActivationChurnLimit(s)
+		churnLimit = state.GetActivationChurnLimit(s)
+	} else {
+		churnLimit = state.GetActivationExitChurnLimit(s)
+	}
+	availableForProcessing, overflow := math.SafeAdd(s.GetDepositBalanceToConsume(), churnLimit)
+	if overflow {
+		return errors.New("pending deposit churn limit overflow")
 	}
 	var (
 		processAmount       = uint64(0)
@@ -50,7 +57,7 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 		}
 
 		switch {
-		case isValidatorWithdrawn || (s.Version() >= clparams.PQVersion && state.IsLegacyPubkey(d.PubKey)):
+		case isValidatorWithdrawn:
 			// Deposited balance will never become active. Increase balance but do not consume churn
 			if applyErr = applyPendingDeposit(s, d); applyErr != nil {
 				return false
@@ -60,12 +67,17 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 			depositToPostpone = append(depositToPostpone, d)
 		default:
 			// Check if deposit fits in the churn, otherwise, do no more deposit processing in this epoch.
-			isChurnLimitReached = processAmount+d.Amount > availableForProcessing
+			nextAmount, overflow := math.SafeAdd(processAmount, d.Amount)
+			if overflow {
+				applyErr = errors.New("pending deposit amount overflow")
+				return false
+			}
+			isChurnLimitReached = nextAmount > availableForProcessing
 			if isChurnLimitReached {
 				return false
 			}
 			// Consume churn and apply deposit.
-			processAmount += d.Amount
+			processAmount = nextAmount
 			if applyErr = applyPendingDeposit(s, d); applyErr != nil {
 				return false
 			}
@@ -103,13 +115,14 @@ func depositPubkey(s abstract.BeaconState, d *solid.PendingDeposit) common.Bytes
 }
 
 func applyPendingDeposit(s abstract.BeaconState, d *solid.PendingDeposit) error {
-	if s.Version() >= clparams.PQVersion {
-		return applyPendingDepositPQ(s, d)
-	}
-	vindex, exist := s.ValidatorIndexByPubkey(d.PubKey)
+	pubkey := depositPubkey(s, d)
+	vindex, exist := s.ValidatorIndexByPubkey(pubkey)
 	if !exist {
 		if s.Version().IsHezeLineage() && d.WithdrawalCredentials[0] == byte(s.BeaconConfig().BLSWithdrawalPrefixByte) {
 			return nil
+		}
+		if s.Version() >= clparams.PQVersion {
+			return applyPendingDepositPQ(s, d, pubkey)
 		}
 		if valid, _ := IsValidDepositSignature(&cltypes.DepositData{
 			PubKey:                d.PubKey,
@@ -127,11 +140,7 @@ func applyPendingDeposit(s abstract.BeaconState, d *solid.PendingDeposit) error 
 
 // applyPendingDepositPQ adds a new validator without a signature check. A legacy-key validator can never sign, so
 // it is exited at once without consuming exit churn.
-func applyPendingDepositPQ(s abstract.BeaconState, d *solid.PendingDeposit) error {
-	pubkey := depositPubkey(s, d)
-	if vindex, exist := s.ValidatorIndexByPubkey(pubkey); exist {
-		return state.IncreaseBalance(s, vindex, d.Amount)
-	}
+func applyPendingDepositPQ(s abstract.BeaconState, d *solid.PendingDeposit, pubkey common.Bytes48) error {
 	if err := AddValidatorToRegistry(s, pubkey, state.ComputeDepositVrfRoot(d), d.WithdrawalCredentials, d.Amount); err != nil {
 		return err
 	}

@@ -191,6 +191,7 @@ func TestENRSubnetsAtPQ(t *testing.T) {
 			cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = cfg.FuluForkEpoch, cfg.FuluForkEpoch, cfg.FuluForkEpoch+1
 			epoch := cfg.PQForkEpoch - 1
 			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			clock.EXPECT().GenesisTime().Return(uint64(0))
 			clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 { return epoch }).AnyTimes()
 			clock.EXPECT().ForkId().Return(make([]byte, 16), nil).Times(2)
 			clock.EXPECT().NextForkDigest().Return(common.Bytes4{}, nil).Times(2)
@@ -236,6 +237,7 @@ func TestENRUpdateAtPQ(t *testing.T) {
 	cfg := p.cfg.BeaconConfig
 	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = cfg.FuluForkEpoch, cfg.FuluForkEpoch, cfg.FuluForkEpoch+1
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GenesisTime().Return(uint64(0))
 	p.ethClock = clock
 	epoch := cfg.FuluForkEpoch
 	clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 {
@@ -271,6 +273,7 @@ func TestENRWaitCancelled(t *testing.T) {
 	p, _ := newENRTestP2P(t, true)
 	cfg := p.cfg.BeaconConfig
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GenesisTime().Return(uint64(0))
 	p.ethClock = clock
 	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
 	clock.EXPECT().ForkId().Return(make([]byte, 16), nil).AnyTimes()
@@ -322,6 +325,7 @@ func TestENRSyncSubnetAtAltair(t *testing.T) {
 	cfg := p.cfg.BeaconConfig
 	epoch := cfg.AltairForkEpoch - 1
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GenesisTime().Return(uint64(0)).AnyTimes()
 	clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 { return epoch }).AnyTimes()
 	clock.EXPECT().ForkId().Return(make([]byte, 16), nil).Times(2)
 	clock.EXPECT().NextForkDigest().Return(common.Bytes4{}, nil).Times(2)
@@ -462,4 +466,94 @@ func TestSetupENRAdvertisesIPv6QUICPort(t *testing.T) {
 	var port enr.QUIC6
 	require.NoError(t, listener.LocalNode().Node().Load(&port))
 	require.Equal(t, enr.QUIC6(4002), port)
+}
+
+type enrTestClock struct {
+	eth_clock.EthereumClock
+	wait func(uint64) time.Time
+}
+
+func (c enrTestClock) GetSlotTime(slot uint64) time.Time {
+	return c.wait(slot)
+}
+
+func requireENRFork(t *testing.T, p *p2pManager, current, next uint64, version clparams.ConfigForkVersion) {
+	t.Helper()
+	node := p.udpv5.LocalNode().Node()
+	var id [16]byte
+	var nfd common.Bytes4
+	require.NoError(t, node.Load(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, &id)))
+	require.NoError(t, node.Load(enr.WithEntry(p.cfg.NetworkConfig.NfdKey, &nfd)))
+	digest, err := p.ethClock.ComputeForkDigest(current)
+	require.NoError(t, err)
+	require.Equal(t, digest, common.Bytes4(id[:4]))
+	require.Equal(t, uint32(version), binary.BigEndian.Uint32(id[4:8]))
+	require.Equal(t, next, binary.LittleEndian.Uint64(id[8:]))
+	if next == math.MaxUint64 {
+		require.Zero(t, nfd)
+		return
+	}
+	want, err := p.ethClock.ComputeForkDigest(next)
+	require.NoError(t, err)
+	require.NotZero(t, want)
+	require.Equal(t, want, nfd)
+}
+
+func TestENRUpdateAtFarFutureEpoch(t *testing.T) {
+	p, _ := newENRTestP2P(t, false)
+	cfg := p.cfg.BeaconConfig
+	cfg.GloasForkEpoch = cfg.FuluForkEpoch + 1
+	cfg.HezeForkEpoch = cfg.GloasForkEpoch + 1
+	cfg.FarFutureEpoch = cfg.HezeForkEpoch
+	blobEpoch := cfg.HezeForkEpoch + 1
+	cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: blobEpoch, MaxBlobsPerBlock: 15}}
+	cfg.InitializeForkSchedule()
+
+	now := time.Unix(int64(cfg.GloasForkEpoch*cfg.SlotsPerEpoch*cfg.SecondsPerSlot), 0)
+	clock := eth_clock.NewEthereumClockWithNow(0, common.Hash{}, cfg, func() time.Time { return now })
+	p.ethClock = enrTestClock{clock, func(slot uint64) time.Time {
+		current := clock.GetCurrentEpoch()
+		require.Less(t, current, blobEpoch)
+		require.Equal(t, (current+1)*cfg.SlotsPerEpoch, slot)
+		requireENRFork(t, p, current, current+1, cfg.HezeForkVersion)
+		now = clock.GetSlotTime(slot)
+		return now
+	}}
+	require.NoError(t, p.setupENR())
+	p.updateENR(t.Context())
+	requireENRFork(t, p, blobEpoch, math.MaxUint64, cfg.HezeForkVersion)
+}
+
+func TestENRUpdateBeyondClockRange(t *testing.T) {
+	const genesis = 1_000_000
+	for _, tc := range []struct {
+		name  string
+		epoch uint64
+	}{
+		{"slot overflow", 1 << 59},
+		{"seconds overflow", 1 << 57},
+		{"signed timestamp overflow", 1 << 55},
+		{"genesis addition overflow", math.MaxInt64 / 384},
+		{"time overflow", (math.MaxInt64 - genesis) / 384},
+		{"genesis crosses time limit", uint64(math.MaxInt64+time.Time{}.Unix()) / 384},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newENRTestP2P(t, false)
+			cfg := p.cfg.BeaconConfig
+			cfg.FarFutureEpoch = tc.epoch
+			cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: tc.epoch, MaxBlobsPerBlock: 15}}
+			cfg.InitializeForkSchedule()
+			now := time.Unix(genesis+int64(cfg.GloasForkEpoch*cfg.SlotsPerEpoch*cfg.SecondsPerSlot), 0)
+			clock := eth_clock.NewEthereumClockWithNow(genesis, common.Hash{}, cfg, func() time.Time { return now })
+			require.Equal(t, tc.epoch, clock.NextForkEpochIncludeBPO())
+			p.ethClock = enrTestClock{clock, func(slot uint64) time.Time {
+				when := clock.GetSlotTime(slot)
+				t.Fatalf("unrepresentable epoch %d reached slot %d, Unix time %d, before genesis %t", tc.epoch, slot, when.Unix(), when.Before(time.Unix(genesis, 0)))
+				return time.Time{}
+			}}
+			require.NoError(t, p.setupENR())
+			p.updateENR(t.Context())
+			requireENRFork(t, p, cfg.GloasForkEpoch, tc.epoch, cfg.GloasForkVersion)
+		})
+	}
 }

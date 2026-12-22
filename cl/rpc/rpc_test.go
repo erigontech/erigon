@@ -1101,6 +1101,108 @@ func TestMaxRequestPayloadsFallback(t *testing.T) {
 	require.ErrorContains(t, err, "17")
 }
 
+func pqBlockClient(t *testing.T) *BeaconRpcP2P {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+	cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 1, 5
+	cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: 6, MaxBlobsPerBlock: 15}}
+	cfg.InitializeForkSchedule()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{1}, &cfg)
+	return &BeaconRpcP2P{ctx: t.Context(), beaconConfig: &cfg, ethClock: clock}
+}
+
+func TestBeaconBlocksRejectWrongSlotDigest(t *testing.T) {
+	client := pqBlockClient(t)
+	cfg := client.beaconConfig
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
+	block.Block.Slot = 6 * cfg.SlotsPerEpoch
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	stale, err := client.ethClock.ComputeForkDigest(5)
+	require.NoError(t, err)
+	current, err := client.ethClock.ComputeForkDigest(6)
+	require.NoError(t, err)
+	require.NotEqual(t, current, stale)
+	response := encodeChunk(t, stale, block)
+
+	for _, method := range []string{"range", "directed range", "root"} {
+		t.Run(method, func(t *testing.T) {
+			sentinel := &blockResponseSentinel{response: response}
+			client.sentinel = sentinel
+			var blocks []*cltypes.SignedBeaconBlock
+			var err error
+			peer := "directed-peer"
+			switch method {
+			case "range":
+				blocks, peer, err = client.SendBeaconBlocksByRangeReq(t.Context(), block.Block.Slot, 1)
+			case "directed range":
+				blocks, err = client.SendBeaconBlocksByRangeReqToPeer(t.Context(), peer, block.Block.Slot, 1)
+			case "root":
+				blocks, peer, err = client.SendBeaconBlocksByRootReq(t.Context(), [][32]byte{root})
+			}
+			require.ErrorIs(t, err, ErrInvalidResponse)
+			require.ErrorContains(t, err, "fork digest")
+			require.Nil(t, blocks)
+			require.Equal(t, peer, sentinel.bannedPeer)
+			require.Empty(t, sentinel.rewardedPeers)
+		})
+	}
+}
+
+func TestBeaconBlocksByRootChecksRequestedBlocks(t *testing.T) {
+	client := pqBlockClient(t)
+	cfg := client.beaconConfig
+	chunkFor := func(version clparams.StateVersion) ([32]byte, []byte) {
+		epoch := cfg.GetForkEpochByVersion(version)
+		block := cltypes.NewSignedBeaconBlock(cfg, version)
+		block.Block.Slot = epoch * cfg.SlotsPerEpoch
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		digest, err := client.ethClock.ComputeForkDigest(epoch)
+		require.NoError(t, err)
+		return root, encodeChunk(t, digest, block)
+	}
+	gloasRoot, gloas := chunkFor(clparams.GloasVersion)
+	_, heze := chunkFor(clparams.HezeVersion)
+	pqRoot, pq := chunkFor(clparams.PQVersion)
+	roots := [][32]byte{gloasRoot, pqRoot, {1}}
+	for _, tc := range []struct {
+		name  string
+		ask   [][32]byte
+		reply [][]byte
+		valid bool
+	}{
+		{"partial unordered", roots, [][]byte{pq, gloas}, true},
+		{"requested twice", [][32]byte{pqRoot, pqRoot}, [][]byte{pq, pq}, true},
+		{"unrequested", roots, [][]byte{gloas, heze}, false},
+		{"repeated", roots, [][]byte{pq, pq}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sentinel := &blockResponseSentinel{response: bytes.Join(tc.reply, []byte{0})}
+			client.sentinel = sentinel
+			blocks, peer, err := client.SendBeaconBlocksByRootReq(t.Context(), tc.ask)
+			if tc.valid {
+				require.NoError(t, err)
+				require.Len(t, blocks, 2)
+				require.Equal(t, clparams.PQVersion, blocks[0].Version())
+				second, err := blocks[1].Block.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, tc.ask[0], second)
+				require.Empty(t, sentinel.bannedPeer)
+				require.Empty(t, sentinel.softBannedPeer)
+				require.Equal(t, []string{peer}, sentinel.rewardedPeers)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidResponse)
+			require.Nil(t, blocks)
+			require.Equal(t, peer, sentinel.softBannedPeer)
+			require.Empty(t, sentinel.rewardedPeers)
+		})
+	}
+}
+
 func TestSendBeaconBlocksByRangeReqRejectsForkSchemaSlotMismatch(t *testing.T) {
 	cfg := mainnetConfigGloasBeforeHeze()
 	cfg.InitializeForkSchedule()
@@ -1133,7 +1235,7 @@ func TestSendBeaconBlocksByRangeReqRejectsForkSchemaSlotMismatch(t *testing.T) {
 }
 
 func TestBeaconBlocksByRangeResponseSlots(t *testing.T) {
-	client, digest := testClient(t, clparams.FuluVersion)
+	client, _ := testClient(t, clparams.FuluVersion)
 	start := client.beaconConfig.FuluForkEpoch*client.beaconConfig.SlotsPerEpoch + 1
 	const count = 3
 	for _, tc := range []struct {
@@ -1157,6 +1259,8 @@ func TestBeaconBlocksByRangeResponseSlots(t *testing.T) {
 				}
 				block := cltypes.NewSignedBeaconBlock(client.beaconConfig, clparams.FuluVersion)
 				block.Block.Slot = slot
+				digest, err := client.ethClock.ComputeForkDigest(slot / client.beaconConfig.SlotsPerEpoch)
+				require.NoError(t, err)
 				require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
 			}
 			sentinel := &blockResponseSentinel{response: response.Bytes()}

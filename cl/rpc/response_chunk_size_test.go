@@ -15,6 +15,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/ssz"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -34,9 +35,74 @@ func testClient(t *testing.T, fork clparams.StateVersion) (*BeaconRpcP2P, common
 
 func zeroChunk(t *testing.T, digest common.Bytes4, size int) []byte {
 	t.Helper()
+	return encodeChunk(t, digest, rawSSZBytes(make([]byte, size)))
+}
+
+func encodeChunk(t *testing.T, digest common.Bytes4, value ssz.Marshaler) []byte {
+	t.Helper()
 	var response bytes.Buffer
-	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, rawSSZBytes(make([]byte, size)), digest[:]...))
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, value, digest[:]...))
 	return response.Bytes()
+}
+
+func TestBeaconBlocksByRangePQChunkLimits(t *testing.T) {
+	client := pqBlockClient(t)
+	cfg := client.beaconConfig
+	slot := cfg.PQForkEpoch * cfg.SlotsPerEpoch
+	heze := cltypes.NewSignedBeaconBlock(cfg, clparams.HezeVersion)
+	heze.Block.Slot = slot - 1
+	hezeDigest, err := client.ethClock.ComputeForkDigest(cfg.PQForkEpoch - 1)
+	require.NoError(t, err)
+	pq := cltypes.NewSignedBeaconBlock(cfg, clparams.PQVersion)
+	pq.Block.Slot = slot
+	pq.Block.ParentRoot, err = heze.Block.HashSSZ()
+	require.NoError(t, err)
+	pqDigest, err := client.ethClock.ComputeForkDigest(cfg.PQForkEpoch)
+	require.NoError(t, err)
+	proof := bytes.Repeat([]byte{1}, int(cfg.MaxStarkProofSize))
+	require.NoError(t, pq.Block.Body.Proof.SetBytes(proof))
+	raw, err := pq.EncodeSSZ(nil)
+	require.NoError(t, err)
+	offset := binary.LittleEndian.Uint32(raw)
+	padded := slices.Insert(bytes.Clone(raw), int(offset), 0)
+	binary.LittleEndian.PutUint32(padded, offset+1)
+	hezeChunk := encodeChunk(t, hezeDigest, heze)
+	valid := encodeChunk(t, pqDigest, rawSSZBytes(raw))
+	oversize := binary.AppendUvarint(pqDigest[:], clparams.MaxPayloadSize+1)
+
+	for _, tc := range []struct {
+		name    string
+		chunk   []byte
+		wantErr error
+		ban     bool
+	}{
+		{"maximum proof", valid, nil, false},
+		{"oversize proof", encodeChunk(t, pqDigest, rawSSZBytes(append(raw, 0))), ssz.ErrTooBigList, true},
+		{"padding before block", encodeChunk(t, pqDigest, rawSSZBytes(padded)), ssz.ErrFirstOffset, true},
+		{"oversize chunk", oversize, errChunkTooLarge, true},
+		{"truncated chunk", valid[:len(valid)-1], ErrInvalidResponse, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sentinel := &blockResponseSentinel{response: bytes.Join([][]byte{hezeChunk, tc.chunk}, []byte{0})}
+			client.sentinel = sentinel
+			blocks, peer, err := client.SendBeaconBlocksByRangeReq(t.Context(), slot-1, 2)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.ban, peer == sentinel.bannedPeer)
+			if !tc.ban {
+				require.Empty(t, sentinel.bannedPeer)
+				require.Empty(t, sentinel.softBannedPeer)
+			}
+			if tc.wantErr != nil {
+				require.Nil(t, blocks)
+				require.Empty(t, sentinel.rewardedPeers)
+				return
+			}
+			require.Len(t, blocks, 2)
+			require.Equal(t, clparams.HezeVersion, blocks[0].Version())
+			require.Equal(t, clparams.PQVersion, blocks[1].Version())
+			require.Equal(t, proof, blocks[1].Block.Body.Proof.Bytes())
+		})
+	}
 }
 
 func TestParseResponseDataBoundsEachChunkByItemSize(t *testing.T) {

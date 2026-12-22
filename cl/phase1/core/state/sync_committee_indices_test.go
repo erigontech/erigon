@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 )
@@ -64,6 +65,22 @@ func requireCommitteeIndices(t *testing.T, s *CachingBeaconState, want []uint64)
 	got, err := s.CurrentSyncCommitteeIndices()
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+}
+
+func TestCurrentSyncCommitteeIndicesDisabled(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			s := syncCommitteeTestState(t)
+			s.SetVersion(clparams.HezeVersion)
+			require.NoError(t, s.SetCurrentSyncCommittee(syncCommitteeOf(common.Bytes48{1}, syncCommitteeMembers...)))
+			requireCommitteeIndices(t, s, syncCommitteeMembers)
+
+			s.SetVersion(version)
+			indices, err := s.CurrentSyncCommitteeIndices()
+			require.ErrorIs(t, err, ErrSyncCommitteeNotInState, "got indices %v", indices)
+			require.Nil(t, indices)
+		})
+	}
 }
 
 func TestCurrentSyncCommitteeIndicesReusedUntilCommitteeChanges(t *testing.T) {
