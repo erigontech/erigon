@@ -202,10 +202,11 @@ func TestAggregateAndProofInvalidEpoch(t *testing.T) {
 	require.NoError(t, sd.OnHeadState(s))
 	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
 	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*32] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+	fcu.HeadLacksTargetShuffling = true
 	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
 	agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Epoch = 999999
 	err := aggService.ProcessMessage(context.Background(), nil, agg)
-	require.ErrorContains(t, err, "invalid target epoch in aggregate and proof")
+	require.ErrorContains(t, err, "invalid target epoch in aggregate and proof", "the target epoch is checked before the committee is computed")
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
@@ -435,9 +436,10 @@ func TestAggregateAndProofSeenAggregatorUnknownBlockIsIgnoredWithoutQueue(t *tes
 
 func TestAggregateAndProofUnseenAggregatorWithExpiredTargetIsRejected(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
-	service, sd, _ := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
+	service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
 	require.NoError(t, sd.OnHeadState(s))
 	message := agg.SignedAggregateAndProof.Message
+	fcu.Headers[message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
 	epoch := message.Aggregate.Data.Target.Epoch
 	data, bits := distinctAggregateBits()
 	addErr := service.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{epoch: epoch, index: message.AggregatorIndex + 1}, common.Hash{0x81}, data, bits, false)
@@ -446,6 +448,67 @@ func TestAggregateAndProofUnseenAggregatorWithExpiredTargetIsRejected(t *testing
 
 	err := service.ProcessMessage(context.Background(), nil, agg)
 	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
+}
+
+func TestAggregateAndProofUnknownBlockIsIgnoredBeforeTargetEpochCheck(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.FuluVersion, clparams.GloasVersion} {
+		for _, tc := range []struct {
+			name          string
+			immediate     bool
+			previousEpoch bool
+			targetDelta   int64
+			queued        int
+		}{
+			{name: "gossip, matching target epoch", queued: 1},
+			{name: "gossip, matching target epoch in the previous epoch", previousEpoch: true, queued: 1},
+			{name: "gossip, target epoch too new", targetDelta: 1},
+			{name: "gossip, target epoch too old", targetDelta: -1},
+			{name: "api, matching target epoch", immediate: true},
+			{name: "api, target epoch too new", immediate: true, targetDelta: 1},
+		} {
+			t.Run(version.String()+" "+tc.name, func(t *testing.T) {
+				cfg := forkBoundaryConfig(version)
+				agg, s := getAggregateAndProofAndStateForVersion(t, version)
+				agg.ImmediateProcess = tc.immediate
+				service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &cfg)
+				require.NoError(t, sd.OnHeadState(s))
+				data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+				if tc.previousEpoch {
+					data.Slot = data.Target.Epoch*cfg.SlotsPerEpoch - 1
+					data.Target.Epoch--
+				}
+				data.Target.Epoch = uint64(int64(data.Target.Epoch) + tc.targetDelta)
+				impl := service.(*aggregateAndProofServiceImpl)
+				digest, err := impl.ethClock.ComputeForkDigest(data.Slot / cfg.SlotsPerEpoch)
+				require.NoError(t, err)
+				agg.SetTopicForkDigest(digest)
+
+				err = service.ProcessMessage(t.Context(), nil, agg)
+				require.ErrorIs(t, err, ErrIgnore)
+				require.ErrorIs(t, err, ErrBlockNotSeen)
+				require.Equal(t, tc.queued, impl.awaitingBlock.replays)
+
+				if tc.targetDelta != 0 {
+					fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+					err = service.ProcessMessage(t.Context(), nil, agg)
+					require.EqualError(t, err, "invalid target epoch in aggregate and proof")
+				}
+			})
+		}
+	}
+}
+
+func TestAggregateAndProofWrongTargetEpochForInvalidBlockIsRejected(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
+	require.NoError(t, sd.OnHeadState(s))
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	fcu.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, agg), ErrBlockNotSeen)
+
+	data.Target.Epoch++
+	require.EqualError(t, service.ProcessMessage(t.Context(), nil, agg), "invalid target epoch in aggregate and proof")
 }
 
 func coveringAggregatePair(t *testing.T, firstBits, secondBits []byte) (AggregateAndProofService, *SignedAggregateAndProofForGossip, *SignedAggregateAndProofForGossip) {
