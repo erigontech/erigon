@@ -183,7 +183,7 @@ func (s *syncContributionService) ProcessMessage(ctx context.Context, subnet *ui
 // the pool.
 func (s *syncContributionService) checkContribution(signedContribution *SignedContributionAndProofForGossip) (*AggregateVerificationData, bool, error) {
 	var aggregateVerificationData *AggregateVerificationData
-	var addToPool bool
+	addToPool := signedContribution.ImmediateVerification
 
 	contributionAndProof := signedContribution.SignedContributionAndProof.Message
 	selectionProof := contributionAndProof.SelectionProof
@@ -243,14 +243,14 @@ func (s *syncContributionService) checkContribution(signedContribution *SignedCo
 			return errors.New("aggregator's validator index is not in subcommittee")
 		}
 
-		// Contributions added with AddSyncContribution are only read to build a block, and only a sync committee message
-		// prunes them.
-		addToPool = signedContribution.ImmediateVerification || s.isLocalValidatorProposer(headState)
-
 		// [IGNORE] The sync committee contribution is the first valid contribution received for the aggregator with index contribution_and_proof.aggregator_index for the slot contribution.slot and subcommittee index contribution.subcommittee_index (this requires maintaining a cache of size SYNC_COMMITTEE_SIZE for this topic that can be flushed after each slot).
 		if verified, seen := s.seenSyncCommitteeContributions.Peek(contributionKey(contributionAndProof)); seen {
 			return duplicateContribution(signedContribution, verified)
 		}
+
+		// Contributions added with AddSyncContribution are only read to build a block, and only a sync committee message
+		// prunes them.
+		addToPool = addToPool || s.isLocalValidatorProposer(headState)
 
 		aggregateVerificationData, err = s.GetSignaturesOnContributionSignatures(headState, contributionAndProof, signedContribution, subcommiteePubsKeys)
 		if err != nil {
