@@ -45,17 +45,13 @@ func (b *EpochProcessing) Run(t *testing.T, root fs.FS, c spectest.TestCase) (er
 	require.NoError(t, err)
 	freezeSibling(t, testState)
 
-	var expectedError bool
 	expectedState, err := spectest.ReadBeaconState(root, c.Version(), spectest.PostSsz)
 	if os.IsNotExist(err) {
-		expectedError = true
-		err = nil
+		require.Error(t, b.Fn(testState))
+		return nil
 	}
 	require.NoError(t, err)
 	if err := b.Fn(testState); err != nil {
-		if expectedError {
-			return nil
-		}
 		return err
 	}
 
