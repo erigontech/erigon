@@ -989,6 +989,77 @@ func TestBlindedBeaconBodySetVersion(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestBlindedBeaconBodySetVersionWithSlashing(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxAttestations = 64
+	full := NewBeaconBody(&cfg, clparams.ElectraVersion)
+	full.AttesterSlashings.Append(configuredSlashing(full.Version, &cfg, 1))
+	original, err := full.AttesterSlashings.Get(0).HashSSZ()
+	require.NoError(t, err)
+	body, err := full.BlindedWithHeader(NewEth1Header(full.Version))
+	require.NoError(t, err)
+	body.SetVersion(clparams.DenebVersion)
+	after, err := full.AttesterSlashings.Get(0).HashSSZ()
+	require.NoError(t, err)
+	assert.Equal(t, original, after)
+
+	fresh := NewBlindedBeaconBody(&cfg, clparams.DenebVersion)
+	fresh.AttesterSlashings.Append(configuredSlashing(fresh.Version, &cfg, 1))
+	encoded, err := fresh.EncodeSSZ(nil)
+	require.NoError(t, err)
+	got, err := body.EncodeSSZ(nil)
+	require.NoError(t, err)
+	assert.Equal(t, encoded, got)
+	want, err := fresh.HashSSZ()
+	require.NoError(t, err)
+	decoded := NewBlindedBeaconBody(&cfg, clparams.ElectraVersion)
+	require.NoError(t, decoded.DecodeSSZ(encoded, int(fresh.Version)))
+	for _, candidate := range []*BlindedBeaconBody{fresh, body, decoded} {
+		assert.Equal(t, int(cfg.MaxAttestations), candidate.Attestations.Cap())
+		root, err := candidate.HashSSZ()
+		require.NoError(t, err)
+		assert.Equal(t, want, root)
+	}
+}
+
+func TestBlindedBeaconBodyDecodeAfterSetVersion(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	body := NewBlindedBeaconBody(cfg, clparams.ElectraVersion)
+	body.Deposits.Append(&Deposit{Proof: solid.NewHashVector(DepositProofLength), Data: &DepositData{}})
+	body.SetVersion(clparams.DenebVersion)
+	encoded, err := NewBlindedBeaconBody(cfg, body.Version).EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, body.DecodeSSZ(encoded, int(body.Version)))
+	require.Zero(t, body.Deposits.Len())
+}
+
+func TestDenebBodyJSONOmitsPreallocatedRequests(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	full := NewBeaconBody(cfg, clparams.DenebVersion)
+	full.ExecutionRequests = NewExecutionRequestsWithVersion(cfg, full.Version)
+	blinded, err := full.BlindedWithHeader(NewEth1Header(full.Version))
+	require.NoError(t, err)
+	for _, body := range []solid.EncodableHashableSSZ{full, blinded} {
+		_, err := body.HashSSZ()
+		require.NoError(t, err)
+		data, err := json.Marshal(body)
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), `"execution_requests"`)
+	}
+}
+
+func TestDenebHeaderJSONRoundTrip(t *testing.T) {
+	header := NewEth1Header(clparams.DenebVersion)
+	header.ExcessBlobGas = 42
+	data, err := json.Marshal(header)
+	require.NoError(t, err)
+	var decoded Eth1Header
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	got, err := json.Marshal(&decoded)
+	require.NoError(t, err)
+	require.JSONEq(t, string(data), string(got))
+}
+
 func TestBeaconBodyReusedGloasReceiverDecodesFuluDeposits(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	fulu := NewBeaconBody(cfg, clparams.FuluVersion)

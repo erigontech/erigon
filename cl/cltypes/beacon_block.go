@@ -849,6 +849,9 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 	if body.Version < clparams.DenebVersion {
 		body.BlobKzgCommitments = nil
 	}
+	if body.Version < clparams.ElectraVersion {
+		body.ExecutionRequests = nil
+	}
 	b = &body
 	type plain BeaconBody
 	if !b.Version.IsHezeLineage() {

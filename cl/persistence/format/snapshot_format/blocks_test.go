@@ -164,11 +164,18 @@ func TestSnapshotBlockJSONForkFields(t *testing.T) {
 					checkField(execution, withdrawals, version >= clparams.CapellaVersion)
 					checkField(execution, "blob_gas_used", version >= clparams.DenebVersion)
 					checkField(execution, "excess_blob_gas", version >= clparams.DenebVersion)
+					if version == clparams.DenebVersion {
+						require.Equal(t, `"0"`, string(execution["blob_gas_used"]))
+						require.Equal(t, `"42"`, string(execution["excess_blob_gas"]))
+					}
 				}
 			}
 			var buf bytes.Buffer
 			source := cltypes.NewSignedBeaconBlock(cfg, version)
 			reader := snapshot_format.MockBlockReader{Block: source.Block.Body.ExecutionPayload}
+			if version == clparams.DenebVersion {
+				reader.Block.ExcessBlobGas = 42
+			}
 			if version >= clparams.BellatrixVersion && version < clparams.GloasVersion {
 				reader.Block.BlockHash[0] = 1
 			}

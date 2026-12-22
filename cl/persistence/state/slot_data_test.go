@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -392,7 +393,9 @@ func TestValidateSlotDataWordRejectsMalformedFrames(t *testing.T) {
 	t.Run("truncated payload", func(t *testing.T) {
 		raw := encode(t, clparams.ElectraVersion)
 		reject(t, raw[:len(raw)-1])
-		require.Error(t, (&SlotData{}).Deserialize(bytes.NewReader(raw[:len(raw)-1])))
+		require.ErrorIs(t, (&SlotData{}).Deserialize(bytes.NewReader(raw[:len(raw)-1])), io.ErrUnexpectedEOF)
+		require.ErrorIs(t, (&SlotData{}).Deserialize(bytes.NewReader(raw[:9])), io.ErrUnexpectedEOF)
+		require.ErrorIs(t, (&SlotData{}).Deserialize(bytes.NewReader(nil)), io.EOF)
 	})
 	t.Run("trailing bytes", func(t *testing.T) {
 		raw := append(encode(t, clparams.ElectraVersion), 0)
@@ -501,7 +504,7 @@ func TestValidateSlotDataWordChecksLegacyQueueOffsets(t *testing.T) {
 	row, err := ReadSlotData(func(string, []byte) ([]byte, error) { return raw, nil }, 0)
 	require.NoError(t, err)
 	require.EqualValues(t, 42, row.ValidatorLength)
-	require.Error(t, (&SlotData{}).Deserialize(bytes.NewReader(raw[:len(raw)-1])))
+	require.ErrorIs(t, (&SlotData{}).Deserialize(bytes.NewReader(raw[:len(raw)-1])), io.ErrUnexpectedEOF)
 
 	invalid := bytes.Clone(raw)
 	offset := len(encodeElectraSlotDataWord(t, false))
@@ -510,6 +513,13 @@ func TestValidateSlotDataWordChecksLegacyQueueOffsets(t *testing.T) {
 	reader := bytes.NewReader(invalid)
 	require.Error(t, (&SlotData{}).Deserialize(reader))
 	require.Equal(t, offset+12, len(invalid)-reader.Len())
+
+	invalid = bytes.Clone(raw)
+	binary.LittleEndian.PutUint32(invalid[offset+4:], binary.LittleEndian.Uint32(invalid[offset:])+8)
+	require.Error(t, ValidateSlotDataWord(invalid))
+	_, err = ReadSlotData(func(string, []byte) ([]byte, error) { return invalid, nil }, 0)
+	require.Error(t, err)
+	require.Error(t, (&SlotData{}).Deserialize(bytes.NewReader(invalid)))
 
 	invalid = raw[:len(raw)-1]
 	binary.BigEndian.PutUint64(invalid[1:9], uint64(len(invalid)-9))

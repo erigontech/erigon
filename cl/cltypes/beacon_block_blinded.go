@@ -252,38 +252,9 @@ type BlindedBeaconBody struct {
 }
 
 func NewBlindedBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparams.StateVersion) *BlindedBeaconBody {
-	var (
-		maxAttSlashing    = MaxAttesterSlashings
-		maxAttestation    = MaxAttestations
-		executionRequests *ExecutionRequests
-	)
-	if version.AfterOrEqual(clparams.ElectraVersion) {
-		maxAttSlashing = MaxAttesterSlashingsElectra
-		maxAttestation = MaxAttestationsElectra
-		executionRequests = NewExecutionRequestsWithVersion(beaconCfg, version)
-	}
-
-	var aggregate *SyncAggregate
-	if version.HasSyncCommittee() {
-		aggregate = newSyncAggregateForConfig(beaconCfg)
-	}
-	return &BlindedBeaconBody{
-		RandaoReveal:       common.Bytes96{},
-		Eth1Data:           NewEth1Data(),
-		Graffiti:           common.Hash{},
-		ProposerSlashings:  solid.NewStaticListSSZ[*ProposerSlashing](MaxProposerSlashings, 416),
-		AttesterSlashings:  solid.NewDynamicListSSZ[*AttesterSlashing](maxAttSlashing),
-		Attestations:       solid.NewDynamicListSSZ[*solid.Attestation](maxAttestation),
-		Deposits:           solid.NewStaticListSSZ[*Deposit](MaxDeposits, 1240),
-		VoluntaryExits:     solid.NewStaticListSSZ[*SignedVoluntaryExit](MaxVoluntaryExits, 112),
-		SyncAggregate:      aggregate,
-		ExecutionPayload:   NewEth1Header(version),
-		ExecutionChanges:   solid.NewStaticListSSZ[*SignedBLSToExecutionChange](MaxExecutionChanges, 172),
-		BlobKzgCommitments: solid.NewStaticListSSZ[*KZGCommitment](int(beaconCfg.MaxBlobCommittmentsPerBlock), 48),
-		ExecutionRequests:  executionRequests,
-		Version:            version,
-		beaconCfg:          beaconCfg,
-	}
+	body := &BlindedBeaconBody{Version: version, beaconCfg: beaconCfg}
+	body.ensureNilFields()
+	return body
 }
 
 func (b *BlindedBeaconBody) MarshalJSON() ([]byte, error) {
@@ -300,6 +271,9 @@ func (b *BlindedBeaconBody) MarshalJSON() ([]byte, error) {
 	}
 	if body.Version < clparams.DenebVersion {
 		body.BlobKzgCommitments = nil
+	}
+	if body.Version < clparams.ElectraVersion {
+		body.ExecutionRequests = nil
 	}
 	return json.Marshal((*bodyJSON)(&body))
 }
@@ -332,27 +306,45 @@ func (b *BlindedBeaconBody) UnmarshalJSON(buf []byte) error {
 	})
 }
 
-func withListLimit[T solid.EncodableHashableSSZ](list *solid.ListSSZ[T], limit int) *solid.ListSSZ[T] {
-	if list == nil || list.Cap() == limit {
-		return list
+func (b *BlindedBeaconBody) resetAttesterLists(version clparams.StateVersion) {
+	limits := beaconBodyLimitsForConfig(b.beaconCfg, version)
+	copyIndexed := func(src *IndexedAttestation) *IndexedAttestation {
+		dst := NewIndexedAttestationWithConfig(version, b.beaconCfg)
+		src.AttestingIndices.CopyTo(dst.AttestingIndices)
+		dst.Data, dst.Signature = src.Data, src.Signature
+		return dst
 	}
-	updated := solid.NewDynamicListSSZ[T](limit)
-	for i := range list.Len() {
-		updated.Append(list.Get(i))
+	slashings := solid.NewDynamicListSSZ[*AttesterSlashing](limits.attesterSlashings)
+	if b.AttesterSlashings != nil {
+		for i := range b.AttesterSlashings.Len() {
+			s := b.AttesterSlashings.Get(i)
+			slashings.Append(&AttesterSlashing{Attestation_1: copyIndexed(s.Attestation_1), Attestation_2: copyIndexed(s.Attestation_2)})
+		}
 	}
-	return updated
+	b.AttesterSlashings = slashings
+	attestations := solid.NewDynamicListSSZ[*solid.Attestation](limits.attestations)
+	if b.Attestations != nil {
+		for i := range b.Attestations.Len() {
+			attestations.Append(b.Attestations.Get(i))
+		}
+	}
+	b.Attestations = attestations
 }
 
 func (b *BlindedBeaconBody) SetVersion(version clparams.StateVersion) *BlindedBeaconBody {
 	if b.Version.AfterOrEqual(clparams.ElectraVersion) != version.AfterOrEqual(clparams.ElectraVersion) {
-		limits := beaconBodyLimitsForConfig(b.beaconCfg, version)
-		b.AttesterSlashings = withListLimit(b.AttesterSlashings, limits.attesterSlashings)
-		b.Attestations = withListLimit(b.Attestations, limits.attestations)
+		b.resetAttesterLists(version)
 		if version < clparams.ElectraVersion {
 			b.ExecutionRequests = nil
 		} else if b.ExecutionRequests == nil && b.beaconCfg != nil {
 			b.ExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, version)
 		}
+	} else if b.AttesterSlashings != nil {
+		b.AttesterSlashings.Range(func(index int, slashing *AttesterSlashing, _ int) bool {
+			slashing.SetVersionWithConfig(version, b.beaconCfg)
+			b.AttesterSlashings.Set(index, slashing)
+			return true
+		})
 	}
 	b.Version = version
 	if b.ExecutionPayload == nil {
@@ -360,26 +352,12 @@ func (b *BlindedBeaconBody) SetVersion(version clparams.StateVersion) *BlindedBe
 	} else {
 		b.ExecutionPayload.SetVersion(version)
 	}
-	if b.AttesterSlashings != nil {
-		b.AttesterSlashings.Range(func(index int, slashing *AttesterSlashing, _ int) bool {
-			slashing.SetVersionWithConfig(version, b.beaconCfg)
-			b.AttesterSlashings.Set(index, slashing)
-			return true
-		})
-	}
 	return b
 }
 
 // ensureNilFields initializes any nil fields required for SSZ encoding/hashing.
 func (b *BlindedBeaconBody) ensureNilFields() {
-	var (
-		maxAttSlashing = MaxAttesterSlashings
-		maxAttestation = MaxAttestations
-	)
-	if b.Version.AfterOrEqual(clparams.ElectraVersion) {
-		maxAttSlashing = MaxAttesterSlashingsElectra
-		maxAttestation = MaxAttestationsElectra
-	}
+	limits := beaconBodyLimitsForConfig(b.beaconCfg, b.Version)
 	if b.Eth1Data == nil {
 		b.Eth1Data = &Eth1Data{}
 	}
@@ -390,29 +368,28 @@ func (b *BlindedBeaconBody) ensureNilFields() {
 		b.ExecutionPayload = NewEth1Header(b.Version)
 	}
 	if b.ProposerSlashings == nil {
-		b.ProposerSlashings = solid.NewStaticListSSZ[*ProposerSlashing](MaxProposerSlashings, 416)
+		b.ProposerSlashings = solid.NewStaticListSSZ[*ProposerSlashing](limits.proposerSlashings, 416)
 	}
 	if b.AttesterSlashings == nil {
-		b.AttesterSlashings = solid.NewDynamicListSSZ[*AttesterSlashing](maxAttSlashing)
+		b.AttesterSlashings = solid.NewDynamicListSSZ[*AttesterSlashing](limits.attesterSlashings)
 	}
 	if b.Attestations == nil {
-		b.Attestations = solid.NewDynamicListSSZ[*solid.Attestation](maxAttestation)
+		b.Attestations = solid.NewDynamicListSSZ[*solid.Attestation](limits.attestations)
 	}
 	if b.Deposits == nil {
-		b.Deposits = solid.NewStaticListSSZ[*Deposit](MaxDeposits, 1240)
+		b.Deposits = solid.NewStaticListSSZ[*Deposit](limits.deposits, 1240)
 	}
 	if b.VoluntaryExits == nil {
-		b.VoluntaryExits = solid.NewStaticListSSZ[*SignedVoluntaryExit](MaxVoluntaryExits, 112)
+		b.VoluntaryExits = solid.NewStaticListSSZ[*SignedVoluntaryExit](limits.voluntaryExits, 112)
 	}
 	if b.ExecutionChanges == nil {
-		b.ExecutionChanges = solid.NewStaticListSSZ[*SignedBLSToExecutionChange](MaxExecutionChanges, 172)
+		b.ExecutionChanges = solid.NewStaticListSSZ[*SignedBLSToExecutionChange](limits.executionChanges, 172)
 	}
 	if b.BlobKzgCommitments == nil {
-		maxBlobCommitments := MaxBlobsCommittmentsPerBlock
-		if b.beaconCfg != nil && b.beaconCfg.MaxBlobCommittmentsPerBlock > 0 {
-			maxBlobCommitments = int(b.beaconCfg.MaxBlobCommittmentsPerBlock)
-		}
-		b.BlobKzgCommitments = solid.NewStaticListSSZ[*KZGCommitment](maxBlobCommitments, 48)
+		b.BlobKzgCommitments = solid.NewStaticListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(b.beaconCfg), 48)
+	}
+	if b.Version.AfterOrEqual(clparams.ElectraVersion) && b.ExecutionRequests == nil && b.beaconCfg != nil {
+		b.ExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, b.Version)
 	}
 }
 
@@ -449,16 +426,9 @@ func (b *BlindedBeaconBody) EncodingSizeSSZ() (size int) {
 func (b *BlindedBeaconBody) DecodeSSZ(buf []byte, version int) error {
 	if v := clparams.StateVersion(version); v != b.Version {
 		*b = BlindedBeaconBody{Version: v, beaconCfg: b.beaconCfg}
-		if v.AfterOrEqual(clparams.ElectraVersion) && b.beaconCfg != nil {
-			b.ExecutionRequests = NewExecutionRequestsWithVersion(b.beaconCfg, v)
-		}
 	}
-
-	if len(buf) < b.EncodingSizeSSZ() {
-		return fmt.Errorf("[BeaconBody] err: %w", ssz.ErrLowBufferSize)
-	}
-
 	b.ExecutionPayload = NewEth1Header(b.Version)
+	b.ensureNilFields()
 
 	if err := ssz2.UnmarshalSSZ(buf, version, slashingDecodeSchema(b.getSchema(false), b.beaconCfg)...); err != nil {
 		return err

@@ -18,6 +18,7 @@ package state_accessors
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -120,6 +121,9 @@ func (m *SlotData) Deserialize(r io.Reader) error {
 	}
 	buf := make([]byte, prefix)
 	if _, err := io.ReadFull(r, buf); err != nil {
+		if errors.Is(err, io.EOF) {
+			return io.ErrUnexpectedEOF
+		}
 		return err
 	}
 	if err := validateSlotDataQueues(buf, slotDataPayloadSizes[version], length); err != nil {
@@ -127,6 +131,9 @@ func (m *SlotData) Deserialize(r io.Reader) error {
 	}
 	if length > prefix {
 		if _, err := io.CopyN(io.Discard, r, int64(length-prefix)); err != nil {
+			if errors.Is(err, io.EOF) {
+				return io.ErrUnexpectedEOF
+			}
 			return err
 		}
 	}

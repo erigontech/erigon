@@ -199,10 +199,10 @@ func (h *Eth1Header) MarshalJSON() ([]byte, error) {
 		BlockHash:        h.BlockHash,
 		TransactionsRoot: h.TransactionsRoot,
 	}
-	if h.version >= clparams.CapellaVersion {
+	if h.version == 0 || h.version >= clparams.CapellaVersion {
 		base.WithdrawalsRoot = &h.WithdrawalsRoot
 	}
-	if h.version >= clparams.DenebVersion {
+	if h.version == 0 || h.version >= clparams.DenebVersion {
 		base.BlobGasUsed = &h.BlobGasUsed
 		base.ExcessBlobGas = &h.ExcessBlobGas
 	}
