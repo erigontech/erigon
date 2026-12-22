@@ -50,7 +50,7 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 		}
 
 		switch {
-		case isValidatorWithdrawn || (s.Version() >= clparams.PQVersion && state.IsLegacyPubkey(d.PubKey)):
+		case isValidatorWithdrawn:
 			// Deposited balance will never become active. Increase balance but do not consume churn
 			if applyErr = applyPendingDeposit(s, d); applyErr != nil {
 				return false
@@ -103,13 +103,14 @@ func depositPubkey(s abstract.BeaconState, d *solid.PendingDeposit) common.Bytes
 }
 
 func applyPendingDeposit(s abstract.BeaconState, d *solid.PendingDeposit) error {
-	if s.Version() >= clparams.PQVersion {
-		return applyPendingDepositPQ(s, d)
-	}
-	vindex, exist := s.ValidatorIndexByPubkey(d.PubKey)
+	pubkey := depositPubkey(s, d)
+	vindex, exist := s.ValidatorIndexByPubkey(pubkey)
 	if !exist {
 		if s.Version().IsHezeLineage() && d.WithdrawalCredentials[0] == byte(s.BeaconConfig().BLSWithdrawalPrefixByte) {
 			return nil
+		}
+		if s.Version() >= clparams.PQVersion {
+			return applyPendingDepositPQ(s, d, pubkey)
 		}
 		if valid, _ := IsValidDepositSignature(&cltypes.DepositData{
 			PubKey:                d.PubKey,
@@ -127,11 +128,7 @@ func applyPendingDeposit(s abstract.BeaconState, d *solid.PendingDeposit) error 
 
 // applyPendingDepositPQ adds a new validator without a signature check. A legacy-key validator can never sign, so
 // it is exited at once without consuming exit churn.
-func applyPendingDepositPQ(s abstract.BeaconState, d *solid.PendingDeposit) error {
-	pubkey := depositPubkey(s, d)
-	if vindex, exist := s.ValidatorIndexByPubkey(pubkey); exist {
-		return state.IncreaseBalance(s, vindex, d.Amount)
-	}
+func applyPendingDepositPQ(s abstract.BeaconState, d *solid.PendingDeposit, pubkey common.Bytes48) error {
 	if err := AddValidatorToRegistry(s, pubkey, state.ComputeDepositVrfRoot(d), d.WithdrawalCredentials, d.Amount); err != nil {
 		return err
 	}
