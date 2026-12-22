@@ -42,6 +42,7 @@ const (
 	changeActivationEligibilityEpoch
 	changeSlashed
 	addValidatorPQ
+	changeMaxEffectiveBalance
 )
 
 type StateEvents struct {
@@ -120,6 +121,14 @@ func (se *StateEvents) ChangeSlashed(validatorIndex uint64, slashed bool) {
 	}
 }
 
+func (se *StateEvents) ChangeMaxEffectiveBalance(validatorIndex uint64, maxEffectiveBalance uint64) {
+	se.mu.Lock()
+	defer se.mu.Unlock()
+	se.buf = append(se.buf, byte(changeMaxEffectiveBalance))
+	se.buf = binary.BigEndian.AppendUint64(se.buf, validatorIndex)
+	se.buf = binary.BigEndian.AppendUint64(se.buf, maxEffectiveBalance)
+}
+
 func (se *StateEvents) CopyBytes() []byte {
 	se.mu.Lock()
 	defer se.mu.Unlock()
@@ -140,6 +149,7 @@ func ReplayEvents(onAddValidator func(validatorIndex uint64, validator solid.Val
 	onChangeActivationEpoch func(validatorIndex uint64, activationEpoch uint64) error,
 	onChangeActivationEligibilityEpoch func(validatorIndex uint64, activationEligibilityEpoch uint64) error,
 	onChangeSlashed func(validatorIndex uint64, slashed bool) error,
+	onChangeMaxEffectiveBalance func(validatorIndex uint64, maxEffectiveBalance uint64) error,
 	e *StateEvents,
 ) error {
 	e.mu.Lock()
@@ -208,6 +218,14 @@ func ReplayEvents(onAddValidator func(validatorIndex uint64, validator solid.Val
 			slashed := buf[0] == 1
 			buf = buf[1:]
 			if err := onChangeSlashed(validatorIndex, slashed); err != nil {
+				return err
+			}
+		case changeMaxEffectiveBalance:
+			validatorIndex := binary.BigEndian.Uint64(buf)
+			buf = buf[8:]
+			maxEffectiveBalance := binary.BigEndian.Uint64(buf)
+			buf = buf[8:]
+			if err := onChangeMaxEffectiveBalance(validatorIndex, maxEffectiveBalance); err != nil {
 				return err
 			}
 		default:

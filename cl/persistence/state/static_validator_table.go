@@ -51,11 +51,27 @@ type StaticValidator struct {
 	activationEpoch       []staticValidatorField[uint64]         // Tracks changes in activation epoch.
 	exitEpoch             []staticValidatorField[uint64]         // Tracks changes in exit epoch.
 	withdrawableEpoch     []staticValidatorField[uint64]         // Tracks changes in withdrawable epoch.
-	// Fields of the Izar record, zero for a BLS record.
-	version             uint8
-	vrfRoot             common.Bytes40
-	executionAddress    common.Address
-	maxEffectiveBalance uint64
+	izar                  *izarStaticValidator                   // Nil for a BLS record.
+}
+
+// izarStaticValidator holds the fields of the Izar record that the BLS record does not have.
+type izarStaticValidator struct {
+	Version             uint8
+	VrfRoot             common.Bytes40
+	ExecutionAddress    common.Address
+	MaxEffectiveBalance []staticValidatorField[uint64]
+}
+
+func newIzarStaticValidator(v solid.ValidatorView, slot uint64) *izarStaticValidator {
+	if len(v.PublicKeyBytes()) != len(common.Bytes40{}) {
+		return nil
+	}
+	return &izarStaticValidator{
+		Version:             v.Version(),
+		VrfRoot:             v.VrfRoot(),
+		ExecutionAddress:    v.ExecutionAddress(),
+		MaxEffectiveBalance: []staticValidatorField[uint64]{{slot, v.MaxEffectiveBalance()}},
+	}
 }
 
 // NewStaticValidatorFromValidator creates a new StaticValidator from a given Validator and Slot,
@@ -70,10 +86,7 @@ func NewStaticValidatorFromValidator(v solid.ValidatorView, slot uint64) *Static
 		activationEpoch:       []staticValidatorField[uint64]{{slot, v.ActivationEpoch()}},
 		exitEpoch:             []staticValidatorField[uint64]{{slot, v.ExitEpoch()}},
 		withdrawableEpoch:     []staticValidatorField[uint64]{{slot, v.WithdrawableEpoch()}},
-		version:               v.Version(),
-		vrfRoot:               v.VrfRoot(),
-		executionAddress:      v.ExecutionAddress(),
-		maxEffectiveBalance:   v.MaxEffectiveBalance(),
+		izar:                  newIzarStaticValidator(v, slot),
 	}
 }
 
@@ -92,10 +105,7 @@ type cborStaticValidator struct {
 	ActivationEpoch       []staticValidatorField[uint64]
 	ExitEpoch             []staticValidatorField[uint64]
 	WithdrawableEpoch     []staticValidatorField[uint64]
-	Version               uint8
-	VrfRoot               common.Bytes40
-	ExecutionAddress      common.Address
-	MaxEffectiveBalance   uint64
+	Izar                  *izarStaticValidator
 }
 
 // Serialize encodes the StaticValidator data into CBOR format and writes it to the given writer.
@@ -108,10 +118,7 @@ func (s *StaticValidator) Serialize(w io.Writer) error {
 		ActivationEpoch:       s.activationEpoch,
 		ExitEpoch:             s.exitEpoch,
 		WithdrawableEpoch:     s.withdrawableEpoch,
-		Version:               s.version,
-		VrfRoot:               s.vrfRoot,
-		ExecutionAddress:      s.executionAddress,
-		MaxEffectiveBalance:   s.maxEffectiveBalance,
+		Izar:                  s.izar,
 	})
 }
 
@@ -128,10 +135,7 @@ func (s *StaticValidator) Deserialize(r io.Reader) error {
 	s.exitEpoch = tmp.ExitEpoch
 	s.withdrawableEpoch = tmp.WithdrawableEpoch
 	s.publicKeys = tmp.PublicKeys
-	s.version = tmp.Version
-	s.vrfRoot = tmp.VrfRoot
-	s.executionAddress = tmp.ExecutionAddress
-	s.maxEffectiveBalance = tmp.MaxEffectiveBalance
+	s.izar = tmp.Izar
 	return nil
 }
 
@@ -153,6 +157,28 @@ func (s *StaticValidator) AddExitEpoch(slot uint64, exitEpoch uint64) {
 
 func (s *StaticValidator) AddWithdrawableEpoch(slot uint64, withdrawableEpoch uint64) {
 	s.withdrawableEpoch = append(s.withdrawableEpoch, staticValidatorField[uint64]{slot, withdrawableEpoch})
+}
+
+// AddMaxEffectiveBalance records a new max effective balance of an Izar record.
+func (s *StaticValidator) AddMaxEffectiveBalance(slot uint64, maxEffectiveBalance uint64) {
+	if s.izar != nil {
+		s.izar.MaxEffectiveBalance = append(s.izar.MaxEffectiveBalance, staticValidatorField[uint64]{slot, maxEffectiveBalance})
+	}
+}
+
+// MaxEffectiveBalance returns the max effective balance of an Izar record at slot, and zero for a BLS record.
+func (s *StaticValidator) MaxEffectiveBalance(slot uint64) uint64 {
+	if s.izar == nil {
+		return 0
+	}
+	currIndex := 0
+	for i, v := range s.izar.MaxEffectiveBalance {
+		if v.Slot > slot {
+			break
+		}
+		currIndex = i
+	}
+	return s.izar.MaxEffectiveBalance[currIndex].Field
 }
 
 func (s *StaticValidator) WithdrawalCredentials(slot uint64) common.Hash {
@@ -240,10 +266,12 @@ func (s *StaticValidator) ToValidator(v solid.Validator, slot uint64) {
 	v.SetActivationEpoch(s.ActivationEpoch(slot))
 	v.SetExitEpoch(s.ExitEpoch(slot))
 	v.SetWithdrawableEpoch(s.WithdrawableEpoch(slot))
-	v.SetVersion(s.version)
-	v.SetVrfRoot(s.vrfRoot)
-	v.SetExecutionAddress(s.executionAddress)
-	v.SetMaxEffectiveBalance(s.maxEffectiveBalance)
+	if s.izar != nil {
+		v.SetVersion(s.izar.Version)
+		v.SetVrfRoot(s.izar.VrfRoot)
+		v.SetExecutionAddress(s.izar.ExecutionAddress)
+		v.SetMaxEffectiveBalance(s.MaxEffectiveBalance(slot))
+	}
 }
 
 func (s *StaticValidator) Reset(slot uint64) {
@@ -287,6 +315,14 @@ func (s *StaticValidator) Reset(slot uint64) {
 		if s.withdrawableEpoch[i].Slot > slot {
 			s.withdrawableEpoch = s.withdrawableEpoch[:i]
 			break
+		}
+	}
+	if s.izar != nil {
+		for i := 0; i < len(s.izar.MaxEffectiveBalance); i++ {
+			if s.izar.MaxEffectiveBalance[i].Slot > slot {
+				s.izar.MaxEffectiveBalance = s.izar.MaxEffectiveBalance[:i]
+				break
+			}
 		}
 	}
 }
@@ -415,6 +451,19 @@ func (s *StaticValidatorTable) AddWithdrawableEpoch(validatorIndex, slot uint64,
 		return errors.New("validator index mismatch")
 	}
 	s.validatorTable[validatorIndex].AddWithdrawableEpoch(slot, withdrawableEpoch)
+	return nil
+}
+
+func (s *StaticValidatorTable) AddMaxEffectiveBalance(validatorIndex, slot uint64, maxEffectiveBalance uint64) error {
+	s.sync.Lock()
+	defer s.sync.Unlock()
+	if slot <= s.slot && s.slot != 0 {
+		return nil
+	}
+	if validatorIndex >= uint64(len(s.validatorTable)) {
+		return errors.New("validator index mismatch")
+	}
+	s.validatorTable[validatorIndex].AddMaxEffectiveBalance(slot, maxEffectiveBalance)
 	return nil
 }
 

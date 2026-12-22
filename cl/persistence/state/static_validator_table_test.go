@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/cbor"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -299,4 +300,63 @@ func TestCopyValidatorsAtSlotIzar(t *testing.T) {
 	bls, err := table.CopyValidatorsAtSlot(0, 1, 10, clparams.HezeVersion)
 	require.NoError(t, err)
 	require.Len(t, bls.Get(0).Clone(), solid.ValidatorSize)
+}
+
+func TestStaticValidatorIzarMaxEffectiveBalanceHistory(t *testing.T) {
+	v := solid.NewValidatorPQ()
+	v.SetPublicKey(common.Bytes48{8: 0x11})
+	v.SetMaxEffectiveBalance(64_000_000_000)
+
+	table := NewStaticValidatorTable()
+	require.NoError(t, table.AddValidator(v.View(), 0, 0))
+	require.NoError(t, table.AddMaxEffectiveBalance(0, 10, 128_000_000_000))
+
+	table.SetSlot(10)
+	maxEffectiveBalanceAt := func(table *StaticValidatorTable, slot uint64) uint64 {
+		validators, err := table.CopyValidatorsAtSlot(slot, 1, 10, clparams.IzarVersion)
+		require.NoError(t, err)
+		return validators.Get(0).MaxEffectiveBalance()
+	}
+	require.Equal(t, uint64(64_000_000_000), maxEffectiveBalanceAt(table, 9))
+	require.Equal(t, uint64(128_000_000_000), maxEffectiveBalanceAt(table, 10))
+
+	var data bytes.Buffer
+	require.NoError(t, table.validatorTable[0].Serialize(&data))
+	stored := &StaticValidator{}
+	require.NoError(t, stored.Deserialize(&data))
+	require.Equal(t, uint64(64_000_000_000), stored.MaxEffectiveBalance(9))
+	require.Equal(t, uint64(128_000_000_000), stored.MaxEffectiveBalance(10))
+
+	stored.Reset(9)
+	require.Equal(t, uint64(64_000_000_000), stored.MaxEffectiveBalance(10))
+}
+
+func TestStaticValidatorReadsBLSRowsWithoutIzarFields(t *testing.T) {
+	v := solid.NewValidatorFromParameters(common.Bytes48{1}, common.Hash{2}, 32_000_000_000, false, 1, 2, 3, 4)
+	validator := NewStaticValidatorFromValidator(v.View(), 7)
+	require.Nil(t, validator.izar)
+
+	type oldRow struct {
+		PublicKeys            []staticValidatorField[common.Bytes48]
+		WithdrawalCredentials []staticValidatorField[common.Hash]
+		Slashed               []staticValidatorField[bool]
+		ActivationEligibility []staticValidatorField[uint64]
+		ActivationEpoch       []staticValidatorField[uint64]
+		ExitEpoch             []staticValidatorField[uint64]
+		WithdrawableEpoch     []staticValidatorField[uint64]
+	}
+	var old bytes.Buffer
+	require.NoError(t, cbor.Marshal(&old, oldRow{
+		PublicKeys:            []staticValidatorField[common.Bytes48]{{7, common.Bytes48{1}}},
+		WithdrawalCredentials: []staticValidatorField[common.Hash]{{7, common.Hash{2}}},
+		Slashed:               []staticValidatorField[bool]{{7, false}},
+		ActivationEligibility: []staticValidatorField[uint64]{{7, 1}},
+		ActivationEpoch:       []staticValidatorField[uint64]{{7, 2}},
+		ExitEpoch:             []staticValidatorField[uint64]{{7, 3}},
+		WithdrawableEpoch:     []staticValidatorField[uint64]{{7, 4}},
+	}))
+
+	decoded := &StaticValidator{}
+	require.NoError(t, decoded.Deserialize(bytes.NewReader(old.Bytes())))
+	require.Equal(t, validator, decoded)
 }

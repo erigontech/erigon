@@ -35,6 +35,7 @@ type Events struct {
 	OnNewValidatorSlashed                    func(index int, slashed bool) error
 	OnNewValidatorActivationEligibilityEpoch func(index int, epoch uint64) error
 	OnNewValidatorWithdrawalCredentials      func(index int, wc []byte) error
+	OnNewValidatorMaxEffectiveBalance        func(index int, maxEffectiveBalance uint64) error
 	OnNewSlashingSegment                     func(index int, segment uint64) error
 	OnEpochBoundary                          func(epoch uint64) error
 	OnNewNextSyncCommittee                   func(committee *solid.SyncCommittee) error

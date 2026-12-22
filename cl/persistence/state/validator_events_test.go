@@ -32,18 +32,24 @@ func TestStateEventsPQValidator(t *testing.T) {
 	events := NewStateEvents()
 	events.AddValidator(4, validator.View())
 	events.ChangeExitEpoch(4, 9)
+	events.ChangeMaxEffectiveBalance(4, 64_000_000_000)
 
 	var added []solid.Validator
-	var exitEpochs []uint64
+	var exitEpochs, maxEffectiveBalances []uint64
 	require.NoError(t, ReplayEvents(func(_ uint64, v solid.ValidatorView) error {
 		added = append(added, v.Clone())
 		return nil
 	}, func(_, exitEpoch uint64) error {
 		exitEpochs = append(exitEpochs, exitEpoch)
 		return nil
-	}, nil, nil, nil, nil, nil, events))
+	}, nil, nil, nil, nil, nil, func(index, maxEffectiveBalance uint64) error {
+		require.Equal(t, uint64(4), index)
+		maxEffectiveBalances = append(maxEffectiveBalances, maxEffectiveBalance)
+		return nil
+	}, events))
 	require.Equal(t, []solid.Validator{validator}, added)
 	require.Equal(t, []uint64{9}, exitEpochs)
+	require.Equal(t, []uint64{64_000_000_000}, maxEffectiveBalances)
 }
 
 func TestStateEvents(t *testing.T) {
@@ -105,5 +111,5 @@ func TestStateEvents(t *testing.T) {
 	}, func(validatorIndex uint64, slashed bool) error {
 		require.True(t, slashed)
 		return nil
-	}, events))
+	}, nil, events))
 }

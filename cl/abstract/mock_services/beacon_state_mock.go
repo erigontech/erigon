@@ -5137,6 +5137,44 @@ func (c *MockBeaconStateSetLatestExecutionPayloadHeaderCall) DoAndReturn(f func(
 	return c
 }
 
+// SetMaxEffectiveBalanceForValidatorAtIndex mocks base method.
+func (m *MockBeaconState) SetMaxEffectiveBalanceForValidatorAtIndex(index int, maxEffectiveBalance uint64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetMaxEffectiveBalanceForValidatorAtIndex", index, maxEffectiveBalance)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetMaxEffectiveBalanceForValidatorAtIndex indicates an expected call of SetMaxEffectiveBalanceForValidatorAtIndex.
+func (mr *MockBeaconStateMockRecorder) SetMaxEffectiveBalanceForValidatorAtIndex(index, maxEffectiveBalance any) *MockBeaconStateSetMaxEffectiveBalanceForValidatorAtIndexCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetMaxEffectiveBalanceForValidatorAtIndex", reflect.TypeOf((*MockBeaconState)(nil).SetMaxEffectiveBalanceForValidatorAtIndex), index, maxEffectiveBalance)
+	return &MockBeaconStateSetMaxEffectiveBalanceForValidatorAtIndexCall{Call: call}
+}
+
+// MockBeaconStateSetMaxEffectiveBalanceForValidatorAtIndexCall wrap *gomock.Call
+type MockBeaconStateSetMaxEffectiveBalanceForValidatorAtIndexCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateSetMaxEffectiveBalanceForValidatorAtIndexCall) Return(arg0 error) *MockBeaconStateSetMaxEffectiveBalanceForValidatorAtIndexCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateSetMaxEffectiveBalanceForValidatorAtIndexCall) Do(f func(int, uint64) error) *MockBeaconStateSetMaxEffectiveBalanceForValidatorAtIndexCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateSetMaxEffectiveBalanceForValidatorAtIndexCall) DoAndReturn(f func(int, uint64) error) *MockBeaconStateSetMaxEffectiveBalanceForValidatorAtIndexCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // SetNextSyncCommittee mocks base method.
 func (m *MockBeaconState) SetNextSyncCommittee(nextSyncCommittee *solid.SyncCommittee) error {
 	m.ctrl.T.Helper()

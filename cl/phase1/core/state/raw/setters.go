@@ -113,6 +113,20 @@ func (b *BeaconState) SetWithdrawalCredentialForValidatorAtIndex(index int, cred
 	return nil
 }
 
+func (b *BeaconState) SetMaxEffectiveBalanceForValidatorAtIndex(index int, maxEffectiveBalance uint64) error {
+	if index < 0 || index >= b.validators.Length() {
+		return ErrInvalidValidatorIndex
+	}
+	if b.events.OnNewValidatorMaxEffectiveBalance != nil {
+		if err := b.events.OnNewValidatorMaxEffectiveBalance(index, maxEffectiveBalance); err != nil {
+			return err
+		}
+	}
+	b.markLeaf(ValidatorsLeafIndex)
+	b.validators.SetMaxEffectiveBalanceForValidatorAtIndex(index, maxEffectiveBalance)
+	return nil
+}
+
 func (b *BeaconState) SetExitEpochForValidatorAtIndex(index int, epoch uint64) error {
 	if index < 0 || index >= b.validators.Length() {
 		return ErrInvalidValidatorIndex

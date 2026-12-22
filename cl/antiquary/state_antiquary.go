@@ -178,6 +178,9 @@ func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.
 			func(validatorIndex uint64, slashed bool) error {
 				return validatorsTable.AddSlashed(validatorIndex, slot, slashed)
 			},
+			func(validatorIndex uint64, maxEffectiveBalance uint64) error {
+				return validatorsTable.AddMaxEffectiveBalance(validatorIndex, slot, maxEffectiveBalance)
+			},
 			event,
 		); err != nil {
 			return false, fmt.Errorf("replay validator events at slot %d: %w", slot, err)
@@ -344,6 +347,11 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			changedValidators.Store(uint64(index), struct{}{})
 			events.ChangeWithdrawalCredentials(uint64(index), common.BytesToHash(wc))
 			return s.validatorsTable.AddWithdrawalCredentials(uint64(index), slot, common.BytesToHash(wc))
+		},
+		OnNewValidatorMaxEffectiveBalance: func(index int, maxEffectiveBalance uint64) error {
+			changedValidators.Store(uint64(index), struct{}{})
+			events.ChangeMaxEffectiveBalance(uint64(index), maxEffectiveBalance)
+			return s.validatorsTable.AddMaxEffectiveBalance(uint64(index), slot, maxEffectiveBalance)
 		},
 		OnEpochBoundary: func(epoch uint64) error {
 			if err := stateAntiquaryCollector.storeEpochData(s.currentState); err != nil {

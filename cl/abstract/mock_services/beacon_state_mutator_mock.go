@@ -1825,6 +1825,44 @@ func (c *MockBeaconStateMutatorSetLatestExecutionPayloadHeaderCall) DoAndReturn(
 	return c
 }
 
+// SetMaxEffectiveBalanceForValidatorAtIndex mocks base method.
+func (m *MockBeaconStateMutator) SetMaxEffectiveBalanceForValidatorAtIndex(index int, maxEffectiveBalance uint64) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetMaxEffectiveBalanceForValidatorAtIndex", index, maxEffectiveBalance)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetMaxEffectiveBalanceForValidatorAtIndex indicates an expected call of SetMaxEffectiveBalanceForValidatorAtIndex.
+func (mr *MockBeaconStateMutatorMockRecorder) SetMaxEffectiveBalanceForValidatorAtIndex(index, maxEffectiveBalance any) *MockBeaconStateMutatorSetMaxEffectiveBalanceForValidatorAtIndexCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetMaxEffectiveBalanceForValidatorAtIndex", reflect.TypeOf((*MockBeaconStateMutator)(nil).SetMaxEffectiveBalanceForValidatorAtIndex), index, maxEffectiveBalance)
+	return &MockBeaconStateMutatorSetMaxEffectiveBalanceForValidatorAtIndexCall{Call: call}
+}
+
+// MockBeaconStateMutatorSetMaxEffectiveBalanceForValidatorAtIndexCall wrap *gomock.Call
+type MockBeaconStateMutatorSetMaxEffectiveBalanceForValidatorAtIndexCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateMutatorSetMaxEffectiveBalanceForValidatorAtIndexCall) Return(arg0 error) *MockBeaconStateMutatorSetMaxEffectiveBalanceForValidatorAtIndexCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateMutatorSetMaxEffectiveBalanceForValidatorAtIndexCall) Do(f func(int, uint64) error) *MockBeaconStateMutatorSetMaxEffectiveBalanceForValidatorAtIndexCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateMutatorSetMaxEffectiveBalanceForValidatorAtIndexCall) DoAndReturn(f func(int, uint64) error) *MockBeaconStateMutatorSetMaxEffectiveBalanceForValidatorAtIndexCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // SetNextSyncCommittee mocks base method.
 func (m *MockBeaconStateMutator) SetNextSyncCommittee(nextSyncCommittee *solid.SyncCommittee) error {
 	m.ctrl.T.Helper()

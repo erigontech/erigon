@@ -390,6 +390,11 @@ func TestValidatorSetterLeavesLeafCleanOnHookError(t *testing.T) {
 			set:    func(b *BeaconState) error { return b.SetWithdrawalCredentialForValidatorAtIndex(0, common.Hash{1}) },
 		},
 		{
+			name:   "MaxEffectiveBalance",
+			events: Events{OnNewValidatorMaxEffectiveBalance: func(int, uint64) error { return hookErr }},
+			set:    func(b *BeaconState) error { return b.SetMaxEffectiveBalanceForValidatorAtIndex(0, 64_000_000_000) },
+		},
+		{
 			name:   "ExitEpoch",
 			events: Events{OnNewValidatorExitEpoch: func(int, uint64) error { return hookErr }},
 			set:    func(b *BeaconState) error { return b.SetExitEpochForValidatorAtIndex(0, 1) },
@@ -596,4 +601,21 @@ func TestBeaconState_SetValidatorBalancesRejectsInvalidInputWithoutMutating(t *t
 			})
 		}
 	}
+}
+
+func TestSetMaxEffectiveBalanceForValidatorAtIndex(t *testing.T) {
+	state := New(&clparams.MainnetBeaconConfig)
+	state.SetVersion(clparams.IzarVersion)
+	require.NoError(t, state.AddValidator(solid.NewValidatorPQ(), 0))
+	var got []uint64
+	state.SetEvents(Events{OnNewValidatorMaxEffectiveBalance: func(index int, maxEffectiveBalance uint64) error {
+		require.Zero(t, index)
+		got = append(got, maxEffectiveBalance)
+		return nil
+	}})
+
+	require.NoError(t, state.SetMaxEffectiveBalanceForValidatorAtIndex(0, 64_000_000_000))
+	require.Equal(t, []uint64{64_000_000_000}, got)
+	require.Equal(t, uint64(64_000_000_000), state.validators.Get(0).MaxEffectiveBalance())
+	require.ErrorIs(t, state.SetMaxEffectiveBalanceForValidatorAtIndex(1, 0), ErrInvalidValidatorIndex)
 }

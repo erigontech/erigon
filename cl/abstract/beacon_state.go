@@ -122,6 +122,7 @@ type BeaconStateMutator interface {
 	SetBlockRootAt(index int, root common.Hash) error
 	SetStateRootAt(index int, root common.Hash) error
 	SetWithdrawalCredentialForValidatorAtIndex(index int, creds common.Hash) error
+	SetMaxEffectiveBalanceForValidatorAtIndex(index int, maxEffectiveBalance uint64) error
 	SetExitEpochForValidatorAtIndex(index int, epoch uint64) error
 	SetWithdrawableEpochForValidatorAtIndex(index int, epoch uint64) error
 	SetEffectiveBalanceForValidatorAtIndex(index int, balance uint64) error

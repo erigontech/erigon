@@ -506,6 +506,10 @@ func (v *ValidatorSet) SetWithdrawalCredentialForValidatorAtIndex(index int, cre
 	v.write(index).SetWithdrawalCredentials(creds)
 }
 
+func (v *ValidatorSet) SetMaxEffectiveBalanceForValidatorAtIndex(index int, maxEffectiveBalance uint64) {
+	v.write(index).SetMaxEffectiveBalance(maxEffectiveBalance)
+}
+
 func (v *ValidatorSet) SetExitEpochForValidatorAtIndex(index int, epoch uint64) {
 	v.write(index).SetExitEpoch(epoch)
 }
