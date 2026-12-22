@@ -222,6 +222,7 @@ func (d *Domain) kvBtAccessorNewFilePathIn(baseDir string, fromStep, toStep kv.S
 
 var (
 	domainExistenceForceInMem    = dbg.EnvStrings("DOMAIN_EXISTENCE_MEM", ",", nil)
+	domainExistenceMemFromStep   = kv.Step(dbg.EnvUint("DOMAIN_EXISTENCE_MEM_FROM_STEP", 0))
 	domainExistenceForceWillNeed = dbg.EnvStrings("DOMAIN_EXISTENCE_WILLNEED", ",", nil)
 	domainExistenceForceNormal   = dbg.EnvStrings("DOMAIN_EXISTENCE_NORMAL", ",", nil)
 	domainExistenceForceRandom   = dbg.EnvStrings("DOMAIN_EXISTENCE_RANDOM", ",", nil)
@@ -392,12 +393,15 @@ func (d *Domain) openHashMapAccessor(fPath string) (*recsplit.Index, error) {
 	return accessor, nil
 }
 
-func (d *Domain) openExistenceFilter(fPath string) (*existence.Filter, error) {
+func (d *Domain) openExistenceFilter(fPath string, fromStep kv.Step) (*existence.Filter, error) {
 	filter, err := existence.OpenFilter(fPath)
 	if err != nil {
 		return nil, err
 	}
 	mode := d.existenceFilterMode()
+	if fromStep < domainExistenceMemFromStep && slices.Contains(domainExistenceForceInMem, d.Name.String()) {
+		mode = statecfg.ExistenceFilterRandom
+	}
 	switch mode {
 	case statecfg.ExistenceFilterInMem:
 		filter.ForceInMem()
@@ -1116,7 +1120,7 @@ func (d *Domain) buildFileRange(ctx context.Context, stepFrom, stepTo kv.Step, c
 			return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 		}
 		if exists {
-			existenceFilter, err = d.openExistenceFilter(fPath)
+			existenceFilter, err = d.openExistenceFilter(fPath, stepFrom)
 			if err != nil {
 				return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 			}
@@ -1219,7 +1223,7 @@ func (d *Domain) buildFiles(ctx context.Context, step kv.Step, collation Collati
 			return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 		}
 		if exists {
-			bloom, err = d.openExistenceFilter(fPath)
+			bloom, err = d.openExistenceFilter(fPath, step)
 			if err != nil {
 				return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 			}
