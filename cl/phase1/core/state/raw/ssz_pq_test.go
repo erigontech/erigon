@@ -54,6 +54,8 @@ func newTestPQState(t *testing.T) *BeaconState {
 	s.builders.Append(builder)
 	s.validatorPreregistrations.Append(&solid.ValidatorPreregistration{PubKey: common.Bytes40{1}, VrfRoot: common.Bytes40{2}, ExpiryEpoch: 300})
 	s.builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Bytes40{3}, ExpiryEpoch: 400})
+	s.ptcWindow = solid.NewUint64VectorOfVectors(int((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch), int(cfg.PtcSizeIzar))
+	s.ptcWindow.Get(5).Set(31, 2)
 	return s
 }
 
@@ -115,6 +117,8 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 	require.Equal(t, 3, decoded.validators.Length())
 	require.Equal(t, common.Bytes40{0: 3}, decoded.validators.Get(2).VrfRoot())
 	require.Equal(t, uint64(300), decoded.validatorPreregistrations.Get(0).ExpiryEpoch)
+	require.Equal(t, int(cfg.PtcSizeIzar), decoded.ptcWindow.Get(5).Length())
+	require.Equal(t, uint64(2), decoded.ptcWindow.Get(5).Get(31))
 	decodedRoot, err := decoded.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, root, decodedRoot)
@@ -133,6 +137,9 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 	cpyRoot, err := cpy.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, root, cpyRoot)
+	out.Reset()
+	require.NoError(t, cpy.EncodeSSZTo(&out))
+	require.Equal(t, enc, out.Bytes())
 }
 
 func TestPQPreregistrationSettersUpdateRoot(t *testing.T) {

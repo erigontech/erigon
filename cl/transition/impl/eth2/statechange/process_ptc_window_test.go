@@ -269,3 +269,34 @@ func TestProcessPtcWindow(t *testing.T) {
 			"new epoch slot %d last element mismatch", s)
 	}
 }
+
+func TestProcessPtcWindowIzarUsesTheIzarPtcSize(t *testing.T) {
+	useFreshValidatorCaches(t)
+	cfg := &clparams.MainnetBeaconConfig
+	s := state.New(cfg)
+	s.SetVersion(clparams.IzarVersion)
+	for i := range 2048 {
+		validator := solid.NewValidatorPQ()
+		var publicKey [48]byte
+		binary.LittleEndian.PutUint64(publicKey[8:16], uint64(i)+1)
+		validator.SetPublicKey(publicKey)
+		validator.SetActivationEpoch(0)
+		validator.SetExitEpoch(cfg.FarFutureEpoch)
+		validator.SetEffectiveBalance(cfg.MinActivationBalance)
+		require.NoError(t, s.AddValidator(validator, cfg.MinActivationBalance))
+	}
+	require.NoError(t, s.SetSlot(4*cfg.SlotsPerEpoch))
+	totalSlots := int((2 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch)
+	s.SetPtcWindow(solid.NewUint64VectorOfVectors(totalSlots, int(cfg.PtcSizeIzar)))
+
+	ptc, err := s.ComputePTC(nextPtcEpochFirstSlot(s))
+	require.NoError(t, err)
+	require.Len(t, ptc, int(cfg.PtcSizeIzar))
+
+	require.NoError(t, statechange.ProcessPtcWindow(s))
+	window := ptcWindowValues(s)
+	for _, entry := range window {
+		require.Len(t, entry, int(cfg.PtcSizeIzar))
+	}
+	require.Equal(t, ptc, window[totalSlots-int(cfg.SlotsPerEpoch)])
+}

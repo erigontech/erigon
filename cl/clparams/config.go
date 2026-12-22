@@ -866,6 +866,7 @@ type BeaconChainConfig struct {
 	MaxSetSweepThresholdRequestsPerPayload        uint64 `yaml:"MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,string"`
 	PreregistrationExpiryEpochs                   uint64 `yaml:"PREREGISTRATION_EXPIRY_EPOCHS" spec:"true" json:"PREREGISTRATION_EXPIRY_EPOCHS,string"`
 	MaxEffectiveBalanceIzar                       uint64 `yaml:"MAX_EFFECTIVE_BALANCE_IZAR" spec:"true" json:"MAX_EFFECTIVE_BALANCE_IZAR,string"`
+	PtcSizeIzar                                   uint64 `yaml:"PTC_SIZE_IZAR" spec:"true" json:"PTC_SIZE_IZAR,string"`
 }
 
 // GetBlobParameters returns the blob parameters at a given epoch
@@ -1360,6 +1361,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	MaxVoluntaryExitRequestsPerPayload:            16,
 	MaxSetSweepThresholdRequestsPerPayload:        16,
 	MaxEffectiveBalanceIzar:                       8192 * 1e9,
+	PtcSizeIzar:                                   32,
 }
 
 func mainnetConfig() BeaconChainConfig {
@@ -1519,6 +1521,7 @@ func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 
 	// PQ preset differences
 	cfg.PreregistrationExpiryEpochs = 8
+	cfg.PtcSizeIzar = 8
 }
 
 func sepoliaConfig() BeaconChainConfig {
@@ -1858,6 +1861,13 @@ func (b *BeaconChainConfig) PreviousEpochAttestationsLength() uint64 {
 // BeaconChainConfig.
 func (b *BeaconChainConfig) CurrentEpochAttestationsLength() uint64 {
 	return b.SlotsPerEpoch * b.MaxAttestations
+}
+
+func (b *BeaconChainConfig) PtcSizeForVersion(version StateVersion) uint64 {
+	if version >= IzarVersion {
+		return b.PtcSizeIzar
+	}
+	return b.PtcSize
 }
 
 func (b *BeaconChainConfig) MaxEffectiveBalanceForVersion(version StateVersion) uint64 {

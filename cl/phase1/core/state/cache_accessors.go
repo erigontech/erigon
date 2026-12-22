@@ -672,7 +672,7 @@ func (b *CachingBeaconState) ComputePTC(slot uint64) ([]uint64, error) {
 		b.BeaconState,
 		indices,
 		seed,
-		b.BeaconConfig().PtcSize,
+		b.BeaconConfig().PtcSizeForVersion(b.Version()),
 		false,
 	)
 	if err != nil {

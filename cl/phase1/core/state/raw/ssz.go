@@ -134,6 +134,7 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 	if b.version >= clparams.GloasVersion {
 		// In GLOAS, latestExecutionPayloadHeader (variable, 4-byte offset) is replaced by
 		// latestBlockHash (fixed 32-byte Hash) at the Bellatrix position.
+		ptcSize := cfg.PtcSizeForVersion(b.version)
 		size -= 4  // remove latestExecutionPayloadHeader offset (already counted)
 		size += 32 // latestBlockHash (fixed Hash)
 		// New GLOAS fields:
@@ -144,7 +145,7 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 		size += 4                                                                                          // builder_pending_withdrawals offset (List, variable)
 		size += 4                                                                                          // latest_execution_payload_bid offset (variable)
 		size += 4                                                                                          // payload_expected_withdrawals offset (List, variable)
-		size += uint32((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch) * uint32(cfg.PtcSize) * 8               // ptc_window (Vector[Vector[uint64, PTC_SIZE]])
+		size += uint32((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch) * uint32(ptcSize) * 8                   // ptc_window (Vector[Vector[uint64, PTC_SIZE]])
 	}
 
 	if b.version >= clparams.IzarVersion {
@@ -244,7 +245,7 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 		b.builderPendingWithdrawals = solid.NewStaticListSSZ[*cltypes.BuilderPendingWithdrawal](int(b.beaconConfig.BuilderPendingWithdrawalsLimit), new(cltypes.BuilderPendingWithdrawal).EncodingSizeSSZ())
 		b.latestBlockHash = common.Hash{}
 		b.payloadExpectedWithdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(b.beaconConfig.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
-		b.ptcWindow = solid.NewUint64VectorOfVectors(int((2+b.beaconConfig.MinSeedLookahead)*b.beaconConfig.SlotsPerEpoch), int(b.beaconConfig.PtcSize))
+		b.ptcWindow = solid.NewUint64VectorOfVectors(int((2+b.beaconConfig.MinSeedLookahead)*b.beaconConfig.SlotsPerEpoch), int(b.beaconConfig.PtcSizeForVersion(b.version)))
 	}
 	b.validatorPQPositions = nil
 	b.validatorPQRemoved = false

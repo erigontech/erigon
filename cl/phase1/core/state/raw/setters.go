@@ -44,13 +44,26 @@ func (b *BeaconState) SetVersion(version clparams.StateVersion) {
 		)
 	}
 	// The PQ validator and builder records have another size, so crossing the PQ fork drops both registries.
+	// Each PTC keeps its first members, as many as the new PTC size.
 	if (b.version < clparams.IzarVersion) != (version < clparams.IzarVersion) {
 		b.validators.SetPQLayout(version >= clparams.IzarVersion)
 		b.builders = solid.NewStaticListSSZ[*cltypes.Builder](int(b.beaconConfig.BuilderRegistryLimit), cltypes.BuilderEncodingSize(version))
-		b.markLeaf(ValidatorsLeafIndex, BuildersLeafIndex)
+		b.ptcWindow = resizePtcWindow(b.ptcWindow, int(b.beaconConfig.PtcSizeForVersion(version)))
+		b.markLeaf(ValidatorsLeafIndex, BuildersLeafIndex, PtcWindowLeafIndex)
 	}
 	b.version = version
 	b.invalidateTargetBalances()
+}
+
+func resizePtcWindow(window *solid.VectorSSZ[solid.Uint64VectorSSZ], ptcSize int) *solid.VectorSSZ[solid.Uint64VectorSSZ] {
+	resized := solid.NewUint64VectorOfVectors(window.Length(), ptcSize)
+	for i := range window.Length() {
+		ptc, resizedPtc := window.Get(i), resized.Get(i)
+		for j := range min(ptc.Length(), ptcSize) {
+			resizedPtc.Set(j, ptc.Get(j))
+		}
+	}
+	return resized
 }
 
 func (b *BeaconState) SetSlot(slot uint64) error {

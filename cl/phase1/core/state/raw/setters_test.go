@@ -35,6 +35,26 @@ func TestBeaconState_SetVersion(t *testing.T) {
 	assert.Equal(t, clparams.Phase0Version, state.Version())
 }
 
+func TestSetVersionAcrossIzarKeepsTheFirstPtcMembers(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	state := New(&cfg)
+	state.SetVersion(clparams.HezeVersion)
+	for i := range state.ptcWindow.Length() {
+		ptc := state.ptcWindow.Get(i)
+		for j := range ptc.Length() {
+			ptc.Set(j, uint64(1000*i+j))
+		}
+	}
+
+	state.SetVersion(clparams.IzarVersion)
+
+	require.Equal(t, int(cfg.PtcSizeIzar), state.ptcWindow.Get(7).Length())
+	require.Equal(t, uint64(7031), state.ptcWindow.Get(7).Get(31))
+	enc, err := state.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, state.EncodingSizeSSZ(), len(enc))
+}
+
 func TestBeaconState_SetSlot(t *testing.T) {
 	state := GetTestState()
 	slot := uint64(12345)

@@ -63,7 +63,12 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(8192), cfg.PreregistrationExpiryEpochs)
 	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)
 	require.Equal(t, uint64(8_192_000_000_000), cfg.MaxEffectiveBalanceIzar)
+	require.Equal(t, uint64(32), cfg.PtcSizeIzar)
+	require.Equal(t, uint64(512), cfg.PtcSizeForVersion(HezeVersion))
+	require.Equal(t, uint64(32), cfg.PtcSizeForVersion(IzarVersion))
 
 	ApplyMinimalPreset(&cfg)
 	require.Equal(t, uint64(8), cfg.PreregistrationExpiryEpochs)
+	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(HezeVersion))
+	require.Equal(t, uint64(8), cfg.PtcSizeForVersion(IzarVersion))
 }
