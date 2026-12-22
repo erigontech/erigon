@@ -43,17 +43,23 @@ func (a *ApiHandler) requireSyncCommittee(epoch uint64) *beaconhttp.EndpointErro
 }
 
 func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
-	if err := a.refuseLaggingHead(); err != nil {
-		return nil, err
-	}
 	epoch, err := beaconhttp.EpochFromRequest(r)
 	if err != nil {
+		return nil, err
+	}
+	currentEpoch := a.ethClock.GetCurrentEpoch()
+	if err := a.requireSyncCommittee(currentEpoch); err != nil {
+		return nil, err
+	}
+	if err := a.requireSyncCommittee(epoch); err != nil {
+		return nil, err
+	}
+	if err := a.refuseLaggingHead(); err != nil {
 		return nil, err
 	}
 
 	// compute the sync committee period
 	period := epoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod
-	currentEpoch := a.ethClock.GetCurrentEpoch()
 	if period > currentEpoch/a.beaconChainCfg.EpochsPerSyncCommitteePeriod+1 {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("sync duties: epoch %d is too far in the future", epoch))
 	}
@@ -61,12 +67,6 @@ func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*bea
 	var idxsStr []string
 	if err := readJSONBody(w, r, maxValidatorListRequestSize, &idxsStr); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("could not decode request body: %w. request body is required", err))
-	}
-	if err := a.requireSyncCommittee(currentEpoch); err != nil {
-		return nil, err
-	}
-	if err := a.requireSyncCommittee(epoch); err != nil {
-		return nil, err
 	}
 	if len(idxsStr) == 0 {
 		return newBeaconResponse([]string{}).WithOptimistic(a.forkchoiceStore.IsHeadOptimistic()), nil

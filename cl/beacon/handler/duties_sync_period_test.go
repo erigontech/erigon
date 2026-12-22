@@ -122,8 +122,29 @@ func TestPhase0SyncEndpoints(t *testing.T) {
 	cfg.AltairForkEpoch = cfg.FarFutureEpoch
 	slot := blocks[0].Block.Slot
 	id := strconv.FormatUint(slot, 10)
-	fcu.GetSyncCommitteesVal[0] = [2]*solid.SyncCommittee{post.CurrentSyncCommittee(), post.NextSyncCommittee()}
 	h.syncMessagePool = sync_contribution_pool.NewSyncContributionPool(cfg)
+	check := func(t *testing.T) {
+		testPhase0SyncEndpoints(t, h, id)
+	}
+	t.Run("empty store", check)
+
+	root, err := blocks[0].Block.HashSSZ()
+	require.NoError(t, err)
+	committees := [2]*solid.SyncCommittee{post.CurrentSyncCommittee(), post.NextSyncCommittee()}
+	fcu.GetSyncCommitteesVal[0] = committees
+	fcu.GetSyncCommitteesVal[cfg.SyncCommitteePeriod(slot)] = committees
+	fcu.LightClientBootstraps[root] = cltypes.NewLightClientBootstrap(clparams.AltairVersion, cfg)
+	fcu.NewestLCUpdate = cltypes.NewLightClientUpdate(clparams.AltairVersion, cfg)
+	fcu.NewestLCFinalityUpdate = fcu.NewestLCUpdate
+	fcu.LCUpdates[0] = fcu.NewestLCUpdate
+	t.Run("populated store", check)
+
+	h.syncedData.UnsetHeadState()
+	t.Run("missing head", check)
+}
+
+func testPhase0SyncEndpoints(t *testing.T, h *ApiHandler, id string) {
+	cfg := h.beaconChainCfg
 	syncCommitteeMessage, err := json.Marshal(&cltypes.SyncCommitteeMessage{})
 	require.NoError(t, err)
 	contributionAndProof, err := json.Marshal(&cltypes.SignedContributionAndProof{Message: &cltypes.ContributionAndProof{
@@ -136,6 +157,7 @@ func TestPhase0SyncEndpoints(t *testing.T) {
 		failures         bool
 	}{
 		{name: "sync duties", path: "/validator/duties/sync/0", body: `["0"]`, code: http.StatusBadRequest},
+		{name: "state committees", path: "/beacon/states/" + id + "/sync_committees", code: http.StatusBadRequest},
 		{name: "subscriptions", path: "/validator/sync_committee_subscriptions", body: `[{"validator_index":"0","sync_committee_indices":["0"],"until_epoch":"1000000"}]`, code: http.StatusBadRequest},
 		{name: "sync contribution", path: "/validator/sync_committee_contribution?slot=0&subcommittee_index=0&beacon_block_root=" + (common.Hash{1}).Hex(), code: http.StatusBadRequest},
 		{name: "empty contributions and proofs", path: "/validator/contribution_and_proofs", body: "[]", code: http.StatusOK},
@@ -210,6 +232,32 @@ func TestUnknownSyncCommitteeKey(t *testing.T) {
 		require.Error(t, err)
 		require.Equal(t, http.StatusInternalServerError, beaconhttp.WrapEndpointError(err).Code)
 	})
+}
+
+func TestSyncDutiesHeadGate(t *testing.T) {
+	_, _, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	h.beaconChainCfg.AltairForkEpoch = 1
+	fcu.HighestImportedDescendantVal = post.Slot() + h.beaconChainCfg.SlotsPerEpoch + 1
+	require.ErrorIs(t, h.headLag(), errHeadBehindForkChoice)
+	for _, tc := range []struct {
+		name               string
+		current, requested uint64
+		code               int
+	}{
+		{"current fork disabled", 0, 1, http.StatusBadRequest},
+		{"requested fork disabled", 1, 0, http.StatusBadRequest},
+		{"both enabled", 1, 1, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			clock.EXPECT().GetCurrentEpoch().Return(tc.current).AnyTimes()
+			h.ethClock = clock
+			path := "/eth/v1/validator/duties/sync/" + strconv.FormatUint(tc.requested, 10)
+			rec := httptest.NewRecorder()
+			h.mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["0"]`)))
+			require.Equal(t, tc.code, rec.Code, rec.Body.String())
+		})
+	}
 }
 
 func TestPhase0FutureSyncDuties(t *testing.T) {

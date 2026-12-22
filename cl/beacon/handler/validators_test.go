@@ -297,7 +297,7 @@ func TestValidatorListEndpointsLimitBody(t *testing.T) {
 		"/eth/v1/beacon/states/head/validator_balances":  "[]",
 		"/eth/v1/validator/liveness/0":                   "[]",
 		"/eth/v1/validator/duties/attester/0":            `["0"]`,
-		"/eth/v1/validator/duties/sync/0":                `["0"]`,
+		"/eth/v1/validator/duties/sync/1":                `["0"]`,
 		"/eth/v1/validator/sync_committee_subscriptions": "[]",
 	} {
 		t.Run(path, func(t *testing.T) {

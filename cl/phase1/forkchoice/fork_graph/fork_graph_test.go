@@ -2372,25 +2372,41 @@ func TestHeadFastPathRechecksRootAfterHeadMoves(t *testing.T) {
 
 func TestPhase0ChainSegmentCommittees(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	parent := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
-	require.NoError(t, utils.DecodeSSZSnappy(parent, block1, int(clparams.Phase0Version)))
-	cfg.AltairForkEpoch = parent.Block.Slot/cfg.SlotsPerEpoch + 1
+	first := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+	second := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+	require.NoError(t, utils.DecodeSSZSnappy(first, block1, int(clparams.Phase0Version)))
+	require.NoError(t, utils.DecodeSSZSnappy(second, block2, int(clparams.Phase0Version)))
+	cfg.AltairForkEpoch = second.Block.Slot/cfg.SlotsPerEpoch + 1
 	st := state.New(&cfg)
 	require.NoError(t, utils.DecodeSSZSnappy(st, anchor, int(clparams.Phase0Version)))
 	graph, err := NewForkGraphDisk(st, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{Beacon: true})
 	require.NoError(t, err)
-	_, result, err := graph.AddChainSegment(parent, true)
-	require.NoError(t, err)
-	require.Equal(t, Success, result)
-	t.Run("cache", func(t *testing.T) {
-		_, _, ok := graph.GetSyncCommittees(cfg.SyncCommitteePeriod(parent.Block.Slot))
+	g := graph.(*forkGraphDisk)
+	for _, block := range []*cltypes.SignedBeaconBlock{first, second} {
+		seg := beginStartedSegment(t, g, block)
+		if block == second {
+			require.Same(t, first, seg.parentBlock)
+		}
+		require.False(t, seg.buildLCUpdate)
+		seg.Transition()
+		post, result, err := g.CommitChainSegment(seg)
+		require.NoError(t, err)
+		require.Equal(t, Success, result)
+		require.Equal(t, clparams.Phase0Version, post.Version())
+		require.Nil(t, seg.lcBootstrap)
+		require.Nil(t, seg.lcUpdate)
+		require.Zero(t, seg.syncCommittees)
+		_, _, ok := g.GetSyncCommittees(cfg.SyncCommitteePeriod(block.Block.Slot))
 		require.False(t, ok)
-	})
+		_, ok = g.GetLightClientBootstrap(seg.blockRoot)
+		require.False(t, ok)
+		require.Nil(t, g.NewestLightClientUpdate())
+	}
 	t.Run("first Altair block", func(t *testing.T) {
 		child := cltypes.NewSignedBeaconBlock(&cfg, clparams.AltairVersion)
 		child.Block.Slot = cfg.AltairForkEpoch * cfg.SlotsPerEpoch
-		child.Block.ParentRoot = mustBlockRoot(t, parent)
-		seg := beginStartedSegment(t, graph.(*forkGraphDisk), child)
+		child.Block.ParentRoot = mustBlockRoot(t, second)
+		seg := beginStartedSegment(t, g, child)
 		require.False(t, seg.buildLCUpdate)
 	})
 }
