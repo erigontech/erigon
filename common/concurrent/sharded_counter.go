@@ -24,8 +24,8 @@ import (
 // ShardedCounter is a counter split over per-P shards on separate cache lines, so adds on
 // different Ps write no shared line. Each shard counts adds and subtractions apart, and both only
 // grow. Load reads every subtraction before any add, so it never reports less than the count had at
-// some moment during the call: a Load of 0 means the count was 0 then, even while counts move
-// between shards. The zero value is ready to use.
+// some moment during the call. So while the count is never negative, a Load of 0 means it was 0
+// then, even while counts move between shards. The zero value is ready to use.
 type ShardedCounter struct {
 	shards atomic.Pointer[[]counterShard]
 }
@@ -56,7 +56,11 @@ func (c *ShardedCounter) Add(delta int64) {
 }
 
 func (c *ShardedCounter) Load() int64 {
-	s := c.load()
+	p := c.shards.Load()
+	if p == nil {
+		return 0
+	}
+	s := *p
 	var sum int64
 	for i := range s {
 		sum -= s[i].subtracted.Load()

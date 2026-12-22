@@ -257,3 +257,15 @@ func TestClosingWaitGroup_DoneOnAnotherGoroutine(t *testing.T) {
 		consumers.Wait()
 	}
 }
+
+func TestClosingWaitGroup_UnmatchedDonePanicsInWait(t *testing.T) {
+	var g ClosingWaitGroup
+	g.Done()
+	g.BeginClose()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Wait returned after a Done without TryAdd")
+		}
+	}()
+	g.Wait()
+}

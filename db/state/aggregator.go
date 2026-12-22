@@ -2594,18 +2594,17 @@ func (a *Aggregator) acquireVisibleFiles() (v *aggregatorVisible) {
 		if a.visible.Load() == v {
 			break
 		}
-		v.refcnt.Add(-1) // mis-pinned a superseded generation
-		a.reclaimRetired()
+		a.releaseVisibleFiles(v) // mis-pinned a superseded generation; drop and retry
 	}
 	return v
 }
 
 // releaseVisibleFiles drops a pin taken by acquireVisibleFiles.
-// Only a superseded generation can be reclaimed, and the publisher reclaims after it swaps in
-// the next one, so a release that still sees v current leaves the reclaim to the publisher.
+// Only a drained superseded generation can be reclaimed, and the publisher reclaims after it
+// swaps in the next one, so only a release that leaves a superseded v unpinned takes the lock.
 func (a *Aggregator) releaseVisibleFiles(v *aggregatorVisible) {
 	v.refcnt.Add(-1)
-	if a.visible.Load() != v {
+	if a.visible.Load() != v && v.refcnt.Load() == 0 {
 		a.reclaimRetired()
 	}
 }

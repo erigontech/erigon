@@ -89,3 +89,9 @@ func TestShardedCounterLoadSeesAPinHandedOver(t *testing.T) {
 		}
 	}
 }
+
+func TestShardedCounterLoadOfUnusedCounterAllocatesNoShards(t *testing.T) {
+	var c ShardedCounter
+	require.Zero(t, c.Load())
+	require.Nil(t, c.shards.Load())
+}

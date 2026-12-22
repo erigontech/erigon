@@ -680,7 +680,7 @@ func (db *MdbxKV) registerLiveTx(tx *MdbxTx, readOnly bool) {
 		openedAt: openedAt,
 		stack:    stack,
 	}
-	count := db.txs.Len()
+	count := len(db.liveTxs)
 	db.liveTxsMu.Unlock()
 
 	db.log.Trace("MDBX_TX_OPEN", "id", id, "kind", kind, "count", count, "stack", stack)
@@ -697,7 +697,7 @@ func (db *MdbxKV) unregisterLiveTx(tx *MdbxTx, event string) {
 	if ok {
 		delete(db.liveTxs, tx)
 	}
-	count := db.txs.Len()
+	count := len(db.liveTxs)
 	db.liveTxsMu.Unlock()
 
 	if !ok {
@@ -1369,7 +1369,9 @@ func (tx *MdbxTx) Commit() error {
 	// investigating GC / openTxs behavior. Gated behind the same env var so
 	// production runs don't get a log line per chaindata commit.
 	if mdbxTraceTx && tx.db.opts.label == dbcfg.ChainDB {
-		openTxs := tx.db.txs.Len()
+		tx.db.liveTxsMu.Lock()
+		openTxs := len(tx.db.liveTxs) + 1 // the committer has already left liveTxs
+		tx.db.liveTxsMu.Unlock()
 		tx.db.opts.log.Info(
 			"[mdbx] commit",
 			"whole", latency.Whole,

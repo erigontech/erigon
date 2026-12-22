@@ -990,17 +990,16 @@ func (s *BaseRoSnapshots) acquireVisible() *snapshotVisible {
 		if s.visible.Load() == v {
 			return v
 		}
-		v.refcnt.Add(-1)
-		s.reclaimRetired()
+		s.releaseVisible(v)
 	}
 }
 
-// releaseVisible drops a pin taken by acquireVisible. A release of a superseded generation
-// triggers reclamation of drained generations' retired files; while v is current, the publisher
-// reclaims after it swaps in the next one.
+// releaseVisible drops a pin taken by acquireVisible. A release that leaves a superseded
+// generation unpinned triggers reclamation of drained generations' retired files; while v is
+// current, the publisher reclaims after it swaps in the next one.
 func (s *BaseRoSnapshots) releaseVisible(v *snapshotVisible) {
 	v.refcnt.Add(-1)
-	if s.visible.Load() != v {
+	if s.visible.Load() != v && v.refcnt.Load() == 0 {
 		s.reclaimRetired()
 	}
 }

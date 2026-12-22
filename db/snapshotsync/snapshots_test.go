@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -2147,6 +2148,36 @@ func TestOpenListOpensOnlyNamedFiles(t *testing.T) {
 	require.Equal(1, s.dirty[snaptype2.Enums.Headers].Len())
 	require.False(visibleHas(s, snaptype2.Enums.Headers, 10_000, 20_000))
 	require.Equal(10_000-1, int(s.IndicesMax()))
+}
+
+// Releasing a superseded generation that another reader still pins has nothing to reclaim, so
+// it must not wait for dirtyLock.
+func TestReleaseOfPinnedSupersededGenerationSkipsDirtyLock(t *testing.T) {
+	logger := log.New()
+	tmpDir := t.TempDir()
+	for _, snT := range snaptype2.BlockSnapshotTypes {
+		createTestSegmentFile(t, 0, 1_000, snT.Enum(), tmpDir, version.V1_0, logger)
+	}
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, tmpDir, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	first, second := s.View(), s.View()
+	require.NoError(t, s.OpenFolder()) // supersedes the generation both views pin
+
+	s.dirtyLock.Lock()
+	released := make(chan struct{})
+	go func() {
+		first.Close()
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Error("the release of a still-pinned superseded generation waited for dirtyLock")
+	}
+	s.dirtyLock.Unlock()
+	<-released
+	second.Close()
 }
 
 // A reader pinned to generation G1 keeps every segment G1 references alive, even once an

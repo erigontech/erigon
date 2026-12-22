@@ -64,9 +64,6 @@ func (g *ClosingWaitGroup) Done() {
 	}
 }
 
-// Len is the number of registered callers that have not called Done.
-func (g *ClosingWaitGroup) Len() int64 { return g.n.Load() }
-
 // TryGo is sync.WaitGroup.Go with the close latch: it runs f in a registered
 // goroutine, or returns false without running it once BeginClose has latched.
 func (g *ClosingWaitGroup) TryGo(f func()) bool {
@@ -94,7 +91,13 @@ func (g *ClosingWaitGroup) Wait() {
 	defer g.waiters.Add(-1)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for g.n.Load() > 0 {
+	for {
+		switch n := g.n.Load(); {
+		case n == 0:
+			return
+		case n < 0:
+			panic("concurrent.ClosingWaitGroup: negative counter")
+		}
 		g.condLocked().Wait()
 	}
 }
