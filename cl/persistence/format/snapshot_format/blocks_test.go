@@ -170,7 +170,6 @@ func TestSnapshotBlockJSONForkFields(t *testing.T) {
 					}
 				}
 			}
-			var buf bytes.Buffer
 			source := cltypes.NewSignedBeaconBlock(cfg, version)
 			reader := snapshot_format.MockBlockReader{Block: source.Block.Body.ExecutionPayload}
 			if version == clparams.DenebVersion {
@@ -179,10 +178,9 @@ func TestSnapshotBlockJSONForkFields(t *testing.T) {
 			if version >= clparams.BellatrixVersion && version < clparams.GloasVersion {
 				reader.Block.BlockHash[0] = 1
 			}
-			_, err := snapshot_format.WriteBlockForSnapshot(&buf, source, nil)
-			require.NoError(t, err)
+			frame := writeBlockFrame(t, source)
 			check(source.Block.Body, false)
-			block, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(buf.Bytes()), &reader, cfg)
+			block, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), &reader, cfg)
 			require.NoError(t, err)
 			if version == clparams.Phase0Version {
 				block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
@@ -192,7 +190,7 @@ func TestSnapshotBlockJSONForkFields(t *testing.T) {
 				blinded, err := block.Blinded()
 				require.NoError(t, err)
 				check(blinded.Block.Body, true)
-				stored, err := snapshot_format.ReadBlindedBlockFromSnapshot(&buf, cfg)
+				stored, err := snapshot_format.ReadBlindedBlockFromSnapshot(bytes.NewReader(frame), cfg)
 				require.NoError(t, err)
 				check(stored.Block.Body, true)
 			}
