@@ -24,8 +24,10 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -58,7 +60,9 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 			cfg.GloasForkEpoch = 3
 			s := state.New(&cfg)
 			s.SetVersion(tc.blockVersion)
-			validator := solid.NewValidatorFromParameters(common.Bytes48{}, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+			key, err := bls.GenerateKey()
+			require.NoError(t, err)
+			validator := solid.NewValidatorFromParameters(common.Bytes48(bls.CompressPublicKey(key.PublicKey())), common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
 			require.NoError(t, s.AddValidator(validator, cfg.MaxEffectiveBalance))
 			opPool := pool.NewOperationsPool(&cfg)
 			submitted := cltypes.NewAttesterSlashing(tc.submittedVersion)
@@ -67,6 +71,13 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 			submitted.Attestation_2.AttestingIndices.Append(0)
 			submitted.Attestation_1.Data.BeaconBlockRoot = common.Hash{1}
 			submitted.Attestation_2.Data.BeaconBlockRoot = common.Hash{2}
+			domain, err := s.GetDomain(cfg.DomainBeaconAttester, 0)
+			require.NoError(t, err)
+			for _, att := range []*cltypes.IndexedAttestation{submitted.Attestation_1, submitted.Attestation_2} {
+				root, err := fork.ComputeSigningRoot(att.Data, domain)
+				require.NoError(t, err)
+				att.Signature = common.Bytes96(key.Sign(root[:]).Bytes())
+			}
 			originalCap := submitted.Attestation_1.AttestingIndices.Cap()
 			originalRoot, err := submitted.HashSSZ()
 			require.NoError(t, err)
