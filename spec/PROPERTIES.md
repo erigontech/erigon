@@ -50,6 +50,12 @@ state: if the prune distance sits inside the publish distance, the archive
 publishes ranges it then prunes, and that is a configuration check costing no
 exploration at all.
 
+The anchor reaches the code through one interface. A forkchoice update carries
+head, safe and finalized together, all three are persisted, and an unwind clears
+the latter two above the new head. So the scope boundary is not a line drawn for
+the model's convenience — it is an API boundary that already exists, and
+`execfinality` is where the archive reads across it.
+
 Every position the fleet shares therefore moves one way, and keeps moving.
 
 **The node tip** — where one node's coverage ends; what it holds and can answer
@@ -252,11 +258,17 @@ rebuilds that name from other pieces. The current mitigation is to withhold.
 A range the fleet is serving stays valid. Safe below the finalized tip and at
 risk above it, so the publish frontier belongs at or below an unwind floor.
 
-The code has no such floor. `MergeMinAgeSteps` holds merges back near the
-frontier, but its stated reason is giving peers time to finish downloading, not
-unwind safety, and it is off by default. The collision between a cut range and a
-rebuilt name is handled separately, by withholding. Two concerns, two unrelated
-mechanisms, neither derived from a position that cannot be unwound.
+Retire has such a floor. `execfinality.RetireToBlock` returns `finalized - 1` as
+the last block files may hold, falling back to `head - MaxReorgDepth - 1` when
+finality is unknown or the cycle is the initial one, and `CollateToTxNum` lowers
+it further below the lowest block that still has a changeset, because that block
+can still be unwound.
+
+Merge does not. `MergeMinAgeSteps` holds ranges back near the frontier, but its
+stated reason is giving peers time to finish downloading, not unwind safety, and
+it is off by default. The collision between a cut range and a rebuilt name is
+handled separately again, by withholding. So one position is anchored to finality
+and the others are anchored to a step count, a reorg cushion, or nothing.
 
 ### F3 — An owed range can be obtained from someone
 
