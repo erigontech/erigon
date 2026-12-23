@@ -602,6 +602,12 @@ func EncodeString(s []byte, w io.Writer, buffer []byte) error {
 	}
 }
 
+// EncodeStringPrefixToBuf encodes the prefix of a size-byte string into to and returns the number
+// of bytes written. A single byte below SingleByteThreshold has no prefix.
+func EncodeStringPrefixToBuf(size int, to []byte) int {
+	return encodePrefixToBuf(size, to, EmptyStringCode, LongStringCode)
+}
+
 // EncodeStringPrefix writes a string-type size prefix via w.
 func EncodeStringPrefix(size int, w io.Writer, buffer []byte) error {
 	return encodePrefix(size, w, buffer, EmptyStringCode, LongStringCode)

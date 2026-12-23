@@ -21,7 +21,6 @@ package trie
 
 import (
 	"bytes"
-	"slices"
 
 	keccak "github.com/erigontech/fastkeccak"
 
@@ -35,15 +34,18 @@ import (
 const maxListIndexBytes = 9
 
 // A chunk of leaves is encoded and then hashed in one keccak.SumMany256 call, so a four-lane
-// kernel hashes four leaves per permutation. It ends at listChunk leaves or listChunkBytes;
-// the byte bound caps the chunk's memory and fits four leaves of up to 1 MiB, so larger leaves
-// leave lanes empty. A leaf of listOwnLeafBytes or more gets a buffer of its exact size:
-// growing one shared buffer to the byte bound would allocate about twice the chunk.
+// kernel hashes four leaves per permutation. It ends at listChunk leaves, or past listChunkBytes
+// at the next multiple of the lane count, so that large leaves leave no lane empty. A leaf of
+// listOwnLeafBytes or more keeps its buffer and the next leaf starts a new one: growing one
+// shared buffer to the byte bound would allocate about twice the chunk.
 const (
 	listChunk        = 64
 	listChunkBytes   = 4 << 20
 	listOwnLeafBytes = 32 << 10
 )
+
+// maxLeafHeader is the list prefix, the compact key as an RLP string, and the value's prefix.
+const maxLeafHeader = 9 + (1 + maxListIndexBytes + 1) + 9
 
 type listKey struct {
 	n   int
@@ -85,12 +87,13 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 	// branch; a missing neighbor has depth -1, keys with no shared prefix branch at depth 0.
 	var keys [listChunk + 1]listKey
 	var depths [listChunk + 1]int
-	var spans [listChunk][2]int
-	var own [listChunk][]byte // large leaves; spans index buf for the others
+	var leaves [listChunk][]byte
 	var msgs [listChunk][]byte
 	var hashes [listChunk][32]byte
 	var h listHasher
-	var buf, value bytes.Buffer
+	var header [maxLeafHeader]byte
+	var buf bytes.Buffer
+	lanes := keccak.SumManyLanes()
 	keys[0].set(listIndex(0, size))
 	depths[0] = -1
 	for first := 0; first < size; {
@@ -105,38 +108,33 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 
 		buf.Reset()
 		n, chunkBytes := 0, 0
-		for n < maxN && chunkBytes < listChunkBytes {
-			value.Reset()
-			encodeIndex(listIndex(first+n, size), &value)
-			compact := nibbles.HexToCompactInto(h.keyBuf[:0], keys[n].hex[max(depths[n], depths[n+1])+1:keys[n].n])
-			payload := rlp.StringLen(compact) + rlp.StringLen(value.Bytes())
+		for n < maxN && (chunkBytes < listChunkBytes || n%lanes != 0) {
+			// The header depends on the value, so it is written into a gap left before the value.
 			start := buf.Len()
-			_ = rlp.EncodeListPrefix(payload, &buf, h.prefix[:])
-			_ = rlp.EncodeString(compact, &buf, h.prefix[:])
-			if value.Len() >= listOwnLeafBytes {
-				_ = rlp.EncodeStringPrefix(value.Len(), &buf, h.prefix[:])
-				// The capped append allocates the leaf without zeroing it first.
-				own[n] = append(slices.Clip(buf.Bytes()[start:]), value.Bytes()...)
-				buf.Truncate(start)
-				chunkBytes += len(own[n])
-			} else {
-				_ = rlp.EncodeString(value.Bytes(), &buf, h.prefix[:])
-				spans[n] = [2]int{start, buf.Len()}
-				chunkBytes += buf.Len() - start
+			buf.Write(header[:])
+			encodeIndex(listIndex(first+n, size), &buf)
+			leaf := buf.Bytes()[start:]
+			value := leaf[maxLeafHeader:]
+			compact := nibbles.HexToCompactInto(h.keyBuf[:0], keys[n].hex[max(depths[n], depths[n+1])+1:keys[n].n])
+			valueLen := rlp.StringLen(value)
+			headerLen := rlp.EncodeListPrefixToBuf(rlp.StringLen(compact)+valueLen, header[:])
+			headerLen += rlp.EncodeStringToBuf(compact, header[headerLen:])
+			if valueLen > len(value) {
+				headerLen += rlp.EncodeStringPrefixToBuf(len(value), header[headerLen:])
 			}
+			leaf = leaf[maxLeafHeader-headerLen:]
+			copy(leaf, header[:headerLen])
+			if len(leaf) >= listOwnLeafBytes {
+				buf = bytes.Buffer{}
+			}
+			leaves[n] = leaf
+			chunkBytes += len(leaf)
 			n++
 		}
 
-		all := buf.Bytes()
-		leafAt := func(i int) []byte {
-			if own[i] != nil {
-				return own[i]
-			}
-			return all[spans[i][0]:spans[i][1]]
-		}
 		hashed := 0
 		for i := range n {
-			if leaf := leafAt(i); len(leaf) >= length.Hash {
+			if leaf := leaves[i]; len(leaf) >= length.Hash {
 				msgs[hashed] = leaf
 				hashed++
 			}
@@ -147,7 +145,7 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 		hashed = 0
 		for i := range n {
 			var ref trieRef
-			if node := leafAt(i); len(node) >= length.Hash {
+			if node := leaves[i]; len(node) >= length.Hash {
 				ref[0] = rlp.EmptyStringCode + length.Hash
 				copy(ref[1:], hashes[hashed][:])
 				hashed++
@@ -157,7 +155,7 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 			h.stack = append(h.stack, ref)
 			h.closeBranches(keys[i].bytes(), depths[i], depths[i+1])
 		}
-		clear(own[:n])
+		clear(leaves[:n])
 		keys[0], depths[0] = keys[n], depths[n]
 		first += n
 	}
