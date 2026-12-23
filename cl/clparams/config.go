@@ -1952,29 +1952,30 @@ func GetConfigsByNetworkName(net string) (*NetworkConfig, *BeaconChainConfig, Ne
 	}
 }
 
-func GetAllCheckpointSyncEndpoints(net NetworkType) []string {
-	shuffle := func(urls []string) []string {
-		if len(urls) <= 1 {
-			return urls
-		}
-		retUrls := make([]string, len(urls))
-		perm := mathrand.Perm(len(urls))
-		for i, v := range perm {
-			retUrls[v] = urls[i]
-		}
-		return retUrls
-	}
-	// shuffle the list of URLs to avoid always using the same one
-	// order: custom URLs -> default URLs
-	urls := []string{}
-	urls = append(urls, shuffle(ConfigurableCheckpointsURLs)...)
-	if len(ConfigurableCheckpointsURLs) > 0 {
+func shuffleURLs(urls []string) []string {
+	if len(urls) <= 1 {
 		return urls
 	}
-	if checkpoints, ok := CheckpointSyncEndpoints[net]; ok {
-		urls = append(urls, shuffle(checkpoints)...)
+	retUrls := make([]string, len(urls))
+	perm := mathrand.Perm(len(urls))
+	for i, v := range perm {
+		retUrls[v] = urls[i]
 	}
-	return urls
+	return retUrls
+}
+
+// GetCustomCheckpointSyncEndpoints returns the operator-set URLs in random order. Use it for requests other than
+// the finalized state and block, which are all that the default endpoints serve.
+func GetCustomCheckpointSyncEndpoints() []string {
+	return shuffleURLs(ConfigurableCheckpointsURLs)
+}
+
+func GetAllCheckpointSyncEndpoints(net NetworkType) []string {
+	// order: custom URLs -> default URLs
+	if len(ConfigurableCheckpointsURLs) > 0 {
+		return GetCustomCheckpointSyncEndpoints()
+	}
+	return append([]string{}, shuffleURLs(CheckpointSyncEndpoints[net])...)
 }
 
 // Check if chain with a specific ID is supported or not
