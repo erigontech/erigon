@@ -14,7 +14,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-func testPayloadJSON(t *testing.T) string {
+func testPayloadJSON(t testing.TB) string {
 	t.Helper()
 	zero := hexutil.Uint64(0)
 	bal := hexutil.Bytes{0xc0}
@@ -94,10 +94,11 @@ func TestExecutionPayloadUnmarshalJSONSubslice(t *testing.T) {
 }
 
 func FuzzExecutionPayloadUnmarshalJSON(f *testing.F) {
-	payload := testPayloadJSON(&testing.T{})
+	payload := testPayloadJSON(f)
 	f.Add(payload)
 	f.Add(strings.Replace(payload, `"0x0102"`, `"0x01\u00302"`, 1))
 	f.Add(strings.Replace(payload, `{`, `{"transactions":[],`, 1))
+	f.Add(strings.Replace(payload, `{`, `{"\u0062lockAccessList":"0x01",`, 1))
 	f.Add(strings.Replace(payload, `"blockAccessList":"0xc0"`, `"blockAccessList":null`, 1))
 	f.Fuzz(func(t *testing.T, input string) {
 		if !json.Valid([]byte(input)) {

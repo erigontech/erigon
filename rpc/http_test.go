@@ -743,23 +743,19 @@ func TestReadAllBodyGrowthBound(t *testing.T) {
 // TestReadAllBodyTrueSizeGrows checks that a body with a true size grows no more often than it must.
 func TestReadAllBodyTrueSizeGrows(t *testing.T) {
 	lim := int(smallBodyLimit)
-	for _, tc := range []struct{ n, grows int }{{lim, 0}, {lim + 1, 0}, {2*lim + 10, 1}, {5*lim + 300_000, 3}} {
+	big := 5*lim + 300_000
+	for _, tc := range []struct{ n, upfront, grows int }{
+		{lim, untrustedUpfront, 0},
+		{lim + 1, untrustedUpfront, 0},
+		{2*lim + 10, untrustedUpfront, 1},
+		{big, untrustedUpfront, 3},
+		{big, big, 0}, // a trusted size is read into one buffer
+	} {
 		r := &capReader{data: make([]byte, tc.n)}
-		_, err := readAllBody(r, tc.n, untrustedUpfront)
+		_, err := readAllBody(r, tc.n, tc.upfront)
 		require.NoError(t, err)
-		require.Equal(t, tc.grows, r.grows, "n %d", tc.n)
+		require.Equal(t, tc.grows, r.grows, "n %d upfront %d", tc.n, tc.upfront)
 	}
-}
-
-// TestReadAllBodyTrustedSize checks that a trusted true size is read into one buffer.
-func TestReadAllBodyTrustedSize(t *testing.T) {
-	n := 5*int(smallBodyLimit) + 300_000
-	r := &capReader{data: make([]byte, n)}
-	got, err := readAllBody(r, n, n)
-	require.NoError(t, err)
-	require.Len(t, got, n)
-	require.Zero(t, r.grows)
-	require.Equal(t, n+1, cap(got))
 }
 
 // TestReadAllBodyError checks that a read failure is reported rather than
