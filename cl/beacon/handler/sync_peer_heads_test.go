@@ -34,15 +34,8 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-// dialedPeers returns real PeerHeads with n connected peers we dialed and none sampled.
-func dialedPeers(t *testing.T, n int) (*p2p.PeerHeads, []libp2ppeer.ID) {
-	t.Helper()
-	heads, pids, _ := dialedPeersOf(t, n, true)
-	return heads, pids
-}
-
-// dialedPeersOf is dialedPeers that also returns the local host. Without notify the test delivers
-// the connection callbacks itself.
+// dialedPeersOf returns the local host and real PeerHeads with n connected peers we dialed and none sampled.
+// Without notify the test delivers the connection callbacks itself.
 func dialedPeersOf(t *testing.T, n int, notify bool) (*p2p.PeerHeads, []libp2ppeer.ID, host.Host) {
 	t.Helper()
 	local, err := libp2p.New(libp2p.NoListenAddrs)
@@ -66,7 +59,7 @@ func dialedPeersOf(t *testing.T, n int, notify bool) (*p2p.PeerHeads, []libp2ppe
 // peerHeadsAt returns real PeerHeads whose connected peers report the given head slots.
 func peerHeadsAt(t *testing.T, headSlots ...uint64) *p2p.PeerHeads {
 	t.Helper()
-	heads, pids := dialedPeers(t, len(headSlots))
+	heads, pids, _ := dialedPeersOf(t, len(headSlots), true)
 	for i, slot := range headSlots {
 		heads.Observe(pids[i], heads.StartRequest(pids[i]), slot, true)
 	}
@@ -119,7 +112,7 @@ func TestPeerHeadsGivenToTheConstructorAreConsulted(t *testing.T) {
 
 func TestNoPeerHeadsKeepsTheNodeSynced(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	handler.peerHeads, _ = dialedPeers(t, 5)
+	handler.peerHeads, _, _ = dialedPeersOf(t, 5, true)
 	require.False(t, isSyncing(t, handler))
 }
 
@@ -137,7 +130,7 @@ func TestStalledNetworkDoesNotMakeTheNodeSyncing(t *testing.T) {
 func TestAFewSampledPeersDoNotMakeTheNodeSyncing(t *testing.T) {
 	_, _, _, _, postState, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	ahead := postState.Slot() + (handler.beaconChainCfg.SlotsPerEpoch + 1)
-	heads, pids := dialedPeers(t, 3)
+	heads, pids, _ := dialedPeersOf(t, 3, true)
 	handler.peerHeads = heads
 	refused := func() bool {
 		syncing := isSyncing(t, handler)

@@ -376,14 +376,17 @@ func TestValidateSlotDataWordRejectsMalformedFrames(t *testing.T) {
 
 	t.Run("unsupported version", func(t *testing.T) {
 		raw := encode(t, clparams.GloasVersion)
-		raw[0] = byte(clparams.HighestStateVersion + 1)
-		want := fmt.Sprintf("unsupported state version %d", raw[0])
-		require.EqualError(t, ValidateSlotDataWord(raw), want)
-		_, err := ReadSlotData(func(string, []byte) ([]byte, error) { return raw, nil }, 0)
-		require.EqualError(t, err, want)
-		reader := bytes.NewReader(raw)
-		require.EqualError(t, (&SlotData{}).Deserialize(reader), want)
-		require.Equal(t, 9, len(raw)-reader.Len())
+		require.NoError(t, ValidateSlotDataWord(raw))
+		for _, version := range []clparams.StateVersion{clparams.PQVersion, clparams.PQVersion + 1} {
+			raw[0] = byte(version)
+			want := fmt.Sprintf("unsupported state version %d", version)
+			require.EqualError(t, ValidateSlotDataWord(raw), want)
+			_, err := ReadSlotData(func(string, []byte) ([]byte, error) { return raw, nil }, 0)
+			require.EqualError(t, err, want)
+			reader := bytes.NewReader(raw)
+			require.EqualError(t, (&SlotData{}).Deserialize(reader), want)
+			require.Equal(t, 9, len(raw)-reader.Len())
+		}
 	})
 	t.Run("declared length", func(t *testing.T) {
 		raw := encode(t, clparams.ElectraVersion)

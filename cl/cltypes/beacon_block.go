@@ -537,6 +537,9 @@ func (b *BeaconBody) DecodeSSZStrict(buf []byte, version int) error {
 }
 
 func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
+	if version < 0 || version > int(clparams.HighestStateVersion) {
+		return fmt.Errorf("unsupported beacon body consensus version %d", version)
+	}
 	body := b
 	if v := clparams.StateVersion(version); v != b.Version {
 		body = &BeaconBody{Version: v, beaconCfg: b.beaconCfg, rootCache: new(atomic.Pointer[beaconBodyRootCacheEntry])}
