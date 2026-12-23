@@ -19,9 +19,11 @@ package rpc
 import (
 	"bytes"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -94,6 +96,43 @@ func TestSpooledAnswerRoom(t *testing.T) {
 		counted += n - counts[c]
 	}
 	require.EqualValues(t, 16, counted) // each answer once, whatever became of it
+}
+
+// A file starts only while the Go runtime has memory left under its limit for the spool's bytes on disk
+// and the answer; without it the answer stays in memory and counts as one that found no room.
+func TestSpooledAnswerNeedsMemory(t *testing.T) {
+	const limit, left = 256 << 20, 32 << 20
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(1 << 62))
+	require.EqualValues(t, math.MaxInt64, func() int64 {
+		defer debug.SetMemoryLimit(debug.SetMemoryLimit(math.MaxInt64))
+		return goMemoryLeft()
+	}()) // no limit never keeps an answer off the disk
+	debug.SetMemoryLimit(1<<62 - goMemoryLeft() + left) // what Go holds now, and left more
+	answer := bytes.Repeat([]byte("ab"), 300<<10)
+	for _, tt := range []struct {
+		name    string
+		onDisk  int64
+		file    bool
+		counted metrics.Counter
+	}{
+		{"the answer fits in the memory left", 0, true, spoolFile},
+		{"the spool's bytes on disk and the answer do not", limit / 2, false, spoolNoRoom},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			spool := newTestSpool(t.TempDir(), limit-tt.onDisk)
+			spool.limit = limit
+			counts := spoolCounts()
+			a := &spooledAnswer{spool: spool}
+			_, err := a.Write(answer)
+			require.NoError(t, err)
+			require.Equal(t, tt.file, a.f != nil)
+			require.Equal(t, string(answer), string(spooledBytes(t, a)))
+			a.close()
+			require.Equal(t, limit-tt.onDisk, spool.left.Load())
+			counts[tt.counted]++
+			require.Equal(t, counts, spoolCounts())
+		})
+	}
 }
 
 // The spool keeps an answer in memory when the disk would go below the limit free with all its room

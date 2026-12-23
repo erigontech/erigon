@@ -18,7 +18,9 @@ package rpc
 
 import (
 	"io"
+	"math"
 	"os"
+	rtmetrics "runtime/metrics"
 	"slices"
 	"sync/atomic"
 
@@ -87,13 +89,13 @@ func (a *spooledAnswer) toFile(p []byte) []byte {
 	return p[written:]
 }
 
-// create opens the file if the spool has room for need bytes and the disk has the room plus the limit
-// free, so the spool never takes the disk below the limit free, even with all its room in use. Room
-// can come back while the answer grows; a disk below that or a dir that cannot hold a file is not
-// tried again for this answer.
+// create opens the file if the spool has room for need bytes, the Go runtime has memory left for the
+// spool's bytes, and the disk has the room plus the limit free, so the spool never takes the disk below
+// the limit free, even with all its room in use. Room and memory can come back while the answer grows;
+// a disk below that or a dir that cannot hold a file is not tried again for this answer.
 func (a *spooledAnswer) create(need int64) bool {
 	room := a.spool.left.Load()
-	if room < need {
+	if room < need || goMemoryLeft() < a.spool.limit-room+need {
 		return false
 	}
 	if u, err := disk.Usage(a.spool.dir); err == nil && u.Free >= uint64(room+a.spool.limit) {
@@ -107,6 +109,19 @@ func (a *spooledAnswer) create(need int64) bool {
 	// The open file outlives its name, so nothing is left if the process dies.
 	a.named = dir.RemoveFile(a.f.Name()) != nil
 	return true
+}
+
+// goMemoryLeft is how far the Go runtime's memory is below GOMEMLIMIT. A file starts only while the
+// spool's bytes on disk fit in it too. With the heap at the limit, the file's pages come out of the
+// headroom the limit leaves, and a handler that waits on the disk keeps its heap while others go on:
+// a 2 GB node under saturating load was OOM killed that way.
+func goMemoryLeft() int64 {
+	s := []rtmetrics.Sample{{Name: "/gc/gomemlimit:bytes"}, {Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
+	rtmetrics.Read(s)
+	if s[0].Value.Uint64() >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(s[0].Value.Uint64()) - int64(s[1].Value.Uint64()-s[2].Value.Uint64())
 }
 
 // used reports whether any of the answer reached the spool, in its file or in memory.
@@ -146,6 +161,6 @@ func (a *spooledAnswer) close() {
 			spoolFile.Inc()
 		}
 	} else if !a.noFile && len(a.mem) >= jsonstream.FlushThreshold {
-		spoolNoRoom.Inc() // it asked for a file at every write and the room never had it
+		spoolNoRoom.Inc() // it asked for a file at every write and the room or the memory never had it
 	}
 }
