@@ -297,7 +297,6 @@ func TestResetDropsARunPastTheCap(t *testing.T) {
 	}
 }
 
-// releasedLogs is what the arena keeps for reuse: the entries past the run.
 // What one transaction's gas can buy, under the EIP-7825 cap.
 const (
 	maxLogsPerTxn     = int(params.MaxTxnGasLimit / params.LogGas)     // 44739
@@ -322,6 +321,7 @@ func TestOnLogIndexAcrossEndTransaction(t *testing.T) {
 	require.Equal(t, []uint{0, 1, 2}, indices)
 }
 
+// releasedLogs is what the arena keeps for reuse: the entries past the run.
 func releasedLogs(ts *TransactionState) types.Logs {
 	var released types.Logs
 	run := ts.logs.entries
@@ -664,15 +664,12 @@ func TestReceiptLogsOutliveEntryReuse(t *testing.T) {
 	held := map[string]types.Logs{"GetLogs": receipt, "GetRawLogs": ts.GetRawLogs(0), "LogsSince": ts.LogsSince(0)}
 	entry := ts.logs.entries[0]
 
-	overwrite := func(ts *TransactionState) *types.Log {
-		ts.WithTxContext(2, 0)
-		lp := ts.AllocLog(common.Address{0x02}, 1, 3)
-		lp.Topics[0] = common.Hash{0xbb}
-		copy(lp.Data, []byte{9, 9, 9})
-		return lp
-	}
 	ts.Reset()
-	require.Same(t, entry, overwrite(ts))
+	ts.WithTxContext(2, 0)
+	lp := ts.AllocLog(common.Address{0x02}, 1, 3)
+	require.Same(t, entry, lp)
+	lp.Topics[0] = common.Hash{0xbb}
+	copy(lp.Data, []byte{9, 9, 9})
 
 	for name, logs := range held {
 		require.Equal(t, common.Address{0x01}, logs[0].Address, name)

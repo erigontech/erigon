@@ -1585,16 +1585,26 @@ func TestReleasePooledKeepsAnOversizedStateOutOfThePool(t *testing.T) {
 	require.NotSame(t, ts, NewPooled(NewNoopReader()))
 }
 
-func TestReleasePooledDropsALargeLogArena(t *testing.T) {
-	p := withSlotPool(t)
-	ts := NewPooled(NewNoopReader())
-	ts.WithTxContext(1, 0)
-	for range 64 {
-		ts.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, int(64*datasize.KB))})
+func TestReleaseDropsALargeLogArena(t *testing.T) {
+	for name, acquireRelease := range map[string]struct {
+		acquire func() *TransactionState
+		release func(*TransactionState)
+	}{
+		"ReleasePooled": {func() *TransactionState { return NewPooled(NewNoopReader()) }, ReleasePooled},
+		"ReleaseExec":   {func() *TransactionState { return AcquireExec(NewNoopReader(), nil, 1, 0) }, ReleaseExec},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := withSlotPool(t)
+			ts := acquireRelease.acquire()
+			ts.WithTxContext(1, 0)
+			for range 64 {
+				ts.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, int(64*datasize.KB))})
+			}
+			acquireRelease.release(ts)
+			require.Same(t, ts, p.held)
+			require.LessOrEqual(t, ts.logs.keptBytes(), int(maxPooledLogBytes))
+		})
 	}
-	ReleasePooled(ts)
-	require.Same(t, ts, p.held)
-	require.LessOrEqual(t, ts.logs.keptBytes(), int(maxPooledLogBytes))
 }
 
 func TestPooledStateRoundTripIsLikeNew(t *testing.T) {
