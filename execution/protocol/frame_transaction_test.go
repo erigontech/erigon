@@ -755,7 +755,9 @@ func TestFrameTransactionRollsBackSelfDelegation(t *testing.T) {
 func TestFrameTransactionRequiredFeeOverflow(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
+	// The largest fee the 128-bit cap allows; the uncapped base fee still overflows the required fee.
 	tx.Fees.MaxFee.SetAllOne()
+	tx.Fees.MaxFee.Rsh(&tx.Fees.MaxFee, 128)
 	evm.Context.BaseFee.SetAllOne()
 	_, err := applyFrameTest(t, evm, tx)
 	require.ErrorIs(t, err, types.ErrFrameFeeBudget)

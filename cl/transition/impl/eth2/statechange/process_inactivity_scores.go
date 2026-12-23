@@ -32,6 +32,7 @@ func ProcessInactivityScores(s abstract.BeaconState, eligibleValidatorsIndicies 
 		return nil
 	}
 
+	_, cached := s.(*state.CachingBeaconState)
 	return threading.ParallellForLoop(runtime.NumCPU(), 0, len(eligibleValidatorsIndicies), func(i int) error {
 		validatorIndex := eligibleValidatorsIndicies[i]
 
@@ -40,6 +41,7 @@ func ProcessInactivityScores(s abstract.BeaconState, eligibleValidatorsIndicies 
 		if err != nil {
 			return err
 		}
+		original := score
 		if score == 0 && unslashedIndicies[s.BeaconConfig().TimelyTargetFlagIndex][validatorIndex] {
 			return nil
 		}
@@ -53,9 +55,9 @@ func ProcessInactivityScores(s abstract.BeaconState, eligibleValidatorsIndicies 
 			score -= min(s.BeaconConfig().InactivityScoreRecoveryRate, score)
 		}
 
-		if err := s.SetValidatorInactivityScore(int(validatorIndex), score); err != nil {
-			return err
+		if cached && score == original {
+			return nil
 		}
-		return nil
+		return s.SetValidatorInactivityScore(int(validatorIndex), score)
 	})
 }

@@ -17,6 +17,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	blst "github.com/supranational/blst/bindings/go"
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -40,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 )
@@ -2258,4 +2261,64 @@ func TestAggregateAndProofImmediateClaimLostDuringVerification(t *testing.T) {
 			require.ErrorIs(t, err, tc.want)
 		})
 	}
+}
+
+func attestingIndices(n int) []uint64 {
+	indices := make([]uint64, n)
+	for i := range indices {
+		indices[i] = uint64(i)
+	}
+	return indices
+}
+
+func TestAggregateMessageSignatureMatchesCompressedAggregate(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	indices := attestingIndices(64)
+	pks := make([][]byte, len(indices))
+	for i, index := range indices {
+		pk, err := s.ValidatorPublicKey(int(index))
+		require.NoError(t, err)
+		pks[i] = pk[:]
+	}
+	want, err := bls.AggregatePublickKeys(pks)
+	require.NoError(t, err)
+
+	_, _, key, err := AggregateMessageSignature(s, agg.SignedAggregateAndProof, indices)
+	require.NoError(t, err)
+	require.Equal(t, want, bls.CompressPublicKey(key))
+}
+
+func TestGetSignaturesOnAggregatePassesDecodedAggregateKey(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	data, err := GetSignaturesOnAggregate(s, agg.SignedAggregateAndProof, attestingIndices(4))
+	require.NoError(t, err)
+	require.Nil(t, data.Pks[2])
+	require.Len(t, data.decodedPks, len(data.Signatures))
+	require.Nil(t, data.decodedPks[0])
+	require.Nil(t, data.decodedPks[1])
+	require.NotNil(t, data.decodedPks[2])
+}
+
+func TestGetSignaturesOnAggregateRejectsInvalidParticipantKey(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	validator := s.ValidatorSet().Get(1).Clone()
+	validator.SetPublicKey([48]byte(bytes.Repeat([]byte{0xff}, 48)))
+	s.SetValidatorAtIndex(1, validator)
+
+	_, err := GetSignaturesOnAggregate(s, agg.SignedAggregateAndProof, []uint64{0, 1})
+	require.Error(t, err)
+}
+
+func TestGetSignaturesOnAggregateRejectsCancellingKeys(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	pk, err := s.ValidatorPublicKey(0)
+	require.NoError(t, err)
+	affine := new(blst.P1Affine).Uncompress(pk[:])
+	require.NotNil(t, affine)
+	validator := s.ValidatorSet().Get(1).Clone()
+	validator.SetPublicKey([48]byte(new(blst.P1).Sub(affine).ToAffine().Compress()))
+	s.SetValidatorAtIndex(1, validator)
+
+	_, err = GetSignaturesOnAggregate(s, agg.SignedAggregateAndProof, []uint64{0, 1})
+	require.ErrorIs(t, err, bls.ErrInfinitePublicKey)
 }

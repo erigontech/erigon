@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -39,6 +41,10 @@ type ecrecoverAccessReader struct {
 	code         map[accounts.Address][]byte
 	accountReads map[accounts.Address]int
 	codeReads    map[accounts.Address]int
+}
+
+func (r *ecrecoverAccessReader) ReadAccountCodeSize(addr accounts.Address) (int, error) {
+	return len(r.code[addr]), nil
 }
 
 func (r *ecrecoverAccessReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
@@ -249,6 +255,8 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 		{name: "delegation prefix only", input: input, code: delegationCode[:3], gas: 5900, wantRead: true},
 		{name: "short delegation", input: input, code: delegationCode[:22], gas: 5900, wantRead: true},
 		{name: "long delegation", input: input, code: append(slices.Clone(delegationCode), 0), gas: 5900, wantRead: true},
+		{name: "max-size code", input: input, code: make([]byte, params.MaxCodeSize), gas: 5900, wantRead: true},
+		{name: "delegation-size code", input: input, code: make([]byte, types.DelegateDesignationCodeSize), gas: 5900, wantRead: true},
 		{name: "reverted delegation", input: input, code: delegationCode, gas: 5900, wantRead: true, output: expected, revert: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -284,7 +292,7 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 			ts.PopSnapshot(snapshot)
 
 			require.Equal(t, tc.wantRead, reader.accountReads[signer] > 0, "signer account read")
-			require.Equal(t, tc.wantRead && len(tc.code) > 0, reader.codeReads[signer] > 0, "signer code read")
+			require.Equal(t, tc.wantRead && len(tc.code) == types.DelegateDesignationCodeSize, reader.codeReads[signer] > 0, "signer code read")
 			require.Equal(t, tc.warm || (tc.wantRead && !tc.revert), ts.AddressInAccessList(signer))
 			require.Zero(t, reader.accountReads[target])
 			require.Zero(t, reader.codeReads[target])
@@ -298,6 +306,51 @@ func TestEcrecoverAccountAccess(t *testing.T) {
 				want = append(want, types.AccountChanges{Address: signer.Value()})
 			}
 			require.Equal(t, want, io.AsBlockAccessList())
+		})
+	}
+}
+
+// A nested call without a tracer takes the stateful path too: a signer with code gives an empty result after
+// the code size check, and the cold check costs 5,900 gas in all.
+func TestNestedEcrecoverRejectsSignerWithCode(t *testing.T) {
+	fixtures, err := loadJson("ecRecover")
+	require.NoError(t, err)
+	index := slices.IndexFunc(fixtures, func(f precompiledTest) bool { return f.Name == "ValidKey" })
+	require.NotEqual(t, -1, index)
+	input := common.FromHex(fixtures[index].Input)
+	signer := accounts.InternAddress(common.BytesToAddress(common.FromHex(fixtures[index].Expected)))
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+
+	for _, tc := range []struct {
+		gas     uint64
+		success byte
+	}{{gas: 5899}, {gas: 5900, success: 1}} {
+		t.Run(fmt.Sprint(tc.gas), func(t *testing.T) {
+			// STATICCALL(gas, 0x01, 0, 128, 0, 0), then return the status and RETURNDATASIZE
+			code := []byte{
+				byte(CALLDATASIZE), byte(PUSH0), byte(PUSH0), byte(CALLDATACOPY),
+				byte(PUSH0), byte(PUSH0), byte(PUSH1), 128, byte(PUSH0), byte(PUSH1), 1, byte(PUSH2), byte(tc.gas >> 8), byte(tc.gas), byte(STATICCALL),
+				byte(PUSH0), byte(MSTORE), byte(RETURNDATASIZE), byte(PUSH1), 32, byte(MSTORE),
+				byte(PUSH1), 64, byte(PUSH0), byte(RETURN),
+			}
+			reader := &ecrecoverAccessReader{
+				code:         map[accounts.Address][]byte{signer: {byte(STOP)}, caller: code},
+				accountReads: make(map[accounts.Address]int),
+				codeReads:    make(map[accounts.Address]int),
+			}
+			ts := state.New(reader)
+			defer ts.Close()
+			ts.WithTxContext(1, 0)
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{})
+			prepareTx(evm, ts, caller)
+
+			out, _, _, err := evm.Call(accounts.ZeroAddress, caller, input, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.success, out[31], "status")
+			require.Zero(t, out[63], "return data size")
+			require.Zero(t, reader.codeReads[signer], "code that is not delegation-sized is not read")
 		})
 	}
 }

@@ -20,24 +20,51 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
 
-// First byte of a PQRegistrations table row; the rest of the row is zstd-compressed.
+// A PQRegistrations table row is the kind byte, the slot of the previous row written to the table (4 bytes, the
+// encoding of the table key) and the zstd-compressed payload.
 const (
 	// PQRegistrationsRowFull holds the SSZ of both lists.
-	PQRegistrationsRowFull byte = 1
+	PQRegistrationsRowFull byte = 3
 	// PQRegistrationsRowDiff holds the changes against the previous row.
-	PQRegistrationsRowDiff byte = 2
+	PQRegistrationsRowDiff byte = 4
+
+	pqRegistrationsRowHeaderSize = 5
 )
 
-// DecompressPQRegistrationsRow returns the payload of a stored row, without its kind byte.
-func DecompressPQRegistrationsRow(row []byte) ([]byte, error) {
-	if len(row) == 0 {
-		return nil, errors.New("empty PQ registrations row")
+// PQRegistrationsNoPreviousRow is the previous-row slot of the first row.
+//
+// The previous-row slots link the rows into a chain, so a lost row breaks the chain. The last row of the newest
+// interval has no row after it that points to it, so its loss is not detectable.
+const PQRegistrationsNoPreviousRow uint64 = math.MaxUint32
+
+// AppendPQRegistrationsRowHeader appends the kind byte and the previous-row slot of a row to dst.
+func AppendPQRegistrationsRowHeader(dst []byte, kind byte, previousSlot uint64) []byte {
+	return append(append(dst, kind), Encode64ToBytes4(previousSlot)...)
+}
+
+// ParsePQRegistrationsRow returns the kind, the previous-row slot and the compressed payload of a stored row.
+func ParsePQRegistrationsRow(row []byte) (kind byte, previousSlot uint64, compressed []byte, err error) {
+	if len(row) < pqRegistrationsRowHeaderSize {
+		return 0, 0, nil, fmt.Errorf("PQ registrations row has %d bytes, want at least %d", len(row), pqRegistrationsRowHeaderSize)
 	}
-	return DecompressZstd(row[1:])
+	if kind = row[0]; kind != PQRegistrationsRowFull && kind != PQRegistrationsRowDiff {
+		return 0, 0, nil, fmt.Errorf("unknown PQ registrations row kind %d", kind)
+	}
+	return kind, Decode64FromBytes4(row[1:pqRegistrationsRowHeaderSize]), row[pqRegistrationsRowHeaderSize:], nil
+}
+
+// DecompressPQRegistrationsRow returns the payload of a stored row, without its header.
+func DecompressPQRegistrationsRow(row []byte) ([]byte, error) {
+	_, _, compressed, err := ParsePQRegistrationsRow(row)
+	if err != nil {
+		return nil, err
+	}
+	return DecompressZstd(compressed)
 }
 
 // ParsePQListDiff splits the list part at the start of a PQ registrations diff payload into the new list length, the
@@ -73,14 +100,14 @@ func CheckPQRegistrationsRow(row []byte, validatorLimit, builderLimit uint64) er
 	if len(row) == 0 {
 		return nil
 	}
-	switch row[0] {
-	case PQRegistrationsRowFull:
-		return CheckFullPQRegistrationsRow(row, validatorLimit, builderLimit)
-	case PQRegistrationsRowDiff:
-		return checkPQRegistrationsDiffRow(row, validatorLimit, builderLimit)
-	default:
-		return fmt.Errorf("unknown PQ registrations row kind %d", row[0])
+	kind, _, _, err := ParsePQRegistrationsRow(row)
+	if err != nil {
+		return err
 	}
+	if kind == PQRegistrationsRowFull {
+		return CheckFullPQRegistrationsRow(row, validatorLimit, builderLimit)
+	}
+	return checkPQRegistrationsDiffRow(row, validatorLimit, builderLimit)
 }
 
 func checkPQRegistrationsDiffRow(row []byte, validatorLimit, builderLimit uint64) error {
