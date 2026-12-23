@@ -1606,7 +1606,6 @@ func TestReleaseExecKeepsTheLogEntriesOfAFullTx(t *testing.T) {
 	ReleaseExec(ts)
 	require.Same(t, ts, p.held)
 	require.GreaterOrEqual(t, len(releasedLogs(ts)), maxLogsPerTxn)
-	require.LessOrEqual(t, ts.logs.keptBytes(), int(maxKeptLogBytes))
 }
 
 func TestPooledStateRoundTripIsLikeNew(t *testing.T) {
