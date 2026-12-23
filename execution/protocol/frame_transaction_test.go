@@ -1265,7 +1265,7 @@ func TestFrameTransactionEcrecoverVouchLifetime(t *testing.T) {
 	require.NoError(t, err)
 	signer := crypto.PubkeyToAddress(key.PublicKey)
 	input := signedEcrecoverInput(t, key, common.Hash{})
-	slot := crypto.Keccak256(crypto.Keccak256([]byte("EIP-8151 vouch")), input)
+	slot := crypto.Keccak256(input)
 
 	// Both frames use the same contract to call ECRECOVER and log its exact output.
 	reader := common.HexToAddress("0x2000")
@@ -1291,7 +1291,7 @@ func TestFrameTransactionEcrecoverVouchLifetime(t *testing.T) {
 	require.Len(t, result.FrameReceipts[1].Logs, 1)
 	require.EqualValues(t, common.LeftPadBytes(signer[:], 32), result.FrameReceipts[1].Logs[0].Data, "the vouch must apply in the frame that wrote it")
 	require.Len(t, result.FrameReceipts[2].Logs, 1)
-	require.Empty(t, result.FrameReceipts[2].Logs[0].Data, "the same input must return empty output in the next frame")
+	require.EqualValues(t, common.LeftPadBytes(signer[:], 32), result.FrameReceipts[2].Logs[0].Data, "the vouch is tx-scoped and must still apply in a later frame")
 }
 
 func TestFrameTransactionCodeDepositBudget(t *testing.T) {
