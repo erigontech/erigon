@@ -521,6 +521,25 @@ func TestForkchoiceRetriesBlockValidatedBeforeItsRejection(t *testing.T) {
 	}
 }
 
+func TestForkchoiceKeepsRejectionWhenCompetingBranchValidated(t *testing.T) {
+	m := New(t)
+	chain, err := m.GenerateChain(2, nil)
+	require.NoError(t, err)
+	failed := siblingOf(chain.Blocks[0])
+	requireBlocksInserted(t, m, chain.Blocks...)
+	requireBlocksInserted(t, m, failed)
+	requireValidationSuccess(t, m, chain.TopBlock)
+
+	runs, reported := timedOutForkchoice(t, m, failed.Hash(),
+		&stagedsync.RejectedBlockError{Number: failed.NumberU64(), Hash: failed.Hash(), Err: rules.ErrInvalidBlock})
+	require.Len(t, *reported, 1)
+
+	result, err := m.UpdateForkChoice(t.Context(), failed.Header())
+	require.NoError(t, err)
+	require.Equal(t, (*reported)[0], result)
+	require.Equal(t, 1, *runs)
+}
+
 // The rejection of block 1 or 2 of the chain 1-2-3 is checked against the validated block 3.
 func TestForkchoiceRejectionWithUnreadableValidatedChain(t *testing.T) {
 	lookupErr := errors.New("header lookup failed")
@@ -631,18 +650,22 @@ func requireForkchoiceSuccess(t *testing.T, m *ExecModuleTester, block *types.Bl
 
 func TestForkchoiceIgnoresRejectionAfterSuccessWasAnswered(t *testing.T) {
 	ctx := t.Context()
-	m := New(t, WithParallelStateFlushing(true))
+	reader := &failingRejectionReader{}
+	m := New(t, WithParallelStateFlushing(true), WithBlockReaderWrap(func(br dbservices.FullBlockReader) dbservices.FullBlockReader {
+		reader.FullBlockReader = br
+		return reader
+	}))
 	chain, err := m.GenerateChain(2, nil)
 	require.NoError(t, err)
 	insertAndSwitchTo(t, m, chain.Blocks[:1])
 	parent, head := chain.Blocks[0], chain.TopBlock
 	requireBlocksInserted(t, m, head)
-	validation, err := m.ValidateChain(ctx, head)
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus)
+	requireValidationSuccess(t, m, head)
 	runs := 0
 	m.posStagedSync.MockExecFunc(stages.Finish, func(bool, *stagedsync.StageState, stagedsync.Unwinder, *execctx.SharedDomains, kv.TemporalRwTx, log.Logger) error {
 		runs++
+		// Without the header of the validated head, its parent is not known to be valid.
+		reader.hash, reader.badHeader = head.Hash(), true
 		return &stagedsync.RejectedBlockError{Number: parent.NumberU64(), Hash: parent.Hash(), Err: rules.ErrInvalidBlock}
 	})
 
@@ -669,9 +692,7 @@ func TestForkchoiceForgetsRejectionOnSetHead(t *testing.T) {
 
 	require.NoError(t, m.ExecModule.SetHead(t.Context(), 1))
 
-	result, err := m.UpdateForkChoice(t.Context(), head.Header())
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status, result.ValidationError)
+	requireForkchoiceSuccess(t, m, head)
 	require.Equal(t, 2, *runs)
 }
 
@@ -685,9 +706,7 @@ func TestForkchoiceForgetsOperationalErrorAfterTimeout(t *testing.T) {
 	runs, reported := timedOutForkchoice(t, m, head.Hash(), errors.New("disk failure"))
 	require.Empty(t, *reported)
 
-	result, err := m.UpdateForkChoice(t.Context(), head.Header())
-	require.NoError(t, err)
-	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+	requireForkchoiceSuccess(t, m, head)
 	require.Equal(t, 2, *runs)
 }
 
