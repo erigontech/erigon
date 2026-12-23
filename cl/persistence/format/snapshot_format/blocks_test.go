@@ -180,12 +180,6 @@ func (r *countingBodyDB) BodyWithTransactions(_ context.Context, tx kv.Getter, h
 	return rawdb.ReadBodyWithTransactions(tx, hash, number)
 }
 
-func (r *countingBodyDB) Body(_ context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Body, uint32, error) {
-	r.reads++
-	body, _, count := rawdb.ReadBody(tx, hash, number)
-	return body, count, nil
-}
-
 func localSnapshot(t testing.TB, cfg *clparams.BeaconChainConfig) (*cltypes.SignedBeaconBlock, *getters.ExecutionSnapshotReader, *countingBodyDB) {
 	t.Helper()
 	block := cltypes.NewSignedBeaconBlock(cfg, clparams.DenebVersion)
