@@ -50,10 +50,7 @@ func (g *ClosingWaitGroup) TryAdd() bool {
 
 func (g *ClosingWaitGroup) Done() {
 	g.n.Add(-1)
-	if g.waiters.Load() == 0 {
-		return
-	}
-	if g.count() == 0 {
+	if g.waiters.Load() > 0 && g.count() == 0 {
 		g.mu.Lock()
 		g.condLocked().Broadcast()
 		g.mu.Unlock()
