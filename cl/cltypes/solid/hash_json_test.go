@@ -72,7 +72,7 @@ type hashJSONItem interface {
 	HashSSZ() ([32]byte, error)
 }
 
-func requireHashJSONParity(t *testing.T, expected []common.Hash, item hashJSONItem) {
+func requireHashJSONParity(t *testing.T, expected []common.Hash, item hashJSONItem) ([]byte, [32]byte) {
 	t.Helper()
 
 	want, err := json.Marshal(expected)
@@ -97,6 +97,7 @@ func requireHashJSONParity(t *testing.T, expected []common.Hash, item hashJSONIt
 	require.NoError(t, err)
 	require.Equal(t, sszBefore, sszAfter)
 	require.Equal(t, rootBefore, rootAfter)
+	return direct, rootBefore
 }
 
 func TestHashListMarshalJSONParity(t *testing.T) {
@@ -105,15 +106,11 @@ func TestHashListMarshalJSONParity(t *testing.T) {
 			hashes := makeTestHashes(n, 0)
 			limit := max(n, 16)
 			list := makeTestHashList(limit, hashes)
-			requireHashJSONParity(t, hashes, list)
+			encoded, wantRoot := requireHashJSONParity(t, hashes, list)
 
 			decoded := NewHashList(limit)
-			encoded, err := list.MarshalJSON()
-			require.NoError(t, err)
 			require.NoError(t, json.Unmarshal(encoded, decoded))
 			require.Equal(t, list.Bytes(), decoded.Bytes())
-			wantRoot, err := list.HashSSZ()
-			require.NoError(t, err)
 			gotRoot, err := decoded.HashSSZ()
 			require.NoError(t, err)
 			require.Equal(t, wantRoot, gotRoot)
@@ -126,15 +123,11 @@ func TestHashVectorMarshalJSONParity(t *testing.T) {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			hashes := makeTestHashes(n, 0)
 			vec := makeTestHashVector(hashes)
-			requireHashJSONParity(t, hashes, vec)
+			encoded, wantRoot := requireHashJSONParity(t, hashes, vec)
 
 			decoded := NewHashVector(n)
-			encoded, err := vec.MarshalJSON()
-			require.NoError(t, err)
 			require.NoError(t, json.Unmarshal(encoded, decoded))
 			require.Equal(t, vec.Bytes(), decoded.Bytes())
-			wantRoot, err := vec.HashSSZ()
-			require.NoError(t, err)
 			gotRoot, err := decoded.HashSSZ()
 			require.NoError(t, err)
 			require.Equal(t, wantRoot, gotRoot)
