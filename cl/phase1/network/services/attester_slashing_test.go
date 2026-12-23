@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -44,7 +45,7 @@ func TestAttesterSlashingServiceIgnoresDisjointIndices(t *testing.T) {
 			anchor.SetVersion(version)
 			synced := synced_data.NewSyncedDataManager(&cfg, true)
 			opPool := pool.NewOperationsPool(&cfg)
-			store, err := forkchoice.NewForkChoiceStore(nil, anchor, nil, opPool, nil, nil, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+			store, err := forkchoice.NewForkChoiceStore(eth_clock.NewEthereumClock(anchor.GenesisTime(), common.Hash{}, &cfg), anchor, nil, opPool, nil, nil, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
 			require.NoError(t, err)
 			root, err := anchor.BlockRoot()
 			require.NoError(t, err)
@@ -77,7 +78,7 @@ func TestAttesterSlashingServiceIgnoresSlashingFromGloas(t *testing.T) {
 	require.NoError(t, anchor.AddValidator(validator, cfg.MaxEffectiveBalance))
 	synced := synced_data.NewSyncedDataManager(&cfg, true)
 	opPool := pool.NewOperationsPool(&cfg)
-	store, err := forkchoice.NewForkChoiceStore(nil, anchor, nil, opPool, nil, beaconevents.NewEventEmitter(), synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	store, err := forkchoice.NewForkChoiceStore(eth_clock.NewEthereumClock(anchor.GenesisTime(), common.Hash{}, &cfg), anchor, nil, opPool, nil, beaconevents.NewEventEmitter(), synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, synced.OnHeadState(anchor))
 	slashing := newTestAttesterSlashing()

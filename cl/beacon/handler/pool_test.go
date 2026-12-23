@@ -290,6 +290,7 @@ func TestPoolAttesterSlashingRejectsDisjointIndices(t *testing.T) {
 					if route == "v1" {
 						clock.EXPECT().GetCurrentEpoch().Return(epoch)
 					}
+					clock.EXPECT().Now().Return(time.Unix(0, 0)).AnyTimes()
 					anchor := state.New(&cfg)
 					anchor.SetVersion(version)
 					synced := synced_data.NewSyncedDataManager(&cfg, true)
@@ -425,6 +426,7 @@ func TestPoolAttesterSlashingValidatesKnownSlashings(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			clock := eth_clock.NewMockEthereumClock(ctrl)
 			clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+			clock.EXPECT().Now().Return(time.Unix(0, 0)).AnyTimes()
 			key, err := bls.NewPrivateKeyFromIKM(make([]byte, 32))
 			require.NoError(t, err)
 			var pubKey common.Bytes48
