@@ -64,7 +64,7 @@ func (s *dbBlockSource) blockAndBAL(ctx context.Context, blockNum uint64) (*type
 	}
 
 	if sidecar := b.BlockAccessListSidecar(); !dbg.IgnoreBAL && len(sidecar.BlockAccessList()) > 0 {
-		if err := sidecar.ValidateForHeader(b.GasLimit()); err != nil {
+		if err := sidecar.ValidateForHeader(b.GasLimit(), s.cfg.chainConfig.IsBogota(b.Time())); err != nil {
 			return nil, nil, fmt.Errorf("invalid block access list: %w", err)
 		}
 		return b, sidecar.BlockAccessList(), nil
