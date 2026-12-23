@@ -670,6 +670,24 @@ func TestHTTPReusedBodyBuffer(t *testing.T) {
 	require.Less(t, serve(), uint64(len(body))/2, "second request")
 }
 
+// The slow-log callback reads the request while the call runs, so the next request may reuse the body buffer only
+// after the callback is done.
+func TestHTTPReusedBodyBufferWithSlowLog(t *testing.T) {
+	srv := NewServer(1, false, false, false, log.New(), time.Millisecond)
+	defer srv.Stop()
+	require.NoError(t, srv.RegisterName("test", new(testService)))
+	srv.SetTrustContentLength(true)
+	srv.SetReuseBodyBuffer()
+	for _, id := range []string{"1", "2"} {
+		body := `{"jsonrpc":"2.0","id":` + id + `,"method":"test_sleep","params":[20000000]}`
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("content-type", "application/json")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+	}
+}
+
 // A chunked body of exactly the body limit must not leave a kept buffer larger than the limit.
 func TestHTTPReusedBodyBufferStaysWithinTheLimit(t *testing.T) {
 	const limit = 64 << 10 // a power of two from the 512-byte start, so the read buffer is full at the limit
