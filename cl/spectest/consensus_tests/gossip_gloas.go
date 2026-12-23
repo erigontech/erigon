@@ -28,6 +28,7 @@ import (
 
 	"github.com/spf13/afero"
 
+	"github.com/erigontech/erigon/cl/aggregation"
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -38,6 +39,7 @@ import (
 	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
@@ -79,6 +81,7 @@ type gloasFinalizedCheckpoint struct {
 
 type gloasGossipMessage struct {
 	CurrentTimeMS *uint64 `yaml:"current_time_ms"`
+	SubnetID      *uint64 `yaml:"subnet_id"`
 	Message       string  `yaml:"message"`
 	Expected      string  `yaml:"expected"`
 }
@@ -181,6 +184,8 @@ type gossipServices struct {
 	attestation services.PayloadAttestationService
 	preferences services.ProposerPreferencesService
 	exit        services.VoluntaryExitService
+	vote        services.AttestationService
+	aggregate   services.AggregateAndProofService
 }
 
 func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
@@ -196,6 +201,7 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 		return err
 	}
 	cfg := anchorState.BeaconConfig()
+	disableLaterForks(cfg, c.Version())
 	// Pyspec builds the setup chain with Gloas active from genesis, but validates gossip under the
 	// configured fork epoch.
 	gossipCfg := *cfg
@@ -268,13 +274,17 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	epbsPool := pool.NewEpbsPool()
 	verifier := services.NewBatchSignatureVerifier(ctx, nil)
 	verifier.Start()
+	operationsPool := pool.NewOperationsPool(&gossipCfg)
 	fixtureServices := gossipServices{
 		block:       services.NewBlockService(ctx, db, store, nil, nil, syncedData, clock, &gossipCfg, emitters, nil),
 		bid:         services.NewExecutionPayloadBidService(ctx, syncedData, store, clock, &gossipCfg, epbsPool, emitters, nil),
 		envelope:    services.NewExecutionPayloadService(ctx, syncedData, store, clock, &gossipCfg, emitters, nil),
 		attestation: services.NewPayloadAttestationService(ctx, store, clock, networkCfg, epbsPool, emitters, nil),
 		preferences: services.NewProposerPreferencesService(syncedData, store, clock, &gossipCfg, epbsPool, emitters),
-		exit:        services.NewVoluntaryExitService(pool.NewOperationsPool(&gossipCfg), emitters, syncedData, &gossipCfg, clock, verifier),
+		exit:        services.NewVoluntaryExitService(operationsPool, emitters, syncedData, &gossipCfg, clock, verifier),
+		vote: services.NewAttestationService(ctx, store, aggregation.NewAggregationPool(ctx, &gossipCfg, networkCfg, clock), clock, syncedData,
+			&gossipCfg, networkCfg, emitters, verifier, false),
+		aggregate: services.NewAggregateAndProofService(ctx, syncedData, store, clock, &gossipCfg, networkCfg, operationsPool, false, verifier, false),
 	}
 
 	for i, message := range meta.Messages {
@@ -282,7 +292,7 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 			now.Set(time.UnixMilli(int64(*message.CurrentTimeMS)))
 			store.tick(*message.CurrentTimeMS)
 		}
-		serviceErr, err := fixtureServices.process(ctx, root, c.Version(), message.Message)
+		serviceErr, err := fixtureServices.process(ctx, root, c.Version(), message)
 		if err != nil {
 			return fmt.Errorf("message %d %s: %w", i, message.Message, err)
 		}
@@ -297,8 +307,9 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	return nil
 }
 
-// alignAnchorHeader sets the latest block header of an anchor state that pyspec changed without updating the header: fork choice takes the anchor root from it. Other states stay unchanged, as a set state root in the header
-// would change the state root of the child blocks.
+// alignAnchorHeader sets the latest block header of an anchor state that pyspec changed without updating the header: fork
+// choice takes the anchor root from it. Other states stay unchanged, as a set state root in the header would change the
+// state root of the child blocks.
 func alignAnchorHeader(root fs.FS, version clparams.StateVersion, anchorState *state.CachingBeaconState, blocks []gloasGossipBlock) error {
 	if len(blocks) == 0 {
 		return nil
@@ -331,6 +342,25 @@ func alignAnchorHeader(root fs.FS, version clparams.StateVersion, anchorState *s
 	}
 	anchorState.SetLatestBlockHeader(anchor.SignedBeaconBlockHeader().Header)
 	return nil
+}
+
+// disableLaterForks unschedules the forks after version: the fixture config does not list them.
+func disableLaterForks(cfg *clparams.BeaconChainConfig, version clparams.StateVersion) {
+	for _, fork := range []struct {
+		version clparams.StateVersion
+		epoch   *uint64
+	}{
+		{clparams.AltairVersion, &cfg.AltairForkEpoch},
+		{clparams.BellatrixVersion, &cfg.BellatrixForkEpoch},
+		{clparams.CapellaVersion, &cfg.CapellaForkEpoch},
+		{clparams.DenebVersion, &cfg.DenebForkEpoch},
+		{clparams.ElectraVersion, &cfg.ElectraForkEpoch},
+		{clparams.FuluVersion, &cfg.FuluForkEpoch},
+	} {
+		if version < fork.version {
+			*fork.epoch = cfg.FarFutureEpoch
+		}
+	}
 }
 
 func (s *gossipFixtureStore) setFinalizedCheckpoint(root fs.FS, c spectest.TestCase, checkpoint *gloasFinalizedCheckpoint) error {
@@ -398,7 +428,8 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 			importErr = s.ForkChoiceStore.OnBlock(ctx, block, true, true, true)
 		}
 		// Caplin does not import a block whose payload the EL reports as invalid.
-		wantFailure := entry.Failed || entry.PayloadStatus == "INVALIDATED"
+		payloadInvalid := entry.PayloadStatus == "INVALIDATED"
+		wantFailure := entry.Failed || (payloadInvalid && version < clparams.GloasVersion)
 		if wantFailure && importErr == nil {
 			return fmt.Errorf("setup block %d %s: expected import failure", i, entry.Block)
 		}
@@ -419,6 +450,11 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 				} else if err := s.OnExecutionPayload(ctx, envelope, false, true); err != nil {
 					return fmt.Errorf("import setup payload %s: %w", entry.Payload, err)
 				}
+				if payloadInvalid {
+					// The fixture payloads have no real block hash, so an INVALID answer during the import is not recorded.
+					// Record it as the answer to an optimistic import.
+					s.RestoreGloasPayloadStatus(blockRoot, envelope.Message.Payload, execution_client.PayloadStatusInvalidated)
+				}
 			}
 		}
 	}
@@ -426,14 +462,27 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 	return nil
 }
 
-// setPayloadStatus sets the EL verdict for the payload of a pre-Gloas setup block. A block without a fixture status is
-// NOT_VALIDATED, as in the spec.
+// setPayloadStatus sets the EL verdict for the payload of a setup block. Before Gloas a block without a fixture status is
+// NOT_VALIDATED, as in the spec. From Gloas on, its envelope is verified, and an INVALIDATED one is first imported
+// optimistically.
 func (s *gossipFixtureStore) setPayloadStatus(block *cltypes.SignedBeaconBlock, status string) error {
-	if block.Version() < clparams.BellatrixVersion || block.Version() >= clparams.GloasVersion {
+	if block.Version() < clparams.BellatrixVersion {
 		if status != "" {
 			return fmt.Errorf("unsupported payload status %q for %s", status, block.Version())
 		}
 		return nil
+	}
+	var blockHash common.Hash
+	if block.Version() >= clparams.GloasVersion {
+		blockHash = block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash
+		switch status {
+		case "":
+			status = "VALID"
+		case "INVALIDATED":
+			status = "NOT_VALIDATED"
+		}
+	} else {
+		blockHash = block.Block.Body.ExecutionPayload.BlockHash
 	}
 	var engineStatus engine_types.EngineStatus
 	switch status {
@@ -446,7 +495,7 @@ func (s *gossipFixtureStore) setPayloadStatus(block *cltypes.SignedBeaconBlock, 
 	default:
 		return fmt.Errorf("unknown payload status %q", status)
 	}
-	s.engine.statuses[block.Block.Body.ExecutionPayload.BlockHash] = ForkChoicePayloadStatus{Status: string(engineStatus)}
+	s.engine.statuses[blockHash] = ForkChoicePayloadStatus{Status: string(engineStatus)}
 	return nil
 }
 
@@ -460,7 +509,8 @@ func (s *gossipFixtureStore) tick(timeMs uint64) {
 	s.timeMs = timeMs
 }
 
-func (s gossipServices) process(ctx context.Context, root fs.FS, version clparams.StateVersion, name string) (error, error) {
+func (s gossipServices) process(ctx context.Context, root fs.FS, version clparams.StateVersion, message gloasGossipMessage) (error, error) {
+	name := message.Message
 	compressed, err := fs.ReadFile(root, name+".ssz_snappy")
 	if err != nil {
 		return nil, err
@@ -482,17 +532,32 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 		return processGossip(ctx, s.preferences, data, version), nil
 	case strings.HasPrefix(name, "voluntary_exit_"):
 		return processGossip(ctx, s.exit, data, version), nil
+	case strings.HasPrefix(name, "attestation_"):
+		// The service decodes only the Electra message.
+		attestation := &solid.Attestation{}
+		if err := attestation.DecodeSSZ(data, int(version)); err != nil {
+			return nil, err
+		}
+		return s.vote.ProcessMessage(ctx, message.SubnetID, &services.AttestationForGossip{Attestation: attestation}), nil
+	case strings.HasPrefix(name, "single_attestation_"):
+		return processSubnetGossip(ctx, s.vote, message.SubnetID, data, version), nil
+	case strings.HasPrefix(name, "aggregate_"):
+		return processGossip(ctx, s.aggregate, data, version), nil
 	default:
 		return nil, fmt.Errorf("unsupported gossip message file %s", name)
 	}
 }
 
 func processGossip[T any](ctx context.Context, service serviceinterface.Service[T], data []byte, version clparams.StateVersion) error {
+	return processSubnetGossip(ctx, service, nil, data, version)
+}
+
+func processSubnetGossip[T any](ctx context.Context, service serviceinterface.Service[T], subnet *uint64, data []byte, version clparams.StateVersion) error {
 	msg, err := service.DecodeGossipMessage("", data, version)
 	if err != nil {
 		return err
 	}
-	return service.ProcessMessage(ctx, nil, msg)
+	return service.ProcessMessage(ctx, subnet, msg)
 }
 
 // processGossipBlock does not import the block: ProcessMessage also returns the import errors, but the state transition

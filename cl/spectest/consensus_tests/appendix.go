@@ -125,8 +125,8 @@ func init() {
 	TestFormats.Add("networking").
 		WithFn("compute_columns_for_custody_group", TestComputeColumnsForCustodyGroup).
 		WithFn("get_custody_groups", TestGetCustodyGroups).
-		With("gossip_beacon_aggregate_and_proof", spectest.UnimplementedHandler).
-		With("gossip_beacon_attestation", spectest.UnimplementedHandler).
+		WithFn("gossip_beacon_aggregate_and_proof", serviceGossipHandler).
+		WithFn("gossip_beacon_attestation", serviceGossipHandler).
 		WithFn("gossip_beacon_block", serviceGossipHandler).
 		With("gossip_blob_sidecar", spectest.UnimplementedHandler).
 		With("gossip_data_column_sidecar", spectest.UnimplementedHandler).
