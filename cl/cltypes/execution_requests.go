@@ -211,6 +211,10 @@ func (e *ExecutionRequests) HasPQRegistrations() bool {
 		(e.BuilderPQRegistrations != nil && e.BuilderPQRegistrations.Len() > 0)
 }
 
+func (e *ExecutionRequests) HasPQPreregistrationsOrExits() bool {
+	return e.ValidatorPreregistrations.Len() > 0 || e.BuilderPreregistrations.Len() > 0 || e.VoluntaryExits.Len() > 0
+}
+
 // ToGloas returns the Gloas-layout view of e, sharing its first five lists.
 func (e *ExecutionRequests) ToGloas() *ExecutionRequests {
 	return e.withVersion(clparams.GloasVersion)

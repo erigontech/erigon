@@ -19,6 +19,7 @@ package eth2_test
 import (
 	"bytes"
 	"crypto/sha256"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -117,6 +118,115 @@ func TestProcessParentExecutionPayloadPQRejectsRequestsOfEmptyParent(t *testing.
 	err := (&eth2.Impl{}).ProcessParentExecutionPayload(s, block)
 
 	require.ErrorContains(t, err, "parent was empty but parent_execution_requests is not empty")
+}
+
+func TestProcessParentExecutionPayloadPQFork(t *testing.T) {
+	base := clparams.MainnetBeaconConfig
+	base.AltairForkEpoch, base.BellatrixForkEpoch, base.CapellaForkEpoch, base.DenebForkEpoch = 0, 0, 0, 0
+	base.ElectraForkEpoch, base.FuluForkEpoch, base.GloasForkEpoch, base.HezeForkEpoch, base.PQForkEpoch = 0, 0, 0, 1, 5
+	base.ShardCommitteePeriod = base.PQForkEpoch
+	hezeRoot, err := cltypes.NewExecutionRequestsWithVersion(&base, clparams.HezeVersion).HashSSZ()
+	require.NoError(t, err)
+	hezeMismatch := fmt.Sprintf("root %v does not match", hezeRoot)
+	forkSlot := base.PQForkEpoch * base.SlotsPerEpoch
+	for _, tc := range []struct {
+		name               string
+		slot               uint64
+		wantParent, commit clparams.StateVersion
+		extra              string
+		wantErr            string
+	}{
+		{"simultaneous Heze and PQ", forkSlot - 1, clparams.GloasVersion, clparams.GloasVersion, "", hezeMismatch},
+		{"skipped Heze", base.SlotsPerEpoch - 1, clparams.GloasVersion, clparams.GloasVersion, "", hezeMismatch},
+		{"Gloas parent with exit", base.SlotsPerEpoch - 1, clparams.GloasVersion, clparams.GloasVersion, "exit", "pre-PQ parent"},
+		{"Heze parent", forkSlot - 1, clparams.HezeVersion, clparams.HezeVersion, "", ""},
+		{"Heze parent with PQ root", forkSlot - 1, clparams.HezeVersion, clparams.PQVersion, "", "does not match"},
+		{"validator preregistration", forkSlot - 1, clparams.HezeVersion, clparams.HezeVersion, "validator", "pre-PQ parent"},
+		{"builder preregistration", forkSlot - 1, clparams.HezeVersion, clparams.HezeVersion, "builder", "pre-PQ parent"},
+		{"voluntary exit", forkSlot - 1, clparams.HezeVersion, clparams.HezeVersion, "exit", "pre-PQ parent"},
+		{"first PQ parent", forkSlot, clparams.PQVersion, clparams.PQVersion, "", ""},
+		{"first PQ parent with preregistration", forkSlot, clparams.PQVersion, clparams.PQVersion, "validator", ""},
+		{"first PQ parent with builder preregistration", forkSlot, clparams.PQVersion, clparams.PQVersion, "builder", ""},
+		{"PQ parent with voluntary exit", pqParentBidSlot, clparams.PQVersion, clparams.PQVersion, "exit", ""},
+		{"PQ parent with Heze root", forkSlot, clparams.PQVersion, clparams.HezeVersion, "", "does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			if tc.wantParent == clparams.GloasVersion {
+				cfg.HezeForkEpoch = (tc.slot + 1) / cfg.SlotsPerEpoch
+			}
+			childSlot := max(forkSlot, tc.slot+1)
+			require.Equal(t, tc.wantParent, cfg.GetCurrentStateVersion(tc.slot/cfg.SlotsPerEpoch))
+			require.Equal(t, clparams.PQVersion, cfg.GetCurrentStateVersion(childSlot/cfg.SlotsPerEpoch))
+			s := state.New(&cfg)
+			s.SetVersion(clparams.PQVersion)
+			require.NoError(t, s.SetSlot(childSlot))
+			s.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: tc.slot})
+			block := cltypes.NewBeaconBlock(&cfg, clparams.PQVersion)
+			block.Slot = childSlot
+			block.Body.SignedExecutionPayloadBid.Message.Slot = childSlot
+			block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = common.Hash{1}
+			requests := block.Body.ParentExecutionRequests
+			parent := cltypes.NewExecutionRequestsWithVersion(&cfg, tc.commit)
+			var exiting uint64
+			if tc.extra == "exit" {
+				exiting = addPQValidator(t, s, pqKeyB)
+				require.GreaterOrEqual(t, childSlot/cfg.SlotsPerEpoch, cfg.ShardCommitteePeriod)
+			}
+			for _, r := range []*cltypes.ExecutionRequests{parent, requests} {
+				if tc.wantErr == "" {
+					r.Deposits.Append(&solid.DepositRequest{PubKey: common.Bytes48{3}, Amount: cfg.MinDepositAmount})
+				}
+				if tc.wantParent == clparams.HezeVersion {
+					r.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{ValidatorPubkey: common.Bytes48{1}})
+					r.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{BuilderPubkey: common.Bytes48{2}})
+				}
+				if r == parent && tc.commit != clparams.PQVersion {
+					continue
+				}
+				switch tc.extra {
+				case "validator":
+					r.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: pqKeyA})
+				case "builder":
+					r.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{PubKey: pqKeyB})
+				case "exit":
+					r.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: pqKeyB})
+				}
+			}
+			root, err := parent.HashSSZ()
+			require.NoError(t, err)
+			s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{
+				Slot: tc.slot, BuilderIndex: clparams.BuilderIndexSelfBuild, BlockHash: common.Hash{1}, ExecutionRequestsRoot: root,
+			})
+			err = (&eth2.Impl{}).ProcessParentExecutionPayload(s, block)
+			available := s.GetExecutionPayloadAvailability().GetBitAt(int(tc.slot % cfg.SlotsPerHistoricalRoot))
+			if tc.extra == "exit" {
+				exitEpoch, exitErr := s.ValidatorExitEpoch(int(exiting))
+				require.NoError(t, exitErr)
+				require.Equal(t, tc.wantErr == "", exitEpoch != cfg.FarFutureEpoch)
+			}
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.False(t, available)
+				require.Zero(t, s.GetLatestBlockHash())
+				require.Zero(t, s.GetValidatorPreregistrations().Len())
+				require.Zero(t, s.GetBuilderPreregistrations().Len())
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, available)
+			require.Equal(t, common.Hash{1}, s.GetLatestBlockHash())
+			require.Equal(t, 1, s.GetPendingDeposits().Len())
+			require.Equal(t, &solid.PendingDeposit{PubKey: common.Bytes48{3}, Amount: cfg.MinDepositAmount, Slot: childSlot}, s.GetPendingDeposits().Get(0))
+			if tc.extra == "validator" {
+				require.Equal(t, 1, s.GetValidatorPreregistrations().Len())
+				require.Equal(t, pqKeyA, s.GetValidatorPreregistrations().Get(0).PubKey)
+			} else if tc.extra == "builder" {
+				require.Equal(t, 1, s.GetBuilderPreregistrations().Len())
+				require.Equal(t, pqKeyB, s.GetBuilderPreregistrations().Get(0).PubKey)
+			}
+		})
+	}
 }
 
 func TestApplyParentExecutionPayloadPQRequestLimits(t *testing.T) {
