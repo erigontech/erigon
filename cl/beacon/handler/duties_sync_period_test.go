@@ -275,6 +275,10 @@ func TestPhase0SyncRewardsBeforePersistence(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["`+pk.Hex()+`"]`)))
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var response beaconhttp.EndpointError
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+	epoch := block.Block.Slot / h.beaconChainCfg.SlotsPerEpoch
+	require.Equal(t, "sync committees are disabled at epoch "+strconv.FormatUint(epoch, 10), response.Message)
 }
 
 func TestUnknownSyncCommitteeKey(t *testing.T) {
