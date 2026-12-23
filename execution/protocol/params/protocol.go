@@ -41,7 +41,7 @@ const (
 	TxGasContractCreation uint64 = 53000 // Per transaction that creates a contract. NOTE: Not payable on data of calls between transactions.
 	TxDataZeroGas         uint64 = 4     // Per byte of data attached to a transaction that equals zero. NOTE: Not payable on data of calls between transactions.
 
-	FrameIntrinsicGas uint64 = 9_000
+	FrameIntrinsicGas uint64 = 12_000
 	FrameOverheadGas  uint64 = 475
 	// EIP-8141 signature floor: a protocol verifier's proof bytes are priced below
 	// FLOOR_GAS_PER_BYTE (provisional until EIP-8288 aggregates signatures).

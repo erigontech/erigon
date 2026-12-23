@@ -18,6 +18,7 @@ package types
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -25,9 +26,9 @@ import (
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
+	"golang.org/x/crypto/sha3"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	libmath "github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
@@ -284,8 +285,11 @@ func (tx *FrameTransaction) validateStructure() error {
 			if i > 0 && tx.Frames[i-1].Mode != FrameProof {
 				return fmt.Errorf("invalid frame %d mode or flags: PROOF frames must precede all other modes", i)
 			}
-			if frame.Limits.State != 0 || len(frame.Data) < FrameProofHeaderSize || common.Hash(frame.Data[:length.Hash]) == (common.Hash{}) {
-				return fmt.Errorf("invalid frame %d mode or flags: PROOF requires a nonzero key, a message field and zero state gas", i)
+			if frame.Limits.State != 0 {
+				return fmt.Errorf("invalid frame %d: PROOF requires zero state gas", i)
+			}
+			if _, err := ClaimLength(frame.Data); err != nil {
+				return fmt.Errorf("invalid frame %d: %w", i, err)
 			}
 		}
 		if frame.Mode != FrameSender && !frame.Value.IsZero() {
@@ -376,12 +380,12 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		}
 		data := frame.Data
 		args.DataLen += uint64(len(data))
-		if header, witness, ok := frame.proofParts(); ok {
-			// Only the header gets the zero-byte discount.
-			data = header
-			args.DataNonZeroLen += uint64(len(witness))
+		if claim, proof, ok := frame.proofParts(); ok {
+			// Only the claim gets the zero-byte discount; the proof is priced as all non-zero.
+			data = claim
+			args.DataNonZeroLen += uint64(len(proof))
 			if IsProtocolVerifier(accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress))) {
-				args.SignatureBytes += uint64(len(witness))
+				args.SignatureBytes += uint64(len(proof))
 			}
 		}
 		args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(data))
@@ -523,85 +527,84 @@ func (tx *FrameTransaction) EncodingSize() int {
 	return 1 + rlp.ListLen(payloadSize)
 }
 
-// Hash returns the transaction ID. It combines the signing hash with the
-// Keccak-256 hash of the witness digests concatenated in frame order.
-// With no proofs, the second component is Keccak-256 of the empty byte string.
+// ElidedFlag marks a proof frame whose proof is elided in the signature-hash
+// preimage. A submitted transaction that sets it is invalid.
+const ElidedFlag = 0x40
+
+// SigHash40Size is the length of the 40-byte (320-bit) SHAKE256 signature hash.
+const SigHash40Size = 40
+
+// Hash returns the transaction ID, the 32-byte canonical signature hash.
+// Transactions that differ only in proofs of the same length share it.
 func (tx *FrameTransaction) Hash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return *hash
 	}
-	signingHash := tx.SigningHash(nil)
-	var digests []byte
-	for i := range tx.Frames {
-		if _, witness, ok := tx.Frames[i].proofParts(); ok {
-			digest := crypto.Keccak256Hash(witness)
-			digests = append(digests, digest[:]...)
-		}
-	}
-	hash := prefixedRlpHash(FrameTxType, [2]common.Hash{signingHash, crypto.Keccak256Hash(digests)})
+	hash := tx.SigningHash(nil)
 	tx.hash.Store(&hash)
 	return hash
 }
 
-type frameTxSigHash struct {
+// SigningHash is the canonical 32-byte signature hash, the first 32 bytes of the
+// 40-byte SHAKE256 hash of the elided transaction preimage.
+func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
+	h := tx.SigHash40()
+	return common.BytesToHash(h[:length.Hash])
+}
+
+type frameSigHashRLP struct {
 	ChainID             *uint256.Int
 	NonceKeys           FrameNonceKeys
 	Nonce               uint64
 	SenderAddress       *common.Address
-	Frames              []any // *Frame or *proofFrameSigHash
+	Frames              []elidedFrame
 	Fees                *FrameFees
 	BlobVersionedHashes []common.Hash
 }
 
-type proofFrameSigHash struct {
+// elidedFrame mirrors Frame but holds its data as raw, so a proof frame can
+// carry its elided data (claim followed by uint32be proof length) and the
+// ELIDED_FLAG without the proof.
+type elidedFrame struct {
 	Mode   uint8
 	Flags  uint8
 	Target *common.Address `rlp:"nil"`
-	Limits *mdgas.MdGas
+	Limits mdgas.MdGas
 	Value  *uint256.Int
-	Data   proofDataSigHash
+	Data   []byte
 }
 
-type proofDataSigHash struct {
-	Header     []byte
-	WitnessLen uint64
-}
-
-// SigningHash replaces each PROOF frame's data with its claim header and
-// witness length. All other fields keep their wire encoding. This lets a
-// prover compute the signing hash before generating a witness over that hash.
-func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
-	// Hashing can precede validation, so we cannot assume proofs form a prefix.
-	for i := range tx.Frames {
-		if tx.Frames[i].Mode == FrameProof {
-			return tx.signingHashWithProofs()
-		}
+// elide returns the signature-hash form of a frame. A proof frame that is not
+// already elided commits to its claim and to its proof's length, with
+// ELIDED_FLAG set. Every other frame is hashed as encoded.
+func (frame *Frame) elide() elidedFrame {
+	data := frame.Data
+	flags := frame.Flags
+	if claim, proof, ok := frame.proofParts(); ok && frame.Flags&ElidedFlag == 0 {
+		elided := make([]byte, len(claim)+4)
+		copy(elided, claim)
+		binary.BigEndian.PutUint32(elided[len(claim):], uint32(len(proof)))
+		data = elided
+		flags |= ElidedFlag
 	}
-	return prefixedRlpHash(FrameTxType, (*frameTransactionRLP)(tx))
+	return elidedFrame{
+		Mode:   frame.Mode,
+		Flags:  flags,
+		Target: frame.Target,
+		Limits: frame.Limits,
+		Value:  &frame.Value,
+		Data:   data,
+	}
 }
 
-func (tx *FrameTransaction) signingHashWithProofs() common.Hash {
-	frames := make([]any, len(tx.Frames))
+// sigHash40 is the 40-byte SHAKE256 hash of FRAME_TX_TYPE followed by the RLP of
+// the elided transaction.
+func (tx *FrameTransaction) SigHash40() [SigHash40Size]byte {
+	frames := make([]elidedFrame, len(tx.Frames))
 	for i := range tx.Frames {
-		frame := &tx.Frames[i]
-		header, witness, ok := frame.proofParts()
-		if !ok {
-			frames[i] = frame
-			continue
-		}
-		frames[i] = &proofFrameSigHash{
-			Mode:   frame.Mode,
-			Flags:  frame.Flags,
-			Target: frame.Target,
-			Limits: &frame.Limits,
-			Value:  &frame.Value,
-			Data: proofDataSigHash{
-				Header:     header,
-				WitnessLen: uint64(len(witness)),
-			},
-		}
+		frames[i] = tx.Frames[i].elide()
 	}
-	return prefixedRlpHash(FrameTxType, &frameTxSigHash{
+	preimage := &frameSigHashRLP{
 		ChainID:             &tx.ChainID,
 		NonceKeys:           tx.NonceKeys,
 		Nonce:               tx.Nonce,
@@ -609,5 +612,13 @@ func (tx *FrameTransaction) signingHashWithProofs() common.Hash {
 		Frames:              frames,
 		Fees:                &tx.Fees,
 		BlobVersionedHashes: tx.BlobVersionedHashes,
-	})
+	}
+	sha := sha3.NewShake256()
+	sha.Write(prefixSlices[FrameTxType]) //nolint:errcheck
+	if err := rlp.Encode(sha, preimage); err != nil {
+		panic(err)
+	}
+	var out [SigHash40Size]byte
+	sha.Read(out[:]) //nolint:errcheck
+	return out
 }

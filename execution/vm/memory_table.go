@@ -39,6 +39,16 @@ func memoryExtCodeCopy(callContext *CallContext) (uint64, bool) {
 	return calcMemSize64(callContext.Stack.back2(1, 3))
 }
 
+// memoryHasClaim expands memory for the claim slice only when length is in the
+// valid 66..130 range; an out-of-range length neither reads memory nor expands it.
+func memoryHasClaim(callContext *CallContext) (uint64, bool) {
+	offset, length := callContext.Stack.back2(1, 2)
+	if !hasClaimLengthInRange(length) {
+		return 0, false
+	}
+	return calcMemSize64(offset, length)
+}
+
 func memoryMLoad(callContext *CallContext) (uint64, bool) {
 	return calcMemSize64WithUint(callContext.Stack.back(0), 32)
 }

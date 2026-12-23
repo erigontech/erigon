@@ -20,6 +20,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -40,9 +41,9 @@ type FrameContext struct {
 	claims         map[types.FrameClaim]struct{}
 	storageOwners  map[frameStorageSlot]uint8 // Charging frame index plus one; zero means no outstanding charge.
 
-	// The signing hash depends only on transaction data and survives frame reverts.
-	signingHash    common.Hash
-	signingHashSet bool
+	// The signature hash depends only on transaction data and survives frame reverts.
+	sigHash40    [types.SigHash40Size]byte
+	sigHash40Set bool
 }
 
 type frameStorageSlot struct {
@@ -57,12 +58,19 @@ func (ts *TransactionState) NewFrameContext(tx *types.FrameTransaction, maxCost 
 	return ctx
 }
 
-func (ctx *FrameContext) SigningHash() common.Hash {
-	if !ctx.signingHashSet {
-		ctx.signingHash = ctx.Transaction.SigningHash(nil)
-		ctx.signingHashSet = true
+// SigHash40 is the 40-byte signature hash, computed once per transaction.
+func (ctx *FrameContext) SigHash40() [types.SigHash40Size]byte {
+	if !ctx.sigHash40Set {
+		ctx.sigHash40 = ctx.Transaction.SigHash40()
+		ctx.sigHash40Set = true
 	}
-	return ctx.signingHash
+	return ctx.sigHash40
+}
+
+// SigningHash is the canonical 32-byte signature hash.
+func (ctx *FrameContext) SigningHash() common.Hash {
+	h := ctx.SigHash40()
+	return common.BytesToHash(h[:length.Hash])
 }
 
 // RecordClaim makes a verified claim available to later frames. PROOF frames
@@ -80,9 +88,16 @@ func (ctx *FrameContext) HasClaim(claim types.FrameClaim) bool {
 	return ok
 }
 
-// HasSecp256k1TransactionSignature checks for a verified claim over this transaction's signing hash.
+// HasSecp256k1TransactionSignature checks for a verified claim over this
+// transaction's 32-byte signature hash under the sender's address key.
 func (ctx *FrameContext) HasSecp256k1TransactionSignature(address common.Address) bool {
-	return ctx.HasClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: address.Hash(), Message: ctx.SigningHash()})
+	key := address.Hash()
+	sigHash := ctx.SigningHash()
+	claim := make([]byte, 0, 2+length.Hash+length.Hash)
+	claim = append(claim, length.Hash, length.Hash)
+	claim = append(claim, key[:]...)
+	claim = append(claim, sigHash[:]...)
+	return ctx.HasClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Claim: string(claim)})
 }
 
 // ResetFrameTransientStorage isolates transient storage between transaction frames.

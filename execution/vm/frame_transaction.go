@@ -160,7 +160,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			}
 			input := frame.Data
 			if frame.Mode == types.FrameProof && (tracer.HasEnterHook() || evm.traceIO(typ, caller)) {
-				input = proofCallData(input, ctx.SigningHash)
+				input = proofCallData(input, ctx.SigHash40())
 			}
 			left := mdgas.MdGas{Execution: executionLeft, State: ctx.StateGasLeft()}
 			gas.State = left.State
@@ -170,7 +170,10 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}()
 	}
 	if frame.Mode == types.FrameProof {
-		claim := frame.Claim(tx.SenderAddress, ctx.SigningHash)
+		claim, err := frame.Claim(tx.SenderAddress, ctx.SigHash40())
+		if err != nil {
+			return nil, 0, err
+		}
 		if evm.IsProtocolVerifier(target) {
 			// AsMessage has already checked the native proof and its minimum gas.
 			gas.Execution -= params.WarmStorageReadCostEIP2929
@@ -179,7 +182,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			if err != nil {
 				return nil, 0, err
 			}
-			input := proofCallData(frame.Data, ctx.SigningHash)
+			input := proofCallData(frame.Data, ctx.SigHash40())
 			entered = true
 			if err := evm.runContractProof(target, code, gas, input); err != nil {
 				return nil, 0, err
@@ -326,13 +329,16 @@ func (evm *EVM) prepareContractProof(target accounts.Address, gas *mdgas.MdGas) 
 	return code, nil
 }
 
-func proofCallData(data []byte, signingHash func() common.Hash) []byte {
-	if common.Hash(data[length.Hash:types.FrameProofHeaderSize]) != (common.Hash{}) {
+// proofCallData builds a verifier's calldata: the resolved claim followed by the
+// proof. A malformed claim is rejected at validation, so fall back to the raw data.
+func proofCallData(data []byte, sigHash40 [types.SigHash40Size]byte) []byte {
+	claim, err := types.ResolveClaim(data, sigHash40)
+	if err != nil {
 		return data
 	}
-	hash := signingHash()
-	input := bytes.Clone(data)
-	copy(input[length.Hash:types.FrameProofHeaderSize], hash[:])
+	input := make([]byte, 0, len(data))
+	input = append(input, claim...)
+	input = append(input, data[len(claim):]...)
 	return input
 }
 
