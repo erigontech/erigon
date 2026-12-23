@@ -79,7 +79,7 @@ func newMixedFrameReplayChain(t *testing.T, ordinaryReverts bool) (*execmodulete
 	hash := frameTx.SigningHash(nil)
 	sig, err := crypto.Sign(hash[:], key)
 	require.NoError(t, err)
-	copy(frameTx.Frames[0].Data[64:], append([]byte{sig[64]}, sig[:64]...))
+	copy(frameTx.Frames[0].Data[types.StdClaimLen:], append([]byte{sig[64]}, sig[:64]...))
 	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
 		if ordinaryReverts {
 			b.AddFailedTx(ordinaryTx)

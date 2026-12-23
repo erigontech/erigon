@@ -37,6 +37,13 @@ func TestFrameIntrospection(t *testing.T) {
 	txparam := vm.OpCode(0xb0)
 	frameparam := vm.OpCode(0xb3)
 	word := func(p *program.Program) []byte { return p.Push0().Op(vm.MSTORE).Return(0, 32).Bytes() }
+	recorded := types.FrameClaim{Verifier: common.HexToAddress("0x2000"), Key: common.HexToHash("0x1"), Message: common.HexToHash("0x2")}
+	claimBytes := recorded.ClaimBytes(common.Hash{})
+	// hasClaim lays the claim bytes in memory, then HASCLAIM(verifier, 0, length).
+	hasClaim := func(verifier any, data []byte, length int) []byte {
+		p := program.New().Mstore(data, 0).Push(length).Push(0).Push(verifier).Op(vm.HASCLAIM)
+		return word(p)
+	}
 	for name, test := range map[string]struct {
 		code  []byte
 		value uint256.Int
@@ -49,10 +56,10 @@ func TestFrameIntrospection(t *testing.T) {
 		"blobs":           {word(program.New().Push(7).Op(txparam)), *uint256.NewInt(1)},
 		"frames":          {word(program.New().Push(9).Op(txparam)), *uint256.NewInt(2)},
 		"current frame":   {word(program.New().Push(10).Op(txparam)), *uint256.NewInt(1)},
-		"recorded claim":  {word(program.New().Push(2).Push(1).Push(0x2000).Op(vm.HASCLAIM)), *uint256.NewInt(1)},
-		"other verifier":  {word(program.New().Push(2).Push(1).Push(0x2001).Op(vm.HASCLAIM)), uint256.Int{}},
-		"wide verifier":   {word(program.New().Push(2).Push(1).Push(common.HexToHash("0x010000000000000000000000000000000000002000")).Op(vm.HASCLAIM)), uint256.Int{}},
-		"zero message":    {word(program.New().Push0().Push(1).Push(0x2000).Op(vm.HASCLAIM)), uint256.Int{}},
+		"recorded claim":  {hasClaim(0x2000, claimBytes, len(claimBytes)), *uint256.NewInt(1)},
+		"other verifier":  {hasClaim(0x2001, claimBytes, len(claimBytes)), uint256.Int{}},
+		"wide verifier":   {hasClaim(common.HexToHash("0x010000000000000000000000000000000000002000"), claimBytes, len(claimBytes)), uint256.Int{}},
+		"short length":    {hasClaim(0x2000, claimBytes, len(claimBytes)-1), uint256.Int{}},
 		"state pool":      {word(program.New().Push(11).Op(txparam)), *uint256.NewInt(888)},
 		"target":          {word(program.New().Push(0).Push(0).Op(frameparam)), *uint256.NewInt(0x1000)},
 		"execution limit": {word(program.New().Push(1).Push(0).Op(frameparam)), *uint256.NewInt(55)},
@@ -125,7 +132,8 @@ func introspectionEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTransacti
 	ts := evm.TransactionState()
 	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 	evm.FrameContext = ts.NewFrameContext(tx, *uint256.NewInt(777))
-	evm.FrameContext.RecordClaim(types.FrameClaim{Verifier: common.HexToAddress("0x2000"), Key: common.HexToHash("0x1"), Message: common.HexToHash("0x2")})
+	recorded := types.FrameClaim{Verifier: common.HexToAddress("0x2000"), Key: common.HexToHash("0x1"), Message: common.HexToHash("0x2")}
+	evm.FrameContext.RecordClaim(recorded.Verifier, recorded.ClaimBytes(common.Hash{}))
 	evm.FrameContext.Index = 1
 	evm.FrameContext.Receipts[0] = types.FrameReceipt{Status: 1, GasUsed: mdgas.MdGas{Execution: 11, State: 12}}
 	return evm, tx

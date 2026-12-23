@@ -26,9 +26,11 @@ import (
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/sha3"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -112,7 +114,7 @@ func TestFrameTransactionInvalidNonceFields(t *testing.T) {
 			var bare bytes.Buffer
 			require.NoError(t, tx.MarshalBinary(&bare))
 			require.Equal(t, encoded, bare.Bytes())
-			require.Equal(t, crypto.Keccak256Hash(encoded), tx.SigningHash(nil))
+			require.Equal(t, shake256SigHash(encoded), tx.SigningHash(nil))
 			require.ErrorContains(t, tx.Validate(), tc.wantErr)
 
 			wrapper := FrameTxWrapper{FrameTransaction: tx, WrapperVersion: 1, Blobs: Blobs{{}}, Commitments: BlobKzgs{{}}, Proofs: make(KZGProofs, 128)}
@@ -179,10 +181,20 @@ func TestFrameTransactionEncodingSizeBoundaries(t *testing.T) {
 	}
 }
 
+// shake256SigHash is the 32-byte signature hash of a signing preimage.
+func shake256SigHash(preimage []byte) common.Hash {
+	var wide [SigHash40Size]byte
+	sha := sha3.NewShake256()
+	sha.Write(preimage) //nolint:errcheck
+	sha.Read(wide[:])   //nolint:errcheck
+	return common.BytesToHash(wide[:length.Hash])
+}
+
 func TestFrameTransactionProofGas(t *testing.T) {
 	claim := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
-	// Each witness byte costs 16 gas even when zero.
-	const wantIntrinsic = 9_000 + 475 + (62*4 + 2*16) + 2*16
+	// The 66-byte claim has four non-zero bytes (its two length prefixes and one
+	// byte each of the key and message). Each witness byte costs 16 gas even when zero.
+	const wantIntrinsic = 12_000 + 475 + (62*4 + 4*16) + 2*16
 	for _, witness := range [][]byte{{0, 0}, {0xff, 0xff}} {
 		tx := FrameTransaction{Frames: []Frame{claim.ProofFrame(witness, 0)}}
 		require.NoError(t, tx.Validate())
@@ -191,7 +203,7 @@ func TestFrameTransactionProofGas(t *testing.T) {
 		require.EqualValuesf(t, wantIntrinsic, intrinsic, "witness=%x", witness)
 		encoded, err := rlp.EncodeToBytes(&tx.Frames[0])
 		require.NoError(t, err)
-		require.EqualValues(t, 9_000+64*len(encoded), floor)
+		require.EqualValues(t, 12_000+64*len(encoded), floor)
 	}
 }
 
@@ -208,7 +220,7 @@ func TestFrameSignatureFloor(t *testing.T) {
 			require.NoError(t, err)
 			_, floor, _, err := tx.GasLimits()
 			require.NoError(t, err)
-			require.EqualValues(t, 9_000+64*(len(encoded)-len(witness))+48*len(witness), floor)
+			require.EqualValues(t, 12_000+64*(len(encoded)-len(witness))+48*len(witness), floor)
 		})
 	}
 }
@@ -270,7 +282,7 @@ func signedFrameTransaction(t testing.TB, data []byte) (*FrameTransaction, []byt
 	hash := tx.SigningHash(nil)
 	sig, err := crypto.Sign(hash[:], key)
 	require.NoError(t, err)
-	witness := tx.Frames[0].Data[FrameProofHeaderSize:]
+	witness := tx.Frames[0].Data[StdClaimLen:]
 	witness[0] = sig[crypto.RecoveryIDOffset]
 	copy(witness[1:], sig[:crypto.RecoveryIDOffset])
 	highS := bytes.Clone(witness)
@@ -287,7 +299,7 @@ func TestFrameTransactionSignatureValidation(t *testing.T) {
 	tx.Hash()
 	_, err := tx.AsMessage(Signer{}, nil, rules)
 	require.NoError(t, err)
-	witness := tx.Frames[0].Data[FrameProofHeaderSize:]
+	witness := tx.Frames[0].Data[StdClaimLen:]
 	valid := bytes.Clone(witness)
 	copy(witness, highS)
 	_, err = tx.AsMessage(Signer{}, nil, rules)
@@ -336,21 +348,28 @@ func TestFrameTransactionConcurrentValidation(t *testing.T) {
 	}
 }
 
+// Claim byte offsets for a standard 32-byte key and message proof frame.
+const (
+	proofKeyOffset     = 2
+	proofMsgOffset     = proofKeyOffset + length.Hash
+	proofWitnessOffset = StdClaimLen
+)
+
 func TestFrameTransactionExplicitSignatureMutation(t *testing.T) {
 	tx, _ := signedFrameTransaction(t, nil)
 	hash := tx.SigningHash(nil)
-	copy(tx.Frames[0].Data[32:64], hash[:])
+	copy(tx.Frames[0].Data[proofMsgOffset:proofWitnessOffset], hash[:])
 	require.NoError(t, tx.Validate())
-	tx.Frames[0].Data[31] ^= 1
+	tx.Frames[0].Data[proofMsgOffset-1] ^= 1 // flip a key byte
 	require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
-	tx.Frames[0].Data[31] ^= 1
+	tx.Frames[0].Data[proofMsgOffset-1] ^= 1
 	tx.Nonce++
 	require.NoError(t, tx.Validate(), "explicit-message signatures do not bind the transaction nonce")
-	tx.Frames[0].Data[32] ^= 1
+	tx.Frames[0].Data[proofMsgOffset] ^= 1 // flip a message byte
 	require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
-	tx.Frames[0].Data[32] ^= 1
+	tx.Frames[0].Data[proofMsgOffset] ^= 1
 	require.NoError(t, tx.Validate())
-	tx.Frames[0].Data[64] ^= 1
+	tx.Frames[0].Data[proofWitnessOffset] ^= 1 // flip a witness byte
 	require.ErrorContains(t, tx.Validate(), "verification frame 0 failed: invalid native proof")
 }
 
@@ -358,14 +377,14 @@ func TestFrameTransactionNativeProofCache(t *testing.T) {
 	explicitProof := func() Frame {
 		tx, _ := signedFrameTransaction(t, nil)
 		message := tx.SigningHash(nil)
-		copy(tx.Frames[0].Data[32:64], message[:])
+		copy(tx.Frames[0].Data[proofMsgOffset:proofWitnessOffset], message[:])
 		return tx.Frames[0]
 	}
 	contractProof := (FrameClaim{Key: common.Hash{1}}).ProofFrame([]byte{1}, 10_000)
 	tx := &FrameTransaction{Frames: []Frame{explicitProof(), contractProof}}
 	require.NoError(t, tx.Validate())
 	allocs := testing.AllocsPerRun(100, func() {
-		tx.Frames[1].Data[64]++
+		tx.Frames[1].Data[proofWitnessOffset]++
 		if err := tx.Validate(); err != nil {
 			t.Fatal(err)
 		}
@@ -378,7 +397,7 @@ func TestFrameTransactionNativeProofCache(t *testing.T) {
 	last.Limits.Execution--
 	require.ErrorContains(t, tx.Validate(), "verification frame 2 failed: insufficient execution gas")
 	last.Limits.Execution++
-	last.Data[64] ^= 1
+	last.Data[proofWitnessOffset] ^= 1
 	require.ErrorContains(t, tx.Validate(), "verification frame 2 failed: invalid native proof")
 }
 
@@ -395,18 +414,21 @@ func TestFrameTransactionContractProofValidationNoAllocations(t *testing.T) {
 
 func TestMalformedProofFrames(t *testing.T) {
 	valid := FrameClaim{Key: common.Hash{1}, Message: common.Hash{2}}
-	for name, change := range map[string]func(*FrameTransaction){
-		"key":                  func(tx *FrameTransaction) { clear(tx.Frames[0].Data[:32]) },
-		"state":                func(tx *FrameTransaction) { tx.Frames[0].Limits.State = 1 },
-		"reserved flag":        func(tx *FrameTransaction) { tx.Frames[0].Flags = 0x08 },
-		"scope":                func(tx *FrameTransaction) { tx.Frames[0].Flags = FrameApproveBoth },
-		"after ordinary frame": func(tx *FrameTransaction) { tx.Frames = append([]Frame{{}}, tx.Frames...) },
+	for name, tc := range map[string]struct {
+		change  func(*FrameTransaction)
+		wantErr string
+	}{
+		"key":                  {func(tx *FrameTransaction) { clear(tx.Frames[0].Data[2:34]) }, "key is all zero"},
+		"state":                {func(tx *FrameTransaction) { tx.Frames[0].Limits.State = 1 }, "state gas"},
+		"reserved flag":        {func(tx *FrameTransaction) { tx.Frames[0].Flags = 0x08 }, "mode or flags"},
+		"scope":                {func(tx *FrameTransaction) { tx.Frames[0].Flags = FrameApproveBoth }, "mode or flags"},
+		"after ordinary frame": {func(tx *FrameTransaction) { tx.Frames = append([]Frame{{}}, tx.Frames...) }, "mode or flags"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tx := FrameTransaction{Frames: []Frame{valid.ProofFrame(nil, 20_000)}}
 			require.NoError(t, tx.Validate())
-			change(&tx)
-			require.ErrorContains(t, tx.Validate(), "mode or flags")
+			tc.change(&tx)
+			require.ErrorContains(t, tx.Validate(), tc.wantErr)
 		})
 	}
 	for _, verifier := range []common.Address{FrameSecp256k1Verifier, FrameLeanSphincsVerifier} {
@@ -449,7 +471,7 @@ func TestFrameTransactionGasLimit(t *testing.T) {
 		tx := FrameTransaction{
 			Frames: []Frame{{Limits: mdgas.MdGas{Execution: 10_000, State: 1_000}, Data: []byte{0, 1}}},
 		}
-		require.Equal(t, uint64(9_000+475+20+10_000+1_000), tx.GetGasLimit())
+		require.Equal(t, uint64(12_000+475+20+10_000+1_000), tx.GetGasLimit())
 	})
 	t.Run("encoded frame floor", func(t *testing.T) {
 		target := common.HexToAddress("0x1234")
@@ -469,10 +491,10 @@ func TestFrameTransactionGasLimit(t *testing.T) {
 			require.NoError(t, err)
 			frameBytes += len(encoded)
 		}
-		wantFloor := uint64(9_000 + 64*frameBytes)
+		wantFloor := uint64(12_000 + 64*frameBytes)
 		intrinsic, floor, limits, err := tx.GasLimits()
 		require.NoError(t, err)
-		require.EqualValues(t, 9_000+2*475+6_000+100*4, intrinsic)
+		require.EqualValues(t, 12_000+2*475+6_000+100*4, intrinsic)
 		require.Equal(t, wantFloor, floor)
 		require.Equal(t, mdgas.MdGas{Execution: wantFloor, State: 1_000}, limits)
 		require.Equal(t, wantFloor+1_000, tx.GetGasLimit())
@@ -482,9 +504,9 @@ func TestFrameTransactionGasLimit(t *testing.T) {
 		tx := FrameTransaction{
 			Frames: []Frame{{Mode: 2, Target: &target, Value: *uint256.NewInt(1)}},
 		}
-		require.Equal(t, uint64(9_000+475+6_000), tx.GetGasLimit())
+		require.Equal(t, uint64(12_000+475+6_000), tx.GetGasLimit())
 		tx.Frames[0].Target = nil
-		require.Equal(t, uint64(9_000+9*64), tx.GetGasLimit()) // The nine-byte frame is floor-bound.
+		require.Equal(t, uint64(12_000+9*64), tx.GetGasLimit()) // The nine-byte frame is floor-bound.
 	})
 }
 
@@ -498,44 +520,20 @@ func TestFrameTransactionGasLimitsNoAllocations(t *testing.T) {
 	require.Zero(t, allocs)
 }
 
-func TestFrameProofHashesWithShortHeader(t *testing.T) {
-	checkFrameProofHashes(t, FrameProofHeaderSize-1, rlp.RawValue{0xc0}, "PROOF requires")
-}
-
-func TestFrameProofHashesWithNonceKeys(t *testing.T) {
-	checkFrameProofHashes(t, FrameProofHeaderSize, rlp.RawValue{0xc2, 1, 2}, "nonce keys must be empty")
-}
-
-func checkFrameProofHashes(t *testing.T, headerSize int, keys rlp.RawValue, wantErr string) {
-	t.Helper()
-	frame := Frame{Mode: FrameProof, Data: bytes.Repeat([]byte{1}, headerSize)}
-	tx := FrameTransaction{Frames: []Frame{frame}}
-	require.NoError(t, rlp.DecodeBytes(keys, &tx.NonceKeys))
-
-	// The signing hash commits to [claim, 0]. The transaction ID still
-	// includes the digest of the empty witness.
-	claimAndLength := []any{frame.Data, uint64(0)}
-	elided := []any{frame.Mode, frame.Flags, frame.Target, frame.Limits, &frame.Value, claimAndLength}
-	signingHash := prefixedRlpHash(FrameTxType, []any{
-		&tx.ChainID, keys, tx.Nonce, tx.SenderAddress, []any{elided}, &tx.Fees, tx.BlobVersionedHashes,
-	})
-	emptyDigest := crypto.Keccak256Hash(nil)
-	witnessHash := crypto.Keccak256Hash(emptyDigest[:])
-	require.Equal(t, signingHash, tx.SigningHash(nil))
-	require.Equal(t, prefixedRlpHash(FrameTxType, []common.Hash{signingHash, witnessHash}), tx.Hash())
-	require.ErrorContains(t, tx.Validate(), wantErr)
-}
-
 func TestFrameProofHashVectors(t *testing.T) {
-	// The EIP publishes the raw transactions alongside their signing hashes and IDs.
+	// The EIP publishes the raw transactions alongside their signature hashes,
+	// 40-byte wide hashes and IDs.
 	// https://eips.ethereum.org/assets/eip-8141/transaction-hash-vectors.json
 	data, err := os.ReadFile("testdata/frame-proof-hashes.json")
 	require.NoError(t, err)
 	var vectors []struct {
-		Name           string
-		RawTransaction string
-		SigHash        common.Hash
-		TxHash         common.Hash
+		Name             string
+		ValidTransaction *bool
+		RawTransaction   string
+		SigningPreimage  string
+		SigHash          common.Hash
+		WideSigHash      string
+		TxHash           common.Hash
 	}
 	require.NoError(t, json.Unmarshal(data, &vectors))
 	require.NotEmpty(t, vectors)
@@ -544,11 +542,18 @@ func TestFrameProofHashVectors(t *testing.T) {
 			raw := common.FromHex(v.RawTransaction)
 			tx, err := DecodeTransaction(raw)
 			require.NoError(t, err)
-			require.Equal(t, v.SigHash, tx.SigningHash(nil))
-			require.Equal(t, v.TxHash, tx.Hash())
 			var buf bytes.Buffer
 			require.NoError(t, tx.MarshalBinary(&buf))
 			require.Equal(t, raw, buf.Bytes())
+			ft := tx.(*FrameTransaction)
+			if v.ValidTransaction != nil && !*v.ValidTransaction {
+				require.Error(t, ft.Validate())
+				return
+			}
+			wide := ft.SigHash40()
+			require.Equal(t, common.FromHex(v.WideSigHash), wide[:])
+			require.Equal(t, v.SigHash, tx.SigningHash(nil))
+			require.Equal(t, v.TxHash, tx.Hash())
 		})
 	}
 }
