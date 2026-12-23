@@ -291,6 +291,12 @@ func stateChangesStreamAtUnwind(ctx context.Context,
 		copy(address[:], k[:length.Addr])
 		copy(location[:], k[length.Addr:])
 		if accumulator != nil {
+			// A step's diff can hold an intermediate value. Announce the slot at the unwind target.
+			var err error
+			v, _, err = state.GetLatest(kv.StorageDomain, k, kv.GetLatestOptions{})
+			if err != nil {
+				return err
+			}
 			accumulator.ChangeStorage(address, currentInc, location, bytes.Clone(v))
 		}
 		if dbg.TraceUnwinds && dbg.TraceDomain(uint16(kv.StorageDomain)) {
@@ -341,8 +347,10 @@ func stateChangesStreamAtUnwind(ctx context.Context,
 			}
 		}
 		storageDiffs := changeset[kv.StorageDomain]
-		for _, kv := range storageDiffs {
-			if err := stateChanges.Collect(common.ToBytesZeroCopy(kv.Key), kv.Value); err != nil {
+		for _, entry := range storageDiffs {
+			// Collect each logical slot once, even if several steps changed it.
+			key := common.ToBytesZeroCopy(entry.Key)[:length.Addr+length.Hash]
+			if err := stateChanges.Collect(key, entry.Value); err != nil {
 				return err
 			}
 		}
