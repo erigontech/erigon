@@ -20,6 +20,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -87,11 +88,12 @@ func (ctx *FrameContext) HasClaim(claim types.FrameClaim) bool {
 	return ok
 }
 
-// HasSecp256k1TransactionSignature checks for a verified claim over this transaction's signing hash.
-func (ctx *FrameContext) HasSecp256k1TransactionSignature(address common.Address) bool {
-	hash := ctx.SigningHash()
-	key := address.Hash()
-	return ctx.HasClaim(types.NewFrameClaim(types.FrameSecp256k1Verifier, key[:], hash[:]))
+// ProvesKey checks for a verified claim under verifier with this key and the
+// transaction's 32-byte or 40-byte signature hash as its message.
+func (ctx *FrameContext) ProvesKey(verifier common.Address, key []byte) bool {
+	hash := ctx.WideSigningHash()
+	return ctx.HasClaim(types.NewFrameClaim(verifier, key, hash[:length.Hash])) ||
+		ctx.HasClaim(types.NewFrameClaim(verifier, key, hash[:]))
 }
 
 // ResetFrameTransientStorage isolates transient storage between transaction frames.
