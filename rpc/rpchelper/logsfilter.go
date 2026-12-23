@@ -18,6 +18,7 @@ package rpchelper
 
 import (
 	"iter"
+	"runtime"
 	"slices"
 	"sync"
 
@@ -294,7 +295,9 @@ func (a *LogsFilterAggregator) distributeLog(eventLog *remoteproto.SubscribeLogs
 // distributeNotifications delivers a block's logs straight from the in-process
 // notifier, copying a log only when some filter wants it.
 // Address filters are served first: they match a few logs of the batch, and
-// would otherwise wait behind every log sent to the any-address filters.
+// would otherwise wait behind every log sent to the any-address filters. Each
+// send wakes the subscribers' writers onto this P's run queue, where they wait
+// until other Ps steal them; yielding after a log lets them write it out at once.
 func (a *LogsFilterAggregator) distributeNotifications(logs []*notifications.LogNotification) {
 	a.logsFilterLock.RLock()
 	defer a.logsFilterLock.RUnlock()
@@ -306,10 +309,15 @@ func (a *LogsFilterAggregator) distributeNotifications(logs []*notifications.Log
 		return copies[i]
 	}
 	for i, n := range logs {
+		sent := false
 		for _, filter := range a.filtersByAddr[n.Address] {
 			if a.chooseTopics(filter, n.Topics) {
 				filter.sender.Send(copyOf(i))
+				sent = true
 			}
+		}
+		if sent {
+			runtime.Gosched()
 		}
 	}
 	for i, n := range logs {
