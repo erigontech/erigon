@@ -97,7 +97,7 @@ These flags control database performance and memory usage. See [Database](/funda
 * `--db.safe.nosync`: Lets committed writes reach the disk in the background instead of flushing before each commit returns. After a power cut the node resumes from the last flushed point and re-syncs the seconds in between; the database stays intact either way. Set `--db.safe.nosync=false` to flush before every commit returns, at the cost of write speed.
   * Default: `true`
   * When the flag is not passed, the `MDBX_DURABLE=true` environment variable also turns the background flush off.
-* `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the commitment v3 branch-prefetch readers (GOMAXPROCS), the block access list (BAL) warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
+* `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Erigon uses the larger of this value and a floor: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a value below the floor, with a warning. The floor sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the commitment v3 branch-prefetch readers (GOMAXPROCS), the block access list (BAL) warmup readers, the block read-ahead workers and a fixed reserve. Lowering the value reduces read concurrency only down to the floor. Lowering `--exec.workers` lowers the floor, which matters only when the value is below it. `rpcdaemon` uses the value as given.
   * Default: scales with the host as `min(max(10, GOMAXPROCS * 64), 9000)` — kept well above the CPU count because reads are I/O-bound, and capped below Go's roughly 10,000 OS-thread limit.
 * `--database.verbosity value`: Enables internal database logs.
   * Default: `2`
@@ -629,7 +629,7 @@ Flags for configuring the [Caplin](/fundamentals/caplin) consensus layer.
 
 ### Shutter Network Encrypted Transactions
 
-Flags for configuring the [Shutter Network](/staking/shutter-network) encrypted transactions mempool. The Shutter encrypted mempool on Gnosis Chain was decommissioned on 25 November 2026, so these flags have no live network to join.
+Flags for configuring the [Shutter Network](/staking/shutter-network) encrypted transactions mempool. The Shutter encrypted mempool on Gnosis Chain was decommissioned on 25 November 2026, so on Gnosis Chain these flags have no network to join. Erigon also keeps a Shutter configuration for the Chiado testnet.
 
 * `--shutter`: Enables the Shutter encrypted transactions mempool.
   * Default: `false`
