@@ -59,15 +59,10 @@ func (w *startupWriter) run(ctx context.Context, db kv.TemporalRwDB, prune func(
 	}
 	defer tx.Rollback()
 	for {
+		var b kv.BufferedWrites
 		select {
-		case b := <-w.handOffs.buffered:
-			if err := flush(ctx, tx, b); err != nil {
-				return err
-			}
-		case b := <-w.handOffs.commitment:
-			if err := flush(ctx, tx, b); err != nil {
-				return err
-			}
+		case b = <-w.handOffs.buffered:
+		case b = <-w.handOffs.commitment:
 		case commit := <-w.commit:
 			// The exec loop and the calculator are done: writes they handed off last are older than the batch's own.
 			for _, queued := range []<-chan kv.BufferedWrites{w.handOffs.buffered, w.handOffs.commitment} {
@@ -82,6 +77,9 @@ func (w *startupWriter) run(ctx context.Context, db kv.TemporalRwDB, prune func(
 			return commit(tx)
 		case <-ctx.Done():
 			return ctx.Err()
+		}
+		if err := flush(ctx, tx, b); err != nil {
+			return err
 		}
 	}
 }

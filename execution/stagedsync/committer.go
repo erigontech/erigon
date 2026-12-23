@@ -702,6 +702,7 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 			return
 		}
 	}
+	cc.doms.HandOffCommitment()
 	cc.computedAhead[req.blockNum] = true
 	cc.balRoots[req.blockNum] = rh
 	computedAheadCount.Add(1)
@@ -1065,9 +1066,6 @@ func (cc *commitmentCalculator) publish(ctx context.Context, r commitmentResult)
 		!errors.Is(r.err, context.Canceled) &&
 		!errors.Is(r.err, context.DeadlineExceeded) {
 		cc.logger.Warn("["+cc.logPrefix+"] commitment compute failed", "block", r.blockNum, "txNum", r.txNum, "err", r.err)
-	}
-	if r.err == nil {
-		cc.doms.HandOffCommitment()
 	}
 	select {
 	case cc.out <- r:

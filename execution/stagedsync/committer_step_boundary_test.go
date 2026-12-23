@@ -1053,6 +1053,8 @@ func TestComputeAhead_WindowBlocksWaitForPreviousResult(t *testing.T) {
 	roots := reference()
 	db, tx, doms := setupStepTest(t)
 	doms.SetDeferCommitmentUpdates(true)
+	handOffs := make(chan kv.BufferedWrites, 1)
+	doms.SetBufferedOut(nil, handOffs, 0)
 	changesets := [2]*changeset.StateChangeSet{{}, {}}
 	for i := range changesets {
 		doms.SavePastChangesetAccumulator(hashes[i], uint64(i+1), changesets[i])
@@ -1075,12 +1077,16 @@ func TestComputeAhead_WindowBlocksWaitForPreviousResult(t *testing.T) {
 
 	cc.handleMessage(ctx, recordTx(newRawViewVM(1), 1, hashes[0], 1, &chain.Rules{}, nonceBalanceWrites(addrs[0], 1, values[0])))
 	require.True(t, cc.computedAhead[1])
+	require.Len(t, handOffs, 1, "a computed-ahead block that owns a changeset publishes nothing, so it hands off itself")
+	(<-handOffs).Close()
 	cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: hashes[0], StateRoot: common.BytesToHash(roots[0]), lastTxNum: 1})
 	require.False(t, cc.computedAhead[2])
 	cc.handleMessage(ctx, recordTx(newRawViewVM(2), 2, hashes[1], 2, &chain.Rules{}, nonceBalanceWrites(addrs[1], 2, values[1])))
 	require.True(t, cc.computedAhead[2])
 	require.Equal(t, roots[1], cc.balRoots[2])
 	require.Empty(t, out)
+	require.Len(t, handOffs, 1)
+	(<-handOffs).Close()
 
 	cc.handleMessage(ctx, &blockResult{BlockNum: 2, BlockHash: hashes[1], StateRoot: common.BytesToHash(roots[1]), lastTxNum: 2})
 	require.Equal(t, uint64(2), cc.lastComputedBlock)
