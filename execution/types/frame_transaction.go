@@ -257,12 +257,23 @@ func (tx *FrameTransaction) ValidatedGasLimits() (mdgas.MdGas, error) {
 	if limits.Execution > params.MaxTxnGasLimit {
 		return mdgas.MdGas{}, errors.New("frame transaction exceeds execution gas cap")
 	}
+	total, overflow := libmath.SafeAdd(limits.Execution, limits.State)
+	if overflow || total > params.MaxTxnTotalGasLimit {
+		return mdgas.MdGas{}, errors.New("frame transaction exceeds total gas cap")
+	}
 	return limits, tx.validateProtocolProofs()
 }
 
 func (tx *FrameTransaction) validateStructure() error {
 	if err := tx.ValidateNonce(); err != nil {
 		return err
+	}
+	// Both fee fields must fit 128 bits so no fee-times-gas product overflows 256 bits.
+	if tx.Fees.MaxFee.BitLen() > 128 {
+		return errors.New("frame transaction max fee exceeds 128 bits")
+	}
+	if tx.Fees.TipCap.BitLen() > 128 {
+		return errors.New("frame transaction priority fee exceeds 128 bits")
 	}
 	if len(tx.Frames) == 0 || len(tx.Frames) > FrameMaxCount {
 		return errors.New("invalid frame count")
