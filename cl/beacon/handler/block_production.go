@@ -2352,11 +2352,12 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	attesterSlashings := solid.NewDynamicListSSZ[*cltypes.AttesterSlashing](int(maxAttesterSlashings))
 	slashedIndicies := []uint64{}
 	// AttesterSlashings
+	var candidates []*cltypes.AttesterSlashing
+	if !a.beaconChainCfg.AttesterSlashingsDisabled(targetSlot) {
+		candidates = a.operationsPool.AttesterSlashingsPool.Raw()
+	}
 AttLoop:
-	for _, slashing := range a.operationsPool.AttesterSlashingsPool.Raw() {
-		if a.forkchoiceStore.AttesterSlashingOversized(slashing, targetSlot) {
-			continue
-		}
+	for _, slashing := range candidates {
 		idxs := slashing.Attestation_1.AttestingIndices
 		rawIdxs := []uint64{}
 		for i := 0; i < idxs.Length(); i++ {
@@ -3856,8 +3857,7 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 		for i := range maxAtts {
 			att := mergeAttByCommittees(root, i)
 			if att == nil {
-				// No more attestations to merge for this root at higher indices, so we can stop checking
-				break
+				continue
 			}
 			mergedCandidates[root] = append(mergedCandidates[root], att)
 		}
@@ -3920,7 +3920,7 @@ func (a *ApiHandler) denebMergedAttestationCandidates(s abstract.BeaconState) (m
 		}
 		if !mergeAny {
 			// no merge case, just append. It might be merged with other attestation later.
-			hashToAtts[dataRoot] = append(hashToAtts[dataRoot], candidate)
+			hashToAtts[dataRoot] = append(hashToAtts[dataRoot], candidate.Copy())
 		}
 	}
 	return hashToAtts, nil

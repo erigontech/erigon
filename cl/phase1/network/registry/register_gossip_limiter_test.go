@@ -133,7 +133,7 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 			gm, m := newGossipManagerWithOneService(t, tc.topic)
 			processed := 0
 			tc.expect(m, &processed)
-			registerMockServices(t, gm, m)
+			registerMockServices(t, gm, m, forkchoice_mock.NewForkChoiceStorageMock(t))
 
 			for i := range ignoredBeforeRealMessage {
 				require.EqualError(t, gm.Publish(t.Context(), tc.topic, fmt.Appendf(nil, "ignored-%d", i)), pubsub.RejectValidationIgnored)
@@ -200,13 +200,13 @@ func newGossipManagerWithOneService(t *testing.T, topic string) (*gossip.GossipM
 	return gm, m
 }
 
-func registerMockServices(t *testing.T, gm *gossip.GossipManager, m *registryServiceMocks) {
+func registerMockServices(t *testing.T, gm *gossip.GossipManager, m *registryServiceMocks, forkChoice *forkchoice_mock.ForkChoiceStorageMock) {
 	t.Helper()
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
 	beaconConfig := clparams.BeaconConfigs[chainspec.MainnetChainID]
 	RegisterGossipServices(
-		gm, forkchoice_mock.NewForkChoiceStorageMock(t), clock, &beaconConfig, func() uint64 { return 0 }, m.block,
+		gm, forkChoice, clock, &beaconConfig, func() uint64 { return 0 }, m.block,
 		m.attesterSlashing, m.blob, m.dataColumnSidecar, m.syncCommitteeMessage, m.syncContribution,
 		m.aggregateAndProof, m.attestation, m.voluntaryExit, m.blsToExecutionChange, m.proposerSlashing,
 		m.executionPayload, m.payloadAttestation, m.proposerPreferences, m.executionPayloadBid,
@@ -224,7 +224,7 @@ func TestAttesterSlashingsFromOnePeerAreLimited(t *testing.T) {
 		return nil
 	}).AnyTimes()
 	freezePeerLimiterClock(t)
-	registerMockServices(t, gm, m)
+	registerMockServices(t, gm, m, forkchoice_mock.NewForkChoiceStorageMock(t))
 
 	const burst = 8
 	for i := range burst {

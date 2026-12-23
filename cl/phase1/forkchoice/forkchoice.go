@@ -114,7 +114,7 @@ type ForkChoiceStore struct {
 	finalizedCheckpoint           atomic.Value
 	unrealizedJustifiedCheckpoint atomic.Value
 	unrealizedFinalizedCheckpoint atomic.Value
-	attesterSlashingLimitDisabled bool
+	acceptAttesterSlashings       bool
 	checkpointPromotionEpoch      uint64 // latest epoch whose start-of-epoch promotion was handled, guarded by mu
 
 	proposerBoostRoot              atomic.Value

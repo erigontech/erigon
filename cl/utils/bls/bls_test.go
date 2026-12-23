@@ -467,3 +467,12 @@ func TestVerifyMultipleSignaturesDecompressedReturnsTheVerifiedSignatures(t *tes
 		})
 	}
 }
+
+func TestAggregateSignaturesRejectsInfiniteAggregate(t *testing.T) {
+	privateKey, err := bls.GenerateKey()
+	require.NoError(t, err)
+	signature := privateKey.Sign([]byte("cancelling signatures"))
+
+	_, err = bls.AggregateSignatures([][]byte{signature.Bytes(), negativeSignature(t, signature.Bytes())})
+	require.ErrorIs(t, err, bls.ErrInfiniteAggregate)
+}
