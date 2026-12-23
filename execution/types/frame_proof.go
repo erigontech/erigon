@@ -34,7 +34,7 @@ import (
 var (
 	FrameSecp256k1Verifier   = common.HexToAddress("0x81a1")
 	FrameLeanSphincsVerifier = common.HexToAddress("0x81a3")
-	FrameDefaultAccount = common.HexToAddress("0x8141")
+	FrameDefaultAccount      = common.HexToAddress("0x8141")
 
 	secp256k1Verifier   = accounts.InternAddress(FrameSecp256k1Verifier)
 	leanSphincsVerifier = accounts.InternAddress(FrameLeanSphincsVerifier)

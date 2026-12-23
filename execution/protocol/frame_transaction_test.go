@@ -17,6 +17,7 @@
 package protocol
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
@@ -243,6 +244,89 @@ func TestDefaultSetDelegate(t *testing.T) {
 			}
 			require.False(t, ts.AccessedAddr(accounts.InternAddress(wallet)))
 			require.False(t, ts.AddressInAccessList(accounts.InternAddress(wallet)))
+		})
+	}
+}
+
+func setKeyedAccount(t testing.TB, ts *state.TransactionState, account accounts.Address, verifier common.Address, key []byte) {
+	t.Helper()
+	require.NoError(t, ts.SetCode(account, types.FrameKeyedAccountCode, tracing.CodeChangeUnspecified))
+	for i, word := range types.EncodeFrameAccountKey(verifier, key) {
+		require.NoError(t, ts.SetState(account, types.FrameKeySlot(i), word))
+	}
+}
+
+func TestKeyedAccountVerification(t *testing.T) {
+	const entryGas = 100
+	coldSload := params.ColdStorageAccessCostEIP8038
+	contractVerifier := common.HexToAddress("0x9999")
+	key := func(n int) []byte { return bytes.Repeat([]byte{7}, n) }
+	for _, tc := range []struct {
+		name       string
+		verifier   common.Address
+		stored     []byte // key in the account's storage
+		claimed    []byte // key of the recorded claim; nil records a secp256k1 claim for the address
+		wide       bool   // the claim's msg is the 40-byte signature hash
+		code       []byte
+		gas        uint64
+		wantErr    error
+		wantSloads uint64
+	}{
+		{name: "32-byte key", verifier: types.FrameSecp256k1Verifier, stored: key(32), claimed: key(32), wantSloads: 2},
+		{name: "leanSPHINCS key and wide hash", verifier: types.FrameLeanSphincsVerifier, stored: key(40), claimed: key(40), wide: true, wantSloads: 2},
+		{name: "43-byte key fits two words", verifier: contractVerifier, stored: key(43), claimed: key(43), wantSloads: 2},
+		{name: "44-byte key needs three words", verifier: contractVerifier, stored: key(44), claimed: key(44), wantSloads: 3},
+		{name: "64-byte key", verifier: contractVerifier, stored: key(64), claimed: key(64), wantSloads: 3},
+		{name: "claim for another key", verifier: contractVerifier, stored: key(32), claimed: key(33), wantErr: vm.ErrExecutionReverted, wantSloads: 2},
+		{name: "ECDSA key is off", verifier: contractVerifier, stored: key(32), wantErr: vm.ErrExecutionReverted, wantSloads: 2},
+		{name: "stored key too short", verifier: contractVerifier, stored: key(31), claimed: key(31), wantErr: vm.ErrExecutionReverted, wantSloads: 2},
+		{name: "no stored key", verifier: common.Address{}, wantErr: vm.ErrExecutionReverted, wantSloads: 2},
+		{name: "gas below the key reads", verifier: contractVerifier, stored: key(44), claimed: key(44), gas: entryGas + 3*coldSload - 1, wantErr: vm.ErrOutOfGas},
+		{
+			name: "EIP-7702 delegation to the default account", verifier: contractVerifier, stored: key(32), claimed: key(32),
+			code: types.AddressToDelegation(accounts.InternAddress(types.FrameDefaultAccount)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			sender := accounts.InternAddress(tx.SenderAddress)
+			setKeyedAccount(t, ts, sender, tc.verifier, tc.stored)
+			if tc.stored == nil {
+				require.NoError(t, ts.SetState(sender, types.FrameKeySlot(0), uint256.Int{}))
+				require.NoError(t, ts.SetState(sender, types.FrameKeySlot(1), uint256.Int{}))
+			}
+			if tc.code != nil {
+				require.NoError(t, ts.SetCode(sender, tc.code, tracing.CodeChangeUnspecified))
+			}
+			gas := tc.gas
+			if gas == 0 {
+				gas = 50_000
+			}
+			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: gas}}}
+			ts.AddAddressToAccessList(sender)
+			ctx := ts.NewFrameContext(tx, uint256.Int{})
+			evm.FrameContext = ctx
+			wide := ctx.WideSigningHash()
+			msg := wide[:32]
+			if tc.wide {
+				msg = wide[:]
+			}
+			if tc.claimed != nil {
+				ctx.RecordClaim(types.NewFrameClaim(tc.verifier, tc.claimed, msg))
+			} else {
+				address := tx.SenderAddress.Hash()
+				ctx.RecordClaim(types.NewFrameClaim(types.FrameSecp256k1Verifier, address[:], msg))
+			}
+			_, left, err := evm.ExecuteTransactionFrame()
+			require.ErrorIs(t, err, tc.wantErr)
+			// An EIP-7702 delegation runs the empty code at the default account, which approves nothing.
+			require.Equal(t, tc.wantErr == nil && tc.code == nil, ctx.SenderApproved)
+			if errors.Is(tc.wantErr, vm.ErrOutOfGas) {
+				require.Zero(t, left)
+			} else if tc.code == nil {
+				require.Equal(t, gas-entryGas-tc.wantSloads*coldSload, left)
+			}
 		})
 	}
 }
