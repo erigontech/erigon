@@ -715,6 +715,10 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 	if b.syncedData.Syncing() {
 		return fmt.Errorf("%w: syncing", ErrIgnore)
 	}
+	// [REJECT] The block contains no attester slashings.
+	if forkchoice.HasAttesterSlashings(msg.Block) && b.forkchoiceStore.RejectsAttesterSlashings(msg.Block.Slot) {
+		return forkchoice.ErrAttesterSlashingsDisabled
+	}
 	currentSlot := b.ethClock.GetCurrentSlot()
 	if currentSlot < msg.Block.Slot && !b.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(msg.Block.Slot) {
 		return fmt.Errorf("%w: block is from a future slot: %d > %d", ErrIgnore, msg.Block.Slot, currentSlot)
@@ -822,11 +826,6 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 				}
 				return fmt.Errorf("%w: parent payload is not verified", ErrIgnore)
 			}
-		}
-	}
-	for i := range msg.Block.Body.AttesterSlashings.Len() {
-		if b.forkchoiceStore.AttesterSlashingOversized(msg.Block.Body.AttesterSlashings.Get(i), msg.Block.Slot) {
-			return forkchoice.ErrAttesterSlashingOversized
 		}
 	}
 	if msg.Block.ProposerIndex != validationContext.expectedProposer {
@@ -1248,7 +1247,7 @@ func (b *blockService) importBlockOperations(block *cltypes.SignedBeaconBlock) {
 	}()
 	start := time.Now()
 	block.Block.Body.AttesterSlashings.Range(func(idx int, a *cltypes.AttesterSlashing, total int) bool {
-		if err := b.forkchoiceStore.OnAttesterSlashing(a, false); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
+		if err := b.forkchoiceStore.OnBlockAttesterSlashing(a); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
 			log.Debug("bad attester slashing received", "err", err)
 		}
 		return true

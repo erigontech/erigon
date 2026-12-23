@@ -31,30 +31,38 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 )
 
-var ErrAttesterSlashingOversized = errors.New("attester slashing lists more than one attesting index in an attestation")
+var ErrAttesterSlashingsDisabled = errors.New("attester slashings are disabled by EIP-8560")
 
-const maxAttesterSlashingIndices = 1
-
-// DisableAttesterSlashingLimit turns off the EIP-8560 limit. It must be called before the store is used.
-func (f *ForkChoiceStore) DisableAttesterSlashingLimit() {
-	f.attesterSlashingLimitDisabled = true
+// AcceptAttesterSlashings turns off EIP-8560 enforcement. It must be called before the store is used.
+func (f *ForkChoiceStore) AcceptAttesterSlashings() {
+	f.acceptAttesterSlashings = true
 }
 
-// AttesterSlashingOversized reports whether the slashing breaks the EIP-8560 limit at slot. A block passes its own
-// slot, a slashing outside a block passes the store slot.
-func (f *ForkChoiceStore) AttesterSlashingOversized(attesterSlashing *cltypes.AttesterSlashing, slot uint64) bool {
-	if attesterSlashing == nil || f.attesterSlashingLimitDisabled || f.computeEpochAtSlot(slot) < f.beaconCfg.GloasForkEpoch {
-		return false
-	}
-	for _, attestation := range []*cltypes.IndexedAttestation{attesterSlashing.Attestation_1, attesterSlashing.Attestation_2} {
-		if attestation != nil && attestation.AttestingIndices != nil && attestation.AttestingIndices.Length() > maxAttesterSlashingIndices {
-			return true
-		}
-	}
-	return false
+// RejectsAttesterSlashings reports whether EIP-8560 is enforced at slot. A block passes its own slot, a slashing
+// outside a block passes the store slot.
+func (f *ForkChoiceStore) RejectsAttesterSlashings(slot uint64) bool {
+	return !f.acceptAttesterSlashings && f.beaconCfg.AttesterSlashingsDisabled(slot)
+}
+
+func HasAttesterSlashings(block *cltypes.BeaconBlock) bool {
+	return block.Body.AttesterSlashings != nil && block.Body.AttesterSlashings.Len() > 0
 }
 
 func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test bool) error {
+	err := f.onAttesterSlashing(attesterSlashing, test, false)
+	// The pool API publishes a known slashing, so it must not get ErrIgnore if the store entered Gloas during the call.
+	if errors.Is(err, ErrIgnore) && f.RejectsAttesterSlashings(f.Slot()) {
+		return ErrAttesterSlashingsDisabled
+	}
+	return err
+}
+
+// OnBlockAttesterSlashing processes a slashing of an imported block, whatever the store slot is.
+func (f *ForkChoiceStore) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
+	return f.onAttesterSlashing(attesterSlashing, false, true)
+}
+
+func (f *ForkChoiceStore) onAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test, fromBlock bool) error {
 	if attesterSlashing == nil ||
 		attesterSlashing.Attestation_1 == nil ||
 		attesterSlashing.Attestation_2 == nil ||
@@ -74,15 +82,15 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 		if err != nil {
 			log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
 		}
-		return f.onProcessAttesterSlashing(attesterSlashing, s, test)
+		return f.onProcessAttesterSlashing(attesterSlashing, s, test, fromBlock)
 	}
 
 	return f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
-		return f.onProcessAttesterSlashing(attesterSlashing, s, test)
+		return f.onProcessAttesterSlashing(attesterSlashing, s, test, fromBlock)
 	})
 }
 
-func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, s *state.CachingBeaconState, test bool) error {
+func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, s *state.CachingBeaconState, test, fromBlock bool) error {
 	// Check if this attestation is even slashable.
 	attestation1 := attesterSlashing.Attestation_1
 	attestation2 := attesterSlashing.Attestation_2
@@ -153,6 +161,10 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.At
 		}
 	}
 
+	// The store can enter Gloas after the caller checked its slot.
+	if !fromBlock && f.RejectsAttesterSlashings(f.Slot()) {
+		return ErrAttesterSlashingsDisabled
+	}
 	var anySlashed bool
 	for _, index := range intersection {
 		f.setUnequivocating(index)
