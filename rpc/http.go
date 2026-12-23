@@ -246,7 +246,7 @@ type httpServerConn struct {
 
 // upfront is how much of a declared body size readAllBody may allocate before the bytes arrive.
 // The body is read into bodyBuf's buffer when it is big enough, and the buffer goes back once the message is handled.
-func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader, upfront int, bodyBuf *bodyBuffer) ServerCodec {
+func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader, upfront, limit int, bodyBuf *bodyBuffer) ServerCodec {
 	conn := &httpServerConn{Writer: w, r: r}
 	// if the request is a GET request, and the body is empty, we turn the request into fake json rpc request, see below
 	// https://www.jsonrpc.org/historical/json-rpc-over-http.html#encoded-parameters
@@ -282,7 +282,7 @@ func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader, upfront int
 		if encodeErr != nil {
 			return nil, nil, encodeErr
 		}
-		frame, err := readAllBody(conn, bodyBuf.take(), int(max(r.ContentLength, 0)), upfront)
+		frame, err := readAllBody(conn, bodyBuf.take(), int(max(r.ContentLength, 0)), upfront, limit)
 		if err != nil {
 			bodyBuf.put(frame)
 			return nil, nil, err
@@ -309,8 +309,9 @@ const untrustedUpfront = int(smallBodyLimit) + 1
 // up to upfront bytes. Past that each step doubles the bytes already read, or goes
 // straight to size+1 when that is at most 2.5x of them, so an honest body has no small last step.
 // The byte past the size lets a body of exactly size bytes see EOF without one more grow.
-// buf is read into when it has the capacity readAllBody would allocate.
-func readAllBody(r io.Reader, buf []byte, size, upfront int) ([]byte, error) {
+// buf is read into when it has the capacity readAllBody would allocate. limit, when positive, is
+// the most r gives, so the buffer never grows past limit+1.
+func readAllBody(r io.Reader, buf []byte, size, upfront, limit int) ([]byte, error) {
 	if want := max(min(size, upfront)+1, 512); cap(buf) < want {
 		buf = make([]byte, 0, want)
 	}
@@ -320,6 +321,9 @@ func readAllBody(r io.Reader, buf []byte, size, upfront int) ([]byte, error) {
 			grow := len(buf)
 			if rest := size + 1 - len(buf); rest > 0 && rest <= grow+grow/2 {
 				grow = rest
+			}
+			if limit > 0 {
+				grow = max(min(grow, limit+1-len(buf)), 1)
 			}
 			next := make([]byte, len(buf), len(buf)+grow)
 			copy(next, buf)
@@ -429,7 +433,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.trustContentLength {
 		upfront = int(s.bodyLimit)
 	}
-	codec := newHTTPServerConn(r, sent, body, upfront, s.bodyBuf)
+	codec := newHTTPServerConn(r, sent, body, upfront, int(s.bodyLimit), s.bodyBuf)
 	defer codec.Close()
 	var stream *jsonstream.Stream
 	if !s.disableStreaming {

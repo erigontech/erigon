@@ -385,7 +385,7 @@ func (c *jsonCodec) readMessage() (json.RawMessage, error) {
 	}
 	c.release = release
 	if !validJSON(frame) {
-		c.releaseFrame()
+		defer c.releaseFrame()
 		// Decode the broken message to report where it went wrong. validJSON
 		// only ever accepts more than Unmarshal, so it fails here too. The
 		// fallback only guards against the two ever disagreeing.
