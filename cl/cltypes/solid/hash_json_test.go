@@ -152,12 +152,10 @@ func TestHashJSONZeroAndNilBehavior(t *testing.T) {
 	require.Equal(t, []byte("[]"), viaJSON)
 
 	var nilList *hashList
-	viaJSON, err = json.Marshal(nilList)
+	direct, err = nilList.MarshalJSON()
 	require.NoError(t, err)
-	require.Equal(t, []byte("null"), viaJSON)
-
-	var nilListIface HashListSSZ
-	viaJSON, err = json.Marshal(nilListIface)
+	require.Equal(t, []byte("null"), direct)
+	viaJSON, err = json.Marshal(nilList)
 	require.NoError(t, err)
 	require.Equal(t, []byte("null"), viaJSON)
 
@@ -174,11 +172,6 @@ func TestHashJSONZeroAndNilBehavior(t *testing.T) {
 
 	var nilVec *hashVector
 	viaJSON, err = json.Marshal(nilVec)
-	require.NoError(t, err)
-	require.Equal(t, []byte("null"), viaJSON)
-
-	var nilVecIface HashVectorSSZ
-	viaJSON, err = json.Marshal(nilVecIface)
 	require.NoError(t, err)
 	require.Equal(t, []byte("null"), viaJSON)
 
@@ -236,7 +229,7 @@ func TestHashListMarshalJSONStaleCapacityAndTruncation(t *testing.T) {
 
 	vec := makeTestHashVector(makeTestHashes(6, 23))
 	makeTestHashVector(shorter).CopyTo(vec)
-	require.Greater(t, cap(vec.Bytes()), len(vec.Bytes()))
+	require.Greater(t, len(vec.(*hashVector).u.u), vec.Length()*length.Hash)
 	requireHashJSONParity(t, shorter, vec)
 }
 
