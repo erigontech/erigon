@@ -44,16 +44,54 @@ import Archival.Retention
 
 namespace Archival
 
-/-- What the node says it has, and what it has. Two functions, because the
-    whole question here is whether they agree. -/
+/-- What identifies the bytes under a span. An infohash in the system; all that
+    is needed here is that two copies of one span can carry different ones. -/
+abbrev Bytes := Nat
+
+/-- What the node says it has, what it has, which bytes it has, and which the
+    name is agreed to mean. The first two are the whole of honesty; the last two
+    are what makes an honest offer still unserveable.
+
+    `agreed` is `none` while nothing has settled the span, which is the ordinary
+    state for a name a node has just assembled: there is nothing to be wrong
+    about yet. -/
 structure Offer where
   advertised : Span → Bool
   held : Span → Bool
+  mine : Span → Bytes
+  agreed : Span → Option Bytes
 
 /-- An offer is honest when it advertises nothing it does not hold. The archive
     tolerates a node holding what it does not advertise; the reverse points a
     peer at nothing. -/
 def honest (o : Offer) : Prop := ∀ s, o.advertised s = true → o.held s = true
+
+/-- A span is deliverable when the node holds it and, where the name has
+    settled, holds the bytes it settled on. Holding is necessary and not
+    sufficient: a peer asking for a name is told which bytes to expect, so other
+    bytes under that name are refused on arrival however honestly they are
+    held. -/
+def deliverable (o : Offer) (s : Span) : Prop :=
+  o.held s = true ∧ ∀ b, o.agreed s = some b → o.mine s = b
+
+/-- The offer a node can stand behind: everything it advertises is deliverable. -/
+def honoursItsOffer (o : Offer) : Prop := ∀ s, o.advertised s = true → deliverable o s
+
+/-- **Holding the span is not delivering it.** An offer can advertise only spans
+    it holds and still point a peer at bytes that will be refused, so honesty
+    about holding does not reach what a peer actually needs. This is why the
+    span alone cannot carry the question - it says which range, never which
+    copy of it. -/
+theorem holding_is_not_honouring :
+    ∃ o : Offer, honest o ∧ ¬ honoursItsOffer o := by
+  refine ⟨{ advertised := fun _ => true, held := fun _ => true,
+            mine := fun _ => 0, agreed := fun _ => some 1 }, ?_, ?_⟩
+  · intro _ _; rfl
+  · intro h
+    have hd := h ⟨0, 1⟩ rfl
+    have := hd.2 1 rfl
+    simp at this
+
 
 /-- Drop a span from the advertisement, keeping the bytes. -/
 def withdraw (o : Offer) (s : Span) : Offer :=
@@ -77,7 +115,8 @@ theorem withdraw_then_release_stays_honest (o : Offer) (s : Span) (h : honest o)
     window is as long as the gap between the two steps. -/
 theorem release_before_withdraw_breaks_honesty :
     ∃ (o : Offer) (s : Span), honest o ∧ ¬ honest (release o s) := by
-  refine ⟨{ advertised := fun _ => true, held := fun _ => true }, ⟨0, 1⟩, ?_, ?_⟩
+  refine ⟨{ advertised := fun _ => true, held := fun _ => true,
+            mine := fun _ => 0, agreed := fun _ => none }, ⟨0, 1⟩, ?_, ?_⟩
   · intro _ _; rfl
   · intro h
     have hheld := h ⟨0, 1⟩ rfl
@@ -90,6 +129,21 @@ theorem reclaiming_one_span_leaves_another_alone (o : Offer) (a b : Span) (hne :
     (release (withdraw o a) a).advertised b = o.advertised b
       ∧ (release (withdraw o a) a).held b = o.held b := by
   refine ⟨?_, ?_⟩ <;> simp [withdraw, release, Ne.symm hne]
+
+/-- **Withholding is reclamation's withdraw with another cause.** Dropping an
+    undeliverable span from the advertisement is the same act on the offer as
+    dropping one whose bytes are about to go, and it restores what the node can
+    stand behind. The acts coincide; the reasons do not, which is why the one
+    word carries both. -/
+theorem withholding_an_undeliverable_span_restores_honouring
+    (o : Offer) (s : Span)
+    (h : ∀ t, t ≠ s → o.advertised t = true → deliverable o t) :
+    honoursItsOffer (withdraw o s) := by
+  intro t ht
+  by_cases heq : t = s
+  · simp [withdraw, heq] at ht
+  · simp [withdraw, heq] at ht
+    exact h t heq ht
 
 /-- A node's reclamation configuration: which spans it is willing to give back.
     Opaque on purpose — it is the node's own decision, it lives in the node's

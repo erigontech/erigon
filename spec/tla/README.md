@@ -179,6 +179,33 @@ be its reason. `_Defect_UnwindForAnyDifference` makes it the reason and violates
 than reusing the routing guard, because a guard that routes on nothing would
 satisfy a property written in terms of itself.
 
+### The cheap arm is also the probe
+
+Nothing tells the two differences apart before the fetch. The node has to pull
+the agreed bytes and check them against what it derived; the code's check is
+`validateStagedBatch`, which runs after `FetchCanonicalBatch`. An earlier draft
+read `mergeOnly` as something the node already knew, which is a fact no
+implementation has, so the fetch is now three outcomes rather than one:
+`FetchSwapsIt`, `FetchFindsTheDataDiffers`, and `FetchCannotTell`.
+
+The third is not padding. A check that could not run compared nothing, so it
+says nothing about whose data is right — taking it for an answer latches a
+transient and the name is never fetched again. It is bounded by
+`MaxInconclusive` so liveness stays checkable, which states the assumption
+plainly: the model assumes the check eventually answers.
+
+The probe's answer is about one settlement. Re-settling the name makes it
+stale, so `Settle` and `Unsettle` clear it, and so does the replay — what it
+established was about data the replay has just replaced. The code already
+carries this: an adoption request names the canonical version it was checked
+against.
+
+What the probe does not get is a property of its own. Not fetching again once
+the answer is in is the guard on `Probing`, and no behaviour can violate it, so
+it is not asserted — a config that cannot fail is not named a defect, and nor is
+an assertion nothing can break. The harm when a node has no second arm is
+already `ALosingCopyIsReplaced`.
+
 `_Defect_NoReplacement` removes the process altogether and `ALosingCopyIsReplaced`
 fails: a losing copy that is merely withheld is a range the node has quietly
 dropped while still being expected to cover it.
@@ -247,7 +274,7 @@ is what the property wanted to know anyway.
 | `PartialSpanReplacement` | no error |
 | `PartialSpanReplacement_NoWithholding` | no error — withholding is not what converges |
 | `PartialSpanReplacement_Defect_NoReplacement` | `ALosingCopyIsReplaced` violated |
-| `PartialSpanReplacement_Defect_UnwindForAnyDifference` | `AMergeOnlyDifferenceIsSwapped` violated |
+| `PartialSpanReplacement_Defect_UnwindForAnyDifference` | `AMergeOnlyDifferenceIsSwapped` violated — unwinds without probing |
 
 The third one is worth reading closely, because it is what the retracted
 starvation claim turns into once the cause is modelled. The gate's self-healing

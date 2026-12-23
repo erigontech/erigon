@@ -34,8 +34,13 @@ import Archival.Residency
 
 namespace Archival
 
-/-- A coordinate boundary. Steps, not transactions: the boundary is the unit a
-    listing's members are named by. -/
+/-- A coordinate boundary: the unit a listing's members are named by.
+
+    Steps today, transactions where this is going - `Storage.Coordinates.Span`
+    is already keyed in txNums, and the two meet when the archival side moves.
+    The rules below are about where coverage reaches and where it stops, which
+    hold of either unit, so nothing here should start depending on the boundary
+    being a step. -/
 abbrev Boundary := Nat
 
 /-- One member of a listing: the half-open span of boundaries it covers. -/

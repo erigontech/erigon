@@ -9,7 +9,7 @@
       "Coordinates.modes_a_and_b_leave_coverage_alone"
     ],
     "hash": "284f57a11f5b49cc",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "cmd/integration/commands/regime_depths.go",
@@ -21,7 +21,7 @@
       "Coordinates.modes_a_and_b_leave_coverage_alone"
     ],
     "hash": "7c596910e950c8f1",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "db/downloader/chaintoml_extension.go",
@@ -584,7 +584,7 @@
       "Ownership.builder_may_not_establish_published"
     ],
     "hash": "b7f19946b5b79d5a",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "db/snapshotsync/preverified_filter.go",
@@ -1110,7 +1110,7 @@
       "Coordinates.straddler_sits_above_the_last_fully_covered_step"
     ],
     "hash": "9f62c09c7ab597af",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "execution/stagedsync/stage_custom_trace.go",
@@ -1124,7 +1124,7 @@
       "Lookup.the_archive_half_answers_whether_offered_or_not"
     ],
     "hash": "612b7b669521cf3d",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "execution/stagedsync/stage_execute.go",
@@ -1135,7 +1135,7 @@
       "Retention.frontierOf"
     ],
     "hash": "47ece914500a8cdf",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/manifest_exchange/consumer_gate.go",
@@ -1164,7 +1164,7 @@
       "Quorum.votedFor"
     ],
     "hash": "faf3e0b69544db2c",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/manifest_exchange/consumer_gate.go",
@@ -1183,7 +1183,7 @@
       "Quorum.votedFor"
     ],
     "hash": "6096c6ef4f582ac9",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/manifest_exchange/convert.go",
@@ -1194,7 +1194,7 @@
       "Lookup.naming_from_residency_unnames_an_absent_type"
     ],
     "hash": "a570d5205574be25",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/snapshotauth/admission.go",
@@ -1346,7 +1346,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "7865cd30a04ef612",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/flow/atomic_set.go",
@@ -1357,7 +1357,7 @@
       "Lookup.coveredNow"
     ],
     "hash": "e9a41fc4004eaa80",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -1369,7 +1369,7 @@
       "Lookup.unreachability_never_answers_absent"
     ],
     "hash": "091b2e740a3ea18c",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -1381,7 +1381,7 @@
       "Ownership.published_is_the_downloaders"
     ],
     "hash": "ec42d7f4d2451efc",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -1393,7 +1393,7 @@
       "Lookup.unreachability_never_answers_absent"
     ],
     "hash": "c8ea3891ae8d8f4e",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -1403,7 +1403,7 @@
       "Lookup.the_admitting_answer_does_not_keep_a_range"
     ],
     "hash": "2d8db882eef44e14",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -1415,7 +1415,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "381ee998ae9391f5",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -1426,7 +1426,7 @@
       "Lookup.coveredNow"
     ],
     "hash": "466ef793a669a8f7",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/flow/orchestrator.go",
@@ -1438,7 +1438,7 @@
       "Retention.narrowing_the_fetch_keeps_every_readable_member"
     ],
     "hash": "7bbcf9b46d5e5bf3",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/lifecycle/validation.go",
@@ -1449,7 +1449,7 @@
       "Lookup.the_layout_is_its_own_axis"
     ],
     "hash": "260ab95e1e3a58a1",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/lifecycle/validation.go",
@@ -1466,7 +1466,7 @@
       "Lookup.usable"
     ],
     "hash": "622bc7be62091add",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/lifecycle/withdraw.go",
@@ -1476,7 +1476,7 @@
       "Lookup.the_admitting_answer_does_not_keep_a_range"
     ],
     "hash": "46bc5001858168b6",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_conditions.go",
@@ -1531,7 +1531,7 @@
       "Lookup.the_gate_matches_acquisition_only_without_recourse"
     ],
     "hash": "4270bc8bb623d197",
-    "evidence": "unmeasured"
+    "evidence": "untested"
   },
   {
     "file": "node/components/storage/provider_unwind_conditions.go",
@@ -1545,7 +1545,7 @@
       "Lookup.the_archive_half_answers_whether_offered_or_not"
     ],
     "hash": "da168d645b5704f3",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_conditions.go",
@@ -1567,7 +1567,7 @@
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
     "hash": "12e281045ad4a07e",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_disable.go",
@@ -1581,7 +1581,7 @@
       "Lookup.writing_stops_before_the_files_go"
     ],
     "hash": "3b1d60c922f952e5",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_disable.go",
@@ -1595,7 +1595,7 @@
       "Lookup.writing_stops_before_the_files_go"
     ],
     "hash": "6d199c73117d80e4",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_disable.go",
@@ -1609,7 +1609,7 @@
       "Lookup.writing_stops_before_the_files_go"
     ],
     "hash": "493c1e7a5ec853c0",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_finalize.go",
@@ -1623,7 +1623,7 @@
       "Lookup.writing_stops_before_the_files_go"
     ],
     "hash": "ca6b18a2ed9a8f95",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1635,7 +1635,7 @@
       "Lookup.unreachability_never_answers_absent"
     ],
     "hash": "129f4c536eed2eca",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1646,7 +1646,7 @@
       "Lookup.one_set_lets_the_fill_satisfy_the_gate"
     ],
     "hash": "71a077f1b78b1e07",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1673,7 +1673,7 @@
       "Availability.supplyAnswer"
     ],
     "hash": "e4b2a4797a091e97",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1693,7 +1693,7 @@
       "Lookup.the_union_covers_what_no_single_supplier_does"
     ],
     "hash": "676e039c27e4f077",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1713,7 +1713,7 @@
       "Lookup.the_union_covers_what_no_single_supplier_does"
     ],
     "hash": "cb93be74ea09739c",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1728,7 +1728,7 @@
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
     "hash": "7c83197e12d9d613",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1743,7 +1743,7 @@
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
     "hash": "7e1cdd8f6c539840",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_history_ensure.go",
@@ -1772,7 +1772,7 @@
       "Lookup.refusing_everything_requires_an_empty_offer"
     ],
     "hash": "a71cdb20a850eb38",
-    "evidence": "unmeasured"
+    "evidence": "untested"
   },
   {
     "file": "node/components/storage/provider_unwind_offer.go",
@@ -1786,7 +1786,7 @@
       "Lookup.refusing_everything_requires_an_empty_offer"
     ],
     "hash": "e21988e2021820a2",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_reacquire.go",
@@ -1802,7 +1802,7 @@
       "Lookup.the_replay_span_is_rebuilt_whatever_retention_wants"
     ],
     "hash": "cc4ffd9634f4e578",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_state_plan.go",
@@ -1818,7 +1818,7 @@
       "Lookup.the_replay_span_is_rebuilt_whatever_retention_wants"
     ],
     "hash": "c89cb32a957ff883",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_state_plan.go",
@@ -1863,7 +1863,7 @@
       "Lookup.writing_stops_before_the_files_go"
     ],
     "hash": "e73f93e0f74baa9d",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_state_plan.go",
@@ -1905,7 +1905,7 @@
       "Lookup.types_of_one_namespace_share_a_document"
     ],
     "hash": "d60d60c789aa5755",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/provider_unwind_state_plan.go",
@@ -3106,7 +3106,7 @@
       "Lookup.the_replay_span_is_rebuilt_whatever_retention_wants"
     ],
     "hash": "9dd22f575b7027cc",
-    "evidence": "unmeasured"
+    "evidence": "untested"
   },
   {
     "file": "node/nodebuilder/builder.go",
@@ -3127,7 +3127,7 @@
       "Faculties.reports"
     ],
     "hash": "8ec5811a9d0e5a6b",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/nodebuilder/builder.go",
@@ -3148,7 +3148,7 @@
       "Faculties.reports"
     ],
     "hash": "5e4b3cd89083c7bc",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "node/nodebuilder/builder.go",
@@ -3181,7 +3181,7 @@
       "LongOperation.an_unnamed_operation_without_a_lease_is_admitted"
     ],
     "hash": "07ebd79f19eef987",
-    "evidence": "unmeasured"
+    "evidence": "exercised"
   },
   {
     "file": "rpc/longop/registry.go",

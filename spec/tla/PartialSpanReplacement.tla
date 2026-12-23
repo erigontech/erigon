@@ -26,7 +26,8 @@ CONSTANTS
     MaxUnwinds,      \* bound on cuts, so liveness is checkable
     ReplacementRuns, \* FALSE models a node that never replaces a losing copy
     WithholdOnSeen,  \* FALSE models advertising a settlement already seen to be lost
-    RouteOnDifference \* FALSE models unwinding for any difference, merge-only included
+    MaxInconclusive,  \* bound on probes that cannot tell, so liveness is checkable
+    RouteOnDifference \* FALSE models unwinding without probing first
 
 VARIABLES
     state,      \* per name: what covers it here
@@ -35,10 +36,12 @@ VARIABLES
     seen,       \* per name: this node has observed the settlement
     mergeOnly,  \* per name: the difference is how the data is tiled, not what it is
     replacedBy, \* per name: which arm last replaced it
+    probe,      \* per name: what trying the swap established
     advertised, \* per name: offered to peers
-    unwinds
+    unwinds,
+    inconclusive
 
-vars == <<state, settled, matches, seen, mergeOnly, replacedBy, advertised, unwinds>>
+vars == <<state, settled, matches, seen, mergeOnly, replacedBy, probe, advertised, unwinds, inconclusive>>
 
 (***************************************************************************)
 (* Held is an aligned file. CutStub is the partial span, covering the head    *)
@@ -46,6 +49,11 @@ vars == <<state, settled, matches, seen, mergeOnly, replacedBy, advertised, unwi
 (* while it stands. Rebuilt is the canonical name carrying bytes assembled    *)
 (* here.                                                                      *)
 (***************************************************************************)
+NotTried    == "NotTried"
+NoAnswer    == "NoAnswer"
+DataDiffers == "DataDiffers"
+Probes == {NotTried, NoAnswer, DataDiffers}
+
 NoArm   == "NoArm"
 ByFetch == "ByFetch"
 ByUnwind == "ByUnwind"
@@ -63,8 +71,10 @@ TypeOK ==
     /\ seen       \in [Names -> BOOLEAN]
     /\ mergeOnly  \in [Names -> BOOLEAN]
     /\ replacedBy \in [Names -> Arms]
+    /\ probe      \in [Names -> Probes]
     /\ advertised \in [Names -> BOOLEAN]
     /\ unwinds    \in 0..MaxUnwinds
+    /\ inconclusive \in 0..MaxInconclusive
 
 (***************************************************************************)
 (* A name whose bytes the fleet has agreed, where this node holds other ones, *)
@@ -80,8 +90,10 @@ Init ==
     /\ seen       = [n \in Names |-> TRUE]
     /\ mergeOnly  = [n \in Names |-> FALSE]
     /\ replacedBy = [n \in Names |-> NoArm]
+    /\ probe      = [n \in Names |-> NotTried]
     /\ advertised = [n \in Names |-> TRUE]
     /\ unwinds    = 0
+    /\ inconclusive = 0
 
 (***************************************************************************)
 (* The cut. The aligned file stops at the target and a stub takes the head    *)
@@ -95,7 +107,7 @@ Cut(n) ==
     /\ matches' = [matches EXCEPT ![n] = FALSE]
     /\ advertised' = [advertised EXCEPT ![n] = FALSE]
     /\ unwinds' = unwinds + 1
-    /\ UNCHANGED <<settled, seen, mergeOnly, replacedBy>>
+    /\ UNCHANGED <<settled, seen, mergeOnly, replacedBy, probe, inconclusive>>
 
 (***************************************************************************)
 (* The replacement the class was missing a rule for. The merge ladder takes   *)
@@ -106,7 +118,7 @@ Cut(n) ==
 Merge(n) ==
     /\ state[n] = CutStub
     /\ state' = [state EXCEPT ![n] = Rebuilt]
-    /\ UNCHANGED <<settled, matches, seen, mergeOnly, replacedBy, advertised, unwinds>>
+    /\ UNCHANGED <<settled, matches, seen, mergeOnly, replacedBy, advertised, unwinds, probe, inconclusive>>
 
 (***************************************************************************)
 (* Unsettling is what the cut does to the fleet's agreement, once enough of   *)
@@ -118,7 +130,9 @@ Unsettle(n) ==
     /\ ~matches[n]
     /\ settled' = [settled EXCEPT ![n] = FALSE]
     /\ seen' = [seen EXCEPT ![n] = FALSE]
-    /\ UNCHANGED <<state, matches, mergeOnly, replacedBy, advertised, unwinds>>
+    \* What the probe answered was about the settlement that is now gone.
+    /\ probe' = [probe EXCEPT ![n] = NotTried]
+    /\ UNCHANGED <<state, matches, mergeOnly, replacedBy, advertised, unwinds, inconclusive>>
 
 (***************************************************************************)
 (* The fleet settles the name, either on this node's bytes or on another's.   *)
@@ -135,13 +149,17 @@ Settle(n) ==
     \* way is settled with the name, not chosen by the node afterwards.
     /\ \/ mergeOnly' = [mergeOnly EXCEPT ![n] = TRUE]
        \/ mergeOnly' = [mergeOnly EXCEPT ![n] = FALSE]
-    /\ UNCHANGED <<state, replacedBy, advertised, unwinds>>
+    \* A probe answers about one settlement. Re-settling the name makes the
+    \* answer stale, which is why the code's adoption request carries the
+    \* canonical version it was checked against.
+    /\ probe' = [probe EXCEPT ![n] = NotTried]
+    /\ UNCHANGED <<state, replacedBy, advertised, unwinds, inconclusive>>
 
 Observe(n) ==
     /\ settled[n]
     /\ ~seen[n]
     /\ seen' = [seen EXCEPT ![n] = TRUE]
-    /\ UNCHANGED <<state, settled, matches, mergeOnly, replacedBy, advertised, unwinds>>
+    /\ UNCHANGED <<state, settled, matches, mergeOnly, replacedBy, advertised, unwinds, probe, inconclusive>>
 
 (***************************************************************************)
 (* The publish gate. An unsettled name may be offered: that is how a candidate *)
@@ -152,7 +170,7 @@ Advertise(n) ==
     /\ state[n] \in {Held, Rebuilt}
     /\ ~(WithholdOnSeen /\ seen[n] /\ Undeliverable(n))
     /\ advertised' = [advertised EXCEPT ![n] = TRUE]
-    /\ UNCHANGED <<state, settled, matches, seen, mergeOnly, replacedBy, unwinds>>
+    /\ UNCHANGED <<state, settled, matches, seen, mergeOnly, replacedBy, unwinds, probe, inconclusive>>
 
 Withhold(n) ==
     /\ advertised[n]
@@ -160,7 +178,7 @@ Withhold(n) ==
     /\ seen[n]
     /\ Undeliverable(n)
     /\ advertised' = [advertised EXCEPT ![n] = FALSE]
-    /\ UNCHANGED <<state, settled, matches, seen, mergeOnly, replacedBy, unwinds>>
+    /\ UNCHANGED <<state, settled, matches, seen, mergeOnly, replacedBy, unwinds, probe, inconclusive>>
 
 (***************************************************************************)
 (* The replacement, and the only arm that ends the matter. The agreed bytes    *)
@@ -168,16 +186,49 @@ Withhold(n) ==
 (* holds afterwards is what the fleet agreed rather than another candidate of  *)
 (* its own. Without it the node has quietly dropped a range it still owes.     *)
 (***************************************************************************)
-ReplaceByFetch(n) ==
+(* Trying the swap is also how the node finds out whether a swap can work. It  *)
+(* fetches the agreed bytes and checks them against what it derived; nothing   *)
+(* before that step can tell a tiling difference from a difference in the data *)
+(* itself. So the cheap arm is the probe, and the model may not read mergeOnly *)
+(* as something the node already knows.                                        *)
+Probing(n) ==
     /\ ReplacementRuns
     /\ seen[n]
     /\ Undeliverable(n)
-    /\ RouteOnDifference
+    /\ probe[n] # DataDiffers
+
+(* The tiling case: the bytes check out against what the node derived, so the  *)
+(* swap stands and the name is settled business.                               *)
+FetchSwapsIt(n) ==
+    /\ Probing(n)
     /\ mergeOnly[n]
     /\ state' = [state EXCEPT ![n] = Held]
     /\ matches' = [matches EXCEPT ![n] = TRUE]
     /\ replacedBy' = [replacedBy EXCEPT ![n] = ByFetch]
-    /\ UNCHANGED <<settled, seen, mergeOnly, advertised, unwinds>>
+    /\ probe' = [probe EXCEPT ![n] = NotTried]
+    /\ UNCHANGED <<settled, seen, mergeOnly, advertised, unwinds, inconclusive>>
+
+(* The data case: the agreed bytes do not agree with what this node derived, so *)
+(* there is nothing to swap to. Only the staged copy goes; the live files are   *)
+(* untouched, so the name is no better off and the answer now stands.           *)
+FetchFindsTheDataDiffers(n) ==
+    /\ Probing(n)
+    /\ ~mergeOnly[n]
+    /\ probe' = [probe EXCEPT ![n] = DataDiffers]
+    /\ UNCHANGED <<state, settled, matches, seen, mergeOnly, replacedBy, advertised, unwinds, inconclusive>>
+
+(* And the case that keeps the rule honest: the probe did not finish. A check   *)
+(* that could not run has compared nothing and says nothing about whose data is *)
+(* right, so it has to be retried rather than taken for an answer - treating it *)
+(* as one latches a transient and the name is never fetched again. Bounded so   *)
+(* liveness stays checkable: the model assumes the check eventually answers.     *)
+FetchCannotTell(n) ==
+    /\ Probing(n)
+    /\ ~mergeOnly[n]
+    /\ inconclusive < MaxInconclusive
+    /\ probe' = [probe EXCEPT ![n] = NoAnswer]
+    /\ inconclusive' = inconclusive + 1
+    /\ UNCHANGED <<state, settled, matches, seen, mergeOnly, replacedBy, advertised, unwinds>>
 
 (***************************************************************************)
 (* The recovery, and not the fetch's peer but a construct above it. An unwind  *)
@@ -208,10 +259,14 @@ ReplaceByFetch(n) ==
 (***************************************************************************)
 Spanned(t) == {n \in Names : n >= t}
 
+(* The unwind is taken on what the probe established, not on a difference the   *)
+(* node is assumed to have classified for itself. Without routing it is taken   *)
+(* on the bare difference, which is the defect: no probe, so a tiling           *)
+(* difference is re-derived too.                                               *)
 NeedsRederiving(n) ==
     /\ seen[n]
     /\ Undeliverable(n)
-    /\ ~(RouteOnDifference /\ mergeOnly[n])
+    /\ IF RouteOnDifference THEN probe[n] = DataDiffers ELSE TRUE
 
 RecoverByUnwind(t) ==
     /\ ReplacementRuns
@@ -224,7 +279,11 @@ RecoverByUnwind(t) ==
             IF n \in Spanned(t) THEN FALSE ELSE advertised[n]]
     /\ replacedBy' = [n \in Names |->
             IF n \in Spanned(t) THEN ByUnwind ELSE replacedBy[n]]
-    /\ UNCHANGED <<settled, matches, seen, unwinds>>
+    \* What the probe established was about data the replay has just replaced,
+    \* so it says nothing about the new copy. A fresh one has to run.
+    /\ probe' = [n \in Names |->
+            IF n \in Spanned(t) THEN NotTried ELSE probe[n]]
+    /\ UNCHANGED <<settled, matches, seen, unwinds, inconclusive>>
 
 Next ==
     \/ \E n \in Names : Cut(n)
@@ -234,7 +293,9 @@ Next ==
     \/ \E n \in Names : Observe(n)
     \/ \E n \in Names : Advertise(n)
     \/ \E n \in Names : Withhold(n)
-    \/ \E n \in Names : ReplaceByFetch(n)
+    \/ \E n \in Names : FetchSwapsIt(n)
+    \/ \E n \in Names : FetchFindsTheDataDiffers(n)
+    \/ \E n \in Names : FetchCannotTell(n)
     \/ \E t \in Names : RecoverByUnwind(t)
 
 (***************************************************************************)
@@ -261,7 +322,8 @@ Spec ==
     \* still. Once the node has seen it has lost, getting round to it is its
     \* own business.
     /\ \A n \in Names : SF_vars(Withhold(n))
-    /\ \A n \in Names : SF_vars(ReplaceByFetch(n))
+    /\ \A n \in Names : SF_vars(FetchSwapsIt(n))
+    /\ \A n \in Names : SF_vars(FetchFindsTheDataDiffers(n))
     /\ \A t \in Names : SF_vars(RecoverByUnwind(t))
 
 (***************************************************************************)
