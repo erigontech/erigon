@@ -194,7 +194,7 @@ func TestHashJSONZeroAndNilBehavior(t *testing.T) {
 	require.Equal(t, wantStruct, gotStruct)
 }
 
-func TestHashListMarshalJSONStaleCapacityAndTruncation(t *testing.T) {
+func TestHashListAndVectorMarshalJSONIgnoresStaleBytes(t *testing.T) {
 	initial := makeTestHashes(8, 1)
 	list := makeTestHashList(16, initial)
 
