@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -730,16 +729,10 @@ func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
 	out, commitmentOut := make(chan kv.BufferedWrites, 1), make(chan kv.BufferedWrites, 1)
 	sd.SetBufferedOut(out, commitmentOut, 0)
 
-	final := make(chan func(kv.RwTx) error)
 	flushed := make(chan error, 1)
 	var handedOff, commitmentHandedOff int
 	go func() {
-		flushed <- func() error {
-			tx, err := db.BeginTemporalRw(ctx) //nolint:gocritic
-			if err != nil {
-				return err
-			}
-			defer tx.Rollback()
+		flushed <- db.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
 			for out, commitmentOut := (<-chan kv.BufferedWrites)(out), (<-chan kv.BufferedWrites)(commitmentOut); out != nil || commitmentOut != nil; {
 				var b kv.BufferedWrites
 				var ok bool
@@ -756,20 +749,15 @@ func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
 						continue
 					}
 					commitmentHandedOff++
+				case <-ctx.Done():
+					return ctx.Err()
 				}
 				if err := b.Flush(ctx, tx); err != nil {
 					return err
 				}
 			}
-			commit, ok := <-final
-			if !ok {
-				return errors.New("no final flush")
-			}
-			if err := commit(tx); err != nil {
-				return err
-			}
-			return tx.Commit()
-		}()
+			return sd.Flush(ctx, tx)
+		})
 	}()
 
 	const keys, txs = 10, 300
@@ -804,17 +792,9 @@ func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
 		require.NoError(t, sd.IndexAdd(kv.LogAddrIdx, addr[:], txNum))
 		sd.HandOffBuffered()
 	}
-	close(out)
-	if err := <-calculated; err != nil {
-		close(final)
-		require.NoError(t, err)
-	}
 	sd.SetChangesetAccumulator(nil)
-	select {
-	case final <- func(tx kv.RwTx) error { return sd.Flush(ctx, tx) }:
-	case err := <-flushed:
-		require.FailNow(t, "the flush goroutine ended before the final flush", "%v", err)
-	}
+	close(out)
+	require.NoError(t, <-calculated)
 	require.NoError(t, <-flushed)
 	require.Positive(t, handedOff)
 	require.Positive(t, commitmentHandedOff)

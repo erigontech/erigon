@@ -256,9 +256,7 @@ func newCommitmentCalculator(
 	}
 
 	// Persistent read-only tx for lazy-loading state, living for the calculator's
-	// lifetime. Rolled back in Stop() (not deferred here). At startup the prune of
-	// the previous batch runs while it is open, so MDBX reuses the pages that prune
-	// frees only after Stop().
+	// lifetime. Rolled back in Stop() (not deferred here).
 	roTx, err := db.BeginTemporalRo(workCtx) //nolint:gocritic
 	if err != nil {
 		// A cancellation here often carries a richer cause (why the batch aborted);
