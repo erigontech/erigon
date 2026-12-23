@@ -69,5 +69,6 @@ func TestDeriveListRootLargeItemsAllocation(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	DeriveListRoot(n, encode)
 	runtime.ReadMemStats(&after)
-	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(2*n*itemLen))
+	// Under the race detector bytes.Buffer allocates twice per growth: twice the items plus rounding.
+	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(2*n*itemLen+n*listOwnLeafBytes))
 }
