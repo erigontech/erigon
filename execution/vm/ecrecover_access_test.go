@@ -168,7 +168,7 @@ func TestEcrecoverVouchedSignature(t *testing.T) {
 	input[31], input[63], input[95], input[126] = 1, 27, 1, 1
 	expected := common.HexToHash("0x8a13d55f8375c74c150994d2f5528592cbe03673")
 	signer := accounts.InternAddress(common.BytesToAddress(expected[:]))
-	slot := state.TransientKey(common.HexToHash("0xd37c5ec1373211b173eaffb2238a405f49efcf4abcc6f749b800782da8ae8a2b").U256())
+	slot := state.TransientKey(crypto.Keccak256Hash(input[:]).U256())
 
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()

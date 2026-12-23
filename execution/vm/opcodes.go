@@ -112,8 +112,8 @@ const (
 )
 
 const (
-	// VOUCH (EIP-8565) opcode number is provisional (PR-12965); 0xa6 is a free slot.
-	VOUCH           OpCode = 0xa6
+	// VOUCH (EIP-8565): write-only vouch store read by ecRecover.
+	VOUCH           OpCode = 0xa5
 	SETSELFDELEGATE OpCode = 0xa7
 	APPROVE         OpCode = 0xaa
 	// EIP-8163 reserves EXTENSION; it has no operation and behaves as INVALID on L1.

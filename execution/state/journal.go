@@ -60,7 +60,6 @@ const (
 	kindFrameStateGas
 	kindFrameStorageOwner
 	kindFrameTransient
-	kindFrameVouch
 	kindEnd // not a kind; bounds the range TestJournalDirtySymmetry must cover
 )
 
@@ -299,7 +298,7 @@ func (je *journalEntry) dirtied() (accounts.Address, bool) {
 	switch je.kind {
 	case kindPendingDelegation, kindTransientStorage, kindVouchStorage, kindRefund, kindAccessListAddAccount, kindAccessListAddSlot:
 		return accounts.NilAddress, false
-	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient, kindFrameVouch:
+	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient:
 		return accounts.NilAddress, false
 	case kindCreateObject, kindResetObject, kindSelfdestruct, kindBalance, kindNonce, kindStorage, kindCode, kindTouch:
 		return je.account, true
@@ -321,9 +320,6 @@ func (je *journalEntry) revert(s *TransactionState) error {
 		return nil
 	case kindFrameTransient:
 		s.transientStorage = je.extra.prevTransient
-		return nil
-	case kindFrameVouch:
-		s.vouchStore = je.extra.prevTransient
 		return nil
 	case kindFrameApproval:
 		je.extra.frame.Payer = je.account
