@@ -371,6 +371,19 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentUnknown_Ignore
 }
 
 // TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore tests finalized slot validation
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentFailedValidation_ReturnsError() {
+	verifyDataColumnSidecar = t.mockFuncs.VerifyDataColumnSidecar
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{testParentRoot: {}}
+	t.mockSyncedData.EXPECT().Syncing().Return(false)
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "VerifyDataColumnSidecar", gomock.Any()).Return(true)
+
+	err := t.dataColumnSidecarService.ProcessMessage(context.Background(), nil, createMockDataColumnSidecar(testSlot, 1, clparams.FuluVersion))
+
+	t.Require().ErrorContains(err, "failed validation")
+	t.Require().NotErrorIs(err, ErrIgnore)
+}
+
 func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore() {
 	// Setup mock functions
 	verifyDataColumnSidecar = t.mockFuncs.VerifyDataColumnSidecar

@@ -1050,6 +1050,17 @@ func TestAggregateAndProofUnseenBlockIsIgnoredBeforeCommitteeRange(t *testing.T)
 	require.ErrorIs(t, err, ErrIgnore)
 }
 
+func TestAggregateAndProofForFailedBlockIsRejected(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofTest(t)
+	require.NoError(t, sd.OnHeadState(s))
+	fcu.InvalidBlocks = map[common.Hash]struct{}{agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot: {}}
+
+	err := service.ProcessMessage(t.Context(), nil, agg)
+	require.ErrorContains(t, err, "failed validation")
+	require.NotErrorIs(t, err, ErrIgnore)
+}
+
 func TestAggregateAndProofIgnoresUnknownVotedBlockTargetAncestor(t *testing.T) {
 	aggregate, s := getAggregateAndProofAndState()
 	service, syncedDataManager, fc := setupAggregateAndProofTest(t)

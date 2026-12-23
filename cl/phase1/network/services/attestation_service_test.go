@@ -998,6 +998,18 @@ func (t *attestationTestSuite) TestAttestationForUnseenBlockIsIgnoredBeforeCommi
 	t.Require().ErrorIs(err, ErrBlockNotSeen)
 }
 
+func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejected() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
+
+	err := t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorContains(err, "failed validation")
+	t.Require().NotErrorIs(err, ErrIgnore)
+}
+
 func (t *attestationTestSuite) TestAttestationForUnseenBlockWithNilSubnetIsIgnored() {
 	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
 	data := t.targetShufflingAttestationData(slot, epoch)

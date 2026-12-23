@@ -2052,6 +2052,16 @@ func TestBlockServiceGossipAcceptsEmptyChildOfInvalidParent(t *testing.T) {
 	require.NoError(t, service.ValidateGossip(t.Context(), child))
 }
 
+func TestBlockServiceGossipRejectsGloasChildOfFailedParent(t *testing.T) {
+	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
+	delete(fcu.Headers, parentRoot)
+	fcu.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+
+	err := service.ValidateGossip(t.Context(), child)
+	require.ErrorContains(t, err, "failed validation")
+	require.NotErrorIs(t, err, ErrIgnore)
+}
+
 func TestBlockServiceGossipIgnoresUnavailableParentState(t *testing.T) {
 	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
 	fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusValidated

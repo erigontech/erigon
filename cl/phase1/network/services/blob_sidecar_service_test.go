@@ -335,3 +335,39 @@ func TestBlobServiceExpectedProposer(t *testing.T) {
 		})
 	}
 }
+
+func TestBlobServiceRejectsFailedParent(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	parentRoot := sidecar.SignedBlockHeader.Header.ParentRoot
+	delete(fc.Headers, parentRoot)
+	fc.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+	subnet := uint64(0)
+
+	err := service.ProcessMessage(t.Context(), &subnet, sidecar)
+	require.ErrorContains(t, err, "failed validation")
+	require.NotErrorIs(t, err, ErrIgnore)
+	require.Empty(t, fc.stored)
+}
+
+func TestBlobServiceRejectsNonAncestorFinalizedCheckpoint(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	fc.FinalizedCheckpointVal.Root = common.Hash{2}
+	subnet := uint64(0)
+
+	err := service.ProcessMessage(t.Context(), &subnet, sidecar)
+	require.ErrorContains(t, err, "not an ancestor")
+	require.NotErrorIs(t, err, ErrIgnore)
+	require.Empty(t, fc.stored)
+}
+
+func TestBlobServiceIgnoresOnlyRepeatsOfAcceptedSidecar(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	subnet := uint64(0)
+	invalid := *sidecar
+	invalid.KzgProof = common.Bytes48{}
+
+	require.ErrorContains(t, service.ProcessMessage(t.Context(), &subnet, &invalid), "KZG proof")
+	require.NoError(t, service.ProcessMessage(t.Context(), &subnet, sidecar))
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, sidecar), ErrIgnore)
+	require.Equal(t, []*cltypes.BlobSidecar{sidecar}, fc.stored)
+}

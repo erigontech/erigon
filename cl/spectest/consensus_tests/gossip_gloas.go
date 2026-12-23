@@ -291,6 +291,8 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 		column:    services.NewDataColumnSidecarService(ctx, &gossipCfg, clock, store, syncedData, columnStorage, emitters, nil),
 	}
 
+	// Messages without a fixture time are validated at the store time.
+	now.Set(time.UnixMilli(int64(store.timeMs)))
 	for i, message := range meta.Messages {
 		if message.CurrentTimeMS != nil {
 			now.Set(time.UnixMilli(int64(*message.CurrentTimeMS)))
@@ -525,17 +527,17 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 	}
 	switch {
 	case strings.HasPrefix(name, "block_"):
-		return processGossipBlock(ctx, s.block, data, version), nil
+		return processGossipBlock(ctx, s.block, data, version)
 	case strings.HasPrefix(name, "execution_payload_bid_"):
-		return processGossip(ctx, s.bid, data, version), nil
+		return processGossip(ctx, s.bid, data, version)
 	case strings.HasPrefix(name, "execution_payload_envelope_"):
-		return processGossip(ctx, s.envelope, data, version), nil
+		return processGossip(ctx, s.envelope, data, version)
 	case strings.HasPrefix(name, "payload_attestation_message_"):
-		return processGossip(ctx, s.attestation, data, version), nil
+		return processGossip(ctx, s.attestation, data, version)
 	case strings.HasPrefix(name, "proposer_preferences_"):
-		return processGossip(ctx, s.preferences, data, version), nil
+		return processGossip(ctx, s.preferences, data, version)
 	case strings.HasPrefix(name, "voluntary_exit_"):
-		return processGossip(ctx, s.exit, data, version), nil
+		return processGossip(ctx, s.exit, data, version)
 	case strings.HasPrefix(name, "attestation_"):
 		// The service decodes only the Electra message.
 		attestation := &solid.Attestation{}
@@ -544,49 +546,49 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 		}
 		return s.vote.ProcessMessage(ctx, message.SubnetID, &services.AttestationForGossip{Attestation: attestation}), nil
 	case strings.HasPrefix(name, "single_attestation_"):
-		return processSubnetGossip(ctx, s.vote, message.SubnetID, data, version), nil
+		return processSubnetGossip(ctx, s.vote, message.SubnetID, data, version)
 	case strings.HasPrefix(name, "aggregate_"):
-		return processGossip(ctx, s.aggregate, data, version), nil
+		return processGossip(ctx, s.aggregate, data, version)
 	case strings.HasPrefix(name, "blob_sidecar_"):
-		return processSubnetGossip(ctx, s.blob, message.SubnetID, data, version), nil
+		return processSubnetGossip(ctx, s.blob, message.SubnetID, data, version)
 	case strings.HasPrefix(name, "data_column_sidecar_"):
-		return processSubnetGossip(ctx, s.column, message.SubnetID, data, version), nil
+		return processSubnetGossip(ctx, s.column, message.SubnetID, data, version)
 	default:
 		return nil, fmt.Errorf("unsupported gossip message file %s", name)
 	}
 }
 
-func processGossip[T any](ctx context.Context, service serviceinterface.Service[T], data []byte, version clparams.StateVersion) error {
+func processGossip[T any](ctx context.Context, service serviceinterface.Service[T], data []byte, version clparams.StateVersion) (error, error) {
 	return processSubnetGossip(ctx, service, nil, data, version)
 }
 
-func processSubnetGossip[T any](ctx context.Context, service serviceinterface.Service[T], subnet *uint64, data []byte, version clparams.StateVersion) error {
+func processSubnetGossip[T any](ctx context.Context, service serviceinterface.Service[T], subnet *uint64, data []byte, version clparams.StateVersion) (error, error) {
 	msg, err := service.DecodeGossipMessage("", data, version)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return service.ProcessMessage(ctx, subnet, msg)
+	return service.ProcessMessage(ctx, subnet, msg), nil
 }
 
 // processGossipBlock does not import the block: ProcessMessage also returns the import errors, but the state transition
 // is not part of the gossip verdict.
-func processGossipBlock(ctx context.Context, service services.BlockService, data []byte, version clparams.StateVersion) error {
+func processGossipBlock(ctx context.Context, service services.BlockService, data []byte, version clparams.StateVersion) (error, error) {
 	block, err := service.DecodeGossipMessage("", data, version)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := service.ValidateGossip(ctx, block); err != nil {
-		return err
+		return err, nil
 	}
 	service.CommitGossipReservation(block)
-	return nil
+	return nil, nil
 }
 
 func gossipVerdict(err error) string {
 	if err == nil {
 		return "valid"
 	}
-	if errors.Is(err, synced_data.ErrNotSynced) || strings.Contains(err.Error(), "ignore") {
+	if serviceinterface.IsIgnore(err) {
 		return "ignore"
 	}
 	return "reject"
