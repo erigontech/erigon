@@ -103,7 +103,10 @@ func TestMemoryCopyLarge(t *testing.T) {
 
 			data := make([]byte, size)
 			for i := range data {
-				data[i] = byte(i*7 + 3)
+				// The i/256 term breaks the 256-byte period; the copy offsets are all
+				// multiples of 256, so a pure byte(i*k+c) pattern would match the source
+				// at the destination and let a no-op Copy pass undetected.
+				data[i] = byte(i*7 + 3 + i/256)
 			}
 
 			m := NewMemory()

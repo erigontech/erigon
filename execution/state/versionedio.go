@@ -2435,19 +2435,18 @@ type TxIO interface {
 	VersionMap() *VersionMap
 }
 
-// TxIOEntry is one transaction's IO yielded by AllTxIO.
+// TxIOEntry is one transaction's reads yielded by AllTxIO.
 type TxIOEntry struct {
 	TxIndex int
 	Reads   ReadSet
-	Writes  *WriteSet
 }
 
-// AllTxIO ranges over every transaction's IO in block order (TxIndex -1..Len()-2),
+// AllTxIO ranges over every transaction's reads in block order (TxIndex -1..Len()-2),
 // for `for e := range state.AllTxIO(io)`.
 func AllTxIO(io TxIO) iter.Seq[TxIOEntry] {
 	return func(yield func(TxIOEntry) bool) {
 		for tx := -1; tx < io.Len()-1; tx++ {
-			if !yield(TxIOEntry{tx, io.ReadSet(tx), io.WriteSet(tx)}) {
+			if !yield(TxIOEntry{tx, io.ReadSet(tx)}) {
 				return
 			}
 		}

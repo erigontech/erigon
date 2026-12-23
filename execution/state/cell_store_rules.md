@@ -509,10 +509,13 @@ tests only for genuine gaps. Representative existing coverage per rule:
   detection decidable: it keys on *who mutates*, not on the mutation's shape, so it catches even
   `resetToSeed` (which publishes a fresh cell — append-shaped — but from `DropWrite`, not flush).
   `deleteCell`/`DropWrite`/`resetToSeed`/`clearLifecycleCell` and the mid-block `cells.Delete` are
-  all mutations outside flush, hence all invalid. Enforcement: flush is the only exported mutator;
-  `putCell`/state-advance are unexported and called only by flush; the store has no mid-block cell
-  delete at all (the method is removed — `delete_required_iff_read_is_blind` proves it unnecessary
-  under gated reads; the seam uses a wholesale `reset()` when no readers exist). The remaining
+  all mutations outside flush, hence all invalid. Enforcement: the exported direct writers
+  (`WriteChanges` and the `WriteBalance`/`WriteNonce`/… family it drives) seed the BAL **once at
+  block-start, before any concurrent reader** (the one-time origin seed, R11/R16); during execution
+  flush is the only mutator, and `putCell`/state-advance are unexported and, there, called only by
+  flush. The store has no mid-block cell delete at all (the method is removed —
+  `delete_required_iff_read_is_blind` proves it unnecessary under gated reads; the seam uses a
+  wholesale `reset()` when no readers exist). The remaining
   enforcement is not yet built: a ruleguard flagging any version-map write outside the flush
   implementation as
   `spec:R13`, and an `AssertEnabled` guard panicking on a non-flush mutation at runtime. Status:
@@ -661,8 +664,8 @@ tests only for genuine gaps. Representative existing coverage per rule:
 accounts — **A** (SD / EIP-8246 field+storage legs: committed base suppressed, only
 at-or-above-destruct writes surface), **B** (post-removal writes visible, base
 suppressed), **XB** (removed-account committed-storage wipe, prev-block cascade).
-Known members: A1 (burn SD wipes committed storage), A3 (EIP-8246 no-burn keeps
-fields/storage), B3 (post-removal write visible, base suppressed), XB1/XB2/XB4
+Known members: A1 (burn SD wipes committed storage), A3 (EIP-8246 no-burn keeps only the balance; nonce,
+code hash and storage cleared), B3 (post-removal write visible, base suppressed), XB1/XB2/XB4
 (removed-account storage wipe / non-removal-touch guard / prev-block cascade).
 
 These are precisely the **lifecycle refinements of R4/R7** (how resolution/validation

@@ -146,6 +146,9 @@ func (j *journal) push(e journalEntry) {
 // revert undoes a batch of journalled modifications along with any reverted
 // dirty handling too.
 func (j *journal) revert(statedb *TransactionState, snapshot int) {
+	// A revert can restore ripemd's balance without going through recordWriteBalance,
+	// so drop the memoized emptiness verdict (see TouchAccount).
+	statedb.ripemdEmptiness = ripemdEmptinessUnknown
 	for i := len(j.entries) - 1; i >= snapshot; i-- {
 		// Undo the changes made by the operation. A revert error means a
 		// journalled account can no longer be loaded — the state would be left

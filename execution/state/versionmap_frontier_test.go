@@ -68,8 +68,8 @@ func TestFrontier_DoneCellNotHiddenBelowHighWater(t *testing.T) {
 
 // LatestTxIndex drives revival detection, so it must not report an abandoned write as the latest:
 // after a tx re-runs at a higher incarnation and does NOT rewrite the path, the earlier run's cell
-// is below the frontier and LatestTxIndex falls through. Pins the gate added to the non-floor
-// revival scans, so Stage 5 can drop DropWrite without reviving stale revival signals.
+// is below the frontier and LatestTxIndex falls through. Pins the frontier gate on the non-floor
+// revival scans, so an abandoned write never revives a stale revival signal.
 func TestFrontier_LatestTxIndexSkipsAbandonedWrite(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xbe, 0xef})

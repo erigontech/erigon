@@ -146,6 +146,14 @@ type TransactionState struct {
 	blockNum uint64
 	logs     logArena
 
+	// ripemdEmptiness memoizes the EIP-161 emptiness verdict for the ripemd160
+	// precompile (0x3), which — unlike other addresses — re-touches on every CALL
+	// (see TouchAccount). A repeat touch does not change ripemd's state, so the
+	// verdict is reused instead of re-reading the account. Invalidated by any
+	// balance write to ripemd; nonce/code writes to a precompile cannot occur.
+	// TODO(PR3): drop once the account read path is zero-alloc and the recompute is free.
+	ripemdEmptiness int8
+
 	txOutput     []byte
 	txOutputFree bool
 
@@ -347,6 +355,7 @@ func (ts *TransactionState) resetFields() {
 	ts.logs.reset()
 	ts.clearJournalAndRefund()
 	ts.txIndex = 0
+	ts.ripemdEmptiness = ripemdEmptinessUnknown
 	ts.sdProbeEpoch++
 	ts.accessList.Reset()
 	clear(ts.transientStorage)
@@ -1085,6 +1094,12 @@ func (ts *TransactionState) AddBalance(addr accounts.Address, amount uint256.Int
 
 // TouchAccount materializes an empty account and records the zero-balance touch
 // needed for state clearing and trie consistency.
+const (
+	ripemdEmptinessUnknown int8 = iota
+	ripemdEmptinessEmpty
+	ripemdEmptinessNotEmpty
+)
+
 func (ts *TransactionState) TouchAccount(addr accounts.Address) error {
 	// An own balance write settles the touch: zero already is the touch, non-zero is a non-empty account.
 	if addr != ripemd {
@@ -1092,24 +1107,35 @@ func (ts *TransactionState) TouchAccount(addr accounts.Address) error {
 			return nil
 		}
 	}
-	// The touch only depends on emptiness. For an existing account compute it
-	// from field reads without reconstructing the account.
-	account, _, _, err := ts.accountBase(addr, true)
-	if err != nil {
-		return err
-	}
-	if account != nil {
-		empty, err := ts.emptyFromFields(addr, account)
-		if err != nil {
-			return err
-		}
-		if !empty {
+	// ripemd re-touches on every CALL (above exclusion), so a memoized verdict lets a
+	// repeat touch skip the account read; TODO(PR3) remove once that read is zero-alloc.
+	if addr == ripemd && ts.ripemdEmptiness != ripemdEmptinessUnknown {
+		if ts.ripemdEmptiness == ripemdEmptinessNotEmpty {
 			return nil
 		}
 	} else {
-		// Absent or destroyed-no-revival: (re)create as empty and touch, recording
-		// the ValuesPath write for OCC create detection. A fresh account is empty.
-		ts.create(addr, false)
+		// The touch only depends on emptiness. For an existing account compute it
+		// from field reads without reconstructing the account.
+		account, _, _, err := ts.accountBase(addr, true)
+		if err != nil {
+			return err
+		}
+		if account != nil {
+			empty, err := ts.emptyFromFields(addr, account)
+			if err != nil {
+				return err
+			}
+			if !empty {
+				if addr == ripemd {
+					ts.ripemdEmptiness = ripemdEmptinessNotEmpty
+				}
+				return nil
+			}
+		} else {
+			// Absent or destroyed-no-revival: (re)create as empty and touch, recording
+			// the ValuesPath write for OCC create detection. A fresh account is empty.
+			ts.create(addr, false)
+		}
 	}
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) Touch %x\n", ts.blockNum, ts.txIndex, ts.version, addr)
@@ -1123,6 +1149,11 @@ func (ts *TransactionState) TouchAccount(addr accounts.Address) error {
 	}
 	ts.recordWriteBalance(addr, uint256.Int{})
 	ts.journal.touchAccount(addr, !had, prev)
+	if addr == ripemd {
+		// recordWriteBalance above invalidated the memo; this touch left ripemd empty,
+		// so re-cache that verdict for the next touch.
+		ts.ripemdEmptiness = ripemdEmptinessEmpty
+	}
 	return nil
 }
 
@@ -1844,32 +1875,6 @@ var zeroBalance uint256.Int
 func (ts *TransactionState) ContractCreatedInTx(addr accounts.Address) bool {
 	created, _ := ts.ownCreateContract(addr)
 	return created
-}
-
-// Used for EIP-6780
-func (ts *TransactionState) IsNewContract(addr accounts.Address) (bool, error) {
-	if !ts.createdThisTx(addr) {
-		return false, nil
-	}
-	code, err := ts.GetCode(addr)
-	if err != nil {
-		return false, err
-	}
-	_, delegated := types.ParseDelegationForExecution(code, false)
-	return !delegated, nil
-}
-
-// createdThisTx reports whether this transaction created a contract at the account — the EIP-6780
-// signal IsNewContract needs. The create-contract fact is carried on the ValuesPath write; a
-// relative balance credit also writes a ValuesPath record (and may collapse it to absolute on a
-// read) but never sets createContract, so keying on the fact rather than the write's presence keeps
-// a credited pre-existing contract from reading as freshly created.
-func (ts *TransactionState) createdThisTx(addr accounts.Address) bool {
-	if _, isDirty := ts.journal.dirties[addr]; !isDirty {
-		return false
-	}
-	vw, ok := ts.writes.GetAccountValues(addr)
-	return ok && vw.Val.createContract
 }
 
 // SetTransientState sets transient storage for a given account. It
@@ -2656,6 +2661,9 @@ func (ts *TransactionState) AccessedAddr(addr accounts.Address) bool {
 
 func (ts *TransactionState) recordWriteBalance(addr accounts.Address, val uint256.Int) {
 	ts.MarkAddressAccess(addr, true)
+	if addr == ripemd {
+		ts.ripemdEmptiness = ripemdEmptinessUnknown
+	}
 	if vw, ok := ts.writes.GetBalance(addr); ok {
 		vw.Version = ts.Version()
 		vw.Val = val

@@ -31,7 +31,7 @@ const (
 // but it stays revertible until the in-order seal promotes it to Done.
 const FlagValidated statusFlag = 2
 
-// flagSeeded asks noOpBind for the Done cell WriteChanges seeded, untouched since.
+// flagSeeded asks flushCheck for the Done cell WriteChanges seeded, untouched since.
 const flagSeeded statusFlag = 4
 
 // valueStatus is the cell's value transition relative to what the writing tx read:
@@ -106,7 +106,7 @@ const (
 // whole-account lifecycle (create / self-destruct / revival), which re-derives every
 // field. A reader of ANY field at the address therefore depends on such a write, not
 // only a reader of the exact cell — the cross-path dependency the revalidation index
-// (HasReadDep, markReadersDirty, revalCandidates) must honour.
+// (HasReadDep, revalCandidates) must honour.
 func (p AccountPath) AffectsAccountLifecycle() bool {
 	switch p {
 	case ValuesPath, SelfDestructPath, CreateContractPath:
@@ -986,10 +986,9 @@ func (vm *VersionMap) markSeedViolation(addr accounts.Address, path AccountPath,
 }
 
 // recordSeedDivergence marks a seed violation (spec:R16/P2b) when an authoritative write's value
-// diverges from the BAL seed cell it bound to. A seed-bound write reaches its authoritative state
-// by two routes: a finalize Done flushCell, or — when an estimate flush bound it to the seed and
-// dropped its value — the Done seal in markCell. Both call here so the divergence is caught on the
-// route the write actually takes, not only the one the flush happens to use.
+// diverges from the BAL seed cell it bound to. It is the Done-seal route in markCell, for a write an
+// estimate flush bound to the seed and dropped the value of; flushCell catches the same divergence
+// inline on its own Done path (markSeedViolation).
 func recordSeedDivergence[T any](vm *VersionMap, addr accounts.Address, path AccountPath, txIdx int, cell *WriteCell[T], writeVal T, eq func(a, b T) bool) {
 	if cell != nil && cell.seeded() && !eq(cell.Value, writeVal) {
 		vm.markSeedViolation(addr, path, txIdx)
@@ -1936,11 +1935,12 @@ func doneDestruct(cells *cellStore[accountValues], txIdx int) bool {
 	return ok && c.Value.selfDestruct && c.loadFlag() == FlagDone
 }
 
-// noOpBind reports whether flushing vw would leave its cell unchanged — flushCell would take
-// its no-bump branch and the in-place flag/valStatus update would itself be a no-op — and binds
-// vw to that cell. Caller holds the entry's read lock. Mirrors flushCell so skipping the flush
-// is behavior-identical to performing it.
-func noOpBind[T any](e *AccountEntry, cells *cellStore[T], vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool) bool {
+// flushCheck audits whether the present cell already satisfies vw — the value, status, source and
+// flag flushCell would produce are all present — and, when they are, binds vw to that cell so the
+// flush can be skipped. It is the positive check that a flush is unnecessary, not a no-op itself.
+// Caller holds the entry's read lock. Mirrors flushCell so skipping the flush is behavior-identical
+// to performing it.
+func flushCheck[T any](e *AccountEntry, cells *cellStore[T], vw *VersionedWrite[T], flag statusFlag, eq func(a, b T) bool) bool {
 	if cells == nil {
 		return false
 	}
@@ -1959,33 +1959,33 @@ func noOpBind[T any](e *AccountEntry, cells *cellStore[T], vw *VersionedWrite[T]
 	return true
 }
 
-// flushAllNoOp reports whether every write this tx made to addr is already present, so the
+// flushCheckAll reports whether every write this tx made to addr is already present, so the
 // per-tx flush can be skipped without taking the write lock (and thus without parking the
 // concurrent readers on a hot pre-seeded account). A net-zero storage write (ValueUnchanged)
 // is omitted from the BAL and folded away by StorageChanges, so it is never materialized and
 // counts as already-present, unless an earlier run of the tx left a cell the flush resets or removes.
 // Only createContract and selfDestruct force the slow path.
 // Caller holds e's read lock; only used on the BAL fast path.
-func flushAllNoOp(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag statusFlag) bool {
+func flushCheckAll(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag statusFlag) bool {
 	if vw, ok := writes.accountValues[addr]; ok && (vw.Val.selfDestruct || vw.Val.createContract) {
 		return false
 	}
-	if vw, ok := writes.code[addr]; ok && !noOpBind(e, &e.Code, vw, flag, eqCode) {
+	if vw, ok := writes.code[addr]; ok && !flushCheck(e, &e.Code, vw, flag, eqCode) {
 		return false
 	}
-	if vw, ok := writes.codeSize[addr]; ok && !noOpBind(e, &e.CodeSize, vw, flag, eqInt) {
+	if vw, ok := writes.codeSize[addr]; ok && !flushCheck(e, &e.CodeSize, vw, flag, eqInt) {
 		return false
 	}
-	if vw, ok := writes.accountValues[addr]; ok && !noOpBind(e, &e.AccountValues, vw, flag, eqAccountValues) {
+	if vw, ok := writes.accountValues[addr]; ok && !flushCheck(e, &e.AccountValues, vw, flag, eqAccountValues) {
 		return false
 	}
-	if vw, ok := writes.balance[addr]; ok && !noOpBind(e, &e.Balance, vw, flag, eqUint256) {
+	if vw, ok := writes.balance[addr]; ok && !flushCheck(e, &e.Balance, vw, flag, eqUint256) {
 		return false
 	}
-	if vw, ok := writes.nonce[addr]; ok && !noOpBind(e, &e.Nonce, vw, flag, eqUint64) {
+	if vw, ok := writes.nonce[addr]; ok && !flushCheck(e, &e.Nonce, vw, flag, eqUint64) {
 		return false
 	}
-	if vw, ok := writes.codeHash[addr]; ok && !noOpBind(e, &e.CodeHash, vw, flag, eqCodeHash) {
+	if vw, ok := writes.codeHash[addr]; ok && !flushCheck(e, &e.CodeHash, vw, flag, eqCodeHash) {
 		return false
 	}
 	if inner, ok := writes.storage[addr]; ok {
@@ -1999,7 +1999,7 @@ func flushAllNoOp(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag
 				}
 				continue
 			}
-			if !noOpBind(e, cells, vw, flag, eqUint256) {
+			if !flushCheck(e, cells, vw, flag, eqUint256) {
 				return false
 			}
 		}
@@ -2029,7 +2029,7 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 		// entirely when nothing changes, so a flush never parks the concurrent readers on a
 		// hot account. Promotes to the write lock below only when a cell actually changes.
 		if vm.HasBAL && !complete {
-			if e := vm.load(addr); e != nil && flushAllNoOpUnderRLock(e, writes, addr, flag) {
+			if e := vm.load(addr); e != nil && flushCheckAllUnderRLock(e, writes, addr, flag) {
 				return
 			}
 		}
@@ -2061,7 +2061,7 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 			}
 			// A createContract record must re-version on an equal-value re-run (do not keep its
 			// incarnation): a field cell at the creation's own tx that the re-run abandoned must not
-			// stay version-matched to a reader, or a stale read passes validation (P1).
+			// stay version-matched to a reader, or a stale read passes validation.
 			flushCell(vm, e, &e.AccountValues, addr, ValuesPath, vw, flag, eqAccountValues, destructed || vw.Val.createContract)
 		}
 		if vw, ok := writes.balance[addr]; ok {
@@ -2095,11 +2095,11 @@ func (vm *VersionMap) FlushWrites(writes *WriteSet, complete bool) {
 	})
 }
 
-// flushAllNoOpUnderRLock is flushAllNoOp under the account's read lock, released before the flush takes the write lock.
-func flushAllNoOpUnderRLock(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag statusFlag) bool {
+// flushCheckAllUnderRLock is flushCheckAll under the account's read lock, released before the flush takes the write lock.
+func flushCheckAllUnderRLock(e *AccountEntry, writes *WriteSet, addr accounts.Address, flag statusFlag) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return flushAllNoOp(e, writes, addr, flag)
+	return flushCheckAll(e, writes, addr, flag)
 }
 
 // WritesAlreadySeeded reports whether ws's writes to addr match BAL seed cells no value store
@@ -2115,7 +2115,7 @@ func (vm *VersionMap) WritesAlreadySeeded(addr accounts.Address, ws *WriteSet) b
 		}
 	}
 	e := vm.load(addr)
-	return e != nil && flushAllNoOpUnderRLock(e, ws, addr, flagSeeded)
+	return e != nil && flushCheckAllUnderRLock(e, ws, addr, flagSeeded)
 }
 
 // MarkWritesComplete advances every cell named by writes from Estimate to Done, writing
