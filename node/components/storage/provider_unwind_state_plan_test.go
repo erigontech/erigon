@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
@@ -421,9 +422,23 @@ func TestTheRegenDecisionComesFromTheRegistry(t *testing.T) {
 	require.Empty(t, got.refill)
 	require.Empty(t, got.disable)
 
-	// No own history, but a producer that reads the state history can run: the
-	// file is cut back and the range produced again.
+	// No own history, but a producer reading the state history can run and that
+	// history is held. A satisfied read costs no step, so this is still one run
+	// against what the node has open and the regen stands: only a requirement on
+	// the producer's own position would make it a refill.
 	got, err = resolveUnwindAction(actionRegenTruncate, "rcache", sourceHistoryHeld)
+	require.NoError(t, err)
+	require.Equal(t, actionRegenTruncate, got.action)
+	require.Empty(t, got.refill)
+	require.Empty(t, got.disable)
+
+	// Held is what settles it, not declared: the same producer whose reads have
+	// to be fetched first is a range brought about before the type can be, which
+	// is the cut and refill.
+	sourceHistoryObtainable := sourceHistoryHeld
+	sourceHistoryObtainable.Resident = func(snapshot.Read) snapshot.StorageHalf { return snapshot.NotHeld }
+	sourceHistoryObtainable.Obtainable = func(r snapshot.Read) bool { return r.Type == "" }
+	got, err = resolveUnwindAction(actionRegenTruncate, "rcache", sourceHistoryObtainable)
 	require.NoError(t, err)
 	require.Equal(t, actionRemove, got.action)
 	require.NotEmpty(t, got.refill, "the cut leaves a range to produce")
@@ -515,4 +530,28 @@ func TestFilesOfOneNamespaceMakeOneDisable(t *testing.T) {
 		namespacesToDisable([]string{"rcache", "logs", "rcache"}),
 		"one namespace named by several files goes off once")
 	require.Empty(t, namespacesToDisable(nil))
+}
+
+// Commitment is rebuilt by walking the state history it declares, against the
+// file set the node already has open, so the regen the classifier chose stands.
+// It does not read its own history, so a rule keyed on that cuts the file back
+// and refills it instead — a whole range produced again where one file was due
+// to be rewritten.
+func TestCommitmentRegeneratesInPlaceFromTheHistoryItReads(t *testing.T) {
+	t.Parallel()
+	stateHistoryHeld := snapshot.Conditions{
+		Resident: func(r snapshot.Read) snapshot.StorageHalf {
+			if r.Namespace == snapshot.NamespaceDomains && r.History && r.Type == "" {
+				return snapshot.Archived
+			}
+			return snapshot.NotHeld
+		},
+		Obtainable: func(snapshot.Read) bool { return false },
+	}
+
+	got, err := resolveUnwindAction(actionRegenTruncate, kv.CommitmentDomain.String(), stateHistoryHeld)
+	require.NoError(t, err)
+	require.Equal(t, actionRegenTruncate, got.action, "the regen the classifier chose stands")
+	require.Empty(t, got.refill)
+	require.Empty(t, got.disable)
 }

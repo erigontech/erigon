@@ -237,6 +237,33 @@ Entities: both tips, the prune point, and the file lifecycle.
 Status: unclaimed, and the first candidate — it is small, both halves are
 reachable from the unwind path, and the bottom edge has an open question.
 
+### P7 — A requirement is declared by whatever reads it
+
+What a run requires is the union of the declared reads of the producers it runs.
+No other site restates that set. A second list is a second answer, and two
+answers to one question diverge without anything noticing — they are not even
+wrong at the same time.
+
+A producer that rebuilds a type from that type's own history declares exactly
+that, so the history it reads is the one it is being run for. That is a fact
+about the run, not membership of a global set. A constant naming every type such
+a producer might ever be run for demands history for consumers a given run never
+invokes.
+
+This is the sibling of P2: there, a check restated a predicate more loosely than
+the one it stood for; here, a gate restates a requirement the producer already
+declared. Both answer from a copy instead of the authority.
+
+Where it comes from: two hardcoded domain sets, one in the download filter and
+one in the unwind gate, restating producer reads — disagreeing by one domain, and
+refusing an unwind for want of history its target geometry would never have read.
+
+Entities: the producer, its reads, the dependency, and the run.
+
+Status: the declaration exists (`snapshot.Producer.Reads`, `ReadsOwnHistory`) and
+the resolver consumes it. The unwind gate and the download filter do not, and two
+producers under-declare their reads. Unclaimed.
+
 ## Properties that need more than one node
 
 Everything above is written in the singular. These cannot be, and they are where

@@ -77,7 +77,7 @@ func unwindConditions(probe historyProbe, lastTxNum uint64, fetch fetchProbe) sn
 			}
 			// A namespace is offered whole, so one type short is not a
 			// narrower answer to the read.
-			for _, d := range state.StateHistoryDomains {
+			for _, d := range kv.StateHistoryDomains {
 				if !fetch.OffersHistoryAt(d, target) {
 					return false
 				}
@@ -115,7 +115,7 @@ func stateHistoryResidency(probe historyProbe, target uint64) snapshot.StorageHa
 	if state.RequireStateHistory(probe, target, target+1) != nil {
 		return snapshot.NotHeld
 	}
-	if target < probe.TxNumsInFiles(state.StateHistoryDomains...) {
+	if target < probe.TxNumsInFiles(kv.StateHistoryDomains...) {
 		return snapshot.Archived
 	}
 	return snapshot.LocalOnly

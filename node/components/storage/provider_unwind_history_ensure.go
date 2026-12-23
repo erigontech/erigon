@@ -24,6 +24,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -38,38 +39,16 @@ import (
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
-// walkDomains lists the state domains whose history the mode-B unwind
-// needs on-disk. Two consumers:
+// walkStateDomains are the domains whose history the mode-B unwind needs on
+// disk. Three of them are the state history the commitment recompute declares
+// as its read. Receipt is the fourth because its straddling file is rebuilt from
+// its own history: absent that, the straddler is deflected to a removal and the
+// old wide file goes with no replacement, leaving a permanent gap in the
+// aggregator's visible-file set over the range.
 //
-//   - The commitment recompute walks accounts/storage/code history via
-//     HistoryKeyTxNumRange to build the touch set (see
-//     execution/commitment/commitmentdb/recompute_sdless.go).
-//   - The mode-C/D boundary-step emit walks EVERY state domain's
-//     history with a straddling file (accounts/storage/code + receipt).
-//     Without receipt's history on disk, overrideActionForDomain
-//     deflects the receipt straddler to actionRemove and the old wide
-//     receipt file is deleted with no replacement, opening a permanent
-//     gap in the aggregator's visible-file set for that step range
-//     (leg-M iter 4 mode-d recovery wedge 2026-08-16).
-//
-// Non-history files (block seg, tracesfrom/tracesto/logaddrs/logtopics)
-// are never consulted by either consumer and stay excluded.
-var walkDomains = map[string]struct{}{
-	"accounts": {},
-	"storage":  {},
-	"code":     {},
-	"receipt":  {},
-}
-
-// walkStateDomains is walkDomains in kv terms, for the checks that ask a
-// domain rather than read a file name. One set, so a probe cannot quantify
-// over fewer domains than the gate it feeds.
-var walkStateDomains = []kv.Domain{
-	kv.AccountsDomain,
-	kv.StorageDomain,
-	kv.CodeDomain,
-	kv.ReceiptDomain,
-}
+// Non-history files (block seg, tracesfrom/tracesto/logaddrs/logtopics) are read
+// by neither consumer and stay out.
+var walkStateDomains = append(slices.Clone(kv.StateHistoryDomains), kv.ReceiptDomain)
 
 // ensureHistoryForUnwindWalk downloads any preverified history files
 // needed for the mode-B compute walk (baselineStep, walkEndStep] that
@@ -213,19 +192,6 @@ func (p *Provider) ensureHistoryForUnwindWalk(ctx context.Context, opts UnwindOp
 		return noop, fmt.Errorf(
 			"history starvation: walk range (%d, %d] × {accounts,storage,code,receipt} is non-empty but neither the preverified registry nor local files cover it (baseline=%d walkEnd=%d spanSteps=%d)",
 			baselineStep, walkEndStep, baselineStep, walkEndStep, walkEndStep-baselineStep)
-	}
-
-	// Per-domain coverage check: for each walked step in (baselineStep,
-	// walkEndStep], every walkDomains entry must have at least one history
-	// file whose step range covers that step. Missing coverage for any
-	// (domain, step) tuple is starvation — abort loud before wasting the
-	// download round-trip. The fill above ranges over the same set, which
-	// is what makes this gate satisfiable rather than a refusal no supplier
-	// can lift.
-	if missingCoverage := findStarvedCoverage(needed, baselineStep, walkEndStep); len(missingCoverage) > 0 {
-		return noop, fmt.Errorf(
-			"history starvation: preverified coverage gaps in walk range (%d, %d]: %s",
-			baselineStep, walkEndStep, strings.Join(missingCoverage, ", "))
 	}
 
 	missing, downloadedPaths, downloadedNames := filterMissingOnDisk(needed, p.snapDir)
@@ -373,11 +339,19 @@ type historyCoverage interface {
 	HistoryCoverageStart(kv.Domain) uint64
 }
 
-// walkDomainNames is walkDomains in iteration order. Every check that
-// quantifies over domains and every fill that closes their holes uses this
-// one list: a gate wider than its fill refuses on the difference whatever
-// the suppliers offer.
-var walkDomainNames = []string{"accounts", "storage", "code", "receipt"}
+// walkDomainNames is walkStateDomains as the tokens a file name carries. Every
+// check that quantifies over domains and every fill that closes their holes
+// derives from the one set: a gate wider than its fill refuses on the difference
+// whatever the suppliers offer.
+var walkDomainNames = func() []string {
+	out := make([]string, 0, len(walkStateDomains))
+	for _, d := range walkStateDomains {
+		out = append(out, d.String())
+	}
+	return out
+}()
+
+func isWalkDomainName(dom string) bool { return slices.Contains(walkDomainNames, dom) }
 
 // localHistoryCoverage maps domain -> step -> covered, from the .v files
 // on disk.
@@ -521,58 +495,6 @@ func localCommitmentBaselineStep(snapDir string, baselineMaxStep, stepSize uint6
 		}
 	}
 	return best, found
-}
-
-// findStarvedCoverage enumerates every (domain, step) tuple in the
-// walk range and returns the list of tuples for which `needed` has no
-// covering history entry. Empty return means full coverage. A non-empty
-// return means the preverified registry can't satisfy the walk — the
-// caller should abort the unwind loudly instead of proceeding with a
-// partial download that would leave the compute short of touches.
-//
-// The domain assumption mirrors ensureHistoryForUnwindWalk: both the
-// compute walk (accounts/storage/code) and the mode-C/D boundary emit
-// (accounts/storage/code + receipt) require these histories on disk.
-// Non-walked domains (rcache) are excluded — their coverage is not
-// the mode-B unwind's business.
-// findStarvedCoverage reports (domain, step) tuples in the walk that no
-// preverified item covers. The step range is [baselineStep, baselineMaxStep) —
-// half-open, the same convention a history file's own [fromStep, toStep)
-// carries, and the same range localHistoryCoversWalk checks against disk.
-// The two are asked the same question about the same walk, so a difference
-// between them shows up as starvation only one of them can see.
-func findStarvedCoverage(needed []snapcfg.PreverifiedItem, baselineStep, walkEndStep uint64) []string {
-	type key struct {
-		domain string
-		step   uint64
-	}
-	covered := make(map[key]struct{}, len(needed))
-	for _, item := range needed {
-		domain := historyDomainOf(item.Name)
-		if domain == "" {
-			continue
-		}
-		fromStep, toStep, ok := parseStateFileStepRange(item.Name, stepSizeFromName(item.Name))
-		if !ok {
-			continue
-		}
-		for s := fromStep; s < toStep; s++ {
-			if s < baselineStep || s >= walkEndStep {
-				continue
-			}
-			covered[key{domain: domain, step: s}] = struct{}{}
-		}
-	}
-	var missing []string
-	for domain := range walkDomains {
-		for s := baselineStep; s < walkEndStep; s++ {
-			if _, ok := covered[key{domain: domain, step: s}]; ok {
-				continue
-			}
-			missing = append(missing, fmt.Sprintf("%s@%d", domain, s))
-		}
-	}
-	return missing
 }
 
 // findContiguityHoles reports (domain, step) pairs in [baselineStep,
@@ -725,24 +647,18 @@ func historyDomainOf(name string) string {
 		return ""
 	}
 	dom := after[:dot]
-	if _, ok := walkDomains[dom]; !ok {
+	if !isWalkDomainName(dom) {
 		return ""
 	}
 	return dom
 }
 
-// stepSizeFromName is a small shim so findStarvedCoverage can reuse
-// parseStateFileStepRange without threading the Aggregator step size
-// through every helper. Pre-v4.0 names carry step indices directly;
-// v4.0+ names carry raw txNums but the aggregator step size is the
-// authoritative divisor. Callers of findStarvedCoverage today only
-// pass v2.x/v3.x names — the pre-v4 path — where the divisor is unused.
+// stepSizeFromName lets the hole finder reuse parseStateFileStepRange without
+// threading the Aggregator step size through every helper. Pre-v4.0 names carry
+// step indices directly and need no divisor; v4.0+ names carry raw txNums and do,
+// but they do not appear in walk-history sets, so 1 is a sentinel that keeps the
+// v4 branch from reporting a false parse failure rather than a real divisor.
 func stepSizeFromName(name string) uint64 {
-	// parseStateFileStepRange short-circuits on Version.Cmp < TxNumNamingPivot
-	// and returns From/To directly; the stepSize argument is only consulted
-	// on the v4+ branch. Return 1 as a safe non-zero sentinel to avoid a
-	// false "no ok" return there — findStarvedCoverage's caller ignores
-	// the v4+ items today because they don't appear in walk-history sets.
 	return 1
 }
 
@@ -827,7 +743,7 @@ func isHistoryOrIdxOrAccessor(name string) bool {
 	return walked
 }
 
-// isWalkDomain reports whether the state file's domain is one of walkDomains.
+// isWalkDomain reports whether the state file's domain is one of the walk set.
 // Names shape: "<subdir>/vX.Y-<domain>.<from>-<to>.<ext>".
 func isWalkDomain(name string) bool {
 	base := filepath.Base(name)
@@ -840,8 +756,7 @@ func isWalkDomain(name string) bool {
 	if dot <= 0 {
 		return false
 	}
-	_, ok := walkDomains[afterVersion[:dot]]
-	return ok
+	return isWalkDomainName(afterVersion[:dot])
 }
 
 // parseStateFileStepRange returns the file's [fromStep, toStep) step range.

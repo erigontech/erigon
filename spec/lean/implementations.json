@@ -1120,7 +1120,7 @@
       "Lookup.satisfies",
       "Lookup.the_archive_half_answers_whether_offered_or_not"
     ],
-    "hash": "b7ba9f66013fff74",
+    "hash": "6f2901e00280633f",
     "evidence": "exercised"
   },
   {
@@ -1524,7 +1524,7 @@
       "Lookup.satisfies",
       "Lookup.the_archive_half_answers_whether_offered_or_not"
     ],
-    "hash": "96aef5e3e6bbb581",
+    "hash": "3c5d13377567dea2",
     "evidence": "exercised"
   },
   {
@@ -1546,7 +1546,7 @@
       "Lookup.refusing_everything_requires_an_empty_offer",
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
-    "hash": "4775ad125470dc8a",
+    "hash": "12e281045ad4a07e",
     "evidence": "exercised"
   },
   {
@@ -1626,17 +1626,6 @@
       "Lookup.one_set_lets_the_fill_satisfy_the_gate"
     ],
     "hash": "71a077f1b78b1e07",
-    "evidence": "exercised"
-  },
-  {
-    "file": "node/components/storage/provider_unwind_history_ensure.go",
-    "decl": "findStarvedCoverage",
-    "rules": [
-      "Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names",
-      "Lookup.gatePasses",
-      "Lookup.one_set_lets_the_fill_satisfy_the_gate"
-    ],
-    "hash": "6e2ff91790140791",
     "evidence": "exercised"
   },
   {
@@ -1748,7 +1737,7 @@
       "Lookup.nearCoversByRecord",
       "Lookup.the_first_record_is_not_the_coverage_start"
     ],
-    "hash": "c31e637bf7af11bc",
+    "hash": "2f150fe5f111f235",
     "evidence": "unmeasured"
   },
   {
@@ -2803,25 +2792,36 @@
     "rules": [
       "Lookup.Acquire",
       "Lookup.Cost",
+      "Lookup.Form",
+      "Lookup.HoldsForm",
       "Lookup.HoldsTyped",
+      "Lookup.Own",
+      "Lookup.Read",
+      "Lookup.a_forward_producer_cannot_fill_below_its_frontier",
+      "Lookup.a_forward_producer_fills_at_its_frontier",
       "Lookup.a_holding_requirement_refuses_what_an_offer_answers",
       "Lookup.a_namespace_answer_can_overstate_a_type",
+      "Lookup.a_producer_without_a_frontier_requirement_reaches_any_range",
       "Lookup.a_production_outweighs_any_number_of_fetches",
       "Lookup.acquire",
       "Lookup.acquired",
       "Lookup.an_unheld_dependency_is_met_by_an_offer",
+      "Lookup.canReach",
       "Lookup.cheaper",
       "Lookup.heldGate",
       "Lookup.holding_is_the_no_op_case",
+      "Lookup.holding_the_values_is_not_holding_the_history",
       "Lookup.namespaceAnswer",
       "Lookup.nothing_brings_about_what_has_no_source",
       "Lookup.nothing_to_bring_about_is_the_cheapest",
+      "Lookup.only_a_position_requirement_is_a_precondition",
       "Lookup.producing_is_the_last_resort",
+      "Lookup.readsHeld",
       "Lookup.the_first_that_can_run_need_not_be_the_cheapest",
       "Lookup.the_gate_matches_acquisition_only_without_recourse"
     ],
-    "hash": "291ffd3518a98177",
-    "evidence": "untested"
+    "hash": "c4f22c3dbc2b5317",
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/snapshot/resolve.go",

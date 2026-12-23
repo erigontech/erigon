@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/db/kv"
 )
 
 // holding is a node holding these namespaces in both forms, as named files.
@@ -332,4 +334,63 @@ func TestAPlanThatIsNotOfferedReadsEitherHalf(t *testing.T) {
 		require.True(t, ok, where.String())
 		require.Empty(t, plan, "already held in "+where.String())
 	}
+}
+
+// The commitment recompute walks accounts, storage and code history to build its
+// touch set, so a node holding none of it has no source for commitment. A
+// producer that declares no reads claims it can run on nothing, and resolution
+// then plans a run that cannot happen.
+func TestCommitmentHasNoSourceWithoutTheHistoryItWalks(t *testing.T) {
+	t.Parallel()
+	plan, ok := Resolve(kv.CommitmentDomain.String(), holding())
+	require.False(t, ok, "commitment resolved to %v with nothing held", plan)
+}
+
+// A read the node already satisfies costs no step, so whether a plan is one run
+// does not depend on how many reads its producer declares. Only a requirement on
+// the producer's own position is a precondition, and a producer that can be
+// aimed at a range has none.
+func TestOneRunIsInPlaceEvenWhereItsProducerDeclaresReads(t *testing.T) {
+	t.Parallel()
+	backfill := producerNamed(t, "custom-trace")
+	require.NotEmpty(t, backfill.Reads, "fixture needs a producer that declares reads")
+	require.NotEqual(t, OwnFrontier, backfill.Own, "fixture needs a producer with no position requirement")
+
+	plan, ok := Resolve(rcache, holding(NamespaceBlocks, NamespaceDomains))
+	require.True(t, ok)
+	require.Len(t, plan, 1)
+	require.Equal(t, backfill.Name, plan[0].Producer)
+
+	require.True(t, InPlace(plan))
+}
+
+// The frontier producer is the one with a position requirement: it reaches only
+// the range above where it already stands, so running it is a refill, never a
+// regen of the file where it sits.
+func TestTheFrontierProducerIsNeverInPlace(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, OwnFrontier, producerNamed(t, "forward-execution").Own)
+
+	c := holding(NamespaceBlocks)
+	c.AtFrontier = true
+	plan, ok := Resolve("accounts", c)
+	require.True(t, ok)
+	require.Len(t, plan, 1)
+	require.Equal(t, "forward-execution", plan[0].Producer)
+
+	require.False(t, InPlace(plan))
+}
+
+// A plan that still has something to bring about is not one run, whoever its
+// producer is: the fetch is a step and the length says so.
+func TestAPlanWithAFetchIsNotInPlace(t *testing.T) {
+	t.Parallel()
+	c := holding()
+	c.Obtainable = func(r Read) bool { return r.Type == "" }
+
+	plan, ok := Resolve(rcache, c)
+	require.True(t, ok)
+	require.Greater(t, len(plan), 1)
+
+	require.False(t, InPlace(plan))
 }

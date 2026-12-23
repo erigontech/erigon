@@ -172,9 +172,6 @@ var _ = consumerRetention
 // Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names, Lookup.gatePasses, Lookup.one_set_lets_the_fill_satisfy_the_gate
 var _ = findContiguityHoles
 
-// Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names, Lookup.gatePasses, Lookup.one_set_lets_the_fill_satisfy_the_gate
-var _ = findStarvedCoverage
-
 // Availability.Supply, Availability.an_unread_catalogue_faults_rather_than_rejects, Availability.an_unread_catalogue_is_not_an_empty_one, Availability.supplyAnswer
 var _ = historyGapError
 

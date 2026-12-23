@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
@@ -77,7 +76,7 @@ func TestTheStateHistoryReadNeedsTheDomainsAReplayReads(t *testing.T) {
 	}
 	stateHistory := snapshot.Read{Namespace: snapshot.NamespaceDomains, History: true}
 
-	c := unwindConditions(covering(state.StateHistoryDomains...), target-1, nil)
+	c := unwindConditions(covering(kv.StateHistoryDomains...), target-1, nil)
 	require.True(t, c.Resident(stateHistory) != snapshot.NotHeld)
 	require.True(t, c.Resident(snapshot.Read{Namespace: snapshot.NamespaceBlocks}) != snapshot.NotHeld,
 		"a state unwind does not take the blocks away")
@@ -86,7 +85,7 @@ func TestTheStateHistoryReadNeedsTheDomainsAReplayReads(t *testing.T) {
 	withoutStorage.coverageStart[kv.StorageDomain] = target + 1
 	require.False(t, unwindConditions(withoutStorage, target-1, nil).Resident(stateHistory) != snapshot.NotHeld)
 
-	withoutCommitment := covering(state.StateHistoryDomains...)
+	withoutCommitment := covering(kv.StateHistoryDomains...)
 	withoutCommitment.coverageStart[kv.CommitmentDomain] = target + 1
 	require.True(t, unwindConditions(withoutCommitment, target-1, nil).Resident(stateHistory) != snapshot.NotHeld,
 		"no replayed transaction reads the commitment")
@@ -142,7 +141,7 @@ func TestObtainableReadsTheOfferNotAConstant(t *testing.T) {
 	stateHistory := snapshot.Read{Namespace: snapshot.NamespaceDomains, History: true}
 
 	offered := stubOffer{covers: map[kv.Domain]bool{}}
-	for _, d := range state.StateHistoryDomains {
+	for _, d := range kv.StateHistoryDomains {
 		offered.covers[d] = true
 	}
 	require.True(t, unwindConditions(stubHistory{}, target-1, offered).Obtainable(stateHistory),
@@ -150,7 +149,7 @@ func TestObtainableReadsTheOfferNotAConstant(t *testing.T) {
 
 	// A namespace is offered whole: one type short is not a narrower answer.
 	short := stubOffer{covers: map[kv.Domain]bool{}}
-	for _, d := range state.StateHistoryDomains {
+	for _, d := range kv.StateHistoryDomains {
 		short.covers[d] = true
 	}
 	short.covers[kv.StorageDomain] = false

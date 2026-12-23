@@ -161,11 +161,6 @@ func NewPruneKeeper(mode prune.Mode, cc *chain.Config, blockTip, frontierStep ui
 	return k
 }
 
-// resumeReadDomains are the domains a replay of the resumed block reads.
-// execution/state.StateHistoryDomains is the authority; a db-layer package
-// cannot reach it without inverting the dependency.
-var resumeReadDomains = []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain}
-
 // ResumeStep is the step the block straddling a values frontier begins in.
 // A frontier is a step boundary and a block is far shorter than a step, so the
 // block always begins in the step below.
@@ -190,7 +185,7 @@ func (k PruneKeeper) resumeReachesAbove(name string) bool {
 	if !ok || !isStateFile || info.To <= resumeFrontier {
 		return false
 	}
-	return slices.ContainsFunc(resumeReadDomains, func(d kv.Domain) bool {
+	return slices.ContainsFunc(kv.StateHistoryDomains, func(d kv.Domain) bool {
 		return d.String() == info.TypeString
 	})
 }

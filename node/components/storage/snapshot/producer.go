@@ -137,7 +137,10 @@ var producers = validateProducers([]Producer{
 		Ranged:          true,
 	},
 	{
-		Name:   "commitment-branches",
+		Name: "commitment-branches",
+		// The recompute builds its touch set by walking the state history over
+		// the range, so that history is an input like any other.
+		Reads:  []Read{{Namespace: NamespaceDomains, History: true}},
 		Emits:  []string{kv.CommitmentDomain.String()},
 		Whole:  true,
 		Ranged: true,

@@ -29,6 +29,7 @@ package ruletracetest
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -43,8 +44,9 @@ import (
 
 // Recorder collects the rules reported while it is installed.
 type Recorder struct {
-	mu   sync.Mutex
-	seen map[string]int
+	mu    sync.Mutex
+	seen  map[string]int
+	order []string
 }
 
 // Record installs a recorder as the process tracer provider for the duration of
@@ -74,6 +76,34 @@ func (r *Recorder) Seen() []string {
 }
 
 // Exercised reports whether rule was reported at least once.
+// Order is every exercise in the order it happened, repeats included. Where one
+// rule's answer is the next one's input the sequence is the behaviour, and a
+// tally cannot express it.
+func (r *Recorder) Order() []traced.Rule {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]traced.Rule, 0, len(r.order))
+	for _, rule := range r.order {
+		out = append(out, traced.Rule(rule))
+	}
+	return out
+}
+
+// InOrder reports whether the named rules were exercised in this relative order.
+// Rules it does not name may fire in between: a caller claims the order of what
+// it names, not that nothing else ran.
+func (r *Recorder) InOrder(rules ...traced.Rule) bool {
+	remaining := r.Order()
+	for _, want := range rules {
+		at := slices.Index(remaining, want)
+		if at < 0 {
+			return false
+		}
+		remaining = remaining[at+1:]
+	}
+	return true
+}
+
 func (r *Recorder) Exercised(rule traced.Rule) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -96,6 +126,7 @@ func (r *Recorder) record(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.seen[name]++
+	r.order = append(r.order, name)
 }
 
 type provider struct {

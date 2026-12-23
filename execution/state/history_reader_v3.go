@@ -93,10 +93,6 @@ func (hr *HistoryReaderV3) TracePrefix() string {
 	return hr.tracePrefix
 }
 
-// StateHistoryDomains are the domains a replay of a past range reads: the
-// state the EVM sees, and not every domain the set carries.
-var StateHistoryDomains = []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain}
-
 // StateHistoryStartTxNum returns a conservative lower bound for account, storage
 // and code history. A domain may start later because it had no earlier changes,
 // so the maximum would reject valid reads. The minimum can still admit a request
@@ -107,7 +103,7 @@ func StateHistoryStartTxNum(ttx kv.TemporalTx) (uint64, error) {
 		return 0, errors.New("state history requires a temporal debug view")
 	}
 	var start uint64
-	for i, domain := range StateHistoryDomains {
+	for i, domain := range kv.StateHistoryDomains {
 		domainStart, err := dbg.HistoryStartFrom(domain)
 		if err != nil {
 			return 0, err
@@ -133,15 +129,15 @@ type StateHistoryProbe interface {
 // DB must show a record in that range: an empty history table reports no start,
 // and a history read then answers from the latest state.
 func RequireStateHistory(dbg StateHistoryProbe, fromTxNum, toTxNum uint64) error {
-	for _, domain := range StateHistoryDomains {
+	for _, domain := range kv.StateHistoryDomains {
 		if start := dbg.HistoryCoverageStart(domain); fromTxNum < start {
 			return fmt.Errorf("%w: %s history starts at txNum %d, requested %d", ErrPruned, domain, start, fromTxNum)
 		}
 	}
-	if fromTxNum < dbg.TxNumsInFiles(StateHistoryDomains...) {
+	if fromTxNum < dbg.TxNumsInFiles(kv.StateHistoryDomains...) {
 		return nil
 	}
-	for _, domain := range StateHistoryDomains {
+	for _, domain := range kv.StateHistoryDomains {
 		recorded, err := dbg.HistoryRecordedInDB(domain, fromTxNum, toTxNum)
 		if err != nil {
 			return err

@@ -286,17 +286,17 @@ func resolveRead(r Read, c Conditions, onPath map[string]bool) ([]Step, bool) {
 // typesOf answers in a stable order, so that one set of conditions always
 // resolves to the same plan.
 // InPlace reports whether a plan runs on what the node already has open: one
-// run, reading nothing from elsewhere. Anything more means the range has to be
-// brought about before the type can be, which a regen in place cannot do.
+// run, by a producer that can be aimed at where the file sits. A read costs a
+// step only where it is not already satisfied, so the plan's own length settles
+// what had to be brought about, leaving position — the one requirement no
+// acquisition can supply — as the only thing left to ask.
 func InPlace(plan []Step) bool {
 	if len(plan) != 1 || plan[0].Verb != VerbProduce {
 		return false
 	}
 	for _, p := range producers {
 		if p.Name == plan[0].Producer {
-			// Its own history is not elsewhere: a map reading it runs against
-			// what the node already has open, which is what in place means.
-			return len(p.Reads) == 0
+			return p.Own != OwnFrontier
 		}
 	}
 	return false

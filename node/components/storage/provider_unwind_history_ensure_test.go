@@ -61,7 +61,7 @@ func namesOf(items []snapcfg.PreverifiedItem) []string {
 // logaddrs, logtopics, rcache, commitment) plus every non-history file
 // (domain/*.kv, top-level block segs, chain.toml). Receipt IS in the
 // walked set as of 2026-08-16 — mode-C split-emit needs its history so
-// the aligned receipt file can be regenerated cleanly (see walkDomains
+// the aligned receipt file can be regenerated cleanly (see walkStateDomains
 // docstring).
 func TestNeededPreverifiedHistoryForWalk_FiltersByDomainAndOverlap(t *testing.T) {
 	t.Parallel()
@@ -476,12 +476,12 @@ func TestWalkStepConsumersAgree(t *testing.T) {
 
 	require.True(t, localHistoryCoversWalk(dir, baselineStep, walkEndStep, testStepSize),
 		"files covering the touched step must satisfy the on-disk check")
-	require.Empty(t, findStarvedCoverage(items(names), baselineStep, walkEndStep),
-		"the same files must satisfy the preverified check — a consumer asking "+
-			"for a different step reports starvation the other cannot see")
+	require.Empty(t, findContiguityHoles(items(names), dir, baselineStep, walkEndStep, testStepSize),
+		"the same files must satisfy the hole finder — a consumer asking "+
+			"for a different step reports a gap the other cannot see")
 
-	// The selector feeds findStarvedCoverage, so it must scope to the same
-	// steps: a file starting AT walkEndStep is outside the walk.
+	// The selector feeds the hole finder, so it must scope to the same steps:
+	// a file starting AT walkEndStep is outside the walk.
 	beyond := items(map[string]string{"history/v2.1-accounts.331-332.v": "accounts"})
 	require.Empty(t, neededPreverifiedHistoryForWalk(beyond, baselineStep, walkEndStep, testStepSize),
 		"a file starting at the exclusive end covers no step the walk touches")
@@ -752,11 +752,7 @@ func TestFindContiguityHoles_RaisesEveryDomainTheGateDemands(t *testing.T) {
 	for _, h := range holes {
 		domains = append(domains, h.domain)
 	}
-	gate := make([]string, 0, len(walkDomains))
-	for d := range walkDomains {
-		gate = append(gate, d)
-	}
-	require.ElementsMatch(t, gate, domains,
+	require.ElementsMatch(t, walkDomainNames, domains,
 		"a domain the gate demands and the fill never looks for is refused unconditionally")
 }
 
@@ -776,4 +772,28 @@ func TestHistoryGapErrorSeparatesAnUnreadCatalogueFromAnEmptyOne(t *testing.T) {
 	read := historyGapError(384, 399, holes, true)
 	require.ErrorContains(t, read, "no supplier offers these steps",
 		"a catalogue that was read and names nothing is a real absence")
+}
+
+// The two sources are complementary per domain, not only per step: disk may
+// carry three of the walked domains at a step while the offer carries the
+// fourth. A gate reading either half alone refuses on the difference, which is
+// a refusal no supplier can lift.
+func TestFindContiguityHoles_DiskAndOfferCompleteEachOtherPerDomain(t *testing.T) {
+	t.Parallel()
+
+	const baselineStep, coverEndStep = uint64(410), uint64(411)
+
+	dir := t.TempDir()
+	historyDir := filepath.Join(dir, "history")
+	require.NoError(t, os.MkdirAll(historyDir, 0o755))
+	for _, dom := range []string{"accounts", "storage", "code"} {
+		base := "v2.1-" + dom + ".410-411.v"
+		require.NoError(t, os.WriteFile(filepath.Join(historyDir, base), []byte("x"), 0o644))
+	}
+
+	offered := items(map[string]string{"history/v2.1-receipt.410-411.v": "receipt"})
+
+	require.Empty(t,
+		findContiguityHoles(offered, dir, baselineStep, coverEndStep, testStepSize),
+		"three domains on disk and the fourth in the offer leave nothing uncovered")
 }

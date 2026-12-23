@@ -2287,11 +2287,11 @@ var StagedsyncHistoryRetireCutoffs = Translation{
 //
 // The code is [github.com/erigontech/erigon/execution/state.RequireStateHistory].
 //
-// Code hash b7ba9f66013fff74; a test runs it.
+// Code hash 6f2901e00280633f; a test runs it.
 var StateRequireStateHistory = Translation{
 	File:     "execution/state/history_reader_v3.go",
 	Decl:     "RequireStateHistory",
-	Hash:     "b7ba9f66013fff74",
+	Hash:     "6f2901e00280633f",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_StorageHalf,
@@ -3110,11 +3110,11 @@ var StorageOwnHistoryResidency = Translation{
 //   - Lookup.satisfies, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_archive_half_answers_whether_offered_or_not, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 96aef5e3e6bbb581; a test runs it.
+// Code hash 3c5d13377567dea2; a test runs it.
 var StorageStateHistoryResidency = Translation{
 	File:     "node/components/storage/provider_unwind_conditions.go",
 	Decl:     "stateHistoryResidency",
-	Hash:     "96aef5e3e6bbb581",
+	Hash:     "3c5d13377567dea2",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_StorageHalf,
@@ -3145,11 +3145,11 @@ var StorageStateHistoryResidency = Translation{
 //   - Lookup.refusing_everything_requires_an_empty_offer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 4775ad125470dc8a; a test runs it.
+// Code hash 12e281045ad4a07e; a test runs it.
 var StorageUnwindConditions = Translation{
 	File:     "node/components/storage/provider_unwind_conditions.go",
 	Decl:     "unwindConditions",
-	Hash:     "4775ad125470dc8a",
+	Hash:     "12e281045ad4a07e",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_presence_does_not_bound_a_range,
@@ -3321,28 +3321,6 @@ var StorageFindContiguityHoles = Translation{
 	File:     "node/components/storage/provider_unwind_history_ensure.go",
 	Decl:     "findContiguityHoles",
 	Hash:     "71a077f1b78b1e07",
-	Evidence: "exercised",
-	Rules: []Rule{
-		Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names,
-		Lookup_gatePasses,
-		Lookup_one_set_lets_the_fill_satisfy_the_gate,
-	},
-}
-
-// StorageFindStarvedCoverage is the recorded translation of 3 rules into
-// node/components/storage/provider_unwind_history_ensure.go,
-// findStarvedCoverage.
-//
-// Rules carried:
-//   - Lookup.a_gate_wider_than_its_fill_refuses_what_it_alone_names, in spec/lean/Archival/Lookup.lean
-//   - Lookup.gatePasses, in spec/lean/Archival/Lookup.lean
-//   - Lookup.one_set_lets_the_fill_satisfy_the_gate, in spec/lean/Archival/Lookup.lean
-//
-// Code hash 6e2ff91790140791; a test runs it.
-var StorageFindStarvedCoverage = Translation{
-	File:     "node/components/storage/provider_unwind_history_ensure.go",
-	Decl:     "findStarvedCoverage",
-	Hash:     "6e2ff91790140791",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names,
@@ -3557,11 +3535,11 @@ var StorageWalkNeedsHistoryFiles = Translation{
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
-// Code hash c31e637bf7af11bc; the profile that produced this record does not describe it.
+// Code hash 2f150fe5f111f235; the profile that produced this record does not describe it.
 var StorageWalkStateDomains = Translation{
 	File:     "node/components/storage/provider_unwind_history_ensure.go",
 	Decl:     "walkStateDomains",
-	Hash:     "c31e637bf7af11bc",
+	Hash:     "2f150fe5f111f235",
 	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_Near,
@@ -5679,54 +5657,76 @@ var SnapshotConditionsSatisfies = Translation{
 	},
 }
 
-// SnapshotInPlace is the recorded translation of 18 rules into
+// SnapshotInPlace is the recorded translation of 29 rules into
 // node/components/storage/snapshot/resolve.go, InPlace.
 //
 // Rules carried:
 //   - Lookup.Acquire, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Cost, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Form, in spec/lean/Archival/Lookup.lean
+//   - Lookup.HoldsForm, in spec/lean/Archival/Lookup.lean
 //   - Lookup.HoldsTyped, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Own, in spec/lean/Archival/Lookup.lean
+//   - Lookup.Read, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_forward_producer_cannot_fill_below_its_frontier, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_forward_producer_fills_at_its_frontier, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_holding_requirement_refuses_what_an_offer_answers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_namespace_answer_can_overstate_a_type, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_producer_without_a_frontier_requirement_reaches_any_range, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_production_outweighs_any_number_of_fetches, in spec/lean/Archival/Lookup.lean
 //   - Lookup.acquire, in spec/lean/Archival/Lookup.lean
 //   - Lookup.acquired, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_unheld_dependency_is_met_by_an_offer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.canReach, in spec/lean/Archival/Lookup.lean
 //   - Lookup.cheaper, in spec/lean/Archival/Lookup.lean
 //   - Lookup.heldGate, in spec/lean/Archival/Lookup.lean
 //   - Lookup.holding_is_the_no_op_case, in spec/lean/Archival/Lookup.lean
+//   - Lookup.holding_the_values_is_not_holding_the_history, in spec/lean/Archival/Lookup.lean
 //   - Lookup.namespaceAnswer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nothing_brings_about_what_has_no_source, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nothing_to_bring_about_is_the_cheapest, in spec/lean/Archival/Lookup.lean
+//   - Lookup.only_a_position_requirement_is_a_precondition, in spec/lean/Archival/Lookup.lean
 //   - Lookup.producing_is_the_last_resort, in spec/lean/Archival/Lookup.lean
+//   - Lookup.readsHeld, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_that_can_run_need_not_be_the_cheapest, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_gate_matches_acquisition_only_without_recourse, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/node/components/storage/snapshot.InPlace].
 //
-// Code hash 291ffd3518a98177; no test runs it.
+// Code hash c4f22c3dbc2b5317; a test runs it.
 var SnapshotInPlace = Translation{
 	File:     "node/components/storage/snapshot/resolve.go",
 	Decl:     "InPlace",
-	Hash:     "291ffd3518a98177",
-	Evidence: "untested",
+	Hash:     "c4f22c3dbc2b5317",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Acquire,
 		Lookup_Cost,
+		Lookup_Form,
+		Lookup_HoldsForm,
 		Lookup_HoldsTyped,
+		Lookup_Own,
+		Lookup_Read,
+		Lookup_a_forward_producer_cannot_fill_below_its_frontier,
+		Lookup_a_forward_producer_fills_at_its_frontier,
 		Lookup_a_holding_requirement_refuses_what_an_offer_answers,
 		Lookup_a_namespace_answer_can_overstate_a_type,
+		Lookup_a_producer_without_a_frontier_requirement_reaches_any_range,
 		Lookup_a_production_outweighs_any_number_of_fetches,
 		Lookup_acquire,
 		Lookup_acquired,
 		Lookup_an_unheld_dependency_is_met_by_an_offer,
+		Lookup_canReach,
 		Lookup_cheaper,
 		Lookup_heldGate,
 		Lookup_holding_is_the_no_op_case,
+		Lookup_holding_the_values_is_not_holding_the_history,
 		Lookup_namespaceAnswer,
 		Lookup_nothing_brings_about_what_has_no_source,
 		Lookup_nothing_to_bring_about_is_the_cheapest,
+		Lookup_only_a_position_requirement_is_a_precondition,
 		Lookup_producing_is_the_last_resort,
+		Lookup_readsHeld,
 		Lookup_the_first_that_can_run_need_not_be_the_cheapest,
 		Lookup_the_gate_matches_acquisition_only_without_recourse,
 	},
