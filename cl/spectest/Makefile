@@ -31,3 +31,6 @@ fulu:
 
 gloas:
 	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -tags=spectest -run=/mainnet/gloas/ -v --timeout 30m
+
+izar:
+	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -tags=spectest -run=/mainnet/izar/ -v --timeout 30m

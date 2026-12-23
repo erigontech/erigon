@@ -103,6 +103,8 @@ func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err
 		startState.BeaconConfig().GloasForkEpoch = meta.ForkEpoch
 	case clparams.HezeVersion:
 		startState.BeaconConfig().HezeForkEpoch = meta.ForkEpoch
+	case clparams.IzarVersion:
+		startState.BeaconConfig().IzarForkEpoch = meta.ForkEpoch
 	}
 	startSlot := startState.Slot()
 	blockIndex := 0

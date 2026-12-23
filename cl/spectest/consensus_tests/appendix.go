@@ -183,7 +183,12 @@ func addSszTests() {
 		With("SyncAggregatorSelectionData", getSSZStaticConsensusTest(&cltypes.SyncAggregatorSelectionData{})).
 		With("SyncCommittee", getSSZStaticConsensusTest(&solid.SyncCommittee{})).
 		//	With("SyncCommitteeMessage", getSSZStaticConsensusTest(&cltypes.SyncCommitteeMessage{})).
-		With("Validator", getSSZStaticConsensusTest(solid.NewValidator())).
+		With("Validator", sszStaticTestNewObjectByFunc(func(v clparams.StateVersion) solid.Validator {
+			if v >= clparams.IzarVersion {
+				return solid.NewValidatorPQ()
+			}
+			return solid.NewValidator()
+		})).
 		With("ExecutionPayloadHeader", sszStaticTestNewObjectByFunc(
 			cltypes.NewEth1Header, withTestJson(),
 		)).
@@ -237,7 +242,11 @@ func addSszTests() {
 		)).
 		With("SyncCommitteeMessage", sszStaticTestByEmptyObject(&cltypes.SyncCommitteeMessage{}, withTestJson())).
 		With("VoluntaryExit", sszStaticTestByEmptyObject(&cltypes.VoluntaryExit{}, withTestJson())).
-		With("SingleAttestation", sszStaticTestByEmptyObject(&solid.SingleAttestation{}, withTestJson(), runAfterVersion(clparams.ElectraVersion))).
+		With("SingleAttestation", sszStaticTestNewObjectByFunc(func(v clparams.StateVersion) *solid.SingleAttestation {
+			attestation := &solid.SingleAttestation{}
+			attestation.SetVersion(v)
+			return attestation
+		}, withTestJson(), runAfterVersion(clparams.ElectraVersion))).
 		With("WithdrawalRequest", sszStaticTestByEmptyObject(&solid.WithdrawalRequest{}, runAfterVersion(clparams.ElectraVersion))).
 		With("DepositRequest", sszStaticTestByEmptyObject(&solid.DepositRequest{}, withTestJson(), runAfterVersion(clparams.ElectraVersion))).
 		With("ConsolidationRequest", sszStaticTestByEmptyObject(&solid.ConsolidationRequest{}, withTestJson(), runAfterVersion(clparams.ElectraVersion))).
@@ -271,6 +280,12 @@ func addSszTests() {
 		With("BuilderPQRegistrationRequest", sszStaticTestByEmptyObject(&solid.BuilderPQRegistrationRequest{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
 		With("ValidatorPQRegistration", sszStaticTestByEmptyObject(&solid.ValidatorPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
 		With("BuilderPQRegistration", sszStaticTestByEmptyObject(&solid.BuilderPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
+		With("ValidatorPreregistrationRequest", sszStaticTestByEmptyObject(&solid.ValidatorPreregistrationRequest{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
+		With("BuilderPreregistrationRequest", sszStaticTestByEmptyObject(&solid.BuilderPreregistrationRequest{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
+		With("ValidatorPreregistration", sszStaticTestByEmptyObject(&solid.ValidatorPreregistration{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
+		With("BuilderPreregistration", sszStaticTestByEmptyObject(&solid.BuilderPreregistration{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
+		With("VoluntaryExitRequest", sszStaticTestByEmptyObject(&solid.VoluntaryExitRequest{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
+		With("SetSweepThresholdRequest", sszStaticTestByEmptyObject(&solid.SetSweepThresholdRequest{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
 		With("ExecutionPayloadBid", sszStaticTestByEmptyObject(&cltypes.ExecutionPayloadBid{
 			BlobKzgCommitments: *solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48),
 		}, runAfterVersion(clparams.GloasVersion))).
@@ -331,11 +346,23 @@ func addSszTests() {
 		With("BuilderExitRequests", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderExitRequest] {
 			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion).BuilderExits
 		})).
-		With("BuilderPQRegistrationRequests", hezeListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderPQRegistrationRequest] {
+		With("BuilderPQRegistrationRequests", listSSZStaticFrom(clparams.HezeVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderPQRegistrationRequest] {
 			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion).BuilderPQRegistrations
 		})).
-		With("ValidatorPQRegistrationRequests", hezeListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] {
+		With("ValidatorPQRegistrationRequests", listSSZStaticFrom(clparams.HezeVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] {
 			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion).ValidatorPQRegistrations
+		})).
+		With("ValidatorPreregistrationRequests", listSSZStaticFrom(clparams.IzarVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.ValidatorPreregistrationRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion).ValidatorPreregistrations
+		})).
+		With("BuilderPreregistrationRequests", listSSZStaticFrom(clparams.IzarVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderPreregistrationRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion).BuilderPreregistrations
+		})).
+		With("VoluntaryExitRequests", listSSZStaticFrom(clparams.IzarVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.VoluntaryExitRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion).VoluntaryExits
+		})).
+		With("SweepThresholdRequests", listSSZStaticFrom(clparams.IzarVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.SetSweepThresholdRequest] {
+			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion).SweepThresholds
 		})).
 		With("CellsBitList", gloasListSSZStatic(func(*clparams.BeaconChainConfig) progressiveBitList {
 			return progressiveBitList{cltypes.NewPartialDataColumnSidecar(clparams.GloasVersion).CellsPresentBitmap}
@@ -355,9 +382,9 @@ func addSszTests() {
 		With("PayloadAttestations", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.PayloadAttestation] {
 			return gloasBody(cfg).PayloadAttestations
 		})).
-		With("ProposerSlashings", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.ProposerSlashing] {
-			return gloasBody(cfg).ProposerSlashings
-		})).
+		With("ProposerSlashings", sszStaticTestNewObjectByFunc(func(v clparams.StateVersion) *solid.ListSSZ[*cltypes.ProposerSlashing] {
+			return cltypes.NewBeaconBody(&clparams.MainnetBeaconConfig, v).ProposerSlashings
+		}, runAfterVersion(clparams.GloasVersion))).
 		With("Transactions", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) progressiveTransactions {
 			return progressiveTransactions{cltypes.NewExecutionPayloadTransactions(clparams.GloasVersion, cfg)}
 		})).

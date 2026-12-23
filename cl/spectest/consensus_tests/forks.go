@@ -55,6 +55,8 @@ var ForksFork = spectest.HandlerFunc(func(t *testing.T, root fs.FS, c spectest.T
 		err = preState.UpgradeToGloas()
 	case clparams.GloasVersion:
 		err = preState.UpgradeToHeze()
+	case clparams.HezeVersion:
+		err = preState.UpgradeToIzar()
 	default:
 		err = spectest.ErrHandlerNotImplemented(fmt.Sprintf("block state %v", preState.Version()))
 	}
