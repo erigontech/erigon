@@ -247,7 +247,7 @@ func (a *ApiHandler) PostEthV1BeaconStatesBuilders(w http.ResponseWriter, r *htt
 		if canonicalRoot != root {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("state not found"))
 		}
-		requestedState, err = a.stateReader.ReadHistoricalState(r.Context(), tx, *slot)
+		requestedState, err = a.readHistoricalState(r.Context(), tx, *slot)
 		if err != nil {
 			return nil, err
 		}

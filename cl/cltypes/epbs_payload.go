@@ -584,7 +584,11 @@ func ParseExecutionPayloadEnvelopeVersion(header string) (clparams.StateVersion,
 
 // ValidateExecutionPayloadEnvelopeVersion rejects fork schemas unsupported by this build.
 func ValidateExecutionPayloadEnvelopeVersion(version clparams.StateVersion) error {
-	if version < clparams.GloasVersion || version > clparams.HighestStateVersion {
+	return validateExecutionPayloadEnvelopeVersion(int(version))
+}
+
+func validateExecutionPayloadEnvelopeVersion(version int) error {
+	if version < int(clparams.GloasVersion) || version > int(clparams.HighestStateVersion) {
 		return fmt.Errorf("unsupported execution payload envelope consensus version %d", version)
 	}
 	return nil
@@ -718,37 +722,29 @@ func (e *ExecutionPayloadEnvelope) EncodeSSZ(buf []byte) ([]byte, error) {
 }
 
 func (e *ExecutionPayloadEnvelope) DecodeSSZ(buf []byte, version int) error {
-	e.initializeDecodeFields(version)
-	return ssz2.UnmarshalSSZ(
-		buf, version,
-		e.Payload,
-		e.ExecutionRequests,
-		&e.BuilderIndex,
-		e.BeaconBlockRoot[:],
-		e.ParentBeaconBlockRoot[:],
-	)
+	return e.decodeSSZ(buf, version, false)
 }
 
 // DecodeSSZStrict decodes an execution payload envelope using canonical SSZ rules.
 func (e *ExecutionPayloadEnvelope) DecodeSSZStrict(buf []byte, version int) error {
-	e.initializeDecodeFields(version)
-	return ssz2.UnmarshalSSZStrict(
-		buf, version,
-		e.Payload,
-		e.ExecutionRequests,
-		&e.BuilderIndex,
-		e.BeaconBlockRoot[:],
-		e.ParentBeaconBlockRoot[:],
-	)
+	return e.decodeSSZ(buf, version, true)
 }
 
-func (e *ExecutionPayloadEnvelope) initializeDecodeFields(version int) {
+func (e *ExecutionPayloadEnvelope) decodeSSZ(buf []byte, version int, strict bool) error {
+	if err := validateExecutionPayloadEnvelopeVersion(version); err != nil {
+		return err
+	}
 	if e.Payload == nil {
 		e.Payload = NewEth1Block(clparams.StateVersion(version), e.beaconCfg)
 	}
 	if e.ExecutionRequests == nil {
 		e.ExecutionRequests = NewExecutionRequestsWithVersion(e.beaconCfg, clparams.StateVersion(version))
 	}
+	schema := []any{e.Payload, e.ExecutionRequests, &e.BuilderIndex, e.BeaconBlockRoot[:], e.ParentBeaconBlockRoot[:]}
+	if strict {
+		return ssz2.UnmarshalSSZStrict(buf, version, schema...)
+	}
+	return ssz2.UnmarshalSSZ(buf, version, schema...)
 }
 
 func (e *ExecutionPayloadEnvelope) EncodingSizeSSZ() int {
@@ -905,6 +901,9 @@ func (s *SignedExecutionPayloadEnvelope) DecodeSSZStrict(buf []byte, version int
 }
 
 func (s *SignedExecutionPayloadEnvelope) decodeSSZ(buf []byte, version int, strict bool) error {
+	if err := validateExecutionPayloadEnvelopeVersion(version); err != nil {
+		return err
+	}
 	if s.Message == nil {
 		s.Message = NewExecutionPayloadEnvelope(s.beaconCfg)
 	}

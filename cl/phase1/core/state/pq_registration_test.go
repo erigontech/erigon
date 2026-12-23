@@ -181,7 +181,7 @@ func TestRemoveValidatorPQRegistrationMatchesSpecAcrossCopies(t *testing.T) {
 			case op < 7:
 				m.spec = specRemove(m.spec, index)
 				m.state.RemoveValidatorPQRegistration(index)
-			case op < 9:
+			case op < 9 && len(models) < 8:
 				cpy, err := m.state.Copy()
 				require.NoError(t, err)
 				models = append(models, &pqModel{state: cpy, spec: slices.Clone(m.spec)})
@@ -233,7 +233,7 @@ func hezeStateWithPQRegistrations(indices ...uint64) *CachingBeaconState {
 
 func addValidators(s *CachingBeaconState, n int) {
 	for range n {
-		if err := s.AddValidator(solid.NewValidator(), 0); err != nil {
+		if err := addValidator(s, solid.NewValidator(), 0); err != nil {
 			panic(err)
 		}
 	}

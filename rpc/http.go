@@ -272,7 +272,7 @@ func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec
 		conn.Reader = buf
 	} else {
 		// it's a post request or whatever, so just process it like normal
-		conn.Reader = io.LimitReader(body, MaxRequestContentLength)
+		conn.Reader = body
 	}
 	// The body holds one message, so it can be read in one go and checked once.
 	// ServeHTTP holds the body's budget charge for the whole request.
@@ -367,7 +367,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	if code, err := validateRequest(r); err != nil {
+	if code, err := validateRequest(r, s.bodyLimit); err != nil {
 		http.Error(w, err.Error(), code)
 		return
 	}
@@ -378,7 +378,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body := s.ingress.reader(r.Body)
+	body := s.ingress.reader(io.LimitReader(r.Body, s.bodyLimit))
 	defer body.release()
 
 	// Create request-scoped context.
@@ -459,12 +459,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // validateRequest returns a non-zero response code and error message if the
 // request is invalid.
-func validateRequest(r *http.Request) (int, error) {
+func validateRequest(r *http.Request, bodyLimit int64) (int, error) {
 	if r.Method == http.MethodPut || r.Method == http.MethodDelete {
 		return http.StatusMethodNotAllowed, errors.New("method not allowed")
 	}
-	if r.ContentLength > MaxRequestContentLength {
-		err := fmt.Errorf("content length too large (%d>%d)", r.ContentLength, MaxRequestContentLength)
+	if r.ContentLength > bodyLimit {
+		err := fmt.Errorf("content length too large (%d>%d)", r.ContentLength, bodyLimit)
 		return http.StatusRequestEntityTooLarge, err
 	}
 	if r.Method == http.MethodOptions {

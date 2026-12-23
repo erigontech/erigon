@@ -721,6 +721,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	}
 	// Set state cache in SharedDomains for use during state reading
 	doms.SetStateCache(e.stateCache)
+	doms.WithoutFills()
 	// Either unwind path may run, and both can run in one validation. Share one
 	// lazy suspension so it spans every staged-state read without penalising the
 	// common case where validation needs no unwind.
@@ -1205,6 +1206,8 @@ func (e *ExecModule) Ready(ctx context.Context) (bool, error) {
 func (e *ExecModule) AddSendersRecovery(blockHash common.Hash, recovery *exec.SendersRecovery) {
 	e.readAheader.AddSendersRecovery(blockHash, recovery)
 }
+
+func (e *ExecModule) SenderCache() *types.SenderCache { return e.readAheader.SenderCache() }
 
 func (e *ExecModule) HasBlock(ctx context.Context, blockHash *common.Hash, _ *uint64) (bool, error) {
 	if blockHash == nil {

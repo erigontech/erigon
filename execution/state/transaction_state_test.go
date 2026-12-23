@@ -426,14 +426,14 @@ func TestTransientStorage(t *testing.T) {
 		t.Fatalf("journal length mismatch: have %d, want %d", got, exp)
 	}
 	// the retrieved value should equal what was set
-	if got := state.GetTransientState(addr, key); got != *value {
+	if got := state.GetTransientState(addr, &key); got != *value {
 		t.Fatalf("transient storage mismatch: have %x, want %x", got, value)
 	}
 
 	// revert the transient state being set and then check that the
 	// value is now the empty hash
 	state.journal.revert(state, 0)
-	if got, exp := state.GetTransientState(addr, key), (uint256.Int{}); exp != got {
+	if got, exp := state.GetTransientState(addr, &key), (uint256.Int{}); exp != got {
 		t.Fatalf("transient storage mismatch: have %x, want %x", got, exp)
 	}
 }
@@ -458,7 +458,8 @@ func TestTransientStorageManySlots(t *testing.T) {
 			if i < set {
 				want = uint64(i + 1)
 			}
-			if got := state.GetTransientState(addr, key(i)); got.Uint64() != want {
+			k := key(i)
+			if got := state.GetTransientState(addr, &k); got.Uint64() != want {
 				t.Fatalf("slot %d: have %d, want %d", i, got.Uint64(), want)
 			}
 		}
@@ -466,6 +467,39 @@ func TestTransientStorageManySlots(t *testing.T) {
 	check(n)
 	state.journal.revert(state, transientScanLimit/2)
 	check(transientScanLimit / 2)
+}
+
+// A slot is journalled once per snapshot: a revert needs only its value when the snapshot was taken.
+func TestTransientStorageJournalsSlotOncePerSnapshot(t *testing.T) {
+	t.Parallel()
+	state := New(nil)
+	defer state.Close()
+
+	addr := accounts.Address{}
+	key := TransientKey(*uint256.NewInt(1))
+	set := func(v uint64) { state.SetTransientState(addr, &key, uint256.NewInt(v)) }
+	get := func() uint64 { v := state.GetTransientState(addr, &key); return v.Uint64() }
+
+	set(1)
+	outer := state.PushSnapshot()
+	for v := range uint64(1000) {
+		set(v + 2)
+	}
+	require.Equal(t, 2, state.journal.length())
+
+	inner := state.PushSnapshot()
+	set(5000)
+	set(5001)
+	state.PopSnapshot(inner)
+	set(5002)
+	inner = state.PushSnapshot()
+	set(6000)
+	state.RevertToSnapshot(inner, nil)
+	require.Equal(t, uint64(5002), get())
+
+	set(7000)
+	state.RevertToSnapshot(outer, nil)
+	require.Equal(t, uint64(1), get())
 }
 
 func TestTransientStorageRevertAcrossClear(t *testing.T) {
@@ -491,7 +525,7 @@ func TestTransientStorageRevertAcrossClear(t *testing.T) {
 			state.RevertToSnapshot(snapshot, nil)
 			for i := range 3 * slots {
 				key := TransientKey(*uint256.NewInt(uint64(i)))
-				require.Equal(t, uint256.Int{}, state.GetTransientState(addr, key), "slot %d", i)
+				require.Equal(t, uint256.Int{}, state.GetTransientState(addr, &key), "slot %d", i)
 			}
 		})
 	}
@@ -508,6 +542,76 @@ func TestCloseResetsRevisions(t *testing.T) {
 	state.Close()
 	require.Empty(t, state.revisions.valid)
 	require.Zero(t, state.revisions.nextId)
+}
+
+// A storage slot is journalled once per snapshot: a revert needs only its value when the snapshot was taken.
+func TestStorageJournalsSlotOncePerSnapshot(t *testing.T) {
+	t.Parallel()
+	state := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
+	t.Cleanup(state.Close)
+	state.WithTxContext(1, 0)
+
+	addr := accounts.InternAddress([20]byte{0xe2})
+	key := accounts.InternKey([32]byte{31: 1})
+	set := func(v uint64) { require.NoError(t, state.SetState(addr, key, *uint256.NewInt(v))) }
+	get := func() uint64 {
+		v, err := state.GetState(addr, key)
+		require.NoError(t, err)
+		return v.Uint64()
+	}
+
+	first := state.PushSnapshot()
+	set(1)
+	outer := state.PushSnapshot()
+	for v := range uint64(1000) {
+		set(v + 2)
+	}
+	require.Equal(t, 2, state.journal.length())
+
+	inner := state.PushSnapshot()
+	set(5000)
+	set(5001)
+	state.PopSnapshot(inner)
+	set(5002)
+	require.Equal(t, 3, state.journal.length())
+	inner = state.PushSnapshot()
+	set(6000)
+	state.RevertToSnapshot(inner, nil)
+	require.Equal(t, uint64(5002), get())
+
+	set(7000)
+	state.RevertToSnapshot(outer, nil)
+	require.Equal(t, uint64(1), get())
+
+	state.RevertToSnapshot(first, nil)
+	require.Zero(t, get())
+	_, written := state.writes.GetStorage(addr, key)
+	require.False(t, written)
+}
+
+// A write after an inner revert is journalled again, so an outer revert restores a slot that has
+// no write between the outer and the inner snapshot.
+func TestStorageOuterRevertAfterInnerRevert(t *testing.T) {
+	t.Parallel()
+	state := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
+	t.Cleanup(state.Close)
+	state.WithTxContext(1, 0)
+
+	addr := accounts.InternAddress([20]byte{0xe3})
+	key := accounts.InternKey([32]byte{31: 1})
+	set := func(v uint64) { require.NoError(t, state.SetState(addr, key, *uint256.NewInt(v))) }
+
+	set(1)
+	outer := state.PushSnapshot()
+	inner := state.PushSnapshot()
+	set(6000)
+	state.RevertToSnapshot(inner, nil)
+	set(7000)
+	state.RevertToSnapshot(outer, nil)
+
+	v, err := state.GetState(addr, key)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), v.Uint64())
 }
 
 func TestCloseReleasesWrites(t *testing.T) {

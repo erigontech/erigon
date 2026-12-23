@@ -119,6 +119,9 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 			if err := json.Unmarshal(raw, &account); err != nil {
 				return err
 			}
+			if account.State != nil && account.StateDiff != nil {
+				return &rpc.InvalidParamsError{Message: fmt.Sprintf("account %s has both 'state' and 'stateDiff'", addr)}
+			}
 			overrides[accounts.InternAddress(addr)] = account
 		}
 		res.StateOverrides = &overrides
@@ -198,17 +201,17 @@ type SimulatedBlockResult = *ethapi.RPCBlock
 type SimulationResult = ethapi.RPCBlocks
 
 // SimulateV1 implements the eth_simulateV1 JSON-RPC method.
-func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockParameter rpc.BlockNumberOrHash) (SimulationResult, error) {
+func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockNrOrHash *rpc.BlockNumberOrHash) (SimulationResult, error) {
 	if len(req.BlockStateCalls) == 0 {
-		return nil, errors.New("empty input")
+		return nil, &rpc.InvalidParamsError{Message: "empty input"}
 	}
 	if err := validateSimulationRequest(req.BlockStateCalls); err != nil {
 		return nil, err
 	}
-	// Default to the latest block if no block parameter is given.
-	if blockParameter.BlockHash == nil && blockParameter.BlockNumber == nil {
-		latestBlock := rpc.LatestBlockNumber
-		blockParameter.BlockNumber = &latestBlock
+	// The block parameter is optional: omitted or null, it is latest.
+	blockParameter := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	if blockNrOrHash != nil && (blockNrOrHash.BlockHash != nil || blockNrOrHash.BlockNumber != nil) {
+		blockParameter = *blockNrOrHash
 	}
 	if err := rejectPendingState(blockParameter); err != nil {
 		return nil, err
@@ -794,10 +797,6 @@ func (s *simulator) simulateBlock(
 	if err != nil {
 		return nil, nil, err
 	}
-	// In non-validation mode the blob base fee is set to 0 if not overridden, as the base fee is.
-	if !s.validation && (bsc.BlockOverrides == nil || bsc.BlockOverrides.BlobBaseFee == nil) {
-		blockCtx.BlobBaseFee = uint256.Int{}
-	}
 	rules := blockCtx.Rules(s.chainConfig)
 
 	// Determine the active precompiled contracts for this block.
@@ -1125,8 +1124,10 @@ func (s *simulator) simulateCall(
 	msg.SetCheckNonce(s.validation)
 	// Without validation the whole gas limit is available for execution, like eth_call.
 	msg.SetSkipExecutionGasCap(!s.validation)
-	// A call that pays no fee must not fund the burnt contract of a chain that has one.
-	if !s.validation && msg.FeeCap().IsZero() {
+	// A call that pays no gas fee must not fund the burnt contract of a chain that has one.
+	// With a zero base fee there is no gas fee to burn, so a paid blob fee still funds it.
+	blobFeeCap := msg.MaxFeePerBlobGas()
+	if !s.validation && msg.FeeCap().IsZero() && (!blockCtx.BaseFee.IsZero() || blobFeeCap == nil || blobFeeCap.IsZero()) {
 		msg.SetIsFree(true)
 	}
 	txCtx := protocol.NewEVMTxContext(msg)

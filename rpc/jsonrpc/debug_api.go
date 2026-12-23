@@ -25,6 +25,8 @@ import (
 	"runtime/debug"
 
 	"github.com/holiman/uint256"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -42,13 +44,18 @@ import (
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 	"github.com/erigontech/erigon/rpc/transactions"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 // AccountRangeMaxResults is the maximum number of results to be returned
@@ -98,6 +105,7 @@ type DebugAPIImpl struct {
 	// witnessCache serves recent legacy-mode debug_executionWitness results from
 	// memory, keyed by block hash; nil disables it (only the embedded node wires one).
 	witnessCache *witnessResultCache
+	txPool       txpoolproto.TxpoolClient
 }
 
 // NewPrivateDebugAPI returns PrivateDebugAPIImpl instance
@@ -858,7 +866,7 @@ func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.H
 	}
 
 	if !ok {
-		return nil, nil
+		return api.poolRawTransaction(ctx, txnHash)
 	}
 
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
@@ -882,6 +890,25 @@ func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.H
 	var buf bytes.Buffer
 	err = txn.MarshalBinary(&buf)
 	return buf.Bytes(), err
+}
+
+// poolRawTransaction returns the encoded pool transaction with this hash, or nil
+// when it is not in the pool. A disabled or unreachable pool holds no transactions.
+func (api *DebugAPIImpl) poolRawTransaction(ctx context.Context, txnHash common.Hash) (hexutil.Bytes, error) {
+	if api.txPool == nil {
+		return nil, nil
+	}
+	reply, err := api.txPool.Transactions(ctx, &txpoolproto.TransactionsRequest{Hashes: []*typesproto.H256{gointerfaces.ConvertHashToH256(txnHash)}})
+	if err != nil {
+		if grpcutil.ErrIs(err, txpool.ErrPoolDisabled) || status.Code(err) == codes.Unavailable {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(reply.RlpTxs) == 0 || len(reply.RlpTxs[0]) == 0 {
+		return nil, nil
+	}
+	return reply.RlpTxs[0], nil
 }
 
 // MemStats returns detailed runtime memory statistics.

@@ -54,11 +54,21 @@ import (
 )
 
 func newTestBackend(t *testing.T) *execmoduletester.ExecModuleTester {
+	return newTestBackendWithLondon(t, nil)
+}
+
+// newTestBackendWithLondon builds a 32-block chain whose block i+1 holds one
+// transaction tipping i+1 GWei: a legacy transaction before londonBlock and a
+// dynamic fee transaction (fee cap 100 GWei) from londonBlock on. A nil
+// londonBlock keeps the chain on Berlin.
+func newTestBackendWithLondon(t *testing.T, londonBlock *uint64) *execmoduletester.ExecModuleTester {
+	config := chain.TestChainBerlinConfig.Copy()
+	config.LondonBlock = londonBlock
 	var (
 		key, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 		addr   = crypto.PubkeyToAddress(key.PublicKey)
 		gspec  = &types.Genesis{
-			Config: chain.TestChainBerlinConfig,
+			Config: config,
 			Alloc:  types.GenesisAlloc{addr: {Balance: big.NewInt(math.MaxInt64)}},
 		}
 		signer = types.LatestSigner(gspec.Config)
@@ -68,7 +78,18 @@ func newTestBackend(t *testing.T) *execmoduletester.ExecModuleTester {
 	// Generate testing blocks
 	chain, err := m.GenerateChain(32, func(i int, b *blockgen.BlockGen) {
 		b.SetCoinbase(common.Address{1})
-		tx, txErr := types.SignTx(types.NewTransaction(b.TxNonce(addr), common.HexToAddress("deadbeef"), uint256.NewInt(100), 21000, uint256.NewInt(uint64(int64(i+1)*common.GWei)), nil), *signer, key)
+		tip := uint256.NewInt(uint64(int64(i+1) * common.GWei))
+		var txn types.Transaction = types.NewTransaction(b.TxNonce(addr), common.HexToAddress("deadbeef"), uint256.NewInt(100), 21000, tip, nil)
+		if londonBlock != nil && uint64(i+1) >= *londonBlock {
+			to := common.HexToAddress("deadbeef")
+			txn = &types.DynamicFeeTransaction{
+				CommonTx: types.CommonTx{Nonce: b.TxNonce(addr), GasLimit: 30000, To: &to, Value: *uint256.NewInt(100)},
+				ChainID:  *config.ChainID,
+				TipCap:   *tip,
+				FeeCap:   *uint256.NewInt(100 * common.GWei),
+			}
+		}
+		tx, txErr := types.SignTx(txn, *signer, key)
 		if txErr != nil {
 			t.Fatalf("failed to create tx: %v", txErr)
 		}
@@ -112,6 +133,53 @@ func TestSuggestPrice(t *testing.T) {
 	expect := common.GWei * uint64(30)
 	if got.CmpUint64(expect) != 0 {
 		t.Fatalf("Gas price mismatch, want %d, got %d", expect, got)
+	}
+}
+
+// Port of go-ethereum's TestSuggestTipCap: the suggestion must not depend on
+// where the London fork falls, legacy transactions before it and dynamic fee
+// transactions after it.
+func TestSuggestTipCapAcrossLondonFork(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+	config := gaspricecfg.Config{
+		Blocks:     3,
+		Percentile: 60,
+	}
+	cases := []struct {
+		name string
+		fork *uint64 // London fork number
+		gwei uint64  // Expected tip suggestion
+	}{
+		{"no London", nil, 30},
+		{"fork point in genesis", common.NewUint64(0), 30},
+		{"fork point in first block", common.NewUint64(1), 30},
+		{"fork point in last block", common.NewUint64(32), 30},
+		{"fork point in the future", common.NewUint64(33), 30},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := newTestBackendWithLondon(t, c.fork)
+			baseApi := jsonrpc.NewBaseApi(nil, kvcache.NewLatestBatchCache(), m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+			tx, err := m.DB.BeginTemporalRo(m.Ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			backend := jsonrpc.NewGasPriceOracleBackend(m.DB, rpchelper.PinToOverlay(tx, nil), baseApi)
+			head, err := backend.BlockByNumber(t.Context(), 32)
+			require.NoError(t, err)
+			wantType := byte(types.LegacyTxType)
+			if c.fork != nil && *c.fork <= 32 {
+				wantType = types.DynamicFeeTxType
+			}
+			require.Equal(t, wantType, head.Transactions()[0].Type())
+			oracle := gasprice.NewOracle(backend, config, jsonrpc.NewGasPriceCache(), nil, log.New())
+
+			// The tips sampled are: 32G, 31G, 30G, 29G, 28G, 27G
+			got, err := oracle.SuggestTipCap(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, uint256.NewInt(c.gwei*common.GWei), got)
+		})
 	}
 }
 
@@ -857,4 +925,30 @@ func TestSuggestTipCap_AllEmptyBlocks(t *testing.T) {
 	// With no transactions anywhere, the oracle returns (nil, nil): no price, no error.
 	_, err = oracle.SuggestTipCap(context.Background())
 	require.NoError(t, err)
+}
+
+type batchFeeBackend struct {
+	*mockOracleBackend
+	from   uint64
+	hashes []common.Hash
+}
+
+func (b *batchFeeBackend) FeeHistoryHeaders(_ context.Context, from uint64, hashes []common.Hash) ([]*types.Header, error) {
+	b.from, b.hashes = from, hashes
+	return nil, errors.New("range unavailable")
+}
+
+func TestFeeHistoryHeaderRangeFallback(t *testing.T) {
+	head := types.NewEmptyHeaderForAssembling()
+	head.Number.SetUint64(10)
+	head.GasLimit = 30_000_000
+	head.BaseFee = uint256.NewInt(1_000_000_000)
+	backend := &batchFeeBackend{mockOracleBackend: &mockOracleBackend{head: head}}
+	oracle := gasprice.NewOracle(backend, gaspricecfg.Config{Blocks: 2, Percentile: 60}, jsonrpc.NewGasPriceCache(), gasprice.NewFeeHistoryCache(), log.New())
+	_, _, baseFee, _, _, _, err := oracle.FeeHistory(t.Context(), 2, rpc.LatestBlockNumber, nil)
+	require.NoError(t, err)
+	require.Len(t, baseFee, 3)
+	require.Equal(t, uint64(9), backend.from)
+	require.Equal(t, []common.Hash{mockHeightHash(9), mockHeightHash(10)}, backend.hashes)
+	require.EqualValues(t, 2, backend.headerCalls.Load())
 }

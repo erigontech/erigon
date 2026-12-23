@@ -288,7 +288,7 @@ func (f *fetchAndApplyFixture) run(t *testing.T) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	fetchAndApplyEnvelopes(ctx, f.cfg, f.roots)
+	fetchAndApplyEnvelopes(ctx, ctx, f.cfg, f.roots)
 }
 
 func TestFetchAndApplyEnvelopesBansBadSignaturePeer(t *testing.T) {
@@ -306,7 +306,7 @@ func TestFetchAndApplyEnvelopesBansBadSignaturePeer(t *testing.T) {
 		f.serve(t, []*cltypes.SignedExecutionPayloadEnvelope{withBadSignature(t, f.cfg.beaconCfg, f.graph, f.valid[root], wrongKeySignature)})
 		ctx, cancel := context.WithCancel(t.Context())
 		f.sentinel.onRequest = func(context.Context) error { cancel(); return nil }
-		fetchAndApplyEnvelopes(ctx, f.cfg, f.roots)
+		fetchAndApplyEnvelopes(ctx, ctx, f.cfg, f.roots)
 		require.Equal(t, []string{"envelope-peer"}, f.sentinel.banCalls())
 		require.Equal(t, []error{nil}, f.sentinel.banCtxErrs)
 	})
@@ -386,7 +386,7 @@ func TestProcessDownloadedBlockBatchesNamesEnvelopeWithBadSignature(t *testing.T
 			}
 			graph.replayErr, graph.replayNil = tc.replayErr, tc.replayNil
 
-			_, err := processDownloadedBlockBatches(t.Context(), log.Root(), cfg, parent.Block.Slot-1, false,
+			_, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, parent.Block.Slot-1, false,
 				[]*cltypes.SignedBeaconBlock{parent}, map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{parentRoot: envelope})
 
 			require.Error(t, err)

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"testing"
 
+	keccak "github.com/erigontech/fastkeccak"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -179,4 +180,63 @@ func TestBloomAppendTextByteIdentical(t *testing.T) {
 			require.Equal(t, append([]byte(pfx), mt...), at)
 		})
 	}
+}
+
+func TestCreateBloomMatchesAdd(t *testing.T) {
+	tr := NewTRand()
+	contract, transfer := tr.RandAddress(), tr.RandHash()
+	var receipts Receipts
+	for r := range 5 {
+		receipt := &Receipt{}
+		for i := range 70 * r {
+			l := &Log{Address: contract, Topics: []common.Hash{transfer, tr.RandHash(), tr.RandHash()}}
+			if i%7 == 0 {
+				l = &Log{Address: tr.RandAddress(), Topics: []common.Hash{tr.RandHash()}}
+			}
+			if i%11 == 0 {
+				l.Topics = nil
+			}
+			receipt.Logs = append(receipt.Logs, l)
+		}
+		receipts = append(receipts, receipt)
+	}
+	got := CreateBloom(receipts) // first, while the keccak cache misses the inputs
+	var want Bloom
+	add := func(d []byte) { // without the keccak cache that CreateBloom fills
+		h := keccak.Sum256(d)
+		want.setHashBits(&h)
+	}
+	for _, receipt := range receipts {
+		for _, l := range receipt.Logs {
+			add(l.Address[:])
+			for _, topic := range l.Topics {
+				add(topic[:])
+			}
+		}
+	}
+	require.Equal(t, want, got)
+	require.Equal(t, want, CreateBloom(receipts))
+}
+
+// CreateBloom stores the digests of its batch misses in the cache Keccak256Hash reads,
+// so each stored digest must be the full hash of its own input.
+func TestCreateBloomCachesFullDigests(t *testing.T) {
+	tr := NewTRand()
+	receipt := &Receipt{}
+	var inputs [][]byte
+	for range 40 {
+		l := &Log{Address: tr.RandAddress(), Topics: []common.Hash{tr.RandHash(), tr.RandHash()}}
+		receipt.Logs = append(receipt.Logs, l)
+		inputs = append(inputs, l.Address[:], l.Topics[0][:], l.Topics[1][:])
+	}
+	CreateBloom(Receipts{receipt})
+	hits := 0
+	for i, d := range inputs {
+		if h, ok := crypto.Keccak256Cached(d); ok {
+			hits++
+			require.Equal(t, common.Hash(keccak.Sum256(d)), h, "input %d", i)
+		}
+		require.Equal(t, common.Hash(keccak.Sum256(d)), crypto.Keccak256Hash(d), "input %d", i)
+	}
+	require.Positive(t, hits)
 }

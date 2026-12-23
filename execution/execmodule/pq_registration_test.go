@@ -17,9 +17,10 @@
 package execmodule_test
 
 import (
+	"bytes"
+	"fmt"
 	"math/big"
 	"slices"
-	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -32,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/misc"
-	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -82,176 +82,54 @@ func TestPQRegistrationBacklogBAL(t *testing.T) {
 	require.NoError(t, err)
 	other := crypto.PubkeyToAddress(otherKey.PublicKey)
 	reader := storageReader(512).Op(vm.PUSH0, vm.PUSH0, vm.LOG0)
-	// Draining both full queues takes 9,216 data slots out of 10,000 BAL items.
-	// Only one 512-slot contract fits, but a second call to it reuses those slots.
+	// Draining both full queues takes 9,216 data slots. From Bogota the fixed
+	// allowance covers them, so the transactions still fit in the 10,000 items
+	// of the gas limit rule.
 	for _, tc := range []struct {
 		name       string
 		head, tail int64
-		wantTxns   int
 	}{
-		{"empty", 0, 0, 3},
-		{"partially drained", 512, 1024, 3},
-		{"full", 0, 1024, 2},
-		{"over dequeue limit", 0, 2048, 2},
+		{"empty", 0, 0},
+		{"partially drained", 512, 1024},
+		{"full", 0, 1024},
+		{"over dequeue limit", 0, 2048},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			genesis := pqRegistrationGenesis(tc.head, tc.tail, types.GenesisAlloc{
-				crypto.PubkeyToAddress(key.PublicKey): {Balance: big.NewInt(common.Ether)},
-				other:                                 {Balance: big.NewInt(common.Ether)},
-				{1}:                                   {Code: reader.Bytes()},
-				{2}:                                   {Code: reader.Bytes()},
-			})
-			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(key))
-			signer := types.LatestSignerForChainID(genesis.Config.ChainID)
-			var txns []types.Transaction
-			for nonce, address := range []common.Address{{1}, {2}} {
-				tx := types.NewTransaction(uint64(nonce), address, new(uint256.Int), 2_000_000, m.Genesis.BaseFee(), nil)
-				signed, err := types.SignTx(tx, *signer, key)
+		for _, requireAll := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/requireAll=%v", tc.name, requireAll), func(t *testing.T) {
+				genesis := pqRegistrationGenesis(tc.head, tc.tail, types.GenesisAlloc{
+					crypto.PubkeyToAddress(key.PublicKey): {Balance: big.NewInt(common.Ether)},
+					other:                                 {Balance: big.NewInt(common.Ether)},
+					{1}:                                   {Code: reader.Bytes()},
+					{2}:                                   {Code: reader.Bytes()},
+				})
+				m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(key))
+				signer := types.LatestSignerForChainID(genesis.Config.ChainID)
+				var txns []types.Transaction
+				for nonce, address := range []common.Address{{1}, {2}} {
+					tx := types.NewTransaction(uint64(nonce), address, new(uint256.Int), 2_000_000, m.Genesis.BaseFee(), nil)
+					signed, err := types.SignTx(tx, *signer, key)
+					require.NoError(t, err)
+					signed.SetSender(accounts.InternAddress(m.Address))
+					txns = append(txns, signed)
+				}
+				tx := types.NewTransaction(0, common.Address{1}, new(uint256.Int), 2_000_000, m.Genesis.BaseFee(), nil)
+				last, err := types.SignTx(tx, *signer, otherKey)
 				require.NoError(t, err)
-				signed.SetSender(accounts.InternAddress(m.Address))
-				txns = append(txns, signed)
-			}
-			tx := types.NewTransaction(0, common.Address{1}, new(uint256.Int), 2_000_000, m.Genesis.BaseFee(), nil)
-			last, err := types.SignTx(tx, *signer, otherKey)
-			require.NoError(t, err)
-			last.SetSender(accounts.InternAddress(other))
-			txns = append(txns, last)
-			params := pqBlockParams(m, txns)
-			built, err := m.BlockBuilder.Build(t.Context(), params, nil)
-			require.NoError(t, err)
-			require.Len(t, built.Block.Transactions(), tc.wantTxns)
-			require.Len(t, built.Receipts, tc.wantTxns)
-			receipt := built.Receipts[tc.wantTxns-1]
-			require.Equal(t, last.Hash(), receipt.TxHash)
-			require.Len(t, receipt.Logs, 1)
-			require.Equal(t, hexutil.Uint(tc.wantTxns-1), receipt.Logs[0].Index)
-			if tc.wantTxns < len(txns) {
-				params.RequireAllTransactions = true
-				_, err = m.BlockBuilder.Build(t.Context(), params, nil)
-				require.ErrorContains(t, err, "block access list too large")
-			}
-			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), []*types.Block{built.Block}))
-		})
-	}
-}
-
-func TestPQRegistrationBALRefillsBlobSlot(t *testing.T) {
-	// Full queues leave 752 BAL items. The first two blob transactions each read 800 slots.
-	reader := storageReader(800)
-	// The sender can afford the transfer and only one blob transaction.
-	// Each rejection must free both the reserved balance and the blob slot.
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	sender := crypto.PubkeyToAddress(key.PublicKey)
-	genesis := pqRegistrationGenesis(0, 1024, types.GenesisAlloc{
-		{1}:    {Code: reader.Bytes()},
-		{2}:    {Code: reader.Bytes()},
-		sender: {Balance: big.NewInt(7_000_000_000_000_000)},
-	})
-	signer := types.LatestSignerForChainID(genesis.Config.ChainID)
-	blobTx := func(id byte) types.Transaction {
-		t.Helper()
-		to := common.Address{id}
-		tx, err := types.SignNewTx(key, *signer, &types.BlobTx{
-			DynamicFeeTransaction: types.DynamicFeeTransaction{
-				CommonTx: types.CommonTx{To: &to, GasLimit: 3_000_000},
-				ChainID:  *genesis.Config.ChainID,
-				TipCap:   *uint256.NewInt(1),
-				FeeCap:   *uint256.NewInt(2_000_000_000),
-			},
-			MaxFeePerBlobGas:    *uint256.NewInt(1),
-			BlobVersionedHashes: []common.Hash{{1, id}},
-		})
-		require.NoError(t, err)
-		tx.SetSender(accounts.InternAddress(sender))
-		return tx
-	}
-	original, alsoRejected, replacement := blobTx(1), blobTx(2), blobTx(3)
-	transfer := types.NewTransaction(1, common.Address{4}, new(uint256.Int), params.TxGas, uint256.NewInt(2_000_000_000), nil)
-	successor, err := types.SignTx(transfer, *signer, key)
-	require.NoError(t, err)
-	successor.SetSender(accounts.InternAddress(sender))
-	txns := []types.Transaction{original, successor, alsoRejected, replacement}
-
-	var interrupted atomic.Bool
-	interrupted.Store(true)
-	// The blob limit determines whether the provider offers the alternatives
-	// together or in separate batches.
-	for _, tc := range []struct {
-		name      string
-		maxBlobs  uint64
-		interrupt *atomic.Bool
-	}{
-		{"next batch", 1, nil},
-		{"next batch interrupted", 1, &interrupted},
-		{"same batch", 3, nil},
-		{"same batch interrupted", 3, &interrupted},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			genesis.Config.BlobSchedule = map[string]*params.BlobConfig{
-				"gloas": {Target: 1, Max: tc.maxBlobs, BaseFeeUpdateFraction: params.DefaultPragueBlobConfig.BaseFeeUpdateFraction},
-			}
-			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
-			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), tc.interrupt)
-			require.NoError(t, err)
-			require.Len(t, built.Block.Transactions(), 2)
-			require.Equal(t, replacement.Hash(), built.Block.Transactions()[0].Hash())
-			require.Equal(t, successor.Hash(), built.Block.Transactions()[1].Hash())
-			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), []*types.Block{built.Block}))
-		})
-	}
-}
-
-func TestPQRegistrationBALOverlap(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	sender := crypto.PubkeyToAddress(key.PublicKey)
-	validator := chain.AllProtocolChanges.GetValidatorPQRegistrationContract().Value()
-	readerAddr, a, b := common.Address{1}, common.Address{2}, common.Address{3}
-
-	// Initialization and full queues use 9,248 of 10,000 items. The sender,
-	// fee recipient, reader and 748 slots leave space for one more address.
-	reader := storageReader(748)
-	for _, tc := range []struct {
-		name       string
-		recipients []common.Address
-		calls      []common.Address
-		wantTxns   int
-	}{
-		{"distinct recipients", []common.Address{a, b}, []common.Address{readerAddr}, 0},
-		{"repeated recipient", []common.Address{a, a}, []common.Address{readerAddr}, 1},
-		{"sender receives withdrawal", []common.Address{a, sender}, []common.Address{readerAddr}, 1},
-		{"fee query first", []common.Address{a}, []common.Address{validator, readerAddr}, 2},
-		{"fee query last", []common.Address{a}, []common.Address{readerAddr, validator}, 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			genesis := pqRegistrationGenesis(0, 1024, types.GenesisAlloc{
-				sender:     {Balance: big.NewInt(common.Ether)},
-				readerAddr: {Code: reader.Bytes()},
-			})
-			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(key))
-			signer := types.LatestSignerForChainID(genesis.Config.ChainID)
-			txns := make([]types.Transaction, len(tc.calls))
-			for nonce, addr := range tc.calls {
-				tx := types.NewTransaction(uint64(nonce), addr, new(uint256.Int), 2_000_000, uint256.NewInt(2_000_000_000), nil)
-				signed, err := types.SignTx(tx, *signer, key)
+				last.SetSender(accounts.InternAddress(other))
+				txns = append(txns, last)
+				params := pqBlockParams(m, txns)
+				params.RequireAllTransactions = requireAll
+				built, err := m.BlockBuilder.Build(t.Context(), params, nil)
 				require.NoError(t, err)
-				signed.SetSender(accounts.InternAddress(sender))
-				txns[nonce] = signed
-			}
-			params := pqBlockParams(m, txns)
-			params.Withdrawals = make([]*types.Withdrawal, len(tc.recipients))
-			for i, addr := range tc.recipients {
-				params.Withdrawals[i] = &types.Withdrawal{Index: hexutil.Uint64(i), Validator: hexutil.Uint64(i), Address: addr, Amount: 1}
-			}
-			built, err := m.BlockBuilder.Build(t.Context(), params, nil)
-			require.NoError(t, err)
-			require.Len(t, built.Block.Transactions(), tc.wantTxns)
-			for _, receipt := range built.Receipts {
-				require.Equal(t, types.ReceiptStatusSuccessful, receipt.Status)
-			}
-			require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), []*types.Block{built.Block}))
-		})
+				require.Len(t, built.Block.Transactions(), len(txns))
+				require.Len(t, built.Receipts, len(txns))
+				receipt := built.Receipts[len(txns)-1]
+				require.Equal(t, last.Hash(), receipt.TxHash)
+				require.Len(t, receipt.Logs, 1)
+				require.Equal(t, hexutil.Uint(len(txns)-1), receipt.Logs[0].Index)
+				require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), []*types.Block{built.Block}))
+			})
+		}
 	}
 }
 
@@ -262,9 +140,8 @@ func TestPQRegistrationProofs(t *testing.T) {
 		Signature hexutil.Bytes `json:"signature"`
 	}
 	var vectors struct {
-		ChainID   hexutil.Uint64 `json:"chainId"`
-		Validator proof          `json:"validator"`
-		Builder   proof          `json:"builder"`
+		ChainID hexutil.Uint64 `json:"chainId"`
+		Proofs  []proof        `json:"proofs"`
 	}
 	require.NoError(t, common.LoadJSON("testdata/eip8483_proofs.json", &vectors))
 
@@ -272,50 +149,63 @@ func TestPQRegistrationProofs(t *testing.T) {
 	cfg.ChainID = uint256.NewInt(uint64(vectors.ChainID))
 	cfg.BogotaTime = common.NewUint64(1)
 	// Keep the expected addresses and request types independent of the production constants.
-	for _, tc := range []struct {
-		name           string
-		address        common.Address
-		requestType    byte
-		proof          proof
-		unsignedPQData []byte
-	}{
-		{
-			name: "validator", address: common.HexToAddress("0x0000A087e18201ADFAb5f03b33Cb571F7E158344"),
-			requestType: 0x05, proof: vectors.Validator,
-			unsignedPQData: []byte("validator PQ data, the unsigned part"),
-		},
-		{
-			name: "builder", address: common.HexToAddress("0x00001d225e8c1148b8f9C412a514727f9808ee20"),
-			requestType: 0x06, proof: vectors.Builder,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m := execmoduletester.New(t, execmoduletester.WithChainConfig(cfg))
-			registration := slices.Concat(tc.proof.BLSPubkey, tc.proof.PQPubkey, tc.unsignedPQData)
-			valid := slices.Concat(registration, tc.proof.Signature)
-			invalid := slices.Clone(valid)
-			invalid[len(invalid)-1] ^= 1
+	validatorAddr := common.HexToAddress("0x8874C93c00294137fc7f76089058d1cdf40A8483")
+	builderAddr := common.HexToAddress("0xB02e5E352e1aBbD14eBB6968110CAc90270b8483")
+	const validatorType, builderType = 0x05, 0x06
 
-			signer := types.LatestSignerForChainID(cfg.ChainID)
-			fee := uint256.NewInt(500_000_000_000_000)
-			var txns []types.Transaction
-			for nonce, input := range [][]byte{invalid, valid} {
-				tx := types.NewTransaction(uint64(nonce), tc.address, fee, 1_000_000, m.Genesis.BaseFee(), input)
-				signed, err := types.SignTx(tx, *signer, m.Key)
-				require.NoError(t, err)
-				signed.SetSender(accounts.InternAddress(m.Address))
-				txns = append(txns, signed)
-			}
-			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), nil)
-			require.NoError(t, err)
-			require.Len(t, built.Receipts, 2)
-			require.Equal(t, types.ReceiptStatusFailed, built.Receipts[0].Status, "corrupted proof")
-			require.Equal(t, types.ReceiptStatusSuccessful, built.Receipts[1].Status, "valid proof")
-			want := types.FlatRequests{{
-				Type: tc.requestType, RequestData: slices.Concat(m.Address[:], registration),
-			}}
-			require.Equal(t, want, built.Requests)
-			require.Equal(t, want.Hash(), built.Block.RequestsHash())
-		})
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(cfg))
+	signer := types.LatestSignerForChainID(cfg.ChainID)
+	fee := uint256.NewInt(500_000_000_000_000)
+	var txns []types.Transaction
+	send := func(to common.Address, input ...[]byte) {
+		t.Helper()
+		tx := types.NewTransaction(uint64(len(txns)), to, fee, 2_000_000, m.Genesis.BaseFee(), slices.Concat(input...))
+		signed, err := types.SignTx(tx, *signer, m.Key)
+		require.NoError(t, err)
+		signed.SetSender(accounts.InternAddress(m.Address))
+		txns = append(txns, signed)
 	}
+	flipLastByte := func(b []byte) []byte {
+		b = slices.Clone(b)
+		b[len(b)-1] ^= 1
+		return b
+	}
+
+	sweepThreshold := []byte{0x34, 0x12}
+	pqData := slices.Concat(vectors.Proofs[0].PQPubkey, bytes.Repeat([]byte{0xaa}, 40))
+	validator := vectors.Proofs[0]
+	// The verifier signs the first 40 bytes of pq_data only, so the other 40 bytes can change.
+	validatorRegistration := slices.Concat(validator.BLSPubkey, pqData, sweepThreshold)
+	target := bytes.Repeat([]byte{0xcc}, 48)
+	consolidation := slices.Concat(validator.BLSPubkey, make([]byte, 32), target)
+	builder := vectors.Proofs[1]
+	builderRegistration := slices.Concat(builder.BLSPubkey, builder.PQPubkey)
+
+	send(validatorAddr, validatorRegistration, flipLastByte(validator.Signature))
+	send(validatorAddr, validatorRegistration, validator.Signature)
+	send(validatorAddr, consolidation)
+	send(builderAddr, builderRegistration, flipLastByte(builder.Signature))
+	send(builderAddr, builderRegistration, builder.Signature)
+	wantStatus := []uint64{
+		types.ReceiptStatusFailed, types.ReceiptStatusSuccessful, types.ReceiptStatusSuccessful,
+		types.ReceiptStatusFailed, types.ReceiptStatusSuccessful,
+	}
+	require.Len(t, validatorRegistration, 2394-2264)
+	require.Len(t, consolidation, 128)
+
+	built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), nil)
+	require.NoError(t, err)
+	require.Len(t, built.Receipts, len(wantStatus))
+	for i, want := range wantStatus {
+		require.Equal(t, want, built.Receipts[i].Status, "transaction %d", i)
+	}
+	want := types.FlatRequests{
+		{Type: validatorType, RequestData: slices.Concat(
+			m.Address[:], validatorRegistration,
+			m.Address[:], consolidation, []byte{0, 0},
+		)},
+		{Type: builderType, RequestData: slices.Concat(m.Address[:], builderRegistration)},
+	}
+	require.Equal(t, want, built.Requests)
+	require.Equal(t, want.Hash(), built.Block.RequestsHash())
 }

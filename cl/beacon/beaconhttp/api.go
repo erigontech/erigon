@@ -17,6 +17,8 @@
 package beaconhttp
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +30,8 @@ import (
 	"strings"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/ssz"
@@ -186,7 +190,12 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 				return
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
-			// TODO: we should probably figure out some way to stream this in the future :)
+			if res, ok := any(ans).(*BeaconResponse); ok {
+				if st, ok := res.Data.(*state.CachingBeaconState); ok && writeStateSSZ(w, st) {
+					return
+				}
+			}
+			// Other SSZ responses still use the buffered encoder.
 			encoded, err := sizeMarshaller.EncodeSSZ(nil)
 			if err != nil {
 				WrapEndpointError(err).WriteTo(w)
@@ -201,6 +210,56 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 			http.Error(w, "content type must include application/json, application/octet-stream, or text/event-stream, got "+contentType, http.StatusNotAcceptable)
 		}
 	}
+}
+
+type stateSSZ struct {
+	bytes.Buffer
+	split      int
+	validators *solid.ValidatorSet
+}
+
+func (s *stateSSZ) WriteValidators(v *solid.ValidatorSet) error {
+	s.split, s.validators = s.Len(), v
+	return nil
+}
+
+func (s *stateSSZ) prepare(st *state.CachingBeaconState) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Debug("beaconapi failed to prepare SSZ state", "panic", r)
+			ok = false
+		}
+	}()
+	s.Grow(st.EncodingSizeSSZ() - st.Validators().EncodingSizeSSZ())
+	if err := st.EncodeSSZTo(s); err != nil {
+		log.Debug("beaconapi failed to prepare SSZ state", "err", err)
+		return false
+	}
+	return s.validators != nil
+}
+
+func writeStateSSZ(w http.ResponseWriter, st *state.CachingBeaconState) bool {
+	var s stateSSZ
+	if !s.prepare(st) {
+		return false
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(s.Len()+s.validators.EncodingSizeSSZ()))
+	bw := bufio.NewWriterSize(w, 256*1024)
+	data := s.Bytes()
+	_, err := bw.Write(data[:s.split])
+	if err == nil {
+		err = s.validators.EncodeSSZTo(bw)
+	}
+	if err == nil {
+		_, err = bw.Write(data[s.split:])
+	}
+	if err == nil {
+		err = bw.Flush()
+	}
+	if err != nil {
+		log.Debug("beaconapi failed to write ssz response", "err", err)
+	}
+	return true
 }
 
 // WillEncodeSSZ reports whether the given Accept header will cause

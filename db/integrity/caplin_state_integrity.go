@@ -18,10 +18,12 @@ package integrity
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
@@ -104,6 +106,11 @@ func CheckCaplinStateWithBlocks(ctx context.Context, snapshots *snapshotsync.Cap
 				fileName := segment.Src().FileName()
 				wordCheck = func(ordinal uint64, word []byte) error {
 					return checkCaplinStateTableWord(beaconCfg, table.Enum(), fileName, from+ordinal, word, wordLength, dense)
+				}
+			}
+			if table.Enum() == snaptype.ValidatorEffectiveBalance.Enum() {
+				wordCheck = func(ordinal uint64, word []byte) error {
+					return checkEffectiveBalanceWord(beaconCfg, view, from+ordinal, word)
 				}
 			}
 			jobs = append(jobs, validationJob{name: name, segment: segment, wordCheck: wordCheck})
@@ -207,6 +214,27 @@ func caplinStateNeedsWordCheck(table snaptype.Enum, wordLength int) bool {
 	}
 }
 
+func checkEffectiveBalanceWord(cfg *clparams.BeaconChainConfig, view *snapshotsync.CaplinStateView, slot uint64, word []byte) error {
+	if len(word) != 0 {
+		return nil
+	}
+	required, err := snapshotsync.EffectiveBalanceDiffRequired(cfg, slot, func(slot uint64) ([]byte, bool, error) {
+		segment, ok := view.VisibleSegment(slot, kv.SlotData)
+		if !ok {
+			return nil, false, nil
+		}
+		word, err := segment.Get(slot)
+		return word, true, err
+	})
+	if err != nil {
+		return fmt.Errorf("state table %s slot %d: %w", kv.ValidatorEffectiveBalance, slot, err)
+	}
+	if required {
+		return fmt.Errorf("state table %s slot %d: required row is missing", kv.ValidatorEffectiveBalance, slot)
+	}
+	return nil
+}
+
 func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.Enum, fileName string, slot uint64, word []byte, wordLength int, dense bool) error {
 	switch table {
 	case snaptype.PtcWindowEpoch.Enum():
@@ -215,7 +243,7 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 		return checkPQRegistrationsWord(cfg, fileName, slot, word)
 	}
 	if len(word) == 0 {
-		if dense {
+		if dense || (table == snaptype.RandaoMixes.Enum() && slot%cfg.SlotsPerEpoch == 0 && slot >= cfg.RoundSlotToEpoch(cfg.GenesisSlot)) {
 			return fmt.Errorf("state table %s slot %d: expected %d bytes, got 0", table.String(), slot, wordLength)
 		}
 		return nil
@@ -229,7 +257,7 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 	case snaptype.EpochData.Enum():
 		version := cfg.GetCurrentStateVersion(slot / cfg.SlotsPerEpoch)
 		err := state_accessors.ValidateEpochDataWord(word, version, cfg)
-		if err != nil && caplinPreUpgradeEpochBoundary(cfg, slot) {
+		if err != nil && state_accessors.IsPreUpgradeEpochBoundary(cfg, slot) {
 			err = state_accessors.ValidateEpochDataWord(word, clparams.ElectraVersion, cfg)
 		}
 		if err != nil {
@@ -242,13 +270,6 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 		}
 		return nil
 	}
-}
-
-// caplinPreUpgradeEpochBoundary reports whether slot is the exact positive Fulu fork slot.
-// ProcessSlots runs SetSlot, and with it the antiquary's epoch-boundary hook, before
-// UpgradeToFulu, so the hook serializes the pre-Fulu frame at this slot.
-func caplinPreUpgradeEpochBoundary(cfg *clparams.BeaconChainConfig, slot uint64) bool {
-	return cfg.FuluForkEpoch != 0 && slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch == cfg.FuluForkEpoch
 }
 
 type caplinStateRootSegmentResult struct {
@@ -738,21 +759,47 @@ func CheckPtcWindowEpoch(ctx context.Context, dirs datadir.Dirs, cfg *clparams.B
 }
 
 // CheckPQRegistrations verifies that snapshots have a readable full row at every slot required by
-// snapshotsync.PQRegistrationsRowRequired and that every other non-empty row can be read.
+// snapshotsync.PQRegistrationsRowRequired and that every other non-empty row can be read. It also replays the rows in
+// slot order across the files: each row must name the row before it, and each diff must apply to its base.
 func CheckPQRegistrations(ctx context.Context, dirs datadir.Dirs, cfg *clparams.BeaconChainConfig) error {
-	return checkSparseTableRows(ctx, dirs, snaptype.PQRegistrations, cfg, checkPQRegistrationsWord)
+	var replay *snapshotsync.PQRegistrationsReplay
+	return checkSparseTableRows(ctx, dirs, snaptype.PQRegistrations, cfg, func(cfg *clparams.BeaconChainConfig, fileName string, slot uint64, word []byte) error {
+		if err := checkPQRegistrationsWord(cfg, fileName, slot, word); err != nil {
+			return err
+		}
+		if cfg == nil {
+			return nil
+		}
+		if replay == nil {
+			replay = snapshotsync.NewPQRegistrationsReplay(cfg)
+		}
+		if len(word) == 0 {
+			return nil
+		}
+		if err := replay.Add(slot, word); err != nil {
+			return fmt.Errorf("caplin %s snapshot %s: %w", kv.PQRegistrations, fileName, err)
+		}
+		return nil
+	})
 }
 
 func checkSparseTableRows(ctx context.Context, dirs datadir.Dirs, typ snaptype.Type, cfg *clparams.BeaconChainConfig, checkWord func(*clparams.BeaconChainConfig, string, uint64, []byte) error) error {
-	files, err := caplinSnapshotFiles(dirs.SnapCaplin, typ.Enum(), ".seg")
+	paths, err := caplinSnapshotFiles(dirs.SnapCaplin, typ.Enum(), ".seg")
 	if err != nil {
 		return err
 	}
-	for _, path := range files {
+	files := make([]snaptype.FileInfo, 0, len(paths))
+	for _, path := range paths {
 		info, _, ok := snaptype.ParseFileName(filepath.Dir(path), filepath.Base(path))
 		if !ok {
 			return fmt.Errorf("invalid %s snapshot filename %s", typ.Name(), filepath.Base(path))
 		}
+		files = append(files, info)
+	}
+	slices.SortFunc(files, func(a, b snaptype.FileInfo) int { return cmp.Compare(a.From, b.From) })
+	for i := range files {
+		info := &files[i]
+		path := info.Path
 		d, err := seg.NewDecompressor(path)
 		if err != nil {
 			return err

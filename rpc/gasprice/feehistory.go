@@ -71,6 +71,10 @@ type cacheKey struct {
 	number uint64
 }
 
+type feeHistoryHeaderReader interface {
+	FeeHistoryHeaders(context.Context, uint64, []common.Hash) ([]*types.Header, error)
+}
+
 // processedFees holds the computed fee data for a single block.
 // This is what gets stored in the LRU cache.
 type processedFees struct {
@@ -156,8 +160,7 @@ func (oracle *Oracle) processBlock(bf *blockFees, chainconfig *chain.Config) {
 			bf.err = err
 			return
 		}
-		nextBlockTime := bf.header.Time + chainconfig.SecondsPerSlot()
-		nextBlobBaseFee256, err := misc.GetBlobGasPrice(chainconfig, misc.CalcExcessBlobGas(chainconfig, bf.header, nextBlockTime), nextBlockTime)
+		nextBlobBaseFee256, err := misc.NextBlobGasPrice(chainconfig, bf.header)
 		if err != nil {
 			bf.err = err
 			return
@@ -467,6 +470,28 @@ func (oracle *Oracle) FeeHistory(ctx context.Context, blocks int, unresolvedLast
 	}
 	if err := ctx.Err(); err != nil {
 		return common.Big0, nil, nil, nil, nil, nil, err
+	}
+
+	if reader, ok := oracle.backend.(feeHistoryHeaderReader); ok && len(rewardPercentiles) == 0 && misses > 1 && misses == blocks && len(hotHashes) == blocks && !slices.Contains(hotHashes, common.Hash{}) {
+		headers, err := reader.FeeHistoryHeaders(ctx, hotFrom, hotHashes)
+		if err != nil {
+			oracle.log.Debug("fee history: falling back to individual header reads", "err", err)
+		} else if len(headers) == blocks {
+			for i, header := range headers {
+				key, _, _ := cacheKeyOf(hotFrom + uint64(i))
+				fees := &blockFees{blockNumber: key.number, header: header}
+				oracle.processBlock(fees, chainconfig)
+				if fees.err != nil {
+					return common.Big0, nil, nil, nil, nil, nil, fees.err
+				}
+				blockResults[i] = blockResult{processed: fees.results, hasResult: true}
+				oracle.historyCache.add(key, fees.results)
+			}
+			misses = 0
+		}
+		if err := ctx.Err(); err != nil {
+			return common.Big0, nil, nil, nil, nil, nil, err
+		}
 	}
 
 	// Launch up to maxBlockFetchers goroutines. Each goroutine opens its own
