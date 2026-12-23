@@ -135,6 +135,7 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 		return nil, beginErr
 	}
 	defer tx.Rollback()
+	tx = rpchelper.PinToOverlay(tx, nil)
 
 	if crit.BlockHash != nil {
 		number, err := api.BaseAPI.resolveLogsBlockHash(ctx, tx, *crit.BlockHash)
