@@ -384,6 +384,8 @@ func (r *ReaderSharded) ForceInMem() datasize.ByteSize {
 	return res
 }
 
+const linuxReadAheadWindow = 128 << 10
+
 // MadvWillNeed hints to the OS that all shard blobs will be accessed.
 func (r *ReaderSharded) MadvWillNeed() {
 	if r == nil || len(r.m) == 0 || r.keepInMem {
@@ -391,7 +393,7 @@ func (r *ReaderSharded) MadvWillNeed() {
 	}
 	window := len(r.m)
 	if runtime.GOOS == "linux" && r.f != nil {
-		window = 128 << 10
+		window = linuxReadAheadWindow
 	}
 	for part := range slices.Chunk(r.m, window) {
 		if err := mmap.MadviseWillNeed(part); err != nil {

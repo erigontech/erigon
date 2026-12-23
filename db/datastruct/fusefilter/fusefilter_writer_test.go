@@ -395,6 +395,11 @@ func TestWriterShardedUniformDistribution(t *testing.T) {
 	require.NoError(err)
 	defer r.Close()
 
+	const window = 128 << 10
+	require.Greater(len(r.m), window)
+	require.NotZero(len(r.m) % window)
+	r.MadvWillNeed()
+
 	for k := range keys {
 		require.True(r.ContainsHash(k))
 	}
