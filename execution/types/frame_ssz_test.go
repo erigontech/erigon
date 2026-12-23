@@ -95,3 +95,87 @@ func TestFrameSSZSigningHash(t *testing.T) {
 	require.Equal(t, "7f2b2ce0691d30d544abb9a151fc96ef75e107006a0f6a477e460a18ce31d4f227a3c72cde9a17ce", hx(frameRoot(&tx2.Frames[0], tx2.SenderAddress)))
 	require.Equal(t, "86de04c655fc665004b9f67398f0e1181b12807d473771dc44e7f6f20056e59e", tx2.sszSigningHash().Hex()[2:])
 }
+
+func TestFrameSSZMarshalRoundTrip(t *testing.T) {
+	t1, t2 := repByte(0x22), repByte(0x33)
+	// A proof frame's data is a length-prefixed claim followed by its proof.
+	proofData := append([]byte{64, 32}, bytesRepeat(0x01, 64)...)
+	proofData = append(proofData, bytesRepeat(0x02, 32)...)
+	proofData = append(proofData, bytesRepeat(0x03, 100)...)
+	original := &FrameTransaction{
+		ChainID:       *uint256.NewInt(1),
+		Nonce:         5,
+		SenderAddress: repByte(0x11),
+		Frames: []Frame{
+			{Mode: 0, Flags: 3, Target: &t1, Limits: mdgas.MdGas{Execution: 21000, State: 1000}, Value: *uint256.NewInt(1000), Data: []byte{0xde, 0xad, 0xbe, 0xef}},
+			{Mode: FrameProof, Flags: 0, Target: &t2, Limits: mdgas.MdGas{Execution: 50000}, Data: proofData},
+		},
+		Fees:                FrameFees{MaxFee: *uint256.NewInt(2000000000), TipCap: *uint256.NewInt(1000000000)},
+		BlobVersionedHashes: []common.Hash{common.HexToHash("0x01aabbcc"), common.HexToHash("0x01ddeeff")},
+	}
+
+	enc := original.MarshalSSZ()
+	require.Equal(t, byte(FrameTxType), enc[0], "type prefix")
+	require.Equal(t, byte(sszUnionSelectorV1), enc[1], "union selector")
+
+	var decoded FrameTransaction
+	require.NoError(t, decoded.UnmarshalSSZ(enc))
+
+	require.Equal(t, original.ChainID, decoded.ChainID)
+	require.Equal(t, original.Nonce, decoded.Nonce)
+	require.Equal(t, original.SenderAddress, decoded.SenderAddress)
+	require.Equal(t, original.Fees, decoded.Fees)
+	require.Equal(t, original.BlobVersionedHashes, decoded.BlobVersionedHashes)
+	require.Len(t, decoded.Frames, len(original.Frames))
+	for i := range original.Frames {
+		require.Equal(t, original.Frames[i].Mode, decoded.Frames[i].Mode, "frame %d mode", i)
+		require.Equal(t, original.Frames[i].Flags, decoded.Frames[i].Flags, "frame %d flags", i)
+		require.Equal(t, *original.Frames[i].Target, *decoded.Frames[i].Target, "frame %d target", i)
+		require.Equal(t, original.Frames[i].Limits, decoded.Frames[i].Limits, "frame %d limits", i)
+		require.Equal(t, original.Frames[i].Value, decoded.Frames[i].Value, "frame %d value", i)
+		require.Equal(t, original.Frames[i].Data, decoded.Frames[i].Data, "frame %d data", i)
+	}
+
+	// Re-encoding the decoded transaction is byte-identical (canonical).
+	require.Equal(t, enc, decoded.MarshalSSZ())
+	// Serialization preserves the tree-hash signing identity.
+	require.Equal(t, original.sszSigningHash(), decoded.sszSigningHash())
+}
+
+func TestFrameSSZMarshalResolvesNilTarget(t *testing.T) {
+	sender := repByte(0x11)
+	tx := &FrameTransaction{
+		ChainID:       *uint256.NewInt(1),
+		SenderAddress: sender,
+		Frames:        []Frame{{Mode: 0, Flags: 0, Target: nil, Limits: mdgas.MdGas{Execution: 21000}}},
+		Fees:          FrameFees{MaxFee: *uint256.NewInt(1), TipCap: *uint256.NewInt(1)},
+	}
+	var decoded FrameTransaction
+	require.NoError(t, decoded.UnmarshalSSZ(tx.MarshalSSZ()))
+	// A nil sender target serializes as the resolved (sender) address.
+	require.Equal(t, sender, *decoded.Frames[0].Target)
+	require.Equal(t, tx.sszSigningHash(), decoded.sszSigningHash())
+}
+
+func TestFrameSSZUnmarshalRejectsMalformed(t *testing.T) {
+	good := (&FrameTransaction{
+		ChainID:       *uint256.NewInt(1),
+		SenderAddress: repByte(0x11),
+		Frames:        []Frame{{Limits: mdgas.MdGas{Execution: 21000}}},
+		Fees:          FrameFees{MaxFee: *uint256.NewInt(1), TipCap: *uint256.NewInt(1)},
+	}).MarshalSSZ()
+	for _, tc := range []struct {
+		name string
+		in   []byte
+	}{
+		{"empty", nil},
+		{"wrong type", append([]byte{0x05}, good[1:]...)},
+		{"wrong union", append([]byte{FrameTxType, 0x02}, good[2:]...)},
+		{"truncated payload", good[:len(good)-5]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tx FrameTransaction
+			require.Error(t, tx.UnmarshalSSZ(tc.in))
+		})
+	}
+}

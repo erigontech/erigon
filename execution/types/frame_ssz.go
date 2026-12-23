@@ -38,7 +38,7 @@ func hashNodes(a, b sszChunk) sszChunk {
 	h.Write(a[:])
 	h.Write(b[:])
 	var out sszChunk
-	h.Read(out[:])
+	_, _ = h.Read(out[:])
 	return out
 }
 
@@ -48,7 +48,7 @@ func merkleize(chunks []sszChunk, limit int) sszChunk {
 	copy(nodes, chunks)
 	for len(nodes) > 1 {
 		half := len(nodes) / 2
-		for i := 0; i < half; i++ {
+		for i := range half {
 			nodes[i] = hashNodes(nodes[2*i], nodes[2*i+1])
 		}
 		nodes = nodes[:half]
@@ -195,7 +195,7 @@ func (tx *FrameTransaction) sszSigningHash() common.Hash {
 	h.Write(payload[:])
 	h.Write(domainFrameTx[:])
 	var out sszChunk
-	h.Read(out[:])
+	_, _ = h.Read(out[:])
 	var hash common.Hash
 	copy(hash[:], out[:32])
 	return hash
