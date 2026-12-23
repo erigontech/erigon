@@ -144,7 +144,7 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 		size += 4                                                                                          // builder_pending_withdrawals offset (List, variable)
 		size += 4                                                                                          // latest_execution_payload_bid offset (variable)
 		size += 4                                                                                          // payload_expected_withdrawals offset (List, variable)
-		size += uint32((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch) * uint32(cfg.PtcSize) * 8               // ptc_window (Vector[Vector[uint64, PTC_SIZE]])
+		size += uint32((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch) * uint32(cfg.PtcSizeForVersion(b.version)) * 8
 	}
 
 	if b.version >= clparams.PQVersion {
@@ -245,7 +245,7 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 		b.builderPendingWithdrawals = solid.NewStaticListSSZ[*cltypes.BuilderPendingWithdrawal](int(b.beaconConfig.BuilderPendingWithdrawalsLimit), new(cltypes.BuilderPendingWithdrawal).EncodingSizeSSZ())
 		b.latestBlockHash = common.Hash{}
 		b.payloadExpectedWithdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(b.beaconConfig.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
-		b.ptcWindow = solid.NewUint64VectorOfVectors(int((2+b.beaconConfig.MinSeedLookahead)*b.beaconConfig.SlotsPerEpoch), int(b.beaconConfig.PtcSize))
+		b.ptcWindow = b.newPtcWindow(b.version)
 	}
 	b.validatorPQPositions = nil
 	b.validatorPQRemoved = false

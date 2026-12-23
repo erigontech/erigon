@@ -174,6 +174,56 @@ func TestPostPayloadAttestationsPQ(t *testing.T) {
 	}
 }
 
+func TestPostPayloadAttestationLimitPQ(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	cfg := pqConfig()
+	handler.beaconChainCfg = cfg
+	ctrl := gomock.NewController(t)
+	service := mock_services.NewMockPayloadAttestationService(ctrl)
+	handler.payloadAttestationService = service
+	count := 0
+	service.EXPECT().ProcessRESTMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(context.Context, *cltypes.PayloadAttestationMessage, func() error) error {
+			count++
+			return nil
+		},
+	).AnyTimes()
+	msg := &cltypes.PayloadAttestationMessage{Data: &cltypes.PayloadAttestationData{Slot: 12}, XMSSSignature: pqXMSSSignature()}
+	msg.SetVersion(clparams.PQVersion)
+	ssz, err := msg.EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, size := range []int{32, 8} {
+		if size == 8 {
+			clparams.ApplyMinimalPreset(cfg)
+		}
+		for _, n := range []int{size, size + 1} {
+			messages := make([]*cltypes.PayloadAttestationMessage, n)
+			for i := range messages {
+				messages[i] = msg
+			}
+			body, err := json.Marshal(messages)
+			require.NoError(t, err)
+			for contentType, payload := range map[string][]byte{"application/json": body, "application/octet-stream": bytes.Repeat(ssz, n)} {
+				t.Run(fmt.Sprintf("%d/%s", n, contentType), func(t *testing.T) {
+					count = 0
+					request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/payload_attestations", bytes.NewReader(payload))
+					request.Header.Set("Content-Type", contentType)
+					request.Header.Set("Eth-Consensus-Version", "pq")
+					recorder := httptest.NewRecorder()
+					handler.PostEthV1BeaconPoolPayloadAttestations(recorder, request)
+					if n == size {
+						require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+						require.Equal(t, size, count)
+					} else {
+						require.Equal(t, http.StatusBadRequest, recorder.Code)
+						require.Zero(t, count)
+					}
+				})
+			}
+		}
+	}
+}
+
 // At PQ signed proposer preferences carry an XMSS signature and need the `pq` version.
 func TestPostValidatorProposerPreferencesPQ(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)

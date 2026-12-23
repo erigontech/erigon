@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -186,6 +187,126 @@ func TestPayloadAttestationPQVerifiesXMSSSignature(t *testing.T) {
 	flipped[100] ^= 1
 	msg.XMSSSignature = flipped
 	require.ErrorIs(t, validationContext.validateSignature(t.Context(), msg, nil), pq.ErrInvalidSignature)
+}
+
+func TestPayloadAttestationPQUsesHeadForGossipAndVotedBlockForVotes(t *testing.T) {
+	cfg := pqTestConfig()
+	clparams.ApplyMinimalPreset(cfg)
+	const slot = 3
+	key, pubkey := newXMSSTestKey(t)
+	newState := func(stateSlot uint64, positions ...int) *state.CachingBeaconState {
+		s := state.New(cfg)
+		s.SetVersion(clparams.PQVersion)
+		require.NoError(t, s.SetSlot(stateSlot))
+		for _, pk := range []common.Bytes48{{}, pubkey} {
+			validator := solid.NewValidatorPQ()
+			validator.SetPublicKey(pk)
+			require.NoError(t, s.AddValidator(validator, cfg.MaxEffectiveBalance))
+		}
+		committee := s.GetPtcWindow().Get(int(cfg.SlotsPerEpoch + slot))
+		for _, i := range positions {
+			committee.Set(i, 1)
+		}
+		return s
+	}
+	voted := newState(slot, 1, 7)
+	voted.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: slot, Root: common.Hash{1}})
+	root, err := voted.BlockRoot()
+	require.NoError(t, err)
+	headRoot := common.Hash{2}
+	graph := &getFinalizedExecutionHashForkGraph{states: map[common.Hash]*state.CachingBeaconState{root: voted, headRoot: newState(slot - 1)}}
+	store, err := NewForkChoiceStore(nil, voted, nil, pool.OperationsPool{}, graph, nil, nil, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	store.headHash, store.headSlot = headRoot, slot-1
+	t.Run("canceled cross-slot head build", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		store.payloadAttestationContexts.buildAdmission <- struct{}{}
+		_, err := store.payloadAttestationHeadContext(ctx, slot)
+		<-store.payloadAttestationContexts.buildAdmission
+		require.ErrorIs(t, err, context.Canceled)
+	})
+	t.Run("cross-slot head shares build limit", func(t *testing.T) {
+		results := make(chan payloadAttestationValidationContextResult, 2)
+		func() {
+			store.payloadAttestationContexts.buildAdmission <- struct{}{}
+			defer func() { <-store.payloadAttestationContexts.buildAdmission }()
+			for range 2 {
+				ctx := newPayloadAttestationObservedContext(t.Context())
+				go func() {
+					head, err := store.payloadAttestationHeadContext(ctx, slot)
+					results <- payloadAttestationValidationContextResult{head, err}
+				}()
+				waitForPayloadAttestationWaiter(t, ctx)
+			}
+		}()
+		first, second := <-results, <-results
+		require.NoError(t, first.err)
+		require.NoError(t, second.err)
+		require.Same(t, first.validationContext, second.validationContext)
+	})
+	t.Run("cross-slot head cache separates slots and voted blocks", func(t *testing.T) {
+		first, err := store.payloadAttestationHeadContext(t.Context(), slot)
+		require.NoError(t, err)
+		second, err := store.payloadAttestationHeadContext(t.Context(), slot)
+		require.NoError(t, err)
+		require.Same(t, first, second)
+		next, err := store.payloadAttestationHeadContext(t.Context(), slot+1)
+		require.NoError(t, err)
+		require.Equal(t, uint64(slot+1), next.slot)
+		_, err = store.payloadAttestationValidationContext(t.Context(), headRoot, slot)
+		require.ErrorIs(t, err, errPayloadAttestationSlotMismatch)
+	})
+	msg := &cltypes.PayloadAttestationMessage{ValidatorIndex: 1, Data: &cltypes.PayloadAttestationData{
+		BeaconBlockRoot: root, Slot: slot, PayloadPresent: true,
+	}}
+	msg.SetVersion(clparams.PQVersion)
+	domain, err := voted.GetDomain(cfg.DomainPtcAttester, 0)
+	require.NoError(t, err)
+	signingRoot, err := fork.ComputeSigningRoot(msg.Data, domain)
+	require.NoError(t, err)
+	sig, err := key.Sign(pq.SigningMessage(signingRoot), 0)
+	require.NoError(t, err)
+	msg.XMSSSignature = sig[:]
+	t.Run("only the head committee contains the signer", func(t *testing.T) {
+		other := newState(slot)
+		other.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: slot, Root: common.Hash{1}})
+		otherGraph := &getFinalizedExecutionHashForkGraph{states: map[common.Hash]*state.CachingBeaconState{root: other, headRoot: newState(slot-1, 2)}}
+		otherStore, err := NewForkChoiceStore(nil, other, nil, pool.OperationsPool{}, otherGraph, nil, nil, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+		require.NoError(t, err)
+		otherStore.headHash, otherStore.headSlot = headRoot, slot-1
+		require.NoError(t, otherStore.OnGossipPayloadAttestationMessage(t.Context(), msg, nil))
+		require.ErrorContains(t, otherStore.OnPayloadAttestationMessage(t.Context(), msg), "not in PTC")
+		timeliness, availability, _, _ := otherStore.PayloadAttestationVotes(root)
+		require.Equal(t, make([]int8, 8), timeliness)
+		require.Equal(t, make([]int8, 8), availability)
+	})
+	require.ErrorContains(t, store.OnGossipPayloadAttestationMessage(t.Context(), msg, nil), "not in PTC")
+	timeliness, availability, _, _ := store.PayloadAttestationVotes(root)
+	require.Equal(t, make([]int8, 8), timeliness)
+	require.Equal(t, make([]int8, 8), availability)
+	checkVotes := func(t *testing.T, store *ForkChoiceStore) {
+		t.Helper()
+		timeliness, availability, _, _ := store.PayloadAttestationVotes(root)
+		require.Equal(t, []int8{0, 1, 0, 0, 0, 0, 0, 1}, timeliness)
+		require.Equal(t, []int8{0, -1, 0, 0, 0, 0, 0, -1}, availability)
+	}
+	t.Run("direct handler", func(t *testing.T) {
+		direct, err := NewForkChoiceStore(nil, voted, nil, pool.OperationsPool{}, graph, nil, nil, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+		require.NoError(t, err)
+		require.NoError(t, direct.OnPayloadAttestationMessage(t.Context(), msg))
+		checkVotes(t, direct)
+	})
+	store.headHash = common.Hash{3}
+	wrongDomain := newState(slot-1, 4)
+	wrongDomain.SetFork(&cltypes.Fork{CurrentVersion: common.Bytes4{1}})
+	graph.states[store.headHash] = wrongDomain
+	require.ErrorIs(t, store.OnGossipPayloadAttestationMessage(t.Context(), msg, nil), pq.ErrInvalidSignature)
+	store.headHash = common.Hash{4}
+	graph.states[store.headHash] = newState(slot-1, 4)
+	require.NoError(t, store.OnGossipPayloadAttestationMessage(t.Context(), msg, nil))
+	checkVotes(t, store)
+	require.ErrorIs(t, store.OnGossipPayloadAttestationMessage(t.Context(), msg, nil), ErrIgnore)
 }
 
 func TestTargetAggregationCommitteeUsesCheckpointState(t *testing.T) {

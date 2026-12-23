@@ -115,6 +115,9 @@ func (b *BeaconState) CopyInto(dst *BeaconState) error {
 		dst.builderPendingWithdrawals = b.builderPendingWithdrawals.ShallowCopy()
 		dst.latestBlockHash = b.latestBlockHash
 		dst.payloadExpectedWithdrawals = b.payloadExpectedWithdrawals.ShallowCopy()
+		if dst.ptcWindow.EncodingSizeSSZ() != b.ptcWindow.EncodingSizeSSZ() {
+			dst.ptcWindow = b.newPtcWindow(b.version)
+		}
 		for i := 0; i < b.ptcWindow.Length(); i++ {
 			ptc := dst.ptcWindow.Get(i)
 			b.ptcWindow.Get(i).CopyTo(ptc)

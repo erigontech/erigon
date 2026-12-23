@@ -241,19 +241,48 @@ func TestReplayStateSharingConcurrentWithHeadUse(t *testing.T) {
 
 type stateDumpLockProbe struct {
 	synced_data.SyncedData
-	graph *forkGraphDisk
-	views int
-	held  bool
+	graph  *forkGraphDisk
+	views  int
+	held   bool
+	onView func()
 }
 
 func (p *stateDumpLockProbe) ViewHeadState(fn synced_data.ViewHeadStateFn) error {
 	p.views++
+	if onView := p.onView; onView != nil {
+		p.onView = nil
+		onView()
+	}
 	if p.graph.stateDumpLock.TryLock() {
 		p.graph.stateDumpLock.Unlock()
 	} else {
 		p.held = true
 	}
 	return p.SyncedData.ViewHeadState(fn)
+}
+
+func TestReplayStateDoesNotCacheAcrossDumpReplacement(t *testing.T) {
+	anchor := shareTestState(t)
+	advanced, err := anchor.Copy()
+	require.NoError(t, err)
+	require.NoError(t, advanced.SetSlot(anchor.Slot()+dumpSlotFrequency))
+	probe := &stateDumpLockProbe{SyncedData: synced_data.NewSyncedDataManager(anchor.BeaconConfig(), true)}
+	graph := shareTestGraph(t, anchor, probe)
+	probe.graph = graph
+	probe.onView = func() {
+		require.NoError(t, graph.DumpBeaconStateOnDisk(graph.anchorRoot, advanced, false))
+		fresh, err := graph.ReplayState(graph.anchorRoot)
+		require.NoError(t, err)
+		require.NotNil(t, fresh)
+		require.Equal(t, advanced.Slot(), fresh.Slot())
+	}
+	_, err = graph.ReplayState(graph.anchorRoot)
+	require.NoError(t, err)
+	require.Nil(t, probe.onView)
+	got, err := graph.ReplayState(graph.anchorRoot)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, advanced.Slot(), got.Slot())
 }
 
 func TestReplayStateViewsTheHeadOutsideTheStateDumpLock(t *testing.T) {

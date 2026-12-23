@@ -101,7 +101,7 @@ type BeaconState struct {
 	builderPendingWithdrawals    *solid.ListSSZ[*cltypes.BuilderPendingWithdrawal] // List[BuilderPendingWithdrawal, BUILDER_PENDING_WITHDRAWALS_LIMIT]
 	latestBlockHash              common.Hash                                       // latest_block_hash
 	payloadExpectedWithdrawals   *solid.ListSSZ[*cltypes.Withdrawal]               // List[Withdrawal, MAX_WITHDRAWALS_PER_PAYLOAD]
-	ptcWindow                    *solid.VectorSSZ[solid.Uint64VectorSSZ]           // Vector[Vector[uint64, PTC_SIZE], (2 + MIN_SEED_LOOKAHEAD) * SLOTS_PER_EPOCH]
+	ptcWindow                    *solid.VectorSSZ[solid.Uint64VectorSSZ]
 
 	// Heze
 	validatorPQRegistrations *solid.ListSSZ[*solid.ValidatorPQRegistration] // ProgressiveList[ValidatorPQRegistration]
@@ -169,14 +169,19 @@ func New(cfg *clparams.BeaconChainConfig) *BeaconState {
 		builderPendingWithdrawals:    solid.NewStaticListSSZ[*cltypes.BuilderPendingWithdrawal](int(cfg.BuilderPendingWithdrawalsLimit), new(cltypes.BuilderPendingWithdrawal).EncodingSizeSSZ()),
 		latestBlockHash:              common.Hash{},
 		payloadExpectedWithdrawals:   solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ()),
-		ptcWindow:                    solid.NewUint64VectorOfVectors(int((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch), int(cfg.PtcSize)),
 		// heze
 		validatorPQRegistrations: solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit),
 		builderPQRegistrations:   solid.NewBuilderPQRegistrationList(cfg.BuilderRegistryLimit),
 	}
+	state.ptcWindow = state.newPtcWindow(state.version)
 	state.allocatePQFields()
 	state.init()
 	return state
+}
+
+func (b *BeaconState) newPtcWindow(version clparams.StateVersion) *solid.VectorSSZ[solid.Uint64VectorSSZ] {
+	cfg := b.beaconConfig
+	return solid.NewUint64VectorOfVectors(int((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch), int(cfg.PtcSizeForVersion(version)))
 }
 
 func (b *BeaconState) allocatePQFields() {

@@ -142,8 +142,9 @@ func TestPQBodyRootSkipsRemovedFields(t *testing.T) {
 	for i := range active {
 		active[i] = !slices.Contains([]int{1, 6, 7, 8, 9, 11}, i)
 	}
+	revealRoot := hexutil.MustDecode("0x6ef7ae789246a4ea57ebba40f1ed88a7613b8eb57fe2ced28776ee2c74b1569c")
 	want, err := merkle_tree.ProgressiveContainerRoot(active,
-		body.VRFProof[:], body.Graffiti[:], proposerSlashings[:], attesterSlashings[:], progressiveRoot(body.Attestations.HashSSZProgressive),
+		revealRoot, body.Graffiti[:], proposerSlashings[:], attesterSlashings[:], progressiveRoot(body.Attestations.HashSSZProgressive),
 		body.SignedExecutionPayloadBid, body.ParentExecutionRequests, body.Proof)
 	require.NoError(t, err)
 	got, err := body.HashSSZ()
@@ -176,6 +177,7 @@ func TestBuiltSignedBeaconBlockPQRoundTrip(t *testing.T) {
 	got, err := decoded.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+	require.Equal(t, hexutil.MustDecode("0x85bfbd4c05b35179e8616efac125ceb75b9b9bd2de9647ff0a6f0d0b103d79bf"), got[:])
 	header, err := block.SignedBeaconBlockHeader().EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Len(t, header, 112+clparams.XMSSSignatureSize)

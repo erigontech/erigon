@@ -349,6 +349,21 @@ func TestStateAtEmptySlotSyncCommittees(t *testing.T) {
 	testEmptySlotFullState(t, f)
 }
 
+func TestEmptySlotSyncCommitteesAcrossPQ(t *testing.T) {
+	f := newEmptySlotFixture(t, clparams.CapellaVersion, 8352)
+	cfg := f.handler.beaconChainCfg
+	epoch := f.fcu.HeadSlotVal / cfg.SlotsPerEpoch
+	cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = epoch+1, epoch+1, epoch+1
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = epoch+1, epoch+1, epoch+2
+	cfg.InitializeForkSchedule()
+	want := f.get(t, "/sync_committees")
+
+	head := pqDutiesState(t)
+	require.NoError(t, head.SetSlot(cfg.PQForkEpoch*cfg.SlotsPerEpoch))
+	require.NoError(t, f.handler.syncedData.OnHeadStateWithBlockRoot(head, common.Hash{1}))
+	require.Equal(t, want, f.get(t, "/sync_committees"))
+}
+
 func TestSyncCommitteesRejectEpochOutsideStatePeriod(t *testing.T) {
 	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), true)
 	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot

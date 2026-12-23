@@ -21,11 +21,26 @@ import (
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
 // VRFProof is a VRF secret followed by its Merkle branch. From PQ it takes the randao_reveal position of the body.
 type VRFProof [clparams.VRFProofSize]byte
+
+func (p *VRFProof) HashSSZ() ([32]byte, error) {
+	const size = clparams.VRFProofChunkSize
+	const count = clparams.VRFProofSize / size
+	roots := make([][32]byte, count, count+1)
+	for i := range roots {
+		root, err := merkle_tree.BytesRoot(p[i*size : (i+1)*size])
+		if err != nil {
+			return [32]byte{}, err
+		}
+		roots[i] = root
+	}
+	return merkle_tree.MerkleizeVector(roots, count)
+}
 
 // MarshalJSON writes the proof as a list of hex chunks, as the spec type is a vector of chunks.
 func (p *VRFProof) MarshalJSON() ([]byte, error) {

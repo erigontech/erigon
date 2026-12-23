@@ -37,6 +37,7 @@ import (
 	p2p_mock "github.com/erigontech/erigon/cl/p2p/mock_services"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
+	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
@@ -58,9 +59,10 @@ var (
 )
 
 type forkTopicsHarness struct {
-	ps   *pubsub.PubSub
-	gm   *gossip.GossipManager
-	slot *atomic.Uint64
+	ps       *pubsub.PubSub
+	gm       *gossip.GossipManager
+	slot     *atomic.Uint64
+	services *registryServiceMocks
 }
 
 func topicTestDigestAt(epoch uint64) common.Bytes4 {
@@ -80,6 +82,29 @@ func newForkTopicsHarness(t *testing.T, firstVersion clparams.StateVersion, star
 	ctrl := gomock.NewController(t)
 	cfg := clparams.MainnetBeaconConfig
 	cfg.SecondsPerSlot = 1
+	var slot atomic.Uint64
+	slot.Store(startSlot)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetCurrentSlot().DoAndReturn(slot.Load).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 { return slot.Load() / topicTestSlots }).AnyTimes()
+	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(s uint64) uint64 { return s / topicTestSlots }).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
+		return topicTestDigestAt(epoch), nil
+	}).AnyTimes()
+	clock.EXPECT().CurrentForkDigest().DoAndReturn(func() (common.Bytes4, error) {
+		return topicTestDigestAt(slot.Load() / topicTestSlots), nil
+	}).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(topicTestElectraDigest).Return(firstVersion, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(topicTestFuluDigest).Return(clparams.FuluVersion, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(topicTestGloasDigest).Return(clparams.GloasVersion, nil).AnyTimes()
+	h := startForkTopics(t, &cfg, clock, subscribeAll)
+	h.slot = &slot
+	return h
+}
+
+func startForkTopics(t *testing.T, cfg *clparams.BeaconChainConfig, clock eth_clock.EthereumClock, subscribeAll bool) *forkTopicsHarness {
+	t.Helper()
+	ctrl := gomock.NewController(t)
 	networkConfig := clparams.NetworkConfigs[chainspec.MainnetChainID]
 
 	h, err := libp2p.New(libp2p.NoListenAddrs)
@@ -98,29 +123,14 @@ func newForkTopicsHarness(t *testing.T, firstVersion clparams.StateVersion, star
 	))
 	require.NoError(t, err)
 
-	var slot atomic.Uint64
-	slot.Store(startSlot)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().GetCurrentSlot().DoAndReturn(slot.Load).AnyTimes()
-	clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 { return slot.Load() / topicTestSlots }).AnyTimes()
-	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(s uint64) uint64 { return s / topicTestSlots }).AnyTimes()
-	clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
-		return topicTestDigestAt(epoch), nil
-	}).AnyTimes()
-	clock.EXPECT().CurrentForkDigest().DoAndReturn(func() (common.Bytes4, error) {
-		return topicTestDigestAt(slot.Load() / topicTestSlots), nil
-	}).AnyTimes()
-	clock.EXPECT().StateVersionByForkDigest(topicTestElectraDigest).Return(firstVersion, nil).AnyTimes()
-	clock.EXPECT().StateVersionByForkDigest(topicTestFuluDigest).Return(clparams.FuluVersion, nil).AnyTimes()
-	clock.EXPECT().StateVersionByForkDigest(topicTestGloasDigest).Return(clparams.GloasVersion, nil).AnyTimes()
-
 	p2pManager := p2p_mock.NewMockP2PManager(ctrl)
 	p2pManager.EXPECT().Pubsub().Return(ps).AnyTimes()
-	p2pManager.EXPECT().Host().Return(h).AnyTimes()
+	p2pManager.EXPECT().Host().Return(nil).AnyTimes()
+	p2pManager.EXPECT().MarkPeerUseful(gomock.Any()).AnyTimes()
 	p2pManager.EXPECT().BandwidthCounter().Return(metrics.NewBandwidthCounter()).AnyTimes()
 	p2pManager.EXPECT().UpdateENRSyncNets(gomock.Any(), gomock.Any()).AnyTimes()
 	gm := gossip.NewGossipManager(
-		t.Context(), p2pManager, &cfg, &networkConfig, clock, subscribeAll, 0,
+		t.Context(), p2pManager, cfg, &networkConfig, clock, subscribeAll, 0,
 		datasize.MB, datasize.MB, false,
 	)
 	t.Cleanup(func() { require.NoError(t, gm.Close()) })
@@ -149,15 +159,15 @@ func newForkTopicsHarness(t *testing.T, firstVersion clparams.StateVersion, star
 	m.payloadAttestation.EXPECT().Names().Return(one(clgossip.TopicNamePayloadAttestation))
 	m.proposerPreferences.EXPECT().Names().Return(one(clgossip.TopicNameProposerPreferences))
 	m.executionPayloadBid.EXPECT().Names().Return(one(clgossip.TopicNameExecutionPayloadBid))
-	registerClock := eth_clock.NewMockEthereumClock(ctrl)
-	registerClock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
+	forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
+	forkChoice.HighestSeenVal = clock.GetCurrentSlot()
 	RegisterGossipServices(
-		gm, forkchoice_mock.NewForkChoiceStorageMock(t), anyPublishedHead, registerClock, &cfg, func() uint64 { return 0 }, m.block,
+		gm, forkChoice, anyPublishedHead, clock, cfg, func() uint64 { return 0 }, m.block,
 		m.attesterSlashing, m.blob, m.dataColumnSidecar, m.syncCommitteeMessage, m.syncContribution,
 		m.aggregateAndProof, m.attestation, m.voluntaryExit, m.blsToExecutionChange, m.proposerSlashing,
 		m.executionPayload, m.payloadAttestation, m.proposerPreferences, m.executionPayloadBid,
 	)
-	return &forkTopicsHarness{ps: ps, gm: gm, slot: &slot}
+	return &forkTopicsHarness{ps: ps, gm: gm, services: m}
 }
 
 func (h *forkTopicsHarness) topicNames(digest common.Bytes4) []string {
@@ -273,20 +283,85 @@ func TestPreDenebDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
 }
 
 func TestPQDigestSubscribesOnlyPQTopics(t *testing.T) {
-	h := newForkTopicsHarness(t, clparams.PQVersion, (topicTestFuluEpoch-5)*topicTestSlots, true)
-	names := h.topicNames(topicTestElectraDigest)
-	for _, removed := range []string{
-		clgossip.TopicNameVoluntaryExit,
-		clgossip.TopicNameBlsToExecutionChange,
-		clgossip.TopicNameSyncCommitteeContributionAndProof,
-		clgossip.TopicNameSyncCommittee(0),
-		clgossip.TopicNameBeaconAttestation(clparams.MainnetBeaconConfig.AttestationSubnetCountPQ),
-	} {
-		require.NotContains(t, names, removed)
+	for _, preset := range []string{"mainnet", "minimal"} {
+		t.Run(preset, func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			if preset == "minimal" {
+				clparams.ApplyMinimalPreset(&cfg)
+			}
+			cfg.SecondsPerSlot = 1
+			cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+			cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+			cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 1, 5
+			cfg.BlobSchedule, cfg.GasLimitSchedule = nil, nil
+			cfg.InitializeForkSchedule()
+
+			var slot atomic.Uint64
+			clock := eth_clock.NewEthereumClockWithNow(0, common.Hash{}, &cfg, func() time.Time {
+				return time.Unix(int64(slot.Load()), 0)
+			})
+			heze, err := clock.ComputeForkDigest(cfg.HezeForkEpoch)
+			require.NoError(t, err)
+			pq, err := clock.ComputeForkDigest(cfg.PQForkEpoch)
+			require.NoError(t, err)
+			forkSlot := cfg.PQForkEpoch * cfg.SlotsPerEpoch
+			const aggregate = clgossip.TopicNameBeaconAggregateAndProof
+
+			t.Run("startup", func(t *testing.T) {
+				slot.Store(forkSlot)
+				h := startForkTopics(t, &cfg, clock, true)
+				requirePQTopics(t, h, pq)
+			})
+
+			t.Run("transition", func(t *testing.T) {
+				slot.Store(forkSlot - 8)
+				h := startForkTopics(t, &cfg, clock, true)
+				before := h.topicNames(heze)
+				require.Contains(t, before, aggregate)
+				require.Equal(t, 64, countPrefix(before, "beacon_attestation_"))
+				publishHeze := func(data string) {
+					t.Helper()
+					msg := new(services.SignedAggregateAndProofForGossip)
+					h.services.aggregateAndProof.EXPECT().DecodeGossipMessage(gomock.Any(), []byte(data), clparams.HezeVersion).Return(msg, nil)
+					h.services.aggregateAndProof.EXPECT().ProcessMessage(gomock.Any(), gomock.Nil(), msg).Return(nil)
+					require.NoError(t, h.gm.PublishToForkDigest(t.Context(), heze, aggregate, []byte(data)))
+					require.Equal(t, &heze, msg.TopicForkDigest)
+				}
+				publishHeze("before")
+				require.Eventually(t, func() bool {
+					return slices.Contains(h.topicNames(pq), clgossip.TopicNameExecutionPayloadBid)
+				}, 10*time.Second, 50*time.Millisecond)
+				requirePQTopics(t, h, pq)
+
+				slot.Store(forkSlot)
+				require.ErrorContains(t, h.gm.Publish(t.Context(), aggregate, []byte("current")), "topic not found")
+				require.ElementsMatch(t, before, h.topicNames(heze))
+				publishHeze("overlap")
+				requirePQTopics(t, h, pq)
+			})
+		})
 	}
-	require.Equal(t, int(clparams.MainnetBeaconConfig.AttestationSubnetCountPQ), countPrefix(names, "beacon_attestation_"))
-	require.Contains(t, names, clgossip.TopicNameBeaconBlock)
-	require.Contains(t, names, clgossip.TopicNameBeaconAggregateAndProof)
+}
+
+func requirePQTopics(t *testing.T, h *forkTopicsHarness, digest common.Bytes4) {
+	t.Helper()
+	want := []string{
+		clgossip.TopicNameBeaconBlock,
+		clgossip.TopicNameAttesterSlashing,
+		clgossip.TopicNameProposerSlashing,
+		clgossip.TopicNameProposerPreferences,
+	}
+	want = append(want, gloasTopicNames...)
+	for i := range uint64(16) {
+		want = append(want, clgossip.TopicNameBeaconAttestation(i))
+	}
+	for i := range uint64(128) {
+		want = append(want, clgossip.TopicNameDataColumnSidecar(i))
+	}
+	require.ElementsMatch(t, want, h.topicNames(digest))
+	const aggregate = clgossip.TopicNameBeaconAggregateAndProof
+	err := h.gm.PublishToForkDigest(t.Context(), digest, aggregate, []byte("aggregate"))
+	require.EqualError(t, err, "topic not found: "+clgossip.Topic(digest, aggregate))
 }
 
 func TestNewForkTopicsKeepRequestedExpiry(t *testing.T) {
