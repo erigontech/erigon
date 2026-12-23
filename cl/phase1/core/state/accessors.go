@@ -174,8 +174,16 @@ func eligibleValidators(b abstract.BeaconState, participation *solid.Participati
 }
 
 func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {
+	if err := ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), att.AttestingIndices); err != nil {
+		return false, err
+	}
+	return IsValidUniqueIndexedAttestation(b, att)
+}
+
+// IsValidUniqueIndexedAttestation is IsValidIndexedAttestation for indices that may be in any order but must be unique.
+func IsValidUniqueIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {
 	inds := att.AttestingIndices
-	if err := ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), inds); err != nil {
+	if err := validateIndexedAttestationIndicesLength(b.BeaconConfig(), b.Version(), inds); err != nil {
 		return false, err
 	}
 
@@ -213,6 +221,16 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 }
 
 func ValidateIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, inds *solid.RawUint64List) error {
+	if err := validateIndexedAttestationIndicesLength(cfg, version, inds); err != nil {
+		return err
+	}
+	if !solid.IsUint64SortedSet(inds) {
+		return errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
+	}
+	return nil
+}
+
+func validateIndexedAttestationIndicesLength(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, inds *solid.RawUint64List) error {
 	if inds == nil || inds.Length() == 0 {
 		return errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
 	}
@@ -221,9 +239,6 @@ func ValidateIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version 
 	}
 	if limit := MaxIndexedAttestationIndices(cfg, version); uint64(inds.Length()) > limit {
 		return fmt.Errorf("isValidIndexedAttestation: too many attesting indices: %d > %d", inds.Length(), limit)
-	}
-	if !solid.IsUint64SortedSet(inds) {
-		return errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
 	}
 	return nil
 }

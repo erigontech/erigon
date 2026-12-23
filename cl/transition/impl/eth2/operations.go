@@ -1483,8 +1483,12 @@ func verifyAttestations(
 ) (bool, error) {
 	indexedAttestations := make([]*cltypes.IndexedAttestation, 0, attestations.Len())
 	attestations.Range(func(idx int, a *solid.Attestation, _ int) bool {
-		idxAttestations := state.GetIndexedAttestation(a, attestingIndicies[idx])
-		indexedAttestations = append(indexedAttestations, idxAttestations)
+		// Unsorted but unique: committees of one slot are disjoint.
+		indexedAttestations = append(indexedAttestations, &cltypes.IndexedAttestation{
+			AttestingIndices: solid.NewRawUint64List(2048*64, attestingIndicies[idx]),
+			Data:             a.Data,
+			Signature:        a.Signature,
+		})
 		return true
 	})
 
@@ -1505,7 +1509,7 @@ func batchVerifyAttestations(
 
 	for idx := range indexedAttestations {
 		go func(idx int) {
-			valid, err := state.IsValidIndexedAttestation(s, indexedAttestations[idx])
+			valid, err := state.IsValidUniqueIndexedAttestation(s, indexedAttestations[idx])
 			c <- indexedAttestationVerificationResult{
 				valid: valid,
 				err:   err,
