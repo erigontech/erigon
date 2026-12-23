@@ -239,7 +239,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			ok, vErr := evm.defaultVerify(scope, target, frame)
 			left := scope.gas
 			evm.putCallContext(scope)
-			if vErr == ErrOutOfGas {
+			if errors.Is(vErr, ErrOutOfGas) {
 				return nil, 0, vErr
 			}
 			if vErr == nil && !ok {
@@ -255,7 +255,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 				ok, opErr := op(scope, target, frame.Data)
 				left := scope.gas
 				evm.putCallContext(scope)
-				if opErr == ErrOutOfGas {
+				if errors.Is(opErr, ErrOutOfGas) {
 					left = 0
 				} else if opErr == nil && !ok {
 					opErr = ErrExecutionReverted

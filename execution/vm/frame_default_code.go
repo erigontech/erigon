@@ -18,6 +18,7 @@ package vm
 
 import (
 	"bytes"
+	"errors"
 
 	"github.com/holiman/uint256"
 
@@ -229,7 +230,7 @@ func (evm *EVM) defaultVerify(scope *CallContext, target accounts.Address, frame
 		return false, err
 	}
 	if err := evm.approveFrame(target, uint64(allowed)); err != nil {
-		if err == ErrOutOfGas {
+		if errors.Is(err, ErrOutOfGas) {
 			return false, err
 		}
 		return false, nil
