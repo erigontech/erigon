@@ -426,7 +426,10 @@ func decodeShort(elems []byte) (*ShortNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	kb := CompactToKeybytes(kbuf)
+	kb, err := CompactToKeybytes(kbuf)
+	if err != nil {
+		return nil, err
+	}
 	if kb.Terminating {
 		val, _, err := rlp.SplitString(rest)
 		if err != nil {
@@ -565,12 +568,17 @@ func VerifyAccountProofByHash(stateRoot common.Hash, accountKey common.Hash, pro
 		return fmt.Errorf("could not verify proof: %w", err)
 	}
 
+	balance := proof.Balance
+	if balance == nil {
+		balance = new(hexutil.U256)
+	}
+
 	if value == nil {
 		// A nil value proves the account does not exist.
 		switch {
 		case proof.Nonce != 0:
 			return errors.New("account is not in state, but has non-zero nonce")
-		case proof.Balance.ToInt().Sign() != 0:
+		case balance.ToInt().Sign() != 0:
 			return errors.New("account is not in state, but has balance")
 		case proof.StorageHash != common.Hash{}:
 			return errors.New("account is not in state, but has non-empty storage hash")
@@ -583,7 +591,7 @@ func VerifyAccountProofByHash(stateRoot common.Hash, accountKey common.Hash, pro
 
 	expected, err := rlp.EncodeToBytes([]any{
 		uint64(proof.Nonce),
-		proof.Balance.ToInt().Bytes(),
+		balance.ToInt().Bytes(),
 		proof.StorageHash,
 		proof.CodeHash,
 	})
