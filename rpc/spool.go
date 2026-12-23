@@ -18,9 +18,7 @@ package rpc
 
 import (
 	"io"
-	"math"
 	"os"
-	rtmetrics "runtime/metrics"
 	"slices"
 	"sync/atomic"
 
@@ -35,10 +33,10 @@ import (
 
 // spoolLimit is how many bytes of answers a server keeps on disk at a time; past it they stay in memory.
 // The spool's pages sit in the page cache, which counts toward a container's memory limit and cannot be
-// reclaimed while under writeback, so by default it also stays within a sixteenth of the memory, and
-// a file starts only while the Go runtime has memory left for it. A value that does not parse stops
-// the node at start, as every dbg.EnvDataSize setting does.
-var spoolLimit = int64(dbg.EnvDataSize("RPC_SPOOL_LIMIT", min(1*datasize.GB, datasize.ByteSize(estimate.TotalMemory()/16))))
+// reclaimed while under writeback, so by default it also stays within a sixty-fourth of the memory: a
+// node whose heap sits at GOMEMLIMIT was OOM killed with a sixteenth of it in spool pages on top. A
+// value that does not parse stops the node at start, as every dbg.EnvDataSize setting does.
+var spoolLimit = int64(dbg.EnvDataSize("RPC_SPOOL_LIMIT", min(1*datasize.GB, datasize.ByteSize(estimate.TotalMemory()/64))))
 
 // answerSpool is where a server's WS and IPC answers that outgrow the stream's buffer wait until they
 // are complete, so the connection is taken only to write them, as an answer built in memory is.
@@ -89,13 +87,13 @@ func (a *spooledAnswer) toFile(p []byte) []byte {
 	return p[written:]
 }
 
-// create opens the file if the spool has room for need bytes, the Go runtime has memory left for the
-// spool's bytes, and the disk has the room plus the limit free, so the spool never takes the disk below
-// the limit free, even with all its room in use. Room and memory can come back while the answer grows;
-// a disk below that or a dir that cannot hold a file is not tried again for this answer.
+// create opens the file if the spool has room for need bytes and the disk has the room plus the limit
+// free, so the spool never takes the disk below the limit free, even with all its room in use. Room
+// can come back while the answer grows; a disk below that or a dir that cannot hold a file is not
+// tried again for this answer.
 func (a *spooledAnswer) create(need int64) bool {
 	room := a.spool.left.Load()
-	if room < need || goMemoryLeft() < a.spool.limit-room+need {
+	if room < need {
 		return false
 	}
 	if u, err := disk.Usage(a.spool.dir); err == nil && u.Free >= uint64(room+a.spool.limit) {
@@ -109,18 +107,6 @@ func (a *spooledAnswer) create(need int64) bool {
 	// The open file outlives its name, so nothing is left if the process dies.
 	a.named = dir.RemoveFile(a.f.Name()) != nil
 	return true
-}
-
-// goMemoryLeft is how far the Go runtime's memory is below GOMEMLIMIT. A file starts only while the
-// spool's bytes on disk fit in it too: with the heap at the limit, the file's pages come out of the
-// headroom the limit leaves, and a handler that waits on the disk keeps its heap while others go on.
-func goMemoryLeft() int64 {
-	s := []rtmetrics.Sample{{Name: "/gc/gomemlimit:bytes"}, {Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
-	rtmetrics.Read(s)
-	if s[0].Value.Uint64() >= math.MaxInt64 {
-		return math.MaxInt64
-	}
-	return int64(s[0].Value.Uint64()) - int64(s[1].Value.Uint64()-s[2].Value.Uint64())
 }
 
 // used reports whether any of the answer reached the spool, in its file or in memory.
@@ -160,6 +146,6 @@ func (a *spooledAnswer) close() {
 			spoolFile.Inc()
 		}
 	} else if !a.noFile && len(a.mem) >= jsonstream.FlushThreshold {
-		spoolNoRoom.Inc() // it asked for a file at every write and the room or the memory never had it
+		spoolNoRoom.Inc() // it asked for a file at every write and the room never had it
 	}
 }

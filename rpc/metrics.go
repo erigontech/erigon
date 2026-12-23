@@ -37,8 +37,8 @@ var (
 	ingressRejected  = metrics.GetOrCreateCounter("rpc_ingress_rejected_total")
 	// WS and IPC answers to single calls that outgrew the stream's buffer, each counted once by where it ended
 	// up: all of it in a spool file; part in a file and the rest in memory, because the room ran out or a write
-	// failed; all in memory because the spool had no room or the Go runtime no memory left for it; all in memory
-	// because the disk or the dir could not take a file.
+	// failed; all in memory because the spool had no room; all in memory because the disk or the dir could not
+	// take a file.
 	spoolFile    = metrics.GetOrCreateCounter(`rpc_spool_answers_total{result="file"}`)
 	spoolPartial = metrics.GetOrCreateCounter(`rpc_spool_answers_total{result="partial"}`)
 	spoolNoRoom  = metrics.GetOrCreateCounter(`rpc_spool_answers_total{result="no_room"}`)

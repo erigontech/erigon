@@ -773,7 +773,7 @@ func TestServerSpoolOff(t *testing.T) {
 	if os.Getenv("RPC_SPOOL_LIMIT")+os.Getenv("ERIGON_RPC_SPOOL_LIMIT") == "" && estimate.TotalMemory() > 0 {
 		require.Positive(t, spoolLimit, "answers are spooled by default")
 		require.LessOrEqual(t, spoolLimit, int64(1<<30), "at most 1 GB on disk by default")
-		require.LessOrEqual(t, spoolLimit, int64(estimate.TotalMemory()/16), "the page cache it takes stays small next to the memory")
+		require.LessOrEqual(t, spoolLimit, int64(estimate.TotalMemory()/64), "the page cache it takes stays small next to the memory")
 	}
 	for _, cfg := range []spoolRigConfig{{disableStreaming: true, dir: t.TempDir()}, {}} {
 		for _, transport := range []string{"ws", "ipc"} {
