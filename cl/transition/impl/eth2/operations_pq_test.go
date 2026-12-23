@@ -125,39 +125,38 @@ func TestProcessParentExecutionPayloadPQFork(t *testing.T) {
 	base.AltairForkEpoch, base.BellatrixForkEpoch, base.CapellaForkEpoch, base.DenebForkEpoch = 0, 0, 0, 0
 	base.ElectraForkEpoch, base.FuluForkEpoch, base.GloasForkEpoch, base.HezeForkEpoch, base.PQForkEpoch = 0, 0, 0, 1, 5
 	base.ShardCommitteePeriod = base.PQForkEpoch
+	hezeRoot, err := cltypes.NewExecutionRequestsWithVersion(&base, clparams.HezeVersion).HashSSZ()
+	require.NoError(t, err)
+	hezeMismatch := fmt.Sprintf("root %v does not match", hezeRoot)
 	forkSlot := base.PQForkEpoch * base.SlotsPerEpoch
 	for _, tc := range []struct {
-		name    string
-		slot    uint64
-		commit  clparams.StateVersion
-		extra   string
-		wantErr string
+		name               string
+		slot               uint64
+		wantParent, commit clparams.StateVersion
+		extra              string
+		wantErr            string
 	}{
-		{"simultaneous Heze and PQ", forkSlot - 1, clparams.GloasVersion, "", "does not match"},
-		{"skipped Heze", base.SlotsPerEpoch - 1, clparams.GloasVersion, "", "does not match"},
-		{"Gloas parent with exit", base.SlotsPerEpoch - 1, clparams.GloasVersion, "exit", "pre-PQ parent"},
-		{"Heze parent", forkSlot - 1, clparams.HezeVersion, "", ""},
-		{"Heze parent with PQ root", forkSlot - 1, clparams.PQVersion, "", "does not match"},
-		{"validator preregistration", forkSlot - 1, clparams.HezeVersion, "validator", "pre-PQ parent"},
-		{"builder preregistration", forkSlot - 1, clparams.HezeVersion, "builder", "pre-PQ parent"},
-		{"voluntary exit", forkSlot - 1, clparams.HezeVersion, "exit", "pre-PQ parent"},
-		{"first PQ parent", forkSlot, clparams.PQVersion, "", ""},
-		{"first PQ parent with preregistration", forkSlot, clparams.PQVersion, "validator", ""},
-		{"first PQ parent with builder preregistration", forkSlot, clparams.PQVersion, "builder", ""},
-		{"PQ parent with voluntary exit", pqParentBidSlot, clparams.PQVersion, "exit", ""},
-		{"PQ parent with Heze root", forkSlot, clparams.HezeVersion, "", "does not match"},
+		{"simultaneous Heze and PQ", forkSlot - 1, clparams.GloasVersion, clparams.GloasVersion, "", hezeMismatch},
+		{"skipped Heze", base.SlotsPerEpoch - 1, clparams.GloasVersion, clparams.GloasVersion, "", hezeMismatch},
+		{"Gloas parent with exit", base.SlotsPerEpoch - 1, clparams.GloasVersion, clparams.GloasVersion, "exit", "pre-PQ parent"},
+		{"Heze parent", forkSlot - 1, clparams.HezeVersion, clparams.HezeVersion, "", ""},
+		{"Heze parent with PQ root", forkSlot - 1, clparams.HezeVersion, clparams.PQVersion, "", "does not match"},
+		{"validator preregistration", forkSlot - 1, clparams.HezeVersion, clparams.HezeVersion, "validator", "pre-PQ parent"},
+		{"builder preregistration", forkSlot - 1, clparams.HezeVersion, clparams.HezeVersion, "builder", "pre-PQ parent"},
+		{"voluntary exit", forkSlot - 1, clparams.HezeVersion, clparams.HezeVersion, "exit", "pre-PQ parent"},
+		{"first PQ parent", forkSlot, clparams.PQVersion, clparams.PQVersion, "", ""},
+		{"first PQ parent with preregistration", forkSlot, clparams.PQVersion, clparams.PQVersion, "validator", ""},
+		{"first PQ parent with builder preregistration", forkSlot, clparams.PQVersion, clparams.PQVersion, "builder", ""},
+		{"PQ parent with voluntary exit", pqParentBidSlot, clparams.PQVersion, clparams.PQVersion, "exit", ""},
+		{"PQ parent with Heze root", forkSlot, clparams.PQVersion, clparams.HezeVersion, "", "does not match"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base
-			wantParent := clparams.HezeVersion
-			if tc.commit == clparams.GloasVersion {
+			if tc.wantParent == clparams.GloasVersion {
 				cfg.HezeForkEpoch = (tc.slot + 1) / cfg.SlotsPerEpoch
-				wantParent = clparams.GloasVersion
-			} else if tc.slot >= forkSlot {
-				wantParent = clparams.PQVersion
 			}
 			childSlot := max(forkSlot, tc.slot+1)
-			require.Equal(t, wantParent, cfg.GetCurrentStateVersion(tc.slot/cfg.SlotsPerEpoch))
+			require.Equal(t, tc.wantParent, cfg.GetCurrentStateVersion(tc.slot/cfg.SlotsPerEpoch))
 			require.Equal(t, clparams.PQVersion, cfg.GetCurrentStateVersion(childSlot/cfg.SlotsPerEpoch))
 			s := state.New(&cfg)
 			s.SetVersion(clparams.PQVersion)
@@ -178,7 +177,7 @@ func TestProcessParentExecutionPayloadPQFork(t *testing.T) {
 				if tc.wantErr == "" {
 					r.Deposits.Append(&solid.DepositRequest{PubKey: common.Bytes48{3}, Amount: cfg.MinDepositAmount})
 				}
-				if wantParent == clparams.HezeVersion {
+				if tc.wantParent == clparams.HezeVersion {
 					r.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{ValidatorPubkey: common.Bytes48{1}})
 					r.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{BuilderPubkey: common.Bytes48{2}})
 				}
@@ -208,11 +207,6 @@ func TestProcessParentExecutionPayloadPQFork(t *testing.T) {
 			}
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
-				if wantParent == clparams.GloasVersion && tc.extra == "" {
-					hezeRoot, hashErr := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.HezeVersion).HashSSZ()
-					require.NoError(t, hashErr)
-					require.ErrorContains(t, err, fmt.Sprintf("root %v does not match", hezeRoot))
-				}
 				require.False(t, available)
 				require.Zero(t, s.GetLatestBlockHash())
 				require.Zero(t, s.GetValidatorPreregistrations().Len())
