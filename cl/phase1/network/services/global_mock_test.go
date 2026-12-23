@@ -111,8 +111,8 @@ func saveCommitteeGlobals(t testing.TB) {
 }
 
 // withoutDecompressed adapts a (bool, error) verification stub; callbacks then fall back to the compressed signatures.
-func withoutDecompressed(verify func(sigs, msgs, pks [][]byte) (bool, error)) func(sigs, msgs, pks [][]byte) (bool, []bls.Signature, error) {
-	return func(sigs, msgs, pks [][]byte) (bool, []bls.Signature, error) {
+func withoutDecompressed(verify func(sigs, msgs, pks [][]byte) (bool, error)) func(sigs, msgs, pks [][]byte, _ []bls.PublicKey) (bool, []bls.Signature, error) {
+	return func(sigs, msgs, pks [][]byte, _ []bls.PublicKey) (bool, []bls.Signature, error) {
 		valid, err := verify(sigs, msgs, pks)
 		return valid, nil, err
 	}
