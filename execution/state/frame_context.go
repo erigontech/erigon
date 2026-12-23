@@ -38,7 +38,7 @@ type FrameContext struct {
 	MaxCost        uint256.Int
 	journal        *journal
 	undo           journalExtra
-	claims         map[types.FrameClaim]struct{}
+	claims         map[string]struct{}        // keyed by verifier address followed by resolved claim bytes
 	storageOwners  map[frameStorageSlot]uint8 // Charging frame index plus one; zero means no outstanding charge.
 
 	// The signature hash depends only on transaction data and survives frame reverts.
@@ -73,31 +73,33 @@ func (ctx *FrameContext) SigningHash() common.Hash {
 	return common.BytesToHash(h[:length.Hash])
 }
 
+func claimKey(verifier common.Address, claim []byte) string {
+	key := make([]byte, 0, length.Addr+len(claim))
+	key = append(key, verifier[:]...)
+	key = append(key, claim...)
+	return string(key)
+}
+
 // RecordClaim makes a verified claim available to later frames. PROOF frames
 // run first and reject the transaction on failure. No later frame or atomic
 // batch can roll back a claim, so claims need no journal.
-func (ctx *FrameContext) RecordClaim(claim types.FrameClaim) {
+func (ctx *FrameContext) RecordClaim(verifier common.Address, claim []byte) {
 	if ctx.claims == nil {
-		ctx.claims = make(map[types.FrameClaim]struct{})
+		ctx.claims = make(map[string]struct{})
 	}
-	ctx.claims[claim] = struct{}{}
+	ctx.claims[claimKey(verifier, claim)] = struct{}{}
 }
 
-func (ctx *FrameContext) HasClaim(claim types.FrameClaim) bool {
-	_, ok := ctx.claims[claim]
+func (ctx *FrameContext) HasClaim(verifier common.Address, claim []byte) bool {
+	_, ok := ctx.claims[claimKey(verifier, claim)]
 	return ok
 }
 
 // HasSecp256k1TransactionSignature checks for a verified claim over this
 // transaction's 32-byte signature hash under the sender's address key.
 func (ctx *FrameContext) HasSecp256k1TransactionSignature(address common.Address) bool {
-	key := address.Hash()
-	sigHash := ctx.SigningHash()
-	claim := make([]byte, 0, 2+length.Hash+length.Hash)
-	claim = append(claim, length.Hash, length.Hash)
-	claim = append(claim, key[:]...)
-	claim = append(claim, sigHash[:]...)
-	return ctx.HasClaim(types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Claim: string(claim)})
+	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: address.Hash()}
+	return ctx.HasClaim(claim.Verifier, claim.ClaimBytes(ctx.SigningHash()))
 }
 
 // ResetFrameTransientStorage isolates transient storage between transaction frames.

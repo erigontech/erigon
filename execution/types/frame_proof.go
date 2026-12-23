@@ -44,6 +44,9 @@ const (
 	// k and m are byte lengths from MinClaimLen to MaxClaimLen inclusive.
 	MinClaimLen = length.Hash // 32
 	MaxClaimLen = 64
+
+	// StdClaimLen is the encoded length of a claim over a 32-byte key and message.
+	StdClaimLen = 2 + 2*length.Hash
 )
 
 // ClaimLength validates the claim prefix of data and returns the number of
@@ -79,6 +82,12 @@ func isZero(b []byte) bool {
 // of exactly 32 or 40 zero bytes selects the signature hash of the same length;
 // every other message, including all-zero messages of other lengths, is literal.
 func ResolveClaim(data []byte, sigHash40 [SigHash40Size]byte) ([]byte, error) {
+	return resolveClaim(data, func() [SigHash40Size]byte { return sigHash40 })
+}
+
+// resolveClaim resolves a claim, computing the signature hash only when a
+// zero-message substitution needs it.
+func resolveClaim(data []byte, sigHash40 func() [SigHash40Size]byte) ([]byte, error) {
 	end, err := ClaimLength(data)
 	if err != nil {
 		return nil, err
@@ -86,9 +95,10 @@ func ResolveClaim(data []byte, sigHash40 [SigHash40Size]byte) ([]byte, error) {
 	m := int(data[1])
 	start := end - m
 	if (m == length.Hash || m == SigHash40Size) && isZero(data[start:end]) {
+		wide := sigHash40()
 		resolved := make([]byte, end)
 		copy(resolved, data[:start])
-		copy(resolved[start:], sigHash40[:m])
+		copy(resolved[start:], wide[:m])
 		return resolved, nil
 	}
 	return data[:end], nil
@@ -108,32 +118,68 @@ func (frame *Frame) proofParts() (claim, proof []byte, ok bool) {
 	return frame.Data[:end], frame.Data[end:], true
 }
 
-// FrameClaim identifies a verifier and the resolved claim bytes it authorized.
-// The claim bytes are k || m || key || msg with any signature-hash message
-// already substituted.
+// FrameClaim builds and describes a claim over a 32-byte key and message, the
+// common shape used outside tests only for the default secp256k1 signature.
 type FrameClaim struct {
-	Verifier common.Address
-	Claim    string
+	Verifier     common.Address
+	Key, Message common.Hash
 }
 
-// ProofFrame encodes a length-prefixed claim over a 32-byte key and message
+// ProofFrame encodes a length-prefixed claim over the 32-byte key and message
 // followed by a proof. A zero message selects the transaction's signature hash.
-// It is a test and benchmark helper for the common 32-byte claim shape.
 func (claim FrameClaim) ProofFrame(proof []byte, gas uint64) Frame {
-	verifier := common.HexToAddress(claim.Verifier.Hex())
-	data := append([]byte{length.Hash, length.Hash}, []byte(claim.Claim)...)
+	target := claim.Verifier
+	data := make([]byte, 0, StdClaimLen+len(proof))
+	data = append(data, length.Hash, length.Hash)
+	data = append(data, claim.Key[:]...)
+	data = append(data, claim.Message[:]...)
 	data = append(data, proof...)
-	return Frame{Mode: FrameProof, Target: &verifier, Limits: mdgas.MdGas{Execution: gas}, Data: data}
+	return Frame{Mode: FrameProof, Target: &target, Limits: mdgas.MdGas{Execution: gas}, Data: data}
+}
+
+// ProofFrameBytes encodes a length-prefixed claim over a key and message of
+// arbitrary length (each 32..64) followed by a proof.
+func ProofFrameBytes(verifier common.Address, key, msg, proof []byte, gas uint64) Frame {
+	target := verifier
+	data := make([]byte, 0, 2+len(key)+len(msg)+len(proof))
+	data = append(data, byte(len(key)), byte(len(msg)))
+	data = append(data, key...)
+	data = append(data, msg...)
+	data = append(data, proof...)
+	return Frame{Mode: FrameProof, Target: &target, Limits: mdgas.MdGas{Execution: gas}, Data: data}
+}
+
+// ClaimBytesRaw returns the length-prefixed claim bytes for a key and message.
+func ClaimBytesRaw(key, msg []byte) []byte {
+	data := make([]byte, 0, 2+len(key)+len(msg))
+	data = append(data, byte(len(key)), byte(len(msg)))
+	data = append(data, key...)
+	data = append(data, msg...)
+	return data
+}
+
+// ClaimBytes returns the resolved claim bytes for a 32-byte key and message:
+// a zero message resolves to the 32-byte signature hash.
+func (claim FrameClaim) ClaimBytes(sigHash common.Hash) []byte {
+	msg := claim.Message
+	if msg == (common.Hash{}) {
+		msg = sigHash
+	}
+	data := make([]byte, 0, StdClaimLen)
+	data = append(data, length.Hash, length.Hash)
+	data = append(data, claim.Key[:]...)
+	data = append(data, msg[:]...)
+	return data
 }
 
 // Claim resolves a proof frame's claim against the 40-byte signature hash and
 // returns the verifier and the resolved claim bytes a later HASCLAIM can match.
-func (frame *Frame) Claim(sender common.Address, sigHash40 [SigHash40Size]byte) (FrameClaim, error) {
-	resolved, err := ResolveClaim(frame.Data, sigHash40)
+func (frame *Frame) Claim(sender common.Address, sigHash40 [SigHash40Size]byte) (verifier common.Address, claim []byte, err error) {
+	claim, err = ResolveClaim(frame.Data, sigHash40)
 	if err != nil {
-		return FrameClaim{}, err
+		return common.Address{}, nil, err
 	}
-	return FrameClaim{Verifier: frame.ResolvedTarget(sender), Claim: string(resolved)}, nil
+	return frame.ResolvedTarget(sender), claim, nil
 }
 
 // IsProtocolVerifier reports whether addr names a native proof verifier.
@@ -152,11 +198,17 @@ func frameVerifier(addr accounts.Address) (gas uint64, verify func(claim, proof 
 	return 0, nil
 }
 
-// Contract witnesses can change the transaction ID while the inputs to native verification stay the same.
+// A cached native proof is keyed by its verifier, its resolved claim bytes, and
+// the hash of its proof. A contract proof's witness change alters the
+// transaction ID but not this key, so a cache hit avoids re-verification.
 type nativeProofKey struct {
 	verifier  accounts.Address
 	claim     string
 	proofHash common.Hash
+}
+
+func (k nativeProofKey) matches(verifier accounts.Address, claim []byte, proofHash common.Hash) bool {
+	return k.verifier == verifier && k.proofHash == proofHash && k.claim == string(claim)
 }
 
 func (tx *FrameTransaction) validateProtocolProofs() error {
@@ -187,13 +239,13 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 		if f.Limits.Execution < params.WarmStorageReadCostEIP2929+cost {
 			return fmt.Errorf("verification frame %d failed: insufficient execution gas for native proof", i)
 		}
-		claim, err := ResolveClaim(f.Data, sigHash40())
+		claim, err := resolveClaim(f.Data, sigHash40)
 		if err != nil {
 			return fmt.Errorf("verification frame %d failed: %w", i, err)
 		}
 		proof := f.Data[len(claim):]
-		key := nativeProofKey{resolved, string(claim), crypto.Keccak256Hash(proof)}
-		if updated == nil && matched < len(cached) && cached[matched] == key {
+		proofHash := crypto.Keccak256Hash(proof)
+		if updated == nil && matched < len(cached) && cached[matched].matches(resolved, claim, proofHash) {
 			matched++
 			continue
 		}
@@ -204,7 +256,7 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 			// Concurrent validation can still read the old cache. Keep its matching prefix in the replacement.
 			updated = slices.Clone(cached[:matched])
 		}
-		updated = append(updated, key)
+		updated = append(updated, nativeProofKey{resolved, string(claim), proofHash})
 	}
 	if updated != nil {
 		tx.verifiedProofs.Store(new(updated))

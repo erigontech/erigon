@@ -170,7 +170,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		}()
 	}
 	if frame.Mode == types.FrameProof {
-		claim, err := frame.Claim(tx.SenderAddress, ctx.SigHash40())
+		verifier, claim, err := frame.Claim(tx.SenderAddress, ctx.SigHash40())
 		if err != nil {
 			return nil, 0, err
 		}
@@ -188,7 +188,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 				return nil, 0, err
 			}
 		}
-		ctx.RecordClaim(claim)
+		ctx.RecordClaim(verifier, claim)
 		return nil, 0, nil // A successful proof spends its full execution budget.
 	}
 	if !evm.chargeFrameAccess(target, &gas) {

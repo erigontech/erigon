@@ -149,7 +149,7 @@ func hasClaim(ctx *state.FrameContext, mem *Memory, verifier, offset, length *ui
 	if err != nil {
 		return false
 	}
-	return ctx.HasClaim(types.FrameClaim{Verifier: common.Address(verifier.Bytes20()), Claim: string(resolved)})
+	return ctx.HasClaim(common.Address(verifier.Bytes20()), resolved)
 }
 
 func frameDataAt(frames []types.Frame, index *uint256.Int) ([]byte, error) {
