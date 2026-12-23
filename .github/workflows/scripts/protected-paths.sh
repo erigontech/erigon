@@ -3,8 +3,7 @@
 # changes CI, agent instructions or security files, and remove its workflow runs
 # that wait for approval. Reads the pull request only through the API.
 #
-# Inputs (env): REPO, PR, AUTHOR, BASE_SHA, HEAD_SHA, HEAD_REPO_ID, RUNNER_TEMP,
-# NOTIFICATION_TEAM (optional, e.g. "erigontech/<team>").
+# Inputs (env): REPO, PR, AUTHOR, BASE_SHA, HEAD_SHA, HEAD_REPO_ID, RUNNER_TEMP, GITHUB_OUTPUT
 # Test: bash .github/workflows/scripts/protected-paths.test.sh
 set -euo pipefail
 
@@ -57,46 +56,22 @@ if [ ! -s "$tmp/hits.txt" ]; then
   exit 0
 fi
 
-# A separate assignment, so that a failed request stops the script.
-pr_state=$(gh api "repos/$REPO/pulls/$PR" --jq '"\(.state) \(.locked)"')
-read -r state locked <<<"$pr_state"
-
-# A comment on the pull request starts review-event runs of the fork's workflows,
-# also after the cleanup below. A locked conversation accepts comments only from
-# users with write access.
+# A failed state lookup or close must not leave workflow runs waiting for approval.
 failed=0
-if [ "$locked" != true ]; then
-  if gh api -X PUT "repos/$REPO/issues/$PR/lock" -f lock_reason=resolved; then
-    locked=true
-  else
-    echo "::error::could not lock pull request $PR"
-    failed=1
+state=unknown
+if pr_state=$(gh api "repos/$REPO/pulls/$PR" --jq '"\(.state) \(.locked)"'); then
+  read -r state locked <<<"$pr_state"
+  if [ "$locked" != true ]; then
+    gh api -X PUT "repos/$REPO/issues/$PR/lock" -f lock_reason=resolved \
+      || { echo "::error::could not lock pull request $PR"; failed=1; }
   fi
-fi
-
-if [ "$state" = open ]; then
-  gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null
-  result=closed
-  [ "$locked" = true ] && result="closed and locked"
-  {
-    echo "This pull request changes files that only team members may change:"
-    echo
-    head -n 20 "$tmp/hits.txt" | cut -c 1-200 | tr '`' "'" \
-      | while IFS= read -r f; do echo "- \`$f\`"; done
-    echo
-    echo "Such changes require an issue first and can be done only by team members, so this pull request is $result automatically."
-    if [ "$file_count" -ge "$COMPARE_FILE_LIMIT" ] || grep -q '^\.github/' "$tmp/hits.txt"; then
-      echo
-      echo "Workflow runs of this pull request use its changed workflows and must not be approved."
-    fi
-    if [ -n "${NOTIFICATION_TEAM:-}" ]; then
-      echo
-      echo "cc @${NOTIFICATION_TEAM#@}"
-    fi
-  } >"$tmp/comment.md"
-  # The notification must not block the cleanup below.
-  gh pr comment "$PR" --repo "$REPO" --body-file "$tmp/comment.md" \
-    || echo "::warning::could not comment on pull request $PR"
+  if [ "$state" = open ]; then
+    gh api -X PATCH "repos/$REPO/pulls/$PR" -f state=closed >/dev/null \
+      || { echo "::error::could not close pull request $PR"; failed=1; }
+  fi
+else
+  echo "::error::could not read pull request $PR"
+  failed=1
 fi
 
 # GitHub creates runs asynchronously, so runs of earlier events, such as this one
@@ -130,4 +105,7 @@ while read -r id status conclusion <&3; do
     gh api -X POST "repos/$REPO/actions/runs/$id/force-cancel" || { echo "::error::could not cancel run $id"; failed=1; }
   fi
 done 3<"$tmp/runs.txt"
+if [ "$state" = open ]; then
+  echo "notify=true" >>"$GITHUB_OUTPUT"
+fi
 exit "$failed"

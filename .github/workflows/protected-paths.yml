@@ -32,6 +32,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Close if protected paths change
+        id: protect
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -40,6 +41,26 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
-          # Repository variable, e.g. "erigontech/<team>"; no mention when it is unset.
-          NOTIFICATION_TEAM: ${{ vars.NOTIFICATION_TEAM }}
         run: bash .github/workflows/scripts/protected-paths.sh
+
+      - name: Send protected paths notification
+        if: failure() || steps.protect.outputs.notify == 'true'
+        env:
+          NOTIFICATION_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          STATUS: ${{ job.status }}
+        run: |
+          if [ -z "${NOTIFICATION_WEBHOOK:-}" ]; then
+            echo "::warning::Notification service not configured. Skipping alert."
+            exit 0
+          fi
+          if [ "$STATUS" = success ]; then
+            title=":warning: **Protected paths** — pull request closed and locked."
+          else
+            title=":x: **Protected paths check failed** — review the pull request and its workflow runs."
+          fi
+          printf -v msg '%s\nPull request: %s\nRun: %s' "$title" "$PR_URL" "$RUN_URL"
+          payload=$(jq -n --arg content "$msg" '{content: $content}')
+          curl -sf --max-time 10 -o /dev/null -H "Content-Type: application/json" -d "$payload" "$NOTIFICATION_WEBHOOK" \
+            || { echo "::error::Could not send protected paths notification."; exit 1; }
