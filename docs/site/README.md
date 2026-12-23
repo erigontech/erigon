@@ -16,7 +16,7 @@ npm run typecheck # TypeScript check without emit
 
 ## Deployment
 
-Deployment is handled automatically by the `docs-deploy.yml` workflow, which lives on the release branches and publishes only from the one named by the `DOCS_DEPLOY_BRANCH` repository variable — every other ref builds and skips. The workflow is intentionally not present on `main`. Do not use manual `yarn deploy` — it is not configured for this site.
+Deployment is handled automatically by the `docs-deploy.yml` workflow, which lives on the release branches and publishes only from the one named by the `DOCS_DEPLOY_BRANCH` repository variable — on every other ref the job is skipped, so nothing is built. The workflow is intentionally not present on `main`. Do not use manual `yarn deploy` — it is not configured for this site.
 
 ### Cutting over to a new branch
 
