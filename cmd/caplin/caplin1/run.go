@@ -441,6 +441,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		defer traffic.Stop()
 		pubsubTracer = traffic
 	}
+	if config.AcceptAttesterSlashings {
+		forkChoice.AcceptAttesterSlashings()
+	}
 	if config.EnableFastConfirmation {
 		forkChoice.EnableFastConfirmation(state.CurrentJustifiedCheckpoint())
 	}

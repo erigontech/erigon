@@ -57,8 +57,11 @@ func RegisterGossipServices(
 	add(gossip.RegisterGossipService(gm, syncContributionService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion), gossip.WithEndVersion(clparams.IzarVersion)))
 	add(gossip.RegisterGossipService(gm, aggregateAndProofService, stallWaitReady, gossip.WithEndVersion(clparams.IzarVersion), withAggregateAndProofRateLimiter(beaconCfg)))
 	add(gossip.RegisterGossipService(gm, syncCommitteeMessagesService, waitReady, gossip.WithBeginVersion(clparams.AltairVersion), gossip.WithEndVersion(clparams.IzarVersion), withSyncCommitteeMessageRateLimiter(beaconCfg)))
-	// Attester slashings keep a per-peer limiter: their signatures are verified under the fork-choice write lock.
-	add(gossip.RegisterGossipService(gm, attesterSlashingService, waitReady, withRateLimiterByPeer(2, 8)))
+	// Attester slashings keep a per-peer limiter: the fork-choice store verifies their signatures one slashing at a time.
+	acceptsAttesterSlashings := func(peer.ID, *pubsub.Message, clparams.StateVersion) bool {
+		return !forkChoiceReader.RejectsAttesterSlashings(forkChoiceReader.Slot())
+	}
+	add(gossip.RegisterGossipService(gm, attesterSlashingService, gossip.ConditionFunc(acceptsAttesterSlashings), waitReady, withRateLimiterByPeer(2, 8)))
 	add(gossip.RegisterGossipService(gm, voluntaryExitService, waitReady, gossip.WithEndVersion(clparams.IzarVersion)))
 	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady, gossip.WithBeginVersion(clparams.CapellaVersion), gossip.WithEndVersion(clparams.IzarVersion)))
 	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady))

@@ -33,7 +33,24 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
+var ErrAttesterSlashingsDisabled = errors.New("attester slashings are disabled by EIP-8560")
+
 var ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
+
+// AcceptAttesterSlashings turns off EIP-8560 enforcement. It must be called before the store is used.
+func (f *ForkChoiceStore) AcceptAttesterSlashings() {
+	f.acceptAttesterSlashings = true
+}
+
+// RejectsAttesterSlashings reports whether EIP-8560 is enforced at slot. A block passes its own slot, a slashing
+// outside a block passes the store slot.
+func (f *ForkChoiceStore) RejectsAttesterSlashings(slot uint64) bool {
+	return !f.acceptAttesterSlashings && f.beaconCfg.AttesterSlashingsDisabled(slot)
+}
+
+func HasAttesterSlashings(block *cltypes.BeaconBlock) bool {
+	return block.Body.AttesterSlashings != nil && block.Body.AttesterSlashings.Len() > 0
+}
 
 // OnAttesterSlashing ignores an already known slashing without validating it, unless validateKnown is set.
 func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test, validateKnown bool) error {
@@ -334,6 +351,10 @@ func anySlashableIndex(s *state.CachingBeaconState, indices []uint64) (bool, err
 }
 
 func (f *ForkChoiceStore) recordAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, intersection []uint64, anySlashed, fromBlock bool) error {
+	// The store can enter Gloas after the caller checked its slot.
+	if !fromBlock && f.RejectsAttesterSlashings(f.Slot()) {
+		return ErrAttesterSlashingsDisabled
+	}
 	seen := f.allAttesterSlashingIndicesSeen(intersection)
 	for _, index := range intersection {
 		if !f.isUnequivocating(index) {
