@@ -249,14 +249,16 @@ func TestForkDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
 
 func TestPreDenebDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
 	for _, tc := range []struct {
-		version                         clparams.StateVersion
-		syncCommittee, blsChange, blobs bool
+		version                  clparams.StateVersion
+		syncCommittee, blsChange bool
+		blobSubnets              int
 	}{
-		{clparams.Phase0Version, false, false, false},
-		{clparams.AltairVersion, true, false, false},
-		{clparams.BellatrixVersion, true, false, false},
-		{clparams.CapellaVersion, true, true, false},
-		{clparams.DenebVersion, true, true, true},
+		{clparams.Phase0Version, false, false, 0},
+		{clparams.AltairVersion, true, false, 0},
+		{clparams.BellatrixVersion, true, false, 0},
+		{clparams.CapellaVersion, true, true, 0},
+		{clparams.DenebVersion, true, true, 6},
+		{clparams.ElectraVersion, true, true, 9},
 	} {
 		t.Run(tc.version.String(), func(t *testing.T) {
 			h := newForkTopicsHarness(t, tc.version, (topicTestFuluEpoch-5)*topicTestSlots, true)
@@ -264,7 +266,7 @@ func TestPreDenebDigestsSubscribeOnlyTheirForkTopics(t *testing.T) {
 			require.Equal(t, tc.syncCommittee, slices.Contains(names, clgossip.TopicNameSyncCommitteeContributionAndProof))
 			require.Equal(t, tc.syncCommittee, slices.Contains(names, clgossip.TopicNameSyncCommittee(0)))
 			require.Equal(t, tc.blsChange, slices.Contains(names, clgossip.TopicNameBlsToExecutionChange))
-			require.Equal(t, tc.blobs, countPrefix(names, "blob_sidecar_") > 0)
+			require.Equal(t, tc.blobSubnets, countPrefix(names, "blob_sidecar_"))
 			require.Contains(t, names, clgossip.TopicNameBeaconBlock)
 		})
 	}

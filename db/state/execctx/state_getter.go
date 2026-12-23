@@ -86,7 +86,9 @@ func (g *stateGetter) StepsInFiles(entitySet ...kv.Domain) kv.Step {
 // are ignored and the value is read from tx instead.
 // The queried domains must remain unchanged in memory while the getter is in use.
 func (sd *SharedDomains) AsSnapshotGetter(tx kv.TemporalTx) kv.TemporalGetter {
-	return &snapshotGetter{sd: sd, TemporalGetter: NewCachedTemporalTxStateGetter(tx, sd.stateCache)}
+	g := NewCachedTemporalTxStateGetter(tx, sd.stateCache)
+	g.view = sd.withFillsSwitch(g.view)
+	return &snapshotGetter{sd: sd, TemporalGetter: g}
 }
 
 type snapshotGetter struct {

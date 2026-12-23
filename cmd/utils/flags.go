@@ -1658,7 +1658,11 @@ func setDataDir(ctx *cli.Command, cfg *nodecfg.Config) error {
 
 	cfg.Dirs.Log = logging.LogDirPath(ctx)
 
-	cfg.MdbxPageSize = flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	pageSize, err := flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	if err != nil {
+		return err
+	}
+	cfg.MdbxPageSize = pageSize
 	if err := cfg.MdbxDBSizeLimit.UnmarshalText([]byte(ctx.String(DbSizeLimitFlag.Name))); err != nil {
 		return fmt.Errorf("failed to parse --%s: %w", DbSizeLimitFlag.Name, err)
 	}
@@ -1691,7 +1695,8 @@ func setDataDirCobra(f *pflag.FlagSet, cfg *nodecfg.Config) {
 	}
 }
 
-func setGPO(ctx *cli.Command, cfg *gaspricecfg.Config) {
+// SetGPO applies the --gpo.* flags to cfg.
+func SetGPO(ctx *cli.Command, cfg *gaspricecfg.Config) {
 	if ctx.IsSet(GpoBlocksFlag.Name) {
 		cfg.Blocks = ctx.Int(GpoBlocksFlag.Name)
 	}
@@ -2195,7 +2200,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	nodeConfig.Http.Snap = cfg.Snapshot
 
 	setEtherbase(ctx, cfg)
-	setGPO(ctx, &cfg.GPO)
+	SetGPO(ctx, &cfg.GPO)
 
 	setTxPool(ctx, nodeConfig.Dirs.TxPool, cfg)
 	setShutter(ctx, chain, nodeConfig, cfg)

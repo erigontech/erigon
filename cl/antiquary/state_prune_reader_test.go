@@ -115,13 +115,17 @@ func TestPruneStateHistoricalReadsServedFromSegments(t *testing.T) {
 	midRootBefore := env.readRoot(t, ctx, midSlot)
 	require.Equal(t, stateRootOf(t, blocks, headSlot), env.readRoot(t, ctx, headSlot))
 
-	// The fixture chain starts past slot 0, so the dense root tables have no
-	// rows outside the transitioned window and would refuse to freeze. Backfill
-	// synthetic roots (never read back: history reads stay within the window)
-	// to make the whole [0, boundary) range freezable, as it is in production.
+	// The fixture chain starts past slot 0, so the dense root tables and the
+	// epoch-start randao mix rows have no rows outside the transitioned window
+	// and would refuse to freeze. Backfill synthetic rows (never read back:
+	// history reads stay within the window) to make the whole [0, boundary)
+	// range freezable, as it is in production.
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		for _, table := range []string{kv.BlockRoot, kv.StateRoot} {
+		for _, table := range []string{kv.BlockRoot, kv.StateRoot, kv.RandaoMixes} {
 			for slot := range boundary {
+				if table == kv.RandaoMixes && slot%clparams.MainnetBeaconConfig.SlotsPerEpoch != 0 {
+					continue
+				}
 				key := base_encoding.Encode64ToBytes4(slot)
 				v, err := tx.GetOne(table, key)
 				if err != nil {
@@ -141,7 +145,7 @@ func TestPruneStateHistoricalReadsServedFromSegments(t *testing.T) {
 
 	require.NoError(t, stateSn.DumpCaplinState(ctx, boundary, statePruneTestFileSlots, 0, dirs, 1, log.LvlDebug, log.New()))
 	require.NoError(t, stateSn.OpenFolder())
-	for _, table := range []string{kv.SlotData, kv.BalancesDump, kv.BlockRoot} {
+	for _, table := range []string{kv.SlotData, kv.BalancesDump, kv.BlockRoot, kv.RandaoMixes} {
 		require.Equal(t, boundary, stateSn.ContiguousCoverageEnd(table))
 	}
 
@@ -319,6 +323,8 @@ func TestPruneStateBuildersReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 	defer compressor.Close()
 
 	expected := make(map[uint64][]byte, len(targets))
+	var slotDataRow bytes.Buffer
+	require.NoError(t, (&state_accessors.SlotData{Version: clparams.BellatrixVersion, Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}}).Serialize(&slotDataRow))
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		previous := newBuildersList()
 		current := []cltypes.Builder{{Balance: 1}, {Balance: 2}}
@@ -340,8 +346,13 @@ func TestPruneStateBuildersReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 			if err := tx.Put(kv.Builders, key, row.Bytes()); err != nil {
 				return err
 			}
-			if err := tx.Put(kv.SlotData, key, []byte{1}); err != nil {
+			if err := tx.Put(kv.SlotData, key, slotDataRow.Bytes()); err != nil {
 				return err
+			}
+			if slot%clparams.MainnetBeaconConfig.SlotsPerEpoch == 0 {
+				if err := tx.Put(kv.ValidatorEffectiveBalance, key, []byte{1}); err != nil {
+					return err
+				}
 			}
 			if slices.Contains(targets, slot) {
 				encoded, err := post.EncodeSSZ(nil)
@@ -455,6 +466,7 @@ func TestPrunePQRegistrationsReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 		}},
 	}
 	expected := make(map[uint64][]byte, len(targets))
+	previousRow := base_encoding.PQRegistrationsNoPreviousRow
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		cur := newLists()
 		cur.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes80{1}})
@@ -472,15 +484,16 @@ func TestPrunePQRegistrationsReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 			}
 			var row []byte
 			if slot == 0 || slot == dump {
-				row = append([]byte{base_encoding.PQRegistrationsRowFull}, compressor.EncodeAll(post, nil)...)
+				row = append(base_encoding.AppendPQRegistrationsRowHeader(nil, base_encoding.PQRegistrationsRowFull, previousRow), compressor.EncodeAll(post, nil)...)
 			} else {
-				diff, err := state_accessors.EncodePQRegistrationsDiff(prev, cur)
+				diff, err := base_encoding.EncodePQRegistrationsDiff(prev, cur)
 				require.NoError(t, err)
-				row = append([]byte{base_encoding.PQRegistrationsRowDiff}, compressor.EncodeAll(diff, nil)...)
+				row = append(base_encoding.AppendPQRegistrationsRowHeader(nil, base_encoding.PQRegistrationsRowDiff, previousRow), compressor.EncodeAll(diff, nil)...)
 			}
 			if err := tx.Put(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot), row); err != nil {
 				return err
 			}
+			previousRow = slot
 		}
 		return nil
 	}))
@@ -516,4 +529,76 @@ func TestPrunePQRegistrationsReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 	for _, target := range targets {
 		require.Equal(t, expected[target], readLists(stateSn, target), "slot %d", target)
 	}
+	tx, err := db.BeginRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	view := stateSn.View()
+	defer view.Close()
+	getter := state_accessors.GetValFnTxAndSnapshot(tx, view)
+	for slot, want := range map[uint64]uint64{1_999: 1_700, 2_049: 1_700, 2_050: 2_050, 2_060: 2_050, dump: dump} {
+		got, err := lastPQRegistrationsRowSlot(getter, slot)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "slot %d", slot)
+	}
+}
+
+func TestSeedPQRegistrationsFindsRowOnlyInSnapshot(t *testing.T) {
+	ctx := context.Background()
+	fixture := tests.GetGloasFixture("empty_epoch_transition", false, 0)
+	fixture.Config.HezeForkEpoch = 0
+	cfg := fixture.Config
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	dump := uint64(clparams.SlotsPerDump)
+	const diffSlot, snapshotBoundary, scanned = uint64(1_700), uint64(2_000), uint64(2_010)
+	compressor, err := zstd.NewWriter(nil)
+	require.NoError(t, err)
+	defer compressor.Close()
+
+	empty := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	full, err := empty.EncodeSSZ(nil)
+	require.NoError(t, err)
+	changed := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
+	changed.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 7, PQData: common.Bytes80{1}})
+	diff, err := base_encoding.EncodePQRegistrationsDiff(empty, changed)
+	require.NoError(t, err)
+	row := func(kind byte, prev uint64, payload []byte) []byte {
+		return append(base_encoding.AppendPQRegistrationsRowHeader(nil, kind, prev), compressor.EncodeAll(payload, nil)...)
+	}
+	rows := []struct {
+		slot uint64
+		row  []byte
+	}{
+		{0, row(base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow, full)},
+		{dump, row(base_encoding.PQRegistrationsRowFull, 0, full)},
+		{diffSlot, row(base_encoding.PQRegistrationsRowDiff, dump, diff)},
+	}
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		for _, r := range rows {
+			if err := tx.Put(kv.PQRegistrations, base_encoding.Encode64ToBytes4(r.slot), r.row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	dirs := datadir.New(t.TempDir())
+	stateSn := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(db, cfg), log.New())
+	t.Cleanup(stateSn.Close)
+	require.NoError(t, stateSn.DumpCaplinState(ctx, snapshotBoundary, statePruneTestFileSlots, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.NoError(t, stateSn.OpenFolder())
+	require.Equal(t, snapshotBoundary, stateSn.ContiguousCoverageEnd(kv.PQRegistrations))
+	_, err = pruneStateTables(ctx, db, stateSn.TypeNames(), stateSn.ContiguousCoverageEnd, 0, 1000, log.New())
+	require.NoError(t, err)
+	require.Empty(t, tableSlots(t, db, kv.PQRegistrations))
+
+	a := NewAntiquary(ctx, nil, nil, nil, cfg, dirs, nil, db, stateSn, nil, nil, nil, log.New(), true, true, true, false, nil)
+	a.currentState = fixture.PreState
+	a.stateScannedThrough = scanned
+	collector := newBeaconStatesCollector(cfg, dirs.Tmp, log.New())
+	defer collector.close()
+	tx, err := db.BeginRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, a.seedPQRegistrations(tx, collector))
+	require.Equal(t, diffSlot, collector.lastPQRowSlot)
 }

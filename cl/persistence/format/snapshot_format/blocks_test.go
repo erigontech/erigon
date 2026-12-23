@@ -373,7 +373,7 @@ func TestReadBlockHeaderForIntegrityAcceptsLegacyFlushedFrame(t *testing.T) {
 		{name: "last block without checksum", frame: lastBlockWithoutChecksum, wantErr: "zstd frame"},
 		{name: "block truncated", frame: truncatedBlock, wantErr: "zstd frame"},
 		{name: "payload truncated", frame: flushed(raw.Bytes()[:len(raw.Bytes())-1]), wantErr: "unexpected EOF"},
-		{name: "checksum mismatch", frame: checksumMismatch, wantErr: "zstd frame"},
+		{name: "checksum mismatch", frame: checksumMismatch, wantErr: zstd.ErrCRCMismatch.Error()},
 		{name: "extra decoded bytes", frame: flushed(append(raw.Bytes(), 0)), wantErr: "zstd frame has trailing data"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

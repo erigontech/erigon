@@ -974,7 +974,7 @@ func (d *Domain) collate(ctx context.Context, step kv.Step, txFrom, txTo uint64,
 
 	coll.valuesPath = d.kvNewFilePath(step, step+1)
 	if coll.valuesComp, err = seg.NewCompressor(ctx, d.FilenameBase+".domain.collate", coll.valuesPath, d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger); err != nil {
-		return Collation{}, fmt.Errorf("create %s values compressor: %w", d.FilenameBase, err)
+		return coll, fmt.Errorf("create %s values compressor: %w", d.FilenameBase, err)
 	}
 
 	// Don't use `d.compress` config in collate. Because collat+build must be very-very fast (to keep db small).
@@ -983,7 +983,7 @@ func (d *Domain) collate(ctx context.Context, step kv.Step, txFrom, txTo uint64,
 
 	valsCursor, err := roTx.Cursor(d.ValuesTable)
 	if err != nil {
-		return Collation{}, fmt.Errorf("create %s values cursor: %w", d.FilenameBase, err)
+		return coll, fmt.Errorf("create %s values cursor: %w", d.FilenameBase, err)
 	}
 	defer valsCursor.Close()
 	for k, v, err := valsCursor.Seek(valsKey(nil, nil, step)); k != nil; k, v, err = valsCursor.Next() {

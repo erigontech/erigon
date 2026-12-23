@@ -58,10 +58,6 @@ func BenchOtsGetBlockTransactions(erigonURL, gethURL string, needCompare, visitA
 			var b OtsBlockTransactions
 			res = reqGen.Erigon("ots_getBlockTransactions", reqGen.otsGetBlockTransactions(bn, pageCount, 10), &b)
 
-			if len(b.Result.FullBlock.Transactions) < 1 || !visitAllPages {
-				pageEnded = true
-			}
-
 			if !needCompare {
 				resultsCh <- res
 			}
@@ -74,6 +70,14 @@ func BenchOtsGetBlockTransactions(erigonURL, gethURL string, needCompare, visitA
 				return fmt.Errorf("error retrieving transactions of block (Erigon): %d %s", b.Error.Code, b.Error.Message)
 			}
 
+			if b.Result == nil || b.Result.FullBlock == nil {
+				return fmt.Errorf("missing transactions of block (Erigon) %d", bn)
+			}
+
+			if len(b.Result.FullBlock.Transactions) < 1 || !visitAllPages {
+				pageEnded = true
+			}
+
 			if needCompare {
 				var bg OtsBlockTransactions
 				res = reqGen.Geth("ots_getBlockTransactions", reqGen.otsGetBlockTransactions(bn, pageCount, 10), &bg)
@@ -83,11 +87,13 @@ func BenchOtsGetBlockTransactions(erigonURL, gethURL string, needCompare, visitA
 				if bg.Error != nil {
 					return fmt.Errorf("error retrieving block (geth): %d %s", bg.Error.Code, bg.Error.Message)
 				}
+				if bg.Result == nil || bg.Result.FullBlock == nil {
+					return fmt.Errorf("missing transactions of block (geth) %d", bn)
+				}
 				if !compareBlockTransactions(&b, &bg) {
 					if rec != nil {
 						fmt.Fprintf(rec, "Block difference for block=%d\n", bn)
 						rec.Flush()
-						continue
 					} else {
 						return fmt.Errorf("block %d has different fields", bn)
 					}
