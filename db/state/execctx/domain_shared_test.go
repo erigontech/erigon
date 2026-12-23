@@ -794,8 +794,9 @@ func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
 	}
 	sd.SetChangesetAccumulator(nil)
 	close(out)
-	require.NoError(t, <-calculated)
-	require.NoError(t, <-flushed)
+	calcErr, flushErr := <-calculated, <-flushed
+	require.NoError(t, calcErr)
+	require.NoError(t, flushErr)
 	require.Positive(t, handedOff)
 	require.Positive(t, commitmentHandedOff)
 
