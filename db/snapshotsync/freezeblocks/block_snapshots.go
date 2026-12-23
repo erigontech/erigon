@@ -1388,9 +1388,16 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		failed := false
 		var j int
 
-		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(_, tv []byte) error {
+		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(tk, tv []byte) error {
 			tx := j
 			j++
+			// The walk is positioned by a seek, so a body whose rows are gone
+			// would otherwise be dumped with whichever transactions survive
+			// above the hole - and a segment keeps them.
+			if want := body.BaseTxnID.At(tx); len(tk) < 8 || binary.BigEndian.Uint64(tk) != want {
+				failed = true
+				return fmt.Errorf("%w: block %d asked for txnID %d, got %x", rawdb.ErrTxnRangeDisplaced, blockNum, want, tk)
+			}
 
 			parsers.Go(func() error {
 				valueBuf, err := parse(tv, valueBufs[tx%workers], senders, tx)

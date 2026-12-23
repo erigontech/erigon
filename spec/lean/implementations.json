@@ -373,6 +373,72 @@
     "evidence": "unmeasured"
   },
   {
+    "file": "db/rawdb/accessors_chain.go",
+    "decl": "AppendCanonicalTxNums",
+    "rules": [
+      "Coordinates.a_dense_bound_is_short_by_the_orphaned_span",
+      "Coordinates.anchorAfter",
+      "Coordinates.denseEnd"
+    ],
+    "hash": "c3744292be73bc43",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/rawdb/accessors_chain.go",
+    "decl": "ReadRawBody",
+    "rules": [
+      "Coordinates.assignedTo",
+      "Coordinates.walking_past_a_hole_reads_another_block"
+    ],
+    "hash": "2ac013a5544b29d0",
+    "evidence": "untested"
+  },
+  {
+    "file": "db/rawdb/accessors_chain.go",
+    "decl": "TruncateEthTxPastBlock",
+    "rules": [
+      "Coordinates.a_dense_bound_is_short_by_the_orphaned_span",
+      "Coordinates.anchorAfter",
+      "Coordinates.denseEnd"
+    ],
+    "hash": "b2705fb0951b560e",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/rawdb/accessors_chain.go",
+    "decl": "WriteBody",
+    "rules": [
+      "Coordinates.Assigned",
+      "Coordinates.Resupplied",
+      "Coordinates.an_identifier_does_not_survive_an_unwind",
+      "Coordinates.idOf"
+    ],
+    "hash": "11b01207b61e8011",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/rawdb/accessors_chain.go",
+    "decl": "WriteRawBody",
+    "rules": [
+      "Coordinates.Assigned",
+      "Coordinates.Resupplied",
+      "Coordinates.an_identifier_does_not_survive_an_unwind",
+      "Coordinates.idOf"
+    ],
+    "hash": "96a095fd7629e077",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/rawdb/accessors_chain.go",
+    "decl": "canonicalTransactions",
+    "rules": [
+      "Coordinates.assignedTo",
+      "Coordinates.walking_past_a_hole_reads_another_block"
+    ],
+    "hash": "a7db4008ba511e19",
+    "evidence": "exercised"
+  },
+  {
     "file": "db/snapshotsync/canonical_view.go",
     "decl": "CanonicalSlot",
     "rules": [
@@ -575,6 +641,16 @@
       "Coordinates.properSubsetOf"
     ],
     "hash": "d9f097939ff67efd",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/snapshotsync/freezeblocks/block_snapshots.go",
+    "decl": "DumpTxs",
+    "rules": [
+      "Coordinates.assignedTo",
+      "Coordinates.walking_past_a_hole_reads_another_block"
+    ],
+    "hash": "0b53de42e3e36dac",
     "evidence": "exercised"
   },
   {
@@ -1100,6 +1176,16 @@
       "Coordinates.modes_c_and_d_cut_coverage_into_a_step"
     ],
     "hash": "ccbbd728ca39350c",
+    "evidence": "exercised"
+  },
+  {
+    "file": "execution/stagedsync/rawdbreset/reset_stages.go",
+    "decl": "FillDBFromSnapshots",
+    "rules": [
+      "Coordinates.seedFromFiles",
+      "Coordinates.the_setup_seeding_cannot_repair_an_unwound_anchor"
+    ],
+    "hash": "40ba5c91df551686",
     "evidence": "exercised"
   },
   {

@@ -260,6 +260,86 @@ rule about them restated the bound as a hypothesis and any new rule could forget
 to. A constraint the type enforces cannot be forgotten by the next statement
 written against it.
 
+## The two counters over a block's transactions
+
+A stored transaction is reached by a **txnID**; the aggregator counts in
+**txNum**. They are two counters, not one, and the code says so in three places
+worth reading together.
+
+`WriteBody` takes a block's identifiers with `IncrementSequence`, so a txnID is
+handed out once and the sequence only rises. `AppendCanonicalTxNums` computes
+txNums instead as a running total of each canonical body's transaction count,
+seeded from the previous block's — a dense count that knows nothing of what a
+block outside the canonical chain took. `TestBodiesUnwind` pins both halves at
+once: after `MakeBodiesNonCanonical` the sequence is asserted still at its
+pre-unwind value while the txNums have come back down.
+
+So a block that stops being canonical keeps the identifiers it was given, and
+the dense count closes the gap up. `TestRawTransactionsRangeExcludesForeignTxns`
+is that state written out by hand — a side body at base 2 and a canonical body
+at base 5 for the same height — and it pins that the canonical read follows the
+body's own base, not the count.
+
+### The agreement is established once, at set-up
+
+The two coincide on a chain where nothing at or below the block has ever been
+orphaned. `FillDBFromSnapshots` puts the sequence on the files' end, which is
+also where the frozen txNums come from, so a fresh db starts in agreement. That
+arm is gated on the db's blocks stopping below the files: the files cannot see
+the db's rows, and seeding above them would put the point back underneath rows
+that are still there.
+
+Nothing re-establishes it afterwards. An unwind to a target above the files
+leaves the db on the far side of that gate, and leaves it there on every later
+start. Code that wants the two to agree has to check, not assume.
+
+### A bound on identifiers comes from the body that owns them
+
+The gap between the two answers for "where does the chain end" is exactly the
+span of every orphan below the block. A bound taken from the dense counter
+therefore falls under rows the surviving chain owns, and truncating the table at
+it removes live data — the more so the deeper the unwinds have been, which is
+why a short reorg history hides it.
+
+The body's range is also the only description of which rows are a block's own,
+which is how the orphans are reclaimed without any counter being consulted: a
+prune walks every body at a height, canonical or not, and deletes each one's
+identifiers along with it. Whoever removes a body owns its identifiers.
+
+### Why the bodies are kept
+
+Keeping them is not a delayed deletion. A setHead unrolls the canonical chain,
+so nothing competes for the heights it gives up and the blocks above the target
+are not a side chain — but the forkchoice that follows re-canonicalises them out
+of the db, which is what lets a node return to where it was without the
+consensus layer supplying the blocks again. A deep unwind gives that up and has
+to have the gap bridged; a shallow one does not, and that difference is the only
+reason the two depths treat the blocks differently.
+
+Removing the bodies earlier would not close the gap between the counters in any
+case: the hole is in the allocation, not in the rows. Only rolling the sequence
+back does that, and rolling it back is sound only once everything above the new
+end has gone — so the deletion and the rollback are one decision, taken together
+or not at all.
+
+### An identifier does not survive an unwind
+
+An unwind takes blocks away and the forward run supplies them again. For a
+target in the mode A range the re-supplied contents need not match: a
+transaction can be absent, or the order can differ, and either way the
+identifier a transaction had is not the identifier it has. Deeper targets get
+the same canonical blocks back, but the identifiers are still handed out again.
+An identifier is a name inside the chain that assigned it, nothing more.
+
+### An absent range is not the next block's
+
+A read that positions itself by seeking to the first identifier it wants cannot
+tell "they are gone" from "here they are". It lands on the first identifier that
+survives above the hole and walks forward, returning a full count of some other
+block's transactions — the right number of the wrong rows, which no length check
+catches. The identifiers a read returns have to be the ones it asked for, or the
+absence has to be reported as an absence.
+
 ## What this is for
 
 The point of writing the relations down is to be able to **check** them. The
@@ -278,7 +358,8 @@ for that question, not the answer to it.
 ## What is modelled and what is not
 
 Modelled: the conversions, the handover, the straddled step, the ordering rule,
-and what each mode does to coverage.
+what each mode does to coverage, and the two counters over a block's
+transactions.
 
 Not modelled: which spans a node holds (`Retention`), when files are built or
 merged (`Reclamation`), and what a read returns once a source has been chosen

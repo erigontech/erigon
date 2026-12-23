@@ -665,4 +665,111 @@ theorem alignment_must_not_gate_the_offer
   simp [aligned, hmid]
 
 
+/-! ### The two counters over a block's transactions
+
+    A stored transaction is reached by a txnID, and the aggregator counts in
+    txNum. They are two counters, not one.
+
+    A txnID comes from a sequence that only ever rises, so a block keeps the
+    identifiers it was given for as long as its body exists, and a block that
+    stops being canonical keeps them too. A txNum is a dense count over the
+    canonical chain, re-derived from each body's transaction count, so it closes
+    any hole up. The two agree only on a chain where no body at or below the
+    block has ever been orphaned, which a set-up seeding establishes and nothing
+    afterwards maintains.
+
+    Both are removed by the same act: whoever removes a body removes the
+    identifiers it owns, because the body's own range is the only description of
+    which rows are its. That is why the counters can disagree without anything
+    leaking - a prune walks every body at a height, canonical or not. -/
+
+/-- The identifier range a body was given: `base` is its first internal
+    transaction identifier and `count` the number it takes, the two system
+    identifiers a block brackets its transactions with included. Nat rather than
+    a named abbreviation because `omega` cannot see through one. -/
+structure Assigned where
+  base : Nat
+  count : Nat
+
+/-- One past the last identifier a body uses - the assignment point it leaves. -/
+def anchorAfter (x : Assigned) : Nat := x.base + x.count
+
+/-- The identifier a transaction at position `p` of a block is given. -/
+def idOf (x : Assigned) (p : Nat) : Nat := x.base + 1 + p
+
+/-- Whether an identifier is one the body was given. -/
+def assignedTo (x : Assigned) (i : Nat) : Bool := decide (x.base ≤ i ∧ i < x.base + x.count)
+
+/-- The dense counter: it counts the canonical chain's transactions and knows
+    nothing of what an orphan took. -/
+def denseEnd : List Assigned → Nat
+  | [] => 0
+  | x :: xs => x.count + denseEnd xs
+
+/-- **A bound from the dense counter is short by every orphaned span.** The
+    identifiers an orphan holds are still between the blocks around it, and the
+    dense count skips them, so the two answers for where the chain ends differ
+    by exactly what was orphaned. Truncating this table at the dense answer
+    therefore cuts into rows the surviving chain owns. A bound on identifiers
+    has to be read off the body that owns them. -/
+theorem a_dense_bound_is_short_by_the_orphaned_span
+    (genesis orphan surviving : Assigned)
+    (hgenesis : genesis.base = 0)
+    (horphan : orphan.base = anchorAfter genesis)
+    (hsurviving : surviving.base = anchorAfter orphan) :
+    anchorAfter surviving = denseEnd [genesis, surviving] + orphan.count := by
+  simp only [anchorAfter, denseEnd] at horphan hsurviving ⊢
+  omega
+
+/-- The set-up seeding of the assignment point. It answers from the files, and
+    runs only while the db's blocks stop below them. -/
+def seedFromFiles (progress filesBlockEnd filesAnchor current : Nat) : Nat :=
+  if progress < filesBlockEnd then filesAnchor else current
+
+/-- **The set-up seeding is the only thing that makes the counters agree, and it
+    is a one-off.** It is gated on the db's blocks stopping below the files,
+    because the files cannot see the db's rows and seeding above them would put
+    the point back underneath rows that are still there. An unwind to a target
+    above the files leaves the db on the far side of that gate and leaves it
+    there on every later start, so nothing re-establishes the agreement. Code
+    that wants the two to agree has to check, not assume. -/
+theorem the_setup_seeding_cannot_repair_an_unwound_anchor
+    (target filesBlockEnd filesAnchor stale : Nat)
+    (habove : filesBlockEnd ≤ target) :
+    seedFromFiles target filesBlockEnd filesAnchor stale = stale := by
+  have hgate : ¬ (target < filesBlockEnd) := by omega
+  simp [seedFromFiles, hgate]
+
+/-- Where a transaction sat before an unwind, and where the re-supplied block
+    puts it - `none` when the re-supplied block does not carry it. -/
+structure Resupplied where
+  before : Nat
+  after : Option Nat
+
+/-- **A transaction's identifier does not survive an unwind.** The identifier is
+    the position its body hands out, so re-supplying the block with the
+    transaction moved gives it a different one, and re-supplying without it
+    gives it none. An identifier is a name inside the chain that assigned it. -/
+theorem an_identifier_does_not_survive_an_unwind :
+    (∃ x : Assigned, ∃ r : Resupplied,
+        r.after = some (r.before + 1) ∧ r.after.map (idOf x) ≠ some (idOf x r.before))
+    ∧ (∃ x : Assigned, ∃ r : Resupplied,
+        r.after = none ∧ r.after.map (idOf x) ≠ some (idOf x r.before)) := by
+  constructor
+  · exact ⟨⟨100, 5⟩, ⟨0, some 1⟩, by decide, by decide⟩
+  · exact ⟨⟨100, 5⟩, ⟨0, none⟩, by decide, by decide⟩
+
+/-- **An absent range is not the next block's.** A read that positions itself by
+    seeking to the first identifier it wants cannot tell "they are gone" from
+    "here they are": it lands on the first that survives above the hole and
+    walks forward, returning a full count of another block's transactions, which
+    no length check catches. A read has to get the identifiers it asked for, or
+    the absence has to be reported as an absence. -/
+theorem walking_past_a_hole_reads_another_block
+    (gone next : Assigned)
+    (hseq : next.base = anchorAfter gone) :
+    assignedTo gone next.base = false := by
+  simp [assignedTo, anchorAfter, hseq]
+
+
 end Storage

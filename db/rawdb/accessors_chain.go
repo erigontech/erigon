@@ -470,6 +470,11 @@ func CanonicalTransactions(db kv.Getter, txnID uint64, amount uint32) ([]types.T
 	return canonicalTransactions(db, txnID, amount, false)
 }
 
+// ErrTxnRangeDisplaced reports that kv.EthTx does not hold the txnIDs the
+// caller asked for. The walk is positioned by a seek, so without this an
+// absent range reads as the next block's transactions.
+var ErrTxnRangeDisplaced = errors.New("kv.EthTx range displaced")
+
 func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes bool) ([]types.Transaction, error) {
 	if amount == 0 {
 		return []types.Transaction{}, nil
@@ -482,6 +487,9 @@ func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes 
 	}
 	i := uint32(0)
 	if err := db.ForAmount(kv.EthTx, hexutil.EncodeTs(txnID), amount, func(k, v []byte) error {
+		if want := txnID + uint64(i); len(k) < 8 || binary.BigEndian.Uint64(k) != want {
+			return fmt.Errorf("%w: asked for txnID %d, got %x", ErrTxnRangeDisplaced, want, k)
+		}
 		var err error
 		if txs[i], err = types.UnmarshalTransactionFromBinary(v, false /* blobTxnsAreWrappedWithBlobs */); err != nil {
 			return err
@@ -562,7 +570,10 @@ func ReadRawBody(db kv.Getter, hash common.Hash, number uint64) (*types.RawBody,
 		return nil, nil
 	}
 	txs := make([][]byte, 0, txCount)
-	if err := db.ForAmount(kv.EthTx, hexutil.EncodeTs(firstTxId), txCount, func(_, v []byte) error {
+	if err := db.ForAmount(kv.EthTx, hexutil.EncodeTs(firstTxId), txCount, func(k, v []byte) error {
+		if want := firstTxId + uint64(len(txs)); len(k) < 8 || binary.BigEndian.Uint64(k) != want {
+			return fmt.Errorf("%w: asked for txnID %d, got %x", ErrTxnRangeDisplaced, want, k)
+		}
 		txn, err := types.BinaryFromStoredTxn(v)
 		if err != nil {
 			return err
@@ -1096,8 +1107,64 @@ func TruncateCanonicalChain(db kv.RwTx, from uint64) error {
 }
 
 // TruncateBlocks - delete block >= blockFrom
-// does decrement sequences of kv.EthTx
+// does NOT change sequences of kv.EthTx - whoever removes the blocks owns the
+// anchor, because only they know where the surviving chain ends
 // doesn't delete Receipts, Senders, Canonical markers, TotalDifficulty
+// TruncateEthTxPastBlock removes every kv.EthTx row above the identifiers
+// blockNum's body uses and puts the table's sequence back on the first one it
+// leaves free.
+//
+// The bound comes from the body because this table is keyed by txnID, which
+// equals the txNum only while no body holds identifiers the canonical chain has
+// stopped counting: txNums are a dense count and the identifiers are not, so a
+// bound taken from the txNums falls under live rows by the span of every such
+// body. Both halves are one job - a sweep without the rollback leaves the next
+// body written an unwound span too high, and the rollback without the sweep
+// hands out identifiers that still have rows.
+func TruncateEthTxPastBlock(ctx context.Context, tx kv.RwTx, blockNum uint64) error {
+	hash, err := ReadCanonicalHash(tx, blockNum)
+	if err != nil {
+		return err
+	}
+	if hash == (common.Hash{}) {
+		return fmt.Errorf("TruncateEthTxPastBlock: no canonical hash for block %d", blockNum)
+	}
+	body, err := ReadBodyForStorageByKey(tx, dbutils.BlockBodyKey(blockNum, hash))
+	if err != nil {
+		return err
+	}
+	if body == nil {
+		return fmt.Errorf("TruncateEthTxPastBlock: no body for block %d", blockNum)
+	}
+	lastTxnID := body.BaseTxnID.LastSystemTx(body.TxCount)
+
+	c, err := tx.RwCursor(kv.EthTx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	seekKey := make([]byte, 8)
+	binary.BigEndian.PutUint64(seekKey, lastTxnID+1)
+	for k, _, err := c.Seek(seekKey); k != nil; k, _, err = c.Next() {
+		if err != nil {
+			return err
+		}
+		if len(k) < 8 || binary.BigEndian.Uint64(k) <= lastTxnID {
+			continue
+		}
+		if err := c.DeleteCurrent(); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+	}
+	return tx.ResetSequence(kv.EthTx, lastTxnID+1)
+}
+
 func TruncateBlocks(ctx context.Context, tx kv.RwTx, blockFrom uint64) error {
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()

@@ -183,13 +183,16 @@ func TestSenders(t *testing.T) {
 		cnt, _ := tx.Count(kv.EthTx)
 		assert.Equal(t, 5, int(cnt))
 
-		txs, err := rawdb.CanonicalTransactions(tx, 1, 2)
+		// Genesis takes the first two identifiers for its system txns, so
+		// block 1's transactions start at 3 and block 2's at 7. Asking from
+		// anywhere else is asking for another block's rows.
+		txs, err := rawdb.CanonicalTransactions(tx, 3, 2)
 		require.NoError(err)
 		assert.Len(t, txs, 2)
-		txs, err = rawdb.CanonicalTransactions(tx, 5, 3)
+		txs, err = rawdb.CanonicalTransactions(tx, 7, 3)
 		require.NoError(err)
 		assert.Len(t, txs, 3)
-		txs, err = rawdb.CanonicalTransactions(tx, 5, 1024)
+		txs, err = rawdb.CanonicalTransactions(tx, 7, 1024)
 		require.NoError(err)
 		assert.Len(t, txs, 3)
 	}

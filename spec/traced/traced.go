@@ -804,6 +804,142 @@ var KvStateHistoryProbe = Translation{
 	},
 }
 
+// RawdbAppendCanonicalTxNums is the recorded translation of 3 rules into
+// db/rawdb/accessors_chain.go, AppendCanonicalTxNums.
+//
+// Rules carried:
+//   - Coordinates.a_dense_bound_is_short_by_the_orphaned_span, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.anchorAfter, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.denseEnd, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/rawdb.AppendCanonicalTxNums].
+//
+// Code hash c3744292be73bc43; a test runs it.
+var RawdbAppendCanonicalTxNums = Translation{
+	File:     "db/rawdb/accessors_chain.go",
+	Decl:     "AppendCanonicalTxNums",
+	Hash:     "c3744292be73bc43",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_dense_bound_is_short_by_the_orphaned_span,
+		Coordinates_anchorAfter,
+		Coordinates_denseEnd,
+	},
+}
+
+// RawdbReadRawBody is the recorded translation of 2 rules into
+// db/rawdb/accessors_chain.go, ReadRawBody.
+//
+// Rules carried:
+//   - Coordinates.assignedTo, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.walking_past_a_hole_reads_another_block, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/rawdb.ReadRawBody].
+//
+// Code hash 2ac013a5544b29d0; no test runs it.
+var RawdbReadRawBody = Translation{
+	File:     "db/rawdb/accessors_chain.go",
+	Decl:     "ReadRawBody",
+	Hash:     "2ac013a5544b29d0",
+	Evidence: "untested",
+	Rules: []Rule{
+		Coordinates_assignedTo,
+		Coordinates_walking_past_a_hole_reads_another_block,
+	},
+}
+
+// RawdbTruncateEthTxPastBlock is the recorded translation of 3 rules into
+// db/rawdb/accessors_chain.go, TruncateEthTxPastBlock.
+//
+// Rules carried:
+//   - Coordinates.a_dense_bound_is_short_by_the_orphaned_span, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.anchorAfter, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.denseEnd, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/rawdb.TruncateEthTxPastBlock].
+//
+// Code hash b2705fb0951b560e; a test runs it.
+var RawdbTruncateEthTxPastBlock = Translation{
+	File:     "db/rawdb/accessors_chain.go",
+	Decl:     "TruncateEthTxPastBlock",
+	Hash:     "b2705fb0951b560e",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_dense_bound_is_short_by_the_orphaned_span,
+		Coordinates_anchorAfter,
+		Coordinates_denseEnd,
+	},
+}
+
+// RawdbWriteBody is the recorded translation of 4 rules into
+// db/rawdb/accessors_chain.go, WriteBody.
+//
+// Rules carried:
+//   - Coordinates.Assigned, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Resupplied, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.an_identifier_does_not_survive_an_unwind, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.idOf, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/rawdb.WriteBody].
+//
+// Code hash 11b01207b61e8011; a test runs it.
+var RawdbWriteBody = Translation{
+	File:     "db/rawdb/accessors_chain.go",
+	Decl:     "WriteBody",
+	Hash:     "11b01207b61e8011",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Assigned,
+		Coordinates_Resupplied,
+		Coordinates_an_identifier_does_not_survive_an_unwind,
+		Coordinates_idOf,
+	},
+}
+
+// RawdbWriteRawBody is the recorded translation of 4 rules into
+// db/rawdb/accessors_chain.go, WriteRawBody.
+//
+// Rules carried:
+//   - Coordinates.Assigned, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Resupplied, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.an_identifier_does_not_survive_an_unwind, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.idOf, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/rawdb.WriteRawBody].
+//
+// Code hash 96a095fd7629e077; a test runs it.
+var RawdbWriteRawBody = Translation{
+	File:     "db/rawdb/accessors_chain.go",
+	Decl:     "WriteRawBody",
+	Hash:     "96a095fd7629e077",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_Assigned,
+		Coordinates_Resupplied,
+		Coordinates_an_identifier_does_not_survive_an_unwind,
+		Coordinates_idOf,
+	},
+}
+
+// RawdbCanonicalTransactions is the recorded translation of 2 rules into
+// db/rawdb/accessors_chain.go, canonicalTransactions.
+//
+// Rules carried:
+//   - Coordinates.assignedTo, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.walking_past_a_hole_reads_another_block, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash a7db4008ba511e19; a test runs it.
+var RawdbCanonicalTransactions = Translation{
+	File:     "db/rawdb/accessors_chain.go",
+	Decl:     "canonicalTransactions",
+	Hash:     "a7db4008ba511e19",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_assignedTo,
+		Coordinates_walking_past_a_hole_reads_another_block,
+	},
+}
+
 // SnapshotsyncCanonicalSlot is the recorded translation of 3 rules into
 // db/snapshotsync/canonical_view.go, CanonicalSlot.
 //
@@ -1224,6 +1360,27 @@ var FilesetStalePastTip = Translation{
 		Coordinates_no_span_is_a_proper_subset_of_itself,
 		Coordinates_pastTip,
 		Coordinates_properSubsetOf,
+	},
+}
+
+// FreezeblocksDumpTxs is the recorded translation of 2 rules into
+// db/snapshotsync/freezeblocks/block_snapshots.go, DumpTxs.
+//
+// Rules carried:
+//   - Coordinates.assignedTo, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.walking_past_a_hole_reads_another_block, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snapshotsync/freezeblocks.DumpTxs].
+//
+// Code hash 0b53de42e3e36dac; a test runs it.
+var FreezeblocksDumpTxs = Translation{
+	File:     "db/snapshotsync/freezeblocks/block_snapshots.go",
+	Decl:     "DumpTxs",
+	Hash:     "0b53de42e3e36dac",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_assignedTo,
+		Coordinates_walking_past_a_hole_reads_another_block,
 	},
 }
 
@@ -2262,6 +2419,27 @@ var StateDomainDirtyFilesEndTxNumMinimax = Translation{
 	Rules: []Rule{
 		Coordinates_coverageAfterUnwind,
 		Coordinates_modes_c_and_d_cut_coverage_into_a_step,
+	},
+}
+
+// RawdbresetFillDBFromSnapshots is the recorded translation of 2 rules into
+// execution/stagedsync/rawdbreset/reset_stages.go, FillDBFromSnapshots.
+//
+// Rules carried:
+//   - Coordinates.seedFromFiles, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.the_setup_seeding_cannot_repair_an_unwound_anchor, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/execution/stagedsync/rawdbreset.FillDBFromSnapshots].
+//
+// Code hash 40ba5c91df551686; a test runs it.
+var RawdbresetFillDBFromSnapshots = Translation{
+	File:     "execution/stagedsync/rawdbreset/reset_stages.go",
+	Decl:     "FillDBFromSnapshots",
+	Hash:     "40ba5c91df551686",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_seedFromFiles,
+		Coordinates_the_setup_seeding_cannot_repair_an_unwound_anchor,
 	},
 }
 

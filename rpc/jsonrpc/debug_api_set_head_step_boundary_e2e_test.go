@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb"
 	dbstate "github.com/erigontech/erigon/db/state"
@@ -38,6 +39,9 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
@@ -332,4 +336,46 @@ func (f *stepBoundaryFixture) hasV4AccountsFileAbove(t *testing.T, stepStart uin
 		}
 	}
 	return found
+}
+
+// A block below an unwind target must keep reporting its own transactions.
+// Nothing on the unwind path validates what a body read hands back, so the
+// only way to catch a displaced read is to ask the node what a block contains
+// and compare it with what the block contains. Two unwinds, because the first
+// is what moves the txnID anchor away from the txNum space and the second is
+// what acts on the difference.
+func TestSetHead_E2E_BlocksKeepTheirOwnTransactionsAcrossTwoUnwinds(t *testing.T) {
+	oldAge := dbg.MergeMinAgeSteps
+	dbg.MergeMinAgeSteps = 6
+	t.Cleanup(func() { dbg.MergeMinAgeSteps = oldAge })
+
+	f := newStepBoundaryFixture(t)
+	first, second := f.twoTargetsInOneStep(t)
+
+	f.unwindAndReExecute(t, first)
+	require.NoError(t, f.m.WaitForStateRetirement(f.m.Ctx))
+	f.m.RescanAdminUnwindInventory(t)
+	f.unwindAndReExecute(t, second)
+
+	ethAPI := NewEthAPI(newBaseApiForTest(f.m), f.m.DB, nil, nil, nil,
+		&rpccfg.EthApiConfig{GasCap: 5_000_000}, log.New())
+
+	for n := uint64(1); n <= f.head; n++ {
+		want := f.pack.Blocks[n-1]
+		require.Equal(t, n, want.NumberU64(), "fixture indexing")
+
+		got, err := ethAPI.GetBlockByNumber(f.m.Ctx, rpc.BlockNumber(n), true)
+		require.NoError(t, err, "eth_getBlockByNumber(%d)", n)
+		require.NotNil(t, got, "eth_getBlockByNumber(%d) returned no block", n)
+
+		raw, ok := got.Transactions.([]*ethapi.RPCTransaction)
+		require.True(t, ok, "block %d: transactions field shape %T", n, got.Transactions)
+		require.Len(t, raw, want.Transactions().Len(),
+			"block %d reported %d transactions, it has %d", n, len(raw), want.Transactions().Len())
+
+		for i, rpcTxn := range raw {
+			require.Equal(t, want.Transactions()[i].Hash(), rpcTxn.Hash,
+				"block %d txn %d is another block's transaction", n, i)
+		}
+	}
 }
