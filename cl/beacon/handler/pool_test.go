@@ -60,13 +60,13 @@ import (
 type attesterSlashingStore struct {
 	forkchoice.ForkChoiceStorage
 	onAttesterSlashing func(*cltypes.AttesterSlashing, bool) error
-	oversizedFromSlot  uint64
+	rejectsFromSlot    uint64
 }
 
 func (s *attesterSlashingStore) Slot() uint64 { return 100 }
 
-func (s *attesterSlashingStore) AttesterSlashingOversized(_ *cltypes.AttesterSlashing, slot uint64) bool {
-	return s.oversizedFromSlot != 0 && slot >= s.oversizedFromSlot
+func (s *attesterSlashingStore) RejectsAttesterSlashings(slot uint64) bool {
+	return s.rejectsFromSlot != 0 && slot >= s.rejectsFromSlot
 }
 
 func (s *attesterSlashingStore) OnAttesterSlashing(slashing *cltypes.AttesterSlashing, test bool) error {
@@ -81,6 +81,7 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 		publishCalls int
 		pooled       bool
 		tampered     bool
+		disabledFrom uint64
 	}{
 		{name: "validated", status: http.StatusOK, publishCalls: 1},
 		{name: "ignored", err: forkchoice.ErrIgnore, status: http.StatusOK},
@@ -89,6 +90,8 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 		{name: "pooled ignore", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1, pooled: true},
 		{name: "pooled wrapped ignore", err: fmt.Errorf("already seen: %w", forkchoice.ErrIgnore), status: http.StatusOK, publishCalls: 1, pooled: true},
 		{name: "tampered pooled request", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1, pooled: true, tampered: true},
+		{name: "disabled at the store slot", status: http.StatusBadRequest, disabledFrom: 100},
+		{name: "disabled after the store slot", status: http.StatusOK, publishCalls: 1, disabledFrom: 101},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -113,7 +116,7 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 			publisher := gossip_mock.NewMockGossip(ctrl)
 			publisher.EXPECT().Publish(gomock.Any(), clgossip.TopicNameAttesterSlashing, encoded).Return(nil).Times(tc.publishCalls)
 			calls := 0
-			store := &attesterSlashingStore{onAttesterSlashing: func(req *cltypes.AttesterSlashing, test bool) error {
+			store := &attesterSlashingStore{rejectsFromSlot: tc.disabledFrom, onAttesterSlashing: func(req *cltypes.AttesterSlashing, test bool) error {
 				calls++
 				require.Equal(t, slashing, req)
 				require.False(t, test)
@@ -132,58 +135,15 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
 			handler.PostEthV1BeaconPoolAttesterSlashings(recorder, request)
 			require.Equal(t, tc.status, recorder.Code)
+			if !tc.pooled {
+				require.Empty(t, opPool.AttesterSlashingsPool.Raw())
+			}
+			if tc.status == http.StatusBadRequest && tc.err == nil {
+				require.Zero(t, calls)
+				require.Contains(t, recorder.Body.String(), forkchoice.ErrAttesterSlashingsDisabled.Error())
+				return
+			}
 			require.Equal(t, 1, calls)
-		})
-	}
-}
-
-func TestPoolAttesterSlashingRefusesOversizedSlashing(t *testing.T) {
-	for _, tc := range []struct {
-		name              string
-		oversizedFromSlot uint64
-		status            int
-		calls             int
-	}{
-		{name: "oversized", oversizedFromSlot: 50, status: http.StatusBadRequest},
-		{name: "limit starts after the store slot", oversizedFromSlot: 101, status: http.StatusOK, calls: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			clock := eth_clock.NewMockEthereumClock(ctrl)
-			clock.EXPECT().GetCurrentEpoch().Return(uint64(0))
-			slashing := cltypes.NewAttesterSlashing(clparams.Phase0Version)
-			slashing.Attestation_1.AttestingIndices.Append(1)
-			slashing.Attestation_1.AttestingIndices.Append(2)
-			opPool := pool.NewOperationsPool(&clparams.MainnetBeaconConfig)
-			publisher := gossip_mock.NewMockGossip(ctrl)
-			publisher.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(tc.calls)
-			calls := 0
-			store := &attesterSlashingStore{oversizedFromSlot: tc.oversizedFromSlot, onAttesterSlashing: func(req *cltypes.AttesterSlashing, test bool) error {
-				calls++
-				return nil
-			}}
-			handler := &ApiHandler{
-				logger:          log.Root(),
-				beaconChainCfg:  &clparams.MainnetBeaconConfig,
-				ethClock:        clock,
-				forkchoiceStore: store,
-				operationsPool:  opPool,
-				sentinel:        &nonNilSentinelClient{},
-				gossipManager:   publisher,
-			}
-			body, err := json.Marshal(slashing)
-			require.NoError(t, err)
-			recorder := httptest.NewRecorder()
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/attester_slashings", bytes.NewReader(body))
-
-			handler.PostEthV1BeaconPoolAttesterSlashings(recorder, request)
-
-			require.Equal(t, tc.status, recorder.Code)
-			require.Equal(t, tc.calls, calls)
-			require.Empty(t, opPool.AttesterSlashingsPool.Raw())
-			if tc.status == http.StatusBadRequest {
-				require.Contains(t, recorder.Body.String(), "more than one attesting index")
-			}
 		})
 	}
 }
