@@ -410,6 +410,15 @@ func (c *jsonCodec) releaseFrame() {
 }
 
 func (c *jsonCodec) WriteJSON(ctx context.Context, v any) error {
+	return c.write(ctx, v, false)
+}
+
+// writeJSONHeld writes v as part of the batch coalesce runs: it leaves with the batch.
+func (c *jsonCodec) writeJSONHeld(ctx context.Context, v any) error {
+	return c.write(ctx, v, c.held != nil)
+}
+
+func (c *jsonCodec) write(ctx context.Context, v any, hold bool) error {
 	c.encMu.Lock()
 	defer c.encMu.Unlock()
 
@@ -420,16 +429,19 @@ func (c *jsonCodec) WriteJSON(ctx context.Context, v any) error {
 	if err := c.conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
+	if hold {
+		c.held.setHolding(true)
+		defer c.held.setHolding(false)
+	}
 	return c.encode(v)
 }
 
-// coalesce runs send with the socket held, so the messages it writes leave in one socket write.
+// coalesce runs send, so the messages it writes with writeJSONHeld leave in one socket write.
 func (c *jsonCodec) coalesce(send func()) (err error) {
 	if c.held == nil {
 		send()
 		return nil
 	}
-	c.held.hold()
 	defer func() {
 		// Writes set the socket deadline under encMu, so the release holds it too: a concurrent write
 		// would re-arm the deadline mid-flush.

@@ -97,10 +97,18 @@ type Notifier interface {
 	Closed() <-chan any
 }
 
+// coalescingConn is a connection that can send several messages in one socket write.
+type coalescingConn interface {
+	coalesce(send func()) error
+	writeJSONHeld(ctx context.Context, v any) error
+}
+
 // CoalesceNotifications runs send so the notifications it sends leave the socket together.
 func CoalesceNotifications(n Notifier, send func()) error {
 	if rn, ok := n.(*RemoteNotifier); ok {
-		if c, ok := rn.h.conn.(interface{ coalesce(func()) error }); ok {
+		if c, ok := rn.h.conn.(coalescingConn); ok {
+			rn.setCoalescing(true)
+			defer rn.setCoalescing(false)
 			return c.coalesce(send)
 		}
 	}
@@ -176,6 +184,13 @@ type RemoteNotifier struct {
 	buffer       []json.RawMessage
 	callReturned bool
 	activated    bool
+	coalescing   bool // Notify runs inside CoalesceNotifications
+}
+
+func (n *RemoteNotifier) setCoalescing(coalescing bool) {
+	n.mu.Lock()
+	n.coalescing = coalescing
+	n.mu.Unlock()
 }
 
 // CreateSubscription returns a new subscription that is coupled to the
@@ -223,6 +238,9 @@ func (n *RemoteNotifier) Notify(id ID, data any) error {
 		return nil
 	}
 	s.WriteRaw("}}")
+	if c, ok := n.h.conn.(coalescingConn); ok && n.coalescing {
+		return c.writeJSONHeld(context.Background(), rawResponse(s.Buffer()))
+	}
 	return n.h.conn.WriteJSON(context.Background(), rawResponse(s.Buffer()))
 }
 

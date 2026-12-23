@@ -316,21 +316,20 @@ func (h *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return h.conn, rw, nil
 }
 
-// heldConn holds back its writes while a batch is open, so the batch leaves in one socket write.
+// heldConn holds back the writes of a coalesced batch, so the batch leaves in one socket write.
+// Any other write takes the held bytes out with it: waiting for the batch to end would delay it
+// behind messages it does not depend on.
 type heldConn struct {
 	net.Conn
 	mu      sync.Mutex
-	batches int
+	holding bool
 	held    *bytes.Buffer
 }
 
 func (c *heldConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.batches == 0 {
-		return c.Conn.Write(p)
-	}
-	if len(p) >= heldWriteLimit { // holding it saves no socket write, only copies it
+	if !c.holding || len(p) >= heldWriteLimit { // holding a large write saves no socket write, only copies it
 		if c.held != nil {
 			if err := c.flushLocked(); err != nil {
 				return 0, err
@@ -348,18 +347,17 @@ func (c *heldConn) Write(p []byte) (int, error) {
 	return len(p), c.flushLocked()
 }
 
-func (c *heldConn) hold() {
+func (c *heldConn) setHolding(holding bool) {
 	c.mu.Lock()
-	c.batches++
+	c.holding = holding
 	c.mu.Unlock()
 }
 
-// release ends a batch and writes out all held bytes, those of other open batches too: bytes
-// leave in the order they were written either way.
+// release writes out all held bytes, those of other open batches too: bytes leave in the order
+// they were written either way.
 func (c *heldConn) release(deadline time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.batches--
 	if c.held == nil {
 		return nil
 	}
@@ -521,8 +519,16 @@ func (wc *websocketCodec) peerInfo() PeerInfo {
 }
 
 func (wc *websocketCodec) WriteJSON(ctx context.Context, v any) error {
+	return wc.resettingPing(func() error { return wc.jsonCodec.WriteJSON(ctx, v) })
+}
+
+func (wc *websocketCodec) writeJSONHeld(ctx context.Context, v any) error {
+	return wc.resettingPing(func() error { return wc.jsonCodec.writeJSONHeld(ctx, v) })
+}
+
+func (wc *websocketCodec) resettingPing(write func() error) error {
 	wc.resetPing()
-	err := wc.jsonCodec.WriteJSON(ctx, v)
+	err := write()
 	if err == nil {
 		wc.resetPing()
 	}
