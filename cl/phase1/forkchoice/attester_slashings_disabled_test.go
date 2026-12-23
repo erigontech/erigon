@@ -74,6 +74,29 @@ func TestRejectsAttesterSlashings(t *testing.T) {
 	}
 }
 
+func TestRejectsStandaloneAttesterSlashingsWithGossipClockDisparity(t *testing.T) {
+	store := newAttesterSlashingsDisabledTestStore(t, 2)
+	gloasStartMs := slotStartTimeMs(store, 2*store.beaconCfg.SlotsPerEpoch)
+
+	for _, test := range []struct {
+		name   string
+		timeMs uint64
+		accept bool
+		want   bool
+	}{
+		{name: "before the disparity window", timeMs: gloasStartMs - 501},
+		{name: "within the disparity window", timeMs: gloasStartMs - 500, want: true},
+		{name: "at the Gloas fork", timeMs: gloasStartMs, want: true},
+		{name: "enforcement off", timeMs: gloasStartMs, accept: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store.acceptAttesterSlashings = test.accept
+			store.timeMs.Store(test.timeMs)
+			require.Equal(t, test.want, store.RejectsStandaloneAttesterSlashings())
+		})
+	}
+}
+
 func TestBlockAdmissionAttesterSlashings(t *testing.T) {
 	const blockSlot = 12 // above the finalized slot 0 and at the store slot
 	for _, test := range []struct {
@@ -142,11 +165,11 @@ func TestAttesterSlashingRechecksGloasBeforeStoring(t *testing.T) {
 			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
 			intersection, err := attesterSlashingIntersection(slashing)
 			require.NoError(t, err)
-			require.False(t, store.RejectsAttesterSlashings(store.Slot()))
+			require.False(t, store.RejectsStandaloneAttesterSlashings())
 			inputs, _, err := store.prepareAttesterSlashing(slashing, intersection, false, false, tc.fromBlock)
 			require.NoError(t, err)
 
-			store.timeMs.Store(slotStartTimeMs(store, cfg.SlotsPerEpoch))
+			store.timeMs.Store(slotStartTimeMs(store, cfg.SlotsPerEpoch) - maximumGossipClockDisparityMs)
 			err = store.finishAttesterSlashing(slashing, intersection, inputs, false, tc.fromBlock)
 
 			require.ErrorIs(t, err, tc.want)

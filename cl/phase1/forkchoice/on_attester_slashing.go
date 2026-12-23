@@ -42,10 +42,18 @@ func (f *ForkChoiceStore) AcceptAttesterSlashings() {
 	f.acceptAttesterSlashings = true
 }
 
-// RejectsAttesterSlashings reports whether EIP-8560 is enforced at slot. A block passes its own slot, a slashing
-// outside a block passes the store slot.
+// RejectsAttesterSlashings reports whether EIP-8560 is enforced for a block at slot.
 func (f *ForkChoiceStore) RejectsAttesterSlashings(slot uint64) bool {
 	return !f.acceptAttesterSlashings && f.beaconCfg.AttesterSlashingsDisabled(slot)
+}
+
+// maximumGossipClockDisparityMs is the spec's MAXIMUM_GOSSIP_CLOCK_DISPARITY.
+const maximumGossipClockDisparityMs = 500
+
+// RejectsStandaloneAttesterSlashings reports whether EIP-8560 is enforced for an attester slashing outside a block.
+// Like the spec's is_future_epoch, it allows for the gossip clock disparity.
+func (f *ForkChoiceStore) RejectsStandaloneAttesterSlashings() bool {
+	return f.RejectsAttesterSlashings(f.slotAtTimeMs(f.timeMs.Load() + maximumGossipClockDisparityMs))
 }
 
 func HasAttesterSlashings(block *cltypes.BeaconBlock) bool {
@@ -352,7 +360,7 @@ func anySlashableIndex(s *state.CachingBeaconState, indices []uint64) (bool, err
 
 func (f *ForkChoiceStore) recordAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, intersection []uint64, anySlashed, fromBlock bool) error {
 	// The store can enter Gloas after the caller checked its slot.
-	if !fromBlock && f.RejectsAttesterSlashings(f.Slot()) {
+	if !fromBlock && f.RejectsStandaloneAttesterSlashings() {
 		return ErrAttesterSlashingsDisabled
 	}
 	seen := f.allAttesterSlashingIndicesSeen(intersection)

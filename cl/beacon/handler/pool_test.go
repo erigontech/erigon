@@ -67,14 +67,10 @@ import (
 type attesterSlashingStore struct {
 	forkchoice.ForkChoiceStorage
 	onAttesterSlashing func(*cltypes.AttesterSlashing, bool) error
-	rejectsFromSlot    uint64
+	rejects            bool
 }
 
-func (s *attesterSlashingStore) Slot() uint64 { return 100 }
-
-func (s *attesterSlashingStore) RejectsAttesterSlashings(slot uint64) bool {
-	return s.rejectsFromSlot != 0 && slot >= s.rejectsFromSlot
-}
+func (s *attesterSlashingStore) RejectsStandaloneAttesterSlashings() bool { return s.rejects }
 
 func (s *attesterSlashingStore) OnAttesterSlashing(slashing *cltypes.AttesterSlashing, test, validateKnown bool) error {
 	return s.onAttesterSlashing(slashing, test)
@@ -88,7 +84,7 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 		publishCalls int
 		pooled       bool
 		tampered     bool
-		disabledFrom uint64
+		disabled     bool
 	}{
 		{name: "validated", status: http.StatusOK, publishCalls: 1},
 		{name: "ignored", err: forkchoice.ErrIgnore, status: http.StatusOK},
@@ -97,8 +93,7 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 		{name: "pooled ignore", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1, pooled: true},
 		{name: "pooled wrapped ignore", err: fmt.Errorf("already seen: %w", forkchoice.ErrIgnore), status: http.StatusOK, publishCalls: 1, pooled: true},
 		{name: "tampered pooled request", err: forkchoice.ErrIgnore, status: http.StatusOK, publishCalls: 1, pooled: true, tampered: true},
-		{name: "disabled at the store slot", status: http.StatusBadRequest, disabledFrom: 100},
-		{name: "disabled after the store slot", status: http.StatusOK, publishCalls: 1, disabledFrom: 101},
+		{name: "disabled", status: http.StatusBadRequest, disabled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -123,7 +118,7 @@ func TestPoolAttesterSlashingPublication(t *testing.T) {
 			publisher := gossip_mock.NewMockGossip(ctrl)
 			publisher.EXPECT().Publish(gomock.Any(), clgossip.TopicNameAttesterSlashing, encoded).Return(nil).Times(tc.publishCalls)
 			calls := 0
-			store := &attesterSlashingStore{rejectsFromSlot: tc.disabledFrom, onAttesterSlashing: func(req *cltypes.AttesterSlashing, test bool) error {
+			store := &attesterSlashingStore{rejects: tc.disabled, onAttesterSlashing: func(req *cltypes.AttesterSlashing, test bool) error {
 				calls++
 				require.Equal(t, slashing, req)
 				require.False(t, test)
