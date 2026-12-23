@@ -1712,16 +1712,9 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 
 	// Fork choice may already contain a block whose database write failed.
 	// Check persistence separately so a retry can complete the write without reimporting it.
-	var persisted bool
-	if err := b.db.View(ctx, func(tx kv.Tx) error {
-		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
-		persisted = slot != nil
-		return err
-	}); err != nil {
-		if isCallerCancellation(ctx, err) {
-			return accepted, err
-		}
-		return accepted, fmt.Errorf("%w: read block index: %w", errBlockStorage, err)
+	persisted, err := b.isBlockPersisted(ctx, block, blockRoot)
+	if err != nil {
+		return accepted, err
 	}
 	if !accepted {
 		start := time.Now()
@@ -1743,14 +1736,31 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 	return true, b.writeAcceptedBlock(ctx, block, persisted)
 }
 
-// writeAcceptedBlock returns a panic as a storage error, so every caller keeps the write for a retry.
-func (b *blockService) writeAcceptedBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, persisted bool) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Error("Panic while writing an accepted beacon block", "slot", block.Block.Slot, "proposer", block.Block.ProposerIndex, "panic", r, "stack", string(debug.Stack()))
-			err = fmt.Errorf("%w: write block panicked: %v", errBlockStorage, r)
+// recoverStoragePanic returns a panic as a storage error, so every caller keeps the block for a retry. It must be deferred.
+func recoverStoragePanic(err *error, operation string, block *cltypes.SignedBeaconBlock) {
+	if r := recover(); r != nil {
+		log.Error("Panic in beacon block storage", "operation", operation, "slot", block.Block.Slot, "proposer", block.Block.ProposerIndex, "panic", r, "stack", string(debug.Stack()))
+		*err = fmt.Errorf("%w: %s panicked: %v", errBlockStorage, operation, r)
+	}
+}
+
+func (b *blockService) isBlockPersisted(ctx context.Context, block *cltypes.SignedBeaconBlock, blockRoot common.Hash) (persisted bool, err error) {
+	defer recoverStoragePanic(&err, "read block index", block)
+	if err := b.db.View(ctx, func(tx kv.Tx) error {
+		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+		persisted = slot != nil
+		return err
+	}); err != nil {
+		if isCallerCancellation(ctx, err) {
+			return false, err
 		}
-	}()
+		return false, fmt.Errorf("%w: read block index: %w", errBlockStorage, err)
+	}
+	return persisted, nil
+}
+
+func (b *blockService) writeAcceptedBlock(ctx context.Context, block *cltypes.SignedBeaconBlock, persisted bool) (err error) {
+	defer recoverStoragePanic(&err, "write block", block)
 	if !persisted {
 		if err := b.db.Update(ctx, func(tx kv.RwTx) error {
 			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
