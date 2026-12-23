@@ -163,6 +163,9 @@ func (wk *poolWorker) ensureTx(p *taskPool) error {
 
 func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask) {
 	pt := &poolTask{be: be, tv: tv, next: psRun, cold: be.coldFirst(tv)}
+	if pt.cold {
+		be.cntCold++
+	}
 	be.poolTasks[tv.Index] = pt
 	pe.pool.push(pt)
 }

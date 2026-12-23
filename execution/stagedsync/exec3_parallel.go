@@ -1057,7 +1057,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						"wait", npWait, "process", npProc,
 						"busy", busy, "workers", pe.workerCount, "occ", fmt.Sprintf("%.2f", occ),
 						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
-						"spec", blockExecutor.cntSpecExec,
+						"spec", blockExecutor.cntSpecExec, "cold", blockExecutor.cntCold,
 						"valFail", blockExecutor.cntValidationFail,
 						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
 					npWait, npProc = 0, 0
@@ -2434,7 +2434,7 @@ type blockExecutor struct {
 	profile bool
 
 	// Stats for debugging purposes
-	cntExec, cntSpecExec, cntValidationFail int
+	cntExec, cntSpecExec, cntValidationFail, cntCold int
 
 	// finalizedResults stores the finalized execResult snapshot per TX, so the
 	// publish loop can't see a different incarnation if be.results[tx] is overwritten
