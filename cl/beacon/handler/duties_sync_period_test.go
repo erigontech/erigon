@@ -261,8 +261,9 @@ func TestSyncRewardsMissingHead(t *testing.T) {
 
 func TestPhase0SyncRewardsBeforePersistence(t *testing.T) {
 	_, blocks, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
-	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
-	block.Block.Slot++
+	block := cltypes.NewSignedBeaconBlock(h.beaconChainCfg, clparams.Phase0Version)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	require.Equal(t, post.Slot()+1, block.Block.Slot)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	fcu.Blocks[root] = block
