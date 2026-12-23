@@ -59,12 +59,8 @@ import (
 
 type unavailableExecutionBlockReader struct{}
 
-func (unavailableExecutionBlockReader) Transactions(uint64, common.Hash) (*solid.TransactionsSSZ, error) {
-	return nil, snapshot_format.ErrExecutionBodyNotFound
-}
-
-func (unavailableExecutionBlockReader) Withdrawals(uint64, common.Hash) (*solid.ListSSZ[*cltypes.Withdrawal], error) {
-	panic("Withdrawals should not be called after transactions are unavailable")
+func (unavailableExecutionBlockReader) TransactionsAndWithdrawals(uint64, common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
+	return nil, nil, snapshot_format.ErrExecutionBodyNotFound
 }
 
 func (unavailableExecutionBlockReader) SetBeaconChainConfig(*clparams.BeaconChainConfig) {}
