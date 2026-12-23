@@ -153,7 +153,7 @@ func TestDefaultPayerVerification(t *testing.T) {
 }
 
 func setDelegateInput(wallet common.Address) []byte {
-	return append([]byte{0xca, 0x5e, 0xb5, 0xe1}, wallet[:]...)
+	return append([]byte{0x00}, wallet[:]...)
 }
 
 func TestDefaultSetDelegate(t *testing.T) {
@@ -248,7 +248,7 @@ func TestDefaultSetDelegateDispatch(t *testing.T) {
 	other := common.HexToAddress("0x4444")
 	setDelegate := setDelegateInput(wallet)
 	anotherSelector := setDelegateInput(wallet)
-	anotherSelector[3]++
+	anotherSelector[0] = 0xff
 	budget := mdgas.MdGas{Execution: 20_000, State: params.StateGasNewAccount + params.StateGasAuthBase}
 	for _, tc := range []struct {
 		name       string
