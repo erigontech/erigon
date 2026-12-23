@@ -17,6 +17,7 @@
 package solid
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -30,21 +31,21 @@ import (
 func makeTestHashes(n int, seed byte) []common.Hash {
 	hashes := make([]common.Hash, n)
 	for i := range hashes {
-		switch i {
-		case 0:
-			if seed == 0 {
-				continue
-			}
-		case 1:
-			if seed == 0 {
-				for j := range hashes[i] {
-					hashes[i][j] = 0xff
-				}
-				continue
-			}
-		}
 		for j := range hashes[i] {
 			hashes[i][j] = byte(i*31 + j*17 + int(seed))
+		}
+		if seed != 0 {
+			continue
+		}
+		switch i {
+		case 0:
+			hashes[i] = common.Hash{}
+		case 1:
+			for j := range hashes[i] {
+				hashes[i][j] = 0xff
+			}
+		default:
+			binary.LittleEndian.PutUint64(hashes[i][:], uint64(i))
 		}
 	}
 	return hashes
