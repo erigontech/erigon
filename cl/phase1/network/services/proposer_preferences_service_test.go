@@ -142,6 +142,24 @@ func TestProposerPreferencesServiceGloasForkBoundary(t *testing.T) {
 	}
 }
 
+func TestProposerPreferencesServiceIgnoresIzarUpgradeEpoch(t *testing.T) {
+	for _, slot := range []uint64{95, 96, 127, 128} {
+		t.Run(fmt.Sprint(slot), func(t *testing.T) {
+			service, _, clock, epbsPool, _ := setupProposerPreferencesService(t, gomock.NewController(t))
+			service.beaconCfg.IzarForkEpoch = 3
+			clock.EXPECT().GetCurrentSlot().Return(uint64(94)).AnyTimes()
+			err := service.ProcessMessage(t.Context(), nil, newTestSignedProposerPreferences(slot, 42))
+			if slot/32 == 3 {
+				require.ErrorIs(t, err, ErrIgnore)
+				require.ErrorContains(t, err, "upgrade epoch")
+				require.Empty(t, epbsPool.ProposerPreferences.Keys())
+				return
+			}
+			require.NotContains(t, fmt.Sprint(err), "upgrade epoch")
+		})
+	}
+}
+
 // Preferences for the first Gloas epoch are signed while the dependent state still carries the Fulu fork.
 func TestProposerPreferencesServiceSignatureDomainUsesProposalEpochForkVersion(t *testing.T) {
 	service, _, clock, epbsPool, forkChoiceMock := setupProposerPreferencesService(t, gomock.NewController(t))

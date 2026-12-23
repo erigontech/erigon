@@ -112,6 +112,9 @@ func (s *proposerPreferencesService) ProcessMessage(ctx context.Context, _ *uint
 	if proposalEpoch < s.beaconCfg.GloasForkEpoch {
 		return fmt.Errorf("%w: proposal epoch %d is pre-Gloas", ErrIgnore, proposalEpoch)
 	}
+	if proposalEpoch == s.beaconCfg.IzarForkEpoch && s.beaconCfg.IzarForkEpoch != 0 {
+		return fmt.Errorf("%w: proposal epoch %d is the upgrade epoch", ErrIgnore, proposalEpoch)
+	}
 	lookaheadEpoch := s.shufflingDependentEpoch(proposalEpoch)
 	lookaheadEpochStartSlot, ok := safeMultiplyUint64(lookaheadEpoch, s.beaconCfg.SlotsPerEpoch)
 	if !ok {
