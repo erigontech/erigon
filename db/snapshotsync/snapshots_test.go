@@ -2175,6 +2175,34 @@ func TestReleaseOfPinnedSupersededGenerationSkipsDirtyLock(t *testing.T) {
 	second.Close()
 }
 
+// The last release of the current generation has nothing to reclaim yet, so it must not wait for
+// dirtyLock; the publish that supersedes the generation reclaims it.
+func TestLastReleaseOfCurrentGenerationSkipsDirtyLock(t *testing.T) {
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, t.TempDir(), snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, log.New())
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	view := s.View()
+
+	s.dirtyLock.Lock()
+	released := make(chan struct{})
+	go func() {
+		view.Close()
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Error("the last release of the current generation waited for dirtyLock")
+	}
+	s.dirtyLock.Unlock()
+	<-released
+
+	require.NoError(t, s.OpenFolder())
+	s.dirtyLock.Lock()
+	defer s.dirtyLock.Unlock()
+	require.Same(t, s.visible.Load(), s.oldestVisible, "the publish reclaims the unpinned generation")
+}
+
 // A reader pinned to generation G1 keeps every segment G1 references alive, even once an
 // unpinned G2 has superseded it. Close must hand those segments to the generation chain
 // rather than close them inline, and the last reader to drain must then release the fds —
