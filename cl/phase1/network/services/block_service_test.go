@@ -2971,14 +2971,28 @@ func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
 	}
 }
 
-func TestBlockServiceGossipIgnoreWinsOverAttesterSlashings(t *testing.T) {
-	service, child, fcu, _, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
-		block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
-	})
-	fcu.RejectsAttesterSlashingsFn = func(uint64) bool { return true }
+func TestBlockServiceGossipAttesterSlashingsRejectBeforeIgnoreChecks(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mutate func(*mock_services.ForkChoiceStorageMock, common.Hash)
+	}{
+		{name: "parent payload is not verified", mutate: func(*mock_services.ForkChoiceStorageMock, common.Hash) {}},
+		{name: "parent header not found", mutate: func(fcu *mock_services.ForkChoiceStorageMock, parentRoot common.Hash) {
+			delete(fcu.Headers, parentRoot)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, child, fcu, parentRoot, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
+				block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
+			})
+			test.mutate(fcu, parentRoot)
+			require.ErrorContains(t, service.ValidateGossip(t.Context(), child), test.name)
 
-	err := service.ValidateGossip(t.Context(), child)
+			fcu.RejectsAttesterSlashingsFn = func(uint64) bool { return true }
+			err := service.ValidateGossip(t.Context(), child)
 
-	require.ErrorIs(t, err, ErrIgnore)
-	require.ErrorContains(t, err, "parent payload is not verified")
+			require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
+			require.NotErrorIs(t, err, ErrIgnore)
+		})
+	}
 }
