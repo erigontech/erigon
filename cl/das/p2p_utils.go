@@ -154,6 +154,35 @@ func verifyKZGProofsBatch(sidecars []*cltypes.DataColumnSidecar, kzgCommitments 
 	return true
 }
 
+// VerifyPartialDataColumnSidecarKZGProofs verifies the cells of one column that the sidecar's bitmap selects.
+// kzgCommitments holds the commitments of all blobs of the block.
+func VerifyPartialDataColumnSidecarKZGProofs(sidecar *cltypes.PartialDataColumnSidecar, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment], columnIndex uint64) bool {
+	blobIndices := sidecar.CellsPresentBitmap.GetOnIndices()
+	if sidecar.PartialColumn.Len() != len(blobIndices) || sidecar.KzgProofs.Len() != len(blobIndices) {
+		return false
+	}
+	var (
+		cellIndices = make([]uint64, len(blobIndices))
+		commitments = make([]goethkzg.KZGCommitment, len(blobIndices))
+		cells       = make([]*goethkzg.Cell, len(blobIndices))
+		proofs      = make([]goethkzg.KZGProof, len(blobIndices))
+	)
+	for i, blobIndex := range blobIndices {
+		if blobIndex >= kzgCommitments.Len() {
+			return false
+		}
+		cellIndices[i] = columnIndex
+		commitments[i] = goethkzg.KZGCommitment(*kzgCommitments.Get(blobIndex))
+		cells[i] = (*goethkzg.Cell)(sidecar.PartialColumn.Get(i))
+		proofs[i] = goethkzg.KZGProof(*sidecar.KzgProofs.Get(i))
+	}
+	if err := kzg.Ctx().VerifyCellKZGProofBatch(commitments, cellIndices, cells, proofs); err != nil {
+		log.Debug("failed to verify partial data column cell kzg proofs", "error", err)
+		return false
+	}
+	return true
+}
+
 // splitByKZGProofs splits the sidecars by whether their KZG proofs verify. A failed batch is re-checked column by column.
 func splitByKZGProofs(sidecars []*cltypes.DataColumnSidecar, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) (valid, invalid []*cltypes.DataColumnSidecar) {
 	if verifyKZGProofsBatch(sidecars, kzgCommitments) {
@@ -191,13 +220,22 @@ func VerifyDataColumnSidecarInclusionProof(sidecar *cltypes.DataColumnSidecar) b
 		return false
 	}
 
+	return verifyKzgCommitmentsInclusionProof(sidecar.KzgCommitments, sidecar.KzgCommitmentsInclusionProof, sidecar.SignedBlockHeader)
+}
+
+// VerifyPartialDataColumnHeaderInclusionProof verifies that the header's commitments are included in its block.
+func VerifyPartialDataColumnHeaderInclusionProof(header *cltypes.PartialDataColumnHeader) bool {
+	return verifyKzgCommitmentsInclusionProof(header.KzgCommitments, header.KzgCommitmentsInclusionProof, header.SignedBlockHeader)
+}
+
+func verifyKzgCommitmentsInclusionProof(kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment], proof solid.HashVectorSSZ, signedHeader *cltypes.SignedBeaconBlockHeader) bool {
 	// Convert branch to hashes for merkle proof verification
-	branch := make([]common.Hash, sidecar.KzgCommitmentsInclusionProof.Length())
+	branch := make([]common.Hash, proof.Length())
 	for i := range branch {
-		branch[i] = sidecar.KzgCommitmentsInclusionProof.Get(i)
+		branch[i] = proof.Get(i)
 	}
 
-	hashRoot, err := sidecar.KzgCommitments.HashSSZ()
+	hashRoot, err := kzgCommitments.HashSSZ()
 	if err != nil {
 		return false
 	}
@@ -207,6 +245,6 @@ func VerifyDataColumnSidecarInclusionProof(sidecar *cltypes.DataColumnSidecar) b
 		branch,
 		KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH,
 		BlobKzgCommitmentsSubtreeIndex,
-		sidecar.SignedBlockHeader.Header.BodyRoot,
+		signedHeader.Header.BodyRoot,
 	)
 }

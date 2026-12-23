@@ -82,6 +82,8 @@ type serviceGossipFinalizedCheckpoint struct {
 type serviceGossipMessage struct {
 	CurrentTimeMS *uint64 `yaml:"current_time_ms"`
 	SubnetID      *uint64 `yaml:"subnet_id"`
+	GroupID       string  `yaml:"group_id"`
+	ColumnIndex   uint64  `yaml:"column_index"`
 	Message       string  `yaml:"message"`
 	Expected      string  `yaml:"expected"`
 }
@@ -558,6 +560,8 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 		return processSubnetGossip(ctx, s.blob, message.SubnetID, data, version)
 	case strings.HasPrefix(name, "data_column_sidecar_"):
 		return processSubnetGossip(ctx, s.column, message.SubnetID, data, version)
+	case strings.HasPrefix(name, "partial_data_column_sidecar_"):
+		return processPartialGossip(ctx, s.column, root, message, data, version)
 	default:
 		return nil, fmt.Errorf("unsupported gossip message file %s", name)
 	}
@@ -587,6 +591,18 @@ func processGossipBlock(ctx context.Context, service services.BlockService, data
 	}
 	service.CommitGossipReservation(block)
 	return nil, nil
+}
+
+func processPartialGossip(ctx context.Context, service services.DataColumnSidecarService, root fs.FS, message serviceGossipMessage, data []byte, version clparams.StateVersion) (error, error) {
+	groupID := &cltypes.PartialDataColumnGroupID{}
+	if err := spectest.ReadSsz(root, version, message.GroupID+".ssz_snappy", groupID); err != nil {
+		return nil, fmt.Errorf("read group ID %s: %w", message.GroupID, err)
+	}
+	sidecar := cltypes.NewPartialDataColumnSidecar(version)
+	if err := sidecar.DecodeSSZ(data, int(version)); err != nil {
+		return nil, err
+	}
+	return service.ValidatePartial(ctx, message.ColumnIndex, groupID, sidecar), nil
 }
 
 func gossipVerdict(err error) string {

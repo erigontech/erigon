@@ -97,6 +97,30 @@ func TestVerifyKZGProofsBatch(t *testing.T) {
 	})
 }
 
+func TestVerifyPartialDataColumnSidecarKZGProofs(t *testing.T) {
+	columns, commitments := kzgBatchTestColumns(t)
+	column := columns[1]
+	blobs := commitments.Len()
+	require.Greater(t, blobs, 1)
+	newPartial := func(bitmap byte, blobIndices ...int) *cltypes.PartialDataColumnSidecar {
+		partial := cltypes.NewPartialDataColumnSidecar(clparams.FuluVersion)
+		partial.CellsPresentBitmap = solid.BitlistFromBytes([]byte{bitmap}, 8)
+		for _, i := range blobIndices {
+			partial.PartialColumn.Append(column.Column.Get(i))
+			partial.KzgProofs.Append(column.KzgProofs.Get(i))
+		}
+		return partial
+	}
+	last := blobs - 1
+	onlyLast := byte(1<<blobs | 1<<last)
+
+	require.True(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(onlyLast, last), commitments, column.Index))
+	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(onlyLast, last), commitments, column.Index+1), "another column")
+	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(onlyLast, 0), commitments, column.Index), "the cell of another blob")
+	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(onlyLast), commitments, column.Index), "a missing cell")
+	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(byte(2<<blobs|1<<blobs), last), commitments, column.Index), "a blob without a commitment")
+}
+
 func TestSplitByKZGProofs(t *testing.T) {
 	t.Run("valid columns", func(t *testing.T) {
 		columns, commitments := kzgBatchTestColumns(t)

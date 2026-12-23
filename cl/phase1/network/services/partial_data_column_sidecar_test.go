@@ -1,0 +1,171 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package services
+
+import (
+	"go.uber.org/mock/gomock"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/common"
+)
+
+// partialVerifiers stubs the checks of a partial sidecar and counts the calls.
+type partialVerifiers struct {
+	kzgValid       bool
+	kzgColumns     []uint64
+	inclusionCalls int
+}
+
+func (t *dataColumnSidecarTestSuite) stubPartialVerifiers() *partialVerifiers {
+	v := &partialVerifiers{kzgValid: true}
+	inclusionProof, kzgProofs := verifyPartialDataColumnHeaderInclusionProof, verifyPartialDataColumnSidecarKZGProofs
+	t.T().Cleanup(func() {
+		verifyPartialDataColumnHeaderInclusionProof, verifyPartialDataColumnSidecarKZGProofs = inclusionProof, kzgProofs
+	})
+	verifyPartialDataColumnHeaderInclusionProof = func(*cltypes.PartialDataColumnHeader) bool {
+		v.inclusionCalls++
+		return true
+	}
+	verifyPartialDataColumnSidecarKZGProofs = func(_ *cltypes.PartialDataColumnSidecar, _ *solid.ListSSZ[*cltypes.KZGCommitment], columnIndex uint64) bool {
+		v.kzgColumns = append(v.kzgColumns, columnIndex)
+		return v.kzgValid
+	}
+	blsVerify = func(_, _, _ []byte) (bool, error) { return true, nil }
+	t.mockSyncedData.EXPECT().Syncing().Return(false).AnyTimes()
+	t.mockSyncedData.EXPECT().ViewHeadState(gomock.Any()).Return(nil).AnyTimes()
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	t.mockForkChoice.Headers[testParentRoot] = &cltypes.BeaconBlockHeader{Slot: testSlot - 1}
+	return v
+}
+
+// createMockPartialSidecar returns a sidecar with the cell of a block's only blob.
+func createMockPartialSidecar(version clparams.StateVersion) *cltypes.PartialDataColumnSidecar {
+	sidecar := cltypes.NewPartialDataColumnSidecar(version)
+	sidecar.CellsPresentBitmap = solid.BitlistFromBytes([]byte{0b11}, 1)
+	sidecar.PartialColumn.Append(&cltypes.Cell{})
+	sidecar.KzgProofs.Append(&cltypes.KZGProof{})
+	return sidecar
+}
+
+func (t *dataColumnSidecarTestSuite) createMockPartialHeader(slot uint64) (*cltypes.PartialDataColumnHeader, *cltypes.PartialDataColumnGroupID) {
+	header := cltypes.NewPartialDataColumnHeader()
+	header.SignedBlockHeader.Header.Slot = slot
+	header.SignedBlockHeader.Header.ParentRoot = testParentRoot
+	header.SignedBlockHeader.Header.ProposerIndex = 1
+	header.KzgCommitments.Append(&cltypes.KZGCommitment{1})
+	root, err := header.SignedBlockHeader.Header.HashSSZ()
+	t.Require().NoError(err)
+	return header, cltypes.NewPartialDataColumnGroupID(clparams.FuluVersion, root, 0)
+}
+
+func (t *dataColumnSidecarTestSuite) importMockGloasBlock(root common.Hash) {
+	t.mockForkChoice.Headers[root] = &cltypes.BeaconBlockHeader{Slot: testSlot}
+	t.mockForkChoice.Blocks[root] = createMockGloasBlock(testSlot)
+}
+
+func (t *dataColumnSidecarTestSuite) TestValidatePartial_WhenSyncing_Ignores() {
+	t.mockSyncedData.EXPECT().Syncing().Return(true)
+
+	group := cltypes.NewPartialDataColumnGroupID(clparams.GloasVersion, testBlockRoot, testSlot)
+	err := t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, group, createMockPartialSidecar(clparams.GloasVersion))
+
+	t.ErrorIs(err, ErrIgnore)
+}
+
+func (t *dataColumnSidecarTestSuite) TestValidatePartial_Gloas() {
+	verifiers := t.stubPartialVerifiers()
+	t.activateGloas()
+	failedRoot, unknownRoot := common.Hash{0xfa}, common.Hash{0xaa}
+	t.importMockGloasBlock(testBlockRoot)
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{failedRoot: {}}
+
+	validate := func(root common.Hash, slot uint64) error {
+		group := cltypes.NewPartialDataColumnGroupID(clparams.GloasVersion, root, slot)
+		return t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 3, group, createMockPartialSidecar(clparams.GloasVersion))
+	}
+
+	t.ErrorIs(validate(unknownRoot, testSlot), ErrIgnore)
+
+	err := validate(failedRoot, testSlot)
+	t.ErrorContains(err, "failed validation")
+	t.NotErrorIs(err, ErrIgnore)
+
+	err = validate(testBlockRoot, testSlot+1)
+	t.ErrorContains(err, "does not match block slot")
+	t.NotErrorIs(err, ErrIgnore)
+	t.Empty(verifiers.kzgColumns)
+
+	t.NoError(validate(testBlockRoot, testSlot))
+	t.Equal([]uint64{3}, verifiers.kzgColumns)
+}
+
+func (t *dataColumnSidecarTestSuite) TestValidatePartial_IgnoresSchemaOfAnotherFork() {
+	verifiers := t.stubPartialVerifiers()
+
+	t.importMockGloasBlock(testBlockRoot)
+	group := cltypes.NewPartialDataColumnGroupID(clparams.GloasVersion, testBlockRoot, testSlot)
+	t.ErrorIs(t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, group, createMockPartialSidecar(clparams.GloasVersion)), ErrIgnore)
+
+	t.activateGloas()
+	header, fuluGroup := t.createMockPartialHeader(testSlot)
+	sidecar := createMockPartialSidecar(clparams.FuluVersion)
+	sidecar.Header.Append(header)
+	t.ErrorIs(t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, fuluGroup, sidecar), ErrIgnore)
+	t.Empty(verifiers.kzgColumns)
+}
+
+func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluKeepsValidHeaderOfRejectedCells() {
+	verifiers := t.stubPartialVerifiers()
+	header, group := t.createMockPartialHeader(testSlot)
+	cells := createMockPartialSidecar(clparams.FuluVersion)
+	withHeader := createMockPartialSidecar(clparams.FuluVersion)
+	withHeader.Header.Append(header)
+	validate := func(column uint64, sidecar *cltypes.PartialDataColumnSidecar) error {
+		return t.dataColumnSidecarService.ValidatePartial(t.T().Context(), column, group, sidecar)
+	}
+
+	t.ErrorIs(validate(0, cells), ErrIgnore)
+
+	verifiers.kzgValid = false
+	err := validate(0, withHeader)
+	t.ErrorContains(err, "invalid kzg proofs")
+	t.NotErrorIs(err, ErrIgnore)
+
+	verifiers.kzgValid = true
+	t.NoError(validate(1, cells))
+	t.NoError(validate(2, withHeader))
+	t.Equal([]uint64{0, 1, 2}, verifiers.kzgColumns)
+	t.Equal(1, verifiers.inclusionCalls, "a header equal to the validated one is not verified again")
+}
+
+func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluDoesNotKeepHeaderOfUnknownProposer() {
+	t.stubPartialVerifiers()
+	header, group := t.createMockPartialHeader(testSlot)
+	sidecar := createMockPartialSidecar(clparams.FuluVersion)
+	sidecar.Header.Append(header)
+
+	t.setExpectedProposer(0, ErrIgnore)
+	t.ErrorIs(t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, group, sidecar), ErrIgnore)
+	t.ErrorIs(t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, group, createMockPartialSidecar(clparams.FuluVersion)), ErrIgnore)
+
+	t.setExpectedProposer(2, nil)
+	err := t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, group, sidecar)
+	t.ErrorContains(err, "does not match expected proposer")
+	t.NotErrorIs(err, ErrIgnore)
+}
