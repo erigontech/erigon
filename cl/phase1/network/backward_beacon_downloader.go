@@ -208,6 +208,10 @@ func backfilledGloasEnvelopeSigningKey(anchorState *state.CachingBeaconState, bl
 	}
 
 	envelopeEpoch := state.GetEpochAtSlot(anchorState.BeaconConfig(), block.Block.Slot)
+	// An Izar state no longer holds the BLS keys that signed the envelopes before the fork.
+	if anchorState.Version() >= clparams.IzarVersion && envelopeEpoch < anchorState.BeaconConfig().IzarForkEpoch {
+		return common.Bytes48{}, false, nil
+	}
 	builderIndex := envelope.Message.BuilderIndex
 	if builderIndex == clparams.BuilderIndexSelfBuild {
 		validator, err := anchorState.ValidatorForValidatorIndex(int(block.Block.ProposerIndex))

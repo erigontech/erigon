@@ -196,6 +196,34 @@ func TestValidateBackfilledPQEnvelopeSignature(t *testing.T) {
 	require.ErrorIs(t, validateBackfilledGloasEnvelopeSignature(anchorState, block, signed), pq.ErrInvalidSignature)
 }
 
+func TestBackfilledEnvelopeBeforeIzarIsNotVerifiedWithAnIzarAnchor(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 0
+	cfg.IzarForkEpoch = 3
+	envelopeSlot := (cfg.IzarForkEpoch - 1) * cfg.SlotsPerEpoch
+
+	anchorState := state.New(&cfg)
+	anchorState.SetVersion(clparams.IzarVersion)
+	require.NoError(t, anchorState.SetSlot(cfg.IzarForkEpoch*cfg.SlotsPerEpoch))
+	proposer := solid.NewValidatorPQ()
+	proposer.SetPublicKey(common.Bytes48{8: 1})
+	require.NoError(t, anchorState.AddValidator(proposer, cfg.MaxEffectiveBalance))
+
+	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.HezeVersion)
+	block.Block.Slot = envelopeSlot
+	envelope := cltypes.NewExecutionPayloadEnvelopeWithVersion(&cfg, clparams.HezeVersion)
+	envelope.BuilderIndex = clparams.BuilderIndexSelfBuild
+	envelope.Payload.SlotNumber = envelopeSlot
+	signed := &cltypes.SignedExecutionPayloadEnvelope{Message: envelope, Signature: common.Bytes96{1}}
+
+	require.NoError(t, validateBackfilledGloasEnvelopeSignature(anchorState, block, signed))
+	downloader := NewBackwardBeaconDownloader(t.Context(), nil, nil, nil, nil, &cfg)
+	t.Cleanup(downloader.reqInterval.Stop)
+	downloader.SetGloasEnvelopeSignatureValidator(anchorState)
+	require.False(t, downloader.GloasEnvelopeSignatureVerifiable(block, signed))
+}
+
 func TestGloasEnvelopeSignatureVerifiable(t *testing.T) {
 	cfg := gloasFromGenesisConfig()
 	envelopeSlot := 2 * cfg.SlotsPerEpoch
