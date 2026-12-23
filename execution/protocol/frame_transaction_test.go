@@ -331,6 +331,135 @@ func TestKeyedAccountVerification(t *testing.T) {
 	}
 }
 
+func setKeyInput(verifier common.Address, key []byte) []byte {
+	return append(append([]byte{1}, verifier[:]...), key...)
+}
+
+func TestDefaultSetKey(t *testing.T) {
+	const entryGas = 100
+	const indicatorGas = 9000
+	coldSload := params.ColdStorageAccessCostEIP8038
+	warmRead := params.WarmStorageReadCostEIP2929
+	slotWrite := params.StorageWriteCostEIP8038
+	newVerifier := types.FrameLeanSphincsVerifier
+	oldVerifier := common.HexToAddress("0x9999")
+	key := func(b byte, n int) []byte { return bytes.Repeat([]byte{b}, n) }
+	oldKey, newKey := key(5, 32), key(7, 40)
+
+	for _, tc := range []struct {
+		name          string
+		keyed         bool   // the sender is a keyed account under oldVerifier and oldKey
+		data          []byte // nil means set-key to newVerifier and newKey
+		newKey        []byte
+		noCurrentKey  bool // no claim for the current key
+		noNewKey      bool // no claim for the new key
+		budget        mdgas.MdGas
+		wantErr       error
+		wantExecution uint64 // execution gas the frame spends
+		wantState     uint64
+	}{
+		{
+			name:          "account without code becomes keyed",
+			wantExecution: entryGas + indicatorGas + 2*(coldSload+slotWrite),
+			wantState:     params.StateGasAuthBase + 2*params.StateGasPerStorageSet,
+		},
+		// The old key is written in this transaction, so replacing a word is a
+		// dirty SSTORE: it pays the warm access only.
+		{
+			name: "keyed account replaces its key", keyed: true,
+			wantExecution: entryGas + 2*coldSload + 2*warmRead,
+		},
+		{
+			name: "longer key takes a third word", keyed: true, newKey: key(7, 44),
+			wantExecution: entryGas + 2*coldSload + 2*warmRead + coldSload + slotWrite,
+			wantState:     params.StateGasPerStorageSet,
+		},
+		{name: "new key is not proven", noNewKey: true, wantErr: vm.ErrExecutionReverted, wantExecution: entryGas},
+		{name: "current key is not proven", noCurrentKey: true, wantErr: vm.ErrExecutionReverted, wantExecution: entryGas},
+		{name: "current stored key is not proven", keyed: true, noCurrentKey: true, wantErr: vm.ErrExecutionReverted, wantExecution: entryGas + 2*coldSload},
+		{name: "key of 31 bytes", data: setKeyInput(newVerifier, key(7, 31)), wantErr: vm.ErrExecutionReverted, wantExecution: entryGas},
+		{name: "key of 65 bytes", data: setKeyInput(newVerifier, key(7, 65)), wantErr: vm.ErrExecutionReverted, wantExecution: entryGas},
+		{
+			name:    "execution gas below the second key word",
+			budget:  mdgas.MdGas{Execution: entryGas + indicatorGas + 2*(coldSload+slotWrite) - 1, State: 1_000_000},
+			wantErr: vm.ErrOutOfGas,
+		},
+		{
+			name:    "state gas below the second key word",
+			budget:  mdgas.MdGas{Execution: 100_000, State: params.StateGasAuthBase + 2*params.StateGasPerStorageSet - 1},
+			wantErr: vm.ErrOutOfGas,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			sender := accounts.InternAddress(tx.SenderAddress)
+			if tc.keyed {
+				setKeyedAccount(t, ts, sender, oldVerifier, oldKey)
+			}
+			wantKey := newKey
+			if tc.newKey != nil {
+				wantKey = tc.newKey
+			}
+			data := tc.data
+			if data == nil {
+				data = setKeyInput(newVerifier, wantKey)
+			}
+			budget := tc.budget
+			if budget == (mdgas.MdGas{}) {
+				budget = mdgas.MdGas{Execution: 100_000, State: 1_000_000}
+			}
+			tx.Frames = []types.Frame{{Mode: types.FrameSender, Data: data, Limits: budget}}
+			ts.AddAddressToAccessList(sender)
+			ctx := ts.NewFrameContext(tx, uint256.Int{})
+			evm.FrameContext = ctx
+			ctx.SenderApproved = true
+			hash := ctx.SigningHash()
+			if !tc.noCurrentKey {
+				if tc.keyed {
+					ctx.RecordClaim(types.NewFrameClaim(oldVerifier, oldKey, hash[:]))
+				} else {
+					address := tx.SenderAddress.Hash()
+					ctx.RecordClaim(types.NewFrameClaim(types.FrameSecp256k1Verifier, address[:], hash[:]))
+				}
+			}
+			if !tc.noNewKey {
+				ctx.RecordClaim(types.NewFrameClaim(newVerifier, wantKey, hash[:]))
+			}
+			snapshot := ts.PushSnapshot()
+			out, left, err := evm.ExecuteTransactionFrame()
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Empty(t, out)
+			if tc.wantErr != nil {
+				ts.RevertToSnapshot(snapshot, err)
+			}
+			ts.PopSnapshot(snapshot)
+			if errors.Is(tc.wantErr, vm.ErrOutOfGas) {
+				require.Zero(t, left)
+			} else {
+				require.Equal(t, budget.Execution-tc.wantExecution, left)
+				require.Equal(t, budget.State-tc.wantState, ctx.StateGasLeft())
+			}
+			code, err := ts.GetCode(sender)
+			require.NoError(t, err)
+			wantVerifier, wantStored := newVerifier, wantKey
+			if tc.wantErr != nil {
+				wantVerifier, wantStored = oldVerifier, oldKey
+				if !tc.keyed {
+					require.Empty(t, code)
+					return
+				}
+			}
+			require.Equal(t, types.FrameKeyedAccountCode, code)
+			for i, want := range types.EncodeFrameAccountKey(wantVerifier, wantStored) {
+				got, err := ts.GetState(sender, types.FrameKeySlot(i))
+				require.NoError(t, err)
+				require.Equal(t, want, got, "key word %d", i)
+			}
+		})
+	}
+}
+
 func TestDefaultSetDelegateDispatch(t *testing.T) {
 	wallet := common.HexToAddress("0x2222")
 	other := common.HexToAddress("0x4444")
