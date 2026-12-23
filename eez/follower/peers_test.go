@@ -244,8 +244,8 @@ func TestBootFromPeersWaits(t *testing.T) {
 }
 
 // TestBootFromPeersRestart: a follower restarted more than 1,024 blocks below
-// the root L1 has finalized since rewinds to its own finalized block, with
-// that block's parent finalized so that a settled sibling may replace it,
+// the root L1 has finalized since keeps its head and finalizes the parent of
+// its finalized block, so that a settled sibling may replace that block,
 // syncs from its L2 peer again, executing and finalizing what it fetched
 // every LoopBlockLimit blocks, and seeds at the new finalized L1 block.
 func TestBootFromPeersRestart(t *testing.T) {
@@ -267,16 +267,45 @@ func TestBootFromPeersRestart(t *testing.T) {
 	require.NoError(t, again.follower.Boot(t.Context()))
 
 	calls := fcs.made()[before:]
-	f, p := finalized.Hash(), finalized.ParentHash()
-	require.Equal(t, [3]common.Hash{f, f, f}, calls[0], "rewound to the local finalized block")
-	require.Equal(t, [3]common.Hash{f, p, p}, calls[1], "its parent finalized")
+	head, p := above[0].Blocks[1].Hash(), finalized.ParentHash()
+	require.Equal(t, [3]common.Hash{head, p, p}, calls[0], "the head kept, the finalized block's parent finalized")
 	at := slices.Index(calls, [3]common.Hash{root.Hash(), root.Hash(), root.Hash()})
 	require.Positive(t, at, "fork choice to the root")
-	for _, call := range calls[2:at] {
+	for _, call := range calls[1:at] {
 		require.Equal(t, [3]common.Hash{call[0], call[0], call[0]}, call, "fetched blocks are finalized as they execute")
 	}
-	require.Len(t, calls[2:at], 2, "a fork choice every 500 of 1,200 blocks")
+	require.Len(t, calls[1:at], 2, "a fork choice every 500 of 1,200 blocks")
 	again.requireBlocks(t, blocksOf(append(append(first, above...), more...)...)...)
+	require.Equal(t, root.NumberU64(), again.follower.Status().Finalized)
+	r, ok := again.follower.Deriver().Last()
+	require.True(t, ok)
+	require.Equal(t, f2.Number, r.L1Block)
+}
+
+// TestBootFromPeersRestartAboveFinalized: a follower restarted with more
+// blocks above its finalized block than the execution module can unwind,
+// none of which L1 has finalized, syncs on from them to the root L1
+// finalized since.
+func TestBootFromPeersRestartAboveFinalized(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	first := composeBatches(t, c, 1, 3)
+	finalizeHead(t, c)
+	n, _, fcs := newPeersNode(t, c, c.L1, true)
+	require.NoError(t, n.follower.Boot(t.Context()))
+	f := first[0].Blocks[len(first[0].Blocks)-1]
+
+	held := composeBatches(t, c, 1, 120)
+	tip := held[0].Blocks[len(held[0].Blocks)-1]
+	require.NoError(t, fcs.Chain.Insert(t.Context(), held[0].Blocks))
+	require.NoError(t, fcs.Chain.ForkChoice(t.Context(), tip.Hash(), tip.Hash(), f.Hash()))
+	require.Greater(t, tip.NumberU64(), f.NumberU64()+96, "past the blocks the module keeps changesets for")
+
+	more := composeBatches(t, c, 1, 3)
+	f2 := finalizeHead(t, c)
+	root := more[0].Blocks[len(more[0].Blocks)-1]
+	again := n.restart(t, c.L1, fcs, peersMode(newFetcher(t, newPeerSentry(c.L2, true), fcs.Chain)))
+	require.NoError(t, again.follower.Boot(t.Context()))
+	again.requireBlocks(t, blocksOf(append(append(first, held...), more...)...)...)
 	require.Equal(t, root.NumberU64(), again.follower.Status().Finalized)
 	r, ok := again.follower.Deriver().Last()
 	require.True(t, ok)

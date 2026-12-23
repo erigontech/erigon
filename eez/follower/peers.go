@@ -94,7 +94,7 @@ func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 
 		f.setPhase(PhaseSyncing)
 		if bound == nil {
-			if bound, err = f.rewindToFinalized(ctx); err != nil {
+			if bound, err = f.lowerFinalized(ctx); err != nil {
 				return 0, refused(err)
 			}
 		}
@@ -180,11 +180,12 @@ func (f *Follower) checkExtends(ctx context.Context, hash common.Hash, bound *ty
 	}
 }
 
-// rewindToFinalized makes the local finalized block, genesis before any,
-// the head, and its parent finalized, so that a block L1 settled in its
-// place may replace it. It returns the block a sync from peers must keep:
-// that parent, or genesis.
-func (f *Follower) rewindToFinalized(ctx context.Context) (*types.Header, error) {
+// lowerFinalized makes the parent of the local finalized block finalized,
+// so that a block L1 settled in that block's place may replace it, and
+// returns the block a sync from peers must keep: that parent, or genesis
+// before any finalized block. The head stays: the execution module cannot
+// unwind far below it.
+func (f *Follower) lowerFinalized(ctx context.Context) (*types.Header, error) {
 	hash, err := f.chain.Finalized(ctx)
 	if err != nil {
 		return nil, err
@@ -199,24 +200,20 @@ func (f *Follower) rewindToFinalized(ctx context.Context) (*types.Header, error)
 			return nil, fmt.Errorf("finalized block %x is not canonical", hash)
 		}
 	}
-	h, err := f.chain.HeaderByNumber(ctx, number)
+	p, err := f.chain.HeaderByNumber(ctx, max(number, 1)-1)
 	if err != nil {
 		return nil, err
 	}
-	if err := f.chain.ForkChoice(ctx, h.Hash(), h.Hash(), h.Hash()); err != nil {
-		return nil, err
+	if number > 0 {
+		head, err := f.chain.Head(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := f.chain.ForkChoice(ctx, head.Hash(), p.Hash(), p.Hash()); err != nil {
+			return nil, err
+		}
 	}
 	f.logger.Info("[eez] syncing L2 history from peers", "event", "eez.node.sync.rewound", "finalized", number)
-	if number == 0 {
-		return h, nil
-	}
-	p, err := f.chain.HeaderByNumber(ctx, number-1)
-	if err != nil {
-		return nil, err
-	}
-	if err := f.chain.ForkChoice(ctx, h.Hash(), p.Hash(), p.Hash()); err != nil {
-		return nil, err
-	}
 	return p, nil
 }
 
@@ -240,8 +237,7 @@ func (f *Follower) extend(bound *types.Header) func(context.Context, []*types.Bl
 			return nil
 		}
 		pending = 0
-		// Finalized with the head: a restart rewinds no further than the
-		// execution module keeps changesets for.
+		// Finalized with the head: the root L1 finalized descends from it.
 		last := blocks[len(blocks)-1].Hash()
 		return f.chain.ForkChoice(ctx, last, last, last)
 	}
