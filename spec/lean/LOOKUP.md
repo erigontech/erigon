@@ -147,6 +147,15 @@ This is what makes retention safe to narrow. A node holds a recent window and
 fetches what it needs below it; holding is not reading. Take the fetch away and
 the window stops being a retention policy and becomes a bound on correctness.
 
+The window is measured from a tip that moves, so whether a range is inside it
+is a standing question and not a fact settled when the range was declared. A
+range admitted while it sat above the floor falls below it as the tip advances.
+A node that asks only at admission leaves that declaration in place for ever —
+a name it will never hold and will never fetch. The exit therefore has to be a
+re-evaluation the node runs on its own clock, rather than an effect of whatever
+step moved the floor: the step that moves the floor does not know which
+declarations the move has stranded.
+
 ## Identity and location
 
 Two different things are called a file's name, and an interface that does not

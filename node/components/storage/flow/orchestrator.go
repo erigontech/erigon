@@ -2308,6 +2308,43 @@ func (o *Orchestrator) Wants(e *snapshot.FileEntry, offer Offer) bool {
 	return o.wanted == nil || o.wanted(e, offer)
 }
 
+// Unwanted re-asks the narrowing for names the node already declared, against
+// the tips every peer currently claims rather than the offer that admitted
+// each. The tips move as the fleet advances, so a range admitted while it sat
+// above this node's floor can fall below it later.
+//
+// Asked for the whole set at once: the tips are one derivation for every name,
+// and per-name derivation would walk the claims again for each.
+//
+// A name no peer claims is not reported: silence is not a refusal, and the
+// node declares names of its own that no offer carried.
+func (o *Orchestrator) Unwanted(names []string) []string {
+	if o == nil || o.wanted == nil || len(names) == 0 {
+		return nil
+	}
+	o.peerMu.RLock()
+	defer o.peerMu.RUnlock()
+	entries := make([]*snapshot.FileEntry, 0, len(o.peerFiles))
+	for _, claim := range o.peerFiles {
+		if claim != nil && claim.entry != nil && len(claim.peers) > 0 {
+			entries = append(entries, claim.entry)
+		}
+	}
+	offer := offeredFrom(entries)
+
+	unwanted := make([]string, 0, len(names))
+	for _, name := range names {
+		claim, ok := o.peerFiles[name]
+		if !ok || claim == nil || claim.entry == nil {
+			continue
+		}
+		if !o.wanted(claim.entry, offer) {
+			unwanted = append(unwanted, name)
+		}
+	}
+	return unwanted
+}
+
 // offeredFrom reads the tips an offer reaches. The derivation belongs to the
 // manifest, not to the orchestrator: a tip read off entry fields is zero for
 // whichever sender puts the range in the other pair, and a beacon-block name

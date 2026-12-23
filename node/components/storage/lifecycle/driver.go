@@ -140,6 +140,11 @@ type Driver struct {
 	// this stop-the-symptom mechanism.
 	QuarantineThreshold int
 
+	// Unretained picks out, from names this node has declared, those whose
+	// range its retention policy no longer wants. Asked once per sweep for
+	// the whole set. nil → nothing is withdrawn.
+	Unretained func(names []string) []string
+
 	// Internal state.
 	mu          sync.Mutex
 	running     bool
@@ -332,31 +337,16 @@ func (d *Driver) Sweep(ctx context.Context, logger log.Logger) {
 	d.clearRetiredGoneFiles(logger)
 	d.discoverNewFiles(logger)
 	d.removeGoneFiles(logger)
+	d.withdrawUnretained(logger)
 	view := d.Inv.View()
 	defer view.Close()
 
-	for _, domain := range snapshot.AllDomains {
-		for _, e := range view.Files(domain) {
-			d.dispatch(ctx, e, logger)
-		}
-	}
-	for _, e := range view.BlockFiles() {
+	// Meta, salt and caplin files are dispatched alongside the rest: they
+	// advance through OnMetaReady, not OnIndexing, and left out of the walk
+	// they sit at Downloaded for ever and hang any gate waiting on phase 1.
+	eachEntry(view, func(e *snapshot.FileEntry) {
 		d.dispatch(ctx, e, logger)
-	}
-	// Meta + salt + caplin files have their own lifecycle path —
-	// dispatched via OnMetaReady (auto-advance to Advertisable if no
-	// handler wired), not OnIndexing. Without iterating these here,
-	// they sit at LifecycleDownloaded forever and any downstream gate
-	// requiring "all phase-1 files at Indexed+" hangs.
-	for _, e := range view.MetaFiles() {
-		d.dispatch(ctx, e, logger)
-	}
-	for _, e := range view.SaltFiles() {
-		d.dispatch(ctx, e, logger)
-	}
-	for _, e := range view.CaplinFiles() {
-		d.dispatch(ctx, e, logger)
-	}
+	})
 }
 
 // SweepEpoch counts sweeps that have begun. Handlers whose work is a global
@@ -544,23 +534,7 @@ func (d *Driver) removeGoneFiles(logger log.Logger) {
 		}
 	}
 	view := d.Inv.View()
-	for _, domain := range snapshot.AllDomains {
-		for _, e := range view.Files(domain) {
-			check(e)
-		}
-	}
-	for _, e := range view.BlockFiles() {
-		check(e)
-	}
-	for _, e := range view.MetaFiles() {
-		check(e)
-	}
-	for _, e := range view.SaltFiles() {
-		check(e)
-	}
-	for _, e := range view.CaplinFiles() {
-		check(e)
-	}
+	eachEntry(view, check)
 	view.Close()
 
 	orphans := d.orphansOf(gone)

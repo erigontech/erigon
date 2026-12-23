@@ -1073,6 +1073,9 @@ func (p *Provider) Initialize(deps Deps) error {
 				p.LifecycleDriver.Stop()
 				return fmt.Errorf("storage: orchestrator.SetWanted: %w", err)
 			}
+			// The floor rises as the fleet advances, so the same narrowing
+			// has to be re-asked for what the node already declared.
+			p.LifecycleDriver.Unretained = p.Orchestrator.Unwanted
 			logger.Info("[storage] fetching only what this node's retention lets it read",
 				"prune.mode", config.Prune.String())
 		}

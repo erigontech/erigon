@@ -1673,6 +1673,19 @@ theorem an_unwind_lowers_the_retention_floor
     retentionFloor tip' depth ≤ retentionFloor tip depth :=
   Nat.sub_le_sub_right h depth
 
+/-- A range is retained while it sits at or above the floor. -/
+def retains (tip depth c : Nat) : Bool := decide (retentionFloor tip depth ≤ c)
+
+/-- **The answer that admitted a range does not keep it.** The floor is measured
+    from the tip, so a range admitted while it sat above the floor falls below
+    it as the tip advances. Asking only at admission leaves such a declaration
+    standing for ever, neither held nor ever to be fetched: the question is a
+    standing one, re-asked of what the node has already declared. -/
+theorem the_admitting_answer_does_not_keep_a_range :
+    ∃ tip tip' depth c,
+      tip ≤ tip' ∧ retains tip depth c = true ∧ retains tip' depth c = false :=
+  ⟨10, 20, 5, 6, by decide⟩
+
 /-! ### The grant narrows to the extension, and never back
 
     An extension is a narrowing of the one grant, not a second namespace with a

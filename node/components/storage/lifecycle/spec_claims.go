@@ -42,8 +42,13 @@ var _ = traced.Lookup_derivedFromLayout
 var _ = traced.Lookup_isVouched
 var _ = traced.Lookup_no_policy_accepts_broken_integrity
 var _ = traced.Lookup_requiring_a_vouching_refuses_an_unvouched_offer
+var _ = traced.Lookup_retains
+var _ = traced.Lookup_the_admitting_answer_does_not_keep_a_range
 var _ = traced.Lookup_the_layout_is_its_own_axis
 var _ = traced.Lookup_usable
+
+// Lookup.retains, Lookup.the_admitting_answer_does_not_keep_a_range
+var _ = (*Driver).withdrawUnretained
 
 // Lookup.an_axis_read_off_the_registry_splits_one_tree, Lookup.derivedFromLayout, Lookup.the_layout_is_its_own_axis
 var _ = BuildOnBatchValidationWithHook
