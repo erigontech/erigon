@@ -478,6 +478,51 @@ func TestFrameTransactionGasLimit(t *testing.T) {
 		tx.Frames[0].Target = nil
 		require.Equal(t, uint64(12_000+9*64), tx.GetGasLimit()) // The nine-byte frame is floor-bound.
 	})
+	t.Run("protocol verifier proof floor", func(t *testing.T) {
+		const proofLen = 65
+		data := append([]byte{32, 32, 1}, make([]byte, 63+proofLen)...)
+		contractVerifier := common.HexToAddress("0x1234")
+		for target, wantProofRate := range map[common.Address]int{
+			FrameSecp256k1Verifier:   48,
+			FrameLeanSphincsVerifier: 48,
+			contractVerifier:         64,
+		} {
+			tx := FrameTransaction{Frames: []Frame{{Mode: FrameProof, Target: &target, Data: data}}}
+			encoded, err := rlp.EncodeToBytes(&tx.Frames[0])
+			require.NoError(t, err)
+			_, floor, _, err := tx.GasLimits()
+			require.NoError(t, err)
+			require.EqualValues(t, 12_000+64*(len(encoded)-proofLen)+wantProofRate*proofLen, floor, "verifier %x", target)
+		}
+	})
+}
+
+func TestFrameTransactionStaticLimits(t *testing.T) {
+	t.Parallel()
+	valid := func() FrameTransaction {
+		return FrameTransaction{Frames: []Frame{{Mode: FrameVerify, Flags: FrameApproveBoth}}}
+	}
+	limit := new(uint256.Int).Lsh(uint256.NewInt(1), 128)
+	below := new(uint256.Int).SubUint64(limit, 1)
+	t.Run("fees below 2**128", func(t *testing.T) {
+		tx := valid()
+		tx.Fees.MaxFee, tx.Fees.TipCap = *below, *below
+		require.NoError(t, tx.Validate())
+		tx.Fees.MaxFee = *limit
+		require.ErrorContains(t, tx.Validate(), "max fee")
+		tx.Fees.MaxFee, tx.Fees.TipCap = *below, *limit
+		require.ErrorContains(t, tx.Validate(), "priority fee")
+	})
+	t.Run("total gas cap", func(t *testing.T) {
+		tx := valid()
+		tx.Frames[0].Limits.Execution = 100_000 // Above the floor, so the state limit's encoding does not move the execution limit.
+		_, _, limits, err := tx.GasLimits()
+		require.NoError(t, err)
+		tx.Frames[0].Limits.State = params.MaxTxnTotalGasLimit - limits.Execution
+		require.NoError(t, tx.Validate())
+		tx.Frames[0].Limits.State++
+		require.ErrorContains(t, tx.Validate(), "total gas cap")
+	})
 }
 
 func TestFrameTransactionGasLimitsNoAllocations(t *testing.T) {

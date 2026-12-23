@@ -52,6 +52,10 @@ func opApprove(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 	if evm.FrameContext == nil {
 		return pc, nil, ErrFrameContext
 	}
+	ctx := evm.FrameContext
+	if evm.readOnly && ctx.Transaction.Frames[ctx.Index].Mode != types.FrameVerify {
+		return pc, nil, ErrWriteProtection
+	}
 	offset, length := call.Stack.pop2Uint64()
 	scope := call.Stack.pop()
 	if !scope.IsUint64() {

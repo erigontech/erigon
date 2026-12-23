@@ -798,7 +798,7 @@ func TestFrameTransactionRollsBackSelfDelegation(t *testing.T) {
 func TestFrameTransactionRequiredFeeOverflow(t *testing.T) {
 	evm, tx := frameTestEnv(t)
 	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
-	tx.Fees.MaxFee.SetAllOne()
+	tx.Fees.MaxFee.Lsh(uint256.NewInt(1), 128).SubUint64(&tx.Fees.MaxFee, 1)
 	evm.Context.BaseFee.SetAllOne()
 	_, err := applyFrameTest(t, evm, tx)
 	require.ErrorIs(t, err, types.ErrFrameFeeBudget)
@@ -818,6 +818,50 @@ func TestFrameTransactionContractApproval(t *testing.T) {
 	nonce, err := evm.TransactionState().GetNonce(sender)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), nonce)
+}
+
+func TestFrameApproveHaltsInStaticCallOutsideVerify(t *testing.T) {
+	t.Parallel()
+	const innerGas = 5_000
+	// With calldata the code approves; without, it calls itself with STATICCALL.
+	code := program.New().Op(vm.CALLDATASIZE)
+	approveJump := code.Size()
+	code.Push(0).Op(vm.JUMPI).
+		Push0().Push0().Push(1).Push0().Op(vm.ADDRESS).Push(innerGas).Op(vm.STATICCALL, vm.STOP)
+	_, approvePC := code.Jumpdest()
+	code.Bytes()[approveJump+1] = byte(approvePC)
+	code.Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+	for _, tc := range []struct {
+		name     string
+		mode     uint8
+		wantHalt bool
+	}{
+		{"default frame", types.FrameDefault, true},
+		{"verify frame", types.FrameVerify, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			sender := accounts.InternAddress(tx.SenderAddress)
+			require.NoError(t, evm.TransactionState().SetCode(sender, code.Bytes(), tracing.CodeChangeUnspecified))
+			var innerErr error
+			config := evm.Config()
+			config.Tracer = &tracing.Hooks{OnExitV2: func(depth int, _ []byte, _ mdgas.MdGasUsage, err error, _ bool) {
+				if depth == 2 {
+					innerErr = err
+				}
+			}}
+			evm.ResetBetweenBlocks(evm.Context, evm.TxContext, evm.TransactionState(), config, evm.ChainRules())
+			tx.Frames = []types.Frame{{Mode: tc.mode, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 50_000}}}
+			_, err := applyFrameTest(t, evm, tx)
+			if tc.wantHalt {
+				require.ErrorIs(t, innerErr, vm.ErrWriteProtection)
+				require.Error(t, err)
+			} else {
+				require.NoError(t, innerErr)
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestFrameTransactionStaticCallSelfBalance(t *testing.T) {

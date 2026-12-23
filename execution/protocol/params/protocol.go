@@ -42,7 +42,10 @@ const (
 	TxDataZeroGas         uint64 = 4     // Per byte of data attached to a transaction that equals zero. NOTE: Not payable on data of calls between transactions.
 
 	FrameIntrinsicGas uint64 = 12_000
-	FrameOverheadGas  uint64 = 475
+	// A protocol verifier accepts only a valid proof of one fixed length, so its
+	// proof cannot carry arbitrary data and pays a lower floor than other bytes.
+	FrameProofFloorGasPerByte uint64 = 48
+	FrameOverheadGas          uint64 = 475
 
 	QuadCoeffDiv uint64 = 512  // Divisor for the quadratic particle of the memory cost equation.
 	LogDataGas   uint64 = 8    // Per byte in a LOG* operation's data.

@@ -259,12 +259,21 @@ func (tx *FrameTransaction) ValidatedGasLimits() (mdgas.MdGas, error) {
 	if limits.Execution > params.MaxTxnGasLimit {
 		return mdgas.MdGas{}, errors.New("frame transaction exceeds execution gas cap")
 	}
+	if limits.Total() > params.MaxTxnTotalGasLimit {
+		return mdgas.MdGas{}, errors.New("frame transaction exceeds total gas cap")
+	}
 	return limits, tx.validateProtocolProofs()
 }
 
 func (tx *FrameTransaction) validateStructure() error {
 	if err := tx.ValidateNonce(); err != nil {
 		return err
+	}
+	if tx.Fees.MaxFee.BitLen() > 128 {
+		return errors.New("frame transaction max fee exceeds 128 bits")
+	}
+	if tx.Fees.TipCap.BitLen() > 128 {
+		return errors.New("frame transaction max priority fee exceeds 128 bits")
 	}
 	if len(tx.Frames) == 0 || len(tx.Frames) > FrameMaxCount {
 		return errors.New("invalid frame count")
@@ -383,6 +392,9 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 			// Only the claim gets the zero-byte discount: every proof byte counts as nonzero.
 			data = claim
 			args.DataNonZeroLen += uint64(len(proof))
+			if frame.Target != nil && (*frame.Target == FrameSecp256k1Verifier || *frame.Target == FrameLeanSphincsVerifier) {
+				args.ProtocolProofsLen += uint64(len(proof))
+			}
 		}
 		args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(data))
 	}
