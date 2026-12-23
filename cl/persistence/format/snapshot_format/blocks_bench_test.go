@@ -46,3 +46,15 @@ func BenchmarkReadBlockFromSnapshotEngine(b *testing.B) {
 	}
 	b.ReportMetric(float64(engine.calls)/float64(b.N), "fetches/op")
 }
+
+func BenchmarkReadBlockFromSnapshotLocal(b *testing.B) {
+	block, reader, counts := localSnapshot(b)
+	frame := writeBlockFrame(b, block)
+	for b.Loop() {
+		if _, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, &clparams.MainnetBeaconConfig); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(counts.opens)/float64(b.N), "BeginRo/op")
+	b.ReportMetric(float64(counts.reads)/float64(b.N), "fetches/op")
+}
