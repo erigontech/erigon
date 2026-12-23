@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
 )
 
 // HTTPTimeouts represents the configuration params for the HTTP RPC server.
@@ -85,6 +86,9 @@ type EthApiConfig struct {
 	SubscribeLogsChannelSize    int
 	RpcTxSyncDefaultTimeout     time.Duration
 	RpcTxSyncMaxTimeout         time.Duration
+	// GasPriceOracle configures the eth_gasPrice / eth_maxPriorityFeePerGas
+	// oracle; nil means ethconfig.Defaults.GPO.
+	GasPriceOracle *gaspricecfg.Config
 }
 
 // DebugApiConfig defines the configurable parameters for the debug_ namespace

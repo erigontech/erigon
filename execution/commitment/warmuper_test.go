@@ -18,12 +18,17 @@ package commitment
 
 import (
 	"context"
+	"encoding/binary"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 )
 
 func TestWarmuperFactoryMustNotOutliveCloseAndWait(t *testing.T) {
@@ -256,6 +261,42 @@ func TestCloseLeavesWorkChannelOpen(t *testing.T) {
 			t.Fatal("Close must not close w.work")
 		}
 	default:
+	}
+}
+
+type limitedBranchContext struct {
+	noopPatriciaContext
+	data  []byte
+	calls int
+}
+
+func (c *limitedBranchContext) Branch([]byte) ([]byte, kv.Step, error) {
+	c.calls++
+	if c.calls > 1 {
+		return nil, 0, nil
+	}
+	return c.data, 0, nil
+}
+
+func TestWarmupKeyStopsAtOversizedLength(t *testing.T) {
+	extension := byte(branch.FieldExtension)
+	account := byte(branch.FieldExtension | branch.FieldAccountAddr | branch.FieldHash)
+	for _, tc := range []struct {
+		name string
+		data []byte
+		key  []byte
+	}{
+		{"selected extension 2^63", binary.AppendUvarint([]byte{0, 1, 0, 1, extension}, 1<<63), []byte{0}},
+		{"selected extension 2^64-1", binary.AppendUvarint([]byte{0, 1, 0, 1, extension}, math.MaxUint64), []byte{0}},
+		{"selected account 2^63", binary.AppendUvarint([]byte{0, 1, 0, 1, account}, 1<<63), make([]byte, 65)},
+		{"sibling extension 2^63", binary.AppendUvarint([]byte{0, 3, 0, 3, extension}, 1<<63), []byte{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &limitedBranchContext{data: tc.data}
+			w := &Warmuper{maxDepth: WarmupMaxDepth}
+			w.warmupKey(ctx, tc.key, 0)
+			require.Equal(t, 1, ctx.calls)
+		})
 	}
 }
 

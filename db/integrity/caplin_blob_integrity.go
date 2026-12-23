@@ -77,7 +77,22 @@ func CheckCaplinBlobSidecars(ctx context.Context, db kv.RoDB, snapshots *freezeb
 			return reportErr
 		}
 	}
-	if err := checkCaplinBlobSnapshotLayout(ctx, view, failFast); err != nil {
+	return checkCaplinBlobSegments(ctx, db, snapshots, beaconCfg, view.BlobSidecars(), view.BeaconBlocks(), failFast, cache, logger, firstErr)
+}
+
+func CheckCaplinBlobSegment(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, from, to uint64, logger log.Logger) error {
+	view := snapshots.View()
+	defer view.Close()
+	for _, segment := range view.BlobSidecars() {
+		if segment.From() == from && segment.To() == to {
+			return checkCaplinBlobSegments(ctx, db, snapshots, beaconCfg, []*snapshotsync.VisibleSegment{segment}, view.BeaconBlocks(), true, nil, logger, nil)
+		}
+	}
+	return fmt.Errorf("blob snapshot segment %d-%d is not visible", from, to)
+}
+
+func checkCaplinBlobSegments(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, blobs, beacons []*snapshotsync.VisibleSegment, failFast bool, cache *IntegrityCache, logger log.Logger, firstErr error) error {
+	if err := checkCaplinBlobSnapshotLayout(ctx, blobs, beacons, failFast); err != nil {
 		logger.Error("[integrity] CaplinBlobSidecars", "err", err)
 		return err
 	}
@@ -88,12 +103,12 @@ func CheckCaplinBlobSidecars(ctx context.Context, db kv.RoDB, snapshots *freezeb
 	}
 	var ranges []blobRange
 	if err := db.View(ctx, func(tx kv.Tx) error {
-		for _, segment := range view.BlobSidecars() {
+		for _, segment := range blobs {
 			from, to := segment.Src().GetRange()
 			var fps []fileFingerprint
 			if cache != nil {
 				var err error
-				if fps, err = caplinBlobFingerprints(tx, segment, view.BeaconBlocks()); err != nil {
+				if fps, err = caplinBlobFingerprints(tx, segment, beacons); err != nil {
 					return err
 				}
 				if cache.has(string(CaplinBlobSidecars), fps) {
@@ -173,15 +188,13 @@ func caplinBlobFingerprints(tx kv.Tx, blob *snapshotsync.VisibleSegment, beacon 
 	return append(fps, fileFingerprint{basename: "canonical-roots", hash: [20]byte(roots.Sum(nil))}), nil
 }
 
-func checkCaplinBlobSnapshotLayout(ctx context.Context, view *freezeblocks.CaplinView, failFast bool) error {
-	blobSegments := view.BlobSidecars()
+func checkCaplinBlobSnapshotLayout(ctx context.Context, blobSegments, beaconSegments []*snapshotsync.VisibleSegment, failFast bool) error {
 	for _, segment := range blobSegments {
 		if err := checkCaplinSnapshotSegment(ctx, "blob", segment.Src(), failFast, nil); err != nil {
 			return err
 		}
 	}
 
-	beaconSegments := view.BeaconBlocks()
 	walked := make(map[*snapshotsync.VisibleSegment]bool, len(beaconSegments))
 	for _, blobSegment := range blobSegments {
 		from, to := blobSegment.Src().GetRange()

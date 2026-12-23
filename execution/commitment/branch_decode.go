@@ -39,6 +39,9 @@ func skipCellFields(data []byte, pos int, fieldBits byte) int {
 			if n <= 0 {
 				return pos
 			}
+			if l > uint64(len(data)-pos-n) {
+				return len(data)
+			}
 			pos += n + int(l) // Skip length + data
 		}
 	}

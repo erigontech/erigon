@@ -383,6 +383,11 @@ func (r *Receipt) Size() int {
 	for _, l := range r.Logs {
 		n += int(unsafe.Sizeof(l)) + int(unsafe.Sizeof(*l)) + len(l.Topics)*length.Hash + len(l.Data)
 	}
+	// LogsBloom stores the bloom it derives on the heap, also after the receipt enters a byte LRU,
+	// which weighs it only once: count it up front.
+	if len(r.Logs) > 0 && r.Bloom.IsEmpty() {
+		n += BloomByteLength
+	}
 	return n
 }
 

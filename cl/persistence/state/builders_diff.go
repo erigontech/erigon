@@ -19,12 +19,12 @@ package state_accessors
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 )
 
 const (
@@ -38,7 +38,7 @@ const (
 
 var (
 	buildersDiffPreamble      = [buildersDiffPreambleSize]byte{0, 0, 0, 0, 0, 0, 0, 0, 'G', 'L', 'O', 'A', buildersDiffVersion, buildersDiffKind}
-	ErrHistoryRebuildRequired = errors.New("historical state row needs a rebuild")
+	ErrHistoryRebuildRequired = base_encoding.ErrHistoryRebuildRequired
 )
 
 type BuildersDiffWriter struct {

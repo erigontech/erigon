@@ -53,6 +53,32 @@ import (
 	"github.com/erigontech/erigon/execution/vm/program"
 )
 
+func TestModExpInputFromPreviousTxOutput(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	cfg := &Config{State: ts, ChainConfig: chain.AllProtocolChanges}
+	identity := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	modExp := accounts.InternAddress(common.BytesToAddress([]byte{5}))
+
+	const modLen = 192
+	input := make([]byte, 96, 98+modLen)
+	input[31], input[63], input[95] = 1, 1, modLen
+	input = append(input, 2, 3) // base, exponent
+	input = append(input, bytes.Repeat([]byte{0xfb}, modLen)...)
+	want := common.LeftPadBytes([]byte{8}, modLen)
+
+	previous, _, err := Call(identity, input, cfg)
+	require.NoError(t, err)
+	out, _, err := Call(modExp, previous, cfg)
+	require.NoError(t, err)
+	require.Equal(t, want, out)
+	require.Equal(t, input, previous)
+
+	out, _, err = Call(modExp, bytes.Clone(input), cfg)
+	require.NoError(t, err)
+	require.Equal(t, want, out, "the precompile cache")
+}
+
 func TestDefaults(t *testing.T) {
 	t.Parallel()
 	cfg := new(Config)
@@ -108,6 +134,21 @@ func TestExecute(t *testing.T) {
 	if num.Cmp(big.NewInt(10)) != 0 {
 		t.Error("Expected 10, got", num)
 	}
+}
+
+// The second SSTORE to a slot in one snapshot adds no journal entry, so only the epoch tells the
+// frame slot cache that the slot changed.
+func TestSloadSeesSecondSstoreInOneSnapshot(t *testing.T) {
+	t.Parallel()
+	ret, _, err := Execute([]byte{
+		byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.PUSH1), 2, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0, byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH1), 0, byte(vm.RETURN),
+	}, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), new(uint256.Int).SetBytes(ret).Uint64())
 }
 
 func TestLogNotStoredWithoutReceipts(t *testing.T) {

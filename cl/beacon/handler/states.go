@@ -136,7 +136,7 @@ func (a *ApiHandler) buildEmptySlotState(ctx context.Context, tx kv.Tx, empty *e
 	}
 	// The fork choice may hold the parent state already advanced past the slot.
 	if st == nil || st.Slot() > empty.slot {
-		if st, err = a.stateReader.ReadHistoricalState(ctx, tx, empty.parentSlot); err != nil {
+		if st, err = a.readHistoricalState(ctx, tx, empty.parentSlot); err != nil {
 			return nil, err
 		}
 		if st == nil {
@@ -384,7 +384,7 @@ func (a *ApiHandler) getFullState(w http.ResponseWriter, r *http.Request) (*beac
 		if canonicalRoot != blockRoot {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read state: %x", blockRoot))
 		}
-		historicalState, err := a.stateReader.ReadHistoricalState(ctx, tx, *slot)
+		historicalState, err := a.readHistoricalState(ctx, tx, *slot)
 		if err != nil {
 			return nil, err
 		}
@@ -509,6 +509,10 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 	if err := a.requireSyncCommittee(*slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
 		return nil, err
 	}
+	next, epochErr := a.nextSyncCommitteeRequested(r, *slot)
+	if errors.Is(epochErr, errSyncCommitteeDisabled) {
+		return nil, epochErr
+	}
 
 	snRoTx := a.caplinStateSnapshots.View()
 	defer snRoTx.Close()
@@ -533,9 +537,8 @@ func (a *ApiHandler) getSyncCommittees(w http.ResponseWriter, r *http.Request) (
 		}
 	}
 	// Now fetch the data we need
-	next, err := a.nextSyncCommitteeRequested(r, *slot)
-	if err != nil {
-		return nil, err
+	if epochErr != nil {
+		return nil, epochErr
 	}
 	committee := currentSyncCommittee
 	if next {
@@ -585,17 +588,15 @@ func (a *ApiHandler) nextSyncCommitteeRequested(r *http.Request, stateSlot uint6
 	if err != nil || queryEpoch == nil {
 		return false, err
 	}
+	statePeriod := a.beaconChainCfg.SyncCommitteePeriod(stateSlot)
+	queryPeriod := *queryEpoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod
+	if queryPeriod != statePeriod && queryPeriod != statePeriod+1 {
+		return false, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
+	}
 	if err := a.requireSyncCommittee(*queryEpoch); err != nil {
 		return false, err
 	}
-	statePeriod := a.beaconChainCfg.SyncCommitteePeriod(stateSlot)
-	switch *queryEpoch / a.beaconChainCfg.EpochsPerSyncCommitteePeriod {
-	case statePeriod:
-		return false, nil
-	case statePeriod + 1:
-		return true, nil
-	}
-	return false, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("epoch is outside the sync committee period of the state"))
+	return queryPeriod != statePeriod, nil
 }
 
 func (a *ApiHandler) listSyncCommittee(committee []common.Bytes48) (*syncCommitteesResponse, error) {
@@ -723,6 +724,14 @@ func (a *ApiHandler) randaoAtEmptySlot(ctx context.Context, tx kv.Tx, r *http.Re
 
 func randaoMixAvailable(stateEpoch, epoch, vectorLength uint64) bool {
 	return epoch <= stateEpoch && stateEpoch-epoch < vectorLength
+}
+
+func (a *ApiHandler) readHistoricalState(ctx context.Context, tx kv.Tx, slot uint64) (*state.CachingBeaconState, error) {
+	st, err := a.stateReader.ReadHistoricalState(ctx, tx, slot)
+	if errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) {
+		return nil, randaoReadError(err)
+	}
+	return st, err
 }
 
 func randaoReadError(err error) *beaconhttp.EndpointError {
@@ -1059,6 +1068,16 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 			)
 		}
 		proposerLookahead = epochData.ProposerLookahead
+		if proposerLookahead == nil {
+			st, err := a.readHistoricalState(ctx, tx, *slot)
+			if err != nil {
+				return nil, err
+			}
+			if st == nil {
+				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read historical state for slot %d", *slot))
+			}
+			proposerLookahead = st.GetProposerLookahead()
+		}
 	}
 
 	return newBeaconResponse(proposerLookaheadIndices(proposerLookahead)).
