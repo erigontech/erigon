@@ -662,6 +662,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	}
 	// Finality fixes canonical hashes even after their unwind history is pruned.
 	if payloadExecuted || (!canonical && !revalidate && e.forkValidator.IsValidated(blockHash)) {
+		e.lastRejection = nil
 		return ValidationResult{
 			ValidationStatus: ExecutionStatusSuccess,
 			LatestValidHash:  blockHash,

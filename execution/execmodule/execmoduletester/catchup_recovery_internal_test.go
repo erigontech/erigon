@@ -90,6 +90,13 @@ func (r *failingRejectionReader) Header(ctx context.Context, tx kv.Getter, hash 
 	return r.FullBlockReader.Header(ctx, tx, hash, number)
 }
 
+func (r *failingRejectionReader) HeaderByHash(ctx context.Context, tx kv.Getter, hash common.Hash) (*types.Header, error) {
+	if r.badHeader && hash == r.hash {
+		return nil, r.headerErr
+	}
+	return r.FullBlockReader.HeaderByHash(ctx, tx, hash)
+}
+
 func TestForkchoiceRetriesWithoutHeadRejection(t *testing.T) {
 	other := &stagedsync.RejectedBlockError{Number: 1, Hash: common.Hash{99}, Err: rules.ErrInvalidBlock}
 	for _, tc := range []struct {
@@ -408,15 +415,11 @@ func TestForkchoiceKeepsExecutionRejectionAfterTimeout(t *testing.T) {
 			}
 			require.Equal(t, 1, *runs, "a remembered rejection must not run the pipeline")
 
-			header := failed.Header()
-			header.Extra = []byte("sibling")
-			sibling := failed.WithSeal(header)
-			insertAndSwitchTo(t, m, []*types.Block{sibling})
+			insertAndSwitchTo(t, m, []*types.Block{siblingOf(failed)})
 		})
 	}
 }
 
-// ValidateChain records only the validated tip, but it proves every ancestor valid too.
 func TestForkchoiceAcceptsValidatedDescendantOfRejectedBlock(t *testing.T) {
 	// Block 1 of the chain 1-2-3 is rejected; head, validate and then are indexes into it.
 	for _, tc := range []struct {
@@ -427,13 +430,9 @@ func TestForkchoiceAcceptsValidatedDescendantOfRejectedBlock(t *testing.T) {
 	}{
 		{name: "rejected block itself", head: 1, validate: 0, then: []int{1}},
 		{name: "requested head", head: 1, validate: 1, then: []int{1, 0}},
-		{name: "new child of the requested head", head: 1, validate: 2, then: []int{2, 0}},
 		{name: "ancestor of the requested head", head: 2, validate: 1, then: []int{2}},
-		{name: "requested head, then the rejected block", head: 2, validate: 2, then: []int{0}},
-		{name: "requested head, then its parent", head: 2, validate: 2, then: []int{1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
 			m := New(t)
 			chain, err := m.GenerateChain(3, nil)
 			require.NoError(t, err)
@@ -443,60 +442,191 @@ func TestForkchoiceAcceptsValidatedDescendantOfRejectedBlock(t *testing.T) {
 				&stagedsync.RejectedBlockError{Number: failed.NumberU64(), Hash: failed.Hash(), Err: rules.ErrInvalidBlock})
 			requireBlocksInserted(t, m, chain.Blocks...)
 
-			validation, err := m.ValidateChain(ctx, chain.Blocks[tc.validate])
-			require.NoError(t, err)
-			require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus)
+			requireValidationSuccess(t, m, chain.Blocks[tc.validate])
 
 			for _, i := range tc.then {
-				block := chain.Blocks[i]
-				result, err := m.UpdateForkChoice(ctx, block.Header())
-				require.NoError(t, err)
-				require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status, "block %d: %s", block.NumberU64(), result.ValidationError)
-				require.Equal(t, block.Hash(), result.LatestValidHash)
-				m.ExecModule.WaitIdle(ctx)
+				requireForkchoiceSuccess(t, m, chain.Blocks[i])
 			}
 		})
 	}
 }
 
+// Reporting a block that is known valid would make the engine API reject it for good.
 func TestForkchoiceRetriesBlockValidatedBeforeItsRejection(t *testing.T) {
+	// setup validates the block validated, which descends from failed or is it.
+	type setup func(t *testing.T) (m *ExecModuleTester, failed, validated, head *types.Block)
 	// Block 1 of the chain 1-2-3 is rejected; validate is an index into it.
-	for _, tc := range []struct {
-		name     string
-		validate int
-		reports  int
-	}{
-		// Reporting a validated block would make the engine API reject it for good.
-		{name: "failed block validated", validate: 0, reports: 0},
-		{name: "descendant of the failed block validated", validate: 1, reports: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
+	freshChain := func(validate int, otherBranch bool) setup {
+		return func(t *testing.T) (*ExecModuleTester, *types.Block, *types.Block, *types.Block) {
 			m := New(t)
 			chain, err := m.GenerateChain(3, nil)
 			require.NoError(t, err)
 			requireBlocksInserted(t, m, chain.Blocks...)
-			failed, head := chain.Blocks[0], chain.TopBlock
-			validation, err := m.ValidateChain(ctx, chain.Blocks[tc.validate])
-			require.NoError(t, err)
-			require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus)
-
-			runs, reported := timedOutForkchoice(t, m, head.Hash(),
-				&stagedsync.RejectedBlockError{Number: failed.NumberU64(), Hash: failed.Hash(), Err: rules.ErrInvalidBlock})
-			require.Len(t, *reported, tc.reports)
-
-			requireSuccess := func(block *types.Block) {
-				result, err := m.UpdateForkChoice(ctx, block.Header())
-				require.NoError(t, err)
-				require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status, "block %d: %s", block.NumberU64(), result.ValidationError)
-				m.ExecModule.WaitIdle(ctx)
+			validated := chain.Blocks[validate]
+			if otherBranch {
+				validated = siblingOf(validated)
+				requireBlocksInserted(t, m, validated)
 			}
-			requireSuccess(head)
+			requireValidationSuccess(t, m, validated)
+			return m, chain.Blocks[0], validated, chain.TopBlock
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		setup setup
+		// noFailedHash makes the run fail without naming a block, which rejects the requested head.
+		noFailedHash bool
+	}{
+		{name: "failed block validated", setup: freshChain(0, false)},
+		{name: "child of the failed block validated", setup: freshChain(1, false)},
+		{name: "grandchild of the failed block validated", setup: freshChain(2, false)},
+		{name: "descendant on another branch validated", setup: freshChain(1, true)},
+		{name: "child of a head rejected without a block hash validated", noFailedHash: true, setup: func(t *testing.T) (*ExecModuleTester, *types.Block, *types.Block, *types.Block) {
+			m, _, validated, head := freshChain(2, false)(t)
+			parent, err := m.GenerateChain(2, nil)
+			require.NoError(t, err)
+			require.Equal(t, head.ParentHash(), parent.TopBlock.Hash())
+			return m, parent.TopBlock, validated, parent.TopBlock
+		}},
+		{name: "rejected ancestor canonical and not executed at validation", setup: func(t *testing.T) (*ExecModuleTester, *types.Block, *types.Block, *types.Block) {
+			m, chain := NewWithExecLag(t, 2, 1)
+			requireBlocksInserted(t, m, chain.TopBlock)
+			requireValidationSuccess(t, m, chain.TopBlock)
+			return m, chain.Blocks[1], chain.TopBlock, chain.TopBlock
+		}},
+		{name: "rejected ancestor executed by forkchoice, then reorged out", setup: func(t *testing.T) (*ExecModuleTester, *types.Block, *types.Block, *types.Block) {
+			m := New(t, WithAlwaysGenerateChangesets(true))
+			chain, err := m.GenerateChain(3, nil)
+			require.NoError(t, err)
+			insertAndSwitchTo(t, m, chain.Blocks[:2])
+			requireBlocksInserted(t, m, chain.TopBlock)
+			requireValidationSuccess(t, m, chain.TopBlock)
+			insertAndSwitchTo(t, m, []*types.Block{siblingOf(chain.Blocks[0])})
+			return m, chain.Blocks[0], chain.TopBlock, chain.TopBlock
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, failed, validated, head := tc.setup(t)
+			var stageErr error = &stagedsync.RejectedBlockError{Number: failed.NumberU64(), Hash: failed.Hash(), Err: rules.ErrInvalidBlock}
+			if tc.noFailedHash {
+				stageErr = rules.ErrInvalidBlock
+			}
+			runs, reported := timedOutForkchoice(t, m, head.Hash(), stageErr)
+			require.Empty(t, *reported)
+
+			requireForkchoiceSuccess(t, m, failed)
 			require.Equal(t, 2, *runs)
-			// The successful run must drop the rejection.
-			requireSuccess(failed)
+			requireForkchoiceSuccess(t, m, validated)
 		})
 	}
+}
+
+// The rejection of block 1 or 2 of the chain 1-2-3 is checked against the validated block 3.
+func TestForkchoiceRejectionWithUnreadableValidatedChain(t *testing.T) {
+	lookupErr := errors.New("header lookup failed")
+	for _, tc := range []struct {
+		name string
+		// unreadable is an index into the chain
+		unreadable int
+		headerErr  error // nil means the header is missing
+		// noFailedHash rejects the requested head, block 2.
+		noFailedHash bool
+	}{
+		{name: "validated header lookup fails", unreadable: 2, headerErr: lookupErr},
+		{name: "validated header lookup fails for a rejected head", unreadable: 2, headerErr: lookupErr, noFailedHash: true},
+		{name: "parent header lookup fails", unreadable: 1, headerErr: lookupErr},
+		{name: "validated header is missing", unreadable: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &failingRejectionReader{headerErr: tc.headerErr}
+			m := New(t, WithBlockReaderWrap(func(br dbservices.FullBlockReader) dbservices.FullBlockReader {
+				reader.FullBlockReader = br
+				return reader
+			}))
+			chain, err := m.GenerateChain(3, nil)
+			require.NoError(t, err)
+			requireBlocksInserted(t, m, chain.Blocks...)
+			requireValidationSuccess(t, m, chain.TopBlock)
+			failed, head := chain.Blocks[0], chain.Blocks[1]
+			var stageErr error = &stagedsync.RejectedBlockError{Number: failed.NumberU64(), Hash: failed.Hash(), Err: rules.ErrInvalidBlock}
+			if tc.noFailedHash {
+				stageErr = rules.ErrInvalidBlock
+			}
+			m.posStagedSync.MockExecFunc(stages.Finish, func(bool, *stagedsync.StageState, stagedsync.Unwinder, *execctx.SharedDomains, kv.TemporalRwTx, log.Logger) error {
+				reader.hash, reader.badHeader = chain.Blocks[tc.unreadable].Hash(), true
+				return stageErr
+			})
+
+			var reported int
+			result, err := m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{}, func(execmodule.ForkChoiceResult) {
+				reported++
+			})
+			m.ExecModule.WaitIdle(t.Context())
+			if tc.headerErr != nil {
+				require.ErrorIs(t, err, tc.headerErr)
+				require.Zero(t, reported)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+			require.Equal(t, 1, reported)
+		})
+	}
+}
+
+func TestForkchoiceForgetsRejectionOnCachedValidation(t *testing.T) {
+	m := New(t)
+	chain, err := m.GenerateChain(2, nil)
+	require.NoError(t, err)
+	requireBlocksInserted(t, m, chain.Blocks...)
+	failed := chain.Blocks[0]
+	runs, reported := timedOutForkchoice(t, m, chain.TopBlock.Hash(),
+		&stagedsync.RejectedBlockError{Number: failed.NumberU64(), Hash: failed.Hash(), Err: rules.ErrInvalidBlock})
+	require.Len(t, *reported, 1)
+
+	// Genesis is already executed, so this success comes without a new execution.
+	requireValidationSuccess(t, m, m.Genesis)
+
+	requireForkchoiceSuccess(t, m, failed)
+	require.Equal(t, 2, *runs)
+}
+
+func TestForkchoiceForgetsRejectionOnNextRun(t *testing.T) {
+	m := New(t)
+	chain, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	failed := chain.TopBlock
+	sibling := siblingOf(failed)
+	requireBlocksInserted(t, m, failed, sibling)
+	runs, reported := timedOutForkchoice(t, m, failed.Hash(),
+		&stagedsync.RejectedBlockError{Number: failed.NumberU64(), Hash: failed.Hash(), Err: rules.ErrInvalidBlock})
+	require.Len(t, *reported, 1)
+
+	requireForkchoiceSuccess(t, m, sibling)
+	requireForkchoiceSuccess(t, m, failed)
+	require.Equal(t, 3, *runs)
+}
+
+func requireValidationSuccess(t *testing.T, m *ExecModuleTester, block *types.Block) {
+	t.Helper()
+	validation, err := m.ValidateChain(t.Context(), block)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus)
+}
+
+func siblingOf(block *types.Block) *types.Block {
+	header := block.Header()
+	header.Extra = []byte("sibling")
+	return block.WithSeal(header)
+}
+
+func requireForkchoiceSuccess(t *testing.T, m *ExecModuleTester, block *types.Block) {
+	t.Helper()
+	result, err := m.UpdateForkChoice(t.Context(), block.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status, "block %d: %s", block.NumberU64(), result.ValidationError)
+	require.Equal(t, block.Hash(), result.LatestValidHash)
+	m.ExecModule.WaitIdle(t.Context())
 }
 
 func TestForkchoiceIgnoresRejectionAfterSuccessWasAnswered(t *testing.T) {

@@ -187,8 +187,8 @@ type ExecutionModule interface {
 	// A fresh header or execution rejection triggers callbacks under the execution
 	// semaphore, even if the caller's deadline has passed. For a header rejection
 	// they run before branch cleanup. An execution rejection is not reported if
-	// success was already answered or the failed block was already validated. A
-	// cached rejection skips both the callbacks and branch cleanup.
+	// success was already answered or a validation already proved the failed block
+	// valid. A cached rejection skips both the callbacks and branch cleanup.
 	// If the worker cannot read execution progress to check the failed header's
 	// parent, callbacks receive the rejection and a waiting caller receives the read error.
 	UpdateForkChoice(ctx context.Context, headHash, safeHash, finalizedHash common.Hash, reportRejected ...func(ForkChoiceResult)) (ForkChoiceResult, error)
