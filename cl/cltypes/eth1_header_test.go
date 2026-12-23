@@ -100,11 +100,17 @@ func TestEth1HeaderJSONRoundTrip(t *testing.T) {
 	populated.WithdrawalsRoot[0] = 1
 	populated.BlobGasUsed = 2
 	populated.ExcessBlobGas = 3
-	for _, version := range []clparams.StateVersion{clparams.BellatrixVersion, clparams.CapellaVersion, clparams.DenebVersion} {
-		t.Run(version.String(), func(t *testing.T) {
-			empty := NewEth1Header(version)
+	excessOnly := NewEth1Header(clparams.DenebVersion)
+	excessOnly.ExcessBlobGas = 42
+	for name, first := range map[string]*Eth1Header{
+		"bellatrix":         NewEth1Header(clparams.BellatrixVersion),
+		"capella":           NewEth1Header(clparams.CapellaVersion),
+		"deneb":             NewEth1Header(clparams.DenebVersion),
+		"deneb_excess_only": excessOnly,
+	} {
+		t.Run(name, func(t *testing.T) {
 			var decoded Eth1Header
-			for _, want := range []*Eth1Header{empty, populated, empty} {
+			for _, want := range []*Eth1Header{first, populated, first} {
 				data, err := json.Marshal(want)
 				require.NoError(t, err)
 				require.NoError(t, json.Unmarshal(data, &decoded))

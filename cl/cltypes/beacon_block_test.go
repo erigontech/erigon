@@ -1048,18 +1048,6 @@ func TestDenebBodyJSONOmitsPreallocatedRequests(t *testing.T) {
 	}
 }
 
-func TestDenebHeaderJSONRoundTrip(t *testing.T) {
-	header := NewEth1Header(clparams.DenebVersion)
-	header.ExcessBlobGas = 42
-	data, err := json.Marshal(header)
-	require.NoError(t, err)
-	var decoded Eth1Header
-	require.NoError(t, json.Unmarshal(data, &decoded))
-	got, err := json.Marshal(&decoded)
-	require.NoError(t, err)
-	require.JSONEq(t, string(data), string(got))
-}
-
 func TestBeaconBodyReusedGloasReceiverDecodesFuluDeposits(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	fulu := NewBeaconBody(cfg, clparams.FuluVersion)
