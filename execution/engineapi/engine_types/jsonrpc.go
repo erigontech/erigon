@@ -60,10 +60,7 @@ type ExecutionPayload struct {
 }
 
 func (p *ExecutionPayload) UnmarshalJSON(input []byte) error {
-	rest, hexFields, ok := cutHexFields(input)
-	if !ok {
-		return p.unmarshalJSON(input, payloadHexFields{})
-	}
+	rest, hexFields := cutHexFields(input)
 	return p.unmarshalJSON(rest, hexFields)
 }
 
@@ -75,10 +72,10 @@ type payloadHexFields struct {
 
 // cutHexFields decodes transactions and blockAccessList of the payload object in input, which must be valid JSON, and
 // returns input without them. encoding/json/v2 would check each byte of their strings before hexutil checks it again;
-// hexutil accepts only hex digits, so it is check enough. ok is false when a field is not in its plain form or may be
-// duplicated: encoding/json/v2 then decodes all of input and reports any error.
-func cutHexFields(input []byte) (rest []byte, f payloadHexFields, ok bool) {
-	ok = true
+// hexutil accepts only hex digits, so it is check enough. When a field is not in its plain form or may be duplicated,
+// it returns input and no fields: encoding/json/v2 then decodes all of input and reports any error.
+func cutHexFields(input []byte) (rest []byte, f payloadHexFields) {
+	ok := true
 	var kept [][]byte
 	rpc.ForEachJSONField(input, func(key, value []byte) {
 		switch {
@@ -98,13 +95,10 @@ func cutHexFields(input []byte) (rest []byte, f payloadHexFields, ok bool) {
 			kept = append(kept, input[cap(input)-cap(key)-1:cap(input)-cap(value)+len(value)])
 		}
 	})
-	if !ok {
-		return nil, payloadHexFields{}, false
+	if !ok || f.txs == nil && f.bal == nil {
+		return input, payloadHexFields{}
 	}
-	if f.txs == nil && f.bal == nil {
-		return input, f, true
-	}
-	return slices.Concat([]byte{'{'}, bytes.Join(kept, []byte{','}), []byte{'}'}), f, true
+	return slices.Concat([]byte{'{'}, bytes.Join(kept, []byte{','}), []byte{'}'}), f
 }
 
 // decodeHexList decodes a JSON array of hex strings, or returns nil when value is anything else.

@@ -1,8 +1,23 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
 package engine_types
 
 import (
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"strings"
 	"testing"
 
@@ -59,8 +74,9 @@ func TestExecutionPayloadUnmarshalJSONMatchesSlowPath(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			want, wantErr := decodeWithoutFastPath(input)
+			// The rpc server calls UnmarshalJSON directly, so jsonv2.Unmarshal's check for duplicate names does not run.
 			var got ExecutionPayload
-			err := jsonv2.Unmarshal([]byte(input), &got)
+			err := got.UnmarshalJSON([]byte(input))
 			if wantErr != nil {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), wantErr.Error())
@@ -73,8 +89,7 @@ func TestExecutionPayloadUnmarshalJSONMatchesSlowPath(t *testing.T) {
 }
 
 func TestCutHexFieldsTakesPlainFields(t *testing.T) {
-	rest, f, ok := cutHexFields([]byte(testPayloadJSON(t)))
-	require.True(t, ok)
+	rest, f := cutHexFields([]byte(testPayloadJSON(t)))
 	require.Equal(t, []hexutil.Bytes{{0x01, 0x02}, {0x03}}, f.txs)
 	require.Equal(t, hexutil.Bytes{0xc0}, *f.bal)
 	require.NotContains(t, string(rest), "transactions")

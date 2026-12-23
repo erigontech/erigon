@@ -33,7 +33,7 @@ type benchV5Case struct {
 	balReads, balChanges  int
 }
 
-// bal: gasLimit/BalItemCost = 150k BAL items. txs: about 10 MB of calldata.
+// bal: 2500 × (1 + 40 + 18) = 147,500 BAL items, about gasLimit/BalItemCost. txs: about 10 MB of calldata.
 var benchV5Cases = []benchV5Case{
 	{name: "bal", txs: 500, txDataSize: 100, balAccounts: 2500, balSlots: 40, balReads: 18, balChanges: 2},
 	{name: "txs", txs: 80, txDataSize: 128 << 10, balAccounts: 80, balSlots: 1, balReads: 0, balChanges: 1},
