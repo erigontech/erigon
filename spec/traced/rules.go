@@ -466,6 +466,7 @@ const (
 	Lookup_the_offer_is_withdrawn_before_the_files_go                                        Rule = "Lookup.the_offer_is_withdrawn_before_the_files_go"
 	Lookup_the_refusal_is_recorded_before_the_files_go                                       Rule = "Lookup.the_refusal_is_recorded_before_the_files_go"
 	Lookup_the_refusal_is_recorded_before_the_offer_comes_off                                Rule = "Lookup.the_refusal_is_recorded_before_the_offer_comes_off"
+	Lookup_the_replay_span_is_rebuilt_whatever_retention_wants                               Rule = "Lookup.the_replay_span_is_rebuilt_whatever_retention_wants"
 	Lookup_the_union_covers_what_no_single_supplier_does                                     Rule = "Lookup.the_union_covers_what_no_single_supplier_does"
 	Lookup_the_unnarrowed_grant_confers_every_extension                                      Rule = "Lookup.the_unnarrowed_grant_confers_every_extension"
 	Lookup_two_namespaces_do_not_share_a_document                                            Rule = "Lookup.two_namespaces_do_not_share_a_document"

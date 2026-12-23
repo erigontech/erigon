@@ -1612,10 +1612,12 @@ inductive Reacquisition where
   | withdrawn
   deriving DecidableEq
 
-/-- How a coordinate is reacquired. -/
+/-- How a coordinate is reacquired. The boundary is asked first: re-execution
+    recovers a set, so what falls inside the replayed span is settled before
+    retention is consulted at all. -/
 def reacquire (wanted : Nat -> Bool) (boundary c : Nat) : Reacquisition :=
-  if wanted c then
-    if c < boundary then Reacquisition.refetch else Reacquisition.rebuild
+  if boundary ≤ c then Reacquisition.rebuild
+  else if wanted c then Reacquisition.refetch
   else Reacquisition.withdrawn
 
 /-- **A wanted range below the unwind is refetched.** Re-execution starts at the
@@ -1625,24 +1627,38 @@ theorem a_wanted_range_below_the_unwind_is_refetched
     (wanted : Nat -> Bool) (boundary c : Nat)
     (hwanted : wanted c = true) (hbelow : c < boundary) :
     reacquire wanted boundary c = Reacquisition.refetch := by
-  simp [reacquire, hwanted, hbelow]
+  simp [reacquire, hwanted, Nat.not_le.mpr hbelow]
 
 /-- **A wanted range at or above the unwind is rebuilt.** It is inside the span
     the unwind replays, so asking the network for it would fetch what this node
     is about to produce. -/
 theorem a_wanted_range_above_the_unwind_is_rebuilt
     (wanted : Nat -> Bool) (boundary c : Nat)
-    (hwanted : wanted c = true) (habove : boundary ≤ c) :
+    (_hwanted : wanted c = true) (habove : boundary ≤ c) :
     reacquire wanted boundary c = Reacquisition.rebuild := by
-  simp [reacquire, hwanted, Nat.not_lt.mpr habove]
+  simp [reacquire, habove]
+
+/-- **The replayed span is rebuilt whatever retention wants.** Execution recovers
+    a set and cannot replay a span while skipping one coordinate inside it, so
+    the floor has no say there. Consulting retention first would let it take a
+    coordinate out of the set the replay is restoring, leaving the recovery
+    unable to finish. -/
+theorem the_replay_span_is_rebuilt_whatever_retention_wants
+    (wanted : Nat -> Bool) (boundary c : Nat) (habove : boundary ≤ c) :
+    reacquire wanted boundary c = Reacquisition.rebuild := by
+  simp [reacquire, habove]
 
 /-- **A range nobody wants is withdrawn, not left missing.** The third outcome
     is a decision too: a node that no longer wants a range stops claiming it,
-    which is what keeps a gap from reading as data that went astray. -/
+    which is what keeps a gap from reading as data that went astray. Withdrawing
+    is the retention exit and reaches only below the boundary: it says the node
+    has stopped expecting the range, which is a different act from declining to
+    serve bytes a name no longer matches. -/
 theorem an_unwanted_range_is_withdrawn
-    (wanted : Nat -> Bool) (boundary c : Nat) (hwanted : wanted c = false) :
+    (wanted : Nat -> Bool) (boundary c : Nat)
+    (hwanted : wanted c = false) (hbelow : c < boundary) :
     reacquire wanted boundary c = Reacquisition.withdrawn := by
-  simp [reacquire, hwanted]
+  simp [reacquire, hwanted, Nat.not_le.mpr hbelow]
 
 /-- Retention measured from the tip. -/
 def retentionFloor (tip depth : Nat) : Nat := tip - depth

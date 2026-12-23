@@ -39,6 +39,7 @@ var _ = traced.Lookup_an_unwanted_range_is_withdrawn
 var _ = traced.Lookup_an_unwind_lowers_the_retention_floor
 var _ = traced.Lookup_reacquire
 var _ = traced.Lookup_retentionFloor
+var _ = traced.Lookup_the_replay_span_is_rebuilt_whatever_retention_wants
 
-// Lookup.Reacquisition, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.reacquire, Lookup.retentionFloor
+// Lookup.Reacquisition, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.reacquire, Lookup.retentionFloor, Lookup.the_replay_span_is_rebuilt_whatever_retention_wants
 var _ = (*Ethereum).produceRefillRange

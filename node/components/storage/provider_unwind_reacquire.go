@@ -44,17 +44,21 @@ func (r Reacquisition) String() string {
 	}
 }
 
-// reacquisitionFor says where a removed file's range comes back from. A file
-// removed because the history it would be regenerated from is gone still
-// covered a range the node wants, and which side of the unwind boundary that
-// range starts on is what decides the answer: re-execution begins at the
-// boundary and runs forward, so it never reaches a range below it.
+// reacquisitionFor says where a removed file's range comes back from. Which
+// side of the unwind boundary the range starts on decides it: re-execution
+// begins at the boundary and runs forward, so it never reaches a range below
+// it.
+//
+// The boundary is asked first. Execution recovers a set and cannot replay a
+// span while skipping one range inside it, so retention has no say there;
+// asking what the node wants first would let the floor take a range out of the
+// set the replay is restoring.
 func reacquisitionFor(wanted bool, fromStep, boundaryStep uint64) Reacquisition {
-	if !wanted {
-		return ReacquireWithdrawn
+	if fromStep >= boundaryStep {
+		return ReacquireRebuild
 	}
-	if fromStep < boundaryStep {
+	if wanted {
 		return ReacquireRefetch
 	}
-	return ReacquireRebuild
+	return ReacquireWithdrawn
 }

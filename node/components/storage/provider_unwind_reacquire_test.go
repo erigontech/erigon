@@ -45,11 +45,23 @@ func TestARemovedFileAboveTheBoundaryIsRebuilt(t *testing.T) {
 }
 
 // A range the node no longer wants is withdrawn rather than left missing, so a
-// gap never has to stand in for a decision nobody recorded.
+// gap never has to stand in for a decision nobody recorded. The exit reaches
+// below the boundary only: withdrawing releases a read, and the span a replay
+// is restoring is not the read side's to shrink.
 func TestAnUnwantedRangeIsWithdrawn(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, ReacquireWithdrawn, reacquisitionFor(false, 256, 379))
-	require.Equal(t, ReacquireWithdrawn, reacquisitionFor(false, 384, 379))
+}
+
+// Execution recovers a set and cannot replay a span while skipping one range
+// inside it, so retention has no say there. Asking what the node wants before
+// asking which side of the boundary the range falls lets the floor take a range
+// out of the set the replay is restoring, leaving the recovery unable to finish.
+func TestTheReplaySpanIsRebuiltWhateverRetentionWants(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, ReacquireRebuild, reacquisitionFor(false, 384, 379))
+	require.Equal(t, ReacquireRebuild, reacquisitionFor(false, 379, 379),
+		"the boundary step itself is inside the span")
 }
 
 // Routing a cut file to the wrong side of the boundary is how a range goes

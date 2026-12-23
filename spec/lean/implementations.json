@@ -1778,9 +1778,10 @@
       "Lookup.an_unwanted_range_is_withdrawn",
       "Lookup.an_unwind_lowers_the_retention_floor",
       "Lookup.reacquire",
-      "Lookup.retentionFloor"
+      "Lookup.retentionFloor",
+      "Lookup.the_replay_span_is_rebuilt_whatever_retention_wants"
     ],
-    "hash": "192c4257a7b27711",
+    "hash": "cc4ffd9634f4e578",
     "evidence": "exercised"
   },
   {
@@ -1793,7 +1794,8 @@
       "Lookup.an_unwanted_range_is_withdrawn",
       "Lookup.an_unwind_lowers_the_retention_floor",
       "Lookup.reacquire",
-      "Lookup.retentionFloor"
+      "Lookup.retentionFloor",
+      "Lookup.the_replay_span_is_rebuilt_whatever_retention_wants"
     ],
     "hash": "c89cb32a957ff883",
     "evidence": "exercised"
@@ -3080,7 +3082,8 @@
       "Lookup.an_unwanted_range_is_withdrawn",
       "Lookup.an_unwind_lowers_the_retention_floor",
       "Lookup.reacquire",
-      "Lookup.retentionFloor"
+      "Lookup.retentionFloor",
+      "Lookup.the_replay_span_is_rebuilt_whatever_retention_wants"
     ],
     "hash": "9dd22f575b7027cc",
     "evidence": "untested"

@@ -3609,7 +3609,7 @@ var StorageOfferCoversHistory = Translation{
 	},
 }
 
-// StorageReacquisitionFor is the recorded translation of 7 rules into
+// StorageReacquisitionFor is the recorded translation of 8 rules into
 // node/components/storage/provider_unwind_reacquire.go, reacquisitionFor.
 //
 // Rules carried:
@@ -3620,12 +3620,13 @@ var StorageOfferCoversHistory = Translation{
 //   - Lookup.an_unwind_lowers_the_retention_floor, in spec/lean/Archival/Lookup.lean
 //   - Lookup.reacquire, in spec/lean/Archival/Lookup.lean
 //   - Lookup.retentionFloor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_replay_span_is_rebuilt_whatever_retention_wants, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 192c4257a7b27711; a test runs it.
+// Code hash cc4ffd9634f4e578; a test runs it.
 var StorageReacquisitionFor = Translation{
 	File:     "node/components/storage/provider_unwind_reacquire.go",
 	Decl:     "reacquisitionFor",
-	Hash:     "192c4257a7b27711",
+	Hash:     "cc4ffd9634f4e578",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Reacquisition,
@@ -3635,10 +3636,11 @@ var StorageReacquisitionFor = Translation{
 		Lookup_an_unwind_lowers_the_retention_floor,
 		Lookup_reacquire,
 		Lookup_retentionFloor,
+		Lookup_the_replay_span_is_rebuilt_whatever_retention_wants,
 	},
 }
 
-// StorageCoalesceRefills is the recorded translation of 7 rules into
+// StorageCoalesceRefills is the recorded translation of 8 rules into
 // node/components/storage/provider_unwind_state_plan.go, coalesceRefills.
 //
 // Rules carried:
@@ -3649,6 +3651,7 @@ var StorageReacquisitionFor = Translation{
 //   - Lookup.an_unwind_lowers_the_retention_floor, in spec/lean/Archival/Lookup.lean
 //   - Lookup.reacquire, in spec/lean/Archival/Lookup.lean
 //   - Lookup.retentionFloor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_replay_span_is_rebuilt_whatever_retention_wants, in spec/lean/Archival/Lookup.lean
 //
 // Code hash c89cb32a957ff883; a test runs it.
 var StorageCoalesceRefills = Translation{
@@ -3664,6 +3667,7 @@ var StorageCoalesceRefills = Translation{
 		Lookup_an_unwind_lowers_the_retention_floor,
 		Lookup_reacquire,
 		Lookup_retentionFloor,
+		Lookup_the_replay_span_is_rebuilt_whatever_retention_wants,
 	},
 }
 
@@ -6225,7 +6229,7 @@ var ValidationContentCheck = Translation{
 	},
 }
 
-// EthEthereumProduceRefillRange is the recorded translation of 7 rules into
+// EthEthereumProduceRefillRange is the recorded translation of 8 rules into
 // node/eth/backend.go, Ethereum.produceRefillRange.
 //
 // Rules carried:
@@ -6236,6 +6240,7 @@ var ValidationContentCheck = Translation{
 //   - Lookup.an_unwind_lowers_the_retention_floor, in spec/lean/Archival/Lookup.lean
 //   - Lookup.reacquire, in spec/lean/Archival/Lookup.lean
 //   - Lookup.retentionFloor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_replay_span_is_rebuilt_whatever_retention_wants, in spec/lean/Archival/Lookup.lean
 //
 // Code hash 9dd22f575b7027cc; no test runs it.
 var EthEthereumProduceRefillRange = Translation{
@@ -6251,6 +6256,7 @@ var EthEthereumProduceRefillRange = Translation{
 		Lookup_an_unwind_lowers_the_retention_floor,
 		Lookup_reacquire,
 		Lookup_retentionFloor,
+		Lookup_the_replay_span_is_rebuilt_whatever_retention_wants,
 	},
 }
 
