@@ -68,6 +68,12 @@ func decimalLen(v uint64) int {
 	return t
 }
 
+func (arr *byteBasedUint64Slice) chunkData(i int) ([]byte, int) {
+	ci, off := arr.list.locate(i >> 2)
+	n := min((arr.list.layout.chunkLeaves()-off)*4, arr.l-i)
+	return arr.list.chunks[ci].Load().data[off*32 : off*32+n*8], n
+}
+
 func (arr *byteBasedUint64Slice) MarshalJSON() ([]byte, error) {
 	if arr == nil {
 		return []byte("null"), nil
@@ -75,12 +81,9 @@ func (arr *byteBasedUint64Slice) MarshalJSON() ([]byte, error) {
 	if arr.l == 0 {
 		return []byte("[]"), nil
 	}
-	per := arr.list.layout.chunkLeaves()
 	size := arr.l*3 + 1
 	for i := 0; i < arr.l; {
-		ci, off := arr.list.locate(i >> 2)
-		n := min((per-off)*4, arr.l-i)
-		data := arr.list.chunks[ci].Load().data[off*32 : off*32+n*8]
+		data, n := arr.chunkData(i)
 		for j := 0; j < len(data); j += 8 {
 			size += decimalLen(binary.LittleEndian.Uint64(data[j:]))
 		}
@@ -89,9 +92,7 @@ func (arr *byteBasedUint64Slice) MarshalJSON() ([]byte, error) {
 	buf := make([]byte, 0, size)
 	buf = append(buf, '[')
 	for i := 0; i < arr.l; {
-		ci, off := arr.list.locate(i >> 2)
-		n := min((per-off)*4, arr.l-i)
-		data := arr.list.chunks[ci].Load().data[off*32 : off*32+n*8]
+		data, n := arr.chunkData(i)
 		for j := 0; j < len(data); j += 8 {
 			if i > 0 || j > 0 {
 				buf = append(buf, ',', '"')

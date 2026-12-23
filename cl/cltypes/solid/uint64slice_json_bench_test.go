@@ -101,6 +101,7 @@ func BenchmarkUint64ListJSONMarshal(b *testing.B) {
 		name   string
 		values []uint64
 	}{
+		{name: "empty", values: nil},
 		{name: "balances_128", values: benchBalanceValues(128)},
 		{name: "zero_heavy_131072", values: benchZeroHeavyValues(131_072)},
 		{name: "balances_131072", values: benchBalanceValues(131_072)},
@@ -132,8 +133,10 @@ func BenchmarkUint64VectorJSONMarshal(b *testing.B) {
 		name   string
 		values []uint64
 	}{
+		{name: "empty", values: nil},
 		{name: "lookahead_64", values: benchIndexValues(64)},
 		{name: "slashings_8192", values: make([]uint64, 8192)},
+		{name: "max_8192", values: benchMaxValues(8192)},
 	}
 
 	for _, tc := range cases {
@@ -158,4 +161,41 @@ func BenchmarkUint64VectorJSONMarshal(b *testing.B) {
 			}
 		})
 	}
+}
+
+func BenchmarkUint64WrapperDirectMarshalJSON(b *testing.B) {
+	b.Run("list_balances_131072", func(b *testing.B) {
+		list := solid.NewUint64ListSSZFromSlice(131_072, benchBalanceValues(131_072))
+		out, err := list.MarshalJSON()
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.SetBytes(int64(len(out)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			out, err = list.MarshalJSON()
+			if err != nil {
+				b.Fatal(err)
+			}
+			benchmarkUint64JSONSink = out
+		}
+	})
+	b.Run("vector_slashings_8192", func(b *testing.B) {
+		vec := solid.NewUint64VectorSSZ(8192)
+		out, err := vec.MarshalJSON()
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.SetBytes(int64(len(out)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			out, err = vec.MarshalJSON()
+			if err != nil {
+				b.Fatal(err)
+			}
+			benchmarkUint64JSONSink = out
+		}
+	})
 }
