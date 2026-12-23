@@ -266,12 +266,16 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 				return nil, left, opErr
 			}
 		}
-		delegated, ok, err := evm.CallDelegation(target)
-		if err != nil {
-			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
-		}
-		if ok && !evm.chargeFrameAccess(delegated, &gas) {
-			return nil, 0, ErrOutOfGas
+		if !defaultCode {
+			// A keyed account's indicator is not followed inside a frame: the
+			// account runs the protocol default code, not its delegate's code.
+			delegated, ok, err := evm.CallDelegation(target)
+			if err != nil {
+				return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			}
+			if ok && !evm.chargeFrameAccess(delegated, &gas) {
+				return nil, 0, ErrOutOfGas
+			}
 		}
 	}
 	gas.State = ctx.StateGasLeft()

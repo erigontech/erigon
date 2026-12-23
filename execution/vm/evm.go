@@ -20,6 +20,7 @@
 package vm
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -71,6 +72,12 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	target, delegated := types.ParseDelegationForExecution(code.Bytes, true)
 	if !delegated {
 		return code, nil
+	}
+	if evm.FrameContext != nil && evm.depth == 0 && bytes.Equal(code.Bytes, frameKeyedAccountCode) {
+		// A frame entering a keyed account runs the protocol default code, not
+		// its delegate's, so it does not follow the indicator or access the
+		// default account. A nested message call does follow the indicator.
+		return accounts.EmptyCode, nil
 	}
 	if evm.IsProtocolVerifier(target) {
 		// The delegation accesses the verifier even though it supplies no code.
