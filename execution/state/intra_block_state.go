@@ -417,7 +417,7 @@ const maxPooledEntries = 16 * 1024
 // small enough to pool.
 func (ibs *IntraBlockState) resetForPool() bool {
 	reads := ibs.reads
-	poolable := ibs.accessList.entries()+reads.entries() <= maxPooledEntries
+	poolable := ibs.accessList.entries()+reads.pinned() <= maxPooledEntries
 	ibs.Reset()
 	if !poolable {
 		return false
@@ -2870,6 +2870,17 @@ func (ibs *IntraBlockState) ResetIO() {
 	ibs.dep = UnknownDep
 	ibs.recordAccess = false
 	ibs.stateReadErr = nil
+}
+
+// ResetCall is Reset for a state whose reads never escape, such as an RPC call
+// run again on the same base: the read set keeps its maps.
+func (ibs *IntraBlockState) ResetCall() {
+	reads := ibs.reads
+	ibs.Reset()
+	if reads.pinned() <= maxPooledEntries {
+		reads.clearForReuse()
+		ibs.reads = reads
+	}
 }
 
 // ResetReads clears tracked reads without affecting writes.
