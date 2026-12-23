@@ -127,6 +127,8 @@ func TestForkGraphPrunesMarkedInvalidHeaderBySlot(t *testing.T) {
 	require.True(t, ok)
 
 	graph.MarkHeaderAsInvalid(anchorRoot)
+	require.True(t, graph.IsBlockInvalid(anchorRoot))
+	require.False(t, graph.FailedStateTransition(anchorRoot), "a stored block passed its state transition")
 	require.Equal(t, 1, countSyncMap(&disk.badBlocks))
 
 	require.NoError(t, graph.Prune(header.Slot))
