@@ -888,9 +888,10 @@ func (b *BeaconChainConfig) GetBlobParameters(epoch uint64) BlobParameters {
 	}
 }
 
-// AttesterSlashingsDisabled implements EIP-8560, which ends at Izar; the config has no Izar fork yet.
+// AttesterSlashingsDisabled implements EIP-8560, which applies from Gloas until Izar.
 func (b *BeaconChainConfig) AttesterSlashingsDisabled(slot uint64) bool {
-	return slot/b.SlotsPerEpoch >= b.GloasForkEpoch
+	epoch := slot / b.SlotsPerEpoch
+	return epoch >= b.GloasForkEpoch && epoch < b.IzarForkEpoch
 }
 
 func (b *BeaconChainConfig) GetScheduledGasLimit(epoch uint64) (uint64, bool) {

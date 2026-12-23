@@ -39,6 +39,7 @@ func newAttesterSlashingsDisabledTestStore(t *testing.T, gloasEpoch uint64) *For
 	store, _, _ := newForkNodesTestStore(t)
 	store.beaconCfg.GloasForkEpoch = gloasEpoch
 	store.beaconCfg.HezeForkEpoch = gloasEpoch + 2
+	store.beaconCfg.IzarForkEpoch = gloasEpoch + 4
 	store.beaconCfg.InitializeForkSchedule()
 	return store
 }
@@ -65,6 +66,8 @@ func TestRejectsAttesterSlashings(t *testing.T) {
 		{name: "slot before Gloas", slot: 2*slotsPerEpoch - 1},
 		{name: "first Gloas slot", slot: 2 * slotsPerEpoch, want: true},
 		{name: "Heze slot", slot: 4 * slotsPerEpoch, want: true},
+		{name: "last Heze slot", slot: 6*slotsPerEpoch - 1, want: true},
+		{name: "first Izar slot", slot: 6 * slotsPerEpoch},
 		{name: "enforcement off", slot: 2 * slotsPerEpoch, accept: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -88,6 +91,7 @@ func TestRejectsStandaloneAttesterSlashingsWithGossipClockDisparity(t *testing.T
 		{name: "within the disparity window", timeMs: gloasStartMs - 500, want: true},
 		{name: "at the Gloas fork", timeMs: gloasStartMs, want: true},
 		{name: "enforcement off", timeMs: gloasStartMs, accept: true},
+		{name: "at the Izar fork", timeMs: slotStartTimeMs(store, 6*store.beaconCfg.SlotsPerEpoch)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store.acceptAttesterSlashings = test.accept
@@ -106,16 +110,22 @@ func TestBlockAdmissionAttesterSlashings(t *testing.T) {
 		slashings    int
 		accept       bool
 		storeAtGloas bool
+		izar         bool
 		rejected     bool
 	}{
 		{name: "Gloas block with a slashing", version: clparams.GloasVersion, slashings: 1, rejected: true},
 		{name: "Gloas block without slashings", version: clparams.GloasVersion},
 		{name: "enforcement off", version: clparams.GloasVersion, slashings: 1, accept: true},
 		{name: "pre-Gloas block while the store is in Gloas", gloasEpoch: 1, version: clparams.FuluVersion, slashings: 1, storeAtGloas: true},
+		{name: "Izar block with a slashing", version: clparams.IzarVersion, slashings: 1, izar: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := newAttesterSlashingsDisabledTestStore(t, test.gloasEpoch)
 			store.acceptAttesterSlashings = test.accept
+			if test.izar {
+				store.beaconCfg.HezeForkEpoch, store.beaconCfg.IzarForkEpoch = 0, 0
+				store.beaconCfg.InitializeForkSchedule()
+			}
 			if test.storeAtGloas {
 				store.timeMs.Store(slotStartTimeMs(store, test.gloasEpoch*store.beaconCfg.SlotsPerEpoch))
 			}

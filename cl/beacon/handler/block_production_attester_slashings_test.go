@@ -38,6 +38,8 @@ func orderedForkScheduleConfig() clparams.BeaconChainConfig {
 	cfg.ElectraForkEpoch = 1
 	cfg.FuluForkEpoch = 2
 	cfg.GloasForkEpoch = 3
+	cfg.HezeForkEpoch = 4
+	cfg.IzarForkEpoch = 5
 	return cfg
 }
 
@@ -56,6 +58,8 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4, 1},
 		{"Electra into Fulu", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 1},
 		{"Electra into Gloas", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 0},
+		{"Electra into Heze", clparams.ElectraVersion, clparams.HezeVersion, 4, 0, 0},
+		{"Electra into Izar", clparams.ElectraVersion, clparams.IzarVersion, 5, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := orderedForkScheduleConfig()
@@ -65,6 +69,12 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 			s := state.New(&cfg)
 			s.SetVersion(tc.blockVersion)
 			validator := solid.NewValidatorFromParameters(common.Bytes48{}, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+			if tc.blockVersion >= clparams.IzarVersion {
+				validator = solid.NewValidatorPQ()
+				validator.SetEffectiveBalance(cfg.MaxEffectiveBalance)
+				validator.SetExitEpoch(cfg.FarFutureEpoch)
+				validator.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+			}
 			require.NoError(t, s.AddValidator(validator, cfg.MaxEffectiveBalance))
 			opPool := pool.NewOperationsPool(&cfg)
 			submitted := cltypes.NewAttesterSlashing(tc.submittedVersion)

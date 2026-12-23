@@ -712,3 +712,16 @@ func TestCustomConfigChecksPQRegistrationRequestTypes(t *testing.T) {
 		})
 	}
 }
+
+func TestAttesterSlashingsDisabledFromGloasUntilIzar(t *testing.T) {
+	cfg := MainnetBeaconConfig
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 2, 3, 4
+	for slot, want := range map[uint64]bool{
+		2*cfg.SlotsPerEpoch - 1: false,
+		2 * cfg.SlotsPerEpoch:   true,
+		4*cfg.SlotsPerEpoch - 1: true,
+		4 * cfg.SlotsPerEpoch:   false,
+	} {
+		require.Equal(t, want, cfg.AttesterSlashingsDisabled(slot), slot)
+	}
+}
