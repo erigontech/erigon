@@ -856,6 +856,7 @@ type BeaconChainConfig struct {
 	MinBuilderWithdrawabilityDelay       uint64     `yaml:"MIN_BUILDER_WITHDRAWABILITY_DELAY" spec:"true" json:"MIN_BUILDER_WITHDRAWABILITY_DELAY,string"`   // MinBuilderWithdrawabilityDelay is the shortest amount of time a builder has to wait to withdraw.
 
 	// PQ
+	PtcSizePQ                                     uint64 `yaml:"PTC_SIZE_PQ" spec:"true" json:"PTC_SIZE_PQ,string"`
 	UnregisteredValidatorWithdrawabilityDelay     uint64 `yaml:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY" spec:"true" json:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY,string"`
 	AttestationSubnetCountPQ                      uint64 `yaml:"ATTESTATION_SUBNET_COUNT_PQ" spec:"true" json:"ATTESTATION_SUBNET_COUNT_PQ,string"`
 	AggregationCutoffBps                          uint64 `yaml:"AGGREGATION_CUTOFF_BPS" spec:"true" json:"AGGREGATION_CUTOFF_BPS,string"`
@@ -1374,6 +1375,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	XMaxCommitteeCountPerSlot:                     16,
 	PreregistrationExpiryEpochs:                   1 << 13,
 	MaxCommitteesPerSlotPQ:                        16,
+	PtcSizePQ:                                     32,
 	MinAttestationInclusionDelayPQ:                2,
 	MaxStarkProofSize:                             1 << 20,
 	MaxAttestationsPQ:                             16,
@@ -1496,6 +1498,9 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 }
 
 func (b *BeaconChainConfig) validateCommitteeCounts() error {
+	if b.PQForkEpoch != math.MaxUint64 && (b.PtcSizePQ == 0 || b.PtcSizePQ > b.PtcSize) {
+		return fmt.Errorf("PTC_SIZE_PQ is %d: it must be between 1 and PTC_SIZE (%d)", b.PtcSizePQ, b.PtcSize)
+	}
 	if b.XMaxCommitteeCountPerSlot < 1 || b.XMaxCommitteeCountPerSlot > b.MaxCommitteesPerSlotPQ {
 		return fmt.Errorf("X_MAX_COMMITTEE_COUNT_PER_SLOT is %d: it must be between 1 and MAX_COMMITTEES_PER_SLOT_PQ (%d)", b.XMaxCommitteeCountPerSlot, b.MaxCommitteesPerSlotPQ)
 	}
@@ -1514,6 +1519,13 @@ func (b *BeaconChainConfig) validateCommitteeCounts() error {
 		}
 	}
 	return nil
+}
+
+func (b *BeaconChainConfig) PtcSizeForVersion(version StateVersion) uint64 {
+	if version >= PQVersion {
+		return b.PtcSizePQ
+	}
+	return b.PtcSize
 }
 
 func (b *BeaconChainConfig) AttestationSubnetCountAtEpoch(epoch uint64, network *NetworkConfig) uint64 {
@@ -1604,6 +1616,7 @@ func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 	cfg.MaxBuildersPerWithdrawalsSweep = 16
 
 	// PQ preset differences
+	cfg.PtcSizePQ = 8
 	cfg.MaxCommitteesPerSlotPQ = 4
 	cfg.XMaxCommitteeCountPerSlot = 4
 	cfg.PreregistrationExpiryEpochs = 8

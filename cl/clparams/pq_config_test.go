@@ -97,6 +97,8 @@ func TestCurrentStateVersionStopsAtUnscheduledFork(t *testing.T) {
 
 func TestPQPresetDefaults(t *testing.T) {
 	cfg := MainnetBeaconConfig
+	require.Equal(t, uint64(512), cfg.PtcSizeForVersion(HezeVersion))
+	require.Equal(t, uint64(32), cfg.PtcSizeForVersion(PQVersion))
 	require.Equal(t, uint64(16), cfg.MaxCommitteesPerSlotPQ)
 	require.Equal(t, uint64(2), cfg.MinAttestationInclusionDelayPQ)
 	require.Equal(t, uint64(1<<20), cfg.MaxStarkProofSize)
@@ -109,9 +111,25 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Empty(t, cfg.XCommitteeCounts)
 
 	ApplyMinimalPreset(&cfg)
+	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(HezeVersion))
+	require.Equal(t, uint64(8), cfg.PtcSizeForVersion(PQVersion))
 	require.Equal(t, uint64(4), cfg.MaxCommitteesPerSlotPQ)
 	require.Equal(t, uint64(4), cfg.XMaxCommitteeCountPerSlot)
 	require.Equal(t, uint64(8), cfg.PreregistrationExpiryEpochs)
+}
+
+func TestCustomConfigPQCommitteeSize(t *testing.T) {
+	cfg, err := loadConfigString(t, pqAtGenesis+"PTC_SIZE: 128\nPTC_SIZE_PQ: 16\n")
+	require.NoError(t, err)
+	require.Equal(t, uint64(128), cfg.PtcSizeForVersion(GloasVersion))
+	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(PQVersion))
+
+	cfg, err = loadConfigString(t, allForksBeforePQAtGenesis+"PQ_FORK_EPOCH: 1\nPTC_SIZE: 16\nPTC_SIZE_PQ: 16\n")
+	require.NoError(t, err)
+	require.Equal(t, cfg.PtcSize, cfg.PtcSizeForVersion(PQVersion))
+
+	_, err = loadConfigString(t, allForksBeforePQAtGenesis+"PTC_SIZE_PQ: 0\n")
+	require.NoError(t, err)
 }
 
 const pqAtGenesis = allForksBeforePQAtGenesis + "PQ_FORK_EPOCH: 0\n"
@@ -150,6 +168,8 @@ func TestCustomConfigKeepsCommitteeCountsOrder(t *testing.T) {
 
 func TestCustomConfigRejectsInvalidCommitteeCounts(t *testing.T) {
 	for _, test := range []struct{ name, content, err string }{
+		{"zero PQ committee", pqAtGenesis + "PTC_SIZE_PQ: 0\n", "PTC_SIZE_PQ"},
+		{"PQ committee exceeds predecessor", allForksBeforePQAtGenesis + "PQ_FORK_EPOCH: 1\nPTC_SIZE: 16\nPTC_SIZE_PQ: 32\n", "PTC_SIZE_PQ"},
 		{"not a power of two", pqAtGenesis + "X_COMMITTEE_COUNTS: [2, 3]\n", "power of two"},
 		{"zero", pqAtGenesis + "X_COMMITTEE_COUNTS: [0]\n", "power of two"},
 		{"duplicate", pqAtGenesis + "X_COMMITTEE_COUNTS: [2, 1, 2]\n", "distinct"},

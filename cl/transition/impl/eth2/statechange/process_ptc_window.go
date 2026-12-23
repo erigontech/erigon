@@ -38,7 +38,8 @@ func ProcessPtcWindow(s abstract.BeaconState) error {
 	lastEpochStart := totalSlots - int(slotsPerEpoch)
 
 	// Build a new window, shifting entries forward by one epoch.
-	newWindow := solid.NewUint64VectorOfVectors(totalSlots, int(cfg.PtcSize))
+	ptcSize := int(cfg.PtcSizeForVersion(s.Version()))
+	newWindow := solid.NewUint64VectorOfVectors(totalSlots, ptcSize)
 	for i := range lastEpochStart {
 		newWindow.Set(i, ptcWindow.Get(i+int(slotsPerEpoch)))
 	}
@@ -53,7 +54,7 @@ func ProcessPtcWindow(s abstract.BeaconState) error {
 		if err != nil {
 			return err
 		}
-		vec := solid.NewUint64VectorSSZ(int(cfg.PtcSize))
+		vec := solid.NewUint64VectorSSZ(ptcSize)
 		for j, idx := range ptc {
 			vec.Set(j, idx)
 		}

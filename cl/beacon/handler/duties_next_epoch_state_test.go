@@ -312,6 +312,25 @@ func newPtcNextEpochFixture(t *testing.T) ptcNextEpochFixture {
 	}
 }
 
+func TestPtcDutiesUsePQPrefixAtFork(t *testing.T) {
+	f := newPtcNextEpochFixture(t)
+	cfg := pqConfig()
+	cfg.PQForkEpoch = f.headEpoch + 1
+	f.handler.beaconChainCfg = cfg
+	f.head.SetVersion(clparams.HezeVersion)
+	start := cfg.PQForkEpoch * cfg.SlotsPerEpoch
+	setPtcWindowSlot(t, f.head, start, 0)
+	committee := f.head.GetPtcWindow().Get(int(2 * cfg.SlotsPerEpoch))
+	committee.Set(31, 1)
+	committee.Set(32, 2)
+	publishPtcDutiesHead(t, f.syncedData, f.head, f.headRoot)
+	got := postPtcDuties(t, f.handler, cfg.PQForkEpoch, 3)
+	duties := ptcDutySet(got.Data)
+	require.Contains(t, duties, [2]uint64{0, start})
+	require.Contains(t, duties, [2]uint64{1, start})
+	require.NotContains(t, duties, [2]uint64{2, start})
+}
+
 func (f ptcNextEpochFixture) post(t *testing.T) ptcPostResult {
 	t.Helper()
 	return postPtcDuties(t, f.handler, f.requested, f.validators)

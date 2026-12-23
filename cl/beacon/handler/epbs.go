@@ -147,6 +147,8 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 		// Get PTC for each slot in the epoch
 		startSlot := epoch * a.beaconChainCfg.SlotsPerEpoch
 		endSlot := startSlot + a.beaconChainCfg.SlotsPerEpoch
+		version := a.beaconChainCfg.GetCurrentStateVersion(epoch)
+		size := a.beaconChainCfg.PtcSizeForVersion(version)
 		emitted := make(map[uint64]struct{})
 		for slot := startSlot; slot < endSlot; slot++ {
 			ptc, err := s.GetPTC(slot)
@@ -154,7 +156,7 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 				return err
 			}
 			clear(emitted)
-			for _, validatorIndex := range ptc {
+			for _, validatorIndex := range ptc[:min(uint64(len(ptc)), size)] {
 				if _, ok := requestedSet[validatorIndex]; !ok {
 					continue
 				}
@@ -320,7 +322,6 @@ func (a *ApiHandler) GetEthV1ValidatorPayloadAttestationData(w http.ResponseWrit
 
 // ---- Payload Attestation Pool ----
 
-// GetEthV1BeaconPoolPayloadAttestations returns payload attestations from the pool.
 // GET /eth/v1/beacon/pool/payload_attestations
 // [New in Gloas:EIP7732]
 func (a *ApiHandler) GetEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
@@ -340,7 +341,7 @@ func (a *ApiHandler) GetEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter
 		cltypes.PayloadAttestationSSZSizeWithPtcSize(a.beaconChainCfg.PtcSize),
 	)
 
-	if a.epbsPool == nil {
+	if version >= clparams.PQVersion || a.epbsPool == nil {
 		return newBeaconResponse(results).WithVersion(version), nil
 	}
 
@@ -574,7 +575,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 	empty := &cltypes.PayloadAttestationMessage{Data: new(cltypes.PayloadAttestationData)}
 	empty.SetVersion(version)
 	msgSize := empty.EncodingSizeSSZ()
-	maxSSZSize := int64(a.beaconChainCfg.PtcSize) * int64(msgSize)
+	ptcSize := a.beaconChainCfg.PtcSizeForVersion(version)
+	maxSSZSize := int64(ptcSize) * int64(msgSize)
 	switch contentType {
 	case "application/octet-stream":
 		octets, err := io.ReadAll(limitedRequestBody(w, r, maxSSZSize))
@@ -601,7 +603,6 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 			req = append(req, msg)
 		}
 	case "application/json":
-		// Hex doubles the signature bytes; the PQ list of a full PTC is larger than maxEpbsJSONSize.
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, max(maxEpbsJSONSize, 4*maxSSZSize)))
 		var raws []json.RawMessage
 		if err := decoder.Decode(&raws); err != nil {
@@ -612,14 +613,14 @@ func (a *ApiHandler) PostEthV1BeaconPoolPayloadAttestations(w http.ResponseWrite
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("request body contains trailing data")).WriteTo(w)
 			return
 		}
+		if uint64(len(raws)) > ptcSize {
+			beaconhttp.NewEndpointError(http.StatusBadRequest,
+				fmt.Errorf("payload attestation count %d exceeds %d", len(raws), ptcSize)).WriteTo(w)
+			return
+		}
 		req, err = decodeVersionedJSONElements[cltypes.PayloadAttestationMessage](raws, version)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
-			return
-		}
-		if uint64(len(req)) > a.beaconChainCfg.PtcSize {
-			beaconhttp.NewEndpointError(http.StatusBadRequest,
-				fmt.Errorf("payload attestation count %d exceeds %d", len(req), a.beaconChainCfg.PtcSize)).WriteTo(w)
 			return
 		}
 	default:

@@ -598,11 +598,12 @@ func seedHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slot uin
 		ExecutionRequestsRoot: common.HexToHash("0x3300000000000000000000000000000000000000000000000000000000000033"),
 	}
 
-	expectedBuilders := solid.NewStaticListSSZ[*cltypes.Builder](int(cfg.BuilderRegistryLimit), new(cltypes.Builder).EncodingSizeSSZ())
+	expectedBuilders := solid.NewStaticListSSZ[*cltypes.Builder](int(cfg.BuilderRegistryLimit), cltypes.BuilderEncodingSize(version))
 	expectedBuilders.Append(&cltypes.Builder{
 		Pubkey: common.Bytes48{0xAA}, Version: 1, Balance: 999,
 		ExecutionAddress: common.HexToAddress("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
 	})
+	expectedBuilders.Get(0).SetStateVersion(version)
 
 	expectedBPW := solid.NewStaticListSSZ[*cltypes.BuilderPendingWithdrawal](
 		int(cfg.BuilderPendingWithdrawalsLimit), new(cltypes.BuilderPendingWithdrawal).EncodingSizeSSZ(),
@@ -630,7 +631,7 @@ func seedHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slot uin
 		},
 	})
 
-	expectedPtcWindow := solid.NewUint64VectorOfVectors(int((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch), int(cfg.PtcSize))
+	expectedPtcWindow := solid.NewUint64VectorOfVectors(int((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch), int(cfg.PtcSizeForVersion(version)))
 	expectedPtcWindow.Get(2).Set(5, 42)
 
 	slotData := &state_accessors.SlotData{
@@ -955,6 +956,30 @@ func validatorLeafRoots(t *testing.T, validators *solid.ValidatorSet) [][32]byte
 		roots[i] = root
 	}
 	return roots
+}
+
+func TestReadHistoricalState_PQPtcWindow(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
+	cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 1, 5
+	slot := cfg.PQForkEpoch * cfg.SlotsPerEpoch
+	fixture := seedHistoricalState(t, &cfg, slot, clparams.PQVersion)
+	tx, err := fixture.db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	genesisKey := base_encoding.Encode64ToBytes4(0)
+	require.NoError(t, tx.Put(kv.BuildersDump, genesisKey, compressSSZ(t, fixture.expectedBuilders)))
+	require.NoError(t, tx.Put(kv.Builders, base_encoding.Encode64ToBytes4(slot), encodeBuildersRow(t, fixture.expectedBuilders, fixture.expectedBuilders)))
+	require.NoError(t, tx.Put(kv.BuilderPendingWithdrawalsDump, genesisKey, compressSSZ(t, fixture.expectedBPW)))
+	require.NoError(t, tx.Put(kv.PayloadExpectedWithdrawalsDump, genesisKey, compressRawSSZ(t, nil)))
+
+	got, err := fixture.reader.ReadHistoricalState(t.Context(), tx, slot)
+	require.NoError(t, err)
+	require.Equal(t, clparams.PQVersion, got.Version())
+	require.Equal(t, 32, got.GetPtcWindow().Get(2).Length())
+	require.Equal(t, uint64(42), got.GetPtcWindow().Get(2).Get(5))
 }
 
 func TestReadHistoricalState_HezePQRegistrations(t *testing.T) {
