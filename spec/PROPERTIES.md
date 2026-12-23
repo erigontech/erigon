@@ -229,6 +229,37 @@ model knows at replacement time whether a difference is merge-only, while the
 only thing that can tell is `validateStagedBatch`, which runs after the fetch.
 So in the code the cheap arm is also the probe, and the model does not say so.
 
+The second reading of that slice corrected what the unwind is. It is not one
+step and not a recovery either: it removes the data, sets the tip, restarts
+consensus and exits. Getting the data back is not among its parts — the call
+returns before any of it (`SetHead` ends at the commit, the unwind
+notifications and `publishUnwindCompleted`), and what follows is the node coming
+forward again on its ordinary path towards the tip consensus gives it. Modelling
+the replay as instantaneous hid that the recovery has duration at all; modelling
+it as the unwind's third step put a node mode inside an archive rule.
+
+Syncing is a mode of the node, not of the archive. A node is in it whenever it
+sits below the chain tip, however it got there, and the node's own model is
+phase-driven: initial download, initial sync, tip processing (the first two are
+`snapDownloading` and `snapHandoff` in `node/shards/sync_state.go`). The archive
+has no catching-up state of its own and no target of its own — it follows the
+node's current tip. One level up the same relation holds again: a node behind
+the chain tip has an archive behind the chain's archive and catches up to it,
+which is the pair `OwedRangeSettles` carries as node tip against fleet tip.
+
+Which way the follow arrow points is what the phases decide, and this is the
+piece the models did not have. Starting from an empty db the arrow runs the other
+way: the node takes the archive's head as its tip and syncs from there —
+`FillDBFromSnapshots` advances the stage progress to `blockReader.FrozenBlocks()`,
+and only forward. After an unwind it runs the usual way: the tip was deliberately
+placed below the archive, so coverage comes down to it and then follows it back
+up. The two cannot collide only because the unwind trims in the same act as it
+moves the tip. Leave the archive head above the tip and the forward-only reset
+pulls the node back up to it at the next start, undoing the unwind — which is the
+reason the trim belongs inside the unwind rather than after it. An unwind
+therefore returns the node from tip processing to initial sync, never to initial
+download.
+
 The rest of the property is still what the soak tests by brute force.
 
 ### P6 — The governed set tracks the prune point, and a gap stays owed

@@ -62,7 +62,10 @@ Arms == {NoArm, ByFetch, ByUnwind}
 Held    == "Held"
 CutStub == "CutStub"
 Rebuilt == "Rebuilt"
-StateKinds == {Held, CutStub, Rebuilt}
+\* Data off and execution not yet back to it. This is the state the node spends
+\* the resync in, and the reason the recovery has duration at all.
+Removed == "Removed"
+StateKinds == {Held, CutStub, Rebuilt, Removed}
 
 TypeOK ==
     /\ state      \in [Names -> StateKinds]
@@ -268,22 +271,71 @@ NeedsRederiving(n) ==
     /\ Undeliverable(n)
     /\ IF RouteOnDifference THEN probe[n] = DataDiffers ELSE TRUE
 
-RecoverByUnwind(t) ==
+(* Step one and two of the macro, which are one act on this node: the tip goes  *)
+(* down and the data above it comes off. The name the target lands inside keeps *)
+(* its head step as a stub; the names wholly above are simply gone until        *)
+(* execution comes back to them.                                               *)
+(*                                                                            *)
+(* Nothing is re-derived here. That is the point of reading the unwind as a    *)
+(* The unwind. It removes the data, sets the tip, restarts consensus and exits  *)
+(* - four parts, all of them inside the one call, and getting the data back is  *)
+(* not among them. One action here because the call does not wait: what follows *)
+(* is the node coming forward again, and the archive's part in that is a        *)
+(* separate action below.                                                      *)
+(***************************************************************************)
+Unwind(t) ==
     /\ ReplacementRuns
     /\ \E n \in Spanned(t) : NeedsRederiving(n)
+    /\ \E n \in Spanned(t) : state[n] # Removed
     /\ state' = [n \in Names |->
-            IF n \in Spanned(t) THEN Held ELSE state[n]]
-    /\ mergeOnly' = [n \in Names |->
-            IF n \in Spanned(t) THEN TRUE ELSE mergeOnly[n]]
+            IF n = t THEN CutStub
+            ELSE IF n \in Spanned(t) THEN Removed
+            ELSE state[n]]
+    /\ matches' = [n \in Names |->
+            IF n \in Spanned(t) THEN FALSE ELSE matches[n]]
     /\ advertised' = [n \in Names |->
             IF n \in Spanned(t) THEN FALSE ELSE advertised[n]]
     /\ replacedBy' = [n \in Names |->
             IF n \in Spanned(t) THEN ByUnwind ELSE replacedBy[n]]
-    \* What the probe established was about data the replay has just replaced,
-    \* so it says nothing about the new copy. A fresh one has to run.
+    \* What the probe established was about data that has just come off, so it
+    \* says nothing about whatever the resync produces. A fresh one has to run.
     /\ probe' = [n \in Names |->
             IF n \in Spanned(t) THEN NotTried ELSE probe[n]]
-    /\ UNCHANGED <<settled, matches, seen, unwinds, inconclusive>>
+    /\ UNCHANGED <<settled, seen, mergeOnly, unwinds, inconclusive>>
+
+(***************************************************************************)
+(* The archive following the node's tip back up. Syncing is a mode of the node, *)
+(* not of the archive: the archive has no catching-up state of its own and no   *)
+(* target of its own either - it covers a range once the node's tip has reached *)
+(* it, which is the ordinary production path and not something the unwind       *)
+(* brings. Lowest first, because the tip comes forward - a name cannot be       *)
+(* covered before the one below it.                                            *)
+(*                                                                            *)
+(* The arrow points this way because the tip was placed below the archive. On an *)
+(* empty db it points the other way: the node takes the archive's head as its   *)
+(* tip and syncs from there. The two cannot collide only because the unwind     *)
+(* trims in the same act as it moves the tip - leave the archive above the tip  *)
+(* and the forward-only reset undoes the unwind at the next start.              *)
+(*                                                                            *)
+(* What comes back is this node's own bytes again, so the name is a candidate   *)
+(* and not settled business. The data is re-derived from agreed inputs, so what *)
+(* can remain is how this node tiles it - which is why mergeOnly holds          *)
+(* afterwards and only a fetch closes what is left.                            *)
+(*                                                                            *)
+(* It reaches the stub as well as what was removed outright. The tip coming     *)
+(* forward re-covers the head step like any other range, and the race between   *)
+(* that and the merge ladder assembling the canonical name out of the stub is   *)
+(* the whole hazard this module is named for.                                  *)
+(***************************************************************************)
+Follow(n) ==
+    /\ state[n] # Held
+    /\ \A m \in Names : m < n => state[m] = Held
+    /\ state' = [state EXCEPT ![n] = Held]
+    /\ mergeOnly' = [mergeOnly EXCEPT ![n] = TRUE]
+    \* Same reason the tip move clears it: a probe answers about particular
+    \* bytes, and the resync has just replaced them.
+    /\ probe' = [probe EXCEPT ![n] = NotTried]
+    /\ UNCHANGED <<settled, matches, seen, replacedBy, advertised, unwinds, inconclusive>>
 
 Next ==
     \/ \E n \in Names : Cut(n)
@@ -296,7 +348,8 @@ Next ==
     \/ \E n \in Names : FetchSwapsIt(n)
     \/ \E n \in Names : FetchFindsTheDataDiffers(n)
     \/ \E n \in Names : FetchCannotTell(n)
-    \/ \E t \in Names : RecoverByUnwind(t)
+    \/ \E t \in Names : Unwind(t)
+    \/ \E n \in Names : Follow(n)
 
 (***************************************************************************)
 (* Only the node's own actions are fair. The cut is the perturbation it        *)
@@ -324,7 +377,13 @@ Spec ==
     /\ \A n \in Names : SF_vars(Withhold(n))
     /\ \A n \in Names : SF_vars(FetchSwapsIt(n))
     /\ \A n \in Names : SF_vars(FetchFindsTheDataDiffers(n))
-    /\ \A t \in Names : SF_vars(RecoverByUnwind(t))
+    /\ \A t \in Names : SF_vars(Unwind(t))
+    \* Strong fairness, and the counterexample is the argument: an unwind takes
+    \* the tip back below a range the archive was ready to cover, so under weak
+    \* fairness a node unwound often enough never covers it at all. Obliging the
+    \* archive to follow only while nothing interrupts would make coverage
+    \* conditional on the chain holding still.
+    /\ \A n \in Names : SF_vars(Follow(n))
 
 (***************************************************************************)
 (* What a node can be held to. It may offer a candidate while the name is open, *)
@@ -394,5 +453,28 @@ AMergeOnlyDifferenceIsSwapped == [][NoUnwindForTilingAlone]_vars
 (***************************************************************************)
 AStubIsNeverOffered ==
     \A n \in Names : state[n] = CutStub => ~advertised[n]
+
+(***************************************************************************)
+(* Nor is a range whose data has come off. Both are the same requirement read  *)
+(* at two points of the macro: between moving the tip and the resync reaching  *)
+(* a name, the node holds nothing for it and may not say otherwise.            *)
+(***************************************************************************)
+ARemovedRangeIsNeverOffered ==
+    \A n \in Names : state[n] = Removed => ~advertised[n]
+
+(***************************************************************************)
+(* Coverage follows the tip. Whatever came off is covered again, and the        *)
+(* destination is Held and not merely something other than Removed: a node that *)
+(* stopped at the cut would satisfy the weaker form while leaving every range   *)
+(* above it uncovered for good. Stated per name rather than over the node,      *)
+(* because the archive has no catching-up state of its own to leave - it        *)
+(* answers for a range once the tip reaches it.                                 *)
+(*                                                                            *)
+(* Nothing the unwind does can discharge this, which is the point: the call     *)
+(* exits before any of it, so the only thing that makes it true is the ordinary *)
+(* forward path running afterwards.                                            *)
+(***************************************************************************)
+CoverageFollowsTheTip ==
+    \A n \in Names : state[n] # Held ~> state[n] = Held
 
 =============================================================================

@@ -156,14 +156,16 @@ The fetch is a replacement: the agreed bytes arrive and one file is swapped for
 them, per name, and afterwards the node holds what the fleet agreed.
 
 The unwind is a construct above it. Following `SetHead`: it is exclusive, it is
-taken against a block target rather than a name, it can be refused outright by
-the weak-subjectivity and gap guards, and it removes state and storage down to
-the point, fetches what a checkpoint there needs, and re-executes forward
-writing each file as it reaches it. So it contains fetches of its own, and those
-are not this module's other arm — they supply the replay's input, and which
-range comes from a peer rather than from the replay is `reacquire`'s question,
-asked per range inside the one act. That is where the Lean rules sit relative to
-this module: inside the unwind, not beside the swap.
+taken against a block target rather than a name, and it can be refused outright
+by the weak-subjectivity and gap guards. What it does is remove the data, set
+the tip, restart consensus, and exit — four parts, and getting the data back is
+not one of them. The call returns at the commit, the unwind notifications and
+`publishUnwindCompleted`; the catch-up happens afterwards on the node's ordinary
+forward path. It does contain fetches of its own, and those are not this
+module's other arm — they supply what a checkpoint at the target needs, and
+which range comes from a peer rather than from the replay is `reacquire`'s
+question, asked per range inside the one act. That is where the Lean rules sit
+relative to this module: inside the unwind, not beside the swap.
 
 Two consequences follow, and neither is visible while the arms look like peers.
 Re-executing fixes what the data is and never how this node tiles it — the
@@ -178,6 +180,31 @@ be its reason. `_Defect_UnwindForAnyDifference` makes it the reason and violates
 `AMergeOnlyDifferenceIsSwapped`. The property names `~mergeOnly` itself rather
 than reusing the routing guard, because a guard that routes on nothing would
 satisfy a property written in terms of itself.
+
+### Syncing is the node's mode, not the archive's
+
+Because the unwind exits, the catch-up is a separate action here — `Follow`,
+against the one-step `Unwind`. It is not the unwind's third part. Syncing is a
+mode of the node, entered whenever it sits below the chain tip however it got
+there, and the node's own model is phase-driven: initial download, initial sync,
+tip processing. The archive has no catching-up state of its own and no target of
+its own; it covers a range once the node's tip has reached it. One level up the
+relation repeats — a node behind the chain tip has an archive behind the chain's
+archive and catches up to that.
+
+Which way the arrow points is what the phases decide. Starting from an empty db
+it runs the other way: the node takes the archive's head as its tip and syncs
+from there, which is `FillDBFromSnapshots` advancing stage progress to
+`FrozenBlocks()`, and only forward. After an unwind it runs the usual way,
+because the tip was deliberately placed below the archive. The two cannot
+collide only because the unwind trims in the same act as it moves the tip —
+leave the archive head above the tip and that forward-only reset undoes the
+unwind at the next start, which is why the trim belongs inside the unwind.
+
+`CoverageFollowsTheTip` is what makes this checkable, and it replaced a weaker
+form that asked only for a range to stop being `Removed`. A node that stopped at
+the cut satisfied that and left every range above it uncovered for good. The
+destination is `Held`.
 
 ### The cheap arm is also the probe
 
