@@ -304,7 +304,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
 * `--rpc.accessList value`: Specifies a granular API allowlist.
 * `--rpc.gascap value`: Sets a cap on gas usage for `eth_call`/`estimateGas`.
   * Default: `50000000`
-* `--rpc.batch.limit value`: Sets the maximum number of requests in a batch.
+* `--rpc.batch.limit value`: Sets the maximum number of requests in a batch. It applies to the authenticated Engine API port too.
   * Default: `100`
 * `--rpc.subscription.limit value`: Maximum number of concurrent subscriptions per WebSocket or IPC connection.
   * Default: `1024`
@@ -629,7 +629,7 @@ Flags for configuring the [Caplin](/fundamentals/caplin) consensus layer.
 
 ### Shutter Network Encrypted Transactions
 
-Flags for configuring the [Shutter Network](/staking/shutter-network) encrypted transactions mempool.
+Flags for configuring the [Shutter Network](/staking/shutter-network) encrypted transactions mempool. The Shutter encrypted mempool on Gnosis Chain was decommissioned on 25 November 2026, so these flags have no live network to join.
 
 * `--shutter`: Enables the Shutter encrypted transactions mempool.
   * Default: `false`

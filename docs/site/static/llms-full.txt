@@ -172,7 +172,7 @@ The receipts cache is on by default from 3.7. Figures marked † count it; other
 | --- | --- | --- | --- | --- |
 | Archive | 2.25 TB | 4 TB | 32 GB | 64 GB |
 | Full (Default) | 534.94 GB | 2 TB | 16 GB | 32 GB |
-| Minimal | 524.45 GB | 1 TB | 16 GB | 64 GB |
+| Minimal | 476.30 GB† | 1 TB | 16 GB | 64 GB |
 
 *Current Disk Usage measured as of 2026-09-17, the oldest of the measurements in this table; usage grows over time as the chain grows.*
 
@@ -1287,7 +1287,7 @@ and follow the logs when you need them with `docker compose logs -f`.
 - `--nat=extip:<your public IP>` and `--caplin.nat=extip:<your public IP>` advertise a reachable address so other nodes can dial you — the first for the execution layer, the second for Caplin. Without them, and without the forwarded ports, the node still syncs but only through connections it opens itself
 - `--torrent.download.rate` is deliberately not set above, because its default of `512mb` (megabytes per second) is already the maximum this recipe would ask for. During initial sync Erigon uses the full allowance, which is what you want on a dedicated machine. Add the flag only to **lower** the cap if you share the machine with other work (e.g. `--torrent.download.rate=128mb`), or set `--torrent.download.rate=Inf` to remove the limit entirely.
 
-When you get familiar with running Erigon from the CLI you may also consider [staking](https://docs.erigon.tech/staking/caplin) and/or run a Gnosis node with an [external Consensus Layer](https://docs.erigon.tech/get-started/easy-nodes/how-to-run-a-gnosis-chain-node/gnosis-with-an-external-cl).
+When you get familiar with running Erigon from the CLI you may also consider [staking](https://docs.erigon.tech/staking/caplin) and/or running a Gnosis node with an [external Consensus Layer](https://docs.erigon.tech/get-started/easy-nodes/how-to-run-a-gnosis-chain-node/gnosis-with-an-external-cl).
 
 :::tip
 Press `Ctrl+C` in your terminal to stop Erigon.
@@ -1916,7 +1916,7 @@ They are enabled by default in every pruning mode on **fresh datadirs**; turn th
 
 Ethereum's state refers to account balances, contracts, and consensus data. Archive nodes retain all historical state and require more **disk space.** However, Erigon 3 has consistently reduced the [disk space](https://docs.erigon.tech/get-started/hardware-requirements#disk-size-and-ram-requirements) requirements for running an archive node, rendering it more affordable and accessible to a broader range of users.
 
-Archive nodes are ideal for extensive research on the blockchain, developers, researchers, and RPC providers requiring a complete history of the state.
+Archive nodes are ideal for extensive blockchain research and for developers, researchers, and RPC providers requiring a complete history of the state.
 
 ## Full node
 
@@ -2242,7 +2242,7 @@ In addition, Caplin can backfill recent blobs for an op-node or other uses with 
 The blob backfill can also ask a beacon API endpoint first, which is much faster than peers and covers slots that peers no longer serve:
 
 - `--caplin.blobs-backfill-endpoint <url>`: Beacon API endpoint asked for a block's blobs before peers; repeat it for fallback endpoints. The blobs are verified against the block before they are stored, so the endpoint does not need to be trusted. Without `--caplin.blobs-archive` the backfill covers only the blob retention window (4096 epochs, about 18 days on mainnet); with it, slots older than that need an archive-capable endpoint. An endpoint that does not serve several slots in a row is not asked for older slots until the next backfill pass, and one that keeps failing (down, timing out or rate-limiting) is paused for 5 minutes; peers fill what the endpoints do not. From Fulu on, a beacon node builds blob sidecars from data columns and can serve them only when it keeps at least half of the columns (a supernode or semi-supernode). Before Gloas the backfill asks for `blob_sidecars` first, because verifying the proofs an endpoint serves costs much less than computing them; an endpoint that does not serve that API, such as Nimbus, is asked for `blobs` instead, and the backfill computes the KZG proofs of those blobs.
-- `--caplin.blobs-backfill-endpoint-workers <n>`: KZG proofs the backfill computes at a time, one CPU each, for fetched blobs that come without a proof (as from the `blobs` API) or whose proof the endpoint left out; up to twice as many blocks are fetched at a time. Verifying the fetched blobs runs outside this limit and costs about 2% of computing their proofs. The default picks a quarter of the CPUs the process may use, at least 1 (4 on a 16-core machine). In a container this follows the CPU limit (`--cpus` or a Kubernetes CPU limit), as `GOMAXPROCS` does; set `GOMAXPROCS` or this flag where the limit is not detected, for example under Windows job objects. Each worker keeps about one CPU busy, so a node with validators can set a lower value to leave the CPU to attestation and block processing, and a dedicated archive node can set a higher one, for example `8` on a 16-core machine. At startup the node logs the endpoints (host only), the worker count and the number of CPU cores, and warns when there are more workers than cores.
+- `--caplin.blobs-backfill-endpoint-workers <n>`: Number of KZG proofs the backfill computes at a time, one CPU each, for fetched blobs that come without a proof (as from the `blobs` API) or whose proof the endpoint left out; up to twice as many blocks are fetched at a time. Verifying the fetched blobs runs outside this limit and costs about 2% of computing their proofs. The default picks a quarter of the CPUs the process may use, at least 1 (4 on a 16-core machine). In a container this follows the CPU limit (`--cpus` or a Kubernetes CPU limit), as `GOMAXPROCS` does; set `GOMAXPROCS` or this flag where the limit is not detected, for example under Windows job objects. Each worker keeps about one CPU busy, so a node with validators can set a lower value to leave the CPU to attestation and block processing, and a dedicated archive node can set a higher one, for example `8` on a 16-core machine. At startup the node logs the endpoints (host only), the worker count and the number of CPU cores, and warns when there are more workers than cores.
 
 With state archival enabled, Caplin's indexing database (`<datadir>/caplin/indexing`) is pruned automatically: state rows already frozen into snapshots are deleted on the antiquary cadence, so the database holds only the un-frozen tail. The `mdbx.dat` file does not shrink when rows are pruned — freed pages are reused, bounding future growth. Set `CAPLIN_STATE_PRUNE_DISABLE=true` to turn pruning off.
 
@@ -2697,7 +2697,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
 
   - Default: `50000000`
 
-- `--rpc.batch.limit value`: Sets the maximum number of requests in a batch.
+- `--rpc.batch.limit value`: Sets the maximum number of requests in a batch. It applies to the authenticated Engine API port too.
 
   - Default: `100`
 
@@ -3165,7 +3165,7 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 
 ### Shutter Network Encrypted Transactions
 
-Flags for configuring the [Shutter Network](https://docs.erigon.tech/staking/shutter-network) encrypted transactions mempool.
+Flags for configuring the [Shutter Network](https://docs.erigon.tech/staking/shutter-network) encrypted transactions mempool. The Shutter encrypted mempool on Gnosis Chain was decommissioned on 25 November 2026, so these flags have no live network to join.
 
 - `--shutter`: Enables the Shutter encrypted transactions mempool.
   - Default: `false`
@@ -3416,7 +3416,7 @@ Erigon uses the following default ports for each service:
 | mcp | `8553` | TCP | MCP server (AI assistants) | Private |
 | shutter | `23102` | TCP | Peering | Public |
 
-Typically, `30303` is exposed to the internet to allow incoming peering connections: a single listener serves every supported `eth` protocol version. `9090` is exposed only internally for RPC Daemon or other connections, (e.g. RPC Daemon -> erigon). Port `8551` (JWT authenticated) is exposed only internally for Engine API JSON-RPC queries from the Consensus Layer node.
+Typically, `30303` is exposed to the internet to allow incoming peering connections: a single listener serves every supported `eth` protocol version. `9090` is exposed only internally for RPC Daemon or other connections (e.g. RPC Daemon -> `erigon`). Port `8551` (JWT authenticated) is exposed only internally for Engine API JSON-RPC queries from the Consensus Layer node.
 
 To ensure proper P2P functionality for both the Execution and Consensus layers use a minimal configuration without exposing unnecessary services:
 
@@ -3945,7 +3945,7 @@ Erigon provides extensive logging configuration through command-line flags. Key 
 
 - `--log.json`: Enable JSON formatting for console logs
 - `--verbosity`: Set console log level (default: `info`)
-- `--log.dir.path`: Specify directory for log files. By default, Erigon writes logs to the `datadir/logs` directory.
+- `--log.dir.path`: Specify the directory for log files. By default, Erigon writes logs to the `datadir/logs` directory.
 - `--log.dir.verbosity`: Set file log level (default: `dbug`)
 - `--log.delays`: Enable block delay logging
 
@@ -4971,7 +4971,7 @@ TxPool is run as an internal Erigon component by default.
 
 Running an external TxPool can provide a more secure, scalable, and flexible transaction management solution, which can be particularly beneficial in high-performance or high-availability Ethereum node deployments.
 
-1. Before TxPool can be used as a separate process, the executable must be built:
+1. Before the TxPool can be used as a separate process, the executable must be built:
 
 ```bash
 cd erigon
@@ -8623,13 +8623,17 @@ Note that many pre-merge flags, such as `--miner.etherbase`, are no longer usefu
 # Shutter Network
 URL: https://docs.erigon.tech/staking/shutter-network
 
+:::warning Decommissioned on Gnosis Chain
+The Shutter encrypted mempool on Gnosis Chain was decommissioned on 25 November 2026, because Gnosis Chain's move to a rollup is incompatible with it ([announcement](https://blog.shutter.network/decommissioning-the-encrypted-mempool-on-gnosis-chain/)). Erigon still accepts the `--shutter` flags described below, but there is no live Shutter network on Gnosis Chain for them to join. This page describes how the integration worked.
+:::
+
 [Shutter Network](https://www.shutter.network) is a privacy-focused protocol that provides encrypted transaction pools using threshold encryption. The main objective is to protect users from malicious Maximal Extractable Value (MEV) attacks such as front-running and sandwich attacks by encrypting transactions until they are included in a block.
 
 The key advantages of Shutter Network are:
 
 - **Protection against MEV attacks:** By encrypting transactions, the network prevents malicious actors from exploiting transaction ordering.
 - **Threshold encryption:** Transactions are only decrypted when enough key holders (keypers) participate, ensuring security and decentralization.
-- **Support on Gnosis Chain:** Shutter encrypted transaction pools are currently available on [Gnosis Chain](https://docs.gnosischain.com/shutterized-gc/), with plans for Ethereum support.
+- **Gnosis Chain:** the [Shutterized Gnosis Chain](https://docs.shutter.network/docs/shutter/integrations) ran an encrypted transaction pool in production until 25 November 2026.
 
 ### Why Use Shutter?
 
@@ -8686,7 +8690,6 @@ Bootstrap nodes are used to help new nodes discover other nodes in the network. 
 
 - [Shutter Validator Registration](https://github.com/shutter-network/shutter-validator-registration)
 - [Shutter Specs](https://github.com/gnosischain/specs/tree/master/shutter)
-- [System Overview Dashboard](https://explorer.shutter.network/system-overview)
 - [Gnosis Chain Validator Setup](https://docs.gnosischain.com/node/manual/validator/deposit)
 
 ---
@@ -9018,7 +9021,7 @@ URL: https://docs.erigon.tech/help-center/known-issues
 
 ### Incorrect Memory Usage in `htop`
 
-If you're using `htop`, you might notice it showing very high memory usage for Erigon. This is because Erigon's internal database, MDBX, uses MemoryMap, allowing the operating system to manage all read, write, and cache operations ([linux](https://linux-kernel-labs.github.io/refs/heads/master/labs/memory_mapping.html), [windows](https://docs.microsoft.com/en-us/windows/win32/memory/file-mapping)).
+If you're using `htop`, you might notice it showing very high memory usage for Erigon. This is because Erigon's internal database, MDBX, uses MemoryMap, allowing the operating system to manage all read, write, and cache operations ([Linux](https://linux-kernel-labs.github.io/refs/heads/master/labs/memory_mapping.html), [Windows](https://docs.microsoft.com/en-us/windows/win32/memory/file-mapping)).
 
 The **`RES`** (Resident) column in `htop` combines the memory used by the application and the OS's page cache for that application. This can be misleading because the OS automatically frees the page cache whenever it needs memory for other processes. So, even if `htop` shows 90% memory usage, a large portion of that is just the OS page cache, and you might still be able to run other applications without issue.
 
