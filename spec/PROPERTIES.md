@@ -236,8 +236,11 @@ finished.
 
 Entities: both tips, the prune point, and the file lifecycle.
 
-Status: unclaimed, and the first candidate — it is small, both halves are
-reachable from the unwind path, and the bottom edge has an open question.
+Status: modelled by `spec/tla/OwedRangeSettles.tla`. Both edges are checked, and
+the unwind that is not transitory comes out as a nine-state counterexample. The
+bottom edge's exit is stated there as a requirement rather than described: no
+such exit exists in Go, so the model carries it behind a constant whose FALSE arm
+is today's code.
 
 ### P7 — A requirement is declared by whatever reads it
 

@@ -57,6 +57,37 @@ A config named `<Module>_Defect_<what>.cfg` is one the model must keep refusing,
 so a violation is its pass. Break the fix and that config starts passing, which
 fails `make tla`: the fix stays proven rather than asserted.
 
+`OwedRangeSettles.tla` — the governed set of ranges as the prune point and the
+two tips move it, which is what P6's two edges need.
+
+- The governed set is derived from chain position and the prune point, never
+  carried. A range therefore cannot stop being expected by ceasing to be held,
+  which is the whole content of the top edge.
+- Coverage is derived the same way, as the lowest governed range the node does
+  not hold. Both markers only rise; coverage is the one quantity an unwind moves
+  backwards, so carrying it as a third marker would mean an unwind had to
+  remember to lower it.
+- An unwind is a perturbation the node suffers rather than work it owes, so it
+  is not fair. The only question is whether the gap it opens closes.
+
+Two of its three arms are anchored in code. `WithholdCutRange` is the
+withholding fix, and `SweepKeepsOwed` is what
+`TestSweep_KeepsDeclaredEntryNotYetOnDisk` pins. `PruneExit` is not: no exit for
+a range that falls below the floor exists in Go, and the prune point is not a
+concept the code names. So the TRUE arm in the main config is a requirement the
+model states rather than behaviour it describes, and
+`OwedRangeSettles_Defect_NoPruneExit` is today's code rather than a defect
+already fixed. Both still have to keep their verdicts, so the inversion costs
+nothing and the gap is now concrete instead of a sentence in a property
+document.
+
+`OwedRangeSettles_Defect_MergeRebuildsCutName` is the worst open defect as a
+nine-state counterexample. A range is held, an unwind cuts it, and because the
+merge ladder rebuilds that name from other pieces the bytes cannot match, so no
+peer can answer for it. The range above it refills normally; the cut one stays
+owed for ever. An unwind that is not transitory is exactly what the liveness
+half of the top edge forbids.
+
 ## What writing it changed
 
 Two things were wrong in the first draft, and TLC found both.
@@ -90,6 +121,10 @@ changing.
 | `FirstManifestPublish` | no error, 11,296 states |
 | `FirstManifestPublish_Defect_NoPauseExit` | `GateAlwaysDecides` violated |
 | `FirstManifestPublish_Defect_UntrackedRefetch` | `GateAlwaysDecides` violated |
+| `OwedRangeSettles` | no error, 127 states |
+| `OwedRangeSettles_Defect_MergeRebuildsCutName` | `EveryOwedRangeSettles` violated |
+| `OwedRangeSettles_Defect_NoPruneExit` | `EveryOwedRangeSettles` and `EveryPrunedRangeExits` violated |
+| `OwedRangeSettles_Defect_SweepDropsOwed` | `AnOwedRangeIsNeverDropped` violated |
 
 The third one is worth reading closely, because it is what the retracted
 starvation claim turns into once the cause is modelled. The gate's self-healing
