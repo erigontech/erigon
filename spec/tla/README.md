@@ -68,7 +68,24 @@ two tips move it, which is what P6's two edges need.
   backwards, so carrying it as a third marker would mean an unwind had to
   remember to lower it.
 - An unwind is a perturbation the node suffers rather than work it owes, so it
-  is not fair. The only question is whether the gap it opens closes.
+  is not fair. The recovery is the actions, and there are two: below the
+  boundary only the network can answer, inside the span the replay produces it.
+  `Rebuild` restores every in-span range in one step, because re-execution
+  recovers a set and cannot replay a span while skipping one range inside it.
+- The exit is a standing re-evaluation, not an effect of the step that moved
+  the floor. Whether a range is withdrawable depends on what else is going on,
+  so the question has to be asked again rather than answered once as the floor
+  goes by.
+
+This is the retention set. A cache set sits beside it - available while an
+operation needs it, discardable afterwards - and none of it is modelled here.
+A cache member is not owed, not advertised, and its eviction is not a gap, so
+folding it into a derived governed set would make correct eviction read as a
+range gone missing. Its sizing is a requirement we have stated and not built: a
+minimum equal to the disk reservation temporary operations need, plus a
+user-defined excess available for general use. The minimum is computed from what
+an operation requires rather than chosen, so a configuration below it does not
+shrink the cache - it makes recovery impossible.
 
 Two of its three arms are anchored in code. `WithholdCutRange` is the
 withholding fix, and `SweepKeepsOwed` is what
@@ -82,11 +99,14 @@ nothing and the gap is now concrete instead of a sentence in a property
 document.
 
 `OwedRangeSettles_Defect_MergeRebuildsCutName` is the worst open defect as a
-nine-state counterexample. A range is held, an unwind cuts it, and because the
-merge ladder rebuilds that name from other pieces the bytes cannot match, so no
-peer can answer for it. The range above it refills normally; the cut one stays
-owed for ever. An unwind that is not transitory is exactly what the liveness
-half of the top edge forbids.
+counterexample, and splitting the recovery into its two arms is what makes it
+bite for the right reason. The unwind's boundary falls inside one range, so that
+range starts below it and the replay never reaches its start: the network is its
+only arm. Every range above it is wholly in the span and `Rebuild` restores them.
+With the name rebuilt from other pieces the bytes cannot match, so the straddler
+has one arm and it is broken, and it stays owed while the ranges either side of
+it recover. Before the split the model said no arm could answer, which overstated
+a real defect.
 
 ## What writing it changed
 
@@ -114,6 +134,24 @@ action that changes the entry, and `ClearIsNeverFree` pins the consequence:
 outside a restart, nothing clears a failure count without the file's state
 changing.
 
+## What the second model changed
+
+Two requirements collided, and TLC found it rather than a reading of the code.
+The prune exit is a read-side release and the replay's set is not the read side's
+to shrink, so a range the replay still owes is not withdrawable when the floor
+crosses it. With the exit written as an effect of the step that moved the floor,
+nothing ever came back to it and `EveryPrunedRangeExits` failed in the main
+config - the requirements as stated were inconsistent. Making the exit a standing
+question rather than a one-shot effect resolves it: the range is withdrawn once
+the replay is done with it. That is also where the exit has to live in Go, and
+the model is the reason rather than taste.
+
+`OwedRangeSettles_Defect_WithdrawInSpan` keeps the other half honest. Lean's
+`reacquire` asks whether a range is wanted before it asks which side of the
+boundary it falls, so an unwanted in-span range comes out `withdrawn` - retention
+reaching inside the replay's set. That config is that ordering, and it violates
+`ExecutionRecoversACompleteSet`.
+
 ## What the models say
 
 | Model | Result |
@@ -121,10 +159,11 @@ changing.
 | `FirstManifestPublish` | no error, 11,296 states |
 | `FirstManifestPublish_Defect_NoPauseExit` | `GateAlwaysDecides` violated |
 | `FirstManifestPublish_Defect_UntrackedRefetch` | `GateAlwaysDecides` violated |
-| `OwedRangeSettles` | no error, 127 states |
+| `OwedRangeSettles` | no error, 326 states |
 | `OwedRangeSettles_Defect_MergeRebuildsCutName` | `EveryOwedRangeSettles` violated |
 | `OwedRangeSettles_Defect_NoPruneExit` | `EveryOwedRangeSettles` and `EveryPrunedRangeExits` violated |
 | `OwedRangeSettles_Defect_SweepDropsOwed` | `AnOwedRangeIsNeverDropped` violated |
+| `OwedRangeSettles_Defect_WithdrawInSpan` | `ExecutionRecoversACompleteSet` violated |
 
 The third one is worth reading closely, because it is what the retracted
 starvation claim turns into once the cause is modelled. The gate's self-healing

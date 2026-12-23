@@ -10,6 +10,14 @@
 (* The governed set is not a variable. It is derived from chain position and  *)
 (* the prune point, so a range cannot stop being expected by ceasing to be    *)
 (* held - which is the whole content of the top edge.                         *)
+(*                                                                           *)
+(* This is the retention set, and it is not the only set of files a node      *)
+(* holds. A cache set sits beside it: available while an operation needs it   *)
+(* and discardable afterwards, with membership following use and a size       *)
+(* budget rather than chain position. Nothing about it is modelled here, and  *)
+(* deliberately so - a cache member is not owed, not advertised, and its      *)
+(* eviction is not a gap, so folding it into a derived governed set would     *)
+(* make correct eviction read as a range gone missing.                        *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -19,17 +27,19 @@ CONSTANTS
     MaxPrunes,        \* bound on prune steps, same reason
     WithholdCutRange, \* FALSE models the merge ladder republishing a cut name
     SweepKeepsOwed,   \* FALSE models a sweep that drops an entry not yet on disk
-    PruneExit         \* FALSE models retention with no exit below the floor
+    PruneExit,        \* FALSE models retention with no exit below the floor
+    WithdrawReadsOnly \* FALSE models retention withdrawing inside the replay span
 
 VARIABLES
     fleetTip,  \* the attestation high-water mark: monotone by construction
     pruneAt,   \* the prune point: monotone, and the bottom edge of the set
     entry,     \* per range: where its entry has got to
     cut,       \* per range: an unwind cut it, so its name was rebuilt
+    inSpan,    \* per range: re-execution reaches it, so a rebuild can answer
     unwinds,
     prunes
 
-vars == <<fleetTip, pruneAt, entry, cut, unwinds, prunes>>
+vars == <<fleetTip, pruneAt, entry, cut, inSpan, unwinds, prunes>>
 
 Ranges == 1..MaxRange
 
@@ -68,11 +78,23 @@ NodeTip ==
 (***************************************************************************)
 Fillable(r) == WithholdCutRange \/ ~cut[r]
 
+(***************************************************************************)
+(* Retention decides what reads can reach, and nothing more. A range the      *)
+(* replay still owes is not the read side's to release: execution recovers a  *)
+(* set, so letting the floor take one range out of that set from underneath it *)
+(* leaves the recovery unable to finish. Once the range is held the recovery  *)
+(* is done with it and the floor may take it.                                 *)
+(***************************************************************************)
+Withdrawable(r) ==
+    /\ entry[r] \in {Owed, Held}
+    /\ ~(WithdrawReadsOnly /\ inSpan[r] /\ entry[r] = Owed)
+
 TypeOK ==
     /\ fleetTip \in 0..MaxRange
     /\ pruneAt  \in 0..MaxRange
     /\ entry    \in [Ranges -> EntryStates]
     /\ cut      \in [Ranges -> BOOLEAN]
+    /\ inSpan   \in [Ranges -> BOOLEAN]
     /\ unwinds  \in 0..MaxUnwinds
     /\ prunes   \in 0..MaxPrunes
 
@@ -81,6 +103,7 @@ Init ==
     /\ pruneAt  = 0
     /\ entry    = [r \in Ranges |-> Absent]
     /\ cut      = [r \in Ranges |-> FALSE]
+    /\ inSpan   = [r \in Ranges |-> FALSE]
     /\ unwinds  = 0
     /\ prunes   = 0
 
@@ -92,14 +115,34 @@ FleetAdvances ==
     /\ fleetTip < MaxRange
     /\ fleetTip' = fleetTip + 1
     /\ entry' = [entry EXCEPT ![fleetTip + 1] = Owed]
-    /\ UNCHANGED <<pruneAt, cut, unwinds, prunes>>
+    /\ UNCHANGED <<pruneAt, cut, inSpan, unwinds, prunes>>
 
-Fill(r) ==
+(***************************************************************************)
+(* The recovery is the actions, and there are two of them. Below the unwind   *)
+(* boundary re-execution never reaches the range, so the only arm is the      *)
+(* network; inside the span it is produced by replaying, so the network would *)
+(* be asked for what the node is about to make. Which arm applies is settled  *)
+(* by where the range starts, not by what it costs.                           *)
+(***************************************************************************)
+Refetch(r) ==
     /\ entry[r] = Owed
     /\ r > pruneAt
+    /\ ~inSpan[r]
     /\ Fillable(r)
     /\ entry' = [entry EXCEPT ![r] = Held]
-    /\ UNCHANGED <<fleetTip, pruneAt, cut, unwinds, prunes>>
+    /\ UNCHANGED <<fleetTip, pruneAt, cut, inSpan, unwinds, prunes>>
+
+(***************************************************************************)
+(* Re-execution restores a set, not a range: it cannot replay a span and skip *)
+(* one range inside it, so every in-span range comes back together. It is not *)
+(* guarded by the prune point for the same reason - what the replay produces   *)
+(* is settled by the span, and retention has no say inside it.                 *)
+(***************************************************************************)
+Rebuild ==
+    /\ \E r \in Ranges : entry[r] = Owed /\ inSpan[r]
+    /\ entry' = [r \in Ranges |->
+                   IF entry[r] = Owed /\ inSpan[r] THEN Held ELSE entry[r]]
+    /\ UNCHANGED <<fleetTip, pruneAt, cut, inSpan, unwinds, prunes>>
 
 (***************************************************************************)
 (* An unwind lowers the node's coverage and nothing else. It does not touch   *)
@@ -109,27 +152,40 @@ Fill(r) ==
 Unwind(k) ==
     /\ unwinds < MaxUnwinds
     /\ k \in pruneAt..fleetTip
-    /\ \E r \in Ranges : r > k /\ entry[r] = Held
-    /\ entry' = [r \in Ranges |-> IF r > k /\ entry[r] = Held THEN Owed ELSE entry[r]]
-    /\ cut'   = [r \in Ranges |-> IF r > k /\ entry[r] = Held THEN TRUE ELSE cut[r]]
+    /\ \E r \in Ranges : r >= k /\ entry[r] = Held
+    /\ entry'  = [r \in Ranges |-> IF r >= k /\ entry[r] = Held THEN Owed ELSE entry[r]]
+    /\ cut'    = [r \in Ranges |-> IF r >= k /\ entry[r] = Held THEN TRUE ELSE cut[r]]
+    \* The boundary falls inside range k, so that range starts below it and the
+    \* replay never reaches its start. Everything above it is wholly in the span.
+    /\ inSpan' = [r \in Ranges |-> IF r > k /\ entry[r] = Held THEN TRUE ELSE inSpan[r]]
     /\ unwinds' = unwinds + 1
     /\ UNCHANGED <<fleetTip, pruneAt, prunes>>
 
 (***************************************************************************)
-(* The prune point rises past one range. With the exit, the entry for that    *)
-(* range reaches Exited as it crosses; without it, the range leaves the       *)
-(* governed set while its entry is still declared, which is the bottom edge's *)
-(* open question and the state this module exists to name.                    *)
+(* The prune point rises past one range, and that is all it does. It does not  *)
+(* retire the entry itself: a range the replay still owes is not withdrawable  *)
+(* at the moment the floor crosses it, and an exit taken only on the crossing  *)
+(* would then never be taken at all.                                           *)
 (***************************************************************************)
 Prune ==
     /\ prunes < MaxPrunes
     /\ pruneAt < fleetTip
     /\ pruneAt' = pruneAt + 1
     /\ prunes' = prunes + 1
-    /\ entry' = IF PruneExit /\ entry[pruneAt + 1] \in {Owed, Held}
-                  THEN [entry EXCEPT ![pruneAt + 1] = Exited]
-                  ELSE entry
-    /\ UNCHANGED <<fleetTip, cut, unwinds>>
+    /\ UNCHANGED <<fleetTip, entry, cut, inSpan, unwinds>>
+
+(***************************************************************************)
+(* The exit itself, as a standing re-evaluation rather than an effect of the  *)
+(* step that moved the floor. Whether a range is withdrawable depends on what  *)
+(* else is going on - a replay owing it says not yet - so the question has to  *)
+(* be asked again rather than answered once as the floor goes by.              *)
+(***************************************************************************)
+Withdraw(r) ==
+    /\ PruneExit
+    /\ r <= pruneAt
+    /\ Withdrawable(r)
+    /\ entry' = [entry EXCEPT ![r] = Exited]
+    /\ UNCHANGED <<fleetTip, pruneAt, cut, inSpan, unwinds, prunes>>
 
 (***************************************************************************)
 (* The driver reconciles what is declared against what is on disk. The arm    *)
@@ -141,13 +197,15 @@ Sweep ==
     /\ ~SweepKeepsOwed
     /\ \E r \in Ranges : entry[r] = Owed
     /\ entry' = [r \in Ranges |-> IF entry[r] = Owed THEN Absent ELSE entry[r]]
-    /\ UNCHANGED <<fleetTip, pruneAt, cut, unwinds, prunes>>
+    /\ UNCHANGED <<fleetTip, pruneAt, cut, inSpan, unwinds, prunes>>
 
 Next ==
     \/ FleetAdvances
-    \/ \E r \in Ranges : Fill(r)
+    \/ \E r \in Ranges : Refetch(r)
+    \/ Rebuild
     \/ \E k \in 0..MaxRange : Unwind(k)
     \/ Prune
+    \/ \E r \in Ranges : Withdraw(r)
     \/ Sweep
 
 (***************************************************************************)
@@ -160,8 +218,10 @@ Spec ==
     /\ Init
     /\ [][Next]_vars
     /\ WF_vars(FleetAdvances)
-    /\ \A r \in Ranges : WF_vars(Fill(r))
+    /\ \A r \in Ranges : WF_vars(Refetch(r))
+    /\ WF_vars(Rebuild)
     /\ WF_vars(Prune)
+    /\ \A r \in Ranges : WF_vars(Withdraw(r))
 
 (***************************************************************************)
 (* Both markers only ever rise. The node's coverage is the one quantity that  *)
@@ -197,6 +257,18 @@ AnOwedRangeIsNeverDropped == [][OwedSurvives]_vars
 (* The node never claims to hold a range the fleet has not reached.          *)
 (***************************************************************************)
 HeldMeansReached == \A r \in Ranges : entry[r] = Held => r <= fleetTip
+
+(***************************************************************************)
+(* Execution recovers a complete set, so while a range inside the replay span  *)
+(* is still owed, nothing may withdraw it. This is where two requirements meet: *)
+(* the prune exit is a read-side release, and the replay's set is not the read  *)
+(* side's to shrink.                                                           *)
+(***************************************************************************)
+RecoveryKeepsItsSet ==
+    \A r \in Ranges :
+        (inSpan[r] /\ entry[r] = Owed) => entry'[r] # Exited
+
+ExecutionRecoversACompleteSet == [][RecoveryKeepsItsSet]_vars
 
 (***************************************************************************)
 (* The question both edges answer. An owed range settles: it is held again,   *)

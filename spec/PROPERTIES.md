@@ -237,10 +237,25 @@ finished.
 Entities: both tips, the prune point, and the file lifecycle.
 
 Status: modelled by `spec/tla/OwedRangeSettles.tla`. Both edges are checked, and
-the unwind that is not transitory comes out as a nine-state counterexample. The
-bottom edge's exit is stated there as a requirement rather than described: no
-such exit exists in Go, so the model carries it behind a constant whose FALSE arm
-is today's code.
+the unwind that is not transitory comes out as a counterexample. The bottom
+edge's exit is stated there as a requirement rather than described: no such exit
+exists in Go, so the model carries it behind a constant whose FALSE arm is
+today's code.
+
+Checking it settled two things the prose had left open. The exit cannot be an
+effect of the step that moves the floor, because a range the replay still owes
+is not withdrawable at that moment and nothing would come back to it; it is a
+standing question the sweep asks. And retention releases reads only — execution
+recovers a set and cannot replay a span while skipping one range inside it, so
+the floor has no say inside the span. Lean's `reacquire` asks whether a range is
+wanted before it asks which side of the boundary it falls on, which gets that
+backwards.
+
+The set this property governs is the retention set. A cache set sits beside it,
+holding what an operation needs while it needs it, and later a proportion of the
+pruned region under a size budget: a minimum equal to the reservation temporary
+operations require, plus a user-defined excess. A cache member is not owed and
+not advertised, so its eviction is not a gap and it is not governed here.
 
 ### P7 — A requirement is declared by whatever reads it
 
