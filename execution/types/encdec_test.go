@@ -749,7 +749,7 @@ type storedReceiptRLP struct {
 
 // TestReceiptForStorageMatchesStoredLayout checks the hand-written encoder against the reflection
 // encoding of storedReceiptRLP, the stored layout DecodeRLP reads, and decodes the bytes back.
-func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
+func TestReceiptEncodersMatchReflection(t *testing.T) {
 	tr := NewTRand()
 
 	failed := tr.RandReceipt()
@@ -784,6 +784,13 @@ func TestReceiptForStorageMatchesStoredLayout(t *testing.T) {
 
 	for i, r := range cases {
 		t.Run(fmt.Sprintf("case%d", i), func(t *testing.T) {
+			var consensus bytes.Buffer
+			data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
+			require.NoError(t, data.encode(&consensus))
+			wantConsensus, err := rlp.EncodeToBytes(data)
+			require.NoError(t, err)
+			require.Equal(t, wantConsensus, consensus.Bytes())
+
 			var got bytes.Buffer
 			require.NoError(t, (*ReceiptForStorage)(r).EncodeRLP(&got))
 

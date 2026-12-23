@@ -21,6 +21,7 @@ package trie
 
 import (
 	"bytes"
+	"slices"
 
 	keccak "github.com/erigontech/fastkeccak"
 
@@ -109,19 +110,20 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 			encodeIndex(listIndex(first+n, size), &value)
 			compact := nibbles.HexToCompactInto(h.keyBuf[:0], keys[n].hex[max(depths[n], depths[n+1])+1:keys[n].n])
 			payload := rlp.StringLen(compact) + rlp.StringLen(value.Bytes())
-			w := &buf
+			start := buf.Len()
+			_ = rlp.EncodeListPrefix(payload, &buf, h.prefix[:])
+			_ = rlp.EncodeString(compact, &buf, h.prefix[:])
 			if value.Len() >= listOwnLeafBytes {
-				w = bytes.NewBuffer(make([]byte, 0, rlp.ListPrefixLen(payload)+payload))
+				_ = rlp.EncodeStringPrefix(value.Len(), &buf, h.prefix[:])
+				// The capped append allocates the leaf without zeroing it first.
+				own[n] = append(slices.Clip(buf.Bytes()[start:]), value.Bytes()...)
+				buf.Truncate(start)
+				chunkBytes += len(own[n])
+			} else {
+				_ = rlp.EncodeString(value.Bytes(), &buf, h.prefix[:])
+				spans[n] = [2]int{start, buf.Len()}
+				chunkBytes += buf.Len() - start
 			}
-			start := w.Len()
-			_ = rlp.EncodeListPrefix(payload, w, h.prefix[:])
-			_ = rlp.EncodeString(compact, w, h.prefix[:])
-			_ = rlp.EncodeString(value.Bytes(), w, h.prefix[:])
-			spans[n], own[n] = [2]int{start, w.Len()}, nil
-			if w != &buf {
-				own[n] = w.Bytes()
-			}
-			chunkBytes += w.Len() - start
 			n++
 		}
 
