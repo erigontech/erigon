@@ -2159,19 +2159,7 @@ func TestReleaseOfPinnedSupersededGenerationSkipsDirtyLock(t *testing.T) {
 	first, second := s.View(), s.View()
 	require.NoError(t, s.OpenFolder()) // supersedes the generation both views pin
 
-	s.dirtyLock.Lock()
-	released := make(chan struct{})
-	go func() {
-		first.Close()
-		close(released)
-	}()
-	select {
-	case <-released:
-	case <-time.After(5 * time.Second):
-		t.Error("the release of a still-pinned superseded generation waited for dirtyLock")
-	}
-	s.dirtyLock.Unlock()
-	<-released
+	requireCloseSkipsDirtyLock(t, s, first, "the release of a still-pinned superseded generation")
 	second.Close()
 }
 
@@ -2181,8 +2169,16 @@ func TestLastReleaseOfCurrentGenerationSkipsDirtyLock(t *testing.T) {
 	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, t.TempDir(), snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, log.New())
 	defer s.Close()
 	require.NoError(t, s.OpenFolder())
-	view := s.View()
+	requireCloseSkipsDirtyLock(t, s, s.View(), "the last release of the current generation")
 
+	require.NoError(t, s.OpenFolder())
+	s.dirtyLock.Lock()
+	defer s.dirtyLock.Unlock()
+	require.Same(t, s.visible.Load(), s.oldestVisible, "the publish reclaims the unpinned generation")
+}
+
+func requireCloseSkipsDirtyLock(t *testing.T, s *BaseRoSnapshots, view *View, release string) {
+	t.Helper()
 	s.dirtyLock.Lock()
 	released := make(chan struct{})
 	go func() {
@@ -2192,15 +2188,10 @@ func TestLastReleaseOfCurrentGenerationSkipsDirtyLock(t *testing.T) {
 	select {
 	case <-released:
 	case <-time.After(5 * time.Second):
-		t.Error("the last release of the current generation waited for dirtyLock")
+		t.Error(release + " waited for dirtyLock")
 	}
 	s.dirtyLock.Unlock()
 	<-released
-
-	require.NoError(t, s.OpenFolder())
-	s.dirtyLock.Lock()
-	defer s.dirtyLock.Unlock()
-	require.Same(t, s.visible.Load(), s.oldestVisible, "the publish reclaims the unpinned generation")
 }
 
 // A reader pinned to generation G1 keeps every segment G1 references alive, even once an
