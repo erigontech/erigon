@@ -99,7 +99,7 @@ These flags control database performance and memory usage. See [Database](/funda
 * `--db.safe.nosync`: Lets committed writes reach the disk in the background instead of flushing before each commit returns. After a power cut the node resumes from the last flushed point and re-syncs the seconds in between; the database stays intact either way. Set `--db.safe.nosync=false` to flush before every commit returns, at the cost of write speed.
   * Default: `true`
   * When the flag is not passed, the `MDBX_DURABLE=true` environment variable also turns the background flush off.
-* `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the BAL warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
+* `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the commitment readers (GOMAXPROCS + 1 parallel-commitment readers plus GOMAXPROCS branch-prefetch readers), the BAL warmup readers, the block read-ahead workers and a fixed reserve; `rpcdaemon` uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
   * Default: scales with the host as `min(max(10, GOMAXPROCS * 64), 9000)` — kept well above the CPU count because reads are I/O-bound, and capped below Go's roughly 10,000 OS-thread limit.
 * `--database.verbosity value`: Enables internal database logs.
   * Default: `2`
@@ -107,7 +107,7 @@ These flags control database performance and memory usage. See [Database](/funda
   * Default: `512M`
 * `--etl.bufferSize value`: Buffer size for extract, transform, load (ETL) operations. Also settable through the `ETL_OPTIMAL` environment variable.
   * Default: `256MB`
-* `--bodies.cache value`: Sets the size limit for the block bodies cache.
+* `--bodies.cache value`: Soft limit, in bytes, on the encoded size of blocks and their block access lists that the backward block downloader prefetches while it executes the previous batch, when catching up after a fork-choice update.
   * Default: `268435456`
 * `--state.cache value`: Sets the amount of data to store in the StateCache.
   * Default: `0MB`
@@ -225,7 +225,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
   * Default: `31872`
 * `--tls`: Secures the internal gRPC API (`--private.api.addr`) with TLS. This does not affect the JSON-RPC HTTP server.
   * Default: `false`
-  * `--tls.cert` and `--tls.key` are both required when this is set. If either is missing Erigon logs a warning and continues without TLS — and because it abandons the rest of that setup step, `--healthcheck` is silently dropped too.
+  * `--tls.cert` and `--tls.key` are both required when this is set. If either is missing, Erigon stops at startup with `--tls requires --tls.cert` (or `--tls.key`).
 * `--tls.cert value`: Path to the certificate presented on the internal gRPC API.
 * `--tls.key value`: Path to the private key for `--tls.cert`.
 * `--tls.cacert value`: Path to the certificate authority used to verify gRPC clients. Setting it switches the server to mutual TLS: every gRPC client of `--private.api.addr` must then present a certificate signed by this certificate authority (CA), or the handshake is rejected. Leave it unset for server-only TLS. Read only when `--tls` is set.
@@ -465,7 +465,7 @@ Flags for configuring the [Sentry](/fundamentals/modules/sentry) component.
   * Default: `localhost`
 * `--sentinel.port value`: The port for the sentinel component.
   * Default: `7777`
-* `--sentinel.bootnodes value`: Comma-separated enode URLs for P2P discovery bootstrap for the sentinel.
+* `--sentinel.bootnodes value`: Comma-separated consensus layer bootstrap nodes for the sentinel, given as ENRs or enode URLs (used for discovery) or as direct TCP or QUIC libp2p multiaddrs (dialled as static peers).
 * `--sentinel.staticpeers value`: Connects to comma-separated consensus static peers.
 
 ### Downloader and Synchronization

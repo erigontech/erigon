@@ -1834,7 +1834,7 @@ In Erigon 3, `chaindata/` only holds:
 
 - The very latest state values (post-snapshot tip)
 - Recent blocks not yet folded into snapshots
-- Live txpool, peer state, sync stage progress
+- Live TxPool, peer state, sync stage progress
 
 Most of the bulk that other clients keep in the active database — historical state, ancient blocks, receipt logs — is in immutable snapshot files instead. This is why `chaindata/` rarely exceeds ~25 GB even on archive nodes.
 
@@ -1844,7 +1844,7 @@ Deleting `chaindata/` is **recoverable but not free**: it discards the latest mu
 
 - **`--batchSize`** — size of the Execution stage's in-memory buffer before it is flushed to MDBX. Default: `512M`. Raising it (for example `--batchSize 1G` or higher) can speed up execution-heavy sync at the cost of more RAM. It is the Execution stage's commit threshold, so a larger value means larger single MDBX write transactions, which raise the file's high-water mark in bigger steps. Keeping it at or below `1G` is a useful heuristic if you want MDBX to grow more gradually.
 - **`--db.size.limit`** — caps the MDBX file size. Useful when running multiple Erigon instances on one disk to prevent one from starving the others.
-- **`--db.read.concurrency`** — maximum number of concurrent open MDBX read transactions (the read-tx semaphore). Raise it for nodes serving heavy parallel RPC (for example a high-throughput RPC Daemon against the same datadir). Lowering it does not reduce read concurrency: a value below the parallel-execution worker count would deadlock, since each worker holds a long-lived read transaction, and parallel commitment also needs GOMAXPROCS + 1 readers, one per worker and one for the base trie. Erigon raises a lower value, with a warning, to a floor that also counts the warmup and read-ahead readers and a fixed reserve; rpcdaemon uses it as given. Lower `--exec.workers` instead.
+- **`--db.read.concurrency`** — maximum number of concurrent open MDBX read transactions (the read-tx semaphore). Raise it for nodes serving heavy parallel RPC (for example a high-throughput RPC Daemon against the same datadir). Lowering it does not reduce read concurrency: a value below the parallel-execution worker count would deadlock, since each worker holds a long-lived read transaction, and parallel commitment also needs GOMAXPROCS + 1 readers, one per worker and one for the base trie. Erigon raises a lower value, with a warning, to a floor that also counts GOMAXPROCS commitment branch-prefetch readers, the warmup and read-ahead readers and a fixed reserve; `rpcdaemon` uses it as given. Lower `--exec.workers` instead.
 - **Symlinks for tiered storage.** Place `chaindata/` and `snapshots/domain/` on fast NVMe, leave `snapshots/idx/` and `snapshots/history/` on cheaper SATA. See [Optimizing Storage](https://docs.erigon.tech/fundamentals/optimizing-storage) for the recipe.
 
 ## Safe-to-delete subdirectories
@@ -2409,7 +2409,7 @@ These flags control database performance and memory usage. See [Database](https:
   - Default: `true`
   - When the flag is not passed, the `MDBX_DURABLE=true` environment variable also turns the background flush off.
 
-- `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the BAL warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
+- `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the commitment readers (GOMAXPROCS + 1 parallel-commitment readers plus GOMAXPROCS branch-prefetch readers), the BAL warmup readers, the block read-ahead workers and a fixed reserve; `rpcdaemon` uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
   - Default: scales with the host as `min(max(10, GOMAXPROCS * 64), 9000)` — kept well above the CPU count because reads are I/O-bound, and capped below Go's roughly 10,000 OS-thread limit.
 
 - `--database.verbosity value`: Enables internal database logs.
@@ -2421,7 +2421,7 @@ These flags control database performance and memory usage. See [Database](https:
 - `--etl.bufferSize value`: Buffer size for extract, transform, load (ETL) operations. Also settable through the `ETL_OPTIMAL` environment variable.
   - Default: `256MB`
 
-- `--bodies.cache value`: Sets the size limit for the block bodies cache.
+- `--bodies.cache value`: Soft limit, in bytes, on the encoded size of blocks and their block access lists that the backward block downloader prefetches while it executes the previous batch, when catching up after a fork-choice update.
   - Default: `268435456`
 
 - `--state.cache value`: Sets the amount of data to store in the StateCache.
@@ -2577,7 +2577,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
 
 - `--tls`: Secures the internal gRPC API (`--private.api.addr`) with TLS. This does not affect the JSON-RPC HTTP server.
   - Default: `false`
-  - `--tls.cert` and `--tls.key` are both required when this is set. If either is missing Erigon logs a warning and continues without TLS — and because it abandons the rest of that setup step, `--healthcheck` is silently dropped too.
+  - `--tls.cert` and `--tls.key` are both required when this is set. If either is missing, Erigon stops at startup with `--tls requires --tls.cert` (or `--tls.key`).
 
 - `--tls.cert value`: Path to the certificate presented on the internal gRPC API.
 - `--tls.key value`: Path to the private key for `--tls.cert`.
@@ -2951,7 +2951,7 @@ Flags for configuring the [Sentry](https://docs.erigon.tech/fundamentals/modules
 - `--sentinel.port value`: The port for the sentinel component.
   - Default: `7777`
 
-- `--sentinel.bootnodes value`: Comma-separated enode URLs for P2P discovery bootstrap for the sentinel.
+- `--sentinel.bootnodes value`: Comma-separated consensus layer bootstrap nodes for the sentinel, given as ENRs or enode URLs (used for discovery) or as direct TCP or QUIC libp2p multiaddrs (dialled as static peers).
 - `--sentinel.staticpeers value`: Connects to comma-separated consensus static peers.
 
 ### Downloader and Synchronization
@@ -4263,6 +4263,8 @@ To disable the embedded MCP server entirely, pass `--mcp.disable`:
 
 This mode serves two HTTP transports on the same port — **streamable HTTP** (the current MCP standard) at `/mcp` and **SSE (Server-Sent Events)** at `/sse` for older clients — and is the simplest option when you are already running a full Erigon node.
 
+The embedded server offers JSON-RPC tools only for the namespaces that `--http.api` enables (default `eth,erigon,engine`) and does not list the others. To use the Otterscan, tracing, transaction pool or P2P tools, enable their namespaces, for example `--http.api=eth,erigon,ots,trace`. This also exposes them on the HTTP JSON-RPC server. The log and metrics tools do not depend on `--http.api`.
+
 ### Standalone (`mcp` binary)
 
 A separate `mcp` binary that connects to an existing Erigon node either via its JSON-RPC endpoint or directly via the MDBX database. Supports both **stdio** (for Claude Desktop) and **HTTP** (streamable HTTP + SSE) transports.
@@ -5316,7 +5318,7 @@ Flags:
       --torrent.port int                   Port to listen and serve BitTorrent protocol (default 42069)
       --torrent.staticpeers string         Comma separated host:port to connect to
       --torrent.upload.rate string         Bytes per second, example: 32mb (default "16mb")
-      --torrent.verbosity int              0=silent, 1=error, 2=warn, 3=info, 4=debug, 5=detail (must set --verbosity to equal or higher level and has default: 2) (default 2)
+      --torrent.verbosity int              0=silent, 1=error, 2=warn, 3=info, 4=debug, 5=detail (must set --verbosity to equal or higher level) (default 1)
       --trace string                       Write execution trace to the given file
       --verbosity string                   Set the log level for console logs (default "info")
       --verify                             Verify snapshots on startup. It will not report problems found, but re-download broken pieces.
@@ -6099,11 +6101,12 @@ You can optionally force Caplin to use the Engine API interface by setting the `
 
 When in use (with external CL clients), the Engine API provides essential methods for Proof-of-Stake operations:
 
-- Payload Execution: `engine_newPayloadV1/V2/V3/V4` validates and executes blocks sent by the CL.
-- Fork Choice Updates: `engine_forkchoiceUpdatedV1/V2/V3` updates the chain head and triggers block building.
-- Payload Retrieval: `engine_getPayloadV1/V2/V3/V4` retrieves built blocks for the CL to propose.
-- Payload Bodies: `engine_getPayloadBodiesByHashV1` and `engine_getPayloadBodiesByRangeV1` fetch historical data.
-- Blob Retrieval: `engine_getBlobsV1/V2/V3` retrieves blobs by versioned hash, with V3 adding support for PeerDAS data columns.
+- Payload Execution: `engine_newPayloadV1` to `engine_newPayloadV5` validate and execute blocks sent by the CL. V5, for Amsterdam, also carries the block access list.
+- Fork Choice Updates: `engine_forkchoiceUpdatedV1` to `engine_forkchoiceUpdatedV4` update the chain head and trigger block building.
+- Payload Retrieval: `engine_getPayloadV1` to `engine_getPayloadV6` retrieve built blocks for the CL to propose.
+- Payload Bodies: `engine_getPayloadBodiesByHashV1/V2` and `engine_getPayloadBodiesByRangeV1/V2` fetch historical data. V2 also returns block access lists.
+- Blob Retrieval: `engine_getBlobsV1` to `engine_getBlobsV4` retrieve blobs by versioned hash.
+- Client Information: `engine_getClientVersionV1` and `engine_exchangeCapabilities`.
 
 #### Configuration and Security
 
@@ -6112,6 +6115,11 @@ For security, the Engine API listens on port 8551 by default and requires JWT au
 - A JWT secret is automatically generated and saved in the file `jwt.hex` within your data directory.
 - This secret must be shared with your external consensus layer client to establish secure communication.
 - If your CL client runs on a different machine, you must expose the API using `--authrpc.addr 0.0.0.0` and configure virtual hosts appropriately with `--authrpc.vhosts`.
+- Every request on this port needs a valid JWT, including `/health`.
+- The port also serves the Engine REST API with Simple Serialize (SSZ) bodies under `/engine/v1/`, following [execution-apis#793](https://github.com/ethereum/execution-apis/pull/793). Fork-specific requests name the fork in the `Eth-Execution-Version` header.
+- Clients can use HTTP/2 without TLS (h2c with prior knowledge).
+- `--rpc.batch.limit` caps JSON-RPC batches on this port too.
+- GraphQL is not served on this port, and JSON-RPC responses on it are never compressed.
 
 ---
 
@@ -8919,7 +8927,7 @@ When an issue arises, follow these steps to methodically diagnose and resolve th
 13. **Check for Snapshot File Issues:** For version upgrades, a known issue with snapshot filenames can cause problems. Use snapshot [upgrade](https://docs.erigon.tech/get-started/installation/upgrading) and repair options.
 14. **Correct File Ownership:** If using a dedicated user or Docker, confirm that the user has full read/write access to the datadir. See the [Docker Compose](https://docs.erigon.tech/fundamentals/docker-compose) guide for container-specific permission tips.
 15. **Adjust RPC Timeouts:** If specific RPC requests are timing out, try increasing the timeout values to allow more time for heavy requests to complete. See the [RPC & API flags](https://docs.erigon.tech/fundamentals/configuring-erigon#rpc--api) in the CLI Reference.
-16. **Check for `DB.read.concurrency` issues:** If you have high RPC traffic and low transactions per second (TPS), try reducing the `--DB.read.concurrency` flag. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon) for all database-related flags.
+16. **Check `--db.read.concurrency`:** It caps how many database read transactions can be open at once. If heavy RPC traffic gets overload errors, raise it. Lowering it on `erigon` does not reduce read concurrency, because Erigon raises a value below the floor its execution workers need; lower `--exec.workers` instead. Standalone `rpcdaemon` uses the value as given. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon) for all database-related flags.
 17. **Report a Bug:** If all else fails, open a detailed bug report on GitHub with logs, version info, and a clear description of the problem.
 18. **Engage with the Community:** The Erigon Discord server is an invaluable resource for seeking help from core developers and experienced users.
 
@@ -9234,7 +9242,7 @@ This section details common error messages and provides clear, actionable steps 
 
 ### Connect: connection refused or dial tcp... failures
 
-- **Error Description:** The node cannot connect to a component it dials out to, such as a separately run sentry or downloader, or the core instance an external RPC Daemon talks to.
+- **Error Description:** The node cannot connect to a component it dials out to, such as a separately run Sentry or Downloader, or the core instance an external RPC Daemon talks to.
 - **Cause:** This is a configuration error. The dependent service is either not running, or the command-line flag naming its address points to the wrong one.
 - **Solution:** Confirm that the required services are running and that the address flags for the components you run separately are correct — for example `--sentry.api.addr`, `--downloader.api.addr`, or `--private.api.addr` for an external RPC Daemon. Note that `--externalcl` is a switch, not an address: it only disables the embedded Caplin, after which the external consensus client connects inbound to Erigon's Engine API (`--authrpc.addr` / `--authrpc.port`) rather than Erigon dialling out to it. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon) for all available flags.
 
