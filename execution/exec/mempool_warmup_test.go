@@ -910,3 +910,33 @@ func TestMempoolWarmupRetriesV3PathAtCap(t *testing.T) {
 	require.Equal(t, uint64(1), stats.branchPathsWalked, "the next round must walk the failed path, although the cap admits no new path")
 	require.Zero(t, paths.retry.Cardinality())
 }
+
+func TestMempoolWarmedReportsTxsOfItsParent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	db, bra, head, from, _ := newMempoolWarmupTestState(t)
+	newTxn := func(nonce uint64) types.Transaction {
+		txn := types.NewTransaction(nonce, common.Address{18: 1}, new(uint256.Int), 21_000, uint256.NewInt(1), nil)
+		txn.SetSender(accounts.InternAddress(from))
+		return txn
+	}
+	run, other := newTxn(0), newTxn(1)
+	child := mempoolWarmupChild(head)
+	require.Nil(t, bra.MempoolWarmed(child.ParentHash), "no warmup ran yet")
+
+	var round int
+	bra.WarmMempool(ctx, db, nil, chain.TestChainBerlinConfig, nil, child, func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+		round++
+		if round == 1 {
+			return types.Transactions{run}, nil
+		}
+		cancel()
+		return nil, nil
+	}, log.New())
+
+	warmed := bra.MempoolWarmed(child.ParentHash)
+	require.NotNil(t, warmed)
+	require.True(t, warmed.Contains(run.Hash()))
+	require.False(t, warmed.Contains(other.Hash()))
+	require.Nil(t, bra.MempoolWarmed(common.Hash{1}), "a warmup on another parent says nothing")
+}

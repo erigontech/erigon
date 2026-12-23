@@ -115,6 +115,7 @@ func (bra *BlockReadAheader) WarmMempool(
 	ticker := time.NewTicker(mempoolWarmupInterval)
 	defer ticker.Stop()
 	seen := mapset.NewSet[[32]byte]()
+	bra.mempoolWarmed.Store(&warmedTxs{parent: headHash, txs: seen})
 	var v3Paths *mempoolV3Paths
 	if execctx.PickTrieVariant() == commitment.VariantCommitmentV3 {
 		v3Paths = &mempoolV3Paths{walked: mapset.NewSet[string](), retry: mapset.NewSet[string]()}

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/erigontech/secp256k1"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"golang.org/x/sync/errgroup"
@@ -54,6 +55,22 @@ type BlockReadAheader struct {
 	// cursors — disconnected from the cache layer the EVM actually reads.
 	// Mirrors reth's CachedReads / ExecutionCache "same hashmap" property.
 	stateCache *cache.StateCache
+
+	mempoolWarmed atomic.Pointer[warmedTxs]
+}
+
+type warmedTxs struct {
+	parent common.Hash
+	txs    mapset.Set[[32]byte]
+}
+
+// MempoolWarmed returns the hashes of the txs the mempool warmup ran on parent, or nil when no warmup ran on it.
+func (bra *BlockReadAheader) MempoolWarmed(parent common.Hash) mapset.Set[[32]byte] {
+	w := bra.mempoolWarmed.Load()
+	if w == nil || w.parent != parent {
+		return nil
+	}
+	return w.txs
 }
 
 func NewBlockReadAheader() *BlockReadAheader {

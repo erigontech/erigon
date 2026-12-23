@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
@@ -1209,6 +1210,9 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 				// can read it during validation without racing the exec loop.
 				if h := t.BlockHeader(); h != nil {
 					executor.coinbase = accounts.InternAddress(h.Coinbase)
+					if len(execRequest.accessList) == 0 && pe.cfg.readAheader != nil {
+						executor.mempoolWarmed = pe.cfg.readAheader.MempoolWarmed(h.ParentHash)
+					}
 				}
 			}
 			// Bind the block's shared store into the config once.
@@ -2509,6 +2513,12 @@ type blockExecutor struct {
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
 	// each task exactly once. Touched only on the exec-loop goroutine.
 	selfLoopDispatched map[int]bool
+	// mempoolWarmed holds the txs the mempool warmup ran on the parent; nil on a BAL block or when no warmup ran.
+	mempoolWarmed mapset.Set[[32]byte]
+}
+
+func (be *blockExecutor) coldFirst(tv *exec.TxTask) bool {
+	return be.mempoolWarmed != nil && tv.TxIndex >= 0 && !tv.IsBlockEnd() && !be.mempoolWarmed.Contains(tv.TxHash())
 }
 
 // readyForDepOrderValidation decides whether tx may be validated out of contiguous

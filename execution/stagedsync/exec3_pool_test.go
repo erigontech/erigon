@@ -567,3 +567,34 @@ func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskPoolPopsColdFirstRunsFirstWithinABlock(t *testing.T) {
+	p := &taskPool{}
+	p.cond = sync.NewCond(&p.mu)
+	be1, be2 := &blockExecutor{blockNum: 1}, &blockExecutor{blockNum: 2}
+	task := func(be *blockExecutor, index int, cold bool) *poolTask {
+		return &poolTask{be: be, tv: &exec.TxTask{Index: index}, cold: cold}
+	}
+	for _, pt := range []*poolTask{task(be2, 0, true), task(be1, 1, false), task(be1, 5, true), task(be1, 2, false)} {
+		p.push(pt)
+	}
+	type key struct {
+		block uint64
+		index int
+	}
+	var order []key
+	var cold5 *poolTask
+	for range 4 {
+		pt := p.pop()
+		require.False(t, pt.cold, "a popped task is no longer cold")
+		order = append(order, key{pt.be.blockNum, pt.tv.Index})
+		if pt.be == be1 && pt.tv.Index == 5 {
+			cold5 = pt
+		}
+	}
+	require.Equal(t, []key{{1, 5}, {1, 1}, {1, 2}, {2, 0}}, order)
+
+	p.push(task(be1, 6, false))
+	p.push(cold5)
+	require.Equal(t, 5, p.pop().tv.Index, "a re-run keeps index order")
+}

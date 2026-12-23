@@ -38,6 +38,8 @@ type poolTask struct {
 	prevWrites *state.WriteSet
 	result     *exec.TxResult
 	reruns     int
+	// cold puts the task's first run ahead of the lower tasks of its block, so its cold reads overlap their runs.
+	cold bool
 
 	mu            sync.Mutex
 	parked        bool
@@ -57,6 +59,9 @@ func (h taskHeap) Len() int { return len(h) }
 func (h taskHeap) Less(i, j int) bool {
 	if h[i].be.blockNum != h[j].be.blockNum {
 		return h[i].be.blockNum < h[j].be.blockNum
+	}
+	if h[i].cold != h[j].cold {
+		return h[i].cold
 	}
 	return h[i].tv.Index < h[j].tv.Index
 }
@@ -120,7 +125,9 @@ func (p *taskPool) pop() *poolTask {
 	if p.closed {
 		return nil
 	}
-	return heap.Pop(&p.queue).(*poolTask)
+	pt := heap.Pop(&p.queue).(*poolTask)
+	pt.cold = false
+	return pt
 }
 
 func (p *taskPool) workerLoop(wk *poolWorker) {
@@ -155,7 +162,7 @@ func (wk *poolWorker) ensureTx(p *taskPool) error {
 }
 
 func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask) {
-	pt := &poolTask{be: be, tv: tv, next: psRun}
+	pt := &poolTask{be: be, tv: tv, next: psRun, cold: be.coldFirst(tv)}
 	be.poolTasks[tv.Index] = pt
 	pe.pool.push(pt)
 }
