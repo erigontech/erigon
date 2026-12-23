@@ -135,27 +135,39 @@ outside a restart, nothing clears a failure count without the file's state
 changing.
 
 `PartialSpanReplacement.tla` — the third class of file, beside the retention
-set and the cache set: the partial span a trim leaves behind.
+set and the cache set: the partial span a trim leaves behind, and what replaces
+it.
 
 An unwind cuts a canonical range at its target and emits a stub for the head
-step under a name of its own, so the stub cannot be mistaken for the aligned
-file it replaces and is never offered under the canonical name. What the class
-was missing is the rule for what comes next. The merge ladder takes the stub as
-an ordinary input and assembles the canonical name out of it, and those bytes
-are not the ones that name promises anywhere else in the fleet.
+step under a name of its own, so the stub is never offered under the canonical
+name. The merge ladder then assembles that name out of the stub plus re-collated
+pieces, and those bytes are not the ones the fleet had.
 
-Whether the node notices is the whole of it, and the model says where the
-current answer runs out. Provenance answers from the file itself; comparing the
-advertised name against a canonical set answers only for a name that set holds.
-`PartialSpanReplacement_CanonicalKnows` is today's guard inside its own domain
-and passes. `PartialSpanReplacement_Defect_NoProvenancePastHorizon` is the same
-guard where no canonical set holds the name — past the preverified horizon, or
-for a name canonical never had — and `AdvertisedMeansDeliverable` fails there.
-The hole is not in the comparison but in relying on one.
+Holding bytes of its own is not by itself a fault, and getting that wrong was
+the first draft's mistake. While no consensus has settled the name, this node's
+copy is a candidate, and offering it is how a candidate comes to be considered
+at all — a node that withheld every file it had assembled would never put one
+forward, and the name could never settle. What the class needs is not a stricter
+gate but a replacement process: once the name settles on bytes this node does not
+have, its copy has to go and the settled one has to come in.
 
-Withholding is also not an answer, only a refusal to give a wrong one.
-`_Defect_NoAdoption` removes the way back and the name stays withheld for ever,
-which is the node quietly dropping a range it is still expected to cover.
+The replacement has two arms, and which one applies is not the node's to choose.
+Holding the same data tiled another way is a difference the fetch arm settles:
+swap the file. Holding other data means what the node derived from it is wrong
+too, so it has to unwind to before the range and derive it again. That arm is
+the perturbation this module's own cut models, so spending it on a difference
+that does not need it is a node making itself more cut names.
+`_Defect_UnwindForAnyDifference` ignores the distinction and violates
+`AMergeOnlyDifferenceIsSwapped`.
+
+`_Defect_NoReplacement` removes the process altogether and `ALosingCopyIsReplaced`
+fails: a losing copy that is merely withheld is a range the node has quietly
+dropped while still being expected to cover it.
+
+`_NoWithholding` passes, and that is worth saying plainly. Withholding is not
+what makes the system converge — the replacement is. Its value is in not serving
+wrong bytes during the window, which needs a fetching peer to express and is not
+modelled here. A config that cannot fail is not named a defect.
 
 ## What the second model changed
 
@@ -188,6 +200,19 @@ Lean carries the first and has no rule for the second, so the ordering question
 in `reacquire` is about the retention exit alone and must not be answered as
 though it governed the publish gate.
 
+Writing the module also took four passes over fairness, each one a statement
+rather than a tweak. Settling and re-opening a name are the fleet's actions, so
+they are not fair: obliging them would say the environment owes the node
+something, and a fair re-opening lets the fleet churn a name for ever instead of
+the node ever replacing its copy. The node's own observing and replacing are
+strongly fair, because each is enabled only while the name is settled and lost,
+and churn keeps taking that away — under weak fairness a name churned often
+enough is never replaced, which makes the replacement process conditional on the
+fleet holding still. Bounding the replacement by the same counter as the cut was
+a third mistake: the node ran out of budget to recover from a perturbation it
+had already suffered. The arm taken is now recorded rather than counted, which
+is what the property wanted to know anyway.
+
 ## What the models say
 
 | Model | Result |
@@ -200,10 +225,10 @@ though it governed the publish gate.
 | `OwedRangeSettles_Defect_NoPruneExit` | `EveryOwedRangeSettles` and `EveryPrunedRangeExits` violated |
 | `OwedRangeSettles_Defect_SweepDropsOwed` | `AnOwedRangeIsNeverDropped` violated |
 | `OwedRangeSettles_Defect_WithdrawInSpan` | `ExecutionRecoversACompleteSet` violated |
-| `PartialSpanReplacement` | no error, 45 states |
-| `PartialSpanReplacement_CanonicalKnows` | no error — today's guard in its own domain |
-| `PartialSpanReplacement_Defect_NoProvenancePastHorizon` | `AdvertisedMeansDeliverable` violated |
-| `PartialSpanReplacement_Defect_NoAdoption` | `EveryWithheldNameBecomesDeliverable` violated |
+| `PartialSpanReplacement` | no error |
+| `PartialSpanReplacement_NoWithholding` | no error — withholding is not what converges |
+| `PartialSpanReplacement_Defect_NoReplacement` | `ALosingCopyIsReplaced` violated |
+| `PartialSpanReplacement_Defect_UnwindForAnyDifference` | `AMergeOnlyDifferenceIsSwapped` violated |
 
 The third one is worth reading closely, because it is what the retracted
 starvation claim turns into once the cause is modelled. The gate's self-healing
