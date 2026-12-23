@@ -48,7 +48,7 @@ func BenchmarkReadBlockFromSnapshotEngine(b *testing.B) {
 }
 
 func BenchmarkReadBlockFromSnapshotLocal(b *testing.B) {
-	block, reader, counts := localSnapshot(b)
+	block, reader, counts := localSnapshot(b, &clparams.MainnetBeaconConfig)
 	frame := writeBlockFrame(b, block)
 	for b.Loop() {
 		if _, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, &clparams.MainnetBeaconConfig); err != nil {

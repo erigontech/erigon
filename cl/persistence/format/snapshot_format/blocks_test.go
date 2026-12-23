@@ -186,9 +186,8 @@ func (r *countingBodyDB) Body(_ context.Context, tx kv.Getter, hash common.Hash,
 	return body, count, nil
 }
 
-func localSnapshot(t testing.TB) (*cltypes.SignedBeaconBlock, *getters.ExecutionSnapshotReader, *countingBodyDB) {
+func localSnapshot(t testing.TB, cfg *clparams.BeaconChainConfig) (*cltypes.SignedBeaconBlock, *getters.ExecutionSnapshotReader, *countingBodyDB) {
 	t.Helper()
-	cfg := &clparams.MainnetBeaconConfig
 	block := cltypes.NewSignedBeaconBlock(cfg, clparams.DenebVersion)
 	require.NoError(t, utils.DecodeSSZSnappy(block, denebBlockSSZSnappy, int(clparams.DenebVersion)))
 	payload := block.Block.Body.ExecutionPayload
@@ -207,11 +206,14 @@ func localSnapshot(t testing.TB) (*cltypes.SignedBeaconBlock, *getters.Execution
 }
 
 func TestReadBlockFromSnapshotReadsLocalBodyOnce(t *testing.T) {
-	block, reader, counts := localSnapshot(t)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxWithdrawalsPerPayload = 32
+	block, reader, counts := localSnapshot(t, &cfg)
 	frame := writeBlockFrame(t, block)
-	got, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, &clparams.MainnetBeaconConfig)
+	got, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, &cfg)
 	require.NoError(t, err)
 	require.Equal(t, block.Block.Body.ExecutionPayload.Body(), got.Block.Body.ExecutionPayload.Body())
+	require.Equal(t, int(cfg.MaxWithdrawalsPerPayload), got.Block.Body.ExecutionPayload.Withdrawals.Cap())
 	require.Equal(t, 1, counts.opens)
 	require.Equal(t, 1, counts.reads)
 }
