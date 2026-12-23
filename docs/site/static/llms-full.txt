@@ -2565,7 +2565,7 @@ These flags manage network connectivity, peer discovery, and traffic control. Se
 - `--netrestrict value`: Restricts network communication to specific IP networks.
 - `--nodekey value`: The P2P node key file.
 - `--nodekeyhex value`: The P2P node key as a hexadecimal string.
-- `--discovery.dns value`: Sets DNS discovery entry points.
+- `--discovery.dns value`: Sets DNS discovery entry points (`enrtree://` URLs). Without it, the chain's built-in DNS tree is used, if it has one. Set `--discovery.dns ""` to turn DNS discovery off.
 - `--bootnodes value`: Comma-separated enode URLs for P2P discovery bootstrap.
 - `--staticpeers value`: Comma-separated enode URLs to connect to.
 - `--trustedpeers value`: Comma-separated enode URLs for trusted peers.
@@ -2707,7 +2707,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
 
   - Default: `200000000`
 
-- `--rpc.batch.limit value`: Sets the maximum number of requests in a batch.
+- `--rpc.batch.limit value`: Sets the maximum number of requests in a batch. It applies to the authenticated Engine API port too.
 
   - Default: `100`
 
@@ -2935,10 +2935,10 @@ Flags related to consensus mechanisms and network forks.
 - `--fakepow`: Disables proof-of-work verification.
   - Default: `false`
 
-- `--gpo.blocks value`: The number of recent blocks to check for gas prices.
+- `--gpo.blocks value`: The number of recent blocks to check for gas prices. Used for the fees that `eth_gasPrice`, `eth_maxPriorityFeePerGas` and `eth_fillTransaction` suggest; the standalone `rpcdaemon` accepts it too.
   - Default: `20`
 
-- `--gpo.percentile value`: The percentile of recent transaction gas prices to use for a suggested gas price.
+- `--gpo.percentile value`: The percentile of recent transaction gas prices to use for a suggested gas price. Used for the fees that `eth_gasPrice`, `eth_maxPriorityFeePerGas` and `eth_fillTransaction` suggest; the standalone `rpcdaemon` accepts it too.
   - Default: `60`
 
 - `--proposer.disable`: Disables the PoS proposer.
@@ -3157,6 +3157,9 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
   - Default: `false`
 
 - `--caplin.accept-attester-slashings`: Accepts attester slashings from Gloas on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
+  - Default: `false`
+
+- `--caplin.fast-confirmation` *(New in v3.10; alias `--enable-fast-confirmation`)*: Runs the consensus-spec [fast confirmation rule](https://ethereum.github.io/consensus-specs/specs/phase0/fast-confirmation/) and sends the fast-confirmed block to the execution layer as the `safe` block, so the JSON-RPC `safe` tag can follow the head more closely than the justified checkpoint it follows by default. While no recent block is fast-confirmed, `safe` is the finalized block. With this flag, fork choice ignores aggregate votes for blocks newer than the attestation slot. The standalone `caplin` binary accepts it too.
   - Default: `false`
 
 - `--caplin.custom-config value`: Sets a custom config for Caplin.
@@ -3426,7 +3429,7 @@ Erigon uses the following default ports for each service:
 | mcp | `8553` | TCP | MCP server (AI assistants) | Private |
 | shutter | `23102` | TCP | Peering | Public |
 
-Typically, `30303` is exposed to the internet to allow incoming peering connections: a single listener serves every supported `eth` protocol version. `9090` is exposed only internally for RPC Daemon or other connections, (e.g. RPC Daemon -> erigon). Port `8551` (JWT authenticated) is exposed only internally for Engine API JSON-RPC queries from the Consensus Layer node.
+Typically, `30303` is exposed to the internet to allow incoming peering connections: a single listener serves every supported `eth` protocol version. `9090` is exposed only internally for RPC Daemon or other connections (e.g. RPC Daemon -> `erigon`). Port `8551` (JWT authenticated) is exposed only internally for Engine API JSON-RPC queries from the Consensus Layer node.
 
 To ensure proper P2P functionality for both the Execution and Consensus layers use a minimal configuration without exposing unnecessary services:
 
@@ -4904,6 +4907,8 @@ Usage:
 Flags:
       --datadir string                              path to Erigon working directory
       --db.read.concurrency int                     Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon a lower value is raised to a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, the warmup and read-ahead readers, and a fixed reserve; rpcdaemon uses the value as given. To actually reduce read concurrency, lower --exec.workers instead
+      --gpo.blocks int                              Number of recent blocks to check for gas prices (default 20)
+      --gpo.percentile int                          Suggested gas price is the given percentile of a set of recent transaction gas prices (default 60)
       --graphql                                     enables graphql endpoint (disabled by default)
       --grpc                                        Enable GRPC server
       --grpc.addr string                            GRPC server listening interface (default "localhost")
@@ -5718,7 +5723,7 @@ Both methods return an account in one call. Each takes an address and an optiona
 
 `eth_getAccountInfo` returns the `balance`, `nonce` and `code` of the account, the same values as `eth_getBalance`, `eth_getTransactionCount` and `eth_getCode`. For `pending` it returns the latest state, as `eth_getBalance` does, so its nonce does not count transactions in the txpool, unlike `eth_getTransactionCount`. An account that does not exist returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. It serves every block whose state history the node keeps, like those methods.
 
-`eth_getAccount` returns the `balance`, `nonce`, `codeHash` and `storageRoot` of the account, or `null` if the account does not exist. The storage root is kept only in the commitment trie, so `eth_getAccount` reads the account as `eth_getProof` does and has the same limits: without commitment history it serves only the latest executed block and returns `4444` for older blocks, it does not support `pending`, and a remote RPC daemon needs `--datadir`. On the node's own RPC, `eth_getAccount` reads the state written to the database, as `eth_getProof` does, while `eth_getAccountInfo` also sees blocks executed but not yet written, as `eth_getBalance` does, so right after a new block the two can answer `latest` for different blocks, and `eth_getAccount` can report that block as not executed yet.
+`eth_getAccount` returns the `balance`, `nonce`, `codeHash` and `storageRoot` of the account, or `null` if the account does not exist. The storage root is kept only in the commitment trie, so `eth_getAccount` reads the account as `eth_getProof` does and has the same limits: without commitment history it serves only the latest executed block and returns `4444` for older blocks, it does not support `pending`, and a remote RPC Daemon needs `--datadir`. On the node's own RPC, `eth_getAccount` reads the state written to the database, as `eth_getProof` does, while `eth_getAccountInfo` also sees blocks executed but not yet written, as `eth_getBalance` does, so right after a new block the two can answer `latest` for different blocks, and `eth_getAccount` can report that block as not executed yet.
 
 ```bash
 curl --data '{"jsonrpc":"2.0","method":"eth_getAccount","params":["0xdAC17F958D2ee523a2206206994597C13D831ec7","latest"],"id":1}' -H "Content-Type: application/json" -X POST http://localhost:8545
@@ -6285,7 +6290,7 @@ URL: https://docs.erigon.tech/interacting-with-erigon/debug
 
 The `debug` namespace provides debugging and diagnostic methods for Erigon node operators and developers. These methods offer deep introspection into blockchain state, transaction execution, and node performance.
 
-The debug namespace must be enabled explicitly: add `debug` to the `--http.api` list of `erigon` or of the RPC daemon, for example `--http.api=eth,erigon,debug`.
+The debug namespace must be enabled explicitly: add `debug` to the `--http.api` list of `erigon` or of the RPC Daemon, for example `--http.api=eth,erigon,debug`.
 
 :::warning
 The `debug` namespace is intended for debugging and development purposes, not for production use.
@@ -6414,7 +6419,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawBlockAccessList","params"
 
 ### debug_getRawTransaction
 
-Returns the EIP-2718 binary encoding of a transaction included in a block. Transactions that are only in the transaction pool are not returned.
+Returns the EIP-2718 binary encoding of a transaction. A transaction that no block includes yet is looked up in the transaction pool; when the pool is disabled or unreachable, such a transaction is not found.
 
 #### Parameters
 
@@ -9249,7 +9254,7 @@ URL: https://docs.erigon.tech/help-center/known-issues
 
 ### Incorrect Memory Usage in `htop`
 
-If you're using `htop`, you might notice it showing very high memory usage for Erigon. This is because Erigon's internal database, MDBX, uses MemoryMap, allowing the operating system to manage all read, write, and cache operations ([linux](https://linux-kernel-labs.github.io/refs/heads/master/labs/memory_mapping.html), [windows](https://docs.microsoft.com/en-us/windows/win32/memory/file-mapping)).
+If you're using `htop`, you might notice it showing very high memory usage for Erigon. This is because Erigon's internal database, MDBX, uses MemoryMap, allowing the operating system to manage all read, write, and cache operations ([Linux](https://linux-kernel-labs.github.io/refs/heads/master/labs/memory_mapping.html), [Windows](https://docs.microsoft.com/en-us/windows/win32/memory/file-mapping)).
 
 The **`RES`** (Resident) column in `htop` combines the memory used by the application and the OS's page cache for that application. This can be misleading because the OS automatically frees the page cache whenever it needs memory for other processes. So, even if `htop` shows 90% memory usage, a large portion of that is just the OS page cache, and you might still be able to run other applications without issue.
 

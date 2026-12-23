@@ -97,7 +97,7 @@ These flags control database performance and memory usage. See [Database](/funda
 * `--db.safe.nosync`: Lets committed writes reach the disk in the background instead of flushing before each commit returns. After a power cut the node resumes from the last flushed point and re-syncs the seconds in between; the database stays intact either way. Set `--db.safe.nosync=false` to flush before every commit returns, at the cost of write speed.
   * Default: `true`
   * When the flag is not passed, the `MDBX_DURABLE=true` environment variable also turns the background flush off.
-* `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the BAL warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
+* `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the commitment v3 branch-prefetch readers (GOMAXPROCS), the block access list (BAL) warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
   * Default: scales with the host as `min(max(10, GOMAXPROCS * 64), 9000)` — kept well above the CPU count because reads are I/O-bound, and capped below Go's roughly 10,000 OS-thread limit.
 * `--database.verbosity value`: Enables internal database logs.
   * Default: `2`
@@ -204,7 +204,7 @@ These flags manage network connectivity, peer discovery, and traffic control. Se
 * `--netrestrict value`: Restricts network communication to specific IP networks.
 * `--nodekey value`: The P2P node key file.
 * `--nodekeyhex value`: The P2P node key as a hexadecimal string.
-* `--discovery.dns value`: Sets DNS discovery entry points.
+* `--discovery.dns value`: Sets DNS discovery entry points (`enrtree://` URLs). Without it, the chain's built-in DNS tree is used, if it has one. Set `--discovery.dns ""` to turn DNS discovery off.
 * `--bootnodes value`: Comma-separated enode URLs for P2P discovery bootstrap.
 * `--staticpeers value`: Comma-separated enode URLs to connect to.
 * `--trustedpeers value`: Comma-separated enode URLs for trusted peers.
@@ -302,7 +302,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
 * `--rpc.accessList value`: Specifies a granular API allowlist.
 * `--rpc.gascap value`: Sets a cap on gas usage for `eth_call`/`estimateGas`.
   * Default: `200000000`
-* `--rpc.batch.limit value`: Sets the maximum number of requests in a batch.
+* `--rpc.batch.limit value`: Sets the maximum number of requests in a batch. It applies to the authenticated Engine API port too.
   * Default: `100`
 * `--rpc.subscription.limit value`: Maximum number of concurrent subscriptions per WebSocket or IPC connection.
   * Default: `1024`
@@ -443,9 +443,9 @@ Flags related to consensus mechanisms and network forks.
 
 * `--fakepow`: Disables proof-of-work verification.
   * Default: `false`
-* `--gpo.blocks value`: The number of recent blocks to check for gas prices.
+* `--gpo.blocks value`: The number of recent blocks to check for gas prices. Used for the fees that `eth_gasPrice`, `eth_maxPriorityFeePerGas` and `eth_fillTransaction` suggest; the standalone `rpcdaemon` accepts it too.
   * Default: `20`
-* `--gpo.percentile value`: The percentile of recent transaction gas prices to use for a suggested gas price.
+* `--gpo.percentile value`: The percentile of recent transaction gas prices to use for a suggested gas price. Used for the fees that `eth_gasPrice`, `eth_maxPriorityFeePerGas` and `eth_fillTransaction` suggest; the standalone `rpcdaemon` accepts it too.
   * Default: `60`
 * `--proposer.disable`: Disables the PoS proposer.
   * Default: `false`
@@ -613,6 +613,8 @@ Flags for configuring the [Caplin](/fundamentals/caplin) consensus layer.
 * `--caplin.payload-preparation.disable`: Disables speculative payload preparation.
   * Default: `false`
 * `--caplin.accept-attester-slashings`: Accepts attester slashings from Gloas on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
+  * Default: `false`
+* `--caplin.fast-confirmation` *(New in v3.10; alias `--enable-fast-confirmation`)*: Runs the consensus-spec [fast confirmation rule](https://ethereum.github.io/consensus-specs/specs/phase0/fast-confirmation/) and sends the fast-confirmed block to the execution layer as the `safe` block, so the JSON-RPC `safe` tag can follow the head more closely than the justified checkpoint it follows by default. While no recent block is fast-confirmed, `safe` is the finalized block. With this flag, fork choice ignores aggregate votes for blocks newer than the attestation slot. The standalone `caplin` binary accepts it too.
   * Default: `false`
 * `--caplin.custom-config value`: Sets a custom config for Caplin.
 * `--caplin.custom-genesis value`: Sets a custom genesis for Caplin.
