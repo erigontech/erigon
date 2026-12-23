@@ -57,7 +57,7 @@ func LogStats(at *state.AggregatorRoTx, tx kv.Tx, logger log.Logger, tx2block fu
 // expected to cover at least the state-history window; an index starting later
 // makes filtered eth_getLogs/trace_filter silently incomplete in the gap.
 func warnUnevenIIAvailability(at *state.AggregatorRoTx, tx kv.Tx, logger log.Logger, tx2block func(txNum uint64) (uint64, error)) {
-	// same definition of "state history starts here" as state.StateHistoryStartTxNum
+	// same definition of "state history starts here" as kv.StateHistoryStartTxNum
 	var historyStartTxNum uint64
 	for i, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
 		start, err := at.HistoryStartFrom(domain, tx)

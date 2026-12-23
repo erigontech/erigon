@@ -887,7 +887,7 @@ func historyFilesGeneration(tx kv.TemporalTx) (uint64, bool) {
 }
 
 func (api *BaseAPI) readHistoryStartBlocks(ctx context.Context, tx kv.TemporalTx, head uint64) (historyPruneFloors, error) {
-	startTxNum, err := state.StateHistoryStartTxNum(tx)
+	startTxNum, err := kv.StateHistoryStartTxNum(tx)
 	if err != nil {
 		return historyPruneFloors{}, err
 	}

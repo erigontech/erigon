@@ -229,7 +229,7 @@ func CreateHistoryStateReader(ctx context.Context, tx kv.TemporalTx, blockNumber
 // CreateHistoryStateReaderAtTxNum checks history availability at an already resolved txNum.
 // blockNumber is used only in pruning errors.
 func CreateHistoryStateReaderAtTxNum(ctx context.Context, tx kv.TemporalTx, blockNumber, txNum uint64, txNumsReader rawdbv3.TxNumsReader) (state.StateReader, error) {
-	minHistoryTxNum, err := state.StateHistoryStartTxNum(tx)
+	minHistoryTxNum, err := kv.StateHistoryStartTxNum(tx)
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +271,7 @@ func CreateHistoryCachedStateReader(ctx context.Context, cache kvcache.CacheView
 		return nil, err
 	}
 	txNum := uint64(int(minTxNum) + txnIndex + /* 1 system txNum in beginning of block */ 1)
-	minHistoryTxNum, err := state.StateHistoryStartTxNum(tx)
+	minHistoryTxNum, err := kv.StateHistoryStartTxNum(tx)
 	if err != nil {
 		return nil, err
 	}

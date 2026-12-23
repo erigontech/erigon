@@ -677,12 +677,6 @@ const (
 
 var StateDomains = []Domain{AccountsDomain, StorageDomain, CodeDomain, CommitmentDomain}
 
-// StateHistoryDomains are the domains a replay of a past range reads: the state
-// the EVM sees, and not every domain the set carries. It sits here rather than
-// with the replay because the layers that decide what to fetch and what to keep
-// are below it and cannot import upward.
-var StateHistoryDomains = []Domain{AccountsDomain, StorageDomain, CodeDomain}
-
 const (
 	AccountsHistoryIdx   InvertedIdx = 0
 	StorageHistoryIdx    InvertedIdx = 1

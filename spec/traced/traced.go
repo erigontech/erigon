@@ -746,6 +746,64 @@ var KvcfgSnapNamespaceOff = Translation{
 	},
 }
 
+// KvRequireStateHistory is the recorded translation of 6 rules into
+// db/kv/state_history.go, RequireStateHistory.
+//
+// Rules carried:
+//   - Lookup.StorageHalf, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_plan_that_is_not_offered_reads_either_half, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_offered_plan_may_not_rest_on_local_data, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_satisfies_a_read_neither_half_holds, in spec/lean/Archival/Lookup.lean
+//   - Lookup.satisfies, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_archive_half_answers_whether_offered_or_not, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/kv.RequireStateHistory].
+//
+// Code hash b7ba9f66013fff74; a test runs it.
+var KvRequireStateHistory = Translation{
+	File:     "db/kv/state_history.go",
+	Decl:     "RequireStateHistory",
+	Hash:     "b7ba9f66013fff74",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Lookup_StorageHalf,
+		Lookup_a_plan_that_is_not_offered_reads_either_half,
+		Lookup_an_offered_plan_may_not_rest_on_local_data,
+		Lookup_nothing_satisfies_a_read_neither_half_holds,
+		Lookup_satisfies,
+		Lookup_the_archive_half_answers_whether_offered_or_not,
+	},
+}
+
+// KvStateHistoryProbe is the recorded translation of 6 rules into
+// db/kv/state_history.go, StateHistoryProbe.
+//
+// Rules carried:
+//   - Lookup.StorageHalf, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_plan_that_is_not_offered_reads_either_half, in spec/lean/Archival/Lookup.lean
+//   - Lookup.an_offered_plan_may_not_rest_on_local_data, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nothing_satisfies_a_read_neither_half_holds, in spec/lean/Archival/Lookup.lean
+//   - Lookup.satisfies, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_archive_half_answers_whether_offered_or_not, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/kv.StateHistoryProbe].
+//
+// Code hash f8d9371ff490edaf; the profile that produced this record does not describe it.
+var KvStateHistoryProbe = Translation{
+	File:     "db/kv/state_history.go",
+	Decl:     "StateHistoryProbe",
+	Hash:     "f8d9371ff490edaf",
+	Evidence: "unmeasured",
+	Rules: []Rule{
+		Lookup_StorageHalf,
+		Lookup_a_plan_that_is_not_offered_reads_either_half,
+		Lookup_an_offered_plan_may_not_rest_on_local_data,
+		Lookup_nothing_satisfies_a_read_neither_half_holds,
+		Lookup_satisfies,
+		Lookup_the_archive_half_answers_whether_offered_or_not,
+	},
+}
+
 // SnapshotsyncCanonicalSlot is the recorded translation of 3 rules into
 // db/snapshotsync/canonical_view.go, CanonicalSlot.
 //
@@ -2237,11 +2295,11 @@ var StagedsyncFirstStepNotInFiles = Translation{
 //   - Lookup.satisfies, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_archive_half_answers_whether_offered_or_not, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 89e85c5d2b9747cb; a test runs it.
+// Code hash 612b7b669521cf3d; a test runs it.
 var StagedsyncRequireReplayableRange = Translation{
 	File:     "execution/stagedsync/stage_custom_trace.go",
 	Decl:     "requireReplayableRange",
-	Hash:     "89e85c5d2b9747cb",
+	Hash:     "612b7b669521cf3d",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_StorageHalf,
@@ -2271,64 +2329,6 @@ var StagedsyncHistoryRetireCutoffs = Translation{
 		Retention_a_bounded_class_keeps_only_its_window,
 		Retention_an_archive_keeps_everything,
 		Retention_frontierOf,
-	},
-}
-
-// StateRequireStateHistory is the recorded translation of 6 rules into
-// execution/state/history_reader_v3.go, RequireStateHistory.
-//
-// Rules carried:
-//   - Lookup.StorageHalf, in spec/lean/Archival/Lookup.lean
-//   - Lookup.a_plan_that_is_not_offered_reads_either_half, in spec/lean/Archival/Lookup.lean
-//   - Lookup.an_offered_plan_may_not_rest_on_local_data, in spec/lean/Archival/Lookup.lean
-//   - Lookup.nothing_satisfies_a_read_neither_half_holds, in spec/lean/Archival/Lookup.lean
-//   - Lookup.satisfies, in spec/lean/Archival/Lookup.lean
-//   - Lookup.the_archive_half_answers_whether_offered_or_not, in spec/lean/Archival/Lookup.lean
-//
-// The code is [github.com/erigontech/erigon/execution/state.RequireStateHistory].
-//
-// Code hash 6f2901e00280633f; a test runs it.
-var StateRequireStateHistory = Translation{
-	File:     "execution/state/history_reader_v3.go",
-	Decl:     "RequireStateHistory",
-	Hash:     "6f2901e00280633f",
-	Evidence: "exercised",
-	Rules: []Rule{
-		Lookup_StorageHalf,
-		Lookup_a_plan_that_is_not_offered_reads_either_half,
-		Lookup_an_offered_plan_may_not_rest_on_local_data,
-		Lookup_nothing_satisfies_a_read_neither_half_holds,
-		Lookup_satisfies,
-		Lookup_the_archive_half_answers_whether_offered_or_not,
-	},
-}
-
-// StateStateHistoryProbe is the recorded translation of 6 rules into
-// execution/state/history_reader_v3.go, StateHistoryProbe.
-//
-// Rules carried:
-//   - Lookup.StorageHalf, in spec/lean/Archival/Lookup.lean
-//   - Lookup.a_plan_that_is_not_offered_reads_either_half, in spec/lean/Archival/Lookup.lean
-//   - Lookup.an_offered_plan_may_not_rest_on_local_data, in spec/lean/Archival/Lookup.lean
-//   - Lookup.nothing_satisfies_a_read_neither_half_holds, in spec/lean/Archival/Lookup.lean
-//   - Lookup.satisfies, in spec/lean/Archival/Lookup.lean
-//   - Lookup.the_archive_half_answers_whether_offered_or_not, in spec/lean/Archival/Lookup.lean
-//
-// The code is [github.com/erigontech/erigon/execution/state.StateHistoryProbe].
-//
-// Code hash 818e75c91f08980e; the profile that produced this record does not describe it.
-var StateStateHistoryProbe = Translation{
-	File:     "execution/state/history_reader_v3.go",
-	Decl:     "StateHistoryProbe",
-	Hash:     "818e75c91f08980e",
-	Evidence: "unmeasured",
-	Rules: []Rule{
-		Lookup_StorageHalf,
-		Lookup_a_plan_that_is_not_offered_reads_either_half,
-		Lookup_an_offered_plan_may_not_rest_on_local_data,
-		Lookup_nothing_satisfies_a_read_neither_half_holds,
-		Lookup_satisfies,
-		Lookup_the_archive_half_answers_whether_offered_or_not,
 	},
 }
 
@@ -3029,11 +3029,11 @@ var StorageFetchProbe = Translation{
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 0dbdfa50694a4b51; the profile that produced this record does not describe it.
+// Code hash 599adbb721520741; the profile that produced this record does not describe it.
 var StorageHistoryProbe = Translation{
 	File:     "node/components/storage/provider_unwind_conditions.go",
 	Decl:     "historyProbe",
-	Hash:     "0dbdfa50694a4b51",
+	Hash:     "599adbb721520741",
 	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_Near,
@@ -3070,11 +3070,11 @@ var StorageHistoryProbe = Translation{
 //   - Lookup.the_first_that_can_run_need_not_be_the_cheapest, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_gate_matches_acquisition_only_without_recourse, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 6cecfcfbd6bdf101; no test runs it.
+// Code hash 4270bc8bb623d197; no test runs it.
 var StorageOwnHistoryResidency = Translation{
 	File:     "node/components/storage/provider_unwind_conditions.go",
 	Decl:     "ownHistoryResidency",
-	Hash:     "6cecfcfbd6bdf101",
+	Hash:     "4270bc8bb623d197",
 	Evidence: "untested",
 	Rules: []Rule{
 		Lookup_Acquire,
@@ -3110,11 +3110,11 @@ var StorageOwnHistoryResidency = Translation{
 //   - Lookup.satisfies, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_archive_half_answers_whether_offered_or_not, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 3c5d13377567dea2; a test runs it.
+// Code hash da168d645b5704f3; a test runs it.
 var StorageStateHistoryResidency = Translation{
 	File:     "node/components/storage/provider_unwind_conditions.go",
 	Decl:     "stateHistoryResidency",
-	Hash:     "3c5d13377567dea2",
+	Hash:     "da168d645b5704f3",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_StorageHalf,

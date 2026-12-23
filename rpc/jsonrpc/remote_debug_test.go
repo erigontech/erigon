@@ -76,13 +76,13 @@ func TestReadWithStableTxViewFollowsHistoryFileRenewal(t *testing.T) {
 				defer tx.Rollback()
 				viewID := tx.ViewID()
 				generation := tx.Debug().(interface{ HistoryFilesGeneration() uint64 }).HistoryFilesGeneration()
-				oldStart, err := state.StateHistoryStartTxNum(tx)
+				oldStart, err := kv.StateHistoryStartTxNum(tx)
 				require.NoError(t, err)
 
 				calls := 0
 				got, err := readWithStableTxView(ctx, tx, func() (uint64, error) {
 					calls++
-					start, err := state.StateHistoryStartTxNum(tx)
+					start, err := kv.StateHistoryStartTxNum(tx)
 					if err != nil || calls > 1 {
 						return start, err
 					}
@@ -104,7 +104,7 @@ func TestReadWithStableTxViewFollowsHistoryFileRenewal(t *testing.T) {
 				require.Greater(t, tx.Debug().(interface{ HistoryFilesGeneration() uint64 }).HistoryFilesGeneration(), generation)
 				require.Equal(t, 2, calls, "discard both results and errors from the old history-file view")
 				require.NoError(t, err)
-				want, err := state.StateHistoryStartTxNum(tx)
+				want, err := kv.StateHistoryStartTxNum(tx)
 				require.NoError(t, err)
 				require.Greater(t, want, oldStart)
 				require.Equal(t, want, got)

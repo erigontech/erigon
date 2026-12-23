@@ -173,7 +173,7 @@ func (g *Regenerator) historyStartTxNum(ctx context.Context, tx kv.TemporalTx, b
 	if err != nil {
 		return 0, err
 	}
-	minHistoryTxNum, err := state.StateHistoryStartTxNum(tx)
+	minHistoryTxNum, err := kv.StateHistoryStartTxNum(tx)
 	if err != nil {
 		return 0, err
 	}

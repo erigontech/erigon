@@ -80,7 +80,7 @@ func replayTxnsParallel(ctx context.Context, db kv.TemporalRoDB, callerTx kv.Tem
 				}
 			}()
 			// A worker's view can start after the caller's, when pruning has moved on.
-			startTxNum, err := state.StateHistoryStartTxNum(tx)
+			startTxNum, err := kv.StateHistoryStartTxNum(tx)
 			if err != nil {
 				return err
 			}

@@ -43,7 +43,6 @@ import (
 	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -610,7 +609,7 @@ func requireReplayableRange(ctx context.Context, db kv.TemporalRwDB, txNumsReade
 	if err != nil {
 		return err
 	}
-	if err := state.RequireStateHistory(tx.Debug(), fromTxNum, toTxNum+1); err != nil {
+	if err := kv.RequireStateHistory(tx.Debug(), fromTxNum, toTxNum+1); err != nil {
 		return fmt.Errorf("cannot replay blocks %d-%d: %w", startBlock, endBlock, err)
 	}
 	return nil

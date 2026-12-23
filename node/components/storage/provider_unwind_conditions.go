@@ -20,7 +20,6 @@ import (
 	"context"
 
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/spec/ruletrace"
 	"github.com/erigontech/erigon/spec/traced"
@@ -30,7 +29,7 @@ import (
 // step boundary and the first record above it belongs to the step below, so the
 // coverage start is the question and the first record is not.
 type historyProbe interface {
-	state.StateHistoryProbe
+	kv.StateHistoryProbe
 	HistoryCoverageStart(kv.Domain) uint64
 }
 
@@ -98,7 +97,7 @@ func ownHistoryResidency(probe historyProbe, typ string, target uint64) snapshot
 	if probe.HistoryCoverageStart(d) > target {
 		return snapshot.NotHeld
 	}
-	if state.RequireStateHistory(probe, target, target+1) != nil {
+	if kv.RequireStateHistory(probe, target, target+1) != nil {
 		return snapshot.NotHeld
 	}
 	if target < probe.TxNumsInFiles(d) {
@@ -112,7 +111,7 @@ func ownHistoryResidency(probe historyProbe, typ string, target uint64) snapshot
 // history lives only in the database, so coverage alone does not say whether
 // anything is behind the range.
 func stateHistoryResidency(probe historyProbe, target uint64) snapshot.StorageHalf {
-	if state.RequireStateHistory(probe, target, target+1) != nil {
+	if kv.RequireStateHistory(probe, target, target+1) != nil {
 		return snapshot.NotHeld
 	}
 	if target < probe.TxNumsInFiles(kv.StateHistoryDomains...) {

@@ -1419,7 +1419,7 @@ func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 		blockStartTxNum := v.BlockStartTxNum()
 		if v.TxIndex >= 0 && be.blockNum != 0 && pe.cfg.chainConfig.IsAmsterdam(first.BlockTime()) {
 			// Missing prefix history can make a pre-block read return the latest value.
-			if err := state.RequireStateHistory(pe.applyTx.Debug(), blockStartTxNum, v.TxNum); err != nil {
+			if err := kv.RequireStateHistory(pe.applyTx.Debug(), blockStartTxNum, v.TxNum); err != nil {
 				return fmt.Errorf("block %d resumed mid-block: cannot seed its block access list: %w", be.blockNum, err)
 			}
 		}
@@ -3431,7 +3431,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			receipts.DeriveFields(blockReceipts, be.blockHash)
 
 			if pe.cfg.chainConfig.IsAmsterdam(header.Time) {
-				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, first.TxNum)
+				err := kv.RequireStateHistory(applyTx.Debug(), blockStartTxNum, first.TxNum)
 				var block *types.Block
 				if err == nil {
 					block, _, err = pe.cfg.blockReader.BlockWithSenders(ctx, applyTx, be.blockHash, be.blockNum)

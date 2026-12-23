@@ -39,8 +39,3 @@ var _ = traced.Lookup_nothing_satisfies_a_read_neither_half_holds
 var _ = traced.Lookup_satisfies
 var _ = traced.Lookup_the_archive_half_answers_whether_offered_or_not
 
-// Lookup.StorageHalf, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not
-var _ = RequireStateHistory
-
-// Lookup.StorageHalf, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not
-var _ StateHistoryProbe

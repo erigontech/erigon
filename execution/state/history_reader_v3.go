@@ -29,7 +29,9 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-var ErrPruned = errors.New("old data not available due to pruning")
+// ErrPruned is kv.ErrPruned under the name the readers above this layer already
+// use. The same value, so errors.Is is unaffected and the two cannot diverge.
+var ErrPruned = kv.ErrPruned
 
 // HistoryReaderV3 implements StateReader and StateWriter. Reads chain from
 // most-recent to persisted: sd's as-of read (in-batch memory, the shared state cache, ttx) → ttx.GetAsOf (DB
@@ -91,62 +93,6 @@ func (hr *HistoryReaderV3) Trace() bool {
 
 func (hr *HistoryReaderV3) TracePrefix() string {
 	return hr.tracePrefix
-}
-
-// StateHistoryStartTxNum returns a conservative lower bound for account, storage
-// and code history. A domain may start later because it had no earlier changes,
-// so the maximum would reject valid reads. The minimum can still admit a request
-// whose history is missing in another domain.
-func StateHistoryStartTxNum(ttx kv.TemporalTx) (uint64, error) {
-	dbg := ttx.Debug()
-	if dbg == nil {
-		return 0, errors.New("state history requires a temporal debug view")
-	}
-	var start uint64
-	for i, domain := range kv.StateHistoryDomains {
-		domainStart, err := dbg.HistoryStartFrom(domain)
-		if err != nil {
-			return 0, err
-		}
-		if i == 0 || domainStart < start {
-			start = domainStart
-		}
-	}
-	return start, nil
-}
-
-// StateHistoryProbe is what answering whether state history can serve a past
-// read takes: where the history's coverage starts, where its files end, and
-// whether the local database holds a record in the range.
-type StateHistoryProbe interface {
-	HistoryCoverageStart(domain kv.Domain) uint64
-	TxNumsInFiles(domains ...kv.Domain) uint64
-	HistoryRecordedInDB(domain kv.Domain, fromTxNum, toTxNum uint64) (bool, error)
-}
-
-// RequireStateHistory returns an ErrPruned error unless account, storage and
-// code history cover the txNums [fromTxNum, toTxNum). History held only in the
-// DB must show a record in that range: an empty history table reports no start,
-// and a history read then answers from the latest state.
-func RequireStateHistory(dbg StateHistoryProbe, fromTxNum, toTxNum uint64) error {
-	for _, domain := range kv.StateHistoryDomains {
-		if start := dbg.HistoryCoverageStart(domain); fromTxNum < start {
-			return fmt.Errorf("%w: %s history starts at txNum %d, requested %d", ErrPruned, domain, start, fromTxNum)
-		}
-	}
-	if fromTxNum < dbg.TxNumsInFiles(kv.StateHistoryDomains...) {
-		return nil
-	}
-	for _, domain := range kv.StateHistoryDomains {
-		recorded, err := dbg.HistoryRecordedInDB(domain, fromTxNum, toTxNum)
-		if err != nil {
-			return err
-		}
-		if recorded {
-			return nil
-		}
-	}
-	return fmt.Errorf("%w: no state history recorded in txNums [%d, %d)", ErrPruned, fromTxNum, toTxNum)
 }
 
 func (hr *HistoryReaderV3) DiscardReadList() {}

@@ -173,7 +173,9 @@ refused every range an offer would have answered.
 Entities: the prune point and the node tip, the dependency, the offer.
 
 Status: Lean carries the acquisition rules. The unwind path's use of them is not
-modelled.
+modelled. Which answer a node gives for a range it does not hold — refuse,
+obtain, or ask a peer — is policy, and there is none yet: an unwind obtains
+because it has to complete, and every other read refuses with ErrPruned.
 
 ### P5 — An unwind leaves the frontier where the node says it is
 

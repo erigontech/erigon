@@ -995,7 +995,7 @@ func (s *simulator) newStateReaderForBlock(
 		return state.NewReaderV3(sharedDomains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), minTxNum, firstMinTxNum, nil
 	}
 
-	minHistoryTxNum, err := state.StateHistoryStartTxNum(tx)
+	minHistoryTxNum, err := kv.StateHistoryStartTxNum(tx)
 	if err != nil {
 		return nil, 0, 0, err
 	}

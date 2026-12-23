@@ -728,7 +728,7 @@ func TestSearchTransactionsRejectsPartiallyRetiredBlock(t *testing.T) {
 	after, err := apis.eth.db.BeginTemporalRo(ctx)
 	require.NoError(t, err)
 	defer after.Rollback()
-	start, err := state.StateHistoryStartTxNum(after)
+	start, err := kv.StateHistoryStartTxNum(after)
 	require.NoError(t, err)
 	require.Equal(t, cutoff, start)
 	require.Equal(t, []uint64{minTxNum + 2}, readMatches(after), "the earlier match is absent, not just gated")
