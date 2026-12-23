@@ -303,11 +303,7 @@ func TestHandleEndpoint_BeaconResponseJSONEquivalence(t *testing.T) {
 				WithOptimistic(false).
 				WithVersion(clparams.FuluVersion),
 			check: func(t *testing.T, body []byte) {
-				var got map[string]any
-				require.NoError(t, json.Unmarshal(body, &got))
-				require.Equal(t, false, got["finalized"])
-				require.Equal(t, false, got["execution_optimistic"])
-				require.Equal(t, "fulu", got["version"])
+				require.Equal(t, `{"data":{"slot":"42"},"execution_optimistic":false,"finalized":false,"version":"fulu"}`+"\n", string(body))
 			},
 		},
 		{
@@ -316,6 +312,16 @@ func TestHandleEndpoint_BeaconResponseJSONEquivalence(t *testing.T) {
 				WithFinalized(true).
 				WithOptimistic(true).
 				WithVersion(clparams.DenebVersion),
+		},
+		{
+			name: "optimistic_unfinalized",
+			resp: NewBeaconResponse(map[string]any{"slot": "42"}).
+				WithFinalized(false).
+				WithOptimistic(true).
+				WithVersion(clparams.DenebVersion),
+			check: func(t *testing.T, body []byte) {
+				require.Equal(t, `{"data":{"slot":"42"},"execution_optimistic":true,"finalized":false,"version":"deneb"}`+"\n", string(body))
+			},
 		},
 		{
 			name: "nil_data",
@@ -413,6 +419,12 @@ func TestHandleEndpoint_BeaconResponseJSONEquivalence(t *testing.T) {
 
 			require.Equal(t, http.StatusOK, rr.Code)
 			require.Equal(t, "application/json", rr.Header().Get("Content-Type"))
+
+			if tc.resp.Version != nil {
+				require.Equal(t, tc.resp.Version.String(), rr.Header().Get("Eth-Consensus-Version"))
+			} else {
+				require.Empty(t, rr.Header().Get("Eth-Consensus-Version"))
+			}
 
 			wantBody := append(append([]byte(nil), wantMarshaled...), '\n')
 			require.Equal(t, wantBody, rr.Body.Bytes())
