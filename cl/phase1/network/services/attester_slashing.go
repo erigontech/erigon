@@ -3,7 +3,6 @@ package services
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -14,16 +13,13 @@ import (
 
 type attesterSlashingService struct {
 	forkchoiceStore *forkchoice.ForkChoiceStore
-	beaconCfg       *clparams.BeaconChainConfig
 }
 
 func NewAttesterSlashingService(
 	forkchoiceStore *forkchoice.ForkChoiceStore,
-	beaconCfg *clparams.BeaconChainConfig,
 ) AttesterSlashingService {
 	return &attesterSlashingService{
 		forkchoiceStore: forkchoiceStore,
-		beaconCfg:       beaconCfg,
 	}
 }
 
@@ -44,9 +40,6 @@ func (s *attesterSlashingService) DecodeGossipMessage(_ peer.ID, data []byte, ve
 }
 
 func (s *attesterSlashingService) ProcessMessage(ctx context.Context, subnet *uint64, msg *cltypes.AttesterSlashing) error {
-	if s.beaconCfg.GetCurrentStateVersion(s.forkchoiceStore.SlotWithClockDisparity() / s.beaconCfg.SlotsPerEpoch).AttesterSlashingsDisabled() {
-		return fmt.Errorf("%w: attester slashings are disabled", ErrIgnore)
-	}
 	err := s.forkchoiceStore.OnAttesterSlashing(msg, false, false)
 	if errors.Is(err, forkchoice.ErrAttesterSlashingEmptyIntersection) {
 		return ErrIgnore

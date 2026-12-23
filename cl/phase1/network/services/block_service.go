@@ -889,7 +889,7 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		return fmt.Errorf("%w: block schema does not match slot", ErrIgnore)
 	}
 	if blockVersion >= clparams.GloasVersion {
-		if err := validateGloasBlockBodyLimits(b.beaconCfg, blockVersion, msg.Block.Body); err != nil {
+		if err := validateGloasBlockBodyLimits(b.beaconCfg, msg.Block.Body); err != nil {
 			return err
 		}
 	}
@@ -1185,7 +1185,7 @@ func (b *blockService) finishBlockValidationContext(key blockValidationContextKe
 	close(call.done)
 }
 
-func validateGloasBlockBodyLimits(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, body *cltypes.BeaconBody) error {
+func validateGloasBlockBodyLimits(cfg *clparams.BeaconChainConfig, body *cltypes.BeaconBody) error {
 	if cfg == nil || body == nil {
 		return errors.New("missing Gloas block body configuration")
 	}
@@ -1207,9 +1207,6 @@ func validateGloasBlockBodyLimits(cfg *clparams.BeaconChainConfig, version clpar
 	}
 	if body.Deposits.Len() != 0 {
 		return fmt.Errorf("deposits count %d exceeds Gloas limit 0", body.Deposits.Len())
-	}
-	if version.AttesterSlashingsDisabled() && body.AttesterSlashings.Len() > 0 {
-		return errors.New("block contains attester slashings")
 	}
 	for _, check := range checks {
 		if uint64(check.count) > check.limit {
