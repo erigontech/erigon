@@ -160,11 +160,13 @@ docker run -it erigontech/erigon:<version_tag> <flags>
 For example:
 
 ```sh
-docker run -it erigontech/erigon:v{ERIGON_VERSION} --chain=hoodi --prune.mode=minimal --datadir /erigon-data
+mkdir -p ~/erigon-data
+docker run -it --user "$(id -u):$(id -g)" -v ~/erigon-data:/erigon-data erigontech/erigon:v{ERIGON_VERSION} --chain=hoodi --prune.mode=minimal --datadir /erigon-data
 ```
 
 
-* `-v` connects a folder on your computer to the container (must have authorization)
+* `-v` connects a folder on your computer to the container, so the data stays when the container is removed
+* `--user` runs Erigon as your host user, so it can write to that folder; see [Docker Compose](/fundamentals/docker-compose) for file ownership
 * `-it` lets you see what's happening and interact with Erigon
 * `--chain=hoodi` specifies which [network](/fundamentals/supported-networks) to sync
 * `--prune.mode=minimal` tells Erigon to use minimal [Pruning Mode](/fundamentals/pruning-modes)
