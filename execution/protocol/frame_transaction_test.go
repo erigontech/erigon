@@ -156,7 +156,7 @@ func TestDefaultPayerVerification(t *testing.T) {
 }
 
 func setDelegateInput(wallet common.Address) []byte {
-	return append([]byte{0xca, 0x5e, 0xb5, 0xe1}, wallet[:]...)
+	return append([]byte{0}, wallet[:]...)
 }
 
 func TestDefaultSetDelegate(t *testing.T) {
@@ -181,9 +181,10 @@ func TestDefaultSetDelegate(t *testing.T) {
 		{name: "new sender", newAccount: true, data: setDelegate, budget: emptySenderBudget},
 		{name: "existing empty sender", emptyAccount: true, data: setDelegate, budget: emptySenderBudget},
 		{name: "sender signed another message", wrongHash: true, data: setDelegate, budget: revertBudget, wantErr: vm.ErrExecutionReverted},
-		{name: "selector without address", data: setDelegate[:4], budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{name: "selector without address", data: setDelegate[:1], budget: revertBudget, wantErr: vm.ErrExecutionReverted},
 		{name: "address followed by another byte", data: append(setDelegateInput(wallet), 0), budget: revertBudget, wantErr: vm.ErrExecutionReverted},
 		{name: "zero delegate", data: setDelegateInput(common.Address{}), budget: revertBudget, wantErr: vm.ErrExecutionReverted},
+		{name: "default account delegate", data: setDelegateInput(types.FrameDefaultAccount), budget: revertBudget, wantErr: vm.ErrExecutionReverted},
 		{
 			name: "insufficient execution gas", data: setDelegate,
 			budget:  mdgas.MdGas{Execution: fundedSenderBudget.Execution - 1, State: fundedSenderBudget.State},
@@ -251,7 +252,7 @@ func TestDefaultSetDelegateDispatch(t *testing.T) {
 	other := common.HexToAddress("0x4444")
 	setDelegate := setDelegateInput(wallet)
 	anotherSelector := setDelegateInput(wallet)
-	anotherSelector[3]++
+	anotherSelector[0] = 3
 	budget := mdgas.MdGas{Execution: 20_000, State: params.StateGasNewAccount + params.StateGasAuthBase}
 	for _, tc := range []struct {
 		name       string

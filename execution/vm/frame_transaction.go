@@ -17,7 +17,6 @@
 package vm
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -37,8 +36,8 @@ import (
 // Frames enter their targets directly, without executing an entry-point contract.
 var FrameEntryPoint = accounts.InternAddress(common.HexToAddress("0xaa"))
 
-// First four bytes of keccak256("setDelegate(address)"). The address follows unpadded.
-const setDelegateSelector = "\xca\x5e\xb5\xe1"
+// The first data byte of a SENDER frame to the sender selects a default code operation.
+const setDelegateSelector = 0x00
 
 var ErrFrameContext = errors.New("opcode requires a frame transaction")
 
@@ -234,7 +233,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			}
 			return nil, gas.Execution, err
 		}
-		if frame.Mode == types.FrameSender && caller == target && codeHash.IsEmpty() && bytes.HasPrefix(frame.Data, []byte(setDelegateSelector)) {
+		if frame.Mode == types.FrameSender && caller == target && codeHash.IsEmpty() && len(frame.Data) > 0 && frame.Data[0] == setDelegateSelector {
 			entered = true
 			evm.captureBegin(0, CALL, caller, target, false, frame.Data, gas, frame.Value, nil)
 			left, err := evm.setFrameDelegate(target, frame.Data, gas.Execution)
@@ -263,14 +262,14 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 }
 
 func (evm *EVM) setFrameDelegate(sender accounts.Address, data []byte, gas uint64) (uint64, error) {
-	if len(data) != len(setDelegateSelector)+length.Addr {
+	if len(data) != 1+length.Addr {
 		return gas, ErrExecutionReverted
 	}
-	delegate := common.Address(data[len(setDelegateSelector):])
+	delegate := common.Address(data[1:])
 	ctx := evm.FrameContext
 	// Installing the first wallet permanently disables the sender's original key.
 	// Even with prior execution approval, that key must have signed this transaction.
-	if delegate == (common.Address{}) || !ctx.HasSecp256k1TransactionSignature(sender.Value()) {
+	if delegate == (common.Address{}) || delegate == types.FrameDefaultAccount || !ctx.HasSecp256k1TransactionSignature(sender.Value()) {
 		return gas, ErrExecutionReverted
 	}
 	empty, err := evm.intraBlockState.Empty(sender)
