@@ -51,7 +51,12 @@ func HasAttesterSlashings(block *cltypes.BeaconBlock) bool {
 }
 
 func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test bool) error {
-	return f.onAttesterSlashing(attesterSlashing, test, false)
+	err := f.onAttesterSlashing(attesterSlashing, test, false)
+	// The pool API publishes a known slashing, so it must not get ErrIgnore if the store entered Gloas during the call.
+	if errors.Is(err, ErrIgnore) && f.RejectsAttesterSlashings(f.Slot()) {
+		return ErrAttesterSlashingsDisabled
+	}
+	return err
 }
 
 // OnBlockAttesterSlashing processes a slashing of an imported block, whatever the store slot is.

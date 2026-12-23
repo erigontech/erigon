@@ -1435,6 +1435,7 @@ func TestAttesterSlashingSeenCheckPrecedesValidation(t *testing.T) {
 func TestOnAttesterSlashingIgnoresSeenIndicesWithoutWriteLock(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	store := &ForkChoiceStore{
+		beaconCfg:            &cfg,
 		operationsPool:       pool.NewOperationsPool(&cfg),
 		equivocatingIndicies: []byte{0b00000010},
 	}
