@@ -105,6 +105,8 @@ and restart with the same data directory.
   (#25563, #26571) — by @AskAlexSharov, @yperbasis
 - **Block downloads.** Erigon retries timed-out body requests with another peer. Invalid block
   access list replies no longer stall downloads (#25337, #27762) — by @awskii, @yperbasis
+- **Peer discovery.** A lookup that times out can no longer block the discovery table and stop
+  discovery until a restart (#28159) — by @AskAlexSharov
 - **Shutdown.** SIGINT shuts Erigon down gracefully again, including during startup. The Docker
   image uses SIGTERM. The example Compose configuration allows two minutes for shutdown
   (#26434) — by @lystopad
@@ -187,8 +189,9 @@ and restart with the same data directory.
 - **Validator votes.** Caplin ties cached attestation data to the selected head. If the head changes
   within a slot, validators receive data for the new head (#26012) — by @yperbasis
 - **Peer and API requests.** Caplin rejects invalid validator indices, bounds builder responses and
-  bans peers that exceed the maximum valid response size for a request
-  (#27453, #27452, #27089) — by @lystopad
+  bans peers that exceed the maximum valid response size for a request. The transaction pool ignores
+  sentry messages with an incomplete peer ID, which could cause a panic
+  (#27453, #27452, #27089, #28035) — by @lystopad
 - **Gossip.** Caplin skips aggregates whose signature is the point at infinity. It also includes the
   signature checks, per-peer attestation budgets and block gossip fixes shipped in 3.8.3
   (#28061, #27021, #27023, #27020, #27102) — by @domiwei, @lystopad, @DicksonWu654
