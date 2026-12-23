@@ -101,13 +101,16 @@ func TestSpooledAnswerRoom(t *testing.T) {
 // A file starts only while the Go runtime has memory left under its limit for the spool's bytes on disk
 // and the answer; without it the answer stays in memory and counts as one that found no room.
 func TestSpooledAnswerNeedsMemory(t *testing.T) {
-	const limit, left = 256 << 20, 32 << 20
-	defer debug.SetMemoryLimit(debug.SetMemoryLimit(1 << 62))
-	require.EqualValues(t, math.MaxInt64, func() int64 {
-		defer debug.SetMemoryLimit(debug.SetMemoryLimit(math.MaxInt64))
-		return goMemoryLeft()
-	}()) // no limit never keeps an answer off the disk
-	debug.SetMemoryLimit(1<<62 - goMemoryLeft() + left) // what Go holds now, and left more
+	const limit, left = 64 << 20, 16 << 20
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(math.MaxInt64))
+	require.EqualValues(t, math.MaxInt64, goMemoryLeft()) // no limit never keeps an answer off the disk
+	// Memory given back to the OS is not in use: with some given back, the limit is what Go holds now and left more.
+	runtime.KeepAlive(make([]byte, 4*left))
+	debug.FreeOSMemory()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	require.Greater(t, m.HeapReleased, uint64(2*left))
+	debug.SetMemoryLimit(int64(m.Sys-m.HeapReleased) + left)
 	answer := bytes.Repeat([]byte("ab"), 300<<10)
 	for _, tt := range []struct {
 		name    string

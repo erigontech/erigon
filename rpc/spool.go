@@ -35,9 +35,9 @@ import (
 
 // spoolLimit is how many bytes of answers a server keeps on disk at a time; past it they stay in memory.
 // The spool's pages sit in the page cache, which counts toward a container's memory limit and cannot be
-// reclaimed while under writeback, so by default it also stays within a sixteenth of the memory, well
-// inside the headroom GOMEMLIMIT leaves. A value that does not parse stops the node at start, as every
-// dbg.EnvDataSize setting does.
+// reclaimed while under writeback, so by default it also stays within a sixteenth of the memory, and
+// a file starts only while the Go runtime has memory left for it. A value that does not parse stops
+// the node at start, as every dbg.EnvDataSize setting does.
 var spoolLimit = int64(dbg.EnvDataSize("RPC_SPOOL_LIMIT", min(1*datasize.GB, datasize.ByteSize(estimate.TotalMemory()/16))))
 
 // answerSpool is where a server's WS and IPC answers that outgrow the stream's buffer wait until they
@@ -112,9 +112,8 @@ func (a *spooledAnswer) create(need int64) bool {
 }
 
 // goMemoryLeft is how far the Go runtime's memory is below GOMEMLIMIT. A file starts only while the
-// spool's bytes on disk fit in it too. With the heap at the limit, the file's pages come out of the
-// headroom the limit leaves, and a handler that waits on the disk keeps its heap while others go on:
-// a 2 GB node under saturating load was OOM killed that way.
+// spool's bytes on disk fit in it too: with the heap at the limit, the file's pages come out of the
+// headroom the limit leaves, and a handler that waits on the disk keeps its heap while others go on.
 func goMemoryLeft() int64 {
 	s := []rtmetrics.Sample{{Name: "/gc/gomemlimit:bytes"}, {Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
 	rtmetrics.Read(s)
