@@ -90,21 +90,18 @@ func (arr *byteBasedUint64Slice) MarshalJSON() ([]byte, error) {
 		i += n
 	}
 	buf := make([]byte, 0, size)
-	buf = append(buf, '[')
+	buf = append(buf, '[', '"')
 	for i := 0; i < arr.l; {
 		data, n := arr.chunkData(i)
 		for j := 0; j < len(data); j += 8 {
 			if i > 0 || j > 0 {
-				buf = append(buf, ',', '"')
-			} else {
-				buf = append(buf, '"')
+				buf = append(buf, '"', ',', '"')
 			}
 			buf = strconv.AppendUint(buf, binary.LittleEndian.Uint64(data[j:]), 10)
-			buf = append(buf, '"')
 		}
 		i += n
 	}
-	buf = append(buf, ']')
+	buf = append(buf, '"', ']')
 	return buf, nil
 }
 
