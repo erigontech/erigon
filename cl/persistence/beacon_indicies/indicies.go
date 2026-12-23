@@ -541,8 +541,12 @@ func ReadSignedHeaderByBlockRoot(tx kv.Tx, blockRoot common.Hash) (*cltypes.Sign
 		return nil, false, nil
 	}
 	version := clparams.Phase0Version
-	if len(headerBytes) == h.Header.EncodingSizeSSZ()+clparams.XMSSSignatureSize {
+	switch size := len(headerBytes) - h.Header.EncodingSizeSSZ(); size {
+	case len(h.Signature):
+	case clparams.XMSSSignatureSize:
 		version = clparams.PQVersion
+	default:
+		return nil, false, fmt.Errorf("invalid beacon header signature length %d", size)
 	}
 	if err := h.DecodeSSZ(headerBytes, int(version)); err != nil {
 		return nil, false, fmt.Errorf("failed to decode BeaconHeader: %w", err)

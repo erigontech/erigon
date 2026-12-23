@@ -6751,17 +6751,6 @@ type cachedAttestationDataProducer struct {
 	produceCalls *int
 }
 
-type doneObservedContext struct {
-	context.Context
-	entered chan struct{}
-	once    sync.Once
-}
-
-func (c *doneObservedContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.entered) })
-	return c.Context.Done()
-}
-
 func (p cachedAttestationDataProducer) ProduceAndCacheAttestationData(*state.CachingBeaconState, common.Hash, uint64) (solid.AttestationData, error) {
 	if p.calls != nil {
 		(*p.calls)++
@@ -7287,38 +7276,33 @@ func TestGetEthV1ValidatorAttestationDataConcurrentWaitReusesMemo(t *testing.T) 
 	finishImport := fcu.BeginPayloadImport(attestationSlot)
 	defer finishImport()
 
-	type requestResult struct {
-		elapsed time.Duration
-		code    int
-		data    solid.AttestationData
-	}
-	request := func(ctx context.Context) requestResult {
-		start := time.Now()
-		status, data := requestAttestationData(t, handler, ctx, attestationSlot)
-		return requestResult{elapsed: time.Since(start), code: status, data: data}
-	}
+	synctest.Test(t, func(t *testing.T) {
+		type requestResult struct {
+			elapsed time.Duration
+			code    int
+			data    solid.AttestationData
+		}
+		request := func() requestResult {
+			start := time.Now()
+			status, data := requestAttestationData(t, handler, t.Context(), attestationSlot)
+			return requestResult{elapsed: time.Since(start), code: status, data: data}
+		}
 
-	firstEntered := make(chan struct{})
-	firstResult := make(chan requestResult, 1)
-	go func() {
-		firstResult <- request(&doneObservedContext{Context: t.Context(), entered: firstEntered})
-	}()
-	select {
-	case <-firstEntered:
-	case <-firstResult:
-		t.Fatal("first request returned without waiting")
-	}
-	secondResult := make(chan requestResult, 1)
-	time.AfterFunc(waitCap/2, func() { secondResult <- request(t.Context()) })
-	first := <-firstResult
-	second := <-secondResult
-	require.GreaterOrEqual(t, first.elapsed, waitCap)
-	require.Less(t, second.elapsed, waitCap)
-	for _, result := range []requestResult{first, second} {
-		require.Equal(t, http.StatusOK, result.code)
-		require.Equal(t, root, result.data.BeaconBlockRoot)
-	}
-	require.Zero(t, calls)
+		var first requestResult
+		var wg sync.WaitGroup
+		wg.Go(func() { first = request() })
+		time.Sleep(waitCap / 2)
+		second := request()
+		wg.Wait()
+
+		require.GreaterOrEqual(t, first.elapsed, waitCap)
+		require.Less(t, second.elapsed, waitCap)
+		for _, result := range []requestResult{first, second} {
+			require.Equal(t, http.StatusOK, result.code)
+			require.Equal(t, root, result.data.BeaconBlockRoot)
+		}
+		require.Zero(t, calls)
+	})
 }
 
 // Gloas attestation data uses index 1 for FULL blocks in the head's chain, 0 for EMPTY blocks or blocks from the
@@ -7468,7 +7452,7 @@ func TestGetEthV1ValidatorAttestationDataGloasHeadReadDoesNotBlock(t *testing.T)
 	)
 	root := common.HexToHash("0xabcd")
 
-	setup := func(t *testing.T) (*ApiHandler, *forkchoice_mock.ForkChoiceStorageMock, func(), *atomic.Int32) {
+	setup := func(t *testing.T) (*ApiHandler, *forkchoice_mock.ForkChoiceStorageMock) {
 		t.Helper()
 		_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
 		handler.importWait = waitCap
@@ -7485,7 +7469,11 @@ func TestGetEthV1ValidatorAttestationDataGloasHeadReadDoesNotBlock(t *testing.T)
 		}
 		fcu.Headers[root] = &cltypes.BeaconBlockHeader{Slot: attestationSlot - 1}
 		fcu.VerifiedPayloads = map[common.Hash]bool{root: true}
+		return handler, fcu
+	}
 
+	blockHeadRead := func(t *testing.T, fcu *forkchoice_mock.ForkChoiceStorageMock) (func(), *atomic.Int32) {
+		t.Helper()
 		release := make(chan struct{})
 		releaseHead := sync.OnceFunc(func() { close(release) })
 		t.Cleanup(releaseHead)
@@ -7495,7 +7483,7 @@ func TestGetEthV1ValidatorAttestationDataGloasHeadReadDoesNotBlock(t *testing.T)
 			<-release
 			return forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}, attestationSlot - 1, nil
 		}
-		return handler, fcu, releaseHead, getHeadCalls
+		return releaseHead, getHeadCalls
 	}
 
 	type result struct {
@@ -7533,43 +7521,49 @@ func TestGetEthV1ValidatorAttestationDataGloasHeadReadDoesNotBlock(t *testing.T)
 	}
 
 	t.Run("unavailable", func(t *testing.T) {
-		handler, fcu, releaseHead, getHeadCalls := setup(t)
-		fcu.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
-			return forkchoice.ForkChoiceNode{}, false
-		}
-		fcu.HighestSeenVal = attestationSlot - 1
-		finishImport := fcu.BeginPayloadImport(attestationSlot)
-		defer finishImport()
+		handler, fcu := setup(t)
+		synctest.Test(t, func(t *testing.T) {
+			releaseHead, getHeadCalls := blockHeadRead(t, fcu)
+			fcu.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
+				return forkchoice.ForkChoiceNode{}, false
+			}
+			fcu.HighestSeenVal = attestationSlot - 1
+			finishImport := fcu.BeginPayloadImport(attestationSlot)
+			defer finishImport()
 
-		got := wait(t, request(t, handler), releaseHead)
+			got := wait(t, request(t, handler), releaseHead)
 
-		require.Equal(t, http.StatusServiceUnavailable, got.status, string(got.body))
-		require.GreaterOrEqual(t, got.elapsed, waitCap)
-		require.Less(t, got.elapsed, maxWait)
-		require.Zero(t, getHeadCalls.Load())
+			require.Equal(t, http.StatusServiceUnavailable, got.status, string(got.body))
+			require.GreaterOrEqual(t, got.elapsed, waitCap)
+			require.Less(t, got.elapsed, maxWait)
+			require.Zero(t, getHeadCalls.Load())
+		})
 	})
 
 	t.Run("available", func(t *testing.T) {
-		handler, fcu, releaseHead, getHeadCalls := setup(t)
-		var tryHeadCalls atomic.Int32
-		fcu.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
-			tryHeadCalls.Add(1)
-			return forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}, true
-		}
-		fcu.AttestationDataFn = func(headRoot common.Hash, slot uint64) (solid.AttestationData, bool) {
-			return solid.AttestationData{Slot: slot, BeaconBlockRoot: headRoot}, true
-		}
+		handler, fcu := setup(t)
+		synctest.Test(t, func(t *testing.T) {
+			releaseHead, getHeadCalls := blockHeadRead(t, fcu)
+			var tryHeadCalls atomic.Int32
+			fcu.TryGetHeadNodeFn = func() (forkchoice.ForkChoiceNode, bool) {
+				tryHeadCalls.Add(1)
+				return forkchoice.ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}, true
+			}
+			fcu.AttestationDataFn = func(headRoot common.Hash, slot uint64) (solid.AttestationData, bool) {
+				return solid.AttestationData{Slot: slot, BeaconBlockRoot: headRoot}, true
+			}
 
-		got := wait(t, request(t, handler), releaseHead)
+			got := wait(t, request(t, handler), releaseHead)
 
-		require.Equal(t, http.StatusOK, got.status, string(got.body))
-		var response struct {
-			Data solid.AttestationData `json:"data"`
-		}
-		require.NoError(t, json.Unmarshal(got.body, &response))
-		require.Equal(t, uint64(1), response.Data.CommitteeIndex)
-		require.Equal(t, int32(1), tryHeadCalls.Load())
-		require.Zero(t, getHeadCalls.Load())
+			require.Equal(t, http.StatusOK, got.status, string(got.body))
+			var response struct {
+				Data solid.AttestationData `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(got.body, &response))
+			require.Equal(t, uint64(1), response.Data.CommitteeIndex)
+			require.Equal(t, int32(1), tryHeadCalls.Load())
+			require.Zero(t, getHeadCalls.Load())
+		})
 	})
 }
 

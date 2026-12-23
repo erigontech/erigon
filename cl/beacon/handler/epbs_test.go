@@ -171,6 +171,18 @@ func TestPayloadAttestationPoolResponseUsesHezeForkOfAggregatedSlot(t *testing.T
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
 	require.Equal(t, "heze", body.Version)
 	require.Len(t, body.Data, 1)
+
+	cfg.PQForkEpoch = epoch + 1
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentEpoch().Return(cfg.PQForkEpoch).AnyTimes()
+	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now()).AnyTimes()
+	handler.ethClock = clock
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/pool/payload_attestations", http.NoBody))
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+	require.Equal(t, "pq", body.Version)
+	require.Empty(t, body.Data)
 }
 
 func TestPostGloasRequestsAcceptLaterConsensusVersion(t *testing.T) {

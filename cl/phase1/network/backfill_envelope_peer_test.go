@@ -49,6 +49,7 @@ type envelopeTestP2P struct {
 
 func (p *envelopeTestP2P) Host() host.Host                  { return p.host }
 func (p *envelopeTestP2P) SetDialPolicy(func(peer.ID) bool) {}
+func (p *envelopeTestP2P) StopENR()                         {}
 func (p *envelopeTestP2P) PeerHeads() *p2p.PeerHeads        { return p2p.NewPeerHeads(p.host.Network()) }
 
 type connectedEnvelopeSentinel struct {

@@ -155,7 +155,7 @@ func TestPayloadAttestationValidationContextsCollapseConcurrentBuilds(t *testing
 	contexts, err := newPayloadAttestationValidationContexts()
 	require.NoError(t, err)
 
-	root := common.HexToHash("0x1234")
+	key := payloadAttestationContextKey{root: common.HexToHash("0x1234")}
 	expected := &payloadAttestationValidationContext{slot: 100}
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -171,14 +171,14 @@ func TestPayloadAttestationValidationContextsCollapseConcurrentBuilds(t *testing
 
 	results := make(chan payloadAttestationValidationContextResult, 16)
 	go func() {
-		validationContext, getErr := contexts.get(context.Background(), root, build)
+		validationContext, getErr := contexts.get(context.Background(), key, build)
 		results <- payloadAttestationValidationContextResult{validationContext, getErr}
 	}()
 	<-started
 	for range 15 {
 		waiterCtx := newPayloadAttestationObservedContext(context.Background())
 		go func() {
-			validationContext, getErr := contexts.get(waiterCtx, root, build)
+			validationContext, getErr := contexts.get(waiterCtx, key, build)
 			results <- payloadAttestationValidationContextResult{validationContext, getErr}
 		}()
 		waitForPayloadAttestationWaiter(t, waiterCtx)
@@ -190,7 +190,7 @@ func TestPayloadAttestationValidationContextsCollapseConcurrentBuilds(t *testing
 		require.NoError(t, result.err)
 		require.Same(t, expected, result.validationContext)
 	}
-	_, err = contexts.get(context.Background(), root, build)
+	_, err = contexts.get(context.Background(), key, build)
 	require.NoError(t, err)
 	require.Equal(t, int32(1), builds.Load())
 }
@@ -198,13 +198,13 @@ func TestPayloadAttestationValidationContextsCollapseConcurrentBuilds(t *testing
 func TestPayloadAttestationValidationContextsCanceledWaiterDoesNotCancelBuild(t *testing.T) {
 	contexts, err := newPayloadAttestationValidationContexts()
 	require.NoError(t, err)
-	root := common.HexToHash("0x1234")
+	key := payloadAttestationContextKey{root: common.HexToHash("0x1234")}
 	started := make(chan struct{})
 	release := make(chan struct{})
 	expected := &payloadAttestationValidationContext{slot: 100}
 	leader := make(chan payloadAttestationValidationContextResult, 1)
 	go func() {
-		value, getErr := contexts.get(context.Background(), root, func() (*payloadAttestationValidationContext, error) {
+		value, getErr := contexts.get(context.Background(), key, func() (*payloadAttestationValidationContext, error) {
 			close(started)
 			<-release
 			return expected, nil
@@ -214,7 +214,7 @@ func TestPayloadAttestationValidationContextsCanceledWaiterDoesNotCancelBuild(t 
 	<-started
 	waiterCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = contexts.get(waiterCtx, root, func() (*payloadAttestationValidationContext, error) { return nil, nil })
+	_, err = contexts.get(waiterCtx, key, func() (*payloadAttestationValidationContext, error) { return nil, nil })
 	require.ErrorIs(t, err, context.Canceled)
 	close(release)
 	result := <-leader
@@ -226,12 +226,12 @@ func TestPayloadAttestationValidationContextsCanceledLeaderDoesNotPoisonWaiter(t
 	contexts, err := newPayloadAttestationValidationContexts()
 	require.NoError(t, err)
 	contexts.buildAdmission <- struct{}{}
-	root := common.HexToHash("0x1234")
+	key := payloadAttestationContextKey{root: common.HexToHash("0x1234")}
 	leaderParentCtx, cancelLeader := context.WithCancel(context.Background())
 	leaderCtx := newPayloadAttestationObservedContext(leaderParentCtx)
 	leaderResult := make(chan error, 1)
 	go func() {
-		_, getErr := contexts.get(leaderCtx, root, func() (*payloadAttestationValidationContext, error) {
+		_, getErr := contexts.get(leaderCtx, key, func() (*payloadAttestationValidationContext, error) {
 			return nil, errors.New("leader build must not run")
 		})
 		leaderResult <- getErr
@@ -242,7 +242,7 @@ func TestPayloadAttestationValidationContextsCanceledLeaderDoesNotPoisonWaiter(t
 	waiterResult := make(chan payloadAttestationValidationContextResult, 1)
 	waiterCtx := newPayloadAttestationObservedContext(context.Background())
 	go func() {
-		value, getErr := contexts.get(waiterCtx, root, func() (*payloadAttestationValidationContext, error) { return expected, nil })
+		value, getErr := contexts.get(waiterCtx, key, func() (*payloadAttestationValidationContext, error) { return expected, nil })
 		waiterResult <- payloadAttestationValidationContextResult{value, getErr}
 	}()
 	waitForPayloadAttestationWaiter(t, waiterCtx)
@@ -257,13 +257,13 @@ func TestPayloadAttestationValidationContextsCanceledLeaderDoesNotPoisonWaiter(t
 func TestPayloadAttestationValidationContextsPanicCleansInflightBuild(t *testing.T) {
 	contexts, err := newPayloadAttestationValidationContexts()
 	require.NoError(t, err)
-	root := common.HexToHash("0x1234")
+	key := payloadAttestationContextKey{root: common.HexToHash("0x1234")}
 	func() {
 		defer func() { require.Equal(t, "boom", recover()) }()
-		_, _ = contexts.get(context.Background(), root, func() (*payloadAttestationValidationContext, error) { panic("boom") })
+		_, _ = contexts.get(context.Background(), key, func() (*payloadAttestationValidationContext, error) { panic("boom") })
 	}()
 	expected := &payloadAttestationValidationContext{slot: 100}
-	actual, err := contexts.get(context.Background(), root, func() (*payloadAttestationValidationContext, error) { return expected, nil })
+	actual, err := contexts.get(context.Background(), key, func() (*payloadAttestationValidationContext, error) { return expected, nil })
 	require.NoError(t, err)
 	require.Same(t, expected, actual)
 }
@@ -272,16 +272,16 @@ func TestPayloadAttestationValidationContextsDoNotCacheBuildErrors(t *testing.T)
 	contexts, err := newPayloadAttestationValidationContexts()
 	require.NoError(t, err)
 
-	root := common.HexToHash("0x1234")
+	key := payloadAttestationContextKey{root: common.HexToHash("0x1234")}
 	var builds atomic.Int32
-	_, err = contexts.get(context.Background(), root, func() (*payloadAttestationValidationContext, error) {
+	_, err = contexts.get(context.Background(), key, func() (*payloadAttestationValidationContext, error) {
 		builds.Add(1)
 		return nil, errors.New("state unavailable")
 	})
 	require.ErrorContains(t, err, "state unavailable")
 
 	expected := &payloadAttestationValidationContext{slot: 100}
-	actual, err := contexts.get(context.Background(), root, func() (*payloadAttestationValidationContext, error) {
+	actual, err := contexts.get(context.Background(), key, func() (*payloadAttestationValidationContext, error) {
 		builds.Add(1)
 		return expected, nil
 	})
@@ -301,7 +301,8 @@ func TestPayloadAttestationValidationContextsBoundDifferentRootBuilds(t *testing
 	results := make(chan error, 3)
 	for i := range 3 {
 		go func() {
-			_, getErr := contexts.get(context.Background(), common.Hash{byte(i + 1)}, func() (*payloadAttestationValidationContext, error) {
+			key := payloadAttestationContextKey{root: common.Hash{byte(i + 1)}}
+			_, getErr := contexts.get(context.Background(), key, func() (*payloadAttestationValidationContext, error) {
 				current := active.Add(1)
 				defer active.Add(-1)
 				for {
@@ -347,7 +348,8 @@ func TestPayloadAttestationValidationContextsBoundPendingRoots(t *testing.T) {
 	results := make(chan error, maxPendingValidationContextBuilds+1)
 	for i := range maxPendingValidationContextBuilds + 1 {
 		go func() {
-			_, getErr := contexts.get(ctx, common.Hash{byte(i), byte(i >> 8)}, func() (*payloadAttestationValidationContext, error) {
+			key := payloadAttestationContextKey{root: common.Hash{byte(i), byte(i >> 8)}}
+			_, getErr := contexts.get(ctx, key, func() (*payloadAttestationValidationContext, error) {
 				return &payloadAttestationValidationContext{}, nil
 			})
 			results <- getErr
@@ -418,6 +420,10 @@ func TestPayloadAttestationValidationContextIgnoresSlotMismatch(t *testing.T) {
 
 			require.ErrorIs(t, err, ErrIgnore)
 			require.ErrorIs(t, err, errPayloadAttestationSlotMismatch)
+			_, err = f.payloadAttestationValidationContext(t.Context(), root, blockState.Slot())
+			require.NoError(t, err)
+			_, err = f.payloadAttestationValidationContext(t.Context(), root, blockState.Slot()+1)
+			require.ErrorIs(t, err, errPayloadAttestationSlotMismatch)
 		})
 	}
 }
@@ -431,6 +437,17 @@ func TestPayloadAttestationValidationContextIgnoresReplayError(t *testing.T) {
 
 	require.ErrorIs(t, err, ErrIgnore)
 	require.ErrorIs(t, err, replayErr)
+}
+
+func TestPayloadAttestationIgnoresSlotMismatchBeforeCommitteeLookup(t *testing.T) {
+	f, _, blockState, root, _ := newPayloadAttestationValidationContextTestStore(t, []uint64{0}, 1)
+	blockState.BeaconConfig().GloasForkEpoch = 1
+	blockState.SetVersion(clparams.FuluVersion)
+	msg := &cltypes.PayloadAttestationMessage{Data: &cltypes.PayloadAttestationData{
+		Slot: blockState.BeaconConfig().SlotsPerEpoch, BeaconBlockRoot: root,
+	}}
+	require.NoError(t, f.OnPayloadAttestationMessage(t.Context(), msg))
+	require.ErrorIs(t, f.OnGossipPayloadAttestationMessage(t.Context(), msg, nil), errPayloadAttestationSlotMismatch)
 }
 
 func TestPayloadAttestationValidationContextKeepsDuplicatePTCPositions(t *testing.T) {
@@ -583,17 +600,17 @@ func addGossipPayloadAttestationSigner(
 	var publicKey common.Bytes48
 	copy(publicKey[:], bls.CompressPublicKey(privateKey.PublicKey()))
 	domain := common.HexToHash("0xabcd")
-	f.payloadAttestationContexts.cache.Add(root, &payloadAttestationValidationContext{
+	f.payloadAttestationContexts.cache.Add(payloadAttestationContextKey{root: root}, &payloadAttestationValidationContext{
 		slot:       slot,
 		domain:     domain,
 		positions:  map[uint64][]int{validatorIndex: {ptcPosition}},
 		publicKeys: map[uint64]common.Bytes48{validatorIndex: publicKey},
 	})
 	if _, ok := f.payloadTimelinessVote.Load(root); !ok {
-		f.payloadTimelinessVote.Store(root, [clparams.PtcSize]int8{})
+		f.payloadTimelinessVote.Store(root, make([]int8, clparams.MaxPtcSize))
 	}
 	if _, ok := f.payloadDataAvailabilityVote.Load(root); !ok {
-		f.payloadDataAvailabilityVote.Store(root, [clparams.PtcSize]int8{})
+		f.payloadDataAvailabilityVote.Store(root, make([]int8, clparams.MaxPtcSize))
 	}
 	sign := func(payloadPresent bool) *cltypes.PayloadAttestationMessage {
 		data := &cltypes.PayloadAttestationData{
@@ -614,7 +631,7 @@ func addGossipPayloadAttestationSigner(
 func TestOnGossipPayloadAttestationMessageUsesInjectedSignatureVerifier(t *testing.T) {
 	f, sign := newGossipPayloadAttestationTestStore(t, gossipTestSlot)
 	msg := sign(true)
-	validationContext, ok := f.payloadAttestationContexts.cache.Get(gossipTestBlockRoot)
+	validationContext, ok := f.payloadAttestationContexts.cache.Get(payloadAttestationContextKey{root: gossipTestBlockRoot})
 	require.True(t, ok)
 	expectedRoot, err := fork.ComputeSigningRoot(msg.Data, validationContext.domain[:])
 	require.NoError(t, err)
@@ -648,8 +665,8 @@ func TestOnGossipPayloadAttestationMessageInjectedVerifierErrorRejects(t *testin
 	require.NotErrorIs(t, err, ErrIgnore)
 	require.NotContains(t, strings.ToLower(err.Error()), "ignore")
 	timeliness, dataAvailability, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
-	require.Equal(t, [clparams.PtcSize]int8{}, dataAvailability)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), timeliness)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), dataAvailability)
 	require.NoError(t, f.OnGossipPayloadAttestationMessage(context.Background(), msg, func(context.Context, []byte, []byte, []byte) error {
 		return nil
 	}))
@@ -675,8 +692,8 @@ func TestOnGossipPayloadAttestationMessageDoesNotCountLateMessage(t *testing.T) 
 	require.ErrorIs(t, err, ErrPayloadAttestationNotCurrentSlot)
 	require.NotErrorIs(t, err, ErrIgnore)
 	timeliness, dataAvailability, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
-	require.Equal(t, [clparams.PtcSize]int8{}, dataAvailability)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), timeliness)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), dataAvailability)
 }
 
 func TestOnGossipPayloadAttestationMessageDoesNotCountVoteAppliedAfterSlotTick(t *testing.T) {
@@ -699,7 +716,7 @@ func TestOnGossipPayloadAttestationMessageDoesNotCountVoteAppliedAfterSlotTick(t
 
 	require.ErrorIs(t, <-result, ErrPayloadAttestationNotCurrentSlot)
 	timeliness, _, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), timeliness)
 }
 
 func TestOnGossipPayloadAttestationMessageCurrentSlotConflictingMessagesHaveOneWinner(t *testing.T) {
@@ -859,5 +876,5 @@ func TestPayloadAttestationSlotMismatchIsNoOpOnlyForSpecHandler(t *testing.T) {
 	require.NoError(t, f.OnPayloadAttestationMessage(context.Background(), msg))
 	require.ErrorIs(t, f.OnGossipPayloadAttestationMessage(context.Background(), msg, nil), ErrIgnore)
 	timeliness, _, _, _ := f.PayloadAttestationVotes(gossipTestBlockRoot)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
+	require.Equal(t, make([]int8, clparams.MaxPtcSize), timeliness)
 }

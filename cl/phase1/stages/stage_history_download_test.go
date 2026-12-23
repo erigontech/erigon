@@ -427,6 +427,54 @@ func TestWriteDownloadedBlockStoresXMSSEnvelopeSignature(t *testing.T) {
 	}))
 }
 
+func TestWriteDownloadedBlockRepairsEnvelopeSignature(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	bls := bytes.Repeat([]byte{1}, len(common.Bytes96{}))
+	xmss := bytes.Repeat([]byte{2}, clparams.XMSSSignatureSize)
+	for _, tc := range []struct {
+		version clparams.StateVersion
+		want    []byte
+		wrong   []byte
+	}{
+		{clparams.HezeVersion, bls, xmss},
+		{clparams.PQVersion, xmss, bls},
+	} {
+		for _, source := range []struct {
+			name        string
+			inSnapshots bool
+			malformed   bool
+		}{
+			{name: "database"},
+			{name: "frozen without header", inSnapshots: true},
+			{name: "frozen with malformed header", inSnapshots: true, malformed: true},
+		} {
+			t.Run(tc.version.String()+"/"+source.name, func(t *testing.T) {
+				_, tx := mdbxtest.NewTestTx(t)
+				block := cltypes.NewSignedBeaconBlock(cfg, tc.version)
+				block.Block.Slot = 42
+				root, err := block.Block.HashSSZ()
+				require.NoError(t, err)
+				if source.malformed {
+					require.NoError(t, tx.Put(kv.BeaconBlockHeaders, root[:], []byte{1}))
+				}
+				envelope := cltypes.NewSignedExecutionPayloadEnvelope(cfg, tc.version)
+				envelope.Message.BeaconBlockRoot = root
+				envelope.Message.Payload.SlotNumber = block.Block.Slot
+				require.NoError(t, envelope.SetSignatureBytes(tc.want))
+				require.NoError(t, beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, root, tc.wrong))
+				require.NoError(t, writeDownloadedBlock(tx, block, envelope, source.inSnapshots, true))
+				require.NoError(t, envelope.SetSignatureBytes(tc.wrong))
+				require.NoError(t, writeDownloadedBlock(tx, block, envelope, source.inSnapshots, true))
+				got, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, block.Block.Slot, root)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, len(tc.want), len(got))
+				require.Equal(t, tc.want, got)
+			})
+		}
+	}
+}
+
 func TestWriteDownloadedBlockPreservesExistingEnvelopeSignature(t *testing.T) {
 	for _, test := range []struct {
 		name        string

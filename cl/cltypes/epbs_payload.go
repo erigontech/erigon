@@ -975,13 +975,16 @@ func (s *SignedExecutionPayloadEnvelope) ValidateForPersistence(cfg *clparams.Be
 	if err := s.validateForConfig(cfg, (*ExecutionRequests).validateForPersistence); err != nil {
 		return err
 	}
-	if err := ValidateExecutionPayloadEnvelopeVersion(s.Message.Payload.Version()); err != nil {
+	payload := s.Message.Payload
+	if err := ValidateExecutionPayloadEnvelopeVersion(payload.Version()); err != nil {
 		return err
+	}
+	if s.pq != (payload.Version() >= clparams.PQVersion) || len(s.SignatureBytes()) != solid.SignatureSize(payload.Version()) {
+		return fmt.Errorf("invalid envelope signature for %s (pq=%t, length=%d)", payload.Version(), s.pq, len(s.SignatureBytes()))
 	}
 	if size := s.EncodingSizeSSZ(); uint64(size) > clparams.MaxChunkSize {
 		return fmt.Errorf("execution payload envelope encoding size %d exceeds max %d", size, clparams.MaxChunkSize)
 	}
-	payload := s.Message.Payload
 	var transactionsErr error
 	if payload.Version() >= clparams.GloasVersion {
 		transactionsErr = payload.Transactions.ValidateProgressiveBounds(cfg.MaxTransactionsPerPayload)

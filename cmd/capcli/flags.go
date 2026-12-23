@@ -82,7 +82,7 @@ func (r *PQReplay) command() *cli.Command {
 	checks := &cli.BoolFlag{Name: "checks", Usage: "verify signatures, VRF reveals and STARK proofs"}
 	return &cli.Command{
 		Name:  "pq-replay",
-		Usage: "replay PQ blocks on a start state and report the first slot that fails",
+		Usage: "replay states, blocks and payload envelopes using the fork schedule in --config and report the first failing slot",
 		Flags: []cli.Flag{config, startState, blocks, to, checks},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			r.Config = cmd.String(config.Name)

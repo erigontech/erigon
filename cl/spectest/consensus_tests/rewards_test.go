@@ -19,9 +19,33 @@ package consensus_tests
 import (
 	"encoding/binary"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/spectest/spectest"
+	"github.com/erigontech/erigon/cl/utils"
 )
+
+func TestMinimalRewards(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	s := state.New(&cfg)
+	s.SetVersion(clparams.PQVersion)
+	empty := utils.CompressSnappy(rewardDeltaOffsets(8, 8, 8))
+	root := fstest.MapFS{
+		spectest.PreSsz:                        stateFixtureFile(t, s),
+		"source_deltas.ssz_snappy":             {Data: empty},
+		"target_deltas.ssz_snappy":             {Data: empty},
+		"head_deltas.ssz_snappy":               {Data: empty},
+		"inactivity_penalty_deltas.ssz_snappy": {Data: empty},
+	}
+	handler, err := TestFormats["rewards"].GetHandler("basic")
+	require.NoError(t, err)
+	require.NoError(t, handler.Run(t, root, spectest.TestCase{ConfigName: "minimal", ForkPhaseName: "pq"}))
+}
 
 func TestRewardDeltasDecodeSSZRejectsInvalidBounds(t *testing.T) {
 	tests := []struct {

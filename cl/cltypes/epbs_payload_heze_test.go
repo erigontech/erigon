@@ -42,6 +42,38 @@ func newVersionedEnvelope(cfg *clparams.BeaconChainConfig, version clparams.Stat
 	return envelope
 }
 
+func TestEnvelopeSignatureForPersistence(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	bls := make([]byte, solid.SignatureSize(clparams.HezeVersion))
+	xmss := make([]byte, clparams.XMSSSignatureSize)
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			envelope := newVersionedEnvelope(cfg, version)
+			want, wrong := bls, xmss
+			if version == clparams.PQVersion {
+				want, wrong = xmss, bls
+				signed := NewSignedExecutionPayloadEnvelope(cfg, version)
+				signed.Message = envelope.Message
+				signed.XMSSSignature = xmss
+				require.NoError(t, signed.ValidateForPersistence(cfg))
+			}
+			require.NoError(t, envelope.SetSignatureBytes(want))
+			require.NoError(t, envelope.ValidateForPersistence(cfg))
+			require.NoError(t, envelope.Clone().(*SignedExecutionPayloadEnvelope).ValidateForPersistence(cfg))
+			require.NoError(t, envelope.SetSignatureBytes(wrong))
+			require.ErrorContains(t, envelope.ValidateForPersistence(cfg), "signature")
+		})
+	}
+	for _, version := range []clparams.StateVersion{clparams.PQVersion, clparams.HezeVersion} {
+		t.Run(version.String()+"/short XMSS", func(t *testing.T) {
+			pq := NewSignedExecutionPayloadEnvelope(cfg, clparams.PQVersion)
+			pq.Message = newVersionedEnvelope(cfg, version).Message
+			pq.XMSSSignature = bls
+			require.ErrorContains(t, pq.ValidateForPersistence(cfg), "signature")
+		})
+	}
+}
+
 func TestEnvelopeDecodeFollowsTheFork(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	heze := newVersionedEnvelope(cfg, clparams.HezeVersion)

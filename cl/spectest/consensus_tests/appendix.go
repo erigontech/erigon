@@ -56,7 +56,9 @@ func init() {
 		With("historical_summaries_update", historicalSummariesUpdateTest).
 		With("builder_pending_payments", builderPendingPaymentsTest).
 		With("pending_deposits_churn", pendingDepositTest).
-		With("ptc_window", ptcWindowTest)
+		With("ptc_window", ptcWindowTest).
+		With("aggregation_committee_window", aggregationCommitteeWindowTest).
+		With("preregistration_expiry", preregistrationExpiryTest)
 	TestFormats.Add("finality").
 		With("finality", FinalityFinality)
 	TestFormats.Add("fork_choice").

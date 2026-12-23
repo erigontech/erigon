@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/common"
 )
 
 // ErrSyncCommitteeNotInState reports a slot whose sync committee is neither the current nor the next one of the state.
@@ -49,6 +50,9 @@ func SyncCommitteeForMessageSlot(s *CachingBeaconState, slot uint64) (*solid.Syn
 }
 
 func (b *CachingBeaconState) CurrentSyncCommitteeIndices() ([]uint64, error) {
+	if !b.Version().HasSyncCommittee() {
+		return nil, ErrSyncCommitteeNotInState
+	}
 	committee := b.CurrentSyncCommittee()
 	if committee == nil {
 		return nil, errors.New("nil current sync committee in s")
@@ -68,4 +72,37 @@ func (b *CachingBeaconState) CurrentSyncCommitteeIndices() ([]uint64, error) {
 	}
 	b.publicKeyIndices.syncCommittee = &syncCommitteeIndices{committee: bytes.Clone(data), indices: indices}
 	return indices, nil
+}
+
+type SyncCommitteeMember struct {
+	Index     uint64
+	PublicKey common.Bytes48
+}
+
+func (b *CachingBeaconState) SyncCommitteeMembers(committee *solid.SyncCommittee) ([]SyncCommitteeMember, error) {
+	if !b.Version().HasSyncCommittee() || committee == nil {
+		return nil, ErrSyncCommitteeNotInState
+	}
+	return b.publicKeyIndices.syncCommitteeMembers(committee, b.ValidatorSet())
+}
+
+func SyncCommitteeMembersFromValidators(committee *solid.SyncCommittee, validators *solid.ValidatorSet) ([]SyncCommitteeMember, error) {
+	if committee == nil || validators == nil {
+		return nil, ErrSyncCommitteeNotInState
+	}
+	indices := newPubkeyIndex(validators)
+	return indices.syncCommitteeMembers(committee, validators)
+}
+
+func (p *pubkeyIndex) syncCommitteeMembers(committee *solid.SyncCommittee, validators *solid.ValidatorSet) ([]SyncCommitteeMember, error) {
+	members := make([]SyncCommitteeMember, committee.CommitteeSize())
+	for i := range members {
+		key := committee.PublicKeyAt(i)
+		index, found := p.get(key, validators)
+		if !found {
+			return nil, fmt.Errorf("unknown sync committee public key %x", key)
+		}
+		members[i] = SyncCommitteeMember{Index: index, PublicKey: key}
+	}
+	return members, nil
 }

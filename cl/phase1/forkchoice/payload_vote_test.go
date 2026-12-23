@@ -234,17 +234,17 @@ func TestPayloadAttestationVotesReportsPresence(t *testing.T) {
 	f := &ForkChoiceStore{}
 
 	timeliness, dataAvailability, timelinessPresent, dataAvailabilityPresent := f.PayloadAttestationVotes(root)
-	require.Equal(t, [clparams.PtcSize]int8{}, timeliness)
-	require.Equal(t, [clparams.PtcSize]int8{}, dataAvailability)
+	require.Nil(t, timeliness)
+	require.Nil(t, dataAvailability)
 	require.False(t, timelinessPresent)
 	require.False(t, dataAvailabilityPresent)
 
-	f.payloadTimelinessVote.Store(root, [clparams.PtcSize]int8{})
+	f.payloadTimelinessVote.Store(root, make([]int8, clparams.MaxPtcSize))
 	_, _, timelinessPresent, dataAvailabilityPresent = f.PayloadAttestationVotes(root)
 	require.True(t, timelinessPresent)
 	require.False(t, dataAvailabilityPresent)
 
-	f.payloadDataAvailabilityVote.Store(root, [clparams.PtcSize]int8{})
+	f.payloadDataAvailabilityVote.Store(root, make([]int8, clparams.MaxPtcSize))
 	_, _, timelinessPresent, dataAvailabilityPresent = f.PayloadAttestationVotes(root)
 	require.True(t, timelinessPresent)
 	require.True(t, dataAvailabilityPresent)
@@ -253,6 +253,34 @@ func TestPayloadAttestationVotesReportsPresence(t *testing.T) {
 	_, _, timelinessPresent, dataAvailabilityPresent = f.PayloadAttestationVotes(root)
 	require.False(t, timelinessPresent)
 	require.True(t, dataAvailabilityPresent)
+}
+
+func TestPayloadAttestationVotesPQDoesNotUseLegacyFallback(t *testing.T) {
+	cfg := pqTestConfig()
+	cfg.PtcSizePQ = 0
+	f := &ForkChoiceStore{beaconCfg: cfg}
+	root := common.Hash{1}
+	f.initPayloadVotes(root, clparams.PQVersion)
+	timeliness, availability, haveTime, haveData := f.PayloadAttestationVotes(root)
+	require.True(t, haveTime && haveData)
+	require.Len(t, timeliness, 0)
+	require.Len(t, availability, 0)
+}
+
+func TestPayloadAttestationVotesSnapshot(t *testing.T) {
+	root := common.Hash{1}
+	f := &ForkChoiceStore{beaconCfg: pqTestConfig()}
+	f.initPayloadVotes(root, clparams.PQVersion)
+	beforeTime, beforeData, _, _ := f.PayloadAttestationVotes(root)
+	f.applyPayloadAttestationVotes([]int{31}, &cltypes.PayloadAttestationData{PayloadPresent: true}, root)
+	require.Equal(t, make([]int8, 32), beforeTime)
+	require.Equal(t, make([]int8, 32), beforeData)
+
+	timeliness, availability, _, _ := f.PayloadAttestationVotes(root)
+	timeliness[31], availability[31] = 0, 0
+	timeliness, availability, _, _ = f.PayloadAttestationVotes(root)
+	require.Equal(t, int8(1), timeliness[31])
+	require.Equal(t, int8(-1), availability[31])
 }
 
 func TestPtcPayloadTimelinessVoteCounting(t *testing.T) {
@@ -1141,7 +1169,7 @@ func TestPayloadVotesRuleOutFullCountsVotesBeforeThePayloadIsApplied(t *testing.
 	majority := ptcVoteThreshold() + 1
 	for _, tc := range []struct {
 		name                  string
-		timeliness, dataVotes [clparams.PtcSize]int8
+		timeliness, dataVotes []int8
 		ruledOut              bool
 	}{
 		{name: "no votes", ruledOut: false},
@@ -1163,8 +1191,8 @@ func ptcVoteThreshold() int {
 	return int(clparams.MainnetBeaconConfig.PtcSize / 2)
 }
 
-func ptcVotes(trueVotes, falseVotes int) [clparams.PtcSize]int8 {
-	var votes [clparams.PtcSize]int8
+func ptcVotes(trueVotes, falseVotes int) []int8 {
+	votes := make([]int8, clparams.MaxPtcSize)
 	for i := range trueVotes {
 		votes[i] = boolToVote(true)
 	}

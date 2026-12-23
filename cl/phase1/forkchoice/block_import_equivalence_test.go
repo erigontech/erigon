@@ -316,10 +316,10 @@ func captureBlockImportRootSnapshot(store *ForkChoiceStore, root common.Hash) (b
 		snapshot.PendingPartialWithdrawals = digest
 	}
 	if value, ok := store.payloadTimelinessVote.Load(root); ok {
-		snapshot.PayloadTimelinessVotes = summarizeBlockImportPayloadVotes(value.([clparams.PtcSize]int8))
+		snapshot.PayloadTimelinessVotes = summarizeBlockImportPayloadVotes(value.([]int8))
 	}
 	if value, ok := store.payloadDataAvailabilityVote.Load(root); ok {
-		snapshot.PayloadDataAvailabilityVotes = summarizeBlockImportPayloadVotes(value.([clparams.PtcSize]int8))
+		snapshot.PayloadDataAvailabilityVotes = summarizeBlockImportPayloadVotes(value.([]int8))
 	}
 	return snapshot, nil
 }
@@ -337,10 +337,10 @@ func digestBlockImportBytes(count int, value []byte) *blockImportDigest {
 	return &blockImportDigest{Count: count, Bytes: len(value), SHA256: hex.EncodeToString(digest[:])}
 }
 
-func summarizeBlockImportPayloadVotes(votes [clparams.PtcSize]int8) *blockImportPayloadVoteSummary {
+func summarizeBlockImportPayloadVotes(votes []int8) *blockImportPayloadVoteSummary {
 	encoded := make([]byte, len(votes))
 	summary := &blockImportPayloadVoteSummary{}
-	for index, vote := range &votes {
+	for index, vote := range votes {
 		encoded[index] = byte(vote)
 		switch vote {
 		case 1:

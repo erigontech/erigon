@@ -778,9 +778,7 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 				nilSafeLen(parentExecutionRequests.BuilderDeposits) > 0 ||
 				nilSafeLen(parentExecutionRequests.BuilderExits) > 0 ||
 				parentExecutionRequests.HasPQRegistrations() ||
-				nilSafeLen(parentExecutionRequests.ValidatorPreregistrations) > 0 ||
-				nilSafeLen(parentExecutionRequests.BuilderPreregistrations) > 0 ||
-				nilSafeLen(parentExecutionRequests.VoluntaryExits) > 0 {
+				parentExecutionRequests.HasPQPreregistrationsOrExits() {
 				return errors.New("ProcessParentExecutionPayload: parent was empty but parent_execution_requests is not empty")
 			}
 		}
@@ -795,9 +793,7 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 	cfg := s.BeaconConfig()
 	parentEpoch := parentBid.Slot / cfg.SlotsPerEpoch
 	if s.Version() == clparams.PQVersion && parentEpoch < cfg.PQForkEpoch {
-		if nilSafeLen(parentExecutionRequests.ValidatorPreregistrations) > 0 ||
-			nilSafeLen(parentExecutionRequests.BuilderPreregistrations) > 0 ||
-			nilSafeLen(parentExecutionRequests.VoluntaryExits) > 0 {
+		if parentExecutionRequests.HasPQPreregistrationsOrExits() {
 			return errors.New("ProcessParentExecutionPayload: pre-PQ parent cannot carry preregistrations or voluntary exits")
 		}
 		committedRequests = parentExecutionRequests.ToHeze()

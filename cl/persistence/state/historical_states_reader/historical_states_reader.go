@@ -391,7 +391,7 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	}
 	ret.SetBuilderPendingPayments(builderPendingPayments)
 
-	ptcWindow := solid.NewUint64VectorOfVectors(int((2+r.cfg.MinSeedLookahead)*r.cfg.SlotsPerEpoch), int(r.cfg.PtcSize))
+	ptcWindow := ret.GetPtcWindow()
 	ptcWindowSlot := r.cfg.RoundSlotToEpoch(slot)
 	if err := readCompressedSSZ(kvGetter, ptcWindowSlot, kv.PtcWindowEpochTable, ptcWindow, int(ret.Version())); err != nil {
 		return nil, fmt.Errorf("failed to read ptc window: %w", err)
@@ -876,6 +876,15 @@ func (r *HistoricalStatesReader) ReadValidatorsForHistoricalState(tx kv.Tx, kvGe
 	// State not found
 	if sd == nil {
 		return nil, nil
+	}
+	if slot == r.cfg.GenesisSlot && r.genesisState != nil && slot == r.genesisState.Slot() {
+		validators := r.genesisState.ValidatorSet()
+		if uint64(validators.Length()) != sd.ValidatorLength {
+			return nil, fmt.Errorf("%w: genesis has %d validators, slot %d has %d", state_accessors.ErrHistoryRebuildRequired, validators.Length(), slot, sd.ValidatorLength)
+		}
+		out := solid.NewValidatorSet(validators.Cap())
+		validators.CopyTo(out)
+		return out, nil
 	}
 	validatorSetLength := sd.ValidatorLength
 

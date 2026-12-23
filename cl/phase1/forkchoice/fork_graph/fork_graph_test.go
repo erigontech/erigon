@@ -1581,6 +1581,58 @@ func TestConcurrentEnvelopeReadAndDump(t *testing.T) {
 	require.NoError(t, dumpErr)
 }
 
+func TestSignedEnvelopeFileReopen(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			root := common.Hash{1}
+			open := func() *forkGraphDisk {
+				f := &forkGraphDisk{fs: afero.NewBasePathFs(afero.NewOsFs(), dir), beaconCfg: cfg}
+				f.headers.Store(root, &cltypes.BeaconBlockHeader{Slot: 1})
+				return f
+			}
+			envelope := testEnvelopeWithVersion(root, []byte{1, 2, 3}, version)
+			envelope.Message.Payload.SlotNumber = 1
+			signature := bytes.Repeat([]byte{0xa5}, solid.SignatureSize(version))
+			require.NoError(t, envelope.SetSignatureBytes(signature))
+			want, err := envelope.HashSSZ()
+			require.NoError(t, err)
+			writer := open()
+			require.NoError(t, writer.DumpEnvelopeOnDisk(root, envelope))
+
+			reader := open()
+			require.False(t, reader.HasEnvelope(root))
+			got, err := reader.ReadEnvelopeFromDisk(root)
+			require.NoError(t, err)
+			require.Equal(t, version, got.Message.Payload.Version())
+			require.Equal(t, version, got.Message.ExecutionRequests.Version())
+			require.Equal(t, signature, got.SignatureBytes())
+			gotRoot, err := got.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, want, gotRoot)
+		})
+	}
+}
+
+func TestDumpEnvelopeRejectsWrongSignatureSize(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.HezeVersion, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			f := &forkGraphDisk{fs: afero.NewMemMapFs(), beaconCfg: &clparams.MainnetBeaconConfig}
+			root := common.Hash{1}
+			addEnvelopeTestBlock(f, root, 1)
+			envelope := testEnvelopeWithVersion(root, []byte{1}, version)
+			wrongSize := clparams.XMSSSignatureSize
+			if version == clparams.PQVersion {
+				wrongSize = len(common.Bytes96{})
+			}
+			require.NoError(t, envelope.SetSignatureBytes(make([]byte, wrongSize)))
+			require.ErrorContains(t, f.DumpEnvelopeOnDisk(root, envelope), "signature")
+			require.False(t, f.HasEnvelope(root))
+		})
+	}
+}
+
 func TestDumpEnvelopeRejectsUnsupportedVersion(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig}

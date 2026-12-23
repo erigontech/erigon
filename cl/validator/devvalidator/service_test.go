@@ -183,29 +183,48 @@ func TestStartDoesNotRetryValidatorsServerError(t *testing.T) {
 }
 
 func TestSyncCommitteeDutyEpoch(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.AltairForkEpoch = 1
-	period := cfg.SlotsPerEpoch * cfg.EpochsPerSyncCommitteePeriod
-	for _, tc := range []struct {
-		slot uint64
-		want string
-	}{
-		{0, ""},
-		{cfg.SlotsPerEpoch - 1, ""},
-		{2*cfg.SlotsPerEpoch - 1, "/eth/v1/validator/duties/sync/1"},
-		{period - 2, "/eth/v1/validator/duties/sync/255"},
-		{period - 1, "/eth/v1/validator/duties/sync/256"},
-	} {
-		t.Run(strconv.FormatUint(tc.slot, 10), func(t *testing.T) {
-			var path string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				path = r.URL.Path
-				http.NotFound(w, r)
-			}))
-			s := Service{client: NewBeaconClient(server.URL), cfg: &cfg, keys: []*ValidatorKey{{}}}
-			s.maybeSyncCommittee(t.Context(), tc.slot)
-			server.Close()
-			require.Equal(t, tc.want, path)
-		})
+	mainnet := clparams.MainnetBeaconConfig
+	minimal := mainnet
+	clparams.ApplyMinimalPreset(&minimal)
+	for _, cfg := range []*clparams.BeaconChainConfig{&mainnet, &minimal} {
+		check := func(name string, slot uint64, want ...string) {
+			t.Run(cfg.PresetBase+"/"+name, func(t *testing.T) {
+				var paths []string
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					paths = append(paths, r.URL.Path)
+					assert.Equal(t, http.MethodPost, r.Method)
+					var indices []string
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&indices))
+					assert.Equal(t, []string{"7"}, indices)
+					_, err := w.Write([]byte(`{"data":[]}`))
+					assert.NoError(t, err)
+				}))
+				s := Service{client: NewBeaconClient(server.URL), cfg: cfg, keys: []*ValidatorKey{{ValidatorIndex: 7}}}
+				s.maybeSyncCommittee(t.Context(), slot)
+				server.Close()
+				require.Equal(t, want, paths)
+			})
+		}
+
+		const duties = "/eth/v1/validator/duties/sync/"
+		slots := cfg.SlotsPerEpoch
+		epochs := cfg.EpochsPerSyncCommitteePeriod
+		period := slots * epochs
+		cfg.AltairForkEpoch = 1
+		check("phase0", 0)
+		check("last_phase0", slots-1)
+		check("altair", 2*slots-1, duties+"1")
+		check("current_period", period-2, duties+strconv.FormatUint(epochs-1, 10))
+		check("next_period", period-1, duties+strconv.FormatUint(epochs, 10))
+
+		cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+		cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+		cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 1, 5
+		check("last_gloas", slots-1, duties+"0")
+		check("heze", 5*slots-2, duties+"4")
+		check("last_heze", 5*slots-1)
+		check("first_pq", 5*slots)
+		check("later_pq", 6*slots)
+		check("pq_period_boundary", period-1)
 	}
 }

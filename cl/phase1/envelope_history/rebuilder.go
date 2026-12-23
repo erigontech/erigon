@@ -161,6 +161,12 @@ func (r *Rebuilder) prepareChild(prepared *PreparedRebuild, block *cltypes.Signe
 	}
 	if prepared.version < clparams.HezeVersion {
 		executionRequests = executionRequests.ToGloas()
+	} else if prepared.version == clparams.HezeVersion && executionRequests.Version() == clparams.PQVersion {
+		if executionRequests.ValidatorPreregistrations.Len() != 0 || executionRequests.BuilderPreregistrations.Len() != 0 || executionRequests.VoluntaryExits.Len() != 0 {
+			r.unavailable(prepared.blockRoot, "Heze parent has PQ-only execution requests")
+			return nil
+		}
+		executionRequests = executionRequests.ToHeze()
 	}
 	prepared.executionRequests = executionRequests
 	return prepared

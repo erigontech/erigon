@@ -230,6 +230,34 @@ func TestBlockReadersRejectUnsupportedVersion(t *testing.T) {
 	require.ErrorContains(t, err, "unsupported snapshot block version")
 }
 
+func TestBlockReadersRejectWrongSignatureSize(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, tc := range []struct {
+		version clparams.StateVersion
+		size    int
+	}{
+		{clparams.HezeVersion, 2404},
+		{clparams.PQVersion, len(common.Bytes96{})},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			frame := writeBlockFrame(t, cltypes.NewSignedBeaconBlock(cfg, tc.version))
+			payload := frame[41:]
+			message := payload[binary.LittleEndian.Uint32(payload):]
+			frame = append(frame[:45:45], make([]byte, tc.size)...)
+			frame = append(frame, message...)
+			binary.BigEndian.PutUint64(frame[33:], uint64(len(frame)-41))
+			binary.LittleEndian.PutUint32(frame[41:], uint32(4+tc.size))
+
+			_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), nil, cfg)
+			require.Error(t, err)
+			_, _, _, err = snapshot_format.ReadBlockHeaderFromSnapshotWithExecutionData(bytes.NewReader(frame), cfg)
+			require.Error(t, err)
+			_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshot(bytes.NewReader(frame), cfg)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestIntegrityBlockReadersRejectNonCanonicalSSZ(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

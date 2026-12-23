@@ -17,6 +17,7 @@
 package eth_clock
 
 import (
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -56,4 +57,71 @@ func TestPQGenesisForkIdMatchesBootnodeENR(t *testing.T) {
 	version, err := clock.StateVersionByForkDigest(digest)
 	require.NoError(t, err)
 	require.Equal(t, clparams.PQVersion, version)
+}
+
+func TestForkDigestWithUnscheduledPQSharingHezeVersion(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = cfg.FuluForkEpoch + 1
+	cfg.HezeForkEpoch = cfg.GloasForkEpoch + 1
+	cfg.FarFutureEpoch = cfg.HezeForkEpoch
+	cfg.PQForkVersion = cfg.HezeForkVersion
+	cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: cfg.HezeForkEpoch + 1, MaxBlobsPerBlock: 15}}
+	cfg.InitializeForkSchedule()
+	clock := NewEthereumClock(0, common.Hash{}, &cfg)
+
+	heze, err := clock.ComputeForkDigest(cfg.HezeForkEpoch)
+	require.NoError(t, err)
+	blob, err := clock.ComputeForkDigest(cfg.HezeForkEpoch + 1)
+	require.NoError(t, err)
+	require.NotEqual(t, heze, blob)
+	for _, digest := range []common.Bytes4{blob, heze} {
+		version, err := clock.StateVersionByForkDigest(digest)
+		require.NoError(t, err)
+		require.Equal(t, clparams.HezeVersion, version)
+	}
+}
+
+func TestForkDigestRegistrationAtPQ(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = cfg.FuluForkEpoch + 1
+	cfg.HezeForkEpoch = cfg.GloasForkEpoch + 1
+	cfg.PQForkEpoch = cfg.HezeForkEpoch + 1
+	cfg.BlobSchedule = nil
+	cfg.InitializeForkSchedule()
+	clock := NewEthereumClock(0, common.Hash{}, &cfg)
+	pq, err := clock.ComputeForkDigest(cfg.PQForkEpoch)
+	require.NoError(t, err)
+	version, err := clock.StateVersionByForkDigest(pq)
+	require.NoError(t, err)
+	require.Equal(t, clparams.PQVersion, version)
+
+	t.Run("unscheduled PQ", func(t *testing.T) {
+		disabled := cfg
+		disabled.PQForkEpoch = math.MaxUint64
+		disabled.InitializeForkSchedule()
+		receiver := NewEthereumClock(0, common.Hash{}, &disabled)
+		got, err := receiver.StateVersionByForkDigest(pq)
+		require.ErrorContains(t, err, "unknown fork digest", "digest %x resolved to %s", pq, got)
+	})
+	t.Run("blob changes", func(t *testing.T) {
+		withBlobs := cfg
+		withBlobs.FarFutureEpoch = cfg.PQForkEpoch + 1
+		withBlobs.BlobSchedule = []clparams.BlobParameters{
+			{Epoch: withBlobs.FarFutureEpoch, MaxBlobsPerBlock: 12},
+			{Epoch: math.MaxUint64, MaxBlobsPerBlock: 15},
+		}
+		withBlobs.InitializeForkSchedule()
+		receiver := NewEthereumClock(0, common.Hash{}, &withBlobs)
+		active, err := receiver.ComputeForkDigest(withBlobs.FarFutureEpoch)
+		require.NoError(t, err)
+		require.NotEqual(t, pq, active)
+		version, err := receiver.StateVersionByForkDigest(active)
+		require.NoError(t, err)
+		require.Equal(t, clparams.PQVersion, version)
+		disabled, err := receiver.ComputeForkDigest(math.MaxUint64)
+		require.NoError(t, err)
+		require.NotEqual(t, active, disabled)
+		got, err := receiver.StateVersionByForkDigest(disabled)
+		require.ErrorContains(t, err, "unknown fork digest", "digest %x resolved to %s", disabled, got)
+	})
 }

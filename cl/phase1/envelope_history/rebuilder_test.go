@@ -33,12 +33,17 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 type testEngine struct {
@@ -119,6 +124,108 @@ func TestRebuildRoundTrip(t *testing.T) {
 
 	fixture.bal[0] = 99
 	require.Equal(t, byte(12), rebuilt.Message.Payload.BlockAccessList.Bytes()[0])
+}
+
+func (f *rebuildFixture) setPQChild() {
+	f.cfg.PQForkEpoch = 1
+	f.cfg.InitializeForkSchedule()
+	f.child = cltypes.NewSignedBeaconBlock(f.cfg, clparams.PQVersion)
+	f.child.Block.Slot = f.cfg.SlotsPerEpoch
+	f.child.Block.ParentRoot = f.root
+	f.child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = f.want.Message.Payload.BlockHash
+	f.child.Block.Body.ParentExecutionRequests.ValidatorPQRegistrations = f.want.Message.ExecutionRequests.ValidatorPQRegistrations
+	f.child.Block.Body.ParentExecutionRequests.BuilderPQRegistrations = f.want.Message.ExecutionRequests.BuilderPQRegistrations
+}
+
+func TestRebuildRejectsPQRequestsForHezeParent(t *testing.T) {
+	for name, add := range map[string]func(*cltypes.ExecutionRequests){
+		"validator preregistration": func(r *cltypes.ExecutionRequests) {
+			r.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{})
+		},
+		"builder preregistration": func(r *cltypes.ExecutionRequests) {
+			r.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{})
+		},
+		"voluntary exit": func(r *cltypes.ExecutionRequests) { r.VoluntaryExits.Append(&solid.VoluntaryExitRequest{}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRebuildFixtureWithVersion(t, []byte{12}, clparams.HezeVersion)
+			f.setPQChild()
+			add(f.child.Block.Body.ParentExecutionRequests)
+			require.NoError(t, f.db.View(t.Context(), func(tx kv.Tx) error {
+				prepared, err := f.rebuilder.PrepareFromBlocks(tx, f.block.Block.Slot, f.root, f.block, f.child.Block.Slot, f.child)
+				require.NoError(t, err)
+				require.Nil(t, prepared)
+				return nil
+			}))
+		})
+	}
+}
+
+func TestRebuildSignedEnvelopeAfterRestart(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			f := newRebuildFixtureWithVersion(t, []byte{12, 13, 14}, version)
+			if version == clparams.HezeVersion {
+				f.setPQChild()
+			}
+			if version == clparams.PQVersion {
+				f.block.XMSSSignature = bytes.Repeat([]byte{0x42}, clparams.XMSSSignatureSize)
+			} else {
+				f.block.Signature = common.Bytes96{0x42}
+			}
+			dirs := datadir.New(t.TempDir())
+			opts := mdbx.New(dbcfg.CaplinDB, log.New()).Path(dirs.CaplinIndexing)
+			db := opts.MustOpen()
+			err := db.Update(t.Context(), func(tx kv.RwTx) error {
+				if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, f.block, true); err != nil {
+					return err
+				}
+				if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, f.child, true); err != nil {
+					return err
+				}
+				return beacon_indicies.WriteExecutionPayloadEnvelopeSignature(tx, f.block.Block.Slot, f.root, f.want.SignatureBytes())
+			})
+			db.Close()
+			require.NoError(t, err)
+
+			f.db = opts.MustOpen()
+			defer f.db.Close()
+			snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{}, f.cfg, dirs, log.New())
+			defer snapshots.Close()
+			reader := freezeblocks.NewBeaconSnapshotReader(snapshots, nil, f.cfg)
+			require.NoError(t, f.db.View(t.Context(), func(tx kv.Tx) error {
+				block, err := reader.ReadBlockByRoot(t.Context(), tx, f.root)
+				require.NoError(t, err)
+				require.NotNil(t, block)
+				require.Equal(t, version, block.Version())
+				header, err := reader.ReadHeaderByRoot(t.Context(), tx, f.root)
+				require.NoError(t, err)
+				require.Equal(t, f.block.SignedBeaconBlockHeader(), header)
+				require.Equal(t, header, block.SignedBeaconBlockHeader())
+				headSlot, headRoot, err := beacon_indicies.ReadCanonicalHead(tx)
+				require.NoError(t, err)
+				require.Equal(t, f.child.Block.Slot, headSlot)
+				childRoot, err := f.child.Block.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, common.Hash(childRoot), headRoot)
+				_, found, err := beacon_indicies.ReadExecutionPayloadEnvelopeSignature(tx, headSlot, headRoot)
+				require.NoError(t, err)
+				require.False(t, found)
+				return nil
+			}))
+			f.rebuilder = NewRebuilder(f.cfg, reader, f.engine)
+			rebuilt, err := f.rebuild(t, t.Context())
+			require.NoError(t, err)
+			require.NotNil(t, rebuilt)
+			require.Equal(t, version, rebuilt.Message.ExecutionRequests.Version())
+			require.Equal(t, f.want.SignatureBytes(), rebuilt.SignatureBytes())
+			want, err := f.want.EncodeSSZ(nil)
+			require.NoError(t, err)
+			got, err := rebuilt.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
 }
 
 func TestRebuildPQKeepsXMSSSignature(t *testing.T) {
@@ -533,6 +640,10 @@ func newRebuildFixtureWithVersion(t *testing.T, bal []byte, version clparams.Sta
 	reader := tests.NewMockBlockReader()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	requests := cltypes.NewExecutionRequestsWithVersion(&cfg, version)
+	if version == clparams.HezeVersion {
+		requests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{PQData: common.Bytes80{1}})
+		requests.BuilderPQRegistrations.Append(&solid.BuilderPQRegistrationRequest{PQData: common.Bytes40{2}})
+	}
 	payload := cltypes.NewEth1Block(version, &cfg)
 	payload.ParentHash = common.Hash{1}
 	payload.FeeRecipient = common.Address{2}

@@ -236,7 +236,10 @@ func TestHandleEndpointStateSSZ(t *testing.T) {
 func TestHandleEndpointStateSSZEncodingError(t *testing.T) {
 	st := state.New(&clparams.MainnetBeaconConfig)
 	st.SetVersion(clparams.FuluVersion)
-	st.SetLatestExecutionPayloadHeader(nil)
+	header := cltypes.NewEth1Header(clparams.FuluVersion)
+	header.Extra = &solid.ExtraData{}
+	header.Extra.SetBytes([]byte{1})
+	st.SetLatestExecutionPayloadHeader(header)
 	h := HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*BeaconResponse, error) {
 		return NewBeaconResponse(st), nil
 	})
@@ -247,4 +250,17 @@ func TestHandleEndpointStateSSZEncodingError(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, w.Code)
 	require.Empty(t, w.Header().Get("Content-Length"))
 	require.True(t, json.Valid(w.Body.Bytes()))
+}
+
+type panicOnSizeRoots struct{ solid.HashListSSZ }
+
+func (panicOnSizeRoots) EncodingSizeSSZ() int {
+	panic("cannot size historical roots")
+}
+
+func TestStateSSZPrepareRecoversSizePanic(t *testing.T) {
+	st := state.New(&clparams.MainnetBeaconConfig)
+	st.SetHistoricalRoots(panicOnSizeRoots{solid.NewHashList(1)})
+	var s stateSSZ
+	require.False(t, s.prepare(st))
 }

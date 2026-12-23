@@ -190,6 +190,12 @@ func TestProcessSlotsCachesPtcWindowAtBoundaryRoot(t *testing.T) {
 }
 
 func TestProcessPtcWindow(t *testing.T) {
+	t.Run("gloas", func(t *testing.T) { testProcessPtcWindow(t, clparams.GloasVersion, 512) })
+	t.Run("pq", func(t *testing.T) { testProcessPtcWindow(t, clparams.PQVersion, 32) })
+}
+
+func testProcessPtcWindow(t *testing.T, version clparams.StateVersion, ptcSize int) {
+	t.Helper()
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -197,7 +203,6 @@ func TestProcessPtcWindow(t *testing.T) {
 	slotsPerEpoch := cfg.SlotsPerEpoch                                // 32
 	totalSlots := int((2 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch) // (2+1)*32 = 96
 	lastEpochStart := totalSlots - int(slotsPerEpoch)                 // 64
-	ptcSize := int(clparams.PtcSize)                                  // 512
 
 	// Build an initial PTC window with distinguishable values per slot.
 	// Epoch 0 slots [0..31]:  validator indices all = slot*10
@@ -219,6 +224,7 @@ func TestProcessPtcWindow(t *testing.T) {
 	nextEpochStartSlot := nextEpoch * slotsPerEpoch      // slot 224
 
 	mockState := mock_services.NewMockBeaconState(ctrl)
+	mockState.EXPECT().Version().Return(version)
 	mockState.EXPECT().BeaconConfig().Return(cfg).AnyTimes()
 	mockState.EXPECT().Slot().Return(slot).AnyTimes()
 	mockState.EXPECT().GetPtcWindow().Return(initial)
@@ -250,6 +256,7 @@ func TestProcessPtcWindow(t *testing.T) {
 	for i := range lastEpochStart {
 		oldIdx := i + int(slotsPerEpoch)
 		got := captured.Get(i)
+		require.Equal(t, ptcSize, got.Length())
 		// Check first element to verify correct shift
 		require.Equal(t, uint64(oldIdx*10+0), got.Get(0),
 			"shifted slot %d should match old slot %d", i, oldIdx)
@@ -263,6 +270,7 @@ func TestProcessPtcWindow(t *testing.T) {
 		idx := lastEpochStart + i
 		s := nextEpochStartSlot + uint64(i)
 		got := captured.Get(idx)
+		require.Equal(t, ptcSize, got.Length())
 		require.Equal(t, s*1000+0, got.Get(0),
 			"new epoch slot %d first element mismatch", s)
 		require.Equal(t, s*1000+uint64(ptcSize-1), got.Get(ptcSize-1),
