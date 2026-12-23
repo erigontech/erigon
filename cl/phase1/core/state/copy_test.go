@@ -30,7 +30,7 @@ func TestCopyIntoWithTotalActiveBalanceMatchesRescannedCopy(t *testing.T) {
 	source := New(&cfg)
 	source.SetVersion(clparams.AltairVersion)
 
-	require.NoError(t, source.AddValidator(activeValidatorWithIndex(0), 32_000_000_000))
+	require.NoError(t, addValidator(source, activeValidatorWithIndex(0), 32_000_000_000))
 	require.NoError(t, source.InitBeaconState())
 
 	rescanned, err := source.Copy()
@@ -69,7 +69,7 @@ func TestGloasCopyIntoReusedSpareMatchesFreshDecode(t *testing.T) {
 	require.Equal(t, sourceRoot, spareRoot)
 	require.Equal(t, freshRoot, spareRoot)
 
-	require.NoError(t, spare.AddValidator(activeValidatorWithIndex(2_000), 32_000_000_000))
+	require.NoError(t, addValidator(spare, activeValidatorWithIndex(2_000), 32_000_000_000))
 	spare.SetEpochParticipationForValidatorIndex(true, 0, 3)
 	mutatedSpareRoot, err := spare.HashSSZ()
 	require.NoError(t, err)
@@ -84,7 +84,7 @@ func gloasCopyTestState(t *testing.T, cfg *clparams.BeaconChainConfig, count int
 	beaconState := New(cfg)
 	beaconState.SetVersion(clparams.GloasVersion)
 	for index := range count {
-		require.NoError(t, beaconState.AddValidator(activeValidatorWithIndex(firstIndex+uint64(index)), 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, activeValidatorWithIndex(firstIndex+uint64(index)), 32_000_000_000))
 	}
 	beaconState.SetInactivityScores(make([]uint64, count))
 	previousParticipation := solid.NewParticipationBitList(count, int(cfg.ValidatorRegistryLimit))

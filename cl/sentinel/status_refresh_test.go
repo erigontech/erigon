@@ -40,7 +40,6 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/sentinel/handshake"
-	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -53,15 +52,13 @@ var refreshDigest = common.Bytes4{1, 2, 3, 4}
 type refreshEnv struct {
 	s      *Sentinel
 	heads  *p2p.PeerHeads
-	clock  eth_clock.EthereumClock
 	cancel context.CancelFunc
 	peers  []peer.ID
 
 	mu       sync.Mutex
 	head     uint64
 	gate     chan struct{}
-	hangPeer string
-	hanging  chan struct{} // closed when the request to hangPeer arrives
+	hangPeer string // its request closes gate, then waits until it is cancelled
 	peak     int32
 	calls    atomic.Int32
 	asked    []string
@@ -86,10 +83,9 @@ func newRefreshEnv(t *testing.T, peerCount int, headSlot uint64) *refreshEnv {
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	env.cancel = cancel
-	env.clock = clock
 	env.s = &Sentinel{
 		ctx:        ctx,
-		p2p:        stubP2P{host: local, heads: heads},
+		p2p:        stubP2P{host: local},
 		logger:     log.New(),
 		handshaker: handshake.New(ctx, clock, &clparams.MainnetBeaconConfig, http.HandlerFunc(env.serveStatus), nil, heads),
 	}
@@ -107,7 +103,7 @@ func (e *refreshEnv) serveStatus(w http.ResponseWriter, r *http.Request) {
 	hang := e.hangPeer == r.Header.Get("REQRESP-PEER-ID")
 	e.mu.Unlock()
 	if hang {
-		close(e.hanging)
+		close(gate)
 		<-r.Context().Done()
 		return
 	}
@@ -196,8 +192,7 @@ func TestStatusRefreshLimitsConcurrentCalls(t *testing.T) {
 func TestStatusRefreshSamplesPeersBehindAHangingPeer(t *testing.T) {
 	env := newRefreshEnv(t, 4, 900)
 	env.hangPeer = env.peers[0].String()
-	env.hanging = make(chan struct{})
-	env.setGate(env.hanging)
+	env.setGate(make(chan struct{}))
 	env.startLoop(t, make(chan time.Time))
 
 	require.Eventually(t, func() bool { return env.heads.MostPeersAheadOf(899) }, 5*time.Second, 5*time.Millisecond)
@@ -246,16 +241,17 @@ func TestStatusRefreshRunsOnePassPerTickWithoutOverlap(t *testing.T) {
 	require.Eventually(t, func() bool { return env.calls.Load() == 48 }, 5*time.Second, time.Millisecond, "the pending tick runs one more pass")
 }
 
-func TestStatusRefreshDoesNotDialAPeerThatLeft(t *testing.T) {
-	left := refreshQueuedPeer(t, func(local, remote host.Host) {
+func TestStatusRefreshDoesNotAskAPeerThatLeft(t *testing.T) {
+	var connectedness func() network.Connectedness
+	refreshQueuedPeer(t, func(local, remote host.Host) {
 		require.NoError(t, local.Network().ClosePeer(remote.ID()))
+		connectedness = func() network.Connectedness { return local.Network().Connectedness(remote.ID()) }
 	})
-	require.Equal(t, network.NotConnected, left.local.Network().Connectedness(left.remote.ID()))
-	require.NotContains(t, left.asked, left.remote.ID())
+	require.Equal(t, network.NotConnected, connectedness())
 }
 
 func TestStatusRefreshSkipsAPeerThatReconnectedInbound(t *testing.T) {
-	reconnected := refreshQueuedPeer(t, func(local, remote host.Host) {
+	refreshQueuedPeer(t, func(local, remote host.Host) {
 		require.NoError(t, local.Network().ClosePeer(remote.ID()))
 		require.NoError(t, remote.Network().ClosePeer(local.ID()))
 		require.NoError(t, remote.Connect(t.Context(), peer.AddrInfo{ID: local.ID(), Addrs: local.Addrs()}))
@@ -263,34 +259,24 @@ func TestStatusRefreshSkipsAPeerThatReconnectedInbound(t *testing.T) {
 			return local.Network().Connectedness(remote.ID()) == network.Connected && !p2p.IsDialedPeer(local.Network(), remote.ID())
 		}, 5*time.Second, 5*time.Millisecond)
 	})
-	require.NotContains(t, reconnected.asked, reconnected.remote.ID())
-}
-
-type queuedPeerRefresh struct {
-	local, remote host.Host
-	asked         []peer.ID
 }
 
 // refreshQueuedPeer runs a refresh pass in which the last of statusRefreshWorkers+1 dialed peers waits for a free
-// worker, applies change to that peer, and returns the peers that were asked after the pass.
-func refreshQueuedPeer(t *testing.T, change func(local, remote host.Host)) queuedPeerRefresh {
+// worker, and applies change to that queued peer. It checks that the pass asked exactly the other peers.
+func refreshQueuedPeer(t *testing.T, change func(local, remote host.Host)) {
+	t.Helper()
 	env := newRefreshEnv(t, 0, 0)
 	local := env.s.p2p.Host()
-	env.s.handshaker = handshake.New(env.s.ctx, env.clock, &clparams.MainnetBeaconConfig, httpreqresp.NewRequestHandler(local), nil, env.heads)
 
 	gate := make(chan struct{})
 	release := sync.OnceFunc(func() { close(gate) })
-	t.Cleanup(release)
-	asked := make(chan peer.ID, statusRefreshWorkers+1)
-	remotes := map[peer.ID]host.Host{}
+	checked := make(chan peer.ID, statusRefreshWorkers+1)
+	env.s.p2p = stubP2P{host: networkHost{Host: local, net: gatedNetwork{Network: local.Network(), checked: checked, gate: gate}}}
+
+	queued := map[peer.ID]host.Host{}
 	for range statusRefreshWorkers + 1 {
 		remote := connectOutbound(t, local)
-		remote.SetStreamHandler(protocol.ID(communication.StatusProtocolV1), func(stream network.Stream) {
-			defer stream.Close()
-			asked <- remote.ID()
-			<-gate
-		})
-		remotes[remote.ID()] = remote
+		queued[remote.ID()] = remote
 	}
 
 	done := make(chan struct{})
@@ -298,38 +284,52 @@ func refreshQueuedPeer(t *testing.T, change func(local, remote host.Host)) queue
 		defer close(done)
 		env.s.refreshPeerStatuses()
 	}()
-	var result queuedPeerRefresh
+	t.Cleanup(func() {
+		release()
+		<-done
+	})
+	var busy []string
 	for range statusRefreshWorkers {
 		select {
-		case pid := <-asked:
-			delete(remotes, pid)
+		case pid := <-checked:
+			busy = append(busy, pid.String())
+			delete(queued, pid)
 		case <-time.After(10 * time.Second):
-			require.FailNow(t, "timed out waiting for a status request to reach a worker")
+			require.FailNow(t, "timed out waiting for a worker to check its peer")
 		}
 	}
-	require.Len(t, remotes, 1)
-	for _, remote := range remotes {
-		result.local, result.remote = local, remote
+	require.Len(t, queued, 1)
+	for _, remote := range queued {
 		change(local, remote)
 	}
 	release()
 	<-done
-	close(asked)
-	for pid := range asked {
-		result.asked = append(result.asked, pid)
-	}
-	return result
+
+	require.ElementsMatch(t, busy, env.askedPeers())
+}
+
+// gatedNetwork holds each worker in its dialed-peer check until gate closes. A worker starts no request and
+// no timeout before that check, so the workers stay busy for as long as the test needs.
+type gatedNetwork struct {
+	network.Network
+	checked chan<- peer.ID
+	gate    <-chan struct{}
+}
+
+func (n gatedNetwork) ConnsToPeer(pid peer.ID) []network.Conn {
+	n.checked <- pid
+	<-n.gate
+	return n.Network.ConnsToPeer(pid)
 }
 
 func TestStartRefreshesPeersConnectedBeforeIt(t *testing.T) {
 	ethClock := getEthClock(t)
-	mainnet, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
-	networkConfig := *mainnet
+	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	networkConfig.BootNodes = nil
 	networkConfig.StaticPeers = nil
 	manager := newTestP2PManager(t, ethClock)
 	s, err := New(t.Context(), &SentinelConfig{
-		P2PConfig: p2p.P2PConfig{NetworkConfig: &networkConfig, BeaconConfig: beaconConfig, NoDiscovery: true, MaxPeerCount: 100},
+		P2PConfig: p2p.P2PConfig{NetworkConfig: networkConfig, BeaconConfig: beaconConfig, NoDiscovery: true, MaxPeerCount: 100},
 	}, ethClock, nil, nil, nil, log.New(), nil, nil, newMockPeerDasStateReader(t), manager)
 	require.NoError(t, err)
 	t.Cleanup(s.cancel)

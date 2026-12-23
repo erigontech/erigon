@@ -80,15 +80,28 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	return evm.intraBlockState.ResolveCode(target, false)
 }
 
-// runPrecompile puts the identity output into the buffer a RETURN of the callee frame would use.
+// runPrecompile puts the output of a precompile that can append it into the buffer a RETURN of the
+// callee frame would use. At the top level only identity does: the input there can be the previous
+// transaction's output in that buffer, and only the copy of identity is safe when output and input overlap.
 func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	if limit := evm.precompileGasCap; limit != 0 && p.RequiredGas(input) > uint64(limit) {
 		return nil, gas, ErrOutOfGas
 	}
-	if _, identity := p.(*dataCopy); !identity || len(input) == 0 {
+	_, identity := p.(*dataCopy)
+	var appender outputAppender
+	if !identity && evm.depth > 0 {
+		if _, stateful := p.(StatefulPrecompiledContract); !stateful {
+			appender, _ = p.(outputAppender)
+		}
+	}
+	if identity && len(input) == 0 || !identity && appender == nil {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
-	buf := evm.outputBuffer(evm.depth+1, uint64(len(input)))
+	var size uint64 // an appender's output size is known only after it runs; the cap is checked then
+	if identity {
+		size = uint64(len(input))
+	}
+	buf := evm.outputBuffer(evm.depth+1, size)
 	if buf == nil {
 		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
 	}
@@ -101,8 +114,15 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
 	if tracer.HasGasChangeHook() {
 		tracer.EmitGasChange(gas, remaining, tracing.GasChangeCallPrecompiledContract)
 	}
-	*buf = append((*buf)[:0], input...)
-	return slices.Clip(*buf), remaining, nil
+	if identity {
+		*buf = append((*buf)[:0], input...)
+		return slices.Clip(*buf), remaining, nil
+	}
+	out, err := appender.RunAppend((*buf)[:0], input)
+	if err == nil && uint64(len(out)) <= maxKeptCallOutput {
+		*buf = out
+	}
+	return slices.Clip(out), remaining, err
 }
 
 // callOutputs holds the outputs of nested calls. Only the caller reads an output, and

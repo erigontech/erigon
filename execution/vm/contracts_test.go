@@ -306,7 +306,7 @@ func TestBn254PairingMatchesPairingCheck(t *testing.T) {
 		bs := make([]bn254.G2Affine, 0, len(pairs))
 		for _, pr := range pairs {
 			xa1, xa0, ya1, ya0 := pr.b.X.A1.Bytes(), pr.b.X.A0.Bytes(), pr.b.Y.A1.Bytes(), pr.b.Y.A0.Bytes()
-			input = slices.Concat(input, libbn254.MarshalCurvePointG1(&pr.a), xa1[:], xa0[:], ya1[:], ya0[:])
+			input = slices.Concat(input, libbn254.AppendCurvePointG1(nil, &pr.a), xa1[:], xa0[:], ya1[:], ya0[:])
 			as = append(as, pr.a)
 			bs = append(bs, pr.b)
 		}
@@ -571,6 +571,9 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
 	if err != nil || gas.Execution != 50 {
 		t.Fatalf("gas=%v err=%v", gas, err)
 	}
+	if &out[0] != &p.output[0] {
+		t.Fatal("a miss copied the output of a precompile that cannot append")
+	}
 	out[0] = 9
 	out, gas, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil, nil)
 	if err != nil || gas.Execution != 50 || !bytes.Equal(out, []byte{1, 2, 3}) || p.calls != 1 {
@@ -585,6 +588,88 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
 	if !errors.Is(err, ErrOutOfGas) || p.calls != 1 {
 		t.Fatal("cache hit bypassed gas check")
 	}
+}
+
+func TestPrecompilesAppendTheirOutput(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	hash := crypto.Keccak256([]byte(t.Name()))
+	sig, err := crypto.Sign(hash, key)
+	require.NoError(t, err)
+	ecInput := make([]byte, 128)
+	copy(ecInput, hash)
+	ecInput[63] = sig[64] + 27
+	copy(ecInput[64:], sig[:64])
+	g1 := append(common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes([]byte{2}, 32)...)
+	modexp := func(base, exp, mod []byte) []byte {
+		size := func(b []byte) []byte { return common.LeftPadBytes([]byte{byte(len(b))}, 32) }
+		return slices.Concat(size(base), size(exp), size(mod), base, exp, mod)
+	}
+	mod33 := slices.Concat([]byte{1}, bytes.Repeat([]byte{0x11}, 32))
+
+	for _, tc := range []struct {
+		name  string
+		p     PrecompiledContract
+		input []byte
+	}{
+		{"ecrecover", &ecrecover{}, ecInput},
+		{"sha256", &sha256hash{}, []byte("abc")},
+		{"ripemd160", &ripemd160hash{}, []byte("abc")},
+		{"blake2f", &blake2F{}, slices.Concat([]byte{0, 0, 0, 12}, make([]byte, 208), []byte{1})},
+		{"bn254 add", &bn254AddIstanbul{}, slices.Concat(g1, g1)},
+		{"bn254 add byzantium", &bn254AddByzantium{}, slices.Concat(g1, g1)},
+		{"bn254 mul", &bn254ScalarMulIstanbul{}, slices.Concat(g1, common.LeftPadBytes([]byte{3}, 32))},
+		{"bn254 mul byzantium", &bn254ScalarMulByzantium{}, slices.Concat(g1, common.LeftPadBytes([]byte{3}, 32))},
+		{"bn254 mul infinity", &bn254ScalarMulIstanbul{}, make([]byte, 96)},
+		{"bls g1 add", &bls12381G1Add{}, make([]byte, 256)},
+		{"bls g1 msm", &bls12381G1MultiExp{}, make([]byte, 160)},
+		{"bls g2 add", &bls12381G2Add{}, make([]byte, 512)},
+		{"bls g2 msm", &bls12381G2MultiExp{}, make([]byte, 288)},
+		{"bls pairing", &bls12381Pairing{}, make([]byte, 384)},
+		{"bls map fp to g1", &bls12381MapFpToG1{}, make([]byte, 64)},
+		{"bls map fp2 to g2", &bls12381MapFp2ToG2{}, make([]byte, 128)},
+		{"modexp", &bigModExp{}, modexp([]byte{3}, []byte{5}, []byte{0, 7})},
+		{"modexp mod 1", &bigModExp{}, modexp([]byte{3}, []byte{5}, []byte{0, 1})},
+		{"modexp base 1", &bigModExp{}, modexp([]byte{1}, []byte{5}, []byte{0, 7})},
+		{"modexp big", &bigModExp{}, modexp([]byte{3}, []byte{1}, mod33)},
+		{"modexp evmone", &bigModExp{}, modexp([]byte{3}, []byte{3}, mod33)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := tc.p.Run(tc.input)
+			require.NoError(t, err)
+			require.NotEmpty(t, want)
+			p, ok := tc.p.(outputAppender)
+			require.True(t, ok)
+			dirty := bytes.Repeat([]byte{0xff}, 1024)
+			out, err := p.RunAppend(dirty[:1], tc.input)
+			require.NoError(t, err)
+			require.Equal(t, append([]byte{0xff}, want...), out)
+
+			buf := make([]byte, 0, 512)
+			appendAllocs := testing.AllocsPerRun(10, func() { _, _ = p.RunAppend(buf[:0], tc.input) })
+			runAllocs := testing.AllocsPerRun(10, func() { _, _ = tc.p.Run(tc.input) })
+			require.Less(t, appendAllocs, runAllocs)
+		})
+	}
+
+	invalid := slices.Clone(ecInput)
+	invalid[63] = 0
+	out, err := (&ecrecover{}).RunAppend([]byte{7}, invalid)
+	require.NoError(t, err)
+	require.Equal(t, []byte{7}, out)
+}
+
+func TestCachedPrecompileAppendsAfterDst(t *testing.T) {
+	p := &countingPrecompile{output: []byte{1, 2, 3}}
+	c := newCachedPrecompile(p, wholeInputKey, [21]byte{203})
+	input := fmt.Appendf(nil, "%s/%d", t.Name(), cacheTestID.Add(1))
+	out, err := c.RunAppend([]byte{8, 9}, input)
+	require.NoError(t, err)
+	require.Equal(t, []byte{8, 9, 1, 2, 3}, out)
+	out, err = c.RunAppend([]byte{7}, input)
+	require.NoError(t, err)
+	require.Equal(t, []byte{7, 1, 2, 3}, out)
+	require.Equal(t, 1, p.calls)
 }
 
 // A cheap call is cached on its second miss, so an input seen once does not pay the insert; a call
@@ -696,8 +781,8 @@ func TestBLSRepeatedPointScalars(t *testing.T) {
 		p     PrecompiledContract
 		want  []byte
 	}{
-		{"G1", encodePointG1(&g1), &bls12381G1MultiExp{}, encodePointG1(new(bls.G1Affine).ScalarMultiplication(&g1, big.NewInt(136)))},
-		{"G2", encodePointG2(&g2), &bls12381G2MultiExp{}, encodePointG2(new(bls.G2Affine).ScalarMultiplication(&g2, big.NewInt(136)))},
+		{"G1", appendPointG1(nil, &g1), &bls12381G1MultiExp{}, appendPointG1(nil, new(bls.G1Affine).ScalarMultiplication(&g1, big.NewInt(136)))},
+		{"G2", appendPointG2(nil, &g2), &bls12381G2MultiExp{}, appendPointG2(nil, new(bls.G2Affine).ScalarMultiplication(&g2, big.NewInt(136)))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := make([]byte, 0, 16*(len(tc.point)+32))
@@ -929,6 +1014,7 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		f.Add(base, []byte{3}, full(32, 0xc5))
 		f.Add(base, make([]byte, 40), full(32, 0xc5))
 	}
+	f.Add([]byte{2}, []byte{3}, []byte{})
 	p := &bigModExp{eip2565: true, osaka: true}
 	f.Fuzz(func(t *testing.T, base, exp, mod []byte) {
 		if len(base) > 1024 || len(exp) > 512 || len(mod) > 512 {
@@ -941,7 +1027,7 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 			r := new(big.Int).Exp(new(big.Int).SetBytes(base), new(big.Int).SetBytes(exp), m)
 			r.Mod(r, m).FillBytes(want)
 		}
-		require.Equal(t, want, got, "base %x exp %x mod %x", base, exp, mod)
+		require.True(t, bytes.Equal(want, got), "base %x exp %x mod %x: want %x got %x", base, exp, mod, want, got)
 	})
 }
 

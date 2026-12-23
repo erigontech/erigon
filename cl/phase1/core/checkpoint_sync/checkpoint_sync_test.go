@@ -229,6 +229,47 @@ func TestRemoteCheckpointSyncFetchEnvelopeUsesStandardPath(t *testing.T) {
 	require.NotNil(t, got)
 }
 
+func TestFetchFinalizedEnvelopeSkipsDefaultEndpoints(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	encoded, err := (&cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&cfg)}).EncodeSSZ(nil)
+	require.NoError(t, err)
+	newServer := func(requests *int) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			*requests++
+			_, _ = w.Write(encoded)
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+
+	for _, tc := range []struct {
+		name   string
+		custom bool
+	}{
+		{name: "no custom URL"},
+		{name: "custom URL", custom: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var defaultRequests, customRequests int
+			net := clparams.NetworkType(chainspec.MainnetChainID)
+			prev := clparams.CheckpointSyncEndpoints[net]
+			t.Cleanup(func() { clparams.CheckpointSyncEndpoints[net] = prev })
+			clparams.CheckpointSyncEndpoints[net] = []string{newServer(&defaultRequests).URL + beaconStatePath}
+			setCheckpointURLs(t)
+			if tc.custom {
+				setCheckpointURLs(t, newServer(&customRequests).URL)
+			}
+
+			got := FetchFinalizedEnvelope(t.Context(), &cfg, clparams.CaplinConfig{NetworkId: net})
+
+			require.Zero(t, defaultRequests)
+			require.Equal(t, tc.custom, got != nil)
+			require.Equal(t, tc.custom, customRequests == 1)
+		})
+	}
+}
+
 func TestRemoteCheckpointSyncRejectsOversizedEnvelopeResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(make([]byte, clparams.MaxChunkSize+1))

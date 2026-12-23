@@ -63,6 +63,7 @@ func commands() []*cli.Command {
 		(&RetrieveHistoricalState{}).command(),
 		(&ChainEndpoint{}).command(),
 		(&ArchiveSanitizer{}).command(),
+		(&CompareRoots{}).command(),
 		(&BenchmarkNode{}).command(),
 		(&BlobArchiveStoreCheck{}).command(),
 		(&BlobArchiveStoreFill{}).command(),
@@ -203,6 +204,21 @@ func (a *ArchiveSanitizer) command() *cli.Command {
 			a.FaultOut = cmd.String(faultOut.Name)
 			return a.Run(ctx)
 		},
+	}
+}
+
+func (c *CompareRoots) command() *cli.Command {
+	return &cli.Command{
+		Name:  "compare-roots",
+		Usage: "compare Beacon API state roots and request times for the same slots",
+		Flags: []cli.Flag{
+			&cli.StringFlag{Name: "ref", Usage: "reference Beacon API URL", Required: true, Destination: &c.Ref},
+			&cli.StringFlag{Name: "target", Usage: "target Beacon API URL", Required: true, Destination: &c.Target},
+			&cli.Uint64Flag{Name: "from", Usage: "first slot (inclusive)", Required: true, Destination: &c.From},
+			&cli.Uint64Flag{Name: "to", Usage: "end slot (exclusive)", Required: true, Destination: &c.To},
+			&cli.StringFlag{Name: "out-csv", Usage: "output CSV file", Required: true, Destination: &c.OutCSV},
+		},
+		Action: func(ctx context.Context, _ *cli.Command) error { return c.Run(ctx) },
 	}
 }
 

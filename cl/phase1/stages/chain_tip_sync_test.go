@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -29,6 +30,52 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
+
+func TestWaitForExecutionEngineReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+		cfg := &Cfg{executionClient: engine}
+		engine.EXPECT().Ready(t.Context()).Return(true, nil)
+		start := time.Now()
+		ready, err := waitForExecutionEngineToBeFinished(t.Context(), cfg)
+		require.NoError(t, err)
+		require.True(t, ready)
+		require.Zero(t, time.Since(start))
+
+		engine.EXPECT().Ready(t.Context()).Return(false, nil).Times(2)
+		engine.EXPECT().Ready(t.Context()).Return(true, nil)
+		ready, err = waitForExecutionEngineToBeFinished(t.Context(), cfg)
+		require.NoError(t, err)
+		require.True(t, ready)
+		require.Equal(t, 100*time.Millisecond, time.Since(start))
+	})
+}
+
+func TestWaitForExecutionEngineTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &Cfg{executionClient: &testExecutionEngine{notReady: true}}
+		start := time.Now()
+		ready, err := waitForExecutionEngineToBeFinished(t.Context(), cfg)
+		require.NoError(t, err)
+		require.False(t, ready)
+		require.Equal(t, 10*time.Second, time.Since(start))
+	})
+}
+
+func TestWaitForExecutionEngineErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	ready, err := waitForExecutionEngineToBeFinished(ctx, &Cfg{executionClient: engine})
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, ready)
+
+	failure := errors.New("engine unavailable")
+	engine.EXPECT().Ready(t.Context()).Return(false, failure)
+	ready, err = waitForExecutionEngineToBeFinished(t.Context(), &Cfg{executionClient: engine})
+	require.ErrorIs(t, err, failure)
+	require.False(t, ready)
+}
 
 func TestRememberBlockAfterProcess(t *testing.T) {
 	require.True(t, rememberBlockAfterProcess(nil))

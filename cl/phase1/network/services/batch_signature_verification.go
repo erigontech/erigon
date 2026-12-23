@@ -48,10 +48,12 @@ type BatchSignatureVerifier struct {
 var ErrInvalidBlsSignature = errors.New("invalid bls signature")
 
 type AggregateVerificationData struct {
-	barrier     chan struct{}
-	Signatures  [][]byte
-	SignRoots   [][]byte
-	Pks         [][]byte
+	barrier    chan struct{}
+	Signatures [][]byte
+	SignRoots  [][]byte
+	Pks        [][]byte
+	// decodedPks is nil or has one entry per signature; a non-nil entry replaces Pks[i] and is not validated again.
+	decodedPks  []bls.PublicKey
 	F           func()
 	Claim       func() error
 	SendingPeer *sentinelproto.Peer
@@ -285,14 +287,20 @@ func (b *BatchSignatureVerifier) processSignatureVerification(aggregateVerificat
 		make([][]byte, 0, reservedSize),
 		make([][]byte, 0, reservedSize),
 		make([][]byte, 0, reservedSize)
+	decoded := make([]bls.PublicKey, 0, reservedSize)
 
 	for _, v := range aggregateVerificationData {
+		if v.decodedPks != nil {
+			decoded = append(decoded, v.decodedPks...)
+		} else {
+			decoded = append(decoded, make([]bls.PublicKey, len(v.Signatures))...)
+		}
 		signatures, signRoots, pks =
 			append(signatures, v.Signatures...),
 			append(signRoots, v.SignRoots...),
 			append(pks, v.Pks...)
 	}
-	verified, err := b.runBatchVerification(signatures, signRoots, pks)
+	verified, err := b.runBatchVerification(signatures, signRoots, pks, decoded)
 	if err != nil {
 		return b.handleIncorrectSignatures(aggregateVerificationData), err
 	}
@@ -323,7 +331,7 @@ func (b *BatchSignatureVerifier) handleIncorrectSignatures(aggregateVerification
 		_ = b.fallbackVerificationLimit.Acquire(context.Background(), weight)
 		group.Go(func() {
 			defer b.fallbackVerificationLimit.Release(weight)
-			verificationResults[i].valid, _, verificationResults[i].err = blsVerifyMultipleSignatures(v.Signatures, v.SignRoots, v.Pks)
+			verificationResults[i].valid, _, verificationResults[i].err = blsVerifyMultipleSignatures(v.Signatures, v.SignRoots, v.Pks, v.decodedPks)
 		})
 	}
 	group.Wait()
@@ -398,9 +406,9 @@ func (v *AggregateVerificationData) report(err error) bool {
 	}
 }
 
-func (b *BatchSignatureVerifier) runBatchVerification(signatures, signRoots, pks [][]byte) ([]bls.Signature, error) {
+func (b *BatchSignatureVerifier) runBatchVerification(signatures, signRoots, pks [][]byte, decoded []bls.PublicKey) ([]bls.Signature, error) {
 	start := time.Now()
-	valid, verified, err := blsVerifyMultipleSignatures(signatures, signRoots, pks)
+	valid, verified, err := blsVerifyMultipleSignatures(signatures, signRoots, pks, decoded)
 	if err != nil {
 		return nil, errors.New("batch signature verification failed with the error: " + err.Error())
 	}

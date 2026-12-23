@@ -253,6 +253,7 @@ func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndPr
 		[][]byte{signature1, signature2},
 		[][]byte{signingRoot1, signingRoot2},
 		[][]byte{pubKey1, pubKey2},
+		nil,
 	)
 	if err != nil {
 		return err
@@ -506,7 +507,7 @@ func GetSignaturesOnAggregate(
 	}
 
 	// [REJECT] Verifying here the validator signatures for the aggregate
-	signature3, signatureRoot3, pubKey3, err := AggregateMessageSignature(s, aggregateAndProof, attestingIndicies)
+	signature3, signatureRoot3, aggregateKey, err := AggregateMessageSignature(s, aggregateAndProof, attestingIndicies)
 	if err != nil {
 		return nil, err
 	}
@@ -514,7 +515,8 @@ func GetSignaturesOnAggregate(
 	return &AggregateVerificationData{
 		Signatures: [][]byte{signature1, signature2, signature3},
 		SignRoots:  [][]byte{signatureRoot1, signatureRoot2, signatureRoot3},
-		Pks:        [][]byte{pubKey1, pubKey2, pubKey3},
+		Pks:        [][]byte{pubKey1, pubKey2, nil},
+		decodedPks: []bls.PublicKey{nil, nil, aggregateKey},
 	}, nil
 }
 
@@ -561,7 +563,7 @@ func AggregateMessageSignature(
 	s *state.CachingBeaconState,
 	aggregateAndProof *cltypes.SignedAggregateAndProof,
 	attestingIndicies []uint64,
-) ([]byte, []byte, []byte, error) {
+) ([]byte, []byte, bls.PublicKey, error) {
 	indexedAttestation := state.GetIndexedAttestation(
 		aggregateAndProof.Message.Aggregate,
 		attestingIndicies,
@@ -572,14 +574,17 @@ func AggregateMessageSignature(
 		return nil, nil, nil, errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
 	}
 
-	pks := make([][]byte, 0, inds.Length())
+	pks := make([]bls.PublicKey, 0, inds.Length())
 	if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
 		val, err := s.ValidatorForValidatorIndex(int(v))
 		if err != nil {
 			return err
 		}
-		pk := val.PublicKeyBytes()
-		pks = append(pks, bytes.Clone(pk))
+		pk, err := bls.NewPublicKeyFromBytes(val.PublicKeyBytes())
+		if err != nil {
+			return err
+		}
+		pks = append(pks, pk)
 		return nil
 	}); err != nil {
 		return nil, nil, nil, err
@@ -595,10 +600,9 @@ func AggregateMessageSignature(
 		return nil, nil, nil, fmt.Errorf("unable to get signing root: %w", err)
 	}
 
-	pubKeys, err := bls.AggregatePublickKeys(pks)
+	aggregateKey, err := bls.AggregateValidatedPublicKeys(pks)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-
-	return indexedAttestation.Signature[:], signingRoot[:], pubKeys, nil
+	return indexedAttestation.Signature[:], signingRoot[:], aggregateKey, nil
 }
