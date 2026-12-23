@@ -1215,4 +1215,88 @@ theorem differing_value_inadmissible (seed flush : Payload) (h : flush.1 ≠ see
 
 end BAL
 
+/-!
+## Where value-equality is determined: write side vs read side (validation optimization)
+
+Measured: `ValidateReadSet`'s floor-walk value RE-RESOLUTION
+(`liveStorageValue`/`hiddenFromFloor`/`ReadStorageLife`/`cellStore.Descend`) is ~73% of the serial
+coordinator at tip. `value_tiebreaker_redundant` already proves the value read is unnecessary for the
+VERDICT. What remains is the OPTIMIZATION — "a cell was WRITTEN but its value is UNCHANGED, so don't
+re-execute the reader." These lemmas settle, for the two decoupled cases flagged as unclear
+(lifecycle wipes; relative balances), whether that value-equality can be decided WITHOUT the floor
+walk, and on which side.
+
+Verdicts proved below:
+  • Case 1 storage — READ side, O(1): a wipe sends a committed slot to `0`, so a reader is unchanged
+    IFF its OWN recorded read was `0`. No descent. (`wipe_storage_unchanged_iff_recorded_zero`)
+  • Case 1 fields — WRITE side, complete: the post-destruct field value is a function of the
+    destruct's own (mode, revival) witness and the recorded base AT THE SAME field — never a descent.
+    So a SELFDESTRUCT/create carrying (mode, revival) is a complete write-side witness.
+    (`resolveField_local`, `wipe_field_unchanged_iff_recorded_zero`)
+  • Case 2 relative — DEPENDENCY side: a read-free window resolves to `base + Σdeltas`, a function of
+    (base, delta multiset); with `credit_swap_resolve` giving order-insensitivity, value-equality is a
+    dependency check over the folded deltas — no absolute re-resolution.
+    (`resolve_credits`, `relative_value_eq_of_base_and_sum`)
+In every case the `cellStore.Descend` floor walk leaves the hot path.
+-/
+namespace WitnessSide
+open Lifecycle RelativeMode
+
+/-- **Case 1, storage — read-side, O(1), no floor walk.** A destruct wipes a committed slot to `0`,
+    so a reader's value is unchanged IFF the value it already recorded was `0`. Decided from the
+    reader's OWN read record against the wipe constant — no `cellStore.Descend`. -/
+theorem wipe_storage_unchanged_iff_recorded_zero (vRead : Val) :
+    (resolveStorage vRead true none = vRead) ↔ (vRead = 0) := by
+  have h : resolveStorage vRead true none = 0 := rfl
+  rw [h]; exact eq_comm
+
+/-- **Case 1, fields — write-side witness is complete.** The post-destruct field value depends only
+    on the destruct's own witness (mode, revival) and the recorded base AT THE SAME field — never on
+    other fields or a descent. A reader holding its recorded base-field value plus the destruct's
+    (mode, revival) witness resolves the value locally, no floor walk. -/
+theorem resolveField_local (base base' : Field → Val) (m : Mode) (rev : Field → Option Val) (f : Field)
+    (h : base f = base' f) : resolveField base m rev f = resolveField base' m rev f := by
+  cases hr : rev f with
+  | some v => simp [resolveField, hr]
+  | none =>
+    cases m with
+    | burn => cases f <;> simp [resolveField, hr]
+    | preserve => cases f <;> simp [resolveField, hr, h]
+
+/-- **Case 1, fields — the equality, from the witness.** Under a burn with no revival a field wipes
+    to `0`, so a field read is unchanged IFF the reader's recorded base was `0` — decided from the
+    record and the witness, no re-resolution. -/
+theorem wipe_field_unchanged_iff_recorded_zero (base : Field → Val) (f : Field) :
+    (resolveField base Mode.burn (fun _ => none) f = base f) ↔ (base f = 0) := by
+  have h : resolveField base Mode.burn (fun _ => none) f = 0 := by cases f <;> rfl
+  rw [h]; exact eq_comm
+
+/-- Sum of a window of credit deltas (value-side companion to the version dependency). -/
+def deltaSum : List Bal → Bal
+  | [] => 0
+  | d :: rest => d + deltaSum rest
+
+/-- **Case 2 — relative resolves to `base + Σdeltas`.** Over a read-free window the absolute value is
+    the base plus the sum of the credit deltas, so it is a FUNCTION of (base, delta multiset). With
+    `credit_swap_resolve` for order-insensitivity, value-equality is a dependency check over the
+    folded deltas — value-free (a re-run with the same delta sum is not a conflict) — with no absolute
+    re-resolution. -/
+theorem resolve_credits (base : Bal) (ds : List Bal) :
+    resolve base (ds.map Op.credit) = base + deltaSum ds := by
+  induction ds generalizing base with
+  | nil => simp [resolve, deltaSum]
+  | cons d rest ih =>
+    show resolve (base + d) (rest.map Op.credit) = base + (d + deltaSum rest)
+    rw [ih (base + d), Int.add_assoc]
+
+/-- **Case 2, the verdict.** Equal base and equal folded-delta sum force equal resolved value: the
+    dependency (base, Σdeltas) determines the read, so value-equality is a dependency check — no
+    absolute re-resolution, and a re-run preserving the delta sum is not a false conflict. -/
+theorem relative_value_eq_of_base_and_sum (base base' : Bal) (ds ds' : List Bal)
+    (hb : base = base') (hs : deltaSum ds = deltaSum ds') :
+    resolve base (ds.map Op.credit) = resolve base' (ds'.map Op.credit) := by
+  rw [resolve_credits, resolve_credits, hb, hs]
+
+end WitnessSide
+
 end CellStore
