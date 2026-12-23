@@ -168,6 +168,21 @@ func TestPartialDataColumnEncodingSize(t *testing.T) {
 	}
 }
 
+func TestPartialDataColumnConstructedRoundTrip(t *testing.T) {
+	sidecar := cltypes.NewPartialDataColumnSidecar(clparams.FuluVersion)
+	sidecar.Header.Append(cltypes.NewPartialDataColumnHeader())
+	encoded, err := sidecar.EncodeSSZ(nil)
+	require.NoError(t, err)
+	decoded := cltypes.NewPartialDataColumnSidecar(clparams.FuluVersion)
+	require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.FuluVersion)))
+	require.NotNil(t, decoded.GetHeader())
+	require.Zero(t, decoded.CellsPresentBitmap.Bits())
+
+	encoded, err = cltypes.NewPartialDataColumnPartsMetadata(clparams.GloasVersion).EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, cltypes.NewPartialDataColumnPartsMetadata(clparams.GloasVersion).DecodeSSZ(encoded, int(clparams.GloasVersion)))
+}
+
 func TestPartialDataColumnGroupIDGossipBytes(t *testing.T) {
 	root := common.Hash{1, 2, 3}
 	for _, tc := range []struct {

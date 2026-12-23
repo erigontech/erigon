@@ -167,6 +167,11 @@ func (h *PartialDataColumnHeader) Static() bool {
 	return false
 }
 
+// newCellsBitList returns an empty bitlist. Its encoding is the length bit alone.
+func newCellsBitList(cfg *clparams.BeaconChainConfig) *solid.BitList {
+	return solid.BitlistFromBytes([]byte{1}, int(cfg.MaxBlobCommittmentsPerBlock))
+}
+
 // PartialDataColumnSidecar holds only the cells and proofs identified by the bitmap,
 // with an optional header (only sent on eager pushes).
 //
@@ -189,7 +194,7 @@ func NewPartialDataColumnSidecar(version clparams.StateVersion) *PartialDataColu
 func (s *PartialDataColumnSidecar) init() {
 	cfg := clparams.GetBeaconConfig()
 	if s.CellsPresentBitmap == nil {
-		s.CellsPresentBitmap = solid.NewBitList(0, int(cfg.MaxBlobCommittmentsPerBlock))
+		s.CellsPresentBitmap = newCellsBitList(cfg)
 	}
 	if s.PartialColumn == nil {
 		if s.version >= clparams.GloasVersion {
@@ -313,10 +318,10 @@ func (m *PartialDataColumnPartsMetadata) SetVersion(version clparams.StateVersio
 func (m *PartialDataColumnPartsMetadata) init() {
 	cfg := clparams.GetBeaconConfig()
 	if m.Available == nil {
-		m.Available = solid.NewBitList(0, int(cfg.MaxBlobCommittmentsPerBlock))
+		m.Available = newCellsBitList(cfg)
 	}
 	if m.Requests == nil {
-		m.Requests = solid.NewBitList(0, int(cfg.MaxBlobCommittmentsPerBlock))
+		m.Requests = newCellsBitList(cfg)
 	}
 }
 

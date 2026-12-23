@@ -17,19 +17,24 @@
 package services
 
 import (
+	"math"
+
+	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto/kzg"
 )
 
-// partialVerifiers stubs the checks of a partial sidecar and counts the calls.
+// partialVerifiers stubs the KZG check of a partial sidecar and records the columns it checked.
 type partialVerifiers struct {
-	kzgValid       bool
-	kzgColumns     []uint64
-	inclusionCalls int
+	kzgValid   bool
+	kzgColumns []uint64
 }
 
 func (t *dataColumnSidecarTestSuite) stubPartialVerifiers() *partialVerifiers {
@@ -38,10 +43,7 @@ func (t *dataColumnSidecarTestSuite) stubPartialVerifiers() *partialVerifiers {
 	t.T().Cleanup(func() {
 		verifyPartialDataColumnHeaderInclusionProof, verifyPartialDataColumnSidecarKZGProofs = inclusionProof, kzgProofs
 	})
-	verifyPartialDataColumnHeaderInclusionProof = func(*cltypes.PartialDataColumnHeader) bool {
-		v.inclusionCalls++
-		return true
-	}
+	verifyPartialDataColumnHeaderInclusionProof = func(*cltypes.PartialDataColumnHeader) bool { return true }
 	verifyPartialDataColumnSidecarKZGProofs = func(_ *cltypes.PartialDataColumnSidecar, _ *solid.ListSSZ[*cltypes.KZGCommitment], columnIndex uint64) bool {
 		v.kzgColumns = append(v.kzgColumns, columnIndex)
 		return v.kzgValid
@@ -149,9 +151,81 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluKeepsValidHeaderOfR
 
 	verifiers.kzgValid = true
 	t.NoError(validate(1, cells))
-	t.NoError(validate(2, withHeader))
-	t.Equal([]uint64{0, 1, 2}, verifiers.kzgColumns)
-	t.Equal(1, verifiers.inclusionCalls, "a header equal to the validated one is not verified again")
+	t.Equal([]uint64{0, 1}, verifiers.kzgColumns)
+}
+
+func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluRepeatedHeader() {
+	t.stubPartialVerifiers()
+	header, group := t.createMockPartialHeader(testSlot)
+	encoded, err := header.EncodeSSZ(nil)
+	t.Require().NoError(err)
+	validate := func(change func(*cltypes.PartialDataColumnHeader)) error {
+		decoded := cltypes.NewPartialDataColumnHeader()
+		t.Require().NoError(decoded.DecodeSSZ(encoded, int(clparams.FuluVersion)))
+		change(decoded)
+		sidecar := cltypes.NewPartialDataColumnSidecar(clparams.FuluVersion)
+		sidecar.Header.Append(decoded)
+		return t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, group, sidecar)
+	}
+	unchanged := func(*cltypes.PartialDataColumnHeader) {}
+
+	t.NoError(validate(unchanged))
+	t.NoError(validate(unchanged))
+
+	err = validate(func(h *cltypes.PartialDataColumnHeader) { h.SignedBlockHeader.Signature[0] ^= 1 })
+	t.ErrorContains(err, "differs from the validated header")
+	t.NotErrorIs(err, ErrIgnore)
+
+	t.mockForkChoice.FinalizedCheckpointVal = solid.Checkpoint{Epoch: testEpoch - 1, Root: common.Hash{0xbb}}
+	t.mockForkChoice.Ancestors[(testEpoch-1)*testSlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: testFinalizedRoot}
+	err = validate(unchanged)
+	t.ErrorContains(err, "finalized checkpoint is not an ancestor")
+	t.NotErrorIs(err, ErrIgnore)
+}
+
+// TestValidatePartial_GloasRealCells sends one cell of a block with two blobs and checks it against the bid.
+func (t *dataColumnSidecarTestSuite) TestValidatePartial_GloasRealCells() {
+	const column = 5
+	var commitments [2]cltypes.KZGCommitment
+	var cell cltypes.Cell
+	var proof cltypes.KZGProof
+	for i := range commitments {
+		blob := goethkzg.Blob{1: byte(i + 1)}
+		commitment, err := kzg.Ctx().BlobToKZGCommitment(&blob, 0)
+		t.Require().NoError(err)
+		commitments[i] = cltypes.KZGCommitment(commitment)
+		cells, proofs, err := peerdasutils.ComputeCellsAndKZGProofs(blob[:])
+		t.Require().NoError(err)
+		cell, proof = cells[column], proofs[column]
+	}
+	t.mockSyncedData.EXPECT().Syncing().Return(false).AnyTimes()
+	t.activateGloas()
+
+	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion} {
+		if version == clparams.HezeVersion {
+			t.beaconConfig.HezeForkEpoch, t.beaconConfig.PQForkEpoch = testEpoch, math.MaxUint64
+		}
+		t.importMockGloasBlock(testBlockRoot)
+		bid := t.mockForkChoice.Blocks[testBlockRoot].Block.Body.SignedExecutionPayloadBid.Message
+		bid.BlobKzgCommitments = *solid.NewStaticListSSZ[*cltypes.KZGCommitment](4, 48)
+		bid.BlobKzgCommitments.Append(&commitments[0])
+		bid.BlobKzgCommitments.Append(&commitments[1])
+
+		sidecar := cltypes.NewPartialDataColumnSidecar(version)
+		sidecar.CellsPresentBitmap = solid.BitlistFromBytes([]byte{0b110}, 2)
+		sidecar.PartialColumn.Append(&cell)
+		sidecar.KzgProofs.Append(&proof)
+		group := cltypes.NewPartialDataColumnGroupID(version, testBlockRoot, testSlot)
+		validate := func() error {
+			return t.dataColumnSidecarService.ValidatePartial(t.T().Context(), column, group, sidecar)
+		}
+
+		t.NoError(validate())
+		bid.BlobKzgCommitments.Set(1, &commitments[0])
+		err := validate()
+		t.ErrorContains(err, "invalid kzg proofs")
+		t.NotErrorIs(err, ErrIgnore)
+	}
 }
 
 func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluDoesNotKeepHeaderOfUnknownProposer() {

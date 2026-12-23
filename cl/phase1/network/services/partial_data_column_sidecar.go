@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -43,7 +44,7 @@ func (s *dataColumnSidecarService) ValidatePartial(ctx context.Context, columnIn
 	}
 	isGloas := sidecar.Version() >= clparams.GloasVersion
 	header := sidecar.GetHeader()
-	numCells := len(sidecar.CellsPresentBitmap.GetOnIndices())
+	numCells := utils.BitsOnCount(sidecar.CellsPresentBitmap.Bytes()) - 1 // without the length bit
 
 	// [REJECT] The message contains at least one cell or, in Fulu, a header.
 	if numCells == 0 && (isGloas || header == nil) {
@@ -109,19 +110,19 @@ func (s *dataColumnSidecarService) partialGloasCommitments(groupID *cltypes.Part
 // partialFuluCommitments returns the commitments of the block's validated header: the one in the message, or without
 // one the one seen earlier on any subnet.
 func (s *dataColumnSidecarService) partialFuluCommitments(ctx context.Context, blockRoot common.Hash, header *cltypes.PartialDataColumnHeader, version clparams.StateVersion) (*solid.ListSSZ[*cltypes.KZGCommitment], error) {
-	validated, ok := s.partialHeaders.Get(blockRoot)
-	if !ok {
+	validated, seen := s.partialHeaders.Get(blockRoot)
+	if header == nil {
 		// [IGNORE] A valid corresponding header has been seen.
-		if header == nil {
+		if !seen {
 			return nil, ErrIgnore
 		}
-		if err := s.validatePartialHeader(ctx, blockRoot, header, version); err != nil {
+		// The slot rules depend on the time, so they apply again to a header validated earlier.
+		if _, _, err := s.checkFuluHeaderSlot(validated.SignedBlockHeader.Header.Slot); err != nil {
 			return nil, err
 		}
-		s.partialHeaders.Add(blockRoot, header)
-		return header.KzgCommitments, nil
+		return validated.KzgCommitments, nil
 	}
-	if header != nil {
+	if seen {
 		// [REJECT] The header equals the previously validated header of this block.
 		same, err := equalPartialHeaders(validated, header)
 		if err != nil {
@@ -131,11 +132,12 @@ func (s *dataColumnSidecarService) partialFuluCommitments(ctx context.Context, b
 			return nil, errors.New("partial data column header differs from the validated header of its block")
 		}
 	}
-	// The slot rules depend on the time, so they apply again to a header validated earlier.
-	if _, _, err := s.checkFuluHeaderSlot(validated.SignedBlockHeader.Header.Slot); err != nil {
+	// A header seen before is validated again, as finality may have moved to another branch.
+	if err := s.validatePartialHeader(ctx, blockRoot, header, version); err != nil {
 		return nil, err
 	}
-	return validated.KzgCommitments, nil
+	s.partialHeaders.Add(blockRoot, header)
+	return header.KzgCommitments, nil
 }
 
 func equalPartialHeaders(a, b *cltypes.PartialDataColumnHeader) (bool, error) {
