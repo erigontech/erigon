@@ -159,6 +159,21 @@ Entities: offer/manifest, file, archive.
 Status: Lean has the teardown order (`Lookup.Teardown`) and the offer rules. No
 model checks the ordering against interleavings.
 
+The two halves of "can be honoured" are carried in different places and the
+join is not formal. Lean's `Reclamation.honest` is `advertised → held`, keyed by
+span, and a span has no bytes — so a node holding its own bytes under a name
+the fleet agreed differently satisfies it. "Named, verified bytes" is the other
+half, and `spec/tla/PartialSpanReplacement.tla` is what carries it: a name whose
+settled bytes this node does not have is undeliverable however honestly it
+holds something. Lean cannot state that condition at all at its current
+granularity, which is a gap in the formalisation and not in the property.
+
+One word does three jobs across the two. `Reclamation.withdraw` drops a span
+from the advertisement and keeps the bytes, which is structurally the model's
+`Withhold`. `Reacquisition.withdrawn` is the retention exit. The model's
+`Withhold` is the deliverability refusal. Only the first two are Lean's, and
+they are not the same act.
+
 ### P4 — Holding is not reading
 
 Retention bounds what a node **holds**. It never bounds what the node can
@@ -191,8 +206,30 @@ Entities: the node tip against the chain head, range, producer, offer — four,
 which makes this the hardest to keep checkable. It almost certainly has to be split before it can be modelled,
 and the split is itself a design decision.
 
-Status: unclaimed. This is the property the soak is currently testing by brute
-force.
+Status: partly modelled. `spec/tla/PartialSpanReplacement.tla` is the first
+slice of the split this property asks for, and it is the half about what the
+node claims: range and offer, with settlement standing in for the fleet's view.
+A cut name, what replaces it, and which of the two constructs that can answer a
+losing copy applies. The other half — coverage ending where the node reports it
+ends — keeps the node tip against the chain head and the producer, and is still
+unmodelled. So "the node claims no range it cannot serve" has a model and
+"coverage ends where the node says" does not.
+
+What that slice found, which no reading of the code had: the two answers to a
+losing copy are not peers. A fetch replaces one file; an unwind is a construct
+above it, taken against a block target, and the fetches inside it build the
+checkpoint its replay starts from rather than replacing anything. Re-executing
+fixes what the data is and never how this node tiles it, so the replay cannot
+close a tiling difference at all.
+
+Two gaps between that model and the code remain open, both recorded rather than
+worked around. The code routes nothing: every undeliverable name goes to the
+fetch arm. And it could not route as the model does even if it tried — the
+model knows at replacement time whether a difference is merge-only, while the
+only thing that can tell is `validateStagedBatch`, which runs after the fetch.
+So in the code the cheap arm is also the probe, and the model does not say so.
+
+The rest of the property is still what the soak tests by brute force.
 
 ### P6 — The governed set tracks the prune point, and a gap stays owed
 
