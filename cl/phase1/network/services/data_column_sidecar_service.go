@@ -453,15 +453,21 @@ func (s *dataColumnSidecarService) storeFuluSidecar(seenKey seenSidecarKey, bloc
 // on a subscribed subnet. An archive node also stores columns outside custody until it can recover, or has recovered,
 // the blobs.
 func (s *dataColumnSidecarService) shouldStore(slot uint64, blockRoot common.Hash, index uint64) (bool, error) {
+	inCustody, err := s.isCustodyColumn(index)
+	if err != nil || inCustody {
+		return inCustody, err
+	}
 	peerDas := s.forkChoice.GetPeerDas()
-	myCustodyColumns, err := peerDas.StateReader().GetMyCustodyColumns()
+	return peerDas.IsArchivedMode() && !peerDas.IsColumnOverHalf(slot, blockRoot) && !peerDas.IsBlobAlreadyRecovered(blockRoot), nil
+}
+
+func (s *dataColumnSidecarService) isCustodyColumn(index uint64) (bool, error) {
+	myCustodyColumns, err := s.forkChoice.GetPeerDas().StateReader().GetMyCustodyColumns()
 	if err != nil {
 		return false, fmt.Errorf("%w: failed to get my custody columns: %w", ErrIgnore, err)
 	}
-	if _, inCustody := myCustodyColumns[index]; inCustody {
-		return true, nil
-	}
-	return peerDas.IsArchivedMode() && !peerDas.IsColumnOverHalf(slot, blockRoot) && !peerDas.IsBlobAlreadyRecovered(blockRoot), nil
+	_, inCustody := myCustodyColumns[index]
+	return inCustody, nil
 }
 
 // PublishColumns marks each sidecar of one block as seen and publishes it on its subnet, unless the sidecar was seen
@@ -576,11 +582,6 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 		return ErrIgnore
 	}
 
-	store, err := s.shouldStore(slot, blockRoot, msg.Index)
-	if err != nil {
-		return err
-	}
-
 	// [IGNORE] A valid block for the sidecar's slot has been seen.
 	// Only checks recent blocks in forkChoice memory - older blocks don't need sidecar validation.
 	block, ok, notImportable := s.lookupBlock(slot, blockRoot)
@@ -589,7 +590,15 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 		if s.forkChoice.IsBlockInvalid(blockRoot) {
 			return fmt.Errorf("%w: block %v failed validation", errInvalidGloasSidecar, blockRoot)
 		}
-		if !store || notImportable {
+		if notImportable {
+			return ErrIgnore
+		}
+		// The block root is not authenticated yet, so this must not read storage for it.
+		inCustody, err := s.isCustodyColumn(msg.Index)
+		if err != nil {
+			return err
+		}
+		if !inCustody && !s.forkChoice.GetPeerDas().IsArchivedMode() {
 			return ErrIgnore
 		}
 		return errGloasSidecarBlockUnavailable
@@ -630,12 +639,17 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 		return fmt.Errorf("%w: invalid kzg proofs for data column sidecar", errInvalidGloasSidecar)
 	}
 
-	return s.storeGloasSidecar(ctx, msg, store)
+	return s.storeGloasSidecar(ctx, msg)
 }
 
-// storeGloasSidecar claims a validated sidecar as seen, then writes it, or only emits its event if store is false.
-func (s *dataColumnSidecarService) storeGloasSidecar(ctx context.Context, msg *cltypes.DataColumnSidecar, store bool) error {
+// storeGloasSidecar claims a validated sidecar as seen, then writes it, or only emits its event if the node does not
+// store the column.
+func (s *dataColumnSidecarService) storeGloasSidecar(ctx context.Context, msg *cltypes.DataColumnSidecar) error {
 	slot, blockRoot := msg.Slot, msg.BeaconBlockRoot
+	store, err := s.shouldStore(slot, blockRoot, msg.Index)
+	if err != nil {
+		return err
+	}
 	// Another writer may have claimed the key during validation.
 	release, claimed := s.seenGloas.claim(seenGloasSidecarKey{beaconBlockRoot: blockRoot, index: msg.Index})
 	if !claimed {
@@ -780,10 +794,7 @@ func (s *dataColumnSidecarService) tryProcessPendingGloasSidecar(
 		if s.relaysLeft <= len(s.relayDeadlines) {
 			return pendingJobKeep
 		}
-		var store bool
-		if store, err = s.shouldStore(sidecar.Slot, sidecar.BeaconBlockRoot, sidecar.Index); err == nil {
-			err = s.storeGloasSidecar(ctx, sidecar, store)
-		}
+		err = s.storeGloasSidecar(ctx, sidecar)
 	} else {
 		// Subnet validation already ran before queue admission.
 		err = s.processGloasMessage(ctx, nil, sidecar, true)
