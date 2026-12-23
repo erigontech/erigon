@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/chain"
 )
 
@@ -84,7 +85,8 @@ func BenchmarkFrameTransactionValidateArbitrary(b *testing.B) {
 			if mixed {
 				tx, _ = signedFrameTransaction(b, nil)
 				hash := tx.SigningHash(nil)
-				copy(tx.Frames[0].Data[32:64], hash[:])
+				// The message is the trailing 32 bytes of the length-prefixed claim.
+				copy(tx.Frames[0].Data[StdClaimLen-length.Hash:StdClaimLen], hash[:])
 			}
 			proof := (FrameClaim{Key: common.Hash{1}}).ProofFrame(make([]byte, 128<<10), 10_000)
 			tx.Frames = append([]Frame{proof}, tx.Frames...)
