@@ -469,18 +469,18 @@ func TestFramePrestateTracerRollback(t *testing.T) {
 		name             string
 		frames           []types.Frame
 		wantChildBalance uint64
-		wantChildDeleted bool
 	}{
-		{name: "no revert", frames: []types.Frame{selfdestruct}, wantChildDeleted: true},
-		{name: "separate frame reverts before selfdestruct", frames: []types.Frame{fail, selfdestruct}, wantChildDeleted: true},
-		{name: "selfdestruct survives a later frame revert", frames: []types.Frame{selfdestruct, fail}, wantChildDeleted: true},
+		// EIP-4758 SENDALL never deletes: the child keeps its code and nonce in
+		// every case; only its balance differs by whether the send was rolled back.
+		{name: "no revert", frames: []types.Frame{selfdestruct}},
+		{name: "separate frame reverts before selfdestruct", frames: []types.Frame{fail, selfdestruct}},
+		{name: "selfdestruct survives a later frame revert", frames: []types.Frame{selfdestruct, fail}},
 		{
 			name: "earlier frame catches an inner revert",
 			frames: []types.Frame{
 				{Mode: types.FrameSender, Target: &revertCatcher, Limits: mdgas.MdGas{Execution: 20_000}},
 				selfdestruct,
 			},
-			wantChildDeleted: true,
 		},
 		{
 			name: "enclosing call reverts selfdestruct",
@@ -507,10 +507,6 @@ func TestFramePrestateTracerRollback(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, uint256.Int{tc.wantChildBalance}, balance)
 			require.NotContains(t, diff.Pre, child)
-			if tc.wantChildDeleted {
-				require.NotContains(t, diff.Post, child)
-				return
-			}
 			require.Contains(t, diff.Post, child)
 			account := diff.Post[child]
 			require.Equal(t, uint256.Int{tc.wantChildBalance}, uint256.Int(account.Balance))
@@ -540,9 +536,10 @@ func TestFramePrestateTracerSelfdestructToSelf(t *testing.T) {
 	require.Contains(t, diff.Post, child)
 	account := diff.Post[child]
 	require.Equal(t, uint256.Int{7}, uint256.Int(account.Balance))
-	require.Empty(t, account.Code)
-	require.Zero(t, account.Nonce)
-	require.Empty(t, account.Storage)
+	// EIP-4758 SENDALL sends to self (balance unchanged) and keeps the contract.
+	require.Equal(t, hexutil.Bytes(runtime), account.Code)
+	require.EqualValues(t, 1, account.Nonce)
+	require.Equal(t, map[common.Hash]common.Hash{{}: common.HexToHash("0x1")}, account.Storage)
 }
 
 func traceParityFrame(t *testing.T, evm *vm.EVM, tx *types.FrameTransaction, traceVM bool) (*TraceCallResult, *types.Receipt) {

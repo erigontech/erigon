@@ -959,7 +959,7 @@ func TestCreateAccessListEcrecoverWarmGas(t *testing.T) {
 	copy(input[64:], signature[:64])
 	contract := common.HexToAddress("0x1000")
 	precompile := common.HexToAddress("0x01")
-	for _, forwardedGas := range []uint64{3_200, 6_099} {
+	for _, forwardedGas := range []uint64{3_000, 5_899} {
 		t.Run(fmt.Sprint(forwardedGas), func(t *testing.T) {
 			code := hexutil.Bytes(program.New().Mstore(input, 0).
 				StaticCall(uint256.NewInt(forwardedGas), precompile, 0, 128, 32, 32).
