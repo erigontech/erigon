@@ -21,6 +21,7 @@ package trie
 
 import (
 	"bytes"
+	"sync"
 
 	keccak "github.com/erigontech/fastkeccak"
 
@@ -36,16 +37,19 @@ const maxListIndexBytes = 9
 // A chunk of leaves is encoded and then hashed in one keccak.SumMany256 call, so a four-lane
 // kernel hashes four leaves per permutation. It ends at listChunk leaves, or past listChunkBytes
 // at the next multiple of the lane count, so that large leaves leave no lane empty. A leaf of
-// listOwnLeafBytes or more keeps its buffer and the next leaf starts a new one: growing one
+// listOwnLeafBytes or more keeps its buffer and the next leaf takes another one: growing one
 // shared buffer to the byte bound would allocate about twice the chunk.
 const (
 	listChunk        = 64
-	listChunkBytes   = 4 << 20
+	listChunkBytes   = 2 << 20
 	listOwnLeafBytes = 32 << 10
 )
 
 // maxLeafHeader is the list prefix, the compact key as an RLP string, and the value's prefix.
 const maxLeafHeader = 9 + (1 + maxListIndexBytes + 1) + 9
+
+// listBufs holds the leaf buffers of one DeriveListRoot call.
+var listBufs = sync.Pool{New: func() any { return &[]*bytes.Buffer{new(bytes.Buffer)} }}
 
 type listKey struct {
 	n   int
@@ -92,7 +96,12 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 	var hashes [listChunk][32]byte
 	var h listHasher
 	var header [maxLeafHeader]byte
-	var buf bytes.Buffer
+	pooled := listBufs.Get().(*[]*bytes.Buffer)
+	bufs := *pooled
+	defer func() {
+		*pooled = bufs
+		listBufs.Put(pooled)
+	}()
 	lanes := keccak.SumManyLanes()
 	keys[0].set(listIndex(0, size))
 	depths[0] = -1
@@ -106,13 +115,15 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 			}
 		}
 
-		buf.Reset()
+		cur := 0
+		bufs[0].Reset()
 		n, chunkBytes := 0, 0
 		for n < maxN && (chunkBytes < listChunkBytes || n%lanes != 0) {
 			// The header depends on the value, so it is written into a gap left before the value.
+			buf := bufs[cur]
 			start := buf.Len()
 			buf.Write(header[:])
-			encodeIndex(listIndex(first+n, size), &buf)
+			encodeIndex(listIndex(first+n, size), buf)
 			leaf := buf.Bytes()[start:]
 			value := leaf[maxLeafHeader:]
 			compact := nibbles.HexToCompactInto(h.keyBuf[:0], keys[n].hex[max(depths[n], depths[n+1])+1:keys[n].n])
@@ -125,7 +136,10 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 			leaf = leaf[maxLeafHeader-headerLen:]
 			copy(leaf, header[:headerLen])
 			if len(leaf) >= listOwnLeafBytes {
-				buf = bytes.Buffer{}
+				if cur++; cur == len(bufs) {
+					bufs = append(bufs, new(bytes.Buffer))
+				}
+				bufs[cur].Reset()
 			}
 			leaves[n] = leaf
 			chunkBytes += len(leaf)

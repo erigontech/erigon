@@ -64,7 +64,9 @@ func TestDeriveListRootLargeItemsAllocation(t *testing.T) {
 		values[i] = bytes.Repeat([]byte{byte(i + 1)}, itemLen)
 	}
 	encode := func(i int, w *bytes.Buffer) { w.Write(values[i]) }
-	DeriveListRoot(n, encode)
+	// Two collections empty the buffer pool, so the call allocates every buffer it needs.
+	runtime.GC()
+	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	DeriveListRoot(n, encode)
