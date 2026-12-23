@@ -37,8 +37,18 @@ import (
 // Frames enter their targets directly, without executing an entry-point contract.
 var FrameEntryPoint = accounts.InternAddress(common.HexToAddress("0xaa"))
 
-// First four bytes of keccak256("setDelegate(address)"). The address follows unpadded.
-const setDelegateSelector = "\xca\x5e\xb5\xe1"
+// EIP-8141 default-code operation selectors. The first calldata byte of a
+// SENDER frame to a default-code account selects the operation; the operand
+// follows unpadded.
+const (
+	setDelegateSelector = "\x00"
+	setKeySelector      = "\x01"
+	vouchSelector       = "\x02"
+)
+
+// DEFAULT_ACCOUNT: a keyed account is an ECDSA-disabled delegation to this
+// address, which runs the protocol default code instead of a wallet.
+var frameDefaultAccount = accounts.InternAddress(common.HexToAddress("0x8141"))
 
 var ErrFrameContext = errors.New("opcode requires a frame transaction")
 
@@ -269,7 +279,9 @@ func (evm *EVM) setFrameDelegate(sender accounts.Address, data []byte, gas uint6
 	ctx := evm.FrameContext
 	// Installing the first wallet permanently disables the sender's original key.
 	// Even with prior execution approval, that key must have signed this transaction.
-	if delegate == (common.Address{}) || !ctx.HasSecp256k1TransactionSignature(sender.Value()) {
+	// The default-account indicator is reserved for set-key, not set-delegate.
+	if delegate == (common.Address{}) || delegate == frameDefaultAccount.Value() ||
+		!ctx.HasSecp256k1TransactionSignature(sender.Value()) {
 		return gas, ErrExecutionReverted
 	}
 	empty, err := evm.intraBlockState.Empty(sender)
