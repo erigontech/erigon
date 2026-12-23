@@ -103,6 +103,12 @@ func TestForkGraphPrunesInvalidBlockBadBlocks(t *testing.T) {
 	require.False(t, graph.IsPayloadProcessed(rootC), "a failed state transition is not a verdict on the payload")
 	require.True(t, graph.FailedStateTransition(rootC))
 
+	graph.MarkHeaderAsInvalid(rootC)
+	require.True(t, graph.IsPayloadProcessed(rootC))
+	require.True(t, graph.FailedStateTransition(rootC), "a verdict on the payload does not undo a failed state transition")
+	_, status, _ = graph.AddChainSegment(blockC, true)
+	require.Equal(t, InvalidBlock, status)
+
 	require.NoError(t, graph.Prune(blockC.Block.Slot))
 	require.Equal(t, 1, countSyncMap(&disk.badBlocks),
 		"a prune at the block's own slot must not drop it")
