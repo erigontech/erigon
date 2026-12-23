@@ -24,9 +24,9 @@ import (
 
 	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -82,7 +82,7 @@ func provideTxnsAsync(ctx context.Context, pool *TxPool, opts ...txnprovider.Pro
 
 func TestSelectFlushedTransactionsWithoutDatabaseReader(t *testing.T) {
 	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
-	readers := semaphore.NewWeighted(1)
+	readers := concurrent.NewSemaphore(1)
 	opts := mdbx.New(dbcfg.TxPoolDB, log.New()).RoTxsLimiter(readers)
 	pool.poolDB = mdbxtest.InMem(t, opts, t.TempDir()).MustOpen()
 	t.Cleanup(pool.poolDB.Close)
@@ -106,8 +106,8 @@ func TestSelectFlushedTransactionsWithoutDatabaseReader(t *testing.T) {
 	}
 
 	// Both callers must be able to select from the pool while all reader slots are in use.
-	require.NoError(t, readers.Acquire(ctx, 1))
-	defer readers.Release(1)
+	require.NoError(t, readers.Acquire(ctx))
+	defer readers.Release()
 	ctx = kv.WithNonBlockingAcquire(ctx)
 	txns, err := pool.ProvideTxns(ctx, txnprovider.WithAvailableRlpSpace(len(wantRlp[0])))
 	require.NoError(t, err)

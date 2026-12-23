@@ -18,7 +18,6 @@ package caplin1
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -202,23 +201,27 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	var networkConfig *clparams.NetworkConfig
 	var beaconConfig *clparams.BeaconChainConfig
 
-	var err error
-
-	var genesisState *state.CachingBeaconState
-	var genesisDb genesisdb.GenesisDB
-
-	if config.IsDevnet() {
+	isDevnet := config.IsDevnet()
+	if isDevnet {
 		config.NetworkId = clparams.CustomNetwork // Force custom network
-		if config.HaveInvalidDevnetParams() {
-			return errors.New("devnet config and genesis state paths must be set together")
-		}
-		customBeaconCfg, customNetworkCfg, err := clparams.CustomConfig(config.CustomConfigPath)
+		var err error
+		beaconConfig, networkConfig, err = config.LoadDevnetConfig()
 		if err != nil {
 			return err
 		}
-		beaconConfig = &customBeaconCfg
-		networkConfig = &customNetworkCfg
-		genesisDb = genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
+	} else {
+		if _, ok := clparams.BeaconConfigs[config.NetworkId]; !ok {
+			return fmt.Errorf("unknown Caplin network ID: %d", config.NetworkId)
+		}
+		networkConfig, beaconConfig = clparams.GetConfigsByNetwork(config.NetworkId)
+		if err := beaconConfig.CheckForkSupport(); err != nil {
+			return err
+		}
+	}
+
+	genesisDb := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
+	var genesisState *state.CachingBeaconState
+	if isDevnet {
 		stateBytes, err := os.ReadFile(config.CustomGenesisStatePath)
 		if err != nil {
 			return fmt.Errorf("could not read provided genesis state file: %w", err)
@@ -252,9 +255,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			}
 		}
 	} else {
-		networkConfig, beaconConfig = clparams.GetConfigsByNetwork(config.NetworkId)
-		genesisDb = genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
-
 		isGenesisDBInitialized, err := genesisDb.IsInitialized()
 		if err != nil {
 			return err
@@ -353,7 +353,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 	logger := log.New("app", "caplin")
 
-	config.NetworkId = clparams.CustomNetwork // Force custom network
 	freezeCfg := ethconfig.Defaults.Snapshot
 	freezeCfg.ChainName = beaconConfig.ConfigName
 	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
@@ -397,6 +396,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		logger.Error("Could not create forkchoice", "err", err)
 		return err
+	}
+	if config.AcceptAttesterSlashings {
+		forkChoice.AcceptAttesterSlashings()
 	}
 	if config.EnableFastConfirmation {
 		forkChoice.EnableFastConfirmation(state.CurrentJustifiedCheckpoint())
@@ -576,7 +578,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			}
 		}
 	}
-	go runForkChoiceClock(ctx, forkChoice.OnTick, onFastConfirmation)
+	go runForkChoiceClock(ctx, ethClock, beaconConfig, forkChoice.OnTick, onFastConfirmation)
 
 	logger.Info("Started Ethereum 2.0 Gossip Service")
 

@@ -47,7 +47,37 @@ func TestValidateExecutionPayloadEnvelopeVersion(t *testing.T) {
 	require.NoError(t, ValidateExecutionPayloadEnvelopeVersion(clparams.GloasVersion))
 	require.NoError(t, ValidateExecutionPayloadEnvelopeVersion(clparams.HezeVersion))
 	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.FuluVersion))
+	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.PQVersion))
 	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.StateVersion(255)))
+}
+
+func TestExecutionPayloadEnvelopeDecodeRejectsUnimplementedVersions(t *testing.T) {
+	envelope := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, version := range []int{-1, int(clparams.PQVersion), int(clparams.PQVersion) + 1, 256 + int(clparams.GloasVersion)} {
+		decoded := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+		want := fmt.Sprintf("unsupported execution payload envelope consensus version %d", version)
+		require.EqualError(t, decoded.DecodeSSZ(encoded, version), want)
+		require.EqualError(t, decoded.DecodeSSZStrict(encoded, version), want)
+	}
+}
+
+func TestUnsignedEnvelopeRejectsHezeBytesAsPQ(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	encoded, err := NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion).EncodeSSZ(nil)
+	require.NoError(t, err)
+	for name, decode := range map[string]func(*ExecutionPayloadEnvelope, []byte, int) error{
+		"DecodeSSZ":       (*ExecutionPayloadEnvelope).DecodeSSZ,
+		"DecodeSSZStrict": (*ExecutionPayloadEnvelope).DecodeSSZStrict,
+	} {
+		t.Run(name, func(t *testing.T) {
+			decoded := NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion)
+			require.NoError(t, decode(decoded, encoded, int(clparams.HezeVersion)))
+			require.EqualError(t, decode(decoded, encoded, int(clparams.PQVersion)), "unsupported execution payload envelope consensus version 9")
+			require.Equal(t, clparams.HezeVersion, decoded.Payload.Version())
+		})
+	}
 }
 
 func TestValidateExecutionPayloadEnvelopeBuilderIndex(t *testing.T) {

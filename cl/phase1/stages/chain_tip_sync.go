@@ -20,6 +20,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -181,6 +182,16 @@ func waitForExecutionEngineToBeFinished(ctx context.Context, cfg *Cfg) (ready bo
 
 	// Loop to check the readiness status
 	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		ready, err := cfg.executionClient.Ready(ctx)
+		if err != nil {
+			return false, err
+		}
+		if ready {
+			return true, nil
+		}
 		select {
 		case <-ctx.Done():
 			// Context canceled or timed out
@@ -189,17 +200,6 @@ func waitForExecutionEngineToBeFinished(ctx context.Context, cfg *Cfg) (ready bo
 			// Timeout reached without the execution engine being ready
 			return false, nil
 		case <-readyInterval.C:
-			// Check the readiness of the execution engine
-			ready, err := cfg.executionClient.Ready(ctx)
-			if err != nil {
-				return false, err
-			}
-			if !ready {
-				// If not ready, continue checking in the next interval
-				continue
-			}
-			// Execution engine is ready
-			return true, nil
 		}
 	}
 }
@@ -1043,28 +1043,19 @@ func parentEnvelopeNeedsRecovery(child, parent *cltypes.SignedBeaconBlock, store
 }
 
 // fetchParentEnvelopes batch-fetches execution payload envelopes for the given roots into envelopes.
-// It retries until all envelopes are obtained or the context is cancelled.
 func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, validate network.EnvelopeValidator) {
 	remaining := network.FilterReceived(roots, envelopes)
-
-	const maxAttempts = 10
-	for attempt := 0; attempt < maxAttempts && len(remaining) > 0; attempt++ {
-		if ctx.Err() != nil {
-			return
-		}
-		result, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, remaining, validate, nil)
-		for root, envelope := range result {
-			if _, stored := envelopes[root]; !stored {
-				envelopes[root] = envelope
-			}
-		}
-		if err != nil {
-			log.Debug("[chainTipSync] envelope fetch attempt failed", "err", err, "attempt", attempt+1, "remaining", len(remaining))
-		}
-		remaining = network.FilterReceived(remaining, envelopes)
+	if len(remaining) == 0 {
+		return
 	}
-	if len(remaining) > 0 {
-		log.Debug("[chainTipSync] some parent envelopes still missing after retries", "missing", len(remaining))
+	result, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, remaining, validate, nil)
+	for root, envelope := range result {
+		if _, stored := envelopes[root]; !stored {
+			envelopes[root] = envelope
+		}
+	}
+	if missing := len(network.FilterReceived(remaining, envelopes)); missing > 0 {
+		log.Debug("[chainTipSync] some parent envelopes still missing", "missing", missing, "err", err)
 	}
 }
 
@@ -1126,6 +1117,9 @@ func storedParentReplayRoots(
 
 // recoverMissingEnvelopes incrementally scans from the selected head for missing FULL-block envelopes.
 func recoverMissingEnvelopes(ctx context.Context, cfg *Cfg) {
+	if cfg.gloasEnvelopeRecoveryBusy.Load() {
+		return
+	}
 	headRoot, err := gloasVerificationHeadRoot(cfg.forkChoice)
 	if err != nil || headRoot == (common.Hash{}) {
 		return
@@ -1155,7 +1149,7 @@ func recoverMissingEnvelopes(ctx context.Context, cfg *Cfg) {
 		},
 	)
 	if removed := pendingBeforePrune - len(cfg.gloasEnvelopeRecoveryPending); removed > 0 {
-		log.Debug("[chainTipSync] envelope recovery: released roots absent from fork choice", "count", removed)
+		log.Debug("[chainTipSync] envelope recovery: released resolved or pruned roots", "count", removed)
 	}
 	var directExtensionParent common.Hash
 	if cfg.gloasEnvelopeRecoveryHead != (common.Hash{}) && cfg.gloasEnvelopeRecoveryHead != headRoot {
@@ -1205,8 +1199,17 @@ func recoverMissingEnvelopes(ctx context.Context, cfg *Cfg) {
 	missingRoots := nextGloasEnvelopeRecoveryBatch(cfg)
 	if len(missingRoots) > 0 {
 		log.Info("[chainTipSync] envelope recovery: fetching missing envelopes", "count", len(missingRoots))
-		fetchAndApplyEnvelopes(ctx, ctx, cfg, missingRoots)
 		finishGloasEnvelopeRecoveryBatch(cfg, missingRoots, isResolved)
+		cfg.gloasEnvelopeRecoveryBusy.Store(true)
+		go func() {
+			defer cfg.gloasEnvelopeRecoveryBusy.Store(false)
+			defer func() {
+				if r := recover(); r != nil {
+					log.Error("[chainTipSync] envelope recovery: panic", "err", r, "stack", dbg.Stack())
+				}
+			}()
+			fetchAndApplyEnvelopes(ctx, ctx, cfg, missingRoots)
+		}()
 	}
 	advanceGloasEnvelopeRecoveryCursor(cfg, scanRoot, completedScan)
 }

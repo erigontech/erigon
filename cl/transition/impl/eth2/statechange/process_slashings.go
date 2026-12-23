@@ -24,10 +24,14 @@ import (
 )
 
 func ProcessSlashings(s abstract.BeaconState) error {
+	return processSlashings(s, epochCandidates(s))
+}
+
+func processSlashings(s abstract.BeaconState, candidates validatorBitmap) error {
 	defer monitor.ObserveElaspedTime(monitor.ProcessSlashingsTime).End()
 	if s.Version().AfterOrEqual(clparams.ElectraVersion) {
 		// Switch to Electra slashing
-		return processSlashingsElectra(s)
+		return processSlashingsElectra(s, candidates)
 	}
 
 	epoch := state.Epoch(s)
@@ -39,7 +43,7 @@ func ProcessSlashings(s abstract.BeaconState) error {
 	slashing := min(totalBalance, state.GetTotalSlashingAmount(s)*s.BeaconConfig().GetProportionalSlashingMultiplier(s.Version()))
 	beaconConfig := s.BeaconConfig()
 	// Apply penalties to validators who have been slashed and reached the withdrawable epoch
-	for i, validator := range s.ValidatorSet().All(0, s.ValidatorSet().Length()) {
+	for i, validator := range candidates.all(s) {
 		if !validator.Slashed() || epoch+beaconConfig.EpochsPerSlashingsVector/2 != validator.WithdrawableEpoch() {
 			continue
 		}
@@ -57,7 +61,7 @@ func ProcessSlashings(s abstract.BeaconState) error {
 	return nil
 }
 
-func processSlashingsElectra(s abstract.BeaconState) error {
+func processSlashingsElectra(s abstract.BeaconState, candidates validatorBitmap) error {
 	// see: https://github.com/ethereum/consensus-specs/blob/dev/specs/electra/beacon-chain.md#modified-process_slashings
 	epoch := state.Epoch(s)
 	totalBalance := s.GetTotalActiveBalance()
@@ -68,7 +72,7 @@ func processSlashingsElectra(s abstract.BeaconState) error {
 	cfg := s.BeaconConfig()
 	increment := cfg.EffectiveBalanceIncrement
 	penaltyPerEffectiveBalanceIncr := adjustTotalSlashingBalance / (totalBalance / increment)
-	for i, v := range s.ValidatorSet().All(0, s.ValidatorSet().Length()) {
+	for i, v := range candidates.all(s) {
 		if !v.Slashed() || epoch+cfg.EpochsPerSlashingsVector/2 != v.WithdrawableEpoch() {
 			continue
 		}

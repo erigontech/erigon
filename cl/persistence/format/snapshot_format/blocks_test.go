@@ -21,6 +21,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"encoding/json"
+	"strconv"
 	"testing"
 	"testing/iotest"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format/getters"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/types"
@@ -122,6 +124,38 @@ func TestBlockSnapshotEncoding(t *testing.T) {
 		}
 		require.Equal(t, hash3, hash2)
 	}
+}
+
+func TestReadBlockFromSnapshotFetchesBodyOnce(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.DenebVersion)
+	require.NoError(t, utils.DecodeSSZSnappy(block, denebBlockSSZSnappy, int(clparams.DenebVersion)))
+	frame := writeBlockFrame(t, block)
+	payload := block.Block.Body.ExecutionPayload
+	body := payload.Body()
+	require.NotEmpty(t, body.Transactions)
+	require.NotEmpty(t, body.Withdrawals)
+	engine := &countingBodyFetcher{hash: payload.BlockHash, body: body}
+	reader := getters.NewExecutionEngineReader(t.Context(), engine)
+	reader.SetBeaconChainConfig(cfg)
+
+	for i := 1; i <= 2; i++ {
+		got, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, cfg)
+		require.NoError(t, err)
+		require.Equal(t, body, got.Block.Body.ExecutionPayload.Body())
+		require.Equal(t, i, engine.calls)
+	}
+
+	engine.body = nil
+	_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, cfg)
+	require.ErrorIs(t, err, snapshot_format.ErrExecutionBodyNotFound)
+	require.Equal(t, 3, engine.calls)
+
+	reader.CacheBody(payload.BlockNumber, payload.BlockHash, body.Transactions, body.Withdrawals)
+	got, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, cfg)
+	require.NoError(t, err)
+	require.Equal(t, body, got.Block.Body.ExecutionPayload.Body())
+	require.Equal(t, 3, engine.calls)
 }
 
 func TestSnapshotBlockJSONBeforeBellatrix(t *testing.T) {
@@ -219,15 +253,19 @@ func TestPreMergeBellatrixBlockSkipsExecutionLookup(t *testing.T) {
 func TestBlockReadersRejectUnsupportedVersion(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-	frame := writeBlockFrame(t, block)
-	frame[0] = byte(clparams.HighestStateVersion + 1)
+	for _, version := range []clparams.StateVersion{clparams.PQVersion, clparams.PQVersion + 1} {
+		t.Run(strconv.Itoa(int(version)), func(t *testing.T) {
+			frame := writeBlockFrame(t, block)
+			frame[0] = byte(version)
 
-	_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), nil, cfg)
-	require.ErrorContains(t, err, "unsupported snapshot block version")
-	_, _, _, err = snapshot_format.ReadBlockHeaderFromSnapshotWithExecutionData(bytes.NewReader(frame), cfg)
-	require.ErrorContains(t, err, "unsupported snapshot block version")
-	_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshotForIntegrity(bytes.NewReader(frame), cfg)
-	require.ErrorContains(t, err, "unsupported snapshot block version")
+			_, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), nil, cfg)
+			require.ErrorContains(t, err, "unsupported snapshot block version")
+			_, _, _, err = snapshot_format.ReadBlockHeaderFromSnapshotWithExecutionData(bytes.NewReader(frame), cfg)
+			require.ErrorContains(t, err, "unsupported snapshot block version")
+			_, err = snapshot_format.ReadBeaconBlockBodyFromSnapshotForIntegrity(bytes.NewReader(frame), cfg)
+			require.ErrorContains(t, err, "unsupported snapshot block version")
+		})
+	}
 }
 
 func TestIntegrityBlockReadersRejectNonCanonicalSSZ(t *testing.T) {
@@ -285,7 +323,7 @@ func TestOrdinaryBlockReadersAcceptNonCanonicalSSZ(t *testing.T) {
 	}
 }
 
-func writeBlockFrame(t *testing.T, block *cltypes.SignedBeaconBlock) []byte {
+func writeBlockFrame(t testing.TB, block *cltypes.SignedBeaconBlock) []byte {
 	t.Helper()
 	var raw bytes.Buffer
 	_, err := snapshot_format.WriteBlockForSnapshot(&raw, block, nil)

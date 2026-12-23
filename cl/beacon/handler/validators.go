@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
@@ -366,7 +367,7 @@ func (a *ApiHandler) writeValidatorsResponse(
 		responseValidators(w, filterIndicies, statusFilters, stateEpoch, balances, validatorSet, true, isOptimistic)
 		return
 	}
-	balances, err := a.forkchoiceStore.GetBalances(blockRoot)
+	balances, validators, err := a.balancesAndValidators(blockRoot)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 		return
@@ -375,16 +376,22 @@ func (a *ApiHandler) writeValidatorsResponse(
 		beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("balances not found")).WriteTo(w)
 		return
 	}
-	validators, err := a.forkchoiceStore.GetValidatorSet(blockRoot)
-	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-		return
-	}
 	if validators == nil {
 		beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validators not found")).WriteTo(w)
 		return
 	}
 	responseValidators(w, filterIndicies, statusFilters, stateEpoch, balances, validators, *slot <= a.forkchoiceStore.FinalizedSlot(), isOptimistic)
+}
+
+func (a *ApiHandler) balancesAndValidators(blockRoot common.Hash) (solid.Uint64ListSSZ, *solid.ValidatorSet, error) {
+	st, err := a.forkchoiceStore.GetStateAtBlockRoot(blockRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	if st == nil {
+		return nil, nil, fork_graph.ErrStateNotFound
+	}
+	return st.Balances(), st.Validators(), nil
 }
 
 func parseQueryValidatorIndex(syncedData synced_data.SyncedData, id string) (uint64, error) {
@@ -510,16 +517,12 @@ func (a *ApiHandler) GetEthV1BeaconStatesValidator(w http.ResponseWriter, r *htt
 		return responseValidator(validatorIndex, stateEpoch, balances, validatorSet, true, isOptimistic)
 	}
 
-	balances, err := a.forkchoiceStore.GetBalances(blockRoot)
+	balances, validators, err := a.balancesAndValidators(blockRoot)
 	if err != nil {
 		return nil, err
 	}
 	if balances == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("balances not found"))
-	}
-	validators, err := a.forkchoiceStore.GetValidatorSet(blockRoot)
-	if err != nil {
-		return nil, err
 	}
 	if validators == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validators not found"))
