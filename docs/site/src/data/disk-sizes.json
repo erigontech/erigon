@@ -1,5 +1,5 @@
 {
-  "ci_last_updated": "2026-10-19",
+  "ci_last_updated": "2026-12-23",
   "networks": {
     "chiado": {
       "archive": {
@@ -75,10 +75,11 @@
         "source": "manual"
       },
       "minimal": {
-        "bytes": 524452724736,
-        "display": "524.45 GB",
-        "measured_at": "2026-10-19",
-        "source": "ci"
+        "bytes": 476302163853,
+        "display": "476.30 GB",
+        "measured_at": "2026-12-23",
+        "source": "ci",
+        "method": "seg-du"
       }
     },
     "sepolia": {

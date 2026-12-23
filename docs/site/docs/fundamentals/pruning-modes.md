@@ -55,7 +55,7 @@ instead follows the general state-history window by default, and is only retired
 
 Ethereum's state refers to account balances, contracts, and consensus data. Archive nodes retain all historical state and require more **disk space.** However, Erigon 3 has consistently reduced the [disk space](../get-started/hardware-requirements.mdx#disk-size-and-ram-requirements) requirements for running an archive node, rendering it more affordable and accessible to a broader range of users.
 
-Archive nodes are ideal for extensive research on the blockchain, developers, researchers, and RPC providers requiring a complete history of the state.
+Archive nodes are ideal for extensive blockchain research and for developers, researchers, and RPC providers requiring a complete history of the state.
 
 ## Full node
 
