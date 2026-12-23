@@ -148,14 +148,36 @@ forward, and the name could never settle. What the class needs is not a stricter
 gate but a replacement process: once the name settles on bytes this node does not
 have, its copy has to go and the settled one has to come in.
 
-The replacement has two arms, and which one applies is not the node's to choose.
-Holding the same data tiled another way is a difference the fetch arm settles:
-swap the file. Holding other data means what the node derived from it is wrong
-too, so it has to unwind to before the range and derive it again. That arm is
-the perturbation this module's own cut models, so spending it on a difference
-that does not need it is a node making itself more cut names.
-`_Defect_UnwindForAnyDifference` ignores the distinction and violates
-`AMergeOnlyDifferenceIsSwapped`.
+Two things can answer a losing copy, and the first draft had them as peers,
+which was the second mistake and a bigger one. They are not the same kind of
+thing.
+
+The fetch is a replacement: the agreed bytes arrive and one file is swapped for
+them, per name, and afterwards the node holds what the fleet agreed.
+
+The unwind is a construct above it. Following `SetHead`: it is exclusive, it is
+taken against a block target rather than a name, it can be refused outright by
+the weak-subjectivity and gap guards, and it removes state and storage down to
+the point, fetches what a checkpoint there needs, and re-executes forward
+writing each file as it reaches it. So it contains fetches of its own, and those
+are not this module's other arm — they supply the replay's input, and which
+range comes from a peer rather than from the replay is `reacquire`'s question,
+asked per range inside the one act. That is where the Lean rules sit relative to
+this module: inside the unwind, not beside the swap.
+
+Two consequences follow, and neither is visible while the arms look like peers.
+Re-executing fixes what the data is and never how this node tiles it — the
+tiling comes from its own step boundaries and merge schedule, which running
+again does not change — so the replay cannot close a tiling difference at all,
+let alone cheaply. And because the act is one, choosing it for a single name
+drags every name above the target through the same removal and replay.
+
+So the routing rule is not "prefer the cheap arm". It is that a tiling
+difference may be collateral to an unwind some other name needed, but may never
+be its reason. `_Defect_UnwindForAnyDifference` makes it the reason and violates
+`AMergeOnlyDifferenceIsSwapped`. The property names `~mergeOnly` itself rather
+than reusing the routing guard, because a guard that routes on nothing would
+satisfy a property written in terms of itself.
 
 `_Defect_NoReplacement` removes the process altogether and `ALosingCopyIsReplaced`
 fails: a losing copy that is merely withheld is a range the node has quietly

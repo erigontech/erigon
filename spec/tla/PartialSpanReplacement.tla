@@ -163,38 +163,68 @@ Withhold(n) ==
     /\ UNCHANGED <<state, settled, matches, seen, mergeOnly, replacedBy, unwinds>>
 
 (***************************************************************************)
-(* The replacement process. A copy that lost the settlement goes and the      *)
-(* agreed one comes in, which is the only way a withheld name becomes          *)
-(* serveable again. Without it the node has quietly dropped a range it is     *)
-(* still expected to cover.                                                   *)
+(* The replacement, and the only arm that ends the matter. The agreed bytes    *)
+(* arrive from outside and the file is swapped for them, so what the node      *)
+(* holds afterwards is what the fleet agreed rather than another candidate of  *)
+(* its own. Without it the node has quietly dropped a range it still owes.     *)
 (***************************************************************************)
 ReplaceByFetch(n) ==
     /\ ReplacementRuns
     /\ seen[n]
     /\ Undeliverable(n)
-    /\ RouteOnDifference /\ mergeOnly[n]
+    /\ RouteOnDifference
+    /\ mergeOnly[n]
     /\ state' = [state EXCEPT ![n] = Held]
     /\ matches' = [matches EXCEPT ![n] = TRUE]
     /\ replacedBy' = [replacedBy EXCEPT ![n] = ByFetch]
     /\ UNCHANGED <<settled, seen, mergeOnly, advertised, unwinds>>
 
 (***************************************************************************)
-(* The other arm. Holding other data, rather than the same data tiled another *)
-(* way, means what this node derived from it is wrong too, so the file cannot  *)
-(* simply be swapped: the node has to unwind to before the range and derive it *)
-(* again. That is the expensive arm, and it is the perturbation this module's  *)
-(* own cut models, so taking it for a difference that does not need it is how  *)
-(* a node makes more cut names for itself.                                     *)
+(* The recovery, and not the fetch's peer but a construct above it. An unwind  *)
+(* is a local act over the running node: state and storage come off down to    *)
+(* the unwind point, whatever is needed to make a checkpoint there is fetched, *)
+(* and the node re-executes from it, writing each file as it reaches it.       *)
+(*                                                                            *)
+(* So it contains fetches of its own, and they are not this module's other     *)
+(* arm. Those fetches build the checkpoint the replay starts from - which      *)
+(* range comes from a peer and which from the replay is `reacquire`'s          *)
+(* question, asked per range inside this one act. The other arm swaps a single *)
+(* agreed file in. One supplies an input, the other supplies the answer.       *)
+(*                                                                            *)
+(* What re-deriving fixes is what the data is, never how this node tiles it:   *)
+(* the tiling comes from this node's own step boundaries and merge schedule,   *)
+(* which running again does not change. So it leaves at most a tiling          *)
+(* difference, and only a fetch closes one - which is why neither arm stands   *)
+(* in for the other.                                                          *)
+(*                                                                            *)
+(* It does not pass through the stub: writing files as execution reaches them  *)
+(* is the whole of the recovery. A stub is what a trim leaves while execution  *)
+(* has not come back yet, which is the perturbation and not the repair.        *)
+(*                                                                            *)
+(* And it is one act over a target, not a decision per name. Everything above  *)
+(* the point comes off, so choosing this arm for one name drags every name     *)
+(* above it through the same removal and replay. That is the cost the routing  *)
+(* is about, and a per-name reading of it hides the cost entirely.             *)
 (***************************************************************************)
-ReplaceByUnwind(n) ==
-    /\ ReplacementRuns
+Spanned(t) == {n \in Names : n >= t}
+
+NeedsRederiving(n) ==
     /\ seen[n]
     /\ Undeliverable(n)
-    /\ (~mergeOnly[n] \/ ~RouteOnDifference)
-    /\ state' = [state EXCEPT ![n] = Held]
-    /\ matches' = [matches EXCEPT ![n] = TRUE]
-    /\ replacedBy' = [replacedBy EXCEPT ![n] = ByUnwind]
-    /\ UNCHANGED <<settled, seen, mergeOnly, advertised, unwinds>>
+    /\ ~(RouteOnDifference /\ mergeOnly[n])
+
+RecoverByUnwind(t) ==
+    /\ ReplacementRuns
+    /\ \E n \in Spanned(t) : NeedsRederiving(n)
+    /\ state' = [n \in Names |->
+            IF n \in Spanned(t) THEN Held ELSE state[n]]
+    /\ mergeOnly' = [n \in Names |->
+            IF n \in Spanned(t) THEN TRUE ELSE mergeOnly[n]]
+    /\ advertised' = [n \in Names |->
+            IF n \in Spanned(t) THEN FALSE ELSE advertised[n]]
+    /\ replacedBy' = [n \in Names |->
+            IF n \in Spanned(t) THEN ByUnwind ELSE replacedBy[n]]
+    /\ UNCHANGED <<settled, matches, seen, unwinds>>
 
 Next ==
     \/ \E n \in Names : Cut(n)
@@ -205,7 +235,7 @@ Next ==
     \/ \E n \in Names : Advertise(n)
     \/ \E n \in Names : Withhold(n)
     \/ \E n \in Names : ReplaceByFetch(n)
-    \/ \E n \in Names : ReplaceByUnwind(n)
+    \/ \E t \in Names : RecoverByUnwind(t)
 
 (***************************************************************************)
 (* Only the node's own actions are fair. The cut is the perturbation it        *)
@@ -232,7 +262,7 @@ Spec ==
     \* own business.
     /\ \A n \in Names : SF_vars(Withhold(n))
     /\ \A n \in Names : SF_vars(ReplaceByFetch(n))
-    /\ \A n \in Names : SF_vars(ReplaceByUnwind(n))
+    /\ \A t \in Names : SF_vars(RecoverByUnwind(t))
 
 (***************************************************************************)
 (* What a node can be held to. It may offer a candidate while the name is open, *)
@@ -275,15 +305,25 @@ ALosingCopyIsReplaced ==
 
 (***************************************************************************)
 (* A difference in how the data is tiled is not a reason to re-derive it. The  *)
-(* cheap arm swaps the file; the expensive one unwinds, and unwinding is what  *)
-(* cuts canonical ranges in the first place, so spending it on a difference    *)
-(* that does not need it is a node making work it will have to recover from.   *)
+(* swap closes a tiling difference and the replay cannot: the node would run   *)
+(* again and tile it the same way, so the arm is not merely expensive for this *)
+(* case but never finishes it.                                                 *)
+(*                                                                            *)
+(* Stated over the act and not over each name, because the act is one. A       *)
+(* name whose difference is merge-only may still be dragged through an unwind  *)
+(* some other name needed - that is collateral, and refusing it would be       *)
+(* refusing the node its recovery. What a tiling difference may not be is the  *)
+(* reason: no unwind runs unless some name is losing on the data itself.       *)
+(*                                                                            *)
+(* The consequent names ~mergeOnly directly rather than reusing the guard,     *)
+(* which is the whole point - a guard that routes on nothing would satisfy a    *)
+(* property written in terms of itself.                                        *)
 (***************************************************************************)
-MergeOnlyCostsNoUnwind ==
-    \A n \in Names :
-        (mergeOnly[n] /\ replacedBy'[n] # replacedBy[n]) => replacedBy'[n] = ByFetch
+NoUnwindForTilingAlone ==
+    (\E n \in Names : replacedBy'[n] # replacedBy[n] /\ replacedBy'[n] = ByUnwind)
+        => (\E n \in Names : seen[n] /\ Undeliverable(n) /\ ~mergeOnly[n])
 
-AMergeOnlyDifferenceIsSwapped == [][MergeOnlyCostsNoUnwind]_vars
+AMergeOnlyDifferenceIsSwapped == [][NoUnwindForTilingAlone]_vars
 
 (***************************************************************************)
 (* A stub is never offered under the canonical name: it promises only what    *)
