@@ -2937,6 +2937,32 @@ func TestRetryBudgetCountsTheSizeSlack(t *testing.T) {
 	require.Equal(t, [][64]byte{peerB, peerB}, a.requestedFrom)
 }
 
+func TestPeerStreamRestartDuringRetry(t *testing.T) {
+	for _, err := range []error{context.DeadlineExceeded, errPeerGone} {
+		t.Run(err.Error(), func(t *testing.T) {
+			a := newAnnounceFetchTest(t)
+			h1, h2 := [32]byte{1}, [32]byte{2}
+			from, to := [64]byte{1}, [64]byte{2}
+			for _, peer := range [][64]byte{from, to} {
+				a.announceSized(t, peer, 131*1024, h1, h2)
+			}
+			a.sendErr = err
+			a.onSend = func() {
+				a.fetch.dropSentryAlternates(a.sentryClient)
+				_ = a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: gointerfaces.ConvertHashToH512(to)})
+			}
+			a.timeoutSweep()
+			require.Equal(t, [][64]byte{from, to}, a.requestedFrom, "a second planned retry belongs to the old stream")
+			require.Empty(t, a.fetch.alternatesOf)
+			require.Empty(t, a.fetch.disconnected, "the old send must not undo the replayed connect")
+			require.Empty(t, a.fetch.retriesOutstanding)
+			a.timeoutSweep()
+			_, found := a.fetch.requested.Get(h2[:])
+			require.False(t, found, "revoked retries must still time out")
+		})
+	}
+}
+
 func TestFailedRetrySendKeepsThePeer(t *testing.T) {
 	t.Parallel()
 	a := newAnnounceFetchTest(t)
@@ -3157,7 +3183,7 @@ func TestDisconnectedPeerIsNotKeptByALateAnnouncementOrFailedSend(t *testing.T) 
 	a.announce(t, gone, hashSent)
 	a.timeoutSweep() // gone is asked for hashSent
 	require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(gone), EventId: sentryproto.PeerEvent_Disconnect}))
-	a.fetch.keepAlternate(fetchPeer{a.sentryClient, gone}, hashSent[:], *a.now) // its retry send failed after the disconnect
+	a.fetch.retryFailed(fetchPeer{a.sentryClient, gone}, a.fetch.lastRetryID, hashSent[:], *a.now, context.Canceled) // its retry send failed after the disconnect
 
 	a.announce(t, peerA, hashLate)
 	a.announce(t, gone, hashLate) // buffered before the disconnect, handled after it

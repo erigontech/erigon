@@ -28,6 +28,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
@@ -245,4 +248,42 @@ func drainMessages(t *testing.T, c *libsentry.SentryStreamC[*sentryproto.Inbound
 		}
 		messages = append(messages, message)
 	}
+}
+
+func TestPeerEventOverflowEndsStream(t *testing.T) {
+	server, client := libsentry.NewSentryStream[*sentryproto.PeerEvent](t.Context())
+	for range libsentry.MessagesQueueSize / 2 {
+		require.NoError(t, server.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Disconnect}))
+	}
+	err := server.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	server.Close()
+	_, err = client.Recv()
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	_, err = client.Recv()
+	require.ErrorIs(t, err, io.EOF)
+	require.ErrorIs(t, server.Send(&sentryproto.PeerEvent{}), io.EOF)
+}
+
+// Each upstream fits in its queue. Together they overflow the merged stream.
+func TestPeerEventsMultiplexerOverflow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		var clients []sentryproto.SentryClient
+		for range 2 {
+			client := sentryproto.NewMockSentryClient(ctrl)
+			sender, source := libsentry.NewSentryStream[*sentryproto.PeerEvent](t.Context())
+			for range libsentry.MessagesQueueSize/4 + 1 {
+				require.NoError(t, sender.Send(&sentryproto.PeerEvent{}))
+			}
+			sender.Close()
+			client.EXPECT().PeerEvents(gomock.Any(), gomock.Any()).Return(source, nil)
+			clients = append(clients, client)
+		}
+		stream, err := libsentry.NewSentryMultiplexer(clients).PeerEvents(t.Context(), &sentryproto.PeerEventsRequest{})
+		require.NoError(t, err)
+		synctest.Wait()
+		_, err = stream.Recv()
+		require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	})
 }

@@ -465,16 +465,11 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 				for i, hashes := range plans[peer].reqs {
 					id := plans[peer].firstID + uint64(i)
 					unsent, at, n, err := f.requestPooledTxns(sendCtx, peer, id, hashes, sent)
-					if n == 0 {
-						f.releaseRetry(peer, id)
-					}
 					if err != nil {
 						f.logger.Debug("[txpool.fetch] request from alternate", "err", err)
-						if errors.Is(err, errPeerGone) {
-							f.dropAlternate(peer) // its Disconnect event may have been lost
-						} else {
-							f.keepAlternate(peer, unsent, at)
-						}
+						f.retryFailed(peer, id, unsent, at, err)
+					} else if n == 0 {
+						f.releaseRetry(peer, id)
 					}
 				}
 			}
@@ -485,10 +480,13 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 
 // claimUnsent keeps the hashes still reserved and unsent for peer at reservedAt, marks them sent and restamps
 // them, so their timeout runs from this send.
-func (f *Fetch) claimUnsent(peer fetchPeer, hashes Hashes, reservedAt time.Time) (Hashes, time.Time) {
+func (f *Fetch) claimUnsent(peer fetchPeer, requestID uint64, hashes Hashes, reservedAt time.Time) (Hashes, time.Time) {
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
 	now := f.now()
+	// A disconnect or stream restart may have revoked a planned retry
+	// while an earlier send blocked. Let those hashes time out as usual.
+	revoked := requestID != initialRequestID && !slices.ContainsFunc(f.retriesOutstanding[peer], func(s retrySlot) bool { return s.id == requestID })
 	var claimed Hashes
 	for i := 0; i < len(hashes); i += 32 {
 		r, ok := f.requested.Get(hashes[i : i+32])
@@ -496,6 +494,9 @@ func (f *Fetch) claimUnsent(peer fetchPeer, hashes Hashes, reservedAt time.Time)
 			continue
 		}
 		r.unsent = false
+		if revoked {
+			continue
+		}
 		if !now.Equal(reservedAt) {
 			r.at = now
 			f.pending = append(f.pending, pendingFetch{[32]byte(hashes[i : i+32]), now})
@@ -517,14 +518,19 @@ func (f *Fetch) releaseRequested(peer fetchPeer, hashes Hashes) {
 	}
 }
 
-// keepAlternate puts a peer whose retry request was not sent back among the hashes' alternates, even at its
-// quota: it held that slot before the send.
-func (f *Fetch) keepAlternate(peer fetchPeer, hashes Hashes, sent time.Time) {
+// A failed send from a previous connection must neither restore an old
+// alternate nor remove a peer that has since reconnected.
+func (f *Fetch) retryFailed(peer fetchPeer, id uint64, hashes Hashes, sent time.Time, err error) {
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
-	if _, gone := f.disconnected[peer]; gone {
+	if !f.releaseRetryLocked(peer, id) {
 		return
 	}
+	if errors.Is(err, errPeerGone) {
+		f.dropAlternateLocked(peer)
+		return
+	}
+	// Restore the alternate even at its quota: it held that slot before the send.
 	for i := 0; i < len(hashes); i += 32 {
 		if r, ok := f.requested.Get(hashes[i : i+32]); ok && r.peer == peer && r.at.Equal(sent) && !slices.Contains(r.alternates, peer) {
 			r.alternates = append(r.alternates, peer)
@@ -607,7 +613,7 @@ func (f *Fetch) requestPooledTxns(ctx context.Context, peer fetchPeer, requestID
 	for start := 0; start < len(hashes); start += 256 * 32 {
 		end := min(start+256*32, len(hashes))
 		var chunk Hashes
-		chunk, at = f.claimUnsent(peer, hashes[start:end], reservedAt)
+		chunk, at = f.claimUnsent(peer, requestID, hashes[start:end], reservedAt)
 		if len(chunk) == 0 {
 			continue
 		}
@@ -624,7 +630,7 @@ func (f *Fetch) requestPooledTxns(ctx context.Context, peer fetchPeer, requestID
 			}
 		}
 		if err != nil {
-			rest, _ := f.claimUnsent(peer, hashes[end:], reservedAt)
+			rest, _ := f.claimUnsent(peer, requestID, hashes[end:], reservedAt)
 			return append(chunk, rest...), at, sent, err
 		}
 		sent++
@@ -658,10 +664,14 @@ func (f *Fetch) expireRetries(now time.Time) {
 func (f *Fetch) releaseRetry(peer fetchPeer, id uint64) {
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
+	f.releaseRetryLocked(peer, id)
+}
+
+func (f *Fetch) releaseRetryLocked(peer fetchPeer, id uint64) bool {
 	slots := f.retriesOutstanding[peer]
 	i := slices.IndexFunc(slots, func(s retrySlot) bool { return s.id == id })
 	if i < 0 {
-		return
+		return false
 	}
 	if len(slots) == 1 {
 		delete(f.retriesOutstanding, peer)
@@ -669,6 +679,7 @@ func (f *Fetch) releaseRetry(peer fetchPeer, id uint64) {
 		f.retriesOutstanding[peer] = slices.Delete(slots, i, i+1)
 	}
 	f.waitingReady = true
+	return true
 }
 
 // recordAnnouncement remembers the (type, size) a peer promised for each
@@ -1355,6 +1366,7 @@ func (f *Fetch) receivePeer(sentryClient sentryproto.SentryClient) error {
 	defer func() {
 		if f.ctx.Err() == nil { // the stream is opened again
 			f.pool.PeerEventsEnded(sentryClient)
+			f.dropSentryAlternates(sentryClient)
 		}
 	}()
 
@@ -1407,24 +1419,63 @@ func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentry
 func (f *Fetch) dropAlternate(peer fetchPeer) {
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
+	f.dropAlternateLocked(peer)
+}
+
+func (f *Fetch) dropAlternateLocked(peer fetchPeer) {
+	f.disconnected[peer] = f.pruneDisconnected()
+	delete(f.retriesOutstanding, peer)
+	count := f.alternatesOf[peer]
+	delete(f.alternatesOf, peer)
+	f.removeAlternates(count, func(p fetchPeer) bool { return p == peer })
+}
+
+// Replay contains only current connections. Quarantine previously known
+// alternates and retries against buffered announcements until Connect.
+func (f *Fetch) dropSentryAlternates(sentry sentryproto.SentryClient) {
+	f.requestedLock.Lock()
+	defer f.requestedLock.Unlock()
+	now := f.pruneDisconnected()
+	for peer := range f.retriesOutstanding {
+		if peer.sentry == sentry {
+			f.disconnected[peer] = now
+			delete(f.retriesOutstanding, peer)
+		}
+	}
+	count := 0
+	for peer, n := range f.alternatesOf {
+		if peer.sentry == sentry {
+			f.disconnected[peer] = now
+			count += n
+			delete(f.alternatesOf, peer)
+		}
+	}
+	f.removeAlternates(count, func(p fetchPeer) bool { return p.sentry == sentry })
+}
+
+func (f *Fetch) pruneDisconnected() time.Time {
 	now := f.now()
 	for p, at := range f.disconnected {
 		if now.Sub(at) >= disconnectedPeerMemory {
 			delete(f.disconnected, p)
 		}
 	}
-	f.disconnected[peer] = now
-	delete(f.retriesOutstanding, peer)
-	f.waitingReady = true // a waiting request may have lost its last alternate
+	return now
+}
+
+// Scan both queues once, even when a whole sentry disconnects. The caller
+// holds requestedLock and has removed the matching counts from alternatesOf.
+func (f *Fetch) removeAlternates(count int, matches func(fetchPeer) bool) {
+	f.waitingReady = true
 	for _, queue := range [][]pendingFetch{f.pending, f.waiting} {
 		for _, p := range queue {
-			if f.alternatesOf[peer] == 0 {
+			if count == 0 {
 				return
 			}
 			if r, ok := f.requested.Get(p.hash[:]); ok && r.at.Equal(p.at) {
-				if i := slices.Index(r.alternates, peer); i >= 0 {
-					f.removeAlternate(r, i)
-				}
+				before := len(r.alternates)
+				r.alternates = slices.DeleteFunc(r.alternates, matches)
+				count -= before - len(r.alternates)
 			}
 		}
 	}

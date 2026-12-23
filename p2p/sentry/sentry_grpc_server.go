@@ -35,7 +35,6 @@ import (
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v3"
-	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -697,14 +696,13 @@ func grpcSentryServer(ctx context.Context, sentryAddr string, ss *GrpcServer, he
 
 func NewGrpcServer(ctx context.Context, dialCandidates func() enode.Iterator, readNodeInfo func() *eth.NodeInfo, cfg *p2p.Config, protocol uint, logger log.Logger, bootnodes []string, dnsNetwork string) *GrpcServer {
 	ss := &GrpcServer{
-		ctx:          ctx,
-		p2p:          cfg,
-		peersStreams: NewPeersStreams(),
-		logger:       logger,
-		ethVersion:   protocol,
-		bootnodes:    bootnodes,
-		dnsNetwork:   dnsNetwork,
-		statusReady:  make(chan struct{}),
+		ctx:         ctx,
+		p2p:         cfg,
+		logger:      logger,
+		ethVersion:  protocol,
+		bootnodes:   bootnodes,
+		dnsNetwork:  dnsNetwork,
+		statusReady: make(chan struct{}),
 	}
 	ss.peers.Store(NewPeerStore())
 
@@ -758,23 +756,11 @@ func NewGrpcServer(ctx context.Context, dialCandidates func() enode.Iterator, re
 
 			// handshake is successful
 			logger.Trace("[p2p] Received status message OK", "peerId", printablePeerID, "name", peer.Name(), "caps", peer.Caps())
-			peerInfo, err := ss.getOrCreatePeer(peer, rw)
+			peerInfo, err := ss.connectPeer(peer, rw, minBlock, latestBlock)
 			if err != nil {
 				return err
 			}
-			peerInfo.SetEthProtocol(protocol)
-
-			if protocol >= direct.ETH69 {
-				peerInfo.SetBlockRange(minBlock, latestBlock)
-			}
-
-			// (Note: SetEthProtocol already stored protocol under pi.lock —
-			// the bare `peerInfo.protocol = protocol` that used to live here
-			// was a duplicate write outside the lock, removed.)
-			ss.sendNewPeerToClients(gointerfaces.ConvertHashToH512(peerID))
-			defer ss.sendGonePeerToClients(gointerfaces.ConvertHashToH512(peerID))
 			defer peerInfo.Close()
-			// note for consistency we want to delete the peer before send the disconnect event via sendGonePeerToClients
 			defer ss.deletePeerInfo(peerInfo)
 
 			cap := p2p.Cap{Name: eth.ProtocolName, Version: protocol}
@@ -832,13 +818,17 @@ func Sentry(ctx context.Context, dirs datadir.Dirs, sentryAddr string, discovery
 // the same p2p.Server. Each GrpcServer owns a store by default; the shared
 // server coordinator replaces it before accepting peers.
 type PeerStore struct {
-	mu    sync.RWMutex
-	peers map[[64]byte]*PeerInfo
+	mu          sync.RWMutex
+	peers       map[[64]byte]*PeerInfo
+	subscribers map[*libsentry.SentryStreamS[*sentryproto.PeerEvent]]uint // negotiated ETH version
 }
 
 // NewPeerStore returns an empty PeerStore ready for sentries to share.
 func NewPeerStore() *PeerStore {
-	return &PeerStore{peers: make(map[[64]byte]*PeerInfo)}
+	return &PeerStore{
+		peers:       make(map[[64]byte]*PeerInfo),
+		subscribers: make(map[*libsentry.SentryStreamS[*sentryproto.PeerEvent]]uint),
+	}
 }
 
 type GrpcServer struct {
@@ -872,7 +862,6 @@ type GrpcServer struct {
 	messageStreams       map[sentryproto.MessageId]map[uint64]*libsentry.SentryStreamS[*sentryproto.InboundMessage]
 	messagesSubscriberID uint64
 	messageStreamsLock   sync.RWMutex
-	peersStreams         *PeersStreams
 	p2p                  *p2p.Config
 	logger               log.Logger
 	bootnodes            []string // chain-specific bootnodes, used if p2pConfig has none
@@ -942,46 +931,37 @@ func (ss *GrpcServer) rangePeers(f func(peerInfo *PeerInfo) bool) {
 	}
 }
 
-func (ss *GrpcServer) getPeer(peerID [64]byte) (peerInfo *PeerInfo) {
+func (ss *GrpcServer) getPeer(peerID [64]byte) *PeerInfo {
 	store := ss.peers.Load()
 	store.mu.RLock()
-	peerInfo, ok := store.peers[peerID]
-	store.mu.RUnlock()
-	if ok && peerInfo == nil {
-		go func() {
-			ss.deletePeer(peerID)
-		}()
-	}
-	return peerInfo
+	defer store.mu.RUnlock()
+	return store.peers[peerID]
 }
 
-// getOrCreatePeer gets or creates PeerInfo.
-func (ss *GrpcServer) getOrCreatePeer(peer *p2p.Peer, rw p2p.MsgReadWriter) (*PeerInfo, *p2p.PeerError) {
-	peerID := peer.Pubkey()
-
+func (ss *GrpcServer) connectPeer(peer *p2p.Peer, rw p2p.MsgReadWriter, minBlock, latestBlock uint64) (*PeerInfo, *p2p.PeerError) {
+	id := peer.Pubkey()
 	store := ss.peers.Load()
 	store.mu.Lock()
 	defer store.mu.Unlock()
 
-	existingPeerInfo := store.peers[peerID]
-	if existingPeerInfo == nil {
-		peerInfo := NewPeerInfo(peer, rw)
-		store.peers[peerID] = peerInfo
-		return peerInfo, nil
-	}
-
-	if existingPeerInfo.EthProtocol() != 0 {
+	pi := store.peers[id]
+	if pi == nil {
+		pi = NewPeerInfo(peer, rw)
+		store.peers[id] = pi
+	} else if pi.EthProtocol() != 0 {
 		return nil, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscAlreadyConnected, nil, "peer already has connection")
 	}
-
-	return existingPeerInfo, nil
+	pi.SetEthProtocol(ss.ethVersion)
+	if ss.ethVersion >= direct.ETH69 {
+		pi.SetBlockRange(minBlock, latestBlock)
+	}
+	store.notify(pi, sentryproto.PeerEvent_Connect)
+	return pi, nil
 }
 
 func (ss *GrpcServer) removePeer(peerID [64]byte, reason *p2p.PeerError) {
-	if peerInfo, ok := ss.loadAndDeletePeer(peerID); ok {
-		if peerInfo != nil {
-			peerInfo.Remove(reason)
-		}
+	if pi := ss.peers.Load().disconnect(peerID, nil); pi != nil {
+		pi.Remove(reason)
 	}
 }
 
@@ -991,30 +971,20 @@ func (ss *GrpcServer) removePeerInfo(peerInfo *PeerInfo, reason *p2p.PeerError) 
 }
 
 func (ss *GrpcServer) deletePeerInfo(peerInfo *PeerInfo) {
-	store := ss.peers.Load()
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if store.peers[peerInfo.ID()] == peerInfo {
-		delete(store.peers, peerInfo.ID())
-	}
+	ss.peers.Load().disconnect(peerInfo.ID(), peerInfo)
 }
 
-func (ss *GrpcServer) loadAndDeletePeer(peerID [64]byte) (*PeerInfo, bool) {
-	store := ss.peers.Load()
+// An old connection's deferred cleanup must not disconnect its replacement.
+func (store *PeerStore) disconnect(id [64]byte, expected *PeerInfo) *PeerInfo {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	peerInfo, ok := store.peers[peerID]
-	if ok {
-		delete(store.peers, peerID)
+	pi := store.peers[id]
+	if pi == nil || (expected != nil && pi != expected) {
+		return nil
 	}
-	return peerInfo, ok
-}
-
-func (ss *GrpcServer) deletePeer(peerID [64]byte) {
-	store := ss.peers.Load()
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	delete(store.peers, peerID)
+	delete(store.peers, id)
+	store.notify(pi, sentryproto.PeerEvent_Disconnect)
+	return pi
 }
 
 func (ss *GrpcServer) writePeer(logPrefix string, peerInfo *PeerInfo, msgcode uint64, data []byte, ttl time.Duration) {
@@ -1622,48 +1592,68 @@ func (ss *GrpcServer) Close() {
 	}
 }
 
-func (ss *GrpcServer) sendNewPeerToClients(peerID *typesproto.H512) {
-	if err := ss.peersStreams.Broadcast(&sentryproto.PeerEvent{PeerId: peerID, EventId: sentryproto.PeerEvent_Connect}); err != nil {
-		ss.logger.Warn("Sending new peer notice to core P2P failed", "err", err)
+// notify runs under store.mu with the membership change. Only enqueue here.
+// The PeerEvents handler is the sole writer to its transport.
+func (store *PeerStore) notify(pi *PeerInfo, kind sentryproto.PeerEvent_PeerEventId) {
+	version := pi.EthProtocol()
+	if version == 0 || len(store.subscribers) == 0 {
+		return
+	}
+	event := &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(pi.ID()), EventId: kind}
+	for stream, v := range store.subscribers {
+		if v != version {
+			continue
+		}
+		if err := stream.Send(event); err != nil {
+			delete(store.subscribers, stream)
+		}
 	}
 }
 
-func (ss *GrpcServer) sendGonePeerToClients(peerID *typesproto.H512) {
-	if err := ss.peersStreams.Broadcast(&sentryproto.PeerEvent{PeerId: peerID, EventId: sentryproto.PeerEvent_Disconnect}); err != nil {
-		ss.logger.Warn("Sending gone peer notice to core P2P failed", "err", err)
-	}
-}
+func (ss *GrpcServer) PeerEvents(_ *sentryproto.PeerEventsRequest, server sentryproto.Sentry_PeerEventsServer) error {
+	ctx, cancel := context.WithCancel(server.Context())
+	defer cancel()
+	stop := context.AfterFunc(ss.ctx, cancel)
+	defer stop()
+	updates, live := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
+	store := ss.peers.Load()
 
-func (ss *GrpcServer) PeerEvents(req *sentryproto.PeerEventsRequest, server sentryproto.Sentry_PeerEventsServer) error {
-	clean := ss.peersStreams.Add(server)
-	defer clean()
-	// replay currently connected peers
-	eg, ctx := errgroup.WithContext(server.Context())
-	ss.rangePeers(func(peerInfo *PeerInfo) bool {
-		if pv := peerInfo.EthProtocol(); pv == 0 || pv != ss.ethVersion {
-			return true
+	// Snapshot and subscribe under one lock so every transition is either
+	// reflected in the snapshot or queued behind it.
+	store.mu.Lock()
+	var replay [][64]byte
+	for _, pi := range store.peers {
+		if pi != nil && pi.EthProtocol() == ss.ethVersion && ss.ethVersion != 0 {
+			replay = append(replay, pi.ID())
 		}
-		eg.Go(func() error {
-			return server.Send(&sentryproto.PeerEvent{
-				PeerId:  gointerfaces.ConvertHashToH512(peerInfo.ID()),
-				EventId: sentryproto.PeerEvent_Connect,
-			})
-		})
-		select {
-		case <-ctx.Done():
-			return false
-		default:
-			return true
-		}
-	})
-	if err := eg.Wait(); err != nil {
-		return err
 	}
-	select {
-	case <-ss.ctx.Done():
-		return nil
-	case <-server.Context().Done():
-		return nil
+	store.subscribers[updates] = ss.ethVersion
+	store.mu.Unlock()
+	defer func() {
+		store.mu.Lock()
+		delete(store.subscribers, updates)
+		store.mu.Unlock()
+	}()
+
+	for _, id := range replay {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err := server.Send(&sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(id), EventId: sentryproto.PeerEvent_Connect}); err != nil {
+			return err
+		}
+	}
+	for {
+		event, err := live.Recv()
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := server.Send(event); err != nil {
+			return err
+		}
 	}
 }
 
@@ -1756,73 +1746,4 @@ func (ss *GrpcServer) NodeInfo(_ context.Context, _ *emptypb.Empty) (*typesproto
 
 	ret.Protocols = protos
 	return ret, nil
-}
-
-// PeersStreams - it's safe to use this class as non-pointer
-type PeersStreams struct {
-	mu      sync.RWMutex
-	id      uint
-	streams map[uint]sentryproto.Sentry_PeerEventsServer
-}
-
-func NewPeersStreams() *PeersStreams {
-	return &PeersStreams{}
-}
-
-func (s *PeersStreams) Add(stream sentryproto.Sentry_PeerEventsServer) (remove func()) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.streams == nil {
-		s.streams = make(map[uint]sentryproto.Sentry_PeerEventsServer)
-	}
-	s.id++
-	id := s.id
-	s.streams[id] = stream
-	return func() { s.remove(id) }
-}
-
-func (s *PeersStreams) doBroadcast(reply *sentryproto.PeerEvent) (ids []uint, errs []error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for id, stream := range s.streams {
-		err := stream.Send(reply)
-		if err != nil {
-			select {
-			case <-stream.Context().Done():
-				ids = append(ids, id)
-			default:
-			}
-			errs = append(errs, err)
-		}
-	}
-	return
-}
-
-func (s *PeersStreams) Broadcast(reply *sentryproto.PeerEvent) (errs []error) {
-	var ids []uint
-	ids, errs = s.doBroadcast(reply)
-	if len(ids) > 0 {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-	}
-	for _, id := range ids {
-		delete(s.streams, id)
-	}
-	return errs
-}
-
-func (s *PeersStreams) Len() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.streams)
-}
-
-func (s *PeersStreams) remove(id uint) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.streams[id]
-	if !ok { // double-unsubscribe support
-		return
-	}
-	delete(s.streams, id)
 }

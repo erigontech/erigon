@@ -27,7 +27,7 @@ import (
 type PeerID *typesproto.H512
 
 // recentlyConnectedPeers buffers newly connected peers, so the new-peer sync reaches them all at once. A peer is listed
-// per sentry and leaves the list on its disconnect event from that sentry.
+// per sentry and leaves the list when it disconnects or that sentry's peer event stream ends.
 type recentlyConnectedPeers struct {
 	peers map[fetchPeer]struct{}
 	lock  sync.Mutex

@@ -16,7 +16,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
+	"google.golang.org/grpc/codes"
 	grpcmetadata "google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -1713,12 +1715,16 @@ func TestGrpcServer_SetP2PServer_RejectsNil(t *testing.T) {
 // mockPeerEventsStream is a minimal sentryproto.Sentry_PeerEventsServer
 // implementation that collects sent PeerEvents in-memory.
 type mockPeerEventsStream struct {
-	ctx    context.Context
-	mu     sync.Mutex
-	events []*sentryproto.PeerEvent
+	pauseConnect <-chan struct{}
+	ctx          context.Context
+	mu           sync.Mutex
+	events       []*sentryproto.PeerEvent
 }
 
 func (m *mockPeerEventsStream) Send(e *sentryproto.PeerEvent) error {
+	if m.pauseConnect != nil && e.EventId == sentryproto.PeerEvent_Connect {
+		<-m.pauseConnect
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.events = append(m.events, e)
@@ -1792,56 +1798,123 @@ func TestGrpcServer_FindPeerByMinBlock_FiltersVersion(t *testing.T) {
 	require.False(t, found, "findPeerByMinBlock must not return a peer from a different eth version")
 }
 
+func TestPeerEventsDisconnectDuringReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ss := &GrpcServer{ctx: ctx, ethVersion: direct.ETH68}
+		store := NewPeerStore()
+		ss.SetSharedPeerStore(store)
+		pi, id := newTestPeerInfoWithEth(t)
+		store.peers[id] = pi
+		resume := make(chan struct{})
+		slow := &mockPeerEventsStream{ctx: ctx, pauseConnect: resume}
+		fast := &mockPeerEventsStream{ctx: ctx}
+		done := make(chan error, 2)
+		for _, stream := range []*mockPeerEventsStream{slow, fast} {
+			go func() { done <- ss.PeerEvents(nil, stream) }()
+		}
+		synctest.Wait()
+		ss.deletePeerInfo(pi)
+		synctest.Wait()
+		fastCount := len(fast.events)
+		// The same ID reconnects on a different ETH version. Neither its
+		// live events nor late cleanup of the old session may leak through.
+		other := &GrpcServer{ctx: ctx, ethVersion: direct.ETH69}
+		other.SetSharedPeerStore(store)
+		replacement, err := other.connectPeer(pi.peer, pi.rw, 1, 100)
+		require.Nil(t, err)
+		defer replacement.Close()
+		ss.deletePeerInfo(pi)
+		require.Same(t, replacement, other.getPeer(id))
+		other.deletePeerInfo(replacement)
+		close(resume)
+		synctest.Wait()
+		cancel()
+		require.NoError(t, <-done)
+		require.NoError(t, <-done)
+		require.Equal(t, 2, fastCount, "the slow stream must not block other subscribers")
+		for _, stream := range []*mockPeerEventsStream{slow, fast} {
+			require.Len(t, stream.events, 2)
+			require.Equal(t, sentryproto.PeerEvent_Connect, stream.events[0].EventId)
+			require.Equal(t, sentryproto.PeerEvent_Disconnect, stream.events[1].EventId)
+		}
+	})
+}
+
+func TestPeerEventsOverflowDuringReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ss := &GrpcServer{ctx: t.Context(), ethVersion: direct.ETH68}
+		store := NewPeerStore()
+		ss.SetSharedPeerStore(store)
+		pi, id := newTestPeerInfoWithEth(t)
+		store.peers[id] = pi
+		resume := make(chan struct{})
+		slow := &mockPeerEventsStream{ctx: t.Context(), pauseConnect: resume}
+		done := make(chan error, 1)
+		go func() { done <- ss.PeerEvents(nil, slow) }()
+		synctest.Wait()
+		store.mu.Lock()
+		for range libsentry.MessagesQueueSize/2 + 1 {
+			store.notify(pi, sentryproto.PeerEvent_Disconnect)
+		}
+		store.mu.Unlock()
+		close(resume)
+		require.Equal(t, codes.ResourceExhausted, status.Code(<-done))
+		require.Empty(t, store.subscribers)
+	})
+}
+
 // TestGrpcServer_PeerEvents_ReplayFiltersByVersion verifies that the
 // replay pass inside PeerEvents only emits Connect events for peers
 // whose negotiated eth version matches this sentry's ethVersion.
 func TestGrpcServer_PeerEvents_ReplayFiltersByVersion(t *testing.T) {
-	ctx := t.Context()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
 
-	ss := &GrpcServer{
-		ctx:          ctx,
-		statusReady:  make(chan struct{}),
-		ethVersion:   direct.ETH68,
-		peersStreams: NewPeersStreams(),
-	}
-	ss.peers.Store(NewPeerStore())
-	store := ss.peers.Load()
+		ss := &GrpcServer{
+			ctx:         ctx,
+			statusReady: make(chan struct{}),
+			ethVersion:  direct.ETH68,
+		}
+		ss.peers.Store(NewPeerStore())
+		store := ss.peers.Load()
 
-	// ETH68 peer — should appear in the replay.
-	pi68, _ := newTestPeerInfoWithEth(t)
-	var key68 [64]byte
-	key68[0] = 0x10
-	store.peers[key68] = pi68
+		// ETH68 peer — should appear in the replay.
+		pi68, _ := newTestPeerInfoWithEth(t)
+		var key68 [64]byte
+		key68[0] = 0x10
+		store.peers[key68] = pi68
 
-	// ETH69 peer — must NOT appear (different version).
-	pi69, _ := newTestPeerInfoWithEth(t)
-	pi69.protocol = direct.ETH69
-	var key69 [64]byte
-	key69[0] = 0x20
-	store.peers[key69] = pi69
+		// ETH69 peer — must NOT appear (different version).
+		pi69, _ := newTestPeerInfoWithEth(t)
+		pi69.protocol = direct.ETH69
+		var key69 [64]byte
+		key69[0] = 0x20
+		store.peers[key69] = pi69
 
-	// in-flight (protocol==0) — must NOT appear.
-	pi0, _ := newTestPeerInfoWithEth(t)
-	pi0.protocol = 0
-	var key0 [64]byte
-	key0[0] = 0x30
-	store.peers[key0] = pi0
+		// in-flight (protocol==0) — must NOT appear.
+		pi0, _ := newTestPeerInfoWithEth(t)
+		pi0.protocol = 0
+		var key0 [64]byte
+		key0[0] = 0x30
+		store.peers[key0] = pi0
 
-	streamCtx, streamCancel := context.WithCancel(ctx)
-	stream := &mockPeerEventsStream{ctx: streamCtx}
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		stream := &mockPeerEventsStream{ctx: streamCtx}
 
-	done := make(chan error, 1)
-	go func() { done <- ss.PeerEvents(nil, stream) }()
+		done := make(chan error, 1)
+		go func() { done <- ss.PeerEvents(nil, stream) }()
 
-	// Give the replay goroutine time to flush, then cancel the stream.
-	time.Sleep(50 * time.Millisecond)
-	streamCancel()
-	require.NoError(t, <-done)
+		synctest.Wait()
+		streamCancel()
+		require.NoError(t, <-done)
 
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	require.Len(t, stream.events, 1, "PeerEvents replay must only emit Connect for the ETH68 peer")
-	require.Equal(t, sentryproto.PeerEvent_Connect, stream.events[0].EventId)
+		stream.mu.Lock()
+		defer stream.mu.Unlock()
+		require.Len(t, stream.events, 1, "PeerEvents replay must only emit Connect for the ETH68 peer")
+		require.Equal(t, sentryproto.PeerEvent_Connect, stream.events[0].EventId)
+	})
 }
 
 // countingMsgReadWriter counts WriteMsg calls; ReadMsg is never used by the

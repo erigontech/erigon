@@ -22,10 +22,13 @@ import (
 	"io"
 	"sync"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/erigontech/erigon/diagnostics/metrics"
+	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 )
 
 const (
@@ -59,13 +62,23 @@ type messageQueue[T protoreflect.ProtoMessage] struct {
 
 func (q *messageQueue[T]) push(message T) error {
 	size := proto.Size(message)
-	if size > MessagesQueueByteLimit {
+	_, peerEvent := any(message).(*sentryproto.PeerEvent)
+	if size > MessagesQueueByteLimit && !peerEvent {
 		return fmt.Errorf("sentry message exceeds queue byte limit: %d", size)
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.err != nil {
 		return io.EOF
+	}
+	// Peer events describe membership. A gap requires a fresh snapshot,
+	// so fail both ends immediately, even when a fan-in sender exits first.
+	if peerEvent && (len(q.items) >= MessagesQueueSize/2 || q.bytes+size > MessagesQueueByteLimit) {
+		q.items = nil
+		q.bytes = 0
+		q.err = status.Error(codes.ResourceExhausted, "sentry peer event queue overflow")
+		close(q.ready)
+		return q.err
 	}
 	for q.bytes+size > MessagesQueueByteLimit {
 		q.pop()
