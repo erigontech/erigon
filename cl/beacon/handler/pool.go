@@ -462,8 +462,14 @@ func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r 
 	w.WriteHeader(http.StatusOK)
 }
 
+var errAttesterSlashingsDisabled = beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("attester slashings are disabled"))
+
 func (a *ApiHandler) PostEthV1BeaconPoolAttesterSlashings(w http.ResponseWriter, r *http.Request) {
 	clVersion := a.beaconChainCfg.GetCurrentStateVersion(a.ethClock.GetCurrentEpoch())
+	if clVersion.AttesterSlashingsDisabled() {
+		errAttesterSlashingsDisabled.WriteTo(w)
+		return
+	}
 	req, err := a.readAttesterSlashing(w, r, clVersion)
 	if err != nil {
 		err.WriteTo(w)
@@ -476,6 +482,10 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttesterSlashings(w http.ResponseWriter,
 	version, err := clparams.StringToClVersion(r.Header.Get("Eth-Consensus-Version"))
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid Eth-Consensus-Version header: %w", err)).WriteTo(w)
+		return
+	}
+	if a.beaconChainCfg.GetCurrentStateVersion(a.ethClock.GetCurrentEpoch()).AttesterSlashingsDisabled() {
+		errAttesterSlashingsDisabled.WriteTo(w)
 		return
 	}
 	req, endpointErr := a.readAttesterSlashing(w, r, version)

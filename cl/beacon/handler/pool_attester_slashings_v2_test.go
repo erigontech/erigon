@@ -189,3 +189,48 @@ func TestPostPoolAttesterSlashingsV2InvalidAttestations(t *testing.T) {
 		})
 	}
 }
+
+func TestPostPoolAttesterSlashingsRejectedFromGloasUntilIzar(t *testing.T) {
+	for _, tc := range []struct {
+		version clparams.StateVersion
+		status  int
+	}{
+		{clparams.FuluVersion, http.StatusOK},
+		{clparams.GloasVersion, http.StatusBadRequest},
+		{clparams.HezeVersion, http.StatusBadRequest},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+			cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 1, 2, 10
+			epoch := map[clparams.StateVersion]uint64{clparams.FuluVersion: 0, clparams.GloasVersion: 1, clparams.HezeVersion: 2}[tc.version]
+			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			clock.EXPECT().GetCurrentEpoch().Return(epoch).AnyTimes()
+			store := mock_services.NewForkChoiceStorageMock(t)
+			store.Pool = pool.NewOperationsPool(&cfg)
+			handler := &ApiHandler{
+				beaconChainCfg:  &cfg,
+				ethClock:        clock,
+				forkchoiceStore: store,
+				routerCfg:       &beacon_router_configuration.RouterConfiguration{Beacon: true},
+			}
+			handler.o.Do(handler.init)
+
+			slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
+			slashing.Attestation_1.AttestingIndices.Append(1)
+			slashing.Attestation_2.AttestingIndices.Append(1)
+			body, err := json.Marshal(slashing)
+			require.NoError(t, err)
+			for _, path := range []string{"/eth/v1/beacon/pool/attester_slashings", "/eth/v2/beacon/pool/attester_slashings"} {
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, bytes.NewReader(body))
+				request.Header.Set("Eth-Consensus-Version", tc.version.String())
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, request)
+				require.Equal(t, tc.status, response.Code, path+": "+response.Body.String())
+				if tc.status != http.StatusOK {
+					require.Empty(t, store.Pool.AttesterSlashingsPool.Raw(), path)
+				}
+			}
+		})
+	}
+}

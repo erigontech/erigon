@@ -277,9 +277,7 @@ func TestPoolAttesterSlashingRejectsDisjointIndices(t *testing.T) {
 						epoch = cfg.ElectraForkEpoch
 					}
 					clock := eth_clock.NewMockEthereumClock(ctrl)
-					if route == "v1" {
-						clock.EXPECT().GetCurrentEpoch().Return(epoch)
-					}
+					clock.EXPECT().GetCurrentEpoch().Return(epoch)
 					anchor := state.New(&cfg)
 					anchor.SetVersion(version)
 					synced := synced_data.NewSyncedDataManager(&cfg, true)

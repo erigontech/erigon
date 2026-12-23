@@ -39,6 +39,14 @@ func (f *ForkChoiceStore) Slot() uint64 {
 	return f.slotAtTimeMs(f.timeMs.Load())
 }
 
+// maximumGossipClockDisparityMs is MAXIMUM_GOSSIP_CLOCK_DISPARITY.
+const maximumGossipClockDisparityMs = 500
+
+// SlotWithClockDisparity is the slot at the store time plus MAXIMUM_GOSSIP_CLOCK_DISPARITY, as is_future_epoch uses.
+func (f *ForkChoiceStore) SlotWithClockDisparity() uint64 {
+	return f.slotAtTimeMs(f.timeMs.Load() + maximumGossipClockDisparityMs)
+}
+
 func (f *ForkChoiceStore) slotAtTimeMs(timeMs uint64) uint64 {
 	return f.beaconCfg.GenesisSlot + ((timeMs - utils.SecondsToMilliseconds(f.genesisTime)) / (f.beaconCfg.SecondsPerSlot * 1000))
 }

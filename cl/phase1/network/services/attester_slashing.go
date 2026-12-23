@@ -44,7 +44,7 @@ func (s *attesterSlashingService) DecodeGossipMessage(_ peer.ID, data []byte, ve
 }
 
 func (s *attesterSlashingService) ProcessMessage(ctx context.Context, subnet *uint64, msg *cltypes.AttesterSlashing) error {
-	if s.beaconCfg.GetCurrentStateVersion(s.forkchoiceStore.Slot() / s.beaconCfg.SlotsPerEpoch).AttesterSlashingsDisabled() {
+	if s.beaconCfg.GetCurrentStateVersion(s.forkchoiceStore.SlotWithClockDisparity() / s.beaconCfg.SlotsPerEpoch).AttesterSlashingsDisabled() {
 		return fmt.Errorf("%w: attester slashings are disabled", ErrIgnore)
 	}
 	err := s.forkchoiceStore.OnAttesterSlashing(msg, false, false)

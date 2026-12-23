@@ -19,6 +19,7 @@ package services
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -103,6 +104,43 @@ func TestAttesterSlashingServiceIgnoresSlashingsFromGloasUntilIzar(t *testing.T)
 
 			require.Error(t, err)
 			require.Equal(t, tc.ignored, errors.Is(err, ErrIgnore), err.Error())
+		})
+	}
+}
+
+func TestAttesterSlashingServiceGateAllowsClockDisparity(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 1, 1, 2
+	cfg.InitializeForkSchedule()
+	epochStartMs := func(epoch uint64) uint64 { return epoch * cfg.SlotsPerEpoch * cfg.SecondsPerSlot * 1000 }
+	for _, tc := range []struct {
+		name    string
+		timeMs  uint64
+		ignored bool
+	}{
+		{"fulu beyond the disparity", epochStartMs(1) - 600, false},
+		{"gloas within the disparity", epochStartMs(1) - 400, true},
+		{"izar within the disparity", epochStartMs(2) - 400, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			anchor := state.New(&cfg)
+			anchor.SetVersion(clparams.ElectraVersion)
+			synced := synced_data.NewSyncedDataManager(&cfg, true)
+			store, err := forkchoice.NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(&cfg), nil, nil, synced, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+			require.NoError(t, err)
+			root, err := anchor.BlockRoot()
+			require.NoError(t, err)
+			require.NoError(t, synced.OnHeadStateWithBlockRoot(anchor, root))
+			store.OnTick(tc.timeMs)
+			slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
+			slashing.Attestation_1.AttestingIndices.Append(1)
+			slashing.Attestation_2.AttestingIndices.Append(1)
+
+			err = NewAttesterSlashingService(store, &cfg).ProcessMessage(t.Context(), nil, slashing)
+
+			require.Error(t, err)
+			require.Equal(t, tc.ignored, errors.Is(err, ErrIgnore) && strings.Contains(err.Error(), "disabled"), err.Error())
 		})
 	}
 }
