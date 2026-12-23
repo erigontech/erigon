@@ -37,16 +37,16 @@ import (
 
 const maxListIndexBytes = 9
 
-// A chunk of leaves is encoded and then hashed in one keccak.SumMany256 call, so a four-lane
-// kernel hashes four leaves per permutation. It ends at listChunk leaves or listChunkBytes;
-// the byte bound caps the chunk's memory and fits four leaves of up to 1 MiB, so larger leaves
-// leave lanes empty. A leaf of listOwnLeafBytes or more gets a buffer of its exact size:
-// growing one shared buffer to the byte bound would allocate about twice the chunk.
+// A chunk of leaves is encoded and then hashed with keccak.SumMany256, so a four-lane kernel
+// hashes four leaves per permutation; a chunk of listParallelBytes or more is hashed in groups
+// on several cores. A chunk ends at listChunk leaves or listChunkBytes; the byte bound caps the
+// chunk's memory and fits four leaves of up to 1 MiB, so larger leaves leave lanes empty. A leaf
+// of listOwnLeafBytes or more gets a buffer of its exact size: growing one shared buffer to the
+// byte bound would allocate about twice the chunk.
 const (
-	listChunk        = 64
-	listChunkBytes   = 4 << 20
-	listOwnLeafBytes = 32 << 10
-	// A chunk of at least listParallelBytes is hashed on several cores.
+	listChunk         = 64
+	listChunkBytes    = 4 << 20
+	listOwnLeafBytes  = 32 << 10
 	listParallelBytes = 1 << 20
 )
 
