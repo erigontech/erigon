@@ -58,7 +58,11 @@ func (g ptcVoteForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock
 }
 
 func (g ptcVoteForkGraph) GetHeader(root common.Hash) (*cltypes.BeaconBlockHeader, bool) {
-	block, ok := g.blocks[root]
+	return headerOfBlock(g.blocks, root)
+}
+
+func headerOfBlock(blocks map[common.Hash]*cltypes.SignedBeaconBlock, root common.Hash) (*cltypes.BeaconBlockHeader, bool) {
+	block, ok := blocks[root]
 	if !ok || block == nil || block.Block == nil {
 		return nil, false
 	}
@@ -1242,11 +1246,7 @@ func (g optimisticTestGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBl
 }
 
 func (g optimisticTestGraph) GetHeader(root common.Hash) (*cltypes.BeaconBlockHeader, bool) {
-	b, ok := g.blocks[root]
-	if !ok {
-		return nil, false
-	}
-	return &cltypes.BeaconBlockHeader{Slot: b.Block.Slot, ParentRoot: b.Block.ParentRoot}, true
+	return headerOfBlock(g.blocks, root)
 }
 
 func (g optimisticTestGraph) IsBlockRetained(root common.Hash) bool {
