@@ -36,22 +36,20 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
-type countingDiscardResponseWriter struct {
+type statusResponseWriter struct {
 	header http.Header
 	code   int
-	bytes  int64
 }
 
-func (w *countingDiscardResponseWriter) Header() http.Header { return w.header }
-func (w *countingDiscardResponseWriter) WriteHeader(code int) {
+func (w *statusResponseWriter) Header() http.Header { return w.header }
+func (w *statusResponseWriter) WriteHeader(code int) {
 	w.code = code
 }
 
-func (w *countingDiscardResponseWriter) Write(p []byte) (int, error) {
+func (w *statusResponseWriter) Write(p []byte) (int, error) {
 	if w.code == 0 {
 		w.code = http.StatusOK
 	}
-	w.bytes += int64(len(p))
 	return len(p), nil
 }
 
@@ -160,7 +158,7 @@ func BenchmarkValidatorBalancesHTTP(b *testing.B) {
 				b.Fatalf("unexpected setup status=%d body=%q", checkRec.Code, checkRec.Body.String())
 			}
 
-			w := &countingDiscardResponseWriter{header: make(http.Header)}
+			w := &statusResponseWriter{header: make(http.Header)}
 			var bodyReader bytes.Reader
 			ctx := b.Context()
 			b.ReportAllocs()

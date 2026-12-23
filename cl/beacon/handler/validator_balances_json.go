@@ -55,28 +55,20 @@ func (v *validatorBalances) MarshalBeaconJSONTo(s *jsonstream.Stream) error {
 		return s.Err()
 	}
 	s.WriteArrayStart()
-	if len(v.dense) == 0 && len(v.pairs) == 0 {
-		s.WriteArrayEnd()
-		return s.Err()
-	}
 
 	bp := balanceChunkPool.Get().(*[]byte)
 	defer balanceChunkPool.Put(bp)
 	chunk := (*bp)[:0]
 
-	if len(v.dense) > 0 {
-		for i, balance := range v.dense {
-			var err error
-			if chunk, err = writeBalanceItem(s, chunk, uint64(i), balance); err != nil {
-				return err
-			}
+	var err error
+	for i, balance := range v.dense {
+		if chunk, err = writeBalanceItem(s, chunk, uint64(i), balance); err != nil {
+			return err
 		}
-	} else {
-		for _, pair := range v.pairs {
-			var err error
-			if chunk, err = writeBalanceItem(s, chunk, pair.index, pair.balance); err != nil {
-				return err
-			}
+	}
+	for _, pair := range v.pairs {
+		if chunk, err = writeBalanceItem(s, chunk, pair.index, pair.balance); err != nil {
+			return err
 		}
 	}
 
@@ -91,15 +83,9 @@ func (v *validatorBalances) MarshalBeaconJSONTo(s *jsonstream.Stream) error {
 }
 
 func (v *validatorBalances) MarshalJSON() ([]byte, error) {
-	if v == nil {
-		return []byte("null"), nil
-	}
 	s := jsonstream.Get(nil)
 	defer jsonstream.Put(s)
 	if err := v.MarshalBeaconJSONTo(s); err != nil {
-		return nil, err
-	}
-	if err := s.Err(); err != nil {
 		return nil, err
 	}
 	return bytes.Clone(s.Buffer()), nil
@@ -109,18 +95,14 @@ func writeBalanceItem(s *jsonstream.Stream, chunk []byte, index, balance uint64)
 	if len(chunk) > 0 {
 		chunk = append(chunk, ',')
 	}
-	chunk = appendBalanceJSON(chunk, index, balance)
+	chunk = append(chunk, `{"index":"`...)
+	chunk = strconv.AppendUint(chunk, index, 10)
+	chunk = append(chunk, `","balance":"`...)
+	chunk = strconv.AppendUint(chunk, balance, 10)
+	chunk = append(chunk, `"}`...)
 	if len(chunk) < balanceChunkCap-maxBalanceJSONLen {
 		return chunk, nil
 	}
 	s.WriteRawBytes(chunk)
 	return chunk[:0], s.Err()
-}
-
-func appendBalanceJSON(dst []byte, index, balance uint64) []byte {
-	dst = append(dst, `{"index":"`...)
-	dst = strconv.AppendUint(dst, index, 10)
-	dst = append(dst, `","balance":"`...)
-	dst = strconv.AppendUint(dst, balance, 10)
-	return append(dst, `"}`...)
 }

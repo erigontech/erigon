@@ -17,7 +17,6 @@
 package handler
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -60,15 +59,12 @@ func expectedBalancesResponseJSON(dataJSON string, optimistic, finalized bool) s
 	return fmt.Sprintf(`{"data":%s,"execution_optimistic":%t,"finalized":%t}`+"\n", dataJSON, optimistic, finalized)
 }
 
-func serveBeaconResponse(t *testing.T, resp *beaconhttp.BeaconResponse, accept string) *httptest.ResponseRecorder {
+func serveBeaconResponse(t *testing.T, resp *beaconhttp.BeaconResponse) *httptest.ResponseRecorder {
 	t.Helper()
 	h := beaconhttp.HandleEndpointFunc(func(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 		return resp, nil
 	})
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
-	if accept != "" {
-		req.Header.Set("Accept", accept)
-	}
 	rec := httptest.NewRecorder()
 	h(rec, req)
 	return rec
@@ -187,7 +183,7 @@ func TestResponseValidatorsBalancesEdgeCasesAndDirectMarshal(t *testing.T) {
 		empty := solid.NewUint64ListSSZ(4)
 		for _, filter := range [][]uint64{nil, {0, 1}} {
 			resp := responseValidatorsBalances(filter, empty, true, false)
-			rec := serveBeaconResponse(t, resp, "")
+			rec := serveBeaconResponse(t, resp)
 			require.Equal(t, http.StatusOK, rec.Code)
 			want := expectedBalancesResponseJSON("[]", false, true)
 			require.Equal(t, want, rec.Body.String())
@@ -208,7 +204,7 @@ func TestResponseValidatorsBalancesEdgeCasesAndDirectMarshal(t *testing.T) {
 		for _, finalized := range []bool{false, true} {
 			for _, optimistic := range []bool{false, true} {
 				resp := responseValidatorsBalances(nil, balances, finalized, optimistic)
-				rec := serveBeaconResponse(t, resp, "")
+				rec := serveBeaconResponse(t, resp)
 				require.Equal(t, http.StatusOK, rec.Code)
 				wantData := expectedBalancesDataJSON([]uint64{0, 1, 2, 3, 4}, raw)
 				want := expectedBalancesResponseJSON(wantData, optimistic, finalized)
@@ -229,14 +225,14 @@ func TestResponseValidatorsBalancesEdgeCasesAndDirectMarshal(t *testing.T) {
 		raw := []uint64{10, 20}
 		balances := solid.NewUint64ListSSZFromSlice(len(raw), raw)
 		respWithVersion := responseValidatorsBalances([]uint64{1}, balances, true, false).WithVersion(clparams.DenebVersion)
-		recV := serveBeaconResponse(t, respWithVersion, "")
+		recV := serveBeaconResponse(t, respWithVersion)
 		require.Equal(t, http.StatusOK, recV.Code)
 		require.Equal(t, "deneb", recV.Header().Get("Eth-Consensus-Version"))
 		wantV := `{"data":[{"index":"1","balance":"20"}],"execution_optimistic":false,"finalized":true,"version":"deneb"}` + "\n"
 		require.Equal(t, wantV, recV.Body.String())
 
 		respWithExtra := responseValidatorsBalances([]uint64{1}, balances, true, false).With("custom_flag", 42)
-		recE := serveBeaconResponse(t, respWithExtra, "")
+		recE := serveBeaconResponse(t, respWithExtra)
 		require.Equal(t, http.StatusOK, recE.Code)
 		wantE := `{"custom_flag":42,"data":[{"index":"1","balance":"20"}],"execution_optimistic":false,"finalized":true}` + "\n"
 		require.Equal(t, wantE, recE.Body.String())
@@ -258,7 +254,7 @@ func TestResponseValidatorsBalancesEdgeCasesAndDirectMarshal(t *testing.T) {
 		}
 
 		respAll := responseValidatorsBalances(nil, balances, false, true)
-		recAll := serveBeaconResponse(t, respAll, "")
+		recAll := serveBeaconResponse(t, respAll)
 		require.Equal(t, http.StatusOK, recAll.Code)
 		wantAll := expectedBalancesResponseJSON(expectedBalancesDataJSON(allIndices, raw), true, false)
 		require.Greater(t, len(wantAll), jsonstream.FlushThreshold)
@@ -266,7 +262,7 @@ func TestResponseValidatorsBalancesEdgeCasesAndDirectMarshal(t *testing.T) {
 
 		filter := append([]uint64{count - 1, 7, 7, 5000, count + 10}, allIndices[1:]...)
 		respFiltered := responseValidatorsBalances(filter, balances, true, false)
-		recFiltered := serveBeaconResponse(t, respFiltered, "")
+		recFiltered := serveBeaconResponse(t, respFiltered)
 		require.Equal(t, http.StatusOK, recFiltered.Code)
 		wantFiltered := expectedBalancesResponseJSON(expectedBalancesDataJSON(allIndices[1:], raw), false, true)
 		require.Greater(t, len(wantFiltered), jsonstream.FlushThreshold)
@@ -289,7 +285,7 @@ func TestResponseValidatorsBalancesStateMutationAfterReturn(t *testing.T) {
 	balances.Clear()
 
 	wantAll := expectedBalancesResponseJSON(expectedBalancesDataJSON([]uint64{0, 1, 2, 3}, raw), false, false)
-	recAll := serveBeaconResponse(t, respAll, "")
+	recAll := serveBeaconResponse(t, respAll)
 	require.Equal(t, wantAll, recAll.Body.String())
 
 	marshaledAll, err := json.Marshal(respAll)
@@ -297,7 +293,7 @@ func TestResponseValidatorsBalancesStateMutationAfterReturn(t *testing.T) {
 	require.Equal(t, strings.TrimSuffix(wantAll, "\n"), string(marshaledAll))
 
 	wantFiltered := expectedBalancesResponseJSON(expectedBalancesDataJSON([]uint64{1, 3}, raw), true, true)
-	recFiltered := serveBeaconResponse(t, respFiltered, "")
+	recFiltered := serveBeaconResponse(t, respFiltered)
 	require.Equal(t, wantFiltered, recFiltered.Body.String())
 }
 
@@ -305,7 +301,6 @@ type balanceCountingFailingWriter struct {
 	header http.Header
 	writes int
 	failAt int
-	buf    bytes.Buffer
 }
 
 func (w *balanceCountingFailingWriter) Header() http.Header {
@@ -322,7 +317,7 @@ func (w *balanceCountingFailingWriter) Write(p []byte) (int, error) {
 	if w.failAt > 0 && w.writes >= w.failAt {
 		return 0, io.ErrClosedPipe
 	}
-	return w.buf.Write(p)
+	return len(p), nil
 }
 
 func TestValidatorBalancesNilMarshalBeaconJSONToFailedStream(t *testing.T) {
@@ -365,7 +360,7 @@ func TestResponseValidatorsBalancesFailingWriter(t *testing.T) {
 			}
 			require.ErrorIs(t, err, io.ErrClosedPipe)
 
-			rec := serveBeaconResponse(t, resp, "")
+			rec := serveBeaconResponse(t, resp)
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.NotEmpty(t, rec.Body.Bytes())
 		})
@@ -420,7 +415,7 @@ func TestResponseValidatorsBalancesUsesTypedFastPathAndStreams(t *testing.T) {
 
 	var nilBalances *validatorBalances
 	nilResp := newBeaconResponse(nilBalances).WithFinalized(false)
-	recNil := serveBeaconResponse(t, nilResp, "")
+	recNil := serveBeaconResponse(t, nilResp)
 	require.Equal(t, http.StatusOK, recNil.Code)
 	require.Equal(t, `{"data":null,"execution_optimistic":false,"finalized":false}`+"\n", recNil.Body.String())
 
