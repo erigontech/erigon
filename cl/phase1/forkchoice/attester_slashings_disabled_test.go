@@ -134,9 +134,11 @@ func TestAttesterSlashingWhenStoreEntersGloas(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		fromBlock bool
+		seen      bool
 		want      error
 	}{
 		{name: "standalone slashing", want: ErrAttesterSlashingsDisabled},
+		{name: "standalone slashing seen during the call", seen: true, want: ErrAttesterSlashingsDisabled},
 		{name: "slashing of an imported pre-Gloas block", fromBlock: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -186,22 +188,36 @@ func TestAttesterSlashingWhenStoreEntersGloas(t *testing.T) {
 			require.Equal(t, root, waitForStateLoad(t, graph.getStateStarted))
 			store.timeMs.Store(slotStartTimeMs(store, cfg.SlotsPerEpoch))
 			require.True(t, store.RejectsAttesterSlashings(store.Slot()))
+			if tc.seen {
+				store.setUnequivocating(1)
+			}
 			close(graph.getStateRelease)
 			err = <-result
 
 			require.ErrorIs(t, err, tc.want)
-			require.Equal(t, tc.fromBlock, store.isUnequivocating(1))
+			require.Equal(t, tc.fromBlock || tc.seen, store.isUnequivocating(1))
 			require.Equal(t, tc.fromBlock, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 		})
 	}
 }
 
-func TestKnownAttesterSlashingFromGloasIsDisabled(t *testing.T) {
-	store := newAttesterSlashingsDisabledTestStore(t, 0)
-	store.operationsPool = pool.NewOperationsPool(store.beaconCfg)
-	slashing := newTestAttesterSlashing()
-	store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(slashing), slashing)
+func TestKnownAttesterSlashing(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		gloasEpoch uint64
+		want       error
+	}{
+		{name: "before Gloas", gloasEpoch: 1, want: ErrIgnore},
+		{name: "from Gloas", want: ErrAttesterSlashingsDisabled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newAttesterSlashingsDisabledTestStore(t, tc.gloasEpoch)
+			store.operationsPool = pool.NewOperationsPool(store.beaconCfg)
+			slashing := newTestAttesterSlashing()
+			store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(slashing), slashing)
 
-	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false), ErrAttesterSlashingsDisabled)
-	require.ErrorIs(t, store.OnBlockAttesterSlashing(slashing), ErrIgnore)
+			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false), tc.want)
+			require.ErrorIs(t, store.OnBlockAttesterSlashing(slashing), ErrIgnore)
+		})
+	}
 }
