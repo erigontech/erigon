@@ -27,7 +27,6 @@ import (
 
 type discardResponseWriter struct {
 	header http.Header
-	status int
 	bytes  int
 }
 
@@ -35,9 +34,7 @@ func (w *discardResponseWriter) Header() http.Header {
 	return w.header
 }
 
-func (w *discardResponseWriter) WriteHeader(code int) {
-	w.status = code
-}
+func (*discardResponseWriter) WriteHeader(int) {}
 
 func (w *discardResponseWriter) Write(p []byte) (int, error) {
 	w.bytes += len(p)
@@ -62,24 +59,17 @@ func (m benchNestedMarshaler) MarshalJSON() ([]byte, error) {
 }
 
 func BenchmarkHandleEndpointJSON(b *testing.B) {
-	smallResp := NewBeaconResponse(benchSmallHeaderData{
+	header := benchSmallHeaderData{
 		Root:      "0xee543ec63b0e46274346e7873507fe6ba0da5a9651d8e28d88d690ed826b9d15",
 		Canonical: true,
 		Slot:      "430",
 		Proposer:  "42",
 		Parent:    "0x42800789399d95d700f6f9372b056fdaa3436ff2955cf569135883ca6b558be9",
 		StateRoot: "0x47d0169c3a7a7356233e30841f4a6d95e02f179f0cf1c4078ed2811cb2ac664d",
-	}).WithFinalized(true).WithOptimistic(false).WithVersion(clparams.FuluVersion)
+	}
+	smallResp := NewBeaconResponse(header).WithFinalized(true).WithOptimistic(false).WithVersion(clparams.FuluVersion)
 
-	smallExtraResp := NewBeaconResponse(benchSmallHeaderData{
-		Root:      "0xee543ec63b0e46274346e7873507fe6ba0da5a9651d8e28d88d690ed826b9d15",
-		Canonical: true,
-		Slot:      "430",
-		Proposer:  "42",
-		Parent:    "0x42800789399d95d700f6f9372b056fdaa3436ff2955cf569135883ca6b558be9",
-		StateRoot: "0x47d0169c3a7a7356233e30841f4a6d95e02f179f0cf1c4078ed2811cb2ac664d",
-	}).WithFinalized(true).WithOptimistic(false).WithVersion(clparams.FuluVersion).
-		With("dependent_root", "0x388373a4e73b6162649e55173488a2c7fed169d52872772b17ce34a4061c8042")
+	smallExtraResp := smallResp.With("dependent_root", "0x388373a4e73b6162649e55173488a2c7fed169d52872772b17ce34a4061c8042")
 
 	fuluState := newTestFuluState(b, 128)
 	fullStateResp := NewBeaconResponse(fuluState).
@@ -90,14 +80,8 @@ func BenchmarkHandleEndpointJSON(b *testing.B) {
 
 	nestedItems := make([]benchSmallHeaderData, 256)
 	for i := range nestedItems {
-		nestedItems[i] = benchSmallHeaderData{
-			Root:      "0xee543ec63b0e46274346e7873507fe6ba0da5a9651d8e28d88d690ed826b9d15",
-			Canonical: i%2 == 0,
-			Slot:      "430",
-			Proposer:  "42",
-			Parent:    "0x42800789399d95d700f6f9372b056fdaa3436ff2955cf569135883ca6b558be9",
-			StateRoot: "0x47d0169c3a7a7356233e30841f4a6d95e02f179f0cf1c4078ed2811cb2ac664d",
-		}
+		nestedItems[i] = header
+		nestedItems[i].Canonical = i%2 == 0
 	}
 	nestedRaw, err := json.Marshal(nestedItems)
 	if err != nil {
