@@ -1837,9 +1837,9 @@ type aggregatorVisible struct {
 	visibleEnd   uint64                          // every list is cut here; below filesEnd means a gap
 	filesEnd     uint64                          // dirtyFilesEndTxNumMinimax when this generation was built
 
-	refcnt  atomic.Int32       // live readers
-	retired retiredFiles       // mappings detached when the next generation was published
-	next    *aggregatorVisible // oldest→newest linked-list link (set under dirtyFilesLock)
+	refcnt  concurrent.ShardedCounter // live readers
+	retired retiredFiles              // mappings detached when the next generation was published
+	next    *aggregatorVisible        // oldest→newest linked-list link (set under dirtyFilesLock)
 }
 
 // recalcVisibleFiles must be called with dirtyFilesLock held (writers are
@@ -2601,8 +2601,11 @@ func (a *Aggregator) acquireVisibleFiles() (v *aggregatorVisible) {
 }
 
 // releaseVisibleFiles drops a pin taken by acquireVisibleFiles.
+// Only a drained superseded generation can be reclaimed, and the publisher reclaims after it
+// swaps in the next one, so only a release that leaves a superseded v unpinned takes the lock.
 func (a *Aggregator) releaseVisibleFiles(v *aggregatorVisible) {
-	if v.refcnt.Add(-1) == 0 {
+	v.refcnt.Add(-1)
+	if a.visible.Load() != v && v.refcnt.Load() == 0 {
 		a.reclaimRetired()
 	}
 }

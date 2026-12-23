@@ -233,7 +233,7 @@ func hezeStateWithPQRegistrations(indices ...uint64) *CachingBeaconState {
 
 func addValidators(s *CachingBeaconState, n int) {
 	for range n {
-		if err := s.AddValidator(solid.NewValidator(), 0); err != nil {
+		if err := addValidator(s, solid.NewValidator(), 0); err != nil {
 			panic(err)
 		}
 	}

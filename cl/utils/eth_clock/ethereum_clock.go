@@ -96,6 +96,9 @@ func NewEthereumClockWithNow(genesisTime uint64, genesisValidatorsRoot common.Ha
 	}
 
 	for _, fork := range forkList(beaconCfg.ForkVersionSchedule) {
+		if fork.epoch == math.MaxUint64 || fork.stateVersion > clparams.HighestStateVersion {
+			continue
+		}
 		digest, err := impl.computeForkDigestForVersion(fork.version)
 		if err != nil {
 			panic(err)
@@ -108,8 +111,11 @@ func NewEthereumClockWithNow(genesisTime uint64, genesisValidatorsRoot common.Ha
 	}
 	// Also register fork digests for blob schedule change points (Fulu+)
 	for _, blobEntry := range beaconCfg.BlobSchedule {
+		if blobEntry.Epoch == math.MaxUint64 {
+			continue
+		}
 		stateVersion := beaconCfg.GetCurrentStateVersion(blobEntry.Epoch)
-		if stateVersion < clparams.FuluVersion {
+		if stateVersion < clparams.FuluVersion || stateVersion > clparams.HighestStateVersion {
 			continue
 		}
 		forkVersion := utils.Uint32ToBytes4(beaconCfg.GetForkVersionByVersion(stateVersion))

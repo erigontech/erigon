@@ -54,6 +54,11 @@ func main() {
 }
 
 func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
+	devnet, err := clparams.ReadDevnetConfig(cliCtx.String(caplinflags.CustomConfig.Name), cliCtx.String(caplinflags.CustomGenesisState.Name))
+	if err != nil {
+		return err
+	}
+
 	cfg, err := caplincli.SetupCaplinCli(cliCtx)
 	if err != nil {
 		log.Error("[Phase1] Could not initialize caplin", "err", err)
@@ -111,6 +116,7 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	blockSnapBuildSema := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
 
 	config := newCaplinConfig(cliCtx, cfg)
+	config.Devnet = devnet
 	config.BeaconAPIRouter = rcfg
 	config.NetworkId = networkId
 	return caplin1.RunCaplinService(ctx, executionEngine, config, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema)
@@ -119,6 +125,7 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) clparams.CaplinConfig {
 	return clparams.CaplinConfig{
 		EnableFastConfirmation:    cfg.EnableFastConfirmation,
+		AcceptAttesterSlashings:   cfg.AcceptAttesterSlashings,
 		SentinelAddr:              cliCtx.String(sentinelflags.SentinelServerAddr.Name),
 		SentinelPort:              uint64(cliCtx.Int(sentinelflags.SentinelServerPort.Name)),
 		CaplinDiscoveryAddr:       cfg.Addr,
