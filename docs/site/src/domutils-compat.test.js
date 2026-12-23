@@ -9,7 +9,9 @@ test('local search can select headings and extract their text', () => {
 });
 
 test('webpack can render build errors with the same DOM utilities', () => {
-  const PrettyError = require('pretty-error');
+  const fromCore = createRequire(require.resolve('@docusaurus/core/package.json'));
+  const fromPlugin = createRequire(fromCore.resolve('html-webpack-plugin'));
+  const PrettyError = fromPlugin('pretty-error');
   const printer = new PrettyError();
   assert.match(printer.render(new Error('Invalid heading')), /Invalid heading/);
 });
