@@ -194,3 +194,17 @@ func TestAttesterSlashingPQJSON(t *testing.T) {
 		requireJSONKeys(t, got[key], "attesting_indices", "data")
 	}
 }
+
+func TestProposerSlashingPQJSONRoundTrip(t *testing.T) {
+	want := &ProposerSlashing{}
+	require.NoError(t, want.DecodeSSZ(append(pqSignedHeaderSSZ(0xD0), pqSignedHeaderSSZ(0xE0)...), int(clparams.IzarVersion)))
+	enc, err := json.Marshal(want)
+	require.NoError(t, err)
+	got := &ProposerSlashing{}
+	require.NoError(t, json.Unmarshal(enc, got))
+	wantRoot, err := want.HashSSZ()
+	require.NoError(t, err)
+	gotRoot, err := got.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantRoot, gotRoot)
+}

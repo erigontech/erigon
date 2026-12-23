@@ -87,6 +87,27 @@ func (b *SignedBeaconBlockHeader) MarshalJSON() ([]byte, error) {
 	}{(*plain)(b), solid.SignatureJSON(b.Signature, b.XMSSSignature)})
 }
 
+// UnmarshalJSON takes the signature scheme from the signature length, as the JSON carries no fork version.
+func (b *SignedBeaconBlockHeader) UnmarshalJSON(data []byte) error {
+	type plain SignedBeaconBlockHeader
+	aux := struct {
+		*plain
+		Signature json.RawMessage `json:"signature"`
+	}{plain: (*plain)(b)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.Signature == nil {
+		return nil
+	}
+	var sig hexutil.Bytes
+	if err := json.Unmarshal(aux.Signature, &sig); err != nil {
+		return err
+	}
+	b.pq = len(sig) == clparams.XMSSSignatureSize
+	return solid.UnmarshalSignatureJSON(signatureVersion(b.pq), aux.Signature, &b.Signature, &b.XMSSSignature)
+}
+
 func (b *SignedBeaconBlockHeader) EncodeSSZ(dst []byte) ([]byte, error) {
 	sig, err := solid.EncodeSignatureField(signatureVersion(b.pq), &b.Signature, b.XMSSSignature)
 	if err != nil {
