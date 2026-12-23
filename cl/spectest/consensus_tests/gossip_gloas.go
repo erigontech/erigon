@@ -186,6 +186,8 @@ type gossipServices struct {
 	exit        services.VoluntaryExitService
 	vote        services.AttestationService
 	aggregate   services.AggregateAndProofService
+	blob        services.BlobSidecarsService
+	column      services.DataColumnSidecarService
 }
 
 func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
@@ -285,6 +287,8 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 		vote: services.NewAttestationService(ctx, store, aggregation.NewAggregationPool(ctx, &gossipCfg, networkCfg, clock), clock, syncedData,
 			&gossipCfg, networkCfg, emitters, verifier, false),
 		aggregate: services.NewAggregateAndProofService(ctx, syncedData, store, clock, &gossipCfg, networkCfg, operationsPool, false, verifier, false),
+		blob:      services.NewBlobSidecarService(ctx, &gossipCfg, store, syncedData, clock, emitters, false),
+		column:    services.NewDataColumnSidecarService(ctx, &gossipCfg, clock, store, syncedData, columnStorage, emitters, nil),
 	}
 
 	for i, message := range meta.Messages {
@@ -543,6 +547,10 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 		return processSubnetGossip(ctx, s.vote, message.SubnetID, data, version), nil
 	case strings.HasPrefix(name, "aggregate_"):
 		return processGossip(ctx, s.aggregate, data, version), nil
+	case strings.HasPrefix(name, "blob_sidecar_"):
+		return processSubnetGossip(ctx, s.blob, message.SubnetID, data, version), nil
+	case strings.HasPrefix(name, "data_column_sidecar_"):
+		return processSubnetGossip(ctx, s.column, message.SubnetID, data, version), nil
 	default:
 		return nil, fmt.Errorf("unsupported gossip message file %s", name)
 	}

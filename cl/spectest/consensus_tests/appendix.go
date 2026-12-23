@@ -128,8 +128,8 @@ func init() {
 		WithFn("gossip_beacon_aggregate_and_proof", serviceGossipHandler).
 		WithFn("gossip_beacon_attestation", serviceGossipHandler).
 		WithFn("gossip_beacon_block", serviceGossipHandler).
-		With("gossip_blob_sidecar", spectest.UnimplementedHandler).
-		With("gossip_data_column_sidecar", spectest.UnimplementedHandler).
+		WithFn("gossip_blob_sidecar", serviceGossipHandler).
+		WithFn("gossip_data_column_sidecar", serviceGossipHandler).
 		WithFn("gossip_execution_payload_bid", serviceGossipHandler).
 		WithFn("gossip_execution_payload_envelope", serviceGossipHandler).
 		With("gossip_partial_data_column_sidecar", spectest.UnimplementedHandler).
