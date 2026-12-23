@@ -17,7 +17,6 @@
 package vm
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -25,7 +24,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -232,25 +230,41 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		if err != nil {
 			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
-		if frame.Mode == types.FrameVerify && codeHash.IsEmpty() {
-			scope := frame.Flags & types.FrameApproveBoth
-			if scope == 0 || len(frame.Data) != 0 || !ctx.HasSecp256k1TransactionSignature(target.Value()) {
-				return nil, gas.Execution, ErrExecutionReverted
-			}
-			err = evm.approveFrame(target, uint64(scope))
-			if errors.Is(err, ErrOutOfGas) {
-				return nil, 0, err
-			}
-			return nil, gas.Execution, err
+		defaultCode, err := evm.runsDefaultCode(target, codeHash)
+		if err != nil {
+			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
-		if frame.Mode == types.FrameSender && caller == target && codeHash.IsEmpty() && bytes.HasPrefix(frame.Data, []byte(setDelegateSelector)) {
-			entered = true
-			evm.captureBegin(0, CALL, caller, target, false, frame.Data, gas, frame.Value, nil)
-			left, err := evm.setFrameDelegate(target, frame.Data, gas.Execution)
-			remaining := mdgas.MdGas{Execution: left, State: ctx.StateGasLeft()}
-			evm.traceFrameGasBurn(gas, remaining, err, tracing.GasChangeCallCodeStorage)
-			evm.captureEnd(0, CALL, caller, target, remaining, mdgas.MdGasUsage{}, nil, err)
-			return nil, left, err
+		if defaultCode && frame.Mode == types.FrameVerify {
+			scope := evm.defaultCodeScope(target, gas.Execution)
+			ok, vErr := evm.defaultVerify(scope, target, frame)
+			left := scope.gas
+			evm.putCallContext(scope)
+			if vErr == ErrOutOfGas {
+				return nil, 0, vErr
+			}
+			if vErr == nil && !ok {
+				vErr = ErrExecutionReverted
+			}
+			return nil, left, vErr
+		}
+		if defaultCode && frame.Mode == types.FrameSender && caller == target && len(frame.Data) >= 1 {
+			if op := evm.defaultSenderOp(frame.Data[0]); op != nil {
+				entered = true
+				evm.captureBegin(0, CALL, caller, target, false, frame.Data, gas, frame.Value, nil)
+				scope := evm.defaultCodeScope(target, gas.Execution)
+				ok, opErr := op(scope, target, frame.Data)
+				left := scope.gas
+				evm.putCallContext(scope)
+				if opErr == ErrOutOfGas {
+					left = 0
+				} else if opErr == nil && !ok {
+					opErr = ErrExecutionReverted
+				}
+				remaining := mdgas.MdGas{Execution: left, State: ctx.StateGasLeft()}
+				evm.traceFrameGasBurn(gas, remaining, opErr, tracing.GasChangeCallCodeStorage)
+				evm.captureEnd(0, CALL, caller, target, remaining, mdgas.MdGasUsage{}, nil, opErr)
+				return nil, left, opErr
+			}
 		}
 		delegated, ok, err := evm.CallDelegation(target)
 		if err != nil {
@@ -269,37 +283,6 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 		ret, left, _, err = evm.Call(caller, target, frame.Data, gas, frame.Value, false /* bailout */)
 	}
 	return ret, left.Execution, err
-}
-
-func (evm *EVM) setFrameDelegate(sender accounts.Address, data []byte, gas uint64) (uint64, error) {
-	if len(data) != len(setDelegateSelector)+length.Addr {
-		return gas, ErrExecutionReverted
-	}
-	delegate := common.Address(data[len(setDelegateSelector):])
-	ctx := evm.FrameContext
-	// Installing the first wallet permanently disables the sender's original key.
-	// Even with prior execution approval, that key must have signed this transaction.
-	// The default-account indicator is reserved for set-key, not set-delegate.
-	if delegate == (common.Address{}) || delegate == frameDefaultAccount.Value() ||
-		!ctx.HasSecp256k1TransactionSignature(sender.Value()) {
-		return gas, ErrExecutionReverted
-	}
-	empty, err := evm.intraBlockState.Empty(sender)
-	if err != nil {
-		return gas, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
-	}
-	stateGas := uint64(params.StateGasAuthBase)
-	if empty {
-		stateGas += params.StateGasNewAccount
-	}
-	if gas < params.AccountWriteCostEIP8038 || !ctx.ChargeStateGas(stateGas) {
-		return 0, ErrOutOfGas
-	}
-	code := types.AddressToECDSADisabledDelegation(accounts.InternAddress(delegate))
-	if err := evm.intraBlockState.SetCode(sender, code, tracing.CodeChangeSelfDelegation); err != nil {
-		return gas, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
-	}
-	return gas - params.AccountWriteCostEIP8038, nil
 }
 
 func (evm *EVM) chargeFrameAccess(addr accounts.Address, gas *mdgas.MdGas) bool {
