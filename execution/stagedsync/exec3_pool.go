@@ -47,8 +47,9 @@ type poolTask struct {
 }
 
 type poolWorker struct {
-	w  *exec.WorkerContext
-	tx kv.TemporalTx
+	w     *exec.WorkerContext
+	tx    kv.TemporalTx
+	txGen uint64
 }
 
 type taskHeap []*poolTask
@@ -135,8 +136,10 @@ func (p *taskPool) workerLoop(wk *poolWorker) {
 	}
 }
 
+// ensureTx opens the worker's read tx before a task, and reopens it after SharedDomains.ReopenReadTxs.
 func (wk *poolWorker) ensureTx(p *taskPool) error {
-	if wk.tx != nil {
+	gen := p.pe.doms.ReadTxGen()
+	if wk.tx != nil && wk.txGen == gen {
 		return nil
 	}
 	tx, err := p.pe.cfg.db.BeginTemporalRo(p.pe.workersCtx) //nolint:gocritic // worker-lifetime rotx: rolled back when the worker exits
@@ -150,7 +153,10 @@ func (wk *poolWorker) ensureTx(p *taskPool) error {
 		tx.Rollback()
 		return err
 	}
-	wk.tx = tx
+	if wk.tx != nil {
+		wk.tx.Rollback()
+	}
+	wk.tx, wk.txGen = tx, gen
 	return nil
 }
 

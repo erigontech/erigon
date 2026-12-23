@@ -228,6 +228,8 @@ func stageProgress(t *testing.T, db kv.RoDB, stage stages.SyncStage) (progress u
 
 func noPrune(context.Context, kv.RwTx) error { return nil }
 
+func noPruned() {}
+
 type testWrites struct {
 	flush  func(kv.RwTx) error
 	closed bool
@@ -244,7 +246,7 @@ func TestStartupWriterCommitsPruneBeforeTheBatch(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	w := startWriter(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
 		return stages.SaveStageProgress(tx, stages.Execution, 1)
-	}, handOffs{})
+	}, noPruned, handOffs{})
 	// The callbacks run on the writer goroutine, where a failed require would leave commitBatch waiting.
 	var committed uint64
 	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) error {
@@ -257,6 +259,23 @@ func TestStartupWriterCommitsPruneBeforeTheBatch(t *testing.T) {
 		return tx.Commit()
 	}))
 	require.Equal(t, uint64(1), committed, "prune commits before the batch")
+}
+
+func TestStartupWriterCallsPrunedAfterThePruneCommit(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	committed := make(chan uint64, 1)
+	w := startWriter(t.Context(), db, func(_ context.Context, tx kv.RwTx) error {
+		return stages.SaveStageProgress(tx, stages.Execution, 1)
+	}, func() {
+		var progress uint64
+		_ = db.View(t.Context(), func(roTx kv.Tx) (err error) {
+			progress, err = stages.GetStageProgress(roTx, stages.Execution)
+			return err
+		})
+		committed <- progress
+	}, handOffs{})
+	defer w.stop()
+	require.Equal(t, uint64(1), <-committed, "pruned runs after the prune commits")
 }
 
 func TestStartupWriterFlushesIntoTheBatchTx(t *testing.T) {
@@ -274,7 +293,7 @@ func TestStartupWriterFlushesIntoTheBatchTx(t *testing.T) {
 				defer close(flushed)
 				return save(tx)
 			}
-			w := startWriter(t.Context(), db, noPrune, toHandOffs(handOff))
+			w := startWriter(t.Context(), db, noPrune, noPruned, toHandOffs(handOff))
 			handOff <- writes
 			select {
 			case <-flushed:
@@ -301,7 +320,7 @@ func TestStartupWriterFlushesTheLastHandOffsBeforeTheCommit(t *testing.T) {
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	for batch := uint64(1); batch <= 32; batch++ {
 		buffered, commitment := make(chan kv.BufferedWrites, 1), make(chan kv.BufferedWrites, 1)
-		w := startWriter(t.Context(), db, noPrune, handOffs{buffered: buffered, commitment: commitment})
+		w := startWriter(t.Context(), db, noPrune, noPruned, handOffs{buffered: buffered, commitment: commitment})
 		buffered <- saveExecProgress(batch)
 		commitment <- &testWrites{flush: func(tx kv.RwTx) error { return stages.SaveStageProgress(tx, stages.Senders, batch) }}
 		var exec, senders uint64
@@ -330,7 +349,7 @@ func TestStartupWriterRollsBackWhenPruneFails(t *testing.T) {
 			return err
 		}
 		return pruneErr
-	}, handOffs{buffered: buffered})
+	}, noPruned, handOffs{buffered: buffered})
 	var committed bool
 	require.ErrorIs(t, w.commitBatch(func(kv.TemporalRwTx) error {
 		committed = true
@@ -348,7 +367,7 @@ func TestStartupWriterStopCancelsIt(t *testing.T) {
 		close(pruning)
 		<-ctx.Done()
 		return ctx.Err()
-	}, handOffs{})
+	}, noPruned, handOffs{})
 	<-pruning
 	stopped := make(chan struct{})
 	go func() {
@@ -368,7 +387,7 @@ func TestStartupWriterCommitKeepsBackgroundWorkRunning(t *testing.T) {
 	w := startWriter(t.Context(), db, func(ctx context.Context, _ kv.RwTx) error {
 		pruneCtxErr = ctx.Err
 		return nil
-	}, handOffs{})
+	}, noPruned, handOffs{})
 	require.NoError(t, w.commitBatch(func(tx kv.TemporalRwTx) error { return tx.Commit() }))
 	require.NoError(t, pruneCtxErr(), "block retirement started by the prune runs on its context")
 }

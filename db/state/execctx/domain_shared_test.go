@@ -3179,3 +3179,23 @@ func TestSharedDomain_InMemStorageWipeOfAPartlyStoredTrie(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, storageRoot(t, addr, acc, map[common.Hash][]byte{two: {7}, three: {9}}), root, "a second write after the wipe")
 }
+
+func TestSharedDomain_ReopenOverlayTxOncePerReopenReadTxs(t *testing.T) {
+	ctx := t.Context()
+	db := newTestDb(t, 4)
+	roTx, err := db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	sd, err := execctx.NewSharedDomains(ctx, roTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	var reopens int
+	sd.SetReopenOverlayTx(func() { reopens++ })
+
+	sd.ReopenOverlayTx()
+	require.Zero(t, reopens, "reopened before ReopenReadTxs")
+	sd.ReopenReadTxs()
+	sd.ReopenOverlayTx()
+	sd.ReopenOverlayTx()
+	require.Equal(t, 1, reopens, "one reopen per ReopenReadTxs")
+}
