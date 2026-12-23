@@ -37,16 +37,13 @@ var (
 	frameKeySlot = uint256.MustFromHex("0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500")
 )
 
-// frameAccountKeyPrefix is the verifier address and the key length byte that precede the key.
 const frameAccountKeyPrefix = length.Addr + 1
 
-// FrameKeySlot returns the slot of word i of an account key.
 func FrameKeySlot(i int) accounts.StorageKey {
 	slot := new(uint256.Int).AddUint64(frameKeySlot, uint64(i))
 	return accounts.InternKey(slot.Bytes32())
 }
 
-// FrameAccountKeyWords returns how many storage words hold a key of k bytes.
 func FrameAccountKeyWords(k int) int {
 	return (frameAccountKeyPrefix + k + length.Hash - 1) / length.Hash
 }
@@ -65,9 +62,6 @@ func EncodeFrameAccountKey(verifier common.Address, key []byte) []uint256.Int {
 	return words
 }
 
-// DecodeFrameAccountKey splits stored key words into the verifier and the key.
-// It reports false when the key length is out of range. The caller reads the
-// first two words, then a third one if the result's length asks for it.
 func DecodeFrameAccountKey(data []byte) (verifier common.Address, key []byte, ok bool) {
 	k := int(data[length.Addr])
 	if k < FrameClaimMinLen || k > FrameClaimMaxLen {

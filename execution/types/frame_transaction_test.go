@@ -662,10 +662,8 @@ func TestFrameMixedSignatureVector(t *testing.T) {
 	for i, want := range v.ResolvedClaims {
 		require.Equal(t, string(want), tx.Frames[i].Claim(tx.SenderAddress, tx.WideSigningHash).Claim)
 	}
-	// The secp256k1 frame signs the 32-byte signature hash.
 	require.Equal(t, secp256k1Verifier, accounts.InternAddress(tx.Frames[0].ResolvedTarget(tx.SenderAddress)))
 	require.True(t, verifySecp256k1(tx.Frames[0].ProofInput(tx.WideSigningHash)))
-	// The leanSPHINCS frame signs the 40-byte signature hash with 160-bit parameters.
 	require.Equal(t, leanSphincsVerifier, accounts.InternAddress(tx.Frames[1].ResolvedTarget(tx.SenderAddress)))
 	input := tx.Frames[1].ProofInput(tx.WideSigningHash)
 	require.Equal(t, []byte{40, 40}, input[:2])

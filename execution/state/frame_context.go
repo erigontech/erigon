@@ -58,7 +58,6 @@ func (ts *TransactionState) NewFrameContext(tx *types.FrameTransaction, maxCost 
 	return ctx
 }
 
-// WideSigningHash returns the transaction's 40-byte signature hash.
 func (ctx *FrameContext) WideSigningHash() [types.FrameWideSigHashSize]byte {
 	if !ctx.wideSigHashSet {
 		ctx.wideSigHash = ctx.Transaction.WideSigningHash()
@@ -67,7 +66,6 @@ func (ctx *FrameContext) WideSigningHash() [types.FrameWideSigHashSize]byte {
 	return ctx.wideSigHash
 }
 
-// SigningHash returns the canonical 32-byte signature hash.
 func (ctx *FrameContext) SigningHash() common.Hash {
 	hash := ctx.WideSigningHash()
 	return common.Hash(hash[:32])
@@ -88,8 +86,6 @@ func (ctx *FrameContext) HasClaim(claim types.FrameClaim) bool {
 	return ok
 }
 
-// ProvesKey checks for a verified claim under verifier with this key and the
-// transaction's 32-byte or 40-byte signature hash as its message.
 func (ctx *FrameContext) ProvesKey(verifier common.Address, key []byte) bool {
 	hash := ctx.WideSigningHash()
 	return ctx.HasClaim(types.NewFrameClaim(verifier, key, hash[:length.Hash])) ||

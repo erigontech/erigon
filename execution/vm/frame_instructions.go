@@ -111,9 +111,6 @@ func opFrameParam(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error
 	return pc, nil, nil
 }
 
-// opHasClaim implements HASCLAIM(verifier, offset, length). It pushes 1 if a
-// proof frame of the transaction proved the claim in memory[offset:offset+length]
-// under verifier, comparing resolved claims byte for byte.
 func opHasClaim(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
 	ctx := evm.FrameContext
 	if ctx == nil {

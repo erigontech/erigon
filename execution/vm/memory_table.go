@@ -102,7 +102,6 @@ func memoryLog(callContext *CallContext) (uint64, bool) {
 	return calcMemSize64(callContext.Stack.back2(0, 1))
 }
 
-// HASCLAIM(verifier, offset, length) reads memory only when length can hold a claim.
 func memoryHasClaim(callContext *CallContext) (uint64, bool) {
 	n, ok := hasClaimLength(callContext.Stack.back(2))
 	if !ok {

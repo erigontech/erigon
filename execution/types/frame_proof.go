@@ -51,8 +51,6 @@ const (
 	FrameClaimMaxSize = 2 + 2*FrameClaimMaxLen
 )
 
-// FrameWideSigHashSize is the size in bytes of the wide signature hash. The canonical
-// 32-byte signature hash is its prefix.
 const FrameWideSigHashSize = 40
 
 // FrameClaimLength returns the length of the claim that starts data:
@@ -122,7 +120,6 @@ func NewFrameClaim(verifier common.Address, key, msg []byte) FrameClaim {
 	return FrameClaim{Verifier: verifier, Claim: string(EncodeFrameClaim(key, msg))}
 }
 
-// FrameClaim32Size is the encoded size of a claim with a 32-byte key and msg.
 const FrameClaim32Size = 2 + 2*length.Hash
 
 // EncodeFrameClaim returns k || m || key || msg. It does not check the lengths.

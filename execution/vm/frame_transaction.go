@@ -36,7 +36,6 @@ import (
 // Frames enter their targets directly, without executing an entry-point contract.
 var FrameEntryPoint = accounts.InternAddress(common.HexToAddress("0xaa"))
 
-// The first data byte of a SENDER frame to the sender selects a default code operation.
 const (
 	setDelegateSelector = 0x00
 	setKeySelector      = 0x01
@@ -254,7 +253,6 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			evm.captureEnd(0, CALL, caller, target, remaining, mdgas.MdGasUsage{}, nil, err)
 			return nil, left, err
 		}
-		// The indicator of a keyed account selects the default code by itself: nothing is loaded from the delegate.
 		if !keyed {
 			delegated, ok, err := evm.CallDelegation(target)
 			if err != nil {
@@ -276,9 +274,6 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	return ret, left.Execution, err
 }
 
-// proveFrameAccountKey is the default code's test that the transaction proves the
-// key of account. It reverts without a matching claim and charges gas for the
-// storage reads of a keyed account, leaving zero gas when it cannot cover them.
 func (evm *EVM) proveFrameAccountKey(account accounts.Address, keyed bool, gas *uint64) error {
 	ctx := evm.FrameContext
 	if !keyed {
@@ -310,7 +305,6 @@ func (evm *EVM) proveFrameAccountKey(account accounts.Address, keyed bool, gas *
 	return nil
 }
 
-// frameSload reads a slot for the default code with the access charge of SLOAD.
 func (evm *EVM) frameSload(account accounts.Address, slot accounts.StorageKey, gas *uint64) (uint256.Int, error) {
 	ts := evm.intraBlockState
 	cost := params.WarmStorageReadCostEIP2929
@@ -347,8 +341,6 @@ func (evm *EVM) setFrameDelegate(sender accounts.Address, keyed bool, data []byt
 	return evm.writeFrameIndicator(sender, keyed, types.AddressToECDSADisabledDelegation(accounts.InternAddress(delegate)), gas)
 }
 
-// writeFrameIndicator sets the sender's code to an ECDSA-disabled delegation
-// indicator and returns the execution gas left.
 func (evm *EVM) writeFrameIndicator(sender accounts.Address, keyed bool, code []byte, gas uint64) (uint64, error) {
 	empty, err := evm.intraBlockState.Empty(sender)
 	if err != nil {
@@ -371,9 +363,8 @@ func (evm *EVM) writeFrameIndicator(sender accounts.Address, keyed bool, code []
 	return gas - params.AccountWriteCostEIP8038, nil
 }
 
-// setFrameKey is the default code's set-key operation: it makes the sender a
-// keyed account, or replaces the key of one. The transaction must prove the
-// new key too, so the account cannot move to a key that nothing can sign for.
+// The transaction must prove the new key too, so the account cannot move to a
+// key that nothing can sign for.
 func (evm *EVM) setFrameKey(sender accounts.Address, keyed bool, data []byte, gas uint64) (uint64, error) {
 	const prefix = 1 + length.Addr
 	if len(data) < prefix+types.FrameClaimMinLen || len(data) > prefix+types.FrameClaimMaxLen {
