@@ -64,6 +64,10 @@ and restart with the same data directory.
   `--experimental.commitment-v3=false` for Erigon and `ERIGON_COMMITMENT_V3=false` for standalone
   tools. The downloader accepts symlinks to snapshot directories and refuses symlinks to individual
   files (#27175, #27897, #27942) — by @awskii
+- **Custom chains.** Every timestamp fork after Shanghai needs its predecessor scheduled at the same
+  or an earlier time. For example, a genesis file with `pragueTime` and no `cancunTime` worked in 3.8
+  and now fails at startup. Correct the genesis file and fork overrides before upgrading
+  (#25243) — by @yperbasis
 - **Standalone services.** Upgrade `rpcdaemon` and `txpool` together with Erigon. The private APIs
   are now ETHBACKEND 5.0.1 and KV 7.4.0 (#25243, #26716, #25515) — by @yperbasis, @AskAlexSharov
 - **Startup flags.** Remove `--vmdebug`, `--trace.maxtraces` and `--aa` and their configuration
@@ -123,9 +127,10 @@ and restart with the same data directory.
   by `--rpc.blockrange.limit` (#27344, #27923, #25995) — by @lupin012, @AskAlexSharov
 - **Timeouts.** Debug trace timeouts stop EVM execution. `eth_createAccessList` also respects the
   EVM timeout (#27801, #25992) — by @Sahil-4555, @AskAlexSharov
-- **HTTP clients.** JSON-RPC calls over GET require `Content-Type: application/json`. Empty health
-  checks are unchanged. Loopback clients without forwarding headers receive uncompressed responses
-  by default. Use `--http.compression.loopback` if your local proxy needs compression
+- **HTTP clients.** JSON-RPC calls over GET require `Content-Type: application/json`,
+  `application/json-rpc` or `application/jsonrequest`. Empty health checks are unchanged. Loopback
+  clients without forwarding headers receive uncompressed responses by default. Use
+  `--http.compression.loopback` if your local proxy needs compression
   (#24969, #25626) — by @lupin012
 - **Engine API.** The authenticated port supports HTTP/2 with prior knowledge (h2c). REST-SSZ
   clients must migrate to the routes and formats in
@@ -144,17 +149,19 @@ and restart with the same data directory.
   deployment and `ots_getContractCreator` returns `null` for genesis contracts and delegated
   externally owned accounts (#26512, #24533, #24532) — by @yperbasis, @kriss39
 - **Historical queries.** `eth_capabilities` reports available history as it refills. Queries
-  outside that range can return a pruning error. Historical `eth_getProof` requires a node synced
-  with `--prune.include-commitment-history`. Adding the flag at restart cannot recover missing
-  history (#23776, #25135) — by @yperbasis, @MysticRyuujin
+  outside that range can return a pruning error. `eth_feeHistory` with reward percentiles returns an
+  empty result instead if the oldest requested block is pruned. Historical `eth_getProof` requires a
+  node synced with `--prune.include-commitment-history`. Adding the flag at restart cannot recover
+  missing history (#23776, #25135) — by @yperbasis, @MysticRyuujin
 - **Gas limits.** Omit `gas` to use the default. Explicit zero gas fails in `eth_call`,
   `eth_callMany`, `debug_traceCallMany` and GraphQL calls. Calls in one `eth_callMany` share the RPC
   gas cap, and each result must fit `--rpc.returndata.limit`. Unpriced calls follow the same rules
   as `eth_call` (#27256, #25993, #27457) — by @Sahil-4555, @AskAlexSharov, @awskii
-- **Simulations.** `eth_simulateV1` checks remaining block gas and, when validation is enabled, the
-  transaction gas limit before applying the RPC cap. Exceeding those limits returns `-38015` and
-  `-32602` respectively. An exhausted RPC cap returns `-38013`. Oversized init code returns `-38025`
-  in simulations, `trace_call` and `trace_callMany` (#27391, #27811, #27800) — by @Sahil-4555
+- **Simulations.** `eth_simulateV1` checks remaining block gas before applying the RPC cap and
+  returns `-38015` if a call does not fit. With validation enabled, a call above the transaction gas
+  limit returns `-32602` in blocks from Osaka until Amsterdam. An exhausted RPC cap returns `-38013`.
+  Oversized init code returns `-38025` in simulations, `trace_call` and `trace_callMany`
+  (#27391, #27811, #27800) — by @Sahil-4555
 - **Historical traces.** Remove `gasBailOut`, including any `null` placeholder, from
   `trace_replayTransaction`, `trace_replayBlockTransactions`, `trace_transaction`, `trace_get`,
   `trace_block` and `trace_filter`. Trace settings follow the required arguments directly
@@ -165,20 +172,25 @@ and restart with the same data directory.
 - **Call traces.** `trace_call` and `trace_callMany` accept positional block overrides. Amsterdam
   call trace actions include `stateGasReservoir` (#27016, #27656) — by @lupin012
 - **Trace errors.** `trace_call` and `trace_callMany` return `-32001` for unknown blocks and `4444`
-  for known noncanonical blocks, or `-32001` with `requireCanonical: true`. `trace_filter` returns
-  `-32602` for ranges above `--rpc.blockrange.limit`
+  for known noncanonical blocks, or `-32001` with `requireCanonical: true`.
+  `trace_replayBlockTransactions` returns `-32001` for both. `trace_filter` returns `-32602` for
+  ranges above `--rpc.blockrange.limit`
   (#25030, #26090, #26094) — by @banteg, @lupin012
 - **Overrides and transaction positions.** Trace calls reject unknown override keys.
   `debug_traceCall` also rejects duplicate keys differing only in case and post-Merge difficulty
-  overrides. Debug methods validate transaction positions before checking history retention
+  overrides. `eth_call` and `debug_traceCall` return `-32602` for a block override `number` above 64
+  bits. Before, they used its low 64 bits. Debug methods validate transaction positions before
+  checking history retention
   (#27205, #26911, #27301, #24388) — by @lupin012, @yash251, @takinanton, @yperbasis
 - **Receipts and fees.** `transactionReceipts` subscriptions send one notification for the first
   block after startup or reconnection. More receipt methods include `blockTimestamp` in event logs.
   Empty `eth_feeHistory` results include empty `baseFeePerGas` and `gasUsedRatio` arrays
   (#26362, #26099, #27235) — by @lupin012, @tcoratger
 - **Beacon API.** `GET /eth/v1/events` reads all `topics` parameters. Missing, empty or unknown
-  topics return HTTP 400. Validator-list requests have a 32 MiB body limit. Attestation rewards skip
-  unknown validators and return each validator once in index order
+  topics return HTTP 400. Validator-list requests have a 32 MiB body limit. The `validators`,
+  `validator_balances`, `liveness`, attester duties, sync duties and `sync_committee_subscriptions`
+  endpoints also reject extra data after the JSON value. Attestation rewards skip unknown validators
+  and return each validator once in index order
   (#24722, #27416) — by @0xShadowX, @lystopad
 
 ### Security
@@ -227,7 +239,7 @@ remain inactive on Ethereum mainnet when Glamsterdam starts.
 - **Execution and tracing.** SENDALL preserves contract code, storage and nonce. ECRECOVER charges
   for signer account access. Prestate traces include the signer (#26458, #26473) — by @yperbasis
 
-**Full Changelog** [v3.8.3…v3.9.0](https://github.com/erigontech/erigon/compare/v3.8.3...v3.9.0)
+**Full Changelog**: https://github.com/erigontech/erigon/compare/v3.8.3...v3.9.0
 
 ---
 
