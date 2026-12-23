@@ -355,7 +355,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 
 	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
 	// [REJECT] The aggregate attestation's epoch matches its target -- i.e. aggregate.data.target.epoch == compute_epoch_at_slot(aggregate.data.slot)
-	// Checked only for a block that has been seen. That includes a block that failed validation, which may have no header.
+	// Checked only for a block with a header in fork choice, or one recorded as invalid. Any other block counts as unknown below.
 	if aggregateData.Target.Epoch != epoch && (blockHeaderOK || a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot)) {
 		return errors.New("invalid target epoch in aggregate and proof")
 	}
