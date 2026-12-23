@@ -625,10 +625,13 @@ func (h *handler) handleCallMsg(ctx *callProc, msg *jsonrpcMessage, stream *json
 				returned := false
 				slowTimer := time.AfterFunc(h.slowLogThreshold, func() {
 					mu.Lock()
-					defer mu.Unlock()
-					if !returned {
-						h.log().Info("[rpc.slow] running", "method", msg.Method, "reqid", idForLog(msg.ID), "params", string(msg.Params))
+					if returned {
+						mu.Unlock()
+						return
 					}
+					method, id, params := msg.Method, idForLog(msg.ID).String(), string(msg.Params)
+					mu.Unlock()
+					h.log().Info("[rpc.slow] running", "method", method, "reqid", id, "params", params)
 				})
 				defer func() {
 					slowTimer.Stop()

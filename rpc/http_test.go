@@ -620,54 +620,44 @@ func TestHTTPLargeBodyAllocations(t *testing.T) {
 	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(3*len(body)), "bytes allocated for a %d-byte body", len(body))
 }
 
+// serveAllocs serves body on srv and returns the bytes allocated meanwhile.
+func serveAllocs(t *testing.T, srv *Server, body string) uint64 {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("content-type", "application/json")
+	w := httptest.NewRecorder()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	srv.ServeHTTP(w, req)
+	runtime.ReadMemStats(&after)
+	require.Equal(t, http.StatusOK, w.Code)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
 // TestHTTPTrustedBodyAllocations checks that a server trusting Content-Length reads a large
-// body into one buffer, and one that does not grows it.
+// body into one buffer, one that does not grows it, and one that reuses its body buffer
+// reads the next body of the same size without a new buffer.
 func TestHTTPTrustedBodyAllocations(t *testing.T) {
 	param := strings.Repeat("a", 5*int(smallBodyLimit)+12345)
 	body := `{"jsonrpc":"2.0","id":1,"method":"nosuch_method","params":["` + param + `"]}`
 	for _, trust := range []bool{false, true} {
 		srv := NewServer(1, false, false, false, log.New(), 0)
 		srv.SetTrustContentLength(trust)
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
-		req.Header.Set("content-type", "application/json")
-		w := httptest.NewRecorder()
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		srv.ServeHTTP(w, req)
-		runtime.ReadMemStats(&after)
+		alloc := serveAllocs(t, srv, body)
 		srv.Stop()
-		require.Equal(t, http.StatusOK, w.Code)
-		alloc := after.TotalAlloc - before.TotalAlloc
 		if trust {
 			require.Less(t, alloc, uint64(len(body))*3/2, "trusted")
 		} else {
 			require.Greater(t, alloc, uint64(len(body))*2, "untrusted")
 		}
 	}
-}
 
-// TestHTTPReusedBodyBuffer checks that a server reusing its body buffer reads the next body
-// of the same size without a new buffer.
-func TestHTTPReusedBodyBuffer(t *testing.T) {
-	param := strings.Repeat("a", 5*int(smallBodyLimit)+12345)
-	body := `{"jsonrpc":"2.0","id":1,"method":"nosuch_method","params":["` + param + `"]}`
 	srv := NewServer(1, false, false, false, log.New(), 0)
 	defer srv.Stop()
 	srv.SetTrustContentLength(true)
 	srv.SetReuseBodyBuffer()
-	serve := func() uint64 {
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
-		req.Header.Set("content-type", "application/json")
-		w := httptest.NewRecorder()
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		srv.ServeHTTP(w, req)
-		runtime.ReadMemStats(&after)
-		require.Equal(t, http.StatusOK, w.Code)
-		return after.TotalAlloc - before.TotalAlloc
-	}
-	require.Greater(t, serve(), uint64(len(body)), "first request")
-	require.Less(t, serve(), uint64(len(body))/2, "second request")
+	require.Greater(t, serveAllocs(t, srv, body), uint64(len(body)), "first reused")
+	require.Less(t, serveAllocs(t, srv, body), uint64(len(body))/2, "second reused")
 }
 
 // The slow-log callback reads the request while the call runs, so the next request may reuse the body buffer only
@@ -816,17 +806,21 @@ func TestReadAllBodyGrowthBound(t *testing.T) {
 func TestReadAllBodyTrueSizeGrows(t *testing.T) {
 	lim := int(smallBodyLimit)
 	big := 5*lim + 300_000
-	for _, tc := range []struct{ n, upfront, grows int }{
-		{lim, untrustedUpfront, 0},
-		{lim + 1, untrustedUpfront, 0},
-		{2*lim + 10, untrustedUpfront, 1},
-		{big, untrustedUpfront, 3},
-		{big, big, 0}, // a trusted size is read into one buffer
+	for _, tc := range []struct{ n, upfront, grows, cap int }{
+		{lim, untrustedUpfront, 0, 0},
+		{lim + 1, untrustedUpfront, 0, 0},
+		{2*lim + 10, untrustedUpfront, 1, 0},
+		{big, untrustedUpfront, 3, 0},
+		{big, big, 0, big + 1}, // a trusted size is read into one buffer
 	} {
 		r := &capReader{data: make([]byte, tc.n)}
-		_, err := readAllBody(r, nil, tc.n, tc.upfront, 0)
+		got, err := readAllBody(r, nil, tc.n, tc.upfront, 0)
 		require.NoError(t, err)
+		require.Len(t, got, tc.n)
 		require.Equal(t, tc.grows, r.grows, "n %d upfront %d", tc.n, tc.upfront)
+		if tc.cap > 0 {
+			require.Equal(t, tc.cap, cap(got), "n %d upfront %d", tc.n, tc.upfront)
+		}
 	}
 }
 
