@@ -127,14 +127,14 @@ func init() {
 		WithFn("get_custody_groups", TestGetCustodyGroups).
 		With("gossip_beacon_aggregate_and_proof", spectest.UnimplementedHandler).
 		With("gossip_beacon_attestation", spectest.UnimplementedHandler).
-		With("gossip_beacon_block", spectest.UnimplementedHandler).
+		WithFn("gossip_beacon_block", serviceGossipHandler).
 		With("gossip_blob_sidecar", spectest.UnimplementedHandler).
 		With("gossip_data_column_sidecar", spectest.UnimplementedHandler).
-		WithFn("gossip_execution_payload_bid", gloasGossipHandler).
-		WithFn("gossip_execution_payload_envelope", gloasGossipHandler).
+		WithFn("gossip_execution_payload_bid", serviceGossipHandler).
+		WithFn("gossip_execution_payload_envelope", serviceGossipHandler).
 		With("gossip_partial_data_column_sidecar", spectest.UnimplementedHandler).
-		WithFn("gossip_payload_attestation_message", gloasGossipHandler).
-		WithFn("gossip_proposer_preferences", gloasGossipHandler).
+		WithFn("gossip_payload_attestation_message", serviceGossipHandler).
+		WithFn("gossip_proposer_preferences", serviceGossipHandler).
 		With("gossip_voluntary_exit", spectest.UnimplementedHandler).
 		WithFn("gossip_attester_slashing", gossipAttesterSlashingHandler).
 		WithFn("gossip_bls_to_execution_change", gossipBLSToExecutionChangeHandler).

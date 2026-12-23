@@ -52,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
@@ -99,11 +100,44 @@ func (n *gossipFixtureNow) Set(now time.Time) {
 	n.mu.Unlock()
 }
 
+// gossipFixtureForkGraph fails the state transition of the setup blocks that the fixture marks as failed, as some of
+// them are valid blocks.
+type gossipFixtureForkGraph struct {
+	retainingForkGraph
+	failed map[common.Hash]struct{}
+}
+
+// retainingForkGraph keeps the optional methods that fork choice looks up with a type assertion.
+type retainingForkGraph interface {
+	fork_graph.ForkGraph
+	ReplayStateWithOwnership(common.Hash) (*state.CachingBeaconState, bool, error)
+	WithRetainedBlock(common.Hash, func(func(common.Hash) bool)) bool
+	IsBlockRetained(common.Hash) bool
+}
+
+func (g *gossipFixtureForkGraph) AddChainSegment(block *cltypes.SignedBeaconBlock, fullValidation bool) (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
+	root, err := block.Block.HashSSZ()
+	if err != nil {
+		return nil, fork_graph.LogisticError, err
+	}
+	if _, failed := g.failed[root]; failed {
+		return nil, fork_graph.InvalidBlock, errors.New("fixture block failed its state transition")
+	}
+	return g.retainingForkGraph.AddChainSegment(block, fullValidation)
+}
+
+func (g *gossipFixtureForkGraph) IsBlockInvalid(root common.Hash) bool {
+	_, failed := g.failed[root]
+	return failed || g.retainingForkGraph.IsBlockInvalid(root)
+}
+
 type gossipFixtureStore struct {
 	*forkchoice.ForkChoiceStore
 	admissions forkchoice.ExecutionPayloadEnvelopeAdmissions
 	finalized  *solid.Checkpoint
 	config     *clparams.BeaconChainConfig
+	engine     *forkChoiceSpectestEngine
+	forkGraph  *gossipFixtureForkGraph
 	timeMs     uint64
 	// minTimeMs keeps fork-choice time at or after the slot of the newest imported block, which
 	// Caplin requires even though fixture message times may be earlier.
@@ -140,14 +174,15 @@ func (s *gossipFixtureStore) ViewStateAtBlockRoot(root common.Hash, fn func(*sta
 	})
 }
 
-type gloasGossipServices struct {
+type gossipServices struct {
+	block       services.BlockService
 	bid         services.ExecutionPayloadBidService
 	envelope    services.ExecutionPayloadService
 	attestation services.PayloadAttestationService
 	preferences services.ProposerPreferencesService
 }
 
-func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
+func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	var meta gloasGossipMeta
 	if err := spectest.ReadMeta(root, "meta.yaml", &meta); err != nil {
 		return err
@@ -160,7 +195,9 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	// Pyspec builds the setup chain with Gloas active from genesis, but validates gossip under the
 	// configured fork epoch.
 	gossipCfg := *cfg
-	cfg.GloasForkEpoch = 0
+	if c.Version() >= clparams.GloasVersion {
+		cfg.GloasForkEpoch = 0
+	}
 	if c.Version().IsHezeLineage() {
 		cfg.HezeForkEpoch = 0
 	}
@@ -177,21 +214,29 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	peerDasState := peerdasstate.NewPeerDasState(cfg, networkCfg)
 	peerDas := das.NewPeerDas(nil, cfg, &clparams.CaplinConfig{}, columnStorage, blobStorage, nil, enode.ID{}, clock, peerDasState, nil, nil, db)
 	syncedData := synced_data.NewSyncedDataManager(cfg, true)
-	forkGraph, err := fork_graph.NewForkGraphDisk(anchorState, syncedData, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	diskGraph, err := fork_graph.NewForkGraphDisk(anchorState, syncedData, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
 	if err != nil {
 		return err
 	}
+	retainingGraph, ok := diskGraph.(retainingForkGraph)
+	if !ok {
+		return fmt.Errorf("fork graph %T does not retain blocks", diskGraph)
+	}
+	forkGraph := &gossipFixtureForkGraph{retainingForkGraph: retainingGraph, failed: map[common.Hash]struct{}{}}
+	engine := &forkChoiceSpectestEngine{statuses: map[common.Hash]ForkChoicePayloadStatus{}}
 	forkStore, err := forkchoice.NewForkChoiceStore(
-		clock, anchorState, &forkChoiceSpectestEngine{}, pool.NewOperationsPool(cfg), forkGraph,
+		clock, anchorState, engine, pool.NewOperationsPool(cfg), forkGraph,
 		emitters, syncedData, blobStorage, public_keys_registry.NewInMemoryPublicKeysRegistry(),
 		validator_params.NewValidatorParams(), false, db,
 	)
 	if err != nil {
 		return err
 	}
+	// The fixtures do not include EIP-8560.
+	forkStore.AcceptAttesterSlashings()
 	forkStore.SetSynced(true)
 	forkStore.InitPeerDas(peerDas)
-	store := &gossipFixtureStore{ForkChoiceStore: forkStore, config: cfg}
+	store := &gossipFixtureStore{ForkChoiceStore: forkStore, config: cfg, engine: engine, forkGraph: forkGraph}
 	store.timeMs = (anchorState.GenesisTime() + anchorState.Slot()*cfg.SecondsPerSlot) * 1000
 	store.minTimeMs = store.timeMs
 	if err := store.setFinalizedCheckpoint(root, c, meta.FinalizedCheckpoint); err != nil {
@@ -217,7 +262,8 @@ func gloasGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	}
 
 	epbsPool := pool.NewEpbsPool()
-	fixtureServices := gloasGossipServices{
+	fixtureServices := gossipServices{
+		block:       services.NewBlockService(ctx, db, store, nil, nil, syncedData, clock, &gossipCfg, emitters, nil),
 		bid:         services.NewExecutionPayloadBidService(ctx, syncedData, store, clock, &gossipCfg, epbsPool, emitters, nil),
 		envelope:    services.NewExecutionPayloadService(ctx, syncedData, store, clock, &gossipCfg, emitters, nil),
 		attestation: services.NewPayloadAttestationService(ctx, store, clock, networkCfg, epbsPool, emitters, nil),
@@ -277,19 +323,19 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 		if err := spectest.ReadSsz(root, version, entry.Block+".ssz_snappy", block); err != nil {
 			return fmt.Errorf("read setup block %d %s: %w", i, entry.Block, err)
 		}
+		blockRoot, err := block.Block.HashSSZ()
+		if err != nil {
+			return err
+		}
 		if i == 0 {
 			// Fork choice starts at the anchor. Verify the first fixture block against it
 			// so its envelope can be stored without applying the block a second time.
-			blockRoot, err := block.Block.HashSSZ()
-			if err != nil {
-				return err
-			}
 			if common.Hash(blockRoot) != s.AnchorRoot() {
 				return fmt.Errorf("anchor block %s root does not match anchor state", entry.Block)
 			}
 		}
-		if entry.PayloadStatus != "" {
-			return fmt.Errorf("unsupported setup payload status %q", entry.PayloadStatus)
+		if err := s.setPayloadStatus(block, entry.PayloadStatus); err != nil {
+			return fmt.Errorf("setup block %d %s: %w", i, entry.Block, err)
 		}
 		if entry.Pending {
 			// A pending fixture block has no post-state yet. Importing it here would
@@ -301,14 +347,19 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 			arrival += s.config.AttestationDueMs(true)
 		}
 		s.tick(arrival)
+		if entry.Failed {
+			s.forkGraph.failed[blockRoot] = struct{}{}
+		}
 		var importErr error
 		if i > 0 {
 			importErr = s.ForkChoiceStore.OnBlock(ctx, block, true, true, true)
 		}
-		if entry.Failed && importErr == nil {
+		// Caplin does not import a block whose payload the EL reports as invalid.
+		wantFailure := entry.Failed || entry.PayloadStatus == "INVALIDATED"
+		if wantFailure && importErr == nil {
 			return fmt.Errorf("setup block %d %s: expected import failure", i, entry.Block)
 		}
-		if !entry.Failed && importErr != nil {
+		if !wantFailure && importErr != nil {
 			return fmt.Errorf("setup block %d %s: %w", i, entry.Block, importErr)
 		}
 		if importErr == nil {
@@ -332,6 +383,30 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 	return nil
 }
 
+// setPayloadStatus sets the EL verdict for the payload of a pre-Gloas setup block. A block without a fixture status is
+// NOT_VALIDATED, as in the spec.
+func (s *gossipFixtureStore) setPayloadStatus(block *cltypes.SignedBeaconBlock, status string) error {
+	if block.Version() < clparams.BellatrixVersion || block.Version() >= clparams.GloasVersion {
+		if status != "" {
+			return fmt.Errorf("unsupported payload status %q for %s", status, block.Version())
+		}
+		return nil
+	}
+	var engineStatus engine_types.EngineStatus
+	switch status {
+	case "VALID":
+		engineStatus = engine_types.ValidStatus
+	case "INVALIDATED":
+		engineStatus = engine_types.InvalidStatus
+	case "NOT_VALIDATED", "":
+		engineStatus = engine_types.SyncingStatus
+	default:
+		return fmt.Errorf("unknown payload status %q", status)
+	}
+	s.engine.statuses[block.Block.Body.ExecutionPayload.BlockHash] = ForkChoicePayloadStatus{Status: string(engineStatus)}
+	return nil
+}
+
 func (s *gossipFixtureStore) tick(timeMs uint64) {
 	timeMs = max(timeMs, s.minTimeMs)
 	if timeMs < s.timeMs {
@@ -342,7 +417,7 @@ func (s *gossipFixtureStore) tick(timeMs uint64) {
 	s.timeMs = timeMs
 }
 
-func (s gloasGossipServices) process(ctx context.Context, root fs.FS, version clparams.StateVersion, name string) (error, error) {
+func (s gossipServices) process(ctx context.Context, root fs.FS, version clparams.StateVersion, name string) (error, error) {
 	compressed, err := fs.ReadFile(root, name+".ssz_snappy")
 	if err != nil {
 		return nil, err
@@ -352,6 +427,8 @@ func (s gloasGossipServices) process(ctx context.Context, root fs.FS, version cl
 		return nil, err
 	}
 	switch {
+	case strings.HasPrefix(name, "block_"):
+		return processGossipBlock(ctx, s.block, data, version), nil
 	case strings.HasPrefix(name, "execution_payload_bid_"):
 		return processGossip(ctx, s.bid, data, version), nil
 	case strings.HasPrefix(name, "execution_payload_envelope_"):
@@ -371,6 +448,20 @@ func processGossip[T any](ctx context.Context, service serviceinterface.Service[
 		return err
 	}
 	return service.ProcessMessage(ctx, nil, msg)
+}
+
+// processGossipBlock does not import the block: ProcessMessage also returns the import errors, but the state transition
+// is not part of the gossip verdict.
+func processGossipBlock(ctx context.Context, service services.BlockService, data []byte, version clparams.StateVersion) error {
+	block, err := service.DecodeGossipMessage("", data, version)
+	if err != nil {
+		return err
+	}
+	if err := service.ValidateGossip(ctx, block); err != nil {
+		return err
+	}
+	service.CommitGossipReservation(block)
+	return nil
 }
 
 func gossipVerdict(err error) string {
