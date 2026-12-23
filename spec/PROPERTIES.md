@@ -338,22 +338,47 @@ bytes. It needs a second producer that reached the range another way.
 Where it comes from: an unwind cuts a canonical range and the merge ladder
 rebuilds that name from other pieces. The current mitigation is to withhold.
 
-### F2 — A published range is never unwound out from under a peer
+### F2 — A range is published only once its bytes cannot be contradicted
 
-A range the fleet is serving stays valid. Safe below the finalized tip and at
-risk above it, so the publish frontier belongs at or below an unwind floor.
+An earlier draft of this said the publish frontier belongs at or below an unwind
+floor. There is no unwind floor. An unwind moves the local tip, and that is all
+it does — `RetireToBlock`'s own comment says a block an unwind can still reach
+is simply not collated or retired, and that changesets kept for deep unwinds
+allow an unwind below it. The guards an unwind does have — the
+weak-subjectivity depth, the changeset window that selects mode B — are about
+Caplin reanchoring and what the DB can replay, not about peers.
 
-Retire has such a floor. `execfinality.RetireToBlock` returns `finalized - 1` as
-the last block files may hold, falling back to `head - MaxReorgDepth - 1` when
-finality is unknown or the cycle is the initial one, and `CollateToTxNum` lowers
-it further below the lowest block that still has a changeset, because that block
-can still be unwound.
+Nor is a peer harmed by this node moving its tip: the bytes it downloaded are
+still those bytes. So there is no distinct harm here, and this is not a tenth
+property. It is the condition under which F1 is holdable, and the two harms it
+guards against are already stated:
 
-Merge does not. `MergeMinAgeSteps` holds ranges back near the frontier, but its
-stated reason is giving peers time to finish downloading, not unwind safety, and
-it is off by default. The collision between a cut range and a rebuilt name is
-handled separately again, by withholding. So one position is anchored to finality
-and the others are anchored to a step count, a reorg cushion, or nothing.
+* the node can no longer serve a name it still advertises — P3, which is why
+  the offer comes off before the bytes do; and
+* the node later produces different bytes under a name it has already published
+  — F1, whether because it rebuilt a cut range from other pieces or because the
+  range was never canonical to begin with.
+
+What makes the second avoidable is publishing nothing whose bytes a reorg can
+still contradict, and that bound lives on the producing side rather than the
+publishing side: a name can only be advertised if a file exists, and
+`RetireToBlock` returns `finalized - 1` as the last block files may hold,
+falling back to `head - MaxReorgDepth - 1` without finality or on the initial
+cycle, with `CollateToTxNum` lowering it further below the lowest block that
+still has a changeset.
+
+Retire and merge are then often compared, and they answer different questions.
+`MergeMinAgeSteps` holds ranges back near the frontier so peers can finish
+downloading a narrow file before a wide one consolidates it away — its own
+comment says so — and it is off by default because the bound it is given is
+advisory. That is availability, not finality, and reading it as the merge-side
+equivalent of the retire floor is what produced the floor that does not exist.
+
+Open, and not answered by either: an unwind writes files of its own — the stub
+for the head step, the v4 pair — above where the retire bound stood. Whether
+everything a node can publish inherits the finality bound transitively, by way
+of there being no file above it, is the thing to check, and it is the real
+content of what this property was reaching for.
 
 ### F3 — An owed range can be obtained from someone
 
