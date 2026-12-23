@@ -115,13 +115,17 @@ func TestPruneStateHistoricalReadsServedFromSegments(t *testing.T) {
 	midRootBefore := env.readRoot(t, ctx, midSlot)
 	require.Equal(t, stateRootOf(t, blocks, headSlot), env.readRoot(t, ctx, headSlot))
 
-	// The fixture chain starts past slot 0, so the dense root tables have no
-	// rows outside the transitioned window and would refuse to freeze. Backfill
-	// synthetic roots (never read back: history reads stay within the window)
-	// to make the whole [0, boundary) range freezable, as it is in production.
+	// The fixture chain starts past slot 0, so the dense root tables and the
+	// epoch-start randao mix rows have no rows outside the transitioned window
+	// and would refuse to freeze. Backfill synthetic rows (never read back:
+	// history reads stay within the window) to make the whole [0, boundary)
+	// range freezable, as it is in production.
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
-		for _, table := range []string{kv.BlockRoot, kv.StateRoot} {
+		for _, table := range []string{kv.BlockRoot, kv.StateRoot, kv.RandaoMixes} {
 			for slot := range boundary {
+				if table == kv.RandaoMixes && slot%clparams.MainnetBeaconConfig.SlotsPerEpoch != 0 {
+					continue
+				}
 				key := base_encoding.Encode64ToBytes4(slot)
 				v, err := tx.GetOne(table, key)
 				if err != nil {
@@ -141,7 +145,7 @@ func TestPruneStateHistoricalReadsServedFromSegments(t *testing.T) {
 
 	require.NoError(t, stateSn.DumpCaplinState(ctx, boundary, statePruneTestFileSlots, 0, dirs, 1, log.LvlDebug, log.New()))
 	require.NoError(t, stateSn.OpenFolder())
-	for _, table := range []string{kv.SlotData, kv.BalancesDump, kv.BlockRoot} {
+	for _, table := range []string{kv.SlotData, kv.BalancesDump, kv.BlockRoot, kv.RandaoMixes} {
 		require.Equal(t, boundary, stateSn.ContiguousCoverageEnd(table))
 	}
 
@@ -319,6 +323,8 @@ func TestPruneStateBuildersReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 	defer compressor.Close()
 
 	expected := make(map[uint64][]byte, len(targets))
+	var slotDataRow bytes.Buffer
+	require.NoError(t, (&state_accessors.SlotData{Version: clparams.BellatrixVersion, Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}}).Serialize(&slotDataRow))
 	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
 		previous := newBuildersList()
 		current := []cltypes.Builder{{Balance: 1}, {Balance: 2}}
@@ -340,8 +346,13 @@ func TestPruneStateBuildersReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 			if err := tx.Put(kv.Builders, key, row.Bytes()); err != nil {
 				return err
 			}
-			if err := tx.Put(kv.SlotData, key, []byte{1}); err != nil {
+			if err := tx.Put(kv.SlotData, key, slotDataRow.Bytes()); err != nil {
 				return err
+			}
+			if slot%clparams.MainnetBeaconConfig.SlotsPerEpoch == 0 {
+				if err := tx.Put(kv.ValidatorEffectiveBalance, key, []byte{1}); err != nil {
+					return err
+				}
 			}
 			if slices.Contains(targets, slot) {
 				encoded, err := post.EncodeSSZ(nil)

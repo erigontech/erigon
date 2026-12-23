@@ -285,16 +285,21 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	}
 	be.selfLoopFlush(result)
 
+	committed := be.frontier()
 	valid, target, blocker := be.selfLoopEvaluate(tv, result)
 	if !valid {
 		return pt.rerunAfter(blocker)
 	}
-	return pt.settle(p, result, target)
+	return pt.settle(p, result, target, committed)
 }
 
-func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target int) bool {
+// settle publishes a validated result, or on a non-BAL block first re-validates it once its read target
+// commits. committed is the frontier before the validation: a target already at or below it was final
+// during that scan, so there is no commit to wait for. The exec loop validates the result again in
+// runDepOrderValidation.
+func (pt *poolTask) settle(p *taskPool, result *exec.TxResult, target, committed int) bool {
 	pt.result = result
-	if !pt.be.blockState.HasBAL {
+	if !pt.be.blockState.HasBAL && target > committed {
 		return pt.waitThen(target, psRecheck)
 	}
 	return pt.publish(p)

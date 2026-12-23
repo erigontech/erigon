@@ -448,7 +448,11 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		if hasWrite := s.writeHit(addr, path, key, r); hasWrite {
 			if res.Status() == MVReadResultDone {
 				if prHeader, prOK := s.reads.getHeader(addr, path, key); prOK {
-					if hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
+					// An earlier read recorded wiped at an in-block destruct still holds over a floor
+					// at or below it, even after a revival has written false to the SelfDestruct cell.
+					wipedRead := r.life.state != LifecycleLive && hdr.Version.TxIndex <= r.life.destroyedAt &&
+						prHeader.Version == Version{TxIndex: r.life.destroyedAt, Incarnation: r.life.wipeInc}
+					if !wipedRead && hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
 						s.recordDep(hdr.Version.TxIndex)
 						if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
 							fmt.Printf("%d (%d.%d) WR DEP (%d.%d)!=(%d.%d) %x %s\n",

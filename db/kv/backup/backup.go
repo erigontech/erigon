@@ -26,9 +26,9 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -68,7 +68,7 @@ func growthStepFor(size int64) datasize.ByteSize {
 func openPair(ctx context.Context, from, to string, label kv.Label, exclusive bool, targetPageSize, growthStep datasize.ByteSize, logger log.Logger) (_ kv.RoDB, _ kv.RwDB, err error) {
 	const ThreadsHardLimit = 9_000
 	src, err := mdbx2.New(label, logger).Path(from).
-		RoTxsLimiter(semaphore.NewWeighted(ThreadsHardLimit)).
+		RoTxsLimiter(concurrent.NewSemaphore(ThreadsHardLimit)).
 		WithTableCfg(func(_ kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).
 		Accede(true).
 		Exclusive(exclusive).

@@ -109,14 +109,17 @@ func forkSlot(cfg *clparams.BeaconChainConfig, forkEpoch uint64) uint64 {
 	return math.MaxUint64
 }
 
-func requirePtcWindowEpochRows(cfg *clparams.BeaconChainConfig, getter KeyValueGetter) KeyValueGetter {
+func requireEpochRows(cfg *clparams.BeaconChainConfig, table string, firstSlot uint64, wordLen int, getter KeyValueGetter) KeyValueGetter {
 	return func(slot uint64) ([]byte, []byte, error) {
 		key, value, err := getter(slot)
 		if err != nil {
 			return nil, nil, err
 		}
-		if cfg != nil && slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch >= cfg.GloasForkEpoch && len(value) == 0 {
-			return nil, nil, fmt.Errorf("%w: %s slot %d", errIncompleteStateRange, kv.PtcWindowEpochTable, slot)
+		if cfg != nil && slot%cfg.SlotsPerEpoch == 0 && slot >= firstSlot && len(value) == 0 {
+			return nil, nil, fmt.Errorf("%w: %s slot %d", errIncompleteStateRange, table, slot)
+		}
+		if wordLen != 0 && len(value) != 0 && len(value) != wordLen {
+			return nil, nil, fmt.Errorf("%s slot %d: expected %d bytes, got %d", table, slot, wordLen, len(value))
 		}
 		return key, value, nil
 	}
@@ -164,13 +167,15 @@ func checkStoredPQRegistrationsRow(cfg *clparams.BeaconChainConfig, slot uint64,
 }
 
 func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) SnapshotTypes {
-	ptcWindowEpochGetter := requirePtcWindowEpochRows(cfg, getKvGetterForStateTable(db, kv.PtcWindowEpochTable))
 	pqRegistrationsGetter := requirePQRegistrationsRows(cfg, getKvGetterForStateTable(db, kv.PQRegistrations))
-	var gloasForkSlot, hezeForkSlot uint64
+	var gloasForkSlot, hezeForkSlot, randaoMixesFirstSlot uint64
 	if cfg != nil {
+		randaoMixesFirstSlot = cfg.RoundSlotToEpoch(cfg.GenesisSlot)
 		gloasForkSlot = forkSlot(cfg, cfg.GloasForkEpoch)
 		hezeForkSlot = forkSlot(cfg, cfg.HezeForkEpoch)
 	}
+	ptcWindowEpochGetter := requireEpochRows(cfg, kv.PtcWindowEpochTable, gloasForkSlot, 0, getKvGetterForStateTable(db, kv.PtcWindowEpochTable))
+	randaoMixesGetter := requireEpochRows(cfg, kv.RandaoMixes, randaoMixesFirstSlot, length.Hash, getKvGetterForStateTable(db, kv.RandaoMixes))
 	return SnapshotTypes{
 		KeyValueGetters: map[string]KeyValueGetter{
 			kv.ValidatorEffectiveBalance:     getKvGetterForStateTable(db, kv.ValidatorEffectiveBalance),
@@ -187,7 +192,7 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) 
 			kv.CurrentSyncCommittee:          getKvGetterForStateTable(db, kv.CurrentSyncCommittee),
 			kv.Eth1DataVotes:                 getKvGetterForStateTable(db, kv.Eth1DataVotes),
 			kv.IntraRandaoMixes:              getKvGetterForStateTable(db, kv.IntraRandaoMixes),
-			kv.RandaoMixes:                   getKvGetterForStateTable(db, kv.RandaoMixes),
+			kv.RandaoMixes:                   randaoMixesGetter,
 			kv.BalancesDump:                  getKvGetterForStateTable(db, kv.BalancesDump),
 			kv.EffectiveBalancesDump:         getKvGetterForStateTable(db, kv.EffectiveBalancesDump),
 			kv.PendingConsolidations:         getKvGetterForStateTable(db, kv.PendingConsolidations),
@@ -234,7 +239,7 @@ type SnapshotTypes struct {
 	Compression     map[string]bool
 	GloasForkSlot   uint64
 	HezeForkSlot    uint64
-	// Config enables the replay of the PQRegistrations rows when a range is dumped. Nil disables it.
+	// Config enables the PQRegistrations replay and the ValidatorEffectiveBalance row check when a range is dumped. Nil disables both.
 	Config *clparams.BeaconChainConfig
 }
 
@@ -711,6 +716,11 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 			return err
 		}
 		getter = replayPQRegistrationsRows(replay, getter, rows, job.to)
+	}
+	if job.name == kv.ValidatorEffectiveBalance {
+		view := s.View()
+		defer view.Close()
+		getter = s.requireEffectiveBalanceRows(view, getter)
 	}
 	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name])
 }

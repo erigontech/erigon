@@ -443,7 +443,7 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 		be.blockState.HasBAL = hasBAL
 		pt := newPoolUnitTask(be, 2)
 
-		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0))
+		require.False(t, pt.settle(pe.pool, &exec.TxResult{}, 0, -1))
 
 		if hasBAL {
 			require.Len(t, pe.results, 1, "a BAL block must send the validated result at once, without a second validation")

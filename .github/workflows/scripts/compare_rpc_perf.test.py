@@ -630,5 +630,73 @@ with tempfile.TemporaryDirectory() as tmp:
     check("main prints the class section after the overviews and before the details",
           out.find("p50 latency") < out.find("client classes") < out.find("<details>"), out)
 
+# --- CPU and RSS of the client process -----------------------------------------
+
+
+def rep_node(cpu_percent, rss_gib=1.0, **kwargs):
+    return {**rep(1, 2, 3, **kwargs),
+            "node": {"seconds": 20.0, "cpuSeconds": cpu_percent / 5, "rssMaxBytes": int(rss_gib * 2**30)}}
+
+
+def write_cpu(root, client, label, steps):
+    write_result(root, client, label, [{"qps": q, "testRepetitions": reps} for q, reps in steps.items()])
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    write_cpu(tmp, "erigon", "eth_call", {"100": [rep_node(900)],
+                                          "1000": [rep_node(130, 4), rep_node(500, 6), rep_node(100, 5)]})
+    write_cpu(tmp, "geth", "eth_call", {"100": [rep_node(10)], "1000": [rep_node(200)]})
+    write_cpu(tmp, "reth", "eth_call", {"100": [rep_node(10)], "1000": [rep_node(100, 2.5)]})
+    write_cpu(tmp, "erigon", "even", {"1": [rep_node(105)]})
+    write_cpu(tmp, "reth", "even", {"1": [rep_node(100)]})
+    write_cpu(tmp, "erigon", "failing_peer", {"1": [rep_node(70)]})
+    write_cpu(tmp, "geth", "failing_peer", {"1": [rep_node(100)]})
+    write_cpu(tmp, "reth", "failing_peer", {"1": [rep_node(10, success=0.5)]})
+    write_cpu(tmp, "erigon", "alone", {"1": [rep_node(50)]})
+    write_cpu(tmp, "geth", "alone", {"1": [rep_node(10, rpc_success=0.5)]})
+    write_cpu(tmp, "erigon", "erigon_err", {"1": [rep_node(50, success=0.9)]})
+    write_cpu(tmp, "geth", "erigon_err", {"1": [rep_node(60)]})
+    write_cpu(tmp, "erigon", "no_node", {"1": [rep(1, 2, 3)]})
+    write_cpu(tmp, "geth", "no_node", {"1": [rep_node(60)]})
+    write_cpu(tmp, "erigon", "eth_subscribe_newHeads", {"100": [rep_node(22, 7)]})
+    write_result(tmp, "geth", "died", [{"qps": "1", "error": "server died", "testRepetitions": [rep_node(5, 9)]}])
+    write_cpu(tmp, "erigon", "died", {"1": [rep_node(50)]})
+    res = mod.load_results(tmp)
+    check("cpu is the median over repetitions, in % of one thread", res["eth_call"]["erigon"]["1000"]["cpu"] == 130, res)
+    md = mod.render_cpu(res)
+    rows = [line for line in md.splitlines() if line.startswith("eth_call ")]
+    check("the CPU table has one row per test, at the highest QPS", len(rows) == 1, md)
+    row = overview_row(md, "eth_call", "1000")
+    check("the CPU diff is against the lowest other client, named in vs",
+          row == ["eth_call", "1000", "130%", "200%", "100%*", "+30%", "reth", "🔴🔴"], row)
+    row = overview_row(md, "even", "1")
+    check("a CPU within +-5% is even", row == ["even", "1", "105%", "-", "100%*", "+5%", "reth", "⚪"], row)
+    row = overview_row(md, "failing_peer", "1")
+    check("a client with errors is not compared on the CPU",
+          row == ["failing_peer", "1", "70%*", "100%", "err", "-30%", "geth", "🟢🟢"], row)
+    row = overview_row(md, "alone", "1")
+    check("erigon is green when no other client is without errors",
+          row == ["alone", "1", "50%*", "err", "-", "-", "-", "🟢"], row)
+    row = overview_row(md, "erigon_err", "1")
+    check("erigon with errors is a cross", row == ["erigon_err", "1", "err", "60%*", "-", "-", "-", "❌"], row)
+    row = overview_row(md, "no_node", "1")
+    check("erigon without its CPU is a cross", row == ["no_node", "1", "-", "60%*", "-", "-", "-", "❌"], row)
+    row = overview_row(md, "died", "1")
+    check("a dead client is dead in the CPU table", row == ["died", "1", "50%*", "dead", "-", "-", "-", "🟢"], row)
+    check("eth_subscribe is not in the CPU table", "eth_subscribe" not in md, md)
+    check("the max RSS is over all the tests, a dead step included", "\nerigon 7.0   geth 9.0   reth 2.5\n" in md, md)
+    details = mod.render(res)
+    check("the details have the CPU at every QPS",
+          "| 100 | erigon | 1.00 | 2.00 | 3.00 | 100.00% | 100.00% | 900% |" in details
+          and "| 1 | erigon | 1.00 | 2.00 | 3.00 | 100.00% | 100.00% | - |" in details, details)
+    code, out = run_main(["--results-dir", tmp])
+    check("main prints the CPU table after the overviews and before the details",
+          code == 0 and out.find("max latency") < out.find("CPU of the client") < out.find("<details>"), out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    write_result(tmp, "erigon", "eth_call", [{"qps": "1", "testRepetitions": [rep(1, 2, 3)]}])
+    code, out = run_main(["--results-dir", tmp])
+    check("main without the resources prints no CPU table", code == 0 and "CPU of the client" not in out, out)
+
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

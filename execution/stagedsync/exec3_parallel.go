@@ -158,8 +158,8 @@ func drainToClose(applyResults <-chan applyResult, rootResults <-chan commitment
 	wg.Wait()
 }
 
-// stopKind classifies why the executor was asked to stop. It maps directly
-// to the stage return: done→nil, more→ErrLoopExhausted, bad→fail.err+unwind.
+// stopKind classifies why the executor was asked to stop. The apply loop's close
+// path maps it to the result of the batch.
 type stopKind uint8
 
 const (
