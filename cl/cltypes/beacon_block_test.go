@@ -945,6 +945,109 @@ func TestBeaconBodyDepositsLimit(t *testing.T) {
 	}
 }
 
+func TestBeaconBodyForkReuse(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, tc := range []struct {
+		from, to clparams.StateVersion
+	}{
+		{clparams.ElectraVersion, clparams.DenebVersion},
+		{clparams.DenebVersion, clparams.ElectraVersion},
+		{clparams.FuluVersion, clparams.GloasVersion},
+		{clparams.GloasVersion, clparams.FuluVersion},
+	} {
+		t.Run(tc.from.String()+"To"+tc.to.String(), func(t *testing.T) {
+			check := func(t *testing.T, fresh, reused solid.EncodableHashableSSZ, decode func([]byte, int) error) {
+				t.Helper()
+				want := requireSSZRoot(t, fresh)
+				encoded := requireEncodedSSZ(t, fresh)
+				requireSSZRoot(t, reused)
+				require.NoError(t, decode(encoded, int(tc.to)))
+				require.Equal(t, encoded, requireEncodedSSZ(t, reused))
+				assert.Equal(t, want, requireSSZRoot(t, reused))
+				expectedJSON, err := json.Marshal(fresh)
+				require.NoError(t, err)
+				actualJSON, err := json.Marshal(reused)
+				require.NoError(t, err)
+				assert.JSONEq(t, string(expectedJSON), string(actualJSON))
+			}
+			t.Run("full", func(t *testing.T) {
+				body := NewBeaconBody(cfg, tc.from)
+				check(t, NewBeaconBody(cfg, tc.to), body, body.DecodeSSZ)
+			})
+			t.Run("strict", func(t *testing.T) {
+				body := NewBeaconBody(cfg, tc.from)
+				check(t, NewBeaconBody(cfg, tc.to), body, body.DecodeSSZStrict)
+			})
+			if tc.from < clparams.GloasVersion && tc.to < clparams.GloasVersion {
+				t.Run("blinded", func(t *testing.T) {
+					body := NewBlindedBeaconBody(cfg, tc.from)
+					check(t, NewBlindedBeaconBody(cfg, tc.to), body, body.DecodeSSZ)
+				})
+			}
+		})
+	}
+}
+
+func TestBlindedBeaconBodySetVersion(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	body := NewBlindedBeaconBody(cfg, clparams.ElectraVersion)
+	requireSSZRoot(t, body)
+	body.SetVersion(clparams.DenebVersion)
+	data, err := json.Marshal(body)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), `"execution_requests"`)
+	fresh := NewBlindedBeaconBody(cfg, clparams.DenebVersion)
+	assert.Equal(t, requireSSZRoot(t, fresh), requireSSZRoot(t, body))
+}
+
+func TestBlindedBeaconBodySetVersionWithSlashing(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxAttestations = 64
+	full := NewBeaconBody(&cfg, clparams.ElectraVersion)
+	full.AttesterSlashings.Append(configuredSlashing(full.Version, &cfg, 1))
+	original := requireSSZRoot(t, full.AttesterSlashings.Get(0))
+	body, err := full.BlindedWithHeader(NewEth1Header(full.Version))
+	require.NoError(t, err)
+	body.SetVersion(clparams.DenebVersion)
+	assert.Equal(t, original, requireSSZRoot(t, full.AttesterSlashings.Get(0)))
+
+	fresh := NewBlindedBeaconBody(&cfg, clparams.DenebVersion)
+	fresh.AttesterSlashings.Append(configuredSlashing(fresh.Version, &cfg, 1))
+	encoded := requireEncodedSSZ(t, fresh)
+	assert.Equal(t, encoded, requireEncodedSSZ(t, body))
+	want := requireSSZRoot(t, fresh)
+	decoded := NewBlindedBeaconBody(&cfg, clparams.ElectraVersion)
+	require.NoError(t, decoded.DecodeSSZ(encoded, int(fresh.Version)))
+	for _, candidate := range []*BlindedBeaconBody{fresh, body, decoded} {
+		assert.Equal(t, int(cfg.MaxAttestations), candidate.Attestations.Cap())
+		assert.Equal(t, want, requireSSZRoot(t, candidate))
+	}
+}
+
+func TestBlindedBeaconBodyDecodeAfterSetVersion(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	body := NewBlindedBeaconBody(cfg, clparams.ElectraVersion)
+	body.Deposits.Append(&Deposit{Proof: solid.NewHashVector(DepositProofLength), Data: &DepositData{}})
+	body.SetVersion(clparams.DenebVersion)
+	encoded := requireEncodedSSZ(t, NewBlindedBeaconBody(cfg, body.Version))
+	require.NoError(t, body.DecodeSSZ(encoded, int(body.Version)))
+	require.Zero(t, body.Deposits.Len())
+}
+
+func TestDenebBodyJSONOmitsPreallocatedRequests(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	full := NewBeaconBody(cfg, clparams.DenebVersion)
+	full.ExecutionRequests = NewExecutionRequestsWithVersion(cfg, full.Version)
+	blinded, err := full.BlindedWithHeader(NewEth1Header(full.Version))
+	require.NoError(t, err)
+	for _, body := range []solid.EncodableHashableSSZ{full, blinded} {
+		requireSSZRoot(t, body)
+		data, err := json.Marshal(body)
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), `"execution_requests"`)
+	}
+}
+
 func TestBeaconBodyReusedGloasReceiverDecodesFuluDeposits(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	fulu := NewBeaconBody(cfg, clparams.FuluVersion)

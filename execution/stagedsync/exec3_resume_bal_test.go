@@ -121,7 +121,7 @@ func newResumeBALFixture(t *testing.T) *resumeBALFixture {
 		observer: {Balance: new(big.Int), Nonce: 1, Code: observerCode},
 	}
 	gasPrice := uint256.NewInt(1_000_000_000)
-	fx := buildResumeFixture(t, config, alloc, []*types.LegacyTx{
+	fx := buildResumeFixture(t, config, 30_000_000, alloc, []*types.LegacyTx{
 		{CommonTx: types.CommonTx{Nonce: 0, To: &observer, GasLimit: 1_000_000}, GasPrice: *gasPrice},
 		{CommonTx: types.CommonTx{Nonce: 1, To: &target, Value: *uint256.NewInt(1), GasLimit: 21_000}, GasPrice: *gasPrice},
 		{CommonTx: types.CommonTx{Nonce: 2, To: &observer, GasLimit: 1_000_000}, GasPrice: *gasPrice},
@@ -131,7 +131,7 @@ func newResumeBALFixture(t *testing.T) *resumeBALFixture {
 	return fx
 }
 
-func buildResumeFixture(t *testing.T, config *chain.Config, alloc types.GenesisAlloc, unsigned []*types.LegacyTx) *resumeBALFixture {
+func buildResumeFixture(t *testing.T, config *chain.Config, gasLimit uint64, alloc types.GenesisAlloc, unsigned []*types.LegacyTx) *resumeBALFixture {
 	t.Helper()
 	// The test beacon roots contract writes 1 to slot 0 at block start.
 	beaconRootsCode := []byte{byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP)}
@@ -143,7 +143,7 @@ func buildResumeFixture(t *testing.T, config *chain.Config, alloc types.GenesisA
 	} {
 		alloc[contract.Value()] = types.GenesisAccount{Balance: new(big.Int), Nonce: 1, Code: []byte{byte(vm.STOP)}}
 	}
-	genesis, genesisState, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc})
+	genesis, genesisState, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: config, GasLimit: gasLimit, Alloc: alloc})
 	require.NoError(t, err)
 	genesisState.Close()
 
@@ -593,7 +593,7 @@ func TestResumedBlockWithDelegationChangesIsValid(t *testing.T) {
 		})
 		want = append(want, &types.CodeChange{Index: uint32(nonce) + 1, Bytecode: types.AddressToECDSADisabledDelegation(accounts.InternAddress(next))})
 	}
-	fx := buildResumeFixture(t, config, alloc, txs)
+	fx := buildResumeFixture(t, config, 30_000_000, alloc, txs)
 	list := fx.block.BlockAccessList()
 	i := slices.IndexFunc(list, func(account types.AccountChanges) bool { return account.Address == authority })
 	require.NotEqual(t, -1, i)
@@ -712,4 +712,27 @@ func TestExecLoopPanicMidBlockIsNotInvalidBlock(t *testing.T) {
 	require.Nil(t, verdict)
 	require.ErrorContains(t, err, "finalize failed")
 	require.NotErrorIs(t, err, rules.ErrInvalidBlock)
+}
+
+// TestResumedBlockAboveBaseBALLimitIsValidOnBogota pins that a resumed block
+// is checked against the Bogota item limit, which adds a fixed allowance for the
+// system calls to the gas-based one.
+func TestResumedBlockAboveBaseBALLimitIsValidOnBogota(t *testing.T) {
+	config := chain.TestChainOsakaConfig.Copy()
+	config.AmsterdamTime, config.BogotaTime = common.NewUint64(10), common.NewUint64(10)
+	recipient := common.HexToAddress("0xa11")
+	const gasLimit = 21_000
+	alloc := types.GenesisAlloc{senderIsCoinbaseKey.rawAddress: {Balance: big.NewInt(common.Ether)}}
+	fx := buildResumeFixture(t, config, gasLimit, alloc, []*types.LegacyTx{
+		{CommonTx: types.CommonTx{Nonce: 0, To: &recipient, Value: *uint256.NewInt(1), GasLimit: 21_000}, GasPrice: *uint256.NewInt(1_000_000_000)},
+	})
+	list := fx.block.BlockAccessList()
+	require.Error(t, list.ValidateMaxItems(gasLimit, false))
+	require.NoError(t, list.ValidateMaxItems(gasLimit, true))
+
+	for _, point := range []resumePoint{fromBlockStart, afterBlockInit, afterTx0} {
+		verdict, err := fx.exec(t, fx.block, point)
+		require.NoError(t, err, "resume point %d", point)
+		require.Nil(t, verdict, "resume point %d", point)
+	}
 }

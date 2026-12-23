@@ -261,8 +261,9 @@ func TestSyncRewardsMissingHead(t *testing.T) {
 
 func TestPhase0SyncRewardsBeforePersistence(t *testing.T) {
 	_, blocks, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
-	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
-	block.Block.Slot++
+	block := cltypes.NewSignedBeaconBlock(h.beaconChainCfg, clparams.Phase0Version)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	require.Equal(t, post.Slot()+1, block.Block.Slot)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	fcu.Blocks[root] = block
@@ -274,6 +275,10 @@ func TestPhase0SyncRewardsBeforePersistence(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["`+pk.Hex()+`"]`)))
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var response beaconhttp.EndpointError
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+	epoch := block.Block.Slot / h.beaconChainCfg.SlotsPerEpoch
+	require.Equal(t, "sync committees are disabled at epoch "+strconv.FormatUint(epoch, 10), response.Message)
 }
 
 func TestUnknownSyncCommitteeKey(t *testing.T) {

@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -2149,6 +2150,50 @@ func TestOpenListOpensOnlyNamedFiles(t *testing.T) {
 	require.Equal(10_000-1, int(s.IndicesMax()))
 }
 
+// Releasing a superseded generation that another reader still pins has nothing to reclaim, so
+// it must not wait for dirtyLock.
+func TestReleaseOfPinnedSupersededGenerationSkipsDirtyLock(t *testing.T) {
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, t.TempDir(), snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, log.New())
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	first, second := s.View(), s.View()
+	require.NoError(t, s.OpenFolder()) // supersedes the generation both views pin
+
+	requireCloseSkipsDirtyLock(t, s, first, "the release of a still-pinned superseded generation")
+	second.Close()
+}
+
+// The last release of the current generation has nothing to reclaim yet, so it must not wait for
+// dirtyLock; the publish that supersedes the generation reclaims it.
+func TestLastReleaseOfCurrentGenerationSkipsDirtyLock(t *testing.T) {
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, t.TempDir(), snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, log.New())
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	requireCloseSkipsDirtyLock(t, s, s.View(), "the last release of the current generation")
+
+	require.NoError(t, s.OpenFolder())
+	s.dirtyLock.Lock()
+	defer s.dirtyLock.Unlock()
+	require.Same(t, s.visible.Load(), s.oldestVisible, "the publish reclaims the unpinned generation")
+}
+
+func requireCloseSkipsDirtyLock(t *testing.T, s *BaseRoSnapshots, view *View, release string) {
+	t.Helper()
+	s.dirtyLock.Lock()
+	released := make(chan struct{})
+	go func() {
+		view.Close()
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Error(release + " waited for dirtyLock")
+	}
+	s.dirtyLock.Unlock()
+	<-released
+}
+
 // A reader pinned to generation G1 keeps every segment G1 references alive, even once an
 // unpinned G2 has superseded it. Close must hand those segments to the generation chain
 // rather than close them inline, and the last reader to drain must then release the fds —
@@ -2179,7 +2224,7 @@ func TestCloseKeepsSegmentPinnedByOlderGeneration(t *testing.T) {
 	g2 := s.visible.Load()
 	require.NotSame(g1, g2, "OpenFolder must have published a new generation")
 	require.Zero(g2.refcnt.Load(), "G2 must be unpinned")
-	require.Equal(int32(1), g1.refcnt.Load(), "G1 must still be pinned by the live View")
+	require.Equal(int64(1), g1.refcnt.Load(), "G1 must still be pinned by the live View")
 
 	s.Close()
 
