@@ -319,8 +319,10 @@ func newJSONEncoder(conn Conn) func(v any) error {
 			_, err := conn.Write(append(r, '\n'))
 			return err
 		case *spooledAnswer:
-			r.mem = append(r.mem, '\n')
 			err := r.writeTo(conn)
+			if err == nil {
+				_, err = conn.Write([]byte{'\n'})
+			}
 			if err != nil {
 				_ = conn.Close() // the rest of a cut answer cannot follow
 			}

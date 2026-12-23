@@ -17,9 +17,9 @@
 package rpc
 
 import (
+	"bytes"
 	"io"
 	"os"
-	"slices"
 	"sync/atomic"
 
 	"github.com/c2h5oh/datasize"
@@ -33,9 +33,9 @@ import (
 
 // spoolLimit is how many bytes of answers a server keeps on disk at a time; past it they stay in memory.
 // The spool's pages sit in the page cache, which counts toward a container's memory limit and cannot be
-// reclaimed while under writeback, so by default it also stays within a sixty-fourth of the memory: a
-// node whose heap sits at GOMEMLIMIT was OOM killed with a sixteenth of it in spool pages on top. A
-// value that does not parse stops the node at start, as every dbg.EnvDataSize setting does.
+// reclaimed while under writeback, so by default it also stays within a sixty-fourth of the memory: the
+// pages come on top of a heap that may already sit at GOMEMLIMIT. A value that does not parse stops
+// the node at start, as every dbg.EnvDataSize setting does.
 var spoolLimit = int64(dbg.EnvDataSize("RPC_SPOOL_LIMIT", min(1*datasize.GB, datasize.ByteSize(estimate.TotalMemory()/64))))
 
 // answerSpool is where a server's WS and IPC answers that outgrow the stream's buffer wait until they
@@ -51,26 +51,25 @@ type answerSpool struct {
 type spooledAnswer struct {
 	spool  *answerSpool
 	f      *os.File
-	size   int64  // bytes in f
-	mem    []byte // bytes after f, or all of them while there is no f
-	buf    []byte // the stream's buffer, to copy f to a connection that does not take the file
-	named  bool   // f still has its name, as where an open file cannot be removed
-	noFile bool   // the disk or the dir cannot take a file, so this answer does not try again
-	partly bool   // a part is in memory after the file: the room ran out or a write failed
+	size   int64    // bytes in f
+	mem    [][]byte // what follows f, or the whole answer without f, in the pieces it came in
+	named  bool     // f still has its name, as where an open file cannot be removed
+	noFile bool     // the disk or the dir could not take a file
 }
 
-// Write keeps an answer in memory until it outgrows the stream's buffer, as a block trace that flushes
-// after every transaction may stay small. Once a part is in memory after the file, the rest follows it.
+// Write takes a full buffer of the stream, or the last of the answer. An answer asks for a file once,
+// with its first piece. Once a piece is in memory, the rest follows it, so the order holds.
 func (a *spooledAnswer) Write(p []byte) (int, error) {
 	n := len(p)
-	if a.f == nil && !a.noFile && len(a.mem)+n >= jsonstream.FlushThreshold && a.create(int64(len(a.mem)+n)) {
-		a.mem = append([]byte(nil), a.toFile(a.mem)...) // nil when all of it went, so p can follow
+	if a.f == nil && a.mem == nil {
+		a.create(int64(n))
 	}
-	if a.f != nil && len(a.mem) == 0 {
+	if a.f != nil && a.mem == nil {
 		p = a.toFile(p)
 	}
-	a.partly = a.partly || a.f != nil && len(a.mem)+len(p) > 0
-	a.mem = append(a.mem, p...)
+	if len(p) > 0 {
+		a.mem = append(a.mem, bytes.Clone(p)) // the stream writes its buffer again
+	}
 	return n, nil
 }
 
@@ -87,52 +86,58 @@ func (a *spooledAnswer) toFile(p []byte) []byte {
 	return p[written:]
 }
 
-// create opens the file if the spool has room for need bytes and the disk has the room plus the limit
-// free, so the spool never takes the disk below the limit free, even with all its room in use. Room
-// can come back while the answer grows; a disk below that or a dir that cannot hold a file is not
-// tried again for this answer.
-func (a *spooledAnswer) create(need int64) bool {
+// create opens the file if the spool has room for need bytes and the disk would keep the limit free
+// even with all the room in use.
+func (a *spooledAnswer) create(need int64) {
 	room := a.spool.left.Load()
 	if room < need {
-		return false
+		return
 	}
 	if u, err := disk.Usage(a.spool.dir); err == nil && u.Free >= uint64(room+a.spool.limit) {
 		a.f, _ = os.CreateTemp(a.spool.dir, "rpc-answer-") // nil when it fails
 	}
 	if a.f == nil {
 		a.noFile = true
-		spoolNoDisk.Inc()
-		return false
+		return
 	}
 	// The open file outlives its name, so nothing is left if the process dies.
 	a.named = dir.RemoveFile(a.f.Name()) != nil
-	return true
 }
 
-// used reports whether any of the answer reached the spool, in its file or in memory.
-func (a *spooledAnswer) used() bool { return a.f != nil || a.mem != nil }
+// answer is what to send for the response in s once the method has returned: the stream's buffer when
+// none of it reached the spool, else the spooled answer with the rest of the buffer taken in.
+func (a *spooledAnswer) answer(s *jsonstream.Stream) any {
+	if a.f == nil && a.mem == nil {
+		return rawResponse(s.Buffer())
+	}
+	_, _ = a.Write(s.Buffer())
+	return a
+}
 
-// writeTo copies the answer to w: the file, then the rest from memory. A socket takes the file by
-// sendfile where the OS has it, anything else through buf.
+// writeTo copies the answer to w: the file, then the pieces in memory. A socket takes the file by
+// sendfile where the OS has it, anything else in pieces of the stream's flush threshold.
 func (a *spooledAnswer) writeTo(w io.Writer) error {
 	if a.f != nil {
 		var err error
 		if c, ok := w.(*heldConn); ok {
 			err = c.writeFile(a.f)
 		} else {
-			// A stream that never filled its buffer has a small one, which would copy the file in small pieces.
-			buf := slices.Grow(a.buf, jsonstream.FlushThreshold)
-			_, err = io.CopyBuffer(w, io.NewSectionReader(a.f, 0, a.size), buf[:cap(buf)])
+			_, err = io.CopyBuffer(w, io.NewSectionReader(a.f, 0, a.size), make([]byte, jsonstream.FlushThreshold))
 		}
 		if err != nil {
 			return err
 		}
 	}
-	_, err := w.Write(a.mem)
-	return err
+	for _, p := range a.mem {
+		if _, err := w.Write(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// close drops the answer's file and then gives its room back, so the room never counts a file that is still on disk.
+// close drops the answer's file and then gives its room back, so the room never counts a file that is
+// still on disk, and counts the answer by where it ended up.
 func (a *spooledAnswer) close() {
 	if a.f != nil {
 		_ = a.f.Close()
@@ -140,12 +145,15 @@ func (a *spooledAnswer) close() {
 			_ = dir.RemoveFile(a.f.Name())
 		}
 		a.spool.left.Add(a.size)
-		if a.partly {
-			spoolPartial.Inc()
-		} else {
-			spoolFile.Inc()
-		}
-	} else if !a.noFile && len(a.mem) >= jsonstream.FlushThreshold {
-		spoolNoRoom.Inc() // it asked for a file at every write and the room never had it
+	}
+	switch {
+	case a.f != nil && a.mem != nil:
+		spoolPartial.Inc()
+	case a.f != nil:
+		spoolFile.Inc()
+	case a.noFile:
+		spoolNoDisk.Inc()
+	case a.mem != nil:
+		spoolNoRoom.Inc()
 	}
 }

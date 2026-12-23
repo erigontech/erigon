@@ -319,16 +319,7 @@ func (h *handler) answerBuffered(cp *callProc, msg *jsonrpcMessage) {
 	if msg.isNotification() {
 		return
 	}
-	var answer any = rawResponse(stream.Buffer())
-	if spooled.used() {
-		_ = stream.Flush() // a sink's flush cannot fail, even after an encoding error latched
-		// Without a file the whole answer is in memory and leaves as it does without the spool.
-		answer = rawResponse(spooled.mem)
-		if spooled.f != nil {
-			spooled.buf, answer = stream.Buffer(), spooled
-		}
-	}
-	if err := h.conn.WriteJSON(cp.ctx, answer); err != nil {
+	if err := h.conn.WriteJSON(cp.ctx, spooled.answer(stream)); err != nil {
 		h.log().Debug("Failed to write RPC response", "err", err)
 	}
 }

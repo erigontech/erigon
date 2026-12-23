@@ -18,6 +18,7 @@ package rpc
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -42,7 +43,7 @@ func spooledBytes(t *testing.T, a *spooledAnswer) []byte {
 		b, err = io.ReadAll(io.NewSectionReader(a.f, 0, a.size))
 		assert.NoError(t, err) // also called off the test goroutine
 	}
-	return append(b, a.mem...)
+	return append(b, bytes.Join(a.mem, nil)...)
 }
 
 // spoolCounts is how many answers the spool counted so far, by what became of them.
@@ -124,12 +125,12 @@ func TestSpooledAnswerNoFile(t *testing.T) {
 			counts := spoolCounts()
 			a := &spooledAnswer{spool: spool}
 			answer := answer[:tt.size]
-			for i := range 2 { // the second write asks for a file again only if the first found no room
+			for i := range 2 { // the second write does not ask for a file again
 				_, err := a.Write(answer[i*len(answer)/2 : (i+1)*len(answer)/2])
 				require.NoError(t, err)
 			}
 			require.Nil(t, a.f)
-			require.Equal(t, string(answer), string(a.mem))
+			require.Equal(t, string(answer), string(bytes.Join(a.mem, nil)))
 			a.close()
 			require.Equal(t, tt.room, spool.left.Load())
 			counts[tt.counted]++
@@ -161,36 +162,64 @@ func TestSpooledAnswerKeepsOrder(t *testing.T) {
 	require.Equal(t, counts, spoolCounts())
 }
 
-// An answer stays in memory until it outgrows the stream's buffer, then all of it goes to the file.
-func TestSpooledAnswerSmallStaysInMemory(t *testing.T) {
-	spool := newTestSpool(t.TempDir(), 1<<20)
-	counts := spoolCounts()
-	a := &spooledAnswer{spool: spool}
-	piece := bytes.Repeat([]byte("ab"), jsonstream.FlushThreshold/8) // four make the threshold
-	var answer []byte
-	for range 3 {
-		answer = append(answer, piece...)
-		_, err := a.Write(piece)
-		require.NoError(t, err)
-		require.Nil(t, a.f)
-	}
-	require.Equal(t, counts, spoolCounts())
-	answer = append(answer, piece...)
-	_, err := a.Write(piece)
+// An answer asks for a file once, with its first piece: one that found no room then stays in memory even
+// if room comes back, and one that got its file is counted when it ends.
+func TestSpooledAnswerAsksOnce(t *testing.T) {
+	piece := bytes.Repeat([]byte("ab"), jsonstream.FlushThreshold/2)
+	exact := &spooledAnswer{spool: newTestSpool(t.TempDir(), int64(len(piece)))}
+	_, err := exact.Write(piece)
 	require.NoError(t, err)
+	require.NotNil(t, exact.f, "room for exactly the piece is room")
+	exact.close()
+	spool := newTestSpool(t.TempDir(), int64(len(piece))-1)
+	counts := spoolCounts()
+	late := &spooledAnswer{spool: spool}
+	_, err = late.Write(piece)
+	require.NoError(t, err)
+	spool.left.Store(1 << 20) // another answer ends and frees room
+	_, err = late.Write(piece)
+	require.NoError(t, err)
+	require.Nil(t, late.f)
+	require.Len(t, late.mem, 2)
+	require.Equal(t, string(piece)+string(piece), string(spooledBytes(t, late)))
+
+	a := &spooledAnswer{spool: spool}
+	for range 2 {
+		_, err = a.Write(piece)
+		require.NoError(t, err)
+	}
 	require.NotNil(t, a.f)
 	require.Nil(t, a.mem)
-	require.Equal(t, string(answer), string(spooledBytes(t, a)))
-	require.Equal(t, int64(1<<20-len(answer)), spool.left.Load())
-	small := &spooledAnswer{spool: spool}
-	_, err = small.Write(piece)
-	require.NoError(t, err)
-	small.close() // an answer that never outgrew the buffer is not counted
-	require.Equal(t, counts, spoolCounts())
-	a.close() // counted when it ends, once it is known whether the file took all of it
+	require.Equal(t, string(piece)+string(piece), string(spooledBytes(t, a)))
+	require.Equal(t, int64(1<<20-2*len(piece)), spool.left.Load())
+	require.Equal(t, counts, spoolCounts()) // counted when it ends, once it is known where all of it went
+	a.close()
 	counts[spoolFile]++
 	require.Equal(t, counts, spoolCounts())
+	late.close()
+	counts[spoolNoRoom]++
+	require.Equal(t, counts, spoolCounts())
+	require.Equal(t, int64(1<<20), spool.left.Load())
 }
+
+// A connection that fails in the part held in memory ends the copy with its error.
+func TestSpooledAnswerWriteToError(t *testing.T) {
+	a := &spooledAnswer{mem: [][]byte{[]byte("ab"), []byte("cd"), []byte("ef")}}
+	var got bytes.Buffer
+	failed := errors.New("gone")
+	err := a.writeTo(writerFunc(func(p []byte) (int, error) {
+		if got.Len() > 0 {
+			return 0, failed
+		}
+		return got.Write(p)
+	}))
+	require.ErrorIs(t, err, failed)
+	require.Equal(t, "ab", got.String())
+}
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 // What a failing file does not take stays in memory, and its room is given back.
 func TestSpooledAnswerWriteError(t *testing.T) {
@@ -267,5 +296,5 @@ func TestSpooledAnswerNoFileOnce(t *testing.T) {
 	_, err = a.Write(piece)
 	require.NoError(t, err)
 	require.Nil(t, a.f, "tried the file again")
-	require.Len(t, a.mem, 2*len(piece))
+	require.Len(t, a.mem, 2)
 }

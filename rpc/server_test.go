@@ -902,7 +902,7 @@ func TestServerSpoolReadError(t *testing.T) {
 	defer client.Close()
 	codec := NewCodec(&heldConn{Conn: server})
 	go func() { _, _ = io.Copy(io.Discard, client) }()
-	answer := &spooledAnswer{f: f, size: int64(n), buf: make([]byte, 64)}
+	answer := &spooledAnswer{f: f, size: int64(n)}
 	require.Error(t, codec.WriteJSON(t.Context(), answer))
 	_, err = server.Write([]byte{'\n'})
 	require.ErrorIs(t, err, io.ErrClosedPipe, "connection left open")
