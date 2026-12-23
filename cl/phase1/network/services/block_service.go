@@ -873,9 +873,6 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 	if msg == nil || msg.Block == nil || msg.Block.Body == nil {
 		return errors.New("missing beacon block")
 	}
-	if forkchoice.HasAttesterSlashings(msg.Block) && b.forkchoiceStore.RejectsAttesterSlashings(msg.Block.Slot) {
-		return forkchoice.ErrAttesterSlashingsDisabled
-	}
 	if b.syncedData.Syncing() {
 		return fmt.Errorf("%w: syncing", ErrIgnore)
 	}
@@ -1000,6 +997,9 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 				return fmt.Errorf("%w: parent payload is not verified", ErrIgnore)
 			}
 		}
+	}
+	if forkchoice.HasAttesterSlashings(msg.Block) && b.forkchoiceStore.RejectsAttesterSlashings(msg.Block.Slot) {
+		return forkchoice.ErrAttesterSlashingsDisabled
 	}
 	if msg.Block.ProposerIndex != validationContext.expectedProposer {
 		return fmt.Errorf("block proposer index %d does not match expected proposer %d", msg.Block.ProposerIndex, validationContext.expectedProposer)
