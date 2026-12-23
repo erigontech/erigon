@@ -214,6 +214,17 @@ func TestPQBodyRootSkipsRemovedFields(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
+// The roots come from pyspec: the body is the SSZ encoding of newPQTestBlock's body.
+func TestPQBodyRootMatchesPyspec(t *testing.T) {
+	body := newPQTestBlock(t).Block.Body
+	vrfRoot, err := body.VRFProof.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, "0x6ef7ae789246a4ea57ebba40f1ed88a7613b8eb57fe2ced28776ee2c74b1569c", hexutil.Encode(vrfRoot[:]))
+	root, err := body.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, "0x11b528efa8bb514d7299ab9ac8ae5d30569627e37ee2c959be7d4b7810ae0dd8", hexutil.Encode(root[:]))
+}
+
 func TestNewPQBodyHasTheEmptySelfBuildBidSignature(t *testing.T) {
 	bid := NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.IzarVersion).SignedExecutionPayloadBid
 	require.Equal(t, make([]byte, clparams.XMSSSignatureSize), bid.XMSSSignature)
