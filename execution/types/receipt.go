@@ -122,9 +122,6 @@ func (d *receiptRLP) encode(w io.Writer) error {
 	logs := Logs(d.Logs)
 	logsLen := logs.payloadSize()
 	payloadLen := rlp.StringLen(d.PostStateOrStatus) + rlp.U64Len(d.CumulativeGasUsed) + rlp.StringLen(d.Bloom[:]) + rlp.ListLen(logsLen)
-	if buf, ok := w.(*bytes.Buffer); ok {
-		buf.Grow(rlp.ListLen(payloadLen))
-	}
 	if err := rlp.EncodeListPrefix(payloadLen, w, b[:]); err != nil {
 		return err
 	}

@@ -20,8 +20,10 @@ import (
 	"bytes"
 	"math/rand/v2"
 	"runtime"
+	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -73,4 +75,44 @@ func TestDeriveListRootLargeItemsAllocation(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	// Under the race detector bytes.Buffer allocates twice per growth: twice the items plus rounding.
 	require.LessOrEqual(t, after.TotalAlloc-before.TotalAlloc, uint64(2*n*itemLen+n*listOwnLeafBytes))
+}
+
+func TestDeriveListRootConcurrent(t *testing.T) {
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			tr := NewTestRLPTrie(common.Hash{})
+			values := make([][]byte, 20)
+			var key [maxListIndexBytes]byte
+			for i := range values {
+				values[i] = bytes.Repeat([]byte{byte(g + 1)}, 1+i*(g+1)*500)
+				tr.Update(key[:rlp.EncodeU64ToBuf(uint64(i), key[:])], values[i])
+			}
+			want := tr.Hash()
+			for range 50 {
+				assert.Equal(t, want, DeriveListRoot(len(values), func(i int, w *bytes.Buffer) { w.Write(values[i]) }))
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// Lists that put their one large item at a different position each time grow a different buffer.
+func TestDeriveListRootPoolIsBounded(t *testing.T) {
+	item := make([]byte, 1<<20)
+	for size := 1; size <= 60; size++ {
+		DeriveListRoot(size, func(i int, w *bytes.Buffer) {
+			if i == listIndex(size-1, size) {
+				w.Write(item)
+			} else {
+				w.Write(item[:33<<10])
+			}
+		})
+	}
+	bufs := listBufs.Get().(*[]*bytes.Buffer)
+	total := 0
+	for _, buf := range *bufs {
+		total += buf.Cap()
+	}
+	require.LessOrEqual(t, total, 8<<20)
 }

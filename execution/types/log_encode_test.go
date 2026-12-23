@@ -18,7 +18,7 @@ package types
 
 import (
 	"bytes"
-	"slices"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -63,20 +63,20 @@ func logEncodingSamples() map[string]*Log {
 	}
 }
 
-func TestLogAppendRLPMatchesReflection(t *testing.T) {
+func TestLogEncodeRLPBufMatchesEncodeRLP(t *testing.T) {
 	t.Parallel()
 	for name, l := range logEncodingSamples() {
 		t.Run(name, func(t *testing.T) {
 			want, err := rlp.EncodeToBytes(&rlpLog{Address: l.Address, Topics: l.Topics, Data: l.Data})
 			require.NoError(t, err)
 
-			prefix := []byte{1, 2, 3}
-			require.Equal(t, append(prefix, want...), l.appendRLP(slices.Clip(prefix)))
+			// Data that fits in the scratch buffer and data that does not take different paths.
+			for _, scratch := range []int{0, 32, 4096} {
+				var got bytes.Buffer
+				require.NoError(t, l.encodeRLP(&got, make([]byte, scratch)))
+				require.Equal(t, want, got.Bytes())
+			}
 			require.Equal(t, len(want), l.encodingSize())
-
-			got, err := rlp.EncodeToBytes(l)
-			require.NoError(t, err)
-			require.Equal(t, want, got)
 		})
 	}
 }
@@ -97,4 +97,12 @@ func TestLogsRlpHashMatchesReflectionHash(t *testing.T) {
 	var scratch [32]byte
 	require.NoError(t, flat.encodeRLP(flat.payloadSize(), &buf, scratch[:]))
 	require.Equal(t, RlpHash(flat), crypto.Keccak256Hash(buf.Bytes()))
+}
+
+func TestLogsEncodeRLPToWriterDoesNotAllocate(t *testing.T) {
+	logs := Logs{logEncodingSamples()["four topics, long data"]}
+	buf := new(rlp.EncodingBuf)
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		_ = logs.encodeRLP(logs.payloadSize(), io.Discard, buf[:])
+	}))
 }

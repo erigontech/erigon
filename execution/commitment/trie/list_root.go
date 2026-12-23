@@ -51,6 +51,19 @@ const maxLeafHeader = 9 + (1 + maxListIndexBytes + 1) + 9
 // listBufs holds the leaf buffers of one DeriveListRoot call.
 var listBufs = sync.Pool{New: func() any { return &[]*bytes.Buffer{new(bytes.Buffer)} }}
 
+// maxPooledListBytes bounds what one pool entry keeps: every buffer stays as large as its largest leaf ever.
+const maxPooledListBytes = 8 << 20
+
+func putListBufs(bufs *[]*bytes.Buffer) {
+	total := 0
+	for _, buf := range *bufs {
+		total += buf.Cap()
+	}
+	if total <= maxPooledListBytes {
+		listBufs.Put(bufs)
+	}
+}
+
 type listKey struct {
 	n   int
 	hex [2*maxListIndexBytes + 1]byte
@@ -96,12 +109,8 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 	var hashes [listChunk][32]byte
 	var h listHasher
 	var header [maxLeafHeader]byte
-	pooled := listBufs.Get().(*[]*bytes.Buffer)
-	bufs := *pooled
-	defer func() {
-		*pooled = bufs
-		listBufs.Put(pooled)
-	}()
+	bufs := listBufs.Get().(*[]*bytes.Buffer)
+	defer putListBufs(bufs)
 	lanes := keccak.SumManyLanes()
 	keys[0].set(listIndex(0, size))
 	depths[0] = -1
@@ -116,11 +125,11 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 		}
 
 		cur := 0
-		bufs[0].Reset()
+		(*bufs)[0].Reset()
 		n, chunkBytes := 0, 0
 		for n < maxN && (chunkBytes < listChunkBytes || n%lanes != 0) {
 			// The header depends on the value, so it is written into a gap left before the value.
-			buf := bufs[cur]
+			buf := (*bufs)[cur]
 			start := buf.Len()
 			buf.Write(header[:])
 			encodeIndex(listIndex(first+n, size), buf)
@@ -136,10 +145,10 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 			leaf = leaf[maxLeafHeader-headerLen:]
 			copy(leaf, header[:headerLen])
 			if len(leaf) >= listOwnLeafBytes {
-				if cur++; cur == len(bufs) {
-					bufs = append(bufs, new(bytes.Buffer))
+				if cur++; cur == len(*bufs) {
+					*bufs = append(*bufs, new(bytes.Buffer))
 				}
-				bufs[cur].Reset()
+				(*bufs)[cur].Reset()
 			}
 			leaves[n] = leaf
 			chunkBytes += len(leaf)

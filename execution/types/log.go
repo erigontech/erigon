@@ -383,8 +383,7 @@ type rlpStorageLog struct {
 func (l *Log) EncodeRLP(w io.Writer) error {
 	buf := rlp.NewEncodingBuf()
 	defer buf.Release()
-	_, err := w.Write(l.appendRLP(buf[:0]))
-	return err
+	return l.encodeRLP(w, buf[:])
 }
 
 func (l *Log) payloadSize() int {
@@ -396,20 +395,30 @@ func (l *Log) encodingSize() int {
 	return rlp.ListLen(l.payloadSize())
 }
 
-// appendRLP appends the encoded log to dst. One append per log costs much less than one write per field.
-func (l *Log) appendRLP(dst []byte) []byte {
-	payloadSize, start := l.payloadSize(), len(dst)
-	size := rlp.ListLen(payloadSize)
-	dst = slices.Grow(dst, size)[:start+size]
-	enc := dst[start:]
-	n := rlp.EncodeListPrefixToBuf(payloadSize, enc)
-	n += rlp.EncodeStringToBuf(l.Address[:], enc[n:])
-	n += rlp.EncodeListPrefixToBuf((1+length.Hash)*len(l.Topics), enc[n:])
+// encodeRLP builds the log in b, because one write per log costs much less than one write per field.
+// Data that does not fit in b is written on its own, so it is neither copied nor allocated for.
+func (l *Log) encodeRLP(w io.Writer, b []byte) error {
+	payloadSize := l.payloadSize()
+	headSize := rlp.ListLen(payloadSize) - len(l.Data)
+	b = slices.Grow(b[:0], headSize)[:headSize]
+	n := rlp.EncodeListPrefixToBuf(payloadSize, b)
+	n += rlp.EncodeStringToBuf(l.Address[:], b[n:])
+	n += rlp.EncodeListPrefixToBuf((1+length.Hash)*len(l.Topics), b[n:])
 	for i := range l.Topics {
-		n += rlp.EncodeStringToBuf(l.Topics[i][:], enc[n:])
+		n += rlp.EncodeStringToBuf(l.Topics[i][:], b[n:])
 	}
-	rlp.EncodeStringToBuf(l.Data, enc[n:])
-	return dst
+	if n < headSize {
+		rlp.EncodeStringPrefixToBuf(len(l.Data), b[n:])
+	}
+	if len(l.Data) <= cap(b)-headSize {
+		_, err := w.Write(append(b, l.Data...))
+		return err
+	}
+	if _, err := w.Write(b); err != nil {
+		return err
+	}
+	_, err := w.Write(l.Data)
+	return err
 }
 
 // DecodeRLP implements rlp.Decoder.
@@ -447,13 +456,11 @@ func (logs Logs) encodeRLP(payloadSize int, w io.Writer, b []byte) error {
 	if direct {
 		buf.Grow(payloadSize)
 	}
-	b = b[:0]
 	for _, l := range logs {
 		if direct {
 			b = buf.AvailableBuffer()
 		}
-		b = l.appendRLP(b[:0])
-		if _, err := w.Write(b); err != nil {
+		if err := l.encodeRLP(w, b); err != nil {
 			return err
 		}
 	}
