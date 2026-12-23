@@ -2990,6 +2990,9 @@ func TestBlockServiceGossipAttesterSlashingsRejectBeforeIgnore(t *testing.T) {
 			delete(fcu.Headers, child.Block.ParentRoot)
 		}},
 		{name: "unverified parent payload"},
+		{name: "syncing node", setup: func(service *blockService, _ *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
+			service.syncedData = synced_data.NewSyncedDataManager(service.beaconCfg, true)
+		}, wantIgnore: "syncing"},
 		{name: "already seen", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
 			service.seenBlocksCache.Add(blockGossipKey(child), seenBlock{})
 		}, wantIgnore: "block already seen for proposer and slot"},

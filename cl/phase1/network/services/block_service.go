@@ -876,7 +876,7 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 	if b.syncedData.Syncing() {
 		return fmt.Errorf("%w: syncing", ErrIgnore)
 	}
-	// [REJECT] The block contains no attester slashings. The future slot, finalized slot and parent checks come after it.
+	// [REJECT] The block contains no attester slashings.
 	if forkchoice.HasAttesterSlashings(msg.Block) && b.forkchoiceStore.RejectsAttesterSlashings(msg.Block.Slot) {
 		return forkchoice.ErrAttesterSlashingsDisabled
 	}
