@@ -25,11 +25,12 @@ You can optionally force Caplin to use the Engine API interface by setting the `
 
 When in use (with external CL clients), the Engine API provides essential methods for Proof-of-Stake operations:
 
-* Payload Execution: `engine_newPayloadV1/V2/V3/V4` validates and executes blocks sent by the CL.
-* Fork Choice Updates: `engine_forkchoiceUpdatedV1/V2/V3` updates the chain head and triggers block building.
-* Payload Retrieval: `engine_getPayloadV1/V2/V3/V4` retrieves built blocks for the CL to propose.
-* Payload Bodies: `engine_getPayloadBodiesByHashV1` and `engine_getPayloadBodiesByRangeV1` fetch historical data.
-* Blob Retrieval: `engine_getBlobsV1/V2/V3` retrieves blobs by versioned hash, with V3 adding support for PeerDAS data columns.
+* Payload Execution: `engine_newPayloadV1` to `engine_newPayloadV5` validate and execute blocks sent by the CL. V5, for Amsterdam, also carries the block access list.
+* Fork Choice Updates: `engine_forkchoiceUpdatedV1` to `engine_forkchoiceUpdatedV4` update the chain head and trigger block building.
+* Payload Retrieval: `engine_getPayloadV1` to `engine_getPayloadV6` retrieve built blocks for the CL to propose.
+* Payload Bodies: `engine_getPayloadBodiesByHashV1/V2` and `engine_getPayloadBodiesByRangeV1/V2` fetch historical data. V2 also returns block access lists.
+* Blob Retrieval: `engine_getBlobsV1` to `engine_getBlobsV4` retrieve blobs by versioned hash.
+* Client Information: `engine_getClientVersionV1` and `engine_exchangeCapabilities`.
 
 #### Configuration and Security
 
@@ -38,3 +39,8 @@ For security, the Engine API listens on port 8551 by default and requires JWT au
 * A JWT secret is automatically generated and saved in the file `jwt.hex` within your data directory.
 * This secret must be shared with your external consensus layer client to establish secure communication.
 * If your CL client runs on a different machine, you must expose the API using `--authrpc.addr 0.0.0.0` and configure virtual hosts appropriately with `--authrpc.vhosts`.
+* Every request on this port needs a valid JWT, including `/health`.
+* The port also serves the Engine REST API with Simple Serialize (SSZ) bodies under `/engine/v1/`, following [execution-apis#793](https://github.com/ethereum/execution-apis/pull/793). Fork-specific requests name the fork in the `Eth-Execution-Version` header.
+* Clients can use HTTP/2 without TLS (h2c with prior knowledge).
+* `--rpc.batch.limit` caps JSON-RPC batches on this port too.
+* GraphQL is not served on this port, and JSON-RPC responses on it are never compressed.
