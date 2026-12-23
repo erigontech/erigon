@@ -395,9 +395,8 @@ func TestWriterShardedUniformDistribution(t *testing.T) {
 	require.NoError(err)
 	defer r.Close()
 
-	const window = 128 << 10
-	require.Greater(len(r.m), window)
-	require.NotZero(len(r.m) % window)
+	require.Greater(len(r.m), linuxReadAheadWindow)
+	require.NotZero(len(r.m) % linuxReadAheadWindow)
 	r.MadvWillNeed()
 
 	for k := range keys {
