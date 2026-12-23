@@ -55,14 +55,6 @@ func benchRealisticValidator(i int) Validator {
 	)
 }
 
-func benchRealisticValidatorSet(n int) *ValidatorSet {
-	set := NewValidatorSet(n)
-	for i := range n {
-		set.Append(benchRealisticValidator(i))
-	}
-	return set
-}
-
 func BenchmarkValidatorMarshalJSON(b *testing.B) {
 	val := benchRealisticValidator(42)
 	view := val.View()
@@ -101,7 +93,10 @@ func BenchmarkValidatorMarshalJSON(b *testing.B) {
 func BenchmarkValidatorSetMarshalJSON(b *testing.B) {
 	for _, n := range []int{128, 65_536} {
 		b.Run(fmt.Sprintf("%d", n), func(b *testing.B) {
-			set := benchRealisticValidatorSet(n)
+			set := NewValidatorSet(n)
+			for i := range n {
+				set.Append(benchRealisticValidator(i))
+			}
 			sample, err := set.MarshalJSON()
 			if err != nil {
 				b.Fatal(err)
