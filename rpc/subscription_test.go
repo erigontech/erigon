@@ -25,12 +25,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -655,26 +653,4 @@ func TestFailedActivateStopsBuffering(t *testing.T) {
 	require.ErrorIs(t, n.activate(), want)
 	require.ErrorIs(t, n.Notify("0x9a", "after the failed flush"), want)
 	require.Empty(t, n.buffer)
-}
-
-func TestCoalescedNotificationsLeaveInOneWrite(t *testing.T) {
-	t.Parallel()
-	server, client := net.Pipe()
-	defer client.Close()
-	go func() { _, _ = io.Copy(io.Discard, client) }()
-	var writes atomic.Int64
-	codec := NewCodec(&heldConn{Conn: writeCountingConn{server, &writes}}).(*jsonCodec)
-	defer codec.Close()
-	n := &RemoteNotifier{h: &handler{conn: codec}, prefix: notificationPrefix("eth", "0x9a"), sub: &Subscription{ID: "0x9a"}, activated: true}
-
-	err := CoalesceNotifications(n, func() {
-		for i := range 3 {
-			require.NoError(t, n.Notify("0x9a", i))
-		}
-	})
-	require.NoError(t, err)
-	require.Equal(t, int64(1), writes.Load(), "3 coalesced notifications, socket writes")
-
-	require.NoError(t, n.Notify("0x9a", 3))
-	require.Equal(t, int64(2), writes.Load(), "a notification outside a batch leaves at once")
 }

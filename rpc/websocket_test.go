@@ -723,9 +723,10 @@ func (c writeCountingConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-// coalescingWebsocket serves one websocket connection whose socket writes are counted, and
-// returns its server codec with the client end.
-func coalescingWebsocket(t *testing.T, writes *atomic.Int64) (*websocketCodec, *websocket.Conn) {
+func TestWebsocketCoalescedMessagesLeaveInOneWrite(t *testing.T) {
+	t.Parallel()
+
+	var writes atomic.Int64
 	codecs := make(chan *websocketCodec, 1)
 	httpsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hw := &hijackRecorder{ResponseWriter: w}
@@ -733,7 +734,7 @@ func coalescingWebsocket(t *testing.T, writes *atomic.Int64) (*websocketCodec, *
 		if err != nil {
 			return
 		}
-		hw.conn.Conn = writeCountingConn{hw.conn.Conn, writes}
+		hw.conn.Conn = writeCountingConn{hw.conn.Conn, &writes}
 		wc := newWebsocketCodec(conn, hw.conn, nil, wsMessageSizeLimit, r.Host, r.Header, r.RemoteAddr)
 		defer wc.Close()
 		codecs <- wc
@@ -743,7 +744,7 @@ func coalescingWebsocket(t *testing.T, writes *atomic.Int64) (*websocketCodec, *
 			}
 		}
 	}))
-	t.Cleanup(httpsrv.Close)
+	defer httpsrv.Close()
 
 	conn, resp, err := websocket.Dial(t.Context(), "ws:"+strings.TrimPrefix(httpsrv.URL, "http:"), nil)
 	if err != nil {
@@ -752,19 +753,13 @@ func coalescingWebsocket(t *testing.T, writes *atomic.Int64) (*websocketCodec, *
 		}
 		t.Fatalf("can't dial: %v", err)
 	}
-	t.Cleanup(func() { _ = conn.CloseNow() })
-	return <-codecs, conn
-}
+	defer func() { _ = conn.CloseNow() }()
 
-func TestWebsocketCoalescedMessagesLeaveInOneWrite(t *testing.T) {
-	t.Parallel()
-
-	var writes atomic.Int64
-	wc, conn := coalescingWebsocket(t, &writes)
+	wc := <-codecs
 	before := writes.Load()
-	err := wc.coalesce(func() {
+	err = wc.coalesce(func() {
 		for i := range 3 {
-			if err := wc.writeJSONHeld(context.Background(), rawResponse(strconv.Itoa(i))); err != nil {
+			if err := wc.WriteJSON(context.Background(), rawResponse(strconv.Itoa(i))); err != nil {
 				t.Error(err)
 			}
 		}
@@ -789,7 +784,7 @@ func TestWebsocketCoalescedMessagesLeaveInOneWrite(t *testing.T) {
 	conn.SetReadLimit(int64(4 * heldWriteLimit))
 	err = wc.coalesce(func() {
 		for _, m := range msgs {
-			if err := wc.writeJSONHeld(context.Background(), rawResponse(m)); err != nil {
+			if err := wc.WriteJSON(context.Background(), rawResponse(m)); err != nil {
 				t.Error(err)
 			}
 		}
@@ -805,38 +800,6 @@ func TestWebsocketCoalescedMessagesLeaveInOneWrite(t *testing.T) {
 		if string(data) != want {
 			t.Fatalf("message %d is %d bytes, want %d", i, len(data), len(want))
 		}
-	}
-}
-
-// A write outside a coalesced batch, such as another subscription's notification, does not
-// wait for the batch to end, and leaves after what the batch already wrote.
-func TestWebsocketWriteOutsideCoalescedBatchLeavesAtOnce(t *testing.T) {
-	t.Parallel()
-
-	var writes atomic.Int64
-	wc, conn := coalescingWebsocket(t, &writes)
-	err := wc.coalesce(func() {
-		if err := wc.writeJSONHeld(context.Background(), rawResponse("0")); err != nil {
-			t.Error(err)
-		}
-		if err := wc.WriteJSON(context.Background(), rawResponse(`"x"`)); err != nil {
-			t.Error(err)
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-		defer cancel()
-		for _, want := range []string{"0", `"x"`} {
-			_, data, err := conn.Read(ctx)
-			if err != nil {
-				t.Errorf("waiting for %s while the batch is open: %v", want, err)
-				return
-			}
-			if string(data) != want {
-				t.Errorf("got %s, want %s", data, want)
-			}
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 }
 

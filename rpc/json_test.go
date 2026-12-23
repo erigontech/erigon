@@ -762,7 +762,7 @@ func TestCodecCoalescedMessagesLeaveInOneWrite(t *testing.T) {
 
 	err := codec.coalesce(func() {
 		for i := range 3 {
-			if err := codec.writeJSONHeld(context.Background(), rawResponse(strconv.Itoa(i))); err != nil {
+			if err := codec.WriteJSON(context.Background(), rawResponse(strconv.Itoa(i))); err != nil {
 				t.Error(err)
 			}
 		}
