@@ -1295,7 +1295,7 @@ and follow the logs when you need them with `docker compose logs -f`.
 - `--nat=extip:<your public IP>` and `--caplin.nat=extip:<your public IP>` advertise a reachable address so other nodes can dial you — the first for the execution layer, the second for Caplin. Without them, and without the forwarded ports, the node still syncs but only through connections it opens itself
 - `--torrent.download.rate` is deliberately not set above, because its default of `512mb` (megabytes per second) is already the maximum this recipe would ask for. During initial sync Erigon uses the full allowance, which is what you want on a dedicated machine. Add the flag only to **lower** the cap if you share the machine with other work (e.g. `--torrent.download.rate=128mb`), or set `--torrent.download.rate=Inf` to remove the limit entirely.
 
-When you get familiar with running Erigon from the CLI you may also consider [staking](https://docs.erigon.tech/staking/caplin) and/or run a Gnosis node with an [external Consensus Layer](https://docs.erigon.tech/get-started/easy-nodes/how-to-run-a-gnosis-chain-node/gnosis-with-an-external-cl).
+When you get familiar with running Erigon from the CLI you may also consider [staking](https://docs.erigon.tech/staking/caplin) and/or running a Gnosis node with an [external Consensus Layer](https://docs.erigon.tech/get-started/easy-nodes/how-to-run-a-gnosis-chain-node/gnosis-with-an-external-cl).
 
 :::tip
 Press `Ctrl+C` in your terminal to stop Erigon.
@@ -1925,7 +1925,7 @@ They are enabled by default in every pruning mode on **fresh datadirs**; turn th
 
 Ethereum's state refers to account balances, contracts, and consensus data. Archive nodes retain all historical state and require more **disk space.** However, Erigon 3 has consistently reduced the [disk space](https://docs.erigon.tech/get-started/hardware-requirements#disk-size-and-ram-requirements) requirements for running an archive node, rendering it more affordable and accessible to a broader range of users.
 
-Archive nodes are ideal for extensive research on the blockchain, developers, researchers, and RPC providers requiring a complete history of the state.
+Archive nodes are ideal for extensive blockchain research and for developers, researchers, and RPC providers requiring a complete history of the state.
 
 ## Full node
 
@@ -2242,7 +2242,7 @@ Caplin also has an archive mode for historical states, blocks, and blobs. These 
 - `--caplin.states-archive`: Enables the storage and retrieval of historical state data, allowing access to past states of the blockchain for debugging, analytics, or other use cases.
 - `--caplin.blocks-archive`: Enables the storage of historical block data, making it possible to query or analyze full block history.
 - `--caplin.blobs-archive`: Enables the storage of historical blobs, ensuring access to additional off-chain data that might be required for specific applications.
-- `--caplin.blobs-archive-from-slot <slot>`: Bounds the blob archive to this beacon slot and later, for rollup nodes (Arbitrum Nitro, OP) that started from a snapshot and need blobs only from that point. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The spec serving window (about 18 days) is always kept, even when the slot is newer. On first sync only blob snapshots that reach the slot or that window are downloaded; with `--caplin.custom-config` or `--caplin.custom-genesis` every blob snapshot is downloaded and the older ones are pruned afterwards. The newest blob snapshot is always kept. A rollup derives the slot from an L1 block timestamp as `(timestamp - genesis_time) / 12`. Raising it later drops the older blob snapshots; lowering it does not fetch them again. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not fetch dropped history: backfill stops at `FrozenBlobs` and `SyncSnapshots` is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable.
+- `--caplin.blobs-archive-from-slot <slot>`: Bounds the blob archive to this beacon slot and later, for rollup nodes (Arbitrum Nitro, OP) that started from a snapshot and need blobs only from that point. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The spec serving window (about 18 days) is always kept, even when the slot is newer. On first sync only blob snapshots that reach the slot or that window are downloaded; with `--caplin.custom-config` or `--caplin.custom-genesis` every blob snapshot is downloaded and the older ones are pruned afterwards. The newest blob snapshot is always kept. A rollup derives the slot from a Layer 1 (L1) block timestamp as `(timestamp - genesis_time) / 12`. Raising it later drops the older blob snapshots; lowering it does not fetch them again. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not fetch dropped history: backfill stops at `FrozenBlobs` and `SyncSnapshots` is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable.
 
 If the `CaplinBlobSidecars` integrity check reports a broken range on a snapshotter, stop the node and run `capcli blob-snapshots-repair --datadir=<datadir> --chain=<chain> --endpoint=<url> --from-slot=<slot> --to-slot=<slot>`. Use whole frozen blob segments. The end slot is exclusive. If the command is killed or reports a failed restore, keep the node stopped and run it again so it first restores any originals in `<datadir>/blob-repair/`, or in `snapshots/blob-repair/` when `snapshots/` is on another filesystem than the datadir. The command updates existing pins in `snapshots/preverified.toml` and exits with code 0 only after all rebuilt segments pass the same check. Then release the repaired files.
 
@@ -2255,7 +2255,7 @@ In addition, Caplin can backfill recent blobs for an op-node or other uses with 
 The blob backfill can also ask a beacon API endpoint first, which is much faster than peers and covers slots that peers no longer serve:
 
 - `--caplin.blobs-backfill-endpoint <url>`: Beacon API endpoint asked for a block's blobs before peers; repeat it for fallback endpoints. The blobs are verified against the block before they are stored, so the endpoint does not need to be trusted. Without `--caplin.blobs-archive` the backfill covers only the blob retention window (4096 epochs, about 18 days on mainnet); with it, slots older than that need an archive-capable endpoint. An endpoint that does not serve several slots in a row is not asked for older slots until the next backfill pass, and one that keeps failing (down, timing out or rate-limiting) is paused for 5 minutes; peers fill what the endpoints do not. From Fulu on, a beacon node builds blob sidecars from data columns and can serve them only when it keeps at least half of the columns (a supernode or semi-supernode). Before Gloas the backfill asks for `blob_sidecars` first, because verifying the proofs an endpoint serves costs much less than computing them; an endpoint that does not serve that API, such as Nimbus, is asked for `blobs` instead, and the backfill computes the KZG proofs of those blobs.
-- `--caplin.blobs-backfill-endpoint-workers <n>`: KZG proofs the backfill computes at a time, one CPU each, for fetched blobs that come without a proof (as from the `blobs` API) or whose proof the endpoint left out; up to twice as many blocks are fetched at a time. Verifying the fetched blobs runs outside this limit and costs about 2% of computing their proofs. The default picks a quarter of the CPUs the process may use, at least 1 (4 on a 16-core machine). In a container this follows the CPU limit (`--cpus` or a Kubernetes CPU limit), as `GOMAXPROCS` does; set `GOMAXPROCS` or this flag where the limit is not detected, for example under Windows job objects. Each worker keeps about one CPU busy, so a node with validators can set a lower value to leave the CPU to attestation and block processing, and a dedicated archive node can set a higher one, for example `8` on a 16-core machine. At startup the node logs the endpoints (host only), the worker count and the number of CPU cores, and warns when there are more workers than cores.
+- `--caplin.blobs-backfill-endpoint-workers <n>`: Number of KZG proofs the backfill computes at a time, one CPU each, for fetched blobs that come without a proof (as from the `blobs` API) or whose proof the endpoint left out; up to twice as many blocks are fetched at a time. Verifying the fetched blobs runs outside this limit and costs about 2% of computing their proofs. The default picks a quarter of the CPUs the process may use, at least 1 (4 on a 16-core machine). In a container this follows the CPU limit (`--cpus` or a Kubernetes CPU limit), as `GOMAXPROCS` does; set `GOMAXPROCS` or this flag where the limit is not detected, for example under Windows job objects. Each worker keeps about one CPU busy, so a node with validators can set a lower value to leave the CPU to attestation and block processing, and a dedicated archive node can set a higher one, for example `8` on a 16-core machine. At startup the node logs the endpoints (host only), the worker count and the number of CPU cores, and warns when there are more workers than cores.
 
 With state archival enabled, Caplin's indexing database (`<datadir>/caplin/indexing`) is pruned automatically: state rows already frozen into snapshots are deleted on the antiquary cadence, so the database holds only the un-frozen tail. The `mdbx.dat` file does not shrink when rows are pruned — freed pages are reused, bounding future growth. Set `CAPLIN_STATE_PRUNE_DISABLE=true` to turn pruning off.
 
@@ -2419,7 +2419,7 @@ These flags control database performance and memory usage. See [Database](https:
   - Default: `true`
   - When the flag is not passed, the `MDBX_DURABLE=true` environment variable also turns the background flush off.
 
-- `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the BAL warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
+- `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the commitment v3 branch-prefetch readers (GOMAXPROCS), the block access list (BAL) warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon uses the value as given. To genuinely reduce read concurrency, lower `--exec.workers` instead.
   - Default: scales with the host as `min(max(10, GOMAXPROCS * 64), 9000)` — kept well above the CPU count because reads are I/O-bound, and capped below Go's roughly 10,000 OS-thread limit.
 
 - `--database.verbosity value`: Enables internal database logs.
@@ -3981,7 +3981,7 @@ Erigon provides extensive logging configuration through command-line flags. Key 
 
 - `--log.json`: Enable JSON formatting for console logs
 - `--verbosity`: Set console log level (default: `info`)
-- `--log.dir.path`: Specify directory for log files. By default, Erigon writes logs to the `datadir/logs` directory.
+- `--log.dir.path`: Specify the directory for log files. By default, Erigon writes logs to the `datadir/logs` directory.
 - `--log.dir.verbosity`: Set file log level (default: `dbug`)
 - `--log.delays`: Enable block delay logging
 
@@ -5007,7 +5007,7 @@ TxPool is run as an internal Erigon component by default.
 
 Running an external TxPool can provide a more secure, scalable, and flexible transaction management solution, which can be particularly beneficial in high-performance or high-availability Ethereum node deployments.
 
-1. Before TxPool can be used as a separate process, the executable must be built:
+1. Before the TxPool can be used as a separate process, the executable must be built:
 
 ```bash
 cd erigon
@@ -5721,7 +5721,7 @@ An object mapping each requested address to an array of 32-byte values, in the s
 
 Both methods return an account in one call. Each takes an address and an optional block number, block hash or tag, which defaults to `"latest"`.
 
-`eth_getAccountInfo` returns the `balance`, `nonce` and `code` of the account, the same values as `eth_getBalance`, `eth_getTransactionCount` and `eth_getCode`. For `pending` it returns the latest state, as `eth_getBalance` does, so its nonce does not count transactions in the txpool, unlike `eth_getTransactionCount`. An account that does not exist returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. It serves every block whose state history the node keeps, like those methods.
+`eth_getAccountInfo` returns the `balance`, `nonce` and `code` of the account, the same values as `eth_getBalance`, `eth_getTransactionCount` and `eth_getCode`. For `pending` it returns the latest state, as `eth_getBalance` does, so its nonce does not count transactions in the transaction pool, unlike `eth_getTransactionCount`. An account that does not exist returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. It serves every block whose state history the node keeps, like those methods.
 
 `eth_getAccount` returns the `balance`, `nonce`, `codeHash` and `storageRoot` of the account, or `null` if the account does not exist. The storage root is kept only in the commitment trie, so `eth_getAccount` reads the account as `eth_getProof` does and has the same limits: without commitment history it serves only the latest executed block and returns `4444` for older blocks, it does not support `pending`, and a remote RPC Daemon needs `--datadir`. On the node's own RPC, `eth_getAccount` reads the state written to the database, as `eth_getProof` does, while `eth_getAccountInfo` also sees blocks executed but not yet written, as `eth_getBalance` does, so right after a new block the two can answer `latest` for different blocks, and `eth_getAccount` can report that block as not executed yet.
 
@@ -6649,7 +6649,7 @@ JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTra
 
 ### debug_traceBlock
 
-Returns Geth style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
+Returns Geth-style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
 
 #### Parameters
 
@@ -6672,7 +6672,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlock","params":["0xf9..."
 
 ### debug_traceBlockByHash
 
-Returns Geth style transaction traces for a block by hash.
+Returns Geth-style transaction traces for a block by hash.
 
 #### Parameters
 
@@ -6695,7 +6695,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlockByHash","params":["0x
 
 ### debug_traceBlockByNumber
 
-Returns Geth style transaction traces for a block by number.
+Returns Geth-style transaction traces for a block by number.
 
 #### Parameters
 
@@ -7385,7 +7385,7 @@ curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db0899340
 
 ### trace_callMany
 
-Performs multiple call traces on top of the same block. i.e. transaction `n` will be executed on top of the selected block's state with all `n-1` transactions applied (traced) first. Allows to trace dependent transactions.
+Performs multiple call traces on top of the same block, that is, transaction `n` will be executed on top of the selected block's state with all `n-1` transactions applied (traced) first. This allows tracing dependent transactions.
 
 All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace_call](https://docs.erigon.tech/interacting-with-erigon/trace#trace_call). The state overrides of the trace settings are applied once, before the first call. A call that reverts or halts does not stop the next ones: its writes are rolled back, while its nonce and fee changes remain. An empty array returns `[]`.
 
@@ -8791,7 +8791,7 @@ A block production request (`GET /eth/v3/validator/blocks/{slot}` before the Glo
 
 A prepared payload is usually ready at the first poll, so the response comes soon after it. A production that starts late, or whose forkchoice update to the execution layer is slow, gets up to 500 ms of build time counted from the end of that update, but polling still stops at the prepared limit, so a very late start gets less. A request that arrives after polling has stopped is polled once, right away. These are targets, not hard limits: polling does not interrupt a call already sent to the execution layer, so a slow execution layer can delay the response past them. The deadlines are shares of the slot (one third before Gloas, one quarter from Gloas), so on networks with shorter slots, such as Gnosis Chain and Chiado, all these times are shorter.
 
-Before Gloas, with an MEV relay configured (`--caplin.mev-relay-url`), Caplin asks the relay for a bid at the same time and waits at most 1 s for it. When a valid bid arrives that can be selected (a positive value and a non-zero builder boost factor), Caplin collects the local payload right away instead of waiting for the targets above, but not before the execution layer has had 500 ms to build it or the first poll in the table above is due, whichever comes first. The bid is then compared with this earlier, usually lower, local value, so a bid that would lose against a payload collected at the targets above can win, and a local payload that still wins has a lower value.
+Before Gloas, with a Maximal Extractable Value (MEV) relay configured (`--caplin.mev-relay-url`), Caplin asks the relay for a bid at the same time and waits at most 1 s for it. When a valid bid arrives that can be selected (a positive value and a non-zero builder boost factor), Caplin collects the local payload right away instead of waiting for the targets above, but not before the execution layer has had 500 ms to build it or the first poll in the table above is due, whichever comes first. The bid is then compared with this earlier, usually lower, local value, so a bid that would lose against a payload collected at the targets above can win, and a local payload that still wins has a lower value.
 
 Set the validator client's block production timeout well above these times, with headroom for a slow execution layer. A client that gives up earlier cancels the request and misses the proposal. Each production logs `BlockProduction: ForkChoiceUpdate&GetPayload took` with the time spent on the payload, and `BlockProduction: Block produced` when the block is ready. The metrics endpoint exposes `caplin_block_production_payload_collected_seconds{window=~"prepared|unprepared"}`, the time from the slot start until the payload was collected, and `caplin_block_production_payload_poll_failures_total{reason=~"busy|unknown_payload|canceled|other"}` for payload polls that failed.
 
@@ -9154,7 +9154,7 @@ When an issue arises, follow these steps to methodically diagnose and resolve th
 4. **Monitor System Resources:** Use `htop`, `top`, or `iostat` to monitor CPU, RAM, and disk I/O. This can help you identify a performance bottleneck. For a full monitoring dashboard, see [Creating a Dashboard](https://docs.erigon.tech/fundamentals/creating-a-dashboard).
 5. **Look for OOM-kill events:** After an unexpected crash, always check your system logs for an "Out of Memory" killer event. This confirms if a memory issue caused the crash.
 6. **Perform a Simple Restart**: If the node is stalled, simply restart the service using `systemctl restart erigon`. Erigon's transactional database is designed to handle interruption gracefully.
-7. **Disable RPC/CL during Initial Sync**: If you are stalling during snapshot sync, try restarting without the [RPC Daemon](https://docs.erigon.tech/fundamentals/modules/rpc-daemon) or consensus client to reduce concurrent disk access, which is a bottleneck during the slowest stage (Blocks Execution).
+7. **Disable RPC/Consensus Layer (CL) during Initial Sync**: If you are stalling during snapshot sync, try restarting without the [RPC Daemon](https://docs.erigon.tech/fundamentals/modules/rpc-daemon) or consensus client to reduce concurrent disk access, which is a bottleneck during the slowest stage (Blocks Execution).
 8. **Check for Disk Space:** Regularly check your disk usage. A full disk will cause performance degradation and can lead to a node crash. See [Optimizing Storage](https://docs.erigon.tech/fundamentals/optimizing-storage) for tips on reducing disk usage.
 9. **Verify Network Time:** Ensure your system's clock is synchronized. Incorrect time can cause issues with block propagation.
 10. **Check P2P Peer Connections:** Use `net_peerCount` or similar RPC methods to check if you have a healthy number of peers. A low count may indicate a network problem. See [Default Ports](https://docs.erigon.tech/fundamentals/default-ports) to verify firewall rules allow P2P traffic.
@@ -9163,7 +9163,7 @@ When an issue arises, follow these steps to methodically diagnose and resolve th
 13. **Check for Snapshot File Issues:** For version upgrades, a known issue with snapshot filenames can cause problems. Use snapshot [upgrade](https://docs.erigon.tech/get-started/installation/upgrading) and repair options.
 14. **Correct File Ownership:** If using a dedicated user or Docker, confirm that the user has full read/write access to the datadir. See the [Docker Compose](https://docs.erigon.tech/fundamentals/docker-compose) guide for container-specific permission tips.
 15. **Adjust RPC Timeouts:** If specific RPC requests are timing out, try increasing the timeout values to allow more time for heavy requests to complete. See the [RPC & API flags](https://docs.erigon.tech/fundamentals/configuring-erigon#rpc--api) in the CLI Reference.
-16. **Check for `DB.read.concurrency` issues:** If you have high RPC traffic and low transactions per second (TPS), try reducing the `--DB.read.concurrency` flag. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon) for all database-related flags.
+16. **Check for `db.read.concurrency` issues:** If you have high RPC traffic and low transactions per second (TPS), try reducing the `--db.read.concurrency` flag. `erigon` raises a value below its floor, which includes one read transaction per execution worker, so on `erigon` lower `--exec.workers` instead; a standalone `rpcdaemon` uses the value as given. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon) for all database-related flags.
 17. **Report a Bug:** If all else fails, open a detailed bug report on GitHub with logs, version info, and a clear description of the problem.
 18. **Engage with the Community:** The Erigon Discord server is an invaluable resource for seeking help from core developers and experienced users.
 
@@ -9478,7 +9478,7 @@ This section details common error messages and provides clear, actionable steps 
 
 ### Connect: connection refused or dial tcp... failures
 
-- **Error Description:** The node cannot connect to a component it dials out to, such as a separately run sentry or downloader, or the core instance an external RPC Daemon talks to.
+- **Error Description:** The node cannot connect to a component it dials out to, such as a separately run Sentry or Downloader, or the core instance an external RPC Daemon talks to.
 - **Cause:** This is a configuration error. The dependent service is either not running, or the command-line flag naming its address points to the wrong one.
 - **Solution:** Confirm that the required services are running and that the address flags for the components you run separately are correct — for example `--sentry.api.addr`, `--downloader.api.addr`, or `--private.api.addr` for an external RPC Daemon. Note that `--externalcl` is a switch, not an address: it only disables the embedded Caplin, after which the external consensus client connects inbound to Erigon's Engine API (`--authrpc.addr` / `--authrpc.port`) rather than Erigon dialling out to it. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon) for all available flags.
 
