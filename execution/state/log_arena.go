@@ -36,7 +36,7 @@ import (
 const (
 	// What reset keeps for the next unit of work: room for a transaction that
 	// emits all the logs its gas buys. A run holding more is dropped whole.
-	maxKeptLogBytes = 16 * datasize.MB
+	maxKeptLogBytes = int(16 * datasize.MB)
 	logEntryBytes   = int(unsafe.Sizeof(types.Log{}) + unsafe.Sizeof(&types.Log{}))
 )
 
@@ -80,14 +80,11 @@ func (a *logArena) alloc(addr common.Address, txIndex, numTopics, dataSize int) 
 // reset takes back what was written and keeps it for reuse, unless it holds
 // more than maxKeptLogBytes.
 func (a *logArena) reset() {
-	if a.keptBytes() > int(maxKeptLogBytes) {
-		*a = logArena{}
-		return
-	}
-	a.bufferBytes += runBytes(a.entries)
+	a.truncate(0)
 	a.indexInBlock = 0
-	a.folded = 0
-	a.entries = a.entries[:0]
+	if a.keptBytes() > maxKeptLogBytes {
+		a.release()
+	}
 }
 
 // truncate releases the entries past the first n for reuse.

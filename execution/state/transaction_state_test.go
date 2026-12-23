@@ -1594,7 +1594,7 @@ func TestReleasePooledDropsALargeLogArena(t *testing.T) {
 	}
 	ReleasePooled(ts)
 	require.Same(t, ts, p.held)
-	require.LessOrEqual(t, ts.logs.keptBytes(), int(maxPooledLogBytes))
+	require.LessOrEqual(t, ts.logs.keptBytes(), maxPooledLogBytes)
 }
 
 // An exec worker takes a state from the pool for every tx, so ReleaseExec keeps the entries of a

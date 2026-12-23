@@ -468,7 +468,7 @@ func ReleaseExec(ts *TransactionState) {
 const maxPooledEntries = 16 * 1024
 
 // Log memory a state released by ReleasePooled may keep: many of them can sit idle at once.
-const maxPooledLogBytes = 2 * datasize.MB
+const maxPooledLogBytes = int(2 * datasize.MB)
 
 // resetForPool clears everything one call left and reports whether ts is
 // small enough to pool.
@@ -490,7 +490,7 @@ func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 		reads.access = nil
 		ts.reads = reads
 		// ReleaseExec skips this bound: an exec worker reuses its entries tx after tx, up to the maxKeptLogBytes Reset keeps.
-		if ts.logs.keptBytes() > int(maxPooledLogBytes) {
+		if ts.logs.keptBytes() > maxPooledLogBytes {
 			ts.logs.release()
 		}
 	}

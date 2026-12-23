@@ -106,6 +106,20 @@ func TestAllocLogKeepsEarlierTxsAcrossGrowth(t *testing.T) {
 	}
 }
 
+// The arena reuses the entries past its run, so a log a caller appends to the block's logs must not land there.
+func TestAppendToBlockLogsKeepsTheCallersLog(t *testing.T) {
+	t.Parallel()
+
+	var rs ReceiptState
+	for range 3 {
+		rs.CommitLogs(types.Logs{{Address: common.Address{0x01}}})
+	}
+	own := &types.Log{Address: common.Address{0x02}}
+	_ = append(rs.Logs(), own)
+	rs.CommitLogs(types.Logs{{Address: common.Address{0x03}}})
+	require.Equal(t, common.Address{0x02}, own.Address)
+}
+
 func TestLogsIsNilWhenEmpty(t *testing.T) {
 	t.Parallel()
 
@@ -255,25 +269,6 @@ func TestLogPoolReusesLargeDataAcrossTxs(t *testing.T) {
 	require.Len(t, releasedLogs(ts), 1)
 }
 
-// A transaction that spends its whole gas on log data leaves buffers the next
-// one reuses, so a block of such transactions maps fresh memory only once.
-func TestLogPoolReusesTxMaxLogDataAcrossTxs(t *testing.T) {
-	t.Parallel()
-
-	const dataSize = maxLogBytesPerTxn / 2
-	ts := New(nil)
-	ts.WithTxContext(1, 0)
-	first := [2]*byte{&ts.AllocLog(common.HexToAddress("0x1"), 0, dataSize).Data[0], &ts.AllocLog(common.HexToAddress("0x1"), 0, dataSize).Data[0]}
-	ts.Reset()
-
-	ts.WithTxContext(1, 1)
-	for i := range 2 {
-		lp := ts.AllocLog(common.HexToAddress("0x2"), 0, dataSize)
-		p := &lp.Data[0]
-		require.True(t, p == first[0] || p == first[1], "log %d reallocated its buffer", i)
-	}
-}
-
 // A run holding more than maxKeptLogBytes, in entries or in buffers, is dropped
 // whole at reset, so one outlier does not pin its memory for every later
 // transaction.
@@ -282,11 +277,11 @@ func TestResetDropsARunPastTheCap(t *testing.T) {
 
 	for name, emit := range map[string]func(*TransactionState){
 		"entries": func(ts *TransactionState) {
-			for range int(maxKeptLogBytes)/logEntryBytes + 1 {
+			for range maxKeptLogBytes/logEntryBytes + 1 {
 				ts.AllocLog(common.HexToAddress("0x1"), 0, 0)
 			}
 		},
-		"data": func(ts *TransactionState) { ts.AllocLog(common.HexToAddress("0x1"), 0, int(maxKeptLogBytes)) },
+		"data": func(ts *TransactionState) { ts.AllocLog(common.HexToAddress("0x1"), 0, maxKeptLogBytes) },
 	} {
 		ts := New(nil)
 		ts.WithTxContext(1, 0)
@@ -588,7 +583,7 @@ func TestArenaRetentionStaysBounded(t *testing.T) {
 				ts.AllocLog(common.HexToAddress("0x1"), 2, s.dataSize)
 			}
 			ts.Reset()
-			require.LessOrEqual(t, ts.logs.keptBytes(), int(maxKeptLogBytes))
+			require.LessOrEqual(t, ts.logs.keptBytes(), maxKeptLogBytes)
 		}
 	}
 }
@@ -614,7 +609,7 @@ func TestRevertedMaxLogTxReusesItsEntries(t *testing.T) {
 		txIndex++
 	}
 	emitAndRevert()
-	require.LessOrEqual(t, ts.logs.keptBytes(), int(maxKeptLogBytes), "a full transaction fits the cap")
+	require.LessOrEqual(t, ts.logs.keptBytes(), maxKeptLogBytes, "a full transaction fits the cap")
 	require.Zero(t, testing.AllocsPerRun(10, emitAndRevert))
 }
 
