@@ -2691,14 +2691,48 @@ func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
 	}
 }
 
-func TestBlockServiceGossipIgnoreWinsOverAttesterSlashings(t *testing.T) {
-	service, child, fcu, _, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
-		block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
-	})
-	fcu.RejectsAttesterSlashingsFn = func(uint64) bool { return true }
+func TestBlockServiceGossipAttesterSlashingsRejectBeforeIgnore(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		setup      func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock)
+		wantIgnore string
+	}{
+		{name: "future slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
+			ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			ethClock.EXPECT().GetCurrentSlot().Return(child.Block.Slot - 1).AnyTimes()
+			ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(child.Block.Slot).Return(false).AnyTimes()
+			service.ethClock = ethClock
+		}},
+		{name: "finalized slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock) {
+			fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: child.Block.Slot/service.beaconCfg.SlotsPerEpoch + 1}
+		}},
+		{name: "unknown parent", setup: func(_ *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock) {
+			delete(fcu.Headers, child.Block.ParentRoot)
+		}},
+		{name: "unverified parent payload"},
+		{name: "already seen", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
+			service.seenBlocksCache.Add(blockGossipKey(child), seenBlock{})
+		}, wantIgnore: "block already seen for proposer and slot"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			gossipService, child, fcu, _, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
+				block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
+			})
+			fcu.RejectsAttesterSlashingsFn = func(uint64) bool { return true }
+			service := gossipService.(*blockService)
+			if test.setup != nil {
+				test.setup(service, child, fcu)
+			}
 
-	err := service.ValidateGossip(t.Context(), child)
+			err := service.ProcessMessage(t.Context(), nil, child)
 
-	require.ErrorIs(t, err, ErrIgnore)
-	require.ErrorContains(t, err, "parent payload is not verified")
+			if test.wantIgnore != "" {
+				require.ErrorIs(t, err, ErrIgnore)
+				require.ErrorContains(t, err, test.wantIgnore)
+				return
+			}
+			require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
+			require.NotErrorIs(t, err, ErrIgnore)
+		})
+	}
 }
