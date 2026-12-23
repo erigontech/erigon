@@ -284,7 +284,7 @@ func (evm *EVM) proveFrameAccountKey(account accounts.Address, keyed bool, gas *
 		return nil
 	}
 	var data [3 * length.Hash]byte
-	words := 2
+	words, k := 2, 0
 	for i := 0; i < words; i++ {
 		word, err := evm.frameSload(account, types.FrameKeySlot(i), gas)
 		if err != nil {
@@ -292,14 +292,14 @@ func (evm *EVM) proveFrameAccountKey(account accounts.Address, keyed bool, gas *
 		}
 		word.WriteToSlice(data[i*length.Hash : (i+1)*length.Hash])
 		if i == 1 {
-			if _, _, ok := types.DecodeFrameAccountKey(data[:]); !ok {
+			k = int(data[length.Addr])
+			if k < types.FrameClaimMinLen || k > types.FrameClaimMaxLen {
 				return ErrExecutionReverted
 			}
-			words = types.FrameAccountKeyWords(int(data[length.Addr]))
+			words = types.FrameAccountKeyWords(k)
 		}
 	}
-	verifier, key, _ := types.DecodeFrameAccountKey(data[:])
-	if !ctx.ProvesKey(verifier, key) {
+	if !ctx.ProvesKey(common.Address(data[:length.Addr]), data[types.FrameAccountKeyPrefix:types.FrameAccountKeyPrefix+k]) {
 		return ErrExecutionReverted
 	}
 	return nil
@@ -366,7 +366,7 @@ func (evm *EVM) writeFrameIndicator(sender accounts.Address, keyed bool, code []
 // The transaction must prove the new key too, so the account cannot move to a
 // key that nothing can sign for.
 func (evm *EVM) setFrameKey(sender accounts.Address, keyed bool, data []byte, gas uint64) (uint64, error) {
-	const prefix = 1 + length.Addr
+	const prefix = types.FrameAccountKeyPrefix
 	if len(data) < prefix+types.FrameClaimMinLen || len(data) > prefix+types.FrameClaimMaxLen {
 		return gas, ErrExecutionReverted
 	}
@@ -392,7 +392,7 @@ func (evm *EVM) setFrameKey(sender accounts.Address, keyed bool, data []byte, ga
 }
 
 // frameSstore writes a slot for the default code as an SSTORE executed by
-// account does, with that instruction's checks, charges and refunds.
+// account, with that instruction's checks, charges and refunds.
 func (evm *EVM) frameSstore(account accounts.Address, slot accounts.StorageKey, value uint256.Int, gas *uint64) error {
 	contract := Contract{caller: account, addr: account}
 	scope := evm.getCallContext(&contract, nil, mdgas.MdGas{Execution: *gas, State: evm.FrameContext.StateGasLeft()})

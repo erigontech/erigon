@@ -37,7 +37,7 @@ var (
 	frameKeySlot = uint256.MustFromHex("0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500")
 )
 
-const frameAccountKeyPrefix = length.Addr + 1
+const FrameAccountKeyPrefix = length.Addr + 1
 
 func FrameKeySlot(i int) accounts.StorageKey {
 	slot := new(uint256.Int).AddUint64(frameKeySlot, uint64(i))
@@ -45,7 +45,7 @@ func FrameKeySlot(i int) accounts.StorageKey {
 }
 
 func FrameAccountKeyWords(k int) int {
-	return (frameAccountKeyPrefix + k + length.Hash - 1) / length.Hash
+	return (FrameAccountKeyPrefix + k + length.Hash - 1) / length.Hash
 }
 
 // EncodeFrameAccountKey lays out verifier || len(key) || key in 32-byte words,
@@ -54,18 +54,10 @@ func EncodeFrameAccountKey(verifier common.Address, key []byte) []uint256.Int {
 	data := make([]byte, FrameAccountKeyWords(len(key))*length.Hash)
 	copy(data, verifier[:])
 	data[length.Addr] = byte(len(key))
-	copy(data[frameAccountKeyPrefix:], key)
+	copy(data[FrameAccountKeyPrefix:], key)
 	words := make([]uint256.Int, len(data)/length.Hash)
 	for i := range words {
 		words[i].SetBytes32(data[i*length.Hash:])
 	}
 	return words
-}
-
-func DecodeFrameAccountKey(data []byte) (verifier common.Address, key []byte, ok bool) {
-	k := int(data[length.Addr])
-	if k < FrameClaimMinLen || k > FrameClaimMaxLen {
-		return verifier, nil, false
-	}
-	return common.Address(data[:length.Addr]), data[frameAccountKeyPrefix:min(len(data), frameAccountKeyPrefix+k)], true
 }
