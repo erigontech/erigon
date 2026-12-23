@@ -6,13 +6,17 @@ sidebar_position: 3
 
 # Shutter Network
 
+:::warning Decommissioned on Gnosis Chain
+The Shutter encrypted mempool on Gnosis Chain was decommissioned on 25 November 2026, because Gnosis Chain's move to a rollup is incompatible with it ([announcement](https://blog.shutter.network/decommissioning-the-encrypted-mempool-on-gnosis-chain/)). Erigon still accepts the `--shutter` flags described below, but there is no live Shutter network on Gnosis Chain for them to join. This page describes how the integration worked.
+:::
+
 [Shutter Network](https://www.shutter.network) is a privacy-focused protocol that provides encrypted transaction pools using threshold encryption. The main objective is to protect users from malicious Maximal Extractable Value (MEV) attacks such as front-running and sandwich attacks by encrypting transactions until they are included in a block.
 
 The key advantages of Shutter Network are:
 
 * **Protection against MEV attacks:** By encrypting transactions, the network prevents malicious actors from exploiting transaction ordering.
 * **Threshold encryption:** Transactions are only decrypted when enough key holders (keypers) participate, ensuring security and decentralization.
-* **Support on Gnosis Chain:** Shutter encrypted transaction pools are currently available on [Gnosis Chain](https://docs.gnosischain.com/shutterized-gc/), with plans for Ethereum support.
+* **Gnosis Chain:** the [Shutterized Gnosis Chain](https://docs.shutter.network/docs/shutter/integrations) ran an encrypted transaction pool in production until 25 November 2026.
 
 ### Why Use Shutter?
 
@@ -69,5 +73,4 @@ Bootstrap nodes are used to help new nodes discover other nodes in the network. 
 
 * [Shutter Validator Registration](https://github.com/shutter-network/shutter-validator-registration)
 * [Shutter Specs](https://github.com/gnosischain/specs/tree/master/shutter)
-* [System Overview Dashboard](https://explorer.shutter.network/system-overview)
 * [Gnosis Chain Validator Setup](https://docs.gnosischain.com/node/manual/validator/deposit)
