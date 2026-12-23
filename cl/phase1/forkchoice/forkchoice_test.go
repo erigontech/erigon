@@ -2403,9 +2403,13 @@ func (g *getFinalizedExecutionHashForkGraph) IsBlockInvalid(common.Hash) bool {
 	return false
 }
 
+func (g *getFinalizedExecutionHashForkGraph) FailedStateTransition(common.Hash) bool { return false }
+
 func (g *getFinalizedExecutionHashForkGraph) IsPayloadProcessed(common.Hash) bool { return false }
+
 func (g *getFinalizedExecutionHashForkGraph) IsEnvelopeRejected(common.Hash) bool { return false }
-func (g *getFinalizedExecutionHashForkGraph) RejectEnvelope(common.Hash) bool     { return false }
+
+func (g *getFinalizedExecutionHashForkGraph) RejectEnvelope(common.Hash) bool { return false }
 
 func (g *getFinalizedExecutionHashForkGraph) MarkPayloadUnavailable(common.Hash) {}
 func (g *getFinalizedExecutionHashForkGraph) MarkPayloadAvailable(common.Hash)   {}

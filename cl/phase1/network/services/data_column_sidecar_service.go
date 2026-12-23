@@ -357,7 +357,7 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 	parentHeader, ok := s.forkChoice.GetHeader(blockHeader.ParentRoot)
 	if !ok {
 		// [REJECT] The sidecar's block's parent passes validation.
-		if s.forkChoice.IsBlockInvalid(blockHeader.ParentRoot) {
+		if s.forkChoice.FailedStateTransition(blockHeader.ParentRoot) {
 			return fmt.Errorf("parent block %v failed validation", blockHeader.ParentRoot)
 		}
 		return ErrIgnore

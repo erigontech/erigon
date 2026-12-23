@@ -1034,6 +1034,7 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 
 	preGloas := blockVersion < clparams.GloasVersion
 	// [REJECT] The block's parent passes validation. Before Gloas this is [IGNORE] if the parent payload was processed (VALID or INVALIDATED).
+	// It is also [IGNORE] if only the parent payload is invalid.
 	if b.forkchoiceStore.IsBlockInvalid(msg.Block.ParentRoot) {
 		if _, stored := b.forkchoiceStore.GetHeader(msg.Block.ParentRoot); !stored {
 			if blockVersion == clparams.BellatrixVersion {
@@ -1045,7 +1046,8 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 					return fmt.Errorf("parent %v failed validation and execution is not enabled", msg.Block.ParentRoot)
 				}
 			}
-			if preGloas && blockVersion >= clparams.BellatrixVersion && b.forkchoiceStore.IsPayloadProcessed(msg.Block.ParentRoot) {
+			if !b.forkchoiceStore.FailedStateTransition(msg.Block.ParentRoot) ||
+				(preGloas && blockVersion >= clparams.BellatrixVersion && b.forkchoiceStore.IsPayloadProcessed(msg.Block.ParentRoot)) {
 				return fmt.Errorf("%w: parent %v failed validation", ErrIgnore, msg.Block.ParentRoot)
 			}
 			return fmt.Errorf("parent %v failed validation", msg.Block.ParentRoot)

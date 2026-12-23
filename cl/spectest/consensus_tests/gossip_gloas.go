@@ -58,13 +58,13 @@ import (
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
-type gloasGossipMeta struct {
-	Blocks              []gloasGossipBlock        `yaml:"blocks"`
-	FinalizedCheckpoint *gloasFinalizedCheckpoint `yaml:"finalized_checkpoint"`
-	Messages            []gloasGossipMessage      `yaml:"messages"`
+type serviceGossipMeta struct {
+	Blocks              []serviceGossipBlock              `yaml:"blocks"`
+	FinalizedCheckpoint *serviceGossipFinalizedCheckpoint `yaml:"finalized_checkpoint"`
+	Messages            []serviceGossipMessage            `yaml:"messages"`
 }
 
-type gloasGossipBlock struct {
+type serviceGossipBlock struct {
 	Block         string `yaml:"block"`
 	Failed        bool   `yaml:"failed"`
 	Late          bool   `yaml:"late"`
@@ -73,13 +73,13 @@ type gloasGossipBlock struct {
 	PayloadStatus string `yaml:"payload_status"`
 }
 
-type gloasFinalizedCheckpoint struct {
+type serviceGossipFinalizedCheckpoint struct {
 	Epoch uint64       `yaml:"epoch"`
 	Root  *common.Hash `yaml:"root"`
 	Block string       `yaml:"block"`
 }
 
-type gloasGossipMessage struct {
+type serviceGossipMessage struct {
 	CurrentTimeMS *uint64 `yaml:"current_time_ms"`
 	SubnetID      *uint64 `yaml:"subnet_id"`
 	Message       string  `yaml:"message"`
@@ -134,6 +134,11 @@ func (g *gossipFixtureForkGraph) IsBlockInvalid(root common.Hash) bool {
 	return failed || g.retainingForkGraph.IsBlockInvalid(root)
 }
 
+func (g *gossipFixtureForkGraph) FailedStateTransition(root common.Hash) bool {
+	_, failed := g.failed[root]
+	return failed || g.retainingForkGraph.FailedStateTransition(root)
+}
+
 type gossipFixtureStore struct {
 	*forkchoice.ForkChoiceStore
 	admissions forkchoice.ExecutionPayloadEnvelopeAdmissions
@@ -178,20 +183,20 @@ func (s *gossipFixtureStore) ViewStateAtBlockRoot(root common.Hash, fn func(*sta
 }
 
 type gossipServices struct {
-	block       services.BlockService
-	bid         services.ExecutionPayloadBidService
-	envelope    services.ExecutionPayloadService
-	attestation services.PayloadAttestationService
-	preferences services.ProposerPreferencesService
-	exit        services.VoluntaryExitService
-	vote        services.AttestationService
-	aggregate   services.AggregateAndProofService
-	blob        services.BlobSidecarsService
-	column      services.DataColumnSidecarService
+	block              services.BlockService
+	bid                services.ExecutionPayloadBidService
+	envelope           services.ExecutionPayloadService
+	payloadAttestation services.PayloadAttestationService
+	preferences        services.ProposerPreferencesService
+	exit               services.VoluntaryExitService
+	attestation        services.AttestationService
+	aggregate          services.AggregateAndProofService
+	blob               services.BlobSidecarsService
+	column             services.DataColumnSidecarService
 }
 
 func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	var meta gloasGossipMeta
+	var meta serviceGossipMeta
 	if err := spectest.ReadMeta(root, "meta.yaml", &meta); err != nil {
 		return err
 	}
@@ -278,13 +283,13 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	verifier.Start()
 	operationsPool := pool.NewOperationsPool(&gossipCfg)
 	fixtureServices := gossipServices{
-		block:       services.NewBlockService(ctx, db, store, nil, nil, syncedData, clock, &gossipCfg, emitters, nil),
-		bid:         services.NewExecutionPayloadBidService(ctx, syncedData, store, clock, &gossipCfg, epbsPool, emitters, nil),
-		envelope:    services.NewExecutionPayloadService(ctx, syncedData, store, clock, &gossipCfg, emitters, nil),
-		attestation: services.NewPayloadAttestationService(ctx, store, clock, networkCfg, epbsPool, emitters, nil),
-		preferences: services.NewProposerPreferencesService(syncedData, store, clock, &gossipCfg, epbsPool, emitters),
-		exit:        services.NewVoluntaryExitService(operationsPool, emitters, syncedData, &gossipCfg, clock, verifier),
-		vote: services.NewAttestationService(ctx, store, aggregation.NewAggregationPool(ctx, &gossipCfg, networkCfg, clock), clock, syncedData,
+		block:              services.NewBlockService(ctx, db, store, nil, nil, syncedData, clock, &gossipCfg, emitters, nil),
+		bid:                services.NewExecutionPayloadBidService(ctx, syncedData, store, clock, &gossipCfg, epbsPool, emitters, nil),
+		envelope:           services.NewExecutionPayloadService(ctx, syncedData, store, clock, &gossipCfg, emitters, nil),
+		payloadAttestation: services.NewPayloadAttestationService(ctx, store, clock, networkCfg, epbsPool, emitters, nil),
+		preferences:        services.NewProposerPreferencesService(syncedData, store, clock, &gossipCfg, epbsPool, emitters),
+		exit:               services.NewVoluntaryExitService(operationsPool, emitters, syncedData, &gossipCfg, clock, verifier),
+		attestation: services.NewAttestationService(ctx, store, aggregation.NewAggregationPool(ctx, &gossipCfg, networkCfg, clock), clock, syncedData,
 			&gossipCfg, networkCfg, emitters, verifier, false),
 		aggregate: services.NewAggregateAndProofService(ctx, syncedData, store, clock, &gossipCfg, networkCfg, operationsPool, false, verifier, false),
 		blob:      services.NewBlobSidecarService(ctx, &gossipCfg, store, syncedData, clock, emitters, false),
@@ -316,7 +321,7 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 // alignAnchorHeader sets the latest block header of an anchor state that pyspec changed without updating the header: fork
 // choice takes the anchor root from it. Other states stay unchanged, as a set state root in the header would change the
 // state root of the child blocks.
-func alignAnchorHeader(root fs.FS, version clparams.StateVersion, anchorState *state.CachingBeaconState, blocks []gloasGossipBlock) error {
+func alignAnchorHeader(root fs.FS, version clparams.StateVersion, anchorState *state.CachingBeaconState, blocks []serviceGossipBlock) error {
 	if len(blocks) == 0 {
 		return nil
 	}
@@ -369,7 +374,7 @@ func disableLaterForks(cfg *clparams.BeaconChainConfig, version clparams.StateVe
 	}
 }
 
-func (s *gossipFixtureStore) setFinalizedCheckpoint(root fs.FS, c spectest.TestCase, checkpoint *gloasFinalizedCheckpoint) error {
+func (s *gossipFixtureStore) setFinalizedCheckpoint(root fs.FS, c spectest.TestCase, checkpoint *serviceGossipFinalizedCheckpoint) error {
 	if checkpoint == nil {
 		return nil
 	}
@@ -395,7 +400,7 @@ func (s *gossipFixtureStore) setFinalizedCheckpoint(root fs.FS, c spectest.TestC
 	return nil
 }
 
-func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, version clparams.StateVersion, blocks []gloasGossipBlock) error {
+func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, version clparams.StateVersion, blocks []serviceGossipBlock) error {
 	floor := s.minTimeMs
 	for i, entry := range blocks {
 		block := cltypes.NewSignedBeaconBlock(s.config, version)
@@ -515,7 +520,7 @@ func (s *gossipFixtureStore) tick(timeMs uint64) {
 	s.timeMs = timeMs
 }
 
-func (s gossipServices) process(ctx context.Context, root fs.FS, version clparams.StateVersion, message gloasGossipMessage) (error, error) {
+func (s gossipServices) process(ctx context.Context, root fs.FS, version clparams.StateVersion, message serviceGossipMessage) (error, error) {
 	name := message.Message
 	compressed, err := fs.ReadFile(root, name+".ssz_snappy")
 	if err != nil {
@@ -533,7 +538,7 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 	case strings.HasPrefix(name, "execution_payload_envelope_"):
 		return processGossip(ctx, s.envelope, data, version)
 	case strings.HasPrefix(name, "payload_attestation_message_"):
-		return processGossip(ctx, s.attestation, data, version)
+		return processGossip(ctx, s.payloadAttestation, data, version)
 	case strings.HasPrefix(name, "proposer_preferences_"):
 		return processGossip(ctx, s.preferences, data, version)
 	case strings.HasPrefix(name, "voluntary_exit_"):
@@ -544,9 +549,9 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 		if err := attestation.DecodeSSZ(data, int(version)); err != nil {
 			return nil, err
 		}
-		return s.vote.ProcessMessage(ctx, message.SubnetID, &services.AttestationForGossip{Attestation: attestation}), nil
+		return s.attestation.ProcessMessage(ctx, message.SubnetID, &services.AttestationForGossip{Attestation: attestation}), nil
 	case strings.HasPrefix(name, "single_attestation_"):
-		return processSubnetGossip(ctx, s.vote, message.SubnetID, data, version)
+		return processSubnetGossip(ctx, s.attestation, message.SubnetID, data, version)
 	case strings.HasPrefix(name, "aggregate_"):
 		return processGossip(ctx, s.aggregate, data, version)
 	case strings.HasPrefix(name, "blob_sidecar_"):

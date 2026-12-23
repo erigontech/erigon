@@ -363,7 +363,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
 	if !blockHeaderOK {
 		// [REJECT] The block being voted for passes validation.
-		if a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot) {
+		if a.forkchoiceStore.FailedStateTransition(aggregateData.BeaconBlockRoot) {
 			return fmt.Errorf("block %v failed validation", aggregateData.BeaconBlockRoot)
 		}
 		if !aggregateAndProof.ImmediateProcess {

@@ -657,6 +657,17 @@ func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
 	return invalid
 }
 
+// FailedStateTransition excludes a stored block and one with an unknown slot: only the EL verdict on their payload makes
+// them bad.
+func (f *forkGraphDisk) FailedStateTransition(blockRoot common.Hash) bool {
+	slot, bad := f.badBlocks.Load(blockRoot)
+	if !bad || slot.(uint64) == slotUnknown {
+		return false
+	}
+	_, stored := f.GetHeader(blockRoot)
+	return !stored
+}
+
 // IsPayloadProcessed reports an EL verdict on the payload: VALID, or INVALIDATED
 // (a bad block with an unknown slot is only ever stored for an invalidated payload).
 func (f *forkGraphDisk) IsPayloadProcessed(blockRoot common.Hash) bool {

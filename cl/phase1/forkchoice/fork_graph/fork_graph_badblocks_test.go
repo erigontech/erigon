@@ -101,6 +101,7 @@ func TestForkGraphPrunesInvalidBlockBadBlocks(t *testing.T) {
 	rootC, err := blockC.Block.HashSSZ()
 	require.NoError(t, err)
 	require.False(t, graph.IsPayloadProcessed(rootC), "a failed state transition is not a verdict on the payload")
+	require.True(t, graph.FailedStateTransition(rootC))
 
 	require.NoError(t, graph.Prune(blockC.Block.Slot))
 	require.Equal(t, 1, countSyncMap(&disk.badBlocks),
@@ -197,6 +198,8 @@ func TestForkGraphIsPayloadProcessed(t *testing.T) {
 
 	require.False(t, graph.IsPayloadProcessed(unknown))
 	require.True(t, graph.IsPayloadProcessed(invalidated))
+	require.True(t, graph.IsBlockInvalid(invalidated))
+	require.False(t, graph.FailedStateTransition(invalidated), "a verdict on the payload is not a failed state transition")
 	require.True(t, graph.IsPayloadProcessed(verified))
 	require.False(t, graph.IsPayloadProcessed(notVerified))
 

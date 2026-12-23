@@ -864,6 +864,11 @@ func (f *ForkChoiceStorageMock) IsBlockInvalid(blockRoot common.Hash) bool {
 	return ok
 }
 
+func (f *ForkChoiceStorageMock) FailedStateTransition(blockRoot common.Hash) bool {
+	_, stored := f.Headers[blockRoot]
+	return f.IsBlockInvalid(blockRoot) && !stored && f.PayloadStatusByRootMap[blockRoot] != execution_client.PayloadStatusInvalidated
+}
+
 func (f *ForkChoiceStorageMock) IsPayloadProcessed(blockRoot common.Hash) bool {
 	_, ok := f.ProcessedPayloads[blockRoot]
 	return ok

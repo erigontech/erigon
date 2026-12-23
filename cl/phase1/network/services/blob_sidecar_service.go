@@ -157,7 +157,7 @@ func (b *blobSidecarService) ProcessMessage(ctx context.Context, subnetId *uint6
 	parentHeader, has := b.forkchoiceStore.GetHeader(msg.SignedBlockHeader.Header.ParentRoot)
 	if !has {
 		// [REJECT] The sidecar's block's parent passes validation.
-		if b.forkchoiceStore.IsBlockInvalid(header.ParentRoot) {
+		if b.forkchoiceStore.FailedStateTransition(header.ParentRoot) {
 			return fmt.Errorf("parent block %v failed validation", header.ParentRoot)
 		}
 		return ErrIgnore

@@ -1061,6 +1061,17 @@ func TestAggregateAndProofForFailedBlockIsRejected(t *testing.T) {
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
+func TestAggregateAndProofForBlockWithInvalidPayloadIsIgnored(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofTest(t)
+	require.NoError(t, sd.OnHeadState(s))
+	blockRoot := agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot
+	fcu.InvalidBlocks = map[common.Hash]struct{}{blockRoot: {}}
+	fcu.PayloadStatusByRootMap[blockRoot] = execution_client.PayloadStatusInvalidated
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, agg), ErrIgnore)
+}
+
 func TestAggregateAndProofIgnoresUnknownVotedBlockTargetAncestor(t *testing.T) {
 	aggregate, s := getAggregateAndProofAndState()
 	service, syncedDataManager, fc := setupAggregateAndProofTest(t)

@@ -24,6 +24,7 @@ import (
 	das_state_mock "github.com/erigontech/erigon/cl/das/state/mock_services"
 	"github.com/erigontech/erigon/cl/gossip"
 	blob_storage_mock "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	gossipmock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
@@ -370,7 +371,6 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentUnknown_Ignore
 	t.Equal(ErrIgnore, err)
 }
 
-// TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore tests finalized slot validation
 func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentFailedValidation_ReturnsError() {
 	verifyDataColumnSidecar = t.mockFuncs.VerifyDataColumnSidecar
 	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{testParentRoot: {}}
@@ -384,6 +384,20 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentFailedValidati
 	t.Require().NotErrorIs(err, ErrIgnore)
 }
 
+func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenParentPayloadIsInvalid_ReturnsErrIgnore() {
+	verifyDataColumnSidecar = t.mockFuncs.VerifyDataColumnSidecar
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{testParentRoot: {}}
+	t.mockForkChoice.PayloadStatusByRootMap[testParentRoot] = execution_client.PayloadStatusInvalidated
+	t.mockSyncedData.EXPECT().Syncing().Return(false)
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	t.mockFuncs.ctrl.RecordCall(t.mockFuncs, "VerifyDataColumnSidecar", gomock.Any()).Return(true)
+
+	err := t.dataColumnSidecarService.ProcessMessage(context.Background(), nil, createMockDataColumnSidecar(testSlot, 1, clparams.FuluVersion))
+
+	t.Require().ErrorIs(err, ErrIgnore)
+}
+
+// TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore tests finalized slot validation
 func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenSlotTooOld_ReturnsErrIgnore() {
 	// Setup mock functions
 	verifyDataColumnSidecar = t.mockFuncs.VerifyDataColumnSidecar

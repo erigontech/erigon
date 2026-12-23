@@ -379,7 +379,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	blockHeader, ok := s.forkchoiceStore.GetHeader(root)
 	if !ok {
 		// [REJECT] The block being voted for passes validation.
-		if s.forkchoiceStore.IsBlockInvalid(root) {
+		if s.forkchoiceStore.FailedStateTransition(root) {
 			return fmt.Errorf("block %v failed validation", root)
 		}
 		if !att.ImmediateProcess {

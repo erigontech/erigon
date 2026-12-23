@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -347,6 +348,17 @@ func TestBlobServiceRejectsFailedParent(t *testing.T) {
 	require.ErrorContains(t, err, "failed validation")
 	require.NotErrorIs(t, err, ErrIgnore)
 	require.Empty(t, fc.stored)
+}
+
+func TestBlobServiceIgnoresChildOfInvalidPayload(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	parentRoot := sidecar.SignedBlockHeader.Header.ParentRoot
+	delete(fc.Headers, parentRoot)
+	fc.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+	fc.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusInvalidated
+	subnet := uint64(0)
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, sidecar), ErrIgnore)
 }
 
 func TestBlobServiceRejectsNonAncestorFinalizedCheckpoint(t *testing.T) {
