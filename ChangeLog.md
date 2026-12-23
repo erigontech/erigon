@@ -36,9 +36,9 @@ v1.7.0 and sets a default gas-limit target of **200 million** for block proposal
   (#28171) — by @domiwei
 - **Startup.** Caplin can continue starting up if it cannot save the finalized state
   (#27494) — by @awskii
-- **Peer connections.** Caplin keeps receiving gossip when a peer restarts with the same identity,
-  carries late subscriptions over to the next fork and limits each gossip greeting to 128
-  subscriptions (#28005, #28165, #27744) — by @domiwei
+- **Peer connections.** Caplin keeps gossip with a peer that restarts with the same identity or
+  reopens its stream, carries late subscriptions over to the next fork and limits each gossip
+  greeting to 128 subscriptions (#28005, #28264, #28165, #27744) — by @domiwei
 - **Blob archives.** Set `--caplin.blobs-archive-from-slot` to start an archive at a chosen slot. It
   implies `--caplin.blobs-archive` and conflicts with `--caplin.snapgen`. Repeat
   `--caplin.blobs-backfill-endpoint` to try verified downloads from Beacon API servers before peers.
