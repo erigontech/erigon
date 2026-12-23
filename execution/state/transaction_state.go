@@ -864,10 +864,10 @@ func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool
 	if err != nil {
 		return uint256.Int{}, false, err
 	}
-	// The flip (Mark's latch): a value read resolves this tx's own pending relative credit and
-	// writes it absolute, so the account is absolute for the rest of the tx. readBalance already
-	// summed other txs' deltas below; fold the own record (excluded from that sum at txIndex) and
-	// collapse it via an absolute balance write. The balance is now this tx's own write.
+	// The flip: a value read resolves this tx's own pending relative credit and writes it
+	// absolute, so the account is absolute for the rest of the tx (relative XOR absolute).
+	// readBalance already summed other txs' deltas below; fold the own record (excluded from
+	// that sum at txIndex) and collapse it via an absolute balance write.
 	if vw, ok := ts.writes.GetAccountValues(addr); ok && !vw.Val.IsNil() && vw.Val.balanceType != BalanceAbsolute {
 		resolved, _ := ResolveRelativeBalance(balance, vw.Val.balance, vw.Val.balanceType == BalanceCredit)
 		if err := ts.writeBalance(addr, &resolved, resolved, !ts.hasWrite(addr, BalancePath, accounts.NilKey), tracing.BalanceChangeTransfer); err != nil {
@@ -1209,6 +1209,12 @@ func (ts *TransactionState) tryRelativeCredit(addr accounts.Address, amount uint
 	base, _, _, err := ts.accountBase(addr, true)
 	if err != nil || base == nil {
 		return false, err
+	}
+	// A credit that would overflow the base wraps modulo 2^256; a relative delta hides that from
+	// the hasRelativeCredit emptiness check, so stay absolute (serial reads, adds and wraps too)
+	// to keep the EIP-161 verdict exact. Reachable only with a near-2^256 custom-genesis balance.
+	if _, overflow := new(uint256.Int).AddOverflow(&base.Balance, &amount); overflow {
+		return false, nil
 	}
 	ts.recordWriteBalanceDelta(addr, amount, true)
 	return true, nil
@@ -2301,9 +2307,6 @@ func (ts *TransactionState) GetRefund() uint64 {
 	return ts.refund
 }
 
-// EIP161EmptyRemoval reports whether an empty account at addr is removed under
-// EIP-161 (SpuriousDragon). AuRa retains its SystemAddress even when empty, to
-// match the reference implementation.
 // hasRelativeCredit reports whether writes hold a pending relative credit for addr — a positive
 // credit that makes the balance strictly positive (so the account is not EIP-161 empty) even
 // though the delta is not yet resolved to an absolute balance cell.
@@ -2312,6 +2315,9 @@ func hasRelativeCredit(writes *WriteSet, addr accounts.Address) bool {
 	return ok && !vw.Val.IsNil() && vw.Val.balanceType == BalanceCredit && !vw.Val.balance.IsZero()
 }
 
+// EIP161EmptyRemoval reports whether an empty account at addr is removed under
+// EIP-161 (SpuriousDragon). AuRa retains its SystemAddress even when empty, to
+// match the reference implementation.
 func EIP161EmptyRemoval(eip161Enabled, isAura bool, addr accounts.Address) bool {
 	return eip161Enabled && (!isAura || addr != params.SystemAddress)
 }

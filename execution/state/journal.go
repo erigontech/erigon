@@ -326,6 +326,10 @@ func (je *journalEntry) revert(s *TransactionState) error {
 		}
 		return nil
 	case kindBalanceDelta:
+		// Restore the record the flip collapsed, so the account is relative again — but, as with
+		// kindTouch, do NOT drop the balance read that triggered the flip: the read happened, so
+		// keeping it only ever forces an extra re-validation (OCC-safe), never a stale accept. The
+		// one-way latch is monotone within a linear run; revert is the modeled exception.
 		if je.flags&flagRelativeRecordExisted != 0 {
 			s.writes.restoreBalanceDelta(je.account, je.value, BalanceType(int64(je.aux)))
 		} else {

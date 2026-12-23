@@ -234,12 +234,7 @@ func (s *testFinalizeScenario) buildExecResult() *execResult {
 	// The worker applies the fee inline as a relative credit into TxOut; mirror that so the
 	// apply-side resolve sees the same input it does in production.
 	txResult.TxOut = &state.WriteSet{}
-	if !s.feeTipped.IsZero() {
-		txResult.TxOut.AddRelativeBalanceCredit(s.coinbase, s.feeTipped, txTask.Version())
-	}
-	if !s.feeBurnt.IsZero() && !s.burntAddr.IsNil() {
-		txResult.TxOut.AddRelativeBalanceCredit(s.burntAddr, s.feeBurnt, txTask.Version())
-	}
+	s.injectFeeCredits(txResult.TxOut, txTask.Version())
 	return &execResult{TxResult: txResult}
 }
 
@@ -535,12 +530,7 @@ func (s *testFinalizeScenario) runFinalizeTx(t *testing.T, priorCoinbaseBalance 
 	result.TxOut = copyWrites(s.txOut)
 	// copyWrites replaces the TxOut buildExecResult set up, so re-inject the fee the worker
 	// applies inline as a relative credit (coinbase tip + burnt fee).
-	if !s.feeTipped.IsZero() {
-		result.TxOut.AddRelativeBalanceCredit(s.coinbase, s.feeTipped, result.TxTask.Version())
-	}
-	if !s.feeBurnt.IsZero() && !s.burntAddr.IsNil() {
-		result.TxOut.AddRelativeBalanceCredit(s.burntAddr, s.feeBurnt, result.TxTask.Version())
-	}
+	s.injectFeeCredits(result.TxOut, result.TxTask.Version())
 
 	vm := state.NewVersionMap(nil)
 	reader := s.makeReader()

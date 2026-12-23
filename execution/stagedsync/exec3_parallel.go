@@ -2020,9 +2020,6 @@ func finalizedBlockWrites(ts *state.TransactionState, rules *chain.Rules, blockN
 	return writes, nil
 }
 
-// resolveRelativeCredit resolves one blind credit onto the settled floor at version, emitting
-// the per-target absolute writes into aw and recording the balance read. Returns false if the
-// target is absent from committed state, so the caller must re-run the tx without deferral.
 // recordPolicy carries the per-target inputs to the ValuesPath record-emission decision.
 type recordPolicy struct {
 	isCoinbase       bool
@@ -2033,6 +2030,9 @@ type recordPolicy struct {
 	isAmsterdam      bool
 }
 
+// resolveRelativeCredit resolves one blind credit onto the settled floor at version, emitting
+// the per-target absolute writes into aw and recording the balance read. Returns false if the
+// target is absent from committed state, so the caller must re-run the tx without deferral.
 func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, amount uint256.Int, version state.Version, stateReader state.StateReader, reads *state.ReadSet, ownBase *uint256.Int, policy recordPolicy) (bool, error) {
 	acc, err := vm.ApplyView(version.TxIndex, stateReader).ReadAccountData(addr)
 	if err != nil {

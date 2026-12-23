@@ -14,10 +14,11 @@ import (
 // because a speculative writeSet entry can be stale — falling back to the writeSet
 // value only when the map has no resolved cell. Storage and createContract come
 // straight from the writeSet (a net-zero storage write on a BAL block has no cell).
-// The versionMap reads are lock-free: they descend the cellStore's immutable snapshot
-// and never take the address entry mutex, so even the hottest account (the coinbase)
-// does not contend with the workers. Values resolved from the map are yielded in a
-// reused VersionedWrite, never as pointers into it, so a consumer cannot mutate it.
+// The versionMap reads descend the cellStore's immutable snapshot and never take the
+// address-entry mutex: lock-free for a path up to cellLinearMax versions, and only a
+// short cellStore read lock above that, so they do not block the workers' writes. Values
+// resolved from the map are yielded in a reused VersionedWrite, never as pointers into
+// it, so a consumer cannot mutate it.
 type versionMapWriteView struct {
 	writeSet WriteSetView
 	vm       *VersionMap
@@ -35,9 +36,9 @@ func NewVersionMapWriteView(writeSet WriteSetView, vm *VersionMap, txIdx int) Wr
 // Balance and nonce are resolved from the versionMap at publish, not taken from the
 // write-set: the write-set entry was produced during speculative execution and its
 // value can be stale, so the versionMap floor at txIdx+1 (the in-order finalized value)
-// is authoritative. The read is lock-free — it descends the cellStore's immutable
-// snapshot and never takes the address entry mutex — so resolving even the hottest
-// account (the coinbase, now a relative credit) does not contend with the workers.
+// is authoritative. The read descends the cellStore's immutable snapshot and never takes
+// the address-entry mutex — lock-free up to cellLinearMax versions, a short cellStore
+// read lock above that — so it does not block the workers' writes.
 func (v *versionMapWriteView) Balances() iter.Seq2[accounts.Address, *VersionedWrite[uint256.Int]] {
 	return func(yield func(accounts.Address, *VersionedWrite[uint256.Int]) bool) {
 		var vw VersionedWrite[uint256.Int]

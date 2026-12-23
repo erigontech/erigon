@@ -297,8 +297,12 @@ func wipeFieldRead(s *TransactionState, addr accounts.Address, path AccountPath,
 func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 	_, created := ts.writes.GetCreateContract(addr)
 	_, destructed := ts.writes.GetSelfDestruct(addr)
-	_, recorded := ts.writes.GetAccountValues(addr)
-	return created || destructed || recorded
+	vw, recorded := ts.writes.GetAccountValues(addr)
+	// A pending relative-balance delta writes an AccountValues record but is not a lifecycle
+	// change; it must not disable the committed-read read-once shortcut (a create or destruct
+	// sets its own flag, so those still count).
+	relativeOnly := recorded && !vw.Val.IsNil() && vw.Val.balanceType != BalanceAbsolute
+	return created || destructed || (recorded && !relativeOnly)
 }
 
 // ReusesCallee reports whether a frame may reuse the lookups of its earlier CALL to addr: nothing tracks or
