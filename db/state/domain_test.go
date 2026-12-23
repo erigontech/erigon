@@ -4126,6 +4126,65 @@ func TestDomain_BtIndexOverrides(t *testing.T) {
 	}
 }
 
+func TestDomainExistenceMemFromStep(t *testing.T) {
+	prev, from := domainExistenceForceInMem, domainExistenceMemFromStep
+	domainExistenceForceInMem = []string{kv.StorageDomain.String()}
+	domainExistenceMemFromStep = 1
+	t.Cleanup(func() { domainExistenceForceInMem, domainExistenceMemFromStep = prev, from })
+
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, 16)
+	d.btForceInMem = []string{kv.StorageDomain.String()}
+	tx := mdbxtest.BeginRw(t, db)
+	for step := range kv.Step(2) {
+		dt := d.beginForTests()
+		writer := dt.NewWriter(db)
+		for i := range 100 {
+			key := fmt.Appendf(nil, "%d-%d", step, i)
+			require.NoError(t, writer.PutWithPrev(key, []byte("v"), uint64(step)*16+1, nil))
+		}
+		require.NoError(t, writer.Flush(t.Context(), tx))
+		writer.Close()
+		dt.Close()
+		require.NoError(t, d.collateBuildIntegrate(t.Context(), step, tx, background.NewProgressSet()))
+	}
+
+	check := func(resident ...bool) {
+		t.Helper()
+		dt := d.beginForTests()
+		defer dt.Close()
+		require.Len(t, dt.files, len(resident))
+		for i, want := range resident {
+			require.Equal(t, want, dt.files[i].src.existence.InMem())
+		}
+		for _, key := range []string{"0-1", "1-1"} {
+			v, found, _, _, err := dt.getLatestFromFiles([]byte(key), nil, kv.NoStepBound)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, []byte("v"), v)
+		}
+	}
+	check(false, true)
+	mergeBtIndexOnce(t, d)
+	check(false)
+	d.Close()
+	dirs, err := scanDirs(d.dirs)
+	require.NoError(t, err)
+	_, err = d.openFolder(t.Context(), dirs)
+	require.NoError(t, err)
+	check(false)
+
+	dt := d.beginForTests()
+	defer dt.Close()
+	writer := dt.NewWriter(db)
+	defer writer.Close()
+	require.NoError(t, writer.PutWithPrev([]byte("0-1"), []byte("v"), 1, nil))
+	require.NoError(t, writer.PutWithPrev([]byte("1-1"), []byte("v"), 17, nil))
+	files, err := d.dumpStepRangeToPath(t.Context(), 0, 2, writer, t.TempDir())
+	require.NoError(t, err)
+	defer files.CleanupOnError()
+	require.False(t, files.existenceFilter.InMem())
+}
+
 func TestDefaultExistenceFilterModeOffloadsBelow20GiB(t *testing.T) {
 	for _, tc := range []struct {
 		mode  statecfg.ExistenceFilterMode
