@@ -30,6 +30,10 @@ v1.7.0 and sets a default gas-limit target of **200 million** for block proposal
 - **Bid validation.** Caplin checks the parent payload of a Gloas bid against payloads validated
   through gossip. It records pre-Gloas payloads for bids only after block import
   (#27986, #28094) — by @domiwei
+- **Attester slashings.** From Gloas, Caplin treats a block with an attester slashing as invalid,
+  ignores slashings received outside blocks and leaves them out of its own blocks (EIP-8560). Use
+  `--caplin.accept-attester-slashings` to accept them again; its own blocks still leave them out
+  (#28171) — by @domiwei
 - **Startup.** Caplin can continue starting up if it cannot save the finalized state
   (#27494) — by @awskii
 - **Peer connections.** Caplin keeps receiving gossip when a peer restarts with the same identity,
