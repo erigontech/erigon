@@ -352,7 +352,8 @@ func TestIzarDigestKeepsAggregatesOnHezeDigest(t *testing.T) {
 				slot.Store(forkSlot)
 				require.ErrorContains(t, h.gm.Publish(t.Context(), aggregate, []byte("current")), "topic not found")
 				require.ElementsMatch(t, before, h.topicNames(heze))
-				publishHeze("overlap")
+				// From the fork on, the head state can hold Izar keys, so a Heze aggregate is ignored, not rejected.
+				require.Error(t, h.gm.PublishToForkDigest(t.Context(), heze, aggregate, []byte("overlap")))
 				requireIzarTopics(t, h, izar)
 			})
 		})
