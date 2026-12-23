@@ -190,7 +190,7 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_GloasRealCells() {
 	var cell cltypes.Cell
 	var proof cltypes.KZGProof
 	for i := range commitments {
-		blob := goethkzg.Blob{1: byte(i + 1)}
+		blob := goethkzg.Blob{column*cltypes.BytesPerCell + 1: byte(i + 1)}
 		commitment, err := kzg.Ctx().BlobToKZGCommitment(&blob, 0)
 		t.Require().NoError(err)
 		commitments[i] = cltypes.KZGCommitment(commitment)
@@ -206,14 +206,17 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_GloasRealCells() {
 			t.beaconConfig.HezeForkEpoch, t.beaconConfig.PQForkEpoch = testEpoch, math.MaxUint64
 		}
 		t.importMockGloasBlock(testBlockRoot)
-		bid := t.mockForkChoice.Blocks[testBlockRoot].Block.Body.SignedExecutionPayloadBid.Message
+		body := t.mockForkChoice.Blocks[testBlockRoot].Block.Body
+		body.Version = version
+		bid := body.SignedExecutionPayloadBid.Message
 		bid.BlobKzgCommitments = *solid.NewStaticListSSZ[*cltypes.KZGCommitment](4, 48)
 		bid.BlobKzgCommitments.Append(&commitments[0])
 		bid.BlobKzgCommitments.Append(&commitments[1])
 
 		sidecar := cltypes.NewPartialDataColumnSidecar(version)
 		sidecar.CellsPresentBitmap = solid.BitlistFromBytes([]byte{0b110}, 2)
-		sidecar.PartialColumn.Append(&cell)
+		sentCell := cell
+		sidecar.PartialColumn.Append(&sentCell)
 		sidecar.KzgProofs.Append(&proof)
 		group := cltypes.NewPartialDataColumnGroupID(version, testBlockRoot, testSlot)
 		validate := func() error {
@@ -221,6 +224,9 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_GloasRealCells() {
 		}
 
 		t.NoError(validate())
+		sentCell[1] ^= 1
+		t.ErrorContains(validate(), "invalid kzg proofs")
+		sentCell = cell
 		bid.BlobKzgCommitments.Set(1, &commitments[0])
 		err := validate()
 		t.ErrorContains(err, "invalid kzg proofs")
