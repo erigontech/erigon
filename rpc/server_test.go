@@ -45,6 +45,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dir"
@@ -627,6 +628,19 @@ func TestServerSpoolCopiesInLargePieces(t *testing.T) {
 	require.NoError(t, err)
 	// A piece is one frame, which takes at most two socket writes.
 	require.LessOrEqual(t, r.writes.Load()-writes, int64(2*(len(msg)/jsonstream.FlushThreshold+1)+1))
+}
+
+// A result that reaches the stream in one piece asks for a file with a full piece, not with the few
+// bytes before it, so without room for that it gets no file.
+func TestServerSpoolOnePieceAsksWithFullPiece(t *testing.T) {
+	r := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), limit: 1 << 10})
+	c := r.dial(t, "ws")
+	counts := spoolCounts()
+	c.send(t, spoolCall(1, "plain", "[64]"))
+	_, err := c.read()
+	require.NoError(t, err)
+	counts[spoolNoRoom]++
+	require.Eventually(t, func() bool { return assert.ObjectsAreEqual(counts, spoolCounts()) }, 10*time.Second, time.Millisecond)
 }
 
 // While an answer is still being built in the spool, the connection answers other calls.

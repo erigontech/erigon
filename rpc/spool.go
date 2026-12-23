@@ -57,8 +57,8 @@ type spooledAnswer struct {
 	noFile bool     // the disk or the dir could not take a file
 }
 
-// Write takes a full buffer of the stream, or the last of the answer. An answer asks for a file once,
-// with its first piece. Once a piece is in memory, the rest follows it, so the order holds.
+// Write takes the answer in the pieces the stream hands over, the first of them a full buffer. An answer
+// asks for a file once, with that piece. Once a piece is in memory, the rest follows it, so the order holds.
 func (a *spooledAnswer) Write(p []byte) (int, error) {
 	n := len(p)
 	if a.f == nil && a.mem == nil {

@@ -1413,6 +1413,29 @@ func TestMarshalToStreamsWhatMarshalBuffers(t *testing.T) {
 	require.Less(t, out.largest, 2*FlushThreshold)
 }
 
+// The first piece a sink is handed is a full buffer, also for a value that reaches the stream in one
+// piece: the few bytes buffered before it leave with it.
+func TestGetSinkFirstPieceIsFull(t *testing.T) {
+	var pieces []int
+	var got bytes.Buffer
+	s := GetSink(writerFunc(func(p []byte) (int, error) {
+		pieces = append(pieces, len(p))
+		return got.Write(p)
+	}))
+	defer Put(s)
+	value := bytes.Repeat([]byte{'1'}, FlushThreshold+10)
+	s.WriteArrayStart()
+	s.WriteString("x")
+	s.WriteRawBytes(value)
+	s.WriteArrayEnd()
+	require.Equal(t, []int{len(`["x",`) + FlushThreshold, 10}, pieces)
+	require.Equal(t, `["x",`+string(value)+"]", got.String()+string(s.Buffer()))
+}
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
 // A sink and the buffer left after it together get the bytes a stream without a writer holds, also those
 // written after an encoding error latched. A sink is handed the buffer only when it is full, and its
 // flushes do not fail; the error stays in Err. Reset ends it.

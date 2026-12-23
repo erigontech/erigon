@@ -230,8 +230,10 @@ func (s *Stream) commit(buf []byte, start int) {
 // by the time we get here, so it is written either way.
 func (s *Stream) writeThrough(content []byte) {
 	if s.sink {
+		// A sink's first piece is a full buffer: the little that is buffered leaves with the start of content.
+		s.stream.SetBuffer(append(s.stream.Buffer(), content[:FlushThreshold]...))
 		s.drain()
-		_, _ = s.out.Write(content)
+		_, _ = s.out.Write(content[FlushThreshold:])
 		return
 	}
 	if len(s.stream.Buffer()) > 0 && s.stream.Flush() != nil {
