@@ -17,8 +17,12 @@
 package transition
 
 import (
+	"fmt"
+
 	"github.com/erigontech/erigon/cl/abstract"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	machine2 "github.com/erigontech/erigon/cl/transition/machine"
 
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -44,4 +48,17 @@ func TransitionStateForReplay(s abstract.BeaconState, block *cltypes.SignedBeaco
 func TransitionStateFromPrecomputedEpochState(s abstract.BeaconState, block *cltypes.SignedBeaconBlock, blockRewardsCollector *eth2.BlockRewardsCollector, fullValidation bool) error {
 	cvm := &eth2.Impl{FullValidation: fullValidation, BlockRewardsCollector: blockRewardsCollector}
 	return machine2.TransitionStateFromPrecomputedEpochState(cvm, s, block)
+}
+
+// AdvanceToEpochStart processes s to the first slot of an epoch and prepares it as the pre-state of a block import
+// there: it warms the target balances and hashes the state, so the import under the fork-choice lock does not.
+func AdvanceToEpochStart(s *state.CachingBeaconState, slot uint64) error {
+	if err := DefaultMachine.ProcessSlots(s, slot); err != nil {
+		return fmt.Errorf("advance state to slot %d: %w", slot, err)
+	}
+	_, _, _ = statechange.WarmTargetBalances(s)
+	if _, err := s.HashSSZ(); err != nil {
+		return fmt.Errorf("hash state at slot %d: %w", slot, err)
+	}
+	return nil
 }

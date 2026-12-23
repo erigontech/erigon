@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -54,21 +55,8 @@ type attesterDutyResponse struct {
 	Slot                    uint64          `json:"slot,string"`
 }
 
-func computeDependentRootSlot(epoch, slotsPerEpoch uint64, usePreviousEpochRule bool) uint64 {
-	switch {
-	case epoch == 0:
-		return 0
-	case usePreviousEpochRule && epoch <= 1:
-		return 0
-	case usePreviousEpochRule:
-		return (epoch-1)*slotsPerEpoch - 1
-	default:
-		return epoch*slotsPerEpoch - 1
-	}
-}
-
 func (a *ApiHandler) getDependentRoot(getBlockRootAtSlot func(uint64) (common.Hash, error), headRoot common.Hash, headSlot, epoch uint64, usePreviousEpochRule bool) (common.Hash, error) {
-	dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, usePreviousEpochRule)
+	dependentRootSlot := beaconevents.DutyDependentRootSlot(a.beaconChainCfg, epoch, usePreviousEpochRule)
 	if dependentRootSlot >= headSlot {
 		return headRoot, nil
 	}
@@ -98,7 +86,7 @@ func (a *ApiHandler) historicalDutyRandaoError(err error) error {
 }
 
 func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64, usePreviousEpochRule bool) (common.Hash, error) {
-	dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, usePreviousEpochRule)
+	dependentRootSlot := beaconevents.DutyDependentRootSlot(a.beaconChainCfg, epoch, usePreviousEpochRule)
 	if dependentRootSlot == 0 {
 		rootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(0))
 		if err != nil {
@@ -252,7 +240,7 @@ func (a *ApiHandler) getAttesterDuties(w http.ResponseWriter, r *http.Request) (
 		return nil, err
 	}
 	if crossesIzar {
-		resp, err := a.attesterDutiesAcrossIzarUpgrade(servedHeadRoot, idxSet, epoch)
+		resp, dependentRoot, err := a.attesterDutiesAcrossIzarUpgrade(idxSet, epoch)
 		if err != nil {
 			return nil, err
 		}
@@ -436,9 +424,9 @@ func historicalDutiesStateGetter(tx kv.Tx, readiness historicalReadiness, cfg *c
 	}
 }
 
-// attesterDutiesAcrossIzarUpgrade reads the duties of an epoch at or after the Izar fork from the head state processed
-// to that epoch, because the upgrade exits validators and replaces their keys.
-func (a *ApiHandler) attesterDutiesAcrossIzarUpgrade(headRoot common.Hash, idxSet map[int]struct{}, epoch uint64) ([]attesterDutyResponse, error) {
+// attesterDutiesAcrossIzarUpgrade reads the duties of an epoch at or after the Izar fork from get_head_state, processed
+// further to that epoch if needed, because the upgrade exits validators and replaces their keys.
+func (a *ApiHandler) attesterDutiesAcrossIzarUpgrade(idxSet map[int]struct{}, epoch uint64) ([]attesterDutyResponse, common.Hash, error) {
 	expectedSlot := epoch * a.beaconChainCfg.SlotsPerEpoch
 	var resp []attesterDutyResponse
 	fill := func(s *state.CachingBeaconState) error {
@@ -461,19 +449,25 @@ func (a *ApiHandler) attesterDutiesAcrossIzarUpgrade(headRoot common.Hash, idxSe
 		}
 		return nil
 	}
-	precomputed, err := a.forkchoiceStore.ViewNextEpochState(headRoot, expectedSlot, fill)
-	if err != nil || precomputed {
-		return resp, err
-	}
-	var advanced *state.CachingBeaconState
-	if err := a.forkchoiceStore.ViewStateAtBlockRoot(headRoot, func(s *state.CachingBeaconState) error {
+	var (
+		advanced      *state.CachingBeaconState
+		dependentRoot common.Hash
+	)
+	if err := a.syncedData.ViewHeadStateForEpoch(epoch, func(s *state.CachingBeaconState, root common.Hash, slot uint64) error {
+		var err error
+		if dependentRoot, err = a.getDependentRoot(s.GetBlockRootAtSlot, root, slot, epoch, true); err != nil {
+			return err
+		}
+		if state.Epoch(s) >= epoch {
+			return fill(s)
+		}
 		advanced, err = a.copyHeadStateForDuties(s)
 		return err
-	}); err != nil {
-		return nil, err
+	}); err != nil || advanced == nil {
+		return resp, dependentRoot, err
 	}
 	if err := transition.DefaultMachine.ProcessSlots(advanced, expectedSlot); err != nil {
-		return nil, err
+		return nil, common.Hash{}, err
 	}
-	return resp, fill(advanced)
+	return resp, dependentRoot, fill(advanced)
 }

@@ -1169,11 +1169,19 @@ func (s *dutyViewHooks) ViewHeadState(fn synced_data.ViewHeadStateFn) error {
 }
 
 func (s *dutyViewHooks) ViewHeadStateWithIdentity(fn synced_data.ViewHeadStateWithIdentityFn) error {
+	return s.view(func() error { return s.SyncedData.ViewHeadStateWithIdentity(fn) })
+}
+
+func (s *dutyViewHooks) ViewHeadStateForEpoch(epoch uint64, fn synced_data.ViewHeadStateWithIdentityFn) error {
+	return s.view(func() error { return s.SyncedData.ViewHeadStateForEpoch(epoch, fn) })
+}
+
+func (s *dutyViewHooks) view(view func() error) error {
 	if beforeView := s.beforeView; beforeView != nil {
 		s.beforeView = nil
 		beforeView()
 	}
-	if err := s.SyncedData.ViewHeadStateWithIdentity(fn); err != nil {
+	if err := view(); err != nil {
 		return err
 	}
 	if afterView := s.afterView; afterView != nil {
@@ -1501,29 +1509,6 @@ func TestHistoricalDutiesDependentRootRule(t *testing.T) {
 	}
 	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&attester))
 	require.Equal(t, attesterRoot, attester.DependentRoot)
-}
-
-func TestComputeDependentRootSlotNoUnderflow(t *testing.T) {
-	slotsPerEpoch := uint64(32)
-	tests := []struct {
-		name                 string
-		epoch                uint64
-		usePreviousEpochRule bool
-		wantSlot             uint64
-	}{
-		{"proposer_epoch0", 0, false, 0},
-		{"attester_epoch0", 0, true, 0},
-		{"attester_epoch1", 1, true, 0},
-		{"proposer_epoch1", 1, false, 31},
-		{"attester_epoch2", 2, true, 31},
-		{"proposer_epoch2", 2, false, 63},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			slot := computeDependentRootSlot(tc.epoch, slotsPerEpoch, tc.usePreviousEpochRule)
-			require.Equal(t, tc.wantSlot, slot)
-		})
-	}
 }
 
 func TestGetAttesterDutiesEpochOverflowReturnsBadRequest(t *testing.T) {

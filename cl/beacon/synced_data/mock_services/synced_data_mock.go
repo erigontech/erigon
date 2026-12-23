@@ -658,6 +658,44 @@ func (c *MockSyncedDataViewHeadStateCall) DoAndReturn(f func(synced_data.ViewHea
 	return c
 }
 
+// ViewHeadStateForEpoch mocks base method.
+func (m *MockSyncedData) ViewHeadStateForEpoch(epoch uint64, fn synced_data.ViewHeadStateWithIdentityFn) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ViewHeadStateForEpoch", epoch, fn)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ViewHeadStateForEpoch indicates an expected call of ViewHeadStateForEpoch.
+func (mr *MockSyncedDataMockRecorder) ViewHeadStateForEpoch(epoch, fn any) *MockSyncedDataViewHeadStateForEpochCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ViewHeadStateForEpoch", reflect.TypeOf((*MockSyncedData)(nil).ViewHeadStateForEpoch), epoch, fn)
+	return &MockSyncedDataViewHeadStateForEpochCall{Call: call}
+}
+
+// MockSyncedDataViewHeadStateForEpochCall wrap *gomock.Call
+type MockSyncedDataViewHeadStateForEpochCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSyncedDataViewHeadStateForEpochCall) Return(arg0 error) *MockSyncedDataViewHeadStateForEpochCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSyncedDataViewHeadStateForEpochCall) Do(f func(uint64, synced_data.ViewHeadStateWithIdentityFn) error) *MockSyncedDataViewHeadStateForEpochCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSyncedDataViewHeadStateForEpochCall) DoAndReturn(f func(uint64, synced_data.ViewHeadStateWithIdentityFn) error) *MockSyncedDataViewHeadStateForEpochCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // ViewHeadStateWithIdentity mocks base method.
 func (m *MockSyncedData) ViewHeadStateWithIdentity(fn synced_data.ViewHeadStateWithIdentityFn) error {
 	m.ctrl.T.Helper()

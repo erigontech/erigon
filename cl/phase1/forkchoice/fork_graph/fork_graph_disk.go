@@ -138,6 +138,8 @@ type forkGraphDisk struct {
 	currentState          *state.CachingBeaconState
 	currentStateBlockRoot common.Hash // block root of the last processed block (avoids BlockRoot() zeroed-StateRoot issue)
 	replayedStates        replayStateCache
+	// nextEpochMu lets ViewNextEpochState run without addPruneMu. Writers hold both locks.
+	nextEpochMu           sync.RWMutex
 	nextEpochParentRoot   common.Hash
 	nextEpochState        *state.CachingBeaconState
 	highestTransitionSlot uint64
@@ -263,20 +265,23 @@ func (f *forkGraphDisk) AnchorRoot() common.Hash {
 	return f.anchorRoot
 }
 
-func (f *forkGraphDisk) SetNextEpochState(parentRoot common.Hash, state *state.CachingBeaconState) {
+func (f *forkGraphDisk) SetNextEpochState(parentRoot common.Hash, state *state.CachingBeaconState) bool {
 	f.addPruneMu.Lock()
 	defer f.addPruneMu.Unlock()
 	if f.highestTransitionSlot >= state.Slot() {
 		recordNextEpochStateOutcome("late", state.Slot())
-		return
+		return false
 	}
+	f.nextEpochMu.Lock()
+	defer f.nextEpochMu.Unlock()
 	f.nextEpochParentRoot = parentRoot
 	f.nextEpochState = state
+	return true
 }
 
 func (f *forkGraphDisk) ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error) {
-	f.addPruneMu.Lock()
-	defer f.addPruneMu.Unlock()
+	f.nextEpochMu.RLock()
+	defer f.nextEpochMu.RUnlock()
 	if f.nextEpochState == nil || f.nextEpochParentRoot != parentRoot || f.nextEpochState.Slot() != slot {
 		return false, nil
 	}
@@ -296,7 +301,9 @@ func (f *forkGraphDisk) takeNextEpochStateLocked(block *cltypes.BeaconBlock, par
 		return nil
 	}
 	precomputed := f.nextEpochState
+	f.nextEpochMu.Lock()
 	f.nextEpochState = nil
+	f.nextEpochMu.Unlock()
 	if !fullValidation {
 		recordNextEpochStateOutcome("no_full_validation", block.Slot)
 		return nil

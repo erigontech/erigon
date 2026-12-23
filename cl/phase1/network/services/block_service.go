@@ -895,7 +895,7 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 	}
 	finalizedCheckpoint := b.forkchoiceStore.FinalizedCheckpoint()
 
-	if err := b.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := b.syncedData.ViewHeadStateForEpoch(epoch, func(headState *state.CachingBeaconState, _ common.Hash, _ uint64) error {
 		// [IGNORE] The block is from a slot greater than the latest finalized slot -- i.e. validate that signed_beacon_block.message.slot > compute_start_slot_at_epoch(store.finalized_checkpoint.epoch)
 		// (a client MAY choose to validate and store such blocks for additional purposes -- e.g. slashing detection, archive nodes, etc).
 		finalizedStartSlot, ok := safeMultiplyUint64(finalizedCheckpoint.Epoch, b.beaconCfg.SlotsPerEpoch)

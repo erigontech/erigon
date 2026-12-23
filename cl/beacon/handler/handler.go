@@ -799,7 +799,14 @@ func (a *ApiHandler) getSelectedHead() (common.Hash, uint64, int, error) {
 }
 
 func (a *ApiHandler) viewHeadStateWithIdentity(fn synced_data.ViewHeadStateWithIdentityFn) error {
-	err := a.syncedData.ViewHeadStateWithIdentity(fn)
+	return notSyncedUnavailable(a.syncedData.ViewHeadStateWithIdentity(fn))
+}
+
+func (a *ApiHandler) viewHeadStateForEpoch(epoch uint64, fn synced_data.ViewHeadStateWithIdentityFn) error {
+	return notSyncedUnavailable(a.syncedData.ViewHeadStateForEpoch(epoch, fn))
+}
+
+func notSyncedUnavailable(err error) error {
 	if errors.Is(err, synced_data.ErrNotSynced) {
 		return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err)
 	}

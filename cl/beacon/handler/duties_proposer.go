@@ -91,7 +91,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 	)
 
 	viewHead := func(copyState bool) error {
-		return a.syncedData.ViewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
+		return a.syncedData.ViewHeadStateForEpoch(epoch, func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
 			stateEpoch := state.Epoch(s)
 			beyondSeed := epoch > stateEpoch+a.beaconChainCfg.MinSeedLookahead+1
 			if epoch > stateEpoch+maxEpochsLookaheadForDuties || (beyondSeed && !a.stallAdvanceAllowed(headRoot)) {

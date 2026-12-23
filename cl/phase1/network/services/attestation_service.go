@@ -175,7 +175,7 @@ func attestationSignatureData(
 		domain []byte
 		pubKey common.Bytes48
 	)
-	if err := syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := syncedData.ViewHeadStateForEpoch(targetEpoch, func(headState *state.CachingBeaconState, _ common.Hash, _ uint64) error {
 		// Committee members are active, so their indices were created before the finalized checkpoint and the head state has the same keys.
 		var err error
 		pubKeyBytes, err := headState.ValidatorPublicKey(int(validatorIndex))

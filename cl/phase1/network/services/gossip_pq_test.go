@@ -84,8 +84,13 @@ func TestExecutionPayloadBidAuthenticationPQ(t *testing.T) {
 	builderAddress := common.Address{2}
 
 	// exitPrefix is nil for no exit request in the parent payload, else the first 8 bytes of the exit request pubkey.
-	authenticate := func(t *testing.T, exitPrefix []byte) error {
+	authenticate := func(t *testing.T, parentVersion clparams.StateVersion, exitPrefix []byte) error {
 		service, _, clock, fc, _ := setupExecutionPayloadBidService(t, gomock.NewController(t))
+		cfg := service.beaconCfg
+		cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+		cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 0
+		cfg.IzarForkEpoch = state2.GetEpochAtSlot(cfg, 100)
+		blsVerify = func(_, _, _ []byte) (bool, error) { return false, nil }
 		clock.EXPECT().GetCurrentSlot().Return(uint64(100)).AnyTimes()
 		msg := newTestSignedExecutionPayloadBid(100, 1, 1000)
 		parent := fc.StateAtBlockRootVal[msg.Message.ParentBlockRoot]
@@ -109,17 +114,20 @@ func TestExecutionPayloadBidAuthenticationPQ(t *testing.T) {
 		sig, err := key.Sign(pq.SigningMessage(signingRoot), 0)
 		require.NoError(t, err)
 		msg.XMSSSignature = sig[:]
-		entry := &bidValidationStateEntry{view: view, parentSlot: 99, parentVersion: clparams.IzarVersion, parentRandao: msg.Message.PrevRandao}
+		entry := &bidValidationStateEntry{view: view, parentSlot: 99, parentVersion: parentVersion, parentRandao: msg.Message.PrevRandao}
 		bidBuilder, err := entry.builderForBid(msg.Message, service.beaconCfg)
 		require.NoError(t, err)
 		return service.validateBidAuthentication(t.Context(), msg, entry, bidBuilder, time.Now())
 	}
 
 	t.Run("valid signature", func(t *testing.T) {
-		require.NoError(t, authenticate(t, nil))
+		require.NoError(t, authenticate(t, clparams.IzarVersion, nil))
+	})
+	t.Run("parent before the izar fork", func(t *testing.T) {
+		require.NoError(t, authenticate(t, clparams.HezeVersion, nil))
 	})
 	t.Run("exit request ignores the first 8 pubkey bytes", func(t *testing.T) {
-		err := authenticate(t, []byte{0xff, 0xee})
+		err := authenticate(t, clparams.HezeVersion, []byte{0xff, 0xee})
 		require.ErrorIs(t, err, ErrIgnore)
 		require.ErrorContains(t, err, "builder may exit")
 	})

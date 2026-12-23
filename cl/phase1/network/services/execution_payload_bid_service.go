@@ -480,6 +480,7 @@ func (s *executionPayloadBidService) validateBidAuthentication(ctx context.Conte
 	builderPubkey := builder.pubkey
 	builderAddress := builder.executionAddress
 	parentVersion := validationStateEntry.parentVersion
+	bidVersion := s.beaconCfg.GetCurrentStateVersion(state.GetEpochAtSlot(s.beaconCfg, bid.Slot))
 	var parentPayloadHash common.Hash
 	if parentVersion >= clparams.GloasVersion {
 		if !validationStateEntry.view.hasLatestBid {
@@ -494,7 +495,7 @@ func (s *executionPayloadBidService) validateBidAuthentication(ctx context.Conte
 		}
 		for _, request := range exits {
 			exitPubkey := request.PubKey
-			if parentVersion >= clparams.IzarVersion {
+			if bidVersion >= clparams.IzarVersion {
 				exitPubkey = state.PadXMSSPubkey(state.RequestXMSSPubkey(request.PubKey))
 			}
 			if exitPubkey == builderPubkey && request.SourceAddress == builderAddress {
@@ -502,7 +503,7 @@ func (s *executionPayloadBidService) validateBidAuthentication(ctx context.Conte
 			}
 		}
 	}
-	if err := validateBuilderBidSignature(msg, validationStateEntry.view.domain[:], builderPubkey, parentVersion); err != nil {
+	if err := validateBuilderBidSignature(msg, validationStateEntry.view.domain[:], builderPubkey, bidVersion); err != nil {
 		return fmt.Errorf("bid validation failed: %w", err)
 	}
 

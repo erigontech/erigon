@@ -32,6 +32,7 @@ import (
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -109,7 +110,16 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 		return errors.New("proposee slashing headers are the same")
 	}
 
-	return s.syncedDataManager.ViewHeadState(func(state *st.CachingBeaconState) error {
+	// An XMSS-signed slashing comes from the Izar topic, which the spec validates against get_head_state.
+	stateEpoch := uint64(0)
+	if msg.Header1.XMSSSignature != nil {
+		// The Izar topic is joined before the fork: its slashings are ignored until then, so they cannot start get_head_state early.
+		if _, fromGossip := serviceinterface.GossipPeer(ctx); fromGossip && s.ethClock.GetCurrentEpoch() < s.beaconCfg.IzarForkEpoch {
+			return fmt.Errorf("%w: izar proposer slashing before the izar fork", ErrIgnore)
+		}
+		stateEpoch = s.beaconCfg.IzarForkEpoch
+	}
+	return s.syncedDataManager.ViewHeadStateForEpoch(stateEpoch, func(state *st.CachingBeaconState, _ common.Hash, _ uint64) error {
 		proposer, err := state.ValidatorForValidatorIndex(int(h1.ProposerIndex))
 		if err != nil {
 			return fmt.Errorf("unable to retrieve state: %w", err)

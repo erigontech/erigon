@@ -19,13 +19,11 @@ package forkchoice
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
-	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -61,6 +59,16 @@ func (f *ForkChoiceStore) precomputeNextEpochState(ctx context.Context, nextEpoc
 	if !f.Synced() || f.syncedDataManager == nil {
 		return nil
 	}
+	if nextEpochStart/f.beaconCfg.SlotsPerEpoch == f.beaconCfg.IzarForkEpoch {
+		// get_head_state computes this state once and stores it here.
+		err := f.syncedDataManager.ViewHeadStateForEpoch(f.beaconCfg.IzarForkEpoch, func(*state.CachingBeaconState, common.Hash, uint64) error {
+			return nil
+		})
+		if errors.Is(err, synced_data.ErrNotSynced) {
+			return nil
+		}
+		return err
+	}
 
 	var parentRoot common.Hash
 	var nextState *state.CachingBeaconState
@@ -80,16 +88,8 @@ func (f *ForkChoiceStore) precomputeNextEpochState(ctx context.Context, nextEpoc
 	if nextState == nil || ctx.Err() != nil {
 		return nil
 	}
-	if err := transition.DefaultMachine.ProcessSlots(nextState, nextEpochStart); err != nil {
-		return fmt.Errorf("advance state to slot %d: %w", nextEpochStart, err)
-	}
-	if ctx.Err() != nil {
-		return nil
-	}
-	_, _, _ = statechange.WarmTargetBalances(nextState)
-	// Hash here, off f.mu, so the boundary block import does not rehash the post-epoch state.
-	if _, err := nextState.HashSSZ(); err != nil {
-		return fmt.Errorf("hash state at slot %d: %w", nextEpochStart, err)
+	if err := transition.AdvanceToEpochStart(nextState, nextEpochStart); err != nil {
+		return err
 	}
 	if ctx.Err() != nil {
 		return nil

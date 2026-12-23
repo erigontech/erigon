@@ -46,12 +46,13 @@ type recordingNextEpochForkGraph struct {
 	published chan *state.CachingBeaconState
 }
 
-func (g *recordingNextEpochForkGraph) SetNextEpochState(parentRoot common.Hash, next *state.CachingBeaconState) {
-	g.ForkGraph.SetNextEpochState(parentRoot, next)
+func (g *recordingNextEpochForkGraph) SetNextEpochState(parentRoot common.Hash, next *state.CachingBeaconState) bool {
+	kept := g.ForkGraph.SetNextEpochState(parentRoot, next)
 	g.state = next
 	if g.published != nil {
 		g.published <- next
 	}
+	return kept
 }
 
 func forkChoiceEpochBoundaryBlock(t *testing.T) (*state.CachingBeaconState, *state.CachingBeaconState, []*cltypes.SignedBeaconBlock, *cltypes.SignedBeaconBlock) {

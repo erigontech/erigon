@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 )
@@ -33,6 +34,7 @@ import (
 var (
 	ErrNotSynced                 = errors.New("not synced")
 	ErrPreviousStateNotAvailable = errors.New("previous state not available")
+	ErrHeadFarBeforeIzar         = fmt.Errorf("%w: head is too far before the izar fork", ErrNotSynced)
 )
 
 var _ SyncedData = (*SyncedDataManager)(nil)
@@ -42,6 +44,9 @@ var _ SyncedData = (*SyncedDataManager)(nil)
 // pause a writer at a known point and prove other operations do or do not
 // block on it.
 var copyHookForTest func()
+
+// izarUpgradeHookForTest, when non-nil, runs after get_head_state processed the state of root and before it stores it.
+var izarUpgradeHookForTest func(root common.Hash)
 
 type SyncedDataManager struct {
 	enabled bool
@@ -54,10 +59,44 @@ type SyncedDataManager struct {
 	previousHeadState *state.CachingBeaconState
 	spareHeadState    *state.CachingBeaconState
 
+	nextEpochStates NextEpochStates
+	izarUpgrade     atomic.Pointer[izarUpgrade]
+	izarStoreMu     sync.Mutex
+
 	accessLock sync.RWMutex // lock used for accessing atomic methods
 	mu         sync.RWMutex
 	writeLock  sync.Mutex // serializes publishHeadStateLocked callers; held across the copy so writers cannot overtake each other
 }
+
+// maxIzarUpgradeEpochs bounds the epochs that get_head_state processes a pre-Izar head through. It is the stall
+// horizon of attestation gossip, so a first Izar block after a short stall still gets validated.
+const maxIzarUpgradeEpochs = 4
+
+// NextEpochStates holds one head state processed to the first slot of a later epoch, keyed by the head block root.
+// SetNextEpochState reports whether it keeps the state. A kept state belongs to the store: a block import can take
+// and change it, so it is read only through ViewNextEpochState.
+type NextEpochStates interface {
+	ViewNextEpochState(parentRoot common.Hash, slot uint64, fn func(*state.CachingBeaconState) error) (bool, error)
+	SetNextEpochState(parentRoot common.Hash, state *state.CachingBeaconState) bool
+}
+
+// izarUpgrade is one computation of get_head_state for a pre-Izar head. Callers wait on done. Then the result is in
+// nextEpochStates if stored is set, else in state.
+type izarUpgrade struct {
+	root   common.Hash
+	done   chan struct{}
+	state  *state.CachingBeaconState
+	stored bool
+	err    error
+}
+
+var (
+	// errIzarHeadMoved makes ViewHeadStateForEpoch read the head again.
+	errIzarHeadMoved = errors.New("head moved during the izar upgrade")
+	// errIzarUpgradeAborted is the result of a computation that panicked. Its record is removed, so the next caller
+	// computes again.
+	errIzarUpgradeAborted = errors.New("izar upgrade of the head state did not finish")
+)
 
 type headIdentity struct {
 	root common.Hash
@@ -253,6 +292,145 @@ func (s *SyncedDataManager) ViewHeadStateWithIdentity(fn ViewHeadStateWithIdenti
 		}
 		return fn(headState, head.root, head.slot)
 	})
+}
+
+// SetNextEpochStates makes get_head_state read and store its upgraded state in states. Call it before the first
+// ViewHeadStateForEpoch.
+func (s *SyncedDataManager) SetNextEpochStates(states NextEpochStates) {
+	s.nextEpochStates = states
+}
+
+// ViewHeadStateForEpoch is get_head_state for a message of the given epoch: from the Izar fork epoch on, a head
+// state from before the upgrade is replaced by that state processed to the first slot of the fork epoch. That state
+// is computed once per head root. fn gets the root and slot of the head block.
+func (s *SyncedDataManager) ViewHeadStateForEpoch(epoch uint64, fn ViewHeadStateWithIdentityFn) error {
+	for {
+		var (
+			root           common.Hash
+			slot, izarSlot uint64
+			upgrade        bool
+		)
+		if err := s.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
+			if headState.Version() >= clparams.IzarVersion {
+				if s.izarUpgrade.Load() != nil {
+					s.izarUpgrade.Store(nil)
+				}
+				return fn(headState, headRoot, headSlot)
+			}
+			izarForkEpoch := headState.BeaconConfig().IzarForkEpoch
+			if epoch < izarForkEpoch {
+				return fn(headState, headRoot, headSlot)
+			}
+			if izarForkEpoch-state.Epoch(headState) > maxIzarUpgradeEpochs {
+				return ErrHeadFarBeforeIzar
+			}
+			root, slot, izarSlot, upgrade = headRoot, headSlot, izarForkEpoch*headState.BeaconConfig().SlotsPerEpoch, true
+			return nil
+		}); err != nil || !upgrade {
+			return err
+		}
+		err := s.viewIzarHeadState(root, izarSlot, func(upgraded *state.CachingBeaconState) error {
+			return fn(upgraded, root, slot)
+		})
+		if !errors.Is(err, errIzarHeadMoved) {
+			return err
+		}
+	}
+}
+
+func (s *SyncedDataManager) viewIzarHeadState(root common.Hash, izarSlot uint64, fn func(*state.CachingBeaconState) error) error {
+	for {
+		if s.nextEpochStates != nil {
+			if found, err := s.nextEpochStates.ViewNextEpochState(root, izarSlot, fn); found || err != nil {
+				return err
+			}
+		}
+		upgrade := s.izarUpgrade.Load()
+		if upgrade == nil || upgrade.root != root || upgrade.doneAndStored() {
+			// Compute it when no computation is known for root, or when the store lost the state it kept: a block
+			// import on root took it, or the state of another head replaced it.
+			var err error
+			if upgrade, err = s.startIzarUpgrade(upgrade, root, izarSlot); err != nil {
+				return err
+			}
+			if upgrade == nil {
+				continue
+			}
+		}
+		<-upgrade.done
+		if upgrade.err != nil {
+			return upgrade.err
+		}
+		if !upgrade.stored {
+			return fn(upgrade.state)
+		}
+	}
+}
+
+func (u *izarUpgrade) doneAndStored() bool {
+	select {
+	case <-u.done:
+		return u.stored
+	default:
+		return false
+	}
+}
+
+// startIzarUpgrade computes get_head_state for root if root is the head and no other caller replaced prev first. It
+// returns the upgrade to wait for, nil to look again, or errIzarHeadMoved.
+func (s *SyncedDataManager) startIzarUpgrade(prev *izarUpgrade, root common.Hash, izarSlot uint64) (*izarUpgrade, error) {
+	upgrade := &izarUpgrade{root: root, done: make(chan struct{}), err: errIzarUpgradeAborted}
+	defer func() {
+		if errors.Is(upgrade.err, errIzarUpgradeAborted) {
+			s.izarUpgrade.CompareAndSwap(upgrade, nil)
+		}
+		close(upgrade.done)
+	}()
+	var (
+		upgraded *state.CachingBeaconState
+		swapped  bool
+	)
+	err := s.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
+		if headRoot != root {
+			return errIzarHeadMoved
+		}
+		if swapped = s.izarUpgrade.CompareAndSwap(prev, upgrade); !swapped {
+			return nil
+		}
+		var err error
+		upgraded, err = headState.Copy()
+		return err
+	})
+	if !swapped {
+		return nil, err
+	}
+	if err == nil {
+		err = transition.AdvanceToEpochStart(upgraded, izarSlot)
+	}
+	if err != nil {
+		upgrade.err = fmt.Errorf("process head state to the izar fork: %w", err)
+		return upgrade, nil
+	}
+	if izarUpgradeHookForTest != nil {
+		izarUpgradeHookForTest(root)
+	}
+	upgrade.stored = s.storeIzarHeadState(upgrade, upgraded)
+	if !upgrade.stored {
+		upgrade.state = upgraded
+	}
+	upgrade.err = nil
+	return upgrade, nil
+}
+
+// storeIzarHeadState stores the state of the newest computation only: a newer one exists only when the root of upgrade
+// is no longer the head. The lock keeps an older computation from storing after a newer one.
+func (s *SyncedDataManager) storeIzarHeadState(upgrade *izarUpgrade, upgraded *state.CachingBeaconState) bool {
+	if s.nextEpochStates == nil {
+		return false
+	}
+	s.izarStoreMu.Lock()
+	defer s.izarStoreMu.Unlock()
+	return s.izarUpgrade.Load() == upgrade && s.nextEpochStates.SetNextEpochState(upgrade.root, upgraded)
 }
 
 // ViewHeadStateWithVersion gives read-only access to a head state and its publication

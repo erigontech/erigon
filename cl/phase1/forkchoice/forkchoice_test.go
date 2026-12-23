@@ -2301,7 +2301,8 @@ func (g *getFinalizedExecutionHashForkGraph) CommitChainSegment(*fork_graph.Chai
 	panic("BeginChainSegment never starts a segment")
 }
 
-func (g *getFinalizedExecutionHashForkGraph) SetNextEpochState(common.Hash, *state.CachingBeaconState) {
+func (g *getFinalizedExecutionHashForkGraph) SetNextEpochState(common.Hash, *state.CachingBeaconState) bool {
+	return false
 }
 
 func (g *getFinalizedExecutionHashForkGraph) ViewNextEpochState(common.Hash, uint64, func(*state.CachingBeaconState) error) (bool, error) {

@@ -583,6 +583,9 @@ func NewForkChoiceStore(
 	f.initPayloadVotes(common.Hash(anchorRoot), anchorState.Version())
 
 	f.gloasWeightTree = newGloasWeightTree(f)
+	if forkGraph != nil && syncedDataManager != nil {
+		syncedDataManager.SetNextEpochStates(forkGraph)
+	}
 
 	return f, nil
 }

@@ -22,6 +22,7 @@ import (
 	"slices"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
@@ -118,6 +119,9 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 	if allSeen && !validateKnown {
 		return nil, false, ErrIgnore
 	}
+	if slashing.Attestation_1.Version() >= clparams.IzarVersion {
+		return nil, true, f.processIzarAttesterSlashing(slashing, intersection, validateKnown, fromBlock)
+	}
 	err = f.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
 		inputs, err := attesterSlashingInputs(s, slashing)
 		if err != nil {
@@ -128,6 +132,28 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 		return nil
 	})
 	return pending, false, err
+}
+
+// processIzarAttesterSlashing validates against get_head_state without the fork-choice lock, because computing that
+// state can take seconds. Izar attestations carry no signature, so nothing is checked again under the lock.
+func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, validateKnown, fromBlock bool) error {
+	var anySlashable bool
+	if err := f.syncedDataManager.ViewHeadStateForEpoch(f.beaconCfg.IzarForkEpoch, func(s *state.CachingBeaconState, _ common.Hash, _ uint64) error {
+		if err := validateIzarAttesterSlashing(s, slashing); err != nil {
+			return err
+		}
+		var err error
+		anySlashable, err = anySlashableIndex(s, intersection)
+		return err
+	}); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !validateKnown && f.allAttesterSlashingIndicesSeen(intersection) {
+		return ErrIgnore
+	}
+	return f.recordAttesterSlashingLocked(slashing, intersection, anySlashable, fromBlock)
 }
 
 // prepareSlashingInputsLocked returns the signing inputs of a slashable slashing, or
@@ -143,6 +169,15 @@ func (f *ForkChoiceStore) prepareSlashingInputsLocked(s *state.CachingBeaconStat
 // verifyAndProcessSlashingLocked verifies under the lock, then processes. The test path
 // skips verification.
 func (f *ForkChoiceStore) verifyAndProcessSlashingLocked(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64, test, validateKnown, fromBlock bool) error {
+	if slashing.Attestation_1.Version() >= clparams.IzarVersion {
+		if !validateKnown && f.allAttesterSlashingIndicesSeen(intersection) {
+			return ErrIgnore
+		}
+		if err := validateIzarAttesterSlashing(s, slashing); err != nil {
+			return err
+		}
+		return f.onProcessAttesterSlashing(s, slashing, intersection, fromBlock)
+	}
 	inputs, err := f.prepareSlashingInputsLocked(s, slashing, intersection, validateKnown)
 	if err != nil {
 		return err
@@ -219,23 +254,50 @@ func (v *slashingSigningInputs) verify(slashing *cltypes.AttesterSlashing) error
 	return nil
 }
 
-func attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing) (*slashingSigningInputs, error) {
+func validateAttesterSlashingData(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing) error {
 	attestation1, attestation2 := slashing.Attestation_1, slashing.Attestation_2
 	if attestation1.Data == nil || attestation2.Data == nil {
-		return nil, errors.New("invalid attester slashing data")
+		return errors.New("invalid attester slashing data")
 	}
 	if !cltypes.IsSlashableAttestationData(attestation1.Data, attestation2.Data) {
-		return nil, errors.New("attestation data is not slashable")
+		return errors.New("attestation data is not slashable")
 	}
 	if s == nil {
 		if !solid.IsUint64SortedSet(attestation1.AttestingIndices) ||
 			!solid.IsUint64SortedSet(attestation2.AttestingIndices) {
-			return nil, errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
+			return errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
 		}
-		return nil, fmt.Errorf("%w: no state accessible", synced_data.ErrNotSynced)
+		return fmt.Errorf("%w: no state accessible", synced_data.ErrNotSynced)
+	}
+	return nil
+}
+
+// validateIzarAttesterSlashing is is_valid_indexed_attestation of Izar for both attestations: they carry no signature.
+func validateIzarAttesterSlashing(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing) error {
+	if err := validateAttesterSlashingData(s, slashing); err != nil {
+		return err
+	}
+	for _, att := range [2]*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+		indices := att.AttestingIndices
+		if err := state.ValidateIndexedAttestationIndices(s.BeaconConfig(), clparams.IzarVersion, indices); err != nil {
+			return err
+		}
+		if last := indices.Get(indices.Length() - 1); last >= uint64(s.ValidatorLength()) {
+			return fmt.Errorf("isValidIndexedAttestation: attesting index %d is out of range", last)
+		}
+	}
+	return nil
+}
+
+func attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing) (*slashingSigningInputs, error) {
+	if err := validateAttesterSlashingData(s, slashing); err != nil {
+		return nil, err
+	}
+	if s.Version() >= clparams.IzarVersion {
+		return nil, errors.New("attester slashing from before izar: the head state has no bls keys")
 	}
 	var inputs slashingSigningInputs
-	for i, att := range [2]*cltypes.IndexedAttestation{attestation1, attestation2} {
+	for i, att := range [2]*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
 		keys, err := getIndexedAttestationPublicKeys(s, att)
 		if err != nil {
 			return nil, err
@@ -251,20 +313,31 @@ func attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.Attes
 }
 
 func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState, attesterSlashing *cltypes.AttesterSlashing, intersection []uint64, fromBlock bool) error {
+	anySlashable, err := anySlashableIndex(s, intersection)
+	if err != nil {
+		return err
+	}
+	return f.recordAttesterSlashingLocked(attesterSlashing, intersection, anySlashable, fromBlock)
+}
+
+func anySlashableIndex(s *state.CachingBeaconState, indices []uint64) (bool, error) {
+	for _, index := range indices {
+		v, err := s.ValidatorForValidatorIndex(int(index))
+		if err != nil {
+			return false, fmt.Errorf("unable to retrieve state: %w", err)
+		}
+		if v.IsSlashable(state.Epoch(s)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *ForkChoiceStore) recordAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, intersection []uint64, anySlashed, fromBlock bool) error {
 	seen := f.allAttesterSlashingIndicesSeen(intersection)
-	var anySlashed bool
 	for _, index := range intersection {
 		if !f.isUnequivocating(index) {
 			f.setUnequivocating(index)
-		}
-		if !anySlashed {
-			v, err := s.ValidatorForValidatorIndex(int(index))
-			if err != nil {
-				return fmt.Errorf("unable to retrieve state: %w", err)
-			}
-			if v.IsSlashable(state.Epoch(s)) {
-				anySlashed = true
-			}
 		}
 	}
 	if !anySlashed && !fromBlock {

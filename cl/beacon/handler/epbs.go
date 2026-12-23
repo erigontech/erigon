@@ -175,7 +175,7 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 		}
 
 		// The fork epoch's PTC is computed at the fork, so it depends on the last pre-fork block.
-		dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, epoch != a.beaconChainCfg.GloasForkEpoch)
+		dependentRootSlot := beaconevents.DutyDependentRootSlot(a.beaconChainCfg, epoch, epoch != a.beaconChainCfg.GloasForkEpoch)
 		if dependentRootSlot == headSlot {
 			dependentRoot = headRoot
 			return nil
@@ -195,7 +195,7 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 		advancedHeadSlot, advancedToSlot uint64
 	)
 	viewHead := func(copyState bool) error {
-		return a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
+		return a.viewHeadStateForEpoch(epoch, func(s *state.CachingBeaconState, headRoot common.Hash, headSlot uint64) error {
 			stateEpoch := state.Epoch(s)
 			clockEpoch := a.ethClock.GetCurrentEpoch()
 			nextEpoch := clockEpoch + 1

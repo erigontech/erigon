@@ -154,6 +154,7 @@ runs:
         #   execution/tests/test-corners/** - custom edge-case fixtures
         #   cl/spectest/**/data_*/** - consensus spec test data
         #   cl/transition/**/test_data/** - consensus transition test data
+        #   cl/phase1/core/state/tests/*.ssz_snappy - state fixtures other packages read at runtime
         #   cl/utils/eth2shuffle/spec/** - shuffle spec CSV (read at runtime)
         #   execution/state/genesiswrite/*.json - genesis JSON (read at runtime)
         #   execution/vm/vmgen/*.go - generator sources TestRunIsGenerated reads
@@ -164,6 +165,7 @@ runs:
           'execution/tests/test-corners/**' \
           'cl/spectest/**/data_*/**' \
           'cl/transition/**/test_data/**' \
+          'cl/phase1/core/state/tests/*.ssz_snappy' \
           'cl/utils/eth2shuffle/spec/**' \
           'execution/state/genesiswrite/*.json' \
           'execution/vm/vmgen/*.go' \

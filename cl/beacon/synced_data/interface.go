@@ -39,6 +39,7 @@ type SyncedData interface {
 	UnsetHeadState()
 	ViewHeadState(fn ViewHeadStateFn) error
 	ViewHeadStateWithIdentity(fn ViewHeadStateWithIdentityFn) error
+	ViewHeadStateForEpoch(epoch uint64, fn ViewHeadStateWithIdentityFn) error
 	ViewPreviousHeadState(fn ViewHeadStateFn) error
 	Syncing() bool
 	HeadSlot() uint64

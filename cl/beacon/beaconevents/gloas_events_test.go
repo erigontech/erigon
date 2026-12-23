@@ -102,6 +102,74 @@ func TestBuildHeadV2DataDoesNotReadPrunedGenesisRoot(t *testing.T) {
 	require.Equal(t, nextRoot, event.Data.NextEpochDependentRoot)
 }
 
+func TestBuildHeadV2DataAroundIzarForkUsesTheLastBlockBeforeTheFork(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.IzarForkEpoch = 10
+	spe := cfg.SlotsPerEpoch
+	lastBeforeFork := cfg.IzarForkEpoch*spe - 1
+	twoEpochsBack, oneEpochBack, forkRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
+	headRoot := common.Hash{4}
+
+	tests := []struct {
+		name                  string
+		slot                  uint64
+		currentRoot, nextRoot common.Hash
+	}{
+		{name: "epoch_before_fork", slot: lastBeforeFork - 3, currentRoot: twoEpochsBack, nextRoot: headRoot},
+		{name: "fork_epoch", slot: lastBeforeFork + 4, currentRoot: forkRoot, nextRoot: forkRoot},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			headState := state.New(&cfg)
+			headState.SetVersion(clparams.GloasVersion)
+			require.NoError(t, headState.SetSlot(test.slot))
+			require.NoError(t, headState.SetBlockRootAt(int((lastBeforeFork-2*spe)%cfg.SlotsPerHistoricalRoot), twoEpochsBack))
+			require.NoError(t, headState.SetBlockRootAt(int((lastBeforeFork-spe)%cfg.SlotsPerHistoricalRoot), oneEpochBack))
+			if test.slot > lastBeforeFork {
+				require.NoError(t, headState.SetBlockRootAt(int(lastBeforeFork%cfg.SlotsPerHistoricalRoot), forkRoot))
+			}
+
+			event, err := BuildHeadV2Data(&cfg, headState, test.slot, headRoot, common.Hash{5}, "full", false)
+			require.NoError(t, err)
+			require.Equal(t, test.currentRoot, event.Data.CurrentEpochDependentRoot)
+			require.Equal(t, test.nextRoot, event.Data.NextEpochDependentRoot)
+		})
+	}
+}
+
+func TestDutyDependentRootSlotNoUnderflow(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	tests := []struct {
+		name                 string
+		epoch                uint64
+		usePreviousEpochRule bool
+		wantSlot             uint64
+	}{
+		{"proposer_epoch0", 0, false, 0},
+		{"attester_epoch0", 0, true, 0},
+		{"attester_epoch1", 1, true, 0},
+		{"proposer_epoch1", 1, false, 31},
+		{"attester_epoch2", 2, true, 31},
+		{"proposer_epoch2", 2, false, 63},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.wantSlot, DutyDependentRootSlot(&cfg, tc.epoch, tc.usePreviousEpochRule))
+		})
+	}
+}
+
+func TestDutyDependentRootSlotAtIzarForkEpoch(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.IzarForkEpoch = 10
+	lastSlotBeforeFork := cfg.IzarForkEpoch*cfg.SlotsPerEpoch - 1
+	require.Equal(t, lastSlotBeforeFork, DutyDependentRootSlot(&cfg, cfg.IzarForkEpoch, true))
+	require.Equal(t, lastSlotBeforeFork, DutyDependentRootSlot(&cfg, cfg.IzarForkEpoch, false))
+	require.Equal(t, lastSlotBeforeFork, DutyDependentRootSlot(&cfg, cfg.IzarForkEpoch+1, true))
+	require.Equal(t, lastSlotBeforeFork-cfg.SlotsPerEpoch, DutyDependentRootSlot(&cfg, cfg.IzarForkEpoch-1, false))
+	require.Equal(t, lastSlotBeforeFork-2*cfg.SlotsPerEpoch, DutyDependentRootSlot(&cfg, cfg.IzarForkEpoch-1, true))
+}
+
 func TestGloasEventFeedsDoNotBlockOnSlowSubscriber(t *testing.T) {
 	tests := []struct {
 		name      string
