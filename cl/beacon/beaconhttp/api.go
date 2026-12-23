@@ -149,8 +149,7 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 		if slices.Contains(w.Header().Values("Content-Type"), "text/event-stream") {
 			return
 		}
-		beaconResponse, _ := any(ans).(*BeaconResponse)
-		if beaconResponse != nil {
+		if beaconResponse, ok := any(ans).(*BeaconResponse); ok && beaconResponse != nil {
 			for key, value := range beaconResponse.Headers() {
 				w.Header().Set(key, value)
 			}
@@ -172,11 +171,7 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 		case responseEncodingJSON:
 			if !isNil(ans) {
 				w.Header().Set("Content-Type", "application/json")
-				var payload any = ans
-				if beaconResponse != nil {
-					payload = beaconResponse.jsonFields()
-				}
-				err := json.NewEncoder(w).Encode(payload)
+				err := encodeJSONResponse(w, ans)
 				if err != nil {
 					// this error is fatal, log to console
 					log.Error("beaconapi failed to encode json", "type", reflect.TypeOf(ans), "err", err)

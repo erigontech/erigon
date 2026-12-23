@@ -765,30 +765,30 @@ func responseValidator(idx uint64, stateEpoch uint64, balances solid.Uint64ListS
 }
 
 func responseValidatorsBalances(filterIndicies []uint64, balances solid.Uint64ListSSZ, finalized, optimistic bool) *beaconhttp.BeaconResponse {
-	type BalanceResponse struct {
-		Index   string `json:"index"`
-		Balance string `json:"balance"`
-	}
-
-	balancesResponse := make([]BalanceResponse, 0)
-	appendBalance := func(i int, v uint64) {
-		balancesResponse = append(balancesResponse, BalanceResponse{
-			Index:   strconv.FormatUint(uint64(i), 10),
-			Balance: strconv.FormatUint(v, 10),
-		})
-	}
+	var data validatorBalances
 	if len(filterIndicies) == 0 {
-		balances.Range(func(i int, v uint64, _ int) bool {
-			appendBalance(i, v)
-			return true
-		})
+		if n := balances.Length(); n > 0 {
+			dense := make([]uint64, n)
+			for i := range dense {
+				dense[i] = balances.Get(i)
+			}
+			data.dense = dense
+		}
 	} else {
-		for _, idx := range sortedIndicesBelow(filterIndicies, balances.Length()) {
-			appendBalance(int(idx), balances.Get(int(idx)))
+		indices := sortedIndicesBelow(filterIndicies, balances.Length())
+		if len(indices) > 0 {
+			pairs := make([]validatorBalance, len(indices))
+			for i, idx := range indices {
+				pairs[i] = validatorBalance{
+					index:   idx,
+					balance: balances.Get(int(idx)),
+				}
+			}
+			data.pairs = pairs
 		}
 	}
 
-	return newBeaconResponse(balancesResponse).
+	return newBeaconResponse(&data).
 		WithFinalized(finalized).
 		WithOptimistic(optimistic)
 }
