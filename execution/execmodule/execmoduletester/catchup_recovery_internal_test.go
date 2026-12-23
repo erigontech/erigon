@@ -19,6 +19,7 @@ package execmoduletester
 import (
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -32,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/tests/chaos_monkey"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -187,6 +189,44 @@ func testRejectedCatchupRetry(t *testing.T, accepted int, finalizedOnly bool) {
 	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus, "validate checkpoint child %d: %s", child.NumberU64(), validation.ValidationStatus)
 	require.Equal(t, child.Hash(), validation.LatestValidHash)
 	insertAndSwitchTo(t, m, []*types.Block{validTip})
+}
+
+func TestForkchoiceRetriesAfterIncompleteExecution(t *testing.T) {
+	// Use a catch-up batch so the executor enables deterministic fault injection.
+	const blockCount = 20
+	for _, tc := range []struct {
+		name       string
+		blockLimit uint
+	}{
+		{"full batch", blockCount},
+		{"partial batch", 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var droppedBlockNum atomic.Uint64
+			faults := chaos_monkey.Faults{
+				DropLastBlockResult: func(blockNum uint64) bool {
+					return droppedBlockNum.CompareAndSwap(0, blockNum)
+				},
+			}
+			// The first catch-up cycle can stop at the block limit only after a complete step.
+			m := New(t, WithStepSize(16), WithLoopBlockLimit(tc.blockLimit), WithExecutionFaults(faults))
+			chain, err := m.GenerateChain(blockCount, nil)
+			require.NoError(t, err)
+			requireBlocksInserted(t, m, chain.Blocks...)
+			head := chain.TopBlock.Header()
+
+			result, err := m.UpdateForkChoice(t.Context(), head)
+			require.ErrorContains(t, err, "without a blockResult", "unexpected forkchoice result %+v", result)
+			require.EqualValues(t, tc.blockLimit, droppedBlockNum.Load())
+			require.NotErrorIs(t, err, &stagedsync.ErrLoopExhausted{})
+			require.NotErrorIs(t, err, rules.ErrInvalidBlock)
+
+			result, err = m.UpdateForkChoice(t.Context(), head)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+			require.Equal(t, head.Hash(), result.LatestValidHash)
+		})
+	}
 }
 
 func requireBlocksInserted(t *testing.T, m *ExecModuleTester, blocks ...*types.Block) {
