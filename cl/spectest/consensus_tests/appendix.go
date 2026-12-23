@@ -135,7 +135,7 @@ func init() {
 		With("gossip_partial_data_column_sidecar", spectest.UnimplementedHandler).
 		WithFn("gossip_payload_attestation_message", serviceGossipHandler).
 		WithFn("gossip_proposer_preferences", serviceGossipHandler).
-		With("gossip_voluntary_exit", spectest.UnimplementedHandler).
+		WithFn("gossip_voluntary_exit", serviceGossipHandler).
 		WithFn("gossip_attester_slashing", gossipAttesterSlashingHandler).
 		WithFn("gossip_bls_to_execution_change", gossipBLSToExecutionChangeHandler).
 		WithFn("gossip_proposer_slashing", gossipProposerSlashingHandler).

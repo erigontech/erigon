@@ -180,6 +180,7 @@ type gossipServices struct {
 	envelope    services.ExecutionPayloadService
 	attestation services.PayloadAttestationService
 	preferences services.ProposerPreferencesService
+	exit        services.VoluntaryExitService
 }
 
 func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
@@ -189,6 +190,9 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	}
 	anchorState, err := spectest.ReadBeaconState(root, c.Version(), "state.ssz_snappy")
 	if err != nil {
+		return err
+	}
+	if err := alignAnchorHeader(root, c.Version(), anchorState, meta.Blocks); err != nil {
 		return err
 	}
 	cfg := anchorState.BeaconConfig()
@@ -262,12 +266,15 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	}
 
 	epbsPool := pool.NewEpbsPool()
+	verifier := services.NewBatchSignatureVerifier(ctx, nil)
+	verifier.Start()
 	fixtureServices := gossipServices{
 		block:       services.NewBlockService(ctx, db, store, nil, nil, syncedData, clock, &gossipCfg, emitters, nil),
 		bid:         services.NewExecutionPayloadBidService(ctx, syncedData, store, clock, &gossipCfg, epbsPool, emitters, nil),
 		envelope:    services.NewExecutionPayloadService(ctx, syncedData, store, clock, &gossipCfg, emitters, nil),
 		attestation: services.NewPayloadAttestationService(ctx, store, clock, networkCfg, epbsPool, emitters, nil),
 		preferences: services.NewProposerPreferencesService(syncedData, store, clock, &gossipCfg, epbsPool, emitters),
+		exit:        services.NewVoluntaryExitService(pool.NewOperationsPool(&gossipCfg), emitters, syncedData, &gossipCfg, clock, verifier),
 	}
 
 	for i, message := range meta.Messages {
@@ -287,6 +294,42 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 			return fmt.Errorf("message %d %s: expected %s, got %s: %w", i, message.Message, message.Expected, actual, serviceErr)
 		}
 	}
+	return nil
+}
+
+// alignAnchorHeader sets the latest block header of an anchor state that pyspec changed without updating the header: fork choice takes the anchor root from it. Other states stay unchanged, as a set state root in the header
+// would change the state root of the child blocks.
+func alignAnchorHeader(root fs.FS, version clparams.StateVersion, anchorState *state.CachingBeaconState, blocks []gloasGossipBlock) error {
+	if len(blocks) == 0 {
+		return nil
+	}
+	anchor := cltypes.NewSignedBeaconBlock(anchorState.BeaconConfig(), version)
+	if err := spectest.ReadSsz(root, version, blocks[0].Block+".ssz_snappy", anchor); err != nil {
+		return fmt.Errorf("read anchor block %s: %w", blocks[0].Block, err)
+	}
+	anchorRoot, err := anchor.Block.HashSSZ()
+	if err != nil {
+		return err
+	}
+	stateRoot, err := anchorState.HashSSZ()
+	if err != nil {
+		return err
+	}
+	latest := anchorState.LatestBlockHeader()
+	if latest.Root == (common.Hash{}) {
+		latest.Root = stateRoot
+	}
+	latestRoot, err := latest.HashSSZ()
+	if err != nil {
+		return err
+	}
+	if latestRoot == anchorRoot {
+		return nil
+	}
+	if anchor.Block.StateRoot != stateRoot {
+		return fmt.Errorf("anchor block %s state root does not match anchor state", blocks[0].Block)
+	}
+	anchorState.SetLatestBlockHeader(anchor.SignedBeaconBlockHeader().Header)
 	return nil
 }
 
@@ -437,6 +480,8 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 		return processGossip(ctx, s.attestation, data, version), nil
 	case strings.HasPrefix(name, "proposer_preferences_"):
 		return processGossip(ctx, s.preferences, data, version), nil
+	case strings.HasPrefix(name, "voluntary_exit_"):
+		return processGossip(ctx, s.exit, data, version), nil
 	default:
 		return nil, fmt.Errorf("unsupported gossip message file %s", name)
 	}
