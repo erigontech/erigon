@@ -225,10 +225,11 @@ that are not yet local: an owed-but-not-held entry must survive a sweep, and
 an unwind lowered the position, that skip looked like a missing exit; under this
 one it is the correct behaviour, and the question it raised dissolves.
 
-What remains open is the other edge: nothing yet establishes that an entry still
-declared when the prune point rises past its range reaches an exit at all. The
-prune point is also not a concept the code names — it exists as retention flags
-and derived frontiers, not as a marker.
+The other edge is now wired: `Driver.withdrawUnretained` re-asks the narrowing,
+once per sweep, for every entry that is a bare declaration, so one whose range
+the floor has risen past reaches an exit. The prune point is still not a concept
+the code names — it exists as retention flags and derived frontiers rather than
+as a marker, and the exit reads it through the orchestrator's answer instead.
 
 This composes with P1 rather than replacing it. "Every entry has an exit" has to
 include exiting because the range fell below the floor, not only because the work
@@ -238,9 +239,9 @@ Entities: both tips, the prune point, and the file lifecycle.
 
 Status: modelled by `spec/tla/OwedRangeSettles.tla`. Both edges are checked, and
 the unwind that is not transitory comes out as a counterexample. The bottom
-edge's exit is stated there as a requirement rather than described: no such exit
-exists in Go, so the model carries it behind a constant whose FALSE arm is
-today's code.
+edge's exit was stated there as a requirement before any Go carried it; the
+sweep now does, so `PruneExit`'s FALSE arm describes the code as it was rather
+than as it is.
 
 Checking it settled two things the prose had left open. The exit cannot be an
 effect of the step that moves the floor, because a range the replay still owes

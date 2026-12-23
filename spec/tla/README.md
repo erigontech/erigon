@@ -87,16 +87,13 @@ user-defined excess available for general use. The minimum is computed from what
 an operation requires rather than chosen, so a configuration below it does not
 shrink the cache - it makes recovery impossible.
 
-Two of its three arms are anchored in code. `WithholdCutRange` is the
-withholding fix, and `SweepKeepsOwed` is what
-`TestSweep_KeepsDeclaredEntryNotYetOnDisk` pins. `PruneExit` is not: no exit for
-a range that falls below the floor exists in Go, and the prune point is not a
-concept the code names. So the TRUE arm in the main config is a requirement the
-model states rather than behaviour it describes, and
-`OwedRangeSettles_Defect_NoPruneExit` is today's code rather than a defect
-already fixed. Both still have to keep their verdicts, so the inversion costs
-nothing and the gap is now concrete instead of a sentence in a property
-document.
+All three arms are anchored in code. `WithholdCutRange` is the withholding fix,
+`SweepKeepsOwed` is what `TestSweep_KeepsDeclaredEntryNotYetOnDisk` pins, and
+`PruneExit` is `Driver.withdrawUnretained`. The exit came the other way round
+from the rest: the model stated it as a requirement while no Go carried it, and
+the shape it had to take came out of checking the model rather than out of
+reading the code. Making the exit an effect of `Prune` fails the main config,
+which is why the sweep asks a standing question instead.
 
 `OwedRangeSettles_Defect_MergeRebuildsCutName` is the worst open defect as a
 counterexample, and splitting the recovery into its two arms is what makes it
