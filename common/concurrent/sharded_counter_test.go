@@ -29,6 +29,7 @@ import (
 func TestShardedCounterLoadSumsShards(t *testing.T) {
 	var c ShardedCounter
 	require.Zero(t, c.Load())
+	require.Nil(t, c.shards.Load(), "a Load of an unused counter allocates no shards")
 	c.Add(3)
 	c.Add(-1)
 	require.Equal(t, int64(2), c.Load())
@@ -88,10 +89,4 @@ func TestShardedCounterLoadSeesAPinHandedOver(t *testing.T) {
 			t.Fatalf("Load = %d at read %d, but a pin was always held", sum, i)
 		}
 	}
-}
-
-func TestShardedCounterLoadOfUnusedCounterAllocatesNoShards(t *testing.T) {
-	var c ShardedCounter
-	require.Zero(t, c.Load())
-	require.Nil(t, c.shards.Load())
 }

@@ -53,11 +53,7 @@ func (g *ClosingWaitGroup) Done() {
 	if g.waiters.Load() == 0 {
 		return
 	}
-	n := g.n.Load()
-	if n < 0 {
-		panic("concurrent.ClosingWaitGroup: negative counter")
-	}
-	if n == 0 {
+	if g.count() == 0 {
 		g.mu.Lock()
 		g.condLocked().Broadcast()
 		g.mu.Unlock()
@@ -91,15 +87,17 @@ func (g *ClosingWaitGroup) Wait() {
 	defer g.waiters.Add(-1)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for {
-		switch n := g.n.Load(); {
-		case n == 0:
-			return
-		case n < 0:
-			panic("concurrent.ClosingWaitGroup: negative counter")
-		}
+	for g.count() > 0 {
 		g.condLocked().Wait()
 	}
+}
+
+func (g *ClosingWaitGroup) count() int64 {
+	n := g.n.Load()
+	if n < 0 {
+		panic("concurrent.ClosingWaitGroup: negative counter")
+	}
+	return n
 }
 
 func (g *ClosingWaitGroup) condLocked() *sync.Cond {

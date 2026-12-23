@@ -36,18 +36,13 @@ type counterShard struct {
 	_                 [112]byte // keep each shard on its own cache line
 }
 
-func (c *ShardedCounter) load() []counterShard {
-	if s := c.shards.Load(); s != nil {
-		return *s
-	}
-	s := make([]counterShard, runtime.GOMAXPROCS(0))
-	c.shards.CompareAndSwap(nil, &s)
-	return *c.shards.Load()
-}
-
 // Add adds delta on the current P's shard.
 func (c *ShardedCounter) Add(delta int64) {
-	s := c.load()
+	if c.shards.Load() == nil {
+		s := make([]counterShard, runtime.GOMAXPROCS(0))
+		c.shards.CompareAndSwap(nil, &s)
+	}
+	s := *c.shards.Load()
 	shard := &s[currentP()%len(s)]
 	if delta >= 0 {
 		shard.added.Add(delta)
