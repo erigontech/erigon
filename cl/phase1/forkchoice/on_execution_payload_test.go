@@ -170,8 +170,6 @@ func (currentStateGossipValidationForkGraph) ReplayState(common.Hash) (*state2.C
 type concurrentPayloadValidationForkGraph struct {
 	dataAvailabilityForkGraph
 	stateReads  atomic.Int32
-	bothRead    chan struct{}
-	readOnce    sync.Once
 	hasEnvelope atomic.Bool
 	envelope    *cltypes.SignedExecutionPayloadEnvelope
 	accepted    atomic.Bool
@@ -179,9 +177,7 @@ type concurrentPayloadValidationForkGraph struct {
 }
 
 func (g *concurrentPayloadValidationForkGraph) ReplayState(common.Hash) (*state2.CachingBeaconState, error) {
-	if g.stateReads.Add(1) == 2 {
-		g.readOnce.Do(func() { close(g.bothRead) })
-	}
+	g.stateReads.Add(1)
 	return g.state.Copy()
 }
 
@@ -3619,63 +3615,60 @@ func TestValidatePayloadWithELReleasesForkChoiceMuDuringNewPayload(t *testing.T)
 }
 
 func TestOnExecutionPayloadMergesStrongerConcurrentValidationResult(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
-		blockRoot := envelope.Message.BeaconBlockRoot
-		ctrl := gomock.NewController(t)
-		engine := execution_client.NewMockExecutionEngine(ctrl)
-		firstStarted := make(chan struct{})
-		releaseFirst := make(chan struct{})
-		secondStarted := make(chan struct{})
-		releaseSecond := make(chan struct{})
-		var calls atomic.Int32
-		engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(2).
-			DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
-				if calls.Add(1) == 1 {
-					close(firstStarted)
-					<-releaseFirst
-					return execution_client.PayloadStatusNotValidated, nil
+	for _, parked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parked=%t", parked), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
+				root := envelope.Message.BeaconBlockRoot
+				engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+				started, release := make(chan struct{}), make(chan struct{})
+				engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(1).
+					DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+						close(started)
+						<-release
+						return execution_client.PayloadStatusNotValidated, nil
+					})
+				graph := &concurrentPayloadValidationForkGraph{
+					dataAvailabilityForkGraph: dataAvailabilityForkGraph{state: blockState, block: block},
 				}
-				close(secondStarted)
-				<-releaseSecond
-				return execution_client.PayloadStatusValidated, nil
+				f := newPayloadVoteTestStore(t, root, false, false)
+				f.beaconCfg, f.engine, f.forkGraph = cfg, engine, graph
+				f.executionPayloadGasLimit, _ = lru.New[common.Hash, uint64](16)
+				pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+				require.NoError(t, err)
+				f.pendingEnvelopes = pending
+				first, second := make(chan error, 1), make(chan error, 1)
+				go func() { first <- f.OnExecutionPayload(t.Context(), envelope, false, true) }()
+				<-started
+				var waiter <-chan struct{}
+				if parked {
+					pending.Add(root, envelope)
+					waiter = applyWaitingAtTheGate(t, f, root)
+				} else {
+					go func() { second <- f.OnExecutionPayload(t.Context(), envelope, false, true) }()
+				}
+				synctest.Wait()
+				reads := graph.stateReads.Load()
+
+				// A sync verdict can arrive while the first caller has dropped the lock for NewPayload.
+				_, recorded := f.RecordGloasPayloadResult(root, envelope.Message.Payload, execution_client.PayloadStatusValidated, nil)
+				close(release)
+				require.True(t, recorded)
+				require.NoError(t, <-first)
+				if parked {
+					awaitSignal(t, waiter, "the parked copy")
+					require.False(t, pending.Contains(root))
+				} else {
+					require.ErrorIs(t, <-second, ErrIgnore)
+				}
+				require.EqualValues(t, 1, reads, "the second copy must wait before replay")
+				status, ok := f.GetRecentExecutionPayloadStatusByRoot(root)
+				require.True(t, ok)
+				require.Equal(t, execution_client.PayloadStatus(execution_client.PayloadStatusValidated), status)
+				require.True(t, f.IsPayloadVerified(root))
 			})
-		graph := &concurrentPayloadValidationForkGraph{
-			dataAvailabilityForkGraph: dataAvailabilityForkGraph{state: blockState, block: block},
-			bothRead:                  make(chan struct{}),
-		}
-		f := newPayloadVoteTestStore(t, blockRoot, false, false)
-		f.beaconCfg = cfg
-		f.engine = engine
-		f.forkGraph = graph
-		f.executionPayloadGasLimit, _ = lru.New[common.Hash, uint64](16)
-		firstDone := make(chan error, 1)
-		secondDone := make(chan error, 1)
-
-		go func() { firstDone <- f.OnExecutionPayload(t.Context(), envelope, false, true) }()
-		<-firstStarted
-		go func() { secondDone <- f.OnExecutionPayload(t.Context(), envelope, false, true) }()
-		<-graph.bothRead
-		// The second call must wait for admission before the fork-choice lock is taken here: earlier it can still need
-		// the lock back, and would block on it while this goroutine waits for it to start validating.
-		synctest.Wait()
-		f.envelopeAppliesMu.Lock()
-		applies := f.envelopeApplies[blockRoot]
-		f.envelopeAppliesMu.Unlock()
-		require.Equal(t, 2, applies)
-		f.mu.Lock()
-		close(releaseFirst)
-		<-secondStarted
-		f.mu.Unlock()
-		require.NoError(t, <-firstDone)
-		close(releaseSecond)
-		require.ErrorIs(t, <-secondDone, ErrIgnore)
-
-		status, ok := f.GetRecentExecutionPayloadStatusByRoot(blockRoot)
-		require.True(t, ok)
-		require.Equal(t, execution_client.PayloadStatus(execution_client.PayloadStatusValidated), status)
-		require.True(t, f.IsPayloadVerified(blockRoot))
-	})
+		})
+	}
 }
 
 func TestRefreshEnvelopeBlockDoesNotReplayState(t *testing.T) {

@@ -42,12 +42,13 @@ const (
 	deferredColumnSyncMaxTick = time.Second
 )
 
-// BlockGetter is an interface for getting blocks by root and the fork-choice slot.
+// BlockGetter is an interface for getting blocks, the current slot and finalized payload decisions.
 // Used to avoid import cycle with forkchoice package.
 // [New in Gloas:EIP7732]
 type BlockGetter interface {
 	GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool)
 	Slot() uint64
+	IsFinalizedPayloadEmpty(root common.Hash, slot uint64) bool
 }
 
 // gloasBlockData holds only the fields needed from a block for GLOAS sidecar verification.
@@ -2351,6 +2352,43 @@ func (d *downloadRequest) requestData() (*solid.ListSSZ[*cltypes.DataColumnsByRo
 	return payload, requested
 }
 
+// columnSyncBlock retains only what column verification and recovery need across retries.
+type columnSyncBlock struct {
+	version     clparams.StateVersion
+	slot        uint64
+	root        common.Hash
+	commitments *solid.ListSSZ[*cltypes.KZGCommitment]
+	signature   common.Bytes96
+}
+
+func (b *columnSyncBlock) Version() clparams.StateVersion {
+	return b.version
+}
+
+func (b *columnSyncBlock) GetSlot() uint64 {
+	return b.slot
+}
+
+func (b *columnSyncBlock) BlockHashSSZ() ([32]byte, error) {
+	return b.root, nil
+}
+
+func (b *columnSyncBlock) GetBlobKzgCommitments() *solid.ListSSZ[*cltypes.KZGCommitment] {
+	return b.commitments
+}
+
+func (b *columnSyncBlock) BlockSignature() common.Bytes96 {
+	return b.signature
+}
+
+func newColumnSyncBlock(block *cltypes.SignedBeaconBlock, slot uint64, root common.Hash) columnSyncBlock {
+	return columnSyncBlock{
+		version: block.Version(), slot: slot, root: root, signature: block.BlockSignature(),
+		// In Gloas the list is embedded in the bid. Keep only the immutable commitments.
+		commitments: block.GetBlobKzgCommitments().CopyWithoutRoots(),
+	}
+}
+
 func (d *peerdas) SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error {
 	if block.Version() < clparams.FuluVersion {
 		return nil
@@ -2371,9 +2409,8 @@ func (d *peerdas) SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error {
 	if slotStart := d.ethClock.GetSlotTime(block.Block.Slot); slotStart.After(start) {
 		start = slotStart
 	}
-	// [Modified in Gloas:EIP7732] Store SignedBeaconBlock directly via ColumnSyncableSignedBlock interface
-	// instead of calling Blinded() which fails for GLOAS blocks
-	d.blocksToCheckSync.add(common.Hash(blockRoot), block, start.Add(d.deferredColumnSyncDelay(block)))
+	entry := newColumnSyncBlock(block, block.GetSlot(), blockRoot)
+	d.blocksToCheckSync.add(blockRoot, &entry, start.Add(d.deferredColumnSyncDelay(block)))
 	return nil
 }
 
@@ -2668,6 +2705,12 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 		roots := []common.Hash{}
 		for i, root := range dueRoots {
 			block := due[i]
+			// Check before each download. By the time backoff reaches an epoch,
+			// fork choice may have pruned the finalized child that chose EMPTY.
+			if block.Version() >= clparams.GloasVersion && d.forkChoice != nil && d.forkChoice.IsFinalizedPayloadEmpty(root, block.GetSlot()) {
+				d.blocksToCheckSync.forget(root)
+				continue
+			}
 			available, err := d.IsDataAvailable(block.GetSlot(), root)
 			switch {
 			case err != nil:

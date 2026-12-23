@@ -165,11 +165,11 @@ type ForkChoiceStore struct {
 	inFlightInvalidPayloads *sync.Map
 	// [New in Gloas:EIP7732] Track execution payload validation status by execution block hash.
 	// Used to check if parent execution payload has been validated/invalidated for gossip validation.
-	executionPayloadStatus   *lru.Cache[common.Hash, execution_client.PayloadStatus]
-	payloadStatusByRoot      *lru.Cache[common.Hash, execution_client.PayloadStatus]
-	pendingEnvelopeApplyGate sync.Map // blockRoot -> chan struct{}: admits one apply of a parked envelope per root, closed when it ends
-	envelopeAppliesMu        sync.Mutex
-	envelopeApplies          map[common.Hash]int // envelope applies past the signature check, by block root
+	executionPayloadStatus  *lru.Cache[common.Hash, execution_client.PayloadStatus]
+	payloadStatusByRoot     *lru.Cache[common.Hash, execution_client.PayloadStatus]
+	envelopeApplyAdmissions ExecutionPayloadEnvelopeAdmissions
+	envelopeAppliesMu       sync.Mutex
+	envelopeApplies         map[common.Hash]int // envelope applies past the signature check, by block root
 	// [New in Gloas:EIP7732] Track execution payload gas_limit by execution block hash.
 	// Used by block production to request builder bids.
 	executionPayloadGasLimit *lru.Cache[common.Hash, uint64]

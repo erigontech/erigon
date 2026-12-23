@@ -68,7 +68,8 @@ func (f forkChoiceBlocks) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock
 	return block, ok
 }
 
-func (forkChoiceBlocks) Slot() uint64 { return 0 }
+func (forkChoiceBlocks) Slot() uint64                                     { return 0 }
+func (forkChoiceBlocks) IsFinalizedPayloadEmpty(common.Hash, uint64) bool { return false }
 
 // backfillFixture is an archive node at currentSlot whose canonical chain holds the given blocks.
 // complete holds the slots whose columns are already stored. held holds the blocks fork choice

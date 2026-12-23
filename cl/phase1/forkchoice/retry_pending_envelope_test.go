@@ -182,13 +182,12 @@ func TestRetryPendingExecutionPayloadEnvelopeAdmitsOneAttemptPerInterval(t *test
 		close(first)
 	}()
 	require.Eventually(t, func() bool {
-		_, busy := f.pendingEnvelopeApplyGate.Load(root)
-		return busy
+		return envelopeApplyBusy(f, root)
 	}, 5*time.Second, time.Millisecond)
 
 	next := f.RetryPendingExecutionPayloadEnvelope(t.Context(), root)
 	require.WithinDuration(t, start.Add(dataAvailableEnvelopeRetryInterval), next, 500*time.Millisecond)
-	_, busy := f.pendingEnvelopeApplyGate.Load(root)
+	busy := envelopeApplyBusy(f, root)
 	require.True(t, busy, "the first attempt is still in flight")
 	close(release)
 	awaitSignal(t, first, "the first retry")
@@ -331,8 +330,7 @@ func TestRetryPendingExecutionPayloadEnvelopeBooksItsAttemptWhenItsBookingVanish
 		close(done)
 	}()
 	require.Eventually(t, func() bool {
-		_, busy := f.pendingEnvelopeApplyGate.Load(root)
-		return busy
+		return envelopeApplyBusy(f, root)
 	}, 5*time.Second, time.Millisecond)
 
 	booking, booked := f.dataAvailableEnvelopeRetryAt.Peek(root)
@@ -380,7 +378,7 @@ func TestRetryPendingExecutionPayloadEnvelopeYieldsToAColumnWake(t *testing.T) {
 					close(woken)
 				}()
 				synctest.Wait()
-				_, applying := f.pendingEnvelopeApplyGate.Load(root)
+				applying := envelopeApplyBusy(f, root)
 				require.Equal(t, wakeSeesData, applying, "the wake applies the envelope only when it sees the columns")
 
 				releaseProbeOnce()
@@ -419,7 +417,7 @@ func TestRetryPendingExecutionPayloadEnvelopeTreatsMissingPeerDasAsUnavailable(t
 	next := f.RetryPendingExecutionPayloadEnvelope(t.Context(), root)
 	require.WithinDuration(t, start.Add(missingEnvelopeDataProbeInterval), next, 100*time.Millisecond)
 	require.True(t, pending.Contains(root))
-	_, applying := f.pendingEnvelopeApplyGate.Load(root)
+	applying := envelopeApplyBusy(f, root)
 	require.False(t, applying)
 }
 
@@ -448,8 +446,7 @@ func TestRetryPendingExecutionPayloadEnvelopeReleasesTheIntervalOfAnInterruptedA
 		close(done)
 	}()
 	require.Eventually(t, func() bool {
-		_, busy := f.pendingEnvelopeApplyGate.Load(root)
-		return busy
+		return envelopeApplyBusy(f, root)
 	}, 5*time.Second, time.Millisecond)
 	_, booked := f.dataAvailableEnvelopeRetryAt.Peek(root)
 	require.True(t, booked, "the attempt in flight holds the interval")
@@ -462,7 +459,7 @@ func TestRetryPendingExecutionPayloadEnvelopeReleasesTheIntervalOfAnInterruptedA
 }
 
 // gateWaitSignal closes waiting when the apply under test starts to wait at a busy per-root gate:
-// before admission, only that branch of enterPendingEnvelopeApply calls Done.
+// before admission, only that branch of Claim calls Done.
 type gateWaitSignal struct {
 	context.Context
 	waiting chan struct{}
@@ -488,49 +485,62 @@ func applyWaitingAtTheGate(t *testing.T, f *ForkChoiceStore, root common.Hash) <
 	return done
 }
 
-func TestEnterPendingEnvelopeApplyAdmitsAWaiterAfterTheHolderLeaves(t *testing.T) {
-	f := &ForkChoiceStore{}
-	root := common.HexToHash("0x1")
-	require.True(t, f.enterPendingEnvelopeApply(context.Background(), root))
-
-	waiter := make(chan bool, 1)
-	go func() {
-		admitted := f.enterPendingEnvelopeApply(context.Background(), root)
-		waiter <- admitted
-		f.leavePendingEnvelopeApply(root)
-	}()
-	select {
-	case <-waiter:
-		t.Fatal("a waiter was admitted while the holder was still applying")
-	case <-time.After(50 * time.Millisecond):
-	}
-	f.leavePendingEnvelopeApply(root)
-	select {
-	case admitted := <-waiter:
-		require.True(t, admitted, "the waiter runs itself after the holder leaves")
-	case <-time.After(5 * time.Second):
-		t.Fatal("the waiter was not admitted after the holder left")
-	}
-
-	// A waiter whose context ends first is not admitted.
-	require.True(t, f.enterPendingEnvelopeApply(context.Background(), root))
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	require.False(t, f.enterPendingEnvelopeApply(ctx, root))
-	f.leavePendingEnvelopeApply(root)
+func envelopeApplyBusy(f *ForkChoiceStore, root common.Hash) bool {
+	a := &f.envelopeApplyAdmissions
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, busy := a.inflight[executionPayloadEnvelopeIdentity{beaconBlockRoot: root}]
+	return busy
 }
 
-// A caller whose budget already expired must not take the gate even when it is idle: the apply
-// would run commitments, BLS and the state transition before the EL rejects the dead context.
-func TestEnterPendingEnvelopeApplyRefusesADeadContextAtAnIdleGate(t *testing.T) {
-	f := &ForkChoiceStore{}
-	root := common.HexToHash("0x1")
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+func TestEnvelopeApplyBoundsWaitersAcrossOrigins(t *testing.T) {
+	cfg, _, block, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	f := &ForkChoiceStore{beaconCfg: cfg, forkGraph: dataAvailabilityForkGraph{block: block}}
+	holder, err := f.claimEnvelopeApply(t.Context(), root)
+	require.NoError(t, err)
+	waiting := applyWaitingAtTheGate(t, f, root)
+	for _, apply := range []func() error{
+		func() error { return f.OnExecutionPayload(t.Context(), envelope, false, true) },
+		func() error { return f.ApplyLocalSelfBuildEnvelope(t.Context(), envelope) },
+		func() error { return f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false) },
+	} {
+		err := apply()
+		require.ErrorIs(t, err, ErrExecutionPayloadEnvelopeAdmissionBusy)
+		require.NotErrorIs(t, err, ErrInvalidExecutionPayloadEnvelope)
+	}
+	other, err := f.claimEnvelopeApply(t.Context(), common.Hash{1})
+	require.NoError(t, err)
+	f.envelopeApplyAdmissions.Finish(other, false)
+	f.envelopeApplyAdmissions.Finish(holder, false)
+	awaitSignal(t, waiting, "the admitted waiter")
+	require.False(t, envelopeApplyBusy(f, root))
+}
 
-	require.False(t, f.enterPendingEnvelopeApply(ctx, root))
-	_, busy := f.pendingEnvelopeApplyGate.Load(root)
-	require.False(t, busy)
+func TestCanceledPendingEnvelopeWaiterKeepsCopyAndReleasesWaiterSlot(t *testing.T) {
+	f, pending := newRetryPendingStore(t, nil)
+	_, _, _, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	pending.Add(root, envelope)
+	holder, err := f.claimEnvelopeApply(t.Context(), root)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waiter := &gateWaitSignal{Context: ctx, waiting: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		f.applyPendingEnvelope(waiter, root, false)
+		close(done)
+	}()
+	awaitSignal(t, waiter.waiting, "the parked waiter")
+	cancel()
+	awaitSignal(t, done, "the canceled waiter")
+	require.True(t, pending.Contains(root))
+	next := applyWaitingAtTheGate(t, f, root)
+	pending.Remove(root)
+	f.envelopeApplyAdmissions.Finish(holder, false)
+	awaitSignal(t, next, "the replacement waiter")
+	require.False(t, envelopeApplyBusy(f, root))
 }
 
 // Every caller of applyPendingEnvelope, block import included, holds the per-root gate.
@@ -550,12 +560,11 @@ func TestApplyPendingEnvelopeHoldsThePerRootGate(t *testing.T) {
 		close(done)
 	}()
 	require.Eventually(t, func() bool {
-		_, busy := f.pendingEnvelopeApplyGate.Load(root)
-		return busy
+		return envelopeApplyBusy(f, root)
 	}, 5*time.Second, time.Millisecond)
 	close(release)
 	awaitSignal(t, done, "the waiting apply")
-	_, busy := f.pendingEnvelopeApplyGate.Load(root)
+	busy := envelopeApplyBusy(f, root)
 	require.False(t, busy)
 }
 
@@ -582,10 +591,11 @@ func TestApplyPendingEnvelopeSkipsACopyTheHolderSettled(t *testing.T) {
 	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}
 	pending.Add(root, envelope)
 
-	require.True(t, f.enterPendingEnvelopeApply(t.Context(), root))
+	holder, err := f.claimEnvelopeApply(t.Context(), root)
+	require.NoError(t, err)
 	done := applyWaitingAtTheGate(t, f, root)
 	pending.Remove(root) // the holder settled the copy
-	f.leavePendingEnvelopeApply(root)
+	f.envelopeApplyAdmissions.Finish(holder, false)
 	awaitSignal(t, done, "the waiting apply")
 
 	require.Zero(t, calls.Load(), "the waiter must return without touching the envelope")
@@ -606,10 +616,11 @@ func TestApplyPendingEnvelopeAppliesANewerParkedCopy(t *testing.T) {
 	newer := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root, BuilderIndex: 1}}
 	pending.Add(root, older)
 
-	require.True(t, f.enterPendingEnvelopeApply(t.Context(), root))
+	holder, err := f.claimEnvelopeApply(t.Context(), root)
+	require.NoError(t, err)
 	done := applyWaitingAtTheGate(t, f, root)
 	pending.Add(root, newer) // the holder parked a newer copy
-	f.leavePendingEnvelopeApply(root)
+	f.envelopeApplyAdmissions.Finish(holder, false)
 	awaitSignal(t, done, "the waiting apply")
 
 	require.NotZero(t, calls.Load(), "the waiter must apply the newer parked copy")
@@ -628,11 +639,12 @@ func TestApplyPendingEnvelopePicksTheQueueOnceAdmitted(t *testing.T) {
 	f.forkGraph = retryPendingForkGraph{block: f.forkGraph.(retryPendingForkGraph).block, gate: opened}
 	f.pendingLocalSelfBuildEnvelopes.Add(root, &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}})
 
-	require.True(t, f.enterPendingEnvelopeApply(t.Context(), root))
+	holder, err := f.claimEnvelopeApply(t.Context(), root)
+	require.NoError(t, err)
 	done := applyWaitingAtTheGate(t, f, root)
 	f.pendingLocalSelfBuildEnvelopes.Remove(root) // the holder settled the self-built copy
 	pending.Add(root, &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root, BuilderIndex: 1}})
-	f.leavePendingEnvelopeApply(root)
+	f.envelopeApplyAdmissions.Finish(holder, false)
 	awaitSignal(t, done, "the waiting apply")
 
 	require.False(t, pending.Contains(root), "the gossip copy was applied")

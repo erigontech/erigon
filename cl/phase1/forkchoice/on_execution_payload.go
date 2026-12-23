@@ -1196,6 +1196,16 @@ func (f *ForkChoiceStore) applyEnvelope(
 		return false, fmt.Errorf("%w: signed envelope has nil message", ErrInvalidExecutionPayloadEnvelope)
 	}
 
+	// Retries claimed before selecting their copy. Persistence-only imports
+	// never reach NewPayload and can finish while validation yields f.mu.
+	if validatePayload && missingMode == queueMissingEnvelope {
+		token, err := f.claimEnvelopeApply(ctx, signedEnvelope.Message.BeaconBlockRoot)
+		if err != nil {
+			return false, err
+		}
+		defer f.envelopeApplyAdmissions.Finish(token, false)
+	}
+
 	if signedEnvelope.Message.Payload != nil && !f.forkGraph.HasEnvelope(signedEnvelope.Message.BeaconBlockRoot) {
 		// Warm the payload root caches outside f.mu.
 		_, _ = signedEnvelope.Message.Payload.HashSSZ()
@@ -1505,13 +1515,31 @@ func (f *ForkChoiceStore) ForgetExecutionPayloadEnvelopeForGossip(beaconBlockRoo
 	f.envelopeGossipAdmissions.ForgetSeen(beaconBlockRoot, builderIndex)
 }
 
+// claimEnvelopeApply serializes imports by root, regardless of the advertised builder.
+// A gossip publisher already holds its own admission. Apply claims never mark a root
+// seen, so a waiter can retry after an interrupted import. Claim before taking f.mu.
+func (f *ForkChoiceStore) claimEnvelopeApply(ctx context.Context, root common.Hash) (ExecutionPayloadEnvelopeAdmissionToken, error) {
+	// A new import with an expired budget can still authenticate and park the
+	// envelope on EL interruption, but must never wait for another import.
+	if ctx.Err() != nil {
+		return f.envelopeApplyAdmissions.TryClaim(root, 0)
+	}
+	return f.envelopeApplyAdmissions.Claim(ctx, root, 0)
+}
+
 func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData bool) error {
 	if err := f.validateExecutionPayloadEnvelopeInput(signedEnvelope); err != nil {
 		return err
 	}
 
-	f.mu.RLock()
 	root := signedEnvelope.Message.BeaconBlockRoot
+	token, err := f.envelopeApplyAdmissions.Claim(ctx, root, 0)
+	if err != nil {
+		return err
+	}
+	defer f.envelopeApplyAdmissions.Finish(token, false)
+
+	f.mu.RLock()
 	blockState, err := f.copyStateAtBlockRootLocked(root)
 	if err != nil || blockState == nil {
 		f.mu.RUnlock()
@@ -2320,6 +2348,15 @@ func (f *ForkChoiceStore) writeExecutionPayloadEnvelopeIndices(ctx context.Conte
 func (f *ForkChoiceStore) applyLocalSelfBuildEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode) (bool, error) {
 	if signedEnvelope.Message == nil {
 		return false, fmt.Errorf("%w: signed envelope has nil message", ErrInvalidExecutionPayloadEnvelope)
+	}
+
+	// A retry already holds the claim acquired before selecting the parked copy.
+	if missingMode == queueMissingEnvelope {
+		token, err := f.claimEnvelopeApply(ctx, signedEnvelope.Message.BeaconBlockRoot)
+		if err != nil {
+			return false, err
+		}
+		defer f.envelopeApplyAdmissions.Finish(token, false)
 	}
 
 	f.mu.Lock()

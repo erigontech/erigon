@@ -1316,6 +1316,26 @@ func TestPostEnvelopeContentsConsensusModesPublishEnvelopeLast(t *testing.T) {
 	}
 }
 
+func TestPostEnvelopeContentsBusyAdmissionRemainsRetryable(t *testing.T) {
+	t.Run("before consensus validation", func(t *testing.T) {
+		f := newEnvelopeContentsFixture(t, 0, 2)
+		f.forkchoice.ValidateExecutionPayloadEnvelopeForConsensusErr = forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy
+		response := f.postAllBlobs(false, "?broadcast_validation=consensus")
+		require.Equal(t, http.StatusServiceUnavailable, response.Code)
+		require.Equal(t, []contentsEventKind{eventConsensusValidation}, f.phases())
+		f.requireClaimReleased()
+	})
+	for _, mode := range []string{"gossip", "consensus"} {
+		t.Run("during import after "+mode+" validation", func(t *testing.T) {
+			f := newEnvelopeContentsFixture(t, 0, 2)
+			f.failImport(forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
+			response := f.postAllBlobs(false, "?broadcast_validation="+mode)
+			require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+			f.requireClaimReleased()
+		})
+	}
+}
+
 func TestPostEnvelopeContentsConsensusFailurePublishesNothing(t *testing.T) {
 	for _, mode := range []string{"consensus", "consensus_and_equivocation"} {
 		for _, pendingLocal := range []bool{false, true} {

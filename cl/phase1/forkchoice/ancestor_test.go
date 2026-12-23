@@ -24,6 +24,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -183,4 +184,29 @@ func TestAncestorDoesNotKeepTheCheckpointAnchor(t *testing.T) {
 	delete(graph.headers, roots[1])
 	delete(graph.blocks, roots[1])
 	require.Equal(t, ForkChoiceNode{PayloadStatus: cltypes.PayloadStatusPending}, store.Ancestor(roots[3], 10))
+}
+
+func TestFinalizedPayloadEmptyRequiresFinalizedChildAndBothBids(t *testing.T) {
+	store, graph, roots := ancestorChain(clparams.GloasVersion, 6, 3)
+	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: roots[2]})
+	require.False(t, store.IsFinalizedPayloadEmpty(roots[2], 12), "a skipped epoch boundary does not settle the checkpoint's payload")
+	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 2, Root: roots[5]})
+	// Skip a slot before the child. Its bid still decides the parent's payload.
+	for _, root := range roots[3:] {
+		graph.headers[root].Slot++
+		graph.blocks[root].Block.Slot++
+	}
+	require.True(t, store.IsFinalizedPayloadEmpty(roots[2], 12))
+	require.False(t, store.IsFinalizedPayloadEmpty(roots[2], 13), "skipped slot")
+	require.False(t, store.IsFinalizedPayloadEmpty(roots[1], 11), "FULL")
+	require.False(t, store.IsFinalizedPayloadEmpty(common.Hash{9}, 12), "different root at the same slot")
+	for _, i := range []int{2, 3} {
+		block := graph.blocks[roots[i]]
+		delete(graph.blocks, roots[i])
+		require.False(t, store.IsFinalizedPayloadEmpty(roots[2], 12))
+		graph.blocks[roots[i]] = block
+	}
+	pre, _, earlier := ancestorChain(clparams.FuluVersion, 6)
+	pre.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: earlier[5]})
+	require.False(t, pre.IsFinalizedPayloadEmpty(earlier[2], 12))
 }

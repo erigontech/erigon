@@ -1880,7 +1880,7 @@ func TestRunDownloadDoesNotPublishABackfilledRoot(t *testing.T) {
 		block := fuluFetchedBlock(t, &cfg, 40)
 		store := newPublishTestStore(&cfg)
 		r := newByRootRound(t, &cfg, 40, store, []fetchedBlock{block}, block.columns[0], block.columns[1])
-		r.d.blocksToCheckSync.add(block.root, &backfillColumnBlock{version: clparams.FuluVersion, slot: block.slot, root: block.root}, time.Time{})
+		r.d.blocksToCheckSync.add(block.root, &backfillColumnBlock{columnSyncBlock{version: clparams.FuluVersion, slot: block.slot, root: block.root}}, time.Time{})
 
 		published := r.run(t)
 
@@ -1930,7 +1930,7 @@ func TestRunDownloadSchedulesRecoveryOfAPublishedRoot(t *testing.T) {
 				block := fuluFetchedBlock(t, &cfg, test.slot)
 				r := halfStoredRecoveryRound(t, &cfg, currentSlot, block, test.supernode)
 				if test.backfill {
-					r.d.blocksToCheckSync.add(block.root, &backfillColumnBlock{version: clparams.FuluVersion, slot: block.slot, root: block.root}, time.Time{})
+					r.d.blocksToCheckSync.add(block.root, &backfillColumnBlock{columnSyncBlock{version: clparams.FuluVersion, slot: block.slot, root: block.root}}, time.Time{})
 				}
 
 				r.run(t)

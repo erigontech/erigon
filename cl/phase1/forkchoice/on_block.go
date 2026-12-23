@@ -1001,33 +1001,6 @@ func (f *ForkChoiceStore) settlePendingEnvelopeError(blockRoot common.Hash, pend
 	}
 }
 
-// enterPendingEnvelopeApply admits one apply of a parked envelope per root at a time, so no two of
-// them reach NewPayload for one parked copy. A later caller waits for the holder and then runs
-// itself, because the holder may have stopped without a verdict.
-func (f *ForkChoiceStore) enterPendingEnvelopeApply(ctx context.Context, blockRoot common.Hash) bool {
-	done := make(chan struct{})
-	for {
-		if ctx.Err() != nil {
-			return false
-		}
-		inFlight, busy := f.pendingEnvelopeApplyGate.LoadOrStore(blockRoot, done)
-		if !busy {
-			return true
-		}
-		select {
-		case <-inFlight.(chan struct{}):
-		case <-ctx.Done():
-			return false
-		}
-	}
-}
-
-func (f *ForkChoiceStore) leavePendingEnvelopeApply(blockRoot common.Hash) {
-	if done, ok := f.pendingEnvelopeApplyGate.LoadAndDelete(blockRoot); ok {
-		close(done.(chan struct{}))
-	}
-}
-
 // parkedEnvelope returns the copy parked for blockRoot and its origin, the self-built queue first,
 // so the apply keeps the BLS policy of that origin.
 func (f *ForkChoiceStore) parkedEnvelope(blockRoot common.Hash) (pending *cltypes.SignedExecutionPayloadEnvelope, local, ok bool) {
@@ -1047,14 +1020,15 @@ func (f *ForkChoiceStore) parkedEnvelope(blockRoot common.Hash) (pending *cltype
 // applyPendingEnvelope applies the copy parked for blockRoot once admitted by the per-root gate,
 // and returns the signed copy it applied or found persisted, with its origin.
 func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, bool) {
-	if !f.enterPendingEnvelopeApply(ctx, blockRoot) {
+	token, err := f.envelopeApplyAdmissions.Claim(ctx, blockRoot, 0)
+	if err != nil {
 		if pending, local, ok := f.parkedEnvelope(blockRoot); ctx.Err() != nil && ok && pending != nil {
 			log.Debug("OnBlock: pending envelope apply not admitted before the context ended", "blockRoot", blockRoot, "local", local, "err", ctx.Err())
 			f.settlePendingEnvelopeError(blockRoot, pending, local, fmt.Errorf("%w: %w", ErrPayloadValidationInterrupted, ctx.Err()))
 		}
 		return nil, false, false
 	}
-	defer f.leavePendingEnvelopeApply(blockRoot)
+	defer f.envelopeApplyAdmissions.Finish(token, false)
 	// Pick the copy only now: an earlier holder of the gate may have settled one or parked another.
 	pending, local, ok := f.parkedEnvelope(blockRoot)
 	if !ok {
@@ -1085,7 +1059,6 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 		return persisted, local, false
 	}
 	var applied bool
-	var err error
 	if local {
 		applied, err = f.applyLocalSelfBuildEnvelope(ctx, pending, retryQueuedEnvelope)
 	} else {
