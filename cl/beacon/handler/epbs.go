@@ -366,7 +366,7 @@ func (a *ApiHandler) GetEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter
 	})
 	if err == nil {
 		var aggregated *solid.ListSSZ[*cltypes.PayloadAttestation]
-		if aggregated, err = aggregatePayloadAttestationMessages(a.beaconChainCfg, version, ptcProvider, messages); err == nil {
+		if aggregated, err = aggregatePoolPayloadAttestationMessages(a.beaconChainCfg, version, ptcProvider, messages); err == nil {
 			results = aggregated
 		}
 	}
@@ -399,16 +399,39 @@ func snapshotPayloadAttestationPTCs(
 	return out
 }
 
+// aggregatePayloadAttestationMessages aggregates for a block of the given version.
 func aggregatePayloadAttestationMessages(
 	cfg *clparams.BeaconChainConfig,
 	version clparams.StateVersion,
 	ptcProvider payloadAttestationPTCProvider,
 	messages []*cltypes.PayloadAttestationMessage,
 ) (*solid.ListSSZ[*cltypes.PayloadAttestation], error) {
-	ptcSize := cfg.PtcSizeForVersion(version)
+	return aggregatePayloadAttestationMessagesSized(cfg, version, ptcProvider, messages, func(uint64) clparams.StateVersion { return version })
+}
+
+// aggregatePoolPayloadAttestationMessages sizes each aggregate by the fork of its slot: the pool holds messages from
+// both sides of a fork.
+func aggregatePoolPayloadAttestationMessages(
+	cfg *clparams.BeaconChainConfig,
+	version clparams.StateVersion,
+	ptcProvider payloadAttestationPTCProvider,
+	messages []*cltypes.PayloadAttestationMessage,
+) (*solid.ListSSZ[*cltypes.PayloadAttestation], error) {
+	return aggregatePayloadAttestationMessagesSized(cfg, version, ptcProvider, messages, func(slot uint64) clparams.StateVersion {
+		return max(clparams.GloasVersion, cfg.GetCurrentStateVersion(slot/cfg.SlotsPerEpoch))
+	})
+}
+
+func aggregatePayloadAttestationMessagesSized(
+	cfg *clparams.BeaconChainConfig,
+	version clparams.StateVersion,
+	ptcProvider payloadAttestationPTCProvider,
+	messages []*cltypes.PayloadAttestationMessage,
+	slotVersion func(slot uint64) clparams.StateVersion,
+) (*solid.ListSSZ[*cltypes.PayloadAttestation], error) {
 	result := solid.NewStaticListSSZ[*cltypes.PayloadAttestation](
 		int(cfg.MaxPayloadAttestations),
-		cltypes.PayloadAttestationSSZSizeWithPtcSize(ptcSize),
+		cltypes.PayloadAttestationSSZSizeWithPtcSize(cfg.PtcSizeForVersion(version)),
 	)
 
 	type dataKey struct {
@@ -474,7 +497,7 @@ func aggregatePayloadAttestationMessages(
 	}
 	candidates := make([]candidate, 0, len(groups))
 	for _, group := range groups {
-		bits := solid.NewBitVector(int(ptcSize))
+		bits := solid.NewBitVector(int(cfg.PtcSizeForVersion(slotVersion(group.data.Slot))))
 		signatures := make([][]byte, 0, len(group.sigs))
 		for ptcIndex, signature := range group.sigs {
 			if err := bits.SetBitAt(ptcIndex, true); err != nil {

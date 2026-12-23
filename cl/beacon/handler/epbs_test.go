@@ -3909,6 +3909,51 @@ func TestAggregatePayloadAttestationMessagesUsesIzarPtcSize(t *testing.T) {
 	require.Equal(t, []int{1}, attestations.Get(0).AggregationBits.GetOnIndices())
 }
 
+func TestAggregatePoolPayloadAttestationMessagesSizesBitsByMessageSlot(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 1
+	hezeSlot, izarSlot := cfg.SlotsPerEpoch-1, cfg.SlotsPerEpoch
+	hezePTC := make([]uint64, cfg.PtcSize)
+	for i := range hezePTC {
+		hezePTC[i] = uint64(1000 + i)
+	}
+	hezePTC[40] = 140
+	izarPTC := make([]uint64, cfg.PtcSizeIzar)
+	for i := range izarPTC {
+		izarPTC[i] = uint64(2000 + i)
+	}
+	izarPTC[3] = 7
+	ptc := fixedPTCProvider{ptc: map[uint64][]uint64{hezeSlot: hezePTC, izarSlot: izarPTC}}
+	hezeMessage := newTestPayloadAttestationMessage(t, 140, common.HexToHash("0x1111"))
+	hezeMessage.Data.Slot = hezeSlot
+	izarMessage := newTestPayloadAttestationMessage(t, 7, common.HexToHash("0x2222"))
+	izarMessage.Data.Slot = izarSlot
+
+	attestations, err := aggregatePoolPayloadAttestationMessages(&cfg, clparams.IzarVersion, ptc, []*cltypes.PayloadAttestationMessage{hezeMessage, izarMessage})
+
+	require.NoError(t, err)
+	require.Equal(t, 2, attestations.Len())
+	bySlot := map[uint64]*cltypes.PayloadAttestation{}
+	for i := range attestations.Len() {
+		bySlot[attestations.Get(i).Data.Slot] = attestations.Get(i)
+	}
+	require.Equal(t, int(cfg.PtcSize), bySlot[hezeSlot].AggregationBits.BitCap())
+	require.Equal(t, []int{40}, bySlot[hezeSlot].AggregationBits.GetOnIndices())
+	require.Equal(t, int(cfg.PtcSizeIzar), bySlot[izarSlot].AggregationBits.BitCap())
+	require.Equal(t, []int{3}, bySlot[izarSlot].AggregationBits.GetOnIndices())
+
+	// A block of the fork epoch carries the previous slot's attestations with its own size: the upgrade cuts that PTC.
+	ptc.ptc[hezeSlot] = hezePTC[:cfg.PtcSizeIzar]
+	hezeMessage = newTestPayloadAttestationMessage(t, 1003, common.HexToHash("0x1111"))
+	hezeMessage.Data.Slot = hezeSlot
+	attestations, err = aggregatePayloadAttestationMessages(&cfg, clparams.IzarVersion, ptc, []*cltypes.PayloadAttestationMessage{hezeMessage})
+	require.NoError(t, err)
+	require.Equal(t, 1, attestations.Len())
+	require.Equal(t, int(cfg.PtcSizeIzar), attestations.Get(0).AggregationBits.BitCap())
+	require.Equal(t, []int{3}, attestations.Get(0).AggregationBits.GetOnIndices())
+}
+
 func TestAggregatePayloadAttestationMessagesIncludesDuplicatePTCPositions(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.PtcSize = 3
