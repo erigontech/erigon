@@ -19,6 +19,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -30,12 +31,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -48,6 +55,61 @@ func TestValidatorIdentityResponseJSONUint64AsString(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(got), `"index":"1"`)
 	require.Contains(t, string(got), `"activation_epoch":"1"`)
+}
+
+type validatorReplayCounter struct {
+	fork_graph.ForkGraph
+	replays int
+}
+
+func (g *validatorReplayCounter) ReplayState(root common.Hash) (*state.CachingBeaconState, error) {
+	g.replays++
+	return g.ForkGraph.ReplayState(root)
+}
+
+func TestValidatorsReplayStateOnce(t *testing.T) {
+	_, blocks, _, anchor, _, h, pool, synced, _, params := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	require.NoError(t, transition.TransitionState(anchor, blocks[0], nil, false))
+	graph, err := fork_graph.NewForkGraphDisk(anchor, synced, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	counter := &validatorReplayCounter{ForkGraph: graph}
+	h.forkchoiceStore, err = forkchoice.NewForkChoiceStore(h.ethClock, anchor, nil, pool, counter, nil, synced.(*synced_data.SyncedDataManager), nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), params, false, nil)
+	require.NoError(t, err)
+	_, result, err := graph.AddChainSegment(blocks[1], false)
+	require.NoError(t, err)
+	require.Equal(t, fork_graph.Success, result)
+
+	slot := strconv.FormatUint(anchor.Slot(), 10)
+	missing := strconv.FormatUint(blocks[2].Block.Slot, 10)
+	for _, tc := range []struct {
+		method, path, body string
+		code               int
+		message            string
+	}{
+		{http.MethodGet, "finalized/validators/0", "", http.StatusOK, ""},
+		{http.MethodGet, slot + "/validators?id=0", "", http.StatusOK, ""},
+		{http.MethodPost, slot + "/validators", `{"ids":["0"]}`, http.StatusOK, ""},
+		{http.MethodGet, missing + "/validators/0", "", http.StatusNotFound, "could not find beacon state"},
+		{http.MethodGet, missing + "/validators", "", http.StatusInternalServerError, "state not found"},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			counter.replays = 0
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), tc.method, "/eth/v1/beacon/states/"+tc.path, strings.NewReader(tc.body))
+			h.mux.ServeHTTP(rec, req)
+			body := rec.Body.String()
+			require.Equal(t, tc.code, rec.Code, body)
+			if tc.code == http.StatusOK {
+				require.Contains(t, body, fmt.Sprintf(`"balance":"%d"`, anchor.Balances().Get(0)))
+				require.Contains(t, body, fmt.Sprintf(`"pubkey":"0x%x"`, anchor.Validators().Get(0).PublicKey()))
+				require.Contains(t, body, `"finalized":true`)
+				require.Contains(t, body, `"execution_optimistic":false`)
+			} else {
+				require.Contains(t, body, tc.message)
+			}
+			require.Equal(t, 1, counter.replays)
+		})
+	}
 }
 
 func TestHeadValidatorsSlowClientDoesNotBlockHeadStatePublish(t *testing.T) {
