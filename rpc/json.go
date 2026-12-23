@@ -253,9 +253,10 @@ type jsonCodec struct {
 	closeCh chan any          // closed on Close
 	decode  func(v any) error // decoder to allow multiple transports
 	// readFrame is set only by transports that delimit messages themselves. Each
-	// call must return bytes it does not reuse: parsed messages point into them
-	// and are handled asynchronously, so they outlive the call that read them. A
-	// frame that holds resources comes with what releases them, nil otherwise.
+	// call must return bytes the transport does not reuse before the frame's release
+	// function runs: parsed messages point into them and are handled asynchronously,
+	// so they outlive the call that read them. The release function is nil when the
+	// frame holds nothing.
 	readFrame    func() ([]byte, func(), error)
 	release      func()            // releases the last frame read, until taken
 	encMu        sync.Mutex        // guards the encoder
@@ -384,7 +385,7 @@ func (c *jsonCodec) readMessage() (json.RawMessage, error) {
 	}
 	c.release = release
 	if !validJSON(frame) {
-		c.releaseFrame()
+		defer c.releaseFrame()
 		// Decode the broken message to report where it went wrong. validJSON
 		// only ever accepts more than Unmarshal, so it fails here too. The
 		// fallback only guards against the two ever disagreeing.

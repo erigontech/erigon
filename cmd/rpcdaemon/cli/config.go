@@ -982,6 +982,7 @@ func createEngineListener(cfg *httpcfg.HttpCfg, engineApi []rpc.API, logger log.
 	engineSrv.SetSubscriptionLimit(cfg.SubscriptionLimit)
 	engineSrv.SetBodyLimit(engineBodyLimit)
 	engineSrv.SetTrustContentLength(true) // createHandler checks the JWT before the server reads a body
+	engineSrv.SetReuseBodyBuffer()
 
 	if err := node.RegisterApisFromWhitelist(engineApi, nil, engineSrv, true, logger); err != nil {
 		return nil, nil, "", fmt.Errorf("could not start register RPC engine api: %w", err)

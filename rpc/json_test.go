@@ -853,3 +853,14 @@ func BenchmarkValidJSON(b *testing.B) {
 		})
 	}
 }
+
+// The frame of an invalid message is read once more to report the error, so it goes back only after that.
+func TestInvalidMessageFrameReleasedAfterTheErrorIsFound(t *testing.T) {
+	frame := []byte(`{"id":1,`)
+	codec := newFuncCodec(nil, nil, nil, func() ([]byte, func(), error) {
+		return frame, func() { copy(frame, `{}      `) }, nil
+	})
+	_, err := codec.readMessage()
+	var syntaxErr *json.SyntaxError
+	require.ErrorAs(t, err, &syntaxErr)
+}

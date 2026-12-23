@@ -144,6 +144,7 @@ func BenchmarkNewPayloadV5JSON(b *testing.B) {
 			stub := &npV5Stub{}
 			srv := rpc.NewServer(50, false, false, false, log.New(), 0)
 			srv.SetTrustContentLength(true)
+			srv.SetReuseBodyBuffer()
 			if err := srv.RegisterName("engine", stub); err != nil {
 				b.Fatal(err)
 			}
