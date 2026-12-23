@@ -261,14 +261,24 @@ func (api *APIImpl) Capabilities(ctx context.Context) (*CapabilitiesResult, erro
 
 // BlockNumber implements eth_blockNumber. Returns the block number of most recent block.
 func (api *APIImpl) BlockNumber(ctx context.Context) (hexutil.Uint64, error) {
+	_, overlay := api.filters.OverlaySnapshot()
 	tx, err := api.filters.BeginRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	viewID := tx.ViewID()
+	_, overlayNow := api.filters.OverlaySnapshot()
+	keyed := viewID != 0 && overlayNow == overlay
+	if last := api.latestNumber.Load(); keyed && last != nil && last.viewID == viewID && last.overlay == overlay {
+		return hexutil.Uint64(last.number), nil
+	}
 	blockNum, err := rpchelper.GetLatestBlockNumber(tx)
 	if err != nil {
 		return 0, err
+	}
+	if keyed {
+		api.latestNumber.Store(&latestBlockNumber{viewID: viewID, overlay: overlay, number: blockNum})
 	}
 	return hexutil.Uint64(blockNum), nil
 }
@@ -1007,4 +1017,10 @@ func (b *GasPriceOracleBackend) GetReceiptsGasUsed(ctx context.Context, block *t
 
 func (b *GasPriceOracleBackend) CheckBlockRewardsAvailable(ctx context.Context, blockNumber uint64) error {
 	return b.baseApi.checkBlockHistoryAvailable(ctx, b.tx, blockNumber)
+}
+
+// latestBlockNumber is the "latest" block number read from the committed view viewID with the
+// overlay publish overlay: a tx on the same view and publish resolves "latest" to the same block.
+type latestBlockNumber struct {
+	viewID, overlay, number uint64
 }
