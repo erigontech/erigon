@@ -7,6 +7,8 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"unsafe"
 
 	"github.com/FastFilter/xorfilter"
@@ -383,14 +385,18 @@ func (r *ReaderSharded) ForceInMem() datasize.ByteSize {
 }
 
 // MadvWillNeed hints to the OS that all shard blobs will be accessed.
-// One madvise on the outer mmap slice covers all shards in a single syscall,
-// instead of 256 madvise calls on adjacent sub-slices of the same VMA.
 func (r *ReaderSharded) MadvWillNeed() {
 	if r == nil || len(r.m) == 0 || r.keepInMem {
 		return
 	}
-	if err := mmap.MadviseWillNeed(r.m); err != nil {
-		panic(err)
+	window := len(r.m)
+	if runtime.GOOS == "linux" && r.f != nil {
+		window = 128 << 10
+	}
+	for part := range slices.Chunk(r.m, window) {
+		if err := mmap.MadviseWillNeed(part); err != nil {
+			panic(err)
+		}
 	}
 }
 
