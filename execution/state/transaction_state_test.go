@@ -1585,26 +1585,28 @@ func TestReleasePooledKeepsAnOversizedStateOutOfThePool(t *testing.T) {
 	require.NotSame(t, ts, NewPooled(NewNoopReader()))
 }
 
-func TestReleaseDropsALargeLogArena(t *testing.T) {
-	for name, acquireRelease := range map[string]struct {
-		acquire func() *TransactionState
-		release func(*TransactionState)
-	}{
-		"ReleasePooled": {func() *TransactionState { return NewPooled(NewNoopReader()) }, ReleasePooled},
-		"ReleaseExec":   {func() *TransactionState { return AcquireExec(NewNoopReader(), nil, 1, 0) }, ReleaseExec},
-	} {
-		t.Run(name, func(t *testing.T) {
-			p := withSlotPool(t)
-			ts := acquireRelease.acquire()
-			ts.WithTxContext(1, 0)
-			for range 64 {
-				ts.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, int(64*datasize.KB))})
-			}
-			acquireRelease.release(ts)
-			require.Same(t, ts, p.held)
-			require.LessOrEqual(t, ts.logs.keptBytes(), int(maxPooledLogBytes))
-		})
+func TestReleasePooledDropsALargeLogArena(t *testing.T) {
+	p := withSlotPool(t)
+	ts := NewPooled(NewNoopReader())
+	ts.WithTxContext(1, 0)
+	for range 64 {
+		ts.AddLog(&types.Log{Address: common.HexToAddress("0x1"), Data: make([]byte, int(64*datasize.KB))})
 	}
+	ReleasePooled(ts)
+	require.Same(t, ts, p.held)
+	require.LessOrEqual(t, ts.logs.keptBytes(), int(maxPooledLogBytes))
+}
+
+// An exec worker takes a state from the pool for every tx, so ReleaseExec keeps the entries of a
+// tx that emits all the logs its gas buys, up to maxKeptLogBytes as Reset does.
+func TestReleaseExecKeepsTheLogEntriesOfAFullTx(t *testing.T) {
+	p := withSlotPool(t)
+	ts := AcquireExec(NewNoopReader(), nil, 1, 0)
+	emitMaxLogs(ts, 0)
+	ReleaseExec(ts)
+	require.Same(t, ts, p.held)
+	require.GreaterOrEqual(t, len(releasedLogs(ts)), maxLogsPerTxn)
+	require.LessOrEqual(t, ts.logs.keptBytes(), int(maxKeptLogBytes))
 }
 
 func TestPooledStateRoundTripIsLikeNew(t *testing.T) {
