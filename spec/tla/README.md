@@ -134,6 +134,29 @@ action that changes the entry, and `ClearIsNeverFree` pins the consequence:
 outside a restart, nothing clears a failure count without the file's state
 changing.
 
+`PartialSpanReplacement.tla` — the third class of file, beside the retention
+set and the cache set: the partial span a trim leaves behind.
+
+An unwind cuts a canonical range at its target and emits a stub for the head
+step under a name of its own, so the stub cannot be mistaken for the aligned
+file it replaces and is never offered under the canonical name. What the class
+was missing is the rule for what comes next. The merge ladder takes the stub as
+an ordinary input and assembles the canonical name out of it, and those bytes
+are not the ones that name promises anywhere else in the fleet.
+
+Whether the node notices is the whole of it, and the model says where the
+current answer runs out. Provenance answers from the file itself; comparing the
+advertised name against a canonical set answers only for a name that set holds.
+`PartialSpanReplacement_CanonicalKnows` is today's guard inside its own domain
+and passes. `PartialSpanReplacement_Defect_NoProvenancePastHorizon` is the same
+guard where no canonical set holds the name — past the preverified horizon, or
+for a name canonical never had — and `AdvertisedMeansDeliverable` fails there.
+The hole is not in the comparison but in relying on one.
+
+Withholding is also not an answer, only a refusal to give a wrong one.
+`_Defect_NoAdoption` removes the way back and the name stays withheld for ever,
+which is the node quietly dropping a range it is still expected to cover.
+
 ## What the second model changed
 
 Two requirements collided, and TLC found it rather than a reading of the code.
@@ -152,6 +175,19 @@ boundary it falls, so an unwanted in-span range comes out `withdrawn` - retentio
 reaching inside the replay's set. That config is that ordering, and it violates
 `ExecutionRecoversACompleteSet`.
 
+## Withholding is not withdrawal
+
+Writing the third module turned up a word doing two jobs. `Reacquisition.withdrawn`
+is the retention exit: the node stops wanting a range, so it stops claiming it.
+Withholding is a deliverability refusal: the node still wants the range and still
+expects to cover it, but cannot serve the bytes this name promises. Different
+cause, different exit — a withdrawn range is gone from the node's obligations, a
+withheld one is still owed and has to come back through adoption.
+
+Lean carries the first and has no rule for the second, so the ordering question
+in `reacquire` is about the retention exit alone and must not be answered as
+though it governed the publish gate.
+
 ## What the models say
 
 | Model | Result |
@@ -164,6 +200,10 @@ reaching inside the replay's set. That config is that ordering, and it violates
 | `OwedRangeSettles_Defect_NoPruneExit` | `EveryOwedRangeSettles` and `EveryPrunedRangeExits` violated |
 | `OwedRangeSettles_Defect_SweepDropsOwed` | `AnOwedRangeIsNeverDropped` violated |
 | `OwedRangeSettles_Defect_WithdrawInSpan` | `ExecutionRecoversACompleteSet` violated |
+| `PartialSpanReplacement` | no error, 45 states |
+| `PartialSpanReplacement_CanonicalKnows` | no error — today's guard in its own domain |
+| `PartialSpanReplacement_Defect_NoProvenancePastHorizon` | `AdvertisedMeansDeliverable` violated |
+| `PartialSpanReplacement_Defect_NoAdoption` | `EveryWithheldNameBecomesDeliverable` violated |
 
 The third one is worth reading closely, because it is what the retracted
 starvation claim turns into once the cause is modelled. The gate's self-healing
