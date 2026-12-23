@@ -104,7 +104,10 @@ func (b *blobSidecarService) DecodeGossipMessage(_ peer.ID, data []byte, version
 // ProcessMessage processes a blob sidecar message
 func (b *blobSidecarService) ProcessMessage(ctx context.Context, subnetId *uint64, msg *cltypes.BlobSidecar) error {
 	if b.test {
-		return b.verifyAndStoreBlobSidecar(ctx, msg, 0)
+		if err := b.verifyBlobSidecar(ctx, msg, 0); err != nil {
+			return err
+		}
+		return b.forkchoiceStore.AddPreverifiedBlobSidecar(msg)
 	}
 
 	header := msg.SignedBlockHeader.Header
@@ -170,18 +173,22 @@ func (b *blobSidecarService) ProcessMessage(ctx context.Context, subnetId *uint6
 		return errors.New("finalized checkpoint is not an ancestor of the sidecar's block")
 	}
 
-	if err := b.verifyAndStoreBlobSidecar(ctx, msg, parentHeader.Slot); err != nil {
+	if err := b.verifyBlobSidecar(ctx, msg, parentHeader.Slot); err != nil {
 		return err
 	}
-	// A concurrent copy may have been accepted during validation.
+	// A concurrent sidecar may have been accepted during validation.
 	if seen, _ := b.seenSidecar.ContainsOrAdd(seenKey, struct{}{}); seen {
 		return ErrIgnore
+	}
+	if err := b.forkchoiceStore.AddPreverifiedBlobSidecar(msg); err != nil {
+		b.seenSidecar.Remove(seenKey)
+		return err
 	}
 	b.emitters.Operation().SendBlobSidecar(msg)
 	return nil
 }
 
-func (b *blobSidecarService) verifyAndStoreBlobSidecar(ctx context.Context, msg *cltypes.BlobSidecar, parentSlot uint64) error {
+func (b *blobSidecarService) verifyBlobSidecar(ctx context.Context, msg *cltypes.BlobSidecar, parentSlot uint64) error {
 	kzgCtx := kzg.Ctx()
 
 	if !b.test && !cltypes.VerifyCommitmentInclusionProof(msg.KzgCommitment, msg.CommitmentInclusionProof, msg.Index,
@@ -210,7 +217,7 @@ func (b *blobSidecarService) verifyAndStoreBlobSidecar(ctx context.Context, msg 
 		}
 	}
 	monitor.ObserveBlobVerificationTime(start)
-	return b.forkchoiceStore.AddPreverifiedBlobSidecar(msg)
+	return nil
 }
 
 func (b *blobSidecarService) verifySidecarsSignature(header *cltypes.SignedBeaconBlockHeader) error {

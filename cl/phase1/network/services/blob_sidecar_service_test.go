@@ -19,6 +19,7 @@ package services
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -216,10 +217,14 @@ func TestBlobServiceSuccess(t *testing.T) {
 
 type blobProposerForkChoice struct {
 	*mock_services.ForkChoiceStorageMock
-	stored []*cltypes.BlobSidecar
+	stored   []*cltypes.BlobSidecar
+	storeErr error
 }
 
 func (f *blobProposerForkChoice) AddPreverifiedBlobSidecar(sidecar *cltypes.BlobSidecar) error {
+	if f.storeErr != nil {
+		return f.storeErr
+	}
 	f.stored = append(f.stored, sidecar)
 	return nil
 }
@@ -382,4 +387,31 @@ func TestBlobServiceIgnoresOnlyRepeatsOfAcceptedSidecar(t *testing.T) {
 	require.NoError(t, service.ProcessMessage(t.Context(), &subnet, sidecar))
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, sidecar), ErrIgnore)
 	require.Equal(t, []*cltypes.BlobSidecar{sidecar}, fc.stored)
+}
+
+func TestBlobServiceStoresOnlyOneOfConcurrentSidecars(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	subnet := uint64(0)
+	concurrent := *sidecar
+	expectedProposer := service.expectedProposer
+	service.expectedProposer = func(ctx context.Context, parentRoot common.Hash, parentSlot, slot uint64) (uint64, error) {
+		service.expectedProposer = expectedProposer
+		require.NoError(t, service.ProcessMessage(ctx, &subnet, &concurrent))
+		return expectedProposer(ctx, parentRoot, parentSlot, slot)
+	}
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, sidecar), ErrIgnore)
+	require.Len(t, fc.stored, 1)
+	require.Same(t, &concurrent, fc.stored[0])
+}
+
+func TestBlobServiceAcceptsSidecarAgainAfterFailedStore(t *testing.T) {
+	service, fc, sidecar := setupBlobProposerTest(t, clparams.DenebVersion, false)
+	subnet := uint64(0)
+	fc.storeErr = errors.New("store failed")
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, sidecar), fc.storeErr)
+
+	fc.storeErr = nil
+	require.NoError(t, service.ProcessMessage(t.Context(), &subnet, sidecar))
+	require.Len(t, fc.stored, 1)
 }
