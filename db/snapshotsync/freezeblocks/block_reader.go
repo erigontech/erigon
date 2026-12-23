@@ -32,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -886,7 +885,7 @@ func readStoredTxns(ctx context.Context, r *BlockReader, tx kv.Getter, hash comm
 				return nil, nil
 			}
 			fn := each(txCount)
-			return body, tx.ForAmount(kv.EthTx, hexutil.EncodeTs(firstTxId), txCount, func(_, stored []byte) error {
+			return body, rawdb.ForEachStoredTxn(tx, firstTxId, txCount, func(_ uint32, stored []byte) error {
 				return fn(stored)
 			})
 		},

@@ -827,116 +827,115 @@ var RawdbAppendCanonicalTxNums = Translation{
 	},
 }
 
-// RawdbReadRawBody is the recorded translation of 2 rules into
-// db/rawdb/accessors_chain.go, ReadRawBody.
+// RawdbForEachStoredTxn is the recorded translation of 2 rules into
+// db/rawdb/accessors_chain.go, ForEachStoredTxn.
 //
 // Rules carried:
 //   - Coordinates.assignedTo, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.walking_past_a_hole_reads_another_block, in spec/lean/Storage/Coordinates.lean
 //
-// The code is [github.com/erigontech/erigon/db/rawdb.ReadRawBody].
+// The code is [github.com/erigontech/erigon/db/rawdb.ForEachStoredTxn].
 //
-// Code hash 2ac013a5544b29d0; no test runs it.
-var RawdbReadRawBody = Translation{
+// Code hash 1f7bace1c53424c8; a test runs it.
+var RawdbForEachStoredTxn = Translation{
 	File:     "db/rawdb/accessors_chain.go",
-	Decl:     "ReadRawBody",
-	Hash:     "2ac013a5544b29d0",
-	Evidence: "untested",
+	Decl:     "ForEachStoredTxn",
+	Hash:     "1f7bace1c53424c8",
+	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_assignedTo,
 		Coordinates_walking_past_a_hole_reads_another_block,
 	},
 }
 
-// RawdbTruncateEthTxPastBlock is the recorded translation of 3 rules into
-// db/rawdb/accessors_chain.go, TruncateEthTxPastBlock.
+// RawdbTruncateEthTxToSurvivingBodies is the recorded translation of 6
+// rules into db/rawdb/accessors_chain.go, TruncateEthTxToSurvivingBodies.
 //
 // Rules carried:
 //   - Coordinates.a_dense_bound_is_short_by_the_orphaned_span, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.a_head_bound_falls_under_a_later_survivor, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.anchorAfter, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.denseEnd, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.freeAbove, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.the_surviving_bound_clears_every_span, in spec/lean/Storage/Coordinates.lean
 //
-// The code is [github.com/erigontech/erigon/db/rawdb.TruncateEthTxPastBlock].
+// The code is [github.com/erigontech/erigon/db/rawdb.TruncateEthTxToSurvivingBodies].
 //
-// Code hash b2705fb0951b560e; a test runs it.
-var RawdbTruncateEthTxPastBlock = Translation{
+// Code hash 0f1875e6ea20c5a1; a test runs it.
+var RawdbTruncateEthTxToSurvivingBodies = Translation{
 	File:     "db/rawdb/accessors_chain.go",
-	Decl:     "TruncateEthTxPastBlock",
-	Hash:     "b2705fb0951b560e",
+	Decl:     "TruncateEthTxToSurvivingBodies",
+	Hash:     "0f1875e6ea20c5a1",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_dense_bound_is_short_by_the_orphaned_span,
+		Coordinates_a_head_bound_falls_under_a_later_survivor,
 		Coordinates_anchorAfter,
 		Coordinates_denseEnd,
+		Coordinates_freeAbove,
+		Coordinates_the_surviving_bound_clears_every_span,
 	},
 }
 
-// RawdbWriteBody is the recorded translation of 4 rules into
+// RawdbWriteBody is the recorded translation of 7 rules into
 // db/rawdb/accessors_chain.go, WriteBody.
 //
 // Rules carried:
 //   - Coordinates.Assigned, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Published, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.Resupplied, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.an_identifier_does_not_survive_an_unwind, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.idOf, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.rows_before_the_body_is_the_only_safe_order, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.shortOfItsRows, in spec/lean/Storage/Coordinates.lean
 //
 // The code is [github.com/erigontech/erigon/db/rawdb.WriteBody].
 //
-// Code hash 11b01207b61e8011; a test runs it.
+// Code hash 9e66deffa12869c3; a test runs it.
 var RawdbWriteBody = Translation{
 	File:     "db/rawdb/accessors_chain.go",
 	Decl:     "WriteBody",
-	Hash:     "11b01207b61e8011",
+	Hash:     "9e66deffa12869c3",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_Assigned,
+		Coordinates_Published,
 		Coordinates_Resupplied,
 		Coordinates_an_identifier_does_not_survive_an_unwind,
 		Coordinates_idOf,
+		Coordinates_rows_before_the_body_is_the_only_safe_order,
+		Coordinates_shortOfItsRows,
 	},
 }
 
-// RawdbWriteRawBody is the recorded translation of 4 rules into
+// RawdbWriteRawBody is the recorded translation of 7 rules into
 // db/rawdb/accessors_chain.go, WriteRawBody.
 //
 // Rules carried:
 //   - Coordinates.Assigned, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.Published, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.Resupplied, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.an_identifier_does_not_survive_an_unwind, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.idOf, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.rows_before_the_body_is_the_only_safe_order, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.shortOfItsRows, in spec/lean/Storage/Coordinates.lean
 //
 // The code is [github.com/erigontech/erigon/db/rawdb.WriteRawBody].
 //
-// Code hash 96a095fd7629e077; a test runs it.
+// Code hash 1a4c057a3421468c; a test runs it.
 var RawdbWriteRawBody = Translation{
 	File:     "db/rawdb/accessors_chain.go",
 	Decl:     "WriteRawBody",
-	Hash:     "96a095fd7629e077",
+	Hash:     "1a4c057a3421468c",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_Assigned,
+		Coordinates_Published,
 		Coordinates_Resupplied,
 		Coordinates_an_identifier_does_not_survive_an_unwind,
 		Coordinates_idOf,
-	},
-}
-
-// RawdbCanonicalTransactions is the recorded translation of 2 rules into
-// db/rawdb/accessors_chain.go, canonicalTransactions.
-//
-// Rules carried:
-//   - Coordinates.assignedTo, in spec/lean/Storage/Coordinates.lean
-//   - Coordinates.walking_past_a_hole_reads_another_block, in spec/lean/Storage/Coordinates.lean
-//
-// Code hash a7db4008ba511e19; a test runs it.
-var RawdbCanonicalTransactions = Translation{
-	File:     "db/rawdb/accessors_chain.go",
-	Decl:     "canonicalTransactions",
-	Hash:     "a7db4008ba511e19",
-	Evidence: "exercised",
-	Rules: []Rule{
-		Coordinates_assignedTo,
-		Coordinates_walking_past_a_hole_reads_another_block,
+		Coordinates_rows_before_the_body_is_the_only_safe_order,
+		Coordinates_shortOfItsRows,
 	},
 }
 
@@ -1363,24 +1362,24 @@ var FilesetStalePastTip = Translation{
 	},
 }
 
-// FreezeblocksDumpTxs is the recorded translation of 2 rules into
-// db/snapshotsync/freezeblocks/block_snapshots.go, DumpTxs.
+// FreezeblocksDumpBodies is the recorded translation of 2 rules into
+// db/snapshotsync/freezeblocks/block_snapshots.go, DumpBodies.
 //
 // Rules carried:
-//   - Coordinates.assignedTo, in spec/lean/Storage/Coordinates.lean
-//   - Coordinates.walking_past_a_hole_reads_another_block, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.rebase, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.rebase_opens_each_body_where_the_last_ended, in spec/lean/Storage/Coordinates.lean
 //
-// The code is [github.com/erigontech/erigon/db/snapshotsync/freezeblocks.DumpTxs].
+// The code is [github.com/erigontech/erigon/db/snapshotsync/freezeblocks.DumpBodies].
 //
-// Code hash 0b53de42e3e36dac; a test runs it.
-var FreezeblocksDumpTxs = Translation{
+// Code hash cf85096af0afbdf1; a test runs it.
+var FreezeblocksDumpBodies = Translation{
 	File:     "db/snapshotsync/freezeblocks/block_snapshots.go",
-	Decl:     "DumpTxs",
-	Hash:     "0b53de42e3e36dac",
+	Decl:     "DumpBodies",
+	Hash:     "cf85096af0afbdf1",
 	Evidence: "exercised",
 	Rules: []Rule{
-		Coordinates_assignedTo,
-		Coordinates_walking_past_a_hole_reads_another_block,
+		Coordinates_rebase,
+		Coordinates_rebase_opens_each_body_where_the_last_ended,
 	},
 }
 
@@ -1565,6 +1564,27 @@ var SnapshotsyncValidateAdvertisement = Translation{
 		Lookup_placed,
 		Lookup_placing_is_idempotent,
 		Lookup_the_offer_does_not_depend_on_the_spelling,
+	},
+}
+
+// Snaptype2TxsAmountBasedOnBodiesSnapshots is the recorded translation of 2
+// rules into db/snaptype2/block_types.go, TxsAmountBasedOnBodiesSnapshots.
+//
+// Rules carried:
+//   - Coordinates.rebase, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.rebase_opens_each_body_where_the_last_ended, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/snaptype2.TxsAmountBasedOnBodiesSnapshots].
+//
+// Code hash 991d4a969d8700e4; a test runs it.
+var Snaptype2TxsAmountBasedOnBodiesSnapshots = Translation{
+	File:     "db/snaptype2/block_types.go",
+	Decl:     "TxsAmountBasedOnBodiesSnapshots",
+	Hash:     "991d4a969d8700e4",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_rebase,
+		Coordinates_rebase_opens_each_body_where_the_last_ended,
 	},
 }
 

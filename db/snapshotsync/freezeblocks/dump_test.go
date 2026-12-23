@@ -666,3 +666,68 @@ func TestDumpTxsPrefersCollectErrorOverCursorError(t *testing.T) {
 	require.ErrorContains(t, err, "block: 7")
 	require.Equal(t, 4, n)
 }
+
+// A body in the db carries the identifier span it was handed, which is not a
+// dense count: an unwound body keeps its span until it is removed, so the
+// canonical bodies written after it open above the hole it leaves. The
+// transactions segment addresses its entries as `txnID - baseTxnID`, so it has
+// no way to hold a hole, and the dump is where the two meet - it re-bases each
+// body on a running count of the transactions it actually writes.
+func TestDumpBodiesRebasesOverAnUnwoundGap(t *testing.T) {
+	t.Parallel()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+
+	// Block 2's body opened at 104 on the chain that was unwound; the body that
+	// replaced it was handed 110, and block 3 follows from there.
+	spans := []struct {
+		blockNum uint64
+		base     uint64
+		txCount  uint32
+	}{
+		{1, 100, 4},
+		{2, 110, 3},
+		{3, 113, 5},
+	}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, s := range spans {
+			hash := common.Hash{byte(s.blockNum)}
+			if err := rawdb.WriteCanonicalHash(tx, hash, s.blockNum); err != nil {
+				return err
+			}
+			if err := rawdb.WriteBodyForStorage(tx, hash, s.blockNum, &types.BodyForStorage{
+				BaseTxnID: types.BaseTxnID(s.base),
+				TxCount:   s.txCount,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	const firstTxNum = uint64(500)
+	var dumped []*types.BodyForStorage
+	lastTxNum, err := freezeblocks.DumpBodies(t.Context(), db, nil, 1, 4,
+		func(context.Context) uint64 { return firstTxNum },
+		func(v []byte) error {
+			body := new(types.BodyForStorage)
+			if err := rlp.DecodeBytes(v, body); err != nil {
+				return err
+			}
+			dumped = append(dumped, body)
+			return nil
+		}, 1, log.LvlError, log.New())
+	require.NoError(t, err)
+	require.Len(t, dumped, len(spans))
+
+	want := firstTxNum
+	var present int
+	for i, body := range dumped {
+		require.Equal(t, want, body.BaseTxnID.U64(), "body %d opens on the running count", i+1)
+		require.Equal(t, spans[i].txCount, body.TxCount)
+		want = body.BaseTxnID.LastSystemTx(body.TxCount) + 1
+		present += int(body.TxCount)
+	}
+	require.Equal(t, want, lastTxNum)
+	require.Equal(t, firstTxNum+uint64(present), lastTxNum,
+		"the segment spans exactly the transactions it holds, whatever the db's gaps")
+}

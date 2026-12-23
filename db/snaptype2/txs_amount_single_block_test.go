@@ -72,19 +72,15 @@ func TestTxsAmountForSingleBlockSegment(t *testing.T) {
 		"the count must cover the block's own transactions plus its system txn")
 }
 
-// The derived count is the identifier span, so it includes whatever a block
-// outside the canonical chain took. DumpTxs writes only the canonical bodies'
-// transactions, and nothing fills the hole an orphan leaves at a fork point, so
-// for a range straddling one the segment holds fewer entries than the count
-// says. block_types.go requires the two to be equal before it will build the
-// transactions index: the format assumes the canonical identifier space over a
-// retired range is gap-free.
-func TestTxsAmountCountsTheGapAnOrphanLeaves(t *testing.T) {
+// The count is read off the span the first and last body describe, so it only
+// equals the transactions present when the bodies are dense. A bodies segment
+// is dense because DumpBodies re-bases every body on a running count - see
+// TestDumpBodiesRebasesOverAnUnwoundGap. This pins what the count would mean if
+// that ever stopped holding: it would over-count by the hole, and the index
+// build would refuse the file rather than address its entries wrongly.
+func TestTxsAmountOverCountsAGapByItsWidth(t *testing.T) {
 	t.Parallel()
 
-	// Block 1 ends at 103. Block 2 would start at 104 on a chain that never
-	// forked; here an orphaned body took 104..106, so the canonical successor
-	// starts at 107.
 	first := &types.BodyForStorage{BaseTxnID: types.BaseTxnID(100), TxCount: 4}
 	second := &types.BodyForStorage{BaseTxnID: types.BaseTxnID(107), TxCount: 4}
 	bodies := []*types.BodyForStorage{first, second}
@@ -96,7 +92,6 @@ func TestTxsAmountCountsTheGapAnOrphanLeaves(t *testing.T) {
 	present := int(first.TxCount + second.TxCount)
 	gap := int(second.BaseTxnID.U64() - (first.BaseTxnID.LastSystemTx(first.TxCount) + 1))
 	require.Equal(t, present+gap, gotCount,
-		"the derived count exceeds the transactions present by the orphaned span")
-	require.Greater(t, gotCount, present,
-		"a range straddling a fork point cannot satisfy block_types.go's d.Count() == expectedCount")
+		"the derived count exceeds the transactions present by the width of the hole")
+	require.Greater(t, gotCount, present)
 }

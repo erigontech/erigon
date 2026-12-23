@@ -74,7 +74,7 @@ func truncBodyEnd(t *testing.T, tx kv.Tx, blockNum uint64) uint64 {
 
 // Both halves are one job: the rows above the surviving chain go, and the
 // assignment point comes back to the first identifier the chain leaves free.
-func TestTruncateEthTxPastBlockRestoresTheAnchor(t *testing.T) {
+func TestTruncateEthTxRestoresTheAssignmentPoint(t *testing.T) {
 	t.Parallel()
 	_, tx := mdbxtest.NewTestTx(t)
 	ctx := context.Background()
@@ -87,7 +87,7 @@ func TestTruncateEthTxPastBlockRestoresTheAnchor(t *testing.T) {
 	want := truncBodyEnd(t, tx, toBlock)
 
 	require.NoError(t, rawdb.TruncateBlocks(ctx, tx, toBlock+1))
-	require.NoError(t, rawdb.TruncateEthTxPastBlock(ctx, tx, toBlock))
+	require.NoError(t, rawdb.TruncateEthTxToSurvivingBodies(ctx, tx))
 
 	got, err := tx.ReadSequence(kv.EthTx)
 	require.NoError(t, err)
@@ -111,7 +111,7 @@ func TestABlockWrittenAfterAnUnwindContinuesTheChainsTxnIDs(t *testing.T) {
 	want := truncBodyEnd(t, tx, toBlock)
 
 	require.NoError(t, rawdb.TruncateBlocks(ctx, tx, toBlock+1))
-	require.NoError(t, rawdb.TruncateEthTxPastBlock(ctx, tx, toBlock))
+	require.NoError(t, rawdb.TruncateEthTxToSurvivingBodies(ctx, tx))
 	truncSeedBlock(t, tx, 6)
 
 	require.Equal(t, want+1, truncBody(t, tx, 6).BaseTxnID.U64(),
@@ -120,7 +120,7 @@ func TestABlockWrittenAfterAnUnwindContinuesTheChainsTxnIDs(t *testing.T) {
 
 // A bound taken from the txNums falls under every row once a body has held
 // identifiers the canonical chain stopped counting. The body is the authority.
-func TestTruncateEthTxPastBlockBoundsByTheBodyNotTheTxNums(t *testing.T) {
+func TestTruncateEthTxBoundsByTheBodiesNotTheTxNums(t *testing.T) {
 	t.Parallel()
 	_, tx := mdbxtest.NewTestTx(t)
 	ctx := context.Background()
@@ -144,9 +144,67 @@ func TestTruncateEthTxPastBlockBoundsByTheBodyNotTheTxNums(t *testing.T) {
 		"the identifiers sit above the txNums once the two have come apart")
 
 	require.NoError(t, rawdb.TruncateBlocks(ctx, tx, toBlock+1))
-	require.NoError(t, rawdb.TruncateEthTxPastBlock(ctx, tx, toBlock))
+	require.NoError(t, rawdb.TruncateEthTxToSurvivingBodies(ctx, tx))
 
 	txns, err := rawdb.CanonicalTransactions(tx, 1001, 1)
 	require.NoError(t, err, "block 1's transaction must survive a truncate bounded by the body")
 	require.Len(t, txns, 1)
+}
+
+func truncSideHash(n uint64) common.Hash {
+	var h common.Hash
+	h[0], h[1] = 0x5d, byte(n)
+	return h
+}
+
+// Seeds a block at blockNum that never becomes canonical, taking a fresh span
+// of identifiers the way a competing body written late does.
+func truncSeedSideBlock(t *testing.T, tx kv.RwTx, blockNum uint64) *types.BodyForStorage {
+	t.Helper()
+	hash := truncSideHash(blockNum)
+	require.NoError(t, rawdb.WriteHeaderNumber(tx, hash, blockNum))
+	require.NoError(t, rawdb.WriteBody(tx, hash, blockNum, &types.Body{
+		Transactions: []types.Transaction{
+			types.NewTransaction(blockNum, common.HexToAddress("0x5678"), uint256.NewInt(2), 21_000, uint256.NewInt(1_000_000_000), nil),
+		},
+	}))
+	headerKey := make([]byte, 8+length.Hash)
+	binary.BigEndian.PutUint64(headerKey[:8], blockNum)
+	copy(headerKey[8:], hash[:])
+	require.NoError(t, tx.Put(kv.Headers, headerKey, []byte{0x80}))
+	body, err := rawdb.ReadBodyForStorageByKey(tx, dbutils.BlockBodyKey(blockNum, hash))
+	require.NoError(t, err)
+	require.NotNil(t, body)
+	return body
+}
+
+// A body below the unwind target can hold identifiers above the target's,
+// because the span a body gets follows the order it was written and not its
+// height. The bound must come from every body that survives, or the rollback
+// hands the next block identifiers a live body already owns.
+func TestTruncateEthTxKeepsASurvivingBodyBelowTheTarget(t *testing.T) {
+	t.Parallel()
+	_, tx := mdbxtest.NewTestTx(t)
+	ctx := context.Background()
+
+	const toBlock = uint64(5)
+	require.NoError(t, tx.ResetSequence(kv.EthTx, 1000))
+	for n := uint64(1); n <= 10; n++ {
+		truncSeedBlock(t, tx, n)
+	}
+	side := truncSeedSideBlock(t, tx, 3)
+	require.Greater(t, side.BaseTxnID.U64(), truncBodyEnd(t, tx, toBlock),
+		"the side body must sit above the target's span for this to test anything")
+
+	require.NoError(t, rawdb.TruncateBlocks(ctx, tx, toBlock+1))
+	require.NoError(t, rawdb.TruncateEthTxToSurvivingBodies(ctx, tx))
+
+	txns, err := rawdb.CanonicalTransactions(tx, side.BaseTxnID.First(), 1)
+	require.NoError(t, err, "a surviving body keeps its transactions")
+	require.Len(t, txns, 1)
+
+	got, err := tx.ReadSequence(kv.EthTx)
+	require.NoError(t, err)
+	require.Greater(t, got, side.BaseTxnID.LastSystemTx(side.TxCount),
+		"the next block must not be handed identifiers a surviving body owns")
 }

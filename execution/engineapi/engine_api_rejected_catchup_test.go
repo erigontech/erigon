@@ -121,7 +121,9 @@ func TestEngineApiRejectedCatchupRestarts(t *testing.T) {
 				canonical, err := rawdb.ReadCanonicalHash(tx, block.NumberU64())
 				require.NoError(t, err)
 				require.Zero(t, canonical, "canonical marker at height %d", block.NumberU64())
-				require.NotNil(t, rawdb.ReadBlock(tx, block.Hash(), block.NumberU64()), "downloaded block %d must remain readable by hash", block.NumberU64())
+				readBack, err := rawdb.ReadBlock(tx, block.Hash(), block.NumberU64())
+				require.NoError(t, err)
+				require.NotNil(t, readBack, "downloaded block %d must remain readable by hash", block.NumberU64())
 			}
 			lastBlock, _, err := rawdbv3.TxNums.Last(tx)
 			require.NoError(t, err)

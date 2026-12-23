@@ -772,4 +772,75 @@ theorem walking_past_a_hole_reads_another_block
   simp [assignedTo, anchorAfter, hseq]
 
 
+/-- The dump's re-basing: each body is opened on a running count of the
+    transactions written before it, and the span it carried in the db is
+    discarded. -/
+def rebase (at0 : Nat) : List Assigned → List Assigned
+  | [] => []
+  | x :: xs => { base := at0, count := x.count } :: rebase (at0 + x.count) xs
+
+/-- **Re-basing closes every hole.** A segment addresses its entries as
+    `identifier - base`, so it has no way to hold one. Each re-based body opens
+    exactly where the one before it ends, whatever spans the db handed out, so a
+    segment spans exactly the transactions it holds and the db is free to stay
+    sparse. -/
+theorem rebase_opens_each_body_where_the_last_ended (at0 : Nat) (x : Assigned) (xs : List Assigned) :
+    rebase at0 (x :: xs) = { base := at0, count := x.count } :: rebase (anchorAfter { base := at0, count := x.count }) xs := by
+  simp [rebase, anchorAfter]
+
+/-- The first identifier no body in a set holds. -/
+def freeAbove : List Assigned → Nat
+  | [] => 0
+  | x :: xs => max (anchorAfter x) (freeAbove xs)
+
+/-- **A bound has to clear every body that survives, not just the new head.** A
+    span follows the order its body was written and not its height, so a body at
+    or below the head can hold identifiers above the head's. Bounding by the
+    head drops that body's rows and then hands the same identifiers out again,
+    which is the one way two live bodies come to claim one identifier -
+    allocation alone cannot, because it only rises. -/
+theorem a_head_bound_falls_under_a_later_survivor
+    (head survivor : Assigned)
+    (hholds : 0 < survivor.count)
+    (hlate : anchorAfter head ≤ survivor.base) :
+    anchorAfter head < anchorAfter survivor := by
+  simp only [anchorAfter] at *
+  omega
+
+/-- **The bound taken over the survivors clears all of them.** -/
+theorem the_surviving_bound_clears_every_span (xs : List Assigned) :
+    ∀ x ∈ xs, anchorAfter x ≤ freeAbove xs := by
+  intro x hx
+  induction xs with
+  | nil => cases hx
+  | cons y ys ih =>
+    simp only [freeAbove]
+    cases List.mem_cons.mp hx with
+    | inl h => subst h; omega
+    | inr h => have := ih h; omega
+
+/-- What a reader of a half-written block can see. -/
+structure Published where
+  body : Bool
+  rows : Bool
+  deriving DecidableEq
+
+/-- A body that names rows nothing holds. -/
+def shortOfItsRows (p : Published) : Bool := p.body && !p.rows
+
+/-- **The rows are published before the body that names them.** Within one write
+    transaction the order is invisible; the insertion overlay is read while it is
+    being written, and there it is not. Writing the rows first makes the state in
+    between "a block that is not there yet", which a reader already handles,
+    instead of "a block short of its transactions", which it cannot tell from a
+    real one. -/
+theorem rows_before_the_body_is_the_only_safe_order :
+    (∀ p ∈ [Published.mk false false, Published.mk false true, Published.mk true true],
+        shortOfItsRows p = false)
+    ∧ (∃ p ∈ [Published.mk false false, Published.mk true false, Published.mk true true],
+        shortOfItsRows p = true) := by
+  constructor
+  · decide
+  · exact ⟨Published.mk true false, by decide, by decide⟩
+
 end Storage

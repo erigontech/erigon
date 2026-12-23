@@ -1295,7 +1295,8 @@ func TestReadBlockDoesNotLoadBlockAccessList(t *testing.T) {
 	require.NoError(t, rawdb.WriteBlockAccessListBytes(tx, block.Hash(), block.NumberU64(), []byte{0xff}))
 
 	getter := &blockAccessListTrackingGetter{Getter: tx}
-	readBlock := rawdb.ReadBlock(getter, block.Hash(), block.NumberU64())
+	readBlock, err := rawdb.ReadBlock(getter, block.Hash(), block.NumberU64())
+	require.NoError(t, err)
 	require.NotNil(t, readBlock)
 	require.False(t, getter.read)
 	require.Nil(t, readBlock.BlockAccessList())

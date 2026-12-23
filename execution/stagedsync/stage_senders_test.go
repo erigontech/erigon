@@ -192,9 +192,10 @@ func TestSenders(t *testing.T) {
 		txs, err = rawdb.CanonicalTransactions(tx, 7, 3)
 		require.NoError(err)
 		assert.Len(t, txs, 3)
-		txs, err = rawdb.CanonicalTransactions(tx, 7, 1024)
-		require.NoError(err)
-		assert.Len(t, txs, 3)
+		// Asking for more rows than the block has is asking for the rows above
+		// it, so it is refused rather than served short.
+		_, err = rawdb.CanonicalTransactions(tx, 7, 1024)
+		require.ErrorIs(err, rawdb.ErrTxnRangeDisplaced)
 	}
 }
 

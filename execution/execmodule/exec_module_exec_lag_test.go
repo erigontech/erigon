@@ -93,7 +93,9 @@ func TestPurgeBadBlockPreservesUnexecutedCanonicalBlocks(t *testing.T) {
 			require.NotNil(t, stored)
 			require.Equal(t, block.Hash(), stored.Hash())
 		}
-		require.Nil(t, rawdb.ReadBlock(tx, sibling.Hash(), sibling.NumberU64()))
+		siblingBlock, err := rawdb.ReadBlock(tx, sibling.Hash(), sibling.NumberU64())
+		require.NoError(t, err)
+		require.Nil(t, siblingBlock)
 		return nil
 	}))
 }

@@ -107,11 +107,9 @@ func (p *Provider) unwindDBPastBlock(ctx context.Context, tx kv.TemporalRwTx, to
 
 	// TruncateBlocks misses rows whose owning header has already gone, and it
 	// does not touch the sequence. Both are this call's to settle: it is the
-	// unwind that knows where the surviving chain ends.
-	if p.Aggregator != nil {
-		if err := rawdb.TruncateEthTxPastBlock(ctx, tx, toBlock); err != nil {
-			return fmt.Errorf("TruncateEthTxPastBlock(%d): %w", toBlock, err)
-		}
+	// unwind that knows what survives.
+	if err := rawdb.TruncateEthTxToSurvivingBodies(ctx, tx); err != nil {
+		return fmt.Errorf("TruncateEthTxToSurvivingBodies: %w", err)
 	}
 
 	// kv.HeaderTD is intentionally NOT truncated. TD records are

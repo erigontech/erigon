@@ -1380,25 +1380,13 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 			return false, err
 		}
 
-		binary.BigEndian.PutUint64(numBuf, body.BaseTxnID.First())
-
 		collected := -1
 		collectorLock := sync.Mutex{}
 		collections := sync.NewCond(&collectorLock)
 		failed := false
-		var j int
 
-		cursorErr := tx.ForAmount(kv.EthTx, numBuf, body.TxCount-2, func(tk, tv []byte) error {
-			tx := j
-			j++
-			// The walk is positioned by a seek, so a body whose rows are gone
-			// would otherwise be dumped with whichever transactions survive
-			// above the hole - and a segment keeps them.
-			if want := body.BaseTxnID.At(tx); len(tk) < 8 || binary.BigEndian.Uint64(tk) != want {
-				failed = true
-				return fmt.Errorf("%w: block %d asked for txnID %d, got %x", rawdb.ErrTxnRangeDisplaced, blockNum, want, tk)
-			}
-
+		cursorErr := rawdb.ForEachStoredTxn(tx, body.BaseTxnID.First(), body.TxCount-2, func(i uint32, tv []byte) error {
+			tx := int(i)
 			parsers.Go(func() error {
 				valueBuf, err := parse(tv, valueBufs[tx%workers], senders, tx)
 				collectorLock.Lock()
@@ -1431,7 +1419,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 			return false, fmt.Errorf("ForAmount parser: %w", err)
 		}
 		if cursorErr != nil {
-			return false, fmt.Errorf("ForAmount: %w, block: %d", cursorErr, blockNum)
+			return false, fmt.Errorf("%w, block: %d", cursorErr, blockNum)
 		}
 
 		if err := addSystemTx(tx, types.BaseTxnID(body.BaseTxnID.LastSystemTx(body.TxCount))); err != nil {

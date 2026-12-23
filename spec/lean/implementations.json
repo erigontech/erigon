@@ -385,23 +385,26 @@
   },
   {
     "file": "db/rawdb/accessors_chain.go",
-    "decl": "ReadRawBody",
+    "decl": "ForEachStoredTxn",
     "rules": [
       "Coordinates.assignedTo",
       "Coordinates.walking_past_a_hole_reads_another_block"
     ],
-    "hash": "2ac013a5544b29d0",
-    "evidence": "untested"
+    "hash": "1f7bace1c53424c8",
+    "evidence": "exercised"
   },
   {
     "file": "db/rawdb/accessors_chain.go",
-    "decl": "TruncateEthTxPastBlock",
+    "decl": "TruncateEthTxToSurvivingBodies",
     "rules": [
       "Coordinates.a_dense_bound_is_short_by_the_orphaned_span",
+      "Coordinates.a_head_bound_falls_under_a_later_survivor",
       "Coordinates.anchorAfter",
-      "Coordinates.denseEnd"
+      "Coordinates.denseEnd",
+      "Coordinates.freeAbove",
+      "Coordinates.the_surviving_bound_clears_every_span"
     ],
-    "hash": "b2705fb0951b560e",
+    "hash": "0f1875e6ea20c5a1",
     "evidence": "exercised"
   },
   {
@@ -409,11 +412,14 @@
     "decl": "WriteBody",
     "rules": [
       "Coordinates.Assigned",
+      "Coordinates.Published",
       "Coordinates.Resupplied",
       "Coordinates.an_identifier_does_not_survive_an_unwind",
-      "Coordinates.idOf"
+      "Coordinates.idOf",
+      "Coordinates.rows_before_the_body_is_the_only_safe_order",
+      "Coordinates.shortOfItsRows"
     ],
-    "hash": "11b01207b61e8011",
+    "hash": "9e66deffa12869c3",
     "evidence": "exercised"
   },
   {
@@ -421,21 +427,14 @@
     "decl": "WriteRawBody",
     "rules": [
       "Coordinates.Assigned",
+      "Coordinates.Published",
       "Coordinates.Resupplied",
       "Coordinates.an_identifier_does_not_survive_an_unwind",
-      "Coordinates.idOf"
+      "Coordinates.idOf",
+      "Coordinates.rows_before_the_body_is_the_only_safe_order",
+      "Coordinates.shortOfItsRows"
     ],
-    "hash": "96a095fd7629e077",
-    "evidence": "exercised"
-  },
-  {
-    "file": "db/rawdb/accessors_chain.go",
-    "decl": "canonicalTransactions",
-    "rules": [
-      "Coordinates.assignedTo",
-      "Coordinates.walking_past_a_hole_reads_another_block"
-    ],
-    "hash": "a7db4008ba511e19",
+    "hash": "1a4c057a3421468c",
     "evidence": "exercised"
   },
   {
@@ -645,12 +644,12 @@
   },
   {
     "file": "db/snapshotsync/freezeblocks/block_snapshots.go",
-    "decl": "DumpTxs",
+    "decl": "DumpBodies",
     "rules": [
-      "Coordinates.assignedTo",
-      "Coordinates.walking_past_a_hole_reads_another_block"
+      "Coordinates.rebase",
+      "Coordinates.rebase_opens_each_body_where_the_last_ended"
     ],
-    "hash": "0b53de42e3e36dac",
+    "hash": "cf85096af0afbdf1",
     "evidence": "exercised"
   },
   {
@@ -743,6 +742,16 @@
       "Lookup.the_offer_does_not_depend_on_the_spelling"
     ],
     "hash": "e6c15ab9890e174d",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/snaptype2/block_types.go",
+    "decl": "TxsAmountBasedOnBodiesSnapshots",
+    "rules": [
+      "Coordinates.rebase",
+      "Coordinates.rebase_opens_each_body_where_the_last_ended"
+    ],
+    "hash": "991d4a969d8700e4",
     "evidence": "exercised"
   },
   {

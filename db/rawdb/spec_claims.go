@@ -33,29 +33,32 @@ import (
 
 // The rules claimed here, as the spec declares them.
 var _ = traced.Coordinates_Assigned
+var _ = traced.Coordinates_Published
 var _ = traced.Coordinates_Resupplied
 var _ = traced.Coordinates_a_dense_bound_is_short_by_the_orphaned_span
+var _ = traced.Coordinates_a_head_bound_falls_under_a_later_survivor
 var _ = traced.Coordinates_an_identifier_does_not_survive_an_unwind
 var _ = traced.Coordinates_anchorAfter
 var _ = traced.Coordinates_assignedTo
 var _ = traced.Coordinates_denseEnd
+var _ = traced.Coordinates_freeAbove
 var _ = traced.Coordinates_idOf
+var _ = traced.Coordinates_rows_before_the_body_is_the_only_safe_order
+var _ = traced.Coordinates_shortOfItsRows
+var _ = traced.Coordinates_the_surviving_bound_clears_every_span
 var _ = traced.Coordinates_walking_past_a_hole_reads_another_block
 
 // Coordinates.a_dense_bound_is_short_by_the_orphaned_span, Coordinates.anchorAfter, Coordinates.denseEnd
 var _ = AppendCanonicalTxNums
 
 // Coordinates.assignedTo, Coordinates.walking_past_a_hole_reads_another_block
-var _ = ReadRawBody
+var _ = ForEachStoredTxn
 
-// Coordinates.a_dense_bound_is_short_by_the_orphaned_span, Coordinates.anchorAfter, Coordinates.denseEnd
-var _ = TruncateEthTxPastBlock
+// Coordinates.a_dense_bound_is_short_by_the_orphaned_span, Coordinates.a_head_bound_falls_under_a_later_survivor, Coordinates.anchorAfter, Coordinates.denseEnd, Coordinates.freeAbove, Coordinates.the_surviving_bound_clears_every_span
+var _ = TruncateEthTxToSurvivingBodies
 
-// Coordinates.Assigned, Coordinates.Resupplied, Coordinates.an_identifier_does_not_survive_an_unwind, Coordinates.idOf
+// Coordinates.Assigned, Coordinates.Published, Coordinates.Resupplied, Coordinates.an_identifier_does_not_survive_an_unwind, Coordinates.idOf, Coordinates.rows_before_the_body_is_the_only_safe_order, Coordinates.shortOfItsRows
 var _ = WriteBody
 
-// Coordinates.Assigned, Coordinates.Resupplied, Coordinates.an_identifier_does_not_survive_an_unwind, Coordinates.idOf
+// Coordinates.Assigned, Coordinates.Published, Coordinates.Resupplied, Coordinates.an_identifier_does_not_survive_an_unwind, Coordinates.idOf, Coordinates.rows_before_the_body_is_the_only_safe_order, Coordinates.shortOfItsRows
 var _ = WriteRawBody
-
-// Coordinates.assignedTo, Coordinates.walking_past_a_hole_reads_another_block
-var _ = canonicalTransactions

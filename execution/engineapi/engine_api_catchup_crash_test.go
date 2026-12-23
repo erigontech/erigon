@@ -327,7 +327,8 @@ func readCrashRecoveryBlocks(t *testing.T, db kv.TemporalRoDB, payloads []*engin
 
 func readCrashRecoveryBlock(t *testing.T, tx kv.Tx, hash common.Hash, number uint64) crashRecoveryBlock {
 	t.Helper()
-	block := rawdb.ReadBlock(tx, hash, number)
+	block, err := rawdb.ReadBlock(tx, hash, number)
+	require.NoError(t, err)
 	require.NotNilf(t, block, "missing durable block %d (%s)", number, hash)
 	require.NotNilf(t, block.BlockAccessListHash(), "block %d must use Amsterdam", number)
 	encoded, err := rlp.EncodeToBytes(block)

@@ -32,12 +32,12 @@ import (
 )
 
 // The rules claimed here, as the spec declares them.
-var _ = traced.Coordinates_assignedTo
-var _ = traced.Coordinates_walking_past_a_hole_reads_another_block
+var _ = traced.Coordinates_rebase
+var _ = traced.Coordinates_rebase_opens_each_body_where_the_last_ended
 var _ = traced.Ownership_builder_may_not_establish_published
 
-// Coordinates.assignedTo, Coordinates.walking_past_a_hole_reads_another_block
-var _ = DumpTxs
+// Coordinates.rebase, Coordinates.rebase_opens_each_body_where_the_last_ended
+var _ = DumpBodies
 
 // Ownership.builder_may_not_establish_published
 var _ = dumpRange

@@ -293,17 +293,46 @@ Nothing re-establishes it afterwards. An unwind to a target above the files
 leaves the db on the far side of that gate, and leaves it there on every later
 start. Code that wants the two to agree has to check, not assume.
 
-### A bound on identifiers comes from the body that owns them
+### The files are dense, the db is not
 
-The gap between the two answers for "where does the chain end" is exactly the
-span of every orphan below the block. A bound taken from the dense counter
-therefore falls under rows the surviving chain owns, and truncating the table at
-it removes live data — the more so the deeper the unwinds have been, which is
-why a short reorg history hides it.
+A transactions segment addresses its entries as `txnID - baseTxnID`, so it has
+no way to hold a hole. `DumpBodies` is where the two spaces meet: it re-bases
+every body on a running count of the transactions it writes, which is the dense
+canonical count, and discards the span the body carried in the db. A segment is
+therefore dense whatever the db's history of unwinds, and the index build's
+`d.Count() == expectedCount` check is that density enforced rather than an
+assumption about the db.
+
+This is what lets the db stay sparse. A body keeps the span it was handed for as
+long as it exists, and the canonical bodies written after an unwind open above
+the hole; nothing repairs that, and nothing needs to.
+
+### A bound on identifiers comes from every body that survives
+
+A span follows the order a body was written and not its height, so a body at or
+below the new head can own identifiers above the head's — one that lost a race
+for its height, or one whose own header has already gone. A bound taken from the
+head therefore cuts under live rows, and a sequence put back there hands the
+same identifiers out a second time.
+
+The bound is the highest span any surviving body holds. That is also the only
+bound that needs no special case for a head with no body in the db, which a
+target below the retirement horizon has.
+
+Two invariants hold the table together, and the second is what the first rests
+on: no two live bodies' spans overlap, and the sequence never sits below the top
+of any live span. Allocation alone maintains both, because it only ever rises.
+Rolling the sequence back is the one operation that can break them.
+
+A bound taken from the dense counter is wrong for a different reason, and more
+sharply: the gap between the two counters is the span of every body the
+canonical chain has stopped counting, so that bound falls under live rows by
+exactly that much — the more so the deeper the unwinds have been, which is why a
+short reorg history hides it.
 
 The body's range is also the only description of which rows are a block's own,
-which is how the orphans are reclaimed without any counter being consulted: a
-prune walks every body at a height, canonical or not, and deletes each one's
+which is how orphans are reclaimed without any counter being consulted: a prune
+walks every body at a height, canonical or not, and deletes each one's
 identifiers along with it. Whoever removes a body owns its identifiers.
 
 ### Why the bodies are kept
@@ -316,11 +345,13 @@ consensus layer supplying the blocks again. A deep unwind gives that up and has
 to have the gap bridged; a shallow one does not, and that difference is the only
 reason the two depths treat the blocks differently.
 
-Removing the bodies earlier would not close the gap between the counters in any
-case: the hole is in the allocation, not in the rows. Only rolling the sequence
-back does that, and rolling it back is sound only once everything above the new
-end has gone — so the deletion and the rollback are one decision, taken together
-or not at all.
+Nothing downstream requires them to go. The segments are dense because the dump
+re-bases, so a sparse db retires cleanly, and every read of a db block follows
+that block's own span. Removing the bodies earlier would not close the gap
+between the counters in any case: the hole is in the allocation, not in the
+rows. Only rolling the sequence back does that, and rolling it back is sound
+only once nothing that survives holds a span above where it lands — so the
+deletion and the rollback are one decision, taken together or not at all.
 
 ### An identifier does not survive an unwind
 
@@ -337,8 +368,22 @@ A read that positions itself by seeking to the first identifier it wants cannot
 tell "they are gone" from "here they are". It lands on the first identifier that
 survives above the hole and walks forward, returning a full count of some other
 block's transactions — the right number of the wrong rows, which no length check
-catches. The identifiers a read returns have to be the ones it asked for, or the
-absence has to be reported as an absence.
+catches. Nor is a short answer a short block: every such read asks for a count
+the body states, so fewer rows than asked for is a fault and not a smaller
+block. The identifiers a read returns have to be the ones it asked for, all of
+them, or the absence has to be reported as an absence.
+
+Reporting it is only half of it. A body that cannot be read is not a body that
+is not there, and a reader that collapses the two lets a caller treat a fault as
+a block it may supply again.
+
+### A body is published after the rows it names
+
+A body states the span it owns, so until its rows are there the body describes
+transactions nothing holds. Within one write transaction the order of the two is
+invisible; the insertion overlay is read while it is being written, and there it
+is not. The rows go in first, which makes the intermediate state "a block that
+is not there yet" rather than "a block short of its transactions".
 
 ## What this is for
 
