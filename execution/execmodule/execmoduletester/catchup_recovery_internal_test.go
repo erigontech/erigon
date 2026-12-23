@@ -22,6 +22,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -334,6 +335,230 @@ func TestForkchoiceRetriesAfterIncompleteExecution(t *testing.T) {
 			require.Equal(t, head.Hash(), result.LatestValidHash)
 		})
 	}
+}
+
+// timedOutForkchoice gives up on the update while the Finish stage is still running, then waits for it.
+// The first run of the stage fails with stageErr; later runs succeed.
+func timedOutForkchoice(t *testing.T, m *ExecModuleTester, head common.Hash, stageErr error) (runs *int, reported *[]execmodule.ForkChoiceResult) {
+	t.Helper()
+	runs, reported = new(int), new([]execmodule.ForkChoiceResult)
+	release := make(chan struct{})
+	m.posStagedSync.MockExecFunc(stages.Finish, func(_ bool, s *stagedsync.StageState, _ stagedsync.Unwinder, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+		*runs++
+		if *runs == 1 {
+			<-release
+			return stageErr
+		}
+		return stagedsync.FinishForward(s, tx, stagedsync.StageFinishCfg())
+	})
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now())
+	defer cancel()
+	result, err := m.ExecModule.UpdateForkChoice(ctx, head, common.Hash{}, common.Hash{}, func(r execmodule.ForkChoiceResult) {
+		*reported = append(*reported, r)
+	})
+	close(release)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusBusy, result.Status)
+	require.True(t, result.UpdateInProgress)
+	m.ExecModule.WaitIdle(t.Context())
+	return runs, reported
+}
+
+func TestForkchoiceKeepsExecutionRejectionAfterTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		failed int
+	}{
+		{name: "rejected head", failed: 1},
+		{name: "rejected ancestor of the head", failed: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m := New(t)
+			chain, err := m.GenerateChain(3, nil)
+			require.NoError(t, err)
+			failed, head, child := chain.Blocks[tc.failed], chain.Blocks[1], chain.Blocks[2]
+			requireBlocksInserted(t, m, chain.Blocks[:2]...)
+
+			runs, reported := timedOutForkchoice(t, m, head.Hash(),
+				&stagedsync.RejectedBlockError{Number: failed.NumberU64(), Hash: failed.Hash(), Err: rules.ErrInvalidBlock})
+			require.Len(t, *reported, 1)
+			rejection := (*reported)[0]
+			require.Equal(t, execmodule.ExecutionStatusBadBlock, rejection.Status)
+			require.Contains(t, rejection.ValidationError, rules.ErrInvalidBlock.Error())
+			require.Equal(t, &execmodule.RejectedHeaders{
+				Hashes: []common.Hash{failed.Hash()}, ParentHash: failed.ParentHash(),
+			}, rejection.RejectedHeaders)
+
+			requireBlocksInserted(t, m, child)
+			badHeader := failed.Header()
+			badHeader.Root = common.Hash{1}
+			badSibling := failed.WithSeal(badHeader)
+			requireBlocksInserted(t, m, badSibling)
+			validation, err := m.ValidateChain(ctx, badSibling)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusBadBlock, validation.ValidationStatus)
+			for _, block := range []*types.Block{head, failed, child} {
+				result, err := m.ExecModule.UpdateForkChoice(ctx, block.Hash(), common.Hash{}, common.Hash{}, func(execmodule.ForkChoiceResult) {
+					t.Errorf("block %d: a remembered rejection was reported again", block.NumberU64())
+				})
+				require.NoError(t, err)
+				require.Equal(t, rejection, result, "block %d", block.NumberU64())
+				m.ExecModule.WaitIdle(ctx)
+			}
+			require.Equal(t, 1, *runs, "a remembered rejection must not run the pipeline")
+
+			header := failed.Header()
+			header.Extra = []byte("sibling")
+			sibling := failed.WithSeal(header)
+			insertAndSwitchTo(t, m, []*types.Block{sibling})
+		})
+	}
+}
+
+// ValidateChain records only the validated tip, but it proves every ancestor valid too.
+func TestForkchoiceAcceptsValidatedDescendantOfRejectedBlock(t *testing.T) {
+	// Block 1 of the chain 1-2-3 is rejected; head, validate and then are indexes into it.
+	for _, tc := range []struct {
+		name     string
+		head     int
+		validate int
+		then     []int
+	}{
+		{name: "rejected block itself", head: 1, validate: 0, then: []int{1}},
+		{name: "requested head", head: 1, validate: 1, then: []int{1, 0}},
+		{name: "new child of the requested head", head: 1, validate: 2, then: []int{2, 0}},
+		{name: "ancestor of the requested head", head: 2, validate: 1, then: []int{2}},
+		{name: "requested head, then the rejected block", head: 2, validate: 2, then: []int{0}},
+		{name: "requested head, then its parent", head: 2, validate: 2, then: []int{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m := New(t)
+			chain, err := m.GenerateChain(3, nil)
+			require.NoError(t, err)
+			failed := chain.Blocks[0]
+			requireBlocksInserted(t, m, chain.Blocks[:tc.head+1]...)
+			timedOutForkchoice(t, m, chain.Blocks[tc.head].Hash(),
+				&stagedsync.RejectedBlockError{Number: failed.NumberU64(), Hash: failed.Hash(), Err: rules.ErrInvalidBlock})
+			requireBlocksInserted(t, m, chain.Blocks...)
+
+			validation, err := m.ValidateChain(ctx, chain.Blocks[tc.validate])
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus)
+
+			for _, i := range tc.then {
+				block := chain.Blocks[i]
+				result, err := m.UpdateForkChoice(ctx, block.Header())
+				require.NoError(t, err)
+				require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status, "block %d: %s", block.NumberU64(), result.ValidationError)
+				require.Equal(t, block.Hash(), result.LatestValidHash)
+				m.ExecModule.WaitIdle(ctx)
+			}
+		})
+	}
+}
+
+func TestForkchoiceRetriesBlockValidatedBeforeItsRejection(t *testing.T) {
+	// Block 1 of the chain 1-2-3 is rejected; validate is an index into it.
+	for _, tc := range []struct {
+		name     string
+		validate int
+		reports  int
+	}{
+		// Reporting a validated block would make the engine API reject it for good.
+		{name: "failed block validated", validate: 0, reports: 0},
+		{name: "descendant of the failed block validated", validate: 1, reports: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m := New(t)
+			chain, err := m.GenerateChain(3, nil)
+			require.NoError(t, err)
+			requireBlocksInserted(t, m, chain.Blocks...)
+			failed, head := chain.Blocks[0], chain.TopBlock
+			validation, err := m.ValidateChain(ctx, chain.Blocks[tc.validate])
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus)
+
+			runs, reported := timedOutForkchoice(t, m, head.Hash(),
+				&stagedsync.RejectedBlockError{Number: failed.NumberU64(), Hash: failed.Hash(), Err: rules.ErrInvalidBlock})
+			require.Len(t, *reported, tc.reports)
+
+			requireSuccess := func(block *types.Block) {
+				result, err := m.UpdateForkChoice(ctx, block.Header())
+				require.NoError(t, err)
+				require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status, "block %d: %s", block.NumberU64(), result.ValidationError)
+				m.ExecModule.WaitIdle(ctx)
+			}
+			requireSuccess(head)
+			require.Equal(t, 2, *runs)
+			// The successful run must drop the rejection.
+			requireSuccess(failed)
+		})
+	}
+}
+
+func TestForkchoiceIgnoresRejectionAfterSuccessWasAnswered(t *testing.T) {
+	ctx := t.Context()
+	m := New(t, WithParallelStateFlushing(true))
+	chain, err := m.GenerateChain(2, nil)
+	require.NoError(t, err)
+	insertAndSwitchTo(t, m, chain.Blocks[:1])
+	parent, head := chain.Blocks[0], chain.TopBlock
+	requireBlocksInserted(t, m, head)
+	validation, err := m.ValidateChain(ctx, head)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus)
+	runs := 0
+	m.posStagedSync.MockExecFunc(stages.Finish, func(bool, *stagedsync.StageState, stagedsync.Unwinder, *execctx.SharedDomains, kv.TemporalRwTx, log.Logger) error {
+		runs++
+		return &stagedsync.RejectedBlockError{Number: parent.NumberU64(), Hash: parent.Hash(), Err: rules.ErrInvalidBlock}
+	})
+
+	var reported []execmodule.ForkChoiceResult
+	result, err := m.ExecModule.UpdateForkChoice(ctx, head.Hash(), common.Hash{}, common.Hash{}, func(r execmodule.ForkChoiceResult) {
+		reported = append(reported, r)
+	})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status, result.ValidationError)
+	m.ExecModule.WaitIdle(ctx)
+	require.Equal(t, 1, runs)
+	require.Empty(t, reported)
+}
+
+func TestForkchoiceForgetsRejectionOnSetHead(t *testing.T) {
+	m := New(t, WithAlwaysGenerateChangesets(true))
+	chain, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	insertAndSwitchTo(t, m, chain.Blocks[:2])
+	head := chain.TopBlock
+	requireBlocksInserted(t, m, head)
+	runs, _ := timedOutForkchoice(t, m, head.Hash(),
+		&stagedsync.RejectedBlockError{Number: head.NumberU64(), Hash: head.Hash(), Err: rules.ErrInvalidBlock})
+
+	require.NoError(t, m.ExecModule.SetHead(t.Context(), 1))
+
+	result, err := m.UpdateForkChoice(t.Context(), head.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status, result.ValidationError)
+	require.Equal(t, 2, *runs)
+}
+
+func TestForkchoiceForgetsOperationalErrorAfterTimeout(t *testing.T) {
+	m := New(t)
+	chain, err := m.GenerateChain(2, nil)
+	require.NoError(t, err)
+	requireBlocksInserted(t, m, chain.Blocks...)
+	head := chain.TopBlock
+
+	runs, reported := timedOutForkchoice(t, m, head.Hash(), errors.New("disk failure"))
+	require.Empty(t, *reported)
+
+	result, err := m.UpdateForkChoice(t.Context(), head.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+	require.Equal(t, 2, *runs)
 }
 
 func requireBlocksInserted(t *testing.T, m *ExecModuleTester, blocks ...*types.Block) {

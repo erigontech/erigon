@@ -227,6 +227,7 @@ type ExecModule struct {
 	forkValidator    *ForkValidator
 	pipelineExecutor *PipelineExecutor
 	rejectedHeaders  lru.BasicLRU[common.Hash, headerRejection]
+	lastRejection    *headerRejection
 
 	badBlockPurges struct {
 		mu      sync.Mutex
@@ -772,6 +773,9 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	if !e.nextForkActivated && validationStatus == ExecutionStatusSuccess && e.config.IsAmsterdam(header.Time) {
 		e.nextForkActivated = true
 		e.logger.Info(nextForkBanner)
+	}
+	if validationStatus == ExecutionStatusSuccess {
+		e.lastRejection = nil
 	}
 	result := ValidationResult{
 		ValidationStatus: validationStatus,
