@@ -24,7 +24,43 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/common"
 )
+
+func TestIzarPayloadCommittee(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = 0
+	s := New(&cfg)
+	s.SetVersion(clparams.IzarVersion)
+	for i := range cfg.SlotsPerEpoch {
+		v := solid.NewValidatorPQ()
+		v.SetPublicKey(PadXMSSPubkey(common.Bytes40{byte(i + 1)}))
+		v.SetEffectiveBalance(cfg.MaxEffectiveBalance)
+		v.SetExitEpoch(cfg.FarFutureEpoch)
+		require.NoError(t, s.AddValidator(v, cfg.MaxEffectiveBalance))
+	}
+	require.NoError(t, s.InitializePtcWindow())
+	require.Equal(t, 32, s.GetPtcWindow().Get(0).Length())
+	for slot := range cfg.SlotsPerEpoch {
+		committee, err := s.GetBeaconCommitee(slot, 0)
+		require.NoError(t, err)
+		require.Len(t, committee, 1)
+		ptc, err := s.GetPTC(slot)
+		require.NoError(t, err)
+		require.Len(t, ptc, 32)
+		for i, index := range ptc {
+			require.Equal(t, uint64(committee[0]), index, "slot %d, position %d", slot, i)
+		}
+	}
+	att := &cltypes.PayloadAttestation{AggregationBits: solid.NewBitVector(32), Data: &cltypes.PayloadAttestationData{}}
+	require.NoError(t, att.AggregationBits.SetBitAt(31, true))
+	indexed, err := s.GetIndexedPayloadAttestation(att)
+	require.NoError(t, err)
+	require.Equal(t, 32, indexed.AttestingIndices.Cap())
+	committee, err := s.GetBeaconCommitee(0, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(committee[0]), indexed.AttestingIndices.Get(0))
+}
 
 func TestMaxIndexedAttestationIndicesIzar(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig

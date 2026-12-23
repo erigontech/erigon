@@ -111,6 +111,13 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(8), cfg.PtcSizeForVersion(IzarVersion))
 }
 
+func TestCustomConfigIzarCommitteeSize(t *testing.T) {
+	cfg, err := loadConfigString(t, allForksBeforeIzarAtGenesis+"IZAR_FORK_EPOCH: 0\nPTC_SIZE: 128\nPTC_SIZE_IZAR: 16\n")
+	require.NoError(t, err)
+	require.Equal(t, uint64(128), cfg.PtcSizeForVersion(GloasVersion))
+	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(IzarVersion))
+}
+
 const allForksBeforeIzarAtGenesis = `
 ALTAIR_FORK_EPOCH: 0
 BELLATRIX_FORK_EPOCH: 0
