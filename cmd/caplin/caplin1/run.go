@@ -18,7 +18,6 @@ package caplin1
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -202,23 +201,27 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	var networkConfig *clparams.NetworkConfig
 	var beaconConfig *clparams.BeaconChainConfig
 
-	var err error
-
-	var genesisState *state.CachingBeaconState
-	var genesisDb genesisdb.GenesisDB
-
-	if config.IsDevnet() {
+	isDevnet := config.IsDevnet()
+	if isDevnet {
 		config.NetworkId = clparams.CustomNetwork // Force custom network
-		if config.HaveInvalidDevnetParams() {
-			return errors.New("devnet config and genesis state paths must be set together")
-		}
-		customBeaconCfg, customNetworkCfg, err := clparams.CustomConfig(config.CustomConfigPath)
+		var err error
+		beaconConfig, networkConfig, err = config.LoadDevnetConfig()
 		if err != nil {
 			return err
 		}
-		beaconConfig = &customBeaconCfg
-		networkConfig = &customNetworkCfg
-		genesisDb = genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
+	} else {
+		if _, ok := clparams.BeaconConfigs[config.NetworkId]; !ok {
+			return fmt.Errorf("unknown Caplin network ID: %d", config.NetworkId)
+		}
+		networkConfig, beaconConfig = clparams.GetConfigsByNetwork(config.NetworkId)
+		if err := beaconConfig.CheckForkSupport(); err != nil {
+			return err
+		}
+	}
+
+	genesisDb := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
+	var genesisState *state.CachingBeaconState
+	if isDevnet {
 		stateBytes, err := os.ReadFile(config.CustomGenesisStatePath)
 		if err != nil {
 			return fmt.Errorf("could not read provided genesis state file: %w", err)
@@ -252,9 +255,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			}
 		}
 	} else {
-		networkConfig, beaconConfig = clparams.GetConfigsByNetwork(config.NetworkId)
-		genesisDb = genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
-
 		isGenesisDBInitialized, err := genesisDb.IsInitialized()
 		if err != nil {
 			return err
