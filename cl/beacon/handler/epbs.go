@@ -340,7 +340,8 @@ func (a *ApiHandler) GetEthV1BeaconPoolPayloadAttestations(w http.ResponseWriter
 		cltypes.PayloadAttestationSSZSizeWithPtcSize(a.beaconChainCfg.PtcSizeForVersion(version)),
 	)
 
-	if a.epbsPool == nil {
+	// Izar blocks carry no payload attestations.
+	if a.epbsPool == nil || version >= clparams.IzarVersion {
 		return newBeaconResponse(results).WithVersion(version), nil
 	}
 
