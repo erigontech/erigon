@@ -161,11 +161,6 @@ func (api *APIImpl) GetFilterLogs(ctx context.Context, index string) (types.Logs
 	return res.Logs, nil
 }
 
-// maxCoalescedNotifications bounds the notifications one subscription writes in a
-// single socket write. The connection holds every write while such a batch is open,
-// those of its other subscriptions too, so an unbounded backlog would delay them all.
-const maxCoalescedNotifications = 64
-
 // subscribeRPC runs the shared subscription skeleton: subscription creation and a
 // goroutine that pumps items from the source channel into notify until the channel
 // closes or the client goes away. Callers guard their own preconditions before calling.
@@ -203,7 +198,7 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 				}
 				err := rpc.CoalesceNotifications(notifier, func() {
 					notify(emit, item)
-					for range min(len(ch), maxCoalescedNotifications-1) {
+					for range len(ch) {
 						notify(emit, <-ch)
 					}
 				})
