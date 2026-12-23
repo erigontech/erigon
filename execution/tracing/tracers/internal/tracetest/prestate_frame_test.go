@@ -17,7 +17,9 @@
 package tracetest
 
 import (
+	"bytes"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -41,12 +43,19 @@ import (
 
 func traceDelegatedTransaction(t *testing.T, ts *state.TransactionState, tx types.Transaction, sender accounts.Address) prestateTrace {
 	t.Helper()
+	var pre prestateTrace
+	require.NoError(t, json.Unmarshal(tracePrestate(t, ts, tx, sender, "{}"), &pre))
+	return pre
+}
+
+func tracePrestate(t *testing.T, ts *state.TransactionState, tx types.Transaction, sender accounts.Address, tracerConfig string) json.RawMessage {
+	t.Helper()
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = new(uint64)
 	block := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000}
 	msg, err := tx.AsMessage(*types.MakeSigner(config, block.BlockNumber, block.Time), &block.BaseFee, block.Rules(config))
 	require.NoError(t, err)
-	tracer, err := tracers.New("prestateTracer", new(tracers.Context), json.RawMessage("{}"))
+	tracer, err := tracers.New("prestateTracer", new(tracers.Context), json.RawMessage(tracerConfig))
 	require.NoError(t, err)
 	ts.SetHooks(tracer.Hooks)
 	evm := vm.NewEVM(block, protocol.NewEVMTxContext(msg), ts, config, vm.Config{NoBaseFee: true, Tracer: tracer.Hooks})
@@ -57,9 +66,7 @@ func traceDelegatedTransaction(t *testing.T, ts *state.TransactionState, tx type
 	tracer.EmitTxEnd(result.ReceiptForTracing(), result.TxnGasUsage, nil)
 	out, err := tracer.GetResult()
 	require.NoError(t, err)
-	var pre prestateTrace
-	require.NoError(t, json.Unmarshal(out, &pre))
-	return pre
+	return out
 }
 
 func TestPrestateTracerListsDelegateChosenByEarlierFrame(t *testing.T) {
@@ -110,4 +117,55 @@ func TestPrestateTracerListsDelegateOfECDSADisabledCallee(t *testing.T) {
 	pre := traceDelegatedTransaction(t, ts, tx, sender)
 	require.Contains(t, pre, authority)
 	require.Contains(t, pre, delegate)
+}
+
+func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
+	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
+	oldVerifier, newVerifier := common.HexToAddress("0x2000"), common.HexToAddress("0x3000")
+	oldKey, newKey := bytes.Repeat([]byte{5}, 32), bytes.Repeat([]byte{7}, 64)
+	keyedState := func(t *testing.T) *state.TransactionState {
+		ts := state.New(state.NewNoopReader())
+		t.Cleanup(ts.Close)
+		require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(100_000_000), tracing.BalanceChangeUnspecified))
+		require.NoError(t, ts.SetCode(sender, types.FrameKeyedAccountCode, tracing.CodeChangeUnspecified))
+		for i, word := range types.EncodeFrameAccountKey(oldVerifier, oldKey) {
+			require.NoError(t, ts.SetState(sender, types.FrameKeySlot(i), word))
+		}
+		for _, verifier := range []common.Address{oldVerifier, newVerifier} {
+			require.NoError(t, ts.SetCode(accounts.InternAddress(verifier), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+		}
+		return ts
+	}
+	storage := func(verifier common.Address, key []byte) map[common.Hash]common.Hash {
+		words := map[common.Hash]common.Hash{}
+		for i, word := range types.EncodeFrameAccountKey(verifier, key) {
+			words[types.FrameKeySlot(i).Value()] = word.Bytes32()
+		}
+		return words
+	}
+	sigHash := make([]byte, 32)
+	frames := []types.Frame{
+		types.NewFrameClaim(oldVerifier, oldKey, sigHash).ProofFrame(nil, 10_000),
+		types.NewFrameClaim(newVerifier, newKey, sigHash).ProofFrame(nil, 10_000),
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}},
+	}
+
+	t.Run("read by a VERIFY frame", func(t *testing.T) {
+		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: frames}
+		pre := traceDelegatedTransaction(t, keyedState(t), tx, sender)
+		require.Equal(t, storage(oldVerifier, oldKey), pre[sender].Storage)
+	})
+
+	t.Run("written by set-key", func(t *testing.T) {
+		setKey := types.Frame{
+			Mode:   types.FrameSender,
+			Data:   append(append([]byte{1}, newVerifier[:]...), newKey...),
+			Limits: mdgas.MdGas{Execution: 100_000, State: 3 * params.StateGasPerStorageSet},
+		}
+		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), setKey)}
+		var diff struct{ Pre, Post prestateTrace }
+		require.NoError(t, json.Unmarshal(tracePrestate(t, keyedState(t), tx, sender, `{"diffMode":true}`), &diff))
+		require.Equal(t, storage(oldVerifier, oldKey), diff.Pre[sender].Storage)
+		require.Equal(t, storage(newVerifier, newKey), diff.Post[sender].Storage)
+	})
 }

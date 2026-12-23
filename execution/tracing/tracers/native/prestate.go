@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
@@ -157,6 +158,7 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 			OnEnterV2:           t.OnEnterV2,
 			OnExitV2:            t.OnExitV2,
 			OnAccountRead:       t.OnAccountRead,
+			OnStorageChange:     t.OnStorageChange,
 		},
 		GetResult:         t.GetResult,
 		MarshalFastJSONTo: t.MarshalFastJSONTo,
@@ -188,6 +190,35 @@ func (t *prestateTracer) OnEnterV2(depth int, typ byte, _ accounts.Address, to a
 	}
 	if vm.OpCode(typ) == vm.CALL || vm.OpCode(typ) == vm.STATICCALL {
 		t.lookupDelegate(to)
+		t.lookupAccountKey(to)
+	}
+}
+
+// The EIP-8141 default code reads and writes an account key without executing
+// SLOAD or SSTORE, so OnOpcodeV2 does not see those slots.
+func (t *prestateTracer) lookupAccountKey(addr accounts.Address) {
+	code, _ := t.env.TransactionState.GetCode(addr)
+	if !bytes.Equal(code, types.FrameKeyedAccountCode) {
+		return
+	}
+	words := 2
+	first, _ := t.env.TransactionState.GetState(addr, types.FrameKeySlot(0))
+	if k := int(first.Bytes32()[length.Addr]); k >= types.FrameClaimMinLen && k <= types.FrameClaimMaxLen {
+		words = types.FrameAccountKeyWords(k)
+	}
+	for i := range words {
+		t.lookupStorage(addr, types.FrameKeySlot(i).Value())
+	}
+}
+
+func (t *prestateTracer) OnStorageChange(addr accounts.Address, slot accounts.StorageKey, prev, _ uint256.Int) {
+	if t.frameTx == nil || t.config.DisableStorage || t.interrupt.Load() {
+		return
+	}
+	if account := t.pre[addr]; account != nil {
+		if _, seen := account.Storage[slot.Value()]; !seen {
+			account.Storage[slot.Value()] = prev.Bytes32()
+		}
 	}
 }
 
