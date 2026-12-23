@@ -420,7 +420,8 @@ func encodePrefixToBuf(size int, to []byte, smallTag, largeTag byte) int {
 // --- Encoding scratch buffer ---
 
 // EncodingBuf is a pooled scratch buffer for hand-written EncodeRLP methods.
-type EncodingBuf [32]byte
+// It fits an encoded log with four topics and one word of data.
+type EncodingBuf [256]byte
 
 var encodingBufPool = sync.Pool{
 	New: func() any { return new(EncodingBuf) },

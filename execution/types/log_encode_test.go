@@ -18,11 +18,13 @@ package types
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/rlp"
 )
 
@@ -61,20 +63,20 @@ func logEncodingSamples() map[string]*Log {
 	}
 }
 
-func TestLogEncodeRLPBufMatchesEncodeRLP(t *testing.T) {
+func TestLogAppendRLPMatchesReflection(t *testing.T) {
 	t.Parallel()
 	for name, l := range logEncodingSamples() {
 		t.Run(name, func(t *testing.T) {
-			want, err := rlp.EncodeToBytes(l)
+			want, err := rlp.EncodeToBytes(&rlpLog{Address: l.Address, Topics: l.Topics, Data: l.Data})
 			require.NoError(t, err)
 
-			var got bytes.Buffer
-			buf := rlp.NewEncodingBuf()
-			defer buf.Release()
-			require.NoError(t, l.encodeRLP(&got, buf[:]))
-
-			require.Equal(t, want, got.Bytes())
+			prefix := []byte{1, 2, 3}
+			require.Equal(t, append(prefix, want...), l.appendRLP(slices.Clip(prefix)))
 			require.Equal(t, len(want), l.encodingSize())
+
+			got, err := rlp.EncodeToBytes(l)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
 		})
 	}
 }
@@ -90,4 +92,9 @@ func TestLogsRlpHashMatchesReflectionHash(t *testing.T) {
 
 	require.Equal(t, RlpHash(flat), RlpHashLogs(flat))
 	require.Equal(t, RlpHash(Logs(nil)), RlpHashLogs(nil))
+
+	var buf bytes.Buffer
+	var scratch [32]byte
+	require.NoError(t, flat.encodeRLP(flat.payloadSize(), &buf, scratch[:]))
+	require.Equal(t, RlpHash(flat), crypto.Keccak256Hash(buf.Bytes()))
 }

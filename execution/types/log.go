@@ -20,6 +20,7 @@
 package types
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -382,7 +383,8 @@ type rlpStorageLog struct {
 func (l *Log) EncodeRLP(w io.Writer) error {
 	buf := rlp.NewEncodingBuf()
 	defer buf.Release()
-	return l.encodeRLP(w, buf[:])
+	_, err := w.Write(l.appendRLP(buf[:0]))
+	return err
 }
 
 func (l *Log) payloadSize() int {
@@ -394,22 +396,20 @@ func (l *Log) encodingSize() int {
 	return rlp.ListLen(l.payloadSize())
 }
 
-func (l *Log) encodeRLP(w io.Writer, b []byte) error {
-	if err := rlp.EncodeListPrefix(l.payloadSize(), w, b); err != nil {
-		return err
-	}
-	if err := rlp.EncodeString(l.Address[:], w, b); err != nil {
-		return err
-	}
-	if err := rlp.EncodeListPrefix((1+length.Hash)*len(l.Topics), w, b); err != nil {
-		return err
-	}
+// appendRLP appends the encoded log to dst. One append per log costs much less than one write per field.
+func (l *Log) appendRLP(dst []byte) []byte {
+	payloadSize, start := l.payloadSize(), len(dst)
+	size := rlp.ListLen(payloadSize)
+	dst = slices.Grow(dst, size)[:start+size]
+	enc := dst[start:]
+	n := rlp.EncodeListPrefixToBuf(payloadSize, enc)
+	n += rlp.EncodeStringToBuf(l.Address[:], enc[n:])
+	n += rlp.EncodeListPrefixToBuf((1+length.Hash)*len(l.Topics), enc[n:])
 	for i := range l.Topics {
-		if err := rlp.EncodeString(l.Topics[i][:], w, b); err != nil {
-			return err
-		}
+		n += rlp.EncodeStringToBuf(l.Topics[i][:], enc[n:])
 	}
-	return rlp.EncodeString(l.Data, w, b)
+	rlp.EncodeStringToBuf(l.Data, enc[n:])
+	return dst
 }
 
 // DecodeRLP implements rlp.Decoder.
@@ -443,8 +443,17 @@ func (logs Logs) encodeRLP(payloadSize int, w io.Writer, b []byte) error {
 	if err := rlp.EncodeListPrefix(payloadSize, w, b); err != nil {
 		return err
 	}
+	buf, direct := w.(*bytes.Buffer)
+	if direct {
+		buf.Grow(payloadSize)
+	}
+	b = b[:0]
 	for _, l := range logs {
-		if err := l.encodeRLP(w, b); err != nil {
+		if direct {
+			b = buf.AvailableBuffer()
+		}
+		b = l.appendRLP(b[:0])
+		if _, err := w.Write(b); err != nil {
 			return err
 		}
 	}
