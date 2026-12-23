@@ -234,15 +234,10 @@ func TestHashListMarshalJSONStaleCapacityAndTruncation(t *testing.T) {
 	require.Greater(t, len(dst.(*hashList).u), dst.Length()*length.Hash)
 	requireHashJSONParity(t, makeTestHashes(1, 19), dst)
 
-	backing := make([]byte, 6*length.Hash)
-	for i, h := range makeTestHashes(6, 23) {
-		copy(backing[i*length.Hash:], h[:])
-	}
-	truncatedList := &hashList{u: backing, l: 2, c: 8}
-	requireHashJSONParity(t, makeTestHashes(2, 23), truncatedList)
-
-	truncatedVec := &hashVector{u: &hashList{u: backing, l: 2, c: 4}}
-	requireHashJSONParity(t, makeTestHashes(2, 23), truncatedVec)
+	vec := makeTestHashVector(makeTestHashes(6, 23))
+	makeTestHashVector(shorter).CopyTo(vec)
+	require.Greater(t, cap(vec.Bytes()), len(vec.Bytes()))
+	requireHashJSONParity(t, shorter, vec)
 }
 
 func TestHashJSONMarshalAllocs(t *testing.T) {

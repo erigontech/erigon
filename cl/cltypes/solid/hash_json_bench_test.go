@@ -22,19 +22,15 @@ import (
 	"testing"
 )
 
-var hashJSONBenchSink []byte
-
 func BenchmarkHashVectorMarshalJSON(b *testing.B) {
 	for _, n := range []int{17, 64, 8192, 65536} {
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
 			vec := makeTestHashVector(makeTestHashes(n, 1))
 			b.ReportAllocs()
 			for b.Loop() {
-				out, err := vec.MarshalJSON()
-				if err != nil {
+				if _, err := vec.MarshalJSON(); err != nil {
 					b.Fatal(err)
 				}
-				hashJSONBenchSink = out
 			}
 		})
 	}
@@ -46,11 +42,9 @@ func BenchmarkHashVectorJSONMarshal(b *testing.B) {
 			vec := makeTestHashVector(makeTestHashes(n, 1))
 			b.ReportAllocs()
 			for b.Loop() {
-				out, err := json.Marshal(vec)
-				if err != nil {
+				if _, err := json.Marshal(vec); err != nil {
 					b.Fatal(err)
 				}
-				hashJSONBenchSink = out
 			}
 		})
 	}
@@ -62,11 +56,9 @@ func BenchmarkHashListMarshalJSON(b *testing.B) {
 			list := makeTestHashList(max(n, 16), makeTestHashes(n, 1))
 			b.ReportAllocs()
 			for b.Loop() {
-				out, err := list.MarshalJSON()
-				if err != nil {
+				if _, err := list.MarshalJSON(); err != nil {
 					b.Fatal(err)
 				}
-				hashJSONBenchSink = out
 			}
 		})
 	}
@@ -78,11 +70,9 @@ func BenchmarkHashListJSONMarshal(b *testing.B) {
 			list := makeTestHashList(max(n, 16), makeTestHashes(n, 1))
 			b.ReportAllocs()
 			for b.Loop() {
-				out, err := json.Marshal(list)
-				if err != nil {
+				if _, err := json.Marshal(list); err != nil {
 					b.Fatal(err)
 				}
-				hashJSONBenchSink = out
 			}
 		})
 	}
