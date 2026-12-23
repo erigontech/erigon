@@ -57,8 +57,14 @@ var ErrProofStaticCallTarget = errors.New("proof STATICCALL requires an active s
 var ErrFrameSkipped = errors.New("frame skipped")
 
 func opApprove(pc uint64, evm *EVM, call *CallContext) (uint64, []byte, error) {
-	if evm.FrameContext == nil {
+	ctx := evm.FrameContext
+	if ctx == nil {
 		return pc, nil, ErrFrameContext
+	}
+	// A write in a static context halts ahead of the target and scope checks,
+	// except in a VERIFY frame where the default verification approves.
+	if evm.readOnly && ctx.Transaction.Frames[ctx.Index].Mode != types.FrameVerify {
+		return pc, nil, ErrWriteProtection
 	}
 	offset, length := call.Stack.pop2Uint64()
 	scope := call.Stack.pop()
