@@ -195,3 +195,13 @@ func TestAttesterSlashingWhenStoreEntersGloas(t *testing.T) {
 		})
 	}
 }
+
+func TestKnownAttesterSlashingFromGloasIsDisabled(t *testing.T) {
+	store := newAttesterSlashingsDisabledTestStore(t, 0)
+	store.operationsPool = pool.NewOperationsPool(store.beaconCfg)
+	slashing := newTestAttesterSlashing()
+	store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(slashing), slashing)
+
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false), ErrAttesterSlashingsDisabled)
+	require.ErrorIs(t, store.OnBlockAttesterSlashing(slashing), ErrIgnore)
+}
