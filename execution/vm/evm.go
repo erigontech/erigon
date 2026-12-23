@@ -84,6 +84,12 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 		evm.intraBlockState.MarkAddressAccess(target, false)
 		return accounts.EmptyCode, nil
 	}
+	if _, isPrecompile := evm.precompile(target); isPrecompile {
+		// Following a delegation disables precompile dispatch: the target
+		// resolves to empty code and the precompile's native logic never runs.
+		evm.intraBlockState.MarkAddressAccess(target, false)
+		return accounts.EmptyCode, nil
+	}
 	return evm.intraBlockState.ResolveCode(target, false)
 }
 
