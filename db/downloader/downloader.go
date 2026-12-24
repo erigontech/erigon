@@ -117,6 +117,10 @@ type Downloader struct {
 	publicSocket   SwarmSocket
 	torrentStorage storage.ClientImplCloser
 
+	// Mirrors can resolve after startup, so the set is mutable.
+	webSeedLock sync.Mutex
+	webSeeds    []string
+
 	// sweepOrphansEvery paces the running-node orphan sidecar sweep.
 	// Zero means defaultSweepOrphansEvery.
 	sweepOrphansEvery time.Duration
@@ -548,11 +552,13 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 	}
 
 	d.zeroActiveDownloadRequests.L = &d.activeDownloadRequestsLock
+	d.initWebSeeds()
 
 	d.logConfig()
 
 	d.ctx, d.stop = context.WithCancel(context.Background())
 	d.seedSem = semaphore.NewWeighted(int64(defaultSeedConcurrency()))
+	d.spawn(func() { d.resolveWebSeedsInBackground(d.ctx) })
 
 	// Recover from an ungraceful previous shutdown. The clean-shutdown
 	// marker is written by Close() after all cleanup completes and is
@@ -1651,7 +1657,7 @@ func (d *Downloader) maybeLoadMetainfoFromDisk(name string) (localMetainfo g.Opt
 }
 
 func (d *Downloader) webSeedUrlStrs() iter.Seq[string] {
-	return slices.Values(d.cfg.WebSeedUrls)
+	return slices.Values(d.webSeedUrls())
 }
 
 // sortItemsLatestFirst orders the download batch so files for higher
@@ -2731,7 +2737,7 @@ func (d *Downloader) logConfig() {
 			return "shared with p2p"
 		}(),
 		"upload.rate", rateLimitString(cfg.UploadRateLimiter.Limit()),
-		"webseed-urls", d.cfg.WebSeedUrls,
+		"webseed-urls", d.webSeedUrls(),
 	)
 }
 
@@ -3158,7 +3164,7 @@ func (d *Downloader) makeAddTorrentOpts(
 func (d *Downloader) afterAddForDownload(t *torrent.Torrent) {
 	d.afterAdd(t)
 	// add webseed first - otherwise opts will be ignored
-	t.AddWebSeeds(d.cfg.WebSeedUrls, d.addWebSeedOpts...)
+	t.AddWebSeeds(d.webSeedUrls(), d.addWebSeedOpts...)
 	t.AllowDataDownload()
 }
 

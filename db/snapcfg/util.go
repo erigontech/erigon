@@ -621,6 +621,24 @@ var EmbeddedWebseeds = map[string][]string{
 	networkname.Bloatnet: {"v1:https://erigon36-v1-snapshots-bloatnet.erigon.network"},
 }
 
+// BranchWebseeds returns only the mirrors the snapshot branch publishes, and
+// an error when that list cannot be had. Webseeds folds these in with the
+// compiled-in mirrors and reports no error, which is right for a caller
+// deciding what to offer now and wrong for one deciding whether to ask again.
+func BranchWebseeds(ctx context.Context, chain string) ([]string, error) {
+	branch := snapshotGitBranch()
+	if branch == ver.DefaultSnapshotGitBranch {
+		return EmbeddedWebseeds[chain], nil // the embedded list is this branch's
+	}
+	ctx, cancel := context.WithTimeout(ctx, webseedsFetchTimeout)
+	defer cancel()
+	named, err := branchWebseeds(ctx, branch, chain)
+	if err != nil {
+		return nil, fmt.Errorf("webseed list of snapshot branch %q for chain %q: %w", branch, chain, err)
+	}
+	return slices.Sorted(maps.Values(named)), nil
+}
+
 // Webseeds returns every HTTP mirror known for a chain: the compiled-in ones
 // and, when the snapshot branch publishes its own list, that branch's too.
 //
