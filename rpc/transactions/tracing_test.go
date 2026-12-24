@@ -444,3 +444,24 @@ func TestAssembleTracerCapsTheClientTimeout(t *testing.T) {
 		return err != nil
 	}, 5*time.Second, 10*time.Millisecond, "the server timeout must stop the tracer")
 }
+
+func TestAssembleTracerStructLoggerHonoursTheClientTimeout(t *testing.T) {
+	t.Parallel()
+	timeout := "10s"
+	_, streaming, ctx, cancel, err := AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Timeout: &timeout}, common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Hour)
+	require.NoError(t, err)
+	defer cancel()
+	require.True(t, streaming)
+	deadline, ok := ctx.Deadline()
+	require.True(t, ok)
+	require.LessOrEqual(t, time.Until(deadline), 10*time.Second)
+
+	bad := "soon"
+	var buf bytes.Buffer
+	stream := jsonstream.New(&buf)
+	_, _, _, cancel, err = AssembleTracer(t.Context(), &tracersConfig.TraceConfig{Timeout: &bad}, common.Hash{}, nil, common.Hash{}, 0, stream, time.Hour)
+	defer cancel()
+	require.Error(t, err)
+	require.NoError(t, stream.Flush())
+	require.Empty(t, buf.Bytes())
+}

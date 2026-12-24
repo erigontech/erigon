@@ -181,15 +181,18 @@ func AssembleTracer(
 	stream *jsonstream.Stream,
 	callTimeout time.Duration,
 ) (*tracers.Tracer, bool, context.Context, context.CancelFunc, error) {
+	// Define a meaningful timeout of a single transaction trace
+	timeout := callTimeout
+	if config != nil {
+		var err error
+		if timeout, err = traceTimeout(callTimeout, config.Timeout); err != nil {
+			return nil, false, nil, func() {}, err
+		}
+	}
+
 	// Assemble the structured logger or the JavaScript tracer
 	switch {
 	case config != nil && config.Tracer != nil:
-		// Define a meaningful timeout of a single transaction trace
-		timeout, err := traceTimeout(callTimeout, config.Timeout)
-		if err != nil {
-			return nil, false, nil, func() {}, err
-		}
-
 		// Construct the JavaScript tracer to execute with
 		cfg := json.RawMessage("{}")
 		if config.TracerConfig != nil {
@@ -213,13 +216,13 @@ func AssembleTracer(
 
 		return tracer, false, deadlineCtx, cancel, nil
 	case config == nil:
-		ctx, cancel := context.WithTimeout(ctx, callTimeout)
+		ctx, cancel := context.WithTimeout(ctx, timeout)
 		return logger.NewJsonStreamLogger(nil, ctx, stream).Tracer(), true, ctx, cancel, nil
 	default:
 		if config.LogConfig != nil && config.LogConfig.Limit < 0 {
 			return nil, false, nil, func() {}, &rpc.InvalidParamsError{Message: "limit must not be negative"}
 		}
-		ctx, cancel := context.WithTimeout(ctx, callTimeout)
+		ctx, cancel := context.WithTimeout(ctx, timeout)
 		return logger.NewJsonStreamLogger(config.LogConfig, ctx, stream).Tracer(), true, ctx, cancel, nil
 	}
 }
