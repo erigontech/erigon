@@ -20,6 +20,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -325,7 +327,7 @@ func TestCleanupAndPruningKeepsBlobHistoryFoundAtStart(t *testing.T) {
 	const (
 		firstHead = uint64(1_000_000)
 		laterHead = uint64(1_002_000)
-		oldSlot   = uint64(100_000)
+		oldSlot   = uint64(720_000)
 		belowSlot = uint64(855_000)
 		nextSlot  = uint64(869_000)
 	)
@@ -337,14 +339,15 @@ func TestCleanupAndPruningKeepsBlobHistoryFoundAtStart(t *testing.T) {
 	logger := log.New()
 	logger.SetHandler(handler)
 	historyLine := []any{
-		"fromSlot", uint64(100_000),
+		"fromSlot", uint64(720_000),
 		"toSlot", uint64(859_999),
-		"folders", 2,
+		"folders", 14,
 		"floor", uint64(868_928),
 		"path", "caplin/blobs",
 	}
 
 	oldRoot := writeTestBlob(t, storage, oldSlot)
+	writeBlobFolders(t, storage, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84)
 	belowRoot := writeTestBlob(t, storage, belowSlot)
 	nextRoot := writeTestBlob(t, storage, nextSlot)
 
@@ -386,6 +389,117 @@ func TestCleanupAndPruningBlobHistoryNeedsAFolderMoreThanOneWindowBelowTheFloor(
 			require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
 			require.Equal(t, test.wantKept, hasTestBlob(t, storage, test.slot, root))
 		})
+	}
+}
+
+func writeBlobFolders(t *testing.T, storage blob_storage.BlobStorage, folders ...uint64) {
+	t.Helper()
+	for _, folder := range folders {
+		writeTestBlob(t, storage, folder*clparams.SubDivisionFolderSize)
+	}
+}
+
+func blobFolders(t *testing.T, fs afero.Fs) []uint64 {
+	t.Helper()
+	entries, err := afero.ReadDir(fs, ".")
+	require.NoError(t, err)
+	folders := make([]uint64, 0, len(entries))
+	for _, entry := range entries {
+		folder, err := strconv.ParseUint(entry.Name(), 10, 64)
+		require.NoError(t, err)
+		folders = append(folders, folder)
+	}
+	slices.Sort(folders)
+	return folders
+}
+
+func runNodeWithTwoFolderBlobWindow(t *testing.T, db kv.RwDB, fs afero.Fs, heads ...uint64) {
+	t.Helper()
+	cfg := newBlobPruningCfg(t, clparams.CaplinConfig{}, blob_storage.NewBlobStore(db, fs), heads...)
+	cfg.beaconCfg.SlotsPerEpoch = 10
+	cfg.beaconCfg.MinEpochsForBlobSidecarsRequests = 2_000
+	for range heads {
+		require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+	}
+}
+
+func TestCleanupAndPruningKeepsBlobFoldersJoinedToHistory(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		head    uint64
+		folders []uint64
+		empty   []string
+		want    []uint64
+	}{
+		{
+			name:    "no hole up to the floor",
+			head:    100_000,
+			folders: []uint64{1, 2, 3, 4, 5, 6, 7, 8},
+			want:    []uint64{1, 2, 3, 4, 5, 6, 7, 8},
+		},
+		{
+			name:    "hole in the history older than the window",
+			head:    100_000,
+			folders: []uint64{1, 3, 4, 5, 6, 7, 8},
+			want:    []uint64{1, 3, 4, 5, 6, 7, 8},
+		},
+		{
+			name:    "hole within one window of the floor",
+			head:    100_000,
+			folders: []uint64{1, 2, 3, 4, 5, 7, 8},
+			want:    []uint64{1, 2, 3, 4, 5, 8},
+		},
+		{
+			name:    "empty folder counts as a folder",
+			head:    100_000,
+			folders: []uint64{1, 2, 3, 4, 5, 7, 8},
+			empty:   []string{"6"},
+			want:    []uint64{1, 2, 3, 4, 5, 6, 7, 8},
+		},
+		{
+			name:    "no history and stopped for more than one window",
+			head:    120_000,
+			folders: []uint64{5, 6, 7},
+			want:    []uint64{5, 6, 7},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			fs := afero.NewMemMapFs()
+			writeBlobFolders(t, blob_storage.NewBlobStore(db, fs), test.folders...)
+			for _, name := range test.empty {
+				require.NoError(t, fs.Mkdir(name, 0o755))
+			}
+
+			runNodeWithTwoFolderBlobWindow(t, db, fs, test.head)
+			require.Equal(t, test.want, blobFolders(t, fs))
+		})
+	}
+}
+
+func TestCleanupAndPruningDeletesBlobFoldersCutOffFromHistoryAtALaterStart(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	fs := afero.NewMemMapFs()
+	writeBlobFolders(t, blob_storage.NewBlobStore(db, fs), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+
+	runNodeWithTwoFolderBlobWindow(t, db, fs, 100_000, 110_000)
+	require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13}, blobFolders(t, fs))
+
+	runNodeWithTwoFolderBlobWindow(t, db, fs, 130_000)
+	require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7, 11, 12, 13}, blobFolders(t, fs))
+}
+
+func TestCleanupAndPruningKeptBlobHistoryDoesNotGrowAcrossRestarts(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	fs := afero.NewMemMapFs()
+	writeBlobFolders(t, blob_storage.NewBlobStore(db, fs), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+	runNodeWithTwoFolderBlobWindow(t, db, fs, 100_000, 110_000)
+
+	for _, head := range []uint64{130_000, 150_000, 160_000} {
+		runNodeWithTwoFolderBlobWindow(t, db, fs, head)
+		floorFolder := (head - 20_000) / clparams.SubDivisionFolderSize
+		below := slices.DeleteFunc(blobFolders(t, fs), func(folder uint64) bool { return folder >= floorFolder })
+		require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7}, below, "head %d", head)
 	}
 }
 

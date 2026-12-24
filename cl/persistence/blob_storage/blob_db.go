@@ -21,7 +21,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -163,13 +162,22 @@ func (bs *BlobStore) PruneBelow(slot uint64) error {
 
 func (bs *BlobStore) KeepHistory(floor, window uint64) (first, end uint64, folders int, err error) {
 	buckets, err := bs.buckets()
-	if err != nil || len(buckets) == 0 || (buckets[0]+1)*subdivisionSlot+window >= floor {
+	if err != nil {
 		return 0, 0, 0, err
 	}
-	folders, _ = slices.BinarySearch(buckets, floor/subdivisionSlot)
-	end = (buckets[folders-1] + 1) * subdivisionSlot
-	bs.keepBelow.Store(end)
-	return buckets[0] * subdivisionSlot, end, folders, nil
+	for i, bucket := range buckets {
+		old := (bucket+1)*subdivisionSlot+window < floor
+		joined := i > 0 && bucket == buckets[i-1]+1 && bucket < floor/subdivisionSlot
+		if !old && !joined {
+			break
+		}
+		folders, end = i+1, (bucket+1)*subdivisionSlot
+	}
+	if folders > 0 {
+		first = buckets[0] * subdivisionSlot
+		bs.keepBelow.Store(end)
+	}
+	return first, end, folders, nil
 }
 
 func (bs *BlobStore) BlobSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, idx uint64) (bool, error) {
