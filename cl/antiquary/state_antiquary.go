@@ -703,8 +703,24 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	}
 
 	s.removeStateOverlapsAndSeed(ctx, dumpedTo)
+	s.mergeStateFiles(ctx)
 
 	return nil
+}
+
+func (s *Antiquary) mergeStateFiles(ctx context.Context) {
+	if !s.snapgen || s.stateSn == nil {
+		return
+	}
+	var onMerge func([]string) error
+	var onDelete func(context.Context, []string) error
+	if s.downloader != nil {
+		onMerge = func(l []string) error { return s.downloader.Seed(ctx, l) }
+		onDelete = s.downloader.Delete
+	}
+	s.stateMerges.run = func() error { return s.stateSn.MergeCaplinState(ctx, onMerge, onDelete) }
+	s.stateMerges.onError = func(err error) { s.logger.Warn("[Antiquary] Failed to merge state segments", "err", err) }
+	s.stateMerges.attempt(func() bool { return ctx.Err() != nil })
 }
 
 // removeStateOverlapsAndSeed removes before seeding, so a subset the dump supersedes is not

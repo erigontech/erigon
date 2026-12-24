@@ -17,22 +17,59 @@
 package antiquary
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
+	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 )
+
+type rawNameDownloader struct {
+	mu      sync.Mutex
+	seeded  []string
+	deleted []string
+	seedErr error
+}
+
+func (d *rawNameDownloader) Seed(_ context.Context, paths []string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.seeded = append(d.seeded, paths...)
+	return d.seedErr
+}
+
+func (d *rawNameDownloader) Delete(_ context.Context, paths []string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.deleted = append(d.deleted, paths...)
+	return nil
+}
+
+func (d *rawNameDownloader) Download(context.Context, *downloaderproto.DownloadRequest) error {
+	return nil
+}
 
 func everySlotWord(slot uint64) ([]byte, []byte, error) {
 	word := make([]byte, length.Hash)
@@ -86,6 +123,98 @@ func stepRanges(to, width uint64) string {
 		ranges = append(ranges, snapshotsync.NewRange(from, from+width))
 	}
 	return ranges.String()
+}
+
+func requireStateWords(t *testing.T, s *snapshotsync.CaplinStateSnapshots, table string, to uint64) {
+	t.Helper()
+	getter := mergeStateGetters()[table]
+	for slot := range to {
+		got, err := s.Get(table, slot)
+		require.NoError(t, err)
+		_, want, err := getter(slot)
+		require.NoError(t, err)
+		if !bytes.Equal(want, got) {
+			require.Failf(t, "word differs", "%s slot %d: want %x, got %x", table, slot, want, got)
+		}
+	}
+}
+
+func stateMergeAntiquary(t *testing.T, d *rawNameDownloader, snapgen bool) (*Antiquary, datadir.Dirs, uint64) {
+	t.Helper()
+	blocks, preState, postState := tests.GetCapellaRandom()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	reader := tests.LoadChain(blocks, db, t)
+	sd := synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+	require.NoError(t, sd.OnHeadState(postState))
+
+	dirs := datadir.New(t.TempDir())
+	writeStateFiles(t, dirs, 100_000, 10_000)
+	getters := mergeStateGetters()
+	getters[kv.StateEvents] = nil
+	stateSn := openStateSnapshots(t, dirs, getters)
+
+	a := NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, dirs, d, db,
+		stateSn, nil, reader, sd, log.New(), true, true, true, snapgen, nil)
+	return a, dirs, blocks[len(blocks)-1].Block.Slot + 33
+}
+
+func stateDownloaderNames(table string, to, width uint64) (names []string) {
+	for from := uint64(0); from < to; from += width {
+		for _, ext := range []string{"seg", "idx"} {
+			names = append(names, fmt.Sprintf("caplin/v1.1-%06d-%06d-%s.%s", from/1_000, (from+width)/1_000, table, ext))
+		}
+	}
+	return names
+}
+
+func TestIncrementBeaconStateMergesOneStateTablePerPass(t *testing.T) {
+	d := &rawNameDownloader{}
+	a, dirs, to := stateMergeAntiquary(t, d, true)
+
+	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+
+	require.Equal(t, stepRanges(100_000, 100_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
+	require.Equal(t, stepRanges(100_000, 10_000), stateFileRanges(t, a.stateSn, kv.BalancesDump), "one merge per pass")
+	require.Equal(t, []string{filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg")}, d.seeded)
+	require.ElementsMatch(t, stateDownloaderNames(kv.BlockRoot, 100_000, 10_000), d.deleted)
+	requireStateWords(t, a.stateSn, kv.BlockRoot, 100_000)
+
+	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+
+	require.Equal(t, stepRanges(100_000, 100_000), stateFileRanges(t, a.stateSn, kv.BalancesDump))
+	requireStateWords(t, a.stateSn, kv.BalancesDump, 100_000)
+}
+
+func TestIncrementBeaconStateKeepsItsStateWhenAStateMergeFails(t *testing.T) {
+	d := &rawNameDownloader{seedErr: errors.New("downloader unreachable")}
+	a, dirs, to := stateMergeAntiquary(t, d, true)
+	output := filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg")
+
+	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+
+	require.NotNil(t, a.currentState, "a failed merge must not drop the replayed state")
+	require.Contains(t, d.seeded, output)
+	require.NoFileExists(t, output)
+	require.Equal(t, stepRanges(100_000, 10_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
+	firstAttempt := len(d.seeded)
+
+	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+	require.Len(t, d.seeded, firstAttempt, "the next pass must skip the merge")
+
+	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+	require.Len(t, d.seeded, 2*firstAttempt, "the pass after the skipped one retries")
+}
+
+func TestIncrementBeaconStateMergesStateOnlyWithSnapgen(t *testing.T) {
+	d := &rawNameDownloader{}
+	a, _, to := stateMergeAntiquary(t, d, false)
+
+	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+
+	require.Equal(t, stepRanges(100_000, 10_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
+	require.Equal(t, stepRanges(100_000, 10_000), stateFileRanges(t, a.stateSn, kv.BalancesDump))
+	require.Empty(t, d.seeded)
+	require.Empty(t, d.deleted)
 }
 
 func TestDumpCaplinStateIfDueWritesTenThousandSlotFiles(t *testing.T) {
