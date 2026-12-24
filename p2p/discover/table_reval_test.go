@@ -18,6 +18,8 @@ package discover
 
 import (
 	"net"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -115,5 +117,83 @@ func TestRevalidation_endpointUpdate(t *testing.T) {
 	}
 	if tr.fast.nodes[0].isValidatedLive {
 		t.Fatal("node is marked live after endpoint change")
+	}
+}
+
+func TestRevalidation_runConcurrentAdd(t *testing.T) {
+	var (
+		tab, db = newInactiveTestTable(newPingRecorder(), Config{})
+		tr      = &tab.revalidation
+	)
+	defer db.Close()
+	defer close(tab.closed)
+
+	tab.handleAddNode(addNodeOp{node: nodeAtDistance(tab.self().ID(), 255, net.IP{77, 88, 99, 1})})
+	added := nodeAtDistance(tab.self().ID(), 254, net.IP{77, 88, 98, 1})
+	now := tr.fast.nextTime
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		tab.mutex.Lock()
+		defer tab.mutex.Unlock()
+		tab.handleAddNode(addNodeOp{node: added})
+	})
+	wg.Go(func() { tr.run(tab, now) })
+	wg.Wait()
+}
+
+func TestRevalidation_responseConcurrentUpdate(t *testing.T) {
+	var (
+		tab, db = newInactiveTestTable(newPingRecorder(), Config{})
+		tr      = &tab.revalidation
+	)
+	defer db.Close()
+
+	node := nodeAtDistance(tab.self().ID(), 255, net.IP{77, 88, 99, 1})
+	tab.handleAddNode(addNodeOp{node: node, forceSetLive: true})
+	n := tab.bucket(node.ID()).entries[0]
+	record := node.Record()
+	record.Set(enr.IP{100, 100, 100, 100})
+	updated := enode.SignNull(record, node.ID())
+
+	var wg sync.WaitGroup
+	tab.mutex.Lock()
+	wg.Go(func() { tr.handleResponse(tab, revalidationResponse{n: n, didRespond: true}) })
+	tab.handleAddNode(addNodeOp{node: updated})
+	tab.mutex.Unlock()
+	wg.Wait()
+}
+
+func TestRevalidation_seedStoreConcurrentUpdate(t *testing.T) {
+	var (
+		tab, db = newInactiveTestTable(newPingRecorder(), Config{})
+		tr      = &tab.revalidation
+	)
+	defer db.Close()
+
+	node := nodeAtDistance(tab.self().ID(), 255, net.IP{77, 88, 99, 1})
+	tab.handleAddNode(addNodeOp{node: node, forceSetLive: true})
+	n := tab.bucket(node.ID()).entries[0]
+	n.livenessChecks = 5
+	record := node.Record()
+	record.Set(enr.IP{100, 100, 100, 100})
+	updated := enode.SignNull(record, node.ID())
+
+	var wg sync.WaitGroup
+	wg.Go(func() { tr.handleResponse(tab, revalidationResponse{n: n, didRespond: true}) })
+	for {
+		tab.mutex.Lock()
+		if n.livenessChecks > 5 {
+			break
+		}
+		tab.mutex.Unlock()
+		runtime.Gosched()
+	}
+	tab.handleAddNode(addNodeOp{node: updated})
+	tab.mutex.Unlock()
+	wg.Wait()
+
+	if stored := db.Node(node.ID()); stored == nil || stored.Seq() != node.Seq() {
+		t.Fatal("wrong seed node stored:", stored)
 	}
 }

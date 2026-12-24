@@ -83,6 +83,9 @@ func (tr *tableRevalidation) nodeEndpointChanged(tab *Table, n *tableNode) {
 // It returns the next time it should be invoked, which is used in the Table main loop
 // to schedule a timer. However, run can be called at any time.
 func (tr *tableRevalidation) run(tab *Table, now mclock.AbsTime) (nextTime mclock.AbsTime) {
+	tab.mutex.Lock()
+	defer tab.mutex.Unlock()
+
 	reval := func(list *revalidationList) {
 		if list.nextTime <= now {
 			if n := list.get(&tab.rand, tr.activeReq); n != nil {
@@ -105,14 +108,7 @@ func (tr *tableRevalidation) startRequest(tab *Table, n *tableNode) {
 		panic(fmt.Errorf("duplicate startRequest (node %v)", n.ID()))
 	}
 	tr.activeReq[n.ID()] = struct{}{}
-	resp := revalidationResponse{n: n}
-
-	// Fetch the node while holding lock.
-	tab.mutex.Lock()
-	node := n.Node
-	tab.mutex.Unlock()
-
-	go tab.doRevalidate(resp, node)
+	go tab.doRevalidate(revalidationResponse{n: n}, n.Node)
 }
 
 func (tab *Table) doRevalidate(resp revalidationResponse, node *enode.Node) {
@@ -138,6 +134,7 @@ func (tab *Table) doRevalidate(resp revalidationResponse, node *enode.Node) {
 
 // handleResponse processes the result of a revalidation request.
 func (tr *tableRevalidation) handleResponse(tab *Table, resp revalidationResponse) {
+	tab.mutex.Lock()
 	var (
 		now = tab.cfg.Clock.Now()
 		n   = resp.n
@@ -148,22 +145,21 @@ func (tr *tableRevalidation) handleResponse(tab *Table, resp revalidationRespons
 	// If the node was removed from the table while getting checked, we need to stop
 	// processing here to avoid re-adding it.
 	if n.revalList == nil {
+		tab.mutex.Unlock()
 		return
 	}
 
 	// Store potential seeds in database.
 	// This is done via defer to avoid holding Table lock while writing to DB.
 	defer func() {
-		if n.isValidatedLive && n.livenessChecks > 5 {
-			if err := tab.db.UpdateNode(resp.n.Node); err != nil {
-				tab.log.Trace("[p2p] Failed to store seed node", "id", n.ID(), "err", err)
+		seed, store := n.Node, n.isValidatedLive && n.livenessChecks > 5
+		tab.mutex.Unlock()
+		if store {
+			if err := tab.db.UpdateNode(seed); err != nil {
+				tab.log.Trace("[p2p] Failed to store seed node", "id", seed.ID(), "err", err)
 			}
 		}
 	}()
-
-	// Remaining logic needs access to Table internals.
-	tab.mutex.Lock()
-	defer tab.mutex.Unlock()
 
 	if !resp.didRespond {
 		n.livenessChecks /= 3
