@@ -55,10 +55,20 @@ import (
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/chain/networkname"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 // makeGloasBlock creates a GLOAS SignedBeaconBlock with the given bid hashes.
@@ -3587,4 +3597,72 @@ func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.
 	}))
 	require.Equal(t, roots[1], downloader.expectedRoot, "the next pruned parent must be downloaded too")
 	require.Equal(t, uint64(101), downloader.Progress())
+}
+
+func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
+	const segmentEnd = snaptype.CaplinMergeLimit
+	blocks := []*cltypes.SignedBeaconBlock{makeDenebBlock(segmentEnd - 1), makeDenebBlock(segmentEnd)}
+	for i, block := range blocks {
+		block.Block.Body.ExecutionPayload.BlockNumber = block.Block.Slot
+		block.Block.Body.ExecutionPayload.BlockHash = hash(byte(0x40 + i))
+	}
+	linkBeaconBlocks(t, blocks...)
+	frozenRoot, err := blocks[0].Block.HashSSZ()
+	require.NoError(t, err)
+	topRoot, err := blocks[1].Block.HashSSZ()
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name    string
+		pruneTo uint64
+	}{
+		{name: "body only in the segment", pruneTo: segmentEnd},
+		{name: "body in the segment and in the database"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			t.Cleanup(db.Close)
+			var frozenBody []byte
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, block := range blocks {
+					if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+						return err
+					}
+				}
+				body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(segmentEnd-1, frozenRoot))
+				if err != nil {
+					return err
+				}
+				frozenBody = bytes.Clone(body)
+				return beacon_indicies.PruneBlocks(tx, tt.pruneTo)
+			}))
+
+			dirs := datadir.New(t.TempDir())
+			f, _, ok := snaptype.ParseFileName(dirs.Snap, snaptype.BeaconBlocks.FileName(version.ZeroVersion, 0, segmentEnd))
+			require.True(t, ok)
+			compressor, err := seg.NewCompressor(t.Context(), "test", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+			require.NoError(t, err)
+			defer compressor.Close()
+			for range segmentEnd - 1 {
+				require.NoError(t, compressor.AddWord(nil))
+			}
+			require.NoError(t, compressor.AddWord(frozenBody))
+			require.NoError(t, compressor.Compress())
+			require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 0, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
+			sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
+			t.Cleanup(sn.Close)
+			require.NoError(t, sn.OpenFolder())
+			require.Equal(t, uint64(segmentEnd-1), sn.SegmentsMax())
+
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
+			engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(2 * segmentEnd)).AnyTimes()
+			downloader := &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: topRoot, beaconCfg: &clparams.MainnetBeaconConfig, db: db, engine: engine, sn: sn}
+			downloader.slotToDownload.Store(segmentEnd)
+
+			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+			require.Equal(t, common.Hash(frozenRoot), downloader.expectedRoot)
+			require.Equal(t, uint64(segmentEnd-1), downloader.Progress())
+		})
+	}
 }
