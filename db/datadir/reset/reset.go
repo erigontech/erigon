@@ -287,6 +287,13 @@ func openHashMap(path string) error {
 
 func (reset *Reset) Run() (err error) {
 	logger := reset.Logger
+	caplinStores, err := reset.caplinStoresWithData()
+	if err != nil {
+		if reset.RemoveCaplin {
+			return fmt.Errorf("checking Caplin stores: %w", err)
+		}
+		logger.Warn("Could not check Caplin stores", "err", err)
+	}
 	if !reset.AllowMixedStateBuilds {
 		if mixed := reset.checkStateBuilds(); mixed != nil {
 			return mixed
@@ -319,7 +326,7 @@ func (reset *Reset) Run() (err error) {
 			return fmt.Errorf("removing extra dir %q: %w", extraDir, err)
 		}
 	}
-	if err = reset.doCaplin(); err != nil {
+	if err = reset.doCaplin(caplinStores); err != nil {
 		return fmt.Errorf("removing Caplin data: %w", err)
 	}
 	logger.Info("Removing chaindata dir", "path", reset.pathForLog(dbcfg.ChainDB))
@@ -359,19 +366,12 @@ func (reset *Reset) caplinStoresWithData() (stores []string, errs error) {
 	return stores, errs
 }
 
-func (reset *Reset) doCaplin() error {
-	stores, err := reset.caplinStoresWithData()
+func (reset *Reset) doCaplin(stores []string) error {
 	if !reset.RemoveCaplin {
-		if err != nil {
-			reset.Logger.Warn("Could not check Caplin stores", "err", err)
-		}
 		if len(stores) > 0 {
 			reset.Logger.Warn("Caplin stores left in place and may no longer match the node's files, --caplin removes them", "stores", strings.Join(stores, ", "))
 		}
 		return nil
-	}
-	if err != nil {
-		return err
 	}
 	if len(stores) == 0 {
 		reset.Logger.Info("No Caplin database or hot stores found (normal with an external consensus client), --caplin removes nothing")

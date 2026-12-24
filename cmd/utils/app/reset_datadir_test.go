@@ -403,3 +403,26 @@ func TestResetWithoutCaplinFlagSurvivesUnreadableStore(t *testing.T) {
 
 	require.FileExists(t, dirs.CaplinLatest)
 }
+
+func TestResetCaplinRefusesUnreadableStoreBeforeRemoving(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, dir.RemoveFile(dirs.CaplinLatest))
+	require.NoError(t, os.WriteFile(dirs.CaplinLatest, []byte("not a directory"), 0o600))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'v1.1-000000-000100-beaconblocks.seg' = '1212121212121212121212121212121212121212'\n"), 0o600))
+	snapshots := []string{
+		filepath.Join(dirs.Snap, "v1.1-000100-000200-beaconblocks.seg"),
+		filepath.Join(dirs.SnapDomain, "v2.0-accounts.0-1.kv"),
+	}
+	for _, path := range snapshots {
+		require.NoError(t, os.WriteFile(path, []byte("local build"), 0o600))
+	}
+
+	err := newTestResetCommand().Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local", "--caplin"})
+
+	require.ErrorContains(t, err, dirs.CaplinLatest)
+	for _, path := range snapshots {
+		require.FileExists(t, path)
+	}
+}
