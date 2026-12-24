@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -255,13 +256,7 @@ func TestCheckCaplinStateReplayPassesGoodSegments(t *testing.T) {
 	records, err := f.replay(t.Context(), t, 1, 1, false, f.blocks)
 	require.NoError(t, err)
 	require.Empty(t, reportedStateRootErrors(records))
-	var compared []any
-	for _, r := range records {
-		if r.Msg == "[integrity] CaplinStateReplay: compared state roots" {
-			compared = r.Ctx
-		}
-	}
-	require.Equal(t, []any{"states", uint64(len(f.blockStates)), "lastSlot", replayFixtureSlots - 1}, compared)
+	require.Equal(t, []any{"states", uint64(len(f.blockStates)), "lastSlot", replayFixtureSlots - 1}, comparedStates(records))
 
 	reader, err := newCaplinStateReplayReader(t.Context(), f.dirs, openAllCaplinStateSnapshots(t, f.dirs, f.cfg, false), f.blocks, f.cfg, log.New())
 	require.NoError(t, err)
@@ -379,21 +374,66 @@ func (blocklessBeaconReader) ReadBeaconBlockBodyBySlot(context.Context, kv.Tx, u
 	return nil, nil
 }
 
-func TestCheckCaplinStateReplayFailsWhenNothingWasCompared(t *testing.T) {
+func TestCheckCaplinStateReplayFailsWhenNoSlotCanBeCompared(t *testing.T) {
 	f := newCaplinStateReplayFixture(t)
 	for _, tc := range []struct {
-		name   string
-		ratio  float64
-		blocks freezeblocks.BeaconSnapshotReader
+		name  string
+		ratio float64
 	}{
-		{name: "no slot sampled", ratio: 1e-12, blocks: f.blocks},
-		{name: "no sampled slot has a block", ratio: 1, blocks: blocklessBeaconReader{f.blocks}},
+		{name: "nothing drawn", ratio: 1e-12},
+		{name: "every slot drawn", ratio: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := f.replay(t.Context(), t, tc.ratio, 1, false, tc.blocks)
-			require.ErrorContains(t, err, "no sampled slot")
+			_, err := f.replay(t.Context(), t, tc.ratio, 1, false, blocklessBeaconReader{f.blocks})
+			require.ErrorContains(t, err, "compared no state")
 			require.NotErrorIs(t, err, ErrSkipped)
 		})
+	}
+}
+
+func comparedStates(records []*log.Record) []any {
+	for _, r := range records {
+		if r.Msg == "[integrity] CaplinStateReplay: compared state roots" {
+			return r.Ctx
+		}
+	}
+	return nil
+}
+
+func seedDrawing(t *testing.T, ratio float64, limit uint64, match func(drawn []uint64) bool) int64 {
+	t.Helper()
+	for seed := range int64(1_000_000) {
+		if match(slices.Collect((SamplerCfg{Seed: seed, SampleRatio: ratio}).NewSampler().BlockNums(0, limit))) {
+			return seed
+		}
+	}
+	t.Fatal("no seed matches")
+	return 0
+}
+
+func TestCheckCaplinStateReplayComparesOneSlotWhenTheDrawHasNoBlock(t *testing.T) {
+	const ratio = 0.001
+	hasBlock := func(slot uint64) bool { return slot >= replayFirstBlockSlot && slot <= replayLastBlockSlot }
+	draws := []struct {
+		name string
+		seed int64
+	}{
+		{name: "nothing drawn", seed: seedDrawing(t, ratio, replayFixtureSlots, func(drawn []uint64) bool { return len(drawn) == 0 })},
+		{name: "only slots without a block drawn", seed: seedDrawing(t, ratio, replayFixtureSlots, func(drawn []uint64) bool {
+			return len(drawn) > 0 && !slices.ContainsFunc(drawn, hasBlock)
+		})},
+	}
+	f := newCaplinStateReplayFixture(t)
+	for _, draw := range draws {
+		records, err := f.replay(t.Context(), t, ratio, draw.seed, false, f.blocks)
+		require.NoError(t, err, draw.name)
+		require.Equal(t, []any{"states", uint64(1), "lastSlot", replayFixtureSlots - 1}, comparedStates(records), draw.name)
+	}
+
+	f.corruptStateWord(t, snaptype.ValidatorBalance, replayLastBlockSlot, addOneGweiToFirstBalance(t))
+	for _, draw := range draws {
+		_, err := f.replay(t.Context(), t, ratio, draw.seed, false, f.blocks)
+		require.ErrorContains(t, err, fmt.Sprintf("slot %d: expected state root %s, got 0x", replayLastBlockSlot, f.blockStates[replayLastBlockSlot].Hex()), draw.name)
 	}
 }
 

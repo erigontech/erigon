@@ -18,8 +18,10 @@ package app
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -49,7 +51,7 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
-func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool, sampledSlot uint64) error {
+func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool, draw func(drawn []uint64) bool) error {
 	t.Helper()
 	cfg := &clparams.MainnetBeaconConfig
 	blocks, preState, postState := tests.GetPhase0Random()
@@ -125,30 +127,38 @@ func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool, sampledSlot
 	tests.LoadChain(blocks, indexDB, t)
 	indexDB.Close()
 
-	seed := strconv.FormatInt(seedSamplingSlot(t, sampledSlot, snaptype.CaplinMergeLimit), 10)
+	seed := strconv.FormatInt(commandSeedDrawing(t, draw), 10)
 	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
 	return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CaplinStateReplay", "--skip-check", "TorrentPieces", "--sample", "1", "--seed", seed})
 }
 
-func seedSamplingSlot(t *testing.T, slot, limit uint64) int64 {
+func commandSeedDrawing(t *testing.T, match func(drawn []uint64) bool) int64 {
 	t.Helper()
 	for seed := range int64(1_000_000) {
-		for sampled := range (integrity.SamplerCfg{Seed: seed, SampleRatio: 1.0 / 10_000}).NewSampler().BlockNums(0, limit) {
-			if sampled == slot {
-				return seed
-			}
+		if match(slices.Collect((integrity.SamplerCfg{Seed: seed, SampleRatio: 1.0 / 10_000}).NewSampler().BlockNums(0, snaptype.CaplinMergeLimit))) {
+			return seed
 		}
 	}
-	t.Fatalf("no seed samples slot %d", slot)
+	t.Fatal("no seed matches")
 	return 0
 }
 
 func TestIntegrityCaplinStateReplay(t *testing.T) {
-	const blockSlot, blocklessSlot = uint64(8288), uint64(5000)
-	require.NoError(t, caplinStateReplayCommand(t, false, blockSlot))
-	require.ErrorContains(t, caplinStateReplayCommand(t, true, blockSlot), "CaplinStateReplay: slot 8288: expected state root")
-
-	err := caplinStateReplayCommand(t, false, blocklessSlot)
-	require.ErrorContains(t, err, "no sampled slot")
-	require.NotErrorIs(t, err, integrity.ErrSkipped)
+	const firstBlockSlot, lastBlockSlot = uint64(8288), uint64(8322)
+	for _, tc := range []struct {
+		name     string
+		draw     func(drawn []uint64) bool
+		compared uint64
+	}{
+		{"a slot with a block drawn", func(drawn []uint64) bool { return slices.Contains(drawn, firstBlockSlot) }, firstBlockSlot},
+		{"nothing drawn", func(drawn []uint64) bool { return len(drawn) == 0 }, lastBlockSlot},
+		{"only slots without a block drawn", func(drawn []uint64) bool {
+			return len(drawn) > 0 && !slices.Contains(drawn, firstBlockSlot) && !slices.Contains(drawn, lastBlockSlot)
+		}, lastBlockSlot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, caplinStateReplayCommand(t, false, tc.draw))
+			require.ErrorContains(t, caplinStateReplayCommand(t, true, tc.draw), fmt.Sprintf("CaplinStateReplay: slot %d: expected state root", tc.compared))
+		})
+	}
 }

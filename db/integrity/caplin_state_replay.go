@@ -65,7 +65,19 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()
 	var checked uint64
-	for slot := range sc.NewSampler().BlockNums(0, lastSlot+1) {
+	slots := func(yield func(uint64) bool) {
+		for slot := range sc.NewSampler().BlockNums(0, lastSlot+1) {
+			if !yield(slot) {
+				return
+			}
+		}
+		for back := uint64(0); back <= lastSlot && checked == 0 && firstErr == nil; back++ {
+			if !yield(lastSlot - back) {
+				return
+			}
+		}
+	}
+	for slot := range slots {
 		hasBlock, slotErr := checkCaplinStateReplaySlot(ctx, tx, reader, beaconBlocks, slot)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return errors.Join(firstErr, ctxErr)
@@ -83,7 +95,7 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 		}
 	}
 	if firstErr == nil && checked == 0 {
-		return fmt.Errorf("CaplinStateReplay: compared no state: no sampled slot up to %d has a block (seed %d, sample ratio %g)", lastSlot, sc.Seed, sc.SampleRatio)
+		return fmt.Errorf("CaplinStateReplay: compared no state: no slot up to %d has a block", lastSlot)
 	}
 	logger.Info("[integrity] CaplinStateReplay: compared state roots", "states", checked, "lastSlot", lastSlot)
 	return firstErr
