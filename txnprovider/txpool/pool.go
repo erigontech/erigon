@@ -925,7 +925,7 @@ func (p *TxPool) FilterKnownIdHashes(tx kv.Tx, hashes Hashes) (unknownHashes Has
 // supply a corrected blob sidecar because the transaction hash does not cover it.
 func refetchableDiscard(reason txpoolcfg.DiscardReason) bool {
 	switch reason {
-	case txpoolcfg.InvalidSender, txpoolcfg.NonceTooDistant, txpoolcfg.BlobNonceGap,
+	case txpoolcfg.InvalidSender, txpoolcfg.NonceTooDistant, txpoolcfg.BlobNonceGap, txpoolcfg.ErrGetSenderInfo,
 		txpoolcfg.FrameValidationUnavailable, txpoolcfg.FrameStateChanged,
 		txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail, txpoolcfg.UnmatchedBlobTxExt:
 		return true
@@ -3862,6 +3862,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 			mt.announced = false
 		} else if a.reason == txpoolcfg.ErrGetSenderInfo {
 			p.forgetUnusedSenders([]uint64{a.txn.SenderID})
+			p.discardReasonsLRU.Add(string(a.txn.IDHash[:]), a.reason)
 		}
 	}
 

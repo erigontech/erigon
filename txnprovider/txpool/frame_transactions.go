@@ -151,6 +151,7 @@ func (p *TxPool) restoreFramesLocked(view kvcache.CacheView, blockNum uint64, tx
 			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}, false, 0))
 		} else {
 			p.forgetUnusedSenders([]uint64{txn.SenderID})
+			p.discardReasonsLRU.Add(string(txn.IDHash[:]), reason)
 		}
 	}
 	return parked
