@@ -29,7 +29,6 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -47,8 +46,6 @@ import (
 )
 
 type validatorStatus int
-
-var validatorJsonTemplate = "{\"index\":\"%d\",\"status\":\"%s\",\"balance\":\"%d\",\"validator\":{\"pubkey\":\"0x%x\",\"withdrawal_credentials\":\"0x%x\",\"effective_balance\":\"%d\",\"slashed\":%t,\"activation_eligibility_epoch\":\"%d\",\"activation_epoch\":\"%d\",\"exit_epoch\":\"%d\",\"withdrawable_epoch\":\"%d\"}}"
 
 const (
 	validatorPendingInitialized validatorStatus = 1  //"pending_initialized"
@@ -630,12 +627,6 @@ func (a *ApiHandler) getValidatorBalances(ctx context.Context, blockId *beaconht
 	return responseValidatorsBalances(filterIndicies, balances, *slot <= a.forkchoiceStore.FinalizedSlot(), isOptimistic), nil
 }
 
-type directString string
-
-func (d directString) MarshalJSON() ([]byte, error) {
-	return []byte(d), nil
-}
-
 type validatorEntry struct {
 	index     int
 	validator solid.ValidatorView
@@ -714,7 +705,6 @@ func responseValidatorEntries(w http.ResponseWriter, entries iter.Seq[validatorE
 }
 
 func appendValidatorJSON(dst []byte, e validatorEntry, status validatorStatus, comma bool) []byte {
-	v := e.validator
 	if comma {
 		dst = append(dst, ',')
 	}
@@ -724,43 +714,21 @@ func appendValidatorJSON(dst []byte, e validatorEntry, status validatorStatus, c
 	dst = append(dst, status.String()...)
 	dst = append(dst, `","balance":"`...)
 	dst = strconv.AppendUint(dst, e.balance, 10)
-	dst = append(dst, `","validator":{"pubkey":"0x`...)
-	dst = hex.AppendEncode(dst, v.PublicKeyBytes())
-	dst = append(dst, `","withdrawal_credentials":"0x`...)
-	credentials := v.WithdrawalCredentials()
-	dst = hex.AppendEncode(dst, credentials[:])
-	dst = append(dst, `","effective_balance":"`...)
-	dst = strconv.AppendUint(dst, v.EffectiveBalance(), 10)
-	dst = append(dst, `","slashed":`...)
-	dst = strconv.AppendBool(dst, v.Slashed())
-	dst = append(dst, `,"activation_eligibility_epoch":"`...)
-	dst = strconv.AppendUint(dst, v.ActivationEligibilityEpoch(), 10)
-	dst = append(dst, `","activation_epoch":"`...)
-	dst = strconv.AppendUint(dst, v.ActivationEpoch(), 10)
-	dst = append(dst, `","exit_epoch":"`...)
-	dst = strconv.AppendUint(dst, v.ExitEpoch(), 10)
-	dst = append(dst, `","withdrawable_epoch":"`...)
-	dst = strconv.AppendUint(dst, v.WithdrawableEpoch(), 10)
-	return append(dst, `"}}`...)
+	dst = append(dst, `","validator":`...)
+	dst = e.validator.AppendJSON(dst)
+	return append(dst, '}')
 }
 
 func responseValidator(idx uint64, stateEpoch uint64, balances solid.Uint64ListSSZ, validators *solid.ValidatorSet, finalized bool, optimistic bool) (*beaconhttp.BeaconResponse, error) {
-	var b strings.Builder
-	var err error
 	if idx >= uint64(validators.Length()) {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validator not found"))
 	}
 
 	v := validators.Get(int(idx))
-	status := validatorStatusFromValidator(v, stateEpoch, balances.Get(int(idx)))
-
-	if _, err = b.WriteString(fmt.Sprintf(validatorJsonTemplate, idx, status.String(), balances.Get(int(idx)), v.PublicKeyBytes(), v.WithdrawalCredentials(), v.EffectiveBalance(), v.Slashed(), v.ActivationEligibilityEpoch(), v.ActivationEpoch(), v.ExitEpoch(), v.WithdrawableEpoch())); err != nil {
-		return nil, err
-	}
-
-	_, err = b.WriteString("\n")
-
-	return newBeaconResponse(directString(b.String())).WithFinalized(finalized).WithOptimistic(optimistic), err
+	balance := balances.Get(int(idx))
+	status := validatorStatusFromValidator(v, stateEpoch, balance)
+	buf := appendValidatorJSON(make([]byte, 0, 576), validatorEntry{index: int(idx), validator: v, balance: balance}, status, false)
+	return newBeaconResponse(json.RawMessage(buf)).WithFinalized(finalized).WithOptimistic(optimistic), nil
 }
 
 func responseValidatorsBalances(filterIndicies []uint64, balances solid.Uint64ListSSZ, finalized, optimistic bool) *beaconhttp.BeaconResponse {

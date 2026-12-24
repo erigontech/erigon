@@ -201,7 +201,8 @@ type SimulatedBlockResult = *ethapi.RPCBlock
 type SimulationResult = ethapi.RPCBlocks
 
 // SimulateV1 implements the eth_simulateV1 JSON-RPC method.
-func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockNrOrHash *rpc.BlockNumberOrHash) (SimulationResult, error) {
+func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, blockNrOrHash *rpc.BlockNumberOrHash) (_ SimulationResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if len(req.BlockStateCalls) == 0 {
 		return nil, &rpc.InvalidParamsError{Message: "empty input"}
 	}

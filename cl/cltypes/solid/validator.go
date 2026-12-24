@@ -18,10 +18,12 @@ package solid
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/prysmaticlabs/gohashtree"
 
@@ -31,6 +33,8 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 )
+
+const validatorJSONMaxSize = 440
 
 // The Validator type represents an Ethereum 2.0 validator.
 // It is stored as a flat buffer, which is a serialized representation of the struct.
@@ -105,8 +109,33 @@ func (v ValidatorView) IsSlashable(epoch uint64) bool {
 	return Validator(v.b).IsSlashable(epoch)
 }
 
+func (v ValidatorView) AppendJSON(dst []byte) []byte {
+	dst = append(dst, `{"pubkey":"0x`...)
+	dst = hex.AppendEncode(dst, v.PublicKeyBytes())
+	if layout, ok := LayoutForRecordLen(len(v.b)); ok && layout.HasVrfRoot {
+		dst = append(dst, `","vrf_root":"0x`...)
+		dst = hex.AppendEncode(dst, v.b[layout.PubKeySize:layout.PubKeySize+validatorVrfRootSize])
+	}
+	tail := len(v.b) - validatorTailSize
+	dst = append(dst, `","withdrawal_credentials":"0x`...)
+	dst = hex.AppendEncode(dst, v.b[tail:tail+32])
+	dst = append(dst, `","effective_balance":"`...)
+	dst = strconv.AppendUint(dst, v.EffectiveBalance(), 10)
+	dst = append(dst, `","slashed":`...)
+	dst = strconv.AppendBool(dst, v.Slashed())
+	dst = append(dst, `,"activation_eligibility_epoch":"`...)
+	dst = strconv.AppendUint(dst, v.ActivationEligibilityEpoch(), 10)
+	dst = append(dst, `","activation_epoch":"`...)
+	dst = strconv.AppendUint(dst, v.ActivationEpoch(), 10)
+	dst = append(dst, `","exit_epoch":"`...)
+	dst = strconv.AppendUint(dst, v.ExitEpoch(), 10)
+	dst = append(dst, `","withdrawable_epoch":"`...)
+	dst = strconv.AppendUint(dst, v.WithdrawableEpoch(), 10)
+	return append(dst, `"}`...)
+}
+
 func (v ValidatorView) MarshalJSON() ([]byte, error) {
-	return Validator(v.b).MarshalJSON()
+	return v.AppendJSON(make([]byte, 0, validatorJSONMaxSize)), nil
 }
 
 func NewValidator() Validator {
@@ -404,31 +433,7 @@ func (v Validator) IsSlashable(epoch uint64) bool {
 }
 
 func (v Validator) MarshalJSON() ([]byte, error) {
-	var vrfRoot hexutil.Bytes
-	if layout, ok := LayoutForRecordLen(len(v)); ok && layout.HasVrfRoot {
-		vrfRoot = hexutil.Bytes(v[layout.PubKeySize : layout.PubKeySize+validatorVrfRootSize])
-	}
-	return json.Marshal(struct {
-		PublicKey                  hexutil.Bytes `json:"pubkey"`
-		VrfRoot                    hexutil.Bytes `json:"vrf_root,omitempty"`
-		WithdrawalCredentials      common.Hash   `json:"withdrawal_credentials"`
-		EffectiveBalance           uint64        `json:"effective_balance,string"`
-		Slashed                    bool          `json:"slashed"`
-		ActivationEligibilityEpoch uint64        `json:"activation_eligibility_epoch,string"`
-		ActivationEpoch            uint64        `json:"activation_epoch,string"`
-		ExitEpoch                  uint64        `json:"exit_epoch,string"`
-		WithdrawableEpoch          uint64        `json:"withdrawable_epoch,string"`
-	}{
-		PublicKey:                  v.PublicKeyBytes(),
-		VrfRoot:                    vrfRoot,
-		WithdrawalCredentials:      v.WithdrawalCredentials(),
-		EffectiveBalance:           v.EffectiveBalance(),
-		Slashed:                    v.Slashed(),
-		ActivationEligibilityEpoch: v.ActivationEligibilityEpoch(),
-		ActivationEpoch:            v.ActivationEpoch(),
-		ExitEpoch:                  v.ExitEpoch(),
-		WithdrawableEpoch:          v.WithdrawableEpoch(),
-	})
+	return v.View().MarshalJSON()
 }
 
 func (v *Validator) UnmarshalJSON(input []byte) error {
