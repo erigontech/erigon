@@ -75,3 +75,25 @@ func TestMissingActiveIndiciesAreNotCached(t *testing.T) {
 		})
 	}
 }
+
+func TestAttestationRewardsMissingRandaoMix(t *testing.T) {
+	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), true)
+	head := blocks[len(blocks)-1].Block
+	headRoot, err := head.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadVal, fcu.HeadSlotVal, fcu.FinalizedSlotVal = headRoot, head.Slot, math.MaxUint64
+
+	slotsPerEpoch := h.beaconChainCfg.SlotsPerEpoch
+	headEpoch := head.Slot / slotsPerEpoch
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		key := base_encoding.Encode64ToBytes4((headEpoch - 2) * slotsPerEpoch)
+		row, err := tx.GetOne(kv.RandaoMixes, key)
+		require.NoError(t, err)
+		require.NotEmpty(t, row)
+		return tx.Delete(kv.RandaoMixes, key)
+	}))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("/eth/v1/beacon/rewards/attestations/%d", headEpoch-1), http.NoBody))
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "randao mix")
+}
