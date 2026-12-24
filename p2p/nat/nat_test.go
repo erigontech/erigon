@@ -20,12 +20,16 @@
 package nat
 
 import (
+	"errors"
 	"math/rand/v2"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/log/v3"
 )
 
 // This test checks that autodisc doesn't hang and returns
@@ -98,4 +102,38 @@ func TestPMPStopsWaitingForSilentGateway(t *testing.T) {
 	case <-time.After(2 * pmpRequestTimeout):
 		t.Fatal("a silent gateway must not block the caller")
 	}
+}
+
+type lateGateway struct {
+	ExtIP
+	failures int
+	attempts []time.Time
+}
+
+func (g *lateGateway) SupportsMapping() bool { return true }
+
+func (g *lateGateway) AddMapping(string, int, int, string, time.Duration) error {
+	g.attempts = append(g.attempts, time.Now())
+	if len(g.attempts) <= g.failures {
+		return errors.New("no answer")
+	}
+	return nil
+}
+
+func TestMapRetriesSoonAfterFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gateway := &lateGateway{failures: 2}
+		quit := make(chan struct{})
+		start := time.Now()
+		go Map(gateway, quit, "tcp", 30303, 30303, "test", log.New())
+		time.Sleep(12 * time.Minute)
+		close(quit)
+		synctest.Wait()
+
+		var attempts []time.Duration
+		for _, at := range gateway.attempts {
+			attempts = append(attempts, at.Sub(start))
+		}
+		require.Equal(t, []time.Duration{0, 30 * time.Second, 90 * time.Second, 11*time.Minute + 30*time.Second}, attempts)
+	})
 }
