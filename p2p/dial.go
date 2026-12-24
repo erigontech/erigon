@@ -27,6 +27,7 @@ import (
 	"fmt"
 	mrand "math/rand"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -154,6 +155,7 @@ type dialConfig struct {
 	maxActiveDials int              // maximum number of active dials
 	netRestrict    *netutil.Netlist // IP whitelist, disabled if nil
 	resolver       nodeResolver
+	lookupIP       func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	dialer         NodeDialer
 	log            log.Logger
 	clock          mclock.Clock
@@ -166,6 +168,9 @@ func (cfg dialConfig) withDefaults() dialConfig {
 	}
 	if cfg.clock == nil {
 		cfg.clock = mclock.System{}
+	}
+	if cfg.lookupIP == nil {
+		cfg.lookupIP = net.DefaultResolver.LookupNetIP
 	}
 	if cfg.rand == nil {
 		seedb := make([]byte, 8)
@@ -484,7 +489,7 @@ func (d *dialScheduler) checkDial(n *enode.Node) error {
 		// Let the inbound handshake finish instead of racing it with a new outbound dial.
 		return errPendingInbound
 	}
-	if d.netRestrict != nil && !d.netRestrict.Contains(n.IP()) {
+	if d.netRestrict != nil && n.Hostname() == "" && !d.netRestrict.Contains(n.IP()) {
 		return errNotWhitelisted
 	}
 	if d.history.contains(string(n.ID().Bytes())) {
@@ -560,11 +565,17 @@ type dialTask struct {
 	destPtr      atomic.Pointer[enode.Node]
 	lastResolved mclock.AbsTime
 	resolveDelay time.Duration
+	dnsNode      *enode.Node
+	dnsFailed    mclock.AbsTime
+	dnsDelay     time.Duration
 }
 
 func newDialTask(dest *enode.Node, flags connFlag) *dialTask {
 	t := &dialTask{flags: flags, staticPoolIndex: -1}
 	t.destPtr.Store(dest)
+	if flags&staticDialedConn != 0 && dest.IP() == nil && dest.Hostname() != "" {
+		t.dnsNode = dest
+	}
 	return t
 }
 
@@ -577,6 +588,9 @@ type dialError struct {
 }
 
 func (t *dialTask) run(d *dialScheduler) {
+	if t.dnsNode != nil {
+		t.resolveDNS(d)
+	}
 	if t.needResolve() && !t.resolve(d) {
 		return
 	}
@@ -597,6 +611,21 @@ func (t *dialTask) needResolve() bool {
 	return t.flags&staticDialedConn != 0 && t.dest().IP() == nil
 }
 
+func (t *dialTask) resolveDNS(d *dialScheduler) {
+	if time.Duration(d.clock.Now()-t.dnsFailed) < t.dnsDelay {
+		return
+	}
+	resolved, err := t.dnsNode.ResolveHostname(d.ctx, d.lookupIP)
+	if err != nil {
+		t.dnsFailed = d.clock.Now()
+		t.dnsDelay = min(2*max(t.dnsDelay, initialResolveDelay), maxResolveDelay)
+		d.log.Warn("[p2p] DNS lookup of static node failed", "id", t.dnsNode.ID(), "newdelay", t.dnsDelay, "err", err)
+		return
+	}
+	t.dnsDelay = 0
+	t.destPtr.Store(resolved)
+}
+
 // resolve attempts to find the current endpoint for the destination
 // using discovery.
 //
@@ -615,7 +644,7 @@ func (t *dialTask) resolve(d *dialScheduler) bool {
 	}
 	resolved := d.resolver.Resolve(t.dest())
 	t.lastResolved = d.clock.Now()
-	if resolved == nil {
+	if resolved == nil || resolved.IP() == nil {
 		t.resolveDelay *= 2
 		if t.resolveDelay > maxResolveDelay {
 			t.resolveDelay = maxResolveDelay
@@ -632,6 +661,10 @@ func (t *dialTask) resolve(d *dialScheduler) bool {
 
 // dial performs the actual connection attempt.
 func (t *dialTask) dial(d *dialScheduler, dest *enode.Node) error {
+	if d.netRestrict != nil && !d.netRestrict.Contains(dest.IP()) {
+		d.log.Debug("[p2p] Dial skipped", "id", dest.ID(), "addr", nodeAddr(dest), "reason", errNotWhitelisted)
+		return errNotWhitelisted
+	}
 	fd, err := d.dialer.Dial(d.ctx, dest)
 	if err != nil {
 		cleanErr := cleanupDialErr(err)
