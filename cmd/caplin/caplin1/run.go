@@ -209,6 +209,38 @@ func disableStatesArchiveAtPQ(config *clparams.CaplinConfig, beaconConfig *clpar
 	}
 }
 
+func loadGenesisStateFromSSZ(stateBytes []byte, beaconConfig *clparams.BeaconChainConfig) (*state.CachingBeaconState, error) {
+	genesisState := state.New(beaconConfig)
+
+	// Detect actual state version from fork.current_version embedded in the SSZ bytes.
+	// SSZ layout: genesis_time(8) + genesis_validators_root(32) + slot(8) + fork.previous_version(4) → offset 52.
+	// External genesis tools (e.g. ethpandaops) may not yet support the latest fork, so the
+	// SSZ could be at an older version (e.g. Fulu) even when the config expects GLOAS at epoch 0.
+	targetVersion := beaconConfig.GetCurrentStateVersion(beaconConfig.GenesisEpoch)
+	actualVersion := targetVersion
+	const forkCurrentVersionOffset = 52
+	if len(stateBytes) >= forkCurrentVersionOffset+4 {
+		var forkVersion common.Bytes4
+		copy(forkVersion[:], stateBytes[forkCurrentVersionOffset:forkCurrentVersionOffset+4])
+		if entry, ok := beaconConfig.ForkVersionSchedule[forkVersion]; ok {
+			actualVersion = entry.StateVersion
+		}
+	}
+
+	if err := genesisState.DecodeSSZ(stateBytes, int(actualVersion)); err != nil {
+		return nil, fmt.Errorf("could not decode genesis state (detected version %s): %w", actualVersion, err)
+	}
+
+	// If the genesis SSZ is at an older fork version than expected, apply sequential upgrades.
+	if actualVersion < targetVersion {
+		log.Info("[Caplin] Upgrading genesis state to target fork", "from", actualVersion, "to", targetVersion)
+		if err := upgradeGenesisState(genesisState, actualVersion, targetVersion); err != nil {
+			return nil, fmt.Errorf("could not upgrade genesis state from %s to %s: %w", actualVersion, targetVersion, err)
+		}
+	}
+	return genesisState, nil
+}
+
 func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
@@ -237,33 +269,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		if err != nil {
 			return fmt.Errorf("could not read provided genesis state file: %w", err)
 		}
-		genesisState = state.New(beaconConfig)
-
-		// Detect actual state version from fork.current_version embedded in the SSZ bytes.
-		// SSZ layout: genesis_time(8) + genesis_validators_root(32) + slot(8) + fork.previous_version(4) → offset 52.
-		// External genesis tools (e.g. ethpandaops) may not yet support the latest fork, so the
-		// SSZ could be at an older version (e.g. Fulu) even when the config expects GLOAS at epoch 0.
-		targetVersion := beaconConfig.GetCurrentStateVersion(beaconConfig.GenesisEpoch)
-		actualVersion := targetVersion
-		const forkCurrentVersionOffset = 52
-		if len(stateBytes) >= forkCurrentVersionOffset+4 {
-			var forkVersion common.Bytes4
-			copy(forkVersion[:], stateBytes[forkCurrentVersionOffset:forkCurrentVersionOffset+4])
-			if entry, ok := beaconConfig.ForkVersionSchedule[forkVersion]; ok {
-				actualVersion = entry.StateVersion
-			}
-		}
-
-		if err := genesisState.DecodeSSZ(stateBytes, int(actualVersion)); err != nil {
-			return fmt.Errorf("could not decode genesis state (detected version %s): %w", actualVersion, err)
-		}
-
-		// If the genesis SSZ is at an older fork version than expected, apply sequential upgrades.
-		if actualVersion < targetVersion {
-			log.Info("[Caplin] Upgrading genesis state to target fork", "from", actualVersion, "to", targetVersion)
-			if err := upgradeGenesisState(genesisState, actualVersion, targetVersion); err != nil {
-				return fmt.Errorf("could not upgrade genesis state from %s to %s: %w", actualVersion, targetVersion, err)
-			}
+		genesisState, err = loadGenesisStateFromSSZ(stateBytes, beaconConfig)
+		if err != nil {
+			return err
 		}
 	} else {
 		networkConfig, beaconConfig = clparams.GetConfigsByNetwork(config.NetworkId)

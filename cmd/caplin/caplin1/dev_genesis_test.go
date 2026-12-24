@@ -8,6 +8,8 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -189,4 +191,123 @@ func TestWriteDevGenesisBeaconBlockIzar(t *testing.T) {
 	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, cfg.GenesisSlot)
 	require.NoError(t, err)
 	require.Equal(t, common.Hash(genesisRoot), canonicalRoot)
+}
+
+func newIzarGenesisConfig() clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = 0
+	cfg.HezeForkEpoch = 0
+	cfg.IzarForkEpoch = 0
+	cfg.InitializeForkSchedule()
+	return cfg
+}
+
+func TestLoadGenesisStateFromSSZIzar(t *testing.T) {
+	cfg := newIzarGenesisConfig()
+	genesisState := state.New(&cfg)
+	genesisState.SetVersion(clparams.IzarVersion)
+	izarVersion := utils.Uint32ToBytes4(uint32(cfg.IzarForkVersion))
+	genesisState.SetFork(&cltypes.Fork{
+		PreviousVersion: izarVersion,
+		CurrentVersion:  izarVersion,
+		Epoch:           0,
+	})
+	for i := range 2 {
+		v := solid.NewValidatorPQ()
+		var pk, vrf common.Bytes40
+		pk[0] = 0x10 + byte(i)
+		vrf[0] = 0x20 + byte(i)
+		v.SetPublicKeyBytes(pk[:])
+		v.SetVrfRoot(vrf)
+		v.SetExecutionAddress(common.Address{0x30 + byte(i)})
+		v.SetMaxEffectiveBalance(uint64(64_000_000_000 + i*32_000_000_000))
+		v.SetEffectiveBalance(uint64(64_000_000_000 + i*32_000_000_000))
+		v.SetExitEpoch(cfg.FarFutureEpoch)
+		v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+		require.NoError(t, genesisState.AddValidator(v, v.EffectiveBalance()))
+	}
+	windowLen := int((2 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch)
+	ptcSize := int(cfg.PtcSizeIzar)
+	ptcWindow := solid.NewUint64VectorOfVectors(windowLen, ptcSize)
+	ptcWindow.Get(0).Set(ptcSize-1, 1)
+	genesisState.SetPtcWindow(ptcWindow)
+	emptyRequestsRoot, err := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.IzarVersion).HashSSZ()
+	require.NoError(t, err)
+	bid := &cltypes.ExecutionPayloadBid{
+		ParentBlockHash:       common.HexToHash("0x11"),
+		BlockHash:             common.HexToHash("0x22"),
+		GasLimit:              30_000_000,
+		BlobKzgCommitments:    *solid.NewStaticProgressiveListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48),
+		ExecutionRequestsRoot: emptyRequestsRoot,
+	}
+	genesisState.SetLatestExecutionPayloadBid(bid)
+
+	wantRoot, err := genesisState.HashSSZ()
+	require.NoError(t, err)
+	enc, err := genesisState.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	got, err := loadGenesisStateFromSSZ(enc, &cfg)
+	require.NoError(t, err)
+	require.Equal(t, clparams.IzarVersion, got.Version())
+	gotRoot, err := got.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantRoot, gotRoot)
+	require.Equal(t, genesisState.Fork(), got.Fork())
+	require.Equal(t, genesisState.ValidatorLength(), got.ValidatorLength())
+	for i := range genesisState.ValidatorLength() {
+		wantV, err := genesisState.ValidatorForValidatorIndex(i)
+		require.NoError(t, err)
+		gotV, err := got.ValidatorForValidatorIndex(i)
+		require.NoError(t, err)
+		require.Equal(t, wantV.XMSSPublicKey(), gotV.XMSSPublicKey())
+		require.Equal(t, wantV.VrfRoot(), gotV.VrfRoot())
+		require.Equal(t, wantV.ExecutionAddress(), gotV.ExecutionAddress())
+		require.Equal(t, wantV.MaxEffectiveBalance(), gotV.MaxEffectiveBalance())
+	}
+	require.Equal(t, ptcSize, got.GetPtcWindow().Get(0).Length())
+	require.Equal(t, uint64(1), got.GetPtcWindow().Get(0).Get(ptcSize-1))
+	wantBidEnc, err := bid.EncodeSSZ(nil)
+	require.NoError(t, err)
+	gotBidEnc, err := got.GetLatestExecutionPayloadBid().EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, wantBidEnc, gotBidEnc)
+	wantBidRoot, err := bid.HashSSZ()
+	require.NoError(t, err)
+	gotBidRoot, err := got.GetLatestExecutionPayloadBid().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, wantBidRoot, gotBidRoot)
+	require.Equal(t, common.Hash(emptyRequestsRoot), got.GetLatestExecutionPayloadBid().ExecutionRequestsRoot)
+}
+
+func TestLoadGenesisStateFromSSZPhase0UpgradesToIzar(t *testing.T) {
+	cfg := newIzarGenesisConfig()
+	genesisState := state.New(&cfg)
+	genesisState.SetVersion(clparams.Phase0Version)
+	phase0Version := utils.Uint32ToBytes4(uint32(cfg.GenesisForkVersion))
+	genesisState.SetFork(&cltypes.Fork{
+		PreviousVersion: phase0Version,
+		CurrentVersion:  phase0Version,
+		Epoch:           0,
+	})
+	for i := range int(cfg.SlotsPerEpoch) {
+		ikm := [32]byte{byte(i + 1)}
+		key, err := bls.NewPrivateKeyFromIKM(ikm[:])
+		require.NoError(t, err)
+		pk := common.Bytes48(bls.CompressPublicKey(key.PublicKey()))
+		v := solid.NewValidatorFromParameters(pk, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+		require.NoError(t, genesisState.AddValidator(v, cfg.MaxEffectiveBalance))
+	}
+
+	enc, err := genesisState.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	_, err = loadGenesisStateFromSSZ(enc, &cfg)
+	require.ErrorContains(t, err, "could not upgrade genesis state from phase0 to izar: UpgradeToIzar: ComputeProposerIndices: no unslashed validators")
 }

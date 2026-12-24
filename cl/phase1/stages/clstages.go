@@ -620,13 +620,9 @@ func writeGenesisBeaconBlock(ctx context.Context, cfg *Cfg) error {
 	}
 	blk.StateRoot = stateRoot
 
-	// The genesis block body is BeaconBlockBody() with all default/empty values per the spec.
-	// SyncAggregate needs preset-aware bitvector sizing; ExecutionPayload sub-fields
-	// must be initialized (non-nil) for SSZ encoding.
-	body := genesisBeaconBody(cfg.state, cfg.beaconCfg)
-	blk.Body = body
+	initGenesisBeaconBody(blk.Body, cfg.state, cfg.beaconCfg)
 
-	bodyRoot, err := body.HashSSZ()
+	bodyRoot, err := blk.Body.HashSSZ()
 	if err != nil {
 		return fmt.Errorf("genesis body HashSSZ failed: %w", err)
 	}
@@ -651,9 +647,11 @@ func writeGenesisBeaconBlock(ctx context.Context, cfg *Cfg) error {
 	})
 }
 
-func genesisBeaconBody(genesisState *state.CachingBeaconState, beaconCfg *clparams.BeaconChainConfig) *cltypes.BeaconBody {
+func initGenesisBeaconBody(body *cltypes.BeaconBody, genesisState *state.CachingBeaconState, beaconCfg *clparams.BeaconChainConfig) {
 	version := genesisState.Version()
-	body := cltypes.NewBeaconBody(beaconCfg, version)
+	// The genesis block body is BeaconBlockBody() with all default/empty values per the spec.
+	// SyncAggregate needs preset-aware bitvector sizing; ExecutionPayload sub-fields
+	// must be initialized (non-nil) for SSZ encoding.
 	if version.HasSyncCommittee() {
 		body.SyncAggregate = cltypes.NewSyncAggregateWithSize(int(beaconCfg.SyncCommitteeSize) / 8)
 	}
@@ -670,7 +668,6 @@ func genesisBeaconBody(genesisState *state.CachingBeaconState, beaconCfg *clpara
 			body.SignedExecutionPayloadBid.Message = bid
 		}
 	}
-	return body
 }
 
 // refreshStatusFromForkChoice updates the advertised P2P status using local forkchoice state.

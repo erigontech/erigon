@@ -158,6 +158,13 @@ func TestProposerPreferencesServiceIgnoresIzarUpgradeEpoch(t *testing.T) {
 			require.NotContains(t, fmt.Sprint(err), "upgrade epoch")
 		})
 	}
+	t.Run("izar at genesis epoch 0", func(t *testing.T) {
+		service, _, clock, _, _ := setupProposerPreferencesService(t, gomock.NewController(t))
+		service.beaconCfg.IzarForkEpoch = 0
+		clock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
+		err := service.ProcessMessage(t.Context(), nil, newTestSignedProposerPreferences(0, 42))
+		require.NotContains(t, fmt.Sprint(err), "upgrade epoch")
+	})
 }
 
 // Preferences for the first Gloas epoch are signed while the dependent state still carries the Fulu fork.

@@ -56,7 +56,9 @@ func TestWriteGenesisBeaconBlockGloas(t *testing.T) {
 	require.NoError(t, err)
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 
-	require.NotNil(t, genesisBeaconBody(genesisState, &config).SyncAggregate)
+	gloasBody := cltypes.NewBeaconBody(&config, clparams.GloasVersion)
+	initGenesisBeaconBody(gloasBody, genesisState, &config)
+	require.NotNil(t, gloasBody.SyncAggregate)
 	require.NoError(t, writeGenesisBeaconBlock(t.Context(), &Cfg{
 		state: genesisState, beaconCfg: &config, indiciesDB: db,
 	}))
@@ -83,7 +85,8 @@ func TestWriteGenesisBeaconBlockIzar(t *testing.T) {
 	bid.ParentBlockHash = genesisHash
 	genesisState.SetLatestExecutionPayloadBid(bid)
 
-	body := genesisBeaconBody(genesisState, &config)
+	body := cltypes.NewBeaconBody(&config, clparams.IzarVersion)
+	initGenesisBeaconBody(body, genesisState, &config)
 	require.Nil(t, body.SyncAggregate)
 	require.Equal(t, bid, body.SignedExecutionPayloadBid.Message)
 
