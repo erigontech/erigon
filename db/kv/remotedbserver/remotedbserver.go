@@ -293,9 +293,15 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 		default:
 		case <-txTicker.C:
 			for _, c := range cursors { // save positions of cursor, will restore after Tx reopening
-				if err := c.save(); err != nil {
+				if !c.onRow {
+					continue
+				}
+				k, v, err := c.c.Current()
+				if err != nil {
 					return fmt.Errorf("kvserver: %w", err)
 				}
+				c.k = bytes.Clone(k)
+				c.v = bytes.Clone(v)
 			}
 
 			if err := s.renew(stream.Context(), id); err != nil {
@@ -304,9 +310,23 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			if err := s.with(id, func(tx kv.TemporalTx) error {
 				viewStream.setView(tx)
 				for _, c := range cursors { // restore all cursors position
-					if err := c.restore(tx); err != nil {
+					var err error
+					c.c, err = tx.Cursor(c.bucket) //nolint:gocritic
+					if err != nil {
+						return err
+					}
+					var k []byte
+					if c.onRow {
+						if casted, ok := c.c.(kv.CursorDupSort); ok {
+							k, _, err = casted.SeekBothExact(c.k, c.v)
+						} else {
+							k, _, err = c.c.SeekExact(c.k)
+						}
+					}
+					if err != nil {
 						return fmt.Errorf("server-side error: %w", err)
 					}
+					c.onRow, c.lost = k != nil, k == nil
 				}
 				return nil
 			}); err != nil {
@@ -315,10 +335,9 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 		}
 
 		var c kv.Cursor
-		if in.BucketName == "" {
-			if _, ok := cursors[in.Cursor]; !ok {
-				return fmt.Errorf("server-side error: unknown Cursor=%d, Op=%s", in.Cursor, in.Op)
-			}
+		cInfo, ok := cursors[in.Cursor]
+		if !ok && in.Op != remoteproto.Op_OPEN && in.Op != remoteproto.Op_OPEN_DUP_SORT {
+			return fmt.Errorf("server-side error: unknown Cursor=%d, Op=%s", in.Cursor, in.Op)
 		}
 		switch in.Op {
 		case remoteproto.Op_OPEN:
@@ -362,10 +381,6 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			}
 			continue
 		case remoteproto.Op_CLOSE:
-			cInfo, ok := cursors[in.Cursor]
-			if !ok {
-				return fmt.Errorf("server-side error: unknown Cursor=%d, Op=%s", in.Cursor, in.Op)
-			}
 			cInfo.c.Close()
 			delete(cursors, in.Cursor)
 			if err := stream.Send(&remoteproto.Pair{}); err != nil {
@@ -375,7 +390,7 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 		default:
 		}
 
-		if err := handleOp(cursors[in.Cursor], stream, in); err != nil {
+		if err := handleOp(cInfo, stream, in); err != nil {
 			return fmt.Errorf("server-side error: %w", err)
 		}
 	}
@@ -389,40 +404,12 @@ type cursorInfo struct {
 	lost   bool
 }
 
-func (ci *cursorInfo) save() error {
-	ci.k, ci.v = nil, nil
-	if !ci.onRow {
-		return nil
-	}
-	k, v, err := ci.c.Current()
-	ci.k, ci.v = bytes.Clone(k), bytes.Clone(v)
-	return err
-}
-
-func (ci *cursorInfo) restore(tx kv.TemporalTx) error {
-	c, err := tx.Cursor(ci.bucket) //nolint:gocritic
-	if err != nil {
-		return err
-	}
-	ci.c = c
-	var k []byte
-	if ci.k != nil {
-		if dup, ok := c.(kv.CursorDupSort); ok {
-			k, _, err = dup.SeekBothExact(ci.k, ci.v)
-		} else {
-			k, _, err = c.SeekExact(ci.k)
-		}
-	}
-	ci.onRow, ci.lost = k != nil, k == nil
-	return err
-}
-
 func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cursor) error {
 	if ci.lost {
 		switch in.Op {
 		case remoteproto.Op_FIRST, remoteproto.Op_LAST, remoteproto.Op_SEEK, remoteproto.Op_SEEK_BOTH, remoteproto.Op_SEEK_EXACT, remoteproto.Op_SEEK_BOTH_EXACT:
 		default:
-			return fmt.Errorf("%s: cursor has no position after the read transaction was renewed, seek again", in.Op)
+			return fmt.Errorf("%s: cursor lost its position when the read transaction was renewed, open a new transaction", in.Op)
 		}
 	}
 	c := ci.c
@@ -465,7 +452,15 @@ func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cu
 	if err != nil {
 		return err
 	}
-	ci.onRow, ci.lost = k != nil || v != nil, false
+	found := k != nil || v != nil
+	switch in.Op {
+	case remoteproto.Op_CURRENT:
+	case remoteproto.Op_NEXT_DUP, remoteproto.Op_PREV, remoteproto.Op_PREV_DUP, remoteproto.Op_PREV_NO_DUP:
+		ci.onRow = ci.onRow || found
+	default:
+		ci.onRow = found
+	}
+	ci.lost = false
 
 	if err := stream.Send(&remoteproto.Pair{K: k, V: v}); err != nil {
 		return err

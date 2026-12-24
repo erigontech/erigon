@@ -40,11 +40,12 @@ type cursorStep struct {
 
 type scriptedTxStream struct {
 	remoteproto.KV_TxServer
-	ctx     context.Context
-	steps   []cursorStep
-	mutate  func(cursorStep)
-	cursor  uint32
-	replies []*remoteproto.Pair
+	ctx    context.Context
+	steps  []cursorStep
+	mutate func(cursorStep)
+	cursor uint32
+	op     string
+	got    []string
 }
 
 func (s *scriptedTxStream) Context() context.Context { return s.ctx }
@@ -53,7 +54,9 @@ func (s *scriptedTxStream) Send(p *remoteproto.Pair) error {
 	if s.cursor == 0 {
 		s.cursor = p.CursorId
 	}
-	s.replies = append(s.replies, p)
+	if s.op != "" {
+		s.got = append(s.got, s.op+"="+string(p.K)+string(p.V))
+	}
 	return nil
 }
 
@@ -67,44 +70,118 @@ func (s *scriptedTxStream) Recv() (*remoteproto.Cursor, error) {
 			continue
 		}
 		step.req.Cursor = s.cursor
+		s.op = step.req.Op.String()
 		return step.req, nil
 	}
 	return nil, io.EOF
 }
 
-func TestTxRenewKeepsCursorPosition(t *testing.T) {
-	const (
-		plain   = kv.DatabaseInfo
-		dupSort = kv.TblAccountHistoryVals
-	)
-	rows := map[string][]string{
-		plain:   {"a1", "c2", "e3"},
-		dupSort: {"a1", "a2", "c3", "c4", "e5", "e6"},
-	}
+const (
+	plainTable = kv.DatabaseInfo
+	dupTable   = kv.TblAccountHistoryVals
+)
 
-	open := func(table string) cursorStep {
-		op := remoteproto.Op_OPEN
-		if table == dupSort {
-			op = remoteproto.Op_OPEN_DUP_SORT
+func openCursor(table string) cursorStep {
+	op := remoteproto.Op_OPEN
+	if table == dupTable {
+		op = remoteproto.Op_OPEN_DUP_SORT
+	}
+	return cursorStep{req: &remoteproto.Cursor{Op: op, BucketName: table}}
+}
+
+func cursorOp(op remoteproto.Op, want string) cursorStep {
+	return cursorStep{req: &remoteproto.Cursor{Op: op}, want: want}
+}
+
+func seekRow(k, want string) cursorStep {
+	return cursorStep{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK, K: []byte(k)}, want: want}
+}
+
+func seekBothRow(k, v string) cursorStep {
+	return cursorStep{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_BOTH, K: []byte(k), V: []byte(v)}, want: v}
+}
+
+func runCursorScript(t *testing.T, table string, steps []cursorStep) []string {
+	t.Helper()
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	write := func(step cursorStep) {
+		if len(step.del)+len(step.put) == 0 {
+			return
 		}
-		return cursorStep{req: &remoteproto.Cursor{Op: op, BucketName: table}, want: "-"}
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			c, err := tx.RwCursorDupSort(table)
+			require.NoError(t, err)
+			defer c.Close()
+			for _, row := range step.del {
+				if table == plainTable {
+					require.NoError(t, tx.Delete(table, []byte(row[:1])))
+					continue
+				}
+				require.NoError(t, c.DeleteExact([]byte(row[:1]), []byte(row[1:])))
+			}
+			for _, row := range step.put {
+				require.NoError(t, tx.Put(table, []byte(row[:1]), []byte(row[1:])))
+			}
+			return nil
+		}))
 	}
-	do := func(op remoteproto.Op, want string) cursorStep {
-		return cursorStep{req: &remoteproto.Cursor{Op: op}, want: want}
+	rows := map[string][]string{
+		plainTable: {"a1", "c2", "e3"},
+		dupTable:   {"a1", "a2", "c3", "c4", "e5", "e6"},
 	}
-	seek := func(k, want string) cursorStep {
-		return cursorStep{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK, K: []byte(k)}, want: want}
+	write(cursorStep{put: rows[table]})
+
+	var got []string
+	synctest.Test(t, func(t *testing.T) {
+		stream := &scriptedTxStream{ctx: t.Context(), steps: append([]cursorStep{openCursor(table)}, steps...), mutate: write}
+		if err := NewKvServer(t.Context(), db, nil, nil, log.New()).Tx(stream); err != nil {
+			stream.got = append(stream.got, stream.op+"="+err.Error())
+		}
+		require.Empty(t, stream.steps)
+		got = stream.got[1:]
+	})
+	return got
+}
+
+func TestTxRenewWithoutWritesKeepsReplies(t *testing.T) {
+	moves := []remoteproto.Op{remoteproto.Op_CURRENT, remoteproto.Op_NEXT, remoteproto.Op_PREV}
+	for table, tc := range map[string]struct {
+		seeks []cursorStep
+		moves []remoteproto.Op
+	}{
+		plainTable: {[]cursorStep{seekRow("a", ""), seekRow("c", ""), seekRow("e", "")}, moves},
+		dupTable: {[]cursorStep{seekBothRow("a", "1"), seekBothRow("a", "2"), seekBothRow("c", "3"), seekBothRow("c", "4"), seekBothRow("e", "5"), seekBothRow("e", "6")}, append([]remoteproto.Op{
+			remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP, remoteproto.Op_NEXT_DUP, remoteproto.Op_NEXT_NO_DUP, remoteproto.Op_PREV_DUP, remoteproto.Op_PREV_NO_DUP,
+		}, moves...)},
+	} {
+		t.Run(table, func(t *testing.T) {
+			var steps []cursorStep
+			for _, seek := range tc.seeks {
+				for _, first := range tc.moves {
+					for _, second := range tc.moves {
+						steps = append(steps, seek, cursorOp(first, ""), cursorOp(second, ""))
+					}
+				}
+			}
+			want := runCursorScript(t, table, steps)
+			var renewed []cursorStep
+			for i, step := range steps {
+				renewed = append(renewed, step)
+				if want[i] != "NEXT=" && want[i] != "NEXT_NO_DUP=" {
+					renewed = append(renewed, cursorStep{})
+				}
+			}
+			require.Equal(t, want, runCursorScript(t, table, renewed))
+		})
 	}
-	seekBoth := func(k, v string) cursorStep {
-		return cursorStep{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_BOTH, K: []byte(k), V: []byte(v)}, want: v}
-	}
-	next := func(want string) cursorStep { return do(remoteproto.Op_NEXT, want) }
-	prev := func(want string) cursorStep { return do(remoteproto.Op_PREV, want) }
-	current := func(want string) cursorStep { return do(remoteproto.Op_CURRENT, want) }
+}
+
+func TestTxRenewAfterWrites(t *testing.T) {
 	del := func(rows ...string) cursorStep { return cursorStep{del: rows} }
 	put := func(rows ...string) cursorStep { return cursorStep{put: rows} }
+	renew := cursorStep{}
 	refuse := func(op remoteproto.Op) cursorStep {
-		return do(op, "server-side error: "+op.String()+": cursor has no position after the read transaction was renewed, seek again")
+		return cursorOp(op, "server-side error: "+op.String()+": cursor lost its position when the read transaction was renewed, open a new transaction")
 	}
 
 	type testCase struct {
@@ -113,74 +190,43 @@ func TestTxRenewKeepsCursorPosition(t *testing.T) {
 		steps []cursorStep
 	}
 	cases := []testCase{
-		{"plain kept, next", plain, []cursorStep{seek("c", "c2"), del("a1"), next("e3")}},
-		{"plain kept, prev", plain, []cursorStep{seek("c", "c2"), del("e3"), prev("a1")}},
-		{"plain kept, current", plain, []cursorStep{seek("c", "c2"), del("a1"), current("c2")}},
-		{"plain updated, next", plain, []cursorStep{seek("c", "c2"), put("c7"), next("e3")}},
-		{"plain deleted, next", plain, []cursorStep{seek("c", "c2"), del("c2"), refuse(remoteproto.Op_NEXT)}},
-		{"plain deleted, seek, prev", plain, []cursorStep{seek("c", "c2"), del("c2"), seek("d", "e3"), prev("a1")}},
-		{"plain deleted, two renewals, next", plain, []cursorStep{seek("e", "e3"), del("e3"), open(plain), del(), refuse(remoteproto.Op_NEXT)}},
-		{"plain seek past end, prev", plain, []cursorStep{seek("z", "-"), del(), refuse(remoteproto.Op_PREV)}},
-		{"plain not positioned, next", plain, []cursorStep{del(), refuse(remoteproto.Op_NEXT)}},
-		{"plain not positioned, first", plain, []cursorStep{del(), do(remoteproto.Op_FIRST, "a1"), next("c2")}},
-		{"dup kept, next", dupSort, []cursorStep{seekBoth("c", "3"), del("a1"), next("c4"), next("e5")}},
-		{"dup kept, prev", dupSort, []cursorStep{seekBoth("c", "3"), del("a1"), prev("a2")}},
-		{"dup kept, next dup", dupSort, []cursorStep{seekBoth("c", "3"), del("a1"), do(remoteproto.Op_NEXT_DUP, "c4")}},
-		{"dup deleted, seek", dupSort, []cursorStep{seekBoth("c", "3"), del("c3"), seek("c", "c4"), next("e5")}},
+		{"plain kept, prev", plainTable, []cursorStep{seekRow("c", "c2"), del("e3"), cursorOp(remoteproto.Op_PREV, "a1")}},
+		{"plain updated, next", plainTable, []cursorStep{seekRow("c", "c2"), put("c7"), cursorOp(remoteproto.Op_NEXT, "e3")}},
+		{"plain deleted, next", plainTable, []cursorStep{seekRow("c", "c2"), del("c2"), refuse(remoteproto.Op_NEXT)}},
+		{"plain deleted, seek, prev", plainTable, []cursorStep{seekRow("c", "c2"), del("c2"), seekRow("d", "e3"), cursorOp(remoteproto.Op_PREV, "a1")}},
+		{"plain deleted, seek exact twice", plainTable, []cursorStep{
+			seekRow("c", "c2"),
+			del("c2"),
+			{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_EXACT, K: []byte("c")}},
+			renew,
+			{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_EXACT, K: []byte("e")}, want: "e3"},
+		}},
+		{"plain deleted, two renewals, next", plainTable, []cursorStep{seekRow("e", "e3"), del("e3"), openCursor(plainTable), renew, refuse(remoteproto.Op_NEXT)}},
+		{"plain seek past end, prev", plainTable, []cursorStep{seekRow("z", ""), renew, refuse(remoteproto.Op_PREV)}},
+		{"plain seek past end, current, prev", plainTable, []cursorStep{seekRow("z", ""), cursorOp(remoteproto.Op_CURRENT, "e3"), renew, refuse(remoteproto.Op_PREV)}},
+		{"plain not positioned, next", plainTable, []cursorStep{renew, refuse(remoteproto.Op_NEXT)}},
+		{"plain not positioned, first", plainTable, []cursorStep{renew, cursorOp(remoteproto.Op_FIRST, "a1"), cursorOp(remoteproto.Op_NEXT, "c2")}},
+		{"dup kept, next", dupTable, []cursorStep{seekBothRow("c", "3"), del("a1"), cursorOp(remoteproto.Op_NEXT, "c4"), cursorOp(remoteproto.Op_NEXT, "e5")}},
+		{"dup last of key, next", dupTable, []cursorStep{seekBothRow("c", "4"), cursorOp(remoteproto.Op_NEXT_DUP, ""), del("e5"), cursorOp(remoteproto.Op_NEXT_NO_DUP, "e6")}},
+		{"dup past last row, prev", dupTable, []cursorStep{seekBothRow("e", "6"), cursorOp(remoteproto.Op_NEXT, ""), renew, refuse(remoteproto.Op_PREV)}},
+		{"dup past last key, next", dupTable, []cursorStep{seekBothRow("e", "5"), cursorOp(remoteproto.Op_NEXT_NO_DUP, ""), renew, refuse(remoteproto.Op_NEXT)}},
+		{"dup deleted, seek", dupTable, []cursorStep{seekBothRow("c", "3"), del("c3"), seekRow("c", "c4"), cursorOp(remoteproto.Op_NEXT, "e5")}},
 	}
 	for _, op := range []remoteproto.Op{
 		remoteproto.Op_CURRENT, remoteproto.Op_NEXT, remoteproto.Op_PREV, remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP,
 		remoteproto.Op_NEXT_DUP, remoteproto.Op_NEXT_NO_DUP, remoteproto.Op_PREV_DUP, remoteproto.Op_PREV_NO_DUP,
 	} {
-		cases = append(cases, testCase{"dup deleted, " + op.String(), dupSort, []cursorStep{seekBoth("c", "3"), del("c3"), refuse(op)}})
+		cases = append(cases, testCase{"dup deleted, " + op.String(), dupTable, []cursorStep{seekBothRow("c", "3"), del("c3"), refuse(op)}})
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-			write := func(step cursorStep) {
-				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					c, err := tx.RwCursorDupSort(tc.table)
-					require.NoError(t, err)
-					defer c.Close()
-					for _, row := range step.del {
-						if tc.table == plain {
-							require.NoError(t, tx.Delete(tc.table, []byte(row[:1])))
-							continue
-						}
-						require.NoError(t, c.DeleteExact([]byte(row[:1]), []byte(row[1:])))
-					}
-					for _, row := range step.put {
-						require.NoError(t, tx.Put(tc.table, []byte(row[:1]), []byte(row[1:])))
-					}
-					return nil
-				}))
+			var want []string
+			for _, step := range tc.steps {
+				if step.req != nil {
+					want = append(want, step.req.Op.String()+"="+step.want)
+				}
 			}
-			write(put(rows[tc.table]...))
-
-			synctest.Test(t, func(t *testing.T) {
-				steps := append([]cursorStep{open(tc.table)}, tc.steps...)
-				stream := &scriptedTxStream{ctx: t.Context(), steps: steps, mutate: write}
-				err := NewKvServer(t.Context(), db, nil, nil, log.New()).Tx(stream)
-
-				var ops, want, got []string
-				for _, step := range steps {
-					if step.req != nil {
-						ops = append(ops, step.req.Op.String())
-						want = append(want, step.req.Op.String()+"="+step.want)
-					}
-				}
-				for i, p := range stream.replies[1:] {
-					row := string(p.K) + string(p.V)
-					if row == "" {
-						row = "-"
-					}
-					got = append(got, ops[i]+"="+row)
-				}
-				if err != nil {
-					got = append(got, ops[len(got)]+"="+err.Error())
-				}
-				require.Equal(t, want, got)
-			})
+			require.Equal(t, want, runCursorScript(t, tc.table, tc.steps))
 		})
 	}
 }
