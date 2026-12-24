@@ -120,11 +120,11 @@ func testPingReplace(t *testing.T, newNodeIsResponding, lastInBucketIsResponding
 	if l := len(bucket.entries); l != wantSize {
 		t.Errorf("wrong bucket size after revalidation: got %d, want %d", l, wantSize)
 	}
-	if ok := slices.ContainsFunc(bucket.entries, func(e *tableNode) bool { return e.ID() == last.ID() }); ok != lastInBucketIsResponding {
+	if ok := containsID(bucket.entries, last.ID()); ok != lastInBucketIsResponding {
 		t.Errorf("revalidated node found: %t, want: %t", ok, lastInBucketIsResponding)
 	}
 	wantNewEntry := newNodeIsResponding && !lastInBucketIsResponding
-	if ok := slices.ContainsFunc(bucket.entries, func(e *tableNode) bool { return e.ID() == replacementNode.ID() }); ok != wantNewEntry {
+	if ok := containsID(bucket.entries, replacementNode.ID()); ok != wantNewEntry {
 		t.Errorf("replacement node found: %t, want: %t", ok, wantNewEntry)
 	}
 }
@@ -190,9 +190,16 @@ func checkIPLimitInvariant(t *testing.T, tab *Table) {
 	t.Helper()
 
 	tabset := netutil.DistinctNetSet{Subnet: tableSubnet, Limit: tableIPLimit}
-	for _, b := range tab.buckets {
-		for _, n := range b.entries {
-			tabset.AddAddr(n.IPAddr())
+	for i, b := range tab.buckets {
+		bucketset := netutil.DistinctNetSet{Subnet: bucketSubnet, Limit: bucketIPLimit}
+		for _, n := range slices.Concat(b.entries, b.replacements) {
+			if !netutil.AddrIsLAN(n.IPAddr()) {
+				tabset.AddAddr(n.IPAddr())
+				bucketset.AddAddr(n.IPAddr())
+			}
+		}
+		if bucketset.String() != b.ips.String() {
+			t.Errorf("IP set of bucket %d is incorrect:\nhave: %v\nwant: %v", i, b.ips, bucketset)
 		}
 	}
 	if tabset.String() != tab.ips.String() {
@@ -240,7 +247,7 @@ func TestTable_findnodeByID(t *testing.T) {
 		// check that the result nodes have minimum distance to target.
 		for _, b := range tab.buckets {
 			for _, n := range b.entries {
-				if slices.ContainsFunc(result, func(e *enode.Node) bool { return e.ID() == n.ID() }) {
+				if containsID(result, n.ID()) {
 					continue // don't run the check below for nodes in result
 				}
 				farthestResult := result[len(result)-1].ID()
@@ -339,6 +346,7 @@ func TestTable_updateReplacement(t *testing.T) {
 	tab, db := newTestTable(newPingRecorder(), Config{})
 	<-tab.initDone
 	defer db.Close()
+	defer tab.close()
 
 	n := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
 	fillBucket(tab, n.ID())
@@ -361,29 +369,18 @@ func TestTable_updateReplacement(t *testing.T) {
 		if got := unwrapNodes(b.replacements); !slices.Equal(got, wantList) {
 			t.Errorf("wrong replacements: got %v, want %v", got, wantList)
 		}
+		checkIPLimitInvariant(t, tab)
 	}
 
 	tab.addFoundNode(moved(net.IP{100, 100, 100, 100}, n.Seq()), false)
 	check(n)
 
-	ips, bips := tab.ips.String(), b.ips.String()
 	tab.addInboundNode(moved(net.IP{99, 99, 99, 3}, n.Seq()+1))
 	check(n)
-	if tab.ips.String() != ips || b.ips.String() != bips {
-		t.Errorf("IP sets changed: table %v, bucket %v", tab.ips, b.ips)
-	}
 
 	newer := moved(net.IP{100, 100, 100, 100}, n.Seq()+1)
 	tab.addFoundNode(newer, false)
 	check(newer)
-
-	tab.close()
-	for len(b.entries) > 0 {
-		tab.deleteNode(b.entries[0].Node)
-	}
-	if tab.ips.Len() != 0 || b.ips.Len() != 0 {
-		t.Errorf("IP sets not empty: table %v, bucket %v", tab.ips, b.ips)
-	}
 }
 
 func TestTable_addFoundNode(t *testing.T) {
