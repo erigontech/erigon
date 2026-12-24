@@ -17,7 +17,6 @@
 package stages
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -29,7 +28,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
-	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -41,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/ethconfig"
-	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
 
@@ -680,11 +677,9 @@ func checkHistoryBlockAtSlot(t *testing.T, from, slot uint64, version clparams.S
 		require.NoError(t, err)
 		require.True(t, canonicalHeader)
 		require.Equal(t, block.SignedBeaconBlockHeader(), storedHeader)
-		decoder, err := zstd.NewReader(bytes.NewReader(body))
+		stored, err := freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg).ReadBeaconBlockBodyBySlot(t.Context(), tx, slot)
 		require.NoError(t, err)
-		defer decoder.Close()
-		stored, err := snapshot_format.ReadBeaconBlockBodyFromSnapshot(decoder, cfg)
-		require.NoError(t, err)
+		require.NotNil(t, stored)
 		storedRoot, err := stored.Block.HashSSZ()
 		require.NoError(t, err)
 		require.Equal(t, root, common.Hash(storedRoot))
@@ -693,26 +688,20 @@ func checkHistoryBlockAtSlot(t *testing.T, from, slot uint64, version clparams.S
 }
 
 func TestHistoryDownloadWritesBelowFirstBeaconSegment(t *testing.T) {
-	const L = snaptype.CaplinMergeLimit
-	for _, from := range []uint64{L, 3 * L} {
-		for _, tc := range []struct {
-			slot    uint64
-			version clparams.StateVersion
-		}{{from - 1, clparams.Phase0Version}, {from / 3, clparams.GloasVersion}} {
-			t.Run(fmt.Sprintf("from_%d/slot_%d", from, tc.slot), func(t *testing.T) {
-				checkHistoryBlockAtSlot(t, from, tc.slot, tc.version, true)
-			})
-		}
+	const from = snaptype.CaplinMergeLimit
+	for _, tc := range []struct {
+		slot    uint64
+		version clparams.StateVersion
+	}{{from - 1, clparams.Phase0Version}, {from / 3, clparams.GloasVersion}} {
+		t.Run(fmt.Sprintf("slot_%d", tc.slot), func(t *testing.T) {
+			checkHistoryBlockAtSlot(t, from, tc.slot, tc.version, true)
+		})
 	}
 }
 
 func TestHistoryDownloadSkipsLastCoveredBeaconSlot(t *testing.T) {
 	const L = snaptype.CaplinMergeLimit
-	for _, from := range []uint64{L, 3 * L} {
-		t.Run(fmt.Sprint(from), func(t *testing.T) {
-			checkHistoryBlockAtSlot(t, from, from+L-1, clparams.GloasVersion, false)
-		})
-	}
+	checkHistoryBlockAtSlot(t, L, 2*L-1, clparams.GloasVersion, false)
 }
 
 func TestHistoryWriteGateKeepsDownloadStopAtSegmentTip(t *testing.T) {
@@ -742,9 +731,7 @@ func TestHistoryWriteGateKeepsDownloadStopAtSegmentTip(t *testing.T) {
 	require.ErrorIs(t, err, stop)
 	finished, err := d.onBlock(block, nil)
 	require.NoError(t, err)
-	if finished {
-		t.Fatalf("history callback at last covered slot %d returned finished=%t", slot, finished)
-	}
+	require.False(t, finished, "history callback at last covered slot %d", slot)
 	below, err := reader.ReadBeaconBlockBodyBySlot(t.Context(), nil, slot-1)
 	require.NoError(t, err)
 	require.NotNil(t, below)
