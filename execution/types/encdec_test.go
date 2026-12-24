@@ -747,8 +747,9 @@ type storedReceiptRLP struct {
 	GasUsed          uint64
 }
 
-// TestReceiptEncodersMatchReflection checks the hand-written encoder against the reflection
-// encoding of storedReceiptRLP, the stored layout DecodeRLP reads, and decodes the bytes back.
+// TestReceiptEncodersMatchReflection checks the hand-written encoders against the reflection
+// encoding: the consensus encoder against receiptRLP, and ReceiptForStorage against storedReceiptRLP,
+// the stored layout DecodeRLP reads, whose bytes it also decodes back.
 func TestReceiptEncodersMatchReflection(t *testing.T) {
 	tr := NewTRand()
 

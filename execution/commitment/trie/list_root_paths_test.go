@@ -97,22 +97,17 @@ func TestDeriveListRootConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// Lists that put their one large item at a different position each time grow a different buffer.
-func TestDeriveListRootPoolIsBounded(t *testing.T) {
-	item := make([]byte, 1<<20)
-	for size := 1; size <= 60; size++ {
-		DeriveListRoot(size, func(i int, w *bytes.Buffer) {
-			if i == listIndex(size-1, size) {
-				w.Write(item)
-			} else {
-				w.Write(item[:33<<10])
-			}
-		})
+func TestFitsListPool(t *testing.T) {
+	bufs := func(caps ...int) []*bytes.Buffer {
+		out := make([]*bytes.Buffer, len(caps))
+		for i, c := range caps {
+			out[i] = bytes.NewBuffer(make([]byte, 0, c))
+		}
+		return out
 	}
-	bufs := listBufs.Get().(*[]*bytes.Buffer)
-	total := 0
-	for _, buf := range *bufs {
-		total += buf.Cap()
-	}
-	require.LessOrEqual(t, total, 8<<20)
+	half := maxPooledListBytes / 2
+	require.True(t, fitsListPool(bufs(maxPooledListBytes)))
+	require.True(t, fitsListPool(bufs(half, half)))
+	require.False(t, fitsListPool(bufs(half, half+1)))
+	require.False(t, fitsListPool(bufs(maxPooledListBytes+1)))
 }

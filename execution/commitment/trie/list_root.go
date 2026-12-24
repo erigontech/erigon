@@ -55,13 +55,17 @@ var listBufs = sync.Pool{New: func() any { return &[]*bytes.Buffer{new(bytes.Buf
 const maxPooledListBytes = 8 << 20
 
 func putListBufs(bufs *[]*bytes.Buffer) {
-	total := 0
-	for _, buf := range *bufs {
-		total += buf.Cap()
-	}
-	if total <= maxPooledListBytes {
+	if fitsListPool(*bufs) {
 		listBufs.Put(bufs)
 	}
+}
+
+func fitsListPool(bufs []*bytes.Buffer) bool {
+	total := 0
+	for _, buf := range bufs {
+		total += buf.Cap()
+	}
+	return total <= maxPooledListBytes
 }
 
 type listKey struct {
@@ -126,7 +130,7 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 
 		cur := 0
 		(*bufs)[0].Reset()
-		n, chunkBytes := 0, 0
+		n, hashed, chunkBytes := 0, 0, 0
 		for n < maxN && (chunkBytes < listChunkBytes || n%lanes != 0) {
 			// The header depends on the value, so it is written into a gap left before the value.
 			buf := (*bufs)[cur]
@@ -136,12 +140,9 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 			leaf := buf.Bytes()[start:]
 			value := leaf[maxLeafHeader:]
 			compact := nibbles.HexToCompactInto(h.keyBuf[:0], keys[n].hex[max(depths[n], depths[n+1])+1:keys[n].n])
-			valueLen := rlp.StringLen(value)
-			headerLen := rlp.EncodeListPrefixToBuf(rlp.StringLen(compact)+valueLen, header[:])
+			headerLen := rlp.EncodeListPrefixToBuf(rlp.StringLen(compact)+rlp.StringLen(value), header[:])
 			headerLen += rlp.EncodeStringToBuf(compact, header[headerLen:])
-			if valueLen > len(value) {
-				headerLen += rlp.EncodeStringPrefixToBuf(len(value), header[headerLen:])
-			}
+			headerLen += rlp.EncodeStringPrefixToBuf(value, header[headerLen:])
 			leaf = leaf[maxLeafHeader-headerLen:]
 			copy(leaf, header[:headerLen])
 			if len(leaf) >= listOwnLeafBytes {
@@ -151,17 +152,14 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 				(*bufs)[cur].Reset()
 			}
 			leaves[n] = leaf
+			if len(leaf) >= length.Hash {
+				msgs[hashed] = leaf
+				hashed++
+			}
 			chunkBytes += len(leaf)
 			n++
 		}
 
-		hashed := 0
-		for i := range n {
-			if leaf := leaves[i]; len(leaf) >= length.Hash {
-				msgs[hashed] = leaf
-				hashed++
-			}
-		}
 		keccak.SumMany256(msgs[:hashed], hashes[:hashed])
 		clear(msgs[:hashed])
 

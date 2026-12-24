@@ -407,9 +407,7 @@ func (l *Log) encodeRLP(w io.Writer, b []byte) error {
 	for i := range l.Topics {
 		n += rlp.EncodeStringToBuf(l.Topics[i][:], b[n:])
 	}
-	if n < headSize {
-		rlp.EncodeStringPrefixToBuf(len(l.Data), b[n:])
-	}
+	rlp.EncodeStringPrefixToBuf(l.Data, b[n:])
 	if len(l.Data) <= cap(b)-headSize {
 		_, err := w.Write(append(b, l.Data...))
 		return err
