@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 )
 
@@ -140,16 +141,16 @@ func SaveChainConfigIfNeed(
 
 	for {
 		if err = coreDB.View(ctx, func(tx kv.Tx) error {
-			cc, err = chain.GetConfig(tx, nil)
+			var genesisHash common.Hash
+			genesisHash, err = rawdb.ReadCanonicalHash(tx, 0)
 			if err != nil {
 				return err
 			}
-			var n *uint64
-			n, err = chain.CurrentBlockNumber(tx)
+			cc, err = rawdb.ReadChainConfig(tx, genesisHash)
 			if err != nil {
 				return err
 			}
-			if n != nil {
+			if n := rawdb.ReadCurrentBlockNumber(tx); n != nil {
 				blockNum = *n
 			}
 			return nil

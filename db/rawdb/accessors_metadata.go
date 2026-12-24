@@ -47,7 +47,7 @@ func ReadChainConfig(db kv.Getter, hash common.Hash) (*chain.Config, error) {
 
 	var config chain.Config
 	if err := jsoniter.ConfigFastest.Unmarshal(data, &config); err != nil {
-		return nil, fmt.Errorf("invalid chain config JSON: %x, %w", hash, err)
+		return nil, fmt.Errorf("%w JSON: %x, %w", chain.ErrInvalidConfig, hash, err)
 	}
 
 	// chain.Config no longer has a 'bor' field, so a stored Polygon config would
@@ -56,7 +56,7 @@ func ReadChainConfig(db kv.Getter, hash common.Hash) (*chain.Config, error) {
 		Bor json.RawMessage `json:"bor"`
 	}
 	if err := jsoniter.ConfigFastest.Unmarshal(data, &probe); err == nil && len(probe.Bor) > 0 && !bytes.Equal(probe.Bor, []byte("null")) {
-		return nil, fmt.Errorf("chain config %x carries a 'bor' section: Polygon is not supported, see https://github.com/0xPolygon/erigon", hash)
+		return nil, fmt.Errorf("%w %x: carries a 'bor' section: Polygon is not supported, see https://github.com/0xPolygon/erigon", chain.ErrInvalidConfig, hash)
 	}
 	return &config, nil
 }
