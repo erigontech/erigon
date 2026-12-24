@@ -40,7 +40,10 @@ var (
 	_ GenericBeaconBody  = (*BlindedBeaconBody)(nil)
 )
 
-var errAttestationsAcrossElectra = errors.New("attestations cannot change layout across the Electra fork")
+var (
+	errAttestationsAcrossElectra  = errors.New("attestations cannot change layout across the Electra fork")
+	errAttesterSlashingsOverLimit = errors.New("attester slashings exceed the target fork limits")
+)
 
 // Definitions of SignedBlindedBeaconBlock
 // SignedBlindedBeaconBlock contains a signature and a BlindedBeaconBlock.
@@ -307,6 +310,22 @@ func (b *BlindedBeaconBody) UnmarshalJSON(buf []byte) error {
 	})
 }
 
+func (b *BlindedBeaconBody) attesterSlashingsFit(version clparams.StateVersion) bool {
+	if b.AttesterSlashings == nil {
+		return true
+	}
+	if b.AttesterSlashings.Len() > beaconBodyLimitsForConfig(b.beaconCfg, version).attesterSlashings {
+		return false
+	}
+	limit := indexedAttestationLimit(version, b.beaconCfg)
+	fit := true
+	b.AttesterSlashings.Range(func(_ int, s *AttesterSlashing, _ int) bool {
+		fit = s.Attestation_1.AttestingIndices.Length() <= limit && s.Attestation_2.AttestingIndices.Length() <= limit
+		return fit
+	})
+	return fit
+}
+
 func (b *BlindedBeaconBody) resetAttesterLists(version clparams.StateVersion) {
 	limits := beaconBodyLimitsForConfig(b.beaconCfg, version)
 	copyIndexed := func(src *IndexedAttestation) *IndexedAttestation {
@@ -326,12 +345,16 @@ func (b *BlindedBeaconBody) resetAttesterLists(version clparams.StateVersion) {
 	b.Attestations = solid.NewDynamicListSSZ[*solid.Attestation](limits.attestations)
 }
 
-// SetVersion rejects a change across Electra while the body holds attestations: Electra changed the Attestation
-// container, so they cannot be converted without changing signed data.
+// SetVersion rejects a change across Electra while the body holds attestations, because Electra changed the Attestation
+// container and they cannot be converted without changing signed data. It also rejects attester slashings that do not
+// fit the limits of the target fork.
 func (b *BlindedBeaconBody) SetVersion(version clparams.StateVersion) error {
 	if b.Version.AfterOrEqual(clparams.ElectraVersion) != version.AfterOrEqual(clparams.ElectraVersion) {
 		if b.Attestations != nil && b.Attestations.Len() > 0 {
 			return errAttestationsAcrossElectra
+		}
+		if !b.attesterSlashingsFit(version) {
+			return errAttesterSlashingsOverLimit
 		}
 		b.resetAttesterLists(version)
 		if version < clparams.ElectraVersion {
