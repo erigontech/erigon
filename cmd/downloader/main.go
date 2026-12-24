@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -720,9 +721,18 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	if err := toml.Unmarshal(oldContent, &oldLines); err != nil {
 		return fmt.Errorf("unmarshal: %w", err)
 	}
+	oldCount := len(oldLines)
+	if private {
+		maps.DeleteFunc(oldLines, func(name, _ string) bool { return snaptype.IsPrivateName(name) })
+	}
 	if len(oldLines) >= len(res) {
 		logger.Info("amount of lines in target file is equal or greater than amount of lines in snapshot dir", "old", len(oldLines), "new", len(res))
-		return nil
+		if len(oldLines) == oldCount {
+			return nil
+		}
+		if serialized, err = toml.Marshal(oldLines); err != nil {
+			return err
+		}
 	}
 	if err := os.WriteFile(targetFile, serialized, 0o644); err != nil { // nolint
 		return err

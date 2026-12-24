@@ -28,6 +28,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -365,6 +366,33 @@ func TestTorrentHashesOmitsPrivateBeaconTorrent(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, hashes, 1)
 			require.Contains(t, hashes, "salt-blocks.txt")
+		})
+	}
+}
+
+func TestTorrentHashesDropsPrivateEntryFromTarget(t *testing.T) {
+	const public = "idx/v1.0-accounts.0-64.ef"
+	for _, tc := range []struct {
+		name      string
+		target    []string
+		remaining string
+	}{
+		{"public entry kept", []string{privateHashesSegment, public}, public},
+		{"only a private entry", []string{privateHashesSegment}, "salt-blocks.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			privateHashesDir(t, "private\n", true)
+			old := map[string]string{}
+			for _, key := range tc.target {
+				old[key] = strings.Repeat("a", 40)
+			}
+			content, err := toml.Marshal(old)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(targetFile, content, 0o600))
+			hashes, err := runTorrentHashes(t)
+			require.NoError(t, err)
+			require.Len(t, hashes, 1)
+			require.Contains(t, hashes, tc.remaining)
 		})
 	}
 }
