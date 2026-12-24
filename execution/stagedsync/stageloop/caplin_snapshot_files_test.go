@@ -18,7 +18,6 @@ package stageloop
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -157,21 +156,20 @@ func TestCaplinSnapshotFilesRequested(t *testing.T) {
 		return b.String(), count
 	}
 
-	var rows []string
+	var got strings.Builder
 	for _, tc := range caplinFilesCases() {
 		names, count := listing(requested(t, tc, pipelineStages))
 		defaultNames, _ := listing(requested(t, tc, defaultStages))
 		require.Equal(t, names, defaultNames, tc.name)
-		rows = append(rows, fmt.Sprintf("%s: blocks=%d blobs=%d state=%d other=%d sha256=%x",
-			tc.name, count["blocks"], count["blobs"], count["state"], count["other"], sha256.Sum256([]byte(names))))
+		fmt.Fprintf(&got, "== %s: blocks=%d blobs=%d state=%d other=%d\n%s",
+			tc.name, count["blocks"], count["blobs"], count["state"], count["other"], names)
 	}
 
 	golden := filepath.Join("testdata", "caplin_snapshot_files.golden")
 	if *updateCaplinSnapshotFilesGolden {
-		require.NoError(t, os.WriteFile(golden, []byte(strings.Join(rows, "\n")+"\n"), 0o644))
+		require.NoError(t, os.WriteFile(golden, []byte(got.String()), 0o644))
 	}
 	want, err := os.ReadFile(golden)
 	require.NoError(t, err, "generate with -update-caplin-snapshot-files-golden")
-	wantRows := strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(want), "\r\n", "\n"), "\n"), "\n")
-	require.Equal(t, wantRows, rows)
+	require.Equal(t, strings.ReplaceAll(string(want), "\r\n", "\n"), got.String())
 }
