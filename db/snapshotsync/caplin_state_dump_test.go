@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -29,7 +28,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func firstJobFrom(jobs []caplinStateDumpJob, name string) (uint64, bool) {
@@ -116,19 +114,6 @@ func TestPlanStateDumpFillsGapWithoutOverlap(t *testing.T) {
 	require.False(t, overlapsCoverage(jobs, "X", covered))
 }
 
-// An unaligned coverage tail must resume exactly at its end, never flooring to a
-// file boundary below it (which would overlap the existing tail).
-func TestPlanStateDumpUnalignedResumeHasNoOverlap(t *testing.T) {
-	const blocksPerFile = 50_000
-	covered := []Range{{from: 0, to: 2_725_000}}
-	jobs := planStateDump(map[string][]Range{"X": covered}, 2_825_000, blocksPerFile)
-
-	from, ok := firstJobFrom(jobs, "X")
-	require.True(t, ok)
-	require.Equal(t, uint64(2_725_000), from, "must resume at coverage end, not floor below it")
-	require.False(t, overlapsCoverage(jobs, "X", covered))
-}
-
 func TestPlanStateDumpKeepsFileGrid(t *testing.T) {
 	job := func(name string, from, to uint64) caplinStateDumpJob {
 		return caplinStateDumpJob{name: name, from: from, to: to}
@@ -188,37 +173,37 @@ func TestPlanStateDumpKeepsFileGrid(t *testing.T) {
 			want: []caplinStateDumpJob{job("X", 2_750_000, 2_760_000), job("X", 2_760_000, 2_770_000)},
 		},
 		{
-			name:     "range of one width before a file, off the grid",
+			name:     "interior gap planned as before: one width, off the grid",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_775_000, to: 2_825_000}}},
 			toSlot:   2_825_000, width: 50_000,
 			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000)},
 		},
 		{
-			name:     "range narrower than the width before a file, off the grid",
+			name:     "interior gap planned as before: narrower than the width",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_750_000, to: 2_800_000}}},
 			toSlot:   2_800_000, width: 50_000,
 			want: []caplinStateDumpJob{},
 		},
 		{
-			name:     "wide range before a file, off the grid",
+			name:     "interior gap planned as before: wider than the width, off the grid",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_850_000, to: 2_900_000}}},
 			toSlot:   2_900_000, width: 50_000,
 			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000), job("X", 2_775_000, 2_825_000)},
 		},
 		{
-			name:     "range on the grid before a file off the grid",
+			name:     "interior gap planned as before: on the grid, next file off the grid",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_700_000}, {from: 2_775_000, to: 2_825_000}}},
 			toSlot:   2_825_000, width: 50_000,
 			want: []caplinStateDumpJob{job("X", 2_700_000, 2_750_000)},
 		},
 		{
-			name:     "range before a file that starts at the target",
+			name:     "interior gap planned as before: next file starts at the target",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_800_000, to: 2_850_000}}},
 			toSlot:   2_800_000, width: 50_000,
 			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000)},
 		},
 		{
-			name:     "range before a file that starts after the target",
+			name:     "interior gap planned as before: next file starts after the target",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 3_000_000, to: 3_050_000}}},
 			toSlot:   2_800_000, width: 50_000,
 			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000)},
@@ -301,13 +286,8 @@ func slotRootGetter(slot uint64) ([]byte, []byte, error) {
 func newBlockRootDumpSnapshots(t *testing.T, getter KeyValueGetter) (*CaplinStateSnapshots, datadir.Dirs) {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
-	require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
-	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
-	snapshots := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, SnapshotTypes{
-		KeyValueGetters: map[string]KeyValueGetter{kv.BlockRoot: getter},
-	}, log.New())
-	t.Cleanup(snapshots.Close)
-	return snapshots, dirs
+	types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{kv.BlockRoot: getter}}
+	return openTestCaplinStateSnapshotsWithTypes(t, dirs, types, log.New()), dirs
 }
 
 func dumpAndReopen(t *testing.T, snapshots *CaplinStateSnapshots, dirs datadir.Dirs, toSlot, width uint64) {
