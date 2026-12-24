@@ -1036,17 +1036,6 @@ func (e *remoteRulesEngine) HasEngine() bool {
 	return e.engine.Load() != nil
 }
 
-func (e *remoteRulesEngine) Engine() rules.EngineReader {
-	return e.loaded()
-}
-
-func (e *remoteRulesEngine) loaded() rules.Engine {
-	if eng := e.engine.Load(); eng != nil {
-		return *eng
-	}
-	return nil
-}
-
 func (e *remoteRulesEngine) validateEngineReady() error {
 	if !e.HasEngine() {
 		return errRemoteRulesEngineNotReady
@@ -1096,7 +1085,7 @@ func (e *remoteRulesEngine) Author(header *types.Header) (accounts.Address, erro
 		return accounts.NilAddress, err
 	}
 
-	return e.loaded().Author(header)
+	return (*e.engine.Load()).Author(header)
 }
 
 func (e *remoteRulesEngine) IsServiceTransaction(sender accounts.Address, syscall rules.SystemCall) bool {
@@ -1104,7 +1093,7 @@ func (e *remoteRulesEngine) IsServiceTransaction(sender accounts.Address, syscal
 		panic(err)
 	}
 
-	return e.loaded().IsServiceTransaction(sender, syscall)
+	return (*e.engine.Load()).IsServiceTransaction(sender, syscall)
 }
 
 func (e *remoteRulesEngine) Type() chain.RulesName {
@@ -1112,7 +1101,7 @@ func (e *remoteRulesEngine) Type() chain.RulesName {
 		panic(err)
 	}
 
-	return e.loaded().Type()
+	return (*e.engine.Load()).Type()
 }
 
 func (e *remoteRulesEngine) CalculateRewards(config *chain.Config, header *types.Header, uncles []*types.Header, syscall rules.SystemCall) ([]rules.Reward, error) {
@@ -1120,7 +1109,7 @@ func (e *remoteRulesEngine) CalculateRewards(config *chain.Config, header *types
 		return nil, err
 	}
 
-	return e.loaded().CalculateRewards(config, header, uncles, syscall)
+	return (*e.engine.Load()).CalculateRewards(config, header, uncles, syscall)
 }
 
 func (e *remoteRulesEngine) Close() error {
@@ -1128,14 +1117,14 @@ func (e *remoteRulesEngine) Close() error {
 		return err
 	}
 
-	return e.loaded().Close()
+	return (*e.engine.Load()).Close()
 }
 
 func (e *remoteRulesEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header, state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
 	if err := e.validateEngineReady(); err != nil {
 		return err
 	}
-	return e.loaded().Initialize(config, chain, header, state, syscall, logger, tracer)
+	return (*e.engine.Load()).Initialize(config, chain, header, state, syscall, logger, tracer)
 }
 
 func (e *remoteRulesEngine) GetTransferFunc() evmtypes.TransferFunc {
@@ -1143,7 +1132,7 @@ func (e *remoteRulesEngine) GetTransferFunc() evmtypes.TransferFunc {
 		panic(err)
 	}
 
-	return e.loaded().GetTransferFunc()
+	return (*e.engine.Load()).GetTransferFunc()
 }
 
 func (e *remoteRulesEngine) GetPostApplyMessageFunc() evmtypes.PostApplyMessageFunc {
@@ -1151,7 +1140,7 @@ func (e *remoteRulesEngine) GetPostApplyMessageFunc() evmtypes.PostApplyMessageF
 		panic(err)
 	}
 
-	return e.loaded().GetPostApplyMessageFunc()
+	return (*e.engine.Load()).GetPostApplyMessageFunc()
 }
 
 func (e *remoteRulesEngine) ValidateBlockPostExecution(chainConfig *chain.Config, header *types.Header,
@@ -1161,7 +1150,7 @@ func (e *remoteRulesEngine) ValidateBlockPostExecution(chainConfig *chain.Config
 	if err := e.validateEngineReady(); err != nil {
 		return err
 	}
-	return e.loaded().ValidateBlockPostExecution(chainConfig, header, gasUsed, blobGasUsed, checkReceipts, checkBloom, receipts, txns, logger)
+	return (*e.engine.Load()).ValidateBlockPostExecution(chainConfig, header, gasUsed, blobGasUsed, checkReceipts, checkBloom, receipts, txns, logger)
 }
 
 func (e *remoteRulesEngine) VerifyHeader(_ rules.ChainHeaderReader, _ *types.Header, _ bool) error {
@@ -1180,7 +1169,7 @@ func (e *remoteRulesEngine) Finalize(config *chain.Config, header *types.Header,
 	if err := e.validateEngineReady(); err != nil {
 		return nil, err
 	}
-	return e.loaded().Finalize(config, header, state, uncles, receipts, withdrawals, chain, syscall, skipReceiptsEval, logger)
+	return (*e.engine.Load()).Finalize(config, header, state, uncles, receipts, withdrawals, chain, syscall, skipReceiptsEval, logger)
 }
 
 func (e *remoteRulesEngine) FinalizeAndAssemble(_ *chain.Config, _ *types.Header, _ *state.TransactionState, _ types.Transactions, _ []*types.Header, _ types.Receipts, _ []*types.Withdrawal, _ rules.ChainReader, _ rules.SystemCall, _ rules.Call, _ log.Logger) (*types.Block, types.FlatRequests, error) {
