@@ -828,11 +828,6 @@ func (c pruneSeekCursor) Seek(key []byte) ([]byte, []byte, error) {
 	return c.RwCursor.Seek(key)
 }
 
-func (c pruneSeekCursor) First() ([]byte, []byte, error) {
-	c.tx.starts = append(c.tx.starts, nil)
-	return c.RwCursor.First()
-}
-
 func TestPruneBlocksLimitSeeksToLowerBoundAndCountsOnlyCoveredRows(t *testing.T) {
 	for _, tc := range []struct {
 		from, first uint64
