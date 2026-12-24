@@ -180,9 +180,15 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluRepeatedHeader() {
 	t.NoError(validate(unchanged))
 	t.Equal(1, verifiers.blsCalls)
 
-	err = validate(func(h *cltypes.PartialDataColumnHeader) { h.SignedBlockHeader.Signature[0] ^= 1 })
-	t.ErrorContains(err, "differs from the validated header")
-	t.NotErrorIs(err, ErrIgnore)
+	t.beaconConfig.GloasForkEpoch = testEpoch + 1
+	for name, change := range map[string]func(*cltypes.PartialDataColumnHeader){
+		"signature":            func(h *cltypes.PartialDataColumnHeader) { h.SignedBlockHeader.Signature[0] ^= 1 },
+		"slot of another fork": func(h *cltypes.PartialDataColumnHeader) { h.SignedBlockHeader.Header.Slot += testSlotsPerEpoch },
+	} {
+		err = validate(change)
+		t.ErrorContains(err, "differs from the validated header", name)
+		t.NotErrorIs(err, ErrIgnore, name)
+	}
 
 	t.mockForkChoice.FinalizedCheckpointVal = solid.Checkpoint{Epoch: testEpoch - 1, Root: common.Hash{0xbb}}
 	t.mockForkChoice.Ancestors[(testEpoch-1)*testSlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: testFinalizedRoot}

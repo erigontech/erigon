@@ -185,3 +185,26 @@ func TestPartialDataColumnConstructedRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, cltypes.NewPartialDataColumnPartsMetadata(clparams.GloasVersion).DecodeSSZ(encoded, int(clparams.GloasVersion)))
 }
+
+func TestPartialDataColumnDecodeResetsBitmapLimit(t *testing.T) {
+	sent := cltypes.NewPartialDataColumnSidecar(clparams.GloasVersion)
+	sent.CellsPresentBitmap = solid.BitlistFromBytes([]byte{0b100000}, 5)
+	encoded, err := sent.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	received := cltypes.NewPartialDataColumnSidecar(clparams.GloasVersion)
+	received.CellsPresentBitmap = solid.BitlistFromBytes([]byte{1}, 2)
+	require.NoError(t, received.DecodeSSZ(encoded, int(clparams.GloasVersion)))
+	require.Equal(t, 5, received.CellsPresentBitmap.Bits())
+
+	sentMetadata := cltypes.NewPartialDataColumnPartsMetadata(clparams.GloasVersion)
+	sentMetadata.Available = solid.BitlistFromBytes([]byte{0b100000}, 5)
+	sentMetadata.Requests = solid.BitlistFromBytes([]byte{0b100000}, 5)
+	encoded, err = sentMetadata.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	metadata := cltypes.NewPartialDataColumnPartsMetadata(clparams.GloasVersion)
+	metadata.Available = solid.BitlistFromBytes([]byte{1}, 2)
+	metadata.Requests = solid.BitlistFromBytes([]byte{1}, 2)
+	require.NoError(t, metadata.DecodeSSZ(encoded, int(clparams.GloasVersion)))
+}

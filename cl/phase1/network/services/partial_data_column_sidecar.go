@@ -111,13 +111,13 @@ func (s *dataColumnSidecarService) partialGloasCommitments(groupID *cltypes.Part
 // one the one seen earlier on any subnet.
 func (s *dataColumnSidecarService) partialFuluCommitments(ctx context.Context, blockRoot common.Hash, header *cltypes.PartialDataColumnHeader, version clparams.StateVersion) (*solid.ListSSZ[*cltypes.KZGCommitment], error) {
 	validated, seen := s.partialHeaders.Get(blockRoot)
-	known := header
-	if known == nil {
+	known := validated
+	if !seen {
 		// [IGNORE] A valid corresponding header has been seen.
-		if !seen {
+		if header == nil {
 			return nil, ErrIgnore
 		}
-		known = validated
+		known = header
 	}
 	if version != s.cfg.GetCurrentStateVersion(known.SignedBlockHeader.Header.Slot/s.cfg.SlotsPerEpoch) {
 		return nil, fmt.Errorf("%w: partial data column sidecar schema does not match slot", ErrIgnore)

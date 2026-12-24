@@ -192,11 +192,8 @@ func (s *PartialDataColumnSidecar) EncodeSSZ(buf []byte) ([]byte, error) {
 }
 
 func (s *PartialDataColumnSidecar) DecodeSSZ(buf []byte, version int) error {
-	s.version = clparams.StateVersion(version)
-	s.PartialColumn = nil
-	s.KzgProofs = nil
-	s.Header = nil
-	s.init()
+	s.CellsPresentBitmap, s.Header = nil, nil
+	s.SetVersion(clparams.StateVersion(version))
 	return ssz2.UnmarshalSSZ(buf, version, s.getSchema()...)
 }
 
@@ -287,6 +284,7 @@ func (m *PartialDataColumnPartsMetadata) EncodeSSZ(buf []byte) ([]byte, error) {
 
 func (m *PartialDataColumnPartsMetadata) DecodeSSZ(buf []byte, version int) error {
 	m.version = clparams.StateVersion(version)
+	m.Available, m.Requests = nil, nil
 	m.init()
 	return ssz2.UnmarshalSSZ(buf, version, m.Available, m.Requests)
 }
