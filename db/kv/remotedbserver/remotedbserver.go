@@ -314,21 +314,18 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			}
 		}
 
-		var c *cursorInfo
+		var c kv.Cursor
 		if in.BucketName == "" {
-			var ok bool
-			c, ok = cursors[in.Cursor]
-			if !ok {
+			if _, ok := cursors[in.Cursor]; !ok {
 				return fmt.Errorf("server-side error: unknown Cursor=%d, Op=%s", in.Cursor, in.Op)
 			}
 		}
 		switch in.Op {
 		case remoteproto.Op_OPEN:
 			CursorID++
-			var opened kv.Cursor
 			if err := s.with(id, func(tx kv.TemporalTx) error {
 				var err error
-				opened, err = tx.Cursor(in.BucketName) //nolint:gocritic
+				c, err = tx.Cursor(in.BucketName) //nolint:gocritic
 				if err != nil {
 					return err
 				}
@@ -338,7 +335,7 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			}
 			cursors[CursorID] = &cursorInfo{
 				bucket: in.BucketName,
-				c:      opened,
+				c:      c,
 			}
 			if err := stream.Send(&remoteproto.Pair{CursorId: CursorID}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
@@ -346,10 +343,9 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			continue
 		case remoteproto.Op_OPEN_DUP_SORT:
 			CursorID++
-			var opened kv.Cursor
 			if err := s.with(id, func(tx kv.TemporalTx) error {
 				var err error
-				opened, err = tx.CursorDupSort(in.BucketName) //nolint:gocritic
+				c, err = tx.CursorDupSort(in.BucketName) //nolint:gocritic
 				if err != nil {
 					return err
 				}
@@ -359,7 +355,7 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			}
 			cursors[CursorID] = &cursorInfo{
 				bucket: in.BucketName,
-				c:      opened,
+				c:      c,
 			}
 			if err := stream.Send(&remoteproto.Pair{CursorId: CursorID}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
@@ -379,7 +375,7 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 		default:
 		}
 
-		if err := handleOp(c, stream, in); err != nil {
+		if err := handleOp(cursors[in.Cursor], stream, in); err != nil {
 			return fmt.Errorf("server-side error: %w", err)
 		}
 	}
@@ -390,14 +386,12 @@ type cursorInfo struct {
 	c        kv.Cursor
 	k, v     []byte // fields to save current position of cursor - used when Tx reopen
 	seekPast []byte
-	gone     bool
+	onNext   bool
 }
 
 func (ci *cursorInfo) save() error {
 	if ci.seekPast != nil {
-		ci.k, ci.v, ci.seekPast, ci.gone = ci.seekPast, nil, nil, true
-	}
-	if ci.gone {
+		ci.k, ci.v = ci.seekPast, nil
 		return nil
 	}
 	k, v, err := ci.c.Current()
@@ -411,12 +405,12 @@ func (ci *cursorInfo) restore(tx kv.TemporalTx) error {
 		return err
 	}
 	ci.c = c
-	if ci.gone || ci.k == nil {
+	if ci.k == nil {
 		return nil
 	}
 	k, v, err := seekPosition(c, ci.k, ci.v)
 	_, dupSort := c.(kv.CursorDupSort)
-	ci.gone = !bytes.Equal(k, ci.k) || dupSort && !bytes.Equal(v, ci.v)
+	ci.onNext = k != nil && (ci.onNext || ci.seekPast != nil || !bytes.Equal(k, ci.k) || dupSort && !bytes.Equal(v, ci.v))
 	return err
 }
 
@@ -430,87 +424,13 @@ func seekPosition(c kv.Cursor, k, v []byte) ([]byte, []byte, error) {
 	if err != nil || dupV != nil {
 		return foundK, dupV, err
 	}
-	if _, _, err := c.Seek(k); err != nil {
-		return nil, nil, err
-	}
-	return dup.NextNoDup()
+	return c.Seek(append(bytes.Clone(k), 0))
 }
 
 func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cursor) error {
+	c := ci.c
 	var k, v []byte
 	var err error
-	switch in.Op {
-	case remoteproto.Op_FIRST, remoteproto.Op_LAST, remoteproto.Op_SEEK, remoteproto.Op_SEEK_EXACT,
-		remoteproto.Op_SEEK_BOTH, remoteproto.Op_SEEK_BOTH_EXACT:
-		ci.gone = false
-	}
-	if ci.gone {
-		k, v, err = ci.applyFromGone(in)
-	} else {
-		k, v, err = cursorOp(ci.c, in)
-	}
-	if in.Op != remoteproto.Op_CURRENT && in.Op != remoteproto.Op_PREV_DUP {
-		ci.seekPast = nil
-	}
-	if in.Op == remoteproto.Op_SEEK && k == nil {
-		ci.seekPast = bytes.Clone(in.K)
-	}
-	if err != nil {
-		return err
-	}
-
-	if err := stream.Send(&remoteproto.Pair{K: k, V: v}); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func (ci *cursorInfo) applyFromGone(in *remoteproto.Cursor) (k, v []byte, err error) {
-	nextK, nextV, err := seekPosition(ci.c, ci.k, ci.v)
-	if err != nil {
-		return nil, nil, err
-	}
-	sameKey := nextK != nil && bytes.Equal(nextK, ci.k)
-	switch in.Op {
-	case remoteproto.Op_CURRENT:
-		if nextK == nil {
-			return ci.c.Last()
-		}
-		k, v = nextK, nextV
-	case remoteproto.Op_NEXT:
-		k, v = nextK, nextV
-	case remoteproto.Op_NEXT_DUP:
-		if sameKey {
-			k, v = nextK, nextV
-		}
-	case remoteproto.Op_NEXT_NO_DUP:
-		if sameKey {
-			k, v, err = ci.c.(kv.CursorDupSort).NextNoDup()
-		} else {
-			k, v = nextK, nextV
-		}
-	case remoteproto.Op_PREV, remoteproto.Op_PREV_DUP, remoteproto.Op_PREV_NO_DUP:
-		if nextK == nil {
-			k, v, err = ci.c.Last()
-		} else {
-			k, v, err = ci.c.Prev()
-		}
-		sameKey = k != nil && bytes.Equal(k, ci.k)
-		if in.Op == remoteproto.Op_PREV_DUP && !sameKey {
-			k, v = nil, nil
-		}
-		if in.Op == remoteproto.Op_PREV_NO_DUP && sameKey && err == nil {
-			k, v, err = ci.c.(kv.CursorDupSort).PrevNoDup()
-		}
-	default:
-		k, v, err = cursorOp(ci.c, in)
-	}
-	ci.gone = k == nil && v == nil
-	return k, v, err
-}
-
-func cursorOp(c kv.Cursor, in *remoteproto.Cursor) (k, v []byte, err error) {
 	switch in.Op {
 	case remoteproto.Op_FIRST:
 		k, v, err = c.First()
@@ -527,7 +447,11 @@ func cursorOp(c kv.Cursor, in *remoteproto.Cursor) (k, v []byte, err error) {
 	case remoteproto.Op_LAST_DUP:
 		v, err = c.(kv.CursorDupSort).LastDup()
 	case remoteproto.Op_NEXT:
-		k, v, err = c.Next()
+		if ci.onNext {
+			k, v, err = c.Current()
+		} else {
+			k, v, err = c.Next()
+		}
 	case remoteproto.Op_NEXT_DUP:
 		k, v, err = c.(kv.CursorDupSort).NextDup()
 	case remoteproto.Op_NEXT_NO_DUP:
@@ -543,9 +467,21 @@ func cursorOp(c kv.Cursor, in *remoteproto.Cursor) (k, v []byte, err error) {
 	case remoteproto.Op_SEEK_BOTH_EXACT:
 		k, v, err = c.(kv.CursorDupSort).SeekBothExact(in.K, in.V)
 	default:
-		return nil, nil, fmt.Errorf("unknown operation: %s", in.Op)
+		return fmt.Errorf("unknown operation: %s", in.Op)
 	}
-	return k, v, err
+	if err != nil {
+		return err
+	}
+	ci.onNext, ci.seekPast = false, nil
+	if in.Op == remoteproto.Op_SEEK && k == nil {
+		ci.seekPast = in.K
+	}
+
+	if err := stream.Send(&remoteproto.Pair{K: k, V: v}); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 // SubscriptionReadyNotifier is an optional interface that KV_StateChangesServer
