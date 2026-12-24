@@ -786,7 +786,6 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		r.index = r.history
 	}
 	var indexIn, historyIn *FilesItem
-	var comp *seg.Compressor
 	var datPath, idxPath string
 	if r.history.needMerge {
 		fromStep, toStep := kv.Step(r.history.from/ht.stepSize), kv.Step(r.history.to/ht.stepSize)
@@ -799,9 +798,6 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 	defer func() {
 		if !closeFiles || !r.history.needMerge {
 			return
-		}
-		if comp != nil {
-			comp.Close()
 		}
 		historyIn.closeFiles()
 		indexIn.closeFiles()
@@ -825,7 +821,8 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		}
 	}
 	if r.history.needMerge {
-		if comp, err = seg.NewCompressor(ctx, "merge hist "+ht.h.FilenameBase, datPath, ht.h.dirs.Tmp, ht.h.CompressorCfg, log.LvlTrace, ht.h.logger); err != nil {
+		comp, err := seg.NewCompressor(ctx, "merge hist "+ht.h.FilenameBase, datPath, ht.h.dirs.Tmp, ht.h.CompressorCfg, log.LvlTrace, ht.h.logger)
+		if err != nil {
 			return nil, nil, fmt.Errorf("merge %s history compressor: %w", ht.h.FilenameBase, err)
 		}
 		if ht.h.noFsync {
@@ -833,6 +830,7 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		}
 
 		pagedWr := ht.dataWriter(ctx, comp)
+		defer pagedWr.Close()
 
 		cnt := 0
 		for _, item := range indexFiles {
@@ -939,7 +937,6 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 			return nil, nil, err
 		}
 		comp.Close()
-		comp = nil
 		if historyIn.decompressor, err = seg.NewDecompressor(datPath); err != nil {
 			return nil, nil, err
 		}
