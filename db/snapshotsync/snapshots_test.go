@@ -54,7 +54,15 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
+func writeTestBlockSalt(t *testing.T, snapDir string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+}
+
 func createTestSegmentFile(t *testing.T, from, to uint64, name snaptype.Enum, dir string, ver snaptype.Version, logger log.Logger) {
+	if snaptype.IsCaplinType(name) {
+		writeTestBlockSalt(t, dir)
+	}
 	compressCfg := seg.DefaultCfg
 	compressCfg.MinPatternScore = 100
 	c, err := seg.NewCompressor(t.Context(), "test", filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, name)), dir, compressCfg, log.LvlDebug, logger)
@@ -97,6 +105,9 @@ func createTestSegmentFile(t *testing.T, from, to uint64, name snaptype.Enum, di
 }
 
 func createTestSegmentOnlyFile(t *testing.T, from, to uint64, name snaptype.Enum, dir string, ver snaptype.Version, logger log.Logger) {
+	if snaptype.IsCaplinType(name) {
+		writeTestBlockSalt(t, dir)
+	}
 	compressCfg := seg.DefaultCfg
 	compressCfg.MinPatternScore = 100
 	c, err := seg.NewCompressor(t.Context(), "test", filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, name)), dir, compressCfg, log.LvlDebug, logger)

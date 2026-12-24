@@ -1070,6 +1070,7 @@ func openCaplinStateSnapshotsWithNames(t *testing.T, dirs datadir.Dirs, cfg *clp
 	t.Cleanup(snapshots.Close)
 	require.NoError(t, snapshots.OpenFolder())
 	if buildIndexes {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
 		require.NoError(t, snapshots.BuildMissingIndices(t.Context(), log.New()))
 	}
 	return snapshots

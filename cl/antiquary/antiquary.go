@@ -470,8 +470,12 @@ func (s *Antiquary) antiquate() error {
 	// 	defer s.snBuildSema.TryAcquire(caplinSnapshotBuildSemaWeight)
 	// }
 
+	salt, err := snaptype.GetIndexSalt(s.dirs.Snap, s.logger)
+	if err != nil {
+		return err
+	}
 	s.logger.Info("[Antiquary] Antiquating", "from", from, "to", to)
-	if err := freezeblocks.DumpBeaconBlocks(s.ctx, s.mainDB, from, to, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger); err != nil {
+	if err := freezeblocks.DumpBeaconBlocks(s.ctx, s.mainDB, from, to, salt, s.dirs, 1, log.LvlDebug, s.logger); err != nil {
 		return err
 	}
 	if err := s.sn.OpenFolder(); err != nil {
@@ -689,6 +693,10 @@ func (s *Antiquary) antiquateBlobs() error {
 		return err
 	}
 	roTx.Rollback()
+	salt, err := snaptype.GetIndexSalt(s.dirs.Snap, s.logger)
+	if err != nil {
+		return err
+	}
 	s.logger.Info("[Antiquary] Antiquating blobs", "from", currentBlobsProgress, "to", to, "backlogTo", backlogTo)
 	// now, we need to retire the blobs
 	// The build slot is held for the compression only: opening the folder, seeding and pruning
@@ -696,7 +704,7 @@ func (s *Antiquary) antiquateBlobs() error {
 	if err := func() error {
 		compressWorkers, releaseBuildSlot := s.blobCompressWorkers(currentBlobsProgress, backlogTo)
 		defer releaseBuildSlot()
-		return freezeblocks.DumpBlobsSidecar(s.ctx, s.blobStorage, s.mainDB, currentBlobsProgress, to, s.sn.Salt, s.dirs, compressWorkers, blobCount, log.LvlDebug, s.logger)
+		return freezeblocks.DumpBlobsSidecar(s.ctx, s.blobStorage, s.mainDB, currentBlobsProgress, to, salt, s.dirs, compressWorkers, blobCount, log.LvlDebug, s.logger)
 	}(); err != nil {
 		return err
 	}

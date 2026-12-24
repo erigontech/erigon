@@ -770,11 +770,15 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 	if from >= to {
 		return 0, nil
 	}
+	salt, err := snaptype.GetIndexSalt(s.dirs.Snap, s.logger)
+	if err != nil {
+		return 0, err
+	}
 	if err := s.stateSn.DumpCaplinState(
 		ctx,
 		to,
 		blocksPerStatefulFile,
-		s.sn.Salt,
+		salt,
 		s.dirs,
 		1,
 		log.LvlInfo,

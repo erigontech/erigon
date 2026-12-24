@@ -89,7 +89,7 @@ func TestLoopRemovesCoveredBlockSegmentsAtStartup(t *testing.T) {
 func TestMergeBlocksMergesDumpedSegmentsIntoTheNextTier(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
 	logger := log.New()
-	dirs := datadir.New(t.TempDir())
+	dirs := saltedDirs(t)
 	var blobSegs []string
 	for from := uint64(0); from < tier; from += snaptype.CaplinMergeLimit {
 		f, _, ok := snaptype.ParseFileName(dirs.Snap, snaptype.BlobSidecars.FileName(version.ZeroVersion, from, from+snaptype.CaplinMergeLimit))
@@ -157,7 +157,7 @@ func TestMergeBlocksMergesDumpedSegmentsIntoTheNextTier(t *testing.T) {
 func antiquaryWithBlockSegments(t *testing.T, from, to uint64) (*Antiquary, *recordingDownloader) {
 	t.Helper()
 	logger := log.New()
-	dirs := datadir.New(t.TempDir())
+	dirs := saltedDirs(t)
 	for ; from < to; from += snaptype.CaplinMergeLimit {
 		writeStateFixture(t, dirs.Snap, "beaconblocks", from, from+snaptype.CaplinMergeLimit, logger)
 	}
@@ -286,7 +286,7 @@ func TestAntiquateFillsAHoleWithoutRewritingTheSegmentAboveIt(t *testing.T) {
 	var logs bytes.Buffer
 	logger := log.New()
 	logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
-	dirs := datadir.New(t.TempDir())
+	dirs := saltedDirs(t)
 	writeStateFixture(t, dirs.Snap, "beaconblocks", 0, limit, logger)
 	above := writeStateFixture(t, dirs.Snap, "beaconblocks", 2*limit, 3*limit, logger)
 	before, err := os.Stat(above)
@@ -333,7 +333,7 @@ func TestAntiquateWaitsUntilForkChoiceMarksTheRangeTail(t *testing.T) {
 			var logs bytes.Buffer
 			logger := log.New()
 			logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
-			dirs := datadir.New(t.TempDir())
+			dirs := saltedDirs(t)
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 			var slots []uint64
 			for slot := uint64(0); slot < head; slot += 500 {

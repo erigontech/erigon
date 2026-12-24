@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/disk"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/diagnostics/mem"
 	"github.com/erigontech/erigon/node/debug"
 )
@@ -119,6 +120,9 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	config.Devnet = devnet
 	config.BeaconAPIRouter = rcfg
 	config.NetworkId = networkId
+	if _, err := snaptype.LoadSalt(cfg.Dirs.Snap, true, log.Root()); err != nil {
+		return err
+	}
 	return caplin1.RunCaplinService(ctx, executionEngine, config, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema)
 }
 

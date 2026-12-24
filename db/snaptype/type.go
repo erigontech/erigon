@@ -346,12 +346,13 @@ func (s SnapType) Indexes() []Index {
 }
 
 func (s SnapType) BuildIndexes(ctx context.Context, info FileInfo, indexBuilder IndexBuilder, chainConfig *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error {
-	var salt uint32
-	if !IsCaplinType(s.enum) {
-		var err error
-		if salt, err = GetIndexSalt(info.Dir(), logger); err != nil {
-			return err
-		}
+	saltDir := info.Dir()
+	if IsCaplinType(s.enum) && s.enum >= MinCaplinStateEnum {
+		saltDir = filepath.Dir(saltDir)
+	}
+	salt, err := GetIndexSalt(saltDir, logger)
+	if err != nil {
+		return err
 	}
 
 	if indexBuilder == nil {

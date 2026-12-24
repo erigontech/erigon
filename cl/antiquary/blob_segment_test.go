@@ -30,7 +30,6 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -103,7 +102,7 @@ func TestAntiquateBlobsWaitsForALostSidecarFile(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 	const slot = uint64(7)
 	logger := log.New()
-	dirs := datadir.New(t.TempDir())
+	dirs := saltedDirs(t)
 	writeStateFixture(t, dirs.Snap, "beaconblocks", 0, limit, logger)
 	cfg := clparams.MainnetBeaconConfig
 	cfg.DenebForkEpoch = 0
