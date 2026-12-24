@@ -30,18 +30,84 @@ having, and each will want that same property under a different name.
 What has states here and is not yet modelled: the namespace teardown order
 (refusal recorded, offer withdrawn, writing stopped, files gone), a dependency
 resolved as held / fetched / produced, visibility entry and exit per
-(type, range), and anything about the archive — belief against residency,
-leases, the retention frontier.
+(type, range), belief against residency, and leases.
+
+## The anchor and the refinements
+
+`Chain.tla` is the base, and every other module refines it. It carries the three
+positions a forkchoice update carries — head, safe, finalized — plus one bound on
+reorgs and one on whether a reorg may go below finality, and nothing else about
+consensus. Its transitions are the *most permissive* relation that contract
+allows, which is what makes it extensible: a model with epochs, attestations and
+a fault bound in it refines this one by constraining them, and checks
+`Chain!ChainSpec` to show it still only does what the contract permits. Nothing
+downstream changes when that arrives, because nothing downstream may read more
+than these three.
+
+`Chain_Defect_ReorgBelowFinality` sets `ReorgRespectsFinality = FALSE` and
+violates `FinalityIsOneWay`. That assumption is what every one-way exit
+downstream rests on, so it is a checked guard rather than a sentence.
+
+A refinement follows one shape. The chain steps on its own and leaves the
+refining module's variables `UNCHANGED`, so a module learns a marker moved
+through a step of its own rather than reacting inside the chain's step — one
+input, no feedback into it. Markers are derived with `Behind(d)` and never
+carried, so an unwind or a prune structurally cannot move one. Each module checks
+`RefinesChain == C!ChainSpec`.
+
+Writing the refinements found two things a model carrying its own notion of
+position could not express. `PartialSpanReplacement` started from a steady state —
+everything held, settled and advertised — that no chain history can reach, because
+the chain starts at block zero and climbs; it now starts from a node that covers
+nothing. And in it the fleet could settle a name the chain had not produced yet,
+a rule the module stated in `Init` and nowhere else.
+
+Composition costs. A module's state space multiplies by the chain's, and the
+leads-to properties are checked over the product, so `PartialSpanReplacement`
+went from 4,826 states to roughly a hundred thousand. Constants cannot buy that
+back — `MaxBlock = 2` and `MaxReorgs = 1` are both floors, and with no reorg the
+cut can never fire at all. What does buy it back is state the refinement made
+redundant: `Cut` is now taken above the head and `Unwind` at or below it, so the
+two can no longer be the same step, and the `replacedBy` history variable that
+existed to tell them apart came out for a 4.6× reduction. Bounding fleet churn
+was tried and made it worse — the counter is itself a state variable, and it cost
+more than the cycles it pruned.
 
 ## What is modelled
+
+`NodeReachesTheTip.tla` — how a node joins, starts, falls behind and catches up,
+and where an archive fits.
+
+- A fresh join and a restart behind the last flush are one action. `Start` resets
+  the tip forward-only to what the files already cover, so a node with nothing on
+  disk begins at genesis and one with files resumes from them. Unwind, wipe,
+  restart-behind-flush and start-from-scratch are then one shape — a gap — with
+  four causes, and syncing is derived (`live /\ tip < head`) rather than carried.
+- The archive is a sync optimization and is configured as one. `ArchiveAssists`
+  turns seeding off, `_NoArchive` has to pass, and both configs reach the same
+  15,053 distinct states from fewer generated ones: the archive adds edges to the
+  same graph, so it can shorten the route and cannot change the destination.
+- `Execute` is strongly fair and `Start` weakly fair; stopping, wiping, unwinding
+  and seeding are not fair at all. An archive that had to be used would not be an
+  optimization.
+
+`NodeReachesTheTip_Defect_UnwindWithoutTrim` sets `TrimInsideUnwind = FALSE` and
+violates `FilesNeverAboveTip`. That is the prose claim below — leave the archive
+head above the tip and the forward-only reset undoes the unwind at the next start
+— turned into a checked invariant.
 
 `FirstManifestPublish.tla` — the storage file lifecycle as the sweep driver
 (`node/components/storage/lifecycle/driver.go`) and the first-publish gate
 (`node/components/storage/initial_validation_watcher.go`) run it.
 
-- Declared → Downloaded → Indexed → Advertisable. The in-progress states the Go
-  enum carries are collapsed: a sweep dispatches a handler and sees its outcome,
-  so nothing observes the file in between.
+- The file set is derived, not given. A file covers a position and exists because
+  retirement reached it, so the set the gate waits on grows behind the anchor
+  instead of arriving as a constant. A file declared while the gate is still
+  waiting joins the wait, because the sweep reads the inventory each pass rather
+  than a set snapshotted at startup.
+- Absent → Declared → Downloaded → Indexed → Advertisable. The in-progress states
+  the Go enum carries are collapsed: a sweep dispatches a handler and sees its
+  outcome, so nothing observes the file in between.
 - The three handler outcomes — success, failure, pause — with their different
   effects on the failure counter, the quarantine and the pause record.
 - A restart keeps the persisted flags and loses the in-memory maps, so an
@@ -199,12 +265,21 @@ from there, which is `FillDBFromSnapshots` advancing stage progress to
 because the tip was deliberately placed below the archive. The two cannot
 collide only because the unwind trims in the same act as it moves the tip —
 leave the archive head above the tip and that forward-only reset undoes the
-unwind at the next start, which is why the trim belongs inside the unwind.
+unwind at the next start, which is why the trim belongs inside the unwind. That
+last step is no longer prose: `NodeReachesTheTip` carries it as
+`FilesNeverAboveTip`, and the config that moves the trim outside the unwind
+violates it.
 
 `CoverageFollowsTheTip` is what makes this checkable, and it replaced a weaker
 form that asked only for a range to stop being `Removed`. A node that stopped at
 the cut satisfied that and left every range above it uncovered for good. The
 destination is `Held`.
+
+`Follow` is now bounded by the chain as well: a name cannot be covered before the
+chain has produced it. That turns the initial build and the recovery after an
+unwind into the same action with two causes, the way a fresh join and a restart
+behind the last flush are one `Start`, and it makes the coverage property rest on
+the chain's own fairness rather than on an unconditional promise to catch up.
 
 ### The cheap arm is also the probe
 
@@ -290,18 +365,28 @@ is what the property wanted to know anyway.
 
 | Model | Result |
 |---|---|
-| `FirstManifestPublish` | no error, 11,296 states |
+| `Chain` | no error, 105 states |
+| `Chain_Defect_ReorgBelowFinality` | `FinalityIsOneWay` violated |
+| `NodeReachesTheTip` | no error, 15,053 states |
+| `NodeReachesTheTip_NoArchive` | no error, 15,053 states — the same reachable set, fewer generated |
+| `NodeReachesTheTip_Defect_UnwindWithoutTrim` | `FilesNeverAboveTip` violated |
+| `FirstManifestPublish` | no error, 86,144 states |
 | `FirstManifestPublish_Defect_NoPauseExit` | `GateAlwaysDecides` violated |
 | `FirstManifestPublish_Defect_UntrackedRefetch` | `GateAlwaysDecides` violated |
-| `OwedRangeSettles` | no error, 326 states |
+| `OwedRangeSettles` | no error, 840 states |
 | `OwedRangeSettles_Defect_MergeRebuildsCutName` | `EveryOwedRangeSettles` violated |
 | `OwedRangeSettles_Defect_NoPruneExit` | `EveryOwedRangeSettles` and `EveryPrunedRangeExits` violated |
 | `OwedRangeSettles_Defect_SweepDropsOwed` | `AnOwedRangeIsNeverDropped` violated |
 | `OwedRangeSettles_Defect_WithdrawInSpan` | `ExecutionRecoversACompleteSet` violated |
-| `PartialSpanReplacement` | no error |
+| `PartialSpanReplacement` | 113,163 states; four leads-to properties over them, and the liveness pass is the suite's whole cost |
 | `PartialSpanReplacement_NoWithholding` | no error — withholding is not what converges |
 | `PartialSpanReplacement_Defect_NoReplacement` | `ALosingCopyIsReplaced` violated |
 | `PartialSpanReplacement_Defect_UnwindForAnyDifference` | `AMergeOnlyDifferenceIsSwapped` violated — unwinds without probing |
+
+`PartialSpanReplacement` is the one module whose cost is worth knowing before
+running the suite: state generation is under a minute, and checking its four
+leads-to properties over the product with the chain takes far longer than
+everything else combined. Run it niced if anything else on the machine matters.
 
 The third one is worth reading closely, because it is what the retracted
 starvation claim turns into once the cause is modelled. The gate's self-healing

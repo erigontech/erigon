@@ -612,7 +612,7 @@ tla: tla-tools
 		case "$$name" in *_Defect_*) want=fail;; *) want=pass;; esac; \
 		echo "[tla] $$name (expect $$want)"; \
 		if (cd spec/tla && "$(JAVA)" -XX:+UseParallelGC -cp "$(CURDIR)/$(TLA_JAR)" \
-			tlc2.TLC -config "$$name.cfg" -cleanup "$${name%%_*}.tla"); \
+			tlc2.TLC -workers auto -config "$$name.cfg" -cleanup "$${name%%_*}.tla"); \
 			then got=pass; else got=fail; fi; \
 		if [ "$$got" != "$$want" ]; then \
 			echo "[tla] $$name: expected $$want, got $$got"; exit 1; fi; \

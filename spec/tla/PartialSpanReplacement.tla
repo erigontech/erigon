@@ -18,30 +18,61 @@
 (* Settlement is observed, not known. A name the fleet has settled is one     *)
 (* this node learns about afterwards, so what it may be held to is what it    *)
 (* has seen.                                                                 *)
+(*                                                                           *)
+(* This is a refinement of `Chain`. A name is a position, so the cut is not a *)
+(* free choice with a budget of its own: it happens because the chain reorged *)
+(* below the name, and the chain's own bound on reorgs is what bounds it.     *)
+(* Coverage is bounded the same way - a name cannot be covered before the     *)
+(* chain has produced it - which is why the model now starts from a node that *)
+(* covers nothing. The steady state it used to start in was one no chain      *)
+(* history could reach, and that is the class of thing a refinement catches.  *)
+(*                                                                           *)
+(* Whether this node's bytes are the ones the fleet agreed stays a parameter  *)
+(* here. Settling a name is the fleet's act and deriving the bytes is the     *)
+(* build model's, so `matches` is drawn rather than computed - the seam is    *)
+(* deliberate and narrow.                                                    *)
 (***************************************************************************)
 EXTENDS Naturals
 
 CONSTANTS
-    Names,           \* canonical names a trim can cut
-    MaxUnwinds,      \* bound on cuts, so liveness is checkable
+    MaxBlock,        \* positions are 0..MaxBlock, which closes the system
+    MaxReorgs,       \* bound on reorgs, and so on cuts, so liveness is checkable
+    ReorgRespectsFinality,
     ReplacementRuns, \* FALSE models a node that never replaces a losing copy
     WithholdOnSeen,  \* FALSE models advertising a settlement already seen to be lost
     MaxInconclusive,  \* bound on probes that cannot tell, so liveness is checkable
     RouteOnDifference \* FALSE models unwinding without probing first
 
 VARIABLES
+    head, safe, finalized, reorgs,  \* the anchor, refined from Chain
     state,      \* per name: what covers it here
     settled,    \* per name: whether the fleet has agreed what the name means
     matches,    \* per name: this node's bytes are the agreed ones
     seen,       \* per name: this node has observed the settlement
     mergeOnly,  \* per name: the difference is how the data is tiled, not what it is
-    replacedBy, \* per name: which arm last replaced it
     probe,      \* per name: what trying the swap established
     advertised, \* per name: offered to peers
-    unwinds,
     inconclusive
 
-vars == <<state, settled, matches, seen, mergeOnly, replacedBy, probe, advertised, unwinds, inconclusive>>
+C == INSTANCE Chain
+
+chainVars == <<head, safe, finalized, reorgs>>
+fileVars == <<state, settled, matches, seen, mergeOnly, probe, advertised, inconclusive>>
+vars == <<head, safe, finalized, reorgs,
+          state, settled, matches, seen, mergeOnly, probe, advertised, inconclusive>>
+
+ChainStep == C!ChainNext /\ UNCHANGED fileVars
+Extends   == C!Extend /\ UNCHANGED fileVars
+MarksSafe == (\E s \in 0..MaxBlock : C!MarkSafe(s)) /\ UNCHANGED fileVars
+Finalizes == (\E f \in 0..MaxBlock : C!Finalize(f)) /\ UNCHANGED fileVars
+
+(***************************************************************************)
+(* One name per block, so a name is also a chain position. It already was     *)
+(* one - Spanned reads names as an ordering and Follow covers them lowest     *)
+(* first - and leaving it implicit is what let the model carry a position     *)
+(* with no chain behind it.                                                   *)
+(***************************************************************************)
+Names == 1..MaxBlock
 
 (***************************************************************************)
 (* Held is an aligned file. CutStub is the partial span, covering the head    *)
@@ -54,29 +85,25 @@ NoAnswer    == "NoAnswer"
 DataDiffers == "DataDiffers"
 Probes == {NotTried, NoAnswer, DataDiffers}
 
-NoArm   == "NoArm"
-ByFetch == "ByFetch"
-ByUnwind == "ByUnwind"
-Arms == {NoArm, ByFetch, ByUnwind}
-
 Held    == "Held"
 CutStub == "CutStub"
 Rebuilt == "Rebuilt"
-\* Data off and execution not yet back to it. This is the state the node spends
-\* the resync in, and the reason the recovery has duration at all.
+\* Nothing covers the name and execution has not reached it. One state, two
+\* causes: a trim took the data off, or the chain has not produced it yet. They
+\* are observably the same - nothing is held and nothing may be offered - and
+\* the same forward path ends both, which is why there is no fifth kind.
 Removed == "Removed"
 StateKinds == {Held, CutStub, Rebuilt, Removed}
 
 TypeOK ==
+    /\ C!ChainTypeOK
     /\ state      \in [Names -> StateKinds]
     /\ settled    \in [Names -> BOOLEAN]
     /\ matches    \in [Names -> BOOLEAN]
     /\ seen       \in [Names -> BOOLEAN]
     /\ mergeOnly  \in [Names -> BOOLEAN]
-    /\ replacedBy \in [Names -> Arms]
     /\ probe      \in [Names -> Probes]
     /\ advertised \in [Names -> BOOLEAN]
-    /\ unwinds    \in 0..MaxUnwinds
     /\ inconclusive \in 0..MaxInconclusive
 
 (***************************************************************************)
@@ -86,31 +113,41 @@ TypeOK ==
 (***************************************************************************)
 Undeliverable(n) == settled[n] /\ ~matches[n]
 
+(***************************************************************************)
+(* A node that covers nothing, under a chain at block zero. Nothing is        *)
+(* settled because the fleet cannot have agreed what a name means before any  *)
+(* of it has been produced, and nothing is offered because nothing is held.   *)
+(***************************************************************************)
 Init ==
-    /\ state      = [n \in Names |-> Held]
-    /\ settled    = [n \in Names |-> TRUE]
-    /\ matches    = [n \in Names |-> TRUE]
-    /\ seen       = [n \in Names |-> TRUE]
+    /\ C!ChainInit
+    /\ state      = [n \in Names |-> Removed]
+    /\ settled    = [n \in Names |-> FALSE]
+    /\ matches    = [n \in Names |-> FALSE]
+    /\ seen       = [n \in Names |-> FALSE]
     /\ mergeOnly  = [n \in Names |-> FALSE]
-    /\ replacedBy = [n \in Names |-> NoArm]
     /\ probe      = [n \in Names |-> NotTried]
-    /\ advertised = [n \in Names |-> TRUE]
-    /\ unwinds    = 0
+    /\ advertised = [n \in Names |-> FALSE]
     /\ inconclusive = 0
 
 (***************************************************************************)
 (* The cut. The aligned file stops at the target and a stub takes the head    *)
 (* step, so the canonical name is no longer covered and no longer offered.    *)
 (* Whatever the fleet had agreed for it, this node no longer holds.           *)
+(*                                                                           *)
+(* What drives it is the chain, not a choice: a name above the head is above  *)
+(* the tip. It is a step of the node's own rather than part of the chain      *)
+(* step, which is why there is no invariant here forbidding coverage above    *)
+(* the head - a reorg the node did not choose leaves a window only the node's *)
+(* reaction closes. The node's own unwind has no such window, because there   *)
+(* the trim and the tip move are one act.                                    *)
 (***************************************************************************)
 Cut(n) ==
-    /\ unwinds < MaxUnwinds
     /\ state[n] = Held
+    /\ n > head
     /\ state' = [state EXCEPT ![n] = CutStub]
     /\ matches' = [matches EXCEPT ![n] = FALSE]
     /\ advertised' = [advertised EXCEPT ![n] = FALSE]
-    /\ unwinds' = unwinds + 1
-    /\ UNCHANGED <<settled, seen, mergeOnly, replacedBy, probe, inconclusive>>
+    /\ UNCHANGED <<chainVars, settled, seen, mergeOnly, probe, inconclusive>>
 
 (***************************************************************************)
 (* The replacement the class was missing a rule for. The merge ladder takes   *)
@@ -121,7 +158,7 @@ Cut(n) ==
 Merge(n) ==
     /\ state[n] = CutStub
     /\ state' = [state EXCEPT ![n] = Rebuilt]
-    /\ UNCHANGED <<settled, matches, seen, mergeOnly, replacedBy, advertised, unwinds, probe, inconclusive>>
+    /\ UNCHANGED <<chainVars, settled, matches, seen, mergeOnly, advertised, probe, inconclusive>>
 
 (***************************************************************************)
 (* Unsettling is what the cut does to the fleet's agreement, once enough of   *)
@@ -135,7 +172,7 @@ Unsettle(n) ==
     /\ seen' = [seen EXCEPT ![n] = FALSE]
     \* What the probe answered was about the settlement that is now gone.
     /\ probe' = [probe EXCEPT ![n] = NotTried]
-    /\ UNCHANGED <<state, matches, mergeOnly, replacedBy, advertised, unwinds, inconclusive>>
+    /\ UNCHANGED <<chainVars, state, matches, mergeOnly, advertised, inconclusive>>
 
 (***************************************************************************)
 (* The fleet settles the name, either on this node's bytes or on another's.   *)
@@ -144,6 +181,9 @@ Unsettle(n) ==
 (***************************************************************************)
 Settle(n) ==
     /\ ~settled[n]
+    \* The fleet cannot have agreed what a name means before the chain has
+    \* produced it.
+    /\ n <= head
     /\ settled' = [settled EXCEPT ![n] = TRUE]
     /\ seen' = [seen EXCEPT ![n] = FALSE]
     /\ \/ matches' = [matches EXCEPT ![n] = TRUE]
@@ -156,13 +196,13 @@ Settle(n) ==
     \* answer stale, which is why the code's adoption request carries the
     \* canonical version it was checked against.
     /\ probe' = [probe EXCEPT ![n] = NotTried]
-    /\ UNCHANGED <<state, replacedBy, advertised, unwinds, inconclusive>>
+    /\ UNCHANGED <<chainVars, state, advertised, inconclusive>>
 
 Observe(n) ==
     /\ settled[n]
     /\ ~seen[n]
     /\ seen' = [seen EXCEPT ![n] = TRUE]
-    /\ UNCHANGED <<state, settled, matches, mergeOnly, replacedBy, advertised, unwinds, probe, inconclusive>>
+    /\ UNCHANGED <<chainVars, state, settled, matches, mergeOnly, advertised, probe, inconclusive>>
 
 (***************************************************************************)
 (* The publish gate. An unsettled name may be offered: that is how a candidate *)
@@ -173,7 +213,7 @@ Advertise(n) ==
     /\ state[n] \in {Held, Rebuilt}
     /\ ~(WithholdOnSeen /\ seen[n] /\ Undeliverable(n))
     /\ advertised' = [advertised EXCEPT ![n] = TRUE]
-    /\ UNCHANGED <<state, settled, matches, seen, mergeOnly, replacedBy, unwinds, probe, inconclusive>>
+    /\ UNCHANGED <<chainVars, state, settled, matches, seen, mergeOnly, probe, inconclusive>>
 
 Withhold(n) ==
     /\ advertised[n]
@@ -181,7 +221,7 @@ Withhold(n) ==
     /\ seen[n]
     /\ Undeliverable(n)
     /\ advertised' = [advertised EXCEPT ![n] = FALSE]
-    /\ UNCHANGED <<state, settled, matches, seen, mergeOnly, replacedBy, unwinds, probe, inconclusive>>
+    /\ UNCHANGED <<chainVars, state, settled, matches, seen, mergeOnly, probe, inconclusive>>
 
 (***************************************************************************)
 (* The replacement, and the only arm that ends the matter. The agreed bytes    *)
@@ -207,9 +247,8 @@ FetchSwapsIt(n) ==
     /\ mergeOnly[n]
     /\ state' = [state EXCEPT ![n] = Held]
     /\ matches' = [matches EXCEPT ![n] = TRUE]
-    /\ replacedBy' = [replacedBy EXCEPT ![n] = ByFetch]
     /\ probe' = [probe EXCEPT ![n] = NotTried]
-    /\ UNCHANGED <<settled, seen, mergeOnly, advertised, unwinds, inconclusive>>
+    /\ UNCHANGED <<chainVars, settled, seen, mergeOnly, advertised, inconclusive>>
 
 (* The data case: the agreed bytes do not agree with what this node derived, so *)
 (* there is nothing to swap to. Only the staged copy goes; the live files are   *)
@@ -218,7 +257,7 @@ FetchFindsTheDataDiffers(n) ==
     /\ Probing(n)
     /\ ~mergeOnly[n]
     /\ probe' = [probe EXCEPT ![n] = DataDiffers]
-    /\ UNCHANGED <<state, settled, matches, seen, mergeOnly, replacedBy, advertised, unwinds, inconclusive>>
+    /\ UNCHANGED <<chainVars, state, settled, matches, seen, mergeOnly, advertised, inconclusive>>
 
 (* And the case that keeps the rule honest: the probe did not finish. A check   *)
 (* that could not run has compared nothing and says nothing about whose data is *)
@@ -231,7 +270,7 @@ FetchCannotTell(n) ==
     /\ inconclusive < MaxInconclusive
     /\ probe' = [probe EXCEPT ![n] = NoAnswer]
     /\ inconclusive' = inconclusive + 1
-    /\ UNCHANGED <<state, settled, matches, seen, mergeOnly, replacedBy, advertised, unwinds>>
+    /\ UNCHANGED <<chainVars, state, settled, matches, seen, mergeOnly, advertised>>
 
 (***************************************************************************)
 (* The recovery, and not the fetch's peer but a construct above it. An unwind  *)
@@ -285,6 +324,7 @@ NeedsRederiving(n) ==
 (***************************************************************************)
 Unwind(t) ==
     /\ ReplacementRuns
+    /\ t <= head
     /\ \E n \in Spanned(t) : NeedsRederiving(n)
     /\ \E n \in Spanned(t) : state[n] # Removed
     /\ state' = [n \in Names |->
@@ -295,13 +335,11 @@ Unwind(t) ==
             IF n \in Spanned(t) THEN FALSE ELSE matches[n]]
     /\ advertised' = [n \in Names |->
             IF n \in Spanned(t) THEN FALSE ELSE advertised[n]]
-    /\ replacedBy' = [n \in Names |->
-            IF n \in Spanned(t) THEN ByUnwind ELSE replacedBy[n]]
     \* What the probe established was about data that has just come off, so it
     \* says nothing about whatever the resync produces. A fresh one has to run.
     /\ probe' = [n \in Names |->
             IF n \in Spanned(t) THEN NotTried ELSE probe[n]]
-    /\ UNCHANGED <<settled, seen, mergeOnly, unwinds, inconclusive>>
+    /\ UNCHANGED <<chainVars, settled, seen, mergeOnly, inconclusive>>
 
 (***************************************************************************)
 (* The archive following the node's tip back up. Syncing is a mode of the node, *)
@@ -329,15 +367,16 @@ Unwind(t) ==
 (***************************************************************************)
 Follow(n) ==
     /\ state[n] # Held
+    /\ n <= head
     /\ \A m \in Names : m < n => state[m] = Held
     /\ state' = [state EXCEPT ![n] = Held]
     /\ mergeOnly' = [mergeOnly EXCEPT ![n] = TRUE]
     \* Same reason the tip move clears it: a probe answers about particular
     \* bytes, and the resync has just replaced them.
     /\ probe' = [probe EXCEPT ![n] = NotTried]
-    /\ UNCHANGED <<settled, matches, seen, replacedBy, advertised, unwinds, inconclusive>>
+    /\ UNCHANGED <<chainVars, settled, matches, seen, advertised, inconclusive>>
 
-Next ==
+ArchiveNext ==
     \/ \E n \in Names : Cut(n)
     \/ \E n \in Names : Merge(n)
     \/ \E n \in Names : Unsettle(n)
@@ -351,6 +390,8 @@ Next ==
     \/ \E t \in Names : Unwind(t)
     \/ \E n \in Names : Follow(n)
 
+Next == ChainStep \/ ArchiveNext
+
 (***************************************************************************)
 (* Only the node's own actions are fair. The cut is the perturbation it        *)
 (* suffers, and settling and re-opening a name are the fleet's to do, so       *)
@@ -362,6 +403,9 @@ Next ==
 Spec ==
     /\ Init
     /\ [][Next]_vars
+    /\ WF_vars(Extends)
+    /\ WF_vars(MarksSafe)
+    /\ WF_vars(Finalizes)
     /\ \A n \in Names : WF_vars(Merge(n))
     \* The node reads the fleet's agreement repeatedly rather than once, so it
     \* catches a settlement that is there whenever it looks. Weak fairness would
@@ -384,6 +428,12 @@ Spec ==
     \* archive to follow only while nothing interrupts would make coverage
     \* conditional on the chain holding still.
     /\ \A n \in Names : SF_vars(Follow(n))
+
+(***************************************************************************)
+(* The refinement obligation: every behaviour of this module, read through    *)
+(* the three positions alone, is a behaviour the forkchoice contract allows.  *)
+(***************************************************************************)
+RefinesChain == C!ChainSpec
 
 (***************************************************************************)
 (* What a node can be held to. It may offer a candidate while the name is open, *)
@@ -436,12 +486,16 @@ ALosingCopyIsReplaced ==
 (* refusing the node its recovery. What a tiling difference may not be is the  *)
 (* reason: no unwind runs unless some name is losing on the data itself.       *)
 (*                                                                            *)
-(* The consequent names ~mergeOnly directly rather than reusing the guard,     *)
-(* which is the whole point - a guard that routes on nothing would satisfy a    *)
-(* property written in terms of itself.                                        *)
+(* The consequent names ~mergeOnly directly rather than reusing the routing     *)
+(* guard, which is the whole point - a guard that routes on nothing would       *)
+(* satisfy a property written in terms of itself.                               *)
+(*                                                                            *)
+(* The antecedent is the act, which the position guards now make unambiguous:  *)
+(* a cut is taken above the head and an unwind at or below it, so no other     *)
+(* action's step can satisfy this one and no record of which arm ran is needed. *)
 (***************************************************************************)
 NoUnwindForTilingAlone ==
-    (\E n \in Names : replacedBy'[n] # replacedBy[n] /\ replacedBy'[n] = ByUnwind)
+    (\E t \in Names : Unwind(t))
         => (\E n \in Names : seen[n] /\ Undeliverable(n) /\ ~mergeOnly[n])
 
 AMergeOnlyDifferenceIsSwapped == [][NoUnwindForTilingAlone]_vars

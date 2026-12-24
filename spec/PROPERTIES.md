@@ -22,12 +22,13 @@ one-way, the second is what stops every liveness property below from being
 vacuous, because a marker that may stall for ever obliges nothing.
 
 This is an assumption, not something the storage layer provides, and keeping it
-an assumption is the whole scope boundary. Consensus enters as **one monotone
-number and one fairness condition**, never as a mechanism. Nothing here models
+an assumption is the whole scope boundary. Consensus enters as **the three
+positions a forkchoice update carries — head, safe and finalized — plus one
+fairness condition on finalized**, never as a mechanism. Nothing here models
 epochs, attestations, validators or the fault bound, and the test for whether
-scope has leaked is mechanical: a model may compare positions against the
-finalized tip and do nothing else with it. The moment anything needs to know
-*why* a block finalized, the boundary has been crossed.
+scope has leaked is mechanical: a model may compare positions against those
+three and do nothing else with them. The moment anything needs to know *why* a
+block finalized, the boundary has been crossed.
 
 A network that has stopped finalizing is out of scope. The storage layer's
 correct behaviour there is to publish nothing new, which costs it nothing to
@@ -59,9 +60,17 @@ the model's convenience — it is an API boundary that already exists, and
 Every position the fleet shares therefore moves one way, and keeps moving.
 
 **The node tip** — where one node's coverage ends; what it holds and can answer
-for. This is the only non-monotone quantity in the system, and it is node-local.
-It advances by syncing and retreats by unwinding, by restarting behind the last
-flush, or by starting from scratch.
+for. It advances by syncing and retreats by unwinding, by restarting behind the
+last flush, or by starting from scratch.
+
+It is not the only non-monotone quantity, which an earlier draft of this said. A
+node's *view* of finality is the second: `clearFinalityAbove` zeroes the safe and
+finalized markers when an unwind goes below them rather than lowering them to the
+new head, and only the next forkchoice update re-establishes them. The chain's
+finalized tip stays monotone; what a node believes it to be does not. The
+consequence is not a lower bound but a different one — with finalized zeroed,
+`RetireToBlock` leaves its `finalized - 1` branch for `head - MaxReorgDepth - 1`,
+so what files may hold is computed from another input until the CL speaks again.
 
 An unwind is consequently not a position moving backward. It is a **gap** between
 the node tip and the chain head — the same state as a node syncing from genesis, a
@@ -73,10 +82,11 @@ With the anchor outside and the tips named, the system closes to one input. Ever
 node action that lowers a node tip — unwind, restart, start from scratch — is an
 ordinary transition, not a fault injected from outside, so the chaos the soak
 injects is in the state space by construction instead of one action at a time as
-someone remembers to add it. What remains outside is a single monotone number
-with no feedback into it, which is the cheapest environment there is: a nodes'
-high-water mark would have been *worse*, because nodes would then advance the
-quantity that bounds them.
+someone remembers to add it. What remains outside is the forkchoice's three
+positions with no feedback into them, of which only finalized carries policy,
+which is close to the cheapest environment there is: a nodes' high-water mark
+would have been *worse*, because nodes would then advance the quantity that
+bounds them.
 
 It also says what the soak's two legs are. Both start a node from scratch, so both
 open the same maximal gap; they differ in the **route** by which it closes —
@@ -420,6 +430,28 @@ Where it comes from: a restarted consumer that lost its manifest for minutes; a
 restarted publisher that never cleared its first-publish gate. In both the gap was
 real and the route to closing it was not there.
 
+### F4 — An archive shortens the route and never changes the destination
+
+A node joining from genesis syncs to the tip on its own. An archive makes that
+cheaper, and is never what makes it possible: every state a fleet with archives
+can reach, a fleet without them reaches as well, and the difference is only how
+long the route is.
+
+This is the one property that has to be checked twice — with the optimization and
+without it — because a property checked only in the configuration that has the
+optimization cannot tell an optimization from a precondition.
+
+Where it comes from: a holding gate that turned out to be the resolver's only
+ordering, so removing it removed the ordering; a seed memo that defeated the
+reconcile it was supposed to speed up. Both read "a local copy is there" into a
+path that has to work when it is not.
+
+Entities: two nodes, what each holds, and the chain both follow.
+
+Status: `NodeReachesTheTip` carries it. `EveryLiveNodeReachesTheTip` is checked
+with the archive on and off, the `_NoArchive` config has to pass, and the two
+reach the same distinct-state count — the archive adds edges to the same graph.
+
 ## Deriving a module from a property
 
 1. Pick the property.
@@ -434,6 +466,81 @@ real and the route to closing it was not there.
 
 A module with no property above has nothing to answer, and will rot the way an
 unexercised claim does.
+
+## The modelling order
+
+Each module answers one question about one entity, which is what the procedure
+above asks for. What that leaves out is the composition: the chain, the archive
+behind it and the nodes following it in one state space, so a property can span
+them. Four pieces close that, in this order; the first two are built.
+
+**1. Chain mechanics.** The anchor as the three positions a forkchoice carries,
+with `Extend`, `Reorg`, `MarkSafe` and `Finalize` as its transitions, and the
+offsets derived from it. Its transitions are the most permissive relation the
+forkchoice contract allows, so a model with real consensus in it refines this one
+by constraining them rather than replacing it. Shared by everything below, so the
+archive's prune point stops being a free marker and the offset ordering stays a
+configuration check. `Chain.tla`, checked standalone and as `RefinesChain` by
+every module below it.
+
+**2. The functional model.** One `Next` over three transition families — chain,
+archive (`Collate`, `Merge`, `Publish`, `Prune`, `Withdraw`) and node (`Join`,
+`Sync`, `Unwind`, `Restart`, `Leave`, `Fetch`, `Serve`, `Attest`) — over at least
+two nodes, because the manifest is what moves between them and a carrier needs
+two ends. The node side comes first: a node joins from genesis and syncs, and the
+archive only makes that cheaper, so the archive is the refinement and not the
+floor. `NodeReachesTheTip.tla` carries the node transitions; the three earlier
+modules are refinements of piece 1 rather than peers of each other.
+
+Composition is not free. A module's own state space multiplies by the chain's,
+and the leads-to properties are checked over the product, so a model whose
+entities are already near their combinatorial limit pays for the anchor in
+minutes of model checking. Where that bites, the answer is to find state the
+refinement made redundant rather than to drop a property: a position guard can
+do the work a history variable was carrying.
+
+**3. The dependency model for auxiliary types.** Separate, because it runs on a
+different clock: a type is registered and torn down by configuration, not by the
+chain. It reads per-range coverage from the functional model as a parameter and
+never writes back, the same one-way relation by which consensus enters here.
+`Register` differs by accumulation kind, and `Deregister` is where the teardown
+order — refusal recorded, offer withdrawn, writing stopped, files gone — is
+stated. What earns it a module of its own spans the two: an unwind removes the
+inputs under a derived range that was dependency-complete, and neither model
+alone can see it.
+
+**4. Forking.** Not yet designed, and held open deliberately. It belongs in the
+chain family, a fork being a second anchor branching from the first, which is not
+what `VOCABULARY.md` currently steers the word towards.
+
+A fleet that produces the chain rather than following it is a fifth piece and a
+refinement of piece 1 on the other side of the same interface: the same node set,
+writing the three positions instead of reading them. It stays its own module
+because a model where one fleet both produces and follows loses the one input
+with no feedback into it, which is what makes the rest cheap to explore.
+
+### What the model is for
+
+A data flow requirement: per transition, who moves what to whom, carried by the
+manifest, with the rule that decides whether it may. Two things have to change
+for that to mean anything. The manifest becomes a **definition** rather than a
+parameter — `Archival/Ownership.lean` says in as many words that it is one —
+because it is the thing being moved. And each transition names the Lean rule
+guarding it, taken as a `CONSTANT` and cross-linked in the ledger, so an action
+with no rule behind it reads as a hole instead of passing unnoticed.
+
+### Building is a model of its own
+
+How bytes are produced — collation, the merge ladder, re-execution — belongs to a
+separate model. Here a build is one transition: its inputs, and a range's bytes
+existing under a name afterwards.
+
+The seam between them is whether this node's bytes are the ones the fleet agreed.
+That cannot be derived without a building model, so here it is a parameter, which
+is what `PartialSpanReplacement` already does by carrying `matches` free. The
+building model is what derives it. Keeping the seam at that one question is what
+stops the two from drifting, and it means any property about *why* two producers
+diverge is the building model's to state, never this one's.
 
 ## What this document is not
 
