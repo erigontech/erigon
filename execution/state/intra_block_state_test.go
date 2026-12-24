@@ -1213,6 +1213,72 @@ func TestResetForPoolCarriesNothingToTheNextCall(t *testing.T) {
 	require.False(t, ibs.AddressInAccessList(addr))
 }
 
+// A call re-run on the same base starts from nothing of the previous run, while
+// the read set keeps its maps.
+func TestResetCallKeepsTheReadMaps(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	ibs, vm := newNoMaterializeIBS(NewNoopReader())
+	startNoMaterializeTx(ibs, vm, 0)
+	_, err := ibs.GetState(addr, key)
+	require.NoError(t, err)
+	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
+	ibs.AddLog(&types.Log{Address: addr.Value()})
+	ibs.AddAddressToAccessList(addr)
+	slots := ibs.reads.storage[addr]
+	require.NotEmpty(t, slots)
+
+	ibs.ResetCall()
+	require.Empty(t, ibs.reads.storage[addr])
+	require.False(t, ibs.reads.hasAnyReadAt(addr), "a kept empty map is not a read")
+	other := accounts.InternKey(common.HexToHash("0x02"))
+	slots[other] = VersionedRead[uint256.Int]{}
+	require.Contains(t, ibs.reads.storage[addr], other, "the read set keeps the same slot map")
+	delete(slots, other)
+
+	balance, err := ibs.GetBalance(addr)
+	require.NoError(t, err)
+	require.True(t, balance.IsZero())
+	require.Empty(t, ibs.GetRawLogs(0))
+	require.False(t, ibs.AddressInAccessList(addr))
+}
+
+// Maps never shrink, so a run that grew the read set past the bound does not keep it.
+func TestResetCallDropsAnOversizedReadSet(t *testing.T) {
+	ibs := New(NewNoopReader())
+	for i := range maxPooledEntries + 1 {
+		ibs.reads.SetCodeSize(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), VersionedRead[int]{})
+	}
+	ibs.ResetCall()
+	require.Nil(t, ibs.reads.codeSize)
+}
+
+// A cleared map keeps its buckets, so a later run that reads less still pins
+// what the earlier runs grew.
+func TestResetCallCountsMapsGrownByEarlierRuns(t *testing.T) {
+	ibs := New(NewNoopReader())
+	for i := range maxPooledEntries {
+		ibs.reads.SetCodeSize(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), VersionedRead[int]{})
+	}
+	ibs.ResetCall()
+	require.NotNil(t, ibs.reads.codeSize, "a run at the bound keeps its maps")
+
+	ibs.reads.SetBalance(accounts.InternAddress(common.HexToAddress("0xc0de")), VersionedRead[uint256.Int]{})
+	ibs.ResetCall()
+	require.Nil(t, ibs.reads.codeSize, "the map the first run grew must count")
+}
+
+func TestResetForPoolCountsReadMapsGrownByEarlierRuns(t *testing.T) {
+	ibs := New(NewNoopReader())
+	for i := range maxPooledEntries {
+		ibs.reads.SetCodeSize(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), VersionedRead[int]{})
+	}
+	ibs.ResetCall()
+
+	ibs.reads.SetBalance(accounts.InternAddress(common.HexToAddress("0xc0de")), VersionedRead[uint256.Int]{})
+	require.False(t, ibs.resetForPool(), "the map the first run grew must count")
+}
+
 // The caller reads a call's output after its ibs goes back to the pool, so the
 // next call must not write into that buffer.
 func TestResetForPoolDropsTheOutputBuffer(t *testing.T) {
