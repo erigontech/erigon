@@ -343,7 +343,10 @@ func (s *CaplinStateSnapshots) RemoveOverlaps(onDelete func(l []string) error) e
 func downloaderKeys(names []string) []string {
 	keys := make([]string, len(names))
 	for i, name := range names {
-		keys[i] = path.Join(datadir.SnapCaplinDir, filepath.ToSlash(name))
+		keys[i] = name
+		if !filepath.IsAbs(name) {
+			keys[i] = path.Join(datadir.SnapCaplinDir, filepath.ToSlash(name))
+		}
 	}
 	return keys
 }
@@ -736,6 +739,49 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 		getter = s.requireEffectiveBalanceRows(view, getter)
 	}
 	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, job.to-job.from, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name])
+}
+
+func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge func([]string) error, onDelete func(context.Context, []string) error) error {
+	if onDelete != nil {
+		notify := onDelete
+		onDelete = func(ctx context.Context, l []string) error { return notify(ctx, downloaderKeys(l)) }
+	}
+	merger := NewMerger(s.tmpdir, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
+
+	var errs []error
+	for _, typ := range s.Types() {
+		ranges := merger.FindMergeRanges(s.visibleRangesForType(typ.Name()), typ.Enum())
+		if len(ranges) == 0 {
+			continue
+		}
+		merger.uncompressed = !s.snapshotTypes.Compression[typ.Name()]
+		err := s.requireWordPerSlot(merger, typ, ranges[0])
+		if err == nil {
+			err = merger.Merge(ctx, s.BaseRoSnapshots, []snaptype.Type{typ}, ranges[:1], s.Dir(), true, onMerge, onDelete)
+		}
+		if err == nil {
+			if len(errs) > 0 {
+				s.logger.Warn("[snapshots] caplin state tables not merged", "err", errors.Join(errs...))
+			}
+			return nil
+		}
+		errs = append(errs, fmt.Errorf("%s %d-%d: %w", typ.Name(), ranges[0].from, ranges[0].to, err))
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *CaplinStateSnapshots) requireWordPerSlot(merger *Merger, typ snaptype.Type, r Range) error {
+	view := s.BaseRoSnapshots.View()
+	defer view.Close()
+	for _, sn := range merger.filesByRangeOfType(view, r.from, r.to, typ) {
+		if uint64(sn.Count()) != sn.to-sn.from {
+			return fmt.Errorf("%s holds %d words, want %d", sn.FileName(), sn.Count(), sn.to-sn.from)
+		}
+	}
+	return nil
 }
 
 // segmentFirstPQRegistrationsRows reads a slot from the indexed snapshot file that covers it, and from the table
