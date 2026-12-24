@@ -23,10 +23,12 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -43,6 +45,26 @@ func (r *gatedBeaconBlockReader) ReadBlockByRoot(context.Context, kv.Tx, common.
 	close(r.entered)
 	<-r.release
 	return nil, nil
+}
+
+type missingExecutionBodyReader struct {
+	freezeblocks.BeaconSnapshotReader
+}
+
+func (missingExecutionBodyReader) ReadBlockByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
+	return nil, fmt.Errorf("read block: %w", snapshot_format.ErrExecutionBodyNotFound)
+}
+
+func TestGetBeaconBlockByRootMissingExecutionBody(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	handler.blockReader = missingExecutionBodyReader{handler.blockReader}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v2/beacon/blocks/"+common.Hash{0x42}.Hex(), http.NoBody)
+	recorder := httptest.NewRecorder()
+
+	handler.ServeHTTP(recorder, request)
+
+	assert.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), "the execution layer has no body")
 }
 
 func TestGetBeaconBlockByRootUsesImportedBlockBeforePersistence(t *testing.T) {
