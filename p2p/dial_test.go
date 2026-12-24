@@ -592,6 +592,9 @@ func TestDialSchedStaticDNS(t *testing.T) {
 			{},
 			{wantNewDials: dials(configured, "127.0.0.1")},
 		}},
+		{"unspecified address of the answer is skipped", nil, []string{"0.0.0.0 127.0.0.5"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.5")},
+		}},
 		{"discovery result outside netrestrict is not kept", local, []string{"127.0.2.1", "127.0.2.2"}, []dialTestRound{
 			{update: add(configured), wantNewDials: dials(configured, "127.0.2.1")},
 			{failed: ids, wantResolves: resolves(found)},

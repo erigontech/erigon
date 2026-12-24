@@ -86,7 +86,6 @@ var (
 	errRecentlyDialed   = errors.New("recently dialed")
 	errNotWhitelisted   = errors.New("not contained in netrestrict whitelist")
 	errNoPort           = errors.New("node does not provide TCP port")
-	errNoEndpoint       = errors.New("no address to dial")
 )
 
 // dialer creates outbound connections and submits them into Server.
@@ -571,7 +570,6 @@ type dialTask struct {
 	lastResolved mclock.AbsTime
 	resolveDelay time.Duration
 	dnsNode      *enode.Node
-	dnsFailed    bool
 }
 
 func newDialTask(dest *enode.Node, flags connFlag) *dialTask {
@@ -621,26 +619,13 @@ func (t *dialTask) resolveDNS(d *dialScheduler) {
 		if err != nil || d.netRestrict == nil {
 			return ips, err
 		}
-		ips = slices.DeleteFunc(ips, func(ip netip.Addr) bool { return !d.netRestrict.ContainsAddr(ip.Unmap()) })
-		if len(ips) == 0 {
-			return nil, errNotWhitelisted
-		}
-		return ips, nil
+		return slices.DeleteFunc(ips, func(ip netip.Addr) bool { return !d.netRestrict.ContainsAddr(ip.Unmap()) }), nil
 	}
 	resolved, err := t.dnsNode.ResolveHostname(d.ctx, lookup)
-	if err == nil && !d.hasAllowedEndpoint(resolved) {
-		err = errNoEndpoint
-	}
 	if err != nil {
-		logFailure := d.log.Warn
-		if t.dnsFailed {
-			logFailure = d.log.Debug
-		}
-		t.dnsFailed = true
-		logFailure("[p2p] DNS lookup of static node failed", "id", t.dnsNode.ID(), "err", err)
+		d.log.Warn("[p2p] DNS lookup of static node failed", "id", t.dnsNode.ID(), "err", err)
 		return
 	}
-	t.dnsFailed = false
 	t.destPtr.Store(resolved)
 }
 
