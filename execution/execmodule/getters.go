@@ -418,7 +418,8 @@ func (e *ExecModule) isCanonicalHash(ctx context.Context, tx kv.Tx, hash common.
 	if err != nil {
 		return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: ReadTd error %w", err)
 	}
-	if td == nil {
+	// The TD of a frozen block can be pruned.
+	if td == nil && *blockNumber > e.blockReader.FrozenBlocks() {
 		return false, nil
 	}
 	return expectedHash == hash, nil
