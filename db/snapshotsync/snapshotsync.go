@@ -96,9 +96,7 @@ func isBlobSidecarFile(name string) bool {
 
 // BlobRetention bounds the blob sidecar snapshots a bounded blob archive downloads.
 type BlobRetention struct {
-	SnapshotDir string
-	// ServeWindowSlots is the spec blob-serving window plus one epoch of rounding slack. It is
-	// kept whatever FromSlot says, because the backfill never fills below the frozen blob tip.
+	SnapshotDir      string
 	ServeWindowSlots uint64
 }
 
