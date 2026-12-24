@@ -325,12 +325,19 @@ func (evm *EVM) frameSload(account accounts.Address, slot accounts.StorageKey, g
 	return value, nil
 }
 
-func (evm *EVM) setFrameDelegate(sender accounts.Address, keyed bool, data []byte, gas uint64) (uint64, error) {
+// SetDelegateTarget returns the delegate that set-delegate data names. It
+// reports false for data that set-delegate rejects before it loads the account key.
+func SetDelegateTarget(data []byte) (common.Address, bool) {
 	if len(data) != 1+length.Addr {
-		return gas, ErrExecutionReverted
+		return common.Address{}, false
 	}
 	delegate := common.Address(data[1:])
-	if delegate == (common.Address{}) || delegate == types.FrameDefaultAccount {
+	return delegate, delegate != (common.Address{}) && delegate != types.FrameDefaultAccount
+}
+
+func (evm *EVM) setFrameDelegate(sender accounts.Address, keyed bool, data []byte, gas uint64) (uint64, error) {
+	delegate, ok := SetDelegateTarget(data)
+	if !ok {
 		return gas, ErrExecutionReverted
 	}
 	// Moving to a wallet permanently disables the sender's current key. Even with

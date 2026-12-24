@@ -121,9 +121,11 @@ type prestateTracer struct {
 	frameTx   *types.FrameTransaction
 	interrupt atomic.Bool           // Atomic flag to signal execution interruption
 	reason    atomic.Pointer[error] // Reason for the interruption, populated by Stop
-	// Slots that the set-key frame in progress lists only for its new key.
-	newKeyAccount accounts.Address
-	newKeySlots   []common.Hash
+	// Key slots that the frame in progress added to the prestate, for the key
+	// the account holds and for the new key of a set-key frame.
+	keyAccount      accounts.Address
+	currentKeySlots []common.Hash
+	newKeySlots     []common.Hash
 }
 
 type prestateTracerConfig struct {
@@ -172,15 +174,17 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 // Capture the journaled status after call and atomic batch rollbacks.
 // Finalization can clear these markers before OnTxEnd runs.
 func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
-	// A skipped set-key frame does not run, and one that reverts stops at a check
-	// before it touches any slot of the new key.
+	// A skipped frame does not run, and a set-key frame that reverts stops at a
+	// check before it touches any slot of the new key.
 	if depth == 1 {
-		if errors.Is(err, vm.ErrFrameSkipped) || errors.Is(err, vm.ErrExecutionReverted) {
-			for _, slot := range t.newKeySlots {
-				delete(t.pre[t.newKeyAccount].Storage, slot)
-			}
+		skipped := errors.Is(err, vm.ErrFrameSkipped)
+		if skipped {
+			t.unlistKeySlots(t.currentKeySlots)
 		}
-		t.newKeySlots = t.newKeySlots[:0]
+		if skipped || errors.Is(err, vm.ErrExecutionReverted) {
+			t.unlistKeySlots(t.newKeySlots)
+		}
+		t.currentKeySlots, t.newKeySlots = t.currentKeySlots[:0], t.newKeySlots[:0]
 	}
 	if depth != 0 || !t.config.DiffMode {
 		return
@@ -217,22 +221,37 @@ func (t *prestateTracer) OnEnterV2(depth int, typ byte, from accounts.Address, t
 	// or SSTORE, so OnOpcodeV2 does not see those slots.
 	read, written := 0, 0
 	switch {
-	case op == vm.STATICCALL && from == vm.FrameEntryPoint,
-		op == vm.CALL && from == to && len(input) > 0 && input[0] == vm.SetDelegateSelector:
+	case op == vm.STATICCALL && from == vm.FrameEntryPoint:
 		read = t.accountKeyWords(to, keyed)
-	case op == vm.CALL && from == to && len(input) > 0 && input[0] == vm.SetKeySelector:
+	case op != vm.CALL || from != to || len(input) == 0:
+	case input[0] == vm.SetDelegateSelector:
+		if _, ok := vm.SetDelegateTarget(input); ok {
+			read = t.accountKeyWords(to, keyed)
+		}
+	case input[0] == vm.SetKeySelector:
 		// Set-key charges each word of the new key as an SSTORE, which reads the slot.
 		if k := len(input) - types.FrameAccountKeyPrefix; k >= types.FrameClaimMinLen && k <= types.FrameClaimMaxLen {
 			read, written = t.accountKeyWords(to, keyed), types.FrameAccountKeyWords(k)
 		}
 	}
-	t.newKeyAccount = to
+	t.keyAccount = to
 	for i := range max(read, written) {
 		slot := types.FrameKeySlot(i).Value()
-		if _, listed := t.pre[to].Storage[slot]; i >= read && !listed {
+		if _, listed := t.pre[to].Storage[slot]; listed {
+			continue
+		}
+		if i < read {
+			t.currentKeySlots = append(t.currentKeySlots, slot)
+		} else {
 			t.newKeySlots = append(t.newKeySlots, slot)
 		}
 		t.lookupStorage(to, slot)
+	}
+}
+
+func (t *prestateTracer) unlistKeySlots(slots []common.Hash) {
+	for _, slot := range slots {
+		delete(t.pre[t.keyAccount].Storage, slot)
 	}
 }
 

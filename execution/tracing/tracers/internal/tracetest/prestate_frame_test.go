@@ -162,6 +162,23 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 		Data:   append(append([]byte{1}, newVerifier[:]...), newKey...),
 		Limits: mdgas.MdGas{Execution: 100_000, State: 3 * params.StateGasPerStorageSet},
 	}
+	failing := common.HexToAddress("0x5000")
+	batch := types.Frame{Mode: types.FrameSender, Target: &failing, Flags: types.FrameAtomicBatch, Limits: mdgas.MdGas{Execution: 10_000}}
+	// The sender starts with a wallet that calls APPROVE without calldata and
+	// makes the account keyed with calldata.
+	walletState := func(t *testing.T) *state.TransactionState {
+		ts := keyedState(t)
+		wallet := accounts.InternAddress(common.HexToAddress("0x6000"))
+		walletCode := program.New().Op(vm.CALLDATASIZE).Push(9).Op(vm.JUMPI).
+			Push(3).Push0().Push0().Op(vm.APPROVE).
+			Op(vm.JUMPDEST).Push(types.FrameDefaultAccount).Op(vm.SETSELFDELEGATE).Bytes()
+		require.NoError(t, ts.SetCode(wallet, walletCode, tracing.CodeChangeUnspecified))
+		require.NoError(t, ts.SetCode(sender, types.AddressToDelegation(wallet), tracing.CodeChangeUnspecified))
+		require.NoError(t, ts.SetCode(accounts.InternAddress(failing), []byte{byte(vm.INVALID)}, tracing.CodeChangeUnspecified))
+		return ts
+	}
+	becomeKeyed := types.Frame{Mode: types.FrameSender, Data: []byte{1, 1}, Limits: mdgas.MdGas{Execution: 50_000, State: params.StateGasAuthBase}}
+
 	t.Run("written by set-key", func(t *testing.T) {
 		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), setKey)}
 		var diff struct{ Pre, Post prestateTrace }
@@ -171,8 +188,6 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 	})
 
 	t.Run("set-key frame that loads no word of the new key", func(t *testing.T) {
-		failing := common.HexToAddress("0x5000")
-		batch := types.Frame{Mode: types.FrameSender, Target: &failing, Flags: types.FrameAtomicBatch, Limits: mdgas.MdGas{Execution: 10_000}}
 		for name, body := range map[string][]types.Frame{
 			"skipped with its atomic batch": {frames[0], frames[1], frames[2], batch, setKey},
 			"new key is not proven":         {frames[0], frames[2], setKey},
@@ -207,15 +222,7 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 	})
 
 	t.Run("set-key reverts after it loads the current key", func(t *testing.T) {
-		ts := keyedState(t)
-		wallet := accounts.InternAddress(common.HexToAddress("0x6000"))
-		// Without calldata the wallet approves. With calldata it makes the account keyed.
-		walletCode := program.New().Op(vm.CALLDATASIZE).Push(9).Op(vm.JUMPI).
-			Push(3).Push0().Push0().Op(vm.APPROVE).
-			Op(vm.JUMPDEST).Push(types.FrameDefaultAccount).Op(vm.SETSELFDELEGATE).Bytes()
-		require.NoError(t, ts.SetCode(wallet, walletCode, tracing.CodeChangeUnspecified))
-		require.NoError(t, ts.SetCode(sender, types.AddressToDelegation(wallet), tracing.CodeChangeUnspecified))
-		becomeKeyed := types.Frame{Mode: types.FrameSender, Data: []byte{1, 1}, Limits: mdgas.MdGas{Execution: 50_000, State: params.StateGasAuthBase}}
+		ts := walletState(t)
 		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: []types.Frame{frames[0], frames[2], becomeKeyed, setKey}}
 		var pre prestateTrace
 		require.NoError(t, json.Unmarshal(tracePrestate(t, ts, tx, sender, "{}", true), &pre))
@@ -223,6 +230,42 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, types.FrameKeyedAccountCode, code)
 		require.Equal(t, storage(oldVerifier, oldKey), pre[sender].Storage)
+	})
+
+	t.Run("frame that loads no key slot of an account keyed by an earlier frame", func(t *testing.T) {
+		setDelegate := func(data ...byte) types.Frame {
+			return types.Frame{Mode: types.FrameSender, Data: data, Limits: mdgas.MdGas{Execution: 50_000}}
+		}
+		for name, body := range map[string][]types.Frame{
+			"set-key skipped with its atomic batch":      {batch, setKey},
+			"set-delegate with data of the wrong length": {setDelegate(0, 1)},
+			"set-delegate to the zero address":           {setDelegate(make([]byte, 21)...)},
+			"set-delegate to the default account":        {setDelegate(append([]byte{0}, types.FrameDefaultAccount[:]...)...)},
+		} {
+			t.Run(name, func(t *testing.T) {
+				ts := walletState(t)
+				tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append([]types.Frame{frames[2], becomeKeyed}, body...)}
+				var pre prestateTrace
+				require.NoError(t, json.Unmarshal(tracePrestate(t, ts, tx, sender, "{}", true), &pre))
+				code, err := ts.GetCode(sender)
+				require.NoError(t, err)
+				require.Equal(t, types.FrameKeyedAccountCode, code)
+				require.Empty(t, pre[sender].Storage)
+			})
+		}
+	})
+
+	t.Run("set-key reverts after an earlier set-key loaded the third word", func(t *testing.T) {
+		oldKeyAgain := setKey
+		oldKeyAgain.Data = append(append([]byte{1}, oldVerifier[:]...), oldKey...)
+		unproven := setKey
+		unproven.Data = append(append([]byte{1}, newVerifier[:]...), bytes.Repeat([]byte{9}, 64)...)
+		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), setKey, oldKeyAgain, unproven)}
+		want := storage(oldVerifier, oldKey)
+		want[types.FrameKeySlot(2).Value()] = common.Hash{}
+		var pre prestateTrace
+		require.NoError(t, json.Unmarshal(tracePrestate(t, keyedState(t), tx, sender, "{}", true), &pre))
+		require.Equal(t, want, pre[sender].Storage)
 	})
 
 	t.Run("third word left by an older key", func(t *testing.T) {
