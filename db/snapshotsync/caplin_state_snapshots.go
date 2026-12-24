@@ -300,7 +300,7 @@ func (s *CaplinStateSnapshots) SegFileNames(from, to uint64) []string {
 
 	for _, typ := range s.Types() {
 		s.WalkDirtySegments(typ.Enum(), func(seg *DirtySegment) bool {
-			if seg.from >= to || seg.to <= from {
+			if seg.from >= to || seg.to <= from || !seg.IsIndexed() {
 				return true
 			}
 			if name := seg.FileName(); name != "" {

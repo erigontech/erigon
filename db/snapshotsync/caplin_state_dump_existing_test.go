@@ -157,6 +157,9 @@ func TestDumpCaplinStateKeepsGoingPastASegmentItCannotIndex(t *testing.T) {
 	require.NoError(t, s.OpenFolder())
 	require.Equal(t, uint64(2000), s.ContiguousCoverageEnd(kv.BalancesDump))
 	require.Zero(t, s.ContiguousCoverageEnd(kv.StateEvents))
+	require.ElementsMatch(t, []string{
+		path(kv.BalancesDump, 0, ".seg"), path(kv.BalancesDump, 1000, ".seg"), path(kv.StateEvents, 1000, ".seg"),
+	}, s.SegFileNames(0, 2000))
 }
 
 func TestDumpCaplinStateDoesNotIndexAWrongWordCount(t *testing.T) {
