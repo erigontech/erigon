@@ -45,8 +45,8 @@ func TestLoadStaticValidatorTableWithoutReplay(t *testing.T) {
 		return state_accessors.SetStateProcessingProgress(tx, 96)
 	}))
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		config := clparams.CaplinConfig{Retention: clparams.CaplinRetention{States: clparams.CaplinFloor{AtSlot: true}}}
-		table, err := state_accessors.LoadStaticValidatorTable(tx, config.Retention.States.AtSlot, antiquary.StateHistoryEnabled(config.Retention.States.AtSlot, config.Retention.Blocks.AtSlot, &clparams.MainnetBeaconConfig))
+		config := clparams.CaplinConfig{Retention: clparams.CaplinRetention{States: true}}
+		table, err := state_accessors.LoadStaticValidatorTable(tx, config.Retention.States, antiquary.StateHistoryEnabled(config.Retention.States, config.Retention.Blocks, &clparams.MainnetBeaconConfig))
 		require.NoError(t, err)
 		require.Equal(t, uint64(96), table.Slot())
 		validators, err := table.CopyValidatorsAtSlot(96, 1, 10, false)

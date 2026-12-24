@@ -173,7 +173,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 	currentSlot := cfg.startingSlot
 
 	if !clparams.SupportBackfilling(cfg.beaconCfg.DepositNetworkID) {
-		cfg.caplinConfig.Retention.Blocks = clparams.CaplinFloor{} // disable backfilling if not on a supported network
+		cfg.caplinConfig.Retention.Blocks = false // disable backfilling if not on a supported network
 	}
 
 	var hasFinishedDownloadingElBlocks atomic.Bool
@@ -293,7 +293,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 						return false, tx.Commit()
 					}
 				}
-				if hasELBlock && !cfg.caplinConfig.Retention.Blocks.AtSlot {
+				if hasELBlock && !cfg.caplinConfig.Retention.Blocks {
 					return hasDownloadEnoughForImmediateBlobsBackfilling, tx.Commit()
 				}
 				hasFinishedDownloadingElBlocks.Store(hasELBlock)
@@ -326,7 +326,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 			return true, tx.Commit()
 		}
 		return hasDownloadEnoughForImmediateBlobsBackfilling &&
-				(!cfg.caplinConfig.Retention.Blocks.AtSlot || slot <= cfg.sn.SegmentsMax()) &&
+				(!cfg.caplinConfig.Retention.Blocks || slot <= cfg.sn.SegmentsMax()) &&
 				(elBackfillFinished(slot, uint64(currEth1Progress.Load()), destinationSlotForEL, destinationBlockForEL) || isInElSnapshots),
 			tx.Commit()
 	})
@@ -378,7 +378,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 					"snapshots", cfg.sn.SegmentsMax(),
 				)
 
-				isDownloadingForBeacon := (hasFinishedDownloadingElBlocks.Load() || cfg.caplinConfig.Retention.Blocks.AtSlot) && clparams.SupportBackfilling(cfg.beaconCfg.DepositNetworkID)
+				isDownloadingForBeacon := (hasFinishedDownloadingElBlocks.Load() || cfg.caplinConfig.Retention.Blocks) && clparams.SupportBackfilling(cfg.beaconCfg.DepositNetworkID)
 
 				if cfg.engine != nil && cfg.engine.SupportInsertion() {
 					logArgs = append(logArgs, "frozenBlocks", cfg.engine.FrozenBlocks(ctx))
@@ -444,7 +444,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 		}
 
 		cfg.antiquary.NotifyBackfilled()
-		if cfg.caplinConfig.Retention.Blocks.AtSlot {
+		if cfg.caplinConfig.Retention.Blocks {
 			cfg.logger.Info("Full backfilling finished")
 		}
 

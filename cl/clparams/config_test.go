@@ -819,7 +819,7 @@ func TestForkSchemaMatchesSlotFarFutureGloas(t *testing.T) {
 }
 
 func TestSnapshotBlobsFromSlotIgnoresCutoffUnderCustomConfig(t *testing.T) {
-	retention := CaplinRetention{Sidecars: CaplinFloor{AtSlot: true, Slot: 9_000_000}}
+	retention := CaplinRetention{Sidecars: CaplinFloor{Archive: true, Slot: 9_000_000}}
 	require.Equal(t, uint64(9_000_000), CaplinConfig{Retention: retention}.SnapshotBlobsFromSlot())
 	require.Zero(t, CaplinConfig{Retention: retention, CustomConfigPath: "config.yaml"}.SnapshotBlobsFromSlot(),
 		"a custom beacon config may widen the serving window the download filter cannot see")

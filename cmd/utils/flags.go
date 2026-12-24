@@ -1930,7 +1930,12 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
 		archiveBlobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
-		cfg.CaplinConfig.Retention = clparams.CaplinRetentionFromFlags(ctx.Bool(CaplinArchiveBlocksFlag.Name), ctx.Bool(CaplinArchiveStatesFlag.Name), archiveBlobs, ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name))
+		archiveStates := ctx.Bool(CaplinArchiveStatesFlag.Name)
+		cfg.CaplinConfig.Retention = clparams.CaplinRetention{
+			Blocks:   ctx.Bool(CaplinArchiveBlocksFlag.Name) || archiveStates || archiveBlobs,
+			States:   archiveStates,
+			Sidecars: clparams.CaplinFloor{Archive: archiveBlobs, Slot: ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)},
+		}
 		cfg.CaplinConfig.BlobPruningDisabled = ctx.Bool(CaplinDisableBlobPruningFlag.Name)
 	} else {
 		if ctx.IsSet(CaplinArchiveBlocksFlag.Name) {

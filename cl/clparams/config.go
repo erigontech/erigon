@@ -197,7 +197,7 @@ func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSl
 		return 0
 	}
 	serveFloor := beaconCfg.BlobSidecarServeRangeStartSlot(currentSlot)
-	if c.Retention.Sidecars.AtSlot {
+	if c.Retention.Sidecars.Archive {
 		return MinBlobRetentionFloor(c.Retention.Sidecars.Slot, serveFloor)
 	}
 	return serveFloor

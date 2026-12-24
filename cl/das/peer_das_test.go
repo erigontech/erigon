@@ -60,12 +60,12 @@ import (
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
+var archiveBlobsRetention = clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true}}
+
 // initTestBeaconConfig installs cfg as the global config if no test has done so
 // yet. InitGlobalStaticConfig panics on a second call, so tests in this package
 // must agree on every global-only field; they may differ only in fork epochs,
 // which each test reads from its own local config.
-var archiveBlobsRetention = clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{AtSlot: true}}
-
 func initTestBeaconConfig(cfg *clparams.BeaconChainConfig) {
 	if clparams.GetBeaconConfig() == nil {
 		clparams.InitGlobalStaticConfig(cfg)
@@ -4386,7 +4386,7 @@ func TestArchivedAvailabilityReadErrors(t *testing.T) {
 			root := common.Hash{1}
 			columns.EXPECT().GetSavedColumnIndex(gomock.Any(), uint64(64), root).Return(nil, tc.columnErr)
 			blobs.EXPECT().KzgCommitmentsCount(gomock.Any(), root).Return(tc.recovered, tc.blobErr)
-			d := &peerdas{columnStorage: columns, blobStorage: blobs, beaconConfig: &clparams.MainnetBeaconConfig, caplinConfig: &clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{AtSlot: !tc.immediate}}, ImmediateBlobsBackfilling: tc.immediate}}
+			d := &peerdas{columnStorage: columns, blobStorage: blobs, beaconConfig: &clparams.MainnetBeaconConfig, caplinConfig: &clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: !tc.immediate}}, ImmediateBlobsBackfilling: tc.immediate}}
 			available, err := d.IsDataAvailable(64, root)
 			require.Equal(t, tc.recovered > 0, available)
 			if available {

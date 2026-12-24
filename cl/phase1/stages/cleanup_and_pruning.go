@@ -28,7 +28,7 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 	}
 	defer tx.Rollback()
 	currentSlot := cfg.ethClock.GetCurrentSlot()
-	if !cfg.caplinConfig.Retention.Blocks.AtSlot {
+	if !cfg.caplinConfig.Retention.Blocks {
 		pruneTo, err := blockPruneSlot(tx, cfg.beaconCfg, min(args.seenSlot, currentSlot))
 		if err != nil {
 			return err

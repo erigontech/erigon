@@ -17,21 +17,11 @@
 package clparams
 
 type CaplinFloor struct {
-	AtSlot bool
-	Slot   uint64
+	Archive bool
+	Slot    uint64
 }
 
 type CaplinRetention struct {
-	Blocks, Sidecars, States CaplinFloor
-}
-
-func CaplinRetentionFromFlags(blocksArchive, statesArchive, blobsArchive bool, blobsFromSlot uint64) CaplinRetention {
-	r := CaplinRetention{
-		Blocks: CaplinFloor{AtSlot: blocksArchive || statesArchive || blobsArchive},
-		States: CaplinFloor{AtSlot: statesArchive},
-	}
-	if blobsArchive {
-		r.Sidecars = CaplinFloor{AtSlot: true, Slot: blobsFromSlot}
-	}
-	return r
+	Blocks, States bool
+	Sidecars       CaplinFloor
 }

@@ -72,7 +72,7 @@ func caplinRetentionReaders(beaconCfg *clparams.BeaconChainConfig, c clparams.Ca
 	}
 	archived := das.NewPeerDas(nil, beaconCfg, &c, nil, nil, nil, enode.ID{}, nil, nil, nil, nil, nil).IsArchivedMode()
 	return fmt.Sprintf("blocks=%t states=%t blobs=%t from=%d download-from=%d archived-mode=%t blob-floor=%v",
-		c.Retention.Blocks.AtSlot, c.Retention.States.AtSlot, c.Retention.Sidecars.AtSlot, c.Retention.Sidecars.Slot, c.SnapshotBlobsFromSlot(), archived, blobFloors)
+		c.Retention.Blocks, c.Retention.States, c.Retention.Sidecars.Archive, c.Retention.Sidecars.Slot, c.SnapshotBlobsFromSlot(), archived, blobFloors)
 }
 
 func caplinRetentionRow(t *testing.T, beaconCfg *clparams.BeaconChainConfig, args []string) string {
