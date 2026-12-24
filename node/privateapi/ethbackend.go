@@ -28,6 +28,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
@@ -67,7 +68,8 @@ import (
 // 5.0.1 - ack logs and receipts filter requests that set ack (opt-in, so a patch bump)
 // 5.1.0 - add FrameValidationReply.signers
 // 5.2.0 - remove FrameValidationReply.proxy_dependencies
-var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 2, Patch: 0}
+// 5.2.1 - send txn hashes in place of txns to Block requests that set txn_hashes_only (opt-in, so a patch bump)
+var EthBackendAPIVersion = &typesproto.VersionReply{Major: 5, Minor: 2, Patch: 1}
 
 type EthBackendServer struct {
 	remoteproto.UnimplementedETHBACKENDServer // must be embedded to have forward compatible implementations.
@@ -344,6 +346,10 @@ func (s *EthBackendServer) Block(ctx context.Context, req *remoteproto.BlockRequ
 		}
 	}
 
+	if req.TxnHashesOnly {
+		return s.blockTxnHashes(ctx, tx, blockHash, blockHeight)
+	}
+
 	block, senders, err := s.blockReader.BlockWithSenders(ctx, tx, blockHash, blockHeight)
 	if err != nil {
 		return nil, err
@@ -363,6 +369,25 @@ func (s *EthBackendServer) Block(ctx context.Context, req *remoteproto.BlockRequ
 		copy(sendersBytes[i*20:], sender[:])
 	}
 	return &remoteproto.BlockReply{BlockRlp: blockRlp, Senders: sendersBytes}, nil
+}
+
+func (s *EthBackendServer) blockTxnHashes(ctx context.Context, tx kv.Tx, hash common.Hash, blockHeight uint64) (*remoteproto.BlockReply, error) {
+	block, txnHashes, size, err := s.blockReader.BlockTxnHashes(ctx, tx, hash, blockHeight)
+	if err != nil {
+		return nil, err
+	}
+	if block == nil {
+		return &remoteproto.BlockReply{}, nil
+	}
+	blockRlp, err := rlp.EncodeToBytes(block)
+	if err != nil {
+		return nil, err
+	}
+	packed := make([]byte, 0, len(txnHashes)*length.Hash)
+	for _, txnHash := range txnHashes {
+		packed = append(packed, txnHash[:]...)
+	}
+	return &remoteproto.BlockReply{BlockRlp: blockRlp, TxnHashes: packed, Size: size}, nil
 }
 
 func (s *EthBackendServer) BlockBody(ctx context.Context, req *remoteproto.BlockRequest) (*remoteproto.BlockBodyReply, error) {

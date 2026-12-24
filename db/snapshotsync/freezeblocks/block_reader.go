@@ -334,14 +334,24 @@ func (r *RemoteBlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx
 	return r.BlockWithSenders(ctx, tx, hash, blockHeight)
 }
 
-// BlockTxnHashes takes the block from BlockWithSenders: the backend sends it as RLP.
 func (r *RemoteBlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Block, []common.Hash, uint64, error) {
-	block, _, err := r.BlockWithSenders(ctx, tx, hash, blockHeight)
-	if err != nil || block == nil {
+	reply, err := r.client.Block(ctx, &remoteproto.BlockRequest{BlockHash: gointerfaces.ConvertHashToH256(hash), BlockHeight: blockHeight, TxnHashesOnly: true})
+	if err != nil || len(reply.BlockRlp) == 0 {
 		return nil, nil, 0, err
 	}
-	block, txnHashes, size := types.SplitTxnHashes(block)
-	return block, txnHashes, size, nil
+	block := &types.Block{}
+	if err := rlp.DecodeBytes(reply.BlockRlp, block); err != nil {
+		return nil, nil, 0, err
+	}
+	if reply.Size == 0 {
+		block, txnHashes, size := types.SplitTxnHashes(block)
+		return block, txnHashes, size, nil
+	}
+	txnHashes := make([]common.Hash, len(reply.TxnHashes)/length.Hash)
+	for i := range txnHashes {
+		txnHashes[i] = common.BytesToHash(reply.TxnHashes[i*length.Hash : (i+1)*length.Hash])
+	}
+	return block, txnHashes, reply.Size, nil
 }
 
 func (r *RemoteBlockReader) BlockWithSenders(ctx context.Context, _ kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
