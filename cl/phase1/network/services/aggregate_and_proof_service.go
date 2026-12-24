@@ -371,16 +371,17 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 			return errCommitteeIndexOutOfRange
 		}
 	}
+	targetMatches := target.Epoch == epoch
 	// [REJECT] The aggregate attestation's epoch matches its target -- i.e. aggregate.data.target.epoch == compute_epoch_at_slot(aggregate.data.slot)
 	// The spec ignores an unseen block first: a REJECT here would ask for a ban of the peer for a block that this node has not seen.
-	if aggregateData.Target.Epoch != epoch && (blockHeaderOK || a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot)) {
+	if !targetMatches && (blockHeaderOK || a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot)) {
 		return errors.New("invalid target epoch in aggregate and proof")
 	}
 	// [IGNORE] The block being voted for (aggregate.data.beacon_block_root) has been seen (via both gossip and non-gossip sources) (a client MAY queue aggregates for processing once block is retrieved).
 	// Checked before the finalized ancestor, which an unknown block always fails.
 	if !blockHeaderOK {
-		// An aggregate with a wrong target epoch can never become valid, so it must not take a queue entry.
-		if !aggregateAndProof.ImmediateProcess && aggregateData.Target.Epoch == epoch {
+		// The queue is limited, so only an aggregate that may become valid when its block arrives takes an entry.
+		if !aggregateAndProof.ImmediateProcess && targetMatches && !a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot) {
 			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) { _ = a.ProcessMessage(ctx, nil, aggregateAndProof) })
 		}
 		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, aggregateData.BeaconBlockRoot)

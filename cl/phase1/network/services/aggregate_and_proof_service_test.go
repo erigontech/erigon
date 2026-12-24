@@ -528,6 +528,16 @@ func TestAggregateAndProofWrongTargetEpochForInvalidBlockIsRejected(t *testing.T
 	require.EqualError(t, service.ProcessMessage(t.Context(), nil, agg), "invalid target epoch in aggregate and proof")
 }
 
+func TestAggregateAndProofForInvalidBlockIsNotQueued(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
+	require.NoError(t, sd.OnHeadState(s))
+	fcu.InvalidBlocks = map[common.Hash]struct{}{agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot: {}}
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, agg), ErrIgnore)
+	require.Zero(t, service.(*aggregateAndProofServiceImpl).awaitingBlock.replays)
+}
+
 func coveringAggregatePair(t *testing.T, firstBits, secondBits []byte) (AggregateAndProofService, *SignedAggregateAndProofForGossip, *SignedAggregateAndProofForGossip) {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
