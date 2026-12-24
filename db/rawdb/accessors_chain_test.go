@@ -1764,6 +1764,9 @@ func TestReadBlockReceiptsCacheV2RangeMatchesSeek(t *testing.T) {
 			got, complete, err := rawdb.ReadBlockReceiptsCacheV2Range(m.Ctx, tx, 1, txNumReader)
 			require.NoError(t, err)
 			require.Len(t, want, tc.want)
+			for _, r := range want {
+				r.Bloom = types.CreateBloom(types.Receipts{r})
+			}
 			require.Equal(t, want, got)
 			require.Equal(t, tc.want == len(txns), complete)
 		})

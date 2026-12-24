@@ -1451,8 +1451,8 @@ func ReadBlockReceiptsCacheV2(ctx context.Context, tx kv.TemporalTx, blockNum ui
 
 // ReadBlockReceiptsCacheV2Range is ReadBlockReceiptsCacheV2 with one range read of the block's
 // txNums instead of one history seek per txNum. It reads through tx.Debug(), so it misses the
-// receipts an overlay view holds, and tx must be a local temporal tx. complete reports one
-// receipt for each user transaction of the block.
+// receipts an overlay view holds, and tx must be a local temporal tx. It also derives the bloom
+// of each receipt. complete reports one receipt for each user transaction of the block.
 func ReadBlockReceiptsCacheV2Range(ctx context.Context, tx kv.TemporalTx, blockNum uint64, txNumReader rawdbv3.TxNumsReader) (res types.Receipts, complete bool, err error) {
 	minTxNum, err := txNumReader.Min(ctx, tx, blockNum)
 	if err != nil {
@@ -1488,7 +1488,8 @@ func ReadBlockReceiptsCacheV2Range(ctx context.Context, tx kv.TemporalTx, blockN
 	}
 	res = make(types.Receipts, len(ends))
 	errs := make([]error, len(ends))
-	common.ParallelChunks(len(ends), 32, func(lo, hi int) {
+	// More than 4 goroutines cost CPU time and do not make a block faster.
+	common.ParallelChunks(len(ends), max(32, (len(ends)+3)/4), func(lo, hi int) {
 		for i := lo; i < hi; i++ {
 			start := 0
 			if i > 0 {
@@ -1500,6 +1501,7 @@ func ReadBlockReceiptsCacheV2Range(ctx context.Context, tx kv.TemporalTx, blockN
 				return
 			}
 			res[i] = (*types.Receipt)(receipt)
+			res[i].Bloom = types.CreateBloom(res[i : i+1])
 		}
 	})
 	if err := errors.Join(errs...); err != nil {

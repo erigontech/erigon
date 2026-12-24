@@ -61,13 +61,6 @@ func (g *Generator) PrefetchReceipts(ctx context.Context, cfg *chain.Config, db 
 			return
 		}
 		if receipts, err := readBlockReceipts(ctx, prefetchTx, view, blockNum, g.txNumReader); err == nil {
-			// eth_getBlockReceipts renders every bloom: derive them here, off the request path.
-			// No other goroutine sees the receipts before close(p.done), so Bloom can be written.
-			common.ParallelChunks(len(receipts), 32, func(lo, hi int) {
-				for _, r := range receipts[lo:hi] {
-					r.Bloom = types.CreateBloom(types.Receipts{r})
-				}
-			})
 			p.receipts = receipts
 		}
 	}()
@@ -99,6 +92,7 @@ func (p *ReceiptsPrefetch) Close() {
 
 // readBlockReceipts reads the receipts with one range read when tx is local, and through view
 // when that read misses some: view's overlay holds the receipts of the blocks not yet flushed.
+// It fills every Bloom, off the request path, because eth_getBlockReceipts renders them all.
 func readBlockReceipts(ctx context.Context, tx, view kv.TemporalTx, blockNum uint64, txNumReader rawdbv3.TxNumsReader) (types.Receipts, error) {
 	if _, local := tx.(*temporal.Tx); local {
 		receipts, complete, err := rawdb.ReadBlockReceiptsCacheV2Range(ctx, tx, blockNum, txNumReader)
@@ -106,5 +100,9 @@ func readBlockReceipts(ctx context.Context, tx, view kv.TemporalTx, blockNum uin
 			return receipts, err
 		}
 	}
-	return rawdb.ReadBlockReceiptsCacheV2(ctx, view, blockNum, txNumReader)
+	receipts, err := rawdb.ReadBlockReceiptsCacheV2(ctx, view, blockNum, txNumReader)
+	for _, r := range receipts {
+		r.Bloom = types.CreateBloom(types.Receipts{r})
+	}
+	return receipts, err
 }
