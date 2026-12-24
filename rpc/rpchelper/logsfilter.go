@@ -17,6 +17,7 @@
 package rpchelper
 
 import (
+	"math"
 	"math/big"
 	"slices"
 	"sync"
@@ -46,8 +47,8 @@ type LogsFilter struct {
 	allTopics       int
 	topics          *concurrent.SyncMap[common.Hash, int]
 	topicsOriginal  [][]common.Hash // Original topic filters to be applied before distributing to individual subscribers
-	fromBlock       *uint64         // Lowest block of the logs to send; nil when fromBlock is absent or a tag
-	toBlock         *uint64         // Highest block of the logs to send; nil when toBlock is absent or a tag
+	fromBlock       uint64          // Lowest block of the logs to send; 0 when fromBlock is absent or a tag
+	toBlock         uint64          // Highest block of the logs to send; math.MaxUint64 when toBlock is absent or a tag
 	pollingCriteria *filters.FilterCriteria
 	sender          Sub[*types.Log] // nil for aggregate subscriber, for appropriate stream server otherwise
 }
@@ -87,8 +88,8 @@ func newLogsFilter(sender Sub[*types.Log], criteria filters.FilterCriteria, poll
 		}
 	}
 	filter.topicsOriginal = criteria.Topics
-	filter.fromBlock = blockBound(criteria.FromBlock)
-	filter.toBlock = blockBound(criteria.ToBlock)
+	filter.fromBlock = blockBound(criteria.FromBlock, 0)
+	filter.toBlock = blockBound(criteria.ToBlock, math.MaxUint64)
 	anyTopic := true
 	for _, topics := range criteria.Topics {
 		for _, topic := range topics {
@@ -102,15 +103,14 @@ func newLogsFilter(sender Sub[*types.Log], criteria filters.FilterCriteria, poll
 	return filter
 }
 
-// blockBound returns the block number that bounds the range of new logs, or nil when
-// the range is open on that side. A tag (latest, safe, earliest...) is a negative
+// blockBound returns the block number that bounds the range of new logs, or open when
+// the range has no bound on that side. A tag (latest, safe, earliest...) is a negative
 // number and leaves the side open, as in geth's filterLogs.
-func blockBound(n *big.Int) *uint64 {
-	if n == nil || n.Sign() < 0 || !n.IsUint64() {
-		return nil
+func blockBound(n *big.Int, open uint64) uint64 {
+	if n == nil || !n.IsUint64() {
+		return open
 	}
-	bound := n.Uint64()
-	return &bound
+	return n.Uint64()
 }
 
 func (a *LogsFilterAggregator) insertLogsFilter(filter *LogsFilter) LogsSubID {
@@ -319,13 +319,7 @@ func (a *LogsFilterAggregator) distributeLog(eventLog *remoteproto.SubscribeLogs
 
 // inBlockRange checks if a log of the given block is inside the filter's block range.
 func (l *LogsFilter) inBlockRange(blockNum uint64) bool {
-	if l.fromBlock != nil && blockNum < *l.fromBlock {
-		return false
-	}
-	if l.toBlock != nil && blockNum > *l.toBlock {
-		return false
-	}
-	return true
+	return l.fromBlock <= blockNum && blockNum <= l.toBlock
 }
 
 // chooseTopics checks if the log topics match the filter's topics.

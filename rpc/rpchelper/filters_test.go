@@ -141,6 +141,7 @@ func TestFilters_LogsOutsideTheBlockRangeAreNotSent(t *testing.T) {
 		{"only fromBlock", filters.FilterCriteria{FromBlock: big.NewInt(20)}, []uint64{20, 21}},
 		{"only toBlock", filters.FilterCriteria{ToBlock: big.NewInt(10)}, []uint64{9, 10}},
 		{"block hash", filters.FilterCriteria{BlockHash: &common.Hash{1}}, []uint64{9, 10, 15, 20, 21}},
+		{"10 to 20 on one address", filters.FilterCriteria{FromBlock: big.NewInt(10), ToBlock: big.NewInt(20), Addresses: []common.Address{address1}}, []uint64{10, 15, 20}},
 	} {
 		for _, protocol := range []SubProtocol{ProtocolHTTP, ProtocolWS} {
 			t.Run(tc.name+"/"+string(protocol), func(t *testing.T) {
@@ -149,6 +150,7 @@ func TestFilters_LogsOutsideTheBlockRangeAreNotSent(t *testing.T) {
 				require.NoError(t, err)
 				for _, number := range []uint64{9, 10, 15, 20, 21} {
 					lg := createLog()
+					lg.Address = address1H160
 					lg.BlockNumber = number
 					f.OnNewLogs(lg)
 				}
