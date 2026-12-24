@@ -52,6 +52,7 @@ func (a *ApiHandler) GetEthV1DebugBeaconForkChoice(w http.ResponseWriter, r *htt
 	justifiedCheckpoint := a.forkchoiceStore.JustifiedCheckpoint()
 	finalizedCheckpoint := a.forkchoiceStore.FinalizedCheckpoint()
 	forkNodes := a.forkchoiceStore.ForkNodes()
+	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(map[string]any{
 		"justified_checkpoint": justifiedCheckpoint,
 		"finalized_checkpoint": finalizedCheckpoint,

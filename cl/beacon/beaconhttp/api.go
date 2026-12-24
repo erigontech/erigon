@@ -213,7 +213,7 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 		case responseEncodingEventStream:
 			return
 		default:
-			http.Error(w, "content type must include application/json, application/octet-stream, or text/event-stream, got "+contentType, http.StatusNotAcceptable)
+			NewEndpointError(http.StatusNotAcceptable, errors.New("content type must include application/json, application/octet-stream, or text/event-stream, got "+contentType)).WriteTo(w)
 		}
 	}
 }
