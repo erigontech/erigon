@@ -444,18 +444,6 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 			if payloadFailure || entry.Failed {
 				return fmt.Errorf("setup block %d %s: expected import failure", i, entry.Block)
 			}
-		case payloadFailure:
-			if !s.forkGraph.retainingForkGraph.IsBlockInvalid(blockRoot) {
-				return fmt.Errorf("setup block %d %s: expected an invalid payload, got: %w", i, entry.Block, importErr)
-			}
-		case entry.Failed:
-			if !errors.Is(importErr, errFixtureTransition) {
-				return fmt.Errorf("setup block %d %s: expected a failed state transition, got: %w", i, entry.Block, importErr)
-			}
-		default:
-			return fmt.Errorf("setup block %d %s: %w", i, entry.Block, importErr)
-		}
-		if importErr == nil {
 			floor = s.timeMs
 			if entry.Payload != "" {
 				envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(s.config, version)}
@@ -475,6 +463,16 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 					s.RestoreGloasPayloadStatus(blockRoot, envelope.Message.Payload, execution_client.PayloadStatusInvalidated)
 				}
 			}
+		case payloadFailure:
+			if !s.forkGraph.retainingForkGraph.IsBlockInvalid(blockRoot) {
+				return fmt.Errorf("setup block %d %s: expected an invalid payload, got: %w", i, entry.Block, importErr)
+			}
+		case entry.Failed:
+			if !errors.Is(importErr, errFixtureTransition) {
+				return fmt.Errorf("setup block %d %s: expected a failed state transition, got: %w", i, entry.Block, importErr)
+			}
+		default:
+			return fmt.Errorf("setup block %d %s: %w", i, entry.Block, importErr)
 		}
 	}
 	s.minTimeMs = floor
