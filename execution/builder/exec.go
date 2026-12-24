@@ -155,6 +155,10 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	// The first fetch always runs: a build that starts late must not return an
 	// empty block while the provider has transactions ready.
 	direct := signals.parentBlockWaitStopped == nil && interrupt != nil && !cfg.requireAllTransactions
+	if !cfg.requireAllTransactions && common.Stopped(signals.parentBlockWaitStopped) != nil {
+		// A late build may execute only as long as one that started on time.
+		ba.StartInterruptGrace(signals.stoppedAt.Add(parentBlockWaitGrace))
+	}
 	var pollStart time.Time
 	for first := true; first || cfg.requireAllTransactions || common.Stopped(signals.parentBlockWaitStopped) == nil; first = false {
 		// A direct build only has a flag. Once set, keep the start time of

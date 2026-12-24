@@ -140,15 +140,28 @@ type delayedSealEngine struct {
 	release chan struct{}
 }
 
+// waitStopTxnProvider is behind the parent block until the wait for that block is stopped.
+type waitStopTxnProvider struct{ fetches int }
+
+func (p *waitStopTxnProvider) ProvideTxns(ctx context.Context, opts ...txnprovider.ProvideOption) ([]types.Transaction, error) {
+	p.fetches++
+	select {
+	case <-txnprovider.ApplyProvideOptions(opts...).ParentBlockWaitStop:
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 type delayedInitializeEngine struct {
 	rules.Engine
-	delay atomic.Int64
+	delay time.Duration
 }
 
 func (e *delayedInitializeEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
 	state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
 ) error {
-	time.Sleep(time.Duration(e.delay.Load()))
+	time.Sleep(e.delay)
 	return e.Engine.Initialize(config, chain, header, state, syscall, logger, tracer)
 }
 
@@ -1903,35 +1916,36 @@ func TestGetAssembledBlockIncludesTxnsOnceTxPoolCatchesUpSoonAfterStop(t *testin
 	})
 }
 
-func TestGetAssembledBlockIncludesTxnsWhenBuildStartsLate(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		engine := &delayedInitializeEngine{Engine: merge.NewFaker(ethash.NewFaker())}
-		m := execmoduletester.New(t, execmoduletester.WithTxPool(), execmoduletester.WithChainConfig(chain.AllProtocolChanges), execmoduletester.WithEngine(engine))
-		chainPack, err := m.GenerateChain(1, nil)
-		require.NoError(t, err)
-		require.NoError(t, m.InsertChain(chainPack))
-		parent := chainPack.TopBlock
-		require.NoError(t, m.WaitForTxPool(t.Context(), parent.Hash()))
-		addTwoTxnsToPool(t.Context(), 0, t, m, m.TxPoolGrpcServer, parent.BaseFee().Uint64())
+func TestBuildStartsLate(t *testing.T) {
+	engine := &delayedInitializeEngine{Engine: merge.NewFaker(ethash.NewFaker())}
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges), execmoduletester.WithEngine(engine))
+	txn, err := types.SignTx(types.NewTransaction(0, common.Address{1}, uint256.NewInt(10_000), params.TxGas, m.Genesis.BaseFee(), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+	require.NoError(t, err)
+	txn.SetSender(accounts.InternAddress(m.Address))
 
-		// Longer than a stopped build waits for the txpool to see the parent block.
-		engine.delay.Store(int64(700 * time.Millisecond))
-		parentBeaconBlockRoot := randomHash()
-		payloadID, err := m.AssembleBlock(t.Context(), &builder.Parameters{
-			ParentHash:            parent.Hash(),
-			Timestamp:             parent.Time() + 1,
-			PrevRandao:            parent.Header().MixDigest,
-			SuggestedFeeRecipient: common.Address{1},
-			Withdrawals:           make([]*types.Withdrawal, 0),
-			ParentBeaconBlockRoot: &parentBeaconBlockRoot,
-			SlotNumber:            syntheticSlotNumber(parent),
+	// Every delay is longer than a stopped build waits for its provider to see the parent block.
+	build := func(t *testing.T, delay time.Duration, provider txnprovider.TxnProvider) (txns int) {
+		synctest.Test(t, func(t *testing.T) {
+			engine.delay = delay
+			payload := builder.NewBlockBuilder(t.Context(), m.BlockBuilder.Build, genesisBuildRequest(m, provider), time.Minute, time.Minute)
+			started := time.Now()
+			built, err := payload.Stop(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, delay, time.Since(started))
+			txns = len(built.Block.Transactions())
 		})
-		require.NoError(t, err)
-
-		result, err := m.ExecModule.GetAssembledBlock(t.Context(), payloadID)
-		require.NoError(t, err)
-		require.NotNil(t, result.Block)
-		require.Len(t, result.Block.Block.Transactions(), 2)
+		return txns
+	}
+	t.Run("includes ready transactions", func(t *testing.T) {
+		require.Equal(t, 1, build(t, 700*time.Millisecond, &orderedTxnProvider{ordered: []types.Transaction{txn}}))
+	})
+	t.Run("executes nothing past the limit of a build that started on time", func(t *testing.T) {
+		require.Zero(t, build(t, 1100*time.Millisecond, &orderedTxnProvider{ordered: []types.Transaction{txn}}))
+	})
+	t.Run("does not wait for the parent block", func(t *testing.T) {
+		provider := &waitStopTxnProvider{}
+		require.Zero(t, build(t, 700*time.Millisecond, provider))
+		require.Equal(t, 1, provider.fetches)
 	})
 }
 
