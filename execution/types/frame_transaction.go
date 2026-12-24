@@ -259,7 +259,7 @@ func (tx *FrameTransaction) ValidatedGasLimits() (mdgas.MdGas, error) {
 	}
 	total, overflow := libmath.SafeAdd(limits.Execution, limits.State)
 	if overflow || total > params.MaxTxnTotalGasLimit {
-		return mdgas.MdGas{}, errors.New("frame transaction exceeds total gas cap")
+		return mdgas.MdGas{}, errors.New("gas limit too high")
 	}
 	return limits, tx.validateProtocolProofs()
 }
@@ -297,10 +297,10 @@ func (tx *FrameTransaction) validateStructure() error {
 				return fmt.Errorf("invalid frame %d mode or flags: PROOF frames must precede all other modes", i)
 			}
 			if frame.Limits.State != 0 {
-				return fmt.Errorf("invalid frame %d: PROOF requires zero state gas", i)
+				return fmt.Errorf("invalid frame %d mode or flags: PROOF requires zero state gas", i)
 			}
 			if _, err := ClaimLength(frame.Data); err != nil {
-				return fmt.Errorf("invalid frame %d: %w", i, err)
+				return fmt.Errorf("invalid frame %d mode or flags: %w", i, err)
 			}
 		}
 		if frame.Mode != FrameSender && !frame.Value.IsZero() {
@@ -378,10 +378,10 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		frame := &tx.Frames[i]
 		var overflow bool
 		if total, overflow = libmath.SafeAdd(total, frame.Limits.Execution); overflow {
-			return 0, 0, limits, errors.New("frame gas limit overflow")
+			return 0, 0, limits, errors.New("gas limit too high")
 		}
 		if total, overflow = libmath.SafeAdd(total, frame.Limits.State); overflow {
-			return 0, 0, limits, errors.New("frame gas limit overflow")
+			return 0, 0, limits, errors.New("gas limit too high")
 		}
 		limits.Execution += frame.Limits.Execution
 		limits.State += frame.Limits.State
@@ -405,11 +405,11 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 	intrinsic, floor = intrinsicGas.ExecutionGas, intrinsicGas.FloorGasCost
 	var overflow bool
 	if limits.Execution, overflow = libmath.SafeAdd(limits.Execution, intrinsic); overflow {
-		return 0, 0, limits, errors.New("frame gas limit overflow")
+		return 0, 0, limits, errors.New("gas limit too high")
 	}
 	limits.Execution = max(limits.Execution, floor)
 	if _, overflow = libmath.SafeAdd(limits.Execution, limits.State); overflow {
-		return 0, 0, limits, errors.New("frame gas limit overflow")
+		return 0, 0, limits, errors.New("gas limit too high")
 	}
 	return intrinsic, floor, limits, nil
 }
