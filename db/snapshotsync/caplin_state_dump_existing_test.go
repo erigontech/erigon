@@ -120,16 +120,43 @@ func TestDumpCaplinStateKeepsSegmentWithoutIndex(t *testing.T) {
 	}
 }
 
-func TestDumpCaplinStateStopsOnSegmentItCannotIndex(t *testing.T) {
-	logger := log.New()
+func TestDumpCaplinStateKeepsGoingPastASegmentItCannotIndex(t *testing.T) {
+	ctx, logger := t.Context(), log.New()
 	dirs := datadir.New(t.TempDir())
-	seg, idx := writeCaplinStateFixture(t, dirs.SnapCaplin, kv.BalancesDump, 0, 1000, logger)
-	require.NoError(t, dir2.RemoveFile(idx))
-	require.NoError(t, os.MkdirAll(filepath.Join(idx, "in-the-way"), 0o755))
+	row := func(uint64) ([]byte, []byte, error) { return nil, []byte("row"), nil }
+	types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{kv.StateEvents: row, kv.BalancesDump: row}}
+	s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
+	t.Cleanup(s.Close)
+	require.NoError(t, s.DumpCaplinState(ctx, 1000, 1000, 0, dirs, 1, log.LvlDebug, logger))
 
-	s := openTestCaplinStateSnapshots(t, dirs, kv.BalancesDump, logger)
-	require.ErrorContains(t, s.DumpCaplinState(t.Context(), 2000, 1000, 0, dirs, 1, log.LvlDebug, logger), "build missed indices")
-	require.Equal(t, map[uint64]string{0: "\x01"}, segmentNonEmptyWords(t, seg))
+	path := func(table string, from uint64, ext string) string {
+		name, err := caplinStateFileName(table, from, from+1000)
+		require.NoError(t, err)
+		return filepath.Join(dirs.SnapCaplin, strings.TrimSuffix(name, ".seg")+ext)
+	}
+	full, err := os.ReadFile(path(kv.StateEvents, 0, ".seg"))
+	require.NoError(t, err)
+	truncated := full[:len(full)/2]
+	require.NoError(t, os.WriteFile(path(kv.StateEvents, 0, ".seg"), truncated, 0o644))
+	require.NoError(t, dir2.RemoveFile(path(kv.StateEvents, 0, ".idx")))
+	require.NoError(t, dir2.RemoveFile(path(kv.BalancesDump, 0, ".idx")))
+	require.NoError(t, s.OpenFolder())
+
+	err = s.DumpCaplinState(ctx, 2000, 1000, 0, dirs, 1, log.LvlDebug, logger)
+	require.FileExists(t, path(kv.BalancesDump, 1000, ".seg"))
+	require.NoError(t, err)
+	got, err := s.Get(kv.BalancesDump, 5)
+	require.NoError(t, err)
+	require.Equal(t, "row", string(got))
+	require.FileExists(t, path(kv.StateEvents, 1000, ".seg"))
+	require.NoFileExists(t, path(kv.StateEvents, 0, ".idx"))
+	after, err := os.ReadFile(path(kv.StateEvents, 0, ".seg"))
+	require.NoError(t, err)
+	require.Equal(t, truncated, after)
+
+	require.NoError(t, s.OpenFolder())
+	require.Equal(t, uint64(2000), s.ContiguousCoverageEnd(kv.BalancesDump))
+	require.Zero(t, s.ContiguousCoverageEnd(kv.StateEvents))
 }
 
 func TestCaplinStateCorruptSegmentStopsOpenFolder(t *testing.T) {

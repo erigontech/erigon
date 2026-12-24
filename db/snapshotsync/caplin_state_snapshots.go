@@ -675,7 +675,13 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 // the output directory. Both run on loopStates; parallelising the dump breaks that.
 func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
 	if err := s.BuildMissingIndices(ctx, logger); err != nil {
-		return err
+		if ctx.Err() != nil {
+			return err
+		}
+		logger.Warn("[Caplin] state index build failed, keeping the file and dumping the other ranges", "err", err)
+		if err := s.OpenFolder(); err != nil {
+			return err
+		}
 	}
 	coverage := make(map[string][]Range, len(s.snapshotTypes.KeyValueGetters))
 	for name := range s.snapshotTypes.KeyValueGetters {
