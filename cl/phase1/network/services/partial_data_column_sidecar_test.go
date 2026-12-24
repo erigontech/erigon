@@ -162,6 +162,7 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluKeepsValidHeaderOfR
 
 	verifiers.kzgValid = true
 	t.NoError(validate(1, cells))
+	t.ErrorIs(validate(2, createMockPartialSidecar(clparams.ElectraVersion)), ErrIgnore, "the schema of another fork")
 	t.Equal([]uint64{0, 1}, verifiers.kzgColumns)
 }
 

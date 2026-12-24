@@ -123,6 +123,10 @@ func (s *dataColumnSidecarService) partialFuluCommitments(ctx context.Context, b
 		return header.KzgCommitments, nil
 	}
 
+	validatedHeader := validated.SignedBlockHeader.Header
+	if version != s.cfg.GetCurrentStateVersion(validatedHeader.Slot/s.cfg.SlotsPerEpoch) {
+		return nil, fmt.Errorf("%w: partial data column sidecar schema does not match slot", ErrIgnore)
+	}
 	if header != nil {
 		// [REJECT] The header equals the previously validated header of this block.
 		same, err := equalPartialHeaders(validated, header)
@@ -134,7 +138,6 @@ func (s *dataColumnSidecarService) partialFuluCommitments(ctx context.Context, b
 		}
 	}
 	// Only the rules that depend on the time and on finality can change for a validated header.
-	validatedHeader := validated.SignedBlockHeader.Header
 	finalizedCheckpoint, finalizedStartSlot, err := s.checkFuluHeaderSlot(validatedHeader.Slot)
 	if err != nil {
 		return nil, err
