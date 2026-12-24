@@ -505,6 +505,8 @@ func (s *gatedColumnReads) ReadColumnSidecarByColumnIndex(ctx context.Context, s
 	if columnIndex == 0 {
 		return s.DataColumnStorage.ReadColumnSidecarByColumnIndex(ctx, slot, blockRoot, columnIndex)
 	}
+	// Counted before inFlight: awaitAdmission waits on inFlight, and the tests then read reads.
+	s.reads.Add(1)
 	inFlight := s.inFlight.Add(1)
 	defer s.inFlight.Add(-1)
 	for {
@@ -513,7 +515,6 @@ func (s *gatedColumnReads) ReadColumnSidecarByColumnIndex(ctx context.Context, s
 			break
 		}
 	}
-	s.reads.Add(1)
 	<-s.gate
 	return s.DataColumnStorage.ReadColumnSidecarByColumnIndex(ctx, slot, blockRoot, columnIndex)
 }

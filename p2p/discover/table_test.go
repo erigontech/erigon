@@ -190,9 +190,16 @@ func checkIPLimitInvariant(t *testing.T, tab *Table) {
 	t.Helper()
 
 	tabset := netutil.DistinctNetSet{Subnet: tableSubnet, Limit: tableIPLimit}
-	for _, b := range tab.buckets {
-		for _, n := range b.entries {
-			tabset.AddAddr(n.IPAddr())
+	for i, b := range tab.buckets {
+		bucketset := netutil.DistinctNetSet{Subnet: bucketSubnet, Limit: bucketIPLimit}
+		for _, n := range slices.Concat(b.entries, b.replacements) {
+			if !netutil.AddrIsLAN(n.IPAddr()) {
+				tabset.AddAddr(n.IPAddr())
+				bucketset.AddAddr(n.IPAddr())
+			}
+		}
+		if bucketset.String() != b.ips.String() {
+			t.Errorf("IP set of bucket %d is incorrect:\nhave: %v\nwant: %v", i, b.ips, bucketset)
 		}
 	}
 	if tabset.String() != tab.ips.String() {
@@ -310,6 +317,70 @@ func TestTable_addInboundNode(t *testing.T) {
 	n2v3 := enode.SignNull(newrec, n2.ID())
 	tab.addInboundNode(n2v3)
 	checkBucketContent(t, tab, []*enode.Node{n1, n2v3})
+}
+
+func TestTable_promoteUpdatedReplacement(t *testing.T) {
+	transport := newPingRecorder()
+	tab, db := newTestTable(transport, Config{Clock: new(mclock.Simulated)})
+	<-tab.initDone
+	defer db.Close()
+	defer tab.close()
+
+	n := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
+	last := fillBucket(tab, n.ID())
+	tab.addFoundNode(n, false)
+
+	newrec := n.Record()
+	newrec.Set(enr.IP{99, 99, 99, 99})
+	newrec.SetSeq(n.Seq())
+	tab.addInboundNode(enode.SignNull(newrec, n.ID()))
+
+	tab.deleteNode(last.Node)
+	pinged := waitForRevalidationPing(t, transport, tab, n.ID())
+	if got := pinged.IPAddr().String(); got != "99.99.99.99" {
+		t.Errorf("promoted node pinged at %s, want 99.99.99.99", got)
+	}
+}
+
+func TestTable_updateReplacement(t *testing.T) {
+	tab, db := newTestTable(newPingRecorder(), Config{})
+	<-tab.initDone
+	defer db.Close()
+	defer tab.close()
+
+	n := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
+	fillBucket(tab, n.ID())
+	other1 := nodeAtDistance(tab.self().ID(), 256, net.IP{99, 99, 99, 1})
+	other2 := nodeAtDistance(tab.self().ID(), 256, net.IP{99, 99, 99, 2})
+	tab.addFoundNode(n, false)
+	tab.addFoundNode(other1, false)
+	tab.addFoundNode(other2, false)
+	b := tab.bucket(n.ID())
+
+	moved := func(ip net.IP, seq uint64) *enode.Node {
+		r := n.Record()
+		r.Set(enr.IP(ip))
+		r.SetSeq(seq)
+		return enode.SignNull(r, n.ID())
+	}
+	check := func(want *enode.Node) {
+		t.Helper()
+		wantList := []*enode.Node{other2, other1, want}
+		if got := unwrapNodes(b.replacements); !slices.Equal(got, wantList) {
+			t.Errorf("wrong replacements: got %v, want %v", got, wantList)
+		}
+		checkIPLimitInvariant(t, tab)
+	}
+
+	tab.addFoundNode(moved(net.IP{100, 100, 100, 100}, n.Seq()), false)
+	check(n)
+
+	tab.addInboundNode(moved(net.IP{99, 99, 99, 3}, n.Seq()+1))
+	check(n)
+
+	newer := moved(net.IP{100, 100, 100, 100}, n.Seq()+1)
+	tab.addFoundNode(newer, false)
+	check(newer)
 }
 
 func TestTable_addFoundNode(t *testing.T) {
