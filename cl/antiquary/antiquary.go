@@ -509,6 +509,9 @@ func (s *Antiquary) mergeBlocks() error {
 	if len(ranges) == 0 {
 		return nil
 	}
+	if _, err := snaptype.GetIndexSalt(s.dirs.Snap, s.logger); err != nil {
+		return err
+	}
 	var onMerge func([]string) error
 	var onDelete func(context.Context, []string) error
 	if s.downloader != nil {

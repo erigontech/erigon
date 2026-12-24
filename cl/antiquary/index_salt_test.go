@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
@@ -34,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -229,6 +231,39 @@ func TestFreezeWaitsForTheBlockSaltFile(t *testing.T) {
 
 func TestMergeBlocksIndexesWithTheBlockSalt(t *testing.T) {
 	a, _ := antiquaryWithBlockSegments(t, 0, snaptype.Erigon2MergeLimit)
+	require.NoError(t, a.mergeBlocks())
+	requireIndexSalt(t, filepath.Join(a.dirs.Snap, "*-beaconblocks.idx"))
+}
+
+func TestMergeBlocksWaitsForTheBlockSaltFile(t *testing.T) {
+	a, _ := antiquaryWithBlockSegments(t, 0, snaptype.Erigon2MergeLimit)
+	require.NoError(t, dir.RemoveFile(filepath.Join(a.dirs.Snap, "salt-blocks.txt")))
+	names := func(path string) (out []string) {
+		entries, err := os.ReadDir(path)
+		require.NoError(t, err)
+		for _, entry := range entries {
+			out = append(out, entry.Name())
+		}
+		return out
+	}
+	outputs := []string{a.dirs.Snap, a.dirs.Tmp}
+	untouched := time.Unix(1, 0)
+	before := make([][]string, len(outputs))
+	for i, path := range outputs {
+		require.NoError(t, os.Chtimes(path, untouched, untouched))
+		before[i] = names(path)
+	}
+
+	require.ErrorContains(t, a.mergeBlocks(), "salt not found")
+
+	for i, path := range outputs {
+		require.Equal(t, before[i], names(path), "files in %s", path)
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, untouched.UnixNano(), info.ModTime().UnixNano(), "the merge wrote into %s", path)
+	}
+
+	writeBlockSalt(t, a.dirs.Snap)
 	require.NoError(t, a.mergeBlocks())
 	requireIndexSalt(t, filepath.Join(a.dirs.Snap, "*-beaconblocks.idx"))
 }
