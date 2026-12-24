@@ -176,6 +176,11 @@ func TestPartialDataColumnConstructedRoundTrip(t *testing.T) {
 	require.NotNil(t, decoded.GetHeader())
 	require.Zero(t, decoded.CellsPresentBitmap.Bits())
 
+	encoded, err = cltypes.NewPartialDataColumnSidecar(clparams.GloasVersion).EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.GloasVersion)))
+	require.Nil(t, decoded.GetHeader(), "a header left from a Fulu message")
+
 	encoded, err = cltypes.NewPartialDataColumnPartsMetadata(clparams.GloasVersion).EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.NoError(t, cltypes.NewPartialDataColumnPartsMetadata(clparams.GloasVersion).DecodeSSZ(encoded, int(clparams.GloasVersion)))

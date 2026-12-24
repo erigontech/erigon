@@ -29,10 +29,6 @@ type PartialDataColumnGroupID struct {
 	version clparams.StateVersion
 }
 
-func NewPartialDataColumnGroupID(version clparams.StateVersion, beaconBlockRoot common.Hash, slot uint64) *PartialDataColumnGroupID {
-	return &PartialDataColumnGroupID{BeaconBlockRoot: beaconBlockRoot, Slot: slot, version: version}
-}
-
 func (g *PartialDataColumnGroupID) getSchema() []any {
 	if g.version >= clparams.GloasVersion {
 		return []any{g.BeaconBlockRoot[:], &g.Slot}
@@ -133,7 +129,7 @@ func newCellsBitList(cfg *clparams.BeaconChainConfig) *solid.BitList {
 // PartialDataColumnSidecar holds only the cells and proofs identified by the bitmap,
 // with an optional header (only sent on eager pushes).
 //
-// Schema: cells_present_bitmap, partial_column, kzg_proofs, header
+// Schema: cells_present_bitmap, partial_column, kzg_proofs, header (removed in Gloas)
 type PartialDataColumnSidecar struct {
 	CellsPresentBitmap *solid.BitList                           `json:"cells_present_bitmap"`
 	PartialColumn      *solid.ListSSZ[*Cell]                    `json:"partial_column"`
@@ -199,6 +195,7 @@ func (s *PartialDataColumnSidecar) DecodeSSZ(buf []byte, version int) error {
 	s.version = clparams.StateVersion(version)
 	s.PartialColumn = nil
 	s.KzgProofs = nil
+	s.Header = nil
 	s.init()
 	return ssz2.UnmarshalSSZ(buf, version, s.getSchema()...)
 }

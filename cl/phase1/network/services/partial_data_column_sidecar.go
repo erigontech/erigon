@@ -111,22 +111,25 @@ func (s *dataColumnSidecarService) partialGloasCommitments(groupID *cltypes.Part
 // one the one seen earlier on any subnet.
 func (s *dataColumnSidecarService) partialFuluCommitments(ctx context.Context, blockRoot common.Hash, header *cltypes.PartialDataColumnHeader, version clparams.StateVersion) (*solid.ListSSZ[*cltypes.KZGCommitment], error) {
 	validated, seen := s.partialHeaders.Get(blockRoot)
-	if !seen {
+	known := header
+	if known == nil {
 		// [IGNORE] A valid corresponding header has been seen.
-		if header == nil {
+		if !seen {
 			return nil, ErrIgnore
 		}
-		if err := s.validatePartialHeader(ctx, blockRoot, header, version); err != nil {
+		known = validated
+	}
+	if version != s.cfg.GetCurrentStateVersion(known.SignedBlockHeader.Header.Slot/s.cfg.SlotsPerEpoch) {
+		return nil, fmt.Errorf("%w: partial data column sidecar schema does not match slot", ErrIgnore)
+	}
+	if !seen {
+		if err := s.validatePartialHeader(ctx, blockRoot, header); err != nil {
 			return nil, err
 		}
 		s.partialHeaders.Add(blockRoot, header)
 		return header.KzgCommitments, nil
 	}
 
-	validatedHeader := validated.SignedBlockHeader.Header
-	if version != s.cfg.GetCurrentStateVersion(validatedHeader.Slot/s.cfg.SlotsPerEpoch) {
-		return nil, fmt.Errorf("%w: partial data column sidecar schema does not match slot", ErrIgnore)
-	}
 	if header != nil {
 		// [REJECT] The header equals the previously validated header of this block.
 		same, err := equalPartialHeaders(validated, header)
@@ -138,6 +141,7 @@ func (s *dataColumnSidecarService) partialFuluCommitments(ctx context.Context, b
 		}
 	}
 	// Only the rules that depend on the time and on finality can change for a validated header.
+	validatedHeader := validated.SignedBlockHeader.Header
 	finalizedCheckpoint, finalizedStartSlot, err := s.checkFuluHeaderSlot(validatedHeader.Slot)
 	if err != nil {
 		return nil, err
@@ -163,12 +167,8 @@ func equalPartialHeaders(a, b *cltypes.PartialDataColumnHeader) (bool, error) {
 	return bytes.Equal(encodedA, encodedB), nil
 }
 
-func (s *dataColumnSidecarService) validatePartialHeader(ctx context.Context, groupRoot common.Hash, header *cltypes.PartialDataColumnHeader, version clparams.StateVersion) error {
+func (s *dataColumnSidecarService) validatePartialHeader(ctx context.Context, groupRoot common.Hash, header *cltypes.PartialDataColumnHeader) error {
 	blockHeader := header.SignedBlockHeader.Header
-	epoch := blockHeader.Slot / s.cfg.SlotsPerEpoch
-	if version != s.cfg.GetCurrentStateVersion(epoch) {
-		return fmt.Errorf("%w: partial data column header schema does not match slot", ErrIgnore)
-	}
 	// [REJECT] The header's block root matches the group ID.
 	blockRoot, err := blockHeader.HashSSZ()
 	if err != nil {
@@ -178,6 +178,7 @@ func (s *dataColumnSidecarService) validatePartialHeader(ctx context.Context, gr
 		return fmt.Errorf("partial data column header block root %v does not match group ID root %v", common.Hash(blockRoot), groupRoot)
 	}
 	// [REJECT] The header's commitments list is non-empty and respects the blob limit.
+	epoch := blockHeader.Slot / s.cfg.SlotsPerEpoch
 	if n, limit := header.KzgCommitments.Len(), s.cfg.GetBlobParameters(epoch).MaxBlobsPerBlock; n == 0 || uint64(n) > limit {
 		return fmt.Errorf("partial data column header has %d commitments, want 1 to %d", n, limit)
 	}

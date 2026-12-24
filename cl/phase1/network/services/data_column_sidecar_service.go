@@ -577,7 +577,7 @@ func (s *dataColumnSidecarService) afterFinality(sidecar *cltypes.DataColumnSide
 	if !ok || header.Slot <= finalizedStartSlot {
 		return header.Slot, false
 	}
-	return header.Slot, s.forkChoice.Ancestor(header.ParentRoot, max(finalizedStartSlot, s.forkChoice.AnchorSlot())).Root == finalizedCheckpoint.Root
+	return header.Slot, s.checkFinalizedAncestor(header.ParentRoot, finalizedCheckpoint, finalizedStartSlot) == nil
 }
 
 // claimSeen marks the sidecar as seen. It reports whether the sidecar was not seen before, and returns a function that

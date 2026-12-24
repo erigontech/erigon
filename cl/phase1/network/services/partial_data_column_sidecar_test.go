@@ -79,18 +79,13 @@ func (t *dataColumnSidecarTestSuite) createMockPartialHeader(slot uint64) (*clty
 	header.KzgCommitments.Append(&cltypes.KZGCommitment{1})
 	root, err := header.SignedBlockHeader.Header.HashSSZ()
 	t.Require().NoError(err)
-	return header, cltypes.NewPartialDataColumnGroupID(clparams.FuluVersion, root, 0)
-}
-
-func (t *dataColumnSidecarTestSuite) importMockGloasBlock(root common.Hash) {
-	t.mockForkChoice.Headers[root] = &cltypes.BeaconBlockHeader{Slot: testSlot}
-	t.mockForkChoice.Blocks[root] = createMockGloasBlock(testSlot)
+	return header, &cltypes.PartialDataColumnGroupID{BeaconBlockRoot: root}
 }
 
 func (t *dataColumnSidecarTestSuite) TestValidatePartial_WhenSyncing_Ignores() {
 	t.mockSyncedData.EXPECT().Syncing().Return(true)
 
-	group := cltypes.NewPartialDataColumnGroupID(clparams.GloasVersion, testBlockRoot, testSlot)
+	group := &cltypes.PartialDataColumnGroupID{BeaconBlockRoot: testBlockRoot, Slot: testSlot}
 	err := t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, group, createMockPartialSidecar(clparams.GloasVersion))
 
 	t.ErrorIs(err, ErrIgnore)
@@ -100,12 +95,12 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_Gloas() {
 	verifiers := t.stubPartialVerifiers()
 	t.activateGloas()
 	failedRoot, unknownRoot, invalidPayloadRoot := common.Hash{0xfa}, common.Hash{0xaa}, common.Hash{0xee}
-	t.importMockGloasBlock(testBlockRoot)
+	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
 	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{failedRoot: {}, invalidPayloadRoot: {}}
 	t.mockForkChoice.PayloadStatusByRootMap[invalidPayloadRoot] = execution_client.PayloadStatusInvalidated
 
 	validate := func(root common.Hash, slot uint64) error {
-		group := cltypes.NewPartialDataColumnGroupID(clparams.GloasVersion, root, slot)
+		group := &cltypes.PartialDataColumnGroupID{BeaconBlockRoot: root, Slot: slot}
 		return t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 3, group, createMockPartialSidecar(clparams.GloasVersion))
 	}
 
@@ -124,15 +119,15 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_Gloas() {
 	t.NoError(validate(testBlockRoot, testSlot))
 	t.Equal([]uint64{3}, verifiers.kzgColumns)
 
-	t.importMockGloasBlock(invalidPayloadRoot)
+	t.importBlock(invalidPayloadRoot, createMockGloasBlock(testSlot))
 	t.NoError(validate(invalidPayloadRoot, testSlot), "an invalid payload does not make a Gloas block invalid")
 }
 
 func (t *dataColumnSidecarTestSuite) TestValidatePartial_IgnoresSchemaOfAnotherFork() {
 	verifiers := t.stubPartialVerifiers()
 
-	t.importMockGloasBlock(testBlockRoot)
-	group := cltypes.NewPartialDataColumnGroupID(clparams.GloasVersion, testBlockRoot, testSlot)
+	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+	group := &cltypes.PartialDataColumnGroupID{BeaconBlockRoot: testBlockRoot, Slot: testSlot}
 	t.ErrorIs(t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, group, createMockPartialSidecar(clparams.GloasVersion)), ErrIgnore)
 
 	t.activateGloas()
@@ -234,17 +229,16 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluConcurrentHeaders()
 func (t *dataColumnSidecarTestSuite) TestValidatePartial_GloasRealCells() {
 	const column = 5
 	var commitments [2]cltypes.KZGCommitment
-	var cell cltypes.Cell
-	var proof cltypes.KZGProof
+	var blob goethkzg.Blob
 	for i := range commitments {
-		blob := goethkzg.Blob{column*cltypes.BytesPerCell + 1: byte(i + 1)}
+		blob[column*cltypes.BytesPerCell+1] = byte(i + 1)
 		commitment, err := kzg.Ctx().BlobToKZGCommitment(&blob, 0)
 		t.Require().NoError(err)
 		commitments[i] = cltypes.KZGCommitment(commitment)
-		cells, proofs, err := peerdasutils.ComputeCellsAndKZGProofs(blob[:])
-		t.Require().NoError(err)
-		cell, proof = cells[column], proofs[column]
 	}
+	cells, proofs, err := peerdasutils.ComputeCellsAndKZGProofs(blob[:])
+	t.Require().NoError(err)
+	cell, proof := cells[column], proofs[column]
 	t.mockSyncedData.EXPECT().Syncing().Return(false).AnyTimes()
 	t.activateGloas()
 
@@ -252,7 +246,7 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_GloasRealCells() {
 		if version == clparams.HezeVersion {
 			t.beaconConfig.HezeForkEpoch, t.beaconConfig.PQForkEpoch = testEpoch, math.MaxUint64
 		}
-		t.importMockGloasBlock(testBlockRoot)
+		t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
 		body := t.mockForkChoice.Blocks[testBlockRoot].Block.Body
 		body.Version = version
 		bid := body.SignedExecutionPayloadBid.Message
@@ -265,7 +259,7 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_GloasRealCells() {
 		sentCell := cell
 		sidecar.PartialColumn.Append(&sentCell)
 		sidecar.KzgProofs.Append(&proof)
-		group := cltypes.NewPartialDataColumnGroupID(version, testBlockRoot, testSlot)
+		group := &cltypes.PartialDataColumnGroupID{BeaconBlockRoot: testBlockRoot, Slot: testSlot}
 		validate := func() error {
 			return t.dataColumnSidecarService.ValidatePartial(t.T().Context(), column, group, sidecar)
 		}
