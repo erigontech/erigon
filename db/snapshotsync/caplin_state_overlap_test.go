@@ -108,18 +108,6 @@ func hasDiskOverlap(t *testing.T, dir, table string) bool {
 	return false
 }
 
-func fillCaplinStateSegment(t *testing.T, segPath string, words uint64, logger log.Logger) {
-	t.Helper()
-	c, err := seg.NewCompressor(t.Context(), "test", segPath, filepath.Dir(segPath), seg.DefaultCfg, log.LvlDebug, logger)
-	require.NoError(t, err)
-	defer c.Close()
-	c.DisableFsync()
-	for range words {
-		require.NoError(t, c.AddUncompressedWord(nil))
-	}
-	require.NoError(t, c.Compress())
-}
-
 func openTestCaplinStateSnapshots(t *testing.T, dirs datadir.Dirs, table string, logger log.Logger) *CaplinStateSnapshots {
 	t.Helper()
 	types := SnapshotTypes{
@@ -208,7 +196,6 @@ func TestCaplinStateRemoveOverlapsUnindexedSuperset(t *testing.T) {
 	subSeg, _ := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
 	supSeg, supIdx := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 100_000, logger)
 	require.NoError(t, dir2.RemoveFile(supIdx))
-	fillCaplinStateSegment(t, supSeg, 100_000, logger)
 
 	s := openTestCaplinStateSnapshots(t, dirs, table, logger)
 	require.NoError(t, s.BuildMissingIndices(t.Context(), logger))
@@ -225,9 +212,8 @@ func TestCaplinStateBuildMissingIndicesRebuildsCorruptIndex(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	table := kv.PendingDepositsDump
 
-	segPath, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
+	_, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
 	require.NoError(t, os.WriteFile(idxPath, []byte("not an index"), 0o600))
-	fillCaplinStateSegment(t, segPath, 50_000, logger)
 
 	s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, SnapshotTypes{
 		KeyValueGetters: map[string]KeyValueGetter{table: nil},
@@ -254,8 +240,7 @@ func TestCaplinStateBuildMissingIndicesWithGlobPath(t *testing.T) {
 			dirs := datadir.New(filepath.Join(t.TempDir(), "dd[1]"))
 			table := kv.PendingDepositsDump
 
-			segPath, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
-			fillCaplinStateSegment(t, segPath, 50_000, logger)
+			_, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
 			if tc.idxData == nil {
 				require.NoError(t, dir2.RemoveFile(idxPath))
 			} else {
