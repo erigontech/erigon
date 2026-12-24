@@ -54,7 +54,7 @@ func writeStateRanges(t *testing.T, dirs datadir.Dirs, table string, width uint6
 	t.Helper()
 	for i := 1; i < len(bounds); i++ {
 		for from := bounds[i-1]; from < bounds[i]; from += width {
-			require.NoError(t, dumpCaplinState(t.Context(), table, mergeTestGetters[table], from, from+width, width, 0, dirs, 1, log.LvlDebug, log.New(), false))
+			require.NoError(t, dumpCaplinState(t.Context(), table, mergeTestGetters[table], from, from+width, 0, dirs, 1, log.LvlDebug, log.New(), false))
 		}
 	}
 }
