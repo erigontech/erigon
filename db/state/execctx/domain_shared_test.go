@@ -781,21 +781,26 @@ func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
 		}()
 	}()
 
+	// A failed write stops the loop, not the test: the goroutines still use calcTx and sd until they return.
 	addr := common.HexToAddress("0xdac17f958d2ee523a2206206994597c13d831ec7")
 	prev := make([][]byte, keys)
-	for txNum := uint64(1); txNum <= txs; txNum++ {
+	var writeErr error
+	for txNum := uint64(1); txNum <= txs && writeErr == nil; txNum++ {
 		key := []byte{byte(txNum % keys)}
 		v := binary.BigEndian.AppendUint64(nil, txNum)
 		sd.SetChangesetAccumulator(&changeset.StateChangeSet{})
-		require.NoError(t, sd.DomainPut(kv.AccountsDomain, roTx, key, v, txNum, prev[txNum%keys]))
-		prev[txNum%keys] = v
-		require.NoError(t, sd.IndexAdd(kv.LogAddrIdx, addr[:], txNum))
+		if writeErr = sd.DomainPut(kv.AccountsDomain, roTx, key, v, txNum, prev[txNum%keys]); writeErr == nil {
+			prev[txNum%keys] = v
+			writeErr = sd.IndexAdd(kv.LogAddrIdx, addr[:], txNum)
+		}
 		sd.HandOffBuffered()
 	}
 	sd.SetChangesetAccumulator(nil)
 	close(out)
-	require.NoError(t, <-calculated)
-	require.NoError(t, <-flushed)
+	calcErr, flushErr := <-calculated, <-flushed
+	require.NoError(t, writeErr)
+	require.NoError(t, calcErr)
+	require.NoError(t, flushErr)
 	require.Positive(t, handedOff)
 	require.Positive(t, commitmentHandedOff)
 

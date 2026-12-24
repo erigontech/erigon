@@ -1195,8 +1195,8 @@ func (sd *SharedDomains) HandOffBuffered() {
 	}
 }
 
-// HandOffCommitment is HandOffBuffered for the commitment writes. The commitment calculator calls it after each
-// compute without a root mismatch: it is the goroutine that writes them. The exec loop sets the commitment writer's diff, so the detach takes
+// HandOffCommitment is HandOffBuffered for the commitment writes. Only the goroutine that writes them calls it, after
+// a compute whose root is accepted or not checked. The exec loop sets the commitment writer's diff, so the detach takes
 // changesetMu.
 func (sd *SharedDomains) HandOffCommitment() {
 	mem, ok := sd.mem.(withDetachBuffered)
