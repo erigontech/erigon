@@ -20,6 +20,7 @@
 package enode
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"encoding/base64"
 	"encoding/binary"
@@ -30,6 +31,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"time"
 
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/p2p/enr"
@@ -224,6 +226,43 @@ func (n *Node) WithHostname(hostname string) *Node {
 // Hostname returns the DNS name assigned by WithHostname.
 func (n *Node) Hostname() string {
 	return n.hostname
+}
+
+func (n *Node) ResolveHostname(ctx context.Context, lookup func(ctx context.Context, network, host string) ([]netip.Addr, error)) (*Node, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	ips, err := lookup(ctx, "ip", n.hostname)
+	if err != nil {
+		return nil, fmt.Errorf("DNS lookup failed for %q: %w", n.hostname, err)
+	}
+
+	var ip4, ip6 netip.Addr
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if ip.IsUnspecified() || ip.IsMulticast() {
+			continue
+		}
+		if ip.Is4() && !ip4.IsValid() {
+			ip4 = ip
+		}
+		if ip.Is6() && !ip6.IsValid() {
+			ip6 = ip
+		}
+	}
+	if !ip4.IsValid() && !ip6.IsValid() {
+		return nil, fmt.Errorf("no IP addresses found for hostname %q", n.hostname)
+	}
+
+	rec := n.Record()
+	if ip4.IsValid() {
+		rec.Set(enr.IPv4Addr(ip4))
+	}
+	if ip6.IsValid() {
+		rec.Set(enr.IPv6Addr(ip6))
+	}
+	rec.SetSeq(n.Seq())
+	return SignNull(rec, n.id).WithHostname(n.hostname), nil
 }
 
 // UDPEndpoint returns the announced UDP endpoint.

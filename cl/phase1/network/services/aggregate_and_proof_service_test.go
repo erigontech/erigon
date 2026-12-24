@@ -521,21 +521,12 @@ func TestAggregateAndProofWrongTargetEpochForInvalidBlockIsRejected(t *testing.T
 	require.NoError(t, sd.OnHeadState(s))
 	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
 	fcu.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
+	fcu.PayloadStatusByRootMap[data.BeaconBlockRoot] = execution_client.PayloadStatusInvalidated
 
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, agg), ErrBlockNotSeen)
 
 	data.Target.Epoch++
 	require.EqualError(t, service.ProcessMessage(t.Context(), nil, agg), "invalid target epoch in aggregate and proof")
-}
-
-func TestAggregateAndProofForInvalidBlockIsNotQueued(t *testing.T) {
-	agg, s := getAggregateAndProofAndState()
-	service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
-	require.NoError(t, sd.OnHeadState(s))
-	fcu.InvalidBlocks = map[common.Hash]struct{}{agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot: {}}
-
-	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, agg), ErrIgnore)
-	require.Zero(t, service.(*aggregateAndProofServiceImpl).awaitingBlock.replays)
 }
 
 func coveringAggregatePair(t *testing.T, firstBits, secondBits []byte) (AggregateAndProofService, *SignedAggregateAndProofForGossip, *SignedAggregateAndProofForGossip) {
@@ -1135,6 +1126,29 @@ func TestAggregateAndProofUnseenBlockIsIgnoredBeforeCommitteeRange(t *testing.T)
 
 	err := service.ProcessMessage(context.Background(), nil, aggregate)
 	require.ErrorIs(t, err, ErrIgnore)
+}
+
+func TestAggregateAndProofForFailedBlockIsRejected(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofTest(t)
+	require.NoError(t, sd.OnHeadState(s))
+	fcu.InvalidBlocks = map[common.Hash]struct{}{agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot: {}}
+
+	err := service.ProcessMessage(t.Context(), nil, agg)
+	require.ErrorContains(t, err, "failed validation")
+	require.NotErrorIs(t, err, ErrIgnore)
+}
+
+func TestAggregateAndProofForBlockWithInvalidPayloadIsIgnored(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofTest(t)
+	require.NoError(t, sd.OnHeadState(s))
+	blockRoot := agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot
+	fcu.InvalidBlocks = map[common.Hash]struct{}{blockRoot: {}}
+	fcu.PayloadStatusByRootMap[blockRoot] = execution_client.PayloadStatusInvalidated
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, agg), ErrIgnore)
+	require.Zero(t, service.(*aggregateAndProofServiceImpl).awaitingBlock.replays)
 }
 
 func TestAggregateAndProofIgnoresUnknownVotedBlockTargetAncestor(t *testing.T) {
@@ -2560,7 +2574,7 @@ func TestAggregateMessageSignatureMatchesCompressedAggregate(t *testing.T) {
 	for i, index := range indices {
 		pk, err := s.ValidatorPublicKey(int(index))
 		require.NoError(t, err)
-		pks[i] = pk[:]
+		pks[i] = pk
 	}
 	want, err := bls.AggregatePublickKeys(pks)
 	require.NoError(t, err)
@@ -2595,7 +2609,7 @@ func TestGetSignaturesOnAggregateRejectsCancellingKeys(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
 	pk, err := s.ValidatorPublicKey(0)
 	require.NoError(t, err)
-	affine := new(blst.P1Affine).Uncompress(pk[:])
+	affine := new(blst.P1Affine).Uncompress(pk)
 	require.NotNil(t, affine)
 	validator := s.ValidatorSet().Get(1).Clone()
 	validator.SetPublicKey([48]byte(new(blst.P1).Sub(affine).ToAffine().Compress()))

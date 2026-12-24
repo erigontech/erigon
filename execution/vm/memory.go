@@ -36,6 +36,7 @@ var memoryPool = sync.Pool{
 type Memory struct {
 	store       []byte
 	lastGasCost uint64
+	zeroed      uint64 // store[len(store):zeroed] holds only zeroes, so growing into it needs no clear
 }
 
 // NewMemory returns a new memory model.
@@ -115,23 +116,28 @@ func (m *Memory) Resize(size uint64) {
 	}
 
 	if uint64(cap(m.store)) >= size {
+		if size > m.zeroed {
+			clear(m.store[m.zeroed:size])
+			m.zeroed = size
+		}
 		m.store = m.store[:size]
-		// Use clear() for fast zeroing (compiler optimizes to memclr)
-		clear(m.store[currLen:])
 		return
 	}
 
 	store := make([]byte, size, max(uint64(cap(m.store))*2, alignUpToPage(size)))
 	copy(store, m.store)
 	m.store = store
+	m.zeroed = uint64(cap(store))
 }
 
 func alignUpToPage(n uint64) uint64 {
 	return (n + memoryPageSize - 1) &^ uint64(memoryPageSize-1)
 }
 
+// reset clears the bytes the frame used, so the next frame grows over zeroes.
 func (m *Memory) reset() {
 	m.lastGasCost = 0
+	clear(m.store)
 	m.store = m.store[:0]
 }
 
