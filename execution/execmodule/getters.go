@@ -410,19 +410,21 @@ func (e *ExecModule) isCanonicalHash(ctx context.Context, tx kv.Tx, hash common.
 		return false, nil
 	}
 
-	expectedHash, err := e.canonicalHash(ctx, tx, *blockNumber)
+	// The TD of a frozen block can be pruned.
+	if *blockNumber > e.blockReader.FrozenBlocksInView(tx) {
+		td, err := rawdb.ReadTd(tx, hash, *blockNumber)
+		if err != nil {
+			return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: ReadTd error %w", err)
+		}
+		if td == nil {
+			return false, nil
+		}
+	}
+	canonical, err := e.blockReader.IsCanonical(ctx, tx, hash, *blockNumber)
 	if err != nil {
 		return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: could not read canonical hash %w", err)
 	}
-	td, err := rawdb.ReadTd(tx, hash, *blockNumber)
-	if err != nil {
-		return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: ReadTd error %w", err)
-	}
-	// The TD of a frozen block can be pruned.
-	if td == nil && *blockNumber > e.blockReader.FrozenBlocks() {
-		return false, nil
-	}
-	return expectedHash == hash, nil
+	return canonical, nil
 }
 
 func (e *ExecModule) IsValidated(blockHash common.Hash) bool {

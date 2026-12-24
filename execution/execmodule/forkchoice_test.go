@@ -406,22 +406,30 @@ func TestForkchoiceAcceptsFrozenFinalityWithoutTotalDifficulty(t *testing.T) {
 	}))
 
 	head := chain.TopBlock.Hash()
+	frozenCanonical := chain.Blocks[4].Hash()
 	for _, tc := range []struct {
-		name      string
-		finalized common.Hash
-		want      execmodule.ExecutionStatus
+		name            string
+		safe, finalized common.Hash
+		want            execmodule.ExecutionStatus
 	}{
-		{name: "frozen_canonical", finalized: chain.Blocks[4].Hash(), want: execmodule.ExecutionStatusSuccess},
-		{name: "frozen_non_canonical", finalized: fork.TopBlock.Hash(), want: execmodule.ExecutionStatusInvalidForkchoice},
-		{name: "unknown", finalized: common.Hash{0xff}, want: execmodule.ExecutionStatusInvalidForkchoice},
-		{name: "last_frozen_without_td", finalized: chain.Blocks[8].Hash(), want: execmodule.ExecutionStatusSuccess},
-		{name: "unfrozen_without_td", finalized: chain.Blocks[9].Hash(), want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "frozen_canonical", safe: frozenCanonical, finalized: frozenCanonical, want: execmodule.ExecutionStatusSuccess},
+		{name: "frozen_non_canonical", safe: fork.TopBlock.Hash(), finalized: fork.TopBlock.Hash(), want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "unknown", safe: common.Hash{0xff}, finalized: common.Hash{0xff}, want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "last_frozen_without_td", safe: chain.Blocks[8].Hash(), finalized: chain.Blocks[8].Hash(), want: execmodule.ExecutionStatusSuccess},
+		{name: "unfrozen_without_td", safe: chain.Blocks[9].Hash(), finalized: chain.Blocks[9].Hash(), want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "safe_frozen_finalized_zero", safe: frozenCanonical, want: execmodule.ExecutionStatusSuccess},
+		{name: "safe_frozen_finalized_side", safe: frozenCanonical, finalized: fork.TopBlock.Hash(), want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "safe_unfrozen_finalized_frozen", safe: chain.Blocks[10].Hash(), finalized: frozenCanonical, want: execmodule.ExecutionStatusSuccess},
+		{name: "finalized_genesis", safe: frozenCanonical, finalized: m.Genesis.Hash(), want: execmodule.ExecutionStatusSuccess},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			defer m.ExecModule.Drain()
-			result, err := m.ExecModule.UpdateForkChoice(ctx, head, tc.finalized, tc.finalized)
+			result, err := m.ExecModule.UpdateForkChoice(ctx, head, tc.safe, tc.finalized)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, result.Status)
+			if tc.finalized == (common.Hash{}) {
+				return
+			}
 			canonical, err := m.ExecModule.IsCanonicalHash(ctx, tc.finalized)
 			require.NoError(t, err)
 			require.Equal(t, tc.want == execmodule.ExecutionStatusSuccess, canonical)
