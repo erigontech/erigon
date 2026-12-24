@@ -78,6 +78,9 @@ func TestPrivateNames(t *testing.T) {
 		"domain/v2.0-accounts.0-64.kv":                false,
 		"salt-blocks.txt":                             false,
 		"erigondb.toml":                               false,
+		`C:\erigon\snapshots\` + snaptype.PrivateMarkerName: true,
+		`C:\erigon\snapshots\v1.1-000020-000030-beaconblocks.seg`: true,
+		`C:\erigon\snapshots\v1.1-000020-000030-headers.seg`:      false,
 	} {
 		require.Equal(t, private, isPrivate(name), name)
 	}
