@@ -105,6 +105,8 @@ func (n *gossipFixtureNow) Set(now time.Time) {
 	n.mu.Unlock()
 }
 
+var errFixtureTransition = errors.New("fixture block failed its state transition")
+
 // gossipFixtureForkGraph fails the state transition of the setup blocks that the fixture marks as failed, as some of
 // them are valid blocks.
 type gossipFixtureForkGraph struct {
@@ -126,7 +128,7 @@ func (g *gossipFixtureForkGraph) AddChainSegment(block *cltypes.SignedBeaconBloc
 		return nil, fork_graph.LogisticError, err
 	}
 	if _, failed := g.failed[root]; failed {
-		return nil, fork_graph.InvalidBlock, errors.New("fixture block failed its state transition")
+		return nil, fork_graph.InvalidBlock, errFixtureTransition
 	}
 	return g.retainingForkGraph.AddChainSegment(block, fullValidation)
 }
@@ -335,20 +337,16 @@ func alignAnchorHeader(root fs.FS, version clparams.StateVersion, anchorState *s
 	if err != nil {
 		return err
 	}
-	stateRoot, err := anchorState.HashSSZ()
-	if err != nil {
-		return err
-	}
-	latest := anchorState.LatestBlockHeader()
-	if latest.Root == (common.Hash{}) {
-		latest.Root = stateRoot
-	}
-	latestRoot, err := latest.HashSSZ()
+	latestRoot, err := anchorState.BlockRoot()
 	if err != nil {
 		return err
 	}
 	if latestRoot == anchorRoot {
 		return nil
+	}
+	stateRoot, err := anchorState.HashSSZ()
+	if err != nil {
+		return err
 	}
 	if anchor.Block.StateRoot != stateRoot {
 		return fmt.Errorf("anchor block %s state root does not match anchor state", blocks[0].Block)
@@ -442,11 +440,16 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 		}
 		// Caplin does not import a block whose payload the EL reports as invalid.
 		payloadInvalid := entry.PayloadStatus == "INVALIDATED"
-		wantFailure := entry.Failed || (payloadInvalid && version < clparams.GloasVersion)
-		if wantFailure && importErr == nil {
-			return fmt.Errorf("setup block %d %s: expected import failure", i, entry.Block)
-		}
-		if !wantFailure && importErr != nil {
+		switch {
+		case payloadInvalid && version < clparams.GloasVersion:
+			if importErr == nil || !s.forkGraph.retainingForkGraph.IsBlockInvalid(blockRoot) {
+				return fmt.Errorf("setup block %d %s: expected an invalid payload, got: %w", i, entry.Block, importErr)
+			}
+		case entry.Failed:
+			if !errors.Is(importErr, errFixtureTransition) {
+				return fmt.Errorf("setup block %d %s: expected a failed state transition, got: %w", i, entry.Block, importErr)
+			}
+		case importErr != nil:
 			return fmt.Errorf("setup block %d %s: %w", i, entry.Block, importErr)
 		}
 		if importErr == nil {

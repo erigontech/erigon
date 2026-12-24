@@ -735,7 +735,8 @@ func (f *forkGraphDisk) hasBeaconState(blockRoot common.Hash) bool {
 
 type badBlock struct {
 	slot uint64
-	// failedTransition is false for a block that is bad only because the EL rejected its payload.
+	// failedTransition is false for a block that is bad only because the EL rejected its payload, or because it is below
+	// the anchor or the pruned boundary.
 	failedTransition bool
 }
 

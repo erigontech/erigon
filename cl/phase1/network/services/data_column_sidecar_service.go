@@ -130,7 +130,7 @@ type dataColumnSidecarService struct {
 	writeFailed map[common.Hash]struct{}
 }
 
-// seenSidecarKey is used for Fulu (pre-GLOAS) seen tracking
+// seenSidecarKey is used for blob sidecar and Fulu (pre-GLOAS) data column sidecar seen tracking
 type seenSidecarKey struct {
 	slot          uint64
 	proposerIndex uint64

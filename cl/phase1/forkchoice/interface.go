@@ -107,7 +107,7 @@ type ForkChoiceStorageReader interface {
 	IsEnvelopeRejected(blockRoot common.Hash) bool
 	IsBlockInvalid(blockRoot common.Hash) bool
 	// FailedStateTransition reports whether the block itself is invalid. Unlike IsBlockInvalid, it is false for a block
-	// that is invalid only because the EL rejected its payload.
+	// that is invalid only because the EL rejected its payload, or because it is below the anchor or the pruned boundary.
 	FailedStateTransition(blockRoot common.Hash) bool
 	IsPayloadProcessed(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] HasPendingExecutionPayloadEnvelope reports an envelope that is
