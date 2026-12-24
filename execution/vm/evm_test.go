@@ -648,6 +648,39 @@ func TestOutermostFrameDropsLentOutput(t *testing.T) {
 	require.Nil(t, evm.outputs.lent, "a long-lived EVM must not keep the lent memory after the transaction")
 }
 
+func TestTraceFrameRecordsEveryAddressOfEachSet(t *testing.T) {
+	t.Parallel()
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	a := accounts.InternAddress(common.HexToAddress("0xa"))
+	b := accounts.InternAddress(common.HexToAddress("0xb"))
+	c := accounts.InternAddress(common.HexToAddress("0xc"))
+	set := func(addrs ...accounts.Address) map[accounts.Address]struct{} {
+		m := map[accounts.Address]struct{}{}
+		for _, addr := range addrs {
+			m[addr] = struct{}{}
+		}
+		return m
+	}
+
+	evm.RecordTraceAddresses()
+	evm.TraceFrame(a, b)
+	evm.TraceFrame(b, c)
+	evm.TraceFrame(c, a)
+	evm.TraceFrame(a, b)
+	froms, tos := evm.TakeTraceAddresses()
+	require.Equal(t, set(a, b, c), froms)
+	require.Equal(t, set(a, b, c), tos)
+
+	evm.RecordTraceAddresses()
+	evm.TraceFrame(a, b)
+	froms, tos = evm.TakeTraceAddresses()
+	require.Equal(t, set(a), froms)
+	require.Equal(t, set(b), tos)
+}
+
 func TestCreate2JumpdestCache(t *testing.T) {
 	original := []byte{byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST), byte(STOP)}
 	replacement := []byte{byte(PUSH1), 4, byte(JUMP), byte(STOP), byte(JUMPDEST), byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}
