@@ -963,6 +963,10 @@ func TestServerAdvertisesMappedPorts(t *testing.T) {
 		assert.Equal(c, 40002, self.UDP())
 		assert.Equal(c, self.URLv4(), *srv.localnodeAddrCache.Load())
 	}, 10*time.Second, 5*time.Millisecond)
+
+	var tcp6 enr.TCP6
+	require.NoError(t, srv.Self().Load(&tcp6))
+	require.EqualValues(t, srv.listener.Addr().(*net.TCPAddr).Port, tcp6, "a mapping does not change the IPv6 port")
 }
 
 func TestServerDropsMappedPortsAfterStop(t *testing.T) {

@@ -710,7 +710,10 @@ func (srv *Server) setupListening() error {
 			srv.loopWG.Go(func() {
 				defer dbg.LogPanic()
 				nat.Map(srv.NAT, srv.quit, "tcp", tcp.Port, tcp.Port, "ethereum p2p", srv.logger, func(port uint16) {
-					srv.updateLocalNode(func() { srv.localnode.Set(enr.TCP(port)) })
+					srv.updateLocalNode(func() {
+						srv.localnode.Set(enr.TCP(port))
+						srv.localnode.Set(enr.TCP6(tcp.Port))
+					})
 				})
 			})
 		}
