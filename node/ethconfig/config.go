@@ -252,6 +252,7 @@ type Config struct {
 
 	OverrideOsakaTime     *uint64 `toml:",omitempty"`
 	OverrideAmsterdamTime *uint64 `toml:",omitempty"`
+	OverrideBogotaTime    *uint64 `toml:",omitempty"`
 
 	// Whether to avoid overriding chain config already stored in the DB
 	KeepStoredChainConfig bool
