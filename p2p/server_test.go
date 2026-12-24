@@ -878,14 +878,16 @@ func (n *blockingNAT) ExternalIP() (net.IP, error) {
 	if n.calls++; n.calls == 1 {
 		return n.first, nil
 	}
-	n.asked <- struct{}{}
+	if n.calls == 2 {
+		close(n.asked)
+	}
 	<-n.release
 	return n.later, nil
 }
 
 func startServerWithBlockedNATRefresh(t *testing.T, first net.IP) (*Server, *blockingNAT) {
 	t.Helper()
-	n := &blockingNAT{first: first, later: net.IP{33, 44, 55, 67}, asked: make(chan struct{}, 1), release: make(chan struct{})}
+	n := &blockingNAT{first: first, later: net.IP{33, 44, 55, 67}, asked: make(chan struct{}), release: make(chan struct{})}
 	srv := &Server{Config: Config{
 		PrivateKey:      newkey(),
 		MaxPeers:        1,
