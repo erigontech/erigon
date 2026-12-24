@@ -22,6 +22,7 @@ package native
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -120,6 +121,9 @@ type prestateTracer struct {
 	frameTx   *types.FrameTransaction
 	interrupt atomic.Bool           // Atomic flag to signal execution interruption
 	reason    atomic.Pointer[error] // Reason for the interruption, populated by Stop
+	// Slots that the set-key frame in progress lists only for its new key.
+	newKeyAccount accounts.Address
+	newKeySlots   []common.Hash
 }
 
 type prestateTracerConfig struct {
@@ -168,6 +172,16 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 // Capture the journaled status after call and atomic batch rollbacks.
 // Finalization can clear these markers before OnTxEnd runs.
 func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
+	// A skipped set-key frame does not run, and one that reverts stops at a check
+	// before it touches any slot of the new key.
+	if depth == 1 {
+		if errors.Is(err, vm.ErrFrameSkipped) || errors.Is(err, vm.ErrExecutionReverted) {
+			for _, slot := range t.newKeySlots {
+				delete(t.pre[t.newKeyAccount].Storage, slot)
+			}
+		}
+		t.newKeySlots = t.newKeySlots[:0]
+	}
 	if depth != 0 || !t.config.DiffMode {
 		return
 	}
@@ -201,19 +215,24 @@ func (t *prestateTracer) OnEnterV2(depth int, typ byte, from accounts.Address, t
 	}
 	// The default code reads and writes an account key without executing SLOAD
 	// or SSTORE, so OnOpcodeV2 does not see those slots.
-	words := 0
+	read, written := 0, 0
 	switch {
 	case op == vm.STATICCALL && from == vm.FrameEntryPoint,
 		op == vm.CALL && from == to && len(input) > 0 && input[0] == vm.SetDelegateSelector:
-		words = t.accountKeyWords(to, keyed)
+		read = t.accountKeyWords(to, keyed)
 	case op == vm.CALL && from == to && len(input) > 0 && input[0] == vm.SetKeySelector:
 		// Set-key charges each word of the new key as an SSTORE, which reads the slot.
 		if k := len(input) - types.FrameAccountKeyPrefix; k >= types.FrameClaimMinLen && k <= types.FrameClaimMaxLen {
-			words = max(t.accountKeyWords(to, keyed), types.FrameAccountKeyWords(k))
+			read, written = t.accountKeyWords(to, keyed), types.FrameAccountKeyWords(k)
 		}
 	}
-	for i := range words {
-		t.lookupStorage(to, types.FrameKeySlot(i).Value())
+	t.newKeyAccount = to
+	for i := range max(read, written) {
+		slot := types.FrameKeySlot(i).Value()
+		if _, listed := t.pre[to].Storage[slot]; i >= read && !listed {
+			t.newKeySlots = append(t.newKeySlots, slot)
+		}
+		t.lookupStorage(to, slot)
 	}
 }
 
