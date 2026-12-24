@@ -2894,7 +2894,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				if ownedWrites != nil {
 					ownedWrites.MergeFrom(tipWrites)
 				} else {
-					be.blockIO.RecordWrites(txVersion, be.blockIO.WriteSet(txVersion.TxIndex).Merge(tipWrites))
+					be.blockIO.RecordWrites(txVersion, be.blockIO.WriteSet(txVersion.TxIndex).MergeShared(tipWrites))
 				}
 				be.markReadersDirty(tx, tipWrites)
 			}

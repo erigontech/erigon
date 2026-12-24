@@ -2058,3 +2058,40 @@ func TestWriteSetMergeFromExtendsTheSetInPlace(t *testing.T) {
 	require.Equal(t, uint64(7), gotNonce.Val)
 	require.NotSame(t, nextBalance, got, "the merged cell must not alias next")
 }
+
+func TestWriteSetMergeSharedMatchesMergeAndLeavesInputs(t *testing.T) {
+	a := accounts.InternAddress(common.HexToAddress("0xa"))
+	b := accounts.InternAddress(common.HexToAddress("0xb"))
+	key1 := accounts.InternKey(common.HexToHash("0x1"))
+	key2 := accounts.InternKey(common.HexToHash("0x2"))
+	balance := func(addr accounts.Address, v uint64) *VersionedWrite[uint256.Int] {
+		return &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(v)}
+	}
+	slot := func(addr accounts.Address, key accounts.StorageKey, v uint64) *VersionedWrite[uint256.Int] {
+		return &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: key}, Val: *uint256.NewInt(v)}
+	}
+	nonce := &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: a, Path: NoncePath}, Val: 7}
+	build := func() (*WriteSet, *WriteSet) {
+		return newWriteSet(balance(a, 1), nonce, slot(a, key1, 1)),
+			newWriteSet(balance(a, 2), balance(b, 3), slot(a, key2, 2), slot(b, key1, 4))
+	}
+
+	ws, next := build()
+	wantWs, wantNext := build()
+	got := ws.MergeShared(next)
+	want := wantWs.Merge(wantNext)
+
+	require.Equal(t, want.Count(), got.Count())
+	for h := range want.AllHeaders() {
+		require.True(t, got.Has(h), "missing %v", h)
+	}
+	gotBalance, _ := got.GetBalance(a)
+	require.Equal(t, *uint256.NewInt(2), gotBalance.Val, "next wins on the same path")
+	gotSlot, _ := got.GetStorage(b, key1)
+	require.Equal(t, *uint256.NewInt(4), gotSlot.Val)
+
+	require.Equal(t, 3, ws.Count(), "ws keeps its own writes")
+	require.Equal(t, 4, next.Count(), "next keeps its own writes")
+	_, ok := ws.GetStorage(a, key2)
+	require.False(t, ok, "the merged storage of an address must not be ws's inner map")
+}
