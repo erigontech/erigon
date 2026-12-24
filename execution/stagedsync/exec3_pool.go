@@ -300,6 +300,9 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	if tv.ChargesSenderAtValidation(int(tv.Incarnation)) &&
 		(result.Err != nil || touchedSenderAccount(tv, result)) {
 		p.pe.reruns[rerunSender].Add(1)
+		if result.Err == nil {
+			return pt.rerunAfter(-1)
+		}
 		return pt.rerunAfterPredecessor()
 	}
 	if result.Err != nil {

@@ -33,9 +33,9 @@ func (e *prunedHistoryError) ErrorCode() int { return 4444 }
 func (e *prunedHistoryError) Unwrap() error  { return e.err }
 
 // wrapPrunedHistory gives a state.ErrPruned error the 4444 code and returns
-// any other error unchanged.
+// any other error unchanged, including one that already has the code.
 func wrapPrunedHistory(err error) error {
-	if errors.Is(err, state.ErrPruned) {
+	if _, wrapped := errors.AsType[*prunedHistoryError](err); !wrapped && errors.Is(err, state.ErrPruned) {
 		return &prunedHistoryError{err: err}
 	}
 	return err
