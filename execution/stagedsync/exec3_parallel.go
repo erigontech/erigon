@@ -1080,6 +1080,9 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 		if logNpPhases {
 			npWaitStart = time.Now()
 		}
+		if ctx.Err() == nil {
+			pe.pool.runLowest()
+		}
 		var blockResult *blockResult
 		select {
 		case exec := <-pendingCh:
@@ -1715,12 +1718,16 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 		return execLoopCtx, execLoopCtxCancel, chaosErr
 	}
 
-	if pe.execWorkers = takeWorkers(pe.cfg.workers, poolSize); pe.execWorkers != nil {
+	contexts := poolSize
+	if poolSize > 1 {
+		contexts++ // the exec loop's own, see taskPool.loop
+	}
+	if pe.execWorkers = takeWorkers(pe.cfg.workers, contexts); pe.execWorkers != nil {
 		for _, w := range pe.execWorkers {
 			w.Rebind(workersCtx, pe.taskExecMetrics)
 		}
 	} else {
-		pe.execWorkers = make([]*exec.WorkerContext, poolSize)
+		pe.execWorkers = make([]*exec.WorkerContext, contexts)
 		for i := range pe.execWorkers {
 			pe.execWorkers[i] = exec.NewWorkerContext(workersCtx, true, pe.taskExecMetrics, pe.cfg.db, pe.cfg.blockReader, pe.cfg.chainConfig, pe.cfg.genesis, pe.cfg.engine, pe.cfg.dirs, pe.logger)
 		}
@@ -1728,8 +1735,12 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 	workers := pe.execWorkers
 	pe.stopWorkers = sync.OnceFunc(func() { putWorkers(pe.cfg.workers, workers) })
 
-	pe.pool = newTaskPool(pe, pe.execWorkers)
+	pe.pool = newTaskPool(pe, pe.execWorkers[:poolSize])
+	if contexts > poolSize {
+		pe.pool.loop = &poolWorker{w: pe.execWorkers[poolSize]}
+	}
 	pe.execLoopGroup.Go(func() error {
+		defer pe.pool.closeLoop()
 		pe.resetWorkers(pe.rs)
 		pe.results = make(chan *exec.TxResult, len(pe.execWorkers)*8)
 		return pe.execLoop(execLoopCtx)

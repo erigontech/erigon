@@ -31,6 +31,8 @@ type poolTask struct {
 	pending       bool
 	pendingTarget int
 	fin           bool
+
+	inline bool // the exec loop runs the task, so its sends must not block
 }
 
 type poolWorker struct {
@@ -65,6 +67,57 @@ type taskPool struct {
 	cond   *sync.Cond
 	queue  taskHeap
 	closed bool
+
+	// loop lets the exec loop run the lowest uncommitted tx itself: the loop already holds a P, while
+	// a woken worker may wait for one. nil when the pool must run one tx at a time.
+	loop        *poolWorker
+	loopResults []*exec.TxResult // results the loop could not send; touched only by the exec loop goroutine
+}
+
+// runLowest runs the queued task of the lowest uncommitted tx on the calling exec loop goroutine,
+// once the loop has no result to process.
+func (p *taskPool) runLowest() bool {
+	if p == nil || p.loop == nil {
+		return false
+	}
+	for len(p.loopResults) > 0 && p.trySend(p.loopResults[0]) {
+		p.loopResults[0] = nil
+		p.loopResults = p.loopResults[1:]
+	}
+	// A consumer with queued results needs a P: the batch size it reports stops the loop.
+	if len(p.loopResults) > 0 || len(p.pe.results) > 0 || (p.pe.consumers != nil && p.pe.consumers.queued()) {
+		return false
+	}
+	p.mu.Lock()
+	if p.closed || p.queue.Len() == 0 || p.queue[0].tv.Index != p.queue[0].be.frontier()+1 {
+		p.mu.Unlock()
+		return false
+	}
+	pt := heap.Pop(&p.queue).(*poolTask)
+	p.mu.Unlock()
+	pt.inline = true
+	pt.step(p, p.loop)
+	pt.inline = false
+	if p.loop.w != nil {
+		p.loop.w.PublishReadMetrics()
+	}
+	return true
+}
+
+func (p *taskPool) trySend(r *exec.TxResult) bool {
+	select {
+	case p.pe.results <- r:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *taskPool) closeLoop() {
+	if p != nil && p.loop != nil && p.loop.tx != nil {
+		p.loop.tx.Rollback()
+		p.loop.tx = nil
+	}
 }
 
 // Test hooks; nil in production.
@@ -150,6 +203,12 @@ func (pe *parallelExecutor) dispatchPoolTask(be *blockExecutor, tv *exec.TxTask)
 }
 
 func (pt *poolTask) send(p *taskPool, r *exec.TxResult) {
+	if pt.inline {
+		if !p.trySend(r) {
+			p.loopResults = append(p.loopResults, r)
+		}
+		return
+	}
 	select {
 	case p.pe.results <- r:
 		// The send readies the exec loop into this P's runnext slot, where it waits until this worker blocks; yield so the loop runs now.
@@ -276,6 +335,12 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		}
 		be.Mutex.Unlock()
 	}
+	return pt.afterRun(p, result, finalExec)
+}
+
+// afterRun decides what follows a run: re-run, publish, or wait for the read target.
+func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool) bool {
+	be, tv := pt.be, pt.tv
 	// A run that recorded a read dependency is void whatever it returned — a run
 	// cancelled mid-flight returns an error — so re-run it once its predecessor writer
 	// validates. The dependency is a scheduler verdict, not an infra failure, so this
@@ -299,6 +364,11 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		return pt.rerunAfterPredecessor()
 	}
 	be.selfLoopFlush(result)
+	if finalExec {
+		// every lower tx committed before the run, so no read can be stale
+		pt.result = result
+		return pt.publish(p)
+	}
 
 	committed := be.frontier()
 	valid, target, blocker := be.selfLoopEvaluate(tv, result)
