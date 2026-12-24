@@ -1209,7 +1209,7 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 	if isPrivate(name) {
 		d.dropTorrentLocked(name)
 	} else if loaded, ok := d.torrentsByName[name]; ok {
-		if mi := loaded.Metainfo(); namesPrivateData(isPrivate, &mi) {
+		if mi := loaded.Metainfo(); NamesPrivateData(isPrivate, &mi) {
 			d.dropTorrentLocked(name)
 		}
 	}
@@ -1290,7 +1290,7 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 		keptLocal = err == nil
 		return
 	}
-	if !isPrivate(name) && localMetainfo.Ok && namesPrivateData(isPrivate, localMetainfo.Value) {
+	if !isPrivate(name) && localMetainfo.Ok && NamesPrivateData(isPrivate, localMetainfo.Value) {
 		return
 	}
 	t, isNew, err := d.addTorrent(name, preverifiedInfoHash)
@@ -1633,7 +1633,7 @@ func (d *Downloader) addCompleteTorrentFromMetainfo(
 	if err != nil {
 		return
 	}
-	if namesPrivateData(isPrivate, mi) {
+	if NamesPrivateData(isPrivate, mi) {
 		d.dropTorrentLocked(name)
 		return
 	}
@@ -1765,7 +1765,7 @@ func snapshotFilePath(opts storage.FilePathMakerOpts) string {
 	return filepath.Join(append(parts, opts.File.BestPath()...)...)
 }
 
-func namesPrivateData(isPrivate func(string) bool, mi *metainfo.MetaInfo) bool {
+func NamesPrivateData(isPrivate func(string) bool, mi *metainfo.MetaInfo) bool {
 	info, err := mi.UnmarshalInfo()
 	if err != nil {
 		return false
