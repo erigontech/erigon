@@ -1439,18 +1439,63 @@ func ReadBlockReceiptsCacheV2(ctx context.Context, tx kv.TemporalTx, blockNum ui
 		if err != nil {
 			return nil, err
 		}
-		if !ok || len(v) == 0 {
+		if !ok {
 			continue
 		}
-		receipt := &types.ReceiptForStorage{}
-		if err := rlp.DecodeBytes(v, receipt); err != nil {
-			return nil, fmt.Errorf("ReadBlockReceiptsCacheV2: deserialize %d, len(v)=%d, %w", blockNum, len(v), err)
+		if res, ok, err = appendCachedReceipt(res, v, blockNum); err != nil || !ok {
+			return nil, err
 		}
-		x := (*types.Receipt)(receipt)
-		if int(x.TransactionIndex) != len(res) {
-			return nil, nil
-		}
-		res = append(res, x)
 	}
 	return res, nil
+}
+
+// ReadBlockReceiptsCacheV2Range is ReadBlockReceiptsCacheV2 with one range read of the block's
+// txNums instead of one history seek per txNum. It reads through tx.Debug(), so it misses the
+// receipts an overlay view holds, and tx must be a local temporal tx. complete reports one
+// receipt for each user transaction of the block.
+func ReadBlockReceiptsCacheV2Range(ctx context.Context, tx kv.TemporalTx, blockNum uint64, txNumReader rawdbv3.TxNumsReader) (res types.Receipts, complete bool, err error) {
+	minTxNum, err := txNumReader.Min(ctx, tx, blockNum)
+	if err != nil {
+		return nil, false, err
+	}
+	maxTxNum, err := txNumReader.Max(ctx, tx, blockNum)
+	if err != nil {
+		return nil, false, err
+	}
+	it, err := tx.Debug().TraceKey(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, minTxNum, maxTxNum+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer it.Close()
+	for it.HasNext() {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		_, v, err := it.Next()
+		if err != nil {
+			return nil, false, err
+		}
+		var ok bool
+		if res, ok, err = appendCachedReceipt(res, v, blockNum); err != nil || !ok {
+			return nil, false, err
+		}
+	}
+	return res, uint64(len(res))+2 == maxTxNum-minTxNum+1, nil
+}
+
+// appendCachedReceipt decodes the RCacheV2 value v, if any, onto res. It returns false when the
+// receipt is out of order: a gap, which the block receipt reads report as no receipts.
+func appendCachedReceipt(res types.Receipts, v []byte, blockNum uint64) (types.Receipts, bool, error) {
+	if len(v) == 0 {
+		return res, true, nil
+	}
+	receipt := &types.ReceiptForStorage{}
+	if err := rlp.DecodeBytes(v, receipt); err != nil {
+		return nil, false, fmt.Errorf("ReadBlockReceiptsCacheV2: deserialize %d, len(v)=%d, %w", blockNum, len(v), err)
+	}
+	x := (*types.Receipt)(receipt)
+	if int(x.TransactionIndex) != len(res) {
+		return nil, false, nil
+	}
+	return append(res, x), true, nil
 }
