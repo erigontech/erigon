@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -798,7 +799,7 @@ func TestSyncSnapshotsCommitmentRequestList(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(v3))
 			dirs := datadir.New(t.TempDir())
 			downloader := &requestListDownloader{}
-			err := SyncSnapshots(t.Context(), "test", "test", false, false, false, BlobRetention{}, prune.ArchiveMode, NoCaplin, nil, &requestListBlockReader{}, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{KeepExecutionProofs: true}, 16, dirs)
+			err := SyncSnapshots(t.Context(), "test", "test", false, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, &requestListBlockReader{}, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{KeepExecutionProofs: true}, 16, dirs)
 			require.NoError(t, err)
 			var want []string
 			for _, file := range files {
@@ -824,7 +825,7 @@ func TestSyncSnapshotsRefusesMixedCommitmentHistory(t *testing.T) {
 	for _, keep := range []bool{true, false} {
 		t.Run(fmt.Sprintf("commitment history=%t", keep), func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(false))
-			err := SyncSnapshots(t.Context(), "test", "test", false, false, false, BlobRetention{}, prune.ArchiveMode, NoCaplin, nil, &requestListBlockReader{}, &chain.Config{ChainName: networkname.Mainnet}, &requestListDownloader{}, ethconfig.Sync{KeepExecutionProofs: keep}, 16, datadir.New(t.TempDir()))
+			err := SyncSnapshots(t.Context(), "test", "test", false, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, &requestListBlockReader{}, &chain.Config{ChainName: networkname.Mainnet}, &requestListDownloader{}, ethconfig.Sync{KeepExecutionProofs: keep}, 16, datadir.New(t.TempDir()))
 			if !keep {
 				require.NoError(t, err)
 				return
@@ -895,7 +896,7 @@ func TestSyncSnapshotsCommitmentV3StateTip(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
 			}
 			downloader := &requestListDownloader{}
-			err := SyncSnapshots(t.Context(), "test", "test", false, false, false, BlobRetention{}, prune.ArchiveMode, NoCaplin, nil, &requestListBlockReader{freezing: ethconfig.BlocksFreezing{DisableDownloadE3: tc.disableE3}}, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{KeepExecutionProofs: true}, 16, dirs)
+			err := SyncSnapshots(t.Context(), "test", "test", false, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, &requestListBlockReader{freezing: ethconfig.BlocksFreezing{DisableDownloadE3: tc.disableE3}}, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{KeepExecutionProofs: true}, 16, dirs)
 			if tc.disableE3 {
 				require.NoError(t, err)
 				for _, name := range downloader.names {
@@ -955,18 +956,19 @@ func TestBlobRetentionDownloadFloorKeepsTheServingWindow(t *testing.T) {
 	}
 	const tip = 13_570_000
 	for _, tc := range []struct {
-		name string
-		r    BlobRetention
-		want uint64
+		name     string
+		fromSlot uint64
+		r        BlobRetention
+		want     uint64
 	}{
 		{name: "no bound downloads everything", r: BlobRetention{ServeWindowSlots: window}, want: 0},
-		{name: "old start slot is the floor", r: BlobRetention{FromSlot: 9_000_000, ServeWindowSlots: window}, want: 9_000_000},
-		{name: "start slot inside the serving window keeps the window", r: BlobRetention{FromSlot: tip - 10, ServeWindowSlots: window}, want: tip - window},
-		{name: "unknown window downloads everything", r: BlobRetention{FromSlot: 9_000_000, ServeWindowSlots: math.MaxUint64}, want: 0},
+		{name: "old start slot is the floor", fromSlot: 9_000_000, r: BlobRetention{ServeWindowSlots: window}, want: 9_000_000},
+		{name: "start slot inside the serving window keeps the window", fromSlot: tip - 10, r: BlobRetention{ServeWindowSlots: window}, want: tip - window},
+		{name: "unknown window downloads everything", fromSlot: 9_000_000, r: BlobRetention{ServeWindowSlots: math.MaxUint64}, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.r.SnapshotDir = t.TempDir()
-			floor, err := tc.r.downloadFloor(items)
+			floor, err := tc.r.downloadFloor(tc.fromSlot, items)
 			require.NoError(t, err)
 			require.Equal(t, uint64(tc.want), floor)
 		})
@@ -983,8 +985,8 @@ func TestBlobRetentionDownloadFloorKeepsLocalSegmentsContiguous(t *testing.T) {
 			snapcfg.PreverifiedItem{Name: fmt.Sprintf("v1.1-%06d-%06d-blocksidecars.idx", from/1000, (from+10_000)/1000)},
 		)
 	}
-	r := BlobRetention{SnapshotDir: t.TempDir(), FromSlot: tip, ServeWindowSlots: window}
-	floor, err := r.downloadFloor(items)
+	r := BlobRetention{SnapshotDir: t.TempDir(), ServeWindowSlots: window}
+	floor, err := r.downloadFloor(tip, items)
 	require.NoError(t, err)
 	require.Equal(t, uint64(tip-window), floor)
 
@@ -997,7 +999,7 @@ func TestBlobRetentionDownloadFloorKeepsLocalSegmentsContiguous(t *testing.T) {
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(r.SnapshotDir, name), []byte("segment"), 0o644))
 	}
-	floor, err = r.downloadFloor(items)
+	floor, err = r.downloadFloor(tip, items)
 	require.NoError(t, err)
 	for _, p := range items {
 		require.Equal(t, strings.Contains(p.Name, "008990-009000"), skipBlobDownload(p.Name, true, floor),
@@ -1041,7 +1043,6 @@ func TestSnapshotDownloadFiltersRegisteredTypes(t *testing.T) {
 		"caplin/v1.1-000000-000100-BlockProposers.seg",
 	}
 	unregisteredRoot := unregistered[:2]
-	unregisteredPath := unregistered[2:]
 
 	all := slices.Concat(caplinBlocks, caplinState, other, unregistered)
 	wantedRegistered := slices.Concat(caplinBlocks, caplinState, other)
@@ -1050,20 +1051,18 @@ func TestSnapshotDownloadFiltersRegisteredTypes(t *testing.T) {
 		items[i] = snapcfg.PreverifiedItem{Name: name}
 	}
 	for _, tc := range []struct {
-		mode        CaplinMode
+		caplin      bool
 		caplinState bool
 		name        string
 		want        []string
 	}{
-		{mode: NoCaplin, name: "no-caplin-without-state", want: slices.Concat(other, unregisteredRoot)},
-		{mode: OnlyCaplin, name: "only-caplin-without-state", want: caplinBlocks},
-		{mode: OnlyCaplin, caplinState: true, name: "only-caplin-with-state", want: slices.Concat(caplinBlocks, caplinState, unregisteredPath)},
-		{mode: AlsoCaplin, name: "also-caplin-without-state", want: slices.Concat(other, caplinBlocks, unregisteredRoot)},
-		{mode: AlsoCaplin, caplinState: true, name: "also-caplin-with-state", want: slices.Concat(wantedRegistered, unregistered)},
+		{name: "no-caplin-without-state", want: slices.Concat(other, unregisteredRoot)},
+		{caplin: true, name: "also-caplin-without-state", want: slices.Concat(other, caplinBlocks, unregisteredRoot)},
+		{caplin: true, caplinState: true, name: "also-caplin-with-state", want: slices.Concat(wantedRegistered, unregistered)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := SnapshotsToDownload(
-				context.Background(), "test", false, true, tc.caplinState, BlobRetention{}, prune.ArchiveMode, tc.mode,
+				context.Background(), "test", false, blobArchiveRetention(tc.caplin, tc.caplinState), BlobRetention{}, prune.ArchiveMode,
 				nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1,
 				snapcfg.Preverified{Items: items}, 0, 0,
 			)
@@ -1076,7 +1075,7 @@ func TestSnapshotDownloadFiltersRegisteredTypes(t *testing.T) {
 		})
 	}
 
-	got, err := SnapshotsToDownload(context.Background(), "test", false, false, true, BlobRetention{}, prune.ArchiveMode, AlsoCaplin,
+	got, err := SnapshotsToDownload(context.Background(), "test", false, clparams.CaplinRetention{Blocks: true, States: true}, BlobRetention{}, prune.ArchiveMode,
 		nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1, snapcfg.Preverified{Items: items}, 0, 0)
 	require.NoError(t, err)
 	gotNames := make([]string, len(got))
@@ -1089,15 +1088,19 @@ func TestSnapshotDownloadFiltersRegisteredTypes(t *testing.T) {
 	}
 
 	nested := filepath.ToSlash(filepath.Join("caplin", snaptype2.Headers.FileName(snaptype.Version{}, 0, 100)))
-	got, err = SnapshotsToDownload(context.Background(), "test", false, true, true, BlobRetention{}, prune.ArchiveMode, AlsoCaplin,
+	got, err = SnapshotsToDownload(context.Background(), "test", false, blobArchiveRetention(true, true), BlobRetention{}, prune.ArchiveMode,
 		nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1, snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: nested}}}, 42, 0)
 	require.NoError(t, err)
 	require.Equal(t, []snapcfg.PreverifiedItem{{Name: nested}}, got)
 }
 
-func checkDownloadDecision(t *testing.T, item snapcfg.Preverified, mode CaplinMode, state bool, limit uint64, want bool) {
+func blobArchiveRetention(blocks, states bool) clparams.CaplinRetention {
+	return clparams.CaplinRetention{Blocks: blocks, States: states, Sidecars: clparams.CaplinFloor{Archive: true}}
+}
+
+func checkDownloadDecision(t *testing.T, item snapcfg.Preverified, caplin, state bool, limit uint64, want bool) {
 	t.Helper()
-	got, err := SnapshotsToDownload(t.Context(), "review", false, true, state, BlobRetention{}, prune.ArchiveMode, mode, nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1, item, limit, 32)
+	got, err := SnapshotsToDownload(t.Context(), "review", false, blobArchiveRetention(caplin, state), BlobRetention{}, prune.ArchiveMode, nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1, item, limit, 32)
 	require.NoError(t, err)
 	require.Equal(t, want, len(got) != 0, "selected %v", got)
 }
@@ -1108,7 +1111,7 @@ func TestDownloadUnknownCaplinPath(t *testing.T) {
 	require.Empty(t, raw.Typed(snaptype.CaplinSnapshotTypes).Items)
 	for _, state := range []bool{false, true} {
 		t.Run(fmt.Sprintf("state=%t", state), func(t *testing.T) {
-			checkDownloadDecision(t, raw, NoCaplin, state, 0, false)
+			checkDownloadDecision(t, raw, false, state, 0, false)
 		})
 	}
 }
@@ -1118,14 +1121,14 @@ func TestDownloadUnknownCaplinPathIgnoresBlockLimit(t *testing.T) {
 	item := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: name}}}
 	for _, limit := range []uint64{0, 42} {
 		t.Run(fmt.Sprintf("toBlock=%d", limit), func(t *testing.T) {
-			checkDownloadDecision(t, item, AlsoCaplin, true, limit, true)
+			checkDownloadDecision(t, item, true, true, limit, true)
 		})
 	}
 }
 
 func TestDownloadNameContainingCaplinUsesLocation(t *testing.T) {
 	const name = "domain/caplin-v1.1-000000-000050-headers.seg"
-	checkDownloadDecision(t, snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: name}}}, NoCaplin, false, 0, true)
+	checkDownloadDecision(t, snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: name}}}, false, false, 0, true)
 }
 
 func TestTypedKeepsTransactionIndexes(t *testing.T) {
@@ -1174,30 +1177,30 @@ func TestDownloadTypedCaplinPaths(t *testing.T) {
 	cases := []struct {
 		name        string
 		useTyped    bool
-		mode        CaplinMode
+		caplin      bool
 		caplinState bool
 		toBlock     uint64
 		want        bool
 	}{
-		{name: beacon, mode: NoCaplin, caplinState: true, toBlock: 42, want: false},
-		{name: beacon, useTyped: true, mode: OnlyCaplin, caplinState: true, toBlock: 42, want: true},
-		{name: beacon, useTyped: true, mode: AlsoCaplin, caplinState: true, want: true},
-		{name: beacon, useTyped: true, mode: OnlyCaplin, toBlock: 0, want: false},
-		{name: beacon + ".torrent", useTyped: true, mode: AlsoCaplin, caplinState: true, toBlock: 42, want: true},
-		{name: header, mode: NoCaplin, caplinState: true, toBlock: 42, want: false},
-		{name: header, mode: OnlyCaplin, toBlock: 0, want: false},
-		{name: header, mode: OnlyCaplin, caplinState: true, toBlock: 42, want: true},
-		{name: "caplin/salt-blocks.txt", mode: OnlyCaplin, caplinState: true, toBlock: 42, want: true},
-		{name: "caplin/erigondb.toml", mode: AlsoCaplin, caplinState: true, toBlock: 42, want: false},
-		{name: "caplin/v1.0-accounts.0-64.kv", mode: AlsoCaplin, caplinState: true, toBlock: 42, want: true},
+		{name: beacon, caplinState: true, toBlock: 42, want: false},
+		{name: beacon, useTyped: true, caplin: true, caplinState: true, toBlock: 42, want: true},
+		{name: beacon, useTyped: true, caplin: true, caplinState: true, want: true},
+		{name: beacon, useTyped: true, caplin: true, toBlock: 0, want: false},
+		{name: beacon + ".torrent", useTyped: true, caplin: true, caplinState: true, toBlock: 42, want: true},
+		{name: header, caplinState: true, toBlock: 42, want: false},
+		{name: header, caplin: true, toBlock: 0, want: false},
+		{name: header, caplin: true, caplinState: true, toBlock: 42, want: true},
+		{name: "caplin/salt-blocks.txt", caplin: true, caplinState: true, toBlock: 42, want: true},
+		{name: "caplin/erigondb.toml", caplin: true, caplinState: true, toBlock: 42, want: false},
+		{name: "caplin/v1.0-accounts.0-64.kv", caplin: true, caplinState: true, toBlock: 42, want: true},
 	}
 	for _, tc := range cases {
-		t.Run(fmt.Sprintf("%s/typed=%t/mode=%d/state=%t/toBlock=%d", tc.name, tc.useTyped, tc.mode, tc.caplinState, tc.toBlock), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/typed=%t/caplin=%t/state=%t/toBlock=%d", tc.name, tc.useTyped, tc.caplin, tc.caplinState, tc.toBlock), func(t *testing.T) {
 			items := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: tc.name}}}
 			if tc.useTyped {
 				items = items.Typed(snaptype2.BlockSnapshotTypes)
 			}
-			checkDownloadDecision(t, items, tc.mode, tc.caplinState, tc.toBlock, tc.want)
+			checkDownloadDecision(t, items, tc.caplin, tc.caplinState, tc.toBlock, tc.want)
 		})
 	}
 }
@@ -1213,22 +1216,20 @@ func TestDownloadBareCaplinState(t *testing.T) {
 	idx := snaptype.PendingDepositsDump.IdxFileNames(0, 50_000)[0]
 	cases := []struct {
 		name        string
-		mode        CaplinMode
+		caplin      bool
 		caplinState bool
 		toBlock     uint64
 		want        bool
 	}{
-		{name: seg, mode: NoCaplin, want: true},
-		{name: seg, mode: NoCaplin, caplinState: true, toBlock: 42, want: false},
-		{name: seg, mode: OnlyCaplin, caplinState: true, want: false},
-		{name: seg, mode: AlsoCaplin, want: true},
-		{name: seg + ".torrent", mode: AlsoCaplin, caplinState: true, want: true},
-		{name: idx, mode: NoCaplin, want: true},
-		{name: idx, mode: OnlyCaplin, caplinState: true, want: false},
+		{name: seg, want: true},
+		{name: seg, caplinState: true, toBlock: 42, want: false},
+		{name: seg, caplin: true, want: true},
+		{name: seg + ".torrent", caplin: true, caplinState: true, want: true},
+		{name: idx, want: true},
 	}
 	for _, tc := range cases {
-		t.Run(fmt.Sprintf("%s/mode=%d/state=%t/toBlock=%d", tc.name, tc.mode, tc.caplinState, tc.toBlock), func(t *testing.T) {
-			checkDownloadDecision(t, snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: tc.name}}}, tc.mode, tc.caplinState, tc.toBlock, tc.want)
+		t.Run(fmt.Sprintf("%s/caplin=%t/state=%t/toBlock=%d", tc.name, tc.caplin, tc.caplinState, tc.toBlock), func(t *testing.T) {
+			checkDownloadDecision(t, snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: tc.name}}}, tc.caplin, tc.caplinState, tc.toBlock, tc.want)
 		})
 	}
 }
@@ -1250,7 +1251,7 @@ func TestDownloadCappedKeepsRootErigonDBSettings(t *testing.T) {
 	manifest := snapcfg.Preverified{Items: snapcfg.PreverifiedItems{{Name: "backup/erigondb.toml"}, {Name: "erigondb.toml"}}}
 	for _, headerchain := range []bool{false, true} {
 		t.Run(fmt.Sprintf("headerchain=%t", headerchain), func(t *testing.T) {
-			got, err := SnapshotsToDownload(t.Context(), "test", headerchain, false, false, BlobRetention{}, prune.ArchiveMode, NoCaplin,
+			got, err := SnapshotsToDownload(t.Context(), "test", headerchain, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode,
 				nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1, manifest, 42, 0)
 			require.NoError(t, err)
 			require.Equal(t, []snapcfg.PreverifiedItem{{Name: "erigondb.toml"}}, got)

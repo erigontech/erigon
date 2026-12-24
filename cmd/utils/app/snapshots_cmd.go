@@ -4091,7 +4091,7 @@ func duComputeEstimates(ctx context.Context, tx kv.Tx, br snapshotsync.BlockRead
 	}
 	estimates := make([]duEstimate, 0, len(modes))
 	for _, m := range modes {
-		kept, err := snapshotsync.SnapshotsToDownload(ctx, "seg du", false, false, false, snapshotsync.BlobRetention{}, m.mode, snapshotsync.NoCaplin,
+		kept, err := snapshotsync.SnapshotsToDownload(ctx, "seg du", false, clparams.CaplinRetention{}, snapshotsync.BlobRetention{}, m.mode,
 			tx, br, cc, ethconfig.Defaults.Sync, stepSize, snapcfg.Preverified{Items: items}, 0, kv.Step(math.MaxUint64))
 		if err != nil {
 			return nil, fmt.Errorf("%s estimate: %w", m.name, err)
