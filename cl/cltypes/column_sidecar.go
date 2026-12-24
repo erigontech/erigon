@@ -65,6 +65,9 @@ func (d *DataColumnSidecar) Version() clparams.StateVersion {
 }
 
 func (d *DataColumnSidecar) Clone() clonable.Clonable {
+	if d == nil {
+		return &DataColumnSidecar{}
+	}
 	newSidecar := &DataColumnSidecar{
 		BlockRoot:       d.BlockRoot,
 		Slot:            d.Slot,
