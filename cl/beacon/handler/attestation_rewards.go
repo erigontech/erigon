@@ -115,48 +115,18 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 			if version == clparams.Phase0Version {
 				return nil, beaconhttp.NewEndpointError(http.StatusHTTPVersionNotSupported, errors.New("phase0 state is not supported when there is no antiquation"))
 			}
-			inactivityScores, err := a.forkchoiceStore.GetInactivitiesScores(blockRoot)
+			st, err := a.forkchoiceStore.GetOwnedStateAtBlockRoot(blockRoot, nil)
 			if err != nil {
 				return nil, err
 			}
-			if inactivityScores == nil {
-				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no inactivity scores found for this epoch"))
+			if st == nil {
+				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no state found for this epoch"))
 			}
-
-			prevParticipation, err := a.forkchoiceStore.GetPreviousParticipationIndicies(blockRoot)
-			if err != nil {
+			if err := statechange.ProcessJustificationBitsAndFinality(st, nil); err != nil {
 				return nil, err
 			}
-			if prevParticipation == nil {
-				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no previous participation found for this epoch"))
-			}
-			validatorSet, err := a.forkchoiceStore.GetValidatorSet(blockRoot)
-			if err != nil {
-				return nil, err
-			}
-			if validatorSet == nil {
-				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no validator set found for this epoch"))
-			}
 
-			finalizedCheckpoint, _, _, ok := a.forkchoiceStore.GetFinalityCheckpoints(blockRoot)
-			for slot := maxRange; slot < maxRange+a.beaconChainCfg.SlotsPerEpoch; slot++ {
-				nextRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
-				if err != nil {
-					return nil, err
-				}
-				if nextRoot == (common.Hash{}) {
-					continue
-				}
-				if next, _, _, found := a.forkchoiceStore.GetFinalityCheckpoints(nextRoot); found {
-					finalizedCheckpoint, ok = next, true
-				}
-				break
-			}
-			if !ok {
-				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no finalized checkpoint found for this epoch"))
-			}
-
-			resp, err := a.computeAttestationsRewardsForAltair(validatorSet, inactivityScores, prevParticipation, a.isInactivityLeaking(epoch, finalizedCheckpoint), filterIndicies, epoch)
+			resp, err := a.computeAttestationsRewardsForAltair(st.ValidatorSet(), st.InactivityScores(), st.PreviousEpochParticipation(), a.isInactivityLeaking(epoch, st.FinalizedCheckpoint()), filterIndicies, epoch)
 			if err != nil {
 				return nil, err
 			}
@@ -203,9 +173,6 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no validator set found for this epoch"))
 	}
 
-	if version == clparams.Phase0Version && epochData == nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch data not found for this epoch"))
-	}
 	_, _, finalizedCheckpoint, ok, err := state_accessors.ReadCheckpoints(stateGetter, (epoch+1)*a.beaconChainCfg.SlotsPerEpoch, a.beaconChainCfg)
 	if err != nil {
 		return nil, err
@@ -214,6 +181,9 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch transition is not processed yet"))
 	}
 	if version == clparams.Phase0Version {
+		if epochData == nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch data not found for this epoch"))
+		}
 		previousAttesters, minInclusionDelays, err := a.stateReader.ReadPreviousMatchingAttesters(tx, stateGetter, lastSlot, validatorSet.Length())
 		if err != nil {
 			return nil, err
