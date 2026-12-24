@@ -97,18 +97,14 @@ func TestGetBlobsEmptyWhenFrozenSidecarsMissing(t *testing.T) {
 func TestBlobEndpointsReadTheStoreWhenTheFrozenSegmentHasNoBlob(t *testing.T) {
 	f := setupBlobsTest(t)
 	f.handler.caplinSnapshots = emptyBlobSegment(t, f)
-	require.NoError(t, f.handler.blobStoage.WriteBlobSidecars(t.Context(), f.root, f.sidecars(3)))
+	sidecars := columnSidecars(0, 1, 2)
+	for _, sidecar := range sidecars {
+		sidecar.SignedBlockHeader, sidecar.CommitmentInclusionProof = f.header, solid.NewHashVector(cltypes.CommitmentBranchSize)
+	}
+	require.NoError(t, f.handler.blobStoage.WriteBlobSidecars(t.Context(), f.root, sidecars))
 
 	require.Equal(t, []uint64{0, 1, 2}, getBlobSidecarIndices(t, f, ""))
 	require.Len(t, getBeaconBlobs(t, f, "").Data, 3)
-}
-
-func (f blobsTestFixture) sidecars(n int) []*cltypes.BlobSidecar {
-	sidecars := make([]*cltypes.BlobSidecar, n)
-	for i := range sidecars {
-		sidecars[i] = cltypes.NewBlobSidecar(uint64(i), &cltypes.Blob{byte(i + 1)}, common.Bytes48{}, common.Bytes48{}, f.header, solid.NewHashVector(cltypes.CommitmentBranchSize))
-	}
-	return sidecars
 }
 
 func emptyBlobSegment(t *testing.T, f blobsTestFixture) *freezeblocks.CaplinSnapshots {
