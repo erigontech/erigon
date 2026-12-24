@@ -1285,6 +1285,9 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 		keptLocal = err == nil
 		return
 	}
+	if !isPrivate(name) && localMetainfo.Ok && namesPrivateData(isPrivate, localMetainfo.Value) {
+		return
+	}
 	t, isNew, err := d.addTorrent(name, preverifiedInfoHash)
 	if err != nil {
 		return
@@ -1621,6 +1624,14 @@ func (d *Downloader) addCompleteTorrentFromMetainfo(
 	name string,
 	mi *metainfo.MetaInfo,
 ) (t *torrent.Torrent, new bool, err error) {
+	isPrivate, err := snaptype.PrivateNames(d.snapDir())
+	if err != nil {
+		return
+	}
+	if namesPrivateData(isPrivate, mi) {
+		d.dropTorrentLocked(name)
+		return
+	}
 	t, new, err = d.addTorrentFromMetainfo(mi, name, mi.HashInfoBytes())
 	if err != nil {
 		return
@@ -1747,6 +1758,19 @@ func snapshotFilePath(opts storage.FilePathMakerOpts) string {
 		parts = append(parts, name)
 	}
 	return filepath.Join(append(parts, opts.File.BestPath()...)...)
+}
+
+func namesPrivateData(isPrivate func(string) bool, mi *metainfo.MetaInfo) bool {
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		return false
+	}
+	for f := range info.UpvertedFilesIter() {
+		if isPrivate(snapshotFilePath(storage.FilePathMakerOpts{Info: &info, File: &f})) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {

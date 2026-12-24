@@ -64,6 +64,9 @@ func GenerateChainToml(snapDir string) ([]byte, error) {
 		if err != nil {
 			continue // skip unreadable torrent files
 		}
+		if namesPrivateData(isPrivate, mi) {
+			continue
+		}
 
 		// The data file name is the torrent file name without .torrent suffix.
 		dataName := strings.TrimSuffix(e.Name(), ".torrent")

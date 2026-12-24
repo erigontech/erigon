@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2083,6 +2084,51 @@ func TestCrMarkerAfterRegisteredTorrent(t *testing.T) {
 			require.Empty(t, registeredNames(test.downloader))
 			require.FileExists(t, segment)
 		})
+	}
+}
+
+func TestRenamedTorrentDoesNotPublishPrivateSegment(t *testing.T) {
+	for _, path := range []string{"disk scan", "seed", "download", "chain.toml"} {
+		for _, marked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s,marked=%t", path, marked), func(t *testing.T) {
+				test := newDownloaderTest(t)
+				segment := writeSegment(t, test, marked)
+				_, err := BuildTorrentIfNeed(t.Context(), privateSegmentName, test.dirs.Snap, test.downloader.torrentFS)
+				require.NoError(t, err)
+				renamed := filepath.Join(test.dirs.Snap, "backup.torrent")
+				require.NoError(t, os.Rename(segment+".torrent", renamed))
+				mi, err := metainfo.LoadFromFile(renamed)
+				require.NoError(t, err)
+
+				var published []string
+				switch path {
+				case "disk scan":
+					_, err = test.downloader.AddTorrentsFromDisk(t.Context())
+					published = registeredNames(test.downloader)
+				case "seed":
+					err = test.downloader.AddNewSeedableFile(t.Context(), "backup")
+					published = registeredNames(test.downloader)
+				case "download":
+					err = test.downloader.testStartSingleDownloadNoWait(t.Context(), mi.HashInfoBytes(), "backup")
+					published = registeredNames(test.downloader)
+				case "chain.toml":
+					var data []byte
+					data, err = GenerateChainToml(test.dirs.Snap)
+					require.NoError(t, err)
+					var entries map[string]string
+					entries, err = ParseChainToml(data)
+					published = slices.Collect(maps.Keys(entries))
+				}
+				require.NoError(t, err)
+
+				if marked {
+					require.Empty(t, published)
+				} else {
+					require.NotEmpty(t, published)
+				}
+				require.FileExists(t, segment)
+			})
+		}
 	}
 }
 
