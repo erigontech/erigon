@@ -446,7 +446,7 @@ func logSampleFailure(domain kv.Domain, err error) {
 	}
 }
 
-// prefetchBALState reads into the page cache, in io_uring batches, the file pages of the BAL's accounts and storage
+// prefetchBALState reads into the page cache, in io_uring batches, the file pages of the BAL's accounts, storage and code
 // in the domains that cold marks, and reports whether the storage batch read without error.
 func prefetchBALState(ctx context.Context, db kv.RoDB, bal types.BlockAccessList, cold coldState) (storageRead bool) {
 	started := time.Now()
@@ -460,7 +460,7 @@ func prefetchBALState(ctx context.Context, db kv.RoDB, bal types.BlockAccessList
 		}
 	}
 	var wg sync.WaitGroup
-	var accErr, slotErr error
+	var accErr, slotErr, codeErr error
 	keys := 0
 	if cold.accounts {
 		keys += len(accs)
@@ -470,8 +470,12 @@ func prefetchBALState(ctx context.Context, db kv.RoDB, bal types.BlockAccessList
 		keys += len(slots)
 		wg.Go(func() { slotErr = prefetchDomain(ctx, db, kv.StorageDomain, slots) })
 	}
+	if cold.code {
+		keys += len(accs)
+		wg.Go(func() { codeErr = prefetchDomain(ctx, db, kv.CodeDomain, accs) })
+	}
 	wg.Wait()
-	logBatchPrefetch(ctx, "state", keys, started, firstFailure(accErr, slotErr))
+	logBatchPrefetch(ctx, "state", keys, started, firstFailure(accErr, slotErr, codeErr))
 	return cold.storage && slotErr == nil
 }
 
@@ -606,7 +610,7 @@ func stateKeysCold(ctx context.Context, db kv.RoDB, bal types.BlockAccessList) c
 	return cold
 }
 
-// stateSampleCold reports whether accounts or storage are cold enough for the batch to read them. It decides on every
+// stateSampleCold reports whether accounts, storage or code are cold enough for the batch to read them. It decides on every
 // second sampled key, after probing the others: pages that all keys share are read by the first probe and would make a
 // resident domain look cold. A sample that holds every key of its domain has read all its pages, and a failed sample
 // read leaves the residency unknown: both skip the batch.
@@ -626,24 +630,26 @@ func stateSampleCold(ctx context.Context, p latestPrefetcher, accs, slots [][]by
 		isCold, err := sampleCold(ctx, p, domain, second)
 		return isCold && len(sample) < total, err
 	}
-	var accCold, slotCold bool
-	var accErr, slotErr error
+	var accCold, slotCold, codeCold bool
+	var accErr, slotErr, codeErr error
 	var wg sync.WaitGroup
 	wg.Go(func() { accCold, accErr = cold(kv.AccountsDomain, accs, nAcc) })
 	wg.Go(func() { slotCold, slotErr = cold(kv.StorageDomain, slots, nSlot) })
+	wg.Go(func() { codeCold, codeErr = cold(kv.CodeDomain, accs, nAcc) })
 	wg.Wait()
 	logSampleFailure(kv.AccountsDomain, accErr)
 	logSampleFailure(kv.StorageDomain, slotErr)
-	if accErr != nil || slotErr != nil {
+	logSampleFailure(kv.CodeDomain, codeErr)
+	if accErr != nil || slotErr != nil || codeErr != nil {
 		return coldState{}
 	}
-	return coldState{accounts: accCold, storage: slotCold}
+	return coldState{accounts: accCold, storage: slotCold, code: codeCold}
 }
 
 // coldState marks the state domains whose sample was cold enough for the batch to read them.
-type coldState struct{ accounts, storage bool }
+type coldState struct{ accounts, storage, code bool }
 
-func (c coldState) any() bool { return c.accounts || c.storage }
+func (c coldState) any() bool { return c.accounts || c.storage || c.code }
 
 // balPrefetchSample returns the 2*residencySampleKeys sampleEvenly of balPrefetchKeys without building all keys, so the residency check does
 // not delay the per-key warmup on a large BAL.
