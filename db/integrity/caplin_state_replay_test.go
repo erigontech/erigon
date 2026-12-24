@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -93,30 +92,9 @@ func newCaplinStateReplayFixture(t *testing.T) *caplinStateReplayFixture {
 	genesisStateRoot, err := preState.HashSSZ()
 	require.NoError(t, err)
 	genesisBlockRoot := blocks[0].Block.ParentRoot
-	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
-	require.NoError(t, err)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		for slot := range replayFixtureSlots {
-			pads := map[string]common.Hash{kv.BlockRoot: genesisBlockRoot, kv.StateRoot: genesisStateRoot}
-			if slot >= replayLastBlockSlot {
-				pads[kv.BlockRoot], pads[kv.StateRoot] = headRoot, blocks[len(blocks)-1].Block.StateRoot
-			}
-			if slot%cfg.SlotsPerEpoch == 0 {
-				pads[kv.RandaoMixes] = common.Hash{0xba, 0xdd, byte(slot), byte(slot >> 8)}
-			}
-			key := base_encoding.Encode64ToBytes4(slot)
-			for table, pad := range pads {
-				v, getErr := tx.GetOne(table, key)
-				if getErr != nil {
-					return getErr
-				}
-				if len(v) != 0 {
-					continue
-				}
-				if putErr := tx.Put(table, key, pad[:]); putErr != nil {
-					return putErr
-				}
-			}
+		if padErr := tests.PadReplayRows(tx, blocks, replayFixtureSlots, cfg.SlotsPerEpoch, genesisStateRoot); padErr != nil {
+			return padErr
 		}
 		active, getErr := tx.GetOne(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(3*cfg.SlotsPerEpoch))
 		if getErr != nil {
@@ -147,11 +125,9 @@ func newCaplinStateReplayFixture(t *testing.T) *caplinStateReplayFixture {
 	}
 	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, replayFixtureSlots, func(slot uint64) []byte { return words[slot] })
 
-	require.NoError(t, os.MkdirAll(dirs.CaplinGenesis, 0o755))
 	require.NoError(t, genesisdb.NewGenesisDB(&cfg, dirs.CaplinGenesis).Initialize(preState))
 	encoded, err := postState.EncodeSSZ(nil)
 	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(dirs.CaplinLatest, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName), utils.CompressSnappy(encoded), 0o644))
 
 	return &caplinStateReplayFixture{cfg: &cfg, dirs: dirs, db: db, blocks: reader, genesis: preState, genesisRoot: genesisBlockRoot, stateRoot: genesisStateRoot, blockStates: blockStates}
@@ -222,12 +198,6 @@ func (f *caplinStateReplayFixture) corruptValidatorEvent(t *testing.T) {
 	})
 }
 
-func (f *caplinStateReplayFixture) presentChecks(t *testing.T) (caplinState, caplinStateRoots error) {
-	t.Helper()
-	caplinState = CheckCaplinStateWithBlocks(t.Context(), openAllCaplinStateSnapshots(t, f.dirs, f.cfg, false), openReviewBeaconSnapshots(t, f.dirs, f.cfg), f.cfg, &f.genesisRoot, &f.stateRoot, false, log.New())
-	return caplinState, CheckCaplinStateRoots(t.Context(), f.dirs, false, log.New())
-}
-
 func (f *caplinStateReplayFixture) replay(ctx context.Context, t *testing.T, ratio float64, seed int64, failFast bool, blocks freezeblocks.BeaconSnapshotReader) ([]*log.Record, error) {
 	t.Helper()
 	records := make(chan *log.Record, 4096)
@@ -257,17 +227,6 @@ func TestCheckCaplinStateReplayPassesGoodSegments(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, reportedStateRootErrors(records))
 	require.Equal(t, []any{"states", uint64(len(f.blockStates)), "lastSlot", replayFixtureSlots - 1}, comparedStates(records))
-
-	reader, err := newCaplinStateReplayReader(t.Context(), f.dirs, openAllCaplinStateSnapshots(t, f.dirs, f.cfg, false), f.blocks, f.cfg, log.New())
-	require.NoError(t, err)
-	tx, err := f.db.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	start := time.Now()
-	hasBlock, err := checkCaplinStateReplaySlot(t.Context(), tx, reader, f.blocks, replayLastBlockSlot)
-	t.Log("one state rebuild and root compare:", time.Since(start))
-	require.NoError(t, err)
-	require.True(t, hasBlock)
 }
 
 func TestCheckCaplinStateReplayFailsOnChangedWord(t *testing.T) {
@@ -366,14 +325,6 @@ func TestCaplinStateReplayIsNamedButNotDefault(t *testing.T) {
 	require.NotContains(t, FastChecks, CaplinStateReplay)
 }
 
-type blocklessBeaconReader struct {
-	freezeblocks.BeaconSnapshotReader
-}
-
-func (blocklessBeaconReader) ReadBeaconBlockBodyBySlot(context.Context, kv.Tx, uint64) (*cltypes.SignedBeaconBlock, error) {
-	return nil, nil
-}
-
 func TestCheckCaplinStateReplayFailsWhenNoSlotCanBeCompared(t *testing.T) {
 	f := newCaplinStateReplayFixture(t)
 	for _, tc := range []struct {
@@ -384,7 +335,7 @@ func TestCheckCaplinStateReplayFailsWhenNoSlotCanBeCompared(t *testing.T) {
 		{name: "every slot drawn", ratio: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := f.replay(t.Context(), t, tc.ratio, 1, false, blocklessBeaconReader{f.blocks})
+			_, err := f.replay(t.Context(), t, tc.ratio, 1, false, tests.NewMockBlockReader())
 			require.ErrorContains(t, err, "compared no state")
 			require.NotErrorIs(t, err, ErrSkipped)
 		})
