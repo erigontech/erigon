@@ -61,20 +61,9 @@ func TestComputeNextSyncCommittee_ZeroActiveValidators(t *testing.T) {
 	}
 }
 
-// TestGetBeaconProposerIndex_ZeroActiveValidators verifies that an empty active
-// set fails every proposer lookup instead of returning validator 0.
 func TestGetBeaconProposerIndex_ZeroActiveValidators(t *testing.T) {
 	s := state.New(&clparams.MainnetBeaconConfig)
-	for i := range 4 {
-		var pk [48]byte
-		binary.BigEndian.PutUint64(pk[:], uint64(i))
-		v := solid.NewValidator()
-		v.SetActivationEpoch(0)
-		v.SetExitEpoch(0) // already exited, so not active at any epoch
-		v.SetPublicKey(pk)
-		v.SetEffectiveBalance(32000000000)
-		require.NoError(t, s.AddValidator(v, 32000000000))
-	}
+	require.NoError(t, s.AddValidator(solid.NewValidator(), 0))
 	require.NoError(t, s.SetSlot(64))
 
 	for range 2 {
@@ -82,6 +71,23 @@ func TestGetBeaconProposerIndex_ZeroActiveValidators(t *testing.T) {
 		require.ErrorIs(t, err, shuffling.ErrEmptyProposerIndices)
 	}
 	_, err := s.GetBeaconProposerIndexForSlot(65)
+	require.ErrorIs(t, err, shuffling.ErrEmptyProposerIndices)
+}
+
+func TestGetBeaconProposerIndex_ZeroActiveValidatorsCopiedIntoUsedState(t *testing.T) {
+	empty := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, empty.AddValidator(solid.NewValidator(), 0))
+
+	used := state.New(&clparams.MainnetBeaconConfig)
+	v := solid.NewValidator()
+	v.SetExitEpoch(clparams.MainnetBeaconConfig.FarFutureEpoch)
+	v.SetEffectiveBalance(32000000000)
+	require.NoError(t, used.AddValidator(v, 32000000000))
+	_, err := used.GetBeaconProposerIndex()
+	require.NoError(t, err)
+
+	require.NoError(t, empty.CopyInto(used))
+	_, err = used.GetBeaconProposerIndex()
 	require.ErrorIs(t, err, shuffling.ErrEmptyProposerIndices)
 }
 
