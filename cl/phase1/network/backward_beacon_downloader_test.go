@@ -3478,10 +3478,6 @@ func TestBackwardBeaconDownloaderCountsOnlyProcessedBlocks(t *testing.T) {
 
 func TestBackwardBeaconDownloaderDownloadsAgainABlockWhoseBodyWasPruned(t *testing.T) {
 	blocks := []*cltypes.SignedBeaconBlock{makeDenebBlock(100), makeDenebBlock(101), makeDenebBlock(102)}
-	for i, block := range blocks {
-		block.Block.Body.ExecutionPayload.BlockNumber = block.Block.Slot
-		block.Block.Body.ExecutionPayload.BlockHash = hash(byte(0x10 + i))
-	}
 	linkBeaconBlocks(t, blocks...)
 	topRoot, err := blocks[2].Block.HashSSZ()
 	require.NoError(t, err)
@@ -3506,10 +3502,7 @@ func TestBackwardBeaconDownloaderDownloadsAgainABlockWhoseBodyWasPruned(t *testi
 				}
 				return beacon_indicies.PruneBlocks(tx, tt.pruneTo)
 			}))
-			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-			engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
-			engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(1_000)).AnyTimes()
-			downloader := &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: topRoot, beaconCfg: &clparams.MainnetBeaconConfig, db: db, engine: engine}
+			downloader := &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: topRoot, beaconCfg: &clparams.MainnetBeaconConfig, db: db}
 			downloader.slotToDownload.Store(blocks[2].Block.Slot)
 
 			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
@@ -3527,8 +3520,6 @@ func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.
 		blocks[i] = cltypes.NewSignedBeaconBlock(&cfg, clparams.DenebVersion)
 		blocks[i].Block.Slot = 100 + uint64(i)
 		blocks[i].Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
-		blocks[i].Block.Body.ExecutionPayload.BlockNumber = blocks[i].Block.Slot
-		blocks[i].Block.Body.ExecutionPayload.BlockHash = hash(byte(0x30 + i))
 	}
 	linkBeaconBlocks(t, blocks...)
 	topRoot, err := blocks[2].Block.HashSSZ()
@@ -3554,16 +3545,12 @@ func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.
 		}
 		return beacon_indicies.PruneBlocks(tx, 103)
 	}))
-	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
-	engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(1_000)).AnyTimes()
 	downloader := &BackwardBeaconDownloader{
 		ctx:             t.Context(),
 		expectedRoot:    topRoot,
 		httpFallbackURL: server.URL,
 		beaconCfg:       &cfg,
 		db:              db,
-		engine:          engine,
 		neverSkip:       true,
 		reqInterval:     time.NewTicker(time.Hour),
 	}
@@ -3592,10 +3579,6 @@ func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.
 func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 	const segmentEnd = snaptype.CaplinMergeLimit
 	blocks := []*cltypes.SignedBeaconBlock{makeDenebBlock(segmentEnd - 1), makeDenebBlock(segmentEnd)}
-	for i, block := range blocks {
-		block.Block.Body.ExecutionPayload.BlockNumber = block.Block.Slot
-		block.Block.Body.ExecutionPayload.BlockHash = hash(byte(0x40 + i))
-	}
 	linkBeaconBlocks(t, blocks...)
 	frozenRoot := blocks[1].Block.ParentRoot
 	topRoot, err := blocks[1].Block.HashSSZ()
@@ -3605,23 +3588,17 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 		name    string
 		pruneTo uint64
 	}{
-		{name: "body only in the segment", pruneTo: segmentEnd},
-		{name: "body in the segment and in the database"},
+		{name: "body pruned from the database", pruneTo: segmentEnd},
+		{name: "body still in the database"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-			var frozenBody []byte
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				for _, block := range blocks {
 					if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
 						return err
 					}
 				}
-				body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(segmentEnd-1, frozenRoot))
-				if err != nil {
-					return err
-				}
-				frozenBody = bytes.Clone(body)
 				return beacon_indicies.PruneBlocks(tx, tt.pruneTo)
 			}))
 
@@ -3631,10 +3608,9 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 			compressor, err := seg.NewCompressor(t.Context(), "test", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
 			require.NoError(t, err)
 			defer compressor.Close()
-			for range segmentEnd - 1 {
+			for range segmentEnd {
 				require.NoError(t, compressor.AddWord(nil))
 			}
-			require.NoError(t, compressor.AddWord(frozenBody))
 			require.NoError(t, compressor.Compress())
 			require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 0, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
 			sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
@@ -3642,10 +3618,7 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 			require.NoError(t, sn.OpenFolder())
 			require.Equal(t, uint64(segmentEnd-1), sn.SegmentsMax())
 
-			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-			engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
-			engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(2 * segmentEnd)).AnyTimes()
-			downloader := &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: topRoot, beaconCfg: &clparams.MainnetBeaconConfig, db: db, engine: engine, sn: sn}
+			downloader := &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: topRoot, beaconCfg: &clparams.MainnetBeaconConfig, db: db, sn: sn}
 			downloader.slotToDownload.Store(segmentEnd)
 
 			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
