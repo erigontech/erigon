@@ -399,6 +399,12 @@ func opMulmod(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		return pc, nil, nil
 	}
 	if *z != scope.mulmodModulus {
+		// mulDiv takes the high half of a product modulo 2^256-1: MulMod reduces it with one fold,
+		// and the reciprocal cache keeps the modulus the contract divides by.
+		if z[0]&z[1]&z[2]&z[3] == math.MaxUint64 {
+			z.MulMod(x, y, z)
+			return pc, nil, nil
+		}
 		if x.IsZero() || y.IsZero() {
 			z.Clear()
 			return pc, nil, nil
