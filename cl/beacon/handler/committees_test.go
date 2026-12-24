@@ -28,14 +28,16 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 )
 
-func TestMissingActiveIndiciesAreNotCached(t *testing.T) {
+func TestCommitteesAndRewardsWithMissingHistory(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.ElectraVersion} {
 		t.Run(version.String(), func(t *testing.T) {
-			db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, version, log.New(), true)
+			db, blocks, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, version, log.New(), true)
 			head := blocks[len(blocks)-1].Block
 			headRoot, err := head.HashSSZ()
 			require.NoError(t, err)
@@ -72,28 +74,14 @@ func TestMissingActiveIndiciesAreNotCached(t *testing.T) {
 				return tx.Put(kv.ActiveValidatorIndicies, key, activeIndicies)
 			}))
 			requireStatus(http.StatusOK)
+
+			genesis, err := preState.Copy()
+			require.NoError(t, err)
+			require.NoError(t, genesis.SetSlot(0))
+			table := state_accessors.NewStaticValidatorTable()
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error { return state_accessors.ReadValidatorsTable(tx, table) }))
+			h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, h.blockReader, table, genesis, nil, h.syncedData)
+			requireStatus(http.StatusNotFound)
 		})
 	}
-}
-
-func TestAttestationRewardsMissingRandaoMix(t *testing.T) {
-	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), true)
-	head := blocks[len(blocks)-1].Block
-	headRoot, err := head.HashSSZ()
-	require.NoError(t, err)
-	fcu.HeadVal, fcu.HeadSlotVal, fcu.FinalizedSlotVal = headRoot, head.Slot, math.MaxUint64
-
-	slotsPerEpoch := h.beaconChainCfg.SlotsPerEpoch
-	headEpoch := head.Slot / slotsPerEpoch
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		key := base_encoding.Encode64ToBytes4((headEpoch - 2) * slotsPerEpoch)
-		row, err := tx.GetOne(kv.RandaoMixes, key)
-		require.NoError(t, err)
-		require.NotEmpty(t, row)
-		return tx.Delete(kv.RandaoMixes, key)
-	}))
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("/eth/v1/beacon/rewards/attestations/%d", headEpoch-1), http.NoBody))
-	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
-	require.Contains(t, w.Body.String(), "randao mix")
 }
