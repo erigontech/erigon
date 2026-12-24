@@ -86,6 +86,7 @@ type Server struct {
 	newTransport func(net.Conn, *ecdsa.PublicKey) transport
 	newPeerHook  func(*Peer)
 	listenFunc   func(network, addr string) (net.Listener, error)
+	natRefresh   time.Duration
 
 	lock    sync.Mutex // protects whole bunch of stuff
 	running atomic.Bool
@@ -416,6 +417,9 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	if srv.listenFunc == nil {
 		srv.listenFunc = net.Listen
 	}
+	if srv.natRefresh == 0 {
+		srv.natRefresh = externalIPRefreshInterval
+	}
 	srv.quitCtx, srv.quitFunc = context.WithCancel(ctx)
 	srv.quit = srv.quitCtx.Done()
 	srv.delpeer = make(chan peerDrop)
@@ -499,7 +503,7 @@ func (srv *Server) setupLocalNode() error {
 		}
 		srv.loopWG.Go(func() {
 			defer dbg.LogPanic()
-			tracker.run(srv.quit, externalIPRefreshInterval)
+			tracker.run(srv.quit, srv.natRefresh)
 		})
 	}
 	return nil

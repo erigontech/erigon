@@ -849,6 +849,23 @@ func TestServerStartFailureWaitsForNAT(t *testing.T) {
 	require.True(t, slow.answered.Load(), "Start returned before its NAT goroutine")
 }
 
+func TestServerFollowsNATExternalIP(t *testing.T) {
+	first, second := net.IP{33, 44, 55, 66}, net.IP{33, 44, 55, 67}
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        1,
+		MaxPendingPeers: 1,
+		NoDial:          true,
+		NoDiscovery:     true,
+		ListenAddr:      "127.0.0.1:0",
+		NAT:             &fakeNAT{results: []fakeResult{{ip: first}, {ip: second}}},
+		TmpDir:          t.TempDir(),
+	}, natRefresh: 10 * time.Millisecond}
+	require.NoError(t, srv.TestStart(log.New()))
+	defer srv.Stop()
+	require.Eventually(t, func() bool { return srv.Self().IP().Equal(second) }, 10*time.Second, 5*time.Millisecond)
+}
+
 func TestServerIgnoresPrivateNATExternalIP(t *testing.T) {
 	srv := &Server{Config: Config{
 		PrivateKey:      newkey(),
