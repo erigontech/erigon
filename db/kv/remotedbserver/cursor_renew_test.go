@@ -102,77 +102,101 @@ func seekBothRow(k, v string) cursorStep {
 	return cursorStep{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_BOTH, K: []byte(k), V: []byte(v)}, want: v}
 }
 
-func runCursorScript(t *testing.T, table string, steps []cursorStep) []string {
+func writeCursorRows(t *testing.T, db kv.RwDB, table string, step cursorStep) {
 	t.Helper()
-	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	write := func(step cursorStep) {
-		if len(step.del)+len(step.put) == 0 {
-			return
-		}
-		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+	if len(step.del)+len(step.put) == 0 {
+		return
+	}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if table == dupTable {
 			c, err := tx.RwCursorDupSort(table)
 			require.NoError(t, err)
 			defer c.Close()
 			for _, row := range step.del {
-				if table == plainTable {
-					require.NoError(t, tx.Delete(table, []byte(row[:1])))
-					continue
-				}
 				require.NoError(t, c.DeleteExact([]byte(row[:1]), []byte(row[1:])))
 			}
-			for _, row := range step.put {
-				require.NoError(t, tx.Put(table, []byte(row[:1]), []byte(row[1:])))
+		} else {
+			for _, row := range step.del {
+				require.NoError(t, tx.Delete(table, []byte(row[:1])))
 			}
-			return nil
-		}))
-	}
+		}
+		for _, row := range step.put {
+			require.NoError(t, tx.Put(table, []byte(row[:1]), []byte(row[1:])))
+		}
+		return nil
+	}))
+}
+
+func newCursorDB(t *testing.T, table string) kv.TemporalRwDB {
+	t.Helper()
 	rows := map[string][]string{
 		plainTable: {"a1", "c2", "e3"},
 		dupTable:   {"a1", "a2", "c3", "c4", "e5", "e6"},
 	}
-	write(cursorStep{put: rows[table]})
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	writeCursorRows(t, db, table, cursorStep{put: rows[table]})
+	return db
+}
 
+func runCursorScript(t *testing.T, db kv.TemporalRwDB, table string, steps []cursorStep) []string {
+	t.Helper()
 	var got []string
 	synctest.Test(t, func(t *testing.T) {
-		stream := &scriptedTxStream{ctx: t.Context(), steps: append([]cursorStep{openCursor(table)}, steps...), mutate: write}
+		stream := &scriptedTxStream{
+			ctx:    t.Context(),
+			steps:  append([]cursorStep{openCursor(table)}, steps...),
+			mutate: func(step cursorStep) { writeCursorRows(t, db, table, step) },
+		}
 		if err := NewKvServer(t.Context(), db, nil, nil, log.New()).Tx(stream); err != nil {
 			stream.got = append(stream.got, stream.op+"="+err.Error())
 		}
-		require.Empty(t, stream.steps)
 		got = stream.got[1:]
 	})
 	return got
 }
 
 func TestTxRenewWithoutWritesKeepsReplies(t *testing.T) {
+	seekExact := func(k string) cursorStep {
+		return cursorStep{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_EXACT, K: []byte(k)}}
+	}
 	moves := []remoteproto.Op{remoteproto.Op_CURRENT, remoteproto.Op_NEXT, remoteproto.Op_PREV}
+	dupMoves := append([]remoteproto.Op{
+		remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP, remoteproto.Op_NEXT_DUP, remoteproto.Op_NEXT_NO_DUP, remoteproto.Op_PREV_DUP, remoteproto.Op_PREV_NO_DUP,
+	}, moves...)
 	for table, tc := range map[string]struct {
-		seeks []cursorStep
-		moves []remoteproto.Op
+		seeks        []cursorStep
+		moves        []remoteproto.Op
+		refusedAfter []string
 	}{
-		plainTable: {[]cursorStep{seekRow("a", ""), seekRow("c", ""), seekRow("e", "")}, moves},
-		dupTable: {[]cursorStep{seekBothRow("a", "1"), seekBothRow("a", "2"), seekBothRow("c", "3"), seekBothRow("c", "4"), seekBothRow("e", "5"), seekBothRow("e", "6")}, append([]remoteproto.Op{
-			remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP, remoteproto.Op_NEXT_DUP, remoteproto.Op_NEXT_NO_DUP, remoteproto.Op_PREV_DUP, remoteproto.Op_PREV_NO_DUP,
-		}, moves...)},
+		plainTable: {
+			seeks:        []cursorStep{seekRow("a", ""), seekRow("c", ""), seekRow("d", ""), seekRow("e", ""), seekRow("z", ""), seekExact("b")},
+			moves:        moves,
+			refusedAfter: []string{"SEEK=", "SEEK_EXACT="},
+		},
+		dupTable: {
+			seeks: []cursorStep{
+				seekBothRow("a", "1"), seekBothRow("a", "2"), seekBothRow("c", "3"), seekBothRow("c", "4"), seekBothRow("e", "5"), seekBothRow("e", "6"),
+				seekRow("d", ""), seekRow("z", ""), seekBothRow("c", "9"), seekExact("b"),
+			},
+			moves:        dupMoves,
+			refusedAfter: []string{"SEEK=", "SEEK_BOTH=", "SEEK_EXACT=", "NEXT=", "NEXT_NO_DUP="},
+		},
 	} {
 		t.Run(table, func(t *testing.T) {
-			var steps []cursorStep
+			db := newCursorDB(t, table)
 			for _, seek := range tc.seeks {
 				for _, first := range tc.moves {
 					for _, second := range tc.moves {
-						steps = append(steps, seek, cursorOp(first, ""), cursorOp(second, ""))
+						want := runCursorScript(t, db, table, []cursorStep{seek, cursorOp(first, ""), cursorOp(second, "")})
+						got := runCursorScript(t, db, table, []cursorStep{seek, {}, cursorOp(first, ""), {}, cursorOp(second, "")})
+						if last := len(got) - 1; strings.Contains(got[last], "cursor lost its position") {
+							require.Contains(t, tc.refusedAfter, want[last-1], "%q", got)
+							want, got = want[:last], got[:last]
+						}
+						require.Equal(t, want, got, "%s %s %s", seek.req, first, second)
 					}
 				}
 			}
-			want := runCursorScript(t, table, steps)
-			var renewed []cursorStep
-			for i, step := range steps {
-				renewed = append(renewed, step)
-				if table == plainTable || (want[i] != "NEXT=" && want[i] != "NEXT_NO_DUP=") {
-					renewed = append(renewed, cursorStep{})
-				}
-			}
-			require.Equal(t, want, runCursorScript(t, table, renewed))
 		})
 	}
 }
@@ -232,7 +256,7 @@ func TestTxRenewAfterWrites(t *testing.T) {
 					want = append(want, step.req.Op.String()+"="+step.want)
 				}
 			}
-			require.Equal(t, want, runCursorScript(t, tc.table, tc.steps))
+			require.Equal(t, want, runCursorScript(t, newCursorDB(t, tc.table), tc.table, tc.steps))
 		})
 	}
 }
