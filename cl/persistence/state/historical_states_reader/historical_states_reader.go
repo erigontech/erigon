@@ -1228,6 +1228,8 @@ func (r *HistoricalStatesReader) ReadRandaoMixBySlotAndIndex(kvGetter state_acce
 
 var ErrRandaoMixUnavailable = errors.New("randao mix unavailable")
 
+var ErrActiveIndiciesUnavailable = errors.New("active validator indices unavailable")
+
 var ErrDumpNotFound = errors.New("dump not found")
 
 func ReadQueueSSZ[T solid.EncodableHashableSSZ](kvGetter state_accessors.GetValFn, slot uint64, dumpTable, diffsTable string, out *solid.ListSSZ[T]) error {
