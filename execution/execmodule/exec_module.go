@@ -54,6 +54,7 @@ import (
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stageloop"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
@@ -743,6 +744,9 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 
 	if err := e.unwindToCommonCanonical(doms, tx, header, ensureReadAheadSuspended); err != nil {
 		doms.Close()
+		if errors.Is(err, stagedsync.ErrTooDeepUnwind) {
+			return ValidationResult{ValidationStatus: ExecutionStatusMissingSegment}, nil
+		}
 		return ValidationResult{}, err
 	}
 	status, lvh, validationError, criticalError := e.forkValidator.ValidatePayload(ctx, doms, tx, header, body, revalidate, ensureReadAheadSuspended, e.logger)
