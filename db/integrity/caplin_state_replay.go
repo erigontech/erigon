@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/checkpoint_sync"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -143,6 +144,6 @@ func checkCaplinStateReplaySlot(ctx context.Context, tx kv.Tx, reader *historica
 
 func recoverCaplinStateReplay(err *error) {
 	if recovered := recover(); recovered != nil {
-		*err = fmt.Errorf("corrupt state snapshot data: %v", recovered)
+		*err = fmt.Errorf("panic while rebuilding state: %v, %s", recovered, dbg.Stack())
 	}
 }

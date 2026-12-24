@@ -306,7 +306,9 @@ func TestCheckCaplinStateReplayReportsTruncatedEvents(t *testing.T) {
 	f := newCaplinStateReplayFixture(t)
 	f.corruptStateWord(t, snaptype.StateEvents, f.genesis.Slot(), func(word []byte) []byte { return word[:5] })
 	_, err := f.replay(t.Context(), t, 1, 1, true, f.blocks)
-	require.ErrorContains(t, err, "corrupt state snapshot data")
+	require.ErrorContains(t, err, "panic while rebuilding state")
+	require.ErrorContains(t, err, "validator_events.go:")
+	require.NotErrorIs(t, err, ErrSkipped)
 }
 
 func TestCheckCaplinStateReplaySameSeedPicksSameSlots(t *testing.T) {
@@ -412,4 +414,20 @@ func TestCheckCaplinStateReplayCancelsTheValidatorTableScan(t *testing.T) {
 	_, err := f.replay(cancelOnFirstDone{Context: ctx, cancel: cancel}, t, 1, 1, false, f.blocks)
 	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorContains(t, err, "build the validator table from state events")
+}
+
+type panickingBeaconReader struct {
+	freezeblocks.BeaconSnapshotReader
+}
+
+func (panickingBeaconReader) ReadBeaconBlockBodyBySlot(context.Context, kv.Tx, uint64) (*cltypes.SignedBeaconBlock, error) {
+	panic("boom")
+}
+
+func TestCheckCaplinStateReplayReportsAPanicAtASlot(t *testing.T) {
+	f := newCaplinStateReplayFixture(t)
+	_, err := f.replay(t.Context(), t, 1, 1, true, panickingBeaconReader{f.blocks})
+	require.ErrorContains(t, err, "CaplinStateReplay: slot 0: panic while rebuilding state: boom")
+	require.ErrorContains(t, err, "caplin_state_replay_test.go:")
+	require.NotErrorIs(t, err, ErrSkipped)
 }
