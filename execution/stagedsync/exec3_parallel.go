@@ -2322,8 +2322,7 @@ func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version stat
 	return writes, nil
 }
 
-// chargeSenderAtValidation returns the sender charge writes and the account it charged, or nil when the sender's nonce or balance after prior txs rejects the tx.
-func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version state.Version, vm *state.VersionMap, stateReader state.StateReader) (*state.WriteSet, *accounts.Account, error) {
+func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version state.Version, vm *state.VersionMap, stateReader state.StateReader, ws *state.WriteSet) (*state.WriteSet, *accounts.Account, error) {
 	msg, err := txTask.TxMessage()
 	if err != nil {
 		return nil, nil, err
@@ -2350,7 +2349,9 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 	if result.ExecutionResult.Err == nil {
 		charge = u256.Add(charge, *msg.Value())
 	}
-	ws := &state.WriteSet{}
+	if ws == nil {
+		ws = &state.WriteSet{}
+	}
 	ws.SetBalance(sender, &state.VersionedWrite[uint256.Int]{
 		WriteHeader: state.WriteHeader{Address: sender, Path: state.BalancePath, Version: version},
 		Val:         u256.Sub(acc.Balance, charge),
@@ -2837,25 +2838,14 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				}
 			}
 			var ownedWrites *state.WriteSet // a copy this loop made, so it can be extended in place, unlike the worker's TxOut
-			publish := func(ws *state.WriteSet) {
-				be.blockState.FlushWrites(ws, false)
-				if ownedWrites != nil {
-					ownedWrites.MergeFrom(ws)
-				} else {
-					ownedWrites = be.blockIO.WriteSet(txVersion.TxIndex).Merge(ws)
-				}
-				be.blockIO.RecordWrites(txVersion, ownedWrites)
-				be.markReadersDirty(tx, ws)
-				txResult.TxOut = ownedWrites
-			}
-			var credits *state.WriteSet
+			var preFeeWrites *state.WriteSet
 			var err error
 			if len(txResult.DeferredCredits) > 0 {
-				credits, err = applyDeferredCredits(txResult.DeferredCredits, txVersion, be.blockState.VersionMap, *stateReader)
+				preFeeWrites, err = applyDeferredCredits(txResult.DeferredCredits, txVersion, be.blockState.VersionMap, *stateReader)
 				if err != nil {
 					return nil, err
 				}
-				if credits == nil {
+				if preFeeWrites == nil {
 					be.noDeferredCredits[tx].Store(true)
 					be.validateTasks.clearComplete(tx)
 					be.signalSelfLoopReexec(tx, tx-1)
@@ -2863,11 +2853,12 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				}
 			}
 			if txTask.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
-				senderWrites, charged, err := chargeSenderAtValidation(txTask, txResult, txVersion, be.blockState.VersionMap, *stateReader)
+				var charged *accounts.Account
+				preFeeWrites, charged, err = chargeSenderAtValidation(txTask, txResult, txVersion, be.blockState.VersionMap, *stateReader, preFeeWrites)
 				if err != nil {
 					return nil, err
 				}
-				if senderWrites == nil {
+				if preFeeWrites == nil {
 					be.validateTasks.clearComplete(tx)
 					be.signalSelfLoopReexec(tx, tx-1)
 					break
@@ -2880,13 +2871,16 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 					reads.SetNonce(sender, state.VersionedRead[uint64]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: charged.Nonce})
 				}
 				be.blockIO.RecordReads(txVersion, reads)
+			}
+			if preFeeWrites != nil {
+				be.blockState.FlushWrites(preFeeWrites, false)
+				ownedWrites = be.blockIO.WriteSet(txVersion.TxIndex).Merge(preFeeWrites)
+				be.blockIO.RecordWrites(txVersion, ownedWrites)
+				be.markReadersDirty(tx, preFeeWrites)
 				// A charge-at-validation sender's gas debit is not in the worker's TxOut, so
 				// calcFees' coinbase/burnt override (which reads TxOut) would miss it and credit
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
-				publish(senderWrites)
-			}
-			if credits != nil {
-				publish(credits)
+				txResult.TxOut = ownedWrites
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
 			if err != nil {

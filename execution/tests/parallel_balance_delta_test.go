@@ -226,6 +226,41 @@ func TestParallelDeferredCreditsThenPreCancunDestructMatchesSerial(t *testing.T)
 	}))
 }
 
+func TestParallelHubWithdrawalAfterDeferredDepositsMatchesSerial(t *testing.T) {
+	payee := common.HexToAddress("0x000000000000000000000000000000000000f003")
+	hubCode := program.New().Op(vm.CALLVALUE, vm.ISZERO).Push(6).Op(vm.JUMPI, vm.STOP, vm.JUMPDEST).Append(creditCall(payee, 2)).Op(vm.STOP).Bytes()
+	const n = 24
+	alloc := types.GenesisAlloc{
+		parallelHub: {Balance: new(big.Int), Code: hubCode},
+		payee:       {Balance: big.NewInt(1), Nonce: 1},
+	}
+	keys, routers := addParallelSenders(t, alloc, n, func(int) []byte { return hubCreditCode() })
+	m, _ := runParallelBlock(t, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
+		for i := range n {
+			destination, value := parallelHub, uint256.NewInt(0)
+			switch i % 3 {
+			case 0:
+				value = uint256.NewInt(1)
+			case 1:
+				destination = routers[i]
+			}
+			addSignedTx(t, b, signer, keys[i], destination, value)
+		}
+	})
+	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
+		reader := m.NewStateReader(tx)
+		hub, err := reader.ReadAccountData(accounts.InternAddress(parallelHub))
+		require.NoError(t, err)
+		require.NotNil(t, hub)
+		require.True(t, hub.Balance.IsZero())
+		paid, err := reader.ReadAccountData(accounts.InternAddress(payee))
+		require.NoError(t, err)
+		require.NotNil(t, paid)
+		require.Equal(t, *uint256.NewInt(1 + 2*n/3), paid.Balance)
+		return nil
+	}))
+}
+
 func TestParallelDelegatedSenderCreditedInOwnTxMatchesSerial(t *testing.T) {
 	delegate := common.HexToAddress("0x00000000000000000000000000000000000000e1")
 	const n = 8
