@@ -139,6 +139,19 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 			}
 
 			finalizedCheckpoint, _, _, ok := a.forkchoiceStore.GetFinalityCheckpoints(blockRoot)
+			for slot := maxRange; slot < maxRange+a.beaconChainCfg.SlotsPerEpoch; slot++ {
+				nextRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+				if err != nil {
+					return nil, err
+				}
+				if nextRoot == (common.Hash{}) {
+					continue
+				}
+				if next, _, _, found := a.forkchoiceStore.GetFinalityCheckpoints(nextRoot); found {
+					finalizedCheckpoint, ok = next, true
+				}
+				break
+			}
 			if !ok {
 				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no finalized checkpoint found for this epoch"))
 			}
@@ -190,17 +203,17 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no validator set found for this epoch"))
 	}
 
+	if version == clparams.Phase0Version && epochData == nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch data not found for this epoch"))
+	}
+	_, _, finalizedCheckpoint, ok, err := state_accessors.ReadCheckpoints(stateGetter, (epoch+1)*a.beaconChainCfg.SlotsPerEpoch, a.beaconChainCfg)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch transition is not processed yet"))
+	}
 	if version == clparams.Phase0Version {
-		if epochData == nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch data not found for this epoch"))
-		}
-		_, _, finalizedCheckpoint, ok, err := state_accessors.ReadCheckpoints(stateGetter, (epoch+1)*a.beaconChainCfg.SlotsPerEpoch, a.beaconChainCfg)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch transition is not processed yet"))
-		}
 		previousAttesters, minInclusionDelays, err := a.stateReader.ReadPreviousMatchingAttesters(tx, stateGetter, lastSlot, validatorSet.Length())
 		if err != nil {
 			return nil, err
@@ -213,13 +226,6 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, err
 	}
 
-	_, _, finalizedCheckpoint, ok, err := state_accessors.ReadCheckpoints(stateGetter, epoch*a.beaconChainCfg.SlotsPerEpoch, a.beaconChainCfg)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no finalized checkpoint found for this epoch"))
-	}
 	inactivityScores := solid.NewUint64ListSSZ(int(a.beaconChainCfg.ValidatorRegistryLimit))
 	if err := a.stateReader.ReconstructUint64ListDump(stateGetter, lastSlot, kv.InactivityScores, validatorSet.Length(), inactivityScores); err != nil {
 		return nil, err
@@ -339,7 +345,10 @@ func (a *ApiHandler) computeAttestationsRewardsForAltair(validatorSet *solid.Val
 			}
 		}
 		if !flagsUnslashedIndiciesSet[a.beaconChainCfg.TimelyTargetFlagIndex][index] {
-			inactivityScore := inactivityScores.Get(int(index))
+			inactivityScore := inactivityScores.Get(int(index)) + a.beaconChainCfg.InactivityScoreBias
+			if !inactivityLeak {
+				inactivityScore -= min(a.beaconChainCfg.InactivityScoreRecoveryRate, inactivityScore)
+			}
 			totalReward.Inactivity = -int64((effectiveBalance * inactivityScore) / inactivityPenaltyDenominator)
 		}
 		response.IdealRewards = append(response.IdealRewards, idealReward)

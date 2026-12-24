@@ -104,7 +104,7 @@ func TestAttestationRewardsAltairRulesOmitInclusionDelay(t *testing.T) {
 		{name: "first Altair requested epoch", epoch: "5", stateEpoch: 5, version: clparams.BellatrixVersion, seedCalculationEpoch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), true)
+			db, blocks, _, _, postState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), true)
 			h.beaconChainCfg.AltairForkEpoch = 5
 			h.beaconChainCfg.BellatrixForkEpoch = 5
 			if tc.seedCalculationEpoch {
@@ -121,6 +121,7 @@ func TestAttestationRewardsAltairRulesOmitInclusionDelay(t *testing.T) {
 				require.NoError(t, beacon_indicies.MarkRootCanonical(tx, slot, blockRoot))
 				require.NoError(t, tx.Commit())
 			}
+			writeFinalizedCheckpoint(t, db, h.beaconChainCfg, h.beaconChainCfg.RoundSlotToEpoch(blocks[len(blocks)-1].Block.Slot), (tc.stateEpoch+2)*h.beaconChainCfg.SlotsPerEpoch, postState.FinalizedCheckpoint().Epoch)
 			fcu.HeadVal, _ = blocks[len(blocks)-1].Block.HashSSZ()
 			fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
 			if headSlot := (tc.stateEpoch+2)*h.beaconChainCfg.SlotsPerEpoch - 1; fcu.HeadSlotVal < headSlot {
