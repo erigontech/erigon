@@ -71,13 +71,14 @@ func headerOfBlock(blocks map[common.Hash]*cltypes.SignedBeaconBlock, root commo
 
 type payloadVoteForkGraph struct {
 	fork_graph.ForkGraph
-	hasEnvelope        bool
-	dumpedEnvelope     *common.Hash
-	invalidatedRoots   map[common.Hash]bool
-	unavailablePayload *common.Hash
-	acceptedPayloads   map[common.Hash]bool
-	rejectedEnvelopes  map[common.Hash]bool
-	retained           *bool
+	hasEnvelope           bool
+	dumpedEnvelope        *common.Hash
+	invalidatedRoots      map[common.Hash]bool
+	unavailablePayload    *common.Hash
+	acceptedPayloads      map[common.Hash]bool
+	rejectedEnvelopes     map[common.Hash]bool
+	retained              *bool
+	onMarkPayloadAccepted func(common.Hash)
 }
 
 func (g payloadVoteForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
@@ -159,6 +160,9 @@ func (g payloadVoteForkGraph) IsPayloadUnavailable(blockRoot common.Hash) bool {
 func (g payloadVoteForkGraph) MarkPayloadAccepted(blockRoot common.Hash, verified bool) {
 	if g.acceptedPayloads != nil {
 		g.acceptedPayloads[blockRoot] = verified
+	}
+	if g.onMarkPayloadAccepted != nil {
+		g.onMarkPayloadAccepted(blockRoot)
 	}
 }
 
@@ -1569,9 +1573,7 @@ func TestGloasHeadVerdictValidatesUntrackedHash(t *testing.T) {
 	payload := &cltypes.Eth1Block{SlotNumber: 10, BlockHash: common.Hash{12}, ParentHash: common.Hash{11}}
 
 	require.False(t, store.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
-	status, found := store.GetRecentExecutionPayloadStatus(payload.BlockHash)
-	require.True(t, found)
-	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+	requireCachedValidPayload(t, store, payload.BlockHash)
 
 	graph.addBlock(root, payload)
 	status, retained := store.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)

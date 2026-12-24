@@ -70,7 +70,9 @@ func isDeadlineExceeded(err error) bool {
 type ExecutionEngine interface {
 	NewPayload(ctx context.Context, payload *cltypes.Eth1Block, beaconParentRoot *common.Hash, versionedHashes []common.Hash, executionRequestsList []hexutil.Bytes) (PayloadStatus, error)
 	// ForkChoiceUpdate sends the selected head to the EL. Non-nil attributes also request a payload build.
-	// headValid reports whether the EL returned VALID, even if the build failed.
+	// headValid reports whether the EL returned VALID, even if the build failed. The engine API
+	// client returns false for a VALID with a validation error, or, with fast confirmation, with
+	// an unrequested payload ID.
 	// If headValid is false, check err to distinguish INVALID from a missing verdict.
 	// All versions report INVALID with [InvalidPayloadError] when latestValidHash is
 	// present and [ErrInvalidEnvelope] when it is null or its lookup failed.

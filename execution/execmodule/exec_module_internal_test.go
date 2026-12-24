@@ -122,6 +122,19 @@ type sideForkReader struct {
 	forkBody      *types.Body
 }
 
+func TestRememberedRejectionStopsAtTheCanonicalChain(t *testing.T) {
+	ancestor := &types.Header{Number: *uint256.NewInt(1)}
+	head := &types.Header{Number: *uint256.NewInt(2), ParentHash: ancestor.Hash()}
+	module := &ExecModule{
+		blockReader:   sideForkReader{canonicalHash: ancestor.Hash(), forkHeader: ancestor},
+		lastRejection: &headerRejection{failedHash: ancestor.Hash()},
+	}
+
+	rejection, err := module.rememberedRejection(t.Context(), nil, head.Hash(), head)
+	require.NoError(t, err)
+	require.Nil(t, rejection)
+}
+
 // viewedBlock is a block the tests' databases and block readers do not hold until a test commits it.
 var viewedBlock = types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(1)}, nil)
 

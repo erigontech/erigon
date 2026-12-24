@@ -106,7 +106,7 @@ func (f *ForkChoiceStore) applyExecutionHashLocked(block *cltypes.BeaconBlock, b
 	if payload := block.Body.ExecutionPayload; payload != nil {
 		f.eth2Roots.Add(blockRoot, payload.BlockHash)
 		if block.Version() >= clparams.BellatrixVersion && payload.BlockHash != (common.Hash{}) {
-			f.trackInlinePayloadLocked(blockRoot, payload)
+			f.trackInlinePayloadLocked(blockRoot, block)
 		}
 	} else if blockVersion >= clparams.GloasVersion {
 		// Until the envelope arrives the head is the bid's parent hash.

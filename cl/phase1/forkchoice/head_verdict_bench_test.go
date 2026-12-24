@@ -63,7 +63,7 @@ func BenchmarkGloasHeadVerdictForwardSynced(b *testing.B) {
 				b.StopTimer()
 				store := &ForkChoiceStore{beaconCfg: cfg, forkGraph: graph, optimisticStore: optimistic.NewOptimisticStore()}
 				for _, root := range roots {
-					store.trackInlinePayloadLocked(root, graph.blocks[root].Block.Body.ExecutionPayload)
+					store.trackInlinePayloadLocked(root, graph.blocks[root].Block)
 				}
 				b.StartTimer()
 				store.ApplyGloasHeadVerdict(parentHash, true, nil)

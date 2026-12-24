@@ -160,8 +160,7 @@ func TestGloasHeadVerdictSurvivesLatePreGloasNewPayload(t *testing.T) {
 	fixture := newOverlapTestStore(t, anchor, engine, false)
 	store, block := fixture.store, blocks[0]
 	importOverlapSetupBlock(t, fixture, block) // Forward sync skipped newPayload.
-	root, err := block.Block.HashSSZ()
-	require.NoError(t, err)
+	root := mustRoot(t, block)
 	hash := block.Block.Body.ExecutionPayload.BlockHash
 
 	done := make(chan error, 1)

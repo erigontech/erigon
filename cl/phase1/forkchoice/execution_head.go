@@ -58,7 +58,8 @@ func (f *ForkChoiceStore) GetHeadExecutionHash(head ForkChoiceNode) common.Hash 
 // ApplyGloasHeadVerdict applies the EL reply to the execution hash sent in forkchoiceUpdated.
 // For an EMPTY or PENDING head with a bid, this is the bid's ParentBlockHash.
 // An INVALID reply, with or without a latestValidHash, invalidates the payload and its
-// tracked execution descendants.
+// tracked execution descendants. When the tracked parent links reach latestValidHash,
+// it also rejects the payloads between that hash and the reported one.
 // If discardHead is true, the caller must stop using this hash as the execution head.
 // For a known invalid hash, discardHead stays true when a retry returns SYNCING
 // or otherwise gives no verdict.

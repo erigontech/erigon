@@ -982,12 +982,12 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		e.logger.Warn("Cannot update chain head", "hash", blockHash, "err", err)
 		var latestValidHash, rejectedHash, parentHash common.Hash
 		var knownValid bool
+		var validErr error
 		bad, rejected := errors.AsType[*stagedsync.RejectedBlockError](err)
 		switch {
 		case rejected && bad.Hash != (common.Hash{}):
 			// Read the requested chain before cleanup closes the overlay.
 			failedParent, chainErr := e.rejectedBlockParent(ctx, tx, blockHash, fcuHeader, bad)
-			var validErr error
 			knownValid, validErr = e.forkValidator.isKnownValid(ctx, tx, bad.Hash, bad.Number)
 
 			// A catch-up batch may have marked the rejected block canonical on disk.
@@ -1008,7 +1008,7 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			} else if chainErr == nil {
 				latestValidHash, cleanupErr = e.finishedBlockHash(ctx, tx)
 			}
-			if err := errors.Join(chainErr, validErr, cleanupErr); err != nil {
+			if err := errors.Join(chainErr, cleanupErr); err != nil {
 				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 			}
 			rejectedHash, parentHash = bad.Hash, failedParent
@@ -1016,14 +1016,18 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			// Without a failed block hash, only the requested head is known invalid
 			// and there is no canonical range to trim.
 			rejectedHash, parentHash = blockHash, fcuHeader.ParentHash
-			var validErr, readErr error
 			knownValid, validErr = e.forkValidator.isKnownValid(ctx, tx, blockHash, fcuHeader.Number.Uint64())
+			var readErr error
 			latestValidHash, readErr = e.finishedBlockHash(ctx, tx)
-			if err := errors.Join(validErr, readErr); err != nil {
-				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
+			if readErr != nil {
+				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, readErr, stateFlushingInParallel)
 			}
 		default:
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
+		}
+		if validErr != nil {
+			e.logger.Warn("Cannot check whether the rejected block is known valid", "hash", rejectedHash, "err", validErr)
+			knownValid = true
 		}
 		verdict := headerRejection{
 			failedHash:      rejectedHash,

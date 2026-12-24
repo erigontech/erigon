@@ -767,7 +767,8 @@ func (f *ForkChoiceStore) optimisticallyImportedEnvelopeLocked(root, hash common
 }
 
 // Forward sync can import another copy before or after the EL verdict.
-func (f *ForkChoiceStore) trackInlinePayloadLocked(root common.Hash, payload *cltypes.Eth1Block) {
+func (f *ForkChoiceStore) trackInlinePayloadLocked(root common.Hash, block *cltypes.BeaconBlock) {
+	payload := block.Body.ExecutionPayload
 	if _, accepted := f.forkGraph.PayloadAccepted(root); accepted {
 		return
 	}
@@ -775,11 +776,19 @@ func (f *ForkChoiceStore) trackInlinePayloadLocked(root common.Hash, payload *cl
 		f.markPayloadStatusLocked(root, payload.BlockHash, execution_client.PayloadStatusInvalidated)
 		return
 	}
-	// Forward sync can skip newPayload, so check the claimed hash here, once.
-	verified := f.verifiedInlinePayload(root, payload.BlockHash)
-	if !f.payloadValidatedLocked(root, payload.BlockHash) {
+	validated := f.payloadValidatedLocked(root, payload.BlockHash)
+	if !validated {
+		if entry, ok := f.optimisticPayloads.Load(payload.BlockHash); ok {
+			if _, tracked := entry.(*optimisticPayload).roots[root]; tracked {
+				return
+			}
+		}
+	}
+	// Forward sync can skip newPayload, so check the claimed hash here.
+	hashMatches := verifyInlinePayloadHash(block, block.Body.GetExecutionRequestsList()) == nil
+	if !validated {
 		source := verifiedInline
-		if verified == nil {
+		if !hashMatches {
 			source = mismatchedInline
 		}
 		f.trackOptimisticPayloadLocked(root, payload, source)
@@ -787,9 +796,9 @@ func (f *ForkChoiceStore) trackInlinePayloadLocked(root common.Hash, payload *cl
 	}
 	// Head readers can see optimisticPayloads during import. A late copy must
 	// never make a confirmed execution hash look optimistic again.
-	if verified != nil {
-		f.markPayloadStatusIfRetainedLocked(root, verified.BlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
-		f.validateOptimisticPayloadChainLocked(verified)
+	if hashMatches {
+		f.markPayloadStatusIfRetainedLocked(root, payload.BlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
+		f.validateOptimisticPayloadChainLocked(payload)
 	}
 }
 
@@ -817,19 +826,6 @@ func (f *ForkChoiceStore) validateOptimisticChainFromHashLocked(hash common.Hash
 	for next := &hash; next != nil; {
 		next = f.resolveOptimisticPayloadLocked(*next, execution_client.PayloadStatusValidated)
 	}
-}
-
-// Different beacon blocks can claim the same execution hash. It returns nil
-// for a copy that does not produce hash.
-func (f *ForkChoiceStore) verifiedInlinePayload(root, hash common.Hash) *cltypes.Eth1Block {
-	block, ok := f.forkGraph.GetBlock(root)
-	if !ok || block.Block.Body.ExecutionPayload.BlockHash != hash {
-		return nil
-	}
-	if verifyInlinePayloadHash(block.Block, block.Block.Body.GetExecutionRequestsList()) != nil {
-		return nil
-	}
-	return block.Block.Body.ExecutionPayload
 }
 
 func (f *ForkChoiceStore) invalidationParentLocked(hash common.Hash) *common.Hash {

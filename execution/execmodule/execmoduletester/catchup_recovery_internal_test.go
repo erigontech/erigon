@@ -581,14 +581,14 @@ func TestForkchoiceRejectionWithUnreadableValidatedChain(t *testing.T) {
 				reported++
 			})
 			m.ExecModule.WaitIdle(t.Context())
-			if tc.headerErr != nil {
-				require.ErrorIs(t, err, tc.headerErr)
-				require.Zero(t, reported)
-				return
-			}
 			require.NoError(t, err)
 			require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
-			require.Equal(t, 1, reported)
+			// A failed lookup cannot show that the block is not valid, so the verdict is not kept.
+			wantReported := 1
+			if tc.headerErr != nil {
+				wantReported = 0
+			}
+			require.Equal(t, wantReported, reported)
 		})
 	}
 }

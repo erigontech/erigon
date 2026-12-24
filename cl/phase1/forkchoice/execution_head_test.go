@@ -257,7 +257,5 @@ func testGloasHeadRejection(t *testing.T, viaEngineAPI bool) {
 		require.True(t, found)
 		require.EqualValues(t, execution_client.PayloadStatusInvalidated, status, "block %s", block.Hash())
 	}
-	status, found := store.GetRecentExecutionPayloadStatus(parent.Hash())
-	require.True(t, found)
-	require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+	requireCachedValidPayload(t, store, parent.Hash())
 }
