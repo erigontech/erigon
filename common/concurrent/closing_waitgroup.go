@@ -24,9 +24,11 @@ import (
 // ClosingWaitGroup counts registered callers and refuses new ones once BeginClose has latched.
 // TryAdd and Done take no lock: TryAdd counts itself before it checks the latch again, so a Wait
 // that follows BeginClose either sees that count or TryAdd sees the latch and takes its count back.
+// The count is a ShardedCounter, so TryAdd and Done on different Ps write no shared cache line;
+// only a Done that sees a waiter sums the shards.
 // The mutex is taken only to wake Wait.
 type ClosingWaitGroup struct {
-	n       atomic.Int64
+	n       ShardedCounter
 	closing atomic.Bool
 	waiters atomic.Int64
 	mu      sync.Mutex
@@ -47,19 +49,13 @@ func (g *ClosingWaitGroup) TryAdd() bool {
 }
 
 func (g *ClosingWaitGroup) Done() {
-	n := g.n.Add(-1)
-	if n < 0 {
-		panic("concurrent.ClosingWaitGroup: negative counter")
-	}
-	if n == 0 && g.waiters.Load() > 0 {
+	g.n.Add(-1)
+	if g.waiters.Load() > 0 && g.count() == 0 {
 		g.mu.Lock()
 		g.condLocked().Broadcast()
 		g.mu.Unlock()
 	}
 }
-
-// Len is the number of registered callers that have not called Done.
-func (g *ClosingWaitGroup) Len() int64 { return g.n.Load() }
 
 // TryGo is sync.WaitGroup.Go with the close latch: it runs f in a registered
 // goroutine, or returns false without running it once BeginClose has latched.
@@ -88,9 +84,17 @@ func (g *ClosingWaitGroup) Wait() {
 	defer g.waiters.Add(-1)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for g.n.Load() > 0 {
+	for g.count() > 0 {
 		g.condLocked().Wait()
 	}
+}
+
+func (g *ClosingWaitGroup) count() int64 {
+	n := g.n.Load()
+	if n < 0 {
+		panic("concurrent.ClosingWaitGroup: negative counter")
+	}
+	return n
 }
 
 func (g *ClosingWaitGroup) condLocked() *sync.Cond {

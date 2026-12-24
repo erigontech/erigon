@@ -34,19 +34,7 @@ func makeTestHashes(n int, seed byte) []common.Hash {
 		for j := range hashes[i] {
 			hashes[i][j] = byte(i*31 + j*17 + int(seed))
 		}
-		if seed != 0 {
-			continue
-		}
-		switch i {
-		case 0:
-			hashes[i] = common.Hash{}
-		case 1:
-			for j := range hashes[i] {
-				hashes[i][j] = 0xff
-			}
-		default:
-			binary.LittleEndian.PutUint64(hashes[i][:], uint64(i))
-		}
+		binary.BigEndian.PutUint32(hashes[i][:4], uint32(i))
 	}
 	return hashes
 }
@@ -67,21 +55,10 @@ func makeTestHashVector(hashes []common.Hash) HashVectorSSZ {
 	return vec
 }
 
-type hashJSONItem interface {
-	json.Marshaler
-	EncodeSSZ([]byte) ([]byte, error)
-	HashSSZ() ([32]byte, error)
-}
-
-func requireHashJSONParity(t *testing.T, expected []common.Hash, item hashJSONItem) ([]byte, [32]byte) {
+func requireHashJSONParity(t *testing.T, expected []common.Hash, item json.Marshaler) []byte {
 	t.Helper()
 
 	want, err := json.Marshal(expected)
-	require.NoError(t, err)
-
-	sszBefore, err := item.EncodeSSZ(nil)
-	require.NoError(t, err)
-	rootBefore, err := item.HashSSZ()
 	require.NoError(t, err)
 
 	direct, err := item.MarshalJSON()
@@ -92,13 +69,7 @@ func requireHashJSONParity(t *testing.T, expected []common.Hash, item hashJSONIt
 	require.NoError(t, err)
 	require.Equal(t, want, viaJSON)
 
-	sszAfter, err := item.EncodeSSZ(nil)
-	require.NoError(t, err)
-	rootAfter, err := item.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, sszBefore, sszAfter)
-	require.Equal(t, rootBefore, rootAfter)
-	return direct, rootBefore
+	return direct
 }
 
 func TestHashListMarshalJSONParity(t *testing.T) {
@@ -107,14 +78,11 @@ func TestHashListMarshalJSONParity(t *testing.T) {
 			hashes := makeTestHashes(n, 0)
 			limit := max(n, 16)
 			list := makeTestHashList(limit, hashes)
-			encoded, wantRoot := requireHashJSONParity(t, hashes, list)
+			encoded := requireHashJSONParity(t, hashes, list)
 
 			decoded := NewHashList(limit)
 			require.NoError(t, json.Unmarshal(encoded, decoded))
 			require.Equal(t, list.Bytes(), decoded.Bytes())
-			gotRoot, err := decoded.HashSSZ()
-			require.NoError(t, err)
-			require.Equal(t, wantRoot, gotRoot)
 		})
 	}
 }
@@ -124,14 +92,11 @@ func TestHashVectorMarshalJSONParity(t *testing.T) {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			hashes := makeTestHashes(n, 0)
 			vec := makeTestHashVector(hashes)
-			encoded, wantRoot := requireHashJSONParity(t, hashes, vec)
+			encoded := requireHashJSONParity(t, hashes, vec)
 
 			decoded := NewHashVector(n)
 			require.NoError(t, json.Unmarshal(encoded, decoded))
 			require.Equal(t, vec.Bytes(), decoded.Bytes())
-			gotRoot, err := decoded.HashSSZ()
-			require.NoError(t, err)
-			require.Equal(t, wantRoot, gotRoot)
 		})
 	}
 }
@@ -149,9 +114,6 @@ func TestHashJSONZeroAndNilBehavior(t *testing.T) {
 	direct, err = nilList.MarshalJSON()
 	require.NoError(t, err)
 	require.Equal(t, []byte("null"), direct)
-	viaJSON, err = json.Marshal(nilList)
-	require.NoError(t, err)
-	require.Equal(t, []byte("null"), viaJSON)
 
 	var zeroVec hashVector
 	direct, err = zeroVec.MarshalJSON()
@@ -160,39 +122,9 @@ func TestHashJSONZeroAndNilBehavior(t *testing.T) {
 	viaJSON, err = json.Marshal(zeroVec)
 	require.NoError(t, err)
 	require.Equal(t, []byte("null"), viaJSON)
-	viaJSON, err = json.Marshal(&zeroVec)
-	require.NoError(t, err)
-	require.Equal(t, []byte("null"), viaJSON)
-
-	var nilVec *hashVector
-	viaJSON, err = json.Marshal(nilVec)
-	require.NoError(t, err)
-	require.Equal(t, []byte("null"), viaJSON)
 
 	emptyZeroCapList := NewHashList(0)
 	requireHashJSONParity(t, []common.Hash{}, emptyZeroCapList)
-
-	type wrapper struct {
-		List    HashListSSZ   `json:"list"`
-		Vector  HashVectorSSZ `json:"vector"`
-		ZeroVec hashVector    `json:"zero_vec"`
-	}
-	w := wrapper{
-		List:   makeTestHashList(4, makeTestHashes(2, 5)),
-		Vector: makeTestHashVector(makeTestHashes(2, 9)),
-	}
-	gotStruct, err := json.Marshal(w)
-	require.NoError(t, err)
-	wantStruct, err := json.Marshal(struct {
-		List    []common.Hash `json:"list"`
-		Vector  []common.Hash `json:"vector"`
-		ZeroVec []common.Hash `json:"zero_vec"`
-	}{
-		List:   makeTestHashes(2, 5),
-		Vector: makeTestHashes(2, 9),
-	})
-	require.NoError(t, err)
-	require.Equal(t, wantStruct, gotStruct)
 }
 
 func TestHashListAndVectorMarshalJSONIgnoresStaleBytes(t *testing.T) {

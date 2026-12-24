@@ -22,58 +22,32 @@ import (
 	"testing"
 )
 
-func BenchmarkHashVectorMarshalJSON(b *testing.B) {
-	for _, n := range []int{17, 64, 8192, 65536} {
-		b.Run(fmt.Sprint(n), func(b *testing.B) {
-			vec := makeTestHashVector(makeTestHashes(n, 1))
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := vec.MarshalJSON(); err != nil {
-					b.Fatal(err)
+func BenchmarkHashJSON(b *testing.B) {
+	for _, n := range []int{0, 17, 64, 8192, 65536} {
+		hashes := makeTestHashes(n, 1)
+		for _, tc := range []struct {
+			name string
+			item json.Marshaler
+		}{
+			{"list", makeTestHashList(max(n, 16), hashes)},
+			{"vector", makeTestHashVector(hashes)},
+		} {
+			b.Run(fmt.Sprintf("%s/MarshalJSON/%d", tc.name, n), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := tc.item.MarshalJSON(); err != nil {
+						b.Fatal(err)
+					}
 				}
-			}
-		})
-	}
-}
-
-func BenchmarkHashVectorJSONMarshal(b *testing.B) {
-	for _, n := range []int{17, 64, 8192, 65536} {
-		b.Run(fmt.Sprint(n), func(b *testing.B) {
-			vec := makeTestHashVector(makeTestHashes(n, 1))
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := json.Marshal(vec); err != nil {
-					b.Fatal(err)
+			})
+			b.Run(fmt.Sprintf("%s/json.Marshal/%d", tc.name, n), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := json.Marshal(tc.item); err != nil {
+						b.Fatal(err)
+					}
 				}
-			}
-		})
-	}
-}
-
-func BenchmarkHashListMarshalJSON(b *testing.B) {
-	for _, n := range []int{0, 64, 8192} {
-		b.Run(fmt.Sprint(n), func(b *testing.B) {
-			list := makeTestHashList(max(n, 16), makeTestHashes(n, 1))
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := list.MarshalJSON(); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-func BenchmarkHashListJSONMarshal(b *testing.B) {
-	for _, n := range []int{64, 8192} {
-		b.Run(fmt.Sprint(n), func(b *testing.B) {
-			list := makeTestHashList(max(n, 16), makeTestHashes(n, 1))
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := json.Marshal(list); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
+			})
+		}
 	}
 }

@@ -51,11 +51,8 @@ func (h *hashList) MarshalJSON() ([]byte, error) {
 	if h == nil {
 		return []byte("null"), nil
 	}
-	if h.l == 0 {
-		return []byte("[]"), nil
-	}
 	used := h.Bytes()
-	out := make([]byte, 0, 1+h.l*(hexutil.QuotedLen(length.Hash)+1))
+	out := make([]byte, 0, 2+h.l*(hexutil.QuotedLen(length.Hash)+1))
 	out = append(out, '[')
 	for off := 0; off < len(used); off += length.Hash {
 		if off > 0 {

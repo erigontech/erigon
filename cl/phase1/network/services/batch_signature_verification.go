@@ -60,6 +60,7 @@ type AggregateVerificationData struct {
 	verified    []bls.Signature
 	result      chan error
 	waiterDone  <-chan struct{}
+	queuedAt    time.Time
 	claimErr    error
 	decided     atomic.Bool
 }
@@ -128,6 +129,7 @@ func (b *BatchSignatureVerifier) verifyAndWait(ctx context.Context, queue chan<-
 	data.result = make(chan error)
 	waiterDone := make(chan struct{})
 	data.waiterDone = waiterDone
+	data.queuedAt = time.Now()
 	defer close(waiterDone)
 	select {
 	case queue <- data:
@@ -218,6 +220,10 @@ func (b *BatchSignatureVerifier) start(incoming chan *AggregateVerificationData,
 	defer ticker.Stop()
 	aggregateVerificationData := make([]*AggregateVerificationData, 0, reservedSize)
 	for {
+		var tick <-chan time.Time
+		if len(aggregateVerificationData) > 0 {
+			tick = ticker.C
+		}
 		select {
 		case <-b.ctx.Done():
 			return
@@ -243,8 +249,8 @@ func (b *BatchSignatureVerifier) start(incoming chan *AggregateVerificationData,
 				// clear the slice
 				aggregateVerificationData = make([]*AggregateVerificationData, 0, reservedSize)
 			}
-		case <-ticker.C:
-			if len(aggregateVerificationData) == 0 {
+		case due := <-tick:
+			if due.Before(aggregateVerificationData[0].queuedAt) {
 				continue
 			}
 			if !b.processBatch(aggregateVerificationData, callbacks) {
