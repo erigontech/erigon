@@ -171,7 +171,7 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 	head := blocks[len(blocks)-1]
 	headRoot, err := head.Block.HashSSZ()
 	require.NoError(t, err)
-	rowlessRoot, err := blocks[0].Block.HashSSZ()
+	missingBlockRowRoot, err := blocks[0].Block.HashSSZ()
 	require.NoError(t, err)
 	orphanSlot := head.Block.Slot + 1
 	handler.enableMemoizedHeadState = true
@@ -194,7 +194,7 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 		return root
 	}
 	forkRoot, orphanRoot := writeFork(head.Block.Slot), writeFork(orphanSlot)
-	require.NoError(t, tx.Delete(kv.BeaconBlocks, dbutils.BlockBodyKey(blocks[0].Block.Slot, rowlessRoot)))
+	require.NoError(t, tx.Delete(kv.BeaconBlocks, dbutils.BlockBodyKey(blocks[0].Block.Slot, missingBlockRowRoot)))
 	require.NoError(t, tx.Commit())
 
 	type expectedHeader struct {
@@ -204,7 +204,7 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 	headAndFork := []expectedHeader{{Root: headRoot, Canonical: true}, {Root: forkRoot}}
 	slotQuery := func(slot uint64) string { return "?slot=" + strconv.FormatUint(slot, 10) }
 	headQuery := slotQuery(head.Block.Slot)
-	parentQuery := "&parent_root=0x" + common.Bytes2Hex(head.Block.ParentRoot[:])
+	parentQuery := "parent_root=0x" + common.Bytes2Hex(head.Block.ParentRoot[:])
 
 	check := func(t *testing.T, query string, expected []expectedHeader) {
 		recorder := get(t, handler, "/eth/v1/beacon/headers"+query)
@@ -224,9 +224,9 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 		{name: "slot with fork", query: headQuery, expected: headAndFork},
 		{name: "slot with only a non canonical block", query: slotQuery(orphanSlot), expected: []expectedHeader{{Root: orphanRoot}}},
 		{name: "empty slot", query: slotQuery(orphanSlot + 1), expected: []expectedHeader{}},
-		{name: "canonical block without a block row", query: slotQuery(blocks[0].Block.Slot), expected: []expectedHeader{{Root: rowlessRoot, Canonical: true}}},
-		{name: "slot and parent root", query: headQuery + parentQuery, expected: headAndFork},
-		{name: "parent root at another slot", query: slotQuery(orphanSlot) + parentQuery, expected: []expectedHeader{{Root: orphanRoot}}},
+		{name: "canonical block without a block row", query: slotQuery(blocks[0].Block.Slot), expected: []expectedHeader{{Root: missingBlockRowRoot, Canonical: true}}},
+		{name: "slot and parent root", query: headQuery + "&" + parentQuery, expected: headAndFork},
+		{name: "parent root at another slot", query: slotQuery(orphanSlot) + "&" + parentQuery, expected: []expectedHeader{{Root: orphanRoot}}},
 		{name: "head slot", expected: headAndFork},
 	} {
 		t.Run(tc.name, func(t *testing.T) { check(t, tc.query, tc.expected) })
@@ -238,12 +238,16 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 		}))
 		check(t, "", headAndFork)
 		check(t, headQuery, headAndFork)
+		check(t, headQuery+"&"+parentQuery, headAndFork)
+		check(t, "?"+parentQuery, append(headAndFork, expectedHeader{Root: orphanRoot}))
 
 		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 			return beacon_indicies.TruncateCanonicalChain(tx, head.Block.Slot)
 		}))
 		check(t, "", headAndFork)
 		check(t, headQuery, headAndFork)
+		check(t, headQuery+"&"+parentQuery, headAndFork)
+		check(t, "?"+parentQuery, append(headAndFork, expectedHeader{Root: orphanRoot}))
 	})
 
 	t.Run("head slot before block persistence", func(t *testing.T) {
