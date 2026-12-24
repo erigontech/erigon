@@ -302,6 +302,7 @@ const (
 	Erigon2OldMergeLimit  = 500_000
 	Erigon2MergeLimit     = 100_000
 	CaplinMergeLimit      = 10_000
+	CaplinStateMergeLimit = 1_000_000
 	Erigon2MinSegmentSize = 1_000
 )
 

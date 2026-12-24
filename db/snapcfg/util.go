@@ -516,10 +516,14 @@ func (c Cfg) MergeLimit(t snaptype.Enum, fromBlock uint64) uint64 {
 	// Caplin entries are skipped below and no core entry can match a caplin enum, so the
 	// scan is a no-op for these types — and IsFrozen calls this per segment opened.
 	if snaptype.IsCaplinType(t) {
-		if t == snaptype.CaplinEnums.BeaconBlocks {
+		switch {
+		case t == snaptype.CaplinEnums.BeaconBlocks:
 			return snaptype.Erigon2MergeLimit
+		case t >= snaptype.MinCaplinStateEnum:
+			return snaptype.CaplinStateMergeLimit
+		default:
+			return snaptype.CaplinMergeLimit
 		}
-		return snaptype.CaplinMergeLimit
 	}
 
 	hasType := t == snaptype.MinCoreEnum
@@ -573,13 +577,17 @@ func MergeLimitFromCfg(cfg *Cfg, snapType snaptype.Enum, fromBlock uint64) uint6
 	return cfg.MergeLimit(snapType, fromBlock)
 }
 
-var oldMergeSteps = append([]uint64{snaptype.Erigon2OldMergeLimit}, snaptype.MergeSteps...)
+var (
+	oldMergeSteps         = append([]uint64{snaptype.Erigon2OldMergeLimit}, snaptype.MergeSteps...)
+	caplinStateMergeSteps = append([]uint64{snaptype.CaplinStateMergeLimit}, snaptype.MergeSteps...)
+)
 
 func MergeStepsFromCfg(cfg *Cfg, snapType snaptype.Enum, fromBlock uint64) []uint64 {
-	mergeLimit := MergeLimitFromCfg(cfg, snapType, fromBlock)
-
-	if mergeLimit == snaptype.Erigon2OldMergeLimit {
+	switch MergeLimitFromCfg(cfg, snapType, fromBlock) {
+	case snaptype.Erigon2OldMergeLimit:
 		return oldMergeSteps
+	case snaptype.CaplinStateMergeLimit:
+		return caplinStateMergeSteps
 	}
 
 	return snaptype.MergeSteps

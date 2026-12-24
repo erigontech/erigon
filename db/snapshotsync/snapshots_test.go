@@ -249,6 +249,73 @@ func TestFindMergeRange(t *testing.T) {
 	}
 }
 
+func TestFindMergeRangeCaplinState(t *testing.T) {
+	merger := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, nil)
+	files := func(from, to, width uint64) (ranges Ranges) {
+		for ; from < to; from += width {
+			ranges = append(ranges, NewRange(from, from+width))
+		}
+		return ranges
+	}
+	targets := func(ranges Ranges) Ranges {
+		return merger.FindMergeRanges(ranges, snaptype.ValidatorBalance.Enum())
+	}
+	for _, tc := range []struct {
+		name          string
+		ranges        Ranges
+		expectTargets Ranges
+	}{
+		{
+			name:          "ten 10k files",
+			ranges:        files(0, 100_000, 10_000),
+			expectTargets: Ranges{NewRange(0, 100_000)},
+		},
+		{
+			name:          "two 50k files",
+			ranges:        files(0, 100_000, 50_000),
+			expectTargets: Ranges{NewRange(0, 100_000)},
+		},
+		{
+			name:          "an odd 50k file and five 10k files",
+			ranges:        slices.Concat(files(15_800_000, 15_850_000, 50_000), files(15_850_000, 15_900_000, 10_000)),
+			expectTargets: Ranges{NewRange(15_800_000, 15_900_000)},
+		},
+		{
+			name:          "nine 100k, nine 10k and ten 1k files",
+			ranges:        slices.Concat(files(0, 900_000, 100_000), files(900_000, 990_000, 10_000), files(990_000, 1_000_000, 1_000)),
+			expectTargets: Ranges{NewRange(0, 1_000_000)},
+		},
+		{
+			name:          "ten 1k files",
+			ranges:        files(0, 10_000, 1_000),
+			expectTargets: Ranges{NewRange(0, 10_000)},
+		},
+		{
+			name:          "50k files up to 1m",
+			ranges:        files(0, 1_000_000, 50_000),
+			expectTargets: Ranges{NewRange(0, 1_000_000)},
+		},
+		{
+			name:          "a 1m file is final",
+			ranges:        slices.Concat(files(0, 1_000_000, 1_000_000), files(1_000_000, 2_000_000, 100_000)),
+			expectTargets: Ranges{NewRange(1_000_000, 2_000_000)},
+		},
+		{
+			name:   "a wide published file that ends off the 1m grid",
+			ranges: slices.Concat(Ranges{NewRange(0, 10_500_000)}, files(10_500_000, 12_000_000, 50_000)),
+			expectTargets: append(files(10_500_000, 11_000_000, 100_000),
+				NewRange(11_000_000, 12_000_000)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expectTargets.String(), targets(tc.ranges).String())
+		})
+	}
+	t.Run("a 50k file is not cut into a 10k target", func(t *testing.T) {
+		require.NotContains(t, targets(files(15_600_000, 15_850_000, 50_000)), NewRange(15_840_000, 15_850_000))
+	})
+}
+
 func TestMergeSnapshots(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
