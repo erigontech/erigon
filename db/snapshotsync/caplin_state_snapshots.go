@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -542,6 +543,14 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 	f, _, ok := snaptype.ParseFileName(snapDir, segName)
 	if !ok || f.Type == nil {
 		return fmt.Errorf("invalid caplin state snapshot filename %q", segName)
+	}
+	exists, err := dir.FileExist(f.Path)
+	if err != nil {
+		return err
+	}
+	if exists {
+		logger.Warn("[Caplin] state segment exists, not dumping over it, building its index", "file", segName)
+		return simpleIdx(ctx, f, salt, nil, tmpDir, &background.Progress{}, lvl, logger)
 	}
 
 	compressCfg := seg.DefaultCfg

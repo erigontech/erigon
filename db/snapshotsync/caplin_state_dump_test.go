@@ -17,9 +17,26 @@
 package snapshotsync
 
 import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	dir2 "github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/execution/chain/networkname"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func firstJobFrom(jobs []caplinStateDumpJob, name string) (uint64, bool) {
@@ -124,4 +141,71 @@ func TestMissingRanges(t *testing.T) {
 	require.Equal(t, []Range{{from: 70, to: 100}}, missingRanges([]Range{{from: 0, to: 70}}, 100), "trailing tail")
 	require.Equal(t, []Range{{from: 50, to: 60}}, missingRanges([]Range{{from: 0, to: 50}, {from: 60, to: 100}}, 100), "interior gap only")
 	require.Equal(t, []Range(nil), missingRanges([]Range{{from: 0, to: 200}}, 100), "coverage beyond toSlot → nothing missing")
+}
+
+func segmentNonEmptyWords(t *testing.T, path string) map[uint64]string {
+	t.Helper()
+	d, err := seg.NewDecompressor(path)
+	require.NoError(t, err)
+	defer d.Close()
+	words := map[uint64]string{}
+	g := d.MakeGetter()
+	for i := uint64(0); g.HasNext(); i++ {
+		if w, _ := g.Next(nil); len(w) > 0 {
+			words[i] = string(w)
+		}
+	}
+	return words
+}
+
+func TestDumpCaplinStateKeepsSegmentWithoutIndex(t *testing.T) {
+	const blocksPerFile = uint64(1000)
+	words := map[uint64]string{0: "first", 500: "middle", 999: "last"}
+	for _, table := range []string{kv.BalancesDump, kv.StateEvents} {
+		for _, rowsPruned := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/rowsPruned=%t", table, rowsPruned), func(t *testing.T) {
+				ctx, logger := context.Background(), log.New()
+				dirs := datadir.New(t.TempDir())
+				db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+				require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+					for slot, word := range words {
+						if err := tx.Put(table, base_encoding.Encode64ToBytes4(slot), []byte(word)); err != nil {
+							return err
+						}
+					}
+					return nil
+				}))
+				openAndDump := func() *CaplinStateSnapshots {
+					snTypes := MakeCaplinStateSnapshotsTypes(db, &clparams.MainnetBeaconConfig)
+					snTypes.KeyValueGetters = map[string]KeyValueGetter{table: snTypes.KeyValueGetters[table]}
+					s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, snTypes, logger)
+					t.Cleanup(s.Close)
+					require.NoError(t, s.OpenFolder())
+					require.NoError(t, s.DumpCaplinState(ctx, blocksPerFile, blocksPerFile, 0, dirs, 1, log.LvlDebug, logger))
+					require.NoError(t, s.OpenFolder())
+					return s
+				}
+				segName, err := caplinStateFileName(table, 0, blocksPerFile)
+				require.NoError(t, err)
+				segPath := filepath.Join(dirs.SnapCaplin, segName)
+				require.NoError(t, os.WriteFile(segPath+".123.tmp", []byte("partial"), 0o644))
+
+				openAndDump().Close()
+				require.Equal(t, words, segmentNonEmptyWords(t, segPath))
+
+				require.NoError(t, dir2.RemoveFile(strings.TrimSuffix(segPath, ".seg")+".idx"))
+				if rowsPruned {
+					require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(table) }))
+				}
+
+				s := openAndDump()
+				require.Equal(t, words, segmentNonEmptyWords(t, segPath))
+				for slot, word := range words {
+					got, err := s.Get(table, slot)
+					require.NoError(t, err)
+					require.Equal(t, word, string(got), "slot %d is not served from the segment", slot)
+				}
+			})
+		}
+	}
 }
