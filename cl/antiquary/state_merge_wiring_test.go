@@ -279,9 +279,8 @@ func TestLoopIndexesAStateSegmentLeftWithoutItsIndex(t *testing.T) {
 
 	a, cancel, done := startStateLoop(t, dirs, log.New())
 	require.Eventually(t, func() bool {
-		_, err := os.Stat(idxPath)
-		return err == nil
-	}, 10*time.Second, 10*time.Millisecond, "the merged segment must be indexed at startup")
+		return stateFileRanges(t, a.stateSn, kv.BlockRoot) == stepRanges(100_000, 100_000)
+	}, 10*time.Second, 10*time.Millisecond, "the merged segment must be indexed and visible at startup")
 	cancel()
 	if err := <-done; err != nil {
 		require.ErrorIs(t, err, context.Canceled)
@@ -306,14 +305,16 @@ func TestLoopRunsOnWhenAStateIndexCannotBeBuilt(t *testing.T) {
 
 	_, cancel, done := startStateLoop(t, dirs, logger)
 	timeout := time.After(10 * time.Second)
-	for failed := false; !failed; {
-		select {
-		case r := <-records:
-			failed = r.Msg == "[Antiquary] Failed to index state segments"
-		case err := <-done:
-			require.FailNow(t, "the loop must run on", "%v", err)
-		case <-timeout:
-			require.FailNow(t, "the failed index build was not reported")
+	for _, msg := range []string{"[Antiquary] Failed to index state segments", "[Antiquary] Restarting Caplin"} {
+		for seen := false; !seen; {
+			select {
+			case r := <-records:
+				seen = r.Msg == msg
+			case err := <-done:
+				require.FailNow(t, "the loop must run on", "%v", err)
+			case <-timeout:
+				require.FailNow(t, "missing log record", msg)
+			}
 		}
 	}
 	cancel()
