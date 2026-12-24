@@ -373,7 +373,7 @@ func TestKeyedAccountVerification(t *testing.T) {
 			}
 			_, left, err := evm.ExecuteTransactionFrame()
 			require.ErrorIs(t, err, tc.wantErr)
-			// An EIP-7702 delegation runs the empty code at the default account, which approves nothing.
+			// An EIP-7702 delegation runs the empty code at the default account, which does not call APPROVE.
 			require.Equal(t, tc.wantErr == nil && tc.code == nil, ctx.SenderApproved)
 			if errors.Is(tc.wantErr, vm.ErrOutOfGas) {
 				require.Zero(t, left)
@@ -1099,7 +1099,7 @@ func TestFrameTransactionContractApproval(t *testing.T) {
 func TestFrameApproveHaltsInStaticCallOutsideVerify(t *testing.T) {
 	t.Parallel()
 	const innerGas = 5_000
-	// With calldata the code approves; without, it calls itself with STATICCALL.
+	// With calldata the code calls APPROVE; without, it calls itself with STATICCALL.
 	code := program.New().Op(vm.CALLDATASIZE)
 	approveJump := code.Size()
 	code.Push(0).Op(vm.JUMPI).
