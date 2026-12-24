@@ -25,15 +25,22 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"net/netip"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/mclock"
 	"github.com/erigontech/erigon/common/testlog"
 	"github.com/erigontech/erigon/p2p/enode"
+	"github.com/erigontech/erigon/p2p/enr"
 	"github.com/erigontech/erigon/p2p/netutil"
 )
 
@@ -303,6 +310,321 @@ func TestDialSchedRemoveStatic(t *testing.T) {
 	})
 }
 
+// This test checks that adding a static node again with a changed record moves the
+// following dials to the new endpoint.
+func TestDialSchedStaticReAdd(t *testing.T) {
+	t.Parallel()
+
+	var (
+		key      = &newkey().PublicKey
+		id       = enode.PubkeyToIDV4(key)
+		noAddr   = newNode(id, "")
+		noPort   = newNode(id, "127.0.0.1:0")
+		old      = newNode(id, "127.0.0.1:30303")
+		moved    = newNode(id, "127.0.0.2:30303")
+		newPort  = newNode(id, "127.0.0.1:30304")
+		found    = newNode(id, "127.0.0.3:30303")
+		host     = func(ip net.IP) *enode.Node { return enode.NewV4(key, ip, 30303, 30303).WithHostname("node.example") }
+		oldHost  = host(net.IP{127, 0, 0, 1})
+		newHost  = host(net.IP{127, 0, 0, 2})
+		add      = func(n *enode.Node) func(*dialScheduler) { return func(d *dialScheduler) { d.addStatic(n) } }
+		dials    = func(n *enode.Node) []*enode.Node { return []*enode.Node{n} }
+		resolves = func(n *enode.Node) map[enode.ID]*enode.Node { return map[enode.ID]*enode.Node{id: n} }
+		ids      = []enode.ID{id}
+	)
+	// A round takes 16s, so the dial history blocks a node for the two rounds after its dial.
+	tests := []struct {
+		name   string
+		rounds []dialTestRound
+	}{
+		{"after failed dial", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(moved)},
+			{wantNewDials: dials(moved)},
+		}},
+		{"only port changed", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(newPort)},
+			{wantNewDials: dials(newPort)},
+		}},
+		{"only IP behind the hostname changed", []dialTestRound{
+			{update: add(oldHost), wantNewDials: dials(oldHost)},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(newHost)},
+			{wantNewDials: dials(newHost)},
+		}},
+		{"while dialing", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{update: add(moved)},
+			{failed: ids, wantResolves: resolves(found), wantNewDials: dials(found)},
+			{failed: ids, wantNewDials: dials(moved)},
+		}},
+		{"while connected", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{succeeded: ids},
+			{update: add(moved)},
+			{},
+			{peersRemoved: ids, wantNewDials: dials(moved)},
+		}},
+		{"endpoint was missing a port", []dialTestRound{
+			{update: add(noPort)},
+			{update: add(old), wantNewDials: dials(old)},
+		}},
+		{"unchanged record keeps resolved endpoint", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{failed: ids, wantResolves: resolves(found), wantNewDials: dials(found)},
+			{failed: ids, update: add(newNode(id, "127.0.0.1:30303"))},
+			{wantNewDials: dials(found)},
+		}},
+		{"unchanged record with hostname keeps resolved endpoint", []dialTestRound{
+			{update: add(oldHost), wantNewDials: dials(oldHost)},
+			{failed: ids, wantResolves: resolves(found), wantNewDials: dials(found)},
+			{failed: ids, update: add(host(net.IP{127, 0, 0, 1}))},
+			{wantNewDials: dials(found)},
+		}},
+		{"record without address keeps known endpoint", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(noAddr)},
+			{wantNewDials: dials(old)},
+		}},
+		{"record without port keeps known endpoint", []dialTestRound{
+			{update: add(old), wantNewDials: dials(old)},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(noPort)},
+			{wantNewDials: dials(old)},
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			runDialTest(t, dialConfig{maxActiveDials: 1, maxDialPeers: 1}, test.rounds)
+		})
+	}
+}
+
+// This test checks that a static node keeps its endpoint when it is added again with one
+// that netRestrict forbids.
+func TestDialSchedStaticReAddNetRestrict(t *testing.T) {
+	t.Parallel()
+
+	id := uintID(0x01)
+	allowed, forbidden := newNode(id, "127.0.2.1:30303"), newNode(id, "127.0.0.1:30303")
+	config := dialConfig{
+		netRestrict:    new(netutil.Netlist),
+		maxActiveDials: 1,
+		maxDialPeers:   1,
+	}
+	config.netRestrict.Add("127.0.2.0/24")
+	runDialTest(t, config, []dialTestRound{
+		{
+			update:       func(d *dialScheduler) { d.addStatic(allowed) },
+			wantNewDials: []*enode.Node{allowed},
+		},
+		{
+			failed:       []enode.ID{id},
+			wantResolves: map[enode.ID]*enode.Node{id: nil},
+		},
+		{
+			update: func(d *dialScheduler) { d.addStatic(forbidden) },
+		},
+		{
+			wantNewDials: []*enode.Node{allowed},
+		},
+	})
+}
+
+// This test checks that inbound connections and dials use the same record of a static
+// node after it is added again.
+func TestDialSchedLookupStaticAfterReAdd(t *testing.T) {
+	t.Parallel()
+
+	key := &newkey().PublicKey
+	id := enode.PubkeyToIDV4(key)
+	known := enode.NewV4(key, net.IP{127, 0, 2, 1}, 30303, 30303).WithHostname("node.example")
+	newIP := enode.NewV4(key, net.IP{127, 0, 2, 2}, 30303, 30303).WithHostname("node.example")
+	var mappedRecord enr.Record
+	mappedRecord.Set(enr.IPv6(net.ParseIP("127.0.2.2").To16()))
+	mappedRecord.Set(enr.TCP(30303))
+	mapped := enode.SignNull(&mappedRecord, id)
+	config := dialConfig{netRestrict: new(netutil.Netlist), dialer: newDialTestDialer()}
+	config.netRestrict.Add("127.0.2.0/24")
+	for name, test := range map[string]struct{ added, want *enode.Node }{
+		"moved":       {newNode(id, "127.0.2.2:30303"), newNode(id, "127.0.2.2:30303")},
+		"same host":   {newIP, newIP},
+		"mapped IPv4": {mapped, mapped},
+		"no address":  {newNode(id, ""), known},
+		"no port":     {newNode(id, "127.0.2.2:0"), known},
+		"forbidden":   {newNode(id, "127.0.0.1:30303"), known},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := newDialScheduler(config, newDialTestIterator(), nil, 66)
+			defer d.stop()
+
+			d.addStatic(known)
+			d.addStatic(test.added)
+			require.Equal(t, test.want, d.lookupStatic(id))
+		})
+	}
+}
+
+// This test checks that addStatic and removeStatic hold the lock until the dial loop has
+// the node, so that concurrent calls reach staticByID and the dial loop in the same order.
+func TestDialSchedStaticLockHeldDuringSend(t *testing.T) {
+	t.Parallel()
+
+	node := newNode(uintID(0x01), "127.0.0.1:30303")
+	for name, test := range map[string]struct {
+		call          func(*dialScheduler, *enode.Node)
+		before, after *enode.Node
+	}{
+		"add":    {(*dialScheduler).addStatic, nil, node},
+		"remove": {(*dialScheduler).removeStatic, node, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ch := make(chan *enode.Node)
+				d := &dialScheduler{
+					ctx:         t.Context(),
+					addStaticCh: ch,
+					remStaticCh: ch,
+					staticByID:  map[enode.ID]*enode.Node{node.ID(): test.before},
+				}
+				go test.call(d, node)
+				synctest.Wait()
+				if d.staticByIDMu.TryRLock() {
+					d.staticByIDMu.RUnlock()
+					t.Fatal("lock is not held while the dial loop does not have the node")
+				}
+				require.Equal(t, node, <-ch)
+				synctest.Wait()
+				require.Equal(t, test.after, d.lookupStatic(node.ID()))
+			})
+		})
+	}
+}
+
+func TestDialSchedStaticDNS(t *testing.T) {
+	t.Parallel()
+
+	var (
+		key        = &newkey().PublicKey
+		id         = enode.PubkeyToIDV4(key)
+		host       = func(name string) *enode.Node { return enode.NewV4(key, nil, 30303, 30303).WithHostname(name) }
+		configured = host("node.example")
+		renamed    = host("new.example")
+		byIP       = newNode(id, "127.0.0.9:30303")
+		withBoth   = newNode(id, "127.0.0.1:30303").WithHostname("node.example")
+		found      = newNode(id, "127.0.0.3:30303")
+		add        = func(n *enode.Node) func(*dialScheduler) { return func(d *dialScheduler) { d.addStatic(n) } }
+		dials      = func(n *enode.Node, ip string) []*enode.Node { return []*enode.Node{withIP(n, ip)} }
+		resolves   = func(n *enode.Node) map[enode.ID]*enode.Node { return map[enode.ID]*enode.Node{id: n} }
+		ids        = []enode.ID{id}
+	)
+	local := new(netutil.Netlist)
+	local.Add("127.0.2.0/24")
+	private := new(netutil.Netlist)
+	private.Add("10.0.0.0/8")
+	tests := []struct {
+		name        string
+		netRestrict *netutil.Netlist
+		answers     []string
+		rounds      []dialTestRound
+	}{
+		{"new address is used for the next dial", nil, []string{"127.0.0.1", "127.0.0.2"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(nil)},
+			{},
+			{wantNewDials: dials(configured, "127.0.0.2")},
+		}},
+		{"failed lookup keeps the last address", nil, []string{"127.0.0.1", ""}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(nil)},
+			{},
+			{wantNewDials: dials(configured, "127.0.0.1")},
+		}},
+		{"first lookup fails", nil, []string{"", "127.0.0.1"}, []dialTestRound{
+			{update: add(configured), wantResolves: resolves(configured)},
+			{},
+			{},
+			{wantNewDials: dials(configured, "127.0.0.1")},
+		}},
+		{"discovery result does not stop the lookups", nil, []string{"127.0.0.1", "127.0.0.2"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(found), wantNewDials: []*enode.Node{found}},
+			{failed: ids},
+			{wantNewDials: dials(configured, "127.0.0.2")},
+		}},
+		{"known by IP, added again by name", nil, []string{"127.0.0.1"}, []dialTestRound{
+			{update: add(byIP), wantNewDials: []*enode.Node{byIP}},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(configured)},
+			{wantNewDials: dials(configured, "127.0.0.1")},
+		}},
+		{"added again by a new name", nil, []string{"127.0.0.1", "127.0.0.2"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(renamed)},
+			{wantNewDials: dials(renamed, "127.0.0.2")},
+		}},
+		{"node with a name and an IP is not looked up", nil, nil, []dialTestRound{
+			{update: add(withBoth), wantNewDials: []*enode.Node{withBoth}},
+		}},
+		{"address outside netrestrict is not dialed", local, []string{"127.0.0.1", "127.0.2.1"}, []dialTestRound{
+			{update: add(configured), wantResolves: resolves(nil)},
+			{},
+			{},
+			{wantNewDials: dials(configured, "127.0.2.1")},
+		}},
+		{"allowed address of the answer is dialed", private, []string{"2001:4860:4860::8888 10.0.0.1"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "10.0.0.1")},
+		}},
+		{"IPv4 address in IPv6 form is dialed as IPv4", local, []string{"::ffff:127.0.2.1"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.2.1")},
+		}},
+		{"unspecified address does not replace the last address", nil, []string{"127.0.0.1", "0.0.0.0"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(nil)},
+			{},
+			{wantNewDials: dials(configured, "127.0.0.1")},
+		}},
+		{"unspecified address of the answer is skipped", nil, []string{"0.0.0.0 127.0.0.5"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.5")},
+		}},
+		{"multicast address does not replace the last address", nil, []string{"127.0.0.1", "224.0.0.1"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(nil)},
+			{},
+			{wantNewDials: dials(configured, "127.0.0.1")},
+		}},
+		{"multicast address of the answer is skipped", nil, []string{"224.0.0.1 127.0.0.5"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.5")},
+		}},
+		{"discovery result outside netrestrict is not kept", local, []string{"127.0.2.1", "127.0.2.2"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.2.1")},
+			{failed: ids, wantResolves: resolves(found)},
+			{},
+			{wantNewDials: dials(configured, "127.0.2.2")},
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			config := dialConfig{
+				maxActiveDials: 1,
+				maxDialPeers:   1,
+				netRestrict:    test.netRestrict,
+				lookupIP:       dialTestLookup(t, test.answers...),
+			}
+			runDialTest(t, config, test.rounds)
+		})
+	}
+}
+
 // This test checks that past dials are not retried for some time.
 func TestDialSchedHistory(t *testing.T) {
 	if testing.Short() {
@@ -466,6 +788,32 @@ func TestDialSchedPendingInbound(t *testing.T) {
 	})
 }
 
+func withIP(n *enode.Node, ip string) *enode.Node {
+	rec := n.Record()
+	rec.Set(enr.IPv4Addr(netip.MustParseAddr(ip)))
+	rec.SetSeq(n.Seq())
+	return enode.SignNull(rec, n.ID()).WithHostname(n.Hostname())
+}
+
+func dialTestLookup(t *testing.T, answers ...string) func(context.Context, string, string) ([]netip.Addr, error) {
+	return func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if len(answers) == 0 {
+			t.Errorf("unexpected DNS lookup of %q", host)
+			return nil, errors.New("unexpected")
+		}
+		answer := answers[0]
+		answers = answers[1:]
+		if answer == "" {
+			return nil, errors.New("no such host")
+		}
+		var ips []netip.Addr
+		for ip := range strings.FieldsSeq(answer) {
+			ips = append(ips, netip.MustParseAddr(ip))
+		}
+		return ips, nil
+	}
+}
+
 // -------
 // Code below here is the framework for the tests above.
 
@@ -551,6 +899,8 @@ func runDialTest(t *testing.T, config dialConfig, rounds []dialTestRound) {
 		if err := dialer.waitForDials(round.wantNewDials); err != nil {
 			t.Fatalf("round %d: %v", i, err)
 		}
+		require.Eventually(t, resolver.allCalled, 10*time.Second, time.Millisecond,
+			"round %d: missing calls to Resolve", i)
 		if !resolver.checkCalls() {
 			t.Fatalf("unexpected calls to Resolve: %v", resolver.calls)
 		}
@@ -724,6 +1074,19 @@ func (t *dialTestResolver) setAnswers(m map[enode.ID]*enode.Node) {
 
 	t.answers = m
 	t.calls = nil
+}
+
+// allCalled reports whether Resolve was called for every node that has an answer.
+func (t *dialTestResolver) allCalled() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	for id := range t.answers {
+		if !slices.Contains(t.calls, id) {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *dialTestResolver) checkCalls() bool {

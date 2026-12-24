@@ -347,3 +347,26 @@ func BenchmarkWitness(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkHashFeed(b *testing.B) {
+	b.Run("warm", func(b *testing.B) {
+		items := feedKeys(4096, 1)
+		b.ReportAllocs()
+		for b.Loop() {
+			hashFeed(items, 1)
+		}
+	})
+	// 64 feeds of distinct keys: more inputs than the keccak cache holds, so most hashes miss it.
+	b.Run("cold", func(b *testing.B) {
+		feeds := make([][]feedEntry, 64)
+		for i := range feeds {
+			feeds[i] = feedKeys(4096, int64(i+2))
+		}
+		b.ReportAllocs()
+		i := 0
+		for b.Loop() {
+			hashFeed(feeds[i%len(feeds)], 1)
+			i++
+		}
+	})
+}

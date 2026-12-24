@@ -37,12 +37,38 @@ func TestNewStateSetValidatorsBuildsPubkeyIndex(t *testing.T) {
 	beaconState.SetValidators(validators)
 
 	for index := range validators.Length() {
-		got, ok := beaconState.ValidatorIndexByPubkey(validators.Get(index).PublicKey())
+		got, ok := beaconState.ValidatorIndexByPubkey(validators.Get(index).PublicKeyBytes())
 		require.True(t, ok)
 		require.Equal(t, uint64(index), got)
 	}
-	_, ok := beaconState.ValidatorIndexByPubkey(activeValidatorWithIndex(100).PublicKey())
+	_, ok := beaconState.ValidatorIndexByPubkey(activeValidatorWithIndex(100).PublicKeyBytes())
 	require.False(t, ok)
+}
+
+func TestPubkeyIndexDistinguishesKeyLengths(t *testing.T) {
+	var key [48]byte
+	for i := range 32 {
+		key[i] = 0x41
+	}
+
+	pq := solid.NewValidatorWithKey(key[:32], common.Hash{}, 0, false, 0, 0, 0, 0)
+	pqValidators := solid.NewValidatorSetWithSize(16, solid.MaxValidatorSize)
+	pqValidators.Append(pq)
+	pqIndex := newPubkeyIndex(pqValidators)
+
+	got, ok := pqIndex.get(key[:32], pqValidators)
+	require.True(t, ok)
+	require.Zero(t, got)
+	_, ok = pqIndex.get(key[:], pqValidators)
+	require.False(t, ok, "a 48-byte key must not match a 32-byte key with the same prefix")
+
+	bls := solid.NewValidator()
+	bls.SetPublicKey(key)
+	blsValidators := solid.NewValidatorSet(16)
+	blsValidators.Append(bls)
+	blsIndex := newPubkeyIndex(blsValidators)
+	_, ok = blsIndex.get(key[:32], blsValidators)
+	require.False(t, ok, "a 32-byte key must not match a 48-byte key with the same prefix")
 }
 
 func TestPubkeyIndexFromBaseWithShorterRegistryHasNoDelta(t *testing.T) {
@@ -52,7 +78,7 @@ func TestPubkeyIndexFromBaseWithShorterRegistryHasNoDelta(t *testing.T) {
 	copied := pubkeyIndexFromBase(src, validators)
 
 	require.Empty(t, copied.delta)
-	got, ok := copied.get(activeValidatorWithIndex(2).PublicKey(), validators)
+	got, ok := copied.get(activeValidatorWithIndex(2).PublicKeyBytes(), validators)
 	require.True(t, ok)
 	require.Equal(t, uint64(1), got)
 }
@@ -64,21 +90,21 @@ func TestPubkeyIndexFromBaseHidesBaseEntriesPastTheValidators(t *testing.T) {
 	copied := pubkeyIndexFromBase(src, validators)
 
 	for _, index := range []uint64{4, 5} {
-		_, ok := copied.get(activeValidatorWithIndex(index).PublicKey(), validators)
+		_, ok := copied.get(activeValidatorWithIndex(index).PublicKeyBytes(), validators)
 		require.False(t, ok, "validator %d is past the copied registry", index)
 	}
-	got, ok := copied.get(activeValidatorWithIndex(3).PublicKey(), validators)
+	got, ok := copied.get(activeValidatorWithIndex(3).PublicKeyBytes(), validators)
 	require.True(t, ok)
 	require.Equal(t, uint64(2), got)
 
 	validators.Append(activeValidatorWithIndex(5))
 	validators.Append(activeValidatorWithIndex(9))
-	copied.add(activeValidatorWithIndex(5).PublicKey(), 3)
-	copied.add(activeValidatorWithIndex(9).PublicKey(), 4)
-	got, ok = copied.get(activeValidatorWithIndex(5).PublicKey(), validators)
+	copied.add(activeValidatorWithIndex(5).PublicKeyBytes(), 3)
+	copied.add(activeValidatorWithIndex(9).PublicKeyBytes(), 4)
+	got, ok = copied.get(activeValidatorWithIndex(5).PublicKeyBytes(), validators)
 	require.True(t, ok)
 	require.Equal(t, uint64(3), got)
-	got, ok = copied.get(activeValidatorWithIndex(9).PublicKey(), validators)
+	got, ok = copied.get(activeValidatorWithIndex(9).PublicKeyBytes(), validators)
 	require.True(t, ok)
 	require.Equal(t, uint64(4), got)
 }
@@ -90,7 +116,7 @@ func TestPubkeyIndexFromBaseLongerRegistryUsesDelta(t *testing.T) {
 	copied := pubkeyIndexFromBase(src, validators)
 
 	for index := uint64(1); index <= 5; index++ {
-		got, ok := copied.get(activeValidatorWithIndex(index).PublicKey(), validators)
+		got, ok := copied.get(activeValidatorWithIndex(index).PublicKeyBytes(), validators)
 		require.True(t, ok)
 		require.Equal(t, index-1, got)
 	}
@@ -104,22 +130,22 @@ func TestPubkeyIndexLimitSurvivesCopy(t *testing.T) {
 	newLimited := func() *CachingBeaconState {
 		limited := stateWithValidators(t, 1, 2, 3)
 		limited.publicKeyIndices = pubkeyIndexFromBase(full, limited.ValidatorSet())
-		require.NoError(t, limited.AddValidator(activeValidatorWithIndex(9), 32_000_000_000))
+		require.NoError(t, addValidator(limited, activeValidatorWithIndex(9), 32_000_000_000))
 		return limited
 	}
 	assertHidden := func(t *testing.T, copied *CachingBeaconState) {
 		t.Helper()
 		assertPubkeyIndexMatchesValidators(t, copied)
 		for _, index := range hidden {
-			got, ok := copied.ValidatorIndexByPubkey(activeValidatorWithIndex(index).PublicKey())
+			got, ok := copied.ValidatorIndexByPubkey(activeValidatorWithIndex(index).PublicKeyBytes())
 			require.False(t, ok, "validator %d is past the limit", index)
 			require.Zero(t, got)
 		}
-		got, ok := copied.ValidatorIndexByPubkey(activeValidatorWithIndex(9).PublicKey())
+		got, ok := copied.ValidatorIndexByPubkey(activeValidatorWithIndex(9).PublicKeyBytes())
 		require.True(t, ok)
 		require.Equal(t, uint64(3), got)
-		require.NoError(t, copied.AddValidator(activeValidatorWithIndex(5), 32_000_000_000))
-		got, ok = copied.ValidatorIndexByPubkey(activeValidatorWithIndex(5).PublicKey())
+		require.NoError(t, addValidator(copied, activeValidatorWithIndex(5), 32_000_000_000))
+		got, ok = copied.ValidatorIndexByPubkey(activeValidatorWithIndex(5).PublicKeyBytes())
 		require.True(t, ok)
 		require.Equal(t, uint64(4), got)
 	}
@@ -154,7 +180,7 @@ func TestPubkeyIndexSurvivesFuluToGloasUpgrade(t *testing.T) {
 	beaconState := New(&cfg)
 	beaconState.SetVersion(clparams.FuluVersion)
 	for i := uint64(1); i <= cfg.SlotsPerEpoch; i++ {
-		require.NoError(t, beaconState.AddValidator(activeValidatorWithIndex(i), 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, activeValidatorWithIndex(i), 32_000_000_000))
 	}
 	require.NoError(t, beaconState.InitBeaconState())
 
@@ -168,15 +194,15 @@ func TestGloasBuilderOnboardingUsesBaseAndDeltaPubkeyIndex(t *testing.T) {
 	clparams.ApplyMinimalPreset(&cfg)
 	beaconState := New(&cfg)
 	beaconState.SetVersion(clparams.GloasVersion)
-	require.NoError(t, beaconState.AddValidator(activeValidatorWithIndex(1), 32_000_000_000))
+	require.NoError(t, addValidator(beaconState, activeValidatorWithIndex(1), 32_000_000_000))
 	require.NoError(t, beaconState.InitBeaconState())
-	require.NoError(t, beaconState.AddValidator(activeValidatorWithIndex(2), 32_000_000_000))
+	require.NoError(t, addValidator(beaconState, activeValidatorWithIndex(2), 32_000_000_000))
 
 	credentials := common.Hash{byte(cfg.BuilderWithdrawalPrefix)}
 	pendingDeposits := solid.NewPendingDepositList(&cfg)
 	for _, index := range []uint64{1, 2, 3} {
 		pendingDeposits.Append(&solid.PendingDeposit{
-			PubKey:                activeValidatorWithIndex(index).PublicKey(),
+			PubKey:                common.Bytes48(activeValidatorWithIndex(index).PublicKeyBytes()),
 			WithdrawalCredentials: credentials,
 			Amount:                1,
 		})
@@ -186,8 +212,8 @@ func TestGloasBuilderOnboardingUsesBaseAndDeltaPubkeyIndex(t *testing.T) {
 	require.NoError(t, beaconState.onboardBuildersFromPendingDeposits())
 
 	require.Equal(t, 2, beaconState.GetPendingDeposits().Len())
-	require.Equal(t, common.Bytes48(activeValidatorWithIndex(1).PublicKey()), beaconState.GetPendingDeposits().Get(0).PubKey)
-	require.Equal(t, common.Bytes48(activeValidatorWithIndex(2).PublicKey()), beaconState.GetPendingDeposits().Get(1).PubKey)
+	require.Equal(t, common.Bytes48(activeValidatorWithIndex(1).PublicKeyBytes()), beaconState.GetPendingDeposits().Get(0).PubKey)
+	require.Equal(t, common.Bytes48(activeValidatorWithIndex(2).PublicKeyBytes()), beaconState.GetPendingDeposits().Get(1).PubKey)
 }
 
 func TestPubkeyIndexRandomOperations(t *testing.T) {
@@ -213,7 +239,7 @@ func TestPubkeyIndexRandomOperations(t *testing.T) {
 		beaconState := New(&cfg)
 		beaconState.SetVersion(clparams.AltairVersion)
 		for range count {
-			require.NoError(t, beaconState.AddValidator(newValidator(), 32_000_000_000))
+			require.NoError(t, addValidator(beaconState, newValidator(), 32_000_000_000))
 		}
 		require.NoError(t, beaconState.InitBeaconState())
 		return beaconState
@@ -224,9 +250,10 @@ func TestPubkeyIndexRandomOperations(t *testing.T) {
 		target := random.Intn(len(states))
 		switch random.Intn(10) {
 		case 0:
-			require.NoError(t, states[target].AddValidator(newValidator(), 32_000_000_000))
+			require.NoError(t, addValidator(states[target], newValidator(), 32_000_000_000))
 		case 1:
 			states[target].AppendValidator(newValidator())
+			resetListsToValidatorCount(states[target])
 		case 2:
 			source := random.Intn(len(states))
 			if source == target {
@@ -235,8 +262,10 @@ func TestPubkeyIndexRandomOperations(t *testing.T) {
 			require.NoError(t, states[source].CopyInto(states[target]))
 		case 3:
 			states[target].SetValidators(newValidatorSet(2))
+			resetListsToValidatorCount(states[target])
 		case 4:
 			states[target].SetValidatorSet(newValidatorSet(3))
+			resetListsToValidatorCount(states[target])
 		case 5:
 			if states[target].ValidatorLength() > 0 {
 				states[target].SetValidatorAtIndex(random.Intn(states[target].ValidatorLength()), newValidator())
@@ -283,7 +312,7 @@ func TestPubkeyIndexSharedBaseConcurrentMutation(t *testing.T) {
 		waitGroup.Go(func() {
 			for range 1_000 {
 				for index, validator := range registry {
-					got, ok := reader.ValidatorIndexByPubkey(validator.PublicKey())
+					got, ok := reader.ValidatorIndexByPubkey(validator.PublicKeyBytes())
 					if !ok || got != uint64(index) {
 						t.Errorf("lookup %d returned (%d, %v)", index, got, ok)
 						return
@@ -293,7 +322,7 @@ func TestPubkeyIndexSharedBaseConcurrentMutation(t *testing.T) {
 		})
 	}
 	for offset := range uint64(90) {
-		require.NoError(t, source.AddValidator(collidingValidator(offset/2+10, byte(offset%2)), 32_000_000_000))
+		require.NoError(t, addValidator(source, collidingValidator(offset/2+10, byte(offset%2)), 32_000_000_000))
 	}
 	require.NoError(t, source.InitBeaconState())
 	require.NoError(t, source.DecodeSSZ(encoded, int(source.Version())))
@@ -330,7 +359,7 @@ func stateWithValidators(t *testing.T, indices ...uint64) *CachingBeaconState {
 	beaconState := New(&clparams.MainnetBeaconConfig)
 	beaconState.SetVersion(clparams.AltairVersion)
 	for _, index := range indices {
-		require.NoError(t, beaconState.AddValidator(activeValidatorWithIndex(index), 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, activeValidatorWithIndex(index), 32_000_000_000))
 	}
 	require.NoError(t, beaconState.InitBeaconState())
 	return beaconState
@@ -340,11 +369,11 @@ func assertPubkeyIndexMatchesValidators(t *testing.T, beaconState *CachingBeacon
 	t.Helper()
 	want := pubkeyIndexFromValidators(beaconState)
 	for key, index := range want {
-		got, ok := beaconState.ValidatorIndexByPubkey(key)
+		got, ok := beaconState.ValidatorIndexByPubkey(key[:])
 		require.True(t, ok)
 		require.Equal(t, index, got)
 	}
-	_, ok := beaconState.ValidatorIndexByPubkey(activeValidatorWithIndex(math.MaxUint64).PublicKey())
+	_, ok := beaconState.ValidatorIndexByPubkey(activeValidatorWithIndex(math.MaxUint64).PublicKeyBytes())
 	require.False(t, ok)
 }
 
@@ -352,7 +381,7 @@ func assertPubkeyIndexMatchesUniverse(t *testing.T, beaconState *CachingBeaconSt
 	t.Helper()
 	want := pubkeyIndexFromValidators(beaconState)
 	for key := range universe {
-		got, ok := beaconState.ValidatorIndexByPubkey(key)
+		got, ok := beaconState.ValidatorIndexByPubkey(key[:])
 		wantIndex, wantOK := want[key]
 		require.Equal(t, wantOK, ok)
 		if wantOK {
@@ -364,7 +393,7 @@ func assertPubkeyIndexMatchesUniverse(t *testing.T, beaconState *CachingBeaconSt
 func pubkeyIndexFromValidators(beaconState *CachingBeaconState) map[[48]byte]uint64 {
 	want := make(map[[48]byte]uint64, beaconState.ValidatorLength())
 	beaconState.ForEachValidator(func(validator solid.ValidatorView, index, _ int) bool {
-		want[validator.PublicKey()] = uint64(index)
+		want[[48]byte(validator.PublicKeyBytes())] = uint64(index)
 		return true
 	})
 	return want
@@ -373,7 +402,7 @@ func pubkeyIndexFromValidators(beaconState *CachingBeaconState) map[[48]byte]uin
 func assertNoPubkeyIndexLookups(t *testing.T, beaconState *CachingBeaconState, universe map[[48]byte]struct{}) {
 	t.Helper()
 	for key := range universe {
-		_, ok := beaconState.ValidatorIndexByPubkey(key)
+		_, ok := beaconState.ValidatorIndexByPubkey(key[:])
 		require.False(t, ok)
 	}
 }
@@ -397,7 +426,7 @@ func TestPubkeyIndexFromBaseWithDuplicateKeysMatchesFreshIndex(t *testing.T) {
 			got := pubkeyIndexFromBase(newPubkeyIndex(validatorSet(tc.base...)), validators)
 
 			for index := range uint64(6) {
-				key := activeValidatorWithIndex(index).PublicKey()
+				key := activeValidatorWithIndex(index).PublicKeyBytes()
 				wantIndex, wantOK := want.get(key, validators)
 				gotIndex, gotOK := got.get(key, validators)
 				require.Equal(t, wantOK, gotOK, "validator %d", index)
@@ -442,7 +471,7 @@ func stateOf(t *testing.T, validators ...solid.Validator) *CachingBeaconState {
 	beaconState := New(&clparams.MainnetBeaconConfig)
 	beaconState.SetVersion(clparams.AltairVersion)
 	for _, validator := range validators {
-		require.NoError(t, beaconState.AddValidator(validator, 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, validator, 32_000_000_000))
 	}
 	require.NoError(t, beaconState.InitBeaconState())
 	return beaconState
@@ -450,14 +479,14 @@ func stateOf(t *testing.T, validators ...solid.Validator) *CachingBeaconState {
 
 func requireIndex(t *testing.T, beaconState *CachingBeaconState, validator solid.Validator, want uint64) {
 	t.Helper()
-	got, ok := beaconState.ValidatorIndexByPubkey(validator.PublicKey())
+	got, ok := beaconState.ValidatorIndexByPubkey(validator.PublicKeyBytes())
 	require.True(t, ok)
 	require.Equal(t, want, got)
 }
 
 func requireMiss(t *testing.T, beaconState *CachingBeaconState, key [48]byte) {
 	t.Helper()
-	got, ok := beaconState.ValidatorIndexByPubkey(key)
+	got, ok := beaconState.ValidatorIndexByPubkey(key[:])
 	require.False(t, ok)
 	require.Zero(t, got)
 }
@@ -483,14 +512,14 @@ func TestPubkeyIndexCollidedKeyPastLimitIsHidden(t *testing.T) {
 	requireIndex(t, beaconState, a, 0)
 	requireMiss(t, beaconState, b.PublicKey())
 
-	require.NoError(t, beaconState.AddValidator(b, 32_000_000_000))
+	require.NoError(t, addValidator(beaconState, b, 32_000_000_000))
 	requireIndex(t, beaconState, b, 1)
 }
 
 func TestPubkeyIndexDeltaKeyCollidingWithBase(t *testing.T) {
 	a, b := activeValidatorWithIndex(0), collidingValidator(0, 1)
 	beaconState := stateOf(t, a)
-	require.NoError(t, beaconState.AddValidator(b, 32_000_000_000))
+	require.NoError(t, addValidator(beaconState, b, 32_000_000_000))
 	requireIndex(t, beaconState, a, 0)
 	requireIndex(t, beaconState, b, 1)
 
@@ -599,7 +628,7 @@ func FuzzPubkeyIndexMatchesRegistry(f *testing.F) {
 		}
 		for _, key := range probes {
 			wantIndex, wantOK := want[key]
-			gotIndex, gotOK := beaconState.ValidatorIndexByPubkey(key)
+			gotIndex, gotOK := beaconState.ValidatorIndexByPubkey(key[:])
 			if wantOK != gotOK || wantIndex != gotIndex {
 				t.Fatalf("key %x: got (%d, %v), want (%d, %v)", key[:12], gotIndex, gotOK, wantIndex, wantOK)
 			}
@@ -620,7 +649,7 @@ func TestPubkeyIndexAliasMutationFailsClosed(t *testing.T) {
 	})
 	t.Run("delta", func(t *testing.T) {
 		beaconState := stateOf(t, a)
-		require.NoError(t, beaconState.AddValidator(b, 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, b, 32_000_000_000))
 		beaconState.ValidatorSet().Set(1, c)
 		requireMiss(t, beaconState, b.PublicKey())
 		requireIndex(t, beaconState, a, 0)
@@ -637,7 +666,7 @@ func TestPubkeyIndexAliasMutationFailsClosed(t *testing.T) {
 	})
 	t.Run("clear", func(t *testing.T) {
 		beaconState := stateOf(t, a)
-		require.NoError(t, beaconState.AddValidator(b, 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, b, 32_000_000_000))
 		beaconState.ValidatorSet().Clear()
 		requireMiss(t, beaconState, a.PublicKey())
 		requireMiss(t, beaconState, b.PublicKey())

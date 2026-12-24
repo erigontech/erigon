@@ -36,7 +36,7 @@ import (
 )
 
 func BenchmarkBodyRlp(b *testing.B) {
-	txns := makeBodyRlpTransactions(b)
+	txns := MakeBodyRlpTransactions(b)
 	for _, tc := range bodyRlpBenchmarkCases {
 		b.Run(tc.name, func(b *testing.B) {
 			fixture := tc.fixture(b, &types.Body{Transactions: txns}, tc.wrapped)
@@ -129,7 +129,7 @@ func newBodyRlpDBFixture(t testing.TB, body *types.Body, wrapped bool) bodyRlpBe
 	return bodyRlpBenchmarkFixture{blockReader: NewBlockReader(db.(HasBlockFiles).DebugBlockFiles()), tx: tx, height: blockHeight}
 }
 
-func makeBodyRlpTransactions(t testing.TB) types.Transactions {
+func MakeBodyRlpTransactions(t testing.TB) types.Transactions {
 	t.Helper()
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)

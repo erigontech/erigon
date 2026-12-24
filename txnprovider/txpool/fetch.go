@@ -742,6 +742,20 @@ func (f *Fetch) checkPooledTxnAnnouncement(pid *typesproto.H512, slot *TxnSlot) 
 	return nil
 }
 
+// requestedBlobTxn reports whether the peer was asked for hash and announced it as a blob txn, whose hash does not cover the sidecar.
+func (f *Fetch) requestedBlobTxn(hash []byte, sentryClient sentryproto.SentryClient, peerID *typesproto.H512) bool {
+	f.requestedLock.Lock()
+	r, ok := f.requested.Get(hash)
+	requested := ok && r.peer == fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(peerID)}
+	f.requestedLock.Unlock()
+	if !requested {
+		return false
+	}
+	k := announceKey(hash, peerHash(peerID))
+	info, ok := f.announcements.Get(k[:])
+	return ok && info.txnType == BlobTxnType
+}
+
 func (f *Fetch) penalizePeer(ctx context.Context, sentryClient sentryproto.SentryClient, peerID *typesproto.H512) {
 	if _, err := sentryClient.PenalizePeer(ctx, &sentryproto.PenalizePeerRequest{PeerId: peerID, Penalty: sentryproto.PenaltyKind_Kick}); err != nil {
 		f.logger.Debug("[txpool] penalize peer failed", "peer", peerID, "err", err)
@@ -1202,7 +1216,7 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 					if err != nil {
 						return fmt.Errorf("%w: %w", errInternalDB, err)
 					}
-					if known {
+					if known && !f.requestedBlobTxn(hash, sentryClient, req.PeerId) {
 						return ErrRejected
 					}
 					return nil

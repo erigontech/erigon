@@ -630,10 +630,19 @@ func (h *handler) handleCallMsg(ctx *callProc, msg *jsonrpcMessage, stream *json
 		if h.slowLogThreshold > 0 {
 			doSlowLog = h.isRpcMethodNeedsCheck(msg.Method)
 			if doSlowLog {
+				// msg may be backed by a reused request buffer, and Stop does not wait for a callback that already runs:
+				// the call returns only after the callback has copied what it logs.
+				copied := make(chan struct{})
 				slowTimer := time.AfterFunc(h.slowLogThreshold, func() {
-					h.log().Info("[rpc.slow] running", "method", msg.Method, "reqid", idForLog(msg.ID), "params", string(msg.Params))
+					method, id, params := msg.Method, idForLog(msg.ID).String(), string(msg.Params)
+					close(copied)
+					h.log().Info("[rpc.slow] running", "method", method, "reqid", id, "params", params)
 				})
-				defer slowTimer.Stop()
+				defer func() {
+					if !slowTimer.Stop() {
+						<-copied
+					}
+				}()
 			}
 		}
 
