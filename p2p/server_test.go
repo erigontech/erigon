@@ -951,7 +951,7 @@ func TestServerDuplicateStaticNodes(t *testing.T) {
 	require.NoError(t, dialer.waitForDials([]*enode.Node{first}))
 }
 
-func TestServerDNSOnlyDiscoveryReleasesUDP(t *testing.T) {
+func TestServerDNSOnlyDiscoveryWithoutUDP(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx
 	require.NoError(t, err)
 	target := l.(*net.TCPListener)
@@ -967,15 +967,11 @@ func TestServerDNSOnlyDiscoveryReleasesUDP(t *testing.T) {
 		Protocols:       []Protocol{{Name: "test", DialCandidates: enode.IterNodes([]*enode.Node{candidate})}},
 	}}
 	require.NoError(t, srv.TestStart(log.New()))
-	udpPort := srv.localnode.Node().UDP()
+	t.Cleanup(srv.Stop)
+	require.Zero(t, srv.localnode.Node().UDP(), "DNS-only discovery opened a UDP socket")
 
 	require.NoError(t, target.SetDeadline(time.Now().Add(10*time.Second)))
 	conn, err := target.Accept()
 	require.NoError(t, err, "the protocol dial candidate was not dialed")
 	conn.Close()
-
-	srv.Stop()
-	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: udpPort})
-	require.NoError(t, err, "the UDP socket is still open after Stop")
-	udp.Close()
 }
