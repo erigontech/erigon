@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -98,6 +99,19 @@ func stateDownloaderKeys(t *testing.T, dirs datadir.Dirs, table string) (keys []
 	return keys
 }
 
+func writeShortBlockRootFile(t *testing.T, dirs datadir.Dirs) {
+	t.Helper()
+	writeStateRanges(t, dirs, kv.BlockRoot, 9_999, 0, 9_999)
+	for _, ext := range []string{".seg", ".idx"} {
+		short := filepath.Join(dirs.SnapCaplin, "v1.1-000000-000009-"+kv.BlockRoot+ext)
+		require.NoError(t, os.Rename(short, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000010-"+kv.BlockRoot+ext)))
+	}
+}
+
+func firstMergedStateFile(dirs datadir.Dirs, table string) string {
+	return filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-"+table+".seg")
+}
+
 func TestMergeCaplinStateEqualsADirectDump(t *testing.T) {
 	dirs := newMergeTestDirs(t)
 	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 0, 50_000)
@@ -172,11 +186,7 @@ func TestMergeCaplinStateBuildsTheFinalTier(t *testing.T) {
 
 func TestMergeCaplinStateRefusesAShortInput(t *testing.T) {
 	dirs := newMergeTestDirs(t)
-	writeStateRanges(t, dirs, kv.BlockRoot, 9_999, 0, 9_999)
-	for _, name := range []string{"v1.1-000000-000009-" + kv.BlockRoot + ".seg", "v1.1-000000-000009-" + kv.BlockRoot + ".idx"} {
-		renamed := "v1.1-000000-000010-" + kv.BlockRoot + filepath.Ext(name)
-		require.NoError(t, os.Rename(filepath.Join(dirs.SnapCaplin, name), filepath.Join(dirs.SnapCaplin, renamed)))
-	}
+	writeShortBlockRootFile(t, dirs)
 	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 10_000, 100_000)
 	writeStateRanges(t, dirs, kv.BalancesDump, 10_000, 0, 100_000)
 	s := openMergeTestSnapshots(t, dirs)
@@ -185,9 +195,18 @@ func TestMergeCaplinStateRefusesAShortInput(t *testing.T) {
 	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
 	require.Equal(t, []Range{{from: 0, to: 100_000}}, s.visibleRangesForType(kv.BalancesDump), "the next table still merges")
 
-	err := s.MergeCaplinState(t.Context(), nil, nil)
-	require.ErrorContains(t, err, "v1.1-000000-000010-"+kv.BlockRoot+".seg holds 9999 words, want 10000")
+	records := make(chan *log.Record, 10_000)
+	s.logger.SetHandler(log.ChannelHandler(records))
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
 	require.Equal(t, before, stateFiles(t, dirs, kv.BlockRoot))
+	var reported []string
+	for len(records) > 0 {
+		if r := <-records; r.Msg == "[snapshots] caplin state range not merged" {
+			reported = append(reported, fmt.Sprint(r.Ctx...))
+		}
+	}
+	require.Len(t, reported, 1)
+	require.Contains(t, reported[0], "v1.1-000000-000010-"+kv.BlockRoot+".seg holds 9999 words, want 10000")
 }
 
 func TestMergeCaplinStateLeavesFilesAroundAGap(t *testing.T) {
@@ -276,4 +295,59 @@ func TestMergeCaplinStateInputsLeftByACrashAreRemoved(t *testing.T) {
 	require.ElementsMatch(t, inputKeys, deleted)
 	require.Len(t, stateFiles(t, dirs, kv.BlockRoot), 2)
 	requireStateRows(t, s, kv.BlockRoot, 0, 100_000, 1)
+}
+
+func TestMergeCaplinStateMakesOneAttemptPerCall(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BalancesDump, 10_000, 0, 100_000)
+	s := openMergeTestSnapshots(t, dirs)
+	rootOutput, dumpOutput := firstMergedStateFile(dirs, kv.BlockRoot), firstMergedStateFile(dirs, kv.BalancesDump)
+	var seeded []string
+	seedErr := errors.New("downloader unreachable")
+	onMerge := func(names []string) error {
+		seeded = append(seeded, names...)
+		return seedErr
+	}
+
+	require.ErrorIs(t, s.MergeCaplinState(t.Context(), onMerge, nil), seedErr)
+	require.Equal(t, []string{rootOutput}, seeded, "one build for one attempt")
+
+	require.ErrorIs(t, s.MergeCaplinState(t.Context(), onMerge, nil), seedErr)
+	require.Equal(t, []string{rootOutput, dumpOutput}, seeded, "the next attempt takes the next table")
+
+	require.ErrorIs(t, s.MergeCaplinState(t.Context(), onMerge, nil), seedErr)
+	require.Equal(t, []string{rootOutput, dumpOutput, rootOutput}, seeded, "the tables take turns")
+}
+
+func TestMergeCaplinStateReportsAFailedTableAndMovesOn(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BalancesDump, 10_000, 0, 100_000)
+	s := openMergeTestSnapshots(t, dirs)
+	seedErr := errors.New("cannot seed this table")
+	onMerge := func(names []string) error {
+		if names[0] == firstMergedStateFile(dirs, kv.BlockRoot) {
+			return seedErr
+		}
+		return nil
+	}
+
+	require.ErrorIs(t, s.MergeCaplinState(t.Context(), onMerge, nil), seedErr)
+	require.NoError(t, s.MergeCaplinState(t.Context(), onMerge, nil))
+	require.Equal(t, []Range{{from: 0, to: 100_000}}, s.visibleRangesForType(kv.BalancesDump))
+	require.ErrorIs(t, s.MergeCaplinState(t.Context(), onMerge, nil), seedErr)
+}
+
+func TestMergeCaplinStateTakesTheFirstRangeThatPasses(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeShortBlockRootFile(t, dirs)
+	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 10_000, 200_000)
+	s := openMergeTestSnapshots(t, dirs)
+
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+
+	ranges := s.visibleRangesForType(kv.BlockRoot)
+	require.Len(t, ranges, 11)
+	require.Equal(t, Range{from: 100_000, to: 200_000}, ranges[10])
 }

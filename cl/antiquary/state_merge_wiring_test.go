@@ -196,16 +196,16 @@ func TestIncrementBeaconStateKeepsItsStateWhenAStateMergeFails(t *testing.T) {
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 
 	require.NotNil(t, a.currentState, "a failed merge must not drop the replayed state")
-	require.Contains(t, d.seeded, output)
+	require.Equal(t, []string{output}, d.seeded, "one build for one attempt")
 	require.NoFileExists(t, output)
 	require.Equal(t, stepRanges(100_000, 10_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
-	firstAttempt := len(d.seeded)
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
-	require.Len(t, d.seeded, firstAttempt, "the next pass must skip the merge")
+	require.Len(t, d.seeded, 1, "the next pass must skip the merge")
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
-	require.Len(t, d.seeded, 2*firstAttempt, "the pass after the skipped one retries")
+	require.Equal(t, []string{output, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BalancesDump.seg")}, d.seeded,
+		"the pass after the skipped one tries the next table")
 }
 
 func TestIncrementBeaconStateMergesStateOnlyWithSnapgen(t *testing.T) {

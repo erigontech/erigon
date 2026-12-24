@@ -230,6 +230,7 @@ type CaplinStateSnapshots struct {
 	snapshotTypes SnapshotTypes
 	tmpdir        string
 	typeEnums     map[string]snaptype.Enum
+	mergeCursor   int
 }
 
 type KeyValueGetter func(numId uint64) ([]byte, []byte, error)
@@ -745,35 +746,34 @@ func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge fun
 	}
 	merger := NewMerger(s.tmpdir, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
 
-	var errs []error
-	for _, typ := range s.Types() {
-		ranges := merger.FindMergeRanges(s.visibleRangesForType(typ.Name()), typ.Enum())
-		if len(ranges) == 0 {
-			continue
-		}
-		merger.uncompressed = !s.snapshotTypes.Compression[typ.Name()]
-		err := s.requireWordPerSlot(merger, typ, ranges[0])
-		if err == nil {
-			err = merger.Merge(ctx, s.BaseRoSnapshots, []snaptype.Type{typ}, ranges[:1], s.Dir(), true, onMerge, onDelete)
-		}
-		if err == nil {
-			if len(errs) > 0 {
-				s.logger.Warn("[snapshots] caplin state tables not merged", "err", errors.Join(errs...))
+	types := s.Types()
+	for i := range types {
+		at := (s.mergeCursor + i) % len(types)
+		typ := types[at]
+		for _, r := range merger.FindMergeRanges(s.visibleRangesForType(typ.Name()), typ.Enum()) {
+			if err := s.checkMergeInputs(merger, typ, r); err != nil {
+				s.logger.Warn("[snapshots] caplin state range not merged", "err", err)
+				continue
+			}
+			s.mergeCursor = at + 1
+			merger.uncompressed = !s.snapshotTypes.Compression[typ.Name()]
+			if err := merger.Merge(ctx, s.BaseRoSnapshots, []snaptype.Type{typ}, []Range{r}, s.Dir(), true, onMerge, onDelete); err != nil {
+				return fmt.Errorf("%s %d-%d: %w", typ.Name(), r.from, r.to, err)
 			}
 			return nil
 		}
-		errs = append(errs, fmt.Errorf("%s %d-%d: %w", typ.Name(), ranges[0].from, ranges[0].to, err))
-		if ctx.Err() != nil {
-			break
-		}
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
-func (s *CaplinStateSnapshots) requireWordPerSlot(merger *Merger, typ snaptype.Type, r Range) error {
+func (s *CaplinStateSnapshots) checkMergeInputs(merger *Merger, typ snaptype.Type, r Range) error {
 	view := s.BaseRoSnapshots.View()
 	defer view.Close()
-	for _, sn := range merger.filesByRangeOfType(view, r.from, r.to, typ) {
+	files := merger.filesByRangeOfType(view, r.from, r.to, typ)
+	if !tilesRange(files, r) {
+		return fmt.Errorf("%s files do not tile %d-%d", typ.Name(), r.from, r.to)
+	}
+	for _, sn := range files {
 		if uint64(sn.Count()) != sn.to-sn.from {
 			return fmt.Errorf("%s holds %d words, want %d", sn.FileName(), sn.Count(), sn.to-sn.from)
 		}
