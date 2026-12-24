@@ -64,7 +64,7 @@ func caplinNodeCase(t *testing.T, name string, test func(*testing.T)) {
 	})
 }
 
-func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, dirs datadir.Dirs) <-chan error {
+func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, dirs datadir.Dirs, logger log.Logger) <-chan error {
 	t.Helper()
 	spec, err := chainspec.ChainSpecByName("sepolia")
 	require.NoError(t, err)
@@ -96,7 +96,7 @@ func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, dirs datadir.Dir
 
 	stopped := make(chan error, 1)
 	go func() {
-		n, err := erigond.New(ctx, nc, &cfg, nil, log.New(), nil)
+		n, err := erigond.New(ctx, nc, &cfg, nil, logger, nil)
 		if err == nil {
 			err = n.Serve()
 		}
@@ -114,7 +114,7 @@ func TestEmbeddedCaplinStartupErrorEndsServeWithCause(t *testing.T) {
 		}))
 		defer server.Close()
 		clparams.ConfigurableCheckpointsURLs = []string{server.URL}
-		stopped := serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()))
+		stopped := serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()), log.New())
 		select {
 		case err := <-stopped:
 			require.ErrorContains(t, err, "bad status code 418", "embedded Caplin failure must reach the erigon caller")
@@ -148,7 +148,51 @@ func TestEmbeddedCaplinErrorDuringShutdownEndsServeCleanly(t *testing.T) {
 			return nil, errors.New("checkpoint failed during shutdown")
 		})
 		clparams.ConfigurableCheckpointsURLs = []string{"http://127.0.0.1:1"}
-		requireServeEndsCleanly(t, cancel, request, serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir())))
+		requireServeEndsCleanly(t, cancel, request, serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()), log.New()))
+	})
+}
+
+func TestEmbeddedCaplinFailureBeforeShutdownReachesServe(t *testing.T) {
+	caplinNodeCase(t, "shutdown_while_the_failure_is_unsent", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusTeapot)
+		}))
+		defer server.Close()
+		clparams.ConfigurableCheckpointsURLs = []string{server.URL}
+
+		reporting, release := make(chan struct{}), make(chan struct{})
+		logger := log.New()
+		logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+			if r.Msg == "could not start caplin" {
+				close(reporting)
+				<-release
+			}
+			return false
+		}, log.DiscardHandler()))
+		stopped := serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()), logger)
+
+		select {
+		case <-reporting:
+		case err := <-stopped:
+			t.Fatalf("Serve returned before Caplin failed: %v", err)
+		case <-time.After(time.Minute):
+			t.Fatal("embedded Caplin did not fail")
+		}
+		cancel()
+		select {
+		case err := <-stopped:
+			t.Fatalf("Serve returned before Caplin passed on its failure: %v", err)
+		case <-time.After(2 * time.Second):
+		}
+		close(release)
+		select {
+		case err := <-stopped:
+			require.ErrorContains(t, err, "bad status code 418")
+		case <-time.After(10 * time.Second):
+			t.Fatal("Serve did not return after Caplin passed on its failure")
+		}
 	})
 }
 

@@ -176,6 +176,7 @@ type Ethereum struct {
 	syncPruneOrder     stagedsync.PruneOrder
 
 	downloaderClient dbservices.DownloaderClient
+	caplinMu         sync.Mutex
 	caplinErr        chan error
 
 	notifications *shards.Notifications
@@ -963,10 +964,12 @@ func New(
 			eth1Getter := getters.NewExecutionSnapshotReader(ctx, blockReader, backend.chainDB)
 			if err := caplin1.RunCaplinService(ctx, executionEngine, caplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
 				if !errors.Is(err, context.Canceled) {
+					backend.caplinMu.Lock()
 					logger.Error("could not start caplin", "err", err)
 					if ctx.Err() == nil {
 						backend.caplinErr <- err
 					}
+					backend.caplinMu.Unlock()
 				}
 			}
 			ctxCancel()
@@ -1487,8 +1490,10 @@ func (s *Ethereum) Start() error {
 // Stop implements node.Service, terminating all internal goroutines used by the
 // Ethereum protocol.
 func (s *Ethereum) Stop() error {
+	s.caplinMu.Lock()
 	// Stop all the peer-related stuff first.
 	s.sentryCancel()
+	s.caplinMu.Unlock()
 	if s.unsubscribeEthstat != nil {
 		s.unsubscribeEthstat()
 	}
