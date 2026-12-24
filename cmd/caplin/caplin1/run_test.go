@@ -45,3 +45,30 @@ func TestRunCaplinServiceRejectsUnknownNetwork(t *testing.T) {
 	err := RunCaplinService(t.Context(), nil, cfg, datadir.Open(t.TempDir()), nil, nil, nil, nil)
 	require.ErrorContains(t, err, "unknown Caplin network")
 }
+
+func TestRunCaplinServiceChecksPrivateMarker(t *testing.T) {
+	for _, tc := range []struct {
+		want string
+		cfg  clparams.CaplinConfig
+		dir  bool
+	}{
+		{"--caplin.blocks-archive", clparams.CaplinConfig{ArchiveBlocks: true}, false},
+		{"--caplin.states-archive", clparams.CaplinConfig{ArchiveBlocks: true, ArchiveStates: true}, false},
+		{"--caplin.blobs-archive-from-slot", clparams.CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true}, false},
+		{"not a regular file", clparams.CaplinConfig{}, true},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			path := filepath.Join(dirs.Snap, "caplin-private.txt")
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
+			if tc.dir {
+				require.NoError(t, os.Mkdir(path, 0o700))
+			} else {
+				require.NoError(t, os.WriteFile(path, []byte("private\n"), 0o600))
+			}
+			err := RunCaplinService(t.Context(), nil, tc.cfg, dirs, nil, nil, nil, nil)
+			require.ErrorContains(t, err, path)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
