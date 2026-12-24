@@ -171,9 +171,18 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 			return err
 		}
 
+		if id.Index >= c.beaconConfig.MaxBlobsPerBlockByVersion(version) {
+			continue
+		}
+
 		if id.BlockRoot != frozenRoot {
 			frozenRoot, frozen = id.BlockRoot, nil
-			if frozenReads < maxBlobsThroughputPerRequest {
+			canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
+			if err != nil {
+				return err
+			}
+			mayBeFrozen := canonicalRoot == id.BlockRoot || canonicalRoot == (common.Hash{})
+			if mayBeFrozen && frozenReads < maxBlobsThroughputPerRequest {
 				frozenReads++
 				if frozen, err = freezeblocks.ReadFrozenBlobSidecars(c.blobSegments, *slot, id.BlockRoot); err != nil {
 					return err
