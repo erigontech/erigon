@@ -23,7 +23,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
@@ -151,9 +150,8 @@ func writeCaplinSegment(t *testing.T, dirs datadir.Dirs, typ snaptype.Type, from
 	require.NoError(t, c.AddWord([]byte{1}))
 	require.NoError(t, c.Compress())
 	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 0, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
-	files := []string{f.Path, filepath.Join(dirs.Snap, typ.IdxFileNames(from, to)[0])}
 	require.NoError(t, os.WriteFile(f.Path+".torrent", nil, 0o644))
-	return append(files, f.Path+".torrent")
+	return []string{f.Path, filepath.Join(dirs.Snap, typ.IdxFileNames(from, to)[0]), f.Path + ".torrent"}
 }
 
 func caplinBlockAndBlobFiles(t *testing.T, dirs datadir.Dirs) []string {
@@ -183,7 +181,7 @@ func TestRetireRemovesCoveredCaplinFiles(t *testing.T) {
 
 			require.NoError(t, doRetireCommand(t.Context(), &cli.Command{}, dirs))
 
-			assert.NoError(t, publishable())
+			require.NoError(t, publishable())
 			require.ElementsMatch(t, merged, caplinBlockAndBlobFiles(t, dirs))
 		})
 	}
