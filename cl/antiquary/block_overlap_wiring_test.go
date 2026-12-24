@@ -1572,6 +1572,15 @@ func TestAntiquateResumesAfterFailedIndexBuild(t *testing.T) {
 	require.True(t, err != nil || a.sn.BlocksAvailable() > 0, "freeze stalled silently: err=%v available=%d", err, a.sn.BlocksAvailable())
 }
 
+func TestAntiquateKeepsMarkerAfterReplacingASegmentFile(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+	segment := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 20_000, 30_000).Path
+	require.NoError(t, os.WriteFile(segment, nil, 0o600))
+	require.NoError(t, a.antiquate())
+	require.Equal(t, uint64(29_999), a.sn.BlocksAvailable())
+	require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName), "private segment without a marker")
+}
+
 func TestPrunedFreezeRequiresWritableMarker(t *testing.T) {
 	testFreezeRange(t, func(t *testing.T, a *Antiquary, _ *recordingDownloader, _, _ uint64) {
 		marker := filepath.Join(a.dirs.Snap, "caplin-private.txt")

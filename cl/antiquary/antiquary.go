@@ -554,6 +554,7 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (er
 		if err != nil {
 			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w", rangeFrom, rangeTo, err)
 		}
+		createdMarker = false
 		if err := s.reopenAndPruneBlocks(rangeTo); err != nil {
 			return err
 		}
