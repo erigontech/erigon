@@ -117,7 +117,7 @@ func TestEmbeddedCaplinStartupErrorEndsServeWithCause(t *testing.T) {
 		want          string
 	}{
 		{name: "checkpoint_status", want: "bad status code 418"},
-		{name: "foreign_caplin_folder", foreignFolder: true, want: "remove the caplin folder and resync"},
+		{name: "foreign_caplin_folder", foreignFolder: true, want: "remove <datadir>/caplin and resync"},
 	} {
 		caplinNodeCase(t, tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())

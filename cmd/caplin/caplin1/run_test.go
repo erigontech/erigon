@@ -125,7 +125,7 @@ func checkCaplinStart(t *testing.T, dirs datadir.Dirs, cfg clparams.CaplinConfig
 	var mismatch *raw.GenesisValidatorsRootMismatchError
 	require.ErrorAs(t, err, &mismatch)
 	if hoodiSSZ == nil {
-		require.ErrorContains(t, err, "remove the caplin folder and resync")
+		require.ErrorContains(t, err, "remove <datadir>/caplin and resync")
 		return
 	}
 	expected, rootErr := initial_state.GetGenesisValidatorsRoot(chainspec.HoodiChainID)
@@ -135,7 +135,7 @@ func checkCaplinStart(t *testing.T, dirs datadir.Dirs, cfg clparams.CaplinConfig
 	for _, want := range []string{hoodiGenesisURL, expected.String(), actual.String()} {
 		require.ErrorContains(t, err, want)
 	}
-	require.NotContains(t, err.Error(), "remove the caplin folder")
+	require.NotContains(t, err.Error(), "remove <datadir>/caplin")
 }
 
 func embeddedGenesis(t *testing.T, name string) (clparams.NetworkType, *state.CachingBeaconState) {
@@ -373,7 +373,7 @@ func TestStoredGenesisWithCompleteForeignRootBeforeSlot(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, utils.CompressSnappy(prefix), 0o600))
 		cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}
 		err = RunCaplinService(t.Context(), nil, cfg, dirs, nil, nil, nil, semaphore.NewWeighted(1))
-		require.ErrorContains(t, err, "remove the caplin folder and resync")
+		require.ErrorContains(t, err, "remove <datadir>/caplin and resync")
 		require.ErrorContains(t, err, expected.String())
 		require.ErrorContains(t, err, actual.String())
 	})

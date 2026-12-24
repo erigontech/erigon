@@ -718,7 +718,7 @@ func requireCheckpointMismatch(t *testing.T, got *state.CachingBeaconState, err 
 	}
 	var mismatch *raw.GenesisValidatorsRootMismatchError
 	require.ErrorAs(t, err, &mismatch)
-	require.ErrorContains(t, err, "remove the caplin folder and resync")
+	require.ErrorContains(t, err, "remove <datadir>/caplin and resync")
 }
 
 func TestCheckpointRejectsForeignFinalizedFileBeforeRecovery(t *testing.T) {
@@ -826,7 +826,7 @@ func requireRemoteMismatch(t *testing.T, got *state.CachingBeaconState, err erro
 	for _, want := range []string{endpoint, expected.String(), actual.String()} {
 		require.Contains(t, err.Error(), want)
 	}
-	require.NotContains(t, err.Error(), "remove the caplin folder")
+	require.NotContains(t, err.Error(), "remove <datadir>/caplin")
 }
 
 func legacyGloasCheckpoint(t *testing.T, local, foreign bool, slot uint64) {
@@ -940,7 +940,7 @@ func TestForeignFinalizedFileAppearsDuringCheckpointFetch(t *testing.T) {
 				t.Fatalf("accepted fallback slot %d, root %s", got.Slot(), got.GenesisValidatorsRoot())
 			}
 			require.ErrorContains(t, err, foreign.GenesisValidatorsRoot().String(), "foreign finalized root after checkpoint failure")
-			require.ErrorContains(t, err, "remove the caplin folder and resync")
+			require.ErrorContains(t, err, "remove <datadir>/caplin and resync")
 		})
 	}
 }
@@ -1018,7 +1018,7 @@ func TestIntactForeignFinalizedStateError(t *testing.T) {
 			require.True(t, ok, "expected a typed network mismatch, got %v", err)
 			require.Equal(t, genesis.GenesisValidatorsRoot(), mismatch.Expected)
 			require.Equal(t, foreign.GenesisValidatorsRoot(), mismatch.Actual)
-			require.ErrorContains(t, err, "remove the caplin folder and resync")
+			require.ErrorContains(t, err, "remove <datadir>/caplin and resync")
 			require.NotContains(t, err.Error(), "corrupt", "error for an intact foreign finalized file")
 		})
 	}
