@@ -728,10 +728,14 @@ func randaoMixAvailable(stateEpoch, epoch, vectorLength uint64) bool {
 
 func (a *ApiHandler) readHistoricalState(ctx context.Context, tx kv.Tx, slot uint64) (*state.CachingBeaconState, error) {
 	st, err := a.stateReader.ReadHistoricalState(ctx, tx, slot)
-	if errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) {
-		return nil, randaoReadError(err)
+	return st, missingHistoryError(err)
+}
+
+func missingHistoryError(err error) error {
+	if errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) || errors.Is(err, historical_states_reader.ErrActiveIndiciesUnavailable) {
+		return beaconhttp.NewEndpointError(http.StatusNotFound, err)
 	}
-	return st, err
+	return err
 }
 
 func randaoReadError(err error) *beaconhttp.EndpointError {

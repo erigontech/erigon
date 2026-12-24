@@ -70,6 +70,15 @@ func TestMissingActiveIndiciesAreNotCached(t *testing.T) {
 				return tx.Delete(kv.ActiveValidatorIndicies, key)
 			}))
 			requireStatus(http.StatusNotFound)
+			if version >= clparams.AltairVersion {
+				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+					_, err := h.readHistoricalState(t.Context(), tx, head.Slot)
+					requireNotFoundError(t, err)
+					_, err = h.obtainCurrentEpochParticipationFromEpoch(tx, headEpoch, head.Slot)
+					requireNotFoundError(t, err)
+					return nil
+				}))
+			}
 
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				return tx.Put(kv.ActiveValidatorIndicies, key, activeIndicies)
@@ -79,12 +88,15 @@ func TestMissingActiveIndiciesAreNotCached(t *testing.T) {
 	}
 }
 
-func TestParticipationReadError(t *testing.T) {
-	for _, missing := range []error{historical_states_reader.ErrRandaoMixUnavailable, historical_states_reader.ErrActiveIndiciesUnavailable} {
-		var endpointErr *beaconhttp.EndpointError
-		require.ErrorAs(t, participationReadError(fmt.Errorf("%w at slot 1", missing)), &endpointErr)
-		require.Equal(t, http.StatusNotFound, endpointErr.Code)
-	}
+func requireNotFoundError(t *testing.T, err error) {
+	var endpointErr *beaconhttp.EndpointError
+	require.ErrorAs(t, err, &endpointErr)
+	require.Equal(t, http.StatusNotFound, endpointErr.Code)
+}
+
+func TestMissingHistoryError(t *testing.T) {
+	requireNotFoundError(t, missingHistoryError(fmt.Errorf("%w at slot 1", historical_states_reader.ErrRandaoMixUnavailable)))
+	requireNotFoundError(t, missingHistoryError(fmt.Errorf("%w at slot 1", historical_states_reader.ErrActiveIndiciesUnavailable)))
 	other := errors.New("read failed")
-	require.Equal(t, other, participationReadError(other))
+	require.Equal(t, other, missingHistoryError(other))
 }

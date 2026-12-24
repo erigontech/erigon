@@ -919,6 +919,7 @@ func shouldBackoffHistoricalStateRead(err error) bool {
 		errors.Is(err, historical_states_reader.ErrMissingGloasData) ||
 		errors.Is(err, historical_states_reader.ErrMissingHistoryVectorData) ||
 		errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) ||
+		errors.Is(err, historical_states_reader.ErrActiveIndiciesUnavailable) ||
 		errors.Is(err, base_encoding.ErrCorruptQueueDiff) ||
 		errors.Is(err, state_accessors.ErrHistoryRebuildRequired)
 }
