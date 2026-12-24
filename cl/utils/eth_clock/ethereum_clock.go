@@ -30,7 +30,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 )
 
-var maximumClockDisparity = 500 * time.Millisecond
+const MaximumClockDisparity = 500 * time.Millisecond
 
 //go:generate mockgen -typed=true -source=./ethereum_clock.go -destination=./ethereum_clock_mock.go -package=eth_clock . EthereumClock
 type EthereumClock interface {
@@ -155,7 +155,7 @@ func (t *ethereumClockImpl) GetEpochAtSlot(slot uint64) uint64 {
 }
 
 // IsSlotCurrentSlotWithMaximumClockDisparity implements the spec's is_current_slot: the current time
-// is within the slot, widened by maximumClockDisparity on both ends.
+// is within the slot, widened by MaximumClockDisparity on both ends.
 func (t *ethereumClockImpl) IsSlotCurrentSlotWithMaximumClockDisparity(slot uint64) bool {
 	// The disparity is shorter than a slot, so only neighbours of the current slot can qualify.
 	// Checking that first also keeps the time arithmetic below from overflowing.
@@ -164,8 +164,8 @@ func (t *ethereumClockImpl) IsSlotCurrentSlotWithMaximumClockDisparity(slot uint
 	if slot > currentSlot+1 || slot+1 < currentSlot {
 		return false
 	}
-	return !now.Add(maximumClockDisparity).Before(t.GetSlotTime(slot)) &&
-		!t.GetSlotTime(slot+1).Add(maximumClockDisparity).Before(now)
+	return !now.Add(MaximumClockDisparity).Before(t.GetSlotTime(slot)) &&
+		!t.GetSlotTime(slot+1).Add(MaximumClockDisparity).Before(now)
 }
 
 func (t *ethereumClockImpl) GetSlotByTime(time time.Time) uint64 {

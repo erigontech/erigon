@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -31,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -49,14 +49,14 @@ func (f *ForkChoiceStore) RejectsAttesterSlashings(slot uint64) bool {
 	return !f.acceptAttesterSlashings && f.beaconCfg.AttesterSlashingsDisabled(slot)
 }
 
-// maximumGossipClockDisparity is the spec's MAXIMUM_GOSSIP_CLOCK_DISPARITY.
-const maximumGossipClockDisparity = 500 * time.Millisecond
-
 // RejectsStandaloneAttesterSlashings reports whether EIP-8560 is enforced for an attester slashing outside a block.
 // Like the spec's is_future_epoch, it uses the wall clock plus the gossip clock disparity.
 func (f *ForkChoiceStore) RejectsStandaloneAttesterSlashings() bool {
-	nowMs := uint64(f.ethClock.Now().Add(maximumGossipClockDisparity).UnixMilli())
-	return f.RejectsAttesterSlashings(f.slotAtTimeMs(max(nowMs, utils.SecondsToMilliseconds(f.genesisTime))))
+	nowMs := uint64(f.ethClock.Now().Add(eth_clock.MaximumClockDisparity).UnixMilli())
+	if nowMs < utils.SecondsToMilliseconds(f.genesisTime) {
+		return false
+	}
+	return f.RejectsAttesterSlashings(f.slotAtTimeMs(nowMs))
 }
 
 func HasAttesterSlashings(block *cltypes.BeaconBlock) bool {
@@ -362,7 +362,7 @@ func anySlashableIndex(s *state.CachingBeaconState, indices []uint64) (bool, err
 }
 
 func (f *ForkChoiceStore) recordAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, intersection []uint64, anySlashed, fromBlock bool) error {
-	// The store can enter Gloas after the caller checked its slot.
+	// The wall clock can cross the Gloas cutoff during signature verification.
 	if !fromBlock && f.RejectsStandaloneAttesterSlashings() {
 		return ErrAttesterSlashingsDisabled
 	}
