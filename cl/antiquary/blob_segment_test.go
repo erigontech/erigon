@@ -75,10 +75,12 @@ func (f frozenSegments) VisibleSegmentsMaxTo(t snaptype.Enum) uint64 {
 func TestNextBlobSegment(t *testing.T) {
 	// Deneb at slot 132,608*32 = 4,243,456, so the lowest blob segment starts at 4,240,000.
 	cfg := &clparams.BeaconChainConfig{DenebForkEpoch: 132_608, SlotsPerEpoch: 32}
+	const floor = uint64(4_245_000)
 	for _, tc := range []struct {
 		name                string
 		frozen              frozenSegments
 		start               uint64
+		check               uint64
 		from, to, backlogTo uint64
 		ok                  bool
 	}{
@@ -86,38 +88,39 @@ func TestNextBlobSegment(t *testing.T) {
 		{name: "blocks short of a whole segment past the blobs", frozen: frozenSegments{blobsTo: 11_240_000, blocksTo: 11_249_999}},
 		{
 			name: "a frozen block segment makes its blob segment retirable", frozen: frozenSegments{blobsTo: 11_240_000, blocksTo: 11_250_000},
-			from: 11_240_000, to: 11_250_000, backlogTo: 11_250_000, ok: true,
+			check: 11_240_000, from: 11_240_000, to: 11_250_000, backlogTo: 11_250_000, ok: true,
 		},
 		{
 			name: "a backlog retires only its first segment", frozen: frozenSegments{blobsTo: 10_470_000, blocksTo: 11_190_000},
-			from: 10_470_000, to: 10_480_000, backlogTo: 11_190_000, ok: true,
+			check: 10_470_000, from: 10_470_000, to: 10_480_000, backlogTo: 11_190_000, ok: true,
 		},
 		{
 			name: "no blob segments yet starts at the Deneb segment", frozen: frozenSegments{blocksTo: 4_280_000},
-			from: 4_240_000, to: 4_250_000, backlogTo: 4_280_000, ok: true,
+			check: 4_240_000, from: 4_240_000, to: 4_250_000, backlogTo: 4_280_000, ok: true,
 		},
 		{
 			name: "a bounded archive starts at the boundary above its start", frozen: frozenSegments{blocksTo: 4_300_000}, start: 4_265_000,
-			from: 4_270_000, to: 4_280_000, backlogTo: 4_300_000, ok: true,
+			check: floor, from: 4_270_000, to: 4_280_000, backlogTo: 4_300_000, ok: true,
 		},
 		{
 			name: "a start on a boundary is the first segment", frozen: frozenSegments{blocksTo: 4_300_000}, start: 4_270_000,
-			from: 4_270_000, to: 4_280_000, backlogTo: 4_300_000, ok: true,
+			check: floor, from: 4_270_000, to: 4_280_000, backlogTo: 4_300_000, ok: true,
 		},
 		{
 			name: "a start below Deneb changes nothing", frozen: frozenSegments{blocksTo: 4_280_000}, start: 1_000,
-			from: 4_240_000, to: 4_250_000, backlogTo: 4_280_000, ok: true,
+			check: floor, from: 4_240_000, to: 4_250_000, backlogTo: 4_280_000, ok: true,
 		},
 		{
 			name: "a visible blob segment wins over the start", frozen: frozenSegments{blobsTo: 4_250_000, blocksTo: 4_300_000}, start: 4_265_000,
-			from: 4_250_000, to: 4_260_000, backlogTo: 4_300_000, ok: true,
+			check: 4_250_000, from: 4_250_000, to: 4_260_000, backlogTo: 4_300_000, ok: true,
 		},
 		{name: "blocks short of a whole segment past the start", frozen: frozenSegments{blocksTo: 4_279_999}, start: 4_265_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			from, to, backlogTo, ok := nextBlobSegment(tc.frozen, cfg, tc.start)
+			from, check, to, backlogTo, ok := nextBlobSegment(tc.frozen, cfg, tc.start, floor)
 			require.Equal(t, tc.ok, ok)
 			require.Equal(t, tc.from, from)
+			require.Equal(t, tc.check, check)
 			require.Equal(t, tc.to, to)
 			require.Equal(t, tc.backlogTo, backlogTo)
 		})
@@ -129,7 +132,7 @@ func TestNextBlobSegment(t *testing.T) {
 func TestNextBlobSegmentKeepsTheBacklogForCompressionParallelism(t *testing.T) {
 	cfg := &clparams.BeaconChainConfig{DenebForkEpoch: 132_608, SlotsPerEpoch: 32}
 
-	from, to, backlogTo, ok := nextBlobSegment(frozenSegments{blobsTo: 11_240_000, blocksTo: 11_260_000}, cfg, 0)
+	from, _, to, backlogTo, ok := nextBlobSegment(frozenSegments{blobsTo: 11_240_000, blocksTo: 11_260_000}, cfg, 0, 0)
 
 	require.True(t, ok)
 	require.False(t, isBlobBacklog(from, to))

@@ -624,19 +624,21 @@ type blobRetirementSnapshots interface {
 // nextBlobSegment returns the dump bounds of the next blob segment to retire and the end of
 // the whole pending backlog, which decides the compression parallelism. Retiring one segment
 // per attempt publishes each segment as soon as it is written, instead of after the backlog.
-func nextBlobSegment(sn blobRetirementSnapshots, cfg *clparams.BeaconChainConfig, archiveFromSlot uint64) (from, to, backlogTo uint64, ok bool) {
+func nextBlobSegment(sn blobRetirementSnapshots, cfg *clparams.BeaconChainConfig, archiveFromSlot, floor uint64) (from, checkFrom, to, backlogTo uint64, ok bool) {
 	// Both frontiers are exclusive segment ends: BlocksAvailable is the last frozen slot and
 	// would hold every blob segment back by one block segment.
 	frozenBlobs, frozenBlocks := sn.FrozenBlobs(), sn.VisibleSegmentsMaxTo(snaptype.BeaconBlocks.Enum())
 	minimumBlobsProgress := ((cfg.DenebForkEpoch * cfg.SlotsPerEpoch) / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
 	from = max(frozenBlobs, minimumBlobsProgress)
-	if frozenBlobs == 0 {
+	checkFrom = from
+	if frozenBlobs == 0 && archiveFromSlot > 0 {
 		from = max(from, snaptype.RoundUpToCaplinMergeLimit(archiveFromSlot))
+		checkFrom = floor
 	}
 	if frozenBlocks < from+snaptype.CaplinMergeLimit {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
-	return from, from + snaptype.CaplinMergeLimit, frozenBlocks, true
+	return from, checkFrom, from + snaptype.CaplinMergeLimit, frozenBlocks, true
 }
 
 const blobRetirementGapLogInterval = 10 * time.Minute
@@ -710,20 +712,17 @@ func (s *Antiquary) antiquateBlobs() error {
 	}
 	defer roTx.Rollback()
 	// perform blob antiquation if it is time to.
-	currentBlobsProgress, to, backlogTo, ok := nextBlobSegment(s.sn, s.cfg, s.blobsArchiveFromSlot)
+	floor := uint64(0)
+	if s.blobsArchiveFromSlot > 0 {
+		serveFloor := s.cfg.BlobSidecarServeRangeStartSlot(s.currentSlot())
+		floor = max(s.cfg.DenebForkEpoch*s.cfg.SlotsPerEpoch, clparams.MinBlobRetentionFloor(s.blobsArchiveFromSlot, serveFloor))
+	}
+	currentBlobsProgress, checkFrom, to, backlogTo, ok := nextBlobSegment(s.sn, s.cfg, s.blobsArchiveFromSlot, floor)
 	if !ok {
 		return nil
 	}
 	blobCount := freezeblocks.BlobCountFromBlocks(s.ctx, s.sn, s.snReader)
-	requiredFrom, floor := currentBlobsProgress, uint64(0)
-	if s.blobsArchiveFromSlot > 0 {
-		serveFloor := s.cfg.BlobSidecarServeRangeStartSlot(s.currentSlot())
-		floor = max(s.cfg.DenebForkEpoch*s.cfg.SlotsPerEpoch, clparams.MinBlobRetentionFloor(s.blobsArchiveFromSlot, serveFloor))
-		if s.sn.FrozenBlobs() == 0 {
-			requiredFrom = floor
-		}
-	}
-	complete, err := s.blobSegmentComplete(roTx, requiredFrom, to, blobCount)
+	complete, err := s.blobSegmentComplete(roTx, checkFrom, to, blobCount)
 	if err != nil {
 		return err
 	}
