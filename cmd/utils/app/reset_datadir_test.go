@@ -198,6 +198,15 @@ func TestResetKeepLocalSnapshotsFlag(t *testing.T) {
 	}
 }
 
+func newTestResetCommand() *cli.Command {
+	dataDir, chainFlag, dryRun, keepLocal, local, mixed, preverified := utils.DataDirFlag, utils.ChainFlag, dryRunFlag, keepLocalSnapshotsFlag, removeLocalFlag, allowMixedStateFlag, PreverifiedFlag
+	return &cli.Command{
+		Name:   "reset",
+		Flags:  []cli.Flag{&dataDir, &chainFlag, &dryRun, &keepLocal, &local, &mixed, &preverified},
+		Action: resetCliAction,
+	}
+}
+
 func TestResetOnLegacyDatadirLoadsTheDefaultTrie(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
 	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
@@ -205,13 +214,7 @@ func TestResetOnLegacyDatadirLoadsTheDefaultTrie(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
 	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'domain/v2.0-commitment.0-1.kv' = '0000000000000000000000000000000000000000'\n"), 0o644))
 
-	dataDir, chainFlag, dryRun, keepLocal, local, mixed, preverified := utils.DataDirFlag, utils.ChainFlag, dryRunFlag, keepLocalSnapshotsFlag, removeLocalFlag, allowMixedStateFlag, PreverifiedFlag
-	cmd := &cli.Command{
-		Name:   "reset",
-		Flags:  []cli.Flag{&dataDir, &chainFlag, &dryRun, &keepLocal, &local, &mixed, &preverified},
-		Action: resetCliAction,
-	}
-	require.NoError(t, cmd.Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--dry-run", "--preverified", "local"}))
+	require.NoError(t, newTestResetCommand().Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--dry-run", "--preverified", "local"}))
 	require.Equal(t, statecfg.DefaultCommitmentV3, statecfg.ExperimentalCommitmentV3, "reset is the way off the legacy trie, so the legacy files must not select the manifest")
 }
 
@@ -240,13 +243,7 @@ func TestResetKeepsMarkerWithRetainedBeaconSegment(t *testing.T) {
 				require.NoError(t, os.WriteFile(marker, []byte("private\n"), 0o600))
 			}
 
-			dataDir, chainFlag, dryRun, keepLocal, local, mixed, preverified := utils.DataDirFlag, utils.ChainFlag, dryRunFlag, keepLocalSnapshotsFlag, removeLocalFlag, allowMixedStateFlag, PreverifiedFlag
-			cmd := &cli.Command{
-				Name:   "reset",
-				Flags:  []cli.Flag{&dataDir, &chainFlag, &dryRun, &keepLocal, &local, &mixed, &preverified},
-				Action: resetCliAction,
-			}
-			require.NoError(t, cmd.Run(t.Context(), append([]string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local"}, tc.args...)))
+			require.NoError(t, newTestResetCommand().Run(t.Context(), append([]string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local"}, tc.args...)))
 
 			_, segmentErr := os.Stat(segment)
 			_, markerErr := os.Stat(marker)
