@@ -9,8 +9,8 @@ name: Release-branch security scan
 #
 # Every run publishes a per-branch findings table to the run's job summary, so
 # any run (green or not) is openable to see the full picture. Fixable findings
-# additionally open/update a tracking issue (label `trivy-scan`). The notification
-# service receives alerts for findings and for incomplete scans.
+# also open or update a tracking issue (label `trivy-scan`). Alerts for findings
+# and incomplete scans are sent only when the notification webhook secret is set.
 #
 # ignore-unfixed defaults to true: the goal is actionable findings, not the
 # un-fixable base-OS CVEs that Debian carries with no upstream fix.
@@ -362,5 +362,5 @@ jobs:
             printf -v msg ':warning: **Release-branch security scan**\nHIGH/CRITICAL findings across maintained branches: %s\nRun: %s\nDetails in the `trivy-scan` tracking issue.' "$GRAND" "$RUN_URL"
           fi
           payload=$(jq -n --arg content "$msg" '{content: $content}')
-          curl -sf --max-time 10 -o /dev/null -H "Content-Type: application/json" -d "$payload" "$NOTIFICATION_WEBHOOK" \
+          curl -sSf --max-time 10 -o /dev/null -H "Content-Type: application/json" -d "$payload" "$NOTIFICATION_WEBHOOK" \
             || echo "::warning::Could not send security scan notification."
