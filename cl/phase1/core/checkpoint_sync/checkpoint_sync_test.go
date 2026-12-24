@@ -2,7 +2,6 @@ package checkpoint_sync
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -690,12 +689,6 @@ func TestCycleDetectVersion(t *testing.T) {
 func checkpointStateEndpoint(t *testing.T, st *state.CachingBeaconState) *atomic.Int32 {
 	t.Helper()
 	var count atomic.Int32
-	setCheckpointURLs(t, checkpointStateServer(t, st, &count))
-	return &count
-}
-
-func checkpointStateServer(t *testing.T, st *state.CachingBeaconState, count *atomic.Int32) string {
-	t.Helper()
 	body, err := st.EncodeSSZ(nil)
 	require.NoError(t, err)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -708,7 +701,8 @@ func checkpointStateServer(t *testing.T, st *state.CachingBeaconState, count *at
 		_, _ = w.Write(body)
 	}))
 	t.Cleanup(server.Close)
-	return server.URL
+	setCheckpointURLs(t, server.URL)
+	return &count
 }
 
 func requireCheckpointMismatch(t *testing.T, got *state.CachingBeaconState, err error) {
@@ -719,6 +713,7 @@ func requireCheckpointMismatch(t *testing.T, got *state.CachingBeaconState, err 
 	var mismatch *raw.GenesisValidatorsRootMismatchError
 	require.ErrorAs(t, err, &mismatch)
 	require.ErrorContains(t, err, "remove <datadir>/caplin and resync")
+	require.NotContains(t, err.Error(), "corrupt", "error for an intact foreign finalized file")
 }
 
 func TestCheckpointRejectsForeignFinalizedFileBeforeRecovery(t *testing.T) {
@@ -906,6 +901,10 @@ func TestForeignFinalizedStateWithDifferentForkLayout(t *testing.T) {
 			got, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, genesis.BeaconConfig(), cfg, genesis)
 			assert.EqualValues(t, 0, requests.Load(), "checkpoint GETs with foreign finalized state")
 			requireCheckpointMismatch(t, got, err)
+			var mismatch *raw.GenesisValidatorsRootMismatchError
+			require.ErrorAs(t, err, &mismatch)
+			require.Equal(t, genesis.GenesisValidatorsRoot(), mismatch.Expected)
+			require.Equal(t, foreign.GenesisValidatorsRoot(), mismatch.Actual)
 		})
 	}
 }
@@ -1001,27 +1000,6 @@ func TestForeignCheckpointBeforeUnavailableEndpoint(t *testing.T) {
 	require.Equal(t, int32(2), calls.Load())
 	var mismatch *raw.GenesisValidatorsRootMismatchError
 	require.ErrorAs(t, err, &mismatch, "the mismatch must outlive the failure of a later endpoint")
-}
-
-func TestIntactForeignFinalizedStateError(t *testing.T) {
-	genesis, err := initial_state.GetGenesisState(t.Context(), chainspec.MainnetChainID)
-	require.NoError(t, err)
-	foreign, err := initial_state.GetGenesisState(t.Context(), chainspec.SepoliaChainID)
-	require.NoError(t, err)
-	for _, local := range []bool{false, true} {
-		t.Run(fmt.Sprintf("local_%t", local), func(t *testing.T) {
-			dirs := datadir.New(t.TempDir())
-			writeFinalizedStateForTest(t, dirs, foreign)
-			cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID, DisabledCheckpointSync: local}
-			_, err := ReadOrFetchLatestBeaconState(t.Context(), dirs, genesis.BeaconConfig(), cfg, genesis)
-			mismatch, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err)
-			require.True(t, ok, "expected a typed network mismatch, got %v", err)
-			require.Equal(t, genesis.GenesisValidatorsRoot(), mismatch.Expected)
-			require.Equal(t, foreign.GenesisValidatorsRoot(), mismatch.Actual)
-			require.ErrorContains(t, err, "remove <datadir>/caplin and resync")
-			require.NotContains(t, err.Error(), "corrupt", "error for an intact foreign finalized file")
-		})
-	}
 }
 
 func TestTruncatedFinalizedPrefixRetainsFileError(t *testing.T) {
