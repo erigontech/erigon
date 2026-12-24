@@ -197,10 +197,11 @@ func (b *blobSidecarService) verifySidecarsSignature(header *cltypes.SignedBeaco
 			return err
 		}
 
-		pk, err = headState.ValidatorPublicKey(int(header.Header.ProposerIndex))
+		pkBytes, err := headState.ValidatorPublicKey(int(header.Header.ProposerIndex))
 		if err != nil {
 			return err
 		}
+		pk = common.Bytes48(pkBytes)
 		return nil
 	}); err != nil {
 		return err
