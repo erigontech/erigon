@@ -47,8 +47,9 @@ type poolTask struct {
 }
 
 type poolWorker struct {
-	w  *exec.WorkerContext
-	tx kv.TemporalTx
+	w     *exec.WorkerContext
+	tx    kv.TemporalTx
+	txGen uint64
 }
 
 type taskHeap []*poolTask
@@ -135,8 +136,10 @@ func (p *taskPool) workerLoop(wk *poolWorker) {
 	}
 }
 
+// ensureTx opens the worker's read tx before a task, and reopens it after SharedDomains.ReopenReadTxs.
 func (wk *poolWorker) ensureTx(p *taskPool) error {
-	if wk.tx != nil {
+	gen := p.pe.doms.ReadTxGen()
+	if wk.tx != nil && wk.txGen == gen {
 		return nil
 	}
 	tx, err := p.pe.cfg.db.BeginTemporalRo(p.pe.workersCtx) //nolint:gocritic // worker-lifetime rotx: rolled back when the worker exits
@@ -150,7 +153,10 @@ func (wk *poolWorker) ensureTx(p *taskPool) error {
 		tx.Rollback()
 		return err
 	}
-	wk.tx = tx
+	if wk.tx != nil {
+		wk.tx.Rollback()
+	}
+	wk.tx, wk.txGen = tx, gen
 	return nil
 }
 
@@ -291,6 +297,8 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 // afterRun decides what follows a run: re-run, publish, or wait for the read target.
 func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool) bool {
 	be, tv := pt.be, pt.tv
+	// The result outlives the worker's read tx: ensureTx may reopen it before the exec loop reads the result.
+	result.TxIn.DropStorageCodeBytes()
 	// A run that recorded a read dependency is void whatever it returned (a cancelled frame tx returns an error).
 	// A recorded dependency always names a lower tx.
 	if result.Dep >= 0 && result.Dep < tv.TxIndex && !result.Operational {

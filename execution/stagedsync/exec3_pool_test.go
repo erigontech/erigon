@@ -16,6 +16,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/blockreplay"
 	"github.com/erigontech/erigon/execution/exec"
@@ -148,6 +149,26 @@ func TestPoolReadTxsBoundedByWorkers(t *testing.T) {
 	require.LessOrEqual(t, opens, int64(workers+1), "pool opened more read txs than it has workers (%d txs in the block)", len(b.Transactions()))
 }
 
+// The serial pool has one worker: it opens one read tx, and one more after ReopenReadTxs.
+func TestPoolWorkerReopensReadTxAfterReopenReadTxs(t *testing.T) {
+	fx := loadPoolFixture(t)
+	t.Setenv("EPHEMERAL_WORKERS", "1")
+	r, closeFn := setupEphemeralReplay(t, fx)
+	t.Cleanup(closeFn)
+	r.ctx = t.Context()
+	tx, doms, _ := r.newDomains(t, fx)
+	t.Cleanup(tx.Rollback)
+	t.Cleanup(doms.Close)
+	c := countPool(t)
+	poolOnRoTxOpen = func() {
+		if c.opens.Add(1) == 1 {
+			doms.ReopenReadTxs()
+		}
+	}
+	require.NoError(t, r.exec(tx, doms))
+	require.Equal(t, int64(2), c.opens.Load(), "the worker did not reopen its read tx after ReopenReadTxs")
+}
+
 // A task's first poolNamedReruns re-runs wait for their named writer; every later re-run
 // waits for the predecessor to commit and so reads committed state: a tx runs at most
 // poolNamedReruns+2 times, however long the dependent chain. A re-run that never waits for
@@ -212,6 +233,7 @@ func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {
 
 func TestPoolReexecSignalRequeuesParkedTask(t *testing.T) {
 	pe := &parallelExecutor{}
+	pe.doms = &execctx.SharedDomains{}
 	pe.workersCtx = t.Context()
 	pe.pool = newTaskPool(pe, nil)
 	be := newBlockExec(1, common.Hash{}, new(protocol.GasPool).AddGas(1), nil, discardConsumers(1), false, nil)
@@ -265,6 +287,7 @@ func TestPoolShutdownMidBlockDoesNotHang(t *testing.T) {
 func newPoolUnit(t *testing.T, tasks int) (*parallelExecutor, *blockExecutor) {
 	t.Helper()
 	pe := &parallelExecutor{}
+	pe.doms = &execctx.SharedDomains{}
 	pe.workersCtx = t.Context()
 	pe.results = make(chan *exec.TxResult, 8)
 	pe.pool = newTaskPool(pe, nil)
@@ -503,6 +526,24 @@ func TestPoolAfterRunReusesVerdictOnlyWhenTargetCommitted(t *testing.T) {
 			require.Equal(t, []*poolTask{pt}, be.wakeAt[0], "an uncommitted read target must be rechecked after its commit")
 		}
 	}
+}
+
+// A run's code read from storage aliases the worker's read tx, which ensureTx may reopen before the exec loop reads
+// the result: the worker hands the result off with the code hash only.
+func TestPoolResultKeepsNoStorageCodeBytes(t *testing.T) {
+	pe, be := newPoolUnit(t, 4)
+	pt := newPoolUnitTask(be, 3)
+	pt.tv.Incarnation = 1
+	addr := accounts.InternAddress(common.Address{19: 1})
+	code := accounts.NewCode([]byte{0x60, 0x00})
+	res := &exec.TxResult{Dep: 1}
+	res.TxIn.SetCode(addr, state.VersionedRead[accounts.Code]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: code})
+
+	require.False(t, pt.afterRun(pe.pool, res, false))
+	got, ok := res.TxIn.GetCode(addr)
+	require.True(t, ok)
+	require.Nil(t, got.Val.Bytes)
+	require.Equal(t, code.Hash, got.Val.Hash)
 }
 
 // A run that recorded a read dependency is void whatever it returned: a cancelled frame tx returns an error, and its
