@@ -118,6 +118,7 @@ type Downloader struct {
 	wg                     sync.WaitGroup
 	initedBackgroundLogger bool
 	torrentsByName         map[snapshotName]*torrent.Torrent
+	rejections             map[*torrent.Torrent]chan error
 	// Torrents that were added for download. The first time a torrent is added here, the adder is
 	// responsible for fetching metainfo and executing after-add handlers.
 	downloads map[*torrent.Torrent]struct{}
@@ -1754,7 +1755,8 @@ func openMdbx(
 
 type regularFilesStorage struct {
 	storage.ClientImplCloser
-	dir string
+	dir      string
+	rejected chan error
 }
 
 func snapshotFilePath(opts storage.FilePathMakerOpts) string {
@@ -1789,7 +1791,12 @@ func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Inf
 			return storage.TorrentImpl{}, err
 		}
 		if exists, err := dir.FileExist(p); err != nil || exists && isPrivate(p) {
-			return storage.TorrentImpl{}, cmp.Or(err, fmt.Errorf("refusing to open private Caplin file %s", p))
+			err = cmp.Or(err, fmt.Errorf("refusing to open private Caplin file %s", p))
+			select {
+			case s.rejected <- err:
+			default:
+			}
+			return storage.TorrentImpl{}, err
 		}
 	}
 	return s.ClientImplCloser.OpenTorrent(ctx, info, infoHash)
@@ -2077,6 +2084,7 @@ func (d *Downloader) dropTorrentLocked(name string) {
 	}
 	t.Drop()
 	g.MustDelete(d.torrentsByName, name)
+	delete(d.rejections, t)
 	delete(d.downloads, t)
 }
 
@@ -2124,6 +2132,9 @@ func (d *Downloader) addTorrent(name string, infoHash metainfo.Hash) (t *torrent
 		return
 	}
 	opts := d.makeAddTorrentOpts(infoHash)
+	store := d.torrentStorage.(regularFilesStorage)
+	store.rejected = make(chan error, 1)
+	opts.Storage = store
 	t, new = d.torrentClient.AddTorrentOpt(opts)
 	if !new {
 		return
@@ -2131,6 +2142,8 @@ func (d *Downloader) addTorrent(name string, infoHash metainfo.Hash) (t *torrent
 	t.SetDisplayName(name)
 	g.MakeMapIfNil(&d.torrentsByName)
 	g.MapMustAssignNew(d.torrentsByName, name, t)
+	g.MakeMapIfNil(&d.rejections)
+	d.rejections[t] = store.rejected
 	return
 }
 
