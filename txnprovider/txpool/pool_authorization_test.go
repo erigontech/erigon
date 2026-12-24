@@ -723,8 +723,10 @@ func TestReplacementKeepsAuthorizationSharedWithAnotherTransaction(t *testing.T)
 
 type failingCodeCache struct {
 	kvcache.Cache
-	addr common.Address
-	err  error
+	addr   common.Address
+	err    error
+	failAt int // the read of addr that fails, counted from 1; 0 fails every read
+	reads  int
 }
 
 func (c *failingCodeCache) View(ctx context.Context, tx kv.TemporalTx) (kvcache.CacheView, error) {
@@ -739,7 +741,10 @@ type failingCodeView struct {
 
 func (v *failingCodeView) GetCode(address []byte) ([]byte, error) {
 	if common.BytesToAddress(address) == v.cache.addr {
-		return nil, v.cache.err
+		v.cache.reads++
+		if v.cache.failAt == 0 || v.cache.failAt == v.cache.reads {
+			return nil, v.cache.err
+		}
 	}
 	return v.CacheView.GetCode(address)
 }
@@ -885,4 +890,25 @@ func TestAuthorityWithMissingCodeRejectsOnlyItsTransaction(t *testing.T) {
 	pool._stateCache = &failingCodeCache{Cache: pool._stateCache, addr: authority}
 
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrGetSenderInfo}, submitSetCode(t, pool, other, 2, auth))
+}
+
+func TestUnwoundFrameReadErrorKeepsSenderIDForLaterTxn(t *testing.T) {
+	ctx, pool, sender := framePoolEnv(t)
+	pool.chainID.SetUint64(1)
+	auth, authority := newTestAuthorization(t, pool, 1)
+	announceAccountState(t, pool, 1, remoteproto.Direction_FORWARD, authority, 0, testDelegation.Bytes)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitSetCode(t, pool, sender, 1, auth))
+	// The first read of the authority's code validates the ordinary transaction, the second checks the frame.
+	pool._stateCache = &failingCodeCache{Cache: pool._stateCache, addr: authority, err: errors.New("code read failed"), failAt: 2}
+
+	frame, ordinary := framePoolSlotWithNonce(t, authority, 1, 1, 2), newTestSenderTxnSlot(t, authority, 0)
+	var unwound TxnSlots
+	unwound.Append(ordinary, authority[:], false)
+	unwound.Append(frame, authority[:], false)
+	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
+	change.ChangeBatch[0].BlockHeight = 2
+	require.NoError(t, pool.OnNewBlock(ctx, change, unwound, TxnSlots{}, TxnSlots{}))
+
+	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
+	require.Contains(t, pool.byHash, string(ordinary.IDHash[:]), "the sender ID must stay valid for the sender's other unwound transaction")
 }
