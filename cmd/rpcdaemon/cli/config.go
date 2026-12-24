@@ -577,7 +577,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if !remoteEth.EnsureVersionCompatibility() {
 			rootCancel()
 		}
-		if mining != nil && !miningService.EnsureVersionCompatibility() {
+		if !miningService.EnsureVersionCompatibility() {
 			rootCancel()
 		}
 		if !txPoolService.EnsureVersionCompatibility() {
@@ -1036,12 +1036,12 @@ func (e *remoteRulesEngine) HasEngine() bool {
 	return e.engine.Load() != nil
 }
 
-func (e *remoteRulesEngine) validateEngineReady() error {
-	if !e.HasEngine() {
-		return errRemoteRulesEngineNotReady
+func (e *remoteRulesEngine) ready() (rules.Engine, error) {
+	engine := e.engine.Load()
+	if engine == nil {
+		return nil, errRemoteRulesEngineNotReady
 	}
-
-	return nil
+	return *engine, nil
 }
 
 // init - reasoning behind init is that we would like to initialise the remote rules engine either post rpcdaemon
@@ -1081,76 +1081,85 @@ func (e *remoteRulesEngine) init(db kv.RoDB, remoteKV remoteproto.KVClient, logg
 }
 
 func (e *remoteRulesEngine) Author(header *types.Header) (accounts.Address, error) {
-	if err := e.validateEngineReady(); err != nil {
+	engine, err := e.ready()
+	if err != nil {
 		return accounts.NilAddress, err
 	}
 
-	return (*e.engine.Load()).Author(header)
+	return engine.Author(header)
 }
 
 func (e *remoteRulesEngine) IsServiceTransaction(sender accounts.Address, syscall rules.SystemCall) bool {
-	if err := e.validateEngineReady(); err != nil {
+	engine, err := e.ready()
+	if err != nil {
 		panic(err)
 	}
 
-	return (*e.engine.Load()).IsServiceTransaction(sender, syscall)
+	return engine.IsServiceTransaction(sender, syscall)
 }
 
 func (e *remoteRulesEngine) Type() chain.RulesName {
-	if err := e.validateEngineReady(); err != nil {
+	engine, err := e.ready()
+	if err != nil {
 		panic(err)
 	}
 
-	return (*e.engine.Load()).Type()
+	return engine.Type()
 }
 
 func (e *remoteRulesEngine) CalculateRewards(config *chain.Config, header *types.Header, uncles []*types.Header, syscall rules.SystemCall) ([]rules.Reward, error) {
-	if err := e.validateEngineReady(); err != nil {
+	engine, err := e.ready()
+	if err != nil {
 		return nil, err
 	}
 
-	return (*e.engine.Load()).CalculateRewards(config, header, uncles, syscall)
+	return engine.CalculateRewards(config, header, uncles, syscall)
 }
 
 func (e *remoteRulesEngine) Close() error {
-	if err := e.validateEngineReady(); err != nil {
+	engine, err := e.ready()
+	if err != nil {
 		return err
 	}
 
-	return (*e.engine.Load()).Close()
+	return engine.Close()
 }
 
 func (e *remoteRulesEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header, state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks) error {
-	if err := e.validateEngineReady(); err != nil {
+	engine, err := e.ready()
+	if err != nil {
 		return err
 	}
-	return (*e.engine.Load()).Initialize(config, chain, header, state, syscall, logger, tracer)
+	return engine.Initialize(config, chain, header, state, syscall, logger, tracer)
 }
 
 func (e *remoteRulesEngine) GetTransferFunc() evmtypes.TransferFunc {
-	if err := e.validateEngineReady(); err != nil {
+	engine, err := e.ready()
+	if err != nil {
 		panic(err)
 	}
 
-	return (*e.engine.Load()).GetTransferFunc()
+	return engine.GetTransferFunc()
 }
 
 func (e *remoteRulesEngine) GetPostApplyMessageFunc() evmtypes.PostApplyMessageFunc {
-	if err := e.validateEngineReady(); err != nil {
+	engine, err := e.ready()
+	if err != nil {
 		panic(err)
 	}
 
-	return (*e.engine.Load()).GetPostApplyMessageFunc()
+	return engine.GetPostApplyMessageFunc()
 }
 
 func (e *remoteRulesEngine) ValidateBlockPostExecution(chainConfig *chain.Config, header *types.Header,
 	gasUsed, blobGasUsed uint64, checkReceipts, checkBloom bool,
 	receipts types.Receipts, txns types.Transactions, logger log.Logger,
 ) error {
-	if err := e.validateEngineReady(); err != nil {
+	engine, err := e.ready()
+	if err != nil {
 		return err
 	}
-	return (*e.engine.Load()).ValidateBlockPostExecution(chainConfig, header, gasUsed, blobGasUsed, checkReceipts, checkBloom, receipts, txns, logger)
+	return engine.ValidateBlockPostExecution(chainConfig, header, gasUsed, blobGasUsed, checkReceipts, checkBloom, receipts, txns, logger)
 }
 
 func (e *remoteRulesEngine) VerifyHeader(_ rules.ChainHeaderReader, _ *types.Header, _ bool) error {
@@ -1166,10 +1175,11 @@ func (e *remoteRulesEngine) Prepare(_ rules.ChainHeaderReader, _ *types.Header) 
 }
 
 func (e *remoteRulesEngine) Finalize(config *chain.Config, header *types.Header, state *state.TransactionState, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger) (types.FlatRequests, error) {
-	if err := e.validateEngineReady(); err != nil {
+	engine, err := e.ready()
+	if err != nil {
 		return nil, err
 	}
-	return (*e.engine.Load()).Finalize(config, header, state, uncles, receipts, withdrawals, chain, syscall, skipReceiptsEval, logger)
+	return engine.Finalize(config, header, state, uncles, receipts, withdrawals, chain, syscall, skipReceiptsEval, logger)
 }
 
 func (e *remoteRulesEngine) FinalizeAndAssemble(_ *chain.Config, _ *types.Header, _ *state.TransactionState, _ types.Transactions, _ []*types.Header, _ types.Receipts, _ []*types.Withdrawal, _ rules.ChainReader, _ rules.SystemCall, _ rules.Call, _ log.Logger) (*types.Block, types.FlatRequests, error) {
