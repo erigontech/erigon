@@ -17,7 +17,6 @@
 package gossip
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -26,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -59,6 +59,9 @@ type PeerBanner interface {
 const (
 	minPublishQueueSize = 64
 	peerBanQueueSize    = 256
+	// RelayQueueSize is the capacity of the RelayBackground queue. A caller that
+	// relays in bursts must not exceed it in one burst.
+	RelayQueueSize = 128
 )
 
 // publishQueueSizeFor sizes the background-publish queue to hold at least
@@ -81,9 +84,9 @@ var (
 	ErrPublishForkDigest     = errors.New("gossip: failed to resolve fork digest")
 )
 
-// publishQueueDroppedCounter counts messages that were never admitted to
-// the queue. publishAcceptedCounter and publishOutcomeCounter below track
-// admitted work separately: a message counted here was never accepted, so
+// publishQueueDroppedCounter counts publish attempts that were never admitted
+// to the queue. publishAcceptedCounter and publishOutcomeCounter below track
+// admitted work separately: an attempt counted here was never accepted, so
 // it must not also appear in publishOutcomeCounter, and vice versa.
 var publishQueueDroppedCounter = metrics.GetOrCreateCounterVec(
 	"caplin_gossip_publish_queue_rejected_total",
@@ -152,13 +155,15 @@ type GossipManager struct {
 	localNodeID    atomic.Pointer[enode.ID]
 
 	publishQueue chan publishJob
+	// relayQueue is drained by its own worker, so relays neither take capacity
+	// from publishQueue nor delay its jobs.
+	relayQueue   chan publishJob
 	peerBanQueue chan peerBan
 	// nowFunc returns the current time for expiry checks; time.Now unless
 	// overridden in tests.
 	nowFunc func() time.Time
-	// workerDone is closed once publishWorker has returned. Tests wait on
-	// this instead of polling.
-	workerDone chan struct{}
+	// workers tracks the two publish workers. Tests wait on it instead of polling.
+	workers sync.WaitGroup
 	// publishHookForTest, when non-nil, runs inside the publish worker
 	// immediately before the real Publish call. Tests use it to observe or
 	// pause a queued job at a known point.
@@ -199,16 +204,17 @@ func NewGossipManager(
 		subscribeAll:       subscribeAll,
 		activeIndicies:     activeIndicies,
 		publishQueue:       make(chan publishJob, publishQueueSizeFor(beaconConfig)),
+		relayQueue:         make(chan publishJob, RelayQueueSize),
 		peerBanQueue:       make(chan peerBan, peerBanQueueSize),
 		nowFunc:            time.Now,
-		workerDone:         make(chan struct{}),
 		lifetimeCtx:        cctx,
 		cancel:             cancel,
 	}
 
 	go gm.observeBandwidth(cctx, maxInboundTrafficPerPeer, maxOutboundTrafficPerPeer, adaptableTrafficRequirements)
 	go gm.goCheckForkAndResubscribe(cctx)
-	go gm.publishWorker(cctx)
+	gm.workers.Go(func() { gm.publishWorker(cctx, gm.publishQueue) })
+	gm.workers.Go(func() { gm.publishWorker(cctx, gm.relayQueue) })
 	go gm.runPeerBans(cctx)
 	//gm.stats.goPrintStats(cctx)
 	return gm
@@ -518,8 +524,8 @@ func (g *GossipManager) PublishToForkDigest(ctx context.Context, forkDigest comm
 // gossip topic without waiting for the network call: the actual publish
 // runs on this GossipManager's own background worker. It never blocks the
 // caller - not on queue capacity, and not on shutdown - though it does
-// resolve the fork digest, log synchronously, and clone data (the caller
-// keeps ownership of its own slice; the worker reads its own copy later).
+// resolve the fork digest and log synchronously. It takes ownership of
+// data: the worker reads it later, so the caller must not modify it.
 // The fork digest is captured now, at enqueue time, rather than
 // re-resolved when the worker drains the job, so a message accepted just
 // before a fork activates still publishes to the topic it was validated
@@ -530,16 +536,15 @@ func (g *GossipManager) PublishToForkDigest(ctx context.Context, forkDigest comm
 // 200. expiry, if non-zero, is the latest time this message is still worth
 // publishing - checked here and again just before the actual publish.
 func (g *GossipManager) PublishBackground(name string, data []byte, expiry time.Time, logCtx ...any) error {
-	return g.publishBackground(g.ethClock.CurrentForkDigest, name, data, expiry, logCtx)
+	return g.publishBackground(g.publishQueue, g.ethClock.CurrentForkDigest, name, data, expiry, logCtx)
 }
 
-// PublishBackgroundToForkDigest is PublishBackground for the topic of an
-// explicit fork digest instead of the current one.
-func (g *GossipManager) PublishBackgroundToForkDigest(forkDigest common.Bytes4, name string, data []byte, expiry time.Time, logCtx ...any) error {
-	return g.publishBackground(func() (common.Bytes4, error) { return forkDigest, nil }, name, data, expiry, logCtx)
+// RelayBackground implements Gossip.RelayBackground.
+func (g *GossipManager) RelayBackground(forkDigest common.Bytes4, name string, data []byte, expiry time.Time, logCtx ...any) error {
+	return g.publishBackground(g.relayQueue, func() (common.Bytes4, error) { return forkDigest, nil }, name, data, expiry, logCtx)
 }
 
-func (g *GossipManager) publishBackground(resolveForkDigest func() (common.Bytes4, error), name string, data []byte, expiry time.Time, logCtx []any) error {
+func (g *GossipManager) publishBackground(queue chan publishJob, resolveForkDigest func() (common.Bytes4, error), name string, data []byte, expiry time.Time, logCtx []any) error {
 	if g.lifetimeCtx.Err() != nil {
 		publishQueueDroppedCounter.WithLabelValues(name, "shutdown").Inc()
 		fields := append([]any{"topic", name}, logCtx...)
@@ -559,11 +564,8 @@ func (g *GossipManager) publishBackground(resolveForkDigest func() (common.Bytes
 		log.Warn("[GossipManager] failed to resolve fork digest, dropping message", fields...)
 		return fmt.Errorf("%w: %w", ErrPublishForkDigest, err)
 	}
-	// Cloned so a caller reusing or mutating data after this call returns
-	// can't change what the worker publishes later - the synchronous
-	// Publish read data before returning, so it never had this gap.
 	select {
-	case g.publishQueue <- publishJob{name: name, data: bytes.Clone(data), forkDigest: forkDigest, expiry: expiry, logCtx: logCtx}:
+	case queue <- publishJob{name: name, data: data, forkDigest: forkDigest, expiry: expiry, logCtx: logCtx}:
 		publishAcceptedCounter.WithLabelValues(name).Inc()
 		return nil
 	default:
@@ -577,13 +579,12 @@ func (g *GossipManager) publishBackground(resolveForkDigest func() (common.Bytes
 	}
 }
 
-func (g *GossipManager) publishWorker(ctx context.Context) {
-	defer close(g.workerDone)
+func (g *GossipManager) publishWorker(ctx context.Context, queue <-chan publishJob) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case job := <-g.publishQueue:
+		case job := <-queue:
 			g.runPublishJob(ctx, job)
 		}
 	}
