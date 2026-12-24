@@ -141,7 +141,7 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 		return blindedBlock.Full(nil, nil), nil
 	}
 	// No execution reader: return with nil txs/withdrawals (sufficient for block parent lookup).
-	if executionReader == nil {
+	if executionReader == nil && blindedBlock.Block.Body.ExecutionPayload.BlockHash != (common.Hash{}) {
 		return blindedBlock.Full(nil, nil), nil
 	}
 	blockNumber := blindedBlock.Block.Body.ExecutionPayload.BlockNumber
@@ -153,7 +153,7 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 	// We don't have beacon state here, but a zero BlockHash is a reliable indicator that
 	// execution is not yet enabled for this block.
 	if blockHash == (common.Hash{}) {
-		return blindedBlock.Full(nil, nil), nil
+		return blindedBlock.Full(&solid.TransactionsSSZ{}, nil), nil
 	}
 	txs, ws, err := executionReader.TransactionsAndWithdrawals(blockNumber, blockHash)
 	if err != nil {

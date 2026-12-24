@@ -22,6 +22,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"testing"
 	"testing/iotest"
@@ -513,5 +514,69 @@ func TestReadBlockHeaderForIntegrityAcceptsLegacyFlushedFrame(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tc.wantErr)
 		})
+	}
+}
+
+type failingBodyReader struct{ panicOnCallBlockReader }
+
+var errBodyUnavailable = errors.New("execution body unavailable")
+
+func (*failingBodyReader) TransactionsAndWithdrawals(uint64, common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
+	return nil, nil, errBodyUnavailable
+}
+
+func TestReadBlockFromSnapshotTransactionList(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for version := clparams.BellatrixVersion; version < clparams.GloasVersion; version++ {
+		for _, tc := range []struct {
+			name      string
+			blockHash common.Hash
+			reader    snapshot_format.ExecutionBlockReaderByNumber
+			wantJSON  string
+			wantErr   error
+		}{
+			{name: "zero hash", reader: &panicOnCallBlockReader{}, wantJSON: "[]"},
+			{name: "zero hash, no reader", wantJSON: "[]"},
+			{name: "unknown body, no reader", blockHash: common.Hash{1}, wantJSON: "null"},
+			{name: "unknown body, failing reader", blockHash: common.Hash{1}, reader: &failingBodyReader{}, wantErr: errBodyUnavailable},
+		} {
+			t.Run(version.String()+"/"+tc.name, func(t *testing.T) {
+				source := cltypes.NewSignedBeaconBlock(cfg, version)
+				source.Block.Body.ExecutionPayload.BlockHash = tc.blockHash
+				frame := writeBlockFrame(t, source)
+
+				block, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), tc.reader, cfg)
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				payload := block.Block.Body.ExecutionPayload
+				read := payload.Transactions
+
+				data, err := json.Marshal(payload)
+				require.NoError(t, err)
+				var fields map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(data, &fields))
+				require.JSONEq(t, tc.wantJSON, string(fields["transactions"]))
+				require.Same(t, read, payload.Transactions)
+				if tc.blockHash != (common.Hash{}) {
+					require.Nil(t, payload.Transactions)
+					return
+				}
+				require.NotNil(t, read)
+
+				wantSSZ, err := source.EncodeSSZ(nil)
+				require.NoError(t, err)
+				gotSSZ, err := block.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, wantSSZ, gotSSZ)
+				wantRoot, err := source.HashSSZ()
+				require.NoError(t, err)
+				gotRoot, err := block.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, wantRoot, gotRoot)
+			})
+		}
 	}
 }
