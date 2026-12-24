@@ -176,6 +176,7 @@ type Ethereum struct {
 	syncPruneOrder     stagedsync.PruneOrder
 
 	downloaderClient dbservices.DownloaderClient
+	caplinErr        chan error
 
 	notifications *shards.Notifications
 
@@ -943,6 +944,7 @@ func New(
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
 	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet()) {
+		backend.caplinErr = make(chan error, 1)
 		caplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
 		caplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
 		if caplinConfig.EnableEngineAPI {
@@ -962,6 +964,9 @@ func New(
 			if err := caplin1.RunCaplinService(ctx, executionEngine, caplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					logger.Error("could not start caplin", "err", err)
+					if ctx.Err() == nil {
+						backend.caplinErr <- err
+					}
 				}
 			}
 			ctxCancel()
@@ -1565,6 +1570,10 @@ func (s *Ethereum) ChainDB() kv.RwDB {
 
 func (s *Ethereum) ChainConfig() *chain.Config {
 	return s.chainConfig
+}
+
+func (s *Ethereum) CaplinError() <-chan error {
+	return s.caplinErr
 }
 
 func (s *Ethereum) StagedSync() *stagedsync.Sync {

@@ -274,7 +274,11 @@ func (n *Node) closeDataDir() {
 
 // Wait blocks until the node is closed.
 func (n *Node) Wait() {
-	<-n.stop
+	<-n.Done()
+}
+
+func (n *Node) Done() <-chan struct{} {
+	return n.stop
 }
 
 // RegisterLifecycle registers the given Lifecycle on the node.
