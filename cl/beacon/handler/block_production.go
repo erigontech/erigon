@@ -2830,7 +2830,6 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 	// todo: broadcast_validation
 
 	signedBlindedBlock := cltypes.NewSignedBlindedBeaconBlock(a.beaconChainCfg, version)
-	signedBlindedBlock.Block.SetVersion(version)
 	limit, err := a.publishedBlockBodyLimit(version, true)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
@@ -2858,7 +2857,9 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 	if isJSON {
-		signedBlindedBlock.Block.SetVersion(version)
+		if err := signedBlindedBlock.Block.SetVersion(version); err != nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+		}
 	}
 	// submit and unblind the signedBlindedBlock
 	blockPayload, blobsBundle, executionRequests, err := a.builderClient.SubmitBlindedBlocks(r.Context(), signedBlindedBlock)

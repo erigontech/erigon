@@ -19,6 +19,7 @@ package cltypes
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -230,6 +231,84 @@ func TestBlindedBeaconBodyKzgCommitmentMerkleProofMatchesFullBody(t *testing.T) 
 			}
 			_, err = blinded.KzgCommitmentMerkleProof(commitments)
 			require.Error(t, err)
+		})
+	}
+}
+
+func blindedBodyWithAttestation(t *testing.T, cfg *clparams.BeaconChainConfig, version clparams.StateVersion) *BlindedBeaconBody {
+	t.Helper()
+	body := NewBlindedBeaconBody(cfg, version)
+	attestation := &solid.Attestation{
+		AggregationBits: solid.BitlistFromBytes([]byte{0b00000101}, int(cfg.MaxValidatorsPerCommittee)),
+		Data:            &solid.AttestationData{Slot: 1, CommitteeIndex: 1},
+	}
+	if version.AfterOrEqual(clparams.ElectraVersion) {
+		attestation.AggregationBits = solid.BitlistFromBytes([]byte{0b00000101}, int(cfg.MaxCommitteesPerSlot*cfg.MaxValidatorsPerCommittee))
+		attestation.Data.CommitteeIndex = 0
+		attestation.CommitteeBits = solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+		require.NoError(t, attestation.CommitteeBits.SetBitAt(1, true))
+	}
+	attestation.Signature[0] = 1
+	body.Attestations.Append(attestation)
+	return body
+}
+
+func TestBlindedBeaconBodySetVersionRejectsAttestationsAcrossElectra(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, tc := range []struct{ from, to clparams.StateVersion }{
+		{clparams.DenebVersion, clparams.ElectraVersion},
+		{clparams.ElectraVersion, clparams.DenebVersion},
+		{clparams.CapellaVersion, clparams.FuluVersion},
+	} {
+		t.Run(tc.from.String()+"_to_"+tc.to.String(), func(t *testing.T) {
+			body := blindedBodyWithAttestation(t, cfg, tc.from)
+			encoded := requireEncodedSSZ(t, body)
+			root := requireSSZRoot(t, body)
+
+			require.ErrorIs(t, body.SetVersion(tc.to), errAttestationsAcrossElectra)
+			require.Equal(t, tc.from, body.Version)
+			require.Equal(t, encoded, requireEncodedSSZ(t, body))
+			require.Equal(t, root, requireSSZRoot(t, body))
+			decoded := NewBlindedBeaconBody(cfg, tc.from)
+			require.NoError(t, decoded.DecodeSSZ(encoded, int(tc.from)))
+			require.Equal(t, root, requireSSZRoot(t, decoded))
+		})
+	}
+}
+
+func TestBlindedBeaconBodySetVersionKeepsAttestationLayout(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, tc := range []struct {
+		from, to    clparams.StateVersion
+		attestation bool
+	}{
+		{clparams.DenebVersion, clparams.DenebVersion, true},
+		{clparams.ElectraVersion, clparams.ElectraVersion, true},
+		{clparams.CapellaVersion, clparams.DenebVersion, true},
+		{clparams.ElectraVersion, clparams.FuluVersion, true},
+		{clparams.DenebVersion, clparams.ElectraVersion, false},
+		{clparams.ElectraVersion, clparams.DenebVersion, false},
+	} {
+		t.Run(tc.from.String()+"_to_"+tc.to.String(), func(t *testing.T) {
+			body := NewBlindedBeaconBody(cfg, tc.from)
+			if tc.attestation {
+				body = blindedBodyWithAttestation(t, cfg, tc.from)
+			}
+			require.NoError(t, body.SetVersion(tc.to))
+			require.Equal(t, tc.to, body.Version)
+
+			encoded := requireEncodedSSZ(t, body)
+			decoded := NewBlindedBeaconBody(cfg, tc.to)
+			require.NoError(t, decoded.DecodeSSZ(encoded, int(tc.to)))
+			require.Equal(t, requireSSZRoot(t, decoded), requireSSZRoot(t, body))
+			require.Equal(t, encoded, requireEncodedSSZ(t, decoded))
+
+			data, err := json.Marshal(body)
+			require.NoError(t, err)
+			require.Equal(t, tc.attestation && tc.to.AfterOrEqual(clparams.ElectraVersion), strings.Contains(string(data), `"committee_bits"`))
+			if !tc.attestation {
+				require.Equal(t, requireSSZRoot(t, NewBlindedBeaconBody(cfg, tc.to)), requireSSZRoot(t, body))
+			}
 		})
 	}
 }

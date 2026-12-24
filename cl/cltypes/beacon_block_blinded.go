@@ -40,6 +40,8 @@ var (
 	_ GenericBeaconBody  = (*BlindedBeaconBody)(nil)
 )
 
+var errAttestationsAcrossElectra = errors.New("attestations cannot change layout across the Electra fork")
+
 // Definitions of SignedBlindedBeaconBlock
 // SignedBlindedBeaconBlock contains a signature and a BlindedBeaconBlock.
 type SignedBlindedBeaconBlock struct {
@@ -165,9 +167,8 @@ func (b *BlindedBeaconBlock) Full(txs *solid.TransactionsSSZ, withdrawals *solid
 	}
 }
 
-func (b *BlindedBeaconBlock) SetVersion(version clparams.StateVersion) *BlindedBeaconBlock {
-	b.Body.SetVersion(version)
-	return b
+func (b *BlindedBeaconBlock) SetVersion(version clparams.StateVersion) error {
+	return b.Body.SetVersion(version)
 }
 
 func (b *BlindedBeaconBlock) EncodeSSZ(buf []byte) (dst []byte, err error) {
@@ -322,17 +323,16 @@ func (b *BlindedBeaconBody) resetAttesterLists(version clparams.StateVersion) {
 		}
 	}
 	b.AttesterSlashings = slashings
-	attestations := solid.NewDynamicListSSZ[*solid.Attestation](limits.attestations)
-	if b.Attestations != nil {
-		for i := range b.Attestations.Len() {
-			attestations.Append(b.Attestations.Get(i))
-		}
-	}
-	b.Attestations = attestations
+	b.Attestations = solid.NewDynamicListSSZ[*solid.Attestation](limits.attestations)
 }
 
-func (b *BlindedBeaconBody) SetVersion(version clparams.StateVersion) *BlindedBeaconBody {
+// SetVersion rejects a change across Electra while the body holds attestations: Electra changed the Attestation
+// container, so they cannot be converted without changing signed data.
+func (b *BlindedBeaconBody) SetVersion(version clparams.StateVersion) error {
 	if b.Version.AfterOrEqual(clparams.ElectraVersion) != version.AfterOrEqual(clparams.ElectraVersion) {
+		if b.Attestations != nil && b.Attestations.Len() > 0 {
+			return errAttestationsAcrossElectra
+		}
 		b.resetAttesterLists(version)
 		if version < clparams.ElectraVersion {
 			b.ExecutionRequests = nil
@@ -352,7 +352,7 @@ func (b *BlindedBeaconBody) SetVersion(version clparams.StateVersion) *BlindedBe
 	} else {
 		b.ExecutionPayload.SetVersion(version)
 	}
-	return b
+	return nil
 }
 
 // ensureNilFields initializes any nil fields required for SSZ encoding/hashing.
