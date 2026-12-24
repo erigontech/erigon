@@ -238,11 +238,7 @@ func (r *queryResolver) Pending(ctx context.Context) (*model.Pending, error) {
 	}
 	transactions := make([]*model.Transaction, 0, len(txns))
 	for _, txn := range txns {
-		transactions = append(transactions, &model.Transaction{
-			Nonce: hexutil.EncodeUint64(txn.GetNonce()),
-			Gas:   txn.GetGasLimit(),
-			Hash:  txn.Hash().Hex(),
-		})
+		transactions = append(transactions, buildPendingTransaction(txn))
 	}
 	return &model.Pending{
 		TransactionCount: uint64(len(txns)),
@@ -338,7 +334,7 @@ func (r *transactionResolver) From(ctx context.Context, obj *model.Transaction, 
 	if obj.From == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.From.Address, obj.Block.Number, block)
+	return r.resolveAccountAtBlock(ctx, obj.From.Address, obj.From.BlockNum, block)
 }
 
 // To is the resolver for the to field.
@@ -346,7 +342,7 @@ func (r *transactionResolver) To(ctx context.Context, obj *model.Transaction, bl
 	if obj.To == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.To.Address, obj.Block.Number, block)
+	return r.resolveAccountAtBlock(ctx, obj.To.Address, obj.To.BlockNum, block)
 }
 
 // CreatedContract is the resolver for the createdContract field.
