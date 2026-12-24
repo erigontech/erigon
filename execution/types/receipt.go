@@ -683,6 +683,12 @@ func (rs Receipts) Copy() Receipts {
 // EncodeIndex encodes the i'th receipt to w.
 func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
 	r := rs[i]
+	// The receipt-trie leaf is distinct from the wire encoding: under the
+	// EIP-8141 tree-hash it is FRAME_TX_TYPE ‖ hash_tree_root(ssz_receipt).
+	if r.Type == FrameTxType && frameSSZTreeHashEnabled() {
+		w.Write(r.sszReceiptTrieValue())
+		return
+	}
 	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, *r.LogsBloom(), r.Logs}
 	if r.Type == LegacyTxType {
 		if err := rlp.Encode(w, data); err != nil {

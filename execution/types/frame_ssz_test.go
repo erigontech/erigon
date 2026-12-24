@@ -222,3 +222,72 @@ func TestFrameSSZWireToggle(t *testing.T) {
 	require.Equal(t, tx.SenderAddress, ftx.SenderAddress)
 	require.Equal(t, tx.sszSigningHash(), ftx.sszSigningHash())
 }
+
+func mustChunk(s string) sszChunk {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != bytesPerChunk {
+		panic("bad chunk hex")
+	}
+	var c sszChunk
+	copy(c[:], b)
+	return c
+}
+
+func TestFrameSSZTransactionRoot(t *testing.T) {
+	t1 := repByte(0x22)
+	// Same fields as tx1 in TestFrameSSZSigningHash, so its payload root is the
+	// known vector; with no proof frames the proofs root is the empty
+	// progressive-list root (also a known vector). The transaction root is
+	// hashNodes of the two, anchoring it to external vectors.
+	tx := &FrameTransaction{
+		ChainID: *uint256.NewInt(1), Nonce: 5, SenderAddress: repByte(0x11),
+		Frames: []Frame{{Mode: 0, Flags: 3, Target: &t1, Limits: mdgas.MdGas{Execution: 21000}, Value: *uint256.NewInt(1000)}},
+		Fees:   FrameFees{MaxFee: *uint256.NewInt(2000000000), TipCap: *uint256.NewInt(1000000000)},
+	}
+	payloadRoot := mustChunk("899ca2e7ce68fb8c8851de4362d084f9630fb6c42f195bce5c8a889086cf1c36bb416609540e740b")
+	emptyProofs := mustChunk("e23705e003f45d695b63c3e87ab8fdc8226b493e61c42df923cc0f03b553aaafeb3e73f6eebbc399")
+	require.Equal(t, payloadRoot, tx.sszPayloadRoot())
+	require.Equal(t, hashNodes(payloadRoot, emptyProofs), tx.sszTransactionRoot())
+
+	tv := tx.sszTxTrieValue()
+	require.Equal(t, byte(FrameTxType), tv[0])
+	require.Len(t, tv, 1+bytesPerChunk)
+	root := tx.sszTransactionRoot()
+	require.Equal(t, root[:], tv[1:])
+}
+
+func TestFrameSSZEncodeIndexSwitch(t *testing.T) {
+	t1 := repByte(0x22)
+	tx := &FrameTransaction{
+		ChainID: *uint256.NewInt(1), Nonce: 5, SenderAddress: repByte(0x11),
+		Frames: []Frame{{Mode: 0, Flags: 3, Target: &t1, Limits: mdgas.MdGas{Execution: 21000}, Value: *uint256.NewInt(1000)}},
+		Fees:   FrameFees{MaxFee: *uint256.NewInt(2), TipCap: *uint256.NewInt(1)},
+	}
+	list := Transactions{tx}
+
+	var rlpBuf bytes.Buffer
+	list.EncodeIndex(0, &rlpBuf)
+	require.Equal(t, byte(FrameTxType), rlpBuf.Bytes()[0])
+	require.Greater(t, rlpBuf.Len(), 1+bytesPerChunk, "RLP leaf is the full encoding, not just the root")
+
+	SetFrameSSZTreeHash(true)
+	defer SetFrameSSZTreeHash(false)
+	var sszBuf bytes.Buffer
+	list.EncodeIndex(0, &sszBuf)
+	require.Equal(t, tx.sszTxTrieValue(), sszBuf.Bytes(), "treehash on: tx-trie leaf is FRAME_TX_TYPE || root")
+	require.Len(t, sszBuf.Bytes(), 1+bytesPerChunk)
+
+	// A receipt leaf switches the same way.
+	payer := repByte(0x99)
+	r := &Receipt{Type: FrameTxType, CumulativeGasUsed: 21000, Payer: &payer, FrameReceipts: []FrameReceipt{
+		{Status: 1, GasUsed: mdgas.MdGas{Execution: 21000}, Logs: Logs{{Address: repByte(0x01), Topics: []common.Hash{{0x11}, {0x22}}, Data: []byte{0xaa, 0xbb}}}},
+	}}
+	var rbuf bytes.Buffer
+	Receipts{r}.EncodeIndex(0, &rbuf)
+	require.Equal(t, r.sszReceiptTrieValue(), rbuf.Bytes())
+	require.Equal(t, byte(FrameTxType), rbuf.Bytes()[0])
+	require.Len(t, rbuf.Bytes(), 1+bytesPerChunk)
+	// Sensitive to content.
+	r2 := &Receipt{Type: FrameTxType, CumulativeGasUsed: 21001, Payer: &payer, FrameReceipts: r.FrameReceipts}
+	require.NotEqual(t, r.sszReceiptRoot(), r2.sszReceiptRoot())
+}

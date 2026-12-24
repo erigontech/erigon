@@ -478,6 +478,12 @@ func (s Transactions) Len() int { return len(s) }
 // because we assume that *Transaction will only ever contain valid txs that were either
 // constructed by decoding or via public API in this package.
 func (s Transactions) EncodeIndex(i int, w *bytes.Buffer) {
+	// The transaction-trie leaf is distinct from the wire encoding: under the
+	// EIP-8141 tree-hash it is FRAME_TX_TYPE ‖ hash_tree_root, not the serialized tx.
+	if ftx, ok := s[i].(*FrameTransaction); ok && frameSSZTreeHashEnabled() {
+		w.Write(ftx.sszTxTrieValue())
+		return
+	}
 	if err := s[i].MarshalBinary(w); err != nil {
 		panic(err)
 	}
