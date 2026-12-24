@@ -189,6 +189,17 @@ func (m *Memory) allocatedCopy(dst, src, length *uint256.Int) bool {
 		length[0] <= n && max(dst[0], src[0]) <= n-length[0]
 }
 
+// allocatedWrite reports whether writing length bytes at off stays in allocated
+// memory, so it costs no expansion gas. Zero bytes do at any offset, as
+// calcMemSize64 has it.
+func (m *Memory) allocatedWrite(off, length *uint256.Int) bool {
+	n, l := uint64(len(m.store)), length[0]
+	// All ones for a non-empty write, else zero: a branch here spills run's loop registers.
+	nonEmpty := -((l | -l) >> 63)
+	return length[1]|length[2]|length[3] == 0 && l <= n &&
+		(off[1]|off[2]|off[3])&nonEmpty == 0 && off[0]&nonEmpty <= n-l
+}
+
 // Len returns the length of the backing slice
 func (m *Memory) Len() int {
 	return len(m.store)

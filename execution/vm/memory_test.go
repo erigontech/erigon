@@ -22,6 +22,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/holiman/uint256"
+
 	"github.com/erigontech/erigon/common"
 )
 
@@ -120,6 +122,28 @@ func TestMemoryResizeCapacity(t *testing.T) {
 	m.Resize(2*memoryPageSize + 32)
 	if got := cap(m.store); got != 4*memoryPageSize {
 		t.Fatalf("grow past two pages: cap %d, want %d", got, 4*memoryPageSize)
+	}
+}
+
+// TestAllocatedWriteZeroLength pins that writing zero bytes needs no memory at
+// any offset, as calcMemSize64 has it, while a non-empty write must fit.
+func TestAllocatedWriteZeroLength(t *testing.T) {
+	t.Parallel()
+	var m Memory
+	huge := new(uint256.Int).Lsh(uint256.NewInt(1), 200)
+	zero, one, seven := uint256.NewInt(0), uint256.NewInt(1), uint256.NewInt(7)
+	if !m.allocatedWrite(seven, zero) || !m.allocatedWrite(huge, zero) {
+		t.Fatal("zero bytes at any offset need no memory")
+	}
+	if m.allocatedWrite(zero, one) || m.allocatedWrite(zero, huge) {
+		t.Fatal("a byte does not fit in empty memory")
+	}
+	m.Resize(32)
+	if !m.allocatedWrite(uint256.NewInt(31), one) || m.allocatedWrite(uint256.NewInt(32), one) || m.allocatedWrite(huge, one) {
+		t.Fatal("one byte fits only inside the 32 allocated bytes")
+	}
+	if !m.allocatedWrite(zero, uint256.NewInt(32)) || m.allocatedWrite(one, uint256.NewInt(32)) {
+		t.Fatal("32 bytes fit only at offset 0")
 	}
 }
 
