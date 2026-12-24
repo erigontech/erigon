@@ -294,13 +294,13 @@ func TestDispatcherRefreshesIncompleteAccountChanges(t *testing.T) {
 			stateVersion, err := rawdb.GetStateVersion(tx)
 			require.NoError(t, err)
 			require.Equal(t, stateVersion, capture.batch.StateVersionId)
-			coherent := kvcache.New(kvcache.DefaultCoherentConfig)
-			coherent.OnNewBlock(capture.batch)
-			view, err = coherent.View(ctx, tx)
+			snapshot := kvcache.NewSnapshotBatchCache()
+			snapshot.OnNewBlock(capture.batch)
+			view, err = snapshot.View(ctx, tx)
 			require.NoError(t, err)
 			value, err = view.Get(address[:])
 			require.NoError(t, err)
-			require.Equal(t, want, value, "the coherent cache must agree with the committed state")
+			require.Equal(t, want, value, "the snapshot cache must agree with the committed state")
 		})
 	}
 }

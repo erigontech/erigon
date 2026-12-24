@@ -98,7 +98,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.WsCompressionFlag,
 	&utils.HTTPTraceFlag,
 	&utils.HTTPDebugSingleFlag,
-	&utils.StateCacheFlag,
+	&utils.StateCacheFlag, // Deprecated - kept for backward compatibility, no effect
 	&utils.RpcBatchConcurrencyFlag,
 	&utils.RpcStreamingDisableFlag,
 	&utils.DBReadConcurrencyFlag,
