@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -94,8 +95,10 @@ func TestBuildFilesStopsWhenEveryMergeRangeIsSkipped(t *testing.T) {
 	br := NewBlockRetire(t.Context(), 1, dirs, NewBlockReader(snapshots), nil, nil, chainspec.Mainnet.Config, &cfg, nil, nil, logger)
 	defer br.Close()
 
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
 	passes := 0
-	require.NoError(t, br.BuildFiles(t.Context(), 0, 0, log.LvlInfo, dbservices.NoopSeederClient{}, func() error {
+	require.NoError(t, br.BuildFiles(ctx, 0, 0, log.LvlInfo, dbservices.NoopSeederClient{}, func() error {
 		passes++
 		if passes > 1 {
 			return errors.New("a second retire pass started with nothing to merge")
