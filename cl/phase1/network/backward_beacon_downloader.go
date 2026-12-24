@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
@@ -1298,6 +1299,15 @@ func (b *BackwardBeaconDownloader) canSkipRoot(ctx context.Context, tx kv.Tx, el
 			return false
 		}
 		if blockHash == (common.Hash{}) {
+			return false
+		}
+	} else {
+		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, blockRoot))
+		if err != nil {
+			log.Warn("Failed to read beacon block body", "err", err)
+			return false
+		}
+		if len(body) == 0 {
 			return false
 		}
 	}

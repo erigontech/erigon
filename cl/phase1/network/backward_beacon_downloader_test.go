@@ -57,6 +57,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
@@ -3463,4 +3464,127 @@ func TestBackwardBeaconDownloaderCountsOnlyProcessedBlocks(t *testing.T) {
 	require.NoError(t, b.processResponses(t.Context(), responses))
 	require.Equal(t, uint64(2), b.Processed())
 	require.Equal(t, uint64(9), b.Progress())
+}
+
+func TestBackwardBeaconDownloaderDownloadsAgainABlockWhoseBodyWasPruned(t *testing.T) {
+	blocks := []*cltypes.SignedBeaconBlock{makeDenebBlock(100), makeDenebBlock(101), makeDenebBlock(102)}
+	for i, block := range blocks {
+		block.Block.Body.ExecutionPayload.BlockNumber = block.Block.Slot
+		block.Block.Body.ExecutionPayload.BlockHash = hash(byte(0x10 + i))
+	}
+	linkBeaconBlocks(t, blocks...)
+	roots := make([]common.Hash, len(blocks))
+	for i, block := range blocks {
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		roots[i] = root
+	}
+
+	for _, tt := range []struct {
+		name         string
+		pruneTo      uint64
+		wantExpected common.Hash
+		wantProgress uint64
+	}{
+		{name: "stored bodies are skipped", wantExpected: blocks[0].Block.ParentRoot, wantProgress: 99},
+		{name: "skip stops at the first pruned body", pruneTo: 101, wantExpected: roots[0], wantProgress: 100},
+		{name: "a pruned top body is downloaded", pruneTo: 103, wantExpected: roots[2], wantProgress: 102},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			t.Cleanup(db.Close)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, block := range blocks {
+					if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+						return err
+					}
+				}
+				return beacon_indicies.PruneBlocks(tx, tt.pruneTo)
+			}))
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
+			engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(1_000)).AnyTimes()
+			downloader := &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: roots[2], beaconCfg: &clparams.MainnetBeaconConfig, db: db, engine: engine}
+			downloader.slotToDownload.Store(blocks[2].Block.Slot)
+
+			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+			require.Equal(t, tt.wantExpected, downloader.expectedRoot)
+			require.Equal(t, tt.wantProgress, downloader.Progress())
+		})
+	}
+}
+
+func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	blocks := make([]*cltypes.SignedBeaconBlock, 3)
+	for i := range blocks {
+		blocks[i] = cltypes.NewSignedBeaconBlock(&cfg, clparams.DenebVersion)
+		blocks[i].Block.Slot = 100 + uint64(i)
+		blocks[i].Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
+		blocks[i].Block.Body.ExecutionPayload.BlockNumber = blocks[i].Block.Slot
+		blocks[i].Block.Body.ExecutionPayload.BlockHash = hash(byte(0x30 + i))
+	}
+	linkBeaconBlocks(t, blocks...)
+	roots := make([]common.Hash, len(blocks))
+	for i, block := range blocks {
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		roots[i] = root
+	}
+	encodedTop, err := blocks[2].EncodeSSZ(nil)
+	require.NoError(t, err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/eth/v2/beacon/blocks/102" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Eth-Consensus-Version", "deneb")
+		_, _ = w.Write(encodedTop)
+	}))
+	defer server.Close()
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	t.Cleanup(db.Close)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range blocks {
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+				return err
+			}
+		}
+		return beacon_indicies.PruneBlocks(tx, 103)
+	}))
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
+	engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(1_000)).AnyTimes()
+	downloader := &BackwardBeaconDownloader{
+		ctx:             t.Context(),
+		expectedRoot:    roots[2],
+		httpFallbackURL: server.URL,
+		beaconCfg:       &cfg,
+		db:              db,
+		engine:          engine,
+		neverSkip:       true,
+		reqInterval:     time.NewTicker(time.Hour),
+	}
+	defer downloader.reqInterval.Stop()
+	downloader.httpPreferred.Store(true)
+	downloader.slotToDownload.Store(102)
+	downloader.SetOnNewBlock(func(block *cltypes.SignedBeaconBlock, _ *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
+		return false, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true)
+		})
+	})
+
+	require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+	require.Equal(t, roots[2], downloader.expectedRoot)
+	require.NoError(t, downloader.RequestMore(t.Context()))
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(102, roots[2]))
+		require.NoError(t, err)
+		require.NotEmpty(t, body, "the downloaded block must restore its body")
+		return nil
+	}))
+	require.Equal(t, roots[1], downloader.expectedRoot, "the next pruned parent must be downloaded too")
+	require.Equal(t, uint64(101), downloader.Progress())
 }
