@@ -1003,14 +1003,14 @@ func (r *HistoricalStatesReader) ReadPreviousMatchingAttesters(tx kv.Tx, kvGette
 		return nil, nil, err
 	}
 	mixPosition := (prevEpoch + r.cfg.EpochsPerHistoricalVector - r.cfg.MinSeedLookahead - 1) % r.cfg.EpochsPerHistoricalVector
+	mix, err := r.ReadRandaoMixBySlotAndIndex(kvGetter, prevEpoch*r.cfg.SlotsPerEpoch, mixPosition)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	matching := solid.NewParticipationBitList(validatorLength, int(r.cfg.ValidatorRegistryLimit))
 	minInclusionDelays := make([]uint64, validatorLength)
 	if err := solid.RangeErr[*solid.PendingAttestation](previousAttestations, func(_ int, pa *solid.PendingAttestation, _ int) error {
-		mix, err := r.ReadRandaoMixBySlotAndIndex(kvGetter, pa.Data.Slot, mixPosition)
-		if err != nil {
-			return err
-		}
 		headRoot, err := r.readHistoricalBlockRoot(kvGetter, slot, pa.Data.Slot%r.cfg.SlotsPerHistoricalRoot)
 		if err != nil {
 			return err

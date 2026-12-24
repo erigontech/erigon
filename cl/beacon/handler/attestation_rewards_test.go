@@ -150,6 +150,7 @@ func TestAttestationRewardsPhase0(t *testing.T) {
 	}{
 		{name: "leak", startFinalized: finalized, endFinalized: leakFinalizedEpoch, leak: true},
 		{name: "epoch end stops the leak", startFinalized: leakFinalizedEpoch, endFinalized: finalized},
+		{name: "finality delay at the limit", startFinalized: leakFinalizedEpoch, endFinalized: state.PreviousEpoch(postState) - cfg.MinEpochsToInactivityPenalty},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := phase0Transition(t, tc.endFinalized)
