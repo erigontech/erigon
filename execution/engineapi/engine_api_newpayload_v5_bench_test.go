@@ -176,7 +176,7 @@ func BenchmarkNewPayloadV5RLP(b *testing.B) {
 		b.Run(fmt.Sprintf("%s/mb=%d", c.name, (len(*payload.BlockAccessList)+c.txs*c.txDataSize)>>20), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				bal, err := types.DecodeBlockAccessListSidecarForBlock(*payload.BlockAccessList, benchV5GasLimit, len(payload.Transactions))
+				bal, err := types.DecodeBlockAccessListSidecarForBlock(*payload.BlockAccessList, benchV5GasLimit, len(payload.Transactions), false)
 				if err != nil {
 					b.Fatal(err)
 				}

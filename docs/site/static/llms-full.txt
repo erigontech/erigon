@@ -453,7 +453,7 @@ docker pull erigontech/erigon:<version_tag>
 For example:
 
 ```sh
-docker pull erigontech/erigon:v3.6.1
+docker pull erigontech/erigon:v3.9.0
 ```
 
 **3. Start the Erigon container**
@@ -467,7 +467,7 @@ docker run -it erigontech/erigon:<version_tag> <flags>
 For example:
 
 ```sh
-docker run -it erigontech/erigon:v3.6.1 --chain=hoodi --prune.mode=minimal --datadir /erigon-data
+docker run -it erigontech/erigon:v3.9.0 --chain=hoodi --prune.mode=minimal --datadir /erigon-data
 ```
 
 - `-v` connects a folder on your computer to the container (must have authorization)
@@ -482,16 +482,16 @@ docker run -it erigontech/erigon:v3.6.1 --chain=hoodi --prune.mode=minimal --dat
 
 **1. Select Your Processor Architecture and Download**
 
-Go to the Erigon [releases page](https://github.com/erigontech/erigon/releases) on GitHub and select the latest stable version (e.g., v3.6.1) or whichever version you prefer.
+Go to the Erigon [releases page](https://github.com/erigontech/erigon/releases) on GitHub and select the latest stable version (e.g., v3.9.0) or whichever version you prefer.
 
 Download the appropriate binary file for your processor architecture:
 
 | Processor Type | Binary File Type | Example File Name |
 | --- | --- | --- |
-| 64-bit Intel/AMD | Debian Package (.deb) | erigon_3.6.1_amd64.deb |
-| 64-bit ARM | Debian Package (.deb) | erigon_3.6.1_arm64.deb |
-| 64-bit Intel/AMD | Compressed Archive (.tar.gz) | erigon_v3.6.1_linux_amd64.tar.gz |
-| 64-bit ARM | Compressed Archive (.tar.gz) | erigon_v3.6.1_linux_arm64.tar.gz |
+| 64-bit Intel/AMD | Debian Package (.deb) | erigon_3.9.0_amd64.deb |
+| 64-bit ARM | Debian Package (.deb) | erigon_3.9.0_arm64.deb |
+| 64-bit Intel/AMD | Compressed Archive (.tar.gz) | erigon_v3.9.0_linux_amd64.tar.gz |
+| 64-bit ARM | Compressed Archive (.tar.gz) | erigon_v3.9.0_linux_arm64.tar.gz |
 
 The amd64 artifacts are compiled for the `x86-64-v2` baseline (SSE4.2, POPCNT). Intel Nehalem (2008) and AMD Bulldozer (2011) or newer qualify; older hardware is not supported.
 
@@ -512,7 +512,7 @@ sha256sum <DOWNLOADED_FILE_NAME>
 Example with a `tar.gz` file:
 
 ```sh
-sha256sum erigon_v3.6.1_linux_amd64.tar.gz
+sha256sum erigon_v3.9.0_linux_amd64.tar.gz
 ```
 
 This command will output a long string (the computed checksum) followed by the file name.
@@ -632,7 +632,7 @@ git fetch --tags
 Check out the desired version tag by replacing `<tag_name>` with the version you want. Normally the latest stable version is the best; check the official [Release Notes](https://github.com/erigontech/erigon/releases). For example:
 
 ```sh
-git checkout v3.6.1
+git checkout v3.9.0
 ```
 
 **2.3 Compile the Software**
@@ -741,7 +741,7 @@ git fetch --tags
 Check out the desired version tag by replacing `<tag_name>` with the version you want. Normally the latest stable version is the best; check the official [Release Notes](https://github.com/erigontech/erigon/releases). For example:
 
 ```bash
-git checkout v3.6.1
+git checkout v3.9.0
 ```
 
 You might need to change the `ExecutionPolicy` to allow scripts created locally or signed by a trusted publisher to run. Open a **Powershell session as Administrator** and type:
@@ -996,7 +996,7 @@ Create a new file named `docker-compose.yml` in a directory where you want to ma
 ```yaml
 services:
   erigon:
-    image: erigontech/erigon:v3.6.1
+    image: erigontech/erigon:v3.9.0
     container_name: erigon-node
     restart: always
     command:
@@ -1041,7 +1041,7 @@ echo "EXTERNAL_IP=$(curl -s https://api.ipify.org)" > .env
 
 or by exporting it in your shell. Forward the `30303`, `42069`, `4000` and `4001` ports on your router, plus the QUIC UDP port used by your image; otherwise, peers still cannot reach you.
 
-QUIC support depends on the image version. v3.7.1 uses `4001/udp`; builds that include `--caplin.quic.disable` default to `4002/udp`. Check `docker run --rm erigontech/erigon:v3.6.1 --help` for `--caplin.discovery.quicport`, and keep only the QUIC UDP mapping that matches its port. If that option is absent, the image has no QUIC support; remove both QUIC UDP mappings. Keep `4001:4001/tcp` in all cases.
+QUIC support depends on the image version. v3.7.1 uses `4001/udp`; builds that include `--caplin.quic.disable` default to `4002/udp`. Check `docker run --rm erigontech/erigon:v3.9.0 --help` for `--caplin.discovery.quicport`, and keep only the QUIC UDP mapping that matches its port. If that option is absent, the image has no QUIC support; remove both QUIC UDP mappings. Keep `4001:4001/tcp` in all cases.
 
 If only the QUIC port cannot be published, add `--caplin.quic.disable` to the `command` block **only if the selected image's `--help` lists it**, and remove both QUIC UDP mappings. This switch is unavailable in v3.7.1 and earlier. Caplin still needs `4000/udp` for discovery whether or not QUIC is enabled.
 
@@ -1089,7 +1089,7 @@ Publishing each port individually is explicit, but Docker's Network Address Tran
 ```yaml
 services:
   erigon:
-    image: erigontech/erigon:v3.6.1
+    image: erigontech/erigon:v3.9.0
     network_mode: host
     command:
       - --chain=mainnet
@@ -1215,7 +1215,7 @@ Create a new file named `docker-compose.yml` in a directory where you want to ma
 ```yaml
 services:
   erigon:
-    image: erigontech/erigon:v3.6.1
+    image: erigontech/erigon:v3.9.0
     container_name: erigon-node
     restart: always
     command:
@@ -1260,7 +1260,7 @@ echo "EXTERNAL_IP=$(curl -s https://api.ipify.org)" > .env
 
 or by exporting it in your shell. Forward the `30303`, `42069`, `4000` and `4001` ports on your router, plus the QUIC UDP port used by your image, otherwise peers still cannot reach you.
 
-QUIC support depends on the image version. v3.7.1 uses `4001/udp`; builds that include `--caplin.quic.disable` default to `4002/udp`. Check `docker run --rm erigontech/erigon:v3.6.1 --help` for `--caplin.discovery.quicport`, and keep only the QUIC UDP mapping that matches its port. If that option is absent, the image has no QUIC support; remove both QUIC UDP mappings. Keep `4001:4001/tcp` in all cases.
+QUIC support depends on the image version. v3.7.1 uses `4001/udp`; builds that include `--caplin.quic.disable` default to `4002/udp`. Check `docker run --rm erigontech/erigon:v3.9.0 --help` for `--caplin.discovery.quicport`, and keep only the QUIC UDP mapping that matches its port. If that option is absent, the image has no QUIC support; remove both QUIC UDP mappings. Keep `4001:4001/tcp` in all cases.
 
 If only the QUIC port cannot be published, add `--caplin.quic.disable` to the `command` block **only if the selected image's `--help` lists it**, and remove both QUIC UDP mappings. This switch is unavailable in v3.7.1 and earlier. Caplin still needs `4000/udp` for discovery whether or not QUIC is enabled.
 
@@ -1308,7 +1308,7 @@ Publishing each port individually is explicit, but Docker's Network Address Tran
 ```yaml
 services:
   erigon:
-    image: erigontech/erigon:v3.6.1
+    image: erigontech/erigon:v3.9.0
     network_mode: host
     command:
       - --chain=gnosis
@@ -1453,7 +1453,7 @@ erigon [options]
 
 - Alternatively you can use the Docker syntax, for example:
 
-  `docker run -it erigontech/erigon:v3.6.1 [options]`
+  `docker run -it erigontech/erigon:v3.9.0 [options]`
 
 **Built from Source**
 
@@ -1850,6 +1850,7 @@ Deleting `chaindata/` is **recoverable but not free**: it discards the latest mu
 
 ## Tuning knobs
 
+- **Storage filter memory.** To copy only recent storage filters to the Go heap, set `ERIGON_DOMAIN_EXISTENCE_MEM=storage` and `ERIGON_DOMAIN_EXISTENCE_MEM_FROM_STEP=8192`. The second variable sets a fixed start step for the domains in the first variable. It defaults to zero. Erigon keeps standalone `.kvei` fuse filters mapped if the file starts before that step, even if a merge extends the file past it. Filters inside `.kvi` indexes and commitment hashes keep their existing memory policy. Heap use can grow as new files arrive.
 - **`--batchSize`** — size of the Execution stage's in-memory buffer before it is flushed to MDBX. Default: `512M`. Raising it (for example `--batchSize 1G` or higher) can speed up execution-heavy sync at the cost of more RAM. It is the Execution stage's commit threshold, so a larger value means larger single MDBX write transactions, which raise the file's high-water mark in bigger steps. Keeping it at or below `1G` is a useful heuristic if you want MDBX to grow more gradually.
 - **`--db.size.limit`** — caps the MDBX file size. Useful when running multiple Erigon instances on one disk to prevent one from starving the others.
 - **`--db.read.concurrency`** — maximum number of concurrent open MDBX read transactions (the read-tx semaphore). Raise it for nodes serving heavy parallel RPC (for example a high-throughput RPC Daemon against the same datadir). Lowering it does not reduce read concurrency: a value below the parallel-execution worker count would deadlock, since each worker holds a long-lived read transaction, and parallel commitment also needs GOMAXPROCS + 1 readers, one per worker and one for the base trie. Erigon raises a lower value, with a warning, to a floor that also counts the warmup and read-ahead readers and a fixed reserve; rpcdaemon uses it as given. Lower `--exec.workers` instead.
@@ -2242,6 +2243,10 @@ Caplin also has an archive mode for historical states, blocks, and blobs. These 
 - `--caplin.blocks-archive`: Enables the storage of historical block data, making it possible to query or analyze full block history.
 - `--caplin.blobs-archive`: Enables the storage of historical blobs, ensuring access to additional off-chain data that might be required for specific applications.
 - `--caplin.blobs-archive-from-slot <slot>`: Bounds the blob archive to this beacon slot and later, for rollup nodes (Arbitrum Nitro, OP) that started from a snapshot and need blobs only from that point. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The spec serving window (about 18 days) is always kept, even when the slot is newer. On first sync only blob snapshots that reach the slot or that window are downloaded; with `--caplin.custom-config` or `--caplin.custom-genesis` every blob snapshot is downloaded and the older ones are pruned afterwards. The newest blob snapshot is always kept. A rollup derives the slot from an L1 block timestamp as `(timestamp - genesis_time) / 12`. Raising it later drops the older blob snapshots; lowering it does not fetch them again. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not fetch dropped history: backfill stops at `FrozenBlobs` and `SyncSnapshots` is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable.
+
+If the `CaplinBlobSidecars` integrity check reports a broken range on a snapshotter, stop the node and run `capcli blob-snapshots-repair --datadir=<datadir> --chain=<chain> --endpoint=<url> --from-slot=<slot> --to-slot=<slot>`. Use whole frozen blob segments. The end slot is exclusive. If the command is killed or reports a failed restore, keep the node stopped and run it again so it first restores any originals in `<datadir>/blob-repair/`, or in `snapshots/blob-repair/` when `snapshots/` is on another filesystem than the datadir. The command updates existing pins in `snapshots/preverified.toml` and exits with code 0 only after all rebuilt segments pass the same check. Then release the repaired files.
+
+To get the repaired files on other nodes, stop each node. By default, [`erigon seg reset`](https://docs.erigon.tech/fundamentals/snapshots-management#path-1--re-download-the-snapshot-set-erigon-seg-reset) deletes `chaindata/`, the snapshot lock `snapshots/preverified.toml` and local snapshots outside the published list. Run `erigon seg reset --datadir=<datadir> --chain=<chain> --dry-run` first and review the files it would delete. Then run the same command without `--dry-run`. Restart with the downloader enabled to fetch the repaired files and resync.
 
 In addition, Caplin can backfill recent blobs for an op-node or other uses with the new flag:
 
@@ -3149,6 +3154,9 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
   - Default: `false`
 
 - `--caplin.payload-preparation.disable`: Disables speculative payload preparation.
+  - Default: `false`
+
+- `--caplin.accept-attester-slashings`: Accepts attester slashings from Gloas on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
   - Default: `false`
 
 - `--caplin.custom-config value`: Sets a custom config for Caplin.
@@ -5825,7 +5833,7 @@ Accepted:
 - a `0x`-prefixed hex string without leading zeros — `"0x3"`, `"0x2ed119"`
 - a bare, unquoted JSON integer — `3`
 - the named tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"`, `"pending"`. `"earliest"` is the lowest block the node keeps: block 0 unless blocks are pruned, the first retained block otherwise. `"0x0"` always names genesis. When history is pruned further than blocks, a method that reads history at that block, such as `eth_getLogs`, `eth_getBlockReceipts` or `eth_call`, returns the pruning error `4444`.
-- `null`, only for an **optional** parameter: the selector is left unset and the method's own default applies, `latest` for most. A **required** parameter, of either type, rejects `null` with `-32602` (`missing value for required argument N`). This holds for every such method, including `eth_getBlockByNumber`, `trace_block`, `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_simulateV1`, `eth_getWitness`, `eth_getTxWitness`, `eth_getBlockByHash` and `trace_replayBlockTransactions`
+- `null`, only for an **optional** parameter: the selector is left unset and the method's own default applies, `latest` for most. A **required** parameter, of either type, rejects `null` with `-32602` (`missing value for required argument N`). This holds for every such method, including `eth_getBlockByNumber`, `trace_block`, `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_getWitness`, `eth_getTxWitness`, `eth_getBlockByHash` and `trace_replayBlockTransactions`
 
 Rejected by both parameter types:
 

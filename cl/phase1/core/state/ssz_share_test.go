@@ -59,7 +59,7 @@ func touchValidators(t testing.TB, st *CachingBeaconState, indexes ...int) {
 func appendValidators(t testing.TB, st *CachingBeaconState, from, count uint64) {
 	t.Helper()
 	for i := from; i < from+count; i++ {
-		require.NoError(t, st.AddValidator(activeValidatorWithIndex(i), 32_000_000_000))
+		require.NoError(t, addValidator(st, activeValidatorWithIndex(i), 32_000_000_000))
 	}
 }
 
@@ -279,7 +279,7 @@ func TestInitBeaconStateSharingConcurrentWithReferenceUse(t *testing.T) {
 					refMu.Lock()
 					err := ref.SetEffectiveBalanceForValidatorAtIndex(round*70, 3)
 					if err == nil {
-						err = ref.AddValidator(activeValidatorWithIndex(uint64(100_000+round)), 32_000_000_000)
+						err = addValidator(ref, activeValidatorWithIndex(uint64(100_000+round)), 32_000_000_000)
 					}
 					refMu.Unlock()
 					if err != nil {

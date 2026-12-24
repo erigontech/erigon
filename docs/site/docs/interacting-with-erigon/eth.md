@@ -355,7 +355,7 @@ Accepted:
   method's own default applies, `latest` for most. A **required** parameter, of either
   type, rejects `null` with `-32602` (`missing value for required argument N`). This
   holds for every such method, including `eth_getBlockByNumber`, `trace_block`,
-  `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_simulateV1`, `eth_getWitness`,
+  `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_getWitness`,
   `eth_getTxWitness`, `eth_getBlockByHash` and `trace_replayBlockTransactions`
 
 Rejected by both parameter types:

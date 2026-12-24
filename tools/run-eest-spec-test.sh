@@ -188,6 +188,8 @@ evm_bin="${EVM_BIN:-build/bin/evm}"
 # instead of growing the process into the CI runner's OOM range.
 if [[ "$shard" == *-race* ]]; then
 	export GOMEMLIMIT="${GOMEMLIMIT:-4GiB}"
+	# The race runtime sets exit code 66 only when the program exits with 0, and evm exits with 1 when a test fails.
+	export GORACE="halt_on_error=1${GORACE:+ $GORACE}"
 fi
 
 # 150M-gas blocks peak near 18GB RSS and get OOM-killed on a 16GB runner.
@@ -256,9 +258,8 @@ fi
 # Don't fail on most non-zero exits — the runners report all results via JSON
 # regardless, and we want to inspect the JSON to drive the pass/fail decision
 # (crashes surface as missing/truncated JSON below). The exceptions are exit
-# code 66, the Go race runtime's "data race detected" signal, emitted even when
-# the run completes and the JSON parses clean, and exit code 2, which drops the
-# tests of any input evm could not run.
+# code 66, the Go race runtime's "data race detected" signal, and exit code 2,
+# which drops the tests of any input evm could not run.
 for path in "${paths[@]}"; do
 	echo "running: $evm_bin $cmd ${extra[*]:-} --workers $workers --jsonout $path"
 	raw_file=$(mktemp)

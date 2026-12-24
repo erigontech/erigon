@@ -33,7 +33,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/antiquary"
@@ -64,6 +63,7 @@ import (
 	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -196,7 +196,7 @@ func (c *Chain) Run(ctx context.Context) error {
 
 	downloader := network.NewBackwardBeaconDownloader(ctx, beacon, nil, nil, db, beaconConfig)
 	downloader.SetCurrentSlotSampler(ethClock.GetCurrentSlot)
-	downloader.SetGloasSuccessorValidator(network.NewGloasSuccessorValidator(bs, bRoot))
+	downloader.SetGloasSuccessorValidator(network.NewGloasSuccessorValidator(bs, bRoot, false))
 	downloader.SetGloasEnvelopeSignatureValidator(bs)
 	if urls := clparams.GetAllCheckpointSyncEndpoints(networkType); len(urls) > 0 {
 		downloader.SetHTTPFallbackURL(urls[0])
@@ -996,6 +996,68 @@ func (a *ArchiveSanitizer) Run(ctx context.Context) error {
 	return nil
 }
 
+type CompareRoots struct {
+	Ref, Target string
+	From, To    uint64
+	OutCSV      string
+}
+
+func (c *CompareRoots) Run(ctx context.Context) (err error) {
+	if c.From >= c.To {
+		return errors.New("--from must be less than --to")
+	}
+	nodes := [...]struct{ name, url string }{{"ref", c.Ref}, {"target", c.Target}}
+	for _, node := range nodes {
+		if !blobfetch.ValidEndpoint(node.url) {
+			return fmt.Errorf("--%s is not an http or https URL with a host", node.name)
+		}
+	}
+	out, err := os.Create(c.OutCSV)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, out.Close()) }()
+	if _, err := fmt.Fprintln(out, "slot,result,ref_root,target_root,ref_ns,target_ns"); err != nil {
+		return err
+	}
+	order := [2]int{0, 1}
+	var mismatched, missing uint64
+	for slot := c.From; slot < c.To; slot++ {
+		var roots [2]string
+		var elapsed [2]time.Duration
+		for _, i := range order {
+			reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			start := time.Now()
+			root, err := getStateRootAtSlot(reqCtx, nodes[i].url, slot)
+			elapsed[i] = time.Since(start)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("%s: %w", nodes[i].name, err)
+			}
+			if root != (common.Hash{}) {
+				roots[i] = root.Hex()
+			}
+		}
+		order[0], order[1] = order[1], order[0]
+		result := "match"
+		switch {
+		case roots[0] == "" || roots[1] == "":
+			result = "missing"
+			missing++
+		case roots[0] != roots[1]:
+			result = "mismatch"
+			mismatched++
+		}
+		if _, err := fmt.Fprintf(out, "%d,%s,%s,%s,%d,%d\n", slot, result, roots[0], roots[1], elapsed[0].Nanoseconds(), elapsed[1].Nanoseconds()); err != nil {
+			return err
+		}
+	}
+	if mismatched != 0 || missing != 0 {
+		return fmt.Errorf("state roots: %d mismatched, %d missing", mismatched, missing)
+	}
+	return nil
+}
+
 type BenchmarkNode struct {
 	chainCfg
 	BaseURL  string
@@ -1355,7 +1417,7 @@ func blobDumpPlan(beaconConfig *clparams.BeaconChainConfig, from, to, frozenBloc
 				continue
 			}
 			if i := slices.IndexFunc(pinned, covers); i >= 0 {
-				return nil, fmt.Errorf("%s pins slots %d-%d in %s, so it is repaired by downloading it again, not by overwriting it", pinned[i].Name(), start, end, datadir.PreverifiedFileName)
+				return nil, fmt.Errorf("%s pins slots %d-%d in %s; rebuild it with capcli blob-snapshots-repair", pinned[i].Name(), start, end, datadir.PreverifiedFileName)
 			}
 			if i := slices.IndexFunc(onDisk, func(f snaptype.FileInfo) bool { return covers(f) && f.Version != current }); i >= 0 {
 				return nil, fmt.Errorf("%s covers slots %d-%d at a version other than %s, so overwriting it would leave two segments for one range", onDisk[i].Name(), start, end, current)
@@ -1366,20 +1428,31 @@ func blobDumpPlan(beaconConfig *clparams.BeaconChainConfig, from, to, frozenBloc
 	return starts, nil
 }
 
+func readPreverified(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	hashes, err := downloader.ParseChainToml(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return hashes, nil
+}
+
 func frozenBlobSegments(dirs datadir.Dirs) (onDisk, pinned []snaptype.FileInfo, lockFound bool, err error) {
 	onDisk, err = snaptype.Segments(dirs.Snap)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	lock, err := os.ReadFile(dirs.PreverifiedPath())
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	hashes, err := readPreverified(dirs.PreverifiedPath())
+	if err != nil {
 		return nil, nil, false, err
 	}
-	lockFound = err == nil
-	var hashes map[string]string
-	if err := toml.Unmarshal(lock, &hashes); err != nil {
-		return nil, nil, false, fmt.Errorf("%s: %w", dirs.PreverifiedPath(), err)
-	}
+	lockFound = hashes != nil
 	for name := range hashes {
 		if f, _, ok := snaptype.ParseFileName(dirs.Snap, name); ok {
 			pinned = append(pinned, f)

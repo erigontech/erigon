@@ -108,6 +108,11 @@ func CheckCaplinStateWithBlocks(ctx context.Context, snapshots *snapshotsync.Cap
 					return checkCaplinStateTableWord(beaconCfg, table.Enum(), fileName, from+ordinal, word, wordLength, dense)
 				}
 			}
+			if table.Enum() == snaptype.ValidatorEffectiveBalance.Enum() {
+				wordCheck = func(ordinal uint64, word []byte) error {
+					return checkEffectiveBalanceWord(beaconCfg, view, from+ordinal, word)
+				}
+			}
 			jobs = append(jobs, validationJob{name: name, segment: segment, wordCheck: wordCheck})
 		}
 		_, to, _ := caplinVisibleRange(visible)
@@ -209,6 +214,27 @@ func caplinStateNeedsWordCheck(table snaptype.Enum, wordLength int) bool {
 	}
 }
 
+func checkEffectiveBalanceWord(cfg *clparams.BeaconChainConfig, view *snapshotsync.CaplinStateView, slot uint64, word []byte) error {
+	if len(word) != 0 {
+		return nil
+	}
+	required, err := snapshotsync.EffectiveBalanceDiffRequired(cfg, slot, func(slot uint64) ([]byte, bool, error) {
+		segment, ok := view.VisibleSegment(slot, kv.SlotData)
+		if !ok {
+			return nil, false, nil
+		}
+		word, err := segment.Get(slot)
+		return word, true, err
+	})
+	if err != nil {
+		return fmt.Errorf("state table %s slot %d: %w", kv.ValidatorEffectiveBalance, slot, err)
+	}
+	if required {
+		return fmt.Errorf("state table %s slot %d: required row is missing", kv.ValidatorEffectiveBalance, slot)
+	}
+	return nil
+}
+
 func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.Enum, fileName string, slot uint64, word []byte, wordLength int, dense bool) error {
 	switch table {
 	case snaptype.PtcWindowEpoch.Enum():
@@ -217,7 +243,7 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 		return checkPQRegistrationsWord(cfg, fileName, slot, word)
 	}
 	if len(word) == 0 {
-		if dense {
+		if dense || (table == snaptype.RandaoMixes.Enum() && slot%cfg.SlotsPerEpoch == 0 && slot >= cfg.RoundSlotToEpoch(cfg.GenesisSlot)) {
 			return fmt.Errorf("state table %s slot %d: expected %d bytes, got 0", table.String(), slot, wordLength)
 		}
 		return nil
@@ -231,7 +257,7 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 	case snaptype.EpochData.Enum():
 		version := cfg.GetCurrentStateVersion(slot / cfg.SlotsPerEpoch)
 		err := state_accessors.ValidateEpochDataWord(word, version, cfg)
-		if err != nil && caplinPreUpgradeEpochBoundary(cfg, slot) {
+		if err != nil && state_accessors.IsPreUpgradeEpochBoundary(cfg, slot) {
 			err = state_accessors.ValidateEpochDataWord(word, clparams.ElectraVersion, cfg)
 		}
 		if err != nil {
@@ -244,13 +270,6 @@ func checkCaplinStateTableWord(cfg *clparams.BeaconChainConfig, table snaptype.E
 		}
 		return nil
 	}
-}
-
-// caplinPreUpgradeEpochBoundary reports whether slot is the exact positive Fulu fork slot.
-// ProcessSlots runs SetSlot, and with it the antiquary's epoch-boundary hook, before
-// UpgradeToFulu, so the hook serializes the pre-Fulu frame at this slot.
-func caplinPreUpgradeEpochBoundary(cfg *clparams.BeaconChainConfig, slot uint64) bool {
-	return cfg.FuluForkEpoch != 0 && slot%cfg.SlotsPerEpoch == 0 && slot/cfg.SlotsPerEpoch == cfg.FuluForkEpoch
 }
 
 type caplinStateRootSegmentResult struct {
