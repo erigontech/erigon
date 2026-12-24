@@ -1487,3 +1487,26 @@ func TestOpExtCodeCopySegmentReadMatchesNormalPath(t *testing.T) {
 		})
 	}
 }
+
+// TestSignExtendMatchesUint256 pins opSignExtend against uint256.ExtendSign for every byte number below 40 and for
+// byte numbers above 64 bits, over values with the sign bit set and clear.
+func TestSignExtendMatchesUint256(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(1, 2))
+	byteNums := []uint256.Int{*new(uint256.Int).Lsh(uint256.NewInt(1), 64), *new(uint256.Int).SetAllOne()}
+	for b := range uint64(40) {
+		byteNums = append(byteNums, *uint256.NewInt(b))
+	}
+	for range 64 {
+		x := uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()}
+		for _, b := range byteNums {
+			want := new(uint256.Int).ExtendSign(&x, &b)
+			scope := &CallContext{}
+			scope.Stack.push(x)
+			scope.Stack.push(b)
+			_, _, err := opSignExtend(0, nil, scope)
+			require.NoError(t, err)
+			require.Equal(t, want, scope.Stack.peek(), "x %x byte %d", &x, &b)
+		}
+	}
+}
