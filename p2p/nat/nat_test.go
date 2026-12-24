@@ -23,6 +23,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -75,66 +76,45 @@ func TestAutoDiscRace(t *testing.T) {
 	}
 }
 
-type deadDevice struct{ ExtIP }
-
-func (deadDevice) ExternalIP() (net.IP, error) { return nil, errors.New("device gone") }
-
-func (deadDevice) AddMapping(string, int, int, string, time.Duration) error {
-	return errors.New("device gone")
+type flakyDevice struct {
+	ExtIP
+	failing bool
 }
 
-func TestAutoDiscRetriesFailedDiscovery(t *testing.T) {
+func (d *flakyDevice) AddMapping(string, int, int, string, time.Duration) error {
+	if d.failing {
+		return errors.New("timeout")
+	}
+	return nil
+}
+
+func mapPort(ad Interface) error { return ad.AddMapping("udp", 1, 1, "test", time.Minute) }
+
+func TestAutoDiscReplacesFailingDevice(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls int
 		ad := startautodisc("thing", func() Interface {
 			if calls++; calls == 1 {
-				return nil
+				return &flakyDevice{failing: true}
 			}
 			return ExtIP{33, 44, 55, 66}
 		})
 
-		_, err := ad.ExternalIP()
-		require.Error(t, err)
+		require.Error(t, mapPort(ad))
 		time.Sleep(mapTimeout)
-		ip, err := ad.ExternalIP()
-		require.NoError(t, err)
-		require.Equal(t, net.IP{33, 44, 55, 66}, ip)
+		require.NoError(t, mapPort(ad))
 	})
 }
 
-func TestAutoDiscReplacesFailingDevice(t *testing.T) {
-	ops := map[string]func(Interface) error{
-		"ExternalIP": func(ad Interface) error { _, err := ad.ExternalIP(); return err },
-		"AddMapping": func(ad Interface) error { return ad.AddMapping("udp", 1, 1, "test", time.Minute) },
-	}
-	for name, op := range ops {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				var calls int
-				ad := startautodisc("thing", func() Interface {
-					if calls++; calls == 1 {
-						return deadDevice{}
-					}
-					return ExtIP{33, 44, 55, 66}
-				})
-
-				require.Error(t, op(ad))
-				time.Sleep(mapTimeout)
-				require.NoError(t, op(ad))
-			})
-		})
-	}
-}
-
 func TestAutoDiscBacksOff(t *testing.T) {
-	for name, device := range map[string]Interface{"no router": nil, "refusing router": deadDevice{}} {
+	for name, device := range map[string]Interface{"no router": nil, "refusing router": &flakyDevice{failing: true}} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var calls int
 				ad := startautodisc("thing", func() Interface { calls++; return device })
 
 				for range 24 * 60 {
-					require.Error(t, ad.AddMapping("udp", 1, 1, "test", time.Minute))
+					require.Error(t, mapPort(ad))
 					time.Sleep(time.Minute)
 				}
 				require.Greater(t, calls, 20)
@@ -145,28 +125,83 @@ func TestAutoDiscBacksOff(t *testing.T) {
 }
 
 func TestAutoDiscConcurrentCallersShareRetry(t *testing.T) {
+	var calls atomic.Int32
+	ad := startautodisc("thing", func() Interface {
+		if calls.Add(1) == 1 {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+		return ExtIP{33, 44, 55, 66}
+	})
+
+	_, err := ad.ExternalIP()
+	require.Error(t, err)
+	ad.(*autodisc).retryAt = time.Time{}
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			ip, err := ad.ExternalIP()
+			assert.NoError(t, err)
+			assert.Equal(t, net.IP{33, 44, 55, 66}, ip)
+			_ = ad.String()
+		})
+	}
+	wg.Wait()
+	require.EqualValues(t, 2, calls.Load())
+}
+
+func TestAutoDiscKeepsWorkingDevice(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls int
+		device := new(flakyDevice)
 		ad := startautodisc("thing", func() Interface {
 			if calls++; calls == 1 {
-				return nil
+				return device
 			}
-			return ExtIP{33, 44, 55, 66}
+			return nil
 		})
 
-		_, err := ad.ExternalIP()
-		require.Error(t, err)
+		require.NoError(t, mapPort(ad))
+		device.failing = true
+		require.Error(t, mapPort(ad))
+		device.failing = false
+		require.NoError(t, mapPort(ad))
+		time.Sleep(2 * maxDiscoveryBackoff)
+		require.NoError(t, mapPort(ad))
+		require.Equal(t, 1, calls, "a device that works again must not be discovered again")
+
+		device.failing = true
+		require.Error(t, mapPort(ad))
+		device.failing = false
 		time.Sleep(mapTimeout)
-		var wg sync.WaitGroup
-		for range 10 {
-			wg.Go(func() {
-				_, err := ad.ExternalIP()
-				assert.NoError(t, err)
-				_ = ad.String()
-			})
-		}
-		wg.Wait()
+		require.NoError(t, mapPort(ad), "a discovery that finds nothing must keep the known device")
 		require.Equal(t, 2, calls)
+	})
+}
+
+func TestAutoDiscSuccessResetsBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		device := new(flakyDevice)
+		ad := startautodisc("thing", func() Interface {
+			if calls++; calls < 10 {
+				return nil
+			}
+			return device
+		})
+
+		for calls < 10 {
+			_ = mapPort(ad)
+			time.Sleep(time.Minute)
+		}
+		time.Sleep(maxDiscoveryBackoff)
+		device.failing = true
+		require.Error(t, mapPort(ad))
+		require.Error(t, mapPort(ad))
+		require.Equal(t, 11, calls)
+		time.Sleep(minDiscoveryBackoff)
+		require.Error(t, mapPort(ad))
+		require.Equal(t, 12, calls, "a router that worked must be looked for again after the shortest wait")
 	})
 }
 

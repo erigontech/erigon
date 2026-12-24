@@ -218,7 +218,14 @@ func (n *autodisc) AddMapping(protocol string, extport, intport int, name string
 	if err != nil {
 		return err
 	}
-	return n.report(found.AddMapping(protocol, extport, intport, name, lifetime))
+	err = found.AddMapping(protocol, extport, intport, name, lifetime)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.failed = err != nil
+	if err == nil {
+		n.backoff = 0
+	}
+	return err
 }
 
 func (n *autodisc) DeleteMapping(protocol string, extport, intport int) error {
@@ -240,8 +247,7 @@ func (n *autodisc) ExternalIP() (net.IP, error) {
 	if err != nil {
 		return nil, err
 	}
-	ip, err := found.ExternalIP()
-	return ip, n.report(err)
+	return found.ExternalIP()
 }
 
 func (n *autodisc) String() string {
@@ -267,15 +273,6 @@ func (n *autodisc) discover() (Interface, error) {
 		return nil, n.notFound()
 	}
 	return n.found, nil
-}
-
-func (n *autodisc) report(err error) error {
-	if err != nil {
-		n.mu.Lock()
-		n.failed = true
-		n.mu.Unlock()
-	}
-	return err
 }
 
 func (n *autodisc) notFound() error {
