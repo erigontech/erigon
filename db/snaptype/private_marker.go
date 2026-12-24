@@ -31,7 +31,15 @@ const (
 	privateMarkerContent = "private\n"
 )
 
-func HasPrivateMarker(snapDir string) (bool, error) {
+func PrivateNames(snapDir string) (func(name string) bool, error) {
+	present, err := hasPrivateMarker(snapDir)
+	if err != nil {
+		return nil, err
+	}
+	return func(name string) bool { return present && isPrivateName(name) }, nil
+}
+
+func hasPrivateMarker(snapDir string) (bool, error) {
 	markerPath := filepath.Join(snapDir, PrivateMarkerName)
 	info, err := os.Lstat(markerPath)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -53,11 +61,7 @@ func HasPrivateMarker(snapDir string) (bool, error) {
 	return true, nil
 }
 
-func IsPrivateName(name string) bool {
+func isPrivateName(name string) bool {
 	name = strings.TrimSuffix(name, ".torrent")
-	if path.Base(name) == PrivateMarkerName {
-		return true
-	}
-	info, _, ok := ParseFileName("", name)
-	return ok && info.Type != nil && info.Type.Enum() == BeaconBlocks.Enum()
+	return path.Base(name) == PrivateMarkerName || isFileOfType(name, BeaconBlocks.Enum())
 }

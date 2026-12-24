@@ -1955,7 +1955,7 @@ func TestDiskScanOmitsPrivateBeaconTorrent(t *testing.T) {
 
 func TestDiskScanRefusesBadPrivateMarker(t *testing.T) {
 	test := newDownloaderTest(t)
-	marker := filepath.Join(test.dirs.Snap, "caplin-private.txt")
+	marker := filepath.Join(test.dirs.Snap, snaptype.PrivateMarkerName)
 	require.NoError(t, os.Mkdir(marker, 0o700))
 	_, err := test.downloader.AddTorrentsFromDisk(t.Context())
 	require.ErrorContains(t, err, marker)
@@ -1973,7 +1973,7 @@ func registeredNames(d *Downloader) (names []string) {
 func writeSegment(t *testing.T, test *downloaderTest, marked bool) string {
 	t.Helper()
 	if marked {
-		require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, "caplin-private.txt"), []byte("private\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n"), 0o600))
 	}
 	segment := filepath.Join(test.dirs.Snap, privateSegmentName)
 	require.NoError(t, os.WriteFile(segment, []byte("local data"), 0o600))
@@ -2069,7 +2069,7 @@ func TestSeedRequestSkipsPrivateSegment(t *testing.T) {
 func TestSeedRequestRefusesBadPrivateMarker(t *testing.T) {
 	test := newDownloaderTest(t)
 	segment := writeSegment(t, test, false)
-	marker := filepath.Join(test.dirs.Snap, "caplin-private.txt")
+	marker := filepath.Join(test.dirs.Snap, snaptype.PrivateMarkerName)
 	require.NoError(t, os.Mkdir(marker, 0o700))
 	server, err := NewGrpcServer(test.downloader)
 	require.NoError(t, err)
@@ -2088,7 +2088,7 @@ func TestChainTomlOmitsPrivateSegment(t *testing.T) {
 				_, err := BuildTorrentIfNeed(t.Context(), name, snapDir, NewAtomicTorrentFS(snapDir))
 				require.NoError(t, err)
 			}
-			marker := filepath.Join(snapDir, "caplin-private.txt")
+			marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
 			if marked {
 				require.NoError(t, os.WriteFile(marker, []byte("private\n"), 0o600))
 			}
@@ -2106,7 +2106,7 @@ func TestChainTomlOmitsPrivateSegment(t *testing.T) {
 
 func TestChainTomlRefusesBadPrivateMarker(t *testing.T) {
 	snapDir := datadir.New(t.TempDir()).Snap
-	marker := filepath.Join(snapDir, "caplin-private.txt")
+	marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
 	require.NoError(t, os.Mkdir(marker, 0o700))
 	_, err := GenerateChainToml(snapDir)
 	require.ErrorContains(t, err, marker)

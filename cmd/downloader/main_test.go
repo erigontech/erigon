@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -289,7 +290,7 @@ func runSnapshotCommand(t *testing.T, args ...string) error {
 
 func TestManifestOmitsMarkedBeaconSegment(t *testing.T) {
 	clearCommitmentV3Env(t)
-	const marker, salt = "caplin-private.txt", "salt-blocks.txt"
+	const marker, salt = snaptype.PrivateMarkerName, "salt-blocks.txt"
 	private := []string{"v1.1-000020-000030-beaconblocks.seg", "v1.1-000020-000030-beaconblocks.seg.torrent"}
 	for _, marked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
@@ -319,7 +320,7 @@ func TestTorrentCreateOmitsPrivateBeaconSegment(t *testing.T) {
 	for _, marked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
-			marker := filepath.Join(dirs.Snap, "caplin-private.txt")
+			marker := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
 			segment := filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg")
 			salt := filepath.Join(dirs.Snap, "salt-blocks.txt")
 			require.NoError(t, os.WriteFile(segment, []byte("local build"), 0o600))
@@ -353,7 +354,7 @@ func privateHashesDir(t *testing.T, marker string, withTorrents bool) string {
 			require.NoError(t, err)
 		}
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(snapDir, "caplin-private.txt"), []byte(marker), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, snaptype.PrivateMarkerName), []byte(marker), 0o600))
 	return snapDir
 }
 
@@ -401,7 +402,7 @@ func TestTorrentHashesRebuildKeepsTorrentsOnBadPrivateMarker(t *testing.T) {
 	snapDir := privateHashesDir(t, "not the marker line", true)
 	forceRebuild = true
 	_, err := runTorrentHashes(t)
-	require.ErrorContains(t, err, filepath.Join(snapDir, "caplin-private.txt"))
+	require.ErrorContains(t, err, filepath.Join(snapDir, snaptype.PrivateMarkerName))
 	for _, name := range []string{privateHashesSegment, "salt-blocks.txt"} {
 		assert.FileExists(t, filepath.Join(snapDir, name+".torrent"))
 	}
@@ -414,7 +415,7 @@ func TestSnapshotCommandsRefuseBadPrivateMarker(t *testing.T) {
 	for _, command := range [][]string{{"torrent_create"}, {"manifest"}, {"torrent_hashes", "--rebuild"}, {"torrent_hashes", "--rebuild=false"}} {
 		t.Run(strings.Join(command, " "), func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
-			marker := filepath.Join(dirs.Snap, "caplin-private.txt")
+			marker := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
 			require.NoError(t, os.WriteFile(marker, []byte("not the marker line"), 0o600))
 			require.ErrorContains(t, runSnapshotCommand(t, append(command, "--datadir", dirs.DataDir)...), marker)
 		})

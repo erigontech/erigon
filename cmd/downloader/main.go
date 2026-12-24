@@ -632,13 +632,11 @@ func manifest() error {
 		}
 	}
 
-	private, err := snaptype.HasPrivateMarker(dirs.Snap)
+	isPrivate, err := snaptype.PrivateNames(dirs.Snap)
 	if err != nil {
 		return err
 	}
-	if private {
-		files = slices.DeleteFunc(files, snaptype.IsPrivateName)
-	}
+	files = slices.DeleteFunc(files, isPrivate)
 	slices.Sort(files)
 	for _, f := range files {
 		fmt.Println(f)
@@ -648,7 +646,7 @@ func manifest() error {
 
 func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	dirs := datadir.New(cobraFlagValues.datadir)
-	private, err := snaptype.HasPrivateMarker(dirs.Snap)
+	isPrivate, err := snaptype.PrivateNames(dirs.Snap)
 	if err != nil {
 		return err
 	}
@@ -687,7 +685,7 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 		if err != nil {
 			return fmt.Errorf("torrent %q (%s): %w", t.DisplayName, t.InfoHash, err)
 		}
-		if private && snaptype.IsPrivateName(key) {
+		if isPrivate(key) {
 			continue
 		}
 		if t.InfoHash.IsZero() {
@@ -722,9 +720,7 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 		return fmt.Errorf("unmarshal: %w", err)
 	}
 	oldCount := len(oldLines)
-	if private {
-		maps.DeleteFunc(oldLines, func(name, _ string) bool { return snaptype.IsPrivateName(name) })
-	}
+	maps.DeleteFunc(oldLines, func(name, _ string) bool { return isPrivate(name) })
 	if len(oldLines) >= len(res) {
 		logger.Info("amount of lines in target file is equal or greater than amount of lines in snapshot dir", "old", len(oldLines), "new", len(res))
 		if len(oldLines) == oldCount {

@@ -378,11 +378,11 @@ type resetItemInfo struct {
 }
 
 func (reset *Reset) doSnapshots() (err error) {
-	private, err := snaptype.HasPrivateMarker(reset.Dirs.Snap)
+	isPrivate, err := snaptype.PrivateNames(reset.Dirs.Snap)
 	if err != nil {
 		return err
 	}
-	removePrivate := private && reset.RemoveUnknown
+	removePrivate := reset.RemoveUnknown && isPrivate(snaptype.PrivateMarkerName)
 	snapDir := reset.dataDirOsPath().Join(datadir.SnapDir)
 	marker := snapDir.Join(snaptype.PrivateMarkerName)
 	ra := reset.makeRemoveAll(snapDir)
@@ -394,7 +394,7 @@ func (reset *Reset) doSnapshots() (err error) {
 		itemName, _ = strings.CutSuffix(itemName, ".part")
 		itemName, isTorrent := strings.CutSuffix(itemName, ".torrent")
 		item, ok := reset.PreverifiedSnapshots.Get(itemName)
-		ok = ok && !(removePrivate && snaptype.IsPrivateName(itemName))
+		ok = ok && !(removePrivate && isPrivate(itemName))
 		doRemove := reset.decideRemove(resetItemInfo{
 			filePath:      filePath,
 			snapName:      itemName,
