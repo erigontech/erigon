@@ -278,8 +278,22 @@ transaction is built at all.
 
 Besides the fee-field rules above, a fill fails outright when:
 
+* `data` and `input` are both present and differ. This error has the code `-32602`
+* `to` is absent and there is no contract-creation data, as described above, or the
+  transaction carries `blobVersionedHashes` or `blobs` (`missing "to" in blob
+  transaction`) or an `authorizationList` (`authorizationList provided for contract
+  creation, but "to" field is missing`)
 * `authorizationList` is present but empty — `need at least one authorization for a
   set-code transaction`
+* `blobVersionedHashes` or `blobs` is present but empty (`need at least 1 blob for a blob
+  transaction`), or has more than 6 entries (`too many blobs in transaction`)
+* a blob transaction is filled before Cancun — `blob transactions not supported before
+  Cancun`
+* `maxFeePerBlobGas` is zero — `maxFeePerBlobGas, if specified, must be non-zero`. Without
+  blobs, a non-zero value is dropped
+* `maxFeePerGas` is supplied without `maxPriorityFeePerGas` and is lower than the tip from
+  the gas oracle — `suggested maxPriorityFeePerGas ... exceeds provided maxFeePerGas ...`
+* `gas` is absent and the gas estimate fails, for example because the call reverts
 * a derived fee field would not fit 256 bits. `maxFeePerGas` is computed as twice the
   base fee, plus the tip, and `maxFeePerBlobGas` as twice the blob
   gas price; each overflow is reported separately (`maxFeePerGas overflow: 2*baseFee ...`,
@@ -330,6 +344,8 @@ A request may carry the sidecar fields `blobs`, `commitments` and `proofs`. When
   sends, is not rejected: the commitments and proofs are recomputed as cell proofs.
 * `blobVersionedHashes` are derived from the commitments, or checked against them when
   supplied (`blob hash verification failed`).
+* The numbers of blobs, commitments, proofs and supplied hashes must match, and each item
+  must have its exact length: 131072 bytes for a blob, 48 for a commitment or a proof.
 * Blobs together with `authorizationList` are rejected (`both blobs and authorizationList
   specified`); geth instead builds a set-code transaction and drops the sidecar.
 
