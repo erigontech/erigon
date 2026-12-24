@@ -24,6 +24,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/erigontech/erigon/common/dir"
 )
 
 const (
@@ -51,6 +53,28 @@ func HasPrivateMarker(snapDir string) (bool, error) {
 		return false, fmt.Errorf("private Caplin marker %s has unexpected content", markerPath)
 	}
 	return true, nil
+}
+
+func WritePrivateMarker(snapDir string) (created bool, err error) {
+	present, err := HasPrivateMarker(snapDir)
+	if err != nil {
+		return false, err
+	}
+	markerPath := filepath.Join(snapDir, PrivateMarkerName)
+	if !present {
+		tmp := markerPath + ".tmp"
+		if err := dir.WriteFileWithFsync(tmp, []byte(privateMarkerContent), 0o600); err != nil {
+			return false, fmt.Errorf("write private Caplin marker %s: %w", markerPath, err)
+		}
+		if err := os.Rename(tmp, markerPath); err != nil {
+			return false, fmt.Errorf("write private Caplin marker %s: %w", markerPath, err)
+		}
+		created = true
+	}
+	if err := dir.FsyncDir(snapDir); err != nil {
+		return created, fmt.Errorf("sync private Caplin marker %s: %w", markerPath, err)
+	}
+	return created, nil
 }
 
 func IsPrivateName(name string) bool {
