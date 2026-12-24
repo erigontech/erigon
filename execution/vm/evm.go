@@ -177,7 +177,7 @@ type EVM struct {
 	callGasTemp uint64
 	// The from and to addresses of the transaction's frames, for the trace index.
 	// Nil while not recorded; a reset for a system call clears them.
-	trace *traceAddresses // nil when the frames are not recorded
+	trace *traceAddresses // allocated once and reused; its froms is nil when the frames are not recorded
 	// precompiles is the active set: resolved from the chain rules on reset,
 	// replaced wholesale by SetPrecompiles for state-override RPC calls.
 	precompiles PrecompiledContracts
@@ -236,22 +236,27 @@ func (evm *EVM) Reset(txCtx evmtypes.TxContext, ts *state.TransactionState) {
 // RecordTraceAddresses records the from and to addresses of the transaction's frames
 // until TakeTraceAddresses, ResetForSystemCall or ResetBetweenBlocks.
 func (evm *EVM) RecordTraceAddresses() {
-	evm.trace = &traceAddresses{froms: map[accounts.Address]struct{}{}, tos: map[accounts.Address]struct{}{}}
+	if evm.trace == nil {
+		evm.trace = &traceAddresses{}
+	}
+	*evm.trace = traceAddresses{froms: map[accounts.Address]struct{}{}, tos: map[accounts.Address]struct{}{}}
 }
 
 // TakeTraceAddresses hands over the recorded sets and stops recording.
 func (evm *EVM) TakeTraceAddresses() (froms, tos map[accounts.Address]struct{}) {
-	if evm.trace == nil {
+	if !evm.recordsTraceAddresses() {
 		return nil, nil
 	}
 	froms, tos = evm.trace.froms, evm.trace.tos
-	evm.trace = nil
+	evm.trace.froms, evm.trace.tos = nil, nil
 	return froms, tos
 }
 
+func (evm *EVM) recordsTraceAddresses() bool { return evm.trace != nil && evm.trace.froms != nil }
+
 // TraceFrame records a frame entry for the trace index.
 func (evm *EVM) TraceFrame(from, to accounts.Address) {
-	if evm.trace != nil {
+	if evm.recordsTraceAddresses() {
 		addTraceAddress(evm.trace.froms, &evm.trace.recentFroms, from)
 		addTraceAddress(evm.trace.tos, &evm.trace.recentTos, to)
 	}
@@ -286,7 +291,9 @@ func (evm *EVM) ResetForSystemCall(blockCtx evmtypes.BlockContext, txCtx evmtype
 	evm.intraBlockState = ts
 	evm.config = vmConfig
 	evm.chainRules = chainRules
-	evm.trace = nil
+	if evm.trace != nil {
+		evm.trace.froms, evm.trace.tos = nil, nil
+	}
 
 	evm.depth = 0
 	evm.returnData = nil

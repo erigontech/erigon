@@ -681,6 +681,19 @@ func TestTraceFrameRecordsEveryAddressOfEachSet(t *testing.T) {
 	require.Equal(t, set(b), tos)
 }
 
+func TestRecordTraceAddressesAllocatesOnlyTheSets(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.RecordTraceAddresses()
+	evm.TakeTraceAddresses()
+	allocs := testing.AllocsPerRun(100, func() {
+		evm.RecordTraceAddresses()
+		evm.TakeTraceAddresses()
+	})
+	require.Equal(t, 2.0, allocs, "a transaction allocates the two sets and nothing else")
+}
+
 func TestCreate2JumpdestCache(t *testing.T) {
 	original := []byte{byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST), byte(STOP)}
 	replacement := []byte{byte(PUSH1), 4, byte(JUMP), byte(STOP), byte(JUMPDEST), byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}
