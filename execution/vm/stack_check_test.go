@@ -515,26 +515,34 @@ func TestRunMatchesRunTraced(t *testing.T) {
 func TestRunTakesCopyFastPath(t *testing.T) {
 	t.Parallel()
 	errJumpTable := errors.New("jump table copy")
-	for _, op := range []OpCode{MCOPY, CODECOPY, CALLDATACOPY, RETURNDATACOPY} {
+	copyArgs := []byte{byte(PUSH1), 8, byte(PUSH1), 0, byte(PUSH1), 1}
+	for _, c := range []struct {
+		name string
+		op   OpCode
+		args []byte
+	}{
+		{"MCOPY", MCOPY, copyArgs},
+		{"CODECOPY", CODECOPY, copyArgs},
+		{"CALLDATACOPY", CALLDATACOPY, copyArgs},
+		{"RETURNDATACOPY", RETURNDATACOPY, []byte{byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 1}}, // there is no return data
+		{"KECCAK256", KECCAK256, []byte{byte(PUSH1), 8, byte(PUSH1), 0}},
+		{"KECCAK256/empty_beyond_memory", KECCAK256, []byte{byte(PUSH1), 0, byte(PUSH2), 0x10, 0x00}},
+	} {
 		for _, traced := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/traced=%v", op, traced), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/traced=%v", c.name, traced), func(t *testing.T) {
 				ts := state.New(state.NewNoopReader())
 				defer ts.Close()
 				evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 				jt := *evm.jt
-				jt[op].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) { return 0, nil, errJumpTable }
+				jt[c.op].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) { return 0, nil, errJumpTable }
 				evm.jt = &jt
-				length := byte(8)
-				if op == RETURNDATACOPY {
-					length = 0 // there is no return data
-				}
-				c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
-				c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), length, byte(PUSH1), 0, byte(PUSH1), 1, byte(op)}
+				contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+				contract.Code = append(append([]byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE)}, c.args...), byte(c.op))
 				f := evm.run
 				if traced {
 					f = evm.runTraced
 				}
-				_, _, _, err := f(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+				_, _, _, err := f(contract, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 				if traced {
 					require.ErrorIs(t, err, errJumpTable)
 				} else {
