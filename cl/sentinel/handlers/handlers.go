@@ -94,6 +94,7 @@ func NewConsensusHandlers(
 	hs *handshake.HandShaker,
 	forkChoiceReader forkchoice.ForkChoiceStorageReader,
 	blobsStorage blob_storage.BlobStorage,
+	blobSegments freezeblocks.BlobSegmentReader,
 	dataColumnStorage blob_storage.DataColumnStorage,
 	peerDasStateReader peerdasstate.PeerDasStateReader,
 	enabledBlocks bool,
@@ -113,6 +114,7 @@ func NewConsensusHandlers(
 		me:                 me,
 		netCfg:             netCfg,
 		blobsStorage:       blobsStorage,
+		blobSegments:       blobSegments,
 		dataColumnStorage:  dataColumnStorage,
 		peerdasStateReader: peerDasStateReader,
 		envelopeRebuilder:  rebuilder,
@@ -154,10 +156,6 @@ func NewConsensusHandlers(
 		c.handlers[protocol.ID(k)] = c.wrapStreamHandler(k, v)
 	}
 	return c
-}
-
-func (c *ConsensusHandlers) SetBlobSegments(segments freezeblocks.BlobSegmentReader) {
-	c.blobSegments = segments
 }
 
 func (c *ConsensusHandlers) Start() {

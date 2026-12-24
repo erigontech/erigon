@@ -302,7 +302,7 @@ func TestBlobsByRangeHandler(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, &mock_services.ForkChoiceStorageMock{}, blobStorage, nil, nil, true, nil,
+		nil, &mock_services.ForkChoiceStorageMock{}, blobStorage, nil, nil, nil, true, nil,
 	)
 	c.Start()
 	req := &cltypes.BlobsByRangeRequest{
@@ -428,7 +428,7 @@ func TestBlobsByIdentifiersHandler(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, &mock_services.ForkChoiceStorageMock{}, blobStorage, nil, nil, true, nil,
+		nil, &mock_services.ForkChoiceStorageMock{}, blobStorage, nil, nil, nil, true, nil,
 	)
 	c.Start()
 	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](40269, 40)
@@ -539,12 +539,10 @@ func readBlobSlotsAndIndices(t *testing.T, c *ConsensusHandlers, stream *envelop
 func newBlobHandlers(t *testing.T, db kv.RoDB, storage blob_storage.BlobStorage, segments freezeblocks.BlobSegmentReader) *ConsensusHandlers {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
-	c := &ConsensusHandlers{
+	return &ConsensusHandlers{
 		ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
-		blobsStorage: storage, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+		blobsStorage: storage, blobSegments: segments, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
 	}
-	c.SetBlobSegments(segments)
-	return c
 }
 
 func TestBlobHandlersServeFrozenBlobs(t *testing.T) {
