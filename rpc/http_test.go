@@ -661,7 +661,7 @@ func TestHTTPTrustedBodyAllocations(t *testing.T) {
 }
 
 // The slow-log callback reads the request while the call runs, so the next request may reuse the body buffer only
-// after the callback is done.
+// after the callback has copied what it logs.
 func TestHTTPReusedBodyBufferWithSlowLog(t *testing.T) {
 	srv := NewServer(1, false, false, false, log.New(), time.Millisecond)
 	defer srv.Stop()
@@ -676,6 +676,44 @@ func TestHTTPReusedBodyBufferWithSlowLog(t *testing.T) {
 		srv.ServeHTTP(w, req)
 		require.Equal(t, http.StatusOK, w.Code)
 	}
+}
+
+// blockingSlowLog holds every slow-log record until release is closed.
+type blockingSlowLog struct{ release chan struct{} }
+
+func (h blockingSlowLog) Log(r *log.Record) error {
+	if r.Msg == "[rpc.slow] running" {
+		<-h.release
+	}
+	return nil
+}
+
+func (blockingSlowLog) Enabled(context.Context, log.Lvl) bool { return true }
+
+// A slow log writer must not delay the return of the call it logs.
+func TestHTTPSlowLogWriterDoesNotDelayTheCall(t *testing.T) {
+	logger := log.New()
+	release := make(chan struct{})
+	logger.SetHandler(blockingSlowLog{release: release})
+	srv := NewServer(1, false, false, false, logger, time.Millisecond)
+	defer srv.Stop()
+	defer close(release)
+	require.NoError(t, srv.RegisterName("test", new(testService)))
+	body := `{"jsonrpc":"2.0","id":1,"method":"test_sleep","params":[20000000]}`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("content-type", "application/json")
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.ServeHTTP(w, req)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call waited for the slow log writer")
+	}
+	require.Equal(t, http.StatusOK, w.Code)
 }
 
 // A chunked body of exactly the body limit must not leave a kept buffer larger than the limit.
@@ -806,22 +844,31 @@ func TestReadAllBodyGrowthBound(t *testing.T) {
 func TestReadAllBodyTrueSizeGrows(t *testing.T) {
 	lim := int(smallBodyLimit)
 	big := 5*lim + 300_000
-	for _, tc := range []struct{ n, upfront, grows, cap int }{
-		{lim, untrustedUpfront, 0, 0},
-		{lim + 1, untrustedUpfront, 0, 0},
-		{2*lim + 10, untrustedUpfront, 1, 0},
-		{big, untrustedUpfront, 3, 0},
-		{big, big, 0, big + 1}, // a trusted size is read into one buffer
+	for _, tc := range []struct{ n, upfront, grows int }{
+		{lim, untrustedUpfront, 0},
+		{lim + 1, untrustedUpfront, 0},
+		{2*lim + 10, untrustedUpfront, 1},
+		{big, untrustedUpfront, 3},
+		{big, big, 0}, // a trusted size is read into one buffer
 	} {
 		r := &capReader{data: make([]byte, tc.n)}
 		got, err := readAllBody(r, nil, tc.n, tc.upfront, 0)
 		require.NoError(t, err)
 		require.Len(t, got, tc.n)
 		require.Equal(t, tc.grows, r.grows, "n %d upfront %d", tc.n, tc.upfront)
-		if tc.cap > 0 {
-			require.Equal(t, tc.cap, cap(got), "n %d upfront %d", tc.n, tc.upfront)
-		}
+		require.Equal(t, tc.n+1, cap(got), "n %d upfront %d", tc.n, tc.upfront)
 	}
+}
+
+// A reader that gives more than the limit, such as the JSON built from a GET query, still grows the buffer by
+// doubling past the limit.
+func TestReadAllBodyPastTheLimit(t *testing.T) {
+	const limit, n = 1000, 100_000
+	r := &capReader{data: make([]byte, n)}
+	got, err := readAllBody(r, nil, 0, untrustedUpfront, limit)
+	require.NoError(t, err)
+	require.Len(t, got, n)
+	require.Less(t, r.grows, 20)
 }
 
 // TestReadAllBodyError checks that a read failure is reported rather than

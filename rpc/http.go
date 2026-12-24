@@ -310,7 +310,8 @@ const untrustedUpfront = int(smallBodyLimit) + 1
 // straight to size+1 when that is at most 2.5x of them, so an honest body has no small last step.
 // The byte past the size lets a body of exactly size bytes see EOF without one more grow.
 // buf is read into when it has the capacity readAllBody would allocate. limit, when positive, is
-// the most r gives, so the buffer never grows past limit+1.
+// the most a body gives, so one step grows the buffer at most to limit+1. A reader that gives more,
+// such as the JSON built from a GET query, grows on past it as with no limit.
 func readAllBody(r io.Reader, buf []byte, size, upfront, limit int) ([]byte, error) {
 	if want := max(min(size, upfront)+1, 512); cap(buf) < want {
 		buf = make([]byte, 0, want)
@@ -322,8 +323,8 @@ func readAllBody(r io.Reader, buf []byte, size, upfront, limit int) ([]byte, err
 			if rest := size + 1 - len(buf); rest > 0 && rest <= grow+grow/2 {
 				grow = rest
 			}
-			if limit > 0 {
-				grow = max(min(grow, limit+1-len(buf)), 1)
+			if limit > 0 && len(buf) <= limit {
+				grow = min(grow, limit+1-len(buf))
 			}
 			next := make([]byte, len(buf), len(buf)+grow)
 			copy(next, buf)
