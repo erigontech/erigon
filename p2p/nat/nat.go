@@ -26,6 +26,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -201,11 +202,16 @@ type autodisc struct {
 	what string // type of interface being autodiscovered
 	doit func() Interface
 
-	mu      sync.Mutex
-	found   Interface
-	failed  bool
-	retryAt time.Time
-	backoff time.Duration
+	found atomic.Pointer[discoveredDevice]
+
+	discoveryMu sync.Mutex
+	retryAt     time.Time
+	backoff     time.Duration
+}
+
+type discoveredDevice struct {
+	Interface
+	failed atomic.Bool
 }
 
 func startautodisc(what string, doit func() Interface) Interface {
@@ -219,20 +225,12 @@ func (n *autodisc) AddMapping(protocol string, extport, intport int, name string
 		return err
 	}
 	err = found.AddMapping(protocol, extport, intport, name, lifetime)
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.failed = err != nil
-	if err == nil {
-		n.backoff = 0
-		n.retryAt = time.Now().Add(minDiscoveryBackoff)
-	}
+	found.failed.Store(err != nil)
 	return err
 }
 
 func (n *autodisc) DeleteMapping(protocol string, extport, intport int) error {
-	n.mu.Lock()
-	found := n.found
-	n.mu.Unlock()
+	found := n.found.Load()
 	if found == nil {
 		return n.notFound()
 	}
@@ -252,28 +250,34 @@ func (n *autodisc) ExternalIP() (net.IP, error) {
 }
 
 func (n *autodisc) String() string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.found == nil {
-		return n.what
+	if found := n.found.Load(); found != nil {
+		return found.String()
 	}
-	return n.found.String()
+	return n.what
 }
 
-func (n *autodisc) discover() (Interface, error) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if (n.found == nil || n.failed) && !time.Now().Before(n.retryAt) {
-		if found := n.doit(); found != nil {
-			n.found, n.failed = found, false
+func (n *autodisc) discover() (*discoveredDevice, error) {
+	if found := n.found.Load(); found != nil && !found.failed.Load() {
+		return found, nil
+	}
+	n.discoveryMu.Lock()
+	defer n.discoveryMu.Unlock()
+	found := n.found.Load()
+	if (found == nil || found.failed.Load()) && !time.Now().Before(n.retryAt) {
+		if time.Since(n.retryAt) > maxDiscoveryBackoff {
+			n.backoff = 0
+		}
+		if device := n.doit(); device != nil {
+			found = &discoveredDevice{Interface: device}
+			n.found.Store(found)
 		}
 		n.backoff = min(max(2*n.backoff, minDiscoveryBackoff), maxDiscoveryBackoff)
 		n.retryAt = time.Now().Add(n.backoff)
 	}
-	if n.found == nil {
+	if found == nil {
 		return nil, n.notFound()
 	}
-	return n.found, nil
+	return found, nil
 }
 
 func (n *autodisc) notFound() error {
