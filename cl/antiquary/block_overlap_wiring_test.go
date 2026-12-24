@@ -617,10 +617,33 @@ func TestLoopPreservesBlocksWithoutVisibleBeaconSegments(t *testing.T) {
 	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
 		cursor, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
 		require.NoError(t, err)
-		require.EqualValues(t, 3*L-2, cursor, "the startup upper bound must be above the seeded rows")
+		require.EqualValues(t, 3*L+1, cursor, "a skipped prune must not move the snapshot cursor")
 		return nil
 	}))
 	requirePruneBlocks(t, a, true, "no visible segment covers these rows", slots...)
+}
+
+func TestLoopKeepsBlocksInHoleWhenVisibleSegmentsShrink(t *testing.T) {
+	const L = snaptype.CaplinMergeLimit
+	a, _ := antiquaryWithBlockSegments(t, 2*L, 3*L)
+	lower := writeStateFixture(t, t.TempDir(), "beaconblocks", 0, L, a.logger)
+	a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		if strings.Contains(r.Msg, "ahead of visible snapshots") {
+			for _, path := range []string{strings.TrimSuffix(lower, ".seg") + ".idx", lower} {
+				assert.NoError(t, os.Rename(path, filepath.Join(a.dirs.Snap, filepath.Base(path))))
+			}
+			assert.NoError(t, a.sn.OpenFolder())
+		}
+		return true
+	}, log.StreamHandler(io.Discard, log.LogfmtFormat())))
+	seedPruneBlocks(t, a, 0, L+500, 2*L)
+	runStartupPrune(t, a, 3*L+1)
+	view := a.sn.View()
+	defer view.Close()
+	segments := view.BeaconBlocks()
+	require.Len(t, segments, 1)
+	require.EqualValues(t, L, segments[0].To(), "the visible set must shrink below the indexed slot")
+	requirePruneBlocks(t, a, true, "no file holds the hole slot", L+500)
 }
 
 func TestPostDumpPrunePreservesRowInNewSnapshotGap(t *testing.T) {

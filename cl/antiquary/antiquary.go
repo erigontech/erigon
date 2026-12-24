@@ -208,18 +208,7 @@ func (s *Antiquary) Loop() error {
 	log.Info("[Caplin] Stat", "blocks-static", s.sn.BlocksAvailable(), "states-static", stateBlocksAvailable, "blobs-static", s.sn.FrozenBlobs(),
 		"state-history-enabled", s.states, "block-history-enabled", s.blocks, "blob-history-enabled", s.blobs, "snapgen", s.snapgen)
 
-	pruneFrom := indexedTo
-	view := s.sn.View()
-	if segments := view.BeaconBlocks(); len(segments) != 0 {
-		pruneFrom = segments[0].From()
-	}
-	view.Close()
-	if pruneFrom < indexedTo {
-		if err := dir.FsyncDir(s.dirs.Snap); err != nil {
-			return err
-		}
-	}
-	if err := pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, pruneFrom, indexedTo, indexedTo, snaptype.CaplinMergeLimit); err != nil {
+	if err := s.pruneVisibleBlocks(indexedTo, indexedTo); err != nil {
 		return err
 	}
 
@@ -506,19 +495,25 @@ func (s *Antiquary) reopenAndPruneBlocks(to uint64) error {
 	if err := s.sn.OpenFolder(); err != nil {
 		return err
 	}
+	return s.pruneVisibleBlocks(to, to-1)
+}
+
+func (s *Antiquary) pruneVisibleBlocks(to, progress uint64) error {
 	view := s.sn.View()
 	segments := view.BeaconBlocks()
-	if len(segments) == 0 || segments[len(segments)-1].To() < to {
-		view.Close()
-		s.logger.Warn("[Antiquary] Visible beacon segments do not reach the dump, prune skipped", "to", to, "segments", len(segments))
+	var from, reach uint64
+	if len(segments) != 0 {
+		from, reach = segments[0].From(), segments[len(segments)-1].To()
+	}
+	view.Close()
+	if reach < to {
+		s.logger.Warn("[Antiquary] Visible beacon segments do not reach the prune bound, prune skipped", "to", to, "segments", len(segments))
 		return nil
 	}
-	pruneFrom := segments[0].From()
-	view.Close()
 	if err := dir.FsyncDir(s.dirs.Snap); err != nil {
 		return err
 	}
-	return pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, pruneFrom, to, to-1, snaptype.CaplinMergeLimit)
+	return pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, from, to, progress, snaptype.CaplinMergeLimit)
 }
 
 func (s *Antiquary) mergeBlocks() error {
