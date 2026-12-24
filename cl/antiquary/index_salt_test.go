@@ -273,8 +273,7 @@ func TestMergeBlocksWaitsForTheBlockSaltFile(t *testing.T) {
 func TestBlockFreezeAndBlockDumpWriteEqualIndexes(t *testing.T) {
 	db := blocksDB(t, 0, snaptype.CaplinMergeLimit)
 
-	dumped := datadir.New(t.TempDir())
-	writeBlockSalt(t, dumped.Snap)
+	dumped := saltedDirs(t)
 	salt, err := snaptype.GetIndexSalt(dumped.Snap, log.New())
 	require.NoError(t, err)
 	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, 0, snaptype.CaplinMergeLimit, salt, dumped, estimate.CompressSnapshot.Workers(), log.LvlDebug, log.New()))
