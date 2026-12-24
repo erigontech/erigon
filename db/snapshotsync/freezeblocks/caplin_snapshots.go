@@ -655,8 +655,7 @@ func ReadBlobSidecars(ctx context.Context, segments BlobSegmentReader, store blo
 	return store.ReadBlobSidecars(ctx, slot, blockRoot)
 }
 
-// FrozenBlobs is exclusive - the first slot NOT frozen - because its consumers compare
-// with `slot < FrozenBlobs()` and resume dumping at it. Do not swap in a To-1 accessor.
+// Do not swap in a To-1 accessor.
 func (s *CaplinSnapshots) FrozenBlobs() uint64 {
 	if s.beaconCfg.DenebForkEpoch == math.MaxUint64 {
 		return 0
