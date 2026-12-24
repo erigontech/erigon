@@ -1211,6 +1211,16 @@ var (
 		Usage: "Compute commitment on the v3 trie.",
 		Value: statecfg.DefaultCommitmentV3,
 	}
+	ExperimentalFrame8141TreeHashFlag = cli.BoolFlag{
+		Name:  "experimental.8141.treehash",
+		Usage: "EIP-8141 frame transactions: compute the transaction id and signature hash from the SSZ tree root (SHAKE256-320) instead of RLP. Unstable; no SSZ format is frozen upstream.",
+		Value: false,
+	}
+	ExperimentalFrame8141SSZFlag = cli.BoolFlag{
+		Name:  "experimental.8141.ssz",
+		Usage: "EIP-8141 frame transactions: encode and decode the wire form as SSZ (implies --experimental.8141.treehash). Unstable; no SSZ wire format is frozen upstream.",
+		Value: false,
+	}
 	GDBMeFlag = cli.BoolFlag{
 		Name:  "gdbme",
 		Usage: "restart erigon under gdb for debug purposes",
@@ -2030,6 +2040,18 @@ func warnParallelCommitmentDeprecated(ctx *cli.Command, logger log.Logger) {
 	}
 }
 
+// setFrame8141SSZ applies the experimental EIP-8141 SSZ toggles. The wire form
+// implies the tree hash. Both are unstable: no SSZ format is frozen upstream.
+func setFrame8141SSZ(ctx *cli.Command, logger log.Logger) {
+	treehash := ctx.Bool(ExperimentalFrame8141TreeHashFlag.Name)
+	ssz := ctx.Bool(ExperimentalFrame8141SSZFlag.Name)
+	types.SetFrameSSZTreeHash(treehash)
+	types.SetFrameSSZWire(ssz)
+	if treehash || ssz {
+		logger.Warn("[experimental] EIP-8141 frame-transaction SSZ enabled (unstable)", "treehash", treehash || ssz, "ssz-wire", ssz)
+	}
+}
+
 func setCommitmentV3(ctx *cli.Command, dirs datadir.Dirs, chain string, logger log.Logger, snCfg ethconfig.BlocksFreezing) {
 	if ctx.IsSet(ExperimentalCommitmentV3Flag.Name) {
 		on := ctx.Bool(ExperimentalCommitmentV3Flag.Name)
@@ -2222,6 +2244,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 
 	warnParallelCommitmentDeprecated(ctx, logger)
 	setCommitmentV3(ctx, nodeConfig.Dirs, chain, logger, cfg.Snapshot)
+	setFrame8141SSZ(ctx, logger)
 
 	cfg.FcuTimeout = ctx.Duration(FcuTimeoutFlag.Name)
 	cfg.FcuBackgroundPrune = ctx.Bool(FcuBackgroundPruneFlag.Name)

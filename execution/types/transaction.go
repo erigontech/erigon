@@ -248,6 +248,13 @@ func UnmarshalTransactionFromBinary(data []byte, blobTxnsAreWrappedWithBlobs boo
 	if data[0] >= 0x80 {
 		return DecodeTransaction(data)
 	}
+	if data[0] == FrameTxType && frameSSZWireEnabled() {
+		tx := &FrameTransaction{}
+		if err := tx.UnmarshalSSZ(data); err != nil {
+			return nil, err
+		}
+		return tx, nil
+	}
 	s := rlp.NewBytesStream(data[1:])
 	defer rlp.PutStream(s)
 	var t Transaction

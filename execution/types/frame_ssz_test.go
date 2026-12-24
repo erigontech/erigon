@@ -17,6 +17,7 @@
 package types
 
 import (
+	"bytes"
 	"encoding/hex"
 	"testing"
 
@@ -178,4 +179,46 @@ func TestFrameSSZUnmarshalRejectsMalformed(t *testing.T) {
 			require.Error(t, tx.UnmarshalSSZ(tc.in))
 		})
 	}
+}
+
+func TestFrameSSZTreeHashToggle(t *testing.T) {
+	t1 := repByte(0x22)
+	mk := func() *FrameTransaction {
+		return &FrameTransaction{
+			ChainID: *uint256.NewInt(1), Nonce: 5, SenderAddress: repByte(0x11),
+			Frames: []Frame{{Mode: 0, Flags: 3, Target: &t1, Limits: mdgas.MdGas{Execution: 21000}, Value: *uint256.NewInt(1000), Data: []byte{0xaa}}},
+			Fees:   FrameFees{MaxFee: *uint256.NewInt(2), TipCap: *uint256.NewInt(1)},
+		}
+	}
+	rlpHash := mk().SigHash40()
+
+	SetFrameSSZTreeHash(true)
+	ssz := mk()
+	require.Equal(t, ssz.sszSigHash40(), ssz.SigHash40(), "treehash on: SigHash40 uses the SSZ tree root")
+	require.NotEqual(t, rlpHash, ssz.SigHash40(), "SSZ and RLP signature hashes differ")
+	SetFrameSSZTreeHash(false)
+	require.Equal(t, rlpHash, mk().SigHash40(), "treehash off: back to the RLP path")
+}
+
+func TestFrameSSZWireToggle(t *testing.T) {
+	tx := &FrameTransaction{
+		ChainID: *uint256.NewInt(1), Nonce: 7, SenderAddress: repByte(0x11),
+		Frames: []Frame{{Limits: mdgas.MdGas{Execution: 21000}, Data: []byte{0xde, 0xad}}},
+		Fees:   FrameFees{MaxFee: *uint256.NewInt(2), TipCap: *uint256.NewInt(1)},
+	}
+	SetFrameSSZWire(true)
+	defer SetFrameSSZWire(false)
+
+	var buf bytes.Buffer
+	require.NoError(t, tx.MarshalBinary(&buf))
+	require.Equal(t, tx.MarshalSSZ(), buf.Bytes(), "wire on: MarshalBinary emits SSZ")
+	require.Equal(t, tx.sszSigHash40(), tx.SigHash40(), "wire on implies the SSZ tree hash")
+
+	decoded, err := UnmarshalTransactionFromBinary(buf.Bytes(), false)
+	require.NoError(t, err)
+	ftx, ok := decoded.(*FrameTransaction)
+	require.True(t, ok)
+	require.Equal(t, tx.Nonce, ftx.Nonce)
+	require.Equal(t, tx.SenderAddress, ftx.SenderAddress)
+	require.Equal(t, tx.sszSigningHash(), ftx.sszSigningHash())
 }

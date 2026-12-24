@@ -498,6 +498,10 @@ func (tx *FrameTransaction) ValidateNonce() error {
 }
 
 func (tx *FrameTransaction) MarshalBinary(w io.Writer) error {
+	if frameSSZWireEnabled() {
+		_, err := w.Write(tx.MarshalSSZ())
+		return err
+	}
 	if _, err := w.Write([]byte{FrameTxType}); err != nil {
 		return err
 	}
@@ -611,6 +615,9 @@ func (frame *Frame) elide() elidedFrame {
 // sigHash40 is the 40-byte SHAKE256 hash of FRAME_TX_TYPE followed by the RLP of
 // the elided transaction.
 func (tx *FrameTransaction) SigHash40() [SigHash40Size]byte {
+	if frameSSZTreeHashEnabled() {
+		return tx.sszSigHash40()
+	}
 	frames := make([]elidedFrame, len(tx.Frames))
 	for i := range tx.Frames {
 		frames[i] = tx.Frames[i].elide()

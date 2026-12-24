@@ -186,16 +186,23 @@ func (tx *FrameTransaction) sszPayloadRoot() sszChunk {
 // domainFrameTx is DOMAIN_FRAME_TX (0x06000008) padded to a chunk. spec:SSZ.CONST
 var domainFrameTx = sszChunk{0x06, 0x00, 0x00, 0x08}
 
-// sszSigningHash computes the 32-byte EIP-8141 SSZ signature hash (and transaction
-// id). spec:SSZ.D.sigHash / SSZ.D.txHash
-func (tx *FrameTransaction) sszSigningHash() common.Hash {
+// sszSigHash40 computes the 40-byte (320-bit) EIP-8141 SSZ signature hash over the
+// payload tree root. spec:SSZ.D.sigHash40
+func (tx *FrameTransaction) sszSigHash40() [SigHash40Size]byte {
 	payload := tx.sszPayloadRoot()
 	h := sha3.NewShake256()
 	h.Write([]byte{0x81}) // SHAKE256_320_SSZ_SIGNING_PREFIX
 	h.Write(payload[:])
 	h.Write(domainFrameTx[:])
-	var out sszChunk
+	var out [SigHash40Size]byte
 	_, _ = h.Read(out[:])
+	return out
+}
+
+// sszSigningHash computes the 32-byte EIP-8141 SSZ signature hash (and transaction
+// id). spec:SSZ.D.sigHash / SSZ.D.txHash
+func (tx *FrameTransaction) sszSigningHash() common.Hash {
+	out := tx.sszSigHash40()
 	var hash common.Hash
 	copy(hash[:], out[:32])
 	return hash
