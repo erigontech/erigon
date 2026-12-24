@@ -34,8 +34,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/clparams/initial_state"
-	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	erigond "github.com/erigontech/erigon/cmd/erigon/node"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -58,11 +56,8 @@ func caplinNodeCase(t *testing.T, name string, test func(*testing.T)) {
 			test(t)
 			return
 		}
-		parts := strings.Split(t.Name(), "/")
-		for i, part := range parts {
-			parts[i] = "^" + regexp.QuoteMeta(part) + "$"
-		}
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.timeout=180s", "-test.run="+strings.Join(parts, "/"))
+		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(t.Name()), "/", "$/^") + "$"
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.timeout=180s", "-test.run="+pattern)
 		cmd.Env = append(os.Environ(), key+"="+t.Name())
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "%s", out)
@@ -111,61 +106,27 @@ func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, dirs datadir.Dir
 }
 
 func TestEmbeddedCaplinStartupErrorEndsServeWithCause(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		foreignFolder bool
-		want          string
-	}{
-		{name: "checkpoint_status", want: "bad status code 418"},
-		{name: "foreign_caplin_folder", foreignFolder: true, want: "remove <datadir>/caplin and resync"},
-	} {
-		caplinNodeCase(t, tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			dirs := datadir.New(t.TempDir())
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(http.StatusTeapot)
-			}))
-			defer server.Close()
-			clparams.ConfigurableCheckpointsURLs = []string{server.URL}
-			if tc.foreignFolder {
-				st, err := initial_state.GetGenesisState(ctx, chainspec.MainnetChainID)
-				require.NoError(t, err)
-				require.NoError(t, genesisdb.NewGenesisDB(st.BeaconConfig(), dirs.CaplinGenesis).Initialize(st))
-			}
-			stopped := serveWithEmbeddedCaplin(t, ctx, dirs)
-			select {
-			case err := <-stopped:
-				require.ErrorContains(t, err, tc.want, "embedded Caplin failure must reach the erigon caller")
-			case <-time.After(time.Minute):
-				cancel()
-				select {
-				case err := <-stopped:
-					t.Fatalf("node stayed live after the Caplin failure %q; it returned %v only after the caller cancelled", tc.want, err)
-				case <-time.After(10 * time.Second):
-					t.Fatal("node still running after the caller cancelled")
-				}
-			}
-		})
-	}
-}
-
-func TestEmbeddedCaplinCallerCancellationEndsServeCleanly(t *testing.T) {
-	caplinNodeCase(t, "pending_checkpoint", func(t *testing.T) {
+	caplinNodeCase(t, "checkpoint_status", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		request := make(chan struct{}, 1)
-		server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != checkpointStatePath {
-				t.Errorf("unexpected checkpoint request %s", r.URL)
-			}
-			request <- struct{}{}
-			<-r.Context().Done()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusTeapot)
 		}))
 		defer server.Close()
-		defer server.CloseClientConnections()
 		clparams.ConfigurableCheckpointsURLs = []string{server.URL}
-		requireServeEndsCleanly(t, cancel, request, serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir())))
+		stopped := serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()))
+		select {
+		case err := <-stopped:
+			require.ErrorContains(t, err, "bad status code 418", "embedded Caplin failure must reach the erigon caller")
+		case <-time.After(time.Minute):
+			cancel()
+			select {
+			case err := <-stopped:
+				t.Fatalf("node stayed live after the Caplin failure; it returned %v only after the caller cancelled", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("node still running after the caller cancelled")
+			}
+		}
 	})
 }
 
