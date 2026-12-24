@@ -778,6 +778,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						// after the other per-result work has run alongside it.
 						blockValidatorWaiter = newBlockValidator(pe.cfg.engine, applyResult.BlockGasUsed, applyResult.BlobGasUsed, checkReceipts, checkBloom, applyResult.Receipts,
 							lastHeader, txs, pe.cfg.chainConfig, pe.logger)
+					} else if applyResult.BlockNum > 0 && applyResult.isPartial && len(applyResult.Receipts) > 0 {
+						receipts.DeriveFields(applyResult.Receipts, applyResult.BlockHash)
 					}
 
 					isAmsterdam := pe.cfg.chainConfig.IsAmsterdam(applyResult.BlockTime)
@@ -811,9 +813,8 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						}
 					}
 
-					if applyResult.BlockNum > 0 && applyResult.receiptsComplete && applyResult.Header != nil &&
-						pe.cfg.notifications != nil && pe.cfg.notifications.RecentReceipts != nil &&
-						(!initialCycle || pe.cfg.notifications.Events.HasReceiptOrLogSubscribers()) {
+					receiptsRetained := retainsReceipts(applyResult, pe.cfg.notifications, initialCycle)
+					if receiptsRetained {
 						pe.cfg.notifications.RecentReceipts.Add(applyResult.Receipts, applyResult.Txs, applyResult.Header)
 					}
 
@@ -855,7 +856,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					// read-set components are done and can return to the pool for reuse.
 					// Write-sets + versionMap wait for committed(N) — commitment is a later
 					// consumer.
-					pe.io.applied(applyResult.BlockNum)
+					pe.io.applied(applyResult.BlockNum, receiptsRetained)
 
 					// A commit wrong-root deferred for this (or an earlier) block: exec
 					// has now applied it cleanly, so the divergence is real. Finalize on
@@ -1759,6 +1760,12 @@ func (pe *parallelExecutor) wait() error {
 
 type applyResult any
 
+// retainsReceipts reports that the receipt cache keeps the block's receipts, and with them its log copies.
+func retainsReceipts(r *blockResult, n *shards.Notifications, initialCycle bool) bool {
+	return r.BlockNum > 0 && r.receiptsComplete && r.Header != nil && n != nil && n.RecentReceipts != nil &&
+		(!initialCycle || n.Events.HasReceiptOrLogSubscribers())
+}
+
 type blockResult struct {
 	BlockNum         uint64
 	BlockTime        uint64
@@ -2360,6 +2367,7 @@ func (result *execResult) runPostApplyMessageOnMinTS(
 	defer ts.Close()
 	postApplyMessageFunc(ts, message.From(), result.Coinbase, &execResult, chainRules)
 	result.Logs = append(result.Logs, ts.GetLogs(task.TxIndex, task.TxHash(), blockNum, task.BlockHash())...)
+	result.LogsBuf = nil
 	return nil
 }
 
@@ -3388,7 +3396,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 				// Per-tx contribution for progress / uncommittedGas tracking.
 				applyResult.blockGasUsed = int64(result.Receipt.GasUsed)
 
-				applyResult.receipt = result.Receipt.Copy()
+				applyResult.receipt = result.Receipt
 				applyResult.logs = applyResult.receipt.Logs
 				pe.executedGas.Add(int64(applyResult.blockGasUsed))
 			}
@@ -3467,10 +3475,6 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 					receiptsComplete = true
 				}
 			}
-			// The post-exec validator fills receipt blooms for full blocks but skips
-			// partial ones — do it here (the suffix receipts still need blooms).
-			receipts.DeriveFields(blockReceipts, be.blockHash)
-
 			if pe.cfg.chainConfig.IsAmsterdam(header.Time) {
 				err := state.RequireStateHistory(applyTx.Debug(), blockStartTxNum, be.tasks[0].Version().TxNum)
 				var block *types.Block
@@ -3545,6 +3549,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 						return nil, err
 					}
 					lastResult.Logs = append(lastResult.Logs, syscallTS.GetRawLogs(tt.TxIndex)...)
+					lastResult.LogsBuf = nil
 					return ret, err
 				}
 
