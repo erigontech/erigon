@@ -71,10 +71,10 @@ func TestCaplinRetentionFlagReaders(t *testing.T) {
 	_, beaconCfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 
 	set := func(f string, values ...string) []string {
-		args := []string{""}
 		if len(values) == 0 {
-			return append(args, "--"+f)
+			return []string{"--" + f}
 		}
+		var args []string
 		for _, v := range values {
 			args = append(args, "--"+f+"="+v)
 		}
@@ -92,11 +92,8 @@ func TestCaplinRetentionFlagReaders(t *testing.T) {
 	} {
 		var next [][]string
 		for _, args := range flagSets {
+			next = append(next, args)
 			for _, choice := range choices {
-				if choice == "" {
-					next = append(next, args)
-					continue
-				}
 				next = append(next, append(slices.Clip(args), choice))
 			}
 		}
