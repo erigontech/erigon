@@ -86,6 +86,7 @@ var (
 	errRecentlyDialed   = errors.New("recently dialed")
 	errNotWhitelisted   = errors.New("not contained in netrestrict whitelist")
 	errNoPort           = errors.New("node does not provide TCP port")
+	errNoEndpoint       = errors.New("no address to dial")
 )
 
 // dialer creates outbound connections and submits them into Server.
@@ -570,6 +571,7 @@ type dialTask struct {
 	lastResolved mclock.AbsTime
 	resolveDelay time.Duration
 	dnsNode      *enode.Node
+	dnsFailed    bool
 }
 
 func newDialTask(dest *enode.Node, flags connFlag) *dialTask {
@@ -626,10 +628,19 @@ func (t *dialTask) resolveDNS(d *dialScheduler) {
 		return ips, nil
 	}
 	resolved, err := t.dnsNode.ResolveHostname(d.ctx, lookup)
+	if err == nil && !d.hasAllowedEndpoint(resolved) {
+		err = errNoEndpoint
+	}
 	if err != nil {
-		d.log.Warn("[p2p] DNS lookup of static node failed", "id", t.dnsNode.ID(), "err", err)
+		logFailure := d.log.Warn
+		if t.dnsFailed {
+			logFailure = d.log.Debug
+		}
+		t.dnsFailed = true
+		logFailure("[p2p] DNS lookup of static node failed", "id", t.dnsNode.ID(), "err", err)
 		return
 	}
+	t.dnsFailed = false
 	t.destPtr.Store(resolved)
 }
 
@@ -638,7 +649,6 @@ func (t *dialTask) resolveDNS(d *dialScheduler) {
 //
 // Resolve operations are throttled with backoff to avoid flooding the
 // discovery network with useless queries for nodes that don't exist.
-// The backoff delay resets when the node is found.
 func (t *dialTask) resolve(d *dialScheduler) bool {
 	if d.resolver == nil {
 		return false

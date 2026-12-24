@@ -583,6 +583,15 @@ func TestDialSchedStaticDNS(t *testing.T) {
 		{"allowed address of the answer is dialed", private, []string{"2001:4860:4860::8888 10.0.0.1"}, []dialTestRound{
 			{update: add(configured), wantNewDials: dials(configured, "10.0.0.1")},
 		}},
+		{"IPv4 address in IPv6 form is dialed as IPv4", local, []string{"::ffff:127.0.2.1"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.2.1")},
+		}},
+		{"unspecified address does not replace the last address", nil, []string{"127.0.0.1", "0.0.0.0"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(nil)},
+			{},
+			{wantNewDials: dials(configured, "127.0.0.1")},
+		}},
 		{"discovery result outside netrestrict is not kept", local, []string{"127.0.2.1", "127.0.2.2"}, []dialTestRound{
 			{update: add(configured), wantNewDials: dials(configured, "127.0.2.1")},
 			{failed: ids, wantResolves: resolves(found)},
