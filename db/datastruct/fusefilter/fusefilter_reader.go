@@ -162,11 +162,15 @@ func (r *Reader) ForceInMem() datasize.ByteSize {
 	if r.m == nil || r.inner == nil {
 		return 0
 	}
-	cpy := make([]byte, len(r.inner.Fingerprints)) // don't use bytes.Clone - to see ram owner on heap profiler
-	copy(cpy, r.inner.Fingerprints)
-	r.inner.Fingerprints = cpy
 	r.keepInMem = true
-	return datasize.ByteSize(len(r.inner.Fingerprints))
+	return copyFingerprints(r.inner)
+}
+
+func copyFingerprints(f *xorfilter.BinaryFuse[uint8]) datasize.ByteSize {
+	cpy := make([]byte, len(f.Fingerprints)) // don't use bytes.Clone - to see ram owner on heap profiler
+	copy(cpy, f.Fingerprints)
+	f.Fingerprints = cpy
+	return datasize.ByteSize(len(cpy))
 }
 
 func (r *Reader) MadvWillNeed() {
@@ -204,13 +208,12 @@ func (r *Reader) InMem() bool { return r.keepInMem }
 // ContainsHashProbe is ContainsHash with pr first touching the three fingerprints Contains reads for v.
 func (r *Reader) ContainsHashProbe(v uint64, pr *mmap.Probe) bool {
 	if pr != nil && !r.keepInMem {
-		r.probe(v, pr)
+		probe(r.inner, v, pr)
 	}
 	return r.inner.Contains(v)
 }
 
-func (r *Reader) probe(v uint64, pr *mmap.Probe) {
-	f := r.inner
+func probe(f *xorfilter.BinaryFuse[uint8], v uint64, pr *mmap.Probe) {
 	h := v + f.Seed
 	h ^= h >> 33
 	h *= 0xff51afd7ed558ccd
@@ -244,13 +247,12 @@ func (r *Reader) Close() {
 
 // ReaderSharded reads a sharded fusefilter (outer header version=1).
 // Only the shard matching keyHash >> 56 is checked on lookup.
-// shards is a value array (not pointer array) so ContainsHash needs only one pointer dereference.
 type ReaderSharded struct {
-	m         []byte   // outer slice spanning header + all shard blobs, used for madvise
-	f         *os.File // non-nil only when opened via NewReaderSharded(filePath)
-	fileName  string
-	keepInMem bool // ForceInMem replaced m with an anonymous heap copy; skip madvise/munmap
-	shards    [256]Reader
+	m        []byte   // outer slice spanning header + all shard blobs, used for madvise
+	f        *os.File // non-nil only when opened via NewReaderSharded(filePath)
+	fileName string
+	mapped   bool
+	shards   [256]xorfilter.BinaryFuse[uint8]
 }
 
 func NewReaderSharded(filePath string) (_ *ReaderSharded, err error) {
@@ -340,7 +342,8 @@ func NewReaderShardedOnBytes(m []byte, fName string) (*ReaderSharded, int, error
 		if consumed != sz {
 			return nil, 0, fmt.Errorf("fusefilter sharded %s: shard %d consumed %d != declared size %d", fName, i, consumed, sz)
 		}
-		r.shards[i] = *shard
+		r.shards[i] = *shard.inner
+		r.mapped = true
 		offset += sz
 	}
 	r.m = m[:offset]
@@ -348,37 +351,33 @@ func NewReaderShardedOnBytes(m []byte, fName string) (*ReaderSharded, int, error
 }
 
 // InMem reports whether the filter is a heap copy, so a lookup reads no file page.
-func (r *ReaderSharded) InMem() bool {
-	for i := range r.shards {
-		if r.shards[i].inner != nil {
-			return r.shards[i].keepInMem
-		}
-	}
-	return true
-}
+func (r *ReaderSharded) InMem() bool { return !r.mapped }
 
 func (r *ReaderSharded) ContainsHashProbe(v uint64, pr *mmap.Probe) bool {
 	s := &r.shards[v>>56]
-	if s.inner == nil {
+	if s.Fingerprints == nil {
 		return false
 	}
-	return s.ContainsHashProbe(v, pr)
+	if pr != nil && r.mapped {
+		probe(s, v, pr)
+	}
+	return s.Contains(v)
 }
 
 func (r *ReaderSharded) ContainsHash(v uint64) bool {
 	s := &r.shards[v>>56]
-	if s.inner == nil {
-		return false
-	}
-	return s.inner.Contains(v)
+	return s.Fingerprints != nil && s.Contains(v)
 }
 
 // ForceInMem clones each shard's fingerprints into anonymous heap memory.
 func (r *ReaderSharded) ForceInMem() datasize.ByteSize {
 	var res datasize.ByteSize
 	for i := range r.shards {
-		res += r.shards[i].ForceInMem()
+		if r.shards[i].Fingerprints != nil {
+			res += copyFingerprints(&r.shards[i])
+		}
 	}
+	r.mapped = false
 	return res
 }
 
@@ -386,7 +385,7 @@ func (r *ReaderSharded) ForceInMem() datasize.ByteSize {
 // One madvise on the outer mmap slice covers all shards in a single syscall,
 // instead of 256 madvise calls on adjacent sub-slices of the same VMA.
 func (r *ReaderSharded) MadvWillNeed() {
-	if r == nil || len(r.m) == 0 || r.keepInMem {
+	if r == nil || len(r.m) == 0 || !r.mapped {
 		return
 	}
 	if err := mmap.MadviseWillNeed(r.m); err != nil {
@@ -395,7 +394,7 @@ func (r *ReaderSharded) MadvWillNeed() {
 }
 
 func (r *ReaderSharded) MadvNormal() {
-	if r == nil || len(r.m) == 0 || r.keepInMem {
+	if r == nil || len(r.m) == 0 || !r.mapped {
 		return
 	}
 	if err := mmap.MadviseNormal(r.m); err != nil {
@@ -404,7 +403,7 @@ func (r *ReaderSharded) MadvNormal() {
 }
 
 func (r *ReaderSharded) MadvRandom() {
-	if r == nil || len(r.m) == 0 || r.keepInMem {
+	if r == nil || len(r.m) == 0 || !r.mapped {
 		return
 	}
 	if err := mmap.MadviseRandom(r.m); err != nil {

@@ -23,6 +23,7 @@ import (
 	"sync"
 	"testing"
 
+	keccak "github.com/erigontech/fastkeccak"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -110,4 +111,21 @@ func TestFitsListPool(t *testing.T) {
 	require.True(t, fitsListPool(bufs(half, half)))
 	require.False(t, fitsListPool(bufs(half, half+1)))
 	require.False(t, fitsListPool(bufs(maxPooledListBytes+1)))
+}
+
+func TestSumManyParallelMatchesSumMany256(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 5))
+	for n := 1; n <= 40; n++ {
+		msgs := make([][]byte, n)
+		for i := range msgs {
+			msgs[i] = make([]byte, rng.IntN(3000))
+			for j := range msgs[i] {
+				msgs[i][j] = byte(rng.Uint32())
+			}
+		}
+		want, got := make([][32]byte, n), make([][32]byte, n)
+		keccak.SumMany256(msgs, want)
+		sumManyParallel(msgs, got)
+		require.Equal(t, want, got, "n %d", n)
+	}
 }

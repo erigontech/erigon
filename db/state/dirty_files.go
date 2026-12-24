@@ -491,7 +491,7 @@ func (d *Domain) openDirtyFiles(ctx context.Context, dirEntries []string) error 
 		}
 		if item.existence == nil && d.Accessors.Has(statecfg.AccessorExistence) {
 			openDirtyAccessor(d.kvExistenceIdxFileNameMask(fromStep, toStep), dirEntries, d.dirs.SnapDomain, d.FileVersion.AccessorKVEI, func(fPath string, _ version.Version) (err error) {
-				item.existence, err = d.openExistenceFilter(fPath)
+				item.existence, err = d.openExistenceFilter(fPath, fromStep)
 				return err
 			}, tag, d.logger)
 		}

@@ -21,7 +21,10 @@ package trie
 
 import (
 	"bytes"
+	"runtime"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	keccak "github.com/erigontech/fastkeccak"
 
@@ -34,16 +37,18 @@ import (
 
 const maxListIndexBytes = 9
 
-// A chunk of leaves is encoded and then hashed in one keccak.SumMany256 call, so a four-lane
-// kernel hashes four leaves per permutation. It ends at listChunk leaves, or past listChunkBytes
-// at the next multiple of the lane count. That leaves no lane empty only when every leaf of the
-// chunk is hashed: a leaf below 32 bytes is embedded in its parent and takes no lane. A leaf of
-// listOwnLeafBytes or more keeps its buffer and the next leaf takes another one: growing one
-// shared buffer to the byte bound would allocate about twice the chunk.
+// A chunk of leaves is encoded and then hashed with keccak.SumMany256, so a four-lane kernel
+// hashes four leaves per permutation; a chunk of listParallelBytes or more is hashed in groups
+// on several cores. A chunk ends at listChunk leaves, or past listChunkBytes at the next multiple
+// of the lane count. That leaves no lane empty only when every leaf of the chunk is hashed: a leaf
+// below 32 bytes is embedded in its parent and takes no lane. A leaf of listOwnLeafBytes or more
+// keeps its buffer and the next leaf takes another one: growing one shared buffer to the byte
+// bound would allocate about twice the chunk.
 const (
-	listChunk        = 64
-	listChunkBytes   = 2 << 20
-	listOwnLeafBytes = 32 << 10
+	listChunk         = 64
+	listChunkBytes    = 4 << 20
+	listOwnLeafBytes  = 32 << 10
+	listParallelBytes = 1 << 20
 )
 
 // maxLeafHeader is the list prefix, the compact key as an RLP string, and the value's prefix.
@@ -160,8 +165,11 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 			chunkBytes += len(leaf)
 			n++
 		}
-
-		keccak.SumMany256(msgs[:hashed], hashes[:hashed])
+		if chunkBytes >= listParallelBytes {
+			sumManyParallel(msgs[:hashed], hashes[:hashed])
+		} else {
+			keccak.SumMany256(msgs[:hashed], hashes[:hashed])
+		}
 		clear(msgs[:hashed])
 
 		hashed = 0
@@ -182,6 +190,29 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 		first += n
 	}
 	return h.stack[0].hash()
+}
+
+// sumManyParallel is keccak.SumMany256 with groups of messages spread over cores. A group fills one kernel's lanes,
+// which beats a core per message on hyper-threaded cores, unless that leaves fewer than two groups.
+// The goroutines get copies of msgs and out, so that the caller's arrays stay on its stack.
+func sumManyParallel(msgs [][]byte, out [][32]byte) {
+	group := keccak.SumManyLanes()
+	if len(msgs) < 2*group {
+		group = 1
+	}
+	in, sums := slices.Clone(msgs), make([][32]byte, len(msgs))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(runtime.GOMAXPROCS(0), (len(in)+group-1)/group) {
+		wg.Go(func() {
+			for i := int(next.Add(int64(group))) - group; i < len(in); i = int(next.Add(int64(group))) - group {
+				j := min(i+group, len(in))
+				keccak.SumMany256(in[i:j], sums[i:j])
+			}
+		})
+	}
+	wg.Wait()
+	copy(out, sums)
 }
 
 type listHasher struct {

@@ -50,6 +50,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -255,6 +256,22 @@ func TestValidateBackfilledGloasEnvelopeSignature(t *testing.T) {
 	}
 }
 
+func TestValidateBackfilledGloasEnvelopeSignatureUndecodablePublicKey(t *testing.T) {
+	cfg := gloasFromGenesisConfig()
+	envelopeSlot := 2 * cfg.SlotsPerEpoch
+	envelopeEpoch := state.GetEpochAtSlot(cfg, envelopeSlot)
+	cfg.GloasForkEpoch = envelopeEpoch
+	anchorState, block, envelope := backfilledGloasEnvelopeFixture(t, cfg, envelopeSlot, 0, envelopeEpoch-1, backfillBuilderKey)
+	anchorState.GetBuilders().Get(0).Pubkey = common.Bytes48(bytes.Repeat([]byte{0xff}, 48))
+
+	err := validateBackfilledGloasEnvelopeSignature(anchorState, block, envelope)
+
+	require.ErrorContains(t, err, "GLOAS execution payload envelope signature check")
+	require.NotContains(t, err.Error(), "invalid signature on GLOAS execution payload envelope")
+	require.NotErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
+	require.ErrorIs(t, err, bls.ErrDeserializePublicKey)
+}
+
 func TestGloasEnvelopeSignatureVerifiable(t *testing.T) {
 	cfg := gloasFromGenesisConfig()
 	envelopeSlot := 2 * cfg.SlotsPerEpoch
@@ -295,6 +312,22 @@ func TestGloasEnvelopeSignatureVerifiable(t *testing.T) {
 			require.Equal(t, tc.want, downloader.GloasEnvelopeSignatureVerifiable(block, envelope))
 		})
 	}
+}
+
+func TestSetGloasEnvelopeSignatureValidatorRejectsValidlySignedPayloadMismatch(t *testing.T) {
+	cfg := gloasFromGenesisConfig()
+	anchorState, block, envelope := backfilledGloasEnvelopeFixture(t, cfg, 2*cfg.SlotsPerEpoch, clparams.BuilderIndexSelfBuild, 0, backfillProposerKey)
+	envelope.Message.Payload.GasUsed++
+	signBackfilledGloasEnvelope(t, cfg, anchorState, envelope, backfillProposerKey)
+
+	downloader := NewBackwardBeaconDownloader(t.Context(), nil, nil, nil, nil, cfg)
+	t.Cleanup(downloader.reqInterval.Stop)
+	downloader.SetGloasEnvelopeSignatureValidator(anchorState)
+
+	err := downloader.validateGloasEnvelope(block, envelope)
+	require.ErrorContains(t, err, "payload header")
+	require.NotErrorIs(t, err, cltypes.ErrEnvelopeBidMismatch)
+	require.NotErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
 }
 
 func TestSetGloasEnvelopeSignatureValidatorWiresRangeFilter(t *testing.T) {
