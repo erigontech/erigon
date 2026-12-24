@@ -133,10 +133,8 @@ func writeDownloadedBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock, envelope
 	if err != nil {
 		return err
 	}
-	if !inSnapshots {
-		if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, common.Hash(blockRoot), envelope.Message); err != nil {
-			return err
-		}
+	if err := beacon_indicies.WriteExecutionPayloadEnvelopeIndicies(tx, common.Hash(blockRoot), envelope.Message); err != nil {
+		return err
 	}
 	if !signatureVerifiable {
 		return nil
@@ -243,7 +241,9 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 		}
 
 		slot := blk.Block.Slot
-		isInCLSnapshots := cfg.sn.SegmentsMax() > blk.Block.Slot
+		view := cfg.sn.View()
+		_, isInCLSnapshots := view.BeaconBlocksSegment(slot)
+		view.Close()
 		if err := writeDownloadedBlock(tx, blk, envelope, isInCLSnapshots, signatureVerifiable); err != nil {
 			return false, err
 		}
@@ -322,7 +322,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 			}
 		}
 
-		if slot == 0 || (isInCLSnapshots && isInElSnapshots) {
+		if slot == 0 || (cfg.sn.SegmentsMax() > slot && isInElSnapshots) {
 			return true, tx.Commit()
 		}
 		return hasDownloadEnoughForImmediateBlobsBackfilling &&
