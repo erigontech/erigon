@@ -17,6 +17,7 @@
 package txpool
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -54,6 +55,41 @@ func TestNewSubPoolLimits(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestEnforceTotalCapacityLimits(t *testing.T) {
+	d := txpoolcfg.DefaultConfig
+
+	for _, tc := range []struct {
+		name                     string
+		pending, baseFee, queued int
+		wantKept                 bool
+	}{
+		{name: "max pending", pending: math.MaxInt, baseFee: d.BaseFeeSubPoolLimit, queued: d.QueuedSubPoolLimit, wantKept: true},
+		{name: "max base fee", pending: d.PendingSubPoolLimit, baseFee: math.MaxInt, queued: d.QueuedSubPoolLimit, wantKept: true},
+		{name: "max queued", pending: d.PendingSubPoolLimit, baseFee: d.BaseFeeSubPoolLimit, queued: math.MaxInt, wantKept: true},
+		{name: "max pending and base fee", pending: math.MaxInt, baseFee: math.MaxInt, wantKept: true},
+		{name: "zero"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, sender := framePoolEnv(t)
+			frame := framePoolSlot(t, sender, 1, 2)
+			var txns TxnSlots
+			txns.Append(frame, sender[:], true)
+			reasons, err := pool.AddLocalTxns(ctx, txns)
+			require.NoError(t, err)
+			require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+
+			pool.lock.Lock()
+			defer pool.lock.Unlock()
+			pool.parkFrameLocked(pool.byHash[string(frame.IDHash[:])], "test")
+			pool.pending.limit, pool.baseFee.limit, pool.queued.limit = tc.pending, tc.baseFee, tc.queued
+			pool.enforceTotalCapacity(0)
+
+			_, kept := pool.byHash[string(frame.IDHash[:])]
+			require.Equal(t, tc.wantKept, kept)
 		})
 	}
 }
