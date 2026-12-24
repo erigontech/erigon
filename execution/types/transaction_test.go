@@ -38,6 +38,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/race"
 	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/execution/rlp"
 )
@@ -1067,6 +1068,49 @@ func TestTransactionHashFromEncoding(t *testing.T) {
 			gotRlp, err := AppendRlpFromStoredTxn(slices.Grow(prefix, len(wrapped)), enc)
 			require.NoError(t, err)
 			require.Equal(t, append(prefix, wrapped...), gotRlp, "type %d, encoding %x", txn.Type(), enc[:1])
+		}
+	}
+}
+
+// TestDecodeTransactionHashed checks that the ID is taken from the stored encoding: Hash()
+// then neither encodes the transaction again nor allocates.
+func TestDecodeTransactionHashed(t *testing.T) {
+	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
+	key, _ := defaultTestKey()
+	dynFee := func() DynamicFeeTransaction {
+		return DynamicFeeTransaction{
+			CommonTx: CommonTx{Nonce: 1, To: &to, GasLimit: 21000, Data: []byte("abc")},
+			ChainID:  u256.Num1,
+			TipCap:   *uint256.NewInt(1),
+			FeeCap:   *uint256.NewInt(2),
+		}
+	}
+	for _, txn := range []Transaction{
+		rightvrsTx,
+		MustSignNewTx(key, *LatestSignerForChainID(&u256.Num1), emptyTx),
+		signedEip2718Tx,
+		&FrameTransaction{Frames: []Frame{(FrameClaim{Verifier: to, Key: common.Hash{1}}).ProofFrame([]byte{1, 2}, 5000)}},
+		signedDynFeeTx,
+		&BlobTx{DynamicFeeTransaction: dynFee(), MaxFeePerBlobGas: *uint256.NewInt(3), BlobVersionedHashes: []common.Hash{{0x01}}},
+		&SetCodeTransaction{DynamicFeeTransaction: dynFee(), Authorizations: []Authorization{{ChainID: u256.Num1, Address: to, Nonce: 2}}},
+	} {
+		var binary bytes.Buffer
+		require.NoError(t, txn.MarshalBinary(&binary))
+		wrapped, err := rlp.EncodeToBytes(txn)
+		require.NoError(t, err)
+		for _, enc := range [][]byte{binary.Bytes(), wrapped} {
+			decoded, err := DecodeTransactionHashed(enc)
+			require.NoError(t, err)
+			require.Equal(t, txn.Hash(), decoded.Hash(), "type %d, encoding %x", txn.Type(), enc[:1])
+			if txn.Type() == FrameTxType || race.Enabled {
+				continue
+			}
+			decodeOnly := testing.AllocsPerRun(10, func() { DecodeTransactionHashed(enc) }) //nolint:errcheck
+			decodeAndHash := testing.AllocsPerRun(10, func() {
+				decoded, _ := DecodeTransactionHashed(enc)
+				decoded.Hash()
+			})
+			require.Equal(t, decodeOnly, decodeAndHash, "type %d, encoding %x", txn.Type(), enc[:1])
 		}
 	}
 }

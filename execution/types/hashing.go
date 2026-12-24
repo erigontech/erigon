@@ -63,6 +63,22 @@ func TransactionHashFromEncoding(enc []byte) (common.Hash, error) {
 	return crypto.Keccak256Hash(binary), nil
 }
 
+// DecodeTransactionHashed is DecodeTransaction for a stored encoding that also caches the
+// transaction's ID hashed from enc, so Hash() does not encode the transaction again.
+func DecodeTransactionHashed(enc []byte) (Transaction, error) {
+	binary, err := BinaryFromStoredTxn(enc)
+	if err != nil {
+		return nil, err
+	}
+	txn, err := DecodeTransaction(binary)
+	if err != nil || binary[0] == FrameTxType {
+		return txn, err
+	}
+	hash := common.Hash(keccak.Sum256(binary))
+	txn.setCachedHash(&hash)
+	return txn, nil
+}
+
 // TxnEncodings collects the IDs of a block's transactions. For ordinary transactions,
 // it hashes the stored binary encodings in batches when a four-lane Keccak kernel is available.
 // With a single lane it hashes each encoding as it is added, without copying it.

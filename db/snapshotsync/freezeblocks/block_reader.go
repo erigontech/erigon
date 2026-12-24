@@ -1522,7 +1522,7 @@ func (r *BlockReader) TxnByIdxInBlock(ctx context.Context, tx kv.Getter, blockNu
 	if err != nil || txnRlp == nil {
 		return nil, false, err
 	}
-	txn, err := types.DecodeTransaction(txnRlp)
+	txn, err := types.DecodeTransactionHashed(txnRlp)
 	if err != nil {
 		return nil, false, err
 	}
