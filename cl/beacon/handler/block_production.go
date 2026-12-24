@@ -2393,12 +2393,8 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 AttLoop:
 	for _, slashing := range candidates {
 		// A pooled slashing may be checked against a state other than s, so its indices can be past this registry.
-		for _, att := range [2]*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
-			for i := 0; i < att.AttestingIndices.Length(); i++ {
-				if att.AttestingIndices.Get(i) >= uint64(s.ValidatorLength()) {
-					continue AttLoop
-				}
-			}
+		if !forkchoice.HasAttesterSlashingSigners(s, slashing) {
+			continue
 		}
 		idxs := slashing.Attestation_1.AttestingIndices
 		rawIdxs := []uint64{}

@@ -37,7 +37,6 @@ import (
 var (
 	ErrAttesterSlashingsDisabled         = errors.New("attester slashings are disabled by EIP-8560")
 	ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
-	ErrAttesterSlashingAlreadySlashed    = errors.New("all validators in intersection are already slashed")
 	errAttesterSlashingNotSlashable      = errors.New("no slashable validators in intersection")
 )
 
@@ -129,8 +128,10 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 	known := f.knownSlashingLocked(slashing, intersection)
 	f.mu.RUnlock()
 	err = f.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
-		if !validateKnown && known.ignored(s, slashing, intersection) {
-			return ErrIgnore
+		if !validateKnown {
+			if err := known.verdict(s, slashing, intersection); err != nil {
+				return err
+			}
 		}
 		inputs, err := attesterSlashingInputs(s, slashing, clparams.Phase0Version)
 		if err != nil {
@@ -143,11 +144,13 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 	return pending, false, err
 }
 
-// prepareSlashingInputsLocked returns the signing inputs of a slashable slashing, or
-// ErrIgnore if the slashing is known and the caller does not ask for its validation.
+// prepareSlashingInputsLocked returns the signing inputs of a slashable slashing, or the verdict on a known slashing
+// if the caller does not ask for its validation.
 func (f *ForkChoiceStore) prepareSlashingInputsLocked(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64, validateKnown bool) (*slashingSigningInputs, error) {
-	if !validateKnown && f.knownSlashingLocked(slashing, intersection).ignored(s, slashing, intersection) {
-		return nil, ErrIgnore
+	if !validateKnown {
+		if err := f.knownSlashingLocked(slashing, intersection).verdict(s, slashing, intersection); err != nil {
+			return nil, err
+		}
 	}
 	return attesterSlashingInputs(s, slashing, clparams.Phase0Version)
 }
@@ -172,8 +175,10 @@ func (f *ForkChoiceStore) finishAttesterSlashing(slashing *cltypes.AttesterSlash
 	defer f.mu.Unlock()
 
 	return f.syncedDataManager.ViewHeadStateWithVersion(func(s *state.CachingBeaconState, headVersion synced_data.HeadStateVersion) error {
-		if !validateKnown && f.knownSlashingLocked(slashing, intersection).ignored(s, slashing, intersection) {
-			return ErrIgnore
+		if !validateKnown {
+			if err := f.knownSlashingLocked(slashing, intersection).verdict(s, slashing, intersection); err != nil {
+				return err
+			}
 		}
 		if headVersion != verified.headVersion {
 			inputs, err := attesterSlashingInputs(s, slashing, clparams.Phase0Version)
@@ -285,9 +290,6 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 		}
 	}
 	if !anySlashed {
-		if allSlashed(s, intersection) {
-			return ErrAttesterSlashingAlreadySlashed
-		}
 		return errAttesterSlashingNotSlashable
 	}
 	if seen {
@@ -304,7 +306,7 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState,
 // recorded in unappliedSlashings, and the block stays valid. A slashing with an unseen index is marked seen for gossip
 // and pooled, because the block can leave the canonical chain while its validators are still slashable there. It is not
 // announced: the attester_slashing event is for slashings from gossip or the API.
-func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, blockVersion clparams.StateVersion) error {
+func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, blockVersion clparams.StateVersion, blockSlot uint64) error {
 	intersection, err := attesterSlashingIntersection(attesterSlashing)
 	if err != nil {
 		return err
@@ -312,8 +314,19 @@ func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltype
 	if f.allAttesterSlashingIndicesSeen(intersection) {
 		return nil
 	}
-	if err := f.verifyOnJustifiedStateLocked(attesterSlashing, blockVersion); err != nil {
-		f.recordUnappliedSlashingLocked(attesterSlashing)
+	justified, err := f.getStateLocked(f.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
+	if err != nil {
+		return fmt.Errorf("failed to load the justified state: %w", err)
+	}
+	if justified == nil {
+		return fmt.Errorf("%w: no justified state", synced_data.ErrNotSynced)
+	}
+	inputs, err := attesterSlashingInputs(justified, attesterSlashing, blockVersion)
+	if err == nil {
+		err = inputs.verify(attesterSlashing)
+	}
+	if err != nil {
+		f.recordUnappliedSlashingLocked(attesterSlashing, blockSlot)
 		return err
 	}
 	for _, index := range intersection {
@@ -324,18 +337,6 @@ func (f *ForkChoiceStore) onBlockAttesterSlashingLocked(attesterSlashing *cltype
 	f.markAttesterSlashingIndicesSeen(intersection)
 	f.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(attesterSlashing), attesterSlashing)
 	return nil
-}
-
-func (f *ForkChoiceStore) verifyOnJustifiedStateLocked(attesterSlashing *cltypes.AttesterSlashing, slashingVersion clparams.StateVersion) error {
-	justified, err := f.getStateLocked(f.justifiedCheckpoint.Load().(solid.Checkpoint).Root)
-	if err != nil {
-		return fmt.Errorf("failed to load the justified state: %w", err)
-	}
-	inputs, err := attesterSlashingInputs(justified, attesterSlashing, slashingVersion)
-	if err != nil {
-		return err
-	}
-	return inputs.verify(attesterSlashing)
 }
 
 func attesterSlashingIntersection(attesterSlashing *cltypes.AttesterSlashing) ([]uint64, error) {
@@ -382,15 +383,19 @@ func allBitsSet(bitset []byte, indices []uint64) bool {
 	return true
 }
 
-// recordUnappliedSlashingLocked also records the slashing with its attestations swapped, which is the same evidence.
-func (f *ForkChoiceStore) recordUnappliedSlashingLocked(slashing *cltypes.AttesterSlashing) {
+// recordUnappliedSlashingLocked also records the swapped order when it is slashable too, as for a double vote: a
+// surround vote is directional.
+func (f *ForkChoiceStore) recordUnappliedSlashingLocked(slashing *cltypes.AttesterSlashing, blockSlot uint64) {
 	if f.unappliedSlashings == nil {
-		f.unappliedSlashings = make(map[[sha256.Size]byte]struct{})
+		f.unappliedSlashings = make(map[[sha256.Size]byte]uint64)
 	}
-	swapped := &cltypes.AttesterSlashing{Attestation_1: slashing.Attestation_2, Attestation_2: slashing.Attestation_1}
-	for _, s := range [2]*cltypes.AttesterSlashing{slashing, swapped} {
+	slashings := []*cltypes.AttesterSlashing{slashing}
+	if cltypes.IsSlashableAttestationData(slashing.Attestation_2.Data, slashing.Attestation_1.Data) {
+		slashings = append(slashings, &cltypes.AttesterSlashing{Attestation_1: slashing.Attestation_2, Attestation_2: slashing.Attestation_1})
+	}
+	for _, s := range slashings {
 		if encoded, err := s.EncodeSSZ(nil); err == nil {
-			f.unappliedSlashings[sha256.Sum256(encoded)] = struct{}{}
+			f.unappliedSlashings[sha256.Sum256(encoded)] = blockSlot
 		}
 	}
 }
@@ -404,7 +409,6 @@ func (f *ForkChoiceStore) isUnappliedSlashingLocked(slashing *cltypes.AttesterSl
 	return err == nil && ok
 }
 
-// knownSlashing is what the store has recorded about a slashing.
 type knownSlashing struct{ seen, equivocating, unapplied bool }
 
 func (f *ForkChoiceStore) knownSlashingLocked(slashing *cltypes.AttesterSlashing, intersection []uint64) knownSlashing {
@@ -415,13 +419,17 @@ func (f *ForkChoiceStore) knownSlashingLocked(slashing *cltypes.AttesterSlashing
 	}
 }
 
-// ignored reports whether gossip ignores the slashing on head state s before its signatures are verified. The key of a
-// slashed validator can sign any number of slashings that add nothing. Unlike the seen set, the other two conditions
+// verdict returns the gossip verdict on the slashing on head state s that needs no signature check, or nil. The key of
+// a slashed validator can sign any number of slashings that add nothing. Unlike the seen set, the other two conditions
 // end when a reorg makes a validator slashable again.
-func (k knownSlashing) ignored(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64) bool {
-	return k.seen ||
-		k.equivocating && allSlashed(s, intersection) ||
-		k.unapplied && !canSlash(s, slashing, intersection)
+func (k knownSlashing) verdict(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64) error {
+	switch {
+	case k.seen, k.unapplied && !canSlash(s, slashing, intersection):
+		return ErrIgnore
+	case k.equivocating && allSlashed(s, intersection):
+		return errAttesterSlashingNotSlashable
+	}
+	return nil
 }
 
 func allSlashed(s *state.CachingBeaconState, indices []uint64) bool {
@@ -439,6 +447,14 @@ func allSlashed(s *state.CachingBeaconState, indices []uint64) bool {
 
 // canSlash reports whether s knows every signer of the slashing and can slash a validator of its intersection.
 func canSlash(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64) bool {
+	return HasAttesterSlashingSigners(s, slashing) && slices.ContainsFunc(intersection, func(index uint64) bool {
+		v, err := s.ValidatorForValidatorIndex(int(index))
+		return err == nil && v.IsSlashable(state.Epoch(s))
+	})
+}
+
+// HasAttesterSlashingSigners reports whether the registry of s has every signer of the slashing.
+func HasAttesterSlashingSigners(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing) bool {
 	for _, att := range [2]*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
 		for i := range att.AttestingIndices.Length() {
 			if att.AttestingIndices.Get(i) >= uint64(s.ValidatorLength()) {
@@ -446,10 +462,7 @@ func canSlash(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, i
 			}
 		}
 	}
-	return slices.ContainsFunc(intersection, func(index uint64) bool {
-		v, err := s.ValidatorForValidatorIndex(int(index))
-		return err == nil && v.IsSlashable(state.Epoch(s))
-	})
+	return true
 }
 
 func (f *ForkChoiceStore) markAttesterSlashingIndicesSeen(indices []uint64) {

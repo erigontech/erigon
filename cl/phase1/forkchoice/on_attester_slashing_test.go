@@ -163,7 +163,7 @@ func TestAttesterSlashingRechecksHeadBeforeStoring(t *testing.T) {
 		}, "invalid aggregate signature"},
 		{"already slashed", func(t *testing.T, s *state.CachingBeaconState) {
 			require.NoError(t, s.SetValidatorSlashed(1, true))
-		}, ErrAttesterSlashingAlreadySlashed.Error()},
+		}, errAttesterSlashingNotSlashable.Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, s, slashing := signedAttesterSlashingFixture(t)
@@ -201,7 +201,7 @@ func TestAttesterSlashingRechecksSeenIndices(t *testing.T) {
 	require.NoError(t, s.SetValidatorSlashed(1, true))
 	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{2}))
 	require.ErrorIs(t, store.finishAttesterSlashing(slashing, intersection, inputs, false), ErrIgnore)
-	require.ErrorIs(t, store.finishAttesterSlashing(slashing, intersection, inputs, true), ErrAttesterSlashingAlreadySlashed)
+	require.ErrorIs(t, store.finishAttesterSlashing(slashing, intersection, inputs, true), errAttesterSlashingNotSlashable)
 }
 
 func TestAttesterSlashingSkipsReverifyOnUnchangedInputs(t *testing.T) {
@@ -614,7 +614,7 @@ func unappliedBlockSlashingFixture(t *testing.T) (*ForkChoiceStore, *state.Cachi
 	store.forkGraph = slashingStateGraph{current: justified}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	require.EqualError(t, store.onBlockAttesterSlashingLocked(slashing, clparams.Phase0Version), "invalid aggregate signature")
+	require.EqualError(t, store.onBlockAttesterSlashingLocked(slashing, clparams.Phase0Version, 0), "invalid aggregate signature")
 	return store, s, slashing
 }
 
@@ -647,11 +647,11 @@ func blockSlashingWithUnknownSignersFixture(t *testing.T) (store *ForkChoiceStor
 	}
 	first, second := *single.Attestation_1, *single.Attestation_2
 	first.AttestingIndices = solid.NewRawUint64List(2048, []uint64{1, 2, 3})
-	second.AttestingIndices = solid.NewRawUint64List(2048, []uint64{1, 2, 3})
+	second.AttestingIndices = solid.NewRawUint64List(2048, []uint64{1})
 	unapplied = &cltypes.AttesterSlashing{Attestation_1: &first, Attestation_2: &second}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	require.ErrorIs(t, store.onBlockAttesterSlashingLocked(unapplied, clparams.Phase0Version), raw.ErrInvalidValidatorIndex)
+	require.ErrorIs(t, store.onBlockAttesterSlashingLocked(unapplied, clparams.Phase0Version, 0), raw.ErrInvalidValidatorIndex)
 	return store, justified, head, single, unapplied
 }
 
@@ -671,6 +671,8 @@ func TestGossipCopyOfBlockAttesterSlashingWithSignersPastJustifiedRegistry(t *te
 		requireEquivocating(t, store, []uint64{1, 2, 3}, false)
 	}
 	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, true), errAttesterSlashingNotSlashable)
+	requireEquivocating(t, store, []uint64{1}, true)
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
 }
 
 func TestGossipCopyOfBlockAttesterSlashingWithSignersPastHeadRegistry(t *testing.T) {
@@ -692,7 +694,7 @@ func TestUnappliedBlockAttesterSlashingDoesNotHideAnotherSlashing(t *testing.T) 
 			if !syncing {
 				require.NoError(t, head.SetValidatorSlashed(1, true))
 				require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(head, common.Hash{1}))
-				want = ErrAttesterSlashingAlreadySlashed
+				want = errAttesterSlashingNotSlashable
 			}
 
 			require.ErrorIs(t, store.OnAttesterSlashing(single, false, false), want)
@@ -741,37 +743,82 @@ func TestGossipCopyOfUnappliedBlockAttesterSlashingDuringHeadChange(t *testing.T
 	require.ErrorIs(t, store.finishAttesterSlashing(slashing, intersection, inputs, true), errAttesterSlashingNotSlashable)
 }
 
+// A double vote is slashable in both orders, a surround vote only in its own.
+func TestUnappliedBlockAttesterSlashingRecordsSlashableOrders(t *testing.T) {
+	for _, surround := range []bool{false, true} {
+		t.Run(fmt.Sprintf("surround=%t", surround), func(t *testing.T) {
+			store, _, slashing := attesterSlashingFixture(t, false)
+			if surround {
+				slashing.Attestation_1.Data.Target.Epoch = 2
+				slashing.Attestation_2.Data.Source.Epoch = 1
+				slashing.Attestation_2.Data.Target.Epoch = 1
+			}
+			store.mu.Lock()
+			require.Error(t, store.onBlockAttesterSlashingLocked(slashing, clparams.Phase0Version, 0))
+			store.mu.Unlock()
+			swapped := swappedAttesterSlashing(slashing)
+
+			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrIgnore)
+			err := store.OnAttesterSlashing(swapped, false, false)
+			if surround {
+				require.EqualError(t, err, "attestation data is not slashable")
+			} else {
+				require.ErrorIs(t, err, ErrIgnore)
+			}
+			require.Equal(t, !surround, store.isUnappliedSlashingLocked(swapped))
+		})
+	}
+}
+
+func TestFinalizationDropsUnappliedBlockAttesterSlashings(t *testing.T) {
+	store, _, finalized := attesterSlashingFixture(t, false)
+	_, _, pending := attesterSlashingFixture(t, false)
+	pending.Attestation_1.Data.BeaconBlockRoot = common.Hash{3}
+	finalizedSlot := store.beaconCfg.SlotsPerEpoch
+	store.recordUnappliedSlashingLocked(finalized, finalizedSlot)
+	store.recordUnappliedSlashingLocked(pending, finalizedSlot+1)
+
+	store.onNewFinalized(solid.Checkpoint{Epoch: 1})
+
+	require.False(t, store.isUnappliedSlashingLocked(finalized))
+	require.False(t, store.isUnappliedSlashingLocked(swappedAttesterSlashing(finalized)))
+	require.True(t, store.isUnappliedSlashingLocked(pending))
+	require.Len(t, store.unappliedSlashings, 2)
+}
+
 func TestBlockAttesterSlashingNotAppliedIsOnlyRecorded(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		setup   func(*ForkChoiceStore, *cltypes.AttesterSlashing)
-		wantErr string
-		// A slashing with an empty intersection has no late copy to ignore: gossip ignores it anyway.
-		wantUnapplied bool
+		name      string
+		setup     func(*ForkChoiceStore, *cltypes.AttesterSlashing)
+		wantErr   string
+		gossipErr error
 	}{
 		{"no justified state", func(store *ForkChoiceStore, _ *cltypes.AttesterSlashing) {
 			store.justifiedCheckpoint.Store(solid.Checkpoint{Root: common.Hash{0xff}})
-		}, "no state accessible", true},
+		}, "no justified state", nil},
 		{"justified state fails to load", func(store *ForkChoiceStore, _ *cltypes.AttesterSlashing) {
 			store.forkGraph = &failingCheckpointStateForkGraph{ForkGraph: store.forkGraph}
-		}, "checkpoint state unavailable", true},
+		}, "checkpoint state unavailable", nil},
 		{"empty intersection", func(_ *ForkChoiceStore, slashing *cltypes.AttesterSlashing) {
 			slashing.Attestation_2.AttestingIndices = solid.NewRawUint64List(1, []uint64{slashing.Attestation_2.AttestingIndices.Get(0) + 1<<32})
-		}, ErrAttesterSlashingEmptyIntersection.Error(), false},
+		}, ErrAttesterSlashingEmptyIntersection.Error(), ErrAttesterSlashingEmptyIntersection},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], true)
 			store, slashing := test.store, block.Block.Body.AttesterSlashings.Get(0)
 			store.mu.Lock()
 			tc.setup(store, slashing)
-			err := store.onBlockAttesterSlashingLocked(slashing, block.Version())
+			err := store.onBlockAttesterSlashingLocked(slashing, block.Version(), block.Block.Slot)
 			store.mu.Unlock()
 
 			require.ErrorContains(t, err, tc.wantErr)
-			require.Equal(t, tc.wantUnapplied, store.isUnappliedSlashingLocked(slashing))
+			require.False(t, store.isUnappliedSlashingLocked(slashing))
 			requireEquivocating(t, store, intersection, false)
 			require.False(t, store.allAttesterSlashingIndicesSeen(intersection))
 			require.Zero(t, store.operationsPool.AttesterSlashingsPool.Len())
+
+			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), tc.gossipErr)
+			require.Equal(t, tc.gossipErr == nil, store.allAttesterSlashingIndicesSeen(intersection))
 		})
 	}
 }
@@ -780,10 +827,9 @@ func TestRejectedAttesterSlashingDoesNotSuppressValidOne(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		validateKnown bool
-		repeated      error
 	}{
-		{"gossip", false, ErrIgnore},
-		{"api", true, ErrAttesterSlashingAlreadySlashed},
+		{"gossip", false},
+		{"api", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, s, slashing := signedAttesterSlashingFixture(t)
@@ -796,8 +842,9 @@ func TestRejectedAttesterSlashingDoesNotSuppressValidOne(t *testing.T) {
 			defer store.emitters.Operation().Subscribe(events).Unsubscribe()
 
 			setSlashed(true)
-			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), ErrAttesterSlashingAlreadySlashed)
-			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), tc.repeated)
+			for range 2 {
+				require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, tc.validateKnown), errAttesterSlashingNotSlashable)
+			}
 			require.True(t, store.isUnequivocating(1))
 			require.Empty(t, events)
 
@@ -825,7 +872,7 @@ func TestAttesterSlashingOfNotSlashableValidators(t *testing.T) {
 		first, second func(*testing.T, *state.CachingBeaconState, int)
 		want          error
 	}{
-		{"all slashed", slashed, slashed, ErrAttesterSlashingAlreadySlashed},
+		{"all slashed", slashed, slashed, errAttesterSlashingNotSlashable},
 		{"withdrawn", withdrawn, withdrawn, errAttesterSlashingNotSlashable},
 		{"not activated", notActivated, notActivated, errAttesterSlashingNotSlashable},
 		{"slashed and withdrawn", slashed, withdrawn, errAttesterSlashingNotSlashable},
@@ -867,8 +914,8 @@ func TestGossipAttesterSlashingOfSlashedValidatorIsVerifiedOnce(t *testing.T) {
 
 			publish(true)
 			require.EqualError(t, store.OnAttesterSlashing(corrupted, false, false), "invalid aggregate signature")
-			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), ErrAttesterSlashingAlreadySlashed)
-			require.ErrorIs(t, store.OnAttesterSlashing(corrupted, false, false), ErrIgnore)
+			require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, false), errAttesterSlashingNotSlashable)
+			require.ErrorIs(t, store.OnAttesterSlashing(corrupted, false, false), errAttesterSlashingNotSlashable)
 			require.EqualError(t, store.OnAttesterSlashing(corrupted, false, true), "invalid aggregate signature")
 
 			publish(false)
@@ -882,7 +929,7 @@ func TestBlockAttesterSlashingAppliedOnJustifiedState(t *testing.T) {
 	test, block, intersection := newBlockSlashingStore(t, blockSlashingFixtures[0], true)
 	store, slashing := test.store, block.Block.Body.AttesterSlashings.Get(0)
 	store.mu.Lock()
-	err := store.onBlockAttesterSlashingLocked(slashing, block.Version())
+	err := store.onBlockAttesterSlashingLocked(slashing, block.Version(), block.Block.Slot)
 	store.mu.Unlock()
 
 	require.NoError(t, err)
@@ -987,9 +1034,9 @@ func TestRepeatedRejectedAttesterSlashingKeepsCachedHead(t *testing.T) {
 	require.NoError(t, s.SetValidatorSlashed(1, true))
 	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
 
-	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, true), ErrAttesterSlashingAlreadySlashed)
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, true), errAttesterSlashingNotSlashable)
 	store.headHash = common.Hash{2}
-	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, true), ErrAttesterSlashingAlreadySlashed)
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false, true), errAttesterSlashingNotSlashable)
 	require.Equal(t, common.Hash{2}, store.headHash)
 }
 

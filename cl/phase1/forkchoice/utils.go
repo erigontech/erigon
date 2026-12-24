@@ -17,8 +17,10 @@
 package forkchoice
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 
@@ -219,6 +221,7 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 	if f.gloasWeightTree != nil {
 		f.gloasWeightTree.pruneFinalized(finalizedSlot)
 	}
+	maps.DeleteFunc(f.unappliedSlashings, func(_ [sha256.Size]byte, slot uint64) bool { return slot <= finalizedSlot })
 	// Clean up GLOAS-specific payload votes for finalized blocks.
 	// Note: envelope files are cleaned up in forkGraph.Prune().
 	if newFinalized.Epoch >= f.beaconCfg.GloasForkEpoch {

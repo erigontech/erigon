@@ -198,7 +198,7 @@ func BenchmarkOnBlockAttesterSlashingJustifiedState(b *testing.B) {
 				b.StartTimer()
 
 				store.mu.Lock()
-				err := store.onBlockAttesterSlashingLocked(slashing, block.Version())
+				err := store.onBlockAttesterSlashingLocked(slashing, block.Version(), block.Block.Slot)
 				store.mu.Unlock()
 
 				b.StopTimer()

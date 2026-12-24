@@ -71,16 +71,18 @@ func TestAttesterSlashingServiceIgnoresDisjointIndices(t *testing.T) {
 	}
 }
 
-// Once a block has slashed the validators, a correctly signed copy of its slashing is a late copy, not a fault of
-// the peer that sends it.
-func TestAttesterSlashingServiceIgnoresSlashingOfSlashedValidators(t *testing.T) {
+// The head has slashed the whole intersection, and no index of it is seen.
+func TestAttesterSlashingServiceRejectsSlashingOfSlashedValidators(t *testing.T) {
 	blocks, _, post := tests.GetPhase0Random()
 	service, opPool := newTestAttesterSlashingService(t, post)
 	slashing := blocks[0].Block.Body.AttesterSlashings.Get(0)
 
-	err := service.ProcessMessage(t.Context(), nil, slashing)
+	for range 2 {
+		err := service.ProcessMessage(t.Context(), nil, slashing)
 
-	require.ErrorIs(t, err, ErrIgnore)
+		require.EqualError(t, err, "no slashable validators in intersection")
+		require.NotErrorIs(t, err, ErrIgnore)
+	}
 	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
 }
 

@@ -1526,7 +1526,7 @@ func TestAttesterSlashingRejectsWhenNoValidatorIsSlashable(t *testing.T) {
 
 	err := store.OnAttesterSlashing(slashing, true, false)
 
-	require.ErrorIs(t, err, ErrAttesterSlashingAlreadySlashed)
+	require.ErrorIs(t, err, errAttesterSlashingNotSlashable)
 	require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 	require.True(t, store.isUnequivocating(0))
 	require.True(t, store.isUnequivocating(1))
@@ -1569,7 +1569,7 @@ func TestAttesterSlashingRejectsKnownSlashingWithoutSlashableValidators(t *testi
 	store, _, slashing := attesterSlashingFixture(t, true)
 	store.markAttesterSlashingIndicesSeen([]uint64{0, 1})
 
-	require.ErrorIs(t, store.OnAttesterSlashing(slashing, true, true), ErrAttesterSlashingAlreadySlashed)
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, true, true), errAttesterSlashingNotSlashable)
 }
 
 func attesterSlashingFixture(t testing.TB, secondValidatorSlashed bool) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {

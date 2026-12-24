@@ -149,7 +149,7 @@ func TestAttesterSlashingRechecksGloasBeforeStoring(t *testing.T) {
 			store.timeMs.Store(slotStartTimeMs(store, cfg.SlotsPerEpoch))
 			if tc.fromBlock {
 				store.mu.Lock()
-				err = store.onBlockAttesterSlashingLocked(slashing, clparams.FuluVersion)
+				err = store.onBlockAttesterSlashingLocked(slashing, clparams.FuluVersion, 0)
 				store.mu.Unlock()
 			} else {
 				err = store.finishAttesterSlashing(slashing, intersection, inputs, false)
