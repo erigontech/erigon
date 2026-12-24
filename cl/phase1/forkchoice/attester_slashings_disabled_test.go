@@ -18,12 +18,14 @@ package forkchoice
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -72,6 +74,48 @@ func TestRejectsAttesterSlashings(t *testing.T) {
 			require.Equal(t, test.want, store.RejectsAttesterSlashings(test.slot))
 		})
 	}
+}
+
+func setTestWallClockMs(store *ForkChoiceStore, nowMs uint64) {
+	store.ethClock = eth_clock.NewEthereumClockWithNow(store.genesisTime, common.Hash{}, store.beaconCfg, func() time.Time {
+		return time.UnixMilli(int64(nowMs))
+	})
+}
+
+func TestRejectsStandaloneAttesterSlashingsWithGossipClockDisparity(t *testing.T) {
+	store := newAttesterSlashingsDisabledTestStore(t, 2)
+	gloasSlot := 2 * store.beaconCfg.SlotsPerEpoch
+	gloasStartMs := slotStartTimeMs(store, gloasSlot)
+	store.timeMs.Store(slotStartTimeMs(store, gloasSlot-1))
+
+	for _, test := range []struct {
+		name   string
+		nowMs  uint64
+		accept bool
+		want   bool
+	}{
+		{name: "before the disparity window", nowMs: gloasStartMs - 501},
+		{name: "start of the disparity window", nowMs: gloasStartMs - 500, want: true},
+		{name: "inside the disparity window", nowMs: gloasStartMs - 400, want: true},
+		{name: "at the Gloas fork", nowMs: gloasStartMs, want: true},
+		{name: "enforcement off", nowMs: gloasStartMs, accept: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store.acceptAttesterSlashings = test.accept
+			setTestWallClockMs(store, test.nowMs)
+			require.Equal(t, test.want, store.RejectsStandaloneAttesterSlashings())
+		})
+	}
+
+	t.Run("Gloas at genesis", func(t *testing.T) {
+		genesisStore := newAttesterSlashingsDisabledTestStore(t, 0)
+		genesisStore.genesisTime = 1_000_000
+		genesisMs := genesisStore.genesisTime * 1000
+		setTestWallClockMs(genesisStore, genesisMs-501)
+		require.False(t, genesisStore.RejectsStandaloneAttesterSlashings())
+		setTestWallClockMs(genesisStore, genesisMs-500)
+		require.True(t, genesisStore.RejectsStandaloneAttesterSlashings())
+	})
 }
 
 func TestBlockAdmissionAttesterSlashings(t *testing.T) {
@@ -140,13 +184,15 @@ func TestAttesterSlashingRechecksGloasBeforeStoring(t *testing.T) {
 			cfg.GloasForkEpoch = 1
 			store.beaconCfg = &cfg
 			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(s, common.Hash{1}))
+			store.timeMs.Store(slotStartTimeMs(store, cfg.SlotsPerEpoch-1))
+			setTestWallClockMs(store, slotStartTimeMs(store, cfg.SlotsPerEpoch-1))
 			intersection, err := attesterSlashingIntersection(slashing)
 			require.NoError(t, err)
-			require.False(t, store.RejectsAttesterSlashings(store.Slot()))
+			require.False(t, store.RejectsStandaloneAttesterSlashings())
 			inputs, _, err := store.prepareAttesterSlashing(slashing, intersection, false, false)
 			require.NoError(t, err)
 
-			store.timeMs.Store(slotStartTimeMs(store, cfg.SlotsPerEpoch))
+			setTestWallClockMs(store, slotStartTimeMs(store, cfg.SlotsPerEpoch)-400)
 			if tc.fromBlock {
 				store.mu.Lock()
 				err = store.onBlockAttesterSlashingLocked(slashing, clparams.FuluVersion, 0)

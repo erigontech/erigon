@@ -87,6 +87,7 @@ type Server struct {
 	newPeerHook      func(*Peer)
 	listenFunc       func(network, addr string) (net.Listener, error)
 	statsLogInterval time.Duration
+	natRefresh       time.Duration
 
 	lock    sync.Mutex // protects whole bunch of stuff
 	running atomic.Bool
@@ -417,6 +418,9 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	if srv.listenFunc == nil {
 		srv.listenFunc = net.Listen
 	}
+	if srv.natRefresh == 0 {
+		srv.natRefresh = externalIPRefreshInterval
+	}
 	if srv.statsLogInterval == 0 {
 		srv.statsLogInterval = serverStatsLogInterval
 	}
@@ -492,32 +496,24 @@ func (srv *Server) setupLocalNode() error {
 		ip, _ := srv.NAT.ExternalIP()
 		srv.localnode.SetStaticIP(ip)
 		srv.updateLocalNodeStaticAddrCache()
-	case nat.STUN:
-		// STUN-discovered IPs can change while running, so keep re-resolving.
+	default:
 		tracker := &externalIPTracker{
 			nat: srv.NAT,
-			set: func(ip net.IP) {
+			set: func(ip net.IP) bool {
+				srv.lock.Lock()
+				defer srv.lock.Unlock()
+				if srv.quitCtx.Err() != nil {
+					return false
+				}
 				srv.localnode.SetStaticIP(ip)
 				srv.updateLocalNodeStaticAddrCache()
+				return true
 			},
 			logger: srv.logger,
 		}
 		srv.loopWG.Go(func() {
 			defer dbg.LogPanic()
-			tracker.run(srv.quit, externalIPRefreshInterval)
-		})
-	default:
-		// Ask the router about the IP. This takes a while and blocks startup,
-		// do it in the background.
-		srv.loopWG.Go(func() {
-			defer dbg.LogPanic()
-			if ip, err := srv.NAT.ExternalIP(); err == nil {
-				srv.logger.Info("NAT ExternalIP resolved", "ip", ip)
-				srv.localnode.SetStaticIP(ip)
-				srv.updateLocalNodeStaticAddrCache()
-			} else {
-				srv.logger.Warn("NAT ExternalIP resolution has failed, try to pass a different --nat option", "err", err)
-			}
+			tracker.run(srv.quit, srv.natRefresh)
 		})
 	}
 	return nil

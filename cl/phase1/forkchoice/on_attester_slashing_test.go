@@ -68,6 +68,7 @@ func attesterSlashingTestStore(s *state.CachingBeaconState) *ForkChoiceStore {
 		syncedDataManager: synced_data.NewSyncedDataManager(s.BeaconConfig(), true),
 		forkGraph:         slashingStateGraph{current: s},
 	}
+	setTestWallClockMs(store, 0)
 	store.justifiedCheckpoint.Store(solid.Checkpoint{})
 	return store
 }
