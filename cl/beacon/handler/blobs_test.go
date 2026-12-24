@@ -29,23 +29,31 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	forkchoicemock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 type frozenBlobSnapshotReader struct {
-	frozenBlobsExclusive uint64
-	sidecars             []*cltypes.BlobSidecar
-	err                  error
+	header   *cltypes.SignedBeaconBlockHeader
+	sidecars []*cltypes.BlobSidecar
+	err      error
 }
 
-func (r frozenBlobSnapshotReader) FrozenBlobs() uint64 { return r.frozenBlobsExclusive }
 func (r frozenBlobSnapshotReader) ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error) {
 	if r.err != nil {
 		return nil, r.err
+	}
+	for _, sidecar := range r.sidecars {
+		sidecar.SignedBlockHeader = r.header
 	}
 	return r.sidecars, nil
 }
@@ -55,6 +63,7 @@ type blobsTestFixture struct {
 	fcu             *forkchoicemock.ForkChoiceStorageMock
 	slot            uint64
 	root            common.Hash
+	header          *cltypes.SignedBeaconBlockHeader
 	versionedHashes []common.Hash
 }
 
@@ -62,7 +71,7 @@ func TestGetBlobsFromFrozenSnapshots(t *testing.T) {
 	f := setupBlobsTest(t)
 
 	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
-		frozenBlobsExclusive: f.slot + 1,
+		header: f.header,
 		sidecars: []*cltypes.BlobSidecar{
 			{Index: 0, Blob: cltypes.Blob{1}},
 			{Index: 1, Blob: cltypes.Blob{2}},
@@ -78,19 +87,50 @@ func TestGetBlobsFromFrozenSnapshots(t *testing.T) {
 func TestGetBlobsEmptyWhenFrozenSidecarsMissing(t *testing.T) {
 	f := setupBlobsTest(t)
 
-	f.handler.caplinSnapshots = frozenBlobSnapshotReader{frozenBlobsExclusive: f.slot + 1}
+	f.handler.caplinSnapshots = frozenBlobSnapshotReader{}
 
 	out := getBeaconBlobs(t, f, "versioned_hashes="+f.versionedHashes[1].Hex())
 
 	require.Empty(t, out.Data)
 }
 
+func TestBlobEndpointsReadTheStoreWhenTheFrozenSegmentHasNoBlob(t *testing.T) {
+	f := setupBlobsTest(t)
+	f.handler.caplinSnapshots = emptyBlobSegment(t, f)
+	require.NoError(t, f.handler.blobStoage.WriteBlobSidecars(t.Context(), f.root, f.sidecars(3)))
+
+	require.Equal(t, []uint64{0, 1, 2}, getBlobSidecarIndices(t, f, ""))
+	require.Len(t, getBeaconBlobs(t, f, "").Data, 3)
+}
+
+func (f blobsTestFixture) sidecars(n int) []*cltypes.BlobSidecar {
+	sidecars := make([]*cltypes.BlobSidecar, n)
+	for i := range sidecars {
+		sidecars[i] = cltypes.NewBlobSidecar(uint64(i), &cltypes.Blob{byte(i + 1)}, common.Bytes48{}, common.Bytes48{}, f.header, solid.NewHashVector(cltypes.CommitmentBranchSize))
+	}
+	return sidecars
+}
+
+func emptyBlobSegment(t *testing.T, f blobsTestFixture) *freezeblocks.CaplinSnapshots {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	from := f.slot / snaptype.CaplinMergeLimit * snaptype.CaplinMergeLimit
+	noBlobs := func(kv.Tx, uint64) (uint64, bool, error) { return 0, true, nil }
+	require.NoError(t, freezeblocks.DumpBlobSidecarsRange(t.Context(), f.handler.indiciesDB, f.handler.blobStoage, from, from+snaptype.CaplinMergeLimit, 1, dirs, 1, noBlobs, log.LvlDebug, log.New()))
+
+	snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	require.Greater(t, snapshots.FrozenBlobs(), f.slot)
+	return snapshots
+}
+
 func TestGetBlobsErrorsWhenFrozenSnapshotReadFails(t *testing.T) {
 	f := setupBlobsTest(t)
 
 	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
-		frozenBlobsExclusive: f.slot + 1,
-		err:                  errors.New("snapshot read failed"),
+		header: f.header,
+		err:    errors.New("snapshot read failed"),
 	}
 
 	resp := requestBlobEndpoint(t, f, "blobs", "versioned_hashes="+f.versionedHashes[1].Hex())
@@ -102,7 +142,7 @@ func TestGetBlobsErrorsWhenFrozenSnapshotReadFails(t *testing.T) {
 func TestGetBlobsReturnsCommitmentOrder(t *testing.T) {
 	f := setupBlobsTest(t)
 	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
-		frozenBlobsExclusive: f.slot + 1,
+		header: f.header,
 		sidecars: []*cltypes.BlobSidecar{
 			{Index: 0, Blob: cltypes.Blob{1}},
 			{Index: 1, Blob: cltypes.Blob{2}},
@@ -123,7 +163,7 @@ func TestGetBlobsRepeatedCommitmentReturnsFirstMatchingBlob(t *testing.T) {
 	f := setupBlobsTestWithCommitments(t, []cltypes.KZGCommitment{{69}, {1}, {69}})
 	require.Equal(t, f.versionedHashes[0], f.versionedHashes[2])
 	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
-		frozenBlobsExclusive: f.slot + 1,
+		header: f.header,
 		sidecars: []*cltypes.BlobSidecar{
 			{Index: 0, Blob: cltypes.Blob{1}},
 			{Index: 1, Blob: cltypes.Blob{2}},
@@ -152,8 +192,8 @@ func TestGetBlobsRepeatedCommitmentReturnsFirstMatchingBlob(t *testing.T) {
 func TestGetBlobsIgnoresUnknownVersionedHash(t *testing.T) {
 	f := setupBlobsTest(t)
 	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
-		frozenBlobsExclusive: f.slot + 1,
-		sidecars:             []*cltypes.BlobSidecar{{Index: 0}, {Index: 1}, {Index: 2}},
+		header:   f.header,
+		sidecars: []*cltypes.BlobSidecar{{Index: 0}, {Index: 1}, {Index: 2}},
 	}
 
 	out := getBeaconBlobs(t, f, "versioned_hashes="+common.Hash{0x42}.Hex())
@@ -164,8 +204,8 @@ func TestGetBlobsIgnoresUnknownVersionedHash(t *testing.T) {
 func TestBlobSidecarsReturnOnlyRequestedIndices(t *testing.T) {
 	f := setupBlobsTest(t)
 	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
-		frozenBlobsExclusive: f.slot + 1,
-		sidecars:             []*cltypes.BlobSidecar{{Index: 0}, {Index: 1}, {Index: 2}},
+		header:   f.header,
+		sidecars: []*cltypes.BlobSidecar{{Index: 0}, {Index: 1}, {Index: 2}},
 	}
 
 	for name, tc := range map[string]struct {
@@ -206,7 +246,7 @@ func TestBlobEndpointsRejectInvalidSelector(t *testing.T) {
 			"stored sidecars":    {{Index: 0}, {Index: 1}, {Index: 2}},
 		} {
 			t.Run(name+"/"+storage, func(t *testing.T) {
-				f.handler.caplinSnapshots = frozenBlobSnapshotReader{frozenBlobsExclusive: f.slot + 1, sidecars: sidecars}
+				f.handler.caplinSnapshots = frozenBlobSnapshotReader{header: f.header, sidecars: sidecars}
 				resp := requestBlobEndpoint(t, f, tc.endpoint, tc.query)
 				defer resp.Body.Close()
 				require.Equal(t, http.StatusBadRequest, resp.StatusCode)
@@ -334,6 +374,7 @@ func setupBlobsTestOfVersion(t *testing.T, version clparams.StateVersion, commit
 		fcu:             fcu,
 		slot:            slot,
 		root:            blockRoot,
+		header:          block.SignedBeaconBlockHeader(),
 		versionedHashes: versionedHashes,
 	}
 }
@@ -358,7 +399,7 @@ func TestBlobSidecarsResponseEnvelope(t *testing.T) {
 
 	// Set up frozen snapshots with actual blob data.
 	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
-		frozenBlobsExclusive: f.slot + 1,
+		header: f.header,
 		sidecars: []*cltypes.BlobSidecar{
 			{Index: 0, Blob: cltypes.Blob{1}},
 		},
@@ -393,7 +434,7 @@ func TestBlobSidecarsEmptyResponseEnvelope(t *testing.T) {
 	f.fcu.FinalizedSlotVal = f.slot + 1
 
 	// No snapshots, no blob storage data for this block → empty response.
-	f.handler.caplinSnapshots = frozenBlobSnapshotReader{frozenBlobsExclusive: f.slot + 1}
+	f.handler.caplinSnapshots = frozenBlobSnapshotReader{}
 
 	resp := requestBlobEndpoint(t, f, "blob_sidecars", "")
 	defer resp.Body.Close()
