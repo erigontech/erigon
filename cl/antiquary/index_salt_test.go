@@ -103,10 +103,38 @@ func blocksDB(t *testing.T, to uint64) kv.RwDB {
 	return db
 }
 
+func requireFailsBeforeWriting(t *testing.T, step func() error, outputs ...string) {
+	t.Helper()
+	names := func(path string) (out []string) {
+		entries, err := os.ReadDir(path)
+		require.NoError(t, err)
+		for _, entry := range entries {
+			out = append(out, entry.Name())
+		}
+		return out
+	}
+	untouched := time.Unix(1, 0)
+	before := make([][]string, len(outputs))
+	for i, path := range outputs {
+		require.NoError(t, os.Chtimes(path, untouched, untouched))
+		before[i] = names(path)
+	}
+
+	require.ErrorContains(t, step(), "salt not found")
+
+	for i, path := range outputs {
+		require.Equal(t, before[i], names(path), "files in %s", path)
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, untouched.UnixNano(), info.ModTime().UnixNano(), "wrote into %s", path)
+	}
+}
+
 type freezeStep struct {
-	snapDir    string
-	run        func() error
-	segs, idxs string
+	snapDir string
+	run     func() error
+	outputs []string
+	idxs    string
 }
 
 func blockFreezeStep(t *testing.T, db kv.RwDB) freezeStep {
@@ -120,7 +148,7 @@ func blockFreezeStep(t *testing.T, db kv.RwDB) freezeStep {
 	return freezeStep{
 		snapDir: dirs.Snap,
 		run:     a.antiquate,
-		segs:    filepath.Join(dirs.Snap, "*-beaconblocks.seg"),
+		outputs: []string{dirs.Snap, dirs.Tmp},
 		idxs:    filepath.Join(dirs.Snap, "*-beaconblocks.idx"),
 	}
 }
@@ -158,7 +186,7 @@ func blobFreezeStep(t *testing.T) freezeStep {
 	return freezeStep{
 		snapDir: dirs.Snap,
 		run:     a.antiquateBlobs,
-		segs:    filepath.Join(dirs.Snap, "*-blobsidecars.seg"),
+		outputs: []string{dirs.Snap, dirs.Tmp},
 		idxs:    filepath.Join(dirs.Snap, "*-blocksidecars.idx"),
 	}
 }
@@ -188,8 +216,8 @@ func stateFreezeStep(t *testing.T) freezeStep {
 			_, err := a.dumpCaplinStateIfDue(t.Context())
 			return err
 		},
-		segs: filepath.Join(dirs.SnapCaplin, "*.seg"),
-		idxs: filepath.Join(dirs.SnapCaplin, "*.idx"),
+		outputs: []string{dirs.SnapCaplin, dirs.Tmp},
+		idxs:    filepath.Join(dirs.SnapCaplin, "*.idx"),
 	}
 }
 
@@ -217,10 +245,7 @@ func TestFreezeWaitsForTheBlockSaltFile(t *testing.T) {
 	for _, tc := range freezeSteps {
 		t.Run(tc.name, func(t *testing.T) {
 			step := tc.setup(t)
-			require.ErrorContains(t, step.run(), "salt not found")
-			segs, err := filepath.Glob(step.segs)
-			require.NoError(t, err)
-			require.Empty(t, segs)
+			requireFailsBeforeWriting(t, step.run, step.outputs...)
 
 			writeBlockSalt(t, step.snapDir)
 			require.NoError(t, step.run())
@@ -238,30 +263,7 @@ func TestMergeBlocksIndexesWithTheBlockSalt(t *testing.T) {
 func TestMergeBlocksWaitsForTheBlockSaltFile(t *testing.T) {
 	a, _ := antiquaryWithBlockSegments(t, 0, snaptype.Erigon2MergeLimit)
 	require.NoError(t, dir.RemoveFile(filepath.Join(a.dirs.Snap, "salt-blocks.txt")))
-	names := func(path string) (out []string) {
-		entries, err := os.ReadDir(path)
-		require.NoError(t, err)
-		for _, entry := range entries {
-			out = append(out, entry.Name())
-		}
-		return out
-	}
-	outputs := []string{a.dirs.Snap, a.dirs.Tmp}
-	untouched := time.Unix(1, 0)
-	before := make([][]string, len(outputs))
-	for i, path := range outputs {
-		require.NoError(t, os.Chtimes(path, untouched, untouched))
-		before[i] = names(path)
-	}
-
-	require.ErrorContains(t, a.mergeBlocks(), "salt not found")
-
-	for i, path := range outputs {
-		require.Equal(t, before[i], names(path), "files in %s", path)
-		info, err := os.Stat(path)
-		require.NoError(t, err)
-		require.Equal(t, untouched.UnixNano(), info.ModTime().UnixNano(), "the merge wrote into %s", path)
-	}
+	requireFailsBeforeWriting(t, a.mergeBlocks, a.dirs.Snap, a.dirs.Tmp)
 
 	writeBlockSalt(t, a.dirs.Snap)
 	require.NoError(t, a.mergeBlocks())
