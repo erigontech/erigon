@@ -536,10 +536,20 @@ func readBlobSlotsAndIndices(t *testing.T, c *ConsensusHandlers, stream *envelop
 	return served
 }
 
+func newBlobHandlers(t *testing.T, db kv.RoDB, storage blob_storage.BlobStorage, segments freezeblocks.BlobSegmentReader) *ConsensusHandlers {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	c := &ConsensusHandlers{
+		ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
+		blobsStorage: storage, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+	}
+	c.SetBlobSegments(segments)
+	return c
+}
+
 func TestBlobHandlersServeFrozenBlobs(t *testing.T) {
 	_, db := setupStore(t)
 	store := tests.NewMockBlockReader()
-	cfg := clparams.MainnetBeaconConfig
 	tx, err := db.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -562,11 +572,7 @@ func TestBlobHandlersServeFrozenBlobs(t *testing.T) {
 	require.NoError(t, storage.RemoveBlobSidecars(t.Context(), 100, roots[0]))
 	require.NoError(t, storage.RemoveBlobSidecars(t.Context(), 101, roots[1]))
 
-	c := &ConsensusHandlers{
-		ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
-		blobsStorage: storage, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
-	}
-	c.SetBlobSegments(segments)
+	c := newBlobHandlers(t, db, storage, segments)
 
 	t.Run("by range", func(t *testing.T) {
 		stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 3})
@@ -613,7 +619,6 @@ func (s *countingBlobSegments) ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSid
 func TestBlobsByIdentifiersBoundsFrozenBlockReads(t *testing.T) {
 	_, db := setupStore(t)
 	store := tests.NewMockBlockReader()
-	cfg := clparams.MainnetBeaconConfig
 	tx, err := db.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -636,12 +641,7 @@ func TestBlobsByIdentifiersBoundsFrozenBlockReads(t *testing.T) {
 			req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: 4})
 		}
 	}
-	c := &ConsensusHandlers{
-		ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
-		blobsStorage: blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()),
-		ethClock:     getEthClock(t), rateLimiter: newPeerRateLimiter(),
-	}
-	c.SetBlobSegments(segments)
+	c := newBlobHandlers(t, db, blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()), segments)
 
 	stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
 	require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
@@ -653,7 +653,6 @@ func TestBlobsByIdentifiersBoundsFrozenBlockReads(t *testing.T) {
 func TestBlobsByIdentifiersBoundsReadsForMismatchedRoots(t *testing.T) {
 	_, db := setupStore(t)
 	store := tests.NewMockBlockReader()
-	cfg := clparams.MainnetBeaconConfig
 	tx, err := db.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -676,12 +675,7 @@ func TestBlobsByIdentifiersBoundsReadsForMismatchedRoots(t *testing.T) {
 			req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: uint64(i)})
 		}
 	}
-	c := &ConsensusHandlers{
-		ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
-		blobsStorage: blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()),
-		ethClock:     getEthClock(t), rateLimiter: newPeerRateLimiter(),
-	}
-	c.SetBlobSegments(segments)
+	c := newBlobHandlers(t, db, blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()), segments)
 
 	stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
 	require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
@@ -692,7 +686,6 @@ func TestBlobsByIdentifiersBoundsReadsForMismatchedRoots(t *testing.T) {
 func TestBlobsByRangeStopsReadingAtTheResponseLimit(t *testing.T) {
 	_, db := setupStore(t)
 	store := tests.NewMockBlockReader()
-	cfg := clparams.MainnetBeaconConfig
 	tx, err := db.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -703,11 +696,7 @@ func TestBlobsByRangeStopsReadingAtTheResponseLimit(t *testing.T) {
 	for _, block := range blocks {
 		segments.headers[block.Block.Slot] = block.SignedBeaconBlockHeader()
 	}
-	c := &ConsensusHandlers{
-		ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
-		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
-	}
-	c.SetBlobSegments(segments)
+	c := newBlobHandlers(t, db, nil, segments)
 
 	stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 32})
 	require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
