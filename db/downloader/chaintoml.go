@@ -27,7 +27,6 @@ func ChainTomlPath(snapDir string) string {
 
 // GenerateChainToml scans all .torrent files in snapDir, extracts their info-hashes,
 // and produces a deterministic TOML representation (sorted name = "hash" pairs).
-// The output is byte-identical across nodes with the same set of .torrent files.
 func GenerateChainToml(snapDir string) ([]byte, error) {
 	torrentDir := snapDir
 	entries, err := os.ReadDir(torrentDir)
