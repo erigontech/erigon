@@ -811,9 +811,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						}
 					}
 
-					receiptsRetained := applyResult.BlockNum > 0 && applyResult.receiptsComplete && applyResult.Header != nil &&
-						pe.cfg.notifications != nil && pe.cfg.notifications.RecentReceipts != nil &&
-						(!initialCycle || pe.cfg.notifications.Events.HasReceiptOrLogSubscribers())
+					receiptsRetained := retainsReceipts(applyResult, pe.cfg.notifications, initialCycle)
 					if receiptsRetained {
 						pe.cfg.notifications.RecentReceipts.Add(applyResult.Receipts, applyResult.Txs, applyResult.Header)
 					}
@@ -855,7 +853,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					// read-set components are done and can return to the pool for reuse.
 					// Write-sets + versionMap wait for committed(N) — commitment is a later
 					// consumer.
-					pe.io.applied(applyResult.BlockNum, !receiptsRetained)
+					pe.io.applied(applyResult.BlockNum, receiptsRetained)
 
 					// A commit wrong-root deferred for this (or an earlier) block: exec
 					// has now applied it cleanly, so the divergence is real. Finalize on
@@ -1758,6 +1756,12 @@ func (pe *parallelExecutor) wait() error {
 }
 
 type applyResult any
+
+// retainsReceipts reports that the receipt cache keeps the block's receipts, and with them its log copies.
+func retainsReceipts(r *blockResult, n *shards.Notifications, initialCycle bool) bool {
+	return r.BlockNum > 0 && r.receiptsComplete && r.Header != nil && n != nil && n.RecentReceipts != nil &&
+		(!initialCycle || n.Events.HasReceiptOrLogSubscribers())
+}
 
 type blockResult struct {
 	BlockNum         uint64

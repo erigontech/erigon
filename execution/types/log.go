@@ -186,6 +186,12 @@ func (logs Logs) CopyPooled() (Logs, *LogsBuf) {
 	if logs == nil {
 		return nil, nil
 	}
+	b := logsBufPool.Get().(*LogsBuf)
+	return b.fill(logs), b
+}
+
+// fill copies logs into b's backing.
+func (b *LogsBuf) fill(logs Logs) Logs {
 	var totalTopics, totalData int
 	for _, l := range logs {
 		if l == nil {
@@ -194,7 +200,6 @@ func (logs Logs) CopyPooled() (Logs, *LogsBuf) {
 		totalTopics += len(l.Topics)
 		totalData += len(l.Data)
 	}
-	b := logsBufPool.Get().(*LogsBuf)
 	b.topics = slices.Grow(b.topics[:0], totalTopics)[:totalTopics]
 	if b.topics == nil {
 		b.topics = []common.Hash{} // a log without topics serializes them as [], as Copy does
@@ -215,7 +220,7 @@ func (logs Logs) CopyPooled() (Logs, *LogsBuf) {
 		l.CopyTo(dst)
 		b.out[i] = dst
 	}
-	return b.out, b
+	return b.out
 }
 
 // RecycleLogs returns a pooled logs copy's backing to the pool.
