@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/common"
 )
 
 var indexedAttestationJSON = `{"attesting_indices":["1"],"data":{"slot":"1","index":"0",` +
@@ -31,6 +33,52 @@ var indexedAttestationJSON = `{"attesting_indices":["1"],"data":{"slot":"1","ind
 	`"source":{"epoch":"0","root":"0x0000000000000000000000000000000000000000000000000000000000000000"},` +
 	`"target":{"epoch":"0","root":"0x0000000000000000000000000000000000000000000000000000000000000000"}},` +
 	`"signature":"0x` + strings.Repeat("0", 192) + `"}`
+
+func TestSlashingJSONRequiredFields(t *testing.T) {
+	t.Run("header", func(t *testing.T) {
+		checkRequiredJSONFields(t, BeaconBlockHeader{
+			Slot: 1, ProposerIndex: 0, ParentRoot: common.Hash{2}, Root: common.Hash{3}, BodyRoot: common.Hash{4},
+		}, "slot", "proposer_index", "parent_root", "state_root", "body_root")
+	})
+	t.Run("attestation data", func(t *testing.T) {
+		checkRequiredJSONFields(t, solid.AttestationData{
+			Slot: 32, CommitteeIndex: 0, BeaconBlockRoot: common.Hash{1},
+			Source: solid.Checkpoint{Epoch: 0, Root: common.Hash{2}},
+			Target: solid.Checkpoint{Epoch: 1, Root: common.Hash{3}},
+		}, "slot", "index", "beacon_block_root", "source", "target", "source.epoch", "source.root", "target.epoch", "target.root")
+	})
+}
+
+func checkRequiredJSONFields[T any](t *testing.T, want T, fields ...string) {
+	t.Helper()
+	complete, err := json.Marshal(want)
+	require.NoError(t, err)
+	var got T
+	require.NoError(t, json.Unmarshal(complete, &got))
+	require.Equal(t, want, got)
+
+	for _, path := range fields {
+		t.Run(path, func(t *testing.T) {
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(complete, &body))
+			object := body
+			field, nested, ok := strings.Cut(path, ".")
+			if ok {
+				object = body[field].(map[string]any)
+				field = nested
+			}
+			delete(object, field)
+			missing, err := json.Marshal(body)
+			require.NoError(t, err)
+			require.Error(t, json.Unmarshal(missing, &got))
+			object[field] = nil
+			null, err := json.Marshal(body)
+			require.NoError(t, err)
+			require.Error(t, json.Unmarshal(null, &got))
+			require.Equal(t, want, got)
+		})
+	}
+}
 
 func TestBeaconBodyJSONRejectsIncompleteAttesterSlashing(t *testing.T) {
 	for _, tc := range []struct {

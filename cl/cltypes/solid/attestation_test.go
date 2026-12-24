@@ -1,6 +1,7 @@
 package solid
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,9 +10,11 @@ import (
 )
 
 func TestAttestationJSONAcceptsEmptyAggregationBits(t *testing.T) {
+	data, err := json.Marshal(AttestationData{})
+	require.NoError(t, err)
 	for _, input := range []string{
-		`{"aggregation_bits":"0x01","data":{}}`,
-		`{"aggregation_bits":"0x01","data":{},"committee_bits":"0x0100000000000000"}`,
+		`{"aggregation_bits":"0x01","data":` + string(data) + `}`,
+		`{"aggregation_bits":"0x01","data":` + string(data) + `,"committee_bits":"0x0100000000000000"}`,
 	} {
 		t.Run(input, func(t *testing.T) {
 			attestation := new(Attestation)
@@ -24,7 +27,9 @@ func TestAttestationJSONAcceptsEmptyAggregationBits(t *testing.T) {
 func TestAttestationJSONWithoutCommitteeBitsKeepsCommitteeBits(t *testing.T) {
 	committeeBits := NewBitVector(64)
 	attestation := &Attestation{CommitteeBits: committeeBits}
-	require.NoError(t, attestation.UnmarshalJSON([]byte(`{"aggregation_bits":"0x01","data":{}}`)))
+	data, err := json.Marshal(AttestationData{})
+	require.NoError(t, err)
+	require.NoError(t, attestation.UnmarshalJSON([]byte(`{"aggregation_bits":"0x01","data":`+string(data)+`}`)))
 	require.Same(t, committeeBits, attestation.CommitteeBits)
 }
 

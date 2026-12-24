@@ -18,6 +18,8 @@ package solid
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
@@ -36,6 +38,35 @@ type AttestationData struct {
 	// FFG vote
 	Source Checkpoint `json:"source"`
 	Target Checkpoint `json:"target"`
+}
+
+func (a *AttestationData) UnmarshalJSON(data []byte) error {
+	type checkpoint struct {
+		Epoch *uint64      `json:"epoch,string"`
+		Root  *common.Hash `json:"root"`
+	}
+	var value struct {
+		Slot            *uint64      `json:"slot,string"`
+		CommitteeIndex  *uint64      `json:"index,string"`
+		BeaconBlockRoot *common.Hash `json:"beacon_block_root"`
+		Source          checkpoint   `json:"source"`
+		Target          checkpoint   `json:"target"`
+	}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if value.Slot == nil || value.CommitteeIndex == nil || value.BeaconBlockRoot == nil ||
+		value.Source.Epoch == nil || value.Source.Root == nil || value.Target.Epoch == nil || value.Target.Root == nil {
+		return errors.New("attestation data is missing a required field")
+	}
+	*a = AttestationData{
+		Slot:            *value.Slot,
+		CommitteeIndex:  *value.CommitteeIndex,
+		BeaconBlockRoot: *value.BeaconBlockRoot,
+		Source:          Checkpoint{Epoch: *value.Source.Epoch, Root: *value.Source.Root},
+		Target:          Checkpoint{Epoch: *value.Target.Epoch, Root: *value.Target.Root},
+	}
+	return nil
 }
 
 func (a *AttestationData) Static() bool {
