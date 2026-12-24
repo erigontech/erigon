@@ -18,7 +18,6 @@ import (
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/consensuschain"
@@ -33,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/statecfg"
-	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
@@ -41,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules/aura"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
-	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -49,7 +46,6 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
-	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 func TestCheckStorageReplacementsBoundsTheRequest(t *testing.T) {
@@ -1721,135 +1717,6 @@ func TestSimulateV1AuRa(t *testing.T) {
 			}))
 		})
 	}
-}
-
-// TestSimulateV1AuRaWithoutEpochData simulates on a block after genesis with the engine that executed the blocks and
-// with one whose AuRa store is empty, as on a node that took the AuRa blocks from snapshots: both give the same roots.
-func TestSimulateV1AuRaWithoutEpochData(t *testing.T) {
-	genesis := chainspec.GnosisGenesisBlock()
-	genesisBlock, _, err := genesiswrite.GenesisToBlock(genesis)
-	require.NoError(t, err)
-	newEngine := func() *aura.AuRa {
-		engine, err := aura.NewAuRa(genesis.Config.Aura, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
-		require.NoError(t, err)
-		return engine
-	}
-	engine := newEngine()
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(merge.New(engine)))
-	header := builder.MakeEmptyHeader(genesisBlock.Header(), genesis.Config, genesisBlock.Time()+5, nil)
-	header.UncleHash, header.TxHash, header.ReceiptHash = empty.UncleHash, empty.RootHash, empty.RootHash
-	header.Difficulty = engine.CalcDifficulty(nil, header.Time, 0, genesisBlock.Difficulty(), 0, genesisBlock.Hash(), genesisBlock.UncleHash(), genesisBlock.Header().AuRaStep)
-	block := types.NewBlockWithHeader(header, nil)
-	require.NoError(t, m.InsertChain(&blockgen.ChainPack{Headers: []*types.Header{header}, Blocks: types.Blocks{block}, Receipts: make([]types.Receipts, 1), TopBlock: block}))
-
-	simulate := func(engine *aura.AuRa) (SimulationResult, error) {
-		base := newBaseApiForTest(m)
-		base._engine = merge.New(engine)
-		return newEthApiForTest(base, m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{}, {}}}, new(rpc.BlockNumberOrHashWithNumber(1)))
-	}
-	result, err := simulate(engine)
-	require.NoError(t, err)
-	require.Len(t, result, 2)
-	snapshot, err := simulate(newEngine())
-	require.NoError(t, err)
-	require.Equal(t, result, snapshot)
-}
-
-// TestSimulateV1AuRaValidatorContract finalizes a validator set change in block 2, so block 3 starts with
-// finalizeChange, which here writes a storage slot. One request over blocks 1 to 3 must give the roots of the imported
-// blocks, also on a node without epoch data, before and after trace_block(1) stores the genesis epoch, which alone does
-// not cover the change.
-func TestSimulateV1AuRaValidatorContract(t *testing.T) {
-	genesis := chainspec.GnosisGenesisBlock()
-	genesis.Config = genesis.Config.Copy()
-	auraCfg := *genesis.Config.Aura
-	validators := *auraCfg.Validators
-	contract, validator := common.Address{0xaa}, common.Address(validators.Multi[0].List[0])
-	validators.Multi = map[uint64]*chain.ValidatorSetJson{0: auraCfg.Validators.Multi[0], 2: {SafeContract: &contract}}
-	auraCfg.Validators = &validators
-	genesis.Config.Aura = &auraCfg
-	// b := calldata[0]; sstore(b + number, b == 0x75); return abi.encode([validator])
-	code := hexutil.MustDecode("0x6000356000" + "1a" + "80607514" + "90430155" + "6020600052" + "6001602052" + "73" + validator.Hex()[2:] + "604052" + "60606000f3")
-	genesis.Alloc[contract] = types.GenesisAccount{Code: code, Balance: new(big.Int)}
-
-	genesisBlock, _, err := genesiswrite.GenesisToBlock(genesis)
-	require.NoError(t, err)
-	newEngine := func() *aura.AuRa {
-		engine, err := aura.NewAuRa(genesis.Config.Aura, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
-		require.NoError(t, err)
-		return engine
-	}
-	engine := newEngine()
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(merge.New(engine)))
-	simulate := func(engine *aura.AuRa, base uint64, blocks int) (SimulationResult, error) {
-		api := newBaseApiForTest(m)
-		api._engine = merge.New(engine)
-		calls := make([]SimulatedBlock, blocks)
-		for i := range calls {
-			calls[i].BlockOverrides = &ethapi.BlockOverrides{FeeRecipient: &validator}
-		}
-		return newEthApiForTest(api, m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: calls}, new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(base))))
-	}
-	parent := genesisBlock.Header()
-	var roots []common.Hash
-	for range 3 {
-		header := builder.MakeEmptyHeader(parent, genesis.Config, parent.Time+5, nil)
-		header.Coinbase = validator
-		result, err := simulate(engine, parent.Number.Uint64(), 1)
-		require.NoError(t, err)
-		header.Root = result[0].StateRoot
-		header.UncleHash, header.TxHash, header.ReceiptHash = empty.UncleHash, empty.RootHash, empty.RootHash
-		header.Difficulty = engine.CalcDifficulty(nil, header.Time, 0, parent.Difficulty, 0, parent.Hash(), parent.UncleHash, parent.AuRaStep)
-		block := types.NewBlockWithHeader(header, nil)
-		require.NoError(t, m.InsertChain(&blockgen.ChainPack{Headers: []*types.Header{header}, Blocks: types.Blocks{block}, Receipts: make([]types.Receipts, 1), TopBlock: block}))
-		parent = header
-		roots = append(roots, header.Root)
-	}
-
-	snapshotNode := newEngine()
-	for _, engine := range []*aura.AuRa{engine, snapshotNode} {
-		result, err := simulate(engine, 0, 3)
-		require.NoError(t, err)
-		require.Equal(t, roots, []common.Hash{result[0].StateRoot, result[1].StateRoot, result[2].StateRoot})
-	}
-
-	for _, engine := range []*aura.AuRa{engine, snapshotNode} {
-		result, err := simulate(engine, 2, 1)
-		require.NoError(t, err)
-		require.Equal(t, roots[2], result[0].StateRoot)
-	}
-
-	base := newBaseApiForTest(m)
-	base._engine = merge.New(snapshotNode)
-	_, err = NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{}).Block(t.Context(), 1, nil)
-	require.NoError(t, err)
-	result, err := simulate(snapshotNode, 2, 1)
-	require.NoError(t, err)
-	require.Equal(t, roots[2], result[0].StateRoot)
-}
-
-// TestSimulateV1AuRaValidatorSetChange finalizes a validator set change signalled in the third simulated block, so
-// the engine has to read the simulated blocks before the parent. Gnosis has one validator until block 1300, where the
-// validator contract takes over; here that is block 3.
-func TestSimulateV1AuRaValidatorSetChange(t *testing.T) {
-	genesis := chainspec.GnosisGenesisBlock()
-	genesis.Config = genesis.Config.Copy()
-	auraCfg := *genesis.Config.Aura
-	validators := *auraCfg.Validators
-	validators.Multi = map[uint64]*chain.ValidatorSetJson{0: auraCfg.Validators.Multi[0], 3: auraCfg.Validators.Multi[1300]}
-	auraCfg.Validators = &validators
-	genesis.Config.Aura = &auraCfg
-	engine, err := aura.NewAuRa(genesis.Config.Aura, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
-	require.NoError(t, err)
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(merge.New(engine)))
-	validator := common.Address(validators.Multi[0].List[0])
-	blocks := make([]SimulatedBlock, 3)
-	for i := range blocks {
-		blocks[i].BlockOverrides = &ethapi.BlockOverrides{FeeRecipient: &validator}
-	}
-	result, err := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: blocks}, new(rpc.BlockNumberOrHashWithNumber(0)))
-	require.NoError(t, err)
-	require.Len(t, result, 3)
 }
 
 func TestSimulateV1HistoricalRootsFollowSimulatedChain(t *testing.T) {

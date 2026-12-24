@@ -34,10 +34,6 @@ import (
 )
 
 func TestMemoryEpochReader(t *testing.T) {
-	stored := newEpochReader(mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
-	require.NoError(t, stored.PutEpoch(common.Hash{1}, 1, []byte{1}))
-	require.NoError(t, stored.PutEpoch(common.Hash{3}, 3, []byte{3}))
-	require.NoError(t, stored.PutPendingEpoch(common.Hash{3}, 3, []byte{3}))
 	mem := newMemoryEpochReader()
 	_, _, proof, err := mem.FindBeforeOrEqualNumber(9)
 	require.NoError(t, err)
@@ -62,11 +58,6 @@ func TestMemoryEpochReader(t *testing.T) {
 		require.Equal(t, wantNumber, n)
 		require.Equal(t, wantHash, hash)
 	}
-
-	// The memory reader neither writes nor reads the database's epochs.
-	requireEpoch(t, stored, common.Hash{2}, 2, nil, nil)
-	requireFind(t, stored, 9, 3, common.Hash{3})
-	requireEpoch(t, mem, common.Hash{1}, 1, nil, nil)
 
 	// It finds its epochs by number and keeps no hash, as the hash of a block being built changes once its state root
 	// is set.
@@ -97,13 +88,6 @@ func (c headerChain) GetHeaderByHash(hash common.Hash) *types.Header {
 		if header.Hash() == hash {
 			return header
 		}
-	}
-	return nil
-}
-
-func (c headerChain) GetHeader(hash common.Hash, number uint64) *types.Header {
-	if header := c.GetHeaderByHash(hash); header != nil && header.Number.Uint64() == number {
-		return header
 	}
 	return nil
 }

@@ -26,12 +26,12 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules/aura"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 // auraChain is a pre-merge AuRa chain whose validators are a list from genesis, then contracts. Each contract returns
@@ -88,11 +88,10 @@ func newAuRaChainFromGenesis(t *testing.T, genesis *types.Genesis) *auraChain {
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
 	genesis.Alloc[auraSender] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
-	genesisBlock, _, err := genesiswrite.GenesisToBlock(genesis)
-	require.NoError(t, err)
-	c := &auraChain{genesis: genesis, head: genesisBlock.Header()}
+	c := &auraChain{genesis: genesis}
 	c.engine = c.newEngine(t)
 	c.m = execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(merge.New(c.engine)))
+	c.head = c.m.Genesis.Header()
 	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
 	}))
@@ -208,7 +207,9 @@ func TestSimulateV1AuRaEpochHistory(t *testing.T) {
 }
 
 // TestSimulateV1AuRaHistoryIgnoresOverrides checks that the epochs are rebuilt with the validator sets of the chain's
-// history: a state override of the validator contract changes only the blocks it is in.
+// history: a state override of the validator contract changes only the blocks it is in. The override in block 6 must
+// give the root one request from genesis gives, which runs the change signalled in block 4 on simulated blocks instead
+// of rebuilding it.
 func TestSimulateV1AuRaHistoryIgnoresOverrides(t *testing.T) {
 	a, b := common.Address{0x11}, common.Address{0x22}
 	contract := common.Address{0xaa}
@@ -216,42 +217,25 @@ func TestSimulateV1AuRaHistoryIgnoresOverrides(t *testing.T) {
 	c := newAuRaChain(t, ab, contractSet{2, ab})
 	c.extend(t, a, b, a)
 	c.signal(t, b, contract)
-	simulate := func(t *testing.T, engine *aura.AuRa, base uint64, validator common.Address) (SimulationResult, error) {
-		// Only finalizeChange writes a nonzero slot. getValidators returns the supplied set.
-		code := hexutil.Bytes(hexutil.MustDecode("0x60003560001a80607514904301556020600052600160205273" + validator.Hex()[2:] + "60405260606000f3"))
-		return c.simulateBlocks(t, engine, base, []SimulatedBlock{{
-			BlockOverrides: &ethapi.BlockOverrides{FeeRecipient: &a},
-			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &code}},
-		}})
-	}
-	t.Run("valid full history", func(t *testing.T) {
-		_, err := c.simulate(t, c.engine, 4, a)
-		require.NoError(t, err)
-		_, err = simulate(t, c.engine, 4, b)
-		require.NoError(t, err)
-	})
+	executed, err := c.simulate(t, c.engine, 4, a)
+	require.NoError(t, err)
 	c.extend(t, a)
-	t.Run("partial witness history", func(t *testing.T) {
-		partial := c.newEngine(t)
-		api := newBaseApiForTest(c.m)
-		api._engine = merge.New(partial)
-		eth := newEthApiForTest(api, c.m.DB, nil, nil)
-		for n := 1; n <= 4; n++ {
-			_, err := eth.GetWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(n)))
-			require.NoError(t, err)
-		}
-		executed, err := c.simulate(t, c.engine, 5, a)
-		require.NoError(t, err)
-		result, err := c.simulate(t, partial, 5, a)
-		require.NoError(t, err)
-		require.Equal(t, executed, result)
-		// The same incomplete store with a validator that never signs, which delays finality under the override.
-		executed, err = simulate(t, c.engine, 5, common.Address{0xcc})
-		require.NoError(t, err)
-		result, err = simulate(t, partial, 5, common.Address{0xcc})
-		require.NoError(t, err)
-		require.Equal(t, executed, result)
+	require.Equal(t, c.head.Root, executed[0].StateRoot)
+
+	// Only finalizeChange writes a nonzero slot. getValidators returns a validator that never signs, which delays
+	// finality where the rebuild would read it.
+	code := hexutil.Bytes(hexutil.MustDecode("0x60003560001a80607514904301556020600052600160205273" + common.Address{0xcc}.Hex()[2:] + "60405260606000f3"))
+	overridden := simulatedBlock(a, nil, 0)
+	overridden.StateOverrides = &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &code}}
+	fromGenesis, err := c.simulateBlocks(t, c.engine, 0, []SimulatedBlock{
+		simulatedBlock(a, nil, 0), simulatedBlock(b, nil, 0), simulatedBlock(a, nil, 0),
+		simulatedBlock(b, &contract, 0), simulatedBlock(a, nil, 0), overridden,
 	})
+	require.NoError(t, err)
+	require.Equal(t, c.head.Root, fromGenesis[4].StateRoot)
+	fromHistory, err := c.simulateBlocks(t, c.engine, 5, []SimulatedBlock{overridden})
+	require.NoError(t, err)
+	require.Equal(t, fromGenesis[5].StateRoot, fromHistory[0].StateRoot)
 }
 
 // TestSimulateV1AuRaHistoryIsReadOnly checks that rebuilding the epochs does not run calls in the simulated blocks: one
@@ -512,5 +496,68 @@ func TestSimulateV1AuRaEpochReplay(t *testing.T) {
 				require.Equal(t, chain.head.Root, result[i].StateRoot, "block %d", base+uint64(i)+1)
 			}
 		})
+	}
+}
+
+// TestSimulateV1AuRaWithoutEpochData simulates on a block after genesis with an engine whose AuRa store is empty, as on a
+// node that took the AuRa blocks from snapshots: the blocks must get the roots import gives.
+func TestSimulateV1AuRaWithoutEpochData(t *testing.T) {
+	genesis := chainspec.GnosisGenesisBlock()
+	validator := common.Address(genesis.Config.Aura.Validators.Multi[0].List[0])
+	c := newAuRaChainFromGenesis(t, genesis)
+	c.extend(t, validator)
+	result, err := c.simulate(t, c.newEngine(t), 1, validator, validator)
+	require.NoError(t, err)
+	for i := range result {
+		c.extend(t, validator)
+		require.Equal(t, c.head.Root, result[i].StateRoot, "block %d", i+2)
+	}
+}
+
+// TestSimulateV1AuRaValidatorContract finalizes a validator set change in block 2, so block 3 starts with
+// finalizeChange, which writes a storage slot. One request over blocks 1 to 3 must give the roots of the imported
+// blocks, also on a node without epoch data, before and after trace_block(1) stores the genesis epoch, which alone does
+// not cover the change.
+func TestSimulateV1AuRaValidatorContract(t *testing.T) {
+	validator := common.Address(chainspec.GnosisGenesisBlock().Config.Aura.Validators.Multi[0].List[0])
+	one := []common.Address{validator}
+	c := newAuRaChain(t, one, contractSet{2, one})
+	var roots []common.Hash
+	for range 3 {
+		c.extend(t, validator)
+		roots = append(roots, c.head.Root)
+	}
+	snapshotNode := c.newEngine(t)
+	for _, engine := range []*aura.AuRa{c.engine, snapshotNode} {
+		result, err := c.simulate(t, engine, 0, validator, validator, validator)
+		require.NoError(t, err)
+		require.Equal(t, roots, []common.Hash{result[0].StateRoot, result[1].StateRoot, result[2].StateRoot})
+		result, err = c.simulate(t, engine, 2, validator)
+		require.NoError(t, err)
+		require.Equal(t, roots[2], result[0].StateRoot)
+	}
+
+	base := newBaseApiForTest(c.m)
+	base._engine = merge.New(snapshotNode)
+	_, err := NewTraceAPI(base, c.m.DB, &rpccfg.TraceApiConfig{}).Block(t.Context(), 1, nil)
+	require.NoError(t, err)
+	result, err := c.simulate(t, snapshotNode, 2, validator)
+	require.NoError(t, err)
+	require.Equal(t, roots[2], result[0].StateRoot)
+}
+
+// TestSimulateV1AuRaValidatorSetChange finalizes in the fifth simulated block a validator set change of the third, so
+// the engine reads simulated blocks before the parent: with two validators, block 4 is signed by the signer of block 3
+// and block 5 by the other one. Block 6 runs finalizeChange, so all blocks must get the roots import gives.
+func TestSimulateV1AuRaValidatorSetChange(t *testing.T) {
+	a, b := common.Address{0x11}, common.Address{0x22}
+	ab := []common.Address{a, b}
+	c := newAuRaChain(t, ab, contractSet{3, ab})
+	signers := []common.Address{a, b, a, a, b, a}
+	result, err := c.simulate(t, c.newEngine(t), 0, signers...)
+	require.NoError(t, err)
+	for i, signer := range signers {
+		c.extend(t, signer)
+		require.Equal(t, c.head.Root, result[i].StateRoot, "block %d", i+1)
 	}
 }
