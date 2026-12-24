@@ -1226,21 +1226,29 @@ func TestRetryResolvesAGloasBlockWhosePayloadTheChildSkipped(t *testing.T) {
 	require.Empty(t, downloader.retryRanges)
 }
 
-type boundaryWindowSnapshot struct{ first, frozen uint64 }
+type boundaryWindowSnapshot struct {
+	first, frozen uint64
+	heldLookups   int
+}
 
-func (s boundaryWindowSnapshot) FrozenBlobs() uint64 { return s.frozen }
+func (s *boundaryWindowSnapshot) FrozenBlobs() uint64 { return s.frozen }
 
-func (s boundaryWindowSnapshot) VisibleSegmentsMaxTo(snaptype.Enum) uint64 { return s.frozen }
+func (s *boundaryWindowSnapshot) VisibleSegmentsMaxTo(snaptype.Enum) uint64 { return s.frozen }
 
-func (s boundaryWindowSnapshot) ViewSingleFile(_ snaptype.Type, slot uint64) (*snapshotsync.VisibleSegment, bool, func()) {
-	return nil, s.first <= slot && slot < s.frozen, func() {}
+func (s *boundaryWindowSnapshot) ViewSingleFile(_ snaptype.Type, slot uint64) (*snapshotsync.VisibleSegment, bool, func()) {
+	held := s.first <= slot && slot < s.frozen
+	if held {
+		s.heldLookups++
+	}
+	return nil, held, func() {}
 }
 
 func TestBlobHistoryDownloaderScansAndRetriesBelowTheFirstBlobSegment(t *testing.T) {
 	const first, frozen, head, retrySlot = uint64(10_000), uint64(20_000), uint64(20_010), uint64(1)
 	reader := &boundaryBlockReader{errors: map[uint64]error{retrySlot: errors.New("retry read failed")}}
 	downloader := newBoundaryDownloader(t, head, 0, first/2, reader)
-	downloader.sn = boundaryWindowSnapshot{first: first, frozen: frozen}
+	window := &boundaryWindowSnapshot{first: first, frozen: frozen}
+	downloader.sn = window
 	downloader.addRetrySlot(retrySlot)
 	downloader.addRetrySlot(first + 5)
 
@@ -1251,4 +1259,5 @@ func TestBlobHistoryDownloaderScansAndRetriesBelowTheFirstBlobSegment(t *testing
 	for _, slot := range reader.slots {
 		require.False(t, first <= slot && slot < frozen, "read slot %d of a blob segment", slot)
 	}
+	require.Less(t, window.heldLookups, 10, "the scan must jump over a segment, not walk its slots")
 }
