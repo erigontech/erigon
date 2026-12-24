@@ -210,8 +210,9 @@ func (b *builderClient) SubmitBlindedBlocks(ctx context.Context, block *cltypes.
 	var executionRequests *cltypes.ExecutionRequests
 	switch resp.Version {
 	case "bellatrix", "capella":
-		eth1Block = &cltypes.Eth1Block{}
-		if err := json.Unmarshal(resp.Data, block); err != nil {
+		version, _ := clparams.StringToClVersion(resp.Version)
+		eth1Block = cltypes.NewEth1Block(version, b.beaconConfig)
+		if err := json.Unmarshal(resp.Data, eth1Block); err != nil {
 			return nil, nil, nil, boundedDecodeError(err)
 		}
 	case "deneb":

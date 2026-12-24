@@ -346,6 +346,33 @@ func TestSubmitBlindedBlocks(t *testing.T) {
 	})
 }
 
+func TestSubmitBlindedBlocksPreDeneb(t *testing.T) {
+	for _, tc := range []struct {
+		version  clparams.StateVersion
+		response string
+	}{
+		{clparams.BellatrixVersion, `{"version":"bellatrix","data":{"block_number":"42","base_fee_per_gas":"1","extra_data":"0x","transactions":["0x01"]}}`},
+		{clparams.CapellaVersion, `{"version":"capella","data":{"block_number":"42","base_fee_per_gas":"1","extra_data":"0x","transactions":["0x01"],"withdrawals":[{"amount":"7"}]}}`},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			block := cltypes.NewSignedBlindedBeaconBlock(&clparams.MainnetBeaconConfig, tc.version)
+			client := relayClientForTest(http.StatusOK, io.NopCloser(strings.NewReader(tc.response)))
+			payload, bundle, requests, err := client.SubmitBlindedBlocks(t.Context(), block)
+			require.NoError(t, err)
+			require.NotNil(t, payload)
+			require.Equal(t, tc.version, payload.Version())
+			require.Equal(t, uint64(42), payload.BlockNumber)
+			require.Equal(t, [][]byte{{1}}, payload.Transactions.UnderlyngReference())
+			if tc.version == clparams.CapellaVersion {
+				require.Equal(t, 1, payload.Withdrawals.Len())
+				require.Equal(t, uint64(7), payload.Withdrawals.Get(0).Amount)
+			}
+			require.Nil(t, bundle)
+			require.Nil(t, requests)
+		})
+	}
+}
+
 func TestRequestExecutionPayloadBid(t *testing.T) {
 	auth := validBuilderRequestAuth()
 	proposer := common.Bytes48{1}
