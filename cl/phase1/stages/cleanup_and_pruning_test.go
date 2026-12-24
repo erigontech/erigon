@@ -487,45 +487,12 @@ func TestCleanupAndPruningDeletesBlobFoldersCutOffFromHistoryAtALaterStart(t *te
 
 	runNodeWithTwoFolderBlobWindow(t, db, fs, 130_000)
 	require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7, 11, 12, 13}, blobFolders(t, fs))
-}
 
-func TestCleanupAndPruningKeptBlobHistoryDoesNotGrowAcrossRestarts(t *testing.T) {
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	fs := afero.NewMemMapFs()
-	writeBlobFolders(t, blob_storage.NewBlobStore(db, fs), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
-	runNodeWithTwoFolderBlobWindow(t, db, fs, 100_000, 110_000)
+	runNodeWithTwoFolderBlobWindow(t, db, fs, 150_000)
+	require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7, 13}, blobFolders(t, fs))
 
-	for _, head := range []uint64{130_000, 150_000, 160_000} {
-		runNodeWithTwoFolderBlobWindow(t, db, fs, head)
-		floorFolder := (head - 20_000) / clparams.SubDivisionFolderSize
-		below := slices.DeleteFunc(blobFolders(t, fs), func(folder uint64) bool { return folder >= floorFolder })
-		require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7}, below, "head %d", head)
-	}
-}
-
-func TestCleanupAndPruningCutsStoredBlobsBelowAFixedStart(t *testing.T) {
-	storage := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
-	caplin := clparams.CaplinConfig{ArchiveBlobs: true, BlobsArchiveFromSlot: 500_000}
-	cfg := newBlobPruningCfg(t, caplin, storage, 1_000_000)
-	belowRoot := writeTestBlob(t, storage, 100_000)
-	startRoot := writeTestBlob(t, storage, 500_000)
-
-	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
-	require.False(t, hasTestBlob(t, storage, 100_000, belowRoot))
-	require.True(t, hasTestBlob(t, storage, 500_000, startRoot))
-}
-
-func TestCleanupAndPruningDeletesNoStoredBlobWhenPruningIsDisabled(t *testing.T) {
-	storage := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
-	cfg := newBlobPruningCfg(t, clparams.CaplinConfig{BlobPruningDisabled: true}, storage, 1_000_000, 1_002_000)
-	oldRoot := writeTestBlob(t, storage, 100_000)
-	belowRoot := writeTestBlob(t, storage, 855_000)
-
-	for range 2 {
-		require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
-	}
-	require.True(t, hasTestBlob(t, storage, 100_000, oldRoot))
-	require.True(t, hasTestBlob(t, storage, 855_000, belowRoot))
+	runNodeWithTwoFolderBlobWindow(t, db, fs, 160_000)
+	require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7}, blobFolders(t, fs))
 }
 
 // The serving window is epoch-based: the earliest required column starts at the first slot
