@@ -61,8 +61,8 @@ func (r frameRejection) applies(p *TxPool, generation uint64) bool {
 	return r.generation == generation
 }
 
-func (r frameRejection) validationResult() frameValidationResult {
-	return frameValidationResult{reason: r.reason, senderConflict: r.blocker != (common.Hash{})}
+func (r frameRejection) appliesToHead(generation uint64) bool {
+	return r.blocker == (common.Hash{}) && r.generation == generation
 }
 
 // RejectFramePrefix caches a prefix policy rejection for gossip deduplication.
@@ -74,10 +74,10 @@ func (p *TxPool) RejectFramePrefix(hash common.Hash) {
 }
 
 type frameValidationResult struct {
-	validation     *protocol.FrameValidation
-	reason         txpoolcfg.DiscardReason
-	headChanged    bool
-	senderConflict bool
+	validation  *protocol.FrameValidation
+	blocker     *metaTxn // the pooled entry that prevented simulation
+	reason      txpoolcfg.DiscardReason
+	headChanged bool
 }
 
 // frameRevalidationBatch ties parked entries to the pool's state view while
@@ -224,29 +224,43 @@ func (p *TxPool) prepareFrames(ctx context.Context, batch *admissionBatch) uint6
 func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	// An earlier input at the same account nonce can replace the pooled
+	// frame. Later copies and conflicting frames then need a simulation.
+	mayReplace := make(map[*metaTxn]bool)
 	for i := range txns {
 		a := &txns[i]
+		senderID, _ := p.senders.getID(a.sender)
+		pooled := p.all.senderIDFrameTxn[senderID]
+		if a.local && pooled != nil && a.txn.Nonce == pooled.TxnSlot.Nonce && a.txn.IDHash != pooled.TxnSlot.IDHash {
+			mayReplace[pooled] = true
+		}
 		if !a.needsFrameValidation() {
 			continue
 		}
-		if rejection, ok := p.frameRejections.Get(string(a.txn.IDHash[:])); ok && rejection.applies(p, p.stateGeneration) {
-			a.frame = rejection.validationResult()
-			continue
+		if mayReplace[pooled] {
+			pooled = nil
 		}
-		senderID, _ := p.senders.getID(a.sender)
-		a.frame = p.precheckFrame(a.txn, a.local, senderID)
+		a.frame = p.precheckFrame(a.txn, a.local, pooled)
 	}
 	return p.stateGeneration, p.stateBlockHash
 }
 
 // precheckFrame requires the pool lock.
-func (p *TxPool) precheckFrame(txn *TxnSlot, isLocal bool, senderID uint64) frameValidationResult {
-	result := frameValidationResult{reason: p.validateFrame(txn, isLocal)}
-	if result.reason == txpoolcfg.Success && senderID != 0 {
-		result.reason = p.checkFrameSender(txn, senderID)
-		result.senderConflict = result.reason != txpoolcfg.Success
+func (p *TxPool) precheckFrame(txn *TxnSlot, isLocal bool, pooled *metaTxn) frameValidationResult {
+	if isLocal && pooled != nil && txn.IDHash == pooled.TxnSlot.IDHash {
+		return frameValidationResult{reason: txpoolcfg.DuplicateHash, blocker: pooled}
 	}
-	return result
+	if rejection, ok := p.frameRejections.Get(string(txn.IDHash[:])); ok && rejection.appliesToHead(p.stateGeneration) {
+		return frameValidationResult{reason: rejection.reason}
+	}
+	if reason := p.validateFrame(txn, isLocal); reason != txpoolcfg.Success {
+		return frameValidationResult{reason: reason}
+	}
+	if p.checkFrameSender(txn, pooled) != txpoolcfg.Success {
+		// Skip simulation. Insertion checks the conflict again at this input's turn.
+		return frameValidationResult{reason: txpoolcfg.FrameValidationUnavailable, blocker: pooled}
+	}
+	return frameValidationResult{reason: txpoolcfg.Success}
 }
 
 // Head publication can precede pool updates. Waiting on the generation also
@@ -260,13 +274,12 @@ func (p *TxPool) waitForStateChange(ctx context.Context, generation uint64) bool
 }
 
 // applyFrameValidation requires the pool lock. A fixed sidecar rejection survives
-// a head change. Other frames retry on a stale generation or a cleared sender
-// conflict while time remains.
+// a head change. Retry skipped simulations if the original or a conflicting
+// frame left the pool while the lock was released.
 //
 // After the deadline, keep current simulation results and repeat the policy
-// checks for stale ones. If simulation is unavailable, check the sender's nonce
-// and any conflict with a pooled frame before falling back to the retryable
-// FrameValidationUnavailable reason.
+// checks for stale ones. A consumed nonce takes precedence over sender
+// conflicts, which insertion resolves in input order.
 func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, generation uint64, stateCache kvcache.CacheView) error {
 	stale := generation != p.stateGeneration
 	for i := range txns {
@@ -282,7 +295,7 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			return errPreparationRequired
 		}
 		result := a.frame
-		if stale {
+		if stale || (result.blocker != nil && p.all.senderIDFrameTxn[txn.SenderID] != result.blocker) {
 			if ctx.Err() == nil {
 				return errFrameStateChanged
 			}
@@ -291,14 +304,9 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 				result.reason = txpoolcfg.FrameValidationUnavailable
 			}
 		}
-		if result.senderConflict || result.reason == txpoolcfg.FrameValidationUnavailable {
-			if reason := p.checkFrameSenderState(txn, stateCache); reason != txpoolcfg.Success {
+		if result.reason == txpoolcfg.FrameValidationUnavailable {
+			if reason := p.checkFrameNonce(txn, stateCache); reason != txpoolcfg.Success {
 				result.reason = reason
-			} else if result.senderConflict && ctx.Err() == nil {
-				// A sender conflict can clear without a head change. Retry the skipped simulation.
-				return errFrameStateChanged
-			} else {
-				result.reason = txpoolcfg.FrameValidationUnavailable
 			}
 		}
 		if result.reason == txpoolcfg.Success {
@@ -307,17 +315,12 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 			continue
 		}
 		a.reason = result.reason
-		if result.reason == txpoolcfg.FrameValidationUnavailable {
-			p.discardReasonsLRU.Add(string(txn.IDHash[:]), result.reason)
-		}
 	}
 	return nil
 }
 
-// checkFrameSenderState requires the pool lock and the same state view as the
-// rest of admission. A consumed account nonce takes precedence over sender
-// policy, including cached conflicts.
-func (p *TxPool) checkFrameSenderState(txn *TxnSlot, stateCache kvcache.CacheView) txpoolcfg.DiscardReason {
+// checkFrameNonce requires the pool lock and the same state view as the rest of admission.
+func (p *TxPool) checkFrameNonce(txn *TxnSlot, stateCache kvcache.CacheView) txpoolcfg.DiscardReason {
 	senderNonce, _, _, err := p.senders.info(stateCache, txn.SenderID)
 	if err != nil {
 		p.logger.Warn("[txpool] Failed to read frame sender state", "hash", common.Hash(txn.IDHash), "err", err)
@@ -327,7 +330,7 @@ func (p *TxPool) checkFrameSenderState(txn *TxnSlot, stateCache kvcache.CacheVie
 		p.frameRejections.Add(string(txn.IDHash[:]), frameRejection{generation: p.stateGeneration, reason: txpoolcfg.NonceTooLow})
 		return txpoolcfg.NonceTooLow
 	}
-	return p.checkFrameSender(txn, txn.SenderID)
+	return txpoolcfg.Success
 }
 
 func (p *TxPool) simulateFrameResult(ctx context.Context, txn *TxnSlot, generation uint64, stateBlockHash common.Hash) frameValidationResult {
@@ -356,8 +359,8 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 	if err := ctx.Err(); err != nil {
 		return frameValidationResult{}, err
 	}
-	// Another request may have cached a rejection while this one waited.
-	// Publish rejections before releasing the gate so its waiters can reuse them.
+	// Publish rejections before releasing the gate so waiters can reuse them
+	// for this head. An earlier input can still clear a sender conflict.
 	hash := string(txn.IDHash[:])
 	p.lock.Lock()
 	if p.stateViewStale {
@@ -365,10 +368,10 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		return frameValidationResult{}, errFrameStateChanged
 	}
 	rejection, rejected := p.frameRejections.Get(hash)
-	rejected = rejected && rejection.applies(p, generation)
+	rejected = rejected && rejection.appliesToHead(generation)
 	p.lock.Unlock()
 	if rejected {
-		return rejection.validationResult(), nil
+		return frameValidationResult{reason: rejection.reason}, nil
 	}
 	var data bytes.Buffer
 	if err := txn.Txn.MarshalBinary(&data); err != nil {
@@ -388,7 +391,9 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 			reason = txpoolcfg.NonceTooLow
 		}
 		p.lock.Lock()
-		if generation == p.stateGeneration {
+		// A failed copy must not cache a rejection for a concurrently admitted frame.
+		pooled := p.byHash[hash]
+		if generation == p.stateGeneration && (pooled == nil || pooled.TxnSlot == txn) {
 			p.frameRejections.Add(hash, frameRejection{generation: generation, reason: reason})
 		}
 		p.lock.Unlock()
@@ -439,8 +444,7 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 
 // checkFrameSender requires the pool lock. A replacement must match the nonce
 // of the sender's pooled frame, even if that frame is parked.
-func (p *TxPool) checkFrameSender(txn *TxnSlot, senderID uint64) txpoolcfg.DiscardReason {
-	pooled := p.all.senderIDFrameTxn[senderID]
+func (p *TxPool) checkFrameSender(txn *TxnSlot, pooled *metaTxn) txpoolcfg.DiscardReason {
 	if pooled == nil {
 		return txpoolcfg.Success
 	}
@@ -455,7 +459,7 @@ func (p *TxPool) checkFrameSender(txn *TxnSlot, senderID uint64) txpoolcfg.Disca
 // the pool lock. Restored frames remain parked without a validation result.
 func (p *TxPool) checkFrameAdmission(txn *TxnSlot, found *metaTxn) txpoolcfg.DiscardReason {
 	// Simulation releases the pool lock, so sender conflicts must be checked again.
-	if reason := p.checkFrameSender(txn, txn.SenderID); reason != txpoolcfg.Success {
+	if reason := p.checkFrameSender(txn, p.all.senderIDFrameTxn[txn.SenderID]); reason != txpoolcfg.Success {
 		return reason
 	}
 	v := txn.frameValidation
