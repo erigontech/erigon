@@ -60,19 +60,7 @@ func writeTestBlockSalt(t *testing.T, snapDir string) {
 }
 
 func createTestSegmentFile(t *testing.T, from, to uint64, name snaptype.Enum, dir string, ver snaptype.Version, logger log.Logger) {
-	if snaptype.IsCaplinType(name) {
-		writeTestBlockSalt(t, dir)
-	}
-	compressCfg := seg.DefaultCfg
-	compressCfg.MinPatternScore = 100
-	c, err := seg.NewCompressor(t.Context(), "test", filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, name)), dir, compressCfg, log.LvlDebug, logger)
-	require.NoError(t, err)
-	defer c.Close()
-	c.DisableFsync()
-	err = c.AddWord([]byte{1})
-	require.NoError(t, err)
-	err = c.Compress()
-	require.NoError(t, err)
+	createTestSegmentOnlyFile(t, from, to, name, dir, ver, logger)
 	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
 		KeyCount:   1,
 		BucketSize: 10,
