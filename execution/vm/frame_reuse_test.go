@@ -41,7 +41,7 @@ func TestSpareFrameDropsAnalysisOnCodeHashMismatch(t *testing.T) {
 	t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
 
 	evm := &EVM{depth: 2}
-	ctx := &CallContext{Contract: Contract{Code: []byte{byte(STOP)}, CodeHash: code.Hash}}
+	ctx := evm.getCallContext(&Contract{Code: []byte{byte(STOP)}, CodeHash: code.Hash}, nil, mdgas.MdGas{})
 	require.False(t, ctx.Contract.validJumpdest(uint256.NewInt(0)))
 	require.NotNil(t, ctx.Contract.analysis, "the current frame keeps its bitmap")
 	evm.putCallContext(ctx)

@@ -186,7 +186,8 @@ type EVM struct {
 	pure       bool
 	returnData []byte // Last CALL's return data for subsequent reuse
 
-	spareFrame *CallContext // a finished nested frame's context, see putCallContext
+	spareFrame  *CallContext // a finished nested frame's context, see putCallContext
+	frameStacks *frameStacks // operand stacks of the active frames, from frameStacksPool
 }
 
 // evmSizeClass is the Go allocation size class EVM fills. A field added here
