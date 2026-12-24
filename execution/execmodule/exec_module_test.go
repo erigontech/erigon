@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
@@ -61,8 +62,10 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/contracts"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -135,6 +138,18 @@ type delayedSealEngine struct {
 	rules.Engine
 	started chan struct{}
 	release chan struct{}
+}
+
+type delayedInitializeEngine struct {
+	rules.Engine
+	delay atomic.Int64
+}
+
+func (e *delayedInitializeEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
+	state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+) error {
+	time.Sleep(time.Duration(e.delay.Load()))
+	return e.Engine.Initialize(config, chain, header, state, syscall, logger, tracer)
 }
 
 type doneObservedContext struct {
@@ -1885,6 +1900,38 @@ func TestGetAssembledBlockIncludesTxnsOnceTxPoolCatchesUpSoonAfterStop(t *testin
 		require.NoError(t, got.err)
 		require.NotNil(t, got.result.Block)
 		require.Len(t, got.result.Block.Block.Transactions(), 2)
+	})
+}
+
+func TestGetAssembledBlockIncludesTxnsWhenBuildStartsLate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		engine := &delayedInitializeEngine{Engine: merge.NewFaker(ethash.NewFaker())}
+		m := execmoduletester.New(t, execmoduletester.WithTxPool(), execmoduletester.WithChainConfig(chain.AllProtocolChanges), execmoduletester.WithEngine(engine))
+		chainPack, err := m.GenerateChain(1, nil)
+		require.NoError(t, err)
+		require.NoError(t, m.InsertChain(chainPack))
+		parent := chainPack.TopBlock
+		require.NoError(t, m.WaitForTxPool(t.Context(), parent.Hash()))
+		addTwoTxnsToPool(t.Context(), 0, t, m, m.TxPoolGrpcServer, parent.BaseFee().Uint64())
+
+		// Longer than a stopped build waits for the txpool to see the parent block.
+		engine.delay.Store(int64(700 * time.Millisecond))
+		parentBeaconBlockRoot := randomHash()
+		payloadID, err := m.AssembleBlock(t.Context(), &builder.Parameters{
+			ParentHash:            parent.Hash(),
+			Timestamp:             parent.Time() + 1,
+			PrevRandao:            parent.Header().MixDigest,
+			SuggestedFeeRecipient: common.Address{1},
+			Withdrawals:           make([]*types.Withdrawal, 0),
+			ParentBeaconBlockRoot: &parentBeaconBlockRoot,
+			SlotNumber:            syntheticSlotNumber(parent),
+		})
+		require.NoError(t, err)
+
+		result, err := m.ExecModule.GetAssembledBlock(t.Context(), payloadID)
+		require.NoError(t, err)
+		require.NotNil(t, result.Block)
+		require.Len(t, result.Block.Block.Transactions(), 2)
 	})
 }
 
