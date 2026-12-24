@@ -368,7 +368,7 @@ func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream
 // history state before it: the options that change the state one txn leaves to the next
 // need a replay on one state.
 func canTraceTxnsInParallel(config *tracersConfig.TraceConfig) bool {
-	return config.Tracer != nil && config.StateOverrides == nil && config.BlockOverrides == nil &&
+	return config.StateOverrides == nil && config.BlockOverrides == nil &&
 		(config.NoRefunds == nil || !*config.NoRefunds)
 }
 

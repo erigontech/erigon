@@ -2728,23 +2728,23 @@ func TestIndexedTraceRejectsPrunedHistoryAtForkchoiceHead(t *testing.T) {
 	}
 }
 
-type recordingCodeStore map[string]int
+type recordingCodeStore struct{ lookups atomic.Int64 }
 
-func (s recordingCodeStore) GetCodeByHash(h []byte) ([]byte, bool) {
-	s[string(h)]++
+func (s *recordingCodeStore) GetCodeByHash([]byte) ([]byte, bool) {
+	s.lookups.Add(1)
 	return nil, false
 }
 
 type codeSharingCache struct {
 	kvcache.Cache
-	store recordingCodeStore
+	store *recordingCodeStore
 }
 
 func (c codeSharingCache) CodeByHash() state.CodeByHash { return c.store }
 
 func TestTraceBlockLooksUpSharedCodeByHash(t *testing.T) {
 	m, chain, _ := rpcdaemontest.CreateTestExecModule(t)
-	cache := codeSharingCache{Cache: kvcache.New(kvcache.DefaultCoherentConfig), store: recordingCodeStore{}}
+	cache := codeSharingCache{Cache: kvcache.New(kvcache.DefaultCoherentConfig), store: &recordingCodeStore{}}
 	baseApi := NewBaseApi(nil, cache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	api := NewPrivateDebugAPI(baseApi, m.DB, nil, &rpccfg.DebugApiConfig{})
 
@@ -2754,7 +2754,7 @@ func TestTraceBlockLooksUpSharedCodeByHash(t *testing.T) {
 		require.NoError(t, api.TraceBlockByNumber(m.Ctx, n, &tracersConfig.TraceConfig{}, s))
 		require.NoError(t, s.Flush())
 	}
-	require.NotEmpty(t, cache.store, "a block replay must look committed code up in the shared store")
+	require.Positive(t, cache.store.lookups.Load(), "a block replay must look committed code up in the shared store")
 }
 
 func TestIntermediateRoots(t *testing.T) {

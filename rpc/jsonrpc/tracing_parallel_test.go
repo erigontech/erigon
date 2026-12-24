@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
+	"github.com/erigontech/erigon/execution/tracing/tracers/logger"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/program"
@@ -80,6 +81,13 @@ func prestateDiffTracer() *tracersConfig.TraceConfig {
 func TestTraceBlockParallelMatchesSequential(t *testing.T) {
 	m, _ := createLogIndexTestModule(t)
 	configs := map[string]func() *tracersConfig.TraceConfig{
+		"struct logger": func() *tracersConfig.TraceConfig { return nil },
+		"struct logger with memory": func() *tracersConfig.TraceConfig {
+			return &tracersConfig.TraceConfig{LogConfig: &logger.LogConfig{EnableMemory: true, EnableReturnData: true}}
+		},
+		"struct logger with limit": func() *tracersConfig.TraceConfig {
+			return &tracersConfig.TraceConfig{LogConfig: &logger.LogConfig{Limit: 3}}
+		},
 		"callTracer withLog":      withLogCallTracer,
 		"prestateTracer diffMode": prestateDiffTracer,
 		"erc7562Tracer withLog": func() *tracersConfig.TraceConfig {
@@ -185,4 +193,51 @@ func TestTraceBlockParallelMatchesSequentialBeyondWindow(t *testing.T) {
 	withReplayCPUs(t, 16)
 	require.Less(t, 2*debugTraceBlockWorkers(12), 12, "the window must be smaller than the block")
 	requireSameTraceOnAnyCores(t, m, withLogCallTracer)
+}
+
+func TestStructLoggerTracesTxnsInParallel(t *testing.T) {
+	require.True(t, canTraceTxnsInParallel(&tracersConfig.TraceConfig{}))
+}
+
+var loopAddr = common.HexToAddress("0x00000000000000000000000000000000000088ff")
+
+// createLargeTraceTestModule builds a one-block chain of 12 transactions whose struct logs span
+// many chunks: every call counts down from its call data.
+func createLargeTraceTestModule(t *testing.T) *execmoduletester.ExecModuleTester {
+	t.Helper()
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	loop := []byte{
+		byte(vm.PUSH1), 0, byte(vm.CALLDATALOAD),
+		byte(vm.JUMPDEST), byte(vm.PUSH1), 1, byte(vm.SWAP1), byte(vm.SUB),
+		byte(vm.DUP1), byte(vm.PUSH1), 3, byte(vm.JUMPI), byte(vm.STOP),
+	}
+	gspec := &types.Genesis{
+		Config:   chain.TestChainBerlinConfig,
+		GasLimit: 30_000_000,
+		Alloc: types.GenesisAlloc{
+			sender:   {Balance: big.NewInt(1000000000)},
+			loopAddr: {Code: loop, Nonce: 1},
+		},
+	}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(key))
+	signer := *types.LatestSignerForChainID(nil)
+	chainPack, err := m.GenerateChain(1, func(i int, b *blockgen.BlockGen) {
+		b.SetCoinbase(common.Address{1})
+		for nonce := range 12 {
+			count := common.BigToHash(big.NewInt(int64(1 + 1500*(nonce%4))))
+			txn, err := types.SignTx(types.NewTransaction(uint64(nonce), loopAddr, &u256.Num0, 400000, &u256.Num1, count[:]), signer, key)
+			require.NoError(t, err)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chainPack))
+	return m
+}
+
+func TestTraceBlockParallelMatchesSequentialOnLargeTraces(t *testing.T) {
+	m := createLargeTraceTestModule(t)
+	requireSameTraceOnAnyCores(t, m, func() *tracersConfig.TraceConfig { return nil })
 }

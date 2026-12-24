@@ -17,7 +17,6 @@
 package jsonrpc
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"runtime"
@@ -35,8 +34,7 @@ import (
 )
 
 // traceBlockParallel traces every transaction of block on the history state before it, so
-// the transactions do not wait for each other. The objects are written in block order as
-// they complete.
+// the transactions do not wait for each other. The objects are written in block order.
 func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalTx, block *types.Block, baseTxNum uint64, config *tracersConfig.TraceConfig,
 	chainConfig *chain.Config, rules *chain.Rules, signer *types.Signer, stream *jsonstream.Stream, workers int,
 ) error {
@@ -44,12 +42,8 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 	header := block.HeaderNoCopy()
 	engine := api.engine()
 
-	outs := make([]bytes.Buffer, len(txns))
+	out := newBlockTraceOutput(len(txns), maxWaitingTraceChunks)
 	usages := make([]mdgas.TxnGasUsage, len(txns))
-	done := make([]chan struct{}, len(txns))
-	for i := range done {
-		done[i] = make(chan struct{})
-	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	replay, err := replayTxnsParallel(ctx, api.db, tx, header.Number.Uint64(), baseTxNum, len(txns), workers, 2*workers, func(ctx context.Context, workerTx kv.TemporalTx) (func(int) error, error) {
@@ -65,19 +59,24 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 			api.shareCodeByHash(ts)
 			ts.BlockState().ResumeBlockLogIndexAt(firstLogIndex)
 
-			s := jsonstream.Get(&outs[txnIndex])
+			txnOut := out.txn(ctx, txnIndex)
+			s := jsonstream.Get(txnOut)
 			defer jsonstream.Put(s)
+			defer func() {
+				// Once a part is out, the object must end, also after a panic.
+				if txnOut.started {
+					_ = s.ClosePending(0)
+					_ = s.Flush()
+					txnOut.finish()
+				}
+			}()
 			usages[txnIndex], err = api.writeTxnTrace(ctx, s, block, txnIndex, ts, blockCtx, rules, signer, config, chainConfig, nil, nil)
 			// A timed-out transaction ends the block trace. Once the replay is cancelled, the object would only
 			// say so, so it is not written.
 			if errors.Is(err, transactions.ErrTraceTimeout) || ctx.Err() != nil {
 				return err
 			}
-			if err := s.Flush(); err != nil {
-				return err
-			}
-			close(done[txnIndex])
-			return nil
+			return s.Flush()
 		}, nil
 	})
 	if err != nil {
@@ -86,21 +85,18 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 	}
 	defer func() {
 		cancel()
+		close(out.writerGone)
 		_ = replay.Wait()
 	}()
 
 	stream.WriteArrayStart()
 	for i := range txns {
-		select {
-		case <-done[i]:
-		case <-replay.ctx.Done():
+		if !out.writeTxn(replay.ctx, i, stream) {
 			if err := replay.Wait(); err != nil {
 				return err
 			}
 			return ctx.Err()
 		}
-		stream.WriteRawBytes(outs[i].Bytes())
-		outs[i] = bytes.Buffer{}
 		replay.written()
 		if err := stream.Flush(); err != nil {
 			return err
