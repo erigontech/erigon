@@ -2785,7 +2785,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 			if resolved == nil {
 				txTask.NoRelativeCredits = true
 				be.validateTasks.clearComplete(tx)
-				be.signalSelfLoopReexec(tx)
+				be.signalSelfLoopReexec(tx, tx-1)
 				break
 			}
 			if resolveReads.Len() > 0 {

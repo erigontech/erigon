@@ -298,9 +298,9 @@ func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 	_, created := ts.writes.GetCreateContract(addr)
 	_, destructed := ts.writes.GetSelfDestruct(addr)
 	vw, recorded := ts.writes.GetAccountValues(addr)
-	// A pending relative-balance delta writes an AccountValues record but is not a lifecycle
-	// change; it must not disable the committed-read read-once shortcut (a create or destruct
-	// sets its own flag, so those still count).
+	// R9 refinement, read-once stability (cell_store_rules.md): a pending relative-balance delta
+	// writes an AccountValues record but is not a lifecycle change, so it must not disable the
+	// committed-read read-once shortcut (a create or destruct sets its own flag, so those still count).
 	relativeOnly := recorded && !vw.Val.IsNil() && vw.Val.balanceType != BalanceAbsolute
 	return created || destructed || (recorded && !relativeOnly)
 }
