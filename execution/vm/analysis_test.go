@@ -238,13 +238,12 @@ func TestJumpdestBitmapBounds(t *testing.T) {
 	}
 }
 
-func TestJumpdestsAtStopsAtTheLimit(t *testing.T) {
+func TestLeadingJumpdestsStopsAtTheLimit(t *testing.T) {
 	t.Parallel()
-	contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
-	contract.Code = append(bytes.Repeat([]byte{byte(JUMPDEST)}, 20), byte(STOP))
+	code := append(bytes.Repeat([]byte{byte(JUMPDEST)}, 20), byte(STOP))
 	for _, c := range []struct{ pc, limit, want uint64 }{
 		{0, 0, 0}, {0, 5, 5}, {0, 20, 20}, {0, 100, 20}, {3, ^uint64(0), 17}, {20, 10, 0}, {21, 10, 0}, {19, 1, 1},
 	} {
-		require.Equal(t, c.want, leadingJumpdests(contract.Code[c.pc:], c.limit), "pc %d limit %d", c.pc, c.limit)
+		require.Equal(t, c.want, leadingJumpdests(code[c.pc:], c.limit), "pc %d limit %d", c.pc, c.limit)
 	}
 }
