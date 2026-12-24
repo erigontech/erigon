@@ -2783,7 +2783,7 @@ func TestRemoveOverlapsUnlinksOrphanedIdxAfterTheCallback(t *testing.T) {
 	createTestSegmentFile(t, 0, 2_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
 	createTestSegmentFile(t, 0, 1_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
 	orphan := snaptype.IdxFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers.String())
-	require.NoError(t, os.Remove(filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers))))
+	require.NoError(t, dir2.RemoveFile(filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers))))
 	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
 	defer s.Close()
 	require.NoError(t, s.OpenFolder())

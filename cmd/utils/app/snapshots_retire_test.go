@@ -28,6 +28,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -238,8 +239,8 @@ func TestRetireOrphanedCaplinIdx(t *testing.T) {
 					files[i] = writeCaplinSegment(t, dirs, typ, r[0], r[1])
 				}
 				segPath, idxPath, torrentPath := files[tc.lostSeg][0], files[tc.lostSeg][1], files[tc.lostSeg][2]
-				require.NoError(t, os.Remove(segPath))
-				require.NoError(t, os.Remove(torrentPath))
+				require.NoError(t, dir.RemoveFile(segPath))
+				require.NoError(t, dir.RemoveFile(torrentPath))
 				want := files[1-tc.lostSeg]
 				if !tc.idxRemoved {
 					want = append(want, idxPath)
@@ -265,7 +266,7 @@ func TestRetireRemovesOrphanedBlockIdx(t *testing.T) {
 	duWriteSegment(t, dirs.Snap, 0, 2_000, typ)
 	want := txnFiles()
 	duWriteSegment(t, dirs.Snap, 0, 1_000, typ)
-	require.NoError(t, os.Remove(filepath.Join(dirs.Snap, snaptype.SegmentFileName(version.V1_0, 0, 1_000, typ))))
+	require.NoError(t, dir.RemoveFile(filepath.Join(dirs.Snap, snaptype.SegmentFileName(version.V1_0, 0, 1_000, typ))))
 
 	require.NoError(t, doRetireCommand(t.Context(), &cli.Command{}, dirs))
 
