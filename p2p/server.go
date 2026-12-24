@@ -83,9 +83,10 @@ type Server struct {
 
 	// Hooks for testing. These are useful because we can inhibit
 	// the whole protocol stack.
-	newTransport func(net.Conn, *ecdsa.PublicKey) transport
-	newPeerHook  func(*Peer)
-	listenFunc   func(network, addr string) (net.Listener, error)
+	newTransport     func(net.Conn, *ecdsa.PublicKey) transport
+	newPeerHook      func(*Peer)
+	listenFunc       func(network, addr string) (net.Listener, error)
+	statsLogInterval time.Duration
 
 	lock    sync.Mutex // protects whole bunch of stuff
 	running atomic.Bool
@@ -416,6 +417,9 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	if srv.listenFunc == nil {
 		srv.listenFunc = net.Listen
 	}
+	if srv.statsLogInterval == 0 {
+		srv.statsLogInterval = serverStatsLogInterval
+	}
 	srv.quitCtx, srv.quitFunc = context.WithCancel(ctx)
 	srv.quit = srv.quitCtx.Done()
 	srv.delpeer = make(chan peerDrop)
@@ -732,8 +736,10 @@ func (srv *Server) doPeerOp(fn peerOpFunc) {
 // run is the main loop of the server.
 func (srv *Server) run() {
 	defer dbg.LogPanic()
+	var protocolVersion uint
 	if len(srv.Config.Protocols) > 0 {
-		srv.logger.Info("Started P2P networking", "version", srv.Config.Protocols[0].Version, "self", *srv.localnodeAddrCache.Load(), "name", srv.Name)
+		protocolVersion = srv.Config.Protocols[0].Version
+		srv.logger.Info("Started P2P networking", "version", protocolVersion, "self", *srv.localnodeAddrCache.Load(), "name", srv.Name)
 	}
 	defer srv.nodedb.Close()
 	defer srv.discmix.Close()
@@ -767,7 +773,7 @@ func (srv *Server) run() {
 		trusted[n.ID()] = true
 	}
 
-	logTimer := time.NewTicker(serverStatsLogInterval)
+	logTimer := time.NewTicker(srv.statsLogInterval)
 	defer logTimer.Stop()
 
 running:
@@ -868,7 +874,7 @@ running:
 				}()
 			}
 		case <-logTimer.C:
-			vals := []any{"protocol", srv.Config.Protocols[0].Version, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
+			vals := []any{"protocol", protocolVersion, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
 			vals = append(vals, srv.listAndResetErrors()...)
 			srv.logger.Debug("[p2p] Server", vals...)
 		}
