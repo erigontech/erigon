@@ -20,9 +20,10 @@ func TestEIP6780_Selfdestruct_NotEmptySameTx(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress(common.HexToAddress("0x82472"))
 	vm := NewVersionMap(nil)
-	ts := NewWithVersionMap(newAccountStateReader(), vm)
+	ts := New(newAccountStateReader())
 	ts.WithTxContext(0, 0)
 	ts.SetVersion(0)
+	ts.setVersionMap(vm)
 
 	require.NoError(t, ts.CreateAccount(addr, true))
 	require.NoError(t, ts.SetCode(addr, []byte("contract-runtime-code"), tracing.CodeChangeUnspecified))

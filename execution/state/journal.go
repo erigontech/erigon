@@ -63,11 +63,10 @@ const (
 )
 
 const (
-	flagCommitted                  uint8 = 1 << 0 // the reverted value was already committed to state
-	flagSelfdestructPrev           uint8 = 1 << 1 // kindSelfdestruct: account had already selfdestructed
-	flagSelfdestructHadIncarnation uint8 = 1 << 2 // kindSelfdestruct: a versioned incarnation write predated the destruct
-	flagSelfdestructHadBalance     uint8 = 1 << 3 // kindSelfdestruct: a versioned balance write predated the destruct
-	flagBalanceDeleted             uint8 = 1 << 4
+	flagCommitted              uint8 = 1 << 0 // the reverted value was already committed to state
+	flagSelfdestructPrev       uint8 = 1 << 1 // kindSelfdestruct: account had already selfdestructed
+	flagSelfdestructHadBalance uint8 = 1 << 3 // kindSelfdestruct: a versioned balance write predated the destruct
+	flagBalanceDeleted         uint8 = 1 << 4
 )
 
 // journalExtra holds the fields needed only by the infrequent entry kinds,
@@ -76,8 +75,8 @@ type journalExtra struct {
 	frame          *FrameContext
 	prevTransient  transientStorage
 	prevWrites     *createWriteSnapshot // kindResetObject
-	prevDelegate   accounts.Address     // kindPendingDelegation
 	prevCode       accounts.Code        // kindCode
+	prevDelegate   accounts.Address     // kindPendingDelegation
 	undoCodeChange func()
 }
 
@@ -147,6 +146,9 @@ func (j *journal) push(e journalEntry) {
 // revert undoes a batch of journalled modifications along with any reverted
 // dirty handling too.
 func (j *journal) revert(statedb *TransactionState, snapshot int) {
+	// A revert can restore ripemd's balance without going through recordWriteBalance,
+	// so drop the memoized emptiness verdict (see TouchAccount).
+	statedb.ripemdEmptiness = ripemdEmptinessUnknown
 	for i := len(j.entries) - 1; i >= snapshot; i-- {
 		// Undo the changes made by the operation. A revert error means a
 		// journalled account can no longer be loaded — the state would be left
@@ -206,17 +208,14 @@ func (j *journal) resetObjectChange(account accounts.Address, prevWrites *create
 	j.dirties[account]++
 }
 
-// selfdestructChange records a self-destruct, capturing the balance/incarnation
-// writes it overwrites so a revert can restore them (see the kindSelfdestruct revert).
-func (j *journal) selfdestructChange(account accounts.Address, prev bool, prevBalance uint256.Int, wasCommitted, hadIncarnation bool, prevIncarnation uint64, hadBalance, prevBalanceDeleted bool) {
+// selfdestructChange records a self-destruct, capturing the balance write it
+// overwrites so a revert can restore it (see the kindSelfdestruct revert).
+func (j *journal) selfdestructChange(account accounts.Address, prev bool, prevBalance uint256.Int, wasCommitted, hadBalance, prevBalanceDeleted bool) {
 	flags := commitFlag(wasCommitted)
 	if prev {
 		flags |= flagSelfdestructPrev
 	}
-	if hadIncarnation {
-		flags |= flagSelfdestructHadIncarnation
-	}
-	e := journalEntry{kind: kindSelfdestruct, account: account, value: prevBalance, aux: prevIncarnation, flags: flags}
+	e := journalEntry{kind: kindSelfdestruct, account: account, value: prevBalance, flags: flags}
 	if hadBalance {
 		e.flags |= flagSelfdestructHadBalance
 		if prevBalanceDeleted {
@@ -349,11 +348,7 @@ func (je *journalEntry) revert(s *TransactionState) error {
 
 	case kindSelfdestruct:
 		prev := je.flags&flagSelfdestructPrev != 0
-		if je.committed() {
-			s.writes.DelSelfDestruct(je.account)
-		} else if _, ok := s.writes.GetSelfDestruct(je.account); ok {
-			s.writes.updateSelfDestruct(je.account, prev)
-		}
+		s.writes.restoreSelfDestruct(je.account, prev)
 		// The self-destruct records BalancePath=0; restore the pre-destruct
 		// versioned balance write, or drop the cell if the self-destruct created
 		// it. Gating this on committed (which describes SelfDestructPath, not
@@ -362,14 +357,6 @@ func (je *journalEntry) revert(s *TransactionState) error {
 			s.writes.updateBalance(je.account, je.value, je.flags&flagBalanceDeleted != 0)
 		} else {
 			s.writes.DelBalance(je.account)
-		}
-		// selfdestruct resets the incarnation cell to 0 on both paths. Restore
-		// it to its pre-destruct versioned value, or drop the write if the
-		// self-destruct created it.
-		if je.flags&flagSelfdestructHadIncarnation != 0 {
-			s.writes.updateIncarnation(je.account, je.aux)
-		} else {
-			s.writes.DelIncarnation(je.account)
 		}
 		return nil
 
@@ -395,7 +382,8 @@ func (je *journalEntry) revert(s *TransactionState) error {
 			prev = je.extra.prevCode
 		}
 		// Restoring the transaction's original code can remove its pending code writes.
-		// Undoing that change must recreate the earlier writes.
+		// Undoing that change must recreate the earlier writes, so re-record the cells
+		// (writeCodeCells drops them again when the code is unchanged).
 		s.writeCodeCells(je.account, prev, je.committed())
 		if je.extra != nil && je.extra.undoCodeChange != nil {
 			je.extra.undoCodeChange()

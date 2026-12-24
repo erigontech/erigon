@@ -213,7 +213,7 @@ func TestJumpdestCacheAfterSpeculativeCodeRead(t *testing.T) {
 			// Only a miss builds a bitmap that includes the new jump destination.
 			speculative := Contract{Code: code.Bytes, CodeHash: code.Hash}
 			require.Equal(t, !tc.warm, speculative.validJumpdest(uint256.NewInt(nextDest)))
-			validity := versions.ValidateReadSet(1, tx.Reads(), func(read, write state.Version) state.VersionValidity {
+			validity := versions.ValidateReadSet(1, *tx.Reads(), func(read, write state.Version) state.VersionValidity {
 				if read == write {
 					return state.VersionValid
 				}

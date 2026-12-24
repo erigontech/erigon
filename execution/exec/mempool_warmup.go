@@ -208,15 +208,14 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			if v3Paths != nil {
 				stats[worker].branchPaths = make(map[string]struct{})
 			}
-			ts := state.New(state.NewReaderV3(getter))
-			defer ts.Close()
-			ts.WithTxContext(child.Number.Uint64(), 0)
+			ibs := state.New(state.NewReaderV3(getter)).WithTxContext(child.Number.Uint64(), 0)
+			defer ibs.Close()
 			blockHash := func(number uint64) (common.Hash, error) {
 				hash, _, err := reader.CanonicalHash(workerCtx, tx, number)
 				return hash, err
 			}
 			blockCtx := protocol.NewEVMBlockContext(child, blockHash, engine, accounts.InternAddress(child.Coinbase), config)
-			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, config, vm.Config{NoBAL: true})
+			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, config, vm.Config{NoBAL: true})
 			evm.SetPrecompileGasCap(mempoolWarmupPrecompileGas)
 			gp := protocol.NewGasPool(0, 0)
 
@@ -236,15 +235,14 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					continue
 				}
 				msg.SetCheckNonce(false)
-				ts.Reset()
-				ts.SetNoConflictDetection()
+				ibs.Reset()
 				if txn.IsContractDeploy() {
-					if err := ts.SetNonce(msg.From(), txn.GetNonce(), tracing.NonceChangeUnspecified); err != nil {
+					if err := ibs.SetNonce(msg.From(), txn.GetNonce(), tracing.NonceChangeUnspecified); err != nil {
 						return err
 					}
 				}
 				gp.Reset(child.GasLimit, txn.GetBlobGas())
-				evm.Reset(protocol.NewEVMTxContext(msg), ts)
+				evm.Reset(protocol.NewEVMTxContext(msg), ibs)
 				stop := context.AfterFunc(workerCtx, evm.Cancel)
 				// No engine: its service-transaction check runs a system call that evm.Cancel cannot stop.
 				_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, false, nil)
@@ -254,7 +252,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				if errors.Is(applyErr, protocol.ErrExecPanic) {
 					return applyErr
 				}
-				if err := ts.StateReadError(); err != nil {
+				if err := ibs.StateReadError(); err != nil {
 					return err
 				}
 			}

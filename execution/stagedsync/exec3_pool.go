@@ -10,7 +10,6 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/exec"
-	"github.com/erigontech/erigon/execution/state"
 )
 
 const (
@@ -34,10 +33,9 @@ type poolTask struct {
 	be *blockExecutor
 	tv *exec.TxTask
 
-	next       int
-	prevWrites *state.WriteSet
-	result     *exec.TxResult
-	reruns     int
+	next   int
+	result *exec.TxResult
+	reruns int
 
 	mu            sync.Mutex
 	parked        bool
@@ -82,8 +80,9 @@ type taskPool struct {
 
 // Test hooks; nil in production.
 var (
-	poolOnRoTxOpen func()
-	poolOnRun      func(txIndex, runs int)
+	poolOnRoTxOpen  func()
+	poolOnRun       func(txIndex, runs int)
+	onFinalizeReval func()
 )
 
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
@@ -270,6 +269,10 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	if poolOnRun != nil {
 		poolOnRun(tv.TxIndex, int(tv.Incarnation)+1)
 	}
+	be.cntExec.Add(1)
+	if tv.Incarnation == 0 {
+		be.cntKept.Add(1)
+	}
 	result := wk.w.RunTxTask(pt.tv)
 	// Occupancy accounting sums every incarnation's exec CPU (including aborts);
 	// per-tx stats keep the last successful run.
@@ -294,6 +297,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	// A run that recorded a read dependency is void whatever it returned (a cancelled frame tx returns an error).
 	// A recorded dependency always names a lower tx.
 	if result.Dep >= 0 && result.Dep < tv.TxIndex && !result.Operational {
+		be.cntAbort.Add(1)
 		p.pe.reruns[rerunAbort].Add(1)
 		return pt.rerunAfter(be.taskIndexOf(result.Dep))
 	}
@@ -313,8 +317,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 		p.pe.reruns[rerunError].Add(1)
 		return pt.rerunAfterPredecessor()
 	}
-	be.selfLoopFlush(tv.Version(), result, pt.prevWrites)
-	pt.prevWrites = result.TxOut
+	be.selfLoopFlush(result)
 
 	committed := be.frontier()
 	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)

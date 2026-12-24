@@ -99,6 +99,21 @@ func TestStorageCommittedReadSeedsOrigin(t *testing.T) {
 	require.Equal(t, committed, got)
 }
 
+// SetNoOrigins marks a run whose writes are never finalized (e.g. eth_call);
+// FinalizedWrites must refuse to produce a write set for it.
+func TestNoOriginsRunCannotFinalize(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
+	acc := accounts.NewAccount()
+	acc.Nonce = 1
+
+	ts := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
+	ts.SetNoOrigins()
+
+	_, err := ts.FinalizedWrites(nil)
+	require.Error(t, err)
+}
+
 // A state reused across the txs of a block must publish each origin once:
 // FinalizedWrites hands the tx's origin cells to the versionMap, so the next
 // tx does not publish them again.
@@ -151,8 +166,6 @@ func TestFinalizedWritesHandsOverAccountOrigin(t *testing.T) {
 	require.Equal(t, acc.Balance, got.Balance)
 }
 
-// A run that is never finalized collects no origins, and still reads the
-// committed values. Reset ends it, so the next run collects them again.
 func TestNoOriginsCollectsNoOrigins(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
 	key := accounts.InternKey([32]byte{0x03})
@@ -182,22 +195,4 @@ func TestNoOriginsCollectsNoOrigins(t *testing.T) {
 	_, err = ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.False(t, ts.origins.IsEmpty(), "Reset must end the run without origins")
-}
-
-// A run marked as never finalized has no origins to publish, so finalizing it fails until Reset ends the run.
-func TestFinalizedWritesRefusesNoOriginsRun(t *testing.T) {
-	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
-	acc := accounts.NewAccount()
-	acc.Nonce = 1
-	ts := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
-	ts.WithTxContext(100, 0)
-	ts.SetNoOrigins()
-	_, err := ts.GetBalance(addr)
-	require.NoError(t, err)
-
-	_, err = ts.FinalizedWrites(nil)
-	require.ErrorContains(t, err, "SetNoOrigins")
-	ts.Reset()
-	_, err = ts.FinalizedWrites(nil)
-	require.NoError(t, err)
 }

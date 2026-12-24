@@ -10,7 +10,6 @@
 package stagedsync
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -927,78 +926,6 @@ func TestApplyLoopFlush_InvalidTxWritesAreEstimate(t *testing.T) {
 			"OCC must still see it as a dependency")
 }
 
-func TestFinishApplyLoopPrecedence(t *testing.T) {
-	wrongRoot := failCandidate{err: fmt.Errorf("%w, block=19", ErrWrongTrieRoot), block: 19, blockHash: common.Hash{19}, set: true}
-	execVerdict := failCandidate{err: fmt.Errorf("%w: bad receipt", rules.ErrInvalidBlock), block: 19, blockHash: common.Hash{19}, exec: true, set: true}
-	opErr := errors.New("worker crashed")
-	infraErr := errors.New("commitment db read failed")
-	shutdown := errors.New("shutdown")
-	appliedThrough19 := blockNumberSet(19)
-	complete := blockNumberSet(19, 20)
-
-	tests := []struct {
-		name           string
-		fail           failCandidate
-		cause          error // the context is not cancelled if nil
-		applied        map[uint64]struct{}
-		wantErr        error
-		wantVerdict    bool
-		wantIncomplete bool
-		wantExhausted  *ErrLoopExhausted
-		maxBlockNum    uint64 // 20 if zero
-	}{
-		{name: "wrong root before missing result", fail: wrongRoot, cause: &stopCause{block: 19, kind: stopBadBlock}, applied: appliedThrough19, wantVerdict: true},
-		{name: "wrong root without missing result", fail: wrongRoot, cause: &stopCause{block: 19, kind: stopBadBlock}, applied: complete, wantVerdict: true},
-		{name: "wrong root after the executor reached the last block", fail: wrongRoot, cause: &stopCause{block: 20, kind: stopReachedMax}, applied: appliedThrough19, wantVerdict: true},
-		{name: "operational stop before commit wrong root", fail: wrongRoot, cause: &stopCause{block: 19, kind: stopOperational, err: opErr}, applied: appliedThrough19, wantErr: opErr},
-		{name: "exec verdict before operational stop", fail: execVerdict, cause: &stopCause{block: 19, kind: stopOperational, err: opErr}, applied: appliedThrough19, wantVerdict: true},
-		{name: "commit infrastructure failure before missing result", fail: failCandidate{err: infraErr, block: 19, set: true}, cause: &stopCause{block: 19, kind: stopBadBlock}, applied: appliedThrough19, wantErr: infraErr},
-		{name: "operational stop before missing result", cause: &stopCause{block: 19, kind: stopOperational, err: opErr}, applied: appliedThrough19, wantErr: opErr},
-		{name: "external cancel before missing result", cause: shutdown, applied: appliedThrough19, wantErr: shutdown},
-		{name: "missing result without failure", cause: &stopCause{block: 20, kind: stopReachedMax}, applied: appliedThrough19, wantIncomplete: true},
-		{name: "clean batch end", cause: &stopCause{block: 20, kind: stopReachedMax}, applied: complete},
-		{name: "partial batch end", cause: &stopCause{block: 20, kind: stopMoreWork}, applied: complete, wantExhausted: &ErrLoopExhausted{From: 19, To: 20, Reason: "block batch is full"}, maxBlockNum: 30},
-		{name: "complete range without a stop", applied: complete},
-		{name: "partial range without a stop", applied: complete, wantExhausted: &ErrLoopExhausted{From: 19, To: 20, Reason: "block batch is full"}, maxBlockNum: 30},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			pe := &parallelExecutor{}
-			pe.maxBlockNum = cmp.Or(tt.maxBlockNum, 20)
-			ctx, cancel := context.WithCancelCause(context.Background())
-			defer cancel(nil)
-			if tt.cause != nil {
-				cancel(tt.cause)
-			}
-			lastBlock := uint64(19)
-			if _, ok := tt.applied[20]; ok {
-				lastBlock = 20
-			}
-
-			err := pe.finishApplyLoop(ctx, tt.fail, blockNumberSet(19, 20), tt.applied, 19, lastBlock)
-
-			switch {
-			case tt.wantErr != nil:
-				require.ErrorIs(t, err, tt.wantErr)
-			case tt.wantIncomplete:
-				require.ErrorContains(t, err, "without a blockResult")
-				require.NotErrorIs(t, err, rules.ErrInvalidBlock)
-			default:
-				require.NoError(t, err)
-			}
-			if tt.wantVerdict {
-				require.NotNil(t, pe.verdict)
-				require.Equal(t, uint64(19), pe.verdict.Number)
-				require.Equal(t, tt.fail.blockHash, pe.verdict.Hash)
-				require.ErrorIs(t, pe.verdict.Err, tt.fail.err)
-			} else {
-				require.Nil(t, pe.verdict)
-			}
-			require.Equal(t, tt.wantExhausted, pe.exhausted)
-		})
-	}
-}
-
 // A deliberate stop or cancellation can leave pending blocks. Only an
 // unexplained early exit should report an incomplete batch.
 func TestExecLoopExitCheckDeliberateStop(t *testing.T) {
@@ -1107,5 +1034,92 @@ func TestSendResultOnClosedChannelPanics(t *testing.T) {
 	be := &blockExecutor{consumers: consumers}
 	require.Panics(t, func() {
 		_ = be.sendResult(context.Background(), &blockResult{}, true)
+	})
+}
+
+func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
+	// Simulate the apply loop's exit-branch decision sequence.
+	// (We cannot run the full apply loop in a unit test — requires the
+	// parallel executor + workers + commitment calculator. Instead this
+	// test covers the same decision tree that exec3_parallel.go runs
+	// after the applyResults channel closes.)
+	type result struct {
+		err         error
+		isExhausted bool
+		isRetryable bool
+		isOK        bool
+	}
+
+	run := func(txResultBlocks, appliedBlocks map[uint64]struct{}, sc *stopCause, lastBlockResult, maxBlockNum, startBlockNum uint64) result {
+		// The decision tree (mirroring exec3_parallel.go's applyResults-close
+		// branch in execErr's anonymous func — keep these branches in sync with
+		// the production sequence): missing check → stopCause kind → maxBlock
+		// fallback → ErrLoopExhausted.
+		if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
+			return result{
+				err:         fmt.Errorf("apply loop exited but %d block(s) had tx-results without a blockResult: %v", len(missing), missing),
+				isRetryable: true,
+			}
+		}
+		if sc != nil {
+			switch sc.kind {
+			case stopReachedMax:
+				return result{isOK: true}
+			case stopMoreWork:
+				return result{err: &ErrLoopExhausted{From: startBlockNum, To: lastBlockResult, Reason: "block batch is full"}, isExhausted: true}
+			}
+		}
+		if lastBlockResult >= maxBlockNum {
+			return result{isOK: true}
+		}
+		return result{
+			err:         &ErrLoopExhausted{From: startBlockNum, To: lastBlockResult, Reason: "block batch is full"},
+			isExhausted: true,
+		}
+	}
+
+	mkSet := func(ns ...uint64) map[uint64]struct{} {
+		s := make(map[uint64]struct{}, len(ns))
+		for _, n := range ns {
+			s[n] = struct{}{}
+		}
+		return s
+	}
+
+	t.Run("partial batch, size-limit hit — exhausted (the regression case)", func(t *testing.T) {
+		got := run(mkSet(1, 2, 3, 4, 5), mkSet(1, 2, 3, 4, 5), &stopCause{kind: stopMoreWork}, 5, 200, 1)
+		if !got.isExhausted {
+			t.Fatalf("expected ErrLoopExhausted, got: %+v", got)
+		}
+		if !errors.Is(got.err, &ErrLoopExhausted{}) {
+			t.Errorf("err must wrap *ErrLoopExhausted, got: %v", got.err)
+		}
+	})
+
+	t.Run("full batch, max reached — clean nil", func(t *testing.T) {
+		got := run(mkSet(1, 2, 3), mkSet(1, 2, 3), &stopCause{kind: stopReachedMax}, 3, 3, 1)
+		if !got.isOK {
+			t.Fatalf("expected clean nil, got: %+v", got)
+		}
+	})
+
+	t.Run("incomplete execution mid-batch — retryable, not InvalidBlock", func(t *testing.T) {
+		// Block 3 had tx-results but no blockResult: an incomplete run, not a block
+		// verdict. Forkchoice re-executes (TestForkchoiceRetriesAfterIncompleteExecution);
+		// a genuinely invalid block surfaces its real verdict on the re-run.
+		got := run(mkSet(1, 2, 3), mkSet(1, 2), nil, 2, 5, 1)
+		if !got.isRetryable {
+			t.Fatalf("expected retryable incomplete-execution error, got: %+v", got)
+		}
+		if errors.Is(got.err, &ErrLoopExhausted{}) {
+			t.Errorf("incomplete execution must not be ErrLoopExhausted, got: %v", got.err)
+		}
+	})
+
+	t.Run("partial batch with single block — exhausted", func(t *testing.T) {
+		got := run(mkSet(1), mkSet(1), &stopCause{kind: stopMoreWork}, 1, 200, 1)
+		if !got.isExhausted {
+			t.Fatalf("expected ErrLoopExhausted, got: %+v", got)
+		}
 	})
 }

@@ -1197,7 +1197,7 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 			return result, nil
 		}
 		prevTracer = tracer
-		ts.ResetCall()
+		ts.Reset()
 	}
 }
 

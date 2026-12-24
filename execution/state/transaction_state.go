@@ -113,7 +113,7 @@ func (r *revisions) revertToSnapshot(revid int) revision {
 }
 
 // A revisions slice grown beyond this cap indicates broken push/pop discipline;
-// reset falls back to the inline buf rather than retaining it for the IBS lifetime.
+// reset falls back to the inline buf rather than retaining it for the TransactionState lifetime.
 const maxRetainedRevisionsCap = 2048
 
 type accessOptions struct {
@@ -146,6 +146,14 @@ type TransactionState struct {
 	blockNum uint64
 	logs     logArena
 
+	// ripemdEmptiness memoizes the EIP-161 emptiness verdict for the ripemd160
+	// precompile (0x3), which — unlike other addresses — re-touches on every CALL
+	// (see TouchAccount). A repeat touch does not change ripemd's state, so the
+	// verdict is reused instead of re-reading the account. Invalidated by any
+	// balance write to ripemd; nonce/code writes to a precompile cannot occur.
+	// TODO(PR3): drop once the account read path is zero-alloc and the recompute is free.
+	ripemdEmptiness int8
+
 	txOutput     []byte
 	txOutputFree bool
 
@@ -161,13 +169,15 @@ type TransactionState struct {
 	trace        bool
 	tracingHooks *tracing.Hooks
 	recordAccess bool // gates MarkAddressAccess — enabled in Prepare
+	noOrigins    bool // a run whose writes are never finalized skips origin collection
 
 	// Versioned storage used for parallel tx processing, versions
 	// are maintaned across transactions until they are reset
 	// at the block level.
 	blockState *BlockState
 	writes     WriteSet
-	reads      ReadSet
+	reads      *ReadSet
+
 	// origins collects committed pre-block base cells (at originIndex) that a cold
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
@@ -195,9 +205,7 @@ type TransactionState struct {
 	sdProbe      map[accounts.Address]sdProbeEntry
 	sdProbeEpoch uint64
 
-	noConflictDetection bool
-	noOrigins           bool
-	codeByHash          CodeByHash
+	codeByHash CodeByHash
 
 	revisions revisions
 
@@ -230,8 +238,9 @@ func New(stateReader StateReader) *TransactionState {
 		dep:              UnknownDep,
 	}
 	ts.codeAccess, _ = stateReader.(codeAccessTracker)
+	ts.ensureReads()
 	ts.revisions.init()
-	// The IBS is always versioned: it reads through the version-map view and never
+	// The TransactionState is always versioned: it reads through the version-map view and never
 	// materializes a stateObject. Callers that need a shared block-level map construct
 	// with NewWithVersionMap; the rest get a private empty map.
 	ts.setVersionMap(NewVersionMap(nil))
@@ -241,12 +250,8 @@ func New(stateReader StateReader) *TransactionState {
 }
 
 func NewWithVersionMap(stateReader StateReader, mvhm *VersionMap) *TransactionState {
-	return NewWithBlockState(stateReader, &BlockState{VersionMap: mvhm})
-}
-
-func NewWithBlockState(stateReader StateReader, bs *BlockState) *TransactionState {
 	ts := New(stateReader)
-	ts.setBlockState(bs)
+	ts.setVersionMap(mvhm)
 	return ts
 }
 
@@ -257,12 +262,9 @@ func NewVersionedBlock(stateReader StateReader) *TransactionState {
 	return New(stateReader)
 }
 
-// NewVersionedCall is NewVersionedBlock for a single call, with cross-tx conflict
-// detection off.
+// NewVersionedCall is NewVersionedBlock for a single call.
 func NewVersionedCall(stateReader StateReader) *TransactionState {
-	ts := NewVersionedBlock(stateReader)
-	ts.SetNoConflictDetection()
-	return ts
+	return NewVersionedBlock(stateReader)
 }
 
 func (ts *TransactionState) ReadDuration() time.Duration {
@@ -297,21 +299,17 @@ func (ts *TransactionState) CodeReadCount() int64 {
 	return ts.codeReadCount
 }
 
-// setVersionMap binds the IBS to a non-nil version map at construction. The IBS always
+// setVersionMap binds the TransactionState to a non-nil version map at construction. The TransactionState always
 // reads and writes through a version map; a nil map is an invariant violation, not a state.
 func (ts *TransactionState) setVersionMap(versionMap *VersionMap) {
-	ts.setBlockState(&BlockState{VersionMap: versionMap})
-}
-
-func (ts *TransactionState) setBlockState(bs *BlockState) {
-	if bs == nil || bs.VersionMap == nil {
+	if versionMap == nil {
 		panic("TransactionState requires a non-nil version map")
 	}
-	ts.blockState = bs
+	ts.blockState = &BlockState{VersionMap: versionMap}
 }
 
 // StateReader returns the committed-base reader. The parallel executor uses it to
-// retune a per-task overlay (PrevBlockReader.SetBlock) without rebuilding the IBS.
+// retune a per-task overlay (PrevBlockReader.SetBlock) without rebuilding the TransactionState.
 func (ts *TransactionState) StateReader() StateReader {
 	return ts.stateReader
 }
@@ -341,29 +339,41 @@ func (ts *TransactionState) hasWrite(addr accounts.Address, path AccountPath, ke
 
 // Reset clears out all ephemeral state objects from the state db, but keeps
 // the underlying state trie to avoid reloading data for the next operations.
+// It binds a fresh empty version map so the state is immediately reusable
+// standalone; the pooled path (resetForPool) skips that bind, since every
+// acquire rebinds the block's shared store anyway.
 func (ts *TransactionState) Reset() {
+	ts.resetFields()
+	ts.setVersionMap(NewVersionMap(nil))
+}
+
+// resetFields clears every per-run field except the block store binding, which
+// the caller sets: Reset binds a fresh map, resetForPool nils it for the next
+// acquire to overwrite.
+func (ts *TransactionState) resetFields() {
 	ts.lastCode = accounts.Code{}
 	ts.logs.reset()
 	ts.clearJournalAndRefund()
 	ts.txIndex = 0
+	ts.ripemdEmptiness = ripemdEmptinessUnknown
 	ts.sdProbeEpoch++
 	ts.accessList.Reset()
-	ts.ClearTransientStorage()
-	ts.setVersionMap(NewVersionMap(nil))
-	ts.noConflictDetection = false
-	ts.noOrigins = false
+	clear(ts.transientStorage)
 	ts.codeByHash = nil
 	clear(ts.committedBase)
-	// Read side rebinds to a fresh empty set: Reads() at end of
-	// tx hands the per-path maps to result.TxIn, so rebinding leaves the
-	// handed-over maps intact while the next tx lazily reallocs.
-	ts.reads = ReadSet{}
+	// Read side: rebind to a fresh read-set and relinquish the old reference. The old set
+	// is either owned by the task slot (executor path, recycled once the block is applied)
+	// or unshared (standalone/pool reuse, dropped); either way clearing it in place would
+	// be wrong, so Reset never clears — it rebinds. resetForPool may override to reuse the
+	// old set when it knows it wasn't handed out (the call path).
+	ts.reads = AcquireReadSet()
 	// Write side: Writes() returns Cloned snapshots, so the
 	// originals in ts.writes are no longer referenced after the
 	// boundary call, so recycle can take every VW back.
 	ts.writes.recycle()
 	ts.origins.ReleaseAndReset()
 	ts.recordAccess = false
+	ts.noOrigins = false
 	ts.accountReadDuration = 0
 	ts.accountReadCount = 0
 	ts.storageReadDuration = 0
@@ -403,7 +413,7 @@ type statePool interface {
 
 var tsPool statePool = &sync.Pool{}
 
-// NewPooled is New over an TransactionState reused from an earlier call, whose
+// NewPooled is New over a TransactionState reused from an earlier call, whose
 // maps keep their capacity. Release it with ReleasePooled.
 func NewPooled(stateReader StateReader) *TransactionState {
 	ts, ok := tsPool.Get().(*TransactionState)
@@ -412,12 +422,14 @@ func NewPooled(stateReader StateReader) *TransactionState {
 	}
 	ts.stateReader = stateReader
 	ts.codeAccess, _ = stateReader.(codeAccessTracker)
+	ts.setVersionMap(NewVersionMap(nil))
+	ts.ensureReads()
+	// A pooled state is reset to (0, 0); resetForPool cleared its probe cache.
 	return ts
 }
 
-// ReleasePooled hands ts to the next NewPooled or AcquireExec, keeping its read-set
-// maps, or closes it when it grew too large to keep. Use it only when ts.reads never
-// escapes the state.
+// ReleasePooled hands ts to the next NewPooled, or closes it when it grew too
+// large to keep.
 func ReleasePooled(ts *TransactionState) {
 	if ts.journal == nil { // closed
 		return
@@ -430,11 +442,14 @@ func ReleasePooled(ts *TransactionState) {
 }
 
 // AcquireExec returns a pooled state constructed for one transaction's execution on the
-// parallel path (conflict detection on, unlike NewPooled), bound to the block's shared
+// parallel path, bound to the block's shared
 // store bs (a private empty store when bs is nil) and to the transaction's (blockNum,
 // txIndex) context. Release it with ReleaseExec once the result's reads/writes are
-// extracted, or with ReleasePooled when its reads never escape.
+// extracted.
 func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txIndex int) *TransactionState {
+	if bs == nil {
+		bs = NewBlockState(nil)
+	}
 	ts, ok := tsPool.Get().(*TransactionState)
 	if !ok {
 		ts = New(stateReader)
@@ -442,10 +457,9 @@ func AcquireExec(stateReader StateReader, bs *BlockState, blockNum uint64, txInd
 		ts.stateReader = stateReader
 		ts.codeAccess, _ = stateReader.(codeAccessTracker)
 	}
-	ts.WithTxContext(blockNum, txIndex)
-	if bs != nil {
-		ts.blockState = bs
-	}
+	ts.blockNum, ts.txIndex = blockNum, txIndex
+	ts.blockState = bs
+	ts.ensureReads()
 	return ts
 }
 
@@ -470,21 +484,26 @@ const maxPooledEntries = 16 * 1024
 // resetForPool clears everything one call left and reports whether ts is
 // small enough to pool.
 func (ts *TransactionState) resetForPool(reuseReads bool) bool {
-	reads := ts.reads
-	poolable := ts.accessList.entries()+reads.pinned() <= maxPooledEntries
-	ts.Reset()
+	reads := ts.reads // *ReadSet; nil once Reads() transferred it to the result
+	readEntries := 0
+	if reads != nil {
+		readEntries = reads.entries()
+	}
+	poolable := ts.accessList.entries()+readEntries <= maxPooledEntries
+	ts.resetFields()
+	// Skip Reset's fresh version-map bind: the next AcquireExec/NewPooled rebinds
+	// the block store before use, so allocating one here is pure waste.
+	ts.blockState = nil
 	if !poolable {
 		return false
 	}
-	// An eth_call never hands its read set out, so the maps keep their capacity
-	// instead of the empty set Reset installs. An executor run's reads escape into
-	// result.TxIn, so Reset's fresh empty set hands them over and this is skipped.
-	if reuseReads {
-		// Skipped after ResetCallIO, which already cleared and pruned the maps.
-		if reads.entries() > 0 {
-			reads.clearForReuse()
-		}
-		reads.access = nil
+	// A call path never hands its read set out, so keep the OLD component and its capacity
+	// for this pooled TS's next run (dropping the fresh one Reset just bound). An executor
+	// run's read-set escaped into the result/slot and is recycled once the block is applied,
+	// so there we keep Reset's fresh set.
+	if reuseReads && reads != nil {
+		RecycleReadSet(ts.reads)
+		reads.clearForReuse()
 		ts.reads = reads
 	}
 	// Reset only bumps the probe epoch; a pooled ts would collect every
@@ -500,16 +519,9 @@ func (ts *TransactionState) resetForPool(reuseReads bool) bool {
 	return true
 }
 
-// SetNoConflictDetection marks an execution that neither ValidateVersion checks
-// nor a block access list is built from, such as eth_call. CreateAccount's
-// balance read serves both, so skipping it needs both to be absent. Reset
-// clears it.
-func (ts *TransactionState) SetNoConflictDetection() { ts.noConflictDetection = true }
-
-// SetNoOrigins marks a run whose writes are never finalized, such as the
-// message of eth_call: only FinalizedWrites publishes the origins cold reads
-// collect, so they are not collected, and FinalizedWrites refuses such a run.
-// Reset clears it.
+// SetNoOrigins marks a run whose writes are never finalized, such as the message of
+// eth_call: only FinalizedWrites publishes the origins cold reads collect, so they are
+// not collected. Reset clears it.
 func (ts *TransactionState) SetNoOrigins() { ts.noOrigins = true }
 
 func (ts *TransactionState) SetCodeByHash(c CodeByHash) { ts.codeByHash = c }
@@ -627,8 +639,8 @@ func (ts *TransactionState) LogsSince(first int) types.Logs {
 	return logs.Copy()
 }
 
-// Logs returns the block's aggregated logs, followed by the logs of a transaction that
-// EndTransaction has not folded yet.
+// Logs returns the block's logs: the per-transaction logs already folded into the block
+// aggregate, plus the current transaction's logs not yet folded in.
 func (ts *TransactionState) Logs() types.Logs {
 	folded := ts.blockState.receipts.Logs()
 	unfolded := ts.logs.entries[ts.logs.folded:]
@@ -638,6 +650,7 @@ func (ts *TransactionState) Logs() types.Logs {
 	return slices.Concat(folded, unfolded)
 }
 
+// LogsRlpHash is rlpHash of the block's Logs (folded aggregate plus the current tx's unfolded logs).
 func (ts *TransactionState) LogsRlpHash() common.Hash { return types.RlpHashLogs(ts.Logs()) }
 
 // AddRefund adds gas to the refund counter
@@ -698,10 +711,10 @@ func (ts *TransactionState) Empty(addr accounts.Address) (empty bool, err error)
 		if source == ReadSetRead {
 			return true, nil
 		}
-		// accountBase already recorded the AddressPath read with Val=nil.
+		// accountBase already recorded the ValuesPath read with Val=nil.
 		// Overwriting it with a non-nil empty account would make downstream reads
 		// treat the account as existing, skipping create and its
-		// AddressPath write that OCC needs.
+		// ValuesPath write that OCC needs.
 		// The empty verdict depends on the balance being zero; record that balance
 		// read anchored on the destruct so a later funding write invalidates this
 		// reader. The destruct records a balance-clear write at this version (real
@@ -713,7 +726,7 @@ func (ts *TransactionState) Empty(addr accounts.Address) (empty bool, err error)
 		_, seen := ts.reads.GetBalance(addr)
 		if destructed, sdRes, ok := ts.readSelfDestructMemo(addr); !seen && ok && sdRes.resolved() && destructed {
 			ts.reads.SetBalance(addr, VersionedRead[uint256.Int]{
-				ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}, internal: true},
+				ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}, internal: true, wiped: true},
 			})
 		}
 		return true, nil
@@ -731,44 +744,49 @@ func (ts *TransactionState) Empty(addr accounts.Address) (empty bool, err error)
 	return ts.emptyFromFields(addr, account)
 }
 
-// emptyFromFields computes the EIP-161 emptiness verdict for an
-// account that accountBase resolved as existing, reading the current
-// balance/nonce/codeHash per-field (short-circuiting on the first non-empty
-// field) instead of reconstructing the whole account. The per-field refresh
-// reads apply the same self-destruct gate as the whole-account path.
 // emptyFromWarmReads answers Empty from reads this attempt already recorded, so that a
-// repeat Empty looks each one up once. ok is false when the full path must decide: addr
-// has an own write, a read is missing, or the account read found no account (a field cell
-// can exist with no account record, so a recorded balance does not prove existence).
+// repeat Empty looks each one up once. One recorded non-empty field decides. ok is false
+// when the full path must decide: addr has an own write, a read is missing and no recorded
+// field is non-empty, or the account read found no account (a field cell can exist with no
+// account record, so a recorded balance does not prove existence).
 func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok bool) {
 	if !ts.warmReadable(addr) {
 		return false, false
 	}
-	account, ok := ts.reads.GetAddress(addr)
+	account, ok := ts.reads.GetAccountValues(addr)
 	if !ok || !warmSource(account.Source) || account.Val == nil || account.Val.IsNil() {
 		return false, false
 	}
-	balance, ok := ts.reads.GetBalance(addr)
-	if !ok || !warmSource(balance.Source) {
-		return false, false
-	}
-	if !balance.Val.IsZero() {
+	balance, hasBalance := ts.reads.GetBalance(addr)
+	hasBalance = hasBalance && warmSource(balance.Source)
+	if hasBalance && !balance.Val.IsZero() {
 		return false, true
 	}
-	nonce, ok := ts.reads.GetNonce(addr)
-	if !ok || !warmSource(nonce.Source) {
-		return false, false
-	}
-	if nonce.Val != 0 {
+	nonce, hasNonce := ts.reads.GetNonce(addr)
+	hasNonce = hasNonce && warmSource(nonce.Source)
+	if hasNonce && nonce.Val != 0 {
 		return false, true
 	}
-	codeHash, ok := ts.reads.GetCodeHash(addr)
-	if !ok || !warmSource(codeHash.Source) {
+	codeHash, hasCodeHash := ts.warmCodeHash(addr)
+	if hasCodeHash && !codeHash.Val.IsEmpty() {
+		return false, true
+	}
+	if !hasBalance || !hasNonce || !hasCodeHash {
 		return false, false
 	}
 	return codeHash.Val == accounts.EmptyCodeHash, true
 }
 
+func (ts *TransactionState) warmCodeHash(addr accounts.Address) (VersionedRead[accounts.CodeHash], bool) {
+	codeHash, ok := ts.reads.GetCodeHash(addr)
+	return codeHash, ok && warmSource(codeHash.Source)
+}
+
+// emptyFromFields computes the EIP-161 emptiness verdict for an
+// account that accountBase resolved as existing, reading the current
+// balance/nonce/codeHash per-field (short-circuiting on the first non-empty
+// field) instead of reconstructing the whole account. The per-field refresh
+// reads apply the same self-destruct gate as the whole-account path.
 func (ts *TransactionState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
 	balance, _, _, err := refreshBalance(ts, addr, account.Balance)
 	if err != nil {
@@ -800,7 +818,9 @@ func (ts *TransactionState) GetBalance(addr accounts.Address) (uint256.Int, erro
 
 func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool, error) {
 	balance, source, _, err := readBalance(ts, addr)
-
+	if err != nil {
+		return uint256.Int{}, false, err
+	}
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) GetBalance %x: %s\n", ts.blockNum, ts.txIndex, ts.version, addr, balance.String())
 	}
@@ -1012,7 +1032,7 @@ func (ts *TransactionState) ReadVersion(addr accounts.Address, path AccountPath,
 }
 
 // writeBalance records a balance change on the versionMap write-set and the journal.
-// An absent account (base == nil) is created via create, which records the AddressPath
+// An absent account (base == nil) is created via create, which records the ValuesPath
 // write OCC needs; the create path never reads balance, so its journal prev is the fresh
 // account's zero. A live account — including one with an in-block lifecycle event such as
 // a SELFDESTRUCT — keeps its record and journals its own balance, read from the caller
@@ -1074,6 +1094,12 @@ func (ts *TransactionState) AddBalance(addr accounts.Address, amount uint256.Int
 
 // TouchAccount materializes an empty account and records the zero-balance touch
 // needed for state clearing and trie consistency.
+const (
+	ripemdEmptinessUnknown int8 = iota
+	ripemdEmptinessEmpty
+	ripemdEmptinessNotEmpty
+)
+
 func (ts *TransactionState) TouchAccount(addr accounts.Address) error {
 	// An own balance write settles the touch: zero already is the touch, non-zero is a non-empty account.
 	if addr != ripemd {
@@ -1081,24 +1107,35 @@ func (ts *TransactionState) TouchAccount(addr accounts.Address) error {
 			return nil
 		}
 	}
-	// The touch only depends on emptiness. For an existing account compute it
-	// from field reads without reconstructing the account.
-	account, _, _, err := ts.accountBase(addr, true)
-	if err != nil {
-		return err
-	}
-	if account != nil {
-		empty, err := ts.emptyFromFields(addr, account)
-		if err != nil {
-			return err
-		}
-		if !empty {
+	// ripemd re-touches on every CALL (above exclusion), so a memoized verdict lets a
+	// repeat touch skip the account read; TODO(PR3) remove once that read is zero-alloc.
+	if addr == ripemd && ts.ripemdEmptiness != ripemdEmptinessUnknown {
+		if ts.ripemdEmptiness == ripemdEmptinessNotEmpty {
 			return nil
 		}
 	} else {
-		// Absent or destroyed-no-revival: (re)create as empty and touch, recording
-		// the AddressPath write for OCC create detection. A fresh account is empty.
-		ts.create(addr, false)
+		// The touch only depends on emptiness. For an existing account compute it
+		// from field reads without reconstructing the account.
+		account, _, _, err := ts.accountBase(addr, true)
+		if err != nil {
+			return err
+		}
+		if account != nil {
+			empty, err := ts.emptyFromFields(addr, account)
+			if err != nil {
+				return err
+			}
+			if !empty {
+				if addr == ripemd {
+					ts.ripemdEmptiness = ripemdEmptinessNotEmpty
+				}
+				return nil
+			}
+		} else {
+			// Absent or destroyed-no-revival: (re)create as empty and touch, recording
+			// the ValuesPath write for OCC create detection. A fresh account is empty.
+			ts.create(addr, false)
+		}
 	}
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) Touch %x\n", ts.blockNum, ts.txIndex, ts.version, addr)
@@ -1112,6 +1149,11 @@ func (ts *TransactionState) TouchAccount(addr accounts.Address) error {
 	}
 	ts.recordWriteBalance(addr, uint256.Int{})
 	ts.journal.touchAccount(addr, !had, prev)
+	if addr == ripemd {
+		// recordWriteBalance above invalidated the memo; this touch left ripemd empty,
+		// so re-cache that verdict for the next touch.
+		ts.ripemdEmptiness = ripemdEmptinessEmpty
+	}
 	return nil
 }
 
@@ -1179,20 +1221,20 @@ func (ts *TransactionState) eip8246PreservedAccount(addr accounts.Address) (*acc
 // version map (a destruct with no revival). That verdict is final for the tx: the
 // committed record must not revive it, and validation catches a later re-creation.
 func (ts *TransactionState) readAbsentFromMap(addr accounts.Address) bool {
-	tr, ok := ts.reads.GetAddress(addr)
+	tr, ok := ts.reads.GetAccountValues(addr)
 	return ok && tr.Source == MapRead && (tr.Val == nil || tr.Val.Account() == nil)
 }
 
 // readAbsentFromCommitted reports whether this tx already read addr as absent from the committed state.
 func (ts *TransactionState) readAbsentFromCommitted(addr accounts.Address) bool {
-	tr, ok := ts.reads.GetAddress(addr)
+	tr, ok := ts.reads.GetAccountValues(addr)
 	return ok && tr.Source == StorageRead && (tr.Val == nil || tr.Val.Account() == nil)
 }
 
 // readAbsent is like readAbsentFromMap, but also counts an absence read from the committed state:
 // the base reader can serve a lower tx's creation later in the attempt.
 func (ts *TransactionState) readAbsent(addr accounts.Address) bool {
-	tr, ok := ts.reads.GetAddress(addr)
+	tr, ok := ts.reads.GetAccountValues(addr)
 	return ok && (tr.Val == nil || tr.Val.Account() == nil)
 }
 
@@ -1203,14 +1245,14 @@ func (ts *TransactionState) absenceIsFinal(addr accounts.Address) bool {
 	if !ts.readAbsentFromMap(addr) {
 		return false
 	}
-	tr, _ := ts.reads.GetAddress(addr)
+	tr, _ := ts.reads.GetAccountValues(addr)
 	return !ts.blockState.destructKeptBalance(addr, tr.Version.TxIndex)
 }
 
-// accountBase resolves account existence via the AddressPath read (and
+// accountBase resolves account existence via the ValuesPath read (and
 // storage fallback), applying the self-destruct/revival gate, but does NOT
 // overlay the per-field versionMap cells. It returns nil when the account is
-// absent or was destroyed with no revival. The AddressPath read it performs
+// absent or was destroyed with no revival. The ValuesPath read it performs
 // records the nil-read that OCC uses to detect create/absent conflicts.
 func (ts *TransactionState) accountBase(addr accounts.Address, readStorage bool) (*accounts.Account, ReadSource, Version, error) {
 	readAccount, source, version, err := readAccount(ts, addr)
@@ -1219,7 +1261,7 @@ func (ts *TransactionState) accountBase(addr accounts.Address, readStorage bool)
 	}
 
 	// A prior tx's balance-preserving SELFDESTRUCT (EIP-8246) keeps the account
-	// alive (balance kept, code/nonce cleared); AddressPath reads zero under SD, so
+	// alive (balance kept, code/nonce cleared); ValuesPath reads zero under SD, so
 	// reconstruct the surviving account from the version map here, covering both
 	// committed and in-block-created accounts — unless a later tx re-created it.
 	// Branch-agnostic: a burn stamps the balance ValueDeleted, so the
@@ -1242,11 +1284,11 @@ func (ts *TransactionState) accountBase(addr accounts.Address, readStorage bool)
 		}
 		if ok && sdRes.resolved() && destructed {
 			destructTxIndex := sdRes.DepIdx()
-			// Only a genuine re-creation (a later CreateAccount writing AddressPath)
+			// Only a genuine re-creation (a later CreateAccount writing ValuesPath)
 			// skips reconstruction. Later Balance/Nonce/CodeHash writes are updates
 			// to the still-preserved account, not a revival.
 			revived := false
-			if hi, ok := ts.blockState.LatestTxIndex(addr, AddressPath, accounts.NilKey, ts.txIndex-1); ok && hi > destructTxIndex {
+			if hi, ok := ts.blockState.LatestTxIndex(addr, ValuesPath, accounts.NilKey, ts.txIndex-1); ok && hi > destructTxIndex {
 				// The re-creation may have been flushed after the read above. If the
 				// re-read finds no account either and this tx has no final absence of it,
 				// the re-creation was withdrawn, or this tx read the account before the
@@ -1269,11 +1311,11 @@ func (ts *TransactionState) accountBase(addr accounts.Address, readStorage bool)
 				// estimate again, so the committed record must not revive the account, here or
 				// in a later load of it. Only a re-creation by the destroying tx itself is left to
 				// the committed reader.
-				_, res, _ := ts.blockState.ReadAddress(addr, destructTxIndex+1)
+				_, res, _ := ts.blockState.ReadAccountValues(addr, destructTxIndex+1)
 				if res.DepIdx() != destructTxIndex || res.accSource() == AccountFromBAL {
 					destructVersion := sdRes.Version()
-					if _, ok := ts.reads.GetAddress(addr); !ok {
-						ts.reads.SetAddress(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: destructVersion}})
+					if _, ok := ts.reads.GetAccountValues(addr); !ok {
+						ts.reads.SetAccountValues(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: destructVersion}})
 					}
 					return nil, MapRead, destructVersion, nil
 				}
@@ -1316,9 +1358,9 @@ func (ts *TransactionState) accountBase(addr accounts.Address, readStorage bool)
 			if recreation.Status() == MVReadResultDependency {
 				ts.recordDep(recreation.DepIdx())
 			}
-			if _, ok := ts.reads.GetAddress(addr); !ok {
+			if _, ok := ts.reads.GetAccountValues(addr); !ok {
 				acc := *readAccount
-				ts.reads.SetAddress(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: recreation.Version()}, Val: NewAccountView(&acc)})
+				ts.reads.SetAccountValues(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead, Version: recreation.Version()}, Val: NewAccountView(&acc)})
 			}
 		}
 	}
@@ -1455,8 +1497,7 @@ func printCode(c []byte) (int, string) {
 	return lenc, fmt.Sprintf("%x...", c)
 }
 
-// SetCode may retain the bytecode slice. The caller must leave it unchanged
-// after the call, even if the write is reverted or the state is reset.
+// SetCode keeps code, also after a revert or Reset: the caller must not modify it afterwards.
 //
 // DESCRIBED: docs/programmers_guide/guide.md#code-hash
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
@@ -1472,8 +1513,8 @@ func (ts *TransactionState) SetCode(addr accounts.Address, code []byte, reason t
 		canonical = accounts.NewCode(code)
 		ts.lastCode = canonical
 	}
-	// A live account this tx created: no own self-destruct, and createObject wrote its AddressPath.
-	if !ts.warmReadable(addr) && ts.hasWrite(addr, AddressPath, accounts.NilKey) && !ts.accountLifecycle(addr) {
+	// A live account this tx created: no own self-destruct, and createObject wrote its ValuesPath.
+	if !ts.warmReadable(addr) && ts.hasWrite(addr, ValuesPath, accounts.NilKey) && !ts.accountLifecycle(addr) {
 		return ts.setCreatedCode(addr, canonical, reason)
 	}
 	return ts.writeCode(addr, canonical, reason)
@@ -1519,8 +1560,8 @@ func (ts *TransactionState) CommitPendingDelegations() error {
 	return nil
 }
 
-// writeCodeCells keeps the transaction's bytecode, hash, and size writes together.
-// When unchanged is true it removes all three so later reads see the underlying state.
+// writeCodeCells records code as this tx's Code, CodeHash and CodeSize writes, or
+// drops those writes when the code is unchanged.
 func (ts *TransactionState) writeCodeCells(addr accounts.Address, code accounts.Code, unchanged bool) {
 	if unchanged {
 		ts.writes.DelCode(addr)
@@ -1582,7 +1623,7 @@ func (ts *TransactionState) setCreatedCode(addr accounts.Address, code accounts.
 }
 
 // getOrCreate ensures addr has a record — creating one when the version map has
-// none — and reports whether this tx created it (its own AddressPath write, from the
+// none — and reports whether this tx created it (its own ValuesPath write, from the
 // create here or an earlier op in this tx).
 func (ts *TransactionState) getOrCreate(addr accounts.Address) (created bool, err error) {
 	base, _, _, err := ts.accountBase(addr, false)
@@ -1592,7 +1633,7 @@ func (ts *TransactionState) getOrCreate(addr accounts.Address) (created bool, er
 	if base == nil {
 		ts.create(addr, false)
 	}
-	_, created = ts.writes.GetAddress(addr)
+	_, created = ts.writes.GetAccountValues(addr)
 	return created, nil
 }
 
@@ -1600,9 +1641,9 @@ func (ts *TransactionState) getOrCreate(addr accounts.Address) (created bool, er
 // warm or lifecycle account). An absent account is created first, which makes the
 // pre-write code empty and disables the net-zero check.
 func (ts *TransactionState) writeCode(addr accounts.Address, code accounts.Code, reason tracing.CodeChangeReason) error {
-	// createdThisTx is the own AddressPath write (from the create here or an earlier
+	// createdThisTx is the own ValuesPath write (from the create here or an earlier
 	// op in this tx, e.g. create→SELFDESTRUCT), not base == nil: the create's own
-	// AddressPath write already makes base non-nil.
+	// ValuesPath write already makes base non-nil.
 	createdThisTx, err := ts.getOrCreate(addr)
 	if err != nil {
 		return err
@@ -1627,11 +1668,15 @@ func (ts *TransactionState) writeCode(addr accounts.Address, code accounts.Code,
 	if seed.Hash == code.Hash && bytes.Equal(seed.Bytes, code.Bytes) {
 		return nil
 	}
-	// The code hash cell can lag an earlier write in this transaction.
-	// A revert must restore the hash paired with the previous bytecode.
+	// Pass seed.Hash (the actual previous code's hash), not baseCodeHash (the
+	// CodeHashPath cell, which can lag this tx's own Code write), so a revert restores
+	// exactly what the materialized path restored.
 	ts.journalCodeChange(addr, seed, code, reason)
-	// Returning to the code hash at transaction start cancels the transaction's code writes.
-	// For an account created in this transaction, that earlier hash predates its creation.
+	// Skip when the new code matches either the value seen by this SetCode call
+	// (revert to in-tx base) or the pre-tx original (cumulative net-zero, e.g. an
+	// EIP-7702 delegate-then-reset in the same tx). The net-zero case is disabled
+	// for an account this tx created — its origHash is a pre-creation snapshot, not a
+	// value the tx reverts to.
 	matchesOriginal := !createdThisTx && code.Hash == origHash
 	unchanged := code.Hash == baseCodeHash || matchesOriginal
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
@@ -1716,12 +1761,6 @@ func (ts *TransactionState) SetStorage(addr accounts.Address, storage Storage) e
 	if _, err := ts.getOrCreate(addr); err != nil {
 		return err
 	}
-	incarnation, err := ts.GetIncarnation(addr)
-	if err != nil {
-		return err
-	}
-	// An incarnation cell wipes storage and code for later transactions: a slot
-	// or code without a newer cell reads as empty, so the code is written again.
 	code, err := ts.getCode(addr)
 	if err != nil {
 		return err
@@ -1729,8 +1768,11 @@ func (ts *TransactionState) SetStorage(addr accounts.Address, storage Storage) e
 	if code.Len() > 0 {
 		ts.writeCodeCells(addr, code, false)
 	}
-	ts.recordWriteIncarnation(addr, incarnation)
-	// The incarnation cell does not hide a slot cell of an earlier transaction.
+	// The own-createContract cell gives the account fresh storage and code: a slot or
+	// code without a newer cell reads empty, so the code is written again above. This is
+	// the folded-lifecycle form of the incarnation-cell wipe.
+	ts.recordWriteCreateContract(addr, true)
+	// The createContract cell does not hide a slot cell of an earlier transaction.
 	for _, key := range ts.blockState.StorageKeys(addr) {
 		prev, _, _ := ts.blockState.ReadStorage(addr, key, ts.txIndex)
 		ts.recordWriteStorage(addr, key, uint256.Int{}, prev)
@@ -1739,29 +1781,6 @@ func (ts *TransactionState) SetStorage(addr accounts.Address, storage Storage) e
 		prev, _, _ := ts.blockState.ReadStorage(addr, key, ts.txIndex)
 		ts.recordWriteStorage(addr, key, value, prev)
 	}
-	return nil
-}
-
-// StorageWrites returns a copy of the storage writes this tx recorded for addr.
-func (ts *TransactionState) StorageWrites(addr accounts.Address) Storage {
-	slots := ts.writes.storage[addr]
-	storage := make(Storage, len(slots))
-	for key, vw := range slots {
-		storage[key] = vw.Val
-	}
-	return storage
-}
-
-// SetIncarnation sets incarnation for account if account exists
-func (ts *TransactionState) SetIncarnation(addr accounts.Address, incarnation uint64) error {
-	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
-		fmt.Printf("%d (%d.%d) SetIncarnation %x, %d\n", ts.blockNum, ts.txIndex, ts.version, addr, incarnation)
-	}
-
-	if _, err := ts.getOrCreate(addr); err != nil {
-		return err
-	}
-	ts.recordWriteIncarnation(addr, incarnation)
 	return nil
 }
 
@@ -1775,10 +1794,20 @@ func (ts *TransactionState) GetIncarnation(addr accounts.Address) (uint64, error
 	return incarnation, err
 }
 
-// Selfdestruct marks the account's code, storage and nonce for removal at
-// transaction finalization. If preserveBalance is false, it also clears the
-// balance immediately. Otherwise, the balance is preserved (EIP-8246), and
-// finalization removes the account only if it is empty.
+// StorageWrites returns a copy of the storage writes this tx recorded for addr.
+func (ts *TransactionState) StorageWrites(addr accounts.Address) Storage {
+	slots := ts.writes.storage[addr]
+	storage := make(Storage, len(slots))
+	for key, vw := range slots {
+		storage[key] = vw.Val
+	}
+	return storage
+}
+
+// Selfdestruct marks the given account as suicided. When preserveBalance is
+// false the account balance is burned (pre-EIP-6780/6780 behaviour); when true
+// the balance is left untouched (EIP-8246) and only cleared at finalization if
+// the account ends up empty.
 func (ts *TransactionState) Selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SelfDestruct %x\n", ts.blockNum, ts.txIndex, ts.version, addr)
@@ -1790,9 +1819,8 @@ func (ts *TransactionState) Selfdestruct(addr accounts.Address, preserveBalance 
 func (ts *TransactionState) selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
 	sdW, hadSD := ts.writes.GetSelfDestruct(addr)
 	balW, hadBalance := ts.writes.GetBalance(addr)
-	incW, hadIncarnation := ts.writes.GetIncarnation(addr)
 	// Destructed earlier in this tx and sent nothing since: every cell below already holds its value.
-	if !preserveBalance && hadSD && sdW.Val && hadBalance && balW.Val.IsZero() && hadIncarnation {
+	if !preserveBalance && hadSD && sdW.Val && hadBalance && balW.Val.IsZero() {
 		return true, nil
 	}
 	base, _, _, err := ts.accountBase(addr, true)
@@ -1807,27 +1835,20 @@ func (ts *TransactionState) selfdestruct(addr accounts.Address, preserveBalance 
 
 	prev := hadSD && sdW.Val
 	prevBalance := base.Balance
-	// Capture the pre-destruct versioned incarnation/balance writes, which the
-	// self-destruct clears below, so a revert restores them rather than the
-	// cleared value.
-	var prevIncarnation uint64
-	if hadIncarnation {
-		prevIncarnation = incW.Val
-	}
+	// Capture the pre-destruct versioned balance write, which the self-destruct
+	// clears below, so a revert restores it rather than the cleared value.
 	if hadBalance {
 		prevBalance = balW.Val
 	}
 	ts.journal.selfdestructChange(addr, prev, prevBalance,
 		!ts.hasWrite(addr, SelfDestructPath, accounts.NilKey),
-		hadIncarnation, prevIncarnation, hadBalance, hadBalance && balW.Deletes())
+		hadBalance, hadBalance && balW.Deletes())
 
 	if !preserveBalance && ts.tracingHooks != nil && ts.tracingHooks.OnBalanceChange != nil && !prevBalance.IsZero() {
 		ts.tracingHooks.OnBalanceChange(addr, prevBalance, zeroBalance, tracing.BalanceDecreaseSelfdestruct)
 	}
 
 	ts.recordWriteSelfDestruct(addr, true)
-	// A later revival or re-creation starts from incarnation 0, as in serial.
-	ts.recordWriteIncarnation(addr, 0)
 	// Stamp the balance with the branch-agnostic delete/preserve instruction. A
 	// balance-preserving destruct (EIP-8246) keeps the account alive — even at zero
 	// balance, so a later same-tx credit still lands on an existing account and
@@ -1900,7 +1921,7 @@ func (ts *TransactionState) create(addr accounts.Address, hadPrevious bool) {
 	}
 	prevWrites := ts.writes.snapshotCreateFields(addr)
 	ts.journal.resetObjectChange(addr, prevWrites)
-	ts.recordWriteAddress(addr, &account)
+	ts.recordWriteAccountValues(addr, &account)
 	ts.recordWriteCodeHash(addr, account.CodeHash)
 	ts.recordWriteNonce(addr, account.Nonce)
 }
@@ -1914,7 +1935,7 @@ func (ts *TransactionState) create(addr accounts.Address, hadPrevious bool) {
 // nonce 0, so the write is not needed, and a write that depended on such a cell would
 // rest on a read the tx does not record.
 func (ts *TransactionState) recordCreateCells(addr accounts.Address, account *accounts.Account) {
-	ts.recordWriteAddress(addr, account)
+	ts.recordWriteAccountValues(addr, account)
 	ts.recordWriteCodeHash(addr, account.CodeHash)
 	ts.recordWriteBalance(addr, account.Balance)
 }
@@ -1989,36 +2010,30 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 		prevInc = prevIncarnation
 	}
 	prevInc = max(prevInc, prevPrevIncarnation)
-	// Capture each path's own (source, version) for the synthetic reads stamped
-	// below; inheriting the account-record version would trip the validator on
-	// the recursive AddressPath check.
-	incSource, incVersion := StorageRead, UnknownVersion
-	if inc, res, ok := ts.blockState.ReadIncarnation(addr, ts.txIndex); ok && res.resolved() {
-		incSource = MapRead
-		incVersion = Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}
-		if inc > prevInc {
-			prevInc = inc
-		}
+	// Incarnation rides an IN-BLOCK create's ValuesPath record cell (spec:R4a — a version/cell concern;
+	// the committed base's incarnation is carried by prevIncarnation above, only when self-destructed).
+	// Use the record-cell resolver, not ReadAccountValues' origin-value fallback, so the committed base
+	// never leaks into the new incarnation.
+	if val, res, ok := readFloorRecord(ts.blockState.VersionMap, addr, ts.txIndex); ok && res.resolved() && !val.IsNil() {
+		prevInc = max(prevInc, val.incarnation)
 	}
 	balSource, balVersion := StorageRead, UnknownVersion
 	var preTxBalance uint256.Int
 	balWiped := false
-	if !ts.noConflictDetection {
-		if bal, res, ok := ts.blockState.ReadBalance(addr, ts.txIndex); ok && res.resolved() {
-			balSource = MapRead
-			balVersion = Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}
-			preTxBalance = bal
-			// A burning destruct at or above the cell wipes the balance. As on the read
-			// path, the zero depends on the destruct, not on the wiped cell.
-			if destructed, sdRes, ok := ts.blockState.ReadSelfDestruct(addr, ts.txIndex); ok && sdRes.resolved() && destructed &&
-				sdRes.DepIdx() >= res.DepIdx() && res.ValStatus() == ValueDeleted {
-				preTxBalance.Clear()
-				balWiped = true
-				ts.reads.SetSelfDestruct(addr, VersionedRead[bool]{
-					ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}},
-					Val:        true,
-				})
-			}
+	if bal, res, ok := ts.blockState.ReadBalance(addr, ts.txIndex); ok && res.resolved() {
+		balSource = MapRead
+		balVersion = Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}
+		preTxBalance = bal
+		// A burning destruct at or above the cell wipes the balance. As on the read
+		// path, the zero depends on the destruct, not on the wiped cell.
+		if destructed, sdRes, ok := ts.blockState.ReadSelfDestruct(addr, ts.txIndex); ok && sdRes.resolved() && destructed &&
+			sdRes.DepIdx() >= res.DepIdx() && res.ValStatus() == ValueDeleted {
+			preTxBalance.Clear()
+			balWiped = true
+			ts.reads.SetSelfDestruct(addr, VersionedRead[bool]{
+				ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: sdRes.DepIdx(), Incarnation: sdRes.Incarnation()}},
+				Val:        true,
+			})
 		}
 	}
 	// Carry the live balance over the create (the EVM preserves funds sent to a
@@ -2066,22 +2081,24 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 		}
 	}
 
+	// The account record carries incarnation; create() wrote it with 0, so stamp
+	// the real value.
+	if vw, ok := ts.writes.GetAccountValues(addr); ok {
+		vw.Val.incarnation = incarnation
+	}
+
 	// Synthetic reads let creation clashes between transactions be detected. The
 	// balance read carries the pre-tx balance (zero without a cell: the account was
 	// absent), since later reads, also after a revert, are served from it. An earlier
 	// internal read is promoted to give the balance write a block-access-list baseline.
 	ts.MarkAddressAccess(addr, true)
-	if !ts.noConflictDetection {
-		if vr, seen := ts.reads.GetBalance(addr); !seen && !balWiped {
-			ts.reads.SetBalance(addr, VersionedRead[uint256.Int]{ReadHeader{Source: balSource, Version: balVersion}, preTxBalance})
-		} else if seen && vr.internal {
-			vr.internal = false
-			ts.reads.SetBalance(addr, vr)
-		}
-		ts.reads.SetIncarnation(addr, VersionedRead[uint64]{ReadHeader{Source: incSource, Version: incVersion}, prevInc})
+	if vr, seen := ts.reads.GetBalance(addr); !seen && !balWiped {
+		ts.reads.SetBalance(addr, VersionedRead[uint256.Int]{ReadHeader{Source: balSource, Version: balVersion}, preTxBalance})
+	} else if seen && vr.internal {
+		vr.internal = false
+		ts.reads.SetBalance(addr, vr)
 	}
 	ts.recordWriteBalance(addr, writeBalance)
-	ts.recordWriteIncarnation(addr, incarnation)
 	if !hadPrevious || prevSelfdestructed {
 		ts.recordWriteSelfDestruct(addr, false)
 	}
@@ -2162,15 +2179,15 @@ func (ts *TransactionState) BurnSelfDestructs() {
 
 // FinalizedWrites applies EIP-6780 normalization and EIP-161 filtering, then
 // returns a detached committable snapshot. The EIP-161 filtering reads pre-tx state,
-// so it returns the IBS state read error, which ResetIO would clear.
+// so it returns the TransactionState state read error, which ResetIO would clear.
 func (ts *TransactionState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet, error) {
+	if ts.noOrigins {
+		return nil, errors.New("FinalizedWrites: SetNoOrigins marked this run as never finalized, so it collected no origins")
+	}
 	// Publish this tx's cold-read committed origins to the versionMap before EIP-161
 	// composition below reads it (encodeExistingEmptyRemovals reads the pre-tx account
 	// fields). Every FinalizedWrites caller is covered here, so no read path needs
 	// to remember to publish separately.
-	if ts.noOrigins {
-		return nil, errors.New("FinalizedWrites: SetNoOrigins marked this run as never finalized, so it collected no origins")
-	}
 	ts.PublishOrigins()
 	writes := ts.writes.Finalize()
 	var replaced map[accounts.Address]struct{}
@@ -2203,11 +2220,13 @@ func (ts *TransactionState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet,
 // removes it. It returns the replaced addresses.
 func (ts *TransactionState) publishCreateDestructAsBalances(writes *WriteSet) map[accounts.Address]struct{} {
 	var replaced map[accounts.Address]struct{}
-	for addr, sd := range writes.selfDestruct {
-		cc, ok := writes.createContract[addr]
-		if !sd.Val || !ok || !cc.Val {
-			continue
+	var createDestructed []accounts.Address
+	for addr, vw := range writes.accountValues {
+		if vw.Val.selfDestruct && vw.Val.createContract {
+			createDestructed = append(createDestructed, addr)
 		}
+	}
+	for _, addr := range createDestructed {
 		balance, ok := writes.balance[addr]
 		if !ok || balance.Deletes() {
 			continue // a burning destruct leaves no balance-only account
@@ -2220,12 +2239,14 @@ func (ts *TransactionState) publishCreateDestructAsBalances(writes *WriteSet) ma
 		version := ts.Version()
 		writes.deleteAddr(addr)
 		created := accounts.NewAccount()
-		writes.SetAddress(addr, &VersionedWrite[*accounts.Account]{WriteHeader: WriteHeader{Address: addr, Path: AddressPath, Version: version}, Val: &created})
+		createdVW := &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: version}}
+		createdVW.Val.setAccount(addr, &created)
+		writes.SetAccountValues(addr, createdVW)
 		writes.SetCodeHash(addr, &VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: addr, Path: CodeHashPath, Version: version}, Val: accounts.EmptyCodeHash})
 		writes.SetBalance(addr, balance)
 		if existed {
-			writes.SetCreateContract(addr, cc)
-			writes.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath, Version: version}})
+			cc := writes.accountValuesVW(addr, version)
+			cc.Val.createContract = true
 			if slots != nil {
 				writes.storage[addr] = slots
 			}
@@ -2275,7 +2296,7 @@ func (ts *TransactionState) encodeExistingEmptyRemovals(chainRules *chain.Rules,
 		if !ts.endsEmpty(addr, writes) {
 			continue
 		}
-		// Clear the whole account footprint, not just the fields: a surviving AddressPath
+		// Clear the whole account footprint, not just the fields: a surviving ValuesPath
 		// write alongside the SelfDestruct reads as a same-tx SD+CREATE2 recreate, so
 		// AccountLifecycleAt would see the removed account as Revived. A real SELFDESTRUCT
 		// was a contract: keep the CodeHash ValueDeleted "code removed" signal so the fee
@@ -2323,11 +2344,11 @@ func (ts *TransactionState) withholdCreatedEmptyAccounts(chainRules *chain.Rules
 	if chainRules == nil {
 		return
 	}
-	for addr := range writes.address {
+	for addr := range writes.accountValues {
 		if !EIP161EmptyRemoval(chainRules.IsEIP161Enabled(), chainRules.IsAura, addr) {
 			continue
 		}
-		read, _ := ts.reads.GetAddress(addr)
+		read, _ := ts.reads.GetAccountValues(addr)
 		if (read.Val != nil && !read.Val.IsNil()) || !writes.createdEmpty(addr) {
 			continue
 		}
@@ -2344,12 +2365,6 @@ func (ts *TransactionState) withholdCreatedEmptyAccounts(chainRules *chain.Rules
 		// domain delete.
 		writes.SetEmptyRemoval(addr, ts.Version())
 	}
-}
-
-// MergeTxIOInto folds the current transaction's reads and supplied writes into io.
-func (ts *TransactionState) MergeTxIOInto(io *VersionedIO, writes *WriteSet) {
-	version := Version{BlockNum: ts.blockNum, TxIndex: ts.txIndex, Incarnation: ts.version}
-	io.mergeTx(version, ts.reads, writes)
 }
 
 // FlushWritesToVersionMap publishes the supplied writes to this state's version map.
@@ -2433,8 +2448,9 @@ func (ts *TransactionState) WriteFlushedTo(writes *WriteSet, stateWriter StateWr
 }
 
 // WithTxContext binds a state to its transaction's (blockNum, txIndex) context and
-// returns it. Chained onto a constructor it creates a per-tx state already positioned;
-// called on a live state it re-points that state to another transaction.
+// returns it, so a per-tx state is created already positioned. Chain it onto a
+// constructor at the call site; it is the only way to set the context, which a state
+// otherwise carries unchanged from construction.
 func (ts *TransactionState) WithTxContext(blockNum uint64, txIndex int) *TransactionState {
 	ts.blockNum, ts.txIndex = blockNum, txIndex
 	// Bump the probe-cache generation so a state reused for another transaction
@@ -2458,6 +2474,12 @@ func (ts *TransactionState) EndTransaction() {
 	ts.logs.folded = len(ts.logs.entries)
 	ts.clearJournalAndRefund()
 }
+
+// ResetTxLogs clears the per-transaction log arena. A caller that reuses one state
+// across a block's transactions calls it at each transaction's start, so the arena
+// holds only the current transaction's logs; EndTransaction folds them into the block
+// aggregate but no longer clears them, leaving them readable until the next transaction.
+func (ts *TransactionState) ResetTxLogs() { ts.logs.reset() }
 
 // StampReceipt numbers a per-transaction receipt's logs with their block-wide indices
 // and records its FirstLogIndexWithinBlock, from the block's log count so far. Call
@@ -2519,7 +2541,7 @@ func (ts *TransactionState) Prepare(rules *chain.Rules, sender, coinbase account
 	}
 	ts.ClearTransientStorage()
 	ts.reads.access = nil
-	ts.recordAccess = true
+	ts.recordAccess = rules.IsAmsterdam || ts.balRequested()
 
 	// EIP-7928 records the EIP-3651 coinbase access even without a priority fee.
 	// The coinbase is the block's fee recipient, a real (non-revertable) access,
@@ -2587,13 +2609,21 @@ func (ts *TransactionState) MarkAddressAccess(addr accounts.Address, revertable 
 	}
 }
 
-// StartAccessRecording enables versioned access tracking until ResetIO.
-// Block finalization re-enables it (Prepare only runs for user txs) so that an
-// address touched but left absent — e.g. a zero-amount withdrawal recipient —
-// still reaches the BAL as an access-only entry: its reads are validation-only
-// and FinalizedWrites withholds its created-empty writes.
-func (ts *TransactionState) StartAccessRecording() {
-	ts.recordAccess = true
+// StartAccessRecording enables versioned access tracking until ResetIO when the active fork
+// builds a block access list (EIP-7928, Amsterdam); pre-BAL forks consume no access set, so
+// buildsBAL is false and nothing is recorded. Block finalization re-enables it (Prepare only
+// runs for user txs) so that an address touched but left absent — e.g. a zero-amount withdrawal
+// recipient — still reaches the BAL as an access-only entry: its reads are validation-only and
+// FinalizedWrites withholds its created-empty writes.
+func (ts *TransactionState) StartAccessRecording(buildsBAL bool) {
+	ts.recordAccess = buildsBAL || ts.balRequested()
+}
+
+// balRequested reports whether an attached tracer asked for the block access list. Such a
+// tracer needs access-only addresses (e.g. an EIP-3651 warmed coinbase with a zero tip)
+// recorded even before Amsterdam, where the consensus BAL would not be built.
+func (ts *TransactionState) balRequested() bool {
+	return ts.tracingHooks != nil && ts.tracingHooks.OnBlockAccessList != nil
 }
 
 // StopAccessRecording disables versioned access tracking and drops the recorded
@@ -2631,6 +2661,9 @@ func (ts *TransactionState) AccessedAddr(addr accounts.Address) bool {
 
 func (ts *TransactionState) recordWriteBalance(addr accounts.Address, val uint256.Int) {
 	ts.MarkAddressAccess(addr, true)
+	if addr == ripemd {
+		ts.ripemdEmptiness = ripemdEmptinessUnknown
+	}
 	if vw, ok := ts.writes.GetBalance(addr); ok {
 		vw.Version = ts.Version()
 		vw.Val = val
@@ -2678,48 +2711,19 @@ func (ts *TransactionState) recordWriteNonce(addr accounts.Address, val uint64) 
 	traceWrite(ts, vw)
 }
 
-func (ts *TransactionState) recordWriteIncarnation(addr accounts.Address, val uint64) {
-	ts.MarkAddressAccess(addr, true)
-	if vw, ok := ts.writes.GetIncarnation(addr); ok {
-		vw.Version = ts.Version()
-		vw.Val = val
-		traceWrite(ts, vw)
-		return
-	}
-	vw := ts.writes.newVWIncarnation()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: IncarnationPath, Version: ts.Version()}
-	vw.Val = val
-	ts.writes.SetIncarnation(addr, vw)
-	traceWrite(ts, vw)
-}
-
 func (ts *TransactionState) recordWriteSelfDestruct(addr accounts.Address, val bool) {
 	ts.MarkAddressAccess(addr, true)
-	if vw, ok := ts.writes.GetSelfDestruct(addr); ok {
-		vw.Version = ts.Version()
-		vw.Val = val
-		traceWrite(ts, vw)
-		return
-	}
-	vw := ts.writes.newVWSelfDestruct()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: SelfDestructPath, Version: ts.Version()}
-	vw.Val = val
-	ts.writes.SetSelfDestruct(addr, vw)
+	vw := ts.writes.accountValuesVW(addr, ts.Version())
+	vw.Version = ts.Version()
+	vw.Val.selfDestruct = val
 	traceWrite(ts, vw)
 }
 
 func (ts *TransactionState) recordWriteCreateContract(addr accounts.Address, val bool) {
 	ts.MarkAddressAccess(addr, true)
-	if vw, ok := ts.writes.GetCreateContract(addr); ok {
-		vw.Version = ts.Version()
-		vw.Val = val
-		traceWrite(ts, vw)
-		return
-	}
-	vw := ts.writes.newVWCreateContract()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: CreateContractPath, Version: ts.Version()}
-	vw.Val = val
-	ts.writes.SetCreateContract(addr, vw)
+	vw := ts.writes.accountValuesVW(addr, ts.Version())
+	vw.Version = ts.Version()
+	vw.Val.createContract = val
 	traceWrite(ts, vw)
 }
 
@@ -2768,20 +2772,20 @@ func (ts *TransactionState) recordWriteCodeSize(addr accounts.Address, val int) 
 	traceWrite(ts, vw)
 }
 
-func (ts *TransactionState) recordWriteAddress(addr accounts.Address, account *accounts.Account) {
+func (ts *TransactionState) recordWriteAccountValues(addr accounts.Address, account *accounts.Account) {
 	ts.MarkAddressAccess(addr, true)
-	// A copy, made only here: the caller's account keeps changing.
-	val := ts.writes.copyAccount(account)
-	if vw, ok := ts.writes.GetAddress(addr); ok {
+	// setAccount copies the account fields by value, so the caller's account may keep changing.
+	if vw, ok := ts.writes.GetAccountValues(addr); ok {
 		vw.Version = ts.Version()
-		vw.Val = val
+		vw.Val.setAccount(addr, account)
 		traceWrite(ts, vw)
 		return
 	}
-	vw := ts.writes.newVWAddress()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: AddressPath, Version: ts.Version()}
-	vw.Val = val
-	ts.writes.SetAddress(addr, vw)
+	vw := ts.writes.newVWAccountValues()
+	vw.WriteHeader = WriteHeader{Address: addr, Path: ValuesPath, Version: ts.Version()}
+	vw.Val = accountValues{}
+	vw.Val.setAccount(addr, account)
+	ts.writes.SetAccountValues(addr, vw)
 	traceWrite(ts, vw)
 }
 
@@ -2849,14 +2853,14 @@ func (ts *TransactionState) accountLifecycle(addr accounts.Address) (destroyed b
 }
 
 func (ts *TransactionState) ownSelfDestruct(addr accounts.Address) (bool, bool) {
-	vw, ok := ts.writes.GetSelfDestruct(addr)
+	vw, ok := ts.writes.GetAccountValues(addr)
 	if !ok {
 		return false, false
 	}
 	if _, isDirty := ts.journal.dirties[addr]; !isDirty {
 		return false, false
 	}
-	return vw.Val, true
+	return vw.Val.selfDestruct, true
 }
 
 // ownCreateContract reports whether this tx's own writes created a
@@ -2866,11 +2870,11 @@ func (ts *TransactionState) ownCreateContract(addr accounts.Address) (bool, bool
 	if _, isDirty := ts.journal.dirties[addr]; !isDirty {
 		return false, false
 	}
-	vw, ok := ts.writes.GetCreateContract(addr)
+	vw, ok := ts.writes.GetAccountValues(addr)
 	if !ok {
 		return false, false
 	}
-	return vw.Val, true
+	return vw.Val.createContract, true
 }
 
 // writeHit probes the dirty per-tx write set for a write at
@@ -2883,9 +2887,13 @@ func (ts *TransactionState) writeHit(addr accounts.Address, path AccountPath, ke
 		return false
 	}
 	switch path {
-	case AddressPath:
-		if vw, ok := ts.writes.GetAddress(addr); ok {
-			r.vwAddress = vw
+	case ValuesPath:
+		// A bare lifecycle marker (account == nil, carrying only selfDestruct/createContract)
+		// is not a ValuesPath record write: an account-field read must fall through to the
+		// committed base (EIP-6780 keeps a same-tx-destructed contract readable), while the
+		// self-destruct fact is observed via ownSelfDestruct / the version map.
+		if vw, ok := ts.writes.GetAccountValues(addr); ok && !vw.Val.IsNil() {
+			r.vwAccountValues = vw
 			return true
 		}
 	case BalancePath:
@@ -2896,11 +2904,6 @@ func (ts *TransactionState) writeHit(addr accounts.Address, path AccountPath, ke
 	case NoncePath:
 		if vw, ok := ts.writes.GetNonce(addr); ok {
 			r.vwNonce = vw
-			return true
-		}
-	case IncarnationPath:
-		if vw, ok := ts.writes.GetIncarnation(addr); ok {
-			r.vwIncarnation = vw
 			return true
 		}
 	case SelfDestructPath:
@@ -2968,47 +2971,54 @@ func (ts *TransactionState) Version() Version {
 }
 
 // Reads returns the in-flight per-path read set.  The returned
-// value shares the underlying maps with the IBS; it is handed over at
+// value shares the underlying maps with the TransactionState; it is handed over at
 // end of tx (RecordReads / TxIn), after which ResetIO rebinds
-// the IBS field to a fresh set.
-func (ts *TransactionState) Reads() ReadSet {
+// the TransactionState field to a fresh set.
+func (ts *TransactionState) Reads() *ReadSet {
 	return ts.reads
 }
 
+// ensureReads makes ts.reads a ready-to-use read-set component: a cleared reuse of the
+// one it still holds, or a fresh borrow from the pool once a prior run relinquished it.
+// Only safe when the held set is not shared elsewhere (construction / pool reuse).
+func (ts *TransactionState) ensureReads() {
+	if ts.reads == nil {
+		ts.reads = AcquireReadSet()
+	} else {
+		ts.reads.clearForReuse()
+	}
+}
+
+// ResetIO/ResetReads rebind to a FRESH read-set rather than clearing in place: a phase's
+// read-set may already have been shared out (MergeTxIOInto folds it into a BAL VersionedIO
+// that keeps those maps), so clearing in place would wipe the handed-over set.
 func (ts *TransactionState) ResetIO() {
-	ts.reads = ReadSet{}
+	ts.reads = AcquireReadSet()
 	ts.writes.recycle()
 	ts.dep = UnknownDep
 	ts.recordAccess = false
 	ts.stateReadErr = nil
 }
 
-// ResetCall is Reset for a state whose reads never escape, such as an RPC call
-// run again on the same base: the read set keeps its maps.
-func (ts *TransactionState) ResetCall() {
-	reads := ts.reads
-	ts.Reset()
-	ts.keepReads(reads)
-}
-
-// ResetCallIO is ResetIO for a state whose reads never escape, such as an RPC
-// replay: the read set keeps its maps for the next tx or for ReleasePooled.
+// ResetCallIO resets the IO for a reused call-path state, reusing the read-set's
+// maps when it is small enough rather than acquiring a fresh one.
 func (ts *TransactionState) ResetCallIO() {
 	reads := ts.reads
-	ts.ResetIO()
-	ts.keepReads(reads)
-}
-
-func (ts *TransactionState) keepReads(reads ReadSet) {
-	if reads.pinned() <= maxPooledEntries {
+	if reads != nil && reads.entries() <= maxPooledEntries {
 		reads.clearForReuse()
-		ts.reads = reads
+	} else {
+		reads = AcquireReadSet()
 	}
+	ts.writes.recycle()
+	ts.dep = UnknownDep
+	ts.recordAccess = false
+	ts.stateReadErr = nil
+	ts.reads = reads
 }
 
 // ResetReads clears tracked reads without affecting writes.
 func (ts *TransactionState) ResetReads() {
-	ts.reads = ReadSet{}
+	ts.reads = AcquireReadSet()
 }
 
 // Writes returns a frozen typed snapshot of this tx's recorded writes.
@@ -3030,14 +3040,16 @@ func (ts *TransactionState) recordStorageOrigin(addr accounts.Address, key accou
 	ts.origins.SetStorage(addr, key, vw)
 }
 
+// recordAddressOrigin seeds the committed base account into the shared origin layer at resolve time,
+// write-once and lock-free (spec:R4c, cell_store_rules.md). Seeding here rather than deferring to flush
+// means every observer — including a validator that has not executed this tx — resolves the same base
+// existence and version, and the account is marshalled from the domain exactly once. The former tx-local
+// deferral created a window where a base that existed but had not flushed read as absent to a validator.
 func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
 	if ts.noOrigins {
 		return
 	}
-	vw := getVWAddress()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: originIndex}}
-	vw.Val = acc
-	ts.origins.SetAddress(addr, vw)
+	ts.blockState.StoreOriginAccount(addr, acc)
 }
 
 // PublishOrigins publishes this tx's collected committed-base origins into the versionMap's
@@ -3045,8 +3057,8 @@ func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *acco
 // an account's e.mu. The origin is immutable pre-block state, so it lives outside the OCC cells.
 func (ts *TransactionState) PublishOrigins() {
 	ws := &ts.origins
-	for addr, vw := range ws.address {
-		ts.blockState.StoreOriginAccount(addr, vw.Val)
+	for addr, vw := range ws.accountValues {
+		ts.blockState.StoreOriginAccount(addr, vw.Val.toAccount())
 	}
 	for addr, inner := range ws.storage {
 		for key, vw := range inner {

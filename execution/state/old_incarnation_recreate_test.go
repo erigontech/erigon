@@ -48,15 +48,15 @@ func TestOldIncarnationStorageMaskedAfterRecreate(t *testing.T) {
 		require.NoError(t, ts.CreateAccount(addr, true))
 	})
 
-	ibs3 := NewWithVersionMap(reader, vm)
-	ibs3.WithTxContext(100, 3)
-	ibs3.SetVersion(0)
-	v, err := ibs3.GetState(addr, key)
+	ts3 := NewWithVersionMap(reader, vm)
+	ts3.WithTxContext(100, 3)
+	ts3.SetVersion(0)
+	v, err := ts3.GetState(addr, key)
 	require.NoError(t, err)
 	require.True(t, v.IsZero(), "recreated contract's unwritten slot must read 0, got %s", v.String())
 }
 
-// runRevivalTx runs f as tx txIdx on a noMaterialize IBS over vm and flushes its
+// runRevivalTx runs f as tx txIdx on a noMaterialize TransactionState over vm and flushes its
 // finalized writes, which it returns.
 func runRevivalTx(t *testing.T, vm *VersionMap, txIdx int, f func(ts *TransactionState)) *WriteSet {
 	t.Helper()

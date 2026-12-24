@@ -1,0 +1,5 @@
+name = "cellstore"
+defaultTargets = ["CellStore"]
+
+[[lean_lib]]
+name = "CellStore"

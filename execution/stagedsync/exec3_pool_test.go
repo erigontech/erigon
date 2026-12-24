@@ -306,7 +306,7 @@ func TestPoolStepConsumesSignalLatchedBeforePark(t *testing.T) {
 		pe, be := newPoolUnit(t, 3)
 		pt := newPoolUnitTask(be, 2)
 		pt.next = psRecheck
-		pt.result = &exec.TxResult{}
+		pt.result = &exec.TxResult{TxIn: &state.ReadSet{}}
 		if pending {
 			be.signalSelfLoopReexec(2, 1)
 		}
@@ -489,7 +489,7 @@ func TestPoolAfterRunReusesVerdictOnlyWhenTargetCommitted(t *testing.T) {
 		be.blockState.MarkWritesValidated(writes, nil)
 		pt := newPoolUnitTask(be, 2)
 		pt.tv.Incarnation = 1
-		res := &exec.TxResult{Dep: -1, TxOut: &state.WriteSet{}}
+		res := &exec.TxResult{TxTask: pt.tv, Dep: -1, TxOut: &state.WriteSet{}, TxIn: &state.ReadSet{}}
 		res.TxIn.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: writer})
 
 		require.False(t, pt.afterRun(pe.pool, res, false), "the worker must not take another step")
@@ -550,7 +550,7 @@ func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
 		pe, be := newPoolUnit(t, 4)
 		pt := newPoolUnitTask(be, 3)
 		pt.next = psRecheck
-		pt.result = &exec.TxResult{}
+		pt.result = &exec.TxResult{TxIn: &state.ReadSet{}}
 		if capped {
 			pt.reruns = poolNamedReruns
 		}
@@ -576,7 +576,7 @@ func TestPoolSenderTouchRetriesBeforePredecessorCommit(t *testing.T) {
 	require.NotNil(t, pt)
 	require.True(t, pt.tv.ChargesSenderAtValidation(0))
 	require.Less(t, d.be.frontier(), d.tx(0))
-	result := &exec.TxResult{Dep: -1, TxOut: &state.WriteSet{}}
+	result := &exec.TxResult{Dep: -1, TxOut: &state.WriteSet{}, TxIn: &state.ReadSet{}}
 	result.TxIn.SetNonce(b, state.VersionedRead[uint64]{})
 
 	require.True(t, pt.afterRun(d.pe.pool, result, false))

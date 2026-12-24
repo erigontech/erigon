@@ -492,14 +492,14 @@ func TestGasChangeV2Ecrecover(t *testing.T) {
 				{name: "delegation", code: types.AddressToDelegation(accounts.ZeroAddress), output: expected, gas: 10_000, gasUsed: 3200, warm: true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					ts := state.New(state.NewNoopReader())
-					defer ts.Close()
-					require.NoError(t, ts.SetCode(signer, tc.code, tracing.CodeChangeUnspecified))
+					ibs := state.New(state.NewNoopReader())
+					defer ibs.Close()
+					require.NoError(t, ibs.SetCode(signer, tc.code, tracing.CodeChangeUnspecified))
 					if tc.warm {
-						ts.AddAddressToAccessList(signer)
+						ibs.AddAddressToAccessList(signer)
 					}
 					recorder := &gasTraceRecorder{t: t}
-					evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{Tracer: recorder.hooks()})
+					evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, config, Config{Tracer: recorder.hooks()})
 					initial := mdgas.MdGas{Execution: tc.gas, State: 50_000}
 					output, remaining, used, err := evm.StaticCall(accounts.ZeroAddress, precompile, input, initial)
 					require.ErrorIs(t, err, tc.err)
