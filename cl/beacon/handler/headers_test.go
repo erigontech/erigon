@@ -274,7 +274,10 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 		check(t, slotQuery(orphanSlot), selected)
 
 		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, head, true)
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, head, true); err != nil {
+				return err
+			}
+			return tx.Put(kv.ParentRootToBlockRoots, head.Block.ParentRoot[:], slices.Concat(headRoot[:], forkRoot[:], orphanRoot[:]))
 		}))
 		fcu.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
 			require.Equal(t, orphanRoot, root)
@@ -283,7 +286,7 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 			}
 			return forkchoice.ForkChoiceNode{Root: head.Block.ParentRoot}
 		}
-		check(t, "?"+parentQuery, append(selected, expectedHeader{Root: forkRoot}, expectedHeader{Root: headRoot}))
+		check(t, "?"+parentQuery, append(selected, expectedHeader{Root: headRoot}, expectedHeader{Root: forkRoot}))
 		check(t, headQuery, []expectedHeader{{Root: forkRoot}, {Root: headRoot}})
 	})
 
