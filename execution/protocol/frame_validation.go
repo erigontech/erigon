@@ -266,7 +266,10 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 			v.fail(errors.New("delegated validation target"))
 			return
 		}
-		v.dependencies[delegate.Value()] = struct{}{}
+		// A frame at a keyed account loads nothing from its delegate.
+		if !bytes.Equal(code, types.FrameKeyedAccountCode) {
+			v.dependencies[delegate.Value()] = struct{}{}
+		}
 	}
 	if len(code) == 0 && !allowEmptyCode {
 		v.fail(errors.New("validation target has no code"))

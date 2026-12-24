@@ -17,6 +17,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"testing"
@@ -581,4 +582,41 @@ func TestFrameValidationAllowsECDSADisabledSenderAndFixedHelper(t *testing.T) {
 	require.NoError(t, ts.SetCode(helper, types.AddressToECDSADisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
 	_, err = ValidateFrameTransaction(evm, tx)
 	require.ErrorContains(t, err, "delegated validation target")
+}
+
+func TestFrameValidationKeyedAccount(t *testing.T) {
+	verifier := common.HexToAddress("0x9999")
+	key := bytes.Repeat([]byte{7}, 44)
+	proof := types.NewFrameClaim(verifier, key, make([]byte, types.FrameWideSigHashSize)).ProofFrame(nil, 10_000)
+	env := func(t *testing.T) (*vm.EVM, *types.FrameTransaction) {
+		evm, tx := frameTestEnv(t)
+		require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(verifier), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+		return evm, tx
+	}
+
+	t.Run("sender", func(t *testing.T) {
+		evm, tx := env(t)
+		setKeyedAccount(t, evm.TransactionState(), accounts.InternAddress(tx.SenderAddress), verifier, key)
+		tx.Frames = []types.Frame{proof, {Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}}
+		result, err := ValidateFrameTransaction(evm, tx)
+		require.NoError(t, err)
+		require.NotContains(t, result.Dependencies, types.FrameDefaultAccount)
+	})
+
+	// Only the sender may have delegated code during validation.
+	t.Run("payer", func(t *testing.T) {
+		evm, tx := env(t)
+		ts := evm.TransactionState()
+		payer := common.HexToAddress("0x2000")
+		setKeyedAccount(t, ts, accounts.InternAddress(payer), verifier, key)
+		approveExecution := program.New().Push(types.FrameApproveExecution).Push0().Push0().Op(vm.APPROVE).Bytes()
+		require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), approveExecution, tracing.CodeChangeUnspecified))
+		tx.Frames = []types.Frame{
+			proof,
+			{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: 10_000}},
+			{Mode: types.FrameVerify, Target: &payer, Flags: types.FrameApprovePayment, Limits: mdgas.MdGas{Execution: 10_000}},
+		}
+		_, err := ValidateFrameTransaction(evm, tx)
+		require.ErrorContains(t, err, "delegated validation target")
+	})
 }
