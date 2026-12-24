@@ -1487,3 +1487,29 @@ func TestOpExtCodeCopySegmentReadMatchesNormalPath(t *testing.T) {
 		})
 	}
 }
+
+func TestMulmodMatchesUint256(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(9, 10))
+	allOnes := *new(uint256.Int).SetAllOne()
+	vals := []uint256.Int{{}, {1}, allOnes, {math.MaxUint64 - 1, math.MaxUint64, math.MaxUint64, math.MaxUint64}, {0, 0, 0, 1 << 63}}
+	for range 40 {
+		vals = append(vals, uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()})
+	}
+	// mulDiv alternates 2^256-1 with its divisor, so the moduli alternate here too.
+	moduli := []uint256.Int{allOnes, {rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64() | 1}, allOnes, {12345}, allOnes}
+	scope := &CallContext{}
+	for _, x := range vals {
+		for _, y := range vals {
+			for _, m := range moduli {
+				want := new(uint256.Int).MulMod(&x, &y, &m)
+				scope.Stack.push(m)
+				scope.Stack.push(y)
+				scope.Stack.push(x)
+				_, _, err := opMulmod(0, nil, scope)
+				require.NoError(t, err)
+				require.Equal(t, want, scope.Stack.pop(), "x %x y %x m %x", &x, &y, &m)
+			}
+		}
+	}
+}
