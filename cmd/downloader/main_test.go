@@ -32,6 +32,7 @@ import (
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -355,12 +356,32 @@ func TestTorrentHashesRebuildOmitsPrivateBeaconSegment(t *testing.T) {
 	require.NotContains(t, string(out), "caplin-private.txt")
 }
 
+func TestTorrentHashesOmitsPrivateBeaconTorrent(t *testing.T) {
+	clearCommitmentV3Env(t)
+	includeAllTorrentPaths(t)
+	t.Cleanup(func() { forceRebuild, targetFile = false, "" })
+	dirs := datadir.New(t.TempDir())
+	for _, name := range []string{"v1.1-000000-000100-beaconblocks.seg", "salt-blocks.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("local build"), 0o600))
+		_, err := downloader.BuildTorrentIfNeed(t.Context(), name, dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
+		require.NoError(t, err)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "caplin-private.txt"), []byte("private\n"), 0o600))
+	hashes := filepath.Join(t.TempDir(), "hashes.toml")
+	require.NoError(t, os.WriteFile(hashes, nil, 0o600))
+	require.NoError(t, runSnapshotCommand(t, "torrent_hashes", "--rebuild=false", "--targetfile", hashes, "--datadir", dirs.DataDir))
+	out, err := os.ReadFile(hashes)
+	require.NoError(t, err)
+	require.Contains(t, string(out), "salt-blocks.txt")
+	require.NotContains(t, string(out), "beaconblocks")
+}
+
 func TestSnapshotCommandsRefuseBadPrivateMarker(t *testing.T) {
 	clearCommitmentV3Env(t)
 	includeAllTorrentPaths(t)
 	t.Cleanup(func() { forceRebuild = false })
-	for _, command := range [][]string{{"torrent_create"}, {"manifest"}, {"torrent_hashes", "--rebuild"}} {
-		t.Run(command[0], func(t *testing.T) {
+	for _, command := range [][]string{{"torrent_create"}, {"manifest"}, {"torrent_hashes", "--rebuild"}, {"torrent_hashes", "--rebuild=false"}} {
+		t.Run(strings.Join(command, " "), func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
 			marker := filepath.Join(dirs.Snap, "caplin-private.txt")
 			require.NoError(t, os.WriteFile(marker, []byte("not the marker line"), 0o600))

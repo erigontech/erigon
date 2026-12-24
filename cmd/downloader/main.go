@@ -677,10 +677,18 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 		return err
 	}
 
+	private, err := snaptype.HasPrivateMarker(dirs.Snap)
+	if err != nil {
+		return err
+	}
+
 	for _, t := range torrents {
 		key, err := snapshotTorrentKey(t.InfoBytes)
 		if err != nil {
 			return fmt.Errorf("torrent %q (%s): %w", t.DisplayName, t.InfoHash, err)
+		}
+		if private && snaptype.IsPrivateName(key) {
+			continue
 		}
 		if t.InfoHash.IsZero() {
 			return fmt.Errorf("torrent %q has no v1 info hash", key)
