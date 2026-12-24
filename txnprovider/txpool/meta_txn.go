@@ -40,7 +40,6 @@ func blobFeeCap(slot *TxnSlot, capSoFar uint64) uint64 {
 func newMetaTxn(slot *TxnSlot, isLocal bool, timestamp uint64) *metaTxn {
 	mt := &metaTxn{TxnSlot: slot, worstIndex: -1, bestIndex: -1, timestamp: timestamp}
 	mt.minBlobFeeCap = math.MaxUint64 // set in onSenderStateChange
-	mt.minExpiry = frameExpiry(slot)
 	if isLocal {
 		mt.subPool = IsLocal
 	}
@@ -147,7 +146,7 @@ func (mt *metaTxn) better(than *metaTxn, pendingBaseFee uint256.Int) bool {
 // for a transaction that never expires.
 func frameExpiry(slot *TxnSlot) uint64 {
 	if frame, ok := slot.Txn.(*types.FrameTransaction); ok {
-		if expiry := frame.ExpiryFrame(); expiry != nil && len(expiry.Data) == 8 {
+		if expiry := frame.ExpiryFrame(); expiry != nil {
 			return binary.BigEndian.Uint64(expiry.Data)
 		}
 	}
