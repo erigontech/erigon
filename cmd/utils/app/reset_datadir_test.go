@@ -17,9 +17,12 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -28,6 +31,7 @@ import (
 
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -200,9 +204,10 @@ func TestResetKeepLocalSnapshotsFlag(t *testing.T) {
 
 func newTestResetCommand() *cli.Command {
 	dataDir, chainFlag, dryRun, keepLocal, local, mixed, preverified := utils.DataDirFlag, utils.ChainFlag, dryRunFlag, keepLocalSnapshotsFlag, removeLocalFlag, allowMixedStateFlag, PreverifiedFlag
+	caplin := resetCaplinFlag
 	return &cli.Command{
 		Name:   "reset",
-		Flags:  []cli.Flag{&dataDir, &chainFlag, &dryRun, &keepLocal, &local, &mixed, &preverified},
+		Flags:  []cli.Flag{&dataDir, &chainFlag, &dryRun, &keepLocal, &local, &mixed, &preverified, &caplin},
 		Action: resetCliAction,
 	}
 }
@@ -232,6 +237,8 @@ func TestResetKeepsMarkerWithRetainedBeaconSegment(t *testing.T) {
 		{title: "no marker", segment: true},
 		{title: "default", marked: true},
 		{title: "keep local", marked: true, args: []string{"--keep-local-snapshots"}, segment: true, markerAt: true},
+		{title: "caplin", marked: true, args: []string{"--caplin"}},
+		{title: "caplin keep local", marked: true, args: []string{"--caplin", "--keep-local-snapshots"}, segment: true, markerAt: true},
 	} {
 		t.Run(tc.title, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
@@ -253,5 +260,90 @@ func TestResetKeepsMarkerWithRetainedBeaconSegment(t *testing.T) {
 			require.Equal(t, tc.segment, segmentErr == nil, "segment kept")
 			require.Equal(t, tc.markerAt, markerErr == nil, "marker kept")
 		})
+	}
+}
+
+func runTestReset(t *testing.T, dirs datadir.Dirs, args ...string) string {
+	t.Helper()
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'v1.1-000000-000100-beaconblocks.seg' = '1212121212121212121212121212121212121212'\n"), 0o600))
+	var logs bytes.Buffer
+	unescaped := log.FormatFunc(func(r *log.Record) []byte { return []byte(fmt.Sprintln(append([]any{r.Msg}, r.Ctx...)...)) })
+	oldHandler := log.Root().GetHandler()
+	log.Root().SetHandler(log.SyncHandler(log.StreamHandler(&logs, unescaped)))
+	defer log.Root().SetHandler(oldHandler)
+	require.NoError(t, newTestResetCommand().Run(t.Context(), append([]string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local"}, args...)))
+	return logs.String()
+}
+
+func caplinStores(dirs datadir.Dirs) []string {
+	return []string{dirs.CaplinIndexing, dirs.CaplinBlobs, dirs.CaplinColumnData, dirs.CaplinLatest, dirs.CaplinHistory}
+}
+
+func TestResetCaplinRemovesDatabaseAndHotStores(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	dirs := datadir.New(t.TempDir())
+	otherDisk := t.TempDir()
+	require.NoError(t, dir.RemoveFile(dirs.CaplinColumnData))
+	require.NoError(t, os.Symlink(otherDisk, dirs.CaplinColumnData))
+	removed := []string{
+		filepath.Join(dirs.CaplinIndexing, "mdbx.dat"),
+		filepath.Join(dirs.CaplinIndexing, "beacon_indicies", "mdbx.dat"),
+		filepath.Join(dirs.CaplinBlobs, "chaindata", "mdbx.dat"),
+		filepath.Join(dirs.CaplinBlobs, "1", "blob"),
+		filepath.Join(otherDisk, "1", "column"),
+		filepath.Join(dirs.CaplinLatest, "latest.ssz_snappy"),
+		filepath.Join(dirs.CaplinHistory, "mdbx.dat"),
+	}
+	kept := []string{
+		filepath.Join(dirs.CaplinGenesis, "genesis.ssz_snappy"),
+		filepath.Join(dirs.DataDir, "caplin-nodekey"),
+		filepath.Join(dirs.DataDir, "caplin", "unknown-to-reset"),
+	}
+	for _, path := range slices.Concat(removed, kept) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		require.NoError(t, os.WriteFile(path, []byte("data"), 0o600))
+	}
+	requireFiles := func(paths []string) {
+		t.Helper()
+		for _, path := range paths {
+			require.FileExists(t, path)
+		}
+	}
+
+	logs := runTestReset(t, dirs, "--caplin", "--dry-run")
+	requireFiles(slices.Concat(removed, kept))
+	for _, store := range caplinStores(dirs) {
+		require.Contains(t, logs, store, "dry run must list the store")
+	}
+	require.NotContains(t, logs, dirs.CaplinGenesis)
+
+	runTestReset(t, dirs)
+	requireFiles(slices.Concat(removed, kept))
+
+	runTestReset(t, dirs, "--caplin")
+	for _, path := range removed {
+		require.NoFileExists(t, path)
+	}
+	requireFiles(kept)
+	link, err := os.Lstat(dirs.CaplinColumnData)
+	require.NoError(t, err)
+	require.NotZero(t, link.Mode()&os.ModeSymlink, "a store linked to another disk keeps its link")
+
+	runTestReset(t, dirs, "--caplin")
+	requireFiles(kept)
+}
+
+func TestResetCaplinWithoutCaplinDataDoesNothing(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	dirs := datadir.New(t.TempDir())
+
+	logs := runTestReset(t, dirs, "--caplin")
+
+	require.Contains(t, logs, "No Caplin database or hot stores")
+	for _, store := range caplinStores(dirs) {
+		require.DirExists(t, store)
+		require.NotContains(t, logs, store)
 	}
 }

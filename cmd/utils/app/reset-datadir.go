@@ -44,6 +44,12 @@ var (
 		Value:    false,
 		Category: "Reset",
 	}
+	resetCaplinFlag = cli.BoolFlag{
+		Name:     "caplin",
+		Usage:    "Also remove Caplin's database and hot stores under <datadir>/caplin. The genesis state is kept.",
+		Value:    false,
+		Category: "Reset",
+	}
 	dryRunFlag = cli.BoolFlag{
 		Name:     "dry-run",
 		Usage:    "Print files that would be removed, but do not remove them.",
@@ -154,6 +160,7 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 		Dirs:                  &dirs,
 		RemoveUnknown:         !keepLocal,
 		AllowMixedStateBuilds: allowMixedState,
+		RemoveCaplin:          cliCtx.Bool(resetCaplinFlag.Name),
 		Logger:                logger,
 		PreverifiedSnapshots:  cfg.Preverified.Items,
 		RemoveFunc: func(osName reset.OsFilePath) error {

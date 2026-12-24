@@ -42,6 +42,7 @@ type Reset struct {
 	RemoveUnknown        bool
 	// AllowMixedStateBuilds skips the commitment/state build check.
 	AllowMixedStateBuilds bool
+	RemoveCaplin          bool
 	Dirs                  *datadir.Dirs
 
 	stats struct {
@@ -318,6 +319,11 @@ func (reset *Reset) Run() (err error) {
 			return fmt.Errorf("removing extra dir %q: %w", extraDir, err)
 		}
 	}
+	if reset.RemoveCaplin {
+		if err = reset.doCaplin(); err != nil {
+			return fmt.Errorf("removing Caplin data: %w", err)
+		}
+	}
 	logger.Info("Removing chaindata dir", "path", reset.pathForLog(dbcfg.ChainDB))
 	ra := reset.makeRemoveAll(slashName(dbcfg.ChainDB).MustLocalize())
 	err = ra.do()
@@ -331,6 +337,35 @@ func (reset *Reset) Run() (err error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		err = fmt.Errorf("removing snapshot lock file: %w", err)
 		return
+	}
+	return nil
+}
+
+func (reset *Reset) doCaplin() error {
+	found := false
+	for _, store := range []string{
+		reset.Dirs.CaplinIndexing,
+		reset.Dirs.CaplinBlobs,
+		reset.Dirs.CaplinColumnData,
+		reset.Dirs.CaplinLatest,
+		reset.Dirs.CaplinHistory,
+	} {
+		entries, err := os.ReadDir(store)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if len(entries) == 0 {
+			continue
+		}
+		found = true
+		reset.Logger.Info("Removing Caplin dir", "path", reset.pathForLog(store))
+		ra := reset.makeRemoveAll(OsFilePath(store))
+		if err := ra.do(); err != nil {
+			return err
+		}
+	}
+	if !found {
+		reset.Logger.Info("No Caplin database or hot stores found (normal with an external consensus client), --caplin removes nothing")
 	}
 	return nil
 }
