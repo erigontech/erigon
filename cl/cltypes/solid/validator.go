@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/prysmaticlabs/gohashtree"
+
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
@@ -138,13 +140,8 @@ func NewValidatorWithKey(
 	exitEpoch uint64,
 	withdrawableEpoch uint64,
 ) Validator {
-	var layout ValidatorLayout
-	switch len(publicKey) {
-	case blsValidatorLayout.PubKeySize:
-		layout = blsValidatorLayout
-	case pqValidatorLayout.PubKeySize:
-		layout = pqValidatorLayout
-	default:
+	layout, ok := layoutForPubKeySize(len(publicKey))
+	if !ok {
 		panic(fmt.Sprintf("unsupported validator public key size %d", len(publicKey)))
 	}
 	return newValidatorWithLayout(layout, publicKey, withdrawalCredentials, effectiveBalance, slashed, activationEligibilityEpoch, activationEpoch, exitEpoch, withdrawableEpoch)
@@ -212,8 +209,8 @@ func (v Validator) EncodeSSZ(dst []byte) ([]byte, error) {
 }
 
 func (v Validator) DecodeSSZ(buf []byte, _ int) error {
-	if _, ok := LayoutForRecordLen(len(v)); !ok {
-		return fmt.Errorf("%w: %d bytes", errUnknownValidatorLen, len(v))
+	if _, err := v.Layout(); err != nil {
+		return err
 	}
 	if len(buf) != len(v) {
 		return fmt.Errorf("validator decode: buffer size %d does not match record size %d", len(buf), len(v))
@@ -308,40 +305,41 @@ func (v Validator) CopyHashBufferTo(o []byte) error {
 		return errShortHashBuffer
 	}
 
-	var pos, dst int
-	if layout.PubKeySize == 48 {
-		clear(o[:64])
-		copy(o[:48], v[:48])
-		if err := merkle_tree.InPlaceRoot(o[:64]); err != nil {
-			return err
-		}
-		pos, dst = 48, 32
-	} else {
-		copy(o[:32], v[:layout.PubKeySize])
-		pos, dst = layout.PubKeySize, 32
-	}
-	if layout.HasVrfRoot {
-		copy(o[dst:dst+32], v[pos:pos+32])
-		pos, dst = pos+32, dst+32
-	}
-
-	copy(o[dst:dst+32], v[pos:pos+32])
-	pos, dst = pos+32, dst+32
-
-	clear(o[dst : dst+32])
-	copy(o[dst:dst+8], v[pos:pos+8])
-	pos, dst = pos+8, dst+32
-
-	clear(o[dst : dst+32])
-	o[dst] = v[pos]
-	pos, dst = pos+1, dst+32
-
-	for range 4 {
-		clear(o[dst : dst+32])
-		copy(o[dst:dst+8], v[pos:pos+8])
-		pos, dst = pos+8, dst+32
+	var chunks [16][32]byte
+	v.writeHashLeaves(layout, chunks[:])
+	for i := range layout.HashLeafCount() {
+		copy(o[i*32:(i+1)*32], chunks[i][:])
 	}
 	return nil
+}
+
+// writeHashLeaves writes one 32-byte leaf per Validator field into chunks,
+// which must be zero.
+func (v Validator) writeHashLeaves(layout ValidatorLayout, chunks [][32]byte) {
+	if layout.PubKeySize == 48 {
+		copy(chunks[0][:], v[:32])
+		copy(chunks[1][:16], v[32:48])
+		if err := gohashtree.Hash(chunks[:1], chunks[:2]); err != nil {
+			panic(err)
+		}
+	} else {
+		copy(chunks[0][:], v[:layout.PubKeySize])
+	}
+	pos, leaf := layout.PubKeySize, 1
+	if layout.HasVrfRoot {
+		copy(chunks[leaf][:], v[pos:pos+32])
+		pos, leaf = pos+32, leaf+1
+	}
+	copy(chunks[leaf][:], v[pos:pos+32])
+	pos, leaf = pos+32, leaf+1
+	copy(chunks[leaf][:8], v[pos:pos+8])
+	pos, leaf = pos+8, leaf+1
+	chunks[leaf][0] = v[pos]
+	pos, leaf = pos+1, leaf+1
+	for range 4 {
+		copy(chunks[leaf][:8], v[pos:pos+8])
+		pos, leaf = pos+8, leaf+1
+	}
 }
 
 // SetPublicKeyBytes writes key into v. The key length must match v's layout.
@@ -452,20 +450,15 @@ func (v *Validator) UnmarshalJSON(input []byte) error {
 	if key == nil {
 		key = make([]byte, blsValidatorLayout.PubKeySize)
 	}
-	var layout ValidatorLayout
-	switch len(key) {
-	case blsValidatorLayout.PubKeySize:
-		layout = blsValidatorLayout
-		if len(tmp.VrfRoot) != 0 {
-			return errors.New("validator json: vrf_root is not part of the BLS layout")
-		}
-	case pqValidatorLayout.PubKeySize:
-		layout = pqValidatorLayout
-		if len(tmp.VrfRoot) != validatorVrfRootSize {
-			return fmt.Errorf("validator json: vrf_root size %d, want %d", len(tmp.VrfRoot), validatorVrfRootSize)
-		}
-	default:
+	layout, ok := layoutForPubKeySize(len(key))
+	if !ok {
 		return fmt.Errorf("validator json: unsupported public key size %d", len(key))
+	}
+	if layout.HasVrfRoot && len(tmp.VrfRoot) != validatorVrfRootSize {
+		return fmt.Errorf("validator json: vrf_root size %d, want %d", len(tmp.VrfRoot), validatorVrfRootSize)
+	}
+	if !layout.HasVrfRoot && len(tmp.VrfRoot) != 0 {
+		return errors.New("validator json: vrf_root is not part of the BLS layout")
 	}
 	*v = newValidatorWithLayout(layout, key, tmp.WithdrawalCredentials, tmp.EffectiveBalance, tmp.Slashed, tmp.ActivationEligibilityEpoch, tmp.ActivationEpoch, tmp.ExitEpoch, tmp.WithdrawableEpoch)
 	if layout.HasVrfRoot {

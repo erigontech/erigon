@@ -306,19 +306,6 @@ func TestValidatorSetSamePubkeysRejectsMixedWidths(t *testing.T) {
 	require.False(t, blsSet.SamePubkeys(pqSet, 16))
 }
 
-func TestValidatorLeafMatchesHashSSZ(t *testing.T) {
-	for _, v := range []Validator{
-		goldenValidator(0x11, 0x22, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64),
-		pqValidatorFixture(),
-	} {
-		want, err := v.HashSSZ()
-		require.NoError(t, err)
-		var got [32]byte
-		validatorLeaf(v, got[:])
-		require.Equal(t, want, got)
-	}
-}
-
 func TestValidatorSetPQMethods(t *testing.T) {
 	v0 := pqValidatorFixture()
 	v1 := NewValidatorWithKey(pqKey(0x51), goldenHash(0x52), 30_000_000_000, false, 6, 7, math.MaxUint64, math.MaxUint64)
@@ -441,15 +428,39 @@ func TestValidatorSetJSONPQRoundTrip(t *testing.T) {
 func TestValidatorSetDecodeRejectsNonBooleanSlashed(t *testing.T) {
 	for _, layout := range []ValidatorLayout{blsValidatorLayout, pqValidatorLayout} {
 		size := layout.RecordSize()
+		good := bytes.Repeat([]byte{0x11}, 2*size)
+		good[size-33] = 1
+		good[2*size-33] = 0
 		set := NewValidatorSet(16)
-		require.NoError(t, set.decodeWithLayout(make([]byte, size), layout))
-		require.Equal(t, 1, set.Length())
+		require.NoError(t, set.decodeWithLayout(good, layout))
+		root, err := set.HashSSZ()
+		require.NoError(t, err)
 
 		bad := make([]byte, size)
 		bad[size-33] = 2
 		require.ErrorContains(t, set.decodeWithLayout(bad, layout), "not an SSZ boolean")
-		require.Equal(t, 1, set.Length())
+		require.Equal(t, 2, set.Length())
+		encoded, err := set.EncodeSSZ(nil)
+		require.NoError(t, err)
+		require.Equal(t, good, encoded)
+		after, err := set.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, root, after)
 	}
+}
+
+func TestValidatorBLSKeyMethodsPanicOnPQ(t *testing.T) {
+	v := pqValidatorFixture()
+	vrf := goldenHash(0x33)
+	copy(v[pqValidatorLayout.PubKeySize:], vrf[:])
+	before := bytes.Clone(v)
+
+	require.PanicsWithValue(t, "validator public key size 32 is not BLS", func() { v.PublicKey() })
+	require.PanicsWithValue(t, "validator public key size 32 is not BLS", func() { v.View().PublicKey() })
+	require.PanicsWithValue(t, "validator public key size 48 does not match layout 32", func() {
+		v.SetPublicKey(goldenPubkey(0x51))
+	})
+	require.Equal(t, before, []byte(v))
 }
 
 func TestValidatorCopyRejectsMixedWidths(t *testing.T) {

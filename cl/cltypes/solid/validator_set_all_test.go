@@ -191,7 +191,7 @@ func TestValidatorSetAccessAllocatesNothing(t *testing.T) {
 	}))
 	require.Zero(t, testing.AllocsPerRun(10, func() {
 		for i := range set.Length() {
-			pubkey := set.Get(i).PublicKeyBytes()
+			pubkey := set.Get(i).PublicKey()
 			sink += uint64(pubkey[0])
 		}
 	}))

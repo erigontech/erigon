@@ -74,11 +74,7 @@ func pubkeyIndexFromBase(src pubkeyIndex, validators *solid.ValidatorSet) pubkey
 		copied.delta = make(map[pubKeyKey]uint64, deltaLength)
 	}
 	for index, validator := range validators.All(from, validators.Length()) {
-		key, ok := makePubKeyKey(validator.PublicKeyBytes())
-		if !ok {
-			continue
-		}
-		copied.delta[key] = uint64(index)
+		copied.add(validator.PublicKeyBytes(), uint64(index))
 	}
 	return copied
 }

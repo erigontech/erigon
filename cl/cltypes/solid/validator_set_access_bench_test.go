@@ -69,7 +69,7 @@ func BenchmarkValidatorViewPublicKey(b *testing.B) {
 	b.ResetTimer()
 	var sum uint64
 	for i := range b.N {
-		publicKey := validators.Get(i % benchRegistrySize).PublicKeyBytes()
+		publicKey := validators.Get(i % benchRegistrySize).PublicKey()
 		sum += uint64(publicKey[0])
 	}
 	benchSink = sum

@@ -64,6 +64,16 @@ func LayoutForRecordLen(n int) (ValidatorLayout, bool) {
 	return ValidatorLayout{}, false
 }
 
+func layoutForPubKeySize(n int) (ValidatorLayout, bool) {
+	switch n {
+	case blsValidatorLayout.PubKeySize:
+		return blsValidatorLayout, true
+	case pqValidatorLayout.PubKeySize:
+		return pqValidatorLayout, true
+	}
+	return ValidatorLayout{}, false
+}
+
 // LayoutForVersion returns the Validator layout of the given state version.
 // Every version in production today uses the BLS layout; an unknown version is
 // an error rather than a fallback.

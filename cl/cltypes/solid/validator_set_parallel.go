@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 
 	"github.com/prysmaticlabs/gohashtree"
+
+	"github.com/erigontech/erigon/common/math"
 )
 
 const parallelMinChunks = 64
@@ -85,50 +87,15 @@ func validatorLeaf(elem, out []byte) {
 }
 
 func validatorRoot(validator Validator, out []byte, chunks *[16][32]byte) {
-	layout, ok := LayoutForRecordLen(len(validator))
-	if !ok {
-		panic(fmt.Sprintf("validator leaf: %v: %d bytes", errUnknownValidatorLen, len(validator)))
+	layout, err := validator.Layout()
+	if err != nil {
+		panic(fmt.Sprintf("validator leaf: %v", err))
 	}
-	count := layout.HashLeafCount()
-	padded := 1
-	for padded < count {
-		padded <<= 1
-	}
+	padded := int(math.NextPowerOfTwo(uint64(layout.HashLeafCount())))
 	clear(chunks[:padded])
-	var pos, leaf int
-	if layout.PubKeySize == 48 {
-		copy(chunks[0][:], validator[:32])
-		copy(chunks[1][:16], validator[32:48])
-		if err := gohashtree.Hash(chunks[:1], chunks[:2]); err != nil {
-			panic(err)
-		}
-		pos, leaf = 48, 1
-	} else {
-		copy(chunks[0][:], validator[:layout.PubKeySize])
-		pos, leaf = layout.PubKeySize, 1
-	}
-	if layout.HasVrfRoot {
-		copy(chunks[leaf][:], validator[pos:pos+32])
-		pos, leaf = pos+32, leaf+1
-	}
-	copy(chunks[leaf][:], validator[pos:pos+32])
-	pos, leaf = pos+32, leaf+1
-	copy(chunks[leaf][:8], validator[pos:pos+8])
-	pos, leaf = pos+8, leaf+1
-	chunks[leaf][0] = validator[pos]
-	pos, leaf = pos+1, leaf+1
-	for range 4 {
-		copy(chunks[leaf][:8], validator[pos:pos+8])
-		pos, leaf = pos+8, leaf+1
-	}
-
-	half := padded / 2
-	if err := gohashtree.Hash(chunks[:half], chunks[:padded]); err != nil {
-		panic(err)
-	}
-	for half > 1 {
-		half /= 2
-		if err := gohashtree.Hash(chunks[:half], chunks[:half*2]); err != nil {
+	validator.writeHashLeaves(layout, chunks[:])
+	for n := padded; n > 1; n /= 2 {
+		if err := gohashtree.Hash(chunks[:n/2], chunks[:n]); err != nil {
 			panic(err)
 		}
 	}

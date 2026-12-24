@@ -173,3 +173,21 @@ func TestValidatorSetDecodeSSZFromKeepsStateOnError(t *testing.T) {
 		})
 	}
 }
+
+func TestValidatorSetDecodeSSZFromFailureKeepsPQSet(t *testing.T) {
+	set := NewValidatorSetWithSize(1<<20, MaxValidatorSize)
+	set.Append(pqValidatorFixture())
+	set.Append(pqValidatorFixture())
+	before, err := set.HashSSZ()
+	require.NoError(t, err)
+
+	bls := make([]byte, 3*ValidatorSize)
+	require.Error(t, set.DecodeSSZFrom(bytes.NewReader(bls[:ValidatorSize]), len(bls), 0))
+	require.Equal(t, MaxValidatorSize, set.list.elemSize())
+	require.Equal(t, 2, set.Length())
+	after, err := set.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.NotPanics(t, func() { set.Append(pqValidatorFixture()) })
+	require.Equal(t, 3, set.Length())
+}

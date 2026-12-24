@@ -174,7 +174,7 @@ func (v *ValidatorSet) decodeWithLayout(buf []byte, layout ValidatorLayout) erro
 // checkSlashedBooleans rejects record buffers whose slashed flag is not 0 or 1.
 // from is the index of the first record in buf.
 func checkSlashedBooleans(buf []byte, size, from int) error {
-	offset := size - 33
+	offset := size - validatorTailSize + 40
 	for i := offset; i < len(buf); i += size {
 		if buf[i] > 1 {
 			return fmt.Errorf("validator %d: slashed byte %d is not an SSZ boolean", from+i/size, buf[i])
