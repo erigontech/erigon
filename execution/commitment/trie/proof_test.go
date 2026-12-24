@@ -80,18 +80,28 @@ func TestDecodeRejectsEmptyCompactKey(t *testing.T) {
 }
 
 func TestVerifyAccountProofMissingBalanceIsZero(t *testing.T) {
-	tr := New(common.Hash{})
-	present := crypto.Keccak256Hash([]byte("present"))
-	storageHash, codeHash := common.HexToHash("0x01"), common.HexToHash("0x02")
-	tr.UpdateAccount(present[:], &accounts.Account{Nonce: 1, Root: storageHash, CodeHash: accounts.InternCodeHash(codeHash)})
-	root := tr.Hash()
+	t.Run("existing account", func(t *testing.T) {
+		// The account of proofResponse.json has nonce 1 and balance zero.
+		var proof accounts.AccProofResult
+		require.NoError(t, json.Unmarshal([]byte(responseJson), &proof))
+		proof.Balance = nil
+		root := crypto.Keccak256Hash(proof.AccountProof[0])
+		require.NoError(t, VerifyAccountProof(root, &proof), "a missing balance is zero")
+		require.Nil(t, proof.Balance, "the caller's proof is left unchanged")
+	})
+	t.Run("absent account", func(t *testing.T) {
+		tr := New(common.Hash{})
+		tr.Update(crypto.Keccak256([]byte("present")), []byte{0x2a})
+		root := tr.Hash()
 
-	nodes, err := tr.Prove(present[:], 0, false)
-	require.NoError(t, err)
-	proof := accounts.AccProofResult{Nonce: 1, StorageHash: storageHash, CodeHash: codeHash}
-	for _, n := range nodes {
-		proof.AccountProof = append(proof.AccountProof, n)
-	}
-	require.NoError(t, VerifyAccountProofByHash(root, present, &proof), "a missing balance is zero")
-	require.Nil(t, proof.Balance, "the caller's proof is left unchanged")
+		absent := crypto.Keccak256Hash([]byte("absent"))
+		nodes, err := tr.Prove(absent[:], 0, false)
+		require.NoError(t, err)
+		var proof accounts.AccProofResult
+		for _, n := range nodes {
+			proof.AccountProof = append(proof.AccountProof, n)
+		}
+		require.NoError(t, VerifyAccountProofByHash(root, absent, &proof), "a missing balance is zero")
+		require.Nil(t, proof.Balance, "the caller's proof is left unchanged")
+	})
 }
