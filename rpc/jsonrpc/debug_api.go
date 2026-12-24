@@ -25,6 +25,8 @@ import (
 	"runtime/debug"
 
 	"github.com/holiman/uint256"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -891,14 +893,14 @@ func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.H
 }
 
 // poolRawTransaction returns the encoded pool transaction with this hash, or nil
-// when it is not in the pool. A disabled pool holds no transactions.
+// when it is not in the pool. A disabled or unreachable pool holds no transactions.
 func (api *DebugAPIImpl) poolRawTransaction(ctx context.Context, txnHash common.Hash) (hexutil.Bytes, error) {
 	if api.txPool == nil {
 		return nil, nil
 	}
 	reply, err := api.txPool.Transactions(ctx, &txpoolproto.TransactionsRequest{Hashes: []*typesproto.H256{gointerfaces.ConvertHashToH256(txnHash)}})
 	if err != nil {
-		if grpcutil.ErrIs(err, txpool.ErrPoolDisabled) {
+		if grpcutil.ErrIs(err, txpool.ErrPoolDisabled) || status.Code(err) == codes.Unavailable {
 			return nil, nil
 		}
 		return nil, err

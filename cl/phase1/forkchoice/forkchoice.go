@@ -130,6 +130,7 @@ type ForkChoiceStore struct {
 	finalizedCheckpoint           atomic.Value
 	unrealizedJustifiedCheckpoint atomic.Value
 	unrealizedFinalizedCheckpoint atomic.Value
+	acceptAttesterSlashings       bool
 	checkpointPromotionEpoch      uint64 // latest epoch whose start-of-epoch promotion was handled, guarded by mu
 
 	proposerBoostRoot              atomic.Value
@@ -1281,6 +1282,34 @@ func (f *ForkChoiceStore) IsBlockInvalid(blockRoot common.Hash) bool {
 	return f.forkGraph.IsBlockInvalid(blockRoot)
 }
 
+func (f *ForkChoiceStore) FailedStateTransition(blockRoot common.Hash) bool {
+	return f.forkGraph.FailedStateTransition(blockRoot)
+}
+
+func (f *ForkChoiceStore) IsPayloadProcessed(blockRoot common.Hash) bool {
+	// eth2Roots evicts much earlier than verifiedExecutionPayloadHashes.
+	executionBlockHash, ok := f.verifiedExecutionPayloadHashes.Get(blockRoot)
+	if !ok {
+		executionBlockHash = f.GetEth1Hash(blockRoot)
+	}
+	if status, seen := f.GetRecentExecutionPayloadStatus(executionBlockHash); seen &&
+		(status == execution_client.PayloadStatusValidated || status == execution_client.PayloadStatusInvalidated) {
+		return true
+	}
+	if status, seen := f.GetRecentExecutionPayloadStatusByRoot(blockRoot); seen && status == execution_client.PayloadStatusInvalidated {
+		return true
+	}
+	f.mu.RLock()
+	for root := range f.executionPayloadRoots[executionBlockHash] {
+		if f.verifiedExecutionPayload.Contains(root) {
+			f.mu.RUnlock()
+			return true
+		}
+	}
+	f.mu.RUnlock()
+	return f.forkGraph.IsPayloadProcessed(blockRoot)
+}
+
 // IsPayloadVerified returns whether the execution payload for the beacon block root
 // has been accepted by the execution layer.
 // [New in Gloas:EIP7732]
@@ -1303,15 +1332,17 @@ func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash)
 	var executionBlockHash common.Hash
 	var ok bool
 	if f.verifiedExecutionPayloadHashes != nil {
-		executionBlockHash, ok = f.verifiedExecutionPayloadHashes.Get(blockRoot)
+		executionBlockHash, ok = f.verifiedExecutionPayloadHashes.Peek(blockRoot)
 	}
 	if !ok && f.forkGraph != nil {
 		if bid := f.executionPayloadBid(blockRoot); bid != nil {
 			executionBlockHash, ok = bid.BlockHash, true
+		} else if block, retained := f.forkGraph.GetBlock(blockRoot); retained && block != nil && block.Block != nil && block.Block.Body != nil && block.Block.Body.ExecutionPayload != nil {
+			executionBlockHash, ok = block.Block.Body.ExecutionPayload.BlockHash, true
 		}
 	}
 	if !ok && f.eth2Roots != nil {
-		executionBlockHash, ok = f.eth2Roots.Get(blockRoot)
+		executionBlockHash, ok = f.eth2Roots.Peek(blockRoot)
 	}
 	if !ok {
 		return false
@@ -1322,7 +1353,7 @@ func (f *ForkChoiceStore) payloadExecutionHashInvalidated(blockRoot common.Hash)
 	if f.executionPayloadStatus == nil {
 		return false
 	}
-	status, ok := f.executionPayloadStatus.Get(executionBlockHash)
+	status, ok := f.executionPayloadStatus.Peek(executionBlockHash)
 	return ok && status == execution_client.PayloadStatusInvalidated
 }
 
@@ -1722,7 +1753,7 @@ func (f *ForkChoiceStore) payloadStatusAuthorityWithRetention(blockRoot common.H
 		}
 	}
 	if f.payloadStatusByRoot != nil {
-		return f.payloadStatusByRoot.Get(blockRoot)
+		return f.payloadStatusByRoot.Peek(blockRoot)
 	}
 	return execution_client.PayloadStatusNone, false
 }
@@ -1750,14 +1781,6 @@ func (f *ForkChoiceStore) GetBalances(blockRoot common.Hash) (solid.Uint64ListSS
 		return nil, err
 	}
 	return st.Balances(), nil
-}
-
-func (f *ForkChoiceStore) GetInactivitiesScores(blockRoot common.Hash) (solid.Uint64ListSSZ, error) {
-	st, err := f.existingStateAtBlockRoot(blockRoot)
-	if err != nil {
-		return nil, err
-	}
-	return st.InactivityScores(), nil
 }
 
 func (f *ForkChoiceStore) GetPreviousParticipationIndicies(blockRoot common.Hash) (*solid.ParticipationBitList, error) {

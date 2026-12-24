@@ -80,6 +80,9 @@ func aheadOf(t testing.TB, st *state.CachingBeaconState) *state.CachingBeaconSta
 	require.NoError(t, ahead.SetEffectiveBalanceForValidatorAtIndex(700, 31_000_000_000))
 	for i := range 4 {
 		require.NoError(t, ahead.AddValidator(shareTestValidator(uint64(10_000+i)), 32_000_000_000))
+		ahead.AddPreviousEpochParticipationFlags(0)
+		ahead.AddCurrentEpochParticipationFlags(0)
+		ahead.AddInactivityScore(0)
 	}
 	return ahead
 }
@@ -121,11 +124,11 @@ func TestReplayStateSharesRegistryWithSyncedHead(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, wantRoot, gotRoot)
 			for index := range shareTestValidators {
-				gotIndex, ok := got.ValidatorIndexByPubkey(shareTestValidator(uint64(index)).PublicKey())
+				gotIndex, ok := got.ValidatorIndexByPubkey(shareTestValidator(uint64(index)).PublicKeyBytes())
 				require.True(t, ok)
 				require.Equal(t, uint64(index), gotIndex)
 			}
-			_, ok := got.ValidatorIndexByPubkey(shareTestValidator(10_000).PublicKey())
+			_, ok := got.ValidatorIndexByPubkey(shareTestValidator(10_000).PublicKeyBytes())
 			require.False(t, ok, "a validator the replayed state does not hold")
 			shared := sharedValidatorChunksCounter.GetValueUint64() - before
 			if testCase.wantShared {

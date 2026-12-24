@@ -36,10 +36,11 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/transition"
-	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
@@ -165,7 +166,7 @@ const (
 var prefetchAttemptTimeout = 10 * time.Second
 
 // NewGloasSuccessorValidator validates a direct successor from an immutable checkpoint state.
-func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash) func(*cltypes.SignedBeaconBlock) error {
+func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoot common.Hash, acceptAttesterSlashings bool) func(*cltypes.SignedBeaconBlock) error {
 	return func(block *cltypes.SignedBeaconBlock) error {
 		if anchorState == nil {
 			return errors.New("nil GLOAS anchor state")
@@ -175,6 +176,9 @@ func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoo
 		}
 		if block.Block.ParentRoot != anchorRoot {
 			return fmt.Errorf("GLOAS successor parent root mismatch: expected %v, received %v", anchorRoot, block.Block.ParentRoot)
+		}
+		if !acceptAttesterSlashings && forkchoice.HasAttesterSlashings(block.Block) && anchorState.BeaconConfig().AttesterSlashingsDisabled(block.Block.Slot) {
+			return forkchoice.ErrAttesterSlashingsDisabled
 		}
 		validationState, err := anchorState.Copy()
 		if err != nil {
@@ -188,8 +192,15 @@ func NewGloasSuccessorValidator(anchorState *state.CachingBeaconState, anchorRoo
 }
 
 func ValidateDownloadedGloasEnvelope(beaconCfg *clparams.BeaconChainConfig, block *cltypes.SignedBeaconBlock, env *cltypes.SignedExecutionPayloadEnvelope) error {
+	if err := validateDownloadedGloasEnvelopeBid(beaconCfg, block, env); err != nil {
+		return err
+	}
+	return cltypes.ValidateGloasEnvelopePayloadHash(beaconCfg, env)
+}
+
+func validateDownloadedGloasEnvelopeBid(beaconCfg *clparams.BeaconChainConfig, block *cltypes.SignedBeaconBlock, env *cltypes.SignedExecutionPayloadEnvelope) error {
 	if block == nil || block.Block == nil || block.Block.Body == nil {
-		return errors.New("nil Gloas beacon block")
+		return ErrEnvelopeBlockUnknown
 	}
 	signedBid := block.Block.Body.GetSignedExecutionPayloadBid()
 	if signedBid == nil || signedBid.Message == nil {
@@ -199,7 +210,7 @@ func ValidateDownloadedGloasEnvelope(beaconCfg *clparams.BeaconChainConfig, bloc
 	if err != nil {
 		return fmt.Errorf("beacon block root: %w", err)
 	}
-	return cltypes.ValidateGloasEnvelopeAgainstBid(beaconCfg, blockRoot, signedBid.Message, env)
+	return cltypes.ValidateGloasEnvelopeBidCommitment(beaconCfg, blockRoot, signedBid.Message, env)
 }
 
 func backfilledGloasEnvelopeSigningKey(anchorState *state.CachingBeaconState, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) (common.Bytes48, bool, error) {
@@ -241,16 +252,11 @@ func validateBackfilledGloasEnvelopeSignature(anchorState *state.CachingBeaconSt
 	if err != nil {
 		return fmt.Errorf("compute builder domain: %w", err)
 	}
-	signingRoot, err := fork.ComputeSigningRoot(envelope.Message, domain)
-	if err != nil {
-		return fmt.Errorf("compute envelope signing root: %w", err)
-	}
-	valid, err := bls.Verify(envelope.Signature[:], signingRoot[:], publicKey[:])
-	if err != nil {
-		return fmt.Errorf("verify envelope signature: %w", err)
-	}
-	if !valid {
-		return errors.New("invalid signature on GLOAS execution payload envelope")
+	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, publicKey); err != nil {
+		if errors.Is(err, eth2.ErrInvalidEnvelopeSignature) {
+			return fmt.Errorf("invalid signature on GLOAS execution payload envelope: %w", err)
+		}
+		return fmt.Errorf("GLOAS execution payload envelope signature check: %w", err)
 	}
 	return nil
 }
@@ -303,10 +309,13 @@ func (b *BackwardBeaconDownloader) SetGloasSuccessorValidator(validate func(*clt
 func (b *BackwardBeaconDownloader) SetGloasEnvelopeSignatureValidator(anchorState *state.CachingBeaconState) {
 	b.gloasSignatureState = anchorState
 	b.validateGloasEnvelope = func(block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) error {
-		if err := ValidateDownloadedGloasEnvelope(b.beaconCfg, block, envelope); err != nil {
+		if err := validateDownloadedGloasEnvelopeBid(b.beaconCfg, block, envelope); err != nil {
 			return err
 		}
-		return validateBackfilledGloasEnvelopeSignature(b.gloasSignatureState, block, envelope)
+		if err := validateBackfilledGloasEnvelopeSignature(b.gloasSignatureState, block, envelope); err != nil {
+			return err
+		}
+		return cltypes.ValidateGloasEnvelopePayloadHash(b.beaconCfg, envelope)
 	}
 }
 
@@ -825,7 +834,7 @@ func (b *BackwardBeaconDownloader) resolveGloasLookahead(ctx context.Context, bl
 		return false, nil
 	}
 	if b.httpFallbackURL != "" {
-		log.Warn("[BackwardBeaconDownloader] checkpoint sync URL cannot serve the GLOAS anchor successor, persisting the anchor without payload classification",
+		log.Warn("[BackwardBeaconDownloader] no valid GLOAS anchor successor from the checkpoint sync URL, persisting the anchor without payload classification",
 			"root", b.expectedRoot, "slot", block.Block.Slot)
 	}
 	b.prevBatchTopBlock = block
@@ -977,6 +986,10 @@ func (b *BackwardBeaconDownloader) fetchGloasSuccessorRange(ctx context.Context,
 		return nil, nil
 	}
 	if err := b.validateGloasSuccessor(successor); err != nil {
+		if errors.Is(err, forkchoice.ErrAttesterSlashingsDisabled) && b.awaitingInitialGloasBlock() {
+			b.gloasSuccessorSourceFailures++
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: %w", errInvalidCanonicalGloasSuccessor, err)
 	}
 	return successor, nil

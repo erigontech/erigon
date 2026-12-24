@@ -27,7 +27,7 @@ import (
 	"testing"
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -3778,7 +3778,7 @@ func TestAddLocalTxnsReplacesSetCodeTxnWithSameAuthorization(t *testing.T) {
 
 	require.NotContains(t, pool.byHash, string(original.IDHash[:]))
 	require.Contains(t, pool.byHash, string(replacement.IDHash[:]))
-	require.Same(t, pool.byHash[string(replacement.IDHash[:])], pool.auths[auth])
+	require.Same(t, pool.byHash[string(replacement.IDHash[:])], authHolder(t, pool, auth))
 }
 
 func TestOnNewBlockKeepsOriginalWhenUnwoundReplacementRejected(t *testing.T) {
@@ -4072,7 +4072,7 @@ func TestRemoteAdmissionAboveAccountSlots(t *testing.T) {
 	installed := pool.byHash[string(resubmitted.IDHash[:])]
 	require.NotNil(t, installed)
 	require.Same(t, &resubmitted, installed.TxnSlot)
-	require.Same(t, installed, pool.auths[auth])
+	require.Same(t, installed, authHolder(t, pool, auth))
 }
 
 func TestSenderPenaltyKeepsBatchTogetherForPromotion(t *testing.T) {

@@ -46,7 +46,6 @@ type stubP2P struct {
 	ps            *pubsub.PubSub
 	lastUseful    map[peer.ID]time.Time
 	lostDuplicate bool
-	heads         *p2p.PeerHeads
 }
 
 func (s stubP2P) Pubsub() *pubsub.PubSub                      { return s.ps }
@@ -61,7 +60,7 @@ func (s stubP2P) PeerLastUseful(pid peer.ID) (time.Time, bool) {
 	t, ok := s.lastUseful[pid]
 	return t, ok
 }
-func (s stubP2P) PeerHeads() *p2p.PeerHeads         { return s.heads }
+func (s stubP2P) PeerHeads() *p2p.PeerHeads         { return nil }
 func (s stubP2P) ConsumeDuplicateLoss(peer.ID) bool { return s.lostDuplicate }
 
 func testSentinel(t *testing.T, h host.Host) *Sentinel {

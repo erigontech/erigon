@@ -152,16 +152,16 @@ func HomeDir() string {
 	return ""
 }
 
-func DBPageSizeFlagUnmarshal(cliCtx *cli.Command, flagName, flagUsage string) datasize.ByteSize {
+func DBPageSizeFlagUnmarshal(cliCtx *cli.Command, flagName, flagUsage string) (datasize.ByteSize, error) {
 	var pageSize datasize.ByteSize
 	if err := pageSize.UnmarshalText([]byte(cliCtx.String(flagName))); err != nil {
-		panic(err)
+		return 0, fmt.Errorf("failed to parse --%s: %w", flagName, err)
 	}
 	sz := pageSize.Bytes()
 	if !isPowerOfTwo(sz) || sz < 256 || sz > 64*1024 {
-		panic(fmt.Errorf("invalid --%s: %d, see: %s", flagName, sz, flagUsage))
+		return 0, fmt.Errorf("invalid --%s: %d, see: %s", flagName, sz, flagUsage)
 	}
-	return pageSize
+	return pageSize, nil
 }
 
 func isPowerOfTwo(n uint64) bool {

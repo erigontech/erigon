@@ -404,7 +404,11 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		if hasWrite := s.writeHit(addr, path, key, r); hasWrite {
 			if res.Status() == MVReadResultDone {
 				if prHeader, prOK := s.reads.getHeader(addr, path, key); prOK {
-					if hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
+					// An earlier read recorded wiped at an in-block destruct still holds over a floor
+					// at or below it, even after a revival has written false to the SelfDestruct cell.
+					wipedRead := r.life.state != LifecycleLive && hdr.Version.TxIndex <= r.life.destroyedAt &&
+						prHeader.Version == Version{TxIndex: r.life.destroyedAt, Incarnation: r.life.wipeInc}
+					if !wipedRead && hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
 						s.recordDep(hdr.Version.TxIndex)
 						if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
 							fmt.Printf("%d (%d.%d) WR DEP (%d.%d)!=(%d.%d) %x %s\n",
@@ -793,10 +797,8 @@ func readAccountInternal(s *TransactionState, addr accounts.Address) (*accounts.
 	}
 }
 
-// SeedOrigin publishes acc as addr's committed origin (at originIndex) for the one
-// write path that obtains a committed account outside the read path: calcFees credits
-// the fee recipients' Balance via a versionedStateReader with no seeding read, so
-// without this their whole-account base is absent and the apply compose wipes it.
+// SeedOrigin publishes the account base for writes computed outside the
+// execution read path, so account composition preserves the other fields.
 func SeedOrigin(vm *VersionMap, addr accounts.Address, acc *accounts.Account) {
 	if vm == nil || acc == nil {
 		return
@@ -1425,6 +1427,10 @@ func refreshCodeHash(s *TransactionState, addr accounts.Address, currentHash acc
 	case outcomeReturnEmpty:
 		return accounts.EmptyCodeHash, r.source, r.version, nil
 	case outcomeReturnDefault:
+		// currentHash is the stored hash of an existing account: normalize it as readCodeHash does.
+		if currentHash.IsEmpty() {
+			currentHash = accounts.EmptyCodeHash
+		}
 		if r.recordVR {
 			s.reads.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{r.hdr, currentHash})
 		}

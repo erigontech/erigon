@@ -314,7 +314,7 @@ func fillProposerDuties(duties []proposerDuties, s *raw.BeaconState, expectedSlo
 			return err
 		}
 		duties[i] = proposerDuties{
-			Pubkey:         pk,
+			Pubkey:         common.Bytes48(pk),
 			ValidatorIndex: proposerIndex,
 			Slot:           expectedSlot + uint64(i),
 		}
@@ -516,7 +516,7 @@ func (a *ApiHandler) proposerDutiesForMissedEpoch(ctx context.Context, tx kv.Tx,
 		if errors.Is(err, state_accessors.ErrValidatorTableBehind) || errors.Is(err, state_accessors.ErrValidatorTableHistoryDisabled) {
 			return nil, a.missingValidatorTableCoverage(epoch, *slot)
 		}
-		if errors.Is(err, historical_states_reader.ErrDumpNotFound) {
+		if errors.Is(err, historical_states_reader.ErrDumpNotFound) || errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) {
 			return nil, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), err)
 		}
 		return nil, err

@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -272,6 +273,9 @@ func (b *CachingBeaconState) initCaches() error {
 }
 
 func (b *CachingBeaconState) InitBeaconState() error {
+	if err := b.checkListLengths(); err != nil {
+		return err
+	}
 	b.rebuildPubkeyIndex()
 	return b.reinitCaches(nil)
 }
@@ -281,6 +285,9 @@ func (b *CachingBeaconState) InitBeaconState() error {
 // or does not call it. The state then shares the reference's registry chunks and pubkey index
 // where they match, and returns the number of shared chunks.
 func (b *CachingBeaconState) InitBeaconStateSharing(view func(func(ref *CachingBeaconState))) (int, error) {
+	if err := b.checkListLengths(); err != nil {
+		return 0, err
+	}
 	var (
 		snapshot = solid.NewValidatorSet(0)
 		refBase  *pubkeyIndexBase
@@ -301,6 +308,27 @@ func (b *CachingBeaconState) InitBeaconStateSharing(view func(func(ref *CachingB
 		b.rebuildPubkeyIndex()
 	}
 	return shared, b.reinitCaches(nil)
+}
+
+func (b *CachingBeaconState) checkListLengths() error {
+	want := b.ValidatorLength()
+	check := func(name string, got int) error {
+		if got != want {
+			return fmt.Errorf("%s has length %d, validators have length %d", name, got, want)
+		}
+		return nil
+	}
+	if err := check("balances", b.Balances().Length()); err != nil {
+		return err
+	}
+	if b.Version() < clparams.AltairVersion {
+		return nil
+	}
+	return errors.Join(
+		check("previous_epoch_participation", b.PreviousEpochParticipation().Length()),
+		check("current_epoch_participation", b.CurrentEpochParticipation().Length()),
+		check("inactivity_scores", b.InactivityScores().Length()),
+	)
 }
 
 func (b *CachingBeaconState) rebuildPubkeyIndex() {

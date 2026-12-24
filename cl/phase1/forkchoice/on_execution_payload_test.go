@@ -5586,6 +5586,11 @@ func TestExecutionPayloadEnvelopeCurrentStateCopiesAreCoherent(t *testing.T) {
 	for range 1_000 {
 		require.NoError(t, blockState.AddValidator(validator, cfg.MaxEffectiveBalance))
 	}
+	for blockState.PreviousEpochParticipation().Length() < blockState.ValidatorLength() {
+		blockState.AddPreviousEpochParticipationFlags(0)
+		blockState.AddCurrentEpochParticipationFlags(0)
+		blockState.AddInactivityScore(0)
+	}
 	root := envelope.Message.BeaconBlockRoot
 	beforeRoot, err := blockState.HashSSZ()
 	require.NoError(t, err)

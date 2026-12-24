@@ -16,7 +16,7 @@
 
 package mdbx
 
-func RoTxPoolLen(db *MdbxKV) int { return len(db.roTxPool) }
+func RoTxPoolLen(db *MdbxKV) int { return db.roTxPool.Len() }
 
 func ScannedSpaceDirty(tx *MdbxTx) (uint64, error) {
 	info, err := tx.tx.Info(true)
