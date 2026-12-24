@@ -567,3 +567,39 @@ func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestPoolSenderTouchRetriesBeforePredecessorCommit(t *testing.T) {
+	a := accounts.InternAddress(common.HexToAddress("0xa1"))
+	b := accounts.InternAddress(common.HexToAddress("0xb1"))
+	d := newDepsTest(t, valueTransfers([]accounts.Address{a, b}, []accounts.Address{b, a}))
+	pt := d.be.poolTasks[d.tx(1)]
+	require.NotNil(t, pt)
+	require.True(t, pt.tv.ChargesSenderAtValidation(0))
+	require.Less(t, d.be.frontier(), d.tx(0))
+	result := &exec.TxResult{Dep: -1, TxOut: &state.WriteSet{}}
+	result.TxIn.SetNonce(b, state.VersionedRead[uint64]{})
+
+	require.True(t, pt.afterRun(d.pe.pool, result, false))
+	require.Equal(t, psReexec, pt.next)
+	require.Equal(t, 1, pt.reruns)
+	require.Empty(t, d.be.wakeAt)
+	require.True(t, pt.bumpInc(d.pe.pool))
+	require.False(t, pt.tv.ChargesSenderAtValidation(int(pt.tv.Incarnation)))
+
+	result.Err = errors.New("nonce too high")
+	require.False(t, pt.afterRun(d.pe.pool, result, false))
+	require.Equal(t, []*poolTask{pt}, d.be.wakeAt[d.tx(0)])
+}
+
+func TestPoolSenderErrorWaitsForPredecessorCommit(t *testing.T) {
+	a := accounts.InternAddress(common.HexToAddress("0xa1"))
+	b := accounts.InternAddress(common.HexToAddress("0xb1"))
+	d := newDepsTest(t, valueTransfers([]accounts.Address{a, a}, []accounts.Address{b, b}))
+	pt := d.be.poolTasks[d.tx(1)]
+	require.NotNil(t, pt)
+	require.True(t, pt.tv.ChargesSenderAtValidation(0))
+	result := &exec.TxResult{Dep: -1, Err: errors.New("nonce too high")}
+
+	require.False(t, pt.afterRun(d.pe.pool, result, false))
+	require.Equal(t, []*poolTask{pt}, d.be.wakeAt[d.tx(0)])
+}
