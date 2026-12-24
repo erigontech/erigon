@@ -428,6 +428,7 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 
 		totalReward := TotalReward{ValidatorIndex: int64(index), InclusionDelay: new(int64)}
 		idealReward := IdealReward{EffectiveBalance: int64(currentValidator.EffectiveBalance()), InclusionDelay: new(int64)}
+		// if it is not eligible for rewards, then do not continue further
 		if !(currentValidator.Active(prevEpoch) || (currentValidator.Slashed() && prevEpoch+1 < currentValidator.WithdrawableEpoch())) {
 			response.IdealRewards = append(response.IdealRewards, idealReward)
 			response.TotalRewards = append(response.TotalRewards, totalReward)
