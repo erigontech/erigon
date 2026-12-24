@@ -61,6 +61,11 @@ func (a *ApiHandler) getHeaders(w http.ResponseWriter, r *http.Request) (*beacon
 		if err != nil {
 			return nil, err
 		}
+		if a.enableMemoizedHeadState {
+			if root, slot, ok := a.syncedData.SelectedHead(); ok && slot == *querySlot {
+				headRoot, canonicalRoot = root, root
+			}
+		}
 		candidates, err = blockRootsAtSlot(tx, canonicalRoot, *querySlot)
 		if err != nil {
 			return nil, err
@@ -111,8 +116,8 @@ func (a *ApiHandler) getHeaders(w http.ResponseWriter, r *http.Request) (*beacon
 
 func blockRootsAtSlot(tx kv.Tx, first common.Hash, slot uint64) ([]common.Hash, error) {
 	roots, err := beacon_indicies.ReadBlockRootsAtSlot(tx, slot)
-	if err != nil || first == (common.Hash{}) {
-		return roots, err
+	if err != nil {
+		return nil, err
 	}
 	roots = slices.DeleteFunc(roots, func(root common.Hash) bool { return root == first })
 	return append([]common.Hash{first}, roots...), nil
