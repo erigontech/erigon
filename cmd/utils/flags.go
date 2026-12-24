@@ -1976,7 +1976,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 			log.Warn("Caplin's immediate blob backfilling is disabled when engine API is enabled")
 		}
 	}
-	warnDeprecatedCaplinRetentionFlags(ctx, cfg.NetworkID, cfg.CaplinConfig.Retention.Sidecars)
+	warnDeprecatedCaplinRetentionFlags(ctx, cfg.NetworkID, &cfg.CaplinConfig)
 
 	cfg.CaplinConfig.ImmediateBlobsBackfilling = ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
 	for i, endpoint := range ctx.StringSlice(CaplinBlobsBackfillEndpointFlag.Name) {

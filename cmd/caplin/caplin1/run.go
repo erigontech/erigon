@@ -22,6 +22,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"time"
 
@@ -150,7 +151,8 @@ func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
 		}).Open(ctx)
 }
 
-func ResolveCaplinRetention(ctx context.Context, indexPath string, config *clparams.CaplinConfig, logger log.Logger) error {
+func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string, config *clparams.CaplinConfig, logger log.Logger) error {
+	indexPath := dirs.CaplinIndexing
 	existed, err := dir.FileExist(filepath.Join(indexPath, "mdbx.dat"))
 	if err != nil {
 		return err
@@ -181,10 +183,18 @@ func ResolveCaplinRetention(ctx context.Context, indexPath string, config *clpar
 			return nil
 		}
 		if !stored.MayChangeTo(config.Retention) {
-			return fmt.Errorf("cannot change Caplin retention (stored %s, requested %s). To reset, stop the node, run erigon seg reset, delete %s and start with the new flags",
-				stored.Flags(), config.Retention.Flags(), filepath.Dir(indexPath))
+			datadirArg := `"` + dirs.DataDir + `"`
+			if runtime.GOOS != "windows" {
+				datadirArg = dir.ShellQuote(dirs.DataDir)
+			}
+			reset := "erigon seg reset --datadir=" + datadirArg
+			if chain != "" {
+				reset += " --chain=" + chain
+			}
+			return fmt.Errorf("cannot change Caplin retention (stored %s, requested %s). To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
+				stored.Flags(), config.Retention.Flags(), reset, filepath.Dir(indexPath))
 		}
-	} else if existed && !config.RetentionSet {
+	} else if config.RetentionAdvice != "" || existed && !config.RetentionSet {
 		return nil
 	}
 	if err := beacon_indicies.WriteCaplinRetention(tx, config.Retention); err != nil {

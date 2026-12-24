@@ -292,7 +292,7 @@ func New(
 	dirs := stack.Config().Dirs
 	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet())
 	if embeddedCaplin && !caplinConfig.EnableEngineAPI {
-		if err := caplin1.ResolveCaplinRetention(ctx, dirs.CaplinIndexing, &caplinConfig, logger); err != nil {
+		if err := caplin1.ResolveCaplinRetention(ctx, dirs, config.Snapshot.ChainName, &caplinConfig, logger); err != nil {
 			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
 		}
 		if caplinConfig.SnapshotGenerationEnabled && caplinConfig.Retention.Sidecars.FromSlot() > 0 {
@@ -300,6 +300,17 @@ func New(
 		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
 		config.CaplinConfig.RetentionStored = caplinConfig.RetentionStored
+		if caplinConfig.ColumnKeepSlots > 0 && caplinConfig.ColumnKeepSlots < caplinConfig.Retention.Sidecars.Distance() {
+			return nil, fmt.Errorf("--caplin.columns-keep-slots=%d keeps fewer data columns than the stored Caplin retention %s: remove --caplin.columns-keep-slots",
+				caplinConfig.ColumnKeepSlots, caplinConfig.Retention.Flags())
+		}
+		if caplinConfig.RetentionAdvice != "" {
+			if caplinConfig.RetentionStored {
+				logger.Warn("Remove the deprecated Caplin flags: they change this run only. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs", "stored", caplinConfig.Retention.Flags())
+			} else {
+				logger.Warn("Deprecated Caplin flags: " + caplinConfig.RetentionAdvice)
+			}
+		}
 	}
 
 	options := newOptions{}

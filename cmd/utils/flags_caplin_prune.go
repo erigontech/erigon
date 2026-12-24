@@ -145,7 +145,8 @@ func caplinPruneSidecars(ctx *cli.Command, networkID uint64, allBlocks bool) (cl
 	return clparams.CaplinFloor{Slot: slot}, nil
 }
 
-func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, sidecars clparams.CaplinFloor) {
+func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, config *clparams.CaplinConfig) {
+	config.RetentionAdvice = ""
 	var set []string
 	for _, name := range []string{
 		CaplinArchiveBlocksFlag.Name, CaplinArchiveStatesFlag.Name, CaplinArchiveBlobsFlag.Name, CaplinArchiveBlobsFromSlotFlag.Name,
@@ -160,17 +161,27 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, side
 		if len(set) == 1 {
 			warning = " is deprecated and goes away in the next release"
 		}
+		sidecars := config.Retention.Sidecars
 		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!sidecars.Archive || sidecars.FromSlot() > 0)
+		var advice string
+		deferAdvice := false
 		if !caplinPruneFlagsSet(ctx) {
-			warning += "; " + caplinNewRetentionForm(ctx, networkID)
+			deferAdvice = ctx.IsSet(CaplinImmediateBlobBackfillFlag.Name) || ctx.IsSet(CaplinColumnKeepSlotsFlag.Name) ||
+				ctx.IsSet(CaplinDisableBlobPruningFlag.Name)
+			advice = caplinNewRetentionForm(ctx, networkID)
 			if wouldDelete {
-				warning += "; --caplin.blobs-no-pruning has no new form"
+				advice += "; --caplin.blobs-no-pruning has no new form"
 			}
 		} else if ctx.IsSet(CaplinDisableBlobPruningFlag.Name) {
-			warning += "; it has no new form"
+			advice = "it has no new form"
 		}
 		if wouldDelete {
-			warning += ": without it, blob sidecars older than the retention are deleted"
+			advice += ": without it, blob sidecars older than the retention are deleted"
+		}
+		if deferAdvice {
+			config.RetentionAdvice = advice
+		} else if advice != "" {
+			warning += "; " + advice
 		}
 		log.Warn(strings.Join(set, ", ") + warning)
 	}
