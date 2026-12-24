@@ -49,11 +49,11 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
-func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool) error {
+func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool, sampledSlot uint64) error {
 	t.Helper()
 	cfg := &clparams.MainnetBeaconConfig
 	blocks, preState, postState := tests.GetPhase0Random()
-	firstSlot, lastSlot, genesisSlot := blocks[0].Block.Slot, blocks[len(blocks)-1].Block.Slot, preState.Slot()
+	lastSlot, genesisSlot := blocks[len(blocks)-1].Block.Slot, preState.Slot()
 	dirs := datadir.New(t.TempDir())
 	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 	chainConfig := *chainspec.Bloatnet.Config
@@ -125,7 +125,7 @@ func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool) error {
 	tests.LoadChain(blocks, indexDB, t)
 	indexDB.Close()
 
-	seed := strconv.FormatInt(seedSamplingSlot(t, firstSlot, snaptype.CaplinMergeLimit), 10)
+	seed := strconv.FormatInt(seedSamplingSlot(t, sampledSlot, snaptype.CaplinMergeLimit), 10)
 	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
 	return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CaplinStateReplay", "--skip-check", "TorrentPieces", "--sample", "1", "--seed", seed})
 }
@@ -144,6 +144,11 @@ func seedSamplingSlot(t *testing.T, slot, limit uint64) int64 {
 }
 
 func TestIntegrityCaplinStateReplay(t *testing.T) {
-	require.NoError(t, caplinStateReplayCommand(t, false))
-	require.ErrorContains(t, caplinStateReplayCommand(t, true), "CaplinStateReplay: slot 8288: expected state root")
+	const blockSlot, blocklessSlot = uint64(8288), uint64(5000)
+	require.NoError(t, caplinStateReplayCommand(t, false, blockSlot))
+	require.ErrorContains(t, caplinStateReplayCommand(t, true, blockSlot), "CaplinStateReplay: slot 8288: expected state root")
+
+	err := caplinStateReplayCommand(t, false, blocklessSlot)
+	require.ErrorContains(t, err, "no sampled slot")
+	require.NotErrorIs(t, err, integrity.ErrSkipped)
 }

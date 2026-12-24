@@ -82,7 +82,7 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 		}
 	}
 	if firstErr == nil && checked == 0 {
-		return fmt.Errorf("%w: no sampled slot up to %d has a block (seed %d, sample ratio %g)", ErrSkipped, lastSlot, sc.Seed, sc.SampleRatio)
+		return fmt.Errorf("CaplinStateReplay: compared no state: no sampled slot up to %d has a block (seed %d, sample ratio %g)", lastSlot, sc.Seed, sc.SampleRatio)
 	}
 	logger.Info("[integrity] CaplinStateReplay: compared state roots", "states", checked, "lastSlot", lastSlot)
 	return firstErr

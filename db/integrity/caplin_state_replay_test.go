@@ -368,3 +368,29 @@ func TestCaplinStateReplayIsNamedButNotDefault(t *testing.T) {
 	require.Contains(t, SlowChecks, CaplinStateReplay)
 	require.NotContains(t, FastChecks, CaplinStateReplay)
 }
+
+type blocklessBeaconReader struct {
+	freezeblocks.BeaconSnapshotReader
+}
+
+func (blocklessBeaconReader) ReadBeaconBlockBodyBySlot(context.Context, kv.Tx, uint64) (*cltypes.SignedBeaconBlock, error) {
+	return nil, nil
+}
+
+func TestCheckCaplinStateReplayFailsWhenNothingWasCompared(t *testing.T) {
+	f := newCaplinStateReplayFixture(t)
+	for _, tc := range []struct {
+		name   string
+		ratio  float64
+		blocks freezeblocks.BeaconSnapshotReader
+	}{
+		{name: "no slot sampled", ratio: 1e-12, blocks: f.blocks},
+		{name: "no sampled slot has a block", ratio: 1, blocks: blocklessBeaconReader{f.blocks}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := f.replay(t.Context(), t, tc.ratio, 1, false, tc.blocks)
+			require.ErrorContains(t, err, "no sampled slot")
+			require.NotErrorIs(t, err, ErrSkipped)
+		})
+	}
+}
