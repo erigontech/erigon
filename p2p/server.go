@@ -461,6 +461,17 @@ func (srv *Server) updateLocalNodeStaticAddrCache() {
 	srv.localnodeAddrCache.Store(&localNodeAddr)
 }
 
+func (srv *Server) updateLocalNode(update func()) bool {
+	srv.lock.Lock()
+	defer srv.lock.Unlock()
+	if srv.quitCtx.Err() != nil {
+		return false
+	}
+	update()
+	srv.updateLocalNodeStaticAddrCache()
+	return true
+}
+
 func (srv *Server) setupLocalNode() error {
 	// Create the devp2p handshake.
 	pubkey := crypto.MarshalPubkey(&srv.PrivateKey.PublicKey)
@@ -500,14 +511,7 @@ func (srv *Server) setupLocalNode() error {
 		tracker := &externalIPTracker{
 			nat: srv.NAT,
 			set: func(ip net.IP) bool {
-				srv.lock.Lock()
-				defer srv.lock.Unlock()
-				if srv.quitCtx.Err() != nil {
-					return false
-				}
-				srv.localnode.SetStaticIP(ip)
-				srv.updateLocalNodeStaticAddrCache()
-				return true
+				return srv.updateLocalNode(func() { srv.localnode.SetStaticIP(ip) })
 			},
 			logger: srv.logger,
 		}
@@ -558,7 +562,9 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 		if !realaddr.IP.IsLoopback() && srv.NAT.SupportsMapping() {
 			srv.loopWG.Go(func() {
 				defer dbg.LogPanic()
-				nat.Map(srv.NAT, srv.quit, "udp", realaddr.Port, realaddr.Port, "ethereum discovery", srv.logger)
+				nat.Map(srv.NAT, srv.quit, "udp", realaddr.Port, realaddr.Port, "ethereum discovery", srv.logger, func(port uint16) {
+					srv.updateLocalNode(func() { srv.localnode.SetFallbackUDP(int(port)) })
+				})
 			})
 		}
 	}
@@ -703,7 +709,9 @@ func (srv *Server) setupListening() error {
 		if !tcp.IP.IsLoopback() && (srv.NAT != nil) && srv.NAT.SupportsMapping() {
 			srv.loopWG.Go(func() {
 				defer dbg.LogPanic()
-				nat.Map(srv.NAT, srv.quit, "tcp", tcp.Port, tcp.Port, "ethereum p2p", srv.logger)
+				nat.Map(srv.NAT, srv.quit, "tcp", tcp.Port, tcp.Port, "ethereum p2p", srv.logger, func(port uint16) {
+					srv.updateLocalNode(func() { srv.localnode.Set(enr.TCP(port)) })
+				})
 			})
 		}
 	}
@@ -1202,8 +1210,8 @@ type NodeInfo struct {
 	ENR   string `json:"enr"`   // Ethereum Node Record
 	IP    string `json:"ip"`    // IP address of the node
 	Ports struct {
-		Discovery int `json:"discovery"` // UDP listening port for discovery protocol
-		Listener  int `json:"listener"`  // TCP listening port for RLPx
+		Discovery int `json:"discovery"`
+		Listener  int `json:"listener"`
 	} `json:"ports"`
 	ListenAddr string         `json:"listenAddr"`
 	Protocols  map[string]any `json:"protocols"`
