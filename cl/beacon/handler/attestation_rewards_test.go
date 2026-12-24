@@ -309,6 +309,7 @@ func TestAttestationRewardsAltairForkChoice(t *testing.T) {
 				st.SetCurrentEpochParticipation(solid.NewParticipationBitList(st.ValidatorLength(), int(h.beaconChainCfg.ValidatorRegistryLimit)))
 				for i := range st.ValidatorLength() {
 					st.CurrentEpochParticipation().Set(i, byte(cltypes.ParticipationFlags(0).Add(int(h.beaconChainCfg.TimelyTargetFlagIndex))))
+					require.NoError(t, st.SetValidatorInactivityScore(i, uint64(i)%(h.beaconChainCfg.InactivityScoreRecoveryRate-h.beaconChainCfg.InactivityScoreBias)))
 				}
 			}
 			fcu.StateAtBlockRootVal[fcu.HeadVal] = st
