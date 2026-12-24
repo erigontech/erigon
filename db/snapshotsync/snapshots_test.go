@@ -2795,6 +2795,37 @@ func TestRemoveOverlapsUnlinksOrphanedIdxAfterTheCallback(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(dir, orphan))
 }
 
+func TestRemoveOverlapsKeepsTheIdxOfAnUnopenedSegment(t *testing.T) {
+	for _, typ := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+		t.Run(typ.Name(), func(t *testing.T) {
+			logger := log.New()
+			dir := t.TempDir()
+			write := func(to uint64) []string {
+				f := typ.FileInfo(dir, 0, to)
+				c, err := seg.NewCompressor(t.Context(), "test", f.Path, dir, seg.DefaultCfg, log.LvlDebug, logger)
+				require.NoError(t, err)
+				defer c.Close()
+				c.DisableFsync()
+				require.NoError(t, c.AddWord([]byte{1}))
+				require.NoError(t, c.Compress())
+				require.NoError(t, BeaconSimpleIdx(t.Context(), f, 0, dir, &background.Progress{}, log.LvlDebug, logger))
+				return []string{f.Path, filepath.Join(dir, typ.IdxFileNames(0, to)[0])}
+			}
+			write(2_000)
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, snaptype.CaplinSnapshotTypes, snaptype.BeaconBlocks, false, logger)
+			defer s.Close()
+			require.NoError(t, s.OpenFolder())
+			unopened := write(1_000)
+
+			require.NoError(t, s.RemoveOverlaps(nil))
+
+			for _, f := range unopened {
+				require.FileExists(t, f)
+			}
+		})
+	}
+}
+
 // Caplin merges beacon blocks alone, so a merged beacon file stays visible and the cleanup removes its inputs.
 func TestCaplinMergedFileReplacesItsInputs(t *testing.T) {
 	logger := log.New()
