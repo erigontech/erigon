@@ -333,6 +333,7 @@ var snapshotCommand = cli.Command{
 				&removeLocalFlag,
 				&allowMixedStateFlag,
 				&resetCaplinFlag,
+				&resetCaplinBlobsFlag,
 				&PreverifiedFlag,
 			},
 		},

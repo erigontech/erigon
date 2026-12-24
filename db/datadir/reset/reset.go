@@ -43,6 +43,7 @@ type Reset struct {
 	// AllowMixedStateBuilds skips the commitment/state build check.
 	AllowMixedStateBuilds bool
 	RemoveCaplin          bool
+	RemoveCaplinBlobs     bool
 	Dirs                  *datadir.Dirs
 
 	stats struct {
@@ -347,6 +348,9 @@ func (reset *Reset) Run() (err error) {
 }
 
 func (reset *Reset) caplinStoresWithData() (stores []string, errs error) {
+	if _, err := dirHasEntries(filepath.Dir(reset.Dirs.CaplinIndexing)); err != nil {
+		return nil, err
+	}
 	for _, store := range []string{
 		reset.Dirs.CaplinIndexing,
 		reset.Dirs.CaplinBlobs,
@@ -381,7 +385,7 @@ func dirHasEntries(path string) (bool, error) {
 func (reset *Reset) doCaplin(stores []string) error {
 	if !reset.RemoveCaplin {
 		if len(stores) > 0 {
-			reset.Logger.Warn("Caplin stores left in place and may no longer match the node's files, --caplin removes them", "stores", strings.Join(stores, ", "))
+			reset.Logger.Warn("Caplin stores left in place and may no longer match the node's files. Use --caplin to reset Caplin. Add --caplin-blobs to remove blob sidecars and data columns.", "stores", strings.Join(stores, ", "))
 		}
 		return nil
 	}
@@ -389,8 +393,16 @@ func (reset *Reset) doCaplin(stores []string) error {
 		reset.Logger.Info("No Caplin database or hot stores found (normal with an external consensus client), --caplin removes nothing")
 		return nil
 	}
-	if slices.Contains(stores, reset.Dirs.CaplinBlobs) || slices.Contains(stores, reset.Dirs.CaplinColumnData) {
-		reset.Logger.Warn("Peers need not serve blob sidecars and data columns older than the network's serving window; after the reset the older ones may come back only from a blob snapshot file or an archive endpoint")
+	isSidecarStore := func(store string) bool {
+		return store == reset.Dirs.CaplinBlobs || store == reset.Dirs.CaplinColumnData
+	}
+	if slices.ContainsFunc(stores, isSidecarStore) {
+		if reset.RemoveCaplinBlobs {
+			reset.Logger.Warn("Peers need not serve blob sidecars and data columns older than the network's serving window; after the reset the older ones may come back only from a blob snapshot file or an archive endpoint")
+		} else {
+			reset.Logger.Info("Keeping caplin/blobs and caplin/column. Caplin needs the block index to serve these files. Add --caplin-blobs to remove both stores.")
+			stores = slices.DeleteFunc(stores, isSidecarStore)
+		}
 	}
 	for _, store := range stores {
 		reset.Logger.Info("Removing Caplin dir", "path", reset.pathForLog(store))

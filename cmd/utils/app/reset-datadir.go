@@ -46,7 +46,13 @@ var (
 	}
 	resetCaplinFlag = cli.BoolFlag{
 		Name:     "caplin",
-		Usage:    "Also remove Caplin's database and hot stores under <datadir>/caplin. The genesis state is kept.",
+		Usage:    "Also remove caplin/indexing, caplin/latest and caplin/history. Keep caplin/genesis-state. Blob sidecars and data columns stay unless you add --caplin-blobs.",
+		Value:    false,
+		Category: "Reset",
+	}
+	resetCaplinBlobsFlag = cli.BoolFlag{
+		Name:     "caplin-blobs",
+		Usage:    "Also remove caplin/blobs and caplin/column. Requires --caplin. Peers need not serve data older than the network's serving window.",
 		Value:    false,
 		Category: "Reset",
 	}
@@ -82,6 +88,11 @@ func keepLocalSnapshots(cliCtx *cli.Command) (bool, error) {
 }
 
 func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
+	removeCaplin := cliCtx.Bool(resetCaplinFlag.Name)
+	removeCaplinBlobs := cliCtx.Bool(resetCaplinBlobsFlag.Name)
+	if removeCaplinBlobs && !removeCaplin {
+		return errors.New("--caplin-blobs requires --caplin")
+	}
 	// This is set up in snapshots cli.Command.Before.
 	logger := log.Root()
 	keepLocal, err := keepLocalSnapshots(cliCtx)
@@ -160,7 +171,8 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 		Dirs:                  &dirs,
 		RemoveUnknown:         !keepLocal,
 		AllowMixedStateBuilds: allowMixedState,
-		RemoveCaplin:          cliCtx.Bool(resetCaplinFlag.Name),
+		RemoveCaplin:          removeCaplin,
+		RemoveCaplinBlobs:     removeCaplinBlobs,
 		Logger:                logger,
 		PreverifiedSnapshots:  cfg.Preverified.Items,
 		RemoveFunc: func(osName reset.OsFilePath) error {
