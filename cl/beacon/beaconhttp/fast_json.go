@@ -28,26 +28,18 @@ type FastJSONMarshaler interface {
 	MarshalBeaconJSONTo(*jsonstream.Stream) error
 }
 
-func encodeJSONResponse(w io.Writer, ans any) error {
-	if r, ok := ans.(*BeaconResponse); ok && r != nil {
-		if fm, ok := r.Data.(FastJSONMarshaler); ok && len(r.Extra) == 0 && !isNil(r.Data) {
-			return writeBeaconResponseFastJSON(w, r, fm)
-		}
-		ans = r.jsonFields()
+func (r *BeaconResponse) encodeJSON(w io.Writer) error {
+	data, ok := r.Data.(FastJSONMarshaler)
+	if !ok || len(r.Extra) != 0 || isNil(r.Data) {
+		return json.NewEncoder(w).Encode(r.jsonFields())
 	}
-	return json.NewEncoder(w).Encode(ans)
-}
 
-func writeBeaconResponseFastJSON(w io.Writer, r *BeaconResponse, data FastJSONMarshaler) error {
 	s := jsonstream.Get(w)
 	defer jsonstream.Put(s)
 
 	s.WriteObjectStart()
 	s.Field("data")
 	if err := data.MarshalBeaconJSONTo(s); err != nil {
-		return err
-	}
-	if err := s.Err(); err != nil {
 		return err
 	}
 	if r.ExecutionOptimistic != nil {

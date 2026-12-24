@@ -37,16 +37,11 @@ import (
 var ErrExecutionBodyNotFound = errors.New("execution body not found")
 
 type ExecutionBlockReaderByNumber interface {
-	Transactions(number uint64, hash common.Hash) (*solid.TransactionsSSZ, error)
-	Withdrawals(number uint64, hash common.Hash) (*solid.ListSSZ[*cltypes.Withdrawal], error)
+	TransactionsAndWithdrawals(number uint64, hash common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error)
 	SetBeaconChainConfig(beaconCfg *clparams.BeaconChainConfig)
 	// CacheBody stores a recently produced block body for immediate retrieval.
 	// Implementations that don't support caching should no-op.
 	CacheBody(blockNumber uint64, blockHash common.Hash, transactions [][]byte, withdrawals []*types.Withdrawal)
-}
-
-type executionBodyReader interface {
-	TransactionsAndWithdrawals(number uint64, hash common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error)
 }
 
 // WriteBlockForSnapshot writes a block to the given writer in the format expected by the snapshot.
@@ -160,23 +155,11 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 	if blockHash == (common.Hash{}) {
 		return blindedBlock.Full(nil, nil), nil
 	}
-	txs, ws, err := readExecutionBody(executionReader, blockNumber, blockHash)
+	txs, ws, err := executionReader.TransactionsAndWithdrawals(blockNumber, blockHash)
 	if err != nil {
 		return nil, err
 	}
 	return blindedBlock.Full(txs, ws), nil
-}
-
-func readExecutionBody(reader ExecutionBlockReaderByNumber, number uint64, hash common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
-	if r, ok := reader.(executionBodyReader); ok {
-		return r.TransactionsAndWithdrawals(number, hash)
-	}
-	txs, err := reader.Transactions(number, hash)
-	if err != nil {
-		return nil, nil, err
-	}
-	ws, err := reader.Withdrawals(number, hash)
-	return txs, ws, err
 }
 
 // ReadBlockHeaderFromSnapshotWithExecutionData reads the beacon block header and the EL block number and block hash.

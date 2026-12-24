@@ -958,7 +958,7 @@ func (s *importedSlots) requestCustodyBackfill(cfg *Cfg) {
 
 // fetchAndApplyEnvelopes reports whether any requested envelope reached local import.
 func fetchAndApplyEnvelopes(fetchCtx, ctx context.Context, cfg *Cfg, roots [][32]byte) bool {
-	envelopes, err := network.RequestEnvelopesFrantically(fetchCtx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), nil)
+	envelopes, err := network.RequestEnvelopesFrantically(fetchCtx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), cfg.rpc.BanPeerForInvalidData)
 	if err != nil {
 		log.Debug("[chainTipSync] failed to request GLOAS envelopes", "err", err)
 		return false
@@ -1048,7 +1048,7 @@ func fetchParentEnvelopes(ctx context.Context, cfg *Cfg, roots [][32]byte, envel
 	if len(remaining) == 0 {
 		return
 	}
-	result, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, remaining, validate, nil)
+	result, err := network.RequestEnvelopesFrantically(ctx, cfg.rpc, remaining, validate, cfg.rpc.BanPeerForInvalidData)
 	for root, envelope := range result {
 		if _, stored := envelopes[root]; !stored {
 			envelopes[root] = envelope
@@ -2157,7 +2157,7 @@ func chainTipSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) e
 			observeSelectedHeadEnvelopeRequest(cfg, headRoot)
 			if headRoot != (common.Hash{}) && blockSupportsExecutionPayloadEnvelope(headBlock) && !cfg.forkChoice.HasEnvelope(headRoot) {
 				waitForClaimedSelectedHeadEnvelope(ctx, cfg, cfg.forkChoice, func(requestCtx context.Context, roots [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
-					return network.RequestEnvelopesFrantically(requestCtx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), nil)
+					return network.RequestEnvelopesFrantically(requestCtx, cfg.rpc, roots, network.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock), cfg.rpc.BanPeerForInvalidData)
 				}, headRoot, 2*time.Second, canValidateGloasPayloads(cfg))
 			}
 			if canValidateGloasPayloads(cfg) {

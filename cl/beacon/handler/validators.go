@@ -767,10 +767,7 @@ func responseValidator(idx uint64, stateEpoch uint64, balances solid.Uint64ListS
 func responseValidatorsBalances(filterIndicies []uint64, balances solid.Uint64ListSSZ, finalized, optimistic bool) *beaconhttp.BeaconResponse {
 	var data validatorBalances
 	if len(filterIndicies) == 0 {
-		data.dense = make([]uint64, balances.Length())
-		for i := range data.dense {
-			data.dense[i] = balances.Get(i)
-		}
+		data.dense = balances.Bytes()
 	} else {
 		indices := sortedIndicesBelow(filterIndicies, balances.Length())
 		data.pairs = make([]validatorBalance, len(indices))

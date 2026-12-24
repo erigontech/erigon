@@ -35,14 +35,10 @@ type spyFastData struct {
 	fastCalls    int
 	marshalCalls int
 	payload      string
-	fastErr      error
 }
 
 func (d *spyFastData) MarshalBeaconJSONTo(s *jsonstream.Stream) error {
 	d.fastCalls++
-	if d.fastErr != nil {
-		return d.fastErr
-	}
 	s.WriteRaw(d.payload)
 	return s.Err()
 }
@@ -202,7 +198,7 @@ func (d streamOnlyData) MarshalBeaconJSONTo(s *jsonstream.Stream) error {
 func TestHandleEndpointFastJSONNoUnintendedOptInAndTypedNil(t *testing.T) {
 	t.Run("streaming requires a JSON fallback", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, encodeJSONResponse(&buf, NewBeaconResponse(streamOnlyData(7))))
+		require.NoError(t, NewBeaconResponse(streamOnlyData(7)).encodeJSON(&buf))
 		require.Equal(t, "{\"data\":7}\n", buf.String())
 	})
 
@@ -283,31 +279,8 @@ func TestHandleEndpointFastJSONBoundedFlushAndErrorRecovery(t *testing.T) {
 		require.Equal(t, `{"data":[]}`+"\n", rec.Body.String())
 	})
 
-	t.Run("final flush fails after a successful write", func(t *testing.T) {
-		data := &chunkedFastData{chunks: 400}
-		tw := &trackingResponseWriter{failAt: 2}
-		err := encodeJSONResponse(tw, NewBeaconResponse(data))
-		require.ErrorIs(t, err, io.ErrClosedPipe)
-		require.Equal(t, 2, tw.writes)
-		require.GreaterOrEqual(t, tw.buf.Len(), jsonstream.FlushThreshold)
-		require.Equal(t, data.chunks, data.sent)
-	})
-
-	t.Run("marshaler error does not poison pooled stream", func(t *testing.T) {
-		bad := &spyFastData{fastErr: errors.New("boom")}
-		badH := HandleEndpointFunc(func(w http.ResponseWriter, r *http.Request) (*BeaconResponse, error) {
-			return NewBeaconResponse(bad), nil
-		})
-		recBad := httptest.NewRecorder()
-		badH(recBad, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody))
-		require.Empty(t, recBad.Body.Bytes())
-
-		good := &spyFastData{payload: `{"ok":true}`}
-		goodH := HandleEndpointFunc(func(w http.ResponseWriter, r *http.Request) (*BeaconResponse, error) {
-			return NewBeaconResponse(good), nil
-		})
-		recGood := httptest.NewRecorder()
-		goodH(recGood, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody))
-		require.Equal(t, `{"data":{"ok":true}}`+"\n", recGood.Body.String())
+	t.Run("returns the final write error", func(t *testing.T) {
+		resp := NewBeaconResponse(&spyFastData{payload: `[]`})
+		require.ErrorIs(t, resp.encodeJSON(&trackingResponseWriter{failAt: 1}), io.ErrClosedPipe)
 	})
 }

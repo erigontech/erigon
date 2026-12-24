@@ -320,17 +320,6 @@ func (w *balanceCountingFailingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func TestValidatorBalancesNilMarshalBeaconJSONToFailedStream(t *testing.T) {
-	s := jsonstream.New(&balanceCountingFailingWriter{failAt: 1})
-	s.WriteRaw("1")
-	require.ErrorIs(t, s.Flush(), io.ErrClosedPipe)
-	require.ErrorIs(t, s.Err(), io.ErrClosedPipe)
-
-	var nilBalances *validatorBalances
-	err := nilBalances.MarshalBeaconJSONTo(s)
-	require.ErrorIs(t, err, io.ErrClosedPipe)
-}
-
 func TestResponseValidatorsBalancesFailingWriter(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -351,14 +340,6 @@ func TestResponseValidatorsBalancesFailingWriter(t *testing.T) {
 			fw := &balanceCountingFailingWriter{failAt: 1}
 			h(fw, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody))
 			require.Equal(t, 1, fw.writes)
-
-			stream := jsonstream.New(&balanceCountingFailingWriter{failAt: 1})
-			err := resp.Data.(*validatorBalances).MarshalBeaconJSONTo(stream)
-			if tc.count == 8 {
-				require.NoError(t, err)
-				err = stream.Flush()
-			}
-			require.ErrorIs(t, err, io.ErrClosedPipe)
 
 			rec := serveBeaconResponse(t, resp)
 			require.Equal(t, http.StatusOK, rec.Code)

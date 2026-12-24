@@ -18,6 +18,7 @@ package handler
 
 import (
 	"bytes"
+	"encoding/binary"
 	"strconv"
 	"sync"
 
@@ -45,15 +46,11 @@ type validatorBalance struct {
 }
 
 type validatorBalances struct {
-	dense []uint64
+	dense []byte
 	pairs []validatorBalance
 }
 
 func (v *validatorBalances) MarshalBeaconJSONTo(s *jsonstream.Stream) error {
-	if v == nil {
-		s.WriteNil()
-		return s.Err()
-	}
 	s.WriteArrayStart()
 
 	bp := balanceChunkPool.Get().(*[]byte)
@@ -61,7 +58,8 @@ func (v *validatorBalances) MarshalBeaconJSONTo(s *jsonstream.Stream) error {
 	chunk := (*bp)[:0]
 
 	var err error
-	for i, balance := range v.dense {
+	for i := range len(v.dense) / 8 {
+		balance := binary.LittleEndian.Uint64(v.dense[i*8:])
 		if chunk, err = writeBalanceItem(s, chunk, uint64(i), balance); err != nil {
 			return err
 		}
@@ -74,9 +72,6 @@ func (v *validatorBalances) MarshalBeaconJSONTo(s *jsonstream.Stream) error {
 
 	if len(chunk) > 0 {
 		s.WriteRawBytes(chunk)
-		if err := s.Err(); err != nil {
-			return err
-		}
 	}
 	s.WriteArrayEnd()
 	return s.Err()
