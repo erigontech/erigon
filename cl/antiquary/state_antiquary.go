@@ -42,7 +42,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
-	"github.com/erigontech/erigon/db/snaptype"
 )
 
 func (s *Antiquary) loopStates(ctx context.Context) {
@@ -754,7 +753,7 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 	if !s.snapgen || s.stateSn == nil {
 		return 0, nil
 	}
-	blocksPerStatefulFile := uint64(snaptype.CaplinMergeLimit * 5)
+	const blocksPerStatefulFile uint64 = 10_000
 	from := s.stateSn.BlocksAvailable() + 1
 	if from+blocksPerStatefulFile+safetyMargin > s.currentState.Slot() {
 		return 0, nil
