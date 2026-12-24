@@ -3126,7 +3126,8 @@ func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites 
 			continue
 		}
 		txVersion := txResult.TxTask.Version()
-		if be.validateNow(txVersion.TxIndex) {
+		valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
+		if valid {
 			continue
 		}
 		be.cntValidationFail++
@@ -3134,7 +3135,7 @@ func (be *blockExecutor) revalidateCommittedDependents(changedTx int, oldWrites 
 		be.validateTasks.clearComplete(tx)
 		// Signal the parked worker to re-execute in place; leave execTasks complete so
 		// the re-sent result re-validates without going through the dispatch path.
-		be.signalSelfLoopReexec(tx, tx-1)
+		be.signalSelfLoopReexec(tx, blocker)
 	}
 }
 
@@ -3167,6 +3168,22 @@ func (be *blockExecutor) revalCandidates(changedTx int, newWrites, oldWrites *st
 	add(newWrites, be.blockState.HasBAL)
 	add(oldWrites, false)
 	return slices.Sorted(maps.Keys(set))
+}
+
+// validateWithBlocker re-validates tx's read set and, when stale, names the highest stale
+// writer to wait for: the re-run then depends on its writer and re-runs as soon as that writer
+// validates, instead of waiting for the whole lower prefix to commit. Falls back to tx-1 when
+// the scan named no writer.
+func (be *blockExecutor) validateWithBlocker(txIdx int) (bool, int) {
+	rs := be.slotReads(txIdx)
+	if rs == nil {
+		return true, be.taskIndexOf(txIdx) - 1
+	}
+	stale, blocker, scanned := be.staleReadSet(txIdx, *rs)
+	if !scanned || blocker < 0 {
+		blocker = be.taskIndexOf(txIdx) - 1
+	}
+	return !stale, blocker
 }
 
 func (be *blockExecutor) validateNow(txIdx int) bool {
@@ -3210,7 +3227,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 
 			// Validation is unconditional: a verdict also depends on the unstamped origin layer, so a quiet
 			// write stamp does not imply an unchanged read set.
-			valid := be.validateNow(txVersion.TxIndex)
+			valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
 
 			if valid {
 				// A regular OCC tx's writes go Validated here, not Done: a reader
@@ -3244,7 +3261,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			// Signal the parked worker whose stale verdict we rejected to re-exec in
 			// place; leave execTasks complete so the re-sent result re-validates
 			// without going through the dispatch path.
-			be.signalSelfLoopReexec(tx, tx-1)
+			be.signalSelfLoopReexec(tx, blocker)
 		}
 
 		if r, ferr := be.advanceCoinbaseAndFinalize(pe, applyTx, stateReader); ferr != nil || r != nil {
