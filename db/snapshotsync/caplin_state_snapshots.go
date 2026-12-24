@@ -681,7 +681,7 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 			}
 			for from := gap.from; end <= gap.to; from, end = end, end+blocksPerFile {
 				for _, step := range snaptype.MergeSteps {
-					if step > blocksPerFile && step%blocksPerFile == 0 && from%step == 0 && from+step <= gap.to {
+					if step%blocksPerFile == 0 && from%step == 0 && from+step <= gap.to {
 						end = from + step
 						break
 					}
