@@ -23,6 +23,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -257,8 +258,13 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 		delete(blockReader.U, head.Block.Slot)
 		fcu.Blocks[headRoot] = head
 		fcu.Headers[headRoot] = head.SignedBeaconBlockHeader().Header
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return tx.Put(kv.ParentRootToBlockRoots, head.Block.ParentRoot[:], slices.Concat(forkRoot[:], orphanRoot[:]))
+		}))
 		check(t, "", headAndFork)
 		check(t, headQuery, headAndFork)
+		check(t, headQuery+"&"+parentQuery, headAndFork)
+		check(t, "?"+parentQuery, append(headAndFork, expectedHeader{Root: orphanRoot}))
 	})
 
 	t.Run("selected head after the state head", func(t *testing.T) {
@@ -266,6 +272,19 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 		selected := []expectedHeader{{Root: orphanRoot, Canonical: true}}
 		check(t, "", selected)
 		check(t, slotQuery(orphanSlot), selected)
+
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, head, true)
+		}))
+		fcu.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
+			require.Equal(t, orphanRoot, root)
+			if slot >= orphanSlot {
+				return forkchoice.ForkChoiceNode{Root: orphanRoot}
+			}
+			return forkchoice.ForkChoiceNode{Root: head.Block.ParentRoot}
+		}
+		check(t, "?"+parentQuery, append(selected, expectedHeader{Root: forkRoot}, expectedHeader{Root: headRoot}))
+		check(t, headQuery, []expectedHeader{{Root: forkRoot}, {Root: headRoot}})
 	})
 
 	t.Run("no head state", func(t *testing.T) {
