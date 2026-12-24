@@ -22,9 +22,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -107,6 +109,18 @@ func writeStateFiles(t *testing.T, dirs datadir.Dirs, to, width uint64) {
 		require.NoError(t, writer.DumpCaplinState(t.Context(), end, width, 0, dirs, 1, log.LvlDebug, log.New()))
 		require.NoError(t, writer.OpenFolder())
 	}
+	writer.Close()
+	requireNothingMapped(t, dirs.SnapCaplin)
+}
+
+func requireNothingMapped(t *testing.T, dir string) {
+	t.Helper()
+	maps, err := os.ReadFile("/proc/self/maps")
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	require.NoError(t, err)
+	require.Zero(t, strings.Count(string(maps), dir), "files still mapped under %s cannot be removed on Windows", dir)
 }
 
 func stateFileRanges(t *testing.T, s *snapshotsync.CaplinStateSnapshots, table string) string {
