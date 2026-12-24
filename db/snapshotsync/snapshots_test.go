@@ -306,6 +306,11 @@ func TestFindMergeRangeCaplinState(t *testing.T) {
 			expectTargets: append(files(10_500_000, 11_000_000, 100_000),
 				NewRange(11_000_000, 12_000_000)),
 		},
+		{
+			name:          "a wide published file that ends off the 100k grid of the next 1m",
+			ranges:        slices.Concat(Ranges{NewRange(0, 11_200_000)}, files(11_200_000, 12_000_000, 50_000)),
+			expectTargets: files(11_200_000, 12_000_000, 100_000),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.expectTargets.String(), targets(tc.ranges).String())
