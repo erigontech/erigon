@@ -2190,6 +2190,186 @@ func TestAggregateAndProofIgnoresAggregateOutsideGossipSlotWindow(t *testing.T) 
 	}
 }
 
+func TestAggregateAndProofCommitteeIndexOutOfRangeOrder(t *testing.T) {
+	denebCfg := clparams.MainnetBeaconConfig
+	denebCfg.AltairForkEpoch = 0
+	denebCfg.BellatrixForkEpoch = 0
+	denebCfg.CapellaForkEpoch = 0
+	denebCfg.DenebForkEpoch = 0
+	electraCfg := denebCfg
+	electraCfg.ElectraForkEpoch = 0
+	smallLimitCfg := denebCfg
+	smallLimitCfg.MaxCommitteesPerSlot = 4
+	const (
+		firstInvalidIndex = 1 // the state has one committee per slot
+		impossible        = 64
+	)
+	for _, tc := range []struct {
+		name       string
+		cfg        *clparams.BeaconChainConfig
+		epochDelta uint64 // moves the aggregate past the head epoch
+		nowSlot    uint64 // 0 is the slot of the aggregate
+		index      uint64
+		seen       bool
+		noBlock    bool
+		ignored    bool
+		wantErr    error
+		wantText   string // for the only error without a sentinel
+	}{
+		{name: "impossible index", cfg: &denebCfg, index: impossible, wantErr: errCommitteeIndexOutOfRange},
+		{name: "first invalid index", cfg: &denebCfg, index: firstInvalidIndex, wantErr: errCommitteeIndexOutOfRange},
+		{name: "first invalid index in electra", cfg: &electraCfg, index: firstInvalidIndex, wantErr: errCommitteeIndexOutOfRange},
+		{name: "future slot and impossible index", cfg: &denebCfg, nowSlot: 150, index: impossible, wantErr: errCommitteeIndexOutOfRange},
+		{name: "future slot and valid index", cfg: &denebCfg, nowSlot: 150, ignored: true, wantErr: errAggregateNotInPropagationRange},
+		{name: "two epochs old and impossible index", cfg: &denebCfg, nowSlot: 225, index: impossible, wantErr: errCommitteeIndexOutOfRange},
+		{name: "two epochs old and first invalid index", cfg: &denebCfg, nowSlot: 225, index: firstInvalidIndex, ignored: true, wantErr: errAggregateNotInPropagationRange},
+		{name: "two epochs old and first invalid index in electra", cfg: &electraCfg, nowSlot: 225, index: firstInvalidIndex, ignored: true, wantErr: errAggregateNotInPropagationRange},
+		{name: "two epochs old and highest protocol index", cfg: &denebCfg, nowSlot: 225, index: impossible - 1, ignored: true, wantErr: errAggregateNotInPropagationRange},
+		{name: "two epochs old and impossible index with a smaller limit", cfg: &smallLimitCfg, nowSlot: 225, index: smallLimitCfg.MaxCommitteesPerSlot, wantErr: errCommitteeIndexOutOfRange},
+		{name: "two epochs old and valid index", cfg: &denebCfg, nowSlot: 225, ignored: true, wantErr: errAggregateNotInPropagationRange},
+		{name: "past the head state horizon and impossible index", cfg: &denebCfg, epochDelta: 2, index: impossible, wantErr: errCommitteeIndexOutOfRange},
+		{name: "past the head state horizon and first invalid index", cfg: &denebCfg, epochDelta: 2, index: firstInvalidIndex, ignored: true, wantText: "epoch outside validation range"},
+		{name: "two epochs old, impossible index and seen aggregator", cfg: &denebCfg, nowSlot: 225, index: impossible, seen: true, ignored: true, wantErr: ErrAggregatorAlreadyKnown},
+		{name: "two epochs old, impossible index and unseen block", cfg: &denebCfg, nowSlot: 225, index: impossible, noBlock: true, ignored: true, wantErr: errAggregateNotInPropagationRange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agg, s := getAggregateAndProofAndState()
+			message := agg.SignedAggregateAndProof.Message
+			data := message.Aggregate.Data
+			data.Slot += tc.epochDelta * tc.cfg.SlotsPerEpoch
+			data.Target.Epoch += tc.epochDelta
+			require.EqualValues(t, firstInvalidIndex, s.CommitteeCount(data.Target.Epoch))
+			if tc.cfg.ElectraForkEpoch == 0 {
+				message.Aggregate.CommitteeBits = solid.NewBitVector(int(tc.cfg.MaxCommitteesPerSlot))
+				require.NoError(t, message.Aggregate.CommitteeBits.SetBitAt(int(tc.index), true))
+			} else {
+				data.CommitteeIndex = tc.index
+			}
+			nowSlot := tc.nowSlot
+			if nowSlot == 0 {
+				nowSlot = data.Slot
+			}
+
+			aggService, sd, fcu := setupAggregateAndProofTestWithConfig(t, tc.cfg)
+			impl := aggService.(*aggregateAndProofServiceImpl)
+			impl.ethClock = clockAtSlot(tc.cfg, nowSlot, 0)
+			require.NoError(t, sd.OnHeadState(s))
+			fcu.HighestSeenVal = s.Slot() + 1 // a later block was selected, so the horizon is the next epoch
+			if !tc.noBlock {
+				fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+			}
+			if tc.seen {
+				seenData, bits := distinctAggregateBits()
+				key := seenAggregateIndex{epoch: data.Target.Epoch, index: message.AggregatorIndex}
+				require.NoError(t, impl.seenAggreatorIndexes.add(key, common.Hash{1}, seenData, bits, false))
+			}
+
+			err := aggService.ProcessMessage(t.Context(), nil, agg)
+			if tc.wantText != "" {
+				require.ErrorContains(t, err, tc.wantText)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
+			require.Equal(t, tc.ignored, errors.Is(err, ErrIgnore), "IGNORE result: %v", err)
+			require.Empty(t, impl.awaitingBlock.byRoot)
+		})
+	}
+}
+
+// An API caller must learn that the aggregate cannot be published, even if the node knows the aggregator or the votes.
+func TestAggregateAndProofFromAPIOutsideGossipSlotWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		aggregatorDelta uint64
+		known           error
+	}{
+		{name: "known aggregator", known: ErrAggregatorAlreadyKnown},
+		{name: "covered votes", aggregatorDelta: 1, known: ErrAggregateAlreadyCovered},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agg, s := getAggregateAndProofAndState()
+			message := agg.SignedAggregateAndProof.Message
+			data := message.Aggregate.Data
+			aggService, sd, _ := setupAggregateAndProofTest(t)
+			impl := aggService.(*aggregateAndProofServiceImpl)
+			require.NoError(t, sd.OnHeadState(s))
+			dataRoot, err := data.HashSSZ()
+			require.NoError(t, err)
+			key := seenAggregateIndex{epoch: data.Target.Epoch, index: message.AggregatorIndex + tc.aggregatorDelta}
+			require.NoError(t, impl.seenAggreatorIndexes.add(key, common.Hash{1}, seenAggregateData{root: dataRoot}, message.Aggregate.AggregationBits.Bytes(), false))
+			impl.ethClock = clockAtSlot(impl.beaconCfg, data.Slot+3*impl.beaconCfg.SlotsPerEpoch, 0)
+
+			require.ErrorIs(t, aggService.ProcessMessage(t.Context(), nil, agg), tc.known)
+			agg.ImmediateProcess = true
+			err = aggService.ProcessMessage(t.Context(), nil, agg)
+			require.ErrorIs(t, err, errAggregateNotInPropagationRange)
+			require.ErrorIs(t, err, ErrIgnore)
+			require.NotErrorIs(t, err, tc.known)
+		})
+	}
+}
+
+// headViewArrivalForkChoice imports the late block while the service reads the head state.
+type headViewArrivalForkChoice struct {
+	*lateBlockForkChoice
+	committeeComputed bool
+}
+
+func (f *headViewArrivalForkChoice) HighestSeen() uint64 {
+	f.arrived.Store(true)
+	return f.lateBlockForkChoice.HighestSeen()
+}
+
+func (f *headViewArrivalForkChoice) HeadStateHasTargetShuffling(headState *state.CachingBeaconState, headRoot common.Hash, target solid.Checkpoint) bool {
+	f.committeeComputed = true
+	return f.lateBlockForkChoice.HeadStateHasTargetShuffling(headState, headRoot, target)
+}
+
+func TestAggregateAndProofBlockArrivesDuringHeadStateView(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		fork           clparams.StateVersion
+		committeeIndex int
+		wantErr        error
+	}{
+		{name: "valid index", fork: clparams.GloasVersion},
+		{name: "first invalid index", fork: clparams.GloasVersion, committeeIndex: 1, wantErr: errCommitteeIndexOutOfRange},
+		{name: "index above protocol limit", fork: clparams.DenebVersion, committeeIndex: 64, wantErr: errCommitteeIndexOutOfRange},
+	} {
+		for _, immediate := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/immediate=%t", tc.name, immediate), func(t *testing.T) {
+				cfg := forkBoundaryConfig(tc.fork)
+				agg, s := getAggregateAndProofAndState()
+				agg.ImmediateProcess = immediate
+				aggregate := agg.SignedAggregateAndProof.Message.Aggregate
+				data := aggregate.Data
+				if tc.fork >= clparams.ElectraVersion {
+					aggregate.CommitteeBits = solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+					require.NoError(t, aggregate.CommitteeBits.SetBitAt(tc.committeeIndex, true))
+				} else {
+					data.CommitteeIndex = uint64(tc.committeeIndex)
+				}
+
+				service, sd, fcu := setupAggregateAndProofTestWithConfig(t, &cfg)
+				impl := service.(*aggregateAndProofServiceImpl)
+				require.NoError(t, sd.OnHeadState(s))
+				fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
+				fcu.Ancestors[s.FinalizedCheckpoint().Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+				fcu.Ancestors[data.Target.Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
+				fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
+				fc := &headViewArrivalForkChoice{lateBlockForkChoice: &lateBlockForkChoice{ForkChoiceStorageMock: fcu, root: data.BeaconBlockRoot}}
+				impl.forkchoiceStore = fc
+
+				err := service.ProcessMessage(t.Context(), nil, agg)
+				require.ErrorIs(t, err, tc.wantErr)
+				require.NotErrorIs(t, err, ErrIgnore)
+				require.Empty(t, impl.awaitingBlock.byRoot)
+				require.Equal(t, uint64(tc.committeeIndex) < cfg.MaxCommitteesPerSlot, fc.committeeComputed)
+			})
+		}
+	}
+}
+
 func TestAggregateAndProofSecondAggregateOfAnAggregatorInOneBatchIsIgnored(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })

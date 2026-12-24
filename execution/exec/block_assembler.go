@@ -262,6 +262,10 @@ func (ba *BlockAssembler) remainingGasPool() *protocol.GasPool {
 	)
 }
 
+// StartInterruptGrace starts the execution grace period at the given time instead of at the first
+// transaction added after the interrupt.
+func (ba *BlockAssembler) StartInterruptGrace(at time.Time) { ba.interruptedAt = at }
+
 func (ba *BlockAssembler) interruptGraceExpired() bool {
 	return !ba.interruptedAt.IsZero() && time.Since(ba.interruptedAt) >= 500*time.Millisecond
 }

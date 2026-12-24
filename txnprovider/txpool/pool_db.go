@@ -155,14 +155,14 @@ func SaveChainConfigIfNeed(
 			return nil
 		}); err != nil {
 			logger.Error("cant read chain config from core db", "err", err)
-			time.Sleep(5 * time.Second)
-			continue
 		} else if cc == nil {
 			logger.Error("cant read chain config from core db")
-			time.Sleep(5 * time.Second)
-			continue
+		} else {
+			break
 		}
-		break
+		if err := common.Sleep(ctx, 5*time.Second); err != nil {
+			return nil, 0, err
+		}
 	}
 
 	if err := poolDB.Update(ctx, func(tx kv.RwTx) error {

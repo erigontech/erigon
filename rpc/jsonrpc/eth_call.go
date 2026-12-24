@@ -102,7 +102,7 @@ const (
 
 // Call implements eth_call. Executes a new message call immediately without creating a transaction on the block chain.
 func (api *APIImpl) Call(ctx context.Context, args ethapi2.CallArgs, requestedBlock *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides, stream *jsonstream.Stream) error {
-	return api.call(ctx, args, requestedBlock, stateOverrides, blockOverrides, stream.WriteHex)
+	return wrapPrunedHistory(api.call(ctx, args, requestedBlock, stateOverrides, blockOverrides, stream.WriteHex))
 }
 
 // CallBytes is eth_call for Go callers: it returns a copy of the return data.
@@ -173,7 +173,8 @@ func (api *APIImpl) call(ctx context.Context, args ethapi2.CallArgs, requestedBl
 }
 
 // EstimateGas implements eth_estimateGas. Returns an estimate of how much gas is necessary to allow the transaction to complete. The transaction will not be added to the blockchain.
-func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides) (hexutil.Uint64, error) {
+func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides) (_ hexutil.Uint64, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	var args ethapi2.CallArgs
 	// if we actually get CallArgs here, we use them
 	if argsOrNil != nil {
@@ -690,11 +691,13 @@ func toHexBytes(in [][]byte) []hexutil.Bytes {
 }
 
 func (api *APIImpl) GetWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	return api.getWitness(ctx, api.db, blockNrOrHash, 0, true, api.logger)
+	witness, err := api.getWitness(ctx, api.db, blockNrOrHash, 0, true, api.logger)
+	return witness, wrapPrunedHistory(err)
 }
 
 func (api *APIImpl) GetTxWitness(ctx context.Context, blockNr rpc.BlockNumberOrHash, txIndex hexutil.Uint) (hexutil.Bytes, error) {
-	return api.getWitness(ctx, api.db, blockNr, txIndex, false, api.logger)
+	witness, err := api.getWitness(ctx, api.db, blockNr, txIndex, false, api.logger)
+	return witness, wrapPrunedHistory(err)
 }
 
 func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrOrHash rpc.BlockNumberOrHash, txIndex hexutil.Uint, fullBlock bool, logger log.Logger) (hexutil.Bytes, error) {
@@ -1004,7 +1007,8 @@ func checkIntrinsicGas(msg *types.Message, chainRules *chain.Rules) error {
 // CreateAccessList implements eth_createAccessList. It creates an access list for the given transaction.
 // If the accesslist creation fails an error is returned.
 // If the transaction itself fails, an vmErr is returned.
-func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, optimizeGas *bool) (*accessListResult, error) {
+func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, optimizeGas *bool) (_ *accessListResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	bNrOrHash := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 	if blockNrOrHash != nil {
 		bNrOrHash = *blockNrOrHash

@@ -84,6 +84,7 @@ type ForkChoiceStorageMock struct {
 	ProposerBoostRootVal         common.Hash
 	SlotVal                      uint64
 	RejectsAttesterSlashingsFn   func(slot uint64) bool
+	RejectsStandaloneFn          func() bool
 	TimeVal                      uint64
 
 	ParticipationVal map[uint64]*solid.ParticipationBitList
@@ -110,6 +111,7 @@ type ForkChoiceStorageMock struct {
 	executionPayloadMu                                 sync.RWMutex
 	HasEnvelopeFunc                                    func(common.Hash) bool
 	IsEnvelopeRejectedFunc                             func(common.Hash) bool
+	ProcessedPayloads                                  map[common.Hash]struct{}
 	InvalidBlocks                                      map[common.Hash]struct{}
 	ExecutionPayloadReceivedAt                         map[common.Hash]time.Time
 	VerifiedPayloads                                   map[common.Hash]bool
@@ -526,6 +528,10 @@ func (f *ForkChoiceStorageMock) RejectsAttesterSlashings(slot uint64) bool {
 	return f.RejectsAttesterSlashingsFn != nil && f.RejectsAttesterSlashingsFn(slot)
 }
 
+func (f *ForkChoiceStorageMock) RejectsStandaloneAttesterSlashings() bool {
+	return f.RejectsStandaloneFn != nil && f.RejectsStandaloneFn()
+}
+
 func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 	attesterSlashing *cltypes.AttesterSlashing,
 	test, validateKnown bool,
@@ -860,6 +866,11 @@ func (f *ForkChoiceStorageMock) RetryPendingExecutionPayloadEnvelope(ctx context
 
 func (f *ForkChoiceStorageMock) IsBlockInvalid(blockRoot common.Hash) bool {
 	_, ok := f.InvalidBlocks[blockRoot]
+	return ok
+}
+
+func (f *ForkChoiceStorageMock) IsPayloadProcessed(blockRoot common.Hash) bool {
+	_, ok := f.ProcessedPayloads[blockRoot]
 	return ok
 }
 

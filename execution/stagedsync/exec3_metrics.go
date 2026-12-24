@@ -458,6 +458,7 @@ type Progress struct {
 	prevBlockDuration       time.Duration
 	prevAbortCount          uint64
 	prevInvalidCount        uint64
+	prevReruns              [rerunCauses]int64
 	prevReadCount           int64
 	prevAccountReadCount    int64
 	prevStorageReadCount    int64
@@ -606,8 +607,11 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	}
 	mxExecsTotal.WithLabelValues(execMode).AddUint64(execDiff)
 	mxRepeatsTotal.WithLabelValues(execMode).AddInt(repeats)
-	mxDiscardsTotal.WithLabelValues(execMode, "abort").AddUint64(abortDiff)
-	mxDiscardsTotal.WithLabelValues(execMode, "invalid").AddUint64(invalidDiff)
+	for cause, reason := range rerunReasons {
+		reruns := pe.reruns[cause].Load()
+		mxDiscardsTotal.WithLabelValues(execMode, reason).AddInt(int(reruns - p.prevReruns[cause]))
+		p.prevReruns[cause] = reruns
+	}
 	mxExecTriggers.SetInt(int(execCount))
 
 	p.prevExecCount = execCount

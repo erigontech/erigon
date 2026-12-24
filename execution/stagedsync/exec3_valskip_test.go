@@ -50,7 +50,7 @@ func newArrivalExecutor(t *testing.T) (*blockExecutor, *exec.TxResult) {
 	be.recordReads(state.Version{TxIndex: arrivalReader}, &rs)
 	tv := &exec.TxTask{BlockContext: &exec.BlockContext{}, Index: arrivalReader + 1, TxIndex: arrivalReader}
 	res := &exec.TxResult{TxIn: &rs}
-	valid, _, _ := be.selfLoopEvaluate(tv, res)
+	valid, _, _, _ := be.selfLoopEvaluate(tv, res)
 	require.True(t, valid)
 	return be, res
 }
