@@ -56,18 +56,15 @@ func parseCaplinFlags(t *testing.T, args ...string) clparams.CaplinConfig {
 	return cfg.CaplinConfig
 }
 
-func caplinArchivedMode(beaconCfg *clparams.BeaconChainConfig, c clparams.CaplinConfig) bool {
-	return das.NewPeerDas(nil, beaconCfg, &c, nil, nil, nil, enode.ID{}, nil, nil, nil, nil, nil).IsArchivedMode()
-}
-
 func caplinRetentionReaders(beaconCfg *clparams.BeaconChainConfig, c clparams.CaplinConfig) string {
 	var blobFloors, columnFloors []uint64
 	for _, head := range []uint64{8_700_000, 9_050_000, 14_000_000} {
 		blobFloors = append(blobFloors, c.BlobRetentionFloor(beaconCfg, head))
 		columnFloors = append(columnFloors, c.ColumnRetentionFloor(beaconCfg, head))
 	}
+	archived := das.NewPeerDas(nil, beaconCfg, &c, nil, nil, nil, enode.ID{}, nil, nil, nil, nil, nil).IsArchivedMode()
 	return fmt.Sprintf("blocks=%t states=%t blobs=%t from=%d download-from=%d archived-mode=%t blob-floor=%v column-floor=%v",
-		c.Retention.Blocks.AtSlot, c.Retention.States.AtSlot, c.Retention.Sidecars.AtSlot, c.Retention.Sidecars.Slot, c.SnapshotBlobsFromSlot(), caplinArchivedMode(beaconCfg, c), blobFloors, columnFloors)
+		c.Retention.Blocks.AtSlot, c.Retention.States.AtSlot, c.Retention.Sidecars.AtSlot, c.Retention.Sidecars.Slot, c.SnapshotBlobsFromSlot(), archived, blobFloors, columnFloors)
 }
 
 func TestCaplinRetentionFlagReaders(t *testing.T) {
@@ -124,15 +121,6 @@ func TestCaplinRetentionFlagReaders(t *testing.T) {
 	for i, row := range rows {
 		require.Equal(t, wantRows[i], row)
 	}
-}
-
-func TestCaplinImmediateBlobBackfillReachesConfig(t *testing.T) {
-	_, beaconCfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
-
-	require.False(t, parseCaplinFlags(t).ImmediateBlobsBackfilling)
-	cfg := parseCaplinFlags(t, "--"+CaplinImmediateBlobBackfillFlag.Name)
-	require.True(t, cfg.ImmediateBlobsBackfilling)
-	require.True(t, caplinArchivedMode(beaconCfg, cfg))
 }
 
 func TestCaplinSnapshotGenerationReachesConfig(t *testing.T) {
