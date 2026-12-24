@@ -659,9 +659,6 @@ func missingRanges(covered []Range, toSlot uint64) []Range {
 	return missing
 }
 
-// planStateDump schedules only the ranges each type is missing within
-// [0, toSlot), starting every full file at a gap boundary so it fills holes and
-// the trailing tail without overlapping an existing segment.
 func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []caplinStateDumpJob {
 	toSlot = (toSlot / blocksPerFile) * blocksPerFile
 
@@ -673,9 +670,14 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 
 	jobs := make([]caplinStateDumpJob, 0)
 	for _, name := range names {
-		for _, gap := range missingRanges(coverage[name], toSlot) {
-			for i := gap.from; i+blocksPerFile <= gap.to; i += blocksPerFile {
-				jobs = append(jobs, caplinStateDumpJob{name: name, from: i, to: i + blocksPerFile})
+		covered := coverage[name]
+		for _, gap := range missingRanges(covered, toSlot) {
+			end := gap.from + blocksPerFile
+			if len(covered) == 0 || covered[len(covered)-1].from < gap.to {
+				end -= gap.from % blocksPerFile
+			}
+			for from := gap.from; end <= gap.to; from, end = end, end+blocksPerFile {
+				jobs = append(jobs, caplinStateDumpJob{name: name, from: from, to: end})
 			}
 		}
 	}
@@ -690,11 +692,16 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 		coverage[name] = s.coveredRangesForType(name)
 	}
 
+	stopped := make(map[string]bool)
 	for _, job := range planStateDump(coverage, toSlot, blocksPerFile) {
+		if stopped[job.name] {
+			continue
+		}
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
-		err := s.dumpCaplinStateJob(ctx, job, blocksPerFile, salt, dirs, workers, lvl, logger)
+		err := s.dumpCaplinStateJob(ctx, job, salt, dirs, workers, lvl, logger)
 		if err != nil {
 			if errors.Is(err, errIncompleteStateRange) {
+				stopped[job.name] = job.to-job.from < blocksPerFile
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue
 			}
@@ -704,7 +711,7 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 	return nil
 }
 
-func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job caplinStateDumpJob, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
+func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job caplinStateDumpJob, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
 	getter := s.snapshotTypes.KeyValueGetters[job.name]
 	if job.name == kv.PQRegistrations && s.snapshotTypes.Config != nil {
 		rows := s.segmentFirstPQRegistrationsRows(getter)
@@ -722,7 +729,7 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 		defer view.Close()
 		getter = s.requireEffectiveBalanceRows(view, getter)
 	}
-	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name])
+	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, job.to-job.from, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name])
 }
 
 // segmentFirstPQRegistrationsRows reads a slot from the indexed snapshot file that covers it, and from the table
