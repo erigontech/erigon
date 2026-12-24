@@ -3000,3 +3000,49 @@ func TestMergeWithIndexUnderALargerBodiesFileFailsAndKeepsInputs(t *testing.T) {
 	require.NoError(t, s.OpenFolder())
 	require.Len(t, visibleRanges(s, snaptype2.Transactions), 11)
 }
+
+func TestMergeRefusesATypeWhoseFilesDoNotTileTheRange(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers []uint64
+	}{
+		{name: "a headers file crosses the range start", headers: []uint64{0, 165_000}},
+		{name: "a headers file crosses the range end", headers: []uint64{0, 160_000, 165_000, 200_000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := log.New()
+			d := t.TempDir()
+			create := func(typ snaptype.Type, bounds []uint64) {
+				for i := 1; i < len(bounds); i++ {
+					createTestSegmentFile(t, bounds[i-1], bounds[i], typ.Enum(), d, version.V1_0, logger)
+				}
+				for from := bounds[len(bounds)-1]; from < 200_000; from += 1_000 {
+					createTestSegmentFile(t, from, from+1_000, typ.Enum(), d, version.V1_0, logger)
+				}
+			}
+			create(snaptype2.Headers, tc.headers)
+			create(snaptype2.Bodies, []uint64{0, 155_000})
+			create(snaptype2.Transactions, []uint64{0, 155_000})
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+			defer s.Close()
+			require.NoError(t, s.OpenFolder())
+			m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+			m.DisableFsync()
+			ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+			require.Equal(t, NewRange(160_000, 170_000), ranges[0])
+			before, err := os.ReadDir(d)
+			require.NoError(t, err)
+
+			var notified []string
+			err = m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, false,
+				func(l []string) error { notified = append(notified, l...); return nil },
+				func(_ context.Context, l []string) error { notified = append(notified, l...); return nil })
+
+			require.ErrorContains(t, err, "headers files do not tile 160000-170000")
+			require.Empty(t, notified)
+			after, err := os.ReadDir(d)
+			require.NoError(t, err)
+			require.Len(t, after, len(before), "the refused merge leaves no output on disk")
+		})
+	}
+}

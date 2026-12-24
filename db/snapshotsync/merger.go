@@ -92,6 +92,17 @@ func (m *Merger) filesByRangeOfType(view *View, from, to uint64, snapshotType sn
 	return
 }
 
+func tilesRange(files []*DirtySegment, r Range) bool {
+	end := r.From()
+	for _, f := range files {
+		if f.from != end {
+			return false
+		}
+		end = f.to
+	}
+	return end == r.To()
+}
+
 // removeMergedFiles removes a merge output's files. A same-range input with an older segment version resolves to the
 // output's index names, so its index is kept unless the output's index was built: that replaced the file.
 func removeMergedFiles(sn snaptype.FileInfo, inputs []*DirtySegment, indexBuilt bool) {
@@ -252,6 +263,11 @@ func (m *Merger) Merge(
 		hasBase := slices.ContainsFunc(snapTypes, func(t snaptype.Type) bool { return t.Enum() == base.Enum() })
 		if hasBase && len(toMerge[base.Enum()]) == 0 {
 			return fmt.Errorf("merger.Merge: no %s file inside %d-%d", base.Name(), r.From(), r.To())
+		}
+		for _, t := range snapTypes {
+			if files := toMerge[t.Enum()]; len(files) > 0 && !tilesRange(files, r) {
+				return fmt.Errorf("merger.Merge: %s files do not tile %d-%d", t.Name(), r.From(), r.To())
+			}
 		}
 		for snapType, t := range toMerge {
 			if out[snapType] == nil {
