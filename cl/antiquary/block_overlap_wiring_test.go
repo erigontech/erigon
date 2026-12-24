@@ -1619,18 +1619,15 @@ func TestPrunedLoopReturnsAtOnceWithoutSnapgenOrMarker(t *testing.T) {
 }
 
 func TestAntiquateResumesAfterFailedIndexBuild(t *testing.T) {
-	a := localRangeNode(t, false, localRangeSlots(19_999, 72_000, 500), common.Hash{1}, 90_000)
-	idx := strings.TrimSuffix(snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 20_000, 30_000).Path, ".seg") + ".idx"
+	a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+	segment := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 20_000, 30_000).Path
+	idx := strings.TrimSuffix(segment, ".seg") + ".idx"
 	require.NoError(t, os.Mkdir(idx, 0o700))
 	require.ErrorContains(t, a.antiquate(), "idx:")
+	require.NoFileExists(t, segment, "segment left without its index")
 	require.NoError(t, dir.RemoveFile(idx))
-	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
-		_, _, err := beacon_indicies.PruneBlocksLimit(tx, 0, 31_000, 0)
-		return err
-	}))
-	_ = a.antiquate()
-	err := a.antiquate()
-	require.True(t, err != nil || a.sn.BlocksAvailable() > 0, "freeze stalled silently: err=%v available=%d", err, a.sn.BlocksAvailable())
+	require.NoError(t, a.antiquate())
+	require.Equal(t, uint64(29_999), a.sn.BlocksAvailable())
 }
 
 func TestAntiquateKeepsMarkerAfterReplacingASegmentFile(t *testing.T) {
