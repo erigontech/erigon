@@ -22,7 +22,6 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strconv"
 	"testing"
 
@@ -41,49 +40,77 @@ import (
 
 const leakFinalizedEpoch = 253
 
-type phase0AttesterDelta struct {
-	total          int64
-	inclusionDelay int64
+type phase0Validator struct {
+	eligible, source, target, head bool
+	baseReward                     int64
+	total                          int64
+	inclusionDelay                 int64
 }
 
-func phase0TransitionDeltas(t *testing.T, leak bool) []phase0AttesterDelta {
+func phase0Transition(t *testing.T, finalizedEpoch uint64) []phase0Validator {
 	_, _, st := tests.GetPhase0Random()
 	cfg := st.BeaconConfig()
+	st.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: finalizedEpoch})
 	proposerRewards := make([]int64, st.ValidatorLength())
-	deltas := make([]phase0AttesterDelta, st.ValidatorLength())
-	for i := range deltas {
+	validators := make([]phase0Validator, st.ValidatorLength())
+	eligible := state.EligibleValidatorsIndicies(st)
+	for _, i := range eligible {
+		validators[i].eligible = true
+	}
+	for i := range validators {
+		v := &validators[i]
 		balance, err := st.ValidatorBalance(i)
 		require.NoError(t, err)
-		deltas[i].total = -int64(balance)
+		v.total = -int64(balance)
+		baseReward, err := st.BaseReward(uint64(i))
+		require.NoError(t, err)
+		v.baseReward = int64(baseReward)
 
 		validator, err := st.ValidatorForValidatorIndex(i)
 		require.NoError(t, err)
-		source, err := st.ValidatorIsPreviousMatchingSourceAttester(i)
+		if validator.Slashed() {
+			continue
+		}
+		v.source, err = st.ValidatorIsPreviousMatchingSourceAttester(i)
 		require.NoError(t, err)
-		if validator.Slashed() || !source {
+		v.target, err = st.ValidatorIsPreviousMatchingTargetAttester(i)
+		require.NoError(t, err)
+		v.head, err = st.ValidatorIsPreviousMatchingHeadAttester(i)
+		require.NoError(t, err)
+		if !v.source {
 			continue
 		}
 		attestation, err := st.ValidatorMinPreviousInclusionDelayAttestation(i)
 		require.NoError(t, err)
-		baseReward, err := st.BaseReward(uint64(i))
-		require.NoError(t, err)
 		proposerReward := baseReward / cfg.ProposerRewardQuotient
 		proposerRewards[attestation.ProposerIndex] += int64(proposerReward)
-		deltas[i].inclusionDelay = int64((baseReward - proposerReward) / attestation.InclusionDelay)
+		v.inclusionDelay = int64((baseReward - proposerReward) / attestation.InclusionDelay)
 	}
-	if leak {
-		st.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: leakFinalizedEpoch})
-	}
-	require.NoError(t, statechange.ProcessRewardsAndPenalties(st, state.EligibleValidatorsIndicies(st), nil))
-	for i := range deltas {
+	require.NoError(t, statechange.ProcessRewardsAndPenalties(st, eligible, nil))
+	for i := range validators {
 		balance, err := st.ValidatorBalance(i)
 		require.NoError(t, err)
-		deltas[i].total += int64(balance) - proposerRewards[i]
+		validators[i].total += int64(balance) - proposerRewards[i]
 	}
-	return deltas
+	return validators
 }
 
-func requestPhase0AttestationRewards(t *testing.T, leak bool) attestationsRewardsResponse {
+func writeFinalizedCheckpoint(t *testing.T, db kv.RwDB, cfg *clparams.BeaconChainConfig, fromSlot, toSlot, finalizedEpoch uint64) {
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		epochData, err := state_accessors.ReadEpochData(tx.GetOne, fromSlot, cfg)
+		if err != nil {
+			return err
+		}
+		epochData.FinalizedCheckpoint = solid.Checkpoint{Epoch: finalizedEpoch}
+		var buf bytes.Buffer
+		if err := epochData.Serialize(&buf); err != nil {
+			return err
+		}
+		return tx.Put(kv.EpochData, base_encoding.Encode64ToBytes4(toSlot), buf.Bytes())
+	}))
+}
+
+func postPhase0AttestationRewards(t *testing.T, startFinalized, endFinalized uint64) *httptest.ResponseRecorder {
 	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.New(), true)
 	var err error
 	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
@@ -91,74 +118,84 @@ func requestPhase0AttestationRewards(t *testing.T, leak bool) attestationsReward
 	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
 	fcu.FinalizedSlotVal = math.MaxUint64
 
-	epoch := fcu.HeadSlotVal/h.beaconChainCfg.SlotsPerEpoch - 1
-	if leak {
-		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-			slot := (epoch + 1) * h.beaconChainCfg.SlotsPerEpoch
-			epochData, err := state_accessors.ReadEpochData(tx.GetOne, slot, h.beaconChainCfg)
-			if err != nil {
-				return err
-			}
-			epochData.FinalizedCheckpoint = solid.Checkpoint{Epoch: leakFinalizedEpoch}
-			var buf bytes.Buffer
-			if err := epochData.Serialize(&buf); err != nil {
-				return err
-			}
-			return tx.Put(kv.EpochData, base_encoding.Encode64ToBytes4(slot), buf.Bytes())
-		}))
+	headEpoch := fcu.HeadSlotVal / h.beaconChainCfg.SlotsPerEpoch
+	startSlot := headEpoch * h.beaconChainCfg.SlotsPerEpoch
+	if endFinalized != 0 {
+		writeFinalizedCheckpoint(t, db, h.beaconChainCfg, startSlot, startSlot+h.beaconChainCfg.SlotsPerEpoch, endFinalized)
 	}
-	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/rewards/attestations/"+strconv.FormatUint(epoch, 10), nil)
+	writeFinalizedCheckpoint(t, db, h.beaconChainCfg, startSlot, startSlot, startFinalized)
+
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/rewards/attestations/"+strconv.FormatUint(headEpoch-1, 10), nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	var response struct {
-		Data attestationsRewardsResponse `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
-	return response.Data
+	return w
 }
 
-func TestAttestationRewardsPhase0MatchingFlags(t *testing.T) {
-	want := phase0TransitionDeltas(t, false)
-	got := requestPhase0AttestationRewards(t, false).TotalRewards
-	require.Len(t, got, len(want))
-	for i, reward := range got {
-		require.Equal(t, want[i].total-want[i].inclusionDelay, reward.Source+reward.Target+reward.Head+reward.Inactivity,
-			"validator %d: source %d, target %d, head %d, inactivity %d", i, reward.Source, reward.Target, reward.Head, reward.Inactivity)
-	}
-}
+func TestAttestationRewardsPhase0(t *testing.T) {
+	_, _, postState := tests.GetPhase0Random()
+	finalized := postState.FinalizedCheckpoint().Epoch
+	cfg := postState.BeaconConfig()
 
-func TestAttestationRewardsPhase0InclusionDelay(t *testing.T) {
-	want := phase0TransitionDeltas(t, false)
-	got := requestPhase0AttestationRewards(t, false)
-	require.Len(t, got.TotalRewards, len(want))
-	require.Len(t, got.IdealRewards, len(want))
-	_, _, st := tests.GetPhase0Random()
-	eligible := state.EligibleValidatorsIndicies(st)
-	require.Less(t, len(eligible), len(want))
-	for i, reward := range got.TotalRewards {
-		require.NotNil(t, reward.InclusionDelay)
-		require.Equal(t, want[i].inclusionDelay, *reward.InclusionDelay, "validator %d", i)
-		require.Equal(t, want[i].total, reward.Source+reward.Target+reward.Head+*reward.InclusionDelay+reward.Inactivity, "validator %d", i)
+	for _, tc := range []struct {
+		name           string
+		startFinalized uint64
+		endFinalized   uint64
+		leak           bool
+	}{
+		{name: "no leak", startFinalized: finalized, endFinalized: finalized},
+		{name: "leak", startFinalized: finalized, endFinalized: leakFinalizedEpoch, leak: true},
+		{name: "epoch end stops the leak", startFinalized: leakFinalizedEpoch, endFinalized: finalized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := phase0Transition(t, tc.endFinalized)
+			w := postPhase0AttestationRewards(t, tc.startFinalized, tc.endFinalized)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var response struct {
+				Data attestationsRewardsResponse `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+			require.Len(t, response.Data.TotalRewards, len(want))
+			require.Len(t, response.Data.IdealRewards, len(want))
 
-		baseReward, err := st.BaseReward(uint64(i))
-		require.NoError(t, err)
-		require.NotNil(t, got.IdealRewards[i].InclusionDelay)
-		var ideal int64
-		if slices.Contains(eligible, uint64(i)) {
-			ideal = int64(baseReward - baseReward/st.BeaconConfig().ProposerRewardQuotient)
-		}
-		require.Equal(t, ideal, *got.IdealRewards[i].InclusionDelay, "validator %d", i)
-	}
-}
+			for i, v := range want {
+				total, ideal := response.Data.TotalRewards[i], response.Data.IdealRewards[i]
+				require.NotNil(t, total.InclusionDelay)
+				require.NotNil(t, ideal.InclusionDelay)
 
-func TestAttestationRewardsPhase0InactivityLeak(t *testing.T) {
-	want := phase0TransitionDeltas(t, true)
-	got := requestPhase0AttestationRewards(t, true).TotalRewards
-	require.Len(t, got, len(want))
-	for i, reward := range got {
-		require.NotNil(t, reward.InclusionDelay)
-		require.Equal(t, want[i].total, reward.Source+reward.Target+reward.Head+*reward.InclusionDelay+reward.Inactivity,
-			"validator %d: inactivity %d", i, reward.Inactivity)
+				vote := func(attested bool, idealValue int64) int64 {
+					switch {
+					case !v.eligible:
+						return 0
+					case attested:
+						return idealValue
+					}
+					return -v.baseReward
+				}
+				require.Equal(t, vote(v.source, ideal.Source), total.Source, "validator %d source", i)
+				require.Equal(t, vote(v.target, ideal.Target), total.Target, "validator %d target", i)
+				require.Equal(t, vote(v.head, ideal.Head), total.Head, "validator %d head", i)
+
+				var idealInclusionDelay, idealInactivity int64
+				if v.eligible {
+					proposerReward := v.baseReward / int64(cfg.ProposerRewardQuotient)
+					idealInclusionDelay = v.baseReward - proposerReward
+					if tc.leak {
+						idealInactivity = -(int64(cfg.BaseRewardsPerEpoch)*v.baseReward - proposerReward)
+					}
+				}
+				require.Equal(t, idealInclusionDelay, *ideal.InclusionDelay, "validator %d ideal inclusion delay", i)
+				require.Equal(t, idealInactivity, ideal.Inactivity, "validator %d ideal inactivity", i)
+				require.Equal(t, v.inclusionDelay, *total.InclusionDelay, "validator %d inclusion delay", i)
+				if !tc.leak {
+					require.Zero(t, total.Inactivity, "validator %d inactivity", i)
+				}
+				require.Equal(t, v.total, total.Source+total.Target+total.Head+*total.InclusionDelay+total.Inactivity, "validator %d sum", i)
+			}
+		})
 	}
+
+	t.Run("epoch end not processed", func(t *testing.T) {
+		w := postPhase0AttestationRewards(t, finalized, 0)
+		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	})
 }

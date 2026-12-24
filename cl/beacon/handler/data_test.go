@@ -63,7 +63,7 @@ func defaultHarnessOpts(c harnessConfig) []beacontest.HarnessOption {
 			logger.SetHandler(log.DiscardHandler())
 		}
 	}
-	_, blocks, _, preState, postState, handler, _, sm, fcu, _ := setupTestingHandler(c.t, c.v, logger, true)
+	db, blocks, _, preState, postState, handler, _, sm, fcu, _ := setupTestingHandler(c.t, c.v, logger, true)
 
 	var err error
 
@@ -83,6 +83,12 @@ func defaultHarnessOpts(c harnessConfig) []beacontest.HarnessOption {
 		fcu.NewestLCUpdate.FinalizedHeader = fcu.NewestLCUpdate.AttestedHeader
 		fcu.LCUpdates[1] = fcu.NewestLCUpdate
 		fcu.LCUpdates[2] = fcu.NewestLCUpdate
+	}
+
+	if c.v == clparams.Phase0Version && c.finalized {
+		headSlot := blocks[len(blocks)-1].Block.Slot
+		startSlot := headSlot - headSlot%handler.beaconChainCfg.SlotsPerEpoch
+		writeFinalizedCheckpoint(c.t, db, handler.beaconChainCfg, startSlot, startSlot+handler.beaconChainCfg.SlotsPerEpoch, postState.FinalizedCheckpoint().Epoch)
 	}
 
 	if c.forkmode == 0 {
