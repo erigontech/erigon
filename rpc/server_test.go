@@ -559,15 +559,20 @@ func spoolCall(id int, method, params string) string {
 	return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"spool_%s","params":%s}`, id, method, params)
 }
 
-// waitSpoolDone waits until every answer gave its room back, then checks that no file is left.
+// waitSpoolDone waits until every answer gave its room back and no file is left. An answer that
+// started late, as one whose client left, has its file under a name for a moment before it is unlinked.
 func waitSpoolDone(t *testing.T, srv *Server, room int64) {
 	t.Helper()
-	require.Eventually(t, func() bool { return srv.spool.left.Load() == room }, 10*time.Second, time.Millisecond, "room not given back")
-	if srv.spool.dir != "" {
+	require.Eventually(t, func() bool {
+		if srv.spool.left.Load() != room {
+			return false
+		}
+		if srv.spool.dir == "" {
+			return true
+		}
 		files, err := os.ReadDir(srv.spool.dir)
-		require.NoError(t, err)
-		require.Empty(t, files)
-	}
+		return err == nil && len(files) == 0
+	}, 10*time.Second, time.Millisecond, "room not given back or a file left")
 }
 
 // spoolTransports are the connections a spooled answer can leave on.
