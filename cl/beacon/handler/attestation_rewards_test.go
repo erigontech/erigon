@@ -39,7 +39,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 )
 
-const leakFinalizedEpoch = 253
+const leakFinalizedEpoch = 254
 
 type phase0Validator struct {
 	eligible, source, target, head bool
@@ -213,6 +213,42 @@ func TestAttestationRewardsPhase0(t *testing.T) {
 		w := postAntiquatedAttestationRewards(t, clparams.Phase0Version, 0, finalized)
 		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 	})
+}
+
+func TestAttestationRewardsPhase0VoteFields(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	source := cltypes.ParticipationFlags(0).Add(int(cfg.TimelySourceFlagIndex))
+	target := source.Add(int(cfg.TimelyTargetFlagIndex))
+	head := target.Add(int(cfg.TimelyHeadFlagIndex))
+	votes := []cltypes.ParticipationFlags{source, target, head, 0}
+
+	validators := solid.NewValidatorSet(len(votes))
+	participation := solid.NewParticipationBitList(len(votes), len(votes))
+	for i, vote := range votes {
+		validator := solid.NewValidator()
+		validator.SetEffectiveBalance(cfg.MaxEffectiveBalance)
+		validator.SetExitEpoch(cfg.FarFutureEpoch)
+		validators.Append(validator)
+		participation.Set(i, byte(vote))
+	}
+	activeBalance := uint64(len(votes)) * cfg.MaxEffectiveBalance
+	h := &ApiHandler{beaconChainCfg: cfg}
+	response := h.computeAttestationsRewardsForPhase0(validators, 2, activeBalance, participation, []uint64{1, 2, 4, 0}, nil, 10)
+
+	const base, sourceReward, targetReward, headReward = 1431087, 1073315, 715543, 357771
+	reward := func(index, source, target, head, inclusionDelay int64) TotalReward {
+		return TotalReward{ValidatorIndex: index, Source: source, Target: target, Head: head, InclusionDelay: &inclusionDelay}
+	}
+	data := response.Data.(*attestationsRewardsResponse)
+	require.Equal(t, []TotalReward{
+		reward(0, sourceReward, -base, -base, 1252202),
+		reward(1, sourceReward, targetReward, -base, 626101),
+		reward(2, sourceReward, targetReward, headReward, 313050),
+		reward(3, -base, -base, -base, 0),
+	}, data.TotalRewards)
+	for _, ideal := range data.IdealRewards {
+		require.Equal(t, []int64{sourceReward, targetReward, headReward, 1252202}, []int64{ideal.Source, ideal.Target, ideal.Head, *ideal.InclusionDelay})
+	}
 }
 
 func replayedPreviousParticipation(t *testing.T) *solid.ParticipationBitList {
