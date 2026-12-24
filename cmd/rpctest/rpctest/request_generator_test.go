@@ -670,3 +670,37 @@ func TestFlushAndCloseReportsLostWrite(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorContains(t, flushAndClose(w, f)(), "disk full")
 }
+
+func TestRequestAndCompareSecondRequestError(t *testing.T) {
+	oldRoutes := routes
+	t.Cleanup(func() { routes = oldRoutes })
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Method string }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if r.URL.Path == "/geth" || req.Method == "overlay_getLogs" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":[]}`)
+	}))
+	defer server.Close()
+	setRoutes(server.URL, server.URL+"/geth")
+
+	reqGen := &RequestGenerator{}
+	logs := reqGen.getLogs(1, 2, common.Address{})
+	t.Run("Geth", func(t *testing.T) {
+		err := requestAndCompare(logs, "eth_getLogs", "", reqGen, true, nil, nil, nil, false)
+		require.ErrorContains(t, err, "eth_getLogs (Geth/OE)")
+		require.EqualError(t, errors.Unwrap(err), "status 503 Service Unavailable")
+	})
+	t.Run("Erigon", func(t *testing.T) {
+		overlay := reqGen.getOverlayLogs(1, 2, common.Address{})
+		err := requestAndCompareErigon(logs, overlay, "eth_getLogs", "overlay_getLogs", "", reqGen, true, nil, nil, nil, false)
+		require.ErrorContains(t, err, "overlay_getLogs (Erigon)")
+		require.EqualError(t, errors.Unwrap(err), "status 503 Service Unavailable")
+	})
+}
