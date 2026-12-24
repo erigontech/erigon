@@ -1,0 +1,103 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package handler
+
+import (
+	"encoding/json"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/antiquary/tests"
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
+	"github.com/erigontech/erigon/common/log/v3"
+)
+
+type phase0AttesterDelta struct {
+	total          int64
+	inclusionDelay int64
+}
+
+func phase0TransitionDeltas(t *testing.T) []phase0AttesterDelta {
+	_, _, st := tests.GetPhase0Random()
+	cfg := st.BeaconConfig()
+	proposerRewards := make([]int64, st.ValidatorLength())
+	deltas := make([]phase0AttesterDelta, st.ValidatorLength())
+	for i := range deltas {
+		balance, err := st.ValidatorBalance(i)
+		require.NoError(t, err)
+		deltas[i].total = -int64(balance)
+
+		validator, err := st.ValidatorForValidatorIndex(i)
+		require.NoError(t, err)
+		source, err := st.ValidatorIsPreviousMatchingSourceAttester(i)
+		require.NoError(t, err)
+		if validator.Slashed() || !source {
+			continue
+		}
+		attestation, err := st.ValidatorMinPreviousInclusionDelayAttestation(i)
+		require.NoError(t, err)
+		baseReward, err := st.BaseReward(uint64(i))
+		require.NoError(t, err)
+		proposerReward := baseReward / cfg.ProposerRewardQuotient
+		proposerRewards[attestation.ProposerIndex] += int64(proposerReward)
+		deltas[i].inclusionDelay = int64((baseReward - proposerReward) / attestation.InclusionDelay)
+	}
+	require.NoError(t, statechange.ProcessRewardsAndPenalties(st, state.EligibleValidatorsIndicies(st), nil))
+	for i := range deltas {
+		balance, err := st.ValidatorBalance(i)
+		require.NoError(t, err)
+		deltas[i].total += int64(balance) - proposerRewards[i]
+	}
+	return deltas
+}
+
+func requestPhase0AttestationRewards(t *testing.T) attestationsRewardsResponse {
+	_, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.New(), true)
+	var err error
+	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
+	fcu.FinalizedSlotVal = math.MaxUint64
+
+	epoch := fcu.HeadSlotVal/h.beaconChainCfg.SlotsPerEpoch - 1
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/rewards/attestations/"+strconv.FormatUint(epoch, 10), nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var response struct {
+		Data attestationsRewardsResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	return response.Data
+}
+
+func TestAttestationRewardsPhase0MatchingFlags(t *testing.T) {
+	want := phase0TransitionDeltas(t)
+	got := requestPhase0AttestationRewards(t).TotalRewards
+	require.Len(t, got, len(want))
+	for i, reward := range got {
+		require.Equal(t, want[i].total-want[i].inclusionDelay, reward.Source+reward.Target+reward.Head+reward.Inactivity,
+			"validator %d: source %d, target %d, head %d, inactivity %d", i, reward.Source, reward.Target, reward.Head, reward.Inactivity)
+	}
+}
