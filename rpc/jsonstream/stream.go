@@ -20,6 +20,7 @@ import (
 	"encoding"
 	"fmt"
 	"io"
+	"iter"
 	"slices"
 	"strings"
 
@@ -90,6 +91,24 @@ func (s *Stream) WriteRawBytes(content []byte) {
 		return
 	}
 	s.stream.SetBuffer(append(s.stream.Buffer(), content...))
+	s.afterValue()
+}
+
+// WriteRawParts writes one already encoded value that comes in parts, and stops asking for parts
+// once the stream has failed.
+func (s *Stream) WriteRawParts(parts iter.Seq[[]byte]) {
+	s.beforeValue()
+	for part := range parts {
+		if s.out != nil && len(part) >= FlushThreshold {
+			s.writeThrough(part)
+		} else {
+			s.stream.SetBuffer(append(s.stream.Buffer(), part...))
+			flushIfFull(s.stream)
+		}
+		if s.stream.Error != nil {
+			break
+		}
+	}
 	s.afterValue()
 }
 

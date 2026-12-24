@@ -1,0 +1,200 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package jsonrpc
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"sync"
+
+	"github.com/erigontech/erigon/rpc/jsonstream"
+)
+
+const (
+	// traceChunkSize has headroom over FlushThreshold, which a stream crosses before it flushes.
+	traceChunkSize = jsonstream.FlushThreshold + 16*1024
+	// maxWaitingTraceChunks bounds what one request holds for transactions that wait for their
+	// turn: about 64 MB.
+	maxWaitingTraceChunks = 256
+	// turnTraceChunks lets the transaction being written encode ahead of the writer.
+	turnTraceChunks = 4
+)
+
+var (
+	traceChunkPool = sync.Pool{New: func() any { return new([traceChunkSize]byte) }}
+
+	errTraceWriterGone = errors.New("trace writer is gone")
+)
+
+// blockTraceOutput passes the output of transactions traced in parallel to one writer, in block
+// order. A transaction whose turn it is hands its chunks over as they come; the ones after it
+// queue theirs, and wait for their turn once the request holds as many as waiting allows. The
+// transaction in turn never waits for those, so it always gets to the end.
+type blockTraceOutput struct {
+	writerGone chan struct{}
+	waiting    chan struct{}
+	inTurn     chan struct{}
+	txns       []txnTraceOutput
+}
+
+type txnTraceOutput struct {
+	block *blockTraceOutput
+	ctx   context.Context // ends when the replay fails
+	turn  chan struct{}   // closed when the writer gets to this transaction
+	ready chan struct{}   // signals the writer that chunks or finished changed
+
+	mu       sync.Mutex
+	chunks   []traceChunk
+	started  bool
+	finished bool
+}
+
+type traceChunk struct {
+	data   []byte
+	pooled *[traceChunkSize]byte
+	slot   chan struct{}
+}
+
+func (c *traceChunk) release() {
+	<-c.slot
+	if c.pooled != nil {
+		traceChunkPool.Put(c.pooled)
+	}
+}
+
+func newBlockTraceOutput(txnCount, waiting int) *blockTraceOutput {
+	o := &blockTraceOutput{
+		writerGone: make(chan struct{}),
+		waiting:    make(chan struct{}, waiting),
+		inTurn:     make(chan struct{}, turnTraceChunks),
+		txns:       make([]txnTraceOutput, txnCount),
+	}
+	for i := range o.txns {
+		o.txns[i] = txnTraceOutput{block: o, turn: make(chan struct{}), ready: make(chan struct{}, 1)}
+	}
+	return o
+}
+
+// txn returns the output of a transaction for its worker. ctx ends when the replay fails.
+func (o *blockTraceOutput) txn(ctx context.Context, txnIndex int) *txnTraceOutput {
+	t := &o.txns[txnIndex]
+	t.ctx = ctx
+	return t
+}
+
+// Write queues a copy of p. Only the worker of the transaction calls it.
+func (t *txnTraceOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		slot, err := t.acquireSlot()
+		if err != nil {
+			return n - len(p), err
+		}
+		part := p[:min(len(p), traceChunkSize)]
+		p = p[len(part):]
+		c := traceChunk{slot: slot}
+		if len(part) >= traceChunkSize/2 {
+			c.pooled = traceChunkPool.Get().(*[traceChunkSize]byte)
+			c.data = c.pooled[:copy(c.pooled[:], part)]
+		} else {
+			c.data = bytes.Clone(part)
+		}
+		t.mu.Lock()
+		t.chunks = append(t.chunks, c)
+		t.started = true
+		t.mu.Unlock()
+		t.signal()
+	}
+	return n, nil
+}
+
+func (t *txnTraceOutput) acquireSlot() (chan struct{}, error) {
+	select {
+	case t.block.waiting <- struct{}{}:
+		return t.block.waiting, nil
+	case <-t.turn:
+	case <-t.ctx.Done():
+		// In turn, part of the object may be out already: the rest must follow to keep the JSON valid.
+		select {
+		case <-t.turn:
+		default:
+			return nil, t.ctx.Err()
+		}
+	}
+	select {
+	case t.block.waiting <- struct{}{}:
+		return t.block.waiting, nil
+	case t.block.inTurn <- struct{}{}:
+		return t.block.inTurn, nil
+	case <-t.block.writerGone:
+		return nil, errTraceWriterGone
+	}
+}
+
+func (t *txnTraceOutput) finish() {
+	t.mu.Lock()
+	t.finished = true
+	t.mu.Unlock()
+	t.signal()
+}
+
+func (t *txnTraceOutput) signal() {
+	select {
+	case t.ready <- struct{}{}:
+	default:
+	}
+}
+
+func (t *txnTraceOutput) take() (chunks []traceChunk, finished bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	chunks, t.chunks = t.chunks, nil
+	return chunks, t.finished
+}
+
+// writeTxn writes the whole output of a transaction as one value of stream. Transactions are
+// written in block order. It returns false when the replay failed before the value started.
+func (o *blockTraceOutput) writeTxn(ctx context.Context, txnIndex int, stream *jsonstream.Stream) bool {
+	t := &o.txns[txnIndex]
+	close(t.turn)
+	select {
+	case <-t.ready:
+	case <-ctx.Done():
+	}
+	// A worker drops output only after the replay failed, so output taken before that is complete.
+	if ctx.Err() != nil {
+		return false
+	}
+	stream.WriteRawParts(func(yield func([]byte) bool) {
+		for {
+			chunks, finished := t.take()
+			for i := range chunks {
+				ok := yield(chunks[i].data)
+				chunks[i].release()
+				if !ok {
+					return
+				}
+			}
+			if finished {
+				return
+			}
+			<-t.ready
+		}
+	})
+	return true
+}
