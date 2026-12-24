@@ -546,6 +546,12 @@ func TestFrameProofHashesWithNonceKeys(t *testing.T) {
 	checkFrameProofHashes(t, []byte(claim.Claim), rlp.RawValue{0xc2, 1, 2}, "nonce keys must be empty")
 }
 
+func signingPreimage(tx *FrameTransaction) []byte {
+	var buf bytes.Buffer
+	tx.encodeSigningPreimage(&buf)
+	return buf.Bytes()
+}
+
 func checkFrameProofHashes(t *testing.T, data []byte, keys rlp.RawValue, wantErr string) {
 	t.Helper()
 	frame := Frame{Mode: FrameProof, Data: data}
@@ -560,7 +566,7 @@ func checkFrameProofHashes(t *testing.T, data []byte, keys rlp.RawValue, wantErr
 	})
 	require.NoError(t, err)
 	preimage = append([]byte{FrameTxType}, preimage...)
-	require.Equal(t, preimage, tx.SigningPreimage())
+	require.Equal(t, preimage, signingPreimage(&tx))
 	wide := sha3.SumSHAKE256(preimage, FrameWideSigHashSize)
 	require.Equal(t, common.Hash(wide[:32]), tx.SigningHash(nil))
 	require.ErrorContains(t, tx.Validate(), wantErr)
@@ -592,13 +598,13 @@ func TestFrameProofHashVectors(t *testing.T) {
 			require.NoError(t, tx.MarshalBinary(&buf))
 			require.Equal(t, []byte(v.RawTransaction), buf.Bytes())
 			if v.ValidTransaction != nil {
-				// Hash projections and transactions with ELIDED_FLAG set are invalid.
+				// A signing preimage has ELIDED_FLAG set, so it is not a valid transaction.
 				require.ErrorContains(t, tx.validateStructure(), "mode or flags")
 			}
 			if v.SigningPreimage == nil {
 				return
 			}
-			require.Equal(t, []byte(v.SigningPreimage), tx.SigningPreimage())
+			require.Equal(t, []byte(v.SigningPreimage), signingPreimage(tx))
 			wide := tx.WideSigningHash()
 			require.Equal(t, []byte(v.WideSigHash), wide[:])
 			require.Equal(t, v.SigHash, tx.SigningHash(nil))
@@ -650,7 +656,7 @@ func TestFrameMixedSignatureVector(t *testing.T) {
 	require.NoError(t, err)
 	tx := txn.(*FrameTransaction)
 	require.NoError(t, tx.validateStructure())
-	require.Equal(t, []byte(v.SigningPreimage), tx.SigningPreimage())
+	require.Equal(t, []byte(v.SigningPreimage), signingPreimage(tx))
 	require.Equal(t, v.SigHash, tx.SigningHash(nil))
 	wide := tx.WideSigningHash()
 	require.Equal(t, []byte(v.WideSigHash), wide[:])
@@ -673,6 +679,35 @@ func TestFrameMixedSignatureVector(t *testing.T) {
 	require.False(t, verifySecp256k1(secp))
 	input[81] ^= 1
 	require.False(t, verifyLeanSphincs(input))
+
+	// Both verifiers read the key and the message at fixed offsets, so other
+	// length bytes would name a different claim over the same bytes.
+	for _, lengths := range [][2]byte{{33, 32}, {32, 33}} {
+		secp := tx.Frames[0].ProofInput(tx.WideSigningHash)
+		secp[0], secp[1] = lengths[0], lengths[1]
+		require.False(t, verifySecp256k1(secp), lengths)
+	}
+	for _, lengths := range [][2]byte{{41, 40}, {40, 41}, {36, 44}} {
+		lean := tx.Frames[1].ProofInput(tx.WideSigningHash)
+		lean[0], lean[1] = lengths[0], lengths[1]
+		require.False(t, verifyLeanSphincs(lean), lengths)
+	}
+}
+
+func TestResolveFrameClaimMessageLengths(t *testing.T) {
+	var hash [FrameWideSigHashSize]byte
+	for i := range hash {
+		hash[i] = byte(i + 1)
+	}
+	key := bytes.Repeat([]byte{1}, FrameClaimMinLen)
+	for m, resolved := range map[int]bool{32: true, 33: false, 39: false, 40: true, 41: false, 64: false} {
+		claim := EncodeFrameClaim(key, make([]byte, m))
+		want := claim
+		if resolved {
+			want = EncodeFrameClaim(key, hash[:m])
+		}
+		require.Equal(t, want, ResolveFrameClaim(claim, func() [FrameWideSigHashSize]byte { return hash }), m)
+	}
 }
 
 func TestFrameTransactionSigner(t *testing.T) {

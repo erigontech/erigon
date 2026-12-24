@@ -555,18 +555,8 @@ func (tx *FrameTransaction) Hash() common.Hash {
 	return hash
 }
 
-type frameTxSigHash struct {
-	ChainID             *uint256.Int
-	NonceKeys           FrameNonceKeys
-	Nonce               uint64
-	SenderAddress       *common.Address
-	Frames              []Frame
-	Fees                *FrameFees
-	BlobVersionedHashes []common.Hash
-}
-
 // elided returns the frame as the signature hash preimage commits to it. A
-// PROOF frame keeps its claim, encoded before message substitution, and
+// PROOF frame keeps its claim, with its msg not resolved, and
 // replaces its proof with uint32be(len(proof)), with FrameElided set. Every
 // other frame, and a frame that is already elided, is hashed unchanged.
 func (frame *Frame) elided() Frame {
@@ -583,27 +573,25 @@ func (frame *Frame) elided() Frame {
 	return elided
 }
 
-// SigningPreimage returns FRAME_TX_TYPE || rlp(tx) with each proof elided.
+// encodeSigningPreimage writes FRAME_TX_TYPE || rlp(tx) with each proof elided.
 // Without proof frames it is the full typed transaction.
-func (tx *FrameTransaction) SigningPreimage() []byte {
+func (tx *FrameTransaction) encodeSigningPreimage(w io.Writer) {
 	frames := make([]Frame, len(tx.Frames))
 	for i := range tx.Frames {
 		frames[i] = tx.Frames[i].elided()
 	}
-	var buf bytes.Buffer
-	buf.WriteByte(FrameTxType)
-	if err := rlp.Encode(&buf, &frameTxSigHash{
-		ChainID:             &tx.ChainID,
+	w.Write(prefixSlices[FrameTxType]) //nolint:errcheck
+	if err := rlp.Encode(w, &frameTransactionRLP{
+		ChainID:             tx.ChainID,
 		NonceKeys:           tx.NonceKeys,
 		Nonce:               tx.Nonce,
-		SenderAddress:       &tx.SenderAddress,
+		SenderAddress:       tx.SenderAddress,
 		Frames:              frames,
-		Fees:                &tx.Fees,
+		Fees:                tx.Fees,
 		BlobVersionedHashes: tx.BlobVersionedHashes,
 	}); err != nil {
 		panic(err) // encoding in-memory values cannot fail
 	}
-	return buf.Bytes()
 }
 
 // WideSigningHash returns the 40-byte signature hash, compute_sig_hash_40 in
@@ -611,8 +599,10 @@ func (tx *FrameTransaction) SigningPreimage() []byte {
 // can compute it before generating a proof over it, since it commits to each
 // proof's length but not its bytes.
 func (tx *FrameTransaction) WideSigningHash() [FrameWideSigHashSize]byte {
+	shake := sha3.NewSHAKE256()
+	tx.encodeSigningPreimage(shake)
 	var hash [FrameWideSigHashSize]byte
-	copy(hash[:], sha3.SumSHAKE256(tx.SigningPreimage(), FrameWideSigHashSize))
+	shake.Read(hash[:]) //nolint:errcheck
 	return hash
 }
 
