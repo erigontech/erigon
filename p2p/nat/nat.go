@@ -184,7 +184,7 @@ func UPnP() Interface {
 // address is nil, PMP will attempt to auto-discover the router.
 func PMP(gateway net.IP) Interface {
 	if gateway != nil {
-		return &pmp{gw: gateway, c: natpmp.NewClient(gateway)}
+		return &pmp{gw: gateway, c: natpmp.NewClientWithTimeout(gateway, pmpRequestTimeout)}
 	}
 	return startautodisc("NAT-PMP", discoverPMP)
 }

@@ -866,7 +866,26 @@ func TestServerFollowsNATExternalIP(t *testing.T) {
 	require.Eventually(t, func() bool { return srv.Self().IP().Equal(second) }, 10*time.Second, 5*time.Millisecond)
 }
 
-func TestServerIgnoresPrivateNATExternalIP(t *testing.T) {
+type blockingNAT struct {
+	fakeNAT
+	first, later net.IP
+	asked        chan struct{}
+	release      chan struct{}
+	calls        int
+}
+
+func (n *blockingNAT) ExternalIP() (net.IP, error) {
+	if n.calls++; n.calls == 1 {
+		return n.first, nil
+	}
+	n.asked <- struct{}{}
+	<-n.release
+	return n.later, nil
+}
+
+func startServerWithBlockedNATRefresh(t *testing.T, first net.IP) (*Server, *blockingNAT) {
+	t.Helper()
+	n := &blockingNAT{first: first, later: net.IP{33, 44, 55, 67}, asked: make(chan struct{}, 1), release: make(chan struct{})}
 	srv := &Server{Config: Config{
 		PrivateKey:      newkey(),
 		MaxPeers:        1,
@@ -874,12 +893,30 @@ func TestServerIgnoresPrivateNATExternalIP(t *testing.T) {
 		NoDial:          true,
 		NoDiscovery:     true,
 		ListenAddr:      "127.0.0.1:0",
-		NAT:             &fakeNAT{results: []fakeResult{{ip: net.ParseIP("192.168.1.1")}}},
+		NAT:             n,
 		TmpDir:          t.TempDir(),
-	}}
+	}, natRefresh: 10 * time.Millisecond}
 	require.NoError(t, srv.TestStart(log.New()))
-	srv.Stop()
+	<-n.asked
+	return srv, n
+}
+
+func TestServerIgnoresPrivateNATExternalIP(t *testing.T) {
+	srv, n := startServerWithBlockedNATRefresh(t, net.ParseIP("192.168.1.1"))
 	require.Equal(t, "127.0.0.1", srv.localnode.Node().IP().String())
+	close(n.release)
+	srv.Stop()
+}
+
+func TestServerDropsNATAnswerAfterStop(t *testing.T) {
+	first := net.IP{33, 44, 55, 66}
+	srv, n := startServerWithBlockedNATRefresh(t, first)
+	go func() {
+		<-srv.quit
+		close(n.release)
+	}()
+	srv.Stop()
+	require.True(t, srv.localnode.Node().IP().Equal(first), "an answer after Stop must not change the node record")
 }
 
 // DNS discovery sets DialCandidates on the protocols; nodes found through

@@ -496,6 +496,9 @@ func (srv *Server) setupLocalNode() error {
 		tracker := &externalIPTracker{
 			nat: srv.NAT,
 			set: func(ip net.IP) {
+				if srv.quitCtx.Err() != nil {
+					return
+				}
 				srv.localnode.SetStaticIP(ip)
 				srv.updateLocalNodeStaticAddrCache()
 			},

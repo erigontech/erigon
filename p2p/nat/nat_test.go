@@ -23,6 +23,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // This test checks that autodisc doesn't hang and returns
@@ -66,5 +68,29 @@ func TestAutoDiscRace(t *testing.T) {
 				t.Errorf("result %d: got IP %v, want %v", i, rval.ip, wantIP)
 			}
 		}
+	}
+}
+
+func TestPMPStopsWaitingForSilentGateway(t *testing.T) {
+	t.Parallel()
+
+	const natPMPPort = 5351
+	loopback := net.IPv4(127, 0, 0, 1)
+	gateway, err := net.ListenUDP("udp4", &net.UDPAddr{IP: loopback, Port: natPMPPort})
+	require.NoError(t, err)
+	defer gateway.Close()
+
+	m, err := Parse("pmp:127.0.0.1")
+	require.NoError(t, err)
+	failed := make(chan error, 1)
+	go func() {
+		_, err := m.ExternalIP()
+		failed <- err
+	}()
+	select {
+	case err := <-failed:
+		require.Error(t, err)
+	case <-time.After(2 * pmpRequestTimeout):
+		t.Fatal("a silent gateway must not block the caller")
 	}
 }
