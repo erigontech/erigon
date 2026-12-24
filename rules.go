@@ -138,6 +138,17 @@ func forbidOsRemove(m dsl.Matcher) {
 		Report(`Don't call os.Remove/RemoveAll directly; use dir.RemoveFile/RemoveAll instead (erigon/common/dir)`)
 }
 
+func nativeStorageAccess(m dsl.Matcher) {
+	m.Match(
+		`$_.GetState($*_)`,
+		`$_.GetCommittedState($*_)`,
+		`$_.SetState($*_)`,
+	).
+		Where(m.File().PkgPath.Matches(`/execution/vm$`) &&
+			!m.File().Name.Matches(`^(native_storage|instructions|gas_table|operations_acl)\.go$|_test\.go$`)).
+		Report(`Outside the SLOAD and SSTORE opcodes, read and write storage with nativeStorageRead/nativeStorageWrite (native_storage.go), which report the access to tracers`)
+}
+
 func filepathWalkToCheckToSkipNonExistingFiles(m dsl.Matcher) {
 	m.Match(`filepath.Walk($dir, $cb)`).Report(`Use filepath.WalkDir or fs.WalkDir, because Walk does not skip removed files and does much more syscalls`)
 }

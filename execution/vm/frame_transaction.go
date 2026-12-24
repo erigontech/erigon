@@ -318,8 +318,7 @@ func (evm *EVM) frameSload(account accounts.Address, slot accounts.StorageKey, g
 		return uint256.Int{}, ErrOutOfGas
 	}
 	*gas -= cost
-	evm.traceStorageRead(account, slot)
-	value, err := ts.GetState(account, slot)
+	value, err := evm.nativeStorageRead(account, slot)
 	if err != nil {
 		return uint256.Int{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
@@ -419,17 +418,10 @@ func (evm *EVM) frameSstore(account accounts.Address, slot accounts.StorageKey, 
 		return ErrOutOfGas
 	}
 	*gas = scope.gas
-	evm.traceStorageRead(account, slot)
-	if err := evm.intraBlockState.SetState(account, slot, value); err != nil {
+	if err := evm.nativeStorageWrite(account, slot, value); err != nil {
 		return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	return nil
-}
-
-func (evm *EVM) traceStorageRead(account accounts.Address, slot accounts.StorageKey) {
-	if tracer := evm.config.Tracer; tracer != nil && tracer.OnStorageRead != nil {
-		tracer.OnStorageRead(account, slot)
-	}
 }
 
 func (evm *EVM) chargeFrameAccess(addr accounts.Address, gas *mdgas.MdGas) bool {
