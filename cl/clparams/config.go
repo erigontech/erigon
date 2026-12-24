@@ -859,6 +859,9 @@ type BeaconChainConfig struct {
 	MaxBuildersPerWithdrawalsSweep       uint64     `yaml:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP" spec:"true" json:"MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,string"` // MaxBuildersPerWithdrawalsSweep bounds the size of the sweep searching for builder withdrawals per slot.
 	MinBuilderWithdrawabilityDelay       uint64     `yaml:"MIN_BUILDER_WITHDRAWABILITY_DELAY" spec:"true" json:"MIN_BUILDER_WITHDRAWABILITY_DELAY,string"`   // MinBuilderWithdrawabilityDelay is the shortest amount of time a builder has to wait to withdraw.
 
+	CoreSize  uint64 `yaml:"CORE_SIZE" spec:"true" json:"CORE_SIZE,string"`
+	OrbitSize uint64 `yaml:"ORBIT_SIZE" spec:"true" json:"ORBIT_SIZE,string"`
+
 	// PQ
 	UnregisteredValidatorWithdrawabilityDelay     uint64 `yaml:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY" spec:"true" json:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY,string"`
 	MaxValidatorPreregistrationRequestsPerPayload uint64 `yaml:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,string"`
@@ -1373,6 +1376,9 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	MaxBuildersPerWithdrawalsSweep:       1 << 14,
 	MinBuilderWithdrawabilityDelay:       64,
 
+	CoreSize:  7168,
+	OrbitSize: 1024,
+
 	// PQ
 	UnregisteredValidatorWithdrawabilityDelay:     1 << 14,
 	PreregistrationExpiryEpochs:                   1 << 13,
@@ -1487,6 +1493,9 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 	if beaconCfg.MaxValidatorsPerCommittee > MaxSupportedValidatorsPerCommittee {
 		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("MAX_VALIDATORS_PER_COMMITTEE exceeds supported limit: %d > %d", beaconCfg.MaxValidatorsPerCommittee, uint64(MaxSupportedValidatorsPerCommittee))
+	}
+	if beaconCfg.IzarForkEpoch != math.MaxUint64 && (beaconCfg.CoreSize > AttestingSetLimit || beaconCfg.OrbitSize > AttestingSetLimit-beaconCfg.CoreSize) {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("CORE_SIZE %d plus ORBIT_SIZE %d exceeds ATTESTING_SET_LIMIT %d", beaconCfg.CoreSize, beaconCfg.OrbitSize, AttestingSetLimit)
 	}
 
 	// setup network config
