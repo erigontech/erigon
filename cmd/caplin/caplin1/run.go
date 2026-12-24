@@ -48,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/checkpoint_sync"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/phase1/envelope_history"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
@@ -221,6 +222,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 	genesisDb := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
 	var genesisState *state.CachingBeaconState
+	var expectedGenesisValidatorsRoot *common.Hash
 	if isDevnet {
 		stateBytes, err := os.ReadFile(config.CustomGenesisStatePath)
 		if err != nil {
@@ -246,6 +248,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		if err := genesisState.DecodeSSZ(stateBytes, int(actualVersion)); err != nil {
 			return fmt.Errorf("could not decode genesis state (detected version %s): %w", actualVersion, err)
 		}
+		root := genesisState.GenesisValidatorsRoot()
+		expectedGenesisValidatorsRoot = &root
 
 		// If the genesis SSZ is at an older fork version than expected, apply sequential upgrades.
 		if actualVersion < targetVersion {
@@ -261,11 +265,18 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}
 
 		// If genesis state is provided and is hardcoded, use it
-		if initial_state.IsGenesisStateSupported(config.NetworkId) && !isGenesisDBInitialized {
-			genesisState, err = initial_state.GetGenesisState(ctx, config.NetworkId)
+		if initial_state.IsGenesisStateSupported(config.NetworkId) {
+			if !isGenesisDBInitialized {
+				genesisState, err = initial_state.GetGenesisState(ctx, config.NetworkId)
+				if err != nil {
+					return err
+				}
+			}
+			root, err := initial_state.GetGenesisValidatorsRoot(config.NetworkId)
 			if err != nil {
 				return err
 			}
+			expectedGenesisValidatorsRoot = &root
 		}
 	}
 
@@ -292,14 +303,22 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		if err := genesisDb.Initialize(genesisState); err != nil {
 			return err
 		}
-	} else {
-		genesisState, err = genesisDb.ReadGenesisState()
-		if err != nil {
+	}
+	genesisBytes, err := genesisDb.ReadGenesisStateBytes()
+	if err != nil {
+		return err
+	}
+	if expectedGenesisValidatorsRoot != nil {
+		if err := raw.ValidateGenesisValidatorsRootSSZ(*expectedGenesisValidatorsRoot, genesisBytes, ""); err != nil {
 			return err
 		}
 	}
+	genesisState, err = genesisdb.DecodeGenesisState(beaconConfig, genesisBytes)
+	if err != nil {
+		return err
+	}
 
-	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisDb)
+	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisState)
 	if err != nil {
 		return err
 	}
