@@ -423,6 +423,48 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 	}
 }
 
+func TestCleanupAndPruningPrunesColumnsBeforeBlobSnapshotRetirement(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	unsupported := snaptype.BlobSidecars.Versions().Current.BumpMajor()
+	name := snaptype.BlobSidecars.FileName(unsupported, 0, snaptype.CaplinMergeLimit)
+	f, _, ok := snaptype.ParseFileName(dirs.Snap, name)
+	require.True(t, ok)
+	writePruningBlobSegment(t, dirs, f, 0)
+
+	beaconCfg := clparams.MainnetBeaconConfig
+	beaconCfg.DenebForkEpoch = 0
+	freeze := ethconfig.BlocksFreezing{ChainName: "mainnet"}
+	sn := freezeblocks.NewCaplinSnapshots(freeze, &beaconCfg, dirs, log.New())
+	t.Cleanup(sn.Close)
+
+	ctrl := gomock.NewController(t)
+	blobStore := blob_mock_services.NewMockBlobStorage(ctrl)
+	peerDas := das_mock_services.NewMockPeerDas(ctrl)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetCurrentSlot().Return(uint64(160_000))
+	blobStore.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+	peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+	cfg := &Cfg{
+		indiciesDB:   mdbxtest.NewTestDB(t, dbcfg.ChainDB),
+		ethClock:     clock,
+		beaconCfg:    &beaconCfg,
+		blobStore:    blobStore,
+		peerDas:      peerDas,
+		antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, nil),
+		caplinConfig: clparams.CaplinConfig{RetentionStored: true},
+	}
+
+	require.Panics(t, func() {
+		defer func() {
+			if p := recover(); p != nil {
+				assert.Contains(t, p, "Snapshot file is newer than this Erigon build supports: file="+name)
+				panic(p)
+			}
+		}()
+		require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+	})
+}
+
 // The serving window is epoch-based: the earliest required column starts at the first slot
 // of current_epoch - MIN_EPOCHS, so subtracting a slot count from a head that sits inside
 // an epoch cuts above the boundary and deletes data the node must still serve.
