@@ -420,9 +420,18 @@ func stMulmod(_ uint64, scope *CallContext) string {
 func opSHL(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	// Note, second operand is left in the stack; accumulate result into it, and no need to push it afterwards
 	shift, value := scope.Stack.pop1Peek1()
-	if shift.LtUint64(256) {
+	switch {
+	case shift.LtUint64(64):
+		// uint256.Lsh in place for a shift within a word, from the top word: run's case holds the body, with no
+		// call and no copy of value onto itself.
+		n := shift[0] & 63
+		value[3] = value[3]<<n | value[2]>>1>>(63-n)
+		value[2] = value[2]<<n | value[1]>>1>>(63-n)
+		value[1] = value[1]<<n | value[0]>>1>>(63-n)
+		value[0] <<= n
+	case shift.LtUint64(256):
 		value.Lsh(value, uint(shift.Uint64()))
-	} else {
+	default:
 		value.Clear()
 	}
 	return pc, nil, nil
@@ -434,9 +443,17 @@ func opSHL(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 func opSHR(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	// Note, second operand is left in the stack; accumulate result into it, and no need to push it afterwards
 	shift, value := scope.Stack.pop1Peek1()
-	if shift.LtUint64(256) {
+	switch {
+	case shift.LtUint64(64):
+		// uint256.Rsh in place for a shift within a word, as in opSHL, from the bottom word.
+		n := shift[0] & 63
+		value[0] = value[0]>>n | value[1]<<1<<(63-n)
+		value[1] = value[1]>>n | value[2]<<1<<(63-n)
+		value[2] = value[2]>>n | value[3]<<1<<(63-n)
+		value[3] >>= n
+	case shift.LtUint64(256):
 		value.Rsh(value, uint(shift.Uint64()))
-	} else {
+	default:
 		value.Clear()
 	}
 	return pc, nil, nil

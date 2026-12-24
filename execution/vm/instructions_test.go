@@ -1487,3 +1487,34 @@ func TestOpExtCodeCopySegmentReadMatchesNormalPath(t *testing.T) {
 		})
 	}
 }
+
+// TestShiftsMatchUint256 pins opSHL and opSHR against uint256.Lsh and uint256.Rsh for every shift below 260 and for
+// shifts above 64 bits.
+func TestShiftsMatchUint256(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(3, 4))
+	shifts := []uint256.Int{*new(uint256.Int).Lsh(uint256.NewInt(1), 64), *new(uint256.Int).SetAllOne()}
+	for n := range uint64(260) {
+		shifts = append(shifts, *uint256.NewInt(n))
+	}
+	for range 16 {
+		x := uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()}
+		for _, n := range shifts {
+			for _, tc := range []struct {
+				op   executionFunc
+				want func(z, x *uint256.Int, n uint) *uint256.Int
+			}{{opSHL, (*uint256.Int).Lsh}, {opSHR, (*uint256.Int).Rsh}} {
+				want := new(uint256.Int)
+				if n.LtUint64(256) {
+					tc.want(want, &x, uint(n[0]))
+				}
+				scope := &CallContext{}
+				scope.Stack.push(x)
+				scope.Stack.push(n)
+				_, _, err := tc.op(0, nil, scope)
+				require.NoError(t, err)
+				require.Equal(t, want, scope.Stack.peek(), "x %x shift %d", &x, &n)
+			}
+		}
+	}
+}

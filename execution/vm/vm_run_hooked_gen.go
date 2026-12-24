@@ -550,11 +550,17 @@ run:
 					if jt[SHL].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						shift, value := callContext.Stack.pop1Peek1()
-						if shift.LtUint64(256) {
-							callContext.gas, callContext.savedPC = gasLeft, pc
+						switch {
+						case shift.LtUint64(64):
+
+							n := shift[0] & 63
+							value[3] = value[3]<<n | value[2]>>1>>(63-n)
+							value[2] = value[2]<<n | value[1]>>1>>(63-n)
+							value[1] = value[1]<<n | value[0]>>1>>(63-n)
+							value[0] <<= n
+						case shift.LtUint64(256):
 							value.Lsh(value, uint(shift.Uint64()))
-							gasLeft, pc = callContext.gas, callContext.savedPC
-						} else {
+						default:
 							value.Clear()
 						}
 						pc++
@@ -564,11 +570,17 @@ run:
 					if jt[SHR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						shift, value := callContext.Stack.pop1Peek1()
-						if shift.LtUint64(256) {
-							callContext.gas, callContext.savedPC = gasLeft, pc
+						switch {
+						case shift.LtUint64(64):
+
+							n := shift[0] & 63
+							value[0] = value[0]>>n | value[1]<<1<<(63-n)
+							value[1] = value[1]>>n | value[2]<<1<<(63-n)
+							value[2] = value[2]>>n | value[3]<<1<<(63-n)
+							value[3] >>= n
+						case shift.LtUint64(256):
 							value.Rsh(value, uint(shift.Uint64()))
-							gasLeft, pc = callContext.gas, callContext.savedPC
-						} else {
+						default:
 							value.Clear()
 						}
 						pc++
