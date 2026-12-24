@@ -2012,6 +2012,33 @@ func TestDownloadDoesNotSeedKeptPrivateSegment(t *testing.T) {
 	}
 }
 
+func TestDownloadDoesNotRegisterPublishedMetainfoOverPrivateSegment(t *testing.T) {
+	source := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(source, privateSegmentName), []byte("published!"), 0o600))
+	_, err := BuildTorrentIfNeed(t.Context(), privateSegmentName, source, NewAtomicTorrentFS(source))
+	require.NoError(t, err)
+	published, err := os.ReadFile(filepath.Join(source, privateSegmentName+".torrent"))
+	require.NoError(t, err)
+	mi, err := metainfo.LoadFromFile(filepath.Join(source, privateSegmentName+".torrent"))
+	require.NoError(t, err)
+
+	for _, tc := range []struct{ metainfoOnDisk, complete bool }{{true, false}, {true, true}, {false, false}} {
+		t.Run(fmt.Sprintf("metainfoOnDisk=%t,initialDownloadComplete=%t", tc.metainfoOnDisk, tc.complete), func(t *testing.T) {
+			test := newDownloaderTest(t)
+			segment := writeSegment(t, test, true)
+			if tc.metainfoOnDisk {
+				require.NoError(t, os.WriteFile(segment+".torrent", published, 0o600))
+			}
+			if tc.complete {
+				markInitialDownloadComplete(t, test.downloader)
+			}
+			require.NoError(t, test.downloader.testStartSingleDownloadNoWait(t.Context(), mi.HashInfoBytes(), privateSegmentName))
+			require.FileExists(t, segment, "private segment moved aside")
+			require.Empty(t, registeredNames(test.downloader), "private segment registered")
+		})
+	}
+}
+
 func TestSeedRequestSkipsPrivateSegment(t *testing.T) {
 	for _, marked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {

@@ -1256,6 +1256,16 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 	keptLocal bool,
 	err error,
 ) {
+	private, err := snaptype.HasPrivateMarker(d.snapDir())
+	if err != nil {
+		return
+	}
+	if private && snaptype.IsPrivateName(name) {
+		keptLocal, err = d.snapshotDataExists(name)
+		if err != nil || keptLocal {
+			return
+		}
+	}
 	var download bool
 	localMetainfo, download, err = d.prepareLocalDataForDownload(preverifiedInfoHash, name)
 	if err != nil || !download {
