@@ -1661,11 +1661,6 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		return fmt.Errorf("read integrity config: %w", err)
 	}
 
-	caplinFloors, err := readCaplinIntegrityFloors(ctx, res.CaplinIndexDB, res.BeaconConfig, blobsFromSlot, logger)
-	if err != nil {
-		return err
-	}
-
 	type genesisRoots struct {
 		block *common.Hash
 		state *common.Hash
@@ -1693,7 +1688,16 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		return genesisRoots{}, nil
 	})
 
+	var caplinFloors caplinIntegrityFloors
+	var floorsRead bool
 	runCheck := func(ctx context.Context, chk integrity.Check) error {
+		if !floorsRead && (chk == integrity.CaplinBlobSidecars || chk == integrity.CaplinBlocks || chk == integrity.CaplinState) {
+			floors, err := readCaplinIntegrityFloors(ctx, res.CaplinIndexDB, res.BeaconConfig, blobsFromSlot, logger)
+			if err != nil {
+				return err
+			}
+			caplinFloors, floorsRead = floors, true
+		}
 		switch chk {
 		case integrity.BlocksTxnID:
 			return db.View(ctx, func(tx kv.Tx) error {

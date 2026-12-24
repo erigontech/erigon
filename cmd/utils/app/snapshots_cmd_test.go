@@ -2099,6 +2099,18 @@ func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T
 
 func caplinIntegrityCommandWithGenesis(t *testing.T, chainName, checks string, from uint64, retention *clparams.CaplinRetention) error {
 	t.Helper()
+	var writeRetention func(kv.RwTx) error
+	if retention != nil {
+		writeRetention = func(tx kv.RwTx) error {
+			return beacon_indicies.WriteCaplinRetention(tx, *retention)
+		}
+	}
+	run := caplinIntegrityCommand(t, chainName, from, writeRetention)
+	return run(checks)
+}
+
+func caplinIntegrityCommand(t *testing.T, chainName string, from uint64, writeRetention func(kv.RwTx) error) func(string) error {
+	t.Helper()
 	dirs := datadir.New(t.TempDir())
 	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 	cfg := *chainspec.Bloatnet.Config
@@ -2139,17 +2151,17 @@ func caplinIntegrityCommandWithGenesis(t *testing.T, chainName, checks string, f
 		}))
 		require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), blocks, from, from+snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New()))
 	}
-	if retention != nil {
+	if writeRetention != nil {
 		indexDB, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 		require.NoError(t, err)
-		err = indexDB.Update(t.Context(), func(tx kv.RwTx) error {
-			return beacon_indicies.WriteCaplinRetention(tx, *retention)
-		})
+		err = indexDB.Update(t.Context(), writeRetention)
 		indexDB.Close()
 		require.NoError(t, err)
 	}
-	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
-	return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", checks})
+	return func(checks string) error {
+		command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+		return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", checks})
+	}
 }
 
 func TestCaplinBlocksAcceptsBloatnetChain(t *testing.T) {
@@ -2186,6 +2198,18 @@ func TestCaplinBlocksFollowsStoredRetention(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIntegrityUnknownCaplinRetentionMember(t *testing.T) {
+	run := caplinIntegrityCommand(t, chainspec.Bloatnet.Name, 0, func(tx kv.RwTx) error {
+		return tx.Put(kv.DatabaseInfo, []byte("CaplinRetention"), []byte(`{"Unknown":true}`))
+	})
+	t.Run("Blocks", func(t *testing.T) {
+		require.NoError(t, run("Blocks"))
+	})
+	t.Run("CaplinBlocks", func(t *testing.T) {
+		require.ErrorContains(t, run("CaplinBlocks"), "read Caplin retention")
+	})
 }
 
 func reviewDump(t *testing.T, dirs datadir.Dirs, cfg *clparams.BeaconChainConfig, table string, end uint64, getter snapshotsync.KeyValueGetter) {
