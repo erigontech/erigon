@@ -823,6 +823,39 @@ func TestGetLogs_LogQueryLimitUnlimited(t *testing.T) {
 	}
 }
 
+// The erigon log endpoints apply the same --rpc.logs.querylimit as eth_getLogs.
+func TestErigonLogsLogQueryLimitExceeded(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := NewErigonAPI(newBaseApiWithLimits(m, 0, 0, 2), m.DB, nil)
+	calls := map[string]func(filters.FilterCriteria) error{
+		"erigon_getLogs": func(crit filters.FilterCriteria) error {
+			_, err := api.GetLogs(context.Background(), crit)
+			return err
+		},
+		"erigon_getLatestLogs": func(crit filters.FilterCriteria) error {
+			_, err := api.GetLatestLogs(context.Background(), crit, filters.LogFilterOptions{})
+			return err
+		},
+	}
+	crits := map[string]filters.FilterCriteria{
+		"addresses": {Addresses: make(common.Addresses, 3)},
+		"topics":    {Topics: [][]common.Hash{make([]common.Hash, 3)}},
+	}
+	for method, call := range calls {
+		for name, crit := range crits {
+			t.Run(method+"/"+name, func(t *testing.T) {
+				crit.FromBlock, crit.ToBlock = big.NewInt(0), big.NewInt(10)
+				err := call(crit)
+
+				var rpcErr rpc.Error
+				require.ErrorAs(t, err, &rpcErr)
+				assert.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+				assert.Equal(t, fmt.Sprintf(errExceedLogQueryLimit, 2), rpcErr.Error())
+			})
+		}
+	}
+}
+
 // TestGetLatestLogs_LogCountExceedsMaxResults verifies that erigon_getLatestLogs
 // returns an error when the requested logCount exceeds getLogsMaxResults.
 func TestGetLatestLogs_LogCountExceedsMaxResults(t *testing.T) {
