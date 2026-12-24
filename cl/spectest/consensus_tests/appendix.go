@@ -132,7 +132,7 @@ func init() {
 		WithFn("gossip_data_column_sidecar", serviceGossipHandler).
 		WithFn("gossip_execution_payload_bid", serviceGossipHandler).
 		WithFn("gossip_execution_payload_envelope", serviceGossipHandler).
-		With("gossip_partial_data_column_sidecar", spectest.UnimplementedHandler).
+		WithFn("gossip_partial_data_column_sidecar", serviceGossipHandler).
 		WithFn("gossip_payload_attestation_message", serviceGossipHandler).
 		WithFn("gossip_proposer_preferences", serviceGossipHandler).
 		WithFn("gossip_voluntary_exit", serviceGossipHandler).
@@ -250,9 +250,7 @@ func addSszTests() {
 			cltypes.NewDataColumnSidecarWithVersion, withTestJson(), runAfterVersion(clparams.FuluVersion),
 		)).
 		// [New in Fulu] Partial data column types
-		With("PartialDataColumnHeader", sszStaticTestNewObjectByFunc(
-			cltypes.NewPartialDataColumnHeader, runAfterVersion(clparams.FuluVersion),
-		)).
+		With("PartialDataColumnHeader", sszStaticTestByEmptyObject(&cltypes.PartialDataColumnHeader{})).
 		With("PartialDataColumnSidecar", sszStaticTestNewObjectByFunc(
 			cltypes.NewPartialDataColumnSidecar, runAfterVersion(clparams.FuluVersion),
 		)).
@@ -375,7 +373,7 @@ func addSszTests() {
 		With("ForkData", sszStaticTestByEmptyObject(&forkData{})).
 		With("HistoricalBatch", sszStaticTestByEmptyObject(newHistoricalBatch(int(clparams.MainnetBeaconConfig.SlotsPerHistoricalRoot)))).
 		With("NewPayloadRequest", sszStaticTestNewObjectByFunc(newNewPayloadRequest)).
-		With("PartialDataColumnGroupID", sszStaticTestByEmptyObject(&partialDataColumnGroupID{})).
+		With("PartialDataColumnGroupID", sszStaticTestByEmptyObject(&cltypes.PartialDataColumnGroupID{})).
 		With("PowBlock", sszStaticTestByEmptyObject(&powBlock{})).
 		With("SigningData", sszStaticTestByEmptyObject(&signingData{}))
 }
