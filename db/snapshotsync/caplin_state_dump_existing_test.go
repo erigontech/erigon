@@ -159,6 +159,33 @@ func TestDumpCaplinStateKeepsGoingPastASegmentItCannotIndex(t *testing.T) {
 	require.Zero(t, s.ContiguousCoverageEnd(kv.StateEvents))
 }
 
+func TestDumpCaplinStateDoesNotIndexAWrongWordCount(t *testing.T) {
+	logger := log.New()
+	row := func(uint64) ([]byte, []byte, error) { return nil, []byte("row"), nil }
+	for _, c := range []struct{ words, named uint64 }{{words: 1000, named: 2000}, {words: 2000, named: 1000}} {
+		dirs := datadir.New(t.TempDir())
+		made, madeIdx := writeCaplinStateFixture(t, dirs.SnapCaplin, kv.BalancesDump, 0, c.words, logger)
+		name, err := caplinStateFileName(kv.BalancesDump, 0, c.named)
+		require.NoError(t, err)
+		segPath := filepath.Join(dirs.SnapCaplin, name)
+		require.NoError(t, dir2.RemoveFile(madeIdx))
+		require.NoError(t, os.Rename(made, segPath))
+
+		types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{kv.BalancesDump: row}}
+		s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
+		t.Cleanup(s.Close)
+		require.NoError(t, s.OpenFolder())
+		require.NoError(t, s.DumpCaplinState(t.Context(), c.named+1000, 1000, 0, dirs, 1, log.LvlDebug, logger))
+
+		require.NoFileExists(t, strings.TrimSuffix(segPath, ".seg")+".idx")
+		next, err := caplinStateFileName(kv.BalancesDump, c.named, c.named+1000)
+		require.NoError(t, err)
+		require.FileExists(t, filepath.Join(dirs.SnapCaplin, next))
+		require.NoError(t, s.OpenFolder())
+		require.Zero(t, s.ContiguousCoverageEnd(kv.BalancesDump))
+	}
+}
+
 func TestCaplinStateCorruptSegmentStopsOpenFolder(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	segName, err := caplinStateFileName(kv.BalancesDump, 0, 1000)

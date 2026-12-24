@@ -593,6 +593,15 @@ func simpleIdx(ctx context.Context, sn snaptype.FileInfo, salt uint32, _ *chain.
 		Salt:       &salt,
 		BaseDataID: sn.From,
 	}
+	d, err := seg.NewDecompressor(sn.Path)
+	if err != nil {
+		return err
+	}
+	words := uint64(d.Count())
+	d.Close()
+	if words != sn.To-sn.From {
+		return fmt.Errorf("%s holds %d words, want %d", sn.Name(), words, sn.To-sn.From)
+	}
 	if err := snaptype.BuildIndexWithSnapName(ctx, sn, cfg, log.LvlDebug, p, func(idx *recsplit.RecSplit, i, offset uint64, word []byte) error {
 		if i%20_000 == 0 {
 			logger.Log(lvl, "Generating idx for "+sn.Name(), "progress", i)
