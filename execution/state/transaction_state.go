@@ -1204,9 +1204,12 @@ func (ts *TransactionState) tryRelativeCredit(addr accounts.Address, amount uint
 	if _, read := ts.reads.GetBalance(addr); read || ts.hasWrite(addr, BalancePath, accounts.NilKey) {
 		return false, nil
 	}
-	// An absent account cannot be credited blind (it must be created, which reads), so it stays on the
-	// absolute path; emptiness of an existing account is handled by hasRelativeCredit at the sweep.
-	base, _, _, err := ts.accountBase(addr, true)
+	// spec:relative_read_sound (spec/cellstore/CellStore.lean) — a relative credit is a unilateral,
+	// value-free write, so its existence probe is the spec's value-free existsRead (readAccount !=
+	// nil, no base read). Unlike accountBase, readAccountInternal performs no EIP-8246 reconstruction
+	// (which reads balance/nonce/codeHash), so a destruct-preserved or absent account reads nil here
+	// and falls to the absolute path, where crediting its reconstructed value is a genuine dependency.
+	base, _, _, err := readAccountInternal(ts, addr)
 	if err != nil || base == nil {
 		return false, err
 	}
