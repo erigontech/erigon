@@ -34,7 +34,7 @@ import (
 )
 
 func TestBodyRlpMatchesBodyEncoding(t *testing.T) {
-	txns := makeBodyRlpTransactions(t)
+	txns := MakeBodyRlpTransactions(t)
 	identityTxns := types.Transactions{txns[0], txns[120], txns[160], txns[180], txns[190], signTxns(t, 1)[0]}
 	uncles := []*types.Header{{Number: *uint256.NewInt(1), GasLimit: 1, Extra: []byte{1}}}
 	withdrawal := &types.Withdrawal{Index: 1, Validator: 2, Address: common.Address{3}, Amount: 4}
@@ -69,7 +69,7 @@ func TestBodyRlpMatchesBodyEncoding(t *testing.T) {
 }
 
 func TestBodyRlpAllocations(t *testing.T) {
-	txns := makeBodyRlpTransactions(t)
+	txns := MakeBodyRlpTransactions(t)
 	for _, tc := range bodyRlpBenchmarkCases {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := tc.fixture(t, &types.Body{Transactions: txns}, tc.wrapped)
@@ -91,7 +91,7 @@ func TestBodyRlpAllocations(t *testing.T) {
 
 func TestBodyRlpServesStoredTxnBytes(t *testing.T) {
 	var legacy bytes.Buffer
-	require.NoError(t, makeBodyRlpTransactions(t)[120].MarshalBinary(&legacy))
+	require.NoError(t, MakeBodyRlpTransactions(t)[120].MarshalBinary(&legacy))
 	fields, _, err := rlp.SplitList(legacy.Bytes())
 	require.NoError(t, err)
 	_, _, afterNonce, err := rlp.Split(fields)

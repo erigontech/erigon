@@ -1282,6 +1282,10 @@ func (f *ForkChoiceStore) IsBlockInvalid(blockRoot common.Hash) bool {
 	return f.forkGraph.IsBlockInvalid(blockRoot)
 }
 
+func (f *ForkChoiceStore) FailedStateTransition(blockRoot common.Hash) bool {
+	return f.forkGraph.FailedStateTransition(blockRoot)
+}
+
 func (f *ForkChoiceStore) IsPayloadProcessed(blockRoot common.Hash) bool {
 	// eth2Roots evicts much earlier than verifiedExecutionPayloadHashes.
 	executionBlockHash, ok := f.verifiedExecutionPayloadHashes.Get(blockRoot)
@@ -1777,14 +1781,6 @@ func (f *ForkChoiceStore) GetBalances(blockRoot common.Hash) (solid.Uint64ListSS
 		return nil, err
 	}
 	return st.Balances(), nil
-}
-
-func (f *ForkChoiceStore) GetInactivitiesScores(blockRoot common.Hash) (solid.Uint64ListSSZ, error) {
-	st, err := f.existingStateAtBlockRoot(blockRoot)
-	if err != nil {
-		return nil, err
-	}
-	return st.InactivityScores(), nil
 }
 
 func (f *ForkChoiceStore) GetPreviousParticipationIndicies(blockRoot common.Hash) (*solid.ParticipationBitList, error) {
