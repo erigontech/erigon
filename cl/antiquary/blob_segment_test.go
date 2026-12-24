@@ -22,6 +22,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -43,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/integrity"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -350,7 +352,12 @@ func TestAntiquateBlobsRemovesHotBlobsOnlyOnceTheirSegmentIsVisible(t *testing.T
 			root := b.addBlobBlock(t, slot)
 			b.storeSidecar(t, slot, root)
 
-			require.NoError(t, b.a.antiquateBlobs())
+			err := b.a.antiquateBlobs()
+			if tc.hot {
+				require.ErrorContains(t, err, "is not visible")
+			} else {
+				require.NoError(t, err)
+			}
 
 			require.FileExists(t, snaptype.BlobSidecars.FileInfo(b.dirs.Snap, 2*limit, 3*limit).Path)
 			frozen, err := b.reopen(t).ReadBlobSidecars(slot)
@@ -551,4 +558,41 @@ func TestBackfillFetchesALostHotBlobBelowTheFirstBlobSegment(t *testing.T) {
 
 	require.NoError(t, b.storage.RemoveBlobSidecars(t.Context(), lost, root))
 	require.Contains(t, b.backfillRequest(t, start, currentSlot), fmt.Sprintf("%x", root))
+}
+
+type recordingSeeder struct {
+	dbservices.DownloaderClient
+	seeded []string
+}
+
+func (r *recordingSeeder) Seed(_ context.Context, paths []string) error {
+	r.seeded = append(r.seeded, paths...)
+	return nil
+}
+
+func (r *recordingSeeder) Delete(context.Context, []string) error { return nil }
+
+func TestAntiquateBlobsLeavesAnInvisibleDumpAloneUntilTheBackoffEnds(t *testing.T) {
+	const limit = uint64(snaptype.CaplinMergeLimit)
+	b := newBlobStep(t, 2*limit/32, 3*limit, 0)
+	seeder := &recordingSeeder{}
+	b.a.downloader = seeder
+	b.a.NotifyBackfilled()
+	idle := func() *retirementStep {
+		return &retirementStep{run: func() error { return nil }, onError: func(error) {}}
+	}
+	var failures []error
+	blobs := &retirementStep{run: b.a.antiquateBlobs, onError: func(err error) { failures = append(failures, err) }}
+
+	b.a.retirementTick(idle(), idle(), blobs)
+	dump := snaptype.BlobSidecars.FileInfo(b.dirs.Snap, 2*limit, 3*limit).Path
+	old := time.Unix(1, 0)
+	require.NoError(t, os.Chtimes(dump, old, old))
+	b.a.retirementTick(idle(), idle(), blobs)
+
+	info, err := os.Stat(dump)
+	require.NoError(t, err)
+	require.Equal(t, old, info.ModTime())
+	require.Empty(t, seeder.seeded)
+	require.Len(t, failures, 1)
 }

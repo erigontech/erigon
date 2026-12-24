@@ -755,17 +755,16 @@ func (s *Antiquary) antiquateBlobs() error {
 	}
 	s.removeBlockOverlaps()
 
+	if frozen := s.sn.FrozenBlobs(); frozen < to {
+		return fmt.Errorf("blob segment [%d, %d) is not visible, blob snapshots end at slot %d; it is not seeded and the hot blobs are kept", currentBlobsProgress, to, frozen)
+	}
+
 	paths := s.sn.SegFileNames(currentBlobsProgress, to)
 	if s.downloader != nil {
 		// Notify bittorent to seed the new snapshots
 		if err := s.downloader.Seed(s.ctx, paths); err != nil {
 			s.logger.Warn("[Antiquary] Failed to add items to bittorent", "err", err)
 		}
-	}
-
-	if frozen := s.sn.FrozenBlobs(); frozen < to {
-		s.logger.Warn("[Antiquary] Visible blob segments do not reach the dump, hot blobs kept", "to", to, "frozenBlobs", frozen)
-		return nil
 	}
 
 	roTx, err = s.mainDB.BeginRo(s.ctx)
