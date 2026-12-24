@@ -50,6 +50,10 @@ func TestForkGraphPrunesBelowAnchorBadBlocks(t *testing.T) {
 		_, status, err := graph.AddChainSegment(block, false)
 		require.NoError(t, err)
 		require.Equal(t, BelowAnchor, status)
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		require.True(t, graph.IsBlockInvalid(root))
+		require.False(t, graph.FailedStateTransition(root))
 	}
 	require.Equal(t, rejected, countSyncMap(&disk.badBlocks))
 

@@ -536,15 +536,15 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 	case strings.HasPrefix(name, "block_"):
 		return processGossipBlock(ctx, s.block, data, version)
 	case strings.HasPrefix(name, "execution_payload_bid_"):
-		return processGossip(ctx, s.bid, data, version)
+		return processGossip(ctx, s.bid, nil, data, version)
 	case strings.HasPrefix(name, "execution_payload_envelope_"):
-		return processGossip(ctx, s.envelope, data, version)
+		return processGossip(ctx, s.envelope, nil, data, version)
 	case strings.HasPrefix(name, "payload_attestation_message_"):
-		return processGossip(ctx, s.payloadAttestation, data, version)
+		return processGossip(ctx, s.payloadAttestation, nil, data, version)
 	case strings.HasPrefix(name, "proposer_preferences_"):
-		return processGossip(ctx, s.preferences, data, version)
+		return processGossip(ctx, s.preferences, nil, data, version)
 	case strings.HasPrefix(name, "voluntary_exit_"):
-		return processGossip(ctx, s.exit, data, version)
+		return processGossip(ctx, s.exit, nil, data, version)
 	case strings.HasPrefix(name, "attestation_"):
 		// The service decodes only the Electra message.
 		attestation := &solid.Attestation{}
@@ -553,13 +553,13 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 		}
 		return s.attestation.ProcessMessage(ctx, message.SubnetID, &services.AttestationForGossip{Attestation: attestation}), nil
 	case strings.HasPrefix(name, "single_attestation_"):
-		return processSubnetGossip(ctx, s.attestation, message.SubnetID, data, version)
+		return processGossip(ctx, s.attestation, message.SubnetID, data, version)
 	case strings.HasPrefix(name, "aggregate_"):
-		return processGossip(ctx, s.aggregate, data, version)
+		return processGossip(ctx, s.aggregate, nil, data, version)
 	case strings.HasPrefix(name, "blob_sidecar_"):
-		return processSubnetGossip(ctx, s.blob, message.SubnetID, data, version)
+		return processGossip(ctx, s.blob, message.SubnetID, data, version)
 	case strings.HasPrefix(name, "data_column_sidecar_"):
-		return processSubnetGossip(ctx, s.column, message.SubnetID, data, version)
+		return processGossip(ctx, s.column, message.SubnetID, data, version)
 	case strings.HasPrefix(name, "partial_data_column_sidecar_"):
 		return processPartialGossip(ctx, s.column, root, message, data, version)
 	default:
@@ -567,11 +567,7 @@ func (s gossipServices) process(ctx context.Context, root fs.FS, version clparam
 	}
 }
 
-func processGossip[T any](ctx context.Context, service serviceinterface.Service[T], data []byte, version clparams.StateVersion) (error, error) {
-	return processSubnetGossip(ctx, service, nil, data, version)
-}
-
-func processSubnetGossip[T any](ctx context.Context, service serviceinterface.Service[T], subnet *uint64, data []byte, version clparams.StateVersion) (error, error) {
+func processGossip[T any](ctx context.Context, service serviceinterface.Service[T], subnet *uint64, data []byte, version clparams.StateVersion) (error, error) {
 	msg, err := service.DecodeGossipMessage("", data, version)
 	if err != nil {
 		return nil, err
