@@ -99,6 +99,10 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 	if startSlot > curSlot {
 		return nil
 	}
+	effectiveStart := max(startSlot, c.beaconConfig.DataColumnSidecarServeRangeStartSlot(curSlot))
+	if effectiveStart < endSlot && effectiveStart < c.peerdasStateReader.GetEarliestAvailableSlot() {
+		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+	}
 
 	tx, err := c.indiciesDB.BeginRo(requestCtx)
 	if err != nil {

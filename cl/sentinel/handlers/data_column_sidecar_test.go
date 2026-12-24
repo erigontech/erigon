@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
@@ -590,6 +591,82 @@ func TestDataColumnSidecarsByRangeTooLargeReturnsInvalidRequest(t *testing.T) {
 	expectDataColumnSidecarResponsePrefix(t, stream, reqBuf.Bytes(), InvalidRequestPrefix)
 }
 
+func TestDataColumnSidecarsByRangeEarliestAvailableSlot(t *testing.T) {
+	_, mainnetCfg := clparams.GetConfigsByNetwork(1)
+	cfg := *mainnetCfg
+	cfg.FuluForkEpoch = 0
+	curSlot := getEthClock(t).GetCurrentSlot()
+	windowStart := cfg.DataColumnSidecarServeRangeStartSlot(curSlot)
+	backfilled := curSlot - 100
+	keptFrom := clparams.CaplinConfig{ColumnKeepSlots: 1_000}.ColumnRetentionFloor(&cfg, curSlot)
+
+	for _, tc := range []struct {
+		name                   string
+		earliest, start, count uint64
+		refused, served        bool
+	}{
+		{name: "wholly below the earliest slot", earliest: backfilled, start: backfilled - 10, count: 5, refused: true},
+		{name: "crosses the earliest slot", earliest: backfilled, start: backfilled - 2, count: 5, refused: true},
+		{name: "crosses the window start", earliest: backfilled, start: windowStart - 5, count: 100, refused: true},
+		{name: "keep slots below the window", earliest: keptFrom, start: keptFrom - 100, count: 5, refused: true},
+		{name: "starts at the earliest slot", earliest: backfilled, start: backfilled, count: 5, served: true},
+		{name: "earliest slot at the window start", earliest: windowStart, start: windowStart - 5, count: 100, served: true},
+		{name: "wholly below the window", earliest: backfilled, start: windowStart - 5, count: 5},
+		{name: "above the clock slot", earliest: curSlot + 1, start: curSlot + 100, count: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := peerdasstate.NewPeerDasState(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{})
+			state.SetEarliestAvailableSlot(tc.earliest)
+			ctx, host, host1, beaconCfg, indiciesDB, columnStorage := setupDataColumnSidecarHandlerTestWithState(t, 0, state)
+
+			tx, err := indiciesDB.BeginRw(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			blocks := populateDatabaseWithBlocks(t, tests.NewMockBlockReader(), tx, tc.earliest, 0)
+			require.NoError(t, tx.Commit())
+			blockRoot, err := blocks[0].SignedBeaconBlockHeader().Header.HashSSZ()
+			require.NoError(t, err)
+			sidecar := cltypes.NewDataColumnSidecar()
+			sidecar.SignedBlockHeader.Header.Slot = tc.earliest
+			require.NoError(t, columnStorage.WriteColumnSidecars(ctx, blockRoot, 0, sidecar))
+
+			req := &cltypes.ColumnSidecarsByRangeRequest{
+				StartSlot: tc.start,
+				Count:     tc.count,
+				Columns:   solid.NewUint64ListSSZ(int(beaconCfg.NumberOfColumns)),
+			}
+			req.Columns.Append(0)
+			var reqBuf bytes.Buffer
+			require.NoError(t, ssz_snappy.EncodeAndWrite(&reqBuf, req))
+
+			stream, err := host1.NewStream(ctx, host.ID(), protocol.ID(communication.DataColumnSidecarsByRangeProtocolV1))
+			require.NoError(t, err)
+			t.Cleanup(func() { stream.Close() })
+			require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
+			_, err = stream.Write(reqBuf.Bytes())
+			require.NoError(t, err)
+			require.NoError(t, stream.CloseWrite())
+			reply, err := io.ReadAll(stream)
+			require.NoError(t, err)
+
+			switch {
+			case tc.refused:
+				var want bytes.Buffer
+				require.NoError(t, ssz_snappy.EncodeAndWrite(&want, &emptyString{}, ResourceUnavailablePrefix))
+				require.Equal(t, want.Bytes(), reply)
+			case tc.served:
+				require.Greater(t, len(reply), 5)
+				require.Equal(t, byte(SuccessfulResponsePrefix), reply[0])
+				got := cltypes.NewDataColumnSidecar()
+				require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(bytes.NewReader(reply[5:]), got, clparams.FuluVersion))
+				require.Equal(t, tc.earliest, got.SignedBlockHeader.Header.Slot)
+			default:
+				require.Empty(t, reply)
+			}
+		})
+	}
+}
+
 func setupDataColumnSidecarHandlerTest(t *testing.T) (context.Context, host.Host, host.Host, *clparams.BeaconChainConfig) {
 	ctx, server, client, beaconCfg, _, _ := setupDataColumnSidecarHandlerTestWithStore(t, 0)
 	return ctx, server, client, beaconCfg
@@ -601,6 +678,11 @@ func setupDataColumnSidecarHandlerTestWithFuluForkEpoch(t *testing.T, fuluForkEp
 }
 
 func setupDataColumnSidecarHandlerTestWithStore(t *testing.T, fuluForkEpoch uint64) (context.Context, host.Host, host.Host, *clparams.BeaconChainConfig, kv.RwDB, blob_storage.DataColumnStorage) {
+	t.Helper()
+	return setupDataColumnSidecarHandlerTestWithState(t, fuluForkEpoch, nil)
+}
+
+func setupDataColumnSidecarHandlerTestWithState(t *testing.T, fuluForkEpoch uint64, state peerdasstate.PeerDasStateReader) (context.Context, host.Host, host.Host, *clparams.BeaconChainConfig, kv.RwDB, blob_storage.DataColumnStorage) {
 	t.Helper()
 
 	ctx := context.Background()
@@ -641,7 +723,7 @@ func setupDataColumnSidecarHandlerTestWithStore(t *testing.T, fuluForkEpoch uint
 		nil,
 		&beaconCfg,
 		ethClock,
-		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, columnStorage, nil, true, nil,
+		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, columnStorage, state, true, nil,
 	)
 	c.Start()
 

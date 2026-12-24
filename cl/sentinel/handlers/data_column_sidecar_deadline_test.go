@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
@@ -260,6 +261,7 @@ func (f *columnHandlerFixture) serveByRange(t *testing.T) error {
 	}
 	require.NoError(t, tx.Commit())
 
+	f.handlers.peerdasStateReader = peerdasstate.NewPeerDasState(f.handlers.beaconConfig, &clparams.NetworkConfig{})
 	f.queueRequest(t, &cltypes.ColumnSidecarsByRangeRequest{Count: 2, Columns: f.columns}, communication.DataColumnSidecarsByRangeProtocolV1)
 	return f.handlers.dataColumnSidecarsByRangeHandler(f.stream)
 }
