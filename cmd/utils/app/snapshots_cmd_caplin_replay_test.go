@@ -36,7 +36,6 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/integrity"
@@ -70,7 +69,6 @@ func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool, draw func(d
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
 	}
-	require.NoError(t, os.MkdirAll(dirs.CaplinGenesis, 0o755))
 	require.NoError(t, genesisdb.NewGenesisDB(cfg, dirs.CaplinGenesis).Initialize(preState))
 	genesisStateRoot, err := preState.HashSSZ()
 	require.NoError(t, err)
@@ -84,30 +82,9 @@ func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool, draw func(d
 	a := antiquary.NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), cfg, dirs, nil, db, states, nil, reader, syncedData, log.New(), true, true, true, false, nil)
 	require.NoError(t, a.IncrementBeaconState(t.Context(), lastSlot+33))
 
-	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
-	require.NoError(t, err)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		for slot := range uint64(snaptype.CaplinMergeLimit) {
-			pads := map[string]common.Hash{kv.BlockRoot: blocks[0].Block.ParentRoot, kv.StateRoot: genesisStateRoot}
-			if slot >= lastSlot {
-				pads[kv.BlockRoot], pads[kv.StateRoot] = headRoot, blocks[len(blocks)-1].Block.StateRoot
-			}
-			if slot%cfg.SlotsPerEpoch == 0 {
-				pads[kv.RandaoMixes] = common.Hash{0xba, 0xdd, byte(slot), byte(slot >> 8)}
-			}
-			key := base_encoding.Encode64ToBytes4(slot)
-			for table, pad := range pads {
-				v, getErr := tx.GetOne(table, key)
-				if getErr != nil {
-					return getErr
-				}
-				if len(v) != 0 {
-					continue
-				}
-				if putErr := tx.Put(table, key, pad[:]); putErr != nil {
-					return putErr
-				}
-			}
+		if padErr := tests.PadReplayRows(tx, blocks, snaptype.CaplinMergeLimit, cfg.SlotsPerEpoch, genesisStateRoot); padErr != nil {
+			return padErr
 		}
 		if !corruptStateEvents {
 			return nil
