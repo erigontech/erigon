@@ -169,7 +169,7 @@ func (f *caplinStateReplayFixture) corruptStateWord(t *testing.T, table snaptype
 	for _, index := range indexes {
 		require.NoError(t, dir.RemoveFile(index))
 	}
-	openAllCaplinStateSnapshots(t, f.dirs, f.cfg, true)
+	openAllCaplinStateSnapshots(t, f.dirs, f.cfg, true).Close()
 }
 
 func addOneGweiToFirstBalance(t *testing.T) func([]byte) []byte {
@@ -203,7 +203,9 @@ func (f *caplinStateReplayFixture) replay(ctx context.Context, t *testing.T, rat
 	records := make(chan *log.Record, 4096)
 	logger := log.New()
 	logger.SetHandler(log.ChannelHandler(records))
-	err := CheckCaplinStateReplay(ctx, SamplerCfg{Seed: seed, SampleRatio: ratio}, f.dirs, f.db, openAllCaplinStateSnapshots(t, f.dirs, f.cfg, false), blocks, f.cfg, failFast, logger)
+	states := openAllCaplinStateSnapshots(t, f.dirs, f.cfg, false)
+	defer states.Close()
+	err := CheckCaplinStateReplay(ctx, SamplerCfg{Seed: seed, SampleRatio: ratio}, f.dirs, f.db, states, blocks, f.cfg, failFast, logger)
 	var out []*log.Record
 	for len(records) > 0 {
 		out = append(out, <-records)
