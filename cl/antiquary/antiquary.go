@@ -180,6 +180,9 @@ func (s *Antiquary) Loop() error {
 		if err := s.stateSn.OpenFolder(); err != nil {
 			return err
 		}
+		if err := s.stateSn.BuildMissingIndices(s.ctx, s.logger); err != nil {
+			s.logger.Warn("[Antiquary] Failed to index state segments", "err", err)
+		}
 	}
 
 	defer logInterval.Stop()

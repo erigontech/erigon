@@ -22,9 +22,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -243,4 +246,78 @@ func TestDumpCaplinStateIfDueWritesTenThousandSlotFiles(t *testing.T) {
 	require.Equal(t, uint64(20_000), dumpedTo)
 	require.Equal(t, stepRanges(20_000, 10_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
 	require.Equal(t, stepRanges(20_000, 10_000), stateFileRanges(t, a.stateSn, kv.BalancesDump))
+}
+
+func stoppedStateMergeDatadir(t *testing.T) (datadir.Dirs, string) {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	writeStateFiles(t, dirs, 100_000, 10_000)
+	donor := datadir.New(t.TempDir())
+	writeStateFiles(t, donor, 100_000, 100_000)
+	name := "v1.1-000000-000100-BlockRoot.seg"
+	segment, err := os.ReadFile(filepath.Join(donor.SnapCaplin, name))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, name), segment, 0o644))
+	return dirs, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.idx")
+}
+
+func startStateLoop(t *testing.T, dirs datadir.Dirs, logger log.Logger) (*Antiquary, context.CancelFunc, chan error) {
+	t.Helper()
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(sn.Close)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	stateSn := openStateSnapshots(t, dirs, mergeStateGetters())
+	ctx, cancel := context.WithCancel(t.Context())
+	a := NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, stateSn, sn, nil, nil, logger, false, true, false, false, nil)
+	done := make(chan error, 1)
+	go func() { done <- a.Loop() }()
+	return a, cancel, done
+}
+
+func TestLoopIndexesAStateSegmentLeftWithoutItsIndex(t *testing.T) {
+	dirs, idxPath := stoppedStateMergeDatadir(t)
+
+	a, cancel, done := startStateLoop(t, dirs, log.New())
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(idxPath)
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond, "the merged segment must be indexed at startup")
+	cancel()
+	if err := <-done; err != nil {
+		require.ErrorIs(t, err, context.Canceled)
+	}
+
+	a.removeStateOverlapsAndSeed(t.Context(), 0)
+
+	require.Equal(t, stepRanges(100_000, 100_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
+	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*-BlockRoot.*"))
+	require.NoError(t, err)
+	slices.Sort(files)
+	require.Equal(t, []string{idxPath, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg")}, files)
+	requireStateWords(t, a.stateSn, kv.BlockRoot, 100_000)
+}
+
+func TestLoopRunsOnWhenAStateIndexCannotBeBuilt(t *testing.T) {
+	dirs, idxPath := stoppedStateMergeDatadir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(idxPath, "occupied"), 0o755))
+	records := make(chan *log.Record, 10_000)
+	logger := log.New()
+	logger.SetHandler(log.ChannelHandler(records))
+
+	_, cancel, done := startStateLoop(t, dirs, logger)
+	timeout := time.After(10 * time.Second)
+	for failed := false; !failed; {
+		select {
+		case r := <-records:
+			failed = r.Msg == "[Antiquary] Failed to index state segments"
+		case err := <-done:
+			require.FailNow(t, "the loop must run on", "%v", err)
+		case <-timeout:
+			require.FailNow(t, "the failed index build was not reported")
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		require.ErrorIs(t, err, context.Canceled)
+	}
 }
