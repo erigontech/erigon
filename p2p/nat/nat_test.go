@@ -194,7 +194,7 @@ func TestAutoDiscSuccessResetsBackoff(t *testing.T) {
 			_ = mapPort(ad)
 			time.Sleep(time.Minute)
 		}
-		time.Sleep(maxDiscoveryBackoff)
+		time.Sleep(mapTimeout)
 		device.failing = true
 		require.Error(t, mapPort(ad))
 		require.Error(t, mapPort(ad))

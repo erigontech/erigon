@@ -224,6 +224,7 @@ func (n *autodisc) AddMapping(protocol string, extport, intport int, name string
 	n.failed = err != nil
 	if err == nil {
 		n.backoff = 0
+		n.retryAt = time.Now().Add(minDiscoveryBackoff)
 	}
 	return err
 }
