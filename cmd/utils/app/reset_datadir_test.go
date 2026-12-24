@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -280,6 +281,11 @@ func caplinStores(dirs datadir.Dirs) []string {
 	return []string{dirs.CaplinIndexing, dirs.CaplinBlobs, dirs.CaplinColumnData, dirs.CaplinLatest, dirs.CaplinHistory}
 }
 
+const (
+	staleStoresWarning = "Caplin stores left in place and may no longer match the node's files, --caplin removes them"
+	blobHistoryWarning = "Blob sidecars and data columns older than the network's serving window can not be downloaded again"
+)
+
 func TestResetCaplinRemovesDatabaseAndHotStores(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
 	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
@@ -318,15 +324,26 @@ func TestResetCaplinRemovesDatabaseAndHotStores(t *testing.T) {
 		require.Contains(t, logs, store, "dry run must list the store")
 	}
 	require.NotContains(t, logs, dirs.CaplinGenesis)
+	require.NotContains(t, logs, staleStoresWarning)
+	require.Equal(t, 1, strings.Count(logs, blobHistoryWarning), "dry run")
 
-	runTestReset(t, dirs)
+	logs = runTestReset(t, dirs)
 	requireFiles(slices.Concat(removed, kept))
+	require.Equal(t, 1, strings.Count(logs, staleStoresWarning))
+	for _, store := range caplinStores(dirs) {
+		require.Contains(t, logs, store, "the warning must name the store")
+	}
+	require.NotContains(t, logs, dirs.CaplinGenesis)
+	require.NotContains(t, logs, blobHistoryWarning)
 
-	runTestReset(t, dirs, "--caplin")
+	logs = runTestReset(t, dirs, "--caplin")
+	require.NotContains(t, logs, staleStoresWarning)
+	require.Equal(t, 1, strings.Count(logs, blobHistoryWarning), "real run")
 	for _, path := range removed {
 		require.NoFileExists(t, path)
 	}
 	requireFiles(kept)
+	require.NotContains(t, runTestReset(t, dirs), staleStoresWarning)
 	link, err := os.Lstat(dirs.CaplinColumnData)
 	require.NoError(t, err)
 	require.NotZero(t, link.Mode()&os.ModeSymlink, "a store linked to another disk keeps its link")
@@ -343,8 +360,46 @@ func TestResetCaplinWithoutCaplinDataDoesNothing(t *testing.T) {
 	logs := runTestReset(t, dirs, "--caplin")
 
 	require.Contains(t, logs, "No Caplin database or hot stores")
+	require.NotContains(t, logs, blobHistoryWarning)
 	for _, store := range caplinStores(dirs) {
 		require.DirExists(t, store)
 		require.NotContains(t, logs, store)
 	}
+	require.NotContains(t, runTestReset(t, dirs), staleStoresWarning)
+}
+
+func TestResetCaplinWarnsAboutBlobHistory(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	dirs := datadir.New(t.TempDir())
+
+	for _, tc := range []struct {
+		store string
+		warns int
+	}{
+		{store: dirs.CaplinIndexing},
+		{store: dirs.CaplinBlobs, warns: 1},
+		{store: dirs.CaplinColumnData, warns: 1},
+		{store: dirs.CaplinLatest},
+		{store: dirs.CaplinHistory},
+	} {
+		require.NoError(t, os.MkdirAll(tc.store, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(tc.store, "data"), []byte("data"), 0o600))
+
+		logs := runTestReset(t, dirs, "--caplin")
+
+		require.Equal(t, tc.warns, strings.Count(logs, blobHistoryWarning), tc.store)
+	}
+}
+
+func TestResetWithoutCaplinFlagSurvivesUnreadableStore(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, dir.RemoveFile(dirs.CaplinLatest))
+	require.NoError(t, os.WriteFile(dirs.CaplinLatest, []byte("not a directory"), 0o600))
+
+	runTestReset(t, dirs)
+
+	require.FileExists(t, dirs.CaplinLatest)
 }

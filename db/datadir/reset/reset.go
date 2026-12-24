@@ -319,10 +319,8 @@ func (reset *Reset) Run() (err error) {
 			return fmt.Errorf("removing extra dir %q: %w", extraDir, err)
 		}
 	}
-	if reset.RemoveCaplin {
-		if err = reset.doCaplin(); err != nil {
-			return fmt.Errorf("removing Caplin data: %w", err)
-		}
+	if err = reset.doCaplin(); err != nil {
+		return fmt.Errorf("removing Caplin data: %w", err)
 	}
 	logger.Info("Removing chaindata dir", "path", reset.pathForLog(dbcfg.ChainDB))
 	ra := reset.makeRemoveAll(slashName(dbcfg.ChainDB).MustLocalize())
@@ -341,8 +339,7 @@ func (reset *Reset) Run() (err error) {
 	return nil
 }
 
-func (reset *Reset) doCaplin() error {
-	found := false
+func (reset *Reset) caplinStoresWithData() (stores []string, errs error) {
 	for _, store := range []string{
 		reset.Dirs.CaplinIndexing,
 		reset.Dirs.CaplinBlobs,
@@ -352,20 +349,43 @@ func (reset *Reset) doCaplin() error {
 	} {
 		entries, err := os.ReadDir(store)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if len(entries) == 0 {
+			errs = errors.Join(errs, err)
 			continue
 		}
-		found = true
+		if len(entries) > 0 {
+			stores = append(stores, store)
+		}
+	}
+	return stores, errs
+}
+
+func (reset *Reset) doCaplin() error {
+	stores, err := reset.caplinStoresWithData()
+	if !reset.RemoveCaplin {
+		if err != nil {
+			reset.Logger.Warn("Could not check Caplin stores", "err", err)
+		}
+		if len(stores) > 0 {
+			reset.Logger.Warn("Caplin stores left in place and may no longer match the node's files, --caplin removes them", "stores", strings.Join(stores, ", "))
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(stores) == 0 {
+		reset.Logger.Info("No Caplin database or hot stores found (normal with an external consensus client), --caplin removes nothing")
+		return nil
+	}
+	if slices.Contains(stores, reset.Dirs.CaplinBlobs) || slices.Contains(stores, reset.Dirs.CaplinColumnData) {
+		reset.Logger.Warn("Blob sidecars and data columns older than the network's serving window can not be downloaded again")
+	}
+	for _, store := range stores {
 		reset.Logger.Info("Removing Caplin dir", "path", reset.pathForLog(store))
 		ra := reset.makeRemoveAll(OsFilePath(store))
 		if err := ra.do(); err != nil {
 			return err
 		}
-	}
-	if !found {
-		reset.Logger.Info("No Caplin database or hot stores found (normal with an external consensus client), --caplin removes nothing")
 	}
 	return nil
 }
