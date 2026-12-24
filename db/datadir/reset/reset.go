@@ -378,7 +378,7 @@ func (reset *Reset) doCaplin(stores []string) error {
 		return nil
 	}
 	if slices.Contains(stores, reset.Dirs.CaplinBlobs) || slices.Contains(stores, reset.Dirs.CaplinColumnData) {
-		reset.Logger.Warn("Peers do not serve blob sidecars and data columns older than the network's serving window; after the reset they come back only from a blob snapshot file or an archive endpoint")
+		reset.Logger.Warn("Peers need not serve blob sidecars and data columns older than the network's serving window; after the reset the older ones may come back only from a blob snapshot file or an archive endpoint")
 	}
 	for _, store := range stores {
 		reset.Logger.Info("Removing Caplin dir", "path", reset.pathForLog(store))

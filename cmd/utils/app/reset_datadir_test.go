@@ -283,7 +283,7 @@ func caplinStores(dirs datadir.Dirs) []string {
 
 const (
 	staleStoresWarning = "Caplin stores left in place and may no longer match the node's files, --caplin removes them"
-	blobHistoryWarning = "Peers do not serve blob sidecars and data columns older than the network's serving window; after the reset they come back only from a blob snapshot file or an archive endpoint"
+	blobHistoryWarning = "Peers need not serve blob sidecars and data columns older than the network's serving window; after the reset the older ones may come back only from a blob snapshot file or an archive endpoint"
 )
 
 func TestResetCaplinRemovesDatabaseAndHotStores(t *testing.T) {
