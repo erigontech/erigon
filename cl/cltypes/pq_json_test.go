@@ -35,7 +35,7 @@ import (
 
 var pqExecutionRequestsJSONKeys = []string{
 	"deposits", "withdrawals", "consolidations", "builder_deposits", "builder_exits",
-	"validator_pq_registrations", "builder_pq_registrations", "validator_preregistrations", "builder_preregistrations", "voluntary_exits",
+	"validator_pq_registrations", "builder_pq_registrations", "voluntary_exits",
 	"sweep_thresholds",
 }
 
@@ -124,8 +124,6 @@ func TestSignedExecutionPayloadEnvelopePQJSONRoundTrip(t *testing.T) {
 	env := NewSignedExecutionPayloadEnvelope(cfg, clparams.IzarVersion)
 	env.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 5)
 	requests := env.Message.ExecutionRequests
-	requests.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{PubKey: common.Bytes40{1}, VrfRoot: common.Bytes40{2}})
-	requests.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{PubKey: common.Bytes40{3}})
 	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Bytes40{4}})
 	requests.SweepThresholds.Append(&solid.SetSweepThresholdRequest{SourceAddress: common.Address{5}, PubKey: common.Bytes40{6}, Threshold: 7})
 	want, err := env.EncodeSSZ(nil)

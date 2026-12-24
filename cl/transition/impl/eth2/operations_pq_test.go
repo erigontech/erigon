@@ -180,12 +180,6 @@ func TestApplyParentExecutionPayloadPQRequestLimits(t *testing.T) {
 		limit  uint64
 		append func(*cltypes.ExecutionRequests)
 	}{
-		{"validator preregistration", cfg.MaxValidatorPreregistrationRequestsPerPayload, func(r *cltypes.ExecutionRequests) {
-			r.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{})
-		}},
-		{"builder preregistration", cfg.MaxBuilderPreregistrationRequestsPerPayload, func(r *cltypes.ExecutionRequests) {
-			r.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{})
-		}},
 		{"voluntary exit", cfg.MaxVoluntaryExitRequestsPerPayload, func(r *cltypes.ExecutionRequests) {
 			r.VoluntaryExits.Append(&solid.VoluntaryExitRequest{})
 		}},

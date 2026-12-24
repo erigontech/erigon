@@ -52,8 +52,6 @@ func newTestPQState(t *testing.T) *BeaconState {
 	builderSSZ := append(bytes.Repeat([]byte{7}, 32), make([]byte, cltypes.BuilderEncodingSize(clparams.IzarVersion)-32)...)
 	require.NoError(t, builder.DecodeSSZ(builderSSZ, int(clparams.IzarVersion)))
 	s.builders.Append(builder)
-	s.validatorPreregistrations.Append(&solid.ValidatorPreregistration{PubKey: common.Bytes40{1}, VrfRoot: common.Bytes40{2}, ExpiryEpoch: 300})
-	s.builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Bytes40{3}, ExpiryEpoch: 400})
 	s.ptcWindow = solid.NewUint64VectorOfVectors(int((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch), int(cfg.PtcSizeIzar))
 	s.ptcWindow.Get(5).Set(31, 2)
 	return s
@@ -69,9 +67,9 @@ func hashOf(t *testing.T, f func() ([32]byte, error)) []byte {
 // pqStateRoot hashes the PQ container from its field objects, independent of the state's leaf cache.
 func pqStateRoot(t *testing.T, s *BeaconState) [32]byte {
 	t.Helper()
-	active := make([]bool, 50)
+	active := make([]bool, PtcWindowLeafIndex+1)
 	for i := range active {
-		active[i] = !slices.Contains([]int{8, 9, 10, 22, 23, 28, 46, 47}, i)
+		active[i] = !slices.Contains([]int{8, 9, 10, 22, 23, 28}, i)
 	}
 	fields := []any{
 		s.genesisTime, s.genesisValidatorsRoot[:], s.slot, s.fork, s.latestBlockHeader, s.blockRoots, s.stateRoots, s.historicalRoots,
@@ -93,8 +91,6 @@ func pqStateRoot(t *testing.T, s *BeaconState) [32]byte {
 		s.latestExecutionPayloadBid,
 		hashOf(t, func() ([32]byte, error) { return s.payloadExpectedWithdrawals.HashSSZProgressive(nil) }),
 		s.ptcWindow,
-		hashOf(t, func() ([32]byte, error) { return s.validatorPreregistrations.HashSSZProgressive(nil) }),
-		hashOf(t, func() ([32]byte, error) { return s.builderPreregistrations.HashSSZProgressive(nil) }),
 	}
 	root, err := merkle_tree.ProgressiveContainerRoot(active, fields...)
 	require.NoError(t, err)
@@ -136,7 +132,6 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 	require.NoError(t, decoded.DecodeSSZ(enc, int(clparams.IzarVersion)))
 	require.Equal(t, 3, decoded.validators.Length())
 	require.Equal(t, common.Bytes40{0: 3}, decoded.validators.Get(2).VrfRoot())
-	require.Equal(t, uint64(300), decoded.validatorPreregistrations.Get(0).ExpiryEpoch)
 	require.Equal(t, int(cfg.PtcSizeIzar), decoded.ptcWindow.Get(5).Length())
 	require.Equal(t, uint64(2), decoded.ptcWindow.Get(5).Get(31))
 	decodedRoot, err := decoded.HashSSZ()
@@ -165,24 +160,4 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 	out.Reset()
 	require.NoError(t, cpy.EncodeSSZTo(&out))
 	require.Equal(t, enc, out.Bytes())
-}
-
-func TestPQPreregistrationSettersUpdateRoot(t *testing.T) {
-	s := newTestPQState(t)
-	_, err := s.HashSSZ()
-	require.NoError(t, err)
-	cpy, err := s.Copy()
-	require.NoError(t, err)
-
-	validatorPreregistrations := s.GetValidatorPreregistrations()
-	validatorPreregistrations.Set(0, &solid.ValidatorPreregistration{PubKey: common.Bytes40{9}, ExpiryEpoch: 301})
-	s.SetValidatorPreregistrations(validatorPreregistrations)
-	builderPreregistrations := s.GetBuilderPreregistrations()
-	builderPreregistrations.Append(&solid.BuilderPreregistration{PubKey: common.Bytes40{8}, ExpiryEpoch: 401})
-	s.SetBuilderPreregistrations(builderPreregistrations)
-
-	requireStateRootMatchesEncoding(t, s)
-	requireStateRootMatchesEncoding(t, cpy)
-	require.Equal(t, uint64(300), cpy.GetValidatorPreregistrations().Get(0).ExpiryEpoch)
-	require.Equal(t, 1, cpy.GetBuilderPreregistrations().Len())
 }

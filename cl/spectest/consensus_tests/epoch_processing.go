@@ -128,8 +128,3 @@ var builderPendingPaymentsTest = NewEpochProcessing(func(s abstract.BeaconState)
 })
 
 var ptcWindowTest = NewEpochProcessing(statechange.ProcessPtcWindow)
-
-var preregistrationExpiryTest = NewEpochProcessing(func(s abstract.BeaconState) error {
-	state.RemoveExpiredPreregistrations(s)
-	return nil
-})

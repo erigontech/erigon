@@ -135,9 +135,5 @@ func ProcessEpoch(s abstract.BeaconState) error {
 		}
 	}
 
-	if s.Version() >= clparams.IzarVersion {
-		state.RemoveExpiredPreregistrations(s)
-	}
-
 	return nil
 }

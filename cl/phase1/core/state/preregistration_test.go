@@ -21,7 +21,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -51,15 +50,4 @@ func TestLegacyKeysIzar(t *testing.T) {
 	require.Equal(t, ComputeLegacyVrfRoot(legacy), ComputeDepositVrfRoot(&solid.PendingDeposit{PubKey: legacy, WithdrawalCredentials: wc1}))
 	signature := common.Bytes96{0x55, 39: 0x66, 40: 0x77}
 	require.Equal(t, common.Bytes40(signature[:40]), ComputeDepositVrfRoot(&solid.PendingDeposit{PubKey: xmss, Signature: signature}))
-}
-
-func TestIsPendingValidatorPQUsesWithdrawalCredentials(t *testing.T) {
-	legacy := common.Bytes48{0x80, 0x01}
-	wc := common.Hash{0x01, 12: 0xee}
-	deposits := solid.NewPendingDepositList(&clparams.MainnetBeaconConfig)
-	deposits.Append(&solid.PendingDeposit{PubKey: legacy, WithdrawalCredentials: wc})
-
-	require.True(t, IsPendingValidatorPQ(deposits, ComputeDepositPubkey(legacy, wc)))
-	require.False(t, IsPendingValidatorPQ(deposits, ComputeDepositPubkey(legacy, common.Hash{0x01, 12: 0xef})))
-	require.False(t, IsPendingValidatorPQ(deposits, ComputeLegacyXMSSPubkey(legacy)))
 }

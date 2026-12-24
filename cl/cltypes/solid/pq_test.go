@@ -80,37 +80,13 @@ type pqStaticSSZ interface {
 	Static() bool
 }
 
-func TestPQRequestAndPreregistrationSSZ(t *testing.T) {
+func TestPQRequestSSZ(t *testing.T) {
 	tests := []struct {
 		name string
 		obj  pqStaticSSZ
 		ssz  string
 		root string
 	}{
-		{
-			name: "ValidatorPreregistrationRequest",
-			obj:  &ValidatorPreregistrationRequest{},
-			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70",
-			root: "0xe5ce196aa8689e48df5838db49b9f6e547006f1673531e3cf215de8c38c74804",
-		},
-		{
-			name: "BuilderPreregistrationRequest",
-			obj:  &BuilderPreregistrationRequest{},
-			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748",
-			root: "0x95791d637b2c63e241fbcabe1ae842b04b92fa27e0720f58b91d144da816a090",
-		},
-		{
-			name: "ValidatorPreregistration",
-			obj:  &ValidatorPreregistration{},
-			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f700900040000000000",
-			root: "0x77cc73639e7eabd046e3990975b68bb8ea79a6d9ae42573acc95ec05b01bc13e",
-		},
-		{
-			name: "BuilderPreregistration",
-			obj:  &BuilderPreregistration{},
-			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041424344454647480900040000000000",
-			root: "0x8573286097af891ad80ecf0a50576a1fe018e0ecf1867d0667cebfb23d10378c",
-		},
 		{
 			name: "SetSweepThresholdRequest",
 			obj:  &SetSweepThresholdRequest{},

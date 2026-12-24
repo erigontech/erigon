@@ -17,7 +17,6 @@
 package state
 
 import (
-	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -81,70 +80,4 @@ func legacyKey(data ...[]byte) (out common.Bytes40) {
 func PadXMSSPubkey(pubkey common.Bytes40) (padded common.Bytes48) {
 	copy(padded[xmssDepositPrefixSize:], pubkey[:])
 	return padded
-}
-
-// IsPendingValidatorPQ reports whether a pending deposit is for pubkey. PQ deposits carry no signature to check.
-func IsPendingValidatorPQ(pendingDeposits *solid.ListSSZ[*solid.PendingDeposit], pubkey common.Bytes40) bool {
-	for i := range pendingDeposits.Len() {
-		if deposit := pendingDeposits.Get(i); ComputeDepositPubkey(deposit.PubKey, deposit.WithdrawalCredentials) == pubkey {
-			return true
-		}
-	}
-	return false
-}
-
-func GetValidatorPreregistration(s abstract.BeaconState, pubkey common.Bytes40) *solid.ValidatorPreregistration {
-	return findPreregistration(s.GetValidatorPreregistrations(), func(p *solid.ValidatorPreregistration) bool { return p.PubKey == pubkey })
-}
-
-func GetBuilderPreregistration(s abstract.BeaconState, pubkey common.Bytes40) *solid.BuilderPreregistration {
-	return findPreregistration(s.GetBuilderPreregistrations(), func(p *solid.BuilderPreregistration) bool { return p.PubKey == pubkey })
-}
-
-// RemoveValidatorPreregistration keeps the order of the other records, which the state root commits to.
-func RemoveValidatorPreregistration(s abstract.BeaconState, pubkey common.Bytes40) {
-	s.SetValidatorPreregistrations(withoutPreregistration(s.GetValidatorPreregistrations(), func(p *solid.ValidatorPreregistration) bool { return p.PubKey == pubkey }))
-}
-
-func RemoveBuilderPreregistration(s abstract.BeaconState, pubkey common.Bytes40) {
-	s.SetBuilderPreregistrations(withoutPreregistration(s.GetBuilderPreregistrations(), func(p *solid.BuilderPreregistration) bool { return p.PubKey == pubkey }))
-}
-
-// RemoveExpiredPreregistrations checks expiry against the epoch of the latest payload, because its
-// requests are applied only in the next block.
-func RemoveExpiredPreregistrations(s abstract.BeaconState) {
-	latestPayloadEpoch := GetEpochAtSlot(s.BeaconConfig(), s.GetLatestExecutionPayloadBid().Slot)
-	validators := s.GetValidatorPreregistrations()
-	if active := withoutPreregistration(validators, func(p *solid.ValidatorPreregistration) bool {
-		return latestPayloadEpoch >= p.ExpiryEpoch
-	}); active.Len() != validators.Len() {
-		s.SetValidatorPreregistrations(active)
-	}
-	builders := s.GetBuilderPreregistrations()
-	if active := withoutPreregistration(builders, func(p *solid.BuilderPreregistration) bool {
-		return latestPayloadEpoch >= p.ExpiryEpoch
-	}); active.Len() != builders.Len() {
-		s.SetBuilderPreregistrations(active)
-	}
-}
-
-func findPreregistration[T solid.EncodableHashableSSZ](list *solid.ListSSZ[T], match func(T) bool) T {
-	for i := range list.Len() {
-		if p := list.Get(i); match(p) {
-			return p
-		}
-	}
-	var zero T
-	return zero
-}
-
-func withoutPreregistration[T solid.EncodableHashableSSZ](list *solid.ListSSZ[T], match func(T) bool) *solid.ListSSZ[T] {
-	out := list.ShallowCopy()
-	out.Truncate(0)
-	for i := range list.Len() {
-		if p := list.Get(i); !match(p) {
-			out.Append(p)
-		}
-	}
-	return out
 }

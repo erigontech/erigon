@@ -399,14 +399,7 @@ func ApplyBuilderDepositRequest(s abstract.BeaconState, request *solid.BuilderDe
 	isPQ := s.Version() >= clparams.IzarVersion
 	pubkey := request.PubKey
 	if isPQ {
-		xmssPubkey := ComputeDepositPubkey(request.PubKey, request.WithdrawalCredentials)
-		if preregistration := GetBuilderPreregistration(s, xmssPubkey); preregistration != nil {
-			if request.WithdrawalCredentials != preregistration.WithdrawalCredentials {
-				return nil
-			}
-			RemoveBuilderPreregistration(s, xmssPubkey)
-		}
-		pubkey = PadXMSSPubkey(xmssPubkey)
+		pubkey = PadXMSSPubkey(ComputeDepositPubkey(request.PubKey, request.WithdrawalCredentials))
 	}
 	builders := s.GetBuilders()
 	builderIndex := -1

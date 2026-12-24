@@ -65,8 +65,6 @@ func (b *CachingBeaconState) UpgradeToIzar() error {
 	b.SetPendingDeposits(pendingDeposits)
 	b.SetBuilderPendingPayments(builderPendingPayments)
 	b.SetBuilderPendingWithdrawals(builderPendingWithdrawals)
-	b.SetValidatorPreregistrations(solid.NewStaticProgressiveListSSZ[*solid.ValidatorPreregistration](clparams.PreregistrationsLimit, new(solid.ValidatorPreregistration).EncodingSizeSSZ()))
-	b.SetBuilderPreregistrations(solid.NewStaticProgressiveListSSZ[*solid.BuilderPreregistration](clparams.PreregistrationsLimit, new(solid.BuilderPreregistration).EncodingSizeSSZ()))
 	if err := b.reinitCaches(nil); err != nil {
 		return fmt.Errorf("UpgradeToIzar: %w", err)
 	}

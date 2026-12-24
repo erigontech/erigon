@@ -23,7 +23,7 @@ var (
 // ExecutionRequests groups execution-layer requests carried by a payload.
 // Electra defines deposits, withdrawals, and consolidations; Gloas adds builder
 // deposits and exits; Heze adds validator and builder PQ registrations; Izar adds
-// preregistrations, voluntary exits and sweep thresholds.
+// voluntary exits and sweep thresholds.
 type ExecutionRequests struct {
 	Deposits        *solid.ListSSZ[*solid.DepositRequest]        `json:"deposits"`
 	Withdrawals     *solid.ListSSZ[*solid.WithdrawalRequest]     `json:"withdrawals"`
@@ -36,10 +36,8 @@ type ExecutionRequests struct {
 	BuilderPQRegistrations   *solid.ListSSZ[*solid.BuilderPQRegistrationRequest]   `json:"builder_pq_registrations"`
 
 	// Allocated from Izar only.
-	ValidatorPreregistrations *solid.ListSSZ[*solid.ValidatorPreregistrationRequest] `json:"validator_preregistrations,omitempty"`
-	BuilderPreregistrations   *solid.ListSSZ[*solid.BuilderPreregistrationRequest]   `json:"builder_preregistrations,omitempty"`
-	VoluntaryExits            *solid.ListSSZ[*solid.VoluntaryExitRequest]            `json:"voluntary_exits,omitempty"`
-	SweepThresholds           *solid.ListSSZ[*solid.SetSweepThresholdRequest]        `json:"sweep_thresholds,omitempty"`
+	VoluntaryExits  *solid.ListSSZ[*solid.VoluntaryExitRequest]     `json:"voluntary_exits,omitempty"`
+	SweepThresholds *solid.ListSSZ[*solid.SetSweepThresholdRequest] `json:"sweep_thresholds,omitempty"`
 
 	cfg     *clparams.BeaconChainConfig
 	version clparams.StateVersion
@@ -116,12 +114,6 @@ func (e *ExecutionRequests) ensureLists() {
 	if e.effectiveVersion() < clparams.IzarVersion {
 		return
 	}
-	if e.ValidatorPreregistrations == nil {
-		e.ValidatorPreregistrations = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ValidatorPreregistrationRequest](progressiveRequestDecodeLimit(solid.SizeValidatorPreregistrationRequest), solid.SizeValidatorPreregistrationRequest)
-	}
-	if e.BuilderPreregistrations == nil {
-		e.BuilderPreregistrations = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderPreregistrationRequest](progressiveRequestDecodeLimit(solid.SizeBuilderPreregistrationRequest), solid.SizeBuilderPreregistrationRequest)
-	}
 	if e.VoluntaryExits == nil {
 		e.VoluntaryExits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.VoluntaryExitRequest](progressiveRequestDecodeLimit(solid.SizeVoluntaryExitRequest), solid.SizeVoluntaryExitRequest)
 	}
@@ -136,11 +128,11 @@ func (e *ExecutionRequests) schema() []any {
 	fields := []any{
 		e.Deposits, e.Withdrawals, e.Consolidations, e.BuilderDeposits, e.BuilderExits,
 		e.ValidatorPQRegistrations, e.BuilderPQRegistrations,
-		e.ValidatorPreregistrations, e.BuilderPreregistrations, e.VoluntaryExits, e.SweepThresholds,
+		e.VoluntaryExits, e.SweepThresholds,
 	}
 	switch v := e.effectiveVersion(); {
 	case v >= clparams.IzarVersion:
-		return fields[:11]
+		return fields[:9]
 	case v >= clparams.HezeVersion:
 		return fields[:7]
 	case v >= clparams.GloasVersion:
@@ -202,8 +194,6 @@ func (e *ExecutionRequests) initializeDecodeLists(version int) {
 		e.BuilderPQRegistrations = nil
 	}
 	if decodedVersion < clparams.IzarVersion {
-		e.ValidatorPreregistrations = nil
-		e.BuilderPreregistrations = nil
 		e.VoluntaryExits = nil
 		e.SweepThresholds = nil
 	}
@@ -249,8 +239,6 @@ func (e *ExecutionRequests) withVersion(version clparams.StateVersion) *Executio
 		out.BuilderPQRegistrations = e.BuilderPQRegistrations
 	}
 	if version >= clparams.IzarVersion {
-		out.ValidatorPreregistrations = e.ValidatorPreregistrations
-		out.BuilderPreregistrations = e.BuilderPreregistrations
 		out.VoluntaryExits = e.VoluntaryExits
 		out.SweepThresholds = e.SweepThresholds
 	}
@@ -321,8 +309,6 @@ func (e *ExecutionRequests) Clone() clonable.Clonable {
 		return true
 	})
 	if e.effectiveVersion() >= clparams.IzarVersion {
-		appendRequestCopies(out.ValidatorPreregistrations, e.ValidatorPreregistrations)
-		appendRequestCopies(out.BuilderPreregistrations, e.BuilderPreregistrations)
 		appendRequestCopies(out.VoluntaryExits, e.VoluntaryExits)
 		appendRequestCopies(out.SweepThresholds, e.SweepThresholds)
 	}
@@ -348,7 +334,7 @@ func (e *ExecutionRequests) HashSSZ() ([32]byte, error) {
 		return merkle_tree.HashTreeRoot(e.schema()...)
 	}
 	fields := e.schema()
-	var roots [11]any
+	var roots [9]any
 	for i, field := range fields {
 		root, err := field.(interface{ ProgressiveHashSSZ() ([32]byte, error) }).ProgressiveHashSSZ()
 		if err != nil {
@@ -388,12 +374,6 @@ func (e *ExecutionRequests) validateForConfig(cfg *clparams.BeaconChainConfig) e
 		}
 	}
 	if e.effectiveVersion() >= clparams.IzarVersion {
-		if err := e.ValidatorPreregistrations.ValidateBounds(int(cfg.MaxValidatorPreregistrationRequestsPerPayload)); err != nil {
-			return fmt.Errorf("validator preregistrations: %w", err)
-		}
-		if err := e.BuilderPreregistrations.ValidateBounds(int(cfg.MaxBuilderPreregistrationRequestsPerPayload)); err != nil {
-			return fmt.Errorf("builder preregistrations: %w", err)
-		}
 		if err := e.VoluntaryExits.ValidateBounds(int(cfg.MaxVoluntaryExitRequestsPerPayload)); err != nil {
 			return fmt.Errorf("voluntary exits: %w", err)
 		}
@@ -428,7 +408,7 @@ func (e *ExecutionRequests) validateListsPresent() error {
 			return errors.New("nil builder pq registration requests")
 		}
 	}
-	if e.effectiveVersion() >= clparams.IzarVersion && (e.ValidatorPreregistrations == nil || e.BuilderPreregistrations == nil || e.VoluntaryExits == nil || e.SweepThresholds == nil) {
+	if e.effectiveVersion() >= clparams.IzarVersion && (e.VoluntaryExits == nil || e.SweepThresholds == nil) {
 		return errors.New("nil pq execution requests")
 	}
 	return nil
@@ -461,12 +441,6 @@ func (e *ExecutionRequests) validateListElements() error {
 	}
 	if e.effectiveVersion() < clparams.IzarVersion {
 		return nil
-	}
-	if err := solid.RangeErr(e.ValidatorPreregistrations, rejectNilRequest("validator preregistration", func(request *solid.ValidatorPreregistrationRequest) bool { return request == nil })); err != nil {
-		return err
-	}
-	if err := solid.RangeErr(e.BuilderPreregistrations, rejectNilRequest("builder preregistration", func(request *solid.BuilderPreregistrationRequest) bool { return request == nil })); err != nil {
-		return err
 	}
 	if err := solid.RangeErr(e.VoluntaryExits, rejectNilRequest("voluntary exit", func(request *solid.VoluntaryExitRequest) bool { return request == nil })); err != nil {
 		return err
@@ -502,12 +476,6 @@ func (e *ExecutionRequests) validateForPersistence(cfg *clparams.BeaconChainConf
 		}
 	}
 	if e.effectiveVersion() >= clparams.IzarVersion {
-		if err := e.ValidatorPreregistrations.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeValidatorPreregistrationRequest)); err != nil {
-			return fmt.Errorf("validator preregistrations exceed decoder resource limit: %w", err)
-		}
-		if err := e.BuilderPreregistrations.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeBuilderPreregistrationRequest)); err != nil {
-			return fmt.Errorf("builder preregistrations exceed decoder resource limit: %w", err)
-		}
 		if err := e.VoluntaryExits.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeVoluntaryExitRequest)); err != nil {
 			return fmt.Errorf("voluntary exits exceed decoder resource limit: %w", err)
 		}
@@ -632,14 +600,12 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	if e.effectiveVersion() < clparams.IzarVersion {
 		return nil
 	}
-	e.ValidatorPreregistrations, e.BuilderPreregistrations, e.VoluntaryExits, e.SweepThresholds = nil, nil, nil, nil
+	e.VoluntaryExits, e.SweepThresholds = nil, nil
 	e.ensureLists()
 	pq := struct {
-		ValidatorPreregistrations *solid.ListSSZ[*solid.ValidatorPreregistrationRequest] `json:"validator_preregistrations"`
-		BuilderPreregistrations   *solid.ListSSZ[*solid.BuilderPreregistrationRequest]   `json:"builder_preregistrations"`
-		VoluntaryExits            *solid.ListSSZ[*solid.VoluntaryExitRequest]            `json:"voluntary_exits"`
-		SweepThresholds           *solid.ListSSZ[*solid.SetSweepThresholdRequest]        `json:"sweep_thresholds"`
-	}{e.ValidatorPreregistrations, e.BuilderPreregistrations, e.VoluntaryExits, e.SweepThresholds}
+		VoluntaryExits  *solid.ListSSZ[*solid.VoluntaryExitRequest]     `json:"voluntary_exits"`
+		SweepThresholds *solid.ListSSZ[*solid.SetSweepThresholdRequest] `json:"sweep_thresholds"`
+	}{e.VoluntaryExits, e.SweepThresholds}
 	if err := json.Unmarshal(b, &pq); err != nil {
 		return err
 	}
@@ -667,29 +633,25 @@ func (e *ExecutionRequests) MarshalJSON() ([]byte, error) {
 		})
 	}
 	return json.Marshal(struct {
-		Deposits                  *solid.ListSSZ[*solid.DepositRequest]                  `json:"deposits"`
-		Withdrawals               *solid.ListSSZ[*solid.WithdrawalRequest]               `json:"withdrawals"`
-		Consolidations            *solid.ListSSZ[*solid.ConsolidationRequest]            `json:"consolidations"`
-		BuilderDeposits           *solid.ListSSZ[*solid.BuilderDepositRequest]           `json:"builder_deposits"`
-		BuilderExits              *solid.ListSSZ[*solid.BuilderExitRequest]              `json:"builder_exits"`
-		ValidatorPQRegistrations  *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest]  `json:"validator_pq_registrations,omitempty"`
-		BuilderPQRegistrations    *solid.ListSSZ[*solid.BuilderPQRegistrationRequest]    `json:"builder_pq_registrations,omitempty"`
-		ValidatorPreregistrations *solid.ListSSZ[*solid.ValidatorPreregistrationRequest] `json:"validator_preregistrations,omitempty"`
-		BuilderPreregistrations   *solid.ListSSZ[*solid.BuilderPreregistrationRequest]   `json:"builder_preregistrations,omitempty"`
-		VoluntaryExits            *solid.ListSSZ[*solid.VoluntaryExitRequest]            `json:"voluntary_exits,omitempty"`
-		SweepThresholds           *solid.ListSSZ[*solid.SetSweepThresholdRequest]        `json:"sweep_thresholds,omitempty"`
+		Deposits                 *solid.ListSSZ[*solid.DepositRequest]                 `json:"deposits"`
+		Withdrawals              *solid.ListSSZ[*solid.WithdrawalRequest]              `json:"withdrawals"`
+		Consolidations           *solid.ListSSZ[*solid.ConsolidationRequest]           `json:"consolidations"`
+		BuilderDeposits          *solid.ListSSZ[*solid.BuilderDepositRequest]          `json:"builder_deposits"`
+		BuilderExits             *solid.ListSSZ[*solid.BuilderExitRequest]             `json:"builder_exits"`
+		ValidatorPQRegistrations *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] `json:"validator_pq_registrations,omitempty"`
+		BuilderPQRegistrations   *solid.ListSSZ[*solid.BuilderPQRegistrationRequest]   `json:"builder_pq_registrations,omitempty"`
+		VoluntaryExits           *solid.ListSSZ[*solid.VoluntaryExitRequest]           `json:"voluntary_exits,omitempty"`
+		SweepThresholds          *solid.ListSSZ[*solid.SetSweepThresholdRequest]       `json:"sweep_thresholds,omitempty"`
 	}{
-		Deposits:                  e.Deposits,
-		Withdrawals:               e.Withdrawals,
-		Consolidations:            e.Consolidations,
-		BuilderDeposits:           e.BuilderDeposits,
-		BuilderExits:              e.BuilderExits,
-		ValidatorPQRegistrations:  e.ValidatorPQRegistrations,
-		BuilderPQRegistrations:    e.BuilderPQRegistrations,
-		ValidatorPreregistrations: e.ValidatorPreregistrations,
-		BuilderPreregistrations:   e.BuilderPreregistrations,
-		VoluntaryExits:            e.VoluntaryExits,
-		SweepThresholds:           e.SweepThresholds,
+		Deposits:                 e.Deposits,
+		Withdrawals:              e.Withdrawals,
+		Consolidations:           e.Consolidations,
+		BuilderDeposits:          e.BuilderDeposits,
+		BuilderExits:             e.BuilderExits,
+		ValidatorPQRegistrations: e.ValidatorPQRegistrations,
+		BuilderPQRegistrations:   e.BuilderPQRegistrations,
+		VoluntaryExits:           e.VoluntaryExits,
+		SweepThresholds:          e.SweepThresholds,
 	})
 }
 
@@ -745,20 +707,6 @@ func DecodeExecutionRequestsList(cfg *clparams.BeaconChainConfig, requests []hex
 				return nil, errors.New("builder pq registration request before heze")
 			}
 			if err := out.BuilderPQRegistrations.DecodeSSZ(data, int(version)); err != nil {
-				return nil, err
-			}
-		case byte(cfg.ValidatorPreregistrationRequestType):
-			if version < clparams.IzarVersion {
-				return nil, errors.New("validator preregistration request before izar")
-			}
-			if err := out.ValidatorPreregistrations.DecodeSSZ(data, int(version)); err != nil {
-				return nil, err
-			}
-		case byte(cfg.BuilderPreregistrationRequestType):
-			if version < clparams.IzarVersion {
-				return nil, errors.New("builder preregistration request before izar")
-			}
-			if err := out.BuilderPreregistrations.DecodeSSZ(data, int(version)); err != nil {
 				return nil, err
 			}
 		case byte(cfg.VoluntaryExitRequestType):

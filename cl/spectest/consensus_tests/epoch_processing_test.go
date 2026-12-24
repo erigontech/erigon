@@ -92,7 +92,6 @@ func TestIzarEpochProcessing(t *testing.T) {
 		config  string
 		carry   uint64
 	}{
-		{"preregistration_expiry", "minimal", "", 0},
 		{"pending_deposits_churn", "minimal", "", 128_000_000_000},
 		{"registry_updates", "minimal", "", 113_000_000_000},
 		{"registry_updates", "minimal", "CHURN_LIMIT_QUOTIENT_GLOAS: 32\n", 48_000_000_000},
@@ -108,16 +107,11 @@ func TestIzarEpochProcessing(t *testing.T) {
 			s.SetVersion(clparams.IzarVersion)
 			addEpochValidator(t, s, solid.NewValidatorPQ(), 2_048_000_000_000)
 			addEpochValidator(t, s, solid.NewValidatorPQ(), 16_000_000_000)
-			switch tc.handler {
-			case "preregistration_expiry":
-				s.GetValidatorPreregistrations().Append(&solid.ValidatorPreregistration{})
-			case "pending_deposits_churn":
+			if tc.handler == "pending_deposits_churn" {
 				s.AppendPendingDeposit(&solid.PendingDeposit{PubKey: [48]byte{47: 1}, Amount: 129_000_000_000})
 			}
 			root := fstest.MapFS{spectest.PreSsz: stateFixtureFile(t, s)}
 			switch tc.handler {
-			case "preregistration_expiry":
-				s.GetValidatorPreregistrations().Truncate(0)
 			case "pending_deposits_churn":
 				s.SetDepositBalanceToConsume(tc.carry)
 			case "registry_updates":
@@ -134,10 +128,6 @@ func TestIzarEpochProcessing(t *testing.T) {
 			require.NoError(t, err)
 			c := spectest.TestCase{ConfigName: tc.preset, ForkPhaseName: "izar"}
 			require.NoError(t, handler.Run(t, root, c))
-			if tc.handler == "preregistration_expiry" {
-				delete(root, spectest.PostSsz)
-				require.ErrorContains(t, handler.Run(t, root, c), "expected epoch processing to fail")
-			}
 		})
 	}
 }

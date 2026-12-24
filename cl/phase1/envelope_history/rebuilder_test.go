@@ -139,12 +139,6 @@ func (f *rebuildFixture) setPQChild() {
 
 func TestRebuildRejectsPQRequestsForHezeParent(t *testing.T) {
 	for name, add := range map[string]func(*cltypes.ExecutionRequests){
-		"validator preregistration": func(r *cltypes.ExecutionRequests) {
-			r.ValidatorPreregistrations.Append(&solid.ValidatorPreregistrationRequest{})
-		},
-		"builder preregistration": func(r *cltypes.ExecutionRequests) {
-			r.BuilderPreregistrations.Append(&solid.BuilderPreregistrationRequest{})
-		},
 		"voluntary exit": func(r *cltypes.ExecutionRequests) { r.VoluntaryExits.Append(&solid.VoluntaryExitRequest{}) },
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -56,8 +56,7 @@ func init() {
 		With("historical_summaries_update", historicalSummariesUpdateTest).
 		With("builder_pending_payments", builderPendingPaymentsTest).
 		With("pending_deposits_churn", pendingDepositTest).
-		With("ptc_window", ptcWindowTest).
-		With("preregistration_expiry", preregistrationExpiryTest)
+		With("ptc_window", ptcWindowTest)
 	TestFormats.Add("finality").
 		With("finality", FinalityFinality)
 	TestFormats.Add("fork_choice").
@@ -281,10 +280,6 @@ func addSszTests() {
 		With("BuilderPQRegistrationRequest", sszStaticTestByEmptyObject(&solid.BuilderPQRegistrationRequest{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
 		With("ValidatorPQRegistration", sszStaticTestByEmptyObject(&solid.ValidatorPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
 		With("BuilderPQRegistration", sszStaticTestByEmptyObject(&solid.BuilderPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
-		With("ValidatorPreregistrationRequest", sszStaticTestByEmptyObject(&solid.ValidatorPreregistrationRequest{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
-		With("BuilderPreregistrationRequest", sszStaticTestByEmptyObject(&solid.BuilderPreregistrationRequest{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
-		With("ValidatorPreregistration", sszStaticTestByEmptyObject(&solid.ValidatorPreregistration{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
-		With("BuilderPreregistration", sszStaticTestByEmptyObject(&solid.BuilderPreregistration{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
 		With("VoluntaryExitRequest", sszStaticTestByEmptyObject(&solid.VoluntaryExitRequest{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
 		With("SetSweepThresholdRequest", sszStaticTestByEmptyObject(&solid.SetSweepThresholdRequest{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
 		With("ExecutionPayloadBid", sszStaticTestByEmptyObject(&cltypes.ExecutionPayloadBid{
@@ -352,12 +347,6 @@ func addSszTests() {
 		})).
 		With("ValidatorPQRegistrationRequests", listSSZStaticFrom(clparams.HezeVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] {
 			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion).ValidatorPQRegistrations
-		})).
-		With("ValidatorPreregistrationRequests", listSSZStaticFrom(clparams.IzarVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.ValidatorPreregistrationRequest] {
-			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion).ValidatorPreregistrations
-		})).
-		With("BuilderPreregistrationRequests", listSSZStaticFrom(clparams.IzarVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.BuilderPreregistrationRequest] {
-			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion).BuilderPreregistrations
 		})).
 		With("VoluntaryExitRequests", listSSZStaticFrom(clparams.IzarVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.VoluntaryExitRequest] {
 			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion).VoluntaryExits

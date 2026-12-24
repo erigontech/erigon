@@ -114,10 +114,6 @@ type BeaconState struct {
 	validatorPQPositions []int32
 	validatorPQRemoved   bool // a removal has already scanned the list
 
-	// PQ
-	validatorPreregistrations *solid.ListSSZ[*solid.ValidatorPreregistration]
-	builderPreregistrations   *solid.ListSSZ[*solid.BuilderPreregistration]
-
 	//  leaves for computing hashes
 	leaves        []byte          // Pre-computed leaves.
 	touchedLeaves []atomic.Uint32 // Maps each leaf to whether they were touched or not.
@@ -173,14 +169,8 @@ func New(cfg *clparams.BeaconChainConfig) *BeaconState {
 		validatorPQRegistrations: solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit),
 		builderPQRegistrations:   solid.NewBuilderPQRegistrationList(cfg.BuilderRegistryLimit),
 	}
-	state.allocatePQFields()
 	state.init()
 	return state
-}
-
-func (b *BeaconState) allocatePQFields() {
-	b.validatorPreregistrations = solid.NewStaticProgressiveListSSZ[*solid.ValidatorPreregistration](clparams.PreregistrationsLimit, new(solid.ValidatorPreregistration).EncodingSizeSSZ())
-	b.builderPreregistrations = solid.NewStaticProgressiveListSSZ[*solid.BuilderPreregistration](clparams.PreregistrationsLimit, new(solid.BuilderPreregistration).EncodingSizeSSZ())
 }
 
 func (b *BeaconState) SetValidatorSet(validatorSet *solid.ValidatorSet) {
@@ -267,8 +257,6 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 	if b.version >= clparams.IzarVersion {
 		delete(obj, "current_sync_committee")
 		delete(obj, "next_sync_committee")
-		obj["validator_preregistrations"] = b.validatorPreregistrations
-		obj["builder_preregistrations"] = b.builderPreregistrations
 	}
 	if b.version.IsHezeLineage() {
 		for _, removed := range []string{"eth1_data", "eth1_data_votes", "eth1_deposit_index", "deposit_requests_start_index"} {

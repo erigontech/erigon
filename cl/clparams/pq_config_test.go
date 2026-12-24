@@ -45,7 +45,6 @@ func TestCustomConfigLoadsPQDevnetConfig(t *testing.T) {
 	require.Equal(t, uint64(0), cfg.IzarForkEpoch)
 	require.Equal(t, uint64(16384), cfg.UnregisteredValidatorWithdrawabilityDelay)
 	require.Equal(t, uint64(4096), cfg.MinTransactionGas)
-	require.Equal(t, uint64(8192), cfg.PreregistrationExpiryEpochs)
 	require.Equal(t, uint64(708091750), cfg.DepositChainID)
 	require.Equal(t, uint64(65536), cfg.MinGenesisActiveValidatorCount)
 
@@ -90,12 +89,9 @@ func TestCurrentStateVersionStopsAtUnscheduledFork(t *testing.T) {
 
 func TestPQPresetDefaults(t *testing.T) {
 	cfg := MainnetBeaconConfig
-	require.Equal(t, uint64(64), cfg.MaxValidatorPreregistrationRequestsPerPayload)
-	require.Equal(t, uint64(4), cfg.MaxBuilderPreregistrationRequestsPerPayload)
 	require.Equal(t, uint64(16), cfg.MaxVoluntaryExitRequestsPerPayload)
 	require.Equal(t, uint64(16), cfg.MaxSetSweepThresholdRequestsPerPayload)
-	require.Equal(t, []ConfigByte{0x07, 0x08, 0x09, 0x0a}, []ConfigByte{cfg.ValidatorPreregistrationRequestType, cfg.BuilderPreregistrationRequestType, cfg.VoluntaryExitRequestType, cfg.SweepThresholdRequestType})
-	require.Equal(t, uint64(8192), cfg.PreregistrationExpiryEpochs)
+	require.Equal(t, []ConfigByte{0x07, 0x08}, []ConfigByte{cfg.VoluntaryExitRequestType, cfg.SweepThresholdRequestType})
 	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)
 	require.Equal(t, uint64(8_192_000_000_000), cfg.MaxEffectiveBalanceIzar)
 	require.Equal(t, uint64(32), cfg.PtcSizeIzar)
@@ -106,7 +102,6 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(32), cfg.PtcSizeForVersion(IzarVersion))
 
 	ApplyMinimalPreset(&cfg)
-	require.Equal(t, uint64(8), cfg.PreregistrationExpiryEpochs)
 	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(HezeVersion))
 	require.Equal(t, uint64(8), cfg.PtcSizeForVersion(IzarVersion))
 }

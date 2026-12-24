@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
@@ -71,38 +70,6 @@ func requireRootMatchesReencoded(t *testing.T, s *state.CachingBeaconState) {
 	decodedRoot, err := decoded.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, decodedRoot, root)
-}
-
-func TestRemoveExpiredPreregistrationsPQ(t *testing.T) {
-	s := pqEpochTestState(t, 0)
-	slotsPerEpoch := s.BeaconConfig().SlotsPerEpoch
-	require.NoError(t, s.SetSlot(30*slotsPerEpoch))
-	_, err := s.HashSSZ()
-	require.NoError(t, err)
-	// Expiry follows the epoch of the latest payload, not the state epoch.
-	s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{Slot: 10*slotsPerEpoch + 5})
-
-	validators := s.GetValidatorPreregistrations()
-	builders := s.GetBuilderPreregistrations()
-	for _, expiry := range []uint64{20, 10, 11, 5} {
-		validators.Append(&solid.ValidatorPreregistration{PubKey: common.Bytes40{byte(expiry)}, ExpiryEpoch: expiry})
-		builders.Append(&solid.BuilderPreregistration{PubKey: common.Bytes40{byte(expiry)}, ExpiryEpoch: expiry})
-	}
-	s.SetValidatorPreregistrations(validators)
-	s.SetBuilderPreregistrations(builders)
-
-	state.RemoveExpiredPreregistrations(s)
-
-	var validatorExpiries, builderExpiries []uint64
-	for i := range s.GetValidatorPreregistrations().Len() {
-		validatorExpiries = append(validatorExpiries, s.GetValidatorPreregistrations().Get(i).ExpiryEpoch)
-	}
-	for i := range s.GetBuilderPreregistrations().Len() {
-		builderExpiries = append(builderExpiries, s.GetBuilderPreregistrations().Get(i).ExpiryEpoch)
-	}
-	require.Equal(t, []uint64{20, 11}, validatorExpiries)
-	require.Equal(t, []uint64{20, 11}, builderExpiries)
-	requireRootMatchesReencoded(t, s)
 }
 
 func TestProcessPendingDepositsPQ(t *testing.T) {

@@ -37,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/cl/utils/bls"
 
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -623,8 +622,6 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 		{"builder exit", nilSafeLen(requests.BuilderExits), cfg.MaxBuilderExitRequestsPerPayload},
 		{"validator PQ registration", nilSafeLen(requests.ValidatorPQRegistrations), cfg.MaxValidatorPQRegistrationRequestsPerPayload},
 		{"builder PQ registration", nilSafeLen(requests.BuilderPQRegistrations), cfg.MaxBuilderPQRegistrationRequestsPerPayload},
-		{"validator preregistration", nilSafeLen(requests.ValidatorPreregistrations), cfg.MaxValidatorPreregistrationRequestsPerPayload},
-		{"builder preregistration", nilSafeLen(requests.BuilderPreregistrations), cfg.MaxBuilderPreregistrationRequestsPerPayload},
 		{"voluntary exit", nilSafeLen(requests.VoluntaryExits), cfg.MaxVoluntaryExitRequestsPerPayload},
 		{"sweep threshold", nilSafeLen(requests.SweepThresholds), cfg.MaxSetSweepThresholdRequestsPerPayload},
 	}
@@ -725,12 +722,6 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 			}
 		}
 	}
-	for i := range nilSafeLen(requests.ValidatorPreregistrations) {
-		processValidatorPreregistrationRequest(s, requests.ValidatorPreregistrations.Get(i))
-	}
-	for i := range nilSafeLen(requests.BuilderPreregistrations) {
-		processBuilderPreregistrationRequest(s, requests.BuilderPreregistrations.Get(i))
-	}
 	for i := range nilSafeLen(requests.VoluntaryExits) {
 		if err := processVoluntaryExitRequest(s, requests.VoluntaryExits.Get(i)); err != nil {
 			return fmt.Errorf("ApplyParentExecutionPayload: processVoluntaryExitRequest: %w", err)
@@ -784,8 +775,6 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 				nilSafeLen(parentExecutionRequests.BuilderDeposits) > 0 ||
 				nilSafeLen(parentExecutionRequests.BuilderExits) > 0 ||
 				parentExecutionRequests.HasPQRegistrations() ||
-				nilSafeLen(parentExecutionRequests.ValidatorPreregistrations) > 0 ||
-				nilSafeLen(parentExecutionRequests.BuilderPreregistrations) > 0 ||
 				nilSafeLen(parentExecutionRequests.VoluntaryExits) > 0 ||
 				nilSafeLen(parentExecutionRequests.SweepThresholds) > 0 {
 				return errors.New("ProcessParentExecutionPayload: parent was empty but parent_execution_requests is not empty")
@@ -802,9 +791,7 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 	parentEpoch := parentBid.Slot / s.BeaconConfig().SlotsPerEpoch
 	switch {
 	case s.Version() >= clparams.IzarVersion && parentEpoch < s.BeaconConfig().IzarForkEpoch:
-		if nilSafeLen(parentExecutionRequests.ValidatorPreregistrations) > 0 ||
-			nilSafeLen(parentExecutionRequests.BuilderPreregistrations) > 0 ||
-			nilSafeLen(parentExecutionRequests.VoluntaryExits) > 0 ||
+		if nilSafeLen(parentExecutionRequests.VoluntaryExits) > 0 ||
 			nilSafeLen(parentExecutionRequests.SweepThresholds) > 0 {
 			return errors.New("ProcessParentExecutionPayload: pre-fork parent cannot carry Izar execution requests")
 		}
@@ -1774,14 +1761,6 @@ func (imp *impl) ProcessDepositRequest(s abstract.BeaconState, depositRequest *s
 	if s.Version() >= clparams.IzarVersion {
 		if state.IsLegacyPubkey(depositRequest.PubKey) {
 			return nil
-		}
-		pubkey := state.ComputeDepositPubkey(depositRequest.PubKey, depositRequest.WithdrawalCredentials)
-		if preregistration := state.GetValidatorPreregistration(s, pubkey); preregistration != nil {
-			if depositRequest.WithdrawalCredentials != preregistration.WithdrawalCredentials ||
-				common.Bytes40(depositRequest.Signature[:length.Bytes40]) != preregistration.VrfRoot {
-				return nil
-			}
-			state.RemoveValidatorPreregistration(s, pubkey)
 		}
 	}
 

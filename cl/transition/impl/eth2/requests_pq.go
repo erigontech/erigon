@@ -18,45 +18,9 @@ package eth2
 
 import (
 	"github.com/erigontech/erigon/cl/abstract"
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 )
-
-func processValidatorPreregistrationRequest(s abstract.BeaconState, request *solid.ValidatorPreregistrationRequest) {
-	preregistrations := s.GetValidatorPreregistrations()
-	if preregistrations.Len() >= clparams.PreregistrationsLimit || state.GetValidatorPreregistration(s, request.PubKey) != nil {
-		return
-	}
-	if _, ok := s.ValidatorIndexByPubkey(state.PadXMSSPubkey(request.PubKey)); ok {
-		return
-	}
-	if state.IsPendingValidatorPQ(s.GetPendingDeposits(), request.PubKey) {
-		return
-	}
-	preregistrations.Append(&solid.ValidatorPreregistration{
-		PubKey:                request.PubKey,
-		WithdrawalCredentials: request.WithdrawalCredentials,
-		VrfRoot:               request.VrfRoot,
-		ExpiryEpoch:           state.Epoch(s) + s.BeaconConfig().PreregistrationExpiryEpochs,
-	})
-	s.SetValidatorPreregistrations(preregistrations)
-}
-
-func processBuilderPreregistrationRequest(s abstract.BeaconState, request *solid.BuilderPreregistrationRequest) {
-	preregistrations := s.GetBuilderPreregistrations()
-	if preregistrations.Len() >= clparams.PreregistrationsLimit ||
-		state.GetBuilderPreregistration(s, request.PubKey) != nil ||
-		state.IsBuilderPubkey(s, state.PadXMSSPubkey(request.PubKey)) {
-		return
-	}
-	preregistrations.Append(&solid.BuilderPreregistration{
-		PubKey:                request.PubKey,
-		WithdrawalCredentials: request.WithdrawalCredentials,
-		ExpiryEpoch:           state.Epoch(s) + s.BeaconConfig().PreregistrationExpiryEpochs,
-	})
-	s.SetBuilderPreregistrations(preregistrations)
-}
 
 func processVoluntaryExitRequest(s abstract.BeaconState, request *solid.VoluntaryExitRequest) error {
 	index, ok := s.ValidatorIndexByPubkey(state.PadXMSSPubkey(request.PubKey))
