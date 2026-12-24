@@ -297,6 +297,8 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 // afterRun decides what follows a run: re-run, publish, or wait for the read target.
 func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool) bool {
 	be, tv := pt.be, pt.tv
+	// The result outlives the worker's read tx: ensureTx may reopen it before the exec loop reads the result.
+	result.TxIn.DropStorageCodeBytes()
 	// A run that recorded a read dependency is void whatever it returned (a cancelled frame tx returns an error).
 	// A recorded dependency always names a lower tx.
 	if result.Dep >= 0 && result.Dep < tv.TxIndex && !result.Operational {

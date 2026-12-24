@@ -500,6 +500,24 @@ func TestPoolSettleWaitsForReadTargetUnlessBAL(t *testing.T) {
 	}
 }
 
+// A run's code read from storage aliases the worker's read tx, which ensureTx may reopen before the exec loop reads
+// the result: the worker hands the result off with the code hash only.
+func TestPoolResultKeepsNoStorageCodeBytes(t *testing.T) {
+	pe, be := newPoolUnit(t, 4)
+	pt := newPoolUnitTask(be, 3)
+	pt.tv.Incarnation = 1
+	addr := accounts.InternAddress(common.Address{19: 1})
+	code := accounts.NewCode([]byte{0x60, 0x00})
+	res := &exec.TxResult{Dep: 1}
+	res.TxIn.SetCode(addr, state.VersionedRead[accounts.Code]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: code})
+
+	require.False(t, pt.afterRun(pe.pool, res, false))
+	got, ok := res.TxIn.GetCode(addr)
+	require.True(t, ok)
+	require.Nil(t, got.Val.Bytes)
+	require.Equal(t, code.Hash, got.Val.Hash)
+}
+
 // A run that recorded a read dependency is void whatever it returned: a cancelled frame tx returns an error, and its
 // re-run must still wait for the named writer, not for the whole lower prefix.
 func TestPoolDependencyVerdictWinsOverTheRunError(t *testing.T) {
