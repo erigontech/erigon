@@ -453,16 +453,16 @@ func (s *dataColumnSidecarService) storeFuluSidecar(seenKey seenSidecarKey, bloc
 // on a subscribed subnet. An archive node also stores columns outside custody until it can recover, or has recovered,
 // the blobs.
 func (s *dataColumnSidecarService) shouldStore(slot uint64, blockRoot common.Hash, index uint64) (bool, error) {
-	inCustody, err := s.isCustodyColumn(index)
+	peerDas := s.forkChoice.GetPeerDas()
+	inCustody, err := isCustodyColumn(peerDas, index)
 	if err != nil || inCustody {
 		return inCustody, err
 	}
-	peerDas := s.forkChoice.GetPeerDas()
 	return peerDas.IsArchivedMode() && !peerDas.IsColumnOverHalf(slot, blockRoot) && !peerDas.IsBlobAlreadyRecovered(blockRoot), nil
 }
 
-func (s *dataColumnSidecarService) isCustodyColumn(index uint64) (bool, error) {
-	myCustodyColumns, err := s.forkChoice.GetPeerDas().StateReader().GetMyCustodyColumns()
+func isCustodyColumn(peerDas das.PeerDas, index uint64) (bool, error) {
+	myCustodyColumns, err := peerDas.StateReader().GetMyCustodyColumns()
 	if err != nil {
 		return false, fmt.Errorf("%w: failed to get my custody columns: %w", ErrIgnore, err)
 	}
@@ -594,12 +594,14 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 			return ErrIgnore
 		}
 		// The block root is not authenticated yet, so this must not read storage for it.
-		inCustody, err := s.isCustodyColumn(msg.Index)
-		if err != nil {
-			return err
-		}
-		if !inCustody && !s.forkChoice.GetPeerDas().IsArchivedMode() {
-			return ErrIgnore
+		if peerDas := s.forkChoice.GetPeerDas(); !peerDas.IsArchivedMode() {
+			inCustody, err := isCustodyColumn(peerDas, msg.Index)
+			if err != nil {
+				return err
+			}
+			if !inCustody {
+				return ErrIgnore
+			}
 		}
 		return errGloasSidecarBlockUnavailable
 	}

@@ -687,12 +687,13 @@ func (t *dataColumnSidecarTestSuite) TestProcessMessage_WhenCustodyLookupFails_S
 }
 
 // failCustodyLookup makes the custody lookup fail if processing reaches it.
-func (t *dataColumnSidecarTestSuite) failCustodyLookup() {
+func (t *dataColumnSidecarTestSuite) failCustodyLookup() *das_mock.MockPeerDas {
 	peerDas := das_mock.NewMockPeerDas(t.gomockCtrl)
 	stateReader := das_state_mock.NewMockPeerDasStateReader(t.gomockCtrl)
 	t.mockForkChoice.MockPeerDas = peerDas
 	peerDas.EXPECT().StateReader().Return(stateReader).AnyTimes()
 	stateReader.EXPECT().GetMyCustodyColumns().Return(nil, errors.New("custody unavailable")).AnyTimes()
+	return peerDas
 }
 
 func (t *dataColumnSidecarTestSuite) waitFor(done <-chan struct{}) {
@@ -1764,7 +1765,7 @@ func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenCustodyLookupFa
 
 func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenCustodyLookupFailsAndBlockMissing_DoesNotQueue() {
 	t.expectGloasSidecarOutsideCustody(true)
-	t.failCustodyLookup()
+	t.failCustodyLookup().EXPECT().IsArchivedMode().Return(false).Times(1)
 
 	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(testSlot, 0, testBlockRoot))
 
@@ -1893,9 +1894,30 @@ func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenArchiveAndSidec
 	t.False(seen)
 }
 
-func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenArchiveAndBlockMissing_QueuesWithoutReadingStorage() {
+func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenBlockInvalidOrNotImportable_MakesNoLookup() {
 	t.activateGloas()
-	peerDas := t.archivePeerDasWithCustodyColumn0()
+	t.mockSyncedData.EXPECT().Syncing().Return(false).AnyTimes()
+	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
+	// Without expectations, any custody or storage lookup fails the test.
+	t.mockForkChoice.MockPeerDas = das_mock.NewMockPeerDas(t.gomockCtrl)
+	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
+	sidecar := createMockGloasDataColumnSidecar(testSlot, 1, testBlockRoot)
+
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{testBlockRoot: {}}
+	t.ErrorIs(service.ProcessMessage(t.T().Context(), nil, sidecar), errInvalidGloasSidecar)
+
+	t.mockForkChoice.InvalidBlocks = nil
+	t.mockForkChoice.AnchorSlotVal = testSlot
+	t.ErrorIs(service.ProcessMessage(t.T().Context(), nil, sidecar), ErrIgnore)
+	t.Zero(service.pendingGloasSidecars.count.Load())
+}
+
+// An archive node queues every column of an unknown block, so it needs no custody or storage lookup until the sidecar
+// is validated.
+func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenArchiveAndBlockMissing_QueuesWithoutAnyLookup() {
+	t.activateGloas()
+	peerDas := das_mock.NewMockPeerDas(t.gomockCtrl)
+	peerDas.EXPECT().IsArchivedMode().Return(true).AnyTimes()
 	t.mockForkChoice.MockPeerDas = peerDas
 	t.mockSyncedData.EXPECT().Syncing().Return(false)
 	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
@@ -1912,6 +1934,9 @@ func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenArchiveAndBlock
 	t.Require().True(t.isQueued(service, sidecar))
 
 	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+	stateReader := das_state_mock.NewMockPeerDasStateReader(t.gomockCtrl)
+	peerDas.EXPECT().StateReader().Return(stateReader).Times(1)
+	stateReader.EXPECT().GetMyCustodyColumns().Return(map[uint64]bool{0: true}, nil).Times(1)
 	peerDas.EXPECT().IsColumnOverHalf(testSlot, testBlockRoot).Return(false).Times(1)
 	peerDas.EXPECT().IsBlobAlreadyRecovered(testBlockRoot).Return(false).Times(1)
 	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecars(gomock.Any(), testBlockRoot, int64(1), gomock.Any()).Return(nil).Times(1)

@@ -760,6 +760,37 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsDroppedWhenTheCus
 	t.Zero(t.quotaUsed(service, peerN(1), 0))
 }
 
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsRelayedWithoutStoringWhenBlobsAreRecoveredAfterAFailedWrite() {
+	// Registered before setupDeferred, so it matches first.
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecars(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(errors.New("disk full"))
+	service, counts, stored, _ := t.setupDeferred()
+	peerDas := t.archivePeerDasWithCustodyColumn0()
+	peerDas.EXPECT().IsColumnOverHalf(testSlot, testBlockRoot).Return(false).Times(1)
+	peerDas.EXPECT().IsBlobAlreadyRecovered(testBlockRoot).Return(false).Times(1)
+	t.mockForkChoice.MockPeerDas = peerDas
+	events := make(chan *beaconevents.EventStream, 2)
+	subscription := t.emitters.Operation().Subscribe(events)
+	defer subscription.Unsubscribe()
+	sidecar := deferredCandidate(1, testBlockRoot, 1, true)
+	t.admit(service, peerN(1), sidecar)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.Require().Len(service.writeFailed, 1)
+	t.Empty(events)
+
+	peerDas.EXPECT().IsColumnOverHalf(testSlot, testBlockRoot).Return(false).Times(1)
+	peerDas.EXPECT().IsBlobAlreadyRecovered(testBlockRoot).Return(true).Times(1)
+	t.expectRelayOnNewGossipMock(service, sidecar)
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Empty(*stored)
+	t.Len(events, 1)
+	t.Equal(1, counts.kzg)
+	t.False(t.isQueued(service, sidecar))
+	t.Empty(service.writeFailed)
+}
+
 func (t *dataColumnSidecarTestSuite) TestGloasDeferredFailedWritesDoNotSpendTheBudgetAgain() {
 	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecars(gomock.Any(), testBlockRoot, gomock.Any(), gomock.Any()).
 		Return(errors.New("disk full")).AnyTimes()
