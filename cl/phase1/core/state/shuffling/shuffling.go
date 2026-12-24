@@ -175,7 +175,7 @@ func ComputeUnslashedBalanceWeightedSelection[T uint32 | uint64](
 		return nil, err
 	}
 	if len(indices) == 0 {
-		return nil, errors.New("ComputeUnslashedBalanceWeightedSelection: no unslashed validators")
+		return nil, fmt.Errorf("ComputeUnslashedBalanceWeightedSelection: no unslashed validators: %w", ErrNoValidatorsToSelect)
 	}
 	return ComputeBalanceWeightedSelection(s, indices, seed, size, shuffleIndices)
 }
@@ -200,7 +200,7 @@ func ComputeBalanceWeightedSelection[T uint32 | uint64](
 ) ([]uint64, error) {
 	total := uint64(len(indices))
 	if total == 0 {
-		return nil, errors.New("ComputeBalanceWeightedSelection: indices must not be empty")
+		return nil, fmt.Errorf("ComputeBalanceWeightedSelection: indices must not be empty: %w", ErrNoValidatorsToSelect)
 	}
 
 	var preInputs [][32]byte
