@@ -438,16 +438,21 @@ func (s *gossipFixtureStore) importBlocks(ctx context.Context, root fs.FS, versi
 		}
 		// Caplin does not import a block whose payload the EL reports as invalid.
 		payloadInvalid := entry.PayloadStatus == "INVALIDATED"
+		payloadFailure := payloadInvalid && version < clparams.GloasVersion
 		switch {
-		case payloadInvalid && version < clparams.GloasVersion:
-			if importErr == nil || !s.forkGraph.retainingForkGraph.IsBlockInvalid(blockRoot) {
+		case importErr == nil:
+			if payloadFailure || entry.Failed {
+				return fmt.Errorf("setup block %d %s: expected import failure", i, entry.Block)
+			}
+		case payloadFailure:
+			if !s.forkGraph.retainingForkGraph.IsBlockInvalid(blockRoot) {
 				return fmt.Errorf("setup block %d %s: expected an invalid payload, got: %w", i, entry.Block, importErr)
 			}
 		case entry.Failed:
 			if !errors.Is(importErr, errFixtureTransition) {
 				return fmt.Errorf("setup block %d %s: expected a failed state transition, got: %w", i, entry.Block, importErr)
 			}
-		case importErr != nil:
+		default:
 			return fmt.Errorf("setup block %d %s: %w", i, entry.Block, importErr)
 		}
 		if importErr == nil {
