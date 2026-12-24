@@ -26,7 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
@@ -68,7 +68,7 @@ func NewDecryptionKeysProcessor(
 		decryptedTxnsPool: decryptedTxnsPool,
 		blockListener:     blockListener,
 		slotCalculator:    slotCalculator,
-		txnParseCtx:       txpool.NewTxnParseContext(*config.ChainId).ChainIDRequired(),
+		txnParseCtx:       txpool.NewTxnParseContext(*config.ChainId).ChainIDRequired().WithSenderCache(types.NodeSenderCache()),
 		queue:             make(chan *proto.DecryptionKeys),
 		processed:         mapset.NewSet[ProcessedMark](),
 	}

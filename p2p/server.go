@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/common/event"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/mclock"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/p2p/discover"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
@@ -82,9 +83,10 @@ type Server struct {
 
 	// Hooks for testing. These are useful because we can inhibit
 	// the whole protocol stack.
-	newTransport func(net.Conn, *ecdsa.PublicKey) transport
-	newPeerHook  func(*Peer)
-	listenFunc   func(network, addr string) (net.Listener, error)
+	newTransport     func(net.Conn, *ecdsa.PublicKey) transport
+	newPeerHook      func(*Peer)
+	listenFunc       func(network, addr string) (net.Listener, error)
+	statsLogInterval time.Duration
 
 	lock    sync.Mutex // protects whole bunch of stuff
 	running atomic.Bool
@@ -255,7 +257,8 @@ func (srv *Server) PeerCount() int {
 
 // AddPeer adds the given node to the static node set. When there is room in the peer set,
 // the server will connect to the node. If the connection fails for any reason, the server
-// will attempt to reconnect the peer.
+// will attempt to reconnect the peer. Adding a node again with a new endpoint makes later
+// dials use that endpoint.
 func (srv *Server) AddPeer(node *enode.Node) {
 	srv.dialsched.addStatic(node)
 }
@@ -413,6 +416,9 @@ func (srv *Server) Start(ctx context.Context, logger log.Logger) (err error) {
 	}
 	if srv.listenFunc == nil {
 		srv.listenFunc = net.Listen
+	}
+	if srv.statsLogInterval == 0 {
+		srv.statsLogInterval = serverStatsLogInterval
 	}
 	srv.quitCtx, srv.quitFunc = context.WithCancel(ctx)
 	srv.quit = srv.quitCtx.Done()
@@ -610,19 +616,26 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 		}
 	}
 
-	// Set up default non-protocol-specific discovery feeds if no protocol
-	// has configured discovery.
-	if len(added) == 0 {
-		if srv.discv4 != nil {
-			it := srv.discv4.RandomNodes()
-			srv.discmix.AddSource(it)
-		}
-		if srv.discv5 != nil {
-			it := srv.discv5.RandomNodes()
-			srv.discmix.AddSource(it)
-		}
+	// Dial DHT peers too, next to any protocol-specific candidates such as DNS discovery.
+	// discv4 records carry no protocol entries, so those nodes stay unfiltered.
+	if srv.discv4 != nil {
+		srv.discmix.AddSource(srv.discv4.RandomNodes())
+	}
+	// The discv5 DHT is shared with consensus clients and other networks.
+	if srv.discv5 != nil {
+		srv.discmix.AddSource(enode.Filter(srv.discv5.RandomNodes(), srv.hasProtocolEntry))
 	}
 	return nil
+}
+
+// hasProtocolEntry reports whether the node record advertises one of the server's protocols.
+func (srv *Server) hasProtocolEntry(n *enode.Node) bool {
+	for _, p := range srv.Protocols {
+		if n.Load(enr.WithEntry(p.Name, new(rlp.RawValue))) == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (srv *Server) setupDialScheduler() {
@@ -651,7 +664,10 @@ func (srv *Server) setupDialScheduler() {
 	}
 	srv.dialsched = newDialScheduler(config, srv.discmix, srv.SetupConn, subProtocolVersion)
 	for _, n := range srv.StaticNodes {
-		srv.dialsched.addStatic(n)
+		// The first entry for a node wins.
+		if srv.dialsched.lookupStatic(n.ID()) == nil {
+			srv.dialsched.addStatic(n)
+		}
 	}
 }
 
@@ -720,8 +736,10 @@ func (srv *Server) doPeerOp(fn peerOpFunc) {
 // run is the main loop of the server.
 func (srv *Server) run() {
 	defer dbg.LogPanic()
+	var protocolVersion uint
 	if len(srv.Config.Protocols) > 0 {
-		srv.logger.Info("Started P2P networking", "version", srv.Config.Protocols[0].Version, "self", *srv.localnodeAddrCache.Load(), "name", srv.Name)
+		protocolVersion = srv.Config.Protocols[0].Version
+		srv.logger.Info("Started P2P networking", "version", protocolVersion, "self", *srv.localnodeAddrCache.Load(), "name", srv.Name)
 	}
 	defer srv.nodedb.Close()
 	defer srv.discmix.Close()
@@ -755,7 +773,7 @@ func (srv *Server) run() {
 		trusted[n.ID()] = true
 	}
 
-	logTimer := time.NewTicker(serverStatsLogInterval)
+	logTimer := time.NewTicker(srv.statsLogInterval)
 	defer logTimer.Stop()
 
 running:
@@ -856,7 +874,7 @@ running:
 				}()
 			}
 		case <-logTimer.C:
-			vals := []any{"protocol", srv.Config.Protocols[0].Version, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
+			vals := []any{"protocol", protocolVersion, "peers", len(peers), "trusted", len(trusted), "inbound", inboundCount}
 			vals = append(vals, srv.listAndResetErrors()...)
 			srv.logger.Debug("[p2p] Server", vals...)
 		}

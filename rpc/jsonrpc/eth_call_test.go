@@ -3193,7 +3193,7 @@ func TestExecutionGasCapAmsterdam(t *testing.T) {
 			res, err := ethAPI.SimulateV1(ctx, SimulationRequest{
 				BlockStateCalls: []SimulatedBlock{{Calls: []ethapi.CallArgs{args}}},
 				Validation:      validation,
-			}, latest)
+			}, new(latest))
 			require.NoError(t, err)
 			call := res[0].Calls[0]
 			if validation {
@@ -3217,7 +3217,7 @@ func TestSimulateGasLimitAmsterdam(t *testing.T) {
 	simulate := func(calls ...ethapi.CallArgs) (SimulationResult, error) {
 		return api.SimulateV1(context.Background(), SimulationRequest{
 			BlockStateCalls: []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{GasLimit: &blockGasLimit}, Calls: calls}},
-		}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+		}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	}
 	newArgs := func(gas *hexutil.Uint64) ethapi.CallArgs {
 		return ethapi.CallArgs{From: &bank, To: &bank, Gas: gas}

@@ -27,7 +27,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
-	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	"github.com/erigontech/erigon/common/clonable"
 )
 
@@ -75,13 +74,7 @@ func (b *RewardsCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) error {
 		return runPhase0Rewards(root, c, preState)
 	}
 	validatorCount := preState.ValidatorLength()
-	eligible := state.EligibleValidatorsIndicies(preState)
-	participation := statechange.GetUnslashedIndiciesSet(
-		preState.BeaconConfig(),
-		state.PreviousEpoch(preState),
-		preState.ValidatorSet(),
-		preState.PreviousEpochParticipation(),
-	)
+	eligible, participation := state.EligibleValidatorsAndParticipation(preState)
 	weights := preState.BeaconConfig().ParticipationWeights()
 	activeIncrements := preState.GetTotalActiveBalance() / preState.BeaconConfig().EffectiveBalanceIncrement
 	if activeIncrements == 0 {

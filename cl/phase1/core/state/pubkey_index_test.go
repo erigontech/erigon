@@ -104,7 +104,7 @@ func TestPubkeyIndexLimitSurvivesCopy(t *testing.T) {
 	newLimited := func() *CachingBeaconState {
 		limited := stateWithValidators(t, 1, 2, 3)
 		limited.publicKeyIndices = pubkeyIndexFromBase(full, limited.ValidatorSet())
-		require.NoError(t, limited.AddValidator(activeValidatorWithIndex(9), 32_000_000_000))
+		require.NoError(t, addValidator(limited, activeValidatorWithIndex(9), 32_000_000_000))
 		return limited
 	}
 	assertHidden := func(t *testing.T, copied *CachingBeaconState) {
@@ -118,7 +118,7 @@ func TestPubkeyIndexLimitSurvivesCopy(t *testing.T) {
 		got, ok := copied.ValidatorIndexByPubkey(activeValidatorWithIndex(9).PublicKey())
 		require.True(t, ok)
 		require.Equal(t, uint64(3), got)
-		require.NoError(t, copied.AddValidator(activeValidatorWithIndex(5), 32_000_000_000))
+		require.NoError(t, addValidator(copied, activeValidatorWithIndex(5), 32_000_000_000))
 		got, ok = copied.ValidatorIndexByPubkey(activeValidatorWithIndex(5).PublicKey())
 		require.True(t, ok)
 		require.Equal(t, uint64(4), got)
@@ -154,7 +154,7 @@ func TestPubkeyIndexSurvivesFuluToGloasUpgrade(t *testing.T) {
 	beaconState := New(&cfg)
 	beaconState.SetVersion(clparams.FuluVersion)
 	for i := uint64(1); i <= cfg.SlotsPerEpoch; i++ {
-		require.NoError(t, beaconState.AddValidator(activeValidatorWithIndex(i), 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, activeValidatorWithIndex(i), 32_000_000_000))
 	}
 	require.NoError(t, beaconState.InitBeaconState())
 
@@ -168,9 +168,9 @@ func TestGloasBuilderOnboardingUsesBaseAndDeltaPubkeyIndex(t *testing.T) {
 	clparams.ApplyMinimalPreset(&cfg)
 	beaconState := New(&cfg)
 	beaconState.SetVersion(clparams.GloasVersion)
-	require.NoError(t, beaconState.AddValidator(activeValidatorWithIndex(1), 32_000_000_000))
+	require.NoError(t, addValidator(beaconState, activeValidatorWithIndex(1), 32_000_000_000))
 	require.NoError(t, beaconState.InitBeaconState())
-	require.NoError(t, beaconState.AddValidator(activeValidatorWithIndex(2), 32_000_000_000))
+	require.NoError(t, addValidator(beaconState, activeValidatorWithIndex(2), 32_000_000_000))
 
 	credentials := common.Hash{byte(cfg.BuilderWithdrawalPrefix)}
 	pendingDeposits := solid.NewPendingDepositList(&cfg)
@@ -213,7 +213,7 @@ func TestPubkeyIndexRandomOperations(t *testing.T) {
 		beaconState := New(&cfg)
 		beaconState.SetVersion(clparams.AltairVersion)
 		for range count {
-			require.NoError(t, beaconState.AddValidator(newValidator(), 32_000_000_000))
+			require.NoError(t, addValidator(beaconState, newValidator(), 32_000_000_000))
 		}
 		require.NoError(t, beaconState.InitBeaconState())
 		return beaconState
@@ -224,9 +224,10 @@ func TestPubkeyIndexRandomOperations(t *testing.T) {
 		target := random.Intn(len(states))
 		switch random.Intn(10) {
 		case 0:
-			require.NoError(t, states[target].AddValidator(newValidator(), 32_000_000_000))
+			require.NoError(t, addValidator(states[target], newValidator(), 32_000_000_000))
 		case 1:
 			states[target].AppendValidator(newValidator())
+			resetListsToValidatorCount(states[target])
 		case 2:
 			source := random.Intn(len(states))
 			if source == target {
@@ -235,8 +236,10 @@ func TestPubkeyIndexRandomOperations(t *testing.T) {
 			require.NoError(t, states[source].CopyInto(states[target]))
 		case 3:
 			states[target].SetValidators(newValidatorSet(2))
+			resetListsToValidatorCount(states[target])
 		case 4:
 			states[target].SetValidatorSet(newValidatorSet(3))
+			resetListsToValidatorCount(states[target])
 		case 5:
 			if states[target].ValidatorLength() > 0 {
 				states[target].SetValidatorAtIndex(random.Intn(states[target].ValidatorLength()), newValidator())
@@ -293,7 +296,7 @@ func TestPubkeyIndexSharedBaseConcurrentMutation(t *testing.T) {
 		})
 	}
 	for offset := range uint64(90) {
-		require.NoError(t, source.AddValidator(collidingValidator(offset/2+10, byte(offset%2)), 32_000_000_000))
+		require.NoError(t, addValidator(source, collidingValidator(offset/2+10, byte(offset%2)), 32_000_000_000))
 	}
 	require.NoError(t, source.InitBeaconState())
 	require.NoError(t, source.DecodeSSZ(encoded, int(source.Version())))
@@ -330,7 +333,7 @@ func stateWithValidators(t *testing.T, indices ...uint64) *CachingBeaconState {
 	beaconState := New(&clparams.MainnetBeaconConfig)
 	beaconState.SetVersion(clparams.AltairVersion)
 	for _, index := range indices {
-		require.NoError(t, beaconState.AddValidator(activeValidatorWithIndex(index), 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, activeValidatorWithIndex(index), 32_000_000_000))
 	}
 	require.NoError(t, beaconState.InitBeaconState())
 	return beaconState
@@ -442,7 +445,7 @@ func stateOf(t *testing.T, validators ...solid.Validator) *CachingBeaconState {
 	beaconState := New(&clparams.MainnetBeaconConfig)
 	beaconState.SetVersion(clparams.AltairVersion)
 	for _, validator := range validators {
-		require.NoError(t, beaconState.AddValidator(validator, 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, validator, 32_000_000_000))
 	}
 	require.NoError(t, beaconState.InitBeaconState())
 	return beaconState
@@ -483,14 +486,14 @@ func TestPubkeyIndexCollidedKeyPastLimitIsHidden(t *testing.T) {
 	requireIndex(t, beaconState, a, 0)
 	requireMiss(t, beaconState, b.PublicKey())
 
-	require.NoError(t, beaconState.AddValidator(b, 32_000_000_000))
+	require.NoError(t, addValidator(beaconState, b, 32_000_000_000))
 	requireIndex(t, beaconState, b, 1)
 }
 
 func TestPubkeyIndexDeltaKeyCollidingWithBase(t *testing.T) {
 	a, b := activeValidatorWithIndex(0), collidingValidator(0, 1)
 	beaconState := stateOf(t, a)
-	require.NoError(t, beaconState.AddValidator(b, 32_000_000_000))
+	require.NoError(t, addValidator(beaconState, b, 32_000_000_000))
 	requireIndex(t, beaconState, a, 0)
 	requireIndex(t, beaconState, b, 1)
 
@@ -620,7 +623,7 @@ func TestPubkeyIndexAliasMutationFailsClosed(t *testing.T) {
 	})
 	t.Run("delta", func(t *testing.T) {
 		beaconState := stateOf(t, a)
-		require.NoError(t, beaconState.AddValidator(b, 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, b, 32_000_000_000))
 		beaconState.ValidatorSet().Set(1, c)
 		requireMiss(t, beaconState, b.PublicKey())
 		requireIndex(t, beaconState, a, 0)
@@ -637,7 +640,7 @@ func TestPubkeyIndexAliasMutationFailsClosed(t *testing.T) {
 	})
 	t.Run("clear", func(t *testing.T) {
 		beaconState := stateOf(t, a)
-		require.NoError(t, beaconState.AddValidator(b, 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, b, 32_000_000_000))
 		beaconState.ValidatorSet().Clear()
 		requireMiss(t, beaconState, a.PublicKey())
 		requireMiss(t, beaconState, b.PublicKey())
