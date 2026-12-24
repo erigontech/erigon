@@ -145,7 +145,7 @@ func caplinPruneSidecars(ctx *cli.Command, networkID uint64, allBlocks bool) (cl
 	return clparams.CaplinFloor{Slot: slot}, nil
 }
 
-func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64) {
+func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, sidecars clparams.CaplinFloor) {
 	var set []string
 	for _, name := range []string{
 		CaplinArchiveBlocksFlag.Name, CaplinArchiveStatesFlag.Name, CaplinArchiveBlobsFlag.Name, CaplinArchiveBlobsFromSlotFlag.Name,
@@ -156,11 +156,23 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64) {
 		}
 	}
 	if len(set) > 0 {
-		warning := " are deprecated and go away in the next release; "
+		warning := " are deprecated and go away in the next release"
 		if len(set) == 1 {
-			warning = " is deprecated and goes away in the next release; "
+			warning = " is deprecated and goes away in the next release"
 		}
-		log.Warn(strings.Join(set, ", ") + warning + caplinNewRetentionForm(ctx, networkID))
+		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!sidecars.Archive || sidecars.FromSlot() > 0)
+		if !caplinPruneFlagsSet(ctx) {
+			warning += "; " + caplinNewRetentionForm(ctx, networkID)
+			if wouldDelete {
+				warning += "; --caplin.blobs-no-pruning has no new form"
+			}
+		} else if ctx.IsSet(CaplinDisableBlobPruningFlag.Name) {
+			warning += "; it has no new form"
+		}
+		if wouldDelete {
+			warning += ": without it, blob sidecars older than the retention are deleted"
+		}
+		log.Warn(strings.Join(set, ", ") + warning)
 	}
 }
 
@@ -169,20 +181,14 @@ func caplinNewRetentionForm(ctx *cli.Command, networkID uint64) string {
 	if err != nil {
 		beaconCfg = &clparams.MainnetBeaconConfig
 	}
-	window := caplinSidecarWindow(beaconCfg)
+	columnWindow := beaconCfg.SlotsPerEpoch * beaconCfg.MinEpochsForDataColumnSidecarsRequests
 	blobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
 	fromSlot := ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)
 	states := ctx.Bool(CaplinArchiveStatesFlag.Name)
 	columns := ctx.Uint64(CaplinColumnKeepSlotsFlag.Name)
 	var slots uint64
-	if !blobs {
-		slots = columns
-		if ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) {
-			slots = max(slots, window)
-		}
-		if slots < window {
-			slots = 0
-		}
+	if !blobs && (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || columns > 0 && columns >= columnWindow) {
+		slots = max(columns, caplinSidecarWindow(beaconCfg))
 	}
 
 	var forms []string
@@ -209,13 +215,10 @@ func caplinNewRetentionForm(ctx *cli.Command, networkID uint64) string {
 		message = "use " + strings.Join(forms, " ")
 	}
 	switch {
-	case blobs && columns > window:
+	case blobs && columns > columnWindow:
 		message += "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"
 	case columns > 0 && slots > 0:
 		message += "; --caplin.prune.sidecars also takes all data columns and stores whole blobs"
-	}
-	if ctx.Bool(CaplinDisableBlobPruningFlag.Name) && !(blobs && fromSlot == 0) {
-		message += "; --caplin.blobs-no-pruning has no new form: without it, blob sidecars older than the retention are deleted"
 	}
 	return message
 }

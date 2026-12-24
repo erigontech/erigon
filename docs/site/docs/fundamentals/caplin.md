@@ -24,9 +24,9 @@ Four flags set what Caplin keeps. Without them Caplin keeps the serving windows 
 
 | Flag | Values | Meaning |
 |------|--------|---------|
-| `--caplin.prune.mode` | `archive`, `pruned`, `minimal` (default) | `archive` keeps all blocks, states and sidecars. `pruned` is `minimal` plus the other three flags |
+| `--caplin.prune.mode` | `archive`, `pruned`, `minimal` (default) | `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `pruned` applies the other three flags to `minimal`. |
 | `--caplin.prune.distance` | `keep-all` | Keeps beacon blocks since genesis. A number of blocks is not available yet |
-| `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | Keeps blob and data column sidecars for this many slots behind the head, from this slot, or all of them |
+| `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | A slot count keeps whole blobs and data column sidecars for that many slots behind the head. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both keep data column sidecars only for the serving window. |
 | `--caplin.prune.states` | `0` (default), `keep-all` | Keeps historical beacon states |
 
 * One of the last three flags without `--caplin.prune.mode` means `pruned`. With `archive` or `minimal` it is an error.
@@ -44,7 +44,7 @@ The older retention flags still work, print a deprecation warning and will be re
 | `--caplin.states-archive` | `--caplin.prune.distance=keep-all --caplin.prune.states=keep-all` |
 | `--caplin.blobs-archive` | `--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all`; together with `--caplin.states-archive`: `--caplin.prune.mode=archive` |
 | `--caplin.blobs-archive-from-slot=N` | `--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:N`; `N=0` is the same as `--caplin.blobs-archive` |
-| `--caplin.columns-keep-slots=K` | `--caplin.prune.sidecars=K`, plus `--caplin.prune.distance=keep-all` when `K` is above the block window; no flag when `K` is below the sidecar window. Unlike the old flag, this takes all data columns and keeps whole blobs |
+| `--caplin.columns-keep-slots=K` | If `K` is below the column serving window, omit the flag. Otherwise use `--caplin.prune.sidecars=N`, where `N` is the larger of `K` and the chain's sidecar window. Add `--caplin.prune.distance=keep-all` if `N` exceeds the block window. This takes all data columns and keeps whole blobs. The new flags cannot combine a blob archive with a longer column window. |
 | `--caplin.blobs-immediate-backfill` | `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) |
 | `--caplin.blobs-no-pruning` | none. Without it, blob sidecars older than the retention are deleted |
 

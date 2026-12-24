@@ -1095,7 +1095,7 @@ var (
 	}
 	CaplinPruneModeFlag = cli.StringFlag{
 		Name:  "caplin.prune.mode",
-		Usage: "what Caplin keeps: archive (all blocks, states and sidecars), minimal (the chain's serving windows, the default) or pruned (minimal plus the other --caplin.prune.* flags)",
+		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal (default) keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal.",
 	}
 	CaplinPruneDistanceFlag = cli.StringFlag{
 		Name:  "caplin.prune.distance",
@@ -1103,7 +1103,7 @@ var (
 	}
 	CaplinPruneSidecarsFlag = cli.StringFlag{
 		Name:  "caplin.prune.sidecars",
-		Usage: "blob and data column sidecars to keep: a number of slots not below the chain's sidecar window, from:<slot> or keep-all (the last two need --caplin.prune.distance=keep-all); any value makes Caplin take all data columns and store whole blobs",
+		Usage: "A slot count keeps blobs and data column sidecars for that many slots. The minimum is one serving window. Caplin backfills only one window for a slot count. from:<slot> keeps blobs from that slot. keep-all keeps all blobs. Both need --caplin.prune.distance=keep-all and keep data column sidecars only for the serving window. Any value makes Caplin take all data columns and store whole blobs.",
 	}
 	CaplinPruneStatesFlag = cli.StringFlag{
 		Name:  "caplin.prune.states",
@@ -1978,7 +1978,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 			log.Warn("Caplin's immediate blob backfilling is disabled when engine API is enabled")
 		}
 	}
-	warnDeprecatedCaplinRetentionFlags(ctx, cfg.NetworkID)
+	warnDeprecatedCaplinRetentionFlags(ctx, cfg.NetworkID, cfg.CaplinConfig.Retention.Sidecars)
 
 	cfg.CaplinConfig.ImmediateBlobsBackfilling = ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
 	for i, endpoint := range ctx.StringSlice(CaplinBlobsBackfillEndpointFlag.Name) {

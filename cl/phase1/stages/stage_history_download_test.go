@@ -20,14 +20,18 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/network"
+	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -104,6 +108,47 @@ func TestBlobHistoryDownloaderStartsForASidecarDistance(t *testing.T) {
 			require.Equal(t, tc.wantStart, cfg.blobDownloader.Running())
 		})
 	}
+}
+
+type blobBackfillBlockReader struct {
+	freezeblocks.BeaconSnapshotReader
+	slots []uint64
+}
+
+func (r *blobBackfillBlockReader) ReadBeaconBlockBodyBySlot(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	r.slots = append(r.slots, slot)
+	return nil, nil
+}
+
+func TestClStagesCfgBackfillsOneWindowForSidecarDistance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const head = uint64(100)
+		beacon := clparams.MainnetBeaconConfig
+		beacon.DenebForkEpoch = 0
+		beacon.MinEpochsForBlobSidecarsRequests = 1
+		beacon.MinEpochsForDataColumnSidecarsRequests = 1
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-head*beacon.SecondsPerSlot, common.Hash{}, &beacon)
+		client := rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, &beacon, clock)
+		store := &forkchoice.ForkChoiceStore{}
+		store.SetSynced(true)
+		db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+		dirs := datadir.New(t.TempDir())
+		snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &beacon, dirs, log.New())
+		t.Cleanup(snapshots.Close)
+		reader := &blobBackfillBlockReader{}
+		var caplin clparams.CaplinConfig
+		caplin.Retention.Sidecars.Slot = 48
+		cfg := ClStagesCfg(t.Context(), client, nil, clock, &beacon, nil, nil, store, db, snapshots, reader,
+			dirs, caplin, nil, nil, nil, nil, nil)
+		t.Cleanup(func() { require.NoError(t, cfg.Close()) })
+
+		cfg.blobDownloader.SetHeadSlot(head)
+		cfg.blobDownloader.Start()
+		synctest.Wait()
+
+		require.NotEmpty(t, reader.slots)
+		require.Equal(t, beacon.BlobSidecarServeRangeStartSlot(head), slices.Min(reader.slots))
+	})
 }
 
 func TestBlobBackfillStartsAtCurrentHeadWhenAheadOfCheckpoint(t *testing.T) {
@@ -571,18 +616,19 @@ func TestHistoryDownloadFetchesOneWindowOfBlocksForSidecarDistance(t *testing.T)
 	for _, tc := range []struct {
 		name                     string
 		blobEpochs, columnEpochs uint64
-		fuluEpoch                uint64
+		denebEpoch, fuluEpoch    uint64
 		distance, wantFloor      uint64
 	}{
-		{"equal to one window", 1, 1, 0, 32, 64},
-		{"above one window", 1, 1, 0, 90, 64},
-		{"longer blob window", 2, 1, 0, 90, 32},
-		{"longer column window", 1, 2, 0, 90, 64},
-		{"before Fulu", 1, 1, 1_000_000, 90, 64},
+		{"equal to one window", 1, 1, 0, 0, 32, 64},
+		{"above one window", 1, 1, 0, 0, 90, 64},
+		{"longer blob window", 2, 1, 0, 0, 90, 32},
+		{"longer column window", 1, 2, 0, 0, 90, 64},
+		{"before Fulu", 1, 1, 0, 1_000_000, 90, 64},
+		{"before Deneb", 1, 1, 4, 1_000_000, 90, start},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
-			cfg.DenebForkEpoch, cfg.FuluForkEpoch = 0, tc.fuluEpoch
+			cfg.DenebForkEpoch, cfg.FuluForkEpoch = tc.denebEpoch, tc.fuluEpoch
 			cfg.MinEpochsForBlobSidecarsRequests = tc.blobEpochs
 			cfg.MinEpochsForDataColumnSidecarsRequests = tc.columnEpochs
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)

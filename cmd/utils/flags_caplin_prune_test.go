@@ -180,7 +180,9 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		blocksForm          = "use --caplin.prune.distance=keep-all"
 		sidecarsAll         = "--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all"
 		columnsCost         = "; --caplin.prune.sidecars also takes all data columns and stores whole blobs"
-		noPruningHasNoForm  = "; --caplin.blobs-no-pruning has no new form: without it, blob sidecars older than the retention are deleted"
+		pruningEffect       = ": without it, blob sidecars older than the retention are deleted"
+		noPruningHasNoForm  = "; --caplin.blobs-no-pruning has no new form" + pruningEffect
+		withPruneFlags      = "--caplin.blobs-no-pruning" + singular + "it has no new form"
 		columnsBeyondWindow = "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"
 	)
 	for _, tc := range []struct {
@@ -215,6 +217,8 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		},
 		{"--caplin.blobs-immediate-backfill", "--caplin.blobs-immediate-backfill" + singular + "use --caplin.prune.sidecars=131072"},
 		{"--caplin.blobs-no-pruning", "--caplin.blobs-no-pruning" + singular + "use no new flag" + noPruningHasNoForm},
+		{"--caplin.prune.mode=archive --caplin.blobs-no-pruning", withPruneFlags},
+		{"--caplin.prune.sidecars=131072 --caplin.blobs-no-pruning", withPruneFlags + pruningEffect},
 		{"--caplin.blobs-archive --caplin.blobs-no-pruning", "--caplin.blobs-archive, --caplin.blobs-no-pruning" + plural + "use " + sidecarsAll},
 		{"--caplin.use-engine-api --caplin.blocks-archive", "--caplin.blocks-archive" + singular + blocksForm},
 	} {
@@ -250,6 +254,17 @@ func TestCaplinPrintedNewFormGivesTheRetentionOfTheOldFlags(t *testing.T) {
 func TestCaplinImmediateBackfillWarningUsesTheWindowOfTheChain(t *testing.T) {
 	_, logs := parseCaplin(t, chainspec.GnosisChainID, "--caplin.blobs-immediate-backfill")
 	require.Contains(t, logs, "--caplin.prune.sidecars=262144")
+}
+
+func TestCaplinColumnWarningWithShorterColumnWindow(t *testing.T) {
+	custom := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(custom, []byte("MIN_EPOCHS_FOR_BLOB_SIDECARS_REQUESTS: 10\nMIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 5\n"), 0o644))
+
+	_, logs := parseCaplin(t, chainspec.MainnetChainID, "--caplin.custom-config="+custom, "--caplin.columns-keep-slots=200")
+	require.Contains(t, logs, "use --caplin.prune.sidecars=320")
+
+	_, logs = parseCaplin(t, chainspec.MainnetChainID, "--caplin.custom-config="+custom, "--caplin.columns-keep-slots=200", "--caplin.blobs-archive")
+	require.Contains(t, logs, "--caplin.columns-keep-slots has no new form with a blob archive")
 }
 
 func TestCaplinSnapshotGenerationFlagHasNoDeprecationWarning(t *testing.T) {
