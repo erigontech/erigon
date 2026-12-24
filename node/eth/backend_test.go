@@ -8,11 +8,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common"
@@ -31,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -58,20 +61,28 @@ func TestShutterBlockStateUsesExecutionProgress(t *testing.T) {
 	require.Equal(t, shutter.BlockState{BlockNum: 40, StateVersionID: 1}, state)
 }
 
-func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
+func newStackWithTmpFile(t *testing.T) *node.Node {
+	t.Helper()
 	dirs := datadir.Open(t.TempDir())
 	dirs.Tmp = filepath.Join(dirs.DataDir, "file")
 	require.NoError(t, os.WriteFile(dirs.Tmp, nil, 0o600))
 	stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: dirs}, log.New())
 	require.NoError(t, err)
-	defer stack.Close()
+	t.Cleanup(func() { require.NoError(t, stack.Close()) })
+	return stack
+}
+
+func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
+	stack := newStackWithTmpFile(t)
+	dirs := stack.Config().Dirs
 
 	cfg := ethconfig.Config{InternalCL: true}
 	cfg.CaplinConfig.CustomConfigPath = "../../cl/clparams/testdata/pq.yaml"
 	cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(dirs.DataDir, "genesis.ssz")
-	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
 	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
 	require.NoDirExists(t, dirs.Chaindata)
+	require.NoDirExists(t, dirs.CaplinIndexing)
 
 	cfg.InternalCL = false
 	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
@@ -91,6 +102,7 @@ func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
 	require.NoError(t, err)
 	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
 	require.ErrorContains(t, err, "clean tmp dir")
+	require.DirExists(t, dirs.CaplinIndexing)
 	require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, pq, 0o600))
 	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
 	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
@@ -102,6 +114,120 @@ func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
 	err = caplin1.RunCaplinService(t.Context(), nil, cfg.CaplinConfig, dirs, nil, nil, nil, nil)
 	require.ErrorContains(t, err, "could not read provided genesis state file")
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestNewCaplinRetention(t *testing.T) {
+	minimal := clparams.CaplinRetention{}
+	archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	bounded := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 100}}
+	const (
+		minimalFlag = "--caplin.prune.mode=minimal"
+		archiveFlag = "--caplin.prune.mode=archive"
+	)
+	for _, tc := range []struct {
+		name          string
+		stored, asked *clparams.CaplinRetention
+		want          clparams.CaplinRetention
+		snapgen       bool
+		refused       bool
+	}{
+		{name: "first start without flags", want: minimal},
+		{name: "first start with flags", asked: &archive, want: archive},
+		{name: "no flags", stored: &archive, want: archive},
+		{name: "stored bounded archive with snapgen", stored: &bounded, want: bounded, snapgen: true},
+		{name: "stored bounded archive without snapgen", stored: &bounded, want: bounded},
+		{name: "same flags", stored: &archive, asked: &archive, want: archive},
+		{name: "keep less", stored: &archive, asked: &minimal, want: minimal},
+		{name: "keep more", stored: &minimal, asked: &archive, want: minimal, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stack := newStackWithTmpFile(t)
+			dirs := stack.Config().Dirs
+			if tc.stored != nil {
+				db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+				require.NoError(t, err)
+				err = db.Update(t.Context(), func(tx kv.RwTx) error {
+					return beacon_indicies.WriteCaplinRetention(tx, *tc.stored)
+				})
+				db.Close()
+				require.NoError(t, err)
+			}
+
+			cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+			cfg.CaplinConfig.SnapshotGenerationEnabled = tc.snapgen
+			if tc.asked != nil {
+				cfg.CaplinConfig.RetentionSet = true
+				cfg.CaplinConfig.Retention = *tc.asked
+			}
+			var logs strings.Builder
+			logger := log.New()
+			logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+			_, err := New(t.Context(), stack, &cfg, nil, logger, nil)
+			require.NoDirExists(t, dirs.Chaindata)
+			switch {
+			case tc.snapgen:
+				require.ErrorContains(t, err, "--caplin.snapgen")
+				require.ErrorContains(t, err, "--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:100")
+				require.ErrorContains(t, err, "blob snapshots are built contiguously from Deneb")
+			case tc.refused:
+				require.ErrorContains(t, err, "stored "+minimalFlag)
+				require.ErrorContains(t, err, "requested "+archiveFlag)
+				require.ErrorContains(t, err, "stop the node")
+				require.ErrorContains(t, err, "erigon seg reset")
+				require.ErrorContains(t, err, "delete "+filepath.Join(dirs.DataDir, "caplin"))
+				require.ErrorContains(t, err, "start with the new flags")
+			default:
+				require.ErrorContains(t, err, "clean tmp dir")
+				require.Equal(t, tc.want, cfg.CaplinConfig.Retention)
+			}
+			output := logs.String()
+			switch {
+			case tc.stored != nil && tc.asked == nil:
+				require.Equal(t, 1, strings.Count(output, "\n"))
+				require.Contains(t, output, "lvl=info")
+				require.Contains(t, output, tc.stored.Flags())
+			case tc.stored != nil && !tc.refused && *tc.stored != tc.want:
+				require.Equal(t, 1, strings.Count(output, "\n"))
+				require.Contains(t, output, "lvl=warn")
+				require.Contains(t, output, `old="`+archiveFlag+`"`)
+				require.Contains(t, output, `new="`+minimalFlag+`"`)
+			default:
+				require.Empty(t, output)
+			}
+
+			require.DirExists(t, dirs.CaplinIndexing)
+			db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+			require.NoError(t, err)
+			defer db.Close()
+			tx, err := db.BeginRo(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			got, err := beacon_indicies.ReadCaplinRetention(tx)
+			require.NoError(t, err)
+			require.Equal(t, &tc.want, got)
+		})
+	}
+}
+
+func TestNewSkipsCaplinRetention(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		networkID             uint64
+		internalCL, engineAPI bool
+	}{
+		{name: "external CL", networkID: chainspec.MainnetChainID},
+		{name: "engine API", networkID: chainspec.MainnetChainID, internalCL: true, engineAPI: true},
+		{name: "unsupported network", internalCL: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stack := newStackWithTmpFile(t)
+			cfg := ethconfig.Config{NetworkID: tc.networkID, InternalCL: tc.internalCL}
+			cfg.CaplinConfig.EnableEngineAPI = tc.engineAPI
+			_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
+			require.ErrorContains(t, err, "clean tmp dir")
+			require.NoDirExists(t, stack.Config().Dirs.CaplinIndexing)
+		})
+	}
 }
 
 func TestRemoveContents(t *testing.T) {

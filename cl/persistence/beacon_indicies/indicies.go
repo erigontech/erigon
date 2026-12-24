@@ -18,6 +18,8 @@ package beacon_indicies
 
 import (
 	"bytes"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -82,6 +84,31 @@ func ReadHighestCustodyGroupCount(tx kv.Tx) (uint64, error) {
 		return 0, nil
 	}
 	return base_encoding.Decode64FromBytes4(val), nil
+}
+
+var caplinRetentionKey = []byte("CaplinRetention")
+
+func WriteCaplinRetention(tx kv.RwTx, retention clparams.CaplinRetention) error {
+	value, err := json.Marshal(retention)
+	if err != nil {
+		return err
+	}
+	return tx.Put(kv.DatabaseInfo, caplinRetentionKey, value)
+}
+
+func ReadCaplinRetention(tx kv.Tx) (*clparams.CaplinRetention, error) {
+	value, err := tx.GetOne(kv.DatabaseInfo, caplinRetentionKey)
+	if err != nil || value == nil {
+		return nil, err
+	}
+	var retention *clparams.CaplinRetention
+	if err := json.Unmarshal(value, &retention, json.RejectUnknownMembers(true)); err != nil {
+		return nil, err
+	}
+	if retention == nil {
+		return nil, errors.New("stored Caplin retention is null")
+	}
+	return retention, nil
 }
 
 var custodyRaiseSlotKey = []byte("CustodyRaiseSlot")

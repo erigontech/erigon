@@ -826,6 +826,51 @@ func TestSnapshotBlobsFromSlotIgnoresCutoffUnderCustomConfig(t *testing.T) {
 	require.Zero(t, CaplinConfig{Retention: retention, CustomGenesisStatePath: "genesis.ssz"}.SnapshotBlobsFromSlot())
 }
 
+func TestCaplinRetentionMayChangeTo(t *testing.T) {
+	minimal := CaplinRetention{}
+	blocks := CaplinRetention{Blocks: true}
+	states := CaplinRetention{Blocks: true, States: true}
+	distance := func(slots uint64) CaplinRetention {
+		return CaplinRetention{Blocks: true, Sidecars: CaplinFloor{Slot: slots}}
+	}
+	from := func(slot uint64) CaplinRetention {
+		return CaplinRetention{Blocks: true, Sidecars: CaplinFloor{Archive: true, Slot: slot}}
+	}
+	for _, tc := range []struct {
+		name          string
+		stored, asked CaplinRetention
+		allowed       bool
+	}{
+		{"same minimal", minimal, minimal, true},
+		{"add blocks", minimal, blocks, false},
+		{"drop blocks", blocks, minimal, true},
+		{"add states", blocks, states, false},
+		{"drop states", states, blocks, true},
+		{"trade states for sidecars", states, from(0), false},
+		{"trade sidecars for states", from(0), states, false},
+		{"window to distance", blocks, distance(10), false},
+		{"distance to window", distance(10), blocks, true},
+		{"window to fixed", blocks, from(10), false},
+		{"fixed to window", from(10), blocks, true},
+		{"same distance", distance(10), distance(10), true},
+		{"shorter distance", distance(10), distance(9), true},
+		{"longer distance", distance(10), distance(11), false},
+		{"same slot", from(10), from(10), true},
+		{"later slot", from(10), from(11), true},
+		{"earlier slot", from(10), from(9), false},
+		{"all to fixed", from(0), from(1), true},
+		{"fixed to all", from(1), from(0), false},
+		{"all to distance", from(0), distance(10), true},
+		{"distance to all", distance(10), from(0), false},
+		{"fixed to distance", from(10), distance(9), false},
+		{"distance to fixed", distance(10), from(11), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.allowed, tc.stored.MayChangeTo(tc.asked))
+		})
+	}
+}
+
 func TestSidecarDistanceFloors(t *testing.T) {
 	const head = uint64(1_000_017)
 	forked := MainnetBeaconConfig

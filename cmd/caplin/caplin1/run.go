@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -147,6 +148,48 @@ func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
 		WithTableCfg(func(defaultBuckets kv.TableCfg) kv.TableCfg { // TODO: move Caplin tables to own tables cofig
 			return kv.ChaindataTablesCfg
 		}).Open(ctx)
+}
+
+func ResolveCaplinRetention(ctx context.Context, indexPath string, config *clparams.CaplinConfig, logger log.Logger) error {
+	db, err := OpenCaplinIndexDb(ctx, indexPath)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.BeginRw(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stored, err := beacon_indicies.ReadCaplinRetention(tx)
+	if err != nil {
+		return err
+	}
+	if stored != nil {
+		if !config.RetentionSet {
+			config.Retention = *stored
+			logger.Info("Using stored Caplin retention", "flags", config.Retention.Flags())
+			return nil
+		}
+		if *stored == config.Retention {
+			return nil
+		}
+		if !stored.MayChangeTo(config.Retention) {
+			return fmt.Errorf("cannot change Caplin retention (stored %s, requested %s). To reset, stop the node, run erigon seg reset, delete %s and start with the new flags",
+				stored.Flags(), config.Retention.Flags(), filepath.Dir(indexPath))
+		}
+	}
+	if err := beacon_indicies.WriteCaplinRetention(tx, config.Retention); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if stored != nil {
+		logger.Warn("Reduced Caplin retention", "old", stored.Flags(), "new", config.Retention.Flags())
+	}
+	return nil
 }
 
 // upgradeGenesisState applies sequential fork upgrades to bring a genesis state from

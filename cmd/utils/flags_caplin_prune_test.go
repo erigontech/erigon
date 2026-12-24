@@ -106,10 +106,28 @@ func TestCaplinPruneFlagsSetRetention(t *testing.T) {
 				tc.network = chainspec.MainnetChainID
 			}
 			got, logs := parseCaplin(t, tc.network, strings.Fields(tc.args)...)
+			require.Equal(t, tc.args != "", got.RetentionSet)
 			require.Equal(t, tc.want, got.Retention)
+			flags := strings.Fields(got.Retention.Flags())
+			if got.CustomConfigPath != "" {
+				flags = append(flags, "--caplin.custom-config="+got.CustomConfigPath)
+			}
+			reparsed, _ := parseCaplin(t, tc.network, flags...)
+			require.Equal(t, tc.want, reparsed.Retention)
 			require.Empty(t, deprecationLines(logs))
 		})
 	}
+}
+
+func TestCaplinLegacyRetentionSet(t *testing.T) {
+	for _, arg := range []string{
+		"--caplin.blocks-archive=false", "--caplin.states-archive", "--caplin.blobs-archive", "--caplin.blobs-archive-from-slot=0",
+	} {
+		cfg, _ := parseCaplin(t, chainspec.MainnetChainID, arg)
+		require.True(t, cfg.RetentionSet, arg)
+	}
+	cfg, _ := parseCaplin(t, chainspec.MainnetChainID, "--caplin.blobs-no-pruning", "--caplin.blobs-immediate-backfill", "--caplin.columns-keep-slots=1", "--caplin.snapgen")
+	require.False(t, cfg.RetentionSet)
 }
 
 func TestCaplinPruneFlagsRejectInvalidSets(t *testing.T) {

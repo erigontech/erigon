@@ -20,11 +20,13 @@ Caplin is enabled by default, at which point an external consensus layer is no l
 
 ## Retention
 
-Four flags set what Caplin keeps. Without them Caplin keeps the serving windows of the chain (`minimal`).
+Embedded Caplin stores its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`. If you omit retention flags on the first start, Caplin stores `minimal` even if older data exists. On later starts without retention flags, it uses the stored setting. Standalone Caplin and nodes that use `--caplin.use-engine-api` ignore this setting.
+
+Caplin saves changes that keep less history. Erigon refuses to start if the new setting keeps more blocks, states or sidecars. It also refuses a switch between a sidecar distance and a fixed slot above zero. To make either change, stop the node. Run `erigon seg reset` for this data directory and chain. Delete `<datadir>/caplin`, then start with the new flags.
 
 | Flag | Values | Meaning |
 |------|--------|---------|
-| `--caplin.prune.mode` | `archive`, `pruned`, `minimal` (default) | `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `pruned` applies the other three flags to `minimal`. |
+| `--caplin.prune.mode` | `archive`, `pruned`, `minimal` | `minimal` keeps the serving windows of the chain. `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `pruned` applies the other three flags to `minimal`. |
 | `--caplin.prune.distance` | `keep-all` | Keeps beacon blocks since genesis. A number of blocks is not available yet |
 | `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | A slot count keeps whole blobs and data column sidecars for that many slots behind the head. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both keep data column sidecars only for the serving window. |
 | `--caplin.prune.states` | `0` (default), `keep-all` | Keeps historical beacon states |
@@ -35,6 +37,7 @@ Four flags set what Caplin keeps. Without them Caplin keeps the serving windows 
 * Any `--caplin.prune.sidecars` value makes Caplin take all data columns and keep whole blobs from the sidecar floor, which costs more network traffic and disk.
 * With `--caplin.prune.sidecars=<slots>`, Caplin backfills one serving window and downloads no blob snapshots. Peers only have to serve that window. A larger slot count keeps sidecars longer as the head advances. It does not fetch older sidecars on startup. For this backfill, Caplin downloads beacon blocks back to the start of that window.
 * You cannot combine any `--caplin.prune.*` flag with `--caplin.blocks-archive`, `--caplin.states-archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.columns-keep-slots` or `--caplin.blobs-immediate-backfill`. You can still use `--caplin.blobs-no-pruning`. With `--caplin.use-engine-api`, Caplin ignores the prune flags.
+* `--caplin.blobs-no-pruning`, `--caplin.blobs-immediate-backfill` and `--caplin.columns-keep-slots` apply only to the current run. They do not change the stored setting.
 
 The older retention flags still work, print a deprecation warning and will be removed in the next release:
 
@@ -53,7 +56,7 @@ The older flags:
 * `--caplin.states-archive`: Enables the storage and retrieval of historical state data, allowing access to past states of the blockchain for debugging, analytics, or other use cases.
 * `--caplin.blocks-archive`: Enables the storage of historical block data, making it possible to query or analyze full block history.
 * `--caplin.blobs-archive`: Enables the storage of historical blobs, ensuring access to additional off-chain data that might be required for specific applications.
-* `--caplin.blobs-archive-from-slot <slot>`: Bounds the blob archive to this beacon slot and later, for rollup nodes (Arbitrum Nitro, OP) that started from a snapshot and need blobs only from that point. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The spec serving window (about 18 days) is always kept, even when the slot is newer. On first sync only blob snapshots that reach the slot or that window are downloaded; with `--caplin.custom-config` or `--caplin.custom-genesis` every blob snapshot is downloaded and the older ones are pruned afterwards. The newest blob snapshot is always kept. A rollup derives the slot from an L1 block timestamp as `(timestamp - genesis_time) / 12`. Raising it later drops the older blob snapshots; lowering it does not fetch them again. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not fetch dropped history: backfill stops at `FrozenBlobs` and `SyncSnapshots` is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable.
+* `--caplin.blobs-archive-from-slot <slot>` keeps blobs from this beacon slot onward. It also keeps all beacon blocks. Caplin always keeps the serving window (about 18 days), even if the slot is newer. On first sync it downloads only blob snapshots that reach the slot or that window. With `--caplin.custom-config` or `--caplin.custom-genesis`, it downloads every blob snapshot and then prunes older ones. It always keeps the newest blob snapshot. On Ethereum, a rollup can compute the slot from an L1 block timestamp as `(timestamp - genesis_time) / 12`. Raising the slot drops older blob snapshots. Omitting all retention flags keeps the stored slot. To lower the slot or switch to a full blob archive, follow the reset steps above.
 
 If the `CaplinBlobSidecars` integrity check reports a broken range on a snapshotter, stop the node and run `capcli blob-snapshots-repair --datadir=<datadir> --chain=<chain> --endpoint=<url> --from-slot=<slot> --to-slot=<slot>`. Use whole frozen blob segments. The end slot is exclusive. If the command is killed or reports a failed restore, keep the node stopped and run it again so it first restores any originals in `<datadir>/blob-repair/`, or in `snapshots/blob-repair/` when `snapshots/` is on another filesystem than the datadir. The command updates existing pins in `snapshots/preverified.toml` and exits with code 0 only after all rebuilt segments pass the same check. Then release the repaired files.
 
@@ -82,7 +85,7 @@ From Fulu on, a supernode (a node that has every data column in custody) can reb
 
 A supernode uses lazy mode for the blocks from the slot at which it became a supernode, when all of these hold:
 
-* none of `--caplin.prune.sidecars`, `--caplin.prune.mode=archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.blobs-immediate-backfill` and `--caplin.blobs-no-pruning` is set,
+* the active retention setting has no sidecar distance or blob archive, and both `--caplin.blobs-immediate-backfill` and `--caplin.blobs-no-pruning` are off,
 * `--caplin.columns-keep-slots` is `0`,
 * the retention windows of the data columns and of the blocks cover the blob retention window (they do on Ethereum mainnet).
 

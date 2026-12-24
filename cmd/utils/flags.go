@@ -1095,7 +1095,7 @@ var (
 	}
 	CaplinPruneModeFlag = cli.StringFlag{
 		Name:  "caplin.prune.mode",
-		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal (default) keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal.",
+		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. Without retention flags, embedded Caplin uses the stored setting or stores minimal on first use.",
 	}
 	CaplinPruneDistanceFlag = cli.StringFlag{
 		Name:  "caplin.prune.distance",
@@ -1126,7 +1126,7 @@ var (
 	}
 	CaplinArchiveBlobsFromSlotFlag = cli.Uint64Flag{
 		Name:  "caplin.blobs-archive-from-slot",
-		Usage: "keep blob sidecars from this beacon slot (implies --caplin.blobs-archive); also archives blocks, so every beacon block since genesis is downloaded and kept and only blob sidecars are bounded; first sync filters snapshots by slot and spec serving window; with --caplin.custom-config or --caplin.custom-genesis downloads all, then prunes; newest blob snapshot always kept; 0 keeps all since Deneb; changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not fetch dropped history: backfill stops at FrozenBlobs and SyncSnapshots is skipped once snapshots are local, so the range from Deneb to the first local blob segment remains unavailable",
+		Usage: "Keep blob sidecars from this beacon slot and all beacon blocks. 0 keeps all blobs since Deneb. First sync filters snapshots by slot and serving window. With --caplin.custom-config or --caplin.custom-genesis it downloads all snapshots and then prunes. It always keeps the newest blob snapshot. Omitting retention flags keeps the stored slot. Lowering it or switching to a full blob archive requires a reset.",
 		Value: 0,
 	}
 	CaplinImmediateBlobBackfillFlag = cli.BoolFlag{
@@ -1943,26 +1943,24 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	}
 	cfg.CaplinConfig.TrustedCIDRs = trustedCIDRs
 
+	pruneSet := caplinPruneFlagsSet(ctx)
+	cfg.CaplinConfig.RetentionSet = pruneSet || ctx.IsSet(CaplinArchiveBlocksFlag.Name) || ctx.IsSet(CaplinArchiveStatesFlag.Name) ||
+		ctx.IsSet(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
+
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
-		if caplinPruneFlagsSet(ctx) {
+		if pruneSet {
 			retention, err := caplinPruneRetention(ctx, cfg.NetworkID)
 			if err != nil {
 				Fatalf("%v", err)
 			}
 			cfg.CaplinConfig.Retention = retention
 		} else {
-			archiveBlobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
-			archiveStates := ctx.Bool(CaplinArchiveStatesFlag.Name)
-			cfg.CaplinConfig.Retention = clparams.CaplinRetention{
-				Blocks:   ctx.Bool(CaplinArchiveBlocksFlag.Name) || archiveStates || archiveBlobs,
-				States:   archiveStates,
-				Sidecars: clparams.CaplinFloor{Archive: archiveBlobs, Slot: ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)},
-			}
+			cfg.CaplinConfig.Retention = caplinArchiveRetention(ctx)
 		}
 		cfg.CaplinConfig.BlobPruningDisabled = ctx.Bool(CaplinDisableBlobPruningFlag.Name)
 	} else {
-		if caplinPruneFlagsSet(ctx) {
+		if pruneSet {
 			log.Warn("Caplin's prune flags are ignored when engine API is enabled")
 		}
 		if ctx.IsSet(CaplinArchiveBlocksFlag.Name) {
