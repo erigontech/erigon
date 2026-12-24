@@ -2636,17 +2636,7 @@ func (p *TxPool) authorizationReserves(view kvcache.CacheView, a AuthAndNonce, r
 	if err != nil || a.nonce < nonce {
 		return false, err
 	}
-	if codeHash.IsEmpty() {
-		return true, nil
-	}
-	code, err := view.GetCode(a.authority[:])
-	if err != nil {
-		return false, err
-	}
-	if len(code) == 0 {
-		return false, fmt.Errorf("missing authority code %s at %x", codeHash, a.authority)
-	}
-	return types.EcrecoverCodeAllowed(code), nil
+	return ecdsaAllowed(view, a.authority, codeHash)
 }
 
 // authorityReservedReason rejects only the transaction being admitted when the
@@ -3096,22 +3086,29 @@ func (p *TxPool) updateGasLimitMarker(mt *metaTxn, blockGasLimit uint64) uint64 
 	return limits.Total()
 }
 
-// ECDSA senders may have empty code or an EIP-7702 delegation. EIP-7851
-// delegations still execute wallet code, but disable transactions signed by the original key.
-func (p *TxPool) senderCodeBlocksECDSATxns(view kvcache.CacheView, senderID uint64, hash accounts.CodeHash) (bool, error) {
-	if hash.IsEmpty() || !p.isBogota() {
-		return false, nil
+// ecdsaAllowed reports whether execution accepts an ECDSA signature of the
+// account: its code is empty or an EIP-7702 delegation. EIP-7851 delegations
+// still execute wallet code, but disable signatures of the original key.
+func ecdsaAllowed(view kvcache.CacheView, addr common.Address, hash accounts.CodeHash) (bool, error) {
+	if hash.IsEmpty() {
+		return true, nil
 	}
-	addr := p.senders.senderID2Addr[senderID]
 	code, err := view.GetCode(addr[:])
 	if err != nil {
 		return false, err
 	}
 	if len(code) == 0 {
-		return false, fmt.Errorf("missing sender code %s at %x", hash, addr)
+		return false, fmt.Errorf("missing code %s at %x", hash, addr)
 	}
-	_, delegated := types.ParseECDSAEnabledDelegation(code)
-	return !delegated, nil
+	return types.EcrecoverCodeAllowed(code), nil
+}
+
+func (p *TxPool) senderCodeBlocksECDSATxns(view kvcache.CacheView, senderID uint64, hash accounts.CodeHash) (bool, error) {
+	if !p.isBogota() {
+		return false, nil
+	}
+	allowed, err := ecdsaAllowed(view, p.senders.senderID2Addr[senderID], hash)
+	return err == nil && !allowed, err
 }
 
 func (p *TxPool) refreshSender(cacheView kvcache.CacheView, senderID uint64) error {
