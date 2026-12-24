@@ -19,6 +19,8 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -28,6 +30,8 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -125,4 +129,43 @@ func TestPeerFilterKeepsEachValueOnce(t *testing.T) {
 	filter, err := peerFilter(r, "state", peerStates)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"connected", "disconnected"}, filter)
+}
+
+func TestNodePeersResponseCountsListedPeers(t *testing.T) {
+	_, _, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
+	server := httptest.NewServer(h.mux)
+	defer server.Close()
+
+	for _, test := range []struct {
+		name  string
+		query string
+		peers []*sentinelproto.Peer
+		count int
+	}{
+		{name: "all", peers: testPeers(), count: 3},
+		{name: "filtered", query: "?state=connected", peers: testPeers(), count: 2},
+		{name: "filtered to nothing", query: "?state=connecting", peers: testPeers()},
+		{name: "no peers"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h.sentinel = peersSentinelClient{peers: test.peers}
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/eth/v1/node/peers"+test.query, http.NoBody)
+			require.NoError(t, err)
+			response, err := server.Client().Do(request)
+			require.NoError(t, err)
+			defer response.Body.Close()
+			require.Equal(t, http.StatusOK, response.StatusCode)
+
+			raw, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			var body map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &body))
+			require.Contains(t, body, "meta", "body: %s", raw)
+			require.JSONEq(t, fmt.Sprintf(`{"count":%d}`, test.count), string(body["meta"]))
+			var data []json.RawMessage
+			require.NoError(t, json.Unmarshal(body["data"], &data))
+			require.NotNil(t, data)
+			require.Len(t, data, test.count)
+		})
+	}
 }
