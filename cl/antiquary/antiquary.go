@@ -458,11 +458,10 @@ func (s *Antiquary) antiquate() error {
 				return err
 			}
 			if key != nil {
-				first := base_encoding.Decode64FromBytes4(key)
+				from = base_encoding.Decode64FromBytes4(key)
 				if body != nil {
-					first = max(first, binary.BigEndian.Uint64(body))
+					from = max(from, binary.BigEndian.Uint64(body))
 				}
-				from = (first + snaptype.CaplinMergeLimit - 1) / snaptype.CaplinMergeLimit * snaptype.CaplinMergeLimit
 			}
 		}
 		// read the finalized head

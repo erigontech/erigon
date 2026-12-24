@@ -1172,6 +1172,29 @@ func TestAntiquateSearchStartsAtFirstRetainedBody(t *testing.T) {
 	requireLocalRanges(t, a, 30_000, 50_000, rows)
 }
 
+func TestAntiquateSearchKeepsTheRangeOfAMissedBoundarySlot(t *testing.T) {
+	slots := append(localRangeSlots(1_000, 29_500, 500), localRangeSlots(30_001, 52_000, 500)...)
+	a := localRangeNode(t, false, slots, common.Hash{1}, 70_000)
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		_, _, err := beacon_indicies.PruneBlocksLimit(tx, 0, 30_000, snaptype.CaplinMergeLimit)
+		return err
+	}))
+	rows := localRangeBodies(t, a)
+	require.NoError(t, a.antiquate())
+	requireLocalRanges(t, a, 30_000, 50_000, rows)
+}
+
+func TestAntiquateSearchSkipsAnIncompleteFirstRange(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(1_000, 52_000, 500), common.Hash{1}, 70_000)
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		_, _, err := beacon_indicies.PruneBlocksLimit(tx, 0, 35_000, snaptype.CaplinMergeLimit)
+		return err
+	}))
+	rows := localRangeBodies(t, a)
+	require.NoError(t, a.antiquate())
+	requireLocalRanges(t, a, 40_000, 50_000, rows)
+}
+
 func TestAntiquateEmptyExtensionWithKnownSuccessor(t *testing.T) {
 	slots := append(localRangeSlots(19_999, 29_999, 500), 40_017)
 	a := localRangeNode(t, false, slots, common.Hash{1}, 60_000)
