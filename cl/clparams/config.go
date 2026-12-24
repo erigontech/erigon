@@ -168,6 +168,17 @@ func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSl
 	return serveFloor
 }
 
+// ColumnRetentionFloor returns the lowest slot whose data column sidecars are kept at currentSlot.
+func (c CaplinConfig) ColumnRetentionFloor(beaconCfg *BeaconChainConfig, currentSlot uint64) uint64 {
+	if c.ColumnKeepSlots == 0 {
+		return beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+	}
+	if currentSlot <= c.ColumnKeepSlots {
+		return 0
+	}
+	return currentSlot - c.ColumnKeepSlots
+}
+
 type NetworkType int
 
 const CustomNetwork NetworkType = -1

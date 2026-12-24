@@ -689,14 +689,42 @@ func TestEarliestStoredSlotCountsABucketHoldingOnlyAPack(t *testing.T) {
 	require.NoError(t, afero.WriteFile(handles, tempFile, []byte{1}, 0o644))
 	require.NoError(t, h.storage.WriteColumnSidecars(t.Context(), looseRoot, 0, createTestDataColumnSidecar(looseSlot, 0)))
 
-	earliest, err := h.storage.EarliestStoredSlot()
+	earliest, found, err := h.storage.EarliestStoredSlot()
 
 	require.NoError(t, err)
-	require.Equal(t, uint64(3*subdivisionSlot), earliest)
+	require.True(t, found)
+	require.Equal(t, packSlot, earliest)
 	olderBinaryHolds, err := h.storage.(*dataColumnStorageImpl).holdsSidecar("3")
 	require.NoError(t, err)
 	require.False(t, olderBinaryHolds)
 	require.Empty(t, handles.openHandles())
+}
+
+func TestEarliestStoredSlotIgnoresAColumnLeftUnderItsTempName(t *testing.T) {
+	const tempSlot, storedSlot = 25_000, 35_123
+	mem := afero.NewMemMapFs()
+	h := newBatchHarness(t, mem)
+	tempRoot, storedRoot := common.Hash{2}, common.Hash{3}
+	require.NoError(t, h.storage.WriteColumnSidecars(t.Context(), tempRoot, 0, createTestDataColumnSidecar(tempSlot, 0)))
+	require.NoError(t, h.storage.WriteColumnSidecars(t.Context(), storedRoot, 0, createTestDataColumnSidecar(storedSlot, 0)))
+	_, file := h.storage.(*dataColumnStorageImpl).path(tempSlot, tempRoot, 0)
+	require.NoError(t, mem.Rename(file, file+tmpSuffix))
+
+	earliest, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
+
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, uint64(storedSlot), earliest)
+}
+
+func TestEarliestStoredSlotReturnsTheErrorOfTheOnlyUnreadableBucket(t *testing.T) {
+	const slot = 35_123
+	mem := afero.NewMemMapFs()
+	require.NoError(t, newBatchHarness(t, mem).storage.WriteColumnSidecars(t.Context(), common.Hash{3}, 0, createTestDataColumnSidecar(slot, 0)))
+
+	_, _, err := newBatchHarness(t, openFailingFs{Fs: mem, name: "3"}).storage.EarliestStoredSlot()
+
+	require.ErrorIs(t, err, os.ErrPermission)
 }
 
 func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
@@ -714,10 +742,11 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		flipPackMagic(t, mem, badSlot, badRoot)
 		writePack(t, mem, goodSlot, goodRoot)
 
-		earliest, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
+		earliest, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
 
 		require.NoError(t, err)
-		require.Equal(t, uint64(5*subdivisionSlot), earliest)
+		require.True(t, found)
+		require.Equal(t, uint64(goodSlot), earliest)
 	})
 
 	t.Run("a corrupt pack alone holds nothing", func(t *testing.T) {
@@ -725,10 +754,10 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		writePack(t, mem, badSlot, badRoot)
 		flipPackMagic(t, mem, badSlot, badRoot)
 
-		earliest, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
+		_, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
 
 		require.NoError(t, err)
-		require.Zero(t, earliest)
+		require.False(t, found)
 	})
 
 	t.Run("an unreadable pack is skipped for a later bucket", func(t *testing.T) {
@@ -736,17 +765,18 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		writePack(t, mem, badSlot, badRoot)
 		writePack(t, mem, goodSlot, goodRoot)
 
-		earliest, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, badRoot)}).storage.EarliestStoredSlot()
+		earliest, found, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, badRoot)}).storage.EarliestStoredSlot()
 
 		require.NoError(t, err)
-		require.Equal(t, uint64(5*subdivisionSlot), earliest)
+		require.True(t, found)
+		require.Equal(t, uint64(goodSlot), earliest)
 	})
 
 	t.Run("an unreadable pack alone returns its error", func(t *testing.T) {
 		mem := afero.NewMemMapFs()
 		writePack(t, mem, badSlot, badRoot)
 
-		_, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, badRoot)}).storage.EarliestStoredSlot()
+		_, _, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, badRoot)}).storage.EarliestStoredSlot()
 
 		require.ErrorIs(t, err, os.ErrPermission)
 	})
@@ -760,10 +790,11 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, unreadableRoot.String()+packSuffix, infos[0].Name(), "the unreadable pack comes first in directory order")
 
-		earliest, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, unreadableRoot)}).storage.EarliestStoredSlot()
+		earliest, found, err := newBatchHarness(t, openFailingFs{Fs: mem, name: testPackFile(badSlot, unreadableRoot)}).storage.EarliestStoredSlot()
 
 		require.NoError(t, err)
-		require.Equal(t, uint64(3*subdivisionSlot), earliest)
+		require.True(t, found)
+		require.Equal(t, uint64(badSlot), earliest)
 	})
 
 	t.Run("a corrupt pack found by the scan drops the cached columns", func(t *testing.T) {
@@ -775,7 +806,7 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		require.Equal(t, []uint64{0, 1, 2, 3}, saved)
 		flipPackMagic(t, mem, badSlot, badRoot)
 
-		_, err = storage.EarliestStoredSlot()
+		_, _, err = storage.EarliestStoredSlot()
 
 		require.NoError(t, err)
 		exists, err := storage.ColumnSidecarExists(t.Context(), badSlot, badRoot, 1)
@@ -801,10 +832,10 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 			require.NoError(t, afero.WriteFile(mem, "3/packs/"+name+".pack", packBytes, 0o644))
 		}
 
-		earliest, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
+		_, found, err := newBatchHarness(t, mem).storage.EarliestStoredSlot()
 
 		require.NoError(t, err)
-		require.Zero(t, earliest)
+		require.False(t, found)
 	})
 }
 
