@@ -318,6 +318,15 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		require.Equal(t, blocks, cfg.CaplinConfig.Retention)
 	})
 
+	t.Run("new datadir, fewer columns than the serving window", func(t *testing.T) {
+		stack := newStackWithTmpFile(t)
+		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, ColumnKeepSlots: 1}
+		_, err := newWithCaplinLogs(t, stack, &cfg)
+		require.ErrorContains(t, err, "--caplin.columns-keep-slots=1 keeps fewer data columns than the stored Caplin retention --caplin.prune.mode=minimal")
+		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, nil)
+	})
+
 	t.Run("stored archive", func(t *testing.T) {
 		stack := newStackWithTmpFile(t)
 		archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
@@ -332,6 +341,12 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		require.ErrorContains(t, err, "clean tmp dir")
 		require.Regexp(t, `lvl=warn .*Remove the deprecated Caplin flags.*stored="--caplin\.prune\.mode=archive"`, logs)
 		require.NotContains(t, logs, "131072")
+		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &archive)
+
+		blocks := clparams.CaplinRetention{Blocks: true}
+		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: blocks, ColumnKeepSlots: 1}
+		_, err = newWithCaplinLogs(t, stack, &cfg)
+		require.ErrorContains(t, err, "--caplin.columns-keep-slots=1 keeps fewer data columns than the stored Caplin retention "+blocks.Flags())
 		requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &archive)
 	})
 
