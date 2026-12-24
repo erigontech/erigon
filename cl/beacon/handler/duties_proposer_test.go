@@ -1615,8 +1615,9 @@ func TestProposerStallAfterLastValidatorExitAcrossSyncCommitteeRollover(t *testi
 }
 
 // Computing the proposers of an epoch without active validators fails, so neither the upgrade
-// to Fulu nor the lookahead update can reach one. The head sets every exit only after its
-// lookahead was filled, which leaves the cached epoch, the advance and the upgrade on an empty set.
+// to Fulu nor the lookahead update can reach one. A Fulu head sets every exit only after its
+// lookahead was filled. In the upgrade case the head is still Electra and has no lookahead when
+// the exits are set.
 func TestProposerFuluLookaheadWithoutActiveValidators(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1677,10 +1678,10 @@ func TestProposerGloasLookaheadWithoutActiveValidators(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		upgrade    bool
-		transition string
+		transition error
 	}{
-		{"on Gloas", false, "ComputeProposerIndices"},
-		{"upgrade to Gloas", true, "indices must not be empty"},
+		{"on Gloas", false, shuffling.ErrNoUnslashedProposers},
+		{"Fulu lookahead before Gloas", true, shuffling.ErrEmptyProposerIndices},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, _, _, postState, handler, _, manager, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
@@ -1711,7 +1712,7 @@ func TestProposerGloasLookaheadWithoutActiveValidators(t *testing.T) {
 
 			advanced, err := head.Copy()
 			require.NoError(t, err)
-			require.ErrorContains(t, transition.DefaultMachine.ProcessSlots(advanced, targetEpoch*cfg.SlotsPerEpoch), tc.transition)
+			require.ErrorIs(t, transition.DefaultMachine.ProcessSlots(advanced, targetEpoch*cfg.SlotsPerEpoch), tc.transition)
 
 			for _, version := range []string{"v1", "v2"} {
 				t.Run(version, func(t *testing.T) {
