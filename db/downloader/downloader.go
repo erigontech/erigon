@@ -1261,7 +1261,11 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 		return
 	}
 	if private && snaptype.IsPrivateName(name) {
-		keptLocal, err = d.snapshotDataExists(name)
+		data := name
+		if base, isIndex := strings.CutSuffix(name, ".idx"); isIndex {
+			data = base + ".seg"
+		}
+		keptLocal, err = d.snapshotDataExists(data)
 		if err != nil || keptLocal {
 			return
 		}

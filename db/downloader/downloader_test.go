@@ -2031,6 +2031,27 @@ func TestDownloadDoesNotRegisterPublishedMetainfoOverPrivateSegment(t *testing.T
 	}
 }
 
+func TestDownloadFetchesNoIndexForHeldPrivateSegment(t *testing.T) {
+	index := strings.TrimSuffix(privateSegmentName, ".seg") + ".idx"
+	for _, tc := range []struct{ held, complete bool }{{true, false}, {true, true}, {false, false}, {false, true}} {
+		t.Run(fmt.Sprintf("segmentHeld=%t,initialDownloadComplete=%t", tc.held, tc.complete), func(t *testing.T) {
+			test := newDownloaderTest(t)
+			segment := writeSegment(t, test, true)
+			want := []string(nil)
+			if !tc.held {
+				require.NoError(t, dir.RemoveFile(segment))
+				want = []string{index, privateSegmentName}
+			}
+			if tc.complete {
+				markInitialDownloadComplete(t, test.downloader)
+			}
+			require.NoError(t, test.downloader.testStartSingleDownloadNoWait(t.Context(), snaptype.Hex2InfoHash("aa"), index))
+			require.NoError(t, test.downloader.testStartSingleDownloadNoWait(t.Context(), snaptype.Hex2InfoHash("bb"), privateSegmentName))
+			require.ElementsMatch(t, want, registeredNames(test.downloader))
+		})
+	}
+}
+
 func TestSeedRequestSkipsPrivateSegment(t *testing.T) {
 	for _, marked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
