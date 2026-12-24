@@ -107,6 +107,18 @@ func TestCaplinWithoutEngine(t *testing.T) {
 	require.NoError(t, cmd.Run(t.Context(), []string{"caplin", "--datadir=" + t.TempDir()}))
 }
 
+func TestRunCaplinNodeCreatesTheBlockSalt(t *testing.T) {
+	dir := t.TempDir()
+	data, verbosity, noLogDir, chain := utils.DataDirFlag, logging.LogVerbosityFlag, logging.LogDirDisableFlag, utils.ChainFlag
+	cmd := &cli.Command{
+		Flags:  []cli.Flag{&data, &verbosity, &noLogDir, &chain},
+		Action: runCaplinNode,
+	}
+	args := []string{"caplin", "--datadir=" + dir, "--log.dir.disable", "--chain=nosuchchain"}
+	require.ErrorContains(t, cmd.Run(t.Context(), args), "unknown Caplin network")
+	require.FileExists(t, filepath.Join(dir, "snapshots", "salt-blocks.txt"))
+}
+
 func TestCaplinSentinelBindFlags(t *testing.T) {
 	for _, test := range []struct {
 		name string
