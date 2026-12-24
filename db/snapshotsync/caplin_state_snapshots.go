@@ -679,9 +679,6 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 			return err
 		}
 		logger.Warn("[Caplin] state index build failed, keeping the file and dumping the other ranges", "err", err)
-		if err := s.OpenFolder(); err != nil {
-			return err
-		}
 	}
 	coverage := make(map[string][]Range, len(s.snapshotTypes.KeyValueGetters))
 	for name := range s.snapshotTypes.KeyValueGetters {

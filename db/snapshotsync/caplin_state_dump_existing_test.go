@@ -121,45 +121,68 @@ func TestDumpCaplinStateKeepsSegmentWithoutIndex(t *testing.T) {
 }
 
 func TestDumpCaplinStateKeepsGoingPastASegmentItCannotIndex(t *testing.T) {
-	ctx, logger := t.Context(), log.New()
-	dirs := datadir.New(t.TempDir())
-	row := func(uint64) ([]byte, []byte, error) { return nil, []byte("row"), nil }
-	types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{kv.StateEvents: row, kv.BalancesDump: row}}
-	s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
-	t.Cleanup(s.Close)
-	require.NoError(t, s.DumpCaplinState(ctx, 1000, 1000, 0, dirs, 1, log.LvlDebug, logger))
+	for _, c := range []struct {
+		name    string
+		badIdx  []byte
+		openErr string
+	}{
+		{name: "no index"},
+		{name: "corrupt index", badIdx: []byte("not an index"), openErr: "StateEvents"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, logger := t.Context(), log.New()
+			dirs := datadir.New(t.TempDir())
+			row := func(uint64) ([]byte, []byte, error) { return nil, []byte("row"), nil }
+			types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{kv.StateEvents: row, kv.BalancesDump: row}}
+			s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
+			t.Cleanup(s.Close)
+			require.NoError(t, s.DumpCaplinState(ctx, 1000, 1000, 0, dirs, 1, log.LvlDebug, logger))
 
-	path := func(table string, from uint64, ext string) string {
-		name, err := caplinStateFileName(table, from, from+1000)
-		require.NoError(t, err)
-		return filepath.Join(dirs.SnapCaplin, strings.TrimSuffix(name, ".seg")+ext)
+			path := func(table string, from uint64, ext string) string {
+				name, err := caplinStateFileName(table, from, from+1000)
+				require.NoError(t, err)
+				return filepath.Join(dirs.SnapCaplin, strings.TrimSuffix(name, ".seg")+ext)
+			}
+			openFolder := func() {
+				if err := s.OpenFolder(); c.openErr == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, c.openErr)
+				}
+			}
+			full, err := os.ReadFile(path(kv.StateEvents, 0, ".seg"))
+			require.NoError(t, err)
+			truncated := full[:len(full)/2]
+			require.NoError(t, os.WriteFile(path(kv.StateEvents, 0, ".seg"), truncated, 0o644))
+			require.NoError(t, dir2.RemoveFile(path(kv.StateEvents, 0, ".idx")))
+			if c.badIdx != nil {
+				require.NoError(t, os.WriteFile(path(kv.StateEvents, 0, ".idx"), c.badIdx, 0o644))
+			}
+			require.NoError(t, dir2.RemoveFile(path(kv.BalancesDump, 0, ".idx")))
+			s.Close()
+			s = NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
+			t.Cleanup(s.Close)
+			openFolder()
+
+			err = s.DumpCaplinState(ctx, 2000, 1000, 0, dirs, 1, log.LvlDebug, logger)
+			require.FileExists(t, path(kv.BalancesDump, 1000, ".seg"))
+			require.NoError(t, err)
+			require.FileExists(t, path(kv.StateEvents, 1000, ".seg"))
+			after, err := os.ReadFile(path(kv.StateEvents, 0, ".seg"))
+			require.NoError(t, err)
+			require.Equal(t, truncated, after)
+
+			openFolder()
+			got, err := s.Get(kv.BalancesDump, 5)
+			require.NoError(t, err)
+			require.Equal(t, "row", string(got))
+			require.Equal(t, uint64(2000), s.ContiguousCoverageEnd(kv.BalancesDump))
+			require.Zero(t, s.ContiguousCoverageEnd(kv.StateEvents))
+			require.ElementsMatch(t, []string{
+				path(kv.BalancesDump, 0, ".seg"), path(kv.BalancesDump, 1000, ".seg"), path(kv.StateEvents, 1000, ".seg"),
+			}, s.SegFileNames(0, 2000))
+		})
 	}
-	full, err := os.ReadFile(path(kv.StateEvents, 0, ".seg"))
-	require.NoError(t, err)
-	truncated := full[:len(full)/2]
-	require.NoError(t, os.WriteFile(path(kv.StateEvents, 0, ".seg"), truncated, 0o644))
-	require.NoError(t, dir2.RemoveFile(path(kv.StateEvents, 0, ".idx")))
-	require.NoError(t, dir2.RemoveFile(path(kv.BalancesDump, 0, ".idx")))
-	require.NoError(t, s.OpenFolder())
-
-	err = s.DumpCaplinState(ctx, 2000, 1000, 0, dirs, 1, log.LvlDebug, logger)
-	require.FileExists(t, path(kv.BalancesDump, 1000, ".seg"))
-	require.NoError(t, err)
-	got, err := s.Get(kv.BalancesDump, 5)
-	require.NoError(t, err)
-	require.Equal(t, "row", string(got))
-	require.FileExists(t, path(kv.StateEvents, 1000, ".seg"))
-	require.NoFileExists(t, path(kv.StateEvents, 0, ".idx"))
-	after, err := os.ReadFile(path(kv.StateEvents, 0, ".seg"))
-	require.NoError(t, err)
-	require.Equal(t, truncated, after)
-
-	require.NoError(t, s.OpenFolder())
-	require.Equal(t, uint64(2000), s.ContiguousCoverageEnd(kv.BalancesDump))
-	require.Zero(t, s.ContiguousCoverageEnd(kv.StateEvents))
-	require.ElementsMatch(t, []string{
-		path(kv.BalancesDump, 0, ".seg"), path(kv.BalancesDump, 1000, ".seg"), path(kv.StateEvents, 1000, ".seg"),
-	}, s.SegFileNames(0, 2000))
 }
 
 func TestCaplinStateCorruptSegmentStopsOpenFolder(t *testing.T) {
