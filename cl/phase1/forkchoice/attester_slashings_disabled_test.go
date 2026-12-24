@@ -106,6 +106,16 @@ func TestRejectsStandaloneAttesterSlashingsWithGossipClockDisparity(t *testing.T
 			require.Equal(t, test.want, store.RejectsStandaloneAttesterSlashings())
 		})
 	}
+
+	t.Run("Gloas at genesis", func(t *testing.T) {
+		genesisStore := newAttesterSlashingsDisabledTestStore(t, 0)
+		genesisStore.genesisTime = 1_000_000
+		genesisMs := genesisStore.genesisTime * 1000
+		setTestWallClockMs(genesisStore, genesisMs-501)
+		require.False(t, genesisStore.RejectsStandaloneAttesterSlashings())
+		setTestWallClockMs(genesisStore, genesisMs-500)
+		require.True(t, genesisStore.RejectsStandaloneAttesterSlashings())
+	})
 }
 
 func TestBlockAdmissionAttesterSlashings(t *testing.T) {
