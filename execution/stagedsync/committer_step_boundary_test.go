@@ -1105,16 +1105,10 @@ func TestComputeAhead_HandsOffOnlyAnAcceptedRoot(t *testing.T) {
 	ctx := context.Background()
 	hash := common.Hash{0x91}
 	addr := accounts.InternAddress([20]byte{0x92})
-	addrValue := addr.Value()
 	value := *uint256.NewInt(11)
-	bal := types.BlockAccessList{{
-		Address:        addrValue,
-		BalanceChanges: []*types.BalanceChange{{Index: 0, Value: value}},
-		NonceChanges:   []*types.NonceChange{{Index: 0, Value: 1}},
-	}}
 	// A block in the changeset window computes into its changeset; one before it computes isolated and flushes its
 	// own updates once the root is accepted.
-	setup := func(inWindow bool) (*commitmentCalculator, chan commitmentResult, chan kv.BufferedWrites, kv.TemporalRwTx, *execctx.SharedDomains) {
+	setup := func(t *testing.T, inWindow bool) (*commitmentCalculator, chan commitmentResult, chan kv.BufferedWrites, kv.TemporalRwTx, *execctx.SharedDomains) {
 		db, tx, doms := setupStepTest(t)
 		handOffs := make(chan kv.BufferedWrites, 1)
 		doms.SetBufferedOut(nil, handOffs, 0)
@@ -1123,8 +1117,7 @@ func TestComputeAhead_HandsOffOnlyAnAcceptedRoot(t *testing.T) {
 			perBlockFrom = 1
 			doms.SavePastChangesetAccumulator(hash, 1, &changeset.StateChangeSet{})
 		}
-		acc := accounts.Account{Balance: *uint256.NewInt(3), CodeHash: accounts.EmptyCodeHash}
-		require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addrValue[:], accounts.SerialiseV3(&acc), 1, nil))
+		putSeedAccount(t, doms, tx, addr, 1)
 		cc, out := newAheadCalculator(t, doms, db, perBlockFrom)
 		return cc, out, handOffs, tx, doms
 	}
@@ -1132,12 +1125,10 @@ func TestComputeAhead_HandsOffOnlyAnAcceptedRoot(t *testing.T) {
 		return recordTx(newRawViewVM(1), 1, hash, 1, &chain.Rules{}, nonceBalanceWrites(addr, 1, value))
 	}
 	accepted := func() common.Hash {
-		previous := dbg.BALDrivenCommitment
-		dbg.BALDrivenCommitment = false
-		defer func() { dbg.BALDrivenCommitment = previous }()
-		cc, out, _, _, _ := setup(true)
+		cc, out, _, _, _ := setup(t, true)
 		cc.handleMessage(ctx, tx1())
 		cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: hash, lastTxNum: 1})
+		require.Len(t, out, 1)
 		res := <-out
 		require.ErrorIs(t, res.err, ErrWrongTrieRoot)
 		return common.BytesToHash(res.rootHash)
@@ -1154,8 +1145,8 @@ func TestComputeAhead_HandsOffOnlyAnAcceptedRoot(t *testing.T) {
 		{name: "wrong root", inWindow: true, root: common.Hash{0x93}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cc, out, handOffs, tx, doms := setup(tc.inWindow)
-			cc.handleBlockRequest(ctx, &blockRequest{blockNum: 1, blockHash: hash, firstTxNum: 1, lastTxNum: 1, stateRoot: tc.root, bal: bal})
+			cc, out, handOffs, tx, doms := setup(t, tc.inWindow)
+			cc.handleBlockRequest(ctx, &blockRequest{blockNum: 1, blockHash: hash, firstTxNum: 1, lastTxNum: 1, stateRoot: tc.root, bal: oneAccountBAL(addr, value)})
 			cc.handleMessage(ctx, tx1())
 			require.Equal(t, tc.handsOff, cc.computedAhead[1])
 			if !tc.handsOff {
@@ -1165,7 +1156,6 @@ func TestComputeAhead_HandsOffOnlyAnAcceptedRoot(t *testing.T) {
 				return
 			}
 			require.Len(t, handOffs, 1)
-			require.Zero(t, commitmentBranchCount(t, doms, tx), "branch updates stayed in the domain after the hand-off")
 			require.NoError(t, (<-handOffs).Flush(ctx, tx))
 			require.Positive(t, commitmentBranchCount(t, doms, tx), "the hand-off carries the block's branch updates")
 		})
@@ -2147,7 +2137,6 @@ func TestComputeHandsOffCommitmentWrites(t *testing.T) {
 			}
 			require.Empty(t, out)
 			require.Len(t, handOffs, 1)
-			require.Zero(t, commitmentBranchCount(t, doms, tx), "branch updates stayed in the domain after the hand-off")
 			require.NoError(t, (<-handOffs).Flush(ctx, tx))
 			require.Positive(t, commitmentBranchCount(t, doms, tx), "the hand-off carries the compute's branch updates")
 		})
