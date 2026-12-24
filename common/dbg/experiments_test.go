@@ -77,7 +77,7 @@ func TestMemUsageMatchesMemStats(t *testing.T) {
 	alloc, sys := MemUsage()
 	runtime.ReadMemStats(&after)
 	require.InEpsilon(t, before.Alloc, alloc, 0.05)
-	skew := before.Sys / 20
+	const skew = 64 << 10
 	require.GreaterOrEqual(t, sys, before.Sys-skew)
 	require.LessOrEqual(t, sys, after.Sys+skew)
 }
