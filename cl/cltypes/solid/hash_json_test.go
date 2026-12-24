@@ -161,26 +161,26 @@ func TestHashListAndVectorMarshalJSONIgnoresStaleBytes(t *testing.T) {
 
 func TestHashJSONMarshalAllocs(t *testing.T) {
 	for _, n := range []int{0, 1, 64, 256} {
-		t.Run(fmt.Sprintf("list_%d", n), func(t *testing.T) {
-			list := makeTestHashList(max(n, 16), makeTestHashes(n, 3))
-			allocs := testing.AllocsPerRun(100, func() {
-				out, err := list.MarshalJSON()
-				if err != nil || len(out) == 0 {
-					t.Fatal(err)
-				}
+		hashes := makeTestHashes(n, 3)
+		for _, tc := range []struct {
+			name string
+			item json.Marshaler
+		}{
+			{"list", makeTestHashList(max(n, 16), hashes)},
+			{"vector", makeTestHashVector(hashes)},
+		} {
+			t.Run(fmt.Sprintf("%s_%d", tc.name, n), func(t *testing.T) {
+				allocs := testing.AllocsPerRun(100, func() {
+					out, err := tc.item.MarshalJSON()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(out) == 0 {
+						t.Fatal("MarshalJSON returned empty output")
+					}
+				})
+				require.Equal(t, float64(1), allocs)
 			})
-			require.Equal(t, float64(1), allocs)
-		})
-
-		t.Run(fmt.Sprintf("vector_%d", n), func(t *testing.T) {
-			vec := makeTestHashVector(makeTestHashes(n, 3))
-			allocs := testing.AllocsPerRun(100, func() {
-				out, err := vec.MarshalJSON()
-				if err != nil || len(out) == 0 {
-					t.Fatal(err)
-				}
-			})
-			require.Equal(t, float64(1), allocs)
-		})
+		}
 	}
 }
