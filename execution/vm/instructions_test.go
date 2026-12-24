@@ -1535,6 +1535,31 @@ func TestShiftsMatchUint256(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, want, scope.Stack.peek(), "x %x shift %d", &x, &n)
 			}
+func TestSdivMatchesUint256(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(5, 6))
+	i64 := func(v int64) uint256.Int {
+		return *new(uint256.Int).ExtendSign(new(uint256.Int).SetUint64(uint64(v)), uint256.NewInt(7))
+	}
+	var vals []uint256.Int
+	for _, v := range []int64{0, 1, -1, 2, -2, 7, -7, math.MaxInt64, math.MinInt64, math.MinInt64 + 1} {
+		vals = append(vals, i64(v))
+	}
+	vals = append(vals, *new(uint256.Int).Lsh(uint256.NewInt(1), 63), *new(uint256.Int).Lsh(uint256.NewInt(1), 64), *new(uint256.Int).SetAllOne(),
+		*new(uint256.Int).Lsh(uint256.NewInt(1), 255), uint256.Int{0, math.MaxUint64, math.MaxUint64, math.MaxUint64})
+	for range 64 {
+		v := int64(rng.Uint64()) >> rng.IntN(64)
+		vals = append(vals, i64(v), uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()})
+	}
+	for _, x := range vals {
+		for _, y := range vals {
+			want := new(uint256.Int).SDiv(&x, &y)
+			scope := &CallContext{}
+			scope.Stack.push(y)
+			scope.Stack.push(x)
+			_, _, err := opSdiv(0, nil, scope)
+			require.NoError(t, err)
+			require.Equal(t, want, scope.Stack.peek(), "x %x y %x", &x, &y)
 		}
 	}
 }
