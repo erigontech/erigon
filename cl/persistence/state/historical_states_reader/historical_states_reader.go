@@ -988,23 +988,24 @@ func (r *HistoricalStatesReader) readPendingEpochs(tx kv.Tx, slot uint64) (*soli
 	return currentEpochAttestations, previousEpochAttestations, nil
 }
 
-func (r *HistoricalStatesReader) ReadPreviousMatchingAttesters(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64, validatorLength int) (*solid.ParticipationBitList, error) {
+func (r *HistoricalStatesReader) ReadPreviousMatchingAttesters(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64, validatorLength int) (*solid.ParticipationBitList, []uint64, error) {
 	_, previousAttestations, err := r.readPendingEpochs(tx, slot)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	_, prevEpoch := r.computeRelevantEpochs(slot)
 	activeIndicies, err := state_accessors.ReadActiveIndicies(kvGetter, prevEpoch*r.cfg.SlotsPerEpoch)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	targetRoot, err := r.readHistoricalBlockRoot(kvGetter, slot, (prevEpoch*r.cfg.SlotsPerEpoch)%r.cfg.SlotsPerHistoricalRoot)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	mixPosition := (prevEpoch + r.cfg.EpochsPerHistoricalVector - r.cfg.MinSeedLookahead - 1) % r.cfg.EpochsPerHistoricalVector
 
 	matching := solid.NewParticipationBitList(validatorLength, int(r.cfg.ValidatorRegistryLimit))
+	minInclusionDelays := make([]uint64, validatorLength)
 	if err := solid.RangeErr[*solid.PendingAttestation](previousAttestations, func(_ int, pa *solid.PendingAttestation, _ int) error {
 		mix, err := r.ReadRandaoMixBySlotAndIndex(kvGetter, pa.Data.Slot, mixPosition)
 		if err != nil {
@@ -1027,12 +1028,15 @@ func (r *HistoricalStatesReader) ReadPreviousMatchingAttesters(tx kv.Tx, kvGette
 		}
 		for _, idx := range attesters {
 			matching.Set(int(idx), matching.Get(int(idx))|byte(flags))
+			if minInclusionDelays[idx] == 0 || pa.InclusionDelay < minInclusionDelays[idx] {
+				minInclusionDelays[idx] = pa.InclusionDelay
+			}
 		}
 		return nil
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return matching, nil
+	return matching, minInclusionDelays, nil
 }
 
 // readParticipations shuffles active indicies and returns the participation flags for the given epoch.

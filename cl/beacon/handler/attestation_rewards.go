@@ -198,11 +198,11 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no finalized checkpoint found for this epoch"))
 	}
 	if version == clparams.Phase0Version {
-		previousAttesters, err := a.stateReader.ReadPreviousMatchingAttesters(tx, stateGetter, lastSlot, validatorSet.Length())
+		previousAttesters, minInclusionDelays, err := a.stateReader.ReadPreviousMatchingAttesters(tx, stateGetter, lastSlot, validatorSet.Length())
 		if err != nil {
 			return nil, err
 		}
-		resp, err := a.computeAttestationsRewardsForPhase0(validatorSet, finalizedCheckpoint.Epoch-epoch, epochData.TotalActiveBalance, previousAttesters, a.isInactivityLeaking(epoch, finalizedCheckpoint), filterIndicies, epoch)
+		resp, err := a.computeAttestationsRewardsForPhase0(validatorSet, finalizedCheckpoint.Epoch-epoch, epochData.TotalActiveBalance, previousAttesters, minInclusionDelays, a.isInactivityLeaking(epoch, finalizedCheckpoint), filterIndicies, epoch)
 		if err != nil {
 			return nil, err
 		}
@@ -356,7 +356,7 @@ func (a *ApiHandler) computeAttestationsRewardsForAltair(validatorSet *solid.Val
 }
 
 // processRewardsAndPenaltiesPhase0 process rewards and penalties for phase0 state.
-func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.ValidatorSet, finalityDelay, activeBalance uint64, previousParticipation *solid.ParticipationBitList, inactivityLeak bool, filterIndicies []uint64, epoch uint64) (*beaconhttp.BeaconResponse, error) {
+func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.ValidatorSet, finalityDelay, activeBalance uint64, previousParticipation *solid.ParticipationBitList, minInclusionDelays []uint64, inactivityLeak bool, filterIndicies []uint64, epoch uint64) (*beaconhttp.BeaconResponse, error) {
 	response := &attestationsRewardsResponse{}
 	beaconConfig := a.beaconChainCfg
 	if epoch == beaconConfig.GenesisEpoch {
@@ -380,9 +380,7 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 	}
 
 	rewardDenominator := activeBalance / beaconConfig.EffectiveBalanceIncrement
-	inclusionDelay := new(int64)
 	var unslashedMatchingSourceBalanceIncrements, unslashedMatchingTargetBalanceIncrements, unslashedMatchingHeadBalanceIncrements uint64
-	var err error
 
 	validatorSet.Range(func(i int, v solid.ValidatorView, _ int) bool {
 		if v.Slashed() {
@@ -405,9 +403,6 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 		}
 		return true
 	})
-	if err != nil {
-		return nil, err
-	}
 	// Then compute their total increment.
 	unslashedMatchingSourceBalanceIncrements /= beaconConfig.EffectiveBalanceIncrement
 	unslashedMatchingTargetBalanceIncrements /= beaconConfig.EffectiveBalanceIncrement
@@ -416,9 +411,6 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 	fn := func(index uint64, currentValidator solid.ValidatorView) error {
 		baseReward := a.baseReward(clparams.Phase0Version, currentValidator.EffectiveBalance(), totalActiveBalanceSqrt)
 
-		if err != nil {
-			return err
-		}
 		var previousMatchingSourceAttester, previousMatchingTargetAttester, previousMatchingHeadAttester bool
 
 		previousParticipation := cltypes.ParticipationFlags(previousParticipation.Get(int(index)))
@@ -426,21 +418,8 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 		previousMatchingTargetAttester = previousParticipation.HasFlag(int(beaconConfig.TimelyTargetFlagIndex))
 		previousMatchingSourceAttester = previousParticipation.HasFlag(int(beaconConfig.TimelySourceFlagIndex))
 
-		totalReward := TotalReward{ValidatorIndex: int64(index), InclusionDelay: inclusionDelay}
-		idealReward := IdealReward{EffectiveBalance: int64(currentValidator.EffectiveBalance()), InclusionDelay: inclusionDelay}
-
-		// TODO: check inclusion delay
-		// if !currentValidator.Slashed() && previousMatchingSourceAttester {
-		// 	var attestation *solid.PendingAttestation
-		// 	if attestation, err = s.ValidatorMinPreviousInclusionDelayAttestation(int(index)); err != nil {
-		// 		return err
-		// 	}
-		// 	proposerReward := (baseReward / beaconConfig.ProposerRewardQuotient)
-		// 	maxAttesterReward := baseReward - proposerReward
-		// 	idealReward.InclusionDelay = int64(maxAttesterReward / attestation.InclusionDelay())
-		// 	totalReward.InclusionDelay = idealReward.InclusionDelay
-		// }
-		// if it is not eligible for rewards, then do not continue further
+		totalReward := TotalReward{ValidatorIndex: int64(index), InclusionDelay: new(int64)}
+		idealReward := IdealReward{EffectiveBalance: int64(currentValidator.EffectiveBalance()), InclusionDelay: new(int64)}
 		if !(currentValidator.Active(prevEpoch) || (currentValidator.Slashed() && prevEpoch+1 < currentValidator.WithdrawableEpoch())) {
 			response.IdealRewards = append(response.IdealRewards, idealReward)
 			response.TotalRewards = append(response.TotalRewards, totalReward)
@@ -455,6 +434,8 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 			idealReward.Target = int64(baseReward * unslashedMatchingTargetBalanceIncrements / rewardDenominator)
 			idealReward.Head = int64(baseReward * unslashedMatchingHeadBalanceIncrements / rewardDenominator)
 		}
+		maxAttesterReward := baseReward - baseReward/beaconConfig.ProposerRewardQuotient
+		*idealReward.InclusionDelay = int64(maxAttesterReward / beaconConfig.MinAttestationInclusionDelay)
 		// we can use a multiplier to account for all attesting
 		var attested, missed uint64
 		if currentValidator.Slashed() {
@@ -463,6 +444,7 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 			if previousMatchingSourceAttester {
 				attested++
 				totalReward.Source = idealReward.Source
+				*totalReward.InclusionDelay = int64(maxAttesterReward / minInclusionDelays[index])
 			}
 			if previousMatchingTargetAttester {
 				attested++

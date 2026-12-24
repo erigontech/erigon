@@ -21,6 +21,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -99,5 +100,29 @@ func TestAttestationRewardsPhase0MatchingFlags(t *testing.T) {
 	for i, reward := range got {
 		require.Equal(t, want[i].total-want[i].inclusionDelay, reward.Source+reward.Target+reward.Head+reward.Inactivity,
 			"validator %d: source %d, target %d, head %d, inactivity %d", i, reward.Source, reward.Target, reward.Head, reward.Inactivity)
+	}
+}
+
+func TestAttestationRewardsPhase0InclusionDelay(t *testing.T) {
+	want := phase0TransitionDeltas(t)
+	got := requestPhase0AttestationRewards(t)
+	require.Len(t, got.TotalRewards, len(want))
+	require.Len(t, got.IdealRewards, len(want))
+	_, _, st := tests.GetPhase0Random()
+	eligible := state.EligibleValidatorsIndicies(st)
+	require.Less(t, len(eligible), len(want))
+	for i, reward := range got.TotalRewards {
+		require.NotNil(t, reward.InclusionDelay)
+		require.Equal(t, want[i].inclusionDelay, *reward.InclusionDelay, "validator %d", i)
+		require.Equal(t, want[i].total, reward.Source+reward.Target+reward.Head+*reward.InclusionDelay+reward.Inactivity, "validator %d", i)
+
+		baseReward, err := st.BaseReward(uint64(i))
+		require.NoError(t, err)
+		require.NotNil(t, got.IdealRewards[i].InclusionDelay)
+		var ideal int64
+		if slices.Contains(eligible, uint64(i)) {
+			ideal = int64(baseReward - baseReward/st.BeaconConfig().ProposerRewardQuotient)
+		}
+		require.Equal(t, ideal, *got.IdealRewards[i].InclusionDelay, "validator %d", i)
 	}
 }
