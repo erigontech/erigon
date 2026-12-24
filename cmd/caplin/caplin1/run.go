@@ -151,6 +151,10 @@ func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
 }
 
 func ResolveCaplinRetention(ctx context.Context, indexPath string, config *clparams.CaplinConfig, logger log.Logger) error {
+	existed, err := dir.FileExist(filepath.Join(indexPath, "mdbx.dat"))
+	if err != nil {
+		return err
+	}
 	db, err := OpenCaplinIndexDb(ctx, indexPath)
 	if err != nil {
 		return err
@@ -166,6 +170,7 @@ func ResolveCaplinRetention(ctx context.Context, indexPath string, config *clpar
 	if err != nil {
 		return err
 	}
+	config.RetentionStored = stored != nil
 	if stored != nil {
 		if !config.RetentionSet {
 			config.Retention = *stored
@@ -179,6 +184,8 @@ func ResolveCaplinRetention(ctx context.Context, indexPath string, config *clpar
 			return fmt.Errorf("cannot change Caplin retention (stored %s, requested %s). To reset, stop the node, run erigon seg reset, delete %s and start with the new flags",
 				stored.Flags(), config.Retention.Flags(), filepath.Dir(indexPath))
 		}
+	} else if existed && !config.RetentionSet {
+		return nil
 	}
 	if err := beacon_indicies.WriteCaplinRetention(tx, config.Retention); err != nil {
 		return err
@@ -186,6 +193,7 @@ func ResolveCaplinRetention(ctx context.Context, indexPath string, config *clpar
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	config.RetentionStored = true
 	if stored != nil {
 		logger.Warn("Reduced Caplin retention", "old", stored.Flags(), "new", config.Retention.Flags())
 	}

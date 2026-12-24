@@ -20,7 +20,7 @@ Caplin is enabled by default, at which point an external consensus layer is no l
 
 ## Retention
 
-Embedded Caplin stores its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`. If you omit retention flags on the first start, Caplin stores `minimal` even if older data exists. On later starts without retention flags, it uses the stored setting. Standalone Caplin and nodes that use `--caplin.use-engine-api` ignore this setting.
+Embedded Caplin stores its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`. In a new data directory, Caplin stores the setting on the first start (default `minimal`). In a data directory from an older version, it stores the setting on the first start with a retention flag. Until then, it runs with `minimal` as before and stores no setting. On later starts without retention flags, it uses the stored setting. Standalone Caplin and nodes that use `--caplin.use-engine-api` ignore this setting.
 
 Caplin saves changes that keep less history. Erigon refuses to start if the new setting keeps more blocks, states or sidecars. It also refuses a switch between a sidecar distance and a fixed slot above zero. To make either change, stop the node. Run `erigon seg reset` for this data directory and chain. Delete `<datadir>/caplin`, then start with the new flags.
 

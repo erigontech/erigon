@@ -2239,7 +2239,7 @@ Caplin is enabled by default, at which point an external consensus layer is no l
 
 ## Retention
 
-Embedded Caplin stores its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`. If you omit retention flags on the first start, Caplin stores `minimal` even if older data exists. On later starts without retention flags, it uses the stored setting. Standalone Caplin and nodes that use `--caplin.use-engine-api` ignore this setting.
+Embedded Caplin stores its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`. In a new data directory, Caplin stores the setting on the first start (default `minimal`). In a data directory from an older version, it stores the setting on the first start with a retention flag. Until then, it runs with `minimal` as before and stores no setting. On later starts without retention flags, it uses the stored setting. Standalone Caplin and nodes that use `--caplin.use-engine-api` ignore this setting.
 
 Caplin saves changes that keep less history. Erigon refuses to start if the new setting keeps more blocks, states or sidecars. It also refuses a switch between a sidecar distance and a fixed slot above zero. To make either change, stop the node. Run `erigon seg reset` for this data directory and chain. Delete `<datadir>/caplin`, then start with the new flags.
 
@@ -3145,7 +3145,7 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 - `--caplin.adaptable-maximum-traffic-requirements`: Makes the node adaptable to traffic based on the number of validators.
   - Default: `true`
 
-- `--caplin.prune.mode value`: `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `minimal` keeps the chain's serving windows. `pruned` applies the other `--caplin.prune.*` flags to `minimal`. Without retention flags, embedded Caplin stores `minimal` on the first start. On later starts without retention flags, it uses the stored setting. See [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention).
+- `--caplin.prune.mode value`: `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `minimal` keeps the chain's serving windows. `pruned` applies the other `--caplin.prune.*` flags to `minimal`. In a new data directory, embedded Caplin stores the setting on the first start (default `minimal`). In a data directory from an older version, it stores the setting on the first start with a retention flag. Until then, it runs with `minimal` as before and stores no setting. On later starts without retention flags, it uses the stored setting. See [Caplin retention](https://docs.erigon.tech/fundamentals/caplin#retention).
 - `--caplin.prune.distance value`: Beacon blocks to keep beyond the block serving window: `keep-all`. A number is not available yet.
 - `--caplin.prune.sidecars value`: A slot count keeps blobs and data column sidecars for that many slots. The minimum is one serving window (131072 slots on mainnet, 262144 on Gnosis and Chiado). Caplin backfills only one window for a slot count. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both need `--caplin.prune.distance=keep-all` and keep data column sidecars only for the serving window. Any value makes Caplin take all data columns and store whole blobs.
 - `--caplin.prune.states value`: Historical beacon states to keep: `0` or `keep-all` (needs `--caplin.prune.distance=keep-all`).

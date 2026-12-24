@@ -124,6 +124,33 @@ func TestNewCaplinRetention(t *testing.T) {
 		minimalFlag = "--caplin.prune.mode=minimal"
 		archiveFlag = "--caplin.prune.mode=archive"
 	)
+	t.Run("upgrade without flags then archive", func(t *testing.T) {
+		stack := newStackWithTmpFile(t)
+		indexPath := stack.Config().Dirs.CaplinIndexing
+		db, err := caplin1.OpenCaplinIndexDb(t.Context(), indexPath)
+		require.NoError(t, err)
+		db.Close()
+
+		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+		var logs strings.Builder
+		logger := log.New()
+		logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+		_, err = New(t.Context(), stack, &cfg, nil, logger, nil)
+		require.ErrorContains(t, err, "clean tmp dir")
+		requireCaplinRetention(t, indexPath, nil)
+		require.Equal(t, minimal, cfg.CaplinConfig.Retention)
+		require.False(t, cfg.CaplinConfig.RetentionStored)
+		require.Empty(t, logs.String())
+
+		cfg.CaplinConfig.RetentionSet = true
+		cfg.CaplinConfig.Retention = archive
+		_, err = New(t.Context(), stack, &cfg, nil, logger, nil)
+		require.ErrorContains(t, err, "clean tmp dir")
+		requireCaplinRetention(t, indexPath, &archive)
+		require.Equal(t, archive, cfg.CaplinConfig.Retention)
+		require.True(t, cfg.CaplinConfig.RetentionStored)
+	})
+
 	for _, tc := range []struct {
 		name          string
 		stored, asked *clparams.CaplinRetention
@@ -179,6 +206,7 @@ func TestNewCaplinRetention(t *testing.T) {
 			default:
 				require.ErrorContains(t, err, "clean tmp dir")
 				require.Equal(t, tc.want, cfg.CaplinConfig.Retention)
+				require.True(t, cfg.CaplinConfig.RetentionStored)
 			}
 			output := logs.String()
 			switch {
@@ -195,18 +223,23 @@ func TestNewCaplinRetention(t *testing.T) {
 				require.Empty(t, output)
 			}
 
-			require.DirExists(t, dirs.CaplinIndexing)
-			db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
-			require.NoError(t, err)
-			defer db.Close()
-			tx, err := db.BeginRo(t.Context())
-			require.NoError(t, err)
-			defer tx.Rollback()
-			got, err := beacon_indicies.ReadCaplinRetention(tx)
-			require.NoError(t, err)
-			require.Equal(t, &tc.want, got)
+			requireCaplinRetention(t, dirs.CaplinIndexing, &tc.want)
 		})
 	}
+}
+
+func requireCaplinRetention(t *testing.T, indexPath string, want *clparams.CaplinRetention) {
+	t.Helper()
+	require.DirExists(t, indexPath)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), indexPath)
+	require.NoError(t, err)
+	defer db.Close()
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	got, err := beacon_indicies.ReadCaplinRetention(tx)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
 
 func TestNewSkipsCaplinRetention(t *testing.T) {
@@ -225,6 +258,7 @@ func TestNewSkipsCaplinRetention(t *testing.T) {
 			cfg.CaplinConfig.EnableEngineAPI = tc.engineAPI
 			_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
 			require.ErrorContains(t, err, "clean tmp dir")
+			require.False(t, cfg.CaplinConfig.RetentionStored)
 			require.NoDirExists(t, stack.Config().Dirs.CaplinIndexing)
 		})
 	}

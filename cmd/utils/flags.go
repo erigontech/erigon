@@ -1095,7 +1095,7 @@ var (
 	}
 	CaplinPruneModeFlag = cli.StringFlag{
 		Name:  "caplin.prune.mode",
-		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. Without retention flags, embedded Caplin uses the stored setting or stores minimal on first use.",
+		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. In a new data directory, embedded Caplin stores the setting on the first start (default minimal). In a data directory from an older version, it stores the setting on the first start with a retention flag. Until then, it runs with minimal as before and stores no setting. On later starts without retention flags, it uses the stored setting.",
 	}
 	CaplinPruneDistanceFlag = cli.StringFlag{
 		Name:  "caplin.prune.distance",

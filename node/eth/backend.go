@@ -299,6 +299,7 @@ func New(
 			return nil, fmt.Errorf("--caplin.snapgen cannot be combined with stored Caplin retention %s: blob snapshots are built contiguously from Deneb", caplinConfig.Retention.Flags())
 		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
+		config.CaplinConfig.RetentionStored = caplinConfig.RetentionStored
 	}
 
 	options := newOptions{}
