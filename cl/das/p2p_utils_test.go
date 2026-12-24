@@ -17,6 +17,7 @@
 package das
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -97,34 +98,45 @@ func TestVerifyKZGProofsBatch(t *testing.T) {
 	})
 }
 
-func TestVerifyPartialDataColumnSidecarKZGProofs(t *testing.T) {
-	columns, commitments := kzgBatchTestColumns(t)
-	column := columns[0]
-	blobs := commitments.Len()
-	require.Greater(t, blobs, 1)
-	newPartial := func(bitmap byte, blobIndices ...int) *cltypes.PartialDataColumnSidecar {
-		partial := cltypes.NewPartialDataColumnSidecar(clparams.FuluVersion)
-		partial.CellsPresentBitmap = solid.BitlistFromBytes([]byte{bitmap}, 8)
-		for _, i := range blobIndices {
-			partial.PartialColumn.Append(column.Column.Get(i))
-			partial.KzgProofs.Append(column.KzgProofs.Get(i))
+func partialCells(columns []*cltypes.DataColumnSidecar, commitments *solid.ListSSZ[*cltypes.KZGCommitment]) []PartialCell {
+	var cells []PartialCell
+	for _, column := range columns {
+		for blob := range commitments.Len() {
+			cells = append(cells, PartialCell{
+				Column:     column.Index,
+				Blob:       blob,
+				Commitment: commitments.Get(blob),
+				Cell:       column.Column.Get(blob),
+				Proof:      column.KzgProofs.Get(blob),
+			})
 		}
-		return partial
 	}
-	last := blobs - 1
-	require.NotEqual(t, cltypes.Cell{}, *column.Column.Get(last))
-	onlyLast := byte(1<<blobs | 1<<last)
+	return cells
+}
 
-	require.True(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(onlyLast, last), commitments, column.Index))
-	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(onlyLast, last), commitments, column.Index+1), "another column")
-	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(onlyLast, 0), commitments, column.Index), "the cell of another blob")
-	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(onlyLast), commitments, column.Index), "a missing cell")
-	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(byte(2<<blobs|1<<blobs), last), commitments, column.Index), "a blob without a commitment")
+func TestVerifyPartialCells(t *testing.T) {
+	columns, commitments := kzgBatchTestColumns(t)
+	cells := partialCells(columns, commitments)
+	last := commitments.Len() - 1
+	require.Positive(t, last)
+	require.NotEqual(t, *cells[0].Cell, *cells[last].Cell)
 
-	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(1<<blobs), commitments, column.Index), "no cells")
+	require.NoError(t, VerifyPartialCells(nil))
+	require.NoError(t, VerifyPartialCells(cells))
+	require.NoError(t, VerifyPartialCells([]PartialCell{cells[last], cells[last+1]}), "sparse cells of two columns")
 
-	column.Column.Get(last)[31] ^= 1
-	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(onlyLast, last), commitments, column.Index), "a changed cell")
+	for name, change := range map[string]func(c *PartialCell){
+		"another column":                 func(c *PartialCell) { c.Column++ },
+		"a column out of range":          func(c *PartialCell) { c.Column = 128 },
+		"the commitment of another blob": func(c *PartialCell) { c.Commitment = commitments.Get(0) },
+		"the cell of another blob":       func(c *PartialCell) { c.Cell = cells[0].Cell },
+		"the proof of another blob":      func(c *PartialCell) { c.Proof = cells[0].Proof },
+	} {
+		changed := slices.Clone(cells)
+		change(&changed[last])
+		require.Error(t, VerifyPartialCells(changed), name)
+		require.Error(t, VerifyPartialCells(changed[last:last+1]), name)
+	}
 }
 
 func TestSplitByKZGProofs(t *testing.T) {

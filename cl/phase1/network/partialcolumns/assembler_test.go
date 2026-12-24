@@ -1,0 +1,822 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+package partialcolumns
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	goethkzg "github.com/crate-crypto/go-eth-kzg"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/das"
+	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto/kzg"
+	"github.com/erigontech/erigon/common/length"
+)
+
+var testRoot = common.Hash{1}
+
+// harness runs an assembler with a fake verifier, which rejects each cell that testCell did not make. Use it in a
+// synctest bubble.
+type harness struct {
+	*assembler
+	t *testing.T
+
+	mu          sync.Mutex
+	hold        chan struct{} // when set, each verifier call first receives from it
+	batches     [][]das.PartialCell
+	completed   [][]uint64
+	rejected    []string
+	completeErr error
+}
+
+func newHarness(t *testing.T) *harness {
+	h := &harness{t: t}
+	h.assembler = newAssembler(t.Context(), h.onComplete, func(source string, root common.Hash, column uint64) {
+		h.addBlock(blockInfo{root: root, slot: 10, blobs: 1, columns: []uint64{column}}) // blocks if the lock is held
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.rejected = append(h.rejected, fmt.Sprintf("%s/%d", source, column))
+		require.Equal(t, testRoot, root)
+	})
+	h.verify = func(cells []das.PartialCell) error {
+		h.mu.Lock()
+		h.batches = append(h.batches, cells)
+		hold := h.hold
+		h.mu.Unlock()
+		if hold != nil {
+			<-hold
+		}
+		for _, c := range cells {
+			if want := testCell(c.Column, c.Blob); *c.Cell != *want.Cell || *c.Proof != *want.Proof {
+				return errors.New("invalid cell")
+			}
+		}
+		return nil
+	}
+	return h
+}
+
+func (h *harness) onComplete(_ context.Context, columns []*cltypes.DataColumnSidecar) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var indices []uint64
+	for _, c := range columns {
+		indices = append(indices, c.Index)
+	}
+	h.completed = append(h.completed, indices)
+	return h.completeErr
+}
+
+func (h *harness) completedCalls() [][]uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.completed)
+}
+
+func (h *harness) rejectedSources() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.rejected)
+}
+
+func (h *harness) setCompleteErr(err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.completeErr = err
+}
+
+func (h *harness) start(blobs int, columns ...uint64) {
+	h.addBlock(blockInfo{root: testRoot, slot: 10, version: clparams.GloasVersion, blobs: blobs, columns: columns})
+}
+
+func (h *harness) send(source string, cells ...das.PartialCell) {
+	h.t.Helper()
+	require.NoError(h.t, h.addCells(source, testRoot, cells))
+}
+
+// batchSizes also checks that no batch holds two copies of a cell.
+func (h *harness) batchSizes() []int {
+	h.t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var sizes []int
+	for _, batch := range h.batches {
+		seen := make(map[[2]uint64]bool)
+		for _, c := range batch {
+			key := [2]uint64{c.Column, uint64(c.Blob)}
+			require.False(h.t, seen[key], "two copies of a cell in one batch")
+			seen[key] = true
+		}
+		sizes = append(sizes, len(batch))
+	}
+	return sizes
+}
+
+func (h *harness) requireIdle() {
+	h.t.Helper()
+	h.assembler.mu.Lock()
+	defer h.assembler.mu.Unlock()
+	require.False(h.t, h.completing)
+	for _, b := range h.blocks {
+		require.Empty(h.t, b.queue)
+		require.Zero(h.t, b.queuedCopies)
+		require.Empty(h.t, b.completed)
+		require.False(h.t, b.verifying)
+		for _, s := range b.sources {
+			require.Empty(h.t, s.queued)
+		}
+		for _, c := range b.columns {
+			require.Equal(h.t, make([]int, b.blobs), c.copies)
+		}
+	}
+}
+
+func testCell(column uint64, blob int) das.PartialCell {
+	c := das.PartialCell{Column: column, Blob: blob, Commitment: &cltypes.KZGCommitment{}, Cell: &cltypes.Cell{}, Proof: &cltypes.KZGProof{}}
+	binary.BigEndian.PutUint64(c.Cell[:], column<<32|uint64(blob))
+	return c
+}
+
+func badCell(column uint64, blob int, variant byte) das.PartialCell {
+	c := testCell(column, blob)
+	c.Cell[100] = variant
+	return c
+}
+
+func testCells(column uint64, blobs int) []das.PartialCell {
+	cells := make([]das.PartialCell, blobs)
+	for blob := range cells {
+		cells[blob] = testCell(column, blob)
+	}
+	return cells
+}
+
+func TestAssemblerBatchesWhileVerifying(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		h.start(2, 3, 5)
+
+		h.send("a", testCell(3, 0))
+		synctest.Wait()
+		require.Equal(t, []int{1}, h.batchSizes(), "the first cell does not wait for others")
+
+		h.send("a", testCell(3, 1))
+		h.send("b", testCells(5, 2)...)
+		h.send("c", testCells(5, 2)...)
+		h.send("c", testCells(7, 2)...)
+		close(h.hold)
+		synctest.Wait()
+
+		require.Equal(t, []int{1, 3}, h.batchSizes(), "copies and columns that are not needed are not verified")
+		require.Len(t, h.completedCalls(), 1)
+		require.ElementsMatch(t, []uint64{3, 5}, h.completedCalls()[0])
+		require.Empty(t, h.rejectedSources())
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerBuildsSidecar(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		var got *cltypes.DataColumnSidecar
+		h.complete = func(_ context.Context, columns []*cltypes.DataColumnSidecar) error {
+			got = columns[0]
+			return nil
+		}
+		h.start(3, 4)
+		h.send("a", testCell(4, 2), testCell(4, 0))
+		synctest.Wait()
+		h.start(3, 4)
+		h.send("b", testCell(4, 1))
+		synctest.Wait()
+
+		require.Equal(t, clparams.GloasVersion, got.Version())
+		require.Equal(t, uint64(4), got.Index)
+		require.Equal(t, uint64(10), got.Slot)
+		require.Equal(t, testRoot, got.BeaconBlockRoot)
+		require.Equal(t, 3, got.Column.Len())
+		require.Equal(t, 3, got.KzgProofs.Len())
+		for blob := range 3 {
+			require.Equal(t, testCell(4, blob).Cell, got.Column.Get(blob))
+		}
+	})
+}
+
+func TestAssemblerRejectsOnlyInvalidSource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		h.start(3, 1)
+		h.send("first", testCell(1, 2))
+		synctest.Wait()
+
+		// The valid cell of the bad source is lost with the invalid one, so the copy of the good source must survive.
+		h.send("bad", testCell(1, 0), badCell(1, 1, 1))
+		h.send("good", testCell(1, 0), testCell(1, 1))
+		h.send("other", testCell(1, 0))
+		close(h.hold)
+		synctest.Wait()
+
+		require.Equal(t, []string{"bad/1"}, h.rejectedSources())
+		require.Equal(t, [][]uint64{{1}}, h.completedCalls())
+		require.ErrorIs(t, h.addCells("bad", testRoot, testCells(1, 1)), errSourceRejected)
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerRejectsOneSourceOfMixedBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		h.start(2, 1, 2, 3)
+		h.send("first", testCell(1, 0))
+		synctest.Wait()
+
+		h.send("good", testCells(2, 2)...)
+		h.send("bad", badCell(3, 0, 1))
+		h.send("good", testCell(1, 1))
+		h.send("bad", testCell(3, 1))
+		close(h.hold)
+		synctest.Wait()
+
+		require.Equal(t, []int{1, 5, 3, 2}, h.batchSizes(), "each source is verified once after the mixed batch fails")
+		require.Equal(t, []string{"bad/3"}, h.rejectedSources())
+		require.Len(t, h.completedCalls(), 1)
+		require.ElementsMatch(t, []uint64{1, 2}, h.completedCalls()[0])
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerComparesVerifiedCells(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(2, 1)
+		h.send("a", testCell(1, 0))
+		synctest.Wait()
+
+		h.send("copy", testCell(1, 0))
+		badProof := testCell(1, 0)
+		badProof.Proof[0] = 1
+		require.ErrorIs(t, h.addCells("bad cell", testRoot, []das.PartialCell{testCell(1, 1), badCell(1, 0, 1)}), errInvalidCell)
+		require.ErrorIs(t, h.addCells("bad proof", testRoot, []das.PartialCell{badProof}), errInvalidCell)
+		require.ErrorIs(t, h.addCells("bad cell", testRoot, testCells(1, 1)), errSourceRejected)
+		synctest.Wait()
+
+		require.Equal(t, []int{1}, h.batchSizes(), "no KZG call for a cell that is already verified")
+		require.Equal(t, []string{"bad cell/1", "bad proof/1"}, h.rejectedSources())
+		require.Empty(t, h.completedCalls())
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerRejectsSourceOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(3, 1)
+		h.send("a", testCell(1, 0))
+		synctest.Wait()
+
+		h.hold = make(chan struct{})
+		h.send("bad", badCell(1, 1, 1))
+		synctest.Wait()
+		require.ErrorIs(t, h.addCells("bad", testRoot, []das.PartialCell{badCell(1, 0, 1)}), errInvalidCell)
+		close(h.hold)
+		synctest.Wait()
+
+		require.Equal(t, []string{"bad/1"}, h.rejectedSources())
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerComparesQueuedCellsWithVerifiedOnes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		h.start(2, 1)
+		h.send("a", testCell(1, 0))
+		synctest.Wait()
+
+		h.send("copy", testCell(1, 0))
+		h.send("bad", testCell(1, 1), badCell(1, 0, 1))
+		close(h.hold)
+		synctest.Wait()
+
+		require.Equal(t, []int{1}, h.batchSizes())
+		require.Equal(t, []string{"bad/1"}, h.rejectedSources())
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerStopsWhenBudgetIsUsedUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(1, 1, 2)
+		var err error
+		sources := 0
+		for ; err == nil; sources++ {
+			require.Less(t, sources, verifyBudgetBase, "the budget has no effect")
+			err = h.addCells(fmt.Sprint(sources), testRoot, []das.PartialCell{badCell(1, 0, 1)})
+			time.Sleep(batchInterval)
+			synctest.Wait()
+		}
+		require.ErrorIs(t, err, errBudgetUsed)
+		require.Equal(t, sources-1, len(h.rejectedSources()))
+		require.Equal(t, (verifyBudgetBase+2*verifyBudgetPerCell)/(verifyCallCost+1), len(h.rejectedSources()))
+		h.requireIdle()
+
+		h.addBlock(blockInfo{root: common.Hash{2}, slot: 11, version: clparams.GloasVersion, blobs: 1, columns: []uint64{1}})
+		require.NoError(t, h.addCells("0", common.Hash{2}, testCells(1, 1)))
+		synctest.Wait()
+		require.Equal(t, [][]uint64{{1}}, h.completedCalls(), "another block has its own budget and sources")
+	})
+}
+
+func (h *harness) setBudget(cells int) {
+	h.assembler.mu.Lock()
+	defer h.assembler.mu.Unlock()
+	h.blocks[testRoot].budget = cells
+}
+
+func TestAssemblerNeverExceedsBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		h.start(2, 1, 2, 3, 4)
+		h.send("first", testCell(1, 0))
+		synctest.Wait()
+		h.send("bad", badCell(2, 0, 1))
+		h.send("a", testCells(3, 2)...)
+		h.send("b", testCell(4, 0))
+		h.setBudget(4 + verifyCallCost + 2*(1+verifyCallCost))
+		close(h.hold)
+		synctest.Wait()
+
+		require.Equal(t, []int{1, 4, 1, 1}, h.batchSizes(), "the budget is one cell short for source a, but not for b")
+		require.Equal(t, 1, h.blocks[testRoot].columns[4].missing)
+		require.ErrorIs(t, h.addCells("c", testRoot, testCells(2, 1)), errBudgetUsed)
+		h.requireIdle()
+	})
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(5, 1)
+		h.setBudget(3 + verifyCallCost)
+		h.send("a", testCells(1, 5)...)
+		synctest.Wait()
+
+		require.Equal(t, []int{3}, h.batchSizes())
+		h.requireIdle()
+	})
+}
+
+func columnRange(n int) []uint64 {
+	columns := make([]uint64, n)
+	for i := range columns {
+		columns[i] = uint64(i)
+	}
+	return columns
+}
+
+func TestAssemblerCompletesWithCellsOneByOne(t *testing.T) {
+	for _, tc := range []struct {
+		blobs int
+		every time.Duration
+	}{
+		{blobs: 21, every: 4 * time.Millisecond},
+		{blobs: 2, every: batchInterval + time.Millisecond},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newHarness(t)
+			columns := columnRange(128)
+			h.start(tc.blobs, columns...)
+			for _, column := range columns {
+				for blob := range tc.blobs {
+					h.send("a", testCell(column, blob))
+					time.Sleep(tc.every)
+				}
+			}
+			time.Sleep(time.Second)
+			synctest.Wait()
+			require.Len(t, slices.Concat(h.completedCalls()...), len(columns))
+			h.requireIdle()
+		})
+	}
+}
+
+func TestAssemblerLimitsCopies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		const blobs = 64
+		h.start(blobs, 1, 2)
+		h.send("first", testCell(1, 0))
+		synctest.Wait()
+
+		for i := range minQueuedCopies/blobs + 1 {
+			h.send(fmt.Sprint(i), testCells(1, blobs)...)
+			h.send(fmt.Sprint(i), testCells(1, blobs)...)
+		}
+		require.Equal(t, minQueuedCopies, h.blocks[testRoot].queuedCopies, "a source queues each cell once")
+		require.ErrorIs(t, h.addCells("last", testRoot, testCells(1, blobs)), errQueueFull)
+		other := common.Hash{2}
+		h.addBlock(blockInfo{root: other, slot: 11, version: clparams.GloasVersion, blobs: blobs, columns: []uint64{1}})
+		require.NoError(t, h.addCells("a", other, testCells(1, blobs)))
+		require.NoError(t, h.addCells("b", other, testCells(1, blobs)), "each block has its own limit")
+		h.send("last", testCells(2, blobs)...)
+		close(h.hold)
+		synctest.Wait()
+
+		h.requireIdle()
+		require.ElementsMatch(t, []int{1, 2*blobs - 1, blobs}, h.batchSizes())
+		require.ElementsMatch(t, []uint64{1, 2, 1}, slices.Concat(h.completedCalls()...))
+		h.send("copy", testCells(1, blobs)...)
+		h.requireIdle()
+	})
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		const blobs = 21
+		columns := columnRange(128)
+		h.start(blobs, columns...)
+		h.send("first", testCell(0, 0))
+		synctest.Wait()
+		for _, source := range []string{"a", "b"} {
+			for _, column := range columns {
+				h.send(source, testCells(column, blobs)...)
+			}
+		}
+		require.Equal(t, len(columns)*blobs, h.blocks[testRoot].queuedCopies, "a large block has room for one copy of every cell")
+		close(h.hold)
+		synctest.Wait()
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerDoesNotKeepDroppedCells(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(5, 1)
+		h.send("a", testCells(1, 4)...)
+		synctest.Wait()
+		cells := testCells(1, 5)
+		h.send("b", cells...)
+		for _, cell := range cells[1:] {
+			require.Nil(t, cell.Cell)
+		}
+	})
+}
+
+func TestAssemblerLimitsParallelCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.verifySlots = make(chan struct{}, 2)
+		h.hold = make(chan struct{})
+		for i := range byte(3) {
+			root := common.Hash{i + 1}
+			h.addBlock(blockInfo{root: root, slot: 10, version: clparams.GloasVersion, blobs: 1, columns: []uint64{1}})
+			require.NoError(t, h.addCells("a", root, testCells(1, 1)))
+		}
+		synctest.Wait()
+		require.Len(t, h.batchSizes(), 2)
+		close(h.hold)
+		synctest.Wait()
+		require.Len(t, h.batchSizes(), 3)
+	})
+}
+
+func TestAssemblerSplitsLargeBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		const blobs = 50
+		columns := columnRange(20)
+		h.start(blobs, columns...)
+		h.send("first", testCell(0, 0))
+		synctest.Wait()
+		for _, column := range columns {
+			h.send("a", testCells(column, blobs)...)
+		}
+		close(h.hold)
+		synctest.Wait()
+
+		require.Equal(t, []int{1, maxBatchCells, len(columns)*blobs - 1 - maxBatchCells}, h.batchSizes())
+		require.Len(t, slices.Concat(h.completedCalls()...), len(columns))
+	})
+}
+
+func TestAssemblerEvictsOldestBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		h.start(1, 1, 2)
+		h.send("a", testCell(1, 0))
+		synctest.Wait()
+		h.send("a", testCell(2, 0))
+
+		add := func(root byte, slot uint64) {
+			h.addBlock(blockInfo{root: common.Hash{root}, slot: slot, version: clparams.GloasVersion, blobs: 1, columns: []uint64{1}})
+		}
+		for i := range byte(maxBlocks) {
+			add(i+2, uint64(i)+11)
+		}
+		add(100, 5)
+		require.Len(t, h.blocks, maxBlocks)
+		require.ErrorIs(t, h.addCells("a", testRoot, testCells(1, 1)), errUnknownBlock)
+		require.ErrorIs(t, h.addCells("a", common.Hash{100}, testCells(1, 1)), errUnknownBlock, "older than every block")
+		h.requireIdle()
+
+		close(h.hold)
+		synctest.Wait()
+		require.Equal(t, []int{1}, h.batchSizes(), "the queued cells of the dropped block are not verified")
+		require.Empty(t, h.completedCalls())
+	})
+}
+
+func TestAssemblerAddColumn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		h.start(2, 1, 2)
+		h.send("a", testCells(1, 2)...)
+		synctest.Wait()
+
+		full := cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion)
+		full.Index = 1
+		for _, c := range testCells(1, 2) {
+			full.Column.Append(c.Cell)
+			full.KzgProofs.Append(c.Proof)
+		}
+		h.send("copy", testCells(1, 2)...)
+		h.send("bad", badCell(1, 1, 1))
+		h.addColumn(testRoot, full)
+		h.addColumn(common.Hash{9}, full)
+		close(h.hold)
+		synctest.Wait()
+
+		require.Equal(t, []int{2}, h.batchSizes())
+		require.Empty(t, h.completedCalls(), "the column was stored in another way")
+		require.Zero(t, h.blocks[testRoot].columns[1].missing)
+		require.Equal(t, []string{"bad/1"}, h.rejectedSources())
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerDropsBlockDuringSourceChecks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		h.start(1, 1, 2, 3)
+		h.send("first", testCell(1, 0))
+		synctest.Wait()
+		h.send("bad", badCell(2, 0, 1))
+		h.send("good", testCell(3, 0))
+		h.hold <- struct{}{}
+		synctest.Wait()
+		for i := range byte(maxBlocks) {
+			h.addBlock(blockInfo{root: common.Hash{i + 2}, slot: uint64(i) + 11, blobs: 1, columns: []uint64{1}})
+		}
+		close(h.hold)
+		synctest.Wait()
+		require.Equal(t, []int{1, 2}, h.batchSizes())
+	})
+}
+
+func TestAssemblerRetriesHandOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(1, 1, 2, 3)
+		h.setCompleteErr(errors.New("disk full"))
+		h.send("a", testCell(1, 0))
+		synctest.Wait()
+		h.setCompleteErr(nil)
+		h.send("a", testCell(2, 0))
+		synctest.Wait()
+		require.Equal(t, []int{1, 1}, h.batchSizes(), "a retry does not delay the verification")
+		require.Equal(t, [][]uint64{{1}}, h.completedCalls())
+		time.Sleep(completeRetryDelay)
+		synctest.Wait()
+		require.Equal(t, [][]uint64{{1}, {1}, {2}}, h.completedCalls())
+
+		h.setCompleteErr(errors.New("disk full"))
+		h.send("a", testCell(3, 0))
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.Len(t, h.completedCalls(), 3+maxCompleteAttempts)
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerSlowStorageKeepsOneDroppedBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		storage := make(chan struct{})
+		var stored []uint64
+		h.complete = func(_ context.Context, columns []*cltypes.DataColumnSidecar) error {
+			<-storage
+			for _, c := range columns {
+				stored = append(stored, c.Slot)
+			}
+			return nil
+		}
+		for i := range uint64(3 * maxBlocks) {
+			root := common.Hash{byte(i) + 1}
+			h.addBlock(blockInfo{root: root, slot: i, version: clparams.GloasVersion, blobs: 1, columns: []uint64{1}})
+			require.NoError(t, h.addCells("a", root, testCells(1, 1)))
+			synctest.Wait()
+		}
+		close(storage)
+		synctest.Wait()
+		require.ElementsMatch(t, []uint64{0, 8, 9, 10, 11}, stored)
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerStopsOnShutdown(t *testing.T) {
+	for name, start := range map[string]func(h *harness){
+		"waiting for a slot": func(h *harness) {
+			for range cap(h.verifySlots) {
+				h.verifySlots <- struct{}{}
+			}
+		},
+		"waiting for the next batch": func(h *harness) { h.blocks[testRoot].batches = unpacedBatches },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				h.ctx = ctx
+				h.start(1, 1)
+				start(h)
+				h.send("a", testCell(1, 0))
+				synctest.Wait()
+				cancel()
+				time.Sleep(time.Minute)
+				require.Empty(t, h.batchSizes())
+				require.ErrorIs(t, h.addCells("b", testRoot, testCells(1, 1)), context.Canceled)
+			})
+		})
+	}
+	t.Run("waiting for a retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newHarness(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			h.ctx = ctx
+			h.setCompleteErr(errors.New("disk full"))
+			h.start(1, 1)
+			h.send("a", testCell(1, 0))
+			synctest.Wait()
+			cancel()
+			time.Sleep(time.Minute)
+			require.Len(t, h.completedCalls(), 1)
+		})
+	})
+	t.Run("checking the sources of a failed batch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newHarness(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			h.ctx = ctx
+			h.hold = make(chan struct{})
+			h.start(1, 1, 2, 3)
+			h.send("first", testCell(1, 0))
+			synctest.Wait()
+			h.send("bad", badCell(2, 0, 1))
+			h.send("good", testCell(3, 0))
+			h.hold <- struct{}{}
+			synctest.Wait()
+			cancel()
+			close(h.hold)
+			synctest.Wait()
+			require.Equal(t, []int{1, 2}, h.batchSizes())
+		})
+	})
+}
+
+func TestMaxVerifyCalls(t *testing.T) {
+	for cores, want := range map[int]int{1: 1, 4: 1, 5: 2, 8: 2, 64: 2} {
+		require.Equal(t, want, maxVerifyCalls(cores), "cores=%d", cores)
+	}
+}
+
+func TestAssemblerConcurrentSources(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(6, 1, 2, 3, 4)
+		var wg sync.WaitGroup
+		for source := range 8 {
+			wg.Go(func() {
+				name := fmt.Sprint(source)
+				for i := range 4 {
+					column := uint64((source+i)%4 + 1)
+					cells := testCells(column, 6)
+					if source == 0 {
+						cells[5] = badCell(column, 5, 1)
+					}
+					if err := h.addCells(name, testRoot, cells); source != 0 {
+						require.NoError(t, err)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		synctest.Wait()
+
+		require.ElementsMatch(t, []uint64{1, 2, 3, 4}, slices.Concat(h.completedCalls()...))
+		require.Len(t, h.rejectedSources(), 1)
+		h.requireIdle()
+	})
+}
+
+func realCells(tb testing.TB, blobs, columns int) []das.PartialCell {
+	tb.Helper()
+	var cells []das.PartialCell
+	for blobIndex := range blobs {
+		var blob goethkzg.Blob
+		for i := range goethkzg.ScalarsPerBlob {
+			binary.BigEndian.PutUint64(blob[i*32+24:], uint64((i+1)*(blobIndex+1)))
+		}
+		commitment, err := kzg.Ctx().BlobToKZGCommitment(&blob, 0)
+		require.NoError(tb, err)
+		blobCells, proofs, err := peerdasutils.ComputeCellsAndKZGProofs(blob[:])
+		require.NoError(tb, err)
+		for column := range columns {
+			cells = append(cells, das.PartialCell{
+				Column:     uint64(column),
+				Blob:       blobIndex,
+				Commitment: (*cltypes.KZGCommitment)(&commitment),
+				Cell:       &blobCells[column],
+				Proof:      &proofs[column],
+			})
+		}
+	}
+	return cells
+}
+
+func TestAssemblerWithRealProofs(t *testing.T) {
+	const blobs, columns = 3, 4
+	completed := make(chan *cltypes.DataColumnSidecar, columns)
+	rejected := make(chan string, 1)
+	a := newAssembler(t.Context(), func(_ context.Context, sidecars []*cltypes.DataColumnSidecar) error {
+		for _, sidecar := range sidecars {
+			completed <- sidecar
+		}
+		return nil
+	}, func(source string, _ common.Hash, _ uint64) { rejected <- source })
+	a.addBlock(blockInfo{root: testRoot, slot: 10, version: clparams.GloasVersion, blobs: blobs, columns: []uint64{0, 1, 2, 3}})
+
+	cells := realCells(t, blobs, columns)
+	commitments := solid.NewStaticListSSZ[*cltypes.KZGCommitment](blobs, length.Bytes48)
+	for blob := range blobs {
+		commitments.Append(cells[blob*columns].Commitment)
+	}
+	bad := cells[0]
+	bad.Cell = cells[1].Cell
+	require.NoError(t, a.addCells("bad", testRoot, []das.PartialCell{bad}))
+	require.Equal(t, "bad", receive(t, rejected))
+	for i, cell := range cells {
+		require.NoError(t, a.addCells(fmt.Sprint(i%2), testRoot, []das.PartialCell{cell}))
+	}
+	var indices []uint64
+	for range columns {
+		sidecar := receive(t, completed)
+		indices = append(indices, sidecar.Index)
+		require.True(t, das.VerifyDataColumnSidecarKZGProofsWithCommitments(sidecar, commitments))
+	}
+	require.ElementsMatch(t, []uint64{0, 1, 2, 3}, indices)
+}
+
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "nothing received")
+		panic("unreachable")
+	}
+}

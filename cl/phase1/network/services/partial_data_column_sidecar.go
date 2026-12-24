@@ -35,12 +35,26 @@ const maxPartialHeaders = 64
 
 var (
 	verifyPartialDataColumnHeaderInclusionProof = das.VerifyPartialDataColumnHeaderInclusionProof
-	verifyPartialDataColumnSidecarKZGProofs     = das.VerifyPartialDataColumnSidecarKZGProofs
+	verifyPartialCells                          = das.VerifyPartialCells
 )
 
 func (s *dataColumnSidecarService) ValidatePartial(ctx context.Context, columnIndex uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) error {
+	cells, err := s.preparePartial(ctx, columnIndex, groupID, sidecar)
+	if err != nil || len(cells) == 0 {
+		return err
+	}
+	// [REJECT] The cell and proof data passes KZG verification.
+	if err := verifyPartialCells(cells); err != nil {
+		return fmt.Errorf("invalid kzg proofs for partial data column sidecar: %w", err)
+	}
+	return nil
+}
+
+// preparePartial applies every gossip rule except the KZG verification and returns the cells left to verify. A Fulu
+// message with only a header has none.
+func (s *dataColumnSidecarService) preparePartial(ctx context.Context, columnIndex uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) ([]das.PartialCell, error) {
 	if s.syncDataManager.Syncing() {
-		return ErrIgnore
+		return nil, ErrIgnore
 	}
 	isGloas := sidecar.Version() >= clparams.GloasVersion
 	header := sidecar.GetHeader()
@@ -48,15 +62,15 @@ func (s *dataColumnSidecarService) ValidatePartial(ctx context.Context, columnIn
 
 	// [REJECT] The message contains at least one cell or, in Fulu, a header.
 	if numCells == 0 && (isGloas || header == nil) {
-		return errors.New("partial data column sidecar is empty")
+		return nil, errors.New("partial data column sidecar is empty")
 	}
 	// [REJECT] The cell count equals the number of set bits in the bitmap.
 	if sidecar.PartialColumn.Len() != numCells {
-		return fmt.Errorf("partial data column sidecar has %d cells but %d set bits", sidecar.PartialColumn.Len(), numCells)
+		return nil, fmt.Errorf("partial data column sidecar has %d cells but %d set bits", sidecar.PartialColumn.Len(), numCells)
 	}
 	// [REJECT] The proof count equals the number of set bits in the bitmap.
 	if sidecar.KzgProofs.Len() != numCells {
-		return fmt.Errorf("partial data column sidecar has %d proofs but %d set bits", sidecar.KzgProofs.Len(), numCells)
+		return nil, fmt.Errorf("partial data column sidecar has %d proofs but %d set bits", sidecar.KzgProofs.Len(), numCells)
 	}
 
 	var kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]
@@ -67,18 +81,24 @@ func (s *dataColumnSidecarService) ValidatePartial(ctx context.Context, columnIn
 		kzgCommitments, err = s.partialFuluCommitments(ctx, groupID.BeaconBlockRoot, header, sidecar.Version())
 	}
 	if err != nil || numCells == 0 {
-		return err
+		return nil, err
 	}
 
 	// [REJECT] The bitmap length equals the number of commitments.
 	if sidecar.CellsPresentBitmap.Bits() != kzgCommitments.Len() {
-		return fmt.Errorf("partial data column sidecar bitmap has %d bits for %d commitments", sidecar.CellsPresentBitmap.Bits(), kzgCommitments.Len())
+		return nil, fmt.Errorf("partial data column sidecar bitmap has %d bits for %d commitments", sidecar.CellsPresentBitmap.Bits(), kzgCommitments.Len())
 	}
-	// [REJECT] The cell and proof data passes KZG verification.
-	if !verifyPartialDataColumnSidecarKZGProofs(sidecar, kzgCommitments, columnIndex) {
-		return errors.New("invalid kzg proofs for partial data column sidecar")
+	cells := make([]das.PartialCell, numCells)
+	for i, blob := range sidecar.CellsPresentBitmap.GetOnIndices() {
+		cells[i] = das.PartialCell{
+			Column:     columnIndex,
+			Blob:       blob,
+			Commitment: kzgCommitments.Get(blob),
+			Cell:       sidecar.PartialColumn.Get(i),
+			Proof:      sidecar.KzgProofs.Get(i),
+		}
 	}
-	return nil
+	return cells, nil
 }
 
 // partialGloasCommitments returns the commitments of the group's block from its bid.
