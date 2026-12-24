@@ -335,6 +335,14 @@ func addSszTests() {
 		With("AttestingIndices", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) progressiveUint64List {
 			return progressiveUint64List{cltypes.NewIndexedAttestationWithConfig(clparams.GloasVersion, cfg).AttestingIndices}
 		})).
+		With("AttestingSet", sszStaticTestNewObjectByFunc(
+			func(clparams.StateVersion) *cltypes.AttestingSet {
+				return cltypes.NewAttestingSet()
+			}, withTestJson(), runAfterVersion(clparams.IzarVersion),
+		)).
+		With("AttestingSetIndices", listSSZStaticFrom(clparams.IzarVersion, func(*clparams.BeaconChainConfig) progressiveUint64List {
+			return progressiveUint64List{cltypes.NewAttestingSet().Core}
+		})).
 		With("BLSToExecutionChanges", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.SignedBLSToExecutionChange] {
 			return gloasBody(cfg).ExecutionChanges
 		})).
