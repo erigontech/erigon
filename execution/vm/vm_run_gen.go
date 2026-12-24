@@ -9,6 +9,7 @@ import (
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/state"
 )
 
 // run is runTraced without the tracing code and with the fast path.
@@ -759,6 +760,14 @@ run:
 						pc++
 						continue run
 					}
+				case TLOAD:
+					if jt[TLOAD].constantGas != 0 && sLen >= 1 && gasLeft >= params.WarmStorageReadCostEIP2929 {
+						gasLeft -= params.WarmStorageReadCostEIP2929
+						loc := callContext.Stack.peek()
+						*loc = evm.TransactionState().GetTransientState(callContext.Contract.Address(), (*state.TransientKey)(loc))
+						pc++
+						continue run
+					}
 				case CALLDATACOPY:
 					if sLen >= 3 && callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 						gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
@@ -1043,6 +1052,7 @@ var isColdOp = [256]bool{
 	MSIZE:          true,
 	MSTORE8:        true,
 	GAS:            true,
+	TLOAD:          true,
 	CALLDATACOPY:   true,
 	CODECOPY:       true,
 	RETURNDATACOPY: true,

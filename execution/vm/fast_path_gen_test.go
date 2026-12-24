@@ -110,6 +110,7 @@ var fastPathOps = map[OpCode]fastPathWant{
 	MSIZE:          {opMsize, GasQuickStep, 0, 1, nil, nil},
 	MSTORE8:        {opMstore8, GasFastestStep, 2, 0, memoryMStore8, gasMStore8},
 	GAS:            {opGas, GasQuickStep, 0, 1, nil, nil},
+	TLOAD:          {opTload, params.WarmStorageReadCostEIP2929, 1, 1, nil, nil},
 	CALLDATACOPY:   {opCallDataCopy, GasFastestStep, 3, 0, memoryCallDataCopy, gasCallDataCopy},
 	CODECOPY:       {opCodeCopy, GasFastestStep, 3, 0, memoryCodeCopy, gasCodeCopy},
 	RETURNDATACOPY: {opReturnDataCopy, GasFastestStep, 3, 0, memoryReturnDataCopy, gasReturnDataCopy},
