@@ -281,7 +281,7 @@ func Downloader(cmd *cobra.Command, logger log.Logger) error {
 	webseedsList := common.CliString2Array(cobraFlagValues.webseeds)
 	known, err := snapcfg.Webseeds(ctx, chain)
 	if err != nil {
-		return err
+		logger.Warn("[snapshots] no webseeds; downloading from peers only, which is slower", "err", err)
 	}
 	webseedsList = append(webseedsList, known...)
 	cfg, err := downloadercfg.New(

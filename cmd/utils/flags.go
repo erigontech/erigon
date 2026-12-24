@@ -2538,12 +2538,12 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			// Unfortunately we don't take webseed URL here in the native format.
 			webseedsList = common.CliString2Array(ctx.String(WebSeedsFlag.Name))
 		} else {
+			// A webseed only makes fetching faster — the files are addressed
+			// by infohash and come from peers without one — so this is never
+			// a reason not to start.
 			known, err := snapcfg.Webseeds(nodeCtx, chain)
 			if err != nil {
-				// Starting without one leaves the node unable to fetch over
-				// HTTP at all, which surfaces much later as a stalled sync
-				// with no cause attached. Pass --webseed to override.
-				Fatalf("%v", err)
+				logger.Warn("[snapshots] no webseeds; downloading from peers only, which is slower", "err", err)
 			}
 			webseedsList = append(webseedsList, known...)
 		}
