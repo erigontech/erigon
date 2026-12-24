@@ -167,7 +167,8 @@ type BlobHistoryDownloader struct {
 	retryRanges            []blobRetryRange
 	retryRangeCursor       uint64
 	// archiveBlobs indicates whether to archive all blobs or just recent ones
-	archiveBlobs    bool
+	archiveBlobs bool
+	// archiveFromSlot bounds the archive backfill from below; zero archives from Deneb
 	archiveFromSlot uint64
 	// immediateBlobsBackfilling indicates whether to backfill blobs immediately
 	immediateBlobsBackfilling bool
@@ -516,7 +517,7 @@ func (b *BlobHistoryDownloader) Running() bool {
 
 // Start begins the blob history download loop, querying every 12 seconds
 func (b *BlobHistoryDownloader) Start() {
-	if !b.archiveBlobs && b.archiveFromSlot == 0 && !b.immediateBlobsBackfilling {
+	if !b.archiveBlobs && !b.immediateBlobsBackfilling {
 		return // nothing to do
 	}
 	if b.running.Swap(true) {
@@ -596,6 +597,7 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 	retryFloor := uint64(0)
 	blobRetentionFloor := uint64(0)
 	fuluRetentionFloor := uint64(0)
+	// in case of non-archive mode, we only backfill the last relevant epochs;
 	// a bounded archive stops at its start slot or the serving window, whichever is lower
 	if !b.archiveBlobs || b.archiveFromSlot > 0 {
 		retentionSlot := b.ethClock.GetCurrentSlot()
@@ -603,9 +605,7 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 		if b.archiveBlobs {
 			blobRetentionFloor = clparams.MinBlobRetentionFloor(b.archiveFromSlot, blobRetentionFloor)
 		} else {
-			sidecars := clparams.CaplinFloor{Slot: b.archiveFromSlot}
-			blobRetentionFloor = sidecars.DistanceFloor(retentionSlot, blobRetentionFloor)
-			fuluRetentionFloor = sidecars.DistanceFloor(retentionSlot, b.beaconCfg.DataColumnSidecarServeRangeStartSlot(retentionSlot))
+			fuluRetentionFloor = b.beaconCfg.DataColumnSidecarServeRangeStartSlot(retentionSlot)
 		}
 		targetSlot = min(currentSlot, max(targetSlot, blobRetentionFloor))
 		retryFloor = blobRetentionFloor

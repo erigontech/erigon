@@ -53,7 +53,10 @@ func caplinSidecarWindow(beaconCfg *clparams.BeaconChainConfig) uint64 {
 
 func caplinPruneRetention(ctx *cli.Command, networkID uint64) (clparams.CaplinRetention, error) {
 	var retention clparams.CaplinRetention
-	for _, old := range []string{CaplinArchiveBlocksFlag.Name, CaplinArchiveStatesFlag.Name, CaplinArchiveBlobsFlag.Name, CaplinArchiveBlobsFromSlotFlag.Name, CaplinColumnKeepSlotsFlag.Name} {
+	for _, old := range []string{
+		CaplinArchiveBlocksFlag.Name, CaplinArchiveStatesFlag.Name, CaplinArchiveBlobsFlag.Name, CaplinArchiveBlobsFromSlotFlag.Name,
+		CaplinColumnKeepSlotsFlag.Name, CaplinImmediateBlobBackfillFlag.Name,
+	} {
 		if ctx.IsSet(old) {
 			return retention, fmt.Errorf("--%s cannot be combined with the --caplin.prune.* flags", old)
 		}
@@ -153,7 +156,11 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64) {
 		}
 	}
 	if len(set) > 0 {
-		log.Warn(strings.Join(set, ", ") + " are deprecated and go away in the next release; " + caplinNewRetentionForm(ctx, networkID))
+		warning := " are deprecated and go away in the next release; "
+		if len(set) == 1 {
+			warning = " is deprecated and goes away in the next release; "
+		}
+		log.Warn(strings.Join(set, ", ") + warning + caplinNewRetentionForm(ctx, networkID))
 	}
 }
 

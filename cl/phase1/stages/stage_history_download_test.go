@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/network"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -77,6 +78,32 @@ func TestBlobHistoryDownloadStartsOnlyAfterBlockHistoryFinishes(t *testing.T) {
 	require.True(t, downloader.started)
 	require.Equal(t, uint64(99), downloader.headSlot)
 	require.NotNil(t, downloader.notify)
+}
+
+func TestBlobHistoryDownloaderStartsForASidecarDistance(t *testing.T) {
+	beacon := &clparams.MainnetBeaconConfig
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, beacon)
+	for _, tc := range []struct {
+		name      string
+		distance  uint64
+		immediate bool
+		wantStart bool
+	}{
+		{name: "default"},
+		{name: "distance above one window", distance: 300_000, wantStart: true},
+		{name: "immediate backfill", immediate: true, wantStart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caplin := clparams.CaplinConfig{ImmediateBlobsBackfilling: tc.immediate}
+			caplin.Retention.Sidecars.Slot = tc.distance
+			cfg := ClStagesCfg(t.Context(), nil, nil, clock, beacon, nil, nil, nil, nil, nil, nil,
+				datadir.New(t.TempDir()), caplin, nil, nil, nil, nil, nil)
+			t.Cleanup(func() { require.NoError(t, cfg.Close()) })
+
+			cfg.blobDownloader.Start()
+			require.Equal(t, tc.wantStart, cfg.blobDownloader.Running())
+		})
+	}
 }
 
 func TestBlobBackfillStartsAtCurrentHeadWhenAheadOfCheckpoint(t *testing.T) {
@@ -539,30 +566,45 @@ func (d *descendingHistoryDownloader) RequestMore(context.Context) error {
 	}
 }
 
-func TestHistoryDownloadFetchesBlocksDownToTheSidecarDistance(t *testing.T) {
-	const (
-		start    = uint64(1_000)
-		distance = uint64(64)
-	)
-	cfg := clparams.MainnetBeaconConfig
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &cfg, datadir.New(t.TempDir()), log.New())
-	t.Cleanup(snapshots.Close)
-	stop := errors.New("stop after the backfill depth is reached")
-	downloader := &descendingHistoryDownloader{failingHistoryDownloader: failingHistoryDownloader{err: stop}, beaconCfg: &cfg, from: start}
+func TestHistoryDownloadFetchesOneWindowOfBlocksForSidecarDistance(t *testing.T) {
+	const start = uint64(100)
+	for _, tc := range []struct {
+		name                     string
+		blobEpochs, columnEpochs uint64
+		fuluEpoch                uint64
+		distance, wantFloor      uint64
+	}{
+		{"equal to one window", 1, 1, 0, 32, 64},
+		{"above one window", 1, 1, 0, 90, 64},
+		{"longer blob window", 2, 1, 0, 90, 32},
+		{"longer column window", 1, 2, 0, 90, 64},
+		{"before Fulu", 1, 1, 1_000_000, 90, 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			cfg.DenebForkEpoch, cfg.FuluForkEpoch = 0, tc.fuluEpoch
+			cfg.MinEpochsForBlobSidecarsRequests = tc.blobEpochs
+			cfg.MinEpochsForDataColumnSidecarsRequests = tc.columnEpochs
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &cfg, datadir.New(t.TempDir()), log.New())
+			t.Cleanup(snapshots.Close)
+			stop := errors.New("stop after the backfill depth is reached")
+			downloader := &descendingHistoryDownloader{failingHistoryDownloader: failingHistoryDownloader{err: stop}, beaconCfg: &cfg, from: start}
 
-	err := SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
-		beaconCfg:    &cfg,
-		downloader:   downloader,
-		startingSlot: start,
-		indiciesDB:   db,
-		sn:           snapshots,
-		logger:       log.New(),
-		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Slot: distance}}},
-	}, t.Context(), log.New())
+			err := SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
+				beaconCfg:    &cfg,
+				downloader:   downloader,
+				startingSlot: start,
+				indiciesDB:   db,
+				sn:           snapshots,
+				logger:       log.New(),
+				caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Slot: tc.distance}}},
+			}, t.Context(), log.New())
 
-	require.ErrorIs(t, err, stop)
-	require.Equal(t, start-distance, downloader.finishedAt)
+			require.ErrorIs(t, err, stop)
+			require.Equal(t, tc.wantFloor, downloader.finishedAt)
+		})
+	}
 }
 
 func TestWaitForHistoryCompletion(t *testing.T) {

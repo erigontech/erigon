@@ -130,35 +130,24 @@ func TestBlobHistoryDownloaderBoundedArchiveStopsAtFloor(t *testing.T) {
 	}
 }
 
-func TestBlobHistoryDownloaderBackfillsDownToTheSidecarDistance(t *testing.T) {
+func TestBlobHistoryDownloaderBackfillsOneWindow(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.DenebForkEpoch = 0
 	cfg.MinEpochsForBlobSidecarsRequests = 1
 	const head = uint64(100)
-	require.Equal(t, uint64(64), cfg.BlobSidecarServeRangeStartSlot(head))
+	serveFloor := cfg.BlobSidecarServeRangeStartSlot(head)
+	require.Equal(t, uint64(64), serveFloor)
 
 	reader := &boundaryBlockReader{}
 	downloader := newBoundaryDownloader(t, head, 0, 0, reader)
 	downloader.beaconCfg = &cfg
 	downloader.archiveBlobs = false
-	downloader.archiveFromSlot = 90
+	downloader.immediateBlobsBackfilling = true
 
 	require.NoError(t, downloader.downloadOnce(false))
 	require.NotEmpty(t, reader.slots)
-	require.Equal(t, head-90, slices.Min(reader.slots))
-}
-
-func TestBlobHistoryDownloaderStartsForASidecarDistance(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	downloader := newBoundaryDownloader(t, 0, 0, 0, &boundaryBlockReader{})
-	downloader.ctx = ctx
-	downloader.archiveBlobs = false
-	downloader.archiveFromSlot = 90
-
-	downloader.Start()
-
-	require.True(t, downloader.Running())
+	require.Equal(t, head, reader.slots[0])
+	require.Equal(t, serveFloor, slices.Min(reader.slots))
 }
 
 func TestBlobHistoryDownloaderRunsWithSinglePeer(t *testing.T) {

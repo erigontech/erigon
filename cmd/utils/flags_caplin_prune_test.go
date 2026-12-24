@@ -144,6 +144,7 @@ func TestCaplinPruneFlagsRejectInvalidSets(t *testing.T) {
 		{args: "--caplin.prune.distance=keep-all --caplin.blobs-archive", want: combined("caplin.blobs-archive")},
 		{args: "--caplin.prune.distance=keep-all --caplin.blobs-archive-from-slot=1", want: combined("caplin.blobs-archive-from-slot")},
 		{args: "--caplin.prune.mode=minimal --caplin.columns-keep-slots=1", want: combined("caplin.columns-keep-slots")},
+		{args: "--caplin.prune.mode=minimal --caplin.blobs-immediate-backfill", want: combined("caplin.blobs-immediate-backfill")},
 		{args: "--caplin.snapgen --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:9000000", want: "Option caplin.prune.sidecars cannot be combined with caplin.snapgen"},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
@@ -160,6 +161,12 @@ func TestCaplinPruneFlagsRejectInvalidSets(t *testing.T) {
 	}
 }
 
+func TestCaplinPruneFlagsAllowDisablingBlobPruning(t *testing.T) {
+	got, _ := parseCaplin(t, chainspec.MainnetChainID, "--caplin.prune.sidecars=131072", "--caplin.blobs-no-pruning")
+	require.True(t, got.BlobPruningDisabled)
+	require.Equal(t, uint64(131_072), got.Retention.Sidecars.Distance())
+}
+
 func TestCaplinPruneFlagsAreIgnoredUnderEngineAPI(t *testing.T) {
 	got, logs := parseCaplin(t, chainspec.MainnetChainID, "--caplin.use-engine-api", "--caplin.prune.mode=tip", "--caplin.blocks-archive")
 	require.Equal(t, clparams.CaplinRetention{}, got.Retention)
@@ -168,7 +175,8 @@ func TestCaplinPruneFlagsAreIgnoredUnderEngineAPI(t *testing.T) {
 
 func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 	const (
-		head                = " are deprecated and go away in the next release; "
+		singular            = " is deprecated and goes away in the next release; "
+		plural              = " are deprecated and go away in the next release; "
 		blocksForm          = "use --caplin.prune.distance=keep-all"
 		sidecarsAll         = "--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all"
 		columnsCost         = "; --caplin.prune.sidecars also takes all data columns and stores whole blobs"
@@ -179,36 +187,36 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		args string
 		want string
 	}{
-		{"--caplin.blocks-archive", "--caplin.blocks-archive" + head + blocksForm},
-		{"--caplin.states-archive", "--caplin.states-archive" + head + blocksForm + " --caplin.prune.states=keep-all"},
-		{"--caplin.blobs-archive", "--caplin.blobs-archive" + head + "use " + sidecarsAll},
+		{"--caplin.blocks-archive", "--caplin.blocks-archive" + singular + blocksForm},
+		{"--caplin.states-archive", "--caplin.states-archive" + singular + blocksForm + " --caplin.prune.states=keep-all"},
+		{"--caplin.blobs-archive", "--caplin.blobs-archive" + singular + "use " + sidecarsAll},
 		{
 			"--caplin.blocks-archive --caplin.states-archive --caplin.blobs-archive",
-			"--caplin.blocks-archive, --caplin.states-archive, --caplin.blobs-archive" + head + "use --caplin.prune.mode=archive",
+			"--caplin.blocks-archive, --caplin.states-archive, --caplin.blobs-archive" + plural + "use --caplin.prune.mode=archive",
 		},
 		{
 			"--caplin.blobs-archive-from-slot=9000000",
-			"--caplin.blobs-archive-from-slot" + head + "use --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:9000000",
+			"--caplin.blobs-archive-from-slot" + singular + "use --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:9000000",
 		},
 		{
 			"--caplin.states-archive --caplin.blobs-archive-from-slot=9000000",
-			"--caplin.states-archive, --caplin.blobs-archive-from-slot" + head + "use --caplin.prune.distance=keep-all --caplin.prune.states=keep-all --caplin.prune.sidecars=from:9000000",
+			"--caplin.states-archive, --caplin.blobs-archive-from-slot" + plural + "use --caplin.prune.distance=keep-all --caplin.prune.states=keep-all --caplin.prune.sidecars=from:9000000",
 		},
-		{"--caplin.blobs-archive-from-slot=0", "--caplin.blobs-archive-from-slot" + head + "use " + sidecarsAll},
-		{"--caplin.columns-keep-slots=200000", "--caplin.columns-keep-slots" + head + "use --caplin.prune.sidecars=200000" + columnsCost},
+		{"--caplin.blobs-archive-from-slot=0", "--caplin.blobs-archive-from-slot" + singular + "use " + sidecarsAll},
+		{"--caplin.columns-keep-slots=200000", "--caplin.columns-keep-slots" + singular + "use --caplin.prune.sidecars=200000" + columnsCost},
 		{
 			"--caplin.columns-keep-slots=2000000",
-			"--caplin.columns-keep-slots" + head + "use --caplin.prune.distance=keep-all --caplin.prune.sidecars=2000000" + columnsCost,
+			"--caplin.columns-keep-slots" + singular + "use --caplin.prune.distance=keep-all --caplin.prune.sidecars=2000000" + columnsCost,
 		},
-		{"--caplin.columns-keep-slots=1000", "--caplin.columns-keep-slots" + head + "use no new flag"},
+		{"--caplin.columns-keep-slots=1000", "--caplin.columns-keep-slots" + singular + "use no new flag"},
 		{
 			"--caplin.blobs-archive --caplin.columns-keep-slots=200000",
-			"--caplin.blobs-archive, --caplin.columns-keep-slots" + head + "use " + sidecarsAll + columnsBeyondWindow,
+			"--caplin.blobs-archive, --caplin.columns-keep-slots" + plural + "use " + sidecarsAll + columnsBeyondWindow,
 		},
-		{"--caplin.blobs-immediate-backfill", "--caplin.blobs-immediate-backfill" + head + "use --caplin.prune.sidecars=131072"},
-		{"--caplin.blobs-no-pruning", "--caplin.blobs-no-pruning" + head + "use no new flag" + noPruningHasNoForm},
-		{"--caplin.blobs-archive --caplin.blobs-no-pruning", "--caplin.blobs-archive, --caplin.blobs-no-pruning" + head + "use " + sidecarsAll},
-		{"--caplin.use-engine-api --caplin.blocks-archive", "--caplin.blocks-archive" + head + blocksForm},
+		{"--caplin.blobs-immediate-backfill", "--caplin.blobs-immediate-backfill" + singular + "use --caplin.prune.sidecars=131072"},
+		{"--caplin.blobs-no-pruning", "--caplin.blobs-no-pruning" + singular + "use no new flag" + noPruningHasNoForm},
+		{"--caplin.blobs-archive --caplin.blobs-no-pruning", "--caplin.blobs-archive, --caplin.blobs-no-pruning" + plural + "use " + sidecarsAll},
+		{"--caplin.use-engine-api --caplin.blocks-archive", "--caplin.blocks-archive" + singular + blocksForm},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			_, logs := parseCaplin(t, chainspec.MainnetChainID, strings.Fields(tc.args)...)

@@ -10,7 +10,7 @@ sidebar_position: 9
 
 To run an op-node alongside Erigon, follow these steps:
 
-1.  **Start Erigon with Caplin Enabled**: If Caplin is running as the consensus layer (CL), use `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) to backfill and keep the blobs of the sidecar window (about 18 days on mainnet), which is critical for proper synchronization with the op-node, assuming you start from a snapshot.
+1.  **Start Erigon with Caplin enabled**. If you start from a snapshot, use `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) to backfill and keep one serving window of blobs for the op-node (about 18 days on mainnet). A larger number keeps blobs longer but does not backfill older blobs. Remove `--caplin.blobs-immediate-backfill` before you use any `--caplin.prune.*` flag.
 
     ```bash
     ./build/bin/erigon --caplin.prune.sidecars=131072
