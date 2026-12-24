@@ -119,6 +119,12 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	config.Devnet = devnet
 	config.BeaconAPIRouter = rcfg
 	config.NetworkId = networkId
+	if err := caplin1.ResolveCaplinRetention(ctx, cfg.Dirs, chainName, &config, log.Root()); err != nil {
+		return fmt.Errorf("resolve Caplin retention: %w", err)
+	}
+	if config.Retention != (clparams.CaplinRetention{}) {
+		return fmt.Errorf("standalone Caplin keeps only the minimal Caplin retention, but the datadir stores %s. Reset the Caplin data, or run it inside erigon", config.Retention.Flags())
+	}
 	return caplin1.RunCaplinService(ctx, executionEngine, config, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema)
 }
 

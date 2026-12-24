@@ -162,6 +162,7 @@ func TestNewCaplinRetention(t *testing.T) {
 		name          string
 		stored, asked *clparams.CaplinRetention
 		want          clparams.CaplinRetention
+		engineAPI     bool
 		snapgen       bool
 		refuseSnapgen bool
 		refused       bool
@@ -169,6 +170,10 @@ func TestNewCaplinRetention(t *testing.T) {
 	}{
 		{name: "first start without flags", want: minimal},
 		{name: "first start with flags", asked: &archive, want: archive},
+		{name: "engine API", engineAPI: true, want: minimal},
+		{name: "engine API with stored minimal", engineAPI: true, stored: &minimal, want: minimal},
+		{name: "engine API with stored archive", engineAPI: true, stored: &archive, want: archive},
+		{name: "engine API ignores minimal flag", engineAPI: true, stored: &archive, asked: &minimal, want: archive},
 		{name: "no flags", stored: &archive, want: archive},
 		{name: "stored full archive with snapgen", stored: &archive, want: archive, snapgen: true},
 		{name: "stored bounded archive with snapgen", stored: &bounded, want: bounded, snapgen: true, refuseSnapgen: true},
@@ -193,6 +198,7 @@ func TestNewCaplinRetention(t *testing.T) {
 
 			cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
 			cfg.Snapshot.ChainName = tc.chain
+			cfg.CaplinConfig.EnableEngineAPI = tc.engineAPI
 			cfg.CaplinConfig.SnapshotGenerationEnabled = tc.snapgen
 			if tc.asked != nil {
 				cfg.CaplinConfig.RetentionSet = true
@@ -201,6 +207,8 @@ func TestNewCaplinRetention(t *testing.T) {
 			output, err := newWithCaplinLogs(t, stack, &cfg)
 			require.NoDirExists(t, dirs.Chaindata)
 			switch {
+			case tc.engineAPI && tc.want != minimal:
+				require.ErrorContains(t, err, "--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores "+archiveFlag)
 			case tc.refuseSnapgen:
 				require.ErrorContains(t, err, "--caplin.snapgen")
 				require.ErrorContains(t, err, "--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:100")
@@ -226,7 +234,7 @@ func TestNewCaplinRetention(t *testing.T) {
 				require.True(t, cfg.CaplinConfig.RetentionStored)
 			}
 			switch {
-			case tc.stored != nil && tc.asked == nil:
+			case tc.stored != nil && (tc.asked == nil || tc.engineAPI):
 				require.Equal(t, 1, strings.Count(output, "\n"))
 				require.Contains(t, output, "lvl=info")
 				require.Contains(t, output, tc.stored.Flags())
@@ -249,25 +257,27 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 	distance := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Slot: 300_000}}
 	for _, tc := range []struct {
 		name    string
+		stored  clparams.CaplinRetention
 		columns uint64
 		refused bool
 	}{
-		{"stored distance, fewer columns", 200_000, true},
-		{"stored distance, same columns", 300_000, false},
+		{"stored distance, fewer columns", distance, 200_000, true},
+		{"stored distance, same columns", distance, 300_000, false},
+		{"stored minimal, fewer columns than the serving window", clparams.CaplinRetention{}, 131_071, true},
+		{"stored minimal, the serving window", clparams.CaplinRetention{}, 131_072, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stack := newStackWithTmpFile(t)
 			cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
-			cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: distance}
+			cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: tc.stored}
 			_, err := newWithCaplinLogs(t, stack, &cfg)
 			require.ErrorContains(t, err, "clean tmp dir")
-			requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &distance)
+			requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &tc.stored)
 
 			cfg.CaplinConfig = clparams.CaplinConfig{ColumnKeepSlots: tc.columns}
 			_, err = newWithCaplinLogs(t, stack, &cfg)
 			if tc.refused {
-				require.ErrorContains(t, err, "--caplin.columns-keep-slots=200000 keeps fewer data columns")
-				require.ErrorContains(t, err, "--caplin.prune.sidecars=300000")
+				require.ErrorContains(t, err, fmt.Sprintf("--caplin.columns-keep-slots=%d keeps fewer data columns than the stored Caplin retention %s", tc.columns, tc.stored.Flags()))
 			} else {
 				require.ErrorContains(t, err, "clean tmp dir")
 			}
@@ -357,18 +367,16 @@ func requireCaplinRetention(t *testing.T, indexPath string, want *clparams.Capli
 
 func TestNewSkipsCaplinRetention(t *testing.T) {
 	for _, tc := range []struct {
-		name                  string
-		networkID             uint64
-		internalCL, engineAPI bool
+		name       string
+		networkID  uint64
+		internalCL bool
 	}{
 		{name: "external CL", networkID: chainspec.MainnetChainID},
-		{name: "engine API", networkID: chainspec.MainnetChainID, internalCL: true, engineAPI: true},
 		{name: "unsupported network", internalCL: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stack := newStackWithTmpFile(t)
 			cfg := ethconfig.Config{NetworkID: tc.networkID, InternalCL: tc.internalCL}
-			cfg.CaplinConfig.EnableEngineAPI = tc.engineAPI
 			_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
 			require.ErrorContains(t, err, "clean tmp dir")
 			require.False(t, cfg.CaplinConfig.RetentionStored)
