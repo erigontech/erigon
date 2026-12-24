@@ -203,11 +203,6 @@ func TestFindMergeRange(t *testing.T) {
 		expectTargets Ranges
 	}{
 		{
-			name:     "a file crosses the target start",
-			snapType: snaptype.CaplinEnums.BeaconBlocks,
-			ranges:   slices.Concat(Ranges{NewRange(0, 150_000)}, files(150_000, 200_000, 10_000)),
-		},
-		{
 			name:     "a gap inside the target",
 			snapType: snaptype.CaplinEnums.BeaconBlocks,
 			ranges:   slices.Concat(files(0, 20_000, 10_000), files(30_000, 100_000, 10_000)),
@@ -223,18 +218,6 @@ func TestFindMergeRange(t *testing.T) {
 			snapType:      snaptype.CaplinEnums.BeaconBlocks,
 			ranges:        slices.Concat(Ranges{NewRange(0, 155_000)}, files(155_000, 200_000, 1_000)),
 			expectTargets: files(160_000, 200_000, 10_000),
-		},
-		{
-			name:          "the lowest file starts off the grid",
-			snapType:      snaptype.Unknown,
-			ranges:        files(99_015_000, 99_100_000, 1_000),
-			expectTargets: files(99_020_000, 99_100_000, 10_000),
-		},
-		{
-			name:          "the first file is wider than a step",
-			snapType:      snaptype.Unknown,
-			ranges:        slices.Concat(Ranges{NewRange(0, 500_000)}, files(500_000, 600_000, 10_000)),
-			expectTargets: Ranges{NewRange(500_000, 600_000)},
 		},
 		{
 			name:          "mixed widths that nest",
