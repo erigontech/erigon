@@ -450,13 +450,13 @@ func TestCaplinBlobArchiveFromSlotSetsArchiveConfig(t *testing.T) {
 	}
 
 	cfg := parse("--caplin.blobs-archive-from-slot=0")
-	require.True(t, cfg.CaplinConfig.ArchiveBlobs)
-	require.Zero(t, cfg.CaplinConfig.BlobsArchiveFromSlot)
+	require.True(t, cfg.CaplinConfig.Retention.Sidecars.AtSlot)
+	require.Zero(t, cfg.CaplinConfig.Retention.Sidecars.Slot)
 
 	cfg = parse("--caplin.blobs-archive-from-slot=12345")
-	require.True(t, cfg.CaplinConfig.ArchiveBlocks)
-	require.True(t, cfg.CaplinConfig.ArchiveBlobs)
-	require.Equal(t, uint64(12345), cfg.CaplinConfig.BlobsArchiveFromSlot)
+	require.True(t, cfg.CaplinConfig.Retention.Blocks.AtSlot)
+	require.True(t, cfg.CaplinConfig.Retention.Sidecars.AtSlot)
+	require.Equal(t, uint64(12345), cfg.CaplinConfig.Retention.Sidecars.Slot)
 }
 
 func TestCaplinIPBlockLimitFlagsReachConfig(t *testing.T) {

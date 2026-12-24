@@ -162,8 +162,8 @@ func ClStagesCfg(
 		sn,
 		forkChoice,
 		forkChoice,
-		caplinConfig.ArchiveBlobs,
-		caplinConfig.BlobsArchiveFromSlot,
+		caplinConfig.Retention.Sidecars.AtSlot,
+		caplinConfig.Retention.Sidecars.Slot,
 		caplinConfig.ImmediateBlobsBackfilling,
 		log.Root(),
 	)

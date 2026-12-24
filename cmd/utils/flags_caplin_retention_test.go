@@ -67,7 +67,7 @@ func caplinRetentionReaders(beaconCfg *clparams.BeaconChainConfig, c clparams.Ca
 		columnFloors = append(columnFloors, c.ColumnRetentionFloor(beaconCfg, head))
 	}
 	return fmt.Sprintf("blocks=%t states=%t blobs=%t from=%d download-from=%d archived-mode=%t blob-floor=%v column-floor=%v",
-		c.ArchiveBlocks, c.ArchiveStates, c.ArchiveBlobs, c.BlobsArchiveFromSlot, c.SnapshotBlobsFromSlot(), caplinArchivedMode(beaconCfg, c), blobFloors, columnFloors)
+		c.Retention.Blocks.AtSlot, c.Retention.States.AtSlot, c.Retention.Sidecars.AtSlot, c.Retention.Sidecars.Slot, c.SnapshotBlobsFromSlot(), caplinArchivedMode(beaconCfg, c), blobFloors, columnFloors)
 }
 
 func TestCaplinRetentionFlagReaders(t *testing.T) {
