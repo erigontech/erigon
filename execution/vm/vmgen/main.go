@@ -151,7 +151,7 @@ func coldOps() []fastOp {
 		copyOp("CALLDATACOPY", "opCallDataCopy", "memoryCallDataCopy", "gasCallDataCopy"),
 		copyOp("CODECOPY", "opCodeCopy", "memoryCodeCopy", "gasCodeCopy"),
 		copyOp("RETURNDATACOPY", "opReturnDataCopy", "memoryReturnDataCopy", "gasReturnDataCopy"),
-		// KECCAK256 of allocated memory; the hash of no data is a constant.
+		// KECCAK256 of allocated memory, or of zero bytes at any offset.
 		{name: "KECCAK256", execute: "opKeccak256", gas: "params.Keccak256Gas", pop: 2, push: 1, memorySize: "memoryKeccak256", dynamicGas: "gasKeccak256", allocated: "callContext.Memory.allocatedWrite(stack.peek(), stack.back(1))", copyLen: "stack.back(1)", wordGas: "params.Keccak256WordGas"},
 		forked(alu("BLOBHASH", "opBlobHash", 1)),
 		forked(fastOp{name: "CLZ", execute: "opCLZ", gas: "GasFastStep", pop: 1, push: 1}),
@@ -438,6 +438,9 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 		}
 		gas := o.gas
 		if o.copyLen != "" {
+			if o.wordGas == "" {
+				log.Fatalf("%s: copyLen needs wordGas", o.name)
+			}
 			gas += " + " + o.wordGas + "*ToWordSize(" + o.copyLen + ".Uint64())"
 		}
 		cond = append(cond, "gasLeft >= "+gas)
