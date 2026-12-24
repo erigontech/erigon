@@ -175,9 +175,9 @@ type EVM struct {
 	// available gas is calculated in gasCall* according to the 63/64 rule and later
 	// applied in opCall*.
 	callGasTemp uint64
-	// The from and to addresses of the transaction's frames, for the trace index.
-	// Nil while not recorded; a reset for a system call clears them.
-	trace *traceAddresses // allocated once and reused; its froms is nil when the frames are not recorded
+	// trace holds the from and to addresses of the transaction's frames, for the trace index. It is allocated
+	// once and reused: its sets are nil while the frames are not recorded, and a reset for a system call clears them.
+	trace *traceAddresses
 	// precompiles is the active set: resolved from the chain rules on reset,
 	// replaced wholesale by SetPrecompiles for state-override RPC calls.
 	precompiles PrecompiledContracts

@@ -667,18 +667,19 @@ func TestTraceFrameRecordsEveryAddressOfEachSet(t *testing.T) {
 
 	evm.RecordTraceAddresses()
 	evm.TraceFrame(a, b)
-	evm.TraceFrame(b, c)
-	evm.TraceFrame(c, a)
+	evm.TraceFrame(b, a)
 	evm.TraceFrame(a, b)
+	evm.TraceFrame(c, a)
+	evm.TraceFrame(b, c)
 	froms, tos := evm.TakeTraceAddresses()
 	require.Equal(t, set(a, b, c), froms)
 	require.Equal(t, set(a, b, c), tos)
 
 	evm.RecordTraceAddresses()
-	evm.TraceFrame(a, b)
+	evm.TraceFrame(c, a)
 	froms, tos = evm.TakeTraceAddresses()
-	require.Equal(t, set(a), froms)
-	require.Equal(t, set(b), tos)
+	require.Equal(t, set(c), froms)
+	require.Equal(t, set(a), tos)
 }
 
 func TestRecordTraceAddressesAllocatesOnlyTheSets(t *testing.T) {
