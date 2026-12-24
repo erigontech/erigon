@@ -257,25 +257,7 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	}
 
 	// Create a simulator instance to help with input sanitisation and execution of the simulated blocks.
-	engine := api.engine()
-	if e, ok := engine.(interface {
-		ForSimulation(history aura.ChainHistory) protocolrules.Engine
-	}); ok {
-		engine = e.ForSimulation(aura.ChainHistory{
-			Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
-				crit := filters.FilterCriteria{Addresses: []common.Address{contract}, Topics: [][]common.Hash{{topic}}}
-				if err := api.checkLogsAvailable(ctx, tx, from, to, crit); err != nil {
-					return nil, err
-				}
-				return api.getLogsV3(ctx, tx, from, to, crit, 0, 0)
-			},
-			SystemCall: func(number uint64) protocolrules.SystemCall {
-				return func(contract accounts.Address, data []byte) ([]byte, error) {
-					return api.systemCallAfter(ctx, tx, chainConfig, number, contract, data)
-				}
-			},
-		})
-	}
+	engine := api.engineForReplay(ctx, tx, chainConfig)
 	sim := newSimulator(&req, header, chainConfig, api.dirs, engine, api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
 	simulatedBlocks, err := sim.sanitizeSimulatedBlocks(req.BlockStateCalls)
 	if err != nil {
@@ -1692,8 +1674,35 @@ func gasLeft(limit, used uint64) uint64 {
 	return limit - min(used, limit)
 }
 
+// engineForReplay returns the engine one request runs block hooks with. AuRa keeps finality state and epochs between
+// blocks, so the request gets its own copy, which rebuilds them from the chain's history in tx instead of changing the
+// node's engine.
+func (api *BaseAPI) engineForReplay(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config) protocolrules.EngineReader {
+	engine := api.engine()
+	e, ok := engine.(interface {
+		ForSimulation(history aura.ChainHistory) protocolrules.Engine
+	})
+	if !ok {
+		return engine
+	}
+	return e.ForSimulation(aura.ChainHistory{
+		Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
+			crit := filters.FilterCriteria{Addresses: []common.Address{contract}, Topics: [][]common.Hash{{topic}}}
+			if err := api.checkLogsAvailable(ctx, tx, from, to, crit); err != nil {
+				return nil, err
+			}
+			return api.getLogsV3(ctx, tx, from, to, crit, 0, 0)
+		},
+		SystemCall: func(number uint64) protocolrules.SystemCall {
+			return func(contract accounts.Address, data []byte) ([]byte, error) {
+				return api.systemCallAfter(ctx, tx, chainConfig, number, contract, data)
+			}
+		},
+	})
+}
+
 // systemCallAfter runs a read-only system call on the state after the canonical block number.
-func (api *APIImpl) systemCallAfter(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config, number uint64, contract accounts.Address, data []byte) ([]byte, error) {
+func (api *BaseAPI) systemCallAfter(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config, number uint64, contract accounts.Address, data []byte) ([]byte, error) {
 	header, err := api._blockReader.HeaderByNumber(ctx, tx, number)
 	if err != nil {
 		return nil, err

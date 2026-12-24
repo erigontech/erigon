@@ -1098,7 +1098,7 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 		return nil, err
 	}
 
-	engine := api.engine()
+	engine := api.engineForReplay(ctx, tx, chainConfig)
 
 	var parent commitmentdb.ParentState
 	if hc != nil && hc.records != nil {
