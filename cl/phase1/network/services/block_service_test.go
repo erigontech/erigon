@@ -3061,6 +3061,20 @@ func TestBlockServiceGossipAttesterSlashingsRejectBeforeIgnore(t *testing.T) {
 			delete(fcu.Headers, child.Block.ParentRoot)
 		}},
 		{name: "unverified parent payload"},
+		{name: "Fulu block from the disabled epoch, future slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock) {
+			epoch := child.Block.Slot / service.beaconCfg.SlotsPerEpoch
+			service.beaconCfg.GloasForkEpoch = epoch + 1
+			service.beaconCfg.AttesterSlashingsDisabledEpoch = epoch
+			fulu := cltypes.NewSignedBeaconBlock(service.beaconCfg, clparams.FuluVersion)
+			fulu.Block.Slot = child.Block.Slot
+			fulu.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
+			*child = *fulu
+			fcu.RejectsAttesterSlashingsFn = service.beaconCfg.AttesterSlashingsDisabled
+			ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			ethClock.EXPECT().GetCurrentSlot().Return(child.Block.Slot - 1).AnyTimes()
+			ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(child.Block.Slot).Return(false).AnyTimes()
+			service.ethClock = ethClock
+		}},
 		{name: "syncing node", setup: func(service *blockService, _ *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
 			service.syncedData = synced_data.NewSyncedDataManager(service.beaconCfg, true)
 		}, wantIgnore: "syncing"},

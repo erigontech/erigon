@@ -958,3 +958,58 @@ func TestCustomConfigChecksPQRegistrationRequestTypes(t *testing.T) {
 		})
 	}
 }
+
+func TestAttesterSlashingsDisabledEpochOfBuiltInNetworks(t *testing.T) {
+	for name, tc := range map[string]struct {
+		network NetworkType
+		want    uint64
+	}{
+		"mainnet":  {chainspec.MainnetChainID, 501248},
+		"sepolia":  {chainspec.SepoliaChainID, 373880},
+		"hoodi":    {chainspec.HoodiChainID, 148672},
+		"gnosis":   {chainspec.GnosisChainID, math.MaxUint64},
+		"chiado":   {chainspec.ChiadoChainID, math.MaxUint64},
+		"bloatnet": {chainspec.BloatnetNetworkID, math.MaxUint64},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := BeaconConfigs[tc.network]
+			require.Equal(t, tc.want, cfg.AttesterSlashingsDisabledEpoch)
+			if tc.want == math.MaxUint64 {
+				require.False(t, cfg.AttesterSlashingsDisabled(math.MaxUint64))
+				return
+			}
+			first := tc.want * cfg.SlotsPerEpoch
+			require.False(t, cfg.AttesterSlashingsDisabled(first-1))
+			require.True(t, cfg.AttesterSlashingsDisabled(first))
+		})
+	}
+	require.Equal(t, uint64(501248), MainnetBeaconConfig.AttesterSlashingsDisabledEpoch)
+
+	minimal := MainnetBeaconConfig
+	ApplyMinimalPreset(&minimal)
+	require.Equal(t, uint64(math.MaxUint64), minimal.AttesterSlashingsDisabledEpoch)
+}
+
+func TestCustomConfigAttesterSlashingsDisabledEpoch(t *testing.T) {
+	gloas := forksThroughFulu + "GLOAS_FORK_EPOCH: 10\n"
+	for name, tc := range map[string]struct {
+		yaml string
+		want uint64
+	}{
+		"key":                        {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: 20\n", want: 20},
+		"key before Gloas":           {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: 5\n", want: 5},
+		"no key":                     {yaml: gloas, want: 10},
+		"no key, Gloas unscheduled":  {yaml: forksThroughFulu, want: math.MaxUint64},
+		"null":                       {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: null\n", want: 10},
+		"explicit never":             {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 0\nATTESTER_SLASHINGS_DISABLED_EPOCH: 18446744073709551615\n", want: math.MaxUint64},
+		"minimal preset without key": {yaml: "PRESET_BASE: minimal\n" + gloas, want: 10},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(tc.yaml), 0o644))
+			cfg, _, err := CustomConfig(configPath)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.AttesterSlashingsDisabledEpoch)
+		})
+	}
+}
