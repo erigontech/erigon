@@ -236,8 +236,23 @@ func expOdd(z, b, e *uint256.Int) {
 }
 
 func opSignExtend(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
-	back, num := scope.Stack.pop1Peek1()
-	num.ExtendSign(num, back)
+	back, x := scope.Stack.pop1Peek1()
+	// uint256.ExtendSign in place: run's case holds the whole body, with no call and no copy of x onto itself.
+	if back.LtUint64(31) {
+		word, shift := back[0]>>3, (back[0]&7)<<3
+		w := x[word&3]
+		sext := uint64(int64(int8(w>>shift))) << shift
+		x[word&3] = sext | w&^(math.MaxUint64<<shift)
+		fill := uint64(int64(sext) >> 63)
+		switch word {
+		case 0:
+			x[1], x[2], x[3] = fill, fill, fill
+		case 1:
+			x[2], x[3] = fill, fill
+		case 2:
+			x[3] = fill
+		}
+	}
 	return pc, nil, nil
 }
 

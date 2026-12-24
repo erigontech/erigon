@@ -452,10 +452,23 @@ run:
 				case SIGNEXTEND:
 					if sLen >= 2 && gasLeft >= GasFastStep {
 						gasLeft -= GasFastStep
-						back, num := callContext.Stack.pop1Peek1()
-						callContext.gas, callContext.savedPC = gasLeft, pc
-						num.ExtendSign(num, back)
-						gasLeft, pc = callContext.gas, callContext.savedPC
+						back, x := callContext.Stack.pop1Peek1()
+
+						if back.LtUint64(31) {
+							word, shift := back[0]>>3, (back[0]&7)<<3
+							w := x[word&3]
+							sext := uint64(int64(int8(w>>shift))) << shift
+							x[word&3] = sext | w&^(math.MaxUint64<<shift)
+							fill := uint64(int64(sext) >> 63)
+							switch word {
+							case 0:
+								x[1], x[2], x[3] = fill, fill, fill
+							case 1:
+								x[2], x[3] = fill, fill
+							case 2:
+								x[3] = fill
+							}
+						}
 						pc++
 						continue run
 					}
