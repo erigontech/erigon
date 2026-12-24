@@ -2064,3 +2064,37 @@ func TestSeedRequestRefusesBadPrivateMarker(t *testing.T) {
 	require.ErrorContains(t, err, marker)
 	require.NoFileExists(t, segment+".torrent")
 }
+
+func TestChainTomlOmitsPrivateSegment(t *testing.T) {
+	const other = "salt-blocks.txt"
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
+			snapDir := datadir.New(t.TempDir()).Snap
+			for _, name := range []string{privateSegmentName, other} {
+				require.NoError(t, os.WriteFile(filepath.Join(snapDir, name), []byte("local data"), 0o600))
+				_, err := BuildTorrentIfNeed(t.Context(), name, snapDir, NewAtomicTorrentFS(snapDir))
+				require.NoError(t, err)
+			}
+			marker := filepath.Join(snapDir, "caplin-private.txt")
+			if marked {
+				require.NoError(t, os.WriteFile(marker, []byte("private\n"), 0o600))
+			}
+			toml, err := GenerateChainToml(snapDir)
+			require.NoError(t, err)
+			require.Contains(t, string(toml), other)
+			if marked {
+				require.NotContains(t, string(toml), privateSegmentName)
+			} else {
+				require.Contains(t, string(toml), privateSegmentName)
+			}
+		})
+	}
+}
+
+func TestChainTomlRefusesBadPrivateMarker(t *testing.T) {
+	snapDir := datadir.New(t.TempDir()).Snap
+	marker := filepath.Join(snapDir, "caplin-private.txt")
+	require.NoError(t, os.Mkdir(marker, 0o700))
+	_, err := GenerateChainToml(snapDir)
+	require.ErrorContains(t, err, marker)
+}
