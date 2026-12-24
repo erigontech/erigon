@@ -650,6 +650,45 @@ func TestBlobsByIdentifiersBoundsFrozenBlockReads(t *testing.T) {
 	require.Equal(t, maxBlobsThroughputPerRequest, segments.reads)
 }
 
+func TestBlobsByIdentifiersBoundsReadsForMismatchedRoots(t *testing.T) {
+	_, db := setupStore(t)
+	store := tests.NewMockBlockReader()
+	cfg := clparams.MainnetBeaconConfig
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	blocks := populateDatabaseWithBlocks(t, store, tx, 100, 2)
+	segments := &countingBlobSegments{headers: map[uint64]*cltypes.SignedBeaconBlockHeader{}}
+	forkRoots := make([]common.Hash, 2)
+	for i := range forkRoots {
+		segments.headers[blocks[i].Block.Slot] = blocks[i].SignedBeaconBlockHeader()
+		fork := blocks[i].SignedBeaconBlockHeader()
+		fork.Header.ProposerIndex++
+		require.NoError(t, beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, fork, false))
+		forkRoots[i], err = fork.Header.HashSSZ()
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+
+	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](2*maxBlobsThroughputPerRequest, 40)
+	for i := range maxBlobsThroughputPerRequest {
+		for _, root := range forkRoots {
+			req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: uint64(i)})
+		}
+	}
+	c := &ConsensusHandlers{
+		ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
+		blobsStorage: blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()),
+		ethClock:     getEthClock(t), rateLimiter: newPeerRateLimiter(),
+	}
+	c.SetBlobSegments(segments)
+
+	stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
+	require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+	require.Empty(t, readBlobSlotsAndIndices(t, c, stream))
+	require.Equal(t, maxBlobsThroughputPerRequest, segments.reads)
+}
+
 func TestBlobsByRangeStopsReadingAtTheResponseLimit(t *testing.T) {
 	_, db := setupStore(t)
 	store := tests.NewMockBlockReader()

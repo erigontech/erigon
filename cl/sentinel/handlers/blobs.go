@@ -174,11 +174,9 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 		if id.BlockRoot != frozenRoot {
 			frozenRoot, frozen = id.BlockRoot, nil
 			if frozenReads < maxBlobsThroughputPerRequest {
+				frozenReads++
 				if frozen, err = freezeblocks.ReadFrozenBlobSidecars(c.blobSegments, *slot, id.BlockRoot); err != nil {
 					return err
-				}
-				if len(frozen) > 0 {
-					frozenReads++
 				}
 			}
 		}
