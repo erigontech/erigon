@@ -17,11 +17,13 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"os"
@@ -293,12 +295,7 @@ func loadEngineXGroups(path string, re *regexp.Regexp) (map[engineXGroupKey][]en
 		if err != nil {
 			return nil, 0, err
 		}
-		err = decodeFixtures(fname, func(name string, dec *json.Decoder) error {
-			var raw json.RawMessage
-			if err := dec.Decode(&raw); err != nil {
-				return err
-			}
-			offset := dec.InputOffset() - int64(len(raw))
+		err = decodeFixtures(fname, func(name string, raw jsontext.Value, offset int64) error {
 			var def engineapitester.EngineXTestDefinition
 			if err := json.Unmarshal(raw, &def); err != nil {
 				return err
@@ -308,7 +305,7 @@ func loadEngineXGroups(path string, re *regexp.Regexp) (map[engineXGroupKey][]en
 			}
 			test := engineXNamedTest{name: name, file: fname, offset: offset, size: len(raw)}
 			if !info.Mode().IsRegular() {
-				test.raw = raw
+				test.raw = bytes.Clone(raw)
 			}
 			key := engineXGroupKey{fork: def.Fork, hash: def.PreAllocHash}
 			groups[key] = append(groups[key], test)
