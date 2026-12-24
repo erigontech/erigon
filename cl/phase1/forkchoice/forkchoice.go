@@ -1753,14 +1753,6 @@ func (f *ForkChoiceStore) GetBalances(blockRoot common.Hash) (solid.Uint64ListSS
 	return st.Balances(), nil
 }
 
-func (f *ForkChoiceStore) GetInactivitiesScores(blockRoot common.Hash) (solid.Uint64ListSSZ, error) {
-	st, err := f.existingStateAtBlockRoot(blockRoot)
-	if err != nil {
-		return nil, err
-	}
-	return st.InactivityScores(), nil
-}
-
 func (f *ForkChoiceStore) GetPreviousParticipationIndicies(blockRoot common.Hash) (*solid.ParticipationBitList, error) {
 	header, ok := f.GetHeader(blockRoot)
 	if !ok {

@@ -2464,10 +2464,6 @@ func (g *getFinalizedExecutionHashForkGraph) GetBalances(common.Hash) (solid.Uin
 	panic("not used")
 }
 
-func (g *getFinalizedExecutionHashForkGraph) GetInactivitiesScores(common.Hash) (solid.Uint64ListSSZ, error) {
-	panic("not used")
-}
-
 func (g *getFinalizedExecutionHashForkGraph) GetValidatorSet(common.Hash) (*solid.ValidatorSet, error) {
 	panic("not used")
 }
