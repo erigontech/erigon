@@ -20,9 +20,15 @@
 package nat
 
 import (
+	"errors"
 	"net"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // This test checks that autodisc doesn't hang and returns
@@ -67,4 +73,109 @@ func TestAutoDiscRace(t *testing.T) {
 			}
 		}
 	}
+}
+
+type deadDevice struct{ ExtIP }
+
+func (deadDevice) ExternalIP() (net.IP, error) { return nil, errors.New("device gone") }
+
+func (deadDevice) AddMapping(string, int, int, string, time.Duration) error {
+	return errors.New("device gone")
+}
+
+func TestAutoDiscRetriesFailedDiscovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		ad := startautodisc("thing", func() Interface {
+			if calls++; calls == 1 {
+				return nil
+			}
+			return ExtIP{33, 44, 55, 66}
+		})
+
+		_, err := ad.ExternalIP()
+		require.Error(t, err)
+		time.Sleep(mapTimeout)
+		ip, err := ad.ExternalIP()
+		require.NoError(t, err)
+		require.Equal(t, net.IP{33, 44, 55, 66}, ip)
+	})
+}
+
+func TestAutoDiscReplacesFailingDevice(t *testing.T) {
+	ops := map[string]func(Interface) error{
+		"ExternalIP": func(ad Interface) error { _, err := ad.ExternalIP(); return err },
+		"AddMapping": func(ad Interface) error { return ad.AddMapping("udp", 1, 1, "test", time.Minute) },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls int
+				ad := startautodisc("thing", func() Interface {
+					if calls++; calls == 1 {
+						return deadDevice{}
+					}
+					return ExtIP{33, 44, 55, 66}
+				})
+
+				require.Error(t, op(ad))
+				time.Sleep(mapTimeout)
+				require.NoError(t, op(ad))
+			})
+		})
+	}
+}
+
+func TestAutoDiscBacksOff(t *testing.T) {
+	for name, device := range map[string]Interface{"no router": nil, "refusing router": deadDevice{}} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls int
+				ad := startautodisc("thing", func() Interface { calls++; return device })
+
+				for range 24 * 60 {
+					require.Error(t, ad.AddMapping("udp", 1, 1, "test", time.Minute))
+					time.Sleep(time.Minute)
+				}
+				require.Greater(t, calls, 20)
+				require.Less(t, calls, 35)
+			})
+		})
+	}
+}
+
+func TestAutoDiscConcurrentCallersShareRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		ad := startautodisc("thing", func() Interface {
+			if calls++; calls == 1 {
+				return nil
+			}
+			return ExtIP{33, 44, 55, 66}
+		})
+
+		_, err := ad.ExternalIP()
+		require.Error(t, err)
+		time.Sleep(mapTimeout)
+		var wg sync.WaitGroup
+		for range 10 {
+			wg.Go(func() {
+				_, err := ad.ExternalIP()
+				assert.NoError(t, err)
+				_ = ad.String()
+			})
+		}
+		wg.Wait()
+		require.Equal(t, 2, calls)
+	})
+}
+
+func TestAutoDiscDeleteMappingDoesNotDiscover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		ad := startautodisc("thing", func() Interface { calls++; return nil })
+
+		require.Error(t, ad.DeleteMapping("udp", 1, 1))
+		require.Zero(t, calls)
+	})
 }
