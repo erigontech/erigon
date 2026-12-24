@@ -294,9 +294,9 @@ func (a *ApiHandler) GetEthV1BeaconBlobs(w http.ResponseWriter, r *http.Request)
 	}
 
 	// read the blobs
-	block, err := a.blockReader.ReadBlockByRoot(ctx, tx, blockRoot)
+	block, err := a.readConsensusBlockByRoot(ctx, tx, blockRoot)
 	if err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+		return nil, err
 	}
 	if block == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))

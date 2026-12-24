@@ -163,6 +163,28 @@ func TestGetBlockRewards(t *testing.T) {
 	}
 }
 
+func TestPostSyncCommitteeRewardsMissingExecutionBody(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Block
+	var err error
+	fcu.HeadVal, err = block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadSlotVal = block.Slot
+	fcu.FinalizedSlotVal = math.MaxInt64
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 99999999, Root: fcu.HeadVal}
+	fcu.JustifiedCheckpointVal = solid.Checkpoint{Epoch: fcu.HeadSlotVal / 32, Root: fcu.HeadVal}
+	handler.blockReader = missingExecutionBodyReader{handler.blockReader}
+
+	path := "/eth/v1/beacon/rewards/sync_committee/" + fcu.HeadVal.Hex()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["1","4"]`))
+	req.Header.Set("Content-Type", "application/json")
+	got := httptest.NewRecorder()
+	handler.ServeHTTP(got, req)
+
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+	require.Equal(t, `{"data":[{"validator_index":"1","reward":"-698"},{"validator_index":"4","reward":"-698"}],"execution_optimistic":false,"finalized":true}`+"\n", got.Body.String())
+}
+
 func TestPostSyncCommitteeRewards(t *testing.T) {
 	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	var err error

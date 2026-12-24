@@ -75,6 +75,23 @@ func TestGetBlobsFromFrozenSnapshots(t *testing.T) {
 	require.True(t, strings.HasPrefix(out.Data[0], "0x02"))
 }
 
+func TestGetBlobsMissingExecutionBody(t *testing.T) {
+	f := setupBlobsTest(t)
+	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
+		frozenBlobsExclusive: f.slot + 1,
+		sidecars: []*cltypes.BlobSidecar{
+			{Index: 0, Blob: cltypes.Blob{1}},
+			{Index: 1, Blob: cltypes.Blob{2}},
+		},
+	}
+	query := "versioned_hashes=" + f.versionedHashes[1].Hex()
+	want := getBeaconBlobs(t, f, query)
+	require.Len(t, want.Data, 1)
+
+	f.handler.blockReader = missingExecutionBodyReader{f.handler.blockReader}
+	require.Equal(t, want.Data, getBeaconBlobs(t, f, query).Data)
+}
+
 func TestGetBlobsEmptyWhenFrozenSidecarsMissing(t *testing.T) {
 	f := setupBlobsTest(t)
 

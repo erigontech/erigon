@@ -18,6 +18,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,8 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -53,6 +56,69 @@ type missingExecutionBodyReader struct {
 
 func (missingExecutionBodyReader) ReadBlockByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	return nil, fmt.Errorf("read block: %w", snapshot_format.ErrExecutionBodyNotFound)
+}
+
+func (r missingExecutionBodyReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	blinded, err := r.ReadBlindedBlockBySlot(ctx, tx, slot)
+	if errors.Is(err, cltypes.ErrGloasCannotBlind) {
+		return r.BeaconSnapshotReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+	}
+	if err != nil || blinded == nil {
+		return nil, err
+	}
+	var withdrawals *solid.ListSSZ[*cltypes.Withdrawal]
+	if blinded.Version() >= clparams.CapellaVersion {
+		withdrawals = cltypes.NewExecutionPayloadWithdrawals(blinded.Version(), &clparams.MainnetBeaconConfig)
+	}
+	return blinded.Full(&solid.TransactionsSSZ{}, withdrawals), nil
+}
+
+func TestGetBlindedBlockMissingExecutionBody(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), false)
+	block := blocks[len(blocks)-1].Block
+	payload := block.Body.ExecutionPayload
+	require.NotZero(t, payload.BlockHash)
+	require.Positive(t, payload.Transactions.Len()+payload.Withdrawals.Len())
+	root, err := block.HashSSZ()
+	require.NoError(t, err)
+	path := fmt.Sprintf("/eth/v1/beacon/blinded_blocks/0x%x", root)
+	want := get(t, handler, path)
+	require.Equal(t, http.StatusOK, want.Code, want.Body.String())
+
+	handler.blockReader = missingExecutionBodyReader{handler.blockReader}
+	got := get(t, handler, path)
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+	require.JSONEq(t, want.Body.String(), got.Body.String())
+}
+
+func TestGetBeaconBlockAttestationsMissingExecutionBody(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), false)
+	root, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	path := fmt.Sprintf("/eth/v1/beacon/blocks/0x%x/attestations", root)
+	want := get(t, handler, path)
+	require.Equal(t, http.StatusOK, want.Code, want.Body.String())
+
+	handler.blockReader = missingExecutionBodyReader{handler.blockReader}
+	got := get(t, handler, path)
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+	require.JSONEq(t, want.Body.String(), got.Body.String())
+}
+
+func TestGetBeaconBlockAttestationsNonCanonicalMissingExecutionBody(t *testing.T) {
+	db, blocks, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), false)
+	handler.blockReader = missingExecutionBodyReader{handler.blockReader}
+	root := common.Hash{0x42}
+	checkNotFound := func(t *testing.T) {
+		got := get(t, handler, "/eth/v1/beacon/blocks/"+root.Hex()+"/attestations")
+		require.Equal(t, http.StatusNotFound, got.Code, got.Body.String())
+		require.Contains(t, got.Body.String(), "the execution layer has no body")
+	}
+	t.Run("unknown root", checkNotFound)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHeaderSlot(tx, root, blocks[len(blocks)-1].Block.Slot)
+	}))
+	t.Run("different canonical root", checkNotFound)
 }
 
 func TestGetBeaconBlockByRootMissingExecutionBody(t *testing.T) {

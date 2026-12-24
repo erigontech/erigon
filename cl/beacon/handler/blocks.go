@@ -114,6 +114,8 @@ func (a *ApiHandler) GetEthV1BeaconBlock(w http.ResponseWriter, r *http.Request)
 		WithVersion(blk.Version()).WithOptimistic(isOptimistic), nil
 }
 
+var errNoExecutionBody = errors.New("block not available: the execution layer has no body for it")
+
 func (a *ApiHandler) readBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
 	if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
@@ -121,12 +123,56 @@ func (a *ApiHandler) readBlockByRoot(ctx context.Context, tx kv.Tx, root common.
 		if err != nil || blk != nil {
 			return blk, err
 		}
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not available: the execution layer has no body for it"))
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errNoExecutionBody)
 	}
 	if err != nil || blk != nil {
 		return blk, err
 	}
 	return a.readLiveBlockByRoot(root)
+}
+
+func canonicalSlotOf(tx kv.Tx, root common.Hash) (uint64, error) {
+	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	if err != nil {
+		return 0, err
+	}
+	if slot != nil {
+		canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
+		if err != nil {
+			return 0, err
+		}
+		if canonicalRoot == root {
+			return *slot, nil
+		}
+	}
+	return 0, beaconhttp.NewEndpointError(http.StatusNotFound, errNoExecutionBody)
+}
+
+func (a *ApiHandler) readConsensusBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
+	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
+	if !errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
+		return blk, err
+	}
+	slot, err := canonicalSlotOf(tx, root)
+	if err != nil {
+		return nil, err
+	}
+	return a.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+}
+
+func (a *ApiHandler) readBlindedBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBlindedBeaconBlock, error) {
+	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
+	if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
+		slot, err := canonicalSlotOf(tx, root)
+		if err != nil {
+			return nil, err
+		}
+		return a.blockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
+	}
+	if err != nil || blk == nil {
+		return nil, err
+	}
+	return blk.Blinded()
 }
 
 func (a *ApiHandler) readLiveBlockByRoot(root common.Hash) (*cltypes.SignedBeaconBlock, error) {
@@ -173,7 +219,10 @@ func (a *ApiHandler) GetEthV1BlindedBlock(w http.ResponseWriter, r *http.Request
 		return nil, err
 	}
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
-	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
+	blk, err := a.readBlindedBlockByRoot(ctx, tx, root)
+	if errors.Is(err, cltypes.ErrGloasCannotBlind) {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -186,14 +235,7 @@ func (a *ApiHandler) GetEthV1BlindedBlock(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return nil, err
 	}
-	blinded, err := blk.Blinded()
-	if err != nil {
-		if errors.Is(err, cltypes.ErrGloasCannotBlind) {
-			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-		}
-		return nil, err
-	}
-	return newBeaconResponse(blinded).
+	return newBeaconResponse(blk).
 		WithFinalized(root == canonicalRoot && blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()).
 		WithVersion(blk.Version()).WithOptimistic(isOptimistic), nil
 }
@@ -214,7 +256,7 @@ func (a *ApiHandler) GetEthV1BeaconBlockAttestations(w http.ResponseWriter, r *h
 		return nil, err
 	}
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
-	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
+	blk, err := a.readConsensusBlockByRoot(ctx, tx, root)
 	if err != nil {
 		return nil, err
 	}

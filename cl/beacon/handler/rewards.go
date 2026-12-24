@@ -140,7 +140,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	if err != nil {
 		return nil, cmp.Or(filterErr, err)
 	}
-	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
+	blk, err := a.readConsensusBlockByRoot(ctx, tx, root)
 	if err == nil && blk == nil {
 		if live, liveErr := a.readLiveBlockByRoot(root); liveErr == nil && live != nil {
 			if err := a.requireSyncCommittee(live.Block.Slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
