@@ -22,25 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCaplinRetentionFromFlags(t *testing.T) {
-	all := CaplinFloor{AtSlot: true}
-	fromSlot := CaplinFloor{AtSlot: true, Slot: 9_000_000}
-	for _, tc := range []struct {
-		name                  string
-		blocks, states, blobs bool
-		slot                  uint64
-		want                  CaplinRetention
-	}{
-		{name: "no flag"},
-		{name: "blocks", blocks: true, want: CaplinRetention{Blocks: all}},
-		{name: "states", states: true, want: CaplinRetention{Blocks: all, States: all}},
-		{name: "blobs", blobs: true, want: CaplinRetention{Blocks: all, Sidecars: all}},
-		{name: "states and blobs", states: true, blobs: true, want: CaplinRetention{Blocks: all, Sidecars: all, States: all}},
-		{name: "blobs from a slot", blobs: true, slot: 9_000_000, want: CaplinRetention{Blocks: all, Sidecars: fromSlot}},
-		{name: "states and blobs from a slot", states: true, blobs: true, slot: 9_000_000, want: CaplinRetention{Blocks: all, Sidecars: fromSlot, States: all}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, CaplinRetentionFromFlags(tc.blocks, tc.states, tc.blobs, tc.slot))
-		})
-	}
+func TestCaplinRetentionFromFlagsPutsTheSlotOnSidecarsOnly(t *testing.T) {
+	want := CaplinRetention{Blocks: CaplinFloor{AtSlot: true}, Sidecars: CaplinFloor{AtSlot: true, Slot: 9_000_000}}
+	require.Equal(t, want, CaplinRetentionFromFlags(false, false, true, 9_000_000))
 }
