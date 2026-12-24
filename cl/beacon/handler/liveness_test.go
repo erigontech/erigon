@@ -21,9 +21,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -218,6 +220,20 @@ func TestLivenessEndpointReadsConsensusBodyWithoutExecutionData(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	require.Contains(t, recorder.Body.String(), `"is_live":true`)
+}
+
+func TestLivenessOfFirstHistoryEpoch(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.New(), true)
+	head := blocks[len(blocks)-1].Block
+	headRoot, err := head.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadVal, fcu.HeadSlotVal, fcu.FinalizedSlotVal = headRoot, head.Slot, math.MaxUint64
+	epoch := blocks[0].Block.Slot / handler.beaconChainCfg.SlotsPerEpoch
+	recorder := httptest.NewRecorder()
+
+	handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/liveness/"+epochStr(epoch), strings.NewReader(`["0","1","2"]`)))
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 }
 
 func TestLivenessEndpoint_NoParticipationNotLive(t *testing.T) {
