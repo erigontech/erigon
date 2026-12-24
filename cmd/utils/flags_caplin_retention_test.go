@@ -114,10 +114,7 @@ func TestCaplinRetentionFlagReaders(t *testing.T) {
 	want, err := os.ReadFile(golden)
 	require.NoError(t, err, "generate with -update-caplin-retention-golden")
 	wantRows := strings.Split(strings.TrimSuffix(string(want), "\n"), "\n")
-	require.Len(t, rows, len(wantRows))
-	for i, row := range rows {
-		require.Equal(t, wantRows[i], row)
-	}
+	require.Equal(t, wantRows, rows)
 }
 
 func TestCaplinSnapshotGenerationReachesConfig(t *testing.T) {
