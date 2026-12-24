@@ -120,11 +120,11 @@ func testPingReplace(t *testing.T, newNodeIsResponding, lastInBucketIsResponding
 	if l := len(bucket.entries); l != wantSize {
 		t.Errorf("wrong bucket size after revalidation: got %d, want %d", l, wantSize)
 	}
-	if ok := containsID(bucket.entries, last.ID()); ok != lastInBucketIsResponding {
+	if ok := slices.ContainsFunc(bucket.entries, func(e *tableNode) bool { return e.ID() == last.ID() }); ok != lastInBucketIsResponding {
 		t.Errorf("revalidated node found: %t, want: %t", ok, lastInBucketIsResponding)
 	}
 	wantNewEntry := newNodeIsResponding && !lastInBucketIsResponding
-	if ok := containsID(bucket.entries, replacementNode.ID()); ok != wantNewEntry {
+	if ok := slices.ContainsFunc(bucket.entries, func(e *tableNode) bool { return e.ID() == replacementNode.ID() }); ok != wantNewEntry {
 		t.Errorf("replacement node found: %t, want: %t", ok, wantNewEntry)
 	}
 }
@@ -240,7 +240,7 @@ func TestTable_findnodeByID(t *testing.T) {
 		// check that the result nodes have minimum distance to target.
 		for _, b := range tab.buckets {
 			for _, n := range b.entries {
-				if containsID(result, n.ID()) {
+				if slices.ContainsFunc(result, func(e *enode.Node) bool { return e.ID() == n.ID() }) {
 					continue // don't run the check below for nodes in result
 				}
 				farthestResult := result[len(result)-1].ID()
@@ -325,6 +325,7 @@ func TestTable_promoteUpdatedReplacement(t *testing.T) {
 
 	newrec := n.Record()
 	newrec.Set(enr.IP{99, 99, 99, 99})
+	newrec.SetSeq(n.Seq())
 	tab.addInboundNode(enode.SignNull(newrec, n.ID()))
 
 	tab.deleteNode(last.Node)
@@ -338,7 +339,6 @@ func TestTable_updateReplacement(t *testing.T) {
 	tab, db := newTestTable(newPingRecorder(), Config{})
 	<-tab.initDone
 	defer db.Close()
-	defer tab.close()
 
 	n := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
 	fillBucket(tab, n.ID())
@@ -358,11 +358,7 @@ func TestTable_updateReplacement(t *testing.T) {
 	check := func(want *enode.Node) {
 		t.Helper()
 		wantList := []*enode.Node{other2, other1, want}
-		got := make([]*enode.Node, len(b.replacements))
-		for i, r := range b.replacements {
-			got[i] = r.Node
-		}
-		if !slices.Equal(got, wantList) {
+		if got := unwrapNodes(b.replacements); !slices.Equal(got, wantList) {
 			t.Errorf("wrong replacements: got %v, want %v", got, wantList)
 		}
 	}
@@ -381,6 +377,7 @@ func TestTable_updateReplacement(t *testing.T) {
 	tab.addFoundNode(newer, false)
 	check(newer)
 
+	tab.close()
 	for len(b.entries) > 0 {
 		tab.deleteNode(b.entries[0].Node)
 	}
