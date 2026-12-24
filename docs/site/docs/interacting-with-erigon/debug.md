@@ -209,7 +209,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_accountRange","params":["0xaaaa
 
 | Type   | Description                                        |
 | ------ | -------------------------------------------------- |
-| Object | `root`: state root, hex without `0x`. `accounts`: map from address to `{balance, nonce, root, codeHash, code, storage}`, where `balance` is a decimal string, `nonce` a JSON number, and `code` and `storage` are omitted when excluded or empty. `next`: where the next page starts, omitted on the last page |
+| Object | `root`: state root, hex without `0x`. `accounts`: map from address to `{balance, nonce, root, codeHash, code, storage, address, key}`, where `balance` is a decimal string, `nonce` a JSON number, `key` the keccak256 hash of the address, and `code` and `storage` are omitted when excluded or empty. `next`: where the next page starts, omitted on the last page |
 
 ### debug\_accountAt
 
