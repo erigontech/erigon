@@ -76,6 +76,7 @@ type Antiquary struct {
 	ctx                            context.Context
 	backfilled                     *atomic.Bool
 	blobBackfilled                 *atomic.Bool
+	blobSnapshotsOpened            atomic.Bool
 	cfg                            *clparams.BeaconChainConfig
 	states, blocks, blobs, snapgen bool
 
@@ -547,6 +548,12 @@ func (s *Antiquary) NotifyBlobBackfilled(completed bool) {
 func (s *Antiquary) RetireBlobSnapshotsBelow(floor uint64) error {
 	if s == nil || s.sn == nil {
 		return nil
+	}
+	if floor > 0 && !s.blocks && !s.sn.SegmentsReady() && !s.blobSnapshotsOpened.Load() {
+		if err := s.sn.OpenSegments([]snaptype.Type{snaptype.BlobSidecars}, false); err != nil {
+			return err
+		}
+		s.blobSnapshotsOpened.Store(true)
 	}
 	var onDelete func([]string) error
 	if s.downloader != nil {
