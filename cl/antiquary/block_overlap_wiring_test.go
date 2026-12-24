@@ -646,5 +646,11 @@ func TestPostDumpPrunePreservesRowInNewSnapshotGap(t *testing.T) {
 	_, visible := view.BeaconBlocksSegment(gapSlot)
 	require.False(t, visible)
 	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 3*L, 4*L).Path)
-	requirePruneBlocks(t, a, true, "after prune", gapSlot)
+	requirePruneBlocks(t, a, true, "a skipped prune must keep every row", slots...)
+	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+		cursor, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+		require.NoError(t, err)
+		require.Zero(t, cursor, "a skipped prune must not move the snapshot cursor")
+		return nil
+	}))
 }
