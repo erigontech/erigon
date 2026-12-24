@@ -103,3 +103,13 @@ func TestGetHashFnFailsOnAHeaderOfAnotherNumber(t *testing.T) {
 	_, err := getHash(5)
 	require.ErrorContains(t, err, "has number 0, want 9")
 }
+
+// Most transactions never run BLOCKHASH, so building the lookup must stay cheap.
+func TestGetHashFnBuildsNoCacheUpFront(t *testing.T) {
+	ref := &types.Header{Number: *uint256.NewInt(10), ParentHash: common.BytesToHash([]byte{9})}
+	getHeader := func(common.Hash, uint64) (*types.Header, error) { return nil, nil }
+	var getHash func(uint64) (common.Hash, error)
+	allocs := testing.AllocsPerRun(100, func() { getHash = GetHashFn(ref, getHeader) })
+	require.LessOrEqual(t, allocs, 4.0)
+	_, _ = getHash(0)
+}
