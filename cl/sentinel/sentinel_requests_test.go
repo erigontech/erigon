@@ -27,6 +27,8 @@ import (
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/spf13/afero"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/antiquary"
@@ -38,6 +40,8 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	peerdasstatemock "github.com/erigontech/erigon/cl/das/state/mock_services"
 	"github.com/erigontech/erigon/cl/p2p"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
@@ -139,7 +143,7 @@ func newTestP2PManager(t *testing.T, ethClock eth_clock.EthereumClock) p2p.P2PMa
 	return pm
 }
 
-func newTestSentinel(t *testing.T, ethClock eth_clock.EthereumClock, reader freezeblocks.BeaconSnapshotReader, db kv.RoDB, mockPeerDasStateReader *peerdasstatemock.MockPeerDasStateReader) *Sentinel {
+func newTestSentinel(t *testing.T, ethClock eth_clock.EthereumClock, reader freezeblocks.BeaconSnapshotReader, db kv.RoDB, mockPeerDasStateReader *peerdasstatemock.MockPeerDasStateReader, blobStorage blob_storage.BlobStorage, blobSegments freezeblocks.BlobSegmentReader) *Sentinel {
 	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	pm := newTestP2PManager(t, ethClock)
 	sent, err := New(t.Context(), &SentinelConfig{
@@ -149,7 +153,8 @@ func newTestSentinel(t *testing.T, ethClock eth_clock.EthereumClock, reader free
 			MaxPeerCount:  100,
 		},
 		EnableBlocks: true,
-	}, ethClock, reader, nil, db, log.New(), &mock_services.ForkChoiceStorageMock{}, nil, mockPeerDasStateReader, pm)
+		BlobSegments: blobSegments,
+	}, ethClock, reader, blobStorage, db, log.New(), &mock_services.ForkChoiceStorageMock{}, nil, mockPeerDasStateReader, pm)
 	noErr(err)
 	t.Cleanup(func() { sent.Stop() })
 
@@ -173,7 +178,7 @@ func testSentinelBlocksByRange(t *testing.T) {
 	db, blocks, _, _, reader := loadChain(t)
 	_, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 
-	sent := newTestSentinel(t, ethClock, reader, db, newMockPeerDasStateReader(t))
+	sent := newTestSentinel(t, ethClock, reader, db, newMockPeerDasStateReader(t), nil, nil)
 	h := sent.Host()
 
 	host1, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -255,7 +260,7 @@ func testSentinelBlocksByRoots(t *testing.T) {
 	ethClock := getEthClock(t)
 	_, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 
-	sent := newTestSentinel(t, ethClock, reader, db, newMockPeerDasStateReader(t))
+	sent := newTestSentinel(t, ethClock, reader, db, newMockPeerDasStateReader(t), nil, nil)
 	h := sent.Host()
 
 	host1, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -339,7 +344,7 @@ func testSentinelStatusRequest(t *testing.T) {
 	db, blocks, _, _, reader := loadChain(t)
 	ethClock := getEthClock(t)
 
-	sent := newTestSentinel(t, ethClock, reader, db, newMockPeerDasStateReader(t))
+	sent := newTestSentinel(t, ethClock, reader, db, newMockPeerDasStateReader(t), nil, nil)
 	h := sent.Host()
 
 	host1, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -387,4 +392,46 @@ func TestSentinelBlocksByRoots(t *testing.T) {
 
 func TestSentinelStatusRequest(t *testing.T) {
 	retryTestFunc(t, 3, func() { testSentinelStatusRequest(t) })
+}
+
+type oneBlobSegment struct {
+	header *cltypes.SignedBeaconBlockHeader
+}
+
+func (s oneBlobSegment) ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error) {
+	if slot != s.header.Header.Slot {
+		return nil, nil
+	}
+	return []*cltypes.BlobSidecar{cltypes.NewBlobSidecar(0, &cltypes.Blob{}, common.Bytes48{}, common.Bytes48{}, s.header, solid.NewHashVector(cltypes.CommitmentBranchSize))}, nil
+}
+
+func TestSentinelServesBlobsFromSegments(t *testing.T) {
+	ctx := t.Context()
+	header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 100}}
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, header, true))
+	require.NoError(t, tx.Commit())
+
+	store := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
+	sent := newTestSentinel(t, getEthClock(t), antiquarytests.NewMockBlockReader(), db, newMockPeerDasStateReader(t), store, oneBlobSegment{header})
+	h := sent.Host()
+
+	host1, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	require.NoError(t, err)
+	defer host1.Close()
+	require.NoError(t, h.Connect(ctx, peer.AddrInfo{ID: host1.ID(), Addrs: host1.Addrs()}))
+
+	stream, err := host1.NewStream(ctx, h.ID(), protocol.ID(communication.BlobSidecarByRangeProtocolV1))
+	require.NoError(t, err)
+	defer stream.Close()
+	require.NoError(t, ssz_snappy.EncodeAndWrite(stream, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 1}))
+	require.NoError(t, stream.CloseWrite())
+
+	response, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.NotEmpty(t, response)
+	require.Equal(t, byte(0), response[0])
 }

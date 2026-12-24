@@ -479,6 +479,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		EnableBlocks:                 true,
 		ActiveIndicies:               uint64(len(activeIndicies)),
 		EnvelopeRebuilder:            envelopeRebuilder,
+		BlobSegments:                 csn,
 	}, rcsn, blobStorage, indexDB, &service.ServerConfig{
 		Network: "tcp",
 		Addr:    fmt.Sprintf("%s:%d", config.SentinelAddr, config.SentinelPort),

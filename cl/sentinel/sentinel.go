@@ -167,7 +167,7 @@ func (s *Sentinel) Start() (*enode.LocalNode, error) {
 	}*/
 	s.listener = s.p2p.UDPv5Listener()
 
-	handlers.NewConsensusHandlers(
+	consensusHandlers := handlers.NewConsensusHandlers(
 		s.ctx,
 		s.blockReader,
 		s.indiciesDB,
@@ -175,7 +175,9 @@ func (s *Sentinel) Start() (*enode.LocalNode, error) {
 		s.cfg.NetworkConfig,
 		s.p2p.UDPv5Listener().LocalNode(),
 		s.cfg.BeaconConfig, s.ethClock, s.handshaker, s.forkChoiceReader, s.blobStorage, s.dataColumnStorage, s.peerDasStateReader, s.cfg.EnableBlocks, s.cfg.EnvelopeRebuilder,
-	).Start()
+	)
+	consensusHandlers.SetBlobSegments(s.cfg.BlobSegments)
+	consensusHandlers.Start()
 
 	/*if err := s.connectToBootnodes(); err != nil {
 		return nil, fmt.Errorf("failed to connect to bootnodes err=%w", err)

@@ -17,6 +17,7 @@
 package handlers
 
 import (
+	"io"
 	"math"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -26,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/libp2p/go-libp2p/core/network"
 )
 
@@ -61,7 +63,7 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 	written := 0
 	maxIter := 32
 	currIter := 0
-	for slot := req.StartSlot; slot < req.StartSlot+req.Count; slot++ {
+	for slot := req.StartSlot; slot < req.StartSlot+req.Count && written < maxBlobsThroughputPerRequest; slot++ {
 		if c.beaconConfig.FuluForkEpoch != math.MaxUint64 &&
 			slot >= c.beaconConfig.FuluForkEpoch*c.beaconConfig.SlotsPerEpoch {
 			// deprecated after Fulu upgrade
@@ -80,9 +82,15 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 			continue
 		}
 
-		blobCount, err := c.blobsStorage.KzgCommitmentsCount(c.ctx, blockRoot)
+		frozen, err := freezeblocks.ReadFrozenBlobSidecars(c.blobSegments, slot, blockRoot)
 		if err != nil {
 			return err
+		}
+		blobCount := uint32(len(frozen))
+		if blobCount == 0 {
+			if blobCount, err = c.blobsStorage.KzgCommitmentsCount(c.ctx, blockRoot); err != nil {
+				return err
+			}
 		}
 
 		for i := 0; i < int(blobCount) && written < maxBlobsThroughputPerRequest; i++ {
@@ -97,7 +105,7 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 			if _, err := s.Write(forkDigest[:]); err != nil {
 				return err
 			}
-			if err := c.blobsStorage.WriteStream(s, slot, blockRoot, uint64(i)); err != nil {
+			if err := c.writeBlobSidecar(s, frozen, slot, blockRoot, uint64(i)); err != nil {
 				return err
 			}
 			written++
@@ -132,6 +140,9 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 	defer tx.Rollback()
 
 	written := 0
+	var frozenRoot common.Hash
+	var frozen []*cltypes.BlobSidecar
+	frozenReads := 0
 	seen := make(map[cltypes.BlobIdentifier]struct{}, req.Len())
 	for i := 0; i < req.Len() && written < maxBlobsThroughputPerRequest; i++ {
 
@@ -160,11 +171,27 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 			return err
 		}
 
-		if exist, err := c.blobsStorage.BlobSidecarExists(c.ctx, *slot, id.BlockRoot, id.Index); err != nil {
-			log.Debug("failed to check if blob sidecar exists", "error", err)
-			continue
-		} else if !exist {
-			// skip
+		if id.BlockRoot != frozenRoot {
+			frozenRoot, frozen = id.BlockRoot, nil
+			if frozenReads < maxBlobsThroughputPerRequest {
+				if frozen, err = freezeblocks.ReadFrozenBlobSidecars(c.blobSegments, *slot, id.BlockRoot); err != nil {
+					return err
+				}
+				if len(frozen) > 0 {
+					frozenReads++
+				}
+			}
+		}
+
+		if len(frozen) == 0 {
+			if exist, err := c.blobsStorage.BlobSidecarExists(c.ctx, *slot, id.BlockRoot, id.Index); err != nil {
+				log.Debug("failed to check if blob sidecar exists", "error", err)
+				continue
+			} else if !exist {
+				// skip
+				continue
+			}
+		} else if id.Index >= uint64(len(frozen)) {
 			continue
 		}
 		// exists, write successful response and blob sidecar
@@ -174,10 +201,17 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 		if _, err := s.Write(forkDigest[:]); err != nil {
 			return err
 		}
-		if err := c.blobsStorage.WriteStream(s, *slot, id.BlockRoot, id.Index); err != nil {
+		if err := c.writeBlobSidecar(s, frozen, *slot, id.BlockRoot, id.Index); err != nil {
 			return err
 		}
 		written++
 	}
 	return nil
+}
+
+func (c *ConsensusHandlers) writeBlobSidecar(w io.Writer, frozen []*cltypes.BlobSidecar, slot uint64, blockRoot common.Hash, index uint64) error {
+	if len(frozen) > 0 {
+		return ssz_snappy.EncodeAndWrite(w, frozen[index])
+	}
+	return c.blobsStorage.WriteStream(w, slot, blockRoot, index)
 }

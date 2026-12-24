@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
@@ -44,9 +45,15 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/snappypool"
+	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func TestBlobsByRangeRequestCost(t *testing.T) {
@@ -498,4 +505,173 @@ func TestBlobsByIdentifiersHandler(t *testing.T) {
 
 	indiciesDB.Close()
 	tx.Rollback()
+}
+
+func freezeBlobs(t *testing.T, db kv.RoDB, store blob_storage.BlobStorage, blobsAt map[uint64]uint64) *freezeblocks.CaplinSnapshots {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	count := func(_ kv.Tx, slot uint64) (uint64, bool, error) {
+		blobs, ok := blobsAt[slot]
+		return blobs, !ok, nil
+	}
+	require.NoError(t, freezeblocks.DumpBlobSidecarsRange(t.Context(), db, store, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, count, log.LvlDebug, log.New()))
+
+	snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	return snapshots
+}
+
+func readBlobSlotsAndIndices(t *testing.T, c *ConsensusHandlers, stream *envelopeHandlerStream) [][2]uint64 {
+	t.Helper()
+	served := [][2]uint64{}
+	for stream.response.Len() > 0 {
+		code, err := stream.response.ReadByte()
+		require.NoError(t, err)
+		require.Equal(t, byte(SuccessfulResponsePrefix), code)
+		sidecar := new(cltypes.BlobSidecar)
+		require.NoError(t, decodeAndRead(&stream.response, sidecar, c.ethClock))
+		served = append(served, [2]uint64{sidecar.SignedBlockHeader.Header.Slot, sidecar.Index})
+	}
+	return served
+}
+
+func TestBlobHandlersServeFrozenBlobs(t *testing.T) {
+	_, db := setupStore(t)
+	store := tests.NewMockBlockReader()
+	cfg := clparams.MainnetBeaconConfig
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	blocks := populateDatabaseWithBlocks(t, store, tx, 100, 2)
+	fork := blocks[0].SignedBeaconBlockHeader()
+	fork.Header.ProposerIndex++
+	require.NoError(t, beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, fork, false))
+	require.NoError(t, tx.Commit())
+	forkRoot, err := fork.Header.HashSSZ()
+	require.NoError(t, err)
+
+	storage := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
+	roots := make([]common.Hash, len(blocks))
+	for i, block := range blocks {
+		roots[i], err = block.Block.HashSSZ()
+		require.NoError(t, err)
+		require.NoError(t, storage.WriteBlobSidecars(t.Context(), roots[i], getTestBlobSidecars(block.SignedBeaconBlockHeader())))
+	}
+	segments := freezeBlobs(t, db, storage, map[uint64]uint64{100: 4, 101: 4})
+	require.NoError(t, storage.RemoveBlobSidecars(t.Context(), 100, roots[0]))
+	require.NoError(t, storage.RemoveBlobSidecars(t.Context(), 101, roots[1]))
+
+	c := &ConsensusHandlers{
+		ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
+		blobsStorage: storage, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+	}
+	c.SetBlobSegments(segments)
+
+	t.Run("by range", func(t *testing.T) {
+		stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 3})
+		require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+		require.Equal(t, [][2]uint64{
+			{100, 0},
+			{100, 1},
+			{100, 2},
+			{100, 3},
+			{101, 0},
+			{101, 1},
+			{101, 2},
+			{101, 3},
+			{102, 0},
+			{102, 1},
+			{102, 2},
+			{102, 3},
+		}, readBlobSlotsAndIndices(t, c, stream))
+	})
+	t.Run("by identifiers", func(t *testing.T) {
+		req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](6, 40)
+		req.Append(&cltypes.BlobIdentifier{BlockRoot: roots[0], Index: 3})
+		req.Append(&cltypes.BlobIdentifier{BlockRoot: roots[1], Index: 0})
+		req.Append(&cltypes.BlobIdentifier{BlockRoot: roots[0], Index: 4})
+		req.Append(&cltypes.BlobIdentifier{BlockRoot: roots[2], Index: 2})
+		req.Append(&cltypes.BlobIdentifier{BlockRoot: roots[0], Index: 1})
+		req.Append(&cltypes.BlobIdentifier{BlockRoot: forkRoot, Index: 0})
+		stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
+		require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+		require.Equal(t, [][2]uint64{{100, 3}, {101, 0}, {102, 2}, {100, 1}}, readBlobSlotsAndIndices(t, c, stream))
+	})
+}
+
+type countingBlobSegments struct {
+	headers map[uint64]*cltypes.SignedBeaconBlockHeader
+	reads   int
+}
+
+func (s *countingBlobSegments) ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error) {
+	s.reads++
+	return getTestBlobSidecars(s.headers[slot]), nil
+}
+
+func TestBlobsByIdentifiersBoundsFrozenBlockReads(t *testing.T) {
+	_, db := setupStore(t)
+	store := tests.NewMockBlockReader()
+	cfg := clparams.MainnetBeaconConfig
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	blocks := populateDatabaseWithBlocks(t, store, tx, 100, maxBlobsThroughputPerRequest)
+	require.NoError(t, tx.Commit())
+
+	segments := &countingBlobSegments{headers: map[uint64]*cltypes.SignedBeaconBlockHeader{}}
+	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](2*maxBlobsThroughputPerRequest, 40)
+	for i, block := range blocks {
+		segments.headers[block.Block.Slot] = block.SignedBeaconBlockHeader()
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		switch i {
+		case maxBlobsThroughputPerRequest - 1:
+			req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: 0})
+			req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: 1})
+		case maxBlobsThroughputPerRequest:
+			req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: 0})
+		default:
+			req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: 4})
+		}
+	}
+	c := &ConsensusHandlers{
+		ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
+		blobsStorage: blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()),
+		ethClock:     getEthClock(t), rateLimiter: newPeerRateLimiter(),
+	}
+	c.SetBlobSegments(segments)
+
+	stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
+	require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+	lastRead := uint64(100 + maxBlobsThroughputPerRequest - 1)
+	require.Equal(t, [][2]uint64{{lastRead, 0}, {lastRead, 1}}, readBlobSlotsAndIndices(t, c, stream))
+	require.Equal(t, maxBlobsThroughputPerRequest, segments.reads)
+}
+
+func TestBlobsByRangeStopsReadingAtTheResponseLimit(t *testing.T) {
+	_, db := setupStore(t)
+	store := tests.NewMockBlockReader()
+	cfg := clparams.MainnetBeaconConfig
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	blocks := populateDatabaseWithBlocks(t, store, tx, 100, 32)
+	require.NoError(t, tx.Commit())
+
+	segments := &countingBlobSegments{headers: map[uint64]*cltypes.SignedBeaconBlockHeader{}}
+	for _, block := range blocks {
+		segments.headers[block.Block.Slot] = block.SignedBeaconBlockHeader()
+	}
+	c := &ConsensusHandlers{
+		ctx: t.Context(), indiciesDB: db, beaconConfig: &cfg,
+		ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(),
+	}
+	c.SetBlobSegments(segments)
+
+	stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 32})
+	require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+	require.Len(t, readBlobSlotsAndIndices(t, c, stream), maxBlobsThroughputPerRequest)
+	require.Equal(t, maxBlobsThroughputPerRequest/len(getTestBlobSidecars(blocks[0].SignedBeaconBlockHeader())), segments.reads)
 }

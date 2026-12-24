@@ -60,6 +60,7 @@ type ConsensusHandlers struct {
 	me                 *enode.LocalNode
 	netCfg             *clparams.NetworkConfig
 	blobsStorage       blob_storage.BlobStorage
+	blobSegments       freezeblocks.BlobSegmentReader
 	dataColumnStorage  blob_storage.DataColumnStorage
 	peerdasStateReader peerdasstate.PeerDasStateReader
 	enableBlocks       bool
@@ -153,6 +154,10 @@ func NewConsensusHandlers(
 		c.handlers[protocol.ID(k)] = c.wrapStreamHandler(k, v)
 	}
 	return c
+}
+
+func (c *ConsensusHandlers) SetBlobSegments(segments freezeblocks.BlobSegmentReader) {
+	c.blobSegments = segments
 }
 
 func (c *ConsensusHandlers) Start() {
