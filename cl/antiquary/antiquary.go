@@ -752,6 +752,11 @@ func (s *Antiquary) antiquateBlobs() error {
 		}
 	}
 
+	if frozen := s.sn.FrozenBlobs(); frozen < to {
+		s.logger.Warn("[Antiquary] Visible blob segments do not reach the dump, hot blobs kept", "to", to, "frozenBlobs", frozen)
+		return nil
+	}
+
 	roTx, err = s.mainDB.BeginRo(s.ctx)
 	if err != nil {
 		return err

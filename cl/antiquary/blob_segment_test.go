@@ -330,3 +330,32 @@ func TestBoundedBlobArchivePassesTheIntegrityCheckAfterReopen(t *testing.T) {
 		})
 	}
 }
+
+func TestAntiquateBlobsRemovesHotBlobsOnlyOnceTheirSegmentIsVisible(t *testing.T) {
+	const limit = uint64(snaptype.CaplinMergeLimit)
+	const denebEpoch = 2 * limit / 32
+	const slot = 2*limit + 7
+	for _, tc := range []struct {
+		name     string
+		existing []uint64
+		hot      bool
+		frozen   int
+	}{
+		{name: "a visible segment replaces the hot copy", frozen: 1},
+		{name: "a gap before the new segment hides it", existing: []uint64{0}, hot: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBlobStep(t, denebEpoch, 3*limit, tc.existing...)
+			root := b.addBlobBlock(t, slot)
+			b.storeSidecar(t, slot, root)
+
+			require.NoError(t, b.a.antiquateBlobs())
+
+			require.FileExists(t, snaptype.BlobSidecars.FileInfo(b.dirs.Snap, 2*limit, 3*limit).Path)
+			frozen, err := b.reopen(t).ReadBlobSidecars(slot)
+			require.NoError(t, err)
+			require.Len(t, frozen, tc.frozen)
+			require.Equal(t, tc.hot, b.hasHotBlob(t, slot, root))
+		})
+	}
+}
