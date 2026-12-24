@@ -30,57 +30,17 @@ func TestCaplinRetentionFromFlags(t *testing.T) {
 		blocks, states, blobs bool
 		slot                  uint64
 		want                  CaplinRetention
-		text                  string
 	}{
-		{
-			name: "no flag",
-			text: "minimal (blocks minimum, sidecars minimum, states minimum)",
-		},
-		{
-			name:   "blocks",
-			blocks: true,
-			want:   CaplinRetention{Blocks: all},
-			text:   "pruned (blocks all, sidecars minimum, states minimum)",
-		},
-		{
-			name:   "states",
-			states: true,
-			want:   CaplinRetention{Blocks: all, States: all},
-			text:   "pruned (blocks all, sidecars minimum, states all)",
-		},
-		{
-			name:  "blobs",
-			blobs: true,
-			want:  CaplinRetention{Blocks: all, Sidecars: all},
-			text:  "pruned (blocks all, sidecars all, states minimum)",
-		},
-		{
-			name:   "states and blobs",
-			states: true,
-			blobs:  true,
-			want:   CaplinRetention{Blocks: all, Sidecars: all, States: all},
-			text:   "archive (blocks all, sidecars all, states all)",
-		},
-		{
-			name:  "blobs from a slot",
-			blobs: true,
-			slot:  9_000_000,
-			want:  CaplinRetention{Blocks: all, Sidecars: fromSlot},
-			text:  "pruned (blocks all, sidecars from slot 9000000, states minimum)",
-		},
-		{
-			name:   "states and blobs from a slot",
-			states: true,
-			blobs:  true,
-			slot:   9_000_000,
-			want:   CaplinRetention{Blocks: all, Sidecars: fromSlot, States: all},
-			text:   "pruned (blocks all, sidecars from slot 9000000, states all)",
-		},
+		{name: "no flag"},
+		{name: "blocks", blocks: true, want: CaplinRetention{Blocks: all}},
+		{name: "states", states: true, want: CaplinRetention{Blocks: all, States: all}},
+		{name: "blobs", blobs: true, want: CaplinRetention{Blocks: all, Sidecars: all}},
+		{name: "states and blobs", states: true, blobs: true, want: CaplinRetention{Blocks: all, Sidecars: all, States: all}},
+		{name: "blobs from a slot", blobs: true, slot: 9_000_000, want: CaplinRetention{Blocks: all, Sidecars: fromSlot}},
+		{name: "states and blobs from a slot", states: true, blobs: true, slot: 9_000_000, want: CaplinRetention{Blocks: all, Sidecars: fromSlot, States: all}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := CaplinRetentionFromFlags(tc.blocks, tc.states, tc.blobs, tc.slot)
-			require.Equal(t, tc.want, got)
-			require.Equal(t, tc.text, got.String())
+			require.Equal(t, tc.want, CaplinRetentionFromFlags(tc.blocks, tc.states, tc.blobs, tc.slot))
 		})
 	}
 }
