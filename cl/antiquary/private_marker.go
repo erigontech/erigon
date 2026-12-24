@@ -43,7 +43,7 @@ func caplinArchiveFlag(config clparams.CaplinConfig) string {
 }
 
 func CheckPrivateMarker(dirs datadir.Dirs, config clparams.CaplinConfig) error {
-	private, err := snaptype.HasPrivateMarker(dirs.Snap)
+	private, err := hasPrivateMarker(dirs)
 	archiveFlag := caplinArchiveFlag(config)
 	if err != nil || !private || archiveFlag == "" {
 		return err
@@ -53,6 +53,14 @@ func CheckPrivateMarker(dirs datadir.Dirs, config clparams.CaplinConfig) error {
 		return removePrivateMarker(dirs)
 	}
 	return fmt.Errorf("private Caplin marker %s rejects %s; remove the caplin folder, beacon block segments, and the marker, then resync", path, archiveFlag)
+}
+
+func hasPrivateMarker(dirs datadir.Dirs) (bool, error) {
+	isPrivate, err := snaptype.PrivateNames(dirs.Snap)
+	if err != nil {
+		return false, err
+	}
+	return isPrivate(snaptype.PrivateMarkerName), nil
 }
 
 func removePrivateMarker(dirs datadir.Dirs) error {
@@ -78,7 +86,7 @@ func beaconBlockSegments(dirs datadir.Dirs) ([]string, error) {
 }
 
 func removeUnusedPrivateMarker(dirs datadir.Dirs, created bool, entrySegments []string) error {
-	private, err := snaptype.HasPrivateMarker(dirs.Snap)
+	private, err := hasPrivateMarker(dirs)
 	if err != nil || !private {
 		return err
 	}

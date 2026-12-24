@@ -595,7 +595,7 @@ func (s *Antiquary) mergeBlocks() error {
 		return nil
 	}
 	if !s.blocks {
-		if private, err := snaptype.HasPrivateMarker(s.dirs.Snap); err != nil || !private {
+		if private, err := hasPrivateMarker(s.dirs); err != nil || !private {
 			return err
 		}
 	}

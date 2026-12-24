@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 )
@@ -236,7 +237,7 @@ func TestResetKeepsMarkerWithRetainedBeaconSegment(t *testing.T) {
 		t.Run(tc.title, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
 			require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+name+"' = '1212121212121212121212121212121212121212'\n"), 0o600))
-			marker := filepath.Join(dirs.Snap, "caplin-private.txt")
+			marker := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
 			segment := filepath.Join(dirs.Snap, name)
 			require.NoError(t, os.WriteFile(segment, []byte("local build"), 0o600))
 			if tc.marked {

@@ -30,10 +30,6 @@ func TestPrivateMarkerRoundTrip(t *testing.T) {
 	snapDir := t.TempDir()
 	marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
 
-	present, err := snaptype.HasPrivateMarker(snapDir)
-	require.NoError(t, err)
-	require.False(t, present)
-
 	created, err := snaptype.WritePrivateMarker(snapDir)
 	require.NoError(t, err)
 	require.True(t, created)
@@ -42,13 +38,32 @@ func TestPrivateMarkerRoundTrip(t *testing.T) {
 	require.Equal(t, "private\n", string(content))
 	require.NoFileExists(t, marker+".tmp")
 
-	present, err = snaptype.HasPrivateMarker(snapDir)
+	isPrivate, err := snaptype.PrivateNames(snapDir)
 	require.NoError(t, err)
-	require.True(t, present)
+	require.True(t, isPrivate("v1.1-000020-000030-beaconblocks.seg"))
 
 	created, err = snaptype.WritePrivateMarker(snapDir)
 	require.NoError(t, err)
 	require.False(t, created)
+}
+
+func privateNamesOfMarkedDir(t *testing.T, snapDir string) func(string) bool {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, snaptype.PrivateMarkerName), []byte("private\n"), 0o600))
+	isPrivate, err := snaptype.PrivateNames(snapDir)
+	require.NoError(t, err)
+	return isPrivate
+}
+
+func TestPrivateNamesNeedTheMarker(t *testing.T) {
+	const segment = "v1.1-000020-000030-beaconblocks.seg"
+	snapDir := t.TempDir()
+
+	isPrivate, err := snaptype.PrivateNames(snapDir)
+	require.NoError(t, err)
+	require.False(t, isPrivate(segment))
+
+	require.True(t, privateNamesOfMarkedDir(t, snapDir)(segment))
 }
 
 func TestPrivateMarkerThatCannotBeReadIsAnError(t *testing.T) {
@@ -61,9 +76,9 @@ func TestPrivateMarkerThatCannotBeReadIsAnError(t *testing.T) {
 			snapDir := t.TempDir()
 			marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
 			require.NoError(t, write(marker))
-			present, err := snaptype.HasPrivateMarker(snapDir)
+			isPrivate, err := snaptype.PrivateNames(snapDir)
 			require.ErrorContains(t, err, marker)
-			require.False(t, present)
+			require.Nil(t, isPrivate)
 			created, err := snaptype.WritePrivateMarker(snapDir)
 			require.ErrorContains(t, err, marker)
 			require.False(t, created)
@@ -71,10 +86,11 @@ func TestPrivateMarkerThatCannotBeReadIsAnError(t *testing.T) {
 	}
 }
 
-func TestIsPrivateName(t *testing.T) {
+func TestPrivateNames(t *testing.T) {
+	isPrivate := privateNamesOfMarkedDir(t, t.TempDir())
 	for name, private := range map[string]bool{
-		"caplin-private.txt":                          true,
-		"caplin-private.txt.torrent":                  true,
+		snaptype.PrivateMarkerName:                    true,
+		snaptype.PrivateMarkerName + ".torrent":       true,
 		"v1.1-000020-000030-beaconblocks.seg":         true,
 		"v1.1-000020-000030-beaconblocks.idx":         true,
 		"v1.1-000020-000030-beaconblocks.seg.torrent": true,
@@ -87,6 +103,6 @@ func TestIsPrivateName(t *testing.T) {
 		"salt-blocks.txt":                             false,
 		"erigondb.toml":                               false,
 	} {
-		require.Equal(t, private, snaptype.IsPrivateName(name), name)
+		require.Equal(t, private, isPrivate(name), name)
 	}
 }
