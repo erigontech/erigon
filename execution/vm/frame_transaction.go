@@ -397,7 +397,6 @@ func (evm *EVM) frameSstore(account accounts.Address, slot accounts.StorageKey, 
 	contract := Contract{caller: account, addr: account}
 	scope := evm.getCallContext(&contract, nil, mdgas.MdGas{Execution: *gas, State: evm.FrameContext.StateGasLeft()})
 	defer evm.putCallContext(scope)
-	scope.slots.on = false
 	scope.cacheGen++
 	slotHash := slot.Value()
 	scope.Stack.push(value)

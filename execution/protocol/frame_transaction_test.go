@@ -256,6 +256,63 @@ func setKeyedAccount(t testing.TB, ts *state.TransactionState, account accounts.
 	}
 }
 
+func TestKeyedAccountSetDelegate(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	sender := accounts.InternAddress(tx.SenderAddress)
+	verifier, key := common.HexToAddress("0x9999"), bytes.Repeat([]byte{7}, 32)
+	wallet := common.HexToAddress("0x2222")
+	setKeyedAccount(t, ts, sender, verifier, key)
+	const entryGas = 100
+	execution := entryGas + 2*params.ColdStorageAccessCostEIP8038 + params.AccountWriteCostEIP8038
+	tx.Frames = []types.Frame{{Mode: types.FrameSender, Data: setDelegateInput(wallet), Limits: mdgas.MdGas{Execution: execution}}}
+	ts.AddAddressToAccessList(sender)
+	ctx := ts.NewFrameContext(tx, uint256.Int{})
+	evm.FrameContext = ctx
+	ctx.SenderApproved = true
+	hash := ctx.SigningHash()
+	ctx.RecordClaim(types.NewFrameClaim(verifier, key, hash[:]))
+	_, left, err := evm.ExecuteTransactionFrame()
+	require.NoError(t, err, "replacing the indicator of a keyed account charges no state gas")
+	require.Zero(t, left)
+	code, err := ts.GetCode(sender)
+	require.NoError(t, err)
+	require.Equal(t, types.AddressToECDSADisabledDelegation(accounts.InternAddress(wallet)), code)
+}
+
+func TestFrameAtKeyedAccountLoadsNothingFromDefaultAccount(t *testing.T) {
+	keyed, caller := common.HexToAddress("0x2000"), common.HexToAddress("0x3000")
+	defaultAccount := accounts.InternAddress(types.FrameDefaultAccount)
+	for _, tc := range []struct {
+		name       string
+		mode       uint8
+		target     common.Address
+		gas        uint64
+		wantLoaded bool
+	}{
+		{name: "DEFAULT frame", mode: types.FrameDefault, target: keyed, gas: params.ColdAccountAccessCostEIP8038},
+		{name: "SENDER frame", mode: types.FrameSender, target: keyed, gas: params.ColdAccountAccessCostEIP8038},
+		{name: "call from a contract", mode: types.FrameSender, target: caller, gas: 50_000, wantLoaded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evm, tx := frameTestEnv(t)
+			ts := evm.TransactionState()
+			setKeyedAccount(t, ts, accounts.InternAddress(keyed), common.HexToAddress("0x9999"), bytes.Repeat([]byte{7}, 32))
+			require.NoError(t, ts.SetCode(accounts.InternAddress(caller), program.New().Call(nil, keyed, 0, 0, 0, 0, 0).Bytes(), tracing.CodeChangeUnspecified))
+			tx.Frames = []types.Frame{{Mode: tc.mode, Target: &tc.target, Limits: mdgas.MdGas{Execution: tc.gas}}}
+			ctx := ts.NewFrameContext(tx, uint256.Int{})
+			evm.FrameContext = ctx
+			ctx.SenderApproved = true
+			_, _, err := evm.ExecuteTransactionFrame()
+			require.NoError(t, err)
+			require.Equal(t, tc.wantLoaded, ts.AddressInAccessList(defaultAccount))
+			reads := ts.Reads()
+			_, codeRead := reads.GetCode(defaultAccount)
+			require.Equal(t, tc.wantLoaded, codeRead)
+		})
+	}
+}
+
 func TestKeyedAccountVerification(t *testing.T) {
 	const entryGas = 100
 	coldSload := params.ColdStorageAccessCostEIP8038
