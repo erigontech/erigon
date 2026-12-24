@@ -717,7 +717,11 @@ func (s *Antiquary) antiquateBlobs() error {
 		return nil
 	}
 	blobCount := freezeblocks.BlobCountFromBlocks(s.ctx, s.sn, s.snReader)
-	complete, err := s.blobSegmentComplete(roTx, currentBlobsProgress, to, blobCount)
+	requiredFrom := currentBlobsProgress
+	if s.blobsArchiveFromSlot > 0 && s.sn.FrozenBlobs() == 0 {
+		requiredFrom = min(requiredFrom, s.blobsArchiveFromSlot)
+	}
+	complete, err := s.blobSegmentComplete(roTx, requiredFrom, to, blobCount)
 	if err != nil || !complete {
 		return err
 	}

@@ -288,6 +288,24 @@ func TestAntiquateBlobsStartsABoundedArchiveAtItsStart(t *testing.T) {
 	}
 }
 
+// A segment above the start stops the backfill, so the blobs below it must be stored before it appears.
+func TestAntiquateBlobsWaitsForTheBlobsBetweenTheStartAndTheFirstSegment(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	const slot = uint64(limit + limit/2 + 1)
+	b := newBlobStep(t, 0, 3*limit)
+	b.a.SetBlobsArchiveFromSlot(limit + limit/2)
+	root := b.addBlobBlock(t, slot)
+
+	require.NoError(t, b.a.antiquateBlobs())
+	require.Empty(t, blobSegmentStarts(b.sn))
+	require.Equal(t, slot, mxBlobRetirementGapSlot.GetValueUint64())
+
+	b.storeSidecar(t, slot, root)
+	require.NoError(t, b.a.antiquateBlobs())
+	require.Equal(t, []uint64{2 * limit}, blobSegmentStarts(b.sn))
+	require.True(t, b.hasHotBlob(t, slot, root), "a blob below the first segment has no frozen copy")
+}
+
 func TestBlobArchiveStartingOnABoundaryPassesTheIntegrityCheckAfterReopen(t *testing.T) {
 	const start = uint64(2 * snaptype.CaplinMergeLimit)
 	b := newBlobStep(t, 0, 3*snaptype.CaplinMergeLimit)
