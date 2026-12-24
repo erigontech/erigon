@@ -180,6 +180,14 @@ func blobsFromColumnsError(err error) error {
 
 func (a *ApiHandler) GetEthV1DebugBeaconDataColumnSidecars(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	ctx := r.Context()
+	var requestedIndices []uint64
+	if _, err := parseSelector(r, "indices", func(value string) (uint64, error) {
+		index, err := strconv.ParseUint(value, 10, 64)
+		requestedIndices = append(requestedIndices, index)
+		return index, err
+	}); err != nil {
+		return nil, err
+	}
 	tx, err := a.indiciesDB.BeginRo(ctx)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
@@ -205,29 +213,15 @@ func (a *ApiHandler) GetEthV1DebugBeaconDataColumnSidecars(w http.ResponseWriter
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
+	tx.Rollback()
 
-	// indicies query
-	indices, err := beaconhttp.StringListFromQueryParams(r, "indices")
+	columnIndices, err := a.columnStorage.GetSavedColumnIndex(ctx, *slot, blockRoot)
 	if err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
-
-	columnIndices := []uint64{}
-	if len(indices) == 0 {
-		// take all custodies
-		var err error
-		columnIndices, err = a.columnStorage.GetSavedColumnIndex(ctx, *slot, blockRoot)
-		if err != nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
-		}
-	} else {
-		for _, index := range indices {
-			i, err := strconv.ParseUint(index, 10, 64)
-			if err != nil {
-				return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-			}
-			columnIndices = append(columnIndices, i)
-		}
+	if requestedIndices != nil {
+		savedIndices := columnIndices
+		columnIndices = slices.DeleteFunc(requestedIndices, func(index uint64) bool { return !slices.Contains(savedIndices, index) })
 	}
 	// read the columns
 	dataColumnSidecars := []*cltypes.DataColumnSidecar{}
