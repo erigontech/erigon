@@ -261,6 +261,10 @@ func decodeRecord(s *rlp.Stream) (dec Record, raw []byte, err error) {
 			}
 			return dec, raw, err
 		}
+		// Raw checks only the header of the value, so check that its content is canonical RLP.
+		if err := checkCanonical(kv.v); err != nil {
+			return dec, raw, fmt.Errorf("record value of key %q: %w", kv.k, err)
+		}
 		if i > 0 {
 			if kv.k == prevkey {
 				return dec, raw, errDuplicateKey
@@ -273,6 +277,23 @@ func decodeRecord(s *rlp.Stream) (dec Record, raw []byte, err error) {
 		prevkey = kv.k
 	}
 	return dec, raw, rs.ListEnd()
+}
+
+// checkCanonical returns an error unless b is a sequence of well-formed, canonical RLP values.
+func checkCanonical(b []byte) error {
+	for len(b) > 0 {
+		kind, content, rest, err := rlp.Split(b)
+		if err != nil {
+			return err
+		}
+		if kind == rlp.List {
+			if err := checkCanonical(content); err != nil {
+				return err
+			}
+		}
+		b = rest
+	}
+	return nil
 }
 
 // IdentityScheme returns the name of the identity scheme in the record.
