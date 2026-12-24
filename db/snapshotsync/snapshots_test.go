@@ -189,6 +189,64 @@ func TestFindMergeRange(t *testing.T) {
 		require.Equal(t, expect.String(), Ranges(merger.FindMergeRanges(ranges, snaptype.CaplinEnums.BeaconBlocks)).String())
 		require.Empty(t, merger.FindMergeRanges(ranges, snaptype.CaplinEnums.BlobSidecars))
 	})
+
+	files := func(from, to, width uint64) (ranges Ranges) {
+		for ; from < to; from += width {
+			ranges = append(ranges, NewRange(from, from+width))
+		}
+		return ranges
+	}
+	for _, tc := range []struct {
+		name          string
+		snapType      snaptype.Enum
+		ranges        Ranges
+		expectTargets Ranges
+	}{
+		{
+			name:     "a file crosses the target start",
+			snapType: snaptype.CaplinEnums.BeaconBlocks,
+			ranges:   slices.Concat(Ranges{NewRange(0, 150_000)}, files(150_000, 200_000, 10_000)),
+		},
+		{
+			name:     "a gap inside the target",
+			snapType: snaptype.CaplinEnums.BeaconBlocks,
+			ranges:   slices.Concat(files(0, 20_000, 10_000), files(30_000, 100_000, 10_000)),
+		},
+		{
+			name:          "a wide first file that ends off the grid",
+			snapType:      snaptype.CaplinEnums.BeaconBlocks,
+			ranges:        slices.Concat(Ranges{NewRange(0, 150_000)}, files(150_000, 300_000, 10_000)),
+			expectTargets: Ranges{NewRange(200_000, 300_000)},
+		},
+		{
+			name:          "a smaller step that the files do tile",
+			snapType:      snaptype.CaplinEnums.BeaconBlocks,
+			ranges:        slices.Concat(Ranges{NewRange(0, 155_000)}, files(155_000, 200_000, 1_000)),
+			expectTargets: files(160_000, 200_000, 10_000),
+		},
+		{
+			name:          "the lowest file starts off the grid",
+			snapType:      snaptype.Unknown,
+			ranges:        files(99_015_000, 99_100_000, 1_000),
+			expectTargets: files(99_020_000, 99_100_000, 10_000),
+		},
+		{
+			name:          "the first file is wider than a step",
+			snapType:      snaptype.Unknown,
+			ranges:        slices.Concat(Ranges{NewRange(0, 500_000)}, files(500_000, 600_000, 10_000)),
+			expectTargets: Ranges{NewRange(500_000, 600_000)},
+		},
+		{
+			name:          "mixed widths that nest",
+			snapType:      snaptype.Unknown,
+			ranges:        slices.Concat(files(99_000_000, 99_100_000, 100_000), files(99_100_000, 99_190_000, 10_000), files(99_190_000, 99_200_000, 1_000)),
+			expectTargets: Ranges{NewRange(99_100_000, 99_200_000)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expectTargets.String(), Ranges(merger.FindMergeRanges(tc.ranges, tc.snapType)).String())
+		})
+	}
 }
 
 func TestMergeSnapshots(t *testing.T) {
@@ -2889,8 +2947,8 @@ func TestMergeFailsWhenNoBaseFileIsInsideTheRange(t *testing.T) {
 	require.NoError(t, s.OpenFolder())
 	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 	m.DisableFsync()
-	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
-	require.NotEmpty(t, ranges)
+	require.Empty(t, m.FindMergeRanges(s.Ranges(true), snaptype.Unknown))
+	ranges := []Range{NewRange(200_000, 300_000)}
 	var merged []string
 	err := m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, false, func(l []string) error { merged = append(merged, l...); return nil }, nil)
 	require.ErrorContains(t, err, "no transactions file inside")

@@ -53,13 +53,15 @@ func (m *Merger) FindMergeRanges(currentRanges []Range, snapType snaptype.Enum) 
 				break
 			}
 			aggFrom := r.To() - span
-			if aggFrom < currentRanges[0].From() {
+			j := i
+			for j > 0 && currentRanges[j].From() > aggFrom && currentRanges[j-1].To() == currentRanges[j].From() {
+				j--
+			}
+			if currentRanges[j].From() != aggFrom {
 				continue
 			}
 			toMerge = append(toMerge, NewRange(aggFrom, r.To()))
-			for i >= 0 && currentRanges[i].From() > aggFrom {
-				i--
-			}
+			i = j
 			break
 		}
 	}
