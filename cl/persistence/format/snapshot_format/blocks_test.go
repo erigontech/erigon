@@ -18,6 +18,7 @@ package snapshot_format_test
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"encoding/binary"
 	"encoding/json"
@@ -34,6 +35,11 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format/getters"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/dbservices"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/stretchr/testify/require"
 )
@@ -158,36 +164,124 @@ func TestReadBlockFromSnapshotFetchesBodyOnce(t *testing.T) {
 	require.Equal(t, 3, engine.calls)
 }
 
-func TestSnapshotBlockJSONBeforeBellatrix(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
-		t.Run(version.String(), func(t *testing.T) {
-			var buf bytes.Buffer
-			_, err := snapshot_format.WriteBlockForSnapshot(&buf, cltypes.NewSignedBeaconBlock(cfg, version), nil)
-			require.NoError(t, err)
-			block, err := snapshot_format.ReadBlockFromSnapshot(&buf, nil, cfg)
-			require.NoError(t, err)
+type countingBodyDB struct {
+	kv.RoDB
+	dbservices.FullBlockReader
+	opens int
+	reads int
+}
 
-			if version == clparams.Phase0Version {
-				block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
-			}
-			blinded, err := block.Blinded()
-			require.NoError(t, err)
-			for _, value := range []any{block.Block.Body, blinded.Block.Body} {
+func (r *countingBodyDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	r.opens++
+	return r.RoDB.BeginRo(ctx)
+}
+
+func (r *countingBodyDB) BodyWithTransactions(_ context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Body, error) {
+	r.reads++
+	return rawdb.ReadBodyWithTransactions(tx, hash, number)
+}
+
+func localSnapshot(t testing.TB, cfg *clparams.BeaconChainConfig) (*cltypes.SignedBeaconBlock, *getters.ExecutionSnapshotReader, *countingBodyDB) {
+	t.Helper()
+	block := cltypes.NewSignedBeaconBlock(cfg, clparams.DenebVersion)
+	require.NoError(t, utils.DecodeSSZSnappy(block, denebBlockSSZSnappy, int(clparams.DenebVersion)))
+	payload := block.Block.Body.ExecutionPayload
+	txs, err := types.MarshalTransactionsBinary(types.Transactions{types.NewTransaction(1, common.Address{1}, nil, 21000, nil, nil)})
+	require.NoError(t, err)
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions(txs)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		_, err := rawdb.WriteRawBody(tx, payload.BlockHash, payload.BlockNumber, payload.Body())
+		return err
+	}))
+	counts := &countingBodyDB{RoDB: db}
+	reader := getters.NewExecutionSnapshotReader(t.Context(), counts, counts)
+	reader.SetBeaconChainConfig(cfg)
+	return block, reader, counts
+}
+
+func TestReadBlockFromSnapshotReadsLocalBodyOnce(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxWithdrawalsPerPayload = 32
+	block, reader, counts := localSnapshot(t, &cfg)
+	frame := writeBlockFrame(t, block)
+	got, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), reader, &cfg)
+	require.NoError(t, err)
+	require.Equal(t, block.Block.Body.ExecutionPayload.Body(), got.Block.Body.ExecutionPayload.Body())
+	require.Equal(t, int(cfg.MaxWithdrawalsPerPayload), got.Block.Body.ExecutionPayload.Withdrawals.Cap())
+	require.Equal(t, 1, counts.opens)
+	require.Equal(t, 1, counts.reads)
+}
+
+func TestSnapshotBlockJSONForkFields(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for version := clparams.Phase0Version; version <= clparams.HighestStateVersion; version++ {
+		t.Run(version.String(), func(t *testing.T) {
+			check := func(value any, blinded bool) {
+				t.Helper()
 				data, err := json.Marshal(value)
 				require.NoError(t, err)
 				var body map[string]json.RawMessage
 				require.NoError(t, json.Unmarshal(data, &body))
-				require.Contains(t, body, "eth1_data")
-				_, hasAggregate := body["sync_aggregate"]
-				if hasAggregate != (version == clparams.AltairVersion) {
-					t.Errorf("%T: sync_aggregate present = %t", value, hasAggregate)
-				}
-				for _, field := range []string{"execution_payload", "execution_payload_header", "bls_to_execution_changes", "blob_kzg_commitments"} {
-					if _, ok := body[field]; ok {
-						t.Errorf("%T: unexpected field %s", value, field)
+				checkField := func(fields map[string]json.RawMessage, name string, want bool) {
+					t.Helper()
+					_, ok := fields[name]
+					if ok != want {
+						t.Errorf("%T: %s present = %t", value, name, ok)
 					}
 				}
+				gloas := version >= clparams.GloasVersion
+				payload := version >= clparams.BellatrixVersion && !gloas
+				checkField(body, "eth1_data", version < clparams.HezeVersion)
+				checkField(body, "deposits", version < clparams.HezeVersion)
+				checkField(body, "sync_aggregate", version >= clparams.AltairVersion)
+				checkField(body, "execution_payload", payload && !blinded)
+				checkField(body, "execution_payload_header", payload && blinded)
+				checkField(body, "bls_to_execution_changes", version >= clparams.CapellaVersion)
+				checkField(body, "blob_kzg_commitments", version >= clparams.DenebVersion && !gloas)
+				checkField(body, "execution_requests", version >= clparams.ElectraVersion && !gloas)
+				checkField(body, "signed_execution_payload_bid", gloas)
+				checkField(body, "payload_attestations", gloas)
+				checkField(body, "parent_execution_requests", gloas)
+				if payload {
+					key, withdrawals := "execution_payload", "withdrawals"
+					if blinded {
+						key, withdrawals = "execution_payload_header", "withdrawals_root"
+					}
+					var execution map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(body[key], &execution))
+					checkField(execution, withdrawals, version >= clparams.CapellaVersion)
+					checkField(execution, "blob_gas_used", version >= clparams.DenebVersion)
+					checkField(execution, "excess_blob_gas", version >= clparams.DenebVersion)
+					if version == clparams.DenebVersion {
+						require.Equal(t, `"0"`, string(execution["blob_gas_used"]))
+						require.Equal(t, `"42"`, string(execution["excess_blob_gas"]))
+					}
+				}
+			}
+			source := cltypes.NewSignedBeaconBlock(cfg, version)
+			reader := snapshot_format.MockBlockReader{Block: source.Block.Body.ExecutionPayload}
+			if version == clparams.DenebVersion {
+				reader.Block.ExcessBlobGas = 42
+			}
+			if version >= clparams.BellatrixVersion && version < clparams.GloasVersion {
+				reader.Block.BlockHash[0] = 1
+			}
+			frame := writeBlockFrame(t, source)
+			check(source.Block.Body, false)
+			block, err := snapshot_format.ReadBlockFromSnapshot(bytes.NewReader(frame), &reader, cfg)
+			require.NoError(t, err)
+			if version == clparams.Phase0Version {
+				block.Block.Body.SyncAggregate = cltypes.NewSyncAggregate()
+			}
+			check(block.Block.Body, false)
+			if version < clparams.GloasVersion {
+				blinded, err := block.Blinded()
+				require.NoError(t, err)
+				check(blinded.Block.Body, true)
+				stored, err := snapshot_format.ReadBlindedBlockFromSnapshot(bytes.NewReader(frame), cfg)
+				require.NoError(t, err)
+				check(stored.Block.Body, true)
 			}
 		})
 	}
@@ -352,17 +446,10 @@ func writeNonCanonicalBlockFrame(t *testing.T, block *cltypes.SignedBeaconBlock)
 	return append(out, inflated...)
 }
 
-// panicOnCallBlockReader is a mock ExecutionBlockReaderByNumber that panics
-// if Transactions or Withdrawals is called. Used to verify that the code
-// correctly skips EL lookups for pre-Merge blocks.
 type panicOnCallBlockReader struct{}
 
-func (p *panicOnCallBlockReader) Transactions(number uint64, hash common.Hash) (*solid.TransactionsSSZ, error) {
-	panic("Transactions should not be called for pre-Merge Bellatrix blocks with zero BlockHash")
-}
-
-func (p *panicOnCallBlockReader) Withdrawals(number uint64, hash common.Hash) (*solid.ListSSZ[*cltypes.Withdrawal], error) {
-	panic("Withdrawals should not be called for pre-Merge Bellatrix blocks with zero BlockHash")
+func (p *panicOnCallBlockReader) TransactionsAndWithdrawals(number uint64, hash common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
+	panic("TransactionsAndWithdrawals should not be called for pre-Merge Bellatrix blocks with zero BlockHash")
 }
 
 func (p *panicOnCallBlockReader) SetBeaconChainConfig(*clparams.BeaconChainConfig) {}

@@ -342,6 +342,56 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 	})
 }
 
+type verifierWaitContext struct {
+	context.Context
+	waits atomic.Int32
+}
+
+func (c *verifierWaitContext) Done() <-chan struct{} {
+	c.waits.Add(1)
+	return c.Context.Done()
+}
+
+func TestBatchSignatureVerifierSleepsWhileIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wait := &verifierWaitContext{Context: t.Context()}
+		verifier := NewBatchSignatureVerifier(wait, nil)
+		go verifier.start(verifier.payloadAttestationVerify, nil, payloadAttestationBatchCheckInterval)
+		synctest.Wait()
+		before := wait.waits.Load()
+		synctest.Sleep(5 * payloadAttestationBatchCheckInterval)
+		require.Equal(t, before, wait.waits.Load())
+	})
+}
+
+func TestBatchSignatureVerifierKeepsTickDuringSlowBatch(t *testing.T) {
+	saveSignatureGlobals(t)
+	synctest.Test(t, func(t *testing.T) {
+		const interval = payloadAttestationBatchCheckInterval
+		blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
+			if signatures[0][0] == 1 {
+				time.Sleep(interval + interval/2)
+			}
+			return true, nil
+		})
+		verifier := NewBatchSignatureVerifier(t.Context(), nil)
+		verifier.startVerifier(verifier.payloadAttestationVerify, interval)
+		results := make(chan error, 2)
+		submit := func(id byte) {
+			entry := newRepeatedSignatureEntry(id, 1)
+			entry.F = func() {}
+			results <- verifier.VerifyPayloadAttestation(t.Context(), entry)
+		}
+		go submit(1)
+		time.Sleep(interval + interval/2)
+		go submit(2)
+		synctest.Sleep(interval)
+		require.Len(t, results, 2)
+		require.NoError(t, <-results)
+		require.NoError(t, <-results)
+	})
+}
+
 func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
@@ -446,6 +496,11 @@ func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T)
 		result := <-partialBatchResult
 		require.NoError(t, result.err)
 		require.Equal(t, payloadAttestationBatchCheckInterval, result.elapsed)
+
+		time.Sleep(3*payloadAttestationBatchCheckInterval + payloadAttestationBatchCheckInterval/2)
+		afterIdle := time.Now()
+		require.NoError(t, verifier.VerifyPayloadAttestation(ctx, newData(func() {})))
+		require.Equal(t, payloadAttestationBatchCheckInterval/2, time.Since(afterIdle))
 	})
 }
 

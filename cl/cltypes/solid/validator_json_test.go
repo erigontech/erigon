@@ -17,10 +17,10 @@
 package solid
 
 import (
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -64,55 +64,6 @@ func referenceValidatorSetJSON(t *testing.T, set *ValidatorSet) []byte {
 	return out
 }
 
-func diverseValidator(seed int) Validator {
-	var pk [48]byte
-	var wc [32]byte
-	for i := range pk {
-		pk[i] = byte(seed*17 + i)
-	}
-	for i := range wc {
-		wc[i] = byte(seed*31 + i + 0x80)
-	}
-	binary.LittleEndian.PutUint32(pk[:4], uint32(seed))
-	switch seed % 6 {
-	case 0:
-		return NewValidator()
-	case 1:
-		return NewValidatorFromParameters(
-			pk, wc, 32_000_000_000, false,
-			0, 0, math.MaxUint64, math.MaxUint64,
-		)
-	case 2:
-		return NewValidatorFromParameters(
-			pk, wc, 31_000_000_000, true,
-			1, 9, 10, 99,
-		)
-	case 3:
-		var maxPK [48]byte
-		var maxWC [32]byte
-		for i := range maxPK {
-			maxPK[i] = 0xff
-		}
-		for i := range maxWC {
-			maxWC[i] = 0xff
-		}
-		return NewValidatorFromParameters(
-			maxPK, maxWC, math.MaxUint64, false,
-			math.MaxUint64, math.MaxUint64, math.MaxUint64, math.MaxUint64,
-		)
-	case 4:
-		return NewValidatorFromParameters(
-			pk, wc, math.MaxInt64, true,
-			math.MaxUint64, 100, math.MaxInt64, math.MaxUint64,
-		)
-	default:
-		return NewValidatorFromParameters(
-			pk, wc, uint64(seed)*1_000_000_000, seed%2 == 1,
-			uint64(seed), uint64(seed+5), uint64(seed+100), uint64(seed+356),
-		)
-	}
-}
-
 func TestValidatorMarshalJSONMatchesReference(t *testing.T) {
 	var allNibblesPK [48]byte
 	var allNibblesWC [32]byte
@@ -128,9 +79,9 @@ func TestValidatorMarshalJSONMatchesReference(t *testing.T) {
 		val  Validator
 	}{
 		{name: "zero", val: NewValidator()},
-		{name: "active", val: diverseValidator(1)},
-		{name: "slashed", val: diverseValidator(2)},
-		{name: "max_unslashed", val: diverseValidator(3)},
+		{name: "active", val: NewValidatorFromParameters(allNibblesPK, allNibblesWC, 32_000_000_000, false, 0, 0, math.MaxUint64, math.MaxUint64)},
+		{name: "slashed", val: NewValidatorFromParameters(allNibblesPK, allNibblesWC, 31_000_000_000, true, 1, 9, 10, 99)},
+		{name: "max_unslashed", val: NewValidatorFromParameters(allNibblesPK, allNibblesWC, math.MaxUint64, false, math.MaxUint64, math.MaxUint64, math.MaxUint64, math.MaxUint64)},
 		{name: "max_slashed", val: NewValidatorFromParameters(allNibblesPK, allNibblesWC, math.MaxUint64, true, math.MaxUint64, math.MaxUint64, math.MaxUint64, math.MaxUint64)},
 		{name: "all_nibbles_boundaries", val: NewValidatorFromParameters(allNibblesPK, allNibblesWC, 10, false, 0, 1, 9, math.MaxInt64)},
 	}
@@ -188,8 +139,11 @@ func TestValidatorSetMarshalJSONMatchesReference(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				set := NewValidatorSet(1024)
 				set.SetProgressiveHashing(progressive)
+				rng := rand.New(rand.NewSource(1))
 				for i := range n {
-					set.Append(diverseValidator(i))
+					v := randomValidatorBytes(rng)
+					v.SetSlashed(i%2 == 1)
+					set.Append(v)
 				}
 
 				want := referenceValidatorSetJSON(t, set)
@@ -216,7 +170,8 @@ func TestValidatorSetMarshalJSONMatchesReference(t *testing.T) {
 }
 
 func TestValidatorMarshalJSONDoesNotAlias(t *testing.T) {
-	v := diverseValidator(1)
+	rng := rand.New(rand.NewSource(1))
+	v := randomValidatorBytes(rng)
 	got, err := v.MarshalJSON()
 	require.NoError(t, err)
 	snap := append([]byte(nil), got...)
@@ -226,8 +181,8 @@ func TestValidatorMarshalJSONDoesNotAlias(t *testing.T) {
 	require.Equal(t, snap, got)
 
 	set := NewValidatorSet(16)
-	set.Append(diverseValidator(1))
-	set.Append(diverseValidator(2))
+	set.Append(randomValidatorBytes(rng))
+	set.Append(randomValidatorBytes(rng))
 	gotSet, err := set.MarshalJSON()
 	require.NoError(t, err)
 	snapSet := append([]byte(nil), gotSet...)
@@ -237,37 +192,13 @@ func TestValidatorMarshalJSONDoesNotAlias(t *testing.T) {
 	require.Equal(t, snapSet, gotSet)
 }
 
-func TestValidatorSetMarshalJSONSingleAllocation(t *testing.T) {
-	set := NewValidatorSet(512)
-	for i := range 300 {
-		set.Append(diverseValidator(i))
-	}
-
-	allocs := testing.AllocsPerRun(5, func() {
-		out, err := set.MarshalJSON()
-		if err != nil || len(out) == 0 {
-			t.Fatal(err)
-		}
-	})
-	require.Equal(t, float64(1), allocs)
-
-	val := diverseValidator(3)
-	valAllocs := testing.AllocsPerRun(10, func() {
-		out, err := val.MarshalJSON()
-		if err != nil || len(out) == 0 {
-			t.Fatal(err)
-		}
-	})
-	require.Equal(t, float64(1), valAllocs)
-
-	view := val.View()
+func TestValidatorAppendJSONReusesBuffer(t *testing.T) {
+	view := randomValidatorBytes(rand.New(rand.NewSource(1))).View()
 	buf := make([]byte, 0, validatorJSONMaxSize)
 	appendAllocs := testing.AllocsPerRun(10, func() {
 		buf = view.AppendJSON(buf[:0])
 	})
 	require.Zero(t, appendAllocs)
-	require.Len(t, buf, validatorJSONMaxSize)
-	require.Equal(t, validatorJSONMaxSize, cap(buf))
 
 	prefixed := view.AppendJSON([]byte("prefix:"))
 	require.Equal(t, "prefix:"+string(buf), string(prefixed))

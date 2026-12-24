@@ -17,57 +17,17 @@
 package handler
 
 import (
-	"encoding/binary"
 	"encoding/json"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 )
 
 var handlerValidatorJSONBenchSink []byte
 
-func benchRealisticHandlerRegistry(n int) (*solid.ValidatorSet, solid.Uint64ListSSZ) {
-	validators := solid.NewValidatorSet(n)
-	balances := solid.NewUint64ListSSZ(n)
-	for i := range n {
-		var pk [48]byte
-		var wc [32]byte
-		for j := range pk {
-			pk[j] = byte(i*17 + j)
-		}
-		for j := range wc {
-			wc[j] = byte(i*31 + j + 0x01)
-		}
-		binary.LittleEndian.PutUint32(pk[:4], uint32(i))
-		wc[0] = 0x01
-		slashed := i%97 == 0
-		exitEpoch := uint64(math.MaxUint64)
-		withdrawableEpoch := uint64(math.MaxUint64)
-		if slashed {
-			exitEpoch = uint64(200_000 + i%10_000)
-			withdrawableEpoch = exitEpoch + 256
-		}
-		validators.Append(solid.NewValidatorFromParameters(
-			pk,
-			wc,
-			32_000_000_000,
-			slashed,
-			uint64(i/4),
-			uint64(i/4+4),
-			exitEpoch,
-			withdrawableEpoch,
-		))
-		balances.Append(32_000_000_000 + uint64(i))
-	}
-	return validators, balances
-}
-
 func BenchmarkResponseValidatorsJSON(b *testing.B) {
 	const epoch = uint64(250_000)
-	validators, balances := benchRealisticHandlerRegistry(128)
+	validators, balances := buildMixedValidatorRegistry(128, epoch)
 
 	b.Run("streaming_128", func(b *testing.B) {
 		rec := httptest.NewRecorder()

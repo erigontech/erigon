@@ -448,10 +448,7 @@ func (v *ValidatorSet) SetValidatorSlashed(index int, slashed bool) {
 }
 
 func (v *ValidatorSet) MarshalJSON() ([]byte, error) {
-	if v.list.l == 0 {
-		return []byte("[]"), nil
-	}
-	dst := make([]byte, 0, 1+v.list.l*(validatorJSONMaxSize+1))
+	dst := make([]byte, 0, 2+v.list.l*(validatorJSONMaxSize+1))
 	dst = append(dst, '[')
 	for i, val := range v.All(0, v.list.l) {
 		if i > 0 {

@@ -727,7 +727,7 @@ func responseValidator(idx uint64, stateEpoch uint64, balances solid.Uint64ListS
 	v := validators.Get(int(idx))
 	balance := balances.Get(int(idx))
 	status := validatorStatusFromValidator(v, stateEpoch, balance)
-	buf := appendValidatorJSON(make([]byte, 0, 576), validatorEntry{index: int(idx), validator: v, balance: balance}, status, false)
+	buf := appendValidatorJSON(nil, validatorEntry{index: int(idx), validator: v, balance: balance}, status, false)
 	return newBeaconResponse(json.RawMessage(buf)).WithFinalized(finalized).WithOptimistic(optimistic), nil
 }
 

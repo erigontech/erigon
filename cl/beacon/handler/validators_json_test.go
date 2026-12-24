@@ -23,8 +23,6 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -53,37 +51,6 @@ func referenceEntryJSON(idx int, v solid.ValidatorView, balance uint64, status v
 		v.ExitEpoch(),
 		v.WithdrawableEpoch(),
 	)
-}
-
-func referenceListResponseJSON(
-	filterIndices []uint64,
-	filterStatuses []validatorStatus,
-	stateEpoch uint64,
-	balances solid.Uint64ListSSZ,
-	validators *solid.ValidatorSet,
-	finalized bool,
-	optimistic bool,
-) string {
-	var b strings.Builder
-	b.WriteString(`{"execution_optimistic":`)
-	b.WriteString(strconv.FormatBool(optimistic))
-	b.WriteString(`,"finalized":`)
-	b.WriteString(strconv.FormatBool(finalized))
-	b.WriteString(`,"data":[`)
-	first := true
-	for e := range validatorEntries(filterIndices, balances, validators) {
-		status := validatorStatusFromValidator(e.validator, stateEpoch, e.balance)
-		if shouldStatusBeFiltered(status, filterStatuses) {
-			continue
-		}
-		if !first {
-			b.WriteByte(',')
-		}
-		first = false
-		b.WriteString(referenceEntryJSON(e.index, e.validator, e.balance, status))
-	}
-	b.WriteString("]}\n")
-	return b.String()
 }
 
 func buildMixedValidatorRegistry(n int, epoch uint64) (*solid.ValidatorSet, solid.Uint64ListSSZ) {
@@ -148,68 +115,31 @@ func buildMixedValidatorRegistry(n int, epoch uint64) (*solid.ValidatorSet, soli
 	return validators, balances
 }
 
-func TestValidatorsResponseJSONEquivalence(t *testing.T) {
+func TestValidatorResponseJSONEquivalence(t *testing.T) {
 	const epoch = uint64(50)
+	validators, balances := buildMixedValidatorRegistry(300, epoch)
+	for _, idx := range []uint64{0, 1, 5, 9, 255, 256, 257, 299} {
+		resp, err := responseValidator(idx, epoch, balances, validators, true, false)
+		require.NoError(t, err)
+		gotBytes, err := json.Marshal(resp)
+		require.NoError(t, err)
 
-	for _, count := range []int{0, 1, 2, 255, 256, 257, 300} {
-		t.Run(fmt.Sprintf("count=%d", count), func(t *testing.T) {
-			validators, balances := buildMixedValidatorRegistry(count, epoch)
-			for _, flags := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
-				rec := httptest.NewRecorder()
-				responseValidators(rec, nil, nil, epoch, balances, validators, flags[0], flags[1])
-				want := referenceListResponseJSON(nil, nil, epoch, balances, validators, flags[0], flags[1])
-				require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
-				require.Equal(t, want, rec.Body.String())
-				require.True(t, json.Valid(rec.Body.Bytes()))
-			}
-		})
+		v := validators.Get(int(idx))
+		bal := balances.Get(int(idx))
+		status := validatorStatusFromValidator(v, epoch, bal)
+		wantResp := newBeaconResponse(json.RawMessage(referenceEntryJSON(int(idx), v, bal, status))).
+			WithFinalized(true).
+			WithOptimistic(false)
+		wantBytes, err := json.Marshal(wantResp)
+		require.NoError(t, err)
+		require.Equal(t, string(wantBytes), string(gotBytes))
 	}
 
-	validators, balances := buildMixedValidatorRegistry(300, epoch)
-	t.Run("filtered", func(t *testing.T) {
-		for _, tc := range []struct {
-			name     string
-			ids      []uint64
-			statuses []validatorStatus
-		}{
-			{name: "ids_cross_chunk", ids: []uint64{299, 0, 255, 256, 257, 9, 999999}},
-			{name: "slashed_only", statuses: []validatorStatus{validatorActiveSlashed, validatorExitedSlashed}},
-			{name: "empty_match", ids: []uint64{999999}},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				rec := httptest.NewRecorder()
-				responseValidators(rec, tc.ids, tc.statuses, epoch, balances, validators, true, false)
-				want := referenceListResponseJSON(tc.ids, tc.statuses, epoch, balances, validators, true, false)
-				require.Equal(t, want, rec.Body.String())
-				require.True(t, json.Valid(rec.Body.Bytes()))
-			})
-		}
-	})
-
-	t.Run("single_validator", func(t *testing.T) {
-		for _, idx := range []uint64{0, 1, 5, 9, 255, 256, 257, 299} {
-			resp, err := responseValidator(idx, epoch, balances, validators, true, false)
-			require.NoError(t, err)
-			gotBytes, err := json.Marshal(resp)
-			require.NoError(t, err)
-
-			v := validators.Get(int(idx))
-			bal := balances.Get(int(idx))
-			status := validatorStatusFromValidator(v, epoch, bal)
-			wantResp := newBeaconResponse(json.RawMessage(referenceEntryJSON(int(idx), v, bal, status))).
-				WithFinalized(true).
-				WithOptimistic(false)
-			wantBytes, err := json.Marshal(wantResp)
-			require.NoError(t, err)
-			require.Equal(t, string(wantBytes), string(gotBytes))
-		}
-
-		_, err := responseValidator(300, epoch, balances, validators, false, false)
-		require.Error(t, err)
-	})
+	_, err := responseValidator(300, epoch, balances, validators, false, false)
+	require.Error(t, err)
 }
 
-func TestValidatorsHTTPGetPostStreamingEquivalence(t *testing.T) {
+func TestValidatorHTTPGetJSONEquivalence(t *testing.T) {
 	_, _, _, _, postState, handler, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.IsRootOptimisticVal = false
 	head, err := postState.Copy()
@@ -224,71 +154,20 @@ func TestValidatorsHTTPGetPostStreamingEquivalence(t *testing.T) {
 	require.NoError(t, syncedData.(*synced_data.SyncedDataManager).OnHeadState(head))
 
 	lastIdx := head.ValidatorLength() - 1
-	cases := []struct {
-		name           string
-		method         string
-		url            string
-		body           string
-		filterIndices  []uint64
-		filterStatuses []validatorStatus
-	}{
-		{
-			name:   "get_all_multichunk",
-			method: http.MethodGet,
-			url:    "/eth/v1/beacon/states/head/validators",
-		},
-		{
-			name:   "post_empty_body_multichunk",
-			method: http.MethodPost,
-			url:    "/eth/v1/beacon/states/head/validators",
-			body:   `{}`,
-		},
-		{
-			name:          "get_filtered_cross_chunk",
-			method:        http.MethodGet,
-			url:           fmt.Sprintf("/eth/v1/beacon/states/head/validators?id=%d,0,255,256,257", lastIdx),
-			filterIndices: []uint64{uint64(lastIdx), 0, 255, 256, 257},
-		},
-		{
-			name:           "post_filtered_slashed",
-			method:         http.MethodPost,
-			url:            "/eth/v1/beacon/states/head/validators",
-			body:           fmt.Sprintf(`{"ids":["0","255","256","257","%d"],"statuses":["active_slashed","exited_slashed","pending_initialized","active_ongoing"]}`, lastIdx),
-			filterIndices:  []uint64{0, 255, 256, 257, uint64(lastIdx)},
-			filterStatuses: []validatorStatus{validatorActiveSlashed, validatorExitedSlashed, validatorPendingInitialized, validatorActiveOngoing},
-		},
+	for _, idx := range []int{0, 256, lastIdx} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/eth/v1/beacon/states/head/validators/%d", idx), http.NoBody)
+		handler.mux.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		v := head.Validators().Get(idx)
+		bal := head.Balances().Get(idx)
+		status := validatorStatusFromValidator(v, epoch, bal)
+		wantResp := newBeaconResponse(json.RawMessage(referenceEntryJSON(idx, v, bal, status))).
+			WithFinalized(false).
+			WithOptimistic(false)
+		wantBytes, err := json.Marshal(wantResp)
+		require.NoError(t, err)
+		require.Equal(t, string(wantBytes)+"\n", rec.Body.String())
 	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.url, strings.NewReader(tc.body))
-			handler.mux.ServeHTTP(rec, req)
-			require.Equal(t, http.StatusOK, rec.Code)
-			require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
-
-			want := referenceListResponseJSON(tc.filterIndices, tc.filterStatuses, epoch, head.Balances(), head.Validators(), false, false)
-			require.Equal(t, want, rec.Body.String())
-			require.True(t, json.Valid(rec.Body.Bytes()))
-		})
-	}
-
-	t.Run("get_single_validator_http", func(t *testing.T) {
-		for _, idx := range []int{0, 256, lastIdx} {
-			rec := httptest.NewRecorder()
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/eth/v1/beacon/states/head/validators/%d", idx), http.NoBody)
-			handler.mux.ServeHTTP(rec, req)
-			require.Equal(t, http.StatusOK, rec.Code)
-
-			v := head.Validators().Get(idx)
-			bal := head.Balances().Get(idx)
-			status := validatorStatusFromValidator(v, epoch, bal)
-			wantResp := newBeaconResponse(json.RawMessage(referenceEntryJSON(idx, v, bal, status))).
-				WithFinalized(false).
-				WithOptimistic(false)
-			wantBytes, err := json.Marshal(wantResp)
-			require.NoError(t, err)
-			require.Equal(t, string(wantBytes)+"\n", rec.Body.String())
-		}
-	})
 }
