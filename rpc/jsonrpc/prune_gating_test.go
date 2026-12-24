@@ -928,8 +928,8 @@ func dropTransactions(t *testing.T, db kv.TemporalRwDB, from, to uint64) {
 			continue
 		}
 		txID := make([]byte, 8)
-		for id := body.BaseTxnID.U64(); id <= body.BaseTxnID.LastSystemTx(body.TxCount); id++ {
-			binary.BigEndian.PutUint64(txID, id)
+		for id := body.BaseUnsafeTxNum; id <= body.BaseUnsafeTxNum.LastSystemTx(body.TxCount); id++ {
+			binary.BigEndian.PutUint64(txID, id.U64())
 			require.NoError(t, rwTx.Delete(kv.EthTx, txID))
 		}
 	}

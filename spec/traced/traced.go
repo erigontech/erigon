@@ -827,21 +827,21 @@ var RawdbAppendCanonicalTxNums = Translation{
 	},
 }
 
-// RawdbFirstFreeTxnID is the recorded translation of 3 rules into
-// db/rawdb/accessors_chain.go, FirstFreeTxnID.
+// RawdbFirstFreeUnsafeTxNum is the recorded translation of 3 rules into
+// db/rawdb/accessors_chain.go, FirstFreeUnsafeTxNum.
 //
 // Rules carried:
 //   - Coordinates.a_head_bound_falls_under_a_later_survivor, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.freeAbove, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.the_surviving_bound_clears_every_span, in spec/lean/Storage/Coordinates.lean
 //
-// The code is [github.com/erigontech/erigon/db/rawdb.FirstFreeTxnID].
+// The code is [github.com/erigontech/erigon/db/rawdb.FirstFreeUnsafeTxNum].
 //
-// Code hash 2281db0448a72ed9; a test runs it.
-var RawdbFirstFreeTxnID = Translation{
+// Code hash a222cae5d45d9bdc; a test runs it.
+var RawdbFirstFreeUnsafeTxNum = Translation{
 	File:     "db/rawdb/accessors_chain.go",
-	Decl:     "FirstFreeTxnID",
-	Hash:     "2281db0448a72ed9",
+	Decl:     "FirstFreeUnsafeTxNum",
+	Hash:     "a222cae5d45d9bdc",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_head_bound_falls_under_a_later_survivor,
@@ -859,11 +859,11 @@ var RawdbFirstFreeTxnID = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/rawdb.ForEachStoredTxn].
 //
-// Code hash 1f7bace1c53424c8; a test runs it.
+// Code hash fbc62e616378c5fa; a test runs it.
 var RawdbForEachStoredTxn = Translation{
 	File:     "db/rawdb/accessors_chain.go",
 	Decl:     "ForEachStoredTxn",
-	Hash:     "1f7bace1c53424c8",
+	Hash:     "fbc62e616378c5fa",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_assignedTo,
@@ -884,11 +884,11 @@ var RawdbForEachStoredTxn = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/rawdb.TruncateEthTxToSurvivingBodies].
 //
-// Code hash 603c6a38c492213e; a test runs it.
+// Code hash 04cc9b3662691ce3; a test runs it.
 var RawdbTruncateEthTxToSurvivingBodies = Translation{
 	File:     "db/rawdb/accessors_chain.go",
 	Decl:     "TruncateEthTxToSurvivingBodies",
-	Hash:     "603c6a38c492213e",
+	Hash:     "04cc9b3662691ce3",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_dense_bound_is_short_by_the_orphaned_span,
@@ -914,11 +914,11 @@ var RawdbTruncateEthTxToSurvivingBodies = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/rawdb.WriteBody].
 //
-// Code hash 9e66deffa12869c3; a test runs it.
+// Code hash fda53b5727ada6dd; a test runs it.
 var RawdbWriteBody = Translation{
 	File:     "db/rawdb/accessors_chain.go",
 	Decl:     "WriteBody",
-	Hash:     "9e66deffa12869c3",
+	Hash:     "fda53b5727ada6dd",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_Assigned,
@@ -945,11 +945,11 @@ var RawdbWriteBody = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/rawdb.WriteRawBody].
 //
-// Code hash 1a4c057a3421468c; a test runs it.
+// Code hash 5066c57065d0f18a; a test runs it.
 var RawdbWriteRawBody = Translation{
 	File:     "db/rawdb/accessors_chain.go",
 	Decl:     "WriteRawBody",
-	Hash:     "1a4c057a3421468c",
+	Hash:     "5066c57065d0f18a",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_Assigned,
@@ -1394,11 +1394,11 @@ var FilesetStalePastTip = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync/freezeblocks.DumpBodies].
 //
-// Code hash cf85096af0afbdf1; a test runs it.
+// Code hash 4afd850a2582a43f; a test runs it.
 var FreezeblocksDumpBodies = Translation{
 	File:     "db/snapshotsync/freezeblocks/block_snapshots.go",
 	Decl:     "DumpBodies",
-	Hash:     "cf85096af0afbdf1",
+	Hash:     "4afd850a2582a43f",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_rebase,
@@ -1599,11 +1599,11 @@ var SnapshotsyncValidateAdvertisement = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snaptype2.TxsAmountBasedOnBodiesSnapshots].
 //
-// Code hash 991d4a969d8700e4; a test runs it.
+// Code hash e156914ea72107d5; a test runs it.
 var Snaptype2TxsAmountBasedOnBodiesSnapshots = Translation{
 	File:     "db/snaptype2/block_types.go",
 	Decl:     "TxsAmountBasedOnBodiesSnapshots",
-	Hash:     "991d4a969d8700e4",
+	Hash:     "e156914ea72107d5",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_rebase,
@@ -4143,11 +4143,11 @@ var StorageUnwindDecision = Translation{
 //   - Coordinates.freeAbove, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.the_surviving_bound_clears_every_span, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 88f4f7c7764a166e; a test runs it.
+// Code hash 11c0cd2695966dce; a test runs it.
 var StorageVerifyPostUnwindDBImage = Translation{
 	File:     "node/components/storage/provider_unwind_verify.go",
 	Decl:     "verifyPostUnwindDBImage",
-	Hash:     "88f4f7c7764a166e",
+	Hash:     "11c0cd2695966dce",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_head_bound_falls_under_a_later_survivor,

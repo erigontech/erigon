@@ -81,15 +81,13 @@ func TestWriteRawTransactions(t *testing.T) {
 	rawTx3 := []byte("raw_transaction_3")
 	rawTxs := [][]byte{rawTx1, rawTx2, rawTx3}
 
-	baseTxnID := types.BaseTxnID(100)
+	baseUnsafeTxNum := types.UnsafeTxNum(100)
 
-	err := rawdb.WriteRawTransactions(tx, rawTxs, baseTxnID)
+	err := rawdb.WriteRawTransactions(tx, rawTxs, baseUnsafeTxNum)
 	require.NoError(t, err)
 
 	for i, expectedRawTx := range rawTxs {
-		txnID := baseTxnID.At(i)
-		key := make([]byte, 8)
-		binary.BigEndian.PutUint64(key, txnID)
+		key := baseUnsafeTxNum.At(i).Bytes()
 
 		actualRawTx, err := tx.GetOne(kv.EthTx, key)
 		require.NoError(t, err)
@@ -102,7 +100,7 @@ func TestWriteRawTransactions_EmptySlice(t *testing.T) {
 	defer tx.Rollback()
 
 	// Test with empty slice
-	err := rawdb.WriteRawTransactions(tx, [][]byte{}, types.BaseTxnID(100))
+	err := rawdb.WriteRawTransactions(tx, [][]byte{}, types.UnsafeTxNum(100))
 	require.NoError(t, err)
 
 	// Verify no transactions were written
@@ -124,15 +122,13 @@ func TestWriteTransactions(t *testing.T) {
 	tx3 := types.NewTransaction(2, common.HexToAddress("0x9abc"), uint256.NewInt(300), 21000, uint256.NewInt(3000000000), []byte{})
 	txs := []types.Transaction{tx1, tx2, tx3}
 
-	baseTxnID := types.BaseTxnID(200)
+	baseUnsafeTxNum := types.UnsafeTxNum(200)
 
-	err := rawdb.WriteTransactions(tx, txs, baseTxnID)
+	err := rawdb.WriteTransactions(tx, txs, baseUnsafeTxNum)
 	require.NoError(t, err)
 
 	for i, expectedTx := range txs {
-		txnID := baseTxnID.At(i)
-		key := make([]byte, 8)
-		binary.BigEndian.PutUint64(key, txnID)
+		key := baseUnsafeTxNum.At(i).Bytes()
 
 		rawTxData, err := tx.GetOne(kv.EthTx, key)
 		require.NoError(t, err)
@@ -154,7 +150,7 @@ func TestWriteTransactions_EmptySlice(t *testing.T) {
 	_, tx := mdbxtest.NewTestTx(t)
 	defer tx.Rollback()
 
-	err := rawdb.WriteTransactions(tx, []types.Transaction{}, types.BaseTxnID(300))
+	err := rawdb.WriteTransactions(tx, []types.Transaction{}, types.UnsafeTxNum(300))
 	require.NoError(t, err)
 
 	cursor, err := tx.Cursor(kv.EthTx)
@@ -179,10 +175,10 @@ func TestWriteTransactions_WrapperBehavior(t *testing.T) {
 	tx := types.NewTransaction(1337, common.HexToAddress("0x1234"), uint256.NewInt(100), 21000, uint256.NewInt(1000000000), []byte{})
 	txs := []types.Transaction{tx}
 
-	baseTxnID := types.BaseTxnID(400)
+	baseUnsafeTxNum := types.UnsafeTxNum(400)
 
 	{
-		err := rawdb.WriteTransactions(tx1, txs, baseTxnID)
+		err := rawdb.WriteTransactions(tx1, txs, baseUnsafeTxNum)
 		require.NoError(t, err)
 	}
 
@@ -190,11 +186,10 @@ func TestWriteTransactions_WrapperBehavior(t *testing.T) {
 	require.NoError(t, err)
 	rawTxs := [][]byte{encodedTx}
 
-	err = rawdb.WriteRawTransactions(tx2, rawTxs, baseTxnID)
+	err = rawdb.WriteRawTransactions(tx2, rawTxs, baseUnsafeTxNum)
 	require.NoError(t, err)
 
-	key := make([]byte, 8)
-	binary.BigEndian.PutUint64(key, baseTxnID.At(0))
+	key := baseUnsafeTxNum.At(0).Bytes()
 
 	data1, err := tx1.GetOne(kv.EthTx, key)
 	require.NoError(t, err)
@@ -205,7 +200,7 @@ func TestWriteTransactions_WrapperBehavior(t *testing.T) {
 	require.Equal(t, data1, data2, "WriteTransactions and WriteRawTransactions should produce identical results")
 }
 
-func TestWriteTransactions_SequentialTxnIDs(t *testing.T) {
+func TestWriteTransactions_SequentialUnsafeTxNums(t *testing.T) {
 	_, tx := mdbxtest.NewTestTx(t)
 	defer tx.Rollback()
 
@@ -214,16 +209,16 @@ func TestWriteTransactions_SequentialTxnIDs(t *testing.T) {
 		txs[i] = types.NewTransaction(uint64(i), common.HexToAddress("0x1234"), uint256.NewInt(uint64(i*100)), 21000, uint256.NewInt(1000000000), []byte{})
 	}
 
-	baseTxnID := types.BaseTxnID(500)
+	baseUnsafeTxNum := types.UnsafeTxNum(500)
 
-	err := rawdb.WriteTransactions(tx, txs, baseTxnID)
+	err := rawdb.WriteTransactions(tx, txs, baseUnsafeTxNum)
 	require.NoError(t, err)
 
 	// Verify each transaction was stored with the correct sequential ID
 	for i := range 5 {
-		expectedTxnID := baseTxnID.At(i)
+		expectedUnsafeTxNum := baseUnsafeTxNum.At(i)
 		key := make([]byte, 8)
-		binary.BigEndian.PutUint64(key, expectedTxnID)
+		binary.BigEndian.PutUint64(key, expectedUnsafeTxNum.U64())
 
 		rawTxData, err := tx.GetOne(kv.EthTx, key)
 		require.NoError(t, err)
@@ -235,7 +230,7 @@ func TestWriteTransactions_SequentialTxnIDs(t *testing.T) {
 	}
 }
 
-func TestWriteRawTransactions_SequentialTxnIDs(t *testing.T) {
+func TestWriteRawTransactions_SequentialUnsafeTxNums(t *testing.T) {
 	_, tx := mdbxtest.NewTestTx(t)
 	defer tx.Rollback()
 
@@ -246,16 +241,16 @@ func TestWriteRawTransactions_SequentialTxnIDs(t *testing.T) {
 		[]byte("transaction_2"),
 	}
 
-	baseTxnID := types.BaseTxnID(600)
+	baseUnsafeTxNum := types.UnsafeTxNum(600)
 
-	err := rawdb.WriteRawTransactions(tx, rawTxs, baseTxnID)
+	err := rawdb.WriteRawTransactions(tx, rawTxs, baseUnsafeTxNum)
 	require.NoError(t, err)
 
 	// Verify each transaction was stored with the correct sequential ID
 	for i, expectedData := range rawTxs {
-		expectedTxnID := baseTxnID.At(i)
+		expectedUnsafeTxNum := baseUnsafeTxNum.At(i)
 		key := make([]byte, 8)
-		binary.BigEndian.PutUint64(key, expectedTxnID)
+		binary.BigEndian.PutUint64(key, expectedUnsafeTxNum.U64())
 
 		actualData, err := tx.GetOne(kv.EthTx, key)
 		require.NoError(t, err)
@@ -272,18 +267,18 @@ func TestWriteTransactions_UniqueKeys(t *testing.T) {
 		txs[i] = types.NewTransaction(uint64(i), common.HexToAddress("0x1234"), uint256.NewInt(uint64(i*100)), 21000, uint256.NewInt(1000000000), []byte{})
 	}
 
-	baseTxnID := types.BaseTxnID(700)
+	baseUnsafeTxNum := types.UnsafeTxNum(700)
 
-	err := rawdb.WriteTransactions(tx, txs, baseTxnID)
+	err := rawdb.WriteTransactions(tx, txs, baseUnsafeTxNum)
 	require.NoError(t, err)
 
 	usedKeys := make(map[string]bool)
 	keysList := make([][]byte, 0, 5)
 
 	for i := range 5 {
-		expectedTxnID := baseTxnID.At(i)
+		expectedUnsafeTxNum := baseUnsafeTxNum.At(i)
 		key := make([]byte, 8)
-		binary.BigEndian.PutUint64(key, expectedTxnID)
+		binary.BigEndian.PutUint64(key, expectedUnsafeTxNum.U64())
 
 		keyStr := string(key)
 		require.False(t, usedKeys[keyStr], "Key %x should be unique, but was already used for transaction %d", key, i)
@@ -314,18 +309,18 @@ func TestWriteRawTransactions_UniqueKeys(t *testing.T) {
 		[]byte("transaction_3"),
 	}
 
-	baseTxnID := types.BaseTxnID(800)
+	baseUnsafeTxNum := types.UnsafeTxNum(800)
 
-	err := rawdb.WriteRawTransactions(tx, rawTxs, baseTxnID)
+	err := rawdb.WriteRawTransactions(tx, rawTxs, baseUnsafeTxNum)
 	require.NoError(t, err)
 
 	usedKeys := make(map[string]bool)
 	keysList := make([][]byte, 0, len(rawTxs))
 
 	for i, expectedData := range rawTxs {
-		expectedTxnID := baseTxnID.At(i)
+		expectedUnsafeTxNum := baseUnsafeTxNum.At(i)
 		key := make([]byte, 8)
-		binary.BigEndian.PutUint64(key, expectedTxnID)
+		binary.BigEndian.PutUint64(key, expectedUnsafeTxNum.U64())
 
 		keyStr := string(key)
 		require.False(t, usedKeys[keyStr], "Key %x should be unique, but was already used for transaction %d", key, i)
@@ -1634,15 +1629,15 @@ func TestRawTransactionsRangeExcludesForeignTxns(t *testing.T) {
 	_, tx := mdbxtest.NewTestTx(t)
 	require := require.New(t)
 	genesisHash := common.Hash{0x0e}
-	require.NoError(rawdb.WriteBodyForStorage(tx, genesisHash, 0, &types.BodyForStorage{BaseTxnID: 0, TxCount: 2}))
+	require.NoError(rawdb.WriteBodyForStorage(tx, genesisHash, 0, &types.BodyForStorage{BaseUnsafeTxNum: 0, TxCount: 2}))
 	require.NoError(rawdb.WriteCanonicalHash(tx, genesisHash, 0))
 	sideHash := common.Hash{0xaa}
 	txSide := []byte{0xa1}
-	require.NoError(rawdb.WriteBodyForStorage(tx, sideHash, 1, &types.BodyForStorage{BaseTxnID: 2, TxCount: 3}))
+	require.NoError(rawdb.WriteBodyForStorage(tx, sideHash, 1, &types.BodyForStorage{BaseUnsafeTxNum: 2, TxCount: 3}))
 	require.NoError(rawdb.WriteRawTransactions(tx, [][]byte{txSide}, 2))
 	canonHash := common.Hash{0xbb}
 	txCanon := []byte{0xb1}
-	require.NoError(rawdb.WriteBodyForStorage(tx, canonHash, 1, &types.BodyForStorage{BaseTxnID: 5, TxCount: 3}))
+	require.NoError(rawdb.WriteBodyForStorage(tx, canonHash, 1, &types.BodyForStorage{BaseUnsafeTxNum: 5, TxCount: 3}))
 	require.NoError(rawdb.WriteRawTransactions(tx, [][]byte{txCanon}, 5))
 	require.NoError(rawdb.WriteCanonicalHash(tx, canonHash, 1))
 	txs, err := rawdb.RawTransactionsRange(tx, 0, 1)

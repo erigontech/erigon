@@ -759,7 +759,7 @@ func TestRemoteTxNumsRequireObservedFrozenRange(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	body, err := rlp.EncodeToBytes(&types.BodyForStorage{BaseTxnID: 80, TxCount: 4})
+	body, err := rlp.EncodeToBytes(&types.BodyForStorage{BaseUnsafeTxNum: 80, TxCount: 4})
 	require.NoError(t, err)
 	client := &txNumBackendClient{
 		frozenBlocksBackendClient: frozenBlocksBackendClient{

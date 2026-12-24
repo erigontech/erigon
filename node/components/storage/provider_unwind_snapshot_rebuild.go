@@ -348,7 +348,7 @@ func rebuildBodiesStraddleFile(ctx context.Context, oldFI snaptype.FileInfo, new
 // 0..N user txs + 2 system txs). The number of entries to keep for
 // the rebuilt [oldFI.From, newToBlock) range can only be computed
 // from the BODIES file at that same new range — each body's
-// BaseTxnID + TxCount gives the per-block tx span.
+// UnsafeTxNum + TxCount gives the per-block tx span.
 //
 // Pre-condition: the bodies file at the new range MUST already exist
 // on disk before this is called. The caller (the snapshot-trim
@@ -392,7 +392,7 @@ func rebuildTransactionsStraddleFile(ctx context.Context, oldFI snaptype.FileInf
 	}
 
 	// Compute the count of tx entries to keep by reading the rebuilt
-	// bodies' BaseTxnID + TxCount fields. Mirrors what the
+	// bodies' UnsafeTxNum + TxCount fields. Mirrors what the
 	// Transactions IndexBuilderFunc does for verification.
 	bodiesDec, err := seg.NewDecompressor(bodiesPath)
 	if err != nil {
@@ -454,7 +454,7 @@ func rebuildTransactionsStraddleFile(ctx context.Context, oldFI snaptype.FileInf
 
 	// Build both transactions accessors (TxnHash + TxnHash2BlockNum)
 	// via the registered IndexBuilderFunc. It reads the rebuilt
-	// bodies file at the same range to recompute BaseTxnID for the
+	// bodies file at the same range to recompute UnsafeTxNum for the
 	// keyspace.
 	if err := buildStraddleAccessor(ctx, newFI, chainCfg, tmpDir, logger); err != nil {
 		return snaptype.FileInfo{}, err

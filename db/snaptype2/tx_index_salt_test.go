@@ -62,8 +62,8 @@ func TestTransactionsIndexIsReproducible(t *testing.T) {
 	const txnsPerBlock = 2
 
 	bodies := make([]*types.BodyForStorage, 0, to-from)
-	for base := types.BaseTxnID(0); len(bodies) < to-from; base += txnsPerBlock {
-		bodies = append(bodies, &types.BodyForStorage{BaseTxnID: base, TxCount: txnsPerBlock})
+	for base := types.UnsafeTxNum(0); len(bodies) < to-from; base += txnsPerBlock {
+		bodies = append(bodies, &types.BodyForStorage{BaseUnsafeTxNum: base, TxCount: txnsPerBlock})
 	}
 	bodiesVer := statecfg.Schema.BodiesBlock.FileVersion.DataSeg.Current
 	writeBodiesSegment(t, filepath.Join(snapDir, snaptype.SegmentFileName(bodiesVer, from, to, Enums.Bodies)), bodies)

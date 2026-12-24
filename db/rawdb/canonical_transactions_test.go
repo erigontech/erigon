@@ -51,17 +51,17 @@ func TestCanonicalTransactionsRefusesAnAbsentRange(t *testing.T) {
 		Transactions: []types.Transaction{fixtureTxn(101), fixtureTxn(102), fixtureTxn(103)},
 	}))
 
-	body, firstTxnID, txCount := rawdb.ReadBody(tx, gapped, 10)
+	body, firstUnsafeTxNum, txCount := rawdb.ReadBody(tx, gapped, 10)
 	require.NotNil(t, body)
 	require.Equal(t, uint32(3), txCount)
 
 	key := make([]byte, 8)
-	for id := firstTxnID; id < firstTxnID+uint64(txCount); id++ {
-		binary.BigEndian.PutUint64(key, id)
+	for id := firstUnsafeTxNum; id < firstUnsafeTxNum+types.UnsafeTxNum(txCount); id++ {
+		binary.BigEndian.PutUint64(key, id.U64())
 		require.NoError(t, tx.Delete(kv.EthTx, key))
 	}
 
-	txns, err := rawdb.CanonicalTransactions(tx, firstTxnID, txCount)
+	txns, err := rawdb.CanonicalTransactions(tx, firstUnsafeTxNum, txCount)
 	require.Error(t, err)
 	// Pre-fix this returned block 20's three transactions, nonces 101-103,
 	// with a nil error and a full count.
@@ -84,10 +84,10 @@ func TestReadBodyWithTransactionsRefusesAnAbsentRange(t *testing.T) {
 		Transactions: []types.Transaction{fixtureTxn(101), fixtureTxn(102), fixtureTxn(103)},
 	}))
 
-	_, firstTxnID, txCount := rawdb.ReadBody(tx, gapped, 10)
+	_, firstUnsafeTxNum, txCount := rawdb.ReadBody(tx, gapped, 10)
 	key := make([]byte, 8)
-	for id := firstTxnID; id < firstTxnID+uint64(txCount); id++ {
-		binary.BigEndian.PutUint64(key, id)
+	for id := firstUnsafeTxNum; id < firstUnsafeTxNum+types.UnsafeTxNum(txCount); id++ {
+		binary.BigEndian.PutUint64(key, id.U64())
 		require.NoError(t, tx.Delete(kv.EthTx, key))
 	}
 

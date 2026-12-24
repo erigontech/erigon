@@ -109,14 +109,14 @@ func seedHeaderAt(t *testing.T, tx kv.RwTx, blockNum uint64, hash common.Hash) {
 	t.Helper()
 	require.NoError(t, rawdb.WriteHeaderNumber(tx, hash, blockNum))
 	// Body must have TxCount >= 1: TruncateBlocks computes
-	// LastSystemTx = baseTxnID + txCount - 1 (BaseTxnID.LastSystemTx
+	// LastSystemTx = baseUnsafeTxNum + txCount - 1 (UnsafeTxNum.LastSystemTx
 	// in execution/types/block.go). With TxCount=0 that underflows
 	// to MaxUint64 and the tx-delete loop iterates MaxUint64 times.
-	// Give each fixture block one tx with a unique BaseTxnID so the
+	// Give each fixture block one tx with a unique UnsafeTxNum so the
 	// delete loops don't overlap across blocks.
 	require.NoError(t, rawdb.WriteBodyForStorage(tx, hash, blockNum, &types.BodyForStorage{
-		BaseTxnID: types.BaseTxnID(blockNum * 8),
-		TxCount:   1,
+		BaseUnsafeTxNum: types.UnsafeTxNum(blockNum * 8),
+		TxCount:         1,
 	}))
 	require.NoError(t, rawdb.WriteTd(tx, hash, blockNum, *uint256.NewInt(blockNum * 10)))
 	// Write into kv.Headers directly: TruncateBlocks iterates kv.Headers

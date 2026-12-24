@@ -873,9 +873,9 @@ var ErrRangeOwnedByDownloader = errors.New("dumpblocks: the range's file is comi
 // publishes the range. Retire treats it as retriable.
 var ErrRangePublished = errors.New("dumpblocks: the range is published by the manifest")
 
-// ErrBodyTxnIDNotAdvancing is returned by DumpTxs when a body reopens the
+// ErrBodyUnsafeTxNumNotAdvancing is returned by DumpTxs when a body reopens the
 // transaction window the previous block already used.
-var ErrBodyTxnIDNotAdvancing = errors.New("dumptxs: a body's baseTxnID does not advance past the previous block's")
+var ErrBodyUnsafeTxNumNotAdvancing = errors.New("dumptxs: a body's baseUnsafeTxNum does not advance past the previous block's")
 
 // publishedByManifest reports whether the manifest already publishes this
 // range. A local build holds the same records but compresses differently, so
@@ -911,7 +911,7 @@ func DumpBlocks(ctx context.Context, blockFrom, blockTo uint64, chainConfig *cha
 	}
 	// Head-bound guard: refuse to dump a range whose end exceeds
 	// bodies stage progress. Building past the head produces phantom
-	// tail bodies (BaseTxnID=0) that TxsAmountBasedOnBodiesSnapshots
+	// tail bodies (UnsafeTxNum=0) that TxsAmountBasedOnBodiesSnapshots
 	// then rejects with `negative txs count`, leaving orphan
 	// bodies+headers.seg with no matching transactions.seg. Post-
 	// deep-unwind, forward re-exec may still be catching up when
@@ -1275,7 +1275,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		return valueBuf, nil
 	}
 
-	addSystemTx := func(tx kv.Tx, txId types.BaseTxnID) error {
+	addSystemTx := func(tx kv.Tx, txId types.UnsafeTxNum) error {
 		binary.BigEndian.PutUint64(numBuf, txId.U64())
 		tv, err := tx.GetOne(kv.EthTx, numBuf)
 		if err != nil {
@@ -1303,7 +1303,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 
 	doWarmup, warmupTxs, warmupSenders := blockTo-blockFrom >= 100_000 && workers > 4, &atomic.Bool{}, &atomic.Bool{}
 	from := hexutil.EncodeTs(blockFrom)
-	var prevBaseTxnID uint64
+	var prevBaseUnsafeTxNum uint64
 	var havePrevBody bool
 	if err := kv.BigChunks(db, kv.HeaderCanonical, from, func(tx kv.Tx, k, v []byte) (bool, error) {
 		blockNum := binary.BigEndian.Uint64(k)
@@ -1332,18 +1332,18 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		// this block, which nothing downstream can tell from real ones - only
 		// the index build notices, as keys no salt separates. An empty body
 		// opens no window, so it is neither checked nor the predecessor.
-		if havePrevBody && body.BaseTxnID.U64() <= prevBaseTxnID {
+		if havePrevBody && body.BaseUnsafeTxNum.U64() <= prevBaseUnsafeTxNum {
 			return false, fmt.Errorf("%w: block %d opens at %d, the block before it opened at %d",
-				ErrBodyTxnIDNotAdvancing, blockNum, body.BaseTxnID.U64(), prevBaseTxnID)
+				ErrBodyUnsafeTxNumNotAdvancing, blockNum, body.BaseUnsafeTxNum.U64(), prevBaseUnsafeTxNum)
 		}
-		prevBaseTxnID, havePrevBody = body.BaseTxnID.U64(), true
+		prevBaseUnsafeTxNum, havePrevBody = body.BaseUnsafeTxNum.U64(), true
 
 		if doWarmup && !warmupSenders.Load() && blockNum%1_000 == 0 {
 			clean := kv.ReadAheadDeprecated(warmupCtx, db, warmupSenders, kv.Senders, hexutil.EncodeTs(blockNum), 10_000)
 			defer clean()
 		}
 		if doWarmup && !warmupTxs.Load() && blockNum%1_000 == 0 {
-			clean := kv.ReadAheadDeprecated(warmupCtx, db, warmupTxs, kv.EthTx, body.BaseTxnID.Bytes(), 100*10_000)
+			clean := kv.ReadAheadDeprecated(warmupCtx, db, warmupTxs, kv.EthTx, body.BaseUnsafeTxNum.Bytes(), 100*10_000)
 			defer clean()
 		}
 		senders, err := rawdb.ReadSenders(tx, h, blockNum)
@@ -1376,7 +1376,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 			}
 		}()
 
-		if err := addSystemTx(tx, body.BaseTxnID); err != nil {
+		if err := addSystemTx(tx, body.BaseUnsafeTxNum); err != nil {
 			return false, err
 		}
 
@@ -1385,7 +1385,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 		collections := sync.NewCond(&collectorLock)
 		failed := false
 
-		cursorErr := rawdb.ForEachStoredTxn(tx, body.BaseTxnID.First(), body.TxCount-2, func(i uint32, tv []byte) error {
+		cursorErr := rawdb.ForEachStoredTxn(tx, body.BaseUnsafeTxNum.First(), body.TxCount-2, func(i uint32, tv []byte) error {
 			tx := int(i)
 			parsers.Go(func() error {
 				valueBuf, err := parse(tv, valueBufs[tx%workers], senders, tx)
@@ -1422,7 +1422,7 @@ func DumpTxs(ctx context.Context, db kv.RoDB, chainConfig *chain.Config, blockFr
 			return false, fmt.Errorf("%w, block: %d", cursorErr, blockNum)
 		}
 
-		if err := addSystemTx(tx, types.BaseTxnID(body.BaseTxnID.LastSystemTx(body.TxCount))); err != nil {
+		if err := addSystemTx(tx, types.UnsafeTxNum(body.BaseUnsafeTxNum.LastSystemTx(body.TxCount))); err != nil {
 			return false, err
 		}
 
@@ -1579,8 +1579,8 @@ func DumpBodies(ctx context.Context, db kv.RoDB, _ *chain.Config, blockFrom, blo
 		copy(key, k)
 		copy(key[8:], v)
 
-		// Important: DB does store canonical and non-canonical txs in same table. And using same body.BaseTxnID
-		// But snapshots using canonical TxNum in field body.BaseTxnID
+		// Important: DB does store canonical and non-canonical txs in same table. And using same body.BaseUnsafeTxNum
+		// But snapshots using canonical TxNum in field body.BaseUnsafeTxNum
 		// So, we manually calc this field here and serialize again.
 		//
 		// FYI: we also have other table to map canonical BlockNum->TxNum: kv.MaxTxNum
@@ -1592,8 +1592,8 @@ func DumpBodies(ctx context.Context, db kv.RoDB, _ *chain.Config, blockFrom, blo
 			logger.Warn("body missed", "block_num", blockNum, "hash", fmt.Sprintf("%x", v))
 			return true, nil
 		}
-		body.BaseTxnID = types.BaseTxnID(lastTxNum)
-		lastTxNum = body.BaseTxnID.LastSystemTx(body.TxCount) + 1 // +1 to set it on first systemTxn of next block
+		body.BaseUnsafeTxNum = types.UnsafeTxNum(lastTxNum)
+		lastTxNum = body.BaseUnsafeTxNum.LastSystemTx(body.TxCount).U64() + 1 // +1 to set it on first systemTxn of next block
 
 		dataRLP, err := rlp.EncodeToBytes(body)
 		if err != nil {

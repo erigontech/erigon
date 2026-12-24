@@ -262,12 +262,14 @@ written against it.
 
 ## The two counters over a block's transactions
 
-A stored transaction is reached by a **txnID**; the aggregator counts in
+A stored transaction is reached by an **unsafe txNum**; the aggregator counts in
 **txNum**. They are two counters, not one, and the code says so in three places
-worth reading together.
+worth reading together. The first is unsafe in the sense that it is not a
+position in the canonical count and cannot be used as one - it names a row in a
+body the chain has not yet pronounced on, and may never.
 
-`WriteBody` takes a block's identifiers with `IncrementSequence`, so a txnID is
-handed out once and the sequence only rises. `AppendCanonicalTxNums` computes
+`WriteBody` takes a block's numbers with `IncrementSequence`, so an unsafe txNum
+is handed out once and the sequence only rises. `AppendCanonicalTxNums` computes
 txNums instead as a running total of each canonical body's transaction count,
 seeded from the previous block's — a dense count that knows nothing of what a
 block outside the canonical chain took. `TestBodiesUnwind` pins both halves at
@@ -295,7 +297,7 @@ start. Code that wants the two to agree has to check, not assume.
 
 ### The files are dense, the db is not
 
-A transactions segment addresses its entries as `txnID - baseTxnID`, so it has
+A transactions segment addresses its entries as `unsafeTxNum - baseUnsafeTxNum`, so it has
 no way to hold a hole. `DumpBodies` is where the two spaces meet: it re-bases
 every body on a running count of the transactions it writes, which is the dense
 canonical count, and discards the span the body carried in the db. A segment is

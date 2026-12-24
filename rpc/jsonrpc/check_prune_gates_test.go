@@ -668,7 +668,7 @@ func TestIndexedHistoryGateRejectsMDBXBodySequence(t *testing.T) {
 	body, err := rawdb.ReadBodyForStorageByKey(ro, dbutils.BlockBodyKey(block.NumberU64(), block.Hash()))
 	require.NoError(t, err)
 	require.NotNil(t, body)
-	require.Greater(t, body.BaseTxnID.U64(), minTxNum, "the side-fork body must move the storage sequence past canonical txNums")
+	require.Greater(t, body.BaseUnsafeTxNum.U64(), minTxNum, "the side-fork body must move the storage sequence past canonical txNums")
 	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
 		return tx.Delete(kv.MaxTxNum, hexutil.EncodeTs(block.NumberU64()))
 	}))

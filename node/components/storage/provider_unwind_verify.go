@@ -96,17 +96,17 @@ func verifyPostUnwindDBImage(ctx context.Context, tx kv.Tx, toBlock uint64) erro
 		}
 	}
 
-	if free, err := rawdb.FirstFreeTxnID(ctx, tx); err != nil {
+	if free, err := rawdb.FirstFreeUnsafeTxNum(ctx, tx); err != nil {
 		failures = append(failures, fmt.Sprintf("EthTx bound: %v", err))
 	} else {
 		if tid, ok, err := lastUint64KeyInTable(tx, kv.EthTx); err != nil {
 			failures = append(failures, fmt.Sprintf("EthTx last-key: %v", err))
-		} else if ok && tid >= free {
-			failures = append(failures, fmt.Sprintf("EthTx last txnID=%d, no surviving body holds it (first free=%d)", tid, free))
+		} else if ok && tid >= free.U64() {
+			failures = append(failures, fmt.Sprintf("EthTx last unsafe txNum=%d, no surviving body holds it (first free=%d)", tid, free))
 		}
 		if seq, err := tx.ReadSequence(kv.EthTx); err != nil {
 			failures = append(failures, fmt.Sprintf("EthTx sequence: %v", err))
-		} else if seq < free {
+		} else if seq < free.U64() {
 			failures = append(failures, fmt.Sprintf("EthTx sequence=%d is below the top of a live span (first free=%d)", seq, free))
 		}
 	}

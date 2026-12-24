@@ -342,7 +342,7 @@ func (f *stepBoundaryFixture) hasV4AccountsFileAbove(t *testing.T, stepStart uin
 // Nothing on the unwind path validates what a body read hands back, so the
 // only way to catch a displaced read is to ask the node what a block contains
 // and compare it with what the block contains. Two unwinds, because the first
-// is what moves the txnID anchor away from the txNum space and the second is
+// is what moves the txNum anchor away from the txNum space and the second is
 // what acts on the difference.
 func TestSetHead_E2E_BlocksKeepTheirOwnTransactionsAcrossTwoUnwinds(t *testing.T) {
 	oldAge := dbg.MergeMinAgeSteps

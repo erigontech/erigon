@@ -328,8 +328,8 @@ func (r *chainProbeBlockReader) CanonicalBodyForStorage(ctx context.Context, tx 
 		}
 	}
 	return &types.BodyForStorage{
-		BaseTxnID: types.BaseTxnID(base),
-		TxCount:   uint32(systemTxsPerBlock + r.userTxns[blockNum]),
+		BaseUnsafeTxNum: types.UnsafeTxNum(base),
+		TxCount:         uint32(systemTxsPerBlock + r.userTxns[blockNum]),
 	}, nil
 }
 

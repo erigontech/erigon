@@ -1155,7 +1155,7 @@ func duWriteSegment(t *testing.T, dir string, from, to uint64, typ snaptype.Enum
 	word := []byte{1}
 	if typ == snaptype2.Enums.Bodies {
 		var err error
-		word, err = rlp.EncodeToBytes(&types.BodyForStorage{BaseTxnID: types.BaseTxnID(from)})
+		word, err = rlp.EncodeToBytes(&types.BodyForStorage{BaseUnsafeTxNum: types.UnsafeTxNum(from)})
 		require.NoError(t, err)
 	}
 	duWriteSegmentWord(t, dir, from, to, typ, word)

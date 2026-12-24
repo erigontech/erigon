@@ -463,23 +463,23 @@ func TxnRlpByIdxInBlock(db kv.Getter, blockHash common.Hash, blockNum uint64, tx
 	if err != nil || !ok || txIdxInBlock < 0 || txIdxInBlock >= int(b.TxCount)-2 {
 		return nil, err
 	}
-	v, err := db.GetOne(kv.EthTx, hexutil.EncodeTs(b.BaseTxnID.At(txIdxInBlock)))
+	v, err := db.GetOne(kv.EthTx, b.BaseUnsafeTxNum.At(txIdxInBlock).Bytes())
 	if err != nil || len(v) == 0 {
 		return nil, err
 	}
 	return v, nil
 }
 
-func CanonicalTransactions(db kv.Getter, txnID uint64, amount uint32) ([]types.Transaction, error) {
-	return canonicalTransactions(db, txnID, amount, false)
+func CanonicalTransactions(db kv.Getter, from types.UnsafeTxNum, amount uint32) ([]types.Transaction, error) {
+	return canonicalTransactions(db, from, amount, false)
 }
 
-// ErrTxnRangeDisplaced reports that kv.EthTx does not hold the txnIDs the
+// ErrTxnRangeDisplaced reports that kv.EthTx does not hold the numbers the
 // caller asked for. The walk is positioned by a seek, so without this an
 // absent range reads as the next block's transactions.
 var ErrTxnRangeDisplaced = errors.New("kv.EthTx range displaced")
 
-// ForEachStoredTxn walks amount rows of kv.EthTx from txnID in order, calling
+// ForEachStoredTxn walks amount rows of kv.EthTx from an unsafe txNum in order, calling
 // fn with each row's place in the range and its stored encoding.
 //
 // It refuses a range the table does not hold whole at those keys. The walk
@@ -487,11 +487,11 @@ var ErrTxnRangeDisplaced = errors.New("kv.EthTx range displaced")
 // body whose rows are gone would otherwise be served whichever rows survive
 // above the hole - a full count of another block's transactions, which nothing
 // downstream can tell from the real ones.
-func ForEachStoredTxn(db kv.Getter, txnID uint64, amount uint32, fn func(i uint32, stored []byte) error) error {
+func ForEachStoredTxn(db kv.Getter, from types.UnsafeTxNum, amount uint32, fn func(i uint32, stored []byte) error) error {
 	i := uint32(0)
-	if err := db.ForAmount(kv.EthTx, hexutil.EncodeTs(txnID), amount, func(k, v []byte) error {
-		if want := txnID + uint64(i); len(k) < 8 || binary.BigEndian.Uint64(k) != want {
-			return fmt.Errorf("%w: asked for txnID %d, got %x", ErrTxnRangeDisplaced, want, k)
+	if err := db.ForAmount(kv.EthTx, from.Bytes(), amount, func(k, v []byte) error {
+		if want := from + types.UnsafeTxNum(i); len(k) < 8 || binary.BigEndian.Uint64(k) != want.U64() {
+			return fmt.Errorf("%w: asked for %d, got %x", ErrTxnRangeDisplaced, want, k)
 		}
 		if err := fn(i, v); err != nil {
 			return err
@@ -502,12 +502,12 @@ func ForEachStoredTxn(db kv.Getter, txnID uint64, amount uint32, fn func(i uint3
 		return err
 	}
 	if i != amount {
-		return fmt.Errorf("%w: asked for %d rows from txnID %d, got %d", ErrTxnRangeDisplaced, amount, txnID, i)
+		return fmt.Errorf("%w: asked for %d rows from %d, got %d", ErrTxnRangeDisplaced, amount, from, i)
 	}
 	return nil
 }
 
-func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes bool) ([]types.Transaction, error) {
+func canonicalTransactions(db kv.Getter, from types.UnsafeTxNum, amount uint32, txnHashes bool) ([]types.Transaction, error) {
 	if amount == 0 {
 		return []types.Transaction{}, nil
 	}
@@ -517,7 +517,7 @@ func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes 
 		encodings = types.NewTxnEncodings(int(amount))
 		defer encodings.Release()
 	}
-	if err := ForEachStoredTxn(db, txnID, amount, func(i uint32, v []byte) error {
+	if err := ForEachStoredTxn(db, from, amount, func(i uint32, v []byte) error {
 		var err error
 		if txs[i], err = types.UnmarshalTransactionFromBinary(v, false /* blobTxnsAreWrappedWithBlobs */); err != nil {
 			return err
@@ -537,8 +537,8 @@ func canonicalTransactions(db kv.Getter, txnID uint64, amount uint32, txnHashes 
 	return txs, nil
 }
 
-// Write transactions into DB and use txnID as first identifier
-func WriteTransactions(rwTx kv.RwTx, txs []types.Transaction, baseTxnID types.BaseTxnID) error {
+// Write transactions into DB from baseUnsafeTxNum onwards
+func WriteTransactions(rwTx kv.RwTx, txs []types.Transaction, baseUnsafeTxNum types.UnsafeTxNum) error {
 	rawTxs := make([][]byte, len(txs))
 	for i, txn := range txs {
 		raw, err := rlp.EncodeToBytes(txn)
@@ -547,16 +547,16 @@ func WriteTransactions(rwTx kv.RwTx, txs []types.Transaction, baseTxnID types.Ba
 		}
 		rawTxs[i] = raw
 	}
-	return WriteRawTransactions(rwTx, rawTxs, baseTxnID)
+	return WriteRawTransactions(rwTx, rawTxs, baseUnsafeTxNum)
 }
 
-// Write already encoded transactions into DB and use txnID as first identifier
-func WriteRawTransactions(rwTx kv.RwTx, txs [][]byte, baseTxnID types.BaseTxnID) error {
+// Write already encoded transactions into DB from baseUnsafeTxNum onwards
+func WriteRawTransactions(rwTx kv.RwTx, txs [][]byte, baseUnsafeTxNum types.UnsafeTxNum) error {
 	txIdKey := make([]byte, 8)
 	for txi, txn := range txs {
-		binary.BigEndian.PutUint64(txIdKey, baseTxnID.At(txi))
+		binary.BigEndian.PutUint64(txIdKey, baseUnsafeTxNum.At(txi).U64())
 		if err := rwTx.Append(kv.EthTx, txIdKey, txn); err != nil {
-			return fmt.Errorf("baseTxnID=%d: %w", baseTxnID, err)
+			return fmt.Errorf("baseUnsafeTxNum=%d: %w", baseUnsafeTxNum, err)
 		}
 	}
 	return nil
@@ -631,7 +631,7 @@ func RawTransactionsRange(db kv.Getter, from, to uint64) (res [][]byte, err erro
 		if len(bodyRlp) == 0 {
 			continue
 		}
-		baseTxnID, txCount, err := types.DecodeOnlyTxMetadataFromBody(bodyRlp)
+		baseUnsafeTxNum, txCount, err := types.DecodeOnlyTxMetadataFromBody(bodyRlp)
 		if err != nil {
 			return nil, err
 		}
@@ -641,7 +641,7 @@ func RawTransactionsRange(db kv.Getter, from, to uint64) (res [][]byte, err erro
 
 		// TxCount counts the two system txns, which have no kv.EthTx entries;
 		// reading from the system slot drifts into neighbouring blocks' txns.
-		if err := ForEachStoredTxn(db, baseTxnID.First(), txCount-2, func(_ uint32, v []byte) error {
+		if err := ForEachStoredTxn(db, baseUnsafeTxNum.First(), txCount-2, func(_ uint32, v []byte) error {
 			res = append(res, v)
 			return nil
 		}); err != nil {
@@ -676,7 +676,7 @@ func ReadBodyForStorageByKey(db kv.Getter, k []byte) (*types.BodyForStorage, err
 	return bodyForStorage, nil
 }
 
-func ReadBody(db kv.Getter, hash common.Hash, number uint64) (*types.Body, uint64, uint32) {
+func ReadBody(db kv.Getter, hash common.Hash, number uint64) (*types.Body, types.UnsafeTxNum, uint32) {
 	data := ReadStorageBodyRLP(db, hash, number)
 	if len(data) == 0 {
 		return nil, 0, 0
@@ -694,7 +694,7 @@ func ReadBody(db kv.Getter, hash common.Hash, number uint64) (*types.Body, uint6
 	if bodyForStorage.TxCount < 2 {
 		panic(fmt.Sprintf("block body hash too few txs amount: %d, %d", number, bodyForStorage.TxCount))
 	}
-	return body, bodyForStorage.BaseTxnID.First(), bodyForStorage.TxCount - 2 // 1 system txn in the beginning of block, and 1 at the end
+	return body, bodyForStorage.BaseUnsafeTxNum.First(), bodyForStorage.TxCount - 2 // 1 system txn in the beginning of block, and 1 at the end
 }
 
 // ReadBlockAccessListBytes reads the RLP-encoded block access list sidecar for a block.
@@ -754,21 +754,21 @@ func WriteRawBodyIfNotExists(db kv.RwTx, hash common.Hash, number uint64, body *
 }
 
 func WriteRawBody(db kv.RwTx, hash common.Hash, number uint64, body *types.RawBody) (ok bool, err error) {
-	baseTxnID, err := db.IncrementSequence(kv.EthTx, uint64(types.TxCountToTxAmount(len(body.Transactions))))
+	baseUnsafeTxNum, err := db.IncrementSequence(kv.EthTx, uint64(types.TxCountToTxAmount(len(body.Transactions))))
 	if err != nil {
 		return false, err
 	}
 	data := types.BodyForStorage{
-		BaseTxnID:   types.BaseTxnID(baseTxnID),
-		TxCount:     types.TxCountToTxAmount(len(body.Transactions)), /*system txs*/
-		Uncles:      body.Uncles,
-		Withdrawals: body.Withdrawals,
+		BaseUnsafeTxNum: types.UnsafeTxNum(baseUnsafeTxNum),
+		TxCount:         types.TxCountToTxAmount(len(body.Transactions)), /*system txs*/
+		Uncles:          body.Uncles,
+		Withdrawals:     body.Withdrawals,
 	}
 	// The transactions go in before the body record. A body names the rows it
 	// owns, so a reader that sees the body without them is served a block short
 	// of its transactions - and the insertion overlay is read while it is being
 	// written, where the order of the two writes is observable.
-	if err = WriteRawTransactions(db, body.Transactions, data.BaseTxnID); err != nil {
+	if err = WriteRawTransactions(db, body.Transactions, data.BaseUnsafeTxNum); err != nil {
 		return false, fmt.Errorf("WriteRawTransactions: %w", err)
 	}
 	if err = WriteBodyForStorage(db, hash, number, &data); err != nil {
@@ -778,18 +778,18 @@ func WriteRawBody(db kv.RwTx, hash common.Hash, number uint64, body *types.RawBo
 }
 
 func WriteBody(db kv.RwTx, hash common.Hash, number uint64, body *types.Body) (err error) {
-	baseTxnID, err := db.IncrementSequence(kv.EthTx, uint64(types.TxCountToTxAmount(len(body.Transactions))))
+	baseUnsafeTxNum, err := db.IncrementSequence(kv.EthTx, uint64(types.TxCountToTxAmount(len(body.Transactions))))
 	if err != nil {
 		return err
 	}
 	data := types.BodyForStorage{
-		BaseTxnID:   types.BaseTxnID(baseTxnID),
-		TxCount:     types.TxCountToTxAmount(len(body.Transactions)),
-		Uncles:      body.Uncles,
-		Withdrawals: body.Withdrawals,
+		BaseUnsafeTxNum: types.UnsafeTxNum(baseUnsafeTxNum),
+		TxCount:         types.TxCountToTxAmount(len(body.Transactions)),
+		Uncles:          body.Uncles,
+		Withdrawals:     body.Withdrawals,
 	}
 	// See WriteRawBody: the rows go in before the body that names them.
-	if err = WriteTransactions(db, body.Transactions, data.BaseTxnID); err != nil {
+	if err = WriteTransactions(db, body.Transactions, data.BaseUnsafeTxNum); err != nil {
 		return fmt.Errorf("failed to WriteTransactions: %w", err)
 	}
 	if err = WriteBodyForStorage(db, hash, number, &data); err != nil {
@@ -842,8 +842,8 @@ func DeleteBadBlock(db kv.RwTx, hash common.Hash, number uint64) error {
 
 func deleteTxs(db kv.RwTx, b types.BodyOnlyTxn) error {
 	txIDBytes := make([]byte, 8)
-	for txID := b.BaseTxnID.U64(); txID <= b.BaseTxnID.LastSystemTx(b.TxCount); txID++ {
-		binary.BigEndian.PutUint64(txIDBytes, txID)
+	for id := b.BaseUnsafeTxNum; id <= b.BaseUnsafeTxNum.LastSystemTx(b.TxCount); id++ {
+		binary.BigEndian.PutUint64(txIDBytes, id.U64())
 		if err := db.Delete(kv.EthTx, txIDBytes); err != nil {
 			return err
 		}
@@ -1147,18 +1147,18 @@ func TruncateCanonicalChain(db kv.RwTx, from uint64) error {
 // does NOT change sequences of kv.EthTx - whoever removes the blocks owns the
 // anchor, because only they know where the surviving chain ends
 // doesn't delete Receipts, Senders, Canonical markers, TotalDifficulty
-// FirstFreeTxnID returns the first identifier no body in the db holds: one past
-// the top of the highest span any of them carries. It is the only bound on
+// FirstFreeUnsafeTxNum returns the first number no body in the db holds: one
+// past the top of the highest span any of them carries. It is the only bound on
 // kv.EthTx that holds whatever the canonical chain now counts, since a span
 // follows the order its body was written and not its height.
-func FirstFreeTxnID(ctx context.Context, tx kv.Tx) (uint64, error) {
-	var free uint64
+func FirstFreeUnsafeTxNum(ctx context.Context, tx kv.Tx) (types.UnsafeTxNum, error) {
+	var free types.UnsafeTxNum
 	err := tx.ForEach(kv.BlockBody, nil, func(_, v []byte) error {
 		var b types.BodyOnlyTxn
 		if err := b.DecodeRLPBytes(v); err != nil {
 			return err
 		}
-		if end := b.BaseTxnID.LastSystemTx(b.TxCount) + 1; end > free {
+		if end := b.BaseUnsafeTxNum.LastSystemTx(b.TxCount) + 1; end > free {
 			free = end
 		}
 		return ctx.Err()
@@ -1177,7 +1177,7 @@ func FirstFreeTxnID(ctx context.Context, tx kv.Tx) (uint64, error) {
 // the head's. Bounding by the head would drop that body's rows and then hand
 // the same identifiers to the next block written.
 func TruncateEthTxToSurvivingBodies(ctx context.Context, tx kv.RwTx) error {
-	free, err := FirstFreeTxnID(ctx, tx)
+	free, err := FirstFreeUnsafeTxNum(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -1189,12 +1189,12 @@ func TruncateEthTxToSurvivingBodies(ctx context.Context, tx kv.RwTx) error {
 	defer c.Close()
 
 	seekKey := make([]byte, 8)
-	binary.BigEndian.PutUint64(seekKey, free)
+	binary.BigEndian.PutUint64(seekKey, free.U64())
 	for k, _, err := c.Seek(seekKey); k != nil; k, _, err = c.Next() {
 		if err != nil {
 			return err
 		}
-		if len(k) < 8 || binary.BigEndian.Uint64(k) < free {
+		if len(k) < 8 || binary.BigEndian.Uint64(k) < free.U64() {
 			continue
 		}
 		if err := c.DeleteCurrent(); err != nil {
@@ -1204,7 +1204,7 @@ func TruncateEthTxToSurvivingBodies(ctx context.Context, tx kv.RwTx) error {
 			return err
 		}
 	}
-	return tx.ResetSequence(kv.EthTx, free)
+	return tx.ResetSequence(kv.EthTx, free.U64())
 }
 
 func TruncateBlocks(ctx context.Context, tx kv.RwTx, blockFrom uint64) error {

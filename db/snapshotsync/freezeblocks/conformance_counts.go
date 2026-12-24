@@ -34,7 +34,7 @@ var ErrCountsDisagreeWithName = errors.New("snapshot entry counts disagree with 
 var ErrAccessorDisagreesWithPrimary = errors.New("accessor does not belong to the primary it sits beside")
 
 // systemTxnsPerBlock is how many of a block's transaction-file entries are
-// system txns, which are stored as empty words. BaseTxnID is the first and
+// system txns, which are stored as empty words. UnsafeTxNum is the first and
 // LastSystemTx the last, so a clean range holds this many per block whatever
 // its real transactions are.
 const systemTxnsPerBlock = 2

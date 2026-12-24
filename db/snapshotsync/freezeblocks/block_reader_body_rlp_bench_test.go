@@ -83,10 +83,10 @@ func newBodyRlpFrozenFixture(t testing.TB, body *types.Body, wrapped bool) bodyR
 	createTestSegmentFile(t, 1, 2, snaptype2.Enums.Headers, dirs.Snap, ver, logger)
 	createTestBodySegmentWithBody(t, 1, 2, dirs.Snap, ver, func(uint64) *types.BodyForStorage {
 		return &types.BodyForStorage{
-			BaseTxnID:   0,
-			TxCount:     types.TxCountToTxAmount(len(body.Transactions)),
-			Uncles:      body.Uncles,
-			Withdrawals: body.Withdrawals,
+			BaseUnsafeTxNum: 0,
+			TxCount:         types.TxCountToTxAmount(len(body.Transactions)),
+			Uncles:          body.Uncles,
+			Withdrawals:     body.Withdrawals,
 		}
 	}, logger)
 	switch {

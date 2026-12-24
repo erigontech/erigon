@@ -692,8 +692,18 @@ type RawBody struct {
 	Withdrawals  []*Withdrawal
 }
 
-// BaseTxnID represents internal auto-incremented transaction number in block, may be different across the nodes
-// e.g. block has 3 transactions, then txAmount = 3+2/*systemTx*/ = 5 therefore:
+// UnsafeTxNum is the number a transaction is given when its body is written,
+// before the chain has said whether that body is canonical. The table's
+// sequence hands it out once and only ever rises, so it is the transaction's
+// name for as long as its body exists, canonical or not.
+//
+// It is not a position in the canonical count and must not be used as one. The
+// canonical coordinate for the same transaction is its txNum, a different
+// number: the two differ by every span the chain has stopped counting. Reach
+// for U64 only where the number leaves this space, such as a key encoding.
+//
+// A block of 3 transactions takes an amount of 3+2 system transactions, so
+// relative to its base:
 //
 //	0 - base tx/systemBegin
 //	1 - tx0
@@ -702,30 +712,31 @@ type RawBody struct {
 //	4 - systemEnd
 //
 //	System transactions are used to write history of state changes done by consensus (not by eth-transactions) - for example "miner rewards"
-type BaseTxnID uint64
+type UnsafeTxNum uint64
 
 // TxCountToTxAmount converts number of transactions in block to TxAmount
 func TxCountToTxAmount(txsLen int) uint32 {
 	return uint32(txsLen + 2)
 }
 
-func (b BaseTxnID) U64() uint64 { return uint64(b) }
+func (b UnsafeTxNum) U64() uint64 { return uint64(b) }
 
-func (b BaseTxnID) Bytes() []byte { return hexutil.EncodeTs(uint64(b)) }
+func (b UnsafeTxNum) Bytes() []byte { return hexutil.EncodeTs(uint64(b)) }
 
-// First non-system txn number in block
-// as if baseTxnID is first original transaction in block
-func (b BaseTxnID) First() uint64 { return uint64(b + 1) }
+// First non-system txn in block, as if the base is its first original
+// transaction.
+func (b UnsafeTxNum) First() UnsafeTxNum { return b + 1 }
 
-// At returns txn number at block position `ti`.
-func (b BaseTxnID) At(ti int) uint64 { return b.First() + uint64(ti) }
+// At returns the txn at block position `ti`.
+func (b UnsafeTxNum) At(ti int) UnsafeTxNum { return b.First() + UnsafeTxNum(ti) }
 
-// FirstSystemTx returns first system txn number in block
-func (b BaseTxnID) FirstSystemTx() BaseTxnID { return b }
+// FirstSystemTx returns first system txn in block
+func (b UnsafeTxNum) FirstSystemTx() UnsafeTxNum { return b }
 
-// LastSystemTx returns last system txn number in block. result+1 will be baseID of next block a.k.a. beginning system txn number
+// LastSystemTx returns last system txn in block. result+1 is the base of the
+// next block a.k.a. its beginning system txn.
 // Supposed that txAmount includes 2 system txns.
-func (b BaseTxnID) LastSystemTx(txAmount uint32) uint64 { return b.U64() + uint64(txAmount) - 1 }
+func (b UnsafeTxNum) LastSystemTx(txAmount uint32) UnsafeTxNum { return b + UnsafeTxNum(txAmount) - 1 }
 
 // BodyOnlyTxn txn-related part of BodyForStorage
 // 50% of BodyForStorage spent on withdrawal
@@ -734,8 +745,8 @@ func (b BaseTxnID) LastSystemTx(txAmount uint32) uint64 { return b.U64() + uint6
 //
 // decode from bytes with `DecodeRLPBytes`, not `rlp.DecodeBytes`
 type BodyOnlyTxn struct {
-	BaseTxnID BaseTxnID
-	TxCount   uint32
+	BaseUnsafeTxNum UnsafeTxNum
+	TxCount         uint32
 }
 
 func (b *BodyOnlyTxn) DecodeRLP(s *rlp.Stream) error {
@@ -744,15 +755,15 @@ func (b *BodyOnlyTxn) DecodeRLP(s *rlp.Stream) error {
 	if err != nil {
 		return err
 	}
-	baseTxnID, err := s.Uint64()
+	baseUnsafeTxNum, err := s.Uint64()
 	if err != nil {
-		return fmt.Errorf("read BaseTxnID: %w", err)
+		return fmt.Errorf("read BaseUnsafeTxNum: %w", err)
 	}
 	txCount, err := s.Uint32()
 	if err != nil {
 		return fmt.Errorf("read TxCount: %w", err)
 	}
-	b.BaseTxnID, b.TxCount = BaseTxnID(baseTxnID), txCount
+	b.BaseUnsafeTxNum, b.TxCount = UnsafeTxNum(baseUnsafeTxNum), txCount
 	return nil
 }
 
@@ -766,10 +777,10 @@ func (b *BodyOnlyTxn) DecodeRLPBytes(buf []byte) error {
 }
 
 type BodyForStorage struct {
-	BaseTxnID   BaseTxnID
-	TxCount     uint32
-	Uncles      []*Header
-	Withdrawals []*Withdrawal
+	BaseUnsafeTxNum UnsafeTxNum
+	TxCount         uint32
+	Uncles          []*Header
+	Withdrawals     []*Withdrawal
 }
 
 // Alternative representation of the Block.
@@ -956,7 +967,7 @@ func (rb *RawBody) DecodeRLP(s *rlp.Stream) error {
 }
 
 func (bfs BodyForStorage) payloadSize() (payloadSize, unclesLen, withdrawalsLen int) {
-	payloadSize += rlp.U64Len(bfs.BaseTxnID.U64())
+	payloadSize += rlp.U64Len(bfs.BaseUnsafeTxNum.U64())
 	payloadSize += rlp.U64Len(uint64(bfs.TxCount))
 
 	// size of Uncles
@@ -983,7 +994,7 @@ func (bfs BodyForStorage) EncodeRLP(w io.Writer) error {
 	}
 
 	// encode BaseTxId
-	if err := rlp.Encode(w, bfs.BaseTxnID); err != nil {
+	if err := rlp.Encode(w, bfs.BaseUnsafeTxNum); err != nil {
 		return err
 	}
 
@@ -1013,15 +1024,15 @@ func (bfs *BodyForStorage) DecodeRLP(s *rlp.Stream) error {
 		return err
 	}
 
-	baseTxnID, err := s.Uint64()
+	baseUnsafeTxNum, err := s.Uint64()
 	if err != nil {
-		return fmt.Errorf("read BaseTxnID: %w", err)
+		return fmt.Errorf("read BaseUnsafeTxNum: %w", err)
 	}
 	txCount, err := s.Uint32()
 	if err != nil {
 		return fmt.Errorf("read TxCount: %w", err)
 	}
-	bfs.BaseTxnID, bfs.TxCount = BaseTxnID(baseTxnID), txCount
+	bfs.BaseUnsafeTxNum, bfs.TxCount = UnsafeTxNum(baseUnsafeTxNum), txCount
 	if err := decodeUncles(&bfs.Uncles, s); err != nil {
 		return err
 	}
@@ -1750,21 +1761,21 @@ func (b *Block) Hash() common.Hash { return b.header.Hash() }
 
 type Blocks []*Block
 
-func DecodeOnlyTxMetadataFromBody(payload []byte) (baseTxnID BaseTxnID, txCount uint32, err error) {
+func DecodeOnlyTxMetadataFromBody(payload []byte) (baseUnsafeTxNum UnsafeTxNum, txCount uint32, err error) {
 	pos, _, err := rlp.ParseList(payload, 0)
 	if err != nil {
-		return baseTxnID, txCount, err
+		return baseUnsafeTxNum, txCount, err
 	}
 	var btID uint64
 	pos, btID, err = rlp.ParseU64(payload, pos)
 	if err != nil {
-		return baseTxnID, txCount, err
+		return baseUnsafeTxNum, txCount, err
 	}
-	baseTxnID = BaseTxnID(btID)
+	baseUnsafeTxNum = UnsafeTxNum(btID)
 
 	_, txCount, err = rlp.ParseU32(payload, pos)
 	if err != nil {
-		return baseTxnID, txCount, err
+		return baseUnsafeTxNum, txCount, err
 	}
 	return
 }

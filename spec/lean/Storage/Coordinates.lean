@@ -66,7 +66,20 @@
 
 namespace Storage
 
+/-- The dense counter over the canonical chain's transactions. It is a running
+    count, so it closes every hole an orphaned body leaves. -/
 abbrev TxNum := Nat
+
+/-- The identifier a transaction is handed when its body is written, before the
+    chain has said whether that body is canonical. It only ever rises and is
+    never reused.
+
+    It is not a position in the canonical count and must not be used as one. The
+    canonical coordinate for the same transaction is its `TxNum`, which is a
+    different number: the two differ by every span the chain has stopped
+    counting. -/
+abbrev UnsafeTxNum := Nat
+
 abbrev Step := Nat
 
 /-- Coverage is an **exclusive** upper bound: end `e` covers `[0, e)`. -/
@@ -683,26 +696,26 @@ theorem alignment_must_not_gate_the_offer
     which rows are its. That is why the counters can disagree without anything
     leaking - a prune walks every body at a height, canonical or not. -/
 
-/-- The identifier range a body was given: `base` is its first internal
-    transaction identifier and `count` the number it takes, the two system
-    identifiers a block brackets its transactions with included. Nat rather than
-    a named abbreviation because `omega` cannot see through one. -/
+/-- The `UnsafeTxNum` range a body was given: `base` is its first internal
+    identifier and `count` the number it takes, the two system identifiers a
+    block brackets its transactions with included. Nat rather than a named
+    abbreviation because `omega` cannot see through one. -/
 structure Assigned where
   base : Nat
   count : Nat
 
 /-- One past the last identifier a body uses - the assignment point it leaves. -/
-def anchorAfter (x : Assigned) : Nat := x.base + x.count
+def anchorAfter (x : Assigned) : UnsafeTxNum := x.base + x.count
 
 /-- The identifier a transaction at position `p` of a block is given. -/
-def idOf (x : Assigned) (p : Nat) : Nat := x.base + 1 + p
+def idOf (x : Assigned) (p : Nat) : UnsafeTxNum := x.base + 1 + p
 
 /-- Whether an identifier is one the body was given. -/
-def assignedTo (x : Assigned) (i : Nat) : Bool := decide (x.base ≤ i ∧ i < x.base + x.count)
+def assignedTo (x : Assigned) (i : UnsafeTxNum) : Bool := decide (x.base ≤ i ∧ i < x.base + x.count)
 
 /-- The dense counter: it counts the canonical chain's transactions and knows
     nothing of what an orphan took. -/
-def denseEnd : List Assigned → Nat
+def denseEnd : List Assigned → TxNum
   | [] => 0
   | x :: xs => x.count + denseEnd xs
 
@@ -718,12 +731,14 @@ theorem a_dense_bound_is_short_by_the_orphaned_span
     (horphan : orphan.base = anchorAfter genesis)
     (hsurviving : surviving.base = anchorAfter orphan) :
     anchorAfter surviving = denseEnd [genesis, surviving] + orphan.count := by
-  simp only [anchorAfter, denseEnd] at horphan hsurviving ⊢
+  have horphan' : orphan.base = genesis.base + genesis.count := horphan
+  have hsurviving' : surviving.base = orphan.base + orphan.count := hsurviving
+  show surviving.base + surviving.count = genesis.count + (surviving.count + 0) + orphan.count
   omega
 
 /-- The set-up seeding of the assignment point. It answers from the files, and
     runs only while the db's blocks stop below them. -/
-def seedFromFiles (progress filesBlockEnd filesAnchor current : Nat) : Nat :=
+def seedFromFiles (progress filesBlockEnd : Nat) (filesAnchor current : UnsafeTxNum) : UnsafeTxNum :=
   if progress < filesBlockEnd then filesAnchor else current
 
 /-- **The set-up seeding is the only thing that makes the counters agree, and it
@@ -775,7 +790,7 @@ theorem walking_past_a_hole_reads_another_block
 /-- The dump's re-basing: each body is opened on a running count of the
     transactions written before it, and the span it carried in the db is
     discarded. -/
-def rebase (at0 : Nat) : List Assigned → List Assigned
+def rebase (at0 : UnsafeTxNum) : List Assigned → List Assigned
   | [] => []
   | x :: xs => { base := at0, count := x.count } :: rebase (at0 + x.count) xs
 
@@ -789,7 +804,7 @@ theorem rebase_opens_each_body_where_the_last_ended (at0 : Nat) (x : Assigned) (
   simp [rebase, anchorAfter]
 
 /-- The first identifier no body in a set holds. -/
-def freeAbove : List Assigned → Nat
+def freeAbove : List Assigned → UnsafeTxNum
   | [] => 0
   | x :: xs => max (anchorAfter x) (freeAbove xs)
 
@@ -804,7 +819,8 @@ theorem a_head_bound_falls_under_a_later_survivor
     (hholds : 0 < survivor.count)
     (hlate : anchorAfter head ≤ survivor.base) :
     anchorAfter head < anchorAfter survivor := by
-  simp only [anchorAfter] at *
+  have hlate' : head.base + head.count ≤ survivor.base := hlate
+  show head.base + head.count < survivor.base + survivor.count
   omega
 
 /-- **The bound taken over the survivors clears all of them.** -/
@@ -814,10 +830,10 @@ theorem the_surviving_bound_clears_every_span (xs : List Assigned) :
   induction xs with
   | nil => cases hx
   | cons y ys ih =>
-    simp only [freeAbove]
+    show anchorAfter x ≤ max (anchorAfter y) (freeAbove ys)
     cases List.mem_cons.mp hx with
-    | inl h => subst h; omega
-    | inr h => have := ih h; omega
+    | inl h => subst h; exact Nat.le_max_left _ _
+    | inr h => exact Nat.le_trans (ih h) (Nat.le_max_right _ _)
 
 /-- What a reader of a half-written block can see. -/
 structure Published where

@@ -33,7 +33,7 @@ type GenericTracer interface {
 	Found() bool
 }
 
-func (api *OtterscanAPIImpl) genericTracer(tx kv.TemporalTx, ctx context.Context, blockNum, txnID uint64, txIndex int, chainConfig *chain.Config, tracer GenericTracer) error {
+func (api *OtterscanAPIImpl) genericTracer(tx kv.TemporalTx, ctx context.Context, blockNum, txNum uint64, txIndex int, chainConfig *chain.Config, tracer GenericTracer) error {
 	if err := api.checkPruneBlocks(ctx, tx, blockNum); err != nil {
 		return err
 	}
@@ -59,7 +59,7 @@ func (api *OtterscanAPIImpl) genericTracer(tx kv.TemporalTx, ctx context.Context
 	if !ok {
 		return fmt.Errorf("txn not found at block %d, index %d", blockNum, txIndex)
 	}
-	err = executor.ExecTxn(txnID, txIndex, txn)
+	err = executor.ExecTxn(txNum, txIndex, txn)
 	if err != nil {
 		return err
 	}

@@ -52,7 +52,7 @@ var _ = traced.Coordinates_walking_past_a_hole_reads_another_block
 var _ = AppendCanonicalTxNums
 
 // Coordinates.a_head_bound_falls_under_a_later_survivor, Coordinates.freeAbove, Coordinates.the_surviving_bound_clears_every_span
-var _ = FirstFreeTxnID
+var _ = FirstFreeUnsafeTxNum
 
 // Coordinates.assignedTo, Coordinates.walking_past_a_hole_reads_another_block
 var _ = ForEachStoredTxn

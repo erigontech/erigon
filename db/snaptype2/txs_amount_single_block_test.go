@@ -59,8 +59,8 @@ func writeBodiesSegment(t *testing.T, path string, bodies []*types.BodyForStorag
 func TestTxsAmountForSingleBlockSegment(t *testing.T) {
 	t.Parallel()
 
-	const base = types.BaseTxnID(135267735)
-	one := &types.BodyForStorage{BaseTxnID: base, TxCount: 3}
+	const base = types.UnsafeTxNum(135267735)
+	one := &types.BodyForStorage{BaseUnsafeTxNum: base, TxCount: 3}
 	bodies := []*types.BodyForStorage{one}
 	dec := writeBodiesSegment(t, filepath.Join(t.TempDir(), "v1.1-test-bodies.seg"), bodies)
 
@@ -68,7 +68,7 @@ func TestTxsAmountForSingleBlockSegment(t *testing.T) {
 	gotBase, gotCount, err := TxsAmountBasedOnBodiesSnapshots(dec, uint64(len(bodies))-1)
 	require.NoError(t, err, "a one-block range is what an unwind boundary produces; it must not read as a negative count")
 	require.Equal(t, base, gotBase)
-	require.Equal(t, int(one.BaseTxnID.LastSystemTx(one.TxCount)+1-base.U64()), gotCount,
+	require.Equal(t, int(one.BaseUnsafeTxNum.LastSystemTx(one.TxCount).U64()+1-base.U64()), gotCount,
 		"the count must cover the block's own transactions plus its system txn")
 }
 
@@ -81,8 +81,8 @@ func TestTxsAmountForSingleBlockSegment(t *testing.T) {
 func TestTxsAmountOverCountsAGapByItsWidth(t *testing.T) {
 	t.Parallel()
 
-	first := &types.BodyForStorage{BaseTxnID: types.BaseTxnID(100), TxCount: 4}
-	second := &types.BodyForStorage{BaseTxnID: types.BaseTxnID(107), TxCount: 4}
+	first := &types.BodyForStorage{BaseUnsafeTxNum: types.UnsafeTxNum(100), TxCount: 4}
+	second := &types.BodyForStorage{BaseUnsafeTxNum: types.UnsafeTxNum(107), TxCount: 4}
 	bodies := []*types.BodyForStorage{first, second}
 	dec := writeBodiesSegment(t, filepath.Join(t.TempDir(), "v1.1-gap-bodies.seg"), bodies)
 
@@ -90,7 +90,7 @@ func TestTxsAmountOverCountsAGapByItsWidth(t *testing.T) {
 	require.NoError(t, err)
 
 	present := int(first.TxCount + second.TxCount)
-	gap := int(second.BaseTxnID.U64() - (first.BaseTxnID.LastSystemTx(first.TxCount) + 1))
+	gap := int(second.BaseUnsafeTxNum.U64() - (first.BaseUnsafeTxNum.LastSystemTx(first.TxCount).U64() + 1))
 	require.Equal(t, present+gap, gotCount,
 		"the derived count exceeds the transactions present by the width of the hole")
 	require.Greater(t, gotCount, present)

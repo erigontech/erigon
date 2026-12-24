@@ -28,7 +28,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -156,7 +155,7 @@ func blobTxn(nonce uint64) types.Transaction {
 	}
 }
 
-func storeNoGapsChain(t *testing.T, blocks, txnsPerBlock int, newTxn func(nonce uint64) types.Transaction, wrapped bool) (kv.RwDB, []common.Hash, []types.BaseTxnID) {
+func storeNoGapsChain(t *testing.T, blocks, txnsPerBlock int, newTxn func(nonce uint64) types.Transaction, wrapped bool) (kv.RwDB, []common.Hash, []types.UnsafeTxNum) {
 	t.Helper()
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -166,7 +165,7 @@ func storeNoGapsChain(t *testing.T, blocks, txnsPerBlock int, newTxn func(nonce 
 	require.NoError(t, err)
 	defer tx.Rollback()
 	hashes := make([]common.Hash, blocks+1)
-	bases := make([]types.BaseTxnID, blocks+1)
+	bases := make([]types.UnsafeTxNum, blocks+1)
 	var nonce uint64
 	for n := 1; n <= blocks; n++ {
 		txns := make(types.Transactions, txnsPerBlock)
@@ -194,7 +193,7 @@ func storeNoGapsChain(t *testing.T, blocks, txnsPerBlock int, newTxn func(nonce 
 		require.NoError(t, rawdb.WriteSenders(tx, hashes[n], uint64(n), senders))
 		body, err := rawdb.ReadBodyForStorageByKey(tx, dbutils.BlockBodyKey(uint64(n), hashes[n]))
 		require.NoError(t, err)
-		bases[n] = body.BaseTxnID
+		bases[n] = body.BaseUnsafeTxNum
 	}
 	require.NoError(t, stages.SaveStageProgress(tx, stages.Headers, uint64(blocks)))
 	require.NoError(t, tx.Commit())
@@ -226,56 +225,56 @@ func TestNoGapsInCanonicalHeadersAcceptsMatchingBodies(t *testing.T) {
 	}
 }
 
-func copyTxnRow(tx kv.RwTx, from, to uint64) error {
-	v, err := tx.GetOne(kv.EthTx, hexutil.EncodeTs(from))
+func copyTxnRow(tx kv.RwTx, from, to types.UnsafeTxNum) error {
+	v, err := tx.GetOne(kv.EthTx, from.Bytes())
 	if err != nil {
 		return err
 	}
-	return tx.Put(kv.EthTx, hexutil.EncodeTs(to), bytes.Clone(v))
+	return tx.Put(kv.EthTx, to.Bytes(), bytes.Clone(v))
 }
 
 func TestNoGapsInCanonicalHeadersReportsBlockProblems(t *testing.T) {
 	for name, tc := range map[string]struct {
-		damage func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error
+		damage func(tx kv.RwTx, hashes []common.Hash, bases []types.UnsafeTxNum) error
 		want   string
 	}{
-		"missing row": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
-			return tx.Delete(kv.EthTx, hexutil.EncodeTs(bases[2].At(1)))
+		"missing row": {func(tx kv.RwTx, _ []common.Hash, bases []types.UnsafeTxNum) error {
+			return tx.Delete(kv.EthTx, bases[2].At(1).Bytes())
 		}, "block 2: txn 7 not found"},
-		"row in the first system slot": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
-			return copyTxnRow(tx, bases[2].At(0), bases[2].U64())
+		"row in the first system slot": {func(tx kv.RwTx, _ []common.Hash, bases []types.UnsafeTxNum) error {
+			return copyTxnRow(tx, bases[2].At(0), bases[2])
 		}, "block 2: txn 5 is in a system txn slot"},
-		"row in the last system slot": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
+		"row in the last system slot": {func(tx kv.RwTx, _ []common.Hash, bases []types.UnsafeTxNum) error {
 			return copyTxnRow(tx, bases[2].At(2), bases[2].At(3))
 		}, "block 2: txn 9 is in a system txn slot"},
-		"other txn in place": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
+		"other txn in place": {func(tx kv.RwTx, _ []common.Hash, bases []types.UnsafeTxNum) error {
 			return copyTxnRow(tx, bases[1].At(0), bases[2].At(0))
 		}, "block 2: body txns do not match header TxHash"},
-		"undecodable txn": {func(tx kv.RwTx, _ []common.Hash, bases []types.BaseTxnID) error {
-			return tx.Put(kv.EthTx, hexutil.EncodeTs(bases[2].At(0)), []byte{0xff})
+		"undecodable txn": {func(tx kv.RwTx, _ []common.Hash, bases []types.UnsafeTxNum) error {
+			return tx.Put(kv.EthTx, bases[2].At(0).Bytes(), []byte{0xff})
 		}, "block 2: txn 6: "},
-		"txn count beyond the table": {func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error {
-			return rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseTxnID: bases[2], TxCount: math.MaxUint32})
+		"txn count beyond the table": {func(tx kv.RwTx, hashes []common.Hash, bases []types.UnsafeTxNum) error {
+			return rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseUnsafeTxNum: bases[2], TxCount: math.MaxUint32})
 		}, "block 2: txn 9 not found"},
-		"txn count 1": {func(tx kv.RwTx, hashes []common.Hash, bases []types.BaseTxnID) error {
-			return rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseTxnID: bases[2], TxCount: 1})
+		"txn count 1": {func(tx kv.RwTx, hashes []common.Hash, bases []types.UnsafeTxNum) error {
+			return rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseUnsafeTxNum: bases[2], TxCount: 1})
 		}, "block 2: body txn count 1 is below the 2 system txns"},
-		"short sender list": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
+		"short sender list": {func(tx kv.RwTx, hashes []common.Hash, _ []types.UnsafeTxNum) error {
 			return rawdb.WriteSenders(tx, hashes[2], 2, []common.Address{{1}})
 		}, "block 2: 20 sender bytes for 3 txns"},
-		"truncated sender row": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
+		"truncated sender row": {func(tx kv.RwTx, hashes []common.Hash, _ []types.UnsafeTxNum) error {
 			return tx.Put(kv.Senders, dbutils.BlockBodyKey(2, hashes[2]), make([]byte, 3*length.Addr+1))
 		}, "block 2: 61 sender bytes for 3 txns"},
-		"missing header": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
+		"missing header": {func(tx kv.RwTx, hashes []common.Hash, _ []types.UnsafeTxNum) error {
 			return tx.Delete(kv.Headers, dbutils.HeaderKey(2, hashes[2]))
 		}, "block 2: header not found"},
-		"undecodable header": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
+		"undecodable header": {func(tx kv.RwTx, hashes []common.Hash, _ []types.UnsafeTxNum) error {
 			return tx.Put(kv.Headers, dbutils.HeaderKey(2, hashes[2]), []byte{0xff})
 		}, "block 2: rlp: "},
-		"missing body": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
+		"missing body": {func(tx kv.RwTx, hashes []common.Hash, _ []types.UnsafeTxNum) error {
 			return tx.Delete(kv.BlockBody, dbutils.BlockBodyKey(2, hashes[2]))
 		}, "block 2: body not found"},
-		"undecodable body": {func(tx kv.RwTx, hashes []common.Hash, _ []types.BaseTxnID) error {
+		"undecodable body": {func(tx kv.RwTx, hashes []common.Hash, _ []types.UnsafeTxNum) error {
 			return tx.Put(kv.BlockBody, dbutils.BlockBodyKey(2, hashes[2]), []byte{0xff})
 		}, "block 2: rlp: "},
 	} {
@@ -298,11 +297,11 @@ func TestNoGapsInCanonicalHeadersReportsBlockProblems(t *testing.T) {
 	}
 }
 
-func TestNoGapsInCanonicalHeadersReportsTxnIDOverflow(t *testing.T) {
-	for _, base := range []types.BaseTxnID{math.MaxUint64 - 1, math.MaxUint64} {
+func TestNoGapsInCanonicalHeadersReportsUnsafeTxNumOverflow(t *testing.T) {
+	for _, base := range []types.UnsafeTxNum{math.MaxUint64 - 1, math.MaxUint64} {
 		db, hashes, _ := storeNoGapsChain(t, 3, 0, legacyTxn, false)
 		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-			return rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseTxnID: base, TxCount: 3})
+			return rawdb.WriteBodyForStorage(tx, hashes[2], 2, &types.BodyForStorage{BaseUnsafeTxNum: base, TxCount: 3})
 		}))
 		require.ErrorContains(t, NoGapsInCanonicalHeaders(t.Context(), db, dbCanonicalBlocks{}, true), "not found")
 	}

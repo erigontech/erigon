@@ -1134,7 +1134,7 @@ func (api *BaseAPI) hasEarlyTransaction(ctx context.Context, tx kv.Tx, limit uin
 // a reorg inflates the total, as does a genesis position past zero. Only the body of a
 // block confirms that it holds one of the transactions the count records.
 func earlyUserTxns(body *types.BodyForStorage, blockNum uint64) int64 {
-	return int64(body.BaseTxnID.U64()) + int64(body.TxCount) - int64(systemTxsPerBlock*(blockNum+1))
+	return int64(body.BaseUnsafeTxNum.U64()) + int64(body.TxCount) - int64(systemTxsPerBlock*(blockNum+1))
 }
 
 // earlyTxnSearch is what a search for a pre-merge user transaction observed. Block data

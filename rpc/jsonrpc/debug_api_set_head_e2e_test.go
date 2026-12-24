@@ -814,8 +814,8 @@ func TestSetHead_E2E_ModeB_WipesOrphanRowsPastTarget(t *testing.T) {
 			copy(hash[8:], "orphan-forward-payload")
 			require.NoError(t, rawdb.WriteHeaderNumber(rwTx, hash, n))
 			require.NoError(t, rawdb.WriteBodyForStorage(rwTx, hash, n, &types.BodyForStorage{
-				BaseTxnID: types.BaseTxnID(n * 16),
-				TxCount:   1,
+				BaseUnsafeTxNum: types.UnsafeTxNum(n * 16),
+				TxCount:         1,
 			}))
 			require.NoError(t, rawdb.WriteTd(rwTx, hash, n, *uint256.NewInt(n * 10)))
 			// Use the standard composite key (num || hash) for Headers / Senders.

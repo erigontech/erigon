@@ -843,8 +843,8 @@ func (r *BlockReader) Header(ctx context.Context, tx kv.Getter, hash common.Hash
 
 func (r *BlockReader) BodyWithTransactions(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (body *types.Body, err error) {
 	return readBody(ctx, r, tx, hash, blockHeight, rawdb.ReadBodyWithTransactions,
-		func(body *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.Body, error) {
-			txs, senders, err := r.txsFromSnapshot(baseTxnID, txCount, txnSeg, buf, false)
+		func(body *types.Body, baseUnsafeTxNum types.UnsafeTxNum, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.Body, error) {
+			txs, senders, err := r.txsFromSnapshot(baseUnsafeTxNum, txCount, txnSeg, buf, false)
 			if err != nil || txs == nil {
 				return nil, err
 			}
@@ -889,9 +889,9 @@ func readStoredTxns(ctx context.Context, r *BlockReader, tx kv.Getter, hash comm
 				return fn(stored)
 			})
 		},
-		func(body *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.Body, error) {
+		func(body *types.Body, baseUnsafeTxNum types.UnsafeTxNum, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*types.Body, error) {
 			fn := each(txCount)
-			ok, err := frozenTxns(baseTxnID, txCount, txnSeg, buf, func(_ uint32, _, stored []byte) error {
+			ok, err := frozenTxns(baseUnsafeTxNum, txCount, txnSeg, buf, func(_ uint32, _, stored []byte) error {
 				return fn(stored)
 			})
 			if err != nil || !ok {
@@ -905,7 +905,7 @@ func readStoredTxns(ctx context.Context, r *BlockReader, tx kv.Getter, hash comm
 // block files, where fromFiles reads the txns of the frozen body. It returns nil when neither holds it.
 func readBody[B any](ctx context.Context, r *BlockReader, tx kv.Getter, hash common.Hash, blockHeight uint64,
 	fromDB func(kv.Getter, common.Hash, uint64) (*B, error),
-	fromFiles func(body *types.Body, baseTxnID uint64, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*B, error),
+	fromFiles func(body *types.Body, baseUnsafeTxNum types.UnsafeTxNum, txCount uint32, txnSeg *snapshotsync.VisibleSegment, buf []byte) (*B, error),
 ) (*B, error) {
 	var dbgPrefix string
 	dbgLogs := dbg.Enabled(ctx)
@@ -946,7 +946,7 @@ func readBody[B any](ctx context.Context, r *BlockReader, tx kv.Getter, hash com
 		return fromDB(tx, hash, blockHeight)
 	}
 
-	body, baseTxnID, txCount, buf, err := r.bodyFromSnapshot(blockHeight, seg, nil)
+	body, baseUnsafeTxNum, txCount, buf, err := r.bodyFromSnapshot(blockHeight, seg, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -966,7 +966,7 @@ func readBody[B any](ctx context.Context, r *BlockReader, tx kv.Getter, hash com
 		return nil, nil
 	}
 
-	res, err := fromFiles(body, baseTxnID, txCount, txnSeg, buf)
+	res, err := fromFiles(body, baseUnsafeTxNum, txCount, txnSeg, buf)
 	if err != nil {
 		return nil, err
 	}
@@ -1226,7 +1226,7 @@ func (r *BlockReader) blockWithSenders(ctx context.Context, tx kv.Getter, hash c
 	}
 
 	var b *types.Body
-	var baseTxnId uint64
+	var baseTxnId types.UnsafeTxNum
 	var txCount uint32
 	bodySeg, ok := r.viewSingleFile(tx, snaptype2.Bodies, blockHeight)
 	if !ok {
@@ -1354,7 +1354,7 @@ func (r *BlockReader) headerFromSnapshotByHash(hash common.Hash, sn *snapshotsyn
 	return h, nil
 }
 
-func (r *BlockReader) bodyFromSnapshot(blockHeight uint64, sn *snapshotsync.VisibleSegment, buf []byte) (*types.Body, uint64, uint32, []byte, error) {
+func (r *BlockReader) bodyFromSnapshot(blockHeight uint64, sn *snapshotsync.VisibleSegment, buf []byte) (*types.Body, types.UnsafeTxNum, uint32, []byte, error) {
 	b, buf, err := r.bodyForStorageFromSnapshot(blockHeight, sn, buf)
 	if err != nil {
 		return nil, 0, 0, buf, err
@@ -1369,7 +1369,7 @@ func (r *BlockReader) bodyFromSnapshot(blockHeight uint64, sn *snapshotsync.Visi
 	if b.TxCount >= 2 {
 		txCount = b.TxCount - 2
 	}
-	return body, b.BaseTxnID.First(), txCount, buf, nil // empty txs in the beginning and end of block
+	return body, b.BaseUnsafeTxNum.First(), txCount, buf, nil // empty txs in the beginning and end of block
 }
 
 func (r *BlockReader) bodyForStorageFromSnapshot(blockHeight uint64, sn *snapshotsync.VisibleSegment, buf []byte) (*types.BodyForStorage, []byte, error) {
@@ -1434,7 +1434,7 @@ func BodyForStorageFromSnapshot(blockHeight uint64, sn *snapshotsync.VisibleSegm
 	return b, buf, nil
 }
 
-func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *snapshotsync.VisibleSegment, buf []byte, txnHashes bool) (txs []types.Transaction, senders []common.Address, err error) {
+func (r *BlockReader) txsFromSnapshot(baseUnsafeTxNum types.UnsafeTxNum, txCount uint32, txsSeg *snapshotsync.VisibleSegment, buf []byte, txnHashes bool) (txs []types.Transaction, senders []common.Address, err error) {
 	txs = make([]types.Transaction, txCount)
 	senders = make([]common.Address, txCount)
 	var encodings *types.TxnEncodings
@@ -1442,7 +1442,7 @@ func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *
 		encodings = types.NewTxnEncodings(int(txCount))
 		defer encodings.Release()
 	}
-	ok, err := frozenTxns(baseTxnID, txCount, txsSeg, buf, func(i uint32, sender, txRlp []byte) error {
+	ok, err := frozenTxns(baseUnsafeTxNum, txCount, txsSeg, buf, func(i uint32, sender, txRlp []byte) error {
 		senders[i].SetBytes(sender)
 		var err error
 		if txs[i], err = types.DecodeTransaction(txRlp); err != nil {
@@ -1464,9 +1464,9 @@ func (r *BlockReader) txsFromSnapshot(baseTxnID uint64, txCount uint32, txsSeg *
 }
 
 // frozenTxns calls fn with the sender and the stored encoding of each of txCount frozen txns
-// from baseTxnID; both slices are only valid during the call. ok is false when the segment does
+// from baseUnsafeTxNum; both slices are only valid during the call. ok is false when the segment does
 // not hold them.
-func frozenTxns(baseTxnID uint64, txCount uint32, txsSeg *snapshotsync.VisibleSegment, buf []byte, fn func(i uint32, sender, txn []byte) error) (ok bool, err error) {
+func frozenTxns(baseUnsafeTxNum types.UnsafeTxNum, txCount uint32, txsSeg *snapshotsync.VisibleSegment, buf []byte, fn func(i uint32, sender, txn []byte) error) (ok bool, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			panic(fmt.Errorf("%+v, snapshot: %d-%d, trace: %s", rec, txsSeg.From(), txsSeg.To(), dbg.Stack()))
@@ -1478,13 +1478,13 @@ func frozenTxns(baseTxnID uint64, txCount uint32, txsSeg *snapshotsync.VisibleSe
 	if idxTxnHash == nil {
 		return false, nil
 	}
-	if baseTxnID < idxTxnHash.BaseDataID() {
-		return false, fmt.Errorf(".idx file has wrong baseDataID? %d<%d, %s", baseTxnID, idxTxnHash.BaseDataID(), txsSeg.Src().FileName())
+	if baseUnsafeTxNum.U64() < idxTxnHash.BaseDataID() {
+		return false, fmt.Errorf(".idx file has wrong baseDataID? %d<%d, %s", baseUnsafeTxNum, idxTxnHash.BaseDataID(), txsSeg.Src().FileName())
 	}
 	if txCount == 0 {
 		return true, nil
 	}
-	txnOffset := idxTxnHash.OrdinalLookup(baseTxnID - idxTxnHash.BaseDataID())
+	txnOffset := idxTxnHash.OrdinalLookup(baseUnsafeTxNum.U64() - idxTxnHash.BaseDataID())
 	if txsSeg.Src() == nil {
 		return false, nil
 	}
@@ -1507,10 +1507,10 @@ func frozenTxns(baseTxnID uint64, txCount uint32, txsSeg *snapshotsync.VisibleSe
 
 // txnRlpByID returns the sender and the stored encoding of a frozen transaction, or nils when it is missing.
 // Both alias grown, the buffer after gg.Next.
-func txnRlpByID(txnID uint64, sn *snapshotsync.VisibleSegment, buf []byte) (sender, txnRlp, grown []byte) {
+func txnRlpByID(id types.UnsafeTxNum, sn *snapshotsync.VisibleSegment, buf []byte) (sender, txnRlp, grown []byte) {
 	idxTxnHash := sn.Src().Index(snaptype2.Indexes.TxnHash)
 
-	offset := idxTxnHash.OrdinalLookup(txnID - idxTxnHash.BaseDataID())
+	offset := idxTxnHash.OrdinalLookup(id.U64() - idxTxnHash.BaseDataID())
 	gg := sn.Src().MakeGetter()
 	gg.Reset(offset)
 	if !gg.HasNext() {
@@ -1602,7 +1602,7 @@ func (r *BlockReader) TxnHashByIdxInBlock(ctx context.Context, tx kv.Getter, blo
 				txnRlpBufPool.Put(buf)
 			}
 		}()
-		_, txnRlp, *buf = txnRlpByID(txNum, seg, *buf)
+		_, txnRlp, *buf = txnRlpByID(types.UnsafeTxNum(txNum), seg, *buf)
 	} else {
 		var err error
 		if _, txnRlp, err = r.txnRlpByIdxInBlock(ctx, tx, blockNum, txIdxInBlock, false); err != nil {
@@ -1673,11 +1673,11 @@ func (r *BlockReader) txnRlpByIdxInBlock(ctx context.Context, tx kv.Getter, bloc
 	if !ok {
 		return nil, nil, nil
 	}
-	sender, txnRlp, _ := txnRlpByID(b.BaseTxnID.At(txIdxInBlock), txnSeg, nil)
+	sender, txnRlp, _ := txnRlpByID(b.BaseUnsafeTxNum.At(txIdxInBlock), txnSeg, nil)
 	return sender, txnRlp, nil
 }
 
-// TxnLookup - find blockNumber and txnID by txnHash
+// TxnLookup - find blockNumber and unsafe txNum by txnHash
 func (r *BlockReader) TxnLookup(_ context.Context, tx kv.Tx, txnHash common.Hash) (blockNum uint64, txNum uint64, ok bool, err error) {
 	blockNumPointer, txNumPointer, err := rawdb.ReadTxLookupEntry(tx, txnHash)
 	if err != nil {
@@ -1717,7 +1717,7 @@ func (r *BlockReader) IterateFrozenBodies(tx kv.Getter, f func(blockNum, baseTxN
 				if err := b.DecodeRLPBytes(buf); err != nil {
 					return err
 				}
-				if err := f(blockNum, b.BaseTxnID.U64(), uint64(b.TxCount)); err != nil {
+				if err := f(blockNum, b.BaseUnsafeTxNum.U64(), uint64(b.TxCount)); err != nil {
 					return err
 				}
 				blockNum++
@@ -1734,7 +1734,7 @@ func (r *BlockReader) IntegrityTxnID(ctx context.Context, tx kv.Getter, failFast
 	defer log.Info("[integrity] BlocksTxnID done")
 	view := r.view(tx)
 
-	var expectedFirstTxnID uint64
+	var expectedFirstUnsafeTxNum uint64
 	for i, snb := range view.Bodies() {
 		if i%1000 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -1758,15 +1758,15 @@ func (r *BlockReader) IntegrityTxnID(ctx context.Context, tx kv.Getter, failFast
 		if err != nil {
 			return err
 		}
-		if b.BaseTxnID.U64() != expectedFirstTxnID {
-			err := fmt.Errorf("[integrity] BlocksTxnID: bn=%d, baseID=%d, cnt=%d, expectedFirstTxnID=%d", firstBlockNum, b.BaseTxnID, sn.Src().Count(), expectedFirstTxnID)
+		if b.BaseUnsafeTxNum.U64() != expectedFirstUnsafeTxNum {
+			err := fmt.Errorf("[integrity] BlocksTxnID: bn=%d, baseID=%d, cnt=%d, expectedFirstUnsafeTxNum=%d", firstBlockNum, b.BaseUnsafeTxNum, sn.Src().Count(), expectedFirstUnsafeTxNum)
 			if failFast {
 				return err
 			} else {
 				log.Error(err.Error())
 			}
 		}
-		expectedFirstTxnID += uint64(sn.Src().Count())
+		expectedFirstUnsafeTxNum += uint64(sn.Src().Count())
 	}
 	return nil
 }
@@ -1926,10 +1926,10 @@ func TxBlockIndexFromBlockReader(r dbservices.FullBlockReader) rawdbv3.TxBlockIn
 }
 
 // bodiesTxns returns the first txNum and the txn count of a block in bodies.
-func bodiesTxns(bodies *snapshotsync.VisibleSegment) func(blockNum uint64) (types.BaseTxnID, uint32, error) {
+func bodiesTxns(bodies *snapshotsync.VisibleSegment) func(blockNum uint64) (types.UnsafeTxNum, uint32, error) {
 	var g *seg.Getter
 	var buf []byte
-	return func(blockNum uint64) (types.BaseTxnID, uint32, error) {
+	return func(blockNum uint64) (types.UnsafeTxNum, uint32, error) {
 		index := bodies.Src().Index()
 		if index == nil {
 			return 0, 0, fmt.Errorf("no index for bodies.seg(%d-%d)", bodies.From(), bodies.To())
@@ -1942,11 +1942,11 @@ func bodiesTxns(bodies *snapshotsync.VisibleSegment) func(blockNum uint64) (type
 			return 0, 0, fmt.Errorf("empty block: %d in file bodies.seg(%d-%d)", blockNum, bodies.From(), bodies.To())
 		}
 		buf, _ = g.Next(buf[:0])
-		baseTxnID, txCount, err := types.DecodeOnlyTxMetadataFromBody(buf)
+		baseUnsafeTxNum, txCount, err := types.DecodeOnlyTxMetadataFromBody(buf)
 		if err != nil {
 			return 0, 0, fmt.Errorf("block %d in file bodies.seg(%d-%d): %w", blockNum, bodies.From(), bodies.To(), err)
 		}
-		return baseTxnID, txCount, nil
+		return baseUnsafeTxNum, txCount, nil
 	}
 }
 
@@ -1954,8 +1954,8 @@ func bodiesTxns(bodies *snapshotsync.VisibleSegment) func(blockNum uint64) (type
 func bodiesMaxTxNum(bodies *snapshotsync.VisibleSegment) GetMaxTxNum {
 	txns := bodiesTxns(bodies)
 	return func(blockNum uint64) (uint64, error) {
-		baseTxnID, txCount, err := txns(blockNum)
-		return baseTxnID.U64() + uint64(txCount) - 1, err
+		baseUnsafeTxNum, txCount, err := txns(blockNum)
+		return baseUnsafeTxNum.U64() + uint64(txCount) - 1, err
 	}
 }
 
@@ -1982,7 +1982,7 @@ func (t *txBlockIndexWithBlockReader) MaxTxNum(ctx context.Context, tx kv.Tx, c 
 		if err != nil || b == nil {
 			return 0, false, err
 		}
-		return b.BaseTxnID.U64() + uint64(b.TxCount) - 1, true, nil
+		return b.BaseUnsafeTxNum.U64() + uint64(b.TxCount) - 1, true, nil
 	}
 	frozen, observed := r.FrozenBlocksObserved()
 	if !observed {
@@ -1998,7 +1998,7 @@ func (t *txBlockIndexWithBlockReader) MaxTxNum(ctx context.Context, tx kv.Tx, c 
 	if b == nil {
 		return 0, false, nil
 	}
-	ret := b.BaseTxnID.U64() + uint64(b.TxCount) - 1
+	ret := b.BaseUnsafeTxNum.U64() + uint64(b.TxCount) - 1
 	return ret, true, nil
 }
 
@@ -2036,11 +2036,11 @@ func blockNumInBodies(bodies []*snapshotsync.VisibleSegment, cache *BlockTxNumLo
 		return 0, false, fmt.Errorf("blockNumInBodies: not found block: %d in file (%d-%d), searching for %d", blockNum, seg.From(), seg.To(), txNum)
 	}
 	if i == 0 && blockNum == seg.From() { // Find answers the first block for any txNum before it
-		baseTxnID, _, err := bodiesTxns(seg)(blockNum)
+		baseUnsafeTxNum, _, err := bodiesTxns(seg)(blockNum)
 		if err != nil {
 			return 0, false, err
 		}
-		if txNum < baseTxnID.U64() {
+		if txNum < baseUnsafeTxNum.U64() {
 			return 0, false, nil
 		}
 	}

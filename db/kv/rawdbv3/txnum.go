@@ -526,7 +526,7 @@ func (i *MapTxNum2BlockNumIter) find(txNum uint64) (err error) {
 	if !ok {
 		_lb, _lt, _ := i.txNumsReader.Last(i.tx)
 		_fb, _ft, _ := i.txNumsReader.First(i.tx)
-		return fmt.Errorf("can't find blockNumber by txnID=%d; last in db: (%d-%d, %d-%d)", txNum, _fb, _lb, _ft, _lt)
+		return fmt.Errorf("can't find blockNumber by txNum=%d; last in db: (%d-%d, %d-%d)", txNum, _fb, _lb, _ft, _lt)
 	}
 	if i.minTxNumInBlock, err = i.txNumsReader.MinWithCursor(i.ctx, i.tx, i.cursor, i.blockNum); err != nil {
 		return err

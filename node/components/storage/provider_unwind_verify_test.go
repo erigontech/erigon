@@ -157,7 +157,7 @@ func TestVerifyPostUnwindDBImage_EthTxOrphan(t *testing.T) {
 
 	err = verifyPostUnwindDBImage(ctx, tx, toBlock)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "EthTx last txnID=")
+	require.Contains(t, err.Error(), "EthTx last unsafe txNum=")
 }
 
 func TestVerifyPostUnwindDBImage_StagePastToBlock(t *testing.T) {
@@ -210,8 +210,8 @@ func seedBody(t *testing.T, tx kv.RwTx, blockNum uint64, hashFirstByte byte, bas
 	var hash common.Hash
 	hash[0] = hashFirstByte
 	require.NoError(t, rawdb.WriteBodyForStorage(tx, hash, blockNum, &types.BodyForStorage{
-		BaseTxnID: types.BaseTxnID(base),
-		TxCount:   txCount,
+		BaseUnsafeTxNum: types.UnsafeTxNum(base),
+		TxCount:         txCount,
 	}))
 }
 

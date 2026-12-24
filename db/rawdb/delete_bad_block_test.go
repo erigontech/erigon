@@ -46,7 +46,7 @@ func TestDeleteBadBlockReturnsEveryDeleteError(t *testing.T) {
 	for _, table := range []string{kv.EthTx, kv.Senders, kv.BlockBody, kv.BlockAccessList, kv.Headers, kv.HeaderTD, kv.HeaderNumber} {
 		t.Run(table, func(t *testing.T) {
 			_, tx := mdbxtest.NewTestTx(t)
-			require.NoError(t, rawdb.WriteBodyForStorage(tx, common.Hash{1}, 1, &types.BodyForStorage{BaseTxnID: 1, TxCount: 2}))
+			require.NoError(t, rawdb.WriteBodyForStorage(tx, common.Hash{1}, 1, &types.BodyForStorage{BaseUnsafeTxNum: 1, TxCount: 2}))
 			err := rawdb.DeleteBadBlock(failingDeleteTx{RwTx: tx, table: table}, common.Hash{1}, 1)
 			require.ErrorContains(t, err, "delete failed")
 		})

@@ -66,10 +66,10 @@ func truncBody(t *testing.T, tx kv.Tx, blockNum uint64) *types.BodyForStorage {
 	return body
 }
 
-func truncBodyEnd(t *testing.T, tx kv.Tx, blockNum uint64) uint64 {
+func truncBodyEnd(t *testing.T, tx kv.Tx, blockNum uint64) types.UnsafeTxNum {
 	t.Helper()
 	body := truncBody(t, tx, blockNum)
-	return body.BaseTxnID.LastSystemTx(body.TxCount)
+	return body.BaseUnsafeTxNum.LastSystemTx(body.TxCount)
 }
 
 // Both halves are one job: the rows above the surviving chain go, and the
@@ -91,14 +91,14 @@ func TestTruncateEthTxRestoresTheAssignmentPoint(t *testing.T) {
 
 	got, err := tx.ReadSequence(kv.EthTx)
 	require.NoError(t, err)
-	require.Equal(t, want+1, got,
-		"the sequence must sit on the first identifier no surviving block uses")
+	require.Equal(t, (want + 1).U64(), got,
+		"the sequence must sit on the first number no surviving block uses")
 }
 
 // The drift stated as the thing that goes wrong: a block written after the
 // unwind takes the identifiers the chain leaves free, not ones an unwound span
 // above them.
-func TestABlockWrittenAfterAnUnwindContinuesTheChainsTxnIDs(t *testing.T) {
+func TestABlockWrittenAfterAnUnwindContinuesTheChainsUnsafeTxNums(t *testing.T) {
 	t.Parallel()
 	_, tx := mdbxtest.NewTestTx(t)
 	ctx := context.Background()
@@ -114,8 +114,8 @@ func TestABlockWrittenAfterAnUnwindContinuesTheChainsTxnIDs(t *testing.T) {
 	require.NoError(t, rawdb.TruncateEthTxToSurvivingBodies(ctx, tx))
 	truncSeedBlock(t, tx, 6)
 
-	require.Equal(t, want+1, truncBody(t, tx, 6).BaseTxnID.U64(),
-		"the replacement block continues the surviving chain's identifiers")
+	require.Equal(t, want+1, truncBody(t, tx, 6).BaseUnsafeTxNum,
+		"the replacement block continues the surviving chain's numbers")
 }
 
 // A bound taken from the txNums falls under every row once a body has held
@@ -193,18 +193,18 @@ func TestTruncateEthTxKeepsASurvivingBodyBelowTheTarget(t *testing.T) {
 		truncSeedBlock(t, tx, n)
 	}
 	side := truncSeedSideBlock(t, tx, 3)
-	require.Greater(t, side.BaseTxnID.U64(), truncBodyEnd(t, tx, toBlock),
+	require.Greater(t, side.BaseUnsafeTxNum.U64(), truncBodyEnd(t, tx, toBlock),
 		"the side body must sit above the target's span for this to test anything")
 
 	require.NoError(t, rawdb.TruncateBlocks(ctx, tx, toBlock+1))
 	require.NoError(t, rawdb.TruncateEthTxToSurvivingBodies(ctx, tx))
 
-	txns, err := rawdb.CanonicalTransactions(tx, side.BaseTxnID.First(), 1)
+	txns, err := rawdb.CanonicalTransactions(tx, side.BaseUnsafeTxNum.First(), 1)
 	require.NoError(t, err, "a surviving body keeps its transactions")
 	require.Len(t, txns, 1)
 
 	got, err := tx.ReadSequence(kv.EthTx)
 	require.NoError(t, err)
-	require.Greater(t, got, side.BaseTxnID.LastSystemTx(side.TxCount),
+	require.Greater(t, got, side.BaseUnsafeTxNum.LastSystemTx(side.TxCount),
 		"the next block must not be handed identifiers a surviving body owns")
 }

@@ -60,7 +60,7 @@ func newDisplacedRangeReader(t *testing.T) (*BlockReader, kv.TemporalTx, map[uin
 		if err != nil {
 			return err
 		}
-		return tx.Delete(kv.EthTx, binary.BigEndian.AppendUint64(nil, stored.BaseTxnID.First()))
+		return tx.Delete(kv.EthTx, binary.BigEndian.AppendUint64(nil, stored.BaseUnsafeTxNum.First().U64()))
 	}))
 
 	tx, err := db.BeginTemporalRo(t.Context())

@@ -143,6 +143,7 @@ const (
 	Coordinates_Step                                                                         Rule = "Coordinates.Step"
 	Coordinates_StepCoverage                                                                 Rule = "Coordinates.StepCoverage"
 	Coordinates_TxNum                                                                        Rule = "Coordinates.TxNum"
+	Coordinates_UnsafeTxNum                                                                  Rule = "Coordinates.UnsafeTxNum"
 	Coordinates_a_ceiling_is_not_a_coverage_claim                                            Rule = "Coordinates.a_ceiling_is_not_a_coverage_claim"
 	Coordinates_a_dense_bound_is_short_by_the_orphaned_span                                  Rule = "Coordinates.a_dense_bound_is_short_by_the_orphaned_span"
 	Coordinates_a_derived_range_is_bounded_by_every_source                                   Rule = "Coordinates.a_derived_range_is_bounded_by_every_source"

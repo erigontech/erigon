@@ -385,13 +385,13 @@
   },
   {
     "file": "db/rawdb/accessors_chain.go",
-    "decl": "FirstFreeTxnID",
+    "decl": "FirstFreeUnsafeTxNum",
     "rules": [
       "Coordinates.a_head_bound_falls_under_a_later_survivor",
       "Coordinates.freeAbove",
       "Coordinates.the_surviving_bound_clears_every_span"
     ],
-    "hash": "2281db0448a72ed9",
+    "hash": "a222cae5d45d9bdc",
     "evidence": "exercised"
   },
   {
@@ -401,7 +401,7 @@
       "Coordinates.assignedTo",
       "Coordinates.walking_past_a_hole_reads_another_block"
     ],
-    "hash": "1f7bace1c53424c8",
+    "hash": "fbc62e616378c5fa",
     "evidence": "exercised"
   },
   {
@@ -415,7 +415,7 @@
       "Coordinates.freeAbove",
       "Coordinates.the_surviving_bound_clears_every_span"
     ],
-    "hash": "603c6a38c492213e",
+    "hash": "04cc9b3662691ce3",
     "evidence": "exercised"
   },
   {
@@ -430,7 +430,7 @@
       "Coordinates.rows_before_the_body_is_the_only_safe_order",
       "Coordinates.shortOfItsRows"
     ],
-    "hash": "9e66deffa12869c3",
+    "hash": "fda53b5727ada6dd",
     "evidence": "exercised"
   },
   {
@@ -445,7 +445,7 @@
       "Coordinates.rows_before_the_body_is_the_only_safe_order",
       "Coordinates.shortOfItsRows"
     ],
-    "hash": "1a4c057a3421468c",
+    "hash": "5066c57065d0f18a",
     "evidence": "exercised"
   },
   {
@@ -660,7 +660,7 @@
       "Coordinates.rebase",
       "Coordinates.rebase_opens_each_body_where_the_last_ended"
     ],
-    "hash": "cf85096af0afbdf1",
+    "hash": "4afd850a2582a43f",
     "evidence": "exercised"
   },
   {
@@ -762,7 +762,7 @@
       "Coordinates.rebase",
       "Coordinates.rebase_opens_each_body_where_the_last_ended"
     ],
-    "hash": "991d4a969d8700e4",
+    "hash": "e156914ea72107d5",
     "evidence": "exercised"
   },
   {
@@ -2035,7 +2035,7 @@
       "Coordinates.freeAbove",
       "Coordinates.the_surviving_bound_clears_every_span"
     ],
-    "hash": "88f4f7c7764a166e",
+    "hash": "11c0cd2695966dce",
     "evidence": "exercised"
   },
   {

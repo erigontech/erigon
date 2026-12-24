@@ -45,16 +45,16 @@ func displacedHash(n uint64) common.Hash {
 func seedDisplacedRange(t *testing.T) kv.RwTx {
 	t.Helper()
 	_, tx := mdbxtest.NewTestTx(t)
-	require.NoError(t, rawdb.WriteBodyForStorage(tx, displacedHash(0), 0, &types.BodyForStorage{BaseTxnID: 0, TxCount: 2}))
+	require.NoError(t, rawdb.WriteBodyForStorage(tx, displacedHash(0), 0, &types.BodyForStorage{BaseUnsafeTxNum: 0, TxCount: 2}))
 	require.NoError(t, rawdb.WriteCanonicalHash(tx, displacedHash(0), 0))
 	for n, base := range map[uint64]uint64{1: 2, 2: 5, 3: 8} {
 		require.NoError(t, rawdb.WriteBodyForStorage(tx, displacedHash(n), n, &types.BodyForStorage{
-			BaseTxnID: types.BaseTxnID(base), TxCount: 3,
+			BaseUnsafeTxNum: types.UnsafeTxNum(base), TxCount: 3,
 		}))
 		require.NoError(t, rawdb.WriteCanonicalHash(tx, displacedHash(n), n))
 	}
 	for _, base := range []uint64{2, 8} {
-		require.NoError(t, rawdb.WriteTransactions(tx, []types.Transaction{displacedTxn(base)}, types.BaseTxnID(base)))
+		require.NoError(t, rawdb.WriteTransactions(tx, []types.Transaction{displacedTxn(base)}, types.UnsafeTxNum(base)))
 	}
 	return tx
 }

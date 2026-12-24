@@ -219,7 +219,7 @@ var (
 				}
 				defer bodiesSegment.Close()
 
-				baseTxnID, expectedCount, err := TxsAmountBasedOnBodiesSnapshots(bodiesSegment, sn.Len()-1)
+				baseUnsafeTxNum, expectedCount, err := TxsAmountBasedOnBodiesSnapshots(bodiesSegment, sn.Len()-1)
 				if err != nil {
 					return err
 				}
@@ -255,7 +255,7 @@ var (
 					LeafSize:   recsplit.DefaultLeafSize,
 					TmpDir:     tmpDir,
 					IndexFile:  filepath.Join(sn.Dir(), sn.Type.IdxFileName(Indexes.TxnHash.Version.Current, sn.From, sn.To)),
-					BaseDataID: baseTxnID.U64(),
+					BaseDataID: baseUnsafeTxNum.U64(),
 					Salt:       &salt,
 				}, logger)
 				if err != nil {
@@ -307,8 +307,8 @@ var (
 						default:
 						}
 
-						// TODO review this code, test pass with lhs+1 <= baseTxnID.U64()+ti
-						for body.BaseTxnID.LastSystemTx(body.TxCount) < baseTxnID.U64()+ti { // skip empty blocks; ti here is not transaction index in one block, but total transaction index counter
+						// TODO review this code, test pass with lhs+1 <= baseUnsafeTxNum.U64()+ti
+						for body.BaseUnsafeTxNum.LastSystemTx(body.TxCount).U64() < baseUnsafeTxNum.U64()+ti { // skip empty blocks; ti here is not transaction index in one block, but total transaction index counter
 							if !bodyGetter.HasNext() {
 								return errors.New("not enough bodies")
 							}
@@ -324,8 +324,8 @@ var (
 						firstTxByteAndlengthOfAddress := 21
 						isSystemTx := len(word) == 0
 						var txnHash common.Hash
-						if isSystemTx { // system-txs hash:pad32(txnID)
-							binary.BigEndian.PutUint64(txnHash[:], baseTxnID.U64()+ti)
+						if isSystemTx { // system-txs hash:pad32(unsafe txNum)
+							binary.BigEndian.PutUint64(txnHash[:], baseUnsafeTxNum.U64()+ti)
 						} else {
 							txn, err := types.DecodeTransaction(word[firstTxByteAndlengthOfAddress:])
 							if err != nil {
@@ -433,14 +433,14 @@ var (
 	E3StateTypes       = []snaptype.Type{Domains, Histories, InvertedIndicies, Accessors, Txt}
 )
 
-func TxsAmountBasedOnBodiesSnapshots(bodiesSegment *seg.Decompressor, len uint64) (baseTxID types.BaseTxnID, expectedCount int, err error) {
+func TxsAmountBasedOnBodiesSnapshots(bodiesSegment *seg.Decompressor, len uint64) (baseTxID types.UnsafeTxNum, expectedCount int, err error) {
 	gg := bodiesSegment.MakeGetter()
 	buf, _ := gg.Next(nil)
 	firstBody := &types.BodyOnlyTxn{}
 	if err = firstBody.DecodeRLPBytes(buf); err != nil {
 		return
 	}
-	baseTxID = firstBody.BaseTxnID
+	baseTxID = firstBody.BaseUnsafeTxNum
 
 	// A segment of one block has no entry after the first, and len is then 0 —
 	// the walk below never reaches it and lastBody would keep its zero value,
@@ -466,12 +466,12 @@ func TxsAmountBasedOnBodiesSnapshots(bodiesSegment *seg.Decompressor, len uint64
 		}
 	}
 
-	if lastBody.BaseTxnID < firstBody.BaseTxnID {
-		return 0, 0, fmt.Errorf("negative txs count %s: lastBody.BaseTxId=%d < firstBody.BaseTxId=%d", bodiesSegment.FileName(), lastBody.BaseTxnID, firstBody.BaseTxnID)
+	if lastBody.BaseUnsafeTxNum < firstBody.BaseUnsafeTxNum {
+		return 0, 0, fmt.Errorf("negative txs count %s: lastBody.BaseUnsafeTxNum=%d < firstBody.BaseUnsafeTxNum=%d", bodiesSegment.FileName(), lastBody.BaseUnsafeTxNum, firstBody.BaseUnsafeTxNum)
 	}
 
 	// TODO: check if it is correct
 	magic := uint64(1)
-	expectedCount = int(lastBody.BaseTxnID.LastSystemTx(lastBody.TxCount) + magic - firstBody.BaseTxnID.U64())
+	expectedCount = int(lastBody.BaseUnsafeTxNum.LastSystemTx(lastBody.TxCount).U64() + magic - firstBody.BaseUnsafeTxNum.U64())
 	return
 }

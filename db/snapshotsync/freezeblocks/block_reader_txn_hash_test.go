@@ -44,14 +44,14 @@ import (
 
 // createTestTxnSegment writes a transactions file holding txns as txn ids 0..len(txns)-1,
 // stored as the block files store them: hash prefix byte, sender, binary encoding.
-func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseTxnID uint64, txns []types.Transaction, logger log.Logger) {
+func createTestTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseUnsafeTxNum uint64, txns []types.Transaction, logger log.Logger) {
 	t.Helper()
 	stored, err := types.MarshalTransactionsBinary(txns)
 	require.NoError(t, err)
-	createTestStoredTxnSegment(t, from, to, dir, ver, baseTxnID, txns, stored, logger)
+	createTestStoredTxnSegment(t, from, to, dir, ver, baseUnsafeTxNum, txns, stored, logger)
 }
 
-func createTestStoredTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseTxnID uint64, txns []types.Transaction, stored [][]byte, logger log.Logger) {
+func createTestStoredTxnSegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseUnsafeTxNum uint64, txns []types.Transaction, stored [][]byte, logger log.Logger) {
 	t.Helper()
 	require.Len(t, stored, len(txns))
 	segPath := filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, snaptype2.Enums.Transactions))
@@ -84,7 +84,7 @@ func createTestStoredTxnSegment(t testing.TB, from, to uint64, dir string, ver s
 			IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, idxName)),
 			LeafSize:   8,
 			Enums:      true,
-			BaseDataID: baseTxnID,
+			BaseDataID: baseUnsafeTxNum,
 		}, logger)
 		require.NoError(t, err)
 		idx.DisableFsync()
@@ -97,14 +97,14 @@ func createTestStoredTxnSegment(t testing.TB, from, to uint64, dir string, ver s
 	}
 }
 
-// createTestBodySegment writes a bodies file for blocks [from, to) whose txns start at baseTxnID:
+// createTestBodySegment writes a bodies file for blocks [from, to) whose txns start at baseUnsafeTxNum:
 // block b holds txCounts[b] txns, every other block none.
-func createTestBodySegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseTxnID uint64, txCounts map[uint64]uint32, logger log.Logger) {
+func createTestBodySegment(t testing.TB, from, to uint64, dir string, ver snaptype.Version, baseUnsafeTxNum uint64, txCounts map[uint64]uint32, logger log.Logger) {
 	t.Helper()
 	createTestBodySegmentWithBody(t, from, to, dir, ver, func(blockNum uint64) *types.BodyForStorage {
 		txCount := txCounts[blockNum]
-		body := &types.BodyForStorage{BaseTxnID: types.BaseTxnID(baseTxnID), TxCount: txCount}
-		baseTxnID += uint64(txCount)
+		body := &types.BodyForStorage{BaseUnsafeTxNum: types.UnsafeTxNum(baseUnsafeTxNum), TxCount: txCount}
+		baseUnsafeTxNum += uint64(txCount)
 		return body
 	}, logger)
 }
@@ -542,15 +542,15 @@ func TestBlockTxnHashesFromFiles(t *testing.T) {
 		switch blockNum {
 		case 5:
 			return &types.BodyForStorage{
-				BaseTxnID:   0,
-				TxCount:     4,
-				Uncles:      []*types.Header{{Number: *uint256.NewInt(4), Extra: []byte("uncle")}},
-				Withdrawals: []*types.Withdrawal{{Index: 1, Validator: 2, Address: common.Address{3}, Amount: 4}},
+				BaseUnsafeTxNum: 0,
+				TxCount:         4,
+				Uncles:          []*types.Header{{Number: *uint256.NewInt(4), Extra: []byte("uncle")}},
+				Withdrawals:     []*types.Withdrawal{{Index: 1, Validator: 2, Address: common.Address{3}, Amount: 4}},
 			}
 		case 6:
-			return &types.BodyForStorage{BaseTxnID: 4, TxCount: 3, Withdrawals: []*types.Withdrawal{}} // an empty list, but no withdrawals hash in the header
+			return &types.BodyForStorage{BaseUnsafeTxNum: 4, TxCount: 3, Withdrawals: []*types.Withdrawal{}} // an empty list, but no withdrawals hash in the header
 		}
-		return &types.BodyForStorage{BaseTxnID: 7}
+		return &types.BodyForStorage{BaseUnsafeTxNum: 7}
 	}, logger)
 	createTestTxnSegment(t, 1, 1000, dirs.Snap, ver, 0, txns, logger)
 

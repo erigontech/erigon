@@ -78,19 +78,19 @@ const (
 
 	// Naming:
 	//  TxNum - Ethereum canonical transaction number - same across all nodes.
-	//  TxnID - auto-increment ID - can be different across all nodes
+	//  UnsafeTxNum - auto-increment number - can be different across all nodes
 	//  BlockNum/BlockID - same
 	//
 	// EthTx - stores all transactions of Canonical/NonCanonical/Bad blocks
-	// TxnID (auto-increment ID) - means nodes in network will have different ID of same transactions
-	// Snapshots (frozen data): using TxNum (not TxnID)
+	// UnsafeTxNum (auto-increment) - means nodes in network will have different numbers for the same transactions
+	// Snapshots (frozen data): using TxNum (not UnsafeTxNum)
 	//
 	// During ReOrg - txs are not removed/updated
 	//
 	// Also this table has system-txs before and after block: if
-	// block has no system-tx - records are absent, but TxnID increasing
+	// block has no system-tx - records are absent, but UnsafeTxNum increasing
 	//
-	// In Erigon3: table MaxTxNum storing TxNum (not TxnID). History/Indices are using TxNum (not TxnID).
+	// In Erigon3: table MaxTxNum storing TxNum (not TxnID). History/Indices are using TxNum (not UnsafeTxNum).
 	EthTx    = "BlockTransaction" // tx_id_u64 -> rlp(tx)
 	MaxTxNum = "MaxTxNum"         // block_number_u64 -> max_tx_num_in_block_u64
 

@@ -338,7 +338,7 @@ func TestUncleHash(t *testing.T) {
 func TestBodyOnlyTxnDecodeRLPBytes(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
-	if err := rlp.Encode(&buf, &BodyForStorage{BaseTxnID: BaseTxnID(1234567), TxCount: 250}); err != nil {
+	if err := rlp.Encode(&buf, &BodyForStorage{BaseUnsafeTxNum: UnsafeTxNum(1234567), TxCount: 250}); err != nil {
 		t.Fatal(err)
 	}
 	enc := buf.Bytes()
@@ -347,7 +347,7 @@ func TestBodyOnlyTxnDecodeRLPBytes(t *testing.T) {
 	if err := b.DecodeRLPBytes(enc); err != nil {
 		t.Fatalf("DecodeRLPBytes: %v", err)
 	}
-	if b.BaseTxnID != BaseTxnID(1234567) || b.TxCount != 250 {
+	if b.BaseUnsafeTxNum != UnsafeTxNum(1234567) || b.TxCount != 250 {
 		t.Fatalf("unexpected decode result: %+v", b)
 	}
 
@@ -368,8 +368,8 @@ func TestBodyOnlyTxnDecodeRLPBytesErrors(t *testing.T) {
 		{"empty", nil},
 		{"not a list", []byte{0x80}},
 		{"truncated list", []byte{0xC3, 0x82}},
-		{"non-canonical BaseTxnID", []byte{0xC3, 0x82, 0x00, 0x02}},
-		{"BaseTxnID only", []byte{0xC1, 0x01}},
+		{"non-canonical UnsafeTxNum", []byte{0xC3, 0x82, 0x00, 0x02}},
+		{"UnsafeTxNum only", []byte{0xC1, 0x01}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

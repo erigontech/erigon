@@ -84,36 +84,36 @@ func (api *OtterscanAPIImpl) GetContractCreator(ctx context.Context, addr common
 	// popular contracts may have dozens of states changes due to ETH deposits/withdraw after contract creation,
 	// so it is optimal to search from the beginning even if the contract has multiple
 	// incarnations.
-	var prevTxnID, nextTxnID uint64
+	var prevTxNum, nextTxNum uint64
 	it, err := tx.IndexRange(kv.AccountsHistoryIdx, addr[:], 0, -1, order.Asc, kv.Unlim)
 	if err != nil {
 		return nil, err
 	}
 	defer it.Close()
 	for i := 0; it.HasNext(); i++ {
-		txnID, err := it.Next()
+		txNum, err := it.Next()
 		if err != nil {
 			return nil, err
 		}
 
 		if i%4096 != 0 { // probe history periodically, not on every change
-			nextTxnID = txnID
+			nextTxNum = txNum
 			continue
 		}
 
-		v, ok, err := tx.HistorySeek(kv.AccountsDomain, addr[:], txnID)
+		v, ok, err := tx.HistorySeek(kv.AccountsDomain, addr[:], txNum)
 		if err != nil {
-			log.Error("Unexpected error, couldn't find changeset", "txNum", txnID, "addr", addr)
+			log.Error("Unexpected error, couldn't find changeset", "txNum", txNum, "addr", addr)
 			return nil, err
 		}
 
 		if !ok {
-			err = fmt.Errorf("couldn't find history txnID=%v addr=%v", txnID, addr)
+			err = fmt.Errorf("couldn't find history txNum=%v addr=%v", txNum, addr)
 			log.Error("[rpc] Unexpected error", "err", err)
 			return nil, err
 		}
 		if len(v) == 0 { // creation, but maybe not our Incarnation
-			prevTxnID = txnID
+			prevTxNum = txNum
 			continue
 		}
 
@@ -122,10 +122,10 @@ func (api *OtterscanAPIImpl) GetContractCreator(ctx context.Context, addr common
 		}
 		// Found the shard where the incarnation change happens; ignore all next index values
 		if acc.Incarnation >= plainStateAcc.Incarnation {
-			nextTxnID = txnID
+			nextTxNum = txNum
 			break
 		}
-		prevTxnID = txnID
+		prevTxNum = txNum
 	}
 
 	// The sort.Search function finds the first block where the incarnation has
@@ -135,14 +135,14 @@ func (api *OtterscanAPIImpl) GetContractCreator(ctx context.Context, addr common
 	var creationTxnID uint64
 	var searchErr error
 
-	if nextTxnID == 0 {
-		nextTxnID = prevTxnID + 1
+	if nextTxNum == 0 {
+		nextTxNum = prevTxNum + 1
 	}
-	// Binary search in [prevTxnID, nextTxnID] range; get first block where desired incarnation appears
-	// can be replaced by full-scan over ttx.HistoryRange([prevTxnID, nextTxnID])?
-	idx := sort.Search(int(nextTxnID-prevTxnID), func(i int) bool {
-		txnID := uint64(i) + prevTxnID
-		v, ok, err := tx.HistorySeek(kv.AccountsDomain, addr[:], txnID)
+	// Binary search in [prevTxNum, nextTxNum] range; get first block where desired incarnation appears
+	// can be replaced by full-scan over ttx.HistoryRange([prevTxNum, nextTxNum])?
+	idx := sort.Search(int(nextTxNum-prevTxNum), func(i int) bool {
+		txNum := uint64(i) + prevTxNum
+		v, ok, err := tx.HistorySeek(kv.AccountsDomain, addr[:], txNum)
 		if err != nil {
 			log.Error("[rpc] Unexpected error, couldn't find changeset", "txNum", i, "addr", addr)
 			searchErr = err
@@ -152,7 +152,7 @@ func (api *OtterscanAPIImpl) GetContractCreator(ctx context.Context, addr common
 			return false
 		}
 		if len(v) == 0 {
-			creationTxnID = max(creationTxnID, txnID)
+			creationTxnID = max(creationTxnID, txNum)
 			return false
 		}
 
@@ -161,7 +161,7 @@ func (api *OtterscanAPIImpl) GetContractCreator(ctx context.Context, addr common
 			return false
 		}
 		if acc.Incarnation < plainStateAcc.Incarnation {
-			creationTxnID = max(creationTxnID, txnID)
+			creationTxnID = max(creationTxnID, txNum)
 			return false
 		}
 		return true
@@ -188,7 +188,7 @@ func (api *OtterscanAPIImpl) GetContractCreator(ctx context.Context, addr common
 		if _, err := codeChanges.Next(); err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("binary search between %d-%d doesn't find anything", nextTxnID, prevTxnID)
+		return nil, fmt.Errorf("binary search between %d-%d doesn't find anything", nextTxNum, prevTxNum)
 	}
 
 	bn, ok, err := api._txNumReader.FindBlockNum(ctx, tx, creationTxnID)
@@ -196,7 +196,7 @@ func (api *OtterscanAPIImpl) GetContractCreator(ctx context.Context, addr common
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("block not found by txnID=%d", creationTxnID)
+		return nil, fmt.Errorf("block not found by txNum=%d", creationTxnID)
 	}
 	minTxNum, err := api._txNumReader.Min(ctx, tx, bn)
 	if err != nil {
@@ -204,7 +204,7 @@ func (api *OtterscanAPIImpl) GetContractCreator(ctx context.Context, addr common
 	}
 	txIndex := int(creationTxnID) - int(minTxNum) - 1 /* system-contract */
 	if txIndex == -1 {
-		txIndex = (idx + int(prevTxnID)) - int(minTxNum) - 1
+		txIndex = (idx + int(prevTxNum)) - int(minTxNum) - 1
 	}
 
 	// Trace block, find txn and contract creator

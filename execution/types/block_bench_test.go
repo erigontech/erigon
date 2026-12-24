@@ -53,7 +53,7 @@ func BenchmarkBodyOnlyTxnDecodeRLPBytes(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	if out.BaseTxnID != BaseTxnID(1234567) || out.TxCount != 250 {
+	if out.BaseUnsafeTxNum != UnsafeTxNum(1234567) || out.TxCount != 250 {
 		b.Fatalf("unexpected decode result: %+v", out)
 	}
 }
@@ -68,7 +68,7 @@ func BenchmarkBodyForStorageDecodeBytes(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	if out.BaseTxnID != BaseTxnID(1234567) || out.TxCount != 250 {
+	if out.BaseUnsafeTxNum != UnsafeTxNum(1234567) || out.TxCount != 250 {
 		b.Fatalf("unexpected decode result: %+v", out)
 	}
 }
@@ -92,7 +92,7 @@ func BenchmarkDecodeBlock(b *testing.B) {
 func encodedBenchBody(b *testing.B) []byte {
 	b.Helper()
 	var buf bytes.Buffer
-	if err := rlp.Encode(&buf, &BodyForStorage{BaseTxnID: BaseTxnID(1234567), TxCount: 250}); err != nil {
+	if err := rlp.Encode(&buf, &BodyForStorage{BaseUnsafeTxNum: UnsafeTxNum(1234567), TxCount: 250}); err != nil {
 		b.Fatal(err)
 	}
 	return buf.Bytes()

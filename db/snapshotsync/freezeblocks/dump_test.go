@@ -179,7 +179,7 @@ func TestDump(t *testing.T) {
 					body := &types.BodyForStorage{}
 					require.NoError(rlp.DecodeBytes(v, body))
 					txsAmount += uint64(body.TxCount)
-					baseIdList = append(baseIdList, body.BaseTxnID.U64())
+					baseIdList = append(baseIdList, body.BaseUnsafeTxNum.U64())
 					return nil
 				}, 1, log.LvlInfo, log.New())
 			require.NoError(err)
@@ -195,7 +195,7 @@ func TestDump(t *testing.T) {
 				body := &types.BodyForStorage{}
 				require.NoError(rlp.DecodeBytes(v, body))
 				txsAmount += uint64(body.TxCount)
-				baseIdList = append(baseIdList, body.BaseTxnID.U64())
+				baseIdList = append(baseIdList, body.BaseUnsafeTxNum.U64())
 				return nil
 			}, 1, log.LvlInfo, log.New())
 			require.NoError(err)
@@ -212,7 +212,7 @@ func TestDump(t *testing.T) {
 				i++
 				body := &types.BodyForStorage{}
 				require.NoError(rlp.DecodeBytes(v, body))
-				baseIdList = append(baseIdList, body.BaseTxnID.U64())
+				baseIdList = append(baseIdList, body.BaseUnsafeTxNum.U64())
 				return nil
 			}, 1, log.LvlInfo, log.New())
 			require.NoError(err)
@@ -425,13 +425,13 @@ func TestDumpBlocks_DefersToAPublishedRange(t *testing.T) {
 	require.Empty(t, produced, "a published range is fetched, never rebuilt")
 }
 
-// Every block's transactions are read from the window its body's BaseTxnID
-// opens. A body whose BaseTxnID does not advance past the previous block's
+// Every block's transactions are read from the window its body's UnsafeTxNum
+// opens. A body whose UnsafeTxNum does not advance past the previous block's
 // reopens the same window, so the same transactions are written once per
 // block: the segment then holds a handful of distinct transactions repeated
 // thousands of times, and only the index build notices, as keys that collide
 // under every salt.
-func TestDumpBlocks_RejectsABodyWhoseTxnIDDoesNotAdvance(t *testing.T) {
+func TestDumpBlocks_RejectsABodyWhoseUnsafeTxNumDoesNotAdvance(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long-running test")
 	}
@@ -440,7 +440,7 @@ func TestDumpBlocks_RejectsABodyWhoseTxnIDDoesNotAdvance(t *testing.T) {
 	snConfig.ExpectBlocks = math.MaxUint64
 
 	// Hold block 3's window open at block 2's, the way a body written with a
-	// stale BaseTxnID does.
+	// stale UnsafeTxNum does.
 	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error {
 		var prev types.BodyForStorage
 		for _, bn := range []uint64{2, 3} {
@@ -454,7 +454,7 @@ func TestDumpBlocks_RejectsABodyWhoseTxnIDDoesNotAdvance(t *testing.T) {
 				prev = body
 				continue
 			}
-			body.BaseTxnID = prev.BaseTxnID
+			body.BaseUnsafeTxNum = prev.BaseUnsafeTxNum
 			require.NoError(t, rawdb.WriteBodyForStorage(tx, h, bn, &body))
 		}
 		return nil
@@ -465,7 +465,7 @@ func TestDumpBlocks_RejectsABodyWhoseTxnIDDoesNotAdvance(t *testing.T) {
 		m.ChainConfig, m.Dirs.Tmp, m.Dirs.Snap, m.DB,
 		1, log.LvlInfo, log.New(), m.BlockReader, snConfig, nil,
 	)
-	require.ErrorIs(t, err, freezeblocks.ErrBodyTxnIDNotAdvancing)
+	require.ErrorIs(t, err, freezeblocks.ErrBodyUnsafeTxNumNotAdvancing)
 }
 
 // A preverified entry can parse into a FileInfo whose Type is nil, for a type
@@ -670,7 +670,7 @@ func TestDumpTxsPrefersCollectErrorOverCursorError(t *testing.T) {
 // A body in the db carries the identifier span it was handed, which is not a
 // dense count: an unwound body keeps its span until it is removed, so the
 // canonical bodies written after it open above the hole it leaves. The
-// transactions segment addresses its entries as `txnID - baseTxnID`, so it has
+// transactions segment addresses its entries as `unsafeTxNum - baseUnsafeTxNum`, so it has
 // no way to hold a hole, and the dump is where the two meet - it re-bases each
 // body on a running count of the transactions it actually writes.
 func TestDumpBodiesRebasesOverAnUnwoundGap(t *testing.T) {
@@ -695,8 +695,8 @@ func TestDumpBodiesRebasesOverAnUnwoundGap(t *testing.T) {
 				return err
 			}
 			if err := rawdb.WriteBodyForStorage(tx, hash, s.blockNum, &types.BodyForStorage{
-				BaseTxnID: types.BaseTxnID(s.base),
-				TxCount:   s.txCount,
+				BaseUnsafeTxNum: types.UnsafeTxNum(s.base),
+				TxCount:         s.txCount,
 			}); err != nil {
 				return err
 			}
@@ -722,9 +722,9 @@ func TestDumpBodiesRebasesOverAnUnwoundGap(t *testing.T) {
 	want := firstTxNum
 	var present int
 	for i, body := range dumped {
-		require.Equal(t, want, body.BaseTxnID.U64(), "body %d opens on the running count", i+1)
+		require.Equal(t, want, body.BaseUnsafeTxNum.U64(), "body %d opens on the running count", i+1)
 		require.Equal(t, spans[i].txCount, body.TxCount)
-		want = body.BaseTxnID.LastSystemTx(body.TxCount) + 1
+		want = body.BaseUnsafeTxNum.LastSystemTx(body.TxCount).U64() + 1
 		present += int(body.TxCount)
 	}
 	require.Equal(t, want, lastTxNum)

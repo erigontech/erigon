@@ -53,7 +53,7 @@ func (api *InternalAPIImpl) GetTxNumInfo(ctx context.Context, txNum uint64) (*Tx
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("block not found by txnID=%d", txNum)
+		return nil, fmt.Errorf("block not found by txNum=%d", txNum)
 	}
 	minTxNum, err := api._txNumReader.Min(ctx, tx, bn)
 	if err != nil {

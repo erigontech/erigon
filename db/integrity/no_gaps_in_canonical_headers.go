@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -105,8 +104,8 @@ func checkBlock(ctx context.Context, tx kv.Tx, br dbservices.FullBlockReader, bl
 		return fmt.Errorf("body txn count %d is below the 2 system txns", body.TxCount)
 	}
 
-	for _, id := range []uint64{body.BaseTxnID.U64(), body.BaseTxnID.LastSystemTx(body.TxCount)} {
-		v, err := tx.GetOne(kv.EthTx, hexutil.EncodeTs(id))
+	for _, id := range []types.UnsafeTxNum{body.BaseUnsafeTxNum, body.BaseUnsafeTxNum.LastSystemTx(body.TxCount)} {
+		v, err := tx.GetOne(kv.EthTx, id.Bytes())
 		if err != nil {
 			return err
 		}
@@ -116,8 +115,8 @@ func checkBlock(ctx context.Context, tx kv.Tx, br dbservices.FullBlockReader, bl
 	}
 	var txns types.BinaryTransactions
 	for i := range int(body.TxCount - 2) {
-		id := body.BaseTxnID.At(i)
-		v, err := tx.GetOne(kv.EthTx, hexutil.EncodeTs(id))
+		id := body.BaseUnsafeTxNum.At(i)
+		v, err := tx.GetOne(kv.EthTx, id.Bytes())
 		if err != nil {
 			return err
 		}
