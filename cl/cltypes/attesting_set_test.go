@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
@@ -88,13 +89,6 @@ func requireSSZ(t *testing.T, value ssz2.HashableSizedObjectSSZ, wantSSZ, wantRo
 	require.Equal(t, wantRoot, hex.EncodeToString(root[:]))
 }
 
-func fromHex(t *testing.T, s string) []byte {
-	t.Helper()
-	b, err := hex.DecodeString(s)
-	require.NoError(t, err)
-	return b
-}
-
 func TestAttestingSetMatchesEthSSZSpecs(t *testing.T) {
 	mixed := mixedAttestingSets()
 	for _, c := range []struct {
@@ -110,7 +104,7 @@ func TestAttestingSetMatchesEthSSZSpecs(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			requireSSZ(t, c.set, c.ssz, c.root)
 
-			input := fromHex(t, c.ssz)
+			input := common.Hex2Bytes(c.ssz)
 			decoded := &cltypes.AttestingSet{}
 			require.NoError(t, decoded.DecodeSSZ(input, int(clparams.IzarVersion)))
 			clear(input)
@@ -130,7 +124,7 @@ func TestAttestingSetsMatchesEthSSZSpecs(t *testing.T) {
 	requireSSZ(t, sets, ethSSZSpecsMixedSets, ethSSZSpecsMixedSetsRoot)
 
 	decoded := cltypes.NewAttestingSets()
-	require.NoError(t, decoded.DecodeSSZ(fromHex(t, ethSSZSpecsMixedSets), int(clparams.IzarVersion)))
+	require.NoError(t, decoded.DecodeSSZ(common.Hex2Bytes(ethSSZSpecsMixedSets), int(clparams.IzarVersion)))
 	requireSSZ(t, decoded, ethSSZSpecsMixedSets, ethSSZSpecsMixedSetsRoot)
 }
 
@@ -149,7 +143,7 @@ func TestAttestingSetsReplacingInACopyKeepsTheSource(t *testing.T) {
 	requireSSZ(t, source, ethSSZSpecsMixedSets, ethSSZSpecsMixedSetsRoot)
 	require.Equal(t, uint64(13), copied.Get(1).Epoch)
 
-	require.NoError(t, copied.DecodeSSZ(fromHex(t, ethSSZSpecsZeroSets), int(clparams.IzarVersion)))
+	require.NoError(t, copied.DecodeSSZ(common.Hex2Bytes(ethSSZSpecsZeroSets), int(clparams.IzarVersion)))
 	requireSSZ(t, copied, ethSSZSpecsZeroSets, ethSSZSpecsZeroSetsRoot)
 	requireSSZ(t, source, ethSSZSpecsMixedSets, ethSSZSpecsMixedSetsRoot)
 }
@@ -221,7 +215,7 @@ func TestAttestingSetRejectsMalformedSSZ(t *testing.T) {
 }
 
 func TestAttestingSetsRejectsMalformedSSZ(t *testing.T) {
-	zero := fromHex(t, ethSSZSpecsZeroSet)
+	zero := common.Hex2Bytes(ethSSZSpecsZeroSet)
 	vector := func(offsets ...uint32) []byte {
 		var buf []byte
 		for _, offset := range offsets {
@@ -265,11 +259,16 @@ func TestAttestingSetJSONIntoZeroValue(t *testing.T) {
 	requireSSZ(t, decoded, ethSSZSpecsRankedSet, ethSSZSpecsRankedSetRoot)
 }
 
-func TestAttestingSetJSONEmptyListsKeepTheLimit(t *testing.T) {
-	decoded := &cltypes.AttestingSet{}
-	require.NoError(t, json.Unmarshal([]byte(`{"epoch":"10","core":[],"orbit":[],"orbit_candidate_count":"1"}`), decoded))
-	decoded.Orbit.Append(7)
-	requireSSZ(t, decoded, ethSSZSpecsSingleSet, ethSSZSpecsSingleSetRoot)
+func TestAttestingSetsJSONRoundTrip(t *testing.T) {
+	sets := cltypes.NewAttestingSets()
+	for i, set := range mixedAttestingSets() {
+		sets.Set(i, set)
+	}
+	encoded, err := json.Marshal(sets)
+	require.NoError(t, err)
+	decoded := cltypes.NewAttestingSets()
+	require.NoError(t, json.Unmarshal(encoded, decoded))
+	requireSSZ(t, decoded, ethSSZSpecsMixedSets, ethSSZSpecsMixedSetsRoot)
 }
 
 func TestAttestingSetJSONRejectsNullLists(t *testing.T) {
