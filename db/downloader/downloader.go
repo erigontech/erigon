@@ -18,6 +18,7 @@ package downloader
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1778,10 +1779,17 @@ func namesPrivateData(isPrivate func(string) bool, mi *metainfo.MetaInfo) bool {
 }
 
 func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {
+	isPrivate, err := snaptype.PrivateNames(s.dir)
+	if err != nil {
+		return storage.TorrentImpl{}, err
+	}
 	for f := range info.UpvertedFilesIter() {
 		p := filepath.Join(s.dir, snapshotFilePath(storage.FilePathMakerOpts{Info: info, File: &f}))
 		if err := checkSnapshotFilePath(s.dir, p); err != nil {
 			return storage.TorrentImpl{}, err
+		}
+		if exists, err := dir.FileExist(p); err != nil || exists && isPrivate(p) {
+			return storage.TorrentImpl{}, cmp.Or(err, fmt.Errorf("refusing to open private Caplin file %s", p))
 		}
 	}
 	return s.ClientImplCloser.OpenTorrent(ctx, info, infoHash)
