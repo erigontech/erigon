@@ -42,6 +42,7 @@ func (a *ApiHandler) getSpec(w http.ResponseWriter, r *http.Request) (*beaconhtt
 		FieldElementsPerExtBlob           uint64 `json:"FIELD_ELEMENTS_PER_EXT_BLOB,string"`
 		KzgCommitmentInclusionProofDepth  uint64 `json:"KZG_COMMITMENT_INCLUSION_PROOF_DEPTH,string"`
 		KzgCommitmentsInclusionProofDepth uint64 `json:"KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH,string"`
+		JustificationBitsLength           uint64 `json:"JUSTIFICATION_BITS_LENGTH,string"`
 		MaxAttesterSlashingSize           uint64 `json:"MAX_ATTESTER_SLASHING_SIZE,string"`
 		MaxSignedAggregateAndProofSize    uint64 `json:"MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE,string"`
 		MaxSignedExecutionPayloadBidSize  uint64 `json:"MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE,string"`
@@ -62,6 +63,7 @@ func (a *ApiHandler) getSpec(w http.ResponseWriter, r *http.Request) (*beaconhtt
 		FieldElementsPerExtBlob:           params.FieldElementsPerExtBlob,
 		KzgCommitmentInclusionProofDepth:  cltypes.CommitmentBranchSize,
 		KzgCommitmentsInclusionProofDepth: cltypes.KzgCommitmentsInclusionProofDepth,
+		JustificationBitsLength:           cltypes.JustificationBitsLength,
 		MaxAttesterSlashingSize:           gossip.MaxSSZSize(gossip.TopicNameAttesterSlashing, a.beaconChainCfg),
 		MaxSignedAggregateAndProofSize:    gossip.MaxSSZSize(gossip.TopicNameBeaconAggregateAndProof, a.beaconChainCfg),
 		MaxSignedExecutionPayloadBidSize:  uint64(maxSignedExecutionPayloadBidSSZSize()),
