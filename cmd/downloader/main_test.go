@@ -338,61 +338,44 @@ func TestTorrentCreateOmitsPrivateBeaconSegment(t *testing.T) {
 	}
 }
 
-func TestTorrentHashesRebuildOmitsPrivateBeaconSegment(t *testing.T) {
+const privateHashesSegment = "v1.1-000000-000100-beaconblocks.seg"
+
+func privateHashesDir(t *testing.T, marker string, withTorrents bool) string {
+	t.Helper()
 	clearCommitmentV3Env(t)
-	includeAllTorrentPaths(t)
-	t.Cleanup(func() { forceRebuild, targetFile = false, "" })
-	dirs := datadir.New(t.TempDir())
-	for _, name := range []string{"v1.1-000000-000100-beaconblocks.seg", "salt-blocks.txt"} {
-		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("local build"), 0o600))
+	snapDir := torrentHashesDir(t)
+	t.Cleanup(func() { forceRebuild = false })
+	for _, name := range []string{privateHashesSegment, "salt-blocks.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(snapDir, name), []byte("local build"), 0o600))
+		if withTorrents {
+			_, err := downloader.BuildTorrentIfNeed(t.Context(), name, snapDir, downloader.NewAtomicTorrentFS(snapDir))
+			require.NoError(t, err)
+		}
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "caplin-private.txt"), []byte("private\n"), 0o600))
-	hashes := filepath.Join(t.TempDir(), "hashes.toml")
-	require.NoError(t, os.WriteFile(hashes, nil, 0o600))
-	require.NoError(t, runSnapshotCommand(t, "torrent_hashes", "--rebuild", "--targetfile", hashes, "--datadir", dirs.DataDir))
-	out, err := os.ReadFile(hashes)
-	require.NoError(t, err)
-	require.Contains(t, string(out), "salt-blocks.txt")
-	require.NotContains(t, string(out), "beaconblocks")
-	require.NotContains(t, string(out), "caplin-private.txt")
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, "caplin-private.txt"), []byte(marker), 0o600))
+	return snapDir
 }
 
 func TestTorrentHashesOmitsPrivateBeaconTorrent(t *testing.T) {
-	clearCommitmentV3Env(t)
-	includeAllTorrentPaths(t)
-	t.Cleanup(func() { forceRebuild, targetFile = false, "" })
-	dirs := datadir.New(t.TempDir())
-	for _, name := range []string{"v1.1-000000-000100-beaconblocks.seg", "salt-blocks.txt"} {
-		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("local build"), 0o600))
-		_, err := downloader.BuildTorrentIfNeed(t.Context(), name, dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
-		require.NoError(t, err)
+	for _, rebuild := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rebuild=%t", rebuild), func(t *testing.T) {
+			privateHashesDir(t, "private\n", !rebuild)
+			forceRebuild = rebuild
+			hashes, err := runTorrentHashes(t)
+			require.NoError(t, err)
+			require.Len(t, hashes, 1)
+			require.Contains(t, hashes, "salt-blocks.txt")
+		})
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "caplin-private.txt"), []byte("private\n"), 0o600))
-	hashes := filepath.Join(t.TempDir(), "hashes.toml")
-	require.NoError(t, os.WriteFile(hashes, nil, 0o600))
-	require.NoError(t, runSnapshotCommand(t, "torrent_hashes", "--rebuild=false", "--targetfile", hashes, "--datadir", dirs.DataDir))
-	out, err := os.ReadFile(hashes)
-	require.NoError(t, err)
-	require.Contains(t, string(out), "salt-blocks.txt")
-	require.NotContains(t, string(out), "beaconblocks")
 }
 
 func TestTorrentHashesRebuildKeepsTorrentsOnBadPrivateMarker(t *testing.T) {
-	clearCommitmentV3Env(t)
-	includeAllTorrentPaths(t)
-	t.Cleanup(func() { forceRebuild = false })
-	dirs := datadir.New(t.TempDir())
-	names := []string{"v1.1-000000-000100-headers.seg", "salt-blocks.txt"}
-	for _, name := range names {
-		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("local build"), 0o600))
-		_, err := downloader.BuildTorrentIfNeed(t.Context(), name, dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
-		require.NoError(t, err)
-	}
-	marker := filepath.Join(dirs.Snap, "caplin-private.txt")
-	require.NoError(t, os.WriteFile(marker, []byte("not the marker line"), 0o600))
-	require.ErrorContains(t, runSnapshotCommand(t, "torrent_hashes", "--rebuild", "--datadir", dirs.DataDir), marker)
-	for _, name := range names {
-		assert.FileExists(t, filepath.Join(dirs.Snap, name+".torrent"))
+	snapDir := privateHashesDir(t, "not the marker line", true)
+	forceRebuild = true
+	_, err := runTorrentHashes(t)
+	require.ErrorContains(t, err, filepath.Join(snapDir, "caplin-private.txt"))
+	for _, name := range []string{privateHashesSegment, "salt-blocks.txt"} {
+		assert.FileExists(t, filepath.Join(snapDir, name+".torrent"))
 	}
 }
 
