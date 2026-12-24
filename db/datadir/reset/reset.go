@@ -17,6 +17,7 @@ import (
 	"github.com/erigontech/erigon/db/preverified"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -377,13 +378,23 @@ type resetItemInfo struct {
 }
 
 func (reset *Reset) doSnapshots() (err error) {
+	private, err := snaptype.HasPrivateMarker(reset.Dirs.Snap)
+	if err != nil {
+		return err
+	}
+	removePrivate := private && reset.RemoveUnknown
 	snapDir := reset.dataDirOsPath().Join(datadir.SnapDir)
+	marker := snapDir.Join(snaptype.PrivateMarkerName)
 	ra := reset.makeRemoveAll(snapDir)
 	ra.wrapRemove(func(inner removeAllRemoveFunc, filePath OsFilePath, info fs.FileInfo) error {
+		if removePrivate && filePath == marker {
+			return nil
+		}
 		itemName := string(filePath.mustLocalRelSlash(snapDir))
 		itemName, _ = strings.CutSuffix(itemName, ".part")
 		itemName, isTorrent := strings.CutSuffix(itemName, ".torrent")
 		item, ok := reset.PreverifiedSnapshots.Get(itemName)
+		ok = ok && !(removePrivate && snaptype.IsPrivateName(itemName))
 		doRemove := reset.decideRemove(resetItemInfo{
 			filePath:      filePath,
 			snapName:      itemName,
@@ -408,7 +419,14 @@ func (reset *Reset) doSnapshots() (err error) {
 	})
 	// Skip to the contents of the snapshots dir, we don't expect this directory to be empty after
 	// traversal.
-	return ra.dir(snapDir)
+	if err := ra.dir(snapDir); err != nil || !removePrivate {
+		return err
+	}
+	if err := reset.RemoveFunc(marker); err != nil {
+		return fmt.Errorf("removing file %v: %w", marker, err)
+	}
+	reset.stats.removed.DataFiles++
+	return nil
 }
 
 // Decides whether to remove a file, and logs the reasoning.

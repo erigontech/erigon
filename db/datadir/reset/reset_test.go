@@ -2,6 +2,7 @@ package reset
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"iter"
@@ -423,6 +424,35 @@ func makeEntries(t *testing.T, entries []fsEntry, root *os.Root) {
 			f.Close()
 		}
 	}
+}
+
+func TestResetKeepsPrivateMarkerWhenARemovalFails(t *testing.T) {
+	withOsRoot(t, func(root *os.Root) {
+		startEntries := []fsEntry{
+			{Name: "snapshots/caplin-private.txt", Data: "private\n"},
+			{Name: "snapshots/v1.1-000020-000030-beaconblocks.seg"},
+		}
+		failure := errors.New("remove failed")
+		startEntries[1].Remove = func() error { return failure }
+		makeEntries(t, startEntries, root)
+		r := makeTestingReset(t, startEntries, root, "", ".")
+		qt.Assert(t, qt.ErrorIs(r.Run(), failure))
+		checkFs(t, root.FS(), haveEntries(startEntries...)...)
+	})
+}
+
+func TestResetRefusesBadPrivateMarker(t *testing.T) {
+	withOsRoot(t, func(root *os.Root) {
+		startEntries := []fsEntry{
+			{Name: "snapshots/caplin-private.txt", Data: "not the marker line"},
+			{Name: "snapshots/v1.1-000020-000030-beaconblocks.seg"},
+			{Name: "chaindata/mdbx.dat"},
+		}
+		makeEntries(t, startEntries, root)
+		r := makeTestingReset(t, startEntries, root, "", ".")
+		qt.Assert(t, qt.ErrorMatches(r.Run(), ".*caplin-private.txt.*"))
+		checkFs(t, root.FS(), haveEntries(startEntries...)...)
+	})
 }
 
 func makeTestingReset(

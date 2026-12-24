@@ -66,6 +66,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -387,6 +388,10 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 // previous sync attempts. These probably should be cleaned up somewhere, we'll assume the node
 // knows to delete or ignore stuff that's not complete.
 func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrents int, err error) {
+	private, err := snaptype.HasPrivateMarker(d.snapDir())
+	if err != nil {
+		return 0, err
+	}
 	d.log(log.LvlInfo, "Adding torrents from disk")
 	var newTorrents []*torrent.Torrent
 	var refused []error
@@ -441,7 +446,7 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 		}
 		// Don't need relative file path here because we did it with os.DirFS.
 		name, ok := strings.CutSuffix(path, ".torrent")
-		if !ok {
+		if !ok || private && snaptype.IsPrivateName(name) {
 			return nil
 		}
 		t, complete, new, err := d.addTorrentIfComplete(name)
@@ -870,8 +875,15 @@ func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error 
 	if err := checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
 		return err
 	}
+	private, err := snaptype.HasPrivateMarker(d.snapDir())
+	if err != nil {
+		return err
+	}
+	if private && snaptype.IsPrivateName(name) {
+		return nil
+	}
 	// if we don't have the torrent file we build it if we have the .seg file
-	_, err := BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
+	_, err = BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
 	if err != nil {
 		return fmt.Errorf("building metainfo for new seedable file: %w", err)
 	}
@@ -1244,6 +1256,20 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 	keptLocal bool,
 	err error,
 ) {
+	private, err := snaptype.HasPrivateMarker(d.snapDir())
+	if err != nil {
+		return
+	}
+	if private && snaptype.IsPrivateName(name) {
+		data := name
+		if base, isIndex := strings.CutSuffix(name, ".idx"); isIndex {
+			data = base + ".seg"
+		}
+		keptLocal, err = d.snapshotDataExists(data)
+		if err != nil || keptLocal {
+			return
+		}
+	}
 	var download bool
 	localMetainfo, download, err = d.prepareLocalDataForDownload(preverifiedInfoHash, name)
 	if err != nil || !download {
@@ -1613,6 +1639,10 @@ func (d *Downloader) saveMetainfoFromTorrent(t *torrent.Torrent) error {
 }
 
 func SeedableFiles(dirs datadir.Dirs, chainName string, all bool) ([]string, error) {
+	private, err := snaptype.HasPrivateMarker(dirs.Snap)
+	if err != nil {
+		return nil, err
+	}
 	files, err := seedableSegmentFiles(dirs.Snap, chainName, all)
 	if err != nil {
 		return nil, fmt.Errorf("seedableSegmentFiles: %w", err)
@@ -1644,7 +1674,11 @@ func SeedableFiles(dirs datadir.Dirs, chainName string, all bool) ([]string, err
 		}
 	}
 
-	return slices.Concat(files, l1, l2, l3, l4, l5), nil
+	res := slices.Concat(files, l1, l2, l3, l4, l5)
+	if private {
+		res = slices.DeleteFunc(res, snaptype.IsPrivateName)
+	}
+	return res, nil
 }
 
 func (d *Downloader) Close() {

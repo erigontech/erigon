@@ -14,6 +14,7 @@ import (
 
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -26,12 +27,16 @@ func ChainTomlPath(snapDir string) string {
 
 // GenerateChainToml scans all .torrent files in snapDir, extracts their info-hashes,
 // and produces a deterministic TOML representation (sorted name = "hash" pairs).
-// The output is byte-identical across nodes with the same set of .torrent files.
 func GenerateChainToml(snapDir string) ([]byte, error) {
 	torrentDir := snapDir
 	entries, err := os.ReadDir(torrentDir)
 	if err != nil {
 		return nil, fmt.Errorf("reading snap dir: %w", err)
+	}
+
+	private, err := snaptype.HasPrivateMarker(snapDir)
+	if err != nil {
+		return nil, err
 	}
 
 	type entry struct {
@@ -50,7 +55,7 @@ func GenerateChainToml(snapDir string) ([]byte, error) {
 		// the torrent hash, which changes chain.toml, which changes the hash…
 		// Consumers should discover chain.toml's info-hash via the ENR entry,
 		// not through the manifest itself.
-		if e.Name() == ChainTomlFileName+".torrent" {
+		if e.Name() == ChainTomlFileName+".torrent" || private && snaptype.IsPrivateName(e.Name()) {
 			continue
 		}
 
