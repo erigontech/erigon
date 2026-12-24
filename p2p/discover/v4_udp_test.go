@@ -457,6 +457,10 @@ func TestUDPv4_pingMatch(t *testing.T) {
 	crand.Read(randToken)
 
 	test.packetIn(nil, &v4wire.Ping{From: testRemote, To: testLocalAnnounced, Version: 4, Expiration: futureExp})
+	remoteID := enode.PubkeyToIDV4(&test.remotekey.PublicKey)
+	if time.Since(test.udp.db.LastPingReceived(remoteID, test.remoteaddr.Addr())) > bondExpiration {
+		t.Error("incoming ping was not recorded")
+	}
 	test.waitPacketOut(func(*v4wire.Pong, netip.AddrPort, []byte) {})
 	test.waitPacketOut(func(*v4wire.Ping, netip.AddrPort, []byte) {})
 	test.packetIn(errUnsolicitedReply, &v4wire.Pong{ReplyTok: randToken, To: testLocalAnnounced, Expiration: futureExp})
