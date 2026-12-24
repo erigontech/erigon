@@ -79,9 +79,13 @@ func Verify(
 			return
 		}
 		cfg, _ := snapcfg.KnownCfg(chain)
-		webseeds, _ := snapcfg.Webseeds(ctx, chain)
+		var webseeds []string
+		webseeds, err = snapcfg.Webseeds(ctx, chain)
+		if err != nil {
+			return
+		}
 		var baseUrl string
-		err := errors.New("no valid webseeds")
+		err = errors.New("no valid webseeds")
 		for _, webseed := range webseeds {
 			baseUrl, err = snapcfg.WebseedToUrl(webseed)
 			if err == nil {

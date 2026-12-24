@@ -622,11 +622,16 @@ var EmbeddedWebseeds = map[string][]string{
 }
 
 // Webseeds returns the webseeds of the snapshot branch the manifest comes from.
-func Webseeds(ctx context.Context, chain string) ([]string, bool) {
+func Webseeds(ctx context.Context, chain string) ([]string, error) {
+	embedded, public := EmbeddedWebseeds[chain]
+	if !public {
+		// A dev or custom chain publishes no public snapshots, so having no
+		// list is its normal state, not a failure to report.
+		return nil, nil
+	}
 	branch := snapshotGitBranch()
 	if branch == ver.DefaultSnapshotGitBranch { // the embedded list is the default branch's
-		embedded, ok := EmbeddedWebseeds[chain]
-		return embedded, ok
+		return embedded, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, webseedsFetchTimeout)
 	defer cancel()
@@ -635,10 +640,11 @@ func Webseeds(ctx context.Context, chain string) ([]string, bool) {
 		// EmbeddedWebseeds is the default branch's bucket, a different
 		// snapshot generation: pairing it with this branch's preverified
 		// infohashes mismatches every file, so no webseed beats the wrong one.
-		log.Warn("[snapshots] no usable webseed list for the snapshot branch, continuing without one", "branch", branch, "chain", chain, "err", err)
-		return nil, false
+		// Nothing downstream can tell a node with no webseed from one whose
+		// chain needs none, so the caller is told rather than left to stall.
+		return nil, fmt.Errorf("no usable webseed list for snapshot branch %q of chain %q: %w", branch, chain, err)
 	}
-	return slices.Sorted(maps.Values(named)), true
+	return slices.Sorted(maps.Values(named)), nil
 }
 
 // branchWebseeds fetches and validates a branch's webseed list, retrying while

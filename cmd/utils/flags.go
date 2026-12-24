@@ -2538,9 +2538,14 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			// Unfortunately we don't take webseed URL here in the native format.
 			webseedsList = common.CliString2Array(ctx.String(WebSeedsFlag.Name))
 		} else {
-			if known, ok := snapcfg.Webseeds(nodeCtx, chain); ok {
-				webseedsList = append(webseedsList, known...)
+			known, err := snapcfg.Webseeds(nodeCtx, chain)
+			if err != nil {
+				// Starting without one leaves the node unable to fetch over
+				// HTTP at all, which surfaces much later as a stalled sync
+				// with no cause attached. Pass --webseed to override.
+				Fatalf("%v", err)
 			}
+			webseedsList = append(webseedsList, known...)
 		}
 		cfg.TorrentTrackerPort = ctx.Int(TorrentTrackerPortFlag.Name)
 		downloaderCfg, err = downloadercfg.New(
