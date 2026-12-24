@@ -194,7 +194,7 @@ type frameStacks struct {
 	spans  []stackSpan
 }
 
-const stackChunkLen = 4 * stackLimit
+const stackChunkLen = 2 * stackLimit
 
 type stackChunk [stackChunkLen]uint256.Int
 

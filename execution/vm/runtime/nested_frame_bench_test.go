@@ -14,7 +14,7 @@ func BenchmarkNestedFrameParallelColdPool(b *testing.B) {
 		b.Run(map[bool]string{false: "warm", true: "cold"}[gc], func(b *testing.B) {
 			envs := make([]*nestedFrameEnv, 10)
 			for i := range envs {
-				envs[i] = newNestedFrameEnv(b, 251, vm.GAS, vm.GAS, vm.SSTORE)
+				envs[i] = newNestedFrameEnv(b, 251, 3, vm.GAS, vm.GAS, vm.SSTORE)
 			}
 			for b.Loop() {
 				if gc {
