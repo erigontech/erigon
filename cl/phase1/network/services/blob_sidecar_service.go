@@ -117,7 +117,7 @@ func (b *blobSidecarService) ProcessMessage(ctx context.Context, subnetId *uint6
 		return ErrIgnore
 	}
 
-	sidecarVersion := b.beaconCfg.GetCurrentStateVersion(msg.SignedBlockHeader.Header.Slot / b.beaconCfg.SlotsPerEpoch)
+	sidecarVersion := b.beaconCfg.GetCurrentStateVersion(header.Slot / b.beaconCfg.SlotsPerEpoch)
 	// [REJECT] The sidecar's index is consistent with MAX_BLOBS_PER_BLOCK -- i.e. blob_sidecar.index < MAX_BLOBS_PER_BLOCK.
 	maxBlobsPerBlock := b.beaconCfg.MaxBlobsPerBlockByVersion(sidecarVersion)
 	if msg.Index >= maxBlobsPerBlock {
@@ -129,26 +129,24 @@ func (b *blobSidecarService) ProcessMessage(ctx context.Context, subnetId *uint6
 		return ErrBlobIndexOutOfRange
 	}
 	currentSlot := b.ethClock.GetCurrentSlot()
-	sidecarSlot := msg.SignedBlockHeader.Header.Slot
 	// [IGNORE] The block is not from a future slot (with a MAXIMUM_GOSSIP_CLOCK_DISPARITY allowance) -- i.e. validate that
 	// signed_beacon_block.message.slot <= current_slot (a client MAY queue future blocks for processing at the appropriate slot).
-	if currentSlot < sidecarSlot && !b.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(sidecarSlot) {
+	if currentSlot < header.Slot && !b.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(header.Slot) {
 		return ErrIgnore
 	}
 
 	// [IGNORE] The sidecar is from a slot greater than the latest finalized slot -- i.e. validate that block_header.slot > compute_start_slot_at_epoch(store.finalized_checkpoint.epoch)
-	// One finalized checkpoint for both finality checks below, so that a checkpoint update between
-	// them cannot turn an ignored sidecar into a rejected one.
+	// Both finality checks use one checkpoint, as for data column sidecars.
 	finalizedCheckpoint := b.forkchoiceStore.FinalizedCheckpoint()
 	finalizedStartSlot, ok := safeMultiplyUint64(finalizedCheckpoint.Epoch, b.beaconCfg.SlotsPerEpoch)
 	if !ok {
 		return errors.New("finalized checkpoint slot is not representable")
 	}
-	if sidecarSlot <= finalizedStartSlot {
+	if header.Slot <= finalizedStartSlot {
 		return ErrIgnore
 	}
 
-	blockRoot, err := msg.SignedBlockHeader.Header.HashSSZ()
+	blockRoot, err := header.HashSSZ()
 	if err != nil {
 		return err
 	}
@@ -157,7 +155,7 @@ func (b *blobSidecarService) ProcessMessage(ctx context.Context, subnetId *uint6
 		return ErrIgnore
 	}
 
-	parentHeader, has := b.forkchoiceStore.GetHeader(msg.SignedBlockHeader.Header.ParentRoot)
+	parentHeader, has := b.forkchoiceStore.GetHeader(header.ParentRoot)
 	if !has {
 		// [REJECT] The sidecar's block's parent passes validation.
 		if b.forkchoiceStore.FailedStateTransition(header.ParentRoot) {
@@ -165,7 +163,7 @@ func (b *blobSidecarService) ProcessMessage(ctx context.Context, subnetId *uint6
 		}
 		return ErrIgnore
 	}
-	if msg.SignedBlockHeader.Header.Slot <= parentHeader.Slot {
+	if header.Slot <= parentHeader.Slot {
 		return ErrInvalidSidecarSlot
 	}
 	// [REJECT] The finalized checkpoint is an ancestor, clamped to the anchor slot.
