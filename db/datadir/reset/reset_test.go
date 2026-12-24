@@ -451,7 +451,7 @@ func TestResetRefusesBadPrivateMarker(t *testing.T) {
 		}
 		makeEntries(t, startEntries, root)
 		r := makeTestingReset(t, startEntries, root, "", ".")
-		qt.Assert(t, qt.ErrorMatches(r.Run(), ".*" + snaptype.PrivateMarkerName + ".*"))
+		qt.Assert(t, qt.ErrorMatches(r.Run(), ".*"+snaptype.PrivateMarkerName+".*"))
 		checkFs(t, root.FS(), haveEntries(startEntries...)...)
 	})
 }

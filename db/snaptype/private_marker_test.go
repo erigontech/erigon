@@ -65,8 +65,8 @@ func TestPrivateMarkerThatCannotBeReadIsAnError(t *testing.T) {
 func TestPrivateNames(t *testing.T) {
 	isPrivate := privateNamesOfMarkedDir(t, t.TempDir())
 	for name, private := range map[string]bool{
-		snaptype.PrivateMarkerName: true,
-		snaptype.PrivateMarkerName + ".torrent": true,
+		snaptype.PrivateMarkerName:                    true,
+		snaptype.PrivateMarkerName + ".torrent":       true,
 		"v1.1-000020-000030-beaconblocks.seg":         true,
 		"v1.1-000020-000030-beaconblocks.idx":         true,
 		"v1.1-000020-000030-beaconblocks.seg.torrent": true,
