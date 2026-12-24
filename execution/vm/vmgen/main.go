@@ -388,7 +388,7 @@ func inlineReturns(body string, o fastOp) string {
 		case res != "nil":
 			log.Fatalf("%s: a successful return with data cannot stay in the loop", o.name)
 		case next == "pc" && o.run:
-			step = "pc++\nn := min(callContext.Contract.jumpdestsAt(pc), gasLeft/params.JumpdestGas)\ngasLeft -= n * params.JumpdestGas\npc += n\ncontinue run"
+			step = "pc++\nn := leadingJumpdests(callContext.Contract.Code[pc:], gasLeft/params.JumpdestGas)\ngasLeft -= n * params.JumpdestGas\npc += n\ncontinue run"
 		case next == "pc":
 			step = "pc++\ncontinue run"
 		case o.jump:

@@ -108,17 +108,15 @@ func (c *Contract) analysedJumpdest(dest *uint256.Int) bool {
 	return c.analysis != nil && dest.IsUint64() && dest.Uint64() < uint64(len(c.Code)) && c.analysis.isJumpdest(dest.Uint64())
 }
 
-// jumpdestsAt returns how many JUMPDEST bytes start at pc. Bytes that follow
-// a JUMPDEST are opcodes, so the count needs no analysis.
-func (c *Contract) jumpdestsAt(pc uint64) uint64 {
-	if pc >= uint64(len(c.Code)) || c.Code[pc] != byte(JUMPDEST) {
+// leadingJumpdests returns how many JUMPDEST bytes start code, at most limit. Bytes that
+// follow a JUMPDEST are opcodes, so the count needs no analysis. The scan reads no byte
+// past the limit, so a frame that has gas for a few JUMPDESTs does not scan the whole code.
+func leadingJumpdests(code []byte, limit uint64) uint64 {
+	const jumpdests = 0x5b5b5b5b5b5b5b5b
+	code = code[:min(limit, uint64(len(code)))]
+	if len(code) == 0 || code[0] != byte(JUMPDEST) {
 		return 0
 	}
-	return leadingJumpdests(c.Code[pc:])
-}
-
-func leadingJumpdests(code []byte) uint64 {
-	const jumpdests = 0x5b5b5b5b5b5b5b5b
 	n := 0
 	for ; n+8 <= len(code); n += 8 {
 		if x := binary.LittleEndian.Uint64(code[n:]) ^ jumpdests; x != 0 {

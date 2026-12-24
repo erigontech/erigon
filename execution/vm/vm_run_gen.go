@@ -131,7 +131,7 @@ run:
 				if gasLeft >= params.JumpdestGas {
 					gasLeft -= params.JumpdestGas
 					pc++
-					n := min(callContext.Contract.jumpdestsAt(pc), gasLeft/params.JumpdestGas)
+					n := leadingJumpdests(callContext.Contract.Code[pc:], gasLeft/params.JumpdestGas)
 					gasLeft -= n * params.JumpdestGas
 					pc += n
 					continue run
