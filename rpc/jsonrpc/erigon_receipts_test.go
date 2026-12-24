@@ -826,7 +826,9 @@ func TestGetLogs_LogQueryLimitUnlimited(t *testing.T) {
 // The erigon log endpoints apply the same --rpc.logs.querylimit as eth_getLogs.
 func TestErigonLogsLogQueryLimitExceeded(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	api := NewErigonAPI(newBaseApiWithLimits(m, 0, 0, 2), m.DB, nil)
+	base := newBaseApiWithLimits(m, 0, 0, 2)
+	api := NewErigonAPI(base, m.DB, nil)
+	overlay := NewOverlayAPI(base, m.DB, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, NewOtterscanAPI(base, m.DB, 25))
 	calls := map[string]func(filters.FilterCriteria) error{
 		"erigon_getLogs": func(crit filters.FilterCriteria) error {
 			_, err := api.GetLogs(context.Background(), crit)
@@ -836,13 +838,17 @@ func TestErigonLogsLogQueryLimitExceeded(t *testing.T) {
 			_, err := api.GetLatestLogs(context.Background(), crit, filters.LogFilterOptions{})
 			return err
 		},
+		"overlay_getLogs": func(crit filters.FilterCriteria) error {
+			_, err := overlay.GetLogs(context.Background(), crit, nil, nil)
+			return err
+		},
 	}
-	crits := map[string]filters.FilterCriteria{
+	cases := map[string]filters.FilterCriteria{
 		"addresses": {Addresses: make(common.Addresses, 3)},
 		"topics":    {Topics: [][]common.Hash{make([]common.Hash, 3)}},
 	}
 	for method, call := range calls {
-		for name, crit := range crits {
+		for name, crit := range cases {
 			t.Run(method+"/"+name, func(t *testing.T) {
 				crit.FromBlock, crit.ToBlock = big.NewInt(0), big.NewInt(10)
 				err := call(crit)
@@ -854,6 +860,36 @@ func TestErigonLogsLogQueryLimitExceeded(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestErigonGetLatestLogsLogQueryLimitBoundsTheIndexQuery(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := NewErigonAPI(newBaseApiWithLimits(m, 0, 0, 2), m.DB, nil)
+	a, b, c, d := common.HexToHash("0x1"), common.HexToHash("0x2"), common.HexToHash("0x3"), common.HexToHash("0x4")
+	twoPositions := filters.FilterCriteria{Topics: [][]common.Hash{{a, b}, {c, d}}}
+
+	t.Run("in order", func(t *testing.T) {
+		_, err := api.GetLatestLogs(context.Background(), twoPositions, filters.LogFilterOptions{})
+		require.NoError(t, err)
+	})
+	t.Run("ignore topics order", func(t *testing.T) {
+		_, err := api.GetLatestLogs(context.Background(), twoPositions, filters.LogFilterOptions{IgnoreTopicsOrder: true})
+
+		var rpcErr rpc.Error
+		require.ErrorAs(t, err, &rpcErr)
+		assert.Equal(t, fmt.Sprintf(errExceedLogQueryLimit, 2), rpcErr.Error())
+	})
+	t.Run("too many positions", func(t *testing.T) {
+		positions := make([][]common.Hash, filters.MaxTopicPositions+1)
+		for i := range positions {
+			positions[i] = []common.Hash{a, b}
+		}
+		_, err := api.GetLatestLogs(context.Background(), filters.FilterCriteria{Topics: positions}, filters.LogFilterOptions{})
+
+		var rpcErr rpc.Error
+		require.ErrorAs(t, err, &rpcErr)
+		assert.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+	})
 }
 
 // TestGetLatestLogs_LogCountExceedsMaxResults verifies that erigon_getLatestLogs
