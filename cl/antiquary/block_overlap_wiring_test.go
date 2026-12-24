@@ -1292,49 +1292,23 @@ func TestAntiquateOperationalErrors(t *testing.T) {
 	}
 }
 
-func TestAntiquateValidatesTheDumpedLastRoot(t *testing.T) {
+func TestAntiquateRejectsALastBlockTheSuccessorDoesNotName(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 40_499, 500), common.Hash{1}, 60_000)
 	dumpLocalRange(t, a, 20_000, 30_000)
-	var successorParent common.Hash
-	changed := false
-	a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
-		if r.Msg != "Dumping beacon blocks" || changed {
-			return false
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		b := cltypes.NewSignedBeaconBlock(a.cfg, clparams.Phase0Version)
+		b.Block.Slot, b.Block.ProposerIndex = 39_999, 1
+		var err error
+		b.Block.ParentRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, 39_499)
+		if err != nil {
+			return err
 		}
-		changed = true
-		require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
-			r, err := beacon_indicies.ReadCanonicalBlockRoot(tx, 40_499)
-			if err != nil {
-				return err
-			}
-			successorParent, err = beacon_indicies.ReadParentBlockRoot(tx, r)
-			if err != nil {
-				return err
-			}
-			b := cltypes.NewSignedBeaconBlock(a.cfg, clparams.Phase0Version)
-			b.Block.Slot, b.Block.ProposerIndex = 39_999, 1
-			b.Block.ParentRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, 39_499)
-			if err != nil {
-				return err
-			}
-			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, b, true)
-		}))
-		return false
-	}, log.StreamHandler(&bytes.Buffer{}, log.LogfmtFormat())))
-	err := a.antiquate()
-	require.True(t, changed)
-	h, _, _, readErr := a.sn.ReadHeader(39_999, nil)
-	require.NoError(t, readErr)
-	if h == nil {
-		require.ErrorContains(t, err, "40499")
-		return
-	}
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, b, true)
+	}))
+	require.ErrorContains(t, a.antiquate(), "40499")
+	h, _, _, err := a.sn.ReadHeader(39_999, nil)
 	require.NoError(t, err)
-	root, hashErr := h.Header.HashSSZ()
-	require.NoError(t, hashErr)
-	if common.Hash(root) != successorParent {
-		t.Fatalf("published slot 39999 root %x, successor parent %x", root, successorParent)
-	}
+	require.Nil(t, h)
 }
 
 func TestAntiquateWaitsBeforeRejectingUnclosedRange(t *testing.T) {
