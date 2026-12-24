@@ -18,6 +18,7 @@ package antiquary
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sync/atomic"
 	"time"
@@ -714,14 +715,26 @@ func (s *Antiquary) antiquateBlobs() error {
 		return nil
 	}
 	blobCount := freezeblocks.BlobCountFromBlocks(s.ctx, s.sn, s.snReader)
-	requiredFrom := currentBlobsProgress
-	if s.blobsArchiveFromSlot > 0 && s.sn.FrozenBlobs() == 0 {
+	requiredFrom, floor := currentBlobsProgress, uint64(0)
+	if s.blobsArchiveFromSlot > 0 {
 		serveFloor := s.cfg.BlobSidecarServeRangeStartSlot(s.currentSlot())
-		requiredFrom = max(s.cfg.DenebForkEpoch*s.cfg.SlotsPerEpoch, clparams.MinBlobRetentionFloor(s.blobsArchiveFromSlot, serveFloor))
+		floor = max(s.cfg.DenebForkEpoch*s.cfg.SlotsPerEpoch, clparams.MinBlobRetentionFloor(s.blobsArchiveFromSlot, serveFloor))
+		if s.sn.FrozenBlobs() == 0 {
+			requiredFrom = floor
+		}
 	}
 	complete, err := s.blobSegmentComplete(roTx, requiredFrom, to, blobCount)
-	if err != nil || !complete {
+	if err != nil {
 		return err
+	}
+	if !complete {
+		if s.blobCheckedTo < floor {
+			return fmt.Errorf("blob snapshots end at slot %d and cannot be extended: the blobs of slot %d are missing and the backfill does not fetch them; "+
+				"remove the blob snapshot files (freezing then starts at the next %d-slot boundary at or above the archive start), "+
+				"or set --caplin.blobs-archive-from-slot from %d to %d or lower, with peers or a --caplin.blobs-backfill-endpoint that still serve these blobs",
+				currentBlobsProgress, s.blobCheckedTo, snaptype.CaplinMergeLimit, s.blobsArchiveFromSlot, currentBlobsProgress)
+		}
+		return nil
 	}
 	roTx.Rollback()
 	s.logger.Info("[Antiquary] Antiquating blobs", "from", currentBlobsProgress, "to", to, "backlogTo", backlogTo)

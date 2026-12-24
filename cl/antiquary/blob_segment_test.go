@@ -471,3 +471,60 @@ func TestFirstBoundedBlobDumpReadsNoBlockBelowDeneb(t *testing.T) {
 	require.Equal(t, []uint64{2 * limit}, blobSegmentStarts(b.sn))
 	require.Equal(t, 2*limit, reader.lowest)
 }
+
+func newFullBlobArchive(t *testing.T) *blobStep {
+	t.Helper()
+	b := newBlobStep(t, 0, 3*snaptype.CaplinMergeLimit)
+	b.cfg.MinEpochsForBlobSidecarsRequests = 625
+	require.NoError(t, b.a.antiquateBlobs())
+	require.Equal(t, []uint64{0}, blobSegmentStarts(b.sn))
+	return b
+}
+
+func TestAntiquateBlobsReportsBlobSnapshotsItCannotExtend(t *testing.T) {
+	const start, currentSlot, missing = uint64(45_000), uint64(64_000), uint64(12_000)
+	b := newFullBlobArchive(t)
+	root := b.addBlobBlock(t, missing)
+	b.storeSidecar(t, missing, root)
+
+	b.a.SetBlobsArchiveFromSlot(start, func() uint64 { return currentSlot })
+	floor := clparams.CaplinConfig{ArchiveBlobs: true, BlobsArchiveFromSlot: start}.BlobRetentionFloor(b.cfg, currentSlot)
+	require.NoError(t, b.storage.PruneBelow(floor))
+	require.NoError(t, b.a.RetireBlobSnapshotsBelow(floor))
+	require.False(t, b.hasHotBlob(t, missing, root))
+	require.Empty(t, b.backfillRequest(t, start, currentSlot))
+
+	for range 2 {
+		err := b.a.antiquateBlobs()
+		require.ErrorContains(t, err, "blob snapshots end at slot 10000")
+		require.ErrorContains(t, err, "the blobs of slot 12000 are missing")
+		require.ErrorContains(t, err, "remove the blob snapshot files")
+		require.ErrorContains(t, err, "--caplin.blobs-archive-from-slot from 45000 to 10000 or lower")
+	}
+	require.Equal(t, []uint64{0}, blobSegmentStarts(b.sn))
+}
+
+func TestAntiquateBlobsWaitsWhileTheBackfillStillFetchesTheGap(t *testing.T) {
+	const missing = uint64(12_000)
+	for _, tc := range []struct {
+		name               string
+		start, currentSlot uint64
+	}{
+		{name: "the blob snapshots end inside the serving window", start: 15_000, currentSlot: 29_000},
+		{name: "the missing blob is at the archive start", start: missing, currentSlot: 64_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newFullBlobArchive(t)
+			root := b.addBlobBlock(t, missing)
+			b.a.SetBlobsArchiveFromSlot(tc.start, func() uint64 { return tc.currentSlot })
+
+			require.NoError(t, b.a.antiquateBlobs())
+			require.Contains(t, b.backfillRequest(t, tc.start, tc.currentSlot), fmt.Sprintf("%x", root))
+			require.Equal(t, []uint64{0}, blobSegmentStarts(b.sn))
+
+			b.storeSidecar(t, missing, root)
+			require.NoError(t, b.a.antiquateBlobs())
+			require.Equal(t, []uint64{0, snaptype.CaplinMergeLimit}, blobSegmentStarts(b.sn))
+		})
+	}
+}
