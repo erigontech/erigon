@@ -1668,6 +1668,7 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 		return err
 	}
 	list = slices.DeleteFunc(list, notOwned)
+	segments := slices.Clone(list)
 	list, superseded := supersededEqualRangeVersions(list)
 	// A hidden file covers nothing yet: its smaller files stay until every type has its range.
 	hidden := s.hiddenFiles()
@@ -1725,7 +1726,12 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 		s.recalcVisibleFiles(s.alignMin, retired)
 	}()
 
-	s.removeOrphanedIdx(supersededIdx)
+	orphaned := slices.DeleteFunc(accessorsToRemove, func(idx snaptype.FileInfo) bool {
+		return slices.ContainsFunc(segments, func(sn snaptype.FileInfo) bool {
+			return sn.Type.Enum() == idx.Type.Enum() && sn.From == idx.From && sn.To == idx.To
+		})
+	})
+	s.removeOrphanedIdx(append(supersededIdx, orphaned...))
 
 	// The merge is already committed by this point, so a leftover that cannot be unlinked must not
 	// be reported as a failed merge.

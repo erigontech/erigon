@@ -35,8 +35,10 @@ import (
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -213,4 +215,59 @@ func TestRetireKeepsCaplinFiles(t *testing.T) {
 			require.ElementsMatch(t, files, caplinBlockAndBlobFiles(t, dirs))
 		})
 	}
+}
+
+func TestRetireOrphanedCaplinIdx(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	for _, typ := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+		for _, tc := range []struct {
+			name       string
+			ranges     [2][2]uint64
+			lostSeg    int
+			idxRemoved bool
+		}{
+			{"covered idx without seg is removed", [2][2]uint64{{0, 2 * limit}, {0, limit}}, 1, true},
+			{"covered idx with seg stays", [2][2]uint64{{0, 2 * limit}, {0, limit}}, 0, false},
+			{"uncovered idx without seg stays", [2][2]uint64{{0, limit}, {limit, 2 * limit}}, 1, false},
+		} {
+			t.Run(typ.Name()+" "+tc.name, func(t *testing.T) {
+				dirs, _, closeDB := openRetireDatadir(t, networkname.Mainnet)
+				closeDB()
+				var files [2][]string
+				for i, r := range tc.ranges {
+					files[i] = writeCaplinSegment(t, dirs, typ, r[0], r[1])
+				}
+				segPath, idxPath, torrentPath := files[tc.lostSeg][0], files[tc.lostSeg][1], files[tc.lostSeg][2]
+				require.NoError(t, os.Remove(segPath))
+				require.NoError(t, os.Remove(torrentPath))
+				want := files[1-tc.lostSeg]
+				if !tc.idxRemoved {
+					want = append(want, idxPath)
+				}
+
+				require.NoError(t, doRetireCommand(t.Context(), &cli.Command{}, dirs))
+
+				require.ElementsMatch(t, want, caplinBlockAndBlobFiles(t, dirs))
+			})
+		}
+	}
+}
+
+func TestRetireRemovesOrphanedBlockIdx(t *testing.T) {
+	dirs, _, closeDB := openRetireDatadir(t, networkname.Mainnet)
+	closeDB()
+	txnFiles := func() []string {
+		files, err := filepath.Glob(filepath.Join(dirs.Snap, "*-transactions*"))
+		require.NoError(t, err)
+		return files
+	}
+	typ := snaptype2.Transactions.Enum()
+	duWriteSegment(t, dirs.Snap, 0, 2_000, typ)
+	want := txnFiles()
+	duWriteSegment(t, dirs.Snap, 0, 1_000, typ)
+	require.NoError(t, os.Remove(filepath.Join(dirs.Snap, snaptype.SegmentFileName(version.V1_0, 0, 1_000, typ))))
+
+	require.NoError(t, doRetireCommand(t.Context(), &cli.Command{}, dirs))
+
+	require.ElementsMatch(t, want, txnFiles())
 }

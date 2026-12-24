@@ -2777,6 +2777,24 @@ func TestRemoveOverlapsKeepsTheSmallerFilesOfAHiddenMergedFile(t *testing.T) {
 	require.FileExists(t, filepath.Join(dir, snaptype.SegmentFileName(version.V1_0, 0, 100_000, snaptype2.Bodies.Enum())))
 }
 
+func TestRemoveOverlapsUnlinksOrphanedIdxAfterTheCallback(t *testing.T) {
+	logger := log.New()
+	dir := t.TempDir()
+	createTestSegmentFile(t, 0, 2_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	createTestSegmentFile(t, 0, 1_000, snaptype2.Enums.Headers, dir, version.V1_1, logger)
+	orphan := snaptype.IdxFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers.String())
+	require.NoError(t, os.Remove(filepath.Join(dir, snaptype.SegmentFileName(version.V1_1, 0, 1_000, snaptype2.Enums.Headers))))
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+
+	var deleted []string
+	require.NoError(t, s.RemoveOverlaps(func(l []string) error { deleted = append(deleted, l...); return nil }))
+
+	require.Equal(t, []string{orphan}, deleted)
+	require.NoFileExists(t, filepath.Join(dir, orphan))
+}
+
 // Caplin merges beacon blocks alone, so a merged beacon file stays visible and the cleanup removes its inputs.
 func TestCaplinMergedFileReplacesItsInputs(t *testing.T) {
 	logger := log.New()
