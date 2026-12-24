@@ -251,6 +251,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			copy(forkVersion[:], stateBytes[forkCurrentVersionOffset:forkCurrentVersionOffset+4])
 			if entry, ok := beaconConfig.ForkVersionSchedule[forkVersion]; ok {
 				actualVersion = entry.StateVersion
+			} else if targetVersion >= clparams.IzarVersion {
+				return fmt.Errorf("genesis state has fork version %#x, which the config does not have, IZAR_FORK_VERSION is %#08x", forkVersion[:], uint32(beaconConfig.IzarForkVersion))
 			}
 		}
 
@@ -304,7 +306,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	if genesisState != nil {
 		if err := genesisDb.Initialize(genesisState); err != nil {
-			return err
+			return fmt.Errorf("initialize the genesis state in %s: %w", dirs.CaplinGenesis, err)
 		}
 	} else {
 		genesisState, err = genesisDb.ReadGenesisState()
