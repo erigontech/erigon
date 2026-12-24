@@ -37,6 +37,7 @@ func (a *ApiHandler) getSpec(w http.ResponseWriter, r *http.Request) (*beaconhtt
 		ReorgMaxEpochsSinceFinalization   uint64 `json:"REORG_MAX_EPOCHS_SINCE_FINALIZATION,string"`
 		ProposerReorgCutoffBps            uint64 `json:"PROPOSER_REORG_CUTOFF_BPS,string"`
 		ConfirmationByzantineThreshold    uint64 `json:"CONFIRMATION_BYZANTINE_THRESHOLD,string"`
+		SafeSlotsToImportOptimistically   uint64 `json:"SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY,string"`
 		CellsPerExtBlob                   uint64 `json:"CELLS_PER_EXT_BLOB,string"`
 		FieldElementsPerCell              uint64 `json:"FIELD_ELEMENTS_PER_CELL,string"`
 		FieldElementsPerExtBlob           uint64 `json:"FIELD_ELEMENTS_PER_EXT_BLOB,string"`
@@ -58,6 +59,7 @@ func (a *ApiHandler) getSpec(w http.ResponseWriter, r *http.Request) (*beaconhtt
 		ReorgMaxEpochsSinceFinalization:   clparams.ReorgMaxEpochsSinceFinalization,
 		ProposerReorgCutoffBps:            clparams.ProposerReorgCutoffBps,
 		ConfirmationByzantineThreshold:    clparams.ConfirmationByzantineThreshold,
+		SafeSlotsToImportOptimistically:   clparams.SafeSlotsToImportOptimistically,
 		CellsPerExtBlob:                   params.CellsPerExtBlob,
 		FieldElementsPerCell:              params.FieldElementsPerCell,
 		FieldElementsPerExtBlob:           params.FieldElementsPerExtBlob,
