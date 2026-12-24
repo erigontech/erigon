@@ -17,6 +17,7 @@
 package antiquary
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -306,22 +307,26 @@ func TestAntiquateBlobsWaitsForTheBlobsBetweenTheStartAndTheFirstSegment(t *test
 	require.True(t, b.hasHotBlob(t, slot, root), "a blob below the first segment has no frozen copy")
 }
 
-func TestBlobArchiveStartingOnABoundaryPassesTheIntegrityCheckAfterReopen(t *testing.T) {
-	const start = uint64(2 * snaptype.CaplinMergeLimit)
-	b := newBlobStep(t, 0, 3*snaptype.CaplinMergeLimit)
-	require.NoError(t, b.db.Update(t.Context(), func(tx kv.RwTx) error {
-		return rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, start)
-	}))
-	b.a.SetBlobsArchiveFromSlot(start)
-	require.NoError(t, b.a.antiquateBlobs())
+func TestBoundedBlobArchivePassesTheIntegrityCheckAfterReopen(t *testing.T) {
+	const limit = uint64(snaptype.CaplinMergeLimit)
+	for _, start := range []uint64{limit + limit/2, 2 * limit} {
+		t.Run(fmt.Sprint(start), func(t *testing.T) {
+			b := newBlobStep(t, 0, 3*limit)
+			require.NoError(t, b.db.Update(t.Context(), func(tx kv.RwTx) error {
+				return rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, start)
+			}))
+			b.a.SetBlobsArchiveFromSlot(start)
+			require.NoError(t, b.a.antiquateBlobs())
 
-	var stored uint64
-	require.NoError(t, b.db.View(t.Context(), func(tx kv.Tx) (err error) {
-		stored, err = rawdb.ReadCaplinBlobsArchiveFromSlot(tx)
-		return err
-	}))
-	require.Equal(t, start, stored)
-	sn := b.reopen(t)
-	require.Equal(t, []uint64{stored}, blobSegmentStarts(sn))
-	require.NoError(t, integrity.CheckCaplinBlobSidecars(t.Context(), b.db, sn, b.cfg, stored, true, nil, b.logger))
+			var stored uint64
+			require.NoError(t, b.db.View(t.Context(), func(tx kv.Tx) (err error) {
+				stored, err = rawdb.ReadCaplinBlobsArchiveFromSlot(tx)
+				return err
+			}))
+			require.Equal(t, start, stored)
+			sn := b.reopen(t)
+			require.Equal(t, []uint64{2 * limit}, blobSegmentStarts(sn))
+			require.NoError(t, integrity.CheckCaplinBlobSidecars(t.Context(), b.db, sn, b.cfg, stored, true, nil, b.logger))
+		})
+	}
 }
