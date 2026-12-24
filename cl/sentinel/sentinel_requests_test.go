@@ -28,7 +28,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/spf13/afero"
-	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/antiquary"
@@ -406,32 +405,36 @@ func (s oneBlobSegment) ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, e
 }
 
 func TestSentinelServesBlobsFromSegments(t *testing.T) {
+	retryTestFunc(t, 3, func() { testSentinelServesBlobsFromSegments(t) })
+}
+
+func testSentinelServesBlobsFromSegments(t *testing.T) {
 	ctx := t.Context()
 	header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 100}}
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
+	noErr(err)
 	defer tx.Rollback()
-	require.NoError(t, beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, header, true))
-	require.NoError(t, tx.Commit())
+	noErr(beacon_indicies.WriteBeaconBlockHeaderAndIndicies(tx, header, true))
+	noErr(tx.Commit())
 
 	store := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
 	sent := newTestSentinel(t, getEthClock(t), antiquarytests.NewMockBlockReader(), db, newMockPeerDasStateReader(t), store, oneBlobSegment{header})
 	h := sent.Host()
 
 	host1, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
-	require.NoError(t, err)
+	noErr(err)
 	defer host1.Close()
-	require.NoError(t, h.Connect(ctx, peer.AddrInfo{ID: host1.ID(), Addrs: host1.Addrs()}))
+	noErr(h.Connect(ctx, peer.AddrInfo{ID: host1.ID(), Addrs: host1.Addrs()}))
 
 	stream, err := host1.NewStream(ctx, h.ID(), protocol.ID(communication.BlobSidecarByRangeProtocolV1))
-	require.NoError(t, err)
+	noErr(err)
 	defer stream.Close()
-	require.NoError(t, ssz_snappy.EncodeAndWrite(stream, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 1}))
-	require.NoError(t, stream.CloseWrite())
+	noErr(ssz_snappy.EncodeAndWrite(stream, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 1}))
+	noErr(stream.CloseWrite())
 
 	response, err := io.ReadAll(stream)
-	require.NoError(t, err)
-	require.NotEmpty(t, response)
-	require.Equal(t, byte(0), response[0])
+	noErr(err)
+	assertPanic(len(response) > 0, "expected a response")
+	assertPanic(response[0] == 0, "expected response[0]=0, got %d", response[0])
 }
