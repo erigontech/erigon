@@ -550,7 +550,9 @@ run:
 							value[1] = value[1]<<n | value[0]>>1>>(63-n)
 							value[0] <<= n
 						case shift.LtUint64(256):
+							callContext.gas, callContext.savedPC = gasLeft, pc
 							value.Lsh(value, uint(shift.Uint64()))
+							gasLeft, pc = callContext.gas, callContext.savedPC
 						default:
 							value.Clear()
 						}
@@ -570,7 +572,9 @@ run:
 							value[2] = value[2]>>n | value[3]<<1<<(63-n)
 							value[3] >>= n
 						case shift.LtUint64(256):
+							callContext.gas, callContext.savedPC = gasLeft, pc
 							value.Rsh(value, uint(shift.Uint64()))
+							gasLeft, pc = callContext.gas, callContext.savedPC
 						default:
 							value.Clear()
 						}
