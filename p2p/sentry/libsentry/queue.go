@@ -22,8 +22,6 @@ import (
 	"io"
 	"sync"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
@@ -56,29 +54,39 @@ type messageQueue[T protoreflect.ProtoMessage] struct {
 	mu    sync.Mutex
 	items []queuedMessage[T]
 	ready chan struct{}
+	space chan struct{} // closed on dequeue or shutdown to wake blocked peer event producers
 	bytes int
 	err   error // nil while open, the terminal error while draining, then io.EOF.
 }
 
-func (q *messageQueue[T]) push(message T) error {
+func (q *messageQueue[T]) push(ctx context.Context, message T) error {
 	size := proto.Size(message)
 	_, peerEvent := any(message).(*sentryproto.PeerEvent)
-	if size > MessagesQueueByteLimit && !peerEvent {
+	if size > MessagesQueueByteLimit {
 		return fmt.Errorf("sentry message exceeds queue byte limit: %d", size)
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	// A snapshot can exceed the transport queue. Backpressure its producers
+	// instead of evicting membership changes or forcing a replay loop.
+	// The byte budget also covers unknown fields from remote sentries.
+	for peerEvent && q.err == nil && (len(q.items) >= MessagesQueueSize/2 || q.bytes+size > MessagesQueueByteLimit) {
+		if q.space == nil {
+			q.space = make(chan struct{})
+		}
+		space := q.space
+		q.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-space:
+		}
+		q.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	if q.err != nil {
 		return io.EOF
-	}
-	// Peer events describe membership. A gap requires a fresh snapshot,
-	// so fail both ends immediately, even when a fan-in sender exits first.
-	if peerEvent && (len(q.items) >= MessagesQueueSize/2 || q.bytes+size > MessagesQueueByteLimit) {
-		q.items = nil
-		q.bytes = 0
-		q.err = status.Error(codes.ResourceExhausted, "sentry peer event queue overflow")
-		close(q.ready)
-		return q.err
 	}
 	for q.bytes+size > MessagesQueueByteLimit {
 		q.pop()
@@ -111,7 +119,16 @@ func (q *messageQueue[T]) pop() queuedMessage[T] {
 		q.items = q.items[1:]
 	}
 	q.bytes -= item.size
+	q.wakeSenders()
 	return item
+}
+
+// wakeSenders runs under mu. Fan-in may have several blocked producers.
+func (q *messageQueue[T]) wakeSenders() {
+	if q.space != nil {
+		close(q.space)
+		q.space = nil
+	}
 }
 
 // notify coalesces wake-ups: ready is a hint to recheck items under mu.
@@ -163,5 +180,6 @@ func (q *messageQueue[T]) close(err error) {
 		}
 		q.err = err
 		close(q.ready)
+		q.wakeSenders()
 	}
 }

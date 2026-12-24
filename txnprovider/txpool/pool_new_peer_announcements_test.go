@@ -515,14 +515,11 @@ func TestPeerStreamRestartClearsOnlyItsOwnRetries(t *testing.T) {
 		*queue = append(*queue, pendingFetch{h, r.at})
 	}
 	// Both the disconnect and a different peer's reconnect can be lost.
-	rejoined := fetchPeer{a, [64]byte{2}}
-	f.dropAlternate(rejoined)
-	connect := &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(rejoined.peerID), EventId: sentryproto.PeerEvent_Connect}
+	reconnected := fetchPeer{a, [64]byte{2}}
+	f.dropAlternate(reconnected)
+	connect := &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(reconnected.peerID), EventId: sentryproto.PeerEvent_Connect}
 	events, stream := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
-	for range libsentry.MessagesQueueSize / 2 {
-		require.NoError(t, events.Send(&sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(id), EventId: sentryproto.PeerEvent_Disconnect}))
-	}
-	require.Error(t, events.Send(connect))
+	events.Err(status.Error(codes.ResourceExhausted, "sentry peer event queue overflow"))
 	f.waitingReady = false
 	a.EXPECT().PeerEvents(gomock.Any(), gomock.Any()).Return(stream, nil)
 	require.Equal(t, codes.ResourceExhausted, status.Code(f.receivePeer(a)))
@@ -548,9 +545,9 @@ func TestPeerStreamRestartClearsOnlyItsOwnRetries(t *testing.T) {
 	f.wg.Wait()
 	require.Equal(t, 2, waitingPeers(pool))
 	r, _ := f.requested.Get(f.pending[0].hash[:])
-	f.addAlternate(r, rejoined)
+	f.addAlternate(r, reconnected)
 	f.addAlternate(r, lost)
-	require.Equal(t, []fetchPeer{other, rejoined}, r.alternates)
+	require.Equal(t, []fetchPeer{other, reconnected}, r.alternates)
 	replay.Close()
 	require.ErrorIs(t, <-done, io.EOF)
 	require.Equal(t, 1, waitingPeers(pool))

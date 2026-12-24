@@ -55,15 +55,21 @@ type UnregisterFunc = event.UnregisterFunc
 type RegisterOpt func(*registerOptions)
 
 func WithReplayConnected(ctx context.Context) RegisterOpt {
+	return withReplayConnected(ctx, nil)
+}
+
+func withReplayConnected(ctx context.Context, onStreamEnd func()) RegisterOpt {
 	return func(opts *registerOptions) {
 		opts.replayConnected = true
 		opts.replayConnectedCtx = ctx
+		opts.onStreamEnd = onStreamEnd
 	}
 }
 
 type registerOptions struct {
 	replayConnected    bool
 	replayConnectedCtx context.Context
+	onStreamEnd        func()
 }
 
 func applyRegisterOptions(opts []RegisterOpt) *registerOptions {
@@ -160,7 +166,7 @@ func (ml *MessageListener) RegisterPeerEventObserver(observer event.Observer[*se
 	if options.replayConnected {
 		// we always need to open a new stream to replay connected peers
 		ctx, cancel := context.WithCancel(options.replayConnectedCtx)
-		go ml.listenPeerEvents(ctx, uuid.New().String(), func(peerEvent *sentryproto.PeerEvent) error {
+		go ml.listenPeerEvents(ctx, uuid.New().String(), options.onStreamEnd, func(peerEvent *sentryproto.PeerEvent) error {
 			observer(peerEvent)
 			return nil
 		})
@@ -201,12 +207,31 @@ func (ml *MessageListener) listenInboundMessages(ctx context.Context) {
 }
 
 func (ml *MessageListener) listenPeerEventsBackground(ctx context.Context) {
-	ml.listenPeerEvents(ctx, "Background", ml.notifyPeerEventObservers)
+	ml.listenPeerEvents(ctx, "Background", nil, ml.notifyPeerEventObservers)
 }
 
-func (ml *MessageListener) listenPeerEvents(ctx context.Context, suffix string, handler func(*sentryproto.PeerEvent) error) {
+// End the old membership before the reconnect delay, even if the next
+// snapshot is empty. The pump handles each event before receiving again.
+type peerEventStream struct {
+	grpc.ClientStream
+	onEnd func()
+}
+
+func (s *peerEventStream) RecvMsg(msg any) error {
+	err := s.ClientStream.RecvMsg(msg)
+	if err != nil {
+		s.onEnd()
+	}
+	return err
+}
+
+func (ml *MessageListener) listenPeerEvents(ctx context.Context, suffix string, onEnd func(), handler func(*sentryproto.PeerEvent) error) {
 	streamFactory := func(ctx context.Context, sentryClient sentryproto.SentryClient) (grpc.ClientStream, error) {
-		return sentryClient.PeerEvents(ctx, &sentryproto.PeerEventsRequest{}, grpc.WaitForReady(true))
+		stream, err := sentryClient.PeerEvents(ctx, &sentryproto.PeerEventsRequest{}, grpc.WaitForReady(true))
+		if err != nil || onEnd == nil {
+			return stream, err
+		}
+		return &peerEventStream{ClientStream: stream, onEnd: onEnd}, nil
 	}
 
 	streamMessages(ctx, ml, fmt.Sprintf("PeerEvents-%s", suffix), streamFactory, handler)

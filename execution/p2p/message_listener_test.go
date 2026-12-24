@@ -29,7 +29,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common"
@@ -43,6 +45,39 @@ import (
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 	"github.com/erigontech/erigon/p2p/sentry/libsentry"
 )
+
+func TestPeerTrackerStreamOverflowReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		first, stream := libsentry.NewSentryStream[*sentryproto.PeerEvent](test.ctx)
+		second, replay := libsentry.NewSentryStream[*sentryproto.PeerEvent](test.ctx)
+		for _, source := range []sentryproto.Sentry_PeerEventsClient{stream, replay} {
+			test.sentryClient.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(source, nil)
+		}
+		test.mockSentryStreams()
+		tracker := NewPeerTracker(test.logger, test.messageListener)
+		done := make(chan error, 1)
+		go func() { done <- tracker.Run(test.ctx) }()
+		keep, gone := PeerIdFromUint64(1), PeerIdFromUint64(2)
+		for _, peer := range []*PeerId{keep, gone} {
+			require.NoError(t, first.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: peer.H512()}))
+		}
+		synctest.Wait()
+		require.Len(t, tracker.ListPeers(), 2)
+		tracker.BlockNumMissing(keep, 100)
+		first.Err(status.Error(codes.ResourceExhausted, "peer event queue overflow"))
+		synctest.Wait()
+		require.Empty(t, tracker.ListPeers())
+		require.NoError(t, second.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: keep.H512()}))
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		require.Equal(t, []*PeerId{keep}, tracker.ListPeers())
+		require.Empty(t, tracker.ListPeersMayHaveBlockNum(100))
+		test.ctxCancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+}
 
 func TestMessageListenerRegisterBlockHeadersObserver(t *testing.T) {
 	t.Parallel()

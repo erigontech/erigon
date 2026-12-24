@@ -37,12 +37,15 @@ import (
 	mapset "github.com/deckarep/golang-set/v3"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/gointerfaces"
@@ -820,14 +823,14 @@ func Sentry(ctx context.Context, dirs datadir.Dirs, sentryAddr string, discovery
 type PeerStore struct {
 	mu          sync.RWMutex
 	peers       map[[64]byte]*PeerInfo
-	subscribers map[*libsentry.SentryStreamS[*sentryproto.PeerEvent]]uint // negotiated ETH version
+	subscribers map[*peerSubscription]uint // negotiated ETH version
 }
 
 // NewPeerStore returns an empty PeerStore ready for sentries to share.
 func NewPeerStore() *PeerStore {
 	return &PeerStore{
 		peers:       make(map[[64]byte]*PeerInfo),
-		subscribers: make(map[*libsentry.SentryStreamS[*sentryproto.PeerEvent]]uint),
+		subscribers: make(map[*peerSubscription]uint),
 	}
 }
 
@@ -944,17 +947,15 @@ func (ss *GrpcServer) connectPeer(peer *p2p.Peer, rw p2p.MsgReadWriter, minBlock
 	store.mu.Lock()
 	defer store.mu.Unlock()
 
-	pi := store.peers[id]
-	if pi == nil {
-		pi = NewPeerInfo(peer, rw)
-		store.peers[id] = pi
-	} else if pi.EthProtocol() != 0 {
+	if store.peers[id] != nil {
 		return nil, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscAlreadyConnected, nil, "peer already has connection")
 	}
+	pi := NewPeerInfo(peer, rw)
 	pi.SetEthProtocol(ss.ethVersion)
 	if ss.ethVersion >= direct.ETH69 {
 		pi.SetBlockRange(minBlock, latestBlock)
 	}
+	store.peers[id] = pi
 	store.notify(pi, sentryproto.PeerEvent_Connect)
 	return pi, nil
 }
@@ -1353,21 +1354,10 @@ func (ss *GrpcServer) Peers(_ context.Context, _ *emptypb.Empty) (*sentryproto.P
 		return nil, errors.New("p2p server was not started")
 	}
 
-	// Report only peers this sentry actually owns for eth — i.e. the ones
-	// whose negotiated eth version matches this GrpcServer's own version.
-	// With the shared PeerStore (used in shared-Server mode), every sentry
-	// can see every PeerInfo; filtering here is what keeps node/eth
-	// Ethereum.Peers aggregation from N-fold-duplicating the result and
-	// what lets the multi-sentry router map each peer to the correct
-	// sentry's gRPC client. protocol==0 is also dropped for in-flight
-	// handshake entries.
+	// A shared store contains peers from every negotiated ETH version.
 	var reply sentryproto.PeersReply
 	ss.rangePeers(func(peerInfo *PeerInfo) bool {
-		// Read once via the locked accessor — pi.protocol is written under
-		// pi.lock by SetEthProtocol, so a bare read here would race with
-		// the handshake goroutine.
-		pv := peerInfo.EthProtocol()
-		if pv == 0 || pv != ss.ethVersion {
+		if peerInfo.EthProtocol() != ss.ethVersion {
 			return true
 		}
 		peer := peerInfo.peer.Info()
@@ -1592,11 +1582,21 @@ func (ss *GrpcServer) Close() {
 	}
 }
 
+var (
+	peerEventOverflows   = metrics.GetOrCreateCounter("p2p_sentry_peer_event_overflows_total")
+	errPeerEventOverflow = status.Error(codes.ResourceExhausted, "sentry peer event queue overflow")
+)
+
+type peerSubscription struct {
+	events chan *sentryproto.PeerEvent
+	cancel context.CancelCauseFunc
+}
+
 // notify runs under store.mu with the membership change. Only enqueue here.
 // The PeerEvents handler is the sole writer to its transport.
 func (store *PeerStore) notify(pi *PeerInfo, kind sentryproto.PeerEvent_PeerEventId) {
 	version := pi.EthProtocol()
-	if version == 0 || len(store.subscribers) == 0 {
+	if len(store.subscribers) == 0 {
 		return
 	}
 	event := &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(pi.ID()), EventId: kind}
@@ -1604,18 +1604,31 @@ func (store *PeerStore) notify(pi *PeerInfo, kind sentryproto.PeerEvent_PeerEven
 		if v != version {
 			continue
 		}
-		if err := stream.Send(event); err != nil {
+		select {
+		case stream.events <- event:
+		default:
 			delete(store.subscribers, stream)
+			stream.cancel(errPeerEventOverflow)
+			peerEventOverflows.Inc()
 		}
 	}
 }
 
 func (ss *GrpcServer) PeerEvents(_ *sentryproto.PeerEventsRequest, server sentryproto.Sentry_PeerEventsServer) error {
-	ctx, cancel := context.WithCancel(server.Context())
-	defer cancel()
-	stop := context.AfterFunc(ss.ctx, cancel)
+	ctx, cancel := context.WithCancelCause(server.Context())
+	defer cancel(nil)
+	stop := context.AfterFunc(ss.ctx, func() { cancel(nil) })
 	defer stop()
-	updates, live := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
+	// A direct transport may be waiting for queue space in Send while the
+	// client is still open. Interrupt it on overflow or server shutdown.
+	if local, ok := server.(*libsentry.SentryStreamS[*sentryproto.PeerEvent]); ok {
+		stopSend := context.AfterFunc(ctx, func() { local.Err(context.Cause(ctx)) })
+		defer stopSend()
+	}
+	updates := &peerSubscription{
+		events: make(chan *sentryproto.PeerEvent, libsentry.MessagesQueueSize/2),
+		cancel: cancel,
+	}
 	store := ss.peers.Load()
 
 	// Snapshot and subscribe under one lock so every transition is either
@@ -1623,7 +1636,7 @@ func (ss *GrpcServer) PeerEvents(_ *sentryproto.PeerEventsRequest, server sentry
 	store.mu.Lock()
 	var replay [][64]byte
 	for _, pi := range store.peers {
-		if pi != nil && pi.EthProtocol() == ss.ethVersion && ss.ethVersion != 0 {
+		if pi.EthProtocol() == ss.ethVersion {
 			replay = append(replay, pi.ID())
 		}
 	}
@@ -1637,24 +1650,25 @@ func (ss *GrpcServer) PeerEvents(_ *sentryproto.PeerEventsRequest, server sentry
 
 	for _, id := range replay {
 		if ctx.Err() != nil {
-			return nil
+			break
 		}
 		if err := server.Send(&sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(id), EventId: sentryproto.PeerEvent_Connect}); err != nil {
 			return err
 		}
 	}
-	for {
-		event, err := live.Recv()
-		if ctx.Err() != nil {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if err := server.Send(event); err != nil {
-			return err
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case event := <-updates.events:
+			if err := server.Send(event); err != nil {
+				return err
+			}
 		}
 	}
+	if errors.Is(context.Cause(ctx), errPeerEventOverflow) {
+		return errPeerEventOverflow
+	}
+	return nil
 }
 
 func (ss *GrpcServer) AddPeer(_ context.Context, req *sentryproto.AddPeerRequest) (*sentryproto.AddPeerReply, error) {

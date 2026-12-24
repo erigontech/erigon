@@ -29,8 +29,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
@@ -250,23 +248,38 @@ func drainMessages(t *testing.T, c *libsentry.SentryStreamC[*sentryproto.Inbound
 	}
 }
 
-func TestPeerEventOverflowEndsStream(t *testing.T) {
-	server, client := libsentry.NewSentryStream[*sentryproto.PeerEvent](t.Context())
-	for range libsentry.MessagesQueueSize / 2 {
-		require.NoError(t, server.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Disconnect}))
+func TestPeerEventBackpressure(t *testing.T) {
+	for _, action := range []string{"receive", "close", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				server, client := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
+				for range libsentry.MessagesQueueSize / 2 {
+					require.NoError(t, server.Send(&sentryproto.PeerEvent{}))
+				}
+				done := make(chan error, 1)
+				go func() { done <- server.Send(&sentryproto.PeerEvent{}) }()
+				synctest.Wait()
+				require.Empty(t, done)
+				switch action {
+				case "receive":
+					_, err := client.Recv()
+					require.NoError(t, err)
+					require.NoError(t, <-done)
+				case "close":
+					server.Close()
+					require.ErrorIs(t, <-done, io.EOF)
+				case "cancel":
+					cancel()
+					require.ErrorIs(t, <-done, context.Canceled)
+				}
+			})
+		})
 	}
-	err := server.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect})
-	require.Equal(t, codes.ResourceExhausted, status.Code(err))
-	server.Close()
-	_, err = client.Recv()
-	require.Equal(t, codes.ResourceExhausted, status.Code(err))
-	_, err = client.Recv()
-	require.ErrorIs(t, err, io.EOF)
-	require.ErrorIs(t, server.Send(&sentryproto.PeerEvent{}), io.EOF)
 }
 
-// Each upstream fits in its queue. Together they overflow the merged stream.
-func TestPeerEventsMultiplexerOverflow(t *testing.T) {
+func TestPeerEventsMultiplexerLargeReplay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		var clients []sentryproto.SentryClient
@@ -283,7 +296,11 @@ func TestPeerEventsMultiplexerOverflow(t *testing.T) {
 		stream, err := libsentry.NewSentryMultiplexer(clients).PeerEvents(t.Context(), &sentryproto.PeerEventsRequest{})
 		require.NoError(t, err)
 		synctest.Wait()
+		for range libsentry.MessagesQueueSize/2 + 2 {
+			_, err = stream.Recv()
+			require.NoError(t, err)
+		}
 		_, err = stream.Recv()
-		require.Equal(t, codes.ResourceExhausted, status.Code(err))
+		require.ErrorIs(t, err, io.EOF)
 	})
 }

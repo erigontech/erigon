@@ -50,6 +50,7 @@ type PeerTracker struct {
 	peerEventRegistrar      peerEventRegistrar
 	mu                      sync.Mutex
 	peerSyncProgresses      map[PeerId]*peerSyncProgress
+	previousProgress        map[PeerId]*peerSyncProgress
 	peerKnownBlockAnnounces map[PeerId]simplelru.LRUCache[common.Hash, struct{}]
 	peerShuffle             PeerShuffle
 }
@@ -57,7 +58,7 @@ type PeerTracker struct {
 func (pt *PeerTracker) Run(ctx context.Context) error {
 	pt.logger.Info(peerTrackerLogPrefix("running peer tracker component"))
 
-	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerEventObserver(newPeerEventObserver(pt), WithReplayConnected(ctx))
+	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerEventObserver(newPeerEventObserver(pt), withReplayConnected(ctx, pt.resetPeers))
 	defer peerEventUnreg()
 
 	hashAnnouncesUnreg := pt.peerEventRegistrar.RegisterNewBlockHashesObserver(newBlockHashAnnouncesObserver(pt))
@@ -151,6 +152,16 @@ func (pt *PeerTracker) BlockHashPresent(peerId *PeerId, blockHash common.Hash) {
 	announcesLru.Add(blockHash, struct{}{})
 }
 
+// Only replayed peers become eligible again. Retain one stream's sync
+// progress so a transient interruption doesn't reset every block request.
+func (pt *PeerTracker) resetPeers() {
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	pt.previousProgress = pt.peerSyncProgresses
+	pt.peerSyncProgresses = make(map[PeerId]*peerSyncProgress)
+	clear(pt.peerKnownBlockAnnounces)
+}
+
 func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
 	pt.logger.Trace(peerTrackerLogPrefix("peer disconnected"), "peerId", peerId.String())
 
@@ -158,6 +169,7 @@ func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
 	defer pt.mu.Unlock()
 
 	delete(pt.peerSyncProgresses, *peerId)
+	delete(pt.previousProgress, *peerId)
 	delete(pt.peerKnownBlockAnnounces, *peerId)
 }
 
@@ -173,9 +185,13 @@ func (pt *PeerTracker) peerConnected(peerId *PeerId) {
 
 	peerIdVal := *peerId
 	if _, ok := pt.peerSyncProgresses[peerIdVal]; !ok {
-		pt.peerSyncProgresses[peerIdVal] = &peerSyncProgress{
-			peerId: peerId,
+		progress := pt.previousProgress[peerIdVal]
+		if progress == nil {
+			progress = &peerSyncProgress{peerId: peerId}
+		} else {
+			delete(pt.previousProgress, peerIdVal)
 		}
+		pt.peerSyncProgresses[peerIdVal] = progress
 	}
 
 	if _, ok := pt.peerKnownBlockAnnounces[peerIdVal]; !ok {

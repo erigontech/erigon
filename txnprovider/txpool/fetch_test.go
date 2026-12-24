@@ -2937,6 +2937,40 @@ func TestRetryBudgetCountsTheSizeSlack(t *testing.T) {
 	require.Equal(t, [][64]byte{peerB, peerB}, a.requestedFrom)
 }
 
+func TestReannounceRevokedRetry(t *testing.T) {
+	for _, loss := range []string{"disconnect", "stream"} {
+		for _, timing := range []string{"beforeClaim", "afterClaim"} {
+			t.Run(loss+"/"+timing, func(t *testing.T) {
+				a := newAnnounceFetchTest(t)
+				h1, h2 := [32]byte{1}, [32]byte{2}
+				from, to := [64]byte{1}, [64]byte{2}
+				announce := func() { a.announceSized(t, to, 131*1024, h1, h2) }
+				a.announceSized(t, from, 131*1024, h1, h2)
+				announce()
+				a.onSend = func() {
+					if loss == "stream" {
+						a.fetch.dropSentryAlternates(a.sentryClient)
+					} else {
+						a.fetch.dropAlternate(fetchPeer{a.sentryClient, to})
+					}
+					assert.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: gointerfaces.ConvertHashToH512(to)}))
+					if timing == "beforeClaim" {
+						announce()
+					}
+				}
+				a.timeoutSweep()
+				require.Equal(t, [][64]byte{from, to}, a.requestedFrom)
+				if timing == "afterClaim" {
+					announce()
+				}
+				a.timeoutSweep()
+				require.Equal(t, [][64]byte{from, to, to}, a.requestedFrom)
+				require.Equal(t, Hashes(h2[:]), a.sentHashes[2])
+			})
+		}
+	}
+}
+
 func TestPeerStreamRestartDuringRetry(t *testing.T) {
 	for _, err := range []error{context.DeadlineExceeded, errPeerGone} {
 		t.Run(err.Error(), func(t *testing.T) {
