@@ -26,7 +26,10 @@ import (
 	"github.com/erigontech/erigon/p2p/netutil"
 )
 
-const externalIPRefreshInterval = 10 * time.Minute
+const (
+	externalIPRefreshInterval = 10 * time.Minute
+	externalIPRetryInterval   = 30 * time.Second
+)
 
 var carrierNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
@@ -41,7 +44,7 @@ func usableExternalIP(ip net.IP) bool {
 // applies it via set only when it changes to a usable value.
 type externalIPTracker struct {
 	nat     nat.Interface
-	set     func(net.IP)
+	set     func(net.IP) bool
 	logger  log.Logger
 	last    net.IP
 	failing bool
@@ -63,8 +66,10 @@ func (t *externalIPTracker) refresh() bool {
 	if ip.Equal(t.last) {
 		return false
 	}
+	if !t.set(ip) {
+		return false
+	}
 	t.last = ip
-	t.set(ip)
 	t.logger.Info("NAT ExternalIP resolved", "ip", ip)
 	return true
 }

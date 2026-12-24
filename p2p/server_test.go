@@ -921,6 +921,19 @@ func TestServerDropsNATAnswerAfterStop(t *testing.T) {
 	require.True(t, srv.localnode.Node().IP().Equal(first), "an answer after Stop must not change the node record")
 }
 
+func TestServerDropsNATAnswerDuringStop(t *testing.T) {
+	first := net.IP{33, 44, 55, 66}
+	srv, n := startServerWithBlockedNATRefresh(t, first)
+	srv.lock.Lock()
+	close(n.release)
+	time.Sleep(50 * time.Millisecond)
+	srv.running.Store(false)
+	srv.release()
+	srv.lock.Unlock()
+	srv.loopWG.Wait()
+	require.True(t, srv.localnode.Node().IP().Equal(first), "an answer must not change the node record while the server stops")
+}
+
 func TestServerWithoutProtocolsKeepsRunningAfterStatsLog(t *testing.T) {
 	srv := &Server{
 		Config: Config{

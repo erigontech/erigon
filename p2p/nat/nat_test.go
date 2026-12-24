@@ -20,6 +20,7 @@
 package nat
 
 import (
+	"math/rand/v2"
 	"net"
 	"testing"
 	"time"
@@ -75,12 +76,16 @@ func TestPMPStopsWaitingForSilentGateway(t *testing.T) {
 	t.Parallel()
 
 	const natPMPPort = 5351
-	loopback := net.IPv4(127, 0, 0, 1)
+	loopback := net.IPv4(127, byte(1+rand.IntN(254)), byte(rand.IntN(256)), 1)
 	gateway, err := net.ListenUDP("udp4", &net.UDPAddr{IP: loopback, Port: natPMPPort})
+	if err != nil {
+		loopback = net.IPv4(127, 0, 0, 1)
+		gateway, err = net.ListenUDP("udp4", &net.UDPAddr{IP: loopback, Port: natPMPPort})
+	}
 	require.NoError(t, err)
 	defer gateway.Close()
 
-	m, err := Parse("pmp:127.0.0.1")
+	m, err := Parse("pmp:" + loopback.String())
 	require.NoError(t, err)
 	failed := make(chan error, 1)
 	go func() {

@@ -86,7 +86,7 @@ func newTracker(results []fakeResult) (*externalIPTracker, *[]net.IP) {
 	var applied []net.IP
 	tr := &externalIPTracker{
 		nat:    &fakeNAT{results: results},
-		set:    func(ip net.IP) { applied = append(applied, ip) },
+		set:    func(ip net.IP) bool { applied = append(applied, ip); return true },
 		logger: log.New(),
 	}
 	return tr, &applied
@@ -167,7 +167,7 @@ func TestExternalIPTrackerFailureLogIsDeduped(t *testing.T) {
 			{ip: net.ParseIP("203.0.113.7")},
 			{err: errors.New("down")},
 		}},
-		set:    func(net.IP) {},
+		set:    func(net.IP) bool { return true },
 		logger: logger,
 	}
 	tr.refresh() // failure -> WARN (first)
@@ -192,7 +192,7 @@ func TestExternalIPTrackerRunStops(t *testing.T) {
 	applied := make(chan net.IP, 1)
 	tr := &externalIPTracker{
 		nat:    &fakeNAT{results: []fakeResult{{ip: ip1}}},
-		set:    func(ip net.IP) { applied <- ip },
+		set:    func(ip net.IP) bool { applied <- ip; return true },
 		logger: log.New(),
 	}
 	stop := make(chan struct{})
