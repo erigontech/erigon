@@ -1034,7 +1034,7 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 
 	preGloas := blockVersion < clparams.GloasVersion
 	// [REJECT] The block's parent passes validation. Before Gloas this is [IGNORE] if the parent payload was processed (VALID or INVALIDATED).
-	// It is also [IGNORE] if only the parent payload is invalid.
+	// It is also [IGNORE] if the parent is invalid for another reason than its state transition.
 	if b.forkchoiceStore.IsBlockInvalid(msg.Block.ParentRoot) {
 		if _, stored := b.forkchoiceStore.GetHeader(msg.Block.ParentRoot); !stored {
 			if blockVersion == clparams.BellatrixVersion {
