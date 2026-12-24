@@ -269,9 +269,19 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	// must be returned unchanged. Re-resolving and re-recording would let a later-diverged
 	// writer overwrite the recorded read, so seal-time re-validation would compare the
 	// re-resolved version against itself and miss the divergence. Per-cell, not per-address:
-	// only the tx's own write to this exact cell takes precedence (via writeHit below).
-	if !commited && !s.writes.Has(WriteHeader{Address: addr, Path: path, Key: key}) {
-		if prHeader, ok := s.reads.getHeader(addr, path, key); ok &&
+	// only the tx's own write to this exact cell takes precedence. An own write needs no
+	// version-map lookup: the reads behind it are recorded, and seal validation checks them.
+	if !commited {
+		if s.writeHit(addr, path, key, r) {
+			if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
+				fmt.Printf("%d (%d.%d) RD (%s) %x %s\n", s.blockNum, s.txIndex, s.version, WriteSetRead, addr, AccountKey{path, key})
+			}
+			r.outcome = outcomeWriteSetHit
+			r.source = WriteSetRead
+			r.version = Version{TxIndex: s.txIndex, Incarnation: s.version}
+			return
+		}
+		if prHeader, ok := s.reads.getHeader(addr, path, key); ok && !s.writes.Has(WriteHeader{Address: addr, Path: path, Key: key}) &&
 			(prHeader.Source == MapRead || prHeader.Source == StorageRead) {
 			r.outcome = outcomeReadSetHit
 			r.source = prHeader.Source
@@ -280,7 +290,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		}
 	}
 
-	var destructedVersion Version
 	destructed, sdRes, ok := s.readSelfDestructMemo(addr)
 	// An in-flight self-destruct may burn a field whose own cell already reads as Done.
 	if ok && sdRes.Status() == MVReadResultDependency {
@@ -288,15 +297,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	}
 	if ok && sdRes.resolved() && destructed {
 		destructTxIndex := sdRes.DepIdx()
-		// A tx always observes its own same-tx write, even after a prior tx's self-destruct.
-		if !commited {
-			if hasWrite := s.writeHit(addr, path, key, r); hasWrite {
-				r.outcome = outcomeWriteSetHit
-				r.source = WriteSetRead
-				r.version = Version{TxIndex: s.txIndex, Incarnation: s.version}
-				return
-			}
-		}
 		// Per-path revival: the field is revived only if a write to THIS path exists at a
 		// strictly higher TxIndex, so a field with no post-SD write reads as the fresh zero.
 		revived := false
@@ -360,9 +360,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 					r.version = sdVersion
 					return
 				}
-				// Revived (SelfDestructPath=false): fall through, recording
-				// destructedVersion for the stale-readSet dependency check.
-				destructedVersion = Version{TxIndex: destructTxIndex}
 			}
 		}
 	}
@@ -399,39 +396,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	}
 
 	hdr := ReadHeader{Version: Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}, accSource: res.accSource()}
-
-	if !commited {
-		if hasWrite := s.writeHit(addr, path, key, r); hasWrite {
-			if res.Status() == MVReadResultDone {
-				if prHeader, prOK := s.reads.getHeader(addr, path, key); prOK {
-					// An earlier read recorded wiped at an in-block destruct still holds over a floor
-					// at or below it, even after a revival has written false to the SelfDestruct cell.
-					wipedRead := r.life.state != LifecycleLive && hdr.Version.TxIndex <= r.life.destroyedAt &&
-						prHeader.Version == Version{TxIndex: r.life.destroyedAt, Incarnation: r.life.wipeInc}
-					if !wipedRead && hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
-						s.recordDep(hdr.Version.TxIndex)
-						if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
-							fmt.Printf("%d (%d.%d) WR DEP (%d.%d)!=(%d.%d) %x %s\n",
-								s.blockNum, s.txIndex, s.version,
-								prHeader.Version.TxIndex, prHeader.Version.Incarnation,
-								hdr.Version.TxIndex, hdr.Version.Incarnation,
-								addr, AccountKey{path, key})
-						}
-						s.reads.SetHeader(addr, path, key, hdr)
-					}
-				}
-			}
-			if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
-				fmt.Printf("%d (%d.%d) RD (%s) %x %s\n",
-					s.blockNum, s.txIndex, s.version, WriteSetRead,
-					addr, AccountKey{path, key})
-			}
-			r.outcome = outcomeWriteSetHit
-			r.source = WriteSetRead
-			r.version = Version{TxIndex: s.txIndex, Incarnation: s.version}
-			return
-		}
-	}
 
 	switch res.Status() {
 	case MVReadResultDone, MVReadResultValidated:

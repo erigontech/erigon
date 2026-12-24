@@ -1205,11 +1205,9 @@ func TestVersionedRead_InFlightSelfDestructWithoutWaitRecordsDep(t *testing.T) {
 	assert.Equal(t, 2, ts.DepTxIndex(), "verdict names the self-destructing predecessor")
 }
 
-// writeSet hit at MVReadResultDone, but readSet has a stale version:
-// records the dependency verdict (a write was based on a stale read) rather
-// than panicking. The current tx wrote, but the readSet for the same path
-// holds a version older than the versionMap's Done entry.
-func TestVersionedRead_D1_WriteSetHitWithStaleReadSetRecordsDep(t *testing.T) {
+// A write based on a stale read: the repeat read returns the tx's own write,
+// and commit-time validation catches the stale read behind it.
+func TestVersionedRead_D1_WriteSetHitWithStaleReadSetCaughtAtCommit(t *testing.T) {
 	t.Parallel()
 	_, tx, domains := NewTestRwTx(t)
 	mvhm := NewVersionMap(nil)
@@ -1234,9 +1232,11 @@ func TestVersionedRead_D1_WriteSetHitWithStaleReadSetRecordsDep(t *testing.T) {
 
 	bal, err := ts.GetBalance(addr)
 	require.NoError(t, err)
-	assert.True(t, ts.HadInvalidRead(), "stale-read writeSet hit must set the invalid-read verdict")
-	assert.Equal(t, 3, ts.DepTxIndex(), "verdict names the versionMap Done predecessor")
-	assert.Equal(t, uint256.NewInt(77), &bal, "no pause hook: returns the tx's own intra-tx write")
+	assert.Equal(t, uint256.NewInt(77), &bal, "returns the tx's own intra-tx write")
+
+	var io VersionedIO
+	ts.MergeTxIOInto(&io, ts.Writes())
+	assert.Equal(t, VersionInvalid, mvhm.ValidateVersion(5, &io, validateEqualVersion, true, ""), "commit-time validation catches the stale read")
 }
 
 // E2 for a slot this tx did not write on an address it did: the repeat SLOAD
