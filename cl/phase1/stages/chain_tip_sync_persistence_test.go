@@ -224,6 +224,26 @@ func TestForwardSyncRetainsAcceptedCopyForExecutionInsertion(t *testing.T) {
 	}))
 }
 
+func TestForwardSyncLeavesHighestFinalizedToForkChoice(t *testing.T) {
+	cfg, _, block, _ := newForwardSyncPersistenceFixture(t)
+	cfg.blockCollector = &gloasCollectorTest{}
+	require.NotZero(t, cfg.forkChoice.FinalizedSlot())
+
+	_, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	require.NoError(t, err)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, cfg.indiciesDB.View(t.Context(), func(tx kv.Tx) error {
+		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+		require.NoError(t, err)
+		require.NotNil(t, slot, "forward sync must store the accepted block")
+		highestFinalized, err := beacon_indicies.ReadHighestFinalized(tx)
+		require.NoError(t, err)
+		require.Zero(t, highestFinalized, "only the transaction that writes the canonical index may advance the finalized slot")
+		return nil
+	}))
+}
+
 // At the sync anchor, OnBlock can return nil without storing the header. The collector keys payloads
 // by execution block number, so collecting the ignored block could overwrite an accepted payload.
 func TestForwardSyncDoesNotCountOrCollectIgnoredBlock(t *testing.T) {

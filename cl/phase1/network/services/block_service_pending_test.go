@@ -208,12 +208,13 @@ func TestPendingGossipRetainsInitialDatabaseFailure(t *testing.T) {
 	}
 }
 
-func TestPendingGossipFinalizedIndexFailureDoesNotReject(t *testing.T) {
+func TestPendingGossipBlockLeavesHighestFinalizedToForkChoice(t *testing.T) {
 	api, block, fcu, _, _ := newGloasGossipValidationFixture(t, func(head, _ common.Hash) common.Hash { return head })
+	fcu.FinalizedSlotVal = 64
 	service := api.(*blockService)
 	processing := &onBlockErrorStore{ForkChoiceStorage: fcu}
 	service.forkchoiceStore = processing
-	db := &blockDBError{RwDB: service.db, failUpdateAt: 2, updateErr: errors.New("index unavailable")}
+	db := &blockDBError{RwDB: service.db}
 	service.db = db
 	service.emitter = beaconevents.NewEventEmitter()
 	indicesChanged := service.emitter.BlockIndicesChanged()
@@ -222,10 +223,16 @@ func TestPendingGossipFinalizedIndexFailureDoesNotReject(t *testing.T) {
 	select {
 	case <-indicesChanged:
 	default:
-		t.Fatal("the committed block indices must notify readers even if the finalized index write fails")
+		t.Fatal("the committed block indices must notify readers")
 	}
 	require.Equal(t, int32(1), processing.calls.Load())
-	require.Equal(t, 2, db.updates)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		highestFinalized, err := beacon_indicies.ReadHighestFinalized(tx)
+		require.NoError(t, err)
+		require.Zero(t, highestFinalized, "only the transaction that writes the canonical index may advance the finalized slot")
+		return nil
+	}))
+	require.Equal(t, 1, db.updates)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	_, queued := service.blocksScheduledForLaterExecution.Load(root)

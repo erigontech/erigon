@@ -1547,13 +1547,6 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		}
 		b.emitter.NotifyBlockIndicesChanged()
 	}
-
-	if err := b.db.Update(ctx, func(tx kv.RwTx) error {
-		return beacon_indicies.WriteHighestFinalized(tx, b.forkchoiceStore.FinalizedSlot())
-	}); err != nil && !isCallerCancellation(ctx, err) {
-		// Import has succeeded; failure to update this local index is not a peer fault.
-		log.Warn("Failed to update highest finalized after block import", "slot", block.Block.Slot, "err", err)
-	}
 	return true, nil
 }
 
