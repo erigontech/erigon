@@ -3555,7 +3555,7 @@ func TestFramePoolEvictionOrder(t *testing.T) {
 				case e.expiresIn != 0:
 					var leading []types.Frame
 					if e.proof {
-						leading = append(leading, types.Frame{Mode: types.FrameProof, Data: bytes.Repeat([]byte{1}, types.FrameProofHeaderSize)})
+						leading = append(leading, types.Frame{Mode: types.FrameProof, Data: types.ClaimBytesRaw(bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{1}, 32))})
 					}
 					slot = framePoolSlotWithExpiry(t, sender, frameTestPendingTime+e.expiresIn, e.tip, e.feeCap, leading...)
 				default:
