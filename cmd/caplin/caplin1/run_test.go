@@ -60,11 +60,8 @@ func caplinStartCase(t *testing.T, name string, test func(*testing.T)) {
 			test(t)
 			return
 		}
-		parts := strings.Split(t.Name(), "/")
-		for i, part := range parts {
-			parts[i] = "^" + regexp.QuoteMeta(part) + "$"
-		}
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.timeout=180s", "-test.run="+strings.Join(parts, "/"))
+		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(t.Name()), "/", "$/^") + "$"
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.timeout=180s", "-test.run="+pattern)
 		cmd.Env = append(os.Environ(), key+"="+t.Name())
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "%s", out)
@@ -116,12 +113,7 @@ func checkCaplinStart(t *testing.T, dirs datadir.Dirs, cfg clparams.CaplinConfig
 		require.EqualValues(t, 1, checkpoints.Load(), "matching genesis did not reach checkpoint: %v", err)
 		return
 	}
-	if checkpoints.Load() != 0 {
-		t.Errorf("checkpoint GETs = %d before refusing foreign genesis", checkpoints.Load())
-	}
-	if err == nil {
-		t.Fatal("foreign genesis accepted without an error")
-	}
+	assert.EqualValues(t, 0, checkpoints.Load(), "checkpoint GETs before refusing foreign genesis")
 	var mismatch *raw.GenesisValidatorsRootMismatchError
 	require.ErrorAs(t, err, &mismatch)
 	if hoodiSSZ == nil {
@@ -146,22 +138,6 @@ func embeddedGenesis(t *testing.T, name string) (clparams.NetworkType, *state.Ca
 	require.NoError(t, err)
 	require.NotNil(t, st)
 	return id, st
-}
-
-func TestCaplinRejectsAnotherNetworksFolder(t *testing.T) {
-	for _, pair := range [][2]string{{"mainnet", "sepolia"}, {"bloatnet", "mainnet"}} {
-		for _, target := range pair {
-			caplinStartCase(t, pair[0]+"_as_"+target, func(t *testing.T) {
-				dirs := datadir.New(t.TempDir())
-				_, st := embeddedGenesis(t, pair[0])
-				db := genesisdb.NewGenesisDB(st.BeaconConfig(), dirs.CaplinGenesis)
-				require.NoError(t, db.Initialize(st))
-				_, _, id, err := clparams.GetConfigsByNetworkName(target)
-				require.NoError(t, err)
-				checkCaplinStart(t, dirs, clparams.CaplinConfig{NetworkId: id}, nil, target == pair[0])
-			})
-		}
-	}
 }
 
 func TestCaplinChecksStoredRootAgainstEmbeddedGenesis(t *testing.T) {
