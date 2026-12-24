@@ -1968,3 +1968,72 @@ func TestDiskScanRefusesBadPrivateMarker(t *testing.T) {
 	_, err := test.downloader.AddTorrentsFromDisk(t.Context())
 	require.ErrorContains(t, err, marker)
 }
+
+const privateSegmentName = "v1.1-000020-000030-beaconblocks.seg"
+
+func registeredNames(d *Downloader) (names []string) {
+	for _, tor := range d.torrentClient.Torrents() {
+		names = append(names, tor.Name())
+	}
+	return names
+}
+
+func writeSegment(t *testing.T, test *downloaderTest, marked bool) string {
+	t.Helper()
+	if marked {
+		require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, "caplin-private.txt"), []byte("private\n"), 0o600))
+	}
+	segment := filepath.Join(test.dirs.Snap, privateSegmentName)
+	require.NoError(t, os.WriteFile(segment, []byte("local data"), 0o600))
+	return segment
+}
+
+func requireSeeded(t *testing.T, test *downloaderTest, segment string, marked bool) {
+	t.Helper()
+	if marked {
+		require.NoFileExists(t, segment+".torrent", "metainfo made for a private segment")
+		require.Empty(t, registeredNames(test.downloader), "private segment registered")
+		return
+	}
+	require.FileExists(t, segment+".torrent")
+	require.Equal(t, []string{privateSegmentName}, registeredNames(test.downloader))
+}
+
+func TestDownloadDoesNotSeedKeptPrivateSegment(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
+			test := newDownloaderTest(t)
+			segment := writeSegment(t, test, marked)
+			markInitialDownloadComplete(t, test.downloader)
+			items := []preverifiedSnapshot{{snaptype.Hex2InfoHash("aa"), privateSegmentName}}
+			require.NoError(t, test.downloader.DownloadSnapshots(t.Context(), items, "testing"))
+			requireSeeded(t, test, segment, marked)
+		})
+	}
+}
+
+func TestSeedRequestSkipsPrivateSegment(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
+			test := newDownloaderTest(t)
+			segment := writeSegment(t, test, marked)
+			server, err := NewGrpcServer(test.downloader)
+			require.NoError(t, err)
+			_, err = server.Seed(t.Context(), &downloaderproto.SeedRequest{Paths: []string{privateSegmentName}})
+			require.NoError(t, err)
+			requireSeeded(t, test, segment, marked)
+		})
+	}
+}
+
+func TestSeedRequestRefusesBadPrivateMarker(t *testing.T) {
+	test := newDownloaderTest(t)
+	segment := writeSegment(t, test, false)
+	marker := filepath.Join(test.dirs.Snap, "caplin-private.txt")
+	require.NoError(t, os.Mkdir(marker, 0o700))
+	server, err := NewGrpcServer(test.downloader)
+	require.NoError(t, err)
+	_, err = server.Seed(t.Context(), &downloaderproto.SeedRequest{Paths: []string{privateSegmentName}})
+	require.ErrorContains(t, err, marker)
+	require.NoFileExists(t, segment+".torrent")
+}

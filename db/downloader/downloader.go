@@ -875,8 +875,15 @@ func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error 
 	if err := checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
 		return err
 	}
+	private, err := snaptype.HasPrivateMarker(d.snapDir())
+	if err != nil {
+		return err
+	}
+	if private && snaptype.IsPrivateName(name) {
+		return nil
+	}
 	// if we don't have the torrent file we build it if we have the .seg file
-	_, err := BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
+	_, err = BuildTorrentIfNeed(ctx, name, d.snapDir(), d.torrentFS)
 	if err != nil {
 		return fmt.Errorf("building metainfo for new seedable file: %w", err)
 	}
