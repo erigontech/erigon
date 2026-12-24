@@ -103,25 +103,7 @@ func TestMergeBlocksMergesDumpedSegmentsIntoTheNextTier(t *testing.T) {
 		blobSegs = append(blobSegs, f.Path)
 	}
 
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		var prevRoot common.Hash
-		for slot := uint64(0); slot <= tier; slot += 500 {
-			var root common.Hash
-			binary.BigEndian.PutUint64(root[:], slot+1)
-			if err := beacon_indicies.MarkRootCanonical(tx, slot, root); err != nil {
-				return err
-			}
-			if err := beacon_indicies.WriteParentBlockRoot(tx, root, prevRoot); err != nil {
-				return err
-			}
-			if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root), root[:]); err != nil {
-				return err
-			}
-			prevRoot = root
-		}
-		return beacon_indicies.WriteHighestFinalized(tx, tier+safetyMargin)
-	}))
+	db := blocksDB(t, 0, tier)
 
 	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, logger)
 	t.Cleanup(sn.Close)
@@ -292,25 +274,7 @@ func TestAntiquateFillsAHoleWithoutRewritingTheSegmentAboveIt(t *testing.T) {
 	before, err := os.Stat(above)
 	require.NoError(t, err)
 
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		var prevRoot common.Hash
-		for slot := uint64(limit); slot <= 3*limit; slot += 500 {
-			var root common.Hash
-			binary.BigEndian.PutUint64(root[:], slot+1)
-			if err := beacon_indicies.MarkRootCanonical(tx, slot, root); err != nil {
-				return err
-			}
-			if err := beacon_indicies.WriteParentBlockRoot(tx, root, prevRoot); err != nil {
-				return err
-			}
-			if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root), root[:]); err != nil {
-				return err
-			}
-			prevRoot = root
-		}
-		return beacon_indicies.WriteHighestFinalized(tx, 3*limit+safetyMargin)
-	}))
+	db := blocksDB(t, limit, 3*limit)
 	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, logger)
 	t.Cleanup(sn.Close)
 	require.NoError(t, sn.OpenFolder())

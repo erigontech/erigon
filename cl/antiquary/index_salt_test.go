@@ -79,12 +79,12 @@ func requireIndexSalt(t *testing.T, pattern string) {
 	}
 }
 
-func blocksDB(t *testing.T, to uint64) kv.RwDB {
+func blocksDB(t *testing.T, from, to uint64) kv.RwDB {
 	t.Helper()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		var prevRoot common.Hash
-		for slot := uint64(0); slot <= to; slot += 500 {
+		for slot := from; slot <= to; slot += 500 {
 			var root common.Hash
 			binary.BigEndian.PutUint64(root[:], slot+1)
 			if err := beacon_indicies.MarkRootCanonical(tx, slot, root); err != nil {
@@ -225,7 +225,7 @@ var freezeSteps = []struct {
 	name  string
 	setup func(t *testing.T) freezeStep
 }{
-	{"blocks", func(t *testing.T) freezeStep { return blockFreezeStep(t, blocksDB(t, snaptype.CaplinMergeLimit)) }},
+	{"blocks", func(t *testing.T) freezeStep { return blockFreezeStep(t, blocksDB(t, 0, snaptype.CaplinMergeLimit)) }},
 	{"blobs", blobFreezeStep},
 	{"state", stateFreezeStep},
 }
@@ -271,7 +271,7 @@ func TestMergeBlocksWaitsForTheBlockSaltFile(t *testing.T) {
 }
 
 func TestBlockFreezeAndBlockDumpWriteEqualIndexes(t *testing.T) {
-	db := blocksDB(t, snaptype.CaplinMergeLimit)
+	db := blocksDB(t, 0, snaptype.CaplinMergeLimit)
 
 	dumped := datadir.New(t.TempDir())
 	writeBlockSalt(t, dumped.Snap)
