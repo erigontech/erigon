@@ -49,7 +49,7 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 	if lastSlot == 0 {
 		return fmt.Errorf("%w: no caplin state snapshots", ErrSkipped)
 	}
-	reader, err := newCaplinStateReplayReader(dirs, stateSnapshots, beaconBlocks, beaconCfg, logger)
+	reader, err := newCaplinStateReplayReader(ctx, dirs, stateSnapshots, beaconBlocks, beaconCfg, logger)
 	if err != nil {
 		return fmt.Errorf("CaplinStateReplay: %w", err)
 	}
@@ -88,7 +88,7 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 	return firstErr
 }
 
-func newCaplinStateReplayReader(dirs datadir.Dirs, stateSnapshots *snapshotsync.CaplinStateSnapshots, beaconBlocks freezeblocks.BeaconSnapshotReader, beaconCfg *clparams.BeaconChainConfig, logger log.Logger) (reader *historical_states_reader.HistoricalStatesReader, err error) {
+func newCaplinStateReplayReader(ctx context.Context, dirs datadir.Dirs, stateSnapshots *snapshotsync.CaplinStateSnapshots, beaconBlocks freezeblocks.BeaconSnapshotReader, beaconCfg *clparams.BeaconChainConfig, logger log.Logger) (reader *historical_states_reader.HistoricalStatesReader, err error) {
 	defer recoverCaplinStateReplay(&err)
 	genesisState, err := genesisdb.NewGenesisDB(beaconCfg, dirs.CaplinGenesis).ReadGenesisState()
 	if err != nil {
@@ -107,7 +107,7 @@ func newCaplinStateReplayReader(dirs datadir.Dirs, stateSnapshots *snapshotsync.
 		}
 	}
 	validators := state_accessors.NewStaticValidatorTable()
-	if _, err := antiquary.FillStaticValidatorsTableIfNeeded(logger, stateSnapshots, validators); err != nil {
+	if _, err := antiquary.FillStaticValidatorsTableIfNeeded(ctx, logger, stateSnapshots, validators); err != nil {
 		return nil, fmt.Errorf("build the validator table from state events: %w", err)
 	}
 	return historical_states_reader.NewHistoricalStatesReader(beaconCfg, beaconBlocks, validators, genesisState, stateSnapshots, headState), nil

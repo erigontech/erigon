@@ -263,7 +263,7 @@ func TestCheckCaplinStateReplayPassesGoodSegments(t *testing.T) {
 	}
 	require.Equal(t, []any{"states", uint64(len(f.blockStates)), "lastSlot", replayFixtureSlots - 1}, compared)
 
-	reader, err := newCaplinStateReplayReader(f.dirs, openAllCaplinStateSnapshots(t, f.dirs, f.cfg, false), f.blocks, f.cfg, log.New())
+	reader, err := newCaplinStateReplayReader(t.Context(), f.dirs, openAllCaplinStateSnapshots(t, f.dirs, f.cfg, false), f.blocks, f.cfg, log.New())
 	require.NoError(t, err)
 	tx, err := f.db.BeginRo(t.Context())
 	require.NoError(t, err)
@@ -393,4 +393,23 @@ func TestCheckCaplinStateReplayFailsWhenNothingWasCompared(t *testing.T) {
 			require.NotErrorIs(t, err, ErrSkipped)
 		})
 	}
+}
+
+type cancelOnFirstDone struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelOnFirstDone) Done() <-chan struct{} {
+	c.cancel()
+	return c.Context.Done()
+}
+
+func TestCheckCaplinStateReplayCancelsTheValidatorTableScan(t *testing.T) {
+	f := newCaplinStateReplayFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := f.replay(cancelOnFirstDone{Context: ctx, cancel: cancel}, t, 1, 1, false, f.blocks)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "build the validator table from state events")
 }
