@@ -191,6 +191,9 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 	}
 
 	if version == clparams.Phase0Version {
+		if epochData == nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch data not found for this epoch"))
+		}
 		_, _, finalizedCheckpoint, ok, err := state_accessors.ReadCheckpoints(stateGetter, (epoch+1)*a.beaconChainCfg.SlotsPerEpoch, a.beaconChainCfg)
 		if err != nil {
 			return nil, err
@@ -202,22 +205,20 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		if err != nil {
 			return nil, err
 		}
-		resp, err := a.computeAttestationsRewardsForPhase0(validatorSet, epoch-1-finalizedCheckpoint.Epoch, epochData.TotalActiveBalance, previousAttesters, minInclusionDelays, filterIndicies, epoch)
-		if err != nil {
-			return nil, err
-		}
+		resp := a.computeAttestationsRewardsForPhase0(validatorSet, epoch-1-finalizedCheckpoint.Epoch, epochData.TotalActiveBalance, previousAttesters, minInclusionDelays, filterIndicies, epoch)
 		return resp.WithFinalized(true).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(root)), nil
 	}
+	_, previousIdx, err := a.stateReader.ReadParticipations(tx, stateGetter, lastSlot)
+	if err != nil {
+		return nil, err
+	}
+
 	_, _, finalizedCheckpoint, ok, err := state_accessors.ReadCheckpoints(stateGetter, epoch*a.beaconChainCfg.SlotsPerEpoch, a.beaconChainCfg)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no finalized checkpoint found for this epoch"))
-	}
-	_, previousIdx, err := a.stateReader.ReadParticipations(tx, stateGetter, lastSlot)
-	if err != nil {
-		return nil, err
 	}
 	inactivityScores := solid.NewUint64ListSSZ(int(a.beaconChainCfg.ValidatorRegistryLimit))
 	if err := a.stateReader.ReconstructUint64ListDump(stateGetter, lastSlot, kv.InactivityScores, validatorSet.Length(), inactivityScores); err != nil {
@@ -363,11 +364,11 @@ func (a *ApiHandler) computeAttestationsRewardsForAltair(validatorSet *solid.Val
 }
 
 // processRewardsAndPenaltiesPhase0 process rewards and penalties for phase0 state.
-func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.ValidatorSet, finalityDelay, activeBalance uint64, previousParticipation *solid.ParticipationBitList, minInclusionDelays []uint64, filterIndicies []uint64, epoch uint64) (*beaconhttp.BeaconResponse, error) {
+func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.ValidatorSet, finalityDelay, activeBalance uint64, previousParticipation *solid.ParticipationBitList, minInclusionDelays []uint64, filterIndicies []uint64, epoch uint64) *beaconhttp.BeaconResponse {
 	response := &attestationsRewardsResponse{}
 	beaconConfig := a.beaconChainCfg
 	if epoch == beaconConfig.GenesisEpoch {
-		return newBeaconResponse(response), nil
+		return newBeaconResponse(response)
 	}
 	prevEpoch := uint64(0)
 	if epoch > 0 {
@@ -416,7 +417,7 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 	unslashedMatchingTargetBalanceIncrements /= beaconConfig.EffectiveBalanceIncrement
 	unslashedMatchingHeadBalanceIncrements /= beaconConfig.EffectiveBalanceIncrement
 	totalActiveBalanceSqrt := utils.IntegerSquareRoot(activeBalance)
-	fn := func(index uint64, currentValidator solid.ValidatorView) error {
+	fn := func(index uint64, currentValidator solid.ValidatorView) {
 		baseReward := a.baseReward(clparams.Phase0Version, currentValidator.EffectiveBalance(), totalActiveBalanceSqrt)
 
 		var previousMatchingSourceAttester, previousMatchingTargetAttester, previousMatchingHeadAttester bool
@@ -432,7 +433,7 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 		if !(currentValidator.Active(prevEpoch) || (currentValidator.Slashed() && prevEpoch+1 < currentValidator.WithdrawableEpoch())) {
 			response.IdealRewards = append(response.IdealRewards, idealReward)
 			response.TotalRewards = append(response.TotalRewards, totalReward)
-			return nil
+			return
 		}
 		if inactivityLeak {
 			idealReward.Source = int64(baseReward)
@@ -471,21 +472,15 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 		}
 		response.IdealRewards = append(response.IdealRewards, idealReward)
 		response.TotalRewards = append(response.TotalRewards, totalReward)
-		return nil
 	}
 	if len(filterIndicies) > 0 {
 		for _, index := range indices {
-			v := validatorSet.Get(int(index))
-			if err := fn(index, v); err != nil {
-				return nil, err
-			}
+			fn(index, validatorSet.Get(int(index)))
 		}
 	} else {
 		for index, v := range validatorSet.All(0, validatorSet.Length()) {
-			if err := fn(uint64(index), v); err != nil {
-				return nil, err
-			}
+			fn(uint64(index), v)
 		}
 	}
-	return newBeaconResponse(response), nil
+	return newBeaconResponse(response)
 }

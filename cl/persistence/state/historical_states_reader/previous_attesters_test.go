@@ -75,11 +75,17 @@ func TestReadPreviousMatchingAttesters(t *testing.T) {
 	addBlock(4, wrongTarget, wrongHead, correct)
 	addBlock(34, correct)
 
-	reader := NewHistoricalStatesReader(cfg, blockReader, nil, state.New(cfg), nil, nil)
+	genesis := state.New(cfg)
+	mixes := cfg.EpochsPerHistoricalVector
+	for i := mixes - 8; i < mixes; i++ {
+		require.NoError(t, genesis.SetRandaoMixAt(int(i), common.Hash{byte(i)}))
+	}
+	reader := NewHistoricalStatesReader(cfg, blockReader, nil, genesis, nil, nil)
 	matching, delays, err := reader.ReadPreviousMatchingAttesters(nil, getter, 40, validators)
 	require.NoError(t, err)
 
-	mix := reader.genesisState.GetRandaoMix(int(cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1))
+	mix := genesis.GetRandaoMix(int(mixes - cfg.MinSeedLookahead - 1))
+	oracle := NewHistoricalStatesReader(cfg, blockReader, nil, genesis, nil, nil)
 	wantFlags := make([]byte, validators)
 	wantDelays := make([]uint64, validators)
 	source, target, head := byte(1)<<cfg.TimelySourceFlagIndex, byte(1)<<cfg.TimelyTargetFlagIndex, byte(1)<<cfg.TimelyHeadFlagIndex
@@ -92,7 +98,7 @@ func TestReadPreviousMatchingAttesters(t *testing.T) {
 		{slot: 2, flags: source | target, delay: 2},
 		{slot: 3, flags: source | target | head, delay: 1},
 	} {
-		committee, err := reader.ComputeCommittee(mix, activeIndicies, tc.slot, cfg.SlotsPerEpoch, tc.slot)
+		committee, err := oracle.ComputeCommittee(mix, activeIndicies, tc.slot, cfg.SlotsPerEpoch, tc.slot)
 		require.NoError(t, err)
 		require.Len(t, committee, int(validators/cfg.SlotsPerEpoch))
 		for _, idx := range committee {

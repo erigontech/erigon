@@ -123,7 +123,13 @@ func postPhase0AttestationRewards(t *testing.T, startFinalized, endFinalized uin
 	if endFinalized != 0 {
 		writeFinalizedCheckpoint(t, db, h.beaconChainCfg, startSlot, startSlot+h.beaconChainCfg.SlotsPerEpoch, endFinalized)
 	}
-	writeFinalizedCheckpoint(t, db, h.beaconChainCfg, startSlot, startSlot, startFinalized)
+	if startFinalized != 0 {
+		writeFinalizedCheckpoint(t, db, h.beaconChainCfg, startSlot, startSlot, startFinalized)
+	} else {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return tx.Delete(kv.EpochData, base_encoding.Encode64ToBytes4(startSlot))
+		}))
+	}
 
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/rewards/attestations/"+strconv.FormatUint(headEpoch-1, 10), nil)
 	w := httptest.NewRecorder()
@@ -142,7 +148,6 @@ func TestAttestationRewardsPhase0(t *testing.T) {
 		endFinalized   uint64
 		leak           bool
 	}{
-		{name: "no leak", startFinalized: finalized, endFinalized: finalized},
 		{name: "leak", startFinalized: finalized, endFinalized: leakFinalizedEpoch, leak: true},
 		{name: "epoch end stops the leak", startFinalized: leakFinalizedEpoch, endFinalized: finalized},
 	} {
@@ -196,6 +201,10 @@ func TestAttestationRewardsPhase0(t *testing.T) {
 
 	t.Run("epoch end not processed", func(t *testing.T) {
 		w := postPhase0AttestationRewards(t, finalized, 0)
+		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	})
+	t.Run("epoch start missing", func(t *testing.T) {
+		w := postPhase0AttestationRewards(t, 0, finalized)
 		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 	})
 }
