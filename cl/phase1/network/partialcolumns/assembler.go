@@ -94,6 +94,8 @@ type assembler struct {
 
 type block struct {
 	blockInfo
+	ctx  context.Context // done when the block is dropped
+	drop context.CancelFunc
 	// These fields are guarded by assembler.mu.
 	columns      map[uint64]*column
 	queue        []*message
@@ -174,11 +176,15 @@ func (a *assembler) addBlock(info blockInfo) {
 		if info.slot < oldest.slot {
 			return
 		}
+		oldest.drop()
 		oldest.clearQueue()
 		delete(a.blocks, oldest.root)
 	}
+	ctx, drop := context.WithCancel(a.ctx)
 	b := &block{
 		blockInfo: info,
+		ctx:       ctx,
+		drop:      drop,
 		columns:   make(map[uint64]*column, len(info.columns)),
 		sources:   make(map[string]*source),
 		budget:    verifyBudgetBase + verifyBudgetPerCell*len(info.columns)*info.blobs,
@@ -311,12 +317,12 @@ func (a *assembler) addColumn(root common.Hash, sidecar *cltypes.DataColumnSidec
 // batch.
 func (a *assembler) verifyQueue(b *block) {
 	for {
-		if b.batches >= unpacedBatches && common.Sleep(a.ctx, batchInterval) != nil {
+		if b.batches >= unpacedBatches && common.Sleep(b.ctx, batchInterval) != nil {
 			return
 		}
 		select {
 		case a.verifySlots <- struct{}{}:
-		case <-a.ctx.Done():
+		case <-b.ctx.Done():
 			return
 		}
 		batch, rejected := a.nextBatch(b)
@@ -436,7 +442,7 @@ func (a *assembler) verifyBatch(b *block, batch []*message) (valid, invalid []*m
 func (a *assembler) spend(b *block, cost int) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.ctx.Err() != nil || a.blocks[b.root] != b || b.budget < cost {
+	if b.ctx.Err() != nil || b.budget < cost {
 		return false
 	}
 	b.budget -= cost

@@ -20,11 +20,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
+	"weak"
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/stretchr/testify/require"
@@ -556,6 +558,32 @@ func TestAssemblerEvictsOldestBlock(t *testing.T) {
 		require.Equal(t, []int{1}, h.batchSizes(), "the queued cells of the dropped block are not verified")
 		require.Empty(t, h.completedCalls())
 	})
+}
+
+func TestAssemblerReleasesDroppedBlocks(t *testing.T) {
+	for name, wait := range map[string]func(h *harness){
+		"waiting for a slot":      func(h *harness) { h.verifySlots <- struct{}{} },
+		"waiting between batches": func(h *harness) { h.blocks[testRoot].batches = unpacedBatches },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				h.verifySlots = make(chan struct{}, 1)
+				h.start(1, 1)
+				wait(h)
+				h.send("a", testCell(1, 0))
+				synctest.Wait()
+				dropped := weak.Make(h.blocks[testRoot])
+				for i := range byte(maxBlocks) {
+					h.addBlock(blockInfo{root: common.Hash{i + 2}, slot: 11, blobs: 1, columns: []uint64{1}})
+				}
+				synctest.Wait()
+				runtime.GC()
+				require.Nil(t, dropped.Value())
+				require.Empty(t, h.batchSizes())
+			})
+		})
+	}
 }
 
 func TestAssemblerAddColumn(t *testing.T) {
