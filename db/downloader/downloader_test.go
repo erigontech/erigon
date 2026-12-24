@@ -2132,6 +2132,32 @@ func TestRenamedTorrentDoesNotPublishPrivateSegment(t *testing.T) {
 	}
 }
 
+func renamedSegmentTorrent(t *testing.T, test *downloaderTest, segment, dir string) *metainfo.MetaInfo {
+	t.Helper()
+	_, err := BuildTorrentIfNeed(t.Context(), privateSegmentName, test.dirs.Snap, test.downloader.torrentFS)
+	require.NoError(t, err)
+	renamed := filepath.Join(dir, "backup.torrent")
+	require.NoError(t, os.Rename(segment+".torrent", renamed))
+	mi, err := metainfo.LoadFromFile(renamed)
+	require.NoError(t, err)
+	return mi
+}
+
+func TestDownloadDropsRenamedTorrentRegisteredBeforeMarker(t *testing.T) {
+	test := newDownloaderTest(t)
+	segment := writeSegment(t, test, false)
+	mi := renamedSegmentTorrent(t, test, segment, test.dirs.Snap)
+	_, err := test.downloader.AddTorrentsFromDisk(t.Context())
+	require.NoError(t, err)
+	require.Len(t, registeredNames(test.downloader), 1)
+	require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n"), 0o600))
+
+	require.NoError(t, test.downloader.testStartSingleDownloadNoWait(t.Context(), mi.HashInfoBytes(), "backup"))
+
+	require.Empty(t, registeredNames(test.downloader))
+	require.FileExists(t, segment)
+}
+
 func TestSeedRequestSkipsPrivateSegment(t *testing.T) {
 	for _, marked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {

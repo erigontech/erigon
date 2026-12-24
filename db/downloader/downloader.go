@@ -1207,6 +1207,10 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 	}
 	if isPrivate(name) {
 		d.dropTorrentLocked(name)
+	} else if loaded, ok := d.torrentsByName[name]; ok {
+		if mi := loaded.Metainfo(); namesPrivateData(isPrivate, &mi) {
+			d.dropTorrentLocked(name)
+		}
 	}
 	t, ok, err := d.getExistingSnapshotTorrent(name, preverifiedInfoHash)
 	if err != nil {
