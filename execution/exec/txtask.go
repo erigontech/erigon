@@ -51,7 +51,7 @@ type TxResult struct {
 	// Operational reports that Err is an execution infrastructure failure, not a block-validity verdict.
 	Operational bool
 	Coinbase    accounts.Address
-	TxIn        state.ReadSet
+	TxIn        *state.ReadSet
 	TxOut       *state.WriteSet
 
 	Receipt *types.Receipt
@@ -178,10 +178,12 @@ type BlockContext struct {
 	Engine rules.Engine
 	Logger log.Logger
 
+	// DeferFinalization selects the parallel execution mode: fee calculation and
+	// PostApplyMessage are deferred to the apply loop and the read-dependency verdict
+	// is carried out of Execute.
+	DeferFinalization bool
 	// BlockState is the block's shared store the per-run state is constructed over,
-	// or nil for a standalone run that uses a private store. A non-nil BlockState
-	// selects the parallel execution mode: fee calculation and PostApplyMessage are
-	// deferred to the apply loop and the read-dependency verdict is carried out of Execute.
+	// or nil for a standalone run that uses a private store.
 	BlockState *state.BlockState
 
 	rules *chain.Rules
@@ -386,12 +388,6 @@ func (t *TxTask) Version() state.Version {
 	return state.Version{BlockNum: t.BlockNumber(), TxNum: t.TxNum, TxIndex: t.TxIndex, Incarnation: t.Incarnation}
 }
 
-// BlockStartTxNum reads only the task's stable identity, so the coordinator can
-// call it on an in-flight task without racing the worker's Incarnation bumps.
-func (t *TxTask) BlockStartTxNum() uint64 {
-	return state.Version{TxNum: t.TxNum, TxIndex: t.TxIndex}.BlockStartTxNum()
-}
-
 func (t *TxTask) Dependencies() []int {
 	if dbg.UseTxDependencies {
 		if t.dependencies == nil && t.Engine != nil {
@@ -416,7 +412,7 @@ func (t *TxTask) IsHistoric() bool {
 	return t.HistoryExecution
 }
 
-func (t *TxTask) Reads(ts *state.TransactionState) state.ReadSet {
+func (t *TxTask) Reads(ts *state.TransactionState) *state.ReadSet {
 	return ts.Reads()
 }
 
@@ -469,12 +465,23 @@ func (t *TxTask) Execute(evm *vm.EVM,
 ) *TxResult {
 	var result TxResult
 
-	if t.BlockState != nil {
+	if t.DeferFinalization {
 		// Don't run PostApplyMessage during the state transition; the apply loop
 		// handles it in finalize.
 		postApplyMessage := evm.Context.PostApplyMessage
 		evm.Context.PostApplyMessage = nil
 		defer func() { evm.Context.PostApplyMessage = postApplyMessage }()
+
+		// A speculative run that reads an unfinished write records a dependency and is
+		// re-run once its writer validates, so cancel it mid-flight rather than spend
+		// CPU finishing a result the scheduler will discard. The cancel must not reach
+		// this worker's next task, which may run without a Reset.
+		cancelTs := ts
+		cancelTs.SetCancel(evm.Cancel)
+		defer func() {
+			cancelTs.SetCancel(nil)
+			evm.Reset(evm.TxContext, cancelTs)
+		}()
 	}
 
 	ts.SetTrace(t.Trace)
@@ -539,15 +546,14 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
 			}
-
 			// Apply the transaction to the current state (included in the env).
 			var applyRes *evmtypes.ExecutionResult
 			var applyErr error
 
 			switch {
-			case t.BlockState != nil && t.ChargesSenderAtValidation(ts.Incarnation()):
+			case t.DeferFinalization && t.ChargesSenderAtValidation(ts.Incarnation()):
 				applyRes, applyErr = protocol.ApplyMessageChargeSenderAtValidation(evm, message, t.GasPool(), engine)
-			case t.BlockState != nil:
+			case t.DeferFinalization:
 				applyRes, applyErr = protocol.ApplyMessageNoFeeBurnOrTip(evm, message, t.GasPool(), true, false, engine)
 			default:
 				applyRes, applyErr = protocol.ApplyMessage(evm, message, t.GasPool(), true, false, engine)
@@ -595,7 +601,7 @@ func (t *TxTask) Execute(evm *vm.EVM,
 		}
 	}
 
-	if t.BlockState != nil {
+	if t.DeferFinalization {
 		// Carry the read-dependency verdict: >= 0 means the tx read an in-flight or
 		// mid-execution-changed value and must re-execute once that predecessor commits
 		// — a scheduler verdict, not an execution error.

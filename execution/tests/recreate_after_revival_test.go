@@ -58,6 +58,9 @@ var generatedBlockWant = map[string]struct {
 	"TestBurntContractDestroyedByItsTx/pre-cancun_deployed_contract":                    {"0x28291d881c1948415865119fc3f0f3dcdfa56143df21ca6997482d726ed04902", 28603},
 	"TestBurntFeeBurnedWithDestroyedRecipient/created_in_the_same_tx":                   {"0x51c89c029a7bbbc9d4460e7c2427a04cc04adfd1b35ed01080eab0bb14807be6", 101196},
 	"TestBurntFeeBurnedWithDestroyedRecipient/existing_contract_before_Cancun":          {"0x00dfe16ebaf960b2a54b086388a1fba61a95300aa569a19c1c8031869f114cb5", 47002},
+	"TestBurntFeeContractRecipientVisibleToLaterBalanceReads/amsterdam":                 {"0xe536ef6983bc09504266490113a8ce5fb915524580da523db2878e609704cbe4", 3133440},
+	"TestBurntFeeContractRecipientVisibleToLaterBalanceReads/london":                    {"0x0c8c1e1addad3904dccf68141e8d689e41d3b2074c21389b1427ba28a9c16d2c", 2134560},
+	"TestBurntFeeContractRecipientVisibleToLaterBalanceReads/prague":                    {"0x0f53fe74a0cf406c2c63c402694d28455ae897dc4aae95b0178ca00228cef96d", 2134560},
 	"TestBurntFeeIsVisibleToLaterBalanceReads/amsterdam":                                {"0x027d3ca69541add473f80ec2146098693c69042f3245ce6ab4f321152ab410b8", 3133440},
 	"TestBurntFeeIsVisibleToLaterBalanceReads/london":                                   {"0x7563357c60eb56bb3d18c32a711309ed4882c44c6dfad3853ff365afbfccbbec", 2134560},
 	"TestBurntFeeIsVisibleToLaterBalanceReads/prague":                                   {"0x6a6011fd874825babbadaffc8804837419a0d0711964b5c9cc5dc710b1147830", 2134560},
@@ -78,6 +81,8 @@ var generatedBlockWant = map[string]struct {
 	"TestCodeReadAroundRecreateOverTransferRevival/shanghai":                            {"0xd2319734fbd294f135b4feec0d55d931bbe92515682c9fba6c243cc5f232e925", 232041},
 	"TestCodeSizeAfterDestructOfExistingContract/berlin":                                {"0x21623180efb5b695bb14d699aa3307cbc9735718a7cd70bd4c9d8fa0cb9c893d", 1254937},
 	"TestCodeSizeAfterDestructOfExistingContract/shanghai":                              {"0xc4152bc2a9c06555e05bff66d298b4b442462207052e5a16b23a1633055d5c5c", 1278937},
+	"TestBurntRecipientRecreatedWithCodeAfterFeeRevival/amsterdam=false":                {"0x55ccbf730157c6399e6e2589837f0c592245bb046150f792f1d26cbe253c6827", 141446},
+	"TestBurntRecipientRecreatedWithCodeAfterFeeRevival/amsterdam=true":                 {"0x31dea34761bcec4d2a1683b91c74b52b7754c7bf4c8198b8a0cf72d158925af8", 232560},
 	"TestCoinbaseRecreatedWithCodeAfterFeeRevival/amsterdam=false":                      {"0xfab54ebf19462690c0c59b1b5535c8f21c6270b00cb39b7067e1234a50a7ae48", 141446},
 	"TestCoinbaseRecreatedWithCodeAfterFeeRevival/amsterdam=true":                       {"0x29d9c0b0bbd07c2a06f0e2c55ea1f04676ab9c710b08389f4c9765b3cc556d06", 232560},
 	"TestCreate2AfterCoinbaseDestructAndFeeRevival":                                     {"0x9f5bca819162e640333546263ed762c3d3ed5b65f0130b1c242ed6b73c517e60", 908647},
@@ -236,6 +241,49 @@ func TestCoinbaseRecreatedWithCodeAfterFeeRevival(t *testing.T) {
 				code, err := st.GetCode(accounts.InternAddress(coinbase))
 				require.NoError(t, err)
 				require.Equal(t, runtime, code)
+				inc, err := st.GetIncarnation(accounts.InternAddress(coinbase))
+				require.NoError(t, err)
+				require.Equal(t, uint64(1), inc, "the fee credit must preserve the recreated coinbase's incarnation")
+			})
+		})
+	}
+}
+
+// The recreated address is the base-fee BURNT recipient (chain burntContract), not the coinbase:
+// the burnt-fee credit must preserve its recreated incarnation the same way the coinbase branch does.
+func TestBurntRecipientRecreatedWithCodeAfterFeeRevival(t *testing.T) {
+	initCode := program.New().Op(vm.SELFBALANCE).Push(8).Op(vm.JUMPI).Selfdestruct(0xdead)
+	_, deploy := initCode.Jumpdest()
+	require.Equal(t, uint64(8), deploy)
+	runtime := make([]byte, 32)
+	runtime[31] = 1
+	initCode.ReturnData(runtime)
+
+	factory := common.HexToAddress("0xfac7")
+	burnt := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode.Bytes())))
+	coinbase := common.HexToAddress("0xcb")
+	for _, amsterdam := range []bool{false, true} {
+		t.Run(fmt.Sprintf("amsterdam=%v", amsterdam), func(t *testing.T) {
+			config := chain.TestChainOsakaConfig.Copy()
+			config.BurntContract = map[string]common.Address{"0": burnt}
+			if amsterdam {
+				config.AmsterdamTime = common.NewUint64(0)
+			}
+			alloc := types.GenesisAlloc{factory: {Code: program.New().Create2(initCode.Bytes(), 0).Op(vm.STOP).Bytes()}}
+			keys := revivalKeys(t, alloc, 3)
+			gspec := &types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc}
+			chainPack := buildBlockSerially(t, gspec, keys, coinbase, 10_000_000_000, []revivalCall{
+				{to: factory},
+				{to: common.HexToAddress("0xbeef")},
+				{to: factory},
+			})
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
+				code, err := st.GetCode(accounts.InternAddress(burnt))
+				require.NoError(t, err)
+				require.Equal(t, runtime, code)
+				inc, err := st.GetIncarnation(accounts.InternAddress(burnt))
+				require.NoError(t, err)
+				require.Equal(t, uint64(1), inc, "the burnt-fee credit must preserve the recreated burnt recipient's incarnation")
 			})
 		})
 	}

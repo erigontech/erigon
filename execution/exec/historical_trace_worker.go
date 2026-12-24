@@ -139,9 +139,9 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	rw.stateReader.SetTxNum(txTask.TxNum)
 	rw.stateWriter = state.NewNoopWriter()
 
-	ts, cc := state.NewPooled(rw.stateReader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex), rw.execArgs.ChainConfig
-	defer state.ReleasePooled(ts)
-	ts.SetNoConflictDetection()
+	runState := state.NewPooled(rw.stateReader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
+	defer state.ReleasePooled(runState)
+	ts, cc := runState, rw.execArgs.ChainConfig
 
 	ts.SetTrace(txTask.Trace)
 	rw.stateReader.SetTrace(txTask.Trace, "")
@@ -382,7 +382,6 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 					reader := state.NewHistoryReaderV3(tx, result.Version().TxNum)
 					ts := state.New(reader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
 					defer ts.Close()
-					ts.SetNoConflictDetection()
 					getHash := protocol.GetHashFnFromChain(txTask.Header, chainReader)
 					syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 						return protocol.SysCallContract(contract, data, cfg.ChainConfig, ts, txTask.Header, cfg.Engine, false /* constCall */, vm.Config{}, getHash)
@@ -396,6 +395,7 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 						result.Err = err
 						return
 					}
+
 					result.Logs = append(result.Logs, ts.GetRawLogs(txTask.TxIndex)...)
 				}()
 				if stateErr != nil {
@@ -539,6 +539,9 @@ func CustomTraceMapReduce(ctx context.Context, fromBlock, toBlock uint64, consum
 			// use history reader instead of state reader to catch up to the tx where we left off
 			HistoryExecution: true,
 		}
+		// Workers consume this block's tasks concurrently and share bc, so precompute
+		// the rules rather than let Rules() race to cache them.
+		bc.rules = bc.EvmBlockContext.Rules(bc.Config)
 		for txIndex := -1; txIndex <= len(txs); txIndex++ {
 			// Do not oversend, wait for the result heap to go under certain size
 			in.Add(ctx, bc.NewTask(inputTxNum, txIndex))

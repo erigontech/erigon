@@ -50,7 +50,7 @@ func requireAccount(t *testing.T, ts *TransactionState, addr accounts.Address, b
 func TestCreateAccount_FreshEOA(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xca, 0x01})
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.CreateAccount(addr, false))
@@ -68,7 +68,7 @@ func TestCreateAccount_FreshEOA(t *testing.T) {
 func TestCreateAccount_FreshContractBumpsIncarnation(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xca, 0x02})
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 
 	require.NoError(t, ts.CreateAccount(addr, true))
 	inc, err := ts.GetIncarnation(addr)
@@ -82,7 +82,7 @@ func TestCreateAccount_FreshContractBumpsIncarnation(t *testing.T) {
 func TestCreateAccount_OverExistingEOACarriesBalance(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xca, 0x03})
-	ts := revertIBS(committedAccountReader(addr, 7, 1000, nil))
+	ts := revertTS(committedAccountReader(addr, 7, 1000, nil))
 
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.CreateAccount(addr, true))
@@ -100,7 +100,7 @@ func TestCreateAccount_OverExistingContractResetsAndCarriesBalance(t *testing.T)
 	acc := accounts.NewAccount()
 	acc.Nonce, acc.Balance, acc.Incarnation = 3, *uint256.NewInt(500), 2
 	acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
-	ts := revertIBS(&fieldReader{addr: addr, account: &acc, code: code})
+	ts := revertTS(&fieldReader{addr: addr, account: &acc, code: code})
 
 	snap := ts.PushSnapshot()
 	require.NoError(t, ts.CreateAccount(addr, true))
@@ -111,19 +111,17 @@ func TestCreateAccount_OverExistingContractResetsAndCarriesBalance(t *testing.T)
 	ch, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, acc.CodeHash, ch, "revert restores the prior contract's code hash")
-	// Incarnation is not restored to the prior 2: CreateAccount stamps a synthetic
-	// incarnation read that the revert does not drop. The EVM's CREATE collision check
-	// keeps this fixture from reaching CreateAccount, so only direct IBS callers observe
-	// it; pinned here so the characterization records the current value rather than hiding it.
+	// Incarnation rides the account record, so revert restores it to the prior
+	// contract's value alongside the code hash.
 	inc, err := ts.GetIncarnation(addr)
 	require.NoError(t, err)
-	require.Equal(t, uint64(0), inc, "incarnation is not restored on revert")
+	require.Equal(t, uint64(2), inc, "incarnation is restored on revert with the record")
 }
 
 func TestCreateAccount_CarriesSameTxCreditToAbsentAddress(t *testing.T) {
 	t.Parallel()
 	addr := accounts.InternAddress([20]byte{0xca, 0x05})
-	ts := revertIBS(&emptyReader{})
+	ts := revertTS(&emptyReader{})
 
 	// The EVM credits funds to a not-yet-created address, then CREATE deploys there.
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(250), tracing.BalanceChangeUnspecified))

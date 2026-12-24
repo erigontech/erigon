@@ -67,7 +67,7 @@ func TestStatefulGasCallReadsEmptinessOnlyWithValue(t *testing.T) {
 		ts := state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
 		t.Cleanup(ts.Close)
 		ts.WithTxContext(1, 5)
-		ts.StartAccessRecording()
+		ts.StartAccessRecording(true)
 		evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, Config{})
 		scope := &CallContext{}
 		targetVal := target.Value()
@@ -77,12 +77,12 @@ func TestStatefulGasCallReadsEmptinessOnlyWithValue(t *testing.T) {
 		require.NoError(t, err)
 
 		reads := ts.Reads()
-		_, read := reads.GetAddress(target)
+		_, read := reads.GetAccountValues(target)
 		require.Equal(t, transfersValue, read, "transfersValue=%v", transfersValue)
 
-		var io state.VersionedIO
-		ts.MergeTxIOInto(&io, ts.Writes())
-		require.True(t, slices.ContainsFunc(io.AsBlockAccessList(), func(a types.AccountChanges) bool { return a.Address == target.Value() }),
+		b := state.NewBlockAccessListBuilder()
+		b.AddAt(ts.Version().TxIndex, *ts.Reads(), ts.Writes())
+		require.True(t, slices.ContainsFunc(b.Build(), func(a types.AccountChanges) bool { return a.Address == target.Value() }),
 			"transfersValue=%v: the target must stay a BAL access", transfersValue)
 	}
 }

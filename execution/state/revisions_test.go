@@ -45,6 +45,7 @@ func TestVersionedRevertFirstStorageWriteAfterRead(t *testing.T) {
 			ts := New(newAccountStateReader())
 			ts.WithTxContext(0, 0)
 			ts.SetVersion(0)
+			ts.setVersionMap(NewVersionMap(nil))
 
 			_, err := ts.GetState(addr, keyA)
 			require.NoError(t, err)

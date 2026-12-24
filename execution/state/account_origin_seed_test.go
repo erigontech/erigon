@@ -25,7 +25,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// An account's committed origin (AddressPath at originIndex) is the immutable
+// An account's committed origin (ValuesPath at originIndex) is the immutable
 // pre-block base for the life of the block. calcFees obtains the coinbase via a
 // floor-composed reader, so its balance climbs as tips accumulate; if SeedOrigin
 // re-published that value it would overwrite the origin every finalized tx,
@@ -48,7 +48,7 @@ func TestAccountOriginSeedsOnce(t *testing.T) {
 	midBlock.Balance = *uint256.NewInt(150)
 	SeedOrigin(vm, addr, &midBlock)
 
-	got, res, ok := vm.ReadAddress(addr, 0)
+	got, res, ok := vm.ReadAccountValues(addr, 0)
 	require.True(t, ok, "origin must be seeded")
 	require.Equal(t, MVReadResultDone, res.Status())
 	require.Equal(t, originIndex, res.DepIdx(), "account origin must sit at originIndex (-2)")

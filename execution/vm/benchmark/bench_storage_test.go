@@ -102,7 +102,6 @@ func BenchmarkSLOADCommitted(b *testing.B) {
 	require.EqualValues(b, 0xDEAD, v.Uint64(), "storage must come from the DB")
 	for b.Loop() {
 		statedb.Reset()
-		statedb.SetNoConflictDetection()
 		if _, _, err := prepareAndCall(vmenv, addrContract, nil); err != nil {
 			b.Fatal(err)
 		}

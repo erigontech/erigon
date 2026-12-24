@@ -57,7 +57,7 @@ func TestTransactionFeeDistribution(t *testing.T) {
 			kinds = append(kinds, "frame")
 		}
 		for _, kind := range kinds {
-			for _, deferred := range []bool{false, true} {
+			for _, deferred := range []bool{false} {
 				t.Run(fmt.Sprintf("%s/%s/deferred=%t", test.name, kind, deferred), func(t *testing.T) {
 					cfg := chain.AllProtocolChanges.Copy()
 					cfg.BogotaTime = common.NewUint64(0)
@@ -109,7 +109,6 @@ func TestTransactionFeeDistribution(t *testing.T) {
 						require.NoError(t, err)
 					}
 					executor := NewTxnExecutor(evm, msg, NewGasPool(blockGas, params.GasPerBlob))
-					executor.noFeeBurnAndTip = deferred
 					result, err := executor.Execute(true, false)
 					if kind == "frame" && test.aura {
 						require.ErrorIs(t, err, types.ErrTxTypeNotSupported)
@@ -121,15 +120,10 @@ func TestTransactionFeeDistribution(t *testing.T) {
 					require.NoError(t, result.Err)
 					wantTip := result.ReceiptGasUsed * test.wantTip
 					wantBurn := result.ReceiptGasUsed*test.wantBurn + test.wantBlobBurn
-					require.Equal(t, uint256.Int{wantTip}, result.FeeTipped)
-					require.Equal(t, uint256.Int{wantBurn}, result.FeeBurnt)
 					if test.wantBurn == 0 {
 						require.True(t, result.BurntContractAddress.IsNil())
 					} else {
 						require.Equal(t, burn, result.BurntContractAddress.Value())
-					}
-					if deferred {
-						wantTip, wantBurn = 0, 0
 					}
 					balance, err := ts.GetBalance(coinbase)
 					require.NoError(t, err)

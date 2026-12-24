@@ -166,7 +166,7 @@ func (r *ephemeralReplay) execSeeded(tx kv.TemporalRwTx, doms *execctx.SharedDom
 	src := &singleBlockSource{block: r.block, num: r.num, parent: r.parent, bal: seedBAL}
 	out, err := ExecV3(r.ctx, r.cfg, doms, tx, stages.ModeApplyingBlocks, false, "replay", r.rng, src, r.logger)
 	if err == nil && out.verdict != nil {
-		err = out.verdict.Err
+		err = out.verdict.err
 	}
 	return err
 }
@@ -304,7 +304,7 @@ func TestSelfLoopEvaluateBlockerTaskSpaceOnPartialBlock(t *testing.T) {
 		TxIndex:      readerTxIndex,
 	}
 
-	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
+	valid, _, blocker := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: &rs})
 	require.False(t, valid, "a stale read must revalidate as invalid")
 	require.Equal(t, writerTxIndex-startTxIndex, blocker,
 		"blocker must be in dense task-list space, not versionMap block-TxIndex space")
@@ -319,11 +319,11 @@ func TestSelfLoopEvaluateBlockerOnSelfDestructEstimate(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x00000000000000000000000000000000deadbeef"))
 	origin := state.Version{TxIndex: -2}
 	vm := state.NewVersionMap(nil)
-	vm.WriteAddress(addr, origin, &accounts.Account{}, true)
+	vm.WriteAccountValues(addr, origin, &accounts.Account{}, true)
 	vm.WriteSelfDestruct(addr, state.Version{TxIndex: 0, Incarnation: -1}, true, false)
 
 	var rs state.ReadSet
-	rs.SetAddress(addr, state.VersionedRead[state.AccountView]{
+	rs.SetAccountValues(addr, state.VersionedRead[state.AccountView]{
 		ReadHeader: state.ReadHeader{Source: state.MapRead, Version: origin},
 		Val:        state.NewAccountView(&accounts.Account{}),
 	})
@@ -333,7 +333,7 @@ func TestSelfLoopEvaluateBlockerOnSelfDestructEstimate(t *testing.T) {
 	}
 	tv := &exec.TxTask{BlockContext: &exec.BlockContext{}, Index: 2, TxIndex: 1}
 
-	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: rs})
+	valid, _, blocker := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: &rs})
 	require.False(t, valid)
 	require.Equal(t, 1, blocker, "the self-destruct estimate's writer must be the blocker")
 }

@@ -98,7 +98,7 @@ var eip2200Tests = []struct {
 }
 
 // seedState stages the pre-state for a gas test directly in a shared version map:
-// seedFn runs as tx 0, its writes are flushed to the map, and the returned IBS reads
+// seedFn runs as tx 0, its writes are flushed to the map, and the returned TransactionState reads
 // them back as committed at tx 1. No SharedDomains / temporal DB is involved.
 func seedState(t testing.TB, rules *chain.Rules, seedFn func(seed *state.TransactionState)) *state.TransactionState {
 	t.Helper()
@@ -1065,7 +1065,7 @@ func TestRepeatedCallMatchesCallWithoutCalleeMemo(t *testing.T) {
 			require.NoError(t, seed.SetCode(selfDestructing, []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.PUSH1), 1, byte(vm.ADD), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.PUSH0), byte(vm.SELFDESTRUCT)}, tracing.CodeChangeUnspecified))
 		})
 		defer s.Close()
-		s.StartAccessRecording()
+		s.StartAccessRecording(true)
 		evm := vm.NewEVM(vmctx, evmtypes.TxContext{}, s, cfg, vmCfg)
 		_, gas, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
 		require.NoError(t, err)

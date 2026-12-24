@@ -76,7 +76,7 @@ func BenchmarkVersionMapRead_Typed(b *testing.B) {
 	})
 }
 
-// BenchmarkVersionedExecReads drives the real IBS typed read path
+// BenchmarkVersionedExecReads drives the real TransactionState typed read path
 // (GetBalance/GetNonce/GetCodeHash/GetState) over a versionMap pre-populated by
 // prior "transactions", resetting per iteration to model the per-tx read
 // boundary the parallel executor enforces. allocs/op here is the per-tx
