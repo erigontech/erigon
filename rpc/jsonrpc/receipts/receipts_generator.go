@@ -163,9 +163,17 @@ func PersistedReceiptsServed() bool { return !rpcDisableRCache && !dbg.AssertEna
 
 var rpcDisableRLRU = dbg.EnvBool("RPC_DISABLE_RLRU", false)
 
+// ReceiptCacheable reports whether receipts of header read through tx may be cached. The answer
+// holds for every receipt of the block, so a caller reading many asks once per block; tx must
+// carry a pinned view (rpchelper.PinToOverlay), or a later read may wrap it in a newer overlay.
+func (g *Generator) ReceiptCacheable(ctx context.Context, tx kv.TemporalTx, header *types.Header) bool {
+	return !rpcDisableRLRU && g.canonicalInView(ctx, g.filters.WithTemporalOverlay(tx), header)
+}
+
 // PersistedReceipt returns the receipt from the persistent cache without generating it; ok is false
-// when the receipt is not served from there. A zero txnHash is read from the block.
-func (g *Generator) PersistedReceipt(ctx context.Context, tx kv.TemporalTx, header *types.Header, txIndex int, txNum uint64, txnHash common.Hash) (*types.Receipt, bool, error) {
+// when the receipt is not served from there. A zero txnHash is read from the block. cacheable is
+// ReceiptCacheable for header and tx.
+func (g *Generator) PersistedReceipt(ctx context.Context, tx kv.TemporalTx, header *types.Header, txIndex int, txNum uint64, txnHash common.Hash, cacheable bool) (*types.Receipt, bool, error) {
 	if !PersistedReceiptsServed() {
 		return nil, false, nil
 	}
@@ -181,7 +189,9 @@ func (g *Generator) PersistedReceipt(ctx context.Context, tx kv.TemporalTx, head
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	g.addToCacheReceipt(ctx, view, header, txNum, receipt)
+	if cacheable {
+		g.cacheReceipt(header, txNum, receipt)
+	}
 	return receipt, true, nil
 }
 
@@ -264,6 +274,10 @@ func (g *Generator) addToCacheReceipt(ctx context.Context, tx kv.TemporalTx, hea
 	if rpcDisableRLRU || !g.canonicalInView(ctx, tx, header) {
 		return
 	}
+	g.cacheReceipt(header, txNum, receipt)
+}
+
+func (g *Generator) cacheReceipt(header *types.Header, txNum uint64, receipt *types.Receipt) {
 	receipt.Logs.SetBlockTimestamp(header.Time)
 	g.receiptCache.Add(txNum, receipt)
 }
