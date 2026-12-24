@@ -17,10 +17,7 @@
 package handler
 
 import (
-	"bytes"
-	"cmp"
 	"net/http"
-	"slices"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -84,25 +81,18 @@ func (a *ApiHandler) getDepositContract(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *ApiHandler) getForkSchedule(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
-	response := make([]cltypes.Fork, 0, len(a.beaconChainCfg.ForkVersionSchedule))
-	// create first response (unordered and incomplete)
-	for currentVersion, entry := range a.beaconChainCfg.ForkVersionSchedule {
-		response = append(response, cltypes.Fork{
-			CurrentVersion: currentVersion,
-			Epoch:          entry.Epoch,
-		})
-	}
-	// Sort the responses by epoch
-	slices.SortFunc(response, func(a, b cltypes.Fork) int {
-		if a.Epoch == b.Epoch {
-			return bytes.Compare(a.CurrentVersion[:], b.CurrentVersion[:])
+	cfg := a.beaconChainCfg
+	schedule := cfg.ForkSchedule()
+	response := make([]cltypes.Fork, len(schedule))
+	previousVersion := utils.Uint32ToBytes4(uint32(cfg.GenesisForkVersion))
+	for i, entry := range schedule {
+		currentVersion := utils.Uint32ToBytes4(cfg.GetForkVersionByVersion(entry.StateVersion))
+		response[i] = cltypes.Fork{
+			PreviousVersion: previousVersion,
+			CurrentVersion:  currentVersion,
+			Epoch:           entry.Epoch,
 		}
-		return cmp.Compare(a.Epoch, b.Epoch)
-	})
-	previousVersion := utils.Uint32ToBytes4(uint32(a.beaconChainCfg.GenesisForkVersion))
-	for i := range response {
-		response[i].PreviousVersion = previousVersion
-		previousVersion = response[i].CurrentVersion
+		previousVersion = currentVersion
 	}
 	return newBeaconResponse(response), nil
 }

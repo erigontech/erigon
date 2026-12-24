@@ -152,13 +152,18 @@ func Verify(signature []byte, msg []byte, publicKeyBytes []byte) (bool, error) {
 // e(S*, G) = \prod_{i=1}^n \prod_{j=1}^{m_i} e(P'_{i,j}, M_{i,j})
 // Using this we can verify multiple signatures safely.
 func VerifyMultipleSignatures(sigs [][]byte, msgs [][]byte, pubKeys [][]byte) (bool, error) {
-	valid, _, err := VerifyMultipleSignaturesDecompressed(sigs, msgs, pubKeys)
+	valid, _, err := VerifyMultipleSignaturesDecompressed(sigs, msgs, pubKeys, nil)
 	return valid, err
 }
 
 // VerifyMultipleSignaturesDecompressed is VerifyMultipleSignatures that also returns the signatures it decompressed when
 // they are all valid, so a caller that keeps them, such as an aggregator, does not decompress them again.
-func VerifyMultipleSignaturesDecompressed(sigs [][]byte, msgs [][]byte, pubKeys [][]byte) (bool, []Signature, error) {
+// validatedKeys is nil or has one entry per signature; a non-nil entry must already be validated and is used instead of
+// pubKeys[i].
+func VerifyMultipleSignaturesDecompressed(sigs [][]byte, msgs [][]byte, pubKeys [][]byte, validatedKeys []PublicKey) (bool, []Signature, error) {
+	if validatedKeys != nil && len(validatedKeys) != len(sigs) {
+		return false, nil, fmt.Errorf("provided %d validated keys for %d signatures", len(validatedKeys), len(sigs))
+	}
 	if len(sigs) == 0 || len(pubKeys) == 0 {
 		return false, nil, nil
 	}
@@ -173,11 +178,15 @@ func VerifyMultipleSignaturesDecompressed(sigs [][]byte, msgs [][]byte, pubKeys 
 	rawMsgs := make([]blst.Message, length)
 
 	for i := range length {
-		pk, err := newPublicKeyFromBytes(pubKeys[i], false)
-		if err != nil {
-			return false, nil, err
+		if len(validatedKeys) > 0 && validatedKeys[i] != nil {
+			mulP1Aff[i] = validatedKeys[i]
+		} else {
+			pk, err := newPublicKeyFromBytes(pubKeys[i], false)
+			if err != nil {
+				return false, nil, err
+			}
+			mulP1Aff[i] = pk
 		}
-		mulP1Aff[i] = pk
 		rawMsgs[i] = msgs[i]
 	}
 	if groups := groupByMessage(msgs); 2*len(groups) <= length {
