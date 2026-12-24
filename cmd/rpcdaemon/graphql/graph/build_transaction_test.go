@@ -125,3 +125,42 @@ func TestBuildTransactionReadsMarshalledReceipt(t *testing.T) {
 		require.Empty(t, got.Logs)
 	})
 }
+
+func TestBuildTransactionSignature(t *testing.T) {
+	t.Parallel()
+
+	commonTx := func(v uint64) types.CommonTx {
+		return types.CommonTx{GasLimit: 21000, To: &common.Address{0x01}, V: *uint256.NewInt(v), R: *uint256.NewInt(0x0a), S: *uint256.NewInt(0x0b)}
+	}
+	dynamicFeeTx := func(v uint64) types.DynamicFeeTransaction {
+		return types.DynamicFeeTransaction{CommonTx: commonTx(v), ChainID: *uint256.NewInt(1337)}
+	}
+	excessBlobGas := uint64(0)
+	header := &types.Header{Number: *uint256.NewInt(7), BaseFee: uint256.NewInt(50), ExcessBlobGas: &excessBlobGas}
+
+	for _, tt := range []struct {
+		name    string
+		txn     types.Transaction
+		v, r, s string
+	}{
+		{"legacyUnprotected", &types.LegacyTx{CommonTx: commonTx(27)}, "0x1b", "0xa", "0xb"},
+		{"legacyProtected", &types.LegacyTx{CommonTx: commonTx(1337*2 + 35)}, "0xa95", "0xa", "0xb"},
+		{"accessList", &types.AccessListTx{LegacyTx: types.LegacyTx{CommonTx: commonTx(1)}, ChainID: *uint256.NewInt(1337)}, "0x1", "0xa", "0xb"},
+		{"dynamicFee", &types.DynamicFeeTransaction{CommonTx: commonTx(0), ChainID: *uint256.NewInt(1337)}, "0x0", "0xa", "0xb"},
+		{"blob", &types.BlobTx{DynamicFeeTransaction: dynamicFeeTx(1), BlobVersionedHashes: []common.Hash{{0x01}}}, "0x1", "0xa", "0xb"},
+		{"setCode", &types.SetCodeTransaction{DynamicFeeTransaction: dynamicFeeTx(1)}, "0x1", "0xa", "0xb"},
+		{"frameHasNoSignature", &types.FrameTransaction{ChainID: *uint256.NewInt(1337), SenderAddress: common.Address{0x02}, Frames: []types.Frame{{}}}, "0x0", "0x0", "0x0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.txn.SetSender(accounts.InternAddress(common.Address{0x02}))
+			receipt := &types.Receipt{Type: tt.txn.Type(), BlockNumber: uint256.NewInt(7), TxHash: tt.txn.Hash()}
+
+			got := (&queryResolver{}).buildTransaction(&model.Block{Number: 7}, jsonrpc.NewGraphQLReceipt(receipt, tt.txn, chain.TestChainOsakaConfig, header))
+
+			require.Equal(t, tt.v, got.V)
+			require.Equal(t, tt.r, got.R)
+			require.Equal(t, tt.s, got.S)
+		})
+	}
+}
