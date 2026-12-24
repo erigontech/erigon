@@ -23,19 +23,39 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 )
+
+func openRetireDatadir(t *testing.T, chainName string) (datadir.Dirs, kv.TemporalRwDB, func()) {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	writeTestErigonDBSettings(t, dirs, 16, 2)
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 0}, 0o644))
+	}
+	settings, err := state.ResolveErigonDBSettings(dirs, log.New(), true)
+	require.NoError(t, err)
+	db, closeDB := openTestTemporalDB(t, dirs, settings)
+	writeChainMetadata(t, t.Context(), db, chainName, 1)
+	return dirs, db, closeDB
+}
 
 func legacyChaindataUnderV3(t *testing.T, withV3 bool) datadir.Dirs {
 	t.Helper()
@@ -46,15 +66,7 @@ func legacyChaindataUnderV3(t *testing.T, withV3 bool) datadir.Dirs {
 	t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3))
 
 	statecfg.SetCommitmentV3(false)
-	dirs := datadir.New(t.TempDir())
-	writeTestErigonDBSettings(t, dirs, 16, 2)
-	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
-		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 0}, 0o644))
-	}
-	settings, err := state.ResolveErigonDBSettings(dirs, log.New(), true)
-	require.NoError(t, err)
-	db, closeDB := openTestTemporalDB(t, dirs, settings)
-	writeChainMetadata(t, t.Context(), db, networkname.Test, 1)
+	dirs, db, closeDB := openRetireDatadir(t, networkname.Test)
 	writeAccountSteps(t, db, 64)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		const head = 200
@@ -125,6 +137,82 @@ func TestSegCommandsRefuseLegacyChaindataUnderV3(t *testing.T) {
 			err := app.Run(t.Context(), append([]string{"erigon", "seg"}, append(tc.args, "--log.dir.disable", "--datadir", dirs.DataDir)...))
 			require.ErrorContains(t, err, "chaindata "+dirs.Chaindata+" holds legacy commitment state")
 			require.FileExists(t, file)
+		})
+	}
+}
+
+func writeCaplinSegment(t *testing.T, dirs datadir.Dirs, typ snaptype.Type, from, to uint64) []string {
+	t.Helper()
+	f := typ.FileInfo(dirs.Snap, from, to)
+	c, err := seg.NewCompressor(t.Context(), "test", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	require.NoError(t, c.AddWord([]byte{1}))
+	require.NoError(t, c.Compress())
+	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 0, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
+	files := []string{f.Path, filepath.Join(dirs.Snap, typ.IdxFileNames(from, to)[0])}
+	require.NoError(t, os.WriteFile(f.Path+".torrent", nil, 0o644))
+	return append(files, f.Path+".torrent")
+}
+
+func caplinBlockAndBlobFiles(t *testing.T, dirs datadir.Dirs) []string {
+	t.Helper()
+	var res []string
+	for _, pattern := range []string{"*-beaconblocks.*", "*-blobsidecars.*", "*-blocksidecars.*"} {
+		files, err := filepath.Glob(filepath.Join(dirs.Snap, pattern))
+		require.NoError(t, err)
+		res = append(res, files...)
+	}
+	return res
+}
+
+func TestRetireRemovesCoveredCaplinFiles(t *testing.T) {
+	for _, typ := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+		t.Run(typ.Name(), func(t *testing.T) {
+			dirs, _, closeDB := openRetireDatadir(t, networkname.Mainnet)
+			closeDB()
+			merged := writeCaplinSegment(t, dirs, typ, 0, snaptype.Erigon2MergeLimit)
+			for from := uint64(0); from < snaptype.Erigon2MergeLimit; from += snaptype.CaplinMergeLimit {
+				writeCaplinSegment(t, dirs, typ, from, from+snaptype.CaplinMergeLimit)
+			}
+			publishable := func() error {
+				return checkIfCaplinSnapshotsPublishable(dirs, true, &clparams.MainnetBeaconConfig)
+			}
+			require.ErrorContains(t, publishable(), "overlapping")
+
+			require.NoError(t, doRetireCommand(t.Context(), &cli.Command{}, dirs))
+
+			assert.NoError(t, publishable())
+			require.ElementsMatch(t, merged, caplinBlockAndBlobFiles(t, dirs))
+		})
+	}
+}
+
+func TestRetireKeepsCaplinFiles(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	for _, tc := range []struct {
+		name   string
+		chain  string
+		ranges [][2]uint64
+	}{
+		{"chain without beacon config", networkname.Test, [][2]uint64{{0, 2 * limit}, {0, limit}, {limit, 2 * limit}}},
+		{"no overlap", networkname.Mainnet, [][2]uint64{{0, limit}, {limit, 2 * limit}}},
+		{"partial overlap", networkname.Mainnet, [][2]uint64{{0, 2 * limit}, {limit, 3 * limit}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs, _, closeDB := openRetireDatadir(t, tc.chain)
+			closeDB()
+			var files []string
+			for _, typ := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+				for _, r := range tc.ranges {
+					files = append(files, writeCaplinSegment(t, dirs, typ, r[0], r[1])...)
+				}
+			}
+
+			require.NoError(t, doRetireCommand(t.Context(), &cli.Command{}, dirs))
+
+			require.ElementsMatch(t, files, caplinBlockAndBlobFiles(t, dirs))
 		})
 	}
 }
