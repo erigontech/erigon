@@ -26,7 +26,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
-	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 )
 
@@ -39,7 +38,6 @@ func TestWrapEndpointErrorStatusCodes(t *testing.T) {
 		{"not synced", synced_data.ErrNotSynced, http.StatusServiceUnavailable},
 		{"not synced, wrapped", fmt.Errorf("attester duties: %w", synced_data.ErrNotSynced), http.StatusServiceUnavailable},
 		{"state not found", fork_graph.ErrStateNotFound, http.StatusNotFound},
-		{"execution body not found, wrapped", fmt.Errorf("read block: %w", snapshot_format.ErrExecutionBodyNotFound), http.StatusNotFound},
 		{"anything else", errors.New("boom"), http.StatusInternalServerError},
 		{"explicit code is preserved", NewEndpointError(http.StatusBadRequest, errors.New("bad")), http.StatusBadRequest},
 	} {

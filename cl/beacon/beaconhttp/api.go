@@ -31,7 +31,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -68,9 +67,6 @@ func WrapEndpointError(err error) *EndpointError {
 	}
 	if errors.Is(err, fork_graph.ErrStateNotFound) {
 		return NewEndpointError(http.StatusNotFound, ErrorCantFindBeaconState)
-	}
-	if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
-		return NewEndpointError(http.StatusNotFound, errors.New("block not available: the execution layer has no body for it"))
 	}
 	// A node without a head state is transiently unavailable, not faulty.
 	if errors.Is(err, synced_data.ErrNotSynced) {

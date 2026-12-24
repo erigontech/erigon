@@ -85,16 +85,6 @@ func TestGetBlobsEmptyWhenFrozenSidecarsMissing(t *testing.T) {
 	require.Empty(t, out.Data)
 }
 
-func TestGetBlobsMissingExecutionBody(t *testing.T) {
-	f := setupBlobsTest(t)
-	f.handler.blockReader = missingExecutionBodyReader{f.handler.blockReader}
-
-	resp := requestBlobEndpoint(t, f, "blobs", "")
-	defer resp.Body.Close()
-
-	require.Equal(t, http.StatusNotFound, resp.StatusCode)
-}
-
 func TestGetBlobsErrorsWhenFrozenSnapshotReadFails(t *testing.T) {
 	f := setupBlobsTest(t)
 

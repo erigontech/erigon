@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -115,6 +116,13 @@ func (a *ApiHandler) GetEthV1BeaconBlock(w http.ResponseWriter, r *http.Request)
 
 func (a *ApiHandler) readBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
+	if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
+		blk, err = a.readLiveBlockByRoot(root)
+		if err != nil || blk != nil {
+			return blk, err
+		}
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not available: the execution layer has no body for it"))
+	}
 	if err != nil || blk != nil {
 		return blk, err
 	}
