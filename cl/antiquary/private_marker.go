@@ -49,7 +49,11 @@ func CheckPrivateMarker(dirs datadir.Dirs, config clparams.CaplinConfig) error {
 		return err
 	}
 	path := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
-	if segments, err := beaconBlockSegments(dirs); err == nil && len(segments) == 0 {
+	segments, err := beaconBlockSegments(dirs)
+	if err != nil {
+		return err
+	}
+	if len(segments) == 0 {
 		return removePrivateMarker(dirs)
 	}
 	return fmt.Errorf("private Caplin marker %s rejects %s; remove the caplin folder, beacon block segments, and the marker, then resync", path, archiveFlag)
