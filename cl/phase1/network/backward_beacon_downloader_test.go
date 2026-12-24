@@ -3654,3 +3654,67 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 		})
 	}
 }
+
+func TestBackwardBeaconDownloaderProgressIsBelowTheChildWhenANewBlockArrives(t *testing.T) {
+	blocks := []*cltypes.SignedBeaconBlock{makeDenebBlock(7), makeDenebBlock(8), makeDenebBlock(10)}
+	linkBeaconBlocks(t, blocks...)
+	topRoot, err := blocks[2].Block.HashSSZ()
+	require.NoError(t, err)
+
+	b := NewBackwardBeaconDownloader(t.Context(), nil, nil, nil, nil, &clparams.MainnetBeaconConfig)
+	b.SetSlotToDownload(10)
+	b.SetExpectedRoot(topRoot)
+	childSlots := make(map[uint64]uint64)
+	b.SetOnNewBlock(func(block *cltypes.SignedBeaconBlock, _ *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
+		childSlots[block.Block.Slot] = b.Progress() + 1
+		return false, nil
+	})
+
+	require.NoError(t, b.processResponses(t.Context(), blocks))
+	require.Equal(t, map[uint64]uint64{10: 11, 8: 10, 7: 8}, childSlots)
+}
+
+func TestBackwardBeaconDownloaderSkipClearsOldCanonicalRootsBelowEachChild(t *testing.T) {
+	blocks := []*cltypes.SignedBeaconBlock{makeDenebBlock(100), makeDenebBlock(102), makeDenebBlock(104)}
+	for i, block := range blocks {
+		block.Block.Body.ExecutionPayload.BlockNumber = block.Block.Slot
+		block.Block.Body.ExecutionPayload.BlockHash = hash(byte(0x20 + i))
+	}
+	linkBeaconBlocks(t, blocks...)
+	roots := make(map[uint64]common.Hash)
+	for _, block := range blocks {
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		roots[block.Block.Slot] = root
+	}
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range blocks {
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+				return err
+			}
+		}
+		for _, slot := range []uint64{101, 103} {
+			if err := beacon_indicies.MarkRootCanonical(tx, slot, hash(byte(slot))); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
+	engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(1_000)).AnyTimes()
+	downloader := &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: roots[102], beaconCfg: &clparams.MainnetBeaconConfig, db: db, engine: engine}
+	downloader.slotToDownload.Store(103)
+
+	require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+	require.Equal(t, blocks[0].Block.ParentRoot, downloader.expectedRoot)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		for slot := uint64(100); slot <= 104; slot++ {
+			got, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+			require.NoError(t, err)
+			require.Equal(t, roots[slot], got, "canonical root at slot %d", slot)
+		}
+		return nil
+	}))
+}
