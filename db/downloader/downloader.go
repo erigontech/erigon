@@ -18,6 +18,7 @@ package downloader
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1207,6 +1208,10 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 	}
 	if isPrivate(name) {
 		d.dropTorrentLocked(name)
+	} else if loaded, ok := d.torrentsByName[name]; ok {
+		if mi := loaded.Metainfo(); NamesPrivateData(isPrivate, &mi) {
+			d.dropTorrentLocked(name)
+		}
 	}
 	t, ok, err := d.getExistingSnapshotTorrent(name, preverifiedInfoHash)
 	if err != nil {
@@ -1285,7 +1290,7 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 		keptLocal = err == nil
 		return
 	}
-	if !isPrivate(name) && localMetainfo.Ok && namesPrivateData(isPrivate, localMetainfo.Value) {
+	if !isPrivate(name) && localMetainfo.Ok && NamesPrivateData(isPrivate, localMetainfo.Value) {
 		return
 	}
 	t, isNew, err := d.addTorrent(name, preverifiedInfoHash)
@@ -1628,7 +1633,7 @@ func (d *Downloader) addCompleteTorrentFromMetainfo(
 	if err != nil {
 		return
 	}
-	if namesPrivateData(isPrivate, mi) {
+	if NamesPrivateData(isPrivate, mi) {
 		d.dropTorrentLocked(name)
 		return
 	}
@@ -1760,7 +1765,7 @@ func snapshotFilePath(opts storage.FilePathMakerOpts) string {
 	return filepath.Join(append(parts, opts.File.BestPath()...)...)
 }
 
-func namesPrivateData(isPrivate func(string) bool, mi *metainfo.MetaInfo) bool {
+func NamesPrivateData(isPrivate func(string) bool, mi *metainfo.MetaInfo) bool {
 	info, err := mi.UnmarshalInfo()
 	if err != nil {
 		return false
@@ -1774,10 +1779,17 @@ func namesPrivateData(isPrivate func(string) bool, mi *metainfo.MetaInfo) bool {
 }
 
 func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {
+	isPrivate, err := snaptype.PrivateNames(s.dir)
+	if err != nil {
+		return storage.TorrentImpl{}, err
+	}
 	for f := range info.UpvertedFilesIter() {
 		p := filepath.Join(s.dir, snapshotFilePath(storage.FilePathMakerOpts{Info: info, File: &f}))
 		if err := checkSnapshotFilePath(s.dir, p); err != nil {
 			return storage.TorrentImpl{}, err
+		}
+		if exists, err := dir.FileExist(p); err != nil || exists && isPrivate(p) {
+			return storage.TorrentImpl{}, cmp.Or(err, fmt.Errorf("refusing to open private Caplin file %s", p))
 		}
 	}
 	return s.ClientImplCloser.OpenTorrent(ctx, info, infoHash)

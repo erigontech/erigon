@@ -636,7 +636,16 @@ func manifest() error {
 	if err != nil {
 		return err
 	}
-	files = slices.DeleteFunc(files, isPrivate)
+	files = slices.DeleteFunc(files, func(name string) bool {
+		if isPrivate(name) {
+			return true
+		}
+		if !strings.HasSuffix(name, ".torrent") {
+			return false
+		}
+		mi, err := metainfo.LoadFromFile(filepath.Join(dirs.Snap, filepath.FromSlash(name)))
+		return err == nil && downloader.NamesPrivateData(isPrivate, mi)
+	})
 	slices.Sort(files)
 	for _, f := range files {
 		fmt.Println(f)

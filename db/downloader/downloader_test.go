@@ -2132,6 +2132,76 @@ func TestRenamedTorrentDoesNotPublishPrivateSegment(t *testing.T) {
 	}
 }
 
+func renamedSegmentTorrent(t *testing.T, test *downloaderTest, segment, dir string) *metainfo.MetaInfo {
+	t.Helper()
+	_, err := BuildTorrentIfNeed(t.Context(), privateSegmentName, test.dirs.Snap, test.downloader.torrentFS)
+	require.NoError(t, err)
+	renamed := filepath.Join(dir, "backup.torrent")
+	require.NoError(t, os.Rename(segment+".torrent", renamed))
+	mi, err := metainfo.LoadFromFile(renamed)
+	require.NoError(t, err)
+	return mi
+}
+
+func TestDownloadDropsRenamedTorrentRegisteredBeforeMarker(t *testing.T) {
+	test := newDownloaderTest(t)
+	segment := writeSegment(t, test, false)
+	mi := renamedSegmentTorrent(t, test, segment, test.dirs.Snap)
+	_, err := test.downloader.AddTorrentsFromDisk(t.Context())
+	require.NoError(t, err)
+	require.Len(t, registeredNames(test.downloader), 1)
+	require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n"), 0o600))
+
+	require.NoError(t, test.downloader.testStartSingleDownloadNoWait(t.Context(), mi.HashInfoBytes(), "backup"))
+
+	require.Empty(t, registeredNames(test.downloader))
+	require.FileExists(t, segment)
+}
+
+func TestWebseedMetainfoDoesNotOpenPrivateData(t *testing.T) {
+	test := newDownloaderTest(t)
+	segment := writeSegment(t, test, true)
+	src := t.TempDir()
+	mi := renamedSegmentTorrent(t, test, segment, src)
+	webseed := httptest.NewServer(http.FileServer(http.Dir(src)))
+	t.Cleanup(webseed.Close)
+	test.cfg.WebSeedUrls = []string{webseed.URL + "/"}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: "backup", InfoHash: mi.HashInfoBytes()}}, "test")
+	t.Logf("download: %v", err)
+
+	var opened []string
+	for _, tor := range test.downloader.torrentClient.Torrents() {
+		if tor.Info() != nil {
+			opened = append(opened, tor.Name())
+		}
+	}
+	require.Empty(t, opened)
+}
+
+func TestDownloadFetchesMissingPublishedSegmentOfMarkedFolder(t *testing.T) {
+	test := newDownloaderTest(t)
+	segment := writeSegment(t, test, true)
+	require.NoError(t, dir.RemoveFile(segment))
+	src := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(src, privateSegmentName), []byte("published!"), 0o600))
+	_, err := BuildTorrentIfNeed(t.Context(), privateSegmentName, src, NewAtomicTorrentFS(src))
+	require.NoError(t, err)
+	mi, err := metainfo.LoadFromFile(filepath.Join(src, privateSegmentName+".torrent"))
+	require.NoError(t, err)
+	webseed := httptest.NewServer(http.FileServer(http.Dir(src)))
+	t.Cleanup(webseed.Close)
+	test.cfg.WebSeedUrls = []string{webseed.URL + "/"}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	require.NoError(t, test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: privateSegmentName, InfoHash: mi.HashInfoBytes()}}, "test"))
+
+	require.FileExists(t, segment)
+}
+
 func TestSeedRequestSkipsPrivateSegment(t *testing.T) {
 	for _, marked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {

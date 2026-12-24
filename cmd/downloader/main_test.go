@@ -288,6 +288,31 @@ func runSnapshotCommand(t *testing.T, args ...string) error {
 	return rootCmd.ExecuteContext(t.Context())
 }
 
+func TestManifestOmitsRenamedPrivateTorrent(t *testing.T) {
+	clearCommitmentV3Env(t)
+	const segment = "v1.1-000020-000030-beaconblocks.seg"
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, segment), []byte("local build"), 0o600))
+			_, err := downloader.BuildTorrentIfNeed(t.Context(), segment, dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
+			require.NoError(t, err)
+			require.NoError(t, os.Rename(filepath.Join(dirs.Snap, segment+".torrent"), filepath.Join(dirs.Snap, "backup.torrent")))
+			if marked {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n"), 0o600))
+			}
+
+			files := runManifest(t, dirs)
+
+			if marked {
+				require.NotContains(t, files, "backup.torrent")
+			} else {
+				require.Contains(t, files, "backup.torrent")
+			}
+		})
+	}
+}
+
 func TestManifestOmitsMarkedBeaconSegment(t *testing.T) {
 	clearCommitmentV3Env(t)
 	const marker, salt = snaptype.PrivateMarkerName, "salt-blocks.txt"
