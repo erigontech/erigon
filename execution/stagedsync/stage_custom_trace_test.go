@@ -28,6 +28,8 @@ import (
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
+	dbstate "github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 )
@@ -45,9 +47,11 @@ func TestCustomTraceReceiptDomain(t *testing.T) {
 	stageCfg := stagedsync.StageCustomTraceCfg([]string{"receipt"}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
 	err := stagedsync.StageCustomTraceReset(ctx, m.DB, stageCfg.Produce)
 	require.NoError(err)
+	require.EqualError(checkCustomTraceFinished(t, m.DB), "receipt backfill not finished: run integration stage_custom_trace --domain=receipt")
 
 	err = stagedsync.SpawnCustomTrace(stageCfg, ctx, m.Log)
 	require.NoError(err)
+	require.NoError(checkCustomTraceFinished(t, m.DB))
 
 	err = m.DB.ViewTemporal(ctx, func(rtx kv.TemporalTx) error {
 		progress := rtx.Debug().DomainProgress(kv.ReceiptDomain)
@@ -173,6 +177,107 @@ func TestCustomTraceIndexesBlockRewardRecipients(t *testing.T) {
 	require.NoError(stagedsync.SpawnCustomTrace(stageCfg, ctx, m.Log))
 
 	require.Equal(byExec, coinbaseIndexed())
+}
+
+func checkCustomTraceFinished(t *testing.T, db kv.RoDB) error {
+	t.Helper()
+	return db.View(t.Context(), func(tx kv.Tx) error { return stagedsync.CheckCustomTraceFinished(tx) })
+}
+
+func TestCustomTraceSequentialResetsKeepPendingDomains(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	receipt := kv.ReceiptDomain.String()
+	trace := kv.TracesToIdx.String()
+	traceCfg := stagedsync.StageCustomTraceCfg([]string{trace}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	require.NoError(t, stagedsync.StageCustomTraceReset(m.Ctx, m.DB, stagedsync.NewProduce([]string{receipt})))
+	require.NoError(t, stagedsync.StageCustomTraceReset(m.Ctx, m.DB, traceCfg.Produce))
+	require.NoError(t, stagedsync.SpawnCustomTrace(traceCfg, m.Ctx, m.Log))
+	require.ErrorContains(t, checkCustomTraceFinished(t, m.DB), receipt+" backfill not finished")
+}
+
+func TestCustomTraceBackfillFinishesOneDomainAtATime(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	receipt := kv.ReceiptDomain.String()
+	trace := kv.TracesToIdx.String()
+	require.NoError(t, stagedsync.StageCustomTraceReset(m.Ctx, m.DB, stagedsync.NewProduce([]string{receipt, trace})))
+	for _, domain := range []string{receipt, trace} {
+		cfg := stagedsync.StageCustomTraceCfg([]string{domain}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+		require.NoError(t, stagedsync.SpawnCustomTrace(cfg, m.Ctx, m.Log))
+	}
+	require.NoError(t, checkCustomTraceFinished(t, m.DB))
+}
+
+func TestCustomTraceBackfillResumesInsideExecutionHead(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	cfg := stagedsync.StageCustomTraceCfg([]string{kv.ReceiptDomain.String()}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	require.NoError(t, stagedsync.StageCustomTraceReset(m.Ctx, m.DB, cfg.Produce))
+	reader := m.BlockReader.TxnumReader()
+	var start, end uint64
+	require.NoError(t, m.DB.UpdateTemporal(m.Ctx, func(tx kv.TemporalRwTx) error {
+		head, err := stages.GetStageProgress(tx, stages.Execution)
+		require.NoError(t, err)
+		require.Positive(t, head)
+		start, err = reader.Min(m.Ctx, tx, head)
+		require.NoError(t, err)
+		end, err = reader.Max(m.Ctx, tx, head)
+		require.NoError(t, err)
+		require.Less(t, start, end)
+		doms, err := execctx.NewSharedDomains(m.Ctx, tx, m.Log)
+		require.NoError(t, err)
+		defer doms.Close()
+		var writer rawtemporaldb.ReceiptWriter
+		for n := uint64(0); n <= start; n++ {
+			require.NoError(t, writer.AppendMetadata(doms.AsPutDel(tx), 0, n, 0, n))
+		}
+		return doms.Flush(m.Ctx, tx)
+	}))
+	progress := func() (p uint64) {
+		require.NoError(t, m.DB.ViewTemporal(m.Ctx, func(tx kv.TemporalTx) error {
+			p = tx.Debug().DomainProgress(kv.ReceiptDomain)
+			return nil
+		}))
+		return p
+	}
+	require.Equal(t, start, progress())
+	require.NoError(t, stagedsync.SpawnCustomTrace(cfg, m.Ctx, m.Log))
+	require.NoError(t, checkCustomTraceFinished(t, m.DB))
+	require.Equal(t, end, progress())
+}
+
+// resetBeforeUpdate runs a reset just before each Update, as a concurrent `stage_custom_trace --reset` would.
+type resetBeforeUpdate struct {
+	kv.TemporalRwDB
+	dbstate.HasAgg
+	reset func() error
+}
+
+func (db *resetBeforeUpdate) Update(ctx context.Context, f func(kv.RwTx) error) error {
+	if err := db.reset(); err != nil {
+		return err
+	}
+	return db.TemporalRwDB.Update(ctx, f)
+}
+
+func TestCustomTraceCompletionKeepsNewerReset(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	domain := kv.ReceiptDomain.String()
+	produce := stagedsync.NewProduce([]string{domain})
+	plain := stagedsync.StageCustomTraceCfg([]string{domain}, m.DB, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	require.NoError(t, stagedsync.StageCustomTraceReset(m.Ctx, m.DB, produce))
+	require.NoError(t, stagedsync.SpawnCustomTrace(plain, m.Ctx, m.Log))
+	// A reset whose replay has reached the end, but whose completion has not committed yet.
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.DatabaseInfo, []byte("custom_trace.backfill."+domain), []byte{1})
+	}))
+	var resets int
+	db := &resetBeforeUpdate{TemporalRwDB: m.DB, HasAgg: m.DB.(dbstate.HasAgg), reset: func() error {
+		resets++
+		return stagedsync.StageCustomTraceReset(m.Ctx, m.DB, produce)
+	}}
+	cfg := stagedsync.StageCustomTraceCfg([]string{domain}, db, m.Dirs, m.BlockReader, m.ChainConfig, m.Engine, m.Cfg().Genesis, m.Cfg().Sync)
+	require.NoError(t, stagedsync.SpawnCustomTrace(cfg, m.Ctx, m.Log))
+	require.Equal(t, 1, resets, "only the final marker update runs through Update")
+	require.ErrorContains(t, checkCustomTraceFinished(t, m.DB), domain+" backfill not finished")
 }
 
 func TestCustomTraceIndexesMatchExec(t *testing.T) {
