@@ -49,7 +49,7 @@ import (
 // DB (snapshots take read precedence) and breaks historical-state reads for its range.
 var caplinDenseRootTables = []snaptype.Enum{snaptype.BlockRoot.Enum(), snaptype.StateRoot.Enum()}
 
-func CheckCaplinStateWithBlocks(ctx context.Context, snapshots *snapshotsync.CaplinStateSnapshots, beaconSnapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, genesisBlockRoot, genesisStateRoot *common.Hash, failFast bool, logger log.Logger) error {
+func CheckCaplinStateWithBlocks(ctx context.Context, snapshots *snapshotsync.CaplinStateSnapshots, beaconSnapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, genesisBlockRoot, genesisStateRoot *common.Hash, fromSlot uint64, failFast bool, logger log.Logger) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -92,8 +92,8 @@ func CheckCaplinStateWithBlocks(ctx context.Context, snapshots *snapshotsync.Cap
 		if len(visible) == 0 {
 			continue
 		}
-		if from := visible[0].From(); from != 0 {
-			err := fmt.Errorf("CaplinState: table %s starts at slot %d, expected slot 0", name, from)
+		if from := visible[0].From(); from > fromSlot {
+			err := fmt.Errorf("CaplinState: table %s starts at slot %d, expected slot %d", name, from, fromSlot)
 			if reportErr := report(err); reportErr != nil {
 				return reportErr
 			}

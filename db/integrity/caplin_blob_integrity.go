@@ -39,7 +39,7 @@ import (
 )
 
 // CheckCaplinBlobSidecars verifies frozen blob snapshot coverage, canonical identity, and cryptographic proofs.
-func CheckCaplinBlobSidecars(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, blobsFromSlot uint64, failFast bool, cache *IntegrityCache, logger log.Logger) error {
+func CheckCaplinBlobSidecars(ctx context.Context, db kv.RoDB, snapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, blobsFromSlot uint64, blobArchive bool, failFast bool, cache *IntegrityCache, logger log.Logger) error {
 	if snapshots == nil {
 		return fmt.Errorf("blob snapshot integrity: caplin snapshots are unavailable")
 	}
@@ -72,7 +72,7 @@ func CheckCaplinBlobSidecars(ctx context.Context, db kv.RoDB, snapshots *freezeb
 			return reportErr
 		}
 	}
-	if coverageErr := checkCaplinBlobSnapshotCoverage(view, beaconCfg, blobsFromSlot); coverageErr != nil {
+	if coverageErr := checkCaplinBlobSnapshotCoverage(view, beaconCfg, blobsFromSlot, blobArchive); coverageErr != nil {
 		if reportErr := report(coverageErr); reportErr != nil {
 			return reportErr
 		}
@@ -322,7 +322,7 @@ func checkCaplinBlobSnapshotSlot(ctx context.Context, tx kv.Tx, snapshots *freez
 	return skippedPayload, nil
 }
 
-func checkCaplinBlobSnapshotCoverage(view *freezeblocks.CaplinView, beaconCfg *clparams.BeaconChainConfig, blobsFromSlot uint64) error {
+func checkCaplinBlobSnapshotCoverage(view *freezeblocks.CaplinView, beaconCfg *clparams.BeaconChainConfig, blobsFromSlot uint64, blobArchive bool) error {
 	blobSegments := view.BlobSidecars()
 	if beaconCfg.DenebForkEpoch == math.MaxUint64 {
 		if len(blobSegments) != 0 {
@@ -364,7 +364,7 @@ func checkCaplinBlobSnapshotCoverage(view *freezeblocks.CaplinView, beaconCfg *c
 		}
 		next = to
 	}
-	if max(next, floor) < requiredTo {
+	if blobArchive && max(next, floor) < requiredTo {
 		return fmt.Errorf("missing blob snapshot coverage %d-%d", max(next, floor), requiredTo)
 	}
 	return nil

@@ -52,7 +52,7 @@ func TestCheckCaplinBlocksAcceptsValidChain(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	require.NoError(t, CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New()))
+	require.NoError(t, CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New()))
 }
 
 func TestCheckCaplinBlocksAcceptsNoBeaconSegments(t *testing.T) {
@@ -60,7 +60,7 @@ func TestCheckCaplinBlocksAcceptsNoBeaconSegments(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	require.NoError(t, CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New()))
+	require.NoError(t, CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New()))
 }
 
 func TestCheckCaplinBlocksRejectsGap(t *testing.T) {
@@ -72,7 +72,7 @@ func TestCheckCaplinBlocksRejectsGap(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New())
 	require.ErrorContains(t, err, snaptype.BeaconBlocks.FileName(version.ZeroVersion, 2*limit, 3*limit)+" is not visible")
 	require.ErrorContains(t, err, "visible beacon snapshots cover 0-10000")
 }
@@ -85,7 +85,7 @@ func TestCheckCaplinBlocksRejectsUnindexedSegment(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New())
 	require.EqualError(t, err, "beacon snapshot segment "+snaptype.BeaconBlocks.FileName(version.ZeroVersion, 0, limit)+": index is missing")
 }
 
@@ -97,8 +97,38 @@ func TestCheckCaplinBlocksRejectsSegmentsAfterSlotZero(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New())
 	require.EqualError(t, err, "beacon snapshot segments start at slot 10000, expected slot 0")
+}
+
+func TestCheckCaplinBlocksFromSlot(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	for _, tc := range []struct {
+		name    string
+		floor   uint64
+		gap     bool
+		wantErr string
+	}{
+		{"starts at the floor", limit, false, ""},
+		{"starts above the floor", limit - 1, false, "beacon snapshot segments start at slot 10000, expected slot 9999"},
+		{"gap above the floor", limit, true, "is not visible"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, limit, 2*limit, slotWords{}.at)
+			if tc.gap {
+				writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 3*limit, 4*limit, slotWords{}.at)
+			}
+			cfg := clparams.MainnetBeaconConfig
+			snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
+			err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, tc.floor, true, log.New())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestCheckCaplinBlocksDoesNotUseGenesisBeforeVisibleHistory(t *testing.T) {
@@ -112,7 +142,7 @@ func TestCheckCaplinBlocksDoesNotUseGenesisBeforeVisibleHistory(t *testing.T) {
 	var logs bytes.Buffer
 	logger := log.New()
 	logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, &genesisRoot, false, logger)
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, &genesisRoot, 0, false, logger)
 	require.ErrorContains(t, err, "beacon snapshot segments start at slot 10000")
 	require.NotContains(t, logs.String(), "expected genesis parent root")
 }
@@ -130,7 +160,7 @@ func TestCheckCaplinBlocksRejectsShortSegment(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New())
 	require.EqualError(t, err, "CaplinBlocks: beacon snapshot segment v1.1-000000-000010-beaconblocks.seg: expected 10000 words, got 9999")
 }
 
@@ -148,7 +178,7 @@ func TestCheckCaplinBlocksRejectsWrongIndexBase(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New())
 	require.ErrorContains(t, err, "expected index base 0, got 1")
 	require.ErrorContains(t, err, filepath.Base(legacyIndex))
 }
@@ -161,7 +191,7 @@ func TestCaplinBlocksRejectsEmptyIndexRange(t *testing.T) {
 	require.NoError(t, os.WriteFile(orphan, nil, 0o644))
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New())
 	require.ErrorContains(t, err, filepath.Base(orphan))
 	require.ErrorContains(t, err, "empty index range")
 }
@@ -175,7 +205,7 @@ func TestCheckCaplinBlocksRejectsWrongIndexOffset(t *testing.T) {
 	cfgBeacon := clparams.MainnetBeaconConfig
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfgBeacon)
 
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfgBeacon, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfgBeacon, nil, 0, true, log.New())
 	require.ErrorContains(t, err, "index ordinal 1 points to offset 2")
 	require.ErrorContains(t, err, filepath.Base(info.Type.IdxFileName(info.Version, info.From, info.To)))
 }
@@ -191,7 +221,7 @@ func TestCheckCaplinBlocksReportsWordAndStructuralErrors(t *testing.T) {
 	writeCaplinIntegrityIndex(t, info, dirs.Tmp, info.From, map[uint64]uint64{1: 1})
 	snaps := openReviewBeaconSnapshots(t, dirs, &cfg)
 	logger, logs := caplinTestLogger()
-	err := CheckCaplinBlocks(t.Context(), snaps, &cfg, nil, false, logger)
+	err := CheckCaplinBlocks(t.Context(), snaps, &cfg, nil, 0, false, logger)
 	require.ErrorContains(t, err, "expected body root")
 	require.Contains(t, logs.String(), "expected body root")
 	require.Contains(t, logs.String(), "index ordinal 1 points to offset")
@@ -218,14 +248,14 @@ func writeCaplinIntegrityIndex(t *testing.T, info snaptype.FileInfo, tmpDir stri
 
 func TestCheckCaplinBlocksRejectsUnavailableSnapshots(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	require.EqualError(t, CheckCaplinBlocks(t.Context(), nil, &cfg, nil, true, log.New()), "beacon snapshot integrity: caplin snapshots are unavailable")
+	require.EqualError(t, CheckCaplinBlocks(t.Context(), nil, &cfg, nil, 0, true, log.New()), "beacon snapshot integrity: caplin snapshots are unavailable")
 }
 
 func TestCheckCaplinBlocksRejectsMissingConfig(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	snapshots := openReviewBeaconSnapshots(t, dirs, &clparams.MainnetBeaconConfig)
 
-	require.EqualError(t, CheckCaplinBlocks(t.Context(), snapshots, nil, nil, true, log.New()), "beacon snapshot integrity: beacon chain config is missing")
+	require.EqualError(t, CheckCaplinBlocks(t.Context(), snapshots, nil, nil, 0, true, log.New()), "beacon snapshot integrity: beacon chain config is missing")
 }
 
 func TestCheckCaplinBlocksAcceptsValidChainWithMissedSlots(t *testing.T) {
@@ -248,7 +278,7 @@ func TestCheckCaplinBlocksAcceptsValidChainWithMissedSlots(t *testing.T) {
 
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	require.NoError(t, CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New()))
+	require.NoError(t, CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New()))
 }
 
 func TestCheckCaplinBlocksRejectsBrokenParentLink(t *testing.T) {
@@ -262,7 +292,7 @@ func TestCheckCaplinBlocksRejectsBrokenParentLink(t *testing.T) {
 
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New())
 	require.EqualError(t, err, "CaplinBlocks: beacon snapshot segment v1.1-000000-000010-beaconblocks.seg slot 2: expected parent root "+root0.Hex()+", got "+common.Hash{0x99}.Hex())
 }
 
@@ -280,7 +310,7 @@ func TestCheckCaplinBlocksRejectsBrokenSegmentBoundary(t *testing.T) {
 
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New())
 	require.EqualError(t, err, "beacon snapshot segment v1.1-000010-000020-beaconblocks.seg slot 10001: expected parent root "+rootLast.Hex()+", got "+common.Hash{0x77}.Hex())
 }
 
@@ -295,7 +325,7 @@ func TestCheckCaplinBlocksRejectsCopiedSegmentWord(t *testing.T) {
 
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New())
 	require.EqualError(t, err, "CaplinBlocks: beacon snapshot segment v1.1-000010-000020-beaconblocks.seg slot 10000: expected header slot 10000, got 0")
 }
 
@@ -339,7 +369,7 @@ func TestCheckCaplinBlocksDoesNotLinkAfterUnreadableWord(t *testing.T) {
 	})
 	snaps := openReviewBeaconSnapshots(t, dirs, &cfg)
 	logger, logs := caplinTestLogger()
-	err := CheckCaplinBlocks(t.Context(), snaps, &cfg, &root0, false, logger)
+	err := CheckCaplinBlocks(t.Context(), snaps, &cfg, &root0, 0, false, logger)
 	require.ErrorContains(t, err, "read block header")
 	require.NotContains(t, logs.String(), "expected parent root")
 }
@@ -372,7 +402,7 @@ func TestCheckCaplinBlocksAcceptsChainWithoutGenesisRoot(t *testing.T) {
 
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	require.NoError(t, CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New()))
+	require.NoError(t, CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New()))
 }
 
 func TestCaplinBlocksIsAvailableIntegrityCheck(t *testing.T) {
@@ -446,7 +476,7 @@ func TestCaplinBlocksAcceptsCoveredFile(t *testing.T) {
 			view.Close()
 			require.Equal(t, 1, visibleCount)
 			logger, logs := caplinTestLogger()
-			require.NoError(t, CheckCaplinBlocks(t.Context(), snaps, &clparams.MainnetBeaconConfig, nil, true, logger))
+			require.NoError(t, CheckCaplinBlocks(t.Context(), snaps, &clparams.MainnetBeaconConfig, nil, 0, true, logger))
 			require.Contains(t, logs.String(), covered)
 			require.Contains(t, logs.String(), "covered by a visible segment")
 		})
@@ -472,7 +502,7 @@ func TestCaplinBlocksNamesBrokenVersion(t *testing.T) {
 	moveReviewBeaconPairToV10(t, dirs)
 	writeCaplinIntegritySegmentWithExtraWord(t, dirs, blocks, 0, limit)
 	snaps := openReviewBeaconSnapshots(t, dirs, &clparams.MainnetBeaconConfig)
-	err := CheckCaplinBlocks(t.Context(), snaps, &clparams.MainnetBeaconConfig, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snaps, &clparams.MainnetBeaconConfig, nil, 0, true, log.New())
 	require.ErrorContains(t, err, blocks.FileName(blocks.Versions().Current, 0, limit))
 }
 
@@ -492,7 +522,7 @@ func TestCaplinBlocksSkippedFile(t *testing.T) {
 				require.NoError(t, os.Rename(path, filepath.Join(dirs.Snap, "v1.1-000010-bad-beaconblocks.seg")))
 			}
 			snaps := openReviewBeaconSnapshots(t, dirs, &clparams.MainnetBeaconConfig)
-			err := CheckCaplinBlocks(t.Context(), snaps, &clparams.MainnetBeaconConfig, nil, true, log.New())
+			err := CheckCaplinBlocks(t.Context(), snaps, &clparams.MainnetBeaconConfig, nil, 0, true, log.New())
 			require.Errorf(t, err, "accepted a %s tail segment with its index still on disk", mode)
 		})
 	}
@@ -507,7 +537,7 @@ func TestCaplinBlocksRejectsMalformedSegmentWithoutIndex(t *testing.T) {
 
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
-	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, 0, true, log.New())
 	require.EqualError(t, err, "beacon snapshot file "+name+": invalid segment filename")
 }
 
@@ -519,7 +549,7 @@ func TestCaplinBlocksReportsBothHiddenRanges(t *testing.T) {
 	}
 	snaps := openReviewBeaconSnapshots(t, dirs, &clparams.MainnetBeaconConfig)
 	logger, output := caplinTestLogger()
-	err := CheckCaplinBlocks(t.Context(), snaps, &clparams.MainnetBeaconConfig, nil, false, logger)
+	err := CheckCaplinBlocks(t.Context(), snaps, &clparams.MainnetBeaconConfig, nil, 0, false, logger)
 	hidden := snaptype.BeaconBlocks.FileName(version.ZeroVersion, 2*limit, 3*limit)
 	alsoHidden := snaptype.BeaconBlocks.FileName(version.ZeroVersion, 4*limit, 5*limit)
 	require.ErrorContains(t, err, hidden+" is not visible")
@@ -532,7 +562,7 @@ func checkSingleCaplinWord(t *testing.T, cfg *clparams.BeaconChainConfig, slot u
 	dirs := datadir.New(t.TempDir())
 	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, slotWords{slot: word}.at)
 	snaps := openReviewBeaconSnapshots(t, dirs, cfg)
-	return CheckCaplinBlocks(t.Context(), snaps, cfg, genesisBlockRoot, true, log.New())
+	return CheckCaplinBlocks(t.Context(), snaps, cfg, genesisBlockRoot, 0, true, log.New())
 }
 
 func TestCaplinBlocksAcceptsPreMergeBellatrixBody(t *testing.T) {
@@ -608,7 +638,7 @@ func TestCaplinBlocksReportsMixedCaseFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), nil, 0o644))
 	cfg := clparams.MainnetBeaconConfig
 	snaps := openReviewBeaconSnapshots(t, dirs, &cfg)
-	err := CheckCaplinBlocks(t.Context(), snaps, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snaps, &cfg, nil, 0, true, log.New())
 	require.ErrorContains(t, err, name)
 }
 
@@ -644,7 +674,7 @@ func checkCaplinParentErrors(t *testing.T, parents map[uint64]common.Hash, segme
 	snaps := openReviewBeaconSnapshots(t, dirs, &cfg)
 
 	logger, logs := caplinTestLogger()
-	err := CheckCaplinBlocks(t.Context(), snaps, &cfg, nil, false, logger)
+	err := CheckCaplinBlocks(t.Context(), snaps, &cfg, nil, 0, false, logger)
 	return logs.String(), err
 }
 
@@ -698,7 +728,7 @@ func TestCaplinBlocksDoesNotJoinAcrossUnreadSegment(t *testing.T) {
 	logger, logs := caplinTestLogger()
 	for _, anchor := range []*common.Hash{nil, &genesis} {
 		logs.Reset()
-		err := CheckCaplinBlocks(t.Context(), snaps, &cfg, anchor, false, logger)
+		err := CheckCaplinBlocks(t.Context(), snaps, &cfg, anchor, 0, false, logger)
 		require.ErrorContains(t, err, "expected index base 10000, got 10001")
 		require.NotContains(t, logs.String(), "slot 20000:", "the next segment cannot be linked across an unread segment")
 	}
@@ -715,7 +745,7 @@ func TestCaplinBlocksFailFastStopsAtTheFirstWordError(t *testing.T) {
 	writeCaplinIntegrityIndex(t, info, dirs.Tmp, info.From, map[uint64]uint64{1: 1})
 	snaps := openReviewBeaconSnapshots(t, dirs, &cfg)
 
-	err := CheckCaplinBlocks(t.Context(), snaps, &cfg, nil, true, log.New())
+	err := CheckCaplinBlocks(t.Context(), snaps, &cfg, nil, 0, true, log.New())
 	require.ErrorContains(t, err, "expected body root")
 	require.NotContains(t, err.Error(), "index ordinal")
 }
@@ -728,14 +758,14 @@ func TestCaplinBlocksStopsOnCanceledContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, CheckCaplinBlocks(ctx, snaps, &clparams.MainnetBeaconConfig, nil, false, log.New()), context.Canceled)
+	require.ErrorIs(t, CheckCaplinBlocks(ctx, snaps, &clparams.MainnetBeaconConfig, nil, 0, false, log.New()), context.Canceled)
 }
 
 func TestCaplinBlocksStopsOnCanceledContextWithNoSegments(t *testing.T) {
 	snaps := openReviewBeaconSnapshots(t, datadir.New(t.TempDir()), &clparams.MainnetBeaconConfig)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, CheckCaplinBlocks(ctx, snaps, &clparams.MainnetBeaconConfig, nil, false, log.New()), context.Canceled)
+	require.ErrorIs(t, CheckCaplinBlocks(ctx, snaps, &clparams.MainnetBeaconConfig, nil, 0, false, log.New()), context.Canceled)
 }
 
 func TestCheckCaplinSnapshotSegmentRejectsInvalidWordLength(t *testing.T) {

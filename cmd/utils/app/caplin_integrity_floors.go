@@ -1,0 +1,70 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package app
+
+import (
+	"context"
+	"fmt"
+	"math"
+
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
+)
+
+type caplinIntegrityFloors struct {
+	blocks, states, blobs uint64
+	blobArchive           bool
+}
+
+func caplinFloorsAt(retention clparams.CaplinRetention, beaconCfg *clparams.BeaconChainConfig, currentSlot, blobsFromSlot uint64) caplinIntegrityFloors {
+	blobFloor := clparams.CaplinConfig{Retention: retention}.BlobRetentionFloor(beaconCfg, currentSlot)
+	floors := caplinIntegrityFloors{
+		blobs:       max(blobsFromSlot, blobFloor),
+		blobArchive: retention.Sidecars.Archive,
+	}
+	if !retention.Blocks {
+		floors.blocks = beaconCfg.BlockServeRangeStartSlot(currentSlot)
+	}
+	if !retention.States {
+		floors.states = math.MaxUint64
+	}
+	return floors
+}
+
+func readCaplinIntegrityFloors(ctx context.Context, indexDB kv.RoDB, beaconCfg *clparams.BeaconChainConfig, blobsFromSlot uint64, logger log.Logger) (caplinIntegrityFloors, error) {
+	var retention *clparams.CaplinRetention
+	if indexDB != nil {
+		if err := indexDB.View(ctx, func(tx kv.Tx) error {
+			var err error
+			retention, err = beacon_indicies.ReadCaplinRetention(tx)
+			return err
+		}); err != nil {
+			return caplinIntegrityFloors{}, fmt.Errorf("read Caplin retention: %w", err)
+		}
+	}
+	if retention == nil {
+		return caplinIntegrityFloors{blobs: blobsFromSlot, blobArchive: true}, nil
+	}
+	currentSlot := eth_clock.NewEthereumClock(beaconCfg.MinGenesisTime, common.Hash{}, beaconCfg).GetCurrentSlot()
+	floors := caplinFloorsAt(*retention, beaconCfg, currentSlot, blobsFromSlot)
+	logger.Info("[integrity] using the stored Caplin retention", "flags", retention.Flags(), "blocksFrom", floors.blocks, "blobsFrom", floors.blobs)
+	return floors, nil
+}
