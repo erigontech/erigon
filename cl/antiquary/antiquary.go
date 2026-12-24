@@ -631,7 +631,7 @@ func nextBlobSegment(sn blobRetirementSnapshots, cfg *clparams.BeaconChainConfig
 	minimumBlobsProgress := ((cfg.DenebForkEpoch * cfg.SlotsPerEpoch) / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
 	from = max(frozenBlobs, minimumBlobsProgress)
 	if frozenBlobs == 0 {
-		from = max(from, (archiveFromSlot+snaptype.CaplinMergeLimit-1)/snaptype.CaplinMergeLimit*snaptype.CaplinMergeLimit)
+		from = max(from, snaptype.RoundUpToCaplinMergeLimit(archiveFromSlot))
 	}
 	if frozenBlocks < from+snaptype.CaplinMergeLimit {
 		return 0, 0, 0, false

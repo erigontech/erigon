@@ -307,6 +307,10 @@ const (
 
 var MergeSteps = []uint64{100_000, 10_000}
 
+func RoundUpToCaplinMergeLimit(slot uint64) uint64 {
+	return (slot + CaplinMergeLimit - 1) / CaplinMergeLimit * CaplinMergeLimit
+}
+
 // FileInfo - parsed file metadata
 type FileInfo struct {
 	Version         Version
