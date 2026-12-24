@@ -98,7 +98,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.WsCompressionFlag,
 	&utils.HTTPTraceFlag,
 	&utils.HTTPDebugSingleFlag,
-	&utils.StateCacheFlag,
+	&utils.StateCacheFlag, // Deprecated - kept for backward compatibility, no effect
 	&utils.RpcBatchConcurrencyFlag,
 	&utils.RpcStreamingDisableFlag,
 	&utils.DBReadConcurrencyFlag,
@@ -113,6 +113,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.RpcGasCapFlag,
 	&utils.RpcBlockRangeLimit,
 	&utils.RpcGetLogsMaxResults,
+	&utils.RpcGetLogsMaxBytes,
 	&utils.RpcLogQueryLimit,
 	&utils.RpcBatchLimit,
 	&utils.RpcSubscriptionLimit,

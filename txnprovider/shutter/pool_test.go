@@ -454,7 +454,7 @@ func TestPoolProvideTxnsUsesRemainingGasForAdmission(t *testing.T) {
 	stateChanges := direct.NewStateDiffClientDirect(kvServer)
 	publicPool, err := txpool.New(poolCtx, make(chan txpool.Announcements, 1),
 		mdbxtest.NewTestPoolDB(t), temporaltest.NewTestDB(t, datadir.New(t.TempDir())),
-		txpoolcfg.DefaultConfig, kvcache.New(kvcache.DefaultCoherentConfig), chain.AllProtocolChanges,
+		txpoolcfg.DefaultConfig, kvcache.NewLatestBatchCache(), chain.AllProtocolChanges,
 		nil, stateChanges, func() {}, nil, nil, log.New())
 	require.NoError(t, err)
 	runDone := make(chan struct{})

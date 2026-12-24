@@ -16,6 +16,11 @@ func TestSpareFrameReusesAnalysisOnlyForSameCodeHash(t *testing.T) {
 	codeB := []byte{byte(JUMPDEST), byte(PUSH1), byte(JUMPDEST), 0xfd}
 	hashA := accounts.InternCodeHash(crypto.Keccak256Hash(codeA))
 	hashB := accounts.InternCodeHash(crypto.Keccak256Hash(codeB))
+	for _, code := range [][]byte{codeA, codeB} {
+		key := crypto.Keccak256Hash(code)
+		jumpDestCache.Put(key[:], codeBitmap(code), 0)
+		t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
+	}
 	evm := &EVM{depth: 2}
 
 	ctx := evm.getCallContext(&Contract{Code: codeA, CodeHash: hashA}, nil, mdgas.MdGas{})
@@ -41,7 +46,7 @@ func TestSpareFrameDropsAnalysisOnCodeHashMismatch(t *testing.T) {
 	t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
 
 	evm := &EVM{depth: 2}
-	ctx := &CallContext{Contract: Contract{Code: []byte{byte(STOP)}, CodeHash: code.Hash}}
+	ctx := evm.getCallContext(&Contract{Code: []byte{byte(STOP)}, CodeHash: code.Hash}, nil, mdgas.MdGas{})
 	require.False(t, ctx.Contract.validJumpdest(uint256.NewInt(0)))
 	require.NotNil(t, ctx.Contract.analysis, "the current frame keeps its bitmap")
 	evm.putCallContext(ctx)

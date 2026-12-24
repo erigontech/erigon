@@ -97,6 +97,7 @@ type HttpCfg struct {
 	Gascap                            uint64
 	BlockRangeLimit                   int
 	GetLogsMaxResults                 int
+	GetLogsMaxBytes                   int
 	LogQueryLimit                     int
 	Feecap                            float64
 	WebsocketPort                     int
@@ -116,7 +117,7 @@ type HttpCfg struct {
 	WitnessCacheHeadCapture           bool // Serve witnesses on a minimal node via head-capture (pinned parent commitment snapshot); cache-only (embedded RPC only)
 	WitnessCacheMaxMB                 uint // Resident-memory cap (MB) for the witness cache; 0 = count-only
 	TxPoolApiAddr                     string
-	StateCache                        kvcache.CoherentConfig
+	StateCache                        kvcache.Cache
 	Snap                              ethconfig.BlocksFreezing
 	Sync                              ethconfig.Sync
 

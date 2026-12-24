@@ -2154,3 +2154,40 @@ func commitmentBranchCount(t *testing.T, doms *execctx.SharedDomains, tx kv.Temp
 	}))
 	return branches
 }
+
+func TestCalculatorReopensRoTxAfterReopenReadTxs(t *testing.T) {
+	ctx := context.Background()
+	db, _, doms := setupStepTest(t)
+	cc, _ := newAheadCalculator(t, doms, db, 1<<62)
+	first := cc.roTx
+
+	cc.reopenRoTx(ctx)
+	require.True(t, cc.roTx == first, "reopened before ReopenReadTxs")
+
+	doms.ReopenReadTxs()
+	cc.setBlockBase(newRawViewVM(1), cc.asOfReader.dr.StateReaderAt(1))
+	cc.reopenRoTx(ctx)
+	require.False(t, cc.roTx == first, "kept the old tx after ReopenReadTxs")
+	require.True(t, cc.asOfReader.roTx == cc.roTx, "the committed-base reader still reads through the old tx")
+	require.Nil(t, cc.blockBase, "the block base still reads through the old tx")
+}
+
+func TestRefreshApplyTxReopensAfterReopenReadTxs(t *testing.T) {
+	ctx := context.Background()
+	db, _, doms := setupStepTest(t)
+	pe := &parallelExecutor{}
+	pe.cfg.db, pe.doms = db, doms
+	defer func() { pe.applyTx.Rollback() }()
+
+	first, err := pe.refreshApplyTx(ctx, nil)
+	require.NoError(t, err)
+	same, err := pe.refreshApplyTx(ctx, first)
+	require.NoError(t, err)
+	require.True(t, same == first, "reopened before ReopenReadTxs")
+
+	doms.ReopenReadTxs()
+	next, err := pe.refreshApplyTx(ctx, same)
+	require.NoError(t, err)
+	require.False(t, next == first, "kept the old tx after ReopenReadTxs")
+	require.True(t, pe.applyTx == next)
+}

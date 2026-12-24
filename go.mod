@@ -39,7 +39,7 @@ require (
 	github.com/elastic/go-freelru v0.16.0
 	github.com/erigontech/evmone_precompiles v0.26.0
 	github.com/erigontech/fastkeccak v1.2.0
-	github.com/erigontech/mdbx-go v0.43.3-0.20261224111116-f30cda8f1a6e
+	github.com/erigontech/mdbx-go v0.44.2-0.20261224115849-c9d5637f0616
 	github.com/erigontech/secp256k1 v1.4.1
 	github.com/ethereum/c-kzg-4844/v2 v2.1.8
 	github.com/felixge/fgprof v0.9.5
@@ -312,3 +312,5 @@ tool (
 	google.golang.org/protobuf/cmd/protoc-gen-go
 	mvdan.cc/gofumpt
 )
+
+replace github.com/holiman/uint256 => github.com/AskAlexSharov/uint256 v0.0.0-20261224103017-0f173c81654b

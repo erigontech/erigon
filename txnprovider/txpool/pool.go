@@ -190,7 +190,7 @@ type TxPool struct {
 	ethBackend              remoteproto.ETHBACKENDClient
 	builderNotifyNewTxns    func()
 	logger                  log.Logger
-	auths                   map[AuthAndNonce]*metaTxn // All authority accounts with a pooled authorization
+	auths                   map[AuthAndNonce]map[*metaTxn]struct{} // Pooled transactions by authorization; authorizationReserves tells which authorizations hold their nonce
 	blobs                   *blobStore
 	frameValidationGate     chan struct{}
 	remoteFrames            remoteFrameQueue
@@ -283,7 +283,7 @@ func New(
 		builderNotifyNewTxns:    builderNotifyNewTxns,
 		newSlotsStreams:         newSlotsStreams,
 		logger:                  logger,
-		auths:                   make(map[AuthAndNonce]*metaTxn),
+		auths:                   make(map[AuthAndNonce]map[*metaTxn]struct{}),
 		blobs:                   newBlobStore(),
 		frameValidationGate:     make(chan struct{}, 1),
 		remoteFrames:            remoteFrames,
@@ -567,7 +567,7 @@ func (p *TxPool) applyBlockUpdate(stateChanges *remoteproto.StateChangeBatch, un
 	if err := p.removeMined(p.all, minedTxns.Txns); err != nil {
 		return frames, err
 	}
-	p.restoreFramesLocked(block, unwindFrames)
+	p.restoreFramesLocked(cacheView, block, unwindFrames, false)
 
 	var announcements Announcements
 	announcements, err = p.addTxnsOnNewBlock(block, cacheView, stateChanges, unwindTxns, unwindCells, stateVersion)
@@ -948,7 +948,7 @@ func (p *TxPool) FilterKnownIdHashes(tx kv.Tx, hashes Hashes) (unknownHashes Has
 // supply a corrected blob sidecar because the transaction hash does not cover it.
 func refetchableDiscard(reason txpoolcfg.DiscardReason) bool {
 	switch reason {
-	case txpoolcfg.InvalidSender, txpoolcfg.NonceTooDistant, txpoolcfg.BlobNonceGap,
+	case txpoolcfg.InvalidSender, txpoolcfg.NonceTooDistant, txpoolcfg.BlobNonceGap, txpoolcfg.ErrGetSenderInfo,
 		txpoolcfg.FrameValidationUnavailable, txpoolcfg.FrameStateChanged,
 		txpoolcfg.UnequalBlobTxExt, txpoolcfg.BlobHashCheckFail, txpoolcfg.UnmatchedBlobTxExt:
 		return true
@@ -2503,8 +2503,8 @@ func (p *TxPool) addTxns(cacheView kvcache.CacheView, txns []txnAdmission, cells
 			txn.frameValidation = a.frame.validation
 		}
 		mt := newMetaTxn(txn, a.local, blockNum)
-		if reason := p.addLocked(mt, &announcements, cells); reason != txpoolcfg.NotSet {
-			if fromDB {
+		if reason := p.addLocked(cacheView, mt, &announcements, cells); reason != txpoolcfg.NotSet {
+			if fromDB && reason != txpoolcfg.ErrGetSenderInfo {
 				mt.TxnSlot = &TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}
 				p.deletedTxns = append(p.deletedTxns, mt)
 			}
@@ -2555,7 +2555,7 @@ func (p *TxPool) addTxnsOnNewBlock(blockNum uint64, cacheView kvcache.CacheView,
 			continue
 		}
 		mt := newMetaTxn(txn, newTxns.IsLocal[i], blockNum)
-		if reason := p.addLocked(mt, &announcements, cells); reason != txpoolcfg.NotSet {
+		if reason := p.addLocked(cacheView, mt, &announcements, cells); reason != txpoolcfg.NotSet {
 			p.deletedTxns = append(p.deletedTxns, mt)
 			continue
 		}
@@ -2664,7 +2664,38 @@ func (p *TxPool) updateInSubPool(mt *metaTxn) {
 	}
 }
 
-func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blobCells) txpoolcfg.DiscardReason {
+// authorizationReserves reports whether a pooled authorization blocks new
+// transactions that use its authority and nonce. A replacement may keep an
+// authorization of the transaction it replaces. Execution skips an
+// authorization whose nonce the authority has passed, or whose authority has
+// code other than an EIP-7702 delegation, so it reserves nothing.
+func (p *TxPool) authorizationReserves(view kvcache.CacheView, a AuthAndNonce, replaced *metaTxn) (bool, error) {
+	holders := p.auths[a]
+	if _, replacing := holders[replaced]; len(holders) == 0 || replacing {
+		return false, nil
+	}
+	nonce, _, codeHash, err := accountInfo(view, a.authority)
+	if err != nil || a.nonce < nonce {
+		return false, err
+	}
+	return ecdsaAllowed(view, a.authority, codeHash)
+}
+
+// authorityReservedReason rejects only the transaction being admitted when the
+// authority's state cannot be read, so the rest of its batch is still processed.
+func (p *TxPool) authorityReservedReason(view kvcache.CacheView, a AuthAndNonce, replaced *metaTxn) txpoolcfg.DiscardReason {
+	reserved, err := p.authorizationReserves(view, a, replaced)
+	if err != nil {
+		p.logger.Debug("[txpool] authority state", "authority", a.authority, "err", err)
+		return txpoolcfg.ErrGetSenderInfo
+	}
+	if reserved {
+		return txpoolcfg.ErrAuthorityReserved
+	}
+	return txpoolcfg.NotSet
+}
+
+func (p *TxPool) addLocked(view kvcache.CacheView, mt *metaTxn, announcements *Announcements, cells blobCells) txpoolcfg.DiscardReason {
 	found, _ := p.all.tree.Get(mt)
 	if mt.TxnSlot.TxType() == FrameTxnType {
 		if reason := p.checkFrameAdmission(mt.TxnSlot, found); reason != txpoolcfg.NotSet {
@@ -2693,8 +2724,8 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 		p.logger.Info("senderID not registered, discarding transaction for safety")
 		return txpoolcfg.InvalidSender
 	}
-	if owner, ok := p.auths[AuthAndNonce{senderAddr, mt.TxnSlot.Nonce}]; ok && owner != found {
-		return txpoolcfg.ErrAuthorityReserved
+	if reason := p.authorityReservedReason(view, AuthAndNonce{senderAddr, mt.TxnSlot.Nonce}, found); reason != txpoolcfg.NotSet {
+		return reason
 	}
 
 	// Check if we have txn with same authorization in the pool
@@ -2708,9 +2739,11 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 				p.discardReasonsLRU.Add(string(mt.TxnSlot.IDHash[:]), txpoolcfg.InvalidAuthorizationNonce)
 				return txpoolcfg.InvalidAuthorizationNonce
 			}
-			if owner, ok := p.auths[AuthAndNonce{a.authority, a.nonce}]; ok && owner != found {
-				p.logger.Debug("setCodeTxn ", "duplicateAuthority", a.authority, "nonce", a.nonce, "txn", fmt.Sprintf("%x", mt.TxnSlot.IDHash))
-				return txpoolcfg.ErrAuthorityReserved
+			if reason := p.authorityReservedReason(view, a, found); reason != txpoolcfg.NotSet {
+				if reason == txpoolcfg.ErrAuthorityReserved {
+					p.logger.Debug("setCodeTxn ", "duplicateAuthority", a.authority, "nonce", a.nonce, "txn", fmt.Sprintf("%x", mt.TxnSlot.IDHash))
+				}
+				return reason
 			}
 		}
 	}
@@ -2721,7 +2754,10 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 	}
 	if mt.TxnSlot.TxType() == SetCodeTxnType {
 		for _, a := range mt.TxnSlot.AuthAndNonces {
-			p.auths[AuthAndNonce{a.authority, a.nonce}] = mt
+			if p.auths[a] == nil {
+				p.auths[a] = map[*metaTxn]struct{}{}
+			}
+			p.auths[a][mt] = struct{}{}
 		}
 	}
 
@@ -2791,7 +2827,10 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	}
 	if mt.TxnSlot.TxType() == SetCodeTxnType {
 		for _, a := range mt.TxnSlot.AuthAndNonces {
-			delete(p.auths, a)
+			delete(p.auths[a], mt)
+			if len(p.auths[a]) == 0 {
+				delete(p.auths, a)
+			}
 		}
 	}
 }
@@ -3089,22 +3128,29 @@ func (p *TxPool) updateGasLimitMarker(mt *metaTxn, blockGasLimit uint64) uint64 
 	return limits.Total()
 }
 
-// ECDSA senders may have empty code or an EIP-7702 delegation. EIP-7851
-// delegations still execute wallet code, but disable transactions signed by the original key.
-func (p *TxPool) senderCodeBlocksECDSATxns(view kvcache.CacheView, senderID uint64, hash accounts.CodeHash) (bool, error) {
-	if hash.IsEmpty() || !p.isBogota() {
-		return false, nil
+// ecdsaAllowed reports whether execution accepts an ECDSA signature of the
+// account: its code is empty or an EIP-7702 delegation. EIP-7851 delegations
+// still execute wallet code, but disable signatures of the original key.
+func ecdsaAllowed(view kvcache.CacheView, addr common.Address, hash accounts.CodeHash) (bool, error) {
+	if hash.IsEmpty() {
+		return true, nil
 	}
-	addr := p.senders.senderID2Addr[senderID]
 	code, err := view.GetCode(addr[:])
 	if err != nil {
 		return false, err
 	}
 	if len(code) == 0 {
-		return false, fmt.Errorf("missing sender code %s at %x", hash, addr)
+		return false, fmt.Errorf("missing code %s at %x", hash, addr)
 	}
-	_, delegated := types.ParseECDSAEnabledDelegation(code)
-	return !delegated, nil
+	return types.EcrecoverCodeAllowed(code), nil
+}
+
+func (p *TxPool) senderCodeBlocksECDSATxns(view kvcache.CacheView, senderID uint64, hash accounts.CodeHash) (bool, error) {
+	if !p.isBogota() {
+		return false, nil
+	}
+	allowed, err := ecdsaAllowed(view, p.senders.senderID2Addr[senderID], hash)
+	return err == nil && !allowed, err
 }
 
 func (p *TxPool) refreshSender(cacheView kvcache.CacheView, senderID uint64) error {
@@ -3827,7 +3873,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 	}
 
 	immediate, frames := p.splitRestoredTxns(restored)
-	parked := p.restoreFramesLocked(p.lastSeenBlock.Load(), frames)
+	parked := p.restoreFramesLocked(cacheView, p.lastSeenBlock.Load(), frames, true)
 	txns := make([]txnAdmission, 0, len(immediate.Txns))
 	cells := make(blobCells)
 	view := admissionView{state: cacheView}
@@ -3859,6 +3905,9 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 	for _, a := range txns {
 		if mt := p.byHash[string(a.txn.IDHash[:])]; mt != nil {
 			mt.announced = false
+		} else if a.reason == txpoolcfg.ErrGetSenderInfo {
+			p.forgetUnusedSenders([]uint64{a.txn.SenderID})
+			p.discardReasonsLRU.Add(string(a.txn.IDHash[:]), a.reason)
 		}
 	}
 

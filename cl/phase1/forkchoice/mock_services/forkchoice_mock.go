@@ -869,6 +869,11 @@ func (f *ForkChoiceStorageMock) IsBlockInvalid(blockRoot common.Hash) bool {
 	return ok
 }
 
+func (f *ForkChoiceStorageMock) FailedStateTransition(blockRoot common.Hash) bool {
+	_, stored := f.Headers[blockRoot]
+	return f.IsBlockInvalid(blockRoot) && !stored && f.PayloadStatusByRootMap[blockRoot] != execution_client.PayloadStatusInvalidated
+}
+
 func (f *ForkChoiceStorageMock) IsPayloadProcessed(blockRoot common.Hash) bool {
 	_, ok := f.ProcessedPayloads[blockRoot]
 	return ok
@@ -980,12 +985,6 @@ func (f *ForkChoiceStorageMock) ShouldBuildOnFull(head forkchoice.ForkChoiceNode
 }
 
 func (f *ForkChoiceStorageMock) GetBalances(blockRoot common.Hash) (solid.Uint64ListSSZ, error) {
-	panic("implement me")
-}
-
-func (f *ForkChoiceStorageMock) GetInactivitiesScores(
-	blockRoot common.Hash,
-) (solid.Uint64ListSSZ, error) {
 	panic("implement me")
 }
 

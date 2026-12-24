@@ -50,7 +50,7 @@ func TestStateChangesRetryBackoff(t *testing.T) {
 			}
 			return nil, errors.New("snapshot read failed")
 		}}
-		subscribeToStateChangesLoop(ctx, client, kvcache.New(kvcache.DefaultCoherentConfig))
+		subscribeToStateChangesLoop(ctx, client, kvcache.NewSnapshotBatchCache())
 		<-ctx.Done()
 		synctest.Wait()
 		require.Len(t, attempts, 2)

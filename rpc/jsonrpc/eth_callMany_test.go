@@ -295,7 +295,7 @@ func TestCallMany(t *testing.T) {
 
 	contractBackend := backends.NewSimulatedBackend(t, gspec.Alloc, gspec.GasLimit)
 	defer contractBackend.Close()
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	tokenAddr, _, tokenContract, _ := contracts.DeployToken(transactOpts, contractBackend, address1)
 	_, err := tokenContract.Mint(transactOpts1, address2, big.NewInt(100))
 	require.NoError(t, err)
@@ -416,7 +416,7 @@ func TestCallManyStateOverrideAppliesAfterReplay(t *testing.T) {
 	_, err = token.Mint(opts1, address, big.NewInt(1)) // tx 1 of block 1: address1 pays its gas
 	require.NoError(t, err)
 	backend.Commit()
-	api := newEthApiForTest(NewBaseApi(nil, kvcache.New(kvcache.DefaultCoherentConfig), backend.BlockReader(), backend.Engine(), &rpccfg.BaseApiConfig{Dirs: datadir.New(t.TempDir())}), backend.DB(), nil, nil)
+	api := newEthApiForTest(NewBaseApi(nil, kvcache.NewSnapshotBatchCache(), backend.BlockReader(), backend.Engine(), &rpccfg.BaseApiConfig{Dirs: datadir.New(t.TempDir())}), backend.DB(), nil, nil)
 
 	// PUSH20 address1 BALANCE PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
 	code := hexutil.Bytes(append(append([]byte{0x73}, address1[:]...), 0x31, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3))
@@ -465,7 +465,7 @@ func TestTraceCallManyStreamsEachResult(t *testing.T) {
 	defer contractBackend.Close()
 	contractBackend.Commit()
 
-	baseApi := NewBaseApi(nil, kvcache.New(kvcache.DefaultCoherentConfig), contractBackend.BlockReader(), contractBackend.Engine(), &rpccfg.BaseApiConfig{Dirs: datadir.New(t.TempDir())})
+	baseApi := NewBaseApi(nil, kvcache.NewSnapshotBatchCache(), contractBackend.BlockReader(), contractBackend.Engine(), &rpccfg.BaseApiConfig{Dirs: datadir.New(t.TempDir())})
 	debugApi := NewPrivateDebugAPI(baseApi, contractBackend.DB(), nil, &rpccfg.DebugApiConfig{GasCap: 5000000})
 
 	calls := make([]ethapi.CallArgs, 4)

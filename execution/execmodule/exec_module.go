@@ -107,8 +107,7 @@ func GetBlockHashFromMissingSegmentError(err error) (common.Hash, bool) {
 // The exec module's read lock protects selection of its current SD, not later reads.
 //
 // OnNewBlock is intentionally a no-op: in the embedded (non-remote) rpcdaemon
-// the SD is the authoritative source, so the coherent cache's state-tracking
-// machinery is unnecessary.
+// the SD is the authoritative source.
 type Cache struct {
 	execModule  *ExecModule
 	publishedSD func() *execctx.SharedDomains // returns the latest published SD from Events
@@ -268,6 +267,7 @@ type ExecModule struct {
 	stateCache    *cache.StateCache
 	readAheader   *exec.BlockReadAheader
 	mempoolWarmup *mempoolWarmup
+	blockRetire   dbservices.BlockRetire
 
 	stopNode func() error
 }
@@ -282,6 +282,12 @@ type ExecModuleOption func(*ExecModule)
 func WithStateTransitionObserver(observer StateTransitionObserver) ExecModuleOption {
 	return func(module *ExecModule) {
 		module.pipelineExecutor.stateTransitionObserver = observer
+	}
+}
+
+func WithBlockRetire(blockRetire dbservices.BlockRetire) ExecModuleOption {
+	return func(module *ExecModule) {
+		module.blockRetire = blockRetire
 	}
 }
 

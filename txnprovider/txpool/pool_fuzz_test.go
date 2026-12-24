@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
@@ -333,7 +334,7 @@ func FuzzOnNewBlocks(f *testing.F) {
 		db := mdbxtest.NewTestPoolDB(t)
 
 		cfg := txpoolcfg.DefaultConfig
-		sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
+		sendersCache := newAnnouncedStateCache()
 		pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 		require.NoError(err)
 
@@ -495,8 +496,7 @@ func FuzzOnNewBlocks(f *testing.F) {
 		}
 		for id, sender := range senders {
 			addr := pool.senders.senderID2Addr[id]
-			v := make([]byte, EncodeSenderLengthForStorage(sender.nonce, sender.balance))
-			EncodeSender(sender.nonce, sender.balance, v)
+			v := accounts.SerialiseV3(&accounts.Account{Nonce: sender.nonce, Balance: sender.balance, CodeHash: accounts.EmptyCodeHash})
 			change.ChangeBatch[0].Changes = append(change.ChangeBatch[0].Changes, &remoteproto.AccountChange{
 				Action:  remoteproto.Action_UPSERT,
 				Address: gointerfaces.ConvertAddressToH160(addr),

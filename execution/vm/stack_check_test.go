@@ -126,7 +126,7 @@ func TestFastPathMatchesJumpTables(t *testing.T) {
 			if w.execute != nil {
 				require.Equal(t, reflect.ValueOf(w.execute).Pointer(), reflect.ValueOf(got.execute).Pointer(), "table %d %s execute", i, op)
 			} else {
-				scope := new(CallContext)
+				scope := withTestStack(new(CallContext))
 				for v := range uint64(16) {
 					scope.Stack.pushRef().SetUint64(v)
 				}
@@ -370,6 +370,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 			byte(PUSH1), 96, byte(MSTORE), byte(PUSH1), 128, byte(PUSH1), 0, byte(RETURN))
 	}
 	pushes := func(n int) []byte { return bytes.Repeat([]byte{byte(PUSH1), 1}, n) }
+	jumpdests := func(n int) []byte { return bytes.Repeat([]byte{byte(JUMPDEST)}, n) }
 	programs := map[string][]byte{
 		"arith":            prog(PUSH1, 7, PUSH1, 3, SUB, PUSH1, 5, MUL, PUSH1, 2, DIV, PUSH1, 9, LT, PUSH1, 1, GT, PUSH1, 0, EQ, ISZERO, PUSH2, 0xff, 0x0f, AND, PUSH1, 4, ADD, PUSH1, 0, ISZERO, PUSH1, 6, PUSH1, 6, EQ),
 		"loop":             prog(PUSH1, 5, JUMPDEST, PUSH1, 1, SWAP1, SUB, DUP1, PUSH1, 2, JUMPI, PUSH1, 17, JUMP, INVALID, INVALID, INVALID, JUMPDEST, pushes(3)),
@@ -388,6 +389,10 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		"jumpinot":         prog(PUSH1, 0, PUSH1, 0xff, JUMPI, pushes(4)),
 		"jumpibad":         prog(PUSH1, 1, PUSH1, 0xff, JUMPI),
 		"jumpend":          {byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST)},
+		// Runs of JUMPDESTs longer and shorter than a word, entered by a jump and by falling through,
+		// and short runs within the last word of the code.
+		"jumpdests":    prog(jumpdests(19), PUSH1, 1, jumpdests(9), PUSH1, 33, JUMP, jumpdests(12), pushes(2)),
+		"jumpdestsend": slices.Concat(jumpdests(13), []byte{byte(PUSH1), 1}, jumpdests(2), []byte{byte(PUSH1), 2}, jumpdests(3)),
 		// A failed frame returns no data, whatever the last CALL returned.
 		"callthenbadjump": {byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 4, byte(GAS), byte(CALL), byte(PUSH1), 0, byte(JUMP)},
 		"callthenend":     {byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 4, byte(GAS), byte(CALL)},
@@ -515,32 +520,80 @@ func TestRunMatchesRunTraced(t *testing.T) {
 func TestRunTakesCopyFastPath(t *testing.T) {
 	t.Parallel()
 	errJumpTable := errors.New("jump table copy")
-	for _, op := range []OpCode{MCOPY, CODECOPY, CALLDATACOPY, RETURNDATACOPY} {
+	copyArgs := []byte{byte(PUSH1), 8, byte(PUSH1), 0, byte(PUSH1), 1}
+	for _, c := range []struct {
+		name string
+		op   OpCode
+		args []byte
+	}{
+		{"MCOPY", MCOPY, copyArgs},
+		{"CODECOPY", CODECOPY, copyArgs},
+		{"CALLDATACOPY", CALLDATACOPY, copyArgs},
+		{"RETURNDATACOPY", RETURNDATACOPY, []byte{byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 1}}, // there is no return data
+		{"KECCAK256", KECCAK256, []byte{byte(PUSH1), 8, byte(PUSH1), 0}},
+		{"KECCAK256/empty_beyond_memory", KECCAK256, []byte{byte(PUSH1), 0, byte(PUSH2), 0x10, 0x00}},
+	} {
 		for _, traced := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/traced=%v", op, traced), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/traced=%v", c.name, traced), func(t *testing.T) {
 				ts := state.New(state.NewNoopReader())
 				defer ts.Close()
 				evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 				jt := *evm.jt
-				jt[op].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) { return 0, nil, errJumpTable }
+				jt[c.op].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) { return 0, nil, errJumpTable }
 				evm.jt = &jt
-				length := byte(8)
-				if op == RETURNDATACOPY {
-					length = 0 // there is no return data
-				}
-				c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
-				c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), length, byte(PUSH1), 0, byte(PUSH1), 1, byte(op)}
+				contract := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+				contract.Code = append(append([]byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE)}, c.args...), byte(c.op))
 				f := evm.run
 				if traced {
 					f = evm.runTraced
 				}
-				_, _, _, err := f(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+				_, _, _, err := f(contract, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
 				if traced {
 					require.ErrorIs(t, err, errJumpTable)
 				} else {
 					require.NoError(t, err)
 				}
 			})
+		}
+	}
+}
+
+// TestZeroLengthCopyNeedsNoMemory pins that a zero-length copy runs on the fast path and succeeds at any
+// memory offset without expanding memory, while RETURNDATACOPY still checks its data range.
+func TestZeroLengthCopyNeedsNoMemory(t *testing.T) {
+	t.Parallel()
+	memOffsets := map[string][]byte{
+		"above memory size": {byte(PUSH2), 0x10, 0x00},
+		"above 2^64":        {byte(PUSH9), 1, 0, 0, 0, 0, 0, 0, 0, 1},
+	}
+	for name, memOffset := range memOffsets {
+		for _, op := range []OpCode{CALLDATACOPY, CODECOPY, RETURNDATACOPY} {
+			for _, traced := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/traced=%v", op, name, traced), func(t *testing.T) {
+					ts := state.New(state.NewNoopReader())
+					defer ts.Close()
+					evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+					c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+					// length 0, data offset 1, then the memory offset; return MSIZE
+					c.Code = slices.Concat([]byte{byte(PUSH0), byte(PUSH1), 1}, memOffset,
+						[]byte{byte(op), byte(MSIZE), byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)})
+					f := evm.runTraced
+					if !traced {
+						jt := *evm.jt
+						jt[op].execute = func(uint64, *EVM, *CallContext) (uint64, []byte, error) {
+							return 0, nil, errors.New("jump table copy")
+						}
+						evm.jt, f = &jt, evm.run
+					}
+					ret, _, _, err := f(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+					if op == RETURNDATACOPY {
+						require.ErrorIs(t, err, ErrReturnDataOutOfBounds)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, make([]byte, 32), ret, "memory size after the copy")
+				})
+			}
 		}
 	}
 }

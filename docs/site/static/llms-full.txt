@@ -2434,9 +2434,6 @@ These flags control database performance and memory usage. See [Database](https:
 - `--bodies.cache value`: Sets the size limit for the block bodies cache.
   - Default: `268435456`
 
-- `--state.cache value`: Sets the amount of data to store in the StateCache.
-  - Default: `0MB`
-
 - `--sync.parallel-state-flushing`: Enables parallel state flushing.
   - Default: `true`
 
@@ -2727,6 +2724,13 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
   - Applies to: `eth_getLogs`, `eth_getFilterLogs`, `erigon_getLogs`, `erigon_getLatestLogs`
   - Set to `0` to remove the limit entirely (use with caution on large ranges).
   - Works in tandem with `--rpc.blockrange.limit`: both constraints apply independently — a query can be blocked by either limit.
+
+- `--rpc.logs.maxbytes value`: Sets the maximum JSON size in bytes of the logs returned per query.
+
+  - Default: `167772160` (160 MiB)
+  - Applies to: `eth_getLogs`, `eth_getFilterLogs`, `erigon_getLogs`, `erigon_getLatestLogs`
+  - The size is estimated from below while the logs are collected, so a query stops before it holds much more than this in memory.
+  - Set to `0` to remove the limit.
 
 - `--rpc.logs.querylimit value`: Maximum number of alternative addresses or topics allowed per search position in the `eth_getLogs` and `eth_getFilterLogs` filter criteria.
 
@@ -4970,7 +4974,6 @@ Flags:
       --rpc.txfeecap float                          Sets a cap on transaction fee (in ether) that can be sent via the RPC APIs (0 = no cap) (default 1)
       --socket.enabled                              Enable IPC server
       --socket.url string                           IPC server listening url. prefix supported are tcp, unix (default "unix:///var/run/erigon.sock")
-      --state.cache string                          Amount of data to store in StateCache (enabled if no --datadir set). Set 0 to disable StateCache. Defaults to 0MB RAM (default "0MB")
       --tls.cacert string                           CA certificate for client side TLS handshake for GRPC
       --tls.cert string                             certificate for client side TLS handshake for GRPC
       --tls.key string                              key file for client side TLS handshake for GRPC
@@ -5878,7 +5881,7 @@ Eviction applies only to these polling filters. WebSocket subscriptions live as 
 
 ### eth_getLogs limits
 
-`eth_getLogs` rejects a request whose `toBlock - fromBlock` is above `--rpc.blockrange.limit` (default `1000`), whose result would exceed `--rpc.logs.maxresults` (default `20000` logs), or with more than `--rpc.logs.querylimit` (default `1000`) addresses or topic alternatives. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon#rpc--api).
+`eth_getLogs` rejects a request whose `toBlock - fromBlock` is above `--rpc.blockrange.limit` (default `1000`), whose result would exceed `--rpc.logs.maxresults` (default `20000` logs) or `--rpc.logs.maxbytes` (default 160 MiB of JSON), or with more than `--rpc.logs.querylimit` (default `1000`) addresses or topic alternatives. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon#rpc--api).
 
 ### Subscriptions
 
