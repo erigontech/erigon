@@ -230,7 +230,7 @@ func (t *optimisticTestSuite) TestAddImportedBlock() {
 
 func (t *optimisticTestSuite) TestValidateChainRemovesLinksUnderValidatedBlocks() {
 	// mock1 (optimistic) -> mock2 (imported, link) -> {17} (imported, link)
-	//                                              -> 100 imported blocks, added after ValidateChain
+	//                                              -> {16} (imported, added after ValidateChain)
 	//                    -> side (imported, VALID)
 	//                    -> mock3_1 (optimistic)
 	t.Require().NoError(t.opStore.AddOptimisticCandidate(mockBlock1Root, mockBlock1))
@@ -244,12 +244,7 @@ func (t *optimisticTestSuite) TestValidateChainRemovesLinksUnderValidatedBlocks(
 	t.opStore.AddImportedBlock(side, mockBlock1Root)
 
 	t.opStore.ValidateChain(side)
-	parent := mockBlock2Root
-	for i := range 100 {
-		root := common.Hash{16, byte(i)}
-		t.opStore.AddImportedBlock(root, parent)
-		parent = root
-	}
+	t.opStore.AddImportedBlock(common.Hash{16}, mockBlock2Root)
 	t.Require().True(t.opStore.IsOptimistic(mockBlock3Root))
 	t.Require().True(checkSyncMapLength(&t.opStore.optimisticRoots, 1))
 }

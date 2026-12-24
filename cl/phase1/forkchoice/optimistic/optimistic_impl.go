@@ -34,7 +34,7 @@ func NewOptimisticStore() OptimisticStore {
 }
 
 // opNode is a block in the store. A node that is not optimistic links an imported block to its
-// optimistic parent, so that a walk from a VALID descendant reaches the optimistic ancestors.
+// parent in the store, so that a walk from a VALID descendant reaches the optimistic ancestors.
 type opNode struct {
 	parent     common.Hash
 	children   []common.Hash

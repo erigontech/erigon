@@ -1076,10 +1076,9 @@ func TestOnBlockUpdatesOptimisticStoreOnlyAfterImport(t *testing.T) {
 				// A broken proposer signature fails the transition after the EL verdict instead.
 				block.Block.StateRoot = common.HexToHash("0xfeed")
 			}
-			blockRoot, err := block.Block.HashSSZ()
-			require.NoError(t, err)
+			blockRoot := mustRoot(t, block)
 
-			err = store.OnBlock(context.Background(), block, true, true, false)
+			err := store.OnBlock(context.Background(), block, true, true, false)
 			if tc.corrupt {
 				require.ErrorContains(t, err, "invalid block signature")
 				requireBlockNotAdded(t, store, block)
@@ -1090,6 +1089,25 @@ func TestOnBlockUpdatesOptimisticStoreOnlyAfterImport(t *testing.T) {
 			require.Equal(t, tc.blockOptimistic, store.IsRootOptimistic(blockRoot))
 		})
 	}
+}
+
+// A VALID block validates only its own chain: an optimistic block of another fork stays optimistic,
+// also with a lower execution block number.
+func TestOnBlockKeepsLowerNumberedOptimisticRootOfOtherFork(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	block := blocks[0]
+	store := newBlockTestStore(t, anchor)
+	store.engine = newReturningEngine(t, execution_client.PayloadStatusValidated, nil)
+	store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+	blockNumber := block.Block.Body.ExecutionPayload.BlockNumber
+	require.Positive(t, blockNumber)
+	sideRoot := common.HexToHash("0x51de")
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(sideRoot, &cltypes.BeaconBlock{
+		Body: &cltypes.BeaconBody{ExecutionPayload: &cltypes.Eth1Block{BlockHash: sideRoot, BlockNumber: blockNumber - 1}},
+	}))
+
+	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	require.True(t, store.IsRootOptimistic(sideRoot))
 }
 
 // A caller that waits for a same-root import releases f.mu after its NOT_VALIDATED verdict.
@@ -1130,8 +1148,7 @@ func TestOnBlockSkipsStaleOptimisticVerdictAfterSameRootWait(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusNotValidated, nil)
 			store, block := buildExAnteStorePendingLast(t, engine)
-			blockRoot, err := block.Block.HashSSZ()
-			require.NoError(t, err)
+			blockRoot := mustRoot(t, block)
 			payload := block.Block.Body.ExecutionPayload
 
 			// Stand in for a same-root import that is still in flight.
@@ -1150,24 +1167,17 @@ func TestOnBlockSkipsStaleOptimisticVerdictAfterSameRootWait(t *testing.T) {
 
 			// The caller tracks the payload under f.mu and keeps the lock until the same-root
 			// wait releases it, so holding f.mu with the payload tracked means it is waiting.
-			deadline := time.Now().Add(lockScopeTimeout)
-			for {
-				store.mu.Lock()
-				if _, tracked := store.optimisticPayloads.Load(payload.BlockHash); tracked {
-					break
-				}
-				store.mu.Unlock()
-				if time.Now().After(deadline) {
-					t.Fatal("timed out waiting for the caller to wait for the same-root import")
-				}
-				time.Sleep(time.Millisecond)
-			}
+			require.Eventually(t, func() bool {
+				_, tracked := store.optimisticPayloads.Load(payload.BlockHash)
+				return tracked
+			}, lockScopeTimeout, time.Millisecond)
+			store.mu.Lock()
 			tc.duringWait(store, payload)
 			delete(store.blockImportsInFlight, blockRoot)
 			close(settled)
 			store.mu.Unlock()
 
-			err = awaitOnBlock(t, done)
+			err := awaitOnBlock(t, done)
 			if tc.invalid {
 				require.ErrorIs(t, err, ErrBlockInvalid)
 				requireBlockNotAdded(t, store, block)
@@ -1210,13 +1220,10 @@ func TestValidPayloadValidatesOptimisticAncestorsBehindPrunedForwardSyncBlock(t 
 	require.NoError(t, store.OnBlock(context.Background(), b3a, false, true, false))
 	store.OnTick(36 * 1000)
 	require.NoError(t, store.OnBlock(context.Background(), bd4, true, true, false))
-	bd4Root, err := bd4.Block.HashSSZ()
-	require.NoError(t, err)
+	bd4Root := mustRoot(t, bd4)
 	require.True(t, store.optimisticStore.IsOptimistic(bd4Root))
 
-	b3aRoot, err := b3a.Block.HashSSZ()
-	require.NoError(t, err)
-	store.forkGraph = prunedHeaderGraph{ForkGraph: store.forkGraph, pruned: b3aRoot}
+	store.forkGraph = prunedHeaderGraph{ForkGraph: store.forkGraph, pruned: mustRoot(t, b3a)}
 	store.mu.Lock()
 	store.validateOptimisticPayloadChainLocked(bd4.Block.Body.ExecutionPayload)
 	store.mu.Unlock()
@@ -1300,10 +1307,8 @@ func TestValidVerdictReachesBlockThatEnteredOptimisticStoreAfterItsDescendants(t
 			}
 			close(release)
 			require.NoError(t, awaitOnBlock(t, done))
-			// The early VALID forkchoice update already settles P by the spec, so only check it without one.
-			if !validHeadBeforeReply {
-				require.True(t, store.optimisticStore.IsOptimistic(mustRoot(t, p)))
-			}
+			// A VALID forkchoice update before the NOT_VALIDATED reply of P does not settle P, as P has no recorded status yet.
+			require.True(t, store.optimisticStore.IsOptimistic(mustRoot(t, p)))
 
 			store.engine = newReturningEngine(t, execution_client.PayloadStatusValidated, nil)
 			require.NoError(t, store.OnBlock(t.Context(), v, true, true, false))

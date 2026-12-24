@@ -27,7 +27,8 @@ type OptimisticStore interface {
 	// that ValidateChain from a VALID descendant reaches the optimistic ancestors. It does nothing otherwise.
 	// It reports whether the block is new in the store.
 	AddImportedBlock(blockRoot, parentRoot common.Hash) bool
-	// ValidateChain removes a VALID block and its ancestors from the store, and keeps the blocks of other forks.
+	// ValidateChain removes a VALID block, its ancestors and the link nodes under them from the store, and keeps
+	// the optimistic blocks of other forks.
 	// The walk stops at the first block that is not in the store.
 	ValidateChain(blockRoot common.Hash)
 	InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error
