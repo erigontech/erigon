@@ -73,3 +73,71 @@ func TestArrivalValidRejectsStaleRead(t *testing.T) {
 	writeBalanceBelowReader(be.blockState.VersionMap)
 	require.False(t, be.validateNow(arrivalReader))
 }
+
+func TestValidateWithBlockerNamesHighestStaleWriter(t *testing.T) {
+	const reader = 5
+	addrs := []accounts.Address{
+		accounts.InternAddress(common.HexToAddress("0x0a")),
+		accounts.InternAddress(common.HexToAddress("0x0b")),
+	}
+	// Version{TxIndex: n} belongs to task n+1, because task 0 is the block-init system tx.
+	type read struct{ recorded, current state.Version }
+	for name, tc := range map[string]struct {
+		reads    []read
+		estimate bool
+		valid    bool
+		blocker  int
+	}{
+		"clean reads": {
+			reads: []read{{state.Version{TxIndex: 1}, state.Version{TxIndex: 1}}},
+			valid: true, blocker: reader,
+		},
+		"highest of several stale writers": {
+			reads: []read{
+				{state.Version{TxIndex: 0}, state.Version{TxIndex: 3}},
+				{state.Version{TxIndex: 0}, state.Version{TxIndex: 1}},
+			},
+			blocker: 4,
+		},
+		"dropped balance write above its replacement re-runs after tx-1": {
+			reads:   []read{{state.Version{TxIndex: 2}, state.Version{TxIndex: 0}}},
+			blocker: reader,
+		},
+		"same writer, new incarnation": {
+			reads:   []read{{state.Version{TxIndex: 1}, state.Version{TxIndex: 1, Incarnation: 1}}},
+			blocker: reader,
+		},
+		"in-flight estimate": {
+			reads:    []read{{state.Version{TxIndex: 0}, state.Version{TxIndex: 2}}},
+			estimate: true,
+			blocker:  3,
+		},
+		"same writer, back to an estimate": {
+			reads:    []read{{state.Version{TxIndex: 1}, state.Version{TxIndex: 1}}},
+			estimate: true,
+			blocker:  2,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			vm := state.NewVersionMap(nil)
+			var rs state.ReadSet
+			for i, r := range tc.reads {
+				vm.WriteBalance(addrs[i], r.current, *uint256.NewInt(2), !tc.estimate)
+				rs.SetBalance(addrs[i], state.VersionedRead[uint256.Int]{
+					ReadHeader: state.ReadHeader{Source: state.MapRead, Version: r.recorded},
+					Val:        *uint256.NewInt(1),
+				})
+			}
+			be := &blockExecutor{
+				blockState: &state.BlockState{VersionMap: vm},
+				slots:      make([]taskSlot, reader+2),
+				tasks:      []*exec.TxTask{{BlockContext: &exec.BlockContext{}, TxIndex: -1, Index: 0}},
+			}
+			be.recordReads(state.Version{TxIndex: reader}, &rs)
+
+			valid, blocker := be.validateWithBlocker(reader)
+			require.Equal(t, tc.valid, valid)
+			require.Equal(t, tc.blocker, blocker)
+		})
+	}
+}
