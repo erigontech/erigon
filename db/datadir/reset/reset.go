@@ -354,16 +354,28 @@ func (reset *Reset) caplinStoresWithData() (stores []string, errs error) {
 		reset.Dirs.CaplinLatest,
 		reset.Dirs.CaplinHistory,
 	} {
-		entries, err := os.ReadDir(store)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			errs = errors.Join(errs, err)
-			continue
-		}
-		if len(entries) > 0 {
+		hasData, err := dirHasEntries(store)
+		errs = errors.Join(errs, err)
+		if hasData {
 			stores = append(stores, store)
 		}
 	}
 	return stores, errs
+}
+
+func dirHasEntries(path string) (bool, error) {
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%s is not a directory", path)
+	}
+	entries, err := os.ReadDir(path)
+	return len(entries) > 0, err
 }
 
 func (reset *Reset) doCaplin(stores []string) error {

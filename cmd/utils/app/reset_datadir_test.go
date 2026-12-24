@@ -426,3 +426,19 @@ func TestResetCaplinRefusesUnreadableStoreBeforeRemoving(t *testing.T) {
 		require.FileExists(t, path)
 	}
 }
+
+func TestResetCaplinRefusesStoreLinkWithoutTarget(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, dir.RemoveFile(dirs.CaplinBlobs))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "unmounted"), dirs.CaplinBlobs))
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'v1.1-000000-000100-beaconblocks.seg' = '1212121212121212121212121212121212121212'\n"), 0o600))
+	snapshot := filepath.Join(dirs.SnapDomain, "v2.0-accounts.0-1.kv")
+	require.NoError(t, os.WriteFile(snapshot, []byte("local build"), 0o600))
+
+	err := newTestResetCommand().Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local", "--caplin"})
+
+	require.ErrorContains(t, err, dirs.CaplinBlobs)
+	require.FileExists(t, snapshot)
+}
