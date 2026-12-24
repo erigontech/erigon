@@ -19,6 +19,7 @@ package tracetest
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"slices"
 	"testing"
 
@@ -156,16 +157,70 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 		require.Equal(t, storage(oldVerifier, oldKey), pre[sender].Storage)
 	})
 
+	setKey := types.Frame{
+		Mode:   types.FrameSender,
+		Data:   append(append([]byte{1}, newVerifier[:]...), newKey...),
+		Limits: mdgas.MdGas{Execution: 100_000, State: 3 * params.StateGasPerStorageSet},
+	}
 	t.Run("written by set-key", func(t *testing.T) {
-		setKey := types.Frame{
-			Mode:   types.FrameSender,
-			Data:   append(append([]byte{1}, newVerifier[:]...), newKey...),
-			Limits: mdgas.MdGas{Execution: 100_000, State: 3 * params.StateGasPerStorageSet},
-		}
 		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), setKey)}
 		var diff struct{ Pre, Post prestateTrace }
 		require.NoError(t, json.Unmarshal(tracePrestate(t, keyedState(t), tx, sender, `{"diffMode":true}`), &diff))
 		require.Equal(t, storage(oldVerifier, oldKey), diff.Pre[sender].Storage)
 		require.Equal(t, storage(newVerifier, newKey), diff.Post[sender].Storage)
+	})
+
+	t.Run("third word left by an older key", func(t *testing.T) {
+		ts := keyedState(t)
+		want := storage(newVerifier, newKey)
+		third := types.FrameKeySlot(2)
+		stale := want[third.Value()]
+		require.NoError(t, ts.SetState(sender, third, *new(uint256.Int).SetBytes32(stale[:])))
+		maps.Copy(want, storage(oldVerifier, oldKey))
+		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), setKey)}
+		require.Equal(t, want, traceDelegatedTransaction(t, ts, tx, sender)[sender].Storage)
+	})
+}
+
+func TestPrestateTracerKeyedAccountThatNoFrameAuthenticates(t *testing.T) {
+	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
+	keyed := accounts.InternAddress(common.HexToAddress("0x2000"))
+	caller := accounts.InternAddress(common.HexToAddress("0x3000"))
+	defaultAccount := accounts.InternAddress(types.FrameDefaultAccount)
+	trace := func(t *testing.T, target accounts.Address) prestateTrace {
+		ts := state.New(state.NewNoopReader())
+		t.Cleanup(ts.Close)
+		require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+		require.NoError(t, ts.SetBalance(defaultAccount, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+		for addr, code := range map[accounts.Address][]byte{
+			sender: program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(),
+			keyed:  types.FrameKeyedAccountCode,
+			caller: program.New().Call(nil, keyed.Value(), 0, 0, 0, 0, 0).Bytes(),
+		} {
+			require.NoError(t, ts.SetCode(addr, code, tracing.CodeChangeUnspecified))
+		}
+		for i, word := range types.EncodeFrameAccountKey(common.HexToAddress("0x4000"), bytes.Repeat([]byte{5}, 32)) {
+			require.NoError(t, ts.SetState(keyed, types.FrameKeySlot(i), word))
+		}
+		to := target.Value()
+		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: []types.Frame{
+			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
+			{Mode: types.FrameSender, Target: &to, Limits: mdgas.MdGas{Execution: 50_000}},
+		}}
+		return traceDelegatedTransaction(t, ts, tx, sender)
+	}
+
+	t.Run("target of a SENDER frame", func(t *testing.T) {
+		pre := trace(t, keyed)
+		require.Contains(t, pre, keyed)
+		require.Empty(t, pre[keyed].Storage)
+		require.NotContains(t, pre, defaultAccount)
+	})
+
+	t.Run("called by a contract", func(t *testing.T) {
+		pre := trace(t, caller)
+		require.Contains(t, pre, keyed)
+		require.Empty(t, pre[keyed].Storage)
+		require.Contains(t, pre, defaultAccount)
 	})
 }

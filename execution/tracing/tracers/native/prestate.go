@@ -158,7 +158,6 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 			OnEnterV2:           t.OnEnterV2,
 			OnExitV2:            t.OnExitV2,
 			OnAccountRead:       t.OnAccountRead,
-			OnStorageChange:     t.OnStorageChange,
 		},
 		GetResult:         t.GetResult,
 		MarshalFastJSONTo: t.MarshalFastJSONTo,
@@ -184,42 +183,49 @@ func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 
 // Each EIP-8141 frame enters directly from the protocol. An earlier frame can
 // change which delegate supplies the code for the next frame.
-func (t *prestateTracer) OnEnterV2(depth int, typ byte, _ accounts.Address, to accounts.Address, precompile bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
+func (t *prestateTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
 	if t.frameTx == nil || depth != 1 || precompile || t.interrupt.Load() {
 		return
 	}
-	if vm.OpCode(typ) == vm.CALL || vm.OpCode(typ) == vm.STATICCALL {
+	op := vm.OpCode(typ)
+	if op != vm.CALL && op != vm.STATICCALL {
+		return
+	}
+	code, _ := t.env.TransactionState.GetCode(to)
+	keyed := bytes.Equal(code, types.FrameKeyedAccountCode)
+	if !keyed {
 		t.lookupDelegate(to)
-		t.lookupAccountKey(to)
 	}
-}
-
-// The EIP-8141 default code reads and writes an account key without executing
-// SLOAD or SSTORE, so OnOpcodeV2 does not see those slots.
-func (t *prestateTracer) lookupAccountKey(addr accounts.Address) {
-	code, _ := t.env.TransactionState.GetCode(addr)
-	if !bytes.Equal(code, types.FrameKeyedAccountCode) {
+	if !keyed && len(code) != 0 {
 		return
 	}
-	words := 2
-	first, _ := t.env.TransactionState.GetState(addr, types.FrameKeySlot(0))
-	if k := int(first.Bytes32()[length.Addr]); k >= types.FrameClaimMinLen && k <= types.FrameClaimMaxLen {
-		words = types.FrameAccountKeyWords(k)
-	}
-	for i := range words {
-		t.lookupStorage(addr, types.FrameKeySlot(i).Value())
-	}
-}
-
-func (t *prestateTracer) OnStorageChange(addr accounts.Address, slot accounts.StorageKey, prev, _ uint256.Int) {
-	if t.frameTx == nil || t.config.DisableStorage || t.interrupt.Load() {
-		return
-	}
-	if account := t.pre[addr]; account != nil {
-		if _, seen := account.Storage[slot.Value()]; !seen {
-			account.Storage[slot.Value()] = prev.Bytes32()
+	// The default code reads and writes an account key without executing SLOAD
+	// or SSTORE, so OnOpcodeV2 does not see those slots.
+	words := 0
+	switch {
+	case op == vm.STATICCALL && from == vm.FrameEntryPoint,
+		op == vm.CALL && from == to && len(input) > 0 && input[0] == vm.SetDelegateSelector:
+		words = t.accountKeyWords(to, keyed)
+	case op == vm.CALL && from == to && len(input) > 0 && input[0] == vm.SetKeySelector:
+		// Set-key charges each word of the new key as an SSTORE, which reads the slot.
+		if k := len(input) - types.FrameAccountKeyPrefix; k >= types.FrameClaimMinLen && k <= types.FrameClaimMaxLen {
+			words = max(t.accountKeyWords(to, keyed), types.FrameAccountKeyWords(k))
 		}
 	}
+	for i := range words {
+		t.lookupStorage(to, types.FrameKeySlot(i).Value())
+	}
+}
+
+func (t *prestateTracer) accountKeyWords(addr accounts.Address, keyed bool) int {
+	if !keyed {
+		return 0
+	}
+	first, _ := t.env.TransactionState.GetState(addr, types.FrameKeySlot(0))
+	if k := int(first.Bytes32()[length.Addr]); k >= types.FrameClaimMinLen && k <= types.FrameClaimMaxLen {
+		return types.FrameAccountKeyWords(k)
+	}
+	return 2
 }
 
 // OnOpcodeV2 implements the EVMLogger interface to trace a single step of VM execution.
@@ -285,7 +291,9 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction,
 		for _, frame := range frameTx.Frames {
 			target := accounts.InternAddress(frame.ResolvedTarget(frameTx.SenderAddress))
 			t.lookupAccount(target)
-			t.lookupDelegate(target)
+			if code, _ := env.TransactionState.GetCode(target); !bytes.Equal(code, types.FrameKeyedAccountCode) {
+				t.lookupDelegate(target)
+			}
 		}
 	} else if tx.IsContractDeploy() {
 		nonce, _ := env.TransactionState.GetNonce(from)
