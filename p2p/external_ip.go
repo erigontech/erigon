@@ -18,21 +18,23 @@ package p2p
 
 import (
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/p2p/nat"
 )
 
-// externalIPRefreshInterval is how often the public IP is re-resolved for NAT
-// mechanisms whose external address can change while the node runs (STUN).
 const externalIPRefreshInterval = 10 * time.Minute
+
+var carrierNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 // usableExternalIP reports whether ip can be advertised as the node's public
 // address. It rejects the non-routable values a misbehaving resolver might hand
 // back so they never reach the local node record.
 func usableExternalIP(ip net.IP) bool {
-	return ip.IsGlobalUnicast() && !ip.IsPrivate()
+	addr, ok := netip.AddrFromSlice(ip)
+	return ok && ip.IsGlobalUnicast() && !ip.IsPrivate() && !carrierNATPrefix.Contains(addr.Unmap())
 }
 
 // externalIPTracker re-resolves the external IP through a NAT mechanism and

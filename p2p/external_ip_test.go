@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -49,6 +51,15 @@ func TestUsableExternalIP(t *testing.T) {
 			t.Errorf("usableExternalIP(%v) = %v, want %v", c.ip, got, c.want)
 		}
 	}
+}
+
+func TestUsableExternalIPRejectsCarrierNAT(t *testing.T) {
+	t.Parallel()
+	require.True(t, usableExternalIP(net.ParseIP("100.63.255.255")))
+	require.False(t, usableExternalIP(net.ParseIP("100.64.0.0")))
+	require.False(t, usableExternalIP(net.ParseIP("100.127.255.255")))
+	require.False(t, usableExternalIP(net.IPv4(100, 64, 0, 1).To4()))
+	require.True(t, usableExternalIP(net.ParseIP("100.128.0.0")))
 }
 
 // fakeNAT returns a scripted sequence of ExternalIP results, repeating the last

@@ -488,8 +488,7 @@ func (srv *Server) setupLocalNode() error {
 		ip, _ := srv.NAT.ExternalIP()
 		srv.localnode.SetStaticIP(ip)
 		srv.updateLocalNodeStaticAddrCache()
-	case nat.STUN:
-		// STUN-discovered IPs can change while running, so keep re-resolving.
+	default:
 		tracker := &externalIPTracker{
 			nat: srv.NAT,
 			set: func(ip net.IP) {
@@ -501,19 +500,6 @@ func (srv *Server) setupLocalNode() error {
 		srv.loopWG.Go(func() {
 			defer dbg.LogPanic()
 			tracker.run(srv.quit, externalIPRefreshInterval)
-		})
-	default:
-		// Ask the router about the IP. This takes a while and blocks startup,
-		// do it in the background.
-		srv.loopWG.Go(func() {
-			defer dbg.LogPanic()
-			if ip, err := srv.NAT.ExternalIP(); err == nil {
-				srv.logger.Info("NAT ExternalIP resolved", "ip", ip)
-				srv.localnode.SetStaticIP(ip)
-				srv.updateLocalNodeStaticAddrCache()
-			} else {
-				srv.logger.Warn("NAT ExternalIP resolution has failed, try to pass a different --nat option", "err", err)
-			}
 		})
 	}
 	return nil

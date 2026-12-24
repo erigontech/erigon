@@ -849,6 +849,22 @@ func TestServerStartFailureWaitsForNAT(t *testing.T) {
 	require.True(t, slow.answered.Load(), "Start returned before its NAT goroutine")
 }
 
+func TestServerIgnoresPrivateNATExternalIP(t *testing.T) {
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        1,
+		MaxPendingPeers: 1,
+		NoDial:          true,
+		NoDiscovery:     true,
+		ListenAddr:      "127.0.0.1:0",
+		NAT:             &fakeNAT{results: []fakeResult{{ip: net.ParseIP("192.168.1.1")}}},
+		TmpDir:          t.TempDir(),
+	}}
+	require.NoError(t, srv.TestStart(log.New()))
+	srv.Stop()
+	require.Equal(t, "127.0.0.1", srv.localnode.Node().IP().String())
+}
+
 // DNS discovery sets DialCandidates on the protocols; nodes found through
 // the DHT must still be dialed.
 func TestServerDialsDHTNodesWithProtocolDialCandidates(t *testing.T) {
