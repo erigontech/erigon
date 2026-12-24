@@ -814,6 +814,35 @@ func (noopDownloaderClient) Download(context.Context, *downloaderproto.DownloadR
 	return nil
 }
 
+func TestLoopWarnsOnUnsupportedSnapgen(t *testing.T) {
+	for _, snapgen := range []bool{true, false} {
+		t.Run(fmt.Sprintf("snapgen=%t", snapgen), func(t *testing.T) {
+			a := &Antiquary{
+				cfg:     &clparams.BeaconChainConfig{DepositNetworkID: 42},
+				dirs:    datadir.New(t.TempDir()),
+				logger:  log.New(),
+				snapgen: snapgen,
+			}
+			var warnings []*log.Record
+			a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+				if r.Lvl == log.LvlWarn {
+					warnings = append(warnings, r)
+				}
+				return false
+			}, log.DiscardHandler()))
+
+			require.NoError(t, a.Loop())
+			if !snapgen {
+				require.Empty(t, warnings)
+				return
+			}
+			require.Len(t, warnings, 1)
+			require.Contains(t, warnings[0].Msg, "--caplin.snapgen")
+			require.Equal(t, []any{"depositNetworkID", a.cfg.DepositNetworkID}, warnings[0].Ctx)
+		})
+	}
+}
+
 func TestLoopReturnsOnContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

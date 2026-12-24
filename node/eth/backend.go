@@ -295,8 +295,10 @@ func New(
 		opt(&options)
 	}
 	dirs := stack.Config().Dirs
-	if err := antiquary.CheckPrivateMarker(dirs, config.CaplinConfig); err != nil {
-		return nil, err
+	if config.InternalCL {
+		if err := antiquary.CheckPrivateMarker(dirs, config.CaplinConfig); err != nil {
+			return nil, err
+		}
 	}
 
 	var kzgWarmupDone chan struct{}

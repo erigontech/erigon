@@ -105,7 +105,8 @@ func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-func TestNewRefusesArchiveOnPrivateMarker(t *testing.T) {
+func newPrivateMarkerStack(t *testing.T) *node.Node {
+	t.Helper()
 	dirs := datadir.Open(t.TempDir())
 	require.NoError(t, os.MkdirAll(dirs.Snap, 0o700))
 	dirs.Tmp = filepath.Join(dirs.DataDir, "file")
@@ -115,14 +116,28 @@ func TestNewRefusesArchiveOnPrivateMarker(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
 	stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: dirs}, log.New())
 	require.NoError(t, err)
-	defer stack.Close()
+	t.Cleanup(func() { stack.Close() })
+	return stack
+}
 
-	cfg := ethconfig.Config{}
+func TestNewRefusesArchiveOnPrivateMarker(t *testing.T) {
+	stack := newPrivateMarkerStack(t)
+	dirs := stack.Config().Dirs
+	cfg := ethconfig.Config{InternalCL: true}
 	cfg.CaplinConfig.ArchiveBlocks = true
-	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
 	require.ErrorContains(t, err, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
 	require.ErrorContains(t, err, "--caplin.blocks-archive")
 	require.NoDirExists(t, dirs.Chaindata)
+}
+
+func TestNewIgnoresPrivateMarkerWithExternalCL(t *testing.T) {
+	stack := newPrivateMarkerStack(t)
+	cfg := ethconfig.Config{InternalCL: false}
+	cfg.CaplinConfig.ArchiveBlocks = true
+	_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+	require.NotContains(t, err.Error(), snaptype.PrivateMarkerName)
 }
 
 func TestRemoveContents(t *testing.T) {

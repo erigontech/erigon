@@ -152,6 +152,9 @@ func (s *Antiquary) Loop() error {
 	}
 	// Skip if we don't support backfilling for the current network
 	if !clparams.SupportBackfilling(s.cfg.DepositNetworkID) {
+		if s.snapgen {
+			s.logger.Warn("[Antiquary] --caplin.snapgen has no effect on this network", "depositNetworkID", s.cfg.DepositNetworkID)
+		}
 		return nil
 	}
 	if s.downloader != nil {
@@ -612,6 +615,8 @@ func (s *Antiquary) mergeBlocks() error {
 	if s.downloader != nil {
 		onMerge = func(l []string) error { return s.downloader.Seed(s.ctx, l) }
 		onDelete = s.downloader.Delete
+	} else {
+		onMerge = func([]string) error { return dir.FsyncDir(s.dirs.Snap) }
 	}
 	if err := merger.Merge(s.ctx, &s.sn.BaseRoSnapshots, []snaptype.Type{snaptype.BeaconBlocks}, ranges[:1], s.sn.Dir(), true, onMerge, onDelete); err != nil {
 		return err
@@ -621,6 +626,10 @@ func (s *Antiquary) mergeBlocks() error {
 }
 
 func (s *Antiquary) removeBlockOverlaps() {
+	if err := dir.FsyncDir(s.dirs.Snap); err != nil {
+		s.logger.Warn("[Antiquary] Failed to sync snapshot folder before removing block overlaps", "err", err)
+		return
+	}
 	var onDelete func(l []string) error
 	if s.downloader != nil {
 		onDelete = func(l []string) error { return s.downloader.Delete(s.ctx, l) }
