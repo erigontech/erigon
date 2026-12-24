@@ -134,6 +134,8 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 		"DOMAIN_BUILDER_DEPOSIT":                `"0x0e000000"`,
 		"DOMAIN_PROPOSER_PREFERENCES":           `"0x0d000000"`,
 		"DOMAIN_PTC_ATTESTER":                   `"0x0c000000"`,
+		"CORE_SIZE":                             `"7168"`,
+		"ORBIT_SIZE":                            `"1024"`,
 	}
 	keys := make([]string, 0, len(expected))
 	for key := range expected {
@@ -205,6 +207,8 @@ func TestGetSpecUsesResolvedPresetSizes(t *testing.T) {
 	require.JSONEq(t, `"196932"`, string(spec["MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE"]))
 	require.Equal(t, uint64(131536), gossip.MaxUncompressedSize(gossip.TopicNameAttesterSlashing, &config, &network))
 	require.Equal(t, uint64(1462), gossip.MaxUncompressedSize(gossip.TopicNameBeaconAggregateAndProof, &config, &network))
+	require.JSONEq(t, `"7168"`, string(spec["CORE_SIZE"]))
+	require.JSONEq(t, `"1024"`, string(spec["ORBIT_SIZE"]))
 }
 
 func TestGetSpecUsesUncappedPresetSizes(t *testing.T) {
@@ -222,11 +226,13 @@ func TestGetSpecUsesUncappedPresetSizes(t *testing.T) {
 
 func TestGetSpecDerivesUpdateTimeout(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("PRESET_BASE: minimal\n"), 0o644))
+	require.NoError(t, os.WriteFile(path, []byte("PRESET_BASE: minimal\nCORE_SIZE: 40\nORBIT_SIZE: 16\n"), 0o644))
 	config, network, err := clparams.CustomConfig(path)
 	require.NoError(t, err)
 	spec := specData(t, &config, &network)
 	require.JSONEq(t, `"64"`, string(spec["UPDATE_TIMEOUT"]))
+	require.JSONEq(t, `"40"`, string(spec["CORE_SIZE"]))
+	require.JSONEq(t, `"16"`, string(spec["ORBIT_SIZE"]))
 }
 
 func TestNamedNetworkRuntimeConfigDefaults(t *testing.T) {
