@@ -2250,7 +2250,7 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 	require.NoError(t, err)
 	decompressed, err := bls.NewSignatureFromBytes(key.Sign([]byte("decompressed by the verifier")).Bytes())
 	require.NoError(t, err)
-	blsVerifyMultipleSignatures = func(sigs, _, _ [][]byte) (bool, []bls.Signature, error) {
+	blsVerifyMultipleSignatures = func(sigs, _, _ [][]byte, _ []bls.PublicKey) (bool, []bls.Signature, error) {
 		verified := make([]bls.Signature, len(sigs))
 		for i := range verified {
 			verified[i] = *decompressed

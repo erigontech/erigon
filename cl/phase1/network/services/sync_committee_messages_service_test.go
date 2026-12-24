@@ -422,9 +422,9 @@ func TestSyncCommitteesRejectsSignatureOutsideG2BeforeThePool(t *testing.T) {
 		realVerify := blsVerifyMultipleSignatures
 		firstBatch := make(chan [][]byte, 1)
 		var recordFirstBatch sync.Once
-		blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, []bls.Signature, error) {
+		blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte, validatedKeys []bls.PublicKey) (bool, []bls.Signature, error) {
 			recordFirstBatch.Do(func() { firstBatch <- slices.Clone(signatures) })
-			return realVerify(signatures, signRoots, pks)
+			return realVerify(signatures, signRoots, pks, validatedKeys)
 		}
 
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

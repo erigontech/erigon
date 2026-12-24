@@ -364,6 +364,8 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 		localValidators, false, nil,
 	)
 	require.NoError(t, err)
+	// The fixtures do not include EIP-8560.
+	forkStore.AcceptAttesterSlashings()
 	forkStore.SetSynced(true)
 	forkStore.InitPeerDas(peerDas)
 

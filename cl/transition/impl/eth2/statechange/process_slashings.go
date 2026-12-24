@@ -24,7 +24,7 @@ import (
 )
 
 func ProcessSlashings(s abstract.BeaconState) error {
-	return processSlashings(s, nil)
+	return processSlashings(s, epochCandidates(s))
 }
 
 func processSlashings(s abstract.BeaconState, candidates validatorBitmap) error {

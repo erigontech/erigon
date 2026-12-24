@@ -49,17 +49,16 @@ func TestCaplinEngineStartup(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
-			args := []string{"caplin", "--datadir=" + dir, "--engine.api", "--custom-config=unused", "--engine.api.host=http://["}
+			args := []string{"caplin", "--datadir=" + dir, "--engine.api", "--engine.api.host=http://["}
 			if test.secret != "" {
 				path := filepath.Join(dir, "jwt.hex")
 				require.NoError(t, os.WriteFile(path, []byte(test.secret), 0o600))
 				args = append(args, "--engine.api.jwtsecret="+path)
 			}
 			data, verbosity := utils.DataDirFlag, logging.LogVerbosityFlag
-			engine, host := caplinflags.RunEngineAPI, caplinflags.EngineApiHostFlag
-			jwt, config := caplinflags.JwtSecret, caplinflags.CustomConfig
+			engine, host, jwt := caplinflags.RunEngineAPI, caplinflags.EngineApiHostFlag, caplinflags.JwtSecret
 			cmd := &cli.Command{
-				Flags:  []cli.Flag{&data, &verbosity, &engine, &host, &jwt, &config},
+				Flags:  []cli.Flag{&data, &verbosity, &engine, &host, &jwt},
 				Action: runCaplinNode,
 			}
 			require.ErrorContains(t, cmd.Run(t.Context(), args), test.want)

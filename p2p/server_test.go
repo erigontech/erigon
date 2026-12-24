@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/mclock"
+	"github.com/erigontech/erigon/p2p/discover"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
 	"github.com/erigontech/erigon/p2p/rlpx"
@@ -846,6 +847,77 @@ func TestServerStartFailureWaitsForNAT(t *testing.T) {
 	}}
 	require.ErrorContains(t, srv.TestStart(log.New()), "bad bootstrap node")
 	require.True(t, slow.answered.Load(), "Start returned before its NAT goroutine")
+}
+
+// DNS discovery sets DialCandidates on the protocols; nodes found through
+// the DHT must still be dialed.
+func TestServerDialsDHTNodesWithProtocolDialCandidates(t *testing.T) {
+	for _, v5 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v5=%v", v5), func(t *testing.T) {
+			logger := log.New()
+
+			l, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx
+			require.NoError(t, err)
+			target := l.(*net.TCPListener)
+			t.Cleanup(func() { target.Close() })
+
+			db, err := enode.OpenDBEx(context.Background(), "", t.TempDir(), logger)
+			require.NoError(t, err)
+			t.Cleanup(db.Close)
+			key := newkey()
+			ln := enode.NewLocalNode(db, key)
+			ln.SetStaticIP(net.IPv4(127, 0, 0, 1))
+			ln.Set(enr.TCP(target.Addr().(*net.TCPAddr).Port))
+			ln.Set(enr.WithEntry("test", uint(1)))
+			udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			ln.SetFallbackUDP(udp.LocalAddr().(*net.UDPAddr).Port)
+			discCfg := discover.Config{PrivateKey: key, Log: logger}
+			if v5 {
+				disc, err := discover.ListenV5(t.Context(), udp, ln, discCfg)
+				require.NoError(t, err)
+				t.Cleanup(disc.Close)
+			} else {
+				disc, err := discover.ListenV4(udp, ln, discCfg)
+				require.NoError(t, err)
+				t.Cleanup(disc.Close)
+			}
+
+			srv := &Server{Config: Config{
+				PrivateKey:       newkey(),
+				MaxPeers:         10,
+				MaxPendingPeers:  10,
+				DiscoveryV4:      !v5,
+				DiscoveryV5:      v5,
+				BootstrapNodes:   []*enode.Node{ln.Node()},
+				BootstrapNodesV5: []*enode.Node{ln.Node()},
+				ListenAddr:       "127.0.0.1:0",
+				TmpDir:           t.TempDir(),
+				Protocols:        []Protocol{{Name: "test", DialCandidates: enode.IterNodes(nil)}},
+			}}
+			require.NoError(t, srv.TestStart(logger))
+			t.Cleanup(srv.Stop)
+
+			require.NoError(t, target.SetDeadline(time.Now().Add(10*time.Second)))
+			conn, err := target.Accept()
+			require.NoError(t, err, "the DHT node was not dialed")
+			conn.Close()
+		})
+	}
+}
+
+func TestServerHasProtocolEntry(t *testing.T) {
+	srv := &Server{Config: Config{Protocols: []Protocol{{Name: "test"}}}}
+	nodeWith := func(e enr.Entry) *enode.Node {
+		var r enr.Record
+		r.Set(e)
+		require.NoError(t, enode.SignV4(&r, newkey()))
+		n, err := enode.New(enode.ValidSchemes, &r)
+		require.NoError(t, err)
+		return n
+	}
+	require.True(t, srv.hasProtocolEntry(nodeWith(enr.WithEntry("test", uint(1)))))
+	require.False(t, srv.hasProtocolEntry(nodeWith(enr.WithEntry("eth2", uint(1)))))
 }
 
 // When a node is listed more than once in StaticNodes, dials and inbound connections use the first entry.
