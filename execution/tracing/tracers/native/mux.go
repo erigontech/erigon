@@ -78,6 +78,7 @@ func (t *muxTracer) tracer() *tracers.Tracer {
 			OnGasChangeV2:       t.OnGasChangeV2,
 			OnAccountAccess:     t.OnAccountAccess,
 			OnAccountRead:       t.OnAccountRead,
+			OnStorageRead:       t.OnStorageRead,
 			OnBalanceChange:     t.OnBalanceChange,
 			OnNonceChangeV2:     t.OnNonceChangeV2,
 			OnCodeChangeV2:      t.OnCodeChangeV2,
@@ -156,6 +157,14 @@ func (t *muxTracer) OnAccountRead(addr accounts.Address) {
 		}
 		if child.OnAccountRead != nil {
 			child.OnAccountRead(addr)
+		}
+	}
+}
+
+func (t *muxTracer) OnStorageRead(addr accounts.Address, slot accounts.StorageKey) {
+	for _, child := range t.tracers {
+		if child.Hooks != nil && child.OnStorageRead != nil {
+			child.OnStorageRead(addr, slot)
 		}
 	}
 }

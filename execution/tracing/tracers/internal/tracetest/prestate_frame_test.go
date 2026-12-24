@@ -51,12 +51,17 @@ func traceDelegatedTransaction(t *testing.T, ts *state.TransactionState, tx type
 
 func tracePrestate(t *testing.T, ts *state.TransactionState, tx types.Transaction, sender accounts.Address, tracerConfig string, frameFails bool) json.RawMessage {
 	t.Helper()
+	return traceTransaction(t, ts, tx, sender, "prestateTracer", tracerConfig, frameFails)
+}
+
+func traceTransaction(t *testing.T, ts *state.TransactionState, tx types.Transaction, sender accounts.Address, tracerName, tracerConfig string, frameFails bool) json.RawMessage {
+	t.Helper()
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = new(uint64)
 	block := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000}
 	msg, err := tx.AsMessage(*types.MakeSigner(config, block.BlockNumber, block.Time), &block.BaseFee, block.Rules(config))
 	require.NoError(t, err)
-	tracer, err := tracers.New("prestateTracer", new(tracers.Context), json.RawMessage(tracerConfig))
+	tracer, err := tracers.New(tracerName, new(tracers.Context), json.RawMessage(tracerConfig))
 	require.NoError(t, err)
 	ts.SetHooks(tracer.Hooks)
 	evm := vm.NewEVM(block, protocol.NewEVMTxContext(msg), ts, config, vm.Config{NoBaseFee: true, Tracer: tracer.Hooks})
@@ -157,6 +162,13 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 		require.Equal(t, storage(oldVerifier, oldKey), pre[sender].Storage)
 	})
 
+	t.Run("read by a VERIFY frame under the mux tracer", func(t *testing.T) {
+		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: frames}
+		var mux struct{ PrestateTracer prestateTrace }
+		require.NoError(t, json.Unmarshal(traceTransaction(t, keyedState(t), tx, sender, "muxTracer", `{"prestateTracer":{}}`, false), &mux))
+		require.Equal(t, storage(oldVerifier, oldKey), mux.PrestateTracer[sender].Storage)
+	})
+
 	setKey := types.Frame{
 		Mode:   types.FrameSender,
 		Data:   append(append([]byte{1}, newVerifier[:]...), newKey...),
@@ -236,11 +248,21 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 		setDelegate := func(data ...byte) types.Frame {
 			return types.Frame{Mode: types.FrameSender, Data: data, Limits: mdgas.MdGas{Execution: 50_000}}
 		}
+		toWallet := setDelegate(append(make([]byte, 19), 0x70, 0)...)
+		unpayable := func(frame types.Frame) types.Frame {
+			frame.Value = *uint256.NewInt(1_000_000_000_000_000_000)
+			return frame
+		}
+		noAccessGas := toWallet
+		noAccessGas.Limits.Execution = 50
 		for name, body := range map[string][]types.Frame{
-			"set-key skipped with its atomic batch":      {batch, setKey},
-			"set-delegate with data of the wrong length": {setDelegate(0, 1)},
-			"set-delegate to the zero address":           {setDelegate(make([]byte, 21)...)},
-			"set-delegate to the default account":        {setDelegate(append([]byte{0}, types.FrameDefaultAccount[:]...)...)},
+			"set-key skipped with its atomic batch":          {batch, setKey},
+			"set-delegate with data of the wrong length":     {setDelegate(0, 1)},
+			"set-delegate to the zero address":               {setDelegate(make([]byte, 21)...)},
+			"set-delegate to the default account":            {setDelegate(append([]byte{0}, types.FrameDefaultAccount[:]...)...)},
+			"set-delegate with a value the sender lacks":     {unpayable(toWallet)},
+			"set-key with a value the sender lacks":          {unpayable(setKey)},
+			"set-delegate without gas for the target access": {noAccessGas},
 		} {
 			t.Run(name, func(t *testing.T) {
 				ts := walletState(t)
@@ -255,12 +277,51 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 		}
 	})
 
+	t.Run("set-key runs out of gas", func(t *testing.T) {
+		outOfGas := func(execution uint64) types.Frame {
+			frame := setKey
+			frame.Limits.Execution = execution
+			return frame
+		}
+		const entry, warmRead, coldRead = 100, params.WarmStorageReadCostEIP2929, params.ColdStorageAccessCostEIP8038
+		t.Run("at the first word it writes", func(t *testing.T) {
+			tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), outOfGas(entry+2*warmRead+100))}
+			var pre prestateTrace
+			require.NoError(t, json.Unmarshal(tracePrestate(t, keyedState(t), tx, sender, "{}", true), &pre))
+			require.Equal(t, storage(oldVerifier, oldKey), pre[sender].Storage)
+		})
+		t.Run("at the third word it writes", func(t *testing.T) {
+			tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), outOfGas(entry+4*warmRead+5_000))}
+			var pre prestateTrace
+			require.NoError(t, json.Unmarshal(tracePrestate(t, keyedState(t), tx, sender, "{}", true), &pre))
+			require.Equal(t, storage(oldVerifier, oldKey), pre[sender].Storage)
+		})
+		t.Run("at the second word of the current key", func(t *testing.T) {
+			tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: []types.Frame{frames[2], becomeKeyed, outOfGas(entry + coldRead + 50)}}
+			var pre prestateTrace
+			require.NoError(t, json.Unmarshal(tracePrestate(t, walletState(t), tx, sender, "{}", true), &pre))
+			first := types.FrameKeySlot(0).Value()
+			require.Equal(t, map[common.Hash]common.Hash{first: storage(oldVerifier, oldKey)[first]}, pre[sender].Storage)
+		})
+	})
+
+	t.Run("set-key data in a frame that the entry point sends to itself", func(t *testing.T) {
+		entryPoint := vm.FrameEntryPoint.Value()
+		toEntryPoint := types.Frame{Mode: types.FrameDefault, Target: &entryPoint, Data: setKey.Data, Limits: mdgas.MdGas{Execution: 50_000}}
+		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), toEntryPoint)}
+		ts := keyedState(t)
+		require.NoError(t, ts.SetBalance(vm.FrameEntryPoint, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+		pre := traceDelegatedTransaction(t, ts, tx, sender)
+		require.Contains(t, pre, vm.FrameEntryPoint)
+		require.Empty(t, pre[vm.FrameEntryPoint].Storage)
+	})
+
 	t.Run("set-key reverts after an earlier set-key loaded the third word", func(t *testing.T) {
 		oldKeyAgain := setKey
 		oldKeyAgain.Data = append(append([]byte{1}, oldVerifier[:]...), oldKey...)
-		unproven := setKey
-		unproven.Data = append(append([]byte{1}, newVerifier[:]...), bytes.Repeat([]byte{9}, 64)...)
-		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), setKey, oldKeyAgain, unproven)}
+		keyWithoutProof := setKey
+		keyWithoutProof.Data = append(append([]byte{1}, newVerifier[:]...), bytes.Repeat([]byte{9}, 64)...)
+		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), setKey, oldKeyAgain, keyWithoutProof)}
 		want := storage(oldVerifier, oldKey)
 		want[types.FrameKeySlot(2).Value()] = common.Hash{}
 		var pre prestateTrace

@@ -22,7 +22,6 @@ package native
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -34,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
@@ -121,11 +119,6 @@ type prestateTracer struct {
 	frameTx   *types.FrameTransaction
 	interrupt atomic.Bool           // Atomic flag to signal execution interruption
 	reason    atomic.Pointer[error] // Reason for the interruption, populated by Stop
-	// Key slots that the frame in progress added to the prestate, for the key
-	// the account holds and for the new key of a set-key frame.
-	keyAccount      accounts.Address
-	currentKeySlots []common.Hash
-	newKeySlots     []common.Hash
 }
 
 type prestateTracerConfig struct {
@@ -164,6 +157,7 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 			OnEnterV2:           t.OnEnterV2,
 			OnExitV2:            t.OnExitV2,
 			OnAccountRead:       t.OnAccountRead,
+			OnStorageRead:       t.OnStorageRead,
 		},
 		GetResult:         t.GetResult,
 		MarshalFastJSONTo: t.MarshalFastJSONTo,
@@ -174,18 +168,6 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 // Capture the journaled status after call and atomic batch rollbacks.
 // Finalization can clear these markers before OnTxEnd runs.
 func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
-	// A skipped frame does not run, and a set-key frame that reverts stops at a
-	// check before it touches any slot of the new key.
-	if depth == 1 {
-		skipped := errors.Is(err, vm.ErrFrameSkipped)
-		if skipped {
-			t.unlistKeySlots(t.currentKeySlots)
-		}
-		if skipped || errors.Is(err, vm.ErrExecutionReverted) {
-			t.unlistKeySlots(t.newKeySlots)
-		}
-		t.currentKeySlots, t.newKeySlots = t.currentKeySlots[:0], t.newKeySlots[:0]
-	}
 	if depth != 0 || !t.config.DiffMode {
 		return
 	}
@@ -201,7 +183,7 @@ func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 
 // Each EIP-8141 frame enters directly from the protocol. An earlier frame can
 // change which delegate supplies the code for the next frame.
-func (t *prestateTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
+func (t *prestateTracer) OnEnterV2(depth int, typ byte, _ accounts.Address, to accounts.Address, precompile bool, _ []byte, _ mdgas.MdGas, _ uint256.Int, _ []byte) {
 	if t.frameTx == nil || depth != 1 || precompile || t.interrupt.Load() {
 		return
 	}
@@ -209,61 +191,10 @@ func (t *prestateTracer) OnEnterV2(depth int, typ byte, from accounts.Address, t
 	if op != vm.CALL && op != vm.STATICCALL {
 		return
 	}
-	code, _ := t.env.TransactionState.GetCode(to)
-	keyed := bytes.Equal(code, types.FrameKeyedAccountCode)
-	if !keyed {
+	// A frame at a keyed account loads nothing from its delegate.
+	if code, _ := t.env.TransactionState.GetCode(to); !bytes.Equal(code, types.FrameKeyedAccountCode) {
 		t.lookupDelegate(to)
 	}
-	if !keyed && len(code) != 0 {
-		return
-	}
-	// The default code reads and writes an account key without executing SLOAD
-	// or SSTORE, so OnOpcodeV2 does not see those slots.
-	read, written := 0, 0
-	switch {
-	case op == vm.STATICCALL && from == vm.FrameEntryPoint:
-		read = t.accountKeyWords(to, keyed)
-	case op != vm.CALL || from != to || len(input) == 0:
-	case input[0] == vm.SetDelegateSelector:
-		if _, ok := vm.SetDelegateTarget(input); ok {
-			read = t.accountKeyWords(to, keyed)
-		}
-	case input[0] == vm.SetKeySelector:
-		// Set-key charges each word of the new key as an SSTORE, which reads the slot.
-		if k := len(input) - types.FrameAccountKeyPrefix; k >= types.FrameClaimMinLen && k <= types.FrameClaimMaxLen {
-			read, written = t.accountKeyWords(to, keyed), types.FrameAccountKeyWords(k)
-		}
-	}
-	t.keyAccount = to
-	for i := range max(read, written) {
-		slot := types.FrameKeySlot(i).Value()
-		if _, listed := t.pre[to].Storage[slot]; listed {
-			continue
-		}
-		if i < read {
-			t.currentKeySlots = append(t.currentKeySlots, slot)
-		} else {
-			t.newKeySlots = append(t.newKeySlots, slot)
-		}
-		t.lookupStorage(to, slot)
-	}
-}
-
-func (t *prestateTracer) unlistKeySlots(slots []common.Hash) {
-	for _, slot := range slots {
-		delete(t.pre[t.keyAccount].Storage, slot)
-	}
-}
-
-func (t *prestateTracer) accountKeyWords(addr accounts.Address, keyed bool) int {
-	if !keyed {
-		return 0
-	}
-	first, _ := t.env.TransactionState.GetState(addr, types.FrameKeySlot(0))
-	if k := int(first.Bytes32()[length.Addr]); k >= types.FrameClaimMinLen && k <= types.FrameClaimMaxLen {
-		return types.FrameAccountKeyWords(k)
-	}
-	return 2
 }
 
 // OnOpcodeV2 implements the EVMLogger interface to trace a single step of VM execution.
@@ -316,6 +247,13 @@ func (t *prestateTracer) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cos
 func (t *prestateTracer) OnAccountRead(addr accounts.Address) {
 	if !t.interrupt.Load() {
 		t.lookupAccount(addr)
+	}
+}
+
+func (t *prestateTracer) OnStorageRead(addr accounts.Address, slot accounts.StorageKey) {
+	if !t.interrupt.Load() {
+		t.lookupAccount(addr)
+		t.lookupStorage(addr, slot.Value())
 	}
 }
 

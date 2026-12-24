@@ -37,8 +37,8 @@ import (
 var FrameEntryPoint = accounts.InternAddress(common.HexToAddress("0xaa"))
 
 const (
-	SetDelegateSelector = 0x00
-	SetKeySelector      = 0x01
+	setDelegateSelector = 0x00
+	setKeySelector      = 0x01
 )
 
 var ErrFrameContext = errors.New("opcode requires a frame transaction")
@@ -240,11 +240,11 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			}
 			return nil, gas.Execution, err
 		}
-		if frame.Mode == types.FrameSender && caller == target && defaultCode && len(frame.Data) > 0 && frame.Data[0] <= SetKeySelector {
+		if frame.Mode == types.FrameSender && caller == target && defaultCode && len(frame.Data) > 0 && frame.Data[0] <= setKeySelector {
 			entered = true
 			evm.captureBegin(0, CALL, caller, target, false, frame.Data, gas, frame.Value, nil)
 			operation := evm.setFrameDelegate
-			if frame.Data[0] == SetKeySelector {
+			if frame.Data[0] == setKeySelector {
 				operation = evm.setFrameKey
 			}
 			left, err := operation(target, keyed, frame.Data, gas.Execution)
@@ -318,6 +318,7 @@ func (evm *EVM) frameSload(account accounts.Address, slot accounts.StorageKey, g
 		return uint256.Int{}, ErrOutOfGas
 	}
 	*gas -= cost
+	evm.traceStorageRead(account, slot)
 	value, err := ts.GetState(account, slot)
 	if err != nil {
 		return uint256.Int{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
@@ -325,19 +326,12 @@ func (evm *EVM) frameSload(account accounts.Address, slot accounts.StorageKey, g
 	return value, nil
 }
 
-// SetDelegateTarget returns the delegate that set-delegate data names. It
-// reports false for data that set-delegate rejects before it loads the account key.
-func SetDelegateTarget(data []byte) (common.Address, bool) {
+func (evm *EVM) setFrameDelegate(sender accounts.Address, keyed bool, data []byte, gas uint64) (uint64, error) {
 	if len(data) != 1+length.Addr {
-		return common.Address{}, false
+		return gas, ErrExecutionReverted
 	}
 	delegate := common.Address(data[1:])
-	return delegate, delegate != (common.Address{}) && delegate != types.FrameDefaultAccount
-}
-
-func (evm *EVM) setFrameDelegate(sender accounts.Address, keyed bool, data []byte, gas uint64) (uint64, error) {
-	delegate, ok := SetDelegateTarget(data)
-	if !ok {
+	if delegate == (common.Address{}) || delegate == types.FrameDefaultAccount {
 		return gas, ErrExecutionReverted
 	}
 	// Moving to a wallet permanently disables the sender's current key. Even with
@@ -425,10 +419,17 @@ func (evm *EVM) frameSstore(account accounts.Address, slot accounts.StorageKey, 
 		return ErrOutOfGas
 	}
 	*gas = scope.gas
+	evm.traceStorageRead(account, slot)
 	if err := evm.intraBlockState.SetState(account, slot, value); err != nil {
 		return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 	}
 	return nil
+}
+
+func (evm *EVM) traceStorageRead(account accounts.Address, slot accounts.StorageKey) {
+	if tracer := evm.config.Tracer; tracer != nil && tracer.OnStorageRead != nil {
+		tracer.OnStorageRead(account, slot)
+	}
 }
 
 func (evm *EVM) chargeFrameAccess(addr accounts.Address, gas *mdgas.MdGas) bool {
