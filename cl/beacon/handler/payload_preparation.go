@@ -1057,6 +1057,9 @@ func (a *ApiHandler) executionPayloadSourceForGloasPath(
 			fallbackCause: err,
 		}
 	}
+	if baseState.Version().IsHezeLineage() && !requests.Version().IsHezeLineage() {
+		requests = requests.ToHeze()
+	}
 	return executionPayloadSource{
 		head:                    parentBid.BlockHash,
 		parentExecutionRequests: requests,

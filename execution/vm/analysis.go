@@ -63,7 +63,12 @@ func markJumpdestsTail(code []byte, bits bitvec, pc int) bitvec {
 // A set bit means the byte is a valid jump destination.
 type bitvec []uint64
 
-// isJumpdest checks if the position is a valid jump destination.
+// isJumpdest treats positions outside the bitmap as unset. A speculative frame
+// can see bytecode longer than the cached bitmap covers.
 func (bits bitvec) isJumpdest(pos uint64) bool {
-	return ((bits[pos/64] >> (pos % 64)) & 1) != 0
+	word := pos / 64
+	if word >= uint64(len(bits)) {
+		return false
+	}
+	return (bits[word]>>(pos%64))&1 != 0
 }

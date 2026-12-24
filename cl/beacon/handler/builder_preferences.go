@@ -30,7 +30,6 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 )
 
@@ -42,9 +41,9 @@ const (
 )
 
 func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter, r *http.Request) {
-	version, err := clparams.StringToClVersion(r.Header.Get("Eth-Consensus-Version"))
-	if err != nil || version != clparams.GloasVersion {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("the Gloas Eth-Consensus-Version header is required")).WriteTo(w)
+	version, err := gloasOrLaterVersionHeader(r)
+	if err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 	if a.builderClient == nil {
@@ -63,9 +62,10 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 		beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, err).WriteTo(w)
 		return
 	}
+	reader := limitedRequestBody(w, r, maxBuilderPreferencesRequestSize)
 	switch contentType {
 	case "application/json":
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBuilderPreferencesRequestSize))
+		decoder := json.NewDecoder(reader)
 		token, err := decoder.Token()
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
@@ -111,12 +111,12 @@ func (a *ApiHandler) PostEthV1ValidatorBuilderPreferences(w http.ResponseWriter,
 			return
 		}
 	case "application/octet-stream":
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBuilderPreferencesRequestSize))
+		body, err := io.ReadAll(reader)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
-		if err := entries.DecodeSSZStrictStructural(body, int(clparams.GloasVersion)); err != nil {
+		if err := entries.DecodeSSZStrictStructural(body, int(version)); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}

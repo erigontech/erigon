@@ -50,10 +50,6 @@ type fastConfirmationTracker struct {
 	attempted          bool
 	balances           map[solid.Checkpoint]*fcrBalances
 	anchorVotingSource solid.Checkpoint
-
-	// The store lock protects pending votes and the slot whose tick has applied them.
-	voteSlot     uint64
-	pendingVotes map[uint64]map[uint64]LatestMessage
 }
 
 func (f *ForkChoiceStore) GetExecutionFinalityHashes(head, finalizedFallback, safeFallback common.Hash) (common.Hash, common.Hash) {
@@ -94,8 +90,6 @@ func (f *ForkChoiceStore) EnableFastConfirmation(anchorVotingSource solid.Checkp
 		rule:               newFastConfirmation(f.FinalizedCheckpoint()),
 		changed:            make(chan struct{}, 1),
 		anchorVotingSource: anchorVotingSource,
-		voteSlot:           f.Slot(),
-		pendingVotes:       make(map[uint64]map[uint64]LatestMessage),
 	}
 }
 
@@ -264,7 +258,7 @@ func (f *ForkChoiceStore) fastConfirmationView(slot uint64) (*fcrView, error) {
 	epoch := slot / f.beaconCfg.SlotsPerEpoch
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	if f.Slot() != slot || f.fastConfirmation.voteSlot != slot || f.headHash != head.Root {
+	if f.Slot() != slot || f.slotStartsRunThrough != slot || f.headHash != head.Root {
 		return nil, errFastConfirmationSnapshotChanged
 	}
 	if headSlot/f.beaconCfg.SlotsPerEpoch+1 < epoch {
@@ -335,13 +329,21 @@ func (f *ForkChoiceStore) fastConfirmationView(slot uint64) (*fcrView, error) {
 	for _, root := range []common.Hash{head.Root, v.finalized.Root, rule.confirmedRoot, rule.currentSlotHead, rule.previousSlotHead, rule.currentObserved.Root, rule.previousObserved.Root, rule.greatestUnrealized.Root} {
 		addChain(root)
 	}
-	f.latestMessages.mu.RLock()
-	defer f.latestMessages.mu.RUnlock()
+	store := f.latestMessages
+	store.mu.RLock()
+	defer store.mu.RUnlock()
 	if f.hasEquivocator {
 		v.equivocating = slices.Clone(f.equivocatingIndicies)
 	}
-	v.votes = make([]fcrVote, len(f.latestMessages.latestMessages))
-	for i, message := range f.latestMessages.latestMessages {
+	v.votes = make([]fcrVote, len(store.messages))
+	for i := range v.votes {
+		var message LatestMessage
+		if c := &store.messages[i]; c.slotAndPayload&messagePresentBit != 0 {
+			message.Root, message.Epoch = c.Root, uint64(c.Epoch)
+			message.Slot, message.PayloadPresent = uint64(c.slotAndPayload)&maxCompactSlot, c.slotAndPayload&payloadPresentBit != 0
+		} else {
+			message = store.overflow[i]
+		}
 		var vote fcrVote
 		if message.Root != (common.Hash{}) && message.Slot < slot {
 			vote.root, vote.epoch, vote.status = message.Root, message.Epoch, cltypes.PayloadStatusPending

@@ -1494,7 +1494,7 @@ func TestSSZRESTNewPayloadBlobValidation(t *testing.T) {
 				cfg.BogotaTime = common.NewUint64(0)
 				version, fork = clparams.GloasVersion, "amsterdam"
 				txs[0] = &types.FrameTransaction{
-					ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: common.Address{0x01},
+					ChainID: *cfg.ChainID, SenderAddress: common.Address{0x01},
 					Frames:              []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 21_000}}},
 					BlobVersionedHashes: []common.Hash{tc.blobHash},
 				}
@@ -1812,7 +1812,7 @@ func TestEncodeBuiltPayloadIgnoresExecutionRequestsBeforeElectra(t *testing.T) {
 
 func TestSSZRESTGetPayload(t *testing.T) {
 	const payloadID uint64 = 0x0102030405060708
-	request := make(hexutil.Bytes, 1+types.WithdrawalRequestDataLen)
+	request := make(hexutil.Bytes, 1+solid.SizeWithdrawalRequest)
 	request[0], request[1] = types.WithdrawalRequestType, 0x42
 	block := minimalPayloadBlock(1, types.FlatRequests{{Type: request[0], RequestData: request[1:]}})
 	blockValue := uint256.NewInt(112233)

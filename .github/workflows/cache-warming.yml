@@ -36,6 +36,11 @@ jobs:
   tests:
     uses: ./.github/workflows/test-all-erigon.yml
 
+  unwind:
+    uses: ./.github/workflows/test-unwind.yml
+    with:
+      cache-warming-only: true
+
   race-tests:
     uses: ./.github/workflows/test-all-erigon-race.yml
 
@@ -44,6 +49,9 @@ jobs:
 
   lint:
     uses: ./.github/workflows/lint.yml
+
+  cl-crypto-pq:
+    uses: ./.github/workflows/test-cl-crypto-pq.yml
 
   bench:
     uses: ./.github/workflows/test-bench.yml

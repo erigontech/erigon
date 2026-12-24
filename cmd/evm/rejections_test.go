@@ -119,10 +119,10 @@ func TestRunnersReportRejections(t *testing.T) {
 				expectPayload1Invalid("")(fixture)
 				payload := fixture["engineNewPayloads"].([]any)[1].(map[string]any)
 				delete(payload, "validationError")
-				payload["errorCode"] = "-32602"
+				payload["errorCode"] = "-38005"
 				payload["newPayloadVersion"] = "4"
 			})
-		}, 1, "-32602: unexpected slotNumber before engine_newPayloadV5", false},
+		}, 1, "-38005: Unsupported fork", false},
 		// A null payload decodes to no fields, so the rejection has no hash.
 		{"engine payload that is null", "enginetest", func(t *testing.T) string {
 			return writeEditedFixture(t, engineFixture, func(fixture map[string]any) {

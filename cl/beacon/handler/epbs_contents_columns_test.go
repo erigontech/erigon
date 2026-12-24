@@ -235,6 +235,7 @@ func newEnvelopeContentsFixture(t *testing.T, slot uint64, blobCount int) *envel
 		nil,
 		nil,
 		nil,
+		nil,
 	)
 	cfg.GloasForkEpoch = 0
 	if slot == 0 {
@@ -507,6 +508,7 @@ func TestPostEnvelopeContentsPublishesColumnsBeforeFirstWrite(t *testing.T) {
 			require.Less(t, publishes[len(publishes)-1], writes[0], "every column must be published before the first write")
 			f.requireAllColumns("written", f.succeededIndices(eventColumnWrite))
 			require.Equal(t, int(cfg.NumberOfColumns), f.newColumnEvents())
+			require.Contains(t, f.forkchoice.GossipExecutionPayloadGasLimitMap, f.signedEnvelope.Message.Payload.BlockHash)
 		})
 	}
 }
@@ -752,6 +754,7 @@ func TestPostEnvelopeContentsRejectsInvalidProofBeforePublishing(t *testing.T) {
 
 	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 	f.requireNoEvents()
+	require.Empty(t, f.forkchoice.GossipExecutionPayloadGasLimitMap)
 	requireNotCached(t, f.handler, f.blobs...)
 }
 

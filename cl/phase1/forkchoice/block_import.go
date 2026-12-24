@@ -17,6 +17,8 @@
 package forkchoice
 
 import (
+	"bytes"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -32,7 +34,7 @@ type preparedAttestingIndices struct {
 }
 
 type preparedPostState struct {
-	randaoMixes         solid.HashVectorSSZ
+	randaoMixes         []byte
 	randaoDelta         randaoDelta
 	participationEpoch  uint64
 	participation       *solid.ParticipationBitList
@@ -69,8 +71,7 @@ func preparePostState(postState *state.CachingBeaconState, block *cltypes.Beacon
 	}
 	postState.ProposerLookahead().CopyTo(prepared.proposerLookahead)
 	if postState.Slot()%cfg.SlotsPerEpoch == 0 {
-		prepared.randaoMixes = solid.NewHashVector(int(cfg.EpochsPerHistoricalVector))
-		postState.RandaoMixes().CopyTo(prepared.randaoMixes)
+		prepared.randaoMixes = bytes.Clone(postState.RandaoMixes().Bytes())
 	} else {
 		prepared.randaoDelta = randaoDelta{
 			epoch: state.Epoch(postState),

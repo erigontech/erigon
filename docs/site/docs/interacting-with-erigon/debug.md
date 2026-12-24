@@ -44,7 +44,7 @@ The `debug` namespace is intended for debugging and development purposes, not fo
 
 ## Conventions
 
-* **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (always block 0), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
+* **Block selectors.** Where a method takes a block number or tag, the tags are `"earliest"` (the lowest block the node keeps: block 0 unless blocks are pruned), `"latest"`, `"safe"`, `"finalized"`, `"latestExecuted"` and `"pending"`. Where it also takes a hash, an EIP-1898 object (`{"blockHash": …}` or `{"blockNumber": …}`) is accepted too. The `debug_trace*` methods reject `"pending"` with `-32602`.
 * **Integers.** Parameters described as `Integer` are JSON numbers, for example `1`. A hex string such as `"0x1"` is rejected.
 * **Pruned history.** A request that needs blocks, receipts or state history outside the retention window fails with `4444` and the message `Pruned history unavailable: old data not available due to pruning: … available from block N`.
 
@@ -362,12 +362,15 @@ Each `structLogs` entry has `pc`, `op`, `gas`, `gasCost` and `depth` (JSON numbe
 | `callTracer` | `onlyTopCall`, `withLog`, `includePrecompiles` (default `true`) |
 | `flatCallTracer` | `convertParityErrors`, `includePrecompiles` |
 | `prestateTracer` | `diffMode`, `disableCode`, `disableStorage`, `includeEmpty` |
+| `erc7562Tracer` | `ignoredOpcodes`, `withLog` |
 | `4byteTracer`, `noopTracer` | none |
 | `muxTracer` | an object that maps tracer names to their configuration |
 
 JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTracer`, `unigramTracer`, and the legacy versions `callTracerLegacy`, `prestateTracerLegacy`, `4byteTracerLegacy` and `noopTracerLegacy`.
 
 `callTracer` frames omit `value` on `STATICCALL`, `to` on a failed `CREATE` or `CREATE2`, and `output` when it is empty. A reverted frame keeps the revert data in `output` and, when it can be decoded, the reason in `revertReason`. With `withLog`, logs of a failed frame and of its descendants are dropped. Each log has an `index` that is the log's index **within the block**, matching `eth_getLogs` and the receipts, in `debug_traceTransaction` and `debug_traceBlockByNumber`/`ByHash`; `debug_traceCall` counts from `0x0`, and `debug_traceCallMany` counts within each bundle. The root frame reports the transaction gas limit as `gas` and the receipt gas as `gasUsed`.
+
+`erc7562Tracer` returns a call tree like `callTracer`, where each frame also lists the opcodes it ran, the storage slots and transient slots it accessed and the code sizes it looked up, for the ERC-7562 validation rules; the root frame lists the `KECCAK256` preimages of the whole transaction. `ignoredOpcodes` replaces the default list of opcodes left out of `usedOpcodes`. A trace past 64 MiB fails with `trace exceeds the size limit`.
 
 #### Errors
 
@@ -546,7 +549,7 @@ With `--witness.cache.blocks`, `debug_subscribe("executionWitnesses")` pushes th
 
 ### debug\_intermediateRoots
 
-Returns the state root after each transaction of a canonical block. Every root includes the block's initial system calls (EIP-4788 and EIP-2935); withdrawals and requests processed after the last transaction are not included. The node needs commitment history, so start it with:
+Returns the state root after each transaction of a canonical block. Every root includes the block's initial system calls (EIP-4788 and EIP-2935); withdrawals and requests processed after the last transaction are not included. The node needs commitment history, so sync it with:
 
 ```bash
 --prune.include-commitment-history

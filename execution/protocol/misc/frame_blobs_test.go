@@ -26,6 +26,8 @@ import (
 
 func TestFrameBlobHashes(t *testing.T) {
 	hashes := []common.Hash{{1, 2}}
-	txs := []types.Transaction{&types.FrameTransaction{NonceKeys: nil, Frames: []types.Frame{{}}, BlobVersionedHashes: hashes}}
-	require.NoError(t, ValidateBlobs(1, hashes, txs))
+	txs := []types.Transaction{&types.FrameTransaction{Frames: []types.Frame{{}}, BlobVersionedHashes: hashes}}
+	hashErr, blockErr := validateBlobs(1, nil, hashes, txs)
+	require.NoError(t, hashErr)
+	require.NoError(t, blockErr)
 }

@@ -19,7 +19,6 @@ package handler
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
@@ -71,13 +70,11 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
-	req := []string{}
-	// read the entire body
-	jsonBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxValidatorListRequestSize))
+	jsonBytes, err := readChunked(limitedRequestBody(w, r, maxValidatorListRequestSize))
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	// parse json body request
+	req := []string{}
 	if len(jsonBytes) > 0 {
 		if err := json.Unmarshal(jsonBytes, &req); err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)

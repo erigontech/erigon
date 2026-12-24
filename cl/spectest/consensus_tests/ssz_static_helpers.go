@@ -5,6 +5,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
+	"github.com/erigontech/erigon/cl/spectest/spectest"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
@@ -255,4 +256,47 @@ func (g *partialDataColumnGroupID) DecodeSSZ(buf []byte, version int) error {
 
 func (g *partialDataColumnGroupID) HashSSZ() ([32]byte, error) {
 	return merkle_tree.HashTreeRoot(g.schema()...)
+}
+
+// The wrappers below hash with the progressive root that Gloas uses for the
+// wrapped field type.
+
+type progressiveBitList struct{ *solid.BitList }
+
+func (b progressiveBitList) Clone() clonable.Clonable {
+	return progressiveBitList{b.BitList.Clone().(*solid.BitList)}
+}
+
+func (b progressiveBitList) HashSSZ() ([32]byte, error) { return b.HashSSZProgressive() }
+
+type progressiveUint64List struct{ *solid.RawUint64List }
+
+func (l progressiveUint64List) Clone() clonable.Clonable {
+	return progressiveUint64List{solid.NewRawUint64List(l.Cap(), nil)}
+}
+
+func (l progressiveUint64List) HashSSZ() ([32]byte, error) { return l.HashSSZProgressive() }
+
+type progressiveTransactions struct{ *solid.TransactionsSSZ }
+
+func (t progressiveTransactions) Clone() clonable.Clonable {
+	return progressiveTransactions{t.TransactionsSSZ.Clone().(*solid.TransactionsSSZ)}
+}
+
+func (t progressiveTransactions) HashSSZ() ([32]byte, error) { return t.HashSSZProgressive() }
+
+func gloasBody(cfg *clparams.BeaconChainConfig) *cltypes.BeaconBody {
+	return cltypes.NewBeaconBody(cfg, clparams.GloasVersion)
+}
+
+func gloasListSSZStatic[T unmarshalerMarshalerHashable](newList func(*clparams.BeaconChainConfig) T) spectest.Handler {
+	return sszStaticTestNewObjectByFunc(func(clparams.StateVersion) T {
+		return newList(&clparams.MainnetBeaconConfig)
+	}, runAfterVersion(clparams.GloasVersion))
+}
+
+func hezeListSSZStatic[T unmarshalerMarshalerHashable](newList func(*clparams.BeaconChainConfig) T) spectest.Handler {
+	return sszStaticTestNewObjectByFunc(func(clparams.StateVersion) T {
+		return newList(&clparams.MainnetBeaconConfig)
+	}, runAfterVersion(clparams.HezeVersion))
 }

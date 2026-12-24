@@ -230,9 +230,13 @@ func checkAndSetCommitmentHistoryFlag(tx kv.RwTx, dirs datadir.Dirs, cfg *ethcon
 		return nil
 	}
 	if cfg.KeepExecutionProofs != isCommitmentHistoryEnabled {
+		distanceHint := ""
+		if !isCommitmentHistoryEnabled {
+			distanceHint = " and without --prune.commitment-history.distance"
+		}
 		return fmt.Errorf(
-			"flag '--prune.experimental.include-commitment-history' mismatch: db: %v; config: %v. please restart Erigon '--prune.experimental.include-commitment-history=%v' or delete the chaindata folder: %s",
-			isCommitmentHistoryEnabled, cfg.KeepExecutionProofs, cfg.KeepExecutionProofs, dirs.Chaindata,
+			"flag '--prune.include-commitment-history' mismatch: db: %v; config: %v. restart Erigon with --prune.include-commitment-history=%v%s or delete the chaindata folder: %s",
+			isCommitmentHistoryEnabled, cfg.KeepExecutionProofs, isCommitmentHistoryEnabled, distanceHint, dirs.Chaindata,
 		)
 	}
 	if err := rawdb.WriteDBCommitmentHistoryEnabled(tx, cfg.KeepExecutionProofs); err != nil {
@@ -275,6 +279,16 @@ func New(
 	tracer *tracers.Tracer,
 	opts ...NewOption,
 ) (*Ethereum, error) {
+	caplinConfig := config.CaplinConfig
+	var devnetBeacon *clparams.BeaconChainConfig
+	if config.InternalCL && caplinConfig.IsDevnet() {
+		var err error
+		devnetBeacon, _, err = caplinConfig.LoadDevnetConfig()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	options := newOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -325,7 +339,7 @@ func New(
 			return err
 		}
 
-		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, config.CaplinConfig.BlobsArchiveFromSlot); err != nil {
+		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, caplinConfig.BlobsArchiveFromSlot); err != nil {
 			return err
 		}
 
@@ -614,7 +628,7 @@ func New(
 		backend.sentryProvider.ExecutionP2PPeerPenalizer,
 		backend.sentryProvider.ExecutionP2PPeerTracker,
 	)
-	bbd := execp2p.NewBackwardBlockDownloader(logger, executionFetcher, backend.sentryProvider.ExecutionP2PPeerTracker, tmpdir, execp2p.WithBALFetcher(balFetcher), execp2p.WithBlockDownloadConfig(config.Sync.BlockDownload))
+	bbd := execp2p.NewBackwardBlockDownloader(logger, executionFetcher, backend.sentryProvider.ExecutionP2PPeerTracker, tmpdir, execp2p.WithBALFetcher(balFetcher, chainConfig), execp2p.WithBlockDownloadConfig(config.Sync.BlockDownload))
 
 	// MultiClient is the late-binding half of the Sentry Provider — it needs
 	// construction above.
@@ -667,6 +681,7 @@ func New(
 			blockBuilderNotifyNewTxns,
 			logger,
 			direct.NewEthBackendClientDirect(backend.ethBackendRPC),
+			txpool.WithSenderCache(backend.readAheader.SenderCache()),
 		)
 		if err != nil {
 			return nil, err
@@ -916,7 +931,7 @@ func New(
 			config.Sync,
 			bbd,
 		),
-		config.InternalCL && !config.CaplinConfig.EnableEngineAPI, // If the chain supports the engine API, then we should not make the server fail.
+		config.InternalCL && !caplinConfig.EnableEngineAPI, // If the chain supports the engine API, then we should not make the server fail.
 		config.InternalCL, // Suppress "no CL" warning when any embedded CL is active.
 		config.Builder.EnabledPOS,
 		true, /* consuming */
@@ -927,10 +942,10 @@ func New(
 	)
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
-	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || config.CaplinConfig.IsDevnet()) {
-		config.CaplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
-		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
-		if config.CaplinConfig.EnableEngineAPI {
+	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet()) {
+		caplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
+		caplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
+		if caplinConfig.EnableEngineAPI {
 			executionEngine, err = executionclient.NewExecutionClientEngineLocal(
 				engineBackendRPC,
 				chainreader.NewChainReaderEth1(chainConfig, backend.execModule, config.FcuTimeout),
@@ -944,7 +959,7 @@ func New(
 		}
 		go func() {
 			eth1Getter := getters.NewExecutionSnapshotReader(ctx, blockReader, backend.chainDB)
-			if err := caplin1.RunCaplinService(ctx, executionEngine, config.CaplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
+			if err := caplin1.RunCaplinService(ctx, executionEngine, caplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					logger.Error("could not start caplin", "err", err)
 				}
@@ -952,24 +967,18 @@ func New(
 			ctxCancel()
 		}()
 		// Start embedded dev validator if configured.
-		if config.CaplinConfig.DevValidatorSeed != "" {
+		if caplinConfig.DevValidatorSeed != "" {
 			go func() {
-				beaconAddr := config.CaplinConfig.BeaconAPIRouter.Address
+				beaconAddr := caplinConfig.BeaconAPIRouter.Address
 				if beaconAddr == "" {
 					beaconAddr = "127.0.0.1:5555"
 				}
 				beaconURL := fmt.Sprintf("http://%s", beaconAddr)
-				validatorCount := config.CaplinConfig.DevValidatorCount
+				validatorCount := caplinConfig.DevValidatorCount
 				if validatorCount == 0 {
 					validatorCount = 64
 				}
-				// Load the beacon config from the custom config path.
-				beaconCfg, _, err := clparams.CustomConfig(config.CaplinConfig.CustomConfigPath)
-				if err != nil {
-					logger.Error("[dev-validator] failed to load beacon config", "err", err)
-					return
-				}
-				svc, err := devvalidator.NewService(beaconURL, config.CaplinConfig.DevValidatorSeed, validatorCount, &beaconCfg, logger)
+				svc, err := devvalidator.NewService(beaconURL, caplinConfig.DevValidatorSeed, validatorCount, devnetBeacon, logger)
 				if err != nil {
 					logger.Error("[dev-validator] failed to create service", "err", err)
 					return
@@ -1049,7 +1058,7 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 		} else {
 			enableWitnessCache, headCaptureMode = jsonrpc.WitnessCacheMode(httpRpcCfg.WitnessCacheBlocks, commitmentHistory, httpRpcCfg.WitnessCacheHeadCapture)
 			if !enableWitnessCache {
-				s.logger.Warn("[witness-cache] --witness.cache.blocks set but commitment history is disabled and --witness.cache.head-capture is off; cache disabled (restart with --prune.experimental.include-commitment-history or --witness.cache.head-capture)")
+				s.logger.Warn("[witness-cache] --witness.cache.blocks set but commitment history is disabled and --witness.cache.head-capture is off; cache disabled (restart with --witness.cache.head-capture, or sync a new datadir with --prune.include-commitment-history)")
 			}
 		}
 	}
@@ -1093,7 +1102,14 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 		})
 	}
 
+	// Clients take the open RPC port as a sign that the Engine API is ready too.
+	engineListening := make(chan struct{})
 	s.bgComponentsEg.Go(func() error {
+		select {
+		case <-engineListening:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		err := rpcdaemoncli.StartRpcServer(ctx, &httpRpcCfg, s.apiList, s.logger)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			s.logger.Error("cli.StartRpcServer error", "err", err)
@@ -1103,7 +1119,7 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 
 	s.bgComponentsEg.Go(func() error {
 		defer s.logger.Debug("[EngineServer] goroutine terminated")
-		err := s.engineBackendRPC.Start(ctx, &httpRpcCfg, s.chainDB, s.blockReader, s.rpcFilters, s.rpcDaemonStateCache, s.engine, s.ethRpcClient, s.miningRpcClient, s.notifications.Events)
+		err := s.engineBackendRPC.Start(ctx, &httpRpcCfg, s.chainDB, s.blockReader, s.rpcFilters, s.rpcDaemonStateCache, s.engine, s.ethRpcClient, s.miningRpcClient, s.notifications.Events, engineListening)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			s.logger.Error("[EngineServer] background goroutine failed", "err", err)
 		}

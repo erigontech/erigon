@@ -18,6 +18,7 @@ package auratests
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"strings"
 	"testing"
@@ -54,13 +55,30 @@ import (
 // Check that the first block of Gnosis Chain, which doesn't have any transactions,
 // does not change the state root.
 func TestEmptyBlock(t *testing.T) {
-	require := require.New(t)
 	genesis := chainspec.GnosisGenesisBlock()
+	genesis.Config.TerminalTotalDifficultyPassed = false
+	require.NoError(t, insertFirstBlock(t, genesis))
+}
+
+// A block whose reward contract call fails is rejected as a bad block.
+func TestRewardContractFailureRejectsBlock(t *testing.T) {
+	genesis := chainspec.GnosisGenesisBlock()
+	config, auraConfig := *genesis.Config, *genesis.Config.Aura
+	auraConfig.BlockRewardContractTransition = new(uint64(1))
+	config.Aura, config.TerminalTotalDifficultyPassed = &auraConfig, false
+	genesis.Config = &config
+	genesis.Alloc[*auraConfig.BlockRewardContractAddress] = types.GenesisAccount{Code: common.FromHex("0x60006000fd"), Balance: new(big.Int)}
+	err := insertFirstBlock(t, genesis)
+	require.ErrorContains(t, err, "code: BadBlock")
+	require.ErrorContains(t, err, "block reward contract: execution reverted")
+}
+
+// insertFirstBlock inserts an empty block 1 on top of the genesis.
+func insertFirstBlock(t *testing.T, genesis *types.Genesis) error {
+	require := require.New(t)
 	genesisBlock, ts, err := genesiswrite.GenesisToBlock(genesis)
 	require.NoError(err)
 	defer ts.Close()
-
-	genesis.Config.TerminalTotalDifficultyPassed = false
 
 	chainConfig := genesis.Config
 	auraDB := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
@@ -91,8 +109,7 @@ func TestEmptyBlock(t *testing.T) {
 	blocks[0] = block
 
 	chain := &blockgen.ChainPack{Headers: headers, Blocks: blocks, Receipts: receipts, TopBlock: block}
-	err = m.InsertChain(chain)
-	require.NoError(err)
+	return m.InsertChain(chain)
 }
 
 func TestAuRaSkipGasLimit(t *testing.T) {
@@ -141,6 +158,16 @@ func TestAuRaSkipGasLimit(t *testing.T) {
 	invalidPreMergeHeader := validPreMergeHeader
 	invalidPreMergeHeader.GasLimit = 12_123456 // a different, wrong gasLimit
 	require.Error(m.Engine.Initialize(chainConfig, &blockgen.FakeChainReader{}, invalidPreMergeHeader, nil, syscallCustom, nil, nil))
+
+	// A contract that fails or returns undecodable output sets no limit, so any gas limit passes.
+	failing := func(accounts.Address, []byte, *state.TransactionState, *types.Header, bool) ([]byte, error) {
+		return nil, errors.New("execution reverted")
+	}
+	require.NoError(m.Engine.Initialize(chainConfig, &blockgen.FakeChainReader{}, invalidPreMergeHeader, nil, failing, nil, nil))
+	undecodable := func(accounts.Address, []byte, *state.TransactionState, *types.Header, bool) ([]byte, error) {
+		return []byte{1}, nil
+	}
+	require.NoError(m.Engine.Initialize(chainConfig, &blockgen.FakeChainReader{}, invalidPreMergeHeader, nil, undecodable, nil, nil))
 
 	invalidPostMergeHeader := invalidPreMergeHeader
 	invalidPostMergeHeader.Difficulty.Clear() // zero difficulty detected as PoS

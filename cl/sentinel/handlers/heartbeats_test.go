@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,10 +38,12 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	peerdasstatemock "github.com/erigontech/erigon/cl/das/state/mock_services"
+	"github.com/erigontech/erigon/cl/p2p"
 	forkchoicemock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/sentinel/handshake"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -373,6 +376,26 @@ func TestMetadataV1(t *testing.T) {
 
 func newStatusTestStream(t *testing.T, protocolID protocol.ID) (network.Stream, *cltypes.Status) {
 	t.Helper()
+	ethClock := getEthClock(t)
+	forkDigest, err := ethClock.CurrentForkDigest()
+	require.NoError(t, err)
+	status := statusTestBase()
+	status.ForkDigest = forkDigest
+	return newStatusTestServer(t, ethClock)(protocolID), status
+}
+
+func statusTestBase() *cltypes.Status {
+	return &cltypes.Status{
+		FinalizedRoot:  common.Hash{1, 2, 4},
+		HeadRoot:       common.Hash{1, 2, 4},
+		FinalizedEpoch: 1,
+		HeadSlot:       1,
+	}
+}
+
+// newStatusTestServer serves status requests with the fork digest of ethClock and returns a stream opener for it.
+func newStatusTestServer(t *testing.T, ethClock eth_clock.EthereumClock) func(protocol.ID) network.Stream {
+	t.Helper()
 	ctx := t.Context()
 
 	host, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -397,20 +420,12 @@ func newStatusTestStream(t *testing.T, protocolID protocol.ID) (network.Stream, 
 	peerDasStateReader.EXPECT().GetRealCgc().Return(uint64(0)).AnyTimes()
 	peerDasStateReader.EXPECT().GetAdvertisedCgc().Return(uint64(0)).AnyTimes()
 
-	ethClock := getEthClock(t)
 	hs := handshake.New(ctx, ethClock, &clparams.MainnetBeaconConfig, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-	}), peerDasStateReader)
-	forkDigest, err := ethClock.CurrentForkDigest()
-	require.NoError(t, err)
-	status := &cltypes.Status{
-		ForkDigest:     forkDigest,
-		FinalizedRoot:  common.Hash{1, 2, 4},
-		HeadRoot:       common.Hash{1, 2, 4},
-		FinalizedEpoch: 1,
-		HeadSlot:       1,
-	}
-	hs.SetStatus(status)
+	}), peerDasStateReader, p2p.NewPeerHeads(host.Network()))
+	stale := statusTestBase()
+	stale.ForkDigest = common.Bytes4{9, 9, 9, 9}
+	hs.SetStatus(stale)
 	nc := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	_, beaconCfg := clparams.GetConfigsByNetwork(1)
 	c := NewConsensusHandlers(
@@ -426,9 +441,33 @@ func newStatusTestStream(t *testing.T, protocolID protocol.ID) (network.Stream, 
 	)
 	c.Start()
 
-	stream, err := host1.NewStream(ctx, host.ID(), protocolID)
-	require.NoError(t, err)
-	return stream, status
+	return func(protocolID protocol.ID) network.Stream {
+		stream, err := host1.NewStream(ctx, host.ID(), protocolID)
+		require.NoError(t, err)
+		return stream
+	}
+}
+
+func TestStatusReplyFollowsTheForkDigestOfTheClock(t *testing.T) {
+	var epoch atomic.Uint64
+	digests := []common.Bytes4{{1, 1, 1, 1}, {2, 2, 2, 2}}
+	ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	ethClock.EXPECT().GetCurrentEpoch().DoAndReturn(epoch.Load).AnyTimes()
+	ethClock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(e uint64) (common.Bytes4, error) {
+		return digests[e], nil
+	}).AnyTimes()
+	openStream := newStatusTestServer(t, ethClock)
+
+	for e, digest := range digests {
+		epoch.Store(uint64(e))
+		stream := openStream(protocol.ID(communication.StatusProtocolV1))
+		require.NoError(t, ssz_snappy.EncodeAndWrite(stream, statusTestBase()))
+		require.NoError(t, stream.CloseWrite())
+		requireResponseCode(t, stream, byte(SuccessfulResponsePrefix))
+		reply := &cltypes.Status{}
+		require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(stream, reply, clparams.Phase0Version))
+		require.Equal(t, [4]byte(digest), [4]byte(reply.ForkDigest))
+	}
 }
 
 func TestStatus(t *testing.T) {

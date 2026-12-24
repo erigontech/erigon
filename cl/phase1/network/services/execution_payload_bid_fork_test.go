@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -105,7 +106,11 @@ func TestExecutionPayloadBidServiceAcceptsBidAcrossGloasHezeBoundary(t *testing.
 			decoded, err := service.DecodeGossipMessage("", encoded, topicVersion)
 			require.NoError(t, err)
 
+			events := make(chan *beaconevents.EventStream, 1)
+			subscription := service.emitters.Operation().Subscribe(events)
+			defer subscription.Unsubscribe()
 			require.NoError(t, service.ProcessMessage(t.Context(), nil, decoded))
+			require.Equal(t, &beaconevents.VersionedSignedExecutionPayloadBid{Version: topicVersion.String(), Data: decoded}, (<-events).Data)
 			stored, found := epbsPool.GetHighestBid(pool.HighestBidKey{Slot: tt.bidSlot, ParentBlockHash: msg.Message.ParentBlockHash, ParentBlockRoot: msg.Message.ParentBlockRoot})
 			require.True(t, found)
 			require.Equal(t, uint64(1000), stored.Message.Value)

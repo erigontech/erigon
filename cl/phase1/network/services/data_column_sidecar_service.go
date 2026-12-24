@@ -34,13 +34,15 @@ const (
 	// maxPendingGloasSidecars caps the number of sidecars queued for later processing
 	maxPendingGloasSidecars = 4096
 	// maxPendingGloasVerificationsPerPass bounds the KZG work of one retry pass: the columns of one mainnet block.
-	maxPendingGloasVerificationsPerPass = 128
+	// It equals the relay burst limit, so the relay queue can hold the relays of a whole pass.
+	maxPendingGloasVerificationsPerPass = gossipmgr.RelayQueueSize
 )
 
 var (
 	errGloasSidecarBlockUnavailable = fmt.Errorf("%w: data column sidecar block unavailable", ErrIgnore)
 	errInvalidGloasSidecar          = errors.New("data column sidecar proven invalid against its block")
 	errGloasVerificationBudget      = errors.New("pending data column sidecar verification budget exhausted")
+	errGloasSidecarWrite            = fmt.Errorf("%w: failed to write data column sidecar", ErrIgnore)
 
 	verifyDataColumnSidecarInclusionProof           = das.VerifyDataColumnSidecarInclusionProof
 	verifyDataColumnSidecarKZGProofs                = das.VerifyDataColumnSidecarKZGProofs
@@ -120,6 +122,10 @@ type dataColumnSidecarService struct {
 	// verificationsLeft and bannedInPass are only used by the queue's processing goroutine.
 	verificationsLeft int
 	bannedInPass      map[peer.ID]struct{}
+	relayDeadlines    map[common.Hash]time.Time
+	relaysLeft        int
+	// writeFailed holds the queued sidecars that passed validation but were not written.
+	writeFailed map[common.Hash]struct{}
 }
 
 // seenSidecarKey is used for Fulu (pre-GLOAS) seen tracking
@@ -208,7 +214,9 @@ func NewDataColumnSidecarService(
 			limit: pendingGloasSidecarQuota(cfg),
 			used:  make(map[pendingSidecarSource]int),
 		},
-		bannedInPass: make(map[peer.ID]struct{}),
+		bannedInPass:   make(map[peer.ID]struct{}),
+		relayDeadlines: make(map[common.Hash]time.Time),
+		writeFailed:    make(map[common.Hash]struct{}),
 	}
 	s.expectedProposer = newExpectedProposers(ctx, cfg, forkChoice, syncDataManager).get
 	s.pendingGloasSidecars = s.newPendingGloasSidecarQueue(ctx)
@@ -233,9 +241,13 @@ func (s *dataColumnSidecarService) newPendingGloasSidecarQueue(ctx context.Conte
 			q.beforePass = func() {
 				s.verificationsLeft = maxPendingGloasVerificationsPerPass
 				clear(s.bannedInPass)
+				s.relaysLeft = gossipmgr.RelayQueueSize
 			}
-			q.onRemoved = func(_ common.Hash, pending pendingGloasSidecar) {
-				if pending.source.known() {
+			q.onRemoved = func(root common.Hash, pending pendingGloasSidecar) {
+				delete(s.writeFailed, root)
+				if _, waiting := s.relayDeadlines[root]; waiting {
+					delete(s.relayDeadlines, root)
+				} else if pending.source.known() {
 					s.pendingQuota.release(pending.source)
 				}
 			}
@@ -442,14 +454,20 @@ func (s *dataColumnSidecarService) storeFuluSidecar(seenKey seenSidecarKey, bloc
 // the blobs.
 func (s *dataColumnSidecarService) shouldStore(slot uint64, blockRoot common.Hash, index uint64) (bool, error) {
 	peerDas := s.forkChoice.GetPeerDas()
+	inCustody, err := isCustodyColumn(peerDas, index)
+	if err != nil || inCustody {
+		return inCustody, err
+	}
+	return peerDas.IsArchivedMode() && !peerDas.IsColumnOverHalf(slot, blockRoot) && !peerDas.IsBlobAlreadyRecovered(blockRoot), nil
+}
+
+func isCustodyColumn(peerDas das.PeerDas, index uint64) (bool, error) {
 	myCustodyColumns, err := peerDas.StateReader().GetMyCustodyColumns()
 	if err != nil {
 		return false, fmt.Errorf("%w: failed to get my custody columns: %w", ErrIgnore, err)
 	}
-	if _, inCustody := myCustodyColumns[index]; inCustody {
-		return true, nil
-	}
-	return peerDas.IsArchivedMode() && !peerDas.IsColumnOverHalf(slot, blockRoot) && !peerDas.IsBlobAlreadyRecovered(blockRoot), nil
+	_, inCustody := myCustodyColumns[index]
+	return inCustody, nil
 }
 
 // PublishColumns marks each sidecar of one block as seen and publishes it on its subnet, unless the sidecar was seen
@@ -564,11 +582,6 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 		return ErrIgnore
 	}
 
-	store, err := s.shouldStore(slot, blockRoot, msg.Index)
-	if err != nil {
-		return err
-	}
-
 	// [IGNORE] A valid block for the sidecar's slot has been seen.
 	// Only checks recent blocks in forkChoice memory - older blocks don't need sidecar validation.
 	block, ok, notImportable := s.lookupBlock(slot, blockRoot)
@@ -577,8 +590,18 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 		if s.forkChoice.IsBlockInvalid(blockRoot) {
 			return fmt.Errorf("%w: block %v failed validation", errInvalidGloasSidecar, blockRoot)
 		}
-		if !store || notImportable {
+		if notImportable {
 			return ErrIgnore
+		}
+		// The block root is not authenticated yet, so this must not read storage for it.
+		if peerDas := s.forkChoice.GetPeerDas(); !peerDas.IsArchivedMode() {
+			inCustody, err := isCustodyColumn(peerDas, msg.Index)
+			if err != nil {
+				return err
+			}
+			if !inCustody {
+				return ErrIgnore
+			}
 		}
 		return errGloasSidecarBlockUnavailable
 	}
@@ -618,8 +641,19 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 		return fmt.Errorf("%w: invalid kzg proofs for data column sidecar", errInvalidGloasSidecar)
 	}
 
+	return s.storeGloasSidecar(ctx, msg)
+}
+
+// storeGloasSidecar claims a validated sidecar as seen, then writes it, or only emits its event if the node does not
+// store the column.
+func (s *dataColumnSidecarService) storeGloasSidecar(ctx context.Context, msg *cltypes.DataColumnSidecar) error {
+	slot, blockRoot := msg.Slot, msg.BeaconBlockRoot
+	store, err := s.shouldStore(slot, blockRoot, msg.Index)
+	if err != nil {
+		return err
+	}
 	// Another writer may have claimed the key during validation.
-	release, claimed := s.seenGloas.claim(seenKey)
+	release, claimed := s.seenGloas.claim(seenGloasSidecarKey{beaconBlockRoot: blockRoot, index: msg.Index})
 	if !claimed {
 		return ErrIgnore
 	}
@@ -635,7 +669,7 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 		}
 	}()
 	if err := s.columnSidecarStorage.WriteColumnSidecars(ctx, blockRoot, int64(msg.Index), msg); err != nil {
-		return fmt.Errorf("%w: failed to write data column sidecar: %w", ErrIgnore, err)
+		return fmt.Errorf("%w: %w", errGloasSidecarWrite, err)
 	}
 	written = true
 
@@ -741,9 +775,12 @@ func (s *dataColumnSidecarService) scheduleSidecarForLaterProcessing(ctx context
 
 func (s *dataColumnSidecarService) tryProcessPendingGloasSidecar(
 	ctx context.Context,
-	_ common.Hash,
+	root common.Hash,
 	pending pendingGloasSidecar,
 ) pendingJobDecision {
+	if _, waiting := s.relayDeadlines[root]; waiting {
+		return s.tryRelayDeferredSidecar(root, pending)
+	}
 	sidecar := pending.sidecar
 	if _, ok, notImportable := s.lookupBlock(sidecar.Slot, sidecar.BeaconBlockRoot); !ok && !s.forkChoice.IsBlockInvalid(sidecar.BeaconBlockRoot) {
 		if notImportable {
@@ -753,8 +790,22 @@ func (s *dataColumnSidecarService) tryProcessPendingGloasSidecar(
 		}
 		return pendingJobKeep
 	}
-	// Subnet validation already ran before queue admission.
-	if err := s.processGloasMessage(ctx, nil, sidecar, true); err != nil {
+	var err error
+	if _, validated := s.writeFailed[root]; validated {
+		// The verification budget does not limit these writes, so the relay capacity must.
+		if s.relaysLeft <= len(s.relayDeadlines) {
+			return pendingJobKeep
+		}
+		err = s.storeGloasSidecar(ctx, sidecar)
+	} else {
+		// Subnet validation already ran before queue admission.
+		err = s.processGloasMessage(ctx, nil, sidecar, true)
+	}
+	if err != nil {
+		if errors.Is(err, errGloasSidecarWrite) {
+			s.writeFailed[root] = struct{}{}
+			return pendingJobKeep
+		}
 		if errors.Is(err, errGloasSidecarBlockUnavailable) || errors.Is(err, errGloasVerificationBudget) {
 			return pendingJobKeep
 		}
@@ -775,23 +826,46 @@ func (s *dataColumnSidecarService) tryProcessPendingGloasSidecar(
 	}
 	log.Debug("[dataColumnSidecarService] successfully processed pending GLOAS sidecar",
 		"slot", sidecar.Slot, "blockRoot", sidecar.BeaconBlockRoot.String(), "index", sidecar.Index)
-	s.relayDeferredSidecar(sidecar)
-	return pendingJobRemove
+	return s.tryRelayDeferredSidecar(root, pending)
+}
+
+func (s *dataColumnSidecarService) tryRelayDeferredSidecar(root common.Hash, pending pendingGloasSidecar) pendingJobDecision {
+	deadline, waiting := s.relayDeadlines[root]
+	if !waiting {
+		deadline = time.Now().Add(pendingGloasSidecarExpiry)
+	}
+	if s.relaysLeft > 0 {
+		s.relaysLeft--
+		if !errors.Is(s.relayDeferredSidecar(pending.sidecar, deadline), gossipmgr.ErrPublishQueueFull) {
+			return pendingJobRemove
+		}
+		s.relaysLeft = 0
+	}
+	if !waiting {
+		if len(s.relayDeadlines) >= gossipmgr.RelayQueueSize {
+			return pendingJobRemove
+		}
+		s.relayDeadlines[root] = deadline
+		if pending.source.known() {
+			s.pendingQuota.release(pending.source)
+		}
+	}
+	return pendingJobKeep
 }
 
 // relayDeferredSidecar publishes a sidecar that gossip validation ignored for its missing block and that then
 // validated. Gossipsub did not forward the first copy, so the node publishes it itself.
-func (s *dataColumnSidecarService) relayDeferredSidecar(sidecar *cltypes.DataColumnSidecar) {
+func (s *dataColumnSidecarService) relayDeferredSidecar(sidecar *cltypes.DataColumnSidecar, deadline time.Time) error {
 	encoded, err := sidecar.EncodeSSZ(nil)
 	if err != nil {
 		log.Debug("[dataColumnSidecarService] failed to encode a pending GLOAS sidecar for relay", "slot", sidecar.Slot, "index", sidecar.Index, "err", err)
-		return
+		return err
 	}
 	forkDigest, err := s.ethClock.ComputeForkDigest(sidecar.Slot / s.cfg.SlotsPerEpoch)
 	if err != nil {
 		log.Debug("[dataColumnSidecarService] failed to compute the fork digest of a pending GLOAS sidecar", "slot", sidecar.Slot, "index", sidecar.Index, "err", err)
-		return
+		return err
 	}
-	_ = s.gossipManager.PublishBackgroundToForkDigest(forkDigest, gossip.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
-		encoded, time.Time{}, "slot", sidecar.Slot, "index", sidecar.Index)
+	return s.gossipManager.RelayBackground(forkDigest, gossip.TopicNameDataColumnSidecar(computeSubnetForDataColumnSidecar(sidecar.Index)),
+		encoded, deadline, "slot", sidecar.Slot, "index", sidecar.Index)
 }

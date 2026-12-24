@@ -1,0 +1,18 @@
+name: Require GCC 14 or newer
+description: >
+  Fails when the C or C++ compiler that cgo uses is older than GCC 14.
+
+runs:
+  using: composite
+  steps:
+    - name: Check the GCC version
+      shell: bash
+      run: |
+        for compiler in "$(go env CC)" "$(go env CXX)"; do
+          version=$("$compiler" -dumpfullversion)
+          echo "$compiler $version"
+          if (( ${version%%.*} < 14 )); then
+            echo "::error::$compiler $version is older than GCC 14"
+            exit 1
+          fi
+        done

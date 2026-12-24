@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 
 	"github.com/holiman/uint256"
 
@@ -51,6 +52,7 @@ type JsonStreamLogger struct {
 	// live at a time: hand it to the stream, which copies, before encoding the next.
 	hexEncodeBuf [128]byte
 	stack        stackJSON
+	fields       []byte // scratch for the fixed members of a step
 	firstCapture bool
 	opcodeSteps  int // steps captured so far; executed-but-suppressed ones don't count
 
@@ -123,8 +125,9 @@ type stackJSON struct {
 
 // encode returns stack as a JSON array, valid until the next call.
 func (s *stackJSON) encode(stack []uint256.Int) []byte {
+	n := min(len(stack), len(s.vals))
 	k := 0
-	for k < len(stack) && k < len(s.vals) && s.vals[k] == stack[k] {
+	for k < n && s.vals[k] == stack[k] {
 		k++
 	}
 	s.vals = append(s.vals[:k], stack[k:]...)
@@ -213,11 +216,6 @@ func (l *JsonStreamLogger) OnOpcodeV2(pc uint64, typ byte, gas mdgas.MdGas, cost
 	l.opcodeSteps++
 	var outputStorage bool
 	if !l.cfg.DisableStorage && err == nil {
-		// initialise new changed values storage container for this contract
-		// if not present.
-		if l.storage[contractAddr] == nil {
-			l.storage[contractAddr] = make(Storage)
-		}
 		// capture SLOAD opcodes and record the read entry in the local storage
 		if op == vm.SLOAD && len(stack) >= 1 {
 			var (
@@ -225,7 +223,7 @@ func (l *JsonStreamLogger) OnOpcodeV2(pc uint64, typ byte, gas mdgas.MdGas, cost
 				value   uint256.Int
 			)
 			value, _ = l.env.TransactionState.GetState(contractAddr, address)
-			l.storage[contractAddr][address.Value()] = value.Bytes32()
+			l.contractStorage(contractAddr)[address.Value()] = value.Bytes32()
 			outputStorage = true
 		}
 		// capture SSTORE opcodes and record the written entry in the local storage.
@@ -234,7 +232,7 @@ func (l *JsonStreamLogger) OnOpcodeV2(pc uint64, typ byte, gas mdgas.MdGas, cost
 				value   = common.Hash(stack[len(stack)-2].Bytes32())
 				address = common.Hash(stack[len(stack)-1].Bytes32())
 			)
-			l.storage[contractAddr][address] = value
+			l.contractStorage(contractAddr)[address] = value
 			outputStorage = true
 		}
 	}
@@ -253,6 +251,15 @@ func (l *JsonStreamLogger) OnOpcodeV2(pc uint64, typ byte, gas mdgas.MdGas, cost
 	}
 }
 
+func (l *JsonStreamLogger) contractStorage(addr accounts.Address) Storage {
+	s := l.storage[addr]
+	if s == nil {
+		s = make(Storage)
+		l.storage[addr] = s
+	}
+	return s
+}
+
 // writePending writes the entry of the pending step, if any. The storage of its contract
 // changes only when a later step is captured, so it is read here.
 func (l *JsonStreamLogger) writePending() {
@@ -266,32 +273,35 @@ func (l *JsonStreamLogger) writePending() {
 		// A step that halts exceptionally reports no cost.
 		cost = mdgas.MdGasCost{}
 	}
-	// create a new snapshot of the EVM.
-	l.stream.WriteObjectStart()
-	l.stream.Field("pc")
-	l.stream.Uint(p.pc)
-	l.stream.Field("op")
-	l.stream.WriteString(l.opName(p))
-	l.stream.Field("gas")
-	l.stream.Uint(p.gas.Execution)
-	l.stream.Field("gasCost")
-	l.stream.Uint(cost.Execution)
+	// The fixed members go out in one raw write: a stream call per member costs more than the member.
+	f := l.fields[:0]
+	f = append(f, `"pc":`...)
+	f = strconv.AppendUint(f, p.pc, 10)
+	f = append(f, `,"op":"`...)
+	f = append(f, l.opName(p)...)
+	f = append(f, `","gas":`...)
+	f = strconv.AppendUint(f, p.gas.Execution, 10)
+	f = append(f, `,"gasCost":`...)
+	f = strconv.AppendUint(f, cost.Execution, 10)
 	if cost.State != 0 {
-		l.stream.Field("stateGasCost")
-		l.stream.Int(cost.State)
+		f = append(f, `,"stateGasCost":`...)
+		f = strconv.AppendInt(f, cost.State, 10)
 	}
 	if p.gas.State != 0 {
-		l.stream.Field("stateGasReservoir")
-		l.stream.Uint(p.gas.State)
+		f = append(f, `,"stateGasReservoir":`...)
+		f = strconv.AppendUint(f, p.gas.State, 10)
 	}
-	l.stream.Field("depth")
-	l.stream.Int(int64(p.depth))
+	f = append(f, `,"depth":`...)
+	f = strconv.AppendInt(f, int64(p.depth), 10)
 	if p.refund != 0 {
-		l.stream.Field("refund")
-		l.stream.Uint(p.refund)
+		f = append(f, `,"refund":`...)
+		f = strconv.AppendUint(f, p.refund, 10)
 	}
-
+	l.fields = f
+	l.stream.WriteObjectStart()
+	l.stream.RawFields(f)
 	if p.err != nil {
+		// The message may need escaping, so it takes the checked path.
 		l.stream.Field("error")
 		l.stream.WriteString(p.err.Error())
 	}

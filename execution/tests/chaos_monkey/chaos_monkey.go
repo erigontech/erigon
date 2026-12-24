@@ -41,6 +41,12 @@ type Faults struct {
 	TaskPanic         error
 	ExecLoopPanic     error
 	ApplyLoopPanic    error
+
+	// Returning true drops the final block result of a batch. The apply loop
+	// removes pending block state in order. Dropping an earlier result would
+	// leave that block's state at the tail of the queue, so the next result
+	// would fail the block order check.
+	DropLastBlockResult func(blockNum uint64) bool
 }
 
 type faultsContextKey struct{}

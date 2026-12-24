@@ -82,23 +82,10 @@ func (al accessList) addSlot(address common.Address, slot common.Hash) {
 	}
 }
 
-// cloneExcluding copies al without the excluded addresses, sharing no maps with
-// it and renumbering order so it stays dense. The exclusion is not redundant:
-// the SLOAD/SSTORE path of OnOpcodeV2 adds the executing address without
-// consulting excl, so an excluded address can be in al.
-func (al accessList) cloneExcluding(excl map[common.Address]struct{}) accessList {
-	byOrder := make([]common.Address, len(al))
-	for addr, storage := range al {
-		byOrder[storage.order] = addr
-	}
-
+// clone copies al, sharing no maps with it.
+func (al accessList) clone() accessList {
 	cp := make(accessList, len(al))
-	for _, addr := range byOrder {
-		if _, ok := excl[addr]; ok {
-			continue
-		}
-		storage := al[addr]
-		storage.order = len(cp)
+	for addr, storage := range al {
 		storage.slots = maps.Clone(storage.slots)
 		cp[addr] = storage
 	}
@@ -209,10 +196,11 @@ func newAccessListTracer(excl map[common.Address]struct{}, list accessList, stat
 }
 
 // SeedNew returns a tracer that starts from a's accumulated list, for the next
-// convergence iteration, copying the maps directly rather than round-tripping
-// through types.AccessList.
+// convergence iteration. The list is kept whole, storage slots of excluded
+// addresses included: each run's list then contains the previous one, which is
+// what makes the iteration converge.
 func (a *AccessListTracer) SeedNew(state *state.TransactionState) *AccessListTracer {
-	return newAccessListTracer(a.excl, a.list.cloneExcluding(a.excl), state)
+	return newAccessListTracer(a.excl, a.list.clone(), state)
 }
 
 // markCreated and markUsedBeforeCreation each allocate their set lazily, on

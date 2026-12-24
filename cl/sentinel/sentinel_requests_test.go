@@ -120,6 +120,7 @@ func loadChain(t *testing.T) (db kv.RwDB, blocks []*cltypes.SignedBeaconBlock, p
 
 func newTestP2PManager(t *testing.T, ethClock eth_clock.EthereumClock) p2p.P2PManager {
 	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	networkConfig.BootNodes = nil
 	pm, err := p2p.NewP2Pmanager(t.Context(), &p2p.P2PConfig{
 		NetworkConfig: networkConfig,
 		BeaconConfig:  beaconConfig,
@@ -130,7 +131,11 @@ func newTestP2PManager(t *testing.T, ethClock eth_clock.EthereumClock) p2p.P2PMa
 		MaxPeerCount:  100,
 	}, log.New(), ethClock)
 	noErr(err)
-	t.Cleanup(func() { pm.Host().Close() })
+	t.Cleanup(func() {
+		pm.Host().Close()
+		pm.UDPv5Listener().Close()
+		pm.UDPv5Listener().LocalNode().Database().Close()
+	})
 	return pm
 }
 

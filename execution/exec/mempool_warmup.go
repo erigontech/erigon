@@ -24,7 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
@@ -182,7 +182,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			defer func() {
 				if err != nil {
 					seen.Remove(running)
-					if v3Paths != nil {
+					if v3Paths != nil && ctx.Err() == nil {
 						for plainKey := range stats[worker].branchPaths {
 							if v3Paths.walked.Add(plainKey) {
 								v3Paths.retry.Add(plainKey)

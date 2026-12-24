@@ -149,7 +149,7 @@ Withdrawal entries are an Erigon extension: other clients report one result per 
 
 Historical replays and `trace_rawTransaction` apply normal fee accounting, including
 upfront charges, refunds and block-producer payments. This also applies to frame
-transactions, so their assertions observe the same fee debits as block execution.
+transactions, so frames observe the same balances as during block execution.
 
 `trace_call` and `trace_callMany` follow `eth_call`: a call with a zero effective gas
 price runs free and sees `BASEFEE` 0; a priced call must cover and pay for its gas.
@@ -175,7 +175,7 @@ A failure inside the EVM, such as a revert or an out-of-gas halt, is reported in
 
 | Flag | Default | Effect on the `trace_*` methods |
 | --- | --- | --- |
-| `--rpc.gascap` | `50000000` | Gas limit of `trace_call` and `trace_callMany` calls without `gas`; larger supplied limits are reduced to it. A `trace_rawTransaction` transaction above it is rejected (`-38026`). |
+| `--rpc.gascap` | `200000000` | Gas limit of `trace_call` and `trace_callMany` calls without `gas`; larger supplied limits are reduced to it. A `trace_rawTransaction` transaction above it is rejected (`-38026`). |
 | `--rpc.evmtimeout` | `5m` | Time limit of an execution. `trace_call` and `trace_rawTransaction` abort the EVM (`execution aborted (timeout = …)`). `trace_filter` aborts the EVM in the same way, with the limit applied to each transaction. `trace_callMany` and the replay methods check it between transactions. |
 | `--rpc.blockrange.limit` | `1000` | Maximum `toBlock - fromBlock` of a `trace_filter` range, so the default allows 1,001 blocks; `0` means no limit. |
 | `--trace.compat` | `false` | Bug-for-bug compatibility with OpenEthereum: the error of a root `create` frame is not reported, and `vmTrace` operations have no `op` member. |
@@ -327,7 +327,7 @@ From the Amsterdam fork (EIP-8037 two-dimensional gas), `gas` and `gasUsed` keep
 
 ### Frame transactions
 
-For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the gas limit of its frame as `gas` and the gas of its frame receipt as `gasUsed`. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
+For an EIP-8141 frame transaction, the trace has a synthetic root `call` frame with one child per frame. The root `gas` is the transaction gas limit and the root `gasUsed` is the `gasUsed` of the receipt; each child reports the `executionGas` of its frame as `gas`, and the `executionGasUsed` and `stateGasUsed` of its frame receipt as `gasUsed` and `stateGasUsed`. A frame that was skipped has the error `"frame skipped"` and `result: null`. In `vmTrace`, the root has one operation per frame with code: its `pc` is the frame index and it has no `op`.
 
 ### State diff
 
@@ -392,7 +392,7 @@ Fees and gas follow `eth_call`:
 * With a zero effective gas price (no fee field, or all of them `0`) the call pays no fee and sees `GASPRICE` and `BASEFEE` 0. The sender must still be able to transfer `value`.
 * The blob fee is decided on its own: a blob call with `maxFeePerBlobGas` omitted or `0` pays no blob fee and sees `BLOBBASEFEE` 0, a positive `maxFeePerBlobGas` is validated against the block blob base fee and charged, and a call without blob fields sees the `BLOBBASEFEE` of the block.
 * A priced call is validated against the block base fee and charged for its gas.
-* Without `gas`, the call gets `--rpc.gascap` (50,000,000 by default); a larger `gas` is reduced to it. With a nonzero gas price the sender must be able to pay for that whole limit, so set `gas` explicitly. An explicit `"gas": "0x0"` is a limit of zero and is rejected with `-38013`.
+* Without `gas`, the call gets `--rpc.gascap` (200,000,000 by default); a larger `gas` is reduced to it. With a nonzero gas price the sender must be able to pay for that whole limit, so set `gas` explicitly. An explicit `"gas": "0x0"` is a limit of zero and is rejected with `-38013`.
 
 #### Returns
 
@@ -622,7 +622,7 @@ Replays all transactions in a block returning the requested traces for each tran
 
 #### Parameters
 
-1. `Quantity`, `Tag` or `Hash` - Block number, one of the tags `"latest"`, `"earliest"`, `"safe"`, `"finalized"`, `"latestExecuted"`, or the hash of a canonical block, as a string or as an EIP-1898 object. `"earliest"` is block 0, which is outside the retention window of a pruned node. `'pending'` is not supported and returns `-32602`: tracing replays committed state, so there is no pending block to replay.
+1. `Quantity`, `Tag` or `Hash` - Block number, one of the tags `"latest"`, `"earliest"`, `"safe"`, `"finalized"`, `"latestExecuted"`, or the hash of a canonical block, as a string or as an EIP-1898 object. `"earliest"` is the lowest block the node keeps; when history is pruned further than blocks, tracing it returns the pruning error. `'pending'` is not supported and returns `-32602`: tracing replays committed state, so there is no pending block to replay.
 2. `Array` - Trace types: zero or more of `"vmTrace"`, `"trace"`, `"stateDiff"`.
 3. `Object` - (optional) Trace settings; see [Optional parameters and trace settings](#optional-parameters-and-trace-settings).
 
@@ -814,7 +814,7 @@ Returns traces matching the given filter.
    * `count`: `Integer` - (optional) Maximum number of records to return. A JSON number; a hex string returns `-32602`. Without `count`, all matching records are returned. `count: 0` returns `[]` after the other members have been validated.
    * `mode`: `String` - (optional) Default is `"intersection"`: OR within each address list, AND between the two lists. An omitted, `null`, or empty list imposes no restriction. Set `"union"` to match either populated list and preserve the previous behavior when both lists are set. A `null` mode is the same as an omitted one. Other mode values, including `""` and values in a different case such as `"Union"`, return `-32602`.
 
-   The bounds accept a block number or the tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"` and `"latestExecuted"`. `"earliest"` is block 0, so on a pruned node it returns the pruning error; use a block number inside the retention window instead. The `'pending'` tag is not supported for either block bound and returns `-32602`: `trace_filter` scans committed trace history, which has no pending block.
+   The bounds accept a block number or the tags `"earliest"`, `"latest"`, `"safe"`, `"finalized"` and `"latestExecuted"`. `"earliest"` is the lowest block the node keeps; when history is pruned further than blocks, a range from it returns the pruning error. The `'pending'` tag is not supported for either block bound and returns `-32602`: `trace_filter` scans committed trace history, which has no pending block.
 
    A bound past the latest executed block returns `-32602`, as in `eth_getLogs`, rather than an empty or truncated result. As in `eth_getLogs`, a bound is a block number or tag: a block hash or an EIP-1898 object returns `-32602`; use `blockHash` to select a block by hash. An explicit `null` for `blockHash`, `fromBlock` or `toBlock` is the same as omitting it.
 

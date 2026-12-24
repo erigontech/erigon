@@ -308,6 +308,20 @@ func testEmptySlotFullState(t *testing.T, f *emptySlotFixture) {
 	})
 }
 
+func TestStateAtEmptySlotMissingRandaoMixReturns404(t *testing.T) {
+	const slot = 8300
+	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
+	cfg := f.handler.beaconChainCfg
+	row := base_encoding.Encode64ToBytes4((f.parent.Slot()/cfg.SlotsPerEpoch - 1) * cfg.SlotsPerEpoch)
+	require.NoError(t, f.handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.RandaoMixes, row)
+	}))
+
+	status, out := f.do(t, http.MethodGet, "/eth/v2/debug/beacon/states/"+strconv.FormatUint(slot, 10), nil, "application/octet-stream")
+	require.Equal(t, http.StatusNotFound, status, string(out))
+	require.Contains(t, string(out), "randao mix")
+}
+
 func TestStateAtEmptySlotInsideEpoch(t *testing.T) {
 	const slot = 8300
 	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
@@ -404,6 +418,20 @@ func TestStateAtEmptySlotProposerLookahead(t *testing.T) {
 	testEmptySlotFullState(t, f)
 }
 
+func TestProposerLookaheadAtEmptySlotMissingRandaoMixReturns404(t *testing.T) {
+	const slot = 8288
+	f := newEmptySlotFixture(t, clparams.ElectraVersion, slot)
+	cfg := f.handler.beaconChainCfg
+	cfg.FuluForkEpoch = slot / cfg.SlotsPerEpoch
+	require.NoError(t, f.handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.IntraRandaoMixes, base_encoding.Encode64ToBytes4(f.parent.Slot()))
+	}))
+
+	status, out := f.do(t, http.MethodGet, f.path("/proposer_lookahead"), nil, "")
+	require.Equal(t, http.StatusNotFound, status, string(out))
+	require.Contains(t, string(out), "randao mix")
+}
+
 func TestEmptySlotResponseFlags(t *testing.T) {
 	const slot = 8300
 	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
@@ -439,7 +467,7 @@ func TestEmptySlotRequestRejectedBeforeStateIsBuilt(t *testing.T) {
 		status   int
 	}{
 		{name: "committees of an epoch without a seed", version: clparams.Phase0Version, slot: 8300, endpoint: "/committees?epoch=99999999", status: http.StatusBadRequest},
-		{name: "sync committees before Altair", version: clparams.Phase0Version, slot: 8300, endpoint: "/sync_committees", status: http.StatusNotFound},
+		{name: "sync committees before Altair", version: clparams.Phase0Version, slot: 8300, endpoint: "/sync_committees", status: http.StatusBadRequest},
 		{name: "sync committees of another period", version: clparams.CapellaVersion, slot: 8352, endpoint: "/sync_committees?epoch=99999999", status: http.StatusBadRequest},
 		// Its first slot wraps to the first slot of the epoch of the state.
 		{name: "sync committees of an epoch whose slot overflows", version: clparams.CapellaVersion, slot: 8352, endpoint: fmt.Sprintf("/sync_committees?epoch=%d", uint64(math.MaxUint64/32+1+8352/32)), status: http.StatusBadRequest},

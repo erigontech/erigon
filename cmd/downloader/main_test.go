@@ -41,6 +41,7 @@ import (
 )
 
 func TestTorrentHashesReturnsErrorOnUnreadableTorrent(t *testing.T) {
+	includeAllTorrentPaths(t)
 	dataDir := t.TempDir()
 	dirs := datadir.New(dataDir)
 	corrupt := filepath.Join(dirs.SnapDomain, "v1.1-accounts.0-64.kv.torrent")

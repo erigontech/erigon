@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
@@ -99,4 +100,93 @@ func TestTargetBalanceCacheMatchesScanAcrossBlocks(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrecomputedEpochStateTargetBalancesSurviveFirstBlock(t *testing.T) {
+	gloas := func(name string, transitionFixture bool, forkEpoch uint64) func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState) {
+		return func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState) {
+			f := tests.GetGloasFixture(name, transitionFixture, forkEpoch)
+			return f.Blocks, f.PreState, nil
+		}
+	}
+	type counters struct{ warm, notWarmed, skipped, delta int }
+	rows := []struct {
+		name           string
+		load           func() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState)
+		fullValidation bool
+		want           counters
+	}{
+		{"phase0", tests.GetPhase0Random, true, counters{0, 2, 0, 0}},
+		{"bellatrix", tests.GetBellatrixRandom, true, counters{3, 0, 0, 3}},
+		{"capella", tests.GetCapellaRandom, true, counters{2, 0, 1, 1}},
+		{"electra", tests.GetElectraRandom, true, counters{1, 0, 0, 1}},
+		{"gloas/normal_transition", gloas("normal_transition", true, 2), false, counters{2, 1, 0, 0}},
+		{"gloas/transition_missing_first_post_block", gloas("transition_missing_first_post_block", true, 2), false, counters{2, 1, 0, 0}},
+		{"gloas/transition_only_blocks_post_fork", gloas("transition_only_blocks_post_fork", true, 2), false, counters{0, 1, 1, 0}},
+		{"gloas/empty_epoch_transition", gloas("empty_epoch_transition", false, 0), true, counters{0, 1, 0, 0}},
+		{"gloas/builder_payment_after_missed_epochs", gloas("builder_payment_after_missed_epochs", false, 0), true, counters{1, 0, 1, 0}},
+		{"gloas/finality_no_updates_at_genesis", gloas("finality_no_updates_at_genesis", false, 0), true, counters{1, 1, 0, 1}},
+		{"gloas/attestation", gloas("attestation", false, 0), true, counters{1, 0, 0, 0}},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			blocks, parent, _ := row.load()
+			slotsPerEpoch := parent.BeaconConfig().SlotsPerEpoch
+			var got counters
+			for _, block := range blocks {
+				parentEpoch := state.Epoch(parent)
+				blockEpoch := block.Block.Slot / slotsPerEpoch
+				if blockEpoch <= parentEpoch {
+					require.NoError(t, transition.TransitionState(parent, block, nil, false), "slot %d", block.Block.Slot)
+					continue
+				}
+				pre, err := parent.Copy()
+				require.NoError(t, err)
+				require.NoError(t, transition.DefaultMachine.ProcessSlots(pre, (parentEpoch+1)*slotsPerEpoch))
+				_, _, err = statechange.WarmTargetBalances(pre)
+				require.NoError(t, err)
+
+				var before [2]uint64
+				p, c, warmed := pre.CachedTargetBalances()
+				if warmed {
+					wantP, wantC := scanTargetBalances(pre)
+					require.Equal(t, [2]uint64{wantP, wantC}, [2]uint64{p, c}, "slot %d", block.Block.Slot)
+					before = [2]uint64{p, c}
+					got.warm++
+				} else {
+					got.notWarmed++
+				}
+
+				require.NoError(t, transition.TransitionStateFromPrecomputedEpochState(pre, block, nil, row.fullValidation), "slot %d", block.Block.Slot)
+
+				p, c, ok := pre.CachedTargetBalances()
+				if blockEpoch > parentEpoch+1 {
+					require.False(t, ok, "slot %d", block.Block.Slot)
+					got.skipped++
+				} else if warmed {
+					require.True(t, ok, "slot %d", block.Block.Slot)
+					wantP, wantC := scanTargetBalances(pre)
+					require.Equal(t, [2]uint64{wantP, wantC}, [2]uint64{p, c}, "slot %d", block.Block.Slot)
+					if before != [2]uint64{p, c} {
+						got.delta++
+					}
+				}
+				parent = pre
+			}
+			require.Equal(t, row.want, got)
+		})
+	}
+
+	t.Run("heze_upgrade", func(t *testing.T) {
+		s := tests.GetGloasFixture("builder_payment_after_missed_epochs", false, 0).PreState
+		s.BeaconConfig().HezeForkEpoch = 5
+		require.NoError(t, transition.DefaultMachine.ProcessSlots(s, 5*s.BeaconConfig().SlotsPerEpoch))
+		require.Equal(t, clparams.HezeVersion, s.Version())
+		_, _, err := statechange.WarmTargetBalances(s)
+		require.NoError(t, err)
+		p, c, ok := s.CachedTargetBalances()
+		require.True(t, ok)
+		wantP, wantC := scanTargetBalances(s)
+		require.Equal(t, [2]uint64{wantP, wantC}, [2]uint64{p, c})
+	})
 }

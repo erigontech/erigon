@@ -74,7 +74,7 @@ type ExecutionResult struct {
 	mdgas.TxnGasUsage
 	Payer                *common.Address
 	FrameReceipts        []types.FrameReceipt
-	ReceiptGasUsed       uint64 // Gas paid after refunds and the calldata floor
+	ReceiptGasUsed       uint64 // Gas paid after refunds and the execution gas floor
 	MaxGasUsed           uint64 // Gas used by the transaction before refunds
 	Err                  error  // Any error encountered during the execution(listed in core/vm/errors.go)
 	Reverted             bool   // Whether the execution was aborted by `REVERT`

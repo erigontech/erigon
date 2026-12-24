@@ -105,6 +105,7 @@ var fastPathOps = map[OpCode]fastPathWant{
 	CHAINID:        {opChainID, GasQuickStep, 0, 1, nil, nil},
 	BASEFEE:        {opBaseFee, GasQuickStep, 0, 1, nil, nil},
 	BLOBBASEFEE:    {opBlobBaseFee, GasQuickStep, 0, 1, nil, nil},
+	SLOTNUM:        {opSlotNum, GasQuickStep, 0, 1, nil, nil},
 	PC:             {opPc, GasQuickStep, 0, 1, nil, nil},
 	MSIZE:          {opMsize, GasQuickStep, 0, 1, nil, nil},
 	MSTORE8:        {opMstore8, GasFastestStep, 2, 0, memoryMStore8, gasMStore8},

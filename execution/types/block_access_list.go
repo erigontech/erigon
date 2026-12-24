@@ -28,7 +28,7 @@ type BlockAccessListSidecar struct {
 	bal               BlockAccessList
 	raw               atomic.Pointer[[]byte]
 	hash              atomic.Pointer[common.Hash]
-	validatedGasLimit atomic.Pointer[uint64]
+	validatedMaxItems atomic.Pointer[uint64]
 	validatedTxCount  atomic.Pointer[int]
 }
 
@@ -52,19 +52,38 @@ func DecodeBlockAccessListSidecarOwned(data []byte) (*BlockAccessListSidecar, er
 }
 
 // DecodeBlockAccessListSidecarForHeader takes ownership of data and bounds decoded items by the block gas limit.
-func DecodeBlockAccessListSidecarForHeader(data []byte, gasLimit uint64) (*BlockAccessListSidecar, error) {
-	return decodeBlockAccessListSidecar(data, &blockAccessListDecodeBudget{
-		remaining: gasLimit / BalItemCost,
+func DecodeBlockAccessListSidecarForHeader(data []byte, gasLimit uint64, bogota bool) (*BlockAccessListSidecar, error) {
+	return decodeBlockAccessListSidecarHashed(data, &blockAccessListDecodeBudget{
+		remaining: BalMaxItems(gasLimit, bogota),
 		maxIndex:  math.MaxUint32,
 	})
 }
 
 // DecodeBlockAccessListSidecarForBlock also bounds change indices by the transaction count and takes ownership of data.
-func DecodeBlockAccessListSidecarForBlock(data []byte, gasLimit uint64, txCount int) (*BlockAccessListSidecar, error) {
-	return decodeBlockAccessListSidecar(data, &blockAccessListDecodeBudget{
-		remaining: gasLimit / BalItemCost,
+func DecodeBlockAccessListSidecarForBlock(data []byte, gasLimit uint64, txCount int, bogota bool) (*BlockAccessListSidecar, error) {
+	return decodeBlockAccessListSidecarHashed(data, &blockAccessListDecodeBudget{
+		remaining: BalMaxItems(gasLimit, bogota),
 		maxIndex:  uint64(txCount) + 1,
 	})
+}
+
+// balHashWhileDecodingBytes is the size from which a BAL decoded for a header is hashed on another core as it decodes.
+const balHashWhileDecodingBytes = 64 << 10
+
+// decodeBlockAccessListSidecarHashed is for a BAL checked against a header hash, which takes as long as the decode.
+func decodeBlockAccessListSidecarHashed(data []byte, budget *blockAccessListDecodeBudget) (*BlockAccessListSidecar, error) {
+	if len(data) < balHashWhileDecodingBytes {
+		return decodeBlockAccessListSidecar(data, budget)
+	}
+	hash := make(chan common.Hash, 1)
+	go func() { hash <- crypto.Keccak256Hash(data) }()
+	sidecar, err := decodeBlockAccessListSidecar(data, budget)
+	h := <-hash
+	if err != nil {
+		return nil, err
+	}
+	sidecar.hash.Store(&h)
+	return sidecar, nil
 }
 
 func decodeBlockAccessListSidecar(data []byte, budget *blockAccessListDecodeBudget) (*BlockAccessListSidecar, error) {
@@ -126,29 +145,30 @@ func (s *BlockAccessListSidecar) cacheHash(raw []byte) common.Hash {
 	return *s.hash.Load()
 }
 
-// ValidateForHeader validates once for each distinct gas limit.
-func (s *BlockAccessListSidecar) ValidateForHeader(gasLimit uint64) error {
+// ValidateForHeader validates once for each distinct item limit.
+func (s *BlockAccessListSidecar) ValidateForHeader(gasLimit uint64, bogota bool) error {
 	if s == nil {
 		return nil
 	}
-	if validated := s.validatedGasLimit.Load(); validated != nil && *validated == gasLimit {
+	maxItems := BalMaxItems(gasLimit, bogota)
+	if validated := s.validatedMaxItems.Load(); validated != nil && *validated == maxItems {
 		return nil
 	}
-	if err := s.bal.ValidateForHeader(gasLimit); err != nil {
+	if err := s.bal.ValidateForHeader(gasLimit, bogota); err != nil {
 		return err
 	}
-	s.validatedGasLimit.Store(&gasLimit)
+	s.validatedMaxItems.Store(&maxItems)
 	return nil
 }
 
 // ValidateForBlock also rejects block access indices beyond len(transactions)+1, the
 // post-execution index, so a spurious change fails before the block executes. The
 // index pass is memoized for each distinct transaction count.
-func (s *BlockAccessListSidecar) ValidateForBlock(gasLimit uint64, txCount int) error {
+func (s *BlockAccessListSidecar) ValidateForBlock(gasLimit uint64, txCount int, bogota bool) error {
 	if s == nil {
 		return nil
 	}
-	if err := s.ValidateForHeader(gasLimit); err != nil {
+	if err := s.ValidateForHeader(gasLimit, bogota); err != nil {
 		return err
 	}
 	if validated := s.validatedTxCount.Load(); validated != nil && *validated == txCount {
@@ -174,9 +194,9 @@ func (s *BlockAccessListSidecar) copy() *BlockAccessListSidecar {
 		hashCopy := *hash
 		cpy.hash.Store(&hashCopy)
 	}
-	if validated := s.validatedGasLimit.Load(); validated != nil {
-		gasLimit := *validated
-		cpy.validatedGasLimit.Store(&gasLimit)
+	if validated := s.validatedMaxItems.Load(); validated != nil {
+		maxItems := *validated
+		cpy.validatedMaxItems.Store(&maxItems)
 	}
 	if validated := s.validatedTxCount.Load(); validated != nil {
 		txCount := *validated
@@ -187,6 +207,18 @@ func (s *BlockAccessListSidecar) copy() *BlockAccessListSidecar {
 
 // EIP-7928: bal_items <= block_gas_limit / BalItemCost
 const BalItemCost = 2000
+
+// EIP-8483: from Bogota the limit also allows this many system items.
+const BalSystemItems = 12000
+
+// BalMaxItems is the EIP-7928 limit on the items of a block access list.
+func BalMaxItems(gasLimit uint64, bogota bool) uint64 {
+	maxItems := gasLimit / BalItemCost
+	if bogota {
+		maxItems += BalSystemItems
+	}
+	return maxItems
+}
 
 type blockAccessListDecodeBudget struct {
 	remaining uint64
@@ -233,17 +265,12 @@ type NonceChange struct {
 	Value uint64
 }
 
-// CodeChange records the new code at a block access index. An adoption sets
-// CodeHash and leaves Bytecode empty. With no CodeHash, Bytecode is the new
-// code and may be empty to clear it.
+// CodeChange records an account's new code at a block access index.
+// Empty Bytecode clears the code. Unchanged code has no entry.
 type CodeChange struct {
 	Index    uint32
 	Bytecode []byte
-	CodeHash accounts.CodeHash
 }
-
-// IsAdoption reports whether the code hash field is present, even if its value is all zeros.
-func (cc *CodeChange) IsAdoption() bool { return !cc.CodeHash.IsNil() }
 
 // Copy returns a deep copy of bal.
 func (bal BlockAccessList) Copy() BlockAccessList {
@@ -465,7 +492,7 @@ func (ac *AccountChanges) Equal(other *AccountChanges) bool {
 		slices.EqualFunc(ac.BalanceChanges, other.BalanceChanges, func(x, y *BalanceChange) bool { return *x == *y }) &&
 		slices.EqualFunc(ac.NonceChanges, other.NonceChanges, func(x, y *NonceChange) bool { return *x == *y }) &&
 		slices.EqualFunc(ac.CodeChanges, other.CodeChanges, func(x, y *CodeChange) bool {
-			return x.Index == y.Index && x.CodeHash == y.CodeHash && bytes.Equal(x.Bytecode, y.Bytecode)
+			return x.Index == y.Index && bytes.Equal(x.Bytecode, y.Bytecode)
 		})
 }
 
@@ -636,16 +663,10 @@ func (nc *NonceChange) DecodeRLP(s *rlp.Stream) error {
 func (cc *CodeChange) EncodingSize() int {
 	size := rlp.U64Len(uint64(cc.Index))
 	size += rlp.StringLen(cc.Bytecode)
-	if cc.IsAdoption() {
-		size += 1 + len(common.Hash{})
-	}
 	return size
 }
 
 func (cc *CodeChange) EncodeRLP(w io.Writer) error {
-	if err := cc.validate(); err != nil {
-		return err
-	}
 	b := rlp.NewEncodingBuf()
 	defer b.Release()
 
@@ -656,14 +677,7 @@ func (cc *CodeChange) EncodeRLP(w io.Writer) error {
 	if err := rlp.EncodeU64(uint64(cc.Index), w, b[:]); err != nil {
 		return err
 	}
-	if err := rlp.EncodeString(cc.Bytecode, w, b[:]); err != nil {
-		return err
-	}
-	if cc.IsAdoption() {
-		hash := cc.CodeHash.Value()
-		return rlp.EncodeString(hash[:], w, b[:])
-	}
-	return nil
+	return rlp.EncodeString(cc.Bytecode, w, b[:])
 }
 
 func (cc *CodeChange) DecodeRLP(s *rlp.Stream) error {
@@ -683,28 +697,7 @@ func (cc *CodeChange) DecodeRLP(s *rlp.Stream) error {
 		return fmt.Errorf("read Bytecode: %w", err)
 	}
 	cc.Bytecode = data
-	cc.CodeHash = accounts.NilCodeHash
-	if s.MoreDataInList() {
-		hash, err := s.ReadHash()
-		if err != nil {
-			return err
-		}
-		cc.CodeHash = accounts.InternCodeHash(hash)
-		if err := cc.validate(); err != nil {
-			return err
-		}
-	}
 	return s.ListEnd()
-}
-
-func (cc *CodeChange) validate() error {
-	if cc.IsAdoption() && len(cc.Bytecode) != 0 {
-		return fmt.Errorf("%w: adopted code change contains bytecode", ErrInvalidBlockAccessList)
-	}
-	if cc.CodeHash == accounts.EmptyCodeHash {
-		return fmt.Errorf("%w: cannot adopt the empty code hash", ErrInvalidBlockAccessList)
-	}
-	return nil
 }
 
 func dedupByIndex[T interface{ GetIndex() uint32 }](changes []T) []T {
@@ -1162,8 +1155,8 @@ func (bal BlockAccessList) Validate() error {
 }
 
 // ValidateForHeader validates a block access list against its block gas limit.
-func (bal BlockAccessList) ValidateForHeader(gasLimit uint64) error {
-	if err := bal.ValidateMaxItems(gasLimit); err != nil {
+func (bal BlockAccessList) ValidateForHeader(gasLimit uint64, bogota bool) error {
+	if err := bal.ValidateMaxItems(gasLimit, bogota); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidBlockAccessList, err)
 	}
 	if err := bal.Validate(); err != nil {
@@ -1209,10 +1202,10 @@ func validateMaxIndex[T indexedChange](changes []T, maxIndex uint64) error {
 	return nil
 }
 
-// ValidateMaxItems checks the EIP-7928 constraint: bal_items <= blockGasLimit / BalItemCost
+// ValidateMaxItems checks the EIP-7928 constraint: bal_items <= BalMaxItems(blockGasLimit, bogota)
 // where bal_items = count(addresses) + count(storage keys across all accounts).
-func (bal BlockAccessList) ValidateMaxItems(blockGasLimit uint64) error {
-	maxItems := blockGasLimit / BalItemCost
+func (bal BlockAccessList) ValidateMaxItems(blockGasLimit uint64, bogota bool) error {
+	maxItems := BalMaxItems(blockGasLimit, bogota)
 	var items uint64
 	for i := range bal {
 		items++ // each address counts as 1 item
@@ -1220,7 +1213,7 @@ func (bal BlockAccessList) ValidateMaxItems(blockGasLimit uint64) error {
 		items += uint64(len(bal[i].StorageReads))
 	}
 	if items > maxItems {
-		return fmt.Errorf("block access list too large: %d items > %d max (gas limit %d / %d)", items, maxItems, blockGasLimit, BalItemCost)
+		return fmt.Errorf("block access list too large: %d items > %d max (gas limit %d)", items, maxItems, blockGasLimit)
 	}
 	return nil
 }
@@ -1255,11 +1248,6 @@ func (ac *AccountChanges) validate() error {
 	}
 	if err := validateIndexedChanges(ac.CodeChanges); err != nil {
 		return fmt.Errorf("code_changes: %w", err)
-	}
-	for _, change := range ac.CodeChanges {
-		if err := change.validate(); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -1397,11 +1385,7 @@ func (bal BlockAccessList) DebugPrint(w io.Writer) {
 					fmt.Fprint(w, "<nil>")
 					continue
 				}
-				if change.IsAdoption() {
-					fmt.Fprintf(w, "%d:%s", change.Index, change.CodeHash)
-				} else {
-					fmt.Fprintf(w, "%d:len(%d)", change.Index, len(change.Bytecode))
-				}
+				fmt.Fprintf(w, "%d:len(%d)", change.Index, len(change.Bytecode))
 			}
 			fmt.Fprint(w, "]")
 		}

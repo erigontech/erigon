@@ -39,7 +39,7 @@ permissions:
 
 jobs:
   # Docs-only detection lives in changes.yml so every workflow that needs it
-  # shares one implementation. Outputs are unchanged: code / docs_site.
+  # shares one implementation. Outputs: code / docs_site / pq.
   changes:
     uses: ./.github/workflows/changes.yml
     permissions:
@@ -60,6 +60,11 @@ jobs:
     if: needs.changes.outputs.code != 'false'
     needs: [changes]
     uses: ./.github/workflows/test-all-erigon-race.yml
+
+  unwind:
+    if: needs.changes.outputs.code != 'false'
+    needs: [changes]
+    uses: ./.github/workflows/test-unwind.yml
 
   eest-spec-tests:
     if: needs.changes.outputs.code != 'false'
@@ -86,6 +91,11 @@ jobs:
     if: needs.changes.outputs.docs_site == 'true'
     needs: [changes]
     uses: ./.github/workflows/docs-site-build.yml
+
+  cl-crypto-pq:
+    if: needs.changes.outputs.pq == 'true'
+    needs: [changes]
+    uses: ./.github/workflows/test-cl-crypto-pq.yml
 
   # Only meaningful for PRs: needs github.event.pull_request.base.sha.
   large-files:
@@ -128,11 +138,13 @@ jobs:
       - lint
       - tests
       - race-tests
+      - unwind
       - eest-spec-tests
       - hive
       - hive-eest
       - caplin
       - docs-site
+      - cl-crypto-pq
       - large-files
       - bench
       - kurtosis

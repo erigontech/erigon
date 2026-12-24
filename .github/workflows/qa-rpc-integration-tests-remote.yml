@@ -73,6 +73,9 @@ jobs:
         run: |
           make clean
 
+      - name: Require GCC 14 or newer
+        uses: ./.github/actions/check-gcc
+
       - name: Build Erigon RPCDaemon and integration
         run: |
           make rpcdaemon erigon integration
@@ -124,7 +127,8 @@ jobs:
         run: |
           echo "Starting RpcDaemon..."
           
-          ./rpcdaemon --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net --ws > rpcdaemon.log 2>&1 &
+          # The expected responses were recorded with a 50M gas cap.
+          ./rpcdaemon --rpc.gascap=50000000 --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net --ws > rpcdaemon.log 2>&1 &
 
           RPC_DAEMON_PID=$!          
           echo "RPC_DAEMON_PID=$RPC_DAEMON_PID" >> $GITHUB_ENV

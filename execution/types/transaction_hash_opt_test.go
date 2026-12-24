@@ -129,20 +129,22 @@ func assertHash(t *testing.T, name string, got, want common.Hash) {
 	}
 }
 
-// TestFrameHashMatchesMarshalBinary checks the hash against the full wire encoding,
-// including the type byte. Both paths use the same RLP encoder, so this checks their
-// consistency but cannot detect encoding errors shared by both paths.
-func TestFrameHashMatchesMarshalBinary(t *testing.T) {
+// Without PROOF frames, the signing hash covers the full wire encoding,
+// including the type byte. The transaction ID also commits to the empty
+// sequence of witness digests. MarshalBinary and SigningHash share the RLP
+// encoder, so this test cannot catch encoding errors common to both.
+func TestFrameHashWithoutWitnesses(t *testing.T) {
 	t.Parallel()
 	tr := NewTRand()
 	for range 100 {
-		tx := tr.RandTransaction(FrameTxType).(*FrameTransaction)
+		tx := tr.RandFrameTransaction(false)
 		var buf bytes.Buffer
 		if err := tx.MarshalBinary(&buf); err != nil {
 			t.Fatalf("MarshalBinary: %v", err)
 		}
-		if got, want := tx.Hash(), crypto.Keccak256Hash(buf.Bytes()); got != want {
-			t.Fatalf("Frame Hash %x != keccak(MarshalBinary) %x", got, want)
+		signing, witness := crypto.Keccak256Hash(buf.Bytes()), crypto.Keccak256Hash(nil)
+		if got, want := tx.Hash(), prefixedRlpHash(FrameTxType, []common.Hash{signing, witness}); got != want {
+			t.Fatalf("Frame Hash %x != signature and empty witness hash %x", got, want)
 		}
 	}
 }

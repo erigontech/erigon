@@ -230,6 +230,10 @@ func TestStateEndpointsPinTheOverlayOnce(t *testing.T) {
 			_, err := api.GetBalance(m.Ctx, addr, &latest)
 			return err
 		}},
+		{"eth_getAccountInfo", func(api *APIImpl, m *execmoduletester.ExecModuleTester) error {
+			_, err := api.GetAccountInfo(m.Ctx, addr, &latest)
+			return err
+		}},
 		{"eth_estimateGas", func(api *APIImpl, m *execmoduletester.ExecModuleTester) error {
 			_, err := api.EstimateGas(m.Ctx, &ethapi2.CallArgs{From: &addr, To: &addr}, &latest, nil, nil)
 			return err

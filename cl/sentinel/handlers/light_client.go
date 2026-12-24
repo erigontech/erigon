@@ -25,7 +25,14 @@ import (
 
 const maxLightClientsPerRequest = 100
 
+func (c *ConsensusHandlers) hasLightClient() bool {
+	return c.beaconConfig.GetCurrentStateVersion(c.ethClock.GetCurrentEpoch()).HasLightClient()
+}
+
 func (c *ConsensusHandlers) optimisticLightClientUpdateHandler(s network.Stream) error {
+	if !c.hasLightClient() {
+		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+	}
 	lc := c.forkChoiceReader.NewestLightClientUpdate()
 	if lc == nil {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
@@ -47,6 +54,9 @@ func (c *ConsensusHandlers) optimisticLightClientUpdateHandler(s network.Stream)
 }
 
 func (c *ConsensusHandlers) finalityLightClientUpdateHandler(s network.Stream) error {
+	if !c.hasLightClient() {
+		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+	}
 	lc := c.forkChoiceReader.NewestLightClientFinalityUpdate()
 	if lc == nil {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
@@ -72,6 +82,9 @@ func (c *ConsensusHandlers) lightClientBootstrapHandler(s network.Stream) error 
 	root := &cltypes.Root{}
 	if err := ssz_snappy.DecodeAndReadNoForkDigestExact(s, root, clparams.Phase0Version, uint64(root.EncodingSizeSSZ())); err != nil {
 		return replyInvalidRequestOnDecodeErr(s, err)
+	}
+	if !c.hasLightClient() {
+		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
 	}
 
 	lc, has := c.forkChoiceReader.GetLightClientBootstrap(root.Root)
@@ -103,7 +116,6 @@ func (c *ConsensusHandlers) lightClientUpdatesByRangeHandler(s network.Stream) e
 	if cost := requestCost(req.Count, 1, maxLightClientsPerRequest); !c.consumeRateLimit(s, cost) {
 		return nil
 	}
-
 	lightClientUpdates := make([]*cltypes.LightClientUpdate, 0, maxLightClientsPerRequest)
 
 	currentSlot := c.ethClock.GetCurrentSlot()

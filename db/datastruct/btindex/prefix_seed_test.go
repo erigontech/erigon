@@ -1,6 +1,7 @@
 package btindex
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"testing"
@@ -63,7 +64,6 @@ func probeSet(t *testing.T, kvPath string) [][]byte {
 }
 
 func seekSnapshot(t *testing.T, bt *BtIndex, g *seg.Reader, x []byte) string {
-	t.Helper()
 	c, err := bt.bplus.Seek(g, x)
 	if err != nil {
 		return "err:" + err.Error()
@@ -99,10 +99,9 @@ func TestPrefixSeedMatchesFullBinarySearch(t *testing.T) {
 			for i, x := range probeSet(t, kvPath) {
 				base := bsWith(bt.bplus, false, x)
 				got := bsWith(bt.bplus, true, x)
-				require.Equalf(t, base.dl, got.dl, "probe %d (%x): dl", i, x)
-				require.Equalf(t, base.dr, got.dr, "probe %d (%x): dr", i, x)
-				require.Equalf(t, base.klo, got.klo, "probe %d (%x): klo", i, x)
-				require.Equalf(t, base.khi, got.khi, "probe %d (%x): khi", i, x)
+				if base.dl != got.dl || base.dr != got.dr || !bytes.Equal(base.klo, got.klo) || !bytes.Equal(base.khi, got.khi) {
+					require.Equalf(t, base, got, "probe %d (%x)", i, x)
+				}
 
 				wantV, wantOK, wantOff, err := bt.bplus.Get(g, x, nil)
 				require.NoError(t, err)
@@ -115,10 +114,12 @@ func TestPrefixSeedMatchesFullBinarySearch(t *testing.T) {
 				gotSeek := seekSnapshot(t, bt, g, x)
 				bt.bplus.prefixLo = saveLo
 
-				require.Equalf(t, gotOK, wantOK, "probe %d (%x): Get ok", i, x)
-				require.Equalf(t, gotV, wantV, "probe %d (%x): Get value", i, x)
-				require.Equalf(t, gotOff, wantOff, "probe %d (%x): Get offset", i, x)
-				require.Equalf(t, gotSeek, wantSeek, "probe %d (%x): Seek", i, x)
+				if gotOK != wantOK || !bytes.Equal(gotV, wantV) || gotOff != wantOff || gotSeek != wantSeek {
+					require.Equalf(t, gotOK, wantOK, "probe %d (%x): Get ok", i, x)
+					require.Equalf(t, gotV, wantV, "probe %d (%x): Get value", i, x)
+					require.Equalf(t, gotOff, wantOff, "probe %d (%x): Get offset", i, x)
+					require.Equalf(t, gotSeek, wantSeek, "probe %d (%x): Seek", i, x)
+				}
 			}
 		})
 	}

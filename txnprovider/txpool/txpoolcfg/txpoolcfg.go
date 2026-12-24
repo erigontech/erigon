@@ -31,7 +31,7 @@ type Config struct {
 	BaseFeeSubPoolLimit int
 	QueuedSubPoolLimit  int
 	MinFeeCap           uint64
-	AccountSlots        uint64 // Executable slots guaranteed per account. The pool caps frame transactions per proxy at max(1, AccountSlots).
+	AccountSlots        uint64 // Per-sender spam threshold for ordinary transactions from peers. The count includes frame transactions.
 	BlobSlots           uint64 // Total number of blobs (not txns) allowed per account
 	TotalBlobPoolLimit  uint64 // Total number of blobs (not txns) allowed within the txpool
 	PriceBump           uint64 // Price bump percentage to replace an already existing transaction
@@ -45,6 +45,9 @@ type Config struct {
 	// the timer. Submitting more transactions leaves it running. The default is three hours.
 	// Zero disables dormancy eviction.
 	QueuedDormancyDuration time.Duration
+
+	// NewPeerAnnouncementsLimit caps the hashes announced to a newly connected peer. Zero disables the limit.
+	NewPeerAnnouncementsLimit uint64
 
 	// regular batch tasks processing
 	SyncToNewPeersEvery    time.Duration
@@ -69,7 +72,7 @@ var DefaultConfig = Config{
 
 	PendingSubPoolLimit: 10_000,
 	BaseFeeSubPoolLimit: 30_000,
-	QueuedSubPoolLimit:  30_000,
+	QueuedSubPoolLimit:  10_000,
 
 	MinFeeCap:          1,
 	AccountSlots:       16,   // TODO: to choose right value (16 to be compatible with Geth)
@@ -81,6 +84,8 @@ var DefaultConfig = Config{
 	MaxNonceGap: 64,
 
 	QueuedDormancyDuration: 3 * time.Hour,
+
+	NewPeerAnnouncementsLimit: 4096, // go-ethereum queues at most this many announced hashes per peer
 
 	NoGossip:     false,
 	MdbxWriteMap: false,
@@ -136,7 +141,6 @@ const (
 	BlobSlotsOverflow
 	BlobReplacementTypeMismatch
 	SkippedAfterKZGFailure // an earlier remote blob proof failed in this batch
-	FrameProxyLimit
 	FrameSignerLimit
 )
 
@@ -222,8 +226,6 @@ func (r DiscardReason) String() string {
 		return "EIP-7702 transaction with authority already reserved"
 	case InvalidFrame:
 		return "frame transaction failed validation"
-	case FrameProxyLimit:
-		return "frame proxy transaction limit reached"
 	case FrameValidationUnavailable:
 		return "frame transaction validation unavailable"
 	case FrameStateChanged:

@@ -64,8 +64,8 @@ type callFrame struct {
 	Gas            hexutil.Uint64  `json:"gas" ethjson:"quantity"`
 	StateGas       *hexutil.Uint64 `json:"stateGasReservoir,omitempty" ethjson:"quantity"` // amsterdam: reservoir at frame entry, present on every frame.
 	GasUsed        hexutil.Uint64  `json:"gasUsed" ethjson:"quantity"`                     // root frame: receipt gas after refund and floor; child frame: gas minus the gas_left returned, so it includes the state-gas spill.
-	RegularGasUsed *hexutil.Uint64 `json:"regularGasUsed,omitempty" ethjson:"quantity"`    // amsterdam root frame: execution block contribution before refunds, with calldata floor.
-	StateGasUsed   *hexutil.Int64  `json:"stateGasUsed,omitempty" ethjson:"quantity"`      // amsterdam root frame: nonnegative block contribution; EIP-8141 frame: the frame receipt's state gas.
+	RegularGasUsed *hexutil.Uint64 `json:"regularGasUsed,omitempty" ethjson:"quantity"`    // amsterdam root frame: the transaction's execution gas after the floor, before refunds; child frame outside EIP-8141 transactions: execution gas of the frame and its descendants, without state gas.
+	StateGasUsed   *hexutil.Int64  `json:"stateGasUsed,omitempty" ethjson:"quantity"`      // amsterdam root frame: nonnegative block contribution; child frame outside EIP-8141 transactions: signed net state gas of the frame and its descendants, 0 after a revert or halt; EIP-8141 frame: the frame receipt's state gas, none on its nested calls.
 	GasRefund      *hexutil.Uint64 `json:"gasRefund,omitempty" ethjson:"quantity"`
 	To             *common.Address `json:"to,omitempty" ethjson:"data"`
 	Input          hexutil.Bytes   `json:"input" ethjson:"data"`
@@ -249,6 +249,11 @@ func (t *callTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage
 	size -= 1
 
 	call.GasUsed = hexutil.Uint64(gasUsed.Execution + gasUsed.StateSpill)
+	if t.isAmsterdam && t.frameTx == nil {
+		call.RegularGasUsed = toHexUint64Ptr(gasUsed.Execution)
+		stateGasUsed := hexutil.Int64(gasUsed.State)
+		call.StateGasUsed = &stateGasUsed
+	}
 	call.processOutput(output, err)
 	t.callstack[size-1].Calls = append(t.callstack[size-1].Calls, call)
 }
@@ -300,7 +305,7 @@ func (t *callTracer) OnTxEndV2(receipt *types.Receipt, txnGasUsage mdgas.TxnGasU
 			stateGasUsed := hexutil.Int64(frame.GasUsed.State)
 			call.StateGasUsed = &stateGasUsed
 			if t.config.WithLog {
-				// An atomic batch or ASSERT failure can remove logs from a
+				// A failed atomic batch can remove logs from a
 				// successful frame, without changing its receipt status.
 				clearFailedLogs(call, len(frame.Logs) == 0)
 			}

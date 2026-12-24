@@ -1392,7 +1392,7 @@ func TestUpdateCheckpointsPrunesOperationsWithExactFinalizedState(t *testing.T) 
 
 func TestAllAttesterSlashingIndicesSeen(t *testing.T) {
 	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000110},
+		seenAttesterSlashingIndices: []byte{0b00000110},
 	}
 
 	require.True(t, store.allAttesterSlashingIndicesSeen([]uint64{1, 2}))
@@ -1421,7 +1421,7 @@ func TestAttesterSlashingRejectsDisjointIndices(t *testing.T) {
 func TestAttesterSlashingSeenCheckPrecedesValidation(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	store := attesterSlashingTestStore(state.New(&cfg))
-	store.equivocatingIndicies = []byte{0b00000010}
+	store.seenAttesterSlashingIndices = []byte{0b00000010}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(2048, []uint64{1}),
@@ -1436,13 +1436,13 @@ func TestAttesterSlashingSeenCheckPrecedesValidation(t *testing.T) {
 	require.ErrorIs(t, err, ErrIgnore)
 }
 
-// A slashing whose indices are all already equivocating is ignored without the fork-choice write lock, so such
+// A slashing whose indices were all already seen is ignored without the fork-choice write lock, so such
 // messages cannot hold up block and attestation processing.
 func TestOnAttesterSlashingIgnoresSeenIndicesWithoutWriteLock(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	store := &ForkChoiceStore{
-		operationsPool:       pool.NewOperationsPool(&cfg),
-		equivocatingIndicies: []byte{0b00000010},
+		operationsPool:              pool.NewOperationsPool(&cfg),
+		seenAttesterSlashingIndices: []byte{0b00000010},
 	}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
@@ -1467,7 +1467,7 @@ func TestOnAttesterSlashingIgnoresSeenIndicesWithoutWriteLock(t *testing.T) {
 func TestAttesterSlashingSeenCheckHandlesUnsortedIndices(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	store := attesterSlashingTestStore(state.New(&cfg))
-	store.equivocatingIndicies = []byte{0b00000010}
+	store.seenAttesterSlashingIndices = []byte{0b00000010}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(2048, []uint64{2, 1}),
@@ -1485,7 +1485,7 @@ func TestAttesterSlashingSeenCheckHandlesUnsortedIndices(t *testing.T) {
 func TestAttesterSlashingRejectsIndicesOverLimitBeforeSeenCheck(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	store := attesterSlashingTestStore(state.New(&cfg))
-	store.equivocatingIndicies = []byte{0b00000010}
+	store.seenAttesterSlashingIndices = []byte{0b00000010}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(1, []uint64{2, 1}),
@@ -1558,8 +1558,7 @@ func TestAttesterSlashingValidatesSeenSlashingWhenRequested(t *testing.T) {
 		Attestation_1: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_1.AttestingIndices},
 		Attestation_2: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_2.AttestingIndices},
 	}
-	store.setUnequivocating(0)
-	store.setUnequivocating(1)
+	store.markAttesterSlashingIndicesSeen([]uint64{0, 1})
 
 	require.EqualError(t, store.OnAttesterSlashing(invalid, false, true), "invalid attester slashing data")
 	require.ErrorIs(t, store.OnAttesterSlashing(valid, true, true), ErrIgnore)
@@ -1568,8 +1567,7 @@ func TestAttesterSlashingValidatesSeenSlashingWhenRequested(t *testing.T) {
 
 func TestAttesterSlashingRejectsKnownSlashingWithoutSlashableValidators(t *testing.T) {
 	store, _, slashing := attesterSlashingFixture(t, true)
-	store.setUnequivocating(0)
-	store.setUnequivocating(1)
+	store.markAttesterSlashingIndicesSeen([]uint64{0, 1})
 
 	require.EqualError(t, store.OnAttesterSlashing(slashing, true, true), "no slashable validators in intersection")
 }
@@ -2326,9 +2324,9 @@ func (g *getFinalizedExecutionHashForkGraph) GetBlock(blockRoot common.Hash) (*c
 	return block, block != nil
 }
 
-func (g *getFinalizedExecutionHashForkGraph) RangeRetainedBlocks(visit func(*cltypes.BeaconBlock)) {
-	for _, block := range g.blocks {
-		visit(block.Block)
+func (g *getFinalizedExecutionHashForkGraph) RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock)) {
+	for root, block := range g.blocks {
+		visit(root, block.Block)
 	}
 }
 

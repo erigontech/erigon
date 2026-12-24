@@ -82,6 +82,11 @@ func TestTraceBlockParallelMatchesSequential(t *testing.T) {
 	configs := map[string]func() *tracersConfig.TraceConfig{
 		"callTracer withLog":      withLogCallTracer,
 		"prestateTracer diffMode": prestateDiffTracer,
+		"erc7562Tracer withLog": func() *tracersConfig.TraceConfig {
+			name := "erc7562Tracer"
+			cfg := json.RawMessage(`{"withLog":true}`)
+			return &tracersConfig.TraceConfig{Tracer: &name, TracerConfig: &cfg}
+		},
 	}
 	for name, config := range configs {
 		t.Run(name, func(t *testing.T) {

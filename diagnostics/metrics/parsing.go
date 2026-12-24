@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -74,39 +75,26 @@ func parseTags(s string) (prometheus.Labels, error) {
 		if len(s) == 0 || s[0] != '"' {
 			return nil, fmt.Errorf("missing starting `\"` for %q value; tail=%q", ident, s)
 		}
-		s = s[1:]
-
-		var valueBuilder strings.Builder
-
-		for {
-			n = strings.IndexByte(s, '"')
-			if n < 0 {
-				return nil, fmt.Errorf("missing trailing `\"` for %q value; tail=%q", ident, s)
-			}
-			m := n
-			for m > 0 && s[m-1] == '\\' {
-				m--
-			}
-			if (n-m)%2 == 1 {
-				valueBuilder.WriteString(s[:n])
-				s = s[n+1:]
-				continue
-			}
-			valueBuilder.WriteString(s[:n])
-			if labels == nil {
-				labels = prometheus.Labels{}
-			}
-			labels[ident] = valueBuilder.String()
-			s = s[n+1:]
-			if len(s) == 0 {
-				return labels, nil
-			}
-			if !strings.HasPrefix(s, ",") {
-				return nil, fmt.Errorf("missing `,` after %q value; tail=%q", ident, s)
-			}
-			s = skipSpace(s[1:])
-			break
+		quoted, err := strconv.QuotedPrefix(s)
+		if err != nil {
+			return nil, fmt.Errorf("invalid quoted value for %q: %w", ident, err)
 		}
+		value, err := strconv.Unquote(quoted)
+		if err != nil {
+			return nil, fmt.Errorf("cannot unquote value for %q: %w", ident, err)
+		}
+		if labels == nil {
+			labels = prometheus.Labels{}
+		}
+		labels[ident] = value
+		s = s[len(quoted):]
+		if len(s) == 0 {
+			return labels, nil
+		}
+		if s[0] != ',' {
+			return nil, fmt.Errorf("missing `,` after %q value; tail=%q", ident, s)
+		}
+		s = skipSpace(s[1:])
 	}
 }
 

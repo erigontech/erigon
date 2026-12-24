@@ -20,7 +20,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -37,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
@@ -287,6 +290,92 @@ func TestMapResultsMarshalAsJSONDoes(t *testing.T) {
 			require.NoError(t, s.Flush())
 
 			require.Equal(t, string(want), string(s.Buffer()), "bytes and key order must match encoding/json")
+		})
+	}
+}
+
+func TestTxPoolContentFromSkipsOtherSenders(t *testing.T) {
+	to := common.HexToAddress("0x1234567890123456789012345678901234567890")
+	rlpOf := func(txn types.Transaction) []byte {
+		buf := bytes.NewBuffer(nil)
+		require.NoError(t, txn.MarshalBinary(buf))
+		return buf.Bytes()
+	}
+	legacy := rlpOf(types.NewTransaction(0, to, uint256.NewInt(1), params.TxGas, uint256.NewInt(10), nil))
+	baseFee := rlpOf(types.NewTransaction(1, to, uint256.NewInt(1), params.TxGas, uint256.NewInt(10), nil))
+	queued := rlpOf(types.NewTransaction(5, to, uint256.NewInt(1), params.TxGas, uint256.NewInt(10), nil))
+	otherTx := rlpOf(types.NewTransaction(3, to, uint256.NewInt(1), params.TxGas, uint256.NewInt(10), nil))
+	blobRlp, _ := types.MakeBlobTxnRlp()
+	broken := []byte{0xff}
+
+	sender := common.HexToAddress("0xfe00000000000000000000000000000000000001")
+	other := common.HexToAddress("0xfe00000000000000000000000000000000000002")
+	s, o := gointerfaces.ConvertAddressToH160(sender), gointerfaces.ConvertAddressToH160(other)
+	tx := func(typ txpoolproto.AllReply_TxnType, from *typesproto.H160, rlp []byte) *txpoolproto.AllReply_Tx {
+		return &txpoolproto.AllReply_Tx{TxnType: typ, Sender: from, RlpTx: rlp}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		txs         []*txpoolproto.AllReply_Tx
+		addr        common.Address
+		wantPending []string
+		wantQueued  []string
+		wantErr     bool
+	}{
+		{
+			name: "other sender's undecodable transaction is skipped",
+			txs:  []*txpoolproto.AllReply_Tx{tx(txpoolproto.AllReply_PENDING, o, broken), tx(txpoolproto.AllReply_PENDING, s, blobRlp)},
+			addr: sender, wantPending: []string{"7"},
+		},
+		{
+			name: "undecodable transaction after the requested ones is skipped",
+			txs:  []*txpoolproto.AllReply_Tx{tx(txpoolproto.AllReply_PENDING, s, legacy), tx(txpoolproto.AllReply_QUEUED, o, broken)},
+			addr: sender, wantPending: []string{"0"},
+		},
+		{
+			name: "other sender's valid transactions are excluded",
+			txs: []*txpoolproto.AllReply_Tx{
+				tx(txpoolproto.AllReply_PENDING, o, otherTx), tx(txpoolproto.AllReply_PENDING, s, legacy), tx(txpoolproto.AllReply_QUEUED, o, otherTx),
+			},
+			addr: sender, wantPending: []string{"0"},
+		},
+		{
+			name: "pending, base fee and queued split is kept",
+			txs: []*txpoolproto.AllReply_Tx{
+				tx(txpoolproto.AllReply_PENDING, s, legacy), tx(txpoolproto.AllReply_BASE_FEE, s, baseFee),
+				tx(txpoolproto.AllReply_QUEUED, s, queued), tx(txpoolproto.AllReply_PENDING, o, broken),
+			},
+			addr: sender, wantPending: []string{"0", "1"}, wantQueued: []string{"5"},
+		},
+		{
+			name: "sender without transactions gets empty maps",
+			txs:  []*txpoolproto.AllReply_Tx{tx(txpoolproto.AllReply_PENDING, o, broken)},
+			addr: sender,
+		},
+		{
+			name: "empty pool gives empty maps",
+			addr: sender,
+		},
+		{
+			name:    "requested sender's undecodable transaction still fails",
+			txs:     []*txpoolproto.AllReply_Tx{tx(txpoolproto.AllReply_PENDING, s, legacy), tx(txpoolproto.AllReply_QUEUED, s, broken)},
+			addr:    sender,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := NewTxPoolAPI(nil, &stubPoolContentClient{all: &txpoolproto.AllReply{Txs: tc.txs}})
+			content, err := api.ContentFrom(context.Background(), tc.addr)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "decoding transaction from: ff")
+				return
+			}
+			require.NoError(t, err)
+			require.ElementsMatch(t, tc.wantPending, slices.Collect(maps.Keys(content["pending"])))
+			require.ElementsMatch(t, tc.wantQueued, slices.Collect(maps.Keys(content["queued"])))
+			require.NotNil(t, content["pending"])
+			require.NotNil(t, content["queued"])
 		})
 	}
 }

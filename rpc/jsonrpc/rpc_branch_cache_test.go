@@ -118,7 +118,7 @@ func TestSimulateV1IgnoresSharedBranchCache(t *testing.T) {
 			Value: value,
 			Gas:   &gas,
 		}}}},
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	assertPoisoned()

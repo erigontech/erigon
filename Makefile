@@ -107,7 +107,8 @@ default_test_timeout      := 20m
 default_test_race_timeout := 60m
 
 GOTEST_PACKAGES = ./...
-GOTEST = $(GO_BUILD_ENV) GODEBUG=$(GODEBUG) GOTRACEBACK=1 $(GO) test $(GO_FLAGS) $(GOTEST_PACKAGES)
+GOTEST_CMD = $(GO_BUILD_ENV) GODEBUG=$(GODEBUG) GOTRACEBACK=1 $(GO) test
+GOTEST = $(GOTEST_CMD) $(GO_FLAGS) $(GOTEST_PACKAGES)
 
 GOINSTALL = go install -trimpath
 GOLANGCI = $(GO) tool -modfile=golangci-lint.mod golangci-lint
@@ -125,7 +126,7 @@ ifeq ($(OS),Linux)
 PROTOC_OS = linux
 endif
 
-PROTOC_VERSION = 36.0
+PROTOC_VERSION = 37.1
 PROTOC_INCLUDE = build/include/google
 PROTO_PATH = node/interfaces
 
@@ -253,6 +254,40 @@ test-short: test-filtered
 
 test-all: override GO_FLAGS := -timeout $(default_test_timeout) $(GO_FLAGS)
 test-all: test-filtered
+
+## test-cl-crypto-pq:                 test and lint cl/crypto/pq with and without leanvm
+ifneq ($(filter test-cl-crypto-pq,$(MAKECMDGOALS)),)
+$(call check_tools,yq,test-cl-crypto-pq target)
+endif
+.PHONY: test-cl-crypto-pq
+ifeq ($(shell uname -s),Linux)
+CL_CRYPTO_PQ_LINK := ldflags=$$($(GO) -C cl/crypto/pq env CGO_LDFLAGS) && CGO_LDFLAGS="$$ldflags -Wl,--no-relax"
+endif
+test-cl-crypto-pq: export CGO_ENABLED := 1
+test-cl-crypto-pq:
+	$(GO) -C cl/crypto/pq mod tidy -diff
+	$(GO) -C cl/crypto/pq test ./...
+	$(CL_CRYPTO_PQ_LINK) $(GO) -C cl/crypto/pq test -tags leanvm ./...
+	set -e; cd cl/crypto/pq; \
+	cfg=$$(mktemp ../../../golangci-pq-XXXXXX); \
+	trap 'rm -f "$$cfg"' EXIT; \
+	yq '.linters.settings.gocritic.enabled-checks -= ["ruleguard"] | del(.linters.settings.gocritic.settings.ruleguard)' ../../../.golangci.yml > "$$cfg"; \
+	$(GO) tool -modfile=../../../golangci-lint.mod golangci-lint run --config "$$cfg" ./...; \
+	$(GO) tool -modfile=../../../golangci-lint.mod golangci-lint run --config "$$cfg" --build-tags leanvm ./...
+
+## test-unwind:                       execution suites affected by commitment batching
+.PHONY: test-unwind
+test-unwind: override GOTEST_PACKAGES = ./execution/engineapi ./execution/execmodule ./execution/execmodule/execmoduletester ./execution/stagedsync ./execution/stagedsync/stageloop
+test-unwind: override GO_FLAGS := -timeout=20m -count=1 $(GO_FLAGS)
+test-unwind:
+	$(GOTEST)
+	$(GOTEST_CMD) -run '^TestRecreatedStorageBranchSurvivesNextBlock$$' $(GO_FLAGS) ./execution/tests
+
+.PHONY: test-reorg-schedules
+test-reorg-schedules: override GOTEST_PACKAGES = ./execution/engineapi
+test-reorg-schedules: override GO_FLAGS := -timeout=25m -count=1 -run '^TestEngineApiReorgSchedules$$' -v $(GO_FLAGS)
+test-reorg-schedules:
+	$(GOTEST)
 
 ## test-fixtures:                      download & verify all pinned test fixture tarballs
 .PHONY: test-fixtures
@@ -501,6 +536,22 @@ check-kurtosis:
 ## test-kurtosis-setup:             test the bounded Kurtosis CI setup
 test-kurtosis-setup:
 	@bash .github/actions/setup-kurtosis/setup.test.sh
+
+.PHONY: verify-reorg-proofs test-reorg-devnet-driver test-reorg-devnet
+REORG_PROOF_VERIFIER := $(GOBIN)/verify-reorg-proofs$(GOEXE)
+verify-reorg-proofs:
+	$(GO) build -o "$(REORG_PROOF_VERIFIER)" ./tools/verify-reorg-proofs
+
+test-reorg-devnet-driver test-reorg-devnet: export REORG_PROOF_VERIFIER := $(REORG_PROOF_VERIFIER)
+test-reorg-devnet-driver: verify-reorg-proofs
+	python3 -m unittest tools/test_reorg_devnet_test.py
+
+## test-reorg-devnet:               move the witness from A to B and back, heal the network, then restart its execution client (test/erigon:current)
+test-reorg-devnet: export KURTOSIS ?= kurtosis
+test-reorg-devnet: export REORG_ENCLAVE ?= unwind-reorg
+test-reorg-devnet: verify-reorg-proofs
+	"$$KURTOSIS" run --privileged --enclave="$$REORG_ENCLAVE" tools/kurtosis/reorg --args-file .github/workflows/kurtosis/reorg-bounce.io
+	python3 tools/test-reorg-devnet.py -- "$$REORG_ENCLAVE"
 
 kurtosis-pectra-assertoor:	check-kurtosis
 	@$(call run-kurtosis-assertoor,".github/workflows/kurtosis/pectra.io")

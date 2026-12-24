@@ -117,6 +117,8 @@ const (
 	// publishing snapshots for external distribution.
 	Publishable Check = "Publishable"
 
+	AccessorSalt Check = "AccessorSalt"
+
 	// ReceiptRootIntegrity verifies that receipts from RCache domain produce receipt roots
 	// matching block headers. Reads receipts from RCache, computes the receipt root via
 	// DeriveSha, and compares it with block.header.ReceiptHash. Similar to StateRootVerifyByHistory
@@ -142,9 +144,9 @@ const (
 
 	CaplinState Check = "CaplinState"
 
-	// TorrentPieces re-hashes data files against their .torrent piece hashes. It runs as a
-	// pre-pass rather than from the check loop, because only --file-integrity-cache enables
-	// it, but it is named so --skip-check can turn it off like any other check.
+	// TorrentPieces re-hashes data files against their .torrent piece hashes. With
+	// --file-integrity-cache it runs as a pre-pass, otherwise from the check loop when
+	// --check names it. --skip-check turns it off like any other check.
 	TorrentPieces Check = "TorrentPieces"
 
 	// CodeHash verifies that the code domain holds the code of each account's code hash: in the
@@ -161,7 +163,7 @@ const (
 // FastChecks is ordered cheapest → heaviest so time-budgeted runs give unused
 // budget to the heavier checks at the tail.
 var FastChecks = []Check{
-	Publishable, HeaderNoGaps, BlocksTxnID, Blocks, CaplinStateRoots,
+	Publishable, AccessorSalt, HeaderNoGaps, BlocksTxnID, Blocks, CaplinStateRoots,
 	ReceiptsNoDups, RCacheNoDups, ReceiptRootIntegrity, InvertedIndex, CommitmentRoot, CommitmentKvi,
 	HistoryNoSystemTxs, CommitmentHistVal, StateRootVerifyByHistory,
 }

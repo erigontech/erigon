@@ -46,6 +46,60 @@ func newMockHttpServer(expectedState *state.CachingBeaconState, sent *bool) *htt
 	return mockServer
 }
 
+func TestRemoteCheckpointSyncChecksStateVersion(t *testing.T) {
+	fixture := tests.GetGloasFixture("empty_epoch_transition", false, 0)
+	encoded, err := fixture.PreState.EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name   string
+		header string
+		pq     bool
+	}{
+		{name: "no header", pq: true},
+		{name: "gloas header at PQ", header: "gloas", pq: true},
+		{name: "glamsterdam header at PQ", header: "glamsterdam", pq: true},
+		{name: "gloas", header: "gloas"},
+		{name: "glamsterdam", header: "glamsterdam"},
+		{name: "pq", header: "pq"},
+		{name: "PQ", header: "PQ"},
+		{name: "eip8483", header: "eip8483"},
+		{name: "unknown-fork", header: "unknown-fork"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc(beaconStatePath, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				if tc.header != "" {
+					w.Header().Set("Eth-Consensus-Version", tc.header)
+				}
+				_, _ = w.Write(encoded)
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			setCheckpointURLs(t, server.URL)
+
+			cfg := *fixture.Config
+			if tc.pq {
+				cfg.HezeForkEpoch, cfg.PQForkEpoch = 0, 0
+				require.Equal(t, clparams.PQVersion, cfg.GetCurrentStateVersion(fixture.PreState.Slot()/cfg.SlotsPerEpoch))
+			}
+			syncer := NewRemoteCheckpointSync(&cfg, chainspec.MainnetChainID)
+			got, err := syncer.GetLatestBeaconState(t.Context())
+			switch {
+			case tc.pq:
+				require.EqualError(t, err, fmt.Sprintf("checkpoint sync decode failed unknown state version %d", clparams.PQVersion))
+				require.Nil(t, got)
+			case tc.header == "gloas" || tc.header == "glamsterdam":
+				require.NoError(t, err)
+				assertSameRoot(t, fixture.PreState, got)
+			default:
+				require.ErrorContains(t, err, "unsupported fork version")
+				require.Nil(t, got)
+			}
+		})
+	}
+}
+
 func TestCheckpointEnvelopeRejectsConfiguredRequestLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxBuilderDepositRequestsPerPayload = 1
@@ -61,7 +115,7 @@ func TestCheckpointEnvelopeRejectsConfiguredRequestLimit(t *testing.T) {
 
 	syncer := &RemoteCheckpointSync{beaconConfig: &cfg, net: chainspec.MainnetChainID, timeout: CheckpointHttpTimeout}
 	_, err = syncer.fetchEnvelope(context.Background(), server.URL+"/eth/v2/debug/beacon/states/finalized")
-	require.ErrorContains(t, err, "builder deposits")
+	require.ErrorContains(t, err, "list too big")
 }
 
 // newMockFailingHttpServer creates a mock HTTP server that always fails with 500 so remote
@@ -229,6 +283,47 @@ func TestRemoteCheckpointSyncFetchEnvelopeUsesStandardPath(t *testing.T) {
 	require.NotNil(t, got)
 }
 
+func TestFetchFinalizedEnvelopeSkipsDefaultEndpoints(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	encoded, err := (&cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(&cfg)}).EncodeSSZ(nil)
+	require.NoError(t, err)
+	newServer := func(requests *int) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			*requests++
+			_, _ = w.Write(encoded)
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+
+	for _, tc := range []struct {
+		name   string
+		custom bool
+	}{
+		{name: "no custom URL"},
+		{name: "custom URL", custom: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var defaultRequests, customRequests int
+			net := clparams.NetworkType(chainspec.MainnetChainID)
+			prev := clparams.CheckpointSyncEndpoints[net]
+			t.Cleanup(func() { clparams.CheckpointSyncEndpoints[net] = prev })
+			clparams.CheckpointSyncEndpoints[net] = []string{newServer(&defaultRequests).URL + beaconStatePath}
+			setCheckpointURLs(t)
+			if tc.custom {
+				setCheckpointURLs(t, newServer(&customRequests).URL)
+			}
+
+			got := FetchFinalizedEnvelope(t.Context(), &cfg, clparams.CaplinConfig{NetworkId: net})
+
+			require.Zero(t, defaultRequests)
+			require.Equal(t, tc.custom, got != nil)
+			require.Equal(t, tc.custom, customRequests == 1)
+		})
+	}
+}
+
 func TestRemoteCheckpointSyncRejectsOversizedEnvelopeResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(make([]byte, clparams.MaxChunkSize+1))
@@ -240,21 +335,32 @@ func TestRemoteCheckpointSyncRejectsOversizedEnvelopeResponse(t *testing.T) {
 	require.ErrorContains(t, err, "too large")
 }
 
-func TestRemoteCheckpointSyncRejectsPreGloasEnvelopeVersion(t *testing.T) {
+func TestRemoteCheckpointSyncRejectsUnsupportedEnvelopeVersions(t *testing.T) {
 	envelope := &cltypes.SignedExecutionPayloadEnvelope{
 		Message: cltypes.NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig),
 	}
 	encoded, err := envelope.EncodeSSZ(nil)
 	require.NoError(t, err)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Eth-Consensus-Version", clparams.FuluVersion.String())
-		_, _ = w.Write(encoded)
-	}))
-	defer server.Close()
-	syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, time.Second}
+	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.PQVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/eth/v1/beacon/execution_payload_envelopes/finalized", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Eth-Consensus-Version", version.String())
+				_, _ = w.Write(encoded)
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			syncer := &RemoteCheckpointSync{&clparams.MainnetBeaconConfig, chainspec.MainnetChainID, time.Second}
 
-	_, err = syncer.fetchEnvelope(context.Background(), server.URL+beaconStatePath)
-	require.ErrorContains(t, err, "consensus version")
+			got, err := syncer.fetchEnvelope(t.Context(), server.URL+beaconStatePath)
+			if version == clparams.FuluVersion {
+				require.EqualError(t, err, "finalized envelope consensus version: execution payload envelope consensus version fulu predates Gloas")
+			} else {
+				require.EqualError(t, err, fmt.Sprintf("finalized envelope consensus version: unsupported fork version %s", version))
+			}
+			require.Nil(t, got)
+		})
+	}
 }
 
 func TestRemoteCheckpointSyncRejectsHTML(t *testing.T) {

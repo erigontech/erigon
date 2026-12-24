@@ -140,3 +140,12 @@ func makeBenchBlock() *Block {
 	}
 	return NewBlock(header, txs, uncles, receipts, nil /* withdrawals */, nil)
 }
+
+func BenchmarkBlockSize(b *testing.B) {
+	block := makeBenchBlock()
+	header, txs, uncles := block.HeaderNoCopy(), block.Transactions(), block.Uncles()
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = NewBlockFromStorage(block.Hash(), header, txs, uncles, nil, nil).Size()
+	}
+}

@@ -6,7 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -32,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -89,11 +94,11 @@ func (s *anchorEnvelopeTestStore) HasEnvelope(root common.Hash) bool {
 	return root == s.root && s.envelope != nil
 }
 
-func (s *anchorEnvelopeTestStore) GetStateAtBlockRoot(root common.Hash) (*state2.CachingBeaconState, error) {
-	if root != s.root {
-		return nil, nil
+func (s *anchorEnvelopeTestStore) ViewStateAtBlockRoot(root common.Hash, fn func(*state2.CachingBeaconState) error) error {
+	if root != s.root || s.state == nil {
+		return errors.New("block state not found")
 	}
-	return s.state, nil
+	return fn(s.state)
 }
 
 func (s *selectedHeadEnvelopeTestStore) HasEnvelope(root common.Hash) bool {
@@ -636,19 +641,10 @@ func TestGloasRecoveryReleasesTerminalPayload(t *testing.T) {
 			envelope := graph.envelopes[parentRoot]
 			delete(graph.envelopes, parentRoot)
 
-			head := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
-			head.Block.Slot = parent.Block.Slot
-			head.Block.ParentRoot = parent.Block.ParentRoot
-			head.Block.StateRoot = parent.Block.StateRoot
-			head.Block.Body.SignedExecutionPayloadBid.Message = parent.Block.Body.SignedExecutionPayloadBid.Message.Copy()
-			head.Block.Body.SignedExecutionPayloadBid.Message.BlockHash[0] ^= 1
-			graph.insertOnAdd = true
-			require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), head, false, false, false))
-			headRoot, err := head.Block.HashSSZ()
-			require.NoError(t, err)
+			headRoot := addEmptySiblingHead(t, cfg, graph, parent)
 			selectedRoot, _, err := cfg.forkChoice.GetHead(nil)
 			require.NoError(t, err)
-			require.Equal(t, common.Hash(headRoot), selectedRoot)
+			require.Equal(t, headRoot, selectedRoot)
 
 			switch verdict {
 			case "invalidated":
@@ -662,6 +658,10 @@ func TestGloasRecoveryReleasesTerminalPayload(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 
+			if verdict == "invalidated during recovery" {
+				recoverMissingEnvelopes(ctx, cfg)
+				waitForGloasEnvelopeRecovery(t, cfg)
+			}
 			for range 2 {
 				recoverMissingEnvelopes(ctx, cfg)
 				require.Equal(t, verdict == "rejected", cfg.forkChoice.IsEnvelopeRejected(parentRoot))
@@ -679,6 +679,193 @@ func TestGloasRecoveryReleasesTerminalPayload(t *testing.T) {
 			}
 		})
 	}
+}
+
+// addEmptySiblingHead adds a head that does not build on the payload of parent.
+func addEmptySiblingHead(t *testing.T, cfg *Cfg, graph *chainTipBatchForkGraph, parent *cltypes.SignedBeaconBlock) common.Hash {
+	t.Helper()
+	head := cltypes.NewSignedBeaconBlock(cfg.beaconCfg, clparams.GloasVersion)
+	head.Block.Slot = parent.Block.Slot
+	head.Block.ParentRoot = parent.Block.ParentRoot
+	head.Block.StateRoot = parent.Block.StateRoot
+	head.Block.Body.SignedExecutionPayloadBid.Message = parent.Block.Body.SignedExecutionPayloadBid.Message.Copy()
+	head.Block.Body.SignedExecutionPayloadBid.Message.BlockHash[0] ^= 1
+	graph.insertOnAdd = true
+	require.NoError(t, cfg.forkChoice.OnBlock(t.Context(), head, false, false, false))
+	headRoot, err := head.Block.HashSSZ()
+	require.NoError(t, err)
+	return headRoot
+}
+
+type blockedRecovery struct {
+	cfg        *Cfg
+	graph      *chainTipBatchForkGraph
+	sentinel   *chainTipBatchEnvelopeSentinel
+	parentRoot common.Hash
+	headRoot   common.Hash
+	requests   atomic.Int32
+	release    func()
+}
+
+// newBlockedRecoveryFixture leaves one pending root whose envelope request blocks until release or its context ends.
+func newBlockedRecoveryFixture(t *testing.T) *blockedRecovery {
+	t.Helper()
+	cfg, graph, parentRoot, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	envelope := graph.envelopes[parentRoot]
+	delete(graph.envelopes, parentRoot)
+	f := &blockedRecovery{cfg: cfg, graph: graph, parentRoot: parentRoot}
+	f.headRoot = addEmptySiblingHead(t, cfg, graph, graph.parents[parentRoot])
+
+	peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
+	f.sentinel = sentinel
+	released := make(chan struct{})
+	f.release = sync.OnceFunc(func() { close(released) })
+	sentinel.onRequest = func(ctx context.Context) error {
+		f.requests.Add(1)
+		select {
+		case <-released:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	cfg.rpc = peerRPC
+	cfg.gloasEnvelopeRecoveryPending = []common.Hash{parentRoot}
+	t.Cleanup(func() {
+		f.release()
+		waitForGloasEnvelopeRecovery(t, cfg)
+	})
+	return f
+}
+
+// waitForRequests waits until the peers got count requests.
+func (f *blockedRecovery) waitForRequests(t *testing.T, count int32) {
+	t.Helper()
+	require.Eventually(t, func() bool { return f.requests.Load() == count }, time.Second, time.Millisecond)
+}
+
+func waitForGloasEnvelopeRecovery(t *testing.T, cfg *Cfg) {
+	t.Helper()
+	require.Eventually(t, func() bool { return !cfg.gloasEnvelopeRecoveryBusy.Load() }, 5*time.Second, time.Millisecond)
+}
+
+func TestChainTipSyncDoesNotWaitForEnvelopeRecovery(t *testing.T) {
+	f := newBlockedRecoveryFixture(t)
+	cfg := f.cfg
+	// The head has an envelope, so only the recovery asks peers.
+	f.graph.envelopes[f.headRoot] = &cltypes.SignedExecutionPayloadEnvelope{}
+	slot := f.graph.parents[f.parentRoot].Block.Slot
+	args := Args{seenSlot: slot, targetSlot: slot}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	pass := func() {
+		started := time.Now()
+		require.NoError(t, chainTipSync(ctx, log.Root(), cfg, args))
+		require.Less(t, time.Since(started), 2*time.Second, "chainTipSync waited for envelope recovery")
+	}
+
+	pass()
+	f.waitForRequests(t, 1)
+	pass()
+	require.Never(t, func() bool { return f.requests.Load() > 1 }, 100*time.Millisecond, time.Millisecond)
+
+	f.release()
+	waitForGloasEnvelopeRecovery(t, cfg)
+	require.True(t, cfg.forkChoice.HasEnvelope(f.parentRoot))
+	pass()
+	require.NotContains(t, cfg.gloasEnvelopeRecoveryPending, f.parentRoot)
+}
+
+func TestGloasRecoveryRetriesFailedBatch(t *testing.T) {
+	f := newBlockedRecoveryFixture(t)
+
+	for attempt := range int32(2) {
+		ctx, cancel := context.WithCancel(t.Context())
+		recoverMissingEnvelopes(ctx, f.cfg)
+		f.waitForRequests(t, attempt+1)
+		cancel()
+		waitForGloasEnvelopeRecovery(t, f.cfg)
+		require.False(t, f.cfg.forkChoice.HasEnvelope(f.parentRoot))
+		require.Contains(t, f.cfg.gloasEnvelopeRecoveryPending, f.parentRoot)
+	}
+}
+
+func TestGloasRecoveryKeepsStateWhileBatchIsInFlight(t *testing.T) {
+	f := newBlockedRecoveryFixture(t)
+	cfg := f.cfg
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	recoverMissingEnvelopes(ctx, cfg)
+	f.waitForRequests(t, 1)
+
+	// A pass would release this root and replace the head.
+	unknown := common.HexToHash("0x99")
+	cfg.gloasEnvelopeRecoveryPending = []common.Hash{unknown}
+	cfg.gloasEnvelopeRecoveryCursor = unknown
+	cfg.gloasEnvelopeRecoveryHead = unknown
+	cfg.gloasEnvelopeRecoveryReplace = 5
+	recoverMissingEnvelopes(ctx, cfg)
+
+	require.Equal(t, []common.Hash{unknown}, cfg.gloasEnvelopeRecoveryPending)
+	require.Equal(t, unknown, cfg.gloasEnvelopeRecoveryCursor)
+	require.Equal(t, unknown, cfg.gloasEnvelopeRecoveryHead)
+	require.Equal(t, 5, cfg.gloasEnvelopeRecoveryReplace)
+	require.Never(t, func() bool { return f.requests.Load() > 1 }, 100*time.Millisecond, time.Millisecond)
+}
+
+func TestGloasRecoverySurvivesPanic(t *testing.T) {
+	f := newBlockedRecoveryFixture(t)
+	f.sentinel.onRequest = func(context.Context) error {
+		f.requests.Add(1)
+		panic("bad peer response")
+	}
+
+	for attempt := range int32(2) {
+		recoverMissingEnvelopes(t.Context(), f.cfg)
+		f.waitForRequests(t, attempt+1)
+		waitForGloasEnvelopeRecovery(t, f.cfg)
+	}
+}
+
+func TestGloasRecoveryAsksUntriedRootsFirstAfterFailedBatch(t *testing.T) {
+	f := newBlockedRecoveryFixture(t)
+	parent := f.graph.parents[f.parentRoot]
+	var pending []common.Hash
+	for i := range maxGloasAncestorVisitsPerCycle + 8 {
+		block := cltypes.NewSignedBeaconBlock(f.cfg.beaconCfg, clparams.GloasVersion)
+		block.Block.Slot = parent.Block.Slot
+		block.Block.ProposerIndex = uint64(i + 1)
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		f.graph.parents[root] = block
+		pending = append(pending, root)
+	}
+	f.cfg.gloasEnvelopeRecoveryPending = slices.Clone(pending)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	recoverMissingEnvelopes(ctx, f.cfg)
+	f.waitForRequests(t, 1)
+	cancel()
+	waitForGloasEnvelopeRecovery(t, f.cfg)
+
+	want := append(slices.Clone(pending[maxGloasAncestorVisitsPerCycle:]), pending[:maxGloasAncestorVisitsPerCycle]...)
+	require.Equal(t, want, f.cfg.gloasEnvelopeRecoveryPending)
+}
+
+func TestFetchParentEnvelopesAsksOnceForRootWithUnknownBlock(t *testing.T) {
+	cfg, graph, parentRoot, _, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, graph.envelopes[parentRoot])
+	cfg.rpc = peerRPC
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	unknownBlock := func(common.Hash) (*cltypes.SignedBeaconBlock, bool) { return nil, false }
+	envelopes := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+
+	fetchParentEnvelopes(ctx, cfg, [][32]byte{parentRoot}, envelopes, network2.NewEnvelopeBlockValidator(cfg.beaconCfg, unknownBlock))
+
+	require.Empty(t, envelopes)
+	require.Equal(t, 1, sentinel.calls)
 }
 
 func TestGloasRecoveryPendingReleasesOnlyRootsOutsideForkChoiceOwnership(t *testing.T) {
@@ -814,6 +1001,7 @@ type gloasCollectorTest struct {
 	flushCtx   context.Context
 	err        error
 	flushErr   error
+	onFlush    func()
 }
 
 func (c *gloasCollectorTest) AddGloasBlock(*cltypes.BeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) error {
@@ -829,6 +1017,9 @@ func (c *gloasCollectorTest) AddBlock(*cltypes.BeaconBlock) error {
 func (c *gloasCollectorTest) Flush(ctx context.Context) error {
 	c.flushCalls++
 	c.flushCtx = ctx
+	if c.onFlush != nil {
+		c.onFlush()
+	}
 	return c.flushErr
 }
 
@@ -921,8 +1112,8 @@ func TestProcessDownloadedBlockBatchesRetainsFrontierForEnvelopeLocalFailure(t *
 		blockCollector: collector,
 	}
 
-	frontier, err := processDownloadedBlockBatches(
-		t.Context(),
+	frontier, _, err := processDownloadedBlockBatches(
+		t.Context(), t.Context(),
 		log.Root(),
 		stageCfg,
 		10,
@@ -1013,15 +1204,19 @@ func TestWaitForSelectedHeadEnvelopeDoesNotRequestUnclaimedHead(t *testing.T) {
 }
 
 func TestWaitForSelectedHeadEnvelopeBoundsEmptyPeerResponse(t *testing.T) {
-	store := &selectedHeadEnvelopeTestStore{envelopes: make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)}
-	requests := make(chan struct{}, 1)
-	waitForSelectedHeadEnvelope(context.Background(), store, func(requestCtx context.Context, _ [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
-		requests <- struct{}{}
-		<-requestCtx.Done()
-		return nil, requestCtx.Err()
-	}, common.HexToHash("0x1234"), 10*time.Millisecond, true, false, selectedHeadEnvelopeRequestHooks{})
+	synctest.Test(t, func(t *testing.T) {
+		store := &selectedHeadEnvelopeTestStore{envelopes: make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)}
+		requests := make(chan struct{}, 1)
+		start := time.Now()
+		waitForSelectedHeadEnvelope(context.Background(), store, func(requestCtx context.Context, _ [][32]byte) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
+			requests <- struct{}{}
+			<-requestCtx.Done()
+			return nil, requestCtx.Err()
+		}, common.HexToHash("0x1234"), 10*time.Millisecond, true, false, selectedHeadEnvelopeRequestHooks{})
 
-	require.Len(t, requests, 1)
+		require.Equal(t, 10*time.Millisecond, time.Since(start))
+		require.Len(t, requests, 1)
+	})
 }
 
 func TestWaitForSelectedHeadEnvelopeDoesNotJoinLateRequester(t *testing.T) {
@@ -1054,30 +1249,15 @@ func TestWaitForSelectedHeadEnvelopeDoesNotJoinLateRequester(t *testing.T) {
 }
 
 func TestForwardSyncRecoversAnchorForPendingFullChild(t *testing.T) {
-	cfg, graph, anchorRoot, child, _, engine := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
-	graph.insertOnAdd = true
-	anchor := graph.parentState
-	envelope := graph.envelopes[anchorRoot]
-	delete(graph.parents, anchorRoot)
-	delete(graph.envelopes, anchorRoot)
-	var err error
-	graph.ForkGraph, err = fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
-	require.NoError(t, err)
-	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg.beaconCfg)
-	store, err := forkchoice.NewForkChoiceStore(clock, anchor, engine, pool.NewOperationsPool(cfg.beaconCfg), graph, beaconevents.NewEventEmitter(), nil, nil,
-		public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
-	require.NoError(t, err)
-	require.Equal(t, anchorRoot, store.AnchorRoot())
-	store.OnTick((child.Block.Slot + 1) * cfg.beaconCfg.SecondsPerSlot * 1000)
-	cfg.forkChoice = store
-	cfg.gloasPayloadValidator = store
-	cfg.caplinConfig.DisabledCheckpointSync = true
-	peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, envelope)
-	cfg.rpc = peerRPC
+	f, store, engine := newAnchorGateFixture(t)
+	f.cfg.caplinConfig.DisabledCheckpointSync = true
+	cfg, child, anchorRoot, sentinel := f.cfg, f.full, f.parentRoot, f.sentinel
+	anchor := f.graph.parentState
+	signTestBlock(t, anchor, testProposerKey(t), child)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
-	frontier, err := processDownloadedBlockBatches(ctx, log.Root(), cfg, anchor.Slot(), false, []*cltypes.SignedBeaconBlock{child}, nil)
+	frontier, _, err := processDownloadedBlockBatches(ctx, ctx, log.Root(), cfg, anchor.Slot(), false, []*cltypes.SignedBeaconBlock{child}, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, anchor.Slot(), frontier)
@@ -1085,12 +1265,55 @@ func TestForwardSyncRecoversAnchorForPendingFullChild(t *testing.T) {
 	require.Equal(t, 1, sentinel.calls)
 	require.Equal(t, 1, engine.newPayloadCalls)
 
-	frontier, err = processDownloadedBlockBatches(ctx, log.Root(), cfg, frontier, false, []*cltypes.SignedBeaconBlock{child}, nil)
+	frontier, _, err = processDownloadedBlockBatches(ctx, ctx, log.Root(), cfg, frontier, false, []*cltypes.SignedBeaconBlock{child}, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, child.Block.Slot, frontier)
 	require.Equal(t, 1, sentinel.calls)
 	require.Equal(t, 1, engine.newPayloadCalls)
+}
+
+// The checkpoint anchor has only a header in fork choice, so a download part for a gap whose fork block is a child of the
+// anchor recovers the anchor envelope from the checkpoint state first, through the child's signature gate. A child that
+// does not build on the anchor's payload needs no envelope, and one whose signature cannot be checked gets the short
+// fetch budget.
+func TestChainTipGapDownloadPartRecoversTheAnchorEnvelope(t *testing.T) {
+	for _, tc := range []gapEnvelopeCase{
+		{name: "signed", signed: true, fetched: true},
+		{name: "unsigned", invalid: true},
+		{name: "signature not checkable", uncheckable: true, fetched: true},
+		{name: "child of an empty anchor payload", empty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _, _ := newAnchorGateFixture(t)
+			fork := f.full
+			if tc.empty {
+				fork = f.empty
+			}
+			if tc.uncheckable {
+				// The anchor state's proposer lookahead does not reach the slot.
+				fork.Block.Slot += 3 * f.cfg.beaconCfg.SlotsPerEpoch
+			}
+			if tc.signed {
+				signTestBlock(t, f.graph.parentState, testProposerKey(t), fork)
+			}
+			gap := f.openGap(fork)
+			if tc.fetched {
+				failed, cancel := context.WithCancel(t.Context())
+				cancel()
+				download := chainTipGapPart(failed, failed, log.Root(), f.cfg)
+				require.False(t, download)
+				require.Same(t, gap, f.cfg.chainTipGap, "a failed fetch counts towards chainTipGapEnvelopeFails")
+				require.Equal(t, 1, gap.envelopeFails)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			download := chainTipGapPart(ctx, ctx, log.Root(), f.cfg)
+
+			f.requireGapDownload(t, gap, download, tc)
+		})
+	}
 }
 
 func TestEnsureAnchorEnvelopeReadsDiskAfterRestart(t *testing.T) {
@@ -1137,7 +1360,7 @@ func TestEnsureAnchorEnvelopeReadsDiskAfterRestart(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 
-			require.NoError(t, ensureAnchorEnvelopeOnce(ctx, stageCfg))
+			require.NoError(t, ensureAnchorEnvelopeOnce(ctx, ctx, stageCfg, nil))
 
 			require.True(t, store.HasEnvelope(root))
 			if corrupt {
@@ -1192,7 +1415,7 @@ func TestEnsureAnchorEnvelopeRejectsBlobMismatchBeforeStorage(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 
-			err = ensureAnchorEnvelopeOnce(ctx, stageCfg)
+			err = ensureAnchorEnvelopeOnce(ctx, ctx, stageCfg, nil)
 
 			require.ErrorIs(t, err, misc.ErrMismatchBlobHashes)
 			require.True(t, store.IsEnvelopeRejected(root))
@@ -1200,8 +1423,140 @@ func TestEnsureAnchorEnvelopeRejectsBlobMismatchBeforeStorage(t *testing.T) {
 			require.Equal(t, bid.ParentBlockHash, store.GetFinalizedExecutionHash(root))
 			require.Zero(t, engine.newPayloadCalls)
 			require.Equal(t, 1, sentinel.calls)
-			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+			sentinel.requireNoBans(t)
+			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), stageCfg, nil), forkchoice.ErrInvalidExecutionPayloadEnvelope)
 			require.Equal(t, 1, sentinel.calls)
+		})
+	}
+}
+
+func TestEnsureAnchorEnvelopeBansPeerServingInvalidEnvelope(t *testing.T) {
+	bumpBlockHash := func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+		e.Message.Payload.BlockHash[0]++
+	}
+	for _, tc := range []struct {
+		name     string
+		corrupt  func(*testing.T, *state2.CachingBeaconState, *cltypes.ExecutionPayloadBid, *cltypes.SignedExecutionPayloadEnvelope)
+		fromP2P  bool
+		fromHTTP bool
+		wantBan  bool
+		wantErr  error
+	}{
+		{
+			name:    "bid mismatch",
+			fromP2P: true,
+			wantBan: true,
+			corrupt: bumpBlockHash,
+		},
+		{
+			name:    "bad signature",
+			fromP2P: true,
+			wantBan: true,
+			corrupt: func(t *testing.T, anchor *state2.CachingBeaconState, bid *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+				wrongKey, err := bls.NewPrivateKeyFromIKM([]byte("11234567890123456789012345678901"))
+				require.NoError(t, err)
+				signAnchorEnvelope(t, anchor, wrongKey, e, bid.Slot)
+			},
+		},
+		{
+			name:    "derived payload mismatch",
+			fromP2P: true,
+			wantBan: true,
+			corrupt: func(_ *testing.T, _ *state2.CachingBeaconState, _ *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+				e.Message.Payload.GasUsed++
+			},
+		},
+		{
+			name:    "validly signed derived payload mismatch",
+			fromP2P: true,
+			corrupt: func(t *testing.T, anchor *state2.CachingBeaconState, bid *cltypes.ExecutionPayloadBid, e *cltypes.SignedExecutionPayloadEnvelope) {
+				key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+				require.NoError(t, err)
+				e.Message.Payload.GasUsed++
+				signAnchorEnvelope(t, anchor, key, e, bid.Slot)
+			},
+		},
+		{
+			name:     "http served invalid envelope",
+			fromHTTP: true,
+			wantErr:  cltypes.ErrEnvelopeBidMismatch,
+			corrupt:  bumpBlockHash,
+		},
+		{
+			name:    "stored invalid envelope",
+			wantErr: cltypes.ErrEnvelopeBidMismatch,
+			corrupt: bumpBlockHash,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, anchor, bid, envelope, _ := validAnchorEnvelopeFixture(t, 1)
+			anchor.SetLatestExecutionPayloadBid(bid)
+			anchor.SetLatestBlockHash(bid.ParentBlockHash)
+			root, err := anchor.BlockRoot()
+			require.NoError(t, err)
+			envelope.Message.BeaconBlockRoot = root
+			key, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+			require.NoError(t, err)
+			signAnchorEnvelope(t, anchor, key, envelope, bid.Slot)
+			tc.corrupt(t, anchor, bid, envelope)
+			clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+			sentinel := &chainTipBatchEnvelopeSentinel{}
+			var store *forkchoice.ForkChoiceStore
+			switch {
+			case tc.fromP2P:
+				sentinel.response = encodeEnvelopeResponse(t, cfg, envelope)
+				store = newAnchorForkChoiceStore(t, cfg, anchor, nil)
+			case tc.fromHTTP:
+				store = newAnchorForkChoiceStore(t, cfg, anchor, nil)
+			default:
+				fs := afero.NewMemMapFs()
+				graph, err := fork_graph.NewForkGraphDisk(anchor, nil, fs, beacon_router_configuration.RouterConfiguration{})
+				require.NoError(t, err)
+				require.NoError(t, graph.DumpEnvelopeOnDisk(root, envelope))
+				store, err = forkchoice.NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(cfg), graph, beaconevents.NewEventEmitter(), nil, nil,
+					public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
+				require.NoError(t, err)
+			}
+			var httpHits atomic.Int64
+			if tc.fromHTTP {
+				envelopeBytes, err := envelope.EncodeSSZ(nil)
+				require.NoError(t, err)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					httpHits.Add(1)
+					w.Header().Set("Eth-Consensus-Version", "gloas")
+					_, _ = w.Write(envelopeBytes)
+				}))
+				t.Cleanup(server.Close)
+				previousURLs := clparams.ConfigurableCheckpointsURLs
+				clparams.ConfigurableCheckpointsURLs = []string{server.URL}
+				t.Cleanup(func() { clparams.ConfigurableCheckpointsURLs = previousURLs })
+			}
+			stageCfg := &Cfg{
+				beaconCfg: cfg, forkChoice: store, gloasPayloadValidator: store,
+				caplinConfig: clparams.CaplinConfig{DisabledCheckpointSync: !tc.fromHTTP},
+				rpc:          rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock),
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
+
+			err = ensureAnchorEnvelopeOnce(ctx, ctx, stageCfg, nil)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.Error(t, err)
+			}
+
+			if tc.wantBan {
+				sentinel.requireBans(t, "envelope-peer")
+			} else {
+				sentinel.requireNoBans(t)
+			}
+			if !tc.fromP2P {
+				require.Zero(t, sentinel.calls)
+			}
+			if tc.fromHTTP {
+				require.Positive(t, httpHits.Load())
+			}
 		})
 	}
 }
@@ -1271,12 +1626,12 @@ func TestAnchorPayloadDecodeFailureIsTerminal(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 					defer cancel()
 
-					err = ensureAnchorEnvelopeOnce(ctx, stageCfg)
+					err = ensureAnchorEnvelopeOnce(ctx, ctx, stageCfg, nil)
 
 					require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
 					require.Equal(t, 1, sentinel.calls)
 					require.False(t, store.HasEnvelope(root))
-					require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+					require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), stageCfg, nil), forkchoice.ErrInvalidExecutionPayloadEnvelope)
 					require.Equal(t, 1, sentinel.calls)
 				}
 
@@ -1379,6 +1734,18 @@ func TestValidateAndRecordAnchorEnvelope(t *testing.T) {
 		require.False(t, terminal)
 	})
 
+	t.Run("validly signed derived payload mismatch", func(t *testing.T) {
+		cfg, st, bid, env, anchorRoot := validAnchorEnvelopeFixture(t, 1)
+		env.Message.Payload.GasUsed++
+		privKey, err := bls.NewPrivateKeyFromIKM([]byte("01234567890123456789012345678901"))
+		require.NoError(t, err)
+		signAnchorEnvelope(t, st, privKey, env, bid.Slot)
+
+		terminal, err := validateAndRecordAnchorEnvelope(&Cfg{beaconCfg: cfg}, st, anchorRoot, bid, env)
+		require.ErrorContains(t, err, "payload header: cannot derive rlp header: mismatching hash")
+		require.False(t, terminal)
+	})
+
 	tests := []struct {
 		name    string
 		mutate  func(*cltypes.ExecutionPayloadBid, *cltypes.SignedExecutionPayloadEnvelope)
@@ -1431,7 +1798,7 @@ func TestValidateAndRecordAnchorEnvelope(t *testing.T) {
 			mutate: func(_ *cltypes.ExecutionPayloadBid, env *cltypes.SignedExecutionPayloadEnvelope) {
 				env.Message.Payload.FeeRecipient = common.HexToAddress("0x0000000000000000000000000000000000000094")
 			},
-			wantErr: "payload header: cannot derive rlp header: mismatching hash",
+			wantErr: "invalid builder signature",
 		},
 		{
 			name: "gas limit mismatch",
@@ -1538,7 +1905,8 @@ func TestFetchParentEnvelopesKeepsValidEnvelopesWhenAnotherRootStaysInvalid(t *t
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 
-	envelopes, _ := fetchParentEnvelopes(ctx, stageCfg, [][32]byte{rootA, rootB}, network2.NewEnvelopeBlockValidator(cfg, func(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	envelopes := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+	fetchParentEnvelopes(ctx, stageCfg, [][32]byte{rootA, rootB}, envelopes, network2.NewEnvelopeBlockValidator(cfg, func(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
 		block, ok := blocks[root]
 		return block, ok
 	}))
@@ -1571,6 +1939,16 @@ func TestVerifyAnchorEnvelopeSignature(t *testing.T) {
 		cfg, st, bid, env, _ := validAnchorEnvelopeFixture(t, 1)
 		env.Signature[0] ^= 0x01
 		require.Error(t, verifyAnchorEnvelopeSignature(cfg, st, env, bid.Slot))
+	})
+
+	t.Run("undecodable builder public key is a local failure", func(t *testing.T) {
+		cfg, st, bid, env, _ := validAnchorEnvelopeFixture(t, 1)
+		st.GetBuilders().Get(1).Pubkey = common.Bytes48(bytes.Repeat([]byte{0xff}, 48))
+		err := verifyAnchorEnvelopeSignature(cfg, st, env, bid.Slot)
+		require.ErrorContains(t, err, "builder signature check")
+		require.NotContains(t, err.Error(), "invalid builder signature")
+		require.NotErrorIs(t, err, eth2.ErrInvalidEnvelopeSignature)
+		require.ErrorIs(t, err, bls.ErrDeserializePublicKey)
 	})
 
 	t.Run("builder index out of range", func(t *testing.T) {
@@ -1680,7 +2058,7 @@ func TestEnsureAnchorEnvelopeReportsEngineRejection(t *testing.T) {
 				engine.newPayloadFn = func(context.Context, *cltypes.Eth1Block) (execution_client.PayloadStatus, error) {
 					return tc.priorStatus, tc.priorErr
 				}
-				require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg))
+				require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), stageCfg, nil))
 			}
 			require.NoError(t, ensureStoredParentPayloadAccepted(t.Context(), stageCfg, store, root, env))
 			calls := engine.newPayloadCalls
@@ -1688,7 +2066,7 @@ func TestEnsureAnchorEnvelopeReportsEngineRejection(t *testing.T) {
 				return execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope
 			}
 
-			err := ensureAnchorEnvelopeOnce(t.Context(), stageCfg)
+			err := ensureAnchorEnvelopeOnce(t.Context(), t.Context(), stageCfg, nil)
 			require.Error(t, err)
 			require.Equal(t, tc.rejectEnvelope, store.IsEnvelopeRejected(root))
 			require.False(t, store.IsBlockInvalid(root))
@@ -1701,7 +2079,7 @@ func TestEnsureAnchorEnvelopeReportsEngineRejection(t *testing.T) {
 			} else {
 				require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
 			}
-			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), stageCfg), forkchoice.ErrInvalidExecutionPayloadEnvelope)
+			require.ErrorIs(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), stageCfg, nil), forkchoice.ErrInvalidExecutionPayloadEnvelope)
 			require.Equal(t, calls+1, engine.newPayloadCalls)
 		})
 	}
@@ -2086,6 +2464,12 @@ func validAnchorEnvelopeFixture(t *testing.T, builderIndex uint64) (*clparams.Be
 
 	cfg := clparams.MainnetBeaconConfig
 	clparams.ApplyMinimalPreset(&cfg)
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
 	cfg.GloasForkEpoch = 0
 	cfg.GloasForkVersion = 0x80000038
 	cfg.InitializeForkSchedule()
@@ -2305,3 +2689,29 @@ func (t *testExecutionEngine) GetClientVersionV1(context.Context, *engine_types.
 }
 
 var _ execution_client.ExecutionEngine = (*testExecutionEngine)(nil)
+
+func TestValidateGloasEnvelopeAgainstBidRequiresRequestsVersionOfBidFork(t *testing.T) {
+	t.Run("heze slot with gloas requests", func(t *testing.T) {
+		cfg, _, bid, env, anchorRoot := validAnchorEnvelopeFixture(t, 1)
+		hezeCfg := *cfg
+		hezeCfg.HezeForkEpoch = 0
+		hezeCfg.HezeForkVersion = 0x90000038
+		hezeCfg.InitializeForkSchedule()
+
+		err := cltypes.ValidateGloasEnvelopeAgainstBid(&hezeCfg, anchorRoot, bid, env)
+		require.ErrorContains(t, err, "execution requests version")
+	})
+
+	t.Run("gloas slot with heze requests", func(t *testing.T) {
+		cfg, _, bid, env, anchorRoot := validAnchorEnvelopeFixture(t, 1)
+		require.NoError(t, cltypes.ValidateGloasEnvelopeAgainstBid(cfg, anchorRoot, bid, env))
+
+		env.Message.ExecutionRequests = env.Message.ExecutionRequests.ToHeze()
+		root, err := env.Message.ExecutionRequests.HashSSZ()
+		require.NoError(t, err)
+		bid.ExecutionRequestsRoot = root
+
+		err = cltypes.ValidateGloasEnvelopeAgainstBid(cfg, anchorRoot, bid, env)
+		require.ErrorContains(t, err, "execution requests version")
+	})
+}

@@ -35,7 +35,7 @@ import (
 func u64ident(k uint64) uint32 { return uint32(k) }
 
 // BranchCache: writer stripes only make stamped publications atomic with
-// Clear; callers must still ensure one logical mutation per prefix.
+// Clear and Close; callers must still ensure one logical mutation per prefix.
 type BranchCache struct {
 	root atomic.Pointer[branchCacheEntry]
 
@@ -245,9 +245,11 @@ func NewBranchCache(tailCapacity int) *BranchCache {
 
 func (c *BranchCache) Close() {
 	if c.closed.CompareAndSwap(false, true) {
-		if t := c.tail.Load(); t != nil {
+		c.lockAllPutStripes()
+		if t := c.tail.Swap(nil); t != nil {
 			t.Close()
 		}
+		c.unlockAllPutStripes()
 		activeBranchCaches.Add(-1)
 	}
 }
@@ -260,6 +262,9 @@ func (c *BranchCache) tailForWrite() *tailLRU {
 	defer c.tailMu.Unlock()
 	if t := c.tail.Load(); t != nil {
 		return t
+	}
+	if c.closed.Load() {
+		return nil
 	}
 	t := newTailLRU(c.tailCap)
 	c.tail.Store(t)
@@ -502,7 +507,9 @@ func (c *BranchCache) store(prefix []byte, entry *branchCacheEntry) {
 			return
 		}
 	}
-	c.tailForWrite().Add(maphash.Hash(prefix), entry)
+	if t := c.tailForWrite(); t != nil {
+		t.Add(maphash.Hash(prefix), entry)
+	}
 }
 
 // PinEntry copies data; safe to mutate the input after the call.
@@ -521,7 +528,9 @@ func (c *BranchCache) PinEntry(prefix []byte, data []byte, step, txN uint64) {
 	var nibBuf [4]byte
 	st, n, ok := c.storageRoute(prefix, true, &nibBuf)
 	if !ok {
-		c.tailForWrite().Add(maphash.Hash(prefix), entry)
+		if t := c.tailForWrite(); t != nil {
+			t.Add(maphash.Hash(prefix), entry)
+		}
 		return
 	}
 	if tail := c.tail.Load(); tail != nil {
@@ -709,8 +718,8 @@ func (c *BranchCache) Clear() {
 	c.root.Store(nil)
 	c.clearTrunk()
 	c.pinned.Store(nil)
-	if tail := c.tail.Load(); tail != nil {
-		tail.reset()
+	if tail := c.tail.Swap(nil); tail != nil {
+		tail.Close()
 	}
 	c.rootHits.Store(0)
 	c.rootMisses.Store(0)

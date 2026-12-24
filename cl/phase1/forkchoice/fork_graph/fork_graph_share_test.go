@@ -80,6 +80,9 @@ func aheadOf(t testing.TB, st *state.CachingBeaconState) *state.CachingBeaconSta
 	require.NoError(t, ahead.SetEffectiveBalanceForValidatorAtIndex(700, 31_000_000_000))
 	for i := range 4 {
 		require.NoError(t, ahead.AddValidator(shareTestValidator(uint64(10_000+i)), 32_000_000_000))
+		ahead.AddPreviousEpochParticipationFlags(0)
+		ahead.AddCurrentEpochParticipationFlags(0)
+		ahead.AddInactivityScore(0)
 	}
 	return ahead
 }

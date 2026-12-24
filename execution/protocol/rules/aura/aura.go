@@ -144,10 +144,11 @@ func NewEpochManager() *EpochManager {
 
 func (e *EpochManager) noteNewEpoch() { e.force = true }
 
-// zoomValidators - Zooms to the epoch after the header with the given hash. Returns true if succeeded, false otherwise.
+// zoomValidators - Zooms to the epoch after the header with the given hash. Returns true if succeeded, false if the
+// epoch is not found, and an error if the epoch cannot be loaded.
 // It's analog of zoom_to_after function in OE, but doesn't require external locking
 // nolint
-func (e *EpochManager) zoomToAfter(chain rules.ChainHeaderReader, er *NonTransactionalEpochReader, validators ValidatorSet, hash common.Hash, call rules.SystemCall) (*RollingFinality, uint64, bool) {
+func (e *EpochManager) zoomToAfter(chain rules.ChainHeaderReader, er *NonTransactionalEpochReader, validators ValidatorSet, hash common.Hash, call rules.SystemCall) (*RollingFinality, uint64, bool, error) {
 	var lastWasParent bool
 	if e.finalityChecker.lastPushed != nil {
 		lastWasParent = *e.finalityChecker.lastPushed == hash
@@ -156,9 +157,8 @@ func (e *EpochManager) zoomToAfter(chain rules.ChainHeaderReader, er *NonTransac
 	// early exit for current target == chain head, but only if the epochs are
 	// the same.
 	if lastWasParent && !e.force {
-		return e.finalityChecker, e.epochTransitionNumber, true
+		return e.finalityChecker, e.epochTransitionNumber, true, nil
 	}
-	e.force = false
 
 	// epoch_transition_for can be an expensive call, but in the absence of
 	// forks it will only need to be called for the block directly after
@@ -169,14 +169,14 @@ func (e *EpochManager) zoomToAfter(chain rules.ChainHeaderReader, er *NonTransac
 		if lastTransition.BlockNumber > DEBUG_LOG_FROM {
 			fmt.Printf("zoom1: %d\n", lastTransition.BlockNumber)
 		}
-		return e.finalityChecker, e.epochTransitionNumber, false
+		return e.finalityChecker, e.epochTransitionNumber, false, nil
 	}
 
 	// extract other epoch set if it's not the same as the last.
 	if lastTransition.BlockHash != e.epochTransitionHash {
 		proof := &EpochTransitionProof{}
 		if err := rlp.DecodeBytes(lastTransition.ProofRlp, proof); err != nil {
-			panic(err)
+			return nil, 0, false, fmt.Errorf("epoch transition at block %d: %w", lastTransition.BlockNumber, err)
 		}
 		first := proof.SignalNumber == 0
 		if lastTransition.BlockNumber > DEBUG_LOG_FROM {
@@ -186,7 +186,7 @@ func (e *EpochManager) zoomToAfter(chain rules.ChainHeaderReader, er *NonTransac
 		// use signal number so multi-set first calculation is correct.
 		list, _, err := validators.epochSet(first, proof.SignalNumber, proof.SetProof, call)
 		if err != nil {
-			panic(fmt.Errorf("proof produced by this engine is invalid: %w", err))
+			return nil, 0, false, fmt.Errorf("validator set of epoch at block %d: %w", lastTransition.BlockNumber, err)
 		}
 		epochSet := list.validators
 		log.Trace("[aura] Updating finality checker with new validator set extracted from epoch", "num", lastTransition.BlockNumber)
@@ -199,9 +199,12 @@ func (e *EpochManager) zoomToAfter(chain rules.ChainHeaderReader, er *NonTransac
 		}
 	}
 
+	// Only a zoom that loads its epoch clears force, so a failed one does not leave the next reusing the finality
+	// checker of another epoch.
+	e.force = false
 	e.epochTransitionHash = lastTransition.BlockHash
 	e.epochTransitionNumber = lastTransition.BlockNumber
-	return e.finalityChecker, e.epochTransitionNumber, true
+	return e.finalityChecker, e.epochTransitionNumber, true, nil
 }
 
 // / Get the transition to the epoch the given parent hash is part of
@@ -463,7 +466,7 @@ func (c *AuRa) verifyFamily(chain rules.ChainHeaderReader, e *NonTransactionalEp
 
 	// Remove hash records older than two full rounds of steps (picked as a reasonable trade-off between
 	// memory consumption and fault-tolerance).
-	cnt, err := count(validators, parent.Hash(), call)
+	cnt, err := validators.countWithCaller(parent.Hash(), call)
 	if err != nil {
 		return err
 	}
@@ -751,7 +754,10 @@ func (c *AuRa) Finalize(config *chain.Config, header *types.Header, state *state
 	}
 	// check_and_lock_block -> check_epoch_end_signal END
 
-	finalized := buildFinality(c.EpochManager, chain, c.e, c.cfg.Validators, header, syscall)
+	finalized, err := buildFinality(c.EpochManager, chain, c.e, c.cfg.Validators, header, syscall)
+	if err != nil {
+		return nil, err
+	}
 	c.EpochManager.finalityChecker.print(header.Number.Uint64())
 	epochEndProof, err := isEpochEnd(chain, c.e, finalized, header)
 	if err != nil {
@@ -772,11 +778,11 @@ func (c *AuRa) TxDependencies(h *types.Header) [][]int {
 	return nil
 }
 
-func buildFinality(e *EpochManager, chain rules.ChainHeaderReader, er *NonTransactionalEpochReader, validators ValidatorSet, header *types.Header, syscall rules.SystemCall) []unAssembledHeader {
+func buildFinality(e *EpochManager, chain rules.ChainHeaderReader, er *NonTransactionalEpochReader, validators ValidatorSet, header *types.Header, syscall rules.SystemCall) ([]unAssembledHeader, error) {
 	// commit_block -> aura.build_finality
-	_, _, ok := e.zoomToAfter(chain, er, validators, header.ParentHash, syscall)
-	if !ok {
-		return []unAssembledHeader{}
+	_, _, ok, err := e.zoomToAfter(chain, er, validators, header.ParentHash, syscall)
+	if err != nil || !ok {
+		return []unAssembledHeader{}, err
 	}
 	if e.finalityChecker.lastPushed == nil || *e.finalityChecker.lastPushed != header.ParentHash {
 		if err := e.finalityChecker.buildAncestrySubChain(func(hash common.Hash) ([]common.Address, common.Hash, common.Hash, uint64, bool) {
@@ -787,16 +793,16 @@ func buildFinality(e *EpochManager, chain rules.ChainHeaderReader, er *NonTransa
 			return []common.Address{h.Coinbase}, h.Hash(), h.ParentHash, h.Number.Uint64(), true
 		}, header.ParentHash, e.epochTransitionHash); err != nil {
 			//log.Warn("[aura] buildAncestrySubChain", "err", err)
-			return []unAssembledHeader{}
+			return []unAssembledHeader{}, nil
 		}
 	}
 
 	res, err := e.finalityChecker.push(header.Hash(), header.Number.Uint64(), []common.Address{header.Coinbase})
 	if err != nil {
 		//log.Warn("[aura] finalityChecker.push", "err", err)
-		return []unAssembledHeader{}
+		return []unAssembledHeader{}, nil
 	}
-	return res
+	return res, nil
 }
 
 func isEpochEnd(chain rules.ChainHeaderReader, e *NonTransactionalEpochReader, finalized []unAssembledHeader, header *types.Header) ([]byte, error) {
@@ -973,7 +979,10 @@ func (c *AuRa) epochSet(chain rules.ChainHeaderReader, e *NonTransactionalEpochR
 		return c.cfg.Validators, h.Number.Uint64(), nil
 	}
 
-	finalityChecker, epochTransitionNumber, ok := c.EpochManager.zoomToAfter(chain, e, c.cfg.Validators, h.ParentHash, call)
+	finalityChecker, epochTransitionNumber, ok, err := c.EpochManager.zoomToAfter(chain, e, c.cfg.Validators, h.ParentHash, call)
+	if err != nil {
+		return nil, 0, err
+	}
 	if !ok {
 		return nil, 0, errors.New("unable to zoomToAfter to epoch")
 	}
@@ -1122,8 +1131,10 @@ func (c *AuRa) CalculateRewards(_ *chain.Config, header *types.Header, _ []*type
 	if foundContract {
 		beneficiaries := []common.Address{header.Coinbase}
 		rewardKind := []rules.RewardKind{rules.RewardAuthor}
-		var amounts []*uint256.Int
-		beneficiaries, amounts = callBlockRewardAbi(rewardContractAddress.address, syscall, beneficiaries, rewardKind)
+		beneficiaries, amounts, err := callBlockRewardAbi(rewardContractAddress.address, syscall, beneficiaries, rewardKind)
+		if err != nil {
+			return nil, err
+		}
 		rewards := make([]rules.Reward, len(amounts))
 		for i, amount := range amounts {
 			rewards[i].Beneficiary = accounts.InternAddress(beneficiaries[i])

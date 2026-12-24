@@ -30,12 +30,17 @@ import (
 )
 
 func TestCreateExecutionPayloadEnvelopeSignaturesTableMigration(t *testing.T) {
+	requireCreateTableMigration(t, createExecutionPayloadEnvelopeSignaturesTable, kv.ExecutionPayloadEnvelopeSignatures)
+}
+
+func requireCreateTableMigration(t *testing.T, createTable Migration, table string) {
+	t.Helper()
 	ctx := t.Context()
 	logger := log.New()
 	dataDir := t.TempDir()
 	chaindata := filepath.Join(dataDir, "chaindata")
 	oldTables := maps.Clone(kv.ChaindataTablesCfg)
-	delete(oldTables, kv.ExecutionPayloadEnvelopeSignatures)
+	delete(oldTables, table)
 
 	oldDB, openErr := mdbx.New(dbcfg.ChainDB, logger).
 		Path(chaindata).
@@ -51,7 +56,7 @@ func TestCreateExecutionPayloadEnvelopeSignaturesTableMigration(t *testing.T) {
 	migrator := NewMigrator(dbcfg.ChainDB)
 	require.NoError(t, migrationsDB.Update(ctx, func(tx kv.RwTx) error {
 		for _, migration := range migrator.Migrations {
-			if migration.Name == createExecutionPayloadEnvelopeSignaturesTable.Name {
+			if migration.Name == createTable.Name {
 				continue
 			}
 			if putErr := tx.Put(kv.Migrations, []byte(migration.Name), nil); putErr != nil {
@@ -75,7 +80,7 @@ func TestCreateExecutionPayloadEnvelopeSignaturesTableMigration(t *testing.T) {
 	require.NoError(t, accedeOpenErr)
 	t.Cleanup(db.Close)
 	require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
-		_, err := tx.GetOne(kv.ExecutionPayloadEnvelopeSignatures, nil)
+		_, err := tx.GetOne(table, nil)
 		return err
 	}))
 }

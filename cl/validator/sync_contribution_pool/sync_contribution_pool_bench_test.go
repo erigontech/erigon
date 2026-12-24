@@ -26,7 +26,7 @@ func BenchmarkAddSyncCommitteeMessage(b *testing.B) {
 	_, msgs, s := getTestCommitteesMessages(int(clparams.MainnetBeaconConfig.SyncCommitteeSize / clparams.MainnetBeaconConfig.SyncCommitteeSubnetCount))
 	b.ReportAllocs()
 	for b.Loop() {
-		pool := NewSyncContributionPool(&clparams.MainnetBeaconConfig)
+		pool := NewSyncContributionPool(s.BeaconConfig())
 		for i := range msgs {
 			if err := pool.AddSyncCommitteeMessage(s, 0, &msgs[i]); err != nil {
 				b.Fatal(err)

@@ -139,7 +139,7 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 		if err := cfg.db.View(context.Background(), func(tx kv.Tx) error {
 			return kvcfg.PersistReceipts.MustBeEnabled(tx, "you must enable `--prune.include-receipts` flag in db. remove chaindata and start erigon with this flag")
 		}); err != nil {
-			panic(err)
+			return err
 		}
 		// rcache is off in the default schema, and a disabled domain discards writes.
 		// Producing it is an explicit request, so turn it on for this run.
@@ -173,7 +173,7 @@ func SpawnCustomTrace(cfg CustomTraceCfg, ctx context.Context, logger log.Logger
 			return fmt.Errorf("getting last executed block: %w", err)
 		}
 		if !ok {
-			panic(ok)
+			return fmt.Errorf("no block holds txnum %d, the progress of the produced domains", fromTxNum)
 		}
 		return nil
 	}); err != nil {

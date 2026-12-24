@@ -29,7 +29,7 @@ func BenchmarkProcessOperationsPayloadAttestationSignatures(b *testing.B) {
 	bls.SetEnabledCaching(true)
 	b.Cleanup(func() { bls.SetEnabledCaching(false) })
 	for _, key := range keys.validators {
-		if err := bls.LoadPublicKeyIntoCache(bls.CompressPublicKey(key.PublicKey()), true); err != nil {
+		if _, err := bls.NewPublicKeyFromBytes(bls.CompressPublicKey(key.PublicKey())); err != nil {
 			b.Fatal(err)
 		}
 	}

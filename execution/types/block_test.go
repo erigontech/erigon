@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"math/rand"
 	"reflect"
 	"testing"
 
@@ -696,8 +697,18 @@ func TestCopyTxs(t *testing.T) {
 		}
 	}
 
+	frame := NewTRand().RandFrameTransaction(true)
+	frame.NonceKeys.raw = &rlp.RawValue{0xc2, 1, 2}
+	frame.BlobVersionedHashes = []common.Hash{{1}}
+	txs = append(txs, frame)
+
 	copies := CopyTxs(txs)
-	assert.Equal(t, txs, copies)
+	require.Equal(t, txs, copies)
+	copied := copies[len(copies)-1].(*FrameTransaction)
+	copied.Frames[0].Data[FrameProofHeaderSize] ^= 1
+	(*copied.NonceKeys.raw)[1]++
+	assert.NotEqual(t, frame.Frames, copied.Frames)
+	assert.NotEqual(t, frame.NonceKeys, copied.NonceKeys)
 }
 
 func TestCopyHeader(t *testing.T) {
@@ -870,5 +881,22 @@ func TestHeaderMarshalFastJSONTo(t *testing.T) {
 			require.NoError(t, err)
 			require.JSONEq(t, string(want), string(generated))
 		})
+	}
+}
+
+func TestBlockSizeMatchesEncoding(t *testing.T) {
+	t.Parallel()
+	tr := &TRand{rnd: rand.New(rand.NewSource(1))}
+	var txs []Transaction
+	for _, txType := range []int{LegacyTxType, AccessListTxType, DynamicFeeTxType, BlobTxType, SetCodeTxType, FrameTxType} {
+		for range 3 {
+			txs = append(txs, requireTo(tr.RandTransaction(txType)))
+		}
+	}
+	for _, withdrawals := range [][]*Withdrawal{nil, {}, tr.RandWithdrawals(4)} {
+		block := NewBlockFromStorage(common.Hash{}, tr.RandHeader(), txs, tr.RandHeaders(2), withdrawals, nil)
+		encoded, err := rlp.EncodeToBytes(block)
+		require.NoError(t, err)
+		require.Equal(t, common.StorageSize(len(encoded)), block.Size())
 	}
 }

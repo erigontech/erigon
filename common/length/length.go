@@ -27,6 +27,10 @@ const (
 	Bytes48 = 48
 	// expected length of Bytes64 (sync committee bits)
 	Bytes64 = 64
+	// expected length of Bytes80 (validator PQ data)
+	Bytes80 = 80
+	// expected length of Bytes40 (builder PQ data)
+	Bytes40 = 40
 	// expected length of Bytes48 (beacon domain and such)
 	Bytes4 = 4
 	// Addr is the expected length of the address (in bytes)

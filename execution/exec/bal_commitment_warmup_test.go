@@ -19,19 +19,24 @@ package exec
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/types"
@@ -620,4 +625,357 @@ func TestPrefetchBALCommitmentV3SkipsAWarmTrie(t *testing.T) {
 	tx := &prefetchRecordingTx{}
 	prefetchBALCommitmentV3(t.Context(), &singleTxRoDB{tx: tx}, hashed)
 	require.Less(t, len(tx.commitmentKeys), len(v3TrieKeys(hashed)), "a warm sample stops before the full batch")
+}
+
+type leafValueReadKey struct {
+	domain kv.Domain
+	key    string
+}
+
+type leafPrefetchRecordingDB struct {
+	kv.RoDB
+	branches map[string][]byte
+	mu       sync.Mutex
+	reads    map[leafValueReadKey]int
+}
+
+func (db *leafPrefetchRecordingDB) BeginRo(context.Context) (kv.Tx, error) {
+	return &leafPrefetchRecordingTx{db: db}, nil
+}
+
+func (db *leafPrefetchRecordingDB) count(domain kv.Domain, key []byte) int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.reads[leafValueReadKey{domain: domain, key: string(key)}]
+}
+
+func (db *leafPrefetchRecordingDB) totalLeafReads() int {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	total := 0
+	for k, n := range db.reads {
+		if k.domain == kv.AccountsDomain || k.domain == kv.StorageDomain {
+			total += n
+		}
+	}
+	return total
+}
+
+type leafPrefetchRecordingTx struct {
+	kv.TemporalTx
+	db *leafPrefetchRecordingDB
+}
+
+func (tx *leafPrefetchRecordingTx) GetLatest(domain kv.Domain, k []byte, _ kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	tx.db.mu.Lock()
+	tx.db.reads[leafValueReadKey{domain: domain, key: string(k)}]++
+	tx.db.mu.Unlock()
+	if domain == kv.CommitmentDomain {
+		return tx.db.branches[string(k)], 1, nil
+	}
+	return []byte{0x42}, 1, nil
+}
+
+func (*leafPrefetchRecordingTx) AggTx() any { return nil }
+func (*leafPrefetchRecordingTx) Rollback()  {}
+
+func encodeTestBranch(cells map[int]branch.BranchCell) []byte {
+	var bitmap uint16
+	for n := range cells {
+		bitmap |= 1 << n
+	}
+	var out []byte
+	out = binary.BigEndian.AppendUint16(out, bitmap)
+	out = binary.BigEndian.AppendUint16(out, bitmap)
+	for n := range 16 {
+		c, ok := cells[n]
+		if !ok {
+			continue
+		}
+		idx := len(out)
+		out = append(out, 0)
+		add := func(flag branch.CellFields, v []byte) {
+			if len(v) == 0 {
+				return
+			}
+			out[idx] |= byte(flag)
+			out = binary.AppendUvarint(out, uint64(len(v)))
+			out = append(out, v...)
+		}
+		add(branch.FieldExtension, c.Extension)
+		add(branch.FieldAccountAddr, c.AccountAddr)
+		add(branch.FieldStorageAddr, c.StorageAddr)
+		add(branch.FieldHash, c.Hash)
+		add(branch.FieldStateHash, c.StateHash)
+	}
+	return out
+}
+
+func runBranchPrefetch(t *testing.T, branches map[string][]byte, workers int, keys ...[]byte) *leafPrefetchRecordingDB {
+	t.Helper()
+	db := &leafPrefetchRecordingDB{branches: branches, reads: map[leafValueReadKey]int{}}
+	prefetch := StartBranchPrefetch(t.Context(), db, workers)
+	defer prefetch.CloseAndWait()
+	for _, k := range keys {
+		prefetch.WarmKey(k, 0, 0)
+	}
+	require.NoError(t, prefetch.WaitBufferFree(0))
+	return db
+}
+
+func TestBranchPrefetchReadsSplitLeafValues(t *testing.T) {
+	otherAcc := common.Address{19: 0x01}
+	sharedAcc := common.Address{19: 0x02}
+	singleAcc := common.Address{19: 0x03}
+	singleSlot := common.Hash{31: 0x04}
+	singleStor := slices.Concat(singleAcc[:], singleSlot[:])
+	childAcc := common.Address{19: 0x05}
+	shortAcc := []byte{0x01, 0x02}
+	shortStor := []byte{0x03, 0x04, 0x05}
+	fullStateHash := bytes.Repeat([]byte{0xaa}, length.Hash)
+
+	rootBranch := encodeTestBranch(map[int]branch.BranchCell{
+		0x0: {AccountAddr: otherAcc[:], StateHash: fullStateHash},
+		0x2: {AccountAddr: sharedAcc[:], StateHash: fullStateHash},
+		0x3: {Extension: []byte{0x0a}, AccountAddr: singleAcc[:], StorageAddr: singleStor, StateHash: fullStateHash},
+		0x4: {AccountAddr: shortAcc, StorageAddr: shortStor, StateHash: fullStateHash},
+		0x5: {Hash: fullStateHash},
+	})
+	childBranch := encodeTestBranch(map[int]branch.BranchCell{
+		0x9: {AccountAddr: childAcc[:], StateHash: fullStateHash},
+	})
+	rootPrefix := string(nibbles.HexToCompact(nil))
+	childPrefix := string(nibbles.HexToCompact([]byte{0x5}))
+	branches := map[string][]byte{rootPrefix: rootBranch, childPrefix: childBranch}
+
+	keyAt := func(nibbles ...byte) []byte {
+		k := make([]byte, 64)
+		copy(k, nibbles)
+		return k
+	}
+
+	t.Run("stops at leaf of another key with 32-byte stateHash", func(t *testing.T) {
+		db := runBranchPrefetch(t, branches, 2, keyAt(0x0, 0xf))
+
+		require.Equal(t, 1, db.count(kv.AccountsDomain, otherAcc[:]))
+		require.Equal(t, 1, db.totalLeafReads())
+	})
+
+	t.Run("empty slot reads nothing", func(t *testing.T) {
+		db := runBranchPrefetch(t, branches, 1, keyAt(0x1, 0x0))
+
+		require.Equal(t, 0, db.totalLeafReads())
+	})
+
+	t.Run("two keys stopping at same leaf read it once", func(t *testing.T) {
+		db := runBranchPrefetch(t, branches, 2, keyAt(0x2, 0x1), keyAt(0x2, 0x2))
+
+		require.Equal(t, 1, db.count(kv.AccountsDomain, sharedAcc[:]))
+		require.Equal(t, 1, db.totalLeafReads())
+	})
+
+	t.Run("single-slot contract cell reads both account and storage", func(t *testing.T) {
+		db := runBranchPrefetch(t, branches, 1, keyAt(0x3, 0x1))
+
+		require.Equal(t, 1, db.count(kv.AccountsDomain, singleAcc[:]))
+		require.Equal(t, 1, db.count(kv.StorageDomain, singleStor))
+		require.Equal(t, 2, db.totalLeafReads())
+	})
+
+	t.Run("non-full plain keys are skipped", func(t *testing.T) {
+		db := runBranchPrefetch(t, branches, 1, keyAt(0x4, 0x1))
+
+		require.Equal(t, 0, db.totalLeafReads())
+	})
+
+	t.Run("child branch leaf is read once", func(t *testing.T) {
+		db := runBranchPrefetch(t, branches, 1, keyAt(0x5, 0x9, 0x1))
+
+		require.Equal(t, 1, db.count(kv.AccountsDomain, childAcc[:]))
+		require.Equal(t, 1, db.totalLeafReads())
+	})
+
+	t.Run("single-slot cell reads only the part the touched key is not", func(t *testing.T) {
+		acc := common.Address{19: 0x07}
+		slot := common.Hash{31: 0x08}
+		stor := slices.Concat(acc[:], slot[:])
+		accHashed := commitment.KeyToHexNibbleHash(acc[:])
+		storHashed := commitment.KeyToHexNibbleHash(stor)
+		cellBranches := map[string][]byte{rootPrefix: encodeTestBranch(map[int]branch.BranchCell{
+			int(accHashed[0]): {AccountAddr: acc[:], StorageAddr: stor, StateHash: fullStateHash},
+		})}
+		for _, tc := range []struct {
+			name      string
+			key       []byte
+			acc, stor int
+		}{
+			{"touched slot reads neither its account nor itself", storHashed, 0, 0},
+			{"touched account reads the slot", accHashed, 0, 1},
+		} {
+			db := runBranchPrefetch(t, cellBranches, 1, tc.key)
+
+			require.Equal(t, tc.acc, db.count(kv.AccountsDomain, acc[:]), tc.name)
+			require.Equal(t, tc.stor, db.count(kv.StorageDomain, stor), tc.name)
+		}
+	})
+
+	t.Run("cell with a truncated trailing field reads nothing", func(t *testing.T) {
+		full := encodeTestBranch(map[int]branch.BranchCell{0x0: {AccountAddr: otherAcc[:], StateHash: fullStateHash}})
+		truncated := full[:len(full)-3]
+		db := runBranchPrefetch(t, map[string][]byte{rootPrefix: truncated}, 1, keyAt(0x0, 0xf))
+
+		require.Equal(t, 0, db.totalLeafReads())
+	})
+
+	t.Run("warmBALCommitment reads no leaf", func(t *testing.T) {
+		db := &leafPrefetchRecordingDB{branches: branches, reads: map[leafValueReadKey]int{}}
+		keys := [][]byte{keyAt(0x0, 0xf), keyAt(0x2, 0x1), keyAt(0x3, 0x1), keyAt(0x5, 0x9, 0x1)}
+		require.NoError(t, warmBALCommitment(t.Context(), db, keys, 2))
+
+		require.Equal(t, 0, db.totalLeafReads())
+	})
+}
+
+type failFirstAccountReadDB struct {
+	*leafPrefetchRecordingDB
+	failed atomic.Bool
+}
+
+func (db *failFirstAccountReadDB) BeginRo(context.Context) (kv.Tx, error) {
+	return &failFirstAccountReadTx{leafPrefetchRecordingTx: &leafPrefetchRecordingTx{db: db.leafPrefetchRecordingDB}, failed: &db.failed}, nil
+}
+
+type failFirstAccountReadTx struct {
+	*leafPrefetchRecordingTx
+	failed *atomic.Bool
+}
+
+func (tx *failFirstAccountReadTx) GetLatest(domain kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	v, step, err := tx.leafPrefetchRecordingTx.GetLatest(domain, k, opts)
+	if domain == kv.AccountsDomain && tx.failed.CompareAndSwap(false, true) {
+		return nil, 0, errors.New("account read failed")
+	}
+	return v, step, err
+}
+
+func TestBranchPrefetchRetriesALeafAfterAFailedRead(t *testing.T) {
+	acc := common.Address{19: 0x03}
+	branches := map[string][]byte{string(nibbles.HexToCompact(nil)): encodeTestBranch(map[int]branch.BranchCell{
+		0x3: {AccountAddr: acc[:], StateHash: bytes.Repeat([]byte{0xaa}, length.Hash)},
+	})}
+	db := &failFirstAccountReadDB{leafPrefetchRecordingDB: &leafPrefetchRecordingDB{branches: branches, reads: map[leafValueReadKey]int{}}}
+
+	prefetch := StartBranchPrefetch(t.Context(), db, 1)
+	for _, n := range []byte{0x1, 0x2} {
+		k := make([]byte, 64)
+		k[0], k[1] = 0x3, n
+		prefetch.WarmKey(k, 0, 0)
+		require.NoError(t, prefetch.WaitBufferFree(0))
+	}
+	prefetch.CloseAndWait()
+
+	require.Equal(t, 2, db.count(kv.AccountsDomain, acc[:]))
+}
+
+type closeDuringReadDB struct {
+	*leafPrefetchRecordingDB
+	blockOn kv.Domain
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (db *closeDuringReadDB) BeginRo(context.Context) (kv.Tx, error) {
+	return &closeDuringReadTx{leafPrefetchRecordingTx: &leafPrefetchRecordingTx{db: db.leafPrefetchRecordingDB}, db: db}, nil
+}
+
+type closeDuringReadTx struct {
+	*leafPrefetchRecordingTx
+	db *closeDuringReadDB
+}
+
+func (tx *closeDuringReadTx) GetLatest(domain kv.Domain, k []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	if domain == tx.db.blockOn {
+		tx.db.once.Do(func() {
+			close(tx.db.started)
+			<-tx.db.release
+		})
+	}
+	return tx.leafPrefetchRecordingTx.GetLatest(domain, k, opts)
+}
+
+func TestBranchPrefetchStartsNoLeafReadAfterClose(t *testing.T) {
+	acc := common.Address{19: 0x03}
+	slot := common.Hash{31: 0x04}
+	stor := slices.Concat(acc[:], slot[:])
+	branches := map[string][]byte{string(nibbles.HexToCompact(nil)): encodeTestBranch(map[int]branch.BranchCell{
+		0x3: {AccountAddr: acc[:], StorageAddr: stor, StateHash: bytes.Repeat([]byte{0xaa}, length.Hash)},
+	})}
+	for _, tc := range []struct {
+		name      string
+		blockOn   kv.Domain
+		acc, stor int
+	}{
+		{"close during the branch read", kv.CommitmentDomain, 0, 0},
+		{"close during the account read", kv.AccountsDomain, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &closeDuringReadDB{
+				leafPrefetchRecordingDB: &leafPrefetchRecordingDB{branches: branches, reads: map[leafValueReadKey]int{}},
+				blockOn:                 tc.blockOn,
+				started:                 make(chan struct{}),
+				release:                 make(chan struct{}),
+			}
+			prefetch := StartBranchPrefetch(t.Context(), db, 1)
+			k := make([]byte, 64)
+			k[0], k[1] = 0x3, 0x1
+			prefetch.WarmKey(k, 0, 0)
+			select {
+			case <-db.started:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the walk did not reach the blocked read")
+			}
+			prefetch.Close()
+			close(db.release)
+			prefetch.CloseAndWait()
+
+			require.Equal(t, tc.acc, db.count(kv.AccountsDomain, acc[:]))
+			require.Equal(t, tc.stor, db.count(kv.StorageDomain, stor))
+		})
+	}
+}
+
+type absentValueTx struct{ kv.TemporalTx }
+
+func (absentValueTx) GetLatest(kv.Domain, []byte, kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	return nil, 0, nil
+}
+
+func TestBranchPrefetchLeafWithoutValue(t *testing.T) {
+	seen, err := lru.New[string, struct{}](16)
+	require.NoError(t, err)
+	c := &branchPrefetchContext{balCommitmentContext: &balCommitmentContext{tx: absentValueTx{}}, seen: seen}
+	acc := common.Address{19: 0x01}
+	stor := slices.Concat(acc[:], make([]byte, length.Hash))
+	require.NotPanics(t, func() { c.PrefetchLeaf(make([]byte, 64), acc[:], stor) })
+}
+
+func TestV3TrieKeysMatchIndependentPaths(t *testing.T) {
+	slot := make([]byte, 128)
+	for _, depth := range []int{0, 1, prefetchFlatDepth - 1, prefetchFlatDepth, 63} {
+		other := slices.Clone(slot)
+		other[depth] = 1
+		storage := slices.Clone(slot)
+		storage[64+depth] = 1
+		hashes := [][]byte{slot, storage, storage, slot[:64], other[:64], other, slot}
+		var want [][]byte
+		for _, h := range hashes {
+			want = commitmentv3.PathNodeKeys(want, h, prefetchFlatDepth)
+		}
+		slices.SortFunc(want, bytes.Compare)
+		want = slices.CompactFunc(want, bytes.Equal)
+		require.Equal(t, want, v3TrieKeys(hashes))
+		slices.SortFunc(hashes, bytes.Compare)
+		require.Equal(t, want, v3TrieKeys(hashes))
+	}
 }

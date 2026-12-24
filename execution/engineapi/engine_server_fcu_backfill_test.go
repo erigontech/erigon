@@ -37,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/p2p"
-	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -50,22 +49,6 @@ type initialHeaderRecorder struct {
 	requested chan common.Hash
 }
 
-type rejectingHeaderEngine struct {
-	rules.Engine
-	rejected common.Hash
-	resume   <-chan struct{}
-}
-
-func (e *rejectingHeaderEngine) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
-	if header.Hash() == e.rejected {
-		if e.resume != nil {
-			<-e.resume
-		}
-		return rules.ErrInvalidBlock
-	}
-	return e.Engine.VerifyHeader(chain, header, seal)
-}
-
 func TestForkchoiceRetainsHeaderRejection(t *testing.T) {
 	for _, failure := range []string{
 		"caller timeout", "busy database writer", "unreadable execution progress",
@@ -74,7 +57,7 @@ func TestForkchoiceRetainsHeaderRejection(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			ctx := t.Context()
 			var db failingPurgeDB
-			engine := &rejectingHeaderEngine{Engine: merge.NewFaker(ethash.NewFaker())}
+			engine := &execmoduletester.RejectingHeaderEngine{Engine: merge.NewFaker(ethash.NewFaker())}
 			m := execmoduletester.New(t, execmoduletester.WithEngine(engine),
 				execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig(), Difficulty: uint256.NewInt(1)}),
 				execmoduletester.WithExecModuleDBWrap(db.wrap))
@@ -93,7 +76,7 @@ func TestForkchoiceRetainsHeaderRejection(t *testing.T) {
 			require.Equal(t, engine_types.ValidStatus, forkchoiceV2AndWait(t, srv, parent.Hash()).Status)
 			_, err = m.InsertBlocks(ctx, branch)
 			require.NoError(t, err)
-			engine.rejected = rejected.Hash()
+			engine.RejectedHash = rejected.Hash()
 
 			fcu := &engine_types.ForkChoiceState{HeadHash: head.Hash()}
 			switch failure {
@@ -101,7 +84,7 @@ func TestForkchoiceRetainsHeaderRejection(t *testing.T) {
 				resume := make(chan struct{})
 				release := sync.OnceFunc(func() { close(resume) })
 				defer release()
-				engine.resume = resume
+				engine.Resume = resume
 				srv.chainRW = chainreader.NewChainReaderEth1(m.ChainConfig, m.ExecModule, 100*time.Millisecond)
 				r, err := srv.ForkchoiceUpdatedV2(ctx, fcu, nil)
 				require.NoError(t, err)
@@ -167,7 +150,7 @@ func TestForkchoiceRejectsStoredHeaderAndItsDescendants(t *testing.T) {
 	}{{"validated parent", true}, {"parent awaiting validation", false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			engine := &rejectingHeaderEngine{Engine: merge.NewFaker(ethash.NewFaker())}
+			engine := &execmoduletester.RejectingHeaderEngine{Engine: merge.NewFaker(ethash.NewFaker())}
 			m := execmoduletester.New(t, execmoduletester.WithEngine(engine),
 				execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig(), Difficulty: uint256.NewInt(1)}))
 			srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 0)
@@ -186,7 +169,7 @@ func TestForkchoiceRejectsStoredHeaderAndItsDescendants(t *testing.T) {
 			require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error { return rawdb.WriteBlock(tx, rejected) }))
 			_, err = m.InsertBlocks(ctx, chain.Blocks[1:])
 			require.NoError(t, err)
-			engine.rejected = rejected.Hash()
+			engine.RejectedHash = rejected.Hash()
 			status := forkchoiceV2AndWait(t, srv, head.Hash())
 			require.Equal(t, engine_types.InvalidStatus, status.Status)
 			require.Equal(t, wantAncestor, status.LatestValidHash)

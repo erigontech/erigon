@@ -152,10 +152,7 @@ func requireGasEntries(t *testing.T, out string, used []uint64) {
 		Result *struct {
 			GasUsed hexutil.Uint64 `json:"gasUsed"`
 		} `json:"result"`
-		Error *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
+		Error *string `json:"error"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(out), &entries))
 	require.Len(t, entries, len(used))
@@ -163,8 +160,7 @@ func requireGasEntries(t *testing.T, out string, used []uint64) {
 		if used[i] == 0 {
 			require.Nil(t, entry.Result, i)
 			require.NotNil(t, entry.Error, i)
-			require.Equal(t, rpc.ErrCodeDefault, entry.Error.Code, i)
-			require.Equal(t, "tracing failed: gas limit reached", entry.Error.Message, i)
+			require.Equal(t, "tracing failed: gas limit reached", *entry.Error, i)
 			continue
 		}
 		require.Nil(t, entry.Error, i)
@@ -577,7 +573,7 @@ func TestTraceBlockGasLimit(t *testing.T) {
 	out := traceOutput(t, func(s *jsonstream.Stream) error { return api.TraceBlock(m.Ctx, raw, withLogCallTracer(), s) })
 	require.Equal(t, len(blobTxns)-1, strings.Count(out, `"txHash"`))
 	require.Equal(t, 1, strings.Count(out, `"error"`))
-	require.True(t, strings.HasSuffix(out, fmt.Sprintf(`"error":{"code":%d,"message":"tracing failed: blob gas limit reached"}}]`, rpc.ErrCodeDefault)), out)
+	require.True(t, strings.HasSuffix(out, `"error":"tracing failed: blob gas limit reached"}]`), out)
 
 	// From Amsterdam on a transaction uses at least 12,000 gas of the block.
 	requireTransactionCountLimit(t, api, top, signer, withLogCallTracer(), params.TxBaseEIP2780)

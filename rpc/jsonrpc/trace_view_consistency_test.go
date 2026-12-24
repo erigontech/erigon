@@ -249,7 +249,7 @@ func TestSimulateV1UsesCommittedBlockBody(t *testing.T) {
 	api := newEthApiForTest(base, m.DB, nil, nil)
 	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}
 
-	result, err := api.SimulateV1(m.Ctx, request, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	result, err := api.SimulateV1(m.Ctx, request, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -263,7 +263,7 @@ func TestSimulateV1RejectsNonCanonicalBlockHash(t *testing.T) {
 	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}
 	selector := rpc.BlockNumberOrHashWithHash(sideHeader.Hash(), false)
 
-	_, err := api.SimulateV1(m.Ctx, request, selector)
+	_, err := api.SimulateV1(m.Ctx, request, new(selector))
 	require.ErrorContains(t, err, "is not currently canonical")
 }
 
@@ -277,7 +277,7 @@ func TestSimulateV1IgnoresNewerSharedBranchCache(t *testing.T) {
 	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}
 	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 
-	baseline, err := api.SimulateV1(m.Ctx, request, latest)
+	baseline, err := api.SimulateV1(m.Ctx, request, new(latest))
 	require.NoError(t, err)
 	require.Len(t, baseline, 1)
 	expectedRoot := baseline[0].StateRoot
@@ -302,7 +302,7 @@ func TestSimulateV1IgnoresNewerSharedBranchCache(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, []byte(newerRootBranch), cachedRootBranch)
 
-	result, err := api.SimulateV1(m.Ctx, request, latest)
+	result, err := api.SimulateV1(m.Ctx, request, new(latest))
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	require.Equal(t, expectedRoot, result[0].StateRoot)
@@ -333,7 +333,7 @@ func TestCommittedStateMethodsRejectPendingTag(t *testing.T) {
 	t.Run("eth_simulateV1", func(t *testing.T) {
 		_, err := api.SimulateV1(m.Ctx, SimulationRequest{
 			BlockStateCalls: []SimulatedBlock{{}},
-		}, pending)
+		}, new(pending))
 		require.EqualError(t, err, "pending state is not supported")
 	})
 
@@ -344,6 +344,11 @@ func TestCommittedStateMethodsRejectPendingTag(t *testing.T) {
 
 	t.Run("eth_getTxWitness", func(t *testing.T) {
 		_, err := api.GetTxWitness(m.Ctx, pending, 0)
+		require.EqualError(t, err, "pending state is not supported")
+	})
+
+	t.Run("eth_getAccount", func(t *testing.T) {
+		_, err := api.GetAccount(m.Ctx, m.Address, &pending)
 		require.EqualError(t, err, "pending state is not supported")
 	})
 

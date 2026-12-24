@@ -600,9 +600,10 @@ type EngineXTestNewPayload struct {
 	// implementation, and both forms are spec-permitted.
 	ValidationError string `json:"validationError,omitempty"`
 	// ErrorCode is the expected JSON-RPC error code (encoded as a string in
-	// the EEST fixtures, e.g. "-32602") for malformed-payload tests. Treated
-	// the same as ValidationError: any non-Valid status or RPC-level error
-	// counts as success.
+	// the EEST fixtures, e.g. "-32602") for malformed-payload tests. enginetest
+	// requires a JSON-RPC error with this code. enginextest treats it the same
+	// as ValidationError: any non-Valid status or RPC-level error counts as
+	// success.
 	ErrorCode string `json:"errorCode,omitempty"`
 }
 

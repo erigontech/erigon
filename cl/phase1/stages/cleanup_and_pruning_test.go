@@ -42,25 +42,6 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
-func TestFloorFor(t *testing.T) {
-	tests := []struct {
-		name       string
-		head, keep uint64
-		want       uint64
-	}{
-		{name: "head below keep", head: 10, keep: 11, want: 0},
-		{name: "head equals keep", head: 11, keep: 11, want: 0},
-		{name: "keep forever", head: 11, keep: ^uint64(0), want: 0},
-		{name: "normal window", head: 100, keep: 30, want: 70},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			require.Equal(t, test.want, floorFor(test.head, test.keep))
-		})
-	}
-}
-
 type pruningLogHandler struct {
 	records []*log.Record
 }

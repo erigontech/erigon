@@ -33,7 +33,6 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
-	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -2110,87 +2109,6 @@ func TestStartBlockSeedsAgainstUncommittedPrevBlock(t *testing.T) {
 	require.NoError(t, pe.processRequest(&execRequest{blockNum: 2, accessList: bal, blockContext: bc, firstTxNum: 3, initialTxNum: 0}, roTx))
 	lc, _, _, _ := pe.blockExecutors[2].blockState.AccountLifecycleAt(addr, 1)
 	require.Equal(t, state.LifecycleLive, lc)
-}
-
-func TestStartBlockSeedsAdoptedCodeForLaterTransactions(t *testing.T) {
-	source, deposit, first, second := common.Address{1}, common.Address{2}, common.Address{3}, common.Address{4}
-	preBlock := accounts.NewCode([]byte{0x60, 1})
-	inBlock := accounts.NewCode([]byte{0x60, 2})
-	account := accounts.NewAccount()
-	account.CodeHash = preBlock.Hash
-	db := newResumeTestDB(t)
-	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
-		if err := putter.DomainPut(kv.AccountsDomain, source[:], accounts.SerialiseV3(&account), 0, nil); err != nil {
-			return err
-		}
-		return putter.DomainPut(kv.CodeDomain, source[:], preBlock.Bytes, 0, nil)
-	})
-	config := chain.AllProtocolChanges
-	pe, roTx := newResumeTestExec(t, db, config)
-	pe.applyTx = roTx
-	list := types.BlockAccessList{
-		{Address: source},
-		{Address: deposit, CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: inBlock.Bytes}}},
-		{Address: first, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: preBlock.Hash}}},
-		{Address: second, CodeChanges: []*types.CodeChange{{Index: 2, CodeHash: inBlock.Hash}}},
-	}
-	header := &types.Header{Number: *uint256.NewInt(1)}
-	bc := &exec.BlockContext{Header: header, Config: config}
-	block := newBlockExec(1, common.Hash{}, nil, list, nil, false, nil)
-	block.tasks = []*exec.TxTask{{BlockContext: bc, TxIndex: -1, TxNum: 1}}
-	require.NoError(t, pe.startBlock(block))
-
-	// The later transaction can read both adoptions before any worker executes the writes.
-	for addr, want := range map[common.Address]accounts.Code{first: preBlock, second: inBlock} {
-		got, _, ok := block.blockState.ReadCode(accounts.InternAddress(addr), 2)
-		require.True(t, ok)
-		require.Equal(t, want, got)
-	}
-}
-
-func TestStartBlockKeepsAdoptedCodeReadErrorOperational(t *testing.T) {
-	source, adopter := common.Address{1}, common.Address{2}
-	adopted := accounts.NewCode([]byte{0x60, 1})
-	account := accounts.NewAccount()
-	account.CodeHash = adopted.Hash
-	malformed := []byte{0, 0, 0}
-	decodeErr := accounts.DeserialiseV3(new(accounts.Account), malformed)
-	require.Error(t, decodeErr)
-	for _, tc := range []struct {
-		name    string
-		record  []byte
-		wantErr string
-	}{
-		{"undecodable account", malformed, decodeErr.Error()},
-		{"mismatched bytecode", accounts.SerialiseV3(&account), "pre-block code does not match"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			db := newResumeTestDB(t)
-			seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
-				if err := putter.DomainPut(kv.AccountsDomain, source[:], tc.record, 0, nil); err != nil {
-					return err
-				}
-				return putter.DomainPut(kv.CodeDomain, source[:], []byte{0x60, 2}, 0, nil)
-			})
-			config := chain.AllProtocolChanges
-			pe, roTx := newResumeTestExec(t, db, config)
-			pe.applyTx = roTx
-			list := types.BlockAccessList{
-				{Address: source},
-				{Address: adopter, CodeChanges: []*types.CodeChange{{Index: 1, CodeHash: adopted.Hash}}},
-			}
-			header := &types.Header{Number: *uint256.NewInt(1)}
-			bc := &exec.BlockContext{Header: header, Config: config}
-			block := newBlockExec(1, common.Hash{}, nil, list, nil, false, nil)
-			block.tasks = []*exec.TxTask{{BlockContext: bc, TxIndex: -1, TxNum: 1}}
-			err := pe.startBlock(block)
-			require.ErrorContains(t, err, tc.wantErr)
-			require.ErrorContains(t, err, "block 1")
-			require.ErrorContains(t, err, source.Hex())
-			require.NotErrorIs(t, err, rules.ErrInvalidBlock)
-			require.NotErrorIs(t, err, types.ErrInvalidBlockAccessList)
-		})
-	}
 }
 
 func TestStartBlockSeedsRemovalsAgainstBlockStart(t *testing.T) {

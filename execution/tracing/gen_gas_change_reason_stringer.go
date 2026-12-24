@@ -31,21 +31,23 @@ func _() {
 	_ = x[GasChangeTxAuthorization-20]
 	_ = x[GasChangeRefundAccountCreation-21]
 	_ = x[GasChangeTxDataFloor-22]
+	_ = x[GasChangeCallFrameEntry-23]
+	_ = x[GasChangeCallProof-24]
 	_ = x[GasChangeIgnored-255]
 }
 
 const (
-	_GasChangeReason_name_0 = "GasChangeUnspecifiedGasChangeTxInitialBalanceGasChangeTxIntrinsicGasGasChangeTxRefundsGasChangeTxLeftOverReturnedGasChangeCallInitialBalanceGasChangeCallLeftOverReturnedGasChangeCallLeftOverRefundedGasChangeCallContractCreationGasChangeCallContractCreation2GasChangeCallCodeStorageGasChangeCallOpCodeGasChangeCallPrecompiledContractGasChangeCallStorageColdAccessGasChangeCallFailedExecutionGasChangeDelegatedDesignationGasChangeCallStateGasReturnedGasChangeRefundRevertedStateGasChangeCallGasForwardedGasChangeRuntimeNewAccountGasChangeTxAuthorizationGasChangeRefundAccountCreationGasChangeTxDataFloor"
+	_GasChangeReason_name_0 = "GasChangeUnspecifiedGasChangeTxInitialBalanceGasChangeTxIntrinsicGasGasChangeTxRefundsGasChangeTxLeftOverReturnedGasChangeCallInitialBalanceGasChangeCallLeftOverReturnedGasChangeCallLeftOverRefundedGasChangeCallContractCreationGasChangeCallContractCreation2GasChangeCallCodeStorageGasChangeCallOpCodeGasChangeCallPrecompiledContractGasChangeCallStorageColdAccessGasChangeCallFailedExecutionGasChangeDelegatedDesignationGasChangeCallStateGasReturnedGasChangeRefundRevertedStateGasChangeCallGasForwardedGasChangeRuntimeNewAccountGasChangeTxAuthorizationGasChangeRefundAccountCreationGasChangeTxDataFloorGasChangeCallFrameEntryGasChangeCallProof"
 	_GasChangeReason_name_1 = "GasChangeIgnored"
 )
 
 var (
-	_GasChangeReason_index_0 = [...]uint16{0, 20, 45, 68, 86, 113, 140, 169, 198, 227, 257, 281, 300, 332, 362, 390, 419, 448, 476, 501, 527, 551, 581, 601}
+	_GasChangeReason_index_0 = [...]uint16{0, 20, 45, 68, 86, 113, 140, 169, 198, 227, 257, 281, 300, 332, 362, 390, 419, 448, 476, 501, 527, 551, 581, 601, 624, 642}
 )
 
 func (i GasChangeReason) String() string {
 	switch {
-	case i <= 22:
+	case i <= 24:
 		return _GasChangeReason_name_0[_GasChangeReason_index_0[i]:_GasChangeReason_index_0[i+1]]
 	case i == 255:
 		return _GasChangeReason_name_1

@@ -130,7 +130,7 @@ func (c *doneObservedContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
-func (s attesterSlashingErrorStore) OnAttesterSlashing(*cltypes.AttesterSlashing, bool, bool) error {
+func (s attesterSlashingErrorStore) OnBlockAttesterSlashing(*cltypes.AttesterSlashing) error {
 	return s.err
 }
 
@@ -1413,6 +1413,10 @@ func TestBlockServiceDoesNotFetchParentEnvelopeForUnexpectedProposer(t *testing.
 	parentState.GetProposerLookahead().Set(1, 7)
 
 	require.ErrorContains(t, service.ValidateGossip(t.Context(), child), "parent payload is not verified")
+	err := service.ProcessMessage(t.Context(), nil, child)
+	require.ErrorIs(t, err, ErrIgnore, "the spec checks the parent payload before the proposer, so the result is IGNORE")
+	require.ErrorContains(t, err, "parent payload is not verified")
+	require.Zero(t, scheduledBlockCount(t, service), "a block of another proposer must not be queued")
 
 	requireNoParentEnvelopeFetch(t, service, calls)
 }
@@ -1906,7 +1910,7 @@ func TestBlockServiceRevalidatesP2PAfterReservationRelease(t *testing.T) {
 	resultCh := make(chan result, 1)
 	go func() {
 		scheduled := false
-		err := service.(*blockService).validateFirstGossip(t.Context(), child, func() { scheduled = true }, true)
+		err := service.(*blockService).validateFirstGossip(t.Context(), child, func(proposerCheck) { scheduled = true }, true)
 		resultCh <- result{err: err, scheduled: scheduled}
 	}()
 	select {
@@ -1991,10 +1995,12 @@ func TestBlockServiceCanceledHandoffDoesNotClaimSeen(t *testing.T) {
 func TestBlockServiceGossipIgnoresInvalidatedFullParentPayload(t *testing.T) {
 	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
 	fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusInvalidated
+	var check proposerCheck
 	scheduled := false
-	err := service.(*blockService).validateFirstGossip(t.Context(), child, func() { scheduled = true }, false)
+	err := service.(*blockService).validateFirstGossip(t.Context(), child, func(c proposerCheck) { scheduled, check = true, c }, false)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.True(t, scheduled)
+	require.Equal(t, proposerCannotImport, check, "a block on an invalid parent payload cannot be imported, so it gets no priority")
 }
 
 func TestBlockServiceGossipIgnoresUnavailableParentState(t *testing.T) {
@@ -2005,7 +2011,7 @@ func TestBlockServiceGossipIgnoresUnavailableParentState(t *testing.T) {
 	}
 	scheduled := false
 
-	err := service.(*blockService).validateFirstGossip(t.Context(), child, func() { scheduled = true }, false)
+	err := service.(*blockService).validateFirstGossip(t.Context(), child, func(proposerCheck) { scheduled = true }, false)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.True(t, scheduled)
 }
@@ -2342,8 +2348,19 @@ func newGloasGossipValidationFixture(t *testing.T, childParentHash func(parentEx
 	return newGloasGossipValidationFixtureWithBlobs(t, childParentHash, 0)
 }
 
+func newGloasGossipValidationFixtureWithBody(t *testing.T, mutate func(*cltypes.SignedBeaconBlock)) (BlockService, *cltypes.SignedBeaconBlock, *mock_services.ForkChoiceStorageMock, common.Hash, common.Hash) {
+	t.Helper()
+	return newGloasGossipValidationFixtureWithBlobsAndBody(t, nil, 0, mutate)
+}
+
 // newGloasGossipValidationFixtureWithBlobs gives the child's bid that many blob commitments before the block is signed.
 func newGloasGossipValidationFixtureWithBlobs(t *testing.T, childParentHash func(parentExecutionHead, parentBlockHash common.Hash) common.Hash, blobs int) (BlockService, *cltypes.SignedBeaconBlock, *mock_services.ForkChoiceStorageMock, common.Hash, common.Hash) {
+	t.Helper()
+	return newGloasGossipValidationFixtureWithBlobsAndBody(t, childParentHash, blobs, nil)
+}
+
+// mutate changes the child before it is signed.
+func newGloasGossipValidationFixtureWithBlobsAndBody(t *testing.T, childParentHash func(parentExecutionHead, parentBlockHash common.Hash) common.Hash, blobs int, mutate func(*cltypes.SignedBeaconBlock)) (BlockService, *cltypes.SignedBeaconBlock, *mock_services.ForkChoiceStorageMock, common.Hash, common.Hash) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	cfg := clparams.MainnetBeaconConfig
@@ -2404,6 +2421,9 @@ func newGloasGossipValidationFixtureWithBlobs(t *testing.T, childParentHash func
 		}
 	}
 	child.Block.Body.SignedExecutionPayloadBid = &cltypes.SignedExecutionPayloadBid{Message: childBid}
+	if mutate != nil {
+		mutate(child)
+	}
 	domain, err := parentState.GetDomain(cfg.DomainBeaconProposer, childSlot/cfg.SlotsPerEpoch)
 	require.NoError(t, err)
 	signingRoot, err := fork.ComputeSigningRoot(child.Block, domain)
@@ -2909,4 +2929,93 @@ func serviceJob(t *testing.T, service *blockService, root [32]byte) *blockJob {
 	job, ok := service.blocksScheduledForLaterExecution.Load(root)
 	require.True(t, ok)
 	return job.(*blockJob)
+}
+
+func newTestAttesterSlashing() *cltypes.AttesterSlashing {
+	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
+	slashing.Attestation_1.AttestingIndices.Append(1)
+	slashing.Attestation_2.AttestingIndices.Append(1)
+	return slashing
+}
+
+func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		slashings int
+		enforced  bool
+		reject    bool
+	}{
+		{name: "one slashing", slashings: 1, enforced: true, reject: true},
+		{name: "no slashing", enforced: true},
+		{name: "not enforced", slashings: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service, child, fcu, parentRoot, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
+				for range test.slashings {
+					block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
+				}
+			})
+			fcu.RejectsAttesterSlashingsFn = func(slot uint64) bool { return test.enforced && slot == child.Block.Slot }
+			fcu.SlotVal = child.Block.Slot + 1000
+			fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusValidated
+
+			err := service.ValidateGossip(t.Context(), child)
+
+			if test.reject {
+				require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
+				require.NotErrorIs(t, err, ErrIgnore)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestBlockServiceGossipAttesterSlashingsRejectBeforeIgnore(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		setup      func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock)
+		wantIgnore string
+	}{
+		{name: "future slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
+			ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			ethClock.EXPECT().GetCurrentSlot().Return(child.Block.Slot - 1).AnyTimes()
+			ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(child.Block.Slot).Return(false).AnyTimes()
+			service.ethClock = ethClock
+		}},
+		{name: "finalized slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock) {
+			fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: child.Block.Slot/service.beaconCfg.SlotsPerEpoch + 1}
+		}},
+		{name: "unknown parent", setup: func(_ *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock) {
+			delete(fcu.Headers, child.Block.ParentRoot)
+		}},
+		{name: "unverified parent payload"},
+		{name: "syncing node", setup: func(service *blockService, _ *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
+			service.syncedData = synced_data.NewSyncedDataManager(service.beaconCfg, true)
+		}, wantIgnore: "syncing"},
+		{name: "already seen", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
+			service.seenBlocksCache.Add(blockGossipKey(child), seenBlock{})
+		}, wantIgnore: "block already seen for proposer and slot"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			gossipService, child, fcu, _, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
+				block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
+			})
+			fcu.RejectsAttesterSlashingsFn = func(uint64) bool { return true }
+			service := gossipService.(*blockService)
+			if test.setup != nil {
+				test.setup(service, child, fcu)
+			}
+
+			err := service.ProcessMessage(t.Context(), nil, child)
+
+			if test.wantIgnore != "" {
+				require.ErrorIs(t, err, ErrIgnore)
+				require.ErrorContains(t, err, test.wantIgnore)
+				return
+			}
+			require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
+			require.NotErrorIs(t, err, ErrIgnore)
+		})
+	}
 }

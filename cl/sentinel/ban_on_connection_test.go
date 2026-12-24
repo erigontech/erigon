@@ -60,6 +60,7 @@ func (s stubP2P) PeerLastUseful(pid peer.ID) (time.Time, bool) {
 	t, ok := s.lastUseful[pid]
 	return t, ok
 }
+func (s stubP2P) PeerHeads() *p2p.PeerHeads         { return nil }
 func (s stubP2P) ConsumeDuplicateLoss(peer.ID) bool { return s.lostDuplicate }
 
 func testSentinel(t *testing.T, h host.Host) *Sentinel {

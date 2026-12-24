@@ -200,12 +200,17 @@ func ParseTransactions(payload []byte, pos int, ctx *TxnParseContext, txnSlots *
 	}
 
 	remainingAuthorizations := maxRemoteAuthorizations
+	opts := txnParseOptions{
+		hasEnvelope:             true,
+		wrappedWithBlobs:        true,
+		validateHash:            validateHash,
+		remainingAuthorizations: &remainingAuthorizations,
+	}
 	accepted := 0
 	for pos < len(payload) {
 		txnSlots.Resize(uint(accepted + 1))
 		txnSlots.Txns[accepted] = &TxnSlot{}
-		pos, err = ctx.parseTransaction(payload, pos, txnSlots.Txns[accepted], txnSlots.Senders.At(accepted),
-			true /* hasEnvelope */, true /* wrappedWithBlobs */, validateHash, &remainingAuthorizations)
+		pos, err = ctx.parseTransaction(payload, pos, txnSlots.Txns[accepted], txnSlots.Senders.At(accepted), opts)
 		switch {
 		case err == nil:
 			accepted++

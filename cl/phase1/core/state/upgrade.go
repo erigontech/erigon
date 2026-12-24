@@ -274,20 +274,28 @@ func (b *CachingBeaconState) UpgradeToFulu() error {
 	// Update the state root cache
 	b.SetVersion(clparams.FuluVersion)
 
-	// initialize the proposer lookahead
-	lookahead := solid.NewUint64VectorSSZ(int((b.BeaconConfig().MinSeedLookahead + 1) * b.BeaconConfig().SlotsPerEpoch))
-	for i := 0; i < int(b.BeaconConfig().MinSeedLookahead+1); i++ {
+	if err := b.InitProposerLookahead(epoch); err != nil {
+		return err
+	}
+
+	log.Debug("Upgrade to Fulu complete")
+	return nil
+}
+
+// InitProposerLookahead sets proposer_lookahead for epoch and the following MinSeedLookahead epochs.
+func (b *CachingBeaconState) InitProposerLookahead(epoch uint64) error {
+	cfg := b.BeaconConfig()
+	lookahead := solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch))
+	for i := 0; i < int(cfg.MinSeedLookahead+1); i++ {
 		proposerIndices, err := b.GetBeaconProposerIndices(epoch + uint64(i))
 		if err != nil {
 			return err
 		}
 		for j := range proposerIndices {
-			lookahead.Set(i*int(b.BeaconConfig().SlotsPerEpoch)+j, proposerIndices[j])
+			lookahead.Set(i*int(cfg.SlotsPerEpoch)+j, proposerIndices[j])
 		}
 	}
 	b.SetProposerLookahead(lookahead)
-
-	log.Debug("Upgrade to Fulu complete")
 	return nil
 }
 
@@ -395,6 +403,8 @@ func (b *CachingBeaconState) UpgradeToHeze() error {
 	b.ResetEth1DataVotes()
 	b.SetEth1DepositIndex(0)
 	b.SetDepositRequestsStartIndex(0)
+	b.SetValidatorPQRegistrations(solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit))
+	b.SetBuilderPQRegistrations(solid.NewBuilderPQRegistrationList(cfg.BuilderRegistryLimit))
 
 	b.SetVersion(clparams.HezeVersion)
 

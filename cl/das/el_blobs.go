@@ -21,7 +21,7 @@ import (
 // retrieved from the local EL. It returns the sidecars to publish: those on the subnets
 // this node subscribes to. A non-nil claim is called before the write with the stored
 // columns that are also in the publication set; the caller publishes them afterwards. With a
-// claim, a failed write still returns the publication set with the error and still schedules recovery.
+// claim, a failed write still returns the publication set with the error and still tries to schedule recovery.
 func (d *peerdas) ImportColumnsFromBlobs(ctx context.Context, block *cltypes.SignedBeaconBlock, blobs [][]byte, cellProofs [][][]byte, claim func([]*cltypes.DataColumnSidecar)) ([]*cltypes.DataColumnSidecar, error) {
 	commitments := block.GetBlobKzgCommitments()
 	if commitments == nil {

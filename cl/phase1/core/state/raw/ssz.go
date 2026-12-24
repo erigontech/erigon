@@ -149,6 +149,7 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 
 	if b.version.IsHezeLineage() {
 		size -= 72 + 4 + 8 + 8 // eth1_data, eth1_data_votes offset, eth1_deposit_index, deposit_requests_start_index
+		size += 4 + 4          // validator_pq_registrations, builder_pq_registrations offsets
 	}
 
 	return size
@@ -201,11 +202,17 @@ func (b *BeaconState) getSchema() []any {
 	if b.version >= clparams.GloasVersion {
 		s = append(s, b.builders, &b.nextWithdrawalBuilderIndex, b.executionPayloadAvailability, b.builderPendingPayments, b.builderPendingWithdrawals, b.latestExecutionPayloadBid, b.payloadExpectedWithdrawals, b.ptcWindow)
 	}
+	if b.version.IsHezeLineage() {
+		s = append(s, b.validatorPQRegistrations, b.builderPQRegistrations)
+	}
 	return s
 }
 
 // prepareDecode sets the version and allocates the fields that depend on it, before the body is decoded.
 func (b *BeaconState) prepareDecode(length, version int) error {
+	if version < 0 || version > int(clparams.HighestStateVersion) {
+		return fmt.Errorf("unknown state version %d", version)
+	}
 	b.version = clparams.StateVersion(version)
 	b.invalidateTargetBalances()
 	if length < int(b.baseOffsetSSZ()) {
@@ -233,6 +240,12 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 		b.payloadExpectedWithdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(b.beaconConfig.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 		b.ptcWindow = solid.NewUint64VectorOfVectors(int((2+b.beaconConfig.MinSeedLookahead)*b.beaconConfig.SlotsPerEpoch), int(b.beaconConfig.PtcSize))
 	}
+	b.validatorPQPositions = nil
+	b.validatorPQRemoved = false
+	if b.version.IsHezeLineage() {
+		b.validatorPQRegistrations = solid.NewValidatorPQRegistrationList(b.beaconConfig.ValidatorRegistryLimit)
+		b.builderPQRegistrations = solid.NewBuilderPQRegistrationList(b.beaconConfig.BuilderRegistryLimit)
+	}
 	progressive := b.version >= clparams.GloasVersion
 	b.validators.SetProgressiveHashing(progressive)
 	setUint64ListProgressiveHashing(b.balances, progressive)
@@ -252,7 +265,7 @@ func (b *BeaconState) DecodeSSZ(buf []byte, version int) error {
 	return nil
 }
 
-// EncodeSSZTo streams the same bytes as EncodeSSZ and fails if their count differs from EncodingSizeSSZ.
+// EncodeSSZTo checks the SSZ size including any validator bytes that w accepts via WriteValidators.
 func (b *BeaconState) EncodeSSZTo(w io.Writer) error {
 	n, err := marshalSSZTo(w, b.getSchema()...)
 	if err != nil {
@@ -266,9 +279,6 @@ func (b *BeaconState) EncodeSSZTo(w io.Writer) error {
 
 // DecodeCanonicalSSZFrom decodes length bytes of canonical SSZ from r; only the validator registry is decoded without a buffer.
 func (b *BeaconState) DecodeCanonicalSSZFrom(r io.Reader, length, version int) error {
-	if version < 0 || version > int(clparams.HighestStateVersion) {
-		return fmt.Errorf("unknown state version %d", version)
-	}
 	if err := b.prepareDecode(length, version); err != nil {
 		return err
 	}
@@ -314,6 +324,10 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 		size += b.builderPendingWithdrawals.EncodingSizeSSZ()
 		size += b.latestExecutionPayloadBid.EncodingSizeSSZ()
 		size += b.payloadExpectedWithdrawals.EncodingSizeSSZ()
+	}
+	if b.version.IsHezeLineage() {
+		size += b.validatorPQRegistrations.EncodingSizeSSZ()
+		size += b.builderPQRegistrations.EncodingSizeSSZ()
 	}
 	return
 }

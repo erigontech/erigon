@@ -36,7 +36,7 @@ func blobFeeCap(slot *TxnSlot, capSoFar uint64) uint64 {
 }
 
 func newMetaTxn(slot *TxnSlot, isLocal bool, timestamp uint64) *metaTxn {
-	mt := &metaTxn{TxnSlot: slot, keyedNonce: slot.hasKeyedNonce(), worstIndex: -1, bestIndex: -1, timestamp: timestamp}
+	mt := &metaTxn{TxnSlot: slot, worstIndex: -1, bestIndex: -1, timestamp: timestamp}
 	mt.minBlobFeeCap = math.MaxUint64 // set in onSenderStateChange
 	if isLocal {
 		mt.subPool = IsLocal
@@ -59,7 +59,6 @@ type metaTxn struct {
 	subPool                   SubPoolMarker
 	currentSubPool            SubPoolType
 	announced                 bool // has entered pending once; a later return is not announced
-	keyedNonce                bool
 	discardReason             txpoolcfg.DiscardReason
 	minedBlockNum             uint64
 }
@@ -82,8 +81,8 @@ func effectiveTip(minFeeCap, pendingBaseFee *uint256.Int, minTip uint64) uint256
 // it first compares the subpool markers of the two meta txns, then,
 // (since they have the same subpool marker, and thus same pool)
 // depending on the pool - pending (P), basefee (B), queued (Q) -
-// it compares the effective tip (for P), nonceDistance (for both P,Q)
-// minFeeCap (for B), and cumulative balance distance (for P, Q)
+// it compares the effective tip (for P), minFeeCap (for B), nonceDistance
+// (for P, B, Q) and cumulative balance distance (for P, Q)
 func (mt *metaTxn) better(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	subPool := mt.subPool
 	thanSubPool := than.subPool
@@ -123,6 +122,11 @@ func (mt *metaTxn) better(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	case BaseFeeSubPool:
 		if mt.minFeeCap.Cmp(&than.minFeeCap) != 0 {
 			return mt.minFeeCap.Cmp(&than.minFeeCap) > 0
+		}
+		// A sender's later nonce has at most the earlier nonce's minFeeCap, so on a tie the earlier nonce
+		// must come first.
+		if mt.nonceDistance != than.nonceDistance {
+			return mt.nonceDistance < than.nonceDistance
 		}
 	case QueuedSubPool:
 		if mt.nonceDistance != than.nonceDistance {
@@ -172,15 +176,10 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	return mt.timestamp > than.timestamp
 }
 
-// SortByNonceLess separates keyed sequences from account nonces. One keyed domain
-// in this index is enough because pool policy allows only one frame transaction
-// per sender; sender admission requires matching nonce keys for replacements.
+// SortByNonceLess orders transactions by sender and account nonce.
 func SortByNonceLess(a, b *metaTxn) bool {
 	if a.TxnSlot.SenderID != b.TxnSlot.SenderID {
 		return a.TxnSlot.SenderID < b.TxnSlot.SenderID
-	}
-	if a.keyedNonce != b.keyedNonce {
-		return !a.keyedNonce
 	}
 	return a.TxnSlot.Nonce < b.TxnSlot.Nonce
 }

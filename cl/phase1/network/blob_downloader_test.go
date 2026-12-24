@@ -145,39 +145,41 @@ func TestBlobHistoryDownloaderFuluColumnRecoveryIsBounded(t *testing.T) {
 }
 
 func TestBlobHistoryDownloaderFuluInitialStorageCheckUsesBlockTimeout(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	peerDas := mock_services.NewMockPeerDas(ctrl)
-	peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).Return(context.Canceled).AnyTimes()
-	blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
-	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ common.Hash) (uint32, error) {
-		<-ctx.Done()
-		return 0, ctx.Err()
-	})
-	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
-	block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
-	downloader := &BlobHistoryDownloader{
-		ctx:                   ctx,
-		rpc:                   boundaryPeerCounter(1),
-		blobStorage:           blobStorage,
-		peerDasGetter:         staticPeerDasGetter{pd: peerDas},
-		columnBackfillTimeout: 20 * time.Millisecond,
-		logger:                log.New(),
-	}
-	blocks := rootedBlocks(t, block)
-	done := make(chan bool, 1)
-	go func() { done <- downloader.recoverFuluColumns(blocks) }()
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		peerDas := mock_services.NewMockPeerDas(ctrl)
+		peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).Return(context.Canceled).AnyTimes()
+		blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
+		blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ common.Hash) (uint32, error) {
+			<-ctx.Done()
+			return 0, ctx.Err()
+		})
+		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+		block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+		downloader := &BlobHistoryDownloader{
+			ctx:                   ctx,
+			rpc:                   boundaryPeerCounter(1),
+			blobStorage:           blobStorage,
+			peerDasGetter:         staticPeerDasGetter{pd: peerDas},
+			columnBackfillTimeout: 20 * time.Millisecond,
+			logger:                log.New(),
+		}
+		blocks := rootedBlocks(t, block)
+		done := make(chan bool, 1)
+		go func() { done <- downloader.recoverFuluColumns(blocks) }()
 
-	bounded := false
-	select {
-	case result := <-done:
-		bounded = !result
-	case <-time.After(100 * time.Millisecond):
-		cancel()
-		<-done
-	}
-	require.True(t, bounded, "initial durable check exceeded the per-block timeout")
+		bounded := false
+		select {
+		case result := <-done:
+			bounded = !result
+		case <-time.After(100 * time.Millisecond):
+			cancel()
+			<-done
+		}
+		require.True(t, bounded, "initial durable check exceeded the per-block timeout")
+	})
 }
 
 func TestBlobHistoryDownloaderMixedBatchAttemptsFuluAfterDenebFailure(t *testing.T) {
@@ -475,55 +477,57 @@ func TestBlobHistoryDownloaderPrecheckErrorRequeuesOnlyIncompleteWork(t *testing
 }
 
 func TestBlobHistoryDownloaderFinalDurabilityCheckUsesFreshContextPerCandidate(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	peerDas := mock_services.NewMockPeerDas(ctrl)
-	peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, blocks []cltypes.ColumnSyncableSignedBlock) error {
-			require.Len(t, blocks, 2)
-			<-ctx.Done()
-			return nil
-		},
-	)
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		peerDas := mock_services.NewMockPeerDas(ctrl)
+		peerDas.EXPECT().DownloadColumnsAndRecoverBlobs(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, blocks []cltypes.ColumnSyncableSignedBlock) error {
+				require.Len(t, blocks, 2)
+				<-ctx.Done()
+				return nil
+			},
+		)
 
-	blockA := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
-	blockA.Block.Slot = 101
-	blockA.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
-	blockB := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
-	blockB.Block.Slot = 100
-	blockB.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
-	blocks := rootedBlocks(t, blockA, blockB)
-	completeRoot := blocks[1].root
-	reads := make(map[common.Hash]int)
-	blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
-	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, root common.Hash) (uint32, error) {
-			reads[root]++
-			if err := ctx.Err(); err != nil {
-				return 0, err
-			}
-			if root == completeRoot && reads[root] >= 3 {
-				return 1, nil
-			}
-			return 0, nil
-		},
-	).AnyTimes()
-	blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), gomock.Any(), completeRoot).
-		Return([]*cltypes.BlobSidecar{storedFuluSidecar(blockB, 0)}, true, nil).AnyTimes()
+		blockA := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+		blockA.Block.Slot = 101
+		blockA.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+		blockB := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
+		blockB.Block.Slot = 100
+		blockB.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+		blocks := rootedBlocks(t, blockA, blockB)
+		completeRoot := blocks[1].root
+		reads := make(map[common.Hash]int)
+		blobStorage := blobstoragemock.NewMockBlobStorage(ctrl)
+		blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, root common.Hash) (uint32, error) {
+				reads[root]++
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
+				if root == completeRoot && reads[root] >= 3 {
+					return 1, nil
+				}
+				return 0, nil
+			},
+		).AnyTimes()
+		blobStorage.EXPECT().ReadBlobSidecars(gomock.Any(), gomock.Any(), completeRoot).
+			Return([]*cltypes.BlobSidecar{storedFuluSidecar(blockB, 0)}, true, nil).AnyTimes()
 
-	downloader := &BlobHistoryDownloader{
-		ctx:                   t.Context(),
-		rpc:                   boundaryPeerCounter(1),
-		blobStorage:           blobStorage,
-		peerDasGetter:         staticPeerDasGetter{pd: peerDas},
-		columnBackfillTimeout: 5 * time.Millisecond,
-		verifyBlobSidecars: func([]*cltypes.BlobSidecar, clparams.StateVersion, func(*cltypes.SignedBeaconBlockHeader) error) error {
-			return nil
-		},
-		logger: log.New(),
-	}
+		downloader := &BlobHistoryDownloader{
+			ctx:                   t.Context(),
+			rpc:                   boundaryPeerCounter(1),
+			blobStorage:           blobStorage,
+			peerDasGetter:         staticPeerDasGetter{pd: peerDas},
+			columnBackfillTimeout: 5 * time.Millisecond,
+			verifyBlobSidecars: func([]*cltypes.BlobSidecar, clparams.StateVersion, func(*cltypes.SignedBeaconBlockHeader) error) error {
+				return nil
+			},
+			logger: log.New(),
+		}
 
-	require.False(t, downloader.recoverFuluColumns(blocks))
-	require.Equal(t, []blobRetryRange{{start: blockA.GetSlot(), end: blockA.GetSlot(), cursor: blockA.GetSlot()}}, downloader.retryRanges)
+		require.False(t, downloader.recoverFuluColumns(blocks))
+		require.Equal(t, []blobRetryRange{{start: blockA.GetSlot(), end: blockA.GetSlot(), cursor: blockA.GetSlot()}}, downloader.retryRanges)
+	})
 }
 
 func TestBlobHistoryDownloaderFuluRecoveryRejectsStaleCommitmentCount(t *testing.T) {

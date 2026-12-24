@@ -352,7 +352,7 @@ func TestReorgCodeRollbackPreservesUnrelatedFrame(t *testing.T) {
 	cfg.BogotaTime = common.NewUint64(1)
 	frameSender := common.Address{0xcc}
 	frame := &types.FrameTransaction{
-		NonceKeys: nil, ChainID: *cfg.ChainID, SenderAddress: frameSender,
+		ChainID: *cfg.ChainID, SenderAddress: frameSender,
 		Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
 		Fees:   types.FrameFees{MaxFee: *uint256.NewInt(10_000_000_000)},
 	}

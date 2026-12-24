@@ -372,7 +372,7 @@ func delegateBlockFees(block *types.Block, chainConfig *chain.Config, receipts t
 
 // getBlock resolves and reads on the view tx exposes; the caller selects it
 // once and uses the same one for everything it derives from the block.
-func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumber, tx kv.TemporalTx) (*types.Block, error) {
+func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumber, tx kv.TemporalTx, txnHashes bool) (*types.Block, error) {
 	if number == rpc.PendingBlockNumber {
 		return api.pendingBlock(), nil
 	}
@@ -387,7 +387,7 @@ func (api *OtterscanAPIImpl) getBlock(ctx context.Context, number rpc.BlockNumbe
 	if err := api.checkBlockReceiptsAvailable(ctx, tx, n); err != nil {
 		return nil, err
 	}
-	return api.blockWithSenders(ctx, tx, hash, n)
+	return api.readBlock(ctx, tx, hash, n, txnHashes)
 }
 
 func (api *OtterscanAPIImpl) GetBlockTransactions(ctx context.Context, number rpc.BlockNumber, pageNumber uint8, pageSize uint8) (map[string]any, error) {
@@ -397,7 +397,7 @@ func (api *OtterscanAPIImpl) GetBlockTransactions(ctx context.Context, number rp
 	}
 	defer tx.Rollback()
 
-	b, err := api.getBlock(ctx, number, tx)
+	b, err := api.getBlock(ctx, number, tx, true)
 	if err != nil {
 		return nil, err
 	}

@@ -856,7 +856,7 @@ func (api *DebugAPIImpl) ExecutionWitness(ctx context.Context, blockNrOrHash rpc
 		return nil, err
 	}
 	if !commitmentHistoryEnabled {
-		return nil, fmt.Errorf("debug_executionWitness requires commitment history: restart the node with --prune.experimental.include-commitment-history")
+		return nil, fmt.Errorf("debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history")
 	}
 
 	info, err := api.resolveWitnessBlock(ctx, tx, blockNrOrHash)

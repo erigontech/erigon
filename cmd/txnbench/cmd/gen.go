@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"time"
@@ -22,11 +21,8 @@ var genCmd = &cobra.Command{
 			rpcURL = defaultRPC
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-
 		client := rpcclient.New(rpcURL, 30*time.Second)
-		data, err := bench.GenerateBenchData(ctx, client)
+		data, err := bench.GenerateBenchData(cmd.Context(), client)
 		if err != nil {
 			return err
 		}

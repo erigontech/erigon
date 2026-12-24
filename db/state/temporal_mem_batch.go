@@ -25,6 +25,7 @@ import (
 	"hash/maphash"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -579,6 +580,18 @@ func (sd *TemporalMemBatch) IteratePrefix(domain kv.Domain, prefix []byte, roTx 
 			return true, nil
 		}
 		return it(k, v)
+	}
+	if roTx == nil {
+		if domain != kv.StorageDomain {
+			return fmt.Errorf("IteratePrefix: %s without a tx is not supported", domain)
+		}
+		for ok := ramIter.Seek(string(prefix)); ok && strings.HasPrefix(ramIter.Key(), string(prefix)); ok = ramIter.Next() {
+			vals := ramIter.Value()
+			if cont, err := wrappedIt(common.ToBytesZeroCopy(ramIter.Key()), vals[len(vals)-1].data); err != nil || !cont {
+				return err
+			}
+		}
+		return nil
 	}
 	return AggTx(roTx).d[domain].debugIteratePrefixLatest(prefix, ramIter, wrappedIt, roTx)
 }

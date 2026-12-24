@@ -178,12 +178,12 @@ type (
 		- State events -
 	*/
 
-	// AccountAccessHook reports an account access by a precompile or SETCODEFROM
+	// AccountAccessHook reports an account access by a precompile
 	// before its gas charge. The charge can fail, so handlers must leave the
 	// account unread and its warmth unchanged in execution state.
 	AccountAccessHook = func(addr accounts.Address)
 
-	// AccountReadHook runs before a precompile or SETCODEFROM reads the account,
+	// AccountReadHook runs before a precompile reads the account,
 	// after the access charge succeeds.
 	AccountReadHook = func(addr accounts.Address)
 
@@ -457,9 +457,9 @@ const (
 	GasChangeCallPrecompiledContract GasChangeReason = 12
 	// GasChangeCallStorageColdAccess is the amount of gas that will be charged for a cold storage access as controlled by EIP2929 rules.
 	GasChangeCallStorageColdAccess GasChangeReason = 13
-	// GasChangeCallFailedExecution is the burning of the remaining gas when the execution failed without a revert.
+	// GasChangeCallFailedExecution burns the remaining execution gas on an exceptional halt or a rejected proof.
 	GasChangeCallFailedExecution GasChangeReason = 14
-	// GasChangeDelegatedDesignation is the amount of gas that will be charged for resolution of delegated designation.
+	// GasChangeDelegatedDesignation records the gas charged to access the delegate.
 	GasChangeDelegatedDesignation GasChangeReason = 15
 	// GasChangeCallStateGasReturned is EIP-8037 state gas moving out of the reservoir back into gas_left, after a
 	// child frame refilled a slot this frame had spilled gas_left to allocate. This value is always positive. It is
@@ -477,6 +477,10 @@ const (
 	GasChangeRefundAccountCreation GasChangeReason = 21
 	// gas charged to reach the transaction calldata floor.
 	GasChangeTxDataFloor GasChangeReason = 22
+	// GasChangeCallFrameEntry is gas charged on entry to a transaction frame before its code runs.
+	GasChangeCallFrameEntry GasChangeReason = 23
+	// GasChangeCallProof charges the rest of a successful proof frame's execution budget.
+	GasChangeCallProof GasChangeReason = 24
 
 	// GasChangeIgnored is a special value that can be used to indicate that the gas change should be ignored as
 	// it will be "manually" tracked by a direct emit of the gas change event.
@@ -543,8 +547,9 @@ const (
 	// It is only emitted when the tracer has opted in to use the journaling wrapper (WrapWithJournal).
 	CodeChangeRevert CodeChangeReason = 6
 
-	// CodeChangeAdoption records a code hash change made by SETCODEFROM, including during creation.
-	CodeChangeAdoption CodeChangeReason = 7
+	// CodeChangeSelfDelegation records the ECDSA-disabled delegation indicator
+	// installed by SETSELFDELEGATE or EIP-8141's default setDelegate call.
+	CodeChangeSelfDelegation CodeChangeReason = 7
 )
 
 // OpcodeMask is the set of opcodes a tracer asks to see, one bit per opcode so the
@@ -569,3 +574,16 @@ func (m *OpcodeMask) wants(op byte) bool {
 
 // WantsOpcode reports whether the hooks ask to see op.
 func (h *Hooks) WantsOpcode(op byte) bool { return h.OnOpcodeMask.wants(op) }
+
+// WantsAnyOpcode reports whether the hooks ask to see any op in m.
+func (h *Hooks) WantsAnyOpcode(m *OpcodeMask) bool {
+	if h.OnOpcodeMask == nil {
+		return true
+	}
+	for i, w := range h.OnOpcodeMask.words {
+		if w&m.words[i] != 0 {
+			return true
+		}
+	}
+	return false
+}

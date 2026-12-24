@@ -14,6 +14,23 @@ var (
 	// aggregateAndProofSignatures is the sum of signatures in all the aggregates in the recent slot
 	aggregateAndProofSignatures = metrics.GetOrCreateGauge("aggregate_and_proof_signatures")
 
+	// Create every series at startup so the first selection has a zero baseline.
+	payloadSelections       = metrics.GetOrCreateCounterVec("caplin_block_production_selections_total", []string{"source", "reason"}, "Pre-Gloas execution payload selections by source and reason.")
+	LocalHigherValue        = payloadSelections.WithLabelValues("local", "higher_value")
+	LocalTie                = payloadSelections.WithLabelValues("local", "tie")
+	LocalByBoost            = payloadSelections.WithLabelValues("local", "boost_factor")
+	LocalBuilderDisabled    = payloadSelections.WithLabelValues("local", "builder_disabled")
+	LocalNoBid              = payloadSelections.WithLabelValues("local", "no_bid")
+	LocalBuilderError       = payloadSelections.WithLabelValues("local", "builder_error")
+	LocalInvalidBid         = payloadSelections.WithLabelValues("local", "invalid_bid")
+	BuilderHigherValue      = payloadSelections.WithLabelValues("builder", "higher_value")
+	BuilderByBoost          = payloadSelections.WithLabelValues("builder", "boost_factor")
+	BuilderLocalUnavailable = payloadSelections.WithLabelValues("builder", "local_unavailable")
+
+	blindedSubmissions       = metrics.GetOrCreateCounterVec("caplin_block_production_blinded_submissions_total", []string{"result"}, "Blinded block submissions by builder client call result.")
+	BlindedSubmissionSuccess = blindedSubmissions.WithLabelValues("success")
+	BlindedSubmissionError   = blindedSubmissions.WithLabelValues("error")
+
 	// Block processing metrics
 	fullBlockProcessingTime        = metrics.GetOrCreateGauge("full_block_processing_time")
 	attestationBlockProcessingTime = metrics.GetOrCreateGauge("attestation_block_processing_time")
