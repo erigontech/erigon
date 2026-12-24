@@ -1,21 +1,16 @@
 ---------------------------- MODULE FirstManifestPublish ----------------------------
 (***************************************************************************)
 (* The storage file lifecycle, as the sweep driver and the first-publish    *)
-(* gate run it. The rules this module carries are about reachable states    *)
-(* and orderings rather than about what a function answers, which is why     *)
-(* they are here and not in spec/lean: Lean states what a predicate decides, *)
-(* TLC explores the interleavings a restart produces.                        *)
+(* gate run it.                                                             *)
 (*                                                                          *)
-(* The property that matters is not that every file is published. It is     *)
-(* that the gate always reaches a decision: a file that can never be         *)
-(* advertised has to settle as failed, because a wait with no exit stops the *)
-(* node rather than failing it.                                              *)
+(* The property that matters is not that every file is published but that   *)
+(* the gate always reaches a decision: on a file that can never be          *)
+(* advertised it has to give up, because a wait with no exit stops the node  *)
+(* rather than failing it.                                                  *)
 (*                                                                          *)
-(* This is a refinement of `Chain`. The file set is not a given here: a file *)
-(* covers a position and exists because retirement reached it, so the set    *)
-(* the gate waits on grows behind the anchor rather than being handed to the *)
-(* model as a constant. `ChainSpec` is checked as a property to show this    *)
-(* module only ever does what the forkchoice contract allows.                *)
+(* A refinement of `Chain`. The file set is not a given: a file covers a     *)
+(* position and exists because retirement reached it, so the gate's wait set *)
+(* grows behind the anchor.                                                  *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -36,7 +31,7 @@ VARIABLES
     failures,     \* per file: consecutive handler failures
     quarantined,  \* per file: driver has stopped retrying
     pausedFor,    \* per file: sweeps spent paused on one reason, 0 = not paused
-    settled,      \* per file: what the first-publish gate has concluded
+    assessed,     \* per file: whether the first-publish gate has looked, and found what
     gate,         \* whether the first manifest has been published
     wedged,       \* per file: its handler is waiting on state that is not coming
     refetched,    \* per file: the gate has already spent its one re-fetch
@@ -45,30 +40,24 @@ VARIABLES
 C == INSTANCE Chain
 
 chainVars == <<head, safe, finalized, reorgs>>
-storeVars == <<state, failures, quarantined, pausedFor, settled, gate, wedged, refetched, restarts>>
+storeVars == <<state, failures, quarantined, pausedFor, assessed, gate, wedged, refetched, restarts>>
 vars == <<head, safe, finalized, reorgs,
-          state, failures, quarantined, pausedFor, settled, gate, wedged, refetched, restarts>>
+          state, failures, quarantined, pausedFor, assessed, gate, wedged, refetched, restarts>>
 
-(***************************************************************************)
-(* One file per block, so a file index is also a chain position. The ratio    *)
-(* is not what any property here turns on, and carrying it as a constant      *)
-(* would multiply the state space to say nothing.                             *)
-(***************************************************************************)
+\* One file per block, so a file index is also a chain position. The ratio
+\* is not what any property here turns on, and carrying it as a constant
+\* would multiply the state space to say nothing.
 Files == 1..MaxBlock
 
-(***************************************************************************)
-(* Where retirement has reached: the anchor less a policy distance, as every  *)
-(* archive position is. Nothing here may move it.                             *)
-(***************************************************************************)
+\* Where retirement has reached: the anchor less a policy distance, as every
+\* archive position is. Nothing here may move it.
 RetireBound == C!Behind(RetireDistance)
 
 (***************************************************************************)
-(* Absent -> Declared -> Downloaded -> Indexed -> Advertisable. Absent is a   *)
-(* position retirement has not reached, which is why the gate's wait set is   *)
-(* derived from state rather than being the whole of Files. The in-progress   *)
-(* states the Go enum carries (Downloading, Indexing, Validating) are not     *)
-(* modelled: a sweep dispatches a handler and sees its outcome, so no other   *)
-(* action can observe the file between the two.                               *)
+(* Absent -> Declared -> Downloaded -> Indexed -> Advertisable. Absent is a  *)
+(* position retirement has not reached. The Go enum's in-progress states     *)
+(* (Downloading, Indexing, Validating) are not modelled: a sweep dispatches  *)
+(* a handler and sees its outcome, so nothing observes the file between.     *)
 (***************************************************************************)
 Absent       == "Absent"
 Declared     == "Declared"
@@ -80,10 +69,10 @@ States == {Absent, Declared, Downloaded, Indexed, Advertisable}
 Waiting   == "Waiting"
 Published == "Published"
 
-Unknown == "Unknown"
-Good    == "Good"
-Failed  == "Failed"
-SettleStates == {Unknown, Good, Failed}
+NotAssessed == "NotAssessed"
+Advertised  == "Advertised"
+GaveUp      == "GaveUp"
+Assessments == {NotAssessed, Advertised, GaveUp}
 
 TypeOK ==
     /\ C!ChainTypeOK
@@ -91,7 +80,7 @@ TypeOK ==
     /\ failures    \in [Files -> 0..QuarantineThreshold]
     /\ quarantined \in [Files -> BOOLEAN]
     /\ pausedFor   \in [Files -> 0..StuckPauseSweeps]
-    /\ settled     \in [Files -> SettleStates]
+    /\ assessed    \in [Files -> Assessments]
     /\ gate        \in {Waiting, Published}
     /\ wedged      \in [Files -> BOOLEAN]
     /\ refetched   \in [Files -> BOOLEAN]
@@ -103,7 +92,7 @@ Init ==
     /\ failures    = [f \in Files |-> 0]
     /\ quarantined = [f \in Files |-> FALSE]
     /\ pausedFor   = [f \in Files |-> 0]
-    /\ settled     = [f \in Files |-> Unknown]
+    /\ assessed    = [f \in Files |-> NotAssessed]
     /\ gate        = Waiting
     \* A wedge is a fact about state that is not coming, so it is drawn once and
     \* a restart does not clear it. Every combination is explored.
@@ -111,11 +100,9 @@ Init ==
     /\ refetched   = [f \in Files |-> FALSE]
     /\ restarts    = 0
 
-(***************************************************************************)
-(* The chain moves on its own and this module reads it. A chain step changes  *)
-(* nothing here, so a file comes into existence through this node's own       *)
-(* Declare rather than inside the step that moved the anchor.                 *)
-(***************************************************************************)
+\* The chain moves on its own and this module reads it. A chain step changes
+\* nothing here, so a file comes into existence through this node's own
+\* Declare rather than inside the step that moved the anchor.
 ChainStep == C!ChainNext /\ UNCHANGED storeVars
 Extends   == C!Extend /\ UNCHANGED storeVars
 MarksSafe == (\E s \in 0..MaxBlock : C!MarkSafe(s)) /\ UNCHANGED storeVars
@@ -125,7 +112,7 @@ Declare(f) ==
     /\ state[f] = Absent
     /\ f <= RetireBound
     /\ state' = [state EXCEPT ![f] = Declared]
-    /\ UNCHANGED <<chainVars, failures, quarantined, pausedFor, settled, gate, wedged, refetched, restarts>>
+    /\ UNCHANGED <<chainVars, failures, quarantined, pausedFor, assessed, gate, wedged, refetched, restarts>>
 
 (***************************************************************************)
 (* What the driver holds against one file: its failure count, its quarantine  *)
@@ -139,53 +126,45 @@ ClearsDriverRecords(f) ==
     /\ pausedFor'   = [pausedFor EXCEPT ![f] = 0]
 
 (***************************************************************************)
-(* A file arriving on disk is MarkLocal, which changes the entry and so       *)
-(* notifies. Every notify in the inventory is guarded by the change actually  *)
-(* having happened - MarkLocal returns early when the entry is already local, *)
-(* AdvanceTo when it is already at the target, RecordAttestation when the     *)
-(* value is the same - so a ChangeSet is an effect of a change and never an   *)
-(* event in its own right. That is why there is no ChangeSet action here: the *)
-(* clearing it causes belongs to each action that changes the entry.          *)
+(* Every notify in the inventory is guarded by the change having actually    *)
+(* happened, so a ChangeSet is an effect of a change and never an event in   *)
+(* its own right. Hence no ChangeSet action: the clearing it causes belongs  *)
+(* to each action that changes the entry.                                     *)
 (***************************************************************************)
 Download(f) ==
     /\ state[f] = Declared
     /\ state' = [state EXCEPT ![f] = Downloaded]
     /\ ClearsDriverRecords(f)
-    /\ UNCHANGED <<chainVars, settled, gate, wedged, refetched, restarts>>
+    /\ UNCHANGED <<chainVars, assessed, gate, wedged, refetched, restarts>>
 
 Succeeds(f, next) ==
     /\ state' = [state EXCEPT ![f] = next]
     /\ ClearsDriverRecords(f)
-    /\ UNCHANGED <<chainVars, settled, gate, wedged, refetched, restarts>>
+    /\ UNCHANGED <<chainVars, assessed, gate, wedged, refetched, restarts>>
 
-(***************************************************************************)
-(* A failure ticks the counter and quarantines on the threshold. It also     *)
-(* ends any pause: a reason that changed is progress, so the pause record no  *)
-(* longer describes what the file is waiting on.                             *)
-(***************************************************************************)
+\* A failure ticks the counter and quarantines on the threshold. It also
+\* ends any pause: a reason that changed is progress, so the pause record no
+\* longer describes what the file is waiting on.
 Fails(f) ==
     /\ failures' = [failures EXCEPT ![f] =
                       IF failures[f] < QuarantineThreshold THEN failures[f] + 1 ELSE failures[f]]
     /\ quarantined' = [quarantined EXCEPT ![f] = failures'[f] = QuarantineThreshold]
     /\ pausedFor' = [pausedFor EXCEPT ![f] = 0]
-    /\ UNCHANGED <<chainVars, state, settled, gate, wedged, refetched, restarts>>
+    /\ UNCHANGED <<chainVars, state, assessed, gate, wedged, refetched, restarts>>
 
-(***************************************************************************)
-(* A pause is neither progress nor failure, so it ticks no quarantine        *)
-(* counter. Nothing else bounds it, which is the whole difficulty: the only   *)
-(* thing that grows is how long it has been waiting.                          *)
-(***************************************************************************)
+\* A pause is neither progress nor failure, so it ticks no quarantine
+\* counter. Nothing else bounds it, which is the whole difficulty: the only
+\* thing that grows is how long it has been waiting.
 Pauses(f) ==
     /\ pausedFor' = [pausedFor EXCEPT ![f] =
                        IF pausedFor[f] < StuckPauseSweeps THEN pausedFor[f] + 1 ELSE pausedFor[f]]
-    /\ UNCHANGED <<chainVars, state, failures, quarantined, settled, gate, wedged, refetched, restarts>>
+    /\ UNCHANGED <<chainVars, state, failures, quarantined, assessed, gate, wedged, refetched, restarts>>
 
 (***************************************************************************)
-(* A wedged handler can only pause. That is what separates a pause from a     *)
-(* slow success: it reports state that is not coming, so no number of retries *)
-(* changes the answer. Modelling the pause as one outcome a handler might pick *)
-(* each sweep hides the defect, because fairness then obliges it to eventually *)
-(* pick another, and the counter saturating turns the pause into a stutter.    *)
+(* A wedged handler can only pause - it reports state that is not coming, so *)
+(* no number of retries changes the answer. Making the pause one outcome a    *)
+(* handler might pick each sweep hides the defect: fairness then obliges it   *)
+(* to pick another eventually.                                                *)
 (***************************************************************************)
 Outcomes(f, next) ==
     IF wedged[f] THEN Pauses(f)
@@ -201,13 +180,10 @@ Dispatch(f) ==
           /\ Outcomes(f, Advertisable)
 
 (***************************************************************************)
-(* The gate's self-healing arm: what a validator rejected is demoted and      *)
-(* fetched again, which is MarkNotLocal and so notifies. The watcher spends   *)
-(* this once per file and then concludes, which is what refetched records.    *)
-(* With OneShotRedownload FALSE the attempt is not tracked, and then a file    *)
-(* whose handler cannot succeed is demoted, re-fetched and re-rejected for     *)
-(* ever - each round a real entry change, so each round clearing the failure   *)
-(* count the quarantine exit depends on.                                       *)
+(* The gate's self-healing arm: what a validator rejected is demoted and     *)
+(* fetched again, once per file. Untracked (OneShotRedownload FALSE), a file *)
+(* whose handler cannot succeed is re-fetched and re-rejected for ever, each *)
+(* round clearing the failure count the quarantine exit depends on.          *)
 (***************************************************************************)
 Refetch(f) ==
     /\ quarantined[f]
@@ -215,16 +191,11 @@ Refetch(f) ==
     /\ refetched' = [refetched EXCEPT ![f] = TRUE]
     /\ state' = [state EXCEPT ![f] = Declared]
     /\ ClearsDriverRecords(f)
-    /\ UNCHANGED <<chainVars, settled, gate, wedged, restarts>>
+    /\ UNCHANGED <<chainVars, assessed, gate, wedged, restarts>>
 
-(***************************************************************************)
-(* A restart keeps what is on disk and loses what was in memory. Only the    *)
-(* Local and Advertisable flags are persisted, so a file that had reached     *)
-(* Indexed comes back as Downloaded and is indexed again; failure counts,     *)
-(* quarantines, pauses and the gate's own conclusions do not survive. What    *)
-(* retirement has already written stays written, so a declared file does not  *)
-(* go back to being a position nothing covers.                                *)
-(***************************************************************************)
+\* A restart keeps what is on disk and loses what was in memory: only Local
+\* and Advertisable persist, so an Indexed file comes back as Downloaded.
+\* What retirement wrote stays written.
 Restart ==
     /\ restarts < MaxRestarts
     /\ restarts' = restarts + 1
@@ -236,7 +207,7 @@ Restart ==
     /\ failures'    = [f \in Files |-> 0]
     /\ quarantined' = [f \in Files |-> FALSE]
     /\ pausedFor'   = [f \in Files |-> 0]
-    /\ settled'     = [f \in Files |-> Unknown]
+    /\ assessed'    = [f \in Files |-> NotAssessed]
     /\ gate'        = Waiting
     /\ UNCHANGED <<chainVars, wedged, refetched>>
 
@@ -250,35 +221,36 @@ Restart ==
 InInventory == {f \in Files : state[f] # Absent}
 
 (***************************************************************************)
-(* The gate's exits, one file at a time. Advertised settles good and         *)
-(* quarantined settles failed; the third exit is the one that did not exist, *)
-(* and without it a validator that keeps pausing is waited on forever.        *)
+(* The gate's exits, one file at a time. It records an Advertisable file as  *)
+(* advertised and gives up on a quarantined one; the third exit is the one   *)
+(* that did not exist, and without it a validator that keeps pausing is      *)
+(* waited on forever.                                                        *)
 (***************************************************************************)
-Settle(f) ==
+Assess(f) ==
     /\ gate = Waiting
     /\ f \in InInventory
-    /\ settled[f] = Unknown
+    /\ assessed[f] = NotAssessed
     /\ \/ /\ state[f] = Advertisable
-          /\ settled' = [settled EXCEPT ![f] = Good]
+          /\ assessed' = [assessed EXCEPT ![f] = Advertised]
        \/ /\ quarantined[f]
-          /\ settled' = [settled EXCEPT ![f] = Failed]
+          /\ assessed' = [assessed EXCEPT ![f] = GaveUp]
        \/ /\ StuckPauseFix
           /\ pausedFor[f] >= StuckPauseSweeps
-          /\ settled' = [settled EXCEPT ![f] = Failed]
+          /\ assessed' = [assessed EXCEPT ![f] = GaveUp]
     /\ UNCHANGED <<chainVars, state, failures, quarantined, pausedFor, gate, wedged, refetched, restarts>>
 
 Publish ==
     /\ gate = Waiting
-    /\ \A f \in InInventory : settled[f] # Unknown
+    /\ \A f \in InInventory : assessed[f] # NotAssessed
     /\ gate' = Published
-    /\ UNCHANGED <<chainVars, state, failures, quarantined, pausedFor, settled, wedged, refetched, restarts>>
+    /\ UNCHANGED <<chainVars, state, failures, quarantined, pausedFor, assessed, wedged, refetched, restarts>>
 
 StoreNext ==
     \/ \E f \in Files : Declare(f)
     \/ \E f \in Files : Download(f)
     \/ \E f \in Files : Dispatch(f)
     \/ \E f \in Files : Refetch(f)
-    \/ \E f \in Files : Settle(f)
+    \/ \E f \in Files : Assess(f)
     \/ Publish
     \/ Restart
 
@@ -299,13 +271,11 @@ Spec ==
     /\ \A f \in Files : WF_vars(Declare(f))
     /\ \A f \in Files : WF_vars(Download(f))
     /\ \A f \in Files : WF_vars(Dispatch(f))
-    /\ \A f \in Files : WF_vars(Settle(f))
+    /\ \A f \in Files : WF_vars(Assess(f))
     /\ WF_vars(Publish)
 
-(***************************************************************************)
-(* The refinement obligation: every behaviour of this module, read through    *)
-(* the three positions alone, is a behaviour the forkchoice contract allows.  *)
-(***************************************************************************)
+\* The refinement obligation: every behaviour of this module, read through
+\* the three positions alone, is a behaviour the forkchoice contract allows.
 RefinesChain == C!ChainSpec
 
 (***************************************************************************)
@@ -321,32 +291,24 @@ ClearAccompaniesAChange ==
 
 ClearIsNeverFree == [][ClearAccompaniesAChange]_vars
 
-(***************************************************************************)
-(* A file the gate called good must actually have been advertised: the gate  *)
-(* may give up on a file, never invent one.                                  *)
-(***************************************************************************)
-GoodMeansAdvertised ==
-    \A f \in Files : settled[f] = Good => state[f] = Advertisable
+\* A file the gate called good must actually have been advertised: the gate
+\* may give up on a file, never invent one.
+AnAdvertisedFileIsAdvertisable ==
+    \A f \in Files : assessed[f] = Advertised => state[f] = Advertisable
 
-(***************************************************************************)
-(* Quarantine is the driver's own exit: a file it has stopped retrying must   *)
-(* not still be counted as making progress.                                   *)
-(***************************************************************************)
+\* Quarantine is the driver's own exit: a file it has stopped retrying must
+\* not still be counted as making progress.
 QuarantineHasNoPendingPause ==
     \A f \in Files : quarantined[f] => pausedFor[f] = 0
 
-(***************************************************************************)
-(* A file exists because retirement reached its position. Nothing in the      *)
-(* lifecycle may conjure one above the bound, which is what makes the file    *)
-(* set derived rather than a second answer to where coverage ends.            *)
-(***************************************************************************)
+\* A file exists because retirement reached its position. Nothing in the
+\* lifecycle may conjure one above the bound, which is what makes the file
+\* set derived rather than a second answer to where coverage ends.
 NoFileAboveTheRetireBound ==
     \A f \in Files : state[f] # Absent => f <= RetireBound
 
-(***************************************************************************)
-(* The property the soak was discovering the expensive way. Every file the   *)
-(* gate waits on reaches a conclusion, so the gate reaches one too.           *)
-(***************************************************************************)
+\* The property the soak was discovering the expensive way. Every file the
+\* gate waits on reaches a conclusion, so the gate reaches one too.
 GateAlwaysDecides == <>(gate = Published)
 
 =============================================================================

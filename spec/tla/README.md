@@ -13,6 +13,17 @@ names, per property, the entities a model has to carry to express it. A module
 exists because a property needs it. One with no property behind it has nothing to
 answer and will rot the way an unexercised claim does.
 
+## Vocabulary
+
+A model may not coin a word for something the spec has already named.
+[`../lean/VOCABULARY.md`](../lean/VOCABULARY.md) fixes the terms, and a module
+that invents one around them states its claims about a mechanism nothing else
+in the spec recognises. A variable standing in for a Lean definition carries
+that definition's name: `promoted` for a binding clearing the floor, `learned`
+for the consumer's canonical latch, `matches` for holding the generation a
+binding names. Ordinary English keeps its ordinary meaning — a range *settles*
+when it comes to rest — but a noun for a mechanism comes from the table.
+
 ## Naming
 
 A module is named for the entity whose states it covers and the question it
@@ -57,10 +68,10 @@ carried, so an unwind or a prune structurally cannot move one. Each module check
 
 Writing the refinements found two things a model carrying its own notion of
 position could not express. `PartialSpanReplacement` started from a steady state —
-everything held, settled and advertised — that no chain history can reach, because
+everything held, promoted and advertised — that no chain history can reach, because
 the chain starts at block zero and climbs; it now starts from a node that covers
-nothing. And in it the fleet could settle a name the chain had not produced yet,
-a rule the module stated in `Init` and nowhere else.
+nothing. And in it a binding could clear the floor at a coordinate the chain had
+not produced yet, a rule the module stated in `Init` and nowhere else.
 
 Composition costs. A module's state space multiplies by the chain's, and the
 leads-to properties are checked over the product, so `PartialSpanReplacement`
@@ -69,7 +80,7 @@ back — `MaxBlock = 2` and `MaxReorgs = 1` are both floors, and with no reorg t
 cut can never fire at all. What does buy it back is state the refinement made
 redundant: `Cut` is now taken above the head and `Unwind` at or below it, so the
 two can no longer be the same step, and the `replacedBy` history variable that
-existed to tell them apart came out for a 4.6× reduction. Bounding fleet churn
+existed to tell them apart came out for a 4.6× reduction. Bounding roster churn
 was tried and made it worse — the counter is itself a state variable, and it cost
 more than the cycles it pruned.
 
@@ -204,22 +215,24 @@ it.
 An unwind cuts a canonical range at its target and emits a stub for the head
 step under a name of its own, so the stub is never offered under the canonical
 name. The merge ladder then assembles that name out of the stub plus re-collated
-pieces, and those bytes are not the ones the fleet had.
+pieces, so the binding it would offer names a generation no issuer voted for.
 
-Holding bytes of its own is not by itself a fault, and getting that wrong was
-the first draft's mistake. While no consensus has settled the name, this node's
-copy is a candidate, and offering it is how a candidate comes to be considered
-at all — a node that withheld every file it had assembled would never put one
-forward, and the name could never settle. What the class needs is not a stricter
-gate but a replacement process: once the name settles on bytes this node does not
-have, its copy has to go and the settled one has to come in.
+Holding a generation of its own is not by itself a fault, and getting that wrong
+was the first draft's mistake. While no binding at the coordinate has quorum,
+this node's copy is a candidate, and offering it is how a candidate comes to be
+considered at all — a node that withheld every file it had assembled would never
+put one forward, and nothing there could ever clear the floor. What the class
+needs is not a stricter gate but a replacement process: once a binding there is
+promoted on a generation this node does not hold, its copy has to go and the
+canonical one has to come in.
 
 Two things can answer a losing copy, and the first draft had them as peers,
 which was the second mistake and a bigger one. They are not the same kind of
 thing.
 
-The fetch is a replacement: the agreed bytes arrive and one file is swapped for
-them, per name, and afterwards the node holds what the fleet agreed.
+The fetch is a replacement: the canonical generation arrives and one file is
+swapped for it, per coordinate, and afterwards the node holds what the roster
+promoted.
 
 The unwind is a construct above it. Following `SetHead`: it is exclusive, it is
 taken against a block target rather than a name, and it can be refused outright
@@ -296,8 +309,8 @@ transient and the name is never fetched again. It is bounded by
 `MaxInconclusive` so liveness stays checkable, which states the assumption
 plainly: the model assumes the check eventually answers.
 
-The probe's answer is about one settlement. Re-settling the name makes it
-stale, so `Settle` and `Unsettle` clear it, and so does the replay — what it
+The probe's answer is about one binding. Promoting another at the coordinate
+makes it stale, so `Promote` clears it, and so does the replay — what it
 established was about data the replay has just replaced. The code already
 carries this: an adoption request names the canonical version it was checked
 against.
@@ -349,14 +362,15 @@ in `reacquire` is about the retention exit alone and must not be answered as
 though it governed the publish gate.
 
 Writing the module also took four passes over fairness, each one a statement
-rather than a tweak. Settling and re-opening a name are the fleet's actions, so
-they are not fair: obliging them would say the environment owes the node
-something, and a fair re-opening lets the fleet churn a name for ever instead of
-the node ever replacing its copy. The node's own observing and replacing are
-strongly fair, because each is enabled only while the name is settled and lost,
-and churn keeps taking that away — under weak fairness a name churned often
-enough is never replaced, which makes the replacement process conditional on the
-fleet holding still. Bounding the replacement by the same counter as the cut was
+rather than a tweak. Promoting a binding and letting its tally fall are the
+roster's actions, so they are not fair: obliging them would say the environment
+owes the node something, and a fair promote/lose cycle lets the roster churn a
+coordinate for ever instead of the node ever replacing its copy. The node's own
+learning and replacing are strongly fair, because each is enabled only while the
+latched binding names a generation the node does not hold, and churn keeps
+taking that away — under weak fairness a coordinate churned often enough is
+never replaced, which makes the replacement process conditional on the
+roster holding still. Bounding the replacement by the same counter as the cut was
 a third mistake: the node ran out of budget to recover from a perturbation it
 had already suffered. The arm taken is now recorded rather than counted, which
 is what the property wanted to know anyway.

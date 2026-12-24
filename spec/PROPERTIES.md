@@ -171,11 +171,11 @@ model checks the ordering against interleavings.
 
 The two halves of "can be honoured" are carried in different places and the
 join is not formal. Lean's `Reclamation.honest` is `advertised → held`, keyed by
-span, and a span has no bytes — so a node holding its own bytes under a name
-the fleet agreed differently satisfies it. "Named, verified bytes" is the other
-half, and `spec/tla/PartialSpanReplacement.tla` is what carries it: a name whose
-settled bytes this node does not have is undeliverable however honestly it
-holds something. Lean cannot state that condition at all at its current
+span, and a span has no bytes — so a node holding a generation of its own at a
+coordinate whose canonical binding names another satisfies it. "Named, verified
+bytes" is the other half, and `spec/tla/PartialSpanReplacement.tla` is what
+carries it: a coordinate whose canonical binding names a generation this node
+does not hold is undeliverable however honestly it holds something. Lean cannot state that condition at all at its current
 granularity, which is a gap in the formalisation and not in the property.
 
 One word does three jobs across the two. `Reclamation.withdraw` drops a span
@@ -218,7 +218,8 @@ and the split is itself a design decision.
 
 Status: partly modelled. `spec/tla/PartialSpanReplacement.tla` is the first
 slice of the split this property asks for, and it is the half about what the
-node claims: range and offer, with settlement standing in for the fleet's view.
+node claims: range and offer, with the ledger's promotion and the node's
+canonical latch standing in for `Archival/Quorum.lean`'s vote counting.
 A cut name, what replaces it, and which of the two constructs that can answer a
 losing copy applies. The other half — coverage ending where the node reports it
 ends — keeps the node tip against the chain head and the producer, and is still
@@ -535,7 +536,8 @@ How bytes are produced — collation, the merge ladder, re-execution — belongs
 separate model. Here a build is one transition: its inputs, and a range's bytes
 existing under a name afterwards.
 
-The seam between them is whether this node's bytes are the ones the fleet agreed.
+The seam between them is whether this node holds the generation the canonical
+binding names.
 That cannot be derived without a building model, so here it is a parameter, which
 is what `PartialSpanReplacement` already does by carrying `matches` free. The
 building model is what derives it. Keeping the seam at that one question is what

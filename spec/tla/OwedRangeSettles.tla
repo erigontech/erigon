@@ -1,29 +1,19 @@
 ---------------------------- MODULE OwedRangeSettles ----------------------------
 (***************************************************************************)
-(* The governed set of ranges, as the chain's finality and the archive's      *)
-(* offsets move it. P6 has two edges and one question behind both: a range    *)
+(* The governed set of ranges, as the chain's finality and the archive's     *)
+(* offsets move it. P6 has two edges and one question behind both: a range   *)
 (* the node is expected to cover reaches an exit, either by being held again  *)
-(* or by falling below the floor. A range that is owed for ever is the shape  *)
-(* of the worst open defect, and a range still declared below the prune point *)
-(* is an entry stranded mid-lifecycle.                                        *)
-(*                                                                           *)
-(* This is a refinement of `Chain`: the two markers are not variables here.   *)
-(* Both are the finalized tip less a policy distance, so the pair translates  *)
-(* behind the anchor rather than moving independently, and `ChainSpec` is     *)
-(* checked as a property to show this model only ever does what the           *)
-(* forkchoice contract allows.                                                *)
-(*                                                                           *)
-(* The governed set is derived from those markers, so a range cannot stop     *)
-(* being expected by ceasing to be held - which is the whole content of the   *)
-(* top edge.                                                                  *)
-(*                                                                           *)
-(* This is the retention set, and it is not the only set of files a node      *)
-(* holds. A cache set sits beside it: available while an operation needs it   *)
-(* and discardable afterwards, with membership following use and a size       *)
-(* budget rather than chain position. Nothing about it is modelled here, and  *)
-(* deliberately so - a cache member is not owed, not advertised, and its      *)
-(* eviction is not a gap, so folding it into a derived governed set would     *)
-(* make correct eviction read as a range gone missing.                        *)
+(* or by falling below the floor.                                            *)
+(*                                                                          *)
+(* A refinement of `Chain`: the two markers are not variables but the        *)
+(* finalized tip less a policy distance, so the pair translates behind the   *)
+(* anchor. The governed set is derived from them, so a range cannot stop     *)
+(* being expected by ceasing to be held - the whole content of the top edge. *)
+(*                                                                          *)
+(* This is the retention set, not every file a node holds. The cache set     *)
+(* beside it is deliberately unmodelled: a cache member is not owed and its  *)
+(* eviction is not a gap, so folding it in would make correct eviction read  *)
+(* as a range gone missing.                                                  *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -60,36 +50,28 @@ chainVars == <<head, safe, finalized, reorgs>>
 archiveVars == <<entry, cut, inSpan, unwinds>>
 vars == <<head, safe, finalized, reorgs, entry, cut, inSpan, unwinds>>
 
-(***************************************************************************)
-(* One range per block, so a range index is also a chain position. The ratio  *)
-(* is not what any property here turns on, and carrying it as a constant      *)
-(* would multiply the state space to say nothing.                             *)
-(***************************************************************************)
+\* One range per block, so a range index is also a chain position. The ratio
+\* is not what any property here turns on, and carrying it as a constant
+\* would multiply the state space to say nothing.
 Ranges == 1..MaxBlock
 
-(***************************************************************************)
-(* Absent is a range nothing is declared for; it is the state above the        *)
-(* frontier, and the state a sweep that drops an owed entry puts it back into. *)
-(***************************************************************************)
+\* Absent is a range nothing is declared for; it is the state above the
+\* frontier, and the state a sweep that drops an owed entry puts it back into.
 Absent == "Absent"
 Owed   == "Owed"
 Held   == "Held"
 Exited == "Exited"
 EntryStates == {Absent, Owed, Held, Exited}
 
-(***************************************************************************)
-(* Both markers are the anchor less a distance rather than quantities of      *)
-(* their own, which is what stops an unwind or a prune from moving them. Only *)
-(* the chain moves them, and only one way.                                    *)
-(***************************************************************************)
+\* Both markers are the anchor less a distance rather than quantities of
+\* their own, which is what stops an unwind or a prune from moving them. Only
+\* the chain moves them, and only one way.
 FleetTip == C!Behind(PublishDistance)
 PruneAt  == C!Behind(PruneDistance)
 
-(***************************************************************************)
-(* Governed is derived rather than carried. An entity set is never a given:   *)
-(* it follows from chain position and the offsets, and it is not monotone     *)
-(* under unwind.                                                             *)
-(***************************************************************************)
+\* Governed is derived rather than carried. An entity set is never a given:
+\* it follows from chain position and the offsets, and it is not monotone
+\* under unwind.
 Governed == {r \in Ranges : r > PruneAt /\ r <= FleetTip}
 
 (***************************************************************************)
@@ -103,19 +85,16 @@ NodeTip ==
     IF Unheld = {} THEN FleetTip
     ELSE (CHOOSE r \in Unheld : \A s \in Unheld : r <= s) - 1
 
-(***************************************************************************)
-(* A cut range can be fetched again only if the name was withheld. When the  *)
-(* merge ladder rebuilds that name from other pieces the bytes cannot match,  *)
-(* so no peer can answer for it and the gap has no way to close.              *)
-(***************************************************************************)
+\* A cut range can be fetched again only if the name was withheld. When the
+\* merge ladder rebuilds that name from other pieces the bytes cannot match,
+\* so no peer can answer for it and the gap has no way to close.
 Fillable(r) == WithholdCutRange \/ ~cut[r]
 
 (***************************************************************************)
-(* Retention decides what reads can reach, and nothing more. A range the      *)
-(* replay still owes is not the read side's to release: execution recovers a  *)
-(* set, so letting the floor take one range out of that set from underneath   *)
-(* it leaves the recovery unable to finish. Once the range is held the        *)
-(* recovery is done with it and the floor may take it.                        *)
+(* Retention decides what reads can reach, nothing more. Execution recovers  *)
+(* a set, so a range the replay still owes is not the read side's to release *)
+(* - the floor taking one from underneath leaves the recovery unable to      *)
+(* finish. Once held, the floor may take it.                                 *)
 (***************************************************************************)
 Withdrawable(r) ==
     /\ entry[r] \in {Owed, Held}
@@ -135,11 +114,9 @@ Init ==
     /\ inSpan   = [r \in Ranges |-> FALSE]
     /\ unwinds  = 0
 
-(***************************************************************************)
-(* The chain's own steps. They leave this model's variables alone: the        *)
-(* archive reads the anchor and never writes to it, which is the one-way      *)
-(* relation that keeps the environment free of feedback.                      *)
-(***************************************************************************)
+\* The chain's own steps. They leave this model's variables alone: the
+\* archive reads the anchor and never writes to it, which is the one-way
+\* relation that keeps the environment free of feedback.
 ChainStep == C!ChainNext /\ UNCHANGED archiveVars
 Extends   == C!Extend /\ UNCHANGED archiveVars
 MarksSafe == (\E s \in 0..MaxBlock : C!MarkSafe(s)) /\ UNCHANGED archiveVars
@@ -158,11 +135,10 @@ Declare(r) ==
     /\ UNCHANGED <<chainVars, cut, inSpan, unwinds>>
 
 (***************************************************************************)
-(* The recovery is the actions, and there are two of them. Below the unwind   *)
-(* boundary re-execution never reaches the range, so the only arm is the      *)
-(* network; inside the span it is produced by replaying, so the network would *)
-(* be asked for what the node is about to make. Which arm applies is settled  *)
-(* by where the range starts, not by what it costs.                           *)
+(* Two recovery arms. Below the unwind boundary re-execution never reaches   *)
+(* the range, so the only arm is the network; inside the span the replay     *)
+(* produces it, so the network would be asked for what the node is about to  *)
+(* make. Which arm applies follows from where the range starts, not cost.    *)
 (***************************************************************************)
 Refetch(r) ==
     /\ entry[r] = Owed
@@ -203,12 +179,10 @@ Unwind(k) ==
     /\ UNCHANGED chainVars
 
 (***************************************************************************)
-(* The exit, as a standing re-evaluation rather than an effect of the step   *)
-(* that moved the floor. Whether a range is withdrawable depends on what else *)
-(* is going on - a replay owing it says not yet - so the question has to be   *)
-(* asked again rather than answered once as the floor goes by. That the floor *)
-(* is now derived makes the point sharper: there is no step to hang a         *)
-(* one-shot effect on at all.                                                 *)
+(* The exit is a standing question, not an effect of the step that moved the *)
+(* floor: whether a range is withdrawable depends on what else is going on,   *)
+(* so it must be asked again. With the floor derived there is no step to     *)
+(* hang a one-shot effect on at all.                                         *)
 (***************************************************************************)
 Withdraw(r) ==
     /\ PruneExit
@@ -277,35 +251,27 @@ MarkersRise ==
 
 TipsAreMonotone == [][MarkersRise]_vars
 
-(***************************************************************************)
-(* The floor never passes the frontier. With both read off one anchor this   *)
-(* follows from the ASSUME above, and checking it is how a later change to    *)
-(* the derivation gets caught rather than discovered.                         *)
-(***************************************************************************)
+\* The floor never passes the frontier. With both read off one anchor this
+\* follows from the ASSUME above, and checking it is how a later change to
+\* the derivation gets caught rather than discovered.
 FloorBelowFrontier == PruneAt <= FleetTip
 
-(***************************************************************************)
-(* An exit is one way. An entry that has left does not come back, which is    *)
-(* what makes the prune point's monotonicity mean something for the entry.    *)
-(***************************************************************************)
+\* An exit is one way. An entry that has left does not come back, which is
+\* what makes the prune point's monotonicity mean something for the entry.
 ExitIsFinal == \A r \in Ranges : entry[r] = Exited => entry'[r] = Exited
 
 ExitIsOneWay == [][ExitIsFinal]_vars
 
-(***************************************************************************)
-(* The top edge as a step property: nothing stops being expected because it   *)
-(* stopped being held. A range still above the prune point that was owed is   *)
-(* owed in the next state too, unless it was filled or it exited.             *)
-(***************************************************************************)
+\* The top edge as a step property: nothing stops being expected because it
+\* stopped being held. A range still above the prune point that was owed is
+\* owed in the next state too, unless it was filled or it exited.
 OwedSurvives ==
     \A r \in Ranges :
         (entry[r] = Owed /\ r > PruneAt') => entry'[r] # Absent
 
 AnOwedRangeIsNeverDropped == [][OwedSurvives]_vars
 
-(***************************************************************************)
-(* The node never claims to hold a range the frontier has not reached.        *)
-(***************************************************************************)
+\* The node never claims to hold a range the frontier has not reached.
 HeldMeansReached == \A r \in Ranges : entry[r] = Held => r <= FleetTip
 
 (***************************************************************************)
@@ -331,11 +297,9 @@ EveryOwedRangeSettles ==
     \A r \in Ranges :
         entry[r] = Owed ~> (entry[r] = Held \/ entry[r] = Exited)
 
-(***************************************************************************)
-(* The bottom edge. An entry whose range has fallen below the prune point     *)
-(* reaches its exit rather than staying declared for a range the node is no   *)
-(* longer expected to cover.                                                  *)
-(***************************************************************************)
+\* The bottom edge. An entry whose range has fallen below the prune point
+\* reaches its exit rather than staying declared for a range the node is no
+\* longer expected to cover.
 EveryPrunedRangeExits ==
     \A r \in Ranges :
         (r <= PruneAt /\ entry[r] \in {Owed, Held}) ~> (entry[r] = Exited)
