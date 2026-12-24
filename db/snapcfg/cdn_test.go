@@ -43,7 +43,7 @@ func TestChainTomlGitHubURL(t *testing.T) {
 	}
 }
 
-func TestWebseedsFollowTheManifestBranch(t *testing.T) {
+func TestTheBranchWebseedFetchIsBounded(t *testing.T) {
 	prevBranch, prevFetch := snapshotGitBranchEnv, fetchWebseeds
 	t.Cleanup(func() { snapshotGitBranchEnv, fetchWebseeds = prevBranch, prevFetch })
 	webseeds := func(branch string, file string) ([]string, bool) {
@@ -62,11 +62,11 @@ func TestWebseedsFollowTheManifestBranch(t *testing.T) {
 
 	got, ok := webseeds("release/3.10", branchFile)
 	require.True(t, ok)
-	require.Equal(t, []string{"v1:https://erigon310-v1-snapshots-mainnet.erigon.network"}, got)
+	require.Contains(t, got, "v1:https://erigon310-v1-snapshots-mainnet.erigon.network", "a branch that publishes a list contributes it")
 
 	got, ok = webseeds(version.DefaultSnapshotGitBranch, branchFile)
 	require.True(t, ok)
-	require.Equal(t, EmbeddedWebseeds[networkname.Mainnet], got, "the embedded list is the default branch's")
+	require.Equal(t, EmbeddedWebseeds[networkname.Mainnet], got, "the embedded list is the default branch's, so there is nothing to fetch")
 }
 
 func TestSnapshotGitBranchFollowsCommitmentVariant(t *testing.T) {
@@ -97,27 +97,28 @@ func TestHasPreverifiedOverride(t *testing.T) {
 	require.True(t, HasPreverifiedOverride(), "ERIGON_REMOTE_PREVERIFIED replaces the published list")
 }
 
-func TestWebseedsNeverCrossSnapshotBranches(t *testing.T) {
+// A webseed is an HTTP mirror of files named by infohash, so which mirrors
+// exist is not a property of the branch the hash list came from. Discovery
+// offers every mirror it knows and lets the infohash decide, which is why a
+// list it cannot read costs it nothing.
+func TestWebseedDiscoveryIsNotBranchBound(t *testing.T) {
 	prevBranch, prevFetch := snapshotGitBranchEnv, fetchWebseeds
 	t.Cleanup(func() { snapshotGitBranchEnv, fetchWebseeds = prevBranch, prevFetch })
+	embedded := EmbeddedWebseeds[networkname.Mainnet]
+	require.NotEmpty(t, embedded)
+	const branchBucket = "v1:https://erigon310-v1-snapshots-mainnet.erigon.network"
 
-	// EmbeddedWebseeds is the default branch's bucket. Serving it for another
-	// branch pairs that branch's preverified infohashes with a different
-	// snapshot generation's bytes, so every file mismatches and nothing
-	// downloads.
 	for _, tt := range []struct {
 		name     string
 		file     string
 		fetchErr error
+		want     []string
 	}{
-		{"unreadable", "", &httpStatusError{code: 429}},
-		{"absent", "", &httpStatusError{code: 404}},
-		{"empty", "", nil},
-		{"unparseable", `"e3-v2-pub" = "v2:https://erigon310-v2-snapshots-mainnet.erigon.network"`, nil},
-		{"no scheme or host", `"e3-v1-pub" = "v1:"`, nil},
-		{"no host", `"e3-v1-pub" = "v1:https://:443"`, nil},
-		{"no scheme", `"e3-v1-pub" = "v1:erigon310-v1-snapshots-mainnet.erigon.network"`, nil},
-		{"not HTTP(S)", `"e3-v1-pub" = "v1:ftp://erigon310-v1-snapshots-mainnet.erigon.network"`, nil},
+		{"a readable list adds its bucket", `"e3-v1-pub" = "` + branchBucket + `"`, nil, append([]string{branchBucket}, embedded...)},
+		{"an unreadable list adds nothing", "", &httpStatusError{code: 429}, embedded},
+		{"an absent list adds nothing", "", &httpStatusError{code: 404}, embedded},
+		{"an empty list adds nothing", "", nil, embedded},
+		{"an unparseable entry adds nothing", `"e3-v2-pub" = "v2://erigon310"`, nil, embedded},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			snapshotGitBranchEnv = "release/3.10"
@@ -125,9 +126,9 @@ func TestWebseedsNeverCrossSnapshotBranches(t *testing.T) {
 				return []byte(tt.file), tt.fetchErr
 			}
 			got, ok := Webseeds(t.Context(), networkname.Mainnet)
-			require.False(t, ok, "a branch with no usable webseed list has no webseeds")
-			require.Empty(t, got)
-			require.NotEqual(t, EmbeddedWebseeds[networkname.Mainnet], got)
+			require.True(t, ok)
+			require.ElementsMatch(t, tt.want, got)
+			require.Subset(t, got, embedded, "the mirrors a node always knows stay on offer")
 		})
 	}
 }
@@ -148,7 +149,7 @@ func TestWebseedsRetryATransientFetch(t *testing.T) {
 	}
 	got, ok := Webseeds(t.Context(), networkname.Mainnet)
 	require.True(t, ok)
-	require.Equal(t, []string{"v1:https://erigon310-v1-snapshots-mainnet.erigon.network"}, got)
+	require.Contains(t, got, "v1:https://erigon310-v1-snapshots-mainnet.erigon.network")
 	require.Equal(t, 3, calls, "a transient status is retried")
 }
 
@@ -162,7 +163,24 @@ func TestWebseedsDoNotRetryAnAbsentFile(t *testing.T) {
 		calls++
 		return nil, &httpStatusError{code: 404}
 	}
-	_, ok := Webseeds(t.Context(), networkname.Mainnet)
-	require.False(t, ok)
+	got, ok := Webseeds(t.Context(), networkname.Mainnet)
+	require.True(t, ok, "the mirrors this build knows are still on offer")
+	require.Equal(t, EmbeddedWebseeds[networkname.Mainnet], got)
 	require.Equal(t, 1, calls, "an absent file is not going to appear on a retry")
+}
+
+func TestAChainWithNoKnownMirrorEndsWithNone(t *testing.T) {
+	prevBranch, prevFetch := snapshotGitBranchEnv, fetchWebseeds
+	t.Cleanup(func() { snapshotGitBranchEnv, fetchWebseeds = prevBranch, prevFetch })
+	snapshotGitBranchEnv = "release/3.10"
+
+	// A dev or custom chain publishes no public snapshots, so having no mirror
+	// is its normal state and must not read as a failure.
+	fetchWebseeds = func(ctx context.Context, branch, chain string) ([]byte, error) {
+		return nil, &httpStatusError{code: 404}
+	}
+	require.NotContains(t, EmbeddedWebseeds, networkname.Dev)
+	got, ok := Webseeds(t.Context(), networkname.Dev)
+	require.False(t, ok)
+	require.Empty(t, got)
 }

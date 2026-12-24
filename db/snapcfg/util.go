@@ -621,24 +621,35 @@ var EmbeddedWebseeds = map[string][]string{
 	networkname.Bloatnet: {"v1:https://erigon36-v1-snapshots-bloatnet.erigon.network"},
 }
 
-// Webseeds returns the webseeds of the snapshot branch the manifest comes from.
+// Webseeds returns every HTTP mirror known for a chain: the compiled-in ones
+// and, when the snapshot branch publishes its own list, that branch's too.
+//
+// A mirror holds files named by infohash, so which mirrors exist is not a
+// property of the branch a hash list came from, and a caller tries them all
+// and keeps whichever answer the infohash matches. Selecting by branch instead
+// of accumulating would make an unreadable list something to substitute for,
+// and substituting the wrong generation's bucket is far worse than offering
+// one mirror fewer.
 func Webseeds(ctx context.Context, chain string) ([]string, bool) {
+	known, ok := EmbeddedWebseeds[chain]
 	branch := snapshotGitBranch()
 	if branch == ver.DefaultSnapshotGitBranch { // the embedded list is the default branch's
-		embedded, ok := EmbeddedWebseeds[chain]
-		return embedded, ok
+		return known, ok
 	}
 	ctx, cancel := context.WithTimeout(ctx, webseedsFetchTimeout)
 	defer cancel()
 	named, err := branchWebseeds(ctx, branch, chain)
 	if err != nil {
-		// EmbeddedWebseeds is the default branch's bucket, a different
-		// snapshot generation: pairing it with this branch's preverified
-		// infohashes mismatches every file, so no webseed beats the wrong one.
-		log.Warn("[snapshots] no usable webseed list for the snapshot branch, continuing without one", "branch", branch, "chain", chain, "err", err)
-		return nil, false
+		log.Warn("[snapshots] snapshot branch publishes no usable webseed list, using the mirrors this build knows", "branch", branch, "chain", chain, "err", err, "known", known)
+		return known, ok
 	}
-	return slices.Sorted(maps.Values(named)), true
+	all := slices.Sorted(maps.Values(named))
+	for _, w := range known {
+		if !slices.Contains(all, w) {
+			all = append(all, w)
+		}
+	}
+	return all, len(all) > 0
 }
 
 // branchWebseeds fetches and validates a branch's webseed list, retrying while

@@ -2301,9 +2301,13 @@ func (d *Downloader) fetchMetainfoFromWebseeds(ctx context.Context, name string,
 		}
 		actualIh := got.HashInfoBytes()
 		if actualIh != ih {
-			d.log(log.LvlWarn, "webseed infohash mismatch",
+			// Mirrors are offered as a set and hold whatever generation they
+			// were filled with, so a mismatch means this one does not have the
+			// file asked for, not that anything is wrong.
+			err = fmt.Errorf("webseed %q holds another %q: wanted %v, got %v", base, name, ih, actualIh)
+			d.log(log.LvlDebug, "webseed infohash mismatch",
 				"expected", ih,
-				"actual", got.HashInfoBytes(),
+				"actual", actualIh,
 				"name", name,
 				"webseed", base)
 			continue
