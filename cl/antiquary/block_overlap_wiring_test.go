@@ -1562,7 +1562,7 @@ func TestAntiquateResumesAfterFailedIndexBuild(t *testing.T) {
 	idx := strings.TrimSuffix(snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 20_000, 30_000).Path, ".seg") + ".idx"
 	require.NoError(t, os.Mkdir(idx, 0o700))
 	require.ErrorContains(t, a.antiquate(), "idx:")
-	require.NoError(t, os.Remove(idx))
+	require.NoError(t, dir.RemoveFile(idx))
 	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
 		_, _, err := beacon_indicies.PruneBlocksLimit(tx, 0, 31_000, 0)
 		return err
