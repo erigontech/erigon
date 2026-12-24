@@ -148,7 +148,7 @@ func TestInboundRedialAfterAClosedOutboundConnectionRejectedAtInboundCap(t *test
 		connectInbound(t, local)
 	}
 	pid := connectBothWays(t, local)
-	s.p2p = stubP2P{host: closingHost{Host: local, net: closingNetwork{Network: local.Network(), closing: pid, outboundOnly: true}}}
+	s.p2p = stubP2P{host: networkHost{Host: local, net: closingNetwork{Network: local.Network(), closing: pid, outboundOnly: true}}}
 
 	require.False(t, s.handleNewConnection(pid, network.DirInbound, nil, func() (bool, error) {
 		t.Error("a peer rejected at the inbound cap must not be handshaked")
@@ -452,7 +452,7 @@ func TestPeersInfoTakesTheDirectionFromAnOpenConnection(t *testing.T) {
 
 	require.Equal(t, "outbound", peersInfoDirection(t, s, pid), "the oldest open connection is outbound")
 
-	s.p2p = stubP2P{host: closingHost{Host: local, net: closingNetwork{Network: local.Network(), closing: pid, outboundOnly: true}}}
+	s.p2p = stubP2P{host: networkHost{Host: local, net: closingNetwork{Network: local.Network(), closing: pid, outboundOnly: true}}}
 	require.Equal(t, "inbound", peersInfoDirection(t, s, pid), "a closed outbound connection is still listed first")
 }
 
@@ -461,7 +461,7 @@ func TestPeersInfoKeepsTheDirectionOfAPeerWithoutAnOpenConnection(t *testing.T) 
 	s := testSentinel(t, local)
 	pid := connectInbound(t, local).ID()
 	require.Equal(t, "connected", peersInfoEntry(t, s, pid).State)
-	s.p2p = stubP2P{host: closingHost{Host: local, net: closingNetwork{Network: local.Network(), closing: pid}}}
+	s.p2p = stubP2P{host: networkHost{Host: local, net: closingNetwork{Network: local.Network(), closing: pid}}}
 
 	entry := peersInfoEntry(t, s, pid)
 	require.Equal(t, "inbound", entry.Direction)
@@ -495,7 +495,7 @@ func TestPeersInfoReadsTheConnectionsOnce(t *testing.T) {
 	local := newListeningHost(t)
 	s := testSentinel(t, local)
 	pid := connectInbound(t, local).ID()
-	s.p2p = stubP2P{host: closingHost{Host: local, net: emptiedNetwork{Network: local.Network(), pid: pid, calls: new(int)}}}
+	s.p2p = stubP2P{host: networkHost{Host: local, net: emptiedNetwork{Network: local.Network(), pid: pid, calls: new(int)}}}
 
 	require.Equal(t, "inbound", peersInfoDirection(t, s, pid))
 }

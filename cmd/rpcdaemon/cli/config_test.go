@@ -36,26 +36,31 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/freeport"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/remotedbserver"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/privateapi"
 	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
@@ -71,7 +76,7 @@ func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
 			dirs := datadir.New(t.TempDir())
-			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).RoTxsLimiter(semaphore.NewWeighted(1)).MustOpen()
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
 			t.Cleanup(db.Close)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -226,7 +231,9 @@ func TestParseSocketUrl(t *testing.T) {
 // datadir-less rpcdaemon: block replay runs Initialize and Finalize on the
 // remote engine wrapper, so Finalize must delegate rather than panic.
 func TestRemoteRulesEngineFinalizeDelegates(t *testing.T) {
-	e := &remoteRulesEngine{engine: merge.New(ethash.NewFaker())}
+	e := &remoteRulesEngine{}
+	var eng rules.Engine = merge.New(ethash.NewFaker())
+	e.engine.Store(&eng)
 	header := &types.Header{Number: *uint256.NewInt(1)} // zero difficulty → PoS header
 	require.NotPanics(t, func() {
 		_, err := e.Finalize(&chain.Config{}, header, nil, nil, nil, nil, nil, nil, false, log.New())
@@ -488,4 +495,27 @@ func TestGasPriceOracleFlags(t *testing.T) {
 	want.Blocks, want.Percentile = 7, 33
 	require.Equal(t, want, *parse("--gpo.blocks=7", "--gpo.percentile=33").GasPriceOracle)
 	require.Equal(t, 20, ethconfig.Defaults.GPO.Blocks, "flags must not modify the shared defaults")
+}
+
+func TestRemoteServicesRulesEngineDoesNotWaitForTxPool(t *testing.T) {
+	m := execmoduletester.New(t)
+	logger := log.New()
+	port, err := freeport.NextFreePort()
+	require.NoError(t, err)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	server, err := privateapi.StartGrpc(t.Context(),
+		remotedbserver.NewKvServer(t.Context(), m.DB, nil, nil, logger),
+		privateapi.NewEthBackendServer(t.Context(), nil, m.DB, m.Notifications, m.BlockReader, logger, nil, m.ChainConfig),
+		&txpool.GrpcDisabled{}, privateapi.NewMiningServer(t.Context(), nil, nil, logger),
+		addr, 0, nil, false, logger)
+	require.NoError(t, err)
+	t.Cleanup(server.Stop)
+
+	cfg := &httpcfg.HttpCfg{PrivateApiAddr: addr, TxPoolApiAddr: addr}
+	_, _, _, _, _, _, engine, _, err := RemoteServices(t.Context(), cfg, logger, func() {})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, err := engine.(*remoteRulesEngine).ready()
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
 }

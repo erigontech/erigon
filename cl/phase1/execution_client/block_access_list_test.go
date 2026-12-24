@@ -103,6 +103,11 @@ func TestDecodeAndValidateBlockAccessList(t *testing.T) {
 	payload.GasLimit = types.BalItemCost - 1
 	_, err = DecodeAndValidateBlockAccessList(payload)
 	require.ErrorContains(t, err, "block access list too large")
+	heze := cltypes.NewEth1Block(clparams.HezeVersion, &clparams.MainnetBeaconConfig)
+	heze.GasLimit = payload.GasLimit
+	require.NoError(t, heze.BlockAccessList.SetBytes(oversized))
+	_, err = DecodeAndValidateBlockAccessList(heze)
+	require.NoError(t, err)
 
 	withNonceChangeAt := func(index uint32) {
 		encoded, err := types.EncodeBlockAccessListBytes(types.BlockAccessList{{

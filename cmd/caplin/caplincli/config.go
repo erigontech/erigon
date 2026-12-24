@@ -64,6 +64,7 @@ type CaplinCliCfg struct {
 	PreserveGraffiti          bool     `json:"preserve_graffiti"`
 	EnableFastConfirmation    bool     `json:"enable_fast_confirmation"`
 	DisablePayloadPreparation bool     `json:"disable_payload_preparation"`
+	AcceptAttesterSlashings   bool     `json:"accept_attester_slashings"`
 	SubscribeAllTopics        bool     `json:"subscribe_all_topics"`
 
 	Dirs datadir.Dirs
@@ -93,6 +94,7 @@ func SetupCaplinCli(ctx *cli.Command) (cfg *CaplinCliCfg, err error) {
 	cfg.PreserveGraffiti = ctx.Bool(utils.BeaconApiPreserveGraffitiFlag.Name)
 	cfg.EnableFastConfirmation = ctx.Bool(utils.EnableFastConfirmationFlag.Name)
 	cfg.DisablePayloadPreparation = ctx.Bool(utils.CaplinPayloadPreparationDisableFlag.Name)
+	cfg.AcceptAttesterSlashings = ctx.Bool(utils.CaplinAcceptAttesterSlashingsFlag.Name)
 	cfg.AllowedMethods = ctx.StringSlice(utils.BeaconApiAllowMethodsFlag.Name)
 	cfg.AllowedOrigins = ctx.StringSlice(utils.BeaconApiAllowOriginsFlag.Name)
 	cfg.BeaconProtocol = "tcp"

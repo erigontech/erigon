@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	mathrand "math/rand"
 	"os"
@@ -44,7 +45,8 @@ import (
 var LatestFinalizedStateFileName = "finalized.ssz_snappy"
 
 type CaplinConfig struct {
-	EnableFastConfirmation bool
+	EnableFastConfirmation  bool
+	AcceptAttesterSlashings bool
 	// Archive related config
 	ArchiveBlocks             bool
 	ArchiveBlobs              bool
@@ -85,6 +87,7 @@ type CaplinConfig struct {
 	// Devnets config
 	CustomConfigPath       string
 	CustomGenesisStatePath string
+	Devnet                 *DevnetConfig `json:"-" toml:"-" yaml:"-"`
 
 	// Dev validator (embedded VC for --chain=dev)
 	DevValidatorSeed  string // deterministic BLS key seed; empty = disabled
@@ -136,6 +139,44 @@ func (c CaplinConfig) SnapshotBlobsFromSlot() uint64 {
 
 func (c CaplinConfig) HaveInvalidDevnetParams() bool {
 	return c.CustomConfigPath == "" || c.CustomGenesisStatePath == ""
+}
+
+type DevnetConfig struct {
+	path    string
+	beacon  BeaconChainConfig
+	network NetworkConfig
+}
+
+func ReadDevnetConfig(configPath, genesisPath string) (*DevnetConfig, error) {
+	cfg := CaplinConfig{CustomConfigPath: configPath, CustomGenesisStatePath: genesisPath}
+	if !cfg.IsDevnet() {
+		return nil, nil
+	}
+	_, _, err := cfg.LoadDevnetConfig()
+	return cfg.Devnet, err
+}
+
+func (c *CaplinConfig) LoadDevnetConfig() (*BeaconChainConfig, *NetworkConfig, error) {
+	if c.HaveInvalidDevnetParams() {
+		return nil, nil, errors.New("devnet config and genesis state paths must be set together")
+	}
+	if c.Devnet == nil || c.Devnet.path != c.CustomConfigPath {
+		beacon, network, err := CustomConfig(c.CustomConfigPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := beacon.CheckForkSupport(); err != nil {
+			return nil, nil, err
+		}
+		c.Devnet = &DevnetConfig{path: c.CustomConfigPath, beacon: beacon, network: network}
+	}
+	beacon, network := c.Devnet.beacon, c.Devnet.network
+	beacon.ForkVersionSchedule = maps.Clone(beacon.ForkVersionSchedule)
+	beacon.BlobSchedule = slices.Clone(beacon.BlobSchedule)
+	beacon.GasLimitSchedule = slices.Clone(beacon.GasLimitSchedule)
+	network.BootNodes = slices.Clone(network.BootNodes)
+	network.StaticPeers = slices.Clone(network.StaticPeers)
+	return &beacon, &network, nil
 }
 
 func (c CaplinConfig) ApplyNetworkOverrides(networkConfig *NetworkConfig) {
@@ -572,7 +613,6 @@ type BeaconChainConfig struct {
 	FarFutureSlot            uint64 `yaml:"FAR_FUTURE_SLOT" json:"FAR_FUTURE_SLOT,string"`                         // FarFutureSlot represents a slot extremely far away in the future.
 	BaseRewardsPerEpoch      uint64 `yaml:"BASE_REWARDS_PER_EPOCH" json:"BASE_REWARDS_PER_EPOCH,string"`           // BaseRewardsPerEpoch is used to calculate the per epoch rewards.
 	DepositContractTreeDepth uint64 `yaml:"DEPOSIT_CONTRACT_TREE_DEPTH" json:"DEPOSIT_CONTRACT_TREE_DEPTH,string"` // DepositContractTreeDepth depth of the Merkle trie of deposits in the validator deposit contract on the PoW chain.
-	JustificationBitsLength  uint64 `yaml:"JUSTIFICATION_BITS_LENGTH" json:"JUSTIFICATION_BITS_LENGTH,string"`     // JustificationBitsLength defines number of epochs to track when implementing k-finality in Casper FFG.
 
 	// Misc constants.
 	PresetBase                       string     `yaml:"PRESET_BASE" spec:"true" json:"PRESET_BASE"`                                                            // PresetBase represents the underlying spec preset this config is based on.
@@ -618,21 +658,20 @@ type BeaconChainConfig struct {
 	ETH1AddressWithdrawalPrefixByte ConfigByte `yaml:"ETH1_ADDRESS_WITHDRAWAL_PREFIX" spec:"true" json:"ETH1_ADDRESS_WITHDRAWAL_PREFIX"` // ETH1_ADDRESS_WITHDRAWAL_PREFIX is used for withdrawals and it's the first byte.
 
 	// Time parameters constants.
-	GenesisDelay                              uint64 `yaml:"GENESIS_DELAY" spec:"true" json:"GENESIS_DELAY,string"`                                             // GenesisDelay is the minimum number of seconds to delay starting the Ethereum Beacon Chain genesis. Must be at least 1 second.
-	MinAttestationInclusionDelay              uint64 `yaml:"MIN_ATTESTATION_INCLUSION_DELAY" spec:"true" json:"MIN_ATTESTATION_INCLUSION_DELAY,string"`         // MinAttestationInclusionDelay defines how many slots validator has to wait to include attestation for beacon block.
-	SecondsPerSlot                            uint64 `yaml:"SECONDS_PER_SLOT" spec:"true" json:"SECONDS_PER_SLOT,string"`                                       // SecondsPerSlot is how many seconds are in a single slot.
-	SlotsPerEpoch                             uint64 `yaml:"SLOTS_PER_EPOCH" spec:"true" json:"SLOTS_PER_EPOCH,string"`                                         // SlotsPerEpoch is the number of slots in an epoch.
-	MinSeedLookahead                          uint64 `yaml:"MIN_SEED_LOOKAHEAD" spec:"true" json:"MIN_SEED_LOOKAHEAD,string"`                                   // MinSeedLookahead is the duration of randao look ahead seed.
-	MaxSeedLookahead                          uint64 `yaml:"MAX_SEED_LOOKAHEAD" spec:"true" json:"MAX_SEED_LOOKAHEAD,string"`                                   // MaxSeedLookahead is the duration a validator has to wait for entry and exit in epoch.
-	EpochsPerEth1VotingPeriod                 uint64 `yaml:"EPOCHS_PER_ETH1_VOTING_PERIOD" spec:"true" json:"EPOCHS_PER_ETH1_VOTING_PERIOD,string"`             // EpochsPerEth1VotingPeriod defines how often the merkle root of deposit receipts get updated in beacon node on per epoch basis.
-	SlotsPerHistoricalRoot                    uint64 `yaml:"SLOTS_PER_HISTORICAL_ROOT" spec:"true" json:"SLOTS_PER_HISTORICAL_ROOT,string"`                     // SlotsPerHistoricalRoot defines how often the historical root is saved.
-	MinValidatorWithdrawabilityDelay          uint64 `yaml:"MIN_VALIDATOR_WITHDRAWABILITY_DELAY" spec:"true" json:"MIN_VALIDATOR_WITHDRAWABILITY_DELAY,string"` // MinValidatorWithdrawabilityDelay is the shortest amount of time a validator has to wait to withdraw.
-	ShardCommitteePeriod                      uint64 `yaml:"SHARD_COMMITTEE_PERIOD" spec:"true" json:"SHARD_COMMITTEE_PERIOD,string"`                           // ShardCommitteePeriod is the minimum amount of epochs a validator must participate before exiting.
-	MinEpochsToInactivityPenalty              uint64 `yaml:"MIN_EPOCHS_TO_INACTIVITY_PENALTY" spec:"true" json:"MIN_EPOCHS_TO_INACTIVITY_PENALTY,string"`       // MinEpochsToInactivityPenalty defines the minimum amount of epochs since finality to begin penalizing inactivity.
-	Eth1FollowDistance                        uint64 `yaml:"ETH1_FOLLOW_DISTANCE" spec:"true" json:"ETH1_FOLLOW_DISTANCE,string"`                               // Eth1FollowDistance is the number of eth1.0 blocks to wait before considering a new deposit for voting. This only applies after the chain as been started.
-	SafeSlotsToUpdateJustified                uint64 `yaml:"SAFE_SLOTS_TO_UPDATE_JUSTIFIED" spec:"true" json:"SAFE_SLOTS_TO_UPDATE_JUSTIFIED,string"`           // SafeSlotsToUpdateJustified is the minimal slots needed to update justified check point.
-	DeprecatedSafeSlotsToImportOptimistically uint64 `yaml:"SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY" spec:"true" json:"SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY,string"` // SafeSlotsToImportOptimistically is the minimal number of slots to wait before importing optimistically a pre-merge block
-	SecondsPerETH1Block                       uint64 `yaml:"SECONDS_PER_ETH1_BLOCK" spec:"true" json:"SECONDS_PER_ETH1_BLOCK,string"`                           // SecondsPerETH1Block is the approximate time for a single eth1 block to be produced.
+	GenesisDelay                     uint64 `yaml:"GENESIS_DELAY" spec:"true" json:"GENESIS_DELAY,string"`                                             // GenesisDelay is the minimum number of seconds to delay starting the Ethereum Beacon Chain genesis. Must be at least 1 second.
+	MinAttestationInclusionDelay     uint64 `yaml:"MIN_ATTESTATION_INCLUSION_DELAY" spec:"true" json:"MIN_ATTESTATION_INCLUSION_DELAY,string"`         // MinAttestationInclusionDelay defines how many slots validator has to wait to include attestation for beacon block.
+	SecondsPerSlot                   uint64 `yaml:"SECONDS_PER_SLOT" spec:"true" json:"SECONDS_PER_SLOT,string"`                                       // SecondsPerSlot is how many seconds are in a single slot.
+	SlotsPerEpoch                    uint64 `yaml:"SLOTS_PER_EPOCH" spec:"true" json:"SLOTS_PER_EPOCH,string"`                                         // SlotsPerEpoch is the number of slots in an epoch.
+	MinSeedLookahead                 uint64 `yaml:"MIN_SEED_LOOKAHEAD" spec:"true" json:"MIN_SEED_LOOKAHEAD,string"`                                   // MinSeedLookahead is the duration of randao look ahead seed.
+	MaxSeedLookahead                 uint64 `yaml:"MAX_SEED_LOOKAHEAD" spec:"true" json:"MAX_SEED_LOOKAHEAD,string"`                                   // MaxSeedLookahead is the duration a validator has to wait for entry and exit in epoch.
+	EpochsPerEth1VotingPeriod        uint64 `yaml:"EPOCHS_PER_ETH1_VOTING_PERIOD" spec:"true" json:"EPOCHS_PER_ETH1_VOTING_PERIOD,string"`             // EpochsPerEth1VotingPeriod defines how often the merkle root of deposit receipts get updated in beacon node on per epoch basis.
+	SlotsPerHistoricalRoot           uint64 `yaml:"SLOTS_PER_HISTORICAL_ROOT" spec:"true" json:"SLOTS_PER_HISTORICAL_ROOT,string"`                     // SlotsPerHistoricalRoot defines how often the historical root is saved.
+	MinValidatorWithdrawabilityDelay uint64 `yaml:"MIN_VALIDATOR_WITHDRAWABILITY_DELAY" spec:"true" json:"MIN_VALIDATOR_WITHDRAWABILITY_DELAY,string"` // MinValidatorWithdrawabilityDelay is the shortest amount of time a validator has to wait to withdraw.
+	ShardCommitteePeriod             uint64 `yaml:"SHARD_COMMITTEE_PERIOD" spec:"true" json:"SHARD_COMMITTEE_PERIOD,string"`                           // ShardCommitteePeriod is the minimum amount of epochs a validator must participate before exiting.
+	MinEpochsToInactivityPenalty     uint64 `yaml:"MIN_EPOCHS_TO_INACTIVITY_PENALTY" spec:"true" json:"MIN_EPOCHS_TO_INACTIVITY_PENALTY,string"`       // MinEpochsToInactivityPenalty defines the minimum amount of epochs since finality to begin penalizing inactivity.
+	Eth1FollowDistance               uint64 `yaml:"ETH1_FOLLOW_DISTANCE" spec:"true" json:"ETH1_FOLLOW_DISTANCE,string"`                               // Eth1FollowDistance is the number of eth1.0 blocks to wait before considering a new deposit for voting. This only applies after the chain as been started.
+	SafeSlotsToUpdateJustified       uint64 `yaml:"SAFE_SLOTS_TO_UPDATE_JUSTIFIED" spec:"true" json:"SAFE_SLOTS_TO_UPDATE_JUSTIFIED,string"`           // SafeSlotsToUpdateJustified is the minimal slots needed to update justified check point.
+	SecondsPerETH1Block              uint64 `yaml:"SECONDS_PER_ETH1_BLOCK" spec:"true" json:"SECONDS_PER_ETH1_BLOCK,string"`                           // SecondsPerETH1Block is the approximate time for a single eth1 block to be produced.
 
 	// Fork choice algorithm constants.
 	ProposerScoreBoost       uint64 `yaml:"PROPOSER_SCORE_BOOST" spec:"true" json:"PROPOSER_SCORE_BOOST,string"` // ProposerScoreBoost defines a value that is a % of the committee weight for fork-choice boosting.
@@ -697,7 +736,6 @@ type BeaconChainConfig struct {
 	DomainApplicationMask             common.Bytes4 `yaml:"DOMAIN_APPLICATION_MASK" spec:"true" json:"DOMAIN_APPLICATION_MASK"`                             // DomainApplicationMask defines the BLS signature domain for application mask.
 	DomainApplicationBuilder          common.Bytes4 `json:"-"`                                                                                              // DomainApplicationBuilder defines the BLS signature domain for application builder.
 	DomainBLSToExecutionChange        common.Bytes4 `json:"DOMAIN_BLS_TO_EXECUTION_CHANGE"`                                                                 // DomainBLSToExecutionChange defines the BLS signature domain to change withdrawal addresses to ETH1 prefix
-	DomainBlobSideCar                 common.Bytes4 `yaml:"DOMAIN_BLOB_SIDECAR" spec:"true" json:"DOMAIN_BLOB_SIDECAR"`                                     // DomainBlobSideCar defines the BLS signature domain for blob sidecar verification
 	DomainBeaconBuilder               common.Bytes4 `json:"DOMAIN_BEACON_BUILDER"`                                                                          // DomainBeaconBuilder defines the BLS signature domain for beacon builder.
 	DomainPtcAttester                 common.Bytes4 `json:"DOMAIN_PTC_ATTESTER"`                                                                            // DomainPtcAttester defines the BLS signature domain for proto-danksharding attestation verification.
 	DomainProposerPreferences         common.Bytes4 `json:"DOMAIN_PROPOSER_PREFERENCES"`                                                                    // DomainProposerPreferences defines the BLS signature domain for proposer preferences.
@@ -727,6 +765,8 @@ type BeaconChainConfig struct {
 	GloasForkEpoch       uint64            `yaml:"GLOAS_FORK_EPOCH" spec:"true" json:"GLOAS_FORK_EPOCH,string"`         // GloasForkEpoch is used to represent the assigned fork epoch for Gloas (Glamsterdam).
 	HezeForkVersion      ConfigForkVersion `yaml:"HEZE_FORK_VERSION" spec:"true" json:"HEZE_FORK_VERSION"`              // HezeForkVersion is used to represent the fork version for Heze.
 	HezeForkEpoch        uint64            `yaml:"HEZE_FORK_EPOCH" spec:"true" json:"HEZE_FORK_EPOCH,string"`           // HezeForkEpoch is used to represent the assigned fork epoch for Heze.
+	PQForkVersion        ConfigForkVersion `yaml:"PQ_FORK_VERSION" spec:"true" json:"PQ_FORK_VERSION"`
+	PQForkEpoch          uint64            `yaml:"PQ_FORK_EPOCH" spec:"true" json:"PQ_FORK_EPOCH,string"`
 
 	ForkVersionSchedule map[common.Bytes4]VersionScheduleEntry `json:"-"` // Schedule of fork epochs by version.
 
@@ -868,6 +908,11 @@ func (b *BeaconChainConfig) GetBlobParameters(epoch uint64) BlobParameters {
 	}
 }
 
+// AttesterSlashingsDisabled implements EIP-8560, which ends at Izar; the config has no Izar fork yet.
+func (b *BeaconChainConfig) AttesterSlashingsDisabled(slot uint64) bool {
+	return slot/b.SlotsPerEpoch >= b.GloasForkEpoch
+}
+
 func (b *BeaconChainConfig) GetScheduledGasLimit(epoch uint64) (uint64, bool) {
 	if epoch < b.GloasForkEpoch {
 		return 0, false
@@ -944,10 +989,11 @@ func (b *BeaconChainConfig) GetCurrentStateVersion(epoch uint64) StateVersion {
 		b.FuluForkEpoch,
 		b.GloasForkEpoch,
 		b.HezeForkEpoch,
+		b.PQForkEpoch,
 	}
 	stateVersion := Phase0Version
 	for _, forkEpoch := range forkEpochList {
-		if forkEpoch > epoch {
+		if forkEpoch > epoch || forkEpoch == math.MaxUint64 {
 			return stateVersion
 		}
 		stateVersion++
@@ -963,7 +1009,8 @@ func (b *BeaconChainConfig) ForkSchemaMatchesSlot(slot uint64, decodedVersion St
 	if decodedVersion > HighestStateVersion {
 		return false
 	}
-	return bodySchema(b.GetCurrentStateVersion(slot/b.SlotsPerEpoch)) == bodySchema(decodedVersion)
+	version := b.GetCurrentStateVersion(slot / b.SlotsPerEpoch)
+	return version <= HighestStateVersion && bodySchema(version) == bodySchema(decodedVersion)
 }
 
 // bodySchema returns the first fork of the body layout that v uses.
@@ -1013,25 +1060,29 @@ func (b *BeaconChainConfig) InitializeForkSchedule() {
 }
 
 func configForkSchedule(b *BeaconChainConfig) map[common.Bytes4]VersionScheduleEntry {
-	fvs := map[common.Bytes4]VersionScheduleEntry{}
-	add := func(version ConfigForkVersion, epoch uint64, stateVersion StateVersion) {
-		key := utils.Uint32ToBytes4(uint32(version))
+	schedule := b.ForkSchedule()
+	fvs := make(map[common.Bytes4]VersionScheduleEntry, len(schedule))
+	for _, fork := range schedule {
+		key := utils.Uint32ToBytes4(b.GetForkVersionByVersion(fork.StateVersion))
 		// An unscheduled fork that reuses a fork version must not hide the fork that uses it.
-		if _, ok := fvs[key]; ok && epoch == b.FarFutureEpoch {
-			return
+		if _, ok := fvs[key]; ok && fork.Epoch == math.MaxUint64 {
+			continue
 		}
-		fvs[key] = VersionScheduleEntry{epoch, stateVersion}
+		fvs[key] = fork
 	}
-	add(b.GenesisForkVersion, b.GenesisSlot/b.SlotsPerEpoch, Phase0Version)
-	add(b.AltairForkVersion, b.AltairForkEpoch, AltairVersion)
-	add(b.BellatrixForkVersion, b.BellatrixForkEpoch, BellatrixVersion)
-	add(b.CapellaForkVersion, b.CapellaForkEpoch, CapellaVersion)
-	add(b.DenebForkVersion, b.DenebForkEpoch, DenebVersion)
-	add(b.ElectraForkVersion, b.ElectraForkEpoch, ElectraVersion)
-	add(b.FuluForkVersion, b.FuluForkEpoch, FuluVersion)
-	add(b.GloasForkVersion, b.GloasForkEpoch, GloasVersion)
-	add(b.HezeForkVersion, b.HezeForkEpoch, HezeVersion)
 	return fvs
+}
+
+func (b *BeaconChainConfig) ForkSchedule() []VersionScheduleEntry {
+	schedule := make([]VersionScheduleEntry, PQVersion+1)
+	schedule[Phase0Version] = VersionScheduleEntry{b.GenesisSlot / b.SlotsPerEpoch, Phase0Version}
+	for v := AltairVersion; v <= PQVersion; v++ {
+		schedule[v] = VersionScheduleEntry{b.GetForkEpochByVersion(v), v}
+	}
+	slices.SortStableFunc(schedule, func(a, b VersionScheduleEntry) int {
+		return cmp.Compare(a.Epoch, b.Epoch)
+	})
+	return schedule
 }
 
 func (b *BeaconChainConfig) ParticipationWeights() []uint64 {
@@ -1207,6 +1258,8 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	GloasForkEpoch:       math.MaxUint64,
 	HezeForkVersion:      0x08000000,
 	HezeForkEpoch:        math.MaxUint64,
+	PQForkVersion:        0xe0000000,
+	PQForkEpoch:          math.MaxUint64,
 
 	// New values introduced in Altair hard fork 1.
 	// Participation flag indices.
@@ -1337,6 +1390,13 @@ func mainnetConfig() BeaconChainConfig {
 	return cfg
 }
 
+func (b *BeaconChainConfig) CheckForkSupport() error {
+	if b.PQForkEpoch != math.MaxUint64 {
+		return fmt.Errorf("PQ support is incomplete: PQ_FORK_EPOCH is scheduled at %d", b.PQForkEpoch)
+	}
+	return nil
+}
+
 func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	networkConfig, beaconCfg := GetConfigsByNetwork(chainspec.MainnetChainID)
 	b, err := os.ReadFile(configFile) // just pass the file name
@@ -1358,9 +1418,11 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 
 	// setup beacon chain config
 	beaconCfg.GasLimitSchedule = nil
-	beaconCfg.GloasForkEpoch = math.MaxUint64
 	if err := yaml.Unmarshal(b, &beaconCfg); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
+	}
+	if beaconCfg.SlotsPerEpoch == 0 {
+		return BeaconChainConfig{}, NetworkConfig{}, errors.New("SLOTS_PER_EPOCH must be positive")
 	}
 	if beaconCfg.GasLimitSchedule == nil {
 		beaconCfg.GasLimitSchedule = []GasLimitScheduleEntry{}
@@ -1385,6 +1447,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		{"FULU_FORK_EPOCH", &beaconCfg.FuluForkEpoch, beaconCfg.FuluForkVersion},
 		{"GLOAS_FORK_EPOCH", &beaconCfg.GloasForkEpoch, beaconCfg.GloasForkVersion},
 		{"HEZE_FORK_EPOCH", &beaconCfg.HezeForkEpoch, beaconCfg.HezeForkVersion},
+		{"PQ_FORK_EPOCH", &beaconCfg.PQForkEpoch, beaconCfg.PQForkVersion},
 	}
 	prevKey, prevEpoch, unscheduledKey := "", uint64(0), ""
 	type versionUse struct {
@@ -1393,7 +1456,7 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 	versionUses := map[ConfigForkVersion]versionUse{beaconCfg.GenesisForkVersion: {"genesis", beaconCfg.GenesisSlot / beaconCfg.SlotsPerEpoch}}
 	for _, fork := range forkEpochs {
-		if _, ok := rawCfg[fork.key]; !ok {
+		if rawCfg[fork.key] == nil {
 			*fork.epoch = math.MaxUint64
 		}
 		if *fork.epoch == math.MaxUint64 {
@@ -1402,8 +1465,8 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 			}
 			continue
 		}
-		if fork.epoch == &beaconCfg.HezeForkEpoch && unscheduledKey != "" {
-			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("HEZE_FORK_EPOCH requires %s", unscheduledKey)
+		if unscheduledKey != "" {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s requires %s", fork.key, unscheduledKey)
 		}
 		if *fork.epoch < prevEpoch {
 			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("%s %d is before %s %d", fork.key, *fork.epoch, prevKey, prevEpoch)
@@ -1892,6 +1955,8 @@ func (b *BeaconChainConfig) GetForkVersionByVersion(v StateVersion) uint32 {
 		return uint32(b.GloasForkVersion)
 	case HezeVersion:
 		return uint32(b.HezeForkVersion)
+	case PQVersion:
+		return uint32(b.PQForkVersion)
 	}
 	panic("invalid version")
 }
@@ -1916,6 +1981,8 @@ func (b *BeaconChainConfig) GetForkEpochByVersion(v StateVersion) uint64 {
 		return b.GloasForkEpoch
 	case HezeVersion:
 		return b.HezeForkEpoch
+	case PQVersion:
+		return b.PQForkEpoch
 	}
 	panic("invalid version")
 }
@@ -1952,29 +2019,30 @@ func GetConfigsByNetworkName(net string) (*NetworkConfig, *BeaconChainConfig, Ne
 	}
 }
 
-func GetAllCheckpointSyncEndpoints(net NetworkType) []string {
-	shuffle := func(urls []string) []string {
-		if len(urls) <= 1 {
-			return urls
-		}
-		retUrls := make([]string, len(urls))
-		perm := mathrand.Perm(len(urls))
-		for i, v := range perm {
-			retUrls[v] = urls[i]
-		}
-		return retUrls
-	}
-	// shuffle the list of URLs to avoid always using the same one
-	// order: custom URLs -> default URLs
-	urls := []string{}
-	urls = append(urls, shuffle(ConfigurableCheckpointsURLs)...)
-	if len(ConfigurableCheckpointsURLs) > 0 {
+func shuffleURLs(urls []string) []string {
+	if len(urls) <= 1 {
 		return urls
 	}
-	if checkpoints, ok := CheckpointSyncEndpoints[net]; ok {
-		urls = append(urls, shuffle(checkpoints)...)
+	retUrls := make([]string, len(urls))
+	perm := mathrand.Perm(len(urls))
+	for i, v := range perm {
+		retUrls[v] = urls[i]
 	}
-	return urls
+	return retUrls
+}
+
+// GetCustomCheckpointSyncEndpoints returns the operator-set URLs in random order. Use it for requests other than
+// the finalized state and block, which are all that the default endpoints serve.
+func GetCustomCheckpointSyncEndpoints() []string {
+	return shuffleURLs(ConfigurableCheckpointsURLs)
+}
+
+func GetAllCheckpointSyncEndpoints(net NetworkType) []string {
+	// order: custom URLs -> default URLs
+	if len(ConfigurableCheckpointsURLs) > 0 {
+		return GetCustomCheckpointSyncEndpoints()
+	}
+	return append([]string{}, shuffleURLs(CheckpointSyncEndpoints[net])...)
 }
 
 // Check if chain with a specific ID is supported or not
