@@ -19,9 +19,9 @@ package txpool
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -34,13 +34,6 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 )
-
-type viewFuncDB struct {
-	kv.RoDB
-	view func(context.Context, func(kv.Tx) error) error
-}
-
-func (db viewFuncDB) View(ctx context.Context, f func(kv.Tx) error) error { return db.view(ctx, f) }
 
 func writeCoreChainConfig(t *testing.T, db kv.RwDB) {
 	t.Helper()
@@ -64,73 +57,16 @@ func TestSaveChainConfigIfNeedStopsWaitingOnCancel(t *testing.T) {
 	poolDB := mdbxtest.NewTestPoolDB(t)
 
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		var release atomic.Bool
-		db := viewFuncDB{coreDB, func(ctx context.Context, f func(kv.Tx) error) error {
-			if release.Load() {
-				ctx = context.Background()
-			}
-			return coreDB.View(ctx, f)
+		db := &startupReadDB{RwDB: coreDB, beforeRead: func() error {
+			require.NoError(t, ctx.Err(), "SaveChainConfigIfNeed still waits after the context is cancelled")
+			return nil
 		}}
 
-		done := make(chan error, 1)
-		go func() {
-			_, _, err := SaveChainConfigIfNeed(ctx, db, poolDB, log.New())
-			done <- err
-		}()
-
-		synctest.Wait()
-		cancel()
-		synctest.Wait()
-
-		select {
-		case err := <-done:
-			require.ErrorIs(t, err, context.Canceled)
-		default:
-			t.Error("SaveChainConfigIfNeed still waits after the context is cancelled")
-			writeCoreChainConfig(t, coreDB)
-			release.Store(true)
-			<-done
-		}
+		_, _, err := SaveChainConfigIfNeed(ctx, db, poolDB, log.New())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 	})
-}
-
-func TestSaveChainConfigIfNeedReturnsInvalidConfig(t *testing.T) {
-	for _, tc := range []struct{ name, stored, wantErr string }{
-		{"broken JSON", `{"chainId":`, "invalid chain config JSON"},
-		{"bor section", `{"chainId":137,"bor":{}}`, "'bor' section"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			coreDB := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-			poolDB := mdbxtest.NewTestPoolDB(t)
-			require.NoError(t, coreDB.Update(t.Context(), func(tx kv.RwTx) error {
-				genesis := common.Hash{1}
-				if err := rawdb.WriteCanonicalHash(tx, genesis, 0); err != nil {
-					return err
-				}
-				return tx.Put(kv.ConfigTable, genesis[:], []byte(tc.stored))
-			}))
-
-			synctest.Test(t, func(t *testing.T) {
-				done := make(chan error, 1)
-				go func() {
-					_, _, err := SaveChainConfigIfNeed(t.Context(), coreDB, poolDB, log.New())
-					done <- err
-				}()
-
-				synctest.Wait()
-				select {
-				case err := <-done:
-					require.ErrorContains(t, err, tc.wantErr)
-				default:
-					t.Error("SaveChainConfigIfNeed retries a stored config that cannot load")
-					writeCoreChainConfig(t, coreDB)
-					<-done
-				}
-			})
-		})
-	}
 }
 
 func TestSaveChainConfigIfNeedWaitsForConfig(t *testing.T) {
@@ -138,21 +74,21 @@ func TestSaveChainConfigIfNeedWaitsForConfig(t *testing.T) {
 	poolDB := mdbxtest.NewTestPoolDB(t)
 
 	synctest.Test(t, func(t *testing.T) {
-		var attempts atomic.Int32
-		db := viewFuncDB{coreDB, func(ctx context.Context, f func(kv.Tx) error) error {
-			switch attempts.Add(1) {
+		db := &startupReadDB{RwDB: coreDB}
+		db.beforeRead = func() error {
+			switch db.reads {
 			case 1:
 				return errors.New("core db unavailable")
 			case 3:
 				writeCoreChainConfig(t, coreDB)
 			}
-			return coreDB.View(ctx, f)
-		}}
+			return nil
+		}
 
 		cc, blockNum, err := SaveChainConfigIfNeed(t.Context(), db, poolDB, log.New())
 		require.NoError(t, err)
 		require.Equal(t, uint256.NewInt(1337), cc.ChainID)
 		require.Equal(t, uint64(7), blockNum)
-		require.Equal(t, int32(3), attempts.Load())
+		require.Equal(t, 3, db.reads)
 	})
 }

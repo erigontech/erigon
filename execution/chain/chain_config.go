@@ -19,7 +19,6 @@ package chain
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -34,8 +33,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
-
-var ErrInvalidConfig = errors.New("invalid chain config")
 
 // Config is the core config which determines the blockchain settings.
 //
