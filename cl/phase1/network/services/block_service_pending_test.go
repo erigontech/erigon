@@ -369,9 +369,6 @@ func TestPublishedBlockRetainsAcceptedWriteAfterExpiry(t *testing.T) {
 			}
 		}
 		if err := db.Update(ctx, func(tx kv.RwTx) error {
-			if err := beacon_indicies.WriteHighestFinalized(tx, processing.FinalizedSlot()); err != nil {
-				return err
-			}
 			return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
 		}); err != nil {
 			return &AcceptedBlockWriteError{Block: block, Err: err}
