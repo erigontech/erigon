@@ -68,7 +68,7 @@ func (ctx *FrameContext) WideSigningHash() [types.FrameWideSigHashSize]byte {
 
 func (ctx *FrameContext) SigningHash() common.Hash {
 	hash := ctx.WideSigningHash()
-	return common.Hash(hash[:32])
+	return common.Hash(hash[:length.Hash])
 }
 
 // RecordClaim makes a verified claim available to later frames. PROOF frames

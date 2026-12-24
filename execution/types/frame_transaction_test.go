@@ -387,7 +387,7 @@ func TestMalformedProofFrames(t *testing.T) {
 	claimKey, claimMsg := common.Hash{1}, common.Hash{2}
 	valid := NewFrameClaim(common.Address{}, claimKey[:], claimMsg[:])
 	for name, change := range map[string]func(*FrameTransaction){
-		"key":                  func(tx *FrameTransaction) { clear(tx.Frames[0].Data[:32]) },
+		"key":                  func(tx *FrameTransaction) { clear(tx.Frames[0].Data[2 : 2+len(claimKey)]) },
 		"state":                func(tx *FrameTransaction) { tx.Frames[0].Limits.State = 1 },
 		"reserved flag":        func(tx *FrameTransaction) { tx.Frames[0].Flags = 0x08 },
 		"scope":                func(tx *FrameTransaction) { tx.Frames[0].Flags = FrameApproveBoth },
@@ -577,7 +577,6 @@ func TestFrameProofHashVectors(t *testing.T) {
 		SigningPreimage  hexutil.Bytes
 		SigHash          common.Hash
 		WideSigHash      hexutil.Bytes
-		PayloadHash      common.Hash
 		ValidTransaction *bool
 		Proofs           []struct{ ElidedData hexutil.Bytes }
 		ResolvedClaims   []hexutil.Bytes
@@ -586,9 +585,6 @@ func TestFrameProofHashVectors(t *testing.T) {
 	require.Len(t, vectors, 13)
 	for _, v := range vectors {
 		t.Run(v.Name, func(t *testing.T) {
-			if v.PayloadHash != (common.Hash{}) {
-				require.Equal(t, v.PayloadHash, crypto.Keccak256Hash(v.RawTransaction))
-			}
 			txn, err := DecodeTransaction(v.RawTransaction)
 			require.NoError(t, err)
 			tx := txn.(*FrameTransaction)

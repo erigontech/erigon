@@ -292,10 +292,6 @@ func TestKeyedAccountVerification(t *testing.T) {
 			ts := evm.TransactionState()
 			sender := accounts.InternAddress(tx.SenderAddress)
 			setKeyedAccount(t, ts, sender, tc.verifier, tc.stored)
-			if tc.stored == nil {
-				require.NoError(t, ts.SetState(sender, types.FrameKeySlot(0), uint256.Int{}))
-				require.NoError(t, ts.SetState(sender, types.FrameKeySlot(1), uint256.Int{}))
-			}
 			if tc.code != nil {
 				require.NoError(t, ts.SetCode(sender, tc.code, tracing.CodeChangeUnspecified))
 			}
@@ -355,6 +351,7 @@ func TestDefaultSetKey(t *testing.T) {
 		noNewKey      bool // no claim for the new key
 		budget        mdgas.MdGas
 		wantErr       error
+		wantCause     string
 		wantExecution uint64 // execution gas the frame spends
 		wantState     uint64
 	}{
@@ -388,6 +385,11 @@ func TestDefaultSetKey(t *testing.T) {
 			name:    "state gas below the second key word",
 			budget:  mdgas.MdGas{Execution: 100_000, State: params.StateGasAuthBase + 2*params.StateGasPerStorageSet - 1},
 			wantErr: vm.ErrOutOfGas,
+		},
+		{
+			name: "execution gas at the SSTORE sentry", keyed: true,
+			budget:  mdgas.MdGas{Execution: entryGas + 2*coldSload + params.SstoreSentryGasEIP2200, State: 1_000_000},
+			wantErr: vm.ErrOutOfGas, wantCause: "reentrancy sentry",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -429,6 +431,9 @@ func TestDefaultSetKey(t *testing.T) {
 			snapshot := ts.PushSnapshot()
 			out, left, err := evm.ExecuteTransactionFrame()
 			require.ErrorIs(t, err, tc.wantErr)
+			if tc.wantCause != "" {
+				require.ErrorContains(t, err, tc.wantCause)
+			}
 			require.Empty(t, out)
 			if tc.wantErr != nil {
 				ts.RevertToSnapshot(snapshot, err)

@@ -392,7 +392,7 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 			// Only the claim gets the zero-byte discount: every proof byte counts as nonzero.
 			data = claim
 			args.DataNonZeroLen += uint64(len(proof))
-			if frame.Target != nil && (*frame.Target == FrameSecp256k1Verifier || *frame.Target == FrameLeanSphincsVerifier) {
+			if IsProtocolVerifier(accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress))) {
 				args.ProtocolProofsLen += uint64(len(proof))
 			}
 		}

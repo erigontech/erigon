@@ -37,8 +37,8 @@ import (
 var FrameEntryPoint = accounts.InternAddress(common.HexToAddress("0xaa"))
 
 const (
-	setDelegateSelector = 0x00
-	setKeySelector      = 0x01
+	SetDelegateSelector = 0x00
+	SetKeySelector      = 0x01
 )
 
 var ErrFrameContext = errors.New("opcode requires a frame transaction")
@@ -240,11 +240,11 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			}
 			return nil, gas.Execution, err
 		}
-		if frame.Mode == types.FrameSender && caller == target && defaultCode && len(frame.Data) > 0 && frame.Data[0] <= setKeySelector {
+		if frame.Mode == types.FrameSender && caller == target && defaultCode && len(frame.Data) > 0 && frame.Data[0] <= SetKeySelector {
 			entered = true
 			evm.captureBegin(0, CALL, caller, target, false, frame.Data, gas, frame.Value, nil)
 			operation := evm.setFrameDelegate
-			if frame.Data[0] == setKeySelector {
+			if frame.Data[0] == SetKeySelector {
 				operation = evm.setFrameKey
 			}
 			left, err := operation(target, keyed, frame.Data, gas.Execution)
@@ -330,11 +330,11 @@ func (evm *EVM) setFrameDelegate(sender accounts.Address, keyed bool, data []byt
 		return gas, ErrExecutionReverted
 	}
 	delegate := common.Address(data[1:])
-	// Installing the first wallet permanently disables the sender's original key.
-	// Even with prior execution approval, that key must have signed this transaction.
 	if delegate == (common.Address{}) || delegate == types.FrameDefaultAccount {
 		return gas, ErrExecutionReverted
 	}
+	// Moving to a wallet permanently disables the sender's current key. Even with
+	// prior execution approval, that key must have signed this transaction.
 	if err := evm.proveFrameAccountKey(sender, keyed, &gas); err != nil {
 		return gas, err
 	}
@@ -403,9 +403,15 @@ func (evm *EVM) frameSstore(account accounts.Address, slot accounts.StorageKey, 
 	scope.Stack.push(value)
 	scope.Stack.push(*new(uint256.Int).SetBytes32(slotHash[:]))
 	cost, err := evm.jt[SSTORE].dynamicGas(evm, scope, scope.Gas(), 0)
-	if err != nil || scope.gas < cost.Execution {
+	if err == nil && scope.gas < cost.Execution {
+		err = ErrOutOfGas
+	}
+	if err != nil {
 		*gas = 0
-		return ErrOutOfGas
+		if !errors.Is(err, ErrOutOfGas) {
+			err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
+		}
+		return err
 	}
 	scope.gas -= cost.Execution
 	if cost.State != 0 && !applyStateGas(scope, cost.State) {

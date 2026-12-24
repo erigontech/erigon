@@ -17,21 +17,18 @@
 package types
 
 import (
-	"slices"
-
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
-	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 var (
 	// FrameKeyedAccountCode marks a keyed account: frames that target it run the
 	// default code, which authenticates it against the key in its storage.
-	FrameKeyedAccountCode     = append(slices.Clone(params.ECDSADisabledDelegationPrefix), FrameDefaultAccount[:]...)
+	FrameKeyedAccountCode     = AddressToECDSADisabledDelegation(accounts.InternAddress(FrameDefaultAccount))
 	FrameKeyedAccountCodeHash = crypto.Keccak256Hash(FrameKeyedAccountCode)
 
 	frameKeySlot = uint256.MustFromHex("0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500")

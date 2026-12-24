@@ -107,15 +107,15 @@ func (frame *Frame) proofParts() (claim, proof []byte, ok bool) {
 }
 
 // FrameClaim identifies exactly what one verifier has authorized. Claim is the
-// resolved encoding k || m || key || msg, so two claims are equal when their
-// verifiers match and their resolved encodings match byte for byte.
+// encoding k || m || key || msg. Recorded claims are resolved, so two of them
+// are equal when their verifiers match and their encodings match byte for byte.
 type FrameClaim struct {
 	Verifier common.Address
 	Claim    string
 }
 
-// NewFrameClaim encodes a claim. A msg of exactly 32 or 40 zero bytes encodes
-// a claim over the signature hash of that length.
+// NewFrameClaim encodes a claim with msg as given. Only a proof frame resolves
+// a zero msg, so a lookup of a claim over the signature hash passes the hash.
 func NewFrameClaim(verifier common.Address, key, msg []byte) FrameClaim {
 	return FrameClaim{Verifier: verifier, Claim: string(EncodeFrameClaim(key, msg))}
 }
@@ -153,10 +153,7 @@ func (frame *Frame) Claim(sender common.Address, wideSigHash func() [FrameWideSi
 // the resolved claim followed by the proof.
 func (frame *Frame) ProofInput(wideSigHash func() [FrameWideSigHashSize]byte) []byte {
 	claim := ResolveFrameClaim(frame.Data, wideSigHash)
-	input := make([]byte, len(frame.Data))
-	copy(input, claim)
-	copy(input[len(claim):], frame.Data[len(claim):])
-	return input
+	return slices.Concat(claim, frame.Data[len(claim):])
 }
 
 // IsProtocolVerifier reports whether addr names a native proof verifier.
@@ -216,9 +213,7 @@ func (tx *FrameTransaction) validateProtocolProofs() error {
 			matched++
 			continue
 		}
-		input := make([]byte, 0, len(f.Data))
-		input = append(append(input, claim...), proof...)
-		if !verify(input) {
+		if !verify(slices.Concat(claim, proof)) {
 			return fmt.Errorf("verification frame %d failed: invalid native proof", i)
 		}
 		if updated == nil {
