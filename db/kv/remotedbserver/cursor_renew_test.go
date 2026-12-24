@@ -98,6 +98,10 @@ func seekRow(k, want string) cursorStep {
 	return cursorStep{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK, K: []byte(k)}, want: want}
 }
 
+func seekExactRow(k, want string) cursorStep {
+	return cursorStep{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_EXACT, K: []byte(k)}, want: want}
+}
+
 func seekBothRow(k, v string) cursorStep {
 	return cursorStep{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_BOTH, K: []byte(k), V: []byte(v)}, want: v}
 }
@@ -156,9 +160,6 @@ func runCursorScript(t *testing.T, db kv.TemporalRwDB, table string, steps []cur
 }
 
 func TestTxRenewWithoutWritesKeepsReplies(t *testing.T) {
-	seekExact := func(k string) cursorStep {
-		return cursorStep{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_EXACT, K: []byte(k)}}
-	}
 	moves := []remoteproto.Op{remoteproto.Op_CURRENT, remoteproto.Op_NEXT, remoteproto.Op_PREV}
 	dupMoves := append([]remoteproto.Op{
 		remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP, remoteproto.Op_NEXT_DUP, remoteproto.Op_NEXT_NO_DUP, remoteproto.Op_PREV_DUP, remoteproto.Op_PREV_NO_DUP,
@@ -169,14 +170,14 @@ func TestTxRenewWithoutWritesKeepsReplies(t *testing.T) {
 		refusedAfter []string
 	}{
 		plainTable: {
-			seeks:        []cursorStep{seekRow("a", ""), seekRow("c", ""), seekRow("d", ""), seekRow("e", ""), seekRow("z", ""), seekExact("b")},
+			seeks:        []cursorStep{seekRow("a", ""), seekRow("c", ""), seekRow("d", ""), seekRow("e", ""), seekRow("z", ""), seekExactRow("b", "")},
 			moves:        moves,
 			refusedAfter: []string{"SEEK=", "SEEK_EXACT="},
 		},
 		dupTable: {
 			seeks: []cursorStep{
 				seekBothRow("a", "1"), seekBothRow("a", "2"), seekBothRow("c", "3"), seekBothRow("c", "4"), seekBothRow("e", "5"), seekBothRow("e", "6"),
-				seekRow("d", ""), seekRow("z", ""), seekBothRow("c", "9"), seekExact("b"),
+				seekRow("d", ""), seekRow("z", ""), seekBothRow("c", "9"), seekExactRow("b", ""),
 			},
 			moves:        dupMoves,
 			refusedAfter: []string{"SEEK=", "SEEK_BOTH=", "SEEK_EXACT=", "NEXT=", "NEXT_NO_DUP="},
@@ -223,13 +224,7 @@ func TestTxRenewAfterWrites(t *testing.T) {
 		{"plain updated, next", plainTable, []cursorStep{seekRow("c", "c2"), put("c7"), cursorOp(remoteproto.Op_NEXT, "e3")}},
 		{"plain deleted, next", plainTable, []cursorStep{seekRow("c", "c2"), del("c2"), refuse(remoteproto.Op_NEXT)}},
 		{"plain deleted, seek, prev", plainTable, []cursorStep{seekRow("c", "c2"), del("c2"), seekRow("d", "e3"), cursorOp(remoteproto.Op_PREV, "a1")}},
-		{"plain deleted, seek exact twice", plainTable, []cursorStep{
-			seekRow("c", "c2"),
-			del("c2"),
-			{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_EXACT, K: []byte("c")}},
-			renew,
-			{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_EXACT, K: []byte("e")}, want: "e3"},
-		}},
+		{"plain deleted, seek exact twice", plainTable, []cursorStep{seekRow("c", "c2"), del("c2"), seekExactRow("c", ""), renew, seekExactRow("e", "e3")}},
 		{"plain deleted, two renewals, next", plainTable, []cursorStep{seekRow("e", "e3"), del("e3"), openCursor(plainTable), renew, refuse(remoteproto.Op_NEXT)}},
 		{"plain seek past end, current, prev", plainTable, []cursorStep{seekRow("z", ""), cursorOp(remoteproto.Op_CURRENT, "e3"), renew, refuse(remoteproto.Op_PREV)}},
 		{"plain seek past last page, prev", plainTable, []cursorStep{seekRow("c", "c2"), put(manyPages...), seekRow("z", ""), renew, refuse(remoteproto.Op_PREV)}},
