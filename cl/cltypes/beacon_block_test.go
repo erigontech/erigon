@@ -709,6 +709,26 @@ func TestBeaconBodyJSONAcceptsOmittedFields(t *testing.T) {
 	}
 }
 
+func TestBeaconBodyJSONValidatesAttestationsAcrossElectra(t *testing.T) {
+	const deneb = `{"aggregation_bits":"0x03","data":{}}`
+	const electra = `{"aggregation_bits":"0x03","data":{},"committee_bits":"0x0100000000000000"}`
+	denebJSON := []byte(`{"attestations":[` + deneb + `]}`)
+	electraJSON := []byte(`{"attestations":[` + electra + `]}`)
+	mixedJSON := []byte(`{"attestations":[` + deneb + `,` + electra + `]}`)
+	cfg := &clparams.MainnetBeaconConfig
+
+	before := NewBeaconBody(cfg, clparams.DenebVersion)
+	require.NoError(t, json.Unmarshal(denebJSON, before))
+	require.ErrorContains(t, json.Unmarshal(electraJSON, before), "committee bits before Electra")
+	require.ErrorContains(t, json.Unmarshal(mixedJSON, before), "committee bits before Electra")
+	require.Equal(t, 1, before.Attestations.Len())
+
+	after := NewBeaconBody(cfg, clparams.ElectraVersion)
+	require.NoError(t, json.Unmarshal(electraJSON, after))
+	require.NotNil(t, after.Attestations.Get(0).CommitteeBits)
+	require.ErrorContains(t, json.Unmarshal(denebJSON, after), "missing committee bits after Electra")
+}
+
 func TestBeaconBodyJSONRejectsIncompleteOperations(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.FuluVersion} {
 		for _, tc := range incompleteOperationsJSON(version) {
