@@ -156,3 +156,13 @@ func TestSaveChainConfigIfNeedWaitsForConfig(t *testing.T) {
 		require.Equal(t, int32(3), attempts.Load())
 	})
 }
+
+func TestSaveChainConfigIfNeedReadsCoreDB(t *testing.T) {
+	coreDB := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	writeCoreChainConfig(t, coreDB)
+
+	cc, blockNum, err := SaveChainConfigIfNeed(t.Context(), coreDB, mdbxtest.NewTestPoolDB(t), log.New())
+	require.NoError(t, err)
+	require.Equal(t, uint256.NewInt(1337), cc.ChainID)
+	require.Equal(t, uint64(7), blockNum)
+}
