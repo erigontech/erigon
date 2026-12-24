@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -617,6 +619,31 @@ func TestLoopPreservesBlocksWithoutVisibleBeaconSegments(t *testing.T) {
 			requirePruneBlocks(t, a, true, "no beacon segment covers these rows", 0, cursor, cursor+1)
 		})
 	}
+	t.Run("hidden during startup", func(t *testing.T) {
+		const L = snaptype.CaplinMergeLimit
+		a, _ := antiquaryWithBlockSegments(t, 2*L, 3*L)
+		lower := writeStateFixture(t, t.TempDir(), "beaconblocks", 0, L, a.logger)
+		a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+			if strings.Contains(r.Msg, "ahead of visible snapshots") {
+				assert.NoError(t, os.Rename(lower, filepath.Join(a.dirs.Snap, filepath.Base(lower))))
+				assert.NoError(t, a.sn.OpenFolder())
+			}
+			return true
+		}, log.StreamHandler(io.Discard, log.LogfmtFormat())))
+		slots := []uint64{0, L, 2 * L, 3*L - 3}
+		seedPruneBlocks(t, a, slots...)
+		runStartupPrune(t, a, 3*L+1)
+		view := a.sn.View()
+		defer view.Close()
+		require.Empty(t, view.BeaconBlocks(), "the lower segment must hide the upper one")
+		require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+			cursor, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+			require.NoError(t, err)
+			require.EqualValues(t, 3*L-2, cursor, "the startup upper bound must be above the seeded rows")
+			return nil
+		}))
+		requirePruneBlocks(t, a, true, "no visible segment covers these rows", slots...)
+	})
 }
 
 func TestPostDumpPrunePreservesRowInNewSnapshotGap(t *testing.T) {
