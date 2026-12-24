@@ -34,7 +34,7 @@ func GenerateChainToml(snapDir string) ([]byte, error) {
 		return nil, fmt.Errorf("reading snap dir: %w", err)
 	}
 
-	private, err := snaptype.HasPrivateMarker(snapDir)
+	isPrivate, err := snaptype.PrivateNames(snapDir)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +55,7 @@ func GenerateChainToml(snapDir string) ([]byte, error) {
 		// the torrent hash, which changes chain.toml, which changes the hash…
 		// Consumers should discover chain.toml's info-hash via the ENR entry,
 		// not through the manifest itself.
-		if e.Name() == ChainTomlFileName+".torrent" || private && snaptype.IsPrivateName(e.Name()) {
+		if e.Name() == ChainTomlFileName+".torrent" || isPrivate(e.Name()) {
 			continue
 		}
 
@@ -63,6 +63,9 @@ func GenerateChainToml(snapDir string) ([]byte, error) {
 		mi, err := metainfo.LoadFromFile(fPath)
 		if err != nil {
 			continue // skip unreadable torrent files
+		}
+		if namesPrivateData(isPrivate, mi) {
+			continue
 		}
 
 		// The data file name is the torrent file name without .torrent suffix.
