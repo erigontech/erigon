@@ -719,8 +719,6 @@ func (b *BlobHistoryDownloader) blobSegmentHolds(slot uint64) bool {
 	return held
 }
 
-// skipBlobSegments moves slot below the blob segments that hold it. Hot slots can lie below the first segment of a
-// bounded archive, so the frozen end alone is not a floor. It returns false when nothing is left at or above floor.
 func (b *BlobHistoryDownloader) skipBlobSegments(slot, floor uint64) (uint64, bool) {
 	for b.blobSegmentHolds(slot) {
 		if slot < snaptype.CaplinMergeLimit {
