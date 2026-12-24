@@ -334,18 +334,33 @@ func (r *RemoteBlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx
 	return r.BlockWithSenders(ctx, tx, hash, blockHeight)
 }
 
-func (r *RemoteBlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Block, []common.Hash, uint64, error) {
-	reply, err := r.client.Block(ctx, &remoteproto.BlockRequest{BlockHash: gointerfaces.ConvertHashToH256(hash), BlockHeight: blockHeight, TxnHashesOnly: true})
-	if err != nil || len(reply.BlockRlp) == 0 {
-		return nil, nil, 0, err
+func (r *RemoteBlockReader) block(ctx context.Context, req *remoteproto.BlockRequest) (*remoteproto.BlockReply, *types.Block, error) {
+	reply, err := r.client.Block(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(reply.BlockRlp) == 0 {
+		// block not found
+		return nil, nil, nil
 	}
 	block := &types.Block{}
 	if err := rlp.DecodeBytes(reply.BlockRlp, block); err != nil {
+		return nil, nil, err
+	}
+	return reply, block, nil
+}
+
+func (r *RemoteBlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Block, []common.Hash, uint64, error) {
+	reply, block, err := r.block(ctx, &remoteproto.BlockRequest{BlockHash: gointerfaces.ConvertHashToH256(hash), BlockHeight: blockHeight, TxnHashesOnly: true})
+	if err != nil || block == nil {
 		return nil, nil, 0, err
 	}
 	if reply.Size == 0 {
 		block, txnHashes, size := types.SplitTxnHashes(block)
 		return block, txnHashes, size, nil
+	}
+	if len(reply.TxnHashes)%length.Hash != 0 {
+		return nil, nil, 0, fmt.Errorf("block %d %x: %d bytes of transaction hashes", blockHeight, hash, len(reply.TxnHashes))
 	}
 	txnHashes := make([]common.Hash, len(reply.TxnHashes)/length.Hash)
 	for i := range txnHashes {
@@ -355,18 +370,8 @@ func (r *RemoteBlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, ha
 }
 
 func (r *RemoteBlockReader) BlockWithSenders(ctx context.Context, _ kv.Getter, hash common.Hash, blockHeight uint64) (block *types.Block, senders []common.Address, err error) {
-	reply, err := r.client.Block(ctx, &remoteproto.BlockRequest{BlockHash: gointerfaces.ConvertHashToH256(hash), BlockHeight: blockHeight})
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(reply.BlockRlp) == 0 {
-		// block not found
-		return nil, nil, nil
-	}
-
-	block = &types.Block{}
-	err = rlp.DecodeBytes(reply.BlockRlp, block)
-	if err != nil {
+	reply, block, err := r.block(ctx, &remoteproto.BlockRequest{BlockHash: gointerfaces.ConvertHashToH256(hash), BlockHeight: blockHeight})
+	if err != nil || block == nil {
 		return nil, nil, err
 	}
 	senders = make([]common.Address, len(reply.Senders)/20)

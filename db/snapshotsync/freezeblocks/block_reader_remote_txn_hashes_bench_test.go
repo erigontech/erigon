@@ -17,13 +17,10 @@
 package freezeblocks_test
 
 import (
-	"context"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
@@ -34,21 +31,6 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 )
-
-type countingBackendClient struct {
-	remoteproto.ETHBACKENDClient
-	calls      int
-	replyBytes int
-	reply      *remoteproto.BlockReply
-}
-
-func (c *countingBackendClient) Block(ctx context.Context, in *remoteproto.BlockRequest, opts ...grpc.CallOption) (*remoteproto.BlockReply, error) {
-	reply, err := c.ETHBACKENDClient.Block(ctx, in, opts...)
-	c.calls++
-	c.replyBytes += proto.Size(reply)
-	c.reply = reply
-	return reply, err
-}
 
 func BenchmarkRemoteBlockTxnHashes(b *testing.B) {
 	m := execmoduletester.New(b)

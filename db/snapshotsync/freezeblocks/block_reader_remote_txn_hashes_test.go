@@ -46,6 +46,33 @@ func (c oldNodeClient) Block(ctx context.Context, in *remoteproto.BlockRequest, 
 	return c.ETHBACKENDClient.Block(ctx, in, opts...)
 }
 
+type countingBackendClient struct {
+	remoteproto.ETHBACKENDClient
+	calls      int
+	replyBytes int
+	reply      *remoteproto.BlockReply
+}
+
+func (c *countingBackendClient) Block(ctx context.Context, in *remoteproto.BlockRequest, opts ...grpc.CallOption) (*remoteproto.BlockReply, error) {
+	reply, err := c.ETHBACKENDClient.Block(ctx, in, opts...)
+	c.calls++
+	c.replyBytes += proto.Size(reply)
+	c.reply = reply
+	return reply, err
+}
+
+type cutHashesClient struct {
+	remoteproto.ETHBACKENDClient
+}
+
+func (c cutHashesClient) Block(ctx context.Context, in *remoteproto.BlockRequest, opts ...grpc.CallOption) (*remoteproto.BlockReply, error) {
+	reply, err := c.ETHBACKENDClient.Block(ctx, in, opts...)
+	if err == nil {
+		reply.TxnHashes = reply.TxnHashes[:len(reply.TxnHashes)-1]
+	}
+	return reply, err
+}
+
 func TestRemoteBlockTxnHashes(t *testing.T) {
 	m := execmoduletester.New(t)
 	txns := freezeblocks.MakeBodyRlpTransactions(t)
@@ -126,4 +153,9 @@ func TestRemoteBlockTxnHashes(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("cut hashes", func(t *testing.T) {
+		_, _, _, err := freezeblocks.NewRemoteBlockReader(cutHashesClient{client}).BlockTxnHashes(ctx, nil, cases[0].block.Hash(), 1)
+		require.ErrorContains(t, err, "transaction hashes")
+	})
 }

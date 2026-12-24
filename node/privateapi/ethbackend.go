@@ -383,9 +383,9 @@ func (s *EthBackendServer) blockTxnHashes(ctx context.Context, tx kv.Tx, hash co
 	if err != nil {
 		return nil, err
 	}
-	packed := make([]byte, 0, len(txnHashes)*length.Hash)
-	for _, txnHash := range txnHashes {
-		packed = append(packed, txnHash[:]...)
+	packed := make([]byte, len(txnHashes)*length.Hash)
+	for i, txnHash := range txnHashes {
+		copy(packed[i*length.Hash:], txnHash[:])
 	}
 	return &remoteproto.BlockReply{BlockRlp: blockRlp, TxnHashes: packed, Size: size}, nil
 }
