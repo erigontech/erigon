@@ -353,10 +353,16 @@ func TestBranchPrefetcherSetsLeafRefsPerPath(t *testing.T) {
 }
 
 func TestBranchPrefetcherReusesTheQueueOfAClosedOne(t *testing.T) {
-	first := newBranchPrefetcher(context.Background(), nil)
+	spareQueue := make(chan chan prefetchItem, 1)
+	first := newBranchPrefetcher(context.Background(), nil, spareQueue)
 	queue := first.work
 	first.close()
-	second := newBranchPrefetcher(context.Background(), nil)
+
+	other := newBranchPrefetcher(context.Background(), nil, make(chan chan prefetchItem, 1))
+	defer other.close()
+	require.NotEqual(t, queue, other.work, "a different execution stage must not take the queue")
+
+	second := newBranchPrefetcher(context.Background(), nil, spareQueue)
 	defer second.close()
 	require.True(t, queue == second.work, "a new prefetcher must take the queue of a closed one instead of allocating a new one")
 }
@@ -375,12 +381,9 @@ func (db *blockingPrefetchDB) BeginTemporalRo(context.Context) (kv.TemporalTx, e
 
 func TestBranchPrefetcherHandsOffItsQueueOnlyAfterItsWorkersStop(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
-	select {
-	case <-spareQueue:
-	default:
-	}
+	spareQueue := make(chan chan prefetchItem, 1)
 	db := &blockingPrefetchDB{started: make(chan struct{}), release: make(chan struct{})}
-	p := newBranchPrefetcher(context.Background(), db)
+	p := newBranchPrefetcher(context.Background(), db, spareQueue)
 	for i := range 2 * v3.BranchPrefetchWorkers() {
 		p.add(prefetchItem{account: common.Hash{byte(i)}})
 	}

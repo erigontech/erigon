@@ -91,6 +91,9 @@ type ExecuteBlockCfg struct {
 
 	// workers keeps the idle exec workers between calls; see ShareWorkers.
 	workers *atomic.Pointer[[]*exec.WorkerContext]
+
+	// Reuse the 4 MB branch prefetch queue across newPayload calls within this stage.
+	spareQueue chan chan prefetchItem
 }
 
 // ShareWorkers makes cfg keep its idle exec workers in c; nil keeps cfg's own. A worker
@@ -142,6 +145,7 @@ func StageExecuteBlocksCfg(
 		readAheader:       readAheader,
 		discardCommitment: dbg.DiscardCommitment(),
 		workers:           new(atomic.Pointer[[]*exec.WorkerContext]),
+		spareQueue:        make(chan chan prefetchItem, 1),
 	}
 }
 

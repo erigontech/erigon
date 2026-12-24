@@ -57,10 +57,9 @@ type prefetchedShard struct {
 	records map[string]prefetchedRecord
 }
 
-// spareQueue hands a closed prefetcher's queue to the next one: allocating 4 MB per block is visible on the newPayload path.
-var spareQueue = make(chan chan prefetchItem, 1)
-
 type branchPrefetcher struct {
+	spareQueue chan chan prefetchItem
+
 	work   chan prefetchItem
 	stop   chan struct{}
 	wg     sync.WaitGroup
@@ -71,8 +70,9 @@ type branchPrefetcher struct {
 	dropped atomic.Uint64
 }
 
-func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB) *branchPrefetcher {
+func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB, spareQueue chan chan prefetchItem) *branchPrefetcher {
 	p := newPrefetchRecords()
+	p.spareQueue = spareQueue
 	select {
 	case p.work = <-spareQueue:
 	default:
@@ -108,11 +108,9 @@ func (p *branchPrefetcher) close() {
 		default:
 			close(p.stop)
 			p.wg.Wait()
-			if cap(p.work) == branchPrefetchQueue {
-				select {
-				case spareQueue <- p.work:
-				default:
-				}
+			select {
+			case p.spareQueue <- p.work:
+			default:
 			}
 			return
 		}
