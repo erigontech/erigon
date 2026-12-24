@@ -649,9 +649,6 @@ func TestOutermostFrameDropsLentOutput(t *testing.T) {
 }
 
 func TestTraceFrameRecordsEveryAddressOfEachSet(t *testing.T) {
-// TestNextFrameReadsZeroesInLentMemory pins that a frame given the memory a returned output was lent from reads
-// zeroes where the earlier frame wrote.
-func TestNextFrameReadsZeroesInLentMemory(t *testing.T) {
 	t.Parallel()
 
 	ts := state.New(state.NewNoopReader())
@@ -696,6 +693,15 @@ func TestRecordTraceAddressesAllocatesOnlyTheSets(t *testing.T) {
 		evm.TakeTraceAddresses()
 	})
 	require.Equal(t, 2.0, allocs, "a transaction allocates the two sets and nothing else")
+}
+
+// TestNextFrameReadsZeroesInLentMemory pins that a frame given the memory a returned output was lent from reads
+// zeroes where the earlier frame wrote.
+func TestNextFrameReadsZeroesInLentMemory(t *testing.T) {
+	t.Parallel()
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
 	returnsLarge := accounts.InternAddress(common.HexToAddress("0x2000"))
 	readsWord := accounts.InternAddress(common.HexToAddress("0x3000"))

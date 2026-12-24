@@ -1488,6 +1488,12 @@ func TestOpExtCodeCopySegmentReadMatchesNormalPath(t *testing.T) {
 	}
 }
 
+// withTestStack gives a frame built outside getCallContext its own operand stack.
+func withTestStack(ctx *CallContext) *CallContext {
+	ctx.Stack.data = new([stackLimit]uint256.Int)
+	return ctx
+}
+
 func TestMulmodMatchesUint256(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(9, 10))
@@ -1509,6 +1515,11 @@ func TestMulmodMatchesUint256(t *testing.T) {
 				_, _, err := opMulmod(0, nil, scope)
 				require.NoError(t, err)
 				require.Equal(t, want, scope.Stack.pop(), "x %x y %x m %x", &x, &y, &m)
+			}
+		}
+	}
+}
+
 // TestSignExtendMatchesUint256 pins opSignExtend against uint256.ExtendSign for every byte number below 40 and for
 // byte numbers above 64 bits, over values with the sign bit set and clear.
 func TestSignExtendMatchesUint256(t *testing.T) {
@@ -1559,6 +1570,10 @@ func TestShiftsMatchUint256(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, want, scope.Stack.peek(), "x %x shift %d", &x, &n)
 			}
+		}
+	}
+}
+
 func TestSdivMatchesUint256(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(5, 6))
@@ -1586,8 +1601,4 @@ func TestSdivMatchesUint256(t *testing.T) {
 			require.Equal(t, want, scope.Stack.peek(), "x %x y %x", &x, &y)
 		}
 	}
-// withTestStack gives a frame built outside getCallContext its own operand stack.
-func withTestStack(ctx *CallContext) *CallContext {
-	ctx.Stack.data = new([stackLimit]uint256.Int)
-	return ctx
 }
