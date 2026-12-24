@@ -140,7 +140,7 @@ func SaveChainConfigIfNeed(
 	}
 
 	for {
-		if err = coreDB.View(ctx, func(tx kv.Tx) error {
+		err = coreDB.View(ctx, func(tx kv.Tx) error {
 			var genesisHash common.Hash
 			genesisHash, err = rawdb.ReadCanonicalHash(tx, 0)
 			if err != nil {
@@ -154,13 +154,11 @@ func SaveChainConfigIfNeed(
 				blockNum = *n
 			}
 			return nil
-		}); err != nil {
-			logger.Error("cant read chain config from core db", "err", err)
-		} else if cc == nil {
-			logger.Error("cant read chain config from core db")
-		} else {
+		})
+		if err == nil && cc != nil {
 			break
 		}
+		logger.Error("cant read chain config from core db", "err", err)
 		if err := common.Sleep(ctx, 5*time.Second); err != nil {
 			return nil, 0, err
 		}
