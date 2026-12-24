@@ -31,14 +31,11 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/tidwall/btree"
-
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dbg"
-	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -413,29 +410,20 @@ func (s *CaplinStateSnapshots) coveredRangesForType(name string) []Range {
 		return nil
 	}
 
-	dirty := btree.NewBTreeGOptions[*DirtySegment](DirtySegmentLess, btree.Options{Degree: 128, NoLocks: false})
+	var ranges []Range
 	// WalkDirtySegments holds dirtyLock.RLock during the callback; copy metadata
 	// only and do not open, close, or republish files here.
 	s.WalkDirtySegments(enum, func(segment *DirtySegment) bool {
-		if !segment.IsIndexed() {
-			return true
+		last := len(ranges) - 1
+		switch {
+		case last >= 0 && segment.to <= ranges[last].to:
+		case last >= 0 && segment.from == ranges[last].from:
+			ranges[last] = segment.Range
+		default:
+			ranges = append(ranges, segment.Range)
 		}
-		dirty.Set(&DirtySegment{
-			Range:   segment.Range,
-			indexes: slices.Clone(segment.indexes),
-			segType: segment.segType,
-			version: segment.version,
-		})
 		return true
 	})
-
-	// The temporary segments are not part of a pinned visible generation. Copy only
-	// their ranges before returning so a later reclaim cannot invalidate the result.
-	visible := buildVisibleSegments(dirty, nil)
-	ranges := make([]Range, 0, len(visible))
-	for _, segment := range visible {
-		ranges = append(ranges, segment.Range)
-	}
 	return ranges
 }
 
@@ -543,14 +531,6 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 	f, _, ok := snaptype.ParseFileName(snapDir, segName)
 	if !ok || f.Type == nil {
 		return fmt.Errorf("invalid caplin state snapshot filename %q", segName)
-	}
-	exists, err := dir.FileExist(f.Path)
-	if err != nil {
-		return err
-	}
-	if exists {
-		logger.Warn("[Caplin] state segment exists, not dumping over it, building its index", "file", segName)
-		return simpleIdx(ctx, f, salt, nil, tmpDir, &background.Progress{}, lvl, logger)
 	}
 
 	compressCfg := seg.DefaultCfg
@@ -694,6 +674,9 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 // DumpCaplinState must not run concurrently with RemoveOverlaps, which sweeps its own .tmp files in
 // the output directory. Both run on loopStates; parallelising the dump breaks that.
 func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
+	if err := s.BuildMissingIndices(ctx, logger); err != nil {
+		return err
+	}
 	coverage := make(map[string][]Range, len(s.snapshotTypes.KeyValueGetters))
 	for name := range s.snapshotTypes.KeyValueGetters {
 		coverage[name] = s.coveredRangesForType(name)

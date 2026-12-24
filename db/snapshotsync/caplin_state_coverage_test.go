@@ -112,7 +112,7 @@ func TestCaplinStateDumpPlanUsesDirtyCoverageAcrossGap(t *testing.T) {
 	require.Equal(t, []caplinStateDumpJob{{name: table, from: blocksPerFile, to: 2 * blocksPerFile}}, jobs)
 }
 
-func TestCaplinStateDumpCoverageExcludesUnindexedSegment(t *testing.T) {
+func TestCaplinStateDumpCoverageIncludesUnindexedSegment(t *testing.T) {
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())
 	table := kv.BlockRoot
@@ -122,5 +122,5 @@ func TestCaplinStateDumpCoverageExcludesUnindexedSegment(t *testing.T) {
 	require.NoError(t, dir2.RemoveFile(unindexedIdx))
 
 	s := openTestCaplinStateSnapshots(t, dirs, table, logger)
-	require.Equal(t, []Range{{from: 0, to: 50_000}}, s.coveredRangesForType(table))
+	require.Equal(t, []Range{{from: 0, to: 50_000}, {from: 50_000, to: 100_000}}, s.coveredRangesForType(table))
 }

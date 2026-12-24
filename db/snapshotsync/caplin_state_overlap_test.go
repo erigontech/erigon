@@ -369,7 +369,7 @@ func TestCaplinStateRemoveOverlapsKeepsSubsetWithoutIndexedSuperset(t *testing.T
 	require.FileExists(t, subSeg, "the indexed subset is the only readable copy of [0,50k)")
 	require.FileExists(t, subIdx)
 	require.FileExists(t, supSeg)
-	require.Equal(t, []Range{{from: 0, to: 50_000}}, s.coveredRangesForType(table))
+	require.Equal(t, []Range{{from: 0, to: 100_000}}, s.coveredRangesForType(table))
 }
 
 // The visible set serves the newest of two equal-range versions, so overlap removal must
