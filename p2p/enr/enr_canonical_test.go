@@ -28,16 +28,26 @@ import (
 )
 
 // signedRecordWithValue returns a v4-signed record that holds value, unchanged, under the key "zz".
+// It signs the record by hand, because SignV4 refuses a value that is not canonical RLP.
 func signedRecordWithValue(t *testing.T, value rlp.RawValue) []byte {
 	t.Helper()
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	var r enr.Record
+	r.Set(enr.ID("v4"))
 	r.Set(enr.IPv4{1, 2, 3, 4})
+	r.Set(enode.Secp256k1(key.PublicKey))
 	r.Set(enr.UDP(30303))
-	r.Set(enr.WithEntry("zz", value))
-	require.NoError(t, enode.SignV4(&r, key))
-	blob, err := rlp.EncodeToBytes(&r)
+	// "zz" sorts last, so its value is the last element of the content list.
+	r.Set(enr.WithEntry("zz", uint(0)))
+	content := r.AppendElements(nil)
+	content[len(content)-1] = value
+	contentBlob, err := rlp.EncodeToBytes(content)
+	require.NoError(t, err)
+	sig, err := crypto.Sign(crypto.Keccak256(contentBlob), key)
+	require.NoError(t, err)
+	// Drop the recovery id, as SignV4 does.
+	blob, err := rlp.EncodeToBytes(append([]any{sig[:len(sig)-1]}, content...))
 	require.NoError(t, err)
 	return blob
 }
@@ -71,4 +81,15 @@ func TestDecodeUnknownCanonicalValue(t *testing.T) {
 	var got rlp.RawValue
 	require.NoError(t, r.Load(enr.WithEntry("zz", &got)))
 	require.Equal(t, value, got)
+}
+
+// TestSignNonCanonicalValue checks that a record whose value is not canonical RLP cannot be signed.
+func TestSignNonCanonicalValue(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	var r enr.Record
+	r.Set(enr.WithEntry("zz", rlp.RawValue{0x81, 0x05}))
+	require.ErrorContains(t, enode.SignV4(&r, key), `record value of key "zz"`)
+	_, err = rlp.EncodeToBytes(&r)
+	require.Error(t, err)
 }

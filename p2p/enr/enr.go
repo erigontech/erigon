@@ -349,6 +349,12 @@ func (r *Record) AppendElements(list []any) []any {
 }
 
 func (r *Record) encode(sig []byte) (raw []byte, err error) {
+	// Reject what decodeRecord rejects, so that no record is signed that the decoder refuses.
+	for _, p := range r.pairs {
+		if err := checkCanonical(p.v); err != nil {
+			return nil, fmt.Errorf("record value of key %q: %w", p.k, err)
+		}
+	}
 	list := make([]any, 1, 2*len(r.pairs)+2)
 	list[0] = sig
 	list = r.AppendElements(list)
