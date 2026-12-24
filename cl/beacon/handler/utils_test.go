@@ -168,7 +168,7 @@ func setupTestingHandlerWithPeerHeads(t *testing.T, v clparams.StateVersion, log
 		if fixture.err != nil {
 			return
 		}
-		a := antiquary.NewAntiquary(ctx, nil, preState, vt, &bcfg, datadir.New(antiquaryDir), nil, db, nil, nil, reader, syncedData, logger, true, true, false, false, nil)
+		a := antiquary.NewAntiquary(ctx, nil, preState, vt, &bcfg, datadir.New(antiquaryDir), nil, db, nil, nil, reader, syncedData, logger, true, true, false, false, 0, nil, nil)
 		if fixture.err = a.IncrementBeaconState(ctx, blocks[len(blocks)-1].Block.Slot+33); fixture.err != nil {
 			return
 		}

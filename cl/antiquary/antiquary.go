@@ -106,7 +106,10 @@ func StateHistoryEnabled(states, blocks bool, cfg *clparams.BeaconChainConfig) b
 	return states && blocks && clparams.SupportBackfilling(cfg.DepositNetworkID)
 }
 
-func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, genesisState *state.CachingBeaconState, validatorsTable *state_accessors.StaticValidatorTable, cfg *clparams.BeaconChainConfig, dirs datadir.Dirs, downloaderClient dbservices.DownloaderClient, mainDB kv.RwDB, stateSn *snapshotsync.CaplinStateSnapshots, sn *freezeblocks.CaplinSnapshots, reader freezeblocks.BeaconSnapshotReader, syncedData synced_data.SyncedData, logger log.Logger, states, blocks, blobs, snapgen bool, snBuildSema *semaphore.Weighted) *Antiquary {
+func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, genesisState *state.CachingBeaconState, validatorsTable *state_accessors.StaticValidatorTable, cfg *clparams.BeaconChainConfig, dirs datadir.Dirs, downloaderClient dbservices.DownloaderClient, mainDB kv.RwDB, stateSn *snapshotsync.CaplinStateSnapshots, sn *freezeblocks.CaplinSnapshots, reader freezeblocks.BeaconSnapshotReader, syncedData synced_data.SyncedData, logger log.Logger, states, blocks, blobs, snapgen bool, blobsArchiveFromSlot uint64, currentSlot func() uint64, snBuildSema *semaphore.Weighted) *Antiquary {
+	if currentSlot == nil {
+		currentSlot = func() uint64 { return 0 }
+	}
 	backfilled := &atomic.Bool{}
 	blobBackfilled := &atomic.Bool{}
 	backfilled.Store(false)
@@ -132,6 +135,9 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 		snapgen:         snapgen,
 		stateSn:         stateSn,
 		syncedData:      syncedData,
+
+		blobsArchiveFromSlot: blobsArchiveFromSlot,
+		currentSlot:          currentSlot,
 
 		maxSlotsPerCommit:  stateAntiquaryMaxSlotsPerCommit,
 		statePruneDisabled: dbg.EnvBool("CAPLIN_STATE_PRUNE_DISABLE", false),
@@ -563,11 +569,6 @@ func (s *Antiquary) Backfilled() bool {
 
 func (s *Antiquary) NotifyBlobBackfilled(completed bool) {
 	s.blobBackfilled.Store(completed)
-}
-
-func (s *Antiquary) SetBlobsArchiveFromSlot(slot uint64, currentSlot func() uint64) {
-	s.blobsArchiveFromSlot = slot
-	s.currentSlot = currentSlot
 }
 
 // RetireBlobSnapshotsBelow drops blob snapshot segments that hold nothing at or above floor

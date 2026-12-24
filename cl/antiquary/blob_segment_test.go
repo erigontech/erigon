@@ -172,7 +172,7 @@ func TestAntiquateBlobsWaitsForALostSidecarFile(t *testing.T) {
 	require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar}))
 	require.NoError(t, fs.RemoveAll("0"))
 
-	a := NewAntiquary(t.Context(), storage, nil, nil, &cfg, dirs, nil, db, nil, sn, reader, nil, logger, false, false, true, true, nil)
+	a := NewAntiquary(t.Context(), storage, nil, nil, &cfg, dirs, nil, db, nil, sn, reader, nil, logger, false, false, true, true, 0, nil, nil)
 	blobSegment := snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, limit).Path
 
 	require.NoError(t, a.antiquateBlobs())
@@ -215,7 +215,7 @@ func newBlobStep(t *testing.T, denebEpoch, blocksTo uint64, blobSegmentsFrom ...
 	b.db = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	b.storage = blob_storage.NewBlobStore(b.db, afero.NewMemMapFs())
 	b.sn = b.reopen(t)
-	b.a = NewAntiquary(t.Context(), b.storage, nil, nil, b.cfg, b.dirs, nil, b.db, nil, b.sn, b.reader, nil, b.logger, false, false, true, true, nil)
+	b.a = NewAntiquary(t.Context(), b.storage, nil, nil, b.cfg, b.dirs, nil, b.db, nil, b.sn, b.reader, nil, b.logger, false, false, true, true, 0, nil, nil)
 	return b
 }
 
@@ -225,6 +225,11 @@ func (b *blobStep) reopen(t *testing.T) *freezeblocks.CaplinSnapshots {
 	t.Cleanup(sn.Close)
 	require.NoError(t, sn.OpenFolder())
 	return sn
+}
+
+func (b *blobStep) boundArchive(t *testing.T, start uint64, currentSlot func() uint64) {
+	t.Helper()
+	b.a = NewAntiquary(t.Context(), b.storage, nil, nil, b.cfg, b.dirs, nil, b.db, nil, b.sn, b.reader, nil, b.logger, false, false, true, true, start, currentSlot, nil)
 }
 
 // addBlobBlock puts a canonical block with one blob at slot, without its sidecar.
@@ -287,7 +292,7 @@ func TestAntiquateBlobsWaitsForTheBlobsBetweenTheStartAndTheFirstSegment(t *test
 	const limit = snaptype.CaplinMergeLimit
 	const slot = uint64(limit + limit/2 + 1)
 	b := newBlobStep(t, 0, 3*limit)
-	b.a.SetBlobsArchiveFromSlot(limit+limit/2, windowAboveEveryStart)
+	b.boundArchive(t, limit+limit/2, windowAboveEveryStart)
 	root := b.addBlobBlock(t, slot)
 
 	require.NoError(t, b.a.antiquateBlobs())
@@ -304,7 +309,7 @@ func TestAntiquateBlobsFreezesTheSegmentAfterTheFirstBoundedOne(t *testing.T) {
 	const limit = uint64(snaptype.CaplinMergeLimit)
 	const slot = 2*limit + 7
 	b := newBlobStep(t, 0, 4*limit)
-	b.a.SetBlobsArchiveFromSlot(limit+limit/2, windowAboveEveryStart)
+	b.boundArchive(t, limit+limit/2, windowAboveEveryStart)
 	b.storeSidecar(t, slot, b.addBlobBlock(t, slot))
 
 	require.NoError(t, b.a.antiquateBlobs())
@@ -321,7 +326,7 @@ func TestBoundedBlobArchivePassesTheIntegrityCheckAfterReopen(t *testing.T) {
 			require.NoError(t, b.db.Update(t.Context(), func(tx kv.RwTx) error {
 				return rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, start)
 			}))
-			b.a.SetBlobsArchiveFromSlot(start, windowAboveEveryStart)
+			b.boundArchive(t, start, windowAboveEveryStart)
 			require.NoError(t, b.a.antiquateBlobs())
 
 			var stored uint64
@@ -439,7 +444,7 @@ func TestFirstBoundedBlobDumpKeepsTheServingWindowReachable(t *testing.T) {
 			b := newBlobStep(t, 0, 3*limit)
 			b.cfg.MinEpochsForBlobSidecarsRequests = 625
 			require.Equal(t, serveFloor, b.cfg.BlobSidecarServeRangeStartSlot(currentSlot))
-			b.a.SetBlobsArchiveFromSlot(start, func() uint64 { return currentSlot })
+			b.boundArchive(t, start, func() uint64 { return currentSlot })
 			root := b.addBlobBlock(t, tc.slot)
 
 			require.NoError(t, b.a.antiquateBlobs())
@@ -473,8 +478,8 @@ func TestFirstBoundedBlobDumpReadsNoBlockBelowDeneb(t *testing.T) {
 	const denebEpoch = 2 * limit / 32
 	b := newBlobStep(t, denebEpoch, 3*limit)
 	reader := &lowestSlotReader{BeaconSnapshotReader: b.reader, lowest: math.MaxUint64}
+	b.boundArchive(t, limit/2, windowAboveEveryStart)
 	b.a.snReader = reader
-	b.a.SetBlobsArchiveFromSlot(limit/2, windowAboveEveryStart)
 
 	require.NoError(t, b.a.antiquateBlobs())
 
@@ -497,7 +502,7 @@ func TestAntiquateBlobsReportsBlobSnapshotsItCannotExtend(t *testing.T) {
 	root := b.addBlobBlock(t, missing)
 	b.storeSidecar(t, missing, root)
 
-	b.a.SetBlobsArchiveFromSlot(start, func() uint64 { return currentSlot })
+	b.boundArchive(t, start, func() uint64 { return currentSlot })
 	floor := clparams.CaplinConfig{ArchiveBlobs: true, BlobsArchiveFromSlot: start}.BlobRetentionFloor(b.cfg, currentSlot)
 	require.NoError(t, b.storage.PruneBelow(floor))
 	require.NoError(t, b.a.RetireBlobSnapshotsBelow(floor))
@@ -526,7 +531,7 @@ func TestAntiquateBlobsWaitsWhileTheBackfillStillFetchesTheGap(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newFullBlobArchive(t)
 			root := b.addBlobBlock(t, missing)
-			b.a.SetBlobsArchiveFromSlot(tc.start, func() uint64 { return tc.currentSlot })
+			b.boundArchive(t, tc.start, func() uint64 { return tc.currentSlot })
 
 			require.NoError(t, b.a.antiquateBlobs())
 			require.Contains(t, b.backfillRequest(t, tc.start, tc.currentSlot), fmt.Sprintf("%x", root))
@@ -544,7 +549,7 @@ func TestBackfillFetchesALostHotBlobBelowTheFirstBlobSegment(t *testing.T) {
 	const start, currentSlot, lost, frozen = limit + limit/2, uint64(32_000), uint64(13_000), uint64(25_000)
 	b := newBlobStep(t, 0, 3*limit)
 	b.cfg.MinEpochsForBlobSidecarsRequests = 625
-	b.a.SetBlobsArchiveFromSlot(start, func() uint64 { return currentSlot })
+	b.boundArchive(t, start, func() uint64 { return currentSlot })
 	root := b.addBlobBlock(t, lost)
 	b.storeSidecar(t, lost, root)
 	frozenRoot := b.addBlobBlock(t, frozen)
@@ -598,4 +603,14 @@ func TestAntiquateBlobsLeavesAnInvisibleDumpAloneUntilTheBackoffEnds(t *testing.
 	require.Equal(t, old, info.ModTime())
 	require.Empty(t, seeder.seeded)
 	require.Len(t, failures, 1)
+}
+
+func TestAntiquateBlobsWithoutAClockWaitsForEveryBlobBelowTheStart(t *testing.T) {
+	const limit = uint64(snaptype.CaplinMergeLimit)
+	b := newBlobStep(t, 0, 3*limit)
+	b.boundArchive(t, limit+limit/2, nil)
+	b.addBlobBlock(t, limit/2)
+
+	require.NotPanics(t, func() { require.NoError(t, b.a.antiquateBlobs()) })
+	require.Empty(t, blobSegmentStarts(b.sn))
 }
