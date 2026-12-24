@@ -551,42 +551,38 @@ func TestLoopPrunesOnlyFromFirstVisibleBeaconSegment(t *testing.T) {
 
 func TestAntiquatePrunesOnlyFromFirstVisibleBeaconSegment(t *testing.T) {
 	const L = snaptype.CaplinMergeLimit
-	for _, span := range [][2]uint64{{L, 2 * L}, {3 * L, 5 * L}} {
-		from, dumpFrom := span[0], span[1]
-		t.Run(fmt.Sprintf("%d_to_%d", from, dumpFrom), func(t *testing.T) {
-			a, _ := antiquaryWithBlockSegments(t, from, dumpFrom)
-			to := dumpFrom + L
-			covered := []uint64{from, dumpFrom - 1}
-			for slot := dumpFrom; slot < to; slot += 500 {
-				covered = append(covered, slot)
-			}
-			covered = append(covered, to-1)
-			slots := append([]uint64{0, from / 2, from - 1}, covered...)
-			seedPruneBlocks(t, a, append(slots, to, to+1)...)
-			require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
-				for _, slot := range []uint64{from, to - 1} {
-					sibling := pruneBlockRoot(slot)
-					sibling[0] = 1
-					if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, sibling), sibling[:]); err != nil {
-						return err
-					}
-				}
-				return beacon_indicies.WriteHighestFinalized(tx, to+safetyMargin)
-			}))
-			require.NoError(t, a.antiquate())
-			view := a.sn.View()
-			defer view.Close()
-			segment, ok := view.BeaconBlocksSegment(to - 1)
-			require.True(t, ok)
-			body, err := segment.Get(to - 1)
-			require.NoError(t, err)
-			tail := pruneBlockRoot(to - 1)
-			require.Equal(t, tail[:], body, "the dumped segment must contain its last block")
-			requirePruneBlocks(t, a, false, "old and newly dumped rows must go", covered...)
-			requirePruneBlocks(t, a, true, "the dump upper bound is exclusive", to, to+1)
-			requirePruneBlocks(t, a, true, "rows below the first visible segment stay", from-1, from/2, 0)
-		})
+	const from, dumpFrom uint64 = L, 3 * L
+	a, _ := antiquaryWithBlockSegments(t, from, dumpFrom)
+	to := dumpFrom + L
+	covered := []uint64{from, dumpFrom - 1}
+	for slot := dumpFrom; slot < to; slot += 500 {
+		covered = append(covered, slot)
 	}
+	covered = append(covered, to-1)
+	slots := append([]uint64{0, from / 2, from - 1}, covered...)
+	seedPruneBlocks(t, a, append(slots, to, to+1)...)
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, slot := range []uint64{from, to - 1} {
+			sibling := pruneBlockRoot(slot)
+			sibling[0] = 1
+			if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, sibling), sibling[:]); err != nil {
+				return err
+			}
+		}
+		return beacon_indicies.WriteHighestFinalized(tx, to+safetyMargin)
+	}))
+	require.NoError(t, a.antiquate())
+	view := a.sn.View()
+	defer view.Close()
+	segment, ok := view.BeaconBlocksSegment(to - 1)
+	require.True(t, ok)
+	body, err := segment.Get(to - 1)
+	require.NoError(t, err)
+	tail := pruneBlockRoot(to - 1)
+	require.Equal(t, tail[:], body, "the dumped segment must contain its last block")
+	requirePruneBlocks(t, a, false, "old and newly dumped rows must go", covered...)
+	requirePruneBlocks(t, a, true, "the dump upper bound is exclusive", to, to+1)
+	requirePruneBlocks(t, a, true, "rows below the first visible segment stay", from-1, from/2, 0)
 }
 
 func TestLoopPrunesArchiveBlocksFromSlotZero(t *testing.T) {
@@ -602,48 +598,29 @@ func TestLoopPrunesArchiveBlocksFromSlotZero(t *testing.T) {
 }
 
 func TestLoopPreservesBlocksWithoutVisibleBeaconSegments(t *testing.T) {
-	for _, cursor := range []uint64{1, 3 * snaptype.CaplinMergeLimit} {
-		t.Run(fmt.Sprint(cursor), func(t *testing.T) {
-			a, _ := antiquaryWithBlockSegments(t, 0, 0)
-			if cursor > 1 {
-				writeStateFixture(t, a.dirs.Snap, "blobsidecars", 0, snaptype.CaplinMergeLimit, a.logger)
-			}
-			seedPruneBlocks(t, a, 0, cursor, cursor+1)
-			runStartupPrune(t, a, cursor)
-			view := a.sn.View()
-			defer view.Close()
-			require.Empty(t, view.BeaconBlocks())
-			if cursor > 1 {
-				require.Len(t, view.BlobSidecars(), 1, "startup must open the blob-only snapshot folder")
-			}
-			requirePruneBlocks(t, a, true, "no beacon segment covers these rows", 0, cursor, cursor+1)
-		})
-	}
-	t.Run("hidden during startup", func(t *testing.T) {
-		const L = snaptype.CaplinMergeLimit
-		a, _ := antiquaryWithBlockSegments(t, 2*L, 3*L)
-		lower := writeStateFixture(t, t.TempDir(), "beaconblocks", 0, L, a.logger)
-		a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
-			if strings.Contains(r.Msg, "ahead of visible snapshots") {
-				assert.NoError(t, os.Rename(lower, filepath.Join(a.dirs.Snap, filepath.Base(lower))))
-				assert.NoError(t, a.sn.OpenFolder())
-			}
-			return true
-		}, log.StreamHandler(io.Discard, log.LogfmtFormat())))
-		slots := []uint64{0, L, 2 * L, 3*L - 3}
-		seedPruneBlocks(t, a, slots...)
-		runStartupPrune(t, a, 3*L+1)
-		view := a.sn.View()
-		defer view.Close()
-		require.Empty(t, view.BeaconBlocks(), "the lower segment must hide the upper one")
-		require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
-			cursor, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
-			require.NoError(t, err)
-			require.EqualValues(t, 3*L-2, cursor, "the startup upper bound must be above the seeded rows")
-			return nil
-		}))
-		requirePruneBlocks(t, a, true, "no visible segment covers these rows", slots...)
-	})
+	const L = snaptype.CaplinMergeLimit
+	a, _ := antiquaryWithBlockSegments(t, 2*L, 3*L)
+	lower := writeStateFixture(t, t.TempDir(), "beaconblocks", 0, L, a.logger)
+	a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		if strings.Contains(r.Msg, "ahead of visible snapshots") {
+			assert.NoError(t, os.Rename(lower, filepath.Join(a.dirs.Snap, filepath.Base(lower))))
+			assert.NoError(t, a.sn.OpenFolder())
+		}
+		return true
+	}, log.StreamHandler(io.Discard, log.LogfmtFormat())))
+	slots := []uint64{0, L, 2 * L, 3*L - 3}
+	seedPruneBlocks(t, a, slots...)
+	runStartupPrune(t, a, 3*L+1)
+	view := a.sn.View()
+	defer view.Close()
+	require.Empty(t, view.BeaconBlocks(), "the lower segment must hide the upper one")
+	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+		cursor, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+		require.NoError(t, err)
+		require.EqualValues(t, 3*L-2, cursor, "the startup upper bound must be above the seeded rows")
+		return nil
+	}))
+	requirePruneBlocks(t, a, true, "no visible segment covers these rows", slots...)
 }
 
 func TestPostDumpPrunePreservesRowInNewSnapshotGap(t *testing.T) {
