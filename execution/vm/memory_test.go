@@ -103,16 +103,11 @@ func TestMemoryResizeZeroesReusedBuffer(t *testing.T) {
 	}
 }
 
-// TestMemoryGrowsWordByWordOverReusedBuffer pins the zeroes of a reused buffer
-// grown one word at a time, as a contract writing past its memory end grows it.
-func TestMemoryGrowsWordByWordOverReusedBuffer(t *testing.T) {
+// TestMemoryGrowsWordByWordOverLentBuffer pins the zeroes of a lent buffer, which comes dirty and with no bytes
+// known to be zero, grown one word at a time, as a contract writing past its memory end grows it.
+func TestMemoryGrowsWordByWordOverLentBuffer(t *testing.T) {
 	t.Parallel()
-	var m Memory
-	m.Resize(memoryPageSize)
-	for i := range m.store {
-		m.store[i] = 0xFF
-	}
-	m.reset()
+	m := Memory{store: bytes.Repeat([]byte{0xFF}, memoryPageSize)[:0]}
 
 	word := make([]byte, 32)
 	for size := uint64(32); size <= memoryPageSize; size += 32 {

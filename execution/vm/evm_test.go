@@ -659,9 +659,10 @@ func TestNextFrameReadsZeroesInLentMemory(t *testing.T) {
 	returnsLarge := accounts.InternAddress(common.HexToAddress("0x2000"))
 	readsWord := accounts.InternAddress(common.HexToAddress("0x3000"))
 	code := []byte{
-		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL), byte(POP),
-		byte(PUSH1), 32, byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x30, 0x00, byte(GAS), byte(CALL), byte(POP),
-		byte(PUSH1), 32, byte(PUSH0), byte(RETURN),
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL),
+		byte(PUSH1), 32, byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x30, 0x00, byte(GAS), byte(CALL),
+		byte(PUSH1), 64, byte(MSTORE), byte(PUSH1), 32, byte(MSTORE),
+		byte(PUSH1), 96, byte(PUSH0), byte(RETURN),
 	}
 	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
 	writeThenReturnAboveKept := []byte{byte(PUSH1), 0xff, byte(PUSH0), byte(MSTORE), byte(PUSH3), 0x04, 0xB0, 0x00, byte(PUSH0), byte(RETURN)}
@@ -672,7 +673,9 @@ func TestNextFrameReadsZeroesInLentMemory(t *testing.T) {
 	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 	ret, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
 	require.NoError(t, err)
-	require.Equal(t, make([]byte, 32), ret)
+	want := make([]byte, 96)
+	want[63], want[95] = 1, 1 // both CALLs succeed
+	require.Equal(t, want, ret)
 }
 
 func TestCreate2JumpdestCache(t *testing.T) {
