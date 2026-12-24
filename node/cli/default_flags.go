@@ -113,6 +113,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.RpcGasCapFlag,
 	&utils.RpcBlockRangeLimit,
 	&utils.RpcGetLogsMaxResults,
+	&utils.RpcGetLogsMaxBytes,
 	&utils.RpcLogQueryLimit,
 	&utils.RpcBatchLimit,
 	&utils.RpcSubscriptionLimit,

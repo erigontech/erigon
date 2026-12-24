@@ -504,6 +504,11 @@ var (
 		Usage: "Maximum number of logs returned by eth_getLogs, eth_getFilterLogs, erigon_getLogs, erigon_getLatestLogs (0 = unlimited)",
 		Value: 20_000,
 	}
+	RpcGetLogsMaxBytes = cli.IntFlag{
+		Name:  "rpc.logs.maxbytes",
+		Usage: "Maximum JSON size in bytes of the logs returned by eth_getLogs, eth_getFilterLogs, erigon_getLogs, erigon_getLatestLogs, estimated from below while they are collected (0 = unlimited)",
+		Value: 160 << 20,
+	}
 	RpcLogQueryLimit = cli.IntFlag{
 		Name:  "rpc.logs.querylimit",
 		Usage: "Maximum number of alternative addresses or topics allowed per search position in eth_getLogs and eth_getFilterLogs filter criteria (<=0 = unlimited)",
