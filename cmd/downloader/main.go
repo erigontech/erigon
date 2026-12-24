@@ -647,6 +647,10 @@ func manifest() error {
 
 func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	dirs := datadir.New(cobraFlagValues.datadir)
+	private, err := snaptype.HasPrivateMarker(dirs.Snap)
+	if err != nil {
+		return err
+	}
 	if err := backup.ApplyMigrations(ctx, dirs, logger); err != nil {
 		return err
 	}
@@ -673,11 +677,6 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 
 	res := map[string]string{}
 	torrents, err := downloader.AllTorrentSpecs(dirs, tf)
-	if err != nil {
-		return err
-	}
-
-	private, err := snaptype.HasPrivateMarker(dirs.Snap)
 	if err != nil {
 		return err
 	}

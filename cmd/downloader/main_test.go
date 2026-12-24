@@ -28,6 +28,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -374,6 +375,25 @@ func TestTorrentHashesOmitsPrivateBeaconTorrent(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(out), "salt-blocks.txt")
 	require.NotContains(t, string(out), "beaconblocks")
+}
+
+func TestTorrentHashesRebuildKeepsTorrentsOnBadPrivateMarker(t *testing.T) {
+	clearCommitmentV3Env(t)
+	includeAllTorrentPaths(t)
+	t.Cleanup(func() { forceRebuild = false })
+	dirs := datadir.New(t.TempDir())
+	names := []string{"v1.1-000000-000100-headers.seg", "salt-blocks.txt"}
+	for _, name := range names {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("local build"), 0o600))
+		_, err := downloader.BuildTorrentIfNeed(t.Context(), name, dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
+		require.NoError(t, err)
+	}
+	marker := filepath.Join(dirs.Snap, "caplin-private.txt")
+	require.NoError(t, os.WriteFile(marker, []byte("not the marker line"), 0o600))
+	require.ErrorContains(t, runSnapshotCommand(t, "torrent_hashes", "--rebuild", "--datadir", dirs.DataDir), marker)
+	for _, name := range names {
+		assert.FileExists(t, filepath.Join(dirs.Snap, name+".torrent"))
+	}
 }
 
 func TestSnapshotCommandsRefuseBadPrivateMarker(t *testing.T) {
