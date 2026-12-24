@@ -56,6 +56,7 @@ type fastOp struct {
 	grow       string // a memory op's call that grows memory when the gas covers it, run when allocated fails
 	copyLen    string // the stack item a copy charges params.CopyGas per word of
 	jump       bool   // a taken jump also charges the JUMPDEST it lands on and steps over it
+	run        bool   // a JUMPDEST also charges the JUMPDESTs right after it and steps over them
 	fork       bool   // the op is not in every fork, so the case checks that jt has it
 	index      string // for a DUP or SWAP that shares its case with its neighbours: the op's distance from DUP1 or SWAP1
 	minStack   string // the stack height such a shared case needs, in terms of index
@@ -70,7 +71,7 @@ func fastOps() []fastOp {
 		op("PUSH2", "opPush2", "GasFastestStep", 0, 1),
 		op("ADD", "opAdd", "GasFastestStep", 2, 1),
 		op("POP", "opPop", "GasQuickStep", 1, 0),
-		op("JUMPDEST", "opJumpdest", "params.JumpdestGas", 0, 0),
+		{name: "JUMPDEST", execute: "opJumpdest", gas: "params.JumpdestGas", run: true},
 		{name: "JUMP", execute: "opJump", gas: "GasMidStep", pop: 1, jump: true},
 		{name: "JUMPI", execute: "opJumpi", gas: "GasSlowStep", pop: 2, jump: true},
 		op("SUB", "opSub", "GasFastestStep", 2, 1),
@@ -386,6 +387,8 @@ func inlineReturns(body string, o fastOp) string {
 			step = "res, err = " + res + ", " + err + "\nbreak run"
 		case res != "nil":
 			log.Fatalf("%s: a successful return with data cannot stay in the loop", o.name)
+		case next == "pc" && o.run:
+			step = "pc++\nn := min(callContext.Contract.jumpdestsAt(pc), gasLeft/params.JumpdestGas)\ngasLeft -= n * params.JumpdestGas\npc += n\ncontinue run"
 		case next == "pc":
 			step = "pc++\ncontinue run"
 		case o.jump:

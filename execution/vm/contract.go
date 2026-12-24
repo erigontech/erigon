@@ -20,6 +20,9 @@
 package vm
 
 import (
+	"encoding/binary"
+	"math/bits"
+
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 
@@ -103,6 +106,29 @@ func noPushBefore(code []byte, pos uint64) bool {
 // inline. It reports false while the analysis is missing.
 func (c *Contract) analysedJumpdest(dest *uint256.Int) bool {
 	return c.analysis != nil && dest.IsUint64() && dest.Uint64() < uint64(len(c.Code)) && c.analysis.isJumpdest(dest.Uint64())
+}
+
+// jumpdestsAt returns how many JUMPDEST bytes start at pc. Bytes that follow
+// a JUMPDEST are opcodes, so the count needs no analysis.
+func (c *Contract) jumpdestsAt(pc uint64) uint64 {
+	if pc >= uint64(len(c.Code)) || c.Code[pc] != byte(JUMPDEST) {
+		return 0
+	}
+	return leadingJumpdests(c.Code[pc:])
+}
+
+func leadingJumpdests(code []byte) uint64 {
+	const jumpdests = 0x5b5b5b5b5b5b5b5b
+	n := 0
+	for ; n+8 <= len(code); n += 8 {
+		if x := binary.LittleEndian.Uint64(code[n:]) ^ jumpdests; x != 0 {
+			return uint64(n + bits.TrailingZeros64(x)/8)
+		}
+	}
+	for n < len(code) && code[n] == byte(JUMPDEST) {
+		n++
+	}
+	return uint64(n)
 }
 
 // jumpdestAnalysis returns the cached JUMPDEST analysis of the code or computes it.
