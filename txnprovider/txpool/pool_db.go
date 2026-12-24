@@ -154,6 +154,9 @@ func SaveChainConfigIfNeed(
 			}
 			return nil
 		}); err != nil {
+			if errors.Is(err, chain.ErrInvalidConfig) {
+				return nil, 0, err
+			}
 			logger.Error("cant read chain config from core db", "err", err)
 		} else if cc == nil {
 			logger.Error("cant read chain config from core db")
