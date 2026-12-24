@@ -233,6 +233,13 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) { check(t, tc.query, tc.expected) })
 	}
 
+	t.Run("head slot without a memoized head", func(t *testing.T) {
+		handler.enableMemoizedHeadState = false
+		defer func() { handler.enableMemoizedHeadState = true }()
+		fcu.HeadVal, fcu.HeadSlotVal = headRoot, head.Block.Slot
+		check(t, "", headAndFork)
+	})
+
 	t.Run("head slot before database promotion", func(t *testing.T) {
 		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 			return beacon_indicies.MarkRootCanonical(tx, head.Block.Slot, forkRoot)
@@ -296,12 +303,56 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
 		require.Equal(t, expectedHeader{Root: headRoot}, body.Data)
+
+		recorder = get(t, handler, "/eth/v1/beacon/headers/"+strconv.FormatUint(head.Block.Slot, 10))
+		require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
+		recorder = get(t, handler, "/eth/v1/beacon/headers/"+strconv.FormatUint(orphanSlot, 10))
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+		require.Equal(t, selected[0], body.Data)
 	})
 
 	t.Run("no head state", func(t *testing.T) {
 		handler.syncedData = synced_data.NewSyncedDataManager(handler.beaconChainCfg, true)
 		check(t, "", []expectedHeader{})
 		check(t, slotQuery(orphanSlot), []expectedHeader{{Root: orphanRoot}})
+	})
+}
+
+func TestGetHeadersFinalizedBlockIsCanonical(t *testing.T) {
+	db, blocks, _, _, _, handler, _, syncData, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	handler.enableMemoizedHeadState = true
+	finalizedSlot := blocks[1].Block.Slot
+	finalizedRoot, err := blocks[1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.FinalizedCheckpointVal.Root = finalizedRoot
+	fcu.FinalizedSlotVal = finalizedSlot + 1
+
+	check := func(t *testing.T, selected *cltypes.SignedBeaconBlock) {
+		selectedRoot, err := selected.Block.HashSSZ()
+		require.NoError(t, err)
+		syncData.(*synced_data.SyncedDataManager).OnSelectedHead(selectedRoot, selected.Block.Slot)
+		slot := strconv.FormatUint(finalizedSlot, 10)
+		for _, query := range []string{"/" + slot, "/finalized", "/0x" + common.Bytes2Hex(finalizedRoot[:]), "?slot=" + slot} {
+			recorder := get(t, handler, "/eth/v1/beacon/headers"+query)
+			require.Equal(t, http.StatusOK, recorder.Code, "query %q: %s", query, recorder.Body)
+			require.Contains(t, recorder.Body.String(), `"finalized":true`, "query %q", query)
+			require.Contains(t, recorder.Body.String(), `"canonical":true`, "query %q", query)
+		}
+	}
+	t.Run("selected head before the finalized block", func(t *testing.T) { check(t, blocks[0]) })
+	t.Run("no database row", func(t *testing.T) {
+		fcu.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
+			if root == finalizedRoot && slot >= finalizedSlot {
+				return forkchoice.ForkChoiceNode{Root: finalizedRoot}
+			}
+			return forkchoice.ForkChoiceNode{}
+		}
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.TruncateCanonicalChain(tx, finalizedSlot)
+		}))
+		check(t, blocks[0])
+		check(t, blocks[len(blocks)-1])
 	})
 }
 
