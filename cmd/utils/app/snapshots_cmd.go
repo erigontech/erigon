@@ -1664,6 +1664,7 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 	type genesisRoots struct {
 		block *common.Hash
 		state *common.Hash
+		time  *uint64
 	}
 	loadGenesisRoots := sync.OnceValues(func() (genesisRoots, error) {
 		if res.BeaconConfig == nil {
@@ -1681,18 +1682,22 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 				return genesisRoots{}, fmt.Errorf("compute caplin genesis block root: %w", rootErr)
 			}
 			rootHash := common.Hash(root)
-			return genesisRoots{block: &rootHash, state: &stateRootHash}, nil
+			return genesisRoots{block: &rootHash, state: &stateRootHash, time: new(genesisState.GenesisTime())}, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return genesisRoots{}, fmt.Errorf("read caplin genesis state: %w", err)
 		}
 		return genesisRoots{}, nil
 	})
+	loadGenesisTime := func() (*uint64, error) {
+		roots, err := loadGenesisRoots()
+		return roots.time, err
+	}
 
 	var caplinFloors caplinIntegrityFloors
 	var floorsRead bool
 	runCheck := func(ctx context.Context, chk integrity.Check) error {
 		if !floorsRead && (chk == integrity.CaplinBlobSidecars || chk == integrity.CaplinBlocks || chk == integrity.CaplinState) {
-			floors, err := readCaplinIntegrityFloors(ctx, res.CaplinIndexDB, res.BeaconConfig, blobsFromSlot, logger)
+			floors, err := readCaplinIntegrityFloors(ctx, res.CaplinIndexDB, res.BeaconConfig, loadGenesisTime, blobsFromSlot, logger)
 			if err != nil {
 				return err
 			}
