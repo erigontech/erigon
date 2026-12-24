@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -36,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 // gossipMeta represents the meta.yaml structure for gossip networking tests.
@@ -439,7 +441,7 @@ func gossipAttesterSlashingHandler(t *testing.T, root fs.FS, c spectest.TestCase
 			return fmt.Errorf("message %d: failed to read slashing %s: %w", i, filename, err)
 		}
 
-		result := validateAttesterSlashing(beaconState, slashing, seenIndices)
+		result := validateAttesterSlashing(beaconState, slashing, msg.CurrentTimeMS, seenIndices)
 
 		if result != msg.Expected {
 			return fmt.Errorf("message %d (%s): expected %q but got %q",
@@ -459,8 +461,15 @@ func gossipAttesterSlashingHandler(t *testing.T, root fs.FS, c spectest.TestCase
 func validateAttesterSlashing(
 	s *state.CachingBeaconState,
 	slashing *cltypes.AttesterSlashing,
+	currentTimeMS uint64,
 	seenIndices map[uint64]bool,
 ) string {
+	networkConfig, _ := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	disparityMS := uint64(time.Duration(networkConfig.MaximumGossipClockDisparity).Milliseconds())
+	if slot, ok := gossipCurrentSlot(s, currentTimeMS+disparityMS); ok && s.BeaconConfig().AttesterSlashingsDisabled(slot) {
+		return "ignore"
+	}
+
 	att1 := slashing.Attestation_1
 	att2 := slashing.Attestation_2
 
