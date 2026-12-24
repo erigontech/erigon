@@ -38,3 +38,20 @@ func WebseedTomlGitHubURL(branch, chain string) string {
 func ChainTomlGitHubURL(branch, chain string) string {
 	return fmt.Sprintf("https://raw.githubusercontent.com/erigontech/erigon-snapshot/%s/%s.toml", branch, chain)
 }
+
+// httpStatusError is a non-OK HTTP response. The status code is kept so a
+// caller can tell a file that is absent from one it could not read.
+type httpStatusError struct {
+	url    string
+	code   int
+	status string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("failed to fetch %q: status code %d %s", e.url, e.code, e.status)
+}
+
+// transient reports whether retrying the request could succeed.
+func (e *httpStatusError) transient() bool {
+	return e.code == http.StatusRequestTimeout || e.code == http.StatusTooManyRequests || e.code >= 500
+}

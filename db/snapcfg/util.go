@@ -623,37 +623,68 @@ var EmbeddedWebseeds = map[string][]string{
 
 // Webseeds returns the webseeds of the snapshot branch the manifest comes from.
 func Webseeds(ctx context.Context, chain string) ([]string, bool) {
-	embedded, ok := EmbeddedWebseeds[chain]
 	branch := snapshotGitBranch()
 	if branch == ver.DefaultSnapshotGitBranch { // the embedded list is the default branch's
+		embedded, ok := EmbeddedWebseeds[chain]
 		return embedded, ok
 	}
 	ctx, cancel := context.WithTimeout(ctx, webseedsFetchTimeout)
 	defer cancel()
-	b, err := fetchWebseeds(ctx, branch, chain)
+	named, err := branchWebseeds(ctx, branch, chain)
+	if err != nil {
+		// EmbeddedWebseeds is the default branch's bucket, a different
+		// snapshot generation: pairing it with this branch's preverified
+		// infohashes mismatches every file, so no webseed beats the wrong one.
+		log.Warn("[snapshots] no usable webseed list for the snapshot branch, continuing without one", "branch", branch, "chain", chain, "err", err)
+		return nil, false
+	}
+	return slices.Sorted(maps.Values(named)), true
+}
+
+// branchWebseeds fetches and validates a branch's webseed list, retrying while
+// the failure is one a retry could clear.
+func branchWebseeds(ctx context.Context, branch, chain string) (map[string]string, error) {
+	for attempt := 0; ; attempt++ {
+		b, err := fetchWebseeds(ctx, branch, chain)
+		if err == nil {
+			return parseWebseeds(b)
+		}
+		var status *httpStatusError
+		if attempt+1 >= webseedsFetchAttempts || !errors.As(err, &status) || !status.transient() {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(err, ctx.Err())
+		case <-time.After(webseedsRetryDelay << attempt):
+		}
+	}
+}
+
+func parseWebseeds(b []byte) (map[string]string, error) {
 	var named map[string]string
-	if err == nil {
-		err = toml.Unmarshal(b, &named)
+	if err := toml.Unmarshal(b, &named); err != nil {
+		return nil, err
 	}
-	if err == nil && len(named) == 0 {
-		err = errors.New("the file lists no webseeds")
+	if len(named) == 0 {
+		return nil, errors.New("the file lists no webseeds")
 	}
-	if err == nil {
-		err = validWebseeds(named)
+	if err := validWebseeds(named); err != nil {
+		return nil, err
 	}
-	if err == nil {
-		return slices.Sorted(maps.Values(named)), true
-	}
-	log.Warn("[snapshots] cannot use the webseed list of the snapshot branch", "branch", branch, "chain", chain, "err", err, "embedded", embedded)
-	return embedded, ok
+	return named, nil
 }
 
 var fetchWebseeds = func(ctx context.Context, branch, chain string) ([]byte, error) {
 	return fetchSnapshotFile(ctx, WebseedTomlGitHubURL(branch, chain), false)
 }
 
-// webseedsFetchTimeout bounds the fetch: it runs on every startup, even when preverified.toml makes the manifest fetch unnecessary.
-const webseedsFetchTimeout = 10 * time.Second
+// webseedsFetchTimeout bounds the fetch and its retries: they run on every startup, even when preverified.toml makes the manifest fetch unnecessary.
+const (
+	webseedsFetchTimeout  = 20 * time.Second
+	webseedsFetchAttempts = 3
+	webseedsRetryDelay    = 250 * time.Millisecond
+)
 
 func validWebseeds(named map[string]string) error {
 	for _, w := range named {
@@ -873,7 +904,7 @@ func fetchSnapshotFile(ctx context.Context, url string, cloudflare bool) ([]byte
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to fetch %q: status code %d %s", url, resp.StatusCode, resp.Status)
+		return nil, &httpStatusError{url: url, code: resp.StatusCode, status: resp.Status}
 	}
 	res, err := io.ReadAll(resp.Body)
 	if err != nil {
