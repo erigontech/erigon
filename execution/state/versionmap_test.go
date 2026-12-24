@@ -2474,25 +2474,33 @@ func balanceFlag(t *testing.T, vm *VersionMap, addr accounts.Address, txIdx int)
 
 func TestMarkWritesValidatedDoesNotWaitForTheEntryLock(t *testing.T) {
 	t.Parallel()
-	vm := NewVersionMap(nil)
-	addr := accounts.InternAddress(common.HexToAddress("0x10"))
-	ws := flushPath(vm, addr, 3, BalancePath)
-	e := vm.load(addr)
-	e.mu.Lock()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		vm.MarkWritesValidated(ws, nil)
-	}()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		e.mu.Unlock()
-		<-done
-		t.Fatal("the mark waited for the entry lock")
+	for name, stamped := range map[string]bool{"unstamped": false, "stamped": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			vm := NewVersionMap(nil)
+			if stamped {
+				vm.InitStamps(8)
+			}
+			addr := accounts.InternAddress(common.HexToAddress("0x10"))
+			ws := flushPath(vm, addr, 3, BalancePath)
+			e := vm.load(addr)
+			e.mu.Lock()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				vm.MarkWritesValidated(ws, nil)
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				e.mu.Unlock()
+				<-done
+				t.Fatal("the mark waited for the entry lock")
+			}
+			e.mu.Unlock()
+			require.Equal(t, FlagValidated, balanceFlag(t, vm, addr, 3))
+		})
 	}
-	e.mu.Unlock()
-	require.Equal(t, FlagValidated, balanceFlag(t, vm, addr, 3))
 }
 
 func TestMarkWritesValidatedLocksADestructedAccount(t *testing.T) {
@@ -2553,6 +2561,18 @@ func TestMarkWritesValidatedPanicsOnANewerIncarnation(t *testing.T) {
 	vm.FlushWrites(balanceWrite(addr, Version{TxIndex: 3, Incarnation: 1}, 2), false)
 	require.Panics(t, func() { vm.MarkWritesValidated(stale, nil) })
 	require.Equal(t, FlagEstimate, balanceFlag(t, vm, addr, 3))
+}
+
+func TestMarkWritesValidatedPanicClosesStampBracket(t *testing.T) {
+	t.Parallel()
+	vm := NewVersionMap(nil)
+	vm.InitStamps(8)
+	addr := accounts.InternAddress(common.HexToAddress("0x17"))
+	first := balanceWrite(addr, Version{TxIndex: 3}, 1)
+	vm.FlushWrites(first, false)
+	vm.FlushWrites(balanceWrite(addr, Version{TxIndex: 3, Incarnation: 1}, 2), false)
+	require.Panics(t, func() { vm.MarkWritesValidated(first, nil) })
+	require.True(t, vm.QuietBelow(4, vm.WriteSeq()))
 }
 
 func TestMarkWritesMarksAWriteSetMergedBeforeItsFlush(t *testing.T) {
