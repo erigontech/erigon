@@ -174,8 +174,13 @@ func DeriveListRoot(size int, encodeIndex func(int, *bytes.Buffer)) common.Hash 
 
 // sumManyParallel is keccak.SumMany256 with groups of messages spread over cores. A group fills one kernel's lanes,
 // which beats a core per message on hyper-threaded cores, unless that leaves fewer than two groups.
-// The goroutines get copies of msgs and out, so that the caller's arrays stay on its stack.
+// The goroutines get copies of msgs and out, so that the caller's arrays stay on its stack. With one P
+// the goroutines would only run one after another, so one call hashes all messages in lanes.
 func sumManyParallel(msgs [][]byte, out [][32]byte) {
+	if runtime.GOMAXPROCS(0) == 1 {
+		keccak.SumMany256(msgs, out)
+		return
+	}
 	group := keccak.SumManyLanes()
 	if len(msgs) < 2*group {
 		group = 1
