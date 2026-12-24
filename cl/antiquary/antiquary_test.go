@@ -1046,7 +1046,9 @@ func TestCheckPrivateMarkerDropsMarkerWithoutBeaconSegments(t *testing.T) {
 			require.NoError(t, err)
 			if withSegment {
 				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
-				require.ErrorContains(t, CheckPrivateMarker(dirs, archive), "--caplin.blocks-archive")
+				err := CheckPrivateMarker(dirs, archive)
+				require.ErrorContains(t, err, "--caplin.blocks-archive")
+				require.ErrorContains(t, err, "remove "+filepath.Join(dirs.DataDir, "caplin")+", the beacon block segments and their indexes (*-beaconblocks.seg and *-beaconblocks.idx in "+dirs.Snap+")")
 				require.FileExists(t, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
 				return
 			}

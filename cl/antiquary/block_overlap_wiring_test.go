@@ -887,7 +887,9 @@ func deleteLocalCanonicalBody(t *testing.T, a *Antiquary, slot uint64) {
 	}))
 }
 
-const privateResyncAdvice = "remove the caplin folder, beacon block segments, and the marker"
+func privateResyncAdvice(a *Antiquary) string {
+	return "remove " + filepath.Join(a.dirs.DataDir, "caplin") + ", the beacon block segments and their indexes (*-beaconblocks.seg and *-beaconblocks.idx in " + a.dirs.Snap + ")"
+}
 
 func requireRejectedLocalExtension(t *testing.T, a *Antiquary, slot uint64) {
 	t.Helper()
@@ -903,7 +905,7 @@ func requireRejectedLocalExtension(t *testing.T, a *Antiquary, slot uint64) {
 		t.Errorf("compressed %s before rejecting slot %d", failedFile, slot)
 	}
 	files := localRangeFiles(t, a)
-	if err == nil || !strings.Contains(err.Error(), privateResyncAdvice) || !regexp.MustCompile(fmt.Sprintf(`\b%d\b`, slot)).MatchString(err.Error()) {
+	if err == nil || !strings.Contains(err.Error(), privateResyncAdvice(a)) || !regexp.MustCompile(fmt.Sprintf(`\b%d\b`, slot)).MatchString(err.Error()) {
 		t.Errorf("expected slot %d and resync instruction, got %v", slot, err)
 	}
 	require.NoFileExists(t, marker, "rejected extension published nothing")
@@ -1101,7 +1103,7 @@ func TestAntiquateStopsAtBrokenExtensionAfterFirstLocalDump(t *testing.T) {
 			err := a.antiquate()
 			require.Errorf(t, err, "expected an extension failure at %d, got %v", slot, err)
 			require.Regexpf(t, fmt.Sprintf(`\b%d\b`, slot), err.Error(), "extension error at %d", slot)
-			require.ErrorContains(t, err, privateResyncAdvice)
+			require.ErrorContains(t, err, privateResyncAdvice(a))
 			requireLocalRanges(t, a, 20_000, 30_000, before)
 			require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName), "marker after a published range")
 		})
@@ -1232,7 +1234,7 @@ func TestAntiquateRejectsDetachedExtension(t *testing.T) {
 		t.Fatalf("published detached block at slot 30017: tip=%d", restarted.sn.BlocksAvailable())
 	}
 	require.ErrorContains(t, err, "30017")
-	require.ErrorContains(t, err, privateResyncAdvice)
+	require.ErrorContains(t, err, privateResyncAdvice(a))
 }
 
 func TestAntiquatePrunesPublishedRangeBeforeRetry(t *testing.T) {
@@ -1285,7 +1287,7 @@ func TestAntiquateOperationalErrors(t *testing.T) {
 			case "compression":
 				require.ErrorContains(t, err, "compress:")
 			}
-			if strings.Contains(err.Error(), "remove the caplin folder") {
+			if strings.Contains(err.Error(), privateResyncAdvice(a)) {
 				t.Fatalf("operational error advises removal: %v", err)
 			}
 		})

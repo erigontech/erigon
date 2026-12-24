@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -553,7 +552,7 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (er
 				from = rangeTo
 				continue
 			}
-			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w; remove the caplin folder, beacon block segments, and the marker %s, then resync", rangeFrom, rangeTo, err, filepath.Join(s.dirs.Snap, snaptype.PrivateMarkerName))
+			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w; %s", rangeFrom, rangeTo, err, privateResyncSteps(s.dirs))
 		}
 		if err != nil {
 			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w", rangeFrom, rangeTo, err)
