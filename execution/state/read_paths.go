@@ -297,8 +297,12 @@ func wipeFieldRead(s *TransactionState, addr accounts.Address, path AccountPath,
 func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 	_, created := ts.writes.GetCreateContract(addr)
 	_, destructed := ts.writes.GetSelfDestruct(addr)
-	_, recorded := ts.writes.GetAccountValues(addr)
-	return created || destructed || recorded
+	vw, recorded := ts.writes.GetAccountValues(addr)
+	// R9 refinement, read-once stability (cell_store_rules.md): a pending relative-balance delta
+	// writes an AccountValues record but is not a lifecycle change, so it must not disable the
+	// committed-read read-once shortcut (a create or destruct sets its own flag, so those still count).
+	relativeOnly := recorded && !vw.Val.IsNil() && vw.Val.balanceType != BalanceAbsolute
+	return created || destructed || (recorded && !relativeOnly)
 }
 
 // ReusesCallee reports whether a frame may reuse the lookups of its earlier CALL to addr: nothing tracks or
@@ -962,11 +966,36 @@ func rmBalance(r *readPathResult) uint256.Int   { return r.mapBalanceVal }
 func acBalance(a *accounts.Account) uint256.Int { return a.Balance }
 
 // readBalance returns the address's balance using the version-aware read pipeline, with the
-// storage-read fallback.
+// storage-read fallback, resolving any relative deltas recorded on the account record onto the
+// read base (the original balance). readFloorRecord skips relative records, so base is the real
+// floor's balance; the deltas are summed here (see RelativeBalanceDelta).
 func readBalance(s *TransactionState, addr accounts.Address) (uint256.Int, ReadSource, Version, error) {
 	_, ownBalance := s.writes.GetBalance(addr)
-	return readFieldCore(s, addr, BalancePath, &s.reads.balance, false, false, !ownBalance,
+	base, src, ver, err := readFieldCore(s, addr, BalancePath, &s.reads.balance, false, false, !ownBalance,
 		wsBalance, rmBalance, acBalance, uint256.Int{}, uint256.Int{})
+	if err != nil {
+		return base, src, ver, err
+	}
+	return resolveRelativeBalance(s, addr, base, ver.TxIndex), src, ver, nil
+}
+
+// resolveRelativeBalance adds the account's relative balance deltas onto base. Delta vs absolute
+// is irrelevant to validation: this records an ordinary balance dependency on the contributing
+// records (recordDep) and pauses on an in-flight one, exactly like any read. A value read observes
+// the account, so it latches it absolute (relative XOR absolute). With no relative delta recorded
+// it returns base unchanged — the only state until the relative producer is wired.
+func resolveRelativeBalance(s *TransactionState, addr accounts.Address, base uint256.Int, baseFloor int) uint256.Int {
+	credit, debit, dep, inFlight, ok := s.blockState.RelativeBalanceDelta(addr, s.txIndex, baseFloor)
+	if !ok {
+		return base
+	}
+	s.recordDep(dep)
+	if inFlight {
+		return base
+	}
+	out, _ := ResolveRelativeBalance(base, credit, true)
+	out, _ = ResolveRelativeBalance(out, debit, false)
+	return out
 }
 
 // refreshBalance is the in-memory-only variant: returns currentBalance on miss and does not

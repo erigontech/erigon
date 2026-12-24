@@ -62,14 +62,6 @@ func getAddress(i int) accounts.Address {
 	return accounts.InternAddress(addr)
 }
 
-// avRecord builds an accountValues record from an account, for tests that seed
-// ValuesPath writes directly.
-func avRecord(a *accounts.Account) accountValues {
-	var av accountValues
-	av.setAccount(accounts.ZeroAddress, a)
-	return av
-}
-
 // writeFor dispatches a typed Write by path so the path-parameterized tests
 // keep driving the VersionMap through one call shape after the generic
 // Write(data any) primitive was removed.
@@ -174,7 +166,7 @@ func TestFlushMVWrite(t *testing.T) {
 		ws := &WriteSet{}
 		ws.SetAccountValues(addr, &VersionedWrite[accountValues]{
 			WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: ver},
-			Val:         avRecord(valueFor(ValuesPath, ver.TxIndex, int(ver.Incarnation)).(*accounts.Account)),
+			Val:         avRecord(valueFor(ValuesPath, ver.TxIndex, int(ver.Incarnation)).(*accounts.Account), BalanceAbsolute),
 		})
 		mvh.FlushWrites(ws, true)
 	}
@@ -1409,7 +1401,7 @@ func TestAbsentConclusionThenCreatorFlushAborts(t *testing.T) {
 	ws := &WriteSet{}
 	ws.SetAccountValues(addr, &VersionedWrite[accountValues]{
 		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0}},
-		Val:         avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash}),
+		Val:         avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash}, BalanceAbsolute),
 	})
 	ws.SetNonce(addr, &VersionedWrite[uint64]{
 		WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: Version{TxIndex: 0}},
@@ -2283,13 +2275,13 @@ func TestOneValuePerVersion_AddressCellIgnoresRoot(t *testing.T) {
 
 	published := newWriteSet(&VersionedWrite[accountValues]{
 		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Key: accounts.NilKey, Version: ver},
-		Val:         avRecord(&accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash, Root: empty.RootHash}),
+		Val:         avRecord(&accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash, Root: empty.RootHash}, BalanceAbsolute),
 	})
 	vm.FlushWrites(published, false)
 
 	zeroRoot := newWriteSet(&VersionedWrite[accountValues]{
 		WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Key: accounts.NilKey, Version: ver},
-		Val:         avRecord(&accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash}),
+		Val:         avRecord(&accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.EmptyCodeHash}, BalanceAbsolute),
 	})
 	require.NotPanics(t, func() { vm.MarkWritesComplete(zeroRoot) })
 }

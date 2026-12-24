@@ -103,6 +103,15 @@ by a write-side test.
   materialized record. It lands in the balance-delta stack, `mh/balance-delta-pr2-build`, and
   is independent of the already-completed `fromRecord` → `recordOverride` consolidation.)
 
+  **R9 refinement — a relative record is not a lifecycle change (read-once stability).** A
+  committed-storage read returns its *recorded* read (R5 read-once) rather than re-resolve, except
+  when the account's lifecycle changed in-tx (create/destruct): re-resolving would re-record a
+  version a concurrent writer may have diverged, which R7 (version-only) then validates against
+  itself, masking the divergence. A *relative* balance cell writes a `ValuesPath` record but changes
+  no storage-visible state, so it is **not** a lifecycle change and must not force re-resolution. The
+  `wroteAccountLifecycle` gate therefore excludes a pure relative-delta record (balanceType ≠
+  absolute); `TestWroteAccountLifecycle_RelativeDeltaIsNotLifecycle` pins it.
+
 ## Why this removes the leaks
 
 `fromRecord` existed only because an in-block *created* account stamps `account` at

@@ -16,8 +16,11 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// Balance and nonce come from the finalized key-set, so the view neither waits for
-// the version-map entry lock nor yields a differing cell at txIdx.
+// Balance and nonce are resolved from the version-map floor at txIdx+1 — the write-set
+// value was produced during speculation and may be stale, so the floor is authoritative
+// (here the floor cell, 1, differs from the stale write-set value, 250, and the floor
+// wins). The resolve is lock-free: it descends the cellStore's immutable snapshot and
+// never takes the entry mutex, so it completes even while the entry's write lock is held.
 func TestVersionMapWriteView_BalanceNonceSkipEntryLock(t *testing.T) {
 	t.Parallel()
 	const txIdx = 4
@@ -54,8 +57,8 @@ func TestVersionMapWriteView_BalanceNonceSkipEntryLock(t *testing.T) {
 		t.Fatal("balance/nonce iteration waited for the entry lock")
 	}
 	e.mu.Unlock()
-	require.Equal(t, *uint256.NewInt(250), bal)
-	require.Equal(t, uint64(9), nonce)
+	require.Equal(t, *uint256.NewInt(1), bal, "balance must resolve to the version-map floor, not the stale write-set value")
+	require.Equal(t, uint64(1), nonce, "nonce must resolve to the version-map floor, not the stale write-set value")
 }
 
 // TestVersionMapWriteView_FallsBackToKeySetOnMapMiss proves the wrapper is
@@ -268,7 +271,7 @@ func TestWithoutVanished_CreatedAndDestroyedInTx(t *testing.T) {
 	// Before EIP-161 an earlier tx can leave an empty account that only its ValuesPath cell records.
 	empty := NewVersionMap(nil)
 	w = &WriteSet{}
-	w.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0}}, Val: avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash})})
+	w.SetAccountValues(addr, &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: addr, Path: ValuesPath, Version: Version{TxIndex: 0}}, Val: avRecord(&accounts.Account{CodeHash: accounts.EmptyCodeHash}, BalanceAbsolute)})
 	empty.FlushWrites(w, true)
 	require.True(t, removed(run(t, &minimalStateReader{}, empty)), "an earlier tx of the block left an empty account")
 }

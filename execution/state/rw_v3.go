@@ -168,7 +168,10 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 		// accountValues cell, so all three share its presence check.
 		if writes.hasPath(ValuesPath) {
 			for a, vw := range writes.AccountValues() {
-				if !vw.Val.IsNil() {
+				// A relative balance record carries only a delta in a synthetic account; its
+				// incarnation is meaningless. Balance itself comes from BalancePath, resolved at
+				// the in-order apply — never from the record.
+				if !vw.Val.IsNil() && vw.Val.balanceType == BalanceAbsolute {
 					group.ensure(a).incarnation = g.Some(vw.Val.incarnation)
 				}
 			}
@@ -691,7 +694,7 @@ func (rs *StateV3) NotifyAccumulator(accumulator *shards.Accumulator, roTx kv.Te
 		// Balance and nonce writes only name the account: range the keys, not the resolved values.
 		keys := writes
 		if v, ok := writes.(*versionMapWriteView); ok {
-			keys = v.keys
+			keys = v.writeSet
 		}
 		for addr, write := range writes.Codes() {
 			acc, err := loadAccountOrReportRemoval(addr)

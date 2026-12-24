@@ -173,6 +173,36 @@ func TestEIP8246_VersionedAccount_LaterBalanceWriteDoesNotSkipReconstruction(t *
 	require.Equal(t, *uint256.NewInt(2), bal, "reader must see the latest funded balance of the preserved account")
 }
 
+// A relative credit is a unilateral, value-free write (R9): it records the recipient's
+// existence but never its balance. A destruct-preserved account's value lives in the
+// reconstruction (eip8246PreservedAccount reads balance/nonce/codeHash), so crediting it
+// is a genuine value dependency — it must stay absolute, not masquerade as a relative
+// credit that silently carries those field reads.
+func TestEIP8246_RelativeCreditToPreservedAccountIsValueFree(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(common.HexToAddress("0x8246C"))
+	sender := accounts.InternAddress(common.HexToAddress("0x5e11"))
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(7)
+	vm := NewVersionMap(nil)
+	vm.WriteAccountValues(addr, Version{TxIndex: 0}, &account, true)
+	vm.WriteBalance(addr, Version{TxIndex: 0}, account.Balance, true)
+	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
+	vm.WriteBalance(addr, Version{TxIndex: 1}, account.Balance, true)
+
+	ts := NewWithVersionMap(&minimalStateReader{}, vm)
+	t.Cleanup(ts.Close)
+	ts.WithTxContext(1, 2)
+	ts.EnableRelativeCredits(sender, accounts.NilAddress, accounts.NilAddress)
+
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(3), tracing.BalanceChangeTransfer))
+
+	relative := hasRelativeCredit(&ts.writes, addr)
+	_, balRead := ts.reads.GetBalance(addr)
+	require.False(t, relative && balRead,
+		"a relative credit must not record a recipient balance read: the preserved value is a genuine dependency, so the credit stays absolute rather than relative-with-a-read")
+}
+
 // EIP-8246: the whole-account versionedStateReader — used by calcFees to read the
 // coinbase / burnt fee recipient on the state-root composition path — must not drop
 // a self-destruct-preserved balance. IsNetAbsent is fork-agnostic and reports a
