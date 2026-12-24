@@ -146,6 +146,11 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 
 // Antiquate is the function that starts transactions seeding and shit, very cool but very shit too as a name.
 func (s *Antiquary) Loop() error {
+	if !s.blocks && !s.snapgen {
+		if private, err := hasPrivateMarker(s.dirs); err != nil || !private {
+			return err
+		}
+	}
 	// Skip if we don't support backfilling for the current network
 	if !clparams.SupportBackfilling(s.cfg.DepositNetworkID) {
 		return nil

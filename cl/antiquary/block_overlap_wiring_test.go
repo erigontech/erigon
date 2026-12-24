@@ -1557,6 +1557,44 @@ func TestArchiveLoopWaitsForBackfillWithSnapgenOff(t *testing.T) {
 	}
 }
 
+func TestPrunedLoopReturnsAtOnceWithoutSnapgenOrMarker(t *testing.T) {
+	for _, badMarker := range []bool{false, true} {
+		isolatedFreezeCase(t, fmt.Sprintf("bad_marker_%t", badMarker), func(t *testing.T) {
+			previous := localRangeNode(t, true, localRangeSlots(0, 25_000, 499), common.Hash{}, 40_000)
+			dumpLocalRange(t, previous, 0, 10_000)
+			previous.sn.Close()
+			idx := strings.TrimSuffix(snaptype.BeaconBlocks.FileInfo(previous.dirs.Snap, 0, 10_000).Path, ".seg") + ".idx"
+			require.NoError(t, dir.RemoveFile(idx))
+			marker := filepath.Join(previous.dirs.Snap, snaptype.PrivateMarkerName)
+			if badMarker {
+				require.NoError(t, os.Mkdir(marker, 0o700))
+			}
+			a := newFreezeLoop(t, previous.dirs, previous.mainDB, &recordingDownloader{}, false, false)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				a.ctx = ctx
+				done := make(chan error, 1)
+				go func() { done <- a.Loop() }()
+				synctest.Wait()
+				assert.NoFileExists(t, idx, "Loop built a missing index")
+				select {
+				case err := <-done:
+					if badMarker {
+						require.ErrorContains(t, err, marker)
+					} else {
+						require.NoError(t, err)
+					}
+				default:
+					t.Error("Loop kept running")
+					cancel()
+					<-done
+				}
+			})
+		})
+	}
+}
+
 func TestAntiquateResumesAfterFailedIndexBuild(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 72_000, 500), common.Hash{1}, 90_000)
 	idx := strings.TrimSuffix(snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 20_000, 30_000).Path, ".seg") + ".idx"
