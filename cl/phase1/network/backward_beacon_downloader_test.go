@@ -3483,12 +3483,8 @@ func TestBackwardBeaconDownloaderDownloadsAgainABlockWhoseBodyWasPruned(t *testi
 		block.Block.Body.ExecutionPayload.BlockHash = hash(byte(0x10 + i))
 	}
 	linkBeaconBlocks(t, blocks...)
-	roots := make([]common.Hash, len(blocks))
-	for i, block := range blocks {
-		root, err := block.Block.HashSSZ()
-		require.NoError(t, err)
-		roots[i] = root
-	}
+	topRoot, err := blocks[2].Block.HashSSZ()
+	require.NoError(t, err)
 
 	for _, tt := range []struct {
 		name         string
@@ -3497,12 +3493,11 @@ func TestBackwardBeaconDownloaderDownloadsAgainABlockWhoseBodyWasPruned(t *testi
 		wantProgress uint64
 	}{
 		{name: "stored bodies are skipped", wantExpected: blocks[0].Block.ParentRoot, wantProgress: 99},
-		{name: "skip stops at the first pruned body", pruneTo: 101, wantExpected: roots[0], wantProgress: 100},
-		{name: "a pruned top body is downloaded", pruneTo: 103, wantExpected: roots[2], wantProgress: 102},
+		{name: "skip stops at the first pruned body", pruneTo: 101, wantExpected: blocks[1].Block.ParentRoot, wantProgress: 100},
+		{name: "a pruned top body is downloaded", pruneTo: 103, wantExpected: topRoot, wantProgress: 102},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-			t.Cleanup(db.Close)
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				for _, block := range blocks {
 					if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
@@ -3514,7 +3509,7 @@ func TestBackwardBeaconDownloaderDownloadsAgainABlockWhoseBodyWasPruned(t *testi
 			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 			engine.EXPECT().SupportInsertion().Return(true).AnyTimes()
 			engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(1_000)).AnyTimes()
-			downloader := &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: roots[2], beaconCfg: &clparams.MainnetBeaconConfig, db: db, engine: engine}
+			downloader := &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: topRoot, beaconCfg: &clparams.MainnetBeaconConfig, db: db, engine: engine}
 			downloader.slotToDownload.Store(blocks[2].Block.Slot)
 
 			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
@@ -3536,12 +3531,8 @@ func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.
 		blocks[i].Block.Body.ExecutionPayload.BlockHash = hash(byte(0x30 + i))
 	}
 	linkBeaconBlocks(t, blocks...)
-	roots := make([]common.Hash, len(blocks))
-	for i, block := range blocks {
-		root, err := block.Block.HashSSZ()
-		require.NoError(t, err)
-		roots[i] = root
-	}
+	topRoot, err := blocks[2].Block.HashSSZ()
+	require.NoError(t, err)
 	encodedTop, err := blocks[2].EncodeSSZ(nil)
 	require.NoError(t, err)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3555,7 +3546,6 @@ func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.
 	defer server.Close()
 
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	t.Cleanup(db.Close)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		for _, block := range blocks {
 			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
@@ -3569,7 +3559,7 @@ func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.
 	engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(1_000)).AnyTimes()
 	downloader := &BackwardBeaconDownloader{
 		ctx:             t.Context(),
-		expectedRoot:    roots[2],
+		expectedRoot:    topRoot,
 		httpFallbackURL: server.URL,
 		beaconCfg:       &cfg,
 		db:              db,
@@ -3587,15 +3577,15 @@ func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.
 	})
 
 	require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
-	require.Equal(t, roots[2], downloader.expectedRoot)
+	require.Equal(t, common.Hash(topRoot), downloader.expectedRoot)
 	require.NoError(t, downloader.RequestMore(t.Context()))
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(102, roots[2]))
+		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(102, topRoot))
 		require.NoError(t, err)
 		require.NotEmpty(t, body, "the downloaded block must restore its body")
 		return nil
 	}))
-	require.Equal(t, roots[1], downloader.expectedRoot, "the next pruned parent must be downloaded too")
+	require.Equal(t, blocks[2].Block.ParentRoot, downloader.expectedRoot, "the next pruned parent must be downloaded too")
 	require.Equal(t, uint64(101), downloader.Progress())
 }
 
@@ -3607,8 +3597,7 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 		block.Block.Body.ExecutionPayload.BlockHash = hash(byte(0x40 + i))
 	}
 	linkBeaconBlocks(t, blocks...)
-	frozenRoot, err := blocks[0].Block.HashSSZ()
-	require.NoError(t, err)
+	frozenRoot := blocks[1].Block.ParentRoot
 	topRoot, err := blocks[1].Block.HashSSZ()
 	require.NoError(t, err)
 
@@ -3621,7 +3610,6 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-			t.Cleanup(db.Close)
 			var frozenBody []byte
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 				for _, block := range blocks {
@@ -3661,7 +3649,7 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 			downloader.slotToDownload.Store(segmentEnd)
 
 			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
-			require.Equal(t, common.Hash(frozenRoot), downloader.expectedRoot)
+			require.Equal(t, frozenRoot, downloader.expectedRoot)
 			require.Equal(t, uint64(segmentEnd-1), downloader.Progress())
 		})
 	}
