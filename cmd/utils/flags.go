@@ -2538,14 +2538,9 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			// Unfortunately we don't take webseed URL here in the native format.
 			webseedsList = common.CliString2Array(ctx.String(WebSeedsFlag.Name))
 		} else {
-			// A webseed only makes fetching faster — the files are addressed
-			// by infohash and come from peers without one — so this is never
-			// a reason not to start.
-			known, err := snapcfg.Webseeds(nodeCtx, chain)
-			if err != nil {
-				logger.Warn("[snapshots] no webseeds; downloading from peers only, which is slower", "err", err)
+			if known, ok := snapcfg.Webseeds(nodeCtx, chain); ok {
+				webseedsList = append(webseedsList, known...)
 			}
-			webseedsList = append(webseedsList, known...)
 		}
 		cfg.TorrentTrackerPort = ctx.Int(TorrentTrackerPortFlag.Name)
 		downloaderCfg, err = downloadercfg.New(

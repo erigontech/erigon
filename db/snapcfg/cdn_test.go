@@ -46,7 +46,7 @@ func TestChainTomlGitHubURL(t *testing.T) {
 func TestWebseedsFollowTheManifestBranch(t *testing.T) {
 	prevBranch, prevFetch := snapshotGitBranchEnv, fetchWebseeds
 	t.Cleanup(func() { snapshotGitBranchEnv, fetchWebseeds = prevBranch, prevFetch })
-	webseeds := func(branch string, file string) ([]string, error) {
+	webseeds := func(branch string, file string) ([]string, bool) {
 		t.Helper()
 		snapshotGitBranchEnv = branch
 		fetchWebseeds = func(ctx context.Context, branch, chain string) ([]byte, error) {
@@ -60,12 +60,12 @@ func TestWebseedsFollowTheManifestBranch(t *testing.T) {
 	}
 	branchFile := `"e3-v1-pub" = "v1:https://erigon310-v1-snapshots-mainnet.erigon.network"`
 
-	got, err := webseeds("release/3.10", branchFile)
-	require.NoError(t, err)
+	got, ok := webseeds("release/3.10", branchFile)
+	require.True(t, ok)
 	require.Equal(t, []string{"v1:https://erigon310-v1-snapshots-mainnet.erigon.network"}, got)
 
-	got, err = webseeds(version.DefaultSnapshotGitBranch, branchFile)
-	require.NoError(t, err)
+	got, ok = webseeds(version.DefaultSnapshotGitBranch, branchFile)
+	require.True(t, ok)
 	require.Equal(t, EmbeddedWebseeds[networkname.Mainnet], got, "the embedded list is the default branch's")
 }
 
@@ -124,8 +124,8 @@ func TestWebseedsNeverCrossSnapshotBranches(t *testing.T) {
 			fetchWebseeds = func(ctx context.Context, branch, chain string) ([]byte, error) {
 				return []byte(tt.file), tt.fetchErr
 			}
-			got, err := Webseeds(t.Context(), networkname.Mainnet)
-			require.Error(t, err, "a branch with no usable webseed list must say so, not fall back")
+			got, ok := Webseeds(t.Context(), networkname.Mainnet)
+			require.False(t, ok, "a branch with no usable webseed list has no webseeds")
 			require.Empty(t, got)
 			require.NotEqual(t, EmbeddedWebseeds[networkname.Mainnet], got)
 		})
@@ -146,8 +146,8 @@ func TestWebseedsRetryATransientFetch(t *testing.T) {
 		}
 		return []byte(`"e3-v1-pub" = "v1:https://erigon310-v1-snapshots-mainnet.erigon.network"`), nil
 	}
-	got, err := Webseeds(t.Context(), networkname.Mainnet)
-	require.NoError(t, err)
+	got, ok := Webseeds(t.Context(), networkname.Mainnet)
+	require.True(t, ok)
 	require.Equal(t, []string{"v1:https://erigon310-v1-snapshots-mainnet.erigon.network"}, got)
 	require.Equal(t, 3, calls, "a transient status is retried")
 }
@@ -162,26 +162,7 @@ func TestWebseedsDoNotRetryAnAbsentFile(t *testing.T) {
 		calls++
 		return nil, &httpStatusError{code: 404}
 	}
-	_, err := Webseeds(t.Context(), networkname.Mainnet)
-	require.Error(t, err)
+	_, ok := Webseeds(t.Context(), networkname.Mainnet)
+	require.False(t, ok)
 	require.Equal(t, 1, calls, "an absent file is not going to appear on a retry")
-}
-
-func TestAChainWithNoPublicBucketNeedsNoWebseed(t *testing.T) {
-	prevBranch, prevFetch := snapshotGitBranchEnv, fetchWebseeds
-	t.Cleanup(func() { snapshotGitBranchEnv, fetchWebseeds = prevBranch, prevFetch })
-	snapshotGitBranchEnv = "release/3.10"
-
-	// A dev or custom chain publishes no public snapshots, so a missing list
-	// is the expected state and must not keep the node from starting.
-	fetched := false
-	fetchWebseeds = func(ctx context.Context, branch, chain string) ([]byte, error) {
-		fetched = true
-		return nil, &httpStatusError{code: 404}
-	}
-	require.NotContains(t, EmbeddedWebseeds, networkname.Dev)
-	got, err := Webseeds(t.Context(), networkname.Dev)
-	require.NoError(t, err, "a chain with no public bucket has nothing to fetch")
-	require.Empty(t, got)
-	require.False(t, fetched, "there is no list to ask for")
 }

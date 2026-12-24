@@ -117,9 +117,6 @@ type Downloader struct {
 	publicSocket   SwarmSocket
 	torrentStorage storage.ClientImplCloser
 
-	// Webseeds that have proven they serve a different snapshot generation.
-	webseedTrust webseedTrust
-
 	// sweepOrphansEvery paces the running-node orphan sidecar sweep.
 	// Zero means defaultSweepOrphansEvery.
 	sweepOrphansEvery time.Duration
@@ -2293,10 +2290,6 @@ func (d *Downloader) fetchMetainfoFromWebseeds(ctx context.Context, name string,
 	err = errors.New("no webseed urls")
 	var buf bytes.Buffer
 	for base := range d.webSeedUrlStrs() {
-		if d.webseedTrust.disqualified(base) {
-			err = fmt.Errorf("webseed %q serves another snapshot generation", base)
-			continue
-		}
 		buf.Reset()
 		var got metainfo.MetaInfo
 		var w io.Writer = &buf
@@ -2308,21 +2301,13 @@ func (d *Downloader) fetchMetainfoFromWebseeds(ctx context.Context, name string,
 		}
 		actualIh := got.HashInfoBytes()
 		if actualIh != ih {
-			err = fmt.Errorf("webseed %q: infohash mismatch for %q: wanted %v, got %v", base, name, ih, actualIh)
-			if d.webseedTrust.mismatch(base) {
-				d.log(log.LvlWarn, "webseed serves another snapshot generation, no longer asking it",
-					"webseed", base,
-					"mismatches", webseedMismatchesBeforeDisqualified)
-			} else {
-				d.log(log.LvlWarn, "webseed infohash mismatch",
-					"expected", ih,
-					"actual", actualIh,
-					"name", name,
-					"webseed", base)
-			}
+			d.log(log.LvlWarn, "webseed infohash mismatch",
+				"expected", ih,
+				"actual", got.HashInfoBytes(),
+				"name", name,
+				"webseed", base)
 			continue
 		}
-		d.webseedTrust.match(base)
 		return &got, nil
 	}
 	err = fmt.Errorf("all webseed urls failed. last error: %w", err)
