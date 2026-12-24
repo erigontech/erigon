@@ -26,29 +26,17 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
-func TestPrivateMarkerRoundTrip(t *testing.T) {
+func TestHasPrivateMarker(t *testing.T) {
 	snapDir := t.TempDir()
-	marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
 
 	present, err := snaptype.HasPrivateMarker(snapDir)
 	require.NoError(t, err)
 	require.False(t, present)
 
-	created, err := snaptype.WritePrivateMarker(snapDir)
-	require.NoError(t, err)
-	require.True(t, created)
-	content, err := os.ReadFile(marker)
-	require.NoError(t, err)
-	require.Equal(t, "private\n", string(content))
-	require.NoFileExists(t, marker+".tmp")
-
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, snaptype.PrivateMarkerName), []byte("private\n"), 0o600))
 	present, err = snaptype.HasPrivateMarker(snapDir)
 	require.NoError(t, err)
 	require.True(t, present)
-
-	created, err = snaptype.WritePrivateMarker(snapDir)
-	require.NoError(t, err)
-	require.False(t, created)
 }
 
 func TestPrivateMarkerThatCannotBeReadIsAnError(t *testing.T) {
@@ -64,9 +52,6 @@ func TestPrivateMarkerThatCannotBeReadIsAnError(t *testing.T) {
 			present, err := snaptype.HasPrivateMarker(snapDir)
 			require.ErrorContains(t, err, marker)
 			require.False(t, present)
-			created, err := snaptype.WritePrivateMarker(snapDir)
-			require.ErrorContains(t, err, marker)
-			require.False(t, created)
 		})
 	}
 }
