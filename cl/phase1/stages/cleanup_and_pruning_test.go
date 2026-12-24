@@ -348,19 +348,22 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		head      uint64
+		stored    bool
 		sidecars  clparams.CaplinFloor
 		disabled  bool
 		unopened  bool
 		wantFloor uint64
 		wantFirst uint64
 	}{
-		{name: "minimal", head: 160_000, wantFloor: 28_928, wantFirst: 2 * limit},
-		{name: "minimal on restart", head: 160_000, unopened: true, wantFloor: 28_928, wantFirst: 2 * limit},
-		{name: "distance", head: 160_000, sidecars: clparams.CaplinFloor{Slot: 150_000}, wantFloor: 10_000, wantFirst: limit},
-		{name: "distance past tip", head: 1_000_000, sidecars: clparams.CaplinFloor{Slot: 300_000}, wantFloor: 700_000, wantFirst: 3 * limit},
-		{name: "keep-all", head: 160_000, sidecars: clparams.CaplinFloor{Archive: true}},
-		{name: "blobs-no-pruning", head: 160_000, disabled: true},
-		{name: "from slot", head: 160_000, sidecars: clparams.CaplinFloor{Archive: true, Slot: 15_000}, wantFloor: 15_000, wantFirst: limit},
+		{name: "minimal", head: 160_000, stored: true, wantFloor: 28_928, wantFirst: 2 * limit},
+		{name: "minimal on restart", head: 160_000, stored: true, unopened: true, wantFloor: 28_928, wantFirst: 2 * limit},
+		{name: "minimal without a stored regime", head: 160_000, wantFloor: 28_928},
+		{name: "distance", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Slot: 150_000}, wantFloor: 10_000, wantFirst: limit},
+		{name: "distance past tip", head: 1_000_000, stored: true, sidecars: clparams.CaplinFloor{Slot: 300_000}, wantFloor: 700_000, wantFirst: 3 * limit},
+		{name: "keep-all", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Archive: true}},
+		{name: "blobs-no-pruning", head: 160_000, stored: true, disabled: true},
+		{name: "from slot", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Archive: true, Slot: 15_000}, wantFloor: 15_000, wantFirst: limit},
+		{name: "from slot without a stored regime", head: 160_000, sidecars: clparams.CaplinFloor{Archive: true, Slot: 15_000}, wantFloor: 15_000, wantFirst: limit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
@@ -391,7 +394,7 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 				blobStore:    blobStore,
 				peerDas:      peerDas,
 				antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, retention.Blocks, tc.sidecars.Archive, false, nil),
-				caplinConfig: clparams.CaplinConfig{Retention: retention, BlobPruningDisabled: tc.disabled},
+				caplinConfig: clparams.CaplinConfig{Retention: retention, RetentionStored: tc.stored, BlobPruningDisabled: tc.disabled},
 			}
 			require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
 			for from := uint64(0); from < end; from += limit {

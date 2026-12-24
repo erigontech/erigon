@@ -45,7 +45,7 @@ Caplin saves changes that keep less history. Erigon refuses to start if the new 
 * You cannot combine any `--caplin.prune.*` flag with `--caplin.blocks-archive`, `--caplin.states-archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.columns-keep-slots` or `--caplin.blobs-immediate-backfill`. You can still use `--caplin.blobs-no-pruning`. With `--caplin.use-engine-api`, Caplin ignores the prune flags.
 * Erigon refuses to start if a nonzero `--caplin.columns-keep-slots` is below the stored `--caplin.prune.sidecars` distance.
 
-With any blob retention floor, Caplin removes blob snapshot files entirely below that floor but always keeps the newest file. With `--caplin.prune.sidecars=keep-all` or `--caplin.blobs-no-pruning`, Caplin keeps every blob snapshot file.
+Caplin prunes blob snapshots only if it has a stored retention setting or `--caplin.blobs-archive-from-slot` is above 0. It removes files entirely below the blob retention floor but always keeps the newest file. With `--caplin.prune.sidecars=keep-all` or `--caplin.blobs-no-pruning`, Caplin keeps every blob snapshot file.
 
 The older retention flags still work and print a warning. Erigon will remove them in the next release.
 
