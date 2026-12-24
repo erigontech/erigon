@@ -240,7 +240,7 @@ func (n *Node) ResolveHostname(ctx context.Context, lookup func(ctx context.Cont
 	var ip4, ip6 netip.Addr
 	for _, ip := range ips {
 		ip = ip.Unmap()
-		if ip.IsUnspecified() {
+		if ip.IsUnspecified() || ip.IsMulticast() {
 			continue
 		}
 		if ip.Is4() && !ip4.IsValid() {
