@@ -39,7 +39,9 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 )
 
-const leakFinalizedEpoch = 254
+func leakFinalizedEpoch(st *state.CachingBeaconState) uint64 {
+	return state.PreviousEpoch(st) - st.BeaconConfig().MinEpochsToInactivityPenalty - 1
+}
 
 type phase0Validator struct {
 	eligible, source, target, head bool
@@ -145,6 +147,7 @@ func postAttestationRewards(t *testing.T, h *ApiHandler, epoch uint64) *httptest
 func TestAttestationRewardsPhase0(t *testing.T) {
 	_, _, postState := tests.GetPhase0Random()
 	finalized := postState.FinalizedCheckpoint().Epoch
+	leakFinalized := leakFinalizedEpoch(postState)
 	cfg := postState.BeaconConfig()
 
 	for _, tc := range []struct {
@@ -153,9 +156,9 @@ func TestAttestationRewardsPhase0(t *testing.T) {
 		endFinalized   uint64
 		leak           bool
 	}{
-		{name: "leak", startFinalized: finalized, endFinalized: leakFinalizedEpoch, leak: true},
-		{name: "epoch end stops the leak", startFinalized: leakFinalizedEpoch, endFinalized: finalized},
-		{name: "finality delay at the limit", startFinalized: leakFinalizedEpoch, endFinalized: state.PreviousEpoch(postState) - cfg.MinEpochsToInactivityPenalty},
+		{name: "leak", startFinalized: finalized, endFinalized: leakFinalized, leak: true},
+		{name: "epoch end stops the leak", startFinalized: leakFinalized, endFinalized: finalized},
+		{name: "finality delay at the limit", startFinalized: leakFinalized, endFinalized: leakFinalized + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := phase0Transition(t, tc.endFinalized)
@@ -295,6 +298,7 @@ func requireAttestationRewards(t *testing.T, w *httptest.ResponseRecorder, want 
 func TestAttestationRewardsAltair(t *testing.T) {
 	_, _, postState := tests.GetElectraRandom()
 	finalized := postState.FinalizedCheckpoint().Epoch
+	leakFinalized := leakFinalizedEpoch(postState)
 	previousParticipation := replayedPreviousParticipation(t)
 
 	for _, tc := range []struct {
@@ -302,8 +306,8 @@ func TestAttestationRewardsAltair(t *testing.T) {
 		startFinalized uint64
 		endFinalized   uint64
 	}{
-		{name: "epoch end stops the leak", startFinalized: leakFinalizedEpoch, endFinalized: finalized},
-		{name: "epoch end starts the leak", startFinalized: finalized, endFinalized: leakFinalizedEpoch},
+		{name: "epoch end stops the leak", startFinalized: leakFinalized, endFinalized: finalized},
+		{name: "epoch end starts the leak", startFinalized: finalized, endFinalized: leakFinalized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, st := tests.GetElectraRandom()
@@ -335,9 +339,10 @@ func TestAttestationRewardsAltairForkChoice(t *testing.T) {
 			require.NoError(t, err)
 			fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
 			previousEpoch := state.PreviousEpoch(st)
-			st.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: leakFinalizedEpoch})
-			st.SetPreviousJustifiedCheckpoint(solid.Checkpoint{Epoch: leakFinalizedEpoch})
-			st.SetCurrentJustifiedCheckpoint(solid.Checkpoint{Epoch: leakFinalizedEpoch})
+			leakFinalized := leakFinalizedEpoch(st)
+			st.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: leakFinalized})
+			st.SetPreviousJustifiedCheckpoint(solid.Checkpoint{Epoch: leakFinalized})
+			st.SetCurrentJustifiedCheckpoint(solid.Checkpoint{Epoch: leakFinalized})
 			st.SetJustificationBits(cltypes.JustificationBits{})
 			if tc.stopsLeak {
 				st.SetCurrentJustifiedCheckpoint(solid.Checkpoint{Epoch: previousEpoch})
@@ -353,11 +358,8 @@ func TestAttestationRewardsAltairForkChoice(t *testing.T) {
 			end, err := st.Copy()
 			require.NoError(t, err)
 			require.NoError(t, statechange.ProcessJustificationBitsAndFinality(end, nil))
-			wantFinalized := uint64(leakFinalizedEpoch)
-			if tc.stopsLeak {
-				wantFinalized = previousEpoch
-			}
-			require.Equal(t, wantFinalized, end.FinalizedCheckpoint().Epoch)
+			require.True(t, state.InactivityLeaking(st))
+			require.Equal(t, !tc.stopsLeak, state.InactivityLeaking(end))
 
 			w := postAttestationRewards(t, h, previousEpoch)
 			requireAttestationRewards(t, w, altairTransition(t, end))
