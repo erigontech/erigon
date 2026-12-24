@@ -16,6 +16,11 @@ func TestSpareFrameReusesAnalysisOnlyForSameCodeHash(t *testing.T) {
 	codeB := []byte{byte(JUMPDEST), byte(PUSH1), byte(JUMPDEST), 0xfd}
 	hashA := accounts.InternCodeHash(crypto.Keccak256Hash(codeA))
 	hashB := accounts.InternCodeHash(crypto.Keccak256Hash(codeB))
+	for _, code := range [][]byte{codeA, codeB} {
+		key := crypto.Keccak256Hash(code)
+		jumpDestCache.Put(key[:], codeBitmap(code), 0)
+		t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
+	}
 	evm := &EVM{depth: 2}
 
 	ctx := evm.getCallContext(&Contract{Code: codeA, CodeHash: hashA}, nil, mdgas.MdGas{})
