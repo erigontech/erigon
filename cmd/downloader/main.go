@@ -58,6 +58,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/version"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
@@ -630,6 +631,13 @@ func manifest() error {
 		}
 	}
 
+	private, err := snaptype.HasPrivateMarker(dirs.Snap)
+	if err != nil {
+		return err
+	}
+	if private {
+		files = slices.DeleteFunc(files, snaptype.IsPrivateName)
+	}
 	slices.Sort(files)
 	for _, f := range files {
 		fmt.Println(f)

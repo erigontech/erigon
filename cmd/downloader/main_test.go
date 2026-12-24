@@ -17,6 +17,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -272,4 +273,98 @@ func TestDownloaderCommitmentTrieSelection(t *testing.T) {
 		require.NoError(t, rootCmd.ExecuteContext(t.Context()))
 		require.True(t, statecfg.ExperimentalCommitmentV3)
 	})
+}
+
+func runSnapshotCommand(t *testing.T, args ...string) error {
+	t.Helper()
+	cmd, _, err := rootCmd.Find(args)
+	require.NoError(t, err)
+	cmd.SetContext(t.Context())
+	rootCmd.SetArgs(append(args, "--chain", "mainnet", "--log.dir.disable"))
+	return rootCmd.ExecuteContext(t.Context())
+}
+
+func TestManifestOmitsMarkedBeaconSegment(t *testing.T) {
+	clearCommitmentV3Env(t)
+	const marker, salt = "caplin-private.txt", "salt-blocks.txt"
+	private := []string{"v1.1-000020-000030-beaconblocks.seg", "v1.1-000020-000030-beaconblocks.seg.torrent"}
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			for _, name := range append([]string{salt}, private...) {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("local build"), 0o600))
+			}
+			if marked {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, marker), []byte("private\n"), 0o600))
+			}
+			manifest := runManifest(t, dirs)
+			require.Contains(t, manifest, salt)
+			require.NotContains(t, manifest, marker)
+			for _, name := range private {
+				if marked {
+					require.NotContains(t, manifest, name)
+				} else {
+					require.Contains(t, manifest, name)
+				}
+			}
+		})
+	}
+}
+
+func TestTorrentCreateOmitsPrivateBeaconSegment(t *testing.T) {
+	clearCommitmentV3Env(t)
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			marker := filepath.Join(dirs.Snap, "caplin-private.txt")
+			segment := filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg")
+			salt := filepath.Join(dirs.Snap, "salt-blocks.txt")
+			require.NoError(t, os.WriteFile(segment, []byte("local build"), 0o600))
+			require.NoError(t, os.WriteFile(salt, []byte("salt"), 0o600))
+			if marked {
+				require.NoError(t, os.WriteFile(marker, []byte("private\n"), 0o600))
+			}
+			require.NoError(t, runSnapshotCommand(t, "torrent_create", "--datadir", dirs.DataDir))
+			require.FileExists(t, salt+".torrent")
+			if marked {
+				require.NoFileExists(t, segment+".torrent", "torrent_create made metainfo for a marked beacon segment")
+			} else {
+				require.FileExists(t, segment+".torrent")
+			}
+			require.NoFileExists(t, marker+".torrent", "torrent_create made metainfo for the marker")
+		})
+	}
+}
+
+func TestTorrentHashesRebuildOmitsPrivateBeaconSegment(t *testing.T) {
+	clearCommitmentV3Env(t)
+	includeAllTorrentPaths(t)
+	t.Cleanup(func() { forceRebuild, targetFile = false, "" })
+	dirs := datadir.New(t.TempDir())
+	for _, name := range []string{"v1.1-000000-000100-beaconblocks.seg", "salt-blocks.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("local build"), 0o600))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "caplin-private.txt"), []byte("private\n"), 0o600))
+	hashes := filepath.Join(t.TempDir(), "hashes.toml")
+	require.NoError(t, os.WriteFile(hashes, nil, 0o600))
+	require.NoError(t, runSnapshotCommand(t, "torrent_hashes", "--rebuild", "--targetfile", hashes, "--datadir", dirs.DataDir))
+	out, err := os.ReadFile(hashes)
+	require.NoError(t, err)
+	require.Contains(t, string(out), "salt-blocks.txt")
+	require.NotContains(t, string(out), "beaconblocks")
+	require.NotContains(t, string(out), "caplin-private.txt")
+}
+
+func TestSnapshotCommandsRefuseBadPrivateMarker(t *testing.T) {
+	clearCommitmentV3Env(t)
+	includeAllTorrentPaths(t)
+	t.Cleanup(func() { forceRebuild = false })
+	for _, command := range [][]string{{"torrent_create"}, {"manifest"}, {"torrent_hashes", "--rebuild"}} {
+		t.Run(command[0], func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			marker := filepath.Join(dirs.Snap, "caplin-private.txt")
+			require.NoError(t, os.WriteFile(marker, []byte("not the marker line"), 0o600))
+			require.ErrorContains(t, runSnapshotCommand(t, append(command, "--datadir", dirs.DataDir)...), marker)
+		})
+	}
 }
