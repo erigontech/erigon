@@ -70,7 +70,6 @@ type Cfg struct {
 	blobDownloader               *network2.BlobHistoryDownloader
 	attestationDataProducer      attestation_producer.AttestationDataProducer
 	caplinConfig                 clparams.CaplinConfig
-	blobHistoryChecked           bool
 	hasDownloaded                bool
 	forwardSyncTipRoot           common.Hash
 	forwardSyncTipSlot           uint64

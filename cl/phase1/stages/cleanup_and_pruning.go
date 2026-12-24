@@ -20,17 +20,21 @@ func blockPruneSlot(tx kv.Tx, beaconCfg *clparams.BeaconChainConfig, headSlot ui
 	return min(beaconCfg.BlockServeRangeStartSlot(headSlot), finalizedEpochStart), nil
 }
 
-func pruneBlobSidecars(logger log.Logger, cfg *Cfg, floor uint64) error {
-	if !cfg.blobHistoryChecked && floor > 0 && cfg.caplinConfig.BlobsArchiveFromSlot == 0 {
+func pruneBlobSidecars(ctx context.Context, logger log.Logger, cfg *Cfg, floor uint64) error {
+	switch {
+	case cfg.caplinConfig.BlobPruningDisabled || cfg.caplinConfig.ArchiveBlobs:
+		if err := cfg.blobStore.ForgetHistory(ctx); err != nil {
+			return err
+		}
+	case floor > 0:
 		window := cfg.beaconCfg.MinEpochsForBlobSidecarsRequests * cfg.beaconCfg.SlotsPerEpoch
-		first, end, folders, err := cfg.blobStore.KeepHistory(floor, window)
+		end, err := cfg.blobStore.KeepHistory(ctx, floor, window)
 		if err != nil {
 			return err
 		}
-		cfg.blobHistoryChecked = true
-		if folders > 0 {
+		if end > 0 {
 			logger.Info("[Caplin] Keeping blob history; to free the disk, stop the node and delete its folders (name = slot/10000)",
-				"fromSlot", first, "toSlot", end-1, "folders", folders, "floor", floor, "path", cfg.dirs.CaplinBlobs)
+				"toSlot", end-1, "floor", floor, "path", cfg.dirs.CaplinBlobs)
 		}
 	}
 	return cfg.blobStore.PruneBelow(floor)
@@ -61,7 +65,7 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 	// Sidecar retention cuts against wall-clock, not the stage head, so a stalled
 	// stage does not retain data forever.
 	blobFloor := cfg.caplinConfig.BlobRetentionFloor(cfg.beaconCfg, currentSlot)
-	if err := pruneBlobSidecars(logger, cfg, blobFloor); err != nil {
+	if err := pruneBlobSidecars(ctx, logger, cfg, blobFloor); err != nil {
 		logger.Warn("failed to prune blob sidecars", "err", err)
 	}
 	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.

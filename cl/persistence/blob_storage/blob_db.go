@@ -44,14 +44,16 @@ type BlobStorage interface {
 	WriteStream(w io.Writer, slot uint64, blockRoot common.Hash, idx uint64) error // Used for P2P networking
 	KzgCommitmentsCount(ctx context.Context, blockRoot common.Hash) (uint32, error)
 	PruneBelow(slot uint64) error
-	KeepHistory(floor, window uint64) (first, end uint64, folders int, err error)
+	KeepHistory(ctx context.Context, floor, window uint64) (end uint64, err error)
+	ForgetHistory(ctx context.Context) error
 }
 
 type BlobStore struct {
 	bucketStore
 	slotLocks
-	db        kv.RwDB
-	keepBelow atomic.Uint64
+	db          kv.RwDB
+	keepBelow   atomic.Uint64
+	historyRead atomic.Bool
 }
 
 func NewBlobStore(db kv.RwDB, fs afero.Fs) BlobStorage {
@@ -160,24 +162,53 @@ func (bs *BlobStore) PruneBelow(slot uint64) error {
 	return bs.pruneBetween(bs.keepBelow.Load(), slot)
 }
 
-func (bs *BlobStore) KeepHistory(floor, window uint64) (first, end uint64, folders int, err error) {
+func (bs *BlobStore) KeepHistory(ctx context.Context, floor, window uint64) (uint64, error) {
+	if bs.historyRead.Load() {
+		return 0, nil
+	}
 	buckets, err := bs.buckets()
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, err
 	}
+	var end uint64
+	if err := bs.db.Update(ctx, func(tx kv.RwTx) error {
+		stored, err := tx.GetOne(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey)
+		if err != nil {
+			return err
+		}
+		if len(stored) > 0 {
+			end = binary.BigEndian.Uint64(stored)
+			return nil
+		}
+		end = historyEnd(buckets, floor, window)
+		return tx.Put(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey, binary.BigEndian.AppendUint64(nil, end))
+	}); err != nil {
+		return 0, err
+	}
+	bs.keepBelow.Store(end)
+	bs.historyRead.Store(true)
+	if len(buckets) == 0 || buckets[0]*subdivisionSlot >= end {
+		return 0, nil
+	}
+	return end, nil
+}
+
+func (bs *BlobStore) ForgetHistory(ctx context.Context) error {
+	return bs.db.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Delete(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey)
+	})
+}
+
+func historyEnd(buckets []uint64, floor, window uint64) (end uint64) {
 	for i, bucket := range buckets {
 		old := (bucket+1)*subdivisionSlot+window < floor
 		joined := i > 0 && bucket == buckets[i-1]+1 && bucket < floor/subdivisionSlot
 		if !old && !joined {
 			break
 		}
-		folders, end = i+1, (bucket+1)*subdivisionSlot
+		end = (bucket + 1) * subdivisionSlot
 	}
-	if folders > 0 {
-		first = buckets[0] * subdivisionSlot
-		bs.keepBelow.Store(end)
-	}
-	return first, end, folders, nil
+	return end
 }
 
 func (bs *BlobStore) BlobSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, idx uint64) (bool, error) {
