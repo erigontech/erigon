@@ -223,3 +223,24 @@ func TestServerCancelCallsOnDisconnect(t *testing.T) {
 	client.Close()
 	svc.awaitDone(t)
 }
+
+type closeCountingCodec struct {
+	ServerCodec
+	closes int
+}
+
+func (c *closeCountingCodec) Close() { c.closes++ }
+
+func TestServerStopClosesEveryCodec(t *testing.T) {
+	server := NewServer(50, false /* traceRequests */, false /* debugSingleRequests */, true, log.New(), 100)
+	codecs := []*closeCountingCodec{{}, {}, {}}
+	for _, c := range codecs {
+		server.codecs.Add(c)
+	}
+	server.Stop()
+	for i, c := range codecs {
+		if c.closes != 1 {
+			t.Errorf("codec %d closed %d times, want 1", i, c.closes)
+		}
+	}
+}

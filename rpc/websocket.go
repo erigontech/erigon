@@ -39,7 +39,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/coder/websocket"
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/pool"
@@ -456,7 +456,7 @@ func (a *wsConnAdapter) readFrame() ([]byte, func(), error) {
 		return nil, nil, err
 	}
 	body := a.budget.reader(r)
-	data, err := readAllBody(body, 0)
+	data, err := readAllBody(body, nil, 0, 0, 0)
 	if err != nil {
 		body.release()
 		if errors.Is(err, errServerOverloaded) {

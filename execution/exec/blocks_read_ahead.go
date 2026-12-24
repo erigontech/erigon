@@ -274,7 +274,7 @@ func (bra *BlockReadAheader) markWarmupRunning() chan struct{} {
 
 // WaitForWarmup waits until neither a warmup nor a suspension owns the permit,
 // or until the context is cancelled. Call it before closing the database to
-// avoid waitTxsAllDoneOnClose hangs.
+// keep the database Close from waiting on the warmup's open txs.
 func (bra *BlockReadAheader) WaitForWarmup(ctx context.Context) {
 	if err := bra.warmupGate.Acquire(ctx, 1); err == nil {
 		bra.warmupGate.Release(1)

@@ -29,6 +29,18 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
+func orderedForkScheduleConfig() clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 1
+	cfg.FuluForkEpoch = 2
+	cfg.GloasForkEpoch = 3
+	return cfg
+}
+
 func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string
@@ -36,26 +48,20 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 		blockVersion         clparams.StateVersion
 		epoch                uint64
 		maxCommitteesPerSlot uint64
+		want                 int
 	}{
-		{"Deneb into Electra", clparams.DenebVersion, clparams.ElectraVersion, 1, 0},
-		{"Deneb into Fulu", clparams.DenebVersion, clparams.FuluVersion, 2, 0},
-		{"Electra into Gloas", clparams.ElectraVersion, clparams.GloasVersion, 3, 0},
-		{"Deneb into Electra with configured limits", clparams.DenebVersion, clparams.ElectraVersion, 1, 4},
-		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4},
-		{"Electra into Gloas with configured limits", clparams.ElectraVersion, clparams.GloasVersion, 3, 4},
+		{"Deneb into Electra", clparams.DenebVersion, clparams.ElectraVersion, 1, 0, 1},
+		{"Deneb into Fulu", clparams.DenebVersion, clparams.FuluVersion, 2, 0, 1},
+		{"Deneb into Electra with configured limits", clparams.DenebVersion, clparams.ElectraVersion, 1, 4, 1},
+		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4, 1},
+		{"Electra into Fulu", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 1},
+		{"Electra into Gloas", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := clparams.MainnetBeaconConfig
+			cfg := orderedForkScheduleConfig()
 			if tc.maxCommitteesPerSlot != 0 {
 				cfg.MaxCommitteesPerSlot = tc.maxCommitteesPerSlot
 			}
-			cfg.AltairForkEpoch = 0
-			cfg.BellatrixForkEpoch = 0
-			cfg.CapellaForkEpoch = 0
-			cfg.DenebForkEpoch = 0
-			cfg.ElectraForkEpoch = 1
-			cfg.FuluForkEpoch = 2
-			cfg.GloasForkEpoch = 3
 			s := state.New(&cfg)
 			s.SetVersion(tc.blockVersion)
 			validator := solid.NewValidatorFromParameters(common.Bytes48{}, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
@@ -74,7 +80,7 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 			handler := &ApiHandler{beaconChainCfg: &cfg, operationsPool: opPool}
 
 			slashings, _, _, _ := handler.getBlockOperations(s, tc.epoch*cfg.SlotsPerEpoch)
-			require.Equal(t, 1, slashings.Len())
+			require.Equal(t, tc.want, slashings.Len())
 			body := cltypes.NewBeaconBody(&cfg, tc.blockVersion)
 			body.AttesterSlashings = slashings
 			encoded, err := body.EncodeSSZ(nil)
@@ -86,6 +92,10 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 			decodedRoot, err := decoded.HashSSZ()
 			require.NoError(t, err)
 			require.Equal(t, decodedRoot, producedRoot, "produced body root must match decoding at the block fork")
+			require.Equal(t, tc.want, decoded.AttesterSlashings.Len())
+			if tc.want == 0 {
+				return
+			}
 			expectedSlashingRoot, err := decoded.AttesterSlashings.Get(0).HashSSZ()
 			require.NoError(t, err)
 			actualSlashingRoot, err := slashings.Get(0).HashSSZ()

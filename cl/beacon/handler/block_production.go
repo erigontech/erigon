@@ -2386,8 +2386,12 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	attesterSlashings := solid.NewDynamicListSSZ[*cltypes.AttesterSlashing](int(maxAttesterSlashings))
 	slashedIndicies := []uint64{}
 	// AttesterSlashings
+	var candidates []*cltypes.AttesterSlashing
+	if !a.beaconChainCfg.AttesterSlashingsDisabled(targetSlot) {
+		candidates = a.operationsPool.AttesterSlashingsPool.Raw()
+	}
 AttLoop:
-	for _, slashing := range a.operationsPool.AttesterSlashingsPool.Raw() {
+	for _, slashing := range candidates {
 		// A pooled slashing may be checked against a state other than s, so its indices can be past this registry.
 		for _, att := range [2]*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
 			for i := 0; i < att.AttestingIndices.Length(); i++ {
@@ -3348,7 +3352,20 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 		return fmt.Errorf("%w: block conflicts with a previously validated proposal", errPublishedBlockValidation)
 	}
 	// Broadcast the block and its blobs
-	if err := a.publishGossip(ctx, gossip.TopicNameBeaconBlock, blkSSZ); err != nil {
+	if a.gossipManager == nil {
+		return errors.New("gossip publisher unavailable")
+	}
+	blockDigest, err := a.ethClock.ComputeForkDigest(blk.Block.Slot / a.beaconChainCfg.SlotsPerEpoch)
+	if err != nil {
+		return err
+	}
+	publish := func(topic string, data []byte) error {
+		if err := a.gossipManager.PublishToForkDigest(ctx, blockDigest, topic, data); err != nil {
+			return fmt.Errorf("publish %s: %w", topic, err)
+		}
+		return nil
+	}
+	if err := publish(gossip.TopicNameBeaconBlock, blkSSZ); err != nil {
 		return err
 	}
 	if onBlockPublished != nil {
@@ -3359,17 +3376,9 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 	}
 	job := a.blockService.SchedulePublishedBlockForLaterProcessing(blk, store)
 
-	if blk.Version() < clparams.FuluVersion && len(blobsSidecarsBytes) > 0 {
-		// Blob topics exist only on pre-Fulu digests, so a late pre-Fulu block's sidecars go to its own digest.
-		blockDigest, err := a.ethClock.ComputeForkDigest(blk.Block.Slot / a.beaconChainCfg.SlotsPerEpoch)
-		if err != nil {
+	for idx, blob := range blobsSidecarsBytes {
+		if err := publish(gossip.TopicNameBlobSidecar(uint64(idx)), blob); err != nil {
 			return err
-		}
-		for idx, blob := range blobsSidecarsBytes {
-			topic := gossip.TopicNameBlobSidecar(uint64(idx))
-			if err := a.gossipManager.PublishToForkDigest(ctx, blockDigest, topic, blob); err != nil {
-				return fmt.Errorf("publish %s: %w", topic, err)
-			}
 		}
 	}
 
@@ -3392,7 +3401,7 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 		}
 		for i, column := range columnsSidecars {
 			subnet := das.ComputeSubnetForDataColumnSidecar(column.Index)
-			if err := a.publishGossip(ctx, gossip.TopicNameDataColumnSidecar(subnet), columnsSidecarsSSZ[i]); err != nil {
+			if err := publish(gossip.TopicNameDataColumnSidecar(subnet), columnsSidecarsSSZ[i]); err != nil {
 				return err
 			}
 		}

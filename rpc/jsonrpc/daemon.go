@@ -52,6 +52,7 @@ func NewEthApiConfig(cfg *httpcfg.HttpCfg) *rpccfg.EthApiConfig {
 		SubscribeLogsChannelSize:    cfg.WebsocketSubscribeLogsChannelSize,
 		RpcTxSyncDefaultTimeout:     cfg.RpcTxSyncDefaultTimeout,
 		RpcTxSyncMaxTimeout:         cfg.RpcTxSyncMaxTimeout,
+		GasPriceOracle:              cfg.GasPriceOracle,
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -446,6 +447,128 @@ func TestCheckCaplinStateRejectsMissingPtcWindowEpochAfterGloas(t *testing.T) {
 
 	err := CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
 	require.EqualError(t, err, "CaplinState: table PtcWindowEpoch is missing; expected it to end at slot 8 after Gloas slot 4")
+}
+
+func TestCheckCaplinStateRandaoMixesEpochStartRows(t *testing.T) {
+	for _, slotsPerEpoch := range []uint64{8, 16} {
+		cfg := clparams.MainnetBeaconConfig
+		cfg.SlotsPerEpoch = slotsPerEpoch
+		to := 2 * slotsPerEpoch
+		checkWith := func(t *testing.T, cfg *clparams.BeaconChainConfig, mixes [][]byte) error {
+			t.Helper()
+			dirs := datadir.New(t.TempDir())
+			writeRootSeg(t, dirs, kv.BlockRoot, 0, to, stateWords(int(to), length.Hash))
+			writeRootSeg(t, dirs, kv.RandaoMixes, 0, to, mixes)
+			snapshots := openCaplinStateSnapshotsWithNames(t, dirs, cfg, []string{kv.BlockRoot, kv.RandaoMixes}, true)
+			return CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, cfg, nil, nil, true, log.New())
+		}
+		check := func(t *testing.T, mixes [][]byte) error {
+			t.Helper()
+			return checkWith(t, &cfg, mixes)
+		}
+		sparse := func() [][]byte {
+			mixes := make([][]byte, to)
+			for slot := uint64(0); slot < to; slot += slotsPerEpoch {
+				mixes[slot] = make([]byte, length.Hash)
+			}
+			return mixes
+		}
+
+		t.Run("empty words at other slots pass", func(t *testing.T) {
+			require.NoError(t, check(t, sparse()))
+		})
+
+		t.Run("empty epoch start word is reported", func(t *testing.T) {
+			mixes := sparse()
+			mixes[slotsPerEpoch] = nil
+			err := check(t, mixes)
+			require.ErrorContains(t, err, kv.RandaoMixes)
+			require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
+		})
+
+		t.Run("empty epoch start words before the genesis epoch pass", func(t *testing.T) {
+			genesisCfg := cfg
+			genesisCfg.GenesisSlot = slotsPerEpoch
+			mixes := sparse()
+			mixes[0] = nil
+			require.NoError(t, checkWith(t, &genesisCfg, mixes))
+		})
+
+		for _, genesisSlot := range []uint64{slotsPerEpoch, slotsPerEpoch + 1} {
+			t.Run(fmt.Sprintf("genesis slot %d requires its epoch's word", genesisSlot), func(t *testing.T) {
+				genesisCfg := cfg
+				genesisCfg.GenesisSlot = genesisSlot
+				mixes := sparse()
+				mixes[slotsPerEpoch] = nil
+				err := checkWith(t, &genesisCfg, mixes)
+				require.ErrorContains(t, err, kv.RandaoMixes)
+				require.ErrorContains(t, err, fmt.Sprintf("slot %d", slotsPerEpoch))
+			})
+		}
+	}
+}
+
+func serializedSlotData(t *testing.T, validators uint64) []byte {
+	t.Helper()
+	row := &state_accessors.SlotData{Version: clparams.Phase0Version, Eth1Data: &cltypes.Eth1Data{}, Fork: &cltypes.Fork{}, ValidatorLength: validators}
+	var buf bytes.Buffer
+	require.NoError(t, row.Serialize(&buf))
+	return buf.Bytes()
+}
+
+func TestCheckCaplinStateEffectiveBalanceRequiredRows(t *testing.T) {
+	// blocks maps a slot to the validator count of its block; rows lists the slots with a ValidatorEffectiveBalance row.
+	check := func(t *testing.T, slotsPerEpoch uint64, files [][2]uint64, blocks map[uint64]uint64, rows []uint64, names ...string) error {
+		t.Helper()
+		cfg := clparams.MainnetBeaconConfig
+		cfg.SlotsPerEpoch = slotsPerEpoch
+		dirs := datadir.New(t.TempDir())
+		for _, file := range files {
+			slotData := make([][]byte, file[1]-file[0])
+			effectiveBalances := make([][]byte, file[1]-file[0])
+			for slot, validators := range blocks {
+				if slot >= file[0] && slot < file[1] {
+					slotData[slot-file[0]] = serializedSlotData(t, validators)
+				}
+			}
+			for _, slot := range rows {
+				if slot >= file[0] && slot < file[1] {
+					effectiveBalances[slot-file[0]] = []byte{1}
+				}
+			}
+			writeRootSeg(t, dirs, kv.SlotData, file[0], file[1], slotData)
+			writeRootSeg(t, dirs, kv.ValidatorEffectiveBalance, file[0], file[1], effectiveBalances)
+		}
+		snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, names, true)
+		return CheckCaplinStateWithBlocks(t.Context(), snapshots, nil, &cfg, nil, nil, true, log.New())
+	}
+	both := []string{kv.SlotData, kv.ValidatorEffectiveBalance}
+	one := [][2]uint64{{0, 8}}
+	two := [][2]uint64{{0, 8}, {8, 16}}
+
+	t.Run("missing row at an epoch crossing is reported", func(t *testing.T) {
+		err := check(t, 4, one, map[uint64]uint64{3: 10, 4: 10}, nil, both...)
+		require.ErrorContains(t, err, kv.ValidatorEffectiveBalance)
+		require.ErrorContains(t, err, "000000000-000000008")
+		require.ErrorContains(t, err, "slot 4")
+	})
+	t.Run("missing row at a validator count change is reported", func(t *testing.T) {
+		err := check(t, 16, one, map[uint64]uint64{0: 10, 3: 10, 5: 11}, nil, both...)
+		require.ErrorContains(t, err, kv.ValidatorEffectiveBalance)
+		require.ErrorContains(t, err, "slot 5")
+	})
+	t.Run("missing row after a file boundary is reported", func(t *testing.T) {
+		err := check(t, 16, two, map[uint64]uint64{0: 10, 7: 10, 8: 11}, nil, both...)
+		require.ErrorContains(t, err, kv.ValidatorEffectiveBalance)
+		require.ErrorContains(t, err, "000000008-000000016")
+		require.ErrorContains(t, err, "slot 8")
+	})
+	t.Run("complete sparse rows pass", func(t *testing.T) {
+		require.NoError(t, check(t, 16, two, map[uint64]uint64{0: 10, 3: 10, 5: 11, 7: 11, 8: 12}, []uint64{5, 8}, both...))
+	})
+	t.Run("absent SlotData gives no report", func(t *testing.T) {
+		require.NoError(t, check(t, 4, one, map[uint64]uint64{3: 10, 4: 10}, nil, kv.ValidatorEffectiveBalance))
+	})
 }
 
 func TestCheckCaplinStateRejectsMissingRequiredTable(t *testing.T) {
@@ -1737,12 +1860,20 @@ func hezeAtSlot4Config() *clparams.BeaconChainConfig {
 	return &cfg
 }
 
-func pqRow(kind byte, payload []byte) []byte {
+func pqRow(kind byte, previousSlot uint64, payload []byte) []byte {
 	_, enc := compress.EncodeZstdIfNeed(nil, payload, true)
-	return append([]byte{kind}, enc...)
+	return append(base_encoding.AppendPQRegistrationsRowHeader(nil, kind, previousSlot), enc...)
 }
 
-var pqFullRow = pqRow(base_encoding.PQRegistrationsRowFull, []byte{8, 0, 0, 0, 8, 0, 0, 0})
+func pqFull(previousSlot uint64) []byte {
+	return pqRow(base_encoding.PQRegistrationsRowFull, previousSlot, []byte{8, 0, 0, 0, 8, 0, 0, 0})
+}
+
+func pqDiff(previousSlot uint64) []byte {
+	return pqRow(base_encoding.PQRegistrationsRowDiff, previousSlot, make([]byte, 16))
+}
+
+var pqFullRow = pqFull(base_encoding.PQRegistrationsNoPreviousRow)
 
 const pqFileEnd = 3000
 
@@ -1758,19 +1889,22 @@ func writePQRegistrationsSegment(t *testing.T, wordCount int, rows map[uint64][]
 }
 
 func TestCheckPQRegistrationsValidatesNonRequiredRows(t *testing.T) {
-	validDiff := pqRow(base_encoding.PQRegistrationsRowDiff, make([]byte, 16))
 	run := func(row []byte) error {
-		dirs := writePQRegistrationsSegment(t, pqFileEnd, map[uint64][]byte{4: pqFullRow, clparams.SlotsPerDump: pqFullRow, 10: row})
+		dumpPrevious := uint64(4)
+		if row != nil {
+			dumpPrevious = 10
+		}
+		dirs := writePQRegistrationsSegment(t, pqFileEnd, map[uint64][]byte{4: pqFullRow, clparams.SlotsPerDump: pqFull(dumpPrevious), 10: row})
 		return CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 	}
-	require.NoError(t, run(validDiff), "valid diff row")
+	require.NoError(t, run(pqDiff(4)), "valid diff row")
 	require.NoError(t, run(nil), "empty row")
-	require.ErrorContains(t, run(pqRow(base_encoding.PQRegistrationsRowDiff, make([]byte, 7))), "slot 10")
+	require.ErrorContains(t, run(pqRow(base_encoding.PQRegistrationsRowDiff, 4, make([]byte, 7))), "slot 10")
 }
 
 func TestCheckPQRegistrations(t *testing.T) {
 	const dump = clparams.SlotsPerDump
-	validDiff := pqRow(base_encoding.PQRegistrationsRowDiff, make([]byte, 16))
+	validDiff := pqDiff(4)
 	setupWithForkRow := func(t *testing.T, wordCount int, dumpRow, forkRow []byte) datadir.Dirs {
 		t.Helper()
 		return writePQRegistrationsSegment(t, wordCount, map[uint64][]byte{4: forkRow, dump: dumpRow})
@@ -1781,7 +1915,7 @@ func TestCheckPQRegistrations(t *testing.T) {
 	}
 
 	t.Run("complete", func(t *testing.T) {
-		dirs := setup(t, pqFileEnd, pqFullRow)
+		dirs := setup(t, pqFileEnd, pqFull(4))
 		require.NoError(t, CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config()))
 	})
 
@@ -1800,7 +1934,7 @@ func TestCheckPQRegistrations(t *testing.T) {
 	})
 
 	t.Run("missing row at non-dump-aligned fork slot", func(t *testing.T) {
-		dirs := setupWithForkRow(t, pqFileEnd, pqFullRow, nil)
+		dirs := setupWithForkRow(t, pqFileEnd, pqFull(4), nil)
 		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 		require.ErrorContains(t, err, "missing readable full row at slot 4")
 	})
@@ -1812,23 +1946,23 @@ func TestCheckPQRegistrations(t *testing.T) {
 	})
 
 	t.Run("diff row at fork slot", func(t *testing.T) {
-		dirs := setupWithForkRow(t, pqFileEnd, pqFullRow, validDiff)
+		dirs := setupWithForkRow(t, pqFileEnd, pqFull(4), validDiff)
 		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 		require.ErrorContains(t, err, "slot 4")
 	})
 
 	t.Run("truncated segment range", func(t *testing.T) {
-		dirs := setup(t, pqFileEnd-1, pqFullRow)
+		dirs := setup(t, pqFileEnd-1, pqFull(4))
 		err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 		require.ErrorContains(t, err, "word count 2999, expected 3000")
 	})
 
 	for name, row := range map[string][]byte{
 		"full marker only":    {base_encoding.PQRegistrationsRowFull},
-		"full marker garbage": {base_encoding.PQRegistrationsRowFull, 1, 2, 3},
+		"full marker garbage": append(base_encoding.AppendPQRegistrationsRowHeader(nil, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow), 1, 2, 3),
 	} {
 		t.Run(name, func(t *testing.T) {
-			dirs := setupWithForkRow(t, pqFileEnd, pqFullRow, row)
+			dirs := setupWithForkRow(t, pqFileEnd, pqFull(4), row)
 			err := CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config())
 			require.ErrorContains(t, err, "slot 4")
 		})
@@ -1886,4 +2020,92 @@ func TestCheckCaplinStateRejectsEmptyPQRegistrationsForkWord(t *testing.T) {
 
 func TestCheckPQRegistrationsWordNilConfigChecksNothing(t *testing.T) {
 	require.NoError(t, checkPQRegistrationsWord(nil, "file", 1, []byte{1, 2, 3}))
+}
+
+func pqListsOf(validators ...uint64) *solid.PQRegistrations {
+	lists := solid.NewPQRegistrations(1<<20, 1<<20)
+	for _, index := range validators {
+		lists.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: index})
+	}
+	return lists
+}
+
+func pqFullRowOf(t *testing.T, previousSlot uint64, lists *solid.PQRegistrations) []byte {
+	t.Helper()
+	payload, err := lists.EncodeSSZ(nil)
+	require.NoError(t, err)
+	return pqRow(base_encoding.PQRegistrationsRowFull, previousSlot, payload)
+}
+
+func pqDiffRowOf(t *testing.T, previousSlot uint64, pre, post *solid.PQRegistrations) []byte {
+	t.Helper()
+	payload, err := base_encoding.EncodePQRegistrationsDiff(pre, post)
+	require.NoError(t, err)
+	return pqRow(base_encoding.PQRegistrationsRowDiff, previousSlot, payload)
+}
+
+func TestCheckPQRegistrationsReplaysRowsAcrossFiles(t *testing.T) {
+	const dump, secondDump = clparams.SlotsPerDump, 2 * clparams.SlotsPerDump
+	empty, one, two := pqListsOf(), pqListsOf(1), pqListsOf(1, 2)
+	write := func(t *testing.T, first, second map[uint64][]byte) datadir.Dirs {
+		t.Helper()
+		dirs := datadir.New(t.TempDir())
+		for _, file := range []struct {
+			from, to uint64
+			rows     map[uint64][]byte
+		}{{0, pqFileEnd, first}, {pqFileEnd, 2 * pqFileEnd, second}} {
+			words := make([][]byte, file.to-file.from)
+			for slot, row := range file.rows {
+				words[slot-file.from] = row
+			}
+			writeRootSeg(t, dirs, kv.PQRegistrations, file.from, file.to, words)
+		}
+		return dirs
+	}
+	firstFile := func() map[uint64][]byte {
+		return map[uint64][]byte{4: pqFullRowOf(t, base_encoding.PQRegistrationsNoPreviousRow, empty), dump: pqFullRowOf(t, 4, empty), 2_000: pqDiffRowOf(t, dump, empty, one)}
+	}
+	secondFile := func(fullPrevious uint64, diff []byte) map[uint64][]byte {
+		return map[uint64][]byte{secondDump: pqFullRowOf(t, fullPrevious, one), 3_500: diff, 4_608: pqFullRowOf(t, 3_500, two)}
+	}
+	check := func(first, second map[uint64][]byte) error {
+		return CheckPQRegistrations(t.Context(), write(t, first, second), hezeAtSlot4Config())
+	}
+
+	require.NoError(t, check(firstFile(), secondFile(2_000, pqDiffRowOf(t, secondDump, one, two))))
+
+	err := check(firstFile(), secondFile(1_999, pqDiffRowOf(t, secondDump, one, two)))
+	require.ErrorContains(t, err, "row at slot 3072 names slot 1999 as its previous row, the row before it is at slot 2000")
+
+	lostLastDiff := firstFile()
+	delete(lostLastDiff, 2_000)
+	err = check(lostLastDiff, secondFile(2_000, pqDiffRowOf(t, secondDump, one, two)))
+	require.ErrorContains(t, err, "row at slot 3072 names slot 2000 as its previous row, the row before it is at slot 1536")
+
+	err = check(firstFile(), secondFile(2_000, pqDiffRowOf(t, secondDump, two, two)))
+	require.ErrorContains(t, err, "diff row at slot 3500")
+
+	misses := map[uint64][]byte{4: pqFullRowOf(t, base_encoding.PQRegistrationsNoPreviousRow, empty), 10: pqDiffRowOf(t, 4, pqListsOf(5, 6), pqListsOf(5, 6, 7)), dump: pqFullRowOf(t, 10, one)}
+	err = check(misses, nil)
+	require.ErrorContains(t, err, "diff row at slot 10", "the diff is computed against a base with additions that the chain lacks")
+}
+
+func TestCheckPQRegistrationsReplaysFilesInSlotOrder(t *testing.T) {
+	empty, one := pqListsOf(), pqListsOf(1)
+	dirs := datadir.New(t.TempDir())
+	first := make([][]byte, pqFileEnd)
+	first[4] = pqFullRowOf(t, base_encoding.PQRegistrationsNoPreviousRow, empty)
+	first[clparams.SlotsPerDump] = pqFullRowOf(t, 4, empty)
+	first[2_000] = pqDiffRowOf(t, clparams.SlotsPerDump, empty, one)
+	second := make([][]byte, pqFileEnd)
+	second[2*clparams.SlotsPerDump-pqFileEnd] = pqFullRowOf(t, 2_000, one)
+	second[3*clparams.SlotsPerDump-pqFileEnd] = pqFullRowOf(t, 2*clparams.SlotsPerDump, one)
+	firstInfo := writeRootSeg(t, dirs, kv.PQRegistrations, 0, pqFileEnd, first)
+	writeRootSeg(t, dirs, kv.PQRegistrations, pqFileEnd, 2*pqFileEnd, second)
+	_, rest, ok := strings.Cut(filepath.Base(firstInfo.Path), "-")
+	require.True(t, ok)
+	newerVersion := filepath.Join(filepath.Dir(firstInfo.Path), "v2.0-"+rest)
+	require.NoError(t, os.Rename(firstInfo.Path, newerVersion))
+
+	require.NoError(t, CheckPQRegistrations(t.Context(), dirs, hezeAtSlot4Config()), "files are replayed by slot, not by file name")
 }
