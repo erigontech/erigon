@@ -45,17 +45,23 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/remotedbserver"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/privateapi"
 	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/jsonrpc"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 func TestRpcdaemonRefusesChaindataOfTheOtherTrie(t *testing.T) {
@@ -226,7 +232,9 @@ func TestParseSocketUrl(t *testing.T) {
 // datadir-less rpcdaemon: block replay runs Initialize and Finalize on the
 // remote engine wrapper, so Finalize must delegate rather than panic.
 func TestRemoteRulesEngineFinalizeDelegates(t *testing.T) {
-	e := &remoteRulesEngine{engine: merge.New(ethash.NewFaker())}
+	e := &remoteRulesEngine{}
+	var eng rules.Engine = merge.New(ethash.NewFaker())
+	e.engine.Store(&eng)
 	header := &types.Header{Number: *uint256.NewInt(1)} // zero difficulty → PoS header
 	require.NotPanics(t, func() {
 		_, err := e.Finalize(&chain.Config{}, header, nil, nil, nil, nil, nil, nil, false, log.New())
@@ -488,4 +496,37 @@ func TestGasPriceOracleFlags(t *testing.T) {
 	want.Blocks, want.Percentile = 7, 33
 	require.Equal(t, want, *parse("--gpo.blocks=7", "--gpo.percentile=33").GasPriceOracle)
 	require.Equal(t, 20, ethconfig.Defaults.GPO.Blocks, "flags must not modify the shared defaults")
+}
+
+func TestRemoteServicesRulesEngineDoesNotWaitForTxPool(t *testing.T) {
+	m := execmoduletester.New(t)
+	logger := log.New()
+	port, err := freeport.NextFreePort()
+	require.NoError(t, err)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	server, err := privateapi.StartGrpc(t.Context(),
+		remotedbserver.NewKvServer(t.Context(), m.DB, nil, nil, logger),
+		privateapi.NewEthBackendServer(t.Context(), nil, m.DB, m.Notifications, m.BlockReader, logger, nil, m.ChainConfig),
+		&txpool.GrpcDisabled{}, privateapi.NewMiningServer(t.Context(), nil, nil, logger),
+		addr, 0, nil, false, logger)
+	require.NoError(t, err)
+	t.Cleanup(server.Stop)
+
+	cfg := &httpcfg.HttpCfg{PrivateApiAddr: addr, TxPoolApiAddr: addr, API: []string{"eth"}, ReturnDataLimit: 100_000}
+	db, backend, txPool, mining, stateCache, blockReader, engine, ff, err := RemoteServices(t.Context(), cfg, logger, func() {
+		t.Error("RemoteServices stopped the daemon")
+	})
+	require.NoError(t, err)
+	require.Eventually(t, engine.(*remoteRulesEngine).HasEngine, 5*time.Second, 10*time.Millisecond)
+
+	rpcServer := rpc.NewServer(1, false, false, true, logger, 0)
+	t.Cleanup(rpcServer.Stop)
+	for _, api := range jsonrpc.APIList(db, backend, txPool, mining, ff, stateCache, blockReader, cfg, engine, logger, nil, nil) {
+		require.NoError(t, rpcServer.RegisterAPI(api))
+	}
+	client := rpc.DialInProcWithContext(t.Context(), rpcServer, logger)
+	t.Cleanup(client.Close)
+	var result string
+	require.NoError(t, client.CallContext(t.Context(), &result, "eth_call", map[string]any{"to": "0x0000000000000000000000000000000000000004", "data": "0x2a"}, "latest"))
+	require.Equal(t, "0x2a", result)
 }
