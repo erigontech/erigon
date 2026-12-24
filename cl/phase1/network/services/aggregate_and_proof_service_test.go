@@ -401,9 +401,10 @@ func TestAggregateAndProofAlreadySeenBeforeTargetAncestor(t *testing.T) {
 
 func TestAggregateAndProofSeenAggregatorIsIgnoredBeforeTargetEpochCheck(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
-	aggService, sd, _ := setupAggregateAndProofTest(t)
+	aggService, sd, fcu := setupAggregateAndProofTest(t)
 	require.NoError(t, sd.OnHeadState(s))
 	message := agg.SignedAggregateAndProof.Message
+	fcu.Headers[message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
 	data, bits := distinctAggregateBits()
 	message.Aggregate.Data.Target.Epoch--
 	addErr := aggService.(*aggregateAndProofServiceImpl).seenAggreatorIndexes.add(seenAggregateIndex{
@@ -415,6 +416,19 @@ func TestAggregateAndProofSeenAggregatorIsIgnoredBeforeTargetEpochCheck(t *testi
 	err := aggService.ProcessMessage(context.Background(), nil, agg)
 	require.ErrorIs(t, err, ErrIgnore, "a seen aggregator is ignored before the target epoch is checked")
 	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
+}
+
+func TestAggregateAndProofOutsideSlotWindowIsIgnoredBeforeTargetEpochCheck(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
+	require.NoError(t, sd.OnHeadState(s))
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+	data.Slot += clparams.MainnetBeaconConfig.SlotsPerEpoch
+
+	err := service.ProcessMessage(t.Context(), nil, agg)
+	require.ErrorIs(t, err, errAggregateNotInPropagationRange)
+	require.ErrorIs(t, err, ErrIgnore)
 }
 
 func TestAggregateAndProofSeenAggregatorUnknownBlockIsIgnoredWithoutQueue(t *testing.T) {
@@ -2431,6 +2445,21 @@ func TestAggregateAndProofBlockArrivesDuringHeadStateView(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestAggregateAndProofWrongTargetEpochIsRejectedWhenBlockArrivesDuringHeadStateView(t *testing.T) {
+	agg, s := getAggregateAndProofAndState()
+	service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
+	require.NoError(t, sd.OnHeadState(s))
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	data.Target.Epoch++
+	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
+	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &headViewArrivalForkChoice{
+		lateBlockForkChoice: &lateBlockForkChoice{ForkChoiceStorageMock: fcu, root: data.BeaconBlockRoot},
+	}
+
+	err := service.ProcessMessage(t.Context(), nil, agg)
+	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
 }
 
 func TestAggregateAndProofSecondAggregateOfAnAggregatorInOneBatchIsIgnored(t *testing.T) {

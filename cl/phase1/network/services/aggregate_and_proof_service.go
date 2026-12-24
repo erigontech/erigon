@@ -372,7 +372,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 	}
 	// [REJECT] The aggregate attestation's epoch matches its target -- i.e. aggregate.data.target.epoch == compute_epoch_at_slot(aggregate.data.slot)
-	// Checked only for a block with a header in fork choice, or one recorded as invalid. Any other block counts as unknown below.
+	// The spec ignores an unseen block first: a REJECT here would ask for a ban of the peer for a block that this node has not seen.
 	if aggregateData.Target.Epoch != epoch && (blockHeaderOK || a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot)) {
 		return errors.New("invalid target epoch in aggregate and proof")
 	}
