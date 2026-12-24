@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"net/netip"
 	"reflect"
 	"slices"
 	"testing"
@@ -585,31 +586,9 @@ func TestSetFallbackNodes_DNSHostname(t *testing.T) {
 	db, _ := enode.OpenDB(t.TempDir() + "/node.db")
 	defer db.Close()
 
-	cfg := Config{Log: testlog.Logger(t, log.LvlTrace)}
-	cfg = cfg.withDefaults()
-	tab := &Table{
-		cfg:             cfg,
-		log:             cfg.Log,
-		refreshReq:      make(chan chan struct{}),
-		revalResponseCh: make(chan revalidationResponse),
-		addNodeCh:       make(chan addNodeOp),
-		addNodeHandled:  make(chan bool),
-		trackRequestCh:  make(chan trackRequestOp),
-		initDone:        make(chan struct{}),
-		closeReq:        make(chan struct{}),
-		closed:          make(chan struct{}),
-		ips:             netutil.DistinctNetSet{Subnet: tableSubnet, Limit: tableIPLimit},
-	}
-	for i := range tab.buckets {
-		tab.buckets[i] = &bucket{
-			index: i,
-			ips:   netutil.DistinctNetSet{Subnet: bucketSubnet, Limit: bucketIPLimit},
-		}
-	}
-
-	err := tab.setFallbackNodes([]*enode.Node{node})
+	tab, err := newTable(newPingRecorder(), db, Config{Log: testlog.Logger(t, log.LvlTrace), Bootnodes: []*enode.Node{node}})
 	if err != nil {
-		t.Fatalf("setFallbackNodes failed: %v", err)
+		t.Fatalf("newTable failed: %v", err)
 	}
 	if len(tab.nursery) != 1 {
 		t.Fatalf("expected 1 nursery node, got %d", len(tab.nursery))
@@ -624,6 +603,43 @@ func TestSetFallbackNodes_DNSHostname(t *testing.T) {
 		t.Errorf("expected hostname to be preserved, got %q", resolved.Hostname())
 	}
 	t.Logf("resolved localhost to %v", resolved.IPAddr())
+}
+
+func TestSetFallbackNodes_DNSNetRestrict(t *testing.T) {
+	node := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("node.example")
+	for _, test := range []struct {
+		name, allowed string
+		answer, want  []string
+		wantErr       bool
+	}{
+		{"the allowed address is used", "::1/128", []string{"::1", "::ffff:127.0.0.1"}, []string{"::1"}, false},
+		{"a node with no allowed address is skipped", "10.0.0.0/8", []string{"::1", "::ffff:127.0.0.1"}, nil, false},
+		{"a node with no usable address is an error", "10.0.0.0/8", []string{"0.0.0.0"}, nil, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			allowed := new(netutil.Netlist)
+			allowed.Add(test.allowed)
+			tab, db := newInactiveTestTable(newPingRecorder(), Config{NetRestrict: allowed})
+			defer db.Close()
+
+			lookup := func(context.Context, string, string) (ips []netip.Addr, err error) {
+				for _, ip := range test.answer {
+					ips = append(ips, netip.MustParseAddr(ip))
+				}
+				return ips, nil
+			}
+			if err := tab.setFallbackNodes([]*enode.Node{node}, lookup); (err != nil) != test.wantErr {
+				t.Fatalf("got error %v, want an error: %v", err, test.wantErr)
+			}
+			var got []string
+			for _, n := range tab.nursery {
+				got = append(got, n.IPAddr().String())
+			}
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("bootstrap addresses: got %v, want %v", got, test.want)
+			}
+		})
+	}
 }
 
 // This test checks that canceling waitForNodes while it waits for Table.mutex does
