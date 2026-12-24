@@ -201,7 +201,7 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 	return nil
 }
 
-// The state archive tables have no PQ validator layout or aggregation committee window.
+// The state archive tables have no PQ validator layout.
 func disableStatesArchiveAtPQ(config *clparams.CaplinConfig, beaconConfig *clparams.BeaconChainConfig, logger log.Logger) {
 	if config.ArchiveStates && beaconConfig.IzarForkEpoch != beaconConfig.FarFutureEpoch {
 		logger.Warn("[Caplin] The state archive does not support PQ networks, historical states stay off")

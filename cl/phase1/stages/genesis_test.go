@@ -56,6 +56,7 @@ func TestWriteGenesisBeaconBlockGloas(t *testing.T) {
 	require.NoError(t, err)
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 
+	require.NotNil(t, genesisBeaconBody(genesisState, &config).SyncAggregate)
 	require.NoError(t, writeGenesisBeaconBlock(t.Context(), &Cfg{
 		state: genesisState, beaconCfg: &config, indiciesDB: db,
 	}))
@@ -66,6 +67,45 @@ func TestWriteGenesisBeaconBlockGloas(t *testing.T) {
 	header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, genesisRoot)
 	require.NoError(t, err)
 	require.NotNil(t, header, "the genesis body must match the state's bid and be persisted")
+	require.Equal(t, common.Hash(bodyRoot), header.Header.BodyRoot)
+	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, config.GenesisSlot)
+	require.NoError(t, err)
+	require.Equal(t, common.Hash(genesisRoot), canonicalRoot)
+}
+
+func TestWriteGenesisBeaconBlockIzar(t *testing.T) {
+	config := clparams.MainnetBeaconConfig
+	genesisState := state.New(&config)
+	genesisState.SetVersion(clparams.IzarVersion)
+	genesisHash := common.Hash{0x11}
+	genesisState.SetLatestBlockHash(genesisHash)
+	bid := genesisState.GetLatestExecutionPayloadBid()
+	bid.ParentBlockHash = genesisHash
+	genesisState.SetLatestExecutionPayloadBid(bid)
+
+	body := genesisBeaconBody(genesisState, &config)
+	require.Nil(t, body.SyncAggregate)
+	require.Equal(t, bid, body.SignedExecutionPayloadBid.Message)
+
+	expected := cltypes.NewBeaconBody(&config, clparams.IzarVersion)
+	expected.SignedExecutionPayloadBid.Message = bid
+	bodyRoot, err := expected.HashSSZ()
+	require.NoError(t, err)
+	genesisState.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{BodyRoot: bodyRoot})
+	genesisRoot, err := genesisState.BlockRoot()
+	require.NoError(t, err)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+
+	require.NoError(t, writeGenesisBeaconBlock(t.Context(), &Cfg{
+		state: genesisState, beaconCfg: &config, indiciesDB: db,
+	}))
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, genesisRoot)
+	require.NoError(t, err)
+	require.NotNil(t, header, "the izar genesis body must match the state's bid and be persisted")
 	require.Equal(t, common.Hash(bodyRoot), header.Header.BodyRoot)
 	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, config.GenesisSlot)
 	require.NoError(t, err)

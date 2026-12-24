@@ -6,8 +6,11 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,6 +29,7 @@ func TestDevGenesisBeaconBodyUsesGloasStateBid(t *testing.T) {
 	genesisState.SetLatestExecutionPayloadBid(bid)
 
 	body := devGenesisBeaconBody(genesisState, &cfg)
+	require.NotNil(t, body.SyncAggregate)
 	require.Equal(t, bid, body.SignedExecutionPayloadBid.Message)
 
 	expected := cltypes.NewBeaconBody(&cfg, clparams.GloasVersion)
@@ -125,4 +129,64 @@ func TestUpgradeGenesisStateRejectsUnknownVersion(t *testing.T) {
 	genesisState.SetVersion(clparams.HighestStateVersion)
 
 	require.Error(t, upgradeGenesisState(genesisState, clparams.HighestStateVersion, clparams.HighestStateVersion+1))
+}
+
+func TestDevGenesisBeaconBodyIzar(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	genesisState := state.New(&cfg)
+	genesisState.SetVersion(clparams.IzarVersion)
+
+	bid := &cltypes.ExecutionPayloadBid{
+		ParentBlockHash:       common.HexToHash("0x01"),
+		BlockHash:             common.HexToHash("0x02"),
+		GasLimit:              30_000_000,
+		BlobKzgCommitments:    *solid.NewStaticProgressiveListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48),
+		ExecutionRequestsRoot: common.HexToHash("0x03"),
+	}
+	genesisState.SetLatestExecutionPayloadBid(bid)
+
+	body := devGenesisBeaconBody(genesisState, &cfg)
+	require.Nil(t, body.SyncAggregate)
+	require.Equal(t, bid, body.SignedExecutionPayloadBid.Message)
+
+	expected := cltypes.NewBeaconBody(&cfg, clparams.IzarVersion)
+	expected.SignedExecutionPayloadBid.Message = bid
+	expectedRoot, err := expected.HashSSZ()
+	require.NoError(t, err)
+	bodyRoot, err := body.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, expectedRoot, bodyRoot)
+}
+
+func TestWriteDevGenesisBeaconBlockIzar(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	genesisState := state.New(&cfg)
+	genesisState.SetVersion(clparams.IzarVersion)
+	genesisHash := common.Hash{0x11}
+	genesisState.SetLatestBlockHash(genesisHash)
+	bid := genesisState.GetLatestExecutionPayloadBid()
+	bid.ParentBlockHash = genesisHash
+	genesisState.SetLatestExecutionPayloadBid(bid)
+
+	expected := cltypes.NewBeaconBody(&cfg, clparams.IzarVersion)
+	expected.SignedExecutionPayloadBid.Message = bid
+	bodyRoot, err := expected.HashSSZ()
+	require.NoError(t, err)
+	genesisState.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{BodyRoot: bodyRoot})
+	genesisRoot, err := genesisState.BlockRoot()
+	require.NoError(t, err)
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, writeDevGenesisBeaconBlock(t.Context(), genesisState, &cfg, db))
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, genesisRoot)
+	require.NoError(t, err)
+	require.NotNil(t, header, "the izar genesis body must match the state's bid and be persisted")
+	require.Equal(t, common.Hash(bodyRoot), header.Header.BodyRoot)
+	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, cfg.GenesisSlot)
+	require.NoError(t, err)
+	require.Equal(t, common.Hash(genesisRoot), canonicalRoot)
 }

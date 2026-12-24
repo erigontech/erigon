@@ -76,7 +76,7 @@ func writeDevGenesisBeaconBlock(ctx context.Context, genesisState *state.Caching
 func devGenesisBeaconBody(genesisState *state.CachingBeaconState, cfg *clparams.BeaconChainConfig) *cltypes.BeaconBody {
 	version := genesisState.Version()
 	body := cltypes.NewBeaconBody(cfg, version)
-	if version >= clparams.AltairVersion {
+	if version.HasSyncCommittee() {
 		body.SyncAggregate = cltypes.NewSyncAggregateWithSize(int(cfg.SyncCommitteeSize) / 8)
 	}
 	if version >= clparams.BellatrixVersion && version < clparams.GloasVersion {

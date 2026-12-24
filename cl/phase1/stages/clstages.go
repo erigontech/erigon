@@ -623,23 +623,8 @@ func writeGenesisBeaconBlock(ctx context.Context, cfg *Cfg) error {
 	// The genesis block body is BeaconBlockBody() with all default/empty values per the spec.
 	// SyncAggregate needs preset-aware bitvector sizing; ExecutionPayload sub-fields
 	// must be initialized (non-nil) for SSZ encoding.
-	body := blk.Body
-	if version >= clparams.AltairVersion {
-		body.SyncAggregate = cltypes.NewSyncAggregateWithSize(int(cfg.beaconCfg.SyncCommitteeSize) / 8)
-	}
-	// [Modified in Gloas:EIP7732] GLOAS blocks do not have ExecutionPayload in the body.
-	if version >= clparams.BellatrixVersion && version < clparams.GloasVersion {
-		body.ExecutionPayload.Extra = solid.NewExtraData()
-		body.ExecutionPayload.Transactions = &solid.TransactionsSSZ{}
-		if version >= clparams.CapellaVersion {
-			body.ExecutionPayload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.beaconCfg.MaxWithdrawalsPerPayload), 44)
-		}
-	}
-	if version >= clparams.GloasVersion {
-		if bid := cfg.state.GetLatestExecutionPayloadBid(); bid != nil {
-			body.SignedExecutionPayloadBid.Message = bid
-		}
-	}
+	body := genesisBeaconBody(cfg.state, cfg.beaconCfg)
+	blk.Body = body
 
 	bodyRoot, err := body.HashSSZ()
 	if err != nil {
@@ -664,6 +649,28 @@ func writeGenesisBeaconBlock(ctx context.Context, cfg *Cfg) error {
 	return cfg.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
 		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, genesisBlock, true)
 	})
+}
+
+func genesisBeaconBody(genesisState *state.CachingBeaconState, beaconCfg *clparams.BeaconChainConfig) *cltypes.BeaconBody {
+	version := genesisState.Version()
+	body := cltypes.NewBeaconBody(beaconCfg, version)
+	if version.HasSyncCommittee() {
+		body.SyncAggregate = cltypes.NewSyncAggregateWithSize(int(beaconCfg.SyncCommitteeSize) / 8)
+	}
+	// [Modified in Gloas:EIP7732] GLOAS blocks do not have ExecutionPayload in the body.
+	if version >= clparams.BellatrixVersion && version < clparams.GloasVersion {
+		body.ExecutionPayload.Extra = solid.NewExtraData()
+		body.ExecutionPayload.Transactions = &solid.TransactionsSSZ{}
+		if version >= clparams.CapellaVersion {
+			body.ExecutionPayload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(beaconCfg.MaxWithdrawalsPerPayload), 44)
+		}
+	}
+	if version >= clparams.GloasVersion {
+		if bid := genesisState.GetLatestExecutionPayloadBid(); bid != nil {
+			body.SignedExecutionPayloadBid.Message = bid
+		}
+	}
+	return body
 }
 
 // refreshStatusFromForkChoice updates the advertised P2P status using local forkchoice state.
