@@ -1557,6 +1557,21 @@ func TestArchiveLoopWaitsForBackfillWithSnapgenOff(t *testing.T) {
 	}
 }
 
+func TestAntiquateResumesAfterFailedIndexBuild(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(19_999, 72_000, 500), common.Hash{1}, 90_000)
+	idx := strings.TrimSuffix(snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 20_000, 30_000).Path, ".seg") + ".idx"
+	require.NoError(t, os.Mkdir(idx, 0o700))
+	require.ErrorContains(t, a.antiquate(), "idx:")
+	require.NoError(t, os.Remove(idx))
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		_, _, err := beacon_indicies.PruneBlocksLimit(tx, 0, 31_000, 0)
+		return err
+	}))
+	_ = a.antiquate()
+	err := a.antiquate()
+	require.True(t, err != nil || a.sn.BlocksAvailable() > 0, "freeze stalled silently: err=%v available=%d", err, a.sn.BlocksAvailable())
+}
+
 func TestPrunedFreezeRequiresWritableMarker(t *testing.T) {
 	testFreezeRange(t, func(t *testing.T, a *Antiquary, _ *recordingDownloader, _, _ uint64) {
 		marker := filepath.Join(a.dirs.Snap, "caplin-private.txt")
