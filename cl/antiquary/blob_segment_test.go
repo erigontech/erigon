@@ -29,13 +29,19 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/integrity"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -58,6 +64,7 @@ func TestNextBlobSegment(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
 		frozen              frozenSegments
+		start               uint64
 		from, to, backlogTo uint64
 		ok                  bool
 	}{
@@ -75,9 +82,26 @@ func TestNextBlobSegment(t *testing.T) {
 			name: "no blob segments yet starts at the Deneb segment", frozen: frozenSegments{blocksTo: 4_280_000},
 			from: 4_240_000, to: 4_250_000, backlogTo: 4_280_000, ok: true,
 		},
+		{
+			name: "a bounded archive starts at the boundary above its start", frozen: frozenSegments{blocksTo: 4_300_000}, start: 4_265_000,
+			from: 4_270_000, to: 4_280_000, backlogTo: 4_300_000, ok: true,
+		},
+		{
+			name: "a start on a boundary is the first segment", frozen: frozenSegments{blocksTo: 4_300_000}, start: 4_270_000,
+			from: 4_270_000, to: 4_280_000, backlogTo: 4_300_000, ok: true,
+		},
+		{
+			name: "a start below Deneb changes nothing", frozen: frozenSegments{blocksTo: 4_280_000}, start: 1_000,
+			from: 4_240_000, to: 4_250_000, backlogTo: 4_280_000, ok: true,
+		},
+		{
+			name: "a visible blob segment wins over the start", frozen: frozenSegments{blobsTo: 4_250_000, blocksTo: 4_300_000}, start: 4_265_000,
+			from: 4_250_000, to: 4_260_000, backlogTo: 4_300_000, ok: true,
+		},
+		{name: "blocks short of a whole segment past the start", frozen: frozenSegments{blocksTo: 4_279_999}, start: 4_265_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			from, to, backlogTo, ok := nextBlobSegment(tc.frozen, cfg)
+			from, to, backlogTo, ok := nextBlobSegment(tc.frozen, cfg, tc.start)
 			require.Equal(t, tc.ok, ok)
 			require.Equal(t, tc.from, from)
 			require.Equal(t, tc.to, to)
@@ -91,7 +115,7 @@ func TestNextBlobSegment(t *testing.T) {
 func TestNextBlobSegmentKeepsTheBacklogForCompressionParallelism(t *testing.T) {
 	cfg := &clparams.BeaconChainConfig{DenebForkEpoch: 132_608, SlotsPerEpoch: 32}
 
-	from, to, backlogTo, ok := nextBlobSegment(frozenSegments{blobsTo: 11_240_000, blocksTo: 11_260_000}, cfg)
+	from, to, backlogTo, ok := nextBlobSegment(frozenSegments{blobsTo: 11_240_000, blocksTo: 11_260_000}, cfg, 0)
 
 	require.True(t, ok)
 	require.False(t, isBlobBacklog(from, to))
@@ -145,4 +169,141 @@ func TestAntiquateBlobsWaitsForALostSidecarFile(t *testing.T) {
 	count, err := storage.KzgCommitmentsCount(t.Context(), root)
 	require.NoError(t, err)
 	require.Zero(t, count, "the retired sidecars are pruned from the store")
+}
+
+type blobStep struct {
+	a       *Antiquary
+	sn      *freezeblocks.CaplinSnapshots
+	storage blob_storage.BlobStorage
+	db      kv.RwDB
+	dirs    datadir.Dirs
+	cfg     *clparams.BeaconChainConfig
+	reader  *tests.MockBlockReader
+	logger  log.Logger
+}
+
+// newBlobStep has frozen beacon blocks up to blocksTo and no hot blobs.
+func newBlobStep(t *testing.T, denebEpoch, blocksTo uint64, blobSegmentsFrom ...uint64) *blobStep {
+	t.Helper()
+	b := &blobStep{dirs: datadir.New(t.TempDir()), reader: tests.NewMockBlockReader(), logger: log.New()}
+	for from := uint64(0); from < blocksTo; from += snaptype.CaplinMergeLimit {
+		writeCaplinSegment(t, b.dirs, snaptype.BeaconBlocks, from, b.logger)
+	}
+	for _, from := range blobSegmentsFrom {
+		writeCaplinSegment(t, b.dirs, snaptype.BlobSidecars, from, b.logger)
+	}
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = denebEpoch
+	b.cfg = &cfg
+	b.db = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	b.storage = blob_storage.NewBlobStore(b.db, afero.NewMemMapFs())
+	b.sn = b.reopen(t)
+	b.a = NewAntiquary(t.Context(), b.storage, nil, nil, b.cfg, b.dirs, nil, b.db, nil, b.sn, b.reader, nil, b.logger, false, false, true, true, nil)
+	return b
+}
+
+func (b *blobStep) reopen(t *testing.T) *freezeblocks.CaplinSnapshots {
+	t.Helper()
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, b.cfg, b.dirs, b.logger)
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+	return sn
+}
+
+// addBlobBlock puts a canonical block with one blob at slot, without its sidecar.
+func (b *blobStep) addBlobBlock(t *testing.T, slot uint64) common.Hash {
+	t.Helper()
+	root := common.Hash{byte(slot), byte(slot >> 8), 1}
+	require.NoError(t, b.db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.MarkRootCanonical(tx, slot, root)
+	}))
+	block := cltypes.NewSignedBeaconBlock(b.cfg, clparams.DenebVersion)
+	block.Block.Slot = slot
+	block.Block.Body.BlobKzgCommitments.Append(&cltypes.KZGCommitment{})
+	b.reader.U[slot] = block
+	return root
+}
+
+func (b *blobStep) storeSidecar(t *testing.T, slot uint64, root common.Hash) {
+	t.Helper()
+	require.NoError(t, b.storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{{
+		SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot}},
+		CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
+	}}))
+}
+
+func (b *blobStep) hasHotBlob(t *testing.T, slot uint64, root common.Hash) bool {
+	t.Helper()
+	sidecars, found, err := b.storage.ReadBlobSidecars(t.Context(), slot, root)
+	require.NoError(t, err)
+	return found && len(sidecars) == 1
+}
+
+// writeCaplinSegment writes one indexed segment of empty words.
+func writeCaplinSegment(t *testing.T, dirs datadir.Dirs, segmentType snaptype.Type, from uint64, logger log.Logger) {
+	t.Helper()
+	f, _, ok := snaptype.ParseFileName(dirs.Snap, segmentType.FileName(version.ZeroVersion, from, from+snaptype.CaplinMergeLimit))
+	require.True(t, ok)
+	c, err := seg.NewCompressor(t.Context(), "test", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	for range snaptype.CaplinMergeLimit {
+		require.NoError(t, c.AddWord(nil))
+	}
+	require.NoError(t, c.Compress())
+	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 0, dirs.Tmp, &background.Progress{}, log.LvlDebug, logger))
+}
+
+func blobSegmentStarts(sn *freezeblocks.CaplinSnapshots) []uint64 {
+	view := sn.View()
+	defer view.Close()
+	var starts []uint64
+	for _, segment := range view.BlobSidecars() {
+		starts = append(starts, segment.From())
+	}
+	return starts
+}
+
+func TestAntiquateBlobsStartsABoundedArchiveAtItsStart(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	for _, tc := range []struct {
+		name     string
+		existing []uint64
+		start    uint64
+		visible  []uint64
+	}{
+		{name: "full archive starts at Deneb", visible: []uint64{0}},
+		{name: "bounded archive starts at the boundary above its start", start: limit + limit/2, visible: []uint64{2 * limit}},
+		{name: "a visible blob segment wins over the start", existing: []uint64{0}, start: 2*limit + limit/2, visible: []uint64{0, limit}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBlobStep(t, 0, 3*limit, tc.existing...)
+			b.a.SetBlobsArchiveFromSlot(tc.start)
+
+			require.NoError(t, b.a.antiquateBlobs())
+
+			require.Equal(t, tc.visible, blobSegmentStarts(b.sn))
+		})
+	}
+}
+
+func TestBlobArchiveStartingOnABoundaryPassesTheIntegrityCheckAfterReopen(t *testing.T) {
+	const start = uint64(2 * snaptype.CaplinMergeLimit)
+	b := newBlobStep(t, 0, 3*snaptype.CaplinMergeLimit)
+	require.NoError(t, b.db.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, start)
+	}))
+	b.a.SetBlobsArchiveFromSlot(start)
+	require.NoError(t, b.a.antiquateBlobs())
+
+	var stored uint64
+	require.NoError(t, b.db.View(t.Context(), func(tx kv.Tx) (err error) {
+		stored, err = rawdb.ReadCaplinBlobsArchiveFromSlot(tx)
+		return err
+	}))
+	require.Equal(t, start, stored)
+	sn := b.reopen(t)
+	require.Equal(t, []uint64{stored}, blobSegmentStarts(sn))
+	require.NoError(t, integrity.CheckCaplinBlobSidecars(t.Context(), b.db, sn, b.cfg, stored, true, nil, b.logger))
 }

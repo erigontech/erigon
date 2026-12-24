@@ -79,6 +79,7 @@ type Antiquary struct {
 	blobBackfilled                 *atomic.Bool
 	cfg                            *clparams.BeaconChainConfig
 	states, blocks, blobs, snapgen bool
+	blobsArchiveFromSlot           uint64
 
 	validatorsTable *state_accessors.StaticValidatorTable
 	genesisState    *state.CachingBeaconState
@@ -567,6 +568,10 @@ func (s *Antiquary) NotifyBlobBackfilled(completed bool) {
 	s.blobBackfilled.Store(completed)
 }
 
+func (s *Antiquary) SetBlobsArchiveFromSlot(slot uint64) {
+	s.blobsArchiveFromSlot = slot
+}
+
 // RetireBlobSnapshotsBelow drops blob snapshot segments that hold nothing at or above floor
 // and stops seeding them.
 func (s *Antiquary) RetireBlobSnapshotsBelow(floor uint64) error {
@@ -621,12 +626,15 @@ type blobRetirementSnapshots interface {
 // nextBlobSegment returns the dump bounds of the next blob segment to retire and the end of
 // the whole pending backlog, which decides the compression parallelism. Retiring one segment
 // per attempt publishes each segment as soon as it is written, instead of after the backlog.
-func nextBlobSegment(sn blobRetirementSnapshots, cfg *clparams.BeaconChainConfig) (from, to, backlogTo uint64, ok bool) {
+func nextBlobSegment(sn blobRetirementSnapshots, cfg *clparams.BeaconChainConfig, archiveFromSlot uint64) (from, to, backlogTo uint64, ok bool) {
 	// Both frontiers are exclusive segment ends: BlocksAvailable is the last frozen slot and
 	// would hold every blob segment back by one block segment.
 	frozenBlobs, frozenBlocks := sn.FrozenBlobs(), sn.VisibleSegmentsMaxTo(snaptype.BeaconBlocks.Enum())
 	minimumBlobsProgress := ((cfg.DenebForkEpoch * cfg.SlotsPerEpoch) / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
 	from = max(frozenBlobs, minimumBlobsProgress)
+	if frozenBlobs == 0 {
+		from = max(from, (archiveFromSlot+snaptype.CaplinMergeLimit-1)/snaptype.CaplinMergeLimit*snaptype.CaplinMergeLimit)
+	}
 	if frozenBlocks < from+snaptype.CaplinMergeLimit {
 		return 0, 0, 0, false
 	}
@@ -704,7 +712,7 @@ func (s *Antiquary) antiquateBlobs() error {
 	}
 	defer roTx.Rollback()
 	// perform blob antiquation if it is time to.
-	currentBlobsProgress, to, backlogTo, ok := nextBlobSegment(s.sn, s.cfg)
+	currentBlobsProgress, to, backlogTo, ok := nextBlobSegment(s.sn, s.cfg, s.blobsArchiveFromSlot)
 	if !ok {
 		return nil
 	}
