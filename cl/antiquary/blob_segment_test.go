@@ -528,3 +528,27 @@ func TestAntiquateBlobsWaitsWhileTheBackfillStillFetchesTheGap(t *testing.T) {
 		})
 	}
 }
+
+func TestBackfillFetchesALostHotBlobBelowTheFirstBlobSegment(t *testing.T) {
+	const limit = uint64(snaptype.CaplinMergeLimit)
+	const start, currentSlot, lost, frozen = limit + limit/2, uint64(32_000), uint64(13_000), uint64(25_000)
+	b := newBlobStep(t, 0, 3*limit)
+	b.cfg.MinEpochsForBlobSidecarsRequests = 625
+	b.a.SetBlobsArchiveFromSlot(start, func() uint64 { return currentSlot })
+	root := b.addBlobBlock(t, lost)
+	b.storeSidecar(t, lost, root)
+	frozenRoot := b.addBlobBlock(t, frozen)
+	b.storeSidecar(t, frozen, frozenRoot)
+	require.NoError(t, b.a.antiquateBlobs())
+	require.Equal(t, []uint64{2 * limit}, blobSegmentStarts(b.sn))
+
+	require.True(t, b.hasHotBlob(t, lost, root))
+	require.False(t, b.hasHotBlob(t, frozen, frozenRoot))
+	require.Less(t, lost, b.sn.FrozenBlobs())
+	_, held, done := b.sn.ViewSingleFile(snaptype.BlobSidecars, lost)
+	done()
+	require.False(t, held)
+
+	require.NoError(t, b.storage.RemoveBlobSidecars(t.Context(), lost, root))
+	require.Contains(t, b.backfillRequest(t, start, currentSlot), fmt.Sprintf("%x", root))
+}
