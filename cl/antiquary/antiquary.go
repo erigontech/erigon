@@ -80,6 +80,7 @@ type Antiquary struct {
 	cfg                            *clparams.BeaconChainConfig
 	states, blocks, blobs, snapgen bool
 	blobsArchiveFromSlot           uint64
+	currentSlot                    func() uint64
 
 	validatorsTable *state_accessors.StaticValidatorTable
 	genesisState    *state.CachingBeaconState
@@ -568,8 +569,9 @@ func (s *Antiquary) NotifyBlobBackfilled(completed bool) {
 	s.blobBackfilled.Store(completed)
 }
 
-func (s *Antiquary) SetBlobsArchiveFromSlot(slot uint64) {
+func (s *Antiquary) SetBlobsArchiveFromSlot(slot uint64, currentSlot func() uint64) {
 	s.blobsArchiveFromSlot = slot
+	s.currentSlot = currentSlot
 }
 
 // RetireBlobSnapshotsBelow drops blob snapshot segments that hold nothing at or above floor
@@ -719,7 +721,8 @@ func (s *Antiquary) antiquateBlobs() error {
 	blobCount := freezeblocks.BlobCountFromBlocks(s.ctx, s.sn, s.snReader)
 	requiredFrom := currentBlobsProgress
 	if s.blobsArchiveFromSlot > 0 && s.sn.FrozenBlobs() == 0 {
-		requiredFrom = min(requiredFrom, s.blobsArchiveFromSlot)
+		serveFloor := s.cfg.BlobSidecarServeRangeStartSlot(s.currentSlot())
+		requiredFrom = max(s.cfg.DenebForkEpoch*s.cfg.SlotsPerEpoch, clparams.MinBlobRetentionFloor(s.blobsArchiveFromSlot, serveFloor))
 	}
 	complete, err := s.blobSegmentComplete(roTx, requiredFrom, to, blobCount)
 	if err != nil || !complete {

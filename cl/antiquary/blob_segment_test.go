@@ -17,11 +17,18 @@
 package antiquary
 
 import (
+	"context"
 	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -29,6 +36,9 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
+	"github.com/erigontech/erigon/cl/phase1/network"
+	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -45,6 +55,7 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
 // frozenSegments models the snapshot frontiers by where the last blob and block segments end.
@@ -280,7 +291,7 @@ func TestAntiquateBlobsStartsABoundedArchiveAtItsStart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newBlobStep(t, 0, 3*limit, tc.existing...)
-			b.a.SetBlobsArchiveFromSlot(tc.start)
+			b.a.SetBlobsArchiveFromSlot(tc.start, windowAboveEveryStart)
 
 			require.NoError(t, b.a.antiquateBlobs())
 
@@ -294,7 +305,7 @@ func TestAntiquateBlobsWaitsForTheBlobsBetweenTheStartAndTheFirstSegment(t *test
 	const limit = snaptype.CaplinMergeLimit
 	const slot = uint64(limit + limit/2 + 1)
 	b := newBlobStep(t, 0, 3*limit)
-	b.a.SetBlobsArchiveFromSlot(limit + limit/2)
+	b.a.SetBlobsArchiveFromSlot(limit+limit/2, windowAboveEveryStart)
 	root := b.addBlobBlock(t, slot)
 
 	require.NoError(t, b.a.antiquateBlobs())
@@ -315,7 +326,7 @@ func TestBoundedBlobArchivePassesTheIntegrityCheckAfterReopen(t *testing.T) {
 			require.NoError(t, b.db.Update(t.Context(), func(tx kv.RwTx) error {
 				return rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, start)
 			}))
-			b.a.SetBlobsArchiveFromSlot(start)
+			b.a.SetBlobsArchiveFromSlot(start, windowAboveEveryStart)
 			require.NoError(t, b.a.antiquateBlobs())
 
 			var stored uint64
@@ -358,4 +369,115 @@ func TestAntiquateBlobsRemovesHotBlobsOnlyOnceTheirSegmentIsVisible(t *testing.T
 			require.Equal(t, tc.hot, b.hasHotBlob(t, slot, root))
 		})
 	}
+}
+
+func windowAboveEveryStart() uint64 { return 10_000_000 }
+
+type noPeers struct{ sentinelproto.SentinelClient }
+
+func (noPeers) GetPeers(context.Context, *sentinelproto.EmptyMessage, ...grpc.CallOption) (*sentinelproto.PeerCount, error) {
+	return &sentinelproto.PeerCount{}, nil
+}
+
+type alwaysSynced struct{}
+
+func (alwaysSynced) Synced() bool { return true }
+
+func (b *blobStep) backfillRequest(t *testing.T, start, currentSlot uint64) string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	asked := make(chan string, 1)
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case asked <- r.URL.Path:
+		default:
+		}
+		http.NotFound(w, r)
+	}))
+	defer endpoint.Close()
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(currentSlot / b.cfg.SlotsPerEpoch).AnyTimes()
+	clock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.DenebVersion).AnyTimes()
+	downloader := network.NewBlobHistoryDownloader(ctx, b.cfg, clock, rpc.NewBeaconRpcP2P(ctx, noPeers{}, b.cfg, clock), b.db, b.storage, b.reader, b.sn, alwaysSynced{}, nil, true, start, false, b.logger)
+	downloader.SetBlobEndpoints([]string{endpoint.URL}, 1)
+	downloader.SetHeadSlot(currentSlot)
+	finished := make(chan struct{})
+	downloader.SetNotifyBlobBackfilled(network.NewBlobBackfilledNotifier(func(completed bool) {
+		if completed {
+			close(finished)
+		}
+	}))
+	downloader.Start()
+	var path string
+	select {
+	case path = <-asked:
+	case <-finished:
+	case <-time.After(time.Minute):
+		t.Fatal("the backfill pass neither asked for a blob nor finished")
+	}
+	cancel()
+	require.Eventually(t, func() bool { return !downloader.Running() }, time.Minute, time.Millisecond)
+	return path
+}
+
+func TestFirstBoundedBlobDumpKeepsTheServingWindowReachable(t *testing.T) {
+	const limit = uint64(snaptype.CaplinMergeLimit)
+	const start = limit + limit/2
+	const currentSlot = uint64(32_000)
+	const serveFloor = uint64(12_000)
+	for _, tc := range []struct {
+		name  string
+		slot  uint64
+		waits bool
+	}{
+		{name: "a missing blob inside the window", slot: serveFloor + 1_000, waits: true},
+		{name: "a missing blob that left the window", slot: serveFloor - 1_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBlobStep(t, 0, 3*limit)
+			b.cfg.MinEpochsForBlobSidecarsRequests = 625
+			require.Equal(t, serveFloor, b.cfg.BlobSidecarServeRangeStartSlot(currentSlot))
+			b.a.SetBlobsArchiveFromSlot(start, func() uint64 { return currentSlot })
+			root := b.addBlobBlock(t, tc.slot)
+
+			require.NoError(t, b.a.antiquateBlobs())
+
+			asked := b.backfillRequest(t, start, currentSlot)
+			if tc.waits {
+				require.Contains(t, asked, fmt.Sprintf("%x", root), "the backfill no longer asks for the blob")
+				require.Empty(t, blobSegmentStarts(b.sn))
+				b.storeSidecar(t, tc.slot, root)
+				require.NoError(t, b.a.antiquateBlobs())
+			} else {
+				require.Empty(t, asked)
+			}
+			require.Equal(t, []uint64{2 * limit}, blobSegmentStarts(b.sn))
+		})
+	}
+}
+
+type lowestSlotReader struct {
+	freezeblocks.BeaconSnapshotReader
+	lowest uint64
+}
+
+func (r *lowestSlotReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	r.lowest = min(r.lowest, slot)
+	return r.BeaconSnapshotReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+}
+
+func TestFirstBoundedBlobDumpReadsNoBlockBelowDeneb(t *testing.T) {
+	const limit = uint64(snaptype.CaplinMergeLimit)
+	const denebEpoch = 2 * limit / 32
+	b := newBlobStep(t, denebEpoch, 3*limit)
+	reader := &lowestSlotReader{BeaconSnapshotReader: b.reader, lowest: math.MaxUint64}
+	b.a.snReader = reader
+	b.a.SetBlobsArchiveFromSlot(limit/2, windowAboveEveryStart)
+
+	require.NoError(t, b.a.antiquateBlobs())
+
+	require.Equal(t, []uint64{2 * limit}, blobSegmentStarts(b.sn))
+	require.Equal(t, 2*limit, reader.lowest)
 }
