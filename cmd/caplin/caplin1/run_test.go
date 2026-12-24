@@ -52,6 +52,8 @@ import (
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
+const caplinCaseDirKey = "ERIGON_TEST_CAPLIN_CASE_DIR"
+
 func caplinStartCase(t *testing.T, name string, test func(*testing.T)) {
 	t.Helper()
 	t.Run(name, func(t *testing.T) {
@@ -62,7 +64,7 @@ func caplinStartCase(t *testing.T, name string, test func(*testing.T)) {
 		}
 		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(t.Name()), "/", "$/^") + "$"
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.timeout=180s", "-test.run="+pattern)
-		cmd.Env = append(os.Environ(), key+"="+t.Name())
+		cmd.Env = append(os.Environ(), key+"="+t.Name(), caplinCaseDirKey+"="+t.TempDir())
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "%s", out)
 	})
@@ -187,7 +189,7 @@ func TestCaplinChecksStoredRootAgainstSuppliedDevGenesis(t *testing.T) {
 
 func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 	caplinStartCase(t, "stored_genesis_time", func(t *testing.T) {
-		dirs := datadir.New(t.TempDir())
+		dirs := datadir.New(os.Getenv(caplinCaseDirKey))
 		_, supplied := embeddedGenesis(t, "sepolia")
 		stored, err := supplied.Copy()
 		require.NoError(t, err)
