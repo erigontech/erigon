@@ -382,16 +382,16 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 }
 
 type cursorInfo struct {
-	bucket   string
-	c        kv.Cursor
-	k, v     []byte // fields to save current position of cursor - used when Tx reopen
-	seekPast []byte
-	onNext   bool
+	bucket string
+	c      kv.Cursor
+	k, v   []byte // fields to save current position of cursor - used when Tx reopen
+	onRow  bool
+	lost   bool
 }
 
 func (ci *cursorInfo) save() error {
-	if ci.seekPast != nil {
-		ci.k, ci.v = ci.seekPast, nil
+	ci.k, ci.v = nil, nil
+	if !ci.onRow {
 		return nil
 	}
 	k, v, err := ci.c.Current()
@@ -405,33 +405,24 @@ func (ci *cursorInfo) restore(tx kv.TemporalTx) error {
 		return err
 	}
 	ci.c = c
-	if ci.k == nil {
-		return nil
+	var k []byte
+	if ci.k != nil {
+		if dup, ok := c.(kv.CursorDupSort); ok {
+			k, _, err = dup.SeekBothExact(ci.k, ci.v)
+		} else {
+			k, _, err = c.SeekExact(ci.k)
+		}
 	}
-	k, v, err := seekPosition(c, ci.k, ci.v)
-	_, dupSort := c.(kv.CursorDupSort)
-	ci.onNext = k != nil && (ci.onNext || ci.seekPast != nil || !bytes.Equal(k, ci.k) || dupSort && !bytes.Equal(v, ci.v))
+	ci.onRow, ci.lost = k != nil, k == nil
 	return err
 }
 
-func seekPosition(c kv.Cursor, k, v []byte) ([]byte, []byte, error) {
-	foundK, foundV, err := c.Seek(k)
-	dup, ok := c.(kv.CursorDupSort)
-	if err != nil || !ok || len(v) == 0 || !bytes.Equal(foundK, k) {
-		return foundK, foundV, err
-	}
-	dupV, err := dup.SeekBothRange(k, v)
-	if err != nil || dupV != nil {
-		return foundK, dupV, err
-	}
-	return c.Seek(append(bytes.Clone(k), 0))
-}
-
 func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cursor) error {
-	if ci.onNext {
+	if ci.lost {
 		switch in.Op {
-		case remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP, remoteproto.Op_NEXT_DUP, remoteproto.Op_NEXT_NO_DUP, remoteproto.Op_PREV_DUP, remoteproto.Op_PREV_NO_DUP:
-			return fmt.Errorf("%s: the current row was deleted", in.Op)
+		case remoteproto.Op_FIRST, remoteproto.Op_LAST, remoteproto.Op_SEEK, remoteproto.Op_SEEK_BOTH, remoteproto.Op_SEEK_EXACT, remoteproto.Op_SEEK_BOTH_EXACT:
+		default:
+			return fmt.Errorf("%s: cursor has no position after the read transaction was renewed, seek again", in.Op)
 		}
 	}
 	c := ci.c
@@ -453,11 +444,7 @@ func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cu
 	case remoteproto.Op_LAST_DUP:
 		v, err = c.(kv.CursorDupSort).LastDup()
 	case remoteproto.Op_NEXT:
-		if ci.onNext {
-			k, v, err = c.Current()
-		} else {
-			k, v, err = c.Next()
-		}
+		k, v, err = c.Next()
 	case remoteproto.Op_NEXT_DUP:
 		k, v, err = c.(kv.CursorDupSort).NextDup()
 	case remoteproto.Op_NEXT_NO_DUP:
@@ -478,10 +465,7 @@ func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cu
 	if err != nil {
 		return err
 	}
-	ci.onNext, ci.seekPast = false, nil
-	if in.Op == remoteproto.Op_SEEK && k == nil {
-		ci.seekPast = in.K
-	}
+	ci.onRow, ci.lost = k != nil || v != nil, false
 
 	if err := stream.Send(&remoteproto.Pair{K: k, V: v}); err != nil {
 		return err

@@ -104,37 +104,37 @@ func TestTxRenewKeepsCursorPosition(t *testing.T) {
 	del := func(rows ...string) cursorStep { return cursorStep{del: rows} }
 	put := func(rows ...string) cursorStep { return cursorStep{put: rows} }
 	refuse := func(op remoteproto.Op) cursorStep {
-		return do(op, "server-side error: "+op.String()+": the current row was deleted")
+		return do(op, "server-side error: "+op.String()+": cursor has no position after the read transaction was renewed, seek again")
 	}
 
-	for _, tc := range []struct {
+	type testCase struct {
 		name  string
 		table string
 		steps []cursorStep
-	}{
-		{"plain deleted, next", plain, []cursorStep{seek("c", "c2"), del("c2"), next("e3")}},
-		{"plain deleted, prev", plain, []cursorStep{seek("c", "c2"), del("c2"), prev("a1")}},
+	}
+	cases := []testCase{
+		{"plain kept, next", plain, []cursorStep{seek("c", "c2"), del("a1"), next("e3")}},
+		{"plain kept, prev", plain, []cursorStep{seek("c", "c2"), del("e3"), prev("a1")}},
+		{"plain kept, current", plain, []cursorStep{seek("c", "c2"), del("a1"), current("c2")}},
 		{"plain updated, next", plain, []cursorStep{seek("c", "c2"), put("c7"), next("e3")}},
-		{"plain deleted, two renewals, next", plain, []cursorStep{seek("c", "c2"), del("c2"), open(plain), del(), next("e3")}},
-		{"plain deleted, current, next", plain, []cursorStep{seek("a", "a1"), del("a1"), current("c2"), next("e3")}},
-		{"plain seek past end, prev", plain, []cursorStep{seek("z", "-"), del(), prev("e3")}},
-		{"plain seek past end, row added, next", plain, []cursorStep{seek("z", "-"), put("z9"), next("z9")}},
-		{"plain not positioned, next", plain, []cursorStep{del(), next("a1")}},
-		{"plain not positioned, prev", plain, []cursorStep{del(), prev("e3")}},
-		{"plain last row deleted", plain, []cursorStep{seek("e", "e3"), del("e3"), prev("c2")}},
-		{"dup deleted, next", dupSort, []cursorStep{seekBoth("c", "3"), del("c3"), next("c4"), next("e5")}},
-		{"dup deleted, prev", dupSort, []cursorStep{seekBoth("c", "3"), del("c3"), prev("a2")}},
-		{"dup no later duplicate, next", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), next("e5")}},
-		{"dup not positioned, next", dupSort, []cursorStep{del(), next("a1")}},
-		{"dup last row deleted", dupSort, []cursorStep{seekBoth("e", "6"), del("e6"), prev("e5")}},
-		{"dup deleted, first dup", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), refuse(remoteproto.Op_FIRST_DUP)}},
-		{"dup deleted, last dup", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), refuse(remoteproto.Op_LAST_DUP)}},
-		{"dup deleted, next dup", dupSort, []cursorStep{seekBoth("c", "3"), del("c3"), refuse(remoteproto.Op_NEXT_DUP)}},
-		{"dup deleted, next no dup", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), refuse(remoteproto.Op_NEXT_NO_DUP)}},
-		{"dup deleted, prev dup", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), refuse(remoteproto.Op_PREV_DUP)}},
-		{"dup deleted, prev no dup", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), refuse(remoteproto.Op_PREV_NO_DUP)}},
+		{"plain deleted, next", plain, []cursorStep{seek("c", "c2"), del("c2"), refuse(remoteproto.Op_NEXT)}},
+		{"plain deleted, seek, prev", plain, []cursorStep{seek("c", "c2"), del("c2"), seek("d", "e3"), prev("a1")}},
+		{"plain deleted, two renewals, next", plain, []cursorStep{seek("e", "e3"), del("e3"), open(plain), del(), refuse(remoteproto.Op_NEXT)}},
+		{"plain seek past end, prev", plain, []cursorStep{seek("z", "-"), del(), refuse(remoteproto.Op_PREV)}},
+		{"plain not positioned, next", plain, []cursorStep{del(), refuse(remoteproto.Op_NEXT)}},
+		{"plain not positioned, first", plain, []cursorStep{del(), do(remoteproto.Op_FIRST, "a1"), next("c2")}},
+		{"dup kept, next", dupSort, []cursorStep{seekBoth("c", "3"), del("a1"), next("c4"), next("e5")}},
+		{"dup kept, prev", dupSort, []cursorStep{seekBoth("c", "3"), del("a1"), prev("a2")}},
 		{"dup kept, next dup", dupSort, []cursorStep{seekBoth("c", "3"), del("a1"), do(remoteproto.Op_NEXT_DUP, "c4")}},
+		{"dup deleted, seek", dupSort, []cursorStep{seekBoth("c", "3"), del("c3"), seek("c", "c4"), next("e5")}},
+	}
+	for _, op := range []remoteproto.Op{
+		remoteproto.Op_CURRENT, remoteproto.Op_NEXT, remoteproto.Op_PREV, remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP,
+		remoteproto.Op_NEXT_DUP, remoteproto.Op_NEXT_NO_DUP, remoteproto.Op_PREV_DUP, remoteproto.Op_PREV_NO_DUP,
 	} {
+		cases = append(cases, testCase{"dup deleted, " + op.String(), dupSort, []cursorStep{seekBoth("c", "3"), del("c3"), refuse(op)}})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 			write := func(step cursorStep) {
