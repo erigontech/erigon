@@ -36,7 +36,7 @@ func TestBeaconStateCapellaEncodingDecoding(t *testing.T) {
 	state := New(&clparams.MainnetBeaconConfig)
 	decodedSSZ, err := utils.DecompressSnappy(capellaBeaconSnappyTest, true)
 	require.NoError(t, err)
-	require.NoError(t, state.DecodeSSZ(decodedSSZ, int(clparams.CapellaVersion)))
+	require.NoError(t, state.BeaconState.DecodeSSZ(decodedSSZ, int(clparams.CapellaVersion)))
 	root, err := state.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, common.Hash(root), common.HexToHash("0xb3012b73c02ab66b2779d996f9d33d36e58bf71ffc8f3e12e07024606617a9c0"))

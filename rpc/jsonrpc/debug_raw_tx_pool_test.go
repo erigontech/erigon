@@ -87,6 +87,7 @@ func TestDebugGetRawTransactionFromPool(t *testing.T) {
 	for name, poolErr := range map[string]error{
 		"pool disabled, direct client": txpool.ErrPoolDisabled,
 		"pool disabled, remote client": status.Error(codes.Unknown, txpool.ErrPoolDisabled.Error()),
+		"pool not reachable":           status.Error(codes.Unavailable, "connection refused"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw, err := newAPI(failingTxPool{err: poolErr}).GetRawTransaction(t.Context(), txn.Hash())

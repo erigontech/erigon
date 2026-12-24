@@ -27,7 +27,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -124,6 +124,8 @@ func (s *stubExecutionModule) AddSendersRecovery(blockHash common.Hash, recovery
 		s.addSendersRecoveryFunc(blockHash, recovery)
 	}
 }
+
+func (s *stubExecutionModule) SenderCache() *types.SenderCache { return nil }
 
 func (s *stubExecutionModule) InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) (execmodule.ExecutionStatus, error) {
 	if s.beforeInsert != nil {

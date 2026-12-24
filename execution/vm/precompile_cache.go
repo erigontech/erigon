@@ -21,15 +21,12 @@ import (
 	"encoding/binary"
 	"hash/maphash"
 	"sync/atomic"
-	"unsafe"
 
-	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/dbg"
-	"github.com/erigontech/erigon/execution/cache"
 )
 
 const (
@@ -43,17 +40,46 @@ var (
 
 	precompileSeed, precompileCheckSeed = maphash.MakeSeed(), maphash.MakeSeed()
 	precompileMissed                    = new([4096]atomic.Uint64) // the key of the last cheap miss per slot
-	precompileResults                   = cache.NewByteLRU(8*datasize.MB, func(_ uint64, r precompileResult) int64 {
-		return int64(unsafe.Sizeof(r)) + int64(len(r.output)) + cache.ByteLRUEntryOverheadBytes
-	})
+	// Direct-mapped tables: a new result replaces the one in its slot. Splitting by output size keeps
+	// full tables near 8 MB.
+	precompileSmall = make(precompileTable, 1<<15)
+	precompileLarge = make(precompileTable, 1<<10)
 )
+
+const maxSmallPrecompileOutput = 128
 
 // precompileResult identifies its input by a second hash with an independent per-process seed: the
 // 128 bits of key and check cannot be targeted from outside, and the input is not kept, so entries stay small.
+// A result is never changed after it is stored, so a reader sees one whole entry.
 type precompileResult struct {
-	domain [21]byte
-	check  uint64
-	output []byte
+	key, check uint64
+	domain     [21]byte
+	output     []byte
+}
+
+type precompileTable []atomic.Pointer[precompileResult]
+
+func (t precompileTable) get(key, check uint64, domain *[21]byte) ([]byte, bool) {
+	r := t[key&uint64(len(t)-1)].Load()
+	if r == nil || r.key != key || r.check != check || r.domain != *domain {
+		return nil, false
+	}
+	return r.output, true
+}
+
+func lookupPrecompileResult(key, check uint64, domain *[21]byte) ([]byte, bool) {
+	if output, ok := precompileSmall.get(key, check, domain); ok {
+		return output, true
+	}
+	return precompileLarge.get(key, check, domain)
+}
+
+func storePrecompileResult(r *precompileResult) {
+	t := precompileSmall
+	if len(r.output) > maxSmallPrecompileOutput {
+		t = precompileLarge
+	}
+	t[r.key&uint64(len(t)-1)].Store(r)
 }
 
 type cachedPrecompile struct {
@@ -88,24 +114,48 @@ func newCachedPrecompile(p PrecompiledContract, normalize func([]byte) ([]byte, 
 }
 
 func (c *cachedPrecompile) Run(input []byte) ([]byte, error) {
+	return c.runCached(nil, input, false)
+}
+
+func (c *cachedPrecompile) RunAppend(dst, input []byte) ([]byte, error) {
+	return c.runCached(dst, input, true)
+}
+
+// runCached appends the output to dst. Without appendOutput, dst is nil and a precompile that cannot append
+// returns its own output, as it does without the cache.
+func (c *cachedPrecompile) runCached(dst, input []byte, appendOutput bool) ([]byte, error) {
 	in, ok := c.normalize(input)
 	if !ok || len(in) > maxCachedPrecompileInput {
-		return c.PrecompiledContract.Run(input)
+		return c.run(dst, input, appendOutput)
 	}
 	gas := c.RequiredGas(input)
 	// Below its key length a call costs less than the insert a miss pays.
 	if gas < uint64(len(in)) {
-		return c.PrecompiledContract.Run(input)
+		return c.run(dst, input, appendOutput)
 	}
 	key, check := maphash.Bytes(precompileSeed, in)^c.domainHash, maphash.Bytes(precompileCheckSeed, in)
-	if r, ok := precompileResults.Get(key); ok && r.domain == c.domain && r.check == check {
-		return bytes.Clone(r.output), nil
+	if output, ok := lookupPrecompileResult(key, check, &c.domain); ok {
+		return append(dst, output...), nil
 	}
-	output, err := c.PrecompiledContract.Run(input)
-	if err == nil && len(output) <= 1024 && admit(key, gas) {
-		precompileResults.Add(key, precompileResult{domain: c.domain, check: check, output: bytes.Clone(output)})
+	out, err := c.run(dst, input, appendOutput)
+	if err != nil {
+		return out, err
 	}
-	return output, err
+	if output := out[len(dst):]; len(output) <= 1024 && admit(key, gas) {
+		storePrecompileResult(&precompileResult{key: key, check: check, domain: c.domain, output: bytes.Clone(output)})
+	}
+	return out, nil
+}
+
+func (c *cachedPrecompile) run(dst, input []byte, appendOutput bool) ([]byte, error) {
+	if appender, ok := c.PrecompiledContract.(outputAppender); ok {
+		return appender.RunAppend(dst, input)
+	}
+	out, err := c.PrecompiledContract.Run(input)
+	if err != nil || !appendOutput {
+		return out, err
+	}
+	return append(dst, out...), nil
 }
 
 func admit(key, gas uint64) bool {

@@ -364,11 +364,7 @@ func (t *jsTracer) onStart(from accounts.Address, to accounts.Address, create bo
 	t.ctx["from"] = t.vm.ToValue(fromValue[:])
 	toValue := to.Value()
 	t.ctx["to"] = t.vm.ToValue(toValue[:])
-	// goja turns a nil slice into null, which the buffer helpers reject; an empty call has an empty buffer.
-	if input == nil {
-		input = []byte{}
-	}
-	t.ctx["input"] = t.vm.ToValue(input)
+	t.ctx["input"] = t.vm.ToValue(append([]byte{}, input...))
 	if gas.State != 0 {
 		t.ctx["stateGas"] = t.vm.ToValue(gas.State)
 	}

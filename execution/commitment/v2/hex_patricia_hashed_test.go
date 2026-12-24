@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	keccak "github.com/erigontech/fastkeccak"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/nibbles"
 )
 
 func Test_HexPatriciaHashed_ResetThenSingularUpdates(t *testing.T) {
@@ -1308,22 +1310,18 @@ func generatePlainKeysWithSameHashPrefix(tb testing.TB, constPrefixNibbles []byt
 	tb.Helper()
 	plainKeys = make([][]byte, 0, keyCount)
 	hashedKeys = make([][]byte, 0, keyCount)
-	for {
-		key, hashed := generateKeyWithHashedPrefix(constPrefixNibbles, keyLen)
-		if len(plainKeys) == 0 {
-			plainKeys = append(plainKeys, key)
-			hashedKeys = append(hashedKeys, hashed)
-			if keyCount == 1 {
-				break
-			}
+	rnd := rand.New(rand.NewSource(keyGenCounter.Add(1)))
+	key, hashed := make([]byte, keyLen), make([]byte, 2*length.Hash)
+	for len(plainKeys) < keyCount {
+		rnd.Read(key)
+		h := keccak.Sum256(key)
+		nibbles.Expand(h[:], hashed)
+		if !bytes.HasPrefix(hashed, constPrefixNibbles) {
 			continue
 		}
-		if bytes.Equal(hashed[:prefixLen], hashedKeys[0][:prefixLen]) {
-			plainKeys = append(plainKeys, key)
-			hashedKeys = append(hashedKeys, hashed)
-		}
-		if len(plainKeys) == keyCount {
-			break
+		if len(plainKeys) == 0 || bytes.Equal(hashed[:prefixLen], hashedKeys[0][:prefixLen]) {
+			plainKeys = append(plainKeys, bytes.Clone(key))
+			hashedKeys = append(hashedKeys, bytes.Clone(hashed))
 		}
 	}
 	return plainKeys, hashedKeys

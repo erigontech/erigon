@@ -204,6 +204,10 @@ func (sg Signer) Sender(tx Transaction) (accounts.Address, error) {
 
 // SenderWithContext returns the sender address of the transaction.
 func (sg Signer) SenderWithContext(context *secp256k1.Context, txn Transaction) (accounts.Address, error) {
+	return sg.senderWithCache(context, txn, nil, false)
+}
+
+func (sg Signer) senderWithCache(context *secp256k1.Context, txn Transaction, cache *SenderCache, fill bool) (accounts.Address, error) {
 	var V uint256.Int
 	var R, S *uint256.Int
 	signChainID := &sg.chainID // This is reset to nil if txn is unprotected
@@ -290,7 +294,7 @@ func (sg Signer) SenderWithContext(context *secp256k1.Context, txn Transaction) 
 		}
 		return accounts.NilAddress, ErrTxTypeNotSupported
 	}
-	return recoverPlain(context, txn.SigningHash(signChainID), R, S, &V, !sg.malleable)
+	return cache.recoverPlain(context, txn, signChainID, R, S, &V, !sg.malleable, fill)
 }
 
 // SignatureValues returns the raw R, S, V values corresponding to the
@@ -367,13 +371,21 @@ func decodeSignature(sig []byte) (r, s, v *uint256.Int, err error) {
 	return r, s, v, nil
 }
 
-func recoverPlain(context *secp256k1.Context, sighash common.Hash, r, s, vb *uint256.Int, homestead bool) (accounts.Address, error) {
+func plainSignatureV(r, s, vb *uint256.Int, homestead bool) (byte, error) {
 	if vb.BitLen() > 8 {
-		return accounts.NilAddress, ErrInvalidSig
+		return 0, ErrInvalidSig
 	}
 	vByte := byte(vb.Uint64() - 27)
 	if !crypto.TransactionSignatureIsValid(vByte, r, s, !homestead) {
-		return accounts.NilAddress, ErrInvalidSig
+		return 0, ErrInvalidSig
+	}
+	return vByte, nil
+}
+
+func recoverPlain(context *secp256k1.Context, sighash common.Hash, r, s, vb *uint256.Int, homestead bool) (accounts.Address, error) {
+	vByte, err := plainSignatureV(r, s, vb, homestead)
+	if err != nil {
+		return accounts.NilAddress, err
 	}
 	// encode the signature in uncompressed format
 	rBytes, sBytes := r.Bytes(), s.Bytes()

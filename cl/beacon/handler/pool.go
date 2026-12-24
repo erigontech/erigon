@@ -483,6 +483,10 @@ func (a *ApiHandler) readAttesterSlashing(w http.ResponseWriter, r *http.Request
 }
 
 func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Request, req *cltypes.AttesterSlashing) {
+	if a.forkchoiceStore.RejectsAttesterSlashings(a.forkchoiceStore.Slot()) {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, forkchoice.ErrAttesterSlashingsDisabled).WriteTo(w)
+		return
+	}
 	// An API submission is validated before it is ignored, so an ignored one is broadcast too.
 	if err := a.forkchoiceStore.OnAttesterSlashing(req, false, true); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
 		poolSubmissionError(err).WriteTo(w)

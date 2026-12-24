@@ -239,6 +239,9 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 		}
 	}
 
+	if o := evm.outputs; o != nil && cap(o.lent) > cap(ctx.Memory.store) {
+		ctx.Memory.store, o.lent = o.lent, nil
+	}
 	ctx.gas = gas.Execution
 	ctx.stateGas = gas.State
 	ctx.stateGasSpill = 0
@@ -291,6 +294,9 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	if evm.depth == 1 && evm.spareFrame != nil {
 		contextPool.Put(evm.spareFrame)
 		evm.spareFrame = nil
+	}
+	if evm.depth == 1 && evm.outputs != nil {
+		evm.outputs.lent = nil
 	}
 }
 

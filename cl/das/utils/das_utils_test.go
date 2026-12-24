@@ -18,6 +18,7 @@ package peerdasutils
 
 import (
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +35,23 @@ import (
 func testMatrix(tb testing.TB, blobCount int) (full [][]cltypes.MatrixEntry, half []cltypes.MatrixEntry) {
 	tb.Helper()
 	for row := range blobCount {
+		entries, err := testMatrixRow(row)
+		require.NoError(tb, err)
+		full = append(full, slices.Clone(entries))
+	}
+	for _, row := range slices.Backward(full) {
+		for column := 0; column < len(row); column += 2 {
+			half = append(half, row[column])
+		}
+	}
+	return full, half
+}
+
+// testMatrixRows memoizes the matrix rows by row index, because computing cells and proofs is slow under the race detector.
+var testMatrixRows sync.Map
+
+func testMatrixRow(row int) ([]cltypes.MatrixEntry, error) {
+	compute, _ := testMatrixRows.LoadOrStore(row, sync.OnceValues(func() ([]cltypes.MatrixEntry, error) {
 		var blob goethkzg.Blob
 		for i := range blob {
 			if i%goethkzg.SerializedScalarSize != 0 { // a zero top byte keeps each field element canonical
@@ -41,7 +59,9 @@ func testMatrix(tb testing.TB, blobCount int) (full [][]cltypes.MatrixEntry, hal
 			}
 		}
 		cells, proofs, err := ComputeCellsAndKZGProofs(blob[:])
-		require.NoError(tb, err)
+		if err != nil {
+			return nil, err
+		}
 		entries := make([]cltypes.MatrixEntry, 0, len(cells))
 		for column := range cells {
 			entries = append(entries, cltypes.MatrixEntry{
@@ -51,14 +71,9 @@ func testMatrix(tb testing.TB, blobCount int) (full [][]cltypes.MatrixEntry, hal
 				RowIndex:    RowIndex(row),
 			})
 		}
-		full = append(full, entries)
-	}
-	for _, row := range slices.Backward(full) {
-		for column := 0; column < len(row); column += 2 {
-			half = append(half, row[column])
-		}
-	}
-	return full, half
+		return entries, nil
+	}))
+	return compute.(func() ([]cltypes.MatrixEntry, error))()
 }
 
 func TestRecoverMatrixRestoresEveryRowInOrder(t *testing.T) {

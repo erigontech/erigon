@@ -73,7 +73,7 @@ func BenchmarkBeaconStateDecodeSSZ2400kWithReference(b *testing.B) {
 				require.NoError(b, ref.SetEffectiveBalanceForValidatorAtIndex(i*30_000, 31_000_000_000))
 			}
 			for i := range 16 {
-				require.NoError(b, ref.AddValidator(activeValidatorWithIndex(uint64(benchmarkLargeValidatorCount+benchmarkValidatorDelta+i)), 32_000_000_000))
+				require.NoError(b, addValidator(ref, activeValidatorWithIndex(uint64(benchmarkLargeValidatorCount+benchmarkValidatorDelta+i)), 32_000_000_000))
 			}
 			_, err = ref.HashSSZ()
 			require.NoError(b, err)

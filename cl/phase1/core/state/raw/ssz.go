@@ -210,6 +210,9 @@ func (b *BeaconState) getSchema() []any {
 
 // prepareDecode sets the version and allocates the fields that depend on it, before the body is decoded.
 func (b *BeaconState) prepareDecode(length, version int) error {
+	if version < 0 || version > int(clparams.HighestStateVersion) {
+		return fmt.Errorf("unknown state version %d", version)
+	}
 	b.version = clparams.StateVersion(version)
 	b.invalidateTargetBalances()
 	if length < int(b.baseOffsetSSZ()) {
@@ -262,7 +265,7 @@ func (b *BeaconState) DecodeSSZ(buf []byte, version int) error {
 	return nil
 }
 
-// EncodeSSZTo streams the same bytes as EncodeSSZ and fails if their count differs from EncodingSizeSSZ.
+// EncodeSSZTo checks the SSZ size including any validator bytes that w accepts via WriteValidators.
 func (b *BeaconState) EncodeSSZTo(w io.Writer) error {
 	n, err := marshalSSZTo(w, b.getSchema()...)
 	if err != nil {
@@ -276,9 +279,6 @@ func (b *BeaconState) EncodeSSZTo(w io.Writer) error {
 
 // DecodeCanonicalSSZFrom decodes length bytes of canonical SSZ from r; only the validator registry is decoded without a buffer.
 func (b *BeaconState) DecodeCanonicalSSZFrom(r io.Reader, length, version int) error {
-	if version < 0 || version > int(clparams.HighestStateVersion) {
-		return fmt.Errorf("unknown state version %d", version)
-	}
 	if err := b.prepareDecode(length, version); err != nil {
 		return err
 	}
