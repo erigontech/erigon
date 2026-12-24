@@ -105,6 +105,7 @@ func TestCaplinRetentionFlagReaders(t *testing.T) {
 		}
 		flagSets = next
 	}
+	flagSets = append(flagSets, []string{"--" + CaplinImmediateBlobBackfillFlag.Name})
 
 	var rows []string
 	for _, args := range flagSets {
