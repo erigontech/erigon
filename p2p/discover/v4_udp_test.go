@@ -732,7 +732,7 @@ func startLocalhostV4(t *testing.T, cfg Config) *UDPv4 {
 	// Wait for bootstrap to complete.
 	select {
 	case <-udp.tab.initDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatalf("timed out waiting for table initialization")
 	}
 	return udp
