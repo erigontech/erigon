@@ -1929,33 +1929,25 @@ func TestSeedRPCUnknownELFile(t *testing.T) {
 }
 
 func TestDiskScanOmitsPrivateBeaconTorrent(t *testing.T) {
-	const name = "v1.1-000020-000030-beaconblocks.seg"
 	source := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(source, name), []byte("local data"), 0o600))
-	built, err := BuildTorrentIfNeed(t.Context(), name, source, NewAtomicTorrentFS(source))
+	require.NoError(t, os.WriteFile(filepath.Join(source, privateSegmentName), []byte("local data"), 0o600))
+	built, err := BuildTorrentIfNeed(t.Context(), privateSegmentName, source, NewAtomicTorrentFS(source))
 	require.NoError(t, err)
 	require.True(t, built)
-	metainfo, err := os.ReadFile(filepath.Join(source, name+".torrent"))
+	metainfo, err := os.ReadFile(filepath.Join(source, privateSegmentName+".torrent"))
 	require.NoError(t, err)
 
 	for _, marked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
 			test := newDownloaderTest(t)
-			if marked {
-				require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, "caplin-private.txt"), []byte("private\n"), 0o600))
-			}
-			require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, name), []byte("local data"), 0o600))
-			require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, name+".torrent"), metainfo, 0o600))
+			segment := writeSegment(t, test, marked)
+			require.NoError(t, os.WriteFile(segment+".torrent", metainfo, 0o600))
 			_, err := test.downloader.AddTorrentsFromDisk(t.Context())
 			require.NoError(t, err)
-			var registered []string
-			for _, tor := range test.downloader.torrentClient.Torrents() {
-				registered = append(registered, tor.Name())
-			}
 			if marked {
-				require.Empty(t, registered, "disk scan registered a private torrent")
+				require.Empty(t, registeredNames(test.downloader), "disk scan registered a private torrent")
 			} else {
-				require.Equal(t, []string{name}, registered)
+				require.Equal(t, []string{privateSegmentName}, registeredNames(test.downloader))
 			}
 		})
 	}
