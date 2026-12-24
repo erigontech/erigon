@@ -564,7 +564,7 @@ func (tab *Table) handleAddNode(req addNodeOp) bool {
 	}
 	if len(b.entries) >= bucketSize {
 		// Bucket full, maybe add as replacement.
-		tab.addReplacement(b, req.node)
+		tab.addReplacement(b, req.node, req.isInbound)
 		return false
 	}
 	if !tab.addIP(b, req.node.IPAddr()) {
@@ -585,9 +585,9 @@ func (tab *Table) handleAddNode(req addNodeOp) bool {
 }
 
 // addReplacement adds n to the replacement cache of bucket b.
-func (tab *Table) addReplacement(b *bucket, n *enode.Node) {
-	if containsID(b.replacements, n.ID()) {
-		// TODO: update ENR
+func (tab *Table) addReplacement(b *bucket, n *enode.Node, isInbound bool) {
+	if i := slices.IndexFunc(b.replacements, func(e *tableNode) bool { return e.ID() == n.ID() }); i != -1 {
+		tab.updateRecord(b, b.replacements[i], n, isInbound)
 		return
 	}
 	if !tab.addIP(b, n.IPAddr()) {
@@ -664,12 +664,21 @@ func (tab *Table) bumpInBucket(b *bucket, newRecord *enode.Node, isInbound bool)
 	}
 	n = b.entries[i]
 
+	if !tab.updateRecord(b, n, newRecord, isInbound) {
+		return n, false
+	}
+	// Ensure node is revalidated quickly for endpoint changes.
+	tab.revalidation.nodeEndpointChanged(tab, n)
+	return n, true
+}
+
+func (tab *Table) updateRecord(b *bucket, n *tableNode, newRecord *enode.Node, isInbound bool) (endpointChanged bool) {
 	// For inbound updates (from the node itself) we accept any change, even if it sets
 	// back the sequence number. For found nodes (!isInbound), seq has to advance. Note
 	// this check also ensures found discv4 nodes (which always have seq=0) can't be
 	// updated.
 	if newRecord.Seq() <= n.Seq() && !isInbound {
-		return n, false
+		return false
 	}
 
 	// Check endpoint update against IP limits.
@@ -680,18 +689,13 @@ func (tab *Table) bumpInBucket(b *bucket, newRecord *enode.Node, isInbound bool)
 		if !tab.addIP(b, newRecord.IPAddr()) {
 			// It doesn't fit with the limit, put the previous record back.
 			tab.addIP(b, n.IPAddr())
-			return n, false
+			return false
 		}
 	}
 
 	// Apply update.
 	n.Node = newRecord
-	if ipchanged || portchanged {
-		// Ensure node is revalidated quickly for endpoint changes.
-		tab.revalidation.nodeEndpointChanged(tab, n)
-		return n, true
-	}
-	return n, false
+	return ipchanged || portchanged
 }
 
 func (tab *Table) handleTrackRequest(op trackRequestOp) {

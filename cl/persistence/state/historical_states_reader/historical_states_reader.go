@@ -988,6 +988,57 @@ func (r *HistoricalStatesReader) readPendingEpochs(tx kv.Tx, slot uint64) (*soli
 	return currentEpochAttestations, previousEpochAttestations, nil
 }
 
+func (r *HistoricalStatesReader) ReadPreviousMatchingAttesters(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64, validatorLength int) (*solid.ParticipationBitList, []uint64, error) {
+	_, previousAttestations, err := r.readPendingEpochs(tx, slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, prevEpoch := r.computeRelevantEpochs(slot)
+	activeIndicies, err := state_accessors.ReadActiveIndicies(kvGetter, prevEpoch*r.cfg.SlotsPerEpoch)
+	if err != nil {
+		return nil, nil, err
+	}
+	targetRoot, err := r.readHistoricalBlockRoot(kvGetter, slot, (prevEpoch*r.cfg.SlotsPerEpoch)%r.cfg.SlotsPerHistoricalRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	mixPosition := (prevEpoch + r.cfg.EpochsPerHistoricalVector - r.cfg.MinSeedLookahead - 1) % r.cfg.EpochsPerHistoricalVector
+	mix, err := r.ReadRandaoMixBySlotAndIndex(kvGetter, prevEpoch*r.cfg.SlotsPerEpoch, mixPosition)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	matching := solid.NewParticipationBitList(validatorLength, int(r.cfg.ValidatorRegistryLimit))
+	minInclusionDelays := make([]uint64, validatorLength)
+	if err := solid.RangeErr[*solid.PendingAttestation](previousAttestations, func(_ int, pa *solid.PendingAttestation, _ int) error {
+		headRoot, err := r.readHistoricalBlockRoot(kvGetter, slot, pa.Data.Slot%r.cfg.SlotsPerHistoricalRoot)
+		if err != nil {
+			return err
+		}
+		attesters, err := r.attestingIndicies(&solid.Attestation{AggregationBits: pa.AggregationBits, Data: pa.Data}, true, mix, activeIndicies)
+		if err != nil {
+			return err
+		}
+		flags := cltypes.ParticipationFlags(0).Add(int(r.cfg.TimelySourceFlagIndex))
+		if pa.Data.Target.Root == targetRoot {
+			flags = flags.Add(int(r.cfg.TimelyTargetFlagIndex))
+			if pa.Data.BeaconBlockRoot == headRoot {
+				flags = flags.Add(int(r.cfg.TimelyHeadFlagIndex))
+			}
+		}
+		for _, idx := range attesters {
+			matching.Set(int(idx), matching.Get(int(idx))|byte(flags))
+			if minInclusionDelays[idx] == 0 || pa.InclusionDelay < minInclusionDelays[idx] {
+				minInclusionDelays[idx] = pa.InclusionDelay
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, err
+	}
+	return matching, minInclusionDelays, nil
+}
+
 // readParticipations shuffles active indicies and returns the participation flags for the given epoch.
 func (r *HistoricalStatesReader) ReadParticipations(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*solid.ParticipationBitList, *solid.ParticipationBitList, error) {
 	var beginSlot uint64

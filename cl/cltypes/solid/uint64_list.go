@@ -33,7 +33,7 @@ func NewUint64ListSSZ(limit int) Uint64ListSSZ {
 }
 
 func (arr uint64ListSSZ) MarshalJSON() ([]byte, error) {
-	return json.Marshal(arr.u)
+	return arr.u.MarshalJSON()
 }
 
 func (arr uint64ListSSZ) UnmarshalJSON(buf []byte) error {

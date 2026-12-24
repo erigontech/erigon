@@ -275,6 +275,7 @@ func TestPhase0SyncRewardsBeforePersistence(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["`+pk.Hex()+`"]`)))
 	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.JSONEq(t, `{"code":400,"message":"sync committees are disabled at epoch 260"}`, rec.Body.String())
 }
 
 func TestUnknownSyncCommitteeKey(t *testing.T) {
