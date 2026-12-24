@@ -362,3 +362,28 @@ func TestBlindedBeaconBodySetVersionRejectsAttesterSlashingsOverTargetLimits(t *
 		})
 	}
 }
+
+func TestBlindedBeaconBodySetVersionAcceptsAttesterSlashingsAtTargetLimits(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, tc := range []struct {
+		name      string
+		from, to  clparams.StateVersion
+		slashings int
+		indices   int
+	}{
+		{"max_slashings", clparams.DenebVersion, clparams.ElectraVersion, int(cfg.MaxAttesterSlashingsElectra), 1},
+		{"max_attesting_indices", clparams.ElectraVersion, clparams.DenebVersion, 1, int(cfg.MaxValidatorsPerCommittee)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := NewBlindedBeaconBody(cfg, tc.from)
+			for range tc.slashings {
+				body.AttesterSlashings.Append(configuredSlashing(tc.from, cfg, tc.indices))
+			}
+
+			require.NoError(t, body.SetVersion(tc.to))
+			decoded := NewBlindedBeaconBody(cfg, tc.to)
+			require.NoError(t, decoded.DecodeSSZ(requireEncodedSSZ(t, body), int(tc.to)))
+			require.Equal(t, tc.slashings, decoded.AttesterSlashings.Len())
+		})
+	}
+}

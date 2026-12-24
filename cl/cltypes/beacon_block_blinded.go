@@ -310,20 +310,22 @@ func (b *BlindedBeaconBody) UnmarshalJSON(buf []byte) error {
 	})
 }
 
-func (b *BlindedBeaconBody) attesterSlashingsFit(version clparams.StateVersion) bool {
+func (b *BlindedBeaconBody) checkAttesterSlashings(version clparams.StateVersion) error {
 	if b.AttesterSlashings == nil {
-		return true
+		return nil
 	}
-	if b.AttesterSlashings.Len() > beaconBodyLimitsForConfig(b.beaconCfg, version).attesterSlashings {
-		return false
+	if n, limit := b.AttesterSlashings.Len(), beaconBodyLimitsForConfig(b.beaconCfg, version).attesterSlashings; n > limit {
+		return fmt.Errorf("%w: %d slashings > %d", errAttesterSlashingsOverLimit, n, limit)
 	}
 	limit := indexedAttestationLimit(version, b.beaconCfg)
-	fit := true
-	b.AttesterSlashings.Range(func(_ int, s *AttesterSlashing, _ int) bool {
-		fit = s.Attestation_1.AttestingIndices.Length() <= limit && s.Attestation_2.AttestingIndices.Length() <= limit
-		return fit
+	return solid.RangeErr(b.AttesterSlashings, func(i int, s *AttesterSlashing, _ int) error {
+		for j, att := range []*IndexedAttestation{s.Attestation_1, s.Attestation_2} {
+			if n := att.AttestingIndices.Length(); n > limit {
+				return fmt.Errorf("%w: slashing %d attestation_%d: %d attesting indices > %d", errAttesterSlashingsOverLimit, i, j+1, n, limit)
+			}
+		}
+		return nil
 	})
-	return fit
 }
 
 func (b *BlindedBeaconBody) resetAttesterLists(version clparams.StateVersion) {
@@ -353,8 +355,8 @@ func (b *BlindedBeaconBody) SetVersion(version clparams.StateVersion) error {
 		if b.Attestations != nil && b.Attestations.Len() > 0 {
 			return errAttestationsAcrossElectra
 		}
-		if !b.attesterSlashingsFit(version) {
-			return errAttesterSlashingsOverLimit
+		if err := b.checkAttesterSlashings(version); err != nil {
+			return err
 		}
 		b.resetAttesterLists(version)
 		if version < clparams.ElectraVersion {
