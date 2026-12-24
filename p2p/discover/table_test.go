@@ -312,6 +312,83 @@ func TestTable_addInboundNode(t *testing.T) {
 	checkBucketContent(t, tab, []*enode.Node{n1, n2v3})
 }
 
+func TestTable_promoteUpdatedReplacement(t *testing.T) {
+	transport := newPingRecorder()
+	tab, db := newTestTable(transport, Config{Clock: new(mclock.Simulated)})
+	<-tab.initDone
+	defer db.Close()
+	defer tab.close()
+
+	n := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
+	last := fillBucket(tab, n.ID())
+	tab.addFoundNode(n, false)
+
+	newrec := n.Record()
+	newrec.Set(enr.IP{99, 99, 99, 99})
+	tab.addInboundNode(enode.SignNull(newrec, n.ID()))
+
+	tab.deleteNode(last.Node)
+	pinged := waitForRevalidationPing(t, transport, tab, n.ID())
+	if got := pinged.IPAddr().String(); got != "99.99.99.99" {
+		t.Errorf("promoted node pinged at %s, want 99.99.99.99", got)
+	}
+}
+
+func TestTable_updateReplacement(t *testing.T) {
+	tab, db := newTestTable(newPingRecorder(), Config{})
+	<-tab.initDone
+	defer db.Close()
+	defer tab.close()
+
+	n := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
+	fillBucket(tab, n.ID())
+	other1 := nodeAtDistance(tab.self().ID(), 256, net.IP{99, 99, 99, 1})
+	other2 := nodeAtDistance(tab.self().ID(), 256, net.IP{99, 99, 99, 2})
+	tab.addFoundNode(n, false)
+	tab.addFoundNode(other1, false)
+	tab.addFoundNode(other2, false)
+	b := tab.bucket(n.ID())
+
+	moved := func(ip net.IP, seq uint64) *enode.Node {
+		r := n.Record()
+		r.Set(enr.IP(ip))
+		r.SetSeq(seq)
+		return enode.SignNull(r, n.ID())
+	}
+	check := func(want *enode.Node) {
+		t.Helper()
+		wantList := []*enode.Node{other2, other1, want}
+		got := make([]*enode.Node, len(b.replacements))
+		for i, r := range b.replacements {
+			got[i] = r.Node
+		}
+		if !slices.Equal(got, wantList) {
+			t.Errorf("wrong replacements: got %v, want %v", got, wantList)
+		}
+	}
+
+	tab.addFoundNode(moved(net.IP{100, 100, 100, 100}, n.Seq()), false)
+	check(n)
+
+	ips, bips := tab.ips.String(), b.ips.String()
+	tab.addInboundNode(moved(net.IP{99, 99, 99, 3}, n.Seq()+1))
+	check(n)
+	if tab.ips.String() != ips || b.ips.String() != bips {
+		t.Errorf("IP sets changed: table %v, bucket %v", tab.ips, b.ips)
+	}
+
+	newer := moved(net.IP{100, 100, 100, 100}, n.Seq()+1)
+	tab.addFoundNode(newer, false)
+	check(newer)
+
+	for len(b.entries) > 0 {
+		tab.deleteNode(b.entries[0].Node)
+	}
+	if tab.ips.Len() != 0 || b.ips.Len() != 0 {
+		t.Errorf("IP sets not empty: table %v, bucket %v", tab.ips, b.ips)
+	}
+}
+
 func TestTable_addFoundNode(t *testing.T) {
 	tab, db := newTestTable(newPingRecorder(), Config{})
 	<-tab.initDone
