@@ -265,10 +265,12 @@ func (m *Merger) Merge(
 		if hasBase && len(toMerge[base.Enum()]) == 0 {
 			return fmt.Errorf("merger.Merge: no %s file inside %d-%d", base.Name(), r.From(), r.To())
 		}
-		for _, t := range snapTypes {
-			if files := toMerge[t.Enum()]; len(files) > 0 && !tilesRange(files, r) {
-				return fmt.Errorf("merger.Merge: %s files do not tile %d-%d", t.Name(), r.From(), r.To())
-			}
+		if i := slices.IndexFunc(snapTypes, func(t snaptype.Type) bool {
+			files := toMerge[t.Enum()]
+			return len(files) > 0 && !tilesRange(files, r)
+		}); i >= 0 {
+			m.logger.Warn("[snapshots] Merge skipped, files do not tile the range", "type", snapTypes[i].Name(), "from", r.From(), "to", r.To())
+			continue
 		}
 		for snapType, t := range toMerge {
 			if out[snapType] == nil {

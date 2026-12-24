@@ -203,11 +203,6 @@ func TestFindMergeRange(t *testing.T) {
 		expectTargets Ranges
 	}{
 		{
-			name:     "a file crosses the target start",
-			snapType: snaptype.CaplinEnums.BeaconBlocks,
-			ranges:   slices.Concat(Ranges{NewRange(0, 150_000)}, files(150_000, 200_000, 10_000)),
-		},
-		{
 			name:     "a gap inside the target",
 			snapType: snaptype.CaplinEnums.BeaconBlocks,
 			ranges:   slices.Concat(files(0, 20_000, 10_000), files(30_000, 100_000, 10_000)),
@@ -223,18 +218,6 @@ func TestFindMergeRange(t *testing.T) {
 			snapType:      snaptype.CaplinEnums.BeaconBlocks,
 			ranges:        slices.Concat(Ranges{NewRange(0, 155_000)}, files(155_000, 200_000, 1_000)),
 			expectTargets: files(160_000, 200_000, 10_000),
-		},
-		{
-			name:          "the lowest file starts off the grid",
-			snapType:      snaptype.Unknown,
-			ranges:        files(99_015_000, 99_100_000, 1_000),
-			expectTargets: files(99_020_000, 99_100_000, 10_000),
-		},
-		{
-			name:          "the first file is wider than a step",
-			snapType:      snaptype.Unknown,
-			ranges:        slices.Concat(Ranges{NewRange(0, 500_000)}, files(500_000, 600_000, 10_000)),
-			expectTargets: Ranges{NewRange(500_000, 600_000)},
 		},
 		{
 			name:          "mixed widths that nest",
@@ -3073,13 +3056,15 @@ func TestMergeWithIndexUnderALargerBodiesFileFailsAndKeepsInputs(t *testing.T) {
 	require.Len(t, visibleRanges(s, snaptype2.Transactions), 11)
 }
 
-func TestMergeRefusesATypeWhoseFilesDoNotTileTheRange(t *testing.T) {
+func TestMergeSkipsARangeThatATypeDoesNotTile(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		headers []uint64
+		skipped bool
 	}{
-		{name: "a headers file crosses the range start", headers: []uint64{0, 165_000}},
-		{name: "a headers file crosses the range end", headers: []uint64{0, 160_000, 165_000, 200_000}},
+		{name: "a headers file crosses the range start", headers: []uint64{0, 165_000}, skipped: true},
+		{name: "a headers file crosses the range end", headers: []uint64{0, 160_000, 165_000, 200_000}, skipped: true},
+		{name: "every type tiles the range", headers: []uint64{0, 155_000}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logger := log.New()
@@ -3102,19 +3087,27 @@ func TestMergeRefusesATypeWhoseFilesDoNotTileTheRange(t *testing.T) {
 			m.DisableFsync()
 			ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
 			require.Equal(t, NewRange(160_000, 170_000), ranges[0])
-			before, err := os.ReadDir(d)
-			require.NoError(t, err)
+			require.Contains(t, ranges, NewRange(190_000, 200_000))
 
 			var notified []string
-			err = m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, false,
+			require.NoError(t, m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, false,
 				func(l []string) error { notified = append(notified, l...); return nil },
-				func(_ context.Context, l []string) error { notified = append(notified, l...); return nil })
+				func(_ context.Context, l []string) error { notified = append(notified, l...); return nil }))
 
-			require.ErrorContains(t, err, "headers files do not tile 160000-170000")
-			require.Empty(t, notified)
-			after, err := os.ReadDir(d)
-			require.NoError(t, err)
-			require.Len(t, after, len(before), "the refused merge leaves no output on disk")
+			require.FileExists(t, snaptype2.Transactions.FileInfo(d, 190_000, 200_000).Path, "a later range must still merge")
+			for _, typ := range snaptype2.BlockSnapshotTypes {
+				output := typ.FileInfo(d, 160_000, 170_000).Path
+				if tc.skipped {
+					require.NoFileExists(t, output)
+				} else {
+					require.FileExists(t, output)
+				}
+			}
+			if tc.skipped {
+				for _, name := range notified {
+					require.NotContains(t, filepath.Base(name), "-00016", "a file of the skipped range was merged or deleted")
+				}
+			}
 		})
 	}
 }

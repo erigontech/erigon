@@ -19,14 +19,17 @@ package freezeblocks
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/datastruct/posidx"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -37,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -67,6 +71,40 @@ func TestBlockRetireUsesRetireToBlock(t *testing.T) {
 	require.Equal(t, uint64(9_000), blockTo)
 	_, _, can = br.canRetire(8_000, 8_998, snaptype.Unknown)
 	require.False(t, can)
+}
+
+func TestBuildFilesStopsWhenEveryMergeRangeIsSkipped(t *testing.T) {
+	logger := log.New()
+	dirs := datadir.New(t.TempDir())
+	create := func(typ snaptype.Enum, wide uint64) {
+		createTestSegmentFile(t, 0, wide, typ, dirs.Snap, version.V1_0, logger)
+		for from := wide; from < 170_000; from += 1_000 {
+			createTestSegmentFile(t, from, from+1_000, typ, dirs.Snap, version.V1_0, logger)
+		}
+	}
+	create(snaptype2.Enums.Headers, 165_000)
+	create(snaptype2.Enums.Bodies, 155_000)
+	create(snaptype2.Enums.Transactions, 155_000)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+
+	cfg := ethconfig.Defaults
+	cfg.Snapshot.ChainName = networkname.Mainnet
+	snapshots := blocksnapshots.NewRoSnapshots(cfg.Snapshot, dirs.Snap, logger)
+	defer snapshots.Close()
+	require.NoError(t, snapshots.OpenFolder())
+	br := NewBlockRetire(t.Context(), 1, dirs, NewBlockReader(snapshots), nil, nil, chainspec.Mainnet.Config, &cfg, nil, nil, logger)
+	defer br.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	passes := 0
+	require.NoError(t, br.BuildFiles(ctx, 0, 0, log.LvlInfo, dbservices.NoopSeederClient{}, func() error {
+		passes++
+		if passes > 1 {
+			return errors.New("a second retire pass started with nothing to merge")
+		}
+		return nil
+	}))
 }
 
 // blockFilesTxStub is a kv.Tx that also exposes a pinned block-files view,
