@@ -1,0 +1,11 @@
+minimal: blocks=0 blobs=0 state=0 other=16 sha256=b02d2bffc37f229067fc39fcc3a08e545d9aea3958cf5e5f3580531d71a64764
+blocks: blocks=6 blobs=0 state=0 other=16 sha256=9f30ebda5bf54aa92cf97dc29f8c083b186f8d62e6b679a86a026015d71a914c
+states: blocks=6 blobs=0 state=12 other=16 sha256=856d8bc13c75fcfbccbc1a41a2ac2e70129c2a76a285db0a9dc31b6078f21171
+blobs: blocks=6 blobs=16 state=0 other=16 sha256=698a2db785d697138f540a49916d01a82773a9c505e5f00e42272e5bb567050c
+states+blobs: blocks=6 blobs=16 state=12 other=16 sha256=7dcb53591ee386022c63b4f05949aa16a39c135ccf5dd818341918d34be10466
+from-slot: blocks=6 blobs=8 state=0 other=16 sha256=6b424aaae6a11529efe5ded54a24c9979bed8758b90e55d0a12bd3f193d312ec
+states+from-slot: blocks=6 blobs=8 state=12 other=16 sha256=b30ea577f820c9b5377bf15a540342bcf57c8db9fd8186b1acb42245da37d091
+from-slot-past-tip: blocks=6 blobs=4 state=0 other=16 sha256=3000f5b61f966fe520c3ecfb50a735f0555b33f505a3a08194cd537e071301de
+from-slot+custom-config: blocks=6 blobs=16 state=0 other=16 sha256=698a2db785d697138f540a49916d01a82773a9c505e5f00e42272e5bb567050c
+from-slot+local-blob-segment: blocks=6 blobs=12 state=0 other=16 sha256=27fae9f4dac60ecac59d71a931c1e87c0c2ac72d64a83d379ee44b5172bc7101
+states+blobs+external-cl: blocks=0 blobs=0 state=0 other=16 sha256=b02d2bffc37f229067fc39fcc3a08e545d9aea3958cf5e5f3580531d71a64764
