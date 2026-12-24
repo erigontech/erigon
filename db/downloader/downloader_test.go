@@ -2159,26 +2159,33 @@ func TestDownloadDropsRenamedTorrentRegisteredBeforeMarker(t *testing.T) {
 }
 
 func TestWebseedMetainfoDoesNotOpenPrivateData(t *testing.T) {
-	test := newDownloaderTest(t)
-	segment := writeSegment(t, test, true)
-	src := t.TempDir()
-	mi := renamedSegmentTorrent(t, test, segment, src)
-	webseed := httptest.NewServer(http.FileServer(http.Dir(src)))
-	t.Cleanup(webseed.Close)
-	test.cfg.WebSeedUrls = []string{webseed.URL + "/"}
+	for _, misses := range []int32{0, 1} {
+		t.Run(fmt.Sprintf("misses=%d", misses), func(t *testing.T) {
+			test := newDownloaderTest(t)
+			segment := writeSegment(t, test, true)
+			src := t.TempDir()
+			mi := renamedSegmentTorrent(t, test, segment, src)
+			var requests atomic.Int32
+			files := http.FileServer(http.Dir(src))
+			webseed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) <= misses {
+					http.NotFound(w, r)
+					return
+				}
+				files.ServeHTTP(w, r)
+			}))
+			t.Cleanup(webseed.Close)
+			test.cfg.WebSeedUrls = []string{webseed.URL + "/"}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	err := test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: "backup", InfoHash: mi.HashInfoBytes()}}, "test")
-	t.Logf("download: %v", err)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			err := test.downloader.DownloadSnapshots(ctx, []preverifiedSnapshot{{Name: "backup", InfoHash: mi.HashInfoBytes()}}, "test")
 
-	var opened []string
-	for _, tor := range test.downloader.torrentClient.Torrents() {
-		if tor.Info() != nil {
-			opened = append(opened, tor.Name())
-		}
+			require.ErrorContains(t, err, "refusing to open private Caplin file")
+			require.Empty(t, registeredNames(test.downloader))
+			require.Empty(t, test.downloader.torrentClient.Torrents())
+		})
 	}
-	require.Empty(t, opened)
 }
 
 func TestDownloadFetchesMissingPublishedSegmentOfMarkedFolder(t *testing.T) {
