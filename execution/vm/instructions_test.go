@@ -1488,8 +1488,6 @@ func TestOpExtCodeCopySegmentReadMatchesNormalPath(t *testing.T) {
 	}
 }
 
-// TestSignExtendMatchesUint256 pins opSignExtend against uint256.ExtendSign for every byte number below 40 and for
-// byte numbers above 64 bits, over values with the sign bit set and clear.
 func TestSignExtendMatchesUint256(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(1, 2))
@@ -1511,8 +1509,6 @@ func TestSignExtendMatchesUint256(t *testing.T) {
 	}
 }
 
-// TestShiftsMatchUint256 pins opSHL and opSHR against uint256.Lsh and uint256.Rsh for every shift below 260 and for
-// shifts above 64 bits.
 func TestShiftsMatchUint256(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(3, 4))

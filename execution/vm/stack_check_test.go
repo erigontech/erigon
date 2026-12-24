@@ -391,7 +391,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		"jumpend":          {byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST)},
 		// Runs of JUMPDESTs longer and shorter than a word, entered by a jump and by falling through,
 		// and short runs within the last word of the code.
-		"jumpdests":    prog(jumpdests(19), PUSH1, 1, jumpdests(9), PUSH1, 33, JUMP, jumpdests(12), pushes(2)),
+		"jumpdests":    prog(jumpdests(19), PUSH1, 1, jumpdests(9), PUSH1, 33, JUMP, jumpdests(12), pushes(3)),
 		"jumpdestsend": slices.Concat(jumpdests(13), []byte{byte(PUSH1), 1}, jumpdests(2), []byte{byte(PUSH1), 2}, jumpdests(3)),
 		// A failed frame returns no data, whatever the last CALL returned.
 		"callthenbadjump": {byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 32, byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 4, byte(GAS), byte(CALL), byte(PUSH1), 0, byte(JUMP)},

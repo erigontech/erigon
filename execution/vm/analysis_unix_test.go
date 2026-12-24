@@ -21,10 +21,10 @@ package vm
 import (
 	"os"
 	"runtime/debug"
-	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // The code past the limit lies on a page that faults when read, so a scan that reads past
@@ -32,19 +32,15 @@ import (
 func TestLeadingJumpdestsReadsNoBytePastTheLimit(t *testing.T) {
 	t.Parallel()
 	page := os.Getpagesize()
-	mem, err := syscall.Mmap(-1, 0, 2*page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	mem, err := unix.Mmap(-1, 0, 2*page, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, syscall.Munmap(mem)) }()
-	for i := range mem[page:] {
-		mem[page+i] = byte(JUMPDEST)
+	defer func() { require.NoError(t, unix.Munmap(mem)) }()
+	for i := range mem[:page] {
+		mem[i] = byte(JUMPDEST)
 	}
-	require.NoError(t, syscall.Mprotect(mem[page:], syscall.PROT_NONE))
+	require.NoError(t, unix.Mprotect(mem[page:], unix.PROT_NONE))
 	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
-	for _, limit := range []int{1, 7, 8, 9, 16, 21} {
-		code := mem[page-limit:]
-		for i := range code[:limit] {
-			code[i] = byte(JUMPDEST)
-		}
-		require.Equal(t, uint64(limit), leadingJumpdests(code, uint64(limit)), "limit %d", limit)
+	for _, limit := range []int{0, 1, 7, 8, 9, 16, 21} {
+		require.Equal(t, uint64(limit), leadingJumpdests(mem[page-limit:], uint64(limit)), "limit %d", limit)
 	}
 }
