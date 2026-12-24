@@ -2033,7 +2033,7 @@ type recordPolicy struct {
 // resolveRelativeCredit resolves one blind credit onto the settled floor at version, emitting
 // the per-target absolute writes into aw and recording the balance read. Returns false if the
 // target is absent from committed state, so the caller must re-run the tx without deferral.
-func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, amount uint256.Int, version state.Version, stateReader state.StateReader, reads *state.ReadSet, ownBase *uint256.Int, policy recordPolicy) (bool, error) {
+func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accounts.Address, amount uint256.Int, version state.Version, stateReader state.StateReader, ownBase *uint256.Int, policy recordPolicy) (bool, error) {
 	acc, err := vm.ApplyView(version.TxIndex, stateReader).ReadAccountData(addr)
 	if err != nil {
 		return false, err
@@ -2044,12 +2044,13 @@ func resolveRelativeCredit(aw *state.WriteSet, vm *state.VersionMap, addr accoun
 	// When the tx also wrote this account's balance absolutely (e.g. a value transfer to the
 	// same account that receives the fee), that write already folds the settled floor and the
 	// tx's own credits, and its read was recorded by the worker; resolve the relative delta onto
-	// it. Otherwise the relative credit sits on the settled floor and records the dependency here.
+	// it. Otherwise the credit is a blind relative delta and carries NO floor dependency
+	// (resolve_credits / credit_swap_resolve) — the whole point of the relative model. It is
+	// resolved in order over the frozen settled floor, so recording a floor read would only serve
+	// to force a spurious re-execution; a lifecycle change at the target is caught above (acc == nil).
 	base := acc.Balance
 	if ownBase != nil {
 		base = *ownBase
-	} else if reads != nil {
-		reads.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: acc.Balance})
 	}
 	balance, _ := state.ResolveRelativeBalance(base, amount, true)
 	// Author a ValuesPath record per target: the burnt recipient always carries one; the coinbase
@@ -2077,7 +2078,6 @@ func (result *execResult) resolveRelativeBalances(
 	vm *state.VersionMap,
 	stateReader state.StateReader,
 	chainRules *chain.Rules,
-	reads *state.ReadSet,
 ) (*state.WriteSet, error) {
 	// The worker applied the fee and every blind transfer inline as relative credits (deltas
 	// in TxOut); resolve them all onto the settled floor to absolute writes. A credit onto an
@@ -2101,7 +2101,7 @@ func (result *execResult) resolveRelativeBalances(
 			burntNil:         burntNil,
 			isAmsterdam:      chainRules.IsAmsterdam,
 		}
-		ok, err := resolveRelativeCredit(addWrites, vm, addr, amount, taskVersion, stateReader, reads, ownBase, policy)
+		ok, err := resolveRelativeCredit(addWrites, vm, addr, amount, taskVersion, stateReader, ownBase, policy)
 		if err != nil {
 			return nil, err
 		}
@@ -2777,8 +2777,7 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
 				publish(senderWrites)
 			}
-			var resolveReads state.ReadSet
-			resolved, err := txResult.resolveRelativeBalances(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules(), &resolveReads)
+			resolved, err := txResult.resolveRelativeBalances(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
 			if err != nil {
 				return nil, err
 			}
@@ -2787,14 +2786,6 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				be.validateTasks.clearComplete(tx)
 				be.signalSelfLoopReexec(tx, tx-1)
 				break
-			}
-			if resolveReads.Len() > 0 {
-				reads := be.slotReads(txVersion.TxIndex)
-				if reads == nil {
-					reads = state.AcquireReadSet()
-				}
-				reads.MergeFrom(resolveReads)
-				be.recordReads(txVersion, reads)
 			}
 			if !resolved.IsEmpty() {
 				// Flush as an Estimate; the whole tx is promoted to Done at the seal point below.

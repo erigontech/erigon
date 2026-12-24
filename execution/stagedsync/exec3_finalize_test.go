@@ -548,7 +548,7 @@ func (s *testFinalizeScenario) runFinalizeTx(t *testing.T, priorCoinbaseBalance 
 
 	task := result.TxTask
 
-	writes, err := result.resolveRelativeBalances(task, vm, reader, s.rules, nil)
+	writes, err := result.resolveRelativeBalances(task, vm, reader, s.rules)
 	require.NoError(t, err)
 	// The committed state is the worker's write-set (which carries the removal/record verdict and,
 	// for sender==coinbase, the worker's own coinbase write) merged with the resolved relative
@@ -713,7 +713,7 @@ func TestFinalizeTxSimple_SenderIsCoinbase_AccumulatedAcrossTxs(t *testing.T) {
 		// publishes the whole write-set as Estimate, which covers the coinbase balance.
 		vm.FlushWrites(result.TxOut, false)
 
-		writes, err := result.resolveRelativeBalances(task, vm, reader, s.rules, nil)
+		writes, err := result.resolveRelativeBalances(task, vm, reader, s.rules)
 		require.NoError(t, err, "tx %d: calcFees", txIdx)
 
 		// Flush finalize writes so the next tx sees them via versionMap.
@@ -764,7 +764,7 @@ func TestFinalizeTxSimple_SenderIsCoinbase_ReExecutedIncarnation(t *testing.T) {
 
 	vm.FlushWrites(result.TxOut, true)
 
-	writes, err := result.resolveRelativeBalances(task, vm, reader, s.rules, nil)
+	writes, err := result.resolveRelativeBalances(task, vm, reader, s.rules)
 	require.NoError(t, err)
 
 	coinbaseWrite := findBalance(writes, s.coinbase)
@@ -813,7 +813,7 @@ func TestFinalizeTx_BurntRecipient_HeldEstimateUntilSeal(t *testing.T) {
 	// Worker flushes every write as an Estimate — nothing is Done before seal.
 	vm.FlushWrites(r.TxOut, false)
 	// calcFees credits the base-fee burn and flushes the tip as an Estimate too.
-	writes, err := r.resolveRelativeBalances(task, vm, s.makeReader(), s.rules, nil)
+	writes, err := r.resolveRelativeBalances(task, vm, s.makeReader(), s.rules)
 	require.NoError(t, err)
 	vm.FlushWrites(writes, false)
 
@@ -935,7 +935,7 @@ func TestFinalizeTxSimple_AccumulatedFees(t *testing.T) {
 		// Flush TxOut to versionMap (simulates line 1928).
 		vm.FlushWrites(result.TxOut, true)
 
-		writes, err := result.resolveRelativeBalances(task, vm, reader, s.rules, nil)
+		writes, err := result.resolveRelativeBalances(task, vm, reader, s.rules)
 		require.NoError(t, err)
 
 		// Flush finalize writes to versionMap for next TX.
@@ -1333,7 +1333,7 @@ func TestCalcFees_EIP8246PreservedCoinbase(t *testing.T) {
 			require.NoError(t, err)
 			vm.FlushWrites(finalizedWrites(t, destructor, tc.rules), true)
 
-			writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), tc.rules, nil)
+			writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), tc.rules)
 			require.NoError(t, err)
 			if !tc.rules.IsAmsterdam && tc.tip > 0 {
 				// Pre-EIP-8246 the self-destruct burned the coinbase, so the settled floor reads it
@@ -1421,7 +1421,7 @@ func TestCalcFees_SameTxDestroyedCoinbase_EmitsRemoval(t *testing.T) {
 
 			// Zero tip (a pre-Amsterdam contract self-destruct burns the tip), so there is no
 			// relative credit to resolve; the worker's removal in result.TxOut must stand.
-			writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), rules, nil)
+			writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), rules)
 			require.NoError(t, err)
 			final := result.TxOut.Merge(writes)
 
@@ -1473,7 +1473,7 @@ func TestCalcFees_SameTxDestroyedBurntContract_StaysRemoved(t *testing.T) {
 	// A pre-Amsterdam contract self-destruct burns the base fee (burnBurntFee), so the worker
 	// credits nothing to the destroyed burnt recipient; resolving the (empty) relative credits
 	// must leave the worker's removal in result.TxOut standing, not revive it.
-	writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), rules, nil)
+	writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), rules)
 	require.NoError(t, err)
 	final := result.TxOut.Merge(writes)
 	_, _, burntAddrOk := findAddress(final, burnt)
@@ -1531,7 +1531,7 @@ func TestCalcFees_TipUndoesEIP161RemovalOfCoinbase(t *testing.T) {
 			require.NoError(t, worker.AddBalance(coinbase, *uint256.NewInt(tc.tip), tracing.BalanceIncreaseRewardTransactionFee))
 			result.TxOut = finalizedWrites(t, worker, rules)
 
-			writes, err := result.resolveRelativeBalances(task, vm, reader, rules, nil)
+			writes, err := result.resolveRelativeBalances(task, vm, reader, rules)
 			require.NoError(t, err)
 			final := result.TxOut.Merge(writes)
 			bw := findBalance(final, coinbase)
@@ -1679,7 +1679,7 @@ func TestCalcFees_BALCoinbaseAddressPath(t *testing.T) {
 		vm.HasBAL = true
 		state.SeedOrigin(vm, coinbase, pre) // BAL pre-populates the coinbase record
 
-		writes, err := result.resolveRelativeBalances(task, vm, reader, rules, nil)
+		writes, err := result.resolveRelativeBalances(task, vm, reader, rules)
 		require.NoError(t, err)
 		_, _, hasRecord := findAddress(writes, coinbase)
 		require.False(t, hasRecord, "a seeded live coinbase is not re-authored")
@@ -1705,7 +1705,7 @@ func TestCalcFees_BALCoinbaseAddressPath(t *testing.T) {
 		vm := state.NewVersionMap(nil)
 		vm.HasBAL = true
 
-		writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), rules, nil)
+		writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), rules)
 		require.NoError(t, err)
 		require.Nil(t, writes, "a fee onto a coinbase absent from the settled floor re-executes; the worker creates it")
 	})
@@ -1740,7 +1740,7 @@ func TestCalcFees_ZeroTipRemovalInvalidatesExistenceRead(t *testing.T) {
 	require.NoError(t, worker.TouchAccount(coinbase))
 	result.TxOut = finalizedWrites(t, worker, rules)
 
-	writes, err := result.resolveRelativeBalances(task, vm, reader, rules, nil)
+	writes, err := result.resolveRelativeBalances(task, vm, reader, rules)
 	require.NoError(t, err)
 	final := result.TxOut.Merge(writes)
 	wbw := findBalance(final, coinbase)
@@ -1801,7 +1801,7 @@ func TestCalcFees_RevivedCoinbaseShadowsStaleNonce(t *testing.T) {
 	// The tip targets a coinbase destroyed in an earlier tx, so the settled floor reads it absent:
 	// resolveRelativeBalances signals re-execution (nil) rather than reviving it inline. The worker
 	// revives it on re-exec, shadowing the stale nonce (covered end-to-end by execution/tests).
-	writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), &chain.Rules{IsSpuriousDragon: true}, nil)
+	writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), &chain.Rules{IsSpuriousDragon: true})
 	require.NoError(t, err)
 	require.Nil(t, writes, "a tip onto a coinbase absent from the settled floor re-executes rather than reviving inline")
 }
@@ -1823,7 +1823,7 @@ func TestCalcFees_RevivedBurntRecipientShadowsStaleNonce(t *testing.T) {
 	// The burnt fee targets a recipient destroyed in an earlier tx (absent from the settled floor),
 	// so resolveRelativeBalances re-executes rather than reviving inline; the worker revives it on
 	// re-exec (covered end-to-end by execution/tests).
-	writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), &chain.Rules{IsSpuriousDragon: true, IsLondon: true}, nil)
+	writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), &chain.Rules{IsSpuriousDragon: true, IsLondon: true})
 	require.NoError(t, err)
 	require.Nil(t, writes, "a burnt fee onto a recipient absent from the settled floor re-executes rather than reviving inline")
 }
@@ -1849,7 +1849,7 @@ func TestCalcFees_RedeployedBurntRecipientKeepsItsNonce(t *testing.T) {
 	// The burnt fee targets a recipient absent from the settled floor (destroyed in an earlier tx),
 	// so resolveRelativeBalances re-executes; the redeploy this tx wrote into result.TxOut keeps its
 	// nonce and the worker re-applies the fee on re-exec (covered end-to-end by execution/tests).
-	writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), &chain.Rules{IsSpuriousDragon: true, IsLondon: true}, nil)
+	writes, err := result.resolveRelativeBalances(task, vm, newMapStateReader(), &chain.Rules{IsSpuriousDragon: true, IsLondon: true})
 	require.NoError(t, err)
 	require.Nil(t, writes, "a burnt fee onto a recipient absent from the settled floor re-executes")
 	nonce, ok := result.TxOut.GetNonce(burnt)
@@ -1873,7 +1873,7 @@ func TestCalcFees_RevivedCoinbaseKeepsStorageForLaterTxs(t *testing.T) {
 	// storage visible to later txs.
 	result, task := coinbaseTipResult(coinbase, 1_000)
 	vm := state.NewVersionMap(nil)
-	writes, err := result.resolveRelativeBalances(task, vm, base, &chain.Rules{IsSpuriousDragon: true}, nil)
+	writes, err := result.resolveRelativeBalances(task, vm, base, &chain.Rules{IsSpuriousDragon: true})
 	require.NoError(t, err)
 	vm.FlushWrites(result.TxOut, true)
 	vm.FlushWrites(writes, true)
@@ -1913,7 +1913,7 @@ func TestCalcFees_CoinbaseCodeHashWriteMakesContractRemoval(t *testing.T) {
 	result, task := coinbaseTipResult(coinbase, 1_000)
 	result.TxOut = destroyedOut(coinbase, task.Version(), accounts.InternCodeHash(common.Hash{1}))
 
-	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), newMapStateReader(), &chain.Rules{IsSpuriousDragon: true}, nil)
+	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), newMapStateReader(), &chain.Rules{IsSpuriousDragon: true})
 	require.NoError(t, err)
 	requireContractRemoval(t, result.TxOut.Merge(writes), coinbase)
 }
@@ -1926,7 +1926,7 @@ func TestCalcFees_BurntCodeHashWriteMakesContractRemoval(t *testing.T) {
 	result.ExecutionResult.BurntContractAddress = burnt
 	result.TxOut = destroyedOut(burnt, task.Version(), accounts.InternCodeHash(common.Hash{1}))
 
-	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), newMapStateReader(), &chain.Rules{IsSpuriousDragon: true, IsLondon: true}, nil)
+	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), newMapStateReader(), &chain.Rules{IsSpuriousDragon: true, IsLondon: true})
 	require.NoError(t, err)
 	requireContractRemoval(t, result.TxOut.Merge(writes), burnt)
 }
@@ -1941,7 +1941,7 @@ func TestCalcFees_RemovedContractCoinbaseIsContractRemoval(t *testing.T) {
 	sr := newMapStateReader()
 	sr.accounts[coinbase] = &accounts.Account{Nonce: 1, CodeHash: accounts.InternCodeHash(common.Hash{1})}
 
-	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), sr, &chain.Rules{IsSpuriousDragon: true}, nil)
+	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), sr, &chain.Rules{IsSpuriousDragon: true})
 	require.NoError(t, err)
 	requireContractRemoval(t, result.TxOut.Merge(writes), coinbase)
 }
@@ -1957,7 +1957,7 @@ func TestCalcFees_RemovedContractBurntIsContractRemoval(t *testing.T) {
 	sr := newMapStateReader()
 	sr.accounts[burnt] = &accounts.Account{Nonce: 1, CodeHash: accounts.InternCodeHash(common.Hash{1})}
 
-	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), sr, &chain.Rules{IsSpuriousDragon: true, IsLondon: true}, nil)
+	writes, err := result.resolveRelativeBalances(task, state.NewVersionMap(nil), sr, &chain.Rules{IsSpuriousDragon: true, IsLondon: true})
 	require.NoError(t, err)
 	requireContractRemoval(t, result.TxOut.Merge(writes), burnt)
 }

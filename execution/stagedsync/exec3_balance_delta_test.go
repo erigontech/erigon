@@ -248,8 +248,8 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 	senderAcc := accounts.NewAccount()
 	senderAcc.Balance.SetUint64(1_000_000)
 
-	// The recorded read set already holds a balance read, so a shallow copy of it
-	// shares the balance map.
+	// The recorded read set already holds the sender's balance read; resolving the relative
+	// credit must leave it untouched and add no recipient read of its own (dependency-free).
 	run := func(t *testing.T, acceptSender bool) (*blockExecutor, *execResult) {
 		t.Helper()
 		be := newDetExecutor(t, 1)
@@ -297,9 +297,8 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 	t.Run("sender accepted", func(t *testing.T) {
 		be, result := run(t, true)
 		reads := be.slotReads(0)
-		read, ok := reads.GetBalance(recipient)
-		require.True(t, ok, "an applied credit records the balance it read")
-		require.Equal(t, *uint256.NewInt(100), read.Val)
+		_, read := reads.GetBalance(recipient)
+		require.False(t, read, "an applied relative credit is dependency-free: resolving it records no recipient balance read")
 		write, ok := result.TxOut.GetBalance(recipient)
 		require.True(t, ok)
 		require.Equal(t, *uint256.NewInt(101), write.Val)
@@ -375,7 +374,7 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	vm.WriteAccountValues(addr, state.Version{TxIndex: 0}, &created, true)
 
 	writes := &state.WriteSet{}
-	ok, err := resolveRelativeCredit(writes, vm, addr, *uint256.NewInt(1), state.Version{TxIndex: 1}, newMapStateReader(), &state.ReadSet{}, nil, recordPolicy{})
+	ok, err := resolveRelativeCredit(writes, vm, addr, *uint256.NewInt(1), state.Version{TxIndex: 1}, newMapStateReader(), nil, recordPolicy{})
 	require.NoError(t, err)
 	require.True(t, ok)
 	balance, ok := writes.GetBalance(addr)
