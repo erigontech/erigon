@@ -87,7 +87,7 @@ The trace settings object accepts the following members. Member names are matche
 | --- | --- | --- | --- |
 | `stateOverrides` | Object | `trace_call`, `trace_callMany` | State overrides in the `eth_call` format (`balance`, `nonce`, `code`, `state`, `stateDiff`, `movePrecompileToAddress`), applied before execution; in `trace_callMany` once, before the first call. The `stateDiff` output is relative to the overridden state. Setting both `state` and `stateDiff` for an account returns an error. |
 | `blockOverrides` | Object | all methods with trace settings | Replaces fields of the block environment the transactions run with (for example `number`, `time`, `baseFeePerGas`, `feeRecipient`, `prevRandao`, `gasLimit`). `beaconRoot`, `withdrawals` and `blockHash` are rejected. In `trace_call` and `trace_callMany` a call with a zero effective gas price sees `BASEFEE` 0 even when the base fee is overridden. |
-| `tracerConfig` | Object | all methods with trace settings | `{"includePrecompiles": true}` includes the precompile frames that are omitted by default (see [Precompile frames](#precompile-frames)). |
+| `tracerConfig` | Object | all methods with trace settings | `{"includePrecompiles": true}` includes the precompile frames that are omitted by default (see [Precompile frames](#precompile-frames)). An unknown member returns `-32602`. |
 | `IncludeWithdrawals` | Boolean | `trace_block`, `trace_replayBlockTransactions` | Reports beacon-chain withdrawals; see [Beacon-chain withdrawals](#beacon-chain-withdrawals). |
 | `tracer` | String | — | Not supported: a non-empty value returns an error. Use the `debug_trace*` methods for named or JavaScript tracers. |
 

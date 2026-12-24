@@ -303,6 +303,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_getStorageAt                           | Yes     |                                                       |
 | eth_getStorageValues                       | Yes     |                                                       |
 | eth_getAccountInfo                         | Yes     |                                                       |
+| eth_exist                                  | Yes     | Erigon only: whether an account exists                |
 | eth_call                                   | Yes     |                                                       |
 | eth_callMany                               | Yes     |                                                       |
 | eth_callBundle                             | Yes     |                                                       |
@@ -324,13 +325,13 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_sendRawTransactionSync                 | Yes     | `remote`.                                             |
 | eth_sendTransaction                        | -       | not yet implemented                                   |
 | eth_sign                                   | No      | deprecated                                            |
-| eth_signTransaction                        | -       | not yet implemented                                   |
+| eth_signTransaction                        | No      | deprecated                                            |
 | eth_fillTransaction                        | Yes     |                                                       |
 |                                            |         |                                                       |
-| eth_getProof                               | Yes     | Limited to last 100000 blocks                         |
+| eth_getProof                               | Yes     | Older blocks need commitment history                  |
 | eth_getAccount                             | Yes     | Same cost and block limits as eth_getProof            |
 |                                            |         |                                                       |
-| eth_mining                                 | Yes     | returns true if --mine flag provided                  |
+| eth_mining                                 | Yes     |                                                       |
 | eth_coinbase                               | Yes     |                                                       |
 | eth_hashrate                               | Yes     |                                                       |
 | eth_submitHashrate                         | Yes     |                                                       |
@@ -340,7 +341,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | eth_subscribe                              | Limited | Websock Only - newHeads,                              |
 |                                            |         | newPendingTransactionsWithBody,                       |
 |                                            |         | newPendingTransactions,                               |
-|                                            |         | newPendingBlock                                       |
+|                                            |         | transactionReceipts, syncing,                         |
 |                                            |         | logs                                                  |
 | eth_unsubscribe                            | Yes     | Websock Only                                          |
 |                                            |         |                                                       |
@@ -391,6 +392,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | debug_traceTransaction                     | Yes     | Streaming (can handle huge results)                   |
 | debug_traceCall                            | Yes     | Streaming (can handle huge results)                   |
 | debug_traceCallMany                        | Yes     |                                                       |
+| debug_executionWitness                     | Yes     | Needs commitment history or the witness cache         |
 | debug_intermediateRoots                    | Yes     | Needs `--prune.include-commitment-history`            |
 | debug_freeOSMemory                         | Yes     |                                                       |
 | debug_setGCPercent                         | Yes     |                                                       |
@@ -404,7 +406,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 | trace_replayBlockTransactions              | Yes     |                                                       |
 | trace_replayTransaction                    | Yes     |                                                       |
 | trace_block                                | Yes     |                                                       |
-| trace_filter                               | Yes     | no pagination, but streaming                          |
+| trace_filter                               | Yes     | Pagination with `after` and `count`, streaming        |
 | trace_get                                  | Yes     |                                                       |
 | trace_transaction                          | Yes     |                                                       |
 |                                            |         |                                                       |
