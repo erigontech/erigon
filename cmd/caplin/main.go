@@ -119,7 +119,7 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	config.Devnet = devnet
 	config.BeaconAPIRouter = rcfg
 	config.NetworkId = networkId
-	if err := caplin1.ResolveCaplinRetention(ctx, cfg.Dirs, chainName, &config, log.Root()); err != nil {
+	if err := caplin1.ResolveCaplinRetention(ctx, cfg.Dirs, chainName, &config, nil, log.Root()); err != nil {
 		return fmt.Errorf("resolve Caplin retention: %w", err)
 	}
 	if config.Retention != (clparams.CaplinRetention{}) {

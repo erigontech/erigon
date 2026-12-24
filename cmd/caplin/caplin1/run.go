@@ -151,7 +151,7 @@ func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
 		}).Open(ctx)
 }
 
-func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string, config *clparams.CaplinConfig, logger log.Logger) error {
+func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string, config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, logger log.Logger) error {
 	indexPath := dirs.CaplinIndexing
 	existed, err := dir.FileExist(filepath.Join(indexPath, "mdbx.dat"))
 	if err != nil {
@@ -173,12 +173,22 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		return err
 	}
 	config.RetentionStored = stored != nil
+	if stored == nil && (config.RetentionAdvice != "" || existed && !config.RetentionSet) {
+		return nil
+	}
+	if stored != nil && !config.RetentionSet {
+		config.Retention = *stored
+		logger.Info("Using stored Caplin retention", "flags", config.Retention.Flags())
+	}
+	columnsKept := config.Retention.Sidecars.Distance()
+	if beaconCfg != nil {
+		columnsKept = max(columnsKept, beaconCfg.MinEpochsForDataColumnSidecarsRequests*beaconCfg.SlotsPerEpoch)
+	}
+	if config.ColumnKeepSlots > 0 && config.ColumnKeepSlots < columnsKept {
+		return fmt.Errorf("--caplin.columns-keep-slots=%d keeps fewer data columns than the stored Caplin retention %s: remove --caplin.columns-keep-slots",
+			config.ColumnKeepSlots, config.Retention.Flags())
+	}
 	if stored != nil {
-		if !config.RetentionSet {
-			config.Retention = *stored
-			logger.Info("Using stored Caplin retention", "flags", config.Retention.Flags())
-			return nil
-		}
 		if *stored == config.Retention {
 			return nil
 		}
@@ -194,8 +204,6 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 			return fmt.Errorf("cannot change Caplin retention (stored %s, requested %s). To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
 				stored.Flags(), config.Retention.Flags(), reset, filepath.Dir(indexPath))
 		}
-	} else if config.RetentionAdvice != "" || existed && !config.RetentionSet {
-		return nil
 	}
 	if err := beacon_indicies.WriteCaplinRetention(tx, config.Retention); err != nil {
 		return err

@@ -296,7 +296,11 @@ func New(
 			caplinConfig.RetentionSet = false
 			caplinConfig.Retention = clparams.CaplinRetention{}
 		}
-		if err := caplin1.ResolveCaplinRetention(ctx, dirs, config.Snapshot.ChainName, &caplinConfig, logger); err != nil {
+		beaconCfg := devnetBeacon
+		if beaconCfg == nil {
+			_, beaconCfg = clparams.GetConfigsByNetwork(clparams.NetworkType(config.NetworkID))
+		}
+		if err := caplin1.ResolveCaplinRetention(ctx, dirs, config.Snapshot.ChainName, &caplinConfig, beaconCfg, logger); err != nil {
 			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
 		}
 		if caplinConfig.EnableEngineAPI && caplinConfig.Retention != (clparams.CaplinRetention{}) {
@@ -308,12 +312,6 @@ func New(
 		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
 		config.CaplinConfig.RetentionStored = caplinConfig.RetentionStored
-		_, beaconCfg := clparams.GetConfigsByNetwork(clparams.NetworkType(config.NetworkID))
-		columnsKept := max(caplinConfig.Retention.Sidecars.Distance(), beaconCfg.MinEpochsForDataColumnSidecarsRequests*beaconCfg.SlotsPerEpoch)
-		if caplinConfig.RetentionStored && caplinConfig.ColumnKeepSlots > 0 && caplinConfig.ColumnKeepSlots < columnsKept {
-			return nil, fmt.Errorf("--caplin.columns-keep-slots=%d keeps fewer data columns than the stored Caplin retention %s: remove --caplin.columns-keep-slots",
-				caplinConfig.ColumnKeepSlots, caplinConfig.Retention.Flags())
-		}
 		if caplinConfig.RetentionAdvice != "" {
 			if caplinConfig.RetentionStored {
 				logger.Warn("Remove the deprecated Caplin flags: they change this run only. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs", "stored", caplinConfig.Retention.Flags())
