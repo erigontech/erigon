@@ -57,7 +57,7 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4, 3, 1},
 		{"Electra into Fulu the epoch before disabling", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 3, 1},
 		{"Electra into Fulu from the disabled epoch", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 2, 0},
-		{"Electra into Gloas before the disabled epoch", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 4, 1},
+		{"Electra into Gloas before the disabled epoch", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 4, 0},
 		{"Electra into Gloas from the disabled epoch", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 3, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

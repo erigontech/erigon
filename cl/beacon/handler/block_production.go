@@ -2387,7 +2387,8 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	slashedIndicies := []uint64{}
 	// AttesterSlashings
 	var candidates []*cltypes.AttesterSlashing
-	if !a.beaconChainCfg.AttesterSlashingsDisabled(targetSlot) {
+	// A Gloas proposer must not include attester slashings, even before ATTESTER_SLASHINGS_DISABLED_EPOCH.
+	if targetVersion.Before(clparams.GloasVersion) && !a.beaconChainCfg.AttesterSlashingsDisabled(targetSlot) {
 		candidates = a.operationsPool.AttesterSlashingsPool.Raw()
 	}
 AttLoop:
