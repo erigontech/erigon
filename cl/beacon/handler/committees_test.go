@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -26,18 +27,18 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
-	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 )
 
-func TestCommitteesAndRewardsWithMissingHistory(t *testing.T) {
+func TestMissingActiveIndiciesAreNotCached(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.ElectraVersion} {
 		t.Run(version.String(), func(t *testing.T) {
-			db, blocks, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, version, log.New(), true)
+			db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, version, log.New(), true)
 			head := blocks[len(blocks)-1].Block
 			headRoot, err := head.HashSSZ()
 			require.NoError(t, err)
@@ -74,14 +75,16 @@ func TestCommitteesAndRewardsWithMissingHistory(t *testing.T) {
 				return tx.Put(kv.ActiveValidatorIndicies, key, activeIndicies)
 			}))
 			requireStatus(http.StatusOK)
-
-			genesis, err := preState.Copy()
-			require.NoError(t, err)
-			require.NoError(t, genesis.SetSlot(0))
-			table := state_accessors.NewStaticValidatorTable()
-			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error { return state_accessors.ReadValidatorsTable(tx, table) }))
-			h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, h.blockReader, table, genesis, nil, h.syncedData)
-			requireStatus(http.StatusNotFound)
 		})
 	}
+}
+
+func TestParticipationReadError(t *testing.T) {
+	for _, missing := range []error{historical_states_reader.ErrRandaoMixUnavailable, historical_states_reader.ErrActiveIndiciesUnavailable} {
+		var endpointErr *beaconhttp.EndpointError
+		require.ErrorAs(t, participationReadError(fmt.Errorf("%w at slot 1", missing)), &endpointErr)
+		require.Equal(t, http.StatusNotFound, endpointErr.Code)
+	}
+	other := errors.New("read failed")
+	require.Equal(t, other, participationReadError(other))
 }
