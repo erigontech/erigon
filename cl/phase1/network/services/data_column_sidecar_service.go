@@ -449,11 +449,18 @@ func (s *dataColumnSidecarService) validateFuluHeader(signedHeader *cltypes.Sign
 		return 0, fmt.Errorf("data column sidecar should be from a higher slot than the parent block, but got %d <= %d", blockHeader.Slot, parentHeader.Slot)
 	}
 
-	// [REJECT] The finalized checkpoint is an ancestor, clamped to the anchor slot.
-	if s.forkChoice.Ancestor(blockHeader.ParentRoot, max(finalizedStartSlot, s.forkChoice.AnchorSlot())).Root != finalizedCheckpoint.Root {
-		return 0, errors.New("finalized checkpoint is not an ancestor of the sidecar's block")
+	if err := s.checkFinalizedAncestor(blockHeader.ParentRoot, finalizedCheckpoint, finalizedStartSlot); err != nil {
+		return 0, err
 	}
 	return parentHeader.Slot, nil
+}
+
+func (s *dataColumnSidecarService) checkFinalizedAncestor(parentRoot common.Hash, finalizedCheckpoint solid.Checkpoint, finalizedStartSlot uint64) error {
+	// [REJECT] The finalized checkpoint is an ancestor, clamped to the anchor slot.
+	if s.forkChoice.Ancestor(parentRoot, max(finalizedStartSlot, s.forkChoice.AnchorSlot())).Root != finalizedCheckpoint.Root {
+		return errors.New("finalized checkpoint is not an ancestor of the sidecar's block")
+	}
+	return nil
 }
 
 // checkFuluProposer rejects a header that is not proposed by the expected proposer for its slot in the context of the

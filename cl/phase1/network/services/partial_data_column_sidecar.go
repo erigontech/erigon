@@ -111,18 +111,19 @@ func (s *dataColumnSidecarService) partialGloasCommitments(groupID *cltypes.Part
 // one the one seen earlier on any subnet.
 func (s *dataColumnSidecarService) partialFuluCommitments(ctx context.Context, blockRoot common.Hash, header *cltypes.PartialDataColumnHeader, version clparams.StateVersion) (*solid.ListSSZ[*cltypes.KZGCommitment], error) {
 	validated, seen := s.partialHeaders.Get(blockRoot)
-	if header == nil {
+	if !seen {
 		// [IGNORE] A valid corresponding header has been seen.
-		if !seen {
+		if header == nil {
 			return nil, ErrIgnore
 		}
-		// The slot rules depend on the time, so they apply again to a header validated earlier.
-		if _, _, err := s.checkFuluHeaderSlot(validated.SignedBlockHeader.Header.Slot); err != nil {
+		if err := s.validatePartialHeader(ctx, blockRoot, header, version); err != nil {
 			return nil, err
 		}
-		return validated.KzgCommitments, nil
+		s.partialHeaders.Add(blockRoot, header)
+		return header.KzgCommitments, nil
 	}
-	if seen {
+
+	if header != nil {
 		// [REJECT] The header equals the previously validated header of this block.
 		same, err := equalPartialHeaders(validated, header)
 		if err != nil {
@@ -132,12 +133,19 @@ func (s *dataColumnSidecarService) partialFuluCommitments(ctx context.Context, b
 			return nil, errors.New("partial data column header differs from the validated header of its block")
 		}
 	}
-	// A header seen before is validated again, as finality may have moved to another branch.
-	if err := s.validatePartialHeader(ctx, blockRoot, header, version); err != nil {
+	// Only the rules that depend on the time and on finality can change for a validated header.
+	validatedHeader := validated.SignedBlockHeader.Header
+	finalizedCheckpoint, finalizedStartSlot, err := s.checkFuluHeaderSlot(validatedHeader.Slot)
+	if err != nil {
 		return nil, err
 	}
-	s.partialHeaders.Add(blockRoot, header)
-	return header.KzgCommitments, nil
+	// The spec applies the ancestor rule to a header, but not to cells that arrive without one.
+	if header != nil {
+		if err := s.checkFinalizedAncestor(validatedHeader.ParentRoot, finalizedCheckpoint, finalizedStartSlot); err != nil {
+			return nil, err
+		}
+	}
+	return validated.KzgCommitments, nil
 }
 
 func equalPartialHeaders(a, b *cltypes.PartialDataColumnHeader) (bool, error) {
@@ -154,6 +162,10 @@ func equalPartialHeaders(a, b *cltypes.PartialDataColumnHeader) (bool, error) {
 
 func (s *dataColumnSidecarService) validatePartialHeader(ctx context.Context, groupRoot common.Hash, header *cltypes.PartialDataColumnHeader, version clparams.StateVersion) error {
 	blockHeader := header.SignedBlockHeader.Header
+	epoch := blockHeader.Slot / s.cfg.SlotsPerEpoch
+	if version != s.cfg.GetCurrentStateVersion(epoch) {
+		return fmt.Errorf("%w: partial data column header schema does not match slot", ErrIgnore)
+	}
 	// [REJECT] The header's block root matches the group ID.
 	blockRoot, err := blockHeader.HashSSZ()
 	if err != nil {
@@ -163,12 +175,8 @@ func (s *dataColumnSidecarService) validatePartialHeader(ctx context.Context, gr
 		return fmt.Errorf("partial data column header block root %v does not match group ID root %v", common.Hash(blockRoot), groupRoot)
 	}
 	// [REJECT] The header's commitments list is non-empty and respects the blob limit.
-	epoch := blockHeader.Slot / s.cfg.SlotsPerEpoch
 	if n, limit := header.KzgCommitments.Len(), s.cfg.GetBlobParameters(epoch).MaxBlobsPerBlock; n == 0 || uint64(n) > limit {
 		return fmt.Errorf("partial data column header has %d commitments, want 1 to %d", n, limit)
-	}
-	if version != s.cfg.GetCurrentStateVersion(epoch) {
-		return fmt.Errorf("%w: partial data column header schema does not match slot", ErrIgnore)
 	}
 	parentSlot, err := s.validateFuluHeader(header.SignedBlockHeader)
 	if err != nil {

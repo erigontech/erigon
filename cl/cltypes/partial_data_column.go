@@ -1,9 +1,6 @@
 package cltypes
 
 import (
-	"errors"
-	"fmt"
-
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/merkle_tree"
@@ -21,17 +18,8 @@ var (
 	_ ssz2.SizedObjectSSZ = (*PartialDataColumnPartsMetadata)(nil)
 )
 
-const (
-	// sszOffsetSize is the size of the offset that SSZ stores for each variable-size field.
-	sszOffsetSize = 4
-
-	partialGroupIDVersionFulu  = 0x00
-	partialGroupIDVersionGloas = 0x01
-)
-
-// ErrUnknownPartialGroupVersion is returned for a group ID version that the fork does not use. Such a message is
-// ignored, not rejected.
-var ErrUnknownPartialGroupVersion = errors.New("unknown partial message group ID version")
+// sszOffsetSize is the size of the offset that SSZ stores for each variable-size field.
+const sszOffsetSize = 4
 
 // PartialDataColumnGroupID identifies the block whose cells a partial message carries.
 type PartialDataColumnGroupID struct {
@@ -43,36 +31,6 @@ type PartialDataColumnGroupID struct {
 
 func NewPartialDataColumnGroupID(version clparams.StateVersion, beaconBlockRoot common.Hash, slot uint64) *PartialDataColumnGroupID {
 	return &PartialDataColumnGroupID{BeaconBlockRoot: beaconBlockRoot, Slot: slot, version: version}
-}
-
-// ParsePartialDataColumnGroupID decodes a gossipsub group ID received on a topic of the given fork.
-func ParsePartialDataColumnGroupID(data []byte, version clparams.StateVersion) (*PartialDataColumnGroupID, error) {
-	g := &PartialDataColumnGroupID{version: version}
-	if len(data) == 0 {
-		return nil, errors.New("empty partial message group ID")
-	}
-	if data[0] != g.versionByte() {
-		return nil, fmt.Errorf("%w: %d", ErrUnknownPartialGroupVersion, data[0])
-	}
-	if len(data) != 1+g.EncodingSizeSSZ() {
-		return nil, fmt.Errorf("partial message group ID has %d bytes, want %d", len(data), 1+g.EncodingSizeSSZ())
-	}
-	if err := g.DecodeSSZ(data[1:], int(version)); err != nil {
-		return nil, err
-	}
-	return g, nil
-}
-
-// GossipBytes returns the gossipsub group ID: a version byte and the SSZ encoding.
-func (g *PartialDataColumnGroupID) GossipBytes() ([]byte, error) {
-	return g.EncodeSSZ([]byte{g.versionByte()})
-}
-
-func (g *PartialDataColumnGroupID) versionByte() byte {
-	if g.version >= clparams.GloasVersion {
-		return partialGroupIDVersionGloas
-	}
-	return partialGroupIDVersionFulu
 }
 
 func (g *PartialDataColumnGroupID) getSchema() []any {

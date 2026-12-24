@@ -158,7 +158,7 @@ func verifyKZGProofsBatch(sidecars []*cltypes.DataColumnSidecar, kzgCommitments 
 // kzgCommitments holds the commitments of all blobs of the block.
 func VerifyPartialDataColumnSidecarKZGProofs(sidecar *cltypes.PartialDataColumnSidecar, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment], columnIndex uint64) bool {
 	blobIndices := sidecar.CellsPresentBitmap.GetOnIndices()
-	if sidecar.PartialColumn.Len() != len(blobIndices) || sidecar.KzgProofs.Len() != len(blobIndices) {
+	if len(blobIndices) == 0 || sidecar.PartialColumn.Len() != len(blobIndices) || sidecar.KzgProofs.Len() != len(blobIndices) {
 		return false
 	}
 	var (

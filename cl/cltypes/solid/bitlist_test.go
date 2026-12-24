@@ -71,8 +71,8 @@ func TestBitListGetOnIndices(t *testing.T) {
 		data []byte
 		want []int
 	}{
-		{nil, []int{}},
-		{[]byte{0b1}, []int{}},
+		{nil, nil},
+		{[]byte{0b1}, nil},
 		{[]byte{0b1101}, []int{0, 2}},
 		{[]byte{0b10000001, 0b1}, []int{0, 7}},
 		{[]byte{0, 0b101}, []int{8}},

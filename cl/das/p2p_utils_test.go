@@ -121,6 +121,8 @@ func TestVerifyPartialDataColumnSidecarKZGProofs(t *testing.T) {
 	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(onlyLast), commitments, column.Index), "a missing cell")
 	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(byte(2<<blobs|1<<blobs), last), commitments, column.Index), "a blob without a commitment")
 
+	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(1<<blobs), commitments, column.Index), "no cells")
+
 	column.Column.Get(last)[31] ^= 1
 	require.False(t, VerifyPartialDataColumnSidecarKZGProofs(newPartial(onlyLast, last), commitments, column.Index), "a changed cell")
 }

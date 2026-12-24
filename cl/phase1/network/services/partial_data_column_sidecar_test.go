@@ -18,6 +18,7 @@ package services
 
 import (
 	"math"
+	"sync"
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"go.uber.org/mock/gomock"
@@ -26,15 +27,17 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto/kzg"
 )
 
-// partialVerifiers stubs the KZG check of a partial sidecar and records the columns it checked.
+// partialVerifiers stubs the KZG and signature checks of a partial sidecar and records the calls.
 type partialVerifiers struct {
 	kzgValid   bool
 	kzgColumns []uint64
+	blsCalls   int
 }
 
 func (t *dataColumnSidecarTestSuite) stubPartialVerifiers() *partialVerifiers {
@@ -48,7 +51,10 @@ func (t *dataColumnSidecarTestSuite) stubPartialVerifiers() *partialVerifiers {
 		v.kzgColumns = append(v.kzgColumns, columnIndex)
 		return v.kzgValid
 	}
-	blsVerify = func(_, _, _ []byte) (bool, error) { return true, nil }
+	blsVerify = func(_, _, _ []byte) (bool, error) {
+		v.blsCalls++
+		return true, nil
+	}
 	t.mockSyncedData.EXPECT().Syncing().Return(false).AnyTimes()
 	t.mockSyncedData.EXPECT().ViewHeadState(gomock.Any()).Return(nil).AnyTimes()
 	t.mockEthClock.EXPECT().GetCurrentSlot().Return(testSlot).AnyTimes()
@@ -93,9 +99,10 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_WhenSyncing_Ignores() {
 func (t *dataColumnSidecarTestSuite) TestValidatePartial_Gloas() {
 	verifiers := t.stubPartialVerifiers()
 	t.activateGloas()
-	failedRoot, unknownRoot := common.Hash{0xfa}, common.Hash{0xaa}
+	failedRoot, unknownRoot, invalidPayloadRoot := common.Hash{0xfa}, common.Hash{0xaa}, common.Hash{0xee}
 	t.importMockGloasBlock(testBlockRoot)
-	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{failedRoot: {}}
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{failedRoot: {}, invalidPayloadRoot: {}}
+	t.mockForkChoice.PayloadStatusByRootMap[invalidPayloadRoot] = execution_client.PayloadStatusInvalidated
 
 	validate := func(root common.Hash, slot uint64) error {
 		group := cltypes.NewPartialDataColumnGroupID(clparams.GloasVersion, root, slot)
@@ -103,6 +110,7 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_Gloas() {
 	}
 
 	t.ErrorIs(validate(unknownRoot, testSlot), ErrIgnore)
+	t.ErrorIs(validate(invalidPayloadRoot, testSlot), ErrIgnore, "only the EL rejected the block")
 
 	err := validate(failedRoot, testSlot)
 	t.ErrorContains(err, "failed validation")
@@ -115,6 +123,9 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_Gloas() {
 
 	t.NoError(validate(testBlockRoot, testSlot))
 	t.Equal([]uint64{3}, verifiers.kzgColumns)
+
+	t.importMockGloasBlock(invalidPayloadRoot)
+	t.NoError(validate(invalidPayloadRoot, testSlot), "an invalid payload does not make a Gloas block invalid")
 }
 
 func (t *dataColumnSidecarTestSuite) TestValidatePartial_IgnoresSchemaOfAnotherFork() {
@@ -155,7 +166,7 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluKeepsValidHeaderOfR
 }
 
 func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluRepeatedHeader() {
-	t.stubPartialVerifiers()
+	verifiers := t.stubPartialVerifiers()
 	header, group := t.createMockPartialHeader(testSlot)
 	encoded, err := header.EncodeSSZ(nil)
 	t.Require().NoError(err)
@@ -171,6 +182,7 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluRepeatedHeader() {
 
 	t.NoError(validate(unchanged))
 	t.NoError(validate(unchanged))
+	t.Equal(1, verifiers.blsCalls)
 
 	err = validate(func(h *cltypes.PartialDataColumnHeader) { h.SignedBlockHeader.Signature[0] ^= 1 })
 	t.ErrorContains(err, "differs from the validated header")
@@ -181,6 +193,40 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluRepeatedHeader() {
 	err = validate(unchanged)
 	t.ErrorContains(err, "finalized checkpoint is not an ancestor")
 	t.NotErrorIs(err, ErrIgnore)
+	t.Equal(1, verifiers.blsCalls)
+
+	cells := createMockPartialSidecar(clparams.FuluVersion)
+	t.NoError(t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, group, cells), "the ancestor rule is only for headers")
+}
+
+func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluHeaderOnlyIgnoresBitmapLength() {
+	t.stubPartialVerifiers()
+	header, group := t.createMockPartialHeader(testSlot)
+	sidecar := cltypes.NewPartialDataColumnSidecar(clparams.FuluVersion)
+	sidecar.CellsPresentBitmap = solid.BitlistFromBytes([]byte{0b100000}, 5)
+	sidecar.Header.Append(header)
+
+	t.NoError(t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 0, group, sidecar))
+}
+
+func (t *dataColumnSidecarTestSuite) TestValidatePartial_FuluConcurrentHeaders() {
+	t.stubPartialVerifiers()
+	blsVerify = func(_, _, _ []byte) (bool, error) { return true, nil }
+	verifyPartialDataColumnSidecarKZGProofs = func(*cltypes.PartialDataColumnSidecar, *solid.ListSSZ[*cltypes.KZGCommitment], uint64) bool {
+		return true
+	}
+
+	var wg sync.WaitGroup
+	for column := range uint64(8) {
+		header, group := t.createMockPartialHeader(testSlot)
+		withHeader, cells := createMockPartialSidecar(clparams.FuluVersion), createMockPartialSidecar(clparams.FuluVersion)
+		withHeader.Header.Append(header)
+		wg.Go(func() {
+			t.NoError(t.dataColumnSidecarService.ValidatePartial(t.T().Context(), column, group, withHeader))
+			t.NoError(t.dataColumnSidecarService.ValidatePartial(t.T().Context(), column, group, cells))
+		})
+	}
+	wg.Wait()
 }
 
 // TestValidatePartial_GloasRealCells sends one cell of a block with two blobs and checks it against the bid.

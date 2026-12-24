@@ -75,9 +75,9 @@ func (u *BitList) GetBitAt(i int) bool {
 
 // GetOnIndices returns the indices of the set bits, without the length bit.
 func (u *BitList) GetOnIndices() []int {
-	indices := make([]int, 0)
+	var indices []int
 	for i := range u.Bits() {
-		if u.u[i/8]&(1<<(uint(i)%8)) != 0 {
+		if u.GetBitAt(i) {
 			indices = append(indices, i)
 		}
 	}

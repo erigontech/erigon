@@ -1,8 +1,6 @@
 package cltypes_test
 
 import (
-	"bytes"
-	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -181,55 +179,4 @@ func TestPartialDataColumnConstructedRoundTrip(t *testing.T) {
 	encoded, err = cltypes.NewPartialDataColumnPartsMetadata(clparams.GloasVersion).EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.NoError(t, cltypes.NewPartialDataColumnPartsMetadata(clparams.GloasVersion).DecodeSSZ(encoded, int(clparams.GloasVersion)))
-}
-
-func TestPartialDataColumnGroupIDGossipBytes(t *testing.T) {
-	root := common.Hash{1, 2, 3}
-	for _, tc := range []struct {
-		name    string
-		version clparams.StateVersion
-		slot    uint64
-		want    []byte
-	}{
-		{"fulu", clparams.FuluVersion, 0, append([]byte{0x00}, root[:]...)},
-		{"gloas", clparams.GloasVersion, 0x0102, append(append([]byte{0x01}, root[:]...), 0x02, 0x01, 0, 0, 0, 0, 0, 0)},
-		{"heze", clparams.HezeVersion, 0x0102, append(append([]byte{0x01}, root[:]...), 0x02, 0x01, 0, 0, 0, 0, 0, 0)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			encoded, err := cltypes.NewPartialDataColumnGroupID(tc.version, root, tc.slot).GossipBytes()
-			require.NoError(t, err)
-			require.Equal(t, tc.want, encoded)
-
-			decoded, err := cltypes.ParsePartialDataColumnGroupID(encoded, tc.version)
-			require.NoError(t, err)
-			require.Equal(t, root, decoded.BeaconBlockRoot)
-			require.Equal(t, tc.slot, decoded.Slot)
-		})
-	}
-}
-
-func TestParsePartialDataColumnGroupIDErrors(t *testing.T) {
-	fulu, gloas := make([]byte, 33), make([]byte, 41)
-	gloas[0] = 0x01
-	unknown := make([]byte, 41)
-	unknown[0] = 0x02
-	for _, tc := range []struct {
-		name           string
-		data           []byte
-		version        clparams.StateVersion
-		unknownVersion bool
-	}{
-		{"empty", nil, clparams.GloasVersion, false},
-		{"short", gloas[:40], clparams.GloasVersion, false},
-		{"long", append(bytes.Clone(fulu), 0), clparams.FuluVersion, false},
-		{"unknown version", unknown, clparams.GloasVersion, true},
-		{"fulu version on a gloas topic", fulu, clparams.GloasVersion, true},
-		{"gloas version on a fulu topic", gloas, clparams.FuluVersion, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := cltypes.ParsePartialDataColumnGroupID(tc.data, tc.version)
-			require.Error(t, err)
-			require.Equal(t, tc.unknownVersion, errors.Is(err, cltypes.ErrUnknownPartialGroupVersion))
-		})
-	}
 }
