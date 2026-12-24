@@ -475,7 +475,7 @@ func (s *dataColumnStorageImpl) scanSavedColumns(slot uint64, key columnKey) ([]
 
 func (s *dataColumnStorageImpl) PruneBelow(slot uint64) error {
 	log.Debug("pruning data column sidecars", "cutoff_slot", slot)
-	err := s.pruneBelow(slot)
+	err := s.pruneBetween(0, slot)
 	floor := s.pruneFloor.Load() / subdivisionSlot
 	if err != nil {
 		s.earliest.removalFailed()

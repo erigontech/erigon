@@ -289,19 +289,12 @@ func isStoredSidecar(f os.FileInfo) bool {
 	return !f.IsDir() && !strings.HasSuffix(f.Name(), tmpSuffix)
 }
 
-// pruneBelow removes every bucket that ends before slot. It attempts all of them and
-// returns the first failure, so one bucket that cannot be removed — an open file blocks
-// its directory on Windows — does not stop the rest.
-func (b *bucketStore) pruneBelow(slot uint64) error {
-	return b.pruneBetween(0, slot)
-}
-
 func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
 	if slot == 0 {
 		return nil
 	}
 	b.pruneMutex.Lock()
-	entries, err := afero.ReadDir(b.fs, ".")
+	buckets, err := b.buckets()
 	if err != nil {
 		b.pruneMutex.Unlock()
 		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
@@ -317,21 +310,11 @@ func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
 		return nil
 	}
 	var firstErr error
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		bucket, err := strconv.ParseUint(name, 10, 64)
-		// The blob index database is a sibling of the buckets in this directory, so only
-		// a name this store could itself have produced may be removed.
-		if err != nil || strconv.FormatUint(bucket, 10) != name {
-			continue
-		}
+	for _, bucket := range buckets {
 		if bucket >= cutoff || bucket < keepBelow/subdivisionSlot {
 			continue
 		}
-		if err := b.removeBucket(bucket, name); err != nil && firstErr == nil {
+		if err := b.removeBucket(bucket, strconv.FormatUint(bucket, 10)); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
