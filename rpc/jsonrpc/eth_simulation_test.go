@@ -13,6 +13,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
@@ -23,7 +24,9 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
@@ -34,6 +37,8 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/protocol/rules/aura"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -146,7 +151,7 @@ func TestSimulationSkipsDisabledCommitmentHistory(t *testing.T) {
 
 type simulateV1TestService struct{}
 
-func (simulateV1TestService) SimulateV1(context.Context, SimulationRequest, rpc.BlockNumberOrHash) (SimulationResult, error) {
+func (simulateV1TestService) SimulateV1(context.Context, SimulationRequest, *rpc.BlockNumberOrHash) (SimulationResult, error) {
 	return SimulationResult{
 		{
 			Calls: []ethapi.CallResult{
@@ -297,7 +302,7 @@ func TestSimulateV1DefaultTimestampIsChainBlockTime(t *testing.T) {
 
 			result, err := api.SimulateV1(context.Background(), SimulationRequest{
 				BlockStateCalls: []SimulatedBlock{{}, {BlockOverrides: &ethapi.BlockOverrides{Number: newBig(3)}}},
-			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 			require.NoError(t, err)
 			require.Len(t, result, 3)
 			genesisTime := m.Genesis.Time()
@@ -849,6 +854,16 @@ func TestRepairLogsEmpty(t *testing.T) {
 	repairLogs([]ethapi.CallResult{}, common.Hash{})
 }
 
+func TestSimulateV1EmptyBlockStateCallsIsInvalidParams(t *testing.T) {
+	api := &APIImpl{}
+	latest := rpc.LatestBlockNumber
+	_, err := api.SimulateV1(context.Background(), SimulationRequest{}, new(rpc.BlockNumberOrHash{BlockNumber: &latest}))
+	var rpcErr rpc.Error
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
+	assert.Equal(t, "empty input", err.Error())
+}
+
 // ─── newSimulator tests ──────────────────────────────────────────────────────
 
 func TestNewSimulatorGasPool(t *testing.T) {
@@ -911,7 +926,7 @@ func TestSimulateV1PopulatesMaxUsedGas(t *testing.T) {
 			},
 		},
 		Validation: false,
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 
@@ -923,6 +938,39 @@ func TestSimulateV1PopulatesMaxUsedGas(t *testing.T) {
 	assert.Nil(t, call.Error)
 	assert.NotZero(t, uint64(call.MaxUsedGas))
 	assert.GreaterOrEqual(t, uint64(call.MaxUsedGas), uint64(call.GasUsed))
+}
+
+// The spec makes the block parameter optional: omitted or null, it is latest.
+func TestSimulateV1BlockParameterIsOptional(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	t.Cleanup(server.Stop)
+	require.NoError(t, server.RegisterName("eth", api))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(client.Close)
+
+	from := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7")
+	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
+	gas := hexutil.Uint64(100000)
+	req := SimulationRequest{BlockStateCalls: []SimulatedBlock{{Calls: []ethapi.CallArgs{{From: &from, To: &to, Gas: &gas}}}}}
+
+	simulatedNumber := func(t *testing.T, params ...any) string {
+		t.Helper()
+		var result []map[string]any
+		require.NoError(t, client.CallContext(t.Context(), &result, "eth_simulateV1", params...))
+		require.Len(t, result, 1)
+		number, ok := result[0]["number"].(string)
+		require.True(t, ok)
+		return number
+	}
+	want := simulatedNumber(t, req, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	t.Run("omitted", func(t *testing.T) {
+		assert.Equal(t, want, simulatedNumber(t, req))
+	})
+	t.Run("null", func(t *testing.T) {
+		assert.Equal(t, want, simulatedNumber(t, req, nil))
+	})
 }
 
 func TestSimulateV1IgnoresLoneBlobFeeCap(t *testing.T) {
@@ -944,7 +992,7 @@ func TestSimulateV1IgnoresLoneBlobFeeCap(t *testing.T) {
 					MaxFeePerBlobGas:     (*hexutil.U256)(uint256.NewInt(0)),
 				}}}},
 				Validation: validation,
-			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 			require.NoError(t, err)
 			require.Len(t, result, 1)
 			require.Len(t, result[0].Calls, 1)
@@ -982,7 +1030,7 @@ func TestSimulateV1RejectsBlobHashesWithAuthorizationList(t *testing.T) {
 					AuthorizationList:   tc.authorizations,
 					BlobVersionedHashes: tc.blobHashes,
 				}}}},
-			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 			if !tc.wantErr {
 				require.NoError(t, err)
 				require.Len(t, result, 1)
@@ -1017,7 +1065,7 @@ func TestSimulateV1BaseFeeOverrideReachesEVM(t *testing.T) {
 			Calls: []ethapi.CallArgs{{From: &bankAddr, To: &contractAddr, Gas: &gas}},
 		}},
 		Validation: false,
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 
@@ -1055,7 +1103,7 @@ func TestSimulateV1BaseFeeOverrideDoesNotFundBurntContract(t *testing.T) {
 			},
 		}},
 		Validation: false,
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 
@@ -1105,7 +1153,7 @@ func TestSimulateV1UnpricedBlobFeeWithoutValidation(t *testing.T) {
 						{From: &bankAddr, To: &blobBaseFeeProbe, Gas: &gas},
 					},
 				}},
-			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 			require.NoError(t, err)
 			require.Len(t, result, 1)
 			calls := result[0].Calls
@@ -1152,7 +1200,7 @@ func TestSimulateV1BlobBaseFee(t *testing.T) {
 					Calls: []ethapi.CallArgs{{From: &bankAddr, To: &contractAddr, Gas: &gas, MaxFeePerGas: feeCap}},
 				}},
 				Validation: tc.validation,
-			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 			require.NoError(t, err)
 			require.Len(t, result, 1)
 
@@ -1194,7 +1242,7 @@ func TestSimulateV1BlobBaseFeeInSystemCall(t *testing.T) {
 					StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(beaconRoots): {Code: &code}},
 					Calls:          []ethapi.CallArgs{{From: &bankAddr, To: &beaconRoots, Gas: &gas}},
 				}},
-			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 			require.NoError(t, err)
 			require.Len(t, result, 1)
 			require.Len(t, result[0].Calls, 1)
@@ -1228,7 +1276,7 @@ func TestSimulateV1BlobFeeChargedWithoutValidation(t *testing.T) {
 				{From: &bankAddr, To: &probe, Gas: &gas},
 			},
 		}},
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	calls := result[0].Calls
@@ -1281,7 +1329,7 @@ func TestSimulateV1BlobFeeFundsBurntContractWithoutValidation(t *testing.T) {
 						{From: &bankAddr, To: &burntAddr, Gas: &gas},
 					},
 				}},
-			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 			require.NoError(t, err)
 			require.Len(t, result, 1)
 			calls := result[0].Calls
@@ -1306,7 +1354,7 @@ func TestSimulateV1TraceTransfersWithEIP7708(t *testing.T) {
 			Calls: []ethapi.CallArgs{{From: &bankAddr, To: &to, Value: value, Gas: &gas}},
 		}},
 		TraceTransfers: true,
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 
@@ -1344,7 +1392,7 @@ func TestSimulateV1SystemCallLogs(t *testing.T) {
 						{Calls: []ethapi.CallArgs{{From: &bankAddr, To: &logger, Gas: &gas}}},
 					},
 					TraceTransfers: traceTransfers,
-				}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+				}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 				require.NoError(t, err)
 				require.Len(t, result, 2)
 
@@ -1379,7 +1427,7 @@ func TestSimulateV1WithdrawalsOverrideCreditsBalance(t *testing.T) {
 			},
 			{Calls: []ethapi.CallArgs{{From: &bankAddr, To: &recipient, Gas: &gas}}},
 		},
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 2)
 
@@ -1407,7 +1455,7 @@ func TestSimulateV1MaxNonceSender(t *testing.T) {
 					Calls: []ethapi.CallArgs{{From: &bankAddr, To: &to, Gas: &gas}},
 				}},
 				Validation: validation,
-			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 			var customErr *rpc.CustomError
 			require.ErrorAs(t, err, &customErr)
 			assert.Equal(t, rpc.ErrCodeInternalError, customErr.Code)
@@ -1559,30 +1607,43 @@ func TestSimulatedChainReaderHeaderLookup(t *testing.T) {
 	simulated := types.CopyHeader(stored)
 	simulated.Time = 20
 	reader := &simulatedChainReader{
-		Reader: consensuschain.NewReader(chain.AllProtocolChanges, tx, nil, log.New()),
-		parent: simulated,
+		Reader:  consensuschain.NewReader(chain.AllProtocolChanges, tx, nil, log.New()),
+		headers: []*types.Header{simulated},
+	}
+	requireHeader := func(t *testing.T, want, got *types.Header) {
+		t.Helper()
+		if want == nil {
+			require.Nil(t, got)
+		} else {
+			require.NotNil(t, got)
+			require.Equal(t, want.Hash(), got.Hash())
+		}
 	}
 	for _, tc := range []struct {
-		name   string
-		hash   common.Hash
-		number uint64
-		want   *types.Header
+		name       string
+		hash       common.Hash
+		number     uint64
+		want       *types.Header
+		wantByHash *types.Header
 	}{
-		{name: "simulated", hash: simulated.Hash(), number: 1, want: simulated},
-		{name: "stored", hash: stored.Hash(), number: 1, want: stored},
+		{name: "simulated", hash: simulated.Hash(), number: 1, want: simulated, wantByHash: simulated},
+		{name: "stored", hash: stored.Hash(), number: 1, want: stored, wantByHash: stored},
 		{name: "wrong hash", hash: common.Hash{1}, number: 1},
-		{name: "wrong number", hash: simulated.Hash(), number: 2},
+		{name: "wrong number", hash: simulated.Hash(), number: 2, wantByHash: simulated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := reader.GetHeader(tc.hash, tc.number)
-			if tc.want == nil {
-				require.Nil(t, got)
-			} else {
-				require.NotNil(t, got)
-				require.Equal(t, tc.want.Hash(), got.Hash())
-			}
+			requireHeader(t, tc.want, reader.GetHeader(tc.hash, tc.number))
+			requireHeader(t, tc.wantByHash, reader.GetHeaderByHash(tc.hash))
 		})
 	}
+
+	// By number, a simulated block wins over the canonical block at its number.
+	parent := &types.Header{Time: 5}
+	require.NoError(t, rawdb.WriteHeader(tx, parent))
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, parent.Hash(), 0))
+	require.NoError(t, rawdb.WriteCanonicalHash(tx, stored.Hash(), 1))
+	requireHeader(t, simulated, reader.GetHeaderByNumber(1))
+	requireHeader(t, parent, reader.GetHeaderByNumber(0))
 }
 
 func TestSimulateV1BalancerActivationAcrossBlocks(t *testing.T) {
@@ -1599,13 +1660,62 @@ func TestSimulateV1BalancerActivationAcrossBlocks(t *testing.T) {
 			{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(30)}, Calls: []ethapi.CallArgs{call}},
 			{BlockOverrides: &ethapi.BlockOverrides{Time: newUint64(40)}, Calls: []ethapi.CallArgs{call}},
 		},
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 3)
 	for i, want := range []int{1, 2, 2} {
 		require.Len(t, result[i].Calls, 1)
 		require.EqualValues(t, types.ReceiptStatusSuccessful, result[i].Calls[0].Status)
 		require.Equal(t, fmt.Sprintf("0x%064x", want), result[i].Calls[0].ReturnData)
+	}
+}
+
+// TestSimulateV1AuRa simulates two empty blocks on the genesis of the two AuRa chains, with requests running at the
+// same time. None of them may change the finality state of the engine or store AuRa epoch data.
+func TestSimulateV1AuRa(t *testing.T) {
+	for name, tc := range map[string]struct {
+		genesis  *types.Genesis
+		gasLimit *hexutil.Uint64
+		root     common.Hash
+	}{
+		// The gas limit contract of Chiado sets 12,500,000 gas from block 1 on.
+		"chiado": {chainspec.ChiadoGenesisBlock(), new(hexutil.Uint64(12_500_000)), common.HexToHash("0xa59f6ea19d9ee6d7e79bcb286e6d8838b47b48351b37960e24c0a72d41fa1629")},
+		"gnosis": {chainspec.GnosisGenesisBlock(), nil, common.HexToHash("0x40cf4430ecaa733787d1a65154a3b9efb560c95d9e324a23b97f0609b539133b")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			consensusDB := mdbxtest.NewTestDB(t, dbcfg.ConsensusDB)
+			engine, err := aura.NewAuRa(tc.genesis.Config.Aura, consensusDB)
+			require.NoError(t, err)
+			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(tc.genesis), execmoduletester.WithEngine(merge.New(engine)))
+			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+			results := make([]SimulationResult, 4)
+			var g errgroup.Group
+			for i := range results {
+				g.Go(func() (err error) {
+					results[i], err = api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
+						{BlockOverrides: &ethapi.BlockOverrides{GasLimit: tc.gasLimit}},
+						{BlockOverrides: &ethapi.BlockOverrides{GasLimit: tc.gasLimit}},
+					}}, new(rpc.BlockNumberOrHashWithNumber(0)))
+					return err
+				})
+			}
+			require.NoError(t, g.Wait())
+			for _, result := range results {
+				require.Len(t, result, 2)
+				require.Equal(t, tc.root, result[0].StateRoot)
+				require.Equal(t, *result[0].Hash, result[1].ParentHash)
+				require.Equal(t, results[0], result)
+			}
+			require.Equal(t, aura.NewEpochManager(), engine.EpochManager)
+			require.NoError(t, consensusDB.View(t.Context(), func(tx kv.Tx) error {
+				for _, table := range []string{kv.Epoch, kv.PendingEpoch} {
+					n, err := tx.Count(table)
+					require.NoError(t, err)
+					require.Zero(t, n, table)
+				}
+				return nil
+			}))
+		})
 	}
 }
 
@@ -1667,7 +1777,7 @@ func TestSimulateV1HistoricalRootsFollowSimulatedChain(t *testing.T) {
 	}
 
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks, Validation: true}, rpc.BlockNumberOrHashWithNumber(1))
+	result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks, Validation: true}, new(rpc.BlockNumberOrHashWithNumber(1)))
 	require.NoError(t, err)
 	require.Len(t, result, len(wants))
 	for i, want := range wants {
@@ -1811,7 +1921,7 @@ func TestSimulateV1GasAboveBlockWithGasCapBelowIt(t *testing.T) {
 			BlockOverrides: &ethapi.BlockOverrides{GasLimit: &gasLimit},
 			StateOverrides: amsterdamSimulateOverrides(),
 			Calls:          []ethapi.CallArgs{{From: &simSender, To: &simSender, Gas: &g}},
-		}}}, latest)
+		}}}, new(latest))
 	}
 	_, err := simulate(2_000_001)
 	requireErrorCode(t, err, rpc.ErrCodeBlockGasLimitReached)
@@ -1843,7 +1953,7 @@ func TestSimulateV1AmsterdamBlockGasUsed(t *testing.T) {
 			{StateOverrides: amsterdamSimulateOverrides(), Calls: []ethapi.CallArgs{{From: &simSender, To: &simRefunder}}},
 			{Calls: []ethapi.CallArgs{{From: &simSender, To: &simNewAccount, Value: value}}},
 		},
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 2)
 
@@ -1873,7 +1983,7 @@ func TestSimulateV1AmsterdamGlobalGasBudget(t *testing.T) {
 				{From: &simSender, To: &simNewAccount, Value: value},
 			},
 		}},
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err, "the second call must fit what the first left of the budget")
 	require.Len(t, result, 1)
 	require.Len(t, result[0].Calls, 2)
@@ -1896,7 +2006,7 @@ func TestSimulateV1GasCapBudgetTakesReceiptGas(t *testing.T) {
 			},
 		}},
 		ReturnFullTransactions: true,
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 
@@ -1920,6 +2030,7 @@ func TestSimulatedBlockUnmarshalOverrideKeys(t *testing.T) {
 		{input: `{"stateOverrides":{"0xc100000000000000000000000000000000000000":{"balance":"0x1","bogusField":"0x1"}}}`, err: `unknown field "bogusField" in state override for 0xc100000000000000000000000000000000000000`},
 		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"Code":"0x00"}}}`},
 		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"code":"0x00","Code":"0x01"}}}`, err: `keys "Code" and "code" in state override for 0xC000000000000000000000000000000000000000 name the same field`},
+		{input: `{"stateOverrides":{"0xc000000000000000000000000000000000000000":{"state":{},"stateDiff":{}}}}`, err: `account 0xC000000000000000000000000000000000000000 has both 'state' and 'stateDiff'`},
 	} {
 		var b SimulatedBlock
 		err := json.Unmarshal([]byte(tc.input), &b)
@@ -1980,7 +2091,7 @@ func TestSimulateV1HistoricalBasePartialAccountWriteKeepsNonce(t *testing.T) {
 	_, err = api.SimulateV1(context.Background(), SimulationRequest{Validation: true, BlockStateCalls: []SimulatedBlock{
 		{Calls: []ethapi.CallArgs{{From: &bank, To: &alice, Gas: &gas, Nonce: &bankNonce, MaxFeePerGas: &fee, MaxPriorityFeePerGas: &tip, Value: &val}}},
 		{Calls: []ethapi.CallArgs{{From: &alice, To: &sink, Gas: &gas, Nonce: &aliceNonce, MaxFeePerGas: &fee, MaxPriorityFeePerGas: &tip, Value: &val}}},
-	}}, rpc.BlockNumberOrHashWithNumber(1))
+	}}, new(rpc.BlockNumberOrHashWithNumber(1)))
 	require.NoError(t, err)
 }
 
@@ -2045,7 +2156,7 @@ func TestSimulateV1HistoricalBaseDeleteOfAccountGoneAtHead(t *testing.T) {
 		})
 	}
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-	result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks, Validation: true}, rpc.BlockNumberOrHashWithNumber(1))
+	result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks, Validation: true}, new(rpc.BlockNumberOrHashWithNumber(1)))
 	require.NoError(t, err)
 	require.Len(t, result, len(wants))
 	word := func(block int) *big.Int {
@@ -2096,7 +2207,7 @@ func TestSimulateV1HistoricalBaseStateOverrideClearsBaseStorage(t *testing.T) {
 	result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
 		{StateOverrides: &overrides},
 		{Calls: []ethapi.CallArgs{{From: &bank, To: &doomed, Gas: &gas}}},
-	}}, rpc.BlockNumberOrHashWithNumber(1))
+	}}, new(rpc.BlockNumberOrHashWithNumber(1)))
 	require.NoError(t, err)
 	require.Len(t, result, 2)
 	require.Len(t, result[1].Calls, 1)
@@ -2442,9 +2553,9 @@ func TestSimulateV1HistoricalBaseMatchesSimulationAtBase(t *testing.T) {
 						}
 						return req
 					}
-					historical, err := newEthApiForTest(newBaseApiForTest(node), node.DB, nil, nil).SimulateV1(t.Context(), buildRequest(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(baseNumber)))
+					historical, err := newEthApiForTest(newBaseApiForTest(node), node.DB, nil, nil).SimulateV1(t.Context(), buildRequest(), new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(baseNumber))))
 					require.NoError(t, err)
-					atBase, err := newEthApiForTest(newBaseApiForTest(baseNode), baseNode.DB, nil, nil).SimulateV1(t.Context(), buildRequest(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+					atBase, err := newEthApiForTest(newBaseApiForTest(baseNode), baseNode.DB, nil, nil).SimulateV1(t.Context(), buildRequest(), new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 					require.NoError(t, err)
 					require.Len(t, historical, len(tc.wantReturnData))
 					for i := range historical {
@@ -2484,7 +2595,7 @@ func TestSimulateV1MaxInitCodeSize(t *testing.T) {
 				}
 				_, err := api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: []SimulatedBlock{{
 					BlockOverrides: &ethapi.BlockOverrides{GasLimit: &gasLimit}, Calls: []ethapi.CallArgs{call},
-				}}}, latest)
+				}}}, new(latest))
 				if size == fork.limit {
 					require.NoError(t, err, "limit %d, validation %v", fork.limit, validation)
 				} else {
@@ -2517,7 +2628,7 @@ func TestSimulateV1GasCapUsedUp(t *testing.T) {
 					(*overrides)[accounts.InternAddress(invalid)] = ethapi.Account{Code: &code}
 					return SimulatedBlock{StateOverrides: overrides, Calls: []ethapi.CallArgs{{From: &simSender, To: &invalid, Gas: &gas, MaxFeePerGas: maxFee}}}
 				}
-				result, err := api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: []SimulatedBlock{spend()}}, latest)
+				result, err := api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: []SimulatedBlock{spend()}}, new(latest))
 				require.NoError(t, err)
 				require.Equal(t, gas, result[0].Calls[0].GasUsed)
 
@@ -2526,7 +2637,7 @@ func TestSimulateV1GasCapUsedUp(t *testing.T) {
 					for _, next := range []*hexutil.Uint64{nil, &gas} {
 						blocks := []SimulatedBlock{spend(), {}}[:nextBlock+1]
 						blocks[nextBlock].Calls = append(blocks[nextBlock].Calls, ethapi.CallArgs{From: &simSender, To: &simRefunder, Gas: next, MaxFeePerGas: maxFee})
-						_, err = api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: blocks}, latest)
+						_, err = api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: blocks}, new(latest))
 						requireErrorCode(t, err, rpc.ErrCodeIntrinsicGas)
 						require.ErrorContains(t, err, fmt.Sprintf("have %d, want", left))
 					}
@@ -2536,7 +2647,7 @@ func TestSimulateV1GasCapUsedUp(t *testing.T) {
 				tooMuch := hexutil.Uint64(60_001)
 				_, err = api.SimulateV1(context.Background(), SimulationRequest{Validation: validation, BlockStateCalls: []SimulatedBlock{
 					spend(), {BlockOverrides: &ethapi.BlockOverrides{GasLimit: &blockGas}, Calls: []ethapi.CallArgs{{From: &simSender, To: &simRefunder, Gas: &tooMuch, MaxFeePerGas: maxFee}}},
-				}}, latest)
+				}}, new(latest))
 				requireErrorCode(t, err, rpc.ErrCodeBlockGasLimitReached)
 			})
 		}

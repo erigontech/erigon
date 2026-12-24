@@ -244,7 +244,9 @@ type httpServerConn struct {
 	r *http.Request
 }
 
-func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec {
+// upfront is how much of a declared body size readAllBody may allocate before the bytes arrive.
+// The body is read into bodyBuf's buffer when it is big enough, and the buffer goes back once the message is handled.
+func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader, upfront, limit int, bodyBuf *bodyBuffer) ServerCodec {
 	conn := &httpServerConn{Writer: w, r: r}
 	// if the request is a GET request, and the body is empty, we turn the request into fake json rpc request, see below
 	// https://www.jsonrpc.org/historical/json-rpc-over-http.html#encoded-parameters
@@ -272,7 +274,7 @@ func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec
 		conn.Reader = buf
 	} else {
 		// it's a post request or whatever, so just process it like normal
-		conn.Reader = io.LimitReader(body, MaxRequestContentLength)
+		conn.Reader = body
 	}
 	// The body holds one message, so it can be read in one go and checked once.
 	// ServeHTTP holds the body's budget charge for the whole request.
@@ -280,32 +282,49 @@ func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec
 		if encodeErr != nil {
 			return nil, nil, encodeErr
 		}
-		frame, err := readAllBody(conn, int(max(r.ContentLength, 0)))
+		frame, err := readAllBody(conn, bodyBuf.take(), int(max(r.ContentLength, 0)), upfront, limit)
 		if err != nil {
+			bodyBuf.put(frame)
 			return nil, nil, err
 		}
 		if skipJSONSpace(frame, 0) == len(frame) {
+			bodyBuf.put(frame)
 			// An empty body carries no message, which is not an error. The decoder
 			// used to report this as EOF and callers rely on that.
 			return nil, nil, io.EOF
 		}
-		return frame, nil, nil
+		if bodyBuf == nil {
+			return frame, nil, nil
+		}
+		return frame, func() { bodyBuf.put(frame) }, nil
 	}
 	return newFuncCodec(conn, newJSONEncoder(conn), nil, readFrame)
 }
 
+// untrustedUpfront keeps an unauthenticated declared size within the uncharged smallBodyLimit.
+const untrustedUpfront = int(smallBodyLimit) + 1
+
 // readAllBody reads r to the end. size is the declared body size, 0 when unknown.
 // A declared size costs the peer nothing until the bytes arrive, so it sizes the buffer only
-// up to the uncharged smallBodyLimit. Past that each step doubles the bytes already read, or goes
+// up to upfront bytes. Past that each step doubles the bytes already read, or goes
 // straight to size+1 when that is at most 2.5x of them, so an honest body has no small last step.
 // The byte past the size lets a body of exactly size bytes see EOF without one more grow.
-func readAllBody(r io.Reader, size int) ([]byte, error) {
-	buf := make([]byte, 0, max(min(size, int(smallBodyLimit)+1)+1, 512))
+// buf is read into when it has the capacity readAllBody would allocate. limit, when positive, is
+// the most a body gives, so one step grows the buffer at most to limit+1. A reader that gives more,
+// such as the JSON built from a GET query, grows on past it as with no limit.
+func readAllBody(r io.Reader, buf []byte, size, upfront, limit int) ([]byte, error) {
+	if want := max(min(size, upfront)+1, 512); cap(buf) < want {
+		buf = make([]byte, 0, want)
+	}
+	buf = buf[:0]
 	for {
 		if len(buf) == cap(buf) {
 			grow := len(buf)
 			if rest := size + 1 - len(buf); rest > 0 && rest <= grow+grow/2 {
 				grow = rest
+			}
+			if limit > 0 && len(buf) <= limit {
+				grow = min(grow, limit+1-len(buf))
 			}
 			next := make([]byte, len(buf), len(buf)+grow)
 			copy(next, buf)
@@ -367,7 +386,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	if code, err := validateRequest(r); err != nil {
+	if code, err := validateRequest(r, s.bodyLimit); err != nil {
 		http.Error(w, err.Error(), code)
 		return
 	}
@@ -378,7 +397,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body := s.ingress.reader(r.Body)
+	body := s.ingress.reader(io.LimitReader(r.Body, s.bodyLimit))
 	defer body.release()
 
 	// Create request-scoped context.
@@ -411,7 +430,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", contentType)
 	sent := &sentWriter{w: w}
-	codec := newHTTPServerConn(r, sent, body)
+	upfront := untrustedUpfront
+	if s.trustContentLength {
+		upfront = int(s.bodyLimit)
+	}
+	codec := newHTTPServerConn(r, sent, body, upfront, int(s.bodyLimit), s.bodyBuf)
 	defer codec.Close()
 	var stream *jsonstream.Stream
 	if !s.disableStreaming {
@@ -459,12 +482,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // validateRequest returns a non-zero response code and error message if the
 // request is invalid.
-func validateRequest(r *http.Request) (int, error) {
+func validateRequest(r *http.Request, bodyLimit int64) (int, error) {
 	if r.Method == http.MethodPut || r.Method == http.MethodDelete {
 		return http.StatusMethodNotAllowed, errors.New("method not allowed")
 	}
-	if r.ContentLength > MaxRequestContentLength {
-		err := fmt.Errorf("content length too large (%d>%d)", r.ContentLength, MaxRequestContentLength)
+	if r.ContentLength > bodyLimit {
+		err := fmt.Errorf("content length too large (%d>%d)", r.ContentLength, bodyLimit)
 		return http.StatusRequestEntityTooLarge, err
 	}
 	if r.Method == http.MethodOptions {

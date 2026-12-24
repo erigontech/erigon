@@ -461,7 +461,7 @@ func TestSubmitBuilderPreferences(t *testing.T) {
 
 func TestBuilderRequestsUseForkOfProposalSlot(t *testing.T) {
 	const hezeSlot = 64
-	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 32, GloasForkEpoch: 0, HezeForkEpoch: 2}
+	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 32, GloasForkEpoch: 0, HezeForkEpoch: 2, PQForkEpoch: math.MaxUint64}
 	for _, test := range []struct {
 		slot         uint64
 		version      string

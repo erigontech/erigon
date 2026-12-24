@@ -1275,3 +1275,17 @@ func (c failAfterReads) Branch(key []byte) ([]byte, kv.Step, error) {
 	}
 	return c.PatriciaContext.Branch(key)
 }
+
+func TestBatchPathNodeKeysSkipsSharedPrefixes(t *testing.T) {
+	slot := make([]byte, 128)
+	other := slices.Clone(slot)
+	other[63] = 1
+	for _, depth := range []int{0, 8, 64} {
+		single := PathNodeKeys(nil, slot, depth)
+		require.Equal(t, single, BatchPathNodeKeys([][]byte{slot, slot}, depth))
+		next := PathNodeKeys(nil, other, depth)
+		shared := min(depth+1, 64)
+		want := slices.Concat(single, next[shared:])
+		require.Equal(t, want, BatchPathNodeKeys([][]byte{slot, other}, depth))
+	}
+}

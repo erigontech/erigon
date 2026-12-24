@@ -292,7 +292,7 @@ func (c ChainReaderWriterEth1) StartSendersRecovery(ctx context.Context, blockHa
 	if len(txns) == 0 {
 		return
 	}
-	c.executionModule.AddSendersRecovery(blockHash, exec.StartSendersRecovery(ctx, types.MakeSigner(c.cfg, header.Number.Uint64(), header.Time), txns))
+	c.executionModule.AddSendersRecovery(blockHash, exec.StartSendersRecovery(ctx, c.executionModule.SenderCache(), types.MakeSigner(c.cfg, header.Number.Uint64(), header.Time), txns))
 }
 
 func (c ChainReaderWriterEth1) InsertBlock(ctx context.Context, block *types.Block) error {

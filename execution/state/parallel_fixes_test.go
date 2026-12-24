@@ -124,14 +124,14 @@ func TestTransientStorageResetInIBSReset(t *testing.T) {
 
 	// Set transient storage
 	ts.SetTransientState(testAddr, &testKey, uint256.NewInt(42))
-	val := ts.GetTransientState(testAddr, testKey)
+	val := ts.GetTransientState(testAddr, &testKey)
 	assert.False(t, val.IsZero(), "Transient storage should be set")
 
 	// Reset
 	ts.Reset()
 
 	// Transient storage should be cleared
-	val = ts.GetTransientState(testAddr, testKey)
+	val = ts.GetTransientState(testAddr, &testKey)
 	assert.True(t, val.IsZero(), "Transient storage should be zero after Reset")
 }
 

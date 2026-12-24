@@ -74,7 +74,6 @@ func SetStatePruneProgress(tx kv.RwTx, table string, slot uint64) error {
 }
 
 func ReadSlotData(getFn GetValFn, slot uint64) (*SlotData, error) {
-	sd := &SlotData{}
 	v, err := getFn(kv.SlotData, base_encoding.Encode64ToBytes4(slot))
 	if err != nil {
 		return nil, err
@@ -82,12 +81,16 @@ func ReadSlotData(getFn GetValFn, slot uint64) (*SlotData, error) {
 	if len(v) == 0 {
 		return nil, nil
 	}
-	buf := bytes.NewBuffer(v)
-
-	err = sd.Deserialize(buf)
+	if err := ValidateSlotDataWord(v); err != nil {
+		return nil, err
+	}
+	sd := &SlotData{}
+	err = sd.decode(clparams.StateVersion(v[0]), v[9:])
 	return sd, err
 }
 
+// ReadEpochData reads the epoch row stored at slot; callers pass an epoch-start slot.
+// ProposerLookahead is nil for a pre-upgrade row; see IsPreUpgradeEpochBoundary.
 func ReadEpochData(getFn GetValFn, slot uint64, beaconConfig *clparams.BeaconChainConfig) (*EpochData, error) {
 	ed := &EpochData{
 		BeaconConfig: beaconConfig,
@@ -99,6 +102,9 @@ func ReadEpochData(getFn GetValFn, slot uint64, beaconConfig *clparams.BeaconCha
 	}
 	if len(v) == 0 {
 		return nil, nil
+	}
+	if IsPreUpgradeEpochBoundary(beaconConfig, slot) && ValidateEpochDataWord(v, clparams.ElectraVersion, beaconConfig) == nil {
+		ed.Version = clparams.ElectraVersion
 	}
 	buf := bytes.NewBuffer(v)
 

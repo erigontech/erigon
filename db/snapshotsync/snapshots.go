@@ -33,6 +33,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
@@ -529,9 +530,9 @@ type snapshotVisible struct {
 	segmentsMax uint64            // max visible (indexed, non-subsumed, gap-free) segment height across all types
 	generation  uint64            // identity of this published immutable view
 
-	refcnt  atomic.Int32     // live readers pinning this generation
-	retired retiredSegments  // segments this generation is the last to reference; unlinked on head-drain
-	next    *snapshotVisible // oldest->newest chain link (set under dirtyLock)
+	refcnt  concurrent.ShardedCounter // live readers pinning this generation
+	retired retiredSegments           // segments this generation is the last to reference; unlinked on head-drain
+	next    *snapshotVisible          // oldest->newest chain link (set under dirtyLock)
 }
 
 // NewBaseRoSnapshots - opens all snapshots. But to simplify everything:
@@ -993,10 +994,12 @@ func (s *BaseRoSnapshots) acquireVisible() *snapshotVisible {
 	}
 }
 
-// releaseVisible drops a pin taken by acquireVisible; the last reader of a superseded
-// generation triggers reclamation of drained generations' retired files.
+// releaseVisible drops a pin taken by acquireVisible. A release that leaves a superseded
+// generation unpinned triggers reclamation of drained generations' retired files; while v is
+// current, the publisher reclaims after it swaps in the next one.
 func (s *BaseRoSnapshots) releaseVisible(v *snapshotVisible) {
-	if v.refcnt.Add(-1) == 0 {
+	v.refcnt.Add(-1)
+	if s.visible.Load() != v && v.refcnt.Load() == 0 {
 		s.reclaimRetired()
 	}
 }

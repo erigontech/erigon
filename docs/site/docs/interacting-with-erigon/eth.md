@@ -36,6 +36,10 @@ these gaps, so this page will change as the two converge.
 
 Erigon does not support the `pending` block tag for `eth_call`, `eth_callMany`, `eth_createAccessList`, `eth_getProof`, `eth_getAccount`, `eth_getWitness`, `eth_getTxWitness`, or `eth_simulateV1`. These methods need a block header and state from the same view, and Erigon cannot currently acquire a matching pending-state view. They return `pending state is not supported` instead of executing against a different block. Other `eth` methods keep their existing pending behavior.
 
+### Pruned history
+
+A request for blocks, receipts or state history outside the retention window fails with `4444` and the message `Pruned history unavailable: old data not available due to pruning: … available from block N`. `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash`, `eth_getHeaderByNumber` and `eth_getHeaderByHash` have no such check, and `eth_feeHistory` returns a shorter range instead.
+
 ### Fork-gated call fields
 
 Methods that execute a call object — among them `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `eth_callMany`, `debug_traceCall` and the `trace_call` family — validate it against the fork active at the effective execution block, as a transaction would be. For `eth_simulateV1` that is each simulated block, which runs after the selected parent, and block overrides can move it to a different fork than the parent's:
@@ -355,7 +359,7 @@ Accepted:
   method's own default applies, `latest` for most. A **required** parameter, of either
   type, rejects `null` with `-32602` (`missing value for required argument N`). This
   holds for every such method, including `eth_getBlockByNumber`, `trace_block`,
-  `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_simulateV1`, `eth_getWitness`,
+  `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_getWitness`,
   `eth_getTxWitness`, `eth_getBlockByHash` and `trace_replayBlockTransactions`
 
 Rejected by both parameter types:

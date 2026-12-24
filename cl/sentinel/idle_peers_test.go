@@ -219,15 +219,15 @@ func (n closingNetwork) ConnsToPeer(pid peer.ID) []network.Conn {
 	return conns
 }
 
-type closingHost struct {
+type networkHost struct {
 	host.Host
 	net network.Network
 }
 
-func (h closingHost) Network() network.Network { return h.net }
+func (h networkHost) Network() network.Network { return h.net }
 
 func withClosingPeer(s *Sentinel, local host.Host, closing peer.ID, lastUseful map[peer.ID]time.Time) {
-	s.p2p = stubP2P{host: closingHost{Host: local, net: closingNetwork{Network: local.Network(), closing: closing}}, ps: s.p2p.Pubsub(), lastUseful: lastUseful}
+	s.p2p = stubP2P{host: networkHost{Host: local, net: closingNetwork{Network: local.Network(), closing: closing}}, ps: s.p2p.Pubsub(), lastUseful: lastUseful}
 }
 
 func subnet0Sentinel(t *testing.T, local host.Host, peerCount int, lastUseful map[peer.ID]time.Time) (*Sentinel, []peer.ID) {
@@ -258,7 +258,7 @@ func TestPeerCountsByDirectionSkipsAPeerWhoseConnectionsAreClosed(t *testing.T) 
 	local := newListeningHost(t)
 	open, closing := connectOutbound(t, local), connectOutbound(t, local)
 	s := testSentinel(t, local)
-	s.p2p = stubP2P{host: closingHost{Host: local, net: closingNetwork{Network: local.Network(), closing: closing.ID()}}}
+	s.p2p = stubP2P{host: networkHost{Host: local, net: closingNetwork{Network: local.Network(), closing: closing.ID()}}}
 	require.Equal(t, peerCounts{outbound: 1}, s.peerCountsByDirection(""))
 	require.Equal(t, peerCounts{}, s.peerCountsByDirection(open.ID()))
 }
