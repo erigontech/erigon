@@ -146,10 +146,11 @@ func NewBackwardBeaconDownloader(ctx context.Context, rpc *rpc.BeaconRpcP2P, sn 
 		b.requestBlocksByRoot = rpc.SendBeaconBlocksByRootReq
 		b.requestEnvelopes = func(ctx context.Context, roots [][32]byte, blocks ...*cltypes.SignedBeaconBlock) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, error) {
 			blockByRoot := blockLookup(blocks)
-			return RequestEnvelopesFrantically(ctx, rpc, roots, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+			envelopes, _, err := RequestEnvelopesFrantically(ctx, rpc, roots, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
 				block, _ := blockByRoot(envelope.Message.BeaconBlockRoot)
 				return b.validateGloasEnvelope(block, envelope)
 			}, rpc.BanPeerForInvalidData, blocks...)
+			return envelopes, err
 		}
 	}
 	return b

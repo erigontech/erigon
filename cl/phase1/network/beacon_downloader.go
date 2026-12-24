@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -50,6 +51,18 @@ type ProcessFn func(
 	err error)
 
 var ErrUnattributableProcess = errors.New("unattributable process error")
+
+// InvalidEnvelopeError names the block whose envelope failed a signature check after the fetch.
+type InvalidEnvelopeError struct {
+	Root common.Hash
+	Err  error
+}
+
+func (e *InvalidEnvelopeError) Error() string {
+	return fmt.Sprintf("envelope of %x: %v", e.Root, e.Err)
+}
+
+func (e *InvalidEnvelopeError) Unwrap() error { return e.Err }
 
 type ForwardBeaconDownloader struct {
 	ctx                   context.Context
@@ -572,6 +585,8 @@ Process:
 	f.mu.Unlock()
 
 	var envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
+	var servedBy map[common.Hash]string
+	ban := BanOnce(f.rpc.BanPeerForInvalidData)
 	var nextGloasLookahead *cltypes.SignedBeaconBlock
 	nextGloasCursor := nextSlotAfterRange(resp.rangeStart, resp.rangeCount)
 	if hasGloasBlocks {
@@ -586,7 +601,7 @@ Process:
 		fullRoots := determineFullGloasRoots(processBlocks, processCount)
 		processBlocks = processBlocks[:processCount]
 		if len(fullRoots) > 0 {
-			envelopes = f.fetchGloasEnvelopes(ctx, ctx, pid, processBlocks, fullRoots)
+			envelopes, servedBy = f.fetchGloasEnvelopes(ctx, ctx, pid, processBlocks, fullRoots, ban)
 			retained := retainBlocksBeforeMissingGloasEnvelope(processBlocks, fullRoots, envelopes)
 			if len(retained) < len(processBlocks) {
 				log.Debug("[ForwardBeaconDownloader] retaining frontier before missing GLOAS envelope",
@@ -602,6 +617,12 @@ Process:
 		processBlocks = processBlocks[:count]
 	}
 
+	var invalidEnvelopePeer string
+	defer func() {
+		if invalidEnvelopePeer != "" {
+			ban(ctx, invalidEnvelopePeer)
+		}
+	}()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if resp.fromHTTP && f.highestSlotProcessed != resp.httpSampledHighestSlot {
@@ -630,6 +651,9 @@ Process:
 		}
 		if processPeer != "" && shouldBanProcessPeer(processPeer, err) && f.banPeer != nil {
 			f.banPeer(processPeer)
+		}
+		if invalidEnvelope, ok := errors.AsType[*InvalidEnvelopeError](err); ok {
+			invalidEnvelopePeer = servedBy[invalidEnvelope.Root]
 		}
 		return
 	}
@@ -756,7 +780,8 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 	pid string,
 	blocks []*cltypes.SignedBeaconBlock,
 	fullRoots [][32]byte,
-) map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope {
+	ban func(context.Context, string),
+) (map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope, map[common.Hash]string) {
 	var local map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
 	if f.localEnvelope != nil {
 		for _, root := range fullRoots {
@@ -769,21 +794,22 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 		}
 		if len(local) > 0 {
 			if fullRoots = FilterReceived(fullRoots, local); len(fullRoots) == 0 {
-				return local
+				return local, nil
 			}
 		}
 	}
 	var envelopes map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope
+	var servedBy map[common.Hash]string
 	validate := NewEnvelopeBlockValidator(f.beaconCfg, blockLookup(blocks))
 	// P2P failed for blocks that came from the beacon API, so skip its long envelope timeout.
 	if pid != "http-fallback" || f.httpFallbackURL == "" {
 		var envErr error
-		envelopes, envErr = RequestEnvelopesFrantically(
+		envelopes, servedBy, envErr = RequestEnvelopesFrantically(
 			p2pCtx,
 			f.rpc,
 			fullRoots,
 			validate,
-			f.rpc.BanPeerForInvalidData,
+			ban,
 			blocks...,
 		)
 		if envErr != nil {
@@ -815,10 +841,10 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 		"firstSlot", blocks[0].Block.Slot,
 		"lastSlot", blocks[len(blocks)-1].Block.Slot)
 	if len(local) == 0 {
-		return envelopes
+		return envelopes, servedBy
 	}
 	maps.Copy(local, envelopes)
-	return local
+	return local, servedBy
 }
 
 // ImportHeldGloasTip processes the held Gloas block, then passes it to importTip with the envelope that arrives within
@@ -826,7 +852,7 @@ func (f *ForwardBeaconDownloader) fetchGloasEnvelopes(
 // or processing is cut short by ctx cancellation is kept with its retry slot. Otherwise a tip that processing rejects is
 // dropped, and any other tip that is not imported is tried again in the next slot. A held block that is the parent of
 // a downloaded block has a successor and is left to the batch path.
-func (f *ForwardBeaconDownloader) ImportHeldGloasTip(ctx context.Context, envelopeTimeout time.Duration, importTip func(tip *cltypes.SignedBeaconBlock, root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) bool) bool {
+func (f *ForwardBeaconDownloader) ImportHeldGloasTip(ctx context.Context, envelopeTimeout time.Duration, importTip func(tip *cltypes.SignedBeaconBlock, root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (imported bool, err error)) bool {
 	f.mu.Lock()
 	tip, tipPeer, retrySlot := f.gloasLookahead, f.gloasLookaheadPeer, f.gloasTipRetrySlot
 	f.mu.Unlock()
@@ -851,7 +877,8 @@ func (f *ForwardBeaconDownloader) ImportHeldGloasTip(ctx context.Context, envelo
 		p2pTimeout /= 2
 	}
 	p2pCtx, cancelP2P := context.WithTimeout(envelopeCtx, p2pTimeout)
-	envelopes := f.fetchGloasEnvelopes(envelopeCtx, p2pCtx, tipPeer, blocks, [][32]byte{root})
+	ban := BanOnce(f.rpc.BanPeerForInvalidData)
+	envelopes, servedBy := f.fetchGloasEnvelopes(envelopeCtx, p2pCtx, tipPeer, blocks, [][32]byte{root}, ban)
 	receivedAt := time.Now()
 	cancelP2P()
 	cancel()
@@ -859,13 +886,24 @@ func (f *ForwardBeaconDownloader) ImportHeldGloasTip(ctx context.Context, envelo
 		return false
 	}
 
+	var invalidEnvelopePeer string
+	defer func() {
+		if invalidEnvelopePeer != "" {
+			ban(ctx, invalidEnvelopePeer)
+		}
+	}()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	highestSlotProcessed, err := f.process(f.highestSlotProcessed, blocks, nil)
 	if err != nil && ctx.Err() != nil {
 		return false
 	}
-	if err != nil || highestSlotProcessed < tip.Block.Slot || !importTip(tip, root, envelopes[root], receivedAt) {
+	var imported bool
+	var importErr error
+	if err == nil && highestSlotProcessed >= tip.Block.Slot {
+		imported, importErr = importTip(tip, root, envelopes[root], receivedAt)
+	}
+	if !imported {
 		if f.currentSlot != nil {
 			f.gloasTipRetrySlot = saturatingIncrement(f.currentSlot())
 		}
@@ -877,6 +915,8 @@ func (f *ForwardBeaconDownloader) ImportHeldGloasTip(ctx context.Context, envelo
 				f.banPeer(tipPeer)
 			}
 			f.clearGloasScan()
+		} else if errors.Is(importErr, eth2.ErrInvalidEnvelopeSignature) {
+			invalidEnvelopePeer = servedBy[root]
 		}
 		return false
 	}

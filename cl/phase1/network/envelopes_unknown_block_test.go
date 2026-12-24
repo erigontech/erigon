@@ -105,7 +105,7 @@ func TestRequestEnvelopesFranticallyDropsRootWithUnknownBlock(t *testing.T) {
 		var bans atomic.Int32
 		start := time.Now()
 
-		received, err := RequestEnvelopesFrantically(t.Context(), client, [][32]byte{f.roots[0]},
+		received, _, err := RequestEnvelopesFrantically(t.Context(), client, [][32]byte{f.roots[0]},
 			NewEnvelopeBlockValidator(f.cfg, blockLookup(nil)), func(context.Context, string) { bans.Add(1) })
 
 		require.NoError(t, err)
@@ -123,7 +123,7 @@ func TestRequestEnvelopesFranticallyKeepsRequestingKnownRoots(t *testing.T) {
 		client := rpc.NewBeaconRpcP2P(t.Context(), sentinel, f.cfg, f.clock)
 		var bans atomic.Int32
 
-		received, err := RequestEnvelopesFrantically(t.Context(), client, [][32]byte{f.roots[0], f.roots[1]},
+		received, _, err := RequestEnvelopesFrantically(t.Context(), client, [][32]byte{f.roots[0], f.roots[1]},
 			NewEnvelopeBlockValidator(f.cfg, blockLookup(f.blocks[1:])), func(context.Context, string) { bans.Add(1) })
 
 		require.NoError(t, err)
@@ -141,7 +141,7 @@ func TestRequestEnvelopesFranticallyDropsUnknownBlockFromRangeResponse(t *testin
 		client := rpc.NewBeaconRpcP2P(t.Context(), sentinel, f.cfg, f.clock)
 		var bans atomic.Int32
 
-		received, err := RequestEnvelopesFrantically(t.Context(), client, [][32]byte{f.roots[0]},
+		received, _, err := RequestEnvelopesFrantically(t.Context(), client, [][32]byte{f.roots[0]},
 			NewEnvelopeBlockValidator(f.cfg, blockLookup(nil)), func(context.Context, string) { bans.Add(1) }, f.blocks[0])
 
 		require.NoError(t, err)

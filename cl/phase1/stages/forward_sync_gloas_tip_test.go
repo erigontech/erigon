@@ -19,10 +19,13 @@ package stages
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -56,6 +59,36 @@ type forwardSyncTipSentinel struct {
 	laterBlocks      []byte
 	envelopeResponse []byte
 	blockCalls       atomic.Int32
+	bansMu           sync.Mutex
+	dataBans         []string
+	blockBans        []string
+}
+
+func (s *forwardSyncTipSentinel) BanPeer(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.bansMu.Lock()
+	defer s.bansMu.Unlock()
+	s.blockBans = append(s.blockBans, peer.Pid)
+	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func (s *forwardSyncTipSentinel) BanPeerForInvalidData(_ context.Context, peer *sentinelproto.Peer, _ ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	s.bansMu.Lock()
+	defer s.bansMu.Unlock()
+	s.dataBans = append(s.dataBans, peer.Pid)
+	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func (s *forwardSyncTipSentinel) bans() (data, block []string) {
+	s.bansMu.Lock()
+	defer s.bansMu.Unlock()
+	return append([]string(nil), s.dataBans...), append([]string(nil), s.blockBans...)
+}
+
+func (s *forwardSyncTipSentinel) requireNoBans(t *testing.T) {
+	t.Helper()
+	data, block := s.bans()
+	require.Empty(t, data)
+	require.Empty(t, block)
 }
 
 func (s *forwardSyncTipSentinel) SendRequest(_ context.Context, request *sentinelproto.RequestData, _ ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
@@ -197,6 +230,7 @@ func TestForwardSyncQueuesTipEnvelopeUntilDataIsAvailable(t *testing.T) {
 	require.False(t, f.cfg.forkChoice.HasEnvelope(f.tipRoot))
 	require.True(t, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.tipRoot))
 	require.Equal(t, f.tipRoot, f.head(t))
+	f.sentinel.requireNoBans(t)
 
 	available.Store(true)
 	require.Eventually(t, func() bool {
@@ -226,6 +260,7 @@ func TestForwardSyncSchedulesTipColumnsWhenDataIsMissing(t *testing.T) {
 	require.NoError(t, forwardSync(ctx, log.Root(), f.cfg, Args{}))
 	require.True(t, f.cfg.forkChoice.HasPendingExecutionPayloadEnvelope(f.tipRoot))
 	require.Contains(t, scheduled, f.tipRoot)
+	f.sentinel.requireNoBans(t)
 }
 
 // With an execution client that inserts blocks, the tip's envelope skips EL validation. Its arrival still counts for
@@ -290,6 +325,7 @@ func TestForwardSyncRecordsTipEnvelopeArrivalWithInsertion(t *testing.T) {
 		require.Equal(t, f.tipRoot, f.cfg.forwardSyncTipRoot)
 		require.False(t, f.cfg.forkChoice.HasEnvelope(f.tipRoot))
 		require.False(t, f.cfg.forkChoice.ExecutionPayloadReceivedBefore(f.tipRoot, time.Now()))
+		f.sentinel.requireNoBans(t)
 	})
 	for _, withBlob := range []bool{false, true} {
 		t.Run(fmt.Sprintf("bad signature/blob=%t", withBlob), func(t *testing.T) {
@@ -323,6 +359,49 @@ func missingDataPeerDas(t *testing.T, cfg *Cfg) {
 	peerDas.EXPECT().SyncColumnDataLater(gomock.Any()).Return(nil).AnyTimes()
 	peerDas.EXPECT().BackfillCustodyColumns(gomock.Any(), gomock.Any()).AnyTimes()
 	cfg.forkChoice.InitPeerDas(peerDas)
+}
+
+func TestForwardSyncBansPeerServingBadTipEnvelopeSignature(t *testing.T) {
+	for _, kind := range []badSignatureKind{malformedSignature, wrongKeySignature} {
+		for _, withBlob := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/blob=%t", kind, withBlob), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := newForwardSyncTipFixtureWithBlob(t, 0, false, withBlob)
+					f.cfg.executionClient.(*testExecutionEngine).supportInsertion = true
+					f.cfg.blockCollector = &gloasCollectorTest{}
+					if withBlob {
+						missingDataPeerDas(t, f.cfg)
+					}
+					f.sentinel.envelopeResponse = f.encode(t, withBadSignature(t, f.cfg.beaconCfg, f.graph, f.envelope, kind))
+					ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+					defer cancel()
+
+					require.ErrorIs(t, forwardSync(ctx, log.Root(), f.cfg, Args{}), context.DeadlineExceeded)
+					require.Zero(t, f.cfg.forwardSyncTipRoot)
+					data, block := f.sentinel.bans()
+					require.NotEmpty(t, data)
+					require.Equal(t, "envelope-peer", slices.Compact(slices.Clone(data))[0])
+					require.Len(t, slices.Compact(slices.Clone(data)), 1)
+					require.Empty(t, block)
+				})
+			})
+		}
+	}
+}
+
+func TestForwardSyncDoesNotBanPeerForLocalTipEnvelopeFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardSyncTipFixture(t, 2, false)
+		// The second replay is the tip envelope's gossip validation.
+		f.graph.failReplayCall(2, errors.New("replay failed"))
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+
+		require.ErrorIs(t, forwardSync(ctx, log.Root(), f.cfg, Args{}), context.DeadlineExceeded)
+		require.Zero(t, f.cfg.forwardSyncTipRoot)
+		require.GreaterOrEqual(t, f.graph.replayCount(f.tipRoot), 1)
+		f.sentinel.requireNoBans(t)
+	})
 }
 
 // The answer that brings the tip covers no slot after it, so ForwardSync asks again and finds the successor.

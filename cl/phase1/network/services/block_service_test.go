@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -1230,14 +1231,14 @@ func (s *parentPayloadGatedStore) OnBlock(ctx context.Context, block *cltypes.Si
 func TestBlockServiceImportsChildAfterFetchingParentEnvelopeByRoot(t *testing.T) {
 	requested := make(chan common.Hash, 1)
 	release := make(chan struct{})
-	fetch := func(ctx context.Context, root common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	fetch := func(ctx context.Context, root common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		requested <- root
 		select {
 		case <-release:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, func(context.Context) {}, ctx.Err()
 		}
-		return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}, nil
+		return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}, func(context.Context) {}, nil
 	}
 	service, child, parentRoot, applied := newParentEnvelopeFetchFixture(t, fetch)
 	processing := &parentPayloadGatedStore{&onBlockErrorStore{ForkChoiceStorage: service.forkchoiceStore}}
@@ -1280,8 +1281,8 @@ func TestBlockServiceValidatesFetchedParentEnvelopeWithEngine(t *testing.T) {
 	require.Equal(t, [2]bool{true, true}, receiveWithTimeout(t, applied, "fetched parent envelope was not applied"), "checkBlobData, validatePayload")
 }
 
-func fetchedParentEnvelope(_ context.Context, root common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-	return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}, nil
+func fetchedParentEnvelope(_ context.Context, root common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
+	return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}, func(context.Context) {}, nil
 }
 
 func TestBlockServiceNotifiesArrivalOfFetchedParentEnvelope(t *testing.T) {
@@ -1295,9 +1296,9 @@ func TestBlockServiceNotifiesArrivalOfFetchedParentEnvelope(t *testing.T) {
 
 func TestBlockServiceFetchesParentEnvelopeWithGossipValidation(t *testing.T) {
 	validated := make(chan error, 1)
-	fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		validated <- validate(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}})
-		return nil, errors.New("not found")
+		return nil, func(context.Context) {}, errors.New("not found")
 	}
 	service, _, parentRoot, _ := newParentEnvelopeFetchFixture(t, fetch)
 	errBadSignature := errors.New("bad builder signature")
@@ -1310,9 +1311,9 @@ func TestBlockServiceFetchesParentEnvelopeWithGossipValidation(t *testing.T) {
 
 func TestBlockServiceAcceptsFetchedParentEnvelopeWithUnavailableState(t *testing.T) {
 	validated := make(chan error, 1)
-	fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		validated <- validate(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}})
-		return nil, errors.New("not found")
+		return nil, func(context.Context) {}, errors.New("not found")
 	}
 	service, _, parentRoot, _ := newParentEnvelopeFetchFixture(t, fetch)
 	service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock).ValidateExecutionPayloadEnvelopeForGossipErr = forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable
@@ -1320,6 +1321,62 @@ func TestBlockServiceAcceptsFetchedParentEnvelopeWithUnavailableState(t *testing
 	service.fetchParentEnvelopeAsync(parentRoot)
 
 	require.NoError(t, receiveWithTimeout(t, validated, "fetched parent envelope was not validated"))
+}
+
+func TestBlockServiceBansServerOfFetchedParentEnvelopeFailingSignature(t *testing.T) {
+	badSignature := fmt.Errorf("%w: wrong key", eth2.ErrInvalidEnvelopeSignature)
+	for _, tc := range []struct {
+		name          string
+		applyErr      error
+		cancelOnApply bool
+		wantBanCtxErr []error
+	}{
+		{name: "bad signature", applyErr: badSignature, wantBanCtxErr: []error{nil}},
+		{name: "other failure", applyErr: errors.New("payload invalid")},
+		{name: "bad signature with cancelled fetch context", applyErr: badSignature, cancelOnApply: true, wantBanCtxErr: []error{nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var banCtxErrs []error
+			fetch := func(_ context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
+				envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: root}}
+				if err := validate(envelope); err != nil {
+					t.Errorf("validate: %v", err)
+					return nil, func(context.Context) {}, err
+				}
+				return envelope, func(ctx context.Context) {
+					mu.Lock()
+					defer mu.Unlock()
+					banCtxErrs = append(banCtxErrs, ctx.Err())
+				}, nil
+			}
+			service, _, parentRoot, _ := newParentEnvelopeFetchFixture(t, fetch)
+			fetchCtx, cancel := context.WithCancel(t.Context())
+			service.fetchCtx = fetchCtx
+			applied := make(chan struct{})
+			store := service.forkchoiceStore.(*mock_services.ForkChoiceStorageMock)
+			store.ValidateExecutionPayloadEnvelopeForGossipErr = forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable
+			store.OnExecutionPayloadFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error {
+				defer close(applied)
+				if tc.cancelOnApply {
+					cancel()
+				}
+				return tc.applyErr
+			}
+
+			service.fetchParentEnvelopeAsync(parentRoot)
+
+			receiveWithTimeout(t, applied, "fetched parent envelope was not applied")
+			require.Eventually(t, func() bool {
+				service.envelopeFetchMu.Lock()
+				defer service.envelopeFetchMu.Unlock()
+				return len(service.envelopeFetches) == 0
+			}, 5*time.Second, time.Millisecond)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, tc.wantBanCtxErr, banCtxErrs)
+		})
+	}
 }
 
 func TestBlockServiceBoundsFetchedParentEnvelopeImport(t *testing.T) {
@@ -1354,13 +1411,13 @@ func blockingParentEnvelopeFetcher(t *testing.T) (ParentEnvelopeFetcher, *atomic
 	var calls atomic.Int32
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	return func(ctx context.Context, _ common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	return func(ctx context.Context, _ common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		calls.Add(1)
 		select {
 		case <-release:
 		case <-ctx.Done():
 		}
-		return nil, errors.New("not found")
+		return nil, func(context.Context) {}, errors.New("not found")
 	}, &calls
 }
 
@@ -1374,9 +1431,9 @@ func requireNoParentEnvelopeFetch(t *testing.T, svc *blockService, calls *atomic
 
 func TestBlockServiceRefetchesParentEnvelopeAfterFetchEnds(t *testing.T) {
 	var calls atomic.Int32
-	fetch := func(_ context.Context, _ common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	fetch := func(_ context.Context, _ common.Hash, _ func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
 		calls.Add(1)
-		return nil, errors.New("not found")
+		return nil, func(context.Context) {}, errors.New("not found")
 	}
 	service, child, _, _ := newParentEnvelopeFetchFixture(t, fetch)
 	inFlight := func() int {

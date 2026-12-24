@@ -108,8 +108,8 @@ func makeFullGloasTipAndEnvelope(t *testing.T, cfg *clparams.BeaconChainConfig, 
 	return block, envelope, root
 }
 
-func acceptAnyTip(*cltypes.SignedBeaconBlock, common.Hash, *cltypes.SignedExecutionPayloadEnvelope, time.Time) bool {
-	return true
+func acceptAnyTip(*cltypes.SignedBeaconBlock, common.Hash, *cltypes.SignedExecutionPayloadEnvelope, time.Time) (bool, error) {
+	return true, nil
 }
 
 func requestMoreWithin(t *testing.T, downloader *ForwardBeaconDownloader) bool {
@@ -252,9 +252,9 @@ func TestForwardBeaconDownloaderImportsHeldGloasTipWithHTTPEnvelope(t *testing.T
 	var importedTip *cltypes.SignedBeaconBlock
 	var importedRoot common.Hash
 	var importedEnvelope *cltypes.SignedExecutionPayloadEnvelope
-	require.True(t, downloader.ImportHeldGloasTip(t.Context(), time.Second, func(tip *cltypes.SignedBeaconBlock, root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, _ time.Time) bool {
+	require.True(t, downloader.ImportHeldGloasTip(t.Context(), time.Second, func(tip *cltypes.SignedBeaconBlock, root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, _ time.Time) (bool, error) {
 		importedTip, importedRoot, importedEnvelope = tip, root, envelope
-		return true
+		return true, nil
 	}))
 	require.Same(t, tip, importedTip)
 	require.Equal(t, root, importedRoot)
@@ -324,8 +324,8 @@ func TestForwardBeaconDownloaderRetriesHeldGloasTipInNextSlot(t *testing.T) {
 				return test.processedSlot(highest), nil
 			})
 			importTip := func() bool {
-				return downloader.ImportHeldGloasTip(t.Context(), 50*time.Millisecond, func(*cltypes.SignedBeaconBlock, common.Hash, *cltypes.SignedExecutionPayloadEnvelope, time.Time) bool {
-					return test.accepted
+				return downloader.ImportHeldGloasTip(t.Context(), 50*time.Millisecond, func(*cltypes.SignedBeaconBlock, common.Hash, *cltypes.SignedExecutionPayloadEnvelope, time.Time) (bool, error) {
+					return test.accepted, nil
 				})
 			}
 
@@ -474,9 +474,9 @@ func TestForwardBeaconDownloaderFetchesHeldGloasTipEnvelopeFromHTTPAfterP2P(t *t
 	})
 
 	var importedEnvelope *cltypes.SignedExecutionPayloadEnvelope
-	require.True(t, downloader.ImportHeldGloasTip(t.Context(), 400*time.Millisecond, func(_ *cltypes.SignedBeaconBlock, _ common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, _ time.Time) bool {
+	require.True(t, downloader.ImportHeldGloasTip(t.Context(), 400*time.Millisecond, func(_ *cltypes.SignedBeaconBlock, _ common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, _ time.Time) (bool, error) {
 		importedEnvelope = envelope
-		return true
+		return true, nil
 	}))
 	require.NotZero(t, sentinel.calls.Load())
 	require.NotNil(t, importedEnvelope)
