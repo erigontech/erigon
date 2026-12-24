@@ -81,16 +81,17 @@ func TestDecodeRejectsEmptyCompactKey(t *testing.T) {
 
 func TestVerifyAccountProofMissingBalanceIsZero(t *testing.T) {
 	tr := New(common.Hash{})
-	tr.Update(crypto.Keccak256([]byte("present")), []byte{0x2a})
+	present := crypto.Keccak256Hash([]byte("present"))
+	storageHash, codeHash := common.HexToHash("0x01"), common.HexToHash("0x02")
+	tr.UpdateAccount(present[:], &accounts.Account{Nonce: 1, Root: storageHash, CodeHash: accounts.InternCodeHash(codeHash)})
 	root := tr.Hash()
 
-	absent := crypto.Keccak256Hash([]byte("absent"))
-	nodes, err := tr.Prove(absent[:], 0, false)
+	nodes, err := tr.Prove(present[:], 0, false)
 	require.NoError(t, err)
-	var proof accounts.AccProofResult
+	proof := accounts.AccProofResult{Nonce: 1, StorageHash: storageHash, CodeHash: codeHash}
 	for _, n := range nodes {
 		proof.AccountProof = append(proof.AccountProof, n)
 	}
-	require.NoError(t, VerifyAccountProofByHash(root, absent, &proof), "a missing balance is zero")
+	require.NoError(t, VerifyAccountProofByHash(root, present, &proof), "a missing balance is zero")
 	require.Nil(t, proof.Balance, "the caller's proof is left unchanged")
 }

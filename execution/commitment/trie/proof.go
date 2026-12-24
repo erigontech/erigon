@@ -18,6 +18,7 @@ package trie
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 
@@ -568,10 +569,7 @@ func VerifyAccountProofByHash(stateRoot common.Hash, accountKey common.Hash, pro
 		return fmt.Errorf("could not verify proof: %w", err)
 	}
 
-	balance := proof.Balance
-	if balance == nil {
-		balance = new(hexutil.U256)
-	}
+	balance := cmp.Or(proof.Balance, new(hexutil.U256))
 
 	if value == nil {
 		// A nil value proves the account does not exist.
