@@ -313,3 +313,5 @@ tool (
 	google.golang.org/protobuf/cmd/protoc-gen-go
 	mvdan.cc/gofumpt
 )
+
+replace github.com/holiman/uint256 => github.com/AskAlexSharov/uint256 v0.0.0-20261224103017-0f173c81654b
