@@ -2458,7 +2458,7 @@ func TestAggregateMessageSignatureMatchesCompressedAggregate(t *testing.T) {
 	for i, index := range indices {
 		pk, err := s.ValidatorPublicKey(int(index))
 		require.NoError(t, err)
-		pks[i] = pk[:]
+		pks[i] = pk
 	}
 	want, err := bls.AggregatePublickKeys(pks)
 	require.NoError(t, err)
@@ -2493,7 +2493,7 @@ func TestGetSignaturesOnAggregateRejectsCancellingKeys(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
 	pk, err := s.ValidatorPublicKey(0)
 	require.NoError(t, err)
-	affine := new(blst.P1Affine).Uncompress(pk[:])
+	affine := new(blst.P1Affine).Uncompress(pk)
 	require.NotNil(t, affine)
 	validator := s.ValidatorSet().Get(1).Clone()
 	validator.SetPublicKey([48]byte(new(blst.P1).Sub(affine).ToAffine().Compress()))
