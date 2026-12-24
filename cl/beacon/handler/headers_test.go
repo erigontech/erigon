@@ -288,6 +288,14 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 		}
 		check(t, "?"+parentQuery, append(selected, expectedHeader{Root: headRoot}, expectedHeader{Root: forkRoot}))
 		check(t, headQuery, []expectedHeader{{Root: forkRoot}, {Root: headRoot}})
+
+		blockReader.U[head.Block.Slot] = head
+		recorder := get(t, handler, "/eth/v1/beacon/headers/0x"+common.Bytes2Hex(headRoot[:]))
+		var body struct {
+			Data expectedHeader `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+		require.Equal(t, expectedHeader{Root: headRoot}, body.Data)
 	})
 
 	t.Run("no head state", func(t *testing.T) {
