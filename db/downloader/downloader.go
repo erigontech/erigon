@@ -446,7 +446,11 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 		}
 		// Don't need relative file path here because we did it with os.DirFS.
 		name, ok := strings.CutSuffix(path, ".torrent")
-		if !ok || isPrivate(name) {
+		if !ok {
+			return nil
+		}
+		if isPrivate(name) {
+			d.dropTorrent(name)
 			return nil
 		}
 		t, complete, new, err := d.addTorrentIfComplete(name)
@@ -880,6 +884,7 @@ func (d *Downloader) AddNewSeedableFile(ctx context.Context, name string) error 
 		return err
 	}
 	if isPrivate(name) {
+		d.dropTorrent(name)
 		return nil
 	}
 	// if we don't have the torrent file we build it if we have the .seg file
@@ -1196,6 +1201,13 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 	// invalidation, and identify the first downloader.
 	d.lock.Lock()
 	defer d.lock.Unlock()
+	isPrivate, err := snaptype.PrivateNames(d.snapDir())
+	if err != nil {
+		return
+	}
+	if isPrivate(name) {
+		d.dropTorrentLocked(name)
+	}
 	t, ok, err := d.getExistingSnapshotTorrent(name, preverifiedInfoHash)
 	if err != nil {
 		// If a torrent for this name is already loaded with a different infohash, keep the
@@ -1223,7 +1235,7 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 	if !ok {
 		var isNew bool
 		var addedTorrent g.Option[*torrent.Torrent]
-		addedTorrent, isNew, localMetainfo, keptLocal, err = d.addTorrentForPreverifiedSnapshot(preverifiedInfoHash, name)
+		addedTorrent, isNew, localMetainfo, keptLocal, err = d.addTorrentForPreverifiedSnapshot(preverifiedInfoHash, name, isPrivate)
 		if err != nil || !addedTorrent.Ok {
 			return
 		}
@@ -1248,6 +1260,7 @@ func (d *Downloader) checkUnopenedSnapshotPath(t *torrent.Torrent, name string) 
 func (d *Downloader) addTorrentForPreverifiedSnapshot(
 	preverifiedInfoHash metainfo.Hash,
 	name string,
+	isPrivate func(string) bool,
 ) (
 	// None when local data wins.
 	addedTorrent g.Option[*torrent.Torrent],
@@ -1256,10 +1269,6 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 	keptLocal bool,
 	err error,
 ) {
-	isPrivate, err := snaptype.PrivateNames(d.snapDir())
-	if err != nil {
-		return
-	}
 	if isPrivate(name) {
 		data := name
 		if base, isIndex := strings.CutSuffix(name, ".idx"); isIndex {
@@ -2012,18 +2021,27 @@ func (d *Downloader) Delete(name string) error {
 		}
 		// Return the error, but try to remove everything from the client anyway.
 	}
-	t, ok := d.torrentsByName[name]
-	if !ok {
-		// Return torrent file deletion error.
-		return err
-	}
 	// Stop seeding. Erigon will remove data-file and .torrent by self
 	// But we also can delete .torrent: earlier is better (`kill -9` may come at any time)
+	d.dropTorrentLocked(name)
+	// Return torrent file deletion error.
+	return err
+}
+
+func (d *Downloader) dropTorrent(name string) {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	d.dropTorrentLocked(name)
+}
+
+func (d *Downloader) dropTorrentLocked(name string) {
+	t, ok := d.torrentsByName[name]
+	if !ok {
+		return
+	}
 	t.Drop()
 	g.MustDelete(d.torrentsByName, name)
 	delete(d.downloads, t)
-	// Return torrent file deletion error.
-	return err
 }
 
 func (d *Downloader) filePathForName(name string) string {

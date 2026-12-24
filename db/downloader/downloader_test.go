@@ -2052,6 +2052,40 @@ func TestDownloadFetchesNoIndexForHeldPrivateSegment(t *testing.T) {
 	}
 }
 
+func TestCrMarkerAfterRegisteredTorrent(t *testing.T) {
+	for _, path := range []string{"seed", "disk scan", "download"} {
+		t.Run(path, func(t *testing.T) {
+			test := newDownloaderTest(t)
+			segment := writeSegment(t, test, false)
+			server, err := NewGrpcServer(test.downloader)
+			require.NoError(t, err)
+			seed := func() {
+				_, err := server.Seed(t.Context(), &downloaderproto.SeedRequest{Paths: []string{privateSegmentName}})
+				require.NoError(t, err)
+			}
+			seed()
+			require.Equal(t, []string{privateSegmentName}, registeredNames(test.downloader))
+			infoHash := test.downloader.torrentClient.Torrents()[0].InfoHash()
+			require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n"), 0o600))
+
+			switch path {
+			case "seed":
+				seed()
+				require.Empty(t, registeredNames(test.downloader))
+				_, err = test.downloader.AddTorrentsFromDisk(t.Context())
+			case "disk scan":
+				_, err = test.downloader.AddTorrentsFromDisk(t.Context())
+			case "download":
+				err = test.downloader.testStartSingleDownloadNoWait(t.Context(), infoHash, privateSegmentName)
+			}
+			require.NoError(t, err)
+
+			require.Empty(t, registeredNames(test.downloader))
+			require.FileExists(t, segment)
+		})
+	}
+}
+
 func TestSeedRequestSkipsPrivateSegment(t *testing.T) {
 	for _, marked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
