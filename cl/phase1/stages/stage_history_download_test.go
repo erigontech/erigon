@@ -512,6 +512,59 @@ func TestHistoryDownloadEmptyGloasBlockStoresNoEnvelopeSignature(t *testing.T) {
 	}))
 }
 
+type descendingHistoryDownloader struct {
+	failingHistoryDownloader
+	beaconCfg  *clparams.BeaconChainConfig
+	from       uint64
+	onBlock    network.OnNewBlock
+	finishedAt uint64
+}
+
+func (d *descendingHistoryDownloader) SetOnNewBlock(onBlock network.OnNewBlock) {
+	d.onBlock = onBlock
+}
+
+func (d *descendingHistoryDownloader) RequestMore(context.Context) error {
+	for slot := d.from; ; slot-- {
+		block := cltypes.NewSignedBeaconBlock(d.beaconCfg, clparams.DenebVersion)
+		block.Block.Slot = slot
+		finished, err := d.onBlock(block, nil)
+		if err != nil {
+			return err
+		}
+		if finished {
+			d.finishedAt = slot
+			return d.err
+		}
+	}
+}
+
+func TestHistoryDownloadFetchesBlocksDownToTheSidecarDistance(t *testing.T) {
+	const (
+		start    = uint64(1_000)
+		distance = uint64(64)
+	)
+	cfg := clparams.MainnetBeaconConfig
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(snapshots.Close)
+	stop := errors.New("stop after the backfill depth is reached")
+	downloader := &descendingHistoryDownloader{failingHistoryDownloader: failingHistoryDownloader{err: stop}, beaconCfg: &cfg, from: start}
+
+	err := SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
+		beaconCfg:    &cfg,
+		downloader:   downloader,
+		startingSlot: start,
+		indiciesDB:   db,
+		sn:           snapshots,
+		logger:       log.New(),
+		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Slot: distance}}},
+	}, t.Context(), log.New())
+
+	require.ErrorIs(t, err, stop)
+	require.Equal(t, start-distance, downloader.finishedAt)
+}
+
 func TestWaitForHistoryCompletion(t *testing.T) {
 	t.Run("asynchronous caller returns immediately", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())

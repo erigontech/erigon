@@ -244,6 +244,10 @@ var DefaultFlags = []cli.Flag{
 	&utils.BeaconApiProtocolFlag,
 	&utils.BeaconApiIdleTimeoutFlag,
 
+	&utils.CaplinPruneModeFlag,
+	&utils.CaplinPruneDistanceFlag,
+	&utils.CaplinPruneSidecarsFlag,
+	&utils.CaplinPruneStatesFlag,
 	&utils.CaplinArchiveBlocksFlag,
 	&utils.CaplinArchiveBlobsFlag,
 	&utils.CaplinArchiveBlobsFromSlotFlag,

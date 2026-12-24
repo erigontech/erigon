@@ -21,6 +21,28 @@ type CaplinFloor struct {
 	Slot    uint64
 }
 
+func (f CaplinFloor) FromSlot() uint64 {
+	if f.Archive {
+		return f.Slot
+	}
+	return 0
+}
+
+func (f CaplinFloor) Distance() uint64 {
+	if f.Archive {
+		return 0
+	}
+	return f.Slot
+}
+
+func (f CaplinFloor) DistanceFloor(currentSlot, windowStart uint64) uint64 {
+	distance := f.Distance()
+	if distance == 0 {
+		return windowStart
+	}
+	return min(windowStart, currentSlot-min(currentSlot, distance))
+}
+
 type CaplinRetention struct {
 	Blocks, States bool
 	Sidecars       CaplinFloor

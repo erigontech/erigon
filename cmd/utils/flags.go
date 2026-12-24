@@ -1093,6 +1093,22 @@ var (
 		Usage: "Print in logs RPC requests slower than given threshold: 100ms, 1s, 1m. Excluded methods: " + strings.Join(rpccfg.SlowLogBlackList, ","),
 		Value: 0,
 	}
+	CaplinPruneModeFlag = cli.StringFlag{
+		Name:  "caplin.prune.mode",
+		Usage: "what Caplin keeps: archive (all blocks, states and sidecars), minimal (the chain's serving windows, the default) or pruned (minimal plus the other --caplin.prune.* flags)",
+	}
+	CaplinPruneDistanceFlag = cli.StringFlag{
+		Name:  "caplin.prune.distance",
+		Usage: "beacon blocks to keep beyond the block serving window: keep-all (a number is not available yet)",
+	}
+	CaplinPruneSidecarsFlag = cli.StringFlag{
+		Name:  "caplin.prune.sidecars",
+		Usage: "blob and data column sidecars to keep: a number of slots not below the chain's sidecar window, from:<slot> or keep-all (the last two need --caplin.prune.distance=keep-all); any value makes Caplin take all data columns and store whole blobs",
+	}
+	CaplinPruneStatesFlag = cli.StringFlag{
+		Name:  "caplin.prune.states",
+		Usage: "historical beacon states to keep: 0 or keep-all (keep-all needs --caplin.prune.distance=keep-all)",
+	}
 	CaplinArchiveBlocksFlag = cli.BoolFlag{
 		Name:  "caplin.blocks-archive",
 		Usage: "sets whether backfilling is enabled for caplin",
@@ -1929,15 +1945,26 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
-		archiveBlobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
-		archiveStates := ctx.Bool(CaplinArchiveStatesFlag.Name)
-		cfg.CaplinConfig.Retention = clparams.CaplinRetention{
-			Blocks:   ctx.Bool(CaplinArchiveBlocksFlag.Name) || archiveStates || archiveBlobs,
-			States:   archiveStates,
-			Sidecars: clparams.CaplinFloor{Archive: archiveBlobs, Slot: ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)},
+		if caplinPruneFlagsSet(ctx) {
+			retention, err := caplinPruneRetention(ctx, cfg.NetworkID)
+			if err != nil {
+				Fatalf("%v", err)
+			}
+			cfg.CaplinConfig.Retention = retention
+		} else {
+			archiveBlobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
+			archiveStates := ctx.Bool(CaplinArchiveStatesFlag.Name)
+			cfg.CaplinConfig.Retention = clparams.CaplinRetention{
+				Blocks:   ctx.Bool(CaplinArchiveBlocksFlag.Name) || archiveStates || archiveBlobs,
+				States:   archiveStates,
+				Sidecars: clparams.CaplinFloor{Archive: archiveBlobs, Slot: ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)},
+			}
 		}
 		cfg.CaplinConfig.BlobPruningDisabled = ctx.Bool(CaplinDisableBlobPruningFlag.Name)
 	} else {
+		if caplinPruneFlagsSet(ctx) {
+			log.Warn("Caplin's prune flags are ignored when engine API is enabled")
+		}
 		if ctx.IsSet(CaplinArchiveBlocksFlag.Name) {
 			log.Warn("Caplin's block backfilling is disabled when engine API is enabled")
 		}
@@ -1951,6 +1978,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 			log.Warn("Caplin's immediate blob backfilling is disabled when engine API is enabled")
 		}
 	}
+	warnDeprecatedCaplinRetentionFlags(ctx, cfg.NetworkID)
 
 	cfg.CaplinConfig.ImmediateBlobsBackfilling = ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
 	for i, endpoint := range ctx.StringSlice(CaplinBlobsBackfillEndpointFlag.Name) {
@@ -1962,8 +1990,12 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	}
 	cfg.CaplinConfig.BlobsBackfillEndpointWorkers = ctx.Int(CaplinBlobsBackfillEndpointWorkersFlag.Name)
 	cfg.CaplinConfig.SnapshotGenerationEnabled = ctx.Bool(CaplinEnableSnapshotGeneration.Name)
-	if cfg.CaplinConfig.SnapshotGenerationEnabled && cfg.CaplinConfig.Retention.Sidecars.Slot > 0 {
-		Fatalf("Option %s cannot be combined with %s: blob snapshots are built contiguously from Deneb", CaplinArchiveBlobsFromSlotFlag.Name, CaplinEnableSnapshotGeneration.Name)
+	if cfg.CaplinConfig.SnapshotGenerationEnabled && cfg.CaplinConfig.Retention.Sidecars.FromSlot() > 0 {
+		option := CaplinArchiveBlobsFromSlotFlag.Name
+		if ctx.IsSet(CaplinPruneSidecarsFlag.Name) {
+			option = CaplinPruneSidecarsFlag.Name
+		}
+		Fatalf("Option %s cannot be combined with %s: blob snapshots are built contiguously from Deneb", option, CaplinEnableSnapshotGeneration.Name)
 	}
 	cfg.CaplinConfig.DisabledCheckpointSync = ctx.Bool(CaplinDisableCheckpointSyncFlag.Name)
 	cfg.CaplinConfig.ResumeMaxStalenessEpochs = ctx.Uint64(CaplinResumeMaxStalenessEpochsFlag.Name)

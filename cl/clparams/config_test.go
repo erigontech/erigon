@@ -826,6 +826,36 @@ func TestSnapshotBlobsFromSlotIgnoresCutoffUnderCustomConfig(t *testing.T) {
 	require.Zero(t, CaplinConfig{Retention: retention, CustomGenesisStatePath: "genesis.ssz"}.SnapshotBlobsFromSlot())
 }
 
+func TestSidecarDistanceFloors(t *testing.T) {
+	const head = uint64(1_000_017)
+	forked := MainnetBeaconConfig
+	forked.DenebForkEpoch, forked.FuluForkEpoch = 0, 0
+	beforeDeneb := MainnetBeaconConfig
+	beforeDeneb.DenebForkEpoch, beforeDeneb.FuluForkEpoch = math.MaxUint64, math.MaxUint64
+	beforeFulu := MainnetBeaconConfig
+	beforeFulu.DenebForkEpoch, beforeFulu.FuluForkEpoch = 0, math.MaxUint64
+	window := forked.BlobSidecarServeRangeStartSlot(head)
+
+	for _, tc := range []struct {
+		name                 string
+		beacon               *BeaconChainConfig
+		distance             uint64
+		wantBlob, wantColumn uint64
+	}{
+		{"above the window", &forked, 300_000, head - 300_000, head - 300_000},
+		{"equal to the window", &forked, forked.MinSlotsForBlobsSidecarsRequest(), window, window},
+		{"longer than the chain", &forked, 2_000_000, 0, 0},
+		{"before Deneb", &beforeDeneb, 300_000, 0, 0},
+		{"before Fulu", &beforeFulu, 300_000, head - 300_000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caplin := CaplinConfig{Retention: CaplinRetention{Sidecars: CaplinFloor{Slot: tc.distance}}}
+			require.Equal(t, tc.wantBlob, caplin.BlobRetentionFloor(tc.beacon, head), "blob floor")
+			require.Equal(t, tc.wantColumn, caplin.ColumnRetentionFloor(tc.beacon, head), "column floor")
+		})
+	}
+}
+
 func TestChiadoUsesTheGnosisPartialWithdrawalsSweep(t *testing.T) {
 	require.EqualValues(t, 6, chiadoConfig().MaxPendingPartialsPerWithdrawalsSweep)
 }
