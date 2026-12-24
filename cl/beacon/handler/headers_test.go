@@ -23,12 +23,14 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	antiquarytests "github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
+	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
@@ -36,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
@@ -162,6 +165,106 @@ func TestGetHeadersIncludesFinalized(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
+	db, blocks, _, _, _, handler, _, syncData, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
+	head := blocks[len(blocks)-1]
+	headRoot, err := head.Block.HashSSZ()
+	require.NoError(t, err)
+	rowlessRoot, err := blocks[0].Block.HashSSZ()
+	require.NoError(t, err)
+	orphanSlot := head.Block.Slot + 1
+	emptySlot := head.Block.Slot + 2
+
+	blockReader := handler.blockReader.(*antiquarytests.MockBlockReader)
+	writeFork := func(tx kv.RwTx, slot, key uint64) (common.Hash, error) {
+		block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.Phase0Version)
+		block.Block.Slot = slot
+		block.Block.ParentRoot = head.Block.ParentRoot
+		block.Block.StateRoot = common.Hash{0xca, 0xfe}
+		blockReader.U[key] = block
+		if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false); err != nil {
+			return common.Hash{}, err
+		}
+		return block.Block.HashSSZ()
+	}
+	var forkRoot, orphanRoot common.Hash
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) (err error) {
+		if forkRoot, err = writeFork(tx, head.Block.Slot, head.Block.Slot+1000); err != nil {
+			return err
+		}
+		if orphanRoot, err = writeFork(tx, orphanSlot, orphanSlot); err != nil {
+			return err
+		}
+		return tx.Delete(kv.BeaconBlocks, dbutils.BlockBodyKey(blocks[0].Block.Slot, rowlessRoot))
+	}))
+
+	fcu.HeadVal = headRoot
+	fcu.HeadSlotVal = head.Block.Slot
+	syncData.(*sync_mock_services.MockSyncedData).EXPECT().HeadSlot().Return(head.Block.Slot).AnyTimes()
+
+	type expectedHeader struct {
+		root      common.Hash
+		canonical bool
+	}
+	canonicalHead := expectedHeader{root: headRoot, canonical: true}
+	fork := expectedHeader{root: forkRoot}
+	slotQuery := func(slot uint64) string { return "?slot=" + strconv.FormatUint(slot, 10) }
+	parentQuery := "&parent_root=0x" + common.Bytes2Hex(head.Block.ParentRoot[:])
+
+	check := func(t *testing.T, query string, expected []expectedHeader) {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/headers"+query, http.NoBody))
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var body struct {
+			Data []headerResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+		var got []expectedHeader
+		for _, h := range body.Data {
+			got = append(got, expectedHeader{root: h.Root, canonical: h.Canonical})
+		}
+		require.Equal(t, expected, got)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		query    string
+		expected []expectedHeader
+	}{
+		{name: "slot with fork", query: slotQuery(head.Block.Slot), expected: []expectedHeader{canonicalHead, fork}},
+		{name: "slot with only a non canonical block", query: slotQuery(orphanSlot), expected: []expectedHeader{{root: orphanRoot}}},
+		{name: "empty slot", query: slotQuery(emptySlot)},
+		{name: "canonical block without a block row", query: slotQuery(blocks[0].Block.Slot), expected: []expectedHeader{{root: rowlessRoot, canonical: true}}},
+		{name: "slot and parent root", query: slotQuery(head.Block.Slot) + parentQuery, expected: []expectedHeader{canonicalHead, fork}},
+		{name: "parent root at another slot", query: slotQuery(orphanSlot) + parentQuery, expected: []expectedHeader{{root: orphanRoot}}},
+		{name: "head slot", expected: []expectedHeader{canonicalHead, fork}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { check(t, tc.query, tc.expected) })
+	}
+
+	t.Run("head slot before database promotion", func(t *testing.T) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.MarkRootCanonical(tx, head.Block.Slot, forkRoot)
+		}))
+		check(t, "", []expectedHeader{canonicalHead, fork})
+
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.TruncateCanonicalChain(tx, head.Block.Slot)
+		}))
+		check(t, "", []expectedHeader{canonicalHead, fork})
+	})
+
+	t.Run("head slot before block persistence", func(t *testing.T) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return tx.Delete(kv.BeaconBlocks, dbutils.BlockBodyKey(head.Block.Slot, headRoot))
+		}))
+		delete(blockReader.U, head.Block.Slot)
+		fcu.Blocks[headRoot] = head
+		fcu.Headers[headRoot] = head.SignedBeaconBlockHeader().Header
+		check(t, "", []expectedHeader{canonicalHead, fork})
+	})
 }
 
 func TestGetHeadHeaderIsCanonicalBeforeDatabasePromotion(t *testing.T) {
