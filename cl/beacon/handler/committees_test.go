@@ -29,6 +29,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
@@ -61,6 +62,7 @@ func TestMissingActiveIndiciesAreNotCached(t *testing.T) {
 				}
 			}
 
+			firstOfHeadEpoch := slices.IndexFunc(blocks, func(b *cltypes.SignedBeaconBlock) bool { return b.Block.Slot >= headEpoch*slotsPerEpoch })
 			var headParticipation *solid.ParticipationBitList
 			if version >= clparams.AltairVersion {
 				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
@@ -83,7 +85,7 @@ func TestMissingActiveIndiciesAreNotCached(t *testing.T) {
 				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 					_, err := h.readHistoricalState(t.Context(), tx, head.Slot)
 					requireNotFoundError(t, err)
-					_, err = h.obtainCurrentEpochParticipationFromEpoch(tx, epoch, headEpoch*slotsPerEpoch-1)
+					_, err = h.obtainCurrentEpochParticipationFromEpoch(tx, epoch, blocks[firstOfHeadEpoch-1].Block.Slot)
 					requireNotFoundError(t, err)
 					participation, err := h.obtainCurrentEpochParticipationFromEpoch(tx, headEpoch, head.Slot)
 					require.NoError(t, err)
