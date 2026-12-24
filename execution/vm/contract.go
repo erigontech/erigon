@@ -112,16 +112,22 @@ func (c *Contract) jumpdestAnalysis() bitvec {
 		return codeBitmap(c.Code)
 	}
 	codeHash := c.CodeHash.Value()
-	if analysis, ok := jumpDestCache.Get(codeHash[:]); ok {
+	analysis, seen := jumpDestCache.Get(codeHash[:])
+	if len(analysis) > 0 {
 		return analysis
 	}
 
-	analysis := codeBitmap(c.Code)
-	// CREATE2 hashes the initcode itself. A speculative state read can pair
-	// bytecode with a hash from a different version.
-	c.analysisFrameLocal = !c.isInitCode && crypto.Keccak256Hash(c.Code) != codeHash
-	if !c.analysisFrameLocal {
+	analysis = codeBitmap(c.Code)
+	// A speculative state read can pair bytecode with a hash from a different version,
+	// so a bitmap is shared only after its code hashes to the key. That Keccak costs more
+	// than the analysis, so a hash seen for the first time only leaves an empty marker.
+	// CREATE2 hashes the initcode itself.
+	c.analysisFrameLocal = !c.isInitCode && (!seen || crypto.Keccak256Hash(c.Code) != codeHash)
+	switch {
+	case !c.analysisFrameLocal:
 		jumpDestCache.Put(codeHash[:], analysis, 0)
+	case !seen:
+		jumpDestCache.PutIfAbsent(codeHash[:], bitvec{}, 0)
 	}
 	return analysis
 }
