@@ -416,7 +416,7 @@ func (c *DumpBlobsSnapshotsToStore) command() *cli.Command {
 }
 
 func (c *DumpStateSnapshots) command() *cli.Command {
-	stepSize := &cli.Uint64Flag{Name: "step-size", Usage: "step size", Value: 10000}
+	stepSize := &cli.Uint64Flag{Name: "step-size", Usage: "smallest state file width in slots; a longer gap gets wider files", Value: 10000}
 	return &cli.Command{
 		Name:  "dump-state-snapshots",
 		Usage: "dump state snapshots",
