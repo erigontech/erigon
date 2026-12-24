@@ -161,3 +161,16 @@ func TestBeaconStatePQSSZ(t *testing.T) {
 	require.NoError(t, cpy.EncodeSSZTo(&out))
 	require.Equal(t, enc, out.Bytes())
 }
+
+func TestPQStateProofsUseActiveFieldsRoot(t *testing.T) {
+	s := newTestPQState(t)
+	var wantActiveRoot common.Hash
+	for i := range int(PtcWindowLeafIndex) + 1 {
+		if !slices.Contains([]int{8, 9, 10, 22, 23, 28}, i) {
+			wantActiveRoot[i/8] |= 1 << uint(i%8)
+		}
+	}
+	proof, err := s.FinalityRootBranch()
+	require.NoError(t, err)
+	require.Equal(t, wantActiveRoot, common.Hash(proof[len(proof)-1]))
+}

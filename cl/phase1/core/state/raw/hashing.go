@@ -70,15 +70,6 @@ func (b *BeaconState) HashSSZ() (out [32]byte, err error) {
 	if b.Version() >= clparams.FuluVersion {
 		endIndex = StateLeafSizeFulu * 32
 	}
-	if b.Version() >= clparams.IzarVersion {
-		var schema []any
-		for i, active := range pqStateActiveFields {
-			if active {
-				schema = append(schema, b.leaves[i*32:(i+1)*32])
-			}
-		}
-		return merkle_tree.ProgressiveContainerRoot(pqStateActiveFields, schema...)
-	}
 	if b.Version() >= clparams.GloasVersion {
 		activeFields, schema := b.progressiveSchema()
 		return merkle_tree.ProgressiveContainerRoot(activeFields, schema...)
@@ -101,13 +92,17 @@ var hezeStateActiveFields = func() []bool {
 // progressiveSchema returns the active-fields mask and the leaves of the active fields.
 func (b *BeaconState) progressiveSchema() ([]bool, []any) {
 	activeFields := gloasStateActiveFields
-	if b.version.IsHezeLineage() {
-		activeFields = hezeStateActiveFields
-	}
-	if !b.version.HasSyncCommittee() {
-		activeFields = slices.Clone(activeFields)
-		activeFields[CurrentSyncCommitteeLeafIndex] = false
-		activeFields[NextSyncCommitteeLeafIndex] = false
+	if b.version >= clparams.IzarVersion {
+		activeFields = pqStateActiveFields
+	} else {
+		if b.version.IsHezeLineage() {
+			activeFields = hezeStateActiveFields
+		}
+		if !b.version.HasSyncCommittee() {
+			activeFields = slices.Clone(activeFields)
+			activeFields[CurrentSyncCommitteeLeafIndex] = false
+			activeFields[NextSyncCommitteeLeafIndex] = false
+		}
 	}
 	schema := make([]any, 0, len(activeFields))
 	for i, active := range activeFields {
