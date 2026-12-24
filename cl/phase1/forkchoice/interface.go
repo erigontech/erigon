@@ -141,7 +141,6 @@ type ForkChoiceStorageReader interface {
 	ShouldBuildOnFull(head ForkChoiceNode, proposalSlot uint64) bool
 
 	GetBalances(blockRoot common.Hash) (solid.Uint64ListSSZ, error)
-	GetInactivitiesScores(blockRoot common.Hash) (solid.Uint64ListSSZ, error)
 	GetPreviousParticipationIndicies(blockRoot common.Hash) (*solid.ParticipationBitList, error)
 	GetValidatorSet(blockRoot common.Hash) (*solid.ValidatorSet, error)
 	GetCurrentParticipationIndicies(blockRoot common.Hash) (*solid.ParticipationBitList, error)

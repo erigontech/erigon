@@ -983,12 +983,6 @@ func (f *ForkChoiceStorageMock) GetBalances(blockRoot common.Hash) (solid.Uint64
 	panic("implement me")
 }
 
-func (f *ForkChoiceStorageMock) GetInactivitiesScores(
-	blockRoot common.Hash,
-) (solid.Uint64ListSSZ, error) {
-	panic("implement me")
-}
-
 func (f *ForkChoiceStorageMock) GetPreviousParticipationIndicies(
 	blockRoot common.Hash,
 ) (*solid.ParticipationBitList, error) {
