@@ -1032,10 +1032,6 @@ type remoteRulesEngine struct {
 
 var _ rules.Engine = (*remoteRulesEngine)(nil)
 
-func (e *remoteRulesEngine) HasEngine() bool {
-	return e.engine.Load() != nil
-}
-
 func (e *remoteRulesEngine) ready() (rules.Engine, error) {
 	engine := e.engine.Load()
 	if engine == nil {
