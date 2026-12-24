@@ -17,9 +17,19 @@
 package snapshotsync
 
 import (
+	"context"
+	"encoding/binary"
+	"math"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func firstJobFrom(jobs []caplinStateDumpJob, name string) (uint64, bool) {
@@ -116,6 +126,174 @@ func TestPlanStateDumpUnalignedResumeHasNoOverlap(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(2_725_000), from, "must resume at coverage end, not floor below it")
 	require.False(t, overlapsCoverage(jobs, "X", covered))
+}
+
+func TestPlanStateDumpKeepsFileGrid(t *testing.T) {
+	job := func(name string, from, to uint64) caplinStateDumpJob {
+		return caplinStateDumpJob{name: name, from: from, to: to}
+	}
+	for _, tt := range []struct {
+		name          string
+		coverage      map[string][]Range
+		toSlot, width uint64
+		want          []caplinStateDumpJob
+	}{
+		{
+			name:     "coverage end off the grid",
+			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}}},
+			toSlot:   2_825_000, width: 50_000,
+			want: []caplinStateDumpJob{job("X", 2_725_000, 2_750_000), job("X", 2_750_000, 2_800_000)},
+		},
+		{
+			name:     "coverage end on the grid",
+			coverage: map[string][]Range{"X": {{from: 0, to: 2_700_000}}},
+			toSlot:   2_825_000, width: 50_000,
+			want: []caplinStateDumpJob{job("X", 2_700_000, 2_750_000), job("X", 2_750_000, 2_800_000)},
+		},
+		{
+			name:     "table without a file",
+			coverage: map[string][]Range{"X": nil},
+			toSlot:   100_000, width: 50_000,
+			want: []caplinStateDumpJob{job("X", 0, 50_000), job("X", 50_000, 100_000)},
+		},
+		{
+			name: "tables that end at different slots",
+			coverage: map[string][]Range{
+				"A": {{from: 0, to: 2_725_000}},
+				"B": {{from: 0, to: 2_700_000}},
+			},
+			toSlot: 2_800_000, width: 50_000,
+			want: []caplinStateDumpJob{
+				job("A", 2_725_000, 2_750_000), job("A", 2_750_000, 2_800_000),
+				job("B", 2_700_000, 2_750_000), job("B", 2_750_000, 2_800_000),
+			},
+		},
+		{
+			name:     "less than one width after the short file",
+			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}}},
+			toSlot:   2_790_000, width: 50_000,
+			want: []caplinStateDumpJob{job("X", 2_725_000, 2_750_000)},
+		},
+		{
+			name:     "target below the next grid line",
+			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}}},
+			toSlot:   2_749_999, width: 50_000,
+			want: []caplinStateDumpJob{},
+		},
+		{
+			name:     "10k width after a 50k dump",
+			coverage: map[string][]Range{"X": {{from: 0, to: 2_750_000}}},
+			toSlot:   2_775_000, width: 10_000,
+			want: []caplinStateDumpJob{job("X", 2_750_000, 2_760_000), job("X", 2_760_000, 2_770_000)},
+		},
+		{
+			name:     "range of one width before a file, off the grid",
+			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_775_000, to: 2_825_000}}},
+			toSlot:   2_825_000, width: 50_000,
+			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000)},
+		},
+		{
+			name:     "range narrower than the width before a file, off the grid",
+			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_750_000, to: 2_800_000}}},
+			toSlot:   2_800_000, width: 50_000,
+			want: []caplinStateDumpJob{},
+		},
+		{
+			name:     "wide range before a file, off the grid",
+			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_850_000, to: 2_900_000}}},
+			toSlot:   2_900_000, width: 50_000,
+			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000), job("X", 2_775_000, 2_825_000)},
+		},
+		{
+			name:     "range on the grid before a file off the grid",
+			coverage: map[string][]Range{"X": {{from: 0, to: 2_700_000}, {from: 2_775_000, to: 2_825_000}}},
+			toSlot:   2_825_000, width: 50_000,
+			want: []caplinStateDumpJob{job("X", 2_700_000, 2_750_000)},
+		},
+		{
+			name:     "range before a file that starts at the target",
+			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_800_000, to: 2_850_000}}},
+			toSlot:   2_800_000, width: 50_000,
+			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000)},
+		},
+		{
+			name:     "range before a file that starts after the target",
+			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 3_000_000, to: 3_050_000}}},
+			toSlot:   2_800_000, width: 50_000,
+			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000)},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, planStateDump(tt.coverage, tt.toSlot, tt.width))
+		})
+	}
+}
+
+func slotRootGetter(slot uint64) ([]byte, []byte, error) {
+	root := make([]byte, length.Hash)
+	binary.BigEndian.PutUint64(root, slot)
+	return nil, root, nil
+}
+
+func newBlockRootDumpSnapshots(t *testing.T, getter KeyValueGetter) (*CaplinStateSnapshots, datadir.Dirs) {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.MkdirAll(dirs.SnapCaplin, 0o755))
+	require.NoError(t, os.MkdirAll(dirs.Tmp, 0o755))
+	snapshots := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, SnapshotTypes{
+		KeyValueGetters: map[string]KeyValueGetter{kv.BlockRoot: getter},
+	}, log.New())
+	t.Cleanup(snapshots.Close)
+	return snapshots, dirs
+}
+
+func dumpAndReopen(t *testing.T, snapshots *CaplinStateSnapshots, dirs datadir.Dirs, toSlot, width uint64) {
+	t.Helper()
+	require.NoError(t, snapshots.DumpCaplinState(context.Background(), toSlot, width, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.NoError(t, snapshots.OpenFolder())
+}
+
+func requireSlotRoots(t *testing.T, snapshots *CaplinStateSnapshots, slots ...uint64) {
+	t.Helper()
+	for _, slot := range slots {
+		root, err := snapshots.Get(kv.BlockRoot, slot)
+		require.NoError(t, err)
+		require.Len(t, root, length.Hash)
+		require.Equal(t, slot, binary.BigEndian.Uint64(root))
+	}
+}
+
+func TestDumpCaplinStateReturnsToFileGrid(t *testing.T) {
+	snapshots, dirs := newBlockRootDumpSnapshots(t, slotRootGetter)
+
+	dumpAndReopen(t, snapshots, dirs, 2_000, 2_000)
+	dumpAndReopen(t, snapshots, dirs, 8_000, 4_000)
+
+	require.Equal(t, []Range{{from: 0, to: 2_000}, {from: 2_000, to: 4_000}, {from: 4_000, to: 8_000}}, snapshots.visibleRangesForType(kv.BlockRoot))
+	requireSlotRoots(t, snapshots, 2_000, 3_999, 4_000, 7_999)
+}
+
+func TestDumpCaplinStateRetriesSkippedFiles(t *testing.T) {
+	var missingSlot uint64 = 3_000
+	snapshots, dirs := newBlockRootDumpSnapshots(t, func(slot uint64) ([]byte, []byte, error) {
+		if slot == missingSlot {
+			return nil, nil, nil
+		}
+		return slotRootGetter(slot)
+	})
+	dumpAndReopen(t, snapshots, dirs, 2_000, 2_000)
+
+	dumpAndReopen(t, snapshots, dirs, 8_000, 4_000)
+	missingSlot = math.MaxUint64
+	dumpAndReopen(t, snapshots, dirs, 8_000, 4_000)
+	require.Equal(t, []Range{{from: 0, to: 2_000}, {from: 2_000, to: 4_000}, {from: 4_000, to: 8_000}}, snapshots.visibleRangesForType(kv.BlockRoot))
+
+	missingSlot = 9_000
+	dumpAndReopen(t, snapshots, dirs, 16_000, 4_000)
+	require.Equal(t, []Range{{from: 0, to: 2_000}, {from: 2_000, to: 4_000}, {from: 4_000, to: 8_000}, {from: 12_000, to: 16_000}}, snapshots.coveredRangesForType(kv.BlockRoot))
+	missingSlot = math.MaxUint64
+	dumpAndReopen(t, snapshots, dirs, 16_000, 4_000)
+	require.EqualValues(t, 16_000, snapshots.ContiguousCoverageEnd(kv.BlockRoot))
 }
 
 func TestMissingRanges(t *testing.T) {
