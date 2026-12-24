@@ -607,7 +607,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	var appliedEnvelope *cltypes.SignedExecutionPayloadEnvelope
 	var appliedEnvelopeLocal, envelopeApplied bool
 	if pendingEnvelopeFound {
-		appliedEnvelope, appliedEnvelopeLocal, envelopeApplied = f.applyPendingEnvelope(ctx, common.Hash(blockRoot), checkDataAvaiability)
+		appliedEnvelope, appliedEnvelopeLocal, envelopeApplied, _ = f.applyPendingEnvelope(ctx, common.Hash(blockRoot), checkDataAvaiability)
 	}
 	f.mu.Lock()
 	blockData := &beaconevents.BlockData{
@@ -701,13 +701,17 @@ func (f *ForkChoiceStore) checkPreGloasBlockDataAvailability(ctx context.Context
 }
 
 func (f *ForkChoiceStore) ProcessPendingExecutionPayloadEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) {
-	if !f.HasPendingExecutionPayloadEnvelope(blockRoot) {
-		return
+	if f.HasPendingExecutionPayloadEnvelope(blockRoot) {
+		_ = f.processPendingEnvelope(ctx, blockRoot, checkDataAvailability)
 	}
-	appliedEnvelope, local, envelopeApplied := f.applyPendingEnvelope(ctx, blockRoot, checkDataAvailability)
+}
+
+func (f *ForkChoiceStore) processPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) error {
+	appliedEnvelope, local, envelopeApplied, err := f.applyPendingEnvelope(ctx, blockRoot, checkDataAvailability)
 	if appliedEnvelope != nil {
 		f.writePendingEnvelopeIndices(ctx, blockRoot, appliedEnvelope, local, envelopeApplied)
 	}
+	return err
 }
 
 func (f *ForkChoiceStore) writePendingEnvelopeIndices(ctx context.Context, blockRoot common.Hash, pending *cltypes.SignedExecutionPayloadEnvelope, local, envelopeApplied bool) {
@@ -860,11 +864,14 @@ func (f *ForkChoiceStore) retryPendingEnvelopeWhenDue(ctx context.Context, root 
 	if !f.rebookPendingEnvelopeRetry(root, booked, attempt) {
 		return booked.at
 	}
-	f.ProcessPendingExecutionPayloadEnvelope(ctx, root, true)
+	err := f.processPendingEnvelope(ctx, root, true)
 	if ctx.Err() != nil {
 		// The caller's context ended the attempt before a verdict, so it does not hold the interval.
 		f.rebookPendingEnvelopeRetry(root, attempt, nil)
 		return time.Now()
+	}
+	if errors.Is(err, ErrExecutionPayloadEnvelopeAdmissionBusy) && f.rebookPendingEnvelopeRetry(root, attempt, booked) {
+		return booked.at
 	}
 	return attempt.at
 }
@@ -1019,16 +1026,23 @@ func (f *ForkChoiceStore) parkedEnvelope(blockRoot common.Hash) (pending *cltype
 
 // applyPendingEnvelope applies the copy parked for blockRoot once admitted by the per-root gate,
 // and returns the signed copy it applied or found persisted, with its origin.
-func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, bool) {
-	token, err := f.envelopeApplyAdmissions.Claim(ctx, blockRoot, 0)
+func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, bool, error) {
+	token, err := f.claimEnvelopeApply(ctx, blockRoot)
 	if err != nil {
-		if pending, local, ok := f.parkedEnvelope(blockRoot); ctx.Err() != nil && ok && pending != nil {
-			log.Debug("OnBlock: pending envelope apply not admitted before the context ended", "blockRoot", blockRoot, "local", local, "err", ctx.Err())
-			f.settlePendingEnvelopeError(blockRoot, pending, local, fmt.Errorf("%w: %w", ErrPayloadValidationInterrupted, ctx.Err()))
+		if errors.Is(err, ErrPayloadValidationInterrupted) {
+			if pending, local, ok := f.parkedEnvelope(blockRoot); ok && pending != nil {
+				log.Debug("OnBlock: pending envelope apply not admitted before the context ended", "blockRoot", blockRoot, "local", local, "err", err)
+				f.settlePendingEnvelopeError(blockRoot, pending, local, err)
+			}
 		}
-		return nil, false, false
+		return nil, false, false, err
 	}
 	defer f.envelopeApplyAdmissions.Finish(token, false)
+	pending, local, applied := f.applyAdmittedPendingEnvelope(ctx, blockRoot, checkDataAvailability)
+	return pending, local, applied, nil
+}
+
+func (f *ForkChoiceStore) applyAdmittedPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, bool) {
 	// Pick the copy only now: an earlier holder of the gate may have settled one or parked another.
 	pending, local, ok := f.parkedEnvelope(blockRoot)
 	if !ok {
@@ -1059,6 +1073,7 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 		return persisted, local, false
 	}
 	var applied bool
+	var err error
 	if local {
 		applied, err = f.applyLocalSelfBuildEnvelope(ctx, pending, retryQueuedEnvelope)
 	} else {

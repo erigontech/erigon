@@ -199,7 +199,12 @@ func TestFinalizedPayloadEmptyRequiresFinalizedChildAndBothBids(t *testing.T) {
 	require.True(t, store.IsFinalizedPayloadEmpty(roots[2], 12))
 	require.False(t, store.IsFinalizedPayloadEmpty(roots[2], 13), "skipped slot")
 	require.False(t, store.IsFinalizedPayloadEmpty(roots[1], 11), "FULL")
-	require.False(t, store.IsFinalizedPayloadEmpty(common.Hash{9}, 12), "different root at the same slot")
+	sibling := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
+	sibling.Block.Slot, sibling.Block.ParentRoot = 12, roots[1]
+	siblingRoot := common.Hash{9}
+	graph.headers[siblingRoot] = sibling.SignedBeaconBlockHeader().Header
+	graph.blocks[siblingRoot] = sibling
+	require.False(t, store.IsFinalizedPayloadEmpty(siblingRoot, 12), "different root at the same slot")
 	for _, i := range []int{2, 3} {
 		block := graph.blocks[roots[i]]
 		delete(graph.blocks, roots[i])

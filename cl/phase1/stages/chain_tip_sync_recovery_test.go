@@ -1796,6 +1796,17 @@ func TestChainTipBatchPreservesTerminalParentError(t *testing.T) {
 	}
 }
 
+func TestChainTipBatchDefersFullChildWhileParentBusy(t *testing.T) {
+	cfg, graph, parentRoot, full, empty, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+	parent := graph.parents[parentRoot]
+	busy := forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy
+	require.False(t, parentImportPending(cfg.forkChoice, full, parent, busy))
+	delete(graph.envelopes, parentRoot)
+	require.True(t, parentImportPending(cfg.forkChoice, full, parent, busy))
+	require.False(t, parentImportPending(cfg.forkChoice, empty, parent, busy))
+	require.False(t, parentImportPending(cfg.forkChoice, full, parent, nil))
+}
+
 // The fetched envelope of a FULL parent that is only in the batch is validated against that batch block.
 func TestChainTipBatchImportsChildOfBatchParentWithPeerEnvelope(t *testing.T) {
 	cfg, graph, parentRoot, fullChild, _, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)

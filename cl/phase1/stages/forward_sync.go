@@ -124,6 +124,10 @@ func processDownloadedBlockBatches(
 			}
 			if ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
+					if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
+						// Retry this batch without advancing past an uncollected envelope.
+						return initialProgress, imported, nil
+					}
 					return initialProgress, imported, fmt.Errorf("%w: %w", network2.ErrUnattributableProcess, err)
 				}
 			}
@@ -157,7 +161,7 @@ type gloasBlockCollector interface {
 }
 
 func processDownloadedGloasEnvelope(ctx context.Context, logger log.Logger, store forkchoice.ForkChoiceStorage, collector gloasBlockCollector, block *cltypes.BeaconBlock, blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, shouldInsert, validate, checkBlobData bool) error {
-	err := store.OnExecutionPayload(ctx, envelope, checkBlobData, validate)
+	err := importSyncEnvelope(ctx, store, envelope, checkBlobData, validate)
 	persisted := errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending) ||
 		(errors.Is(err, forkchoice.ErrIgnore) && persistedEnvelopeMatches(store, blockRoot, envelope))
 	if err != nil && !persisted {

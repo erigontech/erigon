@@ -1113,7 +1113,14 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			return
 		}
 	}
+	var needsColumns bool
+	var columnSlot uint64
 	if block, ok := a.forkchoiceStore.GetBlock(signedEnvelope.Message.BeaconBlockRoot); ok && block != nil {
+		if block.Block != nil && block.Block.Body != nil {
+			columns := block.GetBlobKzgCommitments()
+			needsColumns = columns != nil && columns.Len() > 0
+			columnSlot = block.Block.Slot
+		}
 		if err := cltypes.ValidateExecutionPayloadEnvelopeBuilderIndex(block, signedEnvelope); err != nil {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
@@ -1271,7 +1278,8 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	}
 	if validation != BlockPublishingValidationGossip {
 		if err := a.forkchoiceStore.ValidateExecutionPayloadEnvelopeForConsensus(r.Context(), signedEnvelope, columnWork == nil); err != nil {
-			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
+			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) ||
+				errors.Is(err, forkchoice.ErrPayloadValidationInterrupted) {
 				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
 				return
 			}
@@ -1357,9 +1365,22 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopePersistenceFailed):
 			persistenceErr = err
 		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy),
-			errors.Is(err, forkchoice.ErrPayloadValidationInterrupted), errors.Is(err, forkchoice.ErrNewPayloadNoStatus):
-			// The requested broadcast checks passed. Leave the identity open
-			// for a retry since the import has no verdict yet.
+			errors.Is(err, forkchoice.ErrPayloadValidationInterrupted):
+			// A gossip-only POST without contents depends on local custody data.
+			if canonical && validation == BlockPublishingValidationGossip && contents == nil && needsColumns {
+				available := false
+				if a.peerDas != nil {
+					var lookupErr error
+					available, lookupErr = a.peerDas.IsDataAvailable(columnSlot, gossipKey.BeaconBlockRoot)
+					available = available && lookupErr == nil
+				}
+				if !available {
+					beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
+					return
+				}
+			}
+			integrationPending = true
+		case errors.Is(err, forkchoice.ErrNewPayloadNoStatus):
 			integrationPending = true
 		case validation != BlockPublishingValidationGossip && columnWriteFailed && errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable):
 			// Consensus validation saw the blob data, so this local write failure remains repairable.

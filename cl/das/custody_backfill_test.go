@@ -193,6 +193,7 @@ func TestBackfillCustodyColumnsQueuesBlocksMissingColumns(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, f.roots[14], common.Hash(root), "the entry carries the canonical root")
 	require.Equal(t, 1, entry.block.GetBlobKzgCommitments().Len())
+	require.Same(t, f.d.blockReader.(bodyReader).blocks[14].GetBlobKzgCommitments(), entry.block.GetBlobKzgCommitments())
 	require.False(t, entry.nextAttempt.After(time.Now()), "a backfilled root is due at once")
 }
 
@@ -400,6 +401,7 @@ func TestBackfillCustodyColumnsQueuesSideBranchBlocksAsBackfillRoots(t *testing.
 	require.Equal(t, sideRoot, queuedBlock.root)
 	require.Equal(t, uint64(12), queuedBlock.GetSlot())
 	require.Equal(t, 1, queuedBlock.GetBlobKzgCommitments().Len())
+	require.NotSame(t, side.GetBlobKzgCommitments(), queuedBlock.GetBlobKzgCommitments())
 	require.True(t, f.d.blocksToCheckSync.isBackfill(sideRoot))
 	require.False(t, entry.nextAttempt.After(time.Now()), "a backfilled root is due at once")
 }

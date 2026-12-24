@@ -889,11 +889,15 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 			parentRoot := common.Hash(block.Block.ParentRoot)
 			if env, ok := envelopes[parentRoot]; ok {
 				_, wasStored := storedEnvelopeRoots[parentRoot]
-				envErr := cfg.forkChoice.OnExecutionPayload(importCtx, env, false, canValidateGloasPayloads(cfg) && !wasStored)
+				envErr := importSyncEnvelope(importCtx, cfg.forkChoice, env, false, canValidateGloasPayloads(cfg) && !wasStored)
 				if envErr != nil {
 					log.Debug("[chainTipSync] failed to apply parent envelope", "slot", block.Block.Slot, "err", envErr)
 				}
 				parentBlock := parentBlockByRoot(parentRoot)
+				if parentImportPending(cfg.forkChoice, block, parentBlock, envErr) {
+					rejectChainTipBlock(importCtx, cfg, rejected, block, blockRoot, "parent envelope pending", forkchoice.ErrParentEnvelopePending)
+					continue
+				}
 				if parentBlock != nil {
 					imported.add(parentBlock.Block.Slot)
 				}
@@ -964,7 +968,7 @@ func fetchAndApplyEnvelopes(fetchCtx, ctx context.Context, cfg *Cfg, roots [][32
 		return false
 	}
 	for _, env := range envelopes {
-		if err := cfg.forkChoice.OnExecutionPayload(ctx, env, true, canValidateGloasPayloads(cfg)); err != nil {
+		if err := importSyncEnvelope(ctx, cfg.forkChoice, env, true, canValidateGloasPayloads(cfg)); err != nil {
 			log.Debug("[chainTipSync] failed to apply recovered GLOAS envelope", "beaconBlockRoot", env.Message.BeaconBlockRoot, "err", err)
 		}
 	}
@@ -1024,6 +1028,11 @@ func parentEnvelopeUnavailable(cfg *Cfg, block *cltypes.SignedBeaconBlock, envel
 		return false
 	}
 	return parentEnvelopeRequired(block, parentBlockByRoot(parentRoot))
+}
+
+func parentImportPending(store envelopeStatusReader, child, parent *cltypes.SignedBeaconBlock, err error) bool {
+	return errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) &&
+		parentEnvelopeRequired(child, parent) && !store.HasEnvelope(child.Block.ParentRoot)
 }
 
 func parentEnvelopeRequired(child, parent *cltypes.SignedBeaconBlock) bool {
@@ -1346,6 +1355,19 @@ type selectedHeadEnvelopeStore interface {
 	OnExecutionPayload(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error
 }
 
+// Fork choice parks an authenticated copy on contention. Give its owner
+// one chance to finish before sync gives the batch back to the downloader.
+func importSyncEnvelope(ctx context.Context, store selectedHeadEnvelopeStore, envelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validate bool) error {
+	err := store.OnExecutionPayload(ctx, envelope, checkBlobData, validate)
+	if !errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
+		return err
+	}
+	if err := common.Sleep(ctx, chainTipPresenceInterval); err != nil {
+		return err
+	}
+	return store.OnExecutionPayload(ctx, envelope, checkBlobData, validate)
+}
+
 type anchorEnvelopeStore interface {
 	envelopeStatusReader
 	AnchorRoot() common.Hash
@@ -1453,7 +1475,7 @@ func waitForSelectedHeadEnvelope(
 			if pollCtx.Err() != nil {
 				return
 			}
-			if err := store.OnExecutionPayload(pollCtx, envelope, true, validatePayload); err != nil {
+			if err := importSyncEnvelope(pollCtx, store, envelope, true, validatePayload); err != nil {
 				log.Debug("[chainTipSync] failed to apply selected head envelope", "headRoot", headRoot, "err", err)
 			}
 		}()

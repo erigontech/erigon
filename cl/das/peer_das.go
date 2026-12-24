@@ -2384,8 +2384,7 @@ func (b *columnSyncBlock) BlockSignature() common.Bytes96 {
 func newColumnSyncBlock(block *cltypes.SignedBeaconBlock, slot uint64, root common.Hash) columnSyncBlock {
 	return columnSyncBlock{
 		version: block.Version(), slot: slot, root: root, signature: block.BlockSignature(),
-		// In Gloas the list is embedded in the bid. Keep only the immutable commitments.
-		commitments: block.GetBlobKzgCommitments().CopyWithoutRoots(),
+		commitments: block.GetBlobKzgCommitments(),
 	}
 }
 
@@ -2410,6 +2409,7 @@ func (d *peerdas) SyncColumnDataLater(block *cltypes.SignedBeaconBlock) error {
 		start = slotStart
 	}
 	entry := newColumnSyncBlock(block, block.GetSlot(), blockRoot)
+	entry.commitments = kzgCommitments.CopyWithoutRoots()
 	d.blocksToCheckSync.add(blockRoot, &entry, start.Add(d.deferredColumnSyncDelay(block)))
 	return nil
 }
@@ -2686,7 +2686,19 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 		now := time.Now()
 		serveRangeStart := d.beaconConfig.DataColumnSidecarServeRangeStartSlot(d.ethClock.GetCurrentSlot())
 		dueRoots, due := d.blocksToCheckSync.due(now, serveRangeStart)
-		if len(due) == 0 {
+		// A finalized EMPTY decision needs no peers. Custody backfill
+		// follows stored payloads and has its own retry limit.
+		n := 0
+		for i, block := range due {
+			root := dueRoots[i]
+			if _, backfill := block.(*backfillColumnBlock); !backfill && block.Version() >= clparams.GloasVersion && d.forkChoice != nil && d.forkChoice.IsFinalizedPayloadEmpty(root, block.GetSlot()) {
+				d.blocksToCheckSync.forget(root)
+				continue
+			}
+			dueRoots[n], due[n] = root, block
+			n++
+		}
+		if n == 0 {
 			continue
 		}
 		// Without peers nothing can be downloaded, so the availability scan waits as well.
@@ -2703,14 +2715,8 @@ func (d *peerdas) syncColumnDataWorker(ctx context.Context) {
 		}
 		blocks := []cltypes.ColumnSyncableSignedBlock{}
 		roots := []common.Hash{}
-		for i, root := range dueRoots {
+		for i, root := range dueRoots[:n] {
 			block := due[i]
-			// Check before each download. By the time backoff reaches an epoch,
-			// fork choice may have pruned the finalized child that chose EMPTY.
-			if block.Version() >= clparams.GloasVersion && d.forkChoice != nil && d.forkChoice.IsFinalizedPayloadEmpty(root, block.GetSlot()) {
-				d.blocksToCheckSync.forget(root)
-				continue
-			}
 			available, err := d.IsDataAvailable(block.GetSlot(), root)
 			switch {
 			case err != nil:

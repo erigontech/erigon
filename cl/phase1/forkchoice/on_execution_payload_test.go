@@ -760,7 +760,7 @@ func TestApplyPendingEnvelopeDoesNotIndexConcurrentWinner(t *testing.T) {
 		pendingEnvelopes: pending,
 	}
 
-	appliedEnvelope, _, _ := f.applyPendingEnvelope(context.Background(), blockRoot, false)
+	appliedEnvelope, _, _, _ := f.applyPendingEnvelope(context.Background(), blockRoot, false)
 	require.Nil(t, appliedEnvelope)
 	require.False(t, pending.Contains(blockRoot))
 }
@@ -779,7 +779,7 @@ func TestApplyPendingEnvelopeDropsHardFailure(t *testing.T) {
 		pendingLocalSelfBuildEnvelopes: local,
 	}
 
-	appliedEnvelope, _, _ := f.applyPendingEnvelope(context.Background(), blockRoot, false)
+	appliedEnvelope, _, _, _ := f.applyPendingEnvelope(context.Background(), blockRoot, false)
 	require.Nil(t, appliedEnvelope)
 	require.False(t, pending.Contains(blockRoot))
 }
@@ -795,7 +795,8 @@ func TestPendingExecutionPayloadRejectsInvalidCommitmentsBeforePersistence(t *te
 	graph := &persistingEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{state: blockState, block: block}}
 	f := &ForkChoiceStore{beaconCfg: cfg, forkGraph: graph, pendingEnvelopes: pending}
 
-	f.applyPendingEnvelope(t.Context(), root, false)
+	_, _, _, err = f.applyPendingEnvelope(t.Context(), root, false)
+	require.NoError(t, err)
 	require.False(t, pending.Contains(root))
 	require.False(t, graph.HasEnvelope(root))
 }
@@ -5892,8 +5893,16 @@ func TestValidateExecutionPayloadEnvelopeForConsensusAdmissionCancellation(t *te
 	store.payloadValidationOnce.Do(func() { store.payloadValidationAdmission = make(chan struct{}, 1) })
 	store.payloadValidationAdmission <- struct{}{}
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// The root is idle. Only the occupied NewPayload admission waits on Done.
+	waiter := &gateWaitSignal{Context: ctx, waiting: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- store.ValidateExecutionPayloadEnvelopeForConsensus(waiter, envelope, true) }()
+	awaitSignal(t, waiter.waiting, "waiting for NewPayload admission")
 	cancel()
-	require.ErrorIs(t, store.ValidateExecutionPayloadEnvelopeForConsensus(ctx, envelope, true), context.Canceled)
+	err := <-done
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, ErrPayloadValidationInterrupted)
 	require.True(t, store.mu.TryLock())
 	store.mu.Unlock()
 	require.Len(t, store.payloadValidationAdmission, 1)

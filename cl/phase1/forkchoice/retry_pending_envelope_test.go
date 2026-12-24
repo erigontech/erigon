@@ -18,6 +18,7 @@ package forkchoice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -475,10 +476,17 @@ func (c *gateWaitSignal) Done() <-chan struct{} {
 // there, so the test changes the queue only after the apply is blocked.
 func applyWaitingAtTheGate(t *testing.T, f *ForkChoiceStore, root common.Hash) <-chan struct{} {
 	t.Helper()
-	ctx := &gateWaitSignal{Context: t.Context(), waiting: make(chan struct{})}
+	return applyWaitingWithContext(t, t.Context(), f, root)
+}
+
+func applyWaitingWithContext(t *testing.T, parent context.Context, f *ForkChoiceStore, root common.Hash) <-chan struct{} {
+	t.Helper()
+	ctx := &gateWaitSignal{Context: parent, waiting: make(chan struct{})}
 	done := make(chan struct{})
 	go func() {
-		f.applyPendingEnvelope(ctx, root, false)
+		if _, _, _, err := f.applyPendingEnvelope(ctx, root, false); err != nil && !errors.Is(err, ctx.Err()) {
+			t.Errorf("waiting for admission: %v", err)
+		}
 		close(done)
 	}()
 	awaitSignal(t, ctx.waiting, "the apply waiting at the gate")
@@ -494,45 +502,142 @@ func envelopeApplyBusy(f *ForkChoiceStore, root common.Hash) bool {
 }
 
 func TestEnvelopeApplyBoundsWaitersAcrossOrigins(t *testing.T) {
-	cfg, _, block, envelope := validAdmissionCancellationFixture(t)
+	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
 	root := envelope.Message.BeaconBlockRoot
-	f := &ForkChoiceStore{beaconCfg: cfg, forkGraph: dataAvailabilityForkGraph{block: block}}
+	f, pending := newRetryPendingStore(t, nil)
+	f.beaconCfg, f.forkGraph = cfg, dataAvailabilityForkGraph{state: state, block: block}
+	f.engine = execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	holder, err := f.claimEnvelopeApply(t.Context(), root)
 	require.NoError(t, err)
 	waiting := applyWaitingAtTheGate(t, f, root)
-	for _, apply := range []func() error{
-		func() error { return f.OnExecutionPayload(t.Context(), envelope, false, true) },
-		func() error { return f.ApplyLocalSelfBuildEnvelope(t.Context(), envelope) },
-		func() error { return f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false) },
-	} {
-		err := apply()
-		require.ErrorIs(t, err, ErrExecutionPayloadEnvelopeAdmissionBusy)
-		require.NotErrorIs(t, err, ErrInvalidExecutionPayloadEnvelope)
-	}
+	defer func() {
+		pending.Remove(root)
+		f.pendingLocalSelfBuildEnvelopes.Remove(root)
+		f.envelopeApplyAdmissions.Finish(holder, false)
+		awaitSignal(t, waiting, "the admitted waiter")
+		require.False(t, envelopeApplyBusy(f, root))
+	}()
+
+	require.ErrorIs(t, f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false), ErrExecutionPayloadEnvelopeAdmissionBusy)
+	require.False(t, pending.Contains(root))
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), envelope, false, true), ErrExecutionPayloadEnvelopeAdmissionBusy)
+	queued, ok := pending.Peek(root)
+	require.True(t, ok)
+	require.Same(t, envelope, queued)
+	bad := *envelope
+	bad.Signature[0] ^= 1
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), &bad, false, true), ErrInvalidExecutionPayloadEnvelope)
+	queued, _ = pending.Peek(root)
+	require.Same(t, envelope, queued, "a bad signature cannot displace a valid copy")
+	require.ErrorIs(t, f.ApplyLocalSelfBuildEnvelope(t.Context(), envelope), ErrExecutionPayloadEnvelopeAdmissionBusy)
+	local, ok := f.pendingLocalSelfBuildEnvelopes.Peek(root)
+	require.True(t, ok)
+	require.Same(t, envelope, local)
 	other, err := f.claimEnvelopeApply(t.Context(), common.Hash{1})
 	require.NoError(t, err)
 	f.envelopeApplyAdmissions.Finish(other, false)
+}
+
+func TestEnvelopeApplyInterruptedWhileWaiting(t *testing.T) {
+	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+	synctest.Test(t, func(t *testing.T) {
+		f, pending := newRetryPendingStore(t, nil)
+		f.beaconCfg, f.forkGraph = cfg, dataAvailabilityForkGraph{state: state, block: block}
+		f.engine = execution_client.NewMockExecutionEngine(gomock.NewController(t))
+		root := envelope.Message.BeaconBlockRoot
+		holder, err := f.claimEnvelopeApply(t.Context(), root)
+		require.NoError(t, err)
+		defer f.envelopeApplyAdmissions.Finish(holder, false)
+
+		for _, tc := range []struct {
+			apply       func(context.Context) error
+			park, local bool
+		}{
+			{func(ctx context.Context) error { return f.OnExecutionPayload(ctx, envelope, false, true) }, true, false},
+			{func(ctx context.Context) error { return f.ApplyLocalSelfBuildEnvelope(ctx, envelope) }, false, true},
+			{func(ctx context.Context) error {
+				return f.ValidateExecutionPayloadEnvelopeForConsensus(ctx, envelope, false)
+			}, false, false},
+		} {
+			for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				done := make(chan error, 1)
+				go func() { done <- tc.apply(ctx) }()
+				synctest.Wait()
+				if errors.Is(cause, context.Canceled) {
+					cancel()
+				}
+				err := <-done
+				cancel()
+				require.ErrorIs(t, err, cause)
+				require.ErrorIs(t, err, ErrPayloadValidationInterrupted)
+				require.True(t, envelopeApplyBusy(f, root))
+				require.Equal(t, tc.park, pending.Remove(root))
+				require.Equal(t, tc.local, f.pendingLocalSelfBuildEnvelopes.Remove(root))
+			}
+		}
+	})
+}
+
+func TestBusyEnvelopeChecksColumnsBeforeDeferring(t *testing.T) {
+	cfg, state, block, envelope := validBlobEnvelopeFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	f, pending := newRetryPendingStore(t, nil)
+	f.peerDas = nil
+	f.beaconCfg, f.forkGraph = cfg, dataAvailabilityForkGraph{state: state, block: block}
+	holder, err := f.claimEnvelopeApply(t.Context(), root)
+	require.NoError(t, err)
+	waiting := applyWaitingAtTheGate(t, f, root)
+	err = f.OnExecutionPayload(t.Context(), envelope, true, true)
+	parked := pending.Remove(root)
 	f.envelopeApplyAdmissions.Finish(holder, false)
 	awaitSignal(t, waiting, "the admitted waiter")
-	require.False(t, envelopeApplyBusy(f, root))
+	require.ErrorIs(t, err, ErrEIP7594ColumnDataNotAvailable)
+	require.True(t, parked)
+}
+
+func TestPersistedEnvelopeBypassesBusyApply(t *testing.T) {
+	cfg, _, block, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	f := &ForkChoiceStore{beaconCfg: cfg, forkGraph: &persistedEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{block: block}, hasEnvelope: true}}
+	holder, err := f.claimEnvelopeApply(t.Context(), root)
+	require.NoError(t, err)
+	waiting := applyWaitingAtTheGate(t, f, root)
+	err = f.OnExecutionPayload(t.Context(), envelope, false, true)
+	f.envelopeApplyAdmissions.Finish(holder, false)
+	awaitSignal(t, waiting, "the admitted waiter")
+	require.ErrorIs(t, err, ErrIgnore)
+}
+
+func TestBusyPendingEnvelopeKeepsProbeInterval(t *testing.T) {
+	root := common.Hash{1}
+	peer := das_mock.NewMockPeerDas(gomock.NewController(t))
+	peer.EXPECT().IsDataAvailable(uint64(7), root).Return(true, nil)
+	f, pending := newRetryPendingStore(t, peer)
+	pending.Add(root, validIngressEnvelope(&clparams.MainnetBeaconConfig, root))
+	holder, err := f.claimEnvelopeApply(t.Context(), root)
+	require.NoError(t, err)
+	waiting := applyWaitingAtTheGate(t, f, root)
+	next := f.RetryPendingExecutionPayloadEnvelope(t.Context(), root)
+	booking, ok := f.dataAvailableEnvelopeRetryAt.Peek(root)
+	pending.Remove(root)
+	f.envelopeApplyAdmissions.Finish(holder, false)
+	awaitSignal(t, waiting, "the admitted waiter")
+	require.True(t, ok)
+	require.False(t, booking.attempt)
+	require.Equal(t, booking.at, next)
+	require.WithinDuration(t, time.Now(), next, missingEnvelopeDataProbeInterval)
 }
 
 func TestCanceledPendingEnvelopeWaiterKeepsCopyAndReleasesWaiterSlot(t *testing.T) {
 	f, pending := newRetryPendingStore(t, nil)
-	_, _, _, envelope := validAdmissionCancellationFixture(t)
-	root := envelope.Message.BeaconBlockRoot
-	pending.Add(root, envelope)
+	root := common.Hash{1}
+	pending.Add(root, validIngressEnvelope(&clparams.MainnetBeaconConfig, root))
 	holder, err := f.claimEnvelopeApply(t.Context(), root)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	waiter := &gateWaitSignal{Context: ctx, waiting: make(chan struct{})}
-	done := make(chan struct{})
-	go func() {
-		f.applyPendingEnvelope(waiter, root, false)
-		close(done)
-	}()
-	awaitSignal(t, waiter.waiting, "the parked waiter")
+	done := applyWaitingWithContext(t, ctx, f, root)
 	cancel()
 	awaitSignal(t, done, "the canceled waiter")
 	require.True(t, pending.Contains(root))
@@ -556,7 +661,9 @@ func TestApplyPendingEnvelopeHoldsThePerRootGate(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		f.applyPendingEnvelope(t.Context(), root, false)
+		if _, _, _, err := f.applyPendingEnvelope(t.Context(), root, false); err != nil {
+			t.Errorf("applying pending envelope: %v", err)
+		}
 		close(done)
 	}()
 	require.Eventually(t, func() bool {

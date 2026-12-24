@@ -288,5 +288,7 @@ func (d *peerdas) sideBranchBlock(tx kv.Tx, root common.Hash) (*backfillColumnBl
 		return nil, err
 	}
 	entry.signature = header.Signature
+	// Unlike a privately decoded canonical body, this block belongs to fork choice.
+	entry.commitments = entry.commitments.CopyWithoutRoots()
 	return entry, nil
 }

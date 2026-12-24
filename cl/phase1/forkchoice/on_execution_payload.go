@@ -49,8 +49,8 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 )
 
-// ErrPayloadValidationInterrupted marks a NewPayload that ended with its context, waiting for
-// admission or inside the EL call, instead of with an EL verdict.
+// ErrPayloadValidationInterrupted means the context ended while waiting for
+// envelope or NewPayload admission, or during the EL call, without a verdict.
 var ErrPayloadValidationInterrupted = errors.New("payload validation interrupted")
 
 // ErrExecutionPayloadEnvelopeIndicesPending reports a persisted envelope whose database indices are queued for retry.
@@ -1120,6 +1120,19 @@ func (f *ForkChoiceStore) payloadValidatedLocked(blockRoot, executionBlockHash c
 	return false
 }
 
+func (f *ForkChoiceStore) deferEnvelopeApplyLocked(signed *cltypes.SignedExecutionPayloadEnvelope, err error, enqueue func(common.Hash, *cltypes.SignedExecutionPayloadEnvelope) bool) (bool, error) {
+	root := signed.Message.BeaconBlockRoot
+	if f.IsEnvelopeRejected(root) {
+		return false, ErrInvalidExecutionPayloadEnvelope
+	}
+	if f.forkGraph.HasEnvelope(root) {
+		return false, nil
+	}
+	enqueue(root, signed)
+	f.emitters.WakePendingEnvelopeRetry()
+	return false, err
+}
+
 // Another import can store the envelope while NewPayload runs without the fork-choice lock.
 // A terminal verdict still applies to that payload. A (false, nil) result leaves an optimistic
 // reply for the caller to record after it checks that the block is still retained.
@@ -1196,17 +1209,23 @@ func (f *ForkChoiceStore) applyEnvelope(
 		return false, fmt.Errorf("%w: signed envelope has nil message", ErrInvalidExecutionPayloadEnvelope)
 	}
 
-	// Retries claimed before selecting their copy. Persistence-only imports
-	// never reach NewPayload and can finish while validation yields f.mu.
+	// Claim before replay to avoid repeating work for a duplicate. If the wait
+	// fails, still authenticate and check columns before parking the copy.
+	root := signedEnvelope.Message.BeaconBlockRoot
+	stored := signedEnvelope.Message.Payload != nil && f.forkGraph.HasEnvelope(root)
+	var admissionErr error
 	if validatePayload && missingMode == queueMissingEnvelope {
-		token, err := f.claimEnvelopeApply(ctx, signedEnvelope.Message.BeaconBlockRoot)
-		if err != nil {
-			return false, err
+		if stored {
+			return false, nil
 		}
-		defer f.envelopeApplyAdmissions.Finish(token, false)
+		token, err := f.claimEnvelopeApply(ctx, root)
+		if err == nil {
+			defer f.envelopeApplyAdmissions.Finish(token, false)
+		}
+		admissionErr = err
 	}
 
-	if signedEnvelope.Message.Payload != nil && !f.forkGraph.HasEnvelope(signedEnvelope.Message.BeaconBlockRoot) {
+	if signedEnvelope.Message.Payload != nil && !stored {
 		// Warm the payload root caches outside f.mu.
 		_, _ = signedEnvelope.Message.Payload.HashSSZ()
 	}
@@ -1232,7 +1251,7 @@ func (f *ForkChoiceStore) applyEnvelope(
 	releaseValidation()
 	defer f.mu.Unlock()
 
-	return f.applyEnvelopeCoordinated(ctx, signedEnvelope, checkBlobData, validatePayload, commitmentsValidated, missingMode, receivedAt, replayedState, verifiedOffLock)
+	return f.applyEnvelopeCoordinated(ctx, signedEnvelope, checkBlobData, validatePayload, commitmentsValidated, missingMode, receivedAt, replayedState, verifiedOffLock, admissionErr)
 }
 
 func (f *ForkChoiceStore) replayAndVerifyEnvelopeOffLock(
@@ -1515,16 +1534,14 @@ func (f *ForkChoiceStore) ForgetExecutionPayloadEnvelopeForGossip(beaconBlockRoo
 	f.envelopeGossipAdmissions.ForgetSeen(beaconBlockRoot, builderIndex)
 }
 
-// claimEnvelopeApply serializes imports by root, regardless of the advertised builder.
-// A gossip publisher already holds its own admission. Apply claims never mark a root
-// seen, so a waiter can retry after an interrupted import. Claim before taking f.mu.
+// Import ownership is per root. Gossip has a separate (root, builder) claim
+// and is the only path that marks an envelope seen.
 func (f *ForkChoiceStore) claimEnvelopeApply(ctx context.Context, root common.Hash) (ExecutionPayloadEnvelopeAdmissionToken, error) {
-	// A new import with an expired budget can still authenticate and park the
-	// envelope on EL interruption, but must never wait for another import.
-	if ctx.Err() != nil {
-		return f.envelopeApplyAdmissions.TryClaim(root, 0)
+	token, err := f.envelopeApplyAdmissions.Claim(ctx, root, 0)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("%w: %w", ErrPayloadValidationInterrupted, err)
 	}
-	return f.envelopeApplyAdmissions.Claim(ctx, root, 0)
+	return token, err
 }
 
 func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData bool) error {
@@ -1533,7 +1550,7 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 	}
 
 	root := signedEnvelope.Message.BeaconBlockRoot
-	token, err := f.envelopeApplyAdmissions.Claim(ctx, root, 0)
+	token, err := f.claimEnvelopeApply(ctx, root)
 	if err != nil {
 		return err
 	}
@@ -1660,6 +1677,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	receivedAt time.Time,
 	replayedState *state.CachingBeaconState,
 	verifiedOffLock bool,
+	admissionErr error,
 ) (bool, error) {
 	if signedEnvelope.Message == nil {
 		log.Warn("[applyEnvelopeCoordinated] received signed envelope with nil message")
@@ -1763,6 +1781,10 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 			}
 			return false, err
 		}
+	}
+
+	if admissionErr != nil {
+		return f.deferEnvelopeApplyLocked(signedEnvelope, admissionErr, f.pendingEnvelopes.Add)
 	}
 
 	// Validate payload with EL
@@ -2350,23 +2372,27 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelope(ctx context.Context, signe
 		return false, fmt.Errorf("%w: signed envelope has nil message", ErrInvalidExecutionPayloadEnvelope)
 	}
 
-	// A retry already holds the claim acquired before selecting the parked copy.
+	var admissionErr error
 	if missingMode == queueMissingEnvelope {
-		token, err := f.claimEnvelopeApply(ctx, signedEnvelope.Message.BeaconBlockRoot)
-		if err != nil {
-			return false, err
+		root := signedEnvelope.Message.BeaconBlockRoot
+		if f.forkGraph.HasEnvelope(root) {
+			return false, nil
 		}
-		defer f.envelopeApplyAdmissions.Finish(token, false)
+		token, err := f.claimEnvelopeApply(ctx, root)
+		if err == nil {
+			defer f.envelopeApplyAdmissions.Finish(token, false)
+		}
+		admissionErr = err
 	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.applyLocalSelfBuildEnvelopeCoordinated(ctx, signedEnvelope, missingMode)
+	return f.applyLocalSelfBuildEnvelopeCoordinated(ctx, signedEnvelope, missingMode, admissionErr)
 }
 
 // applyLocalSelfBuildEnvelopeCoordinated starts with f.mu held and releases it during payload validation.
-func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode) (bool, error) {
+func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode, admissionErr error) (bool, error) {
 	if signedEnvelope.Message == nil {
 		return false, errors.New("signed envelope has nil message")
 	}
@@ -2410,12 +2436,18 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 		return false, fmt.Errorf("%w: applyLocalSelfBuildEnvelopeCoordinated: failed to verify execution payload: %w", ErrInvalidExecutionPayloadEnvelope, err)
 	}
 
-	// Validate payload with EL (NewPayload).
 	if f.engine != nil {
 		block, err = f.validateEnvelopeBlobHashesLocked(signedEnvelope, block)
 		if err != nil {
 			return false, err
 		}
+	}
+	if admissionErr != nil {
+		return f.deferEnvelopeApplyLocked(signedEnvelope, admissionErr, f.pendingLocalSelfBuildEnvelopes.Add)
+	}
+
+	// Validate payload with EL (NewPayload).
+	if f.engine != nil {
 		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot))
 		validationApplied, err := f.applyTerminalPayloadValidationResultLocked(
 			payloadStatus, validationErr, signedEnvelope, block,

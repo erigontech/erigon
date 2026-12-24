@@ -1316,23 +1316,46 @@ func TestPostEnvelopeContentsConsensusModesPublishEnvelopeLast(t *testing.T) {
 	}
 }
 
-func TestPostEnvelopeContentsBusyAdmissionRemainsRetryable(t *testing.T) {
-	t.Run("before consensus validation", func(t *testing.T) {
-		f := newEnvelopeContentsFixture(t, 0, 2)
-		f.forkchoice.ValidateExecutionPayloadEnvelopeForConsensusErr = forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy
-		response := f.postAllBlobs(false, "?broadcast_validation=consensus")
-		require.Equal(t, http.StatusServiceUnavailable, response.Code)
-		require.Equal(t, []contentsEventKind{eventConsensusValidation}, f.phases())
-		f.requireClaimReleased()
-	})
-	for _, mode := range []string{"gossip", "consensus"} {
-		t.Run("during import after "+mode+" validation", func(t *testing.T) {
+func TestPostEnvelopeContentsAdmissionRemainsRetryable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"busy", forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy},
+		{"interrupted", fmt.Errorf("%w: %w", forkchoice.ErrPayloadValidationInterrupted, context.DeadlineExceeded)},
+	} {
+		t.Run(tc.name+"/gossip without contents", func(t *testing.T) {
 			f := newEnvelopeContentsFixture(t, 0, 2)
-			f.failImport(forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
-			response := f.postAllBlobs(false, "?broadcast_validation="+mode)
-			require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+			f.expirePendingLocal()
+			f.failImport(tc.err)
+			response := f.postAllBlobs(true, "?broadcast_validation=gossip")
+			require.Equal(t, http.StatusServiceUnavailable, response.Code)
+			require.Empty(t, f.eventsOf(eventEnvelopePublish))
+			f.requireClaimReleased()
+
+			f.storeCustodyColumns()
+			response = f.postAllBlobs(true, "?broadcast_validation=gossip")
+			require.Equal(t, http.StatusAccepted, response.Code)
+			require.Len(t, f.eventsOf(eventEnvelopePublish), 1)
 			f.requireClaimReleased()
 		})
+		t.Run(tc.name+"/before consensus validation", func(t *testing.T) {
+			f := newEnvelopeContentsFixture(t, 0, 2)
+			f.forkchoice.ValidateExecutionPayloadEnvelopeForConsensusErr = tc.err
+			response := f.postAllBlobs(false, "?broadcast_validation=consensus")
+			require.Equal(t, http.StatusServiceUnavailable, response.Code)
+			require.Equal(t, []contentsEventKind{eventConsensusValidation}, f.phases())
+			f.requireClaimReleased()
+		})
+		for _, mode := range []string{"gossip", "consensus", "consensus_and_equivocation"} {
+			t.Run(tc.name+"/during import after "+mode+" validation", func(t *testing.T) {
+				f := newEnvelopeContentsFixture(t, 0, 2)
+				f.failImport(tc.err)
+				response := f.postAllBlobs(false, "?broadcast_validation="+mode)
+				require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+				f.requireClaimReleased()
+			})
+		}
 	}
 }
 

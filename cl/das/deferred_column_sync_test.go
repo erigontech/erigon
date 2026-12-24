@@ -805,32 +805,45 @@ func (f finalizedEmptyForkChoice) IsFinalizedPayloadEmpty(root common.Hash, slot
 }
 
 func TestSyncColumnDataWorkerDropsFinalizedEmptyBeforeScanning(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cfg := clparams.MainnetBeaconConfig
-		cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0
-		cfg.InitializeForkSchedule()
-		ctrl := gomock.NewController(t)
-		clock := eth_clock.NewMockEthereumClock(ctrl)
-		clock.EXPECT().GetCurrentSlot().Return(uint64(100)).AnyTimes()
-		clock.EXPECT().GetSlotTime(uint64(1)).Return(time.Now())
-		block := gloasBlockWithBlobs(t, 1)
-		block.Signature[0] = 42
-		root, err := block.BlockHashSSZ()
-		require.NoError(t, err)
-		d := &peerdas{
-			beaconConfig: &cfg, ethClock: clock, caplinConfig: &clparams.CaplinConfig{},
-			columnStorage: blob_storage_mock_services.NewMockDataColumnStorage(ctrl),
-			forkChoice:    finalizedEmptyForkChoice{root: root, slot: 1},
-		}
-		require.NoError(t, d.SyncColumnDataLater(block))
-		entry := d.blocksToCheckSync.entries[root]
-		require.IsType(t, &columnSyncBlock{}, entry.block)
-		require.Equal(t, block.BlockSignature(), entry.block.BlockSignature())
-		require.NotSame(t, block.GetBlobKzgCommitments(), entry.block.GetBlobKzgCommitments())
-		require.Equal(t, 1, entry.block.GetBlobKzgCommitments().Len())
-		go d.syncColumnDataWorker(t.Context())
-		require.Eventually(t, func() bool {
-			return !queued(&d.blocksToCheckSync, root)
-		}, 5*time.Second, 10*time.Millisecond)
-	})
+	for _, peers := range []uint64{0, 1} {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0
+			cfg.InitializeForkSchedule()
+			ctrl := gomock.NewController(t)
+			clock := eth_clock.NewMockEthereumClock(ctrl)
+			clock.EXPECT().GetCurrentSlot().Return(uint64(100)).AnyTimes()
+			clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+			clock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.DenebVersion).AnyTimes()
+			clock.EXPECT().GetSlotTime(uint64(1)).Return(time.Now())
+			block := gloasBlockWithBlobs(t, 1)
+			block.Signature[0] = 42
+			root, err := block.BlockHashSSZ()
+			require.NoError(t, err)
+			d := &peerdas{
+				beaconConfig: &cfg, ethClock: clock, caplinConfig: &clparams.CaplinConfig{},
+				rpc:           rpc.NewBeaconRpcP2P(t.Context(), &peerCountSentinel{active: peers}, &cfg, clock),
+				columnStorage: blob_storage_mock_services.NewMockDataColumnStorage(ctrl),
+				forkChoice:    finalizedEmptyForkChoice{root: root, slot: 1},
+			}
+			require.NoError(t, d.SyncColumnDataLater(block))
+			entry := d.blocksToCheckSync.entries[root]
+			require.IsType(t, &columnSyncBlock{}, entry.block)
+			require.Equal(t, block.BlockSignature(), entry.block.BlockSignature())
+			require.NotSame(t, block.GetBlobKzgCommitments(), entry.block.GetBlobKzgCommitments())
+			require.Equal(t, 1, entry.block.GetBlobKzgCommitments().Len())
+			go d.syncColumnDataWorker(t.Context())
+			require.Eventually(t, func() bool {
+				return !queued(&d.blocksToCheckSync, root)
+			}, 5*time.Second, 10*time.Millisecond)
+			if peers == 0 {
+				// Backfill has independent evidence of a stored envelope.
+				backfill := &backfillColumnBlock{newColumnSyncBlock(block, 1, root)}
+				d.blocksToCheckSync.add(root, backfill, time.Now())
+				time.Sleep(2 * d.deferredColumnSyncTick())
+				synctest.Wait()
+				require.True(t, queued(&d.blocksToCheckSync, root))
+			}
+		})
+	}
 }
