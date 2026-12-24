@@ -23,12 +23,15 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 	dbcfg "github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 // seedTxNums writes TxNums entries [blockFrom, blockTo] each mapping
@@ -74,26 +77,24 @@ func TestVerifyPostUnwindDBImage_CleanState(t *testing.T) {
 	// by the verifier (see provider_unwind_db_reset.go for the
 	// preservation rule); seed a past-toBlock row there to confirm it
 	// does not trip the verifier.
-	for _, table := range []string{kv.Headers, kv.BlockBody, kv.Senders} {
+	for _, table := range []string{kv.Headers, kv.Senders} {
 		seedBlockTableEntry(t, tx, table, toBlock-100, 0x11)
 		seedBlockTableEntry(t, tx, table, toBlock, 0x22)
 	}
 	seedBlockTableEntry(t, tx, kv.HeaderTD, toBlock+5, 0x77)
 
-	// kv.EthTx: keys are 8-byte uint64 txnIDs. Two entries at and
-	// below lastTxNum.
-	for _, txnID := range []uint64{lastTxNum - 1, lastTxNum} {
-		var k [8]byte
-		binary.BigEndian.PutUint64(k[:], txnID)
-		require.NoError(t, tx.Put(kv.EthTx, k[:], []byte{0xcd}))
-	}
+	// The bodies say which identifiers are live, so they have to be
+	// decodable: the verifier takes its kv.EthTx bound from them.
+	seedBody(t, tx, toBlock-100, 0x11, lastTxNum-3, 2)
+	seedBody(t, tx, toBlock, 0x22, lastTxNum-1, 2)
+	seedEthTxRange(t, tx, lastTxNum-3, 4)
 
 	// Stage progress: all at toBlock.
 	for _, s := range []stages.SyncStage{stages.Headers, stages.BlockHashes, stages.Bodies, stages.Senders, stages.Execution, stages.TxLookup, stages.Finish} {
 		require.NoError(t, stages.SaveStageProgress(tx, s, toBlock))
 	}
 
-	require.NoError(t, verifyPostUnwindDBImage(ctx, tx, toBlock, lastTxNum))
+	require.NoError(t, verifyPostUnwindDBImage(ctx, tx, toBlock))
 }
 
 func TestVerifyPostUnwindDBImage_TxNumsLastWrong(t *testing.T) {
@@ -109,7 +110,7 @@ func TestVerifyPostUnwindDBImage_TxNumsLastWrong(t *testing.T) {
 	// TxNums.Last returns toBlock+1 — wipe didn't truncate cleanly.
 	require.NoError(t, rawdbv3.TxNums.Append(tx, toBlock+1, lastTxNum+10))
 
-	err = verifyPostUnwindDBImage(ctx, tx, toBlock, lastTxNum)
+	err = verifyPostUnwindDBImage(ctx, tx, toBlock)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "TxNums.Last=")
 }
@@ -129,7 +130,7 @@ func TestVerifyPostUnwindDBImage_HeadersOrphan(t *testing.T) {
 	// kv.Headers has an entry at toBlock+5 — wipe missed it.
 	seedBlockTableEntry(t, tx, kv.Headers, toBlock+5, 0x33)
 
-	err = verifyPostUnwindDBImage(ctx, tx, toBlock, lastTxNum)
+	err = verifyPostUnwindDBImage(ctx, tx, toBlock)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), kv.Headers)
 	require.Contains(t, err.Error(), "last blockNum=")
@@ -147,12 +148,14 @@ func TestVerifyPostUnwindDBImage_EthTxOrphan(t *testing.T) {
 	const lastTxNum = uint64(103_848_485)
 	require.NoError(t, rawdbv3.TxNums.Append(tx, toBlock, lastTxNum))
 
-	// EthTx has a txnID past lastTxNum — wipe missed it.
+	// A row above every surviving body's span — the sweep didn't finish.
+	seedBody(t, tx, toBlock, 0x22, lastTxNum+1, 2)
+	seedEthTxRange(t, tx, lastTxNum+1, 2)
 	var k [8]byte
 	binary.BigEndian.PutUint64(k[:], lastTxNum+100)
 	require.NoError(t, tx.Put(kv.EthTx, k[:], []byte{0xab}))
 
-	err = verifyPostUnwindDBImage(ctx, tx, toBlock, lastTxNum)
+	err = verifyPostUnwindDBImage(ctx, tx, toBlock)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "EthTx last txnID=")
 }
@@ -172,7 +175,7 @@ func TestVerifyPostUnwindDBImage_StagePastToBlock(t *testing.T) {
 	// Execution stage progress is at toBlock+50 — stage wasn't reset.
 	require.NoError(t, stages.SaveStageProgress(tx, stages.Execution, toBlock+50))
 
-	err = verifyPostUnwindDBImage(ctx, tx, toBlock, lastTxNum)
+	err = verifyPostUnwindDBImage(ctx, tx, toBlock)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "stage Execution progress=")
 }
@@ -189,12 +192,84 @@ func TestVerifyPostUnwindDBImage_MultipleFailuresCombined(t *testing.T) {
 	const lastTxNum = uint64(103_848_485)
 	// Multiple violations — verifier should surface all in one error.
 	require.NoError(t, rawdbv3.TxNums.Append(tx, toBlock+1, lastTxNum+10))
-	seedBlockTableEntry(t, tx, kv.BlockBody, toBlock+5, 0x44)
+	seedBody(t, tx, toBlock+5, 0x44, lastTxNum+1, 2)
 	require.NoError(t, stages.SaveStageProgress(tx, stages.Finish, toBlock+50))
 
-	err = verifyPostUnwindDBImage(ctx, tx, toBlock, lastTxNum)
+	err = verifyPostUnwindDBImage(ctx, tx, toBlock)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "TxNums.Last=")
 	require.Contains(t, err.Error(), kv.BlockBody)
 	require.Contains(t, err.Error(), "stage Finish progress=")
+}
+
+// seedBody writes a decodable body at (blockNum, hash) holding the identifier
+// span [base, base+txCount-1]. Helper for the post-unwind verifier tests, which
+// need the bodies to say which identifiers are live.
+func seedBody(t *testing.T, tx kv.RwTx, blockNum uint64, hashFirstByte byte, base uint64, txCount uint32) {
+	t.Helper()
+	var hash common.Hash
+	hash[0] = hashFirstByte
+	require.NoError(t, rawdb.WriteBodyForStorage(tx, hash, blockNum, &types.BodyForStorage{
+		BaseTxnID: types.BaseTxnID(base),
+		TxCount:   txCount,
+	}))
+}
+
+// seedEthTxRange writes the rows a body of that span owns.
+func seedEthTxRange(t *testing.T, tx kv.RwTx, base uint64, txCount uint32) {
+	t.Helper()
+	for id := base; id < base+uint64(txCount); id++ {
+		var k [8]byte
+		binary.BigEndian.PutUint64(k[:], id)
+		require.NoError(t, tx.Put(kv.EthTx, k[:], []byte{0xcd}))
+	}
+	require.NoError(t, tx.ResetSequence(kv.EthTx, base+uint64(txCount)))
+}
+
+// A surviving body keeps the span it was handed, and that span can end above
+// the canonical count — the gap between the two counters is the span of every
+// body the chain has stopped counting, so it widens with each unwind. Bounding
+// kv.EthTx by the count condemns rows a live body owns.
+func TestVerifyPostUnwindDBImage_SurvivingBodyHoldsIdentifiersAboveTheCount(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	const toBlock = uint64(2_910_208)
+	const lastTxNum = uint64(103_848_485)
+	require.NoError(t, rawdbv3.TxNums.Append(tx, toBlock, lastTxNum))
+
+	const base = lastTxNum + 1
+	const txCount = uint32(6)
+	seedBody(t, tx, toBlock, 0x22, base, txCount)
+	seedEthTxRange(t, tx, base, txCount)
+
+	require.NoError(t, verifyPostUnwindDBImage(ctx, tx, toBlock))
+}
+
+// A sequence below the top of a live span hands the next block identifiers a
+// body already owns, so the rollback has to be refused even though every row
+// in the table belongs to someone.
+func TestVerifyPostUnwindDBImage_SequenceBelowALiveSpan(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	const toBlock = uint64(2_910_208)
+	const lastTxNum = uint64(103_848_485)
+	require.NoError(t, rawdbv3.TxNums.Append(tx, toBlock, lastTxNum))
+
+	seedBody(t, tx, toBlock, 0x22, lastTxNum+1, 2)
+	seedEthTxRange(t, tx, lastTxNum+1, 2)
+	require.NoError(t, tx.ResetSequence(kv.EthTx, lastTxNum+1))
+
+	err = verifyPostUnwindDBImage(ctx, tx, toBlock)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "EthTx sequence=")
 }

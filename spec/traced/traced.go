@@ -827,6 +827,29 @@ var RawdbAppendCanonicalTxNums = Translation{
 	},
 }
 
+// RawdbFirstFreeTxnID is the recorded translation of 3 rules into
+// db/rawdb/accessors_chain.go, FirstFreeTxnID.
+//
+// Rules carried:
+//   - Coordinates.a_head_bound_falls_under_a_later_survivor, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.freeAbove, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.the_surviving_bound_clears_every_span, in spec/lean/Storage/Coordinates.lean
+//
+// The code is [github.com/erigontech/erigon/db/rawdb.FirstFreeTxnID].
+//
+// Code hash 2281db0448a72ed9; a test runs it.
+var RawdbFirstFreeTxnID = Translation{
+	File:     "db/rawdb/accessors_chain.go",
+	Decl:     "FirstFreeTxnID",
+	Hash:     "2281db0448a72ed9",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_head_bound_falls_under_a_later_survivor,
+		Coordinates_freeAbove,
+		Coordinates_the_surviving_bound_clears_every_span,
+	},
+}
+
 // RawdbForEachStoredTxn is the recorded translation of 2 rules into
 // db/rawdb/accessors_chain.go, ForEachStoredTxn.
 //
@@ -861,11 +884,11 @@ var RawdbForEachStoredTxn = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/rawdb.TruncateEthTxToSurvivingBodies].
 //
-// Code hash 0f1875e6ea20c5a1; a test runs it.
+// Code hash 603c6a38c492213e; a test runs it.
 var RawdbTruncateEthTxToSurvivingBodies = Translation{
 	File:     "db/rawdb/accessors_chain.go",
 	Decl:     "TruncateEthTxToSurvivingBodies",
-	Hash:     "0f1875e6ea20c5a1",
+	Hash:     "603c6a38c492213e",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_dense_bound_is_short_by_the_orphaned_span,
@@ -4108,6 +4131,28 @@ var StorageUnwindDecision = Translation{
 		Lookup_the_refusal_is_recorded_before_the_files_go,
 		Lookup_the_refusal_is_recorded_before_the_offer_comes_off,
 		Lookup_writing_stops_before_the_files_go,
+	},
+}
+
+// StorageVerifyPostUnwindDBImage is the recorded translation of 3 rules
+// into node/components/storage/provider_unwind_verify.go,
+// verifyPostUnwindDBImage.
+//
+// Rules carried:
+//   - Coordinates.a_head_bound_falls_under_a_later_survivor, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.freeAbove, in spec/lean/Storage/Coordinates.lean
+//   - Coordinates.the_surviving_bound_clears_every_span, in spec/lean/Storage/Coordinates.lean
+//
+// Code hash 88f4f7c7764a166e; a test runs it.
+var StorageVerifyPostUnwindDBImage = Translation{
+	File:     "node/components/storage/provider_unwind_verify.go",
+	Decl:     "verifyPostUnwindDBImage",
+	Hash:     "88f4f7c7764a166e",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Coordinates_a_head_bound_falls_under_a_later_survivor,
+		Coordinates_freeAbove,
+		Coordinates_the_surviving_bound_clears_every_span,
 	},
 }
 

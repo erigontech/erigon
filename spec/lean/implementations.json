@@ -385,6 +385,17 @@
   },
   {
     "file": "db/rawdb/accessors_chain.go",
+    "decl": "FirstFreeTxnID",
+    "rules": [
+      "Coordinates.a_head_bound_falls_under_a_later_survivor",
+      "Coordinates.freeAbove",
+      "Coordinates.the_surviving_bound_clears_every_span"
+    ],
+    "hash": "2281db0448a72ed9",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/rawdb/accessors_chain.go",
     "decl": "ForEachStoredTxn",
     "rules": [
       "Coordinates.assignedTo",
@@ -404,7 +415,7 @@
       "Coordinates.freeAbove",
       "Coordinates.the_surviving_bound_clears_every_span"
     ],
-    "hash": "0f1875e6ea20c5a1",
+    "hash": "603c6a38c492213e",
     "evidence": "exercised"
   },
   {
@@ -2015,6 +2026,17 @@
     ],
     "hash": "d031c75c65750340",
     "evidence": "unmeasured"
+  },
+  {
+    "file": "node/components/storage/provider_unwind_verify.go",
+    "decl": "verifyPostUnwindDBImage",
+    "rules": [
+      "Coordinates.a_head_bound_falls_under_a_later_survivor",
+      "Coordinates.freeAbove",
+      "Coordinates.the_surviving_bound_clears_every_span"
+    ],
+    "hash": "88f4f7c7764a166e",
+    "evidence": "exercised"
   },
   {
     "file": "node/components/storage/snapshot/attestation.go",

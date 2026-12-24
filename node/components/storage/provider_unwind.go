@@ -195,7 +195,7 @@ func (p *Provider) unwindFinalize(ctx context.Context, tx kv.TemporalRwTx, toBlo
 	//    mode-B back via the caller's AbortUnwind, which is far better
 	//    than leaving a half-unwound DB that surfaces hours later as
 	//    a wrong-block-data or wrong-state-root error.
-	if err := verifyPostUnwindDBImage(ctx, tx, toBlock, lastTxNum); err != nil {
+	if err := verifyPostUnwindDBImage(ctx, tx, toBlock); err != nil {
 		return fmt.Errorf("storage.Provider.Unwind: %w", err)
 	}
 

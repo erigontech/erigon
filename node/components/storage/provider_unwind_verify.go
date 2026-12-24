@@ -23,6 +23,7 @@ import (
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 )
 
@@ -47,7 +48,11 @@ import (
 //     Caplin's BlockCollector reads them as parent.TD on the next
 //     forward block. See provider_unwind_db_reset.go for the
 //     matching design rule.
-//   - kv.EthTx: no entry whose key encodes a txnID > lastTxNum.
+//   - kv.EthTx: no entry above the spans the surviving bodies hold,
+//     and a sequence that does not sit below the top of any of them.
+//     The bound comes from the bodies, never from the canonical
+//     count: the two differ by the span of every body the chain has
+//     stopped counting.
 //   - Stage progress for Execution / Headers / BlockHashes / Bodies /
 //     Senders / TxLookup / Finish: all ≤ toBlock. (Forward-leaning
 //     stages — OtterSync, CustomTrace, WitnessProcessing — can
@@ -69,7 +74,7 @@ import (
 // Returns a single error that names every check that failed (joined),
 // so the caller sees the full picture rather than fixing one and
 // re-running to surface the next.
-func verifyPostUnwindDBImage(ctx context.Context, tx kv.Tx, toBlock, lastTxNum uint64) error {
+func verifyPostUnwindDBImage(ctx context.Context, tx kv.Tx, toBlock uint64) error {
 	var failures []string
 
 	if blk, _, err := rawdbv3.TxNums.Last(tx); err != nil {
@@ -91,10 +96,19 @@ func verifyPostUnwindDBImage(ctx context.Context, tx kv.Tx, toBlock, lastTxNum u
 		}
 	}
 
-	if tid, ok, err := lastUint64KeyInTable(tx, kv.EthTx); err != nil {
-		failures = append(failures, fmt.Sprintf("EthTx last-key: %v", err))
-	} else if ok && tid > lastTxNum {
-		failures = append(failures, fmt.Sprintf("EthTx last txnID=%d > lastTxNum=%d", tid, lastTxNum))
+	if free, err := rawdb.FirstFreeTxnID(ctx, tx); err != nil {
+		failures = append(failures, fmt.Sprintf("EthTx bound: %v", err))
+	} else {
+		if tid, ok, err := lastUint64KeyInTable(tx, kv.EthTx); err != nil {
+			failures = append(failures, fmt.Sprintf("EthTx last-key: %v", err))
+		} else if ok && tid >= free {
+			failures = append(failures, fmt.Sprintf("EthTx last txnID=%d, no surviving body holds it (first free=%d)", tid, free))
+		}
+		if seq, err := tx.ReadSequence(kv.EthTx); err != nil {
+			failures = append(failures, fmt.Sprintf("EthTx sequence: %v", err))
+		} else if seq < free {
+			failures = append(failures, fmt.Sprintf("EthTx sequence=%d is below the top of a live span (first free=%d)", seq, free))
+		}
 	}
 
 	stagesToCheck := []stages.SyncStage{
@@ -120,7 +134,7 @@ func verifyPostUnwindDBImage(ctx context.Context, tx kv.Tx, toBlock, lastTxNum u
 	if len(failures) == 0 {
 		return nil
 	}
-	return fmt.Errorf("post-unwind DB image inconsistent with toBlock=%d lastTxNum=%d: %v", toBlock, lastTxNum, failures)
+	return fmt.Errorf("post-unwind DB image inconsistent with toBlock=%d: %v", toBlock, failures)
 }
 
 // lastBlockNumInBlockTable returns the blockNum of the last key in a

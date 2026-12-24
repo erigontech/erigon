@@ -36,7 +36,10 @@ var _ = traced.Availability_Supply
 var _ = traced.Availability_an_unread_catalogue_faults_rather_than_rejects
 var _ = traced.Availability_an_unread_catalogue_is_not_an_empty_one
 var _ = traced.Availability_supplyAnswer
+var _ = traced.Coordinates_a_head_bound_falls_under_a_later_survivor
+var _ = traced.Coordinates_freeAbove
 var _ = traced.Coordinates_presence_does_not_bound_a_range
+var _ = traced.Coordinates_the_surviving_bound_clears_every_span
 var _ = traced.Lookup_Acquire
 var _ = traced.Lookup_Core
 var _ = traced.Lookup_Cost
@@ -202,6 +205,9 @@ var _ = stateHistoryResidency
 
 // Coordinates.presence_does_not_bound_a_range, Lookup.Near, Lookup.Obtainable, Lookup.a_constant_refusal_denies_an_offered_coordinate, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.obtainability_is_what_acquisition_answers, Lookup.obtainableFromOffer, Lookup.obtainableNever, Lookup.refusing_everything_requires_an_empty_offer, Lookup.the_first_record_is_not_the_coverage_start
 var _ = unwindConditions
+
+// Coordinates.a_head_bound_falls_under_a_later_survivor, Coordinates.freeAbove, Coordinates.the_surviving_bound_clears_every_span
+var _ = verifyPostUnwindDBImage
 
 // Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
 var _ = walkDomainHistoryStart

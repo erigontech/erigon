@@ -1147,6 +1147,25 @@ func TruncateCanonicalChain(db kv.RwTx, from uint64) error {
 // does NOT change sequences of kv.EthTx - whoever removes the blocks owns the
 // anchor, because only they know where the surviving chain ends
 // doesn't delete Receipts, Senders, Canonical markers, TotalDifficulty
+// FirstFreeTxnID returns the first identifier no body in the db holds: one past
+// the top of the highest span any of them carries. It is the only bound on
+// kv.EthTx that holds whatever the canonical chain now counts, since a span
+// follows the order its body was written and not its height.
+func FirstFreeTxnID(ctx context.Context, tx kv.Tx) (uint64, error) {
+	var free uint64
+	err := tx.ForEach(kv.BlockBody, nil, func(_, v []byte) error {
+		var b types.BodyOnlyTxn
+		if err := b.DecodeRLPBytes(v); err != nil {
+			return err
+		}
+		if end := b.BaseTxnID.LastSystemTx(b.TxCount) + 1; end > free {
+			free = end
+		}
+		return ctx.Err()
+	})
+	return free, err
+}
+
 // TruncateEthTxToSurvivingBodies removes every kv.EthTx row above the spans the
 // remaining bodies hold and puts the table's sequence on the first identifier
 // none of them uses. Call it once the blocks above the new head are gone.
@@ -1158,17 +1177,8 @@ func TruncateCanonicalChain(db kv.RwTx, from uint64) error {
 // the head's. Bounding by the head would drop that body's rows and then hand
 // the same identifiers to the next block written.
 func TruncateEthTxToSurvivingBodies(ctx context.Context, tx kv.RwTx) error {
-	var free uint64
-	if err := tx.ForEach(kv.BlockBody, nil, func(_, v []byte) error {
-		var b types.BodyOnlyTxn
-		if err := b.DecodeRLPBytes(v); err != nil {
-			return err
-		}
-		if end := b.BaseTxnID.LastSystemTx(b.TxCount) + 1; end > free {
-			free = end
-		}
-		return ctx.Err()
-	}); err != nil {
+	free, err := FirstFreeTxnID(ctx, tx)
+	if err != nil {
 		return err
 	}
 
