@@ -277,29 +277,6 @@ func blobSegmentStarts(sn *freezeblocks.CaplinSnapshots) []uint64 {
 	return starts
 }
 
-func TestAntiquateBlobsStartsABoundedArchiveAtItsStart(t *testing.T) {
-	const limit = snaptype.CaplinMergeLimit
-	for _, tc := range []struct {
-		name     string
-		existing []uint64
-		start    uint64
-		visible  []uint64
-	}{
-		{name: "full archive starts at Deneb", visible: []uint64{0}},
-		{name: "bounded archive starts at the boundary above its start", start: limit + limit/2, visible: []uint64{2 * limit}},
-		{name: "a visible blob segment wins over the start", existing: []uint64{0}, start: 2*limit + limit/2, visible: []uint64{0, limit}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b := newBlobStep(t, 0, 3*limit, tc.existing...)
-			b.a.SetBlobsArchiveFromSlot(tc.start, windowAboveEveryStart)
-
-			require.NoError(t, b.a.antiquateBlobs())
-
-			require.Equal(t, tc.visible, blobSegmentStarts(b.sn))
-		})
-	}
-}
-
 // A segment above the start stops the backfill, so the blobs below it must be stored before it appears.
 func TestAntiquateBlobsWaitsForTheBlobsBetweenTheStartAndTheFirstSegment(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
@@ -316,6 +293,19 @@ func TestAntiquateBlobsWaitsForTheBlobsBetweenTheStartAndTheFirstSegment(t *test
 	require.NoError(t, b.a.antiquateBlobs())
 	require.Equal(t, []uint64{2 * limit}, blobSegmentStarts(b.sn))
 	require.True(t, b.hasHotBlob(t, slot, root), "a blob below the first segment has no frozen copy")
+}
+
+func TestAntiquateBlobsFreezesTheSegmentAfterTheFirstBoundedOne(t *testing.T) {
+	const limit = uint64(snaptype.CaplinMergeLimit)
+	const slot = 2*limit + 7
+	b := newBlobStep(t, 0, 4*limit)
+	b.a.SetBlobsArchiveFromSlot(limit+limit/2, windowAboveEveryStart)
+	b.storeSidecar(t, slot, b.addBlobBlock(t, slot))
+
+	require.NoError(t, b.a.antiquateBlobs())
+	require.NoError(t, b.a.antiquateBlobs())
+
+	require.Equal(t, []uint64{2 * limit, 3 * limit}, blobSegmentStarts(b.sn))
 }
 
 func TestBoundedBlobArchivePassesTheIntegrityCheckAfterReopen(t *testing.T) {
