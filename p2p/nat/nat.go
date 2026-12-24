@@ -102,7 +102,8 @@ func Parse(spec string) (Interface, error) {
 }
 
 const (
-	mapTimeout = 10 * time.Minute
+	mapTimeout       = 10 * time.Minute
+	mapRetryInterval = 30 * time.Second
 
 	minDiscoveryBackoff = time.Minute
 	maxDiscoveryBackoff = time.Hour
@@ -124,11 +125,21 @@ func Map(m Interface, c <-chan struct{}, protocol string, extport, intport int, 
 			logger1.Debug("Couldn't delete port mapping", "err", err)
 		}
 	}()
-	if err := m.AddMapping(protocol, extport, intport, name, mapTimeout); err != nil {
-		logger1.Debug("Couldn't add port mapping", "err", err)
-	} else {
-		logger1.Info("Mapped network port")
+	mapped, retry := false, mapRetryInterval
+	addMapping := func() {
+		if err := m.AddMapping(protocol, extport, intport, name, mapTimeout); err != nil {
+			logger1.Debug("Couldn't add port mapping", "err", err)
+			refresh.Reset(retry)
+			mapped, retry = false, min(2*retry, mapTimeout)
+			return
+		}
+		if !mapped {
+			logger1.Info("Mapped network port")
+		}
+		refresh.Reset(mapTimeout)
+		mapped, retry = true, mapRetryInterval
 	}
+	addMapping()
 	for {
 		select {
 		case _, ok := <-c:
@@ -137,10 +148,7 @@ func Map(m Interface, c <-chan struct{}, protocol string, extport, intport int, 
 			}
 		case <-refresh.C:
 			logger1.Trace("Refreshing port mapping")
-			if err := m.AddMapping(protocol, extport, intport, name, mapTimeout); err != nil {
-				logger1.Debug("Couldn't add port mapping", "err", err)
-			}
-			refresh.Reset(mapTimeout)
+			addMapping()
 		}
 	}
 }
@@ -188,7 +196,7 @@ func UPnP() Interface {
 // address is nil, PMP will attempt to auto-discover the router.
 func PMP(gateway net.IP) Interface {
 	if gateway != nil {
-		return &pmp{gw: gateway, c: natpmp.NewClient(gateway)}
+		return &pmp{gw: gateway, c: natpmp.NewClientWithTimeout(gateway, pmpRequestTimeout)}
 	}
 	return startautodisc("NAT-PMP", discoverPMP)
 }
