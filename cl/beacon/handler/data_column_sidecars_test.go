@@ -58,10 +58,7 @@ func looseColumnPath(slot uint64, root common.Hash, index uint64) string {
 }
 
 func makeTestDataColumnSidecar(slot uint64, index uint64) *cltypes.DataColumnSidecar {
-	sidecar := cltypes.NewDataColumnSidecarWithVersion(clparams.FuluVersion)
-	sidecar.Index = index
-	sidecar.SignedBlockHeader.Header.Slot = slot
-	return sidecar
+	return makeSSZTestColumnSidecar(clparams.FuluVersion, slot, common.Hash{}, index, 0)
 }
 
 func requestDataColumnSidecars(t *testing.T, f blobsTestFixture, blockID, query string) *httptest.ResponseRecorder {

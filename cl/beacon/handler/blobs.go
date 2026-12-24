@@ -224,7 +224,7 @@ func (a *ApiHandler) GetEthV1DebugBeaconDataColumnSidecars(w http.ResponseWriter
 		columnIndices = slices.DeleteFunc(requestedIndices, func(index uint64) bool { return !slices.Contains(savedIndices, index) })
 	}
 	// read the columns
-	dataColumnSidecars := []*cltypes.DataColumnSidecar{}
+	dataColumnSidecars := solid.NewDynamicListSSZ[*cltypes.DataColumnSidecar](int(a.beaconChainCfg.NumberOfColumns))
 	for _, index := range columnIndices {
 		sidecar, err := a.columnStorage.ReadColumnSidecarByColumnIndex(ctx, *slot, blockRoot, int64(index))
 		if err != nil {
@@ -233,7 +233,7 @@ func (a *ApiHandler) GetEthV1DebugBeaconDataColumnSidecars(w http.ResponseWriter
 		if sidecar != nil {
 			sidecar.BlockRoot = blockRoot
 			sidecar.Slot = *slot
-			dataColumnSidecars = append(dataColumnSidecars, sidecar)
+			dataColumnSidecars.Append(sidecar)
 		}
 	}
 

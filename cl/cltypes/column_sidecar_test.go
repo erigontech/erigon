@@ -17,11 +17,14 @@
 package cltypes_test
 
 import (
+	"encoding/binary"
 	"math"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -191,4 +194,72 @@ func TestGloasColumnSidecarsJSONDecodeWithUint64MaxLimit(t *testing.T) {
 		require.NoError(t, partial.PartialColumn.UnmarshalJSON([]byte(`[]`)))
 		require.NoError(t, partial.KzgProofs.UnmarshalJSON([]byte(`[]`)))
 	})
+}
+
+func TestDataColumnSidecarSSZSizeAndDynamicListRoundTrip(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			list := solid.NewDynamicListSSZ[*cltypes.DataColumnSidecar](128)
+			var wantEncoded [][]byte
+			for i, cellCount := range []int{0, 1, 2} {
+				sc := cltypes.NewDataColumnSidecarWithVersion(version)
+				sc.Index = uint64(i * 3)
+				if version >= clparams.GloasVersion {
+					sc.Slot = 2000 + uint64(i)
+					sc.BeaconBlockRoot = [32]byte{byte(i + 1)}
+				} else {
+					sc.SignedBlockHeader.Header.Slot = 1000 + uint64(i)
+				}
+				for c := range cellCount {
+					var cell cltypes.Cell
+					cell[0] = byte(i + 1)
+					cell[1] = byte(c + 1)
+					sc.Column.Append(&cell)
+
+					var proof cltypes.KZGProof
+					proof[0] = byte(i + 0x10)
+					proof[1] = byte(c + 1)
+					sc.KzgProofs.Append(&proof)
+
+					if version < clparams.GloasVersion {
+						var commitment cltypes.KZGCommitment
+						commitment[0] = byte(i + 0x20)
+						commitment[1] = byte(c + 1)
+						sc.KzgCommitments.Append(&commitment)
+					}
+				}
+				enc, err := sc.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, len(enc), sc.EncodingSizeSSZ())
+				wantEncoded = append(wantEncoded, enc)
+				list.Append(sc)
+			}
+
+			buf, err := list.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Equal(t, len(buf), list.EncodingSizeSSZ())
+
+			offset := uint32(len(wantEncoded) * 4)
+			for i, enc := range wantEncoded {
+				from := binary.LittleEndian.Uint32(buf[i*4:])
+				to := uint32(len(buf))
+				if i+1 < len(wantEncoded) {
+					to = binary.LittleEndian.Uint32(buf[(i+1)*4:])
+				}
+				require.Equal(t, offset, from)
+				require.Equal(t, enc, buf[from:to])
+				offset = to
+
+				decoded := cltypes.NewDataColumnSidecarWithVersion(version)
+				schema := []any{&decoded.Index, decoded.Column, decoded.KzgCommitments, decoded.KzgProofs, decoded.SignedBlockHeader, decoded.KzgCommitmentsInclusionProof}
+				if version >= clparams.GloasVersion {
+					schema = []any{&decoded.Index, decoded.Column, decoded.KzgProofs, &decoded.Slot, decoded.BeaconBlockRoot[:]}
+				}
+				require.NoError(t, ssz2.UnmarshalSSZStrict(buf[from:to], int(version), schema...))
+				reEncoded, err := decoded.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, enc, reEncoded)
+			}
+		})
+	}
 }
