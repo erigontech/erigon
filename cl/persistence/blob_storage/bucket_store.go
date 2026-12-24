@@ -243,23 +243,10 @@ func (b *bucketStore) stream(w io.Writer, slot uint64, root common.Hash, idx uin
 // bucket holds a sidecar the first read error is returned, so an unreadable store is not
 // mistaken for an empty one.
 func (b *bucketStore) earliestStoredSlot(lowest func(dir string) (slot uint64, found bool, err error)) (slot uint64, found bool, err error) {
-	entries, err := afero.ReadDir(b.fs, ".")
+	buckets, err := b.buckets()
 	if err != nil {
 		return 0, false, err
 	}
-	buckets := make([]uint64, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		bucket, err := strconv.ParseUint(name, 10, 64)
-		if err != nil || strconv.FormatUint(bucket, 10) != name {
-			continue
-		}
-		buckets = append(buckets, bucket)
-	}
-	slices.Sort(buckets)
 	var firstErr error
 	for _, bucket := range buckets {
 		slot, stored, err := lowest(strconv.FormatUint(bucket, 10))
@@ -277,6 +264,27 @@ func (b *bucketStore) earliestStoredSlot(lowest func(dir string) (slot uint64, f
 	return 0, false, firstErr
 }
 
+func (b *bucketStore) buckets() ([]uint64, error) {
+	entries, err := afero.ReadDir(b.fs, ".")
+	if err != nil {
+		return nil, err
+	}
+	buckets := make([]uint64, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		bucket, err := strconv.ParseUint(name, 10, 64)
+		if err != nil || strconv.FormatUint(bucket, 10) != name {
+			continue
+		}
+		buckets = append(buckets, bucket)
+	}
+	slices.Sort(buckets)
+	return buckets, nil
+}
+
 func isStoredSidecar(f os.FileInfo) bool {
 	return !f.IsDir() && !strings.HasSuffix(f.Name(), tmpSuffix)
 }
@@ -285,6 +293,10 @@ func isStoredSidecar(f os.FileInfo) bool {
 // returns the first failure, so one bucket that cannot be removed — an open file blocks
 // its directory on Windows — does not stop the rest.
 func (b *bucketStore) pruneBelow(slot uint64) error {
+	return b.pruneBetween(0, slot)
+}
+
+func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
 	if slot == 0 {
 		return nil
 	}
@@ -316,7 +328,7 @@ func (b *bucketStore) pruneBelow(slot uint64) error {
 		if err != nil || strconv.FormatUint(bucket, 10) != name {
 			continue
 		}
-		if bucket >= cutoff {
+		if bucket >= cutoff || bucket < keepBelow/subdivisionSlot {
 			continue
 		}
 		if err := b.removeBucket(bucket, name); err != nil && firstErr == nil {

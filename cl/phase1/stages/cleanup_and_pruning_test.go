@@ -18,6 +18,7 @@ package stages
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"testing"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
@@ -66,6 +68,7 @@ func TestCleanupAndPruningLogsPruneErrors(t *testing.T) {
 	beaconCfg.DenebForkEpoch = 0
 
 	clock.EXPECT().GetCurrentSlot().Return(uint64(200_000))
+	blobStore.EXPECT().KeepHistory(uint64(68_928), uint64(131_072)).Return(0, 0, 0, nil)
 	blobStore.EXPECT().PruneBelow(uint64(68_928)).Return(blobErr)
 	peerDas.EXPECT().PruneBelow(uint64(199_900)).Return(columnErr)
 
@@ -190,6 +193,7 @@ func TestCleanupAndPruningResolvesZeroColumnKeepSlotsToTheSpecWindow(t *testing.
 	specWindow := cfg.beaconCfg.MinEpochsForDataColumnSidecarsRequests * cfg.beaconCfg.SlotsPerEpoch
 
 	clock.EXPECT().GetCurrentSlot().Return(uint64(head))
+	blobStore.EXPECT().KeepHistory(uint64(68_928), uint64(131_072)).Return(0, 0, 0, nil)
 	blobStore.EXPECT().PruneBelow(uint64(68_928)).Return(nil)
 	peerDas.EXPECT().PruneBelow(head - specWindow).Return(nil)
 
@@ -255,6 +259,161 @@ func TestCleanupAndPruningKeepsConfiguredBlobRequestWindowWritable(t *testing.T)
 	require.False(t, found)
 }
 
+func newBlobPruningCfg(t *testing.T, caplin clparams.CaplinConfig, storage blob_storage.BlobStorage, heads ...uint64) *Cfg {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	peerDas := das_mock_services.NewMockPeerDas(ctrl)
+	peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil).AnyTimes()
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	for _, head := range heads {
+		clock.EXPECT().GetCurrentSlot().Return(head)
+	}
+	beaconCfg := clparams.MainnetBeaconConfig
+	beaconCfg.DenebForkEpoch = 0
+	return &Cfg{
+		indiciesDB:   mdbxtest.NewTestDB(t, dbcfg.ChainDB),
+		ethClock:     clock,
+		beaconCfg:    &beaconCfg,
+		blobStore:    storage,
+		peerDas:      peerDas,
+		caplinConfig: caplin,
+		dirs:         datadir.Dirs{CaplinBlobs: "caplin/blobs"},
+	}
+}
+
+func writeTestBlob(t *testing.T, storage blob_storage.BlobStorage, slot uint64) common.Hash {
+	t.Helper()
+	root := common.BytesToHash(binary.BigEndian.AppendUint64(nil, slot))
+	sidecar := cltypes.NewBlobSidecar(
+		0,
+		&cltypes.Blob{},
+		common.Bytes48{},
+		common.Bytes48{},
+		&cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot}},
+		solid.NewHashVector(cltypes.CommitmentBranchSize),
+	)
+	require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar}))
+	require.True(t, hasTestBlob(t, storage, slot, root))
+	return root
+}
+
+func hasTestBlob(t *testing.T, storage blob_storage.BlobStorage, slot uint64, root common.Hash) bool {
+	t.Helper()
+	_, found, err := storage.ReadBlobSidecars(t.Context(), slot, root)
+	require.NoError(t, err)
+	return found
+}
+
+func TestCleanupAndPruningDeletesNoBlobUntilTheHistoryCheckSucceeds(t *testing.T) {
+	blobStore := blob_mock_services.NewMockBlobStorage(gomock.NewController(t))
+	cfg := newBlobPruningCfg(t, clparams.CaplinConfig{}, blobStore, 1_000_000, 1_000_000, 1_000_000)
+	check := func(err error) *gomock.Call {
+		return blobStore.EXPECT().KeepHistory(uint64(868_928), uint64(131_072)).Return(0, 0, 0, err).Call
+	}
+	gomock.InOrder(
+		check(errors.New("listing failed")),
+		check(nil),
+		blobStore.EXPECT().PruneBelow(uint64(868_928)).Return(nil).Times(2),
+	)
+
+	for range 3 {
+		require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+	}
+}
+
+func TestCleanupAndPruningKeepsBlobHistoryFoundAtStart(t *testing.T) {
+	const (
+		firstHead = uint64(1_000_000)
+		laterHead = uint64(1_002_000)
+		oldSlot   = uint64(100_000)
+		belowSlot = uint64(855_000)
+		nextSlot  = uint64(869_000)
+	)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	fs := afero.NewMemMapFs()
+	storage := blob_storage.NewBlobStore(db, fs)
+	cfg := newBlobPruningCfg(t, clparams.CaplinConfig{}, storage, firstHead, laterHead)
+	handler := &pruningLogHandler{}
+	logger := log.New()
+	logger.SetHandler(handler)
+	historyLine := []any{
+		"fromSlot", uint64(100_000),
+		"toSlot", uint64(859_999),
+		"folders", 2,
+		"floor", uint64(868_928),
+		"path", "caplin/blobs",
+	}
+
+	oldRoot := writeTestBlob(t, storage, oldSlot)
+	belowRoot := writeTestBlob(t, storage, belowSlot)
+	nextRoot := writeTestBlob(t, storage, nextSlot)
+
+	require.NoError(t, cleanupAndPruning(t.Context(), logger, cfg, Args{}))
+	require.True(t, hasTestBlob(t, storage, oldSlot, oldRoot))
+	require.True(t, hasTestBlob(t, storage, belowSlot, belowRoot))
+	require.True(t, hasTestBlob(t, storage, nextSlot, nextRoot))
+
+	require.NoError(t, cleanupAndPruning(t.Context(), logger, cfg, Args{}))
+	require.False(t, hasTestBlob(t, storage, nextSlot, nextRoot))
+	require.True(t, hasTestBlob(t, storage, oldSlot, oldRoot))
+	require.True(t, hasTestBlob(t, storage, belowSlot, belowRoot))
+	require.Len(t, handler.records, 1)
+	require.Equal(t, historyLine, handler.records[0].Ctx)
+
+	restarted := blob_storage.NewBlobStore(db, fs)
+	require.NoError(t, cleanupAndPruning(t.Context(), logger, newBlobPruningCfg(t, clparams.CaplinConfig{}, restarted, laterHead), Args{}))
+	require.True(t, hasTestBlob(t, restarted, oldSlot, oldRoot))
+	require.True(t, hasTestBlob(t, restarted, belowSlot, belowRoot))
+	require.Len(t, handler.records, 2)
+}
+
+func TestCleanupAndPruningBlobHistoryNeedsAFolderMoreThanOneWindowBelowTheFloor(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		head     uint64
+		slot     uint64
+		wantKept bool
+	}{
+		{name: "lowest folder within one window of the floor", head: 1_000_000, slot: 855_000},
+		{name: "lowest folder ends exactly one window below the floor", head: 1_002_144, slot: 735_000},
+		{name: "lowest folder ends more than one window below the floor", head: 1_002_176, slot: 735_000, wantKept: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			storage := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
+			cfg := newBlobPruningCfg(t, clparams.CaplinConfig{}, storage, test.head)
+			root := writeTestBlob(t, storage, test.slot)
+
+			require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+			require.Equal(t, test.wantKept, hasTestBlob(t, storage, test.slot, root))
+		})
+	}
+}
+
+func TestCleanupAndPruningCutsStoredBlobsBelowAFixedStart(t *testing.T) {
+	storage := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
+	caplin := clparams.CaplinConfig{ArchiveBlobs: true, BlobsArchiveFromSlot: 500_000}
+	cfg := newBlobPruningCfg(t, caplin, storage, 1_000_000)
+	belowRoot := writeTestBlob(t, storage, 100_000)
+	startRoot := writeTestBlob(t, storage, 500_000)
+
+	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+	require.False(t, hasTestBlob(t, storage, 100_000, belowRoot))
+	require.True(t, hasTestBlob(t, storage, 500_000, startRoot))
+}
+
+func TestCleanupAndPruningDeletesNoStoredBlobWhenPruningIsDisabled(t *testing.T) {
+	storage := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
+	cfg := newBlobPruningCfg(t, clparams.CaplinConfig{BlobPruningDisabled: true}, storage, 1_000_000, 1_002_000)
+	oldRoot := writeTestBlob(t, storage, 100_000)
+	belowRoot := writeTestBlob(t, storage, 855_000)
+
+	for range 2 {
+		require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+	}
+	require.True(t, hasTestBlob(t, storage, 100_000, oldRoot))
+	require.True(t, hasTestBlob(t, storage, 855_000, belowRoot))
+}
+
 // The serving window is epoch-based: the earliest required column starts at the first slot
 // of current_epoch - MIN_EPOCHS, so subtracting a slot count from a head that sits inside
 // an epoch cuts above the boundary and deletes data the node must still serve.
@@ -284,6 +443,7 @@ func TestCleanupAndPruningColumnFloorLandsOnTheEpochBoundary(t *testing.T) {
 	}
 
 	clock.EXPECT().GetCurrentSlot().Return(uint64(head))
+	blobStore.EXPECT().KeepHistory(uint64(9_996), uint64(49_152)).Return(0, 0, 0, nil)
 	blobStore.EXPECT().PruneBelow(uint64(9_996)).Return(nil)
 	peerDas.EXPECT().PruneBelow(uint64(wantFloor)).Return(nil)
 
@@ -313,6 +473,7 @@ func TestCleanupAndPruningKeepsExplicitColumnSlotsUnaligned(t *testing.T) {
 	}
 
 	clock.EXPECT().GetCurrentSlot().Return(uint64(head))
+	blobStore.EXPECT().KeepHistory(uint64(9_996), uint64(49_152)).Return(0, 0, 0, nil)
 	blobStore.EXPECT().PruneBelow(uint64(9_996)).Return(nil)
 	peerDas.EXPECT().PruneBelow(uint64(head - 1_000)).Return(nil)
 

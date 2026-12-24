@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -44,12 +45,14 @@ type BlobStorage interface {
 	WriteStream(w io.Writer, slot uint64, blockRoot common.Hash, idx uint64) error // Used for P2P networking
 	KzgCommitmentsCount(ctx context.Context, blockRoot common.Hash) (uint32, error)
 	PruneBelow(slot uint64) error
+	KeepHistory(floor, window uint64) (first, end uint64, folders int, err error)
 }
 
 type BlobStore struct {
 	bucketStore
 	slotLocks
-	db kv.RwDB
+	db        kv.RwDB
+	keepBelow atomic.Uint64
 }
 
 func NewBlobStore(db kv.RwDB, fs afero.Fs) BlobStorage {
@@ -155,7 +158,18 @@ func (bs *BlobStore) ReadBlobSidecars(ctx context.Context, slot uint64, blockRoo
 }
 
 func (bs *BlobStore) PruneBelow(slot uint64) error {
-	return bs.pruneBelow(slot)
+	return bs.pruneBetween(bs.keepBelow.Load(), slot)
+}
+
+func (bs *BlobStore) KeepHistory(floor, window uint64) (first, end uint64, folders int, err error) {
+	buckets, err := bs.buckets()
+	if err != nil || len(buckets) == 0 || (buckets[0]+1)*subdivisionSlot+window >= floor {
+		return 0, 0, 0, err
+	}
+	folders, _ = slices.BinarySearch(buckets, floor/subdivisionSlot)
+	end = (buckets[folders-1] + 1) * subdivisionSlot
+	bs.keepBelow.Store(end)
+	return buckets[0] * subdivisionSlot, end, folders, nil
 }
 
 func (bs *BlobStore) BlobSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, idx uint64) (bool, error) {
