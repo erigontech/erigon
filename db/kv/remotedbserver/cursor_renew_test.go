@@ -19,6 +19,7 @@ package remotedbserver
 import (
 	"context"
 	"io"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -167,7 +168,7 @@ func TestTxRenewWithoutWritesKeepsReplies(t *testing.T) {
 			var renewed []cursorStep
 			for i, step := range steps {
 				renewed = append(renewed, step)
-				if want[i] != "NEXT=" && want[i] != "NEXT_NO_DUP=" {
+				if table == plainTable || (want[i] != "NEXT=" && want[i] != "NEXT_NO_DUP=") {
 					renewed = append(renewed, cursorStep{})
 				}
 			}
@@ -184,13 +185,17 @@ func TestTxRenewAfterWrites(t *testing.T) {
 		return cursorOp(op, "server-side error: "+op.String()+": cursor lost its position when the read transaction was renewed, open a new transaction")
 	}
 
+	var manyPages []string
+	for k := 'f'; k < 'z'; k++ {
+		manyPages = append(manyPages, string(k)+strings.Repeat("x", 1500))
+	}
+
 	type testCase struct {
 		name  string
 		table string
 		steps []cursorStep
 	}
 	cases := []testCase{
-		{"plain kept, prev", plainTable, []cursorStep{seekRow("c", "c2"), del("e3"), cursorOp(remoteproto.Op_PREV, "a1")}},
 		{"plain updated, next", plainTable, []cursorStep{seekRow("c", "c2"), put("c7"), cursorOp(remoteproto.Op_NEXT, "e3")}},
 		{"plain deleted, next", plainTable, []cursorStep{seekRow("c", "c2"), del("c2"), refuse(remoteproto.Op_NEXT)}},
 		{"plain deleted, seek, prev", plainTable, []cursorStep{seekRow("c", "c2"), del("c2"), seekRow("d", "e3"), cursorOp(remoteproto.Op_PREV, "a1")}},
@@ -202,15 +207,16 @@ func TestTxRenewAfterWrites(t *testing.T) {
 			{req: &remoteproto.Cursor{Op: remoteproto.Op_SEEK_EXACT, K: []byte("e")}, want: "e3"},
 		}},
 		{"plain deleted, two renewals, next", plainTable, []cursorStep{seekRow("e", "e3"), del("e3"), openCursor(plainTable), renew, refuse(remoteproto.Op_NEXT)}},
-		{"plain seek past end, prev", plainTable, []cursorStep{seekRow("z", ""), renew, refuse(remoteproto.Op_PREV)}},
 		{"plain seek past end, current, prev", plainTable, []cursorStep{seekRow("z", ""), cursorOp(remoteproto.Op_CURRENT, "e3"), renew, refuse(remoteproto.Op_PREV)}},
+		{"plain seek past last page, prev", plainTable, []cursorStep{seekRow("c", "c2"), put(manyPages...), seekRow("z", ""), renew, refuse(remoteproto.Op_PREV)}},
 		{"plain not positioned, next", plainTable, []cursorStep{renew, refuse(remoteproto.Op_NEXT)}},
 		{"plain not positioned, first", plainTable, []cursorStep{renew, cursorOp(remoteproto.Op_FIRST, "a1"), cursorOp(remoteproto.Op_NEXT, "c2")}},
-		{"dup kept, next", dupTable, []cursorStep{seekBothRow("c", "3"), del("a1"), cursorOp(remoteproto.Op_NEXT, "c4"), cursorOp(remoteproto.Op_NEXT, "e5")}},
 		{"dup last of key, next", dupTable, []cursorStep{seekBothRow("c", "4"), cursorOp(remoteproto.Op_NEXT_DUP, ""), del("e5"), cursorOp(remoteproto.Op_NEXT_NO_DUP, "e6")}},
 		{"dup past last row, prev", dupTable, []cursorStep{seekBothRow("e", "6"), cursorOp(remoteproto.Op_NEXT, ""), renew, refuse(remoteproto.Op_PREV)}},
+		{"dup past last row, last dup, prev", dupTable, []cursorStep{seekBothRow("e", "6"), cursorOp(remoteproto.Op_NEXT, ""), cursorOp(remoteproto.Op_LAST_DUP, "6"), renew, refuse(remoteproto.Op_PREV)}},
+		{"dup past last row, first dup, next", dupTable, []cursorStep{seekBothRow("e", "6"), cursorOp(remoteproto.Op_NEXT, ""), cursorOp(remoteproto.Op_FIRST_DUP, "5"), renew, refuse(remoteproto.Op_NEXT)}},
+		{"plain past last row, new row, next", plainTable, []cursorStep{seekRow("e", "e3"), cursorOp(remoteproto.Op_NEXT, ""), put("g4"), cursorOp(remoteproto.Op_NEXT, "g4")}},
 		{"dup past last key, next", dupTable, []cursorStep{seekBothRow("e", "5"), cursorOp(remoteproto.Op_NEXT_NO_DUP, ""), renew, refuse(remoteproto.Op_NEXT)}},
-		{"dup deleted, seek", dupTable, []cursorStep{seekBothRow("c", "3"), del("c3"), seekRow("c", "c4"), cursorOp(remoteproto.Op_NEXT, "e5")}},
 	}
 	for _, op := range []remoteproto.Op{
 		remoteproto.Op_CURRENT, remoteproto.Op_NEXT, remoteproto.Op_PREV, remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP,

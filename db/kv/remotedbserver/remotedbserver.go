@@ -293,9 +293,6 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 		default:
 		case <-txTicker.C:
 			for _, c := range cursors { // save positions of cursor, will restore after Tx reopening
-				if !c.onRow {
-					continue
-				}
 				k, v, err := c.c.Current()
 				if err != nil {
 					return fmt.Errorf("kvserver: %w", err)
@@ -405,10 +402,11 @@ type cursorInfo struct {
 }
 
 func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cursor) error {
-	if ci.lost {
-		switch in.Op {
-		case remoteproto.Op_FIRST, remoteproto.Op_LAST, remoteproto.Op_SEEK, remoteproto.Op_SEEK_BOTH, remoteproto.Op_SEEK_EXACT, remoteproto.Op_SEEK_BOTH_EXACT:
-		default:
+	switch in.Op {
+	case remoteproto.Op_FIRST, remoteproto.Op_LAST, remoteproto.Op_SEEK, remoteproto.Op_SEEK_BOTH, remoteproto.Op_SEEK_EXACT, remoteproto.Op_SEEK_BOTH_EXACT:
+		ci.onRow, ci.lost = false, false
+	default:
+		if ci.lost {
 			return fmt.Errorf("%s: cursor lost its position when the read transaction was renewed, open a new transaction", in.Op)
 		}
 	}
@@ -452,15 +450,14 @@ func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cu
 	if err != nil {
 		return err
 	}
-	found := k != nil || v != nil
 	switch in.Op {
-	case remoteproto.Op_CURRENT:
-	case remoteproto.Op_NEXT_DUP, remoteproto.Op_PREV, remoteproto.Op_PREV_DUP, remoteproto.Op_PREV_NO_DUP:
-		ci.onRow = ci.onRow || found
+	case remoteproto.Op_CURRENT, remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP:
+	case remoteproto.Op_NEXT, remoteproto.Op_NEXT_NO_DUP:
+		_, dupSort := c.(kv.CursorDupSort)
+		ci.onRow = k != nil || (ci.onRow && !dupSort)
 	default:
-		ci.onRow = found
+		ci.onRow = ci.onRow || k != nil || v != nil
 	}
-	ci.lost = false
 
 	if err := stream.Send(&remoteproto.Pair{K: k, V: v}); err != nil {
 		return err
