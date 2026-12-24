@@ -428,6 +428,12 @@ func seekPosition(c kv.Cursor, k, v []byte) ([]byte, []byte, error) {
 }
 
 func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cursor) error {
+	if ci.onNext {
+		switch in.Op {
+		case remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP, remoteproto.Op_NEXT_DUP, remoteproto.Op_NEXT_NO_DUP, remoteproto.Op_PREV_DUP, remoteproto.Op_PREV_NO_DUP:
+			return fmt.Errorf("%s: the current row was deleted", in.Op)
+		}
+	}
 	c := ci.c
 	var k, v []byte
 	var err error

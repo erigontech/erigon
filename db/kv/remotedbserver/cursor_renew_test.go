@@ -103,6 +103,9 @@ func TestTxRenewKeepsCursorPosition(t *testing.T) {
 	current := func(want string) cursorStep { return do(remoteproto.Op_CURRENT, want) }
 	del := func(rows ...string) cursorStep { return cursorStep{del: rows} }
 	put := func(rows ...string) cursorStep { return cursorStep{put: rows} }
+	refuse := func(op remoteproto.Op) cursorStep {
+		return do(op, "server-side error: "+op.String()+": the current row was deleted")
+	}
 
 	for _, tc := range []struct {
 		name  string
@@ -124,6 +127,13 @@ func TestTxRenewKeepsCursorPosition(t *testing.T) {
 		{"dup no later duplicate, next", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), next("e5")}},
 		{"dup not positioned, next", dupSort, []cursorStep{del(), next("a1")}},
 		{"dup last row deleted", dupSort, []cursorStep{seekBoth("e", "6"), del("e6"), prev("e5")}},
+		{"dup deleted, first dup", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), refuse(remoteproto.Op_FIRST_DUP)}},
+		{"dup deleted, last dup", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), refuse(remoteproto.Op_LAST_DUP)}},
+		{"dup deleted, next dup", dupSort, []cursorStep{seekBoth("c", "3"), del("c3"), refuse(remoteproto.Op_NEXT_DUP)}},
+		{"dup deleted, next no dup", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), refuse(remoteproto.Op_NEXT_NO_DUP)}},
+		{"dup deleted, prev dup", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), refuse(remoteproto.Op_PREV_DUP)}},
+		{"dup deleted, prev no dup", dupSort, []cursorStep{seekBoth("c", "4"), del("c4"), refuse(remoteproto.Op_PREV_NO_DUP)}},
+		{"dup kept, next dup", dupSort, []cursorStep{seekBoth("c", "3"), del("a1"), do(remoteproto.Op_NEXT_DUP, "c4")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
@@ -150,7 +160,7 @@ func TestTxRenewKeepsCursorPosition(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				steps := append([]cursorStep{open(tc.table)}, tc.steps...)
 				stream := &scriptedTxStream{ctx: t.Context(), steps: steps, mutate: write}
-				require.NoError(t, NewKvServer(t.Context(), db, nil, nil, log.New()).Tx(stream))
+				err := NewKvServer(t.Context(), db, nil, nil, log.New()).Tx(stream)
 
 				var ops, want, got []string
 				for _, step := range steps {
@@ -165,6 +175,9 @@ func TestTxRenewKeepsCursorPosition(t *testing.T) {
 						row = "-"
 					}
 					got = append(got, ops[i]+"="+row)
+				}
+				if err != nil {
+					got = append(got, ops[len(got)]+"="+err.Error())
 				}
 				require.Equal(t, want, got)
 			})
