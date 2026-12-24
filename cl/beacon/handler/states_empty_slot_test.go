@@ -389,8 +389,11 @@ func TestStateAtEmptySlotElectraQueues(t *testing.T) {
 	requireJSONData(t, f.state.PendingConsolidations(), f.get(t, "/pending_consolidations").Data)
 	requireJSONData(t, f.state.PendingPartialWithdrawals(), f.get(t, "/pending_partial_withdrawals").Data)
 
-	status, out := f.do(t, http.MethodGet, "/eth/v1/beacon/states/"+strconv.FormatUint(slot, 10)+"/proposer_lookahead", nil, "")
-	require.Equal(t, http.StatusBadRequest, status, string(out))
+	for _, accept := range []string{"", "application/octet-stream"} {
+		status, out := f.do(t, http.MethodGet, "/eth/v1/beacon/states/"+strconv.FormatUint(slot, 10)+"/proposer_lookahead", nil, accept)
+		require.Equal(t, http.StatusBadRequest, status, string(out))
+		require.Contains(t, string(out), "not available before Fulu")
+	}
 
 	testEmptySlotCommonEndpoints(t, f)
 	testEmptySlotFullState(t, f)
@@ -414,7 +417,8 @@ func TestStateAtEmptySlotProposerLookahead(t *testing.T) {
 	require.Equal(t, clparams.FuluVersion, f.state.Version())
 	f.fcu.StateAtBlockRootVal[f.parentRoot] = f.parent
 
-	requireJSONData(t, proposerLookaheadIndices(f.state.GetProposerLookahead()), f.get(t, "/proposer_lookahead").Data)
+	wantStrings, wantSSZ := expectedProposerLookaheadPayloads(f.state.GetProposerLookahead())
+	requireProposerLookaheadJSONAndSSZ(t, f.server, strconv.FormatUint(slot, 10), clparams.FuluVersion.String(), false, true, wantStrings, wantSSZ)
 	testEmptySlotFullState(t, f)
 }
 

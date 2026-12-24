@@ -18,6 +18,7 @@ package handler
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1207,20 +1208,129 @@ func TestGetPendingQueuesFallBackToHistoricalOnCacheMiss(t *testing.T) {
 	}
 }
 
-func getProposerLookahead(t *testing.T, server *httptest.Server, stateRoot common.Hash) (int, []string) {
+type proposerLookaheadJSONResponse struct {
+	Version             string   `json:"version"`
+	ExecutionOptimistic bool     `json:"execution_optimistic"`
+	Finalized           bool     `json:"finalized"`
+	Data                []string `json:"data"`
+}
+
+func doProposerLookahead(t *testing.T, server *httptest.Server, stateID, accept string) (int, http.Header, []byte) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), "GET", server.URL+"/eth/v1/beacon/states/0x"+common.Bytes2Hex(stateRoot[:])+"/proposer_lookahead", nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/eth/v1/beacon/states/"+stateID+"/proposer_lookahead", nil)
 	require.NoError(t, err)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
 	resp, err := server.Client().Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
-	var body struct {
-		Data []string `json:"data"`
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, resp.Header, body
+}
+
+func expectedProposerLookaheadPayloads(vec solid.Uint64VectorSSZ) ([]string, []byte) {
+	wantStrings := make([]string, vec.Length())
+	wantSSZ := make([]byte, 0, vec.Length()*8)
+	vec.Range(func(i int, v uint64, _ int) bool {
+		wantStrings[i] = strconv.FormatUint(v, 10)
+		wantSSZ = binary.LittleEndian.AppendUint64(wantSSZ, v)
+		return true
+	})
+	return wantStrings, wantSSZ
+}
+
+func requireProposerLookaheadJSONAndSSZ(
+	t *testing.T,
+	server *httptest.Server,
+	stateID string,
+	wantVersion string,
+	wantOptimistic bool,
+	wantFinalized bool,
+	wantStrings []string,
+	wantSSZ []byte,
+) {
+	t.Helper()
+	for _, accept := range []string{"", "application/json"} {
+		code, headers, body := doProposerLookahead(t, server, stateID, accept)
+		require.Equal(t, http.StatusOK, code, string(body))
+		require.Equal(t, "application/json", headers.Get("Content-Type"))
+		require.Equal(t, wantVersion, headers.Get("Eth-Consensus-Version"))
+		var resp proposerLookaheadJSONResponse
+		require.NoError(t, json.Unmarshal(body, &resp))
+		require.Equal(t, wantVersion, resp.Version)
+		require.Equal(t, wantOptimistic, resp.ExecutionOptimistic)
+		require.Equal(t, wantFinalized, resp.Finalized)
+		require.Equal(t, wantStrings, resp.Data)
 	}
-	if resp.StatusCode == http.StatusOK {
-		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+
+	code, headers, body := doProposerLookahead(t, server, stateID, "application/octet-stream")
+	require.Equal(t, http.StatusOK, code, string(body))
+	require.Equal(t, "application/octet-stream", headers.Get("Content-Type"))
+	require.Equal(t, wantVersion, headers.Get("Eth-Consensus-Version"))
+	require.Equal(t, wantSSZ, body)
+}
+
+func TestGetStateProposerLookaheadForkChoice(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	slot := postState.Slot()
+	epoch := slot / cfg.SlotsPerEpoch
+	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadVal = headRoot
+	fcu.HeadSlotVal = slot
+
+	server := httptest.NewServer(handler.mux)
+	defer server.Close()
+
+	lookahead := solid.NewUint64VectorSSZ(int((1 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
+	for i := range lookahead.Length() {
+		lookahead.Set(i, uint64(i)*17+1)
 	}
-	return resp.StatusCode, body.Data
+	lookahead.Set(0, math.MaxUint64)
+	fcu.ProposerLookaheadVal = lookahead
+
+	for _, accept := range []string{"", "application/octet-stream"} {
+		code, _, body := doProposerLookahead(t, server, "head", accept)
+		require.Equal(t, http.StatusBadRequest, code, string(body))
+		require.Contains(t, string(body), "not available before Fulu")
+	}
+
+	cfg.FuluForkEpoch = epoch
+	wantStrings, wantSSZ := expectedProposerLookaheadPayloads(lookahead)
+
+	for _, tc := range []struct {
+		name          string
+		optimistic    bool
+		finalizedSlot uint64
+		wantFinalized bool
+	}{
+		{name: "optimistic unfinalized", optimistic: true, finalizedSlot: slot - 1, wantFinalized: false},
+		{name: "verified finalized", optimistic: false, finalizedSlot: slot, wantFinalized: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fcu.IsRootOptimisticVal = tc.optimistic
+			fcu.FinalizedSlotVal = tc.finalizedSlot
+			requireProposerLookaheadJSONAndSSZ(t, server, "head", clparams.FuluVersion.String(), tc.optimistic, tc.wantFinalized, wantStrings, wantSSZ)
+		})
+	}
+
+	code, headers, body := doProposerLookahead(t, server, "head", "application/octet-stream;q=1,application/json;q=0.9")
+	require.Equal(t, http.StatusOK, code, string(body))
+	require.Equal(t, "application/octet-stream", headers.Get("Content-Type"))
+	require.Equal(t, clparams.FuluVersion.String(), headers.Get("Eth-Consensus-Version"))
+	require.Equal(t, wantSSZ, body)
+
+	minimal := solid.NewUint64VectorSSZ(16)
+	for i := range minimal.Length() {
+		minimal.Set(i, uint64(100+i))
+	}
+	fcu.ProposerLookaheadVal = minimal
+	wantMinimalStrings, wantMinimalSSZ := expectedProposerLookaheadPayloads(minimal)
+	require.Len(t, wantMinimalSSZ, 128)
+	requireProposerLookaheadJSONAndSSZ(t, server, "head", clparams.FuluVersion.String(), false, true, wantMinimalStrings, wantMinimalSSZ)
 }
 
 // A state that left the fork-choice cache is served from the epoch data stored under the
@@ -1232,10 +1342,10 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 	require.NotZero(t, epoch%cfg.SlotsPerEpoch, "the epoch must not also be an epoch-start slot")
 	postRoot, err := postState.HashSSZ()
 	require.NoError(t, err)
+	stateID := "0x" + common.Bytes2Hex(postRoot[:])
 
 	server := httptest.NewServer(handler.mux)
 	defer server.Close()
-	get := func() (int, []string) { return getProposerLookahead(t, server, postRoot) }
 
 	lookahead := solid.NewUint64VectorSSZ(int((1 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch))
 	for i := range lookahead.Length() {
@@ -1243,15 +1353,18 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 	}
 	// Every raw state carries a zero-filled lookahead, so a cached pre-Fulu state is still refused.
 	fcu.ProposerLookaheadVal = lookahead
-	code, _ := get()
-	require.Equal(t, http.StatusBadRequest, code)
+	for _, accept := range []string{"", "application/octet-stream"} {
+		code, _, body := doProposerLookahead(t, server, stateID, accept)
+		require.Equal(t, http.StatusBadRequest, code, string(body))
+		require.Contains(t, string(body), "not available before Fulu")
+	}
 	fcu.ProposerLookaheadVal = nil
 
 	// A later Fulu epoch: the antiquary writes the fork epoch's own row with the previous schema.
 	cfg.FuluForkEpoch = epoch - 1
 	key := base_encoding.Encode64ToBytes4(cfg.RoundSlotToEpoch(postState.Slot()))
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return tx.Delete(kv.EpochData, key) }))
-	code, _ = get()
+	code, _, _ := doProposerLookahead(t, server, stateID, "")
 	require.Equal(t, http.StatusNotFound, code)
 
 	epochData := &state_accessors.EpochData{JustificationBits: &cltypes.JustificationBits{}, ProposerLookahead: lookahead, BeaconConfig: cfg, Version: clparams.FuluVersion}
@@ -1261,15 +1374,16 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 		return tx.Put(kv.EpochData, key, buf.Bytes())
 	}))
 
-	code, data := get()
-	require.Equal(t, http.StatusOK, code)
-	require.Len(t, data, lookahead.Length())
-	require.Equal(t, strconv.Itoa(lookahead.Length()-1), data[len(data)-1])
+	fcu.FinalizedSlotVal = postState.Slot()
+	wantStrings, wantSSZ := expectedProposerLookaheadPayloads(lookahead)
+	requireProposerLookaheadJSONAndSSZ(t, server, stateID, clparams.FuluVersion.String(), false, true, wantStrings, wantSSZ)
 
 	// The row belongs to the canonical chain; a side-branch state must not be served from it.
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return beacon_indicies.MarkRootCanonical(tx, postState.Slot(), common.Hash{1}) }))
-	code, _ = get()
-	require.Equal(t, http.StatusNotFound, code)
+	for _, accept := range []string{"", "application/octet-stream"} {
+		code, _, _ := doProposerLookahead(t, server, stateID, accept)
+		require.Equal(t, http.StatusNotFound, code)
+	}
 }
 
 // The row of the first Fulu epoch has no lookahead, so the handler takes it from the reconstructed state.
@@ -1282,12 +1396,13 @@ func TestGetStateProposerLookaheadFirstFuluEpoch(t *testing.T) {
 	cfg.FuluForkEpoch = epoch
 	postRoot, err := postState.HashSSZ()
 	require.NoError(t, err)
+	stateID := "0x" + common.Bytes2Hex(postRoot[:])
 
 	server := httptest.NewServer(handler.mux)
 	defer server.Close()
 
 	// The fixture was archived as Electra, but the state of a Fulu epoch has the Fulu version.
-	code, _ := getProposerLookahead(t, server, postRoot)
+	code, _, _ := doProposerLookahead(t, server, stateID, "")
 	require.Equal(t, http.StatusInternalServerError, code)
 
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
@@ -1304,17 +1419,17 @@ func TestGetStateProposerLookaheadFirstFuluEpoch(t *testing.T) {
 	}))
 
 	var want []string
+	var wantSSZ []byte
 	for i := range cfg.MinSeedLookahead + 1 {
 		indices, err := postState.GetBeaconProposerIndices(epoch + i)
 		require.NoError(t, err)
 		for _, index := range indices {
 			want = append(want, strconv.FormatUint(index, 10))
+			wantSSZ = binary.LittleEndian.AppendUint64(wantSSZ, index)
 		}
 	}
 
-	code, data := getProposerLookahead(t, server, postRoot)
-	require.Equal(t, http.StatusOK, code)
-	require.Equal(t, want, data)
+	requireProposerLookaheadJSONAndSSZ(t, server, stateID, clparams.FuluVersion.String(), false, false, want, wantSSZ)
 
 	seedMixKey := base_encoding.Encode64ToBytes4((epoch - 1) * cfg.SlotsPerEpoch)
 	var seedMix []byte
@@ -1327,7 +1442,7 @@ func TestGetStateProposerLookaheadFirstFuluEpoch(t *testing.T) {
 		return tx.Delete(kv.RandaoMixes, seedMixKey)
 	}))
 	require.Len(t, seedMix, 32)
-	code, _ = getProposerLookahead(t, server, postRoot)
+	code, _, _ = doProposerLookahead(t, server, stateID, "")
 	require.Equal(t, http.StatusNotFound, code)
 
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
@@ -1336,7 +1451,7 @@ func TestGetStateProposerLookaheadFirstFuluEpoch(t *testing.T) {
 		}
 		return tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(slot))
 	}))
-	code, _ = getProposerLookahead(t, server, postRoot)
+	code, _, _ = doProposerLookahead(t, server, stateID, "")
 	require.Equal(t, http.StatusNotFound, code)
 }
 
@@ -1379,6 +1494,6 @@ func TestGetStateProposerLookaheadHistoricalStateNotSyncedReturns503(t *testing.
 
 	server := httptest.NewServer(handler.mux)
 	defer server.Close()
-	code, _ := getProposerLookahead(t, server, postRoot)
+	code, _, _ := doProposerLookahead(t, server, "0x"+common.Bytes2Hex(postRoot[:]), "")
 	require.Equal(t, http.StatusServiceUnavailable, code)
 }
