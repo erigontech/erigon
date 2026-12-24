@@ -507,14 +507,14 @@ func TestBlobsByIdentifiersHandler(t *testing.T) {
 	tx.Rollback()
 }
 
-func freezeBlobs(t *testing.T, db kv.RoDB, store blob_storage.BlobStorage, blobsAt map[uint64]uint64) *freezeblocks.CaplinSnapshots {
+func freezeBlobs(t *testing.T, db kv.RoDB, store blob_storage.BlobStorage, from uint64, blobsAt map[uint64]uint64) *freezeblocks.CaplinSnapshots {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
 	count := func(_ kv.Tx, slot uint64) (uint64, bool, error) {
 		blobs, ok := blobsAt[slot]
 		return blobs, !ok, nil
 	}
-	require.NoError(t, freezeblocks.DumpBlobSidecarsRange(t.Context(), db, store, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, count, log.LvlDebug, log.New()))
+	require.NoError(t, freezeblocks.DumpBlobSidecarsRange(t.Context(), db, store, from, from+snaptype.CaplinMergeLimit, 1, dirs, 1, count, log.LvlDebug, log.New()))
 
 	snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
 	t.Cleanup(snapshots.Close)
@@ -566,7 +566,7 @@ func TestBlobHandlersServeFrozenBlobs(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, storage.WriteBlobSidecars(t.Context(), roots[i], getTestBlobSidecars(block.SignedBeaconBlockHeader())))
 	}
-	segments := freezeBlobs(t, db, storage, map[uint64]uint64{100: 4, 101: 4})
+	segments := freezeBlobs(t, db, storage, 0, map[uint64]uint64{100: 4, 101: 4})
 	require.NoError(t, storage.RemoveBlobSidecars(t.Context(), 100, roots[0]))
 	require.NoError(t, storage.RemoveBlobSidecars(t.Context(), 101, roots[1]))
 
@@ -602,6 +602,36 @@ func TestBlobHandlersServeFrozenBlobs(t *testing.T) {
 		require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
 		require.Equal(t, [][2]uint64{{100, 3}, {101, 0}, {102, 2}, {100, 1}}, readBlobSlotsAndIndices(t, c, stream))
 	})
+}
+
+func TestBlobHandlersServeHotBlobsBelowTheFirstSegment(t *testing.T) {
+	_, db := setupStore(t)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	blocks := populateDatabaseWithBlocks(t, tests.NewMockBlockReader(), tx, 100, 1)
+	require.NoError(t, tx.Commit())
+
+	storage := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
+	roots := make([]common.Hash, len(blocks))
+	for i, block := range blocks {
+		roots[i], err = block.Block.HashSSZ()
+		require.NoError(t, err)
+		require.NoError(t, storage.WriteBlobSidecars(t.Context(), roots[i], getTestBlobSidecars(block.SignedBeaconBlockHeader())))
+	}
+	segments := freezeBlobs(t, db, storage, snaptype.CaplinMergeLimit, nil)
+	require.Greater(t, segments.FrozenBlobs(), blocks[1].Block.Slot)
+	c := newBlobHandlers(t, db, storage, segments)
+
+	stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 2})
+	require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+	require.Len(t, readBlobSlotsAndIndices(t, c, stream), 8)
+
+	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](1, 40)
+	req.Append(&cltypes.BlobIdentifier{BlockRoot: roots[1], Index: 2})
+	stream = newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
+	require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+	require.Equal(t, [][2]uint64{{101, 2}}, readBlobSlotsAndIndices(t, c, stream))
 }
 
 type countingBlobSegments struct {

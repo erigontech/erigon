@@ -95,22 +95,32 @@ func TestGetBlobsEmptyWhenFrozenSidecarsMissing(t *testing.T) {
 }
 
 func TestBlobEndpointsReadTheStoreWhenTheFrozenSegmentHasNoBlob(t *testing.T) {
-	f := setupBlobsTest(t)
-	f.handler.caplinSnapshots = emptyBlobSegment(t, f)
-	sidecars := columnSidecars(0, 1, 2)
-	for _, sidecar := range sidecars {
-		sidecar.SignedBlockHeader, sidecar.CommitmentInclusionProof = f.header, solid.NewHashVector(cltypes.CommitmentBranchSize)
-	}
-	require.NoError(t, f.handler.blobStoage.WriteBlobSidecars(t.Context(), f.root, sidecars))
+	for _, tc := range []struct {
+		name          string
+		segmentsAbove uint64
+	}{
+		{"the segment entry is empty", 0},
+		{"the slot is below the first segment", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupBlobsTest(t)
+			f.handler.caplinSnapshots = emptyBlobSegment(t, f, tc.segmentsAbove)
+			sidecars := columnSidecars(0, 1, 2)
+			for _, sidecar := range sidecars {
+				sidecar.SignedBlockHeader, sidecar.CommitmentInclusionProof = f.header, solid.NewHashVector(cltypes.CommitmentBranchSize)
+			}
+			require.NoError(t, f.handler.blobStoage.WriteBlobSidecars(t.Context(), f.root, sidecars))
 
-	require.Equal(t, []uint64{0, 1, 2}, getBlobSidecarIndices(t, f, ""))
-	require.Len(t, getBeaconBlobs(t, f, "").Data, 3)
+			require.Equal(t, []uint64{0, 1, 2}, getBlobSidecarIndices(t, f, ""))
+			require.Len(t, getBeaconBlobs(t, f, "").Data, 3)
+		})
+	}
 }
 
-func emptyBlobSegment(t *testing.T, f blobsTestFixture) *freezeblocks.CaplinSnapshots {
+func emptyBlobSegment(t *testing.T, f blobsTestFixture, segmentsAbove uint64) *freezeblocks.CaplinSnapshots {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
-	from := f.slot / snaptype.CaplinMergeLimit * snaptype.CaplinMergeLimit
+	from := (f.slot/snaptype.CaplinMergeLimit + segmentsAbove) * snaptype.CaplinMergeLimit
 	noBlobs := func(kv.Tx, uint64) (uint64, bool, error) { return 0, true, nil }
 	require.NoError(t, freezeblocks.DumpBlobSidecarsRange(t.Context(), f.handler.indiciesDB, f.handler.blobStoage, from, from+snaptype.CaplinMergeLimit, 1, dirs, 1, noBlobs, log.LvlDebug, log.New()))
 
