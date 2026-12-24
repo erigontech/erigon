@@ -138,9 +138,8 @@ func TestCaplinRetentionFlagReaders(t *testing.T) {
 		engineAPI,
 	)
 	fromSlotOrFile := append(slices.Clip(fromSlot), configFileFromSlot)
-	customConfig := set(CaplinCustomConfigFlag.Name, "config.yaml")
-	flagSets = append(flagSets, product(fromSlotOrFile, engineAPI, set(CaplinImmediateBlobBackfillFlag.Name), customConfig)...)
-	for _, args := range product(fromSlotOrFile, engineAPI, customConfig) {
+	flagSets = append(flagSets, product(fromSlotOrFile, engineAPI, set(CaplinImmediateBlobBackfillFlag.Name), set(CaplinCustomConfigFlag.Name, "config.yaml"))...)
+	for _, args := range product(fromSlotOrFile, engineAPI) {
 		flagSets = append(flagSets, append(slices.Clip(args), "--"+CaplinEnableSnapshotGeneration.Name))
 	}
 

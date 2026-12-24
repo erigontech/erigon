@@ -127,18 +127,10 @@
 [config-file:blobs-archive-from-slot=9000000 use-engine-api blobs-immediate-backfill] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=true blob-floor=[8626176 8918912 13868928]
 [config-file:blobs-archive-from-slot=9000000 use-engine-api blobs-immediate-backfill custom-config=config.yaml] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=true blob-floor=[8626176 8918912 13868928]
 [snapgen] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=false blob-floor=[8626176 8918912 13868928]
-[custom-config=config.yaml snapgen] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=false blob-floor=[8626176 8918912 13868928]
 [use-engine-api snapgen] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=false blob-floor=[8626176 8918912 13868928]
-[use-engine-api custom-config=config.yaml snapgen] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=false blob-floor=[8626176 8918912 13868928]
 [blobs-archive-from-slot=0 snapgen] blocks=true states=false blobs=true from=0 download-from=0 archived-mode=true blob-floor=[0 0 0]
-[blobs-archive-from-slot=0 custom-config=config.yaml snapgen] blocks=true states=false blobs=true from=0 download-from=0 archived-mode=true blob-floor=[0 0 0]
 [blobs-archive-from-slot=0 use-engine-api snapgen] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=false blob-floor=[8626176 8918912 13868928]
-[blobs-archive-from-slot=0 use-engine-api custom-config=config.yaml snapgen] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=false blob-floor=[8626176 8918912 13868928]
 [blobs-archive-from-slot=9000000 snapgen] Fatal: Option caplin.blobs-archive-from-slot cannot be combined with caplin.snapgen: blob snapshots are built contiguously from Deneb
-[blobs-archive-from-slot=9000000 custom-config=config.yaml snapgen] Fatal: Option caplin.blobs-archive-from-slot cannot be combined with caplin.snapgen: blob snapshots are built contiguously from Deneb
 [blobs-archive-from-slot=9000000 use-engine-api snapgen] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=false blob-floor=[8626176 8918912 13868928]
-[blobs-archive-from-slot=9000000 use-engine-api custom-config=config.yaml snapgen] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=false blob-floor=[8626176 8918912 13868928]
 [config-file:blobs-archive-from-slot=9000000 snapgen] Fatal: Option caplin.blobs-archive-from-slot cannot be combined with caplin.snapgen: blob snapshots are built contiguously from Deneb
-[config-file:blobs-archive-from-slot=9000000 custom-config=config.yaml snapgen] Fatal: Option caplin.blobs-archive-from-slot cannot be combined with caplin.snapgen: blob snapshots are built contiguously from Deneb
 [config-file:blobs-archive-from-slot=9000000 use-engine-api snapgen] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=false blob-floor=[8626176 8918912 13868928]
-[config-file:blobs-archive-from-slot=9000000 use-engine-api custom-config=config.yaml snapgen] blocks=false states=false blobs=false from=0 download-from=0 archived-mode=false blob-floor=[8626176 8918912 13868928]
