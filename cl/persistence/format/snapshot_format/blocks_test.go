@@ -566,6 +566,22 @@ func TestReadBlockFromSnapshotTransactionList(t *testing.T) {
 				}
 				require.NotNil(t, read)
 
+				if version >= clparams.CapellaVersion {
+					require.NotNil(t, payload.Withdrawals)
+					require.Zero(t, payload.Withdrawals.Len())
+				} else {
+					require.Nil(t, payload.Withdrawals)
+				}
+				wantBlinded, err := source.Blinded()
+				require.NoError(t, err)
+				gotBlinded, err := block.Blinded()
+				require.NoError(t, err)
+				wantBlindedSSZ, err := wantBlinded.EncodeSSZ(nil)
+				require.NoError(t, err)
+				gotBlindedSSZ, err := gotBlinded.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, wantBlindedSSZ, gotBlindedSSZ)
+
 				wantSSZ, err := source.EncodeSSZ(nil)
 				require.NoError(t, err)
 				gotSSZ, err := block.EncodeSSZ(nil)

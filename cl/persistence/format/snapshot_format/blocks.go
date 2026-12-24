@@ -153,7 +153,11 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 	// We don't have beacon state here, but a zero BlockHash is a reliable indicator that
 	// execution is not yet enabled for this block.
 	if blockHash == (common.Hash{}) {
-		return blindedBlock.Full(&solid.TransactionsSSZ{}, nil), nil
+		var ws *solid.ListSSZ[*cltypes.Withdrawal]
+		if v >= clparams.CapellaVersion {
+			ws = cltypes.NewExecutionPayloadWithdrawals(v, cfg)
+		}
+		return blindedBlock.Full(&solid.TransactionsSSZ{}, ws), nil
 	}
 	txs, ws, err := executionReader.TransactionsAndWithdrawals(blockNumber, blockHash)
 	if err != nil {
