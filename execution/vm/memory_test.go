@@ -103,6 +103,27 @@ func TestMemoryResizeZeroesReusedBuffer(t *testing.T) {
 	}
 }
 
+// TestMemoryGrowsWordByWordOverReusedBuffer pins the zeroes of a reused buffer
+// grown one word at a time, as a contract writing past its memory end grows it.
+func TestMemoryGrowsWordByWordOverReusedBuffer(t *testing.T) {
+	t.Parallel()
+	var m Memory
+	m.Resize(memoryPageSize)
+	for i := range m.store {
+		m.store[i] = 0xFF
+	}
+	m.reset()
+
+	word := make([]byte, 32)
+	for size := uint64(32); size <= memoryPageSize; size += 32 {
+		m.Resize(size)
+		if got := m.store[size-32:]; !bytes.Equal(got, word) {
+			t.Fatalf("grow to %d: new word %#x", size, got)
+		}
+		m.store[size-1] = 0xEE
+	}
+}
+
 func TestMemoryResizeCapacity(t *testing.T) {
 	t.Parallel()
 	var m Memory

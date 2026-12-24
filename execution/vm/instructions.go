@@ -1430,7 +1430,7 @@ func (evm *EVM) output(mem *Memory, offset, size uint64) []byte {
 	}
 	if size > maxKeptCallOutput && evm.reusesOutput(evm.depth) {
 		ret := mem.store[offset : offset+size : offset+size]
-		evm.callOutputs().lent, mem.store = mem.store[:0], nil
+		evm.callOutputs().lent, mem.store, mem.zeroed = mem.store[:0], nil, 0
 		return ret
 	}
 	return mem.GetCopy(offset, size)
