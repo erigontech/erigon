@@ -930,9 +930,9 @@ type remappingNAT struct {
 func (n remappingNAT) AddMapping(protocol string, _, _ int, _ string, _ time.Duration) (uint16, error) {
 	<-n.release
 	if protocol == "tcp" {
-		return 40001, nil
+		return 4001, nil
 	}
-	return 40002, nil
+	return 4002, nil
 }
 func (remappingNAT) SupportsMapping() bool { return true }
 
@@ -959,8 +959,8 @@ func TestServerAdvertisesMappedPorts(t *testing.T) {
 	srv := startRemappedServer(t, n)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		self := srv.Self()
-		assert.Equal(c, 40001, self.TCP())
-		assert.Equal(c, 40002, self.UDP())
+		assert.Equal(c, 4001, self.TCP())
+		assert.Equal(c, 4002, self.UDP())
 		assert.Equal(c, self.URLv4(), *srv.localnodeAddrCache.Load())
 	}, 10*time.Second, 5*time.Millisecond)
 
