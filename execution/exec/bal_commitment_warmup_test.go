@@ -495,6 +495,28 @@ func TestStateSampleColdGatesEachDomain(t *testing.T) {
 	keys := [][]byte{{1}, {2}, {3}}
 	require.Equal(t, coldState{storage: true}, stateSampleCold(context.Background(), domainColdPrefetcher{cold: kv.StorageDomain}, keys, keys, 1000, 1000))
 	require.Equal(t, coldState{accounts: true}, stateSampleCold(context.Background(), domainColdPrefetcher{cold: kv.AccountsDomain}, keys, keys, 1000, 1000))
+	require.Equal(t, coldState{code: true}, stateSampleCold(context.Background(), domainColdPrefetcher{cold: kv.CodeDomain}, keys, keys, 1000, 1000))
+}
+
+// domainRecorder records the keys each domain was asked to prefetch.
+type domainRecorder struct {
+	mu   *sync.Mutex
+	keys map[kv.Domain][][]byte
+}
+
+func (r domainRecorder) PrefetchLatest(_ context.Context, domain kv.Domain, keys [][]byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.keys[domain] = append(r.keys[domain], keys...)
+	return 0, nil
+}
+
+func TestPrefetchBALStateReadsTheCodeOfColdCode(t *testing.T) {
+	bal := types.BlockAccessList{{Address: common.Address{1}}, {Address: common.Address{2}}}
+	rec := domainRecorder{mu: &sync.Mutex{}, keys: map[kv.Domain][][]byte{}}
+	prefetchBALState(context.Background(), prefetcherDB{p: rec}, bal, coldState{code: true})
+	require.ElementsMatch(t, [][]byte{bal[0].Address[:], bal[1].Address[:]}, rec.keys[kv.CodeDomain])
+	require.Empty(t, rec.keys[kv.AccountsDomain])
 }
 
 func TestStateSampleColdKeepsThePerKeyWarmupWhenTheBatchCannotRead(t *testing.T) {
