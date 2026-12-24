@@ -291,16 +291,26 @@ func New(
 
 	dirs := stack.Config().Dirs
 	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet())
-	if embeddedCaplin && !caplinConfig.EnableEngineAPI {
+	if embeddedCaplin {
+		if caplinConfig.EnableEngineAPI {
+			caplinConfig.RetentionSet = false
+			caplinConfig.Retention = clparams.CaplinRetention{}
+		}
 		if err := caplin1.ResolveCaplinRetention(ctx, dirs, config.Snapshot.ChainName, &caplinConfig, logger); err != nil {
 			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
+		}
+		if caplinConfig.EnableEngineAPI && caplinConfig.Retention != (clparams.CaplinRetention{}) {
+			return nil, fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",
+				caplinConfig.Retention.Flags())
 		}
 		if caplinConfig.SnapshotGenerationEnabled && caplinConfig.Retention.Sidecars.FromSlot() > 0 {
 			return nil, fmt.Errorf("--caplin.snapgen cannot be combined with stored Caplin retention %s: blob snapshots are built contiguously from Deneb", caplinConfig.Retention.Flags())
 		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
 		config.CaplinConfig.RetentionStored = caplinConfig.RetentionStored
-		if caplinConfig.ColumnKeepSlots > 0 && caplinConfig.ColumnKeepSlots < caplinConfig.Retention.Sidecars.Distance() {
+		_, beaconCfg := clparams.GetConfigsByNetwork(clparams.NetworkType(config.NetworkID))
+		columnsKept := max(caplinConfig.Retention.Sidecars.Distance(), beaconCfg.MinEpochsForDataColumnSidecarsRequests*beaconCfg.SlotsPerEpoch)
+		if caplinConfig.RetentionStored && caplinConfig.ColumnKeepSlots > 0 && caplinConfig.ColumnKeepSlots < columnsKept {
 			return nil, fmt.Errorf("--caplin.columns-keep-slots=%d keeps fewer data columns than the stored Caplin retention %s: remove --caplin.columns-keep-slots",
 				caplinConfig.ColumnKeepSlots, caplinConfig.Retention.Flags())
 		}
