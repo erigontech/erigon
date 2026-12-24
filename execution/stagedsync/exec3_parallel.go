@@ -3094,8 +3094,19 @@ func (be *blockExecutor) staleReadSet(txIdx int, rs state.ReadSet) (stale bool, 
 			}
 			return state.VersionStale
 		}, false, "")
+	if v != state.VersionValid && rerunCauseProbe {
+		sender, _ := be.tasks[tx].TxSender()
+		be.blockState.ValidateReadSet(txIdx, rs, func(rv, wv state.Version) state.VersionValidity {
+			if rv == wv {
+				return state.VersionValid
+			}
+			return state.VersionInvalid
+		}, true, fmt.Sprintf("RERUN blk=%d tx=%d cb=%x snd=%x", be.blockNum, txIdx, be.coinbase.Value(), sender.Value()))
+	}
 	return v != state.VersionValid, blocker, v == state.VersionValid || v == state.VersionStale
 }
+
+var rerunCauseProbe = dbg.EnvBool("RERUN_CAUSE_PROBE", false)
 
 // runDepOrderValidation is the dependency-ordered validation pass. It finalizes the
 // contiguous validated-but-not-finalized prefix, then validates the dependency-ready
