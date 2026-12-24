@@ -2939,14 +2939,25 @@ func TestRetryBudgetCountsTheSizeSlack(t *testing.T) {
 
 func TestReannounceRevokedRetry(t *testing.T) {
 	for _, loss := range []string{"disconnect", "stream"} {
-		for _, timing := range []string{"beforeClaim", "afterClaim"} {
-			t.Run(loss+"/"+timing, func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			duringSend bool
+			sendErr    error
+		}{
+			{"beforeClaim", true, nil},
+			{"afterClaim", false, nil},
+			{"duringFailedSend", true, context.DeadlineExceeded},
+			{"afterFailedSend", false, errPeerGone},
+		} {
+			t.Run(loss+"/"+tc.name, func(t *testing.T) {
 				a := newAnnounceFetchTest(t)
 				h1, h2 := [32]byte{1}, [32]byte{2}
 				from, to := [64]byte{1}, [64]byte{2}
 				announce := func() { a.announceSized(t, to, 131*1024, h1, h2) }
 				a.announceSized(t, from, 131*1024, h1, h2)
 				announce()
+				// h1 has been claimed when the connection drops. h2 is still reserved.
+				a.sendErr = tc.sendErr
 				a.onSend = func() {
 					if loss == "stream" {
 						a.fetch.dropSentryAlternates(a.sentryClient)
@@ -2954,18 +2965,26 @@ func TestReannounceRevokedRetry(t *testing.T) {
 						a.fetch.dropAlternate(fetchPeer{a.sentryClient, to})
 					}
 					assert.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: gointerfaces.ConvertHashToH512(to)}))
-					if timing == "beforeClaim" {
+					if tc.duringSend {
 						announce()
 					}
 				}
 				a.timeoutSweep()
 				require.Equal(t, [][64]byte{from, to}, a.requestedFrom)
-				if timing == "afterClaim" {
+				a.sendErr = nil
+				if !tc.duringSend {
 					announce()
 				}
 				a.timeoutSweep()
-				require.Equal(t, [][64]byte{from, to, to}, a.requestedFrom)
-				require.Equal(t, Hashes(h2[:]), a.sentHashes[2])
+				if tc.sendErr == nil {
+					require.Equal(t, []Hashes{h2[:]}, a.sentHashes[2:])
+				} else {
+					require.Equal(t, []Hashes{h1[:], h2[:]}, a.sentHashes[2:])
+				}
+				for _, peer := range a.requestedFrom[2:] {
+					require.Equal(t, to, peer)
+				}
+				require.Empty(t, a.fetch.alternatesOf)
 			})
 		}
 	}
@@ -3217,7 +3236,7 @@ func TestDisconnectedPeerIsNotKeptByALateAnnouncementOrFailedSend(t *testing.T) 
 	a.announce(t, gone, hashSent)
 	a.timeoutSweep() // gone is asked for hashSent
 	require.NoError(t, a.fetch.handleNewPeer(a.sentryClient, &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(gone), EventId: sentryproto.PeerEvent_Disconnect}))
-	a.fetch.retryFailed(fetchPeer{a.sentryClient, gone}, a.fetch.lastRetryID, hashSent[:], *a.now, context.Canceled) // its retry send failed after the disconnect
+	a.fetch.finishRetry(fetchPeer{a.sentryClient, gone}, a.fetch.lastRetryID, hashSent[:], context.Canceled) // its retry send failed after the disconnect
 
 	a.announce(t, peerA, hashLate)
 	a.announce(t, gone, hashLate) // buffered before the disconnect, handled after it

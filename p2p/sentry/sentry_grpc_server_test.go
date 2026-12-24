@@ -1722,7 +1722,11 @@ type mockPeerEventsStream struct {
 
 func (m *mockPeerEventsStream) Send(e *sentryproto.PeerEvent) error {
 	if m.pauseConnect != nil && e.EventId == sentryproto.PeerEvent_Connect {
-		<-m.pauseConnect
+		select {
+		case <-m.pauseConnect:
+		case <-m.ctx.Done():
+			return m.ctx.Err()
+		}
 	}
 	m.events = append(m.events, e)
 	return nil
@@ -1894,10 +1898,15 @@ func TestPeerEventsOverflowDuringReplay(t *testing.T) {
 		ss.SetSharedPeerStore(store)
 		pi, id := newTestPeerInfoWithEth(t)
 		store.peers[id] = pi
-		resume := make(chan struct{})
-		slow := &mockPeerEventsStream{ctx: t.Context(), pauseConnect: resume}
+		// The transport only cancels a flow-controlled Send after the handler returns.
+		transport, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		slow := &mockPeerEventsStream{ctx: transport, pauseConnect: make(chan struct{})}
 		done := make(chan error, 1)
-		go func() { done <- ss.PeerEvents(nil, slow) }()
+		go func() {
+			done <- ss.PeerEvents(nil, slow)
+			cancel()
+		}()
 		synctest.Wait()
 		store.mu.Lock()
 		before := peerEventOverflows.GetValue()
@@ -1905,8 +1914,13 @@ func TestPeerEventsOverflowDuringReplay(t *testing.T) {
 			store.notify(pi, sentryproto.PeerEvent_Disconnect)
 		}
 		store.mu.Unlock()
-		close(resume)
-		require.Equal(t, codes.ResourceExhausted, status.Code(<-done))
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
+		default:
+			t.Fatal("overflow did not end the handler while Send was blocked")
+		}
 		require.Empty(t, store.subscribers)
 		require.Equal(t, before+1, peerEventOverflows.GetValue())
 	})

@@ -1593,7 +1593,7 @@ type peerSubscription struct {
 }
 
 // notify runs under store.mu with the membership change. Only enqueue here.
-// The PeerEvents handler is the sole writer to its transport.
+// Each subscription has one transport writer.
 func (store *PeerStore) notify(pi *PeerInfo, kind sentryproto.PeerEvent_PeerEventId) {
 	version := pi.EthProtocol()
 	if len(store.subscribers) == 0 {
@@ -1619,12 +1619,6 @@ func (ss *GrpcServer) PeerEvents(_ *sentryproto.PeerEventsRequest, server sentry
 	defer cancel(nil)
 	stop := context.AfterFunc(ss.ctx, func() { cancel(nil) })
 	defer stop()
-	// A direct transport may be waiting for queue space in Send while the
-	// client is still open. Interrupt it on overflow or server shutdown.
-	if local, ok := server.(*libsentry.SentryStreamS[*sentryproto.PeerEvent]); ok {
-		stopSend := context.AfterFunc(ctx, func() { local.Err(context.Cause(ctx)) })
-		defer stopSend()
-	}
 	updates := &peerSubscription{
 		events: make(chan *sentryproto.PeerEvent, libsentry.MessagesQueueSize/2),
 		cancel: cancel,
@@ -1648,27 +1642,43 @@ func (ss *GrpcServer) PeerEvents(_ *sentryproto.PeerEventsRequest, server sentry
 		store.mu.Unlock()
 	}()
 
+	// Send can block on flow control until the RPC returns and the
+	// transport closes the stream. Keep a single writer per subscription.
+	done := make(chan error, 1)
+	go func() { done <- updates.send(ctx, server, replay) }()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+	}
+	if errors.Is(context.Cause(ctx), errPeerEventOverflow) {
+		return errPeerEventOverflow
+	}
+	return err
+}
+
+func (sub *peerSubscription) send(ctx context.Context, server sentryproto.Sentry_PeerEventsServer, replay [][64]byte) error {
 	for _, id := range replay {
 		if ctx.Err() != nil {
-			break
+			return nil
 		}
 		if err := server.Send(&sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(id), EventId: sentryproto.PeerEvent_Connect}); err != nil {
 			return err
 		}
 	}
-	for ctx.Err() == nil {
+	for {
 		select {
 		case <-ctx.Done():
-		case event := <-updates.events:
+			return nil
+		case event := <-sub.events:
+			if ctx.Err() != nil {
+				return nil
+			}
 			if err := server.Send(event); err != nil {
 				return err
 			}
 		}
 	}
-	if errors.Is(context.Cause(ctx), errPeerEventOverflow) {
-		return errPeerEventOverflow
-	}
-	return nil
 }
 
 func (ss *GrpcServer) AddPeer(_ context.Context, req *sentryproto.AddPeerRequest) (*sentryproto.AddPeerReply, error) {
