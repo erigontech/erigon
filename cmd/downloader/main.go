@@ -637,8 +637,11 @@ func manifest() error {
 		return err
 	}
 	files = slices.DeleteFunc(files, func(name string) bool {
-		if isPrivate(name) || !strings.HasSuffix(name, ".torrent") {
-			return isPrivate(name)
+		if isPrivate(name) {
+			return true
+		}
+		if !strings.HasSuffix(name, ".torrent") {
+			return false
 		}
 		mi, err := metainfo.LoadFromFile(filepath.Join(dirs.Snap, filepath.FromSlash(name)))
 		return err == nil && downloader.NamesPrivateData(isPrivate, mi)
