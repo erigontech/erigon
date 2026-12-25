@@ -42,7 +42,6 @@ func (g *genesisDB) Initialize(state *state.CachingBeaconState) error {
 	if err != nil {
 		return err
 	}
-	// No need to initialize.
 	if state == nil || (initialized && g.beaconConfig.GetCurrentStateVersion(g.beaconConfig.GenesisEpoch) < clparams.IzarVersion) {
 		return nil
 	}
@@ -58,7 +57,7 @@ func (g *genesisDB) Initialize(state *state.CachingBeaconState) error {
 		return err
 	}
 	if !bytes.Equal(stored, enc) {
-		return errors.New("the supplied genesis state differs from the one stored, use a new data directory for another genesis")
+		return errors.New("the supplied genesis state differs from the one stored, the cause can be another genesis state file or a change of the config or of the Erigon version, use a new data directory for another genesis")
 	}
 	return nil
 }
@@ -68,7 +67,11 @@ func (g *genesisDB) readGenesisSSZ() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return utils.DecompressSnappy(enc, false)
+	decompressed, err := utils.DecompressSnappy(enc, false)
+	if err != nil {
+		return nil, fmt.Errorf("stored %s is damaged, maybe by an interrupted first write, delete it and start again with the same genesis state: %w", genesisStateFileName, err)
+	}
+	return decompressed, nil
 }
 
 func (g *genesisDB) ReadGenesisState() (*state.CachingBeaconState, error) {
