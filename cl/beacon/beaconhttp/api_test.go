@@ -69,6 +69,19 @@ func TestHandleEndpoint_UsesSSZForPreferredWeightedAccept(t *testing.T) {
 	}
 }
 
+func TestHandleEndpoint_ReadsEveryAcceptLine(t *testing.T) {
+	h := HandleEndpointFunc(func(w http.ResponseWriter, r *http.Request) (*BeaconResponse, error) {
+		return NewBeaconResponse(testSSZResponse{}), nil
+	})
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
+	req.Header["Accept"] = []string{"application/json;q=0.5", "application/octet-stream"}
+	rr := httptest.NewRecorder()
+	h(rr, req)
+
+	require.Equal(t, "application/octet-stream", rr.Header().Get("Content-Type"))
+}
+
 func TestHandleEndpoint_UsesJSONForPreferredSSZAcceptWhenResponseDoesNotSupportSSZ(t *testing.T) {
 	h := HandleEndpointFunc(func(w http.ResponseWriter, r *http.Request) (*BeaconResponse, error) {
 		return NewBeaconResponse(map[string]any{"ok": true}), nil
