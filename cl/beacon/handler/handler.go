@@ -577,7 +577,7 @@ func (a *ApiHandler) init() {
 			}
 
 			if a.routerCfg.Debug {
-				r.Get("/debug/fork_choice", a.GetEthV1DebugBeaconForkChoice)
+				r.Get("/debug/fork_choice", beaconhttp.HandleEndpointFunc(a.GetEthV1DebugBeaconForkChoice))
 				r.Get("/debug/beacon/data_column_sidecars/{block_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1DebugBeaconDataColumnSidecars))
 			}
 			if a.routerCfg.Config {
