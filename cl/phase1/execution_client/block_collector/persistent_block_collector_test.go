@@ -19,6 +19,7 @@ package block_collector
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -121,7 +122,7 @@ func newFlushTestHarness(t *testing.T, frozen uint64) *flushTestHarness {
 	).AnyTimes()
 
 	persistDir := filepath.Join(t.TempDir(), "collector")
-	c := NewPersistentBlockCollector(log.New(), engine, &clparams.MainnetBeaconConfig, persistDir)
+	c := NewPersistentBlockCollector(log.New(), engine, &clparams.MainnetBeaconConfig, persistDir, nil)
 	require.NotNil(t, c)
 	t.Cleanup(func() { _ = c.Close() })
 
@@ -500,9 +501,78 @@ func TestFlushSingleFCUWhenBelowBatchSize(t *testing.T) {
 	require.Equal(t, blockHash(last), h.fcuHeads[0])
 }
 
+func TestFlushReportsEveryFCUVerdict(t *testing.T) {
+	origBatchSize := batchSize
+	batchSize = 2
+	t.Cleanup(func() { batchSize = origBatchSize })
+
+	type verdict struct {
+		hash  common.Hash
+		valid bool
+		err   error
+	}
+	invalid := &execution_client.InvalidPayloadError{}
+	replies := []verdict{{err: invalid}, {}, {valid: true}}
+	insertErr := errors.New("insert failed")
+
+	for _, tc := range []struct {
+		name      string
+		insertErr error // returned by the second InsertBlocks
+		heads     []int // indices of the blocks named by the FCUs
+	}{
+		{name: "all batches", heads: []int{1, 3, 4}},
+		{name: "insert fails", insertErr: insertErr, heads: []int{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			engine.EXPECT().FrozenBlocks(gomock.Any()).Return(uint64(0))
+			engine.EXPECT().CurrentHeader(gomock.Any()).Return(nil, nil).AnyTimes()
+			inserts, fcus := 0, 0
+			engine.EXPECT().InsertBlocks(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(context.Context, []*types.Block) error {
+					if inserts++; inserts == 2 {
+						return tc.insertErr
+					}
+					return nil
+				},
+			).AnyTimes()
+			engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
+					reply := replies[fcus]
+					fcus++
+					return nil, reply.valid, reply.err
+				},
+			).AnyTimes()
+
+			var got []verdict
+			c := NewPersistentBlockCollector(log.New(), engine, &clparams.MainnetBeaconConfig, t.TempDir(),
+				func(hash common.Hash, valid bool, err error) { got = append(got, verdict{hash, valid, err}) })
+			require.NotNil(t, c)
+			t.Cleanup(func() { _ = c.Close() })
+
+			var hashes []common.Hash
+			prev := common.Hash{}
+			for i := range 5 {
+				block := makeBeaconBlock(t, uint64(i+1), 'a', prev)
+				require.NoError(t, c.AddBlock(block))
+				prev = blockHash(block)
+				hashes = append(hashes, prev)
+			}
+
+			require.ErrorIs(t, c.Flush(t.Context()), tc.insertErr)
+
+			var want []verdict
+			for i, head := range tc.heads {
+				want = append(want, verdict{hashes[head], replies[i].valid, replies[i].err})
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
+
 func TestPersistentBlockCollectorCloseLeavesNoGoroutine(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
-	c := NewPersistentBlockCollector(log.New(), nil, &clparams.MainnetBeaconConfig, t.TempDir())
+	c := NewPersistentBlockCollector(log.New(), nil, &clparams.MainnetBeaconConfig, t.TempDir(), nil)
 	require.NotNil(t, c)
 	require.NoError(t, c.Close())
 }
@@ -512,7 +582,7 @@ func TestPersistentBlockCollectorCloseLeavesNoGoroutine(t *testing.T) {
 func TestPersistentBlockCollectorCloseOnFailedOpen(t *testing.T) {
 	notADir := filepath.Join(t.TempDir(), "file")
 	require.NoError(t, os.WriteFile(notADir, nil, 0o600))
-	var c BlockCollector = NewPersistentBlockCollector(log.New(), nil, &clparams.MainnetBeaconConfig, notADir)
+	var c BlockCollector = NewPersistentBlockCollector(log.New(), nil, &clparams.MainnetBeaconConfig, notADir, nil)
 	require.Nil(t, c, "the open must fail on a regular file for this test to reach the guard")
 	require.NoError(t, c.Close())
 }
