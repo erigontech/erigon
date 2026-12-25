@@ -176,7 +176,7 @@ type TransactionState struct {
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
 	// Block-STM invariant holds (versionMap mutated only at pre-exec seed and flush).
-	origins WriteSet
+	origins originSet
 	// committedBase memoizes the per-tx committed (pre-block) account fallback for
 	// accountBase. The base reader can serve the published writes of lower txs,
 	// so the memo keeps the attempt's view consistent; its read-only callers share the
@@ -368,7 +368,7 @@ func (ts *TransactionState) Reset() {
 	// originals in ts.writes are no longer referenced after the
 	// boundary call, so recycle can take every VW back.
 	ts.writes.recycle()
-	ts.origins.ReleaseAndReset()
+	ts.origins.reset()
 	ts.recordAccess = false
 	ts.accountReadDuration = 0
 	ts.accountReadCount = 0
@@ -536,7 +536,7 @@ func (ts *TransactionState) Close() {
 	// Safe to pool: Writes/FinalizedWrites hand out deep clones, and the
 	// set is unexported, so nothing outside holds a raw VersionedWrite.
 	ts.writes.ReleaseAndReset()
-	ts.origins.ReleaseAndReset()
+	ts.origins.reset()
 	journal.release()
 }
 
@@ -3172,34 +3172,56 @@ func (ts *TransactionState) recordStorageOrigin(addr accounts.Address, key accou
 	if ts.noOrigins {
 		return
 	}
-	vw := getVWStorage()
-	vw.WriteHeader = WriteHeader{Address: addr, Key: key, Path: StoragePath, Version: Version{TxIndex: originIndex}}
-	vw.Val = val
-	ts.origins.SetStorage(addr, key, vw)
+	ts.origins.slots = append(ts.origins.slots, originSlot{originStorageKey{addr, key}, val})
 }
 
 func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
 	if ts.noOrigins {
 		return
 	}
-	vw := getVWAddress()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: originIndex}}
-	vw.Val = acc
-	ts.origins.SetAddress(addr, vw)
+	ts.origins.accounts = append(ts.origins.accounts, originAccount{addr, acc})
 }
 
 // PublishOrigins publishes this tx's collected committed-base origins into the versionMap's
 // lock-free origin layer (write-once), so later reads resolve the pre-block base without taking
 // an account's e.mu. The origin is immutable pre-block state, so it lives outside the OCC cells.
 func (ts *TransactionState) PublishOrigins() {
-	ws := &ts.origins
-	for addr, vw := range ws.address {
-		ts.blockState.StoreOriginAccount(addr, vw.Val)
+	for _, o := range slices.Backward(ts.origins.accounts) {
+		ts.blockState.StoreOriginAccount(o.addr, o.acc)
 	}
-	for addr, inner := range ws.storage {
-		for key, vw := range inner {
-			ts.blockState.StoreOriginStorage(addr, key, vw.Val)
-		}
+	for _, o := range slices.Backward(ts.origins.slots) {
+		ts.blockState.StoreOriginStorage(o.addr, o.key, o.val)
 	}
-	ws.ReleaseAndReset()
+	ts.origins.reset()
+}
+
+type originAccount struct {
+	addr accounts.Address
+	acc  *accounts.Account
+}
+
+type originSlot struct {
+	originStorageKey
+	val uint256.Int
+}
+
+// originSet may hold one cell twice. Publishing is write-once, so PublishOrigins
+// walks it newest first and the last record of a cell wins.
+type originSet struct {
+	accounts []originAccount
+	slots    []originSlot
+}
+
+func (o *originSet) IsEmpty() bool { return len(o.accounts) == 0 && len(o.slots) == 0 }
+
+func (o *originSet) reset() {
+	clear(o.accounts)
+	o.accounts = o.accounts[:0]
+	o.slots = o.slots[:0]
+	if cap(o.accounts) > maxPooledEntries {
+		o.accounts = nil
+	}
+	if cap(o.slots) > maxPooledEntries {
+		o.slots = nil
+	}
 }
