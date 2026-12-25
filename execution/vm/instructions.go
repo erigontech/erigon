@@ -76,28 +76,8 @@ func stMul(_ uint64, scope *CallContext) string {
 
 func opDiv(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	x, y := scope.Stack.pop1Peek1()
-	if y[0]&(y[0]-1) == 0 {
-		if n, ok := log2Exact(y); ok {
-			y.Rsh(x, n)
-			return pc, nil, nil
-		}
-	}
 	y.Div(x, y)
 	return pc, nil, nil
-}
-
-// log2Exact returns n and true when y == 2^n. Contracts compiled before SHR
-// divide by 2^n, and uint256.Div runs the full long division for them.
-func log2Exact(y *uint256.Int) (uint, bool) {
-	switch {
-	case y[3] != 0:
-		return 192 + uint(bits.TrailingZeros64(y[3])), y[0]|y[1]|y[2]|y[3]&(y[3]-1) == 0
-	case y[2] != 0:
-		return 128 + uint(bits.TrailingZeros64(y[2])), y[0]|y[1]|y[2]&(y[2]-1) == 0
-	case y[1] != 0:
-		return 64 + uint(bits.TrailingZeros64(y[1])), y[0]|y[1]&(y[1]-1) == 0
-	}
-	return uint(bits.TrailingZeros64(y[0])), y[0] != 0 && y[0]&(y[0]-1) == 0
 }
 
 func stDiv(_ uint64, scope *CallContext) string {
@@ -463,11 +443,14 @@ func opSAR(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 
 func opKeccak256(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	offset, size := scope.Stack.pop1Peek1()
-	data := scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
-
-	hash := crypto.Keccak256Hash(data)
-	size.SetBytes(hash[:])
+	keccakWord(size, scope.Memory.GetPtr(offset.Uint64(), size.Uint64()))
 	return pc, nil, nil
+}
+
+// keccakWord sets z to the Keccak-256 hash of data.
+func keccakWord(z *uint256.Int, data []byte) {
+	hash := crypto.Keccak256Hash(data)
+	z.SetBytes32(hash[:])
 }
 
 func (ctx *CallContext) addressWord(index addressWordIndex, address accounts.Address) *uint256.Int {
