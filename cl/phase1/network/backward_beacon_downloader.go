@@ -1205,11 +1205,14 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		if err != nil {
 			return err
 		}
-		if slot == nil || *slot == 0 {
+		if slot == nil {
 			break
 		}
 		if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, *slot, slotToDownload+1); err != nil {
 			return err
+		}
+		if *slot == 0 {
+			break
 		}
 
 		var skippedBlock *cltypes.SignedBeaconBlock

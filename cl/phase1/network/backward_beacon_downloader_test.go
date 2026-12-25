@@ -3476,7 +3476,7 @@ func TestBackwardBeaconDownloaderCountsOnlyProcessedBlocks(t *testing.T) {
 	require.Equal(t, uint64(9), b.Progress())
 }
 
-func TestBackwardBeaconDownloaderDownloadsAgainABlockWhoseBodyWasPruned(t *testing.T) {
+func TestBackwardBeaconDownloaderSkipStopsAtAPrunedBody(t *testing.T) {
 	blocks := []*cltypes.SignedBeaconBlock{makeDenebBlock(100), makeDenebBlock(101), makeDenebBlock(102)}
 	linkBeaconBlocks(t, blocks...)
 	topRoot, err := blocks[2].Block.HashSSZ()
@@ -3490,7 +3490,7 @@ func TestBackwardBeaconDownloaderDownloadsAgainABlockWhoseBodyWasPruned(t *testi
 	}{
 		{name: "stored bodies are skipped", wantExpected: blocks[0].Block.ParentRoot, wantProgress: 99},
 		{name: "skip stops at the first pruned body", pruneTo: 101, wantExpected: blocks[1].Block.ParentRoot, wantProgress: 100},
-		{name: "a pruned top body is downloaded", pruneTo: 103, wantExpected: topRoot, wantProgress: 102},
+		{name: "a pruned top body is not skipped", pruneTo: 103, wantExpected: topRoot, wantProgress: 102},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
@@ -3508,6 +3508,51 @@ func TestBackwardBeaconDownloaderDownloadsAgainABlockWhoseBodyWasPruned(t *testi
 			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
 			require.Equal(t, tt.wantExpected, downloader.expectedRoot)
 			require.Equal(t, tt.wantProgress, downloader.Progress())
+		})
+	}
+}
+
+func TestBackwardBeaconDownloaderSkipDeletesStaleCanonicalRootsAboveTheParent(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		parentSlot   uint64
+		wantProgress uint64
+	}{
+		{name: "parent above slot 0", parentSlot: 5000, wantProgress: 4999},
+		{name: "parent at slot 0", wantProgress: 49},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			staleSlot, childSlot := tt.parentSlot+20, tt.parentSlot+50
+			blocks := []*cltypes.SignedBeaconBlock{makeDenebBlock(tt.parentSlot), makeDenebBlock(childSlot)}
+			linkBeaconBlocks(t, blocks...)
+			parentRoot, err := blocks[0].Block.HashSSZ()
+			require.NoError(t, err)
+			topRoot, err := blocks[1].Block.HashSSZ()
+			require.NoError(t, err)
+
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, block := range blocks {
+					if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+						return err
+					}
+				}
+				return beacon_indicies.MarkRootCanonical(tx, staleSlot, hash(0x20))
+			}))
+			downloader := &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: topRoot, beaconCfg: &clparams.MainnetBeaconConfig, db: db}
+			downloader.slotToDownload.Store(childSlot)
+
+			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+			require.Equal(t, tt.wantProgress, downloader.Progress())
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				want := map[uint64]common.Hash{tt.parentSlot: parentRoot, childSlot: topRoot}
+				for slot := tt.parentSlot; slot <= childSlot; slot++ {
+					got, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+					require.NoError(t, err)
+					require.Equal(t, want[slot], got, "canonical root at slot %d", slot)
+				}
+				return nil
+			}))
 		})
 	}
 }
@@ -3545,8 +3590,10 @@ func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.
 		}
 		return beacon_indicies.PruneBlocks(tx, 103)
 	}))
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	downloader := &BackwardBeaconDownloader{
-		ctx:             t.Context(),
+		ctx:             ctx,
 		expectedRoot:    topRoot,
 		httpFallbackURL: server.URL,
 		beaconCfg:       &cfg,
@@ -3563,9 +3610,9 @@ func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.
 		})
 	})
 
-	require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+	require.NoError(t, downloader.trySkipToExistingBlock(ctx))
 	require.Equal(t, common.Hash(topRoot), downloader.expectedRoot)
-	require.NoError(t, downloader.RequestMore(t.Context()))
+	require.NoError(t, downloader.RequestMore(ctx))
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(102, topRoot))
 		require.NoError(t, err)
