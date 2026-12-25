@@ -1,7 +1,7 @@
 package main
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -52,14 +52,25 @@ func TestDecodeFixturesRejectsTrailingData(t *testing.T) {
 	for _, trailer := range []string{` {"second":{}}`, ` garbage`} {
 		path := filepath.Join(t.TempDir(), "fixtures.json")
 		require.NoError(t, os.WriteFile(path, []byte(`{"first":{}}`+trailer), 0o600))
-		require.Error(t, decodeFixtures(path, func(_ string, dec *json.Decoder) error { var raw json.RawMessage; return dec.Decode(&raw) }), trailer)
+		require.Error(t, decodeFixtures(path, func(string, jsontext.Value, int64) error { return nil }), trailer)
 	}
 }
 
 func TestDecodeFixturesRejectsDuplicateNames(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fixtures.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{"a":{},"a":{}}`), 0o600))
-	require.Error(t, decodeFixtures(path, func(_ string, dec *json.Decoder) error { var raw json.RawMessage; return dec.Decode(&raw) }))
+	require.Error(t, decodeFixtures(path, func(string, jsontext.Value, int64) error { return nil }))
+}
+
+func TestDecodeFixturesAcceptsWhatEncodingJSONAccepts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fixtures.json")
+	require.NoError(t, os.WriteFile(path, []byte("{\"a\":{\"note\":\"x\",\"note\":\"y\"},\"b\":{\"note\":\"\xff\"}}"), 0o600))
+	var names []string
+	require.NoError(t, decodeFixtures(path, func(name string, _ jsontext.Value, _ int64) error {
+		names = append(names, name)
+		return nil
+	}))
+	require.Equal(t, []string{"a", "b"}, names)
 }
 
 func TestLoadZkevmWitnessesKeepsReferenceWhenExcludedFixtureDiffers(t *testing.T) {
@@ -86,12 +97,4 @@ func TestRunZkevmTestFileDecodesFilteredFixtures(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(`{"bad": {"network":"Amsterdam","genesisBlockHeader":{"gasLimit":"zz"}}}`), 0o600))
 	_, err := runZkevmTestFile(dir, path, regexp.MustCompile("^none$"), nil)
 	require.ErrorContains(t, err, "fixture bad")
-}
-
-func TestDecodeFixturesRejectsUnconsumedFixture(t *testing.T) {
-	for _, body := range []string{`{"a":{},"b":{}}`, `{"a":"x"}`} {
-		path := filepath.Join(t.TempDir(), "fixtures.json")
-		require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
-		require.Error(t, decodeFixtures(path, func(string, *json.Decoder) error { return nil }), body)
-	}
 }

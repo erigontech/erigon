@@ -22,6 +22,10 @@ a legend of the classes and the measures and a table with the measures of each c
 The status of Erigon comes from its diff, in %, from the fastest other client, the same on
 both sides: within +-5% is even (white), from 30% on is a clear lead or lag (double green, double red);
 errors or no Erigon result are a cross.
+After the overviews, when the reports have the resources of the client process (node), a table with
+its CPU at the highest QPS of each test, with the same status rule, and its max RSS over the run, not
+compared since it includes the mapped files. The eth_subscribe tests are left out of the CPU table:
+their load is so low that the CPU is the block processing. The CPU at every QPS is in the details.
 p50, p90 and p95 are the median over the repetitions, max is the worst one.
 HTTP is the share of requests answered with HTTP 200, RPC the share of requests
 answered with a result and no JSON-RPC error; both are the worst over the repetitions.
@@ -54,8 +58,11 @@ def load_results(root):
             excluded.append((label, client))
             continue
         for step in report["results"]:
+            nodes = [r["node"] for r in step.get("testRepetitions") or [] if r.get("node")]
             if step.get("error"):
-                results.setdefault(label, {}).setdefault(client, {})[step["qps"]] = {"failed": "dead", "error": step["error"]}
+                stats = {"failed": "dead", "error": step["error"]}
+                results.setdefault(label, {}).setdefault(client, {})[step["qps"]] = stats
+                add_resources(stats, nodes)
                 continue
             reps = [r["vegetaReport"] for r in step["testRepetitions"]]
             stats = results.setdefault(label, {}).setdefault(client, {})[step["qps"]] = {
@@ -67,6 +74,7 @@ def load_results(root):
             }
             if all("90th" in r["latencies"] for r in reps):
                 stats["p90"] = statistics.median(r["latencies"]["90th"] for r in reps) / 1e6
+            add_resources(stats, nodes)
             apis = load_apis(step["testRepetitions"])
             if apis:
                 stats["apis"] = apis
@@ -74,6 +82,15 @@ def load_results(root):
         steps = {q for c in results.get(label, {}).values() for q in c}
         results.setdefault(label, {})[client] = {q: {"failed": "excluded"} for q in steps}
     return results
+
+
+def add_resources(stats, nodes):
+    """Add the CPU, in % of one thread, and the max RSS of the client process, when the repetitions have them."""
+    cpu = [100 * n["cpuSeconds"] / n["seconds"] for n in nodes if n["seconds"] > 0]
+    if cpu:
+        stats["cpu"] = statistics.median(cpu)
+    if nodes:
+        stats["rss"] = max(n["rssMaxBytes"] for n in nodes)
 
 
 def load_patterns(root):
@@ -338,23 +355,88 @@ def render_overview(results, percentile):
     return "\n".join(lines)
 
 
+def render_cpu(results):
+    """Return the CPU of each client at the highest QPS of each test and its max RSS, as a plain-text
+    code block like the overviews, or None when no report has them."""
+    clients = sorted({c for label in results for c in results[label]}, key=lambda c: (client_rank(c), c))
+    rows = []
+    for label in sorted(results):
+        if label.startswith("eth_subscribe"):
+            continue
+        qps = max((q for steps in results[label].values() for q in steps), key=float, default=None)
+        steps = {c: results[label][c].get(qps) for c in results[label]}
+        alive = {c: s for c, s in steps.items() if s and not is_failed(s)}
+        if not any(s.get("cpu") for s in alive.values()):
+            continue
+        best_rpc = max(s["rpc_success"] for s in alive.values())
+        ok = {c: s["cpu"] for c, s in alive.items() if s.get("cpu") and all_succeeded(s, best_rpc)}
+        lowest = min(ok, key=ok.get, default=None)
+        others = {c: v for c, v in ok.items() if c != "erigon"}
+        vs = min(others, key=others.get, default=None)
+        cells = []
+        for c in clients:
+            s = steps.get(c)
+            if c in ok:
+                cells.append(f"{ok[c]:.0f}%" + ("*" if c == lowest else " "))
+            elif s and is_failed(s):
+                cells.append(s["failed"] + " ")
+            else:
+                cells.append("err " if s and not all_succeeded(s, best_rpc) else "- ")
+        erigon = steps.get("erigon") if "erigon" in ok else None
+        diff, status = erigon_status(erigon, others.get(vs), best_rpc, "cpu")
+        rows.append((status, [label, qps] + cells + [diff, vs if vs and erigon else "-"]))
+    rss = {c: max((s["rss"] for steps in results.values() for s in steps.get(c, {}).values() if "rss" in s),
+                  default=None) for c in clients}
+    if not rows and not any(rss.values()):
+        return None
+
+    lines = ["```"]
+    if rows:
+        header = ["Test", "QPS"] + [c + " " for c in clients] + ["diff", "vs"]
+        widths = [max(len(r[i]) for r in [header] + [cells for _, cells in rows]) for i in range(len(header))]
+
+        def line(cells):
+            return " ".join(c.ljust(w) if i in (0, len(header) - 1) else c.rjust(w)
+                            for i, (c, w) in enumerate(zip(cells, widths)))
+
+        lines += ["CPU of the client process at the highest QPS of each test, lower is better.",
+                  "100% = 1 thread fully used, block processing included. * lowest, - no result,",
+                  "err HTTP errors or RPC errors > 1% above the best client, dead the client died,",
+                  "excluded left out at a barrier, lost no results from the client's job.",
+                  "diff the CPU of Erigon against vs, the lowest other client without errors, - not compared.",
+                  "Erigon status on the CPU, at the end of the row, from the diff:",
+                  f"🟢🟢 less by >= {STATUS_GAP}%, 🟢 less by > {STATUS_PARITY}% or no other client to compare,",
+                  f"⚪ within +-{STATUS_PARITY}%, 🔴 more by > {STATUS_PARITY}%, 🔴🔴 more by >= {STATUS_GAP}%,",
+                  "❌ errors or no Erigon CPU.",
+                  "",
+                  line(header)]
+        lines += [f"{line(cells)} {status}" for status, cells in rows]
+        lines.append("")
+    if any(rss.values()):
+        lines += ["RSS max of the run in GiB, mapped files included, not compared:",
+                  "   ".join(f"{c} {v / 2**30:.1f}" for c, v in rss.items() if v)]
+    lines += ["```", ""]
+    return "\n".join(lines)
+
+
 def render(results):
     lines = []
     for label in sorted(results):
         clients = sorted(results[label], key=lambda c: (client_rank(c), c))
         steps = sorted({q for c in clients for q in results[label][c]}, key=float)
         lines += [f"<details><summary>{label}</summary>", "",
-                  "| QPS | Client | p50 (ms) | p95 (ms) | max (ms) | HTTP | RPC |",
-                  "|---:|---|---:|---:|---:|---:|---:|"]
+                  "| QPS | Client | p50 (ms) | p95 (ms) | max (ms) | HTTP | RPC | CPU |",
+                  "|---:|---|---:|---:|---:|---:|---:|---:|"]
         for qps in steps:
             for client in clients:
                 s = results[label][client].get(qps)
                 if is_failed(s):
                     detail = f"{s['failed']}: {s['error'].splitlines()[0]}" if "error" in s else s["failed"]
-                    lines.append(f"| {qps} | {client} | {detail} | | | | |")
+                    lines.append(f"| {qps} | {client} | {detail} | | | | | |")
                 elif s:
+                    cpu = f"{s['cpu']:.0f}%" if "cpu" in s else "-"
                     lines.append(f"| {qps} | {client} | {s['p50']:.2f} | {s['p95']:.2f} | {s['max']:.2f} "
-                                 f"| {s['success']:.2%} | {s['rpc_success']:.2%} |")
+                                 f"| {s['success']:.2%} | {s['rpc_success']:.2%} | {cpu} |")
         lines += render_apis(results[label], clients, steps)
         lines += ["", "</details>", ""]
     return "\n".join(lines)
@@ -390,6 +472,9 @@ def main():
     steps = [s for clients in overview.values() for qps in clients.values() for s in qps.values() if s]
     overviews = [render_overview(overview, percentile) for percentile in ("p50", "p90", "p95", "max")
                  if all(percentile in s for s in steps if not is_failed(s))]
+    cpu = render_cpu(results)
+    if cpu:
+        overviews.append(cpu)
     classes = render_classes(results, load_patterns(args.results_dir))
     print("\n".join(overviews + ([classes] if classes else []) + [render(results)]) if results else "No results found.")
     return 0

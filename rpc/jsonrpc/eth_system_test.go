@@ -769,17 +769,18 @@ func TestBlobBaseFee(t *testing.T) {
 		require.NotNil(t, result)
 	})
 
-	// The head's own excess blob gas is priced with the blob schedule at the head's timestamp, also when BPO1 starts in
-	// the next slot. The head carries three blobs, so the next block's value differs from these expected values:
-	// fake_exponential(1, 80_000_000, fraction) with the Osaka and the BPO1 update fraction.
+	// The next block's blob base fee uses the blob schedule at the head's timestamp, also when BPO1 starts in the next
+	// slot; the head's own fee is 8_669_718 before BPO1 and 14_547 at it.
 	const headTime, excessBlobGas = 1_000_000, 80_000_000
 	for _, c := range []struct {
 		name     string
 		bpo1Time uint64
+		baseFee  *uint256.Int
 		want     uint64
 	}{
-		{"BPO1 starts in the next slot", headTime + 12, 8_669_718},
-		{"BPO1 starts at the head", headTime, 14_547},
+		{"BPO1 starts in the next slot", headTime + 12, nil, 8_899_635},
+		{"BPO1 starts in the next slot, below the reserve price", headTime + 12, uint256.NewInt(7), 8_014_995},
+		{"BPO1 starts at the head", headTime, nil, 14_778},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -788,7 +789,7 @@ func TestBlobBaseFee(t *testing.T) {
 			config.BlobSchedule = map[string]*params.BlobConfig{"bpo1": {Target: 10, Max: 15, BaseFeeUpdateFraction: 8346193}}
 			excess, blobGasUsed := uint64(excessBlobGas), uint64(3*params.GasPerBlob)
 			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
-				Config: &config, Timestamp: headTime, ExcessBlobGas: &excess, BlobGasUsed: &blobGasUsed,
+				Config: &config, Timestamp: headTime, BaseFee: c.baseFee, ExcessBlobGas: &excess, BlobGasUsed: &blobGasUsed,
 				Alloc: types.GenesisAlloc{addr: {Balance: big.NewInt(math.MaxInt64)}},
 			}), execmoduletester.WithKey(key))
 			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
@@ -796,6 +797,10 @@ func TestBlobBaseFee(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Equal(t, c.want, result.ToInt().Uint64())
+
+			history, err := api.FeeHistory(context.Background(), 1, rpc.LatestBlockNumber, nil)
+			require.NoError(t, err)
+			require.Equal(t, c.want, history.BlobBaseFee[len(history.BlobBaseFee)-1].ToInt().Uint64())
 		})
 	}
 }
@@ -832,10 +837,10 @@ func createGasPriceTestKV(t testing.TB, config *chain.Config, chainSize int) *ex
 	return m
 }
 
-// feeHistoryResult must keep the hexutil.Big wire format: 0x-prefixed hex without leading zeros.
+// feeHistoryResult writes quantities as 0x-prefixed hex without leading zeros.
 func TestFeeHistoryResultJSON(t *testing.T) {
 	res := feeHistoryResult{
-		OldestBlock:  (*hexutil.Big)(big.NewInt(16)),
+		OldestBlock:  hexutil.Uint64(16),
 		Reward:       [][]hexutil.U256{{hexutil.U256(*uint256.NewInt(0)), hexutil.U256(*uint256.NewInt(1_000_000_000))}},
 		BaseFee:      []hexutil.U256{hexutil.U256(*uint256.NewInt(1)), hexutil.U256(*new(uint256.Int).Lsh(uint256.NewInt(1), 255))},
 		GasUsedRatio: []float64{0.5},
@@ -940,18 +945,18 @@ func TestFeeHistoryResultFastJSONMatchesEncodingJSON(t *testing.T) {
 	maxU256 := hexutil.U256(*new(uint256.Int).SetAllOne())
 	cases := map[string]*feeHistoryResult{
 		"rewards and blobs": {
-			OldestBlock:      (*hexutil.Big)(big.NewInt(25_981_495)),
+			OldestBlock:      hexutil.Uint64(25_981_495),
 			Reward:           [][]hexutil.U256{{u(0), u(0xb), maxU256}, {}, nil},
 			BaseFee:          []hexutil.U256{u(1), u(83_553_224), maxU256, u(0)},
 			GasUsedRatio:     []float64{0, 0.5, 0.9996815666666666, 1e-7, 2.5e-10, 1e21, 123456789.125, math.Copysign(0, -1)},
 			BlobBaseFee:      []hexutil.U256{u(1), u(0x71301e)},
 			BlobGasUsedRatio: []float64{0.2857142857142857, 1},
 		},
-		"headers only":   {OldestBlock: (*hexutil.Big)(big.NewInt(16)), BaseFee: []hexutil.U256{u(7)}, GasUsedRatio: []float64{0.25}, BlobGasUsedRatio: []float64{}},
-		"no blocks":      {OldestBlock: (*hexutil.Big)(big.NewInt(0))},
-		"empty slices":   {OldestBlock: (*hexutil.Big)(big.NewInt(1)), Reward: [][]hexutil.U256{}, BaseFee: []hexutil.U256{}, GasUsedRatio: []float64{}},
-		"nil oldest":     {GasUsedRatio: []float64{1}},
-		"negative float": {OldestBlock: (*hexutil.Big)(big.NewInt(1)), GasUsedRatio: []float64{-0.75, -3e-9}},
+		"headers only":   {OldestBlock: hexutil.Uint64(16), BaseFee: []hexutil.U256{u(7)}, GasUsedRatio: []float64{0.25}, BlobGasUsedRatio: []float64{}},
+		"no blocks":      {OldestBlock: hexutil.Uint64(0)},
+		"empty slices":   {OldestBlock: hexutil.Uint64(1), Reward: [][]hexutil.U256{}, BaseFee: []hexutil.U256{}, GasUsedRatio: []float64{}},
+		"zero oldest":    {GasUsedRatio: []float64{1}},
+		"negative float": {OldestBlock: hexutil.Uint64(1), GasUsedRatio: []float64{-0.75, -3e-9}},
 		"nil result":     nil,
 	}
 	for name, res := range cases {

@@ -172,7 +172,7 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 					return err
 				}
 				duties = append(duties, ptcDutyResponse{
-					Pubkey:         pk,
+					Pubkey:         common.Bytes48(pk),
 					ValidatorIndex: validatorIndex,
 					Slot:           slot,
 				})
@@ -752,7 +752,7 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return nil, false
 		}
-		if len(octets) == 0 || len(octets)%msgSize != 0 {
+		if len(octets)%msgSize != 0 {
 			beaconhttp.NewEndpointError(http.StatusBadRequest,
 				fmt.Errorf("SSZ body length %d is not a multiple of SignedProposerPreferences size %d", len(octets), msgSize)).WriteTo(w)
 			return nil, false
@@ -775,7 +775,8 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 			return nil, false
 		}
 		var reqs []*cltypes.SignedProposerPreferences
-		if err := json.Unmarshal(body, &reqs); err == nil {
+		err = json.Unmarshal(body, &reqs)
+		if err == nil {
 			if err := checkNoNullElements(reqs); err != nil {
 				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 				return nil, false
@@ -786,6 +787,10 @@ func decodeProposerPreferencesRequest(w http.ResponseWriter, r *http.Request, ca
 				return nil, false
 			}
 			return reqs, true
+		}
+		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+			return nil, false
 		}
 		if canonical {
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("proposer preferences request must be a JSON array")).WriteTo(w)
@@ -819,7 +824,10 @@ func (a *ApiHandler) recordPreferredFeeRecipients(reqs []*cltypes.SignedProposer
 		var genesisValidatorsRoot common.Hash
 		err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 			var err error
-			pubkey, err = headState.ValidatorPublicKey(int(req.Message.ValidatorIndex))
+			pubkeyBytes, err := headState.ValidatorPublicKey(int(req.Message.ValidatorIndex))
+			if err == nil {
+				pubkey = common.Bytes48(pubkeyBytes)
+			}
 			genesisValidatorsRoot = headState.GenesisValidatorsRoot()
 			return err
 		})

@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/stretchr/testify/require"
@@ -44,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
 	network_services_mock "github.com/erigontech/erigon/cl/phase1/network/services/mock_services"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -452,15 +454,44 @@ func TestBlobBundleCacheSizeHoldsTwoBlocksAtScheduledLimit(t *testing.T) {
 }
 
 type publishedGossip struct {
-	mu     sync.Mutex
-	topics map[string][]byte
+	mu      sync.Mutex
+	topics  map[string][]byte
+	digests map[string][]common.Bytes4
 }
 
-func (p *publishedGossip) record(_ context.Context, topic string, data []byte) error {
+func newPublishedGossip() *publishedGossip {
+	return &publishedGossip{topics: map[string][]byte{}, digests: map[string][]common.Bytes4{}}
+}
+
+func (p *publishedGossip) record(_ context.Context, digest common.Bytes4, topic string, data []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.topics[topic] = data
+	p.digests[topic] = append(p.digests[topic], digest)
 	return nil
+}
+
+// requireDigest checks that each topic was published once, on digest, and returns the number of sidecar topics.
+func (p *publishedGossip) requireDigest(t *testing.T, digest common.Bytes4) int {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.Contains(t, p.digests, gossip.TopicNameBeaconBlock)
+	for topic, digests := range p.digests {
+		require.Equal(t, []common.Bytes4{digest}, digests, "topic %s", topic)
+	}
+	return len(p.digests) - 1
+}
+
+// setWallClock moves the handler's clock to offset from the start of slot.
+func setWallClock(handler *ApiHandler, slot uint64, offset time.Duration) {
+	now := handler.ethClock.GetSlotTime(slot).Add(offset)
+	handler.ethClock = eth_clock.NewEthereumClockWithNow(
+		handler.ethClock.GenesisTime(),
+		handler.ethClock.GenesisValidatorsRoot(),
+		handler.beaconChainCfg,
+		func() time.Time { return now },
+	)
 }
 
 // newPublishingHandler returns a handler at forkVersion from epoch 1 whose block service answers
@@ -479,14 +510,9 @@ func newPublishingHandler(t *testing.T, forkVersion clparams.StateVersion, valid
 	blockService.EXPECT().ReleaseGossipReservation(gomock.Any()).AnyTimes()
 	blockService.EXPECT().SchedulePublishedBlockForLaterProcessing(gomock.Any(), gomock.Any()).Return(completedPublishedBlockJob{}).AnyTimes()
 	handler.blockService = blockService
-	published := &publishedGossip{topics: map[string][]byte{}}
+	published := newPublishedGossip()
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
-	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(published.record).AnyTimes()
-	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, _ common.Bytes4, topic string, data []byte) error {
-			return published.record(ctx, topic, data)
-		},
-	).AnyTimes()
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(published.record).AnyTimes()
 	handler.gossipManager = gossipManager
 	return handler, published
 }
@@ -566,6 +592,51 @@ func TestPostEthV2BeaconBlocksPublishesRequestColumnsOnNonProducingNode(t *testi
 	}
 	require.Equal(t, int(handler.beaconChainCfg.NumberOfColumns), columns)
 	requireNotCached(t, handler, b)
+}
+
+// A block and its sidecars belong on the fork digest of the block slot, even when the wall clock is
+// on the other side of a digest boundary.
+func TestPostEthV2BeaconBlocksPublishesOnDigestOfBlockSlot(t *testing.T) {
+	const boundarySlot = 64
+	const justAfter, justBefore = 100 * time.Millisecond, -100 * time.Millisecond
+	for _, tc := range []struct {
+		name        string
+		version     clparams.StateVersion
+		fuluEpoch   uint64
+		bpoEpoch    uint64
+		blockSlot   uint64
+		clockOffset time.Duration
+	}{
+		{name: "last Electra slot published after Fulu", version: clparams.ElectraVersion, fuluEpoch: 2, blockSlot: 63, clockOffset: justAfter},
+		{name: "first Fulu slot published before Fulu", version: clparams.FuluVersion, fuluEpoch: 2, blockSlot: 64, clockOffset: justBefore},
+		{name: "last slot before BPO published after it", version: clparams.FuluVersion, fuluEpoch: 1, bpoEpoch: 2, blockSlot: 63, clockOffset: justAfter},
+		{name: "first BPO slot published before it", version: clparams.FuluVersion, fuluEpoch: 1, bpoEpoch: 2, blockSlot: 64, clockOffset: justBefore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, published := newPublishingHandler(t, tc.version, nil)
+			cfg := handler.beaconChainCfg
+			cfg.FuluForkEpoch = tc.fuluEpoch
+			if tc.bpoEpoch != 0 {
+				cfg.BlobSchedule = []clparams.BlobParameters{{Epoch: tc.bpoEpoch, MaxBlobsPerBlock: 15}}
+			}
+			cfg.InitializeForkSchedule()
+			setWallClock(handler, boundarySlot, tc.clockOffset)
+			blockDigest, err := handler.ethClock.ComputeForkDigest(tc.blockSlot / cfg.SlotsPerEpoch)
+			require.NoError(t, err)
+			clockDigest, err := handler.ethClock.CurrentForkDigest()
+			require.NoError(t, err)
+			require.NotEqual(t, clockDigest, blockDigest)
+			block := newRequestBlock(cfg, tc.version, tc.blockSlot, newTestBlob(t, 1, tc.version))
+
+			require.NoError(t, postBlock(t, handler, block, tc.version, false))
+
+			sidecars := 1
+			if tc.version >= clparams.FuluVersion {
+				sidecars = int(cfg.NumberOfColumns)
+			}
+			require.Equal(t, sidecars, published.requireDigest(t, blockDigest))
+		})
+	}
 }
 
 // TestPostEthV2BeaconBlocksRejectedBlockLeavesNoBlobData proves blobs from a request whose block

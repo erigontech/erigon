@@ -53,6 +53,32 @@ import (
 	"github.com/erigontech/erigon/execution/vm/program"
 )
 
+func TestModExpInputFromPreviousTxOutput(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	cfg := &Config{State: ts, ChainConfig: chain.AllProtocolChanges}
+	identity := accounts.InternAddress(common.BytesToAddress([]byte{4}))
+	modExp := accounts.InternAddress(common.BytesToAddress([]byte{5}))
+
+	const modLen = 192
+	input := make([]byte, 96, 98+modLen)
+	input[31], input[63], input[95] = 1, 1, modLen
+	input = append(input, 2, 3) // base, exponent
+	input = append(input, bytes.Repeat([]byte{0xfb}, modLen)...)
+	want := common.LeftPadBytes([]byte{8}, modLen)
+
+	previous, _, err := Call(identity, input, cfg)
+	require.NoError(t, err)
+	out, _, err := Call(modExp, previous, cfg)
+	require.NoError(t, err)
+	require.Equal(t, want, out)
+	require.Equal(t, input, previous)
+
+	out, _, err = Call(modExp, bytes.Clone(input), cfg)
+	require.NoError(t, err)
+	require.Equal(t, want, out, "the precompile cache")
+}
+
 func TestDefaults(t *testing.T) {
 	t.Parallel()
 	cfg := new(Config)

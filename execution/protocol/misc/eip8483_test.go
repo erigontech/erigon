@@ -21,6 +21,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/crypto"
+
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
@@ -39,4 +41,19 @@ func TestDequeuePQRegistrationOmitsEmptyResult(t *testing.T) {
 	request, err := misc.DequeuePQRegistrationRequests(syscall, ts, addr, types.ValidatorPQRegistrationRequestType)
 	require.NoError(t, err)
 	require.Nil(t, request)
+}
+
+func TestPQRegistrationContracts(t *testing.T) {
+	require.Len(t, misc.ValidatorPQRegistrationRequestCode, 570)
+	require.Len(t, misc.BuilderPQRegistrationRequestCode, 504)
+	require.Equal(t, "0x24e33823ffd7e6de6b25fcfb75d6d47636953f1ddb3a1b4cb4986cdb3589b05b",
+		crypto.Keccak256Hash(misc.ValidatorPQRegistrationRequestCode).Hex())
+	require.Equal(t, "0xdbdd2675b1729e4277b58dffda3a9f25bb836da5e583ab6a34f470802f2e8b26",
+		crypto.Keccak256Hash(misc.BuilderPQRegistrationRequestCode).Hex())
+	require.Len(t, misc.LeanXMSSVerifierCode, 908)
+	require.Equal(t, "0x34334d08c800f1af261fec61ad580792487f1113de46147bb9c4587a167972ac",
+		crypto.Keccak256Hash(misc.LeanXMSSVerifierCode).Hex())
+	require.Equal(t, "0x8874C93c00294137fc7f76089058d1cdf40A8483", params.ValidatorPQRegistrationAddress.Value().Hex())
+	require.Equal(t, "0xB02e5E352e1aBbD14eBB6968110CAc90270b8483", params.BuilderPQRegistrationAddress.Value().Hex())
+	require.Equal(t, "0x0435CdB9d078c10dD7bf49838f916C1A260c8483", params.LeanXMSSVerifierAddress.Value().Hex())
 }

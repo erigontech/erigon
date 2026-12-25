@@ -52,11 +52,13 @@ func (g slashingStateGraph) ReplayState(common.Hash) (*state.CachingBeaconState,
 
 func attesterSlashingTestStore(s *state.CachingBeaconState) *ForkChoiceStore {
 	store := &ForkChoiceStore{
+		beaconCfg:         s.BeaconConfig(),
 		operationsPool:    pool.NewOperationsPool(s.BeaconConfig()),
 		emitters:          beaconevents.NewEventEmitter(),
 		syncedDataManager: synced_data.NewSyncedDataManager(s.BeaconConfig(), true),
 		forkGraph:         slashingStateGraph{current: s},
 	}
+	setTestWallClockMs(store, 0)
 	store.justifiedCheckpoint.Store(solid.Checkpoint{})
 	return store
 }

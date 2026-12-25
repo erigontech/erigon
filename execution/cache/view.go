@@ -111,7 +111,17 @@ type ReadView struct {
 	c             *StateCache
 	frontier      Frontier
 	readViewEpoch uint64
+	noFills       bool
 }
+
+// WithoutFills returns v with every fill through it turned off; reads are unchanged.
+func (v ReadView) WithoutFills() ReadView {
+	v.noFills = true
+	return v
+}
+
+// Fills reports whether fills through v can reach the cache.
+func (v ReadView) Fills() bool { return v.c != nil && !v.c.disableFills && !v.noFills }
 
 // View creates a ReadView vouched for by f. If the cache has a durable state
 // version, f must report the same version when it is bound. A stale or
@@ -269,7 +279,7 @@ func (v ReadView) GetCodeByAddressHash(addr []byte) ([]byte, bool) {
 }
 
 func (v ReadView) fillCodeWithHash(addr, code, codeHash []byte, readTxNum uint64) {
-	if v.c == nil || v.c.disableFills || v.frontier == nil {
+	if !v.Fills() || v.frontier == nil {
 		return
 	}
 	visibleEnd, ok := v.frontier.DomainVisibleEnd(kv.CodeDomain)
@@ -302,7 +312,7 @@ func (v ReadView) NeedsFrontier() bool { return v.c != nil && v.frontier == nil 
 // this bound for a writable view. Views without an exact frontier skip the fill;
 // code fills also require a current accounts frontier.
 func (v ReadView) Fill(domain kv.Domain, key []byte, value []byte, readTxNum uint64) {
-	if v.c == nil || v.c.disableFills || v.frontier == nil {
+	if !v.Fills() || v.frontier == nil {
 		return
 	}
 	visibleEnd, ok := v.frontier.DomainVisibleEnd(domain)
@@ -331,7 +341,7 @@ func (v ReadView) FillCode(addr, code, codeHash []byte, readTxNum uint64) []byte
 // record read from this view. The accounts frontier governs both admission and
 // the validity stamp, even though the mapping lives in the code cache.
 func (v ReadView) SeedAddrCodeHash(addr []byte, h [32]byte, txNum uint64) {
-	if v.c == nil || v.c.disableFills || v.frontier == nil {
+	if !v.Fills() || v.frontier == nil {
 		return
 	}
 	visibleEnd, ok := v.frontier.DomainVisibleEnd(kv.AccountsDomain)
@@ -350,7 +360,7 @@ func (v ReadView) SeedAddrCodeHash(addr []byte, h [32]byte, txNum uint64) {
 // immutable for a given hash, so it needs no admission and no frontier — but
 // it is still a reader write, so the fills switch covers it.
 func (v ReadView) FillCodeSize(codeHash []byte, size int, txNum uint64) {
-	if v.c == nil || v.c.disableFills {
+	if !v.Fills() {
 		return
 	}
 	v.c.putCodeSizeByHash(codeHash, size, txNum)

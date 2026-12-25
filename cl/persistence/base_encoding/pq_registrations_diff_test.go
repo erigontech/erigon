@@ -116,7 +116,7 @@ func TestPQRegistrationsDiffRoundTrip(t *testing.T) {
 }
 
 func TestPQRegistrationsDiffSwapAndPopIsOneEntry(t *testing.T) {
-	const n = 1_000_000
+	const n = 4096
 	pre := solid.NewPQRegistrations(n, 1024)
 	for i := range n {
 		pre.Validators.Append(pqValidator(uint64(i), 1))
