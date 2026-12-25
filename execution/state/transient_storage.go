@@ -40,6 +40,7 @@ const transientScanLimit = 32
 type transientSlots struct {
 	values    []uint256.Int
 	journaled []uint64             // journal.slotEpoch of each slot's latest entry
+	addEpoch  uint64               // journal.slotEpoch of the latest entry for slots added
 	keys      []TransientKey       // scanned while small; nil once index is built
 	index     map[TransientKey]int // nil until len(values) > transientScanLimit
 }
@@ -57,6 +58,11 @@ func (t transientStorage) Set(j *journal, addr accounts.Address, key *TransientK
 			return
 		}
 		s, i = t.add(addr, key)
+		if s.addEpoch != j.slotEpoch {
+			j.transientSlotsAdded(addr, i)
+			s.addEpoch = j.slotEpoch
+		}
+		s.journaled[i] = j.slotEpoch
 	}
 	if prev := s.values[i]; prev != *value {
 		if s.journaled[i] != j.slotEpoch {
@@ -72,6 +78,13 @@ func (t transientStorage) Set(j *journal, addr accounts.Address, key *TransientK
 func (t transientStorage) restore(addr accounts.Address, slot int, value uint256.Int) {
 	if s := t[addr]; s != nil && slot < len(s.values) {
 		s.values[slot] = value
+	}
+}
+
+// clearFrom zeroes the slots from index slot on, which a revert treats as never added.
+func (t transientStorage) clearFrom(addr accounts.Address, slot int) {
+	if s := t[addr]; s != nil && slot < len(s.values) {
+		clear(s.values[slot:])
 	}
 }
 

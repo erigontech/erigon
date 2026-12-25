@@ -66,6 +66,7 @@ func TestJournalDirtySymmetry(t *testing.T) {
 		{"accessListAddAccountChange", kindAccessListAddAccount, func(j *journal) { j.accessListAddAccountChange(addr) }},
 		{"accessListAddSlotChange", kindAccessListAddSlot, func(j *journal) { j.accessListAddSlotChange(addr, key) }},
 		{"transientStorageChange", kindTransientStorage, func(j *journal) { j.transientStorageChange(addr, 0, val) }},
+		{"transientSlotsAdded", kindTransientSlotsAdded, func(j *journal) { j.transientSlotsAdded(addr, 0) }},
 		{"frameApproval", kindFrameApproval, func(j *journal) {
 			ctx := (&TransactionState{journal: j}).NewFrameContext(&types.FrameTransaction{}, uint256.Int{})
 			ctx.SetApproval(true, addr)

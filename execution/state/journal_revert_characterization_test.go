@@ -506,6 +506,7 @@ var journalKindRevertCoverage = map[entryKind]string{
 	kindAccessListAddAccount: "TestJournalRevert_AccessListAccount",
 	kindAccessListAddSlot:    "TestJournalRevert_AccessListSlot",
 	kindTransientStorage:     "TestJournalRevert_TransientStorage",
+	kindTransientSlotsAdded:  "TestJournalRevert_TransientSlotsAdded",
 	kindSelfdestruct:         "TestJournalRevert_Selfdestruct (+ selfdestruct_revert_versioned_test)",
 	kindCreateObject:         "TestNoMaterialize_CreateRevertDropsCells",
 	kindResetObject:          "TestNoMaterialize_RecreateRevertRestoresPrior",
@@ -536,4 +537,33 @@ func TestJournalDeferredCreditKeepsWarmReads(t *testing.T) {
 	ts.RevertToSnapshot(snap, nil)
 	require.True(t, ts.warmReadable(addr))
 	require.Empty(t, ts.DeferredCredits())
+}
+
+func TestJournalRevert_TransientSlotsAdded(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress([20]byte{0xba, 0x0a})
+	key := func(i uint64) *TransientKey { k := TransientKey(*uint256.NewInt(i)); return &k }
+	ts := revertIBS(&emptyReader{})
+
+	ts.SetTransientState(addr, key(0), uint256.NewInt(10))
+	outer := ts.PushSnapshot()
+	entries := len(ts.journal.entries)
+	for i := uint64(1); i <= 100; i++ {
+		ts.SetTransientState(addr, key(i), uint256.NewInt(i))
+	}
+	require.Equal(t, entries+1, len(ts.journal.entries), "new slots of one snapshot share one journal entry")
+
+	inner := ts.PushSnapshot()
+	ts.SetTransientState(addr, key(101), uint256.NewInt(101))
+	ts.SetTransientState(addr, key(1), uint256.NewInt(7))
+	ts.RevertToSnapshot(inner, nil)
+	require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key(101)), "inner revert clears a slot added after it")
+	require.Equal(t, *uint256.NewInt(1), ts.GetTransientState(addr, key(1)), "inner revert restores an older slot")
+
+	ts.SetTransientState(addr, key(102), uint256.NewInt(102))
+	ts.RevertToSnapshot(outer, nil)
+	for i := uint64(1); i <= 102; i++ {
+		require.Equal(t, uint256.Int{}, ts.GetTransientState(addr, key(i)), "outer revert clears slot %d", i)
+	}
+	require.Equal(t, *uint256.NewInt(10), ts.GetTransientState(addr, key(0)), "outer revert keeps a slot set before it")
 }
