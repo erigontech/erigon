@@ -286,11 +286,9 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	// [Modified in Gloas:EIP7732] In GLOAS, ExecutionPayload is nil in the beacon block body;
 	// execution state is tracked via LatestExecutionPayloadBid instead.
 	if ret.Version() < clparams.GloasVersion {
-		payloadHeader := cltypes.NewEth1Header(ret.Version())
-		if payload := block.Block.Body.ExecutionPayload; payload.BlockHash != (common.Hash{}) {
-			if payloadHeader, err = payload.PayloadHeader(); err != nil {
-				return nil, fmt.Errorf("failed to read payload header: %w", err)
-			}
+		payloadHeader, err := block.Block.Body.ExecutionPayload.PayloadHeader()
+		if err != nil {
+			return nil, fmt.Errorf("failed to read payload header: %w", err)
 		}
 		ret.SetLatestExecutionPayloadHeader(payloadHeader)
 	}
