@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"fmt"
 	goruntime "runtime"
 	"testing"
 
@@ -93,4 +94,74 @@ func TestDeepCallChainMemoryFollowsStackItems(t *testing.T) {
 	e.run(t)
 	goruntime.ReadMemStats(&after)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(2<<20), "a frame holding a few stack items must not cost a whole 32 KB operand stack")
+}
+
+// holdAndCallCode holds held+1 copies of its depth word, calls next with depth-1
+// (overflow once the depth is zero), then fails unless the call result and every
+// held item survived the callee.
+func holdAndCallCode(next, overflow accounts.Address, held int) []byte {
+	const fail = 3
+	p := program.New().Push(5).Op(vm.JUMP, vm.JUMPDEST, vm.INVALID, vm.JUMPDEST)
+	p.Push0().Op(vm.CALLDATALOAD)
+	for range held {
+		p.Op(vm.DUP1)
+	}
+	p.Op(vm.DUP1).Push(1).Op(vm.SWAP1, vm.SUB).Push0().Op(vm.MSTORE)
+	p.Push0().Push0().Push(32).Push0().Push0()
+	p.Op(vm.DUP6, vm.ISZERO).Push(overflow.Value()).Push(next.Value()).Op(vm.XOR, vm.MUL).Push(next.Value()).Op(vm.XOR)
+	p.Op(vm.GAS, vm.CALL)
+	p.Op(vm.DUP2, vm.ISZERO, vm.ISZERO, vm.EQ, vm.ISZERO).Push(fail).Op(vm.JUMPI)
+	for range held + 1 {
+		p.Push0().Op(vm.CALLDATALOAD, vm.EQ, vm.ISZERO).Push(fail).Op(vm.JUMPI)
+	}
+	return p.Op(vm.STOP).Bytes()
+}
+
+// newHoldEnv chains two contracts that hold heldA and heldB items; the last one
+// calls a contract that fills its whole operand stack and overflows it.
+func newHoldEnv(tb testing.TB, depth uint16, heldA, heldB int, tracer *tracing.Hooks) *nestedFrameEnv {
+	e := newNestedFrameEnv(tb, depth, 0)
+	e.cfg.GasLimit = 1 << 46
+	e.cfg.EVMConfig.Tracer = tracer
+	b := accounts.InternAddress(common.HexToAddress("0xb0"))
+	ovf := accounts.InternAddress(common.HexToAddress("0x0f"))
+	overflow := program.New().Push0()
+	for range 1024 {
+		overflow.Op(vm.DUP1)
+	}
+	for addr, code := range map[accounts.Address][]byte{
+		e.entry: holdAndCallCode(b, ovf, heldA),
+		b:       holdAndCallCode(e.entry, ovf, heldB),
+		ovf:     overflow.Bytes(),
+	} {
+		require.NoError(tb, e.cfg.State.CreateAccount(addr, true))
+		require.NoError(tb, e.cfg.State.SetCode(addr, code, tracing.CodeChangeUnspecified))
+	}
+	e.env = NewEnv(e.cfg)
+	return e
+}
+
+func TestCallerStackItemsSurviveCallee(t *testing.T) {
+	for name, tracer := range map[string]*tracing.Hooks{
+		"run": nil,
+		"runHooked": {
+			OnOpcode:     func(uint64, byte, uint64, uint64, tracing.OpContext, []byte, int, error) {},
+			OnOpcodeMask: tracing.NewOpcodeMask(byte(vm.CALL)),
+		},
+		"runTraced": {
+			OnOpcode: func(uint64, byte, uint64, uint64, tracing.OpContext, []byte, int, error) {},
+			OnFault:  func(uint64, byte, uint64, uint64, tracing.OpContext, int, error) {},
+		},
+	} {
+		// held 1015 (1016 items) is the most this code allows: the CALL setup needs 8 more slots.
+		for _, held := range [][2]int{{0, 0}, {1015, 1015}, {1015, 0}, {0, 1015}, {500, 700}, {1013, 1}} {
+			for _, depth := range []uint16{1, 2, 3, 40} {
+				t.Run(fmt.Sprintf("%s/%d_%d/%d", name, held[0], held[1], depth), func(t *testing.T) {
+					e := newHoldEnv(t, depth, held[0], held[1], tracer)
+					e.run(t)
+					e.run(t) // a warm pool hands back chunks with stale items
+				})
+			}
+		}
+	}
 }
