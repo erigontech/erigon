@@ -242,6 +242,7 @@ func newCommitmentCalculator(
 	blockRequests chan *blockRequest,
 	out chan commitmentResult,
 	drTemplate *state.LayeredDomainReader,
+	logCommit func(commitment.CommitProgress),
 	spareQueue chan chan prefetchItem,
 ) (*commitmentCalculator, error) {
 	// ModeUpdate carries values in its btree for the trie to read; the parallel
@@ -279,6 +280,7 @@ func newCommitmentCalculator(
 		chainConfig:          chainConfig,
 		logPrefix:            logPrefix,
 		logger:               logger,
+		logCommit:            logCommit,
 		updates:              calcUpdates,
 		spare:                spareUpdates,
 		asOfReader:           asOfReader,

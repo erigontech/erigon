@@ -172,11 +172,14 @@ func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 
 func TestExecV3ConfigsSharingACacheReuseOneWorkerSet(t *testing.T) {
 	r, fx := newReuseReplay(t)
-	shared := new(atomic.Pointer[[]*exec.WorkerContext])
+	shared := NewExecWorkerCache()
 	other := r.cfg
 	other.workers = new(atomic.Pointer[[]*exec.WorkerContext])
 	r.cfg = r.cfg.ShareWorkers(shared)
 	other = other.ShareWorkers(shared)
+	require.NotNil(t, shared.spareQueue)
+	require.Equal(t, shared.spareQueue, r.cfg.spareQueue)
+	require.Equal(t, shared.spareQueue, other.spareQueue)
 
 	require.NoError(t, runOnParent(t, r, fx))
 	workers := idleWorkers(r)
