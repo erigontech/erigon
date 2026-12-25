@@ -3387,7 +3387,7 @@ func TestBroadcastBlockStoresAllColumnsInArchiveMode(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
 		t.Run(version.String(), func(t *testing.T) {
 			f := newPublishedColumnsFixture(t, version)
-			f.handler.peerDas = f.newPeerDas(t, clparams.CaplinConfig{ArchiveBlobs: true})
+			f.handler.peerDas = f.newPeerDas(t, clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true}}})
 
 			require.NoError(t, f.handler.broadcastBlock(t.Context(), f.block, BlockPublishingValidationGossip))
 
@@ -3795,6 +3795,51 @@ func TestPublishBlockContentType(t *testing.T) {
 				require.ErrorContains(t, err, "unsupported content type")
 			})
 		}
+	}
+}
+
+func TestPublishBlindedBlocksPreDeneb(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.BellatrixVersion, clparams.CapellaVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			_, blocks, _, _, _, h, _, _, _, _ := setupTestingHandler(t, version, log.Root(), true)
+			block := blocks[1]
+			blinded, err := block.Blinded()
+			require.NoError(t, err)
+			want, err := blinded.Block.HashSSZ()
+			require.NoError(t, err)
+			payload, err := json.Marshal(block.Block.Body.ExecutionPayload)
+			require.NoError(t, err)
+			relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/eth/v1/builder/status" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				if err := json.NewEncoder(w).Encode(builder.BlindedBlockResponse{Version: version.String(), Data: payload}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer relay.Close()
+			h.builderClient = builder.NewBlockBuilderClientWithPolicy(relay.URL, h.beaconChainCfg, builder.BuilderTargetPolicy{})
+			service := network_services_mock.NewMockBlockService(gomock.NewController(t))
+			service.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, got *cltypes.SignedBeaconBlock) error {
+				root, err := got.Block.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, want, root)
+				return nil
+			})
+			service.EXPECT().CommitGossipReservation(gomock.Any())
+			service.EXPECT().SchedulePublishedBlockForLaterProcessing(gomock.Any(), gomock.Any()).Return(completedPublishedBlockJob{})
+			h.blockService = service
+
+			body, err := json.Marshal(blinded)
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blinded_blocks", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Eth-Consensus-Version", version.String())
+			resp, err := h.publishBlindedBlocks(req, 2)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+		})
 	}
 }
 

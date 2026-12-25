@@ -1038,6 +1038,34 @@ func TestGetCommitteesArchiveRejectsNoncanonicalRoot(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "state not found")
 }
 
+func TestGetCommitteesMissingActiveIndicesReturns404(t *testing.T) {
+	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	slot := blocks[len(blocks)-1].Block.Slot
+	lowest := slot + 1
+	fcu.LowestAvailableSlotVal = &lowest
+	slotsPerEpoch := h.beaconChainCfg.SlotsPerEpoch
+	epoch := slot/slotsPerEpoch + 1
+
+	rec := requireCommitteeStatus(t, h, strconv.FormatUint(slot, 10), epoch, http.StatusNotFound)
+	require.Contains(t, rec.Body.String(), "active validator indices not found")
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		indices, err := tx.GetOne(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4((epoch-1)*slotsPerEpoch))
+		if err != nil {
+			return err
+		}
+		require.NotEmpty(t, indices)
+		return tx.Put(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(epoch*slotsPerEpoch), bytes.Clone(indices))
+	}))
+	rec = requireCommitteeStatus(t, h, strconv.FormatUint(slot, 10), epoch, http.StatusOK)
+	var body struct {
+		Data []committeeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.NotEmpty(t, body.Data)
+	require.NotEmpty(t, body.Data[0].Validators)
+}
+
 func TestGetCommitteesMalformedRandaoMixReturns500(t *testing.T) {
 	db, _, _, _, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = post.Slot() + 1

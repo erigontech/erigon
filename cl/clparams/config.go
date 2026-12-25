@@ -48,15 +48,9 @@ type CaplinConfig struct {
 	EnableFastConfirmation  bool
 	AcceptAttesterSlashings bool
 	// Archive related config
-	ArchiveBlocks             bool
-	ArchiveBlobs              bool
-	ArchiveStates             bool
+	Retention                 CaplinRetention
 	ImmediateBlobsBackfilling bool
 	BlobPruningDisabled       bool
-	// BlobsArchiveFromSlot bounds ArchiveBlobs: blob sidecars are kept from the lower of this
-	// slot and the spec serving-window floor, and dropped below it. Zero keeps the whole
-	// history since Deneb.
-	BlobsArchiveFromSlot uint64
 	// BlobsBackfillEndpoints are beacon API endpoints the blob backfill asks for a block's blobs before peers;
 	// BlobsBackfillEndpointWorkers bounds the missing KZG proofs computed at a time, and twice as many blocks are fetched.
 	BlobsBackfillEndpoints       []string
@@ -134,7 +128,7 @@ func (c CaplinConfig) SnapshotBlobsFromSlot() uint64 {
 	if c.IsDevnet() {
 		return 0
 	}
-	return c.BlobsArchiveFromSlot
+	return c.Retention.Sidecars.Slot
 }
 
 func (c CaplinConfig) HaveInvalidDevnetParams() bool {
@@ -203,8 +197,8 @@ func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSl
 		return 0
 	}
 	serveFloor := beaconCfg.BlobSidecarServeRangeStartSlot(currentSlot)
-	if c.ArchiveBlobs {
-		return MinBlobRetentionFloor(c.BlobsArchiveFromSlot, serveFloor)
+	if c.Retention.Sidecars.Archive {
+		return MinBlobRetentionFloor(c.Retention.Sidecars.Slot, serveFloor)
 	}
 	return serveFloor
 }
