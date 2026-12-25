@@ -3243,8 +3243,6 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 	}
 	publishCtx, publication := a.telemetry.SubmitBlock(ctx, blk.Block, blockRoot)
 	defer publication.Abandon()
-	publishCtx, proposal := a.pqTelemetry.SubmitBlock(publishCtx, blk.Block.Slot, blk.Block.ParentRoot, nil)
-	defer proposal.Abandon()
 	blkSSZ, err := blk.EncodeSSZ(nil)
 	if err != nil {
 		return err

@@ -48,6 +48,7 @@ var CliFlags = []cli.Flag{
 	&utils.CaplinCheckpointSyncUrlFlag,
 	&utils.CaplinMaxPeerCount,
 	&utils.CaplinTelemetryEventsFlag,
+	&utils.CaplinTelemetryAttestationSlotsFlag,
 	&utils.CaplinIPBlockLimitsDisableFlag,
 	&utils.CaplinIPBlockLimitsTrustedCIDRsFlag,
 	&utils.CaplinSubscribeAllTopicsFlag,

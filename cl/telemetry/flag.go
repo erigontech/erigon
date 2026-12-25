@@ -20,33 +20,38 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 const (
-	FamilyPQ = "pq"
-	FamilyCL = "cl"
+	FamilyCL            = "cl"
+	FamilyOrbit         = "orbit"
+	FamilyCLAttestation = "cl-attestation"
+
+	maxSlotsPerEpoch = 64
 )
 
-// pq.validation_batch is left out: every aggregate is verified by its own call.
 var familyEvents = map[string][]string{
-	FamilyPQ: {
-		"pq.context",
-		"pq.aggregate_received",
-		"pq.aggregate_processed",
-		"pq.aggregate_publication",
-		"pq.operation_admitted",
-		"pq.operation_completed",
-		"pq.duty_scheduled",
-		"pq.duty_completed",
-		"pq.aggregate_traffic",
-	},
 	FamilyCL: {
 		"eth.cl.context",
 		"eth.cl.object_received",
 		"eth.cl.object_processed",
 		"eth.cl.object_publication",
 		"eth.cl.object_stage",
+	},
+	FamilyOrbit: {
+		"eth.orbit.context",
+		"eth.orbit.duty_scheduled",
+		"eth.orbit.duty_completed",
+		"eth.orbit.proposal_attempt",
+		"eth.orbit.block_verification",
+	},
+	FamilyCLAttestation: {
+		"eth.cl.context",
+		"eth.cl.object_received",
+		"eth.cl.object_publication",
+		"eth.cl.attestation_subscription",
 	},
 }
 
@@ -58,11 +63,40 @@ func ParseFamilies(value string) ([]string, error) {
 	var families []string
 	for item := range strings.SplitSeq(value, ",") {
 		if _, ok := familyEvents[item]; !ok {
-			return nil, fmt.Errorf("telemetry events: unknown event family %q in %q, use %s or %s", item, value, FamilyPQ, FamilyCL)
+			return nil, fmt.Errorf("telemetry events: unknown event family %q in %q, use %s, %s or %s", item, value, FamilyCL, FamilyOrbit, FamilyCLAttestation)
 		}
 		if !slices.Contains(families, item) {
 			families = append(families, item)
 		}
 	}
 	return families, nil
+}
+
+// ParseAttestationSlots reads comma-separated zero-based slot offsets within an epoch.
+// Values are validated against slotsPerEpoch, deduplicated, and returned in ascending order.
+func ParseAttestationSlots(value string, slotsPerEpoch uint64) ([]uint64, error) {
+	if slotsPerEpoch == 0 || slotsPerEpoch > maxSlotsPerEpoch {
+		return nil, fmt.Errorf("telemetry attestation slots: unsupported slots per epoch %d", slotsPerEpoch)
+	}
+	if value == "" {
+		return nil, errors.New("telemetry attestation slots: value cannot be empty")
+	}
+	var slots []uint64
+	for item := range strings.SplitSeq(value, ",") {
+		if item == "" {
+			return nil, fmt.Errorf("telemetry attestation slots: empty entry in %q", value)
+		}
+		for i := range len(item) {
+			if item[i] < '0' || item[i] > '9' {
+				return nil, fmt.Errorf("telemetry attestation slots: invalid slot %q in %q", item, value)
+			}
+		}
+		slot, err := strconv.ParseUint(item, 10, 64)
+		if err != nil || slot >= slotsPerEpoch {
+			return nil, fmt.Errorf("telemetry attestation slots: slot %q out of range 0..%d", item, slotsPerEpoch-1)
+		}
+		slots = append(slots, slot)
+	}
+	slices.Sort(slots)
+	return slices.Compact(slots), nil
 }

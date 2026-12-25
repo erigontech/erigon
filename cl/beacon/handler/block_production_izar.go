@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"cmp"
 	"slices"
+	"time"
 
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -28,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	log "github.com/erigontech/erigon/common/log/v3"
@@ -212,7 +214,11 @@ func orderSingleAttestationsForBlockIzar(s abstract.BeaconState, singles []*soli
 	return candidates
 }
 
-func groupSingleAttestationsFromVerifiedIzar(s abstract.BeaconState, candidates []izarSingleCandidate, signatureBudget uint64) [][]*solid.SingleAttestation {
+func groupSingleAttestationsFromVerifiedIzarWithCounts(
+	s abstract.BeaconState,
+	candidates []izarSingleCandidate,
+	signatureBudget uint64,
+) (groups [][]*solid.SingleAttestation, eligibleCore, eligibleOrbit, selectedCore, selectedOrbit uint64) {
 	cfg := s.BeaconConfig()
 	orbitByEpoch := make(map[uint64]map[uint64]struct{}, 2)
 	for _, epoch := range []uint64{state.PreviousEpoch(s), state.Epoch(s)} {
@@ -232,17 +238,21 @@ func groupSingleAttestationsFromVerifiedIzar(s abstract.BeaconState, candidates 
 
 	groupIndex := make(map[common.Hash]int)
 	groupAttesters := make([]map[uint64]struct{}, 0)
-	var groups [][]*solid.SingleAttestation
-	var sigCount, orbitSigCount uint64
+	var sigCount uint64
 
 	for _, candidate := range candidates {
-		if sigCount == signatureBudget {
-			break
-		}
 		single := candidate.single
 		epoch := single.Data.Slot / cfg.SlotsPerEpoch
 		_, isOrbit := orbitByEpoch[epoch][single.AttesterIndex]
-		if isOrbit && orbitSigCount == cfg.MaxOrbitAttestationSignaturesPerBlock {
+		if isOrbit {
+			eligibleOrbit++
+		} else {
+			eligibleCore++
+		}
+		if sigCount == signatureBudget {
+			continue
+		}
+		if isOrbit && selectedOrbit == cfg.MaxOrbitAttestationSignaturesPerBlock {
 			continue
 		}
 		idx, exists := groupIndex[candidate.dataRoot]
@@ -262,10 +272,12 @@ func groupSingleAttestationsFromVerifiedIzar(s abstract.BeaconState, candidates 
 		groups[idx] = append(groups[idx], single)
 		sigCount++
 		if isOrbit {
-			orbitSigCount++
+			selectedOrbit++
+		} else {
+			selectedCore++
 		}
 	}
-	return groups
+	return groups, eligibleCore, eligibleOrbit, selectedCore, selectedOrbit
 }
 
 func computeAttestationFromGroupIzar(s abstract.BeaconState, group []*solid.SingleAttestation) (*solid.Attestation, error) {
@@ -327,6 +339,12 @@ func (a *ApiHandler) computeBlockAttestationsIzar(
 	singles []*solid.SingleAttestation,
 	attesterSlashings *solid.ListSSZ[*cltypes.AttesterSlashing],
 ) *solid.ListSSZ[*solid.Attestation] {
+	var packStart, selectionCut time.Time
+	recordOrbit := a != nil && a.orbitTelemetry != nil
+	if recordOrbit {
+		packStart = time.Now()
+		selectionCut = packStart
+	}
 	cfg := s.BeaconConfig()
 	out := solid.NewDynamicListSSZ[*solid.Attestation](int(cfg.MaxAttestationsIzar))
 	var slashingSigCount uint64
@@ -345,6 +363,30 @@ func (a *ApiHandler) computeBlockAttestationsIzar(
 		})
 	}
 	if slashingSigCount >= cfg.MaxAttestationSignaturesPerBlock {
+		if recordOrbit {
+			finished := time.Now()
+			parentRoot := s.LatestBlockHeader().ParentRoot
+			a.orbitTelemetry.ProposalAttempt(telemetry.OrbitProposalAttempt{
+				Slot:          s.Slot(),
+				ProposerIndex: proposerIndexOrZero(s),
+				ClosedAt:      finished,
+				Outcome:       "built",
+				Reason:        "none",
+				ParentRoot:    &parentRoot,
+				Packing: telemetry.OrbitPacking{
+					SelectionCut:    selectionCut,
+					Started:         packStart,
+					Finished:        finished,
+					Outcome:         "completed",
+					EligibleScope:   "snapshot",
+					HasSelected:     true,
+					SlashingSigs:    slashingSigCount,
+					HasSlashingSigs: true,
+					OrdinaryLimit:   0,
+					HasLimit:        true,
+				},
+			})
+		}
 		return out
 	}
 	signatureBudget := cfg.MaxAttestationSignaturesPerBlock - slashingSigCount
@@ -368,7 +410,7 @@ func (a *ApiHandler) computeBlockAttestationsIzar(
 	}
 
 	ordered := orderSingleAttestationsForBlockIzar(s, kept)
-	groups := groupSingleAttestationsFromVerifiedIzar(s, ordered, signatureBudget)
+	groups, eligibleCore, eligibleOrbit, selectedCore, selectedOrbit := groupSingleAttestationsFromVerifiedIzarWithCounts(s, ordered, signatureBudget)
 	for _, group := range groups {
 		att, err := computeAttestationFromGroupIzar(s, group)
 		if err != nil {
@@ -377,7 +419,43 @@ func (a *ApiHandler) computeBlockAttestationsIzar(
 		}
 		out.Append(att)
 	}
+	if recordOrbit {
+		finished := time.Now()
+		parentRoot := s.LatestBlockHeader().ParentRoot
+		a.orbitTelemetry.ProposalAttempt(telemetry.OrbitProposalAttempt{
+			Slot:          s.Slot(),
+			ProposerIndex: proposerIndexOrZero(s),
+			ClosedAt:      finished,
+			Outcome:       "built",
+			Reason:        "none",
+			ParentRoot:    &parentRoot,
+			Packing: telemetry.OrbitPacking{
+				SelectionCut:    selectionCut,
+				Started:         packStart,
+				Finished:        finished,
+				Outcome:         "completed",
+				EligibleScope:   "snapshot",
+				EligibleCore:    eligibleCore,
+				EligibleOrbit:   eligibleOrbit,
+				SelectedCore:    selectedCore,
+				SelectedOrbit:   selectedOrbit,
+				HasSelected:     true,
+				SlashingSigs:    slashingSigCount,
+				HasSlashingSigs: true,
+				OrdinaryLimit:   signatureBudget,
+				HasLimit:        true,
+			},
+		})
+	}
 	return out
+}
+
+func proposerIndexOrZero(s abstract.BeaconState) uint64 {
+	idx, err := s.GetBeaconProposerIndex()
+	if err != nil {
+		return 0
+	}
+	return idx
 }
 
 type slashingSigPair struct {

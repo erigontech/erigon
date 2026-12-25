@@ -41,8 +41,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
-// publicationRecorder keeps "kind/role/outcome" of each cl publication record, "pq/outcome" of each pq one and
-// "duty/outcome" of each closed duty.
+// publicationRecorder keeps "kind/role/outcome" of each cl publication record.
 type publicationRecorder struct {
 	mu           sync.Mutex
 	publications []string
@@ -53,13 +52,7 @@ func (p *publicationRecorder) Export(_ context.Context, records []sdklog.Record)
 	defer p.mu.Unlock()
 	for i := range records {
 		var kind, role, outcome string
-		switch records[i].EventName() {
-		case "eth.cl.object_publication":
-		case "pq.aggregate_publication":
-			kind = "pq"
-		case "pq.duty_completed":
-			kind = "duty"
-		default:
+		if records[i].EventName() != "eth.cl.object_publication" {
 			continue
 		}
 		records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
@@ -68,9 +61,7 @@ func (p *publicationRecorder) Export(_ context.Context, records []sdklog.Record)
 				kind = kv.Value.AsString()
 			case "eth.cl.role":
 				role = kv.Value.AsString() + "/"
-			case "pq.outcome":
-				outcome = kv.Value.AsString()
-			case "eth.cl.result", "pq.result":
+			case "eth.cl.result":
 				for _, field := range kv.Value.AsMap() {
 					if field.Key == "outcome" {
 						outcome = field.Value.AsString()
@@ -91,12 +82,6 @@ func newTestTelemetry(t *testing.T) (*telemetry.CL, func() []string) {
 	t.Helper()
 	em, take := newTestEmitter(t, telemetry.FamilyCL)
 	return telemetry.NewCL(em, telemetry.Chain{SlotDuration: 12 * time.Second}), take
-}
-
-func newTestPQTelemetry(t *testing.T) (*telemetry.PQ, func() []string) {
-	t.Helper()
-	em, take := newTestEmitter(t, telemetry.FamilyPQ)
-	return telemetry.NewPQ(em, telemetry.PQContext{Chain: telemetry.Chain{SlotDuration: 12 * time.Second}}), take
 }
 
 func newTestEmitter(t *testing.T, families string) (*telemetry.Emitter, func() []string) {
@@ -133,11 +118,10 @@ func gossipPublish(ctx context.Context, name string, err error) error {
 
 func TestBroadcastBlockRecordsItsPublication(t *testing.T) {
 	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
-	em, take := newTestEmitter(t, telemetry.FamilyCL+","+telemetry.FamilyPQ)
+	em, take := newTestEmitter(t, telemetry.FamilyCL)
 	chain := telemetry.Chain{SlotDuration: 12 * time.Second}
-	cl, pq := telemetry.NewCL(em, chain), telemetry.NewPQ(em, telemetry.PQContext{Chain: chain})
+	cl := telemetry.NewCL(em, chain)
 	handler.SetTelemetry(cl)
-	handler.SetPQTelemetry(pq)
 	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)
 	block.Block.Slot = blocks[1].Block.Slot
 	root, err := block.Block.HashSSZ()
@@ -155,7 +139,7 @@ func TestBroadcastBlockRecordsItsPublication(t *testing.T) {
 	handler.attestationProducer = attestation_producer.New(handler.beaconChainCfg)
 	gossipManager := mock_services.NewMockGossip(ctrl)
 	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).DoAndReturn(
-		func(ctx context.Context, name string, _ []byte) error { return gossipPublish(ctx, name, nil) }).Times(3)
+		func(ctx context.Context, name string, _ []byte) error { return gossipPublish(ctx, name, nil) }).Times(2)
 	handler.gossipManager = gossipManager
 
 	require.NoError(t, handler.broadcastBlock(t.Context(), block, BlockPublishingValidationConsensus))
@@ -164,12 +148,6 @@ func TestBroadcastBlockRecordsItsPublication(t *testing.T) {
 	cl.Built(block.Block.Slot, root)
 	require.NoError(t, handler.broadcastBlock(t.Context(), block, BlockPublishingValidationConsensus))
 	require.Equal(t, []string{"beacon_block/originator/accepted"}, take())
-
-	// The publish call of a local proposal closes its duty, also with the cl family off.
-	handler.SetTelemetry(nil)
-	pq.ScheduleProposal(block.Block.Slot, time.Now()).Select(telemetry.Selection{ParentRoot: block.Block.ParentRoot})
-	require.NoError(t, handler.broadcastBlock(t.Context(), block, BlockPublishingValidationConsensus))
-	require.Equal(t, []string{"duty/published"}, take())
 }
 
 func TestProducedSelfBuildBlockIsBuiltForTelemetry(t *testing.T) {
