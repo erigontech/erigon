@@ -298,7 +298,9 @@ func (a *ApiHandler) computeAttestationsRewardsForIzar(
 		prevEpoch = epoch - 1
 	}
 	totalActiveStake := a.totalActiveStake(validatorSet, epoch)
-	flagsUnslashedIndiciesSet := statechange.GetUnslashedIndiciesSet(cfg, prevEpoch, validatorSet, previousParticipation)
+	participated := func(index uint64, v solid.ValidatorView, flagIdx int) bool {
+		return !v.Slashed() && cltypes.ParticipationFlags(previousParticipation.Get(int(index))).HasFlag(flagIdx)
+	}
 	version := cfg.GetCurrentStateVersion(epoch)
 	weights := cfg.ParticipationWeightsForVersion(version)
 
@@ -320,10 +322,11 @@ func (a *ApiHandler) computeAttestationsRewardsForIzar(
 		if int(idx) >= validatorSet.Length() {
 			continue
 		}
-		eb := validatorSet.Get(int(idx)).EffectiveBalance()
+		v := validatorSet.Get(int(idx))
+		eb := v.EffectiveBalance()
 		previousAttestingBalance += eb
 		for flagIdx := range weights {
-			if flagsUnslashedIndiciesSet[flagIdx][idx] {
+			if participated(idx, v, flagIdx) {
 				flagsTotalBalances[flagIdx] += eb
 			}
 		}
@@ -380,7 +383,7 @@ func (a *ApiHandler) computeAttestationsRewardsForIzar(
 					idealReward.Source = int64(reward)
 				}
 			}
-			if isAttesting && flagsUnslashedIndiciesSet[flagIdx][index] {
+			if isAttesting && participated(index, v, flagIdx) {
 				if !inactivityLeak {
 					switch flagIdx {
 					case headFlag:
@@ -404,7 +407,7 @@ func (a *ApiHandler) computeAttestationsRewardsForIzar(
 				}
 			}
 		}
-		if !(isAttesting && flagsUnslashedIndiciesSet[targetFlag][index]) {
+		if !(isAttesting && participated(index, v, targetFlag)) {
 			inactivityScore := inactivityScores.Get(int(index))
 			totalReward.Inactivity = -int64((effectiveBalance * inactivityScore) / inactivityPenaltyDenominator)
 		}

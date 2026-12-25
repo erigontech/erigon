@@ -67,8 +67,9 @@ func TestComputeAttestationsRewardsForIzarMatchesStateTransition(t *testing.T) {
 		32_000_000_000,
 		64_000_000_000,
 		32_000_000_000,
+		32_000_000_000,
 	}
-	flags := []cltypes.ParticipationFlags{allFlags, allFlags, 0, 0, allFlags}
+	flags := []cltypes.ParticipationFlags{allFlags, allFlags, 0, 0, allFlags, allFlags}
 	for i, bal := range balances {
 		v := solid.NewValidatorPQ()
 		v.SetPublicKey(common.Bytes48{47: byte(i + 1)})
@@ -80,6 +81,9 @@ func TestComputeAttestationsRewardsForIzarMatchesStateTransition(t *testing.T) {
 			v.SetSlashed(true)
 			v.SetWithdrawableEpoch(epoch + 10)
 		}
+		if i == 5 {
+			v.SetActivationEpoch(epoch)
+		}
 		require.NoError(t, s.AddValidator(v, bal))
 		s.AddPreviousEpochParticipationFlags(flags[i])
 		s.AddCurrentEpochParticipationFlags(0)
@@ -89,13 +93,13 @@ func TestComputeAttestationsRewardsForIzarMatchesStateTransition(t *testing.T) {
 	sets := solid.NewAttestingSets(int(cfg.AttestingSetEpochs), int(cfg.AttestingSetLimit))
 	prevSet := solid.NewAttestingSet(
 		prevEpoch,
-		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 0),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 0, 5),
 		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 1, 2, 4),
 		9, // orbitCandidateCount = 9, orbitLen = 3 => scale factor 3
 	)
 	curSet := solid.NewAttestingSet(
 		epoch,
-		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 0),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 0, 5),
 		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 1, 2, 4),
 		9,
 	)
@@ -127,7 +131,8 @@ func TestComputeAttestationsRewardsForIzarMatchesStateTransition(t *testing.T) {
 		require.NoError(t, err)
 		before[i] = b
 	}
-	unslashed := statechange.GetUnslashedIndiciesSet(cfg, prevEpoch, s.ValidatorSet(), s.PreviousEpochParticipation())
+	unslashed, err := statechange.GetPreviousEpochUnslashedIndiciesSet(s)
+	require.NoError(t, err)
 	eligible := state.EligibleValidatorsIndicies(s)
 	require.NoError(t, statechange.ProcessRewardsAndPenalties(s, eligible, unslashed))
 
