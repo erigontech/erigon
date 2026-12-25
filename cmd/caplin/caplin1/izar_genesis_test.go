@@ -89,13 +89,16 @@ func TestIzarGenesisStartAndRestart(t *testing.T) {
 
 			s, err = s.Copy()
 			require.NoError(t, err)
-			enc, err := s.EncodeSSZ(nil)
+			enc, err := utils.EncodeSSZSnappy(s)
 			require.NoError(t, err)
-			enc = utils.CompressSnappy(enc)
+			lastRoot := tc.epochRoots[len(tc.epochRoots)-1]
+			record := checkpoint_sync.EncodeFinalizedStateRoot(enc, common.HexToHash(lastRoot))
 			require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName), enc, 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinLatest, checkpoint_sync.FinalizedStateRootFileName(enc)), record, 0o644))
 			finalized := restart()
 			require.Equal(t, s.Slot(), finalized.Slot())
-			requireStateRoot(t, tc.epochRoots[len(tc.epochRoots)-1], finalized)
+			requireStateRoot(t, lastRoot, finalized)
+			require.Equal(t, lastRoot, finalized.PeekPreviousStateRoot().Hex())
 		})
 	}
 }

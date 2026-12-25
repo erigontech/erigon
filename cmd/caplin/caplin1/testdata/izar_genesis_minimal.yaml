@@ -19,7 +19,6 @@ TERMINAL_BLOCK_HASH_ACTIVATION_EPOCH: 18446744073709551615
 
 # Genesis
 # ---------------------------------------------------------------
-# [customized] 2**6 (= 64) validators
 MIN_GENESIS_ACTIVE_VALIDATOR_COUNT: 96
 # [customized] Jan 3, 2020, 12am UTC
 MIN_GENESIS_TIME: 1578009600
@@ -152,9 +151,7 @@ CONSOLIDATION_CHURN_LIMIT_QUOTIENT: 32
 MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS: 128000000000
 
 # Izar
-# 7 * 2**10 (= 7,168) validators
 CORE_SIZE: 40
-# 1 * 2**10 (= 1,024) validators
 ORBIT_SIZE: 16
 
 # Fork choice

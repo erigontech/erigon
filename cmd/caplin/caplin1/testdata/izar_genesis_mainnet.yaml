@@ -22,7 +22,6 @@ TERMINAL_BLOCK_HASH_ACTIVATION_EPOCH: 18446744073709551615
 
 # Genesis
 # ---------------------------------------------------------------
-# 2**14 (= 16,384) validators
 MIN_GENESIS_ACTIVE_VALIDATOR_COUNT: 128
 # Dec 1, 2020, 12pm UTC
 MIN_GENESIS_TIME: 1606824000
