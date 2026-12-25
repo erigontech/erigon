@@ -492,7 +492,15 @@ func (g *GossipManager) joinTopic(digest common.Bytes4, name string, validator p
 	if err != nil {
 		return "", err
 	}
-	if params := g.topicScoreParams(name); params != nil {
+	var version clparams.StateVersion
+	if gossip.IsTopicBeaconAttestation(name) {
+		version, err = g.ethClock.StateVersionByForkDigest(digest)
+		if err != nil {
+			topicHandle.Close()
+			return "", err
+		}
+	}
+	if params := g.topicScoreParams(name, version); params != nil {
 		if err := topicHandle.SetScoreParams(params); err != nil {
 			topicHandle.Close()
 			return "", err
@@ -587,8 +595,15 @@ func (g *GossipManager) ExpectedAttestations(window time.Duration, activeValidat
 	slotDuration := time.Duration(g.beaconConfig.SecondsPerSlot) * time.Second
 	slotBursts := uint64((window + slotDuration - 1) / slotDuration)
 	version := g.beaconConfig.GetCurrentStateVersion(g.ethClock.GetCurrentEpoch())
-	return g.subscriptions.subscribedAttestationSubnetCount() * activeValidators * slotBursts /
-		(g.beaconConfig.SlotsPerEpoch * g.networkConfig.AttestationSubnetCountForVersion(version))
+	subnetCount := g.networkConfig.AttestationSubnetCountForVersion(version)
+	var subscribed uint64
+	if digest, err := g.ethClock.CurrentForkDigest(); err == nil {
+		subscribed = g.subscriptions.subscribedAttestationSubnetCountForDigest(digest)
+	} else {
+		subscribed = g.subscriptions.subscribedAttestationSubnetCount()
+	}
+	subscribed = min(subscribed, subnetCount)
+	return subscribed * activeValidators * slotBursts / (g.beaconConfig.SlotsPerEpoch * subnetCount)
 }
 
 func (g *GossipManager) Publish(ctx context.Context, name string, data []byte) error {
@@ -884,27 +899,40 @@ func extractSubnetIndexByGossipTopic(name string) int {
 	return index
 }
 
+func (g *GossipManager) adaptableTrafficMultiplier() float64 {
+	topics := g.subscriptions.AllTopics()
+	version := g.beaconConfig.GetCurrentStateVersion(g.ethClock.GetCurrentEpoch())
+	currentDigest, digestErr := g.ethClock.CurrentForkDigest()
+	var currentPrefix string
+	if digestErr == nil {
+		currentPrefix = fmt.Sprintf("/eth2/%x/", currentDigest)
+	}
+	countAttSubnetsSubscribed := 0
+	countColumnSidecarSubscribed := 0
+	for _, topic := range topics {
+		if strings.Contains(topic, "beacon_attestation") {
+			if digestErr != nil || strings.HasPrefix(topic, currentPrefix) {
+				countAttSubnetsSubscribed++
+			}
+		}
+		if strings.Contains(topic, "data_column_sidecar") {
+			countColumnSidecarSubscribed++
+		}
+	}
+	attSubnetCount := g.networkConfig.AttestationSubnetCountForVersion(version)
+	attRatio := min(float64(countAttSubnetsSubscribed)/float64(attSubnetCount), 1.0)
+	multiplier := (attRatio * 8) + 1
+	multiplier += (float64(countColumnSidecarSubscribed) / float64(g.beaconConfig.NumberOfColumns)) * 16
+	return multiplier
+}
+
 func (g *GossipManager) observeBandwidth(ctx context.Context, maxInboundTrafficPerPeer datasize.ByteSize, maxOutboundTrafficPerPeer datasize.ByteSize, adaptableTrafficRequirements bool) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		topics := g.subscriptions.AllTopics()
-		countAttSubnetsSubscribed := 0
-		countColumnSidecarSubscribed := 0
-		for _, topic := range topics {
-			if strings.Contains(topic, "beacon_attestation") {
-				countAttSubnetsSubscribed++
-			}
-			if strings.Contains(topic, "data_column_sidecar") {
-				countColumnSidecarSubscribed++
-			}
-		}
-
 		multiplierForAdaptableTraffic := 1.0
 		if adaptableTrafficRequirements {
-			version := g.beaconConfig.GetCurrentStateVersion(g.ethClock.GetCurrentEpoch())
-			multiplierForAdaptableTraffic = ((float64(countAttSubnetsSubscribed) / float64(g.networkConfig.AttestationSubnetCountForVersion(version))) * 8) + 1
-			multiplierForAdaptableTraffic += ((float64(countColumnSidecarSubscribed) / float64(g.beaconConfig.NumberOfColumns)) * 16)
+			multiplierForAdaptableTraffic = g.adaptableTrafficMultiplier()
 		}
 		select {
 		case <-ctx.Done():
