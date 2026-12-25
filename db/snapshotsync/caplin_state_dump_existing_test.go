@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -152,6 +153,76 @@ func TestDumpCaplinStateOpensAShortSegmentOnceWhileAViewIsOpen(t *testing.T) {
 		require.NoError(t, s.OpenFolder())
 	}
 	require.Equal(t, 1, openSegmentCount(s, kv.BlockRoot, segName))
+}
+
+func TestDumpCaplinStateReplacesAShortSegmentWhileAViewIsOpen(t *testing.T) {
+	ctx, logger := t.Context(), log.New()
+	dirs := datadir.New(t.TempDir())
+	table := kv.ValidatorEffectiveBalance
+	completeName, err := caplinStateFileName(table, 0, 1000)
+	require.NoError(t, err)
+	shortName, err := caplinStateFileName(table, 1000, 2000)
+	require.NoError(t, err)
+
+	row := func(slot uint64) ([]byte, []byte, error) { return nil, fmt.Appendf(nil, "row%d", slot), nil }
+	types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{table: row}}
+	s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
+	t.Cleanup(s.Close)
+	writeCaplinStateSegment(t, filepath.Join(dirs.SnapCaplin, completeName), 1000)
+	require.NoError(t, s.OpenFolder())
+	require.NoError(t, s.BuildMissingIndices(ctx, logger))
+	writeCaplinStateSegment(t, filepath.Join(dirs.SnapCaplin, shortName), 500)
+	require.NoError(t, s.OpenFolder())
+
+	view := s.View()
+	defer view.Close()
+	dump := func() error { return s.DumpCaplinState(ctx, 2000, 1000, 0, dirs, 1, log.LvlDebug, logger) }
+	dumpErr := dump()
+
+	old, ok := view.VisibleSegment(500, table)
+	require.True(t, ok)
+	word, err := old.Get(500)
+	require.NoError(t, err)
+	require.Equal(t, "old500", string(word))
+	_, ok = view.VisibleSegment(1500, table)
+	require.False(t, ok)
+	require.Equal(t, 1, openSegmentCount(s, table, shortName))
+
+	if dumpErr != nil && runtime.GOOS == "windows" {
+		view.Close()
+		require.NoError(t, s.OpenFolder())
+		dumpErr = dump()
+	}
+	require.NoError(t, dumpErr)
+	require.NoError(t, s.OpenFolder())
+	view.Close()
+
+	require.Equal(t, 1, openSegmentCount(s, table, shortName))
+	got, err := s.Get(table, 1500)
+	require.NoError(t, err)
+	require.Equal(t, "row1500", string(got))
+	require.Equal(t, uint64(2000), s.ContiguousCoverageEnd(table))
+}
+
+func TestDumpCaplinStatePublishesNoFileSetForANewFile(t *testing.T) {
+	ctx, logger := t.Context(), log.New()
+	dirs := datadir.New(t.TempDir())
+	row := func(slot uint64) ([]byte, []byte, error) { return nil, fmt.Appendf(nil, "row%d", slot), nil }
+	types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{kv.BalancesDump: row, kv.ValidatorEffectiveBalance: row}}
+	s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
+	t.Cleanup(s.Close)
+	require.NoError(t, s.OpenFolder())
+	generation := s.visible.Load().generation
+
+	require.NoError(t, s.DumpCaplinState(ctx, 2000, 1000, 0, dirs, 1, log.LvlDebug, logger))
+	for table := range types.KeyValueGetters {
+		for from := uint64(0); from < 2000; from += 1000 {
+			segName, err := caplinStateFileName(table, from, from+1000)
+			require.NoError(t, err)
+			require.FileExists(t, filepath.Join(dirs.SnapCaplin, segName))
+		}
+	}
+	require.Equal(t, generation, s.visible.Load().generation)
 }
 
 func TestDumpCaplinStateTriesAFailedIndexBuildOnce(t *testing.T) {

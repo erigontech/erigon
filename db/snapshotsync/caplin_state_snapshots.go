@@ -756,6 +756,12 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 		getter = s.requireEffectiveBalanceRows(view, getter)
 	}
 	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name], func(segName string) error {
+		s.dirtyLock.RLock()
+		_, open := FindOpenSegment(s.dirty[s.typeEnums[job.name]], segName)
+		s.dirtyLock.RUnlock()
+		if !open {
+			return nil
+		}
 		view.Close()
 		return s.retireFiles(mvcc.RetireReasonWasDeletedFromDisk, segName)
 	})
