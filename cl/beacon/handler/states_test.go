@@ -1208,13 +1208,6 @@ func TestGetPendingQueuesFallBackToHistoricalOnCacheMiss(t *testing.T) {
 	}
 }
 
-type proposerLookaheadJSONResponse struct {
-	Version             string   `json:"version"`
-	ExecutionOptimistic bool     `json:"execution_optimistic"`
-	Finalized           bool     `json:"finalized"`
-	Data                []string `json:"data"`
-}
-
 func doProposerLookahead(t *testing.T, server *httptest.Server, stateID, accept string) (int, http.Header, []byte) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/eth/v1/beacon/states/"+stateID+"/proposer_lookahead", nil)
@@ -1252,17 +1245,19 @@ func requireProposerLookaheadJSONAndSSZ(
 	wantSSZ []byte,
 ) {
 	t.Helper()
+	wantJSON, err := json.Marshal(map[string]any{
+		"version":              wantVersion,
+		"execution_optimistic": wantOptimistic,
+		"finalized":            wantFinalized,
+		"data":                 wantStrings,
+	})
+	require.NoError(t, err)
 	for _, accept := range []string{"", "application/json"} {
 		code, headers, body := doProposerLookahead(t, server, stateID, accept)
 		require.Equal(t, http.StatusOK, code, string(body))
 		require.Equal(t, "application/json", headers.Get("Content-Type"))
 		require.Equal(t, wantVersion, headers.Get("Eth-Consensus-Version"))
-		var resp proposerLookaheadJSONResponse
-		require.NoError(t, json.Unmarshal(body, &resp))
-		require.Equal(t, wantVersion, resp.Version)
-		require.Equal(t, wantOptimistic, resp.ExecutionOptimistic)
-		require.Equal(t, wantFinalized, resp.Finalized)
-		require.Equal(t, wantStrings, resp.Data)
+		require.JSONEq(t, string(wantJSON), string(body))
 	}
 
 	code, headers, body := doProposerLookahead(t, server, stateID, "application/octet-stream")
@@ -1280,7 +1275,6 @@ func TestGetStateProposerLookaheadForkChoice(t *testing.T) {
 	headRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
 	require.NoError(t, err)
 	fcu.HeadVal = headRoot
-	fcu.HeadSlotVal = slot
 
 	server := httptest.NewServer(handler.mux)
 	defer server.Close()
