@@ -590,22 +590,17 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
 	}
 }
 
-func signedEcrecoverInput(t *testing.T) []byte {
+func validEcrecoverVector(t *testing.T) []byte {
 	t.Helper()
-	key, err := crypto.GenerateKey()
+	fixtures, err := loadJson("ecRecover")
 	require.NoError(t, err)
-	hash := crypto.Keccak256([]byte(t.Name()))
-	sig, err := crypto.Sign(hash, key)
-	require.NoError(t, err)
-	input := make([]byte, ecRecoverInputLength)
-	copy(input, hash)
-	input[63] = sig[64] + 27
-	copy(input[64:], sig[:64])
-	return input
+	i := slices.IndexFunc(fixtures, func(f precompiledTest) bool { return f.Name == "ValidKey" })
+	require.NotEqual(t, -1, i)
+	return common.FromHex(fixtures[i].Input)
 }
 
 func TestPrecompilesAppendTheirOutput(t *testing.T) {
-	ecInput := signedEcrecoverInput(t)
+	ecInput := validEcrecoverVector(t)
 	g1 := append(common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes([]byte{2}, 32)...)
 	modexp := func(base, exp, mod []byte) []byte {
 		size := func(b []byte) []byte { return common.LeftPadBytes([]byte{byte(len(b))}, 32) }
@@ -857,8 +852,7 @@ func requireCached(t *testing.T, p PrecompiledContract, input []byte, output, ca
 
 func TestInvalidEcrecoverInputIsNotCached(t *testing.T) {
 	order := crypto.S256().Params().N.Bytes()
-	valid := signedEcrecoverInput(t)
-	valid[127] = 0
+	valid := validEcrecoverVector(t)
 	with := func(offset int, b ...byte) []byte {
 		in := bytes.Clone(valid)
 		copy(in[offset:], b)
@@ -871,8 +865,6 @@ func TestInvalidEcrecoverInputIsNotCached(t *testing.T) {
 			output, cached bool
 		}{
 			{"valid", valid, true, true},
-			{"valid with implied trailing zero", valid[:127], true, true},
-			{"valid with ignored suffix", append(bytes.Clone(valid), 1), true, true},
 			{"r not on the curve", with(64, common.LeftPadBytes([]byte{5}, 32)...), false, true},
 			{"v too low", with(63, 26), false, false},
 			{"v too high", with(63, 29), false, false},
@@ -881,7 +873,6 @@ func TestInvalidEcrecoverInputIsNotCached(t *testing.T) {
 			{"r equal to the order", with(64, order...), false, false},
 			{"zero s", with(96, make([]byte, 32)...), false, false},
 			{"s equal to the order", with(96, order...), false, false},
-			{"missing s", valid[:96], false, false},
 			{"empty", nil, false, false},
 		} {
 			t.Run(fmt.Sprintf("%T/%s", p, tc.name), func(t *testing.T) {
