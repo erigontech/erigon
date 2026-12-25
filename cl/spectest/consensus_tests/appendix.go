@@ -281,6 +281,8 @@ func addSszTests() {
 		With("BuilderPQRegistrationRequest", sszStaticTestByEmptyObject(&solid.BuilderPQRegistrationRequest{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
 		With("ValidatorPQRegistration", sszStaticTestByEmptyObject(&solid.ValidatorPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
 		With("BuilderPQRegistration", sszStaticTestByEmptyObject(&solid.BuilderPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
+		With("AttestingSet", sszStaticTestByEmptyObject(&solid.AttestingSet{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
+		With("AttestingSetIndices", sszStaticTestByEmptyObject(&solid.AttestingSetIndices{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
 		With("ExecutionPayloadBid", sszStaticTestByEmptyObject(&cltypes.ExecutionPayloadBid{
 			BlobKzgCommitments: *solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48),
 		}, runAfterVersion(clparams.GloasVersion))).
@@ -329,8 +331,6 @@ func addSszTests() {
 		With("AttestingIndices", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) progressiveUint64List {
 			return progressiveUint64List{cltypes.NewIndexedAttestationWithConfig(clparams.GloasVersion, cfg).AttestingIndices}
 		})).
-		With("AttestingSet", sszStaticTestByEmptyObject(&solid.AttestingSet{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
-		With("AttestingSetIndices", sszStaticTestByEmptyObject(&solid.AttestingSetIndices{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
 		With("BLSToExecutionChanges", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.SignedBLSToExecutionChange] {
 			return gloasBody(cfg).ExecutionChanges
 		})).

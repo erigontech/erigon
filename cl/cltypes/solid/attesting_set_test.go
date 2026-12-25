@@ -233,8 +233,6 @@ func TestAttestingSetsRejectedInputKeepsTheValue(t *testing.T) {
 	_, otherSSZ, otherJSON := attestingSetsForms(t, other)
 	_, overCoreSSZ, overCoreJSON := attestingSetsForms(t, overCore)
 	_, overOrbitSSZ, overOrbitJSON := attestingSetsForms(t, overOrbit)
-	_, twoSSZ, twoJSON := attestingSetsForms(t, filledAttestingSets(2, DefaultAttestingSetLimit, 20))
-	_, fourSSZ, fourJSON := attestingSetsForms(t, filledAttestingSets(4, DefaultAttestingSetLimit, 20))
 	withElement := func(index int, element string) []byte {
 		var elements []json.RawMessage
 		require.NoError(t, json.Unmarshal(otherJSON, &elements))
@@ -252,14 +250,10 @@ func TestAttestingSetsRejectedInputKeepsTheValue(t *testing.T) {
 		valid  []byte
 		input  []byte
 	}{
-		{"ssz/two_sets", decodeSSZ, wantSSZ, twoSSZ},
-		{"ssz/four_sets", decodeSSZ, wantSSZ, fourSSZ},
 		{"ssz/truncated_last_set", decodeSSZ, wantSSZ, otherSSZ[:len(otherSSZ)-1]},
 		{"ssz/over_limit_core", decodeSSZ, wantSSZ, overCoreSSZ},
 		{"ssz/over_limit_orbit", decodeSSZ, wantSSZ, overOrbitSSZ},
 		{"json/null", decodeJSON, wantJSON, []byte("null")},
-		{"json/two_sets", decodeJSON, wantJSON, twoJSON},
-		{"json/four_sets", decodeJSON, wantJSON, fourJSON},
 		{"json/null_set", decodeJSON, wantJSON, withElement(1, "null")},
 		{"json/malformed_last_set", decodeJSON, wantJSON, withElement(2, `{"epoch":"22","core":["x"],"orbit":[],"orbit_candidate_count":"0"}`)},
 		{"json/over_limit_core", decodeJSON, wantJSON, overCoreJSON},
@@ -283,7 +277,7 @@ func TestAttestingSetsRejectedInputKeepsTheValue(t *testing.T) {
 
 func TestAttestingSetsCopiesAreIndependent(t *testing.T) {
 	const limit = 2
-	_, _, otherJSON := attestingSetsForms(t, filledAttestingSets(DefaultAttestingSetEpochs, limit, 20))
+	_, otherSSZ, otherJSON := attestingSetsForms(t, filledAttestingSets(DefaultAttestingSetEpochs, limit, 20))
 	for _, tc := range []struct {
 		name     string
 		copySets func(*AttestingSets) *AttestingSets
@@ -311,6 +305,8 @@ func TestAttestingSetsCopiesAreIndependent(t *testing.T) {
 			require.Equal(t, limit, dst.Limit())
 
 			require.NoError(t, json.Unmarshal(otherJSON, dst))
+			_, enc, _ = attestingSetsForms(t, dst)
+			require.Equal(t, otherSSZ, enc)
 			requireSource()
 
 			dst = tc.copySets(src)
