@@ -239,8 +239,12 @@ func TestBlobsByIdentifiersRejectsOversizedPrefix(t *testing.T) {
 }
 
 func getTestBlobSidecars(blockHeader *cltypes.SignedBeaconBlockHeader) []*cltypes.BlobSidecar {
+	return testBlobSidecars(blockHeader, 4)
+}
+
+func testBlobSidecars(blockHeader *cltypes.SignedBeaconBlockHeader, count int) []*cltypes.BlobSidecar {
 	out := []*cltypes.BlobSidecar{}
-	for i := range 4 {
+	for i := range count {
 		out = append(out, cltypes.NewBlobSidecar(
 			uint64(i),
 			&cltypes.Blob{byte(i)},
@@ -641,7 +645,106 @@ type countingBlobSegments struct {
 
 func (s *countingBlobSegments) ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error) {
 	s.reads++
-	return getTestBlobSidecars(s.headers[slot]), nil
+	header, ok := s.headers[slot]
+	if !ok {
+		return nil, nil
+	}
+	return getTestBlobSidecars(header), nil
+}
+
+func TestBlobsByRangeStopsBeforeABlockThatDoesNotFit(t *testing.T) {
+	const blobsPerBlock = 5
+	fullBlocks := maxBlobsThroughputPerRequest / blobsPerBlock
+	for _, source := range []string{"blob store", "blob segment"} {
+		t.Run(source, func(t *testing.T) {
+			_, db := setupStore(t)
+			tx, err := db.BeginRw(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			blocks := populateDatabaseWithBlocks(t, tests.NewMockBlockReader(), tx, 100, uint64(fullBlocks+1))
+			require.NoError(t, tx.Commit())
+
+			storage := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
+			roots := make([]common.Hash, len(blocks))
+			blobsAt := map[uint64]uint64{}
+			served := [][2]uint64{}
+			for i, block := range blocks {
+				roots[i], err = block.Block.HashSSZ()
+				require.NoError(t, err)
+				blobs := blobsPerBlock
+				if i > fullBlocks {
+					blobs = maxBlobsThroughputPerRequest % blobsPerBlock
+				}
+				blobsAt[block.Block.Slot] = uint64(blobs)
+				require.NoError(t, storage.WriteBlobSidecars(t.Context(), roots[i], testBlobSidecars(block.SignedBeaconBlockHeader(), blobs)))
+				for index := range blobs {
+					if i < fullBlocks {
+						served = append(served, [2]uint64{block.Block.Slot, uint64(index)})
+					}
+				}
+			}
+
+			var segments freezeblocks.BlobSegmentReader
+			if source == "blob segment" {
+				segments = freezeBlobs(t, db, storage, 0, blobsAt)
+				for i, block := range blocks {
+					require.NoError(t, storage.RemoveBlobSidecars(t.Context(), block.Block.Slot, roots[i]))
+				}
+			}
+			c := newBlobHandlers(t, db, storage, segments)
+
+			stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 32})
+			require.NoError(t, c.blobsSidecarsByRangeHandlerDeneb(stream))
+			require.Equal(t, served, readBlobSlotsAndIndices(t, c, stream))
+		})
+	}
+}
+
+func TestBlobsByIdentifiersReadCapCountsDecodedEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		otherEntries  bool
+		reads         int
+		servesTheLast bool
+	}{
+		{"slots with no segment entry", false, maxBlobsThroughputPerRequest + 1, true},
+		{"entries of other blocks", true, maxBlobsThroughputPerRequest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, db := setupStore(t)
+			tx, err := db.BeginRw(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			blocks := populateDatabaseWithBlocks(t, tests.NewMockBlockReader(), tx, 100, maxBlobsThroughputPerRequest)
+			require.NoError(t, tx.Commit())
+
+			segments := &countingBlobSegments{headers: map[uint64]*cltypes.SignedBeaconBlockHeader{}}
+			req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](len(blocks), 40)
+			served := [][2]uint64{}
+			for i, block := range blocks {
+				root, err := block.Block.HashSSZ()
+				require.NoError(t, err)
+				req.Append(&cltypes.BlobIdentifier{BlockRoot: root})
+				header := block.SignedBeaconBlockHeader()
+				switch {
+				case i == maxBlobsThroughputPerRequest:
+					segments.headers[block.Block.Slot] = header
+					if tc.servesTheLast {
+						served = append(served, [2]uint64{block.Block.Slot, 0})
+					}
+				case tc.otherEntries:
+					header.Header.ProposerIndex++
+					segments.headers[block.Block.Slot] = header
+				}
+			}
+			c := newBlobHandlers(t, db, blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()), segments)
+
+			stream := newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
+			require.NoError(t, c.blobsSidecarsByIdsHandlerDeneb(stream))
+			require.Equal(t, served, readBlobSlotsAndIndices(t, c, stream))
+			require.Equal(t, tc.reads, segments.reads)
+		})
+	}
 }
 
 func TestBlobsByIdentifiersBoundsFrozenBlockReads(t *testing.T) {

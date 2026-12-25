@@ -104,7 +104,7 @@ func (a *ApiHandler) GetEthV1BeaconBlobSidecars(w http.ResponseWriter, r *http.R
 	}
 	tx.Rollback()
 
-	out, found, err := freezeblocks.ReadBlobSidecars(ctx, a.caplinSnapshots, a.blobStoage, *slot, blockRoot)
+	out, found, err := a.readBlobSidecars(ctx, *slot, blockRoot, canonicalRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -136,6 +136,14 @@ func (a *ApiHandler) GetEthV1BeaconBlobSidecars(w http.ResponseWriter, r *http.R
 		WithFinalized(isFinalized).
 		WithVersion(version).
 		WithOptimistic(isOptimistic), nil
+}
+
+func (a *ApiHandler) readBlobSidecars(ctx context.Context, slot uint64, blockRoot, canonicalRoot common.Hash) ([]*cltypes.BlobSidecar, bool, error) {
+	segments := a.caplinSnapshots
+	if canonicalRoot != blockRoot && canonicalRoot != (common.Hash{}) {
+		segments = nil
+	}
+	return freezeblocks.ReadBlobSidecars(ctx, segments, a.blobStoage, slot, blockRoot)
 }
 
 func (a *ApiHandler) blobSidecarsFromColumns(ctx context.Context, slot uint64, blockRoot common.Hash, selected map[uint64]struct{}) ([]*cltypes.BlobSidecar, error) {
@@ -320,7 +328,7 @@ func (a *ApiHandler) GetEthV1BeaconBlobs(w http.ResponseWriter, r *http.Request)
 
 	// collect the blobs
 	blobs := solid.NewStaticListSSZ[*cltypes.Blob](int(a.beaconChainCfg.MaxBlobCommittmentsPerBlock), int(cltypes.BYTES_PER_BLOB))
-	blobSidecars, found, err := freezeblocks.ReadBlobSidecars(ctx, a.caplinSnapshots, a.blobStoage, *slot, blockRoot)
+	blobSidecars, found, err := a.readBlobSidecars(ctx, *slot, blockRoot, canonicalRoot)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}

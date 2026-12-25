@@ -935,7 +935,7 @@ func TestBlobArchiveStoreFillRefusesSlotsBelowTheFrozenFrontier(t *testing.T) {
 	url, requests := f.endpoint(false)
 
 	err := f.fill(&BlobArchiveStoreFill{Endpoints: []string{url}, FromSlot: fillTestSlot, ToSlot: fillTestSlot}, nil)
-	require.ErrorContains(t, err, "served from blob segments")
+	require.ErrorContains(t, err, "the end of the last blob segment")
 	n := 0
 	requests.Range(func(any, any) bool { n++; return true })
 	require.Zero(t, n)
