@@ -70,7 +70,8 @@ func init() {
 		With("on_merge_block", &ForkChoice{}).
 		With("ex_ante", &ForkChoice{}).
 		With("on_execution_payload_envelope", &ForkChoice{}).
-		With("get_parent_payload_status", &ForkChoice{})
+		With("get_parent_payload_status", &ForkChoice{}).
+		With("payload_boost", &ForkChoice{})
 	TestFormats.Add("fork").
 		With("fork", ForksFork)
 	TestFormats.Add("genesis").
