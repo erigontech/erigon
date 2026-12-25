@@ -1490,8 +1490,17 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if beaconCfg.MaxValidatorsPerCommittee > MaxSupportedValidatorsPerCommittee {
 		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("MAX_VALIDATORS_PER_COMMITTEE exceeds supported limit: %d > %d", beaconCfg.MaxValidatorsPerCommittee, uint64(MaxSupportedValidatorsPerCommittee))
 	}
-	if limit := beaconCfg.AttestingSetLimit; beaconCfg.IzarForkEpoch != math.MaxUint64 && (beaconCfg.CoreSize > limit || beaconCfg.OrbitSize > limit-beaconCfg.CoreSize) {
-		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("CORE_SIZE %d plus ORBIT_SIZE %d exceeds ATTESTING_SET_LIMIT %d", beaconCfg.CoreSize, beaconCfg.OrbitSize, limit)
+	if beaconCfg.IzarForkEpoch != math.MaxUint64 {
+		if beaconCfg.AttestingSetEpochs != 3 {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("ATTESTING_SET_EPOCHS is %d, only 3 is supported", beaconCfg.AttestingSetEpochs)
+		}
+		limit := beaconCfg.AttestingSetLimit
+		if limit > math.MaxInt {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("ATTESTING_SET_LIMIT exceeds supported limit: %d > %d", limit, math.MaxInt)
+		}
+		if beaconCfg.CoreSize > limit || beaconCfg.OrbitSize > limit-beaconCfg.CoreSize {
+			return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("CORE_SIZE %d plus ORBIT_SIZE %d exceeds ATTESTING_SET_LIMIT %d", beaconCfg.CoreSize, beaconCfg.OrbitSize, limit)
+		}
 	}
 
 	// setup network config
