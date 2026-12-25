@@ -84,7 +84,24 @@ func (*unsignedMachine) VerifyBlockSignature(abstract.BeaconState, *cltypes.Sign
 }
 
 func (*unsignedMachine) ProcessAttestations(s abstract.BeaconState, attestations *solid.ListSSZ[*solid.Attestation], parentSlot uint64) error {
-	return new(eth2.Impl).ProcessAttestations(s, attestations, parentSlot)
+	if err := new(eth2.Impl).ProcessAttestations(s, attestations, parentSlot); err != nil {
+		return err
+	}
+	return solid.RangeErr(attestations, func(_ int, att *solid.Attestation, _ int) error {
+		indices, err := s.GetAttestingIndicies(att, true)
+		if err != nil {
+			return err
+		}
+		return state.ValidateIndexedAttestation(s, state.GetIndexedAttestation(att, indices))
+	})
+}
+
+func (*unsignedMachine) ProcessSyncAggregate(s abstract.BeaconState, sync *cltypes.SyncAggregate) error {
+	return new(eth2.Impl).ProcessSyncAggregate(s, sync)
+}
+
+func (*unsignedMachine) ProcessBlsToExecutionChange(s abstract.BeaconState, change *cltypes.SignedBLSToExecutionChange) error {
+	return new(eth2.Impl).ProcessBlsToExecutionChange(s, change)
 }
 
 func (m *unsignedMachine) ProcessAttesterSlashing(s abstract.BeaconState, slashing *cltypes.AttesterSlashing) error {
@@ -92,7 +109,7 @@ func (m *unsignedMachine) ProcessAttesterSlashing(s abstract.BeaconState, slashi
 		return errors.New("attestation data not slashable")
 	}
 	for _, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
-		if err := state.ValidateIndexedAttestationIndices(s.BeaconConfig(), s.Version(), att.AttestingIndices); err != nil {
+		if err := state.ValidateIndexedAttestation(s, att); err != nil {
 			return err
 		}
 	}
