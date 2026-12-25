@@ -159,15 +159,17 @@ func (f *ForkChoiceStore) OnFastConfirmation(ctx context.Context, nowMs uint64, 
 	if err := f.loadFastConfirmationStates(view); err != nil {
 		return err
 	}
-	previous := tracker.balances[tracker.rule.previousObserved]
-	current := tracker.balances[tracker.rule.currentObserved]
+	previousKey := f.checkpointForForkChoice(tracker.rule.previousObserved)
+	currentKey := f.checkpointForForkChoice(tracker.rule.currentObserved)
+	previous := tracker.balances[previousKey]
+	current := tracker.balances[currentKey]
 	root := tracker.rule.latestConfirmed(view, previous, current)
 	if f.Slot() != slot || nowMs+uint64(time.Since(started).Milliseconds()) >= slotStart+f.beaconCfg.SecondsPerSlot*1000 {
 		reset()
 		return nil
 	}
 	tracker.rule.confirmedRoot = root
-	tracker.balances = map[solid.Checkpoint]*fcrBalances{tracker.rule.previousObserved: previous, tracker.rule.currentObserved: current}
+	tracker.balances = map[solid.Checkpoint]*fcrBalances{previousKey: previous, currentKey: current}
 	f.publishConfirmation(root, slot)
 	return nil
 }
@@ -178,10 +180,11 @@ func (f *ForkChoiceStore) loadFastConfirmationStates(v *fcrView) error {
 		tracker.balances = make(map[solid.Checkpoint]*fcrBalances)
 	}
 	for _, cp := range []solid.Checkpoint{tracker.rule.previousObserved, tracker.rule.currentObserved} {
-		if _, ok := tracker.balances[cp]; ok {
+		key := f.checkpointForForkChoice(cp)
+		if _, ok := tracker.balances[key]; ok {
 			continue
 		}
-		cs, err := f.getCheckpointState(cp)
+		cs, err := f.getCheckpointState(key)
 		if err != nil {
 			return fmt.Errorf("fast confirmation balance source: %w", err)
 		}
@@ -193,7 +196,7 @@ func (f *ForkChoiceStore) loadFastConfirmationStates(v *fcrView) error {
 			}
 		}
 		b.total = max(b.total, v.balanceIncrement)
-		tracker.balances[cp] = b
+		tracker.balances[key] = b
 	}
 	headState, err := f.GetOwnedStateAtBlockRoot(v.head, nil)
 	if err != nil {

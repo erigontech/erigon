@@ -276,7 +276,7 @@ func TestHasPayloadVoteMarginAndShouldExtendPayloadIzar(t *testing.T) {
 	}
 	f.proposerBoostRoot.Store(boostRoot)
 
-	// Python spec check for PTC_SIZE_IZAR=32, PROPOSER_SCORE_BOOST=40:
+	// For PTC_SIZE_IZAR=32, PROPOSER_SCORE_BOOST=40:
 	// margin threshold = 32 * 40 // 100 = 12, majority threshold = 32 // 2 = 16.
 	for _, tc := range []struct {
 		name       string
@@ -691,4 +691,259 @@ func TestOnBlockIzarDoesNotNotifyPtcMessages(t *testing.T) {
 	for _, v := range da {
 		require.Zero(t, v, "izar on_block must not apply payload attestations from block")
 	}
+}
+
+func TestShouldExtendPayloadIzarAnchorMissingFromForkGraph(t *testing.T) {
+	cfg := newOrbitIzarConfig(1)
+	cfg.SlotsPerEpoch = 4
+	makeVotes := func(trueVotes, falseVotes int) []int8 {
+		votes := make([]int8, cfg.PtcSizeIzar)
+		for i := range trueVotes {
+			votes[i] = 1
+		}
+		for i := range falseVotes {
+			votes[trueVotes+i] = -1
+		}
+		return votes
+	}
+
+	anchorRoot := common.Hash{0xac}
+	boostRoot := common.Hash{0xbc}
+	boostBlock := cltypes.NewSignedBeaconBlock(cfg, clparams.IzarVersion)
+	boostBlock.Block.Slot = cfg.SlotsPerEpoch + 1
+	boostBlock.Block.ParentRoot = anchorRoot
+	boostBlock.Block.Body.SignedExecutionPayloadBid = &cltypes.SignedExecutionPayloadBid{
+		Message: &cltypes.ExecutionPayloadBid{ParentBlockHash: common.Hash{0x02}},
+	}
+
+	f := newPtcVoteTestStore(anchorRoot)
+	f.beaconCfg = cfg
+	f.anchorExecutionPayloadBid = &cltypes.ExecutionPayloadBid{BlockHash: common.Hash{0x01}}
+	f.forkGraph = ptcVoteAnchorForkGraph{
+		ptcVoteForkGraph: ptcVoteForkGraph{
+			envelopes:        map[common.Hash]bool{anchorRoot: true},
+			acceptedPayloads: map[common.Hash]bool{anchorRoot: true},
+			blocks:           map[common.Hash]*cltypes.SignedBeaconBlock{boostRoot: boostBlock},
+		},
+		anchorRoot: anchorRoot,
+		anchorSlot: cfg.SlotsPerEpoch,
+	}
+	f.proposerBoostRoot.Store(boostRoot)
+
+	// Majority (17/32) without margin (score 12 <= 12) must fail for an Izar anchor missing from GetBlock.
+	f.payloadTimelinessVote.Store(anchorRoot, makeVotes(17, 5))
+	f.payloadDataAvailabilityVote.Store(anchorRoot, makeVotes(32, 0))
+	require.False(t, f.ShouldExtendPayload(anchorRoot))
+
+	// With margin (score 13 > 12) it must pass.
+	f.payloadTimelinessVote.Store(anchorRoot, makeVotes(17, 4))
+	require.True(t, f.ShouldExtendPayload(anchorRoot))
+}
+
+type ptcVoteAnchorForkGraph struct {
+	ptcVoteForkGraph
+	anchorRoot common.Hash
+	anchorSlot uint64
+}
+
+func (g ptcVoteAnchorForkGraph) AnchorRoot() common.Hash { return g.anchorRoot }
+func (g ptcVoteAnchorForkGraph) AnchorSlot() uint64      { return g.anchorSlot }
+
+func TestFastConfirmationDoesNotReusePreIzarBalancesAtIzar(t *testing.T) {
+	cfg := newOrbitIzarConfig(1)
+	cfg.SlotsPerEpoch = 4
+	preState := state.New(cfg)
+	preState.SetVersion(clparams.HezeVersion)
+	require.NoError(t, preState.SetSlot(0))
+	registrations := solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit)
+	for i := range 4 {
+		v := solid.NewValidator()
+		v.SetPublicKey(common.Bytes48{47: byte(i + 1)})
+		v.SetEffectiveBalance(32e9)
+		v.SetActivationEpoch(0)
+		v.SetExitEpoch(cfg.FarFutureEpoch)
+		v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+		require.NoError(t, preState.AddValidator(v, 32e9))
+		registrations.Append(&solid.ValidatorPQRegistration{
+			ValidatorIndex: uint64(i),
+			TargetIndex:    uint64(i),
+			SweepThreshold: 8192,
+		})
+	}
+	preState.SetValidatorPQRegistrations(registrations)
+	preState.SetPreviousEpochParticipation(solid.NewParticipationBitList(4, int(cfg.ValidatorRegistryLimit)))
+	preState.SetCurrentEpochParticipation(solid.NewParticipationBitList(4, int(cfg.ValidatorRegistryLimit)))
+	preState.SetInactivityScores([]uint64{0, 0, 0, 0})
+	preState.SetProposerLookahead(solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch)))
+	require.NoError(t, preState.InitializePtcWindow())
+
+	root := common.Hash{0x91}
+	preCP := solid.Checkpoint{Epoch: 0, Root: root}
+	izarCP := solid.Checkpoint{Epoch: cfg.IzarForkEpoch, Root: root}
+	preBalances := &fcrBalances{
+		total:    999e9,
+		balances: []uint64{999e9},
+		active:   []bool{true},
+		slashed:  []bool{false},
+	}
+
+	graph := &orbitTestForkGraph{
+		anchorRoot: root,
+		anchorSlot: 0,
+		headers:    map[common.Hash]*cltypes.BeaconBlockHeader{root: {Slot: 0}},
+		states:     map[common.Hash]*state.CachingBeaconState{root: preState},
+	}
+	store := &ForkChoiceStore{
+		beaconCfg:          cfg,
+		forkGraph:          graph,
+		publicKeysRegistry: public_keys_registry.NewInMemoryPublicKeysRegistry(),
+		fastConfirmation: &fastConfirmationTracker{
+			rule:     &fastConfirmation{previousObserved: preCP, currentObserved: preCP},
+			balances: map[solid.Checkpoint]*fcrBalances{preCP: preBalances},
+		},
+	}
+	store.justifiedCheckpoint.Store(preCP)
+	store.finalizedCheckpoint.Store(preCP)
+	store.timeMs.Store(cfg.SlotsPerEpoch * cfg.SecondsPerSlot * 1000)
+	store.slotStartsRunThrough = cfg.SlotsPerEpoch
+
+	fcr := &fcrView{
+		slot:             cfg.SlotsPerEpoch,
+		slotsPerEpoch:    cfg.SlotsPerEpoch,
+		balanceIncrement: cfg.EffectiveBalanceIncrement,
+		head:             root,
+		izar:             true,
+	}
+	require.NoError(t, store.loadFastConfirmationStates(fcr))
+
+	izarBalances, ok := store.fastConfirmation.balances[izarCP]
+	require.True(t, ok, "balances must be keyed by checkpointForForkChoice(cp) at Izar")
+	require.NotSame(t, preBalances, izarBalances)
+	csIzar, err := store.getCheckpointState(izarCP)
+	require.NoError(t, err)
+	var wantTotal uint64
+	for i, bal := range csIzar.balances {
+		require.Equal(t, csIzar.isForkChoiceVoter(i), izarBalances.active[i])
+		if izarBalances.active[i] {
+			wantTotal += bal
+		}
+	}
+	wantTotal = max(wantTotal, cfg.EffectiveBalanceIncrement)
+	require.Equal(t, wantTotal, izarBalances.total)
+	require.NotEqual(t, preBalances.total, izarBalances.total)
+}
+
+type syncingReplayCheckForkGraph struct {
+	*orbitTestForkGraph
+	onReplay func()
+}
+
+func (g *syncingReplayCheckForkGraph) CurrentStateLocked(common.Hash) *state.CachingBeaconState {
+	return nil
+}
+
+func (g *syncingReplayCheckForkGraph) ReplayState(root common.Hash) (*state.CachingBeaconState, error) {
+	if g.onReplay != nil {
+		g.onReplay()
+	}
+	return g.orbitTestForkGraph.ReplayState(root)
+}
+
+func TestOnAttesterSlashingIzarSyncingAdvancesJustifiedStateWithoutLock(t *testing.T) {
+	cfg := newOrbitIzarConfig(1)
+	cfg.SlotsPerEpoch = 4
+	key0, pub0 := newOrbitTestKey(t, 3)
+
+	// Build a valid Izar justified state at epoch 1 (slot 4) with validator 0 activating at epoch 2.
+	// Validator 0 is only slashable once the state advances to cp.Epoch (2, slot 8).
+	preState := state.New(cfg)
+	preState.SetVersion(clparams.HezeVersion)
+	require.NoError(t, preState.SetSlot(0))
+	registrations := solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit)
+	for i := range 5 {
+		v := solid.NewValidator()
+		v.SetPublicKey(common.Bytes48{47: byte(i + 1)})
+		v.SetEffectiveBalance(32e9)
+		if i == 0 {
+			v.SetActivationEpoch(2)
+		} else {
+			v.SetActivationEpoch(0)
+		}
+		v.SetExitEpoch(cfg.FarFutureEpoch)
+		v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+		require.NoError(t, preState.AddValidator(v, 32e9))
+		reg := &solid.ValidatorPQRegistration{
+			ValidatorIndex: uint64(i),
+			TargetIndex:    uint64(i),
+			SweepThreshold: 8192,
+		}
+		if i == 0 {
+			copy(reg.PQData[:40], pub0[8:])
+		}
+		registrations.Append(reg)
+	}
+	preState.SetValidatorPQRegistrations(registrations)
+	preState.SetPreviousEpochParticipation(solid.NewParticipationBitList(5, int(cfg.ValidatorRegistryLimit)))
+	preState.SetCurrentEpochParticipation(solid.NewParticipationBitList(5, int(cfg.ValidatorRegistryLimit)))
+	preState.SetInactivityScores([]uint64{0, 0, 0, 0, 0})
+	preState.SetProposerLookahead(solid.NewUint64VectorSSZ(int((cfg.MinSeedLookahead + 1) * cfg.SlotsPerEpoch)))
+	require.NoError(t, preState.InitializePtcWindow())
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(preState, cfg.SlotsPerEpoch))
+	require.Equal(t, clparams.IzarVersion, preState.Version())
+	justifiedState := preState
+
+	advanced, err := justifiedState.Copy()
+	require.NoError(t, err)
+	require.NoError(t, transition.DefaultMachine.ProcessSlots(advanced, 2*cfg.SlotsPerEpoch))
+	domain, err := advanced.GetDomain(cfg.DomainBeaconAttester, 2)
+	require.NoError(t, err)
+
+	slashing := cltypes.NewAttesterSlashing(clparams.IzarVersion)
+	for i, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+		att.AttestingIndices.Append(0)
+		att.Data.Target.Epoch = 2
+		att.Data.BeaconBlockRoot = common.Hash{byte(i + 1)}
+		sr, err := fork.ComputeSigningRoot(att.Data, domain)
+		require.NoError(t, err)
+		rawSig, err := key0.Sign(pq.SigningMessage(sr), 0)
+		require.NoError(t, err)
+		var sig solid.XMSSSignature
+		copy(sig[:], rawSig[:])
+		att.XMSSSignatures.Append(&sig)
+	}
+
+	justifiedRoot := common.Hash{0x81}
+	baseGraph := &orbitTestForkGraph{
+		headers: map[common.Hash]*cltypes.BeaconBlockHeader{justifiedRoot: {Slot: cfg.SlotsPerEpoch}},
+		states:  map[common.Hash]*state.CachingBeaconState{justifiedRoot: justifiedState},
+	}
+	opPool := pool.NewOperationsPool(cfg)
+	sdm := synced_data.NewSyncedDataManager(cfg, true) // Syncing() == true (no head state loaded)
+	require.True(t, sdm.Syncing())
+
+	var store *ForkChoiceStore
+	replayedUnlocked := false
+	graph := &syncingReplayCheckForkGraph{
+		orbitTestForkGraph: baseGraph,
+		onReplay: func() {
+			if store.mu.TryLock() {
+				replayedUnlocked = true
+				store.mu.Unlock()
+			}
+		},
+	}
+	store = &ForkChoiceStore{
+		beaconCfg:         cfg,
+		forkGraph:         graph,
+		operationsPool:    opPool,
+		emitters:          beaconevents.NewEventEmitter(),
+		syncedDataManager: sdm,
+	}
+	setTestWallClockMs(store, 2*cfg.SlotsPerEpoch*cfg.SecondsPerSlot*1000)
+	store.timeMs.Store(2 * cfg.SlotsPerEpoch * cfg.SecondsPerSlot * 1000)
+	store.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: 2, Root: justifiedRoot})
+
+	require.NoError(t, store.OnAttesterSlashing(slashing, false, false))
+	require.True(t, replayedUnlocked, "f.mu must not be held while loading/advancing/verifying Izar slashing in syncing mode")
+	require.Len(t, opPool.AttesterSlashingsPool.Raw(), 1)
 }

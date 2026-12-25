@@ -361,11 +361,13 @@ func (f *ForkChoiceStore) hasPayloadVoteMargin(votes []int8) bool {
 }
 
 func (f *ForkChoiceStore) isIzarBlockRoot(root common.Hash) bool {
-	block, ok := f.forkGraph.GetBlock(root)
-	if !ok || block == nil || block.Block == nil {
-		return false
+	if block, ok := f.forkGraph.GetBlock(root); ok && block != nil && block.Block != nil {
+		return f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(block.Block.Slot)) >= clparams.IzarVersion
 	}
-	return f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(block.Block.Slot)) >= clparams.IzarVersion
+	if root == f.forkGraph.AnchorRoot() {
+		return f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(f.forkGraph.AnchorSlot())) >= clparams.IzarVersion
+	}
+	return false
 }
 
 func (f *ForkChoiceStore) payloadVotePasses(votesMap *sync.Map, root common.Hash, requireMargin bool) bool {
