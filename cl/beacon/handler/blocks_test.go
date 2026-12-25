@@ -50,15 +50,12 @@ func (r *gatedBeaconBlockReader) ReadBlockByRoot(context.Context, kv.Tx, common.
 	return nil, nil
 }
 
-type missingExecutionBodyReader struct {
+type noFullReadReader struct {
 	freezeblocks.BeaconSnapshotReader
+	t *testing.T
 }
 
-func (missingExecutionBodyReader) ReadBlockByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
-	return nil, fmt.Errorf("read block: %w", snapshot_format.ErrExecutionBodyNotFound)
-}
-
-func (r missingExecutionBodyReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+func (r noFullReadReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
 	blinded, err := r.ReadBlindedBlockBySlot(ctx, tx, slot)
 	if errors.Is(err, cltypes.ErrGloasCannotBlind) {
 		return r.BeaconSnapshotReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
@@ -71,11 +68,6 @@ func (r missingExecutionBodyReader) ReadBeaconBlockBodyBySlot(ctx context.Contex
 		withdrawals = cltypes.NewExecutionPayloadWithdrawals(blinded.Version(), &clparams.MainnetBeaconConfig)
 	}
 	return blinded.Full(&solid.TransactionsSSZ{}, withdrawals), nil
-}
-
-type noFullReadReader struct {
-	missingExecutionBodyReader
-	t *testing.T
 }
 
 func (r noFullReadReader) ReadBlockByRoot(_ context.Context, _ kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
@@ -100,7 +92,7 @@ func TestGetBlindedBlockMissingExecutionBody(t *testing.T) {
 	want := get(t, handler, path)
 	require.Equal(t, http.StatusOK, want.Code, want.Body.String())
 
-	handler.blockReader = noFullReadReader{missingExecutionBodyReader{handler.blockReader}, t}
+	handler.blockReader = noFullReadReader{handler.blockReader, t}
 	got := get(t, handler, path)
 	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
 	require.JSONEq(t, want.Body.String(), got.Body.String())
@@ -114,7 +106,7 @@ func TestGetBeaconBlockAttestationsMissingExecutionBody(t *testing.T) {
 	want := get(t, handler, path)
 	require.Equal(t, http.StatusOK, want.Code, want.Body.String())
 
-	handler.blockReader = noFullReadReader{missingExecutionBodyReader{handler.blockReader}, t}
+	handler.blockReader = noFullReadReader{handler.blockReader, t}
 	got := get(t, handler, path)
 	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
 	require.JSONEq(t, want.Body.String(), got.Body.String())
@@ -122,7 +114,7 @@ func TestGetBeaconBlockAttestationsMissingExecutionBody(t *testing.T) {
 
 func TestNonCanonicalMissingExecutionBodyNotFound(t *testing.T) {
 	db, blocks, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), false)
-	handler.blockReader = missingExecutionBodyReader{handler.blockReader}
+	handler.blockReader = executionBodyPrunedBlockReader{MockBlockReader: handler.blockReader.(*tests.MockBlockReader)}
 	root := common.Hash{0x42}
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		return beacon_indicies.WriteHeaderSlot(tx, root, blocks[len(blocks)-1].Block.Slot)
@@ -146,7 +138,7 @@ func TestNonCanonicalMissingExecutionBodyNotFound(t *testing.T) {
 
 func TestNonCanonicalMissingExecutionBodyUsesImportedBlock(t *testing.T) {
 	db, blocks, _, _, _, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), false)
-	handler.blockReader = missingExecutionBodyReader{handler.blockReader}
+	handler.blockReader = executionBodyPrunedBlockReader{MockBlockReader: handler.blockReader.(*tests.MockBlockReader)}
 	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
 	block.Block.Slot = blocks[len(blocks)-1].Block.Slot
 	root, err := block.Block.HashSSZ()

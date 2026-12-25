@@ -175,7 +175,7 @@ func TestPostSyncCommitteeRewardsMissingExecutionBody(t *testing.T) {
 	fcu.FinalizedSlotVal = math.MaxInt64
 	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 99999999, Root: fcu.HeadVal}
 	fcu.JustifiedCheckpointVal = solid.Checkpoint{Epoch: fcu.HeadSlotVal / 32, Root: fcu.HeadVal}
-	handler.blockReader = noFullReadReader{missingExecutionBodyReader{handler.blockReader}, t}
+	handler.blockReader = noFullReadReader{handler.blockReader, t}
 
 	path := "/eth/v1/beacon/rewards/sync_committee/" + fcu.HeadVal.Hex()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["1","4"]`))

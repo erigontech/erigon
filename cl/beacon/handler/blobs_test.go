@@ -88,7 +88,7 @@ func TestGetBlobsMissingExecutionBody(t *testing.T) {
 	want := getBeaconBlobs(t, f, query)
 	require.Len(t, want.Data, 1)
 
-	f.handler.blockReader = noFullReadReader{missingExecutionBodyReader{f.handler.blockReader}, t}
+	f.handler.blockReader = noFullReadReader{f.handler.blockReader, t}
 	require.Equal(t, want.Data, getBeaconBlobs(t, f, query).Data)
 }
 
