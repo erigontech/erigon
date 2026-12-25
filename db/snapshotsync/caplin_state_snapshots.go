@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/mvcc"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -228,6 +229,7 @@ type CaplinStateSnapshots struct {
 	snapshotTypes SnapshotTypes
 	tmpdir        string
 	typeEnums     map[string]snaptype.Enum
+	indexFailed   map[*DirtySegment]bool
 }
 
 type KeyValueGetter func(numId uint64) ([]byte, []byte, error)
@@ -275,6 +277,7 @@ func NewCaplinStateSnapshots(cfg ethconfig.BlocksFreezing, dirs datadir.Dirs, sn
 		snapshotTypes:   snapshotTypes,
 		tmpdir:          dirs.Tmp,
 		typeEnums:       typeEnums,
+		indexFailed:     map[*DirtySegment]bool{},
 	}
 	sn.keepUnindexedlyCovered = true
 	for _, typ := range types {
@@ -414,14 +417,7 @@ func (s *CaplinStateSnapshots) coveredRangesForType(name string) []Range {
 	// WalkDirtySegments holds dirtyLock.RLock during the callback; copy metadata
 	// only and do not open, close, or republish files here.
 	s.WalkDirtySegments(enum, func(segment *DirtySegment) bool {
-		last := len(ranges) - 1
-		switch {
-		case last >= 0 && segment.to <= ranges[last].to:
-		case last >= 0 && segment.from == ranges[last].from:
-			ranges[last] = segment.Range
-		default:
-			ranges = append(ranges, segment.Range)
-		}
+		ranges = append(ranges, segment.Range)
 		return true
 	})
 	return ranges
@@ -671,14 +667,49 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 	return jobs
 }
 
+func (s *CaplinStateSnapshots) indexSegmentsForDump(ctx context.Context, lvl log.Lvl, logger log.Logger) error {
+	var unindexed []*DirtySegment
+	var short []string
+	for _, typ := range s.Types() {
+		s.WalkDirtySegments(typ.Enum(), func(segment *DirtySegment) bool {
+			switch {
+			case segment.IsIndexed():
+			case uint64(segment.Count()) != segment.to-segment.from:
+				logger.Warn("[Caplin] state segment has a wrong word count, not indexing it", "file", segment.FileName(), "words", segment.Count(), "want", segment.to-segment.from)
+				short = append(short, segment.FileName())
+			case !s.indexFailed[segment]:
+				unindexed = append(unindexed, segment)
+			}
+			return true
+		})
+	}
+
+	for _, segment := range unindexed {
+		info, _, ok := snaptype.ParseFileName(s.Dir(), segment.FileName())
+		if !ok {
+			continue
+		}
+		err := segment.Type().BuildIndexes(ctx, info, s.IndexBuilder(segment.Type()), nil, s.tmpdir, &background.Progress{}, lvl, logger)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			s.indexFailed[segment] = true
+			logger.Warn("[Caplin] state index build failed, keeping the file and dumping the other ranges", "file", segment.FileName(), "err", err)
+		}
+	}
+	if len(unindexed) > 0 {
+		s.OptimisticalyOpenFolder()
+	}
+
+	return s.retireFiles(mvcc.RetireReasonWasDeletedFromDisk, short...)
+}
+
 // DumpCaplinState must not run concurrently with RemoveOverlaps, which sweeps its own .tmp files in
 // the output directory. Both run on loopStates; parallelising the dump breaks that.
 func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
-	if err := s.BuildMissingIndices(ctx, logger); err != nil {
-		if ctx.Err() != nil {
-			return err
-		}
-		logger.Warn("[Caplin] state index build failed, keeping the file and dumping the other ranges", "err", err)
+	if err := s.indexSegmentsForDump(ctx, lvl, logger); err != nil {
+		return err
 	}
 	coverage := make(map[string][]Range, len(s.snapshotTypes.KeyValueGetters))
 	for name := range s.snapshotTypes.KeyValueGetters {

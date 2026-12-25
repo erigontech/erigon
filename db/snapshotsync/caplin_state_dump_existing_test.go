@@ -18,16 +18,19 @@ package snapshotsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	"github.com/erigontech/erigon/common/background"
 	dir2 "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -35,23 +38,100 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func segmentNonEmptyWords(t *testing.T, path string) map[uint64]string {
 	t.Helper()
-	d, err := seg.NewDecompressor(path)
-	require.NoError(t, err)
-	defer d.Close()
 	words := map[uint64]string{}
-	g := d.MakeGetter()
-	for i := uint64(0); g.HasNext(); i++ {
-		if w, _ := g.Next(nil); len(w) > 0 {
-			words[i] = string(w)
+	for i, w := range readSegmentWords(t, path) {
+		if len(w) > 0 {
+			words[uint64(i)] = string(w)
 		}
 	}
 	return words
+}
+
+func writeCaplinStateSegment(t *testing.T, path string, words int) {
+	t.Helper()
+	c, err := seg.NewCompressor(t.Context(), "test", path, filepath.Dir(path), seg.DefaultCfg, log.LvlDebug, log.New())
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	for i := range words {
+		require.NoError(t, c.AddUncompressedWord(fmt.Appendf(nil, "old%d", i)))
+	}
+	require.NoError(t, c.Compress())
+}
+
+func TestDumpCaplinStateDoesNotCountAShortSegment(t *testing.T) {
+	row := func(slot uint64) ([]byte, []byte, error) { return nil, fmt.Appendf(nil, "row%d", slot), nil }
+	noRow := func(uint64) ([]byte, []byte, error) { return nil, nil, nil }
+	for _, c := range []struct {
+		name, table string
+		getter      KeyValueGetter
+		dumpedAgain bool
+	}{
+		{name: "rows present", table: kv.BalancesDump, getter: row, dumpedAgain: true},
+		{name: "rows missing", table: kv.BlockRoot, getter: noRow},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, logger := t.Context(), log.New()
+			dirs := datadir.New(t.TempDir())
+			segName, err := caplinStateFileName(c.table, 0, 1000)
+			require.NoError(t, err)
+			segPath := filepath.Join(dirs.SnapCaplin, segName)
+			writeCaplinStateSegment(t, segPath, 500)
+
+			types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{c.table: c.getter}}
+			s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
+			t.Cleanup(s.Close)
+			require.NoError(t, s.OpenFolder())
+			require.NoError(t, s.DumpCaplinState(ctx, 1000, 1000, 0, dirs, 1, log.LvlDebug, logger))
+			require.NoError(t, s.OpenFolder())
+
+			var got []byte
+			require.NotPanics(t, func() { got, err = s.Get(c.table, 700) })
+			require.NoError(t, err)
+			if !c.dumpedAgain {
+				require.Nil(t, got)
+				require.Zero(t, s.ContiguousCoverageEnd(c.table))
+				require.NoFileExists(t, strings.TrimSuffix(segPath, ".seg")+".idx")
+				require.Len(t, readSegmentWords(t, segPath), 500)
+				return
+			}
+			require.Equal(t, "row700", string(got))
+			require.Equal(t, uint64(1000), s.ContiguousCoverageEnd(c.table))
+		})
+	}
+}
+
+func TestDumpCaplinStateTriesAFailedIndexBuildOnce(t *testing.T) {
+	ctx, logger := t.Context(), log.New()
+	dirs := datadir.New(t.TempDir())
+	segName, err := caplinStateFileName(kv.BalancesDump, 0, 1000)
+	require.NoError(t, err)
+	writeCaplinStateSegment(t, filepath.Join(dirs.SnapCaplin, segName), 1000)
+
+	row := func(uint64) ([]byte, []byte, error) { return nil, []byte("row"), nil }
+	types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{kv.BalancesDump: row}}
+	s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
+	t.Cleanup(s.Close)
+	var builds atomic.Int32
+	s.SetIndexBuilder(snaptype.BalancesDump, snaptype.IndexBuilderFunc(func(context.Context, snaptype.FileInfo, uint32, *chain.Config, string, *background.Progress, log.Lvl, log.Logger) error {
+		builds.Add(1)
+		return errors.New("cannot index")
+	}))
+	require.NoError(t, s.OpenFolder())
+
+	for range 3 {
+		require.NoError(t, s.DumpCaplinState(ctx, 1000, 1000, 0, dirs, 1, log.LvlDebug, logger))
+		require.NoError(t, s.OpenFolder())
+	}
+	require.EqualValues(t, 1, builds.Load())
 }
 
 func TestDumpCaplinStateKeepsSegmentWithoutIndex(t *testing.T) {
