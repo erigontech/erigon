@@ -748,7 +748,7 @@ func TestQueryResolver_Pending(t *testing.T) {
 	})
 
 	t.Run("one pending tx — count and nonce/gas populated", func(t *testing.T) {
-		tx := &types.LegacyTx{CommonTx: types.CommonTx{Nonce: 50, GasLimit: 1048575}}
+		tx := &types.LegacyTx{CommonTx: types.CommonTx{Nonce: 50, GasLimit: 1048575, V: *uint256.NewInt(27), R: *uint256.NewInt(0x0a), S: *uint256.NewInt(0x0b)}}
 		mock := &mockGraphQLAPI{pendingTxns: []types.Transaction{tx}}
 		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
 		got, err := r.Pending(context.Background())
@@ -766,6 +766,9 @@ func TestQueryResolver_Pending(t *testing.T) {
 		}
 		if got.Transactions[0].Gas != 1048575 {
 			t.Errorf("Gas: want 1048575, got %d", got.Transactions[0].Gas)
+		}
+		if tx := got.Transactions[0]; tx.V != "0x1b" || tx.R != "0xa" || tx.S != "0xb" {
+			t.Errorf("signature: want 0x1b 0xa 0xb, got %q %q %q", tx.V, tx.R, tx.S)
 		}
 	})
 
