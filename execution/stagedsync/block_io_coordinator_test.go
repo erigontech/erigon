@@ -39,6 +39,8 @@ func TestAppliedRecyclesLogsOnlyWhenReceiptsAreNotRetained(t *testing.T) {
 func TestRetainsReceipts(t *testing.T) {
 	complete := &blockResult{BlockNum: 1, receiptsComplete: true, Header: &types.Header{}}
 	cache := &shards.Notifications{Events: shards.NewEvents(), RecentReceipts: shards.NewRecentReceipts(1)}
+	subscribed := &shards.Notifications{Events: shards.NewEvents(), RecentReceipts: shards.NewRecentReceipts(1)}
+	subscribed.Events.EmptyReceiptSubscription(false)
 	for _, tc := range []struct {
 		name         string
 		r            *blockResult
@@ -48,6 +50,7 @@ func TestRetainsReceipts(t *testing.T) {
 	}{
 		{"tip", complete, cache, false, true},
 		{"initial cycle without subscribers", complete, cache, true, false},
+		{"initial cycle with a subscriber", complete, subscribed, true, true},
 		{"no receipt cache", complete, &shards.Notifications{Events: shards.NewEvents()}, false, false},
 		{"no notifications", complete, nil, false, false},
 		{"partial receipts", &blockResult{BlockNum: 1, Header: &types.Header{}}, cache, false, false},

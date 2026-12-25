@@ -120,6 +120,10 @@ func TestLogsCopyPooledReusedBackingIsIsolated(t *testing.T) {
 	require.Equal(t, []common.Hash{h(6), h(7)}, smallCp[1].Topics)
 	require.EqualValues(t, []byte{3}, smallCp[1].Data)
 	require.Equal(t, big, bigCp)
+
+	reused := &LogsBuf{}
+	reused.fill(small)
+	require.Equal(t, big, reused.fill(big), "a nil log must stay nil on backing that held a log in its slot")
 }
 
 var unmarshalLogTests = map[string]struct {
