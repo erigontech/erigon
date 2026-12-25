@@ -460,7 +460,7 @@ func opSHR(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	shift, value := scope.Stack.pop1Peek1()
 	switch {
 	case shift.LtUint64(64):
-		// uint256.Rsh in place for a shift within a word, as in opSHL, from the bottom word.
+		// uint256.Rsh in place for a shift within a word, as in opSHL, from word 0.
 		n := shift[0] & 63
 		value[0] = value[0]>>n | value[1]<<1<<(63-n)
 		value[1] = value[1]>>n | value[2]<<1<<(63-n)

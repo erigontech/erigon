@@ -273,9 +273,9 @@ var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Cop
 func saveAroundCalls(body *ast.BlockStmt) {
 	save := mustStmt("callContext.gas, callContext.savedPC = gasLeft, pc")
 	load := mustStmt("gasLeft, pc = callContext.gas, callContext.savedPC")
-	withSaves := func(stmts []ast.Stmt) []ast.Stmt {
+	withSaves := func(body []ast.Stmt) []ast.Stmt {
 		var list []ast.Stmt
-		for _, s := range stmts {
+		for _, s := range body {
 			switch st := s.(type) {
 			case *ast.ExprStmt, *ast.AssignStmt:
 				if callsOutOfLine(s) {
