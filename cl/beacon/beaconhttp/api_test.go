@@ -74,12 +74,21 @@ func TestHandleEndpoint_ReadsEveryAcceptLine(t *testing.T) {
 		return NewBeaconResponse(testSSZResponse{}), nil
 	})
 
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
-	req.Header["Accept"] = []string{"application/json;q=0.5", "application/octet-stream"}
-	rr := httptest.NewRecorder()
-	h(rr, req)
+	for _, tt := range []struct {
+		accept      []string
+		contentType string
+	}{
+		{[]string{"application/json;q=0.5", "application/octet-stream"}, "application/octet-stream"},
+		{[]string{"", ""}, "application/json"},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
+		req.Header["Accept"] = tt.accept
+		rr := httptest.NewRecorder()
+		h(rr, req)
 
-	require.Equal(t, "application/octet-stream", rr.Header().Get("Content-Type"))
+		require.Equal(t, http.StatusOK, rr.Code, "%q", tt.accept)
+		require.Equal(t, tt.contentType, rr.Header().Get("Content-Type"), "%q", tt.accept)
+	}
 }
 
 func TestHandleEndpoint_UsesJSONForPreferredSSZAcceptWhenResponseDoesNotSupportSSZ(t *testing.T) {

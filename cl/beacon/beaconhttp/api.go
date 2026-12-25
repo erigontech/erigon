@@ -284,7 +284,7 @@ const (
 )
 
 func responseEncodingForAccept(accept string, sszSupported bool) responseEncoding {
-	if accept == "" {
+	if strings.Trim(accept, ", \t") == "" {
 		return responseEncodingJSON
 	}
 
