@@ -361,7 +361,8 @@ func decodeFixtures(fname string, fn func(name string, raw jsontext.Value, offse
 		return err
 	}
 	defer f.Close()
-	dec := jsontext.NewDecoder(f)
+	// encoding/json accepts duplicate names and invalid UTF-8; one odd fixture must not fail the whole file.
+	dec := jsontext.NewDecoder(f, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
 	if tok, err := dec.ReadToken(); err != nil {
 		return err
 	} else if tok.Kind() != '{' {

@@ -62,6 +62,17 @@ func TestDecodeFixturesRejectsDuplicateNames(t *testing.T) {
 	require.Error(t, decodeFixtures(path, func(string, jsontext.Value, int64) error { return nil }))
 }
 
+func TestDecodeFixturesAcceptsWhatEncodingJSONAccepts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fixtures.json")
+	require.NoError(t, os.WriteFile(path, []byte("{\"a\":{\"note\":\"x\",\"note\":\"y\"},\"b\":{\"note\":\"\xff\"}}"), 0o600))
+	var names []string
+	require.NoError(t, decodeFixtures(path, func(name string, _ jsontext.Value, _ int64) error {
+		names = append(names, name)
+		return nil
+	}))
+	require.Equal(t, []string{"a", "b"}, names)
+}
+
 func TestLoadZkevmWitnessesKeepsReferenceWhenExcludedFixtureDiffers(t *testing.T) {
 	hash := common.HexToHash("0x01")
 	success := "0x" + strings.Repeat("00", 32) + "01" + strings.Repeat("00", 10)
