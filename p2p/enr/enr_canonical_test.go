@@ -87,9 +87,17 @@ func TestDecodeUnknownCanonicalValue(t *testing.T) {
 func TestSignNonCanonicalValue(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	var r enr.Record
-	r.Set(enr.WithEntry("zz", rlp.RawValue{0x81, 0x05}))
-	require.ErrorContains(t, enode.SignV4(&r, key), `record value of key "zz"`)
-	_, err = rlp.EncodeToBytes(&r)
-	require.Error(t, err)
+	for name, value := range map[string]rlp.RawValue{
+		"non-canonical size": {0x81, 0x05},
+		"two items":          {0x01, 0x02},
+		"empty":              {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var r enr.Record
+			r.Set(enr.WithEntry("zz", value))
+			require.ErrorContains(t, enode.SignV4(&r, key), `record value of key "zz"`)
+			_, err := rlp.EncodeToBytes(&r)
+			require.Error(t, err)
+		})
+	}
 }

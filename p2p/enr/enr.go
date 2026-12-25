@@ -55,6 +55,7 @@ var (
 	errIncompleteList = errors.New("record contains less than two list elements")
 	errTooBig         = fmt.Errorf("record bigger than %d bytes", SizeLimit)
 	errEncodeUnsigned = errors.New("can't encode unsigned record")
+	errNotOneValue    = errors.New("value is not exactly one RLP item")
 	errNotFound       = errors.New("no such key in record")
 )
 
@@ -279,6 +280,16 @@ func decodeRecord(s *rlp.Stream) (dec Record, raw []byte, err error) {
 	return dec, raw, rs.ListEnd()
 }
 
+// checkValue returns an error unless b is exactly one well-formed, canonical RLP value.
+func checkValue(b []byte) error {
+	if _, _, rest, err := rlp.Split(b); err != nil {
+		return err
+	} else if len(rest) != 0 {
+		return errNotOneValue
+	}
+	return checkCanonical(b)
+}
+
 // checkCanonical returns an error unless b is a sequence of well-formed, canonical RLP values.
 func checkCanonical(b []byte) error {
 	for len(b) > 0 {
@@ -351,7 +362,7 @@ func (r *Record) AppendElements(list []any) []any {
 func (r *Record) encode(sig []byte) (raw []byte, err error) {
 	// Reject what decodeRecord rejects, so that no record is signed that the decoder refuses.
 	for _, p := range r.pairs {
-		if err := checkCanonical(p.v); err != nil {
+		if err := checkValue(p.v); err != nil {
 			return nil, fmt.Errorf("record value of key %q: %w", p.k, err)
 		}
 	}
