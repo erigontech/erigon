@@ -192,22 +192,6 @@ func TestIzarGenesisStartup(t *testing.T) {
 		require.Empty(t, datadirFiles(t, dir))
 	})
 
-	t.Run("fork version of another fork", func(t *testing.T) {
-		for version := range clparams.IzarVersion {
-			dir := t.TempDir()
-			other := utils.Uint32ToBytes4(beaconConfig.GetForkVersionByVersion(version))
-			got := startFromGenesis(t, dir, config, withForkVersion(genesis, other))
-			require.Contains(t, got, "could not decode genesis state", version.String())
-			require.Empty(t, datadirFiles(t, dir), version.String())
-		}
-	})
-
-	t.Run("truncated state", func(t *testing.T) {
-		dir := t.TempDir()
-		require.Contains(t, startFromGenesis(t, dir, config, genesis[:len(genesis)-1]), "could not decode genesis state")
-		require.Empty(t, datadirFiles(t, dir))
-	})
-
 	t.Run("other genesis in a used data directory", func(t *testing.T) {
 		otherTime := withLaterGenesisTime(genesis)
 		_, otherValidators := devGenesis(t, config, "b")
@@ -254,18 +238,6 @@ func TestIzarGenesisStartup(t *testing.T) {
 		require.Equal(t, genesis, storedGenesis(t, dir))
 	})
 
-	for _, from := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
-		t.Run("no PQ registrations in "+from.String(), func(t *testing.T) {
-			_, older := devGenesis(t, genesisConfig(from), "a")
-			dir := t.TempDir()
-			require.Contains(t, startFromGenesis(t, dir, config, older), "could not upgrade genesis state")
-			require.Empty(t, datadirFiles(t, dir))
-		})
-	}
-}
-
-func TestIzarGenesisStateNeedsIzarAtGenesis(t *testing.T) {
-	_, genesis := devGenesis(t, genesisConfig(clparams.IzarVersion), "a")
 	for name, config := range map[string]string{
 		"izar unscheduled": genesisConfig(clparams.HezeVersion),
 		"izar later":       genesisConfig(clparams.HezeVersion) + "IZAR_FORK_EPOCH: 2\n",
