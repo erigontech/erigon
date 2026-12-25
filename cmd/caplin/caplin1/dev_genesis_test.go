@@ -7,6 +7,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -106,9 +107,9 @@ func TestUpgradeGenesisStateToHeze(t *testing.T) {
 	require.Equal(t, clparams.HezeVersion, genesisState.Version())
 }
 
-func TestUpgradeGenesisStateToIzar(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	genesisState := state.New(&cfg)
+func newRegisteredHezeState(t *testing.T, cfg *clparams.BeaconChainConfig) *state.CachingBeaconState {
+	t.Helper()
+	genesisState := state.New(cfg)
 	genesisState.SetVersion(clparams.HezeVersion)
 	registrations := solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit)
 	for i := range uint64(64) {
@@ -117,6 +118,12 @@ func TestUpgradeGenesisStateToIzar(t *testing.T) {
 		registrations.Append(&solid.ValidatorPQRegistration{ValidatorIndex: i, PQData: common.Bytes80{0x10, byte(i)}, TargetIndex: i})
 	}
 	genesisState.SetValidatorPQRegistrations(registrations)
+	return genesisState
+}
+
+func TestUpgradeGenesisStateToIzar(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	genesisState := newRegisteredHezeState(t, &cfg)
 
 	require.NoError(t, upgradeGenesisState(genesisState, clparams.HezeVersion, clparams.IzarVersion))
 	require.Equal(t, clparams.IzarVersion, genesisState.Version())
@@ -310,4 +317,62 @@ func TestLoadGenesisStateFromSSZPhase0UpgradesToIzar(t *testing.T) {
 
 	_, err = loadGenesisStateFromSSZ(enc, &cfg)
 	require.ErrorContains(t, err, "could not upgrade genesis state from phase0 to izar: UpgradeToIzar: ComputeProposerIndices: no unslashed validators")
+}
+
+func TestLoadGenesisStateFromSSZChecksTheIzarForkVersion(t *testing.T) {
+	izarAtGenesis := newIzarGenesisConfig()
+	izarLater := newIzarGenesisConfig()
+	izarLater.IzarForkEpoch = 2
+	izarLater.InitializeForkSchedule()
+	izarUnscheduled := newIzarGenesisConfig()
+	izarUnscheduled.IzarForkEpoch = izarUnscheduled.FarFutureEpoch
+	izarUnscheduled.InitializeForkSchedule()
+	izarVersion := common.Bytes4(utils.Uint32ToBytes4(uint32(izarAtGenesis.IzarForkVersion)))
+	unknownVersion := common.Bytes4{0xde, 0xad, 0xbe, 0xef}
+
+	for _, tc := range []struct {
+		name        string
+		config      *clparams.BeaconChainConfig
+		state       clparams.StateVersion
+		forkVersion common.Bytes4
+		wantErrors  []string
+	}{
+		{"unknown fork version", &izarAtGenesis, clparams.IzarVersion, unknownVersion, []string{"0xdeadbeef", "use the genesis state of this network or correct the fork versions"}},
+		{"izar later", &izarLater, clparams.IzarVersion, izarVersion, []string{"does not have izar at genesis", "use the genesis state of this network or correct the fork epochs"}},
+		{"izar unscheduled", &izarUnscheduled, clparams.IzarVersion, izarVersion, []string{"does not have izar at genesis", "use the genesis state of this network or correct the fork epochs"}},
+		{"unknown fork version before izar", &izarUnscheduled, clparams.HezeVersion, unknownVersion, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			genesisState := state.New(tc.config)
+			genesisState.SetVersion(tc.state)
+			genesisState.SetFork(&cltypes.Fork{PreviousVersion: tc.forkVersion, CurrentVersion: tc.forkVersion})
+			encoded, err := genesisState.EncodeSSZ(nil)
+			require.NoError(t, err)
+
+			_, err = loadGenesisStateFromSSZ(encoded, tc.config)
+			if tc.wantErrors == nil {
+				require.NoError(t, err)
+			}
+			for _, want := range tc.wantErrors {
+				require.ErrorContains(t, err, want)
+			}
+		})
+	}
+}
+
+func TestIzarGenesisUpgradedFromHezeMatchesTheStoredOneAfterRestart(t *testing.T) {
+	cfg := newIzarGenesisConfig()
+	genesisState := newRegisteredHezeState(t, &cfg)
+	hezeVersion := utils.Uint32ToBytes4(uint32(cfg.HezeForkVersion))
+	genesisState.SetFork(&cltypes.Fork{PreviousVersion: hezeVersion, CurrentVersion: hezeVersion})
+	encoded, err := genesisState.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	db := genesisdb.NewGenesisDB(&cfg, t.TempDir())
+	for range 2 {
+		loaded, err := loadGenesisStateFromSSZ(encoded, &cfg)
+		require.NoError(t, err)
+		require.Equal(t, clparams.IzarVersion, loaded.Version())
+		require.NoError(t, db.Initialize(loaded))
+	}
 }
