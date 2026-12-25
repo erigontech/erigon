@@ -2,6 +2,7 @@ package gossip
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/p2p"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -26,9 +28,67 @@ type TopicSubscription struct {
 }
 
 type TopicSubscriptions struct {
-	p2p   p2p.P2PManager
-	subs  map[string]*TopicSubscription
-	mutex sync.RWMutex
+	p2p          p2p.P2PManager
+	subs         map[string]*TopicSubscription
+	attTelemetry *telemetry.CLAttestation
+	mutex        sync.RWMutex
+}
+
+func (t *TopicSubscriptions) SetAttestationTelemetry(att *telemetry.CLAttestation) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.attTelemetry = att
+}
+
+func parseAttestationTopic(topic string) (common.Bytes4, uint64, bool) {
+	parts := strings.Split(topic, "/")
+	if len(parts) < 4 {
+		return common.Bytes4{}, 0, false
+	}
+	name := gossip.ExtractTopicName(topic)
+	if !gossip.IsTopicBeaconAttestation(name) {
+		return common.Bytes4{}, 0, false
+	}
+	subnet := extractSubnetIndexByGossipTopic(name)
+	if subnet < 0 {
+		return common.Bytes4{}, 0, false
+	}
+	digestBytes, err := hex.DecodeString(parts[2])
+	if err != nil || len(digestBytes) != 4 {
+		return common.Bytes4{}, 0, false
+	}
+	var digest common.Bytes4
+	copy(digest[:], digestBytes)
+	return digest, uint64(subnet), true
+}
+
+func (t *TopicSubscriptions) attestationSnapshotLocked(digest common.Bytes4) []uint64 {
+	var subnets []uint64
+	for topic, subscription := range t.subs {
+		if subscription.sub == nil {
+			continue
+		}
+		topicDigest, subnet, ok := parseAttestationTopic(topic)
+		if ok && topicDigest == digest {
+			subnets = append(subnets, subnet)
+		}
+	}
+	return subnets
+}
+
+func (t *TopicSubscriptions) prepareAttestationSubLocked(topic string, subscribed bool) func() {
+	if t.attTelemetry == nil {
+		return nil
+	}
+	digest, subnet, ok := parseAttestationTopic(topic)
+	if !ok {
+		return nil
+	}
+	att := t.attTelemetry
+	snapshot := t.attestationSnapshotLocked(digest)
+	return func() {
+		att.ObserveSubscriptionChange(digest, subnet, subscribed, snapshot)
+	}
 }
 
 func NewTopicSubscriptions(ctx context.Context, p2p p2p.P2PManager) *TopicSubscriptions {
@@ -125,9 +185,13 @@ func (t *TopicSubscriptions) Remove(topic string) error {
 		return errors.New("topic not found")
 	}
 	if sub.sub != nil {
+		emit := t.prepareAttestationSubLocked(topic, false)
 		sub.sub.Cancel()
 		sub.sub = nil
 		t.clearENRSyncNetsIfUnused(topic)
+		if emit != nil {
+			emit()
+		}
 	}
 	sub.topic.Close()
 	sub.topic = nil
@@ -144,9 +208,13 @@ func (t *TopicSubscriptions) Unsubscribe(topic string) error {
 		return errors.New("topic not found")
 	}
 	if sub.sub != nil {
+		emit := t.prepareAttestationSubLocked(topic, false)
 		sub.sub.Cancel()
 		sub.sub = nil
 		t.clearENRSyncNetsIfUnused(topic)
+		if emit != nil {
+			emit()
+		}
 	}
 	sub.expiry = time.Unix(0, 0) // reset
 	return nil
@@ -171,11 +239,15 @@ func (t *TopicSubscriptions) SubscribeWithExpiry(topic string, expiry time.Time)
 			return err
 		}
 		log.Debug("[GossipManager] Subscribed to topic", "topic", topic, "expiration", expiry)
+		emit := t.prepareAttestationSubLocked(topic, true)
 		sub.sub = s
 
 		name := gossip.ExtractTopicName(topic)
 		if gossip.IsTopicSyncCommittee(name) {
 			t.p2p.UpdateENRSyncNets(extractSubnetIndexByGossipTopic(name), true)
+		}
+		if emit != nil {
+			emit()
 		}
 	}
 	if expiry.After(sub.expiry) {
@@ -201,14 +273,17 @@ func (t *TopicSubscriptions) expireCheck(ctx context.Context) {
 func (t *TopicSubscriptions) checkExpiredSubscriptions() {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
-
 	now := time.Now()
 	for _, sub := range t.subs {
 		if now.After(sub.expiry) && sub.sub != nil {
+			topic := sub.topic.String()
+			emit := t.prepareAttestationSubLocked(topic, false)
 			sub.sub.Cancel()
 			sub.sub = nil
-			topic := sub.topic.String()
 			t.clearENRSyncNetsIfUnused(topic)
+			if emit != nil {
+				emit()
+			}
 		}
 	}
 }

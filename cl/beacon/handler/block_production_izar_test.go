@@ -17,9 +17,15 @@
 package handler
 
 import (
+	"context"
+	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 	leanpq "leanvm.org/go"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -27,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
@@ -200,7 +207,7 @@ func TestIsValidSingleAttestationForBlockIzar(t *testing.T) {
 		bad := signedSingle(t, s, keys[attester], attester, 0, poisoned)
 		good := signedSingle(t, s, keys[attester], attester, 0, validData())
 		api := &ApiHandler{beaconChainCfg: cfg}
-		packed := api.computeBlockAttestationsIzar(s, []*solid.SingleAttestation{bad, good}, nil)
+		packed := api.computeBlockAttestationsIzar(s, common.Hash{}, []*solid.SingleAttestation{bad, good}, nil, time.Time{})
 		require.Equal(t, 1, packed.Len())
 		require.Equal(t, 1, packed.Get(0).XMSSSignatures.Len())
 	})
@@ -265,7 +272,7 @@ func TestComputeBlockAttestationsIzarPriorityAndDedup(t *testing.T) {
 	}
 
 	api := &ApiHandler{beaconChainCfg: cfg}
-	packed := api.computeBlockAttestationsIzar(s, input, nil)
+	packed := api.computeBlockAttestationsIzar(s, common.Hash{}, input, nil, time.Time{})
 	require.Equal(t, 5, packed.Len())
 	require.Equal(t, prevSlot, packed.Get(0).Data.Slot)
 	require.Equal(t, 1, packed.Get(0).XMSSSignatures.Len(), "duplicate and already-flagged must be dropped")
@@ -341,7 +348,7 @@ func TestComputeBlockAttestationsIzarBudgetsAndOrbitCap(t *testing.T) {
 	slashings.Append(slashing)
 
 	api := &ApiHandler{beaconChainCfg: cfg}
-	packed := api.computeBlockAttestationsIzar(s, singles, slashings)
+	packed := api.computeBlockAttestationsIzar(s, common.Hash{}, singles, slashings, time.Time{})
 	body := cltypes.NewBeaconBody(cfg, clparams.IzarVersion)
 	body.AttesterSlashings = slashings
 	body.Attestations = packed
@@ -354,13 +361,13 @@ func TestComputeBlockAttestationsIzarBudgetsAndOrbitCap(t *testing.T) {
 	cfg.MaxAttestationSignaturesPerBlock = 10
 	cfg.MaxOrbitAttestationSignaturesPerBlock = 1
 	cfg.MaxAttestationsIzar = 2
-	packedNoSlash := api.computeBlockAttestationsIzar(s, []*solid.SingleAttestation{
+	packedNoSlash := api.computeBlockAttestationsIzar(s, common.Hash{}, []*solid.SingleAttestation{
 		makeAtt(2, comm2[0]), // orbit 1 (included)
 		makeAtt(2, comm2[1]), // core (included)
 		makeAtt(1, comm1[0]), // orbit 2 (skipped by orbit cap)
 		makeAtt(1, comm1[1]), // orbit 3 (skipped by orbit cap)
 		makeAtt(3, comm3[0]), // core (included as 2nd group)
-	}, nil)
+	}, nil, time.Time{})
 	bodyNoSlash := cltypes.NewBeaconBody(cfg, clparams.IzarVersion)
 	bodyNoSlash.Attestations = packedNoSlash
 	require.True(t, state.HasValidSignatureCounts(cfg, bodyNoSlash))
@@ -465,4 +472,161 @@ func TestValidateSingleAttestationForBlockIzarBounds(t *testing.T) {
 	})
 	_, ok = validateSingleAttestationForBlockIzarNoSig(s2, outOfRange)
 	require.False(t, ok)
+}
+
+type orbitProposalRecorder struct {
+	mu      sync.Mutex
+	records []map[string]any
+}
+
+func (r *orbitProposalRecorder) Export(_ context.Context, records []sdklog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range records {
+		if records[i].EventName() != "eth.orbit.proposal_attempt" {
+			continue
+		}
+		m := map[string]any{}
+		records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
+			m[string(kv.Key)] = attrToAny(kv.Value)
+			return true
+		})
+		r.records = append(r.records, m)
+	}
+	return nil
+}
+
+func attrToAny(v attribute.Value) any {
+	switch v.Type() {
+	case attribute.MAP:
+		m := map[string]any{}
+		for _, kv := range v.AsMap() {
+			m[string(kv.Key)] = attrToAny(kv.Value)
+		}
+		return m
+	case attribute.INT64:
+		return v.AsInt64()
+	default:
+		return v.AsString()
+	}
+}
+
+func (*orbitProposalRecorder) Shutdown(context.Context) error   { return nil }
+func (*orbitProposalRecorder) ForceFlush(context.Context) error { return nil }
+
+type failSlotSecondCommitteeState struct {
+	*state.CachingBeaconState
+	failSlot uint64
+	calls    map[uint64]int
+}
+
+func (f *failSlotSecondCommitteeState) GetBeaconCommitee(slot, committeeIndex uint64) ([]uint32, error) {
+	if slot == f.failSlot {
+		f.calls[slot]++
+		if f.calls[slot] > 1 {
+			return nil, errors.New("committee lookup failed")
+		}
+	}
+	return f.CachingBeaconState.GetBeaconCommitee(slot, committeeIndex)
+}
+
+func TestComputeBlockAttestationsIzarTelemetry(t *testing.T) {
+	for _, name := range []string{"PROTOCOL", "ENDPOINT", "CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY"} {
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_"+name, "")
+		t.Setenv("OTEL_EXPORTER_OTLP_"+name, "")
+	}
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-orbit-test")
+	recorder := &orbitProposalRecorder{}
+	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyOrbit, Exporter: recorder})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = em.Shutdown(context.Background()) })
+
+	cfg := pqConfig()
+	cfg.MaxAttestationSignaturesPerBlock = 4
+	cfg.MaxOrbitAttestationSignaturesPerBlock = 2
+	cfg.MaxAttestationsIzar = 4
+	orbit := telemetry.NewOrbit(em, telemetry.OrbitContext{
+		Chain:        telemetry.Chain{SlotDuration: 12 * time.Second},
+		BeaconConfig: cfg,
+	})
+	api := &ApiHandler{beaconChainCfg: cfg, orbitTelemetry: orbit}
+
+	s, keys := izarPackingStateWithConfig(t, cfg, 64, 5)
+	grandparentRoot := common.Hash{0x11}
+	parentRoot := common.Hash{0x22}
+	s.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: 4, ParentRoot: grandparentRoot})
+
+	// 1. Slashing-full early return uses passed parentRoot, selectionCut, and eligible.scope == "not_reached".
+	slashing := cltypes.NewAttesterSlashing(clparams.IzarVersion)
+	slashing.SetVersionWithConfig(clparams.IzarVersion, cfg)
+	for i := range uint64(2) {
+		slashing.Attestation_1.AttestingIndices.Append(i)
+		slashing.Attestation_2.AttestingIndices.Append(i)
+	}
+	slashings := solid.NewDynamicListSSZ[*cltypes.AttesterSlashing](int(cfg.MaxAttesterSlashingsIzar))
+	slashings.Append(slashing)
+
+	cut1 := time.Unix(1800000100, 123)
+	out := api.computeBlockAttestationsIzar(s, parentRoot, nil, slashings, cut1)
+	require.Equal(t, 0, out.Len())
+
+	// 2. Dropped group where computeAttestationFromGroupIzar fails must not be counted in selected.core/orbit.
+	comm2, err := s.GetBeaconCommitee(2, 0)
+	require.NoError(t, err)
+	comm3, err := s.GetBeaconCommitee(3, 0)
+	require.NoError(t, err)
+	// Put comm2[0] in Orbit so a dropped group also checks orbit accounting.
+	set0, err := state.GetAttestingSet(s, 0)
+	require.NoError(t, err)
+	core := solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit))
+	orbitSet := solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit))
+	for _, idx := range set0.Core.Values() {
+		if idx == uint64(comm2[0]) {
+			orbitSet.Append(idx)
+		} else {
+			core.Append(idx)
+		}
+	}
+	sets := s.GetAttestingSets()
+	sets.Set(0, solid.NewAttestingSet(0, core, orbitSet, uint64(orbitSet.Length())))
+	s.SetAttestingSets(sets)
+
+	makeAtt := func(slot uint64, idx uint32) *solid.SingleAttestation {
+		return signedSingle(t, s, keys[idx], uint64(idx), 0, &solid.AttestationData{
+			Slot:            slot,
+			BeaconBlockRoot: common.Hash{byte(slot)},
+			Target:          solid.Checkpoint{Epoch: 0},
+		})
+	}
+	singles := []*solid.SingleAttestation{
+		makeAtt(3, comm3[0]), // core, succeeds
+		makeAtt(2, comm2[0]), // orbit, fails during computeAttestationFromGroupIzar
+	}
+	wrapped := &failSlotSecondCommitteeState{
+		CachingBeaconState: s,
+		failSlot:           2,
+		calls:              map[uint64]int{},
+	}
+	cut2 := time.Unix(1800000101, 456)
+	out2 := api.computeBlockAttestationsIzar(wrapped, parentRoot, singles, nil, cut2)
+	require.Equal(t, 1, out2.Len())
+
+	require.NoError(t, em.Flush(context.Background()))
+	recorder.mu.Lock()
+	recs := append([]map[string]any(nil), recorder.records...)
+	recorder.mu.Unlock()
+	require.Len(t, recs, 2)
+
+	require.Equal(t, "0x"+common.Bytes2Hex(parentRoot[:]), recs[0]["eth.orbit.parent_root"])
+	p0 := recs[0]["eth.orbit.packing"].(map[string]any)
+	require.Equal(t, "not_reached", p0["eligible"].(map[string]any)["scope"])
+	require.Equal(t, "1800000100000000123", p0["selection_cut"].(map[string]any)["unix_ns"])
+
+	require.Equal(t, "0x"+common.Bytes2Hex(parentRoot[:]), recs[1]["eth.orbit.parent_root"])
+	p1 := recs[1]["eth.orbit.packing"].(map[string]any)
+	require.Equal(t, "1800000101000000456", p1["selection_cut"].(map[string]any)["unix_ns"])
+	require.Equal(t, int64(1), p1["eligible"].(map[string]any)["core"])
+	require.Equal(t, int64(1), p1["eligible"].(map[string]any)["orbit"])
+	require.Equal(t, int64(1), p1["selected"].(map[string]any)["core"])
+	require.Equal(t, int64(0), p1["selected"].(map[string]any)["orbit"])
 }

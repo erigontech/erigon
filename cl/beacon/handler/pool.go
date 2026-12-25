@@ -40,7 +40,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/pool"
-	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -368,7 +367,10 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 			})
 			continue
 		}
-		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAttestation(attestationWithGossipData.SubnetID), encodedSSZ); err != nil {
+		publishCtx, pub := a.attTelemetry.Submit(r.Context(), topicForkDigest, attestationWithGossipData.SubnetID, attestation)
+		err = a.gossipManager.PublishToForkDigest(publishCtx, topicForkDigest, gossip.TopicNameBeaconAttestation(attestationWithGossipData.SubnetID), encodedSSZ)
+		pub.Abandon()
+		if err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish attestation to gossip", "err", err)
 			failures = append(failures, poolingFailure{
 				Index:   i,
@@ -750,10 +752,7 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 			continue
 		}
-		publishCtx, publication := a.pqTelemetry.SubmitAggregate(r.Context(), v, gossip.Topic(topicForkDigest, gossip.TopicNameBeaconAggregateAndProof), telemetry.DutyLink{})
-		err = a.gossipManager.PublishToForkDigest(publishCtx, topicForkDigest, gossip.TopicNameBeaconAggregateAndProof, encodedSSZ)
-		publication.Abandon()
-		if err != nil {
+		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAggregateAndProof, encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish aggregate and proof to gossip", "err", err)
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 		}

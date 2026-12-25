@@ -61,33 +61,52 @@ func (c *VerifiedCache) Len() int {
 	return c.cache.Len()
 }
 
-func (c *VerifiedCache) Verify(publicKey [XMSSPublicKeySize]byte, message [MessageSize]byte, signature []byte) error {
+func (c *VerifiedCache) verify(publicKey [XMSSPublicKeySize]byte, message [MessageSize]byte, signature []byte) (cacheHit, startedXMSS bool, err error) {
 	if len(signature) != XMSSSignatureSize {
-		return ErrInvalidSignature
+		return false, false, ErrInvalidSignature
 	}
 	key := verifiedCacheKey(publicKey, message, signature)
 	if c.cache.Contains(key) {
-		return nil
+		return true, false, nil
 	}
 	if err := XMSSVerify(publicKey, message, signature); err != nil {
-		return err
+		return false, true, err
 	}
 	c.cache.Add(key, struct{}{})
-	return nil
+	return false, true, nil
+}
+
+func (c *VerifiedCache) Verify(publicKey [XMSSPublicKeySize]byte, message [MessageSize]byte, signature []byte) error {
+	_, _, err := c.verify(publicKey, message, signature)
+	return err
 }
 
 // VerifyBatch verifies items concurrently with bounded worker count and returns the first error in index order.
 func (c *VerifiedCache) VerifyBatch(items []XMSSVerifyItem) error {
+	_, _, err := c.VerifyBatchWithStats(items)
+	return err
+}
+
+// VerifyBatchWithStats verifies items concurrently and reports fresh XMSS calls and cache hits.
+func (c *VerifiedCache) VerifyBatchWithStats(items []XMSSVerifyItem) (fresh, cacheHits uint64, err error) {
 	if len(items) == 0 {
-		return nil
+		return 0, 0, nil
 	}
 	if len(items) == 1 {
-		return c.Verify(items[0].PublicKey, items[0].Message, items[0].Signature)
+		hit, started, err := c.verify(items[0].PublicKey, items[0].Message, items[0].Signature)
+		if hit {
+			return 0, 1, err
+		}
+		if started {
+			return 1, 0, err
+		}
+		return 0, 0, err
 	}
 	workers := min(max(runtime.GOMAXPROCS(0), 1), len(items))
 	errs := make([]error, len(items))
 	var next atomic.Int64
 	var failed atomic.Bool
+	var freshCount, hitCount atomic.Uint64
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for range workers {
@@ -99,8 +118,14 @@ func (c *VerifiedCache) VerifyBatch(items []XMSSVerifyItem) error {
 					return
 				}
 				item := items[idx]
-				if err := c.Verify(item.PublicKey, item.Message, item.Signature); err != nil {
-					errs[idx] = err
+				hit, started, verr := c.verify(item.PublicKey, item.Message, item.Signature)
+				if hit {
+					hitCount.Add(1)
+				} else if started {
+					freshCount.Add(1)
+				}
+				if verr != nil {
+					errs[idx] = verr
 					failed.Store(true)
 					return
 				}
@@ -108,12 +133,12 @@ func (c *VerifiedCache) VerifyBatch(items []XMSSVerifyItem) error {
 		}()
 	}
 	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return err
+	for _, verr := range errs {
+		if verr != nil {
+			return freshCount.Load(), hitCount.Load(), verr
 		}
 	}
-	return nil
+	return freshCount.Load(), hitCount.Load(), nil
 }
 
 func XMSSVerifyCached(publicKey [XMSSPublicKeySize]byte, message [MessageSize]byte, signature []byte) error {
@@ -122,4 +147,8 @@ func XMSSVerifyCached(publicKey [XMSSPublicKeySize]byte, message [MessageSize]by
 
 func VerifyBatch(items []XMSSVerifyItem) error {
 	return defaultVerifiedCache.VerifyBatch(items)
+}
+
+func VerifyBatchWithStats(items []XMSSVerifyItem) (fresh, cacheHits uint64, err error) {
+	return defaultVerifiedCache.VerifyBatchWithStats(items)
 }
