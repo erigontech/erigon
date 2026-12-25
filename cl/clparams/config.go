@@ -102,6 +102,7 @@ type CaplinConfig struct {
 	SubscribeAllTopics          bool
 	MaxPeerCount                uint64
 	TelemetryEvents             string
+	TelemetryAttestationSlots   string
 	DisableIPBlockLimits        bool
 	TrustedCIDRs                []string
 	EnableUPnP                  bool
@@ -278,6 +279,7 @@ type NetworkConfig struct {
 	GossipMaxSizeBellatrix          uint64             `yaml:"GOSSIP_MAX_SIZE_BELLATRIX" json:"GOSSIP_MAX_SIZE_BELLATRIX,string"`                   // The maximum allowed size of bellatrix uncompressed gossip messages.
 	MaxChunkSize                    uint64             `yaml:"MAX_CHUNK_SIZE" json:"MAX_CHUNK_SIZE,string"`                                         // The maximum allowed size of uncompressed req/resp chunked responses.
 	AttestationSubnetCount          uint64             `yaml:"ATTESTATION_SUBNET_COUNT" json:"ATTESTATION_SUBNET_COUNT,string"`                     // The number of attestation subnets used in the gossipsub protocol.
+	AttestationSubnetCountIzar      uint64             `yaml:"ATTESTATION_SUBNET_COUNT_IZAR" json:"ATTESTATION_SUBNET_COUNT_IZAR,string"`           // The number of attestation subnets used in the gossipsub protocol from Izar.
 	AttestationPropagationSlotRange uint64             `yaml:"ATTESTATION_PROPAGATION_SLOT_RANGE" json:"ATTESTATION_PROPAGATION_SLOT_RANGE,string"` // The maximum number of slots during which an attestation can be propagated.
 	AttestationSubnetPrefixBits     uint64             `yaml:"ATTESTATION_SUBNET_PREFIX_BITS" json:"ATTESTATION_SUBNET_PREFIX_BITS,string"`         // The number of bits in the subnet prefix.
 	MessageDomainInvalidSnappy      ConfigHex4Bytes    `yaml:"-" json:"MESSAGE_DOMAIN_INVALID_SNAPPY"`                                              // 4-byte domain for gossip message-id isolation of invalid snappy messages
@@ -310,12 +312,23 @@ func (n *NetworkConfig) MaxGossipMessageSize() uint64 {
 	return max(n.MaxCompressedPayloadSize()+1024, 1<<20)
 }
 
+func (n *NetworkConfig) AttestationSubnetCountForVersion(version StateVersion) uint64 {
+	if version >= IzarVersion {
+		if n.AttestationSubnetCountIzar != 0 {
+			return n.AttestationSubnetCountIzar
+		}
+		return 1
+	}
+	return n.AttestationSubnetCount
+}
+
 var NetworkConfigs map[NetworkType]NetworkConfig = map[NetworkType]NetworkConfig{
 	chainspec.MainnetChainID: {
 		GossipMaxSize:                   10485760,
 		GossipMaxSizeBellatrix:          15728640,
 		MaxChunkSize:                    MaxChunkSize,
 		AttestationSubnetCount:          64,
+		AttestationSubnetCountIzar:      1,
 		AttestationPropagationSlotRange: 32,
 		AttestationSubnetPrefixBits:     6,
 		TtfbTimeout:                     ConfigDurationSec(ReqTimeout),
@@ -337,6 +350,7 @@ var NetworkConfigs map[NetworkType]NetworkConfig = map[NetworkType]NetworkConfig
 		GossipMaxSizeBellatrix:          15728640,
 		MaxChunkSize:                    15728640,
 		AttestationSubnetCount:          64,
+		AttestationSubnetCountIzar:      1,
 		AttestationPropagationSlotRange: 32,
 		AttestationSubnetPrefixBits:     6,
 		TtfbTimeout:                     ConfigDurationSec(ReqTimeout),
@@ -358,6 +372,7 @@ var NetworkConfigs map[NetworkType]NetworkConfig = map[NetworkType]NetworkConfig
 		GossipMaxSizeBellatrix:          15728640,
 		MaxChunkSize:                    15728640, // 15 MiB
 		AttestationSubnetCount:          64,
+		AttestationSubnetCountIzar:      1,
 		AttestationPropagationSlotRange: 32,
 		AttestationSubnetPrefixBits:     6,
 		TtfbTimeout:                     ConfigDurationSec(ReqTimeout),
@@ -379,6 +394,7 @@ var NetworkConfigs map[NetworkType]NetworkConfig = map[NetworkType]NetworkConfig
 		GossipMaxSizeBellatrix:          15728640,
 		MaxChunkSize:                    15728640, // 15 MiB
 		AttestationSubnetCount:          64,
+		AttestationSubnetCountIzar:      1,
 		AttestationPropagationSlotRange: 32,
 		AttestationSubnetPrefixBits:     6,
 		TtfbTimeout:                     ConfigDurationSec(ReqTimeout),
@@ -400,6 +416,7 @@ var NetworkConfigs map[NetworkType]NetworkConfig = map[NetworkType]NetworkConfig
 		GossipMaxSizeBellatrix:          15728640,
 		MaxChunkSize:                    15728640, // 15 MiB
 		AttestationSubnetCount:          64,
+		AttestationSubnetCountIzar:      1,
 		AttestationPropagationSlotRange: 32,
 		AttestationSubnetPrefixBits:     6,
 		TtfbTimeout:                     ConfigDurationSec(ReqTimeout),
@@ -421,6 +438,7 @@ var NetworkConfigs map[NetworkType]NetworkConfig = map[NetworkType]NetworkConfig
 		GossipMaxSizeBellatrix:          15728640,
 		MaxChunkSize:                    MaxChunkSize,
 		AttestationSubnetCount:          64,
+		AttestationSubnetCountIzar:      1,
 		AttestationPropagationSlotRange: 32,
 		AttestationSubnetPrefixBits:     6,
 		TtfbTimeout:                     ConfigDurationSec(ReqTimeout),
@@ -871,6 +889,7 @@ type BeaconChainConfig struct {
 	OrbitSize                                 uint64 `yaml:"ORBIT_SIZE" spec:"true" json:"ORBIT_SIZE,string"`
 	AttestingSetEpochs                        uint64 `yaml:"ATTESTING_SET_EPOCHS" spec:"true" json:"ATTESTING_SET_EPOCHS,string"`
 	AttestingSetLimit                         uint64 `yaml:"ATTESTING_SET_LIMIT" spec:"true" json:"ATTESTING_SET_LIMIT,string"`
+	SubnetsPerNodeIzar                        uint64 `yaml:"SUBNETS_PER_NODE_IZAR" spec:"true" json:"SUBNETS_PER_NODE_IZAR,string"`
 }
 
 // GetBlobParameters returns the blob parameters at a given epoch
@@ -1118,6 +1137,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	MinTransactionGas:                4096,
 	MaxTransactionsPerPayload:        MaxTransactionsPerPayloadDefault,
 	SubnetsPerNode:                   2,
+	SubnetsPerNodeIzar:               1,
 	VersionedHashVersionKzg:          ConfigByte(1),
 
 	// Gwei value constants.
@@ -1898,6 +1918,16 @@ func (b *BeaconChainConfig) PtcSizeForVersion(version StateVersion) uint64 {
 		return b.PtcSizeIzar
 	}
 	return b.PtcSize
+}
+
+func (b *BeaconChainConfig) SubnetsPerNodeForVersion(version StateVersion) uint64 {
+	if version >= IzarVersion {
+		if b.SubnetsPerNodeIzar != 0 {
+			return b.SubnetsPerNodeIzar
+		}
+		return 1
+	}
+	return b.SubnetsPerNode
 }
 
 func (b *BeaconChainConfig) MaxEffectiveBalanceForVersion(version StateVersion) uint64 {

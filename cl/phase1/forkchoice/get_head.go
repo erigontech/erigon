@@ -305,7 +305,7 @@ func (f *ForkChoiceStore) getHeadGloas(try bool) (ForkChoiceNode, uint64, error)
 }
 
 func (f *ForkChoiceStore) getCachedCheckpointState(checkpoint solid.Checkpoint) (*checkpointState, error) {
-	cs, ok := f.checkpointStates.Load(checkpoint)
+	cs, ok := f.checkpointStates.Load(f.checkpointForForkChoice(checkpoint))
 	if !ok {
 		return nil, errHeadWouldWait
 	}

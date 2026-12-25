@@ -5,6 +5,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/common/log/v3"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -60,7 +61,7 @@ const (
 	dampeningFactor = 90
 )
 
-func (g *GossipManager) topicScoreParams(topic string) *pubsub.TopicScoreParams {
+func (g *GossipManager) topicScoreParams(topic string, version clparams.StateVersion) *pubsub.TopicScoreParams {
 	switch {
 	case topic == gossip.TopicNameBeaconBlock || gossip.IsTopicBlobSidecar(topic) || gossip.IsTopicDataColumnSidecar(topic):
 		return g.defaultBlockTopicParams()
@@ -83,7 +84,7 @@ func (g *GossipManager) topicScoreParams(topic string) *pubsub.TopicScoreParams 
 	case topic == gossip.TopicNameSyncCommitteeContributionAndProof:
 		return g.operationTopicParams(syncContributionWeight)
 	case gossip.IsTopicBeaconAttestation(topic):
-		return g.defaultAggregateSubnetTopicParams()
+		return g.defaultAggregateSubnetTopicParams(version)
 	case gossip.IsTopicSyncCommittee(topic):
 		return g.defaultSyncSubnetTopicParams(g.activeIndicies)
 	default:
@@ -319,8 +320,8 @@ func decayThreshold(decayRate, rate float64) (float64, error) {
 	return d * decayRate, nil
 }
 
-func (g *GossipManager) defaultAggregateSubnetTopicParams() *pubsub.TopicScoreParams {
-	subnetCount := g.networkConfig.AttestationSubnetCount
+func (g *GossipManager) defaultAggregateSubnetTopicParams(version clparams.StateVersion) *pubsub.TopicScoreParams {
+	subnetCount := g.networkConfig.AttestationSubnetCountForVersion(version)
 	// Get weight for each specific subnet.
 	topicWeight := float64(attestationTotalWeight) / float64(subnetCount)
 	subnetWeight := g.activeIndicies / subnetCount

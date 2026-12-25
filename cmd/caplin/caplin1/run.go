@@ -66,6 +66,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/handlers"
 	"github.com/erigontech/erigon/cl/sentinel/service"
 	"github.com/erigontech/erigon/cl/telemetry"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/attestation_producer"
@@ -327,7 +328,22 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}
 	}
 	var emitter *telemetry.Emitter
+	var attSlots []uint64
 	if config.TelemetryEvents != "" {
+		families, parseErr := telemetry.ParseFamilies(config.TelemetryEvents)
+		if parseErr != nil {
+			return parseErr
+		}
+		hasCLAtt := slices.Contains(families, telemetry.FamilyCLAttestation)
+		if config.TelemetryAttestationSlots != "" {
+			if !hasCLAtt {
+				return fmt.Errorf("--caplin.telemetry-attestation-slots requires %s in --caplin.telemetry-events", telemetry.FamilyCLAttestation)
+			}
+			attSlots, err = telemetry.ParseAttestationSlots(config.TelemetryAttestationSlots, beaconConfig.SlotsPerEpoch)
+			if err != nil {
+				return err
+			}
+		}
 		if emitter, err = telemetry.New(ctx, telemetry.Config{Events: config.TelemetryEvents}); err != nil {
 			return err
 		}
@@ -338,6 +354,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 				log.Warn("[Telemetry] Events lost at shutdown", "err", err)
 			}
 		}()
+	} else if config.TelemetryAttestationSlots != "" {
+		return fmt.Errorf("--caplin.telemetry-attestation-slots requires %s in --caplin.telemetry-events", telemetry.FamilyCLAttestation)
 	}
 
 	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisDb)
@@ -446,15 +464,38 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	clTelemetry := telemetry.NewCL(emitter, telemetryChain)
 	forkChoice.SetTelemetry(clTelemetry)
-	var pqTelemetry *telemetry.PQ
-	if beaconConfig.IzarForkEpoch != beaconConfig.FarFutureEpoch {
-		pqTelemetry = telemetry.NewPQ(emitter, telemetry.PQContext{Network: beaconConfig.ConfigName, Chain: telemetryChain})
+	var orbitTelemetry *telemetry.Orbit
+	if emitter.Enabled(telemetry.FamilyOrbit) {
+		forkDigest, _ := ethClock.CurrentForkDigest()
+		orbitTelemetry = telemetry.NewOrbit(emitter, telemetry.OrbitContext{
+			Chain:        telemetryChain,
+			ForkDigest:   forkDigest,
+			BeaconConfig: beaconConfig,
+		})
+		forkChoice.SetBlockVerificationObserver(func(ev eth2.BlockVerificationEvent) {
+			orbitTelemetry.BlockVerification(telemetry.OrbitBlockVerification{
+				Slot:           ev.Slot,
+				Outcome:        ev.Outcome,
+				Reason:         ev.Reason,
+				Started:        ev.Started,
+				Finished:       ev.Finished,
+				TimingMissing:  ev.TimingMissing,
+				CountsCoverage: ev.CountsCoverage,
+				InputSigs:      ev.InputSigs,
+				Fresh:          ev.Fresh,
+				CacheHits:      ev.CacheHits,
+				HasFresh:       ev.HasCounts,
+				HasCacheHits:   ev.HasCounts,
+			})
+		})
+		defer forkChoice.SetBlockVerificationObserver(nil)
 	}
+	attTelemetry := telemetry.NewCLAttestation(emitter, telemetry.CLAttestationConfig{
+		Chain:         telemetryChain,
+		SlotsPerEpoch: beaconConfig.SlotsPerEpoch,
+		SlotPositions: attSlots,
+	})
 	var pubsubTracer pubsub.RawTracer
-	if traffic := telemetry.NewAggregateTraffic(pqTelemetry); traffic != nil {
-		defer traffic.Stop()
-		pubsubTracer = traffic
-	}
 	if config.AcceptAttesterSlashings {
 		forkChoice.AcceptAttesterSlashings()
 	}
@@ -564,7 +605,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	// Create the gossip manager
 	gossipManager := gossip.NewGossipManager(ctx, p2p, beaconConfig, networkConfig, ethClock, config.SubscribeAllTopics, uint64(len(activeIndicies)), config.MaxInboundTrafficPerPeer, config.MaxOutboundTrafficPerPeer, config.AdptableTrafficRequirements)
 	gossipManager.SetTelemetry(clTelemetry)
-	gossipManager.SetPQTelemetry(pqTelemetry)
+	gossipManager.SetAttestationTelemetry(attTelemetry)
 
 	peerDasState.SetLocalNodeID(localNode)
 	gossipManager.SetLocalNodeID(localNode.ID())
@@ -746,7 +787,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			p2p.PeerHeads(),
 		)
 		apiHandler.SetTelemetry(clTelemetry)
-		apiHandler.SetPQTelemetry(pqTelemetry)
+		apiHandler.SetOrbitTelemetry(orbitTelemetry)
+		apiHandler.SetAttestationTelemetry(attTelemetry)
 		apiHandler.StartPayloadPreparation(ctx)
 		apiHandler.StartPayloadAttributes(ctx)
 		go func() {

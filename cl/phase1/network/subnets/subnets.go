@@ -31,8 +31,14 @@ import (
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
-// ComputeSubscribedSubnets implements compute_subscribed_subnets from the phase0 p2p spec.
+// ComputeSubscribedSubnets implements compute_subscribed_subnets from the p2p spec.
 func ComputeSubscribedSubnets(beaconConfig *clparams.BeaconChainConfig, networkConfig *clparams.NetworkConfig, nodeID enode.ID, epoch uint64) ([]uint64, error) {
+	version := beaconConfig.GetCurrentStateVersion(epoch)
+	subnetCount := networkConfig.AttestationSubnetCountForVersion(version)
+	subnetsPerNode := beaconConfig.SubnetsPerNodeForVersion(version)
+	if version >= clparams.IzarVersion && subnetCount == 1 && subnetsPerNode == 1 {
+		return []uint64{0}, nil
+	}
 	nodeIDInt := uint256.NewInt(0).SetBytes(nodeID.Bytes())
 	prefix := new(uint256.Int).Rsh(nodeIDInt, uint(256-networkConfig.AttestationSubnetPrefixBits)).Uint64()
 	offset := subnetSubscriptionOffset(nodeID)
@@ -52,9 +58,9 @@ func ComputeSubscribedSubnets(beaconConfig *clparams.BeaconChainConfig, networkC
 		return nil, err
 	}
 
-	subnets := make([]uint64, beaconConfig.SubnetsPerNode)
-	for i := range beaconConfig.SubnetsPerNode {
-		subnets[i] = (permutated + i) % networkConfig.AttestationSubnetCount
+	subnets := make([]uint64, subnetsPerNode)
+	for i := range subnetsPerNode {
+		subnets[i] = (permutated + i) % subnetCount
 	}
 	return subnets, nil
 }

@@ -64,6 +64,7 @@ func newPersistentSubnetGossipManager(
 		return slot / beaconConfig.SlotsPerEpoch
 	}).AnyTimes()
 	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(digest, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(gomock.Any()).Return(clparams.HezeVersion, nil).AnyTimes()
 
 	h, err := libp2p.New(libp2p.NoListenAddrs)
 	require.NoError(t, err)

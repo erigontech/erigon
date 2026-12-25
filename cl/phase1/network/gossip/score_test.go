@@ -23,10 +23,10 @@ func TestTopicScoreParamsExactTopicMatching(t *testing.T) {
 		},
 	}
 
-	require.Equal(t, executionPayloadWeight, g.topicScoreParams(gossipnames.TopicNameExecutionPayload).TopicWeight)
-	require.Equal(t, executionPayloadBidWeight, g.topicScoreParams(gossipnames.TopicNameExecutionPayloadBid).TopicWeight)
-	require.Nil(t, g.topicScoreParams(gossipnames.TopicNameExecutionPayload+"_extra"))
-	require.Nil(t, g.topicScoreParams(gossipnames.TopicNameBeaconBlock+"_extra"))
+	require.Equal(t, executionPayloadWeight, g.topicScoreParams(gossipnames.TopicNameExecutionPayload, clparams.HezeVersion).TopicWeight)
+	require.Equal(t, executionPayloadBidWeight, g.topicScoreParams(gossipnames.TopicNameExecutionPayloadBid, clparams.HezeVersion).TopicWeight)
+	require.Nil(t, g.topicScoreParams(gossipnames.TopicNameExecutionPayload+"_extra", clparams.HezeVersion))
+	require.Nil(t, g.topicScoreParams(gossipnames.TopicNameBeaconBlock+"_extra", clparams.HezeVersion))
 }
 
 func TestAttestationSubnetScoringWithFewValidatorsPerMeshPeer(t *testing.T) {
@@ -34,14 +34,33 @@ func TestAttestationSubnetScoringWithFewValidatorsPerMeshPeer(t *testing.T) {
 	newManager := func(activeValidators uint64) *GossipManager {
 		return &GossipManager{beaconConfig: beaconConfig, networkConfig: networkConfig, ethClock: newTestClock(beaconConfig), activeIndicies: activeValidators}
 	}
-	require.Nil(t, newManager(2047).defaultAggregateSubnetTopicParams())
+	require.Nil(t, newManager(2047).defaultAggregateSubnetTopicParams(clparams.HezeVersion))
 	topic := newScoredTopicForTest(t)
 	for _, tc := range []struct {
 		activeValidators uint64
 		rate             float64
 	}{{2048, 0.25}, {4096, 0.5}, {6144, 0.75}, {8191, 0.75}, {8192, 1}} {
-		requireAcceptedTopicScoreParams(t, topic, newManager(tc.activeValidators).defaultAggregateSubnetTopicParams(), tc.activeValidators, tc.rate)
+		requireAcceptedTopicScoreParams(t, topic, newManager(tc.activeValidators).defaultAggregateSubnetTopicParams(clparams.HezeVersion), tc.activeValidators, tc.rate)
 	}
+}
+
+func TestAttestationSubnetScoringByForkVersion(t *testing.T) {
+	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	topic := newScoredTopicForTest(t)
+
+	g := &GossipManager{beaconConfig: beaconConfig, networkConfig: networkConfig, ethClock: newTestClock(beaconConfig), activeIndicies: 1000}
+	require.Nil(t, g.topicScoreParams(gossipnames.TopicNameBeaconAttestation(0), clparams.HezeVersion))
+
+	izarParams := g.topicScoreParams(gossipnames.TopicNameBeaconAttestation(0), clparams.IzarVersion)
+	require.NotNil(t, izarParams)
+	require.Equal(t, float64(attestationTotalWeight), izarParams.TopicWeight)
+	require.NoError(t, topic.SetScoreParams(izarParams))
+
+	g.activeIndicies = 8192
+	hezeParams := g.topicScoreParams(gossipnames.TopicNameBeaconAttestation(0), clparams.HezeVersion)
+	require.NotNil(t, hezeParams)
+	require.Equal(t, float64(attestationTotalWeight)/64, hezeParams.TopicWeight)
+	require.NoError(t, topic.SetScoreParams(hezeParams))
 }
 
 func newTestClock(cfg *clparams.BeaconChainConfig) eth_clock.EthereumClock {
@@ -104,7 +123,7 @@ func TestTopicsWithoutAPeerLimiterPenalizeInvalidMessages(t *testing.T) {
 		gossipnames.TopicNameBlsToExecutionChange,
 		gossipnames.TopicNameDataColumnSidecar(0),
 	} {
-		params := g.topicScoreParams(name)
+		params := g.topicScoreParams(name, clparams.HezeVersion)
 		require.NotNil(t, params, name)
 		require.Positive(t, params.TopicWeight, name)
 		require.Negative(t, params.InvalidMessageDeliveriesWeight, name)

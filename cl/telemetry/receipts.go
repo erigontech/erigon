@@ -28,9 +28,10 @@ const (
 
 // receiptWindow keeps the first receipt of each gossip message for dedupSlots, at most maxReceipts at a time.
 type receiptWindow struct {
-	chain Chain
-	// The received event whose lost observations are counted.
-	event string
+	chain       Chain
+	event       string
+	dedupSlots  uint64
+	maxReceipts int
 
 	mu sync.Mutex
 	// An empty receipt marks a withheld message.
@@ -45,9 +46,15 @@ type observation struct {
 	slot    uint64
 }
 
-func newReceiptWindow(chain Chain, event string) *receiptWindow {
+func newReceiptWindow(chain Chain, event string, windowSlots uint64, capacity int) *receiptWindow {
 	observationLosses.WithLabelValues(event, lossCapacity)
-	return &receiptWindow{chain: chain, event: event, observations: make(map[string]*observation)}
+	return &receiptWindow{
+		chain:        chain,
+		event:        event,
+		dedupSlots:   windowSlots,
+		maxReceipts:  capacity,
+		observations: make(map[string]*observation),
+	}
 }
 
 // slotAt is the slot on this node's clock; it never goes back.
@@ -68,7 +75,7 @@ func (w *receiptWindow) observe(key string, now time.Time, newReceipt func() str
 	if slot > w.lastSlot {
 		w.lastSlot = slot
 		for k, o := range w.observations {
-			if slot >= o.slot+dedupSlots {
+			if slot >= o.slot+w.dedupSlots {
 				delete(w.observations, k)
 			}
 		}
@@ -79,8 +86,8 @@ func (w *receiptWindow) observe(key string, now time.Time, newReceipt func() str
 		return o.receipt, false
 	case o != nil:
 		o.slot = slot
-	case len(w.observations) >= maxReceipts:
-		w.withheldUntil = max(w.withheldUntil, slot+dedupSlots)
+	case len(w.observations) >= w.maxReceipts:
+		w.withheldUntil = max(w.withheldUntil, slot+w.dedupSlots)
 		observationLosses.WithLabelValues(w.event, lossCapacity).Inc()
 	case slot < w.withheldUntil:
 		w.observations[key] = &observation{slot: slot}
