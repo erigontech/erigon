@@ -27,7 +27,6 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/utils"
 )
@@ -140,13 +139,8 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	if err != nil {
 		return nil, cmp.Or(filterErr, err)
 	}
-	blk, err := a.readConsensusBlockByRoot(ctx, tx, root)
+	blk, isCanonical, err := a.readConsensusBlockByRoot(ctx, tx, root)
 	if err == nil && blk == nil {
-		if live, liveErr := a.readLiveBlockByRoot(root); liveErr == nil && live != nil {
-			if err := a.requireSyncCommittee(live.Block.Slot / a.beaconChainCfg.SlotsPerEpoch); err != nil {
-				return nil, err
-			}
-		}
 		err = beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
 	}
 	if err != nil {
@@ -163,13 +157,6 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	// We need:
 	// - sync committee of the block
 	// - total active balance of the block
-	canonicalBlockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, blk.Block.Slot)
-	if err != nil {
-		return nil, err
-	}
-
-	isCanonical := canonicalBlockRoot == root
-
 	isFinalized := blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()
 	var (
 		syncCommittee      *solid.SyncCommittee

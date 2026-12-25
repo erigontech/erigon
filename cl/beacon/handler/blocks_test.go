@@ -170,6 +170,34 @@ func TestNonCanonicalMissingExecutionBodyUsesImportedBlock(t *testing.T) {
 	}
 }
 
+func TestImportedBlockNotInBlockStore(t *testing.T) {
+	db, blocks, _, _, _, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), false)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot++
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	forkchoiceStore.Blocks[root] = block
+	forkchoiceStore.Headers[root] = block.SignedBeaconBlockHeader().Header
+	forkchoiceStore.FinalizedSlotVal = block.Block.Slot
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHeaderSlot(tx, root, block.Block.Slot)
+	}))
+
+	for _, endpoint := range []string{
+		"/eth/v2/beacon/blocks/0x%x",
+		"/eth/v1/beacon/blocks/0x%x/attestations",
+		"/eth/v1/beacon/blinded_blocks/0x%x",
+		"/eth/v1/beacon/blobs/0x%x",
+	} {
+		path := fmt.Sprintf(endpoint, root)
+		t.Run(path, func(t *testing.T) {
+			got := get(t, handler, path)
+			require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+			require.Contains(t, got.Body.String(), `"finalized":false`)
+		})
+	}
+}
+
 func TestGetBeaconBlockByRootMissingExecutionBody(t *testing.T) {
 	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
 	handler.blockReader = missingExecutionBodyReader{handler.blockReader}

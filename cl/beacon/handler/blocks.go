@@ -137,38 +137,34 @@ func canonicalSlotOf(tx kv.Tx, root common.Hash) (uint64, bool, error) {
 	return *slot, canonicalRoot == root, nil
 }
 
-func (a *ApiHandler) readNonCanonicalBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
-	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
-	if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
-		return a.readLiveBlockByRoot(root)
-	}
-	return blk, err
-}
-
-func (a *ApiHandler) readConsensusBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
+func (a *ApiHandler) readConsensusBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (blk *cltypes.SignedBeaconBlock, canonical bool, err error) {
 	slot, canonical, err := canonicalSlotOf(tx, root)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if canonical {
-		return a.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+		blk, err = a.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+	} else {
+		blk, err = a.readBlockByRoot(ctx, tx, root)
 	}
-	return a.readNonCanonicalBlockByRoot(ctx, tx, root)
+	return blk, canonical, err
 }
 
-func (a *ApiHandler) readBlindedBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBlindedBeaconBlock, error) {
+func (a *ApiHandler) readBlindedBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (blinded *cltypes.SignedBlindedBeaconBlock, canonical bool, err error) {
 	slot, canonical, err := canonicalSlotOf(tx, root)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if canonical {
-		return a.blockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
+		blinded, err = a.blockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
+		return blinded, true, err
 	}
-	blk, err := a.readNonCanonicalBlockByRoot(ctx, tx, root)
+	blk, err := a.readBlockByRoot(ctx, tx, root)
 	if err != nil || blk == nil {
-		return nil, err
+		return nil, false, err
 	}
-	return blk.Blinded()
+	blinded, err = blk.Blinded()
+	return blinded, false, err
 }
 
 func (a *ApiHandler) readLiveBlockByRoot(root common.Hash) (*cltypes.SignedBeaconBlock, error) {
@@ -215,7 +211,7 @@ func (a *ApiHandler) GetEthV1BlindedBlock(w http.ResponseWriter, r *http.Request
 		return nil, err
 	}
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
-	blk, err := a.readBlindedBlockByRoot(ctx, tx, root)
+	blk, canonical, err := a.readBlindedBlockByRoot(ctx, tx, root)
 	if errors.Is(err, cltypes.ErrGloasCannotBlind) {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
@@ -225,14 +221,8 @@ func (a *ApiHandler) GetEthV1BlindedBlock(w http.ResponseWriter, r *http.Request
 	if blk == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %x", root))
 	}
-	// Check if the block is canonical
-	var canonicalRoot common.Hash
-	canonicalRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, blk.Block.Slot)
-	if err != nil {
-		return nil, err
-	}
 	return newBeaconResponse(blk).
-		WithFinalized(root == canonicalRoot && blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()).
+		WithFinalized(canonical && blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()).
 		WithVersion(blk.Version()).WithOptimistic(isOptimistic), nil
 }
 
@@ -252,20 +242,15 @@ func (a *ApiHandler) GetEthV1BeaconBlockAttestations(w http.ResponseWriter, r *h
 		return nil, err
 	}
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
-	blk, err := a.readConsensusBlockByRoot(ctx, tx, root)
+	blk, canonical, err := a.readConsensusBlockByRoot(ctx, tx, root)
 	if err != nil {
 		return nil, err
 	}
 	if blk == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %x", root))
 	}
-	// Check if the block is canonical
-	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, blk.Block.Slot)
-	if err != nil {
-		return nil, err
-	}
 	return newBeaconResponse(blk.Block.Body.Attestations).
-		WithFinalized(root == canonicalRoot && blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()).
+		WithFinalized(canonical && blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()).
 		WithVersion(blk.Version()).WithOptimistic(isOptimistic), nil
 }
 

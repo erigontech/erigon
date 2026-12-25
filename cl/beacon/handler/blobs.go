@@ -298,7 +298,7 @@ func (a *ApiHandler) GetEthV1BeaconBlobs(w http.ResponseWriter, r *http.Request)
 	if canonicalRoot == blockRoot {
 		block, err = a.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, *slot)
 	} else {
-		block, err = a.readNonCanonicalBlockByRoot(ctx, tx, blockRoot)
+		block, err = a.readBlockByRoot(ctx, tx, blockRoot)
 	}
 	if err != nil {
 		return nil, err
