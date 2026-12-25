@@ -648,6 +648,36 @@ func TestOutermostFrameDropsLentOutput(t *testing.T) {
 	require.Nil(t, evm.outputs.lent, "a long-lived EVM must not keep the lent memory after the transaction")
 }
 
+// TestNextFrameReadsZeroesInLentMemory pins that a frame given the memory a returned output was lent from reads
+// zeroes where the earlier frame wrote.
+func TestNextFrameReadsZeroesInLentMemory(t *testing.T) {
+	t.Parallel()
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	returnsLarge := accounts.InternAddress(common.HexToAddress("0x2000"))
+	readsWord := accounts.InternAddress(common.HexToAddress("0x3000"))
+	code := []byte{
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL),
+		byte(PUSH1), 32, byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x30, 0x00, byte(GAS), byte(CALL),
+		byte(PUSH1), 64, byte(MSTORE), byte(PUSH1), 32, byte(MSTORE),
+		byte(PUSH1), 96, byte(PUSH0), byte(RETURN),
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	writeThenReturnAboveKept := []byte{byte(PUSH1), 0xff, byte(PUSH0), byte(MSTORE), byte(PUSH3), 0x04, 0xB0, 0x00, byte(PUSH0), byte(RETURN)}
+	require.NoError(t, ts.SetCode(returnsLarge, writeThenReturnAboveKept, tracing.CodeChangeUnspecified))
+	returnFirstWord := []byte{byte(PUSH0), byte(MLOAD), byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}
+	require.NoError(t, ts.SetCode(readsWord, returnFirstWord, tracing.CodeChangeUnspecified))
+
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	ret, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	want := make([]byte, 96)
+	want[63], want[95] = 1, 1 // both CALLs succeed
+	require.Equal(t, want, ret)
+}
+
 func TestTraceFrameRecordsEveryAddressOfEachSet(t *testing.T) {
 	t.Parallel()
 
