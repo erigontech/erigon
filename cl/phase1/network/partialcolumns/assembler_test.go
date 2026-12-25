@@ -638,10 +638,12 @@ func TestAssemblerMakesRoom(t *testing.T) {
 		budget int
 		cells  []das.PartialCell
 		want   map[string]int
+		err    error
 	}{
 		{name: "for each new copy", budget: 52, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/1": 5}},
+		{name: "only for the copies of the message", budget: 52, cells: slices.Concat(testCells(1, 5), testCells(5, blobs), testCells(9, 5)), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/1": 5}},
 		{name: "only what is missing", budget: 54, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 18, "small/1": 10, "new/1": 5}},
-		{name: "at most half", budget: 52, cells: slices.Concat(testCells(1, blobs), testCells(2, blobs)), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 21}},
+		{name: "at most half", budget: 52, cells: slices.Concat(testCells(1, blobs), testCells(2, blobs)), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 21}, err: errQueueFull},
 		{name: "more copies than the budget has cells left", budget: 30, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/1": 5}},
 		{name: "not if there is enough", budget: 60, cells: slices.Concat(testCells(1, 1), testCells(1, 1)), want: map[string]int{"large/1": 21, "large/2": 21, "small/1": 10, "new/1": 1}},
 		{name: "not for cells that are not needed", budget: 52, cells: testCells(9, blobs), want: start},
@@ -658,7 +660,7 @@ func TestAssemblerMakesRoom(t *testing.T) {
 				require.NoError(t, h.sendColumns("large", []uint64{1, 2, 4}, blobs, testCell))
 				h.send("small", testCells(1, 10)...)
 				h.setBudget(tc.budget)
-				_ = h.addCells("new", testRoot, tc.cells)
+				require.ErrorIs(t, h.addCells("new", testRoot, tc.cells), tc.err)
 
 				queued := h.queuedCells()
 				for blob := range blobs {
