@@ -19,19 +19,15 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"math/big"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
@@ -57,20 +53,12 @@ func TestDebugTraceBlockHashReadsOneHeader(t *testing.T) {
 	const head = 40
 	contract := common.HexToAddress("0xc0de")
 	var code hexutil.Bytes
-	for i, number := range []byte{0, head - 1, head} {
+	for i, number := range []byte{0, 0, head - 1, head} {
 		code = append(code, byte(vm.PUSH1), number, byte(vm.BLOCKHASH), byte(vm.PUSH1), byte(32*i), byte(vm.MSTORE))
 	}
-	code = append(code, byte(vm.PUSH1), 96, byte(vm.PUSH1), 0, byte(vm.RETURN))
+	code = append(code, byte(vm.PUSH1), 128, byte(vm.PUSH1), 0, byte(vm.RETURN))
 
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	sender := crypto.PubkeyToAddress(key.PublicKey)
-	m := execmoduletester.New(t, execmoduletester.WithKey(key), execmoduletester.WithGenesisSpec(&types.Genesis{
-		Config: chain.TestChainBerlinConfig,
-		Alloc: types.GenesisAlloc{
-			sender: {Balance: big.NewInt(1e18)},
-		},
-	}))
+	m := execmoduletester.New(t)
 	var txHash common.Hash
 	generated, err := m.GenerateChain(head, func(i int, block *blockgen.BlockGen) {
 		if i != head-1 {
@@ -79,7 +67,7 @@ func TestDebugTraceBlockHashReadsOneHeader(t *testing.T) {
 		tx, err := types.SignTx(&types.LegacyTx{
 			CommonTx: types.CommonTx{To: &contract, GasLimit: 100_000},
 			GasPrice: *uint256.NewInt(1_000_000_000),
-		}, *types.LatestSigner(m.ChainConfig), key)
+		}, *types.LatestSigner(m.ChainConfig), m.Key)
 		require.NoError(t, err)
 		block.AddTx(tx)
 		txHash = tx.Hash()
@@ -91,12 +79,12 @@ func TestDebugTraceBlockHashReadsOneHeader(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		number uint64
-		want   []common.Hash
+		want   [4]common.Hash
 	}{
-		{name: "lowered number", number: 1, want: []common.Hash{genesisHash, {}, {}}},
-		{name: "raised number", number: head + 10, want: []common.Hash{genesisHash, parentHash, {}}},
+		{name: "lowered number", number: 1, want: [4]common.Hash{genesisHash, genesisHash}},
+		{name: "raised number", number: head + 10, want: [4]common.Hash{genesisHash, genesisHash, parentHash}},
 	} {
-		want := common.Bytes2Hex(bytes.Join([][]byte{tc.want[0][:], tc.want[1][:], tc.want[2][:]}, nil))
+		want := common.Bytes2Hex(bytes.Join([][]byte{tc.want[0][:], tc.want[1][:], tc.want[2][:], tc.want[3][:]}, nil))
 		config := &tracersConfig.TraceConfig{
 			BlockOverrides: &ethapi.BlockOverrides{Number: newBig(tc.number)},
 			StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &code}},
@@ -105,12 +93,8 @@ func TestDebugTraceBlockHashReadsOneHeader(t *testing.T) {
 			api := newDebugApiForTest(m)
 			reader := &headerByNumberCounter{FullBlockReader: api._blockReader}
 			api._blockReader = reader
-			var buf bytes.Buffer
-			stream := jsonstream.New(&buf)
-			require.NoError(t, run(api, stream))
-			require.NoError(t, stream.Flush())
-			require.NoError(t, json.Unmarshal(buf.Bytes(), result), buf.String())
-			require.Equal(t, 1, reader.reads, "headers read for one BLOCKHASH of a distant block")
+			readGasTrace(t, result, func(stream *jsonstream.Stream) error { return run(api, stream) })
+			require.Equal(t, 1, reader.reads, "headers read for two BLOCKHASH calls on one distant block")
 		}
 		t.Run("transaction/"+tc.name, func(t *testing.T) {
 			var got ethapi.ExecutionResult
@@ -118,6 +102,21 @@ func TestDebugTraceBlockHashReadsOneHeader(t *testing.T) {
 				return api.TraceTransaction(t.Context(), txHash, config, stream)
 			}, &got)
 			require.Equal(t, want, common.Bytes2Hex(common.FromHex(got.ReturnValue)))
+		})
+		t.Run("missing header/"+tc.name, func(t *testing.T) {
+			api := newDebugApiForTest(m)
+			api._blockReader = missingHeaderBlockReader{FullBlockReader: api._blockReader}
+			var got struct {
+				Failed     bool
+				StructLogs []struct{ Op, Error string }
+			}
+			readGasTrace(t, &got, func(stream *jsonstream.Stream) error {
+				return api.TraceTransaction(t.Context(), txHash, config, stream)
+			})
+			require.True(t, got.Failed)
+			last := got.StructLogs[len(got.StructLogs)-1]
+			require.Equal(t, "BLOCKHASH", last.Op)
+			require.Contains(t, last.Error, "not found")
 		})
 		t.Run("block/"+tc.name, func(t *testing.T) {
 			var got []struct{ Result ethapi.ExecutionResult }
