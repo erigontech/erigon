@@ -75,6 +75,11 @@ var izarRewardsOrbitPostBalances = []uint64{
 	32000000090, 32000000091, 32000000092, 32000000093, 32000000094, 32000000095,
 }
 
+var (
+	izarRewardsCore  = []uint64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22}
+	izarRewardsOrbit = []uint64{10, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}
+)
+
 const izarRewardsAttestation = "0x900000003f010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000090000000000000000000000000000000000000000000000000000000000000000000000000000009100000001000000000000000f"
 
 func izarRewardsState(t *testing.T) *state.CachingBeaconState {
@@ -151,9 +156,7 @@ func TestProcessRewardsAndPenaltiesIzarAllCoreMatchesPython(t *testing.T) {
 func TestProcessRewardsAndPenaltiesIzarOrbitMatchesPython(t *testing.T) {
 	s := izarRewardsState(t)
 	prevEpoch := state.PreviousEpoch(s)
-	core := []uint64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22}
-	orbit := []uint64{10, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}
-	setIzarAttestingSet(s, prevEpoch, core, orbit, 37)
+	setIzarAttestingSet(s, prevEpoch, izarRewardsCore, izarRewardsOrbit, 37)
 
 	eligible := state.EligibleValidatorsIndicies(s)
 	participation, err := statechange.GetPreviousEpochUnslashedIndiciesSet(s)
@@ -172,9 +175,7 @@ func TestProcessRewardsAndPenaltiesIzarOrbitMatchesPython(t *testing.T) {
 func TestProcessRewardsAndPenaltiesIzarExcludesOutsideFlags(t *testing.T) {
 	s := izarRewardsState(t)
 	prevEpoch := state.PreviousEpoch(s)
-	core := []uint64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22}
-	orbit := []uint64{10, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}
-	setIzarAttestingSet(s, prevEpoch, core, orbit, 37)
+	setIzarAttestingSet(s, prevEpoch, izarRewardsCore, izarRewardsOrbit, 37)
 
 	eligible := state.EligibleValidatorsIndicies(s)
 	require.NotContains(t, eligible, uint64(36))
@@ -203,9 +204,7 @@ func TestGetPreviousEpochUnslashedIndiciesSetIzarMissingSet(t *testing.T) {
 func TestProcessEpochIzarAttestingMemberActivityIsIgnored(t *testing.T) {
 	run := func(lateMembers ...int) (balances, scores []uint64) {
 		s := izarRewardsState(t)
-		core := []uint64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22}
-		orbit := []uint64{10, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}
-		setIzarAttestingSet(s, state.PreviousEpoch(s), core, orbit, 37)
+		setIzarAttestingSet(s, state.PreviousEpoch(s), izarRewardsCore, izarRewardsOrbit, 37)
 		for _, index := range lateMembers {
 			require.NoError(t, s.SetActivationEpochForValidatorAtIndex(index, state.Epoch(s)))
 		}

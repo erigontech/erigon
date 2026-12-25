@@ -26,7 +26,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/abstract"
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
@@ -82,12 +81,9 @@ var eth1DataResetTest = NewEpochProcessing(func(s abstract.BeaconState) error {
 var historicalRootsUpdateTest = NewEpochProcessing(statechange.ProcessHistoricalRootsUpdate)
 
 var inactivityUpdateTest = NewEpochProcessing(func(s abstract.BeaconState) error {
-	var unslashedIndiciesSet [][]bool
-	if s.Version() >= clparams.AltairVersion {
-		var err error
-		if unslashedIndiciesSet, err = statechange.GetPreviousEpochUnslashedIndiciesSet(s); err != nil {
-			return err
-		}
+	unslashedIndiciesSet, err := statechange.GetPreviousEpochUnslashedIndiciesSet(s)
+	if err != nil {
+		return err
 	}
 	return statechange.ProcessInactivityScores(s, state.EligibleValidatorsIndicies(s), unslashedIndiciesSet)
 })
@@ -106,12 +102,9 @@ var randaoMixesTest = NewEpochProcessing(statechange.ProcessRandaoMixesReset)
 var registryUpdatesTest = NewEpochProcessing(statechange.ProcessRegistryUpdates)
 
 var rewardsAndPenaltiesTest = NewEpochProcessing(func(s abstract.BeaconState) error {
-	var unslashedIndiciesSet [][]bool
-	if s.Version() >= clparams.AltairVersion {
-		var err error
-		if unslashedIndiciesSet, err = statechange.GetPreviousEpochUnslashedIndiciesSet(s); err != nil {
-			return err
-		}
+	unslashedIndiciesSet, err := statechange.GetPreviousEpochUnslashedIndiciesSet(s)
+	if err != nil {
+		return err
 	}
 	return statechange.ProcessRewardsAndPenalties(s, state.EligibleValidatorsIndicies(s), unslashedIndiciesSet)
 })
