@@ -21,8 +21,8 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
@@ -35,8 +35,8 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dir"
-	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -47,44 +47,47 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
-const testBlockSalt uint32 = 1
+const nonZeroSalt uint32 = 0xfa3083c6
 
-func writeBlockSalt(t *testing.T, snapDir string) {
-	t.Helper()
-	require.NoError(t, os.WriteFile(filepath.Join(snapDir, "salt-blocks.txt"), binary.BigEndian.AppendUint32(nil, testBlockSalt), 0o644))
+type caplinIndexBuild struct {
+	idxs           string
+	build          func() error
+	rebuild        func() error
+	requireRecords func(t *testing.T)
 }
 
-func saltedDirs(t *testing.T) datadir.Dirs {
-	t.Helper()
-	dirs := datadir.New(t.TempDir())
-	writeBlockSalt(t, dirs.Snap)
-	return dirs
+func newTestCaplinSnapshots(cfg *clparams.BeaconChainConfig, dirs datadir.Dirs) *freezeblocks.CaplinSnapshots {
+	return freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, cfg, dirs, log.New())
 }
 
-func requireIndexSalt(t *testing.T, pattern string) {
+func openTestCaplinSnapshots(t *testing.T, cfg *clparams.BeaconChainConfig, dirs datadir.Dirs) *freezeblocks.CaplinSnapshots {
 	t.Helper()
-	files, err := filepath.Glob(pattern)
-	require.NoError(t, err)
-	require.NotEmpty(t, files, pattern)
-	for _, file := range files {
-		idx, err := recsplit.OpenIndex(file)
-		require.NoError(t, err)
-		salt := idx.Salt()
-		idx.Close()
-		require.Equal(t, testBlockSalt, salt, filepath.Base(file))
+	sn := newTestCaplinSnapshots(cfg, dirs)
+	require.NoError(t, sn.OpenFolder())
+	return sn
+}
+
+func rebuildBlockAndBlobIndexes(t *testing.T, cfg *clparams.BeaconChainConfig, dirs datadir.Dirs) func() error {
+	return func() error {
+		sn := newTestCaplinSnapshots(cfg, dirs)
+		defer sn.Close()
+		return sn.BuildMissingIndices(t.Context(), log.New())
 	}
 }
 
-func blocksDB(t *testing.T, from, to uint64) kv.RwDB {
+func blockIndexBuild(t *testing.T, dirs datadir.Dirs, to uint64, merge bool) caplinIndexBuild {
 	t.Helper()
+	cfg := &clparams.MainnetBeaconConfig
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	bodies := map[uint64][]byte{}
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		var prevRoot common.Hash
-		for slot := from; slot <= to; slot += 500 {
+		for slot := uint64(0); slot <= to; slot += 500 {
 			var root common.Hash
 			binary.BigEndian.PutUint64(root[:], slot+1)
 			if err := beacon_indicies.MarkRootCanonical(tx, slot, root); err != nil {
@@ -93,77 +96,49 @@ func blocksDB(t *testing.T, from, to uint64) kv.RwDB {
 			if err := beacon_indicies.WriteParentBlockRoot(tx, root, prevRoot); err != nil {
 				return err
 			}
-			if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root), root[:]); err != nil {
+			bodies[slot] = bytes.Clone(root[:])
+			if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root), bodies[slot]); err != nil {
 				return err
 			}
 			prevRoot = root
 		}
 		return beacon_indicies.WriteHighestFinalized(tx, to+safetyMargin)
 	}))
-	return db
-}
-
-func requireFailsBeforeWriting(t *testing.T, step func() error, outputs ...string) {
-	t.Helper()
-	names := func(path string) (out []string) {
-		entries, err := os.ReadDir(path)
-		require.NoError(t, err)
-		for _, entry := range entries {
-			out = append(out, entry.Name())
-		}
-		return out
-	}
-	untouched := time.Unix(1, 0)
-	before := make([][]string, len(outputs))
-	for i, path := range outputs {
-		require.NoError(t, os.Chtimes(path, untouched, untouched))
-		before[i] = names(path)
-	}
-
-	require.ErrorContains(t, step(), "salt not found")
-
-	for i, path := range outputs {
-		require.Equal(t, before[i], names(path), "files in %s", path)
-		info, err := os.Stat(path)
-		require.NoError(t, err)
-		require.Equal(t, untouched.UnixNano(), info.ModTime().UnixNano(), "wrote into %s", path)
+	sn := openTestCaplinSnapshots(t, cfg, dirs)
+	a := NewAntiquary(t.Context(), nil, nil, nil, cfg, dirs, nil, db, nil, sn, nil, nil, log.New(), false, true, false, true, nil)
+	return caplinIndexBuild{
+		idxs: filepath.Join(dirs.Snap, "*-beaconblocks.idx"),
+		build: func() error {
+			defer sn.Close()
+			if err := a.antiquate(); err != nil || !merge {
+				return err
+			}
+			return a.mergeBlocks()
+		},
+		rebuild: rebuildBlockAndBlobIndexes(t, cfg, dirs),
+		requireRecords: func(t *testing.T) {
+			sn := openTestCaplinSnapshots(t, cfg, dirs)
+			defer sn.Close()
+			view := sn.View()
+			defer view.Close()
+			for slot := range to {
+				segment, ok := view.BeaconBlocksSegment(slot)
+				require.True(t, ok, "slot %d", slot)
+				got, err := segment.Get(slot)
+				require.NoError(t, err, "slot %d", slot)
+				require.True(t, bytes.Equal(bodies[slot], got), "slot %d: got %x, want %x", slot, got, bodies[slot])
+			}
+		},
 	}
 }
 
-type freezeStep struct {
-	snapDir string
-	run     func() error
-	outputs []string
-	idxs    string
-}
-
-func blockFreezeStep(t *testing.T, db kv.RwDB) freezeStep {
-	t.Helper()
-	logger := log.New()
-	dirs := datadir.New(t.TempDir())
-	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, logger)
-	t.Cleanup(sn.Close)
-	require.NoError(t, sn.OpenFolder())
-	a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, nil, sn, nil, nil, logger, false, true, false, true, nil)
-	return freezeStep{
-		snapDir: dirs.Snap,
-		run:     a.antiquate,
-		outputs: []string{dirs.Snap, dirs.Tmp},
-		idxs:    filepath.Join(dirs.Snap, "*-beaconblocks.idx"),
-	}
-}
-
-func blobFreezeStep(t *testing.T) freezeStep {
+func blobIndexBuild(t *testing.T, dirs datadir.Dirs) caplinIndexBuild {
 	t.Helper()
 	const slot = uint64(7)
-	logger := log.New()
-	dirs := datadir.New(t.TempDir())
-	writeStateFixture(t, dirs.Snap, "beaconblocks", 0, snaptype.CaplinMergeLimit, logger)
+	writeStateFixture(t, dirs.Snap, "beaconblocks", 0, snaptype.CaplinMergeLimit, log.New())
 	cfg := clparams.MainnetBeaconConfig
 	cfg.DenebForkEpoch = 0
-	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, logger)
-	t.Cleanup(sn.Close)
-	require.NoError(t, sn.OpenFolder())
+	sn := openTestCaplinSnapshots(t, &cfg, dirs)
 
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	root := common.Hash{byte(slot)}
@@ -176,116 +151,210 @@ func blobFreezeStep(t *testing.T) freezeStep {
 	reader := tests.NewMockBlockReader()
 	reader.U[slot] = block
 
-	storage := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
-	require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{{
+	sidecar := &cltypes.BlobSidecar{
 		SignedBlockHeader:        &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot}},
 		CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
-	}}))
+	}
+	storage := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
+	require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar}))
 
-	a := NewAntiquary(t.Context(), storage, nil, nil, &cfg, dirs, nil, db, nil, sn, reader, nil, logger, false, false, true, true, nil)
-	return freezeStep{
-		snapDir: dirs.Snap,
-		run:     a.antiquateBlobs,
-		outputs: []string{dirs.Snap, dirs.Tmp},
-		idxs:    filepath.Join(dirs.Snap, "*-blocksidecars.idx"),
+	a := NewAntiquary(t.Context(), storage, nil, nil, &cfg, dirs, nil, db, nil, sn, reader, nil, log.New(), false, false, true, true, nil)
+	return caplinIndexBuild{
+		idxs: filepath.Join(dirs.Snap, "*-blocksidecars.idx"),
+		build: func() error {
+			defer sn.Close()
+			return a.antiquateBlobs()
+		},
+		rebuild: rebuildBlockAndBlobIndexes(t, &cfg, dirs),
+		requireRecords: func(t *testing.T) {
+			sn := openTestCaplinSnapshots(t, &cfg, dirs)
+			defer sn.Close()
+			want, err := sidecar.EncodeSSZ(nil)
+			require.NoError(t, err)
+			for i := range uint64(snaptype.CaplinMergeLimit) {
+				got, err := sn.ReadBlobSidecars(i)
+				require.NoError(t, err, "slot %d", i)
+				if i != slot {
+					require.Empty(t, got, "slot %d", i)
+					continue
+				}
+				require.Len(t, got, 1)
+				encoded, err := got[0].EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, want, encoded)
+			}
+		},
 	}
 }
 
-func stateFreezeStep(t *testing.T) freezeStep {
+func stateIndexBuild(t *testing.T, dirs datadir.Dirs) caplinIndexBuild {
 	t.Helper()
-	logger := log.New()
-	dirs := datadir.New(t.TempDir())
-	stateSn := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, snapshotsync.SnapshotTypes{
+	value := func(slot uint64) []byte { return binary.BigEndian.AppendUint64(nil, slot) }
+	types := snapshotsync.SnapshotTypes{
 		KeyValueGetters: map[string]snapshotsync.KeyValueGetter{
-			kv.PendingDepositsDump: func(uint64) ([]byte, []byte, error) { return nil, []byte{1}, nil },
+			kv.PendingDepositsDump: func(slot uint64) ([]byte, []byte, error) { return nil, value(slot), nil },
 		},
 		Compression: map[string]bool{},
-	}, logger)
-	t.Cleanup(stateSn.Close)
-	require.NoError(t, stateSn.OpenFolder())
-	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, logger)
+	}
+	open := func() *snapshotsync.CaplinStateSnapshots {
+		s := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, log.New())
+		require.NoError(t, s.OpenFolder())
+		return s
+	}
+	cfg := &clparams.MainnetBeaconConfig
+	stateSn := open()
+	sn := newTestCaplinSnapshots(cfg, dirs)
 	t.Cleanup(sn.Close)
-
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, db, stateSn, sn, nil, nil, logger, true, true, false, true, nil)
-	a.currentState = state.New(&clparams.MainnetBeaconConfig)
+	a := NewAntiquary(t.Context(), nil, nil, nil, cfg, dirs, nil, db, stateSn, sn, nil, nil, log.New(), true, true, false, true, nil)
+	a.currentState = state.New(cfg)
 	require.NoError(t, a.currentState.SetSlot(safetyMargin+10*snaptype.CaplinMergeLimit))
-	return freezeStep{
-		snapDir: dirs.Snap,
-		run: func() error {
+	return caplinIndexBuild{
+		idxs: filepath.Join(dirs.SnapCaplin, "*.idx"),
+		build: func() error {
+			defer stateSn.Close()
 			_, err := a.dumpCaplinStateIfDue(t.Context())
 			return err
 		},
-		outputs: []string{dirs.SnapCaplin, dirs.Tmp},
-		idxs:    filepath.Join(dirs.SnapCaplin, "*.idx"),
+		rebuild: func() error {
+			s := open()
+			defer s.Close()
+			return s.BuildMissingIndices(t.Context(), log.New())
+		},
+		requireRecords: func(t *testing.T) {
+			s := open()
+			defer s.Close()
+			for slot := range uint64(5 * snaptype.CaplinMergeLimit) {
+				got, err := s.Get(kv.PendingDepositsDump, slot)
+				require.NoError(t, err, "slot %d", slot)
+				require.True(t, bytes.Equal(value(slot), got), "slot %d: got %x", slot, got)
+			}
+		},
 	}
 }
 
-var freezeSteps = []struct {
+var caplinIndexBuilds = []struct {
 	name  string
-	setup func(t *testing.T) freezeStep
+	setup func(t *testing.T, dirs datadir.Dirs) caplinIndexBuild
 }{
-	{"blocks", func(t *testing.T) freezeStep { return blockFreezeStep(t, blocksDB(t, 0, snaptype.CaplinMergeLimit)) }},
-	{"blobs", blobFreezeStep},
-	{"state", stateFreezeStep},
+	{"block dump", func(t *testing.T, dirs datadir.Dirs) caplinIndexBuild {
+		return blockIndexBuild(t, dirs, snaptype.CaplinMergeLimit, false)
+	}},
+	{"blob sidecar dump", blobIndexBuild},
+	{"state dump", stateIndexBuild},
+	{"block merge", func(t *testing.T, dirs datadir.Dirs) caplinIndexBuild {
+		return blockIndexBuild(t, dirs, snaptype.Erigon2MergeLimit, true)
+	}},
 }
 
-func TestFreezeIndexesWithTheBlockSalt(t *testing.T) {
-	for _, tc := range freezeSteps {
+func soleIndex(t *testing.T, pattern string) (string, []byte) {
+	t.Helper()
+	files, err := filepath.Glob(pattern)
+	require.NoError(t, err)
+	require.Len(t, files, 1, pattern)
+	data, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+	return files[0], data
+}
+
+func requireStoredSalt(t *testing.T, path string, want uint32) {
+	t.Helper()
+	idx, err := recsplit.OpenIndex(path)
+	require.NoError(t, err)
+	defer idx.Close()
+	require.Equal(t, want, idx.Salt(), filepath.Base(path))
+}
+
+func requireKeyLookups(t *testing.T, path string) {
+	t.Helper()
+	idx, err := recsplit.OpenIndex(path)
+	require.NoError(t, err)
+	defer idx.Close()
+	reader := recsplit.NewIndexReader(idx)
+	for i := range idx.KeyCount() {
+		got, ok := reader.Lookup(binary.AppendUvarint(nil, i))
+		require.True(t, ok, "key %d", i)
+		require.Equal(t, i, got, "key %d", i)
+	}
+}
+
+func writeCaplinIndex(t *testing.T, dirs datadir.Dirs, idxPath string, salt uint32) {
+	t.Helper()
+	name := strings.TrimSuffix(filepath.Base(idxPath), ".idx")
+	segName := strings.Replace(name, "blocksidecars", "blobsidecars", 1) + ".seg"
+	info, _, ok := snaptype.ParseFileName(filepath.Dir(idxPath), segName)
+	require.True(t, ok, segName)
+	cfg := recsplit.RecSplitArgs{
+		Enums:      true,
+		BucketSize: recsplit.DefaultBucketSize,
+		LeafSize:   recsplit.DefaultLeafSize,
+		TmpDir:     dirs.Tmp,
+		Salt:       &salt,
+		BaseDataID: info.From,
+	}
+	add := func(idx *recsplit.RecSplit, i, offset uint64, _ []byte) error {
+		return idx.AddKey(binary.AppendUvarint(nil, i), offset)
+	}
+	if filepath.Dir(idxPath) == dirs.SnapCaplin {
+		require.NoError(t, snaptype.BuildIndexWithSnapName(t.Context(), info, cfg, log.LvlDebug, &background.Progress{}, add, log.New()))
+		return
+	}
+	versions := version.Versions{Current: info.Version, MinSupported: info.Version}
+	require.NoError(t, snaptype.BuildIndex(t.Context(), info, versions, cfg, log.LvlDebug, &background.Progress{}, add, log.New()))
+}
+
+func writeBlockSalt(t *testing.T, snapDir string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(snapDir, "salt-blocks.txt"), binary.BigEndian.AppendUint32(nil, nonZeroSalt), 0o644))
+}
+
+func TestNodeCaplinIndexBuildsUseSaltZero(t *testing.T) {
+	for _, tc := range caplinIndexBuilds {
 		t.Run(tc.name, func(t *testing.T) {
-			step := tc.setup(t)
-			writeBlockSalt(t, step.snapDir)
-			require.NoError(t, step.run())
-			requireIndexSalt(t, step.idxs)
+			var withoutSaltFile []byte
+			for _, saltFile := range []bool{false, true} {
+				dirs := datadir.New(t.TempDir())
+				if saltFile {
+					writeBlockSalt(t, dirs.Snap)
+				}
+				b := tc.setup(t, dirs)
+				require.NoError(t, b.build())
+				path, built := soleIndex(t, b.idxs)
+				requireStoredSalt(t, path, 0)
+				b.requireRecords(t)
+
+				require.NoError(t, dir.RemoveFile(path))
+				require.NoError(t, b.rebuild())
+				_, rebuilt := soleIndex(t, b.idxs)
+				require.True(t, bytes.Equal(built, rebuilt), "%s: BuildMissingIndices wrote other bytes", filepath.Base(path))
+				b.requireRecords(t)
+
+				if saltFile {
+					require.True(t, bytes.Equal(withoutSaltFile, built), "%s: salt-blocks.txt changed the index bytes", filepath.Base(path))
+				}
+				withoutSaltFile = built
+			}
 		})
 	}
 }
 
-func TestFreezeWaitsForTheBlockSaltFile(t *testing.T) {
-	for _, tc := range freezeSteps {
+func TestCaplinIndexWithAnotherSaltStaysReadable(t *testing.T) {
+	for _, tc := range caplinIndexBuilds {
 		t.Run(tc.name, func(t *testing.T) {
-			step := tc.setup(t)
-			requireFailsBeforeWriting(t, step.run, step.outputs...)
+			dirs := datadir.New(t.TempDir())
+			b := tc.setup(t, dirs)
+			require.NoError(t, b.build())
+			path, built := soleIndex(t, b.idxs)
 
-			writeBlockSalt(t, step.snapDir)
-			require.NoError(t, step.run())
-			requireIndexSalt(t, step.idxs)
+			writeCaplinIndex(t, dirs, path, 0)
+			_, copied := soleIndex(t, b.idxs)
+			require.True(t, bytes.Equal(built, copied), "%s: the test writer differs from the node build", filepath.Base(path))
+
+			writeCaplinIndex(t, dirs, path, nonZeroSalt)
+			require.NoError(t, b.rebuild())
+			requireStoredSalt(t, path, nonZeroSalt)
+			b.requireRecords(t)
+			requireKeyLookups(t, path)
 		})
 	}
-}
-
-func TestMergeBlocksIndexesWithTheBlockSalt(t *testing.T) {
-	a, _ := antiquaryWithBlockSegments(t, 0, snaptype.Erigon2MergeLimit)
-	require.NoError(t, a.mergeBlocks())
-	requireIndexSalt(t, filepath.Join(a.dirs.Snap, "*-beaconblocks.idx"))
-}
-
-func TestMergeBlocksWaitsForTheBlockSaltFile(t *testing.T) {
-	a, _ := antiquaryWithBlockSegments(t, 0, snaptype.Erigon2MergeLimit)
-	require.NoError(t, dir.RemoveFile(filepath.Join(a.dirs.Snap, "salt-blocks.txt")))
-	requireFailsBeforeWriting(t, a.mergeBlocks, a.dirs.Snap, a.dirs.Tmp)
-
-	writeBlockSalt(t, a.dirs.Snap)
-	require.NoError(t, a.mergeBlocks())
-	requireIndexSalt(t, filepath.Join(a.dirs.Snap, "*-beaconblocks.idx"))
-}
-
-func TestBlockFreezeAndBlockDumpWriteEqualIndexes(t *testing.T) {
-	db := blocksDB(t, 0, snaptype.CaplinMergeLimit)
-
-	dumped := saltedDirs(t)
-	salt, err := snaptype.GetIndexSalt(dumped.Snap, log.New())
-	require.NoError(t, err)
-	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, 0, snaptype.CaplinMergeLimit, salt, dumped, estimate.CompressSnapshot.Workers(), log.LvlDebug, log.New()))
-
-	frozen := blockFreezeStep(t, db)
-	writeBlockSalt(t, frozen.snapDir)
-	require.NoError(t, frozen.run())
-
-	name := snaptype.IdxFileName(snaptype.CaplinIndexes.BeaconBlockSlot.Version.Current, 0, snaptype.CaplinMergeLimit, snaptype.CaplinIndexes.BeaconBlockSlot.Name)
-	want, err := os.ReadFile(filepath.Join(dumped.Snap, name))
-	require.NoError(t, err)
-	got, err := os.ReadFile(filepath.Join(frozen.snapDir, name))
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(want, got), "%s: the node freeze differs from the dump", name)
 }

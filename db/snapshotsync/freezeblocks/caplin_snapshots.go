@@ -56,6 +56,10 @@ var sidecarSSZSize = (&cltypes.BlobSidecar{}).EncodingSizeSSZ()
 type CaplinSnapshots struct {
 	snapshotsync.BaseRoSnapshots
 
+	// salt-blocks.txt is the EL blocks salt; caplin has no salt file of its own, so its
+	// indexes stay on 0 as they always have been.
+	Salt uint32
+
 	tmpdir string
 	logger log.Logger
 	// chain cfg

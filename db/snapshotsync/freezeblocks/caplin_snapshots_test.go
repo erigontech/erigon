@@ -371,7 +371,6 @@ func writeCaplinSegment(t *testing.T, dirs datadir.Dirs, sType snaptype.Type, fr
 
 func writeCaplinSegmentVersion(t *testing.T, dirs datadir.Dirs, sType snaptype.Type, from, to uint64, v version.Version, withIndex bool, word func(slot uint64) []byte) {
 	t.Helper()
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-blocks.txt"), []byte{0, 0, 0, 1}, 0o644))
 	segName := sType.FileName(v, from, to)
 	f, _, ok := snaptype.ParseFileName(dirs.Snap, segName)
 	require.True(t, ok)

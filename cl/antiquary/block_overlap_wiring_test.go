@@ -89,7 +89,7 @@ func TestLoopRemovesCoveredBlockSegmentsAtStartup(t *testing.T) {
 func TestMergeBlocksMergesDumpedSegmentsIntoTheNextTier(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
 	logger := log.New()
-	dirs := saltedDirs(t)
+	dirs := datadir.New(t.TempDir())
 	var blobSegs []string
 	for from := uint64(0); from < tier; from += snaptype.CaplinMergeLimit {
 		f, _, ok := snaptype.ParseFileName(dirs.Snap, snaptype.BlobSidecars.FileName(version.ZeroVersion, from, from+snaptype.CaplinMergeLimit))
@@ -103,7 +103,25 @@ func TestMergeBlocksMergesDumpedSegmentsIntoTheNextTier(t *testing.T) {
 		blobSegs = append(blobSegs, f.Path)
 	}
 
-	db := blocksDB(t, 0, tier)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		var prevRoot common.Hash
+		for slot := uint64(0); slot <= tier; slot += 500 {
+			var root common.Hash
+			binary.BigEndian.PutUint64(root[:], slot+1)
+			if err := beacon_indicies.MarkRootCanonical(tx, slot, root); err != nil {
+				return err
+			}
+			if err := beacon_indicies.WriteParentBlockRoot(tx, root, prevRoot); err != nil {
+				return err
+			}
+			if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root), root[:]); err != nil {
+				return err
+			}
+			prevRoot = root
+		}
+		return beacon_indicies.WriteHighestFinalized(tx, tier+safetyMargin)
+	}))
 
 	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, logger)
 	t.Cleanup(sn.Close)
@@ -139,7 +157,7 @@ func TestMergeBlocksMergesDumpedSegmentsIntoTheNextTier(t *testing.T) {
 func antiquaryWithBlockSegments(t *testing.T, from, to uint64) (*Antiquary, *recordingDownloader) {
 	t.Helper()
 	logger := log.New()
-	dirs := saltedDirs(t)
+	dirs := datadir.New(t.TempDir())
 	for ; from < to; from += snaptype.CaplinMergeLimit {
 		writeStateFixture(t, dirs.Snap, "beaconblocks", from, from+snaptype.CaplinMergeLimit, logger)
 	}
@@ -268,13 +286,31 @@ func TestAntiquateFillsAHoleWithoutRewritingTheSegmentAboveIt(t *testing.T) {
 	var logs bytes.Buffer
 	logger := log.New()
 	logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
-	dirs := saltedDirs(t)
+	dirs := datadir.New(t.TempDir())
 	writeStateFixture(t, dirs.Snap, "beaconblocks", 0, limit, logger)
 	above := writeStateFixture(t, dirs.Snap, "beaconblocks", 2*limit, 3*limit, logger)
 	before, err := os.Stat(above)
 	require.NoError(t, err)
 
-	db := blocksDB(t, limit, 3*limit)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		var prevRoot common.Hash
+		for slot := uint64(limit); slot <= 3*limit; slot += 500 {
+			var root common.Hash
+			binary.BigEndian.PutUint64(root[:], slot+1)
+			if err := beacon_indicies.MarkRootCanonical(tx, slot, root); err != nil {
+				return err
+			}
+			if err := beacon_indicies.WriteParentBlockRoot(tx, root, prevRoot); err != nil {
+				return err
+			}
+			if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root), root[:]); err != nil {
+				return err
+			}
+			prevRoot = root
+		}
+		return beacon_indicies.WriteHighestFinalized(tx, 3*limit+safetyMargin)
+	}))
 	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, logger)
 	t.Cleanup(sn.Close)
 	require.NoError(t, sn.OpenFolder())
@@ -297,7 +333,7 @@ func TestAntiquateWaitsUntilForkChoiceMarksTheRangeTail(t *testing.T) {
 			var logs bytes.Buffer
 			logger := log.New()
 			logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
-			dirs := saltedDirs(t)
+			dirs := datadir.New(t.TempDir())
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 			var slots []uint64
 			for slot := uint64(0); slot < head; slot += 500 {

@@ -17,7 +17,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/csv"
 	"errors"
@@ -41,7 +40,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
@@ -49,11 +47,9 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
-	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
-	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
@@ -341,7 +337,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 	type commandCase struct {
 		name          string
 		wantErr       bool
-		needSalt      bool
 		needBeaconSeg bool
 		needBlobSeg   bool
 		needStateSeg  bool
@@ -355,8 +350,7 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 
 	cases := []commandCase{
 		{
-			name:     "DumpSnapshots",
-			needSalt: true,
+			name: "DumpSnapshots",
 			run: func(t *testing.T, ctx context.Context, dirs datadir.Dirs) error {
 				cmd := &DumpSnapshots{
 					chainCfg:     chainCfg{Chain: networkname.Mainnet},
@@ -432,7 +426,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 		},
 		{
 			name:          "DumpBlobsSnapshots",
-			needSalt:      true,
 			needBeaconSeg: true,
 			run: func(t *testing.T, ctx context.Context, dirs datadir.Dirs) error {
 				cmd := &DumpBlobsSnapshots{
@@ -480,7 +473,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 		},
 		{
 			name:         "DumpStateSnapshots",
-			needSalt:     true,
 			needStateSeg: true,
 			run: func(t *testing.T, ctx context.Context, dirs datadir.Dirs) error {
 				cmd := &DumpStateSnapshots{
@@ -499,10 +491,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 			defer cancel()
 
 			dirs := datadir.New(t.TempDir())
-			if tc.needSalt {
-				_, err := snaptype.LoadSalt(dirs.Snap, true, log.New())
-				require.NoError(t, err)
-			}
 			if tc.needBeaconSeg {
 				writeCapcliSnapshotSegment(t, dirs, snaptype.BeaconBlocks, 0, snaptype.CaplinMergeLimit, dummyWord)
 			}
@@ -542,105 +530,6 @@ func TestCommandsCloseHandlesBeforeContextCancel(t *testing.T) {
 			}
 			assertDirHandlesClosed(t, dirs.Snap)
 		})
-	}
-}
-
-func TestCaplinDumpCommandsIndexAsTheNodeRebuildDoes(t *testing.T) {
-	newDirs := func(t *testing.T) datadir.Dirs {
-		dirs := datadir.New(t.TempDir())
-		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-blocks.txt"), []byte{0, 0, 0, 1}, 0o644))
-		return dirs
-	}
-	rebuildBlockAndBlobIndexes := func(t *testing.T, dirs datadir.Dirs) error {
-		sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
-		defer sn.Close()
-		return sn.BuildMissingIndices(t.Context(), log.New())
-	}
-	t.Run("DumpSnapshots", func(t *testing.T) {
-		dirs := newDirs(t)
-		func() {
-			db, err := openCaplinDB(t.Context(), dirs.CaplinIndexing, false)
-			require.NoError(t, err)
-			defer db.Close()
-			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				var parent common.Hash
-				for slot := uint64(0); slot < snaptype.CaplinMergeLimit; slot += 1000 {
-					root := common.Hash{byte(slot/1000 + 1)}
-					require.NoError(t, beacon_indicies.MarkRootCanonical(tx, slot, root))
-					require.NoError(t, beacon_indicies.WriteParentBlockRoot(tx, root, parent))
-					require.NoError(t, tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(slot, root), []byte{1}))
-					parent = root
-				}
-				return nil
-			}))
-		}()
-		cmd := &DumpSnapshots{
-			chainCfg:     chainCfg{Chain: networkname.Mainnet},
-			outputFolder: outputFolder{Datadir: dirs.DataDir},
-			To:           snaptype.CaplinMergeLimit,
-		}
-		require.NoError(t, cmd.Run(t.Context()))
-		requireRebuildWritesEqualIndexes(t, filepath.Join(dirs.Snap, "*-beaconblocks.idx"), func() error {
-			return rebuildBlockAndBlobIndexes(t, dirs)
-		})
-	})
-	t.Run("DumpBlobsSnapshots", func(t *testing.T) {
-		dirs := newDirs(t)
-		writeCapcliSnapshotSegment(t, dirs, snaptype.BeaconBlocks, fillTestSlot, fillTestSlot+snaptype.CaplinMergeLimit, func(uint64) []byte { return nil })
-		cmd := &DumpBlobsSnapshots{
-			chainCfg:     chainCfg{Chain: networkname.Mainnet},
-			outputFolder: outputFolder{Datadir: dirs.DataDir},
-			From:         fillTestSlot,
-			To:           fillTestSlot + snaptype.CaplinMergeLimit,
-		}
-		require.NoError(t, cmd.Run(t.Context()))
-		requireRebuildWritesEqualIndexes(t, filepath.Join(dirs.Snap, "*-blocksidecars.idx"), func() error {
-			return rebuildBlockAndBlobIndexes(t, dirs)
-		})
-	})
-	t.Run("DumpStateSnapshots", func(t *testing.T) {
-		dirs := newDirs(t)
-		cmd := &DumpStateSnapshots{
-			chainCfg:     chainCfg{Chain: networkname.Mainnet},
-			outputFolder: outputFolder{Datadir: dirs.DataDir},
-			To:           1000,
-			StepSize:     1000,
-		}
-		require.NoError(t, cmd.Run(t.Context()))
-		requireRebuildWritesEqualIndexes(t, filepath.Join(dirs.SnapCaplin, "*.idx"), func() error {
-			sn := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(nil, &clparams.MainnetBeaconConfig), log.New())
-			defer sn.Close()
-			if err := sn.OpenFolder(); err != nil {
-				return err
-			}
-			return sn.BuildMissingIndices(t.Context(), log.New())
-		})
-	})
-}
-
-func requireRebuildWritesEqualIndexes(t *testing.T, pattern string, rebuild func() error) {
-	t.Helper()
-	indexSalt := func(file string) uint32 {
-		idx, err := recsplit.OpenIndex(file)
-		require.NoError(t, err)
-		defer idx.Close()
-		return idx.Salt()
-	}
-	files, err := filepath.Glob(pattern)
-	require.NoError(t, err)
-	require.NotEmpty(t, files, pattern)
-	dumped := make(map[string][]byte, len(files))
-	for _, file := range files {
-		require.Equal(t, uint32(1), indexSalt(file), filepath.Base(file))
-		dumped[file], err = os.ReadFile(file)
-		require.NoError(t, err)
-		require.NoError(t, dir.RemoveFile(file))
-	}
-	require.NoError(t, rebuild())
-	for _, file := range files {
-		rebuilt, err := os.ReadFile(file)
-		require.NoError(t, err)
-		require.True(t, bytes.Equal(dumped[file], rebuilt), "%s: the node rebuild (salt %d) differs from the dump (salt 1)", filepath.Base(file), indexSalt(file))
 	}
 }
 

@@ -46,7 +46,6 @@ func writeCaplinStateFixture(t *testing.T, dir, table string, from, to uint64, l
 
 func writeCaplinStateFixtureVersion(t *testing.T, dir, table string, from, to uint64, v version.Version, logger log.Logger) (segPath, idxPath string) {
 	t.Helper()
-	writeTestBlockSalt(t, filepath.Dir(dir))
 	segName := strings.ReplaceAll(snaptype.BeaconBlocks.FileName(v, from, to), "beaconblocks", table)
 	segPath = filepath.Join(dir, segName)
 
@@ -115,7 +114,6 @@ func openTestCaplinStateSnapshots(t *testing.T, dirs datadir.Dirs, table string,
 		KeyValueGetters: map[string]KeyValueGetter{table: nil},
 		Compression:     map[string]bool{},
 	}
-	writeTestBlockSalt(t, dirs.Snap)
 	s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
 	t.Cleanup(s.Close)
 	require.NoError(t, s.OpenFolder())
@@ -227,24 +225,6 @@ func TestCaplinStateBuildMissingIndicesRebuildsCorruptIndex(t *testing.T) {
 
 	require.NoError(t, s.BuildMissingIndices(t.Context(), logger))
 	require.Equal(t, []Range{{from: 0, to: 50_000}}, s.visibleRangesForType(table))
-}
-
-func TestCaplinStateBuildMissingIndicesReadsTheSaltFromTheSnapshotsFolder(t *testing.T) {
-	logger := log.New()
-	dirs := datadir.New(t.TempDir())
-	table := kv.PendingDepositsDump
-	_, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
-	require.NoError(t, dir2.RemoveFile(idxPath))
-	s := openTestCaplinStateSnapshots(t, dirs, table, logger)
-
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-blocks.txt"), []byte{0, 0, 0, 1}, 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, "salt-blocks.txt"), []byte{0, 0, 0, 2}, 0o600))
-	require.NoError(t, s.BuildMissingIndices(t.Context(), logger))
-
-	idx, err := recsplit.OpenIndex(idxPath)
-	require.NoError(t, err)
-	defer idx.Close()
-	require.Equal(t, uint32(1), idx.Salt())
 }
 
 func TestCaplinStateBuildMissingIndicesWithGlobPath(t *testing.T) {
