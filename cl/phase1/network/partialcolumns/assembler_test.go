@@ -554,6 +554,12 @@ func TestAssemblerDropsCellsOfRejectedSource(t *testing.T) {
 	})
 }
 
+func (h *harness) queuedMessages() int {
+	h.assembler.mu.Lock()
+	defer h.assembler.mu.Unlock()
+	return len(h.blocks[testRoot].queue)
+}
+
 func TestAssemblerDropsCellsAfterFailedCheck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
@@ -565,7 +571,7 @@ func TestAssemblerDropsCellsAfterFailedCheck(t *testing.T) {
 		h.send("conflicting", testCell(2, 0), badCell(1, 0, 1))
 		h.hold <- struct{}{}
 		synctest.Wait()
-		require.Empty(t, h.blocks[testRoot].queue, "the copy that came before the conflicting cell is dropped")
+		require.Zero(t, h.queuedMessages(), "the copy that came before the conflicting cell is dropped")
 
 		h.send("invalid", badCell(3, 0, 1))
 		h.hold <- struct{}{}
@@ -575,7 +581,7 @@ func TestAssemblerDropsCellsAfterFailedCheck(t *testing.T) {
 		h.hold <- struct{}{}
 		synctest.Wait()
 		require.Equal(t, []string{"conflicting/1", "invalid/3"}, h.rejectedSources())
-		require.Empty(t, h.blocks[testRoot].queue, "it does not wait for the next batch")
+		require.Zero(t, h.queuedMessages(), "it does not wait for the next batch")
 		time.Sleep(batchInterval)
 	})
 }
