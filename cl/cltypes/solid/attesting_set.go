@@ -482,6 +482,9 @@ func (a *AttestingSets) UnmarshalJSON(data []byte) error {
 	limit := a.Limit()
 	decoded := make([]*AttestingSet, len(a.sets))
 	for i, rawSet := range rawSets {
+		if string(rawSet) == "null" {
+			return fmt.Errorf("attesting set %d is null", i)
+		}
 		set := NewAttestingSet(0, NewAttestingSetIndices(limit), NewAttestingSetIndices(limit), 0)
 		if err := set.UnmarshalJSON(rawSet); err != nil {
 			return err
