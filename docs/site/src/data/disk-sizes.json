@@ -1,5 +1,5 @@
 {
-  "ci_last_updated": "2026-12-24",
+  "ci_last_updated": "2026-12-25",
   "networks": {
     "chiado": {
       "archive": {
@@ -35,9 +35,9 @@
         "source": "ci"
       },
       "minimal": {
-        "bytes": 183815237086,
-        "display": "183.82 GB",
-        "measured_at": "2026-12-24",
+        "bytes": 184435060350,
+        "display": "184.44 GB",
+        "measured_at": "2026-12-25",
         "source": "ci"
       }
     },
@@ -75,9 +75,9 @@
         "source": "ci"
       },
       "minimal": {
-        "bytes": 473752468716,
-        "display": "473.75 GB",
-        "measured_at": "2026-12-24",
+        "bytes": 475683087240,
+        "display": "475.68 GB",
+        "measured_at": "2026-12-25",
         "source": "ci"
       }
     },
