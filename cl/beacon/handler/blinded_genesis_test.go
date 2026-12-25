@@ -133,7 +133,7 @@ func checkBlindedResponse(t *testing.T, got *cltypes.SignedBlindedBeaconBlock, b
 	}
 }
 
-func TestGetGenesisBlockFromSnapshot(t *testing.T) {
+func TestGetBlockWithZeroExecutionHash(t *testing.T) {
 	db, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
 	minimal := clparams.MainnetBeaconConfig
 	clparams.ApplyMinimalPreset(&minimal)
