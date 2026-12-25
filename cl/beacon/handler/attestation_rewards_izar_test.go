@@ -148,6 +148,7 @@ func TestComputeAttestationsRewardsForIzarMatchesStateTransition(t *testing.T) {
 	require.Equal(t, 3*got.TotalRewards[0].Head, got.TotalRewards[1].Head)
 	require.Equal(t, 3*got.TotalRewards[0].Target, got.TotalRewards[1].Target)
 	require.Equal(t, 3*got.TotalRewards[0].Source, got.TotalRewards[1].Source)
+	require.Equal(t, got.TotalRewards[0].Target, got.TotalRewards[5].Target)
 	// Outside validator (3) earns and loses nothing.
 	require.Equal(t, TotalReward{ValidatorIndex: 3}, got.TotalRewards[3])
 	// Slashed orbit validator (4) is not scaled by orbitCandidateCount / orbitLen.
