@@ -185,7 +185,7 @@ func traceTimeout(serverTimeout time.Duration, clientTimeout *string) (time.Dura
 	}
 	timeout, err := time.ParseDuration(*clientTimeout)
 	if err != nil {
-		return 0, err
+		return 0, &rpc.InvalidParamsError{Message: err.Error()}
 	}
 	return min(timeout, serverTimeout), nil
 }
@@ -200,15 +200,19 @@ func AssembleTracer(
 	stream *jsonstream.Stream,
 	callTimeout time.Duration,
 ) (*tracers.Tracer, bool, context.Context, context.CancelFunc, error) {
-	// Assemble the structured logger or the JavaScript tracer
-	switch {
-	case config != nil && config.Tracer != nil:
-		// Define a meaningful timeout of a single transaction trace
-		timeout, err := traceTimeout(callTimeout, config.Timeout)
-		if err != nil {
+	// Define a meaningful timeout of a single transaction trace
+	timeout := callTimeout
+	var logConfig *logger.LogConfig
+	if config != nil {
+		logConfig = config.LogConfig
+		var err error
+		if timeout, err = traceTimeout(callTimeout, config.Timeout); err != nil {
 			return nil, false, nil, func() {}, err
 		}
+	}
 
+	// Assemble the structured logger or the JavaScript tracer
+	if config != nil && config.Tracer != nil {
 		// Construct the JavaScript tracer to execute with
 		cfg := json.RawMessage("{}")
 		if config.TracerConfig != nil {
@@ -231,16 +235,13 @@ func AssembleTracer(
 		}()
 
 		return tracer, false, deadlineCtx, cancel, nil
-	case config == nil:
-		ctx, cancel := context.WithTimeout(ctx, callTimeout)
-		return logger.NewJsonStreamLogger(nil, ctx, stream).Tracer(), true, ctx, cancel, nil
-	default:
-		if config.LogConfig != nil && config.LogConfig.Limit < 0 {
-			return nil, false, nil, func() {}, &rpc.InvalidParamsError{Message: "limit must not be negative"}
-		}
-		ctx, cancel := context.WithTimeout(ctx, callTimeout)
-		return logger.NewJsonStreamLogger(config.LogConfig, ctx, stream).Tracer(), true, ctx, cancel, nil
 	}
+
+	if logConfig != nil && logConfig.Limit < 0 {
+		return nil, false, nil, func() {}, &rpc.InvalidParamsError{Message: "limit must not be negative"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	return logger.NewJsonStreamLogger(logConfig, ctx, stream).Tracer(), true, ctx, cancel, nil
 }
 
 // ExecuteTraceTx runs the transaction under the tracer AssembleTracer built, until ctx, the context it returned, ends.

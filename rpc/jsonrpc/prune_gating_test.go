@@ -297,6 +297,9 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	{"debug_getRawBlock", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.debug.GetRawBlock(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 	}},
+	{"debug_getRawTransactions", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		return apis.debug.GetRawTransactions(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
+	}},
 	{"debug_getRawTransaction", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.debug.GetRawTransaction(ctx, ref.txHash)
 	}},
