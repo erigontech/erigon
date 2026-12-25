@@ -106,7 +106,8 @@ func TestProcessRewardsAndPenaltiesIzarEmptyPrevSet(t *testing.T) {
 		before[i] = bal
 	}
 	eligible := state.EligibleValidatorsIndicies(s)
-	participation := statechange.GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
+	participation, err := statechange.GetPreviousEpochUnslashedIndiciesSet(s)
+	require.NoError(t, err)
 
 	require.NoError(t, statechange.ProcessRewardsAndPenalties(s, eligible, participation))
 
@@ -134,7 +135,8 @@ func TestProcessRewardsAndPenaltiesIzarAllCoreMatchesPython(t *testing.T) {
 	setIzarAttestingSet(s, prevEpoch, core, nil, 0)
 
 	eligible := state.EligibleValidatorsIndicies(s)
-	participation := statechange.GetUnslashedIndiciesSet(s.BeaconConfig(), prevEpoch, s.ValidatorSet(), s.PreviousEpochParticipation())
+	participation, err := statechange.GetPreviousEpochUnslashedIndiciesSet(s)
+	require.NoError(t, err)
 
 	require.NoError(t, statechange.ProcessRewardsAndPenalties(s, eligible, participation))
 
@@ -154,7 +156,8 @@ func TestProcessRewardsAndPenaltiesIzarOrbitMatchesPython(t *testing.T) {
 	setIzarAttestingSet(s, prevEpoch, core, orbit, 37)
 
 	eligible := state.EligibleValidatorsIndicies(s)
-	participation := statechange.GetUnslashedIndiciesSet(s.BeaconConfig(), prevEpoch, s.ValidatorSet(), s.PreviousEpochParticipation())
+	participation, err := statechange.GetPreviousEpochUnslashedIndiciesSet(s)
+	require.NoError(t, err)
 
 	require.NoError(t, statechange.ProcessRewardsAndPenalties(s, eligible, participation))
 
@@ -186,6 +189,15 @@ func TestProcessRewardsAndPenaltiesIzarExcludesOutsideFlags(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, got, "validator %d", i)
 	}
+}
+
+func TestGetPreviousEpochUnslashedIndiciesSetIzarMissingSet(t *testing.T) {
+	s := izarRewardsState(t)
+	setIzarAttestingSet(s, state.PreviousEpoch(s)+s.BeaconConfig().AttestingSetEpochs, nil, nil, 0)
+
+	_, err := statechange.GetPreviousEpochUnslashedIndiciesSet(s)
+
+	require.ErrorContains(t, err, "attesting set epoch mismatch")
 }
 
 func TestProcessEpochIzarAttestingMemberActivityIsIgnored(t *testing.T) {

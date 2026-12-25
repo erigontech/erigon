@@ -52,21 +52,28 @@ func GetPreviousEpochUnslashedIndiciesSet(s abstract.BeaconState) ([][]bool, err
 	if s.Version() < clparams.IzarVersion {
 		return GetUnslashedIndiciesSet(cfg, previousEpoch, s.ValidatorSet(), participation), nil
 	}
+	attestingSet, err := state.GetAttestingSet(s, previousEpoch)
+	if err != nil {
+		return nil, err
+	}
 	flagsUnslashedIndiciesSet := make([][]bool, len(cfg.ParticipationWeights()))
 	for i := range flagsUnslashedIndiciesSet {
 		flagsUnslashedIndiciesSet[i] = make([]bool, s.ValidatorLength())
 	}
-	for _, validatorIndex := range s.GetActiveValidatorsIndices(previousEpoch) {
-		validator, err := s.ValidatorForValidatorIndex(int(validatorIndex))
-		if err != nil {
-			return nil, err
-		}
-		if validator.Slashed() {
-			continue
-		}
-		flags := cltypes.ParticipationFlags(participation.Get(int(validatorIndex)))
-		for i := range flagsUnslashedIndiciesSet {
-			flagsUnslashedIndiciesSet[i][validatorIndex] = flags.HasFlag(i)
+	for _, indices := range []*solid.AttestingSetIndices{attestingSet.Core, attestingSet.Orbit} {
+		for i := range indices.Length() {
+			validatorIndex := int(indices.Get(i))
+			validator, err := s.ValidatorForValidatorIndex(validatorIndex)
+			if err != nil {
+				return nil, err
+			}
+			if validator.Slashed() {
+				continue
+			}
+			flags := cltypes.ParticipationFlags(participation.Get(validatorIndex))
+			for flag := range flagsUnslashedIndiciesSet {
+				flagsUnslashedIndiciesSet[flag][validatorIndex] = flags.HasFlag(flag)
+			}
 		}
 	}
 	return flagsUnslashedIndiciesSet, nil
