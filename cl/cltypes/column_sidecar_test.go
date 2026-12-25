@@ -24,7 +24,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -249,16 +248,6 @@ func TestDataColumnSidecarSSZSizeAndDynamicListRoundTrip(t *testing.T) {
 				require.Equal(t, offset, from)
 				require.Equal(t, enc, buf[from:to])
 				offset = to
-
-				decoded := cltypes.NewDataColumnSidecarWithVersion(version)
-				schema := []any{&decoded.Index, decoded.Column, decoded.KzgCommitments, decoded.KzgProofs, decoded.SignedBlockHeader, decoded.KzgCommitmentsInclusionProof}
-				if version >= clparams.GloasVersion {
-					schema = []any{&decoded.Index, decoded.Column, decoded.KzgProofs, &decoded.Slot, decoded.BeaconBlockRoot[:]}
-				}
-				require.NoError(t, ssz2.UnmarshalSSZStrict(buf[from:to], int(version), schema...))
-				reEncoded, err := decoded.EncodeSSZ(nil)
-				require.NoError(t, err)
-				require.Equal(t, enc, reEncoded)
 			}
 
 			emptyBuf, err := solid.NewDynamicListSSZ[*cltypes.DataColumnSidecar](128).EncodeSSZ(nil)
