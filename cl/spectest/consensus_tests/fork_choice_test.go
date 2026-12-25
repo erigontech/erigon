@@ -17,6 +17,7 @@
 package consensus_tests
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"testing"
@@ -71,45 +72,50 @@ func runForkChoiceWithTrailingInvalidTick(t *testing.T) {
 }
 
 func TestForkChoiceRunnerChecksRepeatedAttesterSlashing(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	s := state.New(&cfg)
-	key, err := bls.GenerateKey()
-	require.NoError(t, err)
-	v := solid.NewValidator()
-	v.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
-	v.SetEffectiveBalance(cfg.MaxEffectiveBalance)
-	v.SetExitEpoch(cfg.FarFutureEpoch)
-	v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
-	require.NoError(t, s.AddValidator(v, cfg.MaxEffectiveBalance))
+	for _, slashed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("slashed=%t", slashed), func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			s := state.New(&cfg)
+			key, err := bls.GenerateKey()
+			require.NoError(t, err)
+			v := solid.NewValidator()
+			v.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
+			v.SetEffectiveBalance(cfg.MaxEffectiveBalance)
+			v.SetSlashed(slashed)
+			v.SetExitEpoch(cfg.FarFutureEpoch)
+			v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+			require.NoError(t, s.AddValidator(v, cfg.MaxEffectiveBalance))
 
-	domain, err := s.GetDomain(cfg.DomainBeaconAttester, 0)
-	require.NoError(t, err)
-	vote := func(blockRoot common.Hash) *cltypes.IndexedAttestation {
-		att := cltypes.NewIndexedAttestation(clparams.Phase0Version)
-		att.AttestingIndices.Append(0)
-		att.Data = &solid.AttestationData{BeaconBlockRoot: blockRoot}
-		root, err := fork.ComputeSigningRoot(att.Data, domain)
-		require.NoError(t, err)
-		copy(att.Signature[:], key.Sign(root[:]).Bytes())
-		return att
-	}
-	slashing := &cltypes.AttesterSlashing{Attestation_1: vote(common.Hash{1}), Attestation_2: vote(common.Hash{2})}
-	valid, err := utils.EncodeSSZSnappy(slashing)
-	require.NoError(t, err)
-	slashing.Attestation_2.Signature = slashing.Attestation_1.Signature
-	badSignature, err := utils.EncodeSSZSnappy(slashing)
-	require.NoError(t, err)
+			domain, err := s.GetDomain(cfg.DomainBeaconAttester, 0)
+			require.NoError(t, err)
+			vote := func(blockRoot common.Hash) *cltypes.IndexedAttestation {
+				att := cltypes.NewIndexedAttestation(clparams.Phase0Version)
+				att.AttestingIndices.Append(0)
+				att.Data = &solid.AttestationData{BeaconBlockRoot: blockRoot}
+				root, err := fork.ComputeSigningRoot(att.Data, domain)
+				require.NoError(t, err)
+				copy(att.Signature[:], key.Sign(root[:]).Bytes())
+				return att
+			}
+			slashing := &cltypes.AttesterSlashing{Attestation_1: vote(common.Hash{1}), Attestation_2: vote(common.Hash{2})}
+			valid, err := utils.EncodeSSZSnappy(slashing)
+			require.NoError(t, err)
+			slashing.Attestation_2.Signature = slashing.Attestation_1.Signature
+			badSignature, err := utils.EncodeSSZSnappy(slashing)
+			require.NoError(t, err)
 
-	steps := `
+			steps := `
 - {attester_slashing: valid, valid: true}
 - {attester_slashing: valid, valid: true}
 - {attester_slashing: bad_signature, valid: false}
 `
-	root := fstest.MapFS{
-		"anchor_state.ssz_snappy":  stateFixtureFile(t, s),
-		"valid.ssz_snappy":         {Data: valid},
-		"bad_signature.ssz_snappy": {Data: badSignature},
-		"steps.yaml":               {Data: []byte(steps)},
+			root := fstest.MapFS{
+				"anchor_state.ssz_snappy":  stateFixtureFile(t, s),
+				"valid.ssz_snappy":         {Data: valid},
+				"bad_signature.ssz_snappy": {Data: badSignature},
+				"steps.yaml":               {Data: []byte(steps)},
+			}
+			require.NoError(t, (&ForkChoice{}).Run(t, root, spectest.TestCase{ForkPhaseName: "phase0"}))
+		})
 	}
-	require.NoError(t, (&ForkChoice{}).Run(t, root, spectest.TestCase{ForkPhaseName: "phase0"}))
 }

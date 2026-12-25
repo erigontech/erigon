@@ -386,7 +386,7 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			err := spectest.ReadSsz(root, c.Version(), step.GetAttesterSlashing()+".ssz_snappy", data)
 			require.NoError(t, err, stepstr)
 			err = forkStore.OnAttesterSlashing(data, false, true)
-			if errors.Is(err, forkchoice.ErrIgnore) {
+			if errors.Is(err, forkchoice.ErrIgnore) || errors.Is(err, forkchoice.ErrNoSlashableValidators) {
 				err = nil
 			}
 			if step.GetValid() {
