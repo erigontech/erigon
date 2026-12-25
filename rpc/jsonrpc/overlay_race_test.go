@@ -1662,7 +1662,7 @@ func TestFeeHistory_SeesOverlayHead(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
+	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
 		"the fee history window must end on the overlay head, not the stale MDBX-committed head")
 	require.NotEmpty(t, got.BaseFee)
 	require.Equal(t, h.overlayHeader.BaseFee.ToBig(), got.BaseFee[0].ToInt(),
@@ -1684,7 +1684,7 @@ func TestFeeHistory_OverlayHeadWithRewards(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, []float64{10})
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
+	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
 		"the fee history window must end on the overlay head, not the stale MDBX-committed head")
 	require.Len(t, got.Reward, 1)
 	require.Len(t, got.Reward[0], 1)
@@ -1835,7 +1835,7 @@ func TestFeeHistory_DeadOverlayBlockNotServedFromCache(t *testing.T) {
 
 	second, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, sibling.Number.ToBig(), second.OldestBlock.ToInt())
+	require.Equal(t, sibling.Number.Uint64(), uint64(second.OldestBlock))
 	require.Equal(t, sibling.BaseFee.ToBig(), second.BaseFee[0].ToInt(),
 		"fees cached for the dead overlay block must not be served for its same-height sibling")
 }
@@ -2012,7 +2012,7 @@ func TestFeeHistory_ReorgedCommittedBlockNotServedFromCache(t *testing.T) {
 
 	second, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, sibling.Number.ToBig(), second.OldestBlock.ToInt())
+	require.Equal(t, sibling.Number.Uint64(), uint64(second.OldestBlock))
 	require.Equal(t, sibling.BaseFee.ToBig(), second.BaseFee[0].ToInt(),
 		"fees cached for the reorged-out committed block must not be served for its same-height sibling")
 }
@@ -2259,7 +2259,7 @@ func TestFeeHistory_PublishCycleDuringTxAcquisition(t *testing.T) {
 
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
+	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
 		"a publish/commit/unpublish cycle during tx acquisition must not hide the head block")
 	require.Equal(t, h.overlayHeader.BaseFee.ToBig(), got.BaseFee[0].ToInt())
 }
@@ -2427,7 +2427,7 @@ func TestFeeHistory_OverlayUnstableDuringTxAcquisition(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err,
 		"a request whose overlay capture never stabilizes must still answer, not fail")
-	require.Equal(t, committed.Number.ToBig(), got.OldestBlock.ToInt(),
+	require.Equal(t, committed.Number.Uint64(), uint64(got.OldestBlock),
 		"the window must fall back to the committed head, the only coherent view left")
 	require.Equal(t, committed.BaseFee.ToBig(), got.BaseFee[0].ToInt())
 }
@@ -2592,7 +2592,7 @@ func TestFeeHistory_HeadCommittedDuringTxAcquisition(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
+	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
 		"a commit and unpublish landing during tx acquisition must not hide the head block")
 	require.Equal(t, h.overlayHeader.BaseFee.ToBig(), got.BaseFee[0].ToInt())
 }
@@ -2793,7 +2793,7 @@ func TestFeeHistory_SnapshotsStageProgressIsNotTheFrozenBoundary(t *testing.T) {
 
 	second, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, sibling.Number.ToBig(), second.OldestBlock.ToInt())
+	require.Equal(t, sibling.Number.Uint64(), uint64(second.OldestBlock))
 	require.Equal(t, sibling.BaseFee.ToBig(), second.BaseFee[0].ToInt(),
 		"a height the Snapshots stage progress covers is still reorgable, so it must not be cached by number")
 }
