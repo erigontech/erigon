@@ -186,14 +186,17 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		}
 		previousAttesters, minInclusionDelays, err := a.stateReader.ReadPreviousMatchingAttesters(tx, stateGetter, lastSlot, validatorSet.Length())
 		if err != nil {
-			return nil, err
+			return nil, missingHistoryError(err)
 		}
 		resp := a.computeAttestationsRewardsForPhase0(validatorSet, epoch-1-finalizedCheckpoint.Epoch, epochData.TotalActiveBalance, previousAttesters, minInclusionDelays, filterIndicies, epoch)
 		return resp.WithFinalized(true).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(root)), nil
 	}
 	_, previousIdx, err := a.stateReader.ReadParticipations(tx, stateGetter, lastSlot)
 	if err != nil {
-		return nil, err
+		return nil, missingHistoryError(err)
+	}
+	if previousIdx == nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no previous participation found for this epoch"))
 	}
 
 	inactivityScores := solid.NewUint64ListSSZ(int(a.beaconChainCfg.ValidatorRegistryLimit))

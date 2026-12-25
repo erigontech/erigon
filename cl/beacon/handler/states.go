@@ -695,7 +695,7 @@ func (a *ApiHandler) getRandao(w http.ResponseWriter, r *http.Request) (*beaconh
 	stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
 	mix, err := a.stateReader.ReadRandaoMixBySlotAndIndex(stateGetter, slot, epoch%a.beaconChainCfg.EpochsPerHistoricalVector)
 	if err != nil {
-		return nil, randaoReadError(err)
+		return nil, missingHistoryError(fmt.Errorf("could not read randao mix: %w", err))
 	}
 	return newBeaconResponse(randaoResponse{Randao: mix}).
 		WithFinalized(slot <= a.forkchoiceStore.FinalizedSlot()).
@@ -728,18 +728,14 @@ func randaoMixAvailable(stateEpoch, epoch, vectorLength uint64) bool {
 
 func (a *ApiHandler) readHistoricalState(ctx context.Context, tx kv.Tx, slot uint64) (*state.CachingBeaconState, error) {
 	st, err := a.stateReader.ReadHistoricalState(ctx, tx, slot)
-	if errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) {
-		return nil, randaoReadError(err)
-	}
-	return st, err
+	return st, missingHistoryError(err)
 }
 
-func randaoReadError(err error) *beaconhttp.EndpointError {
-	status := http.StatusInternalServerError
-	if errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) {
-		status = http.StatusNotFound
+func missingHistoryError(err error) error {
+	if errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) || errors.Is(err, historical_states_reader.ErrActiveIndiciesUnavailable) {
+		return beaconhttp.NewEndpointError(http.StatusNotFound, err)
 	}
-	return beaconhttp.NewEndpointError(status, fmt.Errorf("could not read randao mix: %w", err))
+	return err
 }
 
 // Implements /eth/v1/beacon/states/{state_id}/pending_consolidations

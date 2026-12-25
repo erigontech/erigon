@@ -240,6 +240,9 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 		if err != nil {
 			return nil, fmt.Errorf("failed to read participations: %w", err)
 		}
+		if previousIdxs == nil {
+			return nil, fmt.Errorf("%w for the epoch before slot %d", ErrActiveIndiciesUnavailable, slot)
+		}
 		ret.SetCurrentEpochParticipation(currentIdxs)
 		ret.SetPreviousEpochParticipation(previousIdxs)
 	}
@@ -1134,6 +1137,11 @@ func (r *HistoricalStatesReader) ReadParticipations(tx kv.Tx, kvGetter state_acc
 				activeIndicies = previousActiveIndicies
 			}
 
+			if data.Target.Epoch != epoch && len(activeIndicies) == 0 {
+				previousIdxs = nil
+				continue
+			}
+
 			attestationEpoch := data.Slot / r.cfg.SlotsPerEpoch
 
 			mixPosition := (attestationEpoch + r.cfg.EpochsPerHistoricalVector - r.cfg.MinSeedLookahead - 1) % r.cfg.EpochsPerHistoricalVector
@@ -1231,6 +1239,8 @@ func (r *HistoricalStatesReader) ReadRandaoMixBySlotAndIndex(kvGetter state_acce
 }
 
 var ErrRandaoMixUnavailable = errors.New("randao mix unavailable")
+
+var ErrActiveIndiciesUnavailable = errors.New("active validator indices unavailable")
 
 var ErrDumpNotFound = errors.New("dump not found")
 

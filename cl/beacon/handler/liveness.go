@@ -132,7 +132,7 @@ func (a *ApiHandler) obtainCurrentEpochParticipationFromEpoch(tx kv.Tx, epoch, b
 	currParticipation, ok := a.forkchoiceStore.Participation(epoch)
 	if !ok {
 		curr, _, err := a.stateReader.ReadParticipations(tx, stateGetter, blockSlot)
-		return curr, err
+		return curr, missingHistoryError(err)
 	}
 	return currParticipation, nil
 }
