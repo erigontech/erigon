@@ -207,15 +207,20 @@ func TestJumpdestCacheAfterSpeculativeCodeRead(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
+		seen bool // a marker from an earlier miss makes this miss check the code against its hash
 		warm bool
 	}{
 		{name: "cold"},
+		{name: "seen", seen: true},
 		{name: "warm", warm: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key := original.Hash.Value()
 			jumpDestCache.Delete(key[:])
 			t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
+			if tc.seen {
+				jumpDestCache.Put(key[:], bitvec{}, 0)
+			}
 			if tc.warm {
 				jumpDestCache.Put(key[:], codeBitmap(original.Bytes), 0)
 			}
