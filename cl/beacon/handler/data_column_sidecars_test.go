@@ -212,6 +212,39 @@ func TestDataColumnSidecarsColumnRemovedDuringRequestIsSkipped(t *testing.T) {
 	}
 }
 
+type unreadableColumnFs struct {
+	afero.Fs
+	path string
+}
+
+func (f unreadableColumnFs) Open(name string) (afero.File, error) {
+	fh, err := f.Fs.Open(name)
+	if err != nil || name != f.path {
+		return fh, err
+	}
+	return unreadableFile{fh}, nil
+}
+
+type unreadableFile struct{ afero.File }
+
+func (unreadableFile) Read([]byte) (int, error) { return 0, errors.New("disk io error") }
+
+func TestDataColumnSidecarsFileReadErrorReturnsInternalError(t *testing.T) {
+	f := setupDataColumnSidecarsTest(t)
+	fs := unreadableColumnFs{Fs: f.fs, path: looseColumnPath(f.slot, f.root, 0)}
+	f.handler.columnStorage = blob_storage.NewDataColumnStore(fs, f.handler.beaconChainCfg, beaconevents.NewEventEmitter())
+	for _, index := range []uint64{0, 1} {
+		require.NoError(t, f.handler.columnStorage.WriteColumnSidecars(t.Context(), f.root, int64(index), makeTestDataColumnSidecar(f.slot, index)))
+	}
+
+	for _, query := range []string{"", "indices=0,1"} {
+		t.Run(query, func(t *testing.T) {
+			resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), query)
+			require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+		})
+	}
+}
+
 func TestDataColumnSidecarsStorageErrorReturnsInternalError(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -220,7 +253,6 @@ func TestDataColumnSidecarsStorageErrorReturnsInternalError(t *testing.T) {
 		savedErr error
 		readErrs []error
 	}{
-		{name: "filtered read io error", query: "indices=0", saved: []uint64{0}, readErrs: []error{errors.New("disk io error")}},
 		{name: "mixed list permission error", query: "indices=0,1", saved: []uint64{0, 1}, readErrs: []error{nil, os.ErrPermission}},
 		{name: "filtered index scan error", query: "indices=0", savedErr: errors.New("scan io error")},
 	} {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -387,6 +388,34 @@ func TestReadColumnSidecarRejectsAFileHoldingAnotherColumn(t *testing.T) {
 	_, err := storage.ReadColumnSidecarByColumnIndex(t.Context(), 1000, blockRoot, 1)
 
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestReadColumnSidecarReturnsFileReadErrors(t *testing.T) {
+	const slot = batchTestSlot
+	root := common.HexToHash("0x1234567890abcdef")
+	for name, tc := range map[string]struct {
+		columns   []int64
+		skipReads int
+	}{
+		"loose length prefix":  {[]int64{1}, 0},
+		"loose payload":        {[]int64{1}, 2},
+		"packed length prefix": {[]int64{0, 1}, 2},
+		"packed payload":       {[]int64{0, 1}, 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs := &readFailingOnceFs{Fs: afero.NewMemMapFs(), match: func(string) bool { return true }, skipReads: tc.skipReads}
+			storage := newBatchHarness(t, fs).storage
+			require.NoError(t, storage.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, tc.columns...)))
+			fs.armed = true
+
+			_, err := storage.ReadColumnSidecarByColumnIndex(t.Context(), slot, root, 1)
+
+			require.False(t, fs.armed)
+			require.ErrorIs(t, err, syscall.EIO)
+			require.NotErrorIs(t, err, os.ErrNotExist)
+			requireAllReadable(t, storage, slot, root, tc.columns...)
+		})
+	}
 }
 
 func TestColumnSidecarExists(t *testing.T) {

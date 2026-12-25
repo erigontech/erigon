@@ -282,11 +282,14 @@ func (s *dataColumnStorageImpl) ReadColumnSidecarByColumnIndex(ctx context.Conte
 	version := s.beaconChainConfig.GetCurrentStateVersion(slot / s.beaconChainConfig.SlotsPerEpoch)
 	err = ssz_snappy.DecodeAndReadNoForkDigest(r, data, version)
 	if err == nil && data.Index != column {
-		err = fmt.Errorf("stored sidecar holds column %d", data.Index)
+		err = fmt.Errorf("%w: stored sidecar holds column %d", ssz_snappy.ErrDecode, data.Index)
 	}
-	if err != nil {
+	if errors.Is(err, ssz_snappy.ErrDecode) {
 		log.Warn("[blob_storage] discarding undecodable column sidecar", "slot", slot, "block_root", blockRoot.String(), "column", column, "err", err)
 		return nil, os.ErrNotExist
+	}
+	if err != nil {
+		return nil, err
 	}
 	// BlockRoot and Slot are not part of SSZ schema, set them from parameters
 	data.BlockRoot = blockRoot
