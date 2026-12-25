@@ -27,6 +27,10 @@
 	// until result reads the sender's account.
 	senderStorage: {},
 
+	// senderCode holds the code the sender had before default code changed it
+	// without executing an opcode, until result reads the sender's account.
+	senderCode: undefined,
+
 		// lookupAccount injects the specified account into the prestate object.
 		lookupAccount: function(addr, db) {
 			var acc = toHex(addr);
@@ -64,6 +68,9 @@
 		this.lookupAccount(ctx.from, db);
 		for (var idx in this.senderStorage) {
 			this.prestate[toHex(ctx.from)].storage[idx] = this.senderStorage[idx];
+		}
+		if (this.senderCode !== undefined) {
+			this.prestate[toHex(ctx.from)].code = this.senderCode;
 		}
 
 		var fromBal = bigInt(this.prestate[toHex(ctx.from)].balance.slice(2), 16);
@@ -109,6 +116,17 @@
 		}
 		this.lookupAccount(addr, db);
 		this.lookupStorage(addr, slot, db);
+	},
+
+	codeChange: function(addr, prevCode, db, ctx) {
+		// An EIP-7702 authorization changes code before ctx.from is set.
+		if (ctx.from === undefined) {
+			return;
+		}
+		var acc = toHex(addr);
+		if (acc === toHex(ctx.from) && this.senderCode === undefined && (this.prestate === null || this.prestate[acc] === undefined)) {
+			this.senderCode = toHex(prevCode);
+		}
 	},
 
 	// step is invoked for every opcode that the VM executes.

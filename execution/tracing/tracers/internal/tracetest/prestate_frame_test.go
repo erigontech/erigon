@@ -18,6 +18,7 @@ package tracetest
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"encoding/json"
 	"maps"
 	"math/big"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -442,4 +444,69 @@ func TestPrestateTracerKeyedAccountThatNoFrameAuthenticates(t *testing.T) {
 		require.Empty(t, pre[keyed].Storage)
 		require.Contains(t, pre, defaultAccount)
 	})
+}
+
+// Default code changes the sender's code without executing an opcode, so the
+// legacy JS prestate tracer must keep the code the sender had before the change.
+func TestPrestateTracerLegacyKeepsSenderCodeChangedByDefaultCode(t *testing.T) {
+	verifier := common.HexToAddress("0x2000")
+	key := bytes.Repeat([]byte{7}, 32)
+	keyClaim := types.NewFrameClaim(verifier, key, make([]byte, 32)).ProofFrame(nil, 10_000)
+	approve := types.Frame{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 10_000}}
+	newState := func(t *testing.T, sender accounts.Address) *state.TransactionState {
+		ts := state.New(state.NewNoopReader())
+		t.Cleanup(ts.Close)
+		require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(100_000_000), tracing.BalanceChangeUnspecified))
+		require.NoError(t, ts.SetCode(accounts.InternAddress(verifier), []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+		return ts
+	}
+	trace := func(t *testing.T, ts *state.TransactionState, tx *types.FrameTransaction, sender accounts.Address, wantCode []byte) {
+		t.Helper()
+		var pre prestateTrace
+		require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), false), &pre))
+		code, err := ts.GetCode(sender)
+		require.NoError(t, err)
+		require.NotEqual(t, wantCode, code, "the transaction changed the sender's code")
+		require.Equal(t, wantCode, common.FromHex(pre[sender].Code))
+	}
+
+	t.Run("first set-key", func(t *testing.T) {
+		privateKey, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		sender := accounts.InternAddress(crypto.PubkeyToAddress(privateKey.PublicKey))
+		setKey := types.Frame{
+			Mode:   types.FrameSender,
+			Data:   append(append([]byte{1}, verifier[:]...), key...),
+			Limits: mdgas.MdGas{Execution: 100_000, State: params.StateGasAuthBase + 2*params.StateGasPerStorageSet},
+		}
+		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: []types.Frame{keyClaim, approve, setKey}}
+		prependSenderProof(t, tx, privateKey)
+		trace(t, newState(t, sender), tx, sender, []byte{})
+	})
+
+	t.Run("set-delegate after a keyed VERIFY frame", func(t *testing.T) {
+		sender := accounts.InternAddress(common.HexToAddress("0x1000"))
+		ts := newState(t, sender)
+		require.NoError(t, ts.SetCode(sender, types.FrameKeyedAccountCode, tracing.CodeChangeUnspecified))
+		for i, word := range types.EncodeFrameAccountKey(verifier, key) {
+			require.NoError(t, ts.SetState(sender, types.FrameKeySlot(i), word))
+		}
+		wallet := common.HexToAddress("0x7000")
+		setDelegate := types.Frame{Mode: types.FrameSender, Data: append([]byte{0}, wallet[:]...), Limits: mdgas.MdGas{Execution: 50_000}}
+		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: []types.Frame{keyClaim, approve, setDelegate}}
+		trace(t, ts, tx, sender, types.FrameKeyedAccountCode)
+	})
+}
+
+func prependSenderProof(t *testing.T, tx *types.FrameTransaction, key *ecdsa.PrivateKey) {
+	t.Helper()
+	claimKey := common.BytesToHash(tx.SenderAddress[:])
+	claim := types.NewFrameClaim(types.FrameSecp256k1Verifier, claimKey[:], make([]byte, 32))
+	tx.Frames = append([]types.Frame{claim.ProofFrame(make([]byte, crypto.SignatureLength), 3_100)}, tx.Frames...)
+	hash := tx.SigningHash(nil)
+	sig, err := crypto.Sign(hash[:], key)
+	require.NoError(t, err)
+	witness := tx.Frames[0].Data[types.FrameClaim32Size:]
+	witness[0] = sig[crypto.RecoveryIDOffset]
+	copy(witness[1:], sig[:crypto.RecoveryIDOffset])
 }
