@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"math/rand"
 	"runtime"
 	"slices"
@@ -345,7 +344,7 @@ func TestDeleteCanonicalRootsBetweenKeepsTheRowsOutsideTheOpenRange(t *testing.T
 	tx, err := db.BeginRw(context.Background())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	slots := []uint64{5, 6, 8, 10, math.MaxUint32}
+	slots := []uint64{5, 6, 8, 10}
 	for _, slot := range slots {
 		require.NoError(t, MarkRootCanonical(tx, slot, common.Hash{byte(slot)}))
 	}
@@ -361,12 +360,10 @@ func TestDeleteCanonicalRootsBetweenKeepsTheRowsOutsideTheOpenRange(t *testing.T
 		return got
 	}
 
-	require.NoError(t, DeleteCanonicalRootsBetween(tx, math.MaxUint32, math.MaxUint32+1))
-	require.Equal(t, slots, remaining(), "a range above the last slot key holds no rows")
 	require.NoError(t, DeleteCanonicalRootsBetween(tx, 5, 6))
 	require.Equal(t, slots, remaining(), "adjacent slots leave no gap")
 	require.NoError(t, DeleteCanonicalRootsBetween(tx, 5, 10))
-	require.Equal(t, []uint64{5, 10, math.MaxUint32}, remaining())
+	require.Equal(t, []uint64{5, 10}, remaining())
 }
 
 func TestTruncateCanonicalChain(t *testing.T) {

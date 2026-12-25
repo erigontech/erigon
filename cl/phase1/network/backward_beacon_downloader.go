@@ -1208,6 +1208,9 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		if slot == nil || *slot == 0 {
 			break
 		}
+		if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, *slot, slotToDownload+1); err != nil {
+			return err
+		}
 
 		var skippedBlock *cltypes.SignedBeaconBlock
 		isGloas := b.isGloasSlot(*slot)
@@ -1246,11 +1249,6 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		if err := beacon_indicies.MarkRootCanonical(tx, *slot, expectedRoot); err != nil {
 			return err
 		}
-		if !didSkip {
-			if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, *slot, slotToDownload+1); err != nil {
-				return err
-			}
-		}
 		slotToDownload = *slot - 1
 		expectedRoot = parentRoot
 		didSkip = true
@@ -1258,18 +1256,6 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 			prevBatchTopBlock = skippedBlock
 		} else {
 			prevBatchTopBlock = nil
-		}
-
-		// Clean up non-canonical slots
-		newSlot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, expectedRoot)
-		if err != nil {
-			return err
-		}
-		if newSlot == nil || *newSlot == 0 {
-			continue
-		}
-		if err := beacon_indicies.DeleteCanonicalRootsBetween(tx, *newSlot, *slot); err != nil {
-			return err
 		}
 	}
 

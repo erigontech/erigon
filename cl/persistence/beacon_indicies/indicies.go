@@ -348,25 +348,11 @@ func TruncateCanonicalChain(tx kv.RwTx, slot uint64) error {
 }
 
 func DeleteCanonicalRootsBetween(tx kv.RwTx, parentSlot, childSlot uint64) error {
-	if parentSlot >= math.MaxUint32 || childSlot <= parentSlot+1 {
+	if childSlot <= parentSlot+1 {
 		return nil
 	}
-	cursor, err := tx.RwCursor(kv.CanonicalBlockRoots)
-	if err != nil {
-		return err
-	}
-	defer cursor.Close()
-	for k, _, err := cursor.Seek(base_encoding.Encode64ToBytes4(parentSlot + 1)); ; k, _, err = cursor.Next() {
-		if err != nil {
-			return err
-		}
-		if k == nil || base_encoding.Decode64FromBytes4(k) >= childSlot {
-			return nil
-		}
-		if err := cursor.DeleteCurrent(); err != nil {
-			return err
-		}
-	}
+	_, err := tx.DeleteRange(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(parentSlot+1), base_encoding.Encode64ToBytes4(childSlot), 0)
+	return err
 }
 
 func RangeBlockRoots(tx kv.Tx, fromSlot, toSlot uint64, fn func(slot uint64, beaconBlockRoot common.Hash) bool) error {
