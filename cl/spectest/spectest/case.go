@@ -1,8 +1,8 @@
 package spectest
 
 import (
+	"errors"
 	"io/fs"
-	"os"
 	"strings"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -31,15 +31,16 @@ func (t *TestCase) path() [6]string {
 
 func ReadTestCases(root fs.FS) (out []TestCase, err error) {
 	if err := fs.WalkDir(root, ".", func(path string, d fs.DirEntry, err error) error {
-		pathList := strings.Split(path, string(os.PathSeparator))
+		if err != nil || !d.IsDir() {
+			return err
+		}
 		// Skip hidden folders (those starting with '.')
-		for _, part := range pathList {
-			if strings.HasPrefix(part, ".") {
-				return nil
-			}
+		if path != "." && strings.HasPrefix(d.Name(), ".") {
+			return fs.SkipDir
 		}
 
 		// TODO: probably we can do more sanitation here
+		pathList := strings.Split(path, "/")
 		if len(pathList) != 6 {
 			return nil
 		}
@@ -52,9 +53,12 @@ func ReadTestCases(root fs.FS) (out []TestCase, err error) {
 			CaseName:      pathList[5],
 		}
 		out = append(out, c)
-		return nil
+		return fs.SkipDir
 	}); err != nil {
 		return out, err
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no spec test cases found")
 	}
 	return out, nil
 }
