@@ -18,16 +18,29 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -163,11 +176,14 @@ func TestGetBeaconBlockByRootRejectsUnavailableForkchoiceBlock(t *testing.T) {
 	forkchoiceStore.Blocks[nilBodyRoot] = nilBodyBlock
 	forkchoiceStore.Headers[nilBodyRoot] = block.SignedBeaconBlockHeader().Header
 
-	for name, reader := range map[string]freezeblocks.BeaconSnapshotReader{
-		"not persisted":     handler.blockReader,
-		"no execution body": executionBodyPrunedBlockReader{MockBlockReader: handler.blockReader.(*tests.MockBlockReader)},
+	for name, source := range map[string]struct {
+		reader  freezeblocks.BeaconSnapshotReader
+		message string
+	}{
+		"not persisted":     {handler.blockReader, "block not found"},
+		"no execution body": {executionBodyPrunedBlockReader{MockBlockReader: handler.blockReader.(*tests.MockBlockReader)}, "execution body not found"},
 	} {
-		handler.blockReader = reader
+		handler.blockReader = source.reader
 		for _, testCase := range []struct {
 			name string
 			root common.Hash
@@ -187,10 +203,132 @@ func TestGetBeaconBlockByRootRejectsUnavailableForkchoiceBlock(t *testing.T) {
 						handler.ServeHTTP(recorder, request)
 
 						require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
-						require.Contains(t, recorder.Body.String(), "block not found")
+						require.Contains(t, recorder.Body.String(), source.message)
 					})
 				}
 			})
 		}
 	}
+}
+
+type failingBlockReader struct {
+	*tests.MockBlockReader
+}
+
+func (failingBlockReader) ReadBlockByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
+	return nil, errors.New("read block: disk failure")
+}
+
+func TestGetBeaconBlockByRootReportsReadFailure(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot++
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	forkchoiceStore.Blocks[root] = block
+	forkchoiceStore.Headers[root] = block.SignedBeaconBlockHeader().Header
+	handler.blockReader = failingBlockReader{MockBlockReader: handler.blockReader.(*tests.MockBlockReader)}
+
+	for name, requested := range map[string]common.Hash{"fork choice copy": root, "no fork choice copy": {0xee}} {
+		t.Run(name, func(t *testing.T) {
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/eth/v2/beacon/blocks/0x%x", requested), http.NoBody)
+			recorder := httptest.NewRecorder()
+
+			handler.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), "disk failure")
+		})
+	}
+}
+
+func TestGetBeaconBlockByRootOptimisticStatusWithoutExecutionBody(t *testing.T) {
+	_, blocks, _, preState, _, handler, opPool, synced, _, params := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	encoded, err := preState.EncodeSSZ(nil)
+	require.NoError(t, err)
+	anchor := state.New(handler.beaconChainCfg)
+	require.NoError(t, anchor.DecodeSSZ(encoded, int(clparams.BellatrixVersion)))
+	next := 0
+	for next == 0 || anchor.Slot()%handler.beaconChainCfg.SlotsPerEpoch != 0 {
+		require.NoError(t, transition.TransitionState(anchor, blocks[next], nil, false))
+		next++
+	}
+	block := blocks[next]
+	require.NotEqual(t, common.Hash{}, block.Block.Body.ExecutionPayload.BlockHash)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	handler.blockReader = executionBodyPrunedBlockReader{MockBlockReader: handler.blockReader.(*tests.MockBlockReader)}
+
+	for _, testCase := range []struct {
+		name       string
+		withEngine bool
+		newPayload bool
+		noStatus   bool
+		optimistic bool
+	}{
+		{name: "no engine", newPayload: true, optimistic: true},
+		{name: "validated by the engine", withEngine: true, newPayload: true},
+		{name: "imported without an engine verdict", withEngine: true, optimistic: true},
+		{name: "imported after the engine gave no status", withEngine: true, noStatus: true, optimistic: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			var engine execution_client.ExecutionEngine
+			if testCase.withEngine {
+				mockEngine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+				if testCase.newPayload {
+					mockEngine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil)
+				}
+				if testCase.noStatus {
+					mockEngine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusNone, errors.New("engine failed"))
+				}
+				engine = mockEngine
+			}
+			anchorState, err := anchor.Copy()
+			require.NoError(t, err)
+			graph, err := fork_graph.NewForkGraphDisk(anchorState, synced, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+			require.NoError(t, err)
+			store, err := forkchoice.NewForkChoiceStore(handler.ethClock, anchorState, engine, opPool, graph, beaconevents.NewEventEmitter(), synced.(*synced_data.SyncedDataManager), nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), params, false, nil)
+			require.NoError(t, err)
+			store.OnTick(utils.SecondsToMilliseconds(anchorState.GenesisTime() + block.Block.Slot*handler.beaconChainCfg.SecondsPerSlot))
+			if testCase.noStatus {
+				require.ErrorIs(t, store.OnBlock(t.Context(), block, true, true, false), forkchoice.ErrNewPayloadNoStatus)
+			}
+			require.NoError(t, store.OnBlock(t.Context(), block, testCase.newPayload, true, false))
+			handler.forkchoiceStore = store
+			handler.engine = engine
+			for _, version := range []string{"v1", "v2"} {
+				t.Run(version, func(t *testing.T) {
+					request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/eth/%s/beacon/blocks/0x%x", version, root), http.NoBody)
+					recorder := httptest.NewRecorder()
+
+					handler.ServeHTTP(recorder, request)
+
+					require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+					require.Contains(t, recorder.Body.String(), fmt.Sprintf(`"execution_optimistic":%t`, testCase.optimistic))
+				})
+			}
+		})
+	}
+}
+
+func TestExpectedWithdrawalsNextBlockWithoutExecutionBody(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), true)
+	handler.blockReader = executionBodyPrunedBlockReader{MockBlockReader: handler.blockReader.(*tests.MockBlockReader)}
+	get := func() *httptest.ResponseRecorder {
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/eth/v1/builder/states/%d/expected_withdrawals", blocks[0].Block.Slot), http.NoBody)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	recorder := get()
+	require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
+	require.Contains(t, recorder.Body.String(), "execution body not found")
+
+	root, err := blocks[1].Block.HashSSZ()
+	require.NoError(t, err)
+	forkchoiceStore.Headers[root] = blocks[1].SignedBeaconBlockHeader().Header
+	forkchoiceStore.Blocks[root] = blocks[1]
+	recorder = get()
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 }
