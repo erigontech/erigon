@@ -38,26 +38,27 @@ import (
 type CaplinCliCfg struct {
 	*sentinelcli.SentinelCliCfg
 
-	Chaindata               string        `json:"chaindata"`
-	ErigonPrivateApi        string        `json:"erigon_private_api"`
-	AllowedEndpoints        []string      `json:"endpoints"`
-	BeaconApiReadTimeout    time.Duration `json:"beacon_api_read_timeout"`
-	BeaconApiWriteTimeout   time.Duration `json:"beacon_api_write_timeout"`
-	BeaconAddr              string        `json:"beacon_addr"`
-	BeaconProtocol          string        `json:"beacon_protocol"`
-	DataDir                 string        `json:"data_dir"`
-	RunEngineAPI            bool          `json:"run_engine_api"`
-	EngineAPIAddr           string        `json:"engine_api_addr"`
-	EngineAPIPort           int           `json:"engine_api_port"`
-	MevRelayUrl             string        `json:"mev_relay_url"`
-	AllowPrivateBuilderURLs bool          `json:"allow_private_builder_urls"`
-	CustomConfig            string        `json:"custom_config"`
-	CustomGenesisState      string        `json:"custom_genesis_state"`
-	MaxPeerCount            uint64        `json:"max_peer_count"`
-	TelemetryEvents         string        `json:"telemetry_events"`
-	DisableIPBlockLimits    bool          `json:"disable_ip_block_limits"`
-	TrustedCIDRs            []string      `json:"trusted_cidrs"`
-	JwtSecret               []byte
+	Chaindata                 string        `json:"chaindata"`
+	ErigonPrivateApi          string        `json:"erigon_private_api"`
+	AllowedEndpoints          []string      `json:"endpoints"`
+	BeaconApiReadTimeout      time.Duration `json:"beacon_api_read_timeout"`
+	BeaconApiWriteTimeout     time.Duration `json:"beacon_api_write_timeout"`
+	BeaconAddr                string        `json:"beacon_addr"`
+	BeaconProtocol            string        `json:"beacon_protocol"`
+	DataDir                   string        `json:"data_dir"`
+	RunEngineAPI              bool          `json:"run_engine_api"`
+	EngineAPIAddr             string        `json:"engine_api_addr"`
+	EngineAPIPort             int           `json:"engine_api_port"`
+	MevRelayUrl               string        `json:"mev_relay_url"`
+	AllowPrivateBuilderURLs   bool          `json:"allow_private_builder_urls"`
+	CustomConfig              string        `json:"custom_config"`
+	CustomGenesisState        string        `json:"custom_genesis_state"`
+	MaxPeerCount              uint64        `json:"max_peer_count"`
+	TelemetryEvents           string        `json:"telemetry_events"`
+	TelemetryAttestationSlots string        `json:"telemetry_attestation_slots"`
+	DisableIPBlockLimits      bool          `json:"disable_ip_block_limits"`
+	TrustedCIDRs              []string      `json:"trusted_cidrs"`
+	JwtSecret                 []byte
 
 	AllowedMethods            []string `json:"allowed_methods"`
 	AllowedOrigins            []string `json:"allowed_origins"`
@@ -86,6 +87,7 @@ func SetupCaplinCli(ctx *cli.Command) (cfg *CaplinCliCfg, err error) {
 	cfg.BeaconApiWriteTimeout = time.Duration(ctx.Uint64(caplinflags.BeaconApiWriteTimeout.Name)) * time.Second
 	cfg.MaxPeerCount = ctx.Uint64(utils.CaplinMaxPeerCount.Name)
 	cfg.TelemetryEvents = ctx.String(utils.CaplinTelemetryEventsFlag.Name)
+	cfg.TelemetryAttestationSlots = ctx.String(utils.CaplinTelemetryAttestationSlotsFlag.Name)
 	cfg.DisableIPBlockLimits = ctx.Bool(utils.CaplinIPBlockLimitsDisableFlag.Name)
 	cfg.TrustedCIDRs = ctx.StringSlice(utils.CaplinIPBlockLimitsTrustedCIDRsFlag.Name)
 	if _, err := clp2p.ParseTrustedCIDRs(cfg.TrustedCIDRs); err != nil {

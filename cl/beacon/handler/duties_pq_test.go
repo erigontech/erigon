@@ -150,3 +150,48 @@ func TestDutiesAtPQ(t *testing.T) {
 		require.Equal(t, xmssPubkey(int(duty.ValidatorIndex)).String(), duty.Pubkey)
 	}
 }
+
+func TestAttesterDutiesExcludeValidatorsOutsideAttestingSet(t *testing.T) {
+	h, s := setupPQDutiesHandler(t)
+	cfg := s.BeaconConfig()
+	set, err := state.GetAttestingSet(s, 0)
+	require.NoError(t, err)
+	filtered := solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit))
+	for _, idx := range set.Core.Values() {
+		if idx != 0 {
+			filtered.Append(idx)
+		}
+	}
+	sets := s.GetAttestingSets()
+	sets.Set(0, solid.NewAttestingSet(0, filtered, set.Orbit, set.OrbitCandidateCount))
+	s.SetAttestingSets(sets)
+	require.NoError(t, h.syncedData.(*synced_data.SyncedDataManager).OnHeadStateWithBlockRoot(s, common.Hash{0x44}))
+
+	var attester struct {
+		Data []struct {
+			ValidatorIndex uint64 `json:"validator_index,string"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(postDuties(t, h, "/eth/v1/validator/duties/attester/0", `["0","1","2"]`), &attester))
+	got := make([]uint64, 0, len(attester.Data))
+	for _, duty := range attester.Data {
+		got = append(got, duty.ValidatorIndex)
+	}
+	require.NotContains(t, got, uint64(0))
+	require.Contains(t, got, uint64(1))
+	require.Contains(t, got, uint64(2))
+
+	lookahead := s.GetProposerLookahead()
+	lookahead.Set(0, 0)
+	s.SetProposerLookahead(lookahead)
+	require.NoError(t, h.syncedData.(*synced_data.SyncedDataManager).OnHeadStateWithBlockRoot(s, common.Hash{0x45}))
+	var proposer struct {
+		Data []struct {
+			ValidatorIndex uint64 `json:"validator_index,string"`
+			Slot           uint64 `json:"slot,string"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(postDuties(t, h, "/eth/v1/validator/duties/proposer/0", ""), &proposer))
+	require.Equal(t, uint64(0), proposer.Data[0].ValidatorIndex)
+	require.Equal(t, uint64(0), proposer.Data[0].Slot)
+}

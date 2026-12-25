@@ -54,6 +54,7 @@ func (*recordingExporter) ForceFlush(context.Context) error { return nil }
 // record is the normalized form of the contract: the event name and the data without the family prefix.
 type record struct {
 	event     string
+	contextID string
 	errorType string
 	data      map[string]any
 }
@@ -68,10 +69,13 @@ func (r *recordingExporter) take(t *testing.T, e *Emitter) []record {
 		rec := record{event: r.records[i].EventName(), data: map[string]any{}}
 		r.records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
 			key := string(kv.Key)
-			if key == "error.type" {
+			switch key {
+			case "error.type":
 				rec.errorType = kv.Value.AsString()
+			case "eth.telemetry.context_id":
+				rec.contextID = kv.Value.AsString()
 			}
-			for _, family := range []string{"eth.cl.", "pq."} {
+			for _, family := range []string{"eth.cl.", "eth.orbit."} {
 				if field, ok := strings.CutPrefix(key, family); ok {
 					rec.data[field] = plain(kv.Value)
 				}
@@ -170,7 +174,7 @@ func TestCLNeedsTheFamily(t *testing.T) {
 	exporter := &recordingExporter{}
 	clearOTELEnv(t)
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-1")
-	e, err := New(context.Background(), Config{Events: FamilyPQ, Exporter: exporter, flush: time.Hour})
+	e, err := New(context.Background(), Config{Events: FamilyOrbit, Exporter: exporter, flush: time.Hour})
 	require.NoError(t, err)
 	defer func() { _ = e.Shutdown(context.Background()) }()
 	cl := NewCL(e, Chain{SlotDuration: time.Second})

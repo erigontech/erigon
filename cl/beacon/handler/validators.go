@@ -824,6 +824,9 @@ func (a *ApiHandler) GetEthV1ValidatorAggregateAttestation(w http.ResponseWriter
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid slot: %w", err))
 	}
+	if a.ethClock != nil && a.beaconChainCfg != nil && a.ethClock.StateVersionByEpoch(slotNum/a.beaconChainCfg.SlotsPerEpoch) >= clparams.IzarVersion {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("attestation aggregation is disabled in Izar"))
+	}
 
 	attDataRootHash := common.HexToHash(attDataRoot)
 	att := a.aggregatePool.GetAggregatationByRoot(attDataRootHash)
@@ -862,6 +865,9 @@ func (a *ApiHandler) GetEthV2ValidatorAggregateAttestation(w http.ResponseWriter
 
 	attDataRootHash := common.HexToHash(attDataRoot)
 	version := a.ethClock.StateVersionByEpoch(slotNum / a.beaconChainCfg.SlotsPerEpoch)
+	if version >= clparams.IzarVersion {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("attestation aggregation is disabled in Izar"))
+	}
 	var att *solid.Attestation
 	if version.Before(clparams.ElectraVersion) {
 		att = a.aggregatePool.GetAggregatationByRoot(attDataRootHash)

@@ -21,6 +21,7 @@ import (
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
@@ -124,6 +125,22 @@ func (a *ApiHandler) GetLighthouseValidatorInclusionGlobal(w http.ResponseWriter
 		if previousEpochParticipation == nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for previous epoch"))
 		}
+		if a.beaconChainCfg.GetCurrentStateVersion(epoch) >= clparams.IzarVersion {
+			activeBalance = a.totalActiveStake(validatorSet, epoch)
+		}
+		if a.beaconChainCfg.GetCurrentStateVersion(prevEpoch) >= clparams.IzarVersion {
+			prevValidatorSet := validatorSet
+			if prevEpoch != epoch {
+				prevValidatorSet, err = a.forkchoiceStore.GetValidatorSet(prevRoot)
+				if err != nil {
+					return nil, err
+				}
+				if prevValidatorSet == nil {
+					return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validator set not found for previous epoch"))
+				}
+			}
+			prevActiveBalance = a.totalActiveStake(prevValidatorSet, prevEpoch)
+		}
 		return newBeaconResponse(a.computeLighthouseValidatorInclusionGlobal(epoch, activeBalance, prevActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
 	}
 
@@ -161,7 +178,37 @@ func (a *ApiHandler) GetLighthouseValidatorInclusionGlobal(w http.ResponseWriter
 	if previousEpochParticipation == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for previous epoch"))
 	}
-	return newBeaconResponse(a.computeLighthouseValidatorInclusionGlobal(epoch, epochData.TotalActiveBalance, prevEpochData.TotalActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
+	currentActiveBalance := epochData.TotalActiveBalance
+	previousActiveBalance := prevEpochData.TotalActiveBalance
+	if a.beaconChainCfg.GetCurrentStateVersion(epoch) >= clparams.IzarVersion {
+		currentActiveBalance = a.totalActiveStake(validatorSet, epoch)
+	}
+	if a.beaconChainCfg.GetCurrentStateVersion(prevEpoch) >= clparams.IzarVersion {
+		if prevEpoch == epoch {
+			previousActiveBalance = currentActiveBalance
+		} else {
+			prevValidatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, stateGetter, prevEpoch*a.beaconChainCfg.SlotsPerEpoch)
+			if err != nil {
+				return nil, historicalValidatorsError(err)
+			}
+			if prevValidatorSet == nil {
+				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validator set not found for previous epoch"))
+			}
+			previousActiveBalance = a.totalActiveStake(prevValidatorSet, prevEpoch)
+		}
+	}
+	return newBeaconResponse(a.computeLighthouseValidatorInclusionGlobal(epoch, currentActiveBalance, previousActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
+}
+
+func (a *ApiHandler) totalActiveStake(validatorSet *solid.ValidatorSet, epoch uint64) uint64 {
+	var total uint64
+	validatorSet.Range(func(_ int, v solid.ValidatorView, _ int) bool {
+		if v.Active(epoch) {
+			total += v.EffectiveBalance()
+		}
+		return true
+	})
+	return max(total, a.beaconChainCfg.EffectiveBalanceIncrement)
 }
 
 func (a *ApiHandler) computeLighthouseValidatorInclusionGlobal(epoch, currentActiveGwei, previousActiveGwei uint64, validatorSet *solid.ValidatorSet, currentEpochParticipation, previousEpochParticipation *solid.ParticipationBitList) *LighthouseValidatorInclusionGlobal {
