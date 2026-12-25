@@ -34,7 +34,7 @@ func TestCaplinFloorsAt(t *testing.T) {
 		},
 		{
 			name:      "sidecar distance",
-			retention: clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Slot: distance}},
+			retention: clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: distance}},
 			want:      caplinIntegrityFloors{0, false, currentSlot - distance, false},
 		},
 		{

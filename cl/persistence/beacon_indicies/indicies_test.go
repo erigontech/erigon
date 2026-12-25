@@ -125,7 +125,7 @@ func TestCaplinRetention(t *testing.T) {
 	for _, want := range []clparams.CaplinRetention{
 		{},
 		{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 9_000_000}},
-		{Sidecars: clparams.CaplinFloor{Slot: 131_072}},
+		{Sidecars: clparams.CaplinFloor{Distance: 131_072}},
 	} {
 		require.NoError(t, WriteCaplinRetention(tx, want))
 		got, err := ReadCaplinRetention(tx)
@@ -134,7 +134,7 @@ func TestCaplinRetention(t *testing.T) {
 	}
 	value, err := tx.GetOne(kv.DatabaseInfo, caplinRetentionKey)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"Blocks":false,"States":false,"Sidecars":{"Archive":false,"Slot":131072}}`, string(value))
+	require.JSONEq(t, `{"Blocks":false,"States":false,"Sidecars":{"Archive":false,"Slot":0,"Distance":131072}}`, string(value))
 
 	for _, invalid := range []string{`{"Future":true}`, `{"Sidecars":{"Future":true}}`, `null`, `{}{}`} {
 		require.NoError(t, tx.Put(kv.DatabaseInfo, caplinRetentionKey, []byte(invalid)))

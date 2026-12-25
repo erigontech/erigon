@@ -99,7 +99,7 @@ func TestBlobHistoryDownloaderStartsForASidecarDistance(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			caplin := clparams.CaplinConfig{ImmediateBlobsBackfilling: tc.immediate}
-			caplin.Retention.Sidecars.Slot = tc.distance
+			caplin.Retention.Sidecars.Distance = tc.distance
 			cfg := ClStagesCfg(t.Context(), nil, nil, clock, beacon, nil, nil, nil, nil, nil, nil,
 				datadir.New(t.TempDir()), caplin, nil, nil, nil, nil, nil)
 			t.Cleanup(func() { require.NoError(t, cfg.Close()) })
@@ -137,7 +137,7 @@ func TestClStagesCfgBackfillsOneWindowForSidecarDistance(t *testing.T) {
 		t.Cleanup(snapshots.Close)
 		reader := &blobBackfillBlockReader{}
 		var caplin clparams.CaplinConfig
-		caplin.Retention.Sidecars.Slot = 48
+		caplin.Retention.Sidecars.Distance = 48
 		cfg := ClStagesCfg(t.Context(), client, nil, clock, &beacon, nil, nil, store, db, snapshots, reader,
 			dirs, caplin, nil, nil, nil, nil, nil)
 		t.Cleanup(func() { require.NoError(t, cfg.Close()) })
@@ -644,7 +644,7 @@ func TestHistoryDownloadFetchesOneWindowOfBlocksForSidecarDistance(t *testing.T)
 				indiciesDB:   db,
 				sn:           snapshots,
 				logger:       log.New(),
-				caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Slot: tc.distance}}},
+				caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: tc.distance}}},
 			}, t.Context(), log.New())
 
 			require.ErrorIs(t, err, stop)

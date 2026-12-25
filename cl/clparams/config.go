@@ -129,7 +129,7 @@ func (c CaplinConfig) SnapshotBlobsFromSlot() uint64 {
 	if c.IsDevnet() {
 		return 0
 	}
-	return c.Retention.Sidecars.FromSlot()
+	return c.Retention.Sidecars.Slot
 }
 
 func (c CaplinConfig) HaveInvalidDevnetParams() bool {
