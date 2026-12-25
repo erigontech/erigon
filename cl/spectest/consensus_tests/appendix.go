@@ -321,12 +321,12 @@ func addSszTests() {
 		With("AggregationBits", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) progressiveBitList {
 			return progressiveBitList{solid.NewBitList(0, int(cfg.MaxCommitteesPerSlot*cfg.MaxValidatorsPerCommittee))}
 		})).
-		With("Attestations", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.Attestation] {
-			return gloasBody(cfg).Attestations
-		})).
-		With("AttesterSlashings", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.AttesterSlashing] {
-			return gloasBody(cfg).AttesterSlashings
-		})).
+		With("Attestations", sszStaticTestNewObjectByFunc(func(v clparams.StateVersion) *solid.ListSSZ[*solid.Attestation] {
+			return cltypes.NewBeaconBody(&clparams.MainnetBeaconConfig, v).Attestations
+		}, runAfterVersion(clparams.GloasVersion))).
+		With("AttesterSlashings", sszStaticTestNewObjectByFunc(func(v clparams.StateVersion) *solid.ListSSZ[*cltypes.AttesterSlashing] {
+			return cltypes.NewBeaconBody(&clparams.MainnetBeaconConfig, v).AttesterSlashings
+		}, runAfterVersion(clparams.GloasVersion))).
 		With("AttestingIndices", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) progressiveUint64List {
 			return progressiveUint64List{cltypes.NewIndexedAttestationWithConfig(clparams.GloasVersion, cfg).AttestingIndices}
 		})).
