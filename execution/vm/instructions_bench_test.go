@@ -257,7 +257,7 @@ func BenchmarkOpIsZero(b *testing.B) {
 func BenchmarkOpMstore(bench *testing.B) {
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = withTestStack(&CallContext{})
+		callContext = &CallContext{}
 	)
 
 	callContext.Memory.Resize(64)
@@ -275,7 +275,7 @@ func BenchmarkOpMstore(bench *testing.B) {
 func BenchmarkOpMstore8(bench *testing.B) {
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = withTestStack(&CallContext{})
+		callContext = &CallContext{}
 	)
 
 	callContext.Memory.Resize(64)
@@ -293,7 +293,7 @@ func BenchmarkOpMstore8(bench *testing.B) {
 func BenchmarkOpReturn(bench *testing.B) {
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = withTestStack(&CallContext{})
+		callContext = &CallContext{}
 	)
 
 	callContext.Memory.Resize(64)
@@ -323,7 +323,7 @@ func BenchmarkOpPush32(bench *testing.B) {
 func BenchmarkOpKeccak256(bench *testing.B) {
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = withTestStack(&CallContext{})
+		callContext = &CallContext{}
 	)
 	callContext.Memory.Resize(32)
 	pc := uint64(0)
@@ -340,7 +340,7 @@ func BenchmarkOpKeccak256(bench *testing.B) {
 func opBenchmark(b *testing.B, op executionFunc, args ...string) {
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = withTestStack(&CallContext{})
+		callContext = &CallContext{}
 	)
 
 	// convert args
@@ -364,7 +364,7 @@ func opBenchmark(b *testing.B, op executionFunc, args ...string) {
 // a bare top-- to isolate the push cost.
 func benchPush(bench *testing.B, op OpCode, code []byte) {
 	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-	callContext := withTestStack(&CallContext{})
+	callContext := &CallContext{}
 	callContext.Contract.Code = code
 	execute := newAmsterdamInstructionSet()[op].execute
 	pc := uint64(0)
@@ -380,7 +380,7 @@ func BenchmarkLog3(b *testing.B) {
 			ts := state.New(state.NewNoopReader())
 			defer ts.Close()
 			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
-			scope := withTestStack(&CallContext{Contract: *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})})
+			scope := &CallContext{Contract: *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})}
 			scope.Memory.Resize(uint64(size + 6))
 			op := makeLog(3)
 			var offset uint64
@@ -500,7 +500,7 @@ func BenchmarkExpNegativeOne(b *testing.B) {
 		{"other_large_base", uint256.Int{3, 4, 5, 6}, uint256.Int{13}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			scope := withTestStack(&CallContext{})
+			scope := &CallContext{}
 			b.ReportAllocs()
 			for b.Loop() {
 				scope.Stack.Reset()
@@ -536,7 +536,7 @@ func BenchmarkOpTransientStorage(b *testing.B) {
 			defer ts.Close()
 			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 			addr := accounts.InternAddress(common.Address{1})
-			scope := withTestStack(&CallContext{Contract: *NewContract(addr, addr, uint256.Int{})})
+			scope := &CallContext{Contract: *NewContract(addr, addr, uint256.Int{})}
 			tstore := func(key, val uint256.Int) {
 				scope.Stack.push(val)
 				scope.Stack.push(key)

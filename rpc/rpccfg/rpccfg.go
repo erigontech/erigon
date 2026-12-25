@@ -73,7 +73,6 @@ type BaseApiConfig struct {
 	Dirs              datadir.Dirs
 	BlockRangeLimit   int
 	GetLogsMaxResults int
-	GetLogsMaxBytes   int
 	LogQueryLimit     int
 }
 

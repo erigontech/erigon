@@ -45,36 +45,35 @@ func JoinIndexRanges(q IndexQuery, indexRange func(name InvertedIdx, k []byte, f
 	if len(q.Clauses) == 0 {
 		return nil, ErrEmptyIndexQuery
 	}
+	keys := 0
 	for _, clause := range q.Clauses {
+		keys += len(clause)
 		if len(clause) == 0 {
 			return nil, ErrEmptyIndexQuery
 		}
 	}
+	opened := make([]stream.U64, 0, keys)
 	unions := make([]stream.U64, len(q.Clauses))
-	closeUnions := func() {
-		for _, u := range unions {
-			if u != nil {
-				u.Close()
-			}
-		}
-	}
 	for i, clause := range q.Clauses {
 		for _, k := range clause {
 			it, err := indexRange(k.Idx, k.Key, q.FromTs, q.ToTs, q.Asc, Unlim)
 			if err != nil {
-				closeUnions()
+				for _, o := range opened {
+					o.Close()
+				}
 				return nil, err
 			}
+			opened = append(opened, it)
 			unions[i] = stream.Union[uint64](unions[i], it, q.Asc, Unlim)
 		}
 	}
+	joined := &joinedIndexRanges{U64: stream.EmptyU64, opened: opened}
 	var first uint64
 	var found bool
 	for i := 2; i < len(unions); i++ {
 		it := unions[i]
 		if _, paginated := it.(*stream.Paginated[uint64]); !paginated && !it.HasNext() {
-			closeUnions()
-			return stream.EmptyU64, nil
+			return joined, nil
 		}
 		if p, ok := it.(interface{ PeekTxNum() (uint64, bool) }); ok {
 			n, ok := p.PeekTxNum()
@@ -86,7 +85,7 @@ func JoinIndexRanges(q IndexQuery, indexRange func(name InvertedIdx, k []byte, f
 	if found {
 		if seek, ok := unions[0].(stream.Seeker[uint64]); ok && seek.CanSeek() {
 			if err := seek.Seek(first); err != nil {
-				closeUnions()
+				joined.Close()
 				return nil, err
 			}
 		}
@@ -95,5 +94,27 @@ func JoinIndexRanges(q IndexQuery, indexRange func(name InvertedIdx, k []byte, f
 	for _, it := range unions[1:] {
 		res = stream.Intersect[uint64](res, it, q.Asc, Unlim)
 	}
-	return res, nil
+	joined.U64 = res
+	return joined, nil
+}
+
+// joinedIndexRanges closes every opened stream: Union and Intersect drop empty inputs without closing them.
+type joinedIndexRanges struct {
+	stream.U64
+	opened []stream.U64
+}
+
+func (j *joinedIndexRanges) CanSeek() bool {
+	s, ok := j.U64.(stream.Seeker[uint64])
+	return ok && s.CanSeek()
+}
+
+func (j *joinedIndexRanges) Seek(v uint64) error {
+	return j.U64.(stream.Seeker[uint64]).Seek(v)
+}
+
+func (j *joinedIndexRanges) Close() {
+	for _, o := range j.opened {
+		o.Close()
+	}
 }

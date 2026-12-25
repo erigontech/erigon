@@ -172,6 +172,7 @@ func TestEthExistAfterConstructorSelfDestruct(t *testing.T) {
 	for name, cache := range map[string]kvcache.Cache{
 		"latest_batch":   kvcache.NewLatestBatchCache(),
 		"snapshot_batch": kvcache.NewSnapshotBatchCache(),
+		"coherent":       kvcache.New(kvcache.DefaultCoherentConfig),
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
@@ -260,7 +261,7 @@ func TestForkchoiceInvalidatesDeletedStorageAndCode(t *testing.T) {
 				accountExists  bool
 				contractExists bool
 			}
-			cache := kvcache.NewSnapshotBatchCache()
+			cache := kvcache.New(kvcache.DefaultCoherentConfig)
 			assertCachedState := func(want headState) {
 				t.Helper()
 				headNum := want.block.NumberU64()

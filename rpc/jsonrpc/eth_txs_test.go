@@ -41,7 +41,7 @@ import (
 // has no hash to report.
 func TestGetTransactionByBlockNumberAndIndex_PendingBlockPricesWithBaseFee(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithTxPool())
-	stateCache := kvcache.NewSnapshotBatchCache()
+	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
 
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
 	txPool := txpoolproto.NewTxpoolClient(conn)

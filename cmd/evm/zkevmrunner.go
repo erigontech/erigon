@@ -22,7 +22,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
-	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -163,7 +162,7 @@ func loadZkevmWitnesses(files []string) (map[zkevmWitnessKey]*testutil.ExpectedW
 	differs := make(map[zkevmWitnessKey]bool)
 	tm := newZkevmFailMatcher()
 	for _, fname := range files {
-		err := decodeFixtures(fname, func(name string, raw jsontext.Value, _ int64) error {
+		err := decodeFixtures(fname, func(name string, dec *json.Decoder) error {
 			excluded := tm.CheckFailureForName(filepath.ToSlash(fname)+"/"+name, nil) != nil
 			var test struct {
 				Network string
@@ -174,7 +173,7 @@ func loadZkevmWitnesses(files []string) (map[zkevmWitnessKey]*testutil.ExpectedW
 					Witness         *testutil.ExpectedWitness `json:"executionWitness"`
 				}
 			}
-			if err := json.Unmarshal(raw, &test); err != nil {
+			if err := dec.Decode(&test); err != nil {
 				return err
 			}
 			for _, block := range test.Blocks {
@@ -303,10 +302,10 @@ func runZkevmTestsParallel(root string, files []string, re *regexp.Regexp, witne
 func runZkevmTestFile(root, fname string, re *regexp.Regexp, witnesses map[zkevmWitnessKey]*testutil.ExpectedWitness) ([]testResult, error) {
 	relPath := relName(root, fname)
 	var results []testResult
-	err := decodeFixtures(fname, func(key string, raw jsontext.Value, _ int64) error {
+	err := decodeFixtures(fname, func(key string, dec *json.Decoder) error {
 		// Decode a test the filter skips too: a fixture that does not decode fails the file.
 		test := new(testutil.WitnessBlockTest)
-		if err := json.Unmarshal(raw, test); err != nil {
+		if err := dec.Decode(test); err != nil {
 			return err
 		}
 		name := relPath + "/" + key
@@ -351,45 +350,46 @@ func spoolToTempFile(path string) (string, error) {
 
 // decodeFixtures streams the fixtures of fname to fn one at a time: some
 // fixture files are hundreds of MB, and decoding a whole file at once would
-// keep every fixture of every worker's current file in memory. fn gets the
-// fixture's JSON, valid until fn returns, and its offset in the file.
-// encoding/json's Decoder.Decode would scan each fixture twice before its
-// UnmarshalJSON parses it again.
-func decodeFixtures(fname string, fn func(name string, raw jsontext.Value, offset int64) error) error {
+// keep every fixture of every worker's current file in memory. fn must decode
+// exactly one value from dec, the fixture.
+func decodeFixtures(fname string, fn func(name string, dec *json.Decoder) error) error {
 	f, err := os.Open(fname)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	dec := jsontext.NewDecoder(f)
-	if tok, err := dec.ReadToken(); err != nil {
+	dec := json.NewDecoder(f)
+	if tok, err := dec.Token(); err != nil {
 		return err
-	} else if tok.Kind() != '{' {
+	} else if tok != json.Delim('{') {
 		return errors.New("not a JSON object of fixtures")
 	}
 	seen := make(map[string]struct{})
-	for dec.PeekKind() != '}' {
-		tok, err := dec.ReadToken()
+	for dec.More() {
+		tok, err := dec.Token()
 		if err != nil {
 			return err
 		}
-		name := tok.String()
+		name, ok := tok.(string)
+		if !ok {
+			return errors.New("not a JSON object of fixtures")
+		}
 		if _, ok := seen[name]; ok {
 			return fmt.Errorf("duplicate fixture %s", name)
 		}
 		seen[name] = struct{}{}
-		raw, err := dec.ReadValue()
-		if err != nil {
+		start := dec.InputOffset()
+		if err := fn(name, dec); err != nil {
 			return fmt.Errorf("fixture %s: %w", name, err)
 		}
-		if err := fn(name, raw, dec.InputOffset()-int64(len(raw))); err != nil {
-			return fmt.Errorf("fixture %s: %w", name, err)
+		if dec.InputOffset() == start {
+			return fmt.Errorf("fixture %s: not decoded", name)
 		}
 	}
-	if _, err := dec.ReadToken(); err != nil {
+	if _, err := dec.Token(); err != nil {
 		return err
 	}
-	if _, err := dec.ReadToken(); err != io.EOF {
+	if _, err := dec.Token(); err != io.EOF {
 		return errors.New("trailing data after the fixtures object")
 	}
 	return nil

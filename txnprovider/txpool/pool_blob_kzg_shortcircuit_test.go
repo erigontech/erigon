@@ -50,7 +50,7 @@ func seedBlobKZGTestPool(t testing.TB, ctx context.Context) *TxPool {
 	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	db := mdbxtest.NewTestPoolDB(t)
 	cfg := txpoolcfg.DefaultConfig
-	sendersCache := newAnnouncedStateCache()
+	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
 	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, testforks.Forks["Cancun"],
 		nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(t, err)

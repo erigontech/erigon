@@ -109,7 +109,7 @@ func TestFeeHistory(t *testing.T) {
 				expBaseFee++
 			}
 
-			if first != c.expFirst {
+			if first.Uint64() != c.expFirst {
 				t.Fatalf("Test case %d: first block mismatch, want %d, got %d", i, c.expFirst, first)
 			}
 			if len(reward) != expReward {
@@ -284,7 +284,7 @@ func TestFeeHistoryValues(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, c.wantFetches, backend.fetches.Load()-before)
 
-			require.Equal(t, uint64(1), oldest)
+			require.Equal(t, uint64(1), oldest.Uint64())
 			var wantReward [][]hexutil.U256
 			for _, row := range c.wantReward {
 				r := make([]hexutil.U256, len(row))

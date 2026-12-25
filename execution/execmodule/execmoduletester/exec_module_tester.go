@@ -969,7 +969,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		readAheader,
 		func() error { return nil },
 		execmodule.WithStateTransitionObserver(opt.stateTransitionObserver),
-		execmodule.WithBlockRetire(blockRetire),
 	)
 	mock.ForkValidator = mock.ExecModule.ForkValidator()
 

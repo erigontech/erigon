@@ -23,7 +23,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"os"
@@ -300,7 +299,6 @@ func runBlockTest(ctx *cli.Command, fname string, filter testFilter, reportPath 
 
 // A fixture decodes from JSON and runs on the BlockTest newTest returns with it.
 type fixture interface {
-	json.Unmarshaler
 	RunCLI() error
 }
 
@@ -310,12 +308,17 @@ type fixture interface {
 func runFixtures(ctx *cli.Command, fname string, filter testFilter, reportPath func(ethconfig.BlockExecutionPath), newTest func() (fixture, *testutil.BlockTest)) ([]testResult, error) {
 	results := []testResult{}
 	var unreadable []error
-	err := decodeFixtures(fname, func(name string, raw jsontext.Value, _ int64) error {
+	err := decodeFixtures(fname, func(name string, dec *json.Decoder) error {
 		if !filter.includeCase(fname, name) {
-			return nil
+			var skipped json.RawMessage
+			return dec.Decode(&skipped)
 		}
 		test, bt := newTest()
-		if err := test.UnmarshalJSON(raw); err != nil {
+		start := dec.InputOffset()
+		if err := dec.Decode(test); err != nil {
+			if dec.InputOffset() == start {
+				return err // a syntax error: the decoder cannot move on to the next fixture
+			}
 			results = append(results, unreadableFixture(name, err))
 			unreadable = append(unreadable, fmt.Errorf("fixture %s: %w", name, err))
 			return nil

@@ -28,7 +28,7 @@ import (
 const startupFlushEvery = time.Second
 
 // startupWriter owns the only write tx while a startup batch executes over a read-only tx. It prunes and commits
-// first, then calls pruned, so the batch's read txs reopen and MDBX can reuse the freed pages. Then it opens the batch's write tx and flushes into it the writes
+// first, so MDBX can reuse the freed pages later. Then it opens the batch's write tx and flushes into it the writes
 // that the exec loop and the commitment calculator hand off; the batch commits in that tx, once, at its end. MDBX
 // binds a write tx to its OS thread, so the commit runs on the writer's goroutine.
 type startupWriter struct {
@@ -42,18 +42,17 @@ type startupWriter struct {
 // in the order they were handed off.
 type handOffs struct{ buffered, commitment <-chan kv.BufferedWrites }
 
-func startWriter(ctx context.Context, db kv.TemporalRwDB, prune func(context.Context, kv.RwTx) error, pruned func(), handOffs handOffs) *startupWriter {
+func startWriter(ctx context.Context, db kv.TemporalRwDB, prune func(context.Context, kv.RwTx) error, handOffs handOffs) *startupWriter {
 	ctx, cancel := context.WithCancel(ctx)
 	w := &startupWriter{commit: make(chan func(kv.TemporalRwTx) error), done: make(chan error, 1), cancel: cancel, handOffs: handOffs}
-	go func() { w.done <- w.run(ctx, db, prune, pruned) }()
+	go func() { w.done <- w.run(ctx, db, prune) }()
 	return w
 }
 
-func (w *startupWriter) run(ctx context.Context, db kv.TemporalRwDB, prune func(context.Context, kv.RwTx) error, pruned func()) error {
+func (w *startupWriter) run(ctx context.Context, db kv.TemporalRwDB, prune func(context.Context, kv.RwTx) error) error {
 	if err := pruneAndCommit(ctx, db, prune); err != nil {
 		return fmt.Errorf("prune: %w", err)
 	}
-	pruned()
 	tx, err := db.BeginTemporalRw(ctx) //nolint:gocritic
 	if err != nil {
 		return err

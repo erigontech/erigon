@@ -223,7 +223,7 @@ func TestFrameTransactionRPCUnexecutedGasPrice(t *testing.T) {
 
 		withRewards, err := api.FeeHistory(m.Ctx, 2, rpc.LatestBlockNumber, []float64{50})
 		require.NoError(t, err)
-		require.Equal(t, uint64(1), uint64(withRewards.OldestBlock))
+		require.Equal(t, uint64(1), withRewards.OldestBlock.ToInt().Uint64())
 		require.Len(t, withRewards.Reward, 1, "only the executed parent has receipts")
 	})
 }

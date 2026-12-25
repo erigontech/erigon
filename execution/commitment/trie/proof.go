@@ -22,8 +22,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/holiman/uint256"
-
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
@@ -578,7 +576,7 @@ func VerifyAccountProofByHash(stateRoot common.Hash, accountKey common.Hash, pro
 		switch {
 		case proof.Nonce != 0:
 			return errors.New("account is not in state, but has non-zero nonce")
-		case !(*uint256.Int)(balance).IsZero():
+		case balance.ToInt().Sign() != 0:
 			return errors.New("account is not in state, but has balance")
 		case proof.StorageHash != common.Hash{}:
 			return errors.New("account is not in state, but has non-empty storage hash")
@@ -591,7 +589,7 @@ func VerifyAccountProofByHash(stateRoot common.Hash, accountKey common.Hash, pro
 
 	expected, err := rlp.EncodeToBytes([]any{
 		uint64(proof.Nonce),
-		(*uint256.Int)(balance).Bytes(),
+		balance.ToInt().Bytes(),
 		proof.StorageHash,
 		proof.CodeHash,
 	})
@@ -621,7 +619,7 @@ func VerifyStorageProofByHash(storageRoot common.Hash, keyHash common.Hash, proo
 		proof.Value = new(hexutil.U256)
 	}
 	if storageRoot == empty.RootHash || storageRoot == (common.Hash{}) {
-		if !(*uint256.Int)(proof.Value).IsZero() {
+		if proof.Value.ToInt().Sign() != 0 {
 			return errors.New("empty storage root cannot have non-zero values")
 		}
 		// if storage root is zero (0000000) then we should have an empty proof
@@ -652,8 +650,8 @@ func VerifyStorageProofByHash(storageRoot common.Hash, keyHash common.Hash, proo
 	}
 
 	var expected []byte
-	if value != nil || !(*uint256.Int)(proof.Value).IsZero() {
-		expected, err = rlp.EncodeToBytes((*uint256.Int)(proof.Value).Bytes())
+	if value != nil || proof.Value.ToInt().Sign() != 0 {
+		expected, err = rlp.EncodeToBytes(proof.Value.ToInt().Bytes())
 		if err != nil {
 			return err
 		}

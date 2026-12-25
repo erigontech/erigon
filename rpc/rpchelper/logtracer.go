@@ -132,7 +132,7 @@ func (t *LogTracer) captureTransfer(from, to accounts.Address, value *uint256.In
 		common.BytesToHash(fromValue[:]),
 		common.BytesToHash(toValue[:]),
 	}
-	valueHash := value.Bytes32()
+	valueHash := common.BigToHash(value.ToBig())
 	t.captureLog(transferAddress, topics, valueHash[:])
 }
 

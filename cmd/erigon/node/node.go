@@ -24,7 +24,6 @@ import "C"
 
 import (
 	"context"
-	"errors"
 	"net/http"
 
 	"github.com/urfave/cli/v3"
@@ -146,7 +145,7 @@ func New(
 
 	ethereum, err := eth.New(ctx, node, ethConfig, downloaderCfg, logger, tracer)
 	if err != nil {
-		return nil, errors.Join(err, node.Close())
+		return nil, err
 	}
 	err = ethereum.Init(node, ethConfig)
 	if err != nil {

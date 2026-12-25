@@ -415,6 +415,9 @@ called on an evicted filter return `filter not found`, and `eth_uninstallFilter`
 
 Logs returned by `eth_getFilterChanges` for a log filter, and logs pushed by
 `eth_subscribe("logs")`, carry the block time as `blockTimestamp`, as `eth_getLogs` does.
+They are only the logs inside the filter's block range: a block number as `fromBlock` or
+`toBlock` drops the logs of the blocks outside it, while a tag such as `latest` leaves
+that side open. `blockHash` does not limit them.
 
 Change the window, or turn eviction off entirely, with:
 
@@ -430,7 +433,7 @@ their connection does.
 
 `eth_getLogs` rejects a request whose `toBlock - fromBlock` is above `--rpc.blockrange.limit`
 (default `1000`), whose result would exceed `--rpc.logs.maxresults` (default `20000`
-logs) or `--rpc.logs.maxbytes` (default 160 MiB of JSON), or with more than `--rpc.logs.querylimit` (default `1000`) addresses or topic
+logs), or with more than `--rpc.logs.querylimit` (default `1000`) addresses or topic
 alternatives. See [Configuring Erigon](../fundamentals/configuring-erigon#rpc--api).
 
 ### Subscriptions

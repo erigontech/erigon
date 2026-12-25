@@ -17,8 +17,6 @@
 package state
 
 import (
-	"slices"
-
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -93,7 +91,7 @@ func (r *ReceiptState) StampReceipt(receipt *types.Receipt) {
 
 // Logs returns the block's aggregated logs in order. The entries are owned by the
 // aggregate; a caller that holds them past the next reset must copy.
-func (r *ReceiptState) Logs() types.Logs { return slices.Clip(r.logs.entries) }
+func (r *ReceiptState) Logs() types.Logs { return r.logs.entries }
 
 // TruncateLogs discards the logs of a transaction rejected after execution.
 func (r *ReceiptState) TruncateLogs(n int) { r.logs.truncate(n) }

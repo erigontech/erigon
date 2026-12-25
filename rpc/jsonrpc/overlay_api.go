@@ -404,7 +404,6 @@ blockLoop:
 	}
 
 	logs := []*types.Log{}
-	size := logsSize{limit: api.getLogsMaxBytes}
 	for idx := range results {
 		res := results[idx]
 		if res == nil {
@@ -412,9 +411,6 @@ blockLoop:
 		}
 		if res.Error != "" {
 			return nil, fmt.Errorf("block %d: %s", res.BlockNumber, res.Error)
-		}
-		if err := size.add(res.Logs); err != nil {
-			return nil, err
 		}
 		for _, l := range res.Logs {
 			if api.getLogsMaxResults != 0 && len(logs) >= api.getLogsMaxResults {

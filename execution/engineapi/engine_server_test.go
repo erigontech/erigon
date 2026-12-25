@@ -1410,7 +1410,7 @@ func oneBlockStep(mockSentry *execmoduletester.ExecModuleTester, require *requir
 }
 
 func newBaseApiForTest(m *execmoduletester.ExecModuleTester) *jsonrpc.BaseAPI {
-	stateCache := kvcache.NewSnapshotBatchCache()
+	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
 	return jsonrpc.NewBaseApi(nil, stateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 }
 

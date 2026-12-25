@@ -504,11 +504,6 @@ var (
 		Usage: "Maximum number of logs returned by eth_getLogs, eth_getFilterLogs, erigon_getLogs, erigon_getLatestLogs (0 = unlimited)",
 		Value: 20_000,
 	}
-	RpcGetLogsMaxBytes = cli.IntFlag{
-		Name:  "rpc.logs.maxbytes",
-		Usage: "Maximum JSON size in bytes of the logs returned by eth_getLogs, eth_getFilterLogs, erigon_getLogs, erigon_getLatestLogs, estimated from below while they are collected (0 = unlimited)",
-		Value: 160 << 20,
-	}
 	RpcLogQueryLimit = cli.IntFlag{
 		Name:  "rpc.logs.querylimit",
 		Usage: "Maximum number of alternative addresses or topics allowed per search position in eth_getLogs and eth_getFilterLogs filter criteria (<=0 = unlimited)",
@@ -612,12 +607,10 @@ var (
 		Name:  "rpc.allow-unprotected-txs",
 		Usage: "Allow for unprotected (non-EIP155 signed) transactions to be submitted via RPC",
 	}
-	// Deprecated: no longer has any effect; kept so that existing command lines still start.
 	StateCacheFlag = cli.StringFlag{
-		Name:   "state.cache",
-		Value:  "0MB",
-		Usage:  "(DEPRECATED: No longer has any effect) Amount of data to store in StateCache.",
-		Hidden: true,
+		Name:  "state.cache",
+		Value: "0MB",
+		Usage: "Amount of data to store in StateCache (enabled if no --datadir set). Set 0 to disable StateCache. Defaults to 0MB",
 	}
 
 	// Network Settings

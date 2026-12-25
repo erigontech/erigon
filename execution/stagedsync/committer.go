@@ -152,8 +152,7 @@ type commitmentCalculator struct {
 	asOfReader *asOfStateReader
 
 	// roTx is a persistent read-only transaction living for the calculator's lifetime.
-	roTx    kv.TemporalTx
-	roTxGen uint64
+	roTx kv.TemporalTx
 
 	readAtNum    uint64
 	readAtHash   common.Hash
@@ -258,7 +257,6 @@ func newCommitmentCalculator(
 
 	// Persistent read-only tx for lazy-loading state, living for the calculator's
 	// lifetime. Rolled back in Stop() (not deferred here).
-	roTxGen := doms.ReadTxGen()
 	roTx, err := db.BeginTemporalRo(workCtx) //nolint:gocritic
 	if err != nil {
 		// A cancellation here often carries a richer cause (why the batch aborted);
@@ -286,7 +284,6 @@ func newCommitmentCalculator(
 		spare:                spareUpdates,
 		asOfReader:           asOfReader,
 		roTx:                 roTx,
-		roTxGen:              roTxGen,
 		signalCtx:            signalCtx,
 		in:                   in,
 		blockRequests:        blockRequests,
@@ -371,9 +368,6 @@ func (cc *commitmentCalculator) loop(ctx context.Context) {
 			// off for the remaining pre-window blocks.
 			reqs = cc.drainBlockRequests(ctx, reqs)
 			cc.handleMessage(ctx, result)
-			if _, ok := result.(*blockResult); ok {
-				cc.reopenRoTx(ctx)
-			}
 		case req, ok := <-reqs:
 			reqs = cc.acceptBlockRequest(ctx, reqs, req, ok)
 		case <-logEvery.C:
@@ -382,23 +376,6 @@ func (cc *commitmentCalculator) loop(ctx context.Context) {
 			}
 		}
 	}
-}
-
-// reopenRoTx moves the calculator to a new read tx after SharedDomains.ReopenReadTxs. Call it at a block end: the
-// block base reads through roTx until the next block sets a new one. If the reopen fails, it keeps the old tx.
-func (cc *commitmentCalculator) reopenRoTx(ctx context.Context) {
-	gen := cc.doms.ReadTxGen()
-	if gen == cc.roTxGen {
-		return
-	}
-	tx, err := cc.db.BeginTemporalRo(ctx) //nolint:gocritic
-	if err != nil {
-		return
-	}
-	cc.roTx.Rollback()
-	cc.roTx, cc.roTxGen = tx, gen
-	cc.asOfReader.roTx, cc.asOfReader.dr = tx, cc.asOfReader.dr.CloneWithTx(tx)
-	cc.blockBase, cc.blockBaseVM = nil, nil
 }
 
 // acceptBlockRequest handles a request from reqs, returning the channel to keep

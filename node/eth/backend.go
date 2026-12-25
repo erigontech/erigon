@@ -356,9 +356,8 @@ func New(
 			return err
 		}
 
-		return stagedsync.CheckCustomTraceFinished(tx)
+		return nil
 	}); err != nil {
-		rawChainDB.Close()
 		return nil, err
 	}
 
@@ -699,7 +698,7 @@ func New(
 		rpcStateCache = options.rpcStateCacheDecorator(rpcStateCache)
 	}
 	httpRpcCfg := stack.Config().Http
-	httpRpcCfg.StateCache = rpcStateCache
+	httpRpcCfg.StateCache.LocalCache = rpcStateCache
 	ethRpcClient, txPoolRpcClient, miningRpcClient, rpcDaemonStateCache, rpcFilters := rpcdaemoncli.EmbeddedServices(
 		ctx,
 		backend.chainDB,
@@ -905,7 +904,6 @@ func New(
 		backend.readAheader,
 		backend.stopNode,
 		execmodule.WithStateTransitionObserver(options.stateTransitionObserver),
-		execmodule.WithBlockRetire(blockRetire),
 	)
 	backend.execModule.SetPublishedSD(backend.notifications.Events.LatestSD)
 	if backend.txPool != nil {
@@ -1106,11 +1104,6 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 
 	// Clients take the open RPC port as a sign that the Engine API is ready too.
 	engineListening := make(chan struct{})
-	s.bgComponentsEg.Go(func() error {
-		watchDeletedMappings(ctx, config.Dirs, s.logger)
-		return nil
-	})
-
 	s.bgComponentsEg.Go(func() error {
 		select {
 		case <-engineListening:

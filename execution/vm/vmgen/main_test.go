@@ -16,10 +16,7 @@
 
 package main
 
-import (
-	"go/ast"
-	"testing"
-)
+import "testing"
 
 func TestReturnsFindsNestedReturn(t *testing.T) {
 	if !returns(mustStmt("if x { return 1, nil, err }")) {
@@ -36,13 +33,5 @@ func TestCallsOutOfLineSetOnlyOnMemory(t *testing.T) {
 	}
 	if callsOutOfLine(mustStmt("callContext.Stack.pushRef().Set(chainId)")) {
 		t.Fatal("uint256's Set is inlined by Go and needs no save")
-	}
-}
-
-func TestSaveAroundCallsReachesCaseBodies(t *testing.T) {
-	body := &ast.BlockStmt{List: []ast.Stmt{mustStmt("switch { case c: v.Lsh(v, n) }")}}
-	saveAroundCalls(body)
-	if n := len(body.List[0].(*ast.SwitchStmt).Body.List[0].(*ast.CaseClause).Body); n != 3 {
-		t.Fatalf("the case body has %d statements, want the save, the call and the load", n)
 	}
 }

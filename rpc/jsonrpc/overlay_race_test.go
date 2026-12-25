@@ -220,7 +220,7 @@ func newPublishedOverlayTestBase(t *testing.T, m *execmoduletester.ExecModuleTes
 	events.PublishOverlay(doms)
 	t.Cleanup(func() { events.PublishOverlay(nil) })
 	ff := rpchelper.New(m.Ctx, rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, m.Log, events)
-	stateCache := kvcache.NewSnapshotBatchCache()
+	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
 	return newBaseApiWithFiltersForTest(ff, stateCache, m), doms, events, overlayRoTx
 }
 
@@ -712,7 +712,7 @@ func newRemoteModeTestAPI(t *testing.T) (*BaseAPI, *execmoduletester.ExecModuleT
 	m := execmoduletester.New(t)
 	c := insertOverlayRaceChain(t, m)
 	ff := rpchelper.New(m.Ctx, rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, m.Log, nil)
-	base := newBaseApiWithFiltersForTest(ff, kvcache.NewSnapshotBatchCache(), m)
+	base := newBaseApiWithFiltersForTest(ff, kvcache.New(kvcache.DefaultCoherentConfig), m)
 	return base, m, c.TopBlock.Header()
 }
 
@@ -811,7 +811,7 @@ func TestRawHeaderAndBlockReturnNullForPublishedPendingBlock(t *testing.T) {
 	require.NoError(t, err)
 	ff.HandlePendingBlock(&txpoolproto.OnPendingBlockReply{RplBlock: payload})
 
-	base := NewBaseApi(ff, kvcache.NewSnapshotBatchCache(), m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+	base := NewBaseApi(ff, kvcache.New(kvcache.DefaultCoherentConfig), m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	base._blockReader = failBlockWithSendersReader{
 		FullBlockReader: base._blockReader,
 		err:             errors.New("pending selector reached block storage"),
@@ -843,7 +843,7 @@ func TestHeaderHelpersDoNotReturnPublishedPendingHeader(t *testing.T) {
 	require.NoError(t, err)
 	ff.HandlePendingBlock(&txpoolproto.OnPendingBlockReply{RplBlock: payload})
 
-	base := NewBaseApi(ff, kvcache.NewSnapshotBatchCache(), m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+	base := NewBaseApi(ff, kvcache.New(kvcache.DefaultCoherentConfig), m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	tx, err := m.DB.BeginTemporalRo(m.Ctx)
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -1650,7 +1650,7 @@ func TestFeeHistory_SeesOverlayHead(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
+	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
 		"the fee history window must end on the overlay head, not the stale MDBX-committed head")
 	require.NotEmpty(t, got.BaseFee)
 	require.Equal(t, h.overlayHeader.BaseFee.ToBig(), got.BaseFee[0].ToInt(),
@@ -1672,7 +1672,7 @@ func TestFeeHistory_OverlayHeadWithRewards(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, []float64{10})
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
+	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
 		"the fee history window must end on the overlay head, not the stale MDBX-committed head")
 	require.Len(t, got.Reward, 1)
 	require.Len(t, got.Reward[0], 1)
@@ -1823,7 +1823,7 @@ func TestFeeHistory_DeadOverlayBlockNotServedFromCache(t *testing.T) {
 
 	second, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, sibling.Number.Uint64(), uint64(second.OldestBlock))
+	require.Equal(t, sibling.Number.ToBig(), second.OldestBlock.ToInt())
 	require.Equal(t, sibling.BaseFee.ToBig(), second.BaseFee[0].ToInt(),
 		"fees cached for the dead overlay block must not be served for its same-height sibling")
 }
@@ -2000,7 +2000,7 @@ func TestFeeHistory_ReorgedCommittedBlockNotServedFromCache(t *testing.T) {
 
 	second, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, sibling.Number.Uint64(), uint64(second.OldestBlock))
+	require.Equal(t, sibling.Number.ToBig(), second.OldestBlock.ToInt())
 	require.Equal(t, sibling.BaseFee.ToBig(), second.BaseFee[0].ToInt(),
 		"fees cached for the reorged-out committed block must not be served for its same-height sibling")
 }
@@ -2247,7 +2247,7 @@ func TestFeeHistory_PublishCycleDuringTxAcquisition(t *testing.T) {
 
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
+	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
 		"a publish/commit/unpublish cycle during tx acquisition must not hide the head block")
 	require.Equal(t, h.overlayHeader.BaseFee.ToBig(), got.BaseFee[0].ToInt())
 }
@@ -2415,7 +2415,7 @@ func TestFeeHistory_OverlayUnstableDuringTxAcquisition(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err,
 		"a request whose overlay capture never stabilizes must still answer, not fail")
-	require.Equal(t, committed.Number.Uint64(), uint64(got.OldestBlock),
+	require.Equal(t, committed.Number.ToBig(), got.OldestBlock.ToInt(),
 		"the window must fall back to the committed head, the only coherent view left")
 	require.Equal(t, committed.BaseFee.ToBig(), got.BaseFee[0].ToInt())
 }
@@ -2580,7 +2580,7 @@ func TestFeeHistory_HeadCommittedDuringTxAcquisition(t *testing.T) {
 	got, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
-	require.Equal(t, h.overlayHeader.Number.Uint64(), uint64(got.OldestBlock),
+	require.Equal(t, h.overlayHeader.Number.ToBig(), got.OldestBlock.ToInt(),
 		"a commit and unpublish landing during tx acquisition must not hide the head block")
 	require.Equal(t, h.overlayHeader.BaseFee.ToBig(), got.BaseFee[0].ToInt())
 }
@@ -2781,7 +2781,7 @@ func TestFeeHistory_SnapshotsStageProgressIsNotTheFrozenBoundary(t *testing.T) {
 
 	second, err := api.FeeHistory(h.m.Ctx, 1, rpc.LatestBlockNumber, nil)
 	require.NoError(t, err)
-	require.Equal(t, sibling.Number.Uint64(), uint64(second.OldestBlock))
+	require.Equal(t, sibling.Number.ToBig(), second.OldestBlock.ToInt())
 	require.Equal(t, sibling.BaseFee.ToBig(), second.BaseFee[0].ToInt(),
 		"a height the Snapshots stage progress covers is still reorgable, so it must not be cached by number")
 }

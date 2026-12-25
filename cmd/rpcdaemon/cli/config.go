@@ -107,7 +107,7 @@ var stateCacheStr string
 func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	utils.CobraFlags(rootCmd, debug.Flags, utils.MetricFlags, logging.Flags)
 
-	cfg := &httpcfg.HttpCfg{Sync: ethconfig.Defaults.Sync, Enabled: true}
+	cfg := &httpcfg.HttpCfg{Sync: ethconfig.Defaults.Sync, Enabled: true, StateCache: kvcache.DefaultCoherentConfig}
 	rootCmd.PersistentFlags().StringVar(&cfg.PrivateApiAddr, "private.api.addr", "127.0.0.1:9090", "Erigon's components (txpool, rpcdaemon, sentry, downloader, ...) can be deployed as independent Processes on same/another server. Then components will connect to erigon by this internal grpc API. Example: 127.0.0.1:9090")
 	flags.DirVar(rootCmd.PersistentFlags(), &cfg.DataDir, "datadir", "", "path to Erigon working directory")
 	rootCmd.PersistentFlags().BoolVar(&cfg.GraphQLEnabled, "graphql", false, "enables graphql endpoint (disabled by default)")
@@ -128,8 +128,7 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	rootCmd.PersistentFlags().UintVar(&cfg.WitnessCacheMaxMB, utils.WitnessCacheMaxMBFlag.Name, utils.WitnessCacheMaxMBFlag.Value, utils.WitnessCacheMaxMBFlag.Usage)
 	rootCmd.PersistentFlags().StringVar(&cfg.TxPoolApiAddr, "txpool.api.addr", "", "txpool api network address, for example: 127.0.0.1:9090 (default: use value of --private.api.addr)")
 
-	rootCmd.PersistentFlags().StringVar(&stateCacheStr, utils.StateCacheFlag.Name, utils.StateCacheFlag.Value, utils.StateCacheFlag.Usage)
-	_ = rootCmd.PersistentFlags().MarkHidden(utils.StateCacheFlag.Name)
+	rootCmd.PersistentFlags().StringVar(&stateCacheStr, "state.cache", "0MB", "Amount of data to store in StateCache (enabled if no --datadir set). Set 0 to disable StateCache. Defaults to 0MB RAM")
 	rootCmd.PersistentFlags().BoolVar(&cfg.GRPCServerEnabled, "grpc", false, "Enable GRPC server")
 	rootCmd.PersistentFlags().StringVar(&cfg.GRPCListenAddress, "grpc.addr", nodecfg.DefaultGRPCHost, "GRPC server listening interface")
 	rootCmd.PersistentFlags().IntVar(&cfg.GRPCPort, "grpc.port", nodecfg.DefaultGRPCPort, "GRPC server listening port")
@@ -178,7 +177,6 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 	rootCmd.PersistentFlags().IntVar(&cfg.RpcFiltersConfig.RpcSubscriptionFiltersMaxSubscriptions, "rpc.subscription.filters.maxsubscriptions", rpchelper.DefaultFiltersConfig.RpcSubscriptionFiltersMaxSubscriptions, "Maximum number of live filters and subscriptions across all clients. Set to 0 to disable the limit.")
 	rootCmd.PersistentFlags().IntVar(&cfg.BlockRangeLimit, utils.RpcBlockRangeLimit.Name, utils.RpcBlockRangeLimit.Value, utils.RpcBlockRangeLimit.Usage)
 	rootCmd.PersistentFlags().IntVar(&cfg.GetLogsMaxResults, utils.RpcGetLogsMaxResults.Name, utils.RpcGetLogsMaxResults.Value, utils.RpcGetLogsMaxResults.Usage)
-	rootCmd.PersistentFlags().IntVar(&cfg.GetLogsMaxBytes, utils.RpcGetLogsMaxBytes.Name, utils.RpcGetLogsMaxBytes.Value, utils.RpcGetLogsMaxBytes.Usage)
 	rootCmd.PersistentFlags().IntVar(&cfg.LogQueryLimit, utils.RpcLogQueryLimit.Name, utils.RpcLogQueryLimit.Value, utils.RpcLogQueryLimit.Usage)
 	rootCmd.PersistentFlags().IntVar(&cfg.BatchLimit, utils.RpcBatchLimit.Name, utils.RpcBatchLimit.Value, utils.RpcBatchLimit.Usage)
 	rootCmd.PersistentFlags().IntVar(&cfg.SubscriptionLimit, utils.RpcSubscriptionLimit.Name, utils.RpcSubscriptionLimit.Value, utils.RpcSubscriptionLimit.Usage)
@@ -201,9 +199,16 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 		if err := utils.CheckCommitmentV3Env(); err != nil {
 			return err
 		}
-		if stateCacheStr != utils.StateCacheFlag.Value {
-			log.Warn("[DEPRECATED] --state.cache flag is deprecated and has no effect", "flag", "state.cache", "provided_value", stateCacheStr)
+		err := cfg.StateCache.CacheSize.UnmarshalText([]byte(stateCacheStr))
+		if err != nil {
+			return fmt.Errorf("state.cache value of %v is not valid", stateCacheStr)
 		}
+
+		err = cfg.StateCache.CodeCacheSize.UnmarshalText([]byte(stateCacheStr))
+		if err != nil {
+			return fmt.Errorf("state.cache value of %v is not valid", stateCacheStr)
+		}
+
 		cfg.WithDatadir = cfg.DataDir != ""
 		if cfg.WithDatadir {
 			cfg.Dirs = datadir.New(cfg.DataDir)
@@ -217,6 +222,8 @@ func RootCommand() (*cobra.Command, *httpcfg.HttpCfg) {
 		debug.Exit()
 		return nil
 	}
+
+	cfg.StateCache.MetricsLabel = "rpc"
 
 	return rootCmd, cfg
 }
@@ -297,14 +304,24 @@ func checkDbCompatibility(ctx context.Context, db kv.RoDB, dirs datadir.Dirs) er
 }
 
 func EmbeddedServices(ctx context.Context,
-	erigonDB kv.RoDB, localCache kvcache.Cache,
+	erigonDB kv.RoDB, stateCacheCfg kvcache.CoherentConfig,
 	rpcFiltersConfig rpchelper.FiltersConfig,
 	blockReader dbservices.FullBlockReader, ethBackendServer remoteproto.ETHBACKENDServer, txPoolServer txpoolproto.TxpoolServer,
 	miningServer txpoolproto.MiningServer, stateDiffClient StateChangesClient,
 	logger log.Logger, events *shards.Events,
 ) (eth rpchelper.ApiBackend, txPool txpoolproto.TxpoolClient, mining txpoolproto.MiningClient, stateCache kvcache.Cache, ff *rpchelper.Filters) {
-	stateCache = localCache
-	if stateCache == nil {
+	switch {
+	case stateCacheCfg.LocalCache != nil:
+		// In-process: read state directly from SharedDomains overlay.
+		// This replaces the coherent cache (kvcache) for embedded mode —
+		// the overlay is always current, has zero memory overhead, and
+		// doesn't need the StateChanges gRPC stream to stay coherent.
+		stateCache = stateCacheCfg.LocalCache
+	case stateCacheCfg.CacheSize > 0:
+		// Remote RPCDaemon: use coherent cache fed by StateChanges stream.
+		stateCache = kvcache.New(stateCacheCfg)
+		subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
+	default:
 		stateCache = kvcache.NewSnapshotBatchCache()
 		subscribeToStateChangesLoop(ctx, stateDiffClient, stateCache)
 	}
@@ -476,14 +493,20 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			})
 		}
 		onNewSnapshot()
+
+		stateCache = kvcache.NewSnapshotBatchCache()
 	}
 	// If DB can't be configured - used PrivateApiAddr as remote DB
 	if db == nil {
 		db = remoteKv
 	}
 
-	stateCache = kvcache.NewSnapshotBatchCache()
 	if !cfg.WithDatadir {
+		if cfg.StateCache.CacheSize > 0 {
+			stateCache = kvcache.New(cfg.StateCache)
+		} else {
+			stateCache = kvcache.NewSnapshotBatchCache()
+		}
 		logger.Info("if you run RPCDaemon on same machine with Erigon add --datadir option")
 	}
 
@@ -668,7 +691,6 @@ func startRegularRpcServer(ctx context.Context, cfg *httpcfg.HttpCfg, rpcAPI []r
 		"ws", cfg.WebsocketEnabled,
 		"rpc.blockrange.limit", cfg.BlockRangeLimit,
 		"rpc.logs.maxresults", cfg.GetLogsMaxResults,
-		"rpc.logs.maxbytes", cfg.GetLogsMaxBytes,
 		"rpc.logs.querylimit", cfg.LogQueryLimit,
 	}
 
@@ -1018,6 +1040,14 @@ func (e *remoteRulesEngine) ready() (rules.Engine, error) {
 	return *engine, nil
 }
 
+func (e *remoteRulesEngine) mustReady() rules.Engine {
+	engine, err := e.ready()
+	if err != nil {
+		panic(err)
+	}
+	return engine
+}
+
 // init - reasoning behind init is that we would like to initialise the remote rules engine either post rpcdaemon
 // service startup or in a background goroutine, so that we do not depend on the liveness of other services when
 // starting up rpcdaemon and do not block startup (avoiding "cascade outage" scenario). In this case the DB dependency
@@ -1064,21 +1094,11 @@ func (e *remoteRulesEngine) Author(header *types.Header) (accounts.Address, erro
 }
 
 func (e *remoteRulesEngine) IsServiceTransaction(sender accounts.Address, syscall rules.SystemCall) bool {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.IsServiceTransaction(sender, syscall)
+	return e.mustReady().IsServiceTransaction(sender, syscall)
 }
 
 func (e *remoteRulesEngine) Type() chain.RulesName {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.Type()
+	return e.mustReady().Type()
 }
 
 func (e *remoteRulesEngine) CalculateRewards(config *chain.Config, header *types.Header, uncles []*types.Header, syscall rules.SystemCall) ([]rules.Reward, error) {
@@ -1108,21 +1128,11 @@ func (e *remoteRulesEngine) Initialize(config *chain.Config, chain rules.ChainHe
 }
 
 func (e *remoteRulesEngine) GetTransferFunc() evmtypes.TransferFunc {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.GetTransferFunc()
+	return e.mustReady().GetTransferFunc()
 }
 
 func (e *remoteRulesEngine) GetPostApplyMessageFunc() evmtypes.PostApplyMessageFunc {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.GetPostApplyMessageFunc()
+	return e.mustReady().GetPostApplyMessageFunc()
 }
 
 func (e *remoteRulesEngine) ValidateBlockPostExecution(chainConfig *chain.Config, header *types.Header,

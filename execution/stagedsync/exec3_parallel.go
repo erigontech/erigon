@@ -734,7 +734,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						pe.doms.SetTxNum(applyResult.lastTxNum)
 						lastBlockResult = *applyResult
 						pe.doms.HandOffBuffered()
-						pe.doms.ReopenOverlayTx()
 					}
 
 					blockUpdateCount = 0
@@ -1161,24 +1160,19 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 }
 
 // refreshApplyTx rolls back a stale local tx handle and (re)opens pe.applyTx
-// if it was released or SharedDomains.ReopenReadTxs asked for it, returning the
-// tx this loop iteration should read through.
+// if it was released, returning the tx this loop iteration should read through.
 func (pe *parallelExecutor) refreshApplyTx(ctx context.Context, applyTx kv.TemporalTx) (kv.TemporalTx, error) {
 	pe.Lock()
 	defer pe.Unlock()
-	gen := pe.doms.ReadTxGen()
-	if pe.applyTxGen != gen {
-		pe.applyTx = nil
-	}
 	if applyTx != pe.applyTx && applyTx != nil {
 		applyTx.Rollback()
 	}
 	if pe.applyTx == nil {
 		tx, err := pe.cfg.db.BeginTemporalRo(ctx) //nolint
 		if err != nil {
-			return nil, err
+			return applyTx, err
 		}
-		pe.applyTx, pe.applyTxGen = tx, gen
+		pe.applyTx = tx
 		applyTx = tx
 	}
 	return applyTx, nil

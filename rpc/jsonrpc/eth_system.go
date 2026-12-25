@@ -418,7 +418,7 @@ func (api *APIImpl) MaxPriorityFeePerGas(ctx context.Context) (*hexutil.U256, er
 }
 
 type feeHistoryResult struct {
-	OldestBlock      hexutil.Uint64   `json:"oldestBlock"`
+	OldestBlock      *hexutil.Big     `json:"oldestBlock"`
 	Reward           [][]hexutil.U256 `json:"reward,omitempty"`
 	BaseFee          []hexutil.U256   `json:"baseFeePerGas"`
 	GasUsedRatio     []float64        `json:"gasUsedRatio"`
@@ -437,7 +437,7 @@ func (r *feeHistoryResult) MarshalFastJSONTo(s *jsonstream.Stream) error {
 		return err
 	}
 	s.WriteObjectStart()
-	jsonstream.Text(s, "oldestBlock", &r.OldestBlock)
+	jsonstream.Text(s, "oldestBlock", r.OldestBlock)
 	if len(r.Reward) > 0 {
 		s.Field("reward")
 		jsonstream.ArrayValue(s, r.Reward, writeU256s)
@@ -507,7 +507,7 @@ func (api *APIImpl) FeeHistory(ctx context.Context, blockCount rpc.DecimalOrHex,
 		baseFee, gasUsed = []hexutil.U256{}, []float64{}
 	}
 	return &feeHistoryResult{
-		OldestBlock:      hexutil.Uint64(oldest),
+		OldestBlock:      (*hexutil.Big)(oldest),
 		Reward:           reward,
 		BaseFee:          baseFee,
 		GasUsedRatio:     gasUsed,

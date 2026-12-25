@@ -254,17 +254,6 @@ func (s *ReadSet) SetCode(addr accounts.Address, tr VersionedRead[accounts.Code]
 	readSetPut(&s.code, addr, tr)
 }
 
-// DropStorageCodeBytes keeps only the hash of each code read from storage. Those bytes can alias the read tx,
-// and a reader of a record without bytes reads the code again through its own tx.
-func (s *ReadSet) DropStorageCodeBytes() {
-	for addr, tr := range s.code {
-		if tr.Source == StorageRead && len(tr.Val.Bytes) > 0 && !tr.Val.Hash.IsEmpty() {
-			tr.Val.Bytes = nil
-			s.code[addr] = tr
-		}
-	}
-}
-
 func (s *ReadSet) SetCodeHash(addr accounts.Address, tr VersionedRead[accounts.CodeHash]) {
 	readSetPut(&s.codeHash, addr, tr)
 }
