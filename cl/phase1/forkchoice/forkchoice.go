@@ -225,6 +225,7 @@ type ForkChoiceStore struct {
 	// preverifid sizes and other data collection
 	preverifiedSizes    *lru.Cache[common.Hash, preverifiedAppendListsSizes]
 	finalityCheckpoints *lru.Cache[common.Hash, finalityCheckpoints]
+	anchorFinality      finalityCheckpoints
 	totalActiveBalances *lru.Cache[common.Hash, uint64]
 	// Randao mixes
 	randaoMixesLists *lru.Cache[common.Hash, []byte]
@@ -564,6 +565,9 @@ func NewForkChoiceStore(
 			f.anchorExecutionPayloadBid = bid.Copy()
 		}
 	}
+	f.anchorFinality.finalizedCheckpoint = anchorState.FinalizedCheckpoint()
+	f.anchorFinality.currentJustifiedCheckpoint = anchorState.CurrentJustifiedCheckpoint()
+	f.anchorFinality.previousJustifiedCheckpoint = anchorState.PreviousJustifiedCheckpoint()
 	f.justifiedCheckpoint.Store(anchorCheckpoint)
 	f.finalizedCheckpoint.Store(anchorCheckpoint)
 	f.unrealizedFinalizedCheckpoint.Store(anchorCheckpoint)
@@ -1077,10 +1081,11 @@ func (f *ForkChoiceStore) PreverifiedHistoricalSummaries(blockRoot common.Hash) 
 }
 
 func (f *ForkChoiceStore) GetFinalityCheckpoints(blockRoot common.Hash) (solid.Checkpoint, solid.Checkpoint, solid.Checkpoint, bool) {
-	if ret, ok := f.finalityCheckpoints.Get(blockRoot); ok {
-		return ret.finalizedCheckpoint, ret.currentJustifiedCheckpoint, ret.previousJustifiedCheckpoint, true
+	ret, ok := f.finalityCheckpoints.Get(blockRoot)
+	if !ok && blockRoot == f.forkGraph.AnchorRoot() {
+		ret, ok = f.anchorFinality, true
 	}
-	return solid.Checkpoint{}, solid.Checkpoint{}, solid.Checkpoint{}, false
+	return ret.finalizedCheckpoint, ret.currentJustifiedCheckpoint, ret.previousJustifiedCheckpoint, ok
 }
 
 func (f *ForkChoiceStore) GetSyncCommittees(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, bool) {
