@@ -535,6 +535,31 @@ func TestTransientStorageRevertAcrossClear(t *testing.T) {
 	}
 }
 
+// A revert across Prepare meets entries whose slot index is past the end of the next tx's slots.
+func TestTransientStorageRevertAcrossClearToFewerSlots(t *testing.T) {
+	t.Parallel()
+	addr := accounts.Address{}
+	key := func(i uint64) *TransientKey { k := TransientKey(*uint256.NewInt(i)); return &k }
+	for _, changeOld := range []bool{false, true} {
+		state := New(nil)
+		outer := state.PushSnapshot()
+		for i := range uint64(5) {
+			state.SetTransientState(addr, key(i), uint256.NewInt(1))
+		}
+		state.PushSnapshot()
+		if changeOld {
+			state.SetTransientState(addr, key(4), uint256.NewInt(2))
+		} else {
+			state.SetTransientState(addr, key(5), uint256.NewInt(2))
+		}
+		state.Prepare(&chain.Rules{}, addr, addr, addr, nil, nil)
+		state.SetTransientState(addr, key(9), uint256.NewInt(1))
+		state.RevertToSnapshot(outer, nil)
+		require.Equal(t, uint256.Int{}, state.GetTransientState(addr, key(9)), "changeOld=%v", changeOld)
+		state.Close()
+	}
+}
+
 func TestCloseResetsRevisions(t *testing.T) {
 	t.Parallel()
 	state := New(nil)
