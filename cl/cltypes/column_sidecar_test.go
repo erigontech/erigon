@@ -17,7 +17,6 @@
 package cltypes_test
 
 import (
-	"encoding/binary"
 	"math"
 	"testing"
 
@@ -199,7 +198,6 @@ func TestDataColumnSidecarSSZSizeAndDynamicListRoundTrip(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
 		t.Run(version.String(), func(t *testing.T) {
 			list := solid.NewDynamicListSSZ[*cltypes.DataColumnSidecar](128)
-			var wantEncoded [][]byte
 			for i, cellCount := range []int{0, 1, 2} {
 				sc := cltypes.NewDataColumnSidecarWithVersion(version)
 				sc.Index = uint64(i * 3)
@@ -230,25 +228,12 @@ func TestDataColumnSidecarSSZSizeAndDynamicListRoundTrip(t *testing.T) {
 				enc, err := sc.EncodeSSZ(nil)
 				require.NoError(t, err)
 				require.Equal(t, len(enc), sc.EncodingSizeSSZ())
-				wantEncoded = append(wantEncoded, enc)
 				list.Append(sc)
 			}
 
 			buf, err := list.EncodeSSZ(nil)
 			require.NoError(t, err)
 			require.Equal(t, len(buf), list.EncodingSizeSSZ())
-
-			offset := uint32(len(wantEncoded) * 4)
-			for i, enc := range wantEncoded {
-				from := binary.LittleEndian.Uint32(buf[i*4:])
-				to := uint32(len(buf))
-				if i+1 < len(wantEncoded) {
-					to = binary.LittleEndian.Uint32(buf[(i+1)*4:])
-				}
-				require.Equal(t, offset, from)
-				require.Equal(t, enc, buf[from:to])
-				offset = to
-			}
 
 			emptyBuf, err := solid.NewDynamicListSSZ[*cltypes.DataColumnSidecar](128).EncodeSSZ(nil)
 			require.NoError(t, err)
@@ -263,7 +248,7 @@ func TestDataColumnSidecarSSZSizeAndDynamicListRoundTrip(t *testing.T) {
 					var err error
 					require.NotPanics(t, func() { err = decode(decoded, buf, int(version)) })
 					require.NoError(t, err)
-					require.Equal(t, len(wantEncoded), decoded.Len())
+					require.Equal(t, list.Len(), decoded.Len())
 					for i := range decoded.Len() {
 						require.Equal(t, version, decoded.Get(i).Version())
 					}

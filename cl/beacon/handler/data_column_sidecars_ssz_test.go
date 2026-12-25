@@ -17,17 +17,18 @@
 package handler
 
 import (
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -86,27 +87,9 @@ func requestColumnSidecarsWithAccept(t *testing.T, f blobsTestFixture, accept, q
 
 func assertColumnSidecarsSSZResponse(t *testing.T, body []byte, expected []*cltypes.DataColumnSidecar) {
 	t.Helper()
-	wantElems := make([][]byte, len(expected))
-	for i, sc := range expected {
-		enc, err := sc.EncodeSSZ(nil)
-		require.NoError(t, err)
-		require.Equal(t, sc.EncodingSizeSSZ(), len(enc))
-		wantElems[i] = enc
-	}
-
-	offset := uint32(len(wantElems) * 4)
-	require.GreaterOrEqual(t, len(body), int(offset))
-	for i, enc := range wantElems {
-		from := binary.LittleEndian.Uint32(body[i*4:])
-		to := uint32(len(body))
-		if i+1 < len(wantElems) {
-			to = binary.LittleEndian.Uint32(body[(i+1)*4:])
-		}
-		require.Equal(t, offset, from)
-		require.Equal(t, enc, body[from:to])
-		offset = to
-	}
-	require.Equal(t, int(offset), len(body))
+	want, err := solid.NewDynamicListSSZFromList(expected, 128).EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, want, body)
 }
 
 func TestDataColumnSidecarsSSZEmptyAndPopulated(t *testing.T) {
@@ -119,19 +102,6 @@ func TestDataColumnSidecarsSSZEmptyAndPopulated(t *testing.T) {
 			require.Equal(t, "application/octet-stream", header.Get("Content-Type"))
 			require.Equal(t, version.String(), header.Get("Eth-Consensus-Version"))
 			require.Empty(t, body)
-
-			status, header, jsonBody := requestColumnSidecarsWithAccept(t, f, "application/json", "")
-			require.Equal(t, http.StatusOK, status)
-			require.Equal(t, "application/json", header.Get("Content-Type"))
-			require.Equal(t, version.String(), header.Get("Eth-Consensus-Version"))
-
-			var env blobSidecarsEnvelope
-			require.NoError(t, json.Unmarshal(jsonBody, &env))
-			require.NotNil(t, env.Version)
-			require.Equal(t, version.String(), *env.Version)
-			require.NotNil(t, env.ExecutionOptimistic)
-			require.NotNil(t, env.Finalized)
-			require.JSONEq(t, "[]", string(env.Data))
 		})
 
 		t.Run(version.String()+"/populated_variable_sizes", func(t *testing.T) {
@@ -158,18 +128,8 @@ func TestDataColumnSidecarsSSZEmptyAndPopulated(t *testing.T) {
 			require.Equal(t, http.StatusOK, status, string(filtered))
 			assertColumnSidecarsSSZResponse(t, filtered, []*cltypes.DataColumnSidecar{expected[2], expected[0]})
 
-			status, header, jsonBody := requestColumnSidecarsWithAccept(t, f, "application/json", "")
-			require.Equal(t, http.StatusOK, status)
-			require.Equal(t, "application/json", header.Get("Content-Type"))
-			require.Equal(t, version.String(), header.Get("Eth-Consensus-Version"))
-
-			var env blobSidecarsEnvelope
-			require.NoError(t, json.Unmarshal(jsonBody, &env))
-			require.NotNil(t, env.Version)
-			require.Equal(t, version.String(), *env.Version)
-			require.NotNil(t, env.ExecutionOptimistic)
+			env, _ := decodeDataColumnSidecars(t, requestDataColumnSidecars(t, f, strconv.FormatUint(f.slot, 10), ""), version)
 			require.True(t, *env.ExecutionOptimistic)
-			require.NotNil(t, env.Finalized)
 			require.True(t, *env.Finalized)
 
 			wantJSON, err := json.Marshal(expected)

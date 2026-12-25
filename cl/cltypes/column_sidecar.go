@@ -145,10 +145,10 @@ func (d *DataColumnSidecar) EncodingSizeSSZ() int {
 func (d *DataColumnSidecar) EncodingSizeSSZForVersion(version clparams.StateVersion) int {
 	d.tryInitWithVersion(version)
 	if version >= clparams.GloasVersion {
-		return 8 + 4 + 4 + d.Column.EncodingSizeSSZ() + d.KzgProofs.EncodingSizeSSZ() + 8 + 32
+		return 8 + 2*sszOffsetSize + d.Column.EncodingSizeSSZ() + d.KzgProofs.EncodingSizeSSZ() + 8 + 32
 	}
 	// Fulu and earlier
-	return 8 + 4 + 4 + 4 + d.Column.EncodingSizeSSZ() + d.KzgCommitments.EncodingSizeSSZ() + d.KzgProofs.EncodingSizeSSZ() +
+	return 8 + 3*sszOffsetSize + d.Column.EncodingSizeSSZ() + d.KzgCommitments.EncodingSizeSSZ() + d.KzgProofs.EncodingSizeSSZ() +
 		d.SignedBlockHeader.EncodingSizeSSZ() + d.KzgCommitmentsInclusionProof.EncodingSizeSSZ()
 }
 
