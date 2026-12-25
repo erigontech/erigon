@@ -29,6 +29,8 @@ const (
 	legacyDataColumnSidecarFixedSize = 772
 )
 
+var ErrColumnUnreadable = fmt.Errorf("%w: stored column cannot be read", os.ErrNotExist)
+
 //go:generate mockgen -typed=true -destination=./mock_services/data_column_storage_mock.go -package=mock_services . DataColumnStorage
 type DataColumnStorage interface {
 	WriteColumnSidecars(ctx context.Context, blockRoot common.Hash, columnIndex int64, columnData *cltypes.DataColumnSidecar) error
@@ -284,12 +286,12 @@ func (s *dataColumnStorageImpl) ReadColumnSidecarByColumnIndex(ctx context.Conte
 	if err == nil && data.Index != column {
 		err = fmt.Errorf("%w: stored sidecar holds column %d", ssz_snappy.ErrDecode, data.Index)
 	}
-	if errors.Is(err, ssz_snappy.ErrDecode) {
-		log.Warn("[blob_storage] discarding undecodable column sidecar", "slot", slot, "block_root", blockRoot.String(), "column", column, "err", err)
-		return nil, os.ErrNotExist
-	}
 	if err != nil {
-		return nil, err
+		log.Warn("[blob_storage] discarding undecodable column sidecar", "slot", slot, "block_root", blockRoot.String(), "column", column, "err", err)
+		if errors.Is(err, ssz_snappy.ErrDecode) {
+			return nil, os.ErrNotExist
+		}
+		return nil, fmt.Errorf("%w: %w", ErrColumnUnreadable, err)
 	}
 	// BlockRoot and Slot are not part of SSZ schema, set them from parameters
 	data.BlockRoot = blockRoot
