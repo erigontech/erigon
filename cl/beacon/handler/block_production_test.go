@@ -3387,7 +3387,7 @@ func TestBroadcastBlockStoresAllColumnsInArchiveMode(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
 		t.Run(version.String(), func(t *testing.T) {
 			f := newPublishedColumnsFixture(t, version)
-			f.handler.peerDas = f.newPeerDas(t, clparams.CaplinConfig{ArchiveBlobs: true})
+			f.handler.peerDas = f.newPeerDas(t, clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true}}})
 
 			require.NoError(t, f.handler.broadcastBlock(t.Context(), f.block, BlockPublishingValidationGossip))
 
