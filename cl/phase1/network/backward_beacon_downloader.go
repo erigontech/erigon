@@ -32,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/fork"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -1257,17 +1256,8 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 		}
 
 		// Clean up non-canonical slots
-		newSlot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, expectedRoot)
-		if err != nil {
+		if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, expectedRoot, *slot); err != nil {
 			return err
-		}
-		if newSlot == nil || *newSlot == 0 {
-			continue
-		}
-		for i := *newSlot + 1; i < *slot; i++ {
-			if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(i)); err != nil {
-				return err
-			}
 		}
 	}
 
