@@ -246,8 +246,8 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	}
 
 	// A copy from another source is queued as well: the first copy can be lost with an invalid cell of its source, and
-	// a peer does not send a cell again. There are no more copies than the budget can pay for, but the first copy of a
-	// cell always has room.
+	// a peer does not send a cell again. To bound the memory, there are at most as many copies as the budget has cells
+	// left. The first copy of a cell always has room.
 	full := false
 	queued := cells[:0]
 	for _, cell := range cells {
@@ -342,7 +342,8 @@ func (a *assembler) verifyQueue(b *block) {
 
 // nextBatch takes the next cells to verify off the queue, as one message for each source and with one copy of each
 // cell. Other copies stay queued until the result is known. An empty batch means that the queue is empty. It also
-// rejects the sources whose cells differ from verified ones.
+// rejects the sources whose cells differ from verified ones. Cells that such a source sent earlier can stay in the
+// batch.
 func (a *assembler) nextBatch(b *block) (batch []*message, rejected []rejection) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

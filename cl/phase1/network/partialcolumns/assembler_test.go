@@ -327,22 +327,30 @@ func TestAssemblerRejectsSourceOnce(t *testing.T) {
 }
 
 func TestAssemblerComparesQueuedCellsWithVerifiedOnes(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h := newHarness(t)
-		h.hold = make(chan struct{})
-		h.start(2, 1)
-		h.send("a", testCell(1, 0))
-		synctest.Wait()
+	for _, tc := range []struct {
+		cells   []das.PartialCell
+		batches []int
+	}{
+		{cells: []das.PartialCell{badCell(1, 0, 1), testCell(1, 1)}, batches: []int{1}},
+		{cells: []das.PartialCell{testCell(1, 1), badCell(1, 0, 1)}, batches: []int{1, 1}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newHarness(t)
+			h.hold = make(chan struct{})
+			h.start(2, 1)
+			h.send("a", testCell(1, 0))
+			synctest.Wait()
 
-		h.send("copy", testCell(1, 0))
-		h.send("bad", badCell(1, 0, 1), testCell(1, 1))
-		close(h.hold)
-		synctest.Wait()
+			h.send("copy", testCell(1, 0))
+			h.send("bad", tc.cells...)
+			close(h.hold)
+			synctest.Wait()
 
-		require.Equal(t, []int{1}, h.batchSizes())
-		require.Equal(t, []string{"bad/1"}, h.rejectedSources())
-		h.requireIdle()
-	})
+			require.Equal(t, tc.batches, h.batchSizes())
+			require.Equal(t, []string{"bad/1"}, h.rejectedSources())
+			h.requireIdle()
+		})
+	}
 }
 
 func TestAssemblerStopsWhenBudgetIsUsedUp(t *testing.T) {
@@ -473,31 +481,51 @@ func TestAssemblerLimitsCopies(t *testing.T) {
 	})
 }
 
-func TestAssemblerKeepsGoodCopiesBesideBadSources(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h := newHarness(t)
-		h.hold = make(chan struct{})
-		const blobs = 21
-		columns := columnRange(128)
-		h.start(blobs, columns...)
-		for _, source := range []string{"bad1", "bad2", "bad3", "bad4", "good"} {
-			for _, column := range columns {
-				cells := testCells(column, blobs)
-				if source != "good" {
-					for blob := range cells {
-						cells[blob] = badCell(column, blob, 1)
-					}
-				}
-				h.send(source, cells...)
+func TestAssemblerCompletesBesideBadSources(t *testing.T) {
+	const blobs = 21
+	columns := columnRange(128)
+	send := func(h *harness, source string, cell func(column uint64, blob int) das.PartialCell) (err error) {
+		for _, column := range columns {
+			cells := make([]das.PartialCell, blobs)
+			for blob := range cells {
+				cells[blob] = cell(column, blob)
 			}
+			err = errors.Join(err, h.addCells(source, testRoot, cells))
 		}
-		close(h.hold)
-		synctest.Wait()
+		return err
+	}
+	bad := func(column uint64, blob int) das.PartialCell { return badCell(column, blob, 1) }
 
-		require.Len(t, h.rejectedSources(), 4)
-		require.ElementsMatch(t, columns, slices.Concat(h.completedCalls()...))
-		h.requireIdle()
-	})
+	for _, tc := range []struct {
+		sources int
+		full    bool
+	}{{sources: 5}, {sources: 6, full: true}} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newHarness(t)
+			h.hold = make(chan struct{})
+			h.start(blobs, columns...)
+			h.send("0", bad(0, 0))
+			synctest.Wait()
+			for source := range tc.sources {
+				require.NoError(t, send(h, fmt.Sprint(source), bad))
+			}
+			err := send(h, "good", testCell)
+			close(h.hold)
+			synctest.Wait()
+
+			require.Len(t, h.rejectedSources(), tc.sources)
+			if tc.full {
+				require.ErrorIs(t, err, errQueueFull)
+				require.NoError(t, send(h, "another good one", testCell), "rejected sources leave room")
+				time.Sleep(time.Second) // the last batches can start batchInterval apart
+				synctest.Wait()
+			} else {
+				require.NoError(t, err)
+			}
+			require.ElementsMatch(t, columns, slices.Concat(h.completedCalls()...))
+			h.requireIdle()
+		})
+	}
 }
 
 func TestAssemblerTakesCellsOfSeveralColumns(t *testing.T) {
