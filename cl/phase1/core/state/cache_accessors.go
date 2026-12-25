@@ -41,7 +41,16 @@ import (
 // these are view functions for the beacon state cache
 
 // GetActiveValidatorsIndices returns the list of validator indices active for the given epoch.
+// From Izar onward this is the sorted union of the epoch's core and orbit attesting sets.
 func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
+	if b.Version() >= clparams.IzarVersion {
+		set, err := GetAttestingSet(b, epoch)
+		if err != nil {
+			return nil
+		}
+		return mergedSortedIndices(set.Core.Values(), set.Orbit.Values(), b.ValidatorLength())
+	}
+
 	// Check per-state cache first
 	if cachedIndicies, ok := b.activeValidatorsCache.Get(epoch); ok && len(cachedIndicies) > 0 {
 		return cachedIndicies
@@ -71,6 +80,36 @@ func (b *CachingBeaconState) GetActiveValidatorsIndices(epoch uint64) []uint32 {
 	}
 
 	return indicies
+}
+
+func mergedSortedIndices(core, orbit []uint64, validatorLen int) []uint32 {
+	CheckValidatorCountFitsUint32(validatorLen)
+	indices := make([]uint32, 0, len(core)+len(orbit))
+	for _, idx := range core {
+		indices = append(indices, uint32(idx))
+	}
+	for _, idx := range orbit {
+		indices = append(indices, uint32(idx))
+	}
+	slices.Sort(indices)
+	return indices
+}
+
+func hashUint32Slice(indices []uint32) common.Hash {
+	h := sha256.New()
+	var buf [256]byte
+	for i := 0; i < len(indices); {
+		n := 0
+		for i < len(indices) && n+4 <= len(buf) {
+			binary.LittleEndian.PutUint32(buf[n:n+4], indices[i])
+			n += 4
+			i++
+		}
+		h.Write(buf[:n])
+	}
+	var out common.Hash
+	h.Sum(out[:0])
+	return out
 }
 
 func (b *CachingBeaconState) shufflingDecisionRootsAtSlot(decisionSlot uint64) (common.Hash, common.Hash, bool) {
@@ -123,22 +162,33 @@ func (b *CachingBeaconState) ComputeCommittee(
 	mix := b.GetRandaoMix(int(mixPosition))
 	seed := shuffling.GetSeed(mix, epoch, b.BeaconConfig().DomainBeaconAttester)
 
-	if shuffledIndicesInterface, ok := b.shuffledSetsCache.Get(seed); ok {
+	isIzar := b.Version() >= clparams.IzarVersion
+	if isIzar && lenIndicies == 0 {
+		return []uint32{}, nil
+	}
+	key := shuffledSetCacheKey{seed: seed, izar: isIzar}
+	if isIzar {
+		key.indicesKey = hashUint32Slice(indicies)
+	}
+
+	if shuffledIndicesInterface, ok := b.shuffledSetsCache.Get(key); ok {
 		shuffledIndicies = shuffledIndicesInterface
 	} else {
 		var lookaheadRoot common.Hash
-		shuffledIndicies, lookaheadRoot, _ = caches.GetShuffledIndicies(beaconConfig, epoch, b.shufflingDecisionRootsAtSlot)
+		if !isIzar {
+			shuffledIndicies, lookaheadRoot, _ = caches.GetShuffledIndicies(beaconConfig, epoch, b.shufflingDecisionRootsAtSlot)
+		}
 		if shuffledIndicies == nil {
 			shuffledIndicies = make([]uint32, lenIndicies)
 			start := time.Now()
 			shuffledIndicies = shuffling.ComputeShuffledIndicies(b.BeaconConfig(), mix, shuffledIndicies, indicies, slot)
 			shuffling_metrics.ObserveComputeShuffledIndiciesTime(start)
-			if lookaheadRoot != (common.Hash{}) {
+			if !isIzar && lookaheadRoot != (common.Hash{}) {
 				caches.LookaheadShuffledIndiciesCacheGlobal.Put(epoch, lookaheadRoot, shuffledIndicies)
 			}
 		}
 
-		b.shuffledSetsCache.Add(seed, shuffledIndicies)
+		b.shuffledSetsCache.Add(key, shuffledIndicies)
 	}
 
 	return shuffledIndicies[start:end:end], nil
@@ -162,7 +212,6 @@ func (b *CachingBeaconState) GetBeaconProposerIndex() (uint64, error) {
 
 // GetBeaconProposerIndices returns the proposer indices for the given epoch
 func (b *CachingBeaconState) GetBeaconProposerIndices(epoch uint64) ([]uint64, error) {
-	indices := b.GetActiveValidatorsIndices(epoch)
 	beaconConfig := b.BeaconConfig()
 	mixPosition := (epoch + beaconConfig.EpochsPerHistoricalVector - beaconConfig.MinSeedLookahead - 1) %
 		beaconConfig.EpochsPerHistoricalVector
@@ -174,7 +223,10 @@ func (b *CachingBeaconState) GetBeaconProposerIndices(epoch uint64) ([]uint64, e
 	seedArray := [32]byte{}
 	copy(seedArray[:], seed[:])
 
-	return shuffling.ComputeProposerIndices(b.BeaconState, epoch, seedArray, indices)
+	if b.Version() >= clparams.IzarVersion {
+		return shuffling.ComputeProposerIndices(b.BeaconState, epoch, seedArray, GetAttestingCandidates(b, epoch))
+	}
+	return shuffling.ComputeProposerIndices(b.BeaconState, epoch, seedArray, b.GetActiveValidatorsIndices(epoch))
 }
 
 // GetBeaconProposerIndexForSlot compute the proposer index for a specific slot
@@ -203,10 +255,13 @@ func (b *CachingBeaconState) GetBeaconProposerIndexForSlot(slot uint64) (uint64,
 	hash.Write(inputWithSlot)
 	seed := hash.Sum(nil)
 
-	indices := b.GetActiveValidatorsIndices(epoch)
 	// Write the seed to an array.
 	seedArray := [32]byte{}
 	copy(seedArray[:], seed)
+	if b.Version() >= clparams.IzarVersion {
+		return shuffling.ComputeUnslashedBalanceWeightedProposerIndex(b.BeaconState, GetAttestingCandidates(b, epoch), seedArray)
+	}
+	indices := b.GetActiveValidatorsIndices(epoch)
 	if b.Version() >= clparams.GloasVersion {
 		return shuffling.ComputeUnslashedBalanceWeightedProposerIndex(b.BeaconState, indices, seedArray)
 	}

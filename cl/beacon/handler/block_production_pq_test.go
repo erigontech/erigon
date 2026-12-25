@@ -97,6 +97,7 @@ func pqProductionState(t *testing.T) (*state.CachingBeaconState, map[uint64]*lea
 		s.AddCurrentEpochParticipationFlags(0)
 		s.AddPreviousEpochParticipationFlags(0)
 	}
+	require.NoError(t, state.InitializeAttestingSets(s))
 	keys := make(map[uint64]*leanpq.XmssSecretKey)
 	committee, err := s.GetBeaconCommitee(1, 0)
 	require.NoError(t, err)

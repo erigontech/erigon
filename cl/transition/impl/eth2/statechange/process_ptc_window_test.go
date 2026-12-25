@@ -293,6 +293,8 @@ func TestProcessPtcWindowIzarUsesTheIzarPtcSize(t *testing.T) {
 		require.NoError(t, s.AddValidator(validator, cfg.MinActivationBalance))
 	}
 	require.NoError(t, s.SetSlot(4*cfg.SlotsPerEpoch))
+	require.NoError(t, state.InitializeAttestingSets(s))
+	require.NoError(t, statechange.ProcessAttestingSetUpdate(s))
 	totalSlots := int((2 + cfg.MinSeedLookahead) * cfg.SlotsPerEpoch)
 	s.SetPtcWindow(solid.NewUint64VectorOfVectors(totalSlots, int(cfg.PtcSizeIzar)))
 

@@ -28,11 +28,11 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-func newOrbitEpochTestState(t *testing.T, epoch uint64, count int) *state.CachingBeaconState {
+func newOrbitEpochTestState(t *testing.T, epoch uint64, count int, coreSize, orbitSize uint64) *state.CachingBeaconState {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
-	cfg.CoreSize = 2
-	cfg.OrbitSize = 2
+	cfg.CoreSize = coreSize
+	cfg.OrbitSize = orbitSize
 	cfg.MinPerEpochChurnLimitElectra = 256e9
 	s := state.New(&cfg)
 	s.SetVersion(clparams.IzarVersion)
@@ -61,7 +61,7 @@ func newOrbitEpochTestState(t *testing.T, epoch uint64, count int) *state.Cachin
 }
 
 func TestProcessAttestingSetUpdate(t *testing.T) {
-	s := newOrbitEpochTestState(t, 5, 6)
+	s := newOrbitEpochTestState(t, 5, 6, 2, 2)
 	targetEpoch := state.Epoch(s) + s.BeaconConfig().MinSeedLookahead + 1
 	require.Equal(t, uint64(7), targetEpoch)
 
@@ -76,7 +76,7 @@ func TestProcessAttestingSetUpdate(t *testing.T) {
 }
 
 func TestProcessEpochUpdatesAttestingSet(t *testing.T) {
-	s := newOrbitEpochTestState(t, 5, 32)
+	s := newOrbitEpochTestState(t, 5, 34, 16, 16)
 	// Slot at end of epoch 5
 	require.NoError(t, s.SetSlot(6*s.BeaconConfig().SlotsPerEpoch-1))
 
@@ -85,7 +85,8 @@ func TestProcessEpochUpdatesAttestingSet(t *testing.T) {
 	set, err := state.GetAttestingSet(s, 7)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), set.Epoch)
-	require.Equal(t, []uint64{31, 30}, set.Core.Values())
-	require.Equal(t, uint64(30), set.OrbitCandidateCount)
-	require.Len(t, set.Orbit.Values(), 2)
+	require.Equal(t, []uint64{33, 32}, set.Core.Values()[:2])
+	require.Len(t, set.Core.Values(), 16)
+	require.Equal(t, uint64(18), set.OrbitCandidateCount)
+	require.Len(t, set.Orbit.Values(), 16)
 }

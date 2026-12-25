@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -86,6 +87,36 @@ func TestEpochDataFromBeaconStateTotalActiveBalance(t *testing.T) {
 	got := EpochDataFromBeaconState(s)
 	require.NotNil(t, got)
 	require.Equal(t, want, got.TotalActiveBalance)
+}
+
+func TestEpochDataFromBeaconStateTotalActiveBalanceIzar(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	s := state.New(&cfg)
+	s.SetVersion(clparams.IzarVersion)
+	require.NoError(t, s.SetSlot(5*cfg.SlotsPerEpoch))
+	epoch := state.Epoch(s)
+
+	for i := range 3 {
+		v := solid.NewValidatorPQ()
+		v.SetPublicKey(common.Bytes48{47: byte(i + 1)})
+		v.SetEffectiveBalance(32_000_000_000)
+		v.SetActivationEpoch(0)
+		v.SetExitEpoch(cfg.FarFutureEpoch)
+		v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+		require.NoError(t, s.AddValidator(v, 32_000_000_000))
+	}
+	sets := solid.NewAttestingSets(int(cfg.AttestingSetEpochs), int(cfg.AttestingSetLimit))
+	sets.Set(int(epoch%cfg.AttestingSetEpochs), solid.NewAttestingSet(
+		epoch,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 0),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit)),
+		0,
+	))
+	s.SetAttestingSets(sets)
+
+	got := EpochDataFromBeaconState(s)
+	require.NotNil(t, got)
+	require.Equal(t, uint64(3*32_000_000_000), got.TotalActiveBalance)
 }
 
 func TestValidateEpochDataWordRejectsMalformedFrames(t *testing.T) {

@@ -222,12 +222,14 @@ func TestDecisionRootCachesMissAcrossTheIzarUpgrade(t *testing.T) {
 		caches.ShuffledIndiciesCacheGlobal.Put(epoch, blockRoot, []uint32{uint32(epoch)})
 	}
 
-	for epoch, wantHit := range map[uint64]bool{8: true, 9: true, 10: false, 11: false, 12: true, 13: true} {
+	for epoch, wantHit := range map[uint64]bool{8: true, 9: true, 10: false, 11: false, 12: false, 13: false} {
 		_, _, ok := caches.GetActiveValidators(&cfg, epoch, roots)
 		require.Equal(t, wantHit, ok, "active validators of epoch %d", epoch)
 		_, _, ok = caches.GetShuffledIndicies(&cfg, epoch, roots)
 		require.Equal(t, wantHit, ok, "shuffled indices of epoch %d", epoch)
-		require.Equal(t, !wantHit, caches.CrossesIzarUpgrade(&cfg, epoch), "epoch %d", epoch)
 	}
+	require.True(t, caches.CrossesIzarUpgrade(&cfg, 10))
+	require.True(t, caches.CrossesIzarUpgrade(&cfg, 11))
+	require.False(t, caches.CrossesIzarUpgrade(&cfg, 12))
 	require.False(t, caches.CrossesIzarUpgrade(&clparams.MainnetBeaconConfig, 10))
 }

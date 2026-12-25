@@ -83,6 +83,23 @@ func TestProcessRewardsAndPenaltiesIzarMatchesPyspec(t *testing.T) {
 // Committee 0 of the previous slot is validators 1, 62 and 51, and validator 92 proposes.
 func TestProcessAttestationIzarProposerRewardMatchesPyspec(t *testing.T) {
 	s := izarRewardsState(t)
+	prevEpoch := state.PreviousEpoch(s)
+	cfg := s.BeaconConfig()
+	core := solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit))
+	s.ForEachValidator(func(v solid.ValidatorView, idx, _ int) bool {
+		if v.Active(prevEpoch) {
+			core.Append(uint64(idx))
+		}
+		return true
+	})
+	sets := s.GetAttestingSets()
+	sets.Set(int(prevEpoch%cfg.AttestingSetEpochs), solid.NewAttestingSet(
+		prevEpoch,
+		core,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit)),
+		0,
+	))
+	s.SetAttestingSets(sets)
 	encoded, err := hexutil.Decode(izarRewardsAttestation)
 	require.NoError(t, err)
 	attestation := &solid.Attestation{}

@@ -60,7 +60,7 @@ func getByDecisionRoots(
 	rootsAtSlot func(slot uint64) (blockRoot, stateRoot common.Hash, ok bool),
 	gate, acceptEmpty bool,
 ) ([]uint32, common.Hash, bool) {
-	if !gate || epoch < 2 || CrossesIzarUpgrade(cfg, epoch) {
+	if !gate || epoch < 2 || epoch >= cfg.IzarForkEpoch {
 		return nil, common.Hash{}, false
 	}
 	blockRoot, stateRoot, ok := rootsAtSlot((epoch-1)*cfg.SlotsPerEpoch - 1)

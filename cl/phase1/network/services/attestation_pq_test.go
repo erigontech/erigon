@@ -77,6 +77,7 @@ func newPQGossipFixture(t *testing.T) *pqGossipFixture {
 	for range 64 {
 		require.NoError(t, s.AddValidator(newValidator(), cfg.MaxEffectiveBalance))
 	}
+	require.NoError(t, state.InitializeAttestingSets(s))
 	committee, err := s.GetBeaconCommitee(1, 0)
 	require.NoError(t, err)
 	require.Len(t, committee, 2)

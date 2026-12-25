@@ -65,10 +65,10 @@ func (b *CachingBeaconState) UpgradeToIzar() error {
 	b.SetPendingDeposits(pendingDeposits)
 	b.SetBuilderPendingPayments(builderPendingPayments)
 	b.SetBuilderPendingWithdrawals(builderPendingWithdrawals)
-	if err := b.reinitCaches(nil); err != nil {
+	if err := InitializeAttestingSets(b); err != nil {
 		return fmt.Errorf("UpgradeToIzar: %w", err)
 	}
-	if err := InitializeAttestingSets(b); err != nil {
+	if err := b.reinitCaches(nil); err != nil {
 		return fmt.Errorf("UpgradeToIzar: %w", err)
 	}
 

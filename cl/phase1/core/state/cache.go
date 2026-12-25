@@ -38,6 +38,12 @@ const (
 type HashFunc func([]byte) ([32]byte, error)
 
 // CachingBeaconState is a cached wrapper around a raw CachingBeaconState provider
+type shuffledSetCacheKey struct {
+	seed       common.Hash
+	indicesKey common.Hash
+	izar       bool
+}
+
 type CachingBeaconState struct {
 	// embedded BeaconState
 	*raw.BeaconState
@@ -46,7 +52,7 @@ type CachingBeaconState struct {
 	publicKeyIndices pubkeyIndex
 	// Caches
 	activeValidatorsCache *lru.Cache[uint64, []uint32]
-	shuffledSetsCache     *lru.Cache[common.Hash, []uint32]
+	shuffledSetsCache     *lru.Cache[shuffledSetCacheKey, []uint32]
 
 	totalActiveBalanceCache     *uint64
 	totalActiveBalanceRootCache uint64
@@ -259,7 +265,7 @@ func (b *CachingBeaconState) initCaches() error {
 	if b.activeValidatorsCache, err = lru.New[uint64, []uint32]("beacon_active_validators_cache", activeValidatorsCacheSize); err != nil {
 		return err
 	}
-	if b.shuffledSetsCache, err = lru.New[common.Hash, []uint32]("beacon_shuffled_sets_cache", shuffledSetsCacheSize); err != nil {
+	if b.shuffledSetsCache, err = lru.New[shuffledSetCacheKey, []uint32]("beacon_shuffled_sets_cache", shuffledSetsCacheSize); err != nil {
 		return err
 	}
 

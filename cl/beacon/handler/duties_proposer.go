@@ -287,7 +287,13 @@ func (a *ApiHandler) copyHeadStateForDuties(s *state.CachingBeaconState) (*state
 }
 
 func fillProposerDutiesFromState(duties []proposerDuties, s *state.CachingBeaconState, epoch, expectedSlot uint64) error {
-	if len(s.GetActiveValidatorsIndices(epoch)) == 0 {
+	var hasProposers bool
+	if s.Version() >= clparams.IzarVersion {
+		hasProposers = len(state.GetAttestingCandidates(s, epoch)) > 0
+	} else {
+		hasProposers = len(s.GetActiveValidatorsIndices(epoch)) > 0
+	}
+	if !hasProposers {
 		return beaconhttp.NewEndpointError(http.StatusServiceUnavailable, fmt.Errorf("no active validators in epoch %d", epoch))
 	}
 	if s.Version() >= clparams.FuluVersion {

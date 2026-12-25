@@ -23,6 +23,7 @@ import (
 	lru "github.com/hashicorp/golang-lru/v2"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
@@ -459,7 +460,7 @@ func (f *ForkChoiceStore) buildCheckpointState(checkpoint solid.Checkpoint, base
 	}
 	epoch := state.Epoch(baseState.BeaconState)
 	var shuffledSet []uint32
-	if f.beaconCfg.MinSeedLookahead == 1 && f.beaconCfg.MaxSeedLookahead >= 1 {
+	if f.beaconCfg.MinSeedLookahead == 1 && f.beaconCfg.MaxSeedLookahead >= 1 && epoch < f.beaconCfg.IzarForkEpoch && baseState.Version() < clparams.IzarVersion {
 		dependentSlot := computeShufflingDependentSlot(epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
 		if root, err := baseState.GetBlockRootAtSlot(dependentSlot); err == nil {
 			shuffledSet, _ = caches.ShuffledIndiciesCacheGlobal.Get(epoch, root)

@@ -59,6 +59,7 @@ func pqDutiesState(t *testing.T) *state.CachingBeaconState {
 		s.AddCurrentEpochParticipationFlags(0)
 		s.AddPreviousEpochParticipationFlags(0)
 	}
+	require.NoError(t, state.InitializeAttestingSets(s))
 	return s
 }
 

@@ -46,9 +46,15 @@ func EpochDataFromBeaconState(s *state.CachingBeaconState) *EpochData {
 	justificationCopy := &cltypes.JustificationBits{}
 	jj := s.JustificationBits()
 	copy(justificationCopy[:], jj[:])
-	totalBalance, err := state.GetTotalBalance(s, s.GetActiveValidatorsIndices(state.Epoch(s)))
-	if err != nil {
-		return nil
+	var totalBalance uint64
+	if s.Version() >= clparams.IzarVersion {
+		totalBalance = state.GetTotalActiveStake(s)
+	} else {
+		var err error
+		totalBalance, err = state.GetTotalBalance(s, s.GetActiveValidatorsIndices(state.Epoch(s)))
+		if err != nil {
+			return nil
+		}
 	}
 	return &EpochData{
 		JustificationBits:           justificationCopy,
