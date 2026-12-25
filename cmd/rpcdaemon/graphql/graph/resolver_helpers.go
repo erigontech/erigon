@@ -278,7 +278,7 @@ func buildPendingTransaction(txn types.Transaction) *model.Transaction {
 		R:          r.Hex(),
 		S:          s.Hex(),
 		Type:       ptr(uint64(rpcTxn.Type)),
-		AccessList: accessListToModel(txn.GetAccessList()),
+		AccessList: accessListToModel(rpcTxn.Accesses),
 	}
 	trans.From.Address = hexutil.Encode(rpcTxn.From[:])
 	if rpcTxn.To != nil {

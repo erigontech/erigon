@@ -27,10 +27,12 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/99designs/gqlgen/graphql"
 	"github.com/99designs/gqlgen/graphql/handler"
 	"github.com/99designs/gqlgen/graphql/handler/transport"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"github.com/vektah/gqlparser/v2/ast"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/model"
 	"github.com/erigontech/erigon/common"
@@ -730,10 +732,17 @@ func TestQueryResolver_Transaction_InvalidHash(t *testing.T) {
 }
 
 func TestQueryResolver_Pending(t *testing.T) {
+	requesting := func(field string) context.Context {
+		ctx := graphql.WithOperationContext(t.Context(), &graphql.OperationContext{})
+		return graphql.WithFieldContext(ctx, &graphql.FieldContext{Field: graphql.CollectedField{
+			Selections: ast.SelectionSet{&ast.Field{Name: field, Alias: field}},
+		}})
+	}
+
 	t.Run("empty pool — zero count and empty slice", func(t *testing.T) {
 		mock := &mockGraphQLAPI{}
 		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
-		got, err := r.Pending(context.Background())
+		got, err := r.Pending(requesting("transactions"))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -752,7 +761,7 @@ func TestQueryResolver_Pending(t *testing.T) {
 		tx := &types.LegacyTx{CommonTx: types.CommonTx{Nonce: 50, GasLimit: 1048575}}
 		mock := &mockGraphQLAPI{pendingTxns: []types.Transaction{tx}}
 		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
-		got, err := r.Pending(context.Background())
+		got, err := r.Pending(requesting("transactions"))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -770,10 +779,19 @@ func TestQueryResolver_Pending(t *testing.T) {
 		}
 	})
 
+	t.Run("only the count requested — transactions are not built", func(t *testing.T) {
+		mock := &mockGraphQLAPI{pendingTxns: []types.Transaction{&types.LegacyTx{}}}
+		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
+		got, err := r.Pending(requesting("transactionCount"))
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), got.TransactionCount)
+		require.Nil(t, got.Transactions)
+	})
+
 	t.Run("error from GetPendingTransactions propagates", func(t *testing.T) {
 		mock := &mockGraphQLAPI{pendingErr: errors.New("pool unavailable")}
 		r := &queryResolver{&Resolver{GraphQLAPI: mock}}
-		_, err := r.Pending(context.Background())
+		_, err := r.Pending(requesting("transactions"))
 		if err == nil {
 			t.Fatal("expected error, got nil")
 		}

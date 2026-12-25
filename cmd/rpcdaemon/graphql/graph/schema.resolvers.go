@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/99designs/gqlgen/graphql"
+
 	"github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/model"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -236,14 +238,14 @@ func (r *queryResolver) Pending(ctx context.Context) (*model.Pending, error) {
 	if err != nil {
 		return nil, err
 	}
-	transactions := make([]*model.Transaction, 0, len(txns))
-	for _, txn := range txns {
-		transactions = append(transactions, buildPendingTransaction(txn))
+	pending := &model.Pending{TransactionCount: uint64(len(txns))}
+	if graphql.AnyFieldRequested(ctx, "transactions") {
+		pending.Transactions = make([]*model.Transaction, 0, len(txns))
+		for _, txn := range txns {
+			pending.Transactions = append(pending.Transactions, buildPendingTransaction(txn))
+		}
 	}
-	return &model.Pending{
-		TransactionCount: uint64(len(txns)),
-		Transactions:     transactions,
-	}, nil
+	return pending, nil
 }
 
 // Transaction is the resolver for the transaction field.
@@ -350,7 +352,7 @@ func (r *transactionResolver) CreatedContract(ctx context.Context, obj *model.Tr
 	if obj.CreatedContract == nil {
 		return nil, nil
 	}
-	return r.resolveAccountAtBlock(ctx, obj.CreatedContract.Address, obj.Block.Number, block)
+	return r.resolveAccountAtBlock(ctx, obj.CreatedContract.Address, obj.CreatedContract.BlockNum, block)
 }
 
 // Account returns AccountResolver implementation.
