@@ -29,6 +29,7 @@ type Merger struct {
 	logger          log.Logger
 	noFsync         bool // fsync is enabled by default, but tests can manually disable
 	uncompressed    bool
+	keepCovered     bool
 	snCfg           *snapcfg.Cfg
 }
 
@@ -406,7 +407,7 @@ func (m *Merger) integrateMergedDirtyFiles(snapshots *BaseRoSnapshots, in, out m
 		dirtySegments := snapshots.dirty[enum]
 		for _, newSeg := range newSegs {
 			dirtySegments.Set(newSeg)
-			if newSeg.frozen {
+			if newSeg.frozen && !m.keepCovered {
 				dirtySegments.Walk(func(items []*DirtySegment) bool {
 					for _, item := range items {
 						if item.frozen || item.from < newSeg.from || item.to > newSeg.to {

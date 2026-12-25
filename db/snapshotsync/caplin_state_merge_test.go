@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	dir2 "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -295,6 +296,27 @@ func TestMergeCaplinStateInputsLeftByACrashAreRemoved(t *testing.T) {
 	require.ElementsMatch(t, inputKeys, deleted)
 	require.Len(t, stateFiles(t, dirs, kv.BlockRoot), 2)
 	requireStateRows(t, s, kv.BlockRoot, 0, 100_000, 1)
+}
+
+func TestMergeCaplinStateReportsACoveredFileItDidNotMerge(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeStateRanges(t, dirs, kv.BalancesDump, 10_000, 0, 10_000)
+	leftover := filepath.Join(dirs.SnapCaplin, "v1.1-000000-000010-"+kv.BalancesDump+".seg")
+	require.NoError(t, dir2.RemoveFile(filepath.Join(dirs.SnapCaplin, "v1.1-000000-000010-"+kv.BalancesDump+".idx")))
+	writeStateRanges(t, dirs, kv.BalancesDump, 100_000, 0, 1_000_000)
+	s := openMergeTestSnapshots(t, dirs)
+
+	var deleted []string
+	onDelete := func(names []string) error {
+		deleted = append(deleted, names...)
+		return nil
+	}
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, func(_ context.Context, names []string) error { return onDelete(names) }))
+	require.NoError(t, s.RemoveOverlaps(onDelete))
+
+	require.Contains(t, deleted, "caplin/"+filepath.Base(leftover))
+	require.NoFileExists(t, leftover)
+	require.Len(t, stateFiles(t, dirs, kv.BalancesDump), 2)
 }
 
 func TestMergeCaplinStateMakesOneAttemptPerCall(t *testing.T) {

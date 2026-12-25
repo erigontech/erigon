@@ -745,6 +745,7 @@ func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge fun
 		onDelete = func(ctx context.Context, l []string) error { return notify(ctx, downloaderKeys(l)) }
 	}
 	merger := NewMerger(s.tmpdir, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
+	merger.keepCovered = true
 
 	types := s.Types()
 	for i := range types {
@@ -770,9 +771,6 @@ func (s *CaplinStateSnapshots) checkMergeInputs(merger *Merger, typ snaptype.Typ
 	view := s.BaseRoSnapshots.View()
 	defer view.Close()
 	files := merger.filesByRangeOfType(view, r.from, r.to, typ)
-	if !tilesRange(files, r) {
-		return fmt.Errorf("%s files do not tile %d-%d", typ.Name(), r.from, r.to)
-	}
 	for _, sn := range files {
 		if uint64(sn.Count()) != sn.to-sn.from {
 			return fmt.Errorf("%s holds %d words, want %d", sn.FileName(), sn.Count(), sn.to-sn.from)

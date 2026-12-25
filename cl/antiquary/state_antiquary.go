@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/db/snaptype"
 )
 
 func (s *Antiquary) loopStates(ctx context.Context) {
@@ -703,24 +704,20 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	}
 
 	s.removeStateOverlapsAndSeed(ctx, dumpedTo)
-	s.mergeStateFiles(ctx)
+	s.stateMerges.attempt(s.shuttingDown)
+	s.stateMerges.backoff.remaining = min(s.stateMerges.backoff.remaining, maxStateMergeSkipPasses)
 
 	return nil
 }
 
-func (s *Antiquary) mergeStateFiles(ctx context.Context) {
+const maxStateMergeSkipPasses = 9
+
+func (s *Antiquary) mergeStates() error {
 	if !s.snapgen || s.stateSn == nil {
-		return
+		return nil
 	}
-	var onMerge func([]string) error
-	var onDelete func(context.Context, []string) error
-	if s.downloader != nil {
-		onMerge = func(l []string) error { return s.downloader.Seed(ctx, l) }
-		onDelete = s.downloader.Delete
-	}
-	s.stateMerges.run = func() error { return s.stateSn.MergeCaplinState(ctx, onMerge, onDelete) }
-	s.stateMerges.onError = func(err error) { s.logger.Warn("[Antiquary] Failed to merge state segments", "err", err) }
-	s.stateMerges.attempt(func() bool { return ctx.Err() != nil })
+	onMerge, onDelete := s.mergeHooks()
+	return s.stateSn.MergeCaplinState(s.ctx, onMerge, onDelete)
 }
 
 // removeStateOverlapsAndSeed removes before seeding, so a subset the dump supersedes is not
@@ -769,7 +766,7 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 	if !s.snapgen || s.stateSn == nil {
 		return 0, nil
 	}
-	const blocksPerStatefulFile uint64 = 10_000
+	const blocksPerStatefulFile uint64 = snaptype.CaplinMergeLimit
 	from := s.stateSn.BlocksAvailable() + 1
 	if from+blocksPerStatefulFile+safetyMargin > s.currentState.Slot() {
 		return 0, nil

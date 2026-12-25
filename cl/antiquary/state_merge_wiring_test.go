@@ -209,6 +209,24 @@ func TestIncrementBeaconStateKeepsItsStateWhenAStateMergeFails(t *testing.T) {
 		"the pass after the skipped one tries the next table")
 }
 
+func TestFailingStateMergeRetriesWithinTenPasses(t *testing.T) {
+	d := &rawNameDownloader{seedErr: errors.New("downloader unreachable")}
+	a, _, to := stateMergeAntiquary(t, d, true)
+
+	var skipped, longest int
+	for range 40 {
+		attempts := len(d.seeded)
+		require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+		skipped++
+		if len(d.seeded) > attempts {
+			skipped = 0
+		}
+		longest = max(longest, skipped)
+	}
+
+	require.LessOrEqual(t, longest, 9, "a pass runs once per finalized epoch, so this many skipped passes is about an hour")
+}
+
 func TestIncrementBeaconStateMergesStateOnlyWithSnapgen(t *testing.T) {
 	d := &rawNameDownloader{}
 	a, _, to := stateMergeAntiquary(t, d, false)
