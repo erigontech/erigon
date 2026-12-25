@@ -306,7 +306,7 @@ func runZkevmTestFile(root, fname string, re *regexp.Regexp, witnesses map[zkevm
 	err := decodeFixtures(fname, func(key string, raw jsontext.Value, _ int64) error {
 		// Decode a test the filter skips too: a fixture that does not decode fails the file.
 		test := new(testutil.WitnessBlockTest)
-		if err := json.Unmarshal(raw, test); err != nil {
+		if err := test.UnmarshalJSON(raw); err != nil {
 			return err
 		}
 		name := relPath + "/" + key
