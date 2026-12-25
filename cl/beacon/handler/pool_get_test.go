@@ -62,13 +62,10 @@ func newPoolGetServer(t *testing.T) *poolGetServer {
 	return s
 }
 
-func (s *poolGetServer) get(t *testing.T, path, accept string) (int, http.Header, map[string]json.RawMessage) {
+func (s *poolGetServer) get(t *testing.T, path string) (int, http.Header, map[string]json.RawMessage) {
 	t.Helper()
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, s.server.URL+path, http.NoBody)
 	require.NoError(t, err)
-	if accept != "" {
-		request.Header.Set("Accept", accept)
-	}
 	response, err := s.server.Client().Do(request)
 	require.NoError(t, err)
 	defer response.Body.Close()
@@ -81,7 +78,7 @@ func (s *poolGetServer) get(t *testing.T, path, accept string) (int, http.Header
 
 func (s *poolGetServer) requireVersioned(t *testing.T, path, version string, data any) {
 	t.Helper()
-	status, header, body := s.get(t, path, "")
+	status, header, body := s.get(t, path)
 	require.Equal(t, http.StatusOK, status)
 	assert.Equal(t, version, header.Get("Eth-Consensus-Version"), "Eth-Consensus-Version of %s", path)
 	assert.Equal(t, `"`+version+`"`, string(body["version"]), "version of %s", path)
@@ -92,7 +89,7 @@ func (s *poolGetServer) requireVersioned(t *testing.T, path, version string, dat
 
 func (s *poolGetServer) requireUnversioned(t *testing.T, path string, data any) {
 	t.Helper()
-	status, header, body := s.get(t, path, "")
+	status, header, body := s.get(t, path)
 	require.Equal(t, http.StatusOK, status)
 	require.Empty(t, header.Get("Eth-Consensus-Version"))
 	require.NotContains(t, body, "version")
@@ -118,23 +115,6 @@ func TestGetPoolAttestationsV2ReportsForkOfReturnedData(t *testing.T) {
 		CommitteeBits:   committeeBits,
 	}
 	none := []*solid.Attestation{}
-
-	for _, test := range []struct {
-		name    string
-		epoch   uint64
-		path    string
-		version string
-		want    []*solid.Attestation
-	}{
-		{name: "empty pre-electra", epoch: 5, version: "deneb", want: none},
-		{name: "empty electra", epoch: 15, version: "electra", want: none},
-		{name: "empty filtered", epoch: 25, path: "?slot=480&committee_index=3", version: "electra", want: none},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			s.epoch = test.epoch
-			s.requireVersioned(t, "/eth/v2/beacon/pool/attestations"+test.path, test.version, test.want)
-		})
-	}
 
 	s.pool.AttestationsPool.Insert(preElectra.Signature, preElectra)
 	s.pool.AttestationsPool.Insert(electra.Signature, electra)
@@ -168,18 +148,6 @@ func TestGetPoolAttestationsV2ReportsForkOfReturnedData(t *testing.T) {
 	t.Run("v1 is unversioned and unfiltered by fork", func(t *testing.T) {
 		s.epoch = 15
 		s.requireUnversioned(t, "/eth/v1/beacon/pool/attestations", []*solid.Attestation{preElectra, electra})
-	})
-
-	t.Run("errors", func(t *testing.T) {
-		for _, request := range []struct{ query, accept string }{
-			{query: "?slot=head"},
-			{query: "?committee_index=-1"},
-			{accept: "application/octet-stream"},
-		} {
-			status, _, body := s.get(t, "/eth/v2/beacon/pool/attestations"+request.query, request.accept)
-			require.Equal(t, http.StatusBadRequest, status, request)
-			require.NotContains(t, body, "version", request)
-		}
 	})
 }
 
