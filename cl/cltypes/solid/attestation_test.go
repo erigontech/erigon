@@ -2,12 +2,57 @@ package solid
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/common"
 )
+
+func TestAttestationDataJSONRequiredFields(t *testing.T) {
+	want := AttestationData{
+		Slot: 32, CommitteeIndex: 0, BeaconBlockRoot: common.Hash{1},
+		Source: Checkpoint{Epoch: 0, Root: common.Hash{2}},
+		Target: Checkpoint{Epoch: 1, Root: common.Hash{3}},
+	}
+	complete, err := json.Marshal(want)
+	require.NoError(t, err)
+	var got AttestationData
+	require.NoError(t, json.Unmarshal(complete, &got))
+	require.Equal(t, want, got)
+
+	before := AttestationData{
+		Slot: 64, CommitteeIndex: 4, BeaconBlockRoot: common.Hash{5},
+		Source: Checkpoint{Epoch: 1, Root: common.Hash{6}},
+		Target: Checkpoint{Epoch: 2, Root: common.Hash{7}},
+	}
+	for _, path := range []string{"slot", "index", "beacon_block_root", "source", "target", "source.epoch", "source.root", "target.epoch", "target.root"} {
+		t.Run(path, func(t *testing.T) {
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(complete, &body))
+			object := body
+			field, nested, ok := strings.Cut(path, ".")
+			if ok {
+				object = body[field].(map[string]any)
+				field = nested
+			}
+			check := func() {
+				t.Helper()
+				input, err := json.Marshal(body)
+				require.NoError(t, err)
+				got := before
+				require.Error(t, json.Unmarshal(input, &got))
+				require.Equal(t, before, got)
+			}
+			delete(object, field)
+			check()
+			object[field] = nil
+			check()
+		})
+	}
+}
 
 func TestAttestationJSONAcceptsEmptyAggregationBits(t *testing.T) {
 	data, err := json.Marshal(AttestationData{})

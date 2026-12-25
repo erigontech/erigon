@@ -3010,6 +3010,42 @@ func servePoolAttestations(t *testing.T, handler *ApiHandler, tt poolAttestation
 	return recorder
 }
 
+func TestPoolPublishesValidItemsWithIncompleteAttestationData(t *testing.T) {
+	requests := poolAttestationRequests(t, 1)
+	aggregate := strings.Trim(requests[0].body, "[]")
+	requests = append(requests, poolAttestationRequest{
+		name: "aggregate", path: "/eth/v1/validator/aggregate_and_proofs",
+		body: `[{"message":{"aggregate":` + aggregate + `}}]`,
+	})
+	for _, tt := range requests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, _, head, _, handler, _, sd, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+			require.NoError(t, sd.OnHeadState(head))
+			ctrl := gomock.NewController(t)
+			if tt.name != "aggregate" {
+				service := services_mock.NewMockAttestationService(ctrl)
+				service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(nil)
+				handler.attestationService = service
+			}
+			publisher := gossip_mock.NewMockGossip(ctrl)
+			publisher.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			handler.gossipManager = publisher
+
+			valid := strings.Trim(tt.body, "[]")
+			incomplete := strings.Replace(valid, `"beacon_block_root":"`+common.Hash{}.Hex()+`",`, "", 1)
+			require.NotEqual(t, valid, incomplete)
+			tt.body = "[" + incomplete + "," + valid + "," + incomplete + "]"
+			recorder := servePoolAttestations(t, handler, tt)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			var response poolingError
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+			require.Len(t, response.Failures, 2)
+			require.Equal(t, 0, response.Failures[0].Index)
+			require.Equal(t, 2, response.Failures[1].Index)
+		})
+	}
+}
+
 func TestPoolAttestationsDoNotPublishIgnored(t *testing.T) {
 	requests := poolAttestationRequests(t, 1)
 	outcomes := []struct {

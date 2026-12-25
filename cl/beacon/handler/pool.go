@@ -213,7 +213,7 @@ func (a *ApiHandler) GetEthV2BeaconPoolAttestations(w http.ResponseWriter, r *ht
 
 func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *http.Request) {
 	itemBytes := attestationJSONBytes + hexBitlistJSONBytes(a.beaconChainCfg.MaxValidatorsPerCommittee)
-	req, err := decodePoolJSONList[solid.Attestation](w, r, maxAttestationsPerSlot(a.beaconChainCfg), itemBytes)
+	req, err := decodePoolJSONList[json.RawMessage](w, r, maxAttestationsPerSlot(a.beaconChainCfg), itemBytes)
 	if err != nil {
 		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
@@ -221,7 +221,12 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *h
 
 	blockDeadline := time.Now().Add(time.Duration(a.beaconChainCfg.SecondsPerSlot) * time.Second)
 	failures := []poolingFailure{}
-	for i, attestation := range req {
+	for i, raw := range req {
+		attestation := new(solid.Attestation)
+		if err := json.Unmarshal(*raw, attestation); err != nil {
+			failures = append(failures, poolingFailure{Index: i, Message: err.Error()})
+			continue
+		}
 		if a.syncedData.Syncing() {
 			beaconhttp.NewEndpointError(http.StatusServiceUnavailable, errors.New("head state not available")).WriteTo(w)
 			return
@@ -295,14 +300,19 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 		return
 	}
 
-	req, err := decodePoolJSONList[solid.SingleAttestation](w, r, maxAttestationsPerSlot(a.beaconChainCfg), singleAttestationJSONBytes)
+	req, err := decodePoolJSONList[json.RawMessage](w, r, maxAttestationsPerSlot(a.beaconChainCfg), singleAttestationJSONBytes)
 	if err != nil {
 		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 	blockDeadline := time.Now().Add(time.Duration(a.beaconChainCfg.SecondsPerSlot) * time.Second)
 	failures := []poolingFailure{}
-	for i, attestation := range req {
+	for i, raw := range req {
+		attestation := new(solid.SingleAttestation)
+		if err := json.Unmarshal(*raw, attestation); err != nil {
+			failures = append(failures, poolingFailure{Index: i, Message: err.Error()})
+			continue
+		}
 		if a.syncedData.Syncing() {
 			beaconhttp.NewEndpointError(http.StatusServiceUnavailable, errors.New("head state not available")).WriteTo(w)
 			return
@@ -623,11 +633,19 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 		}
 		// In committees smaller than twice TARGET_AGGREGATORS_PER_COMMITTEE, every member qualifies.
 		// Allow twice the target in JSON within the same byte budget. SSZ uses the Beacon API list limit.
-		items, err := decodeJSONList[cltypes.SignedAggregateAndProof](w, r, maxBytes, 2*targetPerSlot)
+		items, err := decodeJSONList[json.RawMessage](w, r, maxBytes, 2*targetPerSlot)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
-		return items, nil
+		// Leave invalid proofs nil so their failures keep the original request indices.
+		req := make([]*cltypes.SignedAggregateAndProof, len(items))
+		for i, raw := range items {
+			proof := new(cltypes.SignedAggregateAndProof)
+			if err := json.Unmarshal(*raw, proof); err == nil {
+				req[i] = proof
+			}
+		}
+		return req, nil
 	}
 	version, err := clparams.StringToClVersion(r.Header.Get("Eth-Consensus-Version"))
 	if err != nil {
@@ -653,7 +671,7 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 
 	failures := []poolingFailure{}
 	for idx, v := range req {
-		if v.Message == nil || v.Message.Aggregate == nil || v.Message.Aggregate.Data == nil || v.Message.Aggregate.AggregationBits == nil {
+		if v == nil || v.Message == nil || v.Message.Aggregate == nil || v.Message.Aggregate.Data == nil || v.Message.Aggregate.AggregationBits == nil {
 			failures = append(failures, poolingFailure{Index: idx, Message: "invalid aggregate and proof"})
 			continue
 		}

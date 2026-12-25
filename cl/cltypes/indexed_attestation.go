@@ -96,7 +96,6 @@ func (i *IndexedAttestation) UnmarshalJSON(buf []byte) error {
 		Data             *solid.AttestationData `json:"data"`
 		Signature        common.Bytes96         `json:"signature"`
 	}
-	tmp.Data = &solid.AttestationData{}
 	if err := json.Unmarshal(buf, &tmp); err != nil {
 		return err
 	}
@@ -110,7 +109,7 @@ func (i *IndexedAttestation) UnmarshalJSON(buf []byte) error {
 		return err
 	}
 	if tmp.Data == nil {
-		return errors.New("indexed attestation data is null")
+		return errors.New("indexed attestation data is missing or null")
 	}
 	i.AttestingIndices = solid.NewRawUint64List(limit, indices)
 	i.Data = tmp.Data

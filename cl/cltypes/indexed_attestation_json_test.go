@@ -32,7 +32,8 @@ func TestIndexedAttestationJSONIndexLimit(t *testing.T) {
 
 	t.Run("at limit", func(t *testing.T) {
 		att := NewIndexedAttestationWithConfig(clparams.ElectraVersion, &cfg)
-		require.NoError(t, json.Unmarshal([]byte(`{"attesting_indices":["1","2"]}`), att))
+		input := strings.Replace(indexedAttestationJSON, `["1"]`, `["1","2"]`, 1)
+		require.NoError(t, json.Unmarshal([]byte(input), att))
 		require.Equal(t, 2, att.AttestingIndices.Length())
 		require.Equal(t, 2, att.AttestingIndices.Cap())
 	})
