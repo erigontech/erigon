@@ -213,7 +213,9 @@ func TestLightClientHeaderJSONFields(t *testing.T) {
 					var header map[string]any
 					require.NoError(t, json.Unmarshal(body.Data[name], &header))
 					require.Equal(t, c.fields, slices.Sorted(maps.Keys(header)), name)
-					if execution, ok := header["execution"].(map[string]any); ok {
+					if slices.Contains(c.fields, "execution") {
+						execution, ok := header["execution"].(map[string]any)
+						require.True(t, ok, name)
 						require.Equal(t, common.Hash{2}.Hex(), execution["block_hash"], name)
 					}
 				}
