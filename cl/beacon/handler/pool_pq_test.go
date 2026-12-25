@@ -34,6 +34,7 @@ import (
 	gossip_mock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	services_mock "github.com/erigontech/erigon/cl/phase1/network/services/mock_services"
+	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -102,4 +103,54 @@ func TestPoolAttestationsPQ(t *testing.T) {
 		pqAttestationDataJSON, hexutil.Encode(want.XMSSSignature))
 	recorder := postVersioned(t, h.PostEthV2BeaconPoolAttestations, "/eth/v2/beacon/pool/attestations", clparams.IzarVersion, body)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+func TestAggregationEndpointsDisabledAtIzar(t *testing.T) {
+	cfg := pqConfig()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+	h := &ApiHandler{
+		logger:         log.Root(),
+		netConfig:      &clparams.NetworkConfig{AttestationSubnetCount: 64, AttestationSubnetCountIzar: 1},
+		ethClock:       clock,
+		beaconChainCfg: cfg,
+	}
+
+	t.Run("post aggregate and proofs rejects izar header", func(t *testing.T) {
+		recorder := postVersioned(t, h.PostEthV1ValidatorAggregatesAndProof, "/eth/v1/validator/aggregate_and_proofs", clparams.IzarVersion, `[]`)
+		require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	})
+
+	t.Run("get v1 aggregate attestation rejects izar slot", func(t *testing.T) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+			"/eth/v1/validator/aggregate_attestation?attestation_data_root="+common.Hash{1}.String()+"&slot=3", nil)
+		_, err := h.GetEthV1ValidatorAggregateAttestation(httptest.NewRecorder(), req)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "Izar")
+	})
+
+	t.Run("get v2 aggregate attestation rejects izar slot", func(t *testing.T) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+			"/eth/v2/validator/aggregate_attestation?attestation_data_root="+common.Hash{1}.String()+"&slot=3&committee_index=0", nil)
+		_, err := h.GetEthV2ValidatorAggregateAttestation(httptest.NewRecorder(), req)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "Izar")
+	})
+}
+
+func TestGetPoolAttestationsEmptyAtIzar(t *testing.T) {
+	cfg := pqConfig()
+	h := &ApiHandler{
+		logger:         log.Root(),
+		beaconChainCfg: cfg,
+		operationsPool: pool.NewOperationsPool(cfg),
+	}
+	req1 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/pool/attestations?slot=3&committee_index=0", nil)
+	resp1, err := h.GetEthV1BeaconPoolAttestations(httptest.NewRecorder(), req1)
+	require.NoError(t, err)
+	require.Empty(t, resp1.Data)
+
+	req2 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v2/beacon/pool/attestations?slot=3&committee_index=0", nil)
+	resp2, err := h.GetEthV2BeaconPoolAttestations(httptest.NewRecorder(), req2)
+	require.NoError(t, err)
+	require.Empty(t, resp2.Data)
 }

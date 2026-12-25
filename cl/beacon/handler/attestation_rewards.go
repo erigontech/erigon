@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
@@ -143,6 +144,16 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no finalized checkpoint found for this epoch"))
 			}
 
+			if version >= clparams.IzarVersion {
+				prevSet := a.loadOrbitAttestingSet(blockRoot, epoch-1)
+				if prevSet != nil {
+					resp, err := a.computeAttestationsRewardsForIzar(validatorSet, inactivityScores, prevParticipation, prevSet, a.isInactivityLeaking(epoch, finalizedCheckpoint), filterIndicies, epoch)
+					if err != nil {
+						return nil, err
+					}
+					return resp.WithFinalized(true).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)), nil
+				}
+			}
 			resp, err := a.computeAttestationsRewardsForAltair(validatorSet, inactivityScores, prevParticipation, a.isInactivityLeaking(epoch, finalizedCheckpoint), filterIndicies, epoch)
 			if err != nil {
 				return nil, err
@@ -241,6 +252,172 @@ func (a *ApiHandler) baseReward(version clparams.StateVersion, effectiveBalance,
 		return (effectiveBalance / a.beaconChainCfg.EffectiveBalanceIncrement) * basePerIncrement
 	}
 	return effectiveBalance * a.beaconChainCfg.BaseRewardFactor / activeBalanceRoot / a.beaconChainCfg.BaseRewardsPerEpoch
+}
+
+type orbitAttestingSet struct {
+	core                []uint64
+	orbit               []uint64
+	orbitCandidateCount uint64
+}
+
+func (a *ApiHandler) loadOrbitAttestingSet(blockRoot common.Hash, prevEpoch uint64) *orbitAttestingSet {
+	var out *orbitAttestingSet
+	if err := a.forkchoiceStore.ViewStateAtBlockRoot(blockRoot, func(s *state.CachingBeaconState) error {
+		set, err := state.GetAttestingSet(s, prevEpoch)
+		if err != nil {
+			return err
+		}
+		out = &orbitAttestingSet{
+			core:                append([]uint64(nil), set.Core.Values()...),
+			orbit:               append([]uint64(nil), set.Orbit.Values()...),
+			orbitCandidateCount: set.OrbitCandidateCount,
+		}
+		return nil
+	}); err != nil {
+		return nil
+	}
+	return out
+}
+
+func (a *ApiHandler) computeAttestationsRewardsForIzar(
+	validatorSet *solid.ValidatorSet,
+	inactivityScores solid.Uint64ListSSZ,
+	previousParticipation *solid.ParticipationBitList,
+	prevSet *orbitAttestingSet,
+	inactivityLeak bool,
+	filterIndicies []uint64,
+	epoch uint64,
+) (*beaconhttp.BeaconResponse, error) {
+	cfg := a.beaconChainCfg
+	prevEpoch := uint64(0)
+	if epoch > 0 {
+		prevEpoch = epoch - 1
+	}
+	totalActiveStake := a.totalActiveStake(validatorSet, epoch)
+	flagsUnslashedIndiciesSet := statechange.GetUnslashedIndiciesSet(cfg, prevEpoch, validatorSet, previousParticipation)
+	version := cfg.GetCurrentStateVersion(epoch)
+	weights := cfg.ParticipationWeightsForVersion(version)
+
+	inAttesting := make(map[uint64]struct{}, len(prevSet.core)+len(prevSet.orbit))
+	for _, idx := range prevSet.core {
+		inAttesting[idx] = struct{}{}
+	}
+	inOrbit := make(map[uint64]struct{}, len(prevSet.orbit))
+	for _, idx := range prevSet.orbit {
+		inAttesting[idx] = struct{}{}
+		inOrbit[idx] = struct{}{}
+	}
+	orbitLen := uint64(len(prevSet.orbit))
+	orbitCandidateCount := prevSet.orbitCandidateCount
+
+	previousAttestingBalance := uint64(0)
+	flagsTotalBalances := make([]uint64, len(weights))
+	for idx := range inAttesting {
+		if int(idx) >= validatorSet.Length() {
+			continue
+		}
+		eb := validatorSet.Get(int(idx)).EffectiveBalance()
+		previousAttestingBalance += eb
+		for flagIdx := range weights {
+			if flagsUnslashedIndiciesSet[flagIdx][idx] {
+				flagsTotalBalances[flagIdx] += eb
+			}
+		}
+	}
+	previousAttestingBalance = max(previousAttestingBalance, cfg.EffectiveBalanceIncrement)
+
+	inactivityPenaltyDenominator := cfg.InactivityScoreBias * cfg.GetPenaltyQuotient(version)
+	rewardMultipliers := make([]uint64, len(weights))
+	for i := range weights {
+		rewardMultipliers[i] = weights[i] * (flagsTotalBalances[i] / cfg.EffectiveBalanceIncrement)
+	}
+	rewardDenominator := (previousAttestingBalance / cfg.EffectiveBalanceIncrement) * cfg.WeightDenominator
+	totalActiveStakeSqrt := utils.IntegerSquareRoot(totalActiveStake)
+
+	indices := sortedIndicesBelow(filterIndicies, validatorSet.Length())
+	capacity := validatorSet.Length()
+	if len(filterIndicies) > 0 {
+		capacity = len(indices)
+	}
+	response := &attestationsRewardsResponse{
+		IdealRewards: make([]IdealReward, 0, capacity),
+		TotalRewards: make([]TotalReward, 0, capacity),
+	}
+	headFlag := int(cfg.TimelyHeadFlagIndex)
+	targetFlag := int(cfg.TimelyTargetFlagIndex)
+	sourceFlag := int(cfg.TimelySourceFlagIndex)
+
+	addValidator := func(index uint64, v solid.ValidatorView) {
+		effectiveBalance := v.EffectiveBalance()
+		baseReward := a.baseReward(version, effectiveBalance, totalActiveStakeSqrt)
+		_, isAttesting := inAttesting[index]
+		eligible := isAttesting || (v.Slashed() && prevEpoch+1 < v.WithdrawableEpoch())
+		if !eligible {
+			response.IdealRewards = append(response.IdealRewards, IdealReward{EffectiveBalance: int64(effectiveBalance)})
+			response.TotalRewards = append(response.TotalRewards, TotalReward{ValidatorIndex: int64(index)})
+			return
+		}
+		_, isOrbit := inOrbit[index]
+		scaleOrbit := orbitLen > 0 && isOrbit && !v.Slashed()
+		idealReward := IdealReward{EffectiveBalance: int64(effectiveBalance)}
+		totalReward := TotalReward{ValidatorIndex: int64(index)}
+		for flagIdx := range weights {
+			reward := (baseReward * rewardMultipliers[flagIdx]) / rewardDenominator
+			if scaleOrbit {
+				reward = reward * orbitCandidateCount / orbitLen
+			}
+			if !inactivityLeak && isAttesting {
+				switch flagIdx {
+				case headFlag:
+					idealReward.Head = int64(reward)
+				case targetFlag:
+					idealReward.Target = int64(reward)
+				case sourceFlag:
+					idealReward.Source = int64(reward)
+				}
+			}
+			if isAttesting && flagsUnslashedIndiciesSet[flagIdx][index] {
+				if !inactivityLeak {
+					switch flagIdx {
+					case headFlag:
+						totalReward.Head = int64(reward)
+					case targetFlag:
+						totalReward.Target = int64(reward)
+					case sourceFlag:
+						totalReward.Source = int64(reward)
+					}
+				}
+			} else if flagIdx != headFlag {
+				penalty := baseReward * weights[flagIdx] / cfg.WeightDenominator
+				if scaleOrbit {
+					penalty = penalty * orbitCandidateCount / orbitLen
+				}
+				switch flagIdx {
+				case targetFlag:
+					totalReward.Target = -int64(penalty)
+				case sourceFlag:
+					totalReward.Source = -int64(penalty)
+				}
+			}
+		}
+		if !(isAttesting && flagsUnslashedIndiciesSet[targetFlag][index]) {
+			inactivityScore := inactivityScores.Get(int(index))
+			totalReward.Inactivity = -int64((effectiveBalance * inactivityScore) / inactivityPenaltyDenominator)
+		}
+		response.IdealRewards = append(response.IdealRewards, idealReward)
+		response.TotalRewards = append(response.TotalRewards, totalReward)
+	}
+
+	if len(filterIndicies) > 0 {
+		for _, index := range indices {
+			addValidator(index, validatorSet.Get(int(index)))
+		}
+	} else {
+		for index, v := range validatorSet.All(0, validatorSet.Length()) {
+			addValidator(uint64(index), v)
+		}
+	}
+	return newBeaconResponse(response), nil
 }
 
 func (a *ApiHandler) computeAttestationsRewardsForAltair(validatorSet *solid.ValidatorSet, inactivityScores solid.Uint64ListSSZ, previousParticipation *solid.ParticipationBitList, inactivityLeak bool, filterIndicies []uint64, epoch uint64) (*beaconhttp.BeaconResponse, error) {

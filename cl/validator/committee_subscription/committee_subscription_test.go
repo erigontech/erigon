@@ -167,12 +167,12 @@ func TestAddAttestationSubscriptionAddsNoPQAggregatorDuty(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
 	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch, cfg.IzarForkEpoch = 0, 0, 0, 0, 0
-	netCfg := clparams.NetworkConfig{AttestationSubnetCount: 64}
+	netCfg := clparams.NetworkConfig{AttestationSubnetCount: 64, AttestationSubnetCountIzar: 1}
 	ctrl := gomock.NewController(t)
 	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
 	require.NoError(t, syncedData.OnHeadStateWithBlockRoot(state.New(&cfg), common.Hash{1}))
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
-	gossipManager.EXPECT().SubscribeWithExpiry(gomock.Any(), gomock.Any()).Times(1)
+	gossipManager.EXPECT().SubscribeWithExpiry(gossip.TopicNameBeaconAttestation(0), gomock.Any()).Times(1)
 	c := &CommitteeSubscribeMgmt{
 		beaconConfig:    &cfg,
 		netConfig:       &netCfg,

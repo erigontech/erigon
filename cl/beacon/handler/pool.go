@@ -685,6 +685,12 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 }
 
 func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter, r *http.Request) {
+	if v := r.Header.Get("Eth-Consensus-Version"); v != "" {
+		if version, err := clparams.StringToClVersion(v); err == nil && version >= clparams.IzarVersion {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("attestation aggregation is disabled in Izar")).WriteTo(w)
+			return
+		}
+	}
 	req, err := a.decodeSignedAggregatesAndProofs(w, r)
 	if err != nil {
 		beaconhttp.WrapEndpointError(err).WriteTo(w)
@@ -699,6 +705,10 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 		}
 		epoch := v.Message.Aggregate.Data.Slot / a.beaconChainCfg.SlotsPerEpoch
 		version := a.beaconChainCfg.GetCurrentStateVersion(epoch)
+		if version >= clparams.IzarVersion {
+			failures = append(failures, poolingFailure{Index: idx, Message: "attestation aggregation is disabled in Izar"})
+			continue
+		}
 		if version >= clparams.ElectraVersion && v.Message.Aggregate.CommitteeBits == nil {
 			failures = append(failures, poolingFailure{Index: idx, Message: "invalid aggregate and proof: missing committee bits"})
 			continue

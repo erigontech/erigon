@@ -785,6 +785,7 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		}
 	}
 
+	clversion := a.beaconChainCfg.GetCurrentStateVersion(*slot / a.beaconChainCfg.SlotsPerEpoch)
 	defer func() {
 		if committeeIndex == nil {
 			return
@@ -793,14 +794,13 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		committeesPerSlot := a.syncedData.CommitteeCount(epoch)
 		subnet := subnets.ComputeSubnetForAttestation(
 			committeesPerSlot, *slot, *committeeIndex,
-			a.beaconChainCfg.SlotsPerEpoch, a.netConfig.AttestationSubnetCount,
+			a.beaconChainCfg.SlotsPerEpoch, a.netConfig.AttestationSubnetCountForVersion(clversion),
 		)
 		a.logger.Debug("Produced Attestation", "slot", *slot,
 			"committee_index", *committeeIndex, "subnet", subnet, "cached", cached, "beacon_block_root",
 			attestationData.BeaconBlockRoot, "duration", time.Since(start))
 	}()
 
-	clversion := a.beaconChainCfg.GetCurrentStateVersion(*slot / a.beaconChainCfg.SlotsPerEpoch)
 	if clversion.BeforeOrEqual(clparams.DenebVersion) && committeeIndex == nil {
 		return nil, beaconhttp.NewEndpointError(
 			http.StatusBadRequest,
@@ -848,7 +848,7 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 	} else if committeeIndex != nil {
 		attestationData.CommitteeIndex = *committeeIndex
 	}
-	if a.aggregatePool != nil && clversion.AfterOrEqual(clparams.ElectraVersion) {
+	if a.aggregatePool != nil && clversion.AfterOrEqual(clparams.ElectraVersion) && clversion.Before(clparams.IzarVersion) {
 		// Our aggregators ask for the aggregate of exactly this data; gossip votes for other data must
 		// not keep it out of the pool.
 		if err := a.aggregatePool.PinAttestationData(&attestationData); err != nil {
