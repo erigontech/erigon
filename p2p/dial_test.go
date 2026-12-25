@@ -50,7 +50,6 @@ func TestDialSchedDynDial(t *testing.T) {
 		t.Skip("too slow for testing.Short")
 	}
 	synctest.Test(t, func(t *testing.T) {
-
 		config := dialConfig{
 			maxActiveDials: 5,
 			maxDialPeers:   4,
@@ -172,7 +171,6 @@ func TestDialSchedStaticDial(t *testing.T) {
 		t.Skip("slow test")
 	}
 	synctest.Test(t, func(t *testing.T) {
-
 		config := dialConfig{
 			maxActiveDials: 5,
 			maxDialPeers:   4,
@@ -253,7 +251,6 @@ func TestDialSchedRemoveStatic(t *testing.T) {
 		t.Skip()
 	}
 	synctest.Test(t, func(t *testing.T) {
-
 		config := dialConfig{
 			maxActiveDials: 1,
 			maxDialPeers:   1,
@@ -314,7 +311,6 @@ func TestDialSchedRemoveStatic(t *testing.T) {
 // This test checks that adding a static node again with a changed record moves the
 // following dials to the new endpoint.
 func TestDialSchedStaticReAdd(t *testing.T) {
-
 	var (
 		key      = &newkey().PublicKey
 		id       = enode.PubkeyToIDV4(key)
@@ -410,7 +406,6 @@ func TestDialSchedStaticReAdd(t *testing.T) {
 // that netRestrict forbids.
 func TestDialSchedStaticReAddNetRestrict(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-
 		id := uintID(0x01)
 		allowed, forbidden := newNode(id, "127.0.2.1:30303"), newNode(id, "127.0.0.1:30303")
 		config := dialConfig{
@@ -511,7 +506,6 @@ func TestDialSchedStaticLockHeldDuringSend(t *testing.T) {
 }
 
 func TestDialSchedStaticDNS(t *testing.T) {
-
 	var (
 		key        = &newkey().PublicKey
 		id         = enode.PubkeyToIDV4(key)
@@ -633,7 +627,6 @@ func TestDialSchedHistory(t *testing.T) {
 		t.Skip("too slow for testing.Short")
 	}
 	synctest.Test(t, func(t *testing.T) {
-
 		config := dialConfig{
 			maxActiveDials: 3,
 			maxDialPeers:   3,
@@ -717,7 +710,6 @@ func TestDialSchedResolve(t *testing.T) {
 // This test checks that nodes with pending inbound connections are not dialed.
 func TestDialSchedPendingInbound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-
 		config := dialConfig{
 			maxActiveDials: 5,
 			maxDialPeers:   4,
