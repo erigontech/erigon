@@ -17,11 +17,13 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"os"
@@ -36,9 +38,11 @@ import (
 	"github.com/felixge/fgprof"
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/engineapi/engineapitester"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 var engineXTestCommand = cli.Command{
@@ -115,6 +119,8 @@ type engineXGroupKey struct {
 }
 
 func engineXTestCmd(ctx context.Context, cliCtx *cli.Command) error {
+	crypto.PrefaultKeccakCache()
+	types.PrefaultSenderCache()
 	if cliCtx.Int(VerbosityFlag.Name) > 0 {
 		log.Root().SetHandler(log.LvlFilterHandler(log.Lvl(cliCtx.Int(VerbosityFlag.Name)), log.StderrHandler))
 	} else {
@@ -293,12 +299,7 @@ func loadEngineXGroups(path string, re *regexp.Regexp) (map[engineXGroupKey][]en
 		if err != nil {
 			return nil, 0, err
 		}
-		err = decodeFixtures(fname, func(name string, dec *json.Decoder) error {
-			var raw json.RawMessage
-			if err := dec.Decode(&raw); err != nil {
-				return err
-			}
-			offset := dec.InputOffset() - int64(len(raw))
+		err = decodeFixtures(fname, func(name string, raw jsontext.Value, offset int64) error {
 			var def engineapitester.EngineXTestDefinition
 			if err := json.Unmarshal(raw, &def); err != nil {
 				return err
@@ -308,7 +309,7 @@ func loadEngineXGroups(path string, re *regexp.Regexp) (map[engineXGroupKey][]en
 			}
 			test := engineXNamedTest{name: name, file: fname, offset: offset, size: len(raw)}
 			if !info.Mode().IsRegular() {
-				test.raw = raw
+				test.raw = bytes.Clone(raw)
 			}
 			key := engineXGroupKey{fork: def.Fork, hash: def.PreAllocHash}
 			groups[key] = append(groups[key], test)

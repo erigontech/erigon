@@ -113,6 +113,7 @@ var fastPathOps = map[OpCode]fastPathWant{
 	CALLDATACOPY:   {opCallDataCopy, GasFastestStep, 3, 0, memoryCallDataCopy, gasCallDataCopy},
 	CODECOPY:       {opCodeCopy, GasFastestStep, 3, 0, memoryCodeCopy, gasCodeCopy},
 	RETURNDATACOPY: {opReturnDataCopy, GasFastestStep, 3, 0, memoryReturnDataCopy, gasReturnDataCopy},
+	KECCAK256:      {opKeccak256, params.Keccak256Gas, 2, 1, memoryKeccak256, gasKeccak256},
 	BLOBHASH:       {opBlobHash, GasFastestStep, 1, 1, nil, nil},
 	CLZ:            {opCLZ, GasFastStep, 1, 1, nil, nil},
 	DUPN:           {opDupN, GasFastestStep, 0, 1, nil, nil},

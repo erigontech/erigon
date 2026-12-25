@@ -526,6 +526,11 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 	if srv.NoDiscovery {
 		return nil
 	}
+	// DNS-only discovery has no DHT service to own a UDP socket.
+	if !srv.DiscoveryV4 && !srv.DiscoveryV5 {
+		srv.addProtocolDialCandidates()
+		return nil
+	}
 
 	addr, err := net.ResolveUDPAddr("udp", listenAddr)
 	if err != nil {
@@ -603,14 +608,7 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 		}
 	}
 
-	// Add protocol-specific discovery sources.
-	added := make(map[string]bool)
-	for _, proto := range srv.Protocols {
-		if proto.DialCandidates != nil && !added[proto.Name] {
-			srv.discmix.AddSource(proto.DialCandidates)
-			added[proto.Name] = true
-		}
-	}
+	srv.addProtocolDialCandidates()
 
 	// Dial DHT peers too, next to any protocol-specific candidates such as DNS discovery.
 	// discv4 records carry no protocol entries, so those nodes stay unfiltered.
@@ -622,6 +620,17 @@ func (srv *Server) setupDiscovery(ctx context.Context, listenAddr string) (err e
 		srv.discmix.AddSource(enode.Filter(srv.discv5.RandomNodes(), srv.hasProtocolEntry))
 	}
 	return nil
+}
+
+// addProtocolDialCandidates adds protocol-specific discovery sources, once per protocol name.
+func (srv *Server) addProtocolDialCandidates() {
+	added := make(map[string]bool)
+	for _, proto := range srv.Protocols {
+		if proto.DialCandidates != nil && !added[proto.Name] {
+			srv.discmix.AddSource(proto.DialCandidates)
+			added[proto.Name] = true
+		}
+	}
 }
 
 // hasProtocolEntry reports whether the node record advertises one of the server's protocols.

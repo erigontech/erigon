@@ -36,7 +36,7 @@ type RPCSlotChanges struct {
 
 type RPCBalanceChange struct {
 	Index hexutil.Uint64 `json:"index"`
-	Value *hexutil.Big   `json:"value"`
+	Value hexutil.U256   `json:"value"`
 }
 
 type RPCNonceChange struct {
@@ -87,10 +87,9 @@ func MarshalBlockAccessList(bal types.BlockAccessList) []*RPCAccountAccess {
 		}
 		copy(entry.StorageReads, ac.StorageReads)
 		for j, bc := range ac.BalanceChanges {
-			v := bc.Value.ToBig()
 			entry.BalanceChanges[j] = &RPCBalanceChange{
 				Index: hexutil.Uint64(bc.Index),
-				Value: (*hexutil.Big)(v),
+				Value: hexutil.U256(bc.Value),
 			}
 		}
 		for j, nc := range ac.NonceChanges {
