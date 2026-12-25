@@ -131,44 +131,50 @@ func (a *ApiHandler) readBlockByRoot(ctx context.Context, tx kv.Tx, root common.
 	return a.readLiveBlockByRoot(root)
 }
 
-func canonicalSlotOf(tx kv.Tx, root common.Hash) (uint64, error) {
+func canonicalSlotOf(tx kv.Tx, root common.Hash) (uint64, bool, error) {
 	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	if err != nil || slot == nil {
+		return 0, false, err
+	}
+	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	if slot != nil {
-		canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
-		if err != nil {
-			return 0, err
-		}
-		if canonicalRoot == root {
-			return *slot, nil
-		}
-	}
-	return 0, beaconhttp.NewEndpointError(http.StatusNotFound, errNoExecutionBody)
+	return *slot, canonicalRoot == root, nil
 }
 
-func (a *ApiHandler) readConsensusBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
+func (a *ApiHandler) readNonCanonicalBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
 	if !errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
 		return blk, err
 	}
-	slot, err := canonicalSlotOf(tx, root)
+	blk, err = a.readLiveBlockByRoot(root)
+	if err != nil || blk != nil {
+		return blk, err
+	}
+	return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errNoExecutionBody)
+}
+
+func (a *ApiHandler) readConsensusBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
+	slot, canonical, err := canonicalSlotOf(tx, root)
 	if err != nil {
 		return nil, err
 	}
-	return a.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+	if canonical {
+		return a.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+	}
+	return a.readNonCanonicalBlockByRoot(ctx, tx, root)
 }
 
 func (a *ApiHandler) readBlindedBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBlindedBeaconBlock, error) {
-	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
-	if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
-		slot, err := canonicalSlotOf(tx, root)
-		if err != nil {
-			return nil, err
-		}
+	slot, canonical, err := canonicalSlotOf(tx, root)
+	if err != nil {
+		return nil, err
+	}
+	if canonical {
 		return a.blockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
 	}
+	blk, err := a.readNonCanonicalBlockByRoot(ctx, tx, root)
 	if err != nil || blk == nil {
 		return nil, err
 	}
