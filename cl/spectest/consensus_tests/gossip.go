@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
+	"github.com/erigontech/erigon/cl/transition/machine"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
@@ -614,6 +615,12 @@ func validateProposerSlashing(
 	}
 
 	// 6. Verify both signatures.
+	if s.Version() >= clparams.IzarVersion {
+		if err := machine.VerifyPQProposerSlashingSignatures(s, slashing); err != nil {
+			return "reject"
+		}
+		return "valid"
+	}
 	for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{slashing.Header1, slashing.Header2} {
 		domain, err := s.GetDomain(
 			s.BeaconConfig().DomainBeaconProposer,

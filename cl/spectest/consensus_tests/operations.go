@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
+	"github.com/erigontech/erigon/cl/transition/machine"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 )
@@ -133,29 +134,38 @@ func operationProposerSlashingHandler(t *testing.T, root fs.FS, c spectest.TestC
 		}
 		return err
 	}
-	proposer, err := preState.ValidatorForValidatorIndex(int(att.Header1.Header.ProposerIndex))
-	if err != nil {
-		return err
-	}
-	for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{att.Header1, att.Header2} {
-		domain, err := preState.GetDomain(
-			preState.BeaconConfig().DomainBeaconProposer,
-			state.GetEpochAtSlot(preState.BeaconConfig(), signedHeader.Header.Slot),
-		)
-		if err != nil {
-			return fmt.Errorf("unable to get domain: %w", err)
-		}
-		signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
-		if err != nil {
-			return fmt.Errorf("unable to compute signing root: %w", err)
-		}
-		pk := proposer.PublicKey()
-		valid, err := bls.Verify(signedHeader.Signature[:], signingRoot[:], pk[:])
-		if err != nil || !valid {
+	if preState.Version() >= clparams.IzarVersion {
+		if err := machine.VerifyPQProposerSlashingSignatures(preState, att); err != nil {
 			if expectedError {
 				return nil
 			}
-			return errors.New("verification error")
+			return err
+		}
+	} else {
+		proposer, err := preState.ValidatorForValidatorIndex(int(att.Header1.Header.ProposerIndex))
+		if err != nil {
+			return err
+		}
+		for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{att.Header1, att.Header2} {
+			domain, err := preState.GetDomain(
+				preState.BeaconConfig().DomainBeaconProposer,
+				state.GetEpochAtSlot(preState.BeaconConfig(), signedHeader.Header.Slot),
+			)
+			if err != nil {
+				return fmt.Errorf("unable to get domain: %w", err)
+			}
+			signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
+			if err != nil {
+				return fmt.Errorf("unable to compute signing root: %w", err)
+			}
+			pk := proposer.PublicKey()
+			valid, err := bls.Verify(signedHeader.Signature[:], signingRoot[:], pk[:])
+			if err != nil || !valid {
+				if expectedError {
+					return nil
+				}
+				return errors.New("verification error")
+			}
 		}
 	}
 
@@ -696,7 +706,12 @@ func operationExecutionPayloadBidHandler(t *testing.T, root fs.FS, c spectest.Te
 		return err
 	}
 	if signedBid.Message.BuilderIndex != clparams.BuilderIndexSelfBuild {
-		err := verifySignatureSet(state.ExecutionPayloadBidSignatureSet(preState, signedBid))
+		var err error
+		if preState.Version() >= clparams.IzarVersion {
+			err = machine.VerifyPQBidSignature(preState, signedBid)
+		} else {
+			err = verifySignatureSet(state.ExecutionPayloadBidSignatureSet(preState, signedBid))
+		}
 		if err != nil {
 			if expectedError {
 				return nil
