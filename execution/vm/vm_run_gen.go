@@ -208,15 +208,6 @@ run:
 				if sLen >= 2 && gasLeft >= GasFastStep {
 					gasLeft -= GasFastStep
 					x, y := callContext.Stack.pop1Peek1()
-					if y[0]&(y[0]-1) == 0 {
-						if n, ok := log2Exact(y); ok {
-							callContext.gas, callContext.savedPC = gasLeft, pc
-							y.Rsh(x, n)
-							gasLeft, pc = callContext.gas, callContext.savedPC
-							pc++
-							continue run
-						}
-					}
 					callContext.gas, callContext.savedPC = gasLeft, pc
 					y.Div(x, y)
 					gasLeft, pc = callContext.gas, callContext.savedPC
@@ -760,7 +751,7 @@ run:
 						continue run
 					}
 				case CALLDATACOPY:
-					if sLen >= 3 && callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
+					if sLen >= 3 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 						gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 						memOffset, dataOffset, length := callContext.Stack.pop3()
 						dataOffset64, overflow := dataOffset.Uint64WithOverflow()
@@ -777,7 +768,7 @@ run:
 						continue run
 					}
 				case CODECOPY:
-					if sLen >= 3 && callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
+					if sLen >= 3 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 						gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 						memOffset, codeOffset, length := callContext.Stack.pop3()
 						uint64CodeOffset, overflow := codeOffset.Uint64WithOverflow()
@@ -791,7 +782,7 @@ run:
 						continue run
 					}
 				case RETURNDATACOPY:
-					if sLen >= 3 && jt[RETURNDATACOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
+					if sLen >= 3 && jt[RETURNDATACOPY].memorySize != nil && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 						gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 						memOffset, dataOffset, length := callContext.Stack.pop3()
 
@@ -816,6 +807,14 @@ run:
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						callContext.Memory.Set(memOffset.Uint64(), length.Uint64(), evm.returnData[offset64:end64])
 						gasLeft, pc = callContext.gas, callContext.savedPC
+						pc++
+						continue run
+					}
+				case KECCAK256:
+					if sLen >= 2 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(1)) && gasLeft >= params.Keccak256Gas+params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64()) {
+						gasLeft -= params.Keccak256Gas + params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64())
+						offset, size := callContext.Stack.pop1Peek1()
+						keccakWord(size, callContext.Memory.GetPtr(offset.Uint64(), size.Uint64()))
 						pc++
 						continue run
 					}
@@ -1046,6 +1045,7 @@ var isColdOp = [256]bool{
 	CALLDATACOPY:   true,
 	CODECOPY:       true,
 	RETURNDATACOPY: true,
+	KECCAK256:      true,
 	BLOBHASH:       true,
 	CLZ:            true,
 	DUPN:           true,
