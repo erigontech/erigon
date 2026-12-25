@@ -172,15 +172,10 @@ type CaplinView struct {
 	base *snapshotsync.View
 }
 
-var ErrBeaconBlocksRangeWait = errors.New("beacon block range has no canonical successor")
-
-type BeaconBlocksDataError string
-
-func (e BeaconBlocksDataError) Error() string { return string(e) }
-
-func beaconBlocksDataErrorf(format string, args ...any) error {
-	return BeaconBlocksDataError(fmt.Sprintf(format, args...))
-}
+var (
+	ErrBeaconBlocksRangeWait = errors.New("beacon block range has no canonical successor")
+	ErrBeaconBlocksData      = errors.New("bad beacon block data")
+)
 
 func (s *CaplinSnapshots) View() *CaplinView {
 	return &CaplinView{base: s.BaseRoSnapshots.View()}
@@ -226,7 +221,7 @@ func validateBeaconBlocksRangeLinks(tx kv.Tx, fromSlot, toSlot uint64) error {
 		return err
 	}
 	if firstKey == nil || base_encoding.Decode64FromBytes4(firstKey) >= toSlot {
-		return beaconBlocksDataErrorf("skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", fromSlot, toSlot, fromSlot+1000)
+		return fmt.Errorf("%w: skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", ErrBeaconBlocksData, fromSlot, toSlot, fromSlot+1000)
 	}
 	firstSlot := base_encoding.Decode64FromBytes4(firstKey)
 	firstRoot := common.BytesToHash(firstValue)
@@ -235,7 +230,7 @@ func validateBeaconBlocksRangeLinks(tx kv.Tx, fromSlot, toSlot uint64) error {
 		return err
 	}
 	if successorParent != lastRoot {
-		return beaconBlocksDataErrorf("successor canonical block parent mismatch at slot %d", successorSlot)
+		return fmt.Errorf("%w: successor canonical block parent mismatch at slot %d", ErrBeaconBlocksData, successorSlot)
 	}
 
 	firstParent, err := beacon_indicies.ReadParentBlockRoot(tx, firstRoot)
@@ -244,10 +239,10 @@ func validateBeaconBlocksRangeLinks(tx kv.Tx, fromSlot, toSlot uint64) error {
 	}
 	if fromSlot == 0 {
 		if firstSlot != 0 {
-			return beaconBlocksDataErrorf("first canonical block at slot %d is not genesis", firstSlot)
+			return fmt.Errorf("%w: first canonical block at slot %d is not genesis", ErrBeaconBlocksData, firstSlot)
 		}
 		if firstParent != (common.Hash{}) {
-			return beaconBlocksDataErrorf("genesis block at slot %d has parent %x", firstSlot, firstParent)
+			return fmt.Errorf("%w: genesis block at slot %d has parent %x", ErrBeaconBlocksData, firstSlot, firstParent)
 		}
 	} else {
 		predecessorKey, predecessorValue, err := cursor.Prev()
@@ -255,11 +250,11 @@ func validateBeaconBlocksRangeLinks(tx kv.Tx, fromSlot, toSlot uint64) error {
 			return err
 		}
 		if predecessorKey == nil {
-			return beaconBlocksDataErrorf("no canonical predecessor for first block at slot %d", firstSlot)
+			return fmt.Errorf("%w: no canonical predecessor for first block at slot %d", ErrBeaconBlocksData, firstSlot)
 		}
 		predecessorRoot := common.BytesToHash(predecessorValue)
 		if firstParent != predecessorRoot {
-			return beaconBlocksDataErrorf("first canonical block parent mismatch at slot %d", firstSlot)
+			return fmt.Errorf("%w: first canonical block parent mismatch at slot %d", ErrBeaconBlocksData, firstSlot)
 		}
 	}
 	return nil
@@ -305,7 +300,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			return err
 		}
 		if blockRoot != (common.Hash{}) && prevBlockRoot != (common.Hash{}) && parentRoot != prevBlockRoot {
-			return beaconBlocksDataErrorf("parent block root mismatch at slot %d", i)
+			return fmt.Errorf("%w: parent block root mismatch at slot %d", ErrBeaconBlocksData, i)
 		}
 
 		dump, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(i, blockRoot))
@@ -316,7 +311,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			logger.Log(lvl, "Dumping beacon blocks", "progress", i)
 		}
 		if len(dump) == 0 && blockRoot != (common.Hash{}) {
-			return beaconBlocksDataErrorf("canonical block %x at slot %d has no body", blockRoot, i)
+			return fmt.Errorf("%w: canonical block %x at slot %d has no body", ErrBeaconBlocksData, blockRoot, i)
 		}
 		if len(dump) == 0 {
 			skippedInARow++
@@ -325,7 +320,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			skippedInARow = 0
 		}
 		if skippedInARow > 1000 {
-			return beaconBlocksDataErrorf("skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", fromSlot, toSlot, i)
+			return fmt.Errorf("%w: skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", ErrBeaconBlocksData, fromSlot, toSlot, i)
 		}
 		if err := sn.AddWord(dump); err != nil {
 			return err

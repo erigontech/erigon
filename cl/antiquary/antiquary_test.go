@@ -823,6 +823,7 @@ func TestLoopWarnsOnUnsupportedSnapgen(t *testing.T) {
 				logger:  log.New(),
 				snapgen: snapgen,
 			}
+			require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
 			var warnings []*log.Record
 			a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
 				if r.Lvl == log.LvlWarn {
@@ -1071,8 +1072,7 @@ func TestCheckPrivateMarkerDropsMarkerWithoutBeaconSegments(t *testing.T) {
 	for _, withSegment := range []bool{false, true} {
 		t.Run(fmt.Sprint(withSegment), func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
-			_, err := snaptype.WritePrivateMarker(dirs.Snap)
-			require.NoError(t, err)
+			require.NoError(t, snaptype.WritePrivateMarker(dirs.Snap, 0))
 			if withSegment {
 				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
 				err := CheckPrivateMarker(dirs, archive)

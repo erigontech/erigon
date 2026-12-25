@@ -262,8 +262,7 @@ func TestMergeBlocksOnPrunedNodeNeedsPrivateMarker(t *testing.T) {
 	require.NoError(t, a.mergeBlocks())
 	require.NoFileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path, "merge on a pruned node without the marker")
 
-	_, err := snaptype.WritePrivateMarker(a.dirs.Snap)
-	require.NoError(t, err)
+	require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
 	require.NoError(t, a.mergeBlocks())
 	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path)
 }
@@ -999,7 +998,7 @@ func TestAntiquateArchiveKeepsSlotZeroStart(t *testing.T) {
 	a := localRangeNode(t, true, localRangeSlots(12_345, 51_900, 487), common.Hash{13}, 70_000)
 	rows := localRangeBodies(t, a)
 	err := a.antiquate()
-	require.EqualError(t, err, "skipped too many blocks in a row during snapshot generation, range 0-10000 at slot 1000")
+	require.EqualError(t, err, "bad beacon block data: skipped too many blocks in a row during snapshot generation, range 0-10000 at slot 1000")
 	requireLocalRanges(t, a, 0, 0, rows)
 }
 
@@ -1071,6 +1070,35 @@ func TestAntiquateRemovesMarkerLeftWithoutSegments(t *testing.T) {
 	}
 }
 
+func TestStaleMarkerWithOnlyPublishedSegmentsIsRemoved(t *testing.T) {
+	for _, nextFreeze := range []bool{true, false} {
+		t.Run(fmt.Sprintf("next-freeze-%t", nextFreeze), func(t *testing.T) {
+			a := localRangeNode(t, false, localRangeSlots(19_999, 51_999, 500), common.Hash{1}, 70_000)
+			dumpLocalRange(t, a, 20_000, 30_000)
+			require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 30_000))
+			marker := filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName)
+			if nextFreeze {
+				deleteLocalCanonicalBody(t, a, 34_999)
+				require.ErrorContains(t, a.antiquate(), "34999")
+				require.NoFileExists(t, marker, "marker left with only published segments")
+			}
+			require.NoError(t, CheckPrivateMarker(a.dirs, clparams.CaplinConfig{ArchiveBlocks: true}))
+			require.NoFileExists(t, marker, "marker left with only published segments")
+		})
+	}
+}
+
+func TestFailedDumpBelowAPublishedSegmentLeavesNoMarker(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(12_000, 52_000, 500), common.Hash{37}, 70_000)
+	dumpLocalRange(t, a, 20_000, 30_000)
+	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), a.mainDB, 40_000, 50_000, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger))
+	require.NoError(t, a.sn.OpenFolder())
+	deleteLocalCanonicalBody(t, a, 34_500)
+	require.ErrorContains(t, a.antiquate(), "at slot 34500 has no body")
+	require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName), "marker left by a dump that published nothing")
+	require.NoError(t, CheckPrivateMarker(a.dirs, clparams.CaplinConfig{ArchiveBlocks: true}))
+}
+
 func TestAntiquateFirstRangeWaitsForCanonicalSuccessor(t *testing.T) {
 	for _, tc := range []struct{ step, successor uint64 }{{500, 10_000}, {441, 14_217}} {
 		t.Run(fmt.Sprint(tc.successor), func(t *testing.T) {
@@ -1102,7 +1130,7 @@ func TestAntiquateStopsAtBrokenExtensionAfterFirstLocalDump(t *testing.T) {
 			before := localRangeBodies(t, a)
 			err := a.antiquate()
 			require.Errorf(t, err, "expected an extension failure at %d, got %v", slot, err)
-			require.Regexpf(t, fmt.Sprintf(`\b%d\b`, slot), err.Error(), "extension error at %d", slot)
+			require.ErrorContains(t, err, fmt.Sprintf("at slot %d has no body", slot))
 			require.ErrorContains(t, err, privateResyncAdvice(a))
 			requireLocalRanges(t, a, 20_000, 30_000, before)
 			require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName), "marker after a published range")

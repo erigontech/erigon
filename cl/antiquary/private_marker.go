@@ -29,46 +29,22 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
-func caplinArchiveFlag(config clparams.CaplinConfig) string {
-	switch {
-	case config.ArchiveStates:
-		return "--caplin.states-archive"
-	case config.ArchiveBlobs:
-		return "--caplin.blobs-archive or --caplin.blobs-archive-from-slot"
-	case config.ArchiveBlocks:
-		return "--caplin.blocks-archive"
-	default:
-		return ""
-	}
-}
-
 func CheckPrivateMarker(dirs datadir.Dirs, config clparams.CaplinConfig) error {
-	private, err := hasPrivateMarker(dirs)
-	archiveFlag := caplinArchiveFlag(config)
-	if err != nil || !private || archiveFlag == "" {
+	private, err := snaptype.HasPrivateMarker(dirs.Snap)
+	if err != nil || !private || !config.ArchiveBlocks {
 		return err
 	}
-	segments, err := beaconBlockSegments(dirs)
-	if err != nil {
+	kept, err := removeUnusedPrivateMarker(dirs, nil)
+	if err != nil || !kept {
 		return err
 	}
-	if len(segments) == 0 {
-		return removePrivateMarker(dirs)
-	}
-	return fmt.Errorf("private Caplin marker %s rejects %s; %s", filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), archiveFlag, privateResyncSteps(dirs))
+	return fmt.Errorf("private Caplin marker %s rejects --caplin.blocks-archive, --caplin.states-archive, --caplin.blobs-archive and --caplin.blobs-archive-from-slot; %s",
+		filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), privateResyncSteps(dirs))
 }
 
 func privateResyncSteps(dirs datadir.Dirs) string {
 	return fmt.Sprintf("remove %s, the beacon block segments and their indexes (*-beaconblocks.seg and *-beaconblocks.idx in %s), and the marker %s, then resync",
 		filepath.Join(dirs.DataDir, "caplin"), dirs.Snap, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
-}
-
-func hasPrivateMarker(dirs datadir.Dirs) (bool, error) {
-	isPrivate, err := snaptype.PrivateNames(dirs.Snap)
-	if err != nil {
-		return false, err
-	}
-	return isPrivate(snaptype.PrivateMarkerName), nil
 }
 
 func removePrivateMarker(dirs datadir.Dirs) error {
@@ -93,14 +69,21 @@ func beaconBlockSegments(dirs datadir.Dirs) ([]string, error) {
 	return names, nil
 }
 
-func removeUnusedPrivateMarker(dirs datadir.Dirs, created bool, entrySegments []string) error {
-	private, err := hasPrivateMarker(dirs)
+func removeUnusedPrivateMarker(dirs datadir.Dirs, unpublished []string) (kept bool, err error) {
+	firstSlot, private, err := snaptype.ReadPrivateMarker(dirs.Snap)
 	if err != nil || !private {
-		return err
+		return false, err
 	}
 	segments, err := beaconBlockSegments(dirs)
-	if err != nil || len(segments) != 0 && (!created || !slices.Equal(segments, entrySegments)) {
-		return err
+	if err != nil {
+		return false, err
 	}
-	return removePrivateMarker(dirs)
+	past := slices.ContainsFunc(segments, func(name string) bool {
+		info, _, ok := snaptype.ParseFileName(dirs.Snap, name)
+		return !ok || info.To > firstSlot
+	})
+	if past && !slices.Equal(segments, unpublished) {
+		return true, nil
+	}
+	return false, removePrivateMarker(dirs)
 }

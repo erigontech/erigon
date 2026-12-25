@@ -146,7 +146,7 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 // Antiquate is the function that starts transactions seeding and shit, very cool but very shit too as a name.
 func (s *Antiquary) Loop() error {
 	if !s.blocks && !s.snapgen {
-		if private, err := hasPrivateMarker(s.dirs); err != nil || !private {
+		if private, err := snaptype.HasPrivateMarker(s.dirs.Snap); err != nil || !private {
 			return err
 		}
 	}
@@ -530,27 +530,31 @@ func (s *Antiquary) antiquate() error {
 }
 
 func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (err error) {
-	entrySegments, err := beaconBlockSegments(s.dirs)
+	markedBefore, err := snaptype.HasPrivateMarker(s.dirs.Snap)
 	if err != nil {
 		return err
 	}
-	createdMarker := false
+	var unpublished []string
+	if !markedBefore {
+		if unpublished, err = beaconBlockSegments(s.dirs); err != nil {
+			return err
+		}
+	}
 	defer func() {
-		err = errors.Join(err, removeUnusedPrivateMarker(s.dirs, createdMarker, entrySegments))
+		_, removeErr := removeUnusedPrivateMarker(s.dirs, unpublished)
+		err = errors.Join(err, removeErr)
 	}()
 	for from < to && to-from >= snaptype.CaplinMergeLimit {
 		rangeFrom, rangeTo := from, from+snaptype.CaplinMergeLimit
 		s.logger.Info("[Antiquary] Antiquating", "from", rangeFrom, "to", rangeTo)
-		created, err := snaptype.WritePrivateMarker(s.dirs.Snap)
-		createdMarker = createdMarker || created
-		if err != nil {
+		if err := snaptype.WritePrivateMarker(s.dirs.Snap, rangeFrom); err != nil {
 			return err
 		}
-		err = freezeblocks.DumpBeaconBlocksWithBoundaryChecks(s.ctx, s.mainDB, rangeFrom, rangeTo, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger)
+		err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(s.ctx, s.mainDB, rangeFrom, rangeTo, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger)
 		if errors.Is(err, freezeblocks.ErrBeaconBlocksRangeWait) {
 			return nil
 		}
-		if _, isDataError := errors.AsType[freezeblocks.BeaconBlocksDataError](err); isDataError {
+		if errors.Is(err, freezeblocks.ErrBeaconBlocksData) {
 			if searchFirstRange {
 				from = rangeTo
 				continue
@@ -560,7 +564,7 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (er
 		if err != nil {
 			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w", rangeFrom, rangeTo, err)
 		}
-		createdMarker = false
+		unpublished = nil
 		if err := s.reopenAndPruneBlocks(rangeTo); err != nil {
 			return err
 		}
@@ -601,7 +605,7 @@ func (s *Antiquary) mergeBlocks() error {
 		return nil
 	}
 	if !s.blocks {
-		if private, err := hasPrivateMarker(s.dirs); err != nil || !private {
+		if private, err := snaptype.HasPrivateMarker(s.dirs.Snap); err != nil || !private {
 			return err
 		}
 	}
