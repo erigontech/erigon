@@ -45,14 +45,15 @@ const (
 // can hold more than one unit of work did; reset bounds it by maxKeptLogBytes.
 type logArena struct {
 	entries      types.Logs // the block so far, in order; past len, released entries alloc reuses
-	bufferBytes  int        // Topics and Data the released entries hold; live ones are summed on release, as callers may grow Data
+	heldBytes    int        // Topics and Data all entries hold, live or released
 	indexInBlock uint
 	folded       int // entries[:folded] are already in the block aggregate
 }
 
 // alloc returns txIndex's next entry sized for numTopics/dataSize. The caller must write every topic and data
 // byte; what it leaves unwritten is the previous transaction's. The arena owns
-// the entry; callers must copy it before retaining it across a reset or truncate.
+// the entry; callers must copy it before retaining it across a reset or truncate,
+// and must not grow its Topics or Data, which heldBytes counts at alloc.
 func (a *logArena) alloc(addr common.Address, txIndex, numTopics, dataSize int) *types.Log {
 	n := len(a.entries)
 	a.entries = slices.Grow(a.entries, 1)[:n+1]
@@ -61,7 +62,7 @@ func (a *logArena) alloc(addr common.Address, txIndex, numTopics, dataSize int) 
 		lp = new(types.Log)
 		a.entries[n] = lp
 	}
-	a.bufferBytes -= entryBytes(lp)
+	before := entryBytes(lp)
 	topics := slices.Grow(lp.Topics[:0], numTopics)
 	data := slices.Grow(lp.Data[:0], dataSize)
 	*lp = types.Log{
@@ -73,6 +74,7 @@ func (a *logArena) alloc(addr common.Address, txIndex, numTopics, dataSize int) 
 		// recover FirstLogIndexWithinBlock.
 		Index: hexutil.Uint(a.indexInBlock),
 	}
+	a.heldBytes += entryBytes(lp) - before
 	a.indexInBlock++
 	return lp
 }
@@ -90,7 +92,6 @@ func (a *logArena) reset() {
 // truncate releases the entries past the first n for reuse.
 func (a *logArena) truncate(n int) {
 	if n < len(a.entries) {
-		a.bufferBytes += runBytes(a.entries[n:])
 		a.indexInBlock -= uint(len(a.entries) - n)
 		a.entries = a.entries[:n]
 		a.folded = min(a.folded, n)
@@ -98,17 +99,10 @@ func (a *logArena) truncate(n int) {
 }
 
 func (a *logArena) keptBytes() int {
-	return cap(a.entries)*logEntryBytes + a.bufferBytes + runBytes(a.entries)
+	return cap(a.entries)*logEntryBytes + a.heldBytes
 }
 
 func entryBytes(lp *types.Log) int { return cap(lp.Topics)*length.Hash + cap(lp.Data) }
-
-func runBytes(run types.Logs) (n int) {
-	for _, lp := range run {
-		n += entryBytes(lp)
-	}
-	return n
-}
 
 // forTx returns the entries txIndex emitted, owned by the arena. They are held
 // in one run rather than grouped, and a transaction's own are the tail of it, so

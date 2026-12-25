@@ -1680,15 +1680,14 @@ func makeLog(size int) executionFunc {
 			return pc, nil, nil
 		}
 		mem := scope.Memory.GetPtr(mStart, mSize)
-		log := ts.AllocLog(scope.Contract.Address().Value(), size, 0)
+		log := ts.AllocLog(scope.Contract.Address().Value(), size, len(mem))
 		// This is a non-consensus field, but assigned here because
 		// execution/state doesn't know the current block number.
 		log.BlockNumber = hexutil.Uint64(evm.Context.BlockNumber)
 		for i := range size {
 			log.Topics[i] = stack.pop().Bytes32()
 		}
-		// Append fills a new buffer without zeroing it before the copy.
-		log.Data = append(log.Data, mem...)
+		copy(log.Data, mem)
 		ts.NotifyLog(log)
 		return pc, nil, nil
 	}

@@ -191,7 +191,7 @@ func TestResetKeepsLogsWithinBudget(t *testing.T) {
 	}
 }
 
-// bufferBytes is what reset weighs against maxKeptLogBytes, so it has to match
+// heldBytes is what reset weighs against maxKeptLogBytes, so it has to match
 // the Topics and Data the entries actually hold, through emit, revert and reset.
 func TestLogBufferBytesMatchEntries(t *testing.T) {
 	t.Parallel()
@@ -217,26 +217,23 @@ func TestLogBufferBytesMatchEntries(t *testing.T) {
 			for _, lp := range releasedLogs(ts) {
 				held += cap(lp.Topics)*length.Hash + cap(lp.Data)
 			}
-			require.Equal(t, held, ts.logs.bufferBytes, "block %d tx %d", blockNum, txIndex)
+			require.Equal(t, held, ts.logs.heldBytes, "block %d tx %d", blockNum, txIndex)
 		}
 	}
 }
 
-// The LOG opcode allocates no data and appends it, so the growth an entry gets while
-// live must count, after reset and after truncate.
-func TestLogBufferBytesCountDataAppendedAfterAlloc(t *testing.T) {
+// An entry reused with more Data after a truncate counts its growth, not its size twice.
+func TestLogHeldBytesCountGrowthOnReuse(t *testing.T) {
 	t.Parallel()
 
 	ts := New(nil)
 	ts.WithTxContext(1, 0)
 	snap := ts.PushSnapshot()
 	for range 2 {
-		lp := ts.AllocLog(common.HexToAddress("0x1"), 0, 0)
-		lp.Data = append(lp.Data, make([]byte, 64*1024)...)
+		ts.AllocLog(common.HexToAddress("0x1"), 0, 64*1024)
 	}
 	ts.RevertToSnapshot(snap, nil)
-	lp := ts.AllocLog(common.HexToAddress("0x1"), 0, 0)
-	lp.Data = append(lp.Data[:0], make([]byte, 128*1024)...)
+	ts.AllocLog(common.HexToAddress("0x1"), 0, 128*1024)
 	ts.Reset()
 
 	held := 0
@@ -244,7 +241,7 @@ func TestLogBufferBytesCountDataAppendedAfterAlloc(t *testing.T) {
 		held += cap(lp.Topics)*length.Hash + cap(lp.Data)
 	}
 	require.GreaterOrEqual(t, held, (64+128)*1024)
-	require.Equal(t, held, ts.logs.bufferBytes)
+	require.Equal(t, held, ts.logs.heldBytes)
 }
 
 // A block of large logs is what reuse is for: the transactions run one after
@@ -288,7 +285,7 @@ func TestResetDropsARunPastTheCap(t *testing.T) {
 		emit(ts)
 		ts.Reset()
 		require.Zero(t, cap(ts.logs.entries), name)
-		require.Zero(t, ts.logs.bufferBytes, name)
+		require.Zero(t, ts.logs.heldBytes, name)
 	}
 }
 
