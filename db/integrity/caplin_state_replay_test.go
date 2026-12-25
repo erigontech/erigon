@@ -33,7 +33,9 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -252,7 +254,7 @@ func TestCheckCaplinStateReplayPassesGoodSegments(t *testing.T) {
 	records, err := f.replay(t.Context(), t, 1, 1, false, f.blocks)
 	require.NoError(t, err)
 	require.Empty(t, reportedStateRootErrors(records))
-	require.Equal(t, []any{"states", uint64(len(f.blockStates)), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", uint64(0)}, comparedStates(records))
+	require.Equal(t, []any{"states", uint64(len(f.blockStates)), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", uint64(0), "withoutBody", uint64(0)}, comparedStates(records))
 }
 
 func TestCheckCaplinStateReplayFailsOnChangedWord(t *testing.T) {
@@ -387,7 +389,7 @@ func TestCheckCaplinStateReplayDoesNotFailSlotsThatNeedAMissingFinalizedState(t 
 		records, err := f.replay(t.Context(), t, 1, 1, true, f.blocks)
 		require.NoError(t, err)
 		require.Empty(t, reportedStateRootErrors(records))
-		require.Equal(t, []any{"states", uint64(len(f.blockStates)) - f.cfg.SlotsPerEpoch, "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", f.cfg.SlotsPerEpoch}, comparedStates(records))
+		require.Equal(t, []any{"states", uint64(len(f.blockStates)) - f.cfg.SlotsPerEpoch, "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", f.cfg.SlotsPerEpoch, "withoutBody", uint64(0)}, comparedStates(records))
 		warning := fmt.Sprint(loggedContext(records, "[integrity] CaplinStateReplay: states that need history were not checked")...)
 		require.Contains(t, warning, fmt.Sprint("states", f.cfg.SlotsPerEpoch))
 		require.Contains(t, warning, f.finalizedStatePath())
@@ -405,6 +407,92 @@ func TestCheckCaplinStateReplayDoesNotFailSlotsThatNeedAMissingFinalizedState(t 
 		require.ErrorContains(t, err, f.finalizedStatePath())
 		require.Equal(t, int(replayFixtureSlots), blocks.reads)
 	})
+}
+
+type prunedExecutionBodies struct {
+	snapshot_format.ExecutionBlockReaderByNumber
+	blocks      map[common.Hash]*cltypes.SignedBeaconBlock
+	prunedBelow uint64
+	reads       int
+}
+
+func (p *prunedExecutionBodies) TransactionsAndWithdrawals(number uint64, hash common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
+	p.reads++
+	block := p.blocks[hash]
+	if block.Block.Slot < p.prunedBelow {
+		return nil, nil, fmt.Errorf("%w for block %d (%x)", snapshot_format.ErrExecutionBodyNotFound, number, hash)
+	}
+	payload := block.Block.Body.ExecutionPayload
+	return payload.Transactions, payload.Withdrawals, nil
+}
+
+func (f *caplinStateReplayFixture) prunedBlocks(t *testing.T, prunedBelow uint64) (freezeblocks.BeaconSnapshotReader, *prunedExecutionBodies) {
+	t.Helper()
+	bodies := &prunedExecutionBodies{blocks: make(map[common.Hash]*cltypes.SignedBeaconBlock), prunedBelow: prunedBelow}
+	for _, block := range f.blocks.U {
+		hash := block.Block.Body.ExecutionPayload.BlockHash
+		require.NotEqual(t, common.Hash{}, hash)
+		bodies.blocks[hash] = block
+	}
+	require.Len(t, bodies.blocks, len(f.blocks.U))
+	return freezeblocks.NewBeaconSnapshotReader(openReviewBeaconSnapshots(t, f.dirs, f.cfg), bodies, f.cfg), bodies
+}
+
+func TestCheckCaplinStateReplayDoesNotFailSlotsWithoutAnExecutionBody(t *testing.T) {
+	f := newCaplinStateReplayFixture(t)
+
+	t.Run("newer states are compared", func(t *testing.T) {
+		blocks, _ := f.prunedBlocks(t, replayCorruptSlot)
+		records, err := f.replay(t.Context(), t, 1, 1, true, blocks)
+		require.NoError(t, err)
+		require.Empty(t, reportedStateRootErrors(records))
+		pruned := replayCorruptSlot - replayFirstBlockSlot
+		require.Equal(t, []any{"states", uint64(len(f.blockStates)) - pruned, "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", uint64(0), "withoutBody", pruned, "firstWithoutBody", replayFirstBlockSlot}, comparedStates(records))
+	})
+
+	t.Run("the draw has only pruned states", func(t *testing.T) {
+		const ratio = 0.001
+		isPruned := func(slot uint64) bool { return slot >= replayFirstBlockSlot && slot < replayCorruptSlot }
+		isKept := func(slot uint64) bool { return slot >= replayCorruptSlot && slot <= replayLastBlockSlot }
+		seed := seedDrawing(t, ratio, replayFixtureSlots, func(drawn []uint64) bool {
+			return slices.ContainsFunc(drawn, isPruned) && !slices.ContainsFunc(drawn, isKept)
+		})
+		blocks, _ := f.prunedBlocks(t, replayCorruptSlot)
+		records, err := f.replay(t.Context(), t, ratio, seed, true, blocks)
+		require.NoError(t, err)
+		require.Equal(t, []any{"states", uint64(1)}, comparedStates(records)[:2])
+	})
+
+	t.Run("no state has a body", func(t *testing.T) {
+		for _, tc := range []struct {
+			ratio float64
+			first uint64
+			reads int
+		}{
+			{ratio: 1, first: replayFirstBlockSlot, reads: len(f.blockStates) + 1},
+			{ratio: 1e-12, first: replayLastBlockSlot, reads: 1},
+		} {
+			blocks, bodies := f.prunedBlocks(t, replayLastBlockSlot+1)
+			_, err := f.replay(t.Context(), t, tc.ratio, 1, true, blocks)
+			require.ErrorIs(t, err, ErrSkipped)
+			require.ErrorIs(t, err, snapshot_format.ErrExecutionBodyNotFound)
+			require.ErrorContains(t, err, fmt.Sprintf("slot %d:", tc.first))
+			require.Equal(t, tc.reads, bodies.reads)
+		}
+	})
+}
+
+func TestCheckCaplinStateReplayFailsAWrongStateAfterSlotsWithoutAnExecutionBody(t *testing.T) {
+	f := newCaplinStateReplayFixture(t)
+	f.corruptBalanceDiff(t)
+	blocks, _ := f.prunedBlocks(t, replayCorruptSlot)
+
+	for _, failFast := range []bool{true, false} {
+		t.Run(fmt.Sprintf("failFast=%t", failFast), func(t *testing.T) {
+			_, err := f.replay(t.Context(), t, 1, 1, failFast, blocks)
+			require.ErrorContains(t, err, fmt.Sprintf("slot %d: expected state root %s, got 0x", replayCorruptSlot, f.blockStates[replayCorruptSlot].Hex()))
+		})
+	}
 }
 
 type oneBlockReader struct {
@@ -494,7 +582,7 @@ func TestCheckCaplinStateReplayCountsOnlyComparedStates(t *testing.T) {
 	require.ErrorContains(t, err, fmt.Sprintf("slot %d: rebuild state: failed to read historical root at index 0", replayCorruptSlot))
 	notRebuilt := len(reportedStateRootErrors(records))
 	require.Equal(t, int(f.cfg.SlotsPerEpoch), notRebuilt)
-	require.Equal(t, []any{"states", uint64(len(f.blockStates) - notRebuilt), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", uint64(0)}, comparedStates(records))
+	require.Equal(t, []any{"states", uint64(len(f.blockStates) - notRebuilt), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", replayFixtureSlots - uint64(len(f.blockStates)), "withoutHistory", uint64(0), "withoutBody", uint64(0)}, comparedStates(records))
 }
 
 func TestCheckCaplinStateReplayFailsWhenNoSlotCanBeCompared(t *testing.T) {
@@ -555,7 +643,7 @@ func TestCheckCaplinStateReplayComparesOneSlotWhenTheDrawHasNoBlock(t *testing.T
 		records, err := f.replay(t.Context(), t, ratio, draw.seed, false, f.blocks)
 		require.NoError(t, err, draw.name)
 		sampled := slices.Collect((SamplerCfg{Seed: draw.seed, SampleRatio: ratio}).NewSampler().BlockNums(0, replayFixtureSlots))
-		require.Equal(t, []any{"states", uint64(1), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", uint64(len(sampled)), "withoutHistory", uint64(0)}, comparedStates(records), draw.name)
+		require.Equal(t, []any{"states", uint64(1), "lastSlot", replayFixtureSlots - 1, "sampledWithoutBlock", uint64(len(sampled)), "withoutHistory", uint64(0), "withoutBody", uint64(0)}, comparedStates(records), draw.name)
 	}
 
 	f.corruptStateWord(t, snaptype.ValidatorBalance, replayLastBlockSlot, addOneGweiToFirstBalance(t))

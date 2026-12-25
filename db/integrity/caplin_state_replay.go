@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
@@ -73,8 +74,8 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 	report := caplinIntegrityReporter("CaplinStateReplay", logger, failFast, &firstErr)
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()
-	var checked, sampledWithoutBlock, withoutHistory uint64
-	var historyErr error
+	var checked, sampledWithoutBlock, withoutHistory, withoutBody, firstWithoutBody uint64
+	var historyErr, bodyErr error
 	sampling := true
 	slots := func(yield func(uint64) bool) {
 		for slot := range sc.NewSampler().BlockNums(0, lastSlot+1) {
@@ -83,7 +84,7 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 			}
 		}
 		sampling = false
-		for back := uint64(0); back <= lastSlot && checked == 0 && firstErr == nil && withoutHistory == 0; back++ {
+		for back, sampled := uint64(0), withoutBody; back <= lastSlot && checked == 0 && firstErr == nil && withoutHistory == 0 && withoutBody == sampled; back++ {
 			if !yield(lastSlot - back) {
 				return
 			}
@@ -95,6 +96,12 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 		case errors.Is(slotErr, errNoFinalizedState):
 			withoutHistory++
 			historyErr, slotErr = slotErr, nil
+		case errors.Is(slotErr, snapshot_format.ErrExecutionBodyNotFound):
+			if withoutBody == 0 {
+				firstWithoutBody, bodyErr = slot, slotErr
+			}
+			withoutBody++
+			slotErr = nil
 		case compared:
 			checked++
 		case sampling && slotErr == nil:
@@ -113,15 +120,19 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 		}
 	}
 	if firstErr == nil && checked == 0 {
-		if withoutHistory > 0 {
-			return fmt.Errorf("%w: %w", ErrSkipped, historyErr)
+		if withoutHistory+withoutBody > 0 {
+			return fmt.Errorf("%w: %w", ErrSkipped, errors.Join(historyErr, bodyErr))
 		}
 		return fmt.Errorf("CaplinStateReplay: compared no state: no slot up to %d has a block", lastSlot)
 	}
 	if withoutHistory > 0 {
 		logger.Warn("[integrity] CaplinStateReplay: states that need history were not checked", "states", withoutHistory, "err", historyErr)
 	}
-	logger.Info("[integrity] CaplinStateReplay: compared state roots", "states", checked, "lastSlot", lastSlot, "sampledWithoutBlock", sampledWithoutBlock, "withoutHistory", withoutHistory)
+	summary := []any{"states", checked, "lastSlot", lastSlot, "sampledWithoutBlock", sampledWithoutBlock, "withoutHistory", withoutHistory, "withoutBody", withoutBody}
+	if withoutBody > 0 {
+		summary = append(summary, "firstWithoutBody", firstWithoutBody)
+	}
+	logger.Info("[integrity] CaplinStateReplay: compared state roots", summary...)
 	return firstErr
 }
 
