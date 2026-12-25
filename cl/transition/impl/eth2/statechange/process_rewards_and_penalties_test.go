@@ -131,11 +131,9 @@ func TestProcessRewardsAndPenaltiesIzarColdStakeCache(t *testing.T) {
 		s.SetEpochParticipationForValidatorIndex(false, i, allFlags)
 		require.NoError(t, s.SetValidatorBalance(i, startBalance))
 	}
-	eligible := state.EligibleValidatorsIndicies(s)
-	require.Len(t, eligible, n)
 	flags := GetUnslashedIndiciesSet(cfg, state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
 
-	require.NoError(t, ProcessRewardsAndPenalties(s, eligible, flags))
+	require.NoError(t, ProcessRewardsAndPenalties(s, core, flags))
 
 	for i := range n {
 		baseReward, err := s.BaseReward(uint64(i))
