@@ -110,6 +110,45 @@ func TestProcessRewardsAndPenaltiesClampsEachDeltaSet(t *testing.T) {
 	require.Equal(t, targetReward, balance)
 }
 
+func TestProcessRewardsAndPenaltiesIzarColdStakeCache(t *testing.T) {
+	const n = 4096
+	eb := clparams.MainnetBeaconConfig.MinActivationBalance
+	ebs := make([]uint64, n)
+	core := make([]uint64, n)
+	for i := range n {
+		ebs[i] = eb
+		core[i] = uint64(i)
+	}
+	s := newIzarJustificationState(t, 4, ebs)
+	cfg := s.BeaconConfig()
+	setJustificationAttestingSet(s, state.PreviousEpoch(s), core, nil)
+	allFlags := cltypes.ParticipationFlags(0)
+	for flagIndex := range cfg.ParticipationWeightsForVersion(s.Version()) {
+		allFlags = allFlags.Add(flagIndex)
+	}
+	for i := range n {
+		s.SetEpochParticipationForValidatorIndex(false, i, allFlags)
+	}
+	eligible := state.EligibleValidatorsIndicies(s)
+	require.Len(t, eligible, n)
+	flags := GetUnslashedIndiciesSet(cfg, state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
+
+	require.NoError(t, ProcessRewardsAndPenalties(s, eligible, flags))
+
+	baseReward, err := s.BaseReward(0)
+	require.NoError(t, err)
+	want := eb
+	for _, weight := range cfg.ParticipationWeightsForVersion(s.Version()) {
+		want += baseReward * weight / cfg.WeightDenominator
+	}
+	require.Greater(t, want, eb)
+	for i := range n {
+		balance, err := s.ValidatorBalance(i)
+		require.NoError(t, err)
+		require.Equal(t, want, balance, "validator %d", i)
+	}
+}
+
 func newRewardsTestState(t testing.TB, validatorCount int) *state.CachingBeaconState {
 	t.Helper()
 	cfg := &clparams.MainnetBeaconConfig
