@@ -313,6 +313,18 @@ func TestFrameAtKeyedAccountLoadsNothingFromDefaultAccount(t *testing.T) {
 	}
 }
 
+func TestCallOutsideFrameLoadsDelegateOfKeyedAccount(t *testing.T) {
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	keyed := accounts.InternAddress(common.HexToAddress("0x2000"))
+	setKeyedAccount(t, ts, keyed, common.HexToAddress("0x9999"), bytes.Repeat([]byte{7}, 32))
+	_, _, _, err := evm.Call(accounts.InternAddress(tx.SenderAddress), keyed, nil, mdgas.MdGas{Execution: 50_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	reads := ts.Reads()
+	_, codeRead := reads.GetCode(accounts.InternAddress(types.FrameDefaultAccount))
+	require.True(t, codeRead)
+}
+
 func TestKeyedAccountVerification(t *testing.T) {
 	const entryGas = 100
 	coldSload := params.ColdStorageAccessCostEIP8038
@@ -337,6 +349,7 @@ func TestKeyedAccountVerification(t *testing.T) {
 		{name: "claim for another key", verifier: contractVerifier, stored: key(32), claimed: key(33), wantErr: vm.ErrExecutionReverted, wantSloads: 2},
 		{name: "ECDSA key is off", verifier: contractVerifier, stored: key(32), wantErr: vm.ErrExecutionReverted, wantSloads: 2},
 		{name: "stored key too short", verifier: contractVerifier, stored: key(31), claimed: key(31), wantErr: vm.ErrExecutionReverted, wantSloads: 2},
+		{name: "stored key too long", verifier: contractVerifier, stored: key(65), claimed: key(65), wantErr: vm.ErrExecutionReverted, wantSloads: 2},
 		{name: "no stored key", verifier: common.Address{}, wantErr: vm.ErrExecutionReverted, wantSloads: 2},
 		{name: "gas below the key reads", verifier: contractVerifier, stored: key(44), claimed: key(44), gas: entryGas + 3*coldSload - 1, wantErr: vm.ErrOutOfGas},
 		{
@@ -402,6 +415,7 @@ func TestDefaultSetKey(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		keyed         bool   // the sender is a keyed account under oldVerifier and oldKey
+		empty         bool   // the sender has no balance, nonce or code
 		data          []byte // nil means set-key to newVerifier and newKey
 		newKey        []byte
 		noCurrentKey  bool // no claim for the current key
@@ -416,6 +430,11 @@ func TestDefaultSetKey(t *testing.T) {
 			name:          "account without code becomes keyed",
 			wantExecution: entryGas + indicatorGas + 2*(coldSload+slotWrite),
 			wantState:     params.StateGasAuthBase + 2*params.StateGasPerStorageSet,
+		},
+		{
+			name: "empty account becomes keyed", empty: true,
+			wantExecution: entryGas + indicatorGas + 2*(coldSload+slotWrite),
+			wantState:     params.StateGasNewAccount + params.StateGasAuthBase + 2*params.StateGasPerStorageSet,
 		},
 		// The old key is written in this transaction, so replacing a word is a
 		// dirty SSTORE: it pays the warm access only.
@@ -455,6 +474,9 @@ func TestDefaultSetKey(t *testing.T) {
 			sender := accounts.InternAddress(tx.SenderAddress)
 			if tc.keyed {
 				setKeyedAccount(t, ts, sender, oldVerifier, oldKey)
+			}
+			if tc.empty {
+				require.NoError(t, ts.SetBalance(sender, uint256.Int{}, tracing.BalanceChangeUnspecified))
 			}
 			wantKey := newKey
 			if tc.newKey != nil {

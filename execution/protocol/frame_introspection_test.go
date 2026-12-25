@@ -116,12 +116,13 @@ func TestUndefinedFrameOpcodes(t *testing.T) {
 
 func TestHasClaimGas(t *testing.T) {
 	for _, tc := range []struct {
-		length uint64
+		length any
 		gas    uint64 // HASCLAIM alone
 	}{
 		{0, 3},
 		{types.FrameClaimMinSize - 1, 3}, // no memory access
 		{types.FrameClaimMaxSize + 1, 3},
+		{new(uint256.Int).AddUint64(new(uint256.Int).Lsh(uint256.NewInt(1), 64), types.FrameClaimMinSize), 3}, // low 64 bits are a valid length
 		{types.FrameClaimMinSize, 3 + 3*3 + 3*3}, // three words, three words of memory
 		{types.FrameClaimMaxSize, 3 + 3*5 + 3*5}, // five words, five words of memory
 	} {
@@ -129,7 +130,7 @@ func TestHasClaimGas(t *testing.T) {
 		evm.TransactionState().AddAddressToAccessList(accounts.InternAddress(tx.SenderAddress))
 		_, left, err := evm.ExecuteTransactionFrame()
 		require.NoError(t, err)
-		require.EqualValues(t, 100+3+2*2+tc.gas, tx.Frames[1].Limits.Execution-left, "length %d", tc.length)
+		require.EqualValues(t, 100+3+2*2+tc.gas, tx.Frames[1].Limits.Execution-left, "length %v", tc.length)
 	}
 }
 
