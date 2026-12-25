@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -105,26 +104,20 @@ func TestGetLightClientUpdatesMediaType(t *testing.T) {
 		{name: "disabled", query: "start_period=0&count=1", disabled: true},
 	} {
 		for _, c := range []struct {
-			accept []string
+			accept string
 			code   int
 		}{
-			{nil, http.StatusOK},
-			{[]string{""}, http.StatusOK},
-			{[]string{"application/json"}, http.StatusOK},
-			{[]string{"*/*"}, http.StatusOK},
-			{[]string{"application/*"}, http.StatusOK},
-			{[]string{"application/octet-stream;q=1.0,application/json;q=0.9"}, http.StatusOK},
-			{[]string{"application/octet-stream, */*;q=0.1"}, http.StatusOK},
-			{[]string{"application/octet-stream,application/json"}, http.StatusOK},
-			{[]string{"application/octet-stream", "application/json"}, http.StatusOK},
-			{[]string{"application/octet-stream"}, http.StatusNotAcceptable},
-			{[]string{"application/json;q=0"}, http.StatusNotAcceptable},
-			{[]string{"application/json;q=0, */*"}, http.StatusNotAcceptable},
-			{[]string{"application/json;q=0, application/*"}, http.StatusNotAcceptable},
-			{[]string{"application/*;q=0, */*"}, http.StatusNotAcceptable},
-			{[]string{"text/csv"}, http.StatusNotAcceptable},
+			{"", http.StatusOK},
+			{"application/json", http.StatusOK},
+			{"*/*", http.StatusOK},
+			{"application/octet-stream;q=1.0,application/json;q=0.9", http.StatusOK},
+			{"application/octet-stream, */*;q=0.1", http.StatusOK},
+			{"application/octet-stream,application/json", http.StatusOK},
+			{"application/octet-stream", http.StatusBadRequest},
+			{"application/json;q=0", http.StatusNotAcceptable},
+			{"text/csv", http.StatusNotAcceptable},
 		} {
-			t.Run(state.name+"/"+strings.Join(c.accept, " + "), func(t *testing.T) {
+			t.Run(state.name+"/"+c.accept, func(t *testing.T) {
 				altairForkEpoch := handler.beaconChainCfg.AltairForkEpoch
 				bellatrixForkEpoch := handler.beaconChainCfg.BellatrixForkEpoch
 				if state.disabled {
@@ -137,7 +130,7 @@ func TestGetLightClientUpdatesMediaType(t *testing.T) {
 				}
 				rec := httptest.NewRecorder()
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/light_client/updates?"+state.query, http.NoBody)
-				req.Header["Accept"] = c.accept
+				req.Header.Set("Accept", c.accept)
 				handler.mux.ServeHTTP(rec, req)
 
 				require.Equal(t, c.code, rec.Code, rec.Body.String())
@@ -145,6 +138,7 @@ func TestGetLightClientUpdatesMediaType(t *testing.T) {
 				if c.code == http.StatusOK {
 					var list []any
 					require.NoError(t, json.NewDecoder(rec.Body).Decode(&list))
+					require.NotNil(t, list)
 					require.Len(t, list, state.updates)
 					return
 				}

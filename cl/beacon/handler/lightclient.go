@@ -17,10 +17,8 @@
 package handler
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -97,38 +95,25 @@ func (a *ApiHandler) GetEthV1BeaconLightClientFinalityUpdate(w http.ResponseWrit
 	}).WithVersion(version), nil
 }
 
-func (a *ApiHandler) GetEthV1BeaconLightClientUpdates(w http.ResponseWriter, r *http.Request) {
+func (a *ApiHandler) GetEthV1BeaconLightClientUpdates(w http.ResponseWriter, r *http.Request) ([]any, error) {
 	startPeriod, err := beaconhttp.Uint64FromQueryParams(r, "start_period")
 	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
-		return
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 	if startPeriod == nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("start_period is required")).WriteTo(w)
-		return
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("start_period is required"))
 	}
 	count, err := beaconhttp.Uint64FromQueryParams(r, "count")
 	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
-		return
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 	if count == nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("count is required")).WriteTo(w)
-		return
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("count is required"))
 	}
-
-	if !beaconhttp.AcceptsJSON(strings.Join(r.Header.Values("Accept"), ",")) {
-		beaconhttp.NewEndpointError(http.StatusNotAcceptable, errors.New("this endpoint only serves application/json")).WriteTo(w)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
 
 	resp := []any{}
 	if err := a.requireLightClient(); err != nil {
-		if err := json.NewEncoder(w).Encode(resp); err != nil {
-			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-		}
-		return
+		return resp, nil
 	}
 	endPeriod := a.beaconChainCfg.SyncCommitteePeriod(a.ethClock.GetCurrentSlot()) + 1
 	if *startPeriod < endPeriod && *count < endPeriod-*startPeriod {
@@ -153,8 +138,5 @@ func (a *ApiHandler) GetEthV1BeaconLightClientUpdates(w http.ResponseWriter, r *
 		}
 	}
 
-	if err := json.NewEncoder(w).Encode(resp); err != nil {
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-		return
-	}
+	return resp, nil
 }
