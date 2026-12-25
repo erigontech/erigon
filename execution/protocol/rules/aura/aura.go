@@ -261,6 +261,8 @@ type AuRa struct {
 	history ChainHistory // set on copies only
 	// The epochs the engine's copies rebuilt last, which the next copy on that chain starts from.
 	replayed *atomic.Pointer[replayedEpochs]
+	// Held by the copy that rebuilds from the start with no epochs to start from, so the copies that wait start from its.
+	rebuild *sync.Mutex
 }
 
 // replayedEpochs is what replayEpochs stores for the canonical block base. It is not changed once it is shared.
@@ -277,7 +279,7 @@ type ChainHistory struct {
 	// SystemCall returns a system call on the state after block number.
 	SystemCall func(number uint64) rules.SystemCall
 	// CanonicalHash returns the hash of the canonical block number, and false without one.
-	CanonicalHash func(number uint64) (common.Hash, bool)
+	CanonicalHash func(number uint64) (common.Hash, bool, error)
 }
 
 // replayChain records a header the replay asked for and did not get: the finality code reads a missing ancestor as
@@ -374,6 +376,7 @@ func NewAuRa(spec *chain.AuRaConfig, db kv.RwDB) (*AuRa, error) {
 		EpochManager:       NewEpochManager(),
 		db:                 db,
 		replayed:           new(atomic.Pointer[replayedEpochs]),
+		rebuild:            new(sync.Mutex),
 	}
 	c.step.canPropose.Store(true)
 
@@ -401,6 +404,7 @@ func (c *AuRa) ForReplay(history ChainHistory) rules.Engine {
 		EpochManager: NewEpochManager(),
 		history:      history,
 		replayed:     c.replayed,
+		rebuild:      c.rebuild,
 	}
 	sim.certifier.Store(c.certifier.Load())
 	return sim
@@ -808,24 +812,33 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 	}
 	// A copy starts from the epochs another copy rebuilt, if that copy's base and this one are both canonical here: the
 	// epochs up to base and the pending epochs up to the newest of them, as a rebuild skips the changes up to its next epoch.
-	canonical := func(number uint64, hash common.Hash) bool {
-		canonicalHash, ok := c.history.CanonicalHash(number)
-		return ok && canonicalHash == hash
+	canonicalHash, ok, err := c.history.CanonicalHash(base)
+	if err != nil {
+		return err
 	}
-	share := canonical(base, baseHash)
-	known := c.replayed.Load()
-	if !share || known == nil || !canonical(known.base, known.baseHash) {
-		known = nil
+	var shared *replayedEpochs
+	use, replace := false, false
+	if ok && canonicalHash == baseHash {
+		if shared, use, replace, err = c.sharedEpochs(base); err != nil {
+			return err
+		}
+		if !use && replace {
+			c.rebuild.Lock()
+			defer c.rebuild.Unlock()
+			if shared, use, replace, err = c.sharedEpochs(base); err != nil {
+				return err
+			}
+		}
 	}
 	epoch := uint64(0)
-	if known != nil {
-		for n, proof := range known.epochs {
+	if use {
+		for n, proof := range shared.epochs {
 			if n <= base {
 				c.e.epochs[n] = proof
 				epoch = max(epoch, n)
 			}
 		}
-		for n, proof := range known.pendingEpochs {
+		for n, proof := range shared.pendingEpochs {
 			if n <= epoch {
 				c.e.pendingEpochs[n] = proof
 			}
@@ -885,10 +898,29 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 	if chain.missing {
 		return rules.ErrUnknownAncestor
 	}
-	if share && (known == nil || known.base < base) {
-		c.replayed.Store(&replayedEpochs{base: base, baseHash: baseHash, epochs: maps.Clone(c.e.epochs), pendingEpochs: maps.Clone(c.e.pendingEpochs)})
+	if replace {
+		// Not if another copy replaced them meanwhile, which may be for a block above base.
+		c.replayed.CompareAndSwap(shared, &replayedEpochs{base: base, baseHash: baseHash, epochs: maps.Clone(c.e.epochs), pendingEpochs: maps.Clone(c.e.pendingEpochs)})
 	}
 	return nil
+}
+
+// sharedEpochs returns the epochs the engine's copies shared, whether this copy starts from them, which it does if their
+// block is canonical for it, and whether its epochs at base replace them: not those of a block at or above base, and not
+// those of a block above what the copy can see.
+func (c *AuRa) sharedEpochs(base uint64) (shared *replayedEpochs, use, replace bool, err error) {
+	shared = c.replayed.Load()
+	if shared == nil {
+		return nil, false, true, nil
+	}
+	canonicalHash, ok, err := c.history.CanonicalHash(shared.base)
+	if err != nil || !ok {
+		return shared, false, false, err
+	}
+	if canonicalHash != shared.baseHash {
+		return shared, false, true, nil
+	}
+	return shared, true, shared.base < base, nil
 }
 
 // changesUpTo returns the blocks from through to that can signal a validator set change, each with the change events

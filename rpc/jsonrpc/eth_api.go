@@ -484,9 +484,8 @@ func (api *BaseAPI) engineForReplay(ctx context.Context, tx kv.TemporalTx, chain
 				return api.systemCallAfter(ctx, tx, chainConfig, number, contract, data)
 			}
 		},
-		CanonicalHash: func(number uint64) (common.Hash, bool) {
-			hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, number)
-			return hash, ok && err == nil
+		CanonicalHash: func(number uint64) (common.Hash, bool, error) {
+			return api._blockReader.CanonicalHash(ctx, tx, number)
 		},
 	})
 }
