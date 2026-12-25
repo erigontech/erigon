@@ -108,15 +108,14 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 		return r.genesisState.Copy()
 	}
 	// Read the current block (we need the block header) + other stuff
-	block, err := r.blockReader.ReadBlockBySlot(ctx, tx, slot)
+	blockHeader, payloadHeader, err := r.readBlockHeaders(ctx, tx, slot)
 	if err != nil {
 		return nil, err
 	}
-	if block == nil {
+	if blockHeader == nil {
 		log.Warn("block not found", "slot", slot)
 		return nil, nil
 	}
-	blockHeader := block.SignedBeaconBlockHeader().Header
 	blockHeader.Root = common.Hash{}
 	// Read the epoch and per-slot data.
 	slotData, err := state_accessors.ReadSlotData(kvGetter, slot)
@@ -286,10 +285,6 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	// [Modified in Gloas:EIP7732] In GLOAS, ExecutionPayload is nil in the beacon block body;
 	// execution state is tracked via LatestExecutionPayloadBid instead.
 	if ret.Version() < clparams.GloasVersion {
-		payloadHeader, err := block.Block.Body.ExecutionPayload.PayloadHeader()
-		if err != nil {
-			return nil, fmt.Errorf("failed to read payload header: %w", err)
-		}
 		ret.SetLatestExecutionPayloadHeader(payloadHeader)
 	}
 	if ret.Version() < clparams.CapellaVersion {
@@ -418,6 +413,26 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	ret.SetBuilderPQRegistrations(pqRegistrations.Builders)
 
 	return ret, nil
+}
+
+func (r *HistoricalStatesReader) readBlockHeaders(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.BeaconBlockHeader, *cltypes.Eth1Header, error) {
+	block, err := r.blockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
+	if errors.Is(err, cltypes.ErrGloasCannotBlind) {
+		gloasBlock, err := r.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+		if err != nil || gloasBlock == nil {
+			return nil, nil, err
+		}
+		return gloasBlock.SignedBeaconBlockHeader().Header, nil, nil
+	}
+	if err != nil || block == nil {
+		return nil, nil, err
+	}
+	payloadHeader := block.Block.Body.ExecutionPayload
+	block.Block.Body.ExecutionPayload = payloadHeader.Copy()
+	if err := block.Block.Body.ExecutionPayload.SetPreMergeTransactionsRoot(); err != nil {
+		return nil, nil, err
+	}
+	return block.SignedBeaconBlockHeader().Header, payloadHeader, nil
 }
 
 // initFuluProposerLookahead recomputes the lookahead UpgradeToFulu set for a state of the first
