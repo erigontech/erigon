@@ -204,7 +204,7 @@ func TestAggregateAndProofInvalidEpoch(t *testing.T) {
 	aggService, sd, fcu := setupAggregateAndProofTest(t)
 	require.NoError(t, sd.OnHeadState(s))
 	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
-	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*32] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: common.Hash{0xff}}
 	fcu.HeadLacksTargetShuffling = true
 	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
 	agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Epoch = 999999
