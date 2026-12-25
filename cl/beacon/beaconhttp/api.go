@@ -181,15 +181,6 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 				w.WriteHeader(200)
 			}
 		case responseEncodingSSZ:
-			if !supportsSSZ(ans) {
-				NewEndpointError(http.StatusBadRequest, ErrorSszNotSupported).WriteTo(w)
-				return
-			}
-			sizeMarshaller, ok := any(ans).(ssz.Marshaler)
-			if !ok {
-				NewEndpointError(http.StatusBadRequest, ErrorSszNotSupported).WriteTo(w)
-				return
-			}
 			w.Header().Set("Content-Type", "application/octet-stream")
 			if res, ok := any(ans).(*BeaconResponse); ok {
 				if st, ok := res.Data.(*state.CachingBeaconState); ok && writeStateSSZ(w, st) {
@@ -197,7 +188,7 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 				}
 			}
 			// Other SSZ responses still use the buffered encoder.
-			encoded, err := sizeMarshaller.EncodeSSZ(nil)
+			encoded, err := any(ans).(ssz.Marshaler).EncodeSSZ(nil)
 			if err != nil {
 				WrapEndpointError(err).WriteTo(w)
 				return
@@ -284,28 +275,33 @@ func responseEncodingForAccept(accept string, sszSupported bool) responseEncodin
 		return responseEncodingJSON
 	}
 
-	jsonQ, jsonNamed := acceptQuality(accept, "application/json")
-	if htmlQ, _ := acceptQuality(accept, "text/html"); htmlQ > 0 {
-		jsonQ, jsonNamed = max(jsonQ, htmlQ), true
-	}
 	wildcardQ, wildcardOK := acceptQuality(accept, "application/*")
 	if !wildcardOK {
 		wildcardQ, _ = acceptQuality(accept, "*/*")
+	}
+	jsonQ, jsonNamed := acceptQuality(accept, "application/json")
+	if htmlQ, _ := acceptQuality(accept, "text/html"); htmlQ > 0 {
+		jsonQ, jsonNamed = max(jsonQ, htmlQ), true
 	}
 	if !jsonNamed {
 		jsonQ = wildcardQ
 	}
 	sszQ, sszNamed := acceptQuality(accept, "application/octet-stream")
+	if !sszNamed {
+		sszQ = wildcardQ
+	}
+	if !sszSupported {
+		sszQ = 0
+	}
 
-	// Exact type beats wildcard at equal quality (RFC 9110 §12.5.1).
-	sszPreferred := sszQ > jsonQ || (sszQ == jsonQ && !jsonNamed)
 	switch {
-	case jsonQ > 0 && !(sszSupported && sszPreferred):
+	case sszQ > jsonQ:
+		return responseEncodingSSZ
+	// Exact type beats wildcard at equal quality (RFC 9110 §12.5.1).
+	case sszQ == jsonQ && sszQ > 0 && sszNamed && !jsonNamed:
+		return responseEncodingSSZ
+	case jsonQ > 0:
 		return responseEncodingJSON
-	case sszQ > 0:
-		return responseEncodingSSZ
-	case sszSupported && !sszNamed && wildcardQ > 0:
-		return responseEncodingSSZ
 	}
 	return responseEncodingUnsupported
 }

@@ -50,7 +50,7 @@ func TestJSONOnlyRoutesNegotiateMediaType(t *testing.T) {
 			"application/*":                       http.StatusOK,
 			"application/json;q=0, application/*": http.StatusNotAcceptable,
 			"application/json;q=0, */*":           http.StatusNotAcceptable,
-			"application/octet-stream":            http.StatusBadRequest,
+			"application/octet-stream":            http.StatusNotAcceptable,
 			"text/event-stream":                   http.StatusNotAcceptable,
 		} {
 			t.Run(path+"/"+accept, func(t *testing.T) {

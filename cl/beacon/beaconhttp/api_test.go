@@ -105,16 +105,16 @@ func TestHandleEndpoint_RejectsSSZOnlyAcceptWhenResponseDoesNotSupportSSZ(t *tes
 	rr := httptest.NewRecorder()
 	h(rr, req)
 
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusBadRequest)
+	if rr.Code != http.StatusNotAcceptable {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusNotAcceptable)
 	}
 
 	var body EndpointError
 	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
 		t.Fatalf("failed to decode response json: %v", err)
 	}
-	if body.Message != ErrorSszNotSupported.Error() {
-		t.Fatalf("error = %#v, want %q", body, ErrorSszNotSupported.Error())
+	if want := "content type must include application/json, got application/octet-stream"; body.Message != want {
+		t.Fatalf("error = %#v, want %q", body, want)
 	}
 }
 
@@ -164,7 +164,10 @@ func TestWillEncodeSSZ(t *testing.T) {
 		{"application/octet-stream;q=0.5, application/json;q=0, */*", true},
 		{"application/json;q=0, application/*", true},
 		{"application/json;q=0, application/octet-stream;q=0, */*", false},
-		{"application/json;q=0.5, */*", false},
+		{"application/json;q=0.5, */*", true},
+		{"application/json;q=0.1, application/*;q=0.9", true},
+		{"application/json;q=0.1, application/octet-stream;q=0, */*", false},
+		{"application/json, */*", false},
 		{"text/html;q=0, */*", false},
 		{"application/octet-stream;q=5", true},
 	}
