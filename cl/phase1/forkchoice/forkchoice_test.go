@@ -2260,6 +2260,7 @@ type getFinalizedExecutionHashForkGraph struct {
 	addChainSegmentCalled bool
 	anchorRoot            common.Hash
 	anchorSlot            uint64
+	lowestAvailableSlot   uint64
 	currentJustified      solid.Checkpoint
 	hasBlockEquivocation  bool
 	keptLightClientRoots  []common.Hash
@@ -2439,7 +2440,7 @@ func (g *getFinalizedExecutionHashForkGraph) GetBlockRewards(common.Hash) (*eth2
 }
 
 func (g *getFinalizedExecutionHashForkGraph) LowestAvailableSlot() uint64 {
-	panic("not used")
+	return g.lowestAvailableSlot
 }
 
 func (g *getFinalizedExecutionHashForkGraph) GetLightClientBootstrap(common.Hash) (*cltypes.LightClientBootstrap, bool) {
@@ -2624,9 +2625,48 @@ func TestGloasHeadFallsBackWhenJustifiedParentPayloadIsInvalid(t *testing.T) {
 	require.True(t, store.IsHeadOptimistic())
 }
 
-func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
+func TestGloasHeadFallsBackWhenPrunedParentPayloadIsRejected(t *testing.T) {
+	tree := newViabilityTree(t)
+	store := tree.store
+	store.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, store.beaconCfg)
+	graph := optimisticTestGraph{
+		payloadVoteForkGraph: payloadVoteForkGraph{ForkGraph: tree.graph, hasEnvelope: true, acceptedPayloads: make(map[common.Hash]bool)},
+		cfg:                  store.beaconCfg,
+		blocks:               tree.graph.blocks,
+	}
+	store.forkGraph = graph
+	parentRoot, tip := common.Hash{1}, common.Hash{2}
+	payload := &cltypes.Eth1Block{SlotNumber: 1, BlockHash: common.Hash{11}}
+	graph.addBlock(parentRoot, payload)
+	status, retained := store.RecordGloasPayloadResult(parentRoot, payload, execution_client.PayloadStatusNotValidated, nil)
+	require.True(t, retained)
+	require.EqualValues(t, execution_client.PayloadStatusNotValidated, status)
+	justified := graph.blocks[tree.justified.Root]
+	justified.Block.ParentRoot = parentRoot
+	justified.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = payload.BlockHash
+	tree.graph.headers[tree.justified.Root] = justified.SignedBeaconBlockHeader().Header
+	tree.add(tip, tree.justified.Root, 65, false, true)
+	store.queuePrune(justified.Block.Slot)
+	store.drainQueuedWork()
+	require.False(t, graph.IsBlockRetained(parentRoot))
+
+	head, _, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, ForkChoiceNode{Root: tip, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+	require.Equal(t, payload.BlockHash, store.GetHeadExecutionHash(head))
+	require.True(t, store.IsHeadOptimistic())
+
+	require.True(t, store.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
+	require.True(t, store.IsHeadOptimistic(), "the justified fallback must be published as optimistic")
+	head, _, err = store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, ForkChoiceNode{Root: tree.justified.Root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+}
+
+func newForkBoundaryTree(t *testing.T) (*viabilityTree, common.Hash) {
+	t.Helper()
 	v := newViabilityTree(t)
-	f, justified := v.store, v.justified.Root
+	f := v.store
 	f.beaconCfg.GloasForkEpoch = 2
 	f.beaconCfg.InitializeForkSchedule()
 	f.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, f.beaconCfg)
@@ -2634,33 +2674,499 @@ func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
 	var err error
 	f.eth2Roots, err = lru.New[common.Hash, common.Hash](16)
 	require.NoError(t, err)
+	f.executionPayloadStatus, err = lru.New[common.Hash, execution_client.PayloadStatus](16)
+	require.NoError(t, err)
 	v.graph.noEnvelope = make(map[common.Hash]bool)
-	addBlock := func(root, parent common.Hash, slot uint64, payload *cltypes.Eth1Block) {
-		version := f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(slot))
-		block := cltypes.NewSignedBeaconBlock(f.beaconCfg, version)
-		block.Block.Slot, block.Block.ParentRoot = slot, parent
-		if version < clparams.GloasVersion {
-			block.Block.Body.ExecutionPayload.BlockHash = payload.BlockHash
-			block.Block.Body.ExecutionPayload.ParentHash = payload.ParentHash
-		} else {
-			bid := block.Block.Body.SignedExecutionPayloadBid.Message
-			bid.BlockHash, bid.ParentBlockHash = payload.BlockHash, payload.ParentHash
+	v.graph.acceptedPayloads = map[common.Hash]bool{v.justified.Root: true}
+	justifiedHash := common.Hash{10}
+	v.addForkBoundaryBlock(v.justified.Root, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: justifiedHash})
+	return v, justifiedHash
+}
+
+func (v *viabilityTree) addForkBoundaryBlock(root, parent common.Hash, slot uint64, payload *cltypes.Eth1Block) {
+	version := v.store.beaconCfg.GetCurrentStateVersion(v.store.computeEpochAtSlot(slot))
+	block := cltypes.NewSignedBeaconBlock(v.store.beaconCfg, version)
+	block.Block.Slot, block.Block.ParentRoot = slot, parent
+	if version < clparams.GloasVersion {
+		block.Block.Body.ExecutionPayload.BlockHash = payload.BlockHash
+		block.Block.Body.ExecutionPayload.ParentHash = payload.ParentHash
+	} else {
+		bid := block.Block.Body.SignedExecutionPayloadBid.Message
+		bid.BlockHash, bid.ParentBlockHash = payload.BlockHash, payload.ParentHash
+	}
+	v.graph.blocks[root] = block
+	v.graph.headers[root] = block.SignedBeaconBlockHeader().Header
+	v.graph.noEnvelope[root] = true
+	v.store.applyExecutionHashLocked(block.Block, root, version)
+	if root != v.justified.Root {
+		v.store.updateChildren(v.graph.headers[parent].Slot, parent, root)
+		v.store.unrealizedJustifications.Store(root, v.justified)
+	}
+}
+
+func (v *viabilityTree) addInlinePayload(t *testing.T, root, parentRoot common.Hash, slot uint64, parentHash common.Hash, malformed bool) *cltypes.Eth1Block {
+	t.Helper()
+	v.addForkBoundaryBlock(root, parentRoot, slot, &cltypes.Eth1Block{ParentHash: parentHash})
+	block := v.graph.blocks[root].Block
+	payload := block.Body.ExecutionPayload
+	payload.Time = uint64(v.store.ethClock.GetSlotTime(slot).Unix())
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions(nil)
+	payload.Extra = solid.NewExtraData()
+	requestsHash := cltypes.ComputeExecutionRequestHash(block.Body.GetExecutionRequestsList())
+	hash, err := payload.ComputeBlockHash(&parentRoot, requestsHash, nil)
+	require.NoError(t, err)
+	if malformed {
+		hash = common.Hash{99}
+	}
+	payload.BlockHash = hash
+	v.store.applyExecutionHashLocked(block, root, block.Version())
+	return payload
+}
+
+func TestGloasHeadVerdictValidatesAcrossForwardSyncedPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		full            bool
+		newPayloadFirst bool
+		malformed       bool
+	}{
+		{name: "empty head"},
+		{name: "full head", full: true},
+		{name: "newPayload validates the full head first", full: true, newPayloadFirst: true},
+		{name: "unverified parent link", malformed: true},
+		{name: "newPayload with unverified parent link", full: true, newPayloadFirst: true, malformed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, validHash := newForkBoundaryTree(t)
+			f := v.store
+			parentRoot, childRoot, tip := common.Hash{2}, common.Hash{3}, common.Hash{4}
+			parent := v.addInlinePayload(t, parentRoot, v.justified.Root, 40, validHash, false)
+			f.MarkPayloadStatus(parentRoot, parent.BlockHash, execution_client.PayloadStatusNotValidated)
+			f.trackOptimisticPayloadLocked(parentRoot, parent, payloadInBeaconBlock)
+			require.NoError(t, f.optimisticStore.AddOptimisticCandidate(parentRoot, v.graph.blocks[parentRoot].Block))
+
+			// Forward sync imports the last inline payload without calling newPayload.
+			child := v.addInlinePayload(t, childRoot, parentRoot, 63, parent.BlockHash, tc.malformed)
+			payload := &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: child.BlockHash}
+			v.addForkBoundaryBlock(tip, childRoot, 65, payload)
+			head := ForkChoiceNode{Root: tip, PayloadStatus: cltypes.PayloadStatusEmpty}
+			if tc.full {
+				head.PayloadStatus = cltypes.PayloadStatusFull
+				v.graph.noEnvelope[tip] = false
+				f.RecordGloasPayloadResult(tip, payload, execution_client.PayloadStatusNotValidated, nil)
+			}
+			require.True(t, f.IsRootOptimistic(parentRoot))
+			if tc.newPayloadFirst {
+				status, retained := f.RecordGloasPayloadResult(tip, payload, execution_client.PayloadStatusValidated, nil)
+				require.True(t, retained)
+				require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+				require.Equal(t, tc.malformed, f.IsRootOptimistic(parentRoot), "ancestor status after newPayload, before forkchoiceUpdated")
+			}
+			require.False(t, f.ApplyGloasHeadVerdict(f.GetHeadExecutionHash(head), true, nil))
+			require.Equal(t, tc.malformed, f.IsRootOptimistic(parentRoot))
+			require.Equal(t, !tc.malformed, f.payloadValidatedLocked(parentRoot, parent.BlockHash))
+			status, ok := f.GetRecentExecutionPayloadStatus(child.BlockHash)
+			if tc.full && tc.malformed {
+				require.False(t, ok, "the engine confirmed only the tip and the inline payload did not match its hash")
+				return
+			}
+			require.True(t, ok)
+			require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+		})
+	}
+}
+
+func TestGloasHeadVerdictVerifiesEachInlineCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		optimistic      bool
+		newPayloadFirst bool
+		lateCopy        bool
+	}{
+		{name: "both copies from forward sync"},
+		{name: "one optimistic copy", optimistic: true},
+		{name: "newPayload validates the optimistic copy first", optimistic: true, newPayloadFirst: true},
+		{name: "forward sync adds a copy after VALID", lateCopy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, validHash := newForkBoundaryTree(t)
+			f := v.store
+			f.forkGraph = payloadVoteForkGraph{ForkGraph: v.graph, acceptedPayloads: v.graph.acceptedPayloads}
+			justified := v.justified.Root
+			f.MarkPayloadVerified(justified, validHash)
+			first, second, mismatch := common.Hash{1}, common.Hash{2}, common.Hash{3}
+			headRead := false
+			payload := v.addInlinePayload(t, first, justified, 63, validHash, false)
+			if tc.lateCopy {
+				require.False(t, f.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
+				require.True(t, v.graph.acceptedPayloads[first])
+				tip := common.Hash{4}
+				v.addForkBoundaryBlock(tip, first, 65, &cltypes.Eth1Block{ParentHash: payload.BlockHash})
+				f.setLatestMessage(0, LatestMessage{Slot: 65, Root: tip})
+				head, _, err := f.GetHeadNode()
+				require.NoError(t, err)
+				require.Equal(t, ForkChoiceNode{Root: tip, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+				require.Equal(t, payload.BlockHash, f.GetHeadExecutionHash(head))
+				require.False(t, f.IsHeadOptimistic())
+
+				// Read the published head while forward sync checks the second copy.
+				graph := f.forkGraph.(payloadVoteForkGraph)
+				graph.onMarkPayloadAccepted = func(root common.Hash) {
+					if root == second && !headRead {
+						headRead = true
+						require.False(t, readOptimismDuringImport(t, f, f.IsHeadOptimistic))
+					}
+				}
+				f.forkGraph = graph
+			}
+			other := v.addInlinePayload(t, second, justified, 63, validHash, false)
+			require.Equal(t, payload.BlockHash, other.BlockHash)
+			v.addForkBoundaryBlock(mismatch, justified, 63, &cltypes.Eth1Block{BlockHash: payload.BlockHash, ParentHash: common.Hash{99}})
+			if tc.lateCopy {
+				require.True(t, headRead, "the head must be read during import")
+				require.True(t, v.graph.acceptedPayloads[second])
+				require.False(t, f.IsHeadOptimistic(), "a new copy cannot undo validation of the execution hash")
+			}
+
+			if tc.optimistic {
+				f.MarkPayloadStatus(first, payload.BlockHash, execution_client.PayloadStatusNotValidated)
+				f.trackOptimisticPayloadLocked(first, payload, payloadInBeaconBlock)
+			}
+			if tc.newPayloadFirst {
+				f.MarkPayloadVerified(first, payload.BlockHash)
+				f.validateOptimisticPayloadChainLocked(payload)
+				require.True(t, v.graph.acceptedPayloads[second], "newPayload must also validate the forward-synced copy")
+			}
+			require.False(t, f.ApplyGloasHeadVerdict(payload.BlockHash, true, nil))
+			require.True(t, v.graph.acceptedPayloads[first])
+			require.True(t, v.graph.acceptedPayloads[second])
+			require.NotContains(t, v.graph.acceptedPayloads, mismatch)
+		})
+	}
+}
+
+func TestForwardSyncImportChecksInlinePayloadHash(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	for _, malformed := range []bool{false, true} {
+		root, want := common.Hash{1}, verifiedInline
+		if malformed {
+			root, want = common.Hash{2}, mismatchedInline
 		}
-		v.graph.blocks[root] = block
-		v.graph.headers[root] = block.SignedBeaconBlockHeader().Header
-		v.graph.noEnvelope[root] = true
-		if root != justified {
-			f.updateChildren(v.graph.headers[parent].Slot, parent, root)
-			f.unrealizedJustifications.Store(root, v.justified)
+		payload := v.addInlinePayload(t, root, v.justified.Root, 40, validHash, malformed)
+		entry, ok := v.store.optimisticPayloads.Load(payload.BlockHash)
+		require.True(t, ok)
+		link := entry.(*optimisticPayload)
+		require.Equal(t, want, link.roots[root])
+		if malformed {
+			require.Nil(t, link.parentHash)
+		} else {
+			require.NotNil(t, link.parentHash)
+			require.Equal(t, payload.ParentHash, *link.parentHash)
+		}
+
+		v.store.trackOptimisticPayloadLocked(root, payload, payloadInBeaconBlock)
+		v.store.trackInlinePayloadLocked(root, v.graph.blocks[root].Block)
+		require.Equal(t, payloadInBeaconBlock, link.roots[root], "a re-import keeps the newPayload source")
+	}
+}
+
+// An INVALID verdict does not mark a block of the justified chain. When a later checkpoint
+// has an ancestor of that block as its root, only the rejected payload hash cuts the block off.
+func TestRejectedPayloadHashCutsOffPreGloasChild(t *testing.T) {
+	setup := func(t *testing.T) (*ForkChoiceStore, solid.Checkpoint, common.Hash) {
+		v, latestValid := newForkBoundaryTree(t)
+		f, root := v.store, common.Hash{2}
+		payload := &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: latestValid}
+		v.addForkBoundaryBlock(root, v.justified.Root, 40, payload)
+		f.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: 2, Root: root})
+		require.True(t, f.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
+		require.False(t, f.IsBlockInvalid(root))
+		later := solid.Checkpoint{Epoch: 3, Root: v.justified.Root}
+		f.justifiedCheckpoint.Store(later)
+		return f, later, root
+	}
+
+	t.Run("node children", func(t *testing.T) {
+		f, justified, root := setup(t)
+		children, invalidated := f.getNodeChildren(ForkChoiceNode{Root: justified.Root, PayloadStatus: cltypes.PayloadStatusEmpty})
+		require.Empty(t, children)
+		require.Equal(t, []ForkChoiceNode{{Root: root, PayloadStatus: cltypes.PayloadStatusPending}}, invalidated)
+	})
+
+	t.Run("weight tree", func(t *testing.T) {
+		f, justified, _ := setup(t)
+		f.gloasWeightTree.ensureTopology(justified.Root)
+		require.Empty(t, f.gloasWeightTree.nodes[justified.Root].children)
+	})
+}
+
+func TestPruneFollowsTheParentLinkOfAnInvalidatedPayload(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	roots := []common.Hash{{1}, {2}, {3}}
+	hashes := make([]common.Hash, len(roots))
+	parentRoot, parentHash := v.justified.Root, validHash
+	for i, root := range roots {
+		parentHash = v.addInlinePayload(t, root, parentRoot, uint64(40+i), parentHash, false).BlockHash
+		parentRoot, hashes[i] = root, parentHash
+	}
+	require.True(t, v.store.ApplyGloasHeadVerdict(hashes[1], false, execution_client.ErrInvalidEnvelope))
+	for _, root := range roots[:2] {
+		delete(v.graph.blocks, root)
+	}
+
+	v.store.pruneOptimisticPayloads()
+
+	_, tracked := v.store.optimisticPayloads.Load(hashes[0])
+	require.True(t, tracked)
+}
+
+func TestPruneDropsForwardSyncedPayloadsOfPrunedBlocks(t *testing.T) {
+	v, parentHash := newForkBoundaryTree(t)
+	roots := []common.Hash{{1}, {2}, {3}, {4}}
+	hashes := make([]common.Hash, len(roots))
+	parentRoot := v.justified.Root
+	for i, root := range roots {
+		parentHash = v.addInlinePayload(t, root, parentRoot, uint64(40+i), parentHash, false).BlockHash
+		parentRoot, hashes[i] = root, parentHash
+	}
+	for _, root := range roots[:3] {
+		delete(v.graph.blocks, root)
+	}
+
+	v.store.pruneOptimisticPayloads()
+
+	// The retained block names its own hash and its parent hash.
+	for i, hash := range hashes {
+		_, tracked := v.store.optimisticPayloads.Load(hash)
+		require.Equal(t, i >= 2, tracked, "payload %d", i)
+	}
+}
+
+func TestGloasHeadVerdictReachesThroughPrunedForwardSyncedPayload(t *testing.T) {
+	for _, valid := range []bool{false, true} {
+		t.Run(fmt.Sprintf("valid=%t", valid), func(t *testing.T) {
+			v, validHash := newForkBoundaryTree(t)
+			// Like the production graph, this one marks no status for a pruned root.
+			v.store.forkGraph = optimisticTestGraph{
+				payloadVoteForkGraph: payloadVoteForkGraph{ForkGraph: v.graph, acceptedPayloads: v.graph.acceptedPayloads},
+				cfg:                  v.store.beaconCfg,
+				blocks:               v.graph.blocks,
+			}
+			parentRoot, childRoot := common.Hash{2}, common.Hash{3}
+			parent := v.addInlinePayload(t, parentRoot, v.justified.Root, 63, validHash, false)
+			child := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: parent.BlockHash}
+			v.addForkBoundaryBlock(childRoot, parentRoot, 65, child)
+			v.store.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusNotValidated, nil)
+			delete(v.graph.blocks, parentRoot)
+			v.store.pruneOptimisticPayloads()
+
+			if !valid {
+				require.True(t, v.store.ApplyGloasHeadVerdict(child.BlockHash, false, &execution_client.InvalidPayloadError{LatestValidHash: validHash}))
+				require.True(t, v.store.executionHashMarkedInvalid(parent.BlockHash))
+				return
+			}
+			require.False(t, v.store.ApplyGloasHeadVerdict(child.BlockHash, true, nil))
+			requireCachedValidPayload(t, v.store, parent.BlockHash)
+		})
+	}
+}
+
+func TestGloasRejectionKeepsJustifiedForwardSyncedCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reject func(*testing.T, *ForkChoiceStore, *cltypes.BeaconBlock)
+	}{
+		{"rejected twin beacon block", func(t *testing.T, f *ForkChoiceStore, twin *cltypes.BeaconBlock) {
+			require.NoError(t, f.invalidatePreGloasPayloadLocked(execution_client.ErrInvalidEnvelope, twin))
+		}},
+		{"head verdict", func(t *testing.T, f *ForkChoiceStore, twin *cltypes.BeaconBlock) {
+			require.True(t, f.ApplyGloasHeadVerdict(twin.Body.ExecutionPayload.BlockHash, false, execution_client.ErrInvalidEnvelope))
+		}},
+	} {
+		for _, malformed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/malformed=%t", tc.name, malformed), func(t *testing.T) {
+				v, validHash := newForkBoundaryTree(t)
+				justified, sibling := common.Hash{2}, common.Hash{3}
+				payload := v.addInlinePayload(t, justified, v.justified.Root, 40, validHash, malformed)
+				require.Equal(t, payload.BlockHash, v.addInlinePayload(t, sibling, v.justified.Root, 40, validHash, malformed).BlockHash)
+				v.store.justifiedCheckpoint.Store(solid.Checkpoint{Root: justified, Epoch: 1})
+
+				tc.reject(t, v.store, v.graph.blocks[sibling].Block)
+
+				require.False(t, v.store.IsBlockInvalid(justified))
+				require.True(t, v.store.IsBlockInvalid(sibling))
+			})
 		}
 	}
-	latestValid := common.Hash{10}
+}
+
+func TestGloasRejectedJustifiedPayloadCutsOffChild(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newPayload bool
+		malformed  bool
+	}{
+		{name: "newPayload", newPayload: true},
+		{name: "forward sync"},
+		{name: "forward sync, malformed payload", malformed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, validHash := newForkBoundaryTree(t)
+			f := v.store
+			justified, child := v.justified.Root, common.Hash{2}
+			delete(v.graph.acceptedPayloads, justified)
+			payload := v.addInlinePayload(t, justified, common.Hash{}, 32, validHash, tc.malformed)
+			if tc.newPayload {
+				f.trackOptimisticPayloadLocked(justified, payload, payloadInBeaconBlock)
+			}
+			v.addForkBoundaryBlock(child, justified, 65, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: payload.BlockHash})
+			f.setLatestMessage(0, LatestMessage{Slot: 65, Root: child})
+			requireHead := func(want common.Hash) {
+				t.Helper()
+				head, _, err := f.GetHeadNode()
+				require.NoError(t, err)
+				require.Equal(t, want, head.Root)
+				require.True(t, f.IsHeadOptimistic())
+			}
+			requireHead(child)
+
+			require.True(t, f.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
+			requireHead(justified)
+			require.Equal(t, tc.newPayload, f.IsBlockInvalid(justified))
+
+			// A recorded INVALID stays in force.
+			f.ApplyGloasHeadVerdict(payload.BlockHash, true, nil)
+			requireHead(justified)
+			require.True(t, f.executionHashMarkedInvalid(payload.BlockHash))
+		})
+	}
+}
+
+func TestLongHeadVerdictKeepsExecutionHashes(t *testing.T) {
+	v, parentHash := newForkBoundaryTree(t)
+	f := v.store
+	var err error
+	f.eth2Roots, err = lru.New[common.Hash, common.Hash](2)
+	require.NoError(t, err)
+	f.executionPayloadStatus, err = lru.New[common.Hash, execution_client.PayloadStatus](2)
+	require.NoError(t, err)
+
+	roots := []common.Hash{{1}, {2}, {3}, {4}, {5}}
+	hashes := make([]common.Hash, len(roots))
+	parentRoot := v.justified.Root
+	for i, root := range roots {
+		parentHash = v.addInlinePayload(t, root, parentRoot, uint64(40+i), parentHash, false).BlockHash
+		parentRoot, hashes[i] = root, parentHash
+	}
+	justified, head := roots[2], ForkChoiceNode{Root: roots[4], PayloadStatus: cltypes.PayloadStatusEmpty}
+
+	require.False(t, f.ApplyGloasHeadVerdict(hashes[4], true, nil))
+	require.False(t, f.eth2Roots.Contains(head.Root))
+	require.False(t, f.eth2Roots.Contains(justified))
+	require.Equal(t, hashes[4], f.GetHeadExecutionHash(head))
+	require.Equal(t, hashes[2], f.GetFinalizedExecutionHash(justified))
+	requireCachedValidPayload(t, f, hashes[4])
+}
+
+func TestGloasHeadVerdictExcludesForwardSyncedBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		rejectParent      bool
+		malformedChild    bool
+		wantParentInvalid bool
+	}{
+		{name: "parent", rejectParent: true, wantParentInvalid: true},
+		{name: "child", wantParentInvalid: true},
+		{name: "malformed child", malformedChild: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, validHash := newForkBoundaryTree(t)
+			justified := v.justified.Root
+			parentRoot, childRoot, tip, sibling := common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}
+			parent := v.addInlinePayload(t, parentRoot, justified, 40, validHash, false)
+			child := v.addInlinePayload(t, childRoot, parentRoot, 63, parent.BlockHash, tc.malformedChild)
+			v.addForkBoundaryBlock(tip, childRoot, 65, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: child.BlockHash})
+			v.addForkBoundaryBlock(sibling, justified, 66, &cltypes.Eth1Block{BlockHash: common.Hash{14}, ParentHash: validHash})
+			v.store.setLatestMessage(0, LatestMessage{Slot: 65, Root: tip})
+			head, _, err := v.store.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, tip, head.Root)
+
+			rejected := child.BlockHash
+			if tc.rejectParent {
+				rejected = parent.BlockHash
+			}
+			require.True(t, v.store.ApplyGloasHeadVerdict(rejected, false, &execution_client.InvalidPayloadError{LatestValidHash: validHash}))
+			head, _, err = v.store.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, sibling, head.Root)
+			require.Equal(t, tc.wantParentInvalid, v.store.IsBlockInvalid(parentRoot))
+			require.Equal(t, tc.wantParentInvalid, v.store.executionHashMarkedInvalid(parent.BlockHash))
+			require.True(t, v.store.IsBlockInvalid(childRoot))
+			require.Zero(t, v.store.gloasWeightTree.GetAttestationScore(ForkChoiceNode{Root: justified, PayloadStatus: cltypes.PayloadStatusPending}))
+		})
+	}
+}
+
+func TestGloasHeadRejectionIgnoresUnverifiedChildLink(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	justified := v.justified.Root
+	parentRoot, siblingRoot, childRoot := common.Hash{2}, common.Hash{3}, common.Hash{4}
+	parent := v.addInlinePayload(t, parentRoot, justified, 40, validHash, false)
+	sibling := v.addInlinePayload(t, siblingRoot, justified, 41, validHash, false)
+	require.NotEqual(t, parent.BlockHash, sibling.BlockHash)
+
+	// The unverified child claims the sibling's hash but names a different parent.
+	v.addForkBoundaryBlock(childRoot, parentRoot, 42, &cltypes.Eth1Block{
+		ParentHash: parent.BlockHash,
+		BlockHash:  sibling.BlockHash,
+	})
+
+	require.True(t, v.store.ApplyGloasHeadVerdict(parent.BlockHash, false, execution_client.ErrInvalidEnvelope))
+	require.True(t, v.store.IsBlockInvalid(parentRoot))
+	require.False(t, v.store.executionHashMarkedInvalid(sibling.BlockHash))
+	require.False(t, v.store.IsBlockInvalid(siblingRoot))
+}
+
+func TestGloasHeadVerdictRejectsInlineBlockAtPruneBoundary(t *testing.T) {
+	v, _ := newForkBoundaryTree(t)
+	root := common.Hash{2}
+	payload := &cltypes.Eth1Block{BlockHash: common.Hash{11}}
+	v.addForkBoundaryBlock(root, v.justified.Root, 63, payload)
+	v.graph.lowestAvailableSlot = 64
+	v.store.pruneOptimisticPayloads()
+
+	require.True(t, v.store.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
+	require.True(t, v.store.IsBlockInvalid(root))
+}
+
+func TestGloasHeadVerdictKeepsEmptyBlockSharingRejectedInlineHash(t *testing.T) {
+	v, validHash := newForkBoundaryTree(t)
+	inline, envelope := common.Hash{2}, common.Hash{3}
+	payload := &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: validHash}
+	v.addForkBoundaryBlock(inline, v.justified.Root, 63, payload)
+	v.addForkBoundaryBlock(envelope, v.justified.Root, 65, payload)
+	v.store.RecordGloasPayloadResult(envelope, payload, execution_client.PayloadStatusNotValidated, nil)
+
+	require.True(t, v.store.ApplyGloasHeadVerdict(payload.BlockHash, false, execution_client.ErrInvalidEnvelope))
+	require.True(t, v.store.IsBlockInvalid(inline))
+	require.False(t, v.store.IsBlockInvalid(envelope))
+
+	lateCopy := common.Hash{4}
+	v.addForkBoundaryBlock(lateCopy, v.justified.Root, 63, payload)
+	require.True(t, v.store.IsBlockInvalid(lateCopy))
+	require.False(t, v.store.IsBlockInvalid(envelope))
+	require.False(t, v.store.IsNodeOptimistic(ForkChoiceNode{Root: envelope, PayloadStatus: cltypes.PayloadStatusFull}))
+}
+
+func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
+	v, latestValid := newForkBoundaryTree(t)
+	f, justified := v.store, v.justified.Root
 	parentRoot, childRoot := common.Hash{2}, common.Hash{3}
 	parent := &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: latestValid}
 	child := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: parent.BlockHash}
-	addBlock(justified, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: latestValid})
-	addBlock(parentRoot, justified, 63, parent)
-	addBlock(childRoot, parentRoot, 65, child)
+	v.addForkBoundaryBlock(parentRoot, justified, 63, parent)
+	v.addForkBoundaryBlock(childRoot, parentRoot, 65, child)
 	f.trackOptimisticPayloadLocked(parentRoot, parent, payloadInBeaconBlock)
 	f.setLatestMessage(0, LatestMessage{Slot: 65, Root: childRoot})
 	ancestor := ForkChoiceNode{Root: justified, PayloadStatus: cltypes.PayloadStatusPending}
@@ -2702,7 +3208,7 @@ func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
 	requireEmptyHead(justified, false)
 
 	sibling := common.Hash{4}
-	addBlock(sibling, justified, 66, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: latestValid})
+	v.addForkBoundaryBlock(sibling, justified, 66, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: latestValid})
 	f.invalidateCachedHead()
 	requireEmptyHead(sibling, false)
 }

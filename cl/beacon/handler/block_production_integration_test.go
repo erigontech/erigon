@@ -165,7 +165,7 @@ func TestCaplinBlockProductionIntegration(t *testing.T) {
 			status, err := receiverEngine.NewPayload(ctx, payload, &baseRoot, blobTx.GetBlobHashes(), cltypes.GetExecutionRequestsList(handler.beaconChainCfg, requests))
 			require.NoError(t, err, "Caplin's block must be accepted by another execution layer")
 			require.EqualValues(t, execution_client.PayloadStatusValidated, status)
-			_, err = receiverEngine.ForkChoiceUpdate(ctx, parent.Hash(), parent.Hash(), payload.BlockHash, nil, tc.version)
+			_, _, err = receiverEngine.ForkChoiceUpdate(ctx, parent.Hash(), parent.Hash(), payload.BlockHash, nil, tc.version)
 			require.NoError(t, err)
 			receiver.ExecModule.WaitIdle(ctx)
 			head, err := receiverEngine.CurrentHeader(ctx)

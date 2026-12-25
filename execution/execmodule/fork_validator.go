@@ -121,6 +121,32 @@ func (fv *ForkValidator) IsValidated(hash common.Hash) bool {
 	return ok
 }
 
+// isKnownValid reports whether this block passed validation itself or is an ancestor of one that did.
+func (fv *ForkValidator) isKnownValid(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (bool, error) {
+	if fv.IsValidated(hash) {
+		return true, nil
+	}
+	visited := map[common.Hash]struct{}{}
+	for _, validated := range fv.validHashes.Keys() {
+		header, err := fv.blockReader.HeaderByHash(ctx, tx, validated)
+		for err == nil && header != nil && header.Number.Uint64() > number {
+			parentHash := header.ParentHash
+			if parentHash == hash {
+				return true, nil
+			}
+			if _, ok := visited[parentHash]; ok {
+				break
+			}
+			visited[parentHash] = struct{}{}
+			header, err = fv.blockReader.Header(ctx, tx, parentHash, header.Number.Uint64()-1)
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
 // NotifyCurrentHeight is to be called at the end of the stage cycle and represent the last processed block.
 func (fv *ForkValidator) NotifyCurrentHeight(currentHeight uint64) {
 	fv.lock.Lock()

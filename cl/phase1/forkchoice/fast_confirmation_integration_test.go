@@ -247,6 +247,7 @@ func TestFastConfirmationMissingSafeMappingUsesFinalized(t *testing.T) {
 	}
 	graph.blocks[confirmed].Block.Slot = 1
 	graph.blocks[confirmed].Block.ParentRoot = finalized.Root
+	graph.blocks[confirmed].Block.Body.ExecutionPayload.BlockHash = common.Hash{} // nothing to recover on a cache miss
 	graph.headers = map[common.Hash]*cltypes.BeaconBlockHeader{finalized.Root: {}, confirmed: {Slot: 1, ParentRoot: finalized.Root}}
 	store.finalizedCheckpoint.Store(solid.Checkpoint{Root: finalized.Root})
 	store.EnableFastConfirmation(store.FinalizedCheckpoint())
@@ -573,12 +574,14 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 	for _, tc := range []struct {
 		name                                 string
 		full, rejectedEnvelope, inlineParent bool
+		justifiedInlineParent                bool
 	}{
 		{name: "EMPTY after invalid payload"},
 		{name: "FULL after invalid payload", full: true},
 		{name: "EMPTY after rejected envelope", rejectedEnvelope: true},
 		{name: "FULL after rejected envelope", full: true, rejectedEnvelope: true},
 		{name: "Gloas child of invalid Fulu block", inlineParent: true},
+		{name: "Gloas child of justified Fulu block with rejected hash", inlineParent: true, justifiedInlineParent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			full := tc.full
@@ -602,7 +605,7 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 				bid.ParentBlockHash, bid.BlockHash = common.Hash{2}, common.Hash{byte(i + 4)}
 				if i == 1 {
 					block.Block.ParentRoot = parent
-					if full {
+					if full || tc.justifiedInlineParent {
 						bid.ParentBlockHash = common.Hash{4}
 					}
 				}
@@ -615,18 +618,24 @@ func TestFastConfirmationGloasInvalidPayloadKeepsEmptyPath(t *testing.T) {
 				block.Block.Body.ExecutionPayload.BlockHash = common.Hash{4}
 				addInvalidAncestorsBlock(graph, parent, block)
 			}
-			if tc.rejectedEnvelope {
+			switch {
+			case tc.rejectedEnvelope:
 				store.forkGraph = payloadVoteForkGraph{ForkGraph: graph, rejectedEnvelopes: map[common.Hash]bool{parent: true}}
 				cache, err := lru.New[common.Hash, execution_client.PayloadStatus](1)
 				require.NoError(t, err)
 				cache.Add(common.Hash{4}, execution_client.PayloadStatusValidated)
 				store.executionPayloadStatus = cache
-			} else {
+			case tc.justifiedInlineParent:
+				store.justifiedCheckpoint.Store(solid.Checkpoint{Root: parent})
+				store.trackOptimisticPayloadLocked(parent, graph.blocks[parent].Block.Body.ExecutionPayload, verifiedInline)
+				require.True(t, store.ApplyGloasHeadVerdict(common.Hash{4}, false, execution_client.ErrInvalidEnvelope))
+				require.False(t, graph.IsBlockInvalid(parent))
+			default:
 				store.MarkPayloadStatus(parent, common.Hash{4}, execution_client.PayloadStatusInvalidated)
 				require.True(t, graph.IsBlockInvalid(parent))
 			}
 			cutOff := full || tc.inlineParent
-			require.Equal(t, tc.inlineParent, store.cutOffByInvalidation(parent))
+			require.Equal(t, tc.inlineParent && !tc.justifiedInlineParent, store.cutOffByInvalidation(parent))
 			require.Equal(t, cutOff, store.cutOffByInvalidation(child))
 			store.headHash, store.headSlot = child, 2
 			store.setTimeWithSlotStartsRun(3 * store.beaconCfg.SecondsPerSlot * 1000)

@@ -73,7 +73,7 @@ type capellaProduction struct {
 func newCapellaProduction(t *testing.T) *capellaProduction {
 	t.Helper()
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
-	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, nil)
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]byte{1}, true, nil)
 	return newCapellaProductionOn(t, engine)
 }
 
@@ -192,10 +192,10 @@ func TestUnpreparedPayloadBuildTimeStartsAfterTheForkchoiceUpdate(t *testing.T) 
 	const updateTime = 400 * time.Millisecond
 	var updatedAt, collectedAt time.Time
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, error) {
+		DoAndReturn(func(context.Context, common.Hash, common.Hash, common.Hash, *engine_types.PayloadAttributes, clparams.StateVersion) ([]byte, bool, error) {
 			time.Sleep(updateTime)
 			updatedAt = time.Now()
-			return []byte{1}, nil
+			return []byte{1}, true, nil
 		})
 	engine.EXPECT().GetAssembledBlock(gomock.Any(), []byte{1}, clparams.CapellaVersion).
 		DoAndReturn(func(context.Context, []byte, clparams.StateVersion) (*cltypes.Eth1Block, *engine_types.BlobsBundle, *typesproto.RequestsBundle, *big.Int, error) {
@@ -286,7 +286,7 @@ func TestBlockProductionSelectionMetrics(t *testing.T) {
 
 	busy := func(engine *execution_client.MockExecutionEngine, _ []byte, _ *cltypes.Eth1Block) {
 		engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-			Return(nil, chainreader.ErrExecutionBusy)
+			Return(nil, false, chainreader.ErrExecutionBusy)
 	}
 	r, err := produceBlockWithBuilderAndLocalResult(t, t.Context(), 0, 100, busy, relayHeaderForTest(t, nil, "1", false))
 	require.NoError(t, err)

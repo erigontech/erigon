@@ -309,10 +309,11 @@ func (f *ForkChoiceStore) fastConfirmationView(slot uint64) (*fcrView, error) {
 				block.valid = !f.cutOffByInvalidation(root) && (bid.ParentBlockHash == f.finalizedExecutionHashLocked(v.finalized.Root) || f.payloadValidatedLocked(common.Hash{}, bid.ParentBlockHash))
 			} else {
 				version := f.beaconCfg.GetCurrentStateVersion(header.Slot / v.slotsPerEpoch)
-				if signed, ok := f.forkGraph.GetBlock(root); ok {
+				signed, ok := f.forkGraph.GetBlock(root)
+				if ok {
 					version = signed.Version()
 				}
-				block.invalidPreGloasBlock = version < clparams.GloasVersion && markedInvalid
+				block.invalidPreGloasBlock = f.invalidPreGloasBlock(root, version, signed)
 				if version >= clparams.BellatrixVersion {
 					status, known := f.payloadStatusAuthority(root)
 					block.valid = block.valid && known && status == execution_client.PayloadStatusValidated
