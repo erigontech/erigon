@@ -1340,7 +1340,7 @@ func TestGetBuilderPayloadRejectsInvalidBidSignature(t *testing.T) {
 			signBuilderHeaderForTest(t, postState, header)
 			pubKey, err := postState.ValidatorPublicKey(0)
 			require.NoError(t, err)
-			header.Data.Message.PubKey = pubKey
+			header.Data.Message.PubKey = common.Bytes48(pubKey)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3387,7 +3387,7 @@ func TestBroadcastBlockStoresAllColumnsInArchiveMode(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
 		t.Run(version.String(), func(t *testing.T) {
 			f := newPublishedColumnsFixture(t, version)
-			f.handler.peerDas = f.newPeerDas(t, clparams.CaplinConfig{ArchiveBlobs: true})
+			f.handler.peerDas = f.newPeerDas(t, clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true}}})
 
 			require.NoError(t, f.handler.broadcastBlock(t.Context(), f.block, BlockPublishingValidationGossip))
 

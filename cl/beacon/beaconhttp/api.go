@@ -143,7 +143,7 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 			return
 		}
 		// TODO: potentially add a context option to buffer these
-		contentType := r.Header.Get("Accept")
+		contentType := strings.Join(r.Header.Values("Accept"), ",")
 
 		// early return for event stream
 		if slices.Contains(w.Header().Values("Content-Type"), "text/event-stream") {
@@ -168,15 +168,17 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 				return
 			}
 		}
+		w.Header().Add("Vary", "Accept")
 		switch responseEncodingForAccept(contentType, supportsSSZ(ans)) {
 		case responseEncodingJSON:
 			if !isNil(ans) {
 				w.Header().Set("Content-Type", "application/json")
-				var payload any = ans
+				var err error
 				if beaconResponse != nil {
-					payload = beaconResponse.jsonFields()
+					err = beaconResponse.encodeJSON(w)
+				} else {
+					err = json.NewEncoder(w).Encode(ans)
 				}
-				err := json.NewEncoder(w).Encode(payload)
 				if err != nil {
 					// this error is fatal, log to console
 					log.Error("beaconapi failed to encode json", "type", reflect.TypeOf(ans), "err", err)
@@ -283,7 +285,7 @@ const (
 )
 
 func responseEncodingForAccept(accept string, sszSupported bool) responseEncoding {
-	if accept == "" {
+	if strings.Trim(accept, ", \t") == "" {
 		return responseEncodingJSON
 	}
 

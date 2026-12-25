@@ -133,7 +133,7 @@ func TestBuilderPQRegistrationBatchFreesTheOverwrittenData(t *testing.T) {
 
 // referenceValidatorPQRegistration is the spec's per-request processing: a full scan of the list.
 func referenceValidatorPQRegistration(t *testing.T, s *state.CachingBeaconState, req *solid.ValidatorPQRegistrationRequest) {
-	validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey)
+	validatorIndex, exist := s.ValidatorIndexByPubkey(req.ValidatorPubkey[:])
 	if !exist {
 		return
 	}
@@ -164,7 +164,7 @@ func referenceValidatorPQRegistration(t *testing.T, s *state.CachingBeaconState,
 		}
 	} else {
 		var exist bool
-		targetIndex, exist = s.ValidatorIndexByPubkey(common.Bytes48(req.PQData[32:]))
+		targetIndex, exist = s.ValidatorIndexByPubkey(req.PQData[32:])
 		if !exist || targetIndex == validatorIndex || req.SweepThreshold != 0 {
 			return
 		}
