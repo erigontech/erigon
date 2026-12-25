@@ -309,8 +309,19 @@ func (b *block) makeRoom(s *source, n int) {
 		if drop <= 0 {
 			return
 		}
-		need -= b.dropCopies(from, drop)
+		if b.hasCopies(b.sources[from]) { // otherwise the scan of the queue is for nothing
+			need -= b.dropCopies(from, drop)
+		}
 	}
+}
+
+func (b *block) hasCopies(s *source) bool {
+	for key := range s.queued {
+		if b.columns[key.column].copies[key.blob] > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // dropCopies drops up to n cells of the source of which another copy is queued. It returns how many it dropped.
@@ -325,7 +336,6 @@ func (b *block) dropCopies(from string, n int) (dropped int) {
 	return dropped
 }
 
-// dropRejected drops the queued cells of rejected sources.
 func (b *block) dropRejected() {
 	b.filterQueue(func(from string, _ das.PartialCell) (keep bool) { return !b.sources[from].rejected })
 }
@@ -405,6 +415,7 @@ func (a *assembler) nextBatch(b *block) (batch []*message, rejected []rejection)
 	b.filterQueue(func(from string, cell das.PartialCell) (keep bool) {
 		s := b.sources[from]
 		if !s.rejected && b.conflicts(cell) {
+			b.budget--
 			s.rejected = true
 			rejected = append(rejected, rejection{source: from, column: cell.Column})
 		}

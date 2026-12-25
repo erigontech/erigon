@@ -129,9 +129,9 @@ func (h *harness) batchSizes() []int {
 	defer h.mu.Unlock()
 	var sizes []int
 	for _, batch := range h.batches {
-		seen := make(map[[2]uint64]bool)
+		seen := make(map[cellKey]bool)
 		for _, c := range batch {
-			key := [2]uint64{c.Column, uint64(c.Blob)}
+			key := cellKey{column: c.Column, blob: c.Blob}
 			require.False(h.t, seen[key], "two copies of a cell in one batch")
 			seen[key] = true
 		}
@@ -174,9 +174,9 @@ func testCell(column uint64, blob int) das.PartialCell {
 	return c
 }
 
-func badCell(column uint64, blob int, variant byte) das.PartialCell {
+func badCell(column uint64, blob int) das.PartialCell {
 	c := testCell(column, blob)
-	c.Cell[100] = variant
+	c.Cell[100] = 1
 	return c
 }
 
@@ -249,7 +249,7 @@ func TestAssemblerRejectsOnlyInvalidSource(t *testing.T) {
 		synctest.Wait()
 
 		// The valid cell of the bad source is lost with the invalid one, so the copy of the good source must survive.
-		h.send("bad", testCell(1, 0), badCell(1, 1, 1))
+		h.send("bad", testCell(1, 0), badCell(1, 1))
 		h.send("good", testCell(1, 0), testCell(1, 1))
 		h.send("other", testCell(1, 0))
 		close(h.hold)
@@ -271,7 +271,7 @@ func TestAssemblerRejectsOneSourceOfMixedBatch(t *testing.T) {
 		synctest.Wait()
 
 		h.send("good", testCells(2, 2)...)
-		h.send("bad", badCell(3, 0, 1))
+		h.send("bad", badCell(3, 0))
 		h.send("good", testCell(1, 1))
 		h.send("bad", testCell(3, 1))
 		close(h.hold)
@@ -295,7 +295,7 @@ func TestAssemblerComparesVerifiedCells(t *testing.T) {
 		h.send("copy", testCell(1, 0))
 		badProof := testCell(1, 0)
 		badProof.Proof[0] = 1
-		require.ErrorIs(t, h.addCells("bad cell", testRoot, []das.PartialCell{testCell(1, 1), badCell(1, 0, 1)}), errInvalidCell)
+		require.ErrorIs(t, h.addCells("bad cell", testRoot, []das.PartialCell{testCell(1, 1), badCell(1, 0)}), errInvalidCell)
 		require.ErrorIs(t, h.addCells("bad proof", testRoot, []das.PartialCell{badProof}), errInvalidCell)
 		require.ErrorIs(t, h.addCells("bad cell", testRoot, testCells(1, 1)), errSourceRejected)
 		synctest.Wait()
@@ -315,9 +315,9 @@ func TestAssemblerRejectsSourceOnce(t *testing.T) {
 		synctest.Wait()
 
 		h.hold = make(chan struct{})
-		h.send("bad", badCell(1, 1, 1))
+		h.send("bad", badCell(1, 1))
 		synctest.Wait()
-		require.ErrorIs(t, h.addCells("bad", testRoot, []das.PartialCell{badCell(1, 0, 1)}), errInvalidCell)
+		require.ErrorIs(t, h.addCells("bad", testRoot, []das.PartialCell{badCell(1, 0)}), errInvalidCell)
 		close(h.hold)
 		synctest.Wait()
 
@@ -331,13 +331,14 @@ func TestAssemblerComparesQueuedCellsWithVerifiedOnes(t *testing.T) {
 		cells   []das.PartialCell
 		batches []int
 	}{
-		{cells: []das.PartialCell{badCell(1, 0, 1), testCell(1, 1)}, batches: []int{1}},
-		{cells: []das.PartialCell{testCell(1, 1), badCell(1, 0, 1)}, batches: []int{1, 1}},
+		{cells: []das.PartialCell{badCell(1, 0), testCell(1, 1)}, batches: []int{1}},
+		{cells: []das.PartialCell{testCell(1, 1), badCell(1, 0)}, batches: []int{1, 1}},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			h := newHarness(t)
 			h.hold = make(chan struct{})
 			h.start(2, 1)
+			budget := h.blocks[testRoot].budget
 			h.send("a", testCell(1, 0))
 			synctest.Wait()
 
@@ -348,6 +349,8 @@ func TestAssemblerComparesQueuedCellsWithVerifiedOnes(t *testing.T) {
 
 			require.Equal(t, tc.batches, h.batchSizes())
 			require.Equal(t, []string{"bad/1"}, h.rejectedSources())
+			budget -= len(tc.batches) * (1 + verifyCallCost)
+			require.Equal(t, budget-1, h.blocks[testRoot].budget, "a rejected source costs budget")
 			h.requireIdle()
 		})
 	}
@@ -361,7 +364,7 @@ func TestAssemblerStopsWhenBudgetIsUsedUp(t *testing.T) {
 		sources := 0
 		for ; err == nil; sources++ {
 			require.Less(t, sources, verifyBudgetBase, "the budget has no effect")
-			err = h.addCells(fmt.Sprint(sources), testRoot, []das.PartialCell{badCell(1, 0, 1)})
+			err = h.addCells(fmt.Sprint(sources), testRoot, []das.PartialCell{badCell(1, 0)})
 			time.Sleep(batchInterval)
 			synctest.Wait()
 		}
@@ -390,7 +393,7 @@ func TestAssemblerNeverExceedsBudget(t *testing.T) {
 		h.start(2, 1, 2, 3, 4)
 		h.send("first", testCell(1, 0))
 		synctest.Wait()
-		h.send("bad", badCell(2, 0, 1))
+		h.send("bad", badCell(2, 0))
 		h.send("a", testCells(3, 2)...)
 		h.send("b", testCell(4, 0))
 		h.setBudget(4 + verifyCallCost + 2*(1+verifyCallCost))
@@ -496,8 +499,6 @@ func (h *harness) sendColumns(source string, columns []uint64, blobs int, cell f
 	return err
 }
 
-func invalidCell(column uint64, blob int) das.PartialCell { return badCell(column, blob, 1) }
-
 func TestAssemblerCompletesBesideBadSources(t *testing.T) {
 	const blobs = 21
 	for _, tc := range []struct {
@@ -513,7 +514,7 @@ func TestAssemblerCompletesBesideBadSources(t *testing.T) {
 			h.hold = make(chan struct{})
 			columns := columnRange(128)
 			h.start(blobs, columns...)
-			h.send("0", badCell(0, 0, 1))
+			h.send("0", badCell(0, 0))
 			synctest.Wait()
 			limit := h.blocks[testRoot].budget
 			sendGood := func() {
@@ -523,7 +524,7 @@ func TestAssemblerCompletesBesideBadSources(t *testing.T) {
 				sendGood()
 			}
 			for source := range tc.badSources {
-				_ = h.sendColumns(fmt.Sprint(source), columns, blobs, invalidCell)
+				_ = h.sendColumns(fmt.Sprint(source), columns, blobs, badCell)
 			}
 			if !tc.goodFirst {
 				sendGood()
@@ -552,10 +553,10 @@ func TestAssemblerDropsCellsOfRejectedSource(t *testing.T) {
 
 		h.verifySlots <- struct{}{}
 		for source := range badSources {
-			_ = h.sendColumns(fmt.Sprint(source), columns[1:], blobs, invalidCell)
+			_ = h.sendColumns(fmt.Sprint(source), columns[1:], blobs, badCell)
 		}
 		for source := range badSources {
-			require.ErrorIs(t, h.addCells(fmt.Sprint(source), testRoot, []das.PartialCell{badCell(0, 0, 1)}), errInvalidCell)
+			require.ErrorIs(t, h.addCells(fmt.Sprint(source), testRoot, []das.PartialCell{badCell(0, 0)}), errInvalidCell)
 		}
 		require.Empty(t, h.blocks[testRoot].queue)
 		require.Zero(t, h.blocks[testRoot].queuedCopies)
@@ -581,15 +582,15 @@ func TestAssemblerDropsCellsAfterFailedCheck(t *testing.T) {
 		h.send("a", testCell(1, 0))
 		synctest.Wait()
 		h.send("a", testCell(2, 0))
-		h.send("conflicting", testCell(2, 0), badCell(1, 0, 1))
+		h.send("conflicting", testCell(2, 0), badCell(1, 0))
 		h.hold <- struct{}{}
 		synctest.Wait()
 		require.Zero(t, h.queuedMessages(), "the copy that came before the conflicting cell is dropped")
 
-		h.send("invalid", badCell(3, 0, 1))
+		h.send("invalid", badCell(3, 0))
 		h.hold <- struct{}{}
 		synctest.Wait()
-		h.send("invalid", badCell(3, 0, 1))
+		h.send("invalid", badCell(3, 0))
 		h.blocks[testRoot].batches = batchIntervalAfter
 		h.hold <- struct{}{}
 		synctest.Wait()
@@ -661,7 +662,7 @@ func TestAssemblerLimitsRejectedSources(t *testing.T) {
 		synctest.Wait()
 		var err error
 		for source := range verifyBudgetBase + 2*verifyBudgetPerCell {
-			err = h.addCells(fmt.Sprint(source), testRoot, []das.PartialCell{badCell(1, 0, 1)})
+			err = h.addCells(fmt.Sprint(source), testRoot, []das.PartialCell{badCell(1, 0)})
 		}
 		require.ErrorIs(t, err, errBudgetUsed)
 		require.Less(t, len(h.blocks[testRoot].sources), verifyBudgetBase+2*verifyBudgetPerCell)
@@ -679,7 +680,7 @@ func TestAssemblerTakesCellsOfSeveralColumns(t *testing.T) {
 		require.ElementsMatch(t, []uint64{1, 2}, slices.Concat(h.completedCalls()...))
 		h.requireIdle()
 
-		cells := []das.PartialCell{testCell(9, 0), testCell(1, 0), badCell(2, 1, 1)}
+		cells := []das.PartialCell{testCell(9, 0), testCell(1, 0), badCell(2, 1)}
 		require.ErrorIs(t, h.addCells("b", testRoot, cells), errInvalidCell)
 	})
 }
@@ -816,7 +817,7 @@ func TestAssemblerAddColumn(t *testing.T) {
 			full.KzgProofs.Append(c.Proof)
 		}
 		h.send("copy", testCells(1, 2)...)
-		h.send("bad", badCell(1, 1, 1))
+		h.send("bad", badCell(1, 1))
 		h.addColumn(testRoot, full)
 		h.addColumn(common.Hash{9}, full)
 		close(h.hold)
@@ -859,7 +860,7 @@ func TestAssemblerDropsBlockDuringSourceChecks(t *testing.T) {
 		h.start(1, 1, 2, 3)
 		h.send("first", testCell(1, 0))
 		synctest.Wait()
-		h.send("bad", badCell(2, 0, 1))
+		h.send("bad", badCell(2, 0))
 		h.send("good", testCell(3, 0))
 		h.hold <- struct{}{}
 		synctest.Wait()
@@ -970,7 +971,7 @@ func TestAssemblerStopsOnShutdown(t *testing.T) {
 			h.start(1, 1, 2, 3)
 			h.send("first", testCell(1, 0))
 			synctest.Wait()
-			h.send("bad", badCell(2, 0, 1))
+			h.send("bad", badCell(2, 0))
 			h.send("good", testCell(3, 0))
 			h.hold <- struct{}{}
 			synctest.Wait()
@@ -1000,7 +1001,7 @@ func TestAssemblerConcurrentSources(t *testing.T) {
 					column := uint64((source+i)%4 + 1)
 					cells := testCells(column, 6)
 					if source == 0 {
-						cells[5] = badCell(column, 5, 1)
+						cells[5] = badCell(column, 5)
 					}
 					if err := h.addCells(name, testRoot, cells); source != 0 {
 						require.NoError(t, err)

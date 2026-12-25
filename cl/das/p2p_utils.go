@@ -154,7 +154,6 @@ func verifyKZGProofsBatch(sidecars []*cltypes.DataColumnSidecar, kzgCommitments 
 	return true
 }
 
-// PartialCell is one cell of a partial data column.
 type PartialCell struct {
 	Column uint64
 	Blob   int
