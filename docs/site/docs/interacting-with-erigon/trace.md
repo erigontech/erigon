@@ -447,7 +447,7 @@ curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db0899340
 
 ### trace\_callMany
 
-Performs multiple call traces on top of the same block. i.e. transaction `n` will be executed on top of the selected block's state with all `n-1` transactions applied (traced) first. Allows to trace dependent transactions.
+Performs multiple call traces on top of the same block, that is, transaction `n` will be executed on top of the selected block's state with all `n-1` transactions applied (traced) first. This allows tracing dependent transactions.
 
 All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace\_call](#trace_call). The state overrides of the trace settings are applied once, before the first call. A call that reverts or halts does not stop the next ones: its writes are rolled back, while its nonce and fee changes remain. An empty array returns `[]`.
 

@@ -24,24 +24,30 @@ The first start on 3.10 converts the existing `chaindata/` to a new layout. The 
 * **Standalone `rpcdaemon` and `txpool`**: the private gRPC API changes, so upgrade them together with `erigon` even when they run on another machine.
 * **Other tools**: the first `erigon` start converts `chaindata/`, and so does a 3.10 `integration` command such as `dump_state` or `reset_state`. Some tools, such as `erigon seg ls`, still start on an unconverted datadir, so a tool that starts does not show that the conversion ran. The standalone `downloader` refuses an unconverted `chaindata/` until the first `erigon` start. Do not run an older `integration` or `erigon seg` on a converted datadir: most of their commands do not check its version.
 * **Downgrade**: older Erigon versions refuse the converted datadir. To go back, remove `chaindata/`; Erigon then [rebuilds it from the snapshots](../../fundamentals/database).
-* **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
 * **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. Batches under `/eth/v1/beacon/pool/` and `/eth/v*/validator/` also have item limits, for example 2,048 aggregates in a JSON body or 1,024 in an SSZ body, or 512 sync committee contributions on mainnet. A larger body or batch gets a `400` response, so split large batches.
 * **Fee recipients**: `prepare_beacon_proposer` answers `200` but keeps a fee recipient only for an index in the head state's validator registry, and none while Caplin has no head state. A validator client that registers only once at startup can then propose with the zero address, so make sure it registers again every epoch.
 * **Block tracing RPC**: in `debug_traceBlock`, `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the `error` of a transaction that could not be traced is now the error message string, not a `{code, message}` object. Clients that read `error.message` must read `error`.
 * **RPC gas cap**: the default `--rpc.gascap` is 200M instead of 50M. A call without `gas` and with a nonzero gas price now needs the sender to cover 200M gas. Set `--rpc.gascap=50000000` to keep the old cap.
 
-## Upgrading from 3.6 to 3.7
+## Upgrading from 3.8 to 3.9
 
-{/* llms-pinned-version: [v3.7.0 release notes](https://github.com/erigontech/erigon/releases/tag/v3.7.0) */}
+{/* llms-pinned-version: [v3.9.0 release notes](https://github.com/erigontech/erigon/releases/tag/v3.9.0) */}
 
-A 3.6.x node upgrades to 3.7 in place: there is no database migration and no re-sync, except for the Caplin case below. Before restarting on the new version, check the following:
+A 3.8.x node upgrades to 3.9 in place: there is no re-sync. On its first start, 3.9 applies a small database migration and marks `chaindata/` as schema 7.1. Before restarting on the new version, check the following:
 
-* **CPU baseline**: amd64 binaries and Docker images now require the `x86-64-v2` baseline (SSE4.2, POPCNT). The separate `amd64v2` tarball and `linux/amd64/v2` Docker platform are gone; use the standard amd64 artifacts. Building from source requires Go 1.26 or newer. See [Hardware Requirements](../hardware-requirements).
-* **Removed flags**: `--fcu.background.commit` and `--experimental.streaming-commitment` now prevent startup. Remove them from your startup arguments.
-* **Caplin with checkpoint sync disabled**: nodes running `--caplin.checkpoint-sync.disable` re-sync Caplin from genesis on upgrade unless a finalized state is saved locally. Allow checkpoint sync during the upgrade to avoid the replay.
-* **Receipts**: fresh datadirs now keep receipts by default (`--prune.include-receipts`). An existing datadir keeps the setting it was created with; changing it requires a fresh datadir. See [Pruning Modes](../../fundamentals/pruning-modes).
-* **Polygon**: Polygon chain names, datadirs and `--bor.*` / `--polygon.*` flags are no longer accepted. Use [0xPolygon/erigon](https://github.com/0xPolygon/erigon).
-* **JSON-RPC**: several endpoints are stricter or return renamed fields. Review the [v3.7.0 release notes](https://github.com/erigontech/erigon/releases/tag/v3.7.0) if you run applications against the RPC.
+* **Glamsterdam on mainnet**: 3.9 schedules the Glamsterdam fork on Ethereum mainnet for 26 January 2027 at 14:40:23 UTC (epoch `505600`). 3.8 has no mainnet date for it, so upgrade mainnet nodes before then. If you use an external consensus client, upgrade it to a release with the same schedule. If you use Caplin, from that fork on a validator client must request blocks with `POST /eth/v4/validator/blocks/{slot}`. A `GET` block request is refused.
+* **No downgrade**: do not go back to 3.8 after 3.9 has run on the datadir, and do not remove `chaindata/` by hand. 3.9 marks `chaindata/` as schema 7.1, and its history files in `snapshots/` use a newer format: 3.8, and a 3.8 `rpcdaemon` reading the datadir directly, stop at startup with `Snapshot file is newer than this Erigon build supports` even after `chaindata/` is removed. The only way back to 3.8 is the backup you made before the upgrade. To rebuild the datadir, run `erigon seg reset --datadir=<datadir>` and start the node again on 3.9. The reset reads the chain name from `chaindata/`, so after a manual removal it fails unless you also pass `--chain`.
+* **Standalone RPC daemon and txpool**: the private APIs are now ETHBACKEND 5.0 and KV 7.4. Upgrade a standalone `rpcdaemon` together with Erigon: a 3.8 `rpcdaemon` connected to a 3.9 Erigon, or the reverse, logs `incompatible interface versions` and shuts down. Upgrade a standalone `txpool` at the same time: a 3.9 `txpool` refuses to start against a 3.8 Erigon.
+* **Commitment format**: new datadirs use the new commitment format (v3). An existing datadir with commitment files in `snapshots/` keeps its current format, and at each start Erigon logs warnings that explain how to switch. Switching is optional, and works only on a chain with published snapshots and with downloads on: stop Erigon and run `erigon seg reset`, which deletes `chaindata/` and the snapshot files that are not in the published list, including the old commitment files. The next start downloads the new snapshot files and executes from them. To keep the current format without the warnings, start Erigon with `--experimental.commitment-v3=false`. A datadir that has commitment state only in `chaindata/` and no commitment files yet, such as a young custom chain, needs this flag: without it, 3.9 selects v3 and stops at startup.
+* **Removed flags**: `--vmdebug`, `--trace.maxtraces` (also on the standalone `rpcdaemon`) and `--aa` now prevent startup, on the command line and as keys in a `--config` file. Remove them. `--tls` without both `--tls.cert` and `--tls.key` is now a startup error instead of a warning.
+* **Boolean flags set to false**: `--ws`, `--txpool.disable`, `--proposer.disable`, `--fakepow`, `--nodiscover` and `--sentry.log-peer-info` now follow their value. Before, setting any of them, even to `false` (for example `ws: false` in a config file), turned the feature on. Check that your settings still give the behaviour you expect.
+* **Transaction pool**: the default `--txpool.globalqueue` drops from 30,000 to 10,000 queued transactions. Set `--txpool.globalqueue=30000` to keep the old limit. A new peer is now sent at most 4,096 transaction hashes (`--txpool.newpeer.announcements`, `0` for no limit).
+* **Custom chains**: `shanghaiTime` now needs the block forks up to London, and each timestamp fork after Shanghai needs its predecessor scheduled at the same time or earlier. For example, a genesis file with `shanghaiTime` but no `londonBlock`, or with `pragueTime` but no `cancunTime`, worked on 3.8 and now fails at startup. Fix the genesis file and any fork overrides before upgrading.
+* **JSON-RPC over GET**: a call sent as `GET /?method=...` now needs `Content-Type: application/json` (or `application/json-rpc` or `application/jsonrequest`); without it the server answers HTTP `415`. An empty `GET` health check is unchanged. Responses to clients on `127.0.0.1` or `::1` are no longer gzip-compressed, unless the request carries `X-Forwarded-For` or `Forwarded`. Set `--http.compression.loopback` if a proxy on the same host needs compressed responses.
+* **Trace methods**: the `gasBailOut` parameter is removed from `trace_replayTransaction`, `trace_replayBlockTransactions`, `trace_transaction`, `trace_get`, `trace_block` and `trace_filter`. A trace config now follows the required arguments directly, so callers that still pass `gasBailOut` must drop it.
+* **Deprecated settings**: `--exec.no-prune` is now `--debug.exec.no-prune` (the old name still works, with a warning). `--experimental.parallel-commitment` and `COMMITMENT_PARALLEL` no longer have any effect. `EXEC3_PARALLEL=false` is ignored: use `--exec.serial` for a single execution worker.
+* **Building from source**: requires Go 1.27.4 or newer.
+* **Engine API, beacon API and JSON-RPC**: several methods changed results, limits or error codes. Review the [v3.9.0 release notes](https://github.com/erigontech/erigon/releases/tag/v3.9.0) if you run applications or integrations against the RPC.
 
 ## Managing your Data
 
@@ -91,27 +97,27 @@ If upgrading snapshots(`3.0`to `3.1`) now happens automatically, you should foll
 
 1. Make sure that you're running Erigon on a 3.1.x version; check with `erigon --version`.
 2. Run `erigon snapshots reset-to-old-ver-format --datadir /your/datadir` to reset your snapshots to the old format.
-3. `git checkout v3.0.x` to check out the preferred `3.0` version. For example, the current latest is: `git checkout v3.0.15`
+3. `git checkout v3.0.x` to check out the preferred `3.0` version. For example, the latest 3.0 release is: `git checkout v3.0.17`
 4. Run your old version of Erigon.
 
 ## Upgrading your Erigon Installation
 
 Follow the below instructions depending on your installation method:
 
-* [Pre-built binaries](#pre-built-binaries-only-linux-and-macos)
+* [Pre-built binaries](#pre-built-binaries-linux-only)
 * [Docker](#docker)
 * [Compiled source code](#compiled-from-source)
 
-### Pre-built Binaries (only Linux and macOS)
+### Pre-built Binaries (Linux only)
 
-Download the latest binary file from [https://github.com/erigontech/erigon/releases](https://github.com/erigontech/erigon/releases), verify the [checksum](./#install-prebuilt), and reinstall it; no other operation is needed.
+Download the latest binary file from [https://github.com/erigontech/erigon/releases](https://github.com/erigontech/erigon/releases), verify the [checksum](/get-started/installation/#install-prebuilt), and reinstall it; no other operation is needed. Releases ship Linux binaries only (amd64 and arm64); on macOS, use [Docker](/get-started/installation/#install-docker) or [build from source](/get-started/installation/#install-source).
 
 ### Docker
 
 If you're using Docker to run Erigon, the process to upgrade to a newer version of the software is straightforward and revolves around pulling the latest Docker image and then running it.
 
-Simply follow the [Docker](#docker) instructions and install and launch the new version.
+Pull the new image, then start it with the same `-v` mount, `--user` and `--datadir` as the old container, so that the new version uses your existing data directory. The [Docker installation](/get-started/installation/#install-docker) instructions show the full command.
 
 ### Compiled from source
 
-To upgrade Erigon to a newer version when you've originally installed it via Git and manual compilation, follow the installation instructions from step 2 "Check Out the Desired Stable Version (Tag)".
+To upgrade Erigon to a newer version when you've originally installed it via Git and manual compilation, follow the [build from source](/get-started/installation/#install-source) instructions from step 2.2, "Check Out the Desired Stable Version (Tag)".

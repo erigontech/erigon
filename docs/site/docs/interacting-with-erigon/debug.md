@@ -9,7 +9,7 @@ sidebar_position: 6
 
 The `debug` namespace provides debugging and diagnostic methods for Erigon node operators and developers. These methods offer deep introspection into blockchain state, transaction execution, and node performance.
 
-The debug namespace must be enabled explicitly: add `debug` to the `--http.api` list of `erigon` or of the RPC daemon, for example `--http.api=eth,erigon,debug`.
+The debug namespace must be enabled explicitly: add `debug` to the `--http.api` list of `erigon` or of the RPC Daemon, for example `--http.api=eth,erigon,debug`.
 
 :::warning
 The `debug` namespace is intended for debugging and development purposes, not for production use.
@@ -142,7 +142,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawBlockAccessList","params"
 
 ### debug\_getRawTransaction
 
-Returns the EIP-2718 binary encoding of a transaction included in a block. Transactions that are only in the transaction pool are not returned.
+Returns the EIP-2718 binary encoding of a transaction. A transaction that no block includes yet is looked up in the transaction pool; when the pool is disabled or unreachable, such a transaction is not found.
 
 #### Parameters
 
@@ -382,7 +382,7 @@ JavaScript tracers: `bigramTracer`, `evmdisTracer`, `opcountTracer`, `trigramTra
 
 ### debug\_traceBlock
 
-Returns Geth style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
+Returns Geth-style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
 
 #### Parameters
 
@@ -407,7 +407,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlock","params":["0xf9..."
 
 ### debug\_traceBlockByHash
 
-Returns Geth style transaction traces for a block by hash.
+Returns Geth-style transaction traces for a block by hash.
 
 #### Parameters
 
@@ -430,7 +430,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlockByHash","params":["0x
 
 ### debug\_traceBlockByNumber
 
-Returns Geth style transaction traces for a block by number.
+Returns Geth-style transaction traces for a block by number.
 
 #### Parameters
 
