@@ -64,7 +64,7 @@ func GenerateChainToml(snapDir string) ([]byte, error) {
 		if err != nil {
 			continue // skip unreadable torrent files
 		}
-		if namesPrivateData(isPrivate, mi) {
+		if NamesPrivateData(isPrivate, mi) {
 			continue
 		}
 

@@ -62,6 +62,6 @@ func hasPrivateMarker(snapDir string) (bool, error) {
 }
 
 func isPrivateName(name string) bool {
-	name = strings.TrimSuffix(name, ".torrent")
-	return path.Base(name) == PrivateMarkerName || isFileOfType(name, BeaconBlocks.Enum())
+	name = path.Base(strings.ReplaceAll(strings.TrimSuffix(name, ".torrent"), `\`, "/"))
+	return name == PrivateMarkerName || isFileOfType(name, BeaconBlocks.Enum())
 }
