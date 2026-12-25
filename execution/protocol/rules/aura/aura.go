@@ -257,10 +257,10 @@ type AuRa struct {
 	certifier atomic.Pointer[common.Address] // certifies service transactions
 	db        kv.RwDB
 
-	history ChainHistory // set on simulation copies only
+	history ChainHistory // set on copies only
 }
 
-// ChainHistory reads the canonical chain up to a simulation's base, to rebuild its epochs.
+// ChainHistory reads the canonical chain up to the block a copy starts on, to rebuild its epochs.
 type ChainHistory struct {
 	// Logs returns the logs of contract with topic in blocks from through to.
 	Logs func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error)
@@ -358,9 +358,10 @@ func NewRo(spec *chain.AuRaConfig, db kv.RoDB) (*AuRa, error) {
 	return c, nil
 }
 
-// ForSimulation returns a copy of the engine for one simulated chain, with its own finality state and epochs kept in
-// memory, which it rebuilds from history before its first block. The copy has no database and must not be closed.
-func (c *AuRa) ForSimulation(history ChainHistory) rules.Engine {
+// ForReplay returns a copy of the engine for one request that replays or simulates blocks, with its own finality state
+// and epochs kept in memory, which it rebuilds from history before its first block. The copy has no database and must
+// not be closed.
+func (c *AuRa) ForReplay(history ChainHistory) rules.Engine {
 	sim := &AuRa{
 		e:            newMemoryEpochReader(),
 		step:         PermissionedStep{inner: c.step.inner},
@@ -724,7 +725,7 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 		}
 	}
 
-	// A simulation copy does not use the node's epoch rows, which a node that took the AuRa blocks from snapshots does
+	// A copy does not use the node's epoch rows, which a node that took the AuRa blocks from snapshots does
 	// not have, and which RPC calls or other branches can write. It rebuilds them from history before its first block;
 	// on genesis, block 1 stored the only epoch above.
 	if c.e.epochs != nil && len(c.e.epochs) == 0 {
@@ -817,7 +818,7 @@ func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash,
 			}
 		}
 	}
-	// An epoch at base has its set read by the first simulated block, as the engine reads it in the block after.
+	// An epoch at base has its set read by the copy's first block, as the engine reads it in the block after.
 	if epoch < base {
 		if _, _, _, err := c.EpochManager.zoomToAfter(chain, c.e, c.cfg.Validators, baseHash, c.history.SystemCall(epoch+1)); err != nil {
 			return err

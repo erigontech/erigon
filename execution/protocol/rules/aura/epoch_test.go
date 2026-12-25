@@ -125,7 +125,7 @@ func TestChangesUpTo(t *testing.T) {
 	}
 	var queries []query
 	var logs types.Logs
-	sim := node.ForSimulation(ChainHistory{Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
+	sim := node.ForReplay(ChainHistory{Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
 		require.Equal(t, EVENT_NAME_HASH, topic)
 		queries = append(queries, query{contract, from, to})
 		return logs, nil
@@ -175,7 +175,7 @@ func TestChangesUpToNestedMulti(t *testing.T) {
 	}}
 	node, err := NewAuRa(&cfg, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
 	require.NoError(t, err)
-	sim := node.ForSimulation(ChainHistory{}).(*AuRa)
+	sim := node.ForReplay(ChainHistory{}).(*AuRa)
 	_, err = sim.changesUpTo(8)
 	require.NoError(t, err)
 	_, err = sim.changesUpTo(30)
@@ -192,7 +192,7 @@ func TestChangesUpToSetAtBlockOne(t *testing.T) {
 	}}
 	node, err := NewAuRa(&cfg, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
 	require.NoError(t, err)
-	sim := node.ForSimulation(ChainHistory{Logs: func(common.Address, common.Hash, uint64, uint64) (types.Logs, error) {
+	sim := node.ForReplay(ChainHistory{Logs: func(common.Address, common.Hash, uint64, uint64) (types.Logs, error) {
 		t.Fatal("logs read")
 		return nil, nil
 	}}).(*AuRa)
@@ -228,7 +228,7 @@ func TestReplayEpochsCallError(t *testing.T) {
 			cfg.Validators = &chain.ValidatorSetJson{Multi: tc.sets}
 			node, err := NewAuRa(&cfg, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
 			require.NoError(t, err)
-			sim := node.ForSimulation(ChainHistory{
+			sim := node.ForReplay(ChainHistory{
 				Logs: func(common.Address, common.Hash, uint64, uint64) (types.Logs, error) { return nil, nil },
 				// Only the first call fails, so a failure that is dropped lets the rebuild go on and succeed.
 				SystemCall: func(uint64) rules.SystemCall {
