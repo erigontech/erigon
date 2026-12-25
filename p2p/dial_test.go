@@ -25,8 +25,10 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -506,6 +508,123 @@ func TestDialSchedStaticLockHeldDuringSend(t *testing.T) {
 	}
 }
 
+func TestDialSchedStaticDNS(t *testing.T) {
+	t.Parallel()
+
+	var (
+		key        = &newkey().PublicKey
+		id         = enode.PubkeyToIDV4(key)
+		host       = func(name string) *enode.Node { return enode.NewV4(key, nil, 30303, 30303).WithHostname(name) }
+		configured = host("node.example")
+		renamed    = host("new.example")
+		byIP       = newNode(id, "127.0.0.9:30303")
+		withBoth   = newNode(id, "127.0.0.1:30303").WithHostname("node.example")
+		found      = newNode(id, "127.0.0.3:30303")
+		add        = func(n *enode.Node) func(*dialScheduler) { return func(d *dialScheduler) { d.addStatic(n) } }
+		dials      = func(n *enode.Node, ip string) []*enode.Node { return []*enode.Node{withIP(n, ip)} }
+		resolves   = func(n *enode.Node) map[enode.ID]*enode.Node { return map[enode.ID]*enode.Node{id: n} }
+		ids        = []enode.ID{id}
+	)
+	local := new(netutil.Netlist)
+	local.Add("127.0.2.0/24")
+	private := new(netutil.Netlist)
+	private.Add("10.0.0.0/8")
+	tests := []struct {
+		name        string
+		netRestrict *netutil.Netlist
+		answers     []string
+		rounds      []dialTestRound
+	}{
+		{"new address is used for the next dial", nil, []string{"127.0.0.1", "127.0.0.2"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(nil)},
+			{},
+			{wantNewDials: dials(configured, "127.0.0.2")},
+		}},
+		{"failed lookup keeps the last address", nil, []string{"127.0.0.1", ""}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(nil)},
+			{},
+			{wantNewDials: dials(configured, "127.0.0.1")},
+		}},
+		{"first lookup fails", nil, []string{"", "127.0.0.1"}, []dialTestRound{
+			{update: add(configured), wantResolves: resolves(configured)},
+			{},
+			{},
+			{wantNewDials: dials(configured, "127.0.0.1")},
+		}},
+		{"discovery result does not stop the lookups", nil, []string{"127.0.0.1", "127.0.0.2"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(found), wantNewDials: []*enode.Node{found}},
+			{failed: ids},
+			{wantNewDials: dials(configured, "127.0.0.2")},
+		}},
+		{"known by IP, added again by name", nil, []string{"127.0.0.1"}, []dialTestRound{
+			{update: add(byIP), wantNewDials: []*enode.Node{byIP}},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(configured)},
+			{wantNewDials: dials(configured, "127.0.0.1")},
+		}},
+		{"added again by a new name", nil, []string{"127.0.0.1", "127.0.0.2"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(nil)},
+			{update: add(renamed)},
+			{wantNewDials: dials(renamed, "127.0.0.2")},
+		}},
+		{"node with a name and an IP is not looked up", nil, nil, []dialTestRound{
+			{update: add(withBoth), wantNewDials: []*enode.Node{withBoth}},
+		}},
+		{"address outside netrestrict is not dialed", local, []string{"127.0.0.1", "127.0.2.1"}, []dialTestRound{
+			{update: add(configured), wantResolves: resolves(nil)},
+			{},
+			{},
+			{wantNewDials: dials(configured, "127.0.2.1")},
+		}},
+		{"allowed address of the answer is dialed", private, []string{"2001:4860:4860::8888 10.0.0.1"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "10.0.0.1")},
+		}},
+		{"IPv4 address in IPv6 form is dialed as IPv4", local, []string{"::ffff:127.0.2.1"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.2.1")},
+		}},
+		{"unspecified address does not replace the last address", nil, []string{"127.0.0.1", "0.0.0.0"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(nil)},
+			{},
+			{wantNewDials: dials(configured, "127.0.0.1")},
+		}},
+		{"unspecified address of the answer is skipped", nil, []string{"0.0.0.0 127.0.0.5"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.5")},
+		}},
+		{"multicast address does not replace the last address", nil, []string{"127.0.0.1", "224.0.0.1"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.1")},
+			{failed: ids, wantResolves: resolves(nil)},
+			{},
+			{wantNewDials: dials(configured, "127.0.0.1")},
+		}},
+		{"multicast address of the answer is skipped", nil, []string{"224.0.0.1 127.0.0.5"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.0.5")},
+		}},
+		{"discovery result outside netrestrict is not kept", local, []string{"127.0.2.1", "127.0.2.2"}, []dialTestRound{
+			{update: add(configured), wantNewDials: dials(configured, "127.0.2.1")},
+			{failed: ids, wantResolves: resolves(found)},
+			{},
+			{wantNewDials: dials(configured, "127.0.2.2")},
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			config := dialConfig{
+				maxActiveDials: 1,
+				maxDialPeers:   1,
+				netRestrict:    test.netRestrict,
+				lookupIP:       dialTestLookup(t, test.answers...),
+			}
+			runDialTest(t, config, test.rounds)
+		})
+	}
+}
+
 // This test checks that past dials are not retried for some time.
 func TestDialSchedHistory(t *testing.T) {
 	if testing.Short() {
@@ -667,6 +786,32 @@ func TestDialSchedPendingInbound(t *testing.T) {
 			},
 		},
 	})
+}
+
+func withIP(n *enode.Node, ip string) *enode.Node {
+	rec := n.Record()
+	rec.Set(enr.IPv4Addr(netip.MustParseAddr(ip)))
+	rec.SetSeq(n.Seq())
+	return enode.SignNull(rec, n.ID()).WithHostname(n.Hostname())
+}
+
+func dialTestLookup(t *testing.T, answers ...string) func(context.Context, string, string) ([]netip.Addr, error) {
+	return func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if len(answers) == 0 {
+			t.Errorf("unexpected DNS lookup of %q", host)
+			return nil, errors.New("unexpected")
+		}
+		answer := answers[0]
+		answers = answers[1:]
+		if answer == "" {
+			return nil, errors.New("no such host")
+		}
+		var ips []netip.Addr
+		for ip := range strings.FieldsSeq(answer) {
+			ips = append(ips, netip.MustParseAddr(ip))
+		}
+		return ips, nil
+	}
 }
 
 // -------

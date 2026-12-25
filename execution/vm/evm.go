@@ -175,9 +175,9 @@ type EVM struct {
 	// available gas is calculated in gasCall* according to the 63/64 rule and later
 	// applied in opCall*.
 	callGasTemp uint64
-	// The from and to addresses of the transaction's frames, for the trace index.
-	// Nil while not recorded; a reset for a system call clears them.
-	traceFroms, traceTos map[accounts.Address]struct{}
+	// trace holds the from and to addresses of the transaction's frames, for the trace index. It is allocated
+	// once and reused: its sets are nil while the frames are not recorded, and a reset for a system call clears them.
+	trace *traceAddresses
 	// precompiles is the active set: resolved from the chain rules on reset,
 	// replaced wholesale by SetPrecompiles for state-override RPC calls.
 	precompiles PrecompiledContracts
@@ -237,21 +237,45 @@ func (evm *EVM) Reset(txCtx evmtypes.TxContext, ts *state.TransactionState) {
 // RecordTraceAddresses records the from and to addresses of the transaction's frames
 // until TakeTraceAddresses, ResetForSystemCall or ResetBetweenBlocks.
 func (evm *EVM) RecordTraceAddresses() {
-	evm.traceFroms, evm.traceTos = map[accounts.Address]struct{}{}, map[accounts.Address]struct{}{}
+	if evm.trace == nil {
+		evm.trace = &traceAddresses{}
+	}
+	*evm.trace = traceAddresses{froms: map[accounts.Address]struct{}{}, tos: map[accounts.Address]struct{}{}}
 }
 
 // TakeTraceAddresses hands over the recorded sets and stops recording.
 func (evm *EVM) TakeTraceAddresses() (froms, tos map[accounts.Address]struct{}) {
-	froms, tos = evm.traceFroms, evm.traceTos
-	evm.traceFroms, evm.traceTos = nil, nil
+	if !evm.recordsTraceAddresses() {
+		return nil, nil
+	}
+	froms, tos = evm.trace.froms, evm.trace.tos
+	evm.trace.froms, evm.trace.tos = nil, nil
 	return froms, tos
 }
 
+func (evm *EVM) recordsTraceAddresses() bool { return evm.trace != nil && evm.trace.froms != nil }
+
 // TraceFrame records a frame entry for the trace index.
 func (evm *EVM) TraceFrame(from, to accounts.Address) {
-	if evm.traceFroms != nil {
-		evm.traceFroms[from], evm.traceTos[to] = struct{}{}, struct{}{}
+	if evm.recordsTraceAddresses() {
+		addTraceAddress(evm.trace.froms, &evm.trace.recentFroms, from)
+		addTraceAddress(evm.trace.tos, &evm.trace.recentTos, to)
 	}
+}
+
+type traceAddresses struct {
+	froms, tos map[accounts.Address]struct{}
+	// recentFroms and recentTos hold the last two addresses put in each set, so calls that go back and forth
+	// between the same contracts skip the map writes. NilAddress marks an empty slot.
+	recentFroms, recentTos [2]accounts.Address
+}
+
+func addTraceAddress(set map[accounts.Address]struct{}, recent *[2]accounts.Address, a accounts.Address) {
+	if a == recent[0] || a == recent[1] {
+		return
+	}
+	set[a] = struct{}{}
+	recent[0], recent[1] = a, recent[0]
 }
 
 // ResetBetweenBlocks prepares the EVM for new work and clears cancellation.
@@ -268,7 +292,9 @@ func (evm *EVM) ResetForSystemCall(blockCtx evmtypes.BlockContext, txCtx evmtype
 	evm.intraBlockState = ts
 	evm.config = vmConfig
 	evm.chainRules = chainRules
-	evm.traceFroms, evm.traceTos = nil, nil
+	if evm.trace != nil {
+		evm.trace.froms, evm.trace.tos = nil, nil
+	}
 
 	evm.depth = 0
 	evm.returnData = nil

@@ -514,5 +514,8 @@ func TestRemoteServicesRulesEngineDoesNotWaitForTxPool(t *testing.T) {
 	cfg := &httpcfg.HttpCfg{PrivateApiAddr: addr, TxPoolApiAddr: addr}
 	_, _, _, _, _, _, engine, _, err := RemoteServices(t.Context(), cfg, logger, func() {})
 	require.NoError(t, err)
-	require.Eventually(t, engine.(*remoteRulesEngine).HasEngine, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		_, err := engine.(*remoteRulesEngine).ready()
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
 }

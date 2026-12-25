@@ -649,6 +649,83 @@ func TestOutermostFrameDropsLentOutput(t *testing.T) {
 	require.Nil(t, evm.outputs.lent, "a long-lived EVM must not keep the lent memory after the transaction")
 }
 
+// TestNextFrameReadsZeroesInLentMemory pins that a frame given the memory a returned output was lent from reads
+// zeroes where the earlier frame wrote.
+func TestNextFrameReadsZeroesInLentMemory(t *testing.T) {
+	t.Parallel()
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	returnsLarge := accounts.InternAddress(common.HexToAddress("0x2000"))
+	readsWord := accounts.InternAddress(common.HexToAddress("0x3000"))
+	code := []byte{
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL),
+		byte(PUSH1), 32, byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x30, 0x00, byte(GAS), byte(CALL),
+		byte(PUSH1), 64, byte(MSTORE), byte(PUSH1), 32, byte(MSTORE),
+		byte(PUSH1), 96, byte(PUSH0), byte(RETURN),
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	writeThenReturnAboveKept := []byte{byte(PUSH1), 0xff, byte(PUSH0), byte(MSTORE), byte(PUSH3), 0x04, 0xB0, 0x00, byte(PUSH0), byte(RETURN)}
+	require.NoError(t, ts.SetCode(returnsLarge, writeThenReturnAboveKept, tracing.CodeChangeUnspecified))
+	returnFirstWord := []byte{byte(PUSH0), byte(MLOAD), byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}
+	require.NoError(t, ts.SetCode(readsWord, returnFirstWord, tracing.CodeChangeUnspecified))
+
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	ret, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	want := make([]byte, 96)
+	want[63], want[95] = 1, 1 // both CALLs succeed
+	require.Equal(t, want, ret)
+}
+
+func TestTraceFrameRecordsEveryAddressOfEachSet(t *testing.T) {
+	t.Parallel()
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	a := accounts.InternAddress(common.HexToAddress("0xa"))
+	b := accounts.InternAddress(common.HexToAddress("0xb"))
+	c := accounts.InternAddress(common.HexToAddress("0xc"))
+	set := func(addrs ...accounts.Address) map[accounts.Address]struct{} {
+		m := map[accounts.Address]struct{}{}
+		for _, addr := range addrs {
+			m[addr] = struct{}{}
+		}
+		return m
+	}
+
+	evm.RecordTraceAddresses()
+	evm.TraceFrame(a, b)
+	evm.TraceFrame(b, a)
+	evm.TraceFrame(a, b)
+	evm.TraceFrame(c, a)
+	evm.TraceFrame(b, c)
+	froms, tos := evm.TakeTraceAddresses()
+	require.Equal(t, set(a, b, c), froms)
+	require.Equal(t, set(a, b, c), tos)
+
+	evm.RecordTraceAddresses()
+	evm.TraceFrame(c, a)
+	froms, tos = evm.TakeTraceAddresses()
+	require.Equal(t, set(c), froms)
+	require.Equal(t, set(a), tos)
+}
+
+func TestRecordTraceAddressesAllocatesOnlyTheSets(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.RecordTraceAddresses()
+	evm.TakeTraceAddresses()
+	allocs := testing.AllocsPerRun(100, func() {
+		evm.RecordTraceAddresses()
+		evm.TakeTraceAddresses()
+	})
+	require.Equal(t, 2.0, allocs, "a transaction allocates the two sets and nothing else")
+}
+
 func TestCreate2JumpdestCache(t *testing.T) {
 	original := []byte{byte(PUSH1), 3, byte(JUMP), byte(JUMPDEST), byte(STOP)}
 	replacement := []byte{byte(PUSH1), 4, byte(JUMP), byte(STOP), byte(JUMPDEST), byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}

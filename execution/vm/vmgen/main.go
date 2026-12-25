@@ -54,7 +54,8 @@ type fastOp struct {
 	dynamicGas string // the jump-table gas func of a memory op
 	allocated  string // a memory op's condition that memory need not grow
 	grow       string // a memory op's call that grows memory when the gas covers it, run when allocated fails
-	copyLen    string // the stack item a copy charges params.CopyGas per word of
+	copyLen    string // the stack item a copy charges wordGas per word of
+	wordGas    string // gas per word of copyLen
 	jump       bool   // a taken jump also charges the JUMPDEST it lands on and steps over it
 	fork       bool   // the op is not in every fork, so the case checks that jt has it
 	index      string // for a DUP or SWAP that shares its case with its neighbours: the op's distance from DUP1 or SWAP1
@@ -87,7 +88,7 @@ func fastOps() []fastOp {
 		// PUSH0 (from Shanghai on) is one of the most frequent ops in compiled contracts.
 		{name: "PUSH0", execute: "opPush0", gas: "GasQuickStep", push: 1, fork: true},
 		// MCOPY is in the jump table only from Cancun on.
-		{name: "MCOPY", execute: "opMcopy", gas: "GasFastestStep", pop: 3, memorySize: "memoryMcopy", dynamicGas: "gasMcopy", allocated: "jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2))", copyLen: "stack.back(2)"},
+		{name: "MCOPY", execute: "opMcopy", gas: "GasFastestStep", pop: 3, memorySize: "memoryMcopy", dynamicGas: "gasMcopy", allocated: "jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2))", copyLen: "stack.back(2)", wordGas: "params.CopyGas"},
 	}
 	for n := 3; n <= 32; n++ {
 		ops = append(ops, op(fmt.Sprintf("PUSH%d", n), "", "GasFastestStep", 0, 1))
@@ -150,6 +151,8 @@ func coldOps() []fastOp {
 		copyOp("CALLDATACOPY", "opCallDataCopy", "memoryCallDataCopy", "gasCallDataCopy"),
 		copyOp("CODECOPY", "opCodeCopy", "memoryCodeCopy", "gasCodeCopy"),
 		copyOp("RETURNDATACOPY", "opReturnDataCopy", "memoryReturnDataCopy", "gasReturnDataCopy"),
+		// KECCAK256 of allocated memory, or of zero bytes at any offset.
+		{name: "KECCAK256", execute: "opKeccak256", gas: "params.Keccak256Gas", pop: 2, push: 1, memorySize: "memoryKeccak256", dynamicGas: "gasKeccak256", allocated: "callContext.Memory.allocatedWrite(stack.peek(), stack.back(1))", copyLen: "stack.back(1)", wordGas: "params.Keccak256WordGas"},
 		forked(alu("BLOBHASH", "opBlobHash", 1)),
 		forked(fastOp{name: "CLZ", execute: "opCLZ", gas: "GasFastStep", pop: 1, push: 1}),
 		forked(fastOp{name: "DUPN", execute: "opDupN", gas: "GasFastestStep", push: 1}),
@@ -169,12 +172,12 @@ const (
 
 // copyOp is a copy into memory from outside it, which writes length bytes at the stack top.
 func copyOp(name, execute, memorySize, dynamicGas string) fastOp {
-	allocated := "callContext.Memory.allocatedCopy(stack.peek(), stack.peek(), stack.back(2))"
+	allocated := "callContext.Memory.allocatedWrite(stack.peek(), stack.back(2))"
 	if name == "RETURNDATACOPY" {
 		// RETURNDATACOPY is in the jump table only from Byzantium on.
 		allocated = "jt[RETURNDATACOPY].memorySize != nil && " + allocated
 	}
-	return fastOp{name: name, execute: execute, gas: "GasFastestStep", pop: 3, memorySize: memorySize, dynamicGas: dynamicGas, allocated: allocated, copyLen: "stack.back(2)"}
+	return fastOp{name: name, execute: execute, gas: "GasFastestStep", pop: 3, memorySize: memorySize, dynamicGas: dynamicGas, allocated: allocated, copyLen: "stack.back(2)", wordGas: "params.CopyGas"}
 }
 
 const switchHere = "// execution/vm/vmgen inserts the fastOps switch here.\n"
@@ -435,7 +438,10 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 		}
 		gas := o.gas
 		if o.copyLen != "" {
-			gas += " + params.CopyGas*ToWordSize(" + o.copyLen + ".Uint64())"
+			if o.wordGas == "" {
+				log.Fatalf("%s: copyLen needs wordGas", o.name)
+			}
+			gas += " + " + o.wordGas + "*ToWordSize(" + o.copyLen + ".Uint64())"
 		}
 		cond = append(cond, "gasLeft >= "+gas)
 		body := inlineBody(srcs, *o)

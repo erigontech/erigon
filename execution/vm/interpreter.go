@@ -235,7 +235,7 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 	}
 
 	if o := evm.outputs; o != nil && cap(o.lent) > cap(ctx.Memory.store) {
-		ctx.Memory.store, o.lent = o.lent, nil
+		ctx.Memory.store, ctx.Memory.zeroed, o.lent = o.lent, 0, nil
 	}
 	if evm.frameStacks == nil {
 		evm.frameStacks = frameStacksPool.Get().(*frameStacks)
