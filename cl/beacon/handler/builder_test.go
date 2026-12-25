@@ -60,7 +60,10 @@ func TestPostBuilderRegisterValidatorForwardsRegistrations(t *testing.T) {
 	client.EXPECT().RegisterValidator(gomock.Any(), []*cltypes.ValidatorRegistration{registration}).Return(nil)
 	handler := &ApiHandler{builderClient: client, logger: log.Root()}
 
-	require.NoError(t, postRegisterValidator(t, handler, []*cltypes.ValidatorRegistration{registration}))
+	body, err := json.Marshal([]*cltypes.ValidatorRegistration{registration})
+	require.NoError(t, err)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/validator/register_validator", bytes.NewReader(body))
+	requireEmptyOK(t, handler.PostEthV1BuilderRegisterValidator, req)
 }
 
 func TestPostBuilderRegisterValidatorRejectsMissingFields(t *testing.T) {
