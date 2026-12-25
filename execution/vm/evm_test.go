@@ -627,6 +627,7 @@ func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	// distinguishes parking from a pool round-trip.
 	require.Contains(t, parked, nested[0], "the returned nested context parks on the EVM")
 	require.Nil(t, evm.spareFrame, "the outermost frame returns the spare context to the pool")
+	require.Nil(t, evm.frameStacks, "the outermost frame returns the operand stacks to the pool")
 }
 
 func TestOutermostFrameDropsLentOutput(t *testing.T) {

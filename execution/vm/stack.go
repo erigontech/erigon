@@ -20,6 +20,8 @@
 package vm
 
 import (
+	"sync"
+
 	"github.com/holiman/uint256"
 )
 
@@ -39,7 +41,7 @@ const stackLimit = 1024
 // Helpers return pointers into data so ops mutate slots in place; position
 // arguments are depths below the top, with depth 0 the top item.
 type Stack struct {
-	data [stackLimit]uint256.Int
+	data *[stackLimit]uint256.Int
 	top  int
 }
 
@@ -182,4 +184,48 @@ func (st *Stack) Reset() {
 
 func (st *Stack) len() int {
 	return st.top
+}
+
+// frameStacks holds the operand stacks of an EVM's active frames. A frame is suspended
+// while its callee runs, so the callee's stack starts right above the caller's top and
+// memory grows with the items the frames hold, not with the call depth.
+type frameStacks struct {
+	chunks []*stackChunk
+	spans  []stackSpan
+}
+
+const stackChunkLen = 2 * stackLimit
+
+type stackChunk [stackChunkLen]uint256.Int
+
+type stackSpan struct {
+	chunk, base int
+	stack       *Stack
+}
+
+var frameStacksPool = sync.Pool{New: func() any { return new(frameStacks) }}
+
+func (f *frameStacks) push(st *Stack) {
+	chunk, base := 0, 0
+	if n := len(f.spans); n > 0 {
+		caller := f.spans[n-1]
+		chunk, base = caller.chunk, caller.base+caller.stack.top
+		if base+stackLimit > stackChunkLen {
+			chunk, base = chunk+1, 0
+		}
+	}
+	if chunk == len(f.chunks) {
+		f.chunks = append(f.chunks, new(stackChunk))
+	}
+	st.data = (*[stackLimit]uint256.Int)(f.chunks[chunk][base:])
+	f.spans = append(f.spans, stackSpan{chunk: chunk, base: base, stack: st})
+}
+
+// pop releases the newest frame's stack and reports whether no frame is left.
+func (f *frameStacks) pop() bool {
+	n := len(f.spans) - 1
+	f.spans[n].stack.data = nil
+	f.spans[n] = stackSpan{}
+	f.spans = f.spans[:n]
+	return n == 0
 }
