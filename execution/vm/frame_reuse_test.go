@@ -39,7 +39,7 @@ func TestSpareFrameReusesAnalysisOnlyForSameCodeHash(t *testing.T) {
 func TestSpareFrameDropsAnalysisOnCodeHashMismatch(t *testing.T) {
 	code := accounts.NewCode([]byte{byte(STOP), byte(JUMPDEST)})
 	key := code.Hash.Value()
-	jumpDestCache.Delete(key[:])
+	jumpDestCache.Put(key[:], bitvec{}, 0) // a marker from an earlier miss makes this miss check the code against its hash
 	t.Cleanup(func() { jumpDestCache.Delete(key[:]) })
 
 	evm := &EVM{depth: 2}
