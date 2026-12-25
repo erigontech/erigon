@@ -231,8 +231,6 @@ func TestBucketStorePruneBelowKeepsABucketItCannotList(t *testing.T) {
 	require.Equal(t, []string{"0"}, rootEntryNames(t, mem), "an unlisted bucket's roots would leak with it")
 }
 
-// interleavingOpenFs runs during before the first Open of name returns, so a test can slip a
-// second pruneBelow between the first one's listing and its open of the bucket.
 type interleavingOpenFs struct {
 	afero.Fs
 	name   string

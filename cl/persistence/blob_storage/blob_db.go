@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -177,6 +178,9 @@ func (bs *BlobStore) KeepHistory(ctx context.Context, floor, window uint64) (uin
 			return err
 		}
 		if len(stored) > 0 {
+			if len(stored) != 8 {
+				return fmt.Errorf("incorrect length of caplin blobs history end: %d", len(stored))
+			}
 			end = binary.BigEndian.Uint64(stored)
 			return nil
 		}

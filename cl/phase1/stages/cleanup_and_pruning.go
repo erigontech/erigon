@@ -5,6 +5,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -20,15 +21,16 @@ func blockPruneSlot(tx kv.Tx, beaconCfg *clparams.BeaconChainConfig, headSlot ui
 	return min(beaconCfg.BlockServeRangeStartSlot(headSlot), finalizedEpochStart), nil
 }
 
+func ForgetBlobHistoryIfKeepingAll(ctx context.Context, caplin clparams.CaplinConfig, blobStore blob_storage.BlobStorage) error {
+	if !caplin.BlobPruningDisabled && !caplin.ArchiveBlobs {
+		return nil
+	}
+	return blobStore.ForgetHistory(ctx)
+}
+
 func pruneBlobSidecars(ctx context.Context, logger log.Logger, cfg *Cfg, floor uint64) error {
-	switch {
-	case cfg.caplinConfig.BlobPruningDisabled || cfg.caplinConfig.ArchiveBlobs:
-		if err := cfg.blobStore.ForgetHistory(ctx); err != nil {
-			return err
-		}
-	case floor > 0:
-		window := cfg.beaconCfg.MinEpochsForBlobSidecarsRequests * cfg.beaconCfg.SlotsPerEpoch
-		end, err := cfg.blobStore.KeepHistory(ctx, floor, window)
+	if floor > 0 && !cfg.caplinConfig.ArchiveBlobs {
+		end, err := cfg.blobStore.KeepHistory(ctx, floor, cfg.beaconCfg.MinSlotsForBlobsSidecarsRequest())
 		if err != nil {
 			return err
 		}

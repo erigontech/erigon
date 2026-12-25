@@ -313,6 +313,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		<-ctx.Done()
 		closeDBs()
 	}(ctx)
+	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
+		return fmt.Errorf("forget blob history: %w", err)
+	}
 
 	// Write the genesis beacon block to the index DB before the sentinel and fork
 	// choice are created. This ensures the genesis block is available when peers

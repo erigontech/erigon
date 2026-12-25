@@ -64,9 +64,7 @@ type bucketStore struct {
 	pruneMutex sync.RWMutex
 	// pruneFloor changes only under pruneMutex; it is atomic so readers that must not queue
 	// behind a pending prune can still load it.
-	pruneFloor atomic.Uint64
-	// bucketLocks order a write into a bucket against pruneBelow removing that bucket. The
-	// slot stripe locks cannot: one bucket spans subdivisionSlot slots.
+	pruneFloor  atomic.Uint64
 	bucketLocks []sync.RWMutex
 	// dropRows, when set, deletes the index rows of a bucket's roots before the bucket is removed.
 	dropRows func(roots []common.Hash) error
@@ -325,7 +323,6 @@ func (b *bucketStore) removeBucket(bucket uint64, name string) error {
 	if b.dropRows != nil {
 		roots, err := b.bucketRoots(name)
 		if errors.Is(err, os.ErrNotExist) {
-			// An overlapping pruneBelow removed it first.
 			return nil
 		}
 		if err != nil {

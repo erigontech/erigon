@@ -114,7 +114,6 @@ func TestCleanupAndPruningKeepsEveryBlobUnderArchiveFlags(t *testing.T) {
 			beaconCfg.DenebForkEpoch = 0
 
 			clock.EXPECT().GetCurrentSlot().Return(uint64(200_000))
-			blobStore.EXPECT().ForgetHistory(gomock.Any()).Return(nil)
 			// A zero floor is what makes PruneBelow a no-op; any other value deletes the
 			// archive these flags exist to keep.
 			blobStore.EXPECT().PruneBelow(uint64(0)).Return(nil)
@@ -156,7 +155,6 @@ func TestCleanupAndPruningBoundedBlobArchiveKeepsFromSlotAndServingWindow(t *tes
 			clock := eth_clock.NewMockEthereumClock(ctrl)
 
 			clock.EXPECT().GetCurrentSlot().Return(currentSlot)
-			blobStore.EXPECT().ForgetHistory(gomock.Any()).Return(nil)
 			blobStore.EXPECT().PruneBelow(test.wantFloor).Return(nil)
 			peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
 
@@ -461,6 +459,12 @@ func TestCleanupAndPruningKeepsBlobFoldersJoinedToHistory(t *testing.T) {
 			folders: []uint64{5, 6, 7},
 			want:    []uint64{5, 6, 7},
 		},
+		{
+			name:    "folders within one window of the floor are not history",
+			head:    100_000,
+			folders: []uint64{6, 7, 8, 9},
+			want:    []uint64{8, 9},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
@@ -529,11 +533,38 @@ func TestCleanupAndPruningDecidesBlobHistoryAgainAfterARunThatKeptOldBlobs(t *te
 			writeBlobFolders(t, blob_storage.NewBlobStore(db, fs), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
 			runNodeWithTwoFolderBlobWindow(t, db, fs, 100_000)
 
-			cfg := newBlobPruningCfg(t, test.caplin, blob_storage.NewBlobStore(db, fs), 130_000)
+			keepAll := blob_storage.NewBlobStore(db, fs)
+			require.NoError(t, ForgetBlobHistoryIfKeepingAll(t.Context(), test.caplin, keepAll))
+			cfg := newBlobPruningCfg(t, test.caplin, keepAll, 130_000)
 			require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
 
 			runNodeWithTwoFolderBlobWindow(t, db, fs, 140_000)
 			require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, blobFolders(t, fs))
+		})
+	}
+}
+
+func TestForgetBlobHistoryCoversARunThatStopsBeforeItsFirstCleanup(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		caplin clparams.CaplinConfig
+		want   []uint64
+	}{
+		{name: "blobs-archive", caplin: clparams.CaplinConfig{ArchiveBlobs: true}, want: []uint64{9, 10, 11, 12, 13, 14, 15}},
+		{name: "blobs-no-pruning", caplin: clparams.CaplinConfig{BlobPruningDisabled: true}, want: []uint64{9, 10, 11, 12, 13, 14, 15}},
+		{name: "default", want: []uint64{13, 14, 15}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			fs := afero.NewMemMapFs()
+			runNodeWithTwoFolderBlobWindow(t, db, fs, 100_000)
+
+			stoppedEarly := blob_storage.NewBlobStore(db, fs)
+			require.NoError(t, ForgetBlobHistoryIfKeepingAll(t.Context(), test.caplin, stoppedEarly))
+			writeBlobFolders(t, stoppedEarly, 9, 10, 11, 12, 13, 14, 15)
+
+			runNodeWithTwoFolderBlobWindow(t, db, fs, 150_000)
+			require.Equal(t, test.want, blobFolders(t, fs))
 		})
 	}
 }
