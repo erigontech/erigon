@@ -17,12 +17,6 @@ func runSuiteTest(t *testing.T) ([]byte, error) {
 }
 
 func TestRunCasesReadsFixture(t *testing.T) {
-	if os.Getenv("ERIGON_SPECTEST_CHILD") != t.Name() {
-		output, err := runSuiteTest(t)
-		require.NoError(t, err, "%s", output)
-		return
-	}
-
 	root := fstest.MapFS{
 		"mainnet/gloas/fork/fork/pyspec_tests/case/meta.yaml": {Data: []byte("value: 42")},
 	}
