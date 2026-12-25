@@ -121,6 +121,7 @@ func processRewardsAndPenaltiesIzar(s abstract.BeaconState, eligibleValidators [
 	rewardDenominator := (previousAtteBalance / beaconConfig.EffectiveBalanceIncrement) * beaconConfig.WeightDenominator
 	inactivityLeaking := state.InactivityLeaking(s)
 	targetFlag := int(beaconConfig.TimelyTargetFlagIndex)
+	baseRewardPerIncrement := s.BaseRewardPerIncrement()
 	balances := make([]uint64, len(eligibleValidators))
 
 	if err := threading.ParallellForLoop(runtime.NumCPU(), 0, len(eligibleValidators), func(i int) error {
@@ -129,10 +130,7 @@ func processRewardsAndPenaltiesIzar(s abstract.BeaconState, eligibleValidators [
 		if err != nil {
 			return err
 		}
-		baseReward, err := s.BaseReward(index)
-		if err != nil {
-			return err
-		}
+		baseReward := (v.EffectiveBalance() / beaconConfig.EffectiveBalanceIncrement) * baseRewardPerIncrement
 		balance, err := s.ValidatorBalance(int(index))
 		if err != nil {
 			return err

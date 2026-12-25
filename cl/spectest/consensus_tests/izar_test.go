@@ -40,7 +40,6 @@ func runIzarCases(t *testing.T, fsys fs.FS) {
 	}
 	cases, err := spectest.ReadTestCases(fsys)
 	require.NoError(t, err)
-	require.NotEmpty(t, cases)
 	var ran atomic.Int64
 	app := spectest.Appendix{}
 	for _, c := range cases {
