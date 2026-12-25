@@ -80,8 +80,6 @@ func mustHex(t *testing.T, s string) []byte {
 	return b
 }
 
-// The SSZ values and roots come from pyspec. The fork case is a Heze state and the state that pyspec
-// upgrade_to_izar makes from it.
 func TestIzarFixtureTree(t *testing.T) {
 	dir := t.TempDir()
 	write := func(caseDir, name string, data []byte) {
@@ -93,6 +91,8 @@ func TestIzarFixtureTree(t *testing.T) {
 	write("fork/fork/pyspec_tests/upgrade_to_izar", "post.ssz_snappy", utils.CompressSnappy(readGzip(t, "testdata/izar_upgrade_post.ssz.gz")))
 	for _, c := range []struct{ handler, ssz, root string }{
 		{"Validator", "44adb9d2718fe2a6bde9a6ff1304ff0238e2ea7384366d8c5aad677416275699a7f25a21bf3d358d5060db8d21e4aca60fc224adf6ff1244fb89e5f77f77fecde7dbd408b78da0f1ae98861352b16a24b1e59ee2cfe36f185e26e5c4b408b17e0a49130f5deade7877a07c439acfee2bbafcc8ccc600bbc1a9c1423470e0e1a159c4b827467f5dad5e56f9376d6d001f5d43b48aedcc", "0x4598c4bc9b579b268984b16c656a79a98929b94679afc0a831a6d8c8b09c7896"},
+		{"AttestingSet", "0a00000000000000180000001800000001000000000000000700000000000000", "0x31b39961ca6c759baf6c89d76c93040567b5d0ee2615b7cb23ff996e7cbaccaf"},
+		{"AttestingSetIndices", "0700000000000000", "0x348f4883d325ab1fa967f4d24a60d7706ee2cb16e269afd2fbd38bee968e15f2"},
 	} {
 		caseDir := filepath.Join("ssz_static", c.handler, "ssz_random", "case_0")
 		write(caseDir, "serialized.ssz_snappy", utils.CompressSnappy(mustHex(t, c.ssz)))

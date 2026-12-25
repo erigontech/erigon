@@ -56,7 +56,8 @@ func init() {
 		With("historical_summaries_update", historicalSummariesUpdateTest).
 		With("builder_pending_payments", builderPendingPaymentsTest).
 		With("pending_deposits_churn", pendingDepositTest).
-		With("ptc_window", ptcWindowTest)
+		With("ptc_window", ptcWindowTest).
+		With("attesting_set_update", attestingSetUpdateTest)
 	TestFormats.Add("finality").
 		With("finality", FinalityFinality)
 	TestFormats.Add("fork_choice").
@@ -328,6 +329,8 @@ func addSszTests() {
 		With("AttestingIndices", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) progressiveUint64List {
 			return progressiveUint64List{cltypes.NewIndexedAttestationWithConfig(clparams.GloasVersion, cfg).AttestingIndices}
 		})).
+		With("AttestingSet", sszStaticTestByEmptyObject(&solid.AttestingSet{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
+		With("AttestingSetIndices", sszStaticTestByEmptyObject(&solid.AttestingSetIndices{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
 		With("BLSToExecutionChanges", gloasListSSZStatic(func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*cltypes.SignedBLSToExecutionChange] {
 			return gloasBody(cfg).ExecutionChanges
 		})).

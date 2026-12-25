@@ -128,3 +128,5 @@ var builderPendingPaymentsTest = NewEpochProcessing(func(s abstract.BeaconState)
 })
 
 var ptcWindowTest = NewEpochProcessing(statechange.ProcessPtcWindow)
+
+var attestingSetUpdateTest = NewEpochProcessing(statechange.ProcessAttestingSetUpdate)
