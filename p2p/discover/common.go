@@ -21,6 +21,7 @@ package discover
 
 import (
 	"container/list"
+	"context"
 	"crypto/ecdsa"
 	crand "crypto/rand"
 	"encoding/binary"
@@ -69,6 +70,7 @@ type Config struct {
 	Log          log.Logger         // if set, log messages go here
 	ValidSchemes enr.IdentityScheme // allowed identity schemes
 	Clock        mclock.Clock
+	lookupIP     func(ctx context.Context, network, host string) ([]netip.Addr, error)
 }
 
 func (cfg Config) withDefaults() Config {
@@ -92,6 +94,9 @@ func (cfg Config) withDefaults() Config {
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = mclock.System{}
+	}
+	if cfg.lookupIP == nil {
+		cfg.lookupIP = net.DefaultResolver.LookupNetIP
 	}
 	return cfg
 }

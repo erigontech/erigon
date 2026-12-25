@@ -38,7 +38,10 @@ on:
     - cron: '0 2 * * *'   # Run daily at 02:00 UTC
 
 concurrency:
-  group: rpc-performance-latest-${{ github.ref }}
+  # Shared with qa-rpc-integration-tests-latest.yml, one run at a time on all branches: both need
+  # several rpc-latest-* runners, and two runs that hold some of them each wait for the other.
+  group: rpc-latest-runners
+  queue: max
   cancel-in-progress: false
 
 env:

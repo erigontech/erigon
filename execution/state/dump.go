@@ -150,7 +150,7 @@ func (d *Dumper) DumpToCollector(ctx context.Context, c DumpCollector, excludeCo
 			return nil, fmt.Errorf("decoding %x for %x: %w", v, k, e)
 		}
 		account := DumpAccount{
-			Balance:  acc.Balance.ToBig().String(),
+			Balance:  acc.Balance.Dec(),
 			Nonce:    acc.Nonce,
 			Root:     hexutil.Bytes(emptyHash[:]), // We cannot provide historical storage hash
 			CodeHash: hexutil.Bytes(empty.CodeHash[:]),
