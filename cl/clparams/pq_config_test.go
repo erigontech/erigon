@@ -132,15 +132,16 @@ func TestCustomConfigIzarCommitteeSize(t *testing.T) {
 func TestCustomConfigAttestingSetLimit(t *testing.T) {
 	const izarAtGenesis = allForksBeforeIzarAtGenesis + "IZAR_FORK_EPOCH: 0\n"
 	for _, test := range []struct{ name, config, wantErr string }{
-		{name: "sum at the limit", config: izarAtGenesis + "ATTESTING_SET_LIMIT: 8192\n"},
-		{name: "sum above a lowered limit", config: izarAtGenesis + "ATTESTING_SET_LIMIT: 8191\n", wantErr: "CORE_SIZE 7168 plus ORBIT_SIZE 1024 exceeds ATTESTING_SET_LIMIT 8191"},
+		{name: "sum at the limit", config: izarAtGenesis + "CORE_SIZE: 15360\n"},
+		{name: "sum above the limit", config: izarAtGenesis + "CORE_SIZE: 15361\n", wantErr: "CORE_SIZE 15361 plus ORBIT_SIZE 1024 exceeds ATTESTING_SET_LIMIT 16384"},
 		{name: "core above the limit", config: izarAtGenesis + "CORE_SIZE: 16385\n", wantErr: "CORE_SIZE 16385 plus ORBIT_SIZE 1024 exceeds ATTESTING_SET_LIMIT 16384"},
 		{name: "orbit above the limit", config: izarAtGenesis + "ORBIT_SIZE: 16385\n", wantErr: "CORE_SIZE 7168 plus ORBIT_SIZE 16385 exceeds ATTESTING_SET_LIMIT 16384"},
 		{name: "sum wraps uint64", config: izarAtGenesis + "CORE_SIZE: 2\nORBIT_SIZE: 18446744073709551615\n", wantErr: "CORE_SIZE 2 plus ORBIT_SIZE 18446744073709551615 exceeds ATTESTING_SET_LIMIT 16384"},
-		{name: "limit above int", config: izarAtGenesis + "ATTESTING_SET_LIMIT: 18446744073709551615\nCORE_SIZE: 9223372036854775808\n", wantErr: "ATTESTING_SET_LIMIT exceeds supported limit: 18446744073709551615 > 9223372036854775807"},
+		{name: "another limit", config: izarAtGenesis + "ATTESTING_SET_LIMIT: 8192\n", wantErr: "ATTESTING_SET_LIMIT is 8192, only 16384 is supported"},
 		{name: "no epochs", config: izarAtGenesis + "ATTESTING_SET_EPOCHS: 0\n", wantErr: "ATTESTING_SET_EPOCHS is 0, only 3 is supported"},
 		{name: "minimal defaults", config: "PRESET_BASE: minimal\n" + izarAtGenesis},
 		{name: "izar unscheduled", config: allForksBeforeIzarAtGenesis + "ATTESTING_SET_EPOCHS: 18446744073709551615\n", wantErr: "ATTESTING_SET_EPOCHS is 18446744073709551615, only 3 is supported"},
+		{name: "izar unscheduled, core above the limit", config: allForksBeforeIzarAtGenesis + "CORE_SIZE: 16385\n", wantErr: "CORE_SIZE 16385 plus ORBIT_SIZE 1024 exceeds ATTESTING_SET_LIMIT 16384"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := loadConfigString(t, test.config)
