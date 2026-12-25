@@ -1688,13 +1688,11 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		}
 		return genesisRoots{}, nil
 	})
-	loadGenesisTime := func() (*uint64, error) {
-		roots, err := loadGenesisRoots()
-		return roots.time, err
-	}
-
 	loadCaplinFloors := sync.OnceValues(func() (caplinIntegrityFloors, error) {
-		return readCaplinIntegrityFloors(ctx, res.CaplinIndexDB, res.BeaconConfig, loadGenesisTime, blobsFromSlot, logger)
+		return readCaplinIntegrityFloors(ctx, res.CaplinIndexDB, res.BeaconConfig, func() (*uint64, error) {
+			roots, err := loadGenesisRoots()
+			return roots.time, err
+		}, blobsFromSlot, logger)
 	})
 
 	runCheck := func(ctx context.Context, chk integrity.Check) error {

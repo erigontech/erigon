@@ -30,28 +30,28 @@ func TestCaplinFloorsAt(t *testing.T) {
 	}{
 		{
 			name: "window",
-			want: caplinIntegrityFloors{currentSlot - blockWindow, false, currentSlot - blobWindow, false},
+			want: caplinIntegrityFloors{blocks: currentSlot - blockWindow, blobs: currentSlot - blobWindow},
 		},
 		{
 			name:      "sidecar distance",
 			retention: clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: distance}},
-			want:      caplinIntegrityFloors{0, false, currentSlot - distance, false},
+			want:      caplinIntegrityFloors{blobs: currentSlot - distance},
 		},
 		{
 			name:      "bounded archive",
 			retention: clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: archiveFrom}},
-			want:      caplinIntegrityFloors{0, false, archiveFrom, true},
+			want:      caplinIntegrityFloors{blobs: archiveFrom, blobArchive: true},
 		},
 		{
 			name:      "keep-all",
 			retention: keepAll,
-			want:      caplinIntegrityFloors{0, true, 0, true},
+			want:      caplinIntegrityFloors{statesFromZero: true, blobArchive: true},
 		},
 		{
 			name:          "keep-all with chain DB floor",
 			retention:     keepAll,
 			blobsFromSlot: archiveFrom,
-			want:          caplinIntegrityFloors{0, true, archiveFrom, true},
+			want:          caplinIntegrityFloors{statesFromZero: true, blobs: archiveFrom, blobArchive: true},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
