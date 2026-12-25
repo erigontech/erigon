@@ -349,7 +349,7 @@ func TruncateCanonicalChain(tx kv.RwTx, slot uint64) error {
 
 func DeleteCanonicalRootsAboveParent(tx kv.RwTx, parentRoot common.Hash, slot uint64) error {
 	parentSlot, err := ReadBlockSlotByBlockRoot(tx, parentRoot)
-	if err != nil || parentSlot == nil || *parentSlot == 0 {
+	if err != nil || parentSlot == nil {
 		return err
 	}
 	for i := *parentSlot + 1; i < slot; i++ {
