@@ -210,10 +210,8 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 			if _, err := w.Write(encoded); err != nil {
 				log.Debug("beaconapi failed to write ssz response", "err", err)
 			}
-		case responseEncodingEventStream:
-			return
 		default:
-			NewEndpointError(http.StatusNotAcceptable, errors.New("content type must include application/json, application/octet-stream, or text/event-stream, got "+contentType)).WriteTo(w)
+			NewEndpointError(http.StatusNotAcceptable, errors.New("content type must include application/json or application/octet-stream, got "+contentType)).WriteTo(w)
 		}
 	}
 }
@@ -280,7 +278,6 @@ const (
 	responseEncodingUnsupported responseEncoding = iota
 	responseEncodingJSON
 	responseEncodingSSZ
-	responseEncodingEventStream
 )
 
 func responseEncodingForAccept(accept string, sszSupported bool) responseEncoding {
@@ -292,7 +289,6 @@ func responseEncodingForAccept(accept string, sszSupported bool) responseEncodin
 	htmlQ, htmlOK := acceptQuality(accept, "text/html")
 	anyQ, anyOK := acceptQuality(accept, "*/*")
 	sszQ, sszOK := acceptQuality(accept, "application/octet-stream")
-	eventQ, eventOK := acceptQuality(accept, "text/event-stream")
 
 	hasExplicitJSON := (jsonOK && jsonQ > 0) || (htmlOK && htmlQ > 0)
 	explicitJSONQ := max(jsonQ, htmlQ)
@@ -309,15 +305,11 @@ func responseEncodingForAccept(accept string, sszSupported bool) responseEncodin
 		}
 	}
 	hasJSONAlternative := hasExplicitJSON || (anyOK && anyQ > 0)
-	hasEventStreamAlternative := eventOK && eventQ > 0
-	if !sszSupported && sszOK && sszQ > 0 && !hasJSONAlternative && !hasEventStreamAlternative {
+	if !sszSupported && sszOK && sszQ > 0 && !hasJSONAlternative {
 		return responseEncodingSSZ
 	}
 	if hasJSONAlternative {
 		return responseEncodingJSON
-	}
-	if hasEventStreamAlternative {
-		return responseEncodingEventStream
 	}
 	return responseEncodingUnsupported
 }

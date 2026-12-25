@@ -579,11 +579,13 @@ func TestHandleEndpoint_JSONEdgePaths(t *testing.T) {
 		h := HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*BeaconResponse, error) {
 			return NewBeaconResponse("ok"), nil
 		})
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
-		req.Header.Set("Accept", "text/plain")
-		rr := httptest.NewRecorder()
-		h(rr, req)
+		for _, accept := range []string{"text/plain", "text/event-stream"} {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
+			req.Header.Set("Accept", accept)
+			rr := httptest.NewRecorder()
+			h(rr, req)
 
-		require.Equal(t, http.StatusNotAcceptable, rr.Code)
+			require.Equal(t, http.StatusNotAcceptable, rr.Code, accept)
+		}
 	})
 }

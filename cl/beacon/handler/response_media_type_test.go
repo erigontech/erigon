@@ -66,6 +66,7 @@ func TestGetLightClientUpdatesMediaType(t *testing.T) {
 			{"application/octet-stream", http.StatusBadRequest},
 			{"application/json;q=0", http.StatusNotAcceptable},
 			{"text/csv", http.StatusNotAcceptable},
+			{"text/event-stream", http.StatusNotAcceptable},
 		} {
 			t.Run(state.name+"/"+c.accept, func(t *testing.T) {
 				setDutiesClockEpoch(handler, state.epoch)
