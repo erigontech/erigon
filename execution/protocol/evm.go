@@ -150,7 +150,6 @@ func GetHashFn(ref *types.Header, getHeader func(hash common.Hash, number uint64
 		if hashLookupCache == nil {
 			// lru.New only returns err on -ve size
 			hashLookupCache, _ = lru.New[uint64, common.Hash](8192)
-			hashLookupCache.Add(refNumber, refHash)
 		} else if hash, ok := hashLookupCache.Get(n); ok {
 			//fmt.Println("GH-CA", n, hash)
 			return hash, nil
