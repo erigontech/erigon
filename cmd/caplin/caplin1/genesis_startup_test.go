@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/devgenesis"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils"
@@ -169,6 +170,16 @@ func TestIzarGenesisStartup(t *testing.T) {
 			require.Equal(t, stopped, startFromGenesis(t, dir, config, genesis))
 			require.Equal(t, genesis, storedGenesis(t, dir))
 		}
+		supplied, err := loadGenesisStateFromSSZ(genesis, &beaconConfig)
+		require.NoError(t, err)
+		suppliedRoot, err := supplied.HashSSZ()
+		require.NoError(t, err)
+		stored, err := genesisdb.NewGenesisDB(&beaconConfig, filepath.Dir(storedGenesisPath(dir))).ReadGenesisState()
+		require.NoError(t, err)
+		require.Equal(t, supplied.Version(), stored.Version())
+		storedRoot, err := stored.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, suppliedRoot, storedRoot)
 		withLaterBlobFork := config + "BLOB_SCHEDULE:\n  - EPOCH: 4\n    MAX_BLOBS_PER_BLOCK: 12\n"
 		require.Equal(t, stopped, startFromGenesis(t, dir, withLaterBlobFork, genesis))
 	})
@@ -206,6 +217,8 @@ func TestIzarGenesisStartup(t *testing.T) {
 		for _, other := range [][]byte{otherTime, otherValidators} {
 			got := startFromGenesis(t, dir, config, other)
 			require.Contains(t, got, "differs from the one stored")
+			require.Contains(t, got, "Erigon version")
+			require.Contains(t, got, "new data directory")
 			require.Contains(t, got, filepath.Dir(storedGenesisPath(dir)))
 			require.Equal(t, genesis, storedGenesis(t, dir))
 			require.Equal(t, []string{"genesis_state.ssz_snappy"}, datadirFiles(t, dir))
@@ -223,6 +236,9 @@ func TestIzarGenesisStartup(t *testing.T) {
 		require.Equal(t, corrupt, kept)
 		require.Contains(t, got, "snappy: corrupt input")
 		require.Contains(t, got, "initialize the genesis state in "+filepath.Dir(storedGenesisPath(dir))+": ")
+		require.Contains(t, got, "delete it and start again")
+		_, err = genesisdb.NewGenesisDB(&beaconConfig, filepath.Dir(storedGenesisPath(dir))).ReadGenesisState()
+		require.ErrorContains(t, err, "delete it and start again")
 	})
 
 	t.Run("upgraded from heze", func(t *testing.T) {
@@ -246,10 +262,25 @@ func TestIzarGenesisStartup(t *testing.T) {
 	}
 }
 
+func TestIzarGenesisStateNeedsIzarAtGenesis(t *testing.T) {
+	_, genesis := devGenesis(t, genesisConfig(clparams.IzarVersion), "a")
+	for name, config := range map[string]string{
+		"izar unscheduled": genesisConfig(clparams.HezeVersion),
+		"izar later":       genesisConfig(clparams.HezeVersion) + "IZAR_FORK_EPOCH: 2\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.Contains(t, startFromGenesis(t, dir, config, genesis), "does not have izar at genesis")
+			require.Empty(t, datadirFiles(t, dir))
+		})
+	}
+}
+
 func TestPreIzarGenesisStartupIsUnchanged(t *testing.T) {
 	stopped := stoppedAfterGenesisStorage(t)
 	for name, config := range map[string]string{
 		"fulu":            genesisConfig(clparams.FuluVersion),
+		"heze":            genesisConfig(clparams.HezeVersion),
 		"izar after heze": genesisConfig(clparams.GloasVersion) + "HEZE_FORK_EPOCH: 1\nIZAR_FORK_EPOCH: 2\n",
 	} {
 		t.Run(name, func(t *testing.T) {
