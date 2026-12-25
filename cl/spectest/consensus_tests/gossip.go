@@ -24,7 +24,6 @@ import (
 	"io/fs"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -35,9 +34,9 @@ import (
 	"github.com/erigontech/erigon/cl/spectest/spectest"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 // gossipMeta represents the meta.yaml structure for gossip networking tests.
@@ -464,8 +463,7 @@ func validateAttesterSlashing(
 	currentTimeMS uint64,
 	seenIndices map[uint64]bool,
 ) string {
-	networkConfig, _ := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
-	disparityMS := uint64(time.Duration(networkConfig.MaximumGossipClockDisparity).Milliseconds())
+	disparityMS := uint64(eth_clock.MaximumClockDisparity.Milliseconds())
 	if slot, ok := gossipCurrentSlot(s, currentTimeMS+disparityMS); ok && s.BeaconConfig().AttesterSlashingsDisabled(slot) {
 		return "ignore"
 	}

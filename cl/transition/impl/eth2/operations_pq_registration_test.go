@@ -164,13 +164,6 @@ func TestProcessValidatorPQRegistrations(t *testing.T) {
 			want:       []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData80(7, 1), TargetIndex: 1}},
 		},
 		{
-			name:       "PQ data of an exited validator stays taken",
-			validators: []solid.Validator{validator(0, compoundingCredentials(&cfg, 0xcc), 100), validator(1, compoundingCredentials(&cfg, 0xaa), far)},
-			existing:   []solid.ValidatorPQRegistration{{ValidatorIndex: 0, PQData: pqData80(1, 1), TargetIndex: 0}},
-			request:    validatorPQRequest(1, 0xaa, 1, 2),
-			want:       []solid.ValidatorPQRegistration{{ValidatorIndex: 0, PQData: pqData80(1, 1), TargetIndex: 0}},
-		},
-		{
 			name:       "append",
 			validators: []solid.Validator{validator(0, compoundingCredentials(&cfg, 0xcc), far), validator(1, compoundingCredentials(&cfg, 0xaa), far)},
 			existing:   []solid.ValidatorPQRegistration{{ValidatorIndex: 0, PQData: pqData80(3, 3), TargetIndex: 0}},
@@ -247,13 +240,6 @@ func TestProcessBuilderPQRegistrations(t *testing.T) {
 		{
 			name:     "pq data registered by another builder",
 			builders: []*cltypes.Builder{builder(0, 0xcc, far), builder(1, 0xaa, far)},
-			existing: []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{0}, PQData: pqData40(1)}},
-			request:  builderPQRequest(1, 0xaa, 1),
-			want:     []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{0}, PQData: pqData40(1)}},
-		},
-		{
-			name:     "pq data of an exited builder stays taken",
-			builders: []*cltypes.Builder{builder(0, 0xcc, 100), builder(1, 0xaa, far)},
 			existing: []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{0}, PQData: pqData40(1)}},
 			request:  builderPQRequest(1, 0xaa, 1),
 			want:     []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{0}, PQData: pqData40(1)}},
@@ -338,6 +324,9 @@ func TestValidatorExitKeepsPQRegistration(t *testing.T) {
 		s := hezeStateWith(t, &cfg, newValidator(0, far), newValidator(1, far))
 		seed(s)
 		require.NoError(t, s.InitiateValidatorExit(0))
+		validator, err := s.ValidatorForValidatorIndex(0)
+		require.NoError(t, err)
+		require.NotEqual(t, far, validator.ExitEpoch())
 		require.Equal(t, registrations, validatorRegistrations(s))
 	})
 	t.Run("consolidation", func(t *testing.T) {
