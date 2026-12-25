@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
+	"github.com/erigontech/erigon/common/pool"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
@@ -35,14 +36,17 @@ import (
 // The spool's pages sit in the page cache, which counts toward a container's memory limit and cannot be
 // reclaimed while under writeback, so by default it also stays within a sixty-fourth of the memory: the
 // pages come on top of a heap that may already sit at GOMEMLIMIT. A value that does not parse stops
-// the node at start, as every dbg.EnvDataSize setting does.
-var spoolLimit = int64(dbg.EnvDataSize("RPC_SPOOL_LIMIT", min(1*datasize.GB, datasize.ByteSize(estimate.TotalMemory()/64))))
+// the node at start, as every dbg.EnvDataSize setting does. It is read where a server gets its spool dir,
+// so only a process that serves answers from a spool reads it.
+func spoolLimit() int64 {
+	return int64(dbg.EnvDataSize("RPC_SPOOL_LIMIT", min(1*datasize.GB, datasize.ByteSize(estimate.TotalMemory()/64))))
+}
 
 // answerSpool is where a server's WS and IPC answers that outgrow the stream's buffer wait until they
 // are complete, so the connection is taken only to write them, as an answer built in memory is.
 type answerSpool struct {
 	dir   string       // "" keeps every answer in memory
-	limit int64        // spoolLimit when the server was made
+	limit int64        // spoolLimit when the server got its dir
 	left  atomic.Int64 // bytes its answers may still put on disk, from limit
 }
 
@@ -54,11 +58,11 @@ type spooledAnswer struct {
 	size   int64    // bytes in f
 	mem    [][]byte // what follows f, or the whole answer without f, in the pieces it came in
 	named  bool     // f still has its name, as where an open file cannot be removed
-	noFile bool     // the disk or the dir could not take a file
+	noFile bool     // the disk or the dir could not take a file, or a write to it failed
 }
 
-// Write takes the answer in the pieces the stream hands over, the first of them a full buffer. An answer
-// asks for a file once, with that piece. Once a piece is in memory, the rest follows it, so the order holds.
+// Write takes the answer in the pieces the stream hands over. An answer asks for a file once, with its
+// first piece. Once a piece is in memory, the rest follows it, so the order holds.
 func (a *spooledAnswer) Write(p []byte) (int, error) {
 	n := len(p)
 	if a.f == nil && a.mem == nil {
@@ -80,17 +84,18 @@ func (a *spooledAnswer) toFile(p []byte) []byte {
 		a.spool.left.Add(n)
 		return p
 	}
-	written, _ := a.f.Write(p) // a short write always comes with an error
+	written, err := a.f.Write(p) // a short write always comes with an error
 	a.size += int64(written)
+	a.noFile = err != nil
 	a.spool.left.Add(n - int64(written))
 	return p[written:]
 }
 
-// create opens the file if the spool has room for need bytes and the disk would keep the limit free
-// even with all the room in use.
+// create opens the file if the spool has room for need bytes, and for a full buffer when the answer
+// starts with less, and the disk would keep the limit free even with all the room in use.
 func (a *spooledAnswer) create(need int64) {
 	room := a.spool.left.Load()
-	if room < need {
+	if room < max(need, int64(jsonstream.FlushThreshold)) {
 		return
 	}
 	if u, err := disk.Usage(a.spool.dir); err == nil && u.Free >= uint64(room+a.spool.limit) {
@@ -115,14 +120,17 @@ func (a *spooledAnswer) answer(s *jsonstream.Stream) any {
 }
 
 // writeTo copies the answer to w: the file, then the pieces in memory. A socket takes the file by
-// sendfile where the OS has it, anything else in pieces of the stream's flush threshold.
+// sendfile where the OS has it, anything else in pieces of the stream's flush threshold from a pooled buffer.
 func (a *spooledAnswer) writeTo(w io.Writer) error {
 	if a.f != nil {
 		var err error
 		if c, ok := w.(*heldConn); ok {
 			err = c.writeFile(a.f)
 		} else {
-			_, err = io.CopyBuffer(w, io.NewSectionReader(a.f, 0, a.size), make([]byte, jsonstream.FlushThreshold))
+			buf := pool.GetBuffer()
+			buf.Grow(jsonstream.FlushThreshold)
+			_, err = io.CopyBuffer(w, io.NewSectionReader(a.f, 0, a.size), buf.AvailableBuffer()[:jsonstream.FlushThreshold])
+			pool.PutBuffer(buf)
 		}
 		if err != nil {
 			return err
@@ -147,9 +155,9 @@ func (a *spooledAnswer) close() {
 		a.spool.left.Add(a.size)
 	}
 	switch {
-	case a.f != nil && a.mem != nil:
+	case a.size > 0 && a.mem != nil:
 		spoolPartial.Inc()
-	case a.f != nil:
+	case a.size > 0:
 		spoolFile.Inc()
 	case a.noFile:
 		spoolNoDisk.Inc()

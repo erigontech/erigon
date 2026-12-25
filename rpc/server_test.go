@@ -783,16 +783,32 @@ func TestServerSpoolAfterHeldNotifications(t *testing.T) {
 	}
 }
 
+// The limit is read when a server gets its spool dir: a value that does not parse stops that server
+// and no other, and a new value is taken by the next server.
+func TestServerSpoolLimitReadWithDir(t *testing.T) {
+	t.Setenv("ERIGON_RPC_SPOOL_LIMIT", "bogus")
+	srv := NewServer(50, false, false, false, log.New(), 0)
+	defer srv.Stop()
+	require.Zero(t, srv.spool.limit)
+	require.Panics(t, func() { srv.SetSpoolDir(t.TempDir()) })
+	t.Setenv("ERIGON_RPC_SPOOL_LIMIT", "3MB")
+	srv.SetSpoolDir(t.TempDir())
+	require.Equal(t, int64(3<<20), srv.spool.limit)
+	require.Equal(t, int64(3<<20), srv.spool.left.Load())
+}
+
 // --rpc.streaming.disable, or a server without a spool dir, builds every answer in memory.
 func TestServerSpoolOff(t *testing.T) {
 	srv := NewServer(50, false, false, false, log.New(), 0)
 	defer srv.Stop()
-	require.Equal(t, spoolLimit, srv.spool.limit, "a new server's room is the whole limit")
-	require.Equal(t, spoolLimit, srv.spool.left.Load(), "a new server's room is the whole limit")
+	srv.SetSpoolDir(t.TempDir())
+	limit := spoolLimit()
+	require.Equal(t, limit, srv.spool.limit, "a server's room is the whole limit")
+	require.Equal(t, limit, srv.spool.left.Load(), "a server's room is the whole limit")
 	if os.Getenv("RPC_SPOOL_LIMIT")+os.Getenv("ERIGON_RPC_SPOOL_LIMIT") == "" && estimate.TotalMemory() > 0 {
-		require.Positive(t, spoolLimit, "answers are spooled by default")
-		require.LessOrEqual(t, spoolLimit, int64(1<<30), "at most 1 GB on disk by default")
-		require.LessOrEqual(t, spoolLimit, int64(estimate.TotalMemory()/64), "the page cache it takes stays small next to the memory")
+		require.Positive(t, limit, "answers are spooled by default")
+		require.LessOrEqual(t, limit, int64(1<<30), "at most 1 GB on disk by default")
+		require.LessOrEqual(t, limit, int64(estimate.TotalMemory()/64), "the page cache it takes stays small next to the memory")
 	}
 	for _, cfg := range []spoolRigConfig{{disableStreaming: true, dir: t.TempDir()}, {}} {
 		for _, transport := range []string{"ws", "ipc"} {
@@ -960,7 +976,7 @@ func TestServerSpoolLatchedError(t *testing.T) {
 	}
 }
 
-// Many connections with large answers at once, read slowly, some clients leaving midway: the
+// Many connections with large answers at once, read slowly, some clients leaving during the answer: the
 // answers wait on disk, so the heap stays small, and every goroutine ends.
 func TestServerSpoolStress(t *testing.T) {
 	if testing.Short() {

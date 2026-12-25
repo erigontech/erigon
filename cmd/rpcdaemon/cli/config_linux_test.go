@@ -41,6 +41,7 @@ import (
 // The regular server spools a big WS answer in --datadir's temp dir while the call is still running. Open files are
 // read from /proc, so this runs on Linux only.
 func TestRegularRpcServerSpoolsInTmp(t *testing.T) {
+	t.Setenv("ERIGON_RPC_SPOOL_LIMIT", "4MB") // room for the 2 MiB answer; the default limit asks for much more free disk
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := ln.Addr().(*net.TCPAddr).Port

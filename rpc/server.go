@@ -61,8 +61,13 @@ type Server struct {
 }
 
 // SetSpoolDir sets the directory where a WS or IPC answer that outgrows the stream's buffer waits
-// until it is complete. Without it such answers are built in memory. Call it before serving.
-func (s *Server) SetSpoolDir(dir string) { s.spool.dir = dir }
+// until it is complete, and the room its answers have there. Without it such answers are built in
+// memory. Call it before serving.
+func (s *Server) SetSpoolDir(dir string) {
+	s.spool.dir = dir
+	s.spool.limit = spoolLimit()
+	s.spool.left.Store(s.spool.limit)
+}
 
 // NewServer creates a new server instance with no registered handlers.
 func NewServer(batchConcurrency uint, traceRequests, debugSingleRequest, disableStreaming bool, logger log.Logger, rpcSlowLogThreshold time.Duration) *Server {
@@ -77,8 +82,6 @@ func NewServer(batchConcurrency uint, traceRequests, debugSingleRequest, disable
 		bodyLimit:         MaxRequestContentLength,
 	}
 	server.run.Store(true)
-	server.spool.limit = spoolLimit
-	server.spool.left.Store(spoolLimit)
 	// Register the default service providing meta information about the RPC service such
 	// as the services and methods it offers.
 	rpcService := &RPCService{server: server}

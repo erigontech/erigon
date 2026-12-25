@@ -1413,23 +1413,24 @@ func TestMarshalToStreamsWhatMarshalBuffers(t *testing.T) {
 	require.Less(t, out.largest, 2*FlushThreshold)
 }
 
-// The first piece a sink is handed is a full buffer, also for a value that reaches the stream in one
-// piece: the few bytes buffered before it leave with it.
-func TestGetSinkFirstPieceIsFull(t *testing.T) {
+// A value that reaches a sink's stream in one piece is handed over as it is, after the few bytes
+// buffered before it: the stream's buffer does not grow to hold a part of it.
+func TestGetSinkOnePieceGoesThrough(t *testing.T) {
 	var pieces []int
 	var got bytes.Buffer
-	s := GetSink(writerFunc(func(p []byte) (int, error) {
+	s := New(writerFunc(func(p []byte) (int, error) {
 		pieces = append(pieces, len(p))
 		return got.Write(p)
 	}))
-	defer Put(s)
-	value := bytes.Repeat([]byte{'1'}, FlushThreshold+10)
+	s.sink = true
+	value := bytes.Repeat([]byte{'1'}, 4*FlushThreshold)
 	s.WriteArrayStart()
 	s.WriteString("x")
 	s.WriteRawBytes(value)
 	s.WriteArrayEnd()
-	require.Equal(t, []int{len(`["x",`) + FlushThreshold, 10}, pieces)
+	require.Equal(t, []int{len(`["x",`), len(value)}, pieces)
 	require.Equal(t, `["x",`+string(value)+"]", got.String()+string(s.Buffer()))
+	require.Equal(t, InitialBufferSize, cap(s.Buffer()))
 }
 
 type writerFunc func(p []byte) (int, error)

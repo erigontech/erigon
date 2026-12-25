@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/race"
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 )
@@ -221,7 +223,8 @@ type writerFunc func(p []byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
-// What a failing file does not take stays in memory, and its room is given back.
+// What a failing file does not take stays in memory, and its room is given back. A file that took
+// nothing counts as no disk, not as a partial answer.
 func TestSpooledAnswerWriteError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "answer")
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
@@ -241,8 +244,62 @@ func TestSpooledAnswerWriteError(t *testing.T) {
 	require.Equal(t, int64(1<<20), spool.left.Load())
 	a.close()
 	require.Equal(t, int64(1<<20), spool.left.Load())
-	counts[spoolPartial]++
+	counts[spoolNoDisk]++
 	require.Equal(t, counts, spoolCounts())
+}
+
+// An answer that got its file and then lost the room to another answer before its first piece is all
+// in memory, and counts as no room.
+func TestSpooledAnswerLostRoom(t *testing.T) {
+	spool := newTestSpool(t.TempDir(), 1<<20)
+	counts := spoolCounts()
+	a := &spooledAnswer{spool: spool}
+	piece := bytes.Repeat([]byte("ab"), jsonstream.FlushThreshold/2)
+	a.create(int64(len(piece)))
+	require.NotNil(t, a.f)
+	spool.left.Store(0) // another answer takes the room first
+	for range 2 {
+		_, err := a.Write(piece)
+		require.NoError(t, err)
+	}
+	require.Zero(t, a.size)
+	require.Equal(t, string(piece)+string(piece), string(spooledBytes(t, a)))
+	a.close()
+	require.Zero(t, spool.left.Load())
+	counts[spoolNoRoom]++
+	require.Equal(t, counts, spoolCounts())
+}
+
+// An answer copied from its file to a writer that is not the socket, as a WS message is, takes its
+// buffer from the pool: no new one for each answer.
+func TestSpooledAnswerWriteToPooledBuffer(t *testing.T) {
+	spool := newTestSpool(t.TempDir(), 1<<20)
+	a := &spooledAnswer{spool: spool}
+	defer a.close()
+	answer := bytes.Repeat([]byte("ab"), jsonstream.FlushThreshold)
+	_, err := a.Write(answer)
+	require.NoError(t, err)
+	require.Equal(t, int64(len(answer)), a.size)
+	var largest, total int
+	w := writerFunc(func(p []byte) (int, error) {
+		largest = max(largest, len(p))
+		total += len(p)
+		return len(p), nil
+	})
+	require.NoError(t, a.writeTo(w)) // warms the pool
+	require.Equal(t, jsonstream.FlushThreshold, largest, "the socket is written a threshold at a time")
+	require.Equal(t, len(answer), total)
+	defer debug.SetGCPercent(debug.SetGCPercent(-1)) // a collection empties the pool
+	const runs = 16
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		require.NoError(t, a.writeTo(w))
+	}
+	runtime.ReadMemStats(&after)
+	if !race.Enabled { // the race detector drops sync.Pool puts at random
+		require.Less(t, (after.TotalAlloc-before.TotalAlloc)/runs, uint64(jsonstream.FlushThreshold/8))
+	}
 }
 
 // The spool file has no name while it is open where the system allows it, and none after close.
