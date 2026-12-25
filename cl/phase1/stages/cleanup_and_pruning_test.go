@@ -302,7 +302,7 @@ func TestCleanupAndPruningKeepsSidecarsInsideADistanceAboveTheWindow(t *testing.
 		beaconCfg:    &beaconCfg,
 		blobStore:    blobs,
 		peerDas:      peerDas,
-		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Slot: distance}}},
+		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: distance}}},
 	}
 
 	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
@@ -358,7 +358,7 @@ func TestCleanupAndPruningRetiresNoBlobSnapshotsForASidecarDistance(t *testing.T
 		blobStore:    blobStore,
 		peerDas:      peerDas,
 		antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, nil),
-		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Slot: 300_000}}},
+		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 300_000}}},
 	}
 
 	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))

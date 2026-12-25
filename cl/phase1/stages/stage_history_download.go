@@ -249,7 +249,7 @@ func SpawnStageHistoryDownload(cfg StageHistoryReconstructionCfg, ctx context.Co
 		}
 		// we need to backfill an equivalent number of blobs to the blocks
 		hasDownloadEnoughForImmediateBlobsBackfilling := true
-		if cfg.caplinConfig.Retention.Sidecars.Distance() > 0 {
+		if cfg.caplinConfig.Retention.Sidecars.Distance > 0 {
 			if cfg.beaconCfg.SlotsPerEpoch > 0 && cfg.startingSlot/cfg.beaconCfg.SlotsPerEpoch >= cfg.beaconCfg.DenebForkEpoch {
 				hasDownloadEnoughForImmediateBlobsBackfilling = slot <= cfg.beaconCfg.BlobSidecarServeRangeStartSlot(cfg.startingSlot)
 			}

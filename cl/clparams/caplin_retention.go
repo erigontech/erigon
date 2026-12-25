@@ -17,30 +17,16 @@
 package clparams
 
 type CaplinFloor struct {
-	Archive bool
-	Slot    uint64
-}
-
-func (f CaplinFloor) FromSlot() uint64 {
-	if f.Archive {
-		return f.Slot
-	}
-	return 0
-}
-
-func (f CaplinFloor) Distance() uint64 {
-	if f.Archive {
-		return 0
-	}
-	return f.Slot
+	Archive  bool
+	Slot     uint64
+	Distance uint64
 }
 
 func (f CaplinFloor) DistanceFloor(currentSlot, windowStart uint64) uint64 {
-	distance := f.Distance()
-	if distance == 0 {
+	if f.Distance == 0 {
 		return windowStart
 	}
-	return min(windowStart, currentSlot-min(currentSlot, distance))
+	return min(windowStart, currentSlot-min(currentSlot, f.Distance))
 }
 
 type CaplinRetention struct {

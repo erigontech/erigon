@@ -849,7 +849,7 @@ func TestSidecarDistanceFloors(t *testing.T) {
 		{"before Fulu", &beforeFulu, 300_000, head - 300_000, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			caplin := CaplinConfig{Retention: CaplinRetention{Sidecars: CaplinFloor{Slot: tc.distance}}}
+			caplin := CaplinConfig{Retention: CaplinRetention{Sidecars: CaplinFloor{Distance: tc.distance}}}
 			require.Equal(t, tc.wantBlob, caplin.BlobRetentionFloor(tc.beacon, head), "blob floor")
 			require.Equal(t, tc.wantColumn, caplin.ColumnRetentionFloor(tc.beacon, head), "column floor")
 		})

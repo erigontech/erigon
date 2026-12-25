@@ -30,6 +30,11 @@ import (
 
 const caplinPruneKeepAll = "keep-all"
 
+var caplinLegacyRetentionFlags = []string{
+	CaplinArchiveBlocksFlag.Name, CaplinArchiveStatesFlag.Name, CaplinArchiveBlobsFlag.Name, CaplinArchiveBlobsFromSlotFlag.Name,
+	CaplinColumnKeepSlotsFlag.Name, CaplinImmediateBlobBackfillFlag.Name,
+}
+
 func caplinPruneFlagsSet(ctx *cli.Command) bool {
 	return ctx.IsSet(CaplinPruneModeFlag.Name) || ctx.IsSet(CaplinPruneDistanceFlag.Name) ||
 		ctx.IsSet(CaplinPruneSidecarsFlag.Name) || ctx.IsSet(CaplinPruneStatesFlag.Name)
@@ -51,12 +56,13 @@ func caplinSidecarWindow(beaconCfg *clparams.BeaconChainConfig) uint64 {
 	return beaconCfg.SlotsPerEpoch * max(beaconCfg.MinEpochsForBlobSidecarsRequests, beaconCfg.MinEpochsForDataColumnSidecarsRequests)
 }
 
+func caplinBlockWindow(beaconCfg *clparams.BeaconChainConfig) uint64 {
+	return beaconCfg.SlotsPerEpoch * beaconCfg.MinEpochsForBlockRequests()
+}
+
 func caplinPruneRetention(ctx *cli.Command, networkID uint64) (clparams.CaplinRetention, error) {
 	var retention clparams.CaplinRetention
-	for _, old := range []string{
-		CaplinArchiveBlocksFlag.Name, CaplinArchiveStatesFlag.Name, CaplinArchiveBlobsFlag.Name, CaplinArchiveBlobsFromSlotFlag.Name,
-		CaplinColumnKeepSlotsFlag.Name, CaplinImmediateBlobBackfillFlag.Name,
-	} {
+	for _, old := range caplinLegacyRetentionFlags {
 		if ctx.IsSet(old) {
 			return retention, fmt.Errorf("--%s cannot be combined with the --caplin.prune.* flags", old)
 		}
@@ -139,18 +145,15 @@ func caplinPruneSidecars(ctx *cli.Command, networkID uint64, allBlocks bool) (cl
 	if window := caplinSidecarWindow(beaconCfg); slot < window {
 		return clparams.CaplinFloor{}, fmt.Errorf("--caplin.prune.sidecars=%d is below the sidecar window of this chain: the minimum is %d", slot, window)
 	}
-	if blockWindow := beaconCfg.MinEpochsForBlockRequests() * beaconCfg.SlotsPerEpoch; slot > blockWindow && !allBlocks {
+	if blockWindow := caplinBlockWindow(beaconCfg); slot > blockWindow && !allBlocks {
 		return clparams.CaplinFloor{}, fmt.Errorf("--caplin.prune.sidecars=%d is above the block window %d and needs --caplin.prune.distance=keep-all", slot, blockWindow)
 	}
-	return clparams.CaplinFloor{Slot: slot}, nil
+	return clparams.CaplinFloor{Distance: slot}, nil
 }
 
 func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, sidecars clparams.CaplinFloor) {
 	var set []string
-	for _, name := range []string{
-		CaplinArchiveBlocksFlag.Name, CaplinArchiveStatesFlag.Name, CaplinArchiveBlobsFlag.Name, CaplinArchiveBlobsFromSlotFlag.Name,
-		CaplinColumnKeepSlotsFlag.Name, CaplinImmediateBlobBackfillFlag.Name, CaplinDisableBlobPruningFlag.Name,
-	} {
+	for _, name := range append(caplinLegacyRetentionFlags, CaplinDisableBlobPruningFlag.Name) {
 		if ctx.IsSet(name) {
 			set = append(set, "--"+name)
 		}
@@ -160,7 +163,11 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, side
 		if len(set) == 1 {
 			warning = " is deprecated and goes away in the next release"
 		}
-		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!sidecars.Archive || sidecars.FromSlot() > 0)
+		if ctx.Bool(CaplinUseEngineApiFlag.Name) {
+			log.Warn(strings.Join(set, ", ") + warning + "; the --caplin.prune.* flags are ignored when engine API is enabled")
+			return
+		}
+		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!sidecars.Archive || sidecars.Slot > 0)
 		if !caplinPruneFlagsSet(ctx) {
 			warning += "; " + caplinNewRetentionForm(ctx, networkID)
 			if wouldDelete {
@@ -195,7 +202,7 @@ func caplinNewRetentionForm(ctx *cli.Command, networkID uint64) string {
 	if states && blobs && fromSlot == 0 {
 		forms = []string{"--caplin.prune.mode=archive"}
 	} else {
-		if ctx.Bool(CaplinArchiveBlocksFlag.Name) || states || blobs || slots > beaconCfg.MinEpochsForBlockRequests()*beaconCfg.SlotsPerEpoch {
+		if ctx.Bool(CaplinArchiveBlocksFlag.Name) || states || blobs || slots > caplinBlockWindow(beaconCfg) {
 			forms = append(forms, "--caplin.prune.distance=keep-all")
 		}
 		if states {
