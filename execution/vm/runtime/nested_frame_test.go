@@ -124,7 +124,7 @@ func newHoldEnv(tb testing.TB, depth uint16, heldA, heldB int, tracer *tracing.H
 	e.cfg.GasLimit = 1 << 46
 	e.cfg.EVMConfig.Tracer = tracer
 	b := accounts.InternAddress(common.HexToAddress("0xb0"))
-	ovf := accounts.InternAddress(common.HexToAddress("0x0f"))
+	ovf := accounts.InternAddress(common.HexToAddress("0xf0"))
 	overflow := program.New().Push0()
 	for range 1024 {
 		overflow.Op(vm.DUP1)
