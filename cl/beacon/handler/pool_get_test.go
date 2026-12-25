@@ -76,26 +76,19 @@ func (s *poolGetServer) get(t *testing.T, path string) (int, http.Header, map[st
 	return response.StatusCode, response.Header, body
 }
 
-func (s *poolGetServer) requireVersioned(t *testing.T, path, version string, data any) {
+func (s *poolGetServer) requireResponse(t *testing.T, path, version string, data any) {
 	t.Helper()
 	status, header, body := s.get(t, path)
 	require.Equal(t, http.StatusOK, status)
 	assert.Equal(t, version, header.Get("Eth-Consensus-Version"), "Eth-Consensus-Version of %s", path)
-	assert.Equal(t, `"`+version+`"`, string(body["version"]), "version of %s", path)
+	if version == "" {
+		assert.NotContains(t, body, "version", "version of %s", path)
+	} else {
+		assert.Equal(t, `"`+version+`"`, string(body["version"]), "version of %s", path)
+	}
 	want, err := json.Marshal(data)
 	require.NoError(t, err)
 	assert.JSONEq(t, string(want), string(body["data"]), "data of %s", path)
-}
-
-func (s *poolGetServer) requireUnversioned(t *testing.T, path string, data any) {
-	t.Helper()
-	status, header, body := s.get(t, path)
-	require.Equal(t, http.StatusOK, status)
-	require.Empty(t, header.Get("Eth-Consensus-Version"))
-	require.NotContains(t, body, "version")
-	want, err := json.Marshal(data)
-	require.NoError(t, err)
-	require.JSONEq(t, string(want), string(body["data"]))
 }
 
 func TestGetPoolAttestationsV2ReportsForkOfReturnedData(t *testing.T) {
@@ -141,13 +134,13 @@ func TestGetPoolAttestationsV2ReportsForkOfReturnedData(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s.epoch = test.epoch
-			s.requireVersioned(t, "/eth/v2/beacon/pool/attestations"+test.path, test.version, test.want)
+			s.requireResponse(t, "/eth/v2/beacon/pool/attestations"+test.path, test.version, test.want)
 		})
 	}
 
 	t.Run("v1 is unversioned and unfiltered by fork", func(t *testing.T) {
 		s.epoch = 15
-		s.requireUnversioned(t, "/eth/v1/beacon/pool/attestations", []*solid.Attestation{preElectra, electra})
+		s.requireResponse(t, "/eth/v1/beacon/pool/attestations", "", []*solid.Attestation{preElectra, electra})
 	})
 }
 
@@ -157,7 +150,7 @@ func TestGetPoolAttesterSlashingsV2ReportsCurrentFork(t *testing.T) {
 
 	t.Run("empty", func(t *testing.T) {
 		s.epoch = 15
-		s.requireVersioned(t, "/eth/v2/beacon/pool/attester_slashings", "electra", none)
+		s.requireResponse(t, "/eth/v2/beacon/pool/attester_slashings", "electra", none)
 	})
 
 	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
@@ -179,11 +172,11 @@ func TestGetPoolAttesterSlashingsV2ReportsCurrentFork(t *testing.T) {
 	} {
 		t.Run(test.version, func(t *testing.T) {
 			s.epoch = test.epoch
-			s.requireVersioned(t, "/eth/v2/beacon/pool/attester_slashings", test.version, []*cltypes.AttesterSlashing{slashing})
+			s.requireResponse(t, "/eth/v2/beacon/pool/attester_slashings", test.version, []*cltypes.AttesterSlashing{slashing})
 		})
 	}
 
 	t.Run("v1 is unversioned", func(t *testing.T) {
-		s.requireUnversioned(t, "/eth/v1/beacon/pool/attester_slashings", []*cltypes.AttesterSlashing{slashing})
+		s.requireResponse(t, "/eth/v1/beacon/pool/attester_slashings", "", []*cltypes.AttesterSlashing{slashing})
 	})
 }
