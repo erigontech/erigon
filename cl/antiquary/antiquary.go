@@ -77,6 +77,7 @@ type Antiquary struct {
 	backfilled                     *atomic.Bool
 	blobBackfilled                 *atomic.Bool
 	blobSnapshotsOpened            atomic.Bool
+	blobSnapshotsOpenTriedAt       time.Time
 	cfg                            *clparams.BeaconChainConfig
 	states, blocks, blobs, snapgen bool
 
@@ -543,6 +544,8 @@ func (s *Antiquary) NotifyBlobBackfilled(completed bool) {
 	s.blobBackfilled.Store(completed)
 }
 
+const blobSnapshotsOpenRetryInterval = 10 * time.Minute
+
 // RetireBlobSnapshotsBelow drops blob snapshot segments that hold nothing at or above floor
 // and stops seeding them.
 func (s *Antiquary) RetireBlobSnapshotsBelow(floor uint64) error {
@@ -550,6 +553,10 @@ func (s *Antiquary) RetireBlobSnapshotsBelow(floor uint64) error {
 		return nil
 	}
 	if floor > 0 && !s.blocks && !s.sn.SegmentsReady() && !s.blobSnapshotsOpened.Load() {
+		if time.Since(s.blobSnapshotsOpenTriedAt) < blobSnapshotsOpenRetryInterval {
+			return nil
+		}
+		s.blobSnapshotsOpenTriedAt = time.Now()
 		if err := s.sn.OpenSegments([]snaptype.Type{snaptype.BlobSidecars}, false); err != nil {
 			return err
 		}

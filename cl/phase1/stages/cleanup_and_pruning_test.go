@@ -454,15 +454,10 @@ func TestCleanupAndPruningPrunesColumnsBeforeBlobSnapshotRetirement(t *testing.T
 		caplinConfig: clparams.CaplinConfig{RetentionStored: true},
 	}
 
-	require.Panics(t, func() {
-		defer func() {
-			if p := recover(); p != nil {
-				assert.Contains(t, p, "Snapshot file is newer than this Erigon build supports: file="+name)
-				panic(p)
-			}
-		}()
-		require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
-	})
+	defer func() {
+		assert.Contains(t, recover(), "Snapshot file is newer than this Erigon build supports: file="+name)
+	}()
+	_ = cleanupAndPruning(t.Context(), log.New(), cfg, Args{})
 }
 
 // The serving window is epoch-based: the earliest required column starts at the first slot

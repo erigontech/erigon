@@ -17,7 +17,11 @@
 package antiquary
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
@@ -29,11 +33,14 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/execution/chain/networkname"
@@ -96,6 +103,81 @@ func TestNextBlobSegmentKeepsTheBacklogForCompressionParallelism(t *testing.T) {
 	require.True(t, ok)
 	require.False(t, isBlobBacklog(from, to))
 	require.True(t, isBlobBacklog(from, backlogTo), "two pending segments are a catch-up")
+}
+
+func writeEmptyBlobSegment(t *testing.T, dirs datadir.Dirs, from uint64) string {
+	t.Helper()
+	f := snaptype.BlobSidecars.FileInfo(dirs.Snap, from, from+snaptype.CaplinMergeLimit)
+	c, err := seg.NewCompressor(t.Context(), "test", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+	require.NoError(t, err)
+	defer c.Close()
+	for range snaptype.CaplinMergeLimit {
+		require.NoError(t, c.AddWord(nil))
+	}
+	require.NoError(t, c.Compress())
+	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 1, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
+	return f.Path
+}
+
+func TestRetireBlobSnapshotsBelowBacksOffAfterAFailedOpen(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	first := writeEmptyBlobSegment(t, dirs, 0)
+	writeEmptyBlobSegment(t, dirs, snaptype.CaplinMergeLimit)
+	valid, err := os.ReadFile(first)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(first, []byte("corrupt"), 0o644))
+
+	synctest.Test(t, func(t *testing.T) {
+		sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, log.New())
+		t.Cleanup(sn.Close)
+		a := NewAntiquary(t.Context(), nil, nil, nil, &cfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, nil)
+
+		failedPasses := 0
+		for range 40 {
+			if err := a.RetireBlobSnapshotsBelow(snaptype.CaplinMergeLimit); err != nil {
+				failedPasses++
+			}
+			time.Sleep(12 * time.Second)
+		}
+		require.Equal(t, 1, failedPasses)
+
+		require.NoError(t, os.WriteFile(first, valid, 0o644))
+		time.Sleep(10 * time.Minute)
+		require.NoError(t, a.RetireBlobSnapshotsBelow(snaptype.CaplinMergeLimit))
+		require.NoFileExists(t, first)
+	})
+}
+
+func TestRetireBlobSnapshotsBelowBacksOffAfterAPanickingOpen(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	name := snaptype.BlobSidecars.FileName(snaptype.BlobSidecars.Versions().Current.BumpMajor(), 0, snaptype.CaplinMergeLimit)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte("unsupported"), 0o644))
+
+	synctest.Test(t, func(t *testing.T) {
+		sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, log.New())
+		t.Cleanup(sn.Close)
+		a := NewAntiquary(t.Context(), nil, nil, nil, &cfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, nil)
+
+		panickedPasses := 0
+		pass := func() {
+			defer func() {
+				if p := recover(); p != nil {
+					require.Contains(t, p, name)
+					panickedPasses++
+				}
+			}()
+			require.NoError(t, a.RetireBlobSnapshotsBelow(snaptype.CaplinMergeLimit))
+		}
+		for range 40 {
+			pass()
+			time.Sleep(12 * time.Second)
+		}
+		require.Equal(t, 1, panickedPasses)
+	})
 }
 
 // A sidecar file lost under a surviving count row is a hole: the segment waits for the file instead of failing the dump.
