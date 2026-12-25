@@ -77,12 +77,9 @@ func TestExecutionRequestsPQSSZ(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	requests := NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion)
 	requests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
-	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Bytes40{4}})
-	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Bytes40{5}})
-	requests.SweepThresholds.Append(&solid.SetSweepThresholdRequest{PubKey: common.Bytes40{6}, Threshold: 64_000_000_000})
 	enc, err := requests.EncodeSSZ(nil)
 	require.NoError(t, err)
-	require.Equal(t, uint32(9*4), binary.LittleEndian.Uint32(enc), "all nine lists are active at Izar")
+	require.Equal(t, uint32(7*4), binary.LittleEndian.Uint32(enc), "all seven lists are active at Izar")
 	require.Equal(t, len(enc), requests.EncodingSizeSSZ())
 
 	requests = NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
@@ -94,7 +91,6 @@ func TestExecutionRequestsPQSSZ(t *testing.T) {
 	for _, list := range []interface{ HashSSZ() ([32]byte, error) }{
 		requests.Deposits, requests.Withdrawals, requests.Consolidations, requests.BuilderDeposits, requests.BuilderExits,
 		requests.ValidatorPQRegistrations, requests.BuilderPQRegistrations,
-		requests.VoluntaryExits, requests.SweepThresholds,
 	} {
 		root, err := list.HashSSZ()
 		require.NoError(t, err)
@@ -105,84 +101,64 @@ func TestExecutionRequestsPQSSZ(t *testing.T) {
 	got, err := requests.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, root, got)
+	hezeRoot, err := requests.ToHeze().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, root, hezeRoot)
 	require.Equal(t, 1, requests.ValidatorPQRegistrations.Len())
-	require.Equal(t, 2, requests.VoluntaryExits.Len())
-	require.Equal(t, 1, requests.SweepThresholds.Len())
 	require.NoError(t, requests.validateForConfig(&clparams.MainnetBeaconConfig))
 
 	clone := requests.Clone().(*ExecutionRequests)
 	got, err = clone.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, root, got)
-
-	require.NoError(t, requests.DecodeSSZ(hexutil.MustDecode("0x1400000014000000140000001400000014000000"), int(clparams.GloasVersion)))
-	require.Nil(t, requests.VoluntaryExits)
-	require.Nil(t, requests.SweepThresholds)
-
-	requests = NewExecutionRequestsWithVersion(&clparams.MainnetBeaconConfig, clparams.IzarVersion)
-	for range clparams.MainnetBeaconConfig.MaxVoluntaryExitRequestsPerPayload + 1 {
-		requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{})
-	}
-	require.ErrorContains(t, requests.validateForConfig(&clparams.MainnetBeaconConfig), "voluntary exits")
-
-	requests = NewExecutionRequestsWithVersion(&clparams.MainnetBeaconConfig, clparams.IzarVersion)
-	for range clparams.MainnetBeaconConfig.MaxSetSweepThresholdRequestsPerPayload + 1 {
-		requests.SweepThresholds.Append(&solid.SetSweepThresholdRequest{})
-	}
-	require.ErrorContains(t, requests.validateForConfig(&clparams.MainnetBeaconConfig), "sweep thresholds")
 }
 
-// The vectors come from the Izar pyspec: ExecutionRequests, get_execution_requests_list and
-// compute_pre_fork_execution_requests_root.
+// The vectors come from an independent Python SSZ computation of the v1.7.3 ExecutionRequests
+// and get_execution_requests_list.
 func TestExecutionRequestsIzarVectors(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	requests := NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion)
 	requests.Deposits.Append(&solid.DepositRequest{PubKey: common.Bytes48(bytes.Repeat([]byte{1}, 48)), Amount: 7, Index: 3})
-	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Bytes40(bytes.Repeat([]byte{5}, 40))})
-	requests.SweepThresholds.Append(&solid.SetSweepThresholdRequest{SourceAddress: common.Address(bytes.Repeat([]byte{6}, 20)), PubKey: common.Bytes40(bytes.Repeat([]byte{7}, 40)), Threshold: 64_000_000_000})
-	requests.SweepThresholds.Append(&solid.SetSweepThresholdRequest{SourceAddress: common.Address(bytes.Repeat([]byte{8}, 20)), PubKey: common.Bytes40(bytes.Repeat([]byte{9}, 40)), Threshold: 2048_000_000_000})
 
 	enc, err := requests.EncodeSSZ(nil)
 	require.NoError(t, err)
-	require.Equal(t, "0x24000000e4000000e4000000e4000000e4000000e4000000e4000000e40000000c010000010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101000000000000000000000000000000000000000000000000000000000000000007000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000300000000000000050505050505050505050505050505050505050505050505050505050505050505050505050505050606060606060606060606060606060606060606070707070707070707070707070707070707070707070707070707070707070707070707070707070080b2e60e000000080808080808080808080808080808080808080809090909090909090909090909090909090909090909090909090909090909090909090909090909000050d6dc010000", hexutil.Encode(enc))
+	require.Equal(t, "0x1c000000dc000000dc000000dc000000dc000000dc000000dc000000010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101000000000000000000000000000000000000000000000000000000000000000007000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000300000000000000", hexutil.Encode(enc))
 	root, err := requests.HashSSZ()
 	require.NoError(t, err)
-	require.Equal(t, "0x3149b62ea873305a10749d8a47a51e507402abc34c1f29d9db38630c9d7b8f41", hexutil.Encode(root[:]))
+	require.Equal(t, "0x3e2f5e2b8d764d079e0e967f1242cf0638092d277503843abfe763d8558f09ea", hexutil.Encode(root[:]))
 
 	list := GetExecutionRequestsList(cfg, requests)
-	require.Len(t, list, 3)
-	require.Equal(t, "0x0705050505050505050505050505050505050505050505050505050505050505050505050505050505", list[1].String())
-	require.Equal(t, "0x080606060606060606060606060606060606060606070707070707070707070707070707070707070707070707070707070707070707070707070707070080b2e60e000000080808080808080808080808080808080808080809090909090909090909090909090909090909090909090909090909090909090909090909090909000050d6dc010000", list[2].String())
+	require.Len(t, list, 1)
+	require.Equal(t, "0x00010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101000000000000000000000000000000000000000000000000000000000000000007000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000300000000000000", list[0].String())
 
 	decoded, err := DecodeExecutionRequestsList(cfg, list, clparams.IzarVersion)
 	require.NoError(t, err)
 	decodedRoot, err := decoded.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, root, decodedRoot)
-	_, err = DecodeExecutionRequestsList(cfg, list[2:], clparams.HezeVersion)
-	require.ErrorContains(t, err, "sweep threshold request before izar")
-	for _, oldType := range []byte{0x09, 0x0a} {
+	for _, oldType := range []byte{0x07, 0x08, 0x09, 0x0a} {
 		_, err = DecodeExecutionRequestsList(cfg, []hexutil.Bytes{{oldType, 0x00}}, clparams.IzarVersion)
 		require.ErrorContains(t, err, "unknown execution request type")
 	}
 
-	preFork := NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion)
-	preFork.Deposits.Append(&solid.DepositRequest{PubKey: common.Bytes48(bytes.Repeat([]byte{1}, 48)), Amount: 7, Index: 3})
-	hezeRoot, err := preFork.ToHeze().HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, "0x3e2f5e2b8d764d079e0e967f1242cf0638092d277503843abfe763d8558f09ea", hexutil.Encode(hezeRoot[:]))
-	izarRoot, err := preFork.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, "0x1b910e03b4392e7f4c30951448547842d7609d4ef1f92741c00155caadb45442", hexutil.Encode(izarRoot[:]))
-
 	hezeRequests := NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion)
 	hezeRequests.Deposits.Append(&solid.DepositRequest{PubKey: common.Bytes48(bytes.Repeat([]byte{1}, 48)), Amount: 7, Index: 3})
+	hezeEnc, err := hezeRequests.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, hezeEnc, enc)
+	hezeRoot, err := hezeRequests.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, hezeRoot, root)
 	upgraded := hezeRequests.ToIzar()
 	require.Equal(t, clparams.IzarVersion, upgraded.Version())
-	require.Zero(t, upgraded.SweepThresholds.Len())
 	upgradedRoot, err := upgraded.HashSSZ()
 	require.NoError(t, err)
-	require.Equal(t, izarRoot, upgradedRoot)
+	require.Equal(t, root, upgradedRoot)
+	downgraded := upgraded.ToHeze()
+	require.Equal(t, clparams.HezeVersion, downgraded.Version())
+	downgradedRoot, err := downgraded.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, hezeRoot, downgradedRoot)
 }
 
 func TestPQBodyRootSkipsRemovedFields(t *testing.T) {
@@ -218,7 +194,7 @@ func TestPQBodyRootMatchesPyspec(t *testing.T) {
 	require.Equal(t, "0x6ef7ae789246a4ea57ebba40f1ed88a7613b8eb57fe2ced28776ee2c74b1569c", hexutil.Encode(vrfRoot[:]))
 	root, err := body.HashSSZ()
 	require.NoError(t, err)
-	require.Equal(t, "0x3c79740c9b3241cf5d0d21484f7697dc0e4f121c8da0ca81a34265efbf4bb803", hexutil.Encode(root[:]))
+	require.Equal(t, "0xb9e4b1e6ec548dc24854fdac70a295a3c45c3f1b62ddf4bf0c5ed9d94ad1c4fc", hexutil.Encode(root[:]))
 }
 
 func TestNewPQBodyHasTheEmptySelfBuildBidSignature(t *testing.T) {
@@ -246,7 +222,7 @@ func TestBuiltSignedBeaconBlockPQRoundTrip(t *testing.T) {
 	got, err := decoded.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, want, got)
-	require.Equal(t, hexutil.MustDecode("0x55a9d87822009da67f6bed8584f7b9576d16e1c877000fa481f820f29111378a"), got[:])
+	require.Equal(t, hexutil.MustDecode("0x51adf25f75cd6d7954bc107b2312e8bcb0f8deb30a713f2960b5bf8cf03ba07a"), got[:])
 	header, err := block.SignedBeaconBlockHeader().EncodeSSZ(nil)
 	require.NoError(t, err)
 	require.Len(t, header, 112+clparams.XMSSSignatureSize)

@@ -27,7 +27,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/clonable"
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
@@ -69,50 +68,6 @@ func mustHash(t *testing.T, o interface{ HashSSZ() ([32]byte, error) }) [32]byte
 	root, err := o.HashSSZ()
 	require.NoError(t, err)
 	return root
-}
-
-type pqStaticSSZ interface {
-	EncodeSSZ([]byte) ([]byte, error)
-	DecodeSSZ([]byte, int) error
-	EncodingSizeSSZ() int
-	HashSSZ() ([32]byte, error)
-	Clone() clonable.Clonable
-	Static() bool
-}
-
-func TestPQRequestSSZ(t *testing.T) {
-	tests := []struct {
-		name string
-		obj  pqStaticSSZ
-		ssz  string
-		root string
-	}{
-		{
-			name: "SetSweepThresholdRequest",
-			obj:  &SetSweepThresholdRequest{},
-			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041424344",
-			root: "0xc6270d0f927c0cc2ae083b3a4a364ae6cdcc18ff50aea0740eba09be388d730a",
-		},
-		{
-			name: "VoluntaryExitRequest",
-			obj:  &VoluntaryExitRequest{},
-			ssz:  "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
-			root: "0xcec6211f5064bcf55b9905847d1e4356ad6168ff0bc1dd49e8a90cfdae0899a9",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			enc := hexutil.MustDecode(tt.ssz)
-			require.True(t, tt.obj.Static())
-			require.Equal(t, len(enc), tt.obj.EncodingSizeSSZ())
-			require.NoError(t, tt.obj.DecodeSSZ(enc, int(clparams.IzarVersion)))
-			out, err := tt.obj.EncodeSSZ(nil)
-			require.NoError(t, err)
-			require.Equal(t, enc, out)
-			require.Equal(t, common.HexToHash(tt.root), common.Hash(mustHash(t, tt.obj)))
-			require.Error(t, tt.obj.Clone().(pqStaticSSZ).DecodeSSZ(enc[1:], int(clparams.IzarVersion)))
-		})
-	}
 }
 
 func pqFill(n int, start byte) []byte {

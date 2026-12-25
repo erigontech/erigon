@@ -280,8 +280,6 @@ func addSszTests() {
 		With("BuilderPQRegistrationRequest", sszStaticTestByEmptyObject(&solid.BuilderPQRegistrationRequest{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
 		With("ValidatorPQRegistration", sszStaticTestByEmptyObject(&solid.ValidatorPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
 		With("BuilderPQRegistration", sszStaticTestByEmptyObject(&solid.BuilderPQRegistration{}, withTestJson(), runAfterVersion(clparams.HezeVersion))).
-		With("VoluntaryExitRequest", sszStaticTestByEmptyObject(&solid.VoluntaryExitRequest{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
-		With("SetSweepThresholdRequest", sszStaticTestByEmptyObject(&solid.SetSweepThresholdRequest{}, withTestJson(), runAfterVersion(clparams.IzarVersion))).
 		With("ExecutionPayloadBid", sszStaticTestByEmptyObject(&cltypes.ExecutionPayloadBid{
 			BlobKzgCommitments: *solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48),
 		}, runAfterVersion(clparams.GloasVersion))).
@@ -347,12 +345,6 @@ func addSszTests() {
 		})).
 		With("ValidatorPQRegistrationRequests", listSSZStaticFrom(clparams.HezeVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.ValidatorPQRegistrationRequest] {
 			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion).ValidatorPQRegistrations
-		})).
-		With("VoluntaryExitRequests", listSSZStaticFrom(clparams.IzarVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.VoluntaryExitRequest] {
-			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion).VoluntaryExits
-		})).
-		With("SweepThresholdRequests", listSSZStaticFrom(clparams.IzarVersion, func(cfg *clparams.BeaconChainConfig) *solid.ListSSZ[*solid.SetSweepThresholdRequest] {
-			return cltypes.NewExecutionRequestsWithVersion(cfg, clparams.IzarVersion).SweepThresholds
 		})).
 		With("CellsBitList", gloasListSSZStatic(func(*clparams.BeaconChainConfig) progressiveBitList {
 			return progressiveBitList{cltypes.NewPartialDataColumnSidecar(clparams.GloasVersion).CellsPresentBitmap}

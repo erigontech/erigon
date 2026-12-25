@@ -137,24 +137,6 @@ func (f *rebuildFixture) setPQChild() {
 	f.child.Block.Body.ParentExecutionRequests.BuilderPQRegistrations = f.want.Message.ExecutionRequests.BuilderPQRegistrations
 }
 
-func TestRebuildRejectsPQRequestsForHezeParent(t *testing.T) {
-	for name, add := range map[string]func(*cltypes.ExecutionRequests){
-		"voluntary exit": func(r *cltypes.ExecutionRequests) { r.VoluntaryExits.Append(&solid.VoluntaryExitRequest{}) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := newRebuildFixtureWithVersion(t, []byte{12}, clparams.HezeVersion)
-			f.setPQChild()
-			add(f.child.Block.Body.ParentExecutionRequests)
-			require.NoError(t, f.db.View(t.Context(), func(tx kv.Tx) error {
-				prepared, err := f.rebuilder.PrepareFromBlocks(tx, f.block.Block.Slot, f.root, f.block, f.child.Block.Slot, f.child)
-				require.NoError(t, err)
-				require.Nil(t, prepared)
-				return nil
-			}))
-		})
-	}
-}
-
 func TestRebuildSignedEnvelopeAfterRestart(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.GloasVersion, clparams.HezeVersion, clparams.IzarVersion} {
 		t.Run(version.String(), func(t *testing.T) {

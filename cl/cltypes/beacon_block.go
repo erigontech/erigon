@@ -1295,14 +1295,6 @@ func GetExecutionRequestsList(beaconCfg *clparams.BeaconChainConfig, r *Executio
 			return nil
 		}
 	}
-	if r.effectiveVersion() >= clparams.IzarVersion {
-		if r.VoluntaryExits != nil && !appendRequests(byte(beaconCfg.VoluntaryExitRequestType), r.VoluntaryExits) {
-			return nil
-		}
-		if r.SweepThresholds != nil && !appendRequests(byte(beaconCfg.SweepThresholdRequestType), r.SweepThresholds) {
-			return nil
-		}
-	}
 	return ret
 }
 

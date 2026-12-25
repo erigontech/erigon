@@ -89,9 +89,6 @@ func TestCurrentStateVersionStopsAtUnscheduledFork(t *testing.T) {
 
 func TestPQPresetDefaults(t *testing.T) {
 	cfg := MainnetBeaconConfig
-	require.Equal(t, uint64(16), cfg.MaxVoluntaryExitRequestsPerPayload)
-	require.Equal(t, uint64(16), cfg.MaxSetSweepThresholdRequestsPerPayload)
-	require.Equal(t, []ConfigByte{0x07, 0x08}, []ConfigByte{cfg.VoluntaryExitRequestType, cfg.SweepThresholdRequestType})
 	require.Equal(t, uint64(math.MaxUint64), cfg.IzarForkEpoch)
 	require.Equal(t, uint64(8_192_000_000_000), cfg.MaxEffectiveBalanceIzar)
 	require.Equal(t, uint64(32), cfg.PtcSizeIzar)

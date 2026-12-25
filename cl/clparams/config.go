@@ -831,9 +831,7 @@ type BeaconChainConfig struct {
 	BuilderExitRequestType             ConfigByte `yaml:"BUILDER_EXIT_REQUEST_TYPE" spec:"true" json:"BUILDER_EXIT_REQUEST_TYPE"`                           // BuilderExitRequestType is the type for builder exit requests.
 	ValidatorPQRegistrationRequestType ConfigByte `yaml:"VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE" spec:"true" json:"VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE"` // ValidatorPQRegistrationRequestType is the type for validator PQ registration requests.
 	BuilderPQRegistrationRequestType   ConfigByte `yaml:"BUILDER_PQ_REGISTRATION_REQUEST_TYPE" spec:"true" json:"BUILDER_PQ_REGISTRATION_REQUEST_TYPE"`     // BuilderPQRegistrationRequestType is the type for builder PQ registration requests.
-	VoluntaryExitRequestType           ConfigByte `yaml:"VOLUNTARY_EXIT_REQUEST_TYPE" spec:"true" json:"VOLUNTARY_EXIT_REQUEST_TYPE"`
-	SweepThresholdRequestType          ConfigByte `yaml:"SWEEP_THRESHOLD_REQUEST_TYPE" spec:"true" json:"SWEEP_THRESHOLD_REQUEST_TYPE"`
-	PayloadBuilderVersion              uint8      `yaml:"PAYLOAD_BUILDER_VERSION" spec:"true" json:"PAYLOAD_BUILDER_VERSION,string"` // PayloadBuilderVersion is the version for execution payload builders.
+	PayloadBuilderVersion              uint8      `yaml:"PAYLOAD_BUILDER_VERSION" spec:"true" json:"PAYLOAD_BUILDER_VERSION,string"`                        // PayloadBuilderVersion is the version for execution payload builders.
 
 	// EIP7892 - Blob Schedule
 	BlobSchedule []BlobParameters `yaml:"BLOB_SCHEDULE" spec:"true" json:"BLOB_SCHEDULE"` // Schedule of blob limits per epoch
@@ -859,8 +857,6 @@ type BeaconChainConfig struct {
 
 	// PQ
 	UnregisteredValidatorWithdrawabilityDelay uint64 `yaml:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY" spec:"true" json:"UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY,string"`
-	MaxVoluntaryExitRequestsPerPayload        uint64 `yaml:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,string"`
-	MaxSetSweepThresholdRequestsPerPayload    uint64 `yaml:"MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD" spec:"true" json:"MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,string"`
 	MaxEffectiveBalanceIzar                   uint64 `yaml:"MAX_EFFECTIVE_BALANCE_IZAR" spec:"true" json:"MAX_EFFECTIVE_BALANCE_IZAR,string"`
 	PtcSizeIzar                               uint64 `yaml:"PTC_SIZE_IZAR" spec:"true" json:"PTC_SIZE_IZAR,string"`
 	TimelySourceWeightIzar                    uint64 `yaml:"TIMELY_SOURCE_WEIGHT_IZAR" spec:"true" json:"TIMELY_SOURCE_WEIGHT_IZAR,string"`
@@ -1340,8 +1336,6 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	BuilderExitRequestType:             0x04,
 	ValidatorPQRegistrationRequestType: 0x05,
 	BuilderPQRegistrationRequestType:   0x06,
-	VoluntaryExitRequestType:           0x07,
-	SweepThresholdRequestType:          0x08,
 	PayloadBuilderVersion:              0,
 
 	// Fulu
@@ -1368,8 +1362,6 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 
 	// PQ
 	UnregisteredValidatorWithdrawabilityDelay: 1 << 14,
-	MaxVoluntaryExitRequestsPerPayload:        16,
-	MaxSetSweepThresholdRequestsPerPayload:    16,
 	MaxEffectiveBalanceIzar:                   8192 * 1e9,
 	PtcSizeIzar:                               32,
 	TimelySourceWeightIzar:                    15,

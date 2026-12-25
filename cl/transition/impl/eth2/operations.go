@@ -622,8 +622,6 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 		{"builder exit", nilSafeLen(requests.BuilderExits), cfg.MaxBuilderExitRequestsPerPayload},
 		{"validator PQ registration", nilSafeLen(requests.ValidatorPQRegistrations), cfg.MaxValidatorPQRegistrationRequestsPerPayload},
 		{"builder PQ registration", nilSafeLen(requests.BuilderPQRegistrations), cfg.MaxBuilderPQRegistrationRequestsPerPayload},
-		{"voluntary exit", nilSafeLen(requests.VoluntaryExits), cfg.MaxVoluntaryExitRequestsPerPayload},
-		{"sweep threshold", nilSafeLen(requests.SweepThresholds), cfg.MaxSetSweepThresholdRequestsPerPayload},
 	}
 	for _, requestCount := range requestCounts {
 		if uint64(requestCount.count) > requestCount.limit {
@@ -722,16 +720,6 @@ func (imp *impl) ApplyParentExecutionPayload(s abstract.BeaconState, requests *c
 			}
 		}
 	}
-	for i := range nilSafeLen(requests.VoluntaryExits) {
-		if err := processVoluntaryExitRequest(s, requests.VoluntaryExits.Get(i)); err != nil {
-			return fmt.Errorf("ApplyParentExecutionPayload: processVoluntaryExitRequest: %w", err)
-		}
-	}
-	for i := range nilSafeLen(requests.SweepThresholds) {
-		if err := processSetSweepThresholdRequest(s, requests.SweepThresholds.Get(i)); err != nil {
-			return fmt.Errorf("ApplyParentExecutionPayload: processSetSweepThresholdRequest: %w", err)
-		}
-	}
 
 	// Update state
 	s.SetExecutionPayloadAvailability(parentSlot, true)
@@ -774,9 +762,7 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 				nilSafeLen(parentExecutionRequests.Consolidations) > 0 ||
 				nilSafeLen(parentExecutionRequests.BuilderDeposits) > 0 ||
 				nilSafeLen(parentExecutionRequests.BuilderExits) > 0 ||
-				parentExecutionRequests.HasPQRegistrations() ||
-				nilSafeLen(parentExecutionRequests.VoluntaryExits) > 0 ||
-				nilSafeLen(parentExecutionRequests.SweepThresholds) > 0 {
+				parentExecutionRequests.HasPQRegistrations() {
 				return errors.New("ProcessParentExecutionPayload: parent was empty but parent_execution_requests is not empty")
 			}
 		}
@@ -789,14 +775,7 @@ func (imp *impl) ProcessParentExecutionPayload(s abstract.BeaconState, block clt
 	}
 	committedRequests := parentExecutionRequests
 	parentEpoch := parentBid.Slot / s.BeaconConfig().SlotsPerEpoch
-	switch {
-	case s.Version() >= clparams.IzarVersion && parentEpoch < s.BeaconConfig().IzarForkEpoch:
-		if nilSafeLen(parentExecutionRequests.VoluntaryExits) > 0 ||
-			nilSafeLen(parentExecutionRequests.SweepThresholds) > 0 {
-			return errors.New("ProcessParentExecutionPayload: pre-fork parent cannot carry Izar execution requests")
-		}
-		committedRequests = parentExecutionRequests.ToHeze()
-	case s.Version().IsHezeLineage() && parentEpoch < s.BeaconConfig().HezeForkEpoch:
+	if s.Version().IsHezeLineage() && parentEpoch < s.BeaconConfig().HezeForkEpoch {
 		if parentExecutionRequests.HasPQRegistrations() {
 			return errors.New("ProcessParentExecutionPayload: pre-fork parent cannot carry PQ registration requests")
 		}

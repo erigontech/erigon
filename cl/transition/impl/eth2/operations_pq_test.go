@@ -112,36 +112,39 @@ func TestProcessParentExecutionPayloadPQRejectsRequestsOfEmptyParent(t *testing.
 	s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{BlockHash: common.Hash{1}})
 	block := cltypes.NewBeaconBlock(&cfg, clparams.IzarVersion)
 	block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = common.Hash{2}
-	block.Body.ParentExecutionRequests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{})
+	block.Body.ParentExecutionRequests.Withdrawals.Append(&solid.WithdrawalRequest{})
 
 	err := (&eth2.Impl{}).ProcessParentExecutionPayload(s, block)
 
 	require.ErrorContains(t, err, "parent was empty but parent_execution_requests is not empty")
 }
 
-func TestProcessParentExecutionPayloadIzarChecksThePreForkType(t *testing.T) {
+func TestProcessParentExecutionPayloadIzarChecksPreForkBid(t *testing.T) {
 	root := func(t *testing.T, r *cltypes.ExecutionRequests) common.Hash {
 		h, err := r.HashSSZ()
 		require.NoError(t, err)
 		return h
 	}
 	hezeRoot := func(t *testing.T, r *cltypes.ExecutionRequests) common.Hash { return root(t, r.ToHeze()) }
+	gloasRoot := func(t *testing.T, r *cltypes.ExecutionRequests) common.Hash { return root(t, r.ToGloas()) }
 	for _, tt := range []struct {
-		name         string
-		parentEpoch  uint64
-		withIzar     bool
-		committed    func(*testing.T, *cltypes.ExecutionRequests) common.Hash
-		wantErrorMsg string
+		name          string
+		hezeForkEpoch uint64
+		parentEpoch   uint64
+		withPQReg     bool
+		committed     func(*testing.T, *cltypes.ExecutionRequests) common.Hash
+		wantErrorMsg  string
 	}{
-		{"pre-fork parent committed to the Heze type", 1, false, hezeRoot, ""},
-		{"pre-fork parent committed to the Izar type", 1, false, root, "does not match"},
-		{"pre-fork parent with Izar requests", 1, true, hezeRoot, "pre-fork parent cannot carry Izar execution requests"},
-		{"post-fork parent committed to the Izar type", 2, true, root, ""},
-		{"post-fork parent committed to the Heze type", 2, false, hezeRoot, "does not match"},
+		{"pre-fork Heze parent committed to Heze root", 0, 1, false, hezeRoot, ""},
+		{"pre-fork Heze parent committed to Izar root", 0, 1, false, root, ""},
+		{"post-fork Izar parent committed to Izar root", 0, 2, false, root, ""},
+		{"post-fork Izar parent committed to mismatched root", 0, 2, false, gloasRoot, "does not match"},
+		{"pre-Heze parent committed to Gloas root", 2, 1, false, gloasRoot, ""},
+		{"pre-Heze parent with PQ registration requests", 2, 1, true, gloasRoot, "pre-fork parent cannot carry PQ registration requests"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
-			cfg.HezeForkEpoch = 0
+			cfg.HezeForkEpoch = tt.hezeForkEpoch
 			cfg.IzarForkEpoch = 2
 			s := state.New(&cfg)
 			s.SetVersion(clparams.IzarVersion)
@@ -150,8 +153,8 @@ func TestProcessParentExecutionPayloadIzarChecksThePreForkType(t *testing.T) {
 			s.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: parentSlot})
 			requests := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.IzarVersion)
 			requests.Withdrawals.Append(&solid.WithdrawalRequest{ValidatorPubKey: common.Bytes48{9}})
-			if tt.withIzar {
-				requests.SweepThresholds.Append(&solid.SetSweepThresholdRequest{PubKey: common.Bytes40{9}})
+			if tt.withPQReg {
+				requests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
 			}
 			s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{
 				Slot:                  parentSlot,
@@ -169,35 +172,6 @@ func TestProcessParentExecutionPayloadIzarChecksThePreForkType(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.True(t, s.GetExecutionPayloadAvailability().GetBitAt(int(parentSlot)))
-		})
-	}
-}
-
-func TestApplyParentExecutionPayloadPQRequestLimits(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	for _, tc := range []struct {
-		name   string
-		limit  uint64
-		append func(*cltypes.ExecutionRequests)
-	}{
-		{"voluntary exit", cfg.MaxVoluntaryExitRequestsPerPayload, func(r *cltypes.ExecutionRequests) {
-			r.VoluntaryExits.Append(&solid.VoluntaryExitRequest{})
-		}},
-		{"sweep threshold", cfg.MaxSetSweepThresholdRequestsPerPayload, func(r *cltypes.ExecutionRequests) {
-			r.SweepThresholds.Append(&solid.SetSweepThresholdRequest{})
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newPQState(t, 2)
-			s.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{})
-			requests := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.IzarVersion)
-			for range tc.limit + 1 {
-				tc.append(requests)
-			}
-
-			err := (&eth2.Impl{}).ApplyParentExecutionPayload(s, requests)
-
-			require.ErrorContains(t, err, "too many "+tc.name+" requests")
 		})
 	}
 }

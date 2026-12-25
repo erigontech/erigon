@@ -27,16 +27,14 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
-// The expected JSON shapes are those of the beacon API of Prysm on a PQ network.
+// The expected JSON shapes are those of the beacon API on a PQ network.
 
 var pqExecutionRequestsJSONKeys = []string{
 	"deposits", "withdrawals", "consolidations", "builder_deposits", "builder_exits",
-	"validator_pq_registrations", "builder_pq_registrations", "voluntary_exits",
-	"sweep_thresholds",
+	"validator_pq_registrations", "builder_pq_registrations",
 }
 
 func toJSONMap(t *testing.T, v any) map[string]any {
@@ -124,8 +122,7 @@ func TestSignedExecutionPayloadEnvelopePQJSONRoundTrip(t *testing.T) {
 	env := NewSignedExecutionPayloadEnvelope(cfg, clparams.IzarVersion)
 	env.XMSSSignature = pqFill(clparams.XMSSSignatureSize, 5)
 	requests := env.Message.ExecutionRequests
-	requests.VoluntaryExits.Append(&solid.VoluntaryExitRequest{PubKey: common.Bytes40{4}})
-	requests.SweepThresholds.Append(&solid.SetSweepThresholdRequest{SourceAddress: common.Address{5}, PubKey: common.Bytes40{6}, Threshold: 7})
+	requests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
 	want, err := env.EncodeSSZ(nil)
 	require.NoError(t, err)
 	enc, err := json.Marshal(env)
