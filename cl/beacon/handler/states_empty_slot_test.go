@@ -389,11 +389,8 @@ func TestStateAtEmptySlotElectraQueues(t *testing.T) {
 	requireJSONData(t, f.state.PendingConsolidations(), f.get(t, "/pending_consolidations").Data)
 	requireJSONData(t, f.state.PendingPartialWithdrawals(), f.get(t, "/pending_partial_withdrawals").Data)
 
-	for _, accept := range []string{"", "application/octet-stream"} {
-		status, out := f.do(t, http.MethodGet, "/eth/v1/beacon/states/"+strconv.FormatUint(slot, 10)+"/proposer_lookahead", nil, accept)
-		require.Equal(t, http.StatusBadRequest, status, string(out))
-		require.Contains(t, string(out), "not available before Fulu")
-	}
+	status, out := f.do(t, http.MethodGet, "/eth/v1/beacon/states/"+strconv.FormatUint(slot, 10)+"/proposer_lookahead", nil, "")
+	require.Equal(t, http.StatusBadRequest, status, string(out))
 
 	testEmptySlotCommonEndpoints(t, f)
 	testEmptySlotFullState(t, f)

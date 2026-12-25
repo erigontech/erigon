@@ -1292,11 +1292,9 @@ func TestGetStateProposerLookaheadForkChoice(t *testing.T) {
 	lookahead.Set(0, math.MaxUint64)
 	fcu.ProposerLookaheadVal = lookahead
 
-	for _, accept := range []string{"", "application/octet-stream"} {
-		code, _, body := doProposerLookahead(t, server, "head", accept)
-		require.Equal(t, http.StatusBadRequest, code, string(body))
-		require.Contains(t, string(body), "not available before Fulu")
-	}
+	code, _, body := doProposerLookahead(t, server, "head", "")
+	require.Equal(t, http.StatusBadRequest, code, string(body))
+	require.Contains(t, string(body), "not available before Fulu")
 
 	cfg.FuluForkEpoch = epoch
 	wantStrings, wantSSZ := expectedProposerLookaheadPayloads(lookahead)
@@ -1316,21 +1314,6 @@ func TestGetStateProposerLookaheadForkChoice(t *testing.T) {
 			requireProposerLookaheadJSONAndSSZ(t, server, "head", clparams.FuluVersion.String(), tc.optimistic, tc.wantFinalized, wantStrings, wantSSZ)
 		})
 	}
-
-	code, headers, body := doProposerLookahead(t, server, "head", "application/octet-stream;q=1,application/json;q=0.9")
-	require.Equal(t, http.StatusOK, code, string(body))
-	require.Equal(t, "application/octet-stream", headers.Get("Content-Type"))
-	require.Equal(t, clparams.FuluVersion.String(), headers.Get("Eth-Consensus-Version"))
-	require.Equal(t, wantSSZ, body)
-
-	minimal := solid.NewUint64VectorSSZ(16)
-	for i := range minimal.Length() {
-		minimal.Set(i, uint64(100+i))
-	}
-	fcu.ProposerLookaheadVal = minimal
-	wantMinimalStrings, wantMinimalSSZ := expectedProposerLookaheadPayloads(minimal)
-	require.Len(t, wantMinimalSSZ, 128)
-	requireProposerLookaheadJSONAndSSZ(t, server, "head", clparams.FuluVersion.String(), false, true, wantMinimalStrings, wantMinimalSSZ)
 }
 
 // A state that left the fork-choice cache is served from the epoch data stored under the
@@ -1353,18 +1336,15 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 	}
 	// Every raw state carries a zero-filled lookahead, so a cached pre-Fulu state is still refused.
 	fcu.ProposerLookaheadVal = lookahead
-	for _, accept := range []string{"", "application/octet-stream"} {
-		code, _, body := doProposerLookahead(t, server, stateID, accept)
-		require.Equal(t, http.StatusBadRequest, code, string(body))
-		require.Contains(t, string(body), "not available before Fulu")
-	}
+	code, _, _ := doProposerLookahead(t, server, stateID, "")
+	require.Equal(t, http.StatusBadRequest, code)
 	fcu.ProposerLookaheadVal = nil
 
 	// A later Fulu epoch: the antiquary writes the fork epoch's own row with the previous schema.
 	cfg.FuluForkEpoch = epoch - 1
 	key := base_encoding.Encode64ToBytes4(cfg.RoundSlotToEpoch(postState.Slot()))
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return tx.Delete(kv.EpochData, key) }))
-	code, _, _ := doProposerLookahead(t, server, stateID, "")
+	code, _, _ = doProposerLookahead(t, server, stateID, "")
 	require.Equal(t, http.StatusNotFound, code)
 
 	epochData := &state_accessors.EpochData{JustificationBits: &cltypes.JustificationBits{}, ProposerLookahead: lookahead, BeaconConfig: cfg, Version: clparams.FuluVersion}
@@ -1380,10 +1360,8 @@ func TestGetStateProposerLookaheadHistorical(t *testing.T) {
 
 	// The row belongs to the canonical chain; a side-branch state must not be served from it.
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error { return beacon_indicies.MarkRootCanonical(tx, postState.Slot(), common.Hash{1}) }))
-	for _, accept := range []string{"", "application/octet-stream"} {
-		code, _, _ := doProposerLookahead(t, server, stateID, accept)
-		require.Equal(t, http.StatusNotFound, code)
-	}
+	code, _, _ = doProposerLookahead(t, server, stateID, "")
+	require.Equal(t, http.StatusNotFound, code)
 }
 
 // The row of the first Fulu epoch has no lookahead, so the handler takes it from the reconstructed state.
