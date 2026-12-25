@@ -93,17 +93,16 @@ func (s *poolGetServer) requireResponse(t *testing.T, path, version string, data
 
 func TestGetPoolAttestationsV2ReportsForkOfReturnedData(t *testing.T) {
 	s := newPoolGetServer(t)
-	slotsPerEpoch := clparams.MainnetBeaconConfig.SlotsPerEpoch
 	preElectra := &solid.Attestation{
 		AggregationBits: solid.BitlistFromBytes([]byte{3}, 2048),
-		Data:            &solid.AttestationData{Slot: 5 * slotsPerEpoch, CommitteeIndex: 3},
+		Data:            &solid.AttestationData{Slot: 160, CommitteeIndex: 3},
 		Signature:       common.Bytes96{1},
 	}
 	committeeBits := solid.NewBitVector(64)
 	require.NoError(t, committeeBits.SetBitAt(3, true))
 	electra := &solid.Attestation{
 		AggregationBits: solid.BitlistFromBytes([]byte{3}, 2048),
-		Data:            &solid.AttestationData{Slot: 15 * slotsPerEpoch},
+		Data:            &solid.AttestationData{Slot: 480},
 		Signature:       common.Bytes96{2},
 		CommitteeBits:   committeeBits,
 	}
