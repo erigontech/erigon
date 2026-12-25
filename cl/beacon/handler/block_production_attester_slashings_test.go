@@ -59,7 +59,7 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 		{"Electra into Fulu", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 1},
 		{"Electra into Gloas", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 0},
 		{"Electra into Heze", clparams.ElectraVersion, clparams.HezeVersion, 4, 0, 0},
-		{"Electra into Izar", clparams.ElectraVersion, clparams.IzarVersion, 5, 0, 1},
+		{"Electra into Izar", clparams.ElectraVersion, clparams.IzarVersion, 5, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := orderedForkScheduleConfig()

@@ -257,7 +257,11 @@ func NewBlindedBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparam
 		maxAttestation    = MaxAttestations
 		executionRequests *ExecutionRequests
 	)
-	if version.AfterOrEqual(clparams.ElectraVersion) {
+	if version.AfterOrEqual(clparams.IzarVersion) {
+		maxAttSlashing = MaxAttesterSlashingsIzar
+		maxAttestation = MaxAttestationsIzar
+		executionRequests = NewExecutionRequestsWithVersion(beaconCfg, version)
+	} else if version.AfterOrEqual(clparams.ElectraVersion) {
 		maxAttSlashing = MaxAttesterSlashingsElectra
 		maxAttestation = MaxAttestationsElectra
 		executionRequests = NewExecutionRequestsWithVersion(beaconCfg, version)
@@ -355,7 +359,10 @@ func (b *BlindedBeaconBody) ensureNilFields() {
 		maxAttSlashing = MaxAttesterSlashings
 		maxAttestation = MaxAttestations
 	)
-	if b.Version.AfterOrEqual(clparams.ElectraVersion) {
+	if b.Version.AfterOrEqual(clparams.IzarVersion) {
+		maxAttSlashing = MaxAttesterSlashingsIzar
+		maxAttestation = MaxAttestationsIzar
+	} else if b.Version.AfterOrEqual(clparams.ElectraVersion) {
 		maxAttSlashing = MaxAttesterSlashingsElectra
 		maxAttestation = MaxAttestationsElectra
 	}

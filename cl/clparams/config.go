@@ -674,17 +674,22 @@ type BeaconChainConfig struct {
 	ProportionalSlashingMultiplier uint64 `yaml:"PROPORTIONAL_SLASHING_MULTIPLIER" spec:"true" json:"PROPORTIONAL_SLASHING_MULTIPLIER,string"` // ProportionalSlashingMultiplier is used as a multiplier on slashed penalties.
 
 	// Max operations per block constants.
-	MaxProposerSlashings             uint64 `yaml:"MAX_PROPOSER_SLASHINGS" spec:"true" json:"MAX_PROPOSER_SLASHINGS,string"`                             // MaxProposerSlashings defines the maximum number of slashings of proposers possible in a block.
-	MaxAttesterSlashings             uint64 `yaml:"MAX_ATTESTER_SLASHINGS" spec:"true" json:"MAX_ATTESTER_SLASHINGS,string"`                             // MaxAttesterSlashings defines the maximum number of casper FFG slashings possible in a block.
-	MaxAttesterSlashingsElectra      uint64 `yaml:"MAX_ATTESTER_SLASHINGS_ELECTRA" spec:"true" json:"MAX_ATTESTER_SLASHINGS_ELECTRA,string"`             // MaxAttesterSlashingsElectra defines the maximum number of casper FFG slashings possible in a block for Electra.
-	MaxAttestations                  uint64 `yaml:"MAX_ATTESTATIONS" spec:"true" json:"MAX_ATTESTATIONS,string"`                                         // MaxAttestations defines the maximum allowed attestations in a beacon block.
-	MaxAttestationsElectra           uint64 `yaml:"MAX_ATTESTATIONS_ELECTRA" spec:"true" json:"MAX_ATTESTATIONS_ELECTRA,string"`                         // MaxAttestationsElectra defines the maximum allowed attestations in a beacon block for Electra.
-	MaxDeposits                      uint64 `yaml:"MAX_DEPOSITS" spec:"true" json:"MAX_DEPOSITS,string"`                                                 // MaxDeposits defines the maximum number of validator deposits in a block.
-	MaxVoluntaryExits                uint64 `yaml:"MAX_VOLUNTARY_EXITS" spec:"true" json:"MAX_VOLUNTARY_EXITS,string"`                                   // MaxVoluntaryExits defines the maximum number of validator exits in a block.
-	MaxWithdrawalsPerPayload         uint64 `yaml:"MAX_WITHDRAWALS_PER_PAYLOAD" spec:"true" json:"MAX_WITHDRAWALS_PER_PAYLOAD,string"`                   // MaxWithdrawalsPerPayload defines the maximum number of withdrawals in a block.
-	MaxBlsToExecutionChanges         uint64 `yaml:"MAX_BLS_TO_EXECUTION_CHANGES" spec:"true" json:"MAX_BLS_TO_EXECUTION_CHANGES,string"`                 // MaxBlsToExecutionChanges defines the maximum number of BLS-to-execution-change objects in a block.
-	MaxValidatorsPerWithdrawalsSweep uint64 `yaml:"MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP" spec:"true" json:"MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP,string"` // MaxValidatorsPerWithdrawalsSweep bounds the size of the sweep searching for withdrawals per slot.
-	MaxBlobCommittmentsPerBlock      uint64 `yaml:"MAX_BLOB_COMMITMENTS_PER_BLOCK" spec:"true" json:"MAX_BLOB_COMMITMENTS_PER_BLOCK,string"`             // MaxBlobsCommittmentsPerBlock defines the maximum number of blobs commitments in a block.
+	MaxProposerSlashings                  uint64 `yaml:"MAX_PROPOSER_SLASHINGS" spec:"true" json:"MAX_PROPOSER_SLASHINGS,string"`                                         // MaxProposerSlashings defines the maximum number of slashings of proposers possible in a block.
+	MaxAttesterSlashings                  uint64 `yaml:"MAX_ATTESTER_SLASHINGS" spec:"true" json:"MAX_ATTESTER_SLASHINGS,string"`                                         // MaxAttesterSlashings defines the maximum number of casper FFG slashings possible in a block.
+	MaxAttesterSlashingsElectra           uint64 `yaml:"MAX_ATTESTER_SLASHINGS_ELECTRA" spec:"true" json:"MAX_ATTESTER_SLASHINGS_ELECTRA,string"`                         // MaxAttesterSlashingsElectra defines the maximum number of casper FFG slashings possible in a block for Electra.
+	MaxAttesterSlashingsIzar              uint64 `yaml:"MAX_ATTESTER_SLASHINGS_IZAR" spec:"true" json:"MAX_ATTESTER_SLASHINGS_IZAR,string"`                               // MaxAttesterSlashingsIzar defines the maximum number of casper FFG slashings possible in a block for Izar.
+	MaxAttestations                       uint64 `yaml:"MAX_ATTESTATIONS" spec:"true" json:"MAX_ATTESTATIONS,string"`                                                     // MaxAttestations defines the maximum allowed attestations in a beacon block.
+	MaxAttestationsElectra                uint64 `yaml:"MAX_ATTESTATIONS_ELECTRA" spec:"true" json:"MAX_ATTESTATIONS_ELECTRA,string"`                                     // MaxAttestationsElectra defines the maximum allowed attestations in a beacon block for Electra.
+	MaxAttestationsIzar                   uint64 `yaml:"MAX_ATTESTATIONS_IZAR" spec:"true" json:"MAX_ATTESTATIONS_IZAR,string"`                                           // MaxAttestationsIzar defines the maximum allowed attestations in a beacon block for Izar.
+	MaxAttestationSignaturesPerBlock      uint64 `yaml:"MAX_ATTESTATION_SIGNATURES_PER_BLOCK" spec:"true" json:"MAX_ATTESTATION_SIGNATURES_PER_BLOCK,string"`             // MaxAttestationSignaturesPerBlock bounds attestation and attester slashing signatures per Izar block.
+	MaxAttesterSlashingSignaturesPerBlock uint64 `yaml:"MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK" spec:"true" json:"MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,string"` // MaxAttesterSlashingSignaturesPerBlock bounds attester slashing signatures per Izar block.
+	MaxOrbitAttestationSignaturesPerBlock uint64 `yaml:"MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK" spec:"true" json:"MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,string"` // MaxOrbitAttestationSignaturesPerBlock bounds orbit attestation signatures per Izar block.
+	MaxDeposits                           uint64 `yaml:"MAX_DEPOSITS" spec:"true" json:"MAX_DEPOSITS,string"`                                                             // MaxDeposits defines the maximum number of validator deposits in a block.
+	MaxVoluntaryExits                     uint64 `yaml:"MAX_VOLUNTARY_EXITS" spec:"true" json:"MAX_VOLUNTARY_EXITS,string"`                                               // MaxVoluntaryExits defines the maximum number of validator exits in a block.
+	MaxWithdrawalsPerPayload              uint64 `yaml:"MAX_WITHDRAWALS_PER_PAYLOAD" spec:"true" json:"MAX_WITHDRAWALS_PER_PAYLOAD,string"`                               // MaxWithdrawalsPerPayload defines the maximum number of withdrawals in a block.
+	MaxBlsToExecutionChanges              uint64 `yaml:"MAX_BLS_TO_EXECUTION_CHANGES" spec:"true" json:"MAX_BLS_TO_EXECUTION_CHANGES,string"`                             // MaxBlsToExecutionChanges defines the maximum number of BLS-to-execution-change objects in a block.
+	MaxValidatorsPerWithdrawalsSweep      uint64 `yaml:"MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP" spec:"true" json:"MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP,string"`             // MaxValidatorsPerWithdrawalsSweep bounds the size of the sweep searching for withdrawals per slot.
+	MaxBlobCommittmentsPerBlock           uint64 `yaml:"MAX_BLOB_COMMITMENTS_PER_BLOCK" spec:"true" json:"MAX_BLOB_COMMITMENTS_PER_BLOCK,string"`                         // MaxBlobsCommittmentsPerBlock defines the maximum number of blobs commitments in a block.
 	// BLS domain values.
 	DomainBeaconProposer              common.Bytes4 `yaml:"DOMAIN_BEACON_PROPOSER" spec:"true" json:"DOMAIN_BEACON_PROPOSER"`                               // DomainBeaconProposer defines the BLS signature domain for beacon proposal verification.
 	DomainRandao                      common.Bytes4 `yaml:"DOMAIN_RANDAO" spec:"true" json:"DOMAIN_RANDAO"`                                                 // DomainRandao defines the BLS signature domain for randao verification.
@@ -1187,17 +1192,22 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	ProportionalSlashingMultiplier: 1,
 
 	// Max operations per block constants.
-	MaxProposerSlashings:             16,
-	MaxAttesterSlashings:             2,
-	MaxAttesterSlashingsElectra:      1,
-	MaxAttestations:                  128,
-	MaxAttestationsElectra:           8,
-	MaxDeposits:                      16,
-	MaxVoluntaryExits:                16,
-	MaxWithdrawalsPerPayload:         16,
-	MaxBlsToExecutionChanges:         16,
-	MaxValidatorsPerWithdrawalsSweep: 16384,
-	MaxBlobCommittmentsPerBlock:      4096,
+	MaxProposerSlashings:                  16,
+	MaxAttesterSlashings:                  2,
+	MaxAttesterSlashingsElectra:           1,
+	MaxAttesterSlashingsIzar:              64,
+	MaxAttestations:                       128,
+	MaxAttestationsElectra:                8,
+	MaxAttestationsIzar:                   16,
+	MaxAttestationSignaturesPerBlock:      1024,
+	MaxAttesterSlashingSignaturesPerBlock: 128,
+	MaxOrbitAttestationSignaturesPerBlock: 128,
+	MaxDeposits:                           16,
+	MaxVoluntaryExits:                     16,
+	MaxWithdrawalsPerPayload:              16,
+	MaxBlsToExecutionChanges:              16,
+	MaxValidatorsPerWithdrawalsSweep:      16384,
+	MaxBlobCommittmentsPerBlock:           4096,
 
 	// BLS domain values.
 	DomainBeaconProposer:              utils.Uint32ToBytes4(0x00000000),
@@ -1536,8 +1546,12 @@ func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 	cfg.PtcSize = 16
 	cfg.MaxBuildersPerWithdrawalsSweep = 16
 
-	// PQ preset differences
+	// Izar preset differences
 	cfg.PtcSizeIzar = 8
+	cfg.MaxAttestationSignaturesPerBlock = 128
+	cfg.MaxAttesterSlashingSignaturesPerBlock = 64
+	cfg.MaxOrbitAttestationSignaturesPerBlock = 16
+	cfg.MaxAttesterSlashingsIzar = 32
 }
 
 func sepoliaConfig() BeaconChainConfig {

@@ -113,7 +113,7 @@ func TestExecutionRequestsPQSSZ(t *testing.T) {
 	require.Equal(t, root, got)
 }
 
-// The vectors come from an independent Python SSZ computation of the v1.7.3 ExecutionRequests
+// The vectors come from an independent Python SSZ computation of the ExecutionRequests
 // and get_execution_requests_list.
 func TestExecutionRequestsIzarVectors(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
@@ -194,7 +194,7 @@ func TestPQBodyRootMatchesPyspec(t *testing.T) {
 	require.Equal(t, "0x6ef7ae789246a4ea57ebba40f1ed88a7613b8eb57fe2ced28776ee2c74b1569c", hexutil.Encode(vrfRoot[:]))
 	root, err := body.HashSSZ()
 	require.NoError(t, err)
-	require.Equal(t, "0xb9e4b1e6ec548dc24854fdac70a295a3c45c3f1b62ddf4bf0c5ed9d94ad1c4fc", hexutil.Encode(root[:]))
+	require.Equal(t, "0xd33ffe782399a9da71f8198bd891ff7258f0bebb39d949909d3f115d60966b96", hexutil.Encode(root[:]))
 }
 
 func TestNewPQBodyHasTheEmptySelfBuildBidSignature(t *testing.T) {

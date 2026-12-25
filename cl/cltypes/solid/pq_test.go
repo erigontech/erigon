@@ -30,14 +30,35 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
-// Vectors are computed by an SSZ reference written in Python from the PQ spec containers.
+// Vectors are computed by an independent Python SSZ reference from the Izar spec containers.
 const (
-	pqAttestationSSZ  = "0x8c00000009000000000000000000000000000000101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0100000000000000303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f0200000000000000505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f08000000000000008204"
-	pqAttestationRoot = "0x633f99c2edd7ed1ad791258dcccb3ee3b41b0885ebe4b010b7aadd6679520abf"
+	pqAttestationDataHex    = "0x09000000000000000000000000000000101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0100000000000000303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f0200000000000000505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f"
+	pqAttestationSSZSHA256  = "0xebd9aa73d80db5b1a67c0e86a5b6a0b5aec348aceda089766c5ccf2f55842008"
+	pqAttestationRoot       = "0xc2ccdc7616d4a50c49bdfb9ddf9dc187a9b76ac3c2a7013dcfed88600f3229f8"
+	pqAttestationHeaderTail = "0x08000000000000008204"
 )
 
+func pqAttestationSSZBytes() []byte {
+	data := hexutil.MustDecode(pqAttestationDataHex)
+	tail := hexutil.MustDecode(pqAttestationHeaderTail)
+	committeeBits := tail[:8]
+	aggBits := tail[8:]
+	aggOffset := uint32(4 + len(data) + 4 + len(committeeBits))
+	sigOffset := aggOffset + uint32(len(aggBits))
+	enc := binary.LittleEndian.AppendUint32(nil, aggOffset)
+	enc = append(enc, data...)
+	enc = binary.LittleEndian.AppendUint32(enc, sigOffset)
+	enc = append(enc, committeeBits...)
+	enc = append(enc, aggBits...)
+	enc = append(enc, pqFill(clparams.XMSSSignatureSize, 0x21)...)
+	enc = append(enc, pqFill(clparams.XMSSSignatureSize, 0x42)...)
+	return enc
+}
+
 func TestAttestationPQSSZ(t *testing.T) {
-	enc := hexutil.MustDecode(pqAttestationSSZ)
+	enc := pqAttestationSSZBytes()
+	require.Equal(t, 4674, len(enc))
+	require.Equal(t, pqAttestationSSZSHA256, hexutil.Encode(func() []byte { s := sha256.Sum256(enc); return s[:] }()))
 	mainnet := clparams.MainnetBeaconConfig
 	for name, cfg := range map[string]*clparams.BeaconChainConfig{"no config": nil, "mainnet": &mainnet} {
 		t.Run(name, func(t *testing.T) {
@@ -46,7 +67,9 @@ func TestAttestationPQSSZ(t *testing.T) {
 			require.Equal(t, 64, a.CommitteeBits.BitCap())
 			require.Equal(t, []int{3}, a.CommitteeBits.GetOnIndices())
 			require.Equal(t, 10, a.AggregationBits.Bits())
+			require.Equal(t, 2, a.AggregationBits.SetBitCount())
 			require.Equal(t, uint64(9), a.Data.Slot)
+			require.Equal(t, 2, a.XMSSSignatures.Len())
 			require.Equal(t, len(enc), a.EncodingSizeSSZ())
 
 			out, err := a.EncodeSSZ(nil)
@@ -59,6 +82,13 @@ func TestAttestationPQSSZ(t *testing.T) {
 
 			require.NoError(t, a.ValidateForConfig(&mainnet, clparams.IzarVersion))
 			require.Equal(t, common.HexToHash(pqAttestationRoot), common.Hash(mustHash(t, a.Copy())))
+
+			jsonBytes, err := json.Marshal(a)
+			require.NoError(t, err)
+			decoded := &Attestation{}
+			decoded.SetVersion(clparams.IzarVersion)
+			require.NoError(t, json.Unmarshal(jsonBytes, decoded))
+			require.Equal(t, common.HexToHash(pqAttestationRoot), common.Hash(mustHash(t, decoded)))
 		})
 	}
 }
@@ -79,7 +109,7 @@ func pqFill(n int, start byte) []byte {
 }
 
 func TestSingleAttestationPQSSZ(t *testing.T) {
-	data := hexutil.MustDecode(pqAttestationSSZ)[4 : 4+AttestationDataSize]
+	data := hexutil.MustDecode(pqAttestationDataHex)
 	enc := binary.LittleEndian.AppendUint64(nil, 5)
 	enc = binary.LittleEndian.AppendUint64(enc, 1234)
 	enc = append(append(enc, data...), pqFill(clparams.XMSSSignatureSize, 0x90)...)
@@ -104,7 +134,7 @@ func TestSingleAttestationPQSSZ(t *testing.T) {
 }
 
 func TestSingleAttestationPQJSON(t *testing.T) {
-	data := hexutil.MustDecode(pqAttestationSSZ)[4 : 4+AttestationDataSize]
+	data := hexutil.MustDecode(pqAttestationDataHex)
 	enc := binary.LittleEndian.AppendUint64(nil, 5)
 	enc = binary.LittleEndian.AppendUint64(enc, 1234)
 	enc = append(append(enc, data...), pqFill(clparams.XMSSSignatureSize, 0x90)...)

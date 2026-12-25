@@ -2399,9 +2399,12 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	targetEpoch := targetSlot / a.beaconChainCfg.SlotsPerEpoch
 	targetVersion := a.beaconChainCfg.GetCurrentStateVersion(targetEpoch)
 	var maxAttesterSlashings uint64
-	if targetVersion.BeforeOrEqual(clparams.DenebVersion) {
+	switch {
+	case targetVersion.BeforeOrEqual(clparams.DenebVersion):
 		maxAttesterSlashings = a.beaconChainCfg.MaxAttesterSlashings
-	} else {
+	case targetVersion >= clparams.IzarVersion:
+		maxAttesterSlashings = a.beaconChainCfg.MaxAttesterSlashingsIzar
+	default:
 		maxAttesterSlashings = a.beaconChainCfg.MaxAttesterSlashingsElectra
 	}
 
@@ -3772,6 +3775,41 @@ func izarSingleAttestations(s abstract.BeaconState, singles []*solid.SingleAttes
 	return attestations
 }
 
+type indexedXMSSSig struct {
+	validatorIndex uint64
+	sig            solid.XMSSSignature
+}
+
+func mergeAttestationXMSSSignatures(s abstract.BeaconState, atts ...*solid.Attestation) (*solid.XMSSSignatures, error) {
+	var pairs []indexedXMSSSig
+	limit := 0
+	for _, att := range atts {
+		if att.XMSSSignatures == nil {
+			return nil, errors.New("missing XMSS signatures")
+		}
+		indices, err := s.GetAttestingIndicies(att, true)
+		if err != nil {
+			return nil, err
+		}
+		slices.Sort(indices)
+		if att.XMSSSignatures.Len() != len(indices) {
+			return nil, errors.New("XMSS signature count does not match attesting indices")
+		}
+		for i, vIdx := range indices {
+			pairs = append(pairs, indexedXMSSSig{validatorIndex: vIdx, sig: att.XMSSSignatures.Get(i)})
+		}
+		limit = max(limit, att.AggregationBits.Cap())
+	}
+	slices.SortFunc(pairs, func(a, b indexedXMSSSig) int {
+		return cmp.Compare(a.validatorIndex, b.validatorIndex)
+	})
+	out := solid.NewXMSSSignatures(limit)
+	for i := range pairs {
+		out.Append(&pairs[i].sig)
+	}
+	return out, nil
+}
+
 func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) (map[common.Hash][]*solid.Attestation, error) {
 	pool := map[common.Hash]map[uint64][]*solid.Attestation{} // map root -> committee -> att candidates
 	// step 1: Group attestations by data root and committee index for merging
@@ -3823,9 +3861,16 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 			}
 
 			if !utils.IsOverlappingSSZBitlist(currAggregationBitsBytes, candAggrBits) {
-				// From Izar, attestations carry no signature to merge.
 				var mergeSig []byte
-				if !izar {
+				var mergedXMSS *solid.XMSSSignatures
+				if izar {
+					var err error
+					mergedXMSS, err = mergeAttestationXMSSSignatures(s, curAtt, candidate)
+					if err != nil {
+						log.Warn("[Block Production] Cannot merge XMSS signatures", "err", err)
+						continue
+					}
+				} else {
 					candidateSig := candidate.Signature
 					curSig := curAtt.Signature
 					var err error
@@ -3841,7 +3886,9 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 					log.Warn("[Block Production] Cannot merge aggregation bits", "err", err)
 					continue
 				}
-				if !izar {
+				if izar {
+					curAtt.XMSSSignatures = mergedXMSS
+				} else {
 					var buf [96]byte
 					copy(buf[:], mergeSig)
 					curAtt.Signature = buf
@@ -3931,6 +3978,7 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 
 	mergeAttByCommittees := func(root common.Hash, index int) *solid.Attestation {
 		signatures := [][]byte{}
+		var committeeAtts []*solid.Attestation
 		commiteeBits := solid.NewBitVector(int(a.beaconChainCfg.MaxCommitteesPerSlot))
 		bitSlice := solid.NewBitSlice()
 		var attData *solid.AttestationData
@@ -3947,6 +3995,9 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 				attData = att.Data
 			}
 			signatures = append(signatures, att.Signature[:])
+			if izar {
+				committeeAtts = append(committeeAtts, att)
+			}
 			// set committee bit; cIndex is always < MaxCommitteesPerSlot, the
 			// vector's cap, so this cannot error.
 			_ = commiteeBits.SetBitAt(int(cIndex), true)
@@ -3957,11 +4008,18 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 		}
 		// aggregate signatures
 		var buf [96]byte
+		var mergedXMSS *solid.XMSSSignatures
 		switch {
 		case len(signatures) == 0:
 			// no candidates to merge
 			return nil
 		case izar:
+			var err error
+			mergedXMSS, err = mergeAttestationXMSSSignatures(s, committeeAtts...)
+			if err != nil {
+				log.Warn("Cannot merge XMSS signatures", "err", err)
+				return nil
+			}
 		case len(signatures) == 1:
 			copy(buf[:], signatures[0])
 		default:
@@ -3976,6 +4034,7 @@ func (a *ApiHandler) electraMergedAttestationCandidates(s abstract.BeaconState) 
 		att := &solid.Attestation{
 			AggregationBits: solid.BitlistFromBytes(bitSlice.Bytes(), int(a.beaconChainCfg.MaxCommitteesPerSlot)*int(a.beaconChainCfg.MaxValidatorsPerCommittee)),
 			Signature:       buf,
+			XMSSSignatures:  mergedXMSS,
 			Data:            attData,
 			CommitteeBits:   commiteeBits,
 		}
@@ -4098,9 +4157,12 @@ func (a *ApiHandler) findBestAttestationsForBlockProduction(
 
 	// decide the max attestation length based on the version
 	var maxAttLen int
-	if s.Version().BeforeOrEqual(clparams.DenebVersion) {
+	switch {
+	case s.Version().BeforeOrEqual(clparams.DenebVersion):
 		maxAttLen = int(a.beaconChainCfg.MaxAttestations)
-	} else {
+	case s.Version() >= clparams.IzarVersion:
+		maxAttLen = int(a.beaconChainCfg.MaxAttestationsIzar)
+	default:
 		maxAttLen = int(a.beaconChainCfg.MaxAttestationsElectra)
 	}
 	ret := solid.NewDynamicListSSZ[*solid.Attestation](maxAttLen)

@@ -1144,15 +1144,14 @@ func (imp *impl) ProcessAttestations(
 		return err
 	}
 	var valid bool
-	// From PQ, attestations carry no signature.
-	if imp.FullValidation && s.Version() < clparams.IzarVersion {
+	if imp.FullValidation {
 		start := time.Now()
 		valid, err = verifyAttestations(s, attestations, attestingIndiciesSet)
 		if err != nil {
 			return err
 		}
 		if !valid {
-			return errors.New("ProcessAttestation: wrong bls data")
+			return errors.New("ProcessAttestation: invalid attestation signature")
 		}
 		monitor.ObserveAttestationBlockProcessingTime(start)
 	}

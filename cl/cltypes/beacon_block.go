@@ -63,6 +63,10 @@ const (
 	// For electra fork
 	MaxAttesterSlashingsElectra = 1
 	MaxAttestationsElectra      = 8
+
+	// For izar fork
+	MaxAttesterSlashingsIzar = 64
+	MaxAttestationsIzar      = 16
 )
 
 var (
@@ -412,7 +416,10 @@ func beaconBodyLimitsForConfig(beaconCfg *clparams.BeaconChainConfig, version cl
 		voluntaryExits:    MaxVoluntaryExits,
 		executionChanges:  MaxExecutionChanges,
 	}
-	if version.AfterOrEqual(clparams.ElectraVersion) {
+	if version.AfterOrEqual(clparams.IzarVersion) {
+		limits.attesterSlashings = MaxAttesterSlashingsIzar
+		limits.attestations = MaxAttestationsIzar
+	} else if version.AfterOrEqual(clparams.ElectraVersion) {
 		limits.attesterSlashings = MaxAttesterSlashingsElectra
 		limits.attestations = MaxAttestationsElectra
 	}
@@ -423,10 +430,14 @@ func beaconBodyLimitsForConfig(beaconCfg *clparams.BeaconChainConfig, version cl
 	limits.deposits = saturatingPositiveInt(beaconCfg.MaxDeposits, limits.deposits)
 	limits.voluntaryExits = saturatingPositiveInt(beaconCfg.MaxVoluntaryExits, limits.voluntaryExits)
 	limits.executionChanges = saturatingPositiveInt(beaconCfg.MaxBlsToExecutionChanges, limits.executionChanges)
-	if version.AfterOrEqual(clparams.ElectraVersion) {
+	switch {
+	case version.AfterOrEqual(clparams.IzarVersion):
+		limits.attesterSlashings = saturatingPositiveInt(beaconCfg.MaxAttesterSlashingsIzar, limits.attesterSlashings)
+		limits.attestations = saturatingPositiveInt(beaconCfg.MaxAttestationsIzar, limits.attestations)
+	case version.AfterOrEqual(clparams.ElectraVersion):
 		limits.attesterSlashings = saturatingPositiveInt(beaconCfg.MaxAttesterSlashingsElectra, limits.attesterSlashings)
 		limits.attestations = saturatingPositiveInt(beaconCfg.MaxAttestationsElectra, limits.attestations)
-	} else {
+	default:
 		limits.attesterSlashings = saturatingPositiveInt(beaconCfg.MaxAttesterSlashings, limits.attesterSlashings)
 		limits.attestations = saturatingPositiveInt(beaconCfg.MaxAttestations, limits.attestations)
 	}
@@ -977,6 +988,44 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
+func unmarshalIzarBodyLists(
+	slashings *solid.ListSSZ[*AttesterSlashing],
+	attestations *solid.ListSSZ[*solid.Attestation],
+	rawSlashings []json.RawMessage,
+	rawAttestations []json.RawMessage,
+	version clparams.StateVersion,
+	cfg *clparams.BeaconChainConfig,
+) error {
+	if len(rawSlashings) > slashings.Cap() {
+		return fmt.Errorf("attester slashings exceed limit: %d > %d", len(rawSlashings), slashings.Cap())
+	}
+	for i, raw := range rawSlashings {
+		slashing := &AttesterSlashing{
+			Attestation_1: NewIndexedAttestationWithConfig(version, cfg),
+			Attestation_2: NewIndexedAttestationWithConfig(version, cfg),
+		}
+		if err := json.Unmarshal(raw, slashing); err != nil {
+			return fmt.Errorf("attester slashing %d: %w", i, err)
+		}
+		slashings.Append(slashing)
+	}
+	if len(rawAttestations) > attestations.Cap() {
+		return fmt.Errorf("attestations exceed limit: %d > %d", len(rawAttestations), attestations.Cap())
+	}
+	for i, raw := range rawAttestations {
+		att := &solid.Attestation{}
+		att.SetVersion(version)
+		if cfg != nil {
+			att.AggregationBits = solid.NewBitList(0, int(cfg.MaxCommitteesPerSlot*cfg.MaxValidatorsPerCommittee))
+		}
+		if err := json.Unmarshal(raw, att); err != nil {
+			return fmt.Errorf("attestation %d: %w", i, err)
+		}
+		attestations.Append(att)
+	}
+	return nil
+}
+
 func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	limits := beaconBodyLimitsForConfig(b.beaconCfg, b.Version)
 	ptcSize := clparams.MaxPtcSize
@@ -1056,7 +1105,42 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 		}
 	}
 
-	if err := json.Unmarshal(buf, &tmp); err != nil {
+	if b.Version >= clparams.IzarVersion {
+		var raw struct {
+			AttesterSlashings *[]json.RawMessage `json:"attester_slashings"`
+			Attestations      *[]json.RawMessage `json:"attestations"`
+		}
+		if err := json.Unmarshal(buf, &raw); err != nil {
+			return err
+		}
+		if raw.AttesterSlashings == nil {
+			return errors.New("beacon body contains null attester slashings")
+		}
+		if raw.Attestations == nil {
+			return errors.New("beacon body contains null attestations")
+		}
+		if err := unmarshalIzarBodyLists(tmp.AttesterSlashings, tmp.Attestations, *raw.AttesterSlashings, *raw.Attestations, b.Version, b.beaconCfg); err != nil {
+			return err
+		}
+		var noLists struct {
+			RandaoReveal              json.RawMessage                   `json:"randao_reveal,omitempty"`
+			Graffiti                  common.Hash                       `json:"graffiti"`
+			ProposerSlashings         *solid.ListSSZ[*ProposerSlashing] `json:"proposer_slashings"`
+			SignedExecutionPayloadBid *SignedExecutionPayloadBid        `json:"signed_execution_payload_bid,omitempty"`
+			ParentExecutionRequests   *ExecutionRequests                `json:"parent_execution_requests,omitempty"`
+		}
+		noLists.ProposerSlashings = tmp.ProposerSlashings
+		noLists.SignedExecutionPayloadBid = tmp.SignedExecutionPayloadBid
+		noLists.ParentExecutionRequests = tmp.ParentExecutionRequests
+		if err := json.Unmarshal(buf, &noLists); err != nil {
+			return err
+		}
+		tmp.RandaoReveal = noLists.RandaoReveal
+		tmp.Graffiti = noLists.Graffiti
+		tmp.ProposerSlashings = noLists.ProposerSlashings
+		tmp.SignedExecutionPayloadBid = noLists.SignedExecutionPayloadBid
+		tmp.ParentExecutionRequests = noLists.ParentExecutionRequests
+	} else if err := json.Unmarshal(buf, &tmp); err != nil {
 		return err
 	}
 	if err := rejectNullBodyFields("beacon body",

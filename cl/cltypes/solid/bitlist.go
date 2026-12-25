@@ -205,6 +205,21 @@ func (u *BitList) Bits() int {
 	return bitlistBits(u.Bytes())
 }
 
+// SetBitCount returns the number of set bits in the bitlist, excluding the length sentinel bit.
+func (u *BitList) SetBitCount() int {
+	if u == nil {
+		return 0
+	}
+	total := 0
+	for _, b := range u.Bytes() {
+		total += bits.OnesCount8(b)
+	}
+	if total == 0 {
+		return 0
+	}
+	return total - 1
+}
+
 func bitlistBits(data []byte) int {
 	if len(data) == 0 {
 		return 0

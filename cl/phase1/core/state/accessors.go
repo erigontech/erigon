@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/utils/threading"
 )
@@ -164,6 +165,38 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 	if b.Version() >= clparams.IzarVersion {
 		if last := inds.Get(inds.Length() - 1); last >= uint64(b.ValidatorLength()) {
 			return false, fmt.Errorf("isValidIndexedAttestation: attesting index %d is out of range", last)
+		}
+		if att.XMSSSignatures == nil || att.XMSSSignatures.Len() != inds.Length() {
+			got := 0
+			if att.XMSSSignatures != nil {
+				got = att.XMSSSignatures.Len()
+			}
+			return false, fmt.Errorf("isValidIndexedAttestation: signature count %d does not match attesting indices count %d", got, inds.Length())
+		}
+		domain, err := b.GetDomain(b.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
+		if err != nil {
+			return false, fmt.Errorf("unable to get the domain: %w", err)
+		}
+		signingRoot, err := fork.ComputeSigningRoot(att.Data, domain)
+		if err != nil {
+			return false, fmt.Errorf("unable to get signing root: %w", err)
+		}
+		msg := pq.SigningMessage(signingRoot)
+		items := make([]pq.XMSSVerifyItem, inds.Length())
+		for i := range items {
+			val, err := b.ValidatorForValidatorIndex(int(inds.Get(i)))
+			if err != nil {
+				return false, err
+			}
+			sig := att.XMSSSignatures.Get(i)
+			items[i] = pq.XMSSVerifyItem{
+				PublicKey: val.XMSSPublicKey(),
+				Message:   msg,
+				Signature: sig[:],
+			}
+		}
+		if err := pq.VerifyBatch(items); err != nil {
+			return false, err
 		}
 		return true, nil
 	}

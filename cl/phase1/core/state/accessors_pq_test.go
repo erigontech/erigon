@@ -20,11 +20,15 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	leanpq "leanvm.org/go"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
+	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/common"
 )
 
 // upgrade_to_izar keeps the first PTC_SIZE_IZAR members of each committee of the epoch before the fork and draws the
@@ -78,24 +82,70 @@ func TestMaxIndexedAttestationIndicesIzar(t *testing.T) {
 	require.Equal(t, electraLimit, MaxIndexedAttestationIndices(&cfg, clparams.IzarVersion))
 }
 
-// From Izar an indexed attestation has no signature, so only its indices are checked.
 func TestIsValidIndexedAttestationIzar(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.IzarForkEpoch = 0
 	s := New(&cfg)
 	s.SetVersion(clparams.IzarVersion)
-	for range 2 {
-		require.NoError(t, s.AddValidator(solid.NewValidatorPQ(), 0))
+
+	keys := make([]*leanpq.XmssSecretKey, 2)
+	for i := range keys {
+		key, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{byte(i + 1)}, 0, 0)
+		require.NoError(t, err)
+		t.Cleanup(key.Close)
+		keys[i] = key
+		pubkey, err := key.PublicKey()
+		require.NoError(t, err)
+		var padded common.Bytes48
+		copy(padded[8:], pubkey[:])
+		v := solid.NewValidatorPQ()
+		v.SetPublicKey(padded)
+		require.NoError(t, s.AddValidator(v, 0))
 	}
-	withIndices := func(indices ...uint64) *cltypes.IndexedAttestation {
+
+	domain, err := s.GetDomain(cfg.DomainBeaconAttester, 0)
+	require.NoError(t, err)
+	data := &solid.AttestationData{}
+	signingRoot, err := fork.ComputeSigningRoot(data, domain)
+	require.NoError(t, err)
+	signFor := func(idx int) solid.XMSSSignature {
+		raw, err := keys[idx].Sign(pq.SigningMessage(signingRoot), 0)
+		require.NoError(t, err)
+		var sig solid.XMSSSignature
+		copy(sig[:], raw[:])
+		return sig
+	}
+
+	withIndicesAndSigs := func(indices []uint64, sigs ...solid.XMSSSignature) *cltypes.IndexedAttestation {
 		attestation := cltypes.NewIndexedAttestationWithConfig(clparams.IzarVersion, &cfg)
 		attestation.AttestingIndices = solid.NewRawUint64List(len(indices), indices)
+		attestation.Data = data
+		for _, sig := range sigs {
+			attestation.XMSSSignatures.Append(&sig)
+		}
 		return attestation
 	}
 
-	valid, err := IsValidIndexedAttestation(s, withIndices(0, 1))
+	sig0, sig1 := signFor(0), signFor(1)
+	valid, err := IsValidIndexedAttestation(s, withIndicesAndSigs([]uint64{0, 1}, sig0, sig1))
 	require.NoError(t, err)
 	require.True(t, valid)
+
+	// Missing signature or extra signature must fail.
+	valid, err = IsValidIndexedAttestation(s, withIndicesAndSigs([]uint64{0, 1}, sig0))
+	require.ErrorContains(t, err, "signature count")
+	require.False(t, valid)
+
+	valid, err = IsValidIndexedAttestation(s, withIndicesAndSigs([]uint64{0}, sig0, sig1))
+	require.ErrorContains(t, err, "signature count")
+	require.False(t, valid)
+
+	// Swapped/invalid signature bytes for the same pubkey and signing root must fail.
+	badSig1 := sig1
+	badSig1[42] ^= 1
+	valid, err = IsValidIndexedAttestation(s, withIndicesAndSigs([]uint64{0, 1}, sig0, badSig1))
+	require.ErrorIs(t, err, pq.ErrInvalidSignature)
+	require.False(t, valid)
 
 	for name, indices := range map[string][]uint64{
 		"no indices":      {},
@@ -104,7 +154,7 @@ func TestIsValidIndexedAttestationIzar(t *testing.T) {
 		"index too large": {0, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
-			valid, err := IsValidIndexedAttestation(s, withIndices(indices...))
+			valid, err := IsValidIndexedAttestation(s, withIndicesAndSigs(indices))
 			require.Error(t, err)
 			require.False(t, valid)
 		})
@@ -114,7 +164,7 @@ func TestIsValidIndexedAttestationIzar(t *testing.T) {
 	for i := range tooMany {
 		tooMany[i] = uint64(i)
 	}
-	valid, err = IsValidIndexedAttestation(s, withIndices(tooMany...))
+	valid, err = IsValidIndexedAttestation(s, withIndicesAndSigs(tooMany))
 	require.ErrorContains(t, err, "too many attesting indices")
 	require.False(t, valid)
 }

@@ -67,7 +67,7 @@ func TestSignedBeaconBlockPQJSON(t *testing.T) {
 	for i, chunk := range reveal {
 		require.Equal(t, hexutil.Encode(block.Block.Body.VRFProof[i*clparams.VRFProofChunkSize:(i+1)*clparams.VRFProofChunkSize]), chunk)
 	}
-	requireJSONKeys(t, body["attestations"].([]any)[0], "aggregation_bits", "data", "committee_bits")
+	requireJSONKeys(t, body["attestations"].([]any)[0], "aggregation_bits", "data", "signature", "committee_bits")
 	bid := body["signed_execution_payload_bid"].(map[string]any)
 	require.Equal(t, hexutil.Encode(block.Block.Body.SignedExecutionPayloadBid.XMSSSignature), bid["signature"])
 	requireJSONKeys(t, body["parent_execution_requests"], pqExecutionRequestsJSONKeys...)
@@ -183,10 +183,10 @@ func TestPQSignedMessagesJSON(t *testing.T) {
 
 func TestAttesterSlashingPQJSON(t *testing.T) {
 	s := &AttesterSlashing{}
-	require.NoError(t, s.DecodeSSZStrict(hexutil.MustDecode(pqAttesterSlashingSSZ), int(clparams.IzarVersion)))
+	require.NoError(t, s.DecodeSSZStrict(pqAttesterSlashingBytes(), int(clparams.IzarVersion)))
 	got := toJSONMap(t, s)
 	for _, key := range []string{"attestation_1", "attestation_2"} {
-		requireJSONKeys(t, got[key], "attesting_indices", "data")
+		requireJSONKeys(t, got[key], "attesting_indices", "data", "signature")
 	}
 }
 

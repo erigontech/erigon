@@ -58,7 +58,15 @@ type IndexedAttestation struct {
 	AttestingIndices *solid.RawUint64List   `json:"attesting_indices"`
 	Data             *solid.AttestationData `json:"data"`
 	Signature        common.Bytes96         `json:"signature"`
+	XMSSSignatures   *solid.XMSSSignatures  `json:"-"`
 	version          clparams.StateVersion
+}
+
+func (i *IndexedAttestation) xmssSignatures() *solid.XMSSSignatures {
+	if i.XMSSSignatures != nil {
+		return i.XMSSSignatures
+	}
+	return solid.NewXMSSSignatures(0)
 }
 
 func NewIndexedAttestation(version clparams.StateVersion) *IndexedAttestation {
@@ -68,11 +76,16 @@ func NewIndexedAttestation(version clparams.StateVersion) *IndexedAttestation {
 // NewIndexedAttestationWithConfig creates a new IndexedAttestation with preset-aware limits.
 // If cfg is nil, mainnet defaults are used.
 func NewIndexedAttestationWithConfig(version clparams.StateVersion, cfg *clparams.BeaconChainConfig) *IndexedAttestation {
-	return &IndexedAttestation{
-		AttestingIndices: solid.NewRawUint64List(indexedAttestationLimit(version, cfg), nil),
+	limit := indexedAttestationLimit(version, cfg)
+	ia := &IndexedAttestation{
+		AttestingIndices: solid.NewRawUint64List(limit, nil),
 		Data:             &solid.AttestationData{},
 		version:          version,
 	}
+	if version >= clparams.IzarVersion {
+		ia.XMSSSignatures = solid.NewXMSSSignatures(limit)
+	}
+	return ia
 }
 
 func (i *IndexedAttestation) SetVersion(v clparams.StateVersion) {
@@ -82,8 +95,16 @@ func (i *IndexedAttestation) SetVersion(v clparams.StateVersion) {
 // SetVersionWithConfig sets the version and adjusts the attesting indices limit based on config.
 // If cfg is nil, mainnet defaults are used.
 func (i *IndexedAttestation) SetVersionWithConfig(v clparams.StateVersion, cfg *clparams.BeaconChainConfig) {
+	limit := indexedAttestationLimit(v, cfg)
 	i.version = v
-	i.AttestingIndices.SetCap(indexedAttestationLimit(v, cfg))
+	i.AttestingIndices.SetCap(limit)
+	if v >= clparams.IzarVersion {
+		if i.XMSSSignatures == nil {
+			i.XMSSSignatures = solid.NewXMSSSignatures(limit)
+		} else {
+			i.XMSSSignatures.SetLimit(limit)
+		}
+	}
 }
 
 func (i *IndexedAttestation) Version() clparams.StateVersion {
@@ -102,10 +123,45 @@ func (i *IndexedAttestation) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		AttestingIndices *solid.RawUint64List   `json:"attesting_indices"`
 		Data             *solid.AttestationData `json:"data"`
-	}{i.AttestingIndices, i.Data})
+		Signature        *solid.XMSSSignatures  `json:"signature"`
+	}{i.AttestingIndices, i.Data, i.xmssSignatures()})
 }
 
 func (i *IndexedAttestation) UnmarshalJSON(buf []byte) error {
+	limit, enforceLimit := attestingIndicesLimit, false
+	if i.AttestingIndices != nil {
+		limit, enforceLimit = i.AttestingIndices.Cap(), true
+	}
+	if i.version >= clparams.IzarVersion {
+		sigs := solid.NewXMSSSignatures(limit)
+		var tmp struct {
+			AttestingIndices json.RawMessage        `json:"attesting_indices"`
+			Data             *solid.AttestationData `json:"data"`
+			Signature        json.RawMessage        `json:"signature"`
+		}
+		tmp.Data = &solid.AttestationData{}
+		if err := json.Unmarshal(buf, &tmp); err != nil {
+			return err
+		}
+		indices, err := decodeAttestingIndices(tmp.AttestingIndices, limit, enforceLimit)
+		if err != nil {
+			return err
+		}
+		if tmp.Data == nil {
+			return errors.New("indexed attestation data is null")
+		}
+		if len(tmp.Signature) == 0 {
+			return errors.New("indexed attestation is missing signature")
+		}
+		if err := json.Unmarshal(tmp.Signature, sigs); err != nil {
+			return err
+		}
+		i.AttestingIndices = solid.NewRawUint64List(limit, indices)
+		i.Data = tmp.Data
+		i.XMSSSignatures = sigs
+		return nil
+	}
+
 	var tmp struct {
 		AttestingIndices json.RawMessage        `json:"attesting_indices"`
 		Data             *solid.AttestationData `json:"data"`
@@ -114,10 +170,6 @@ func (i *IndexedAttestation) UnmarshalJSON(buf []byte) error {
 	tmp.Data = &solid.AttestationData{}
 	if err := json.Unmarshal(buf, &tmp); err != nil {
 		return err
-	}
-	limit, enforceLimit := attestingIndicesLimit, false
-	if i.AttestingIndices != nil {
-		limit, enforceLimit = i.AttestingIndices.Cap(), true
 	}
 	indices, err := decodeAttestingIndices(tmp.AttestingIndices, limit, enforceLimit)
 	if err != nil {
@@ -164,7 +216,7 @@ func decodeAttestingIndices(raw json.RawMessage, limit int, enforceLimit bool) (
 
 func (i *IndexedAttestation) EncodeSSZ(buf []byte) (dst []byte, err error) {
 	if i.version >= clparams.IzarVersion {
-		return ssz2.MarshalSSZ(buf, i.AttestingIndices, i.Data)
+		return ssz2.MarshalSSZ(buf, i.AttestingIndices, i.Data, i.xmssSignatures())
 	}
 	return ssz2.MarshalSSZ(buf, i.AttestingIndices, i.Data, i.Signature[:])
 }
@@ -190,14 +242,16 @@ func (i *IndexedAttestation) DecodeSSZStrictWithConfig(buf []byte, version int, 
 
 func (i *IndexedAttestation) decodeSSZWithConfig(buf []byte, version int, cfg *clparams.BeaconChainConfig, strict bool) error {
 	i.version = clparams.StateVersion(version)
+	limit := indexedAttestationLimit(i.version, cfg)
 	i.Data = &solid.AttestationData{}
-	i.AttestingIndices = solid.NewRawUint64List(indexedAttestationLimit(i.version, cfg), nil)
+	i.AttestingIndices = solid.NewRawUint64List(limit, nil)
 
 	if i.version >= clparams.IzarVersion {
+		i.XMSSSignatures = solid.NewXMSSSignatures(limit)
 		if strict {
-			return ssz2.UnmarshalSSZStrict(buf, version, i.AttestingIndices, i.Data)
+			return ssz2.UnmarshalSSZStrict(buf, version, i.AttestingIndices, i.Data, i.XMSSSignatures)
 		}
-		return ssz2.UnmarshalSSZ(buf, version, i.AttestingIndices, i.Data)
+		return ssz2.UnmarshalSSZ(buf, version, i.AttestingIndices, i.Data, i.XMSSSignatures)
 	}
 	if strict {
 		return ssz2.UnmarshalSSZStrict(buf, version, i.AttestingIndices, i.Data, i.Signature[:])
@@ -208,7 +262,7 @@ func (i *IndexedAttestation) decodeSSZWithConfig(buf []byte, version int, cfg *c
 // EncodingSizeSSZ returns the ssz encoded size in bytes for the IndexedAttestation object
 func (i *IndexedAttestation) EncodingSizeSSZ() int {
 	if i.version >= clparams.IzarVersion {
-		return 4 + solid.AttestationDataSize + i.AttestingIndices.EncodingSizeSSZ()
+		return 4 + solid.AttestationDataSize + 4 + i.AttestingIndices.EncodingSizeSSZ() + i.xmssSignatures().EncodingSizeSSZ()
 	}
 	return 228 + i.AttestingIndices.EncodingSizeSSZ()
 }
@@ -227,7 +281,7 @@ func (i *IndexedAttestation) HashSSZProgressive() ([32]byte, error) {
 		return [32]byte{}, err
 	}
 	if i.version >= clparams.IzarVersion {
-		return merkle_tree.ProgressiveContainerRootAll(indices[:], i.Data)
+		return merkle_tree.ProgressiveContainerRootAll(indices[:], i.Data, i.xmssSignatures())
 	}
 	return merkle_tree.ProgressiveContainerRootAll(indices[:], i.Data, i.Signature[:])
 }

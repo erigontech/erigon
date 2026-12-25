@@ -201,8 +201,13 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 		return nil, nil, nil, errors.New("old-style deposits are not allowed after Fulu")
 	}
 	if s.Version() >= clparams.GloasVersion {
-		if err := validateGloasOperationCounts(blockBody, s.BeaconConfig()); err != nil {
+		if err := validateGloasOperationCounts(blockBody, s.BeaconConfig(), s.Version()); err != nil {
 			return nil, nil, nil, err
+		}
+	}
+	if s.Version() >= clparams.IzarVersion {
+		if !state.HasValidSignatureCounts(s.BeaconConfig(), blockBody) {
+			return nil, nil, nil, errors.New("invalid block signature counts")
 		}
 	}
 
@@ -223,8 +228,14 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 		return nil, nil, nil, fmt.Errorf("ProcessAttestation: %w", err)
 	}
 
-	// PQ removes voluntary exits, BLS-to-execution changes and payload attestations from the block
 	if s.Version() >= clparams.IzarVersion {
+		orbitCount, orbitErr := state.GetOrbitAttestationSignatureCount(s, blockBody)
+		if orbitErr != nil {
+			return nil, nil, nil, fmt.Errorf("GetOrbitAttestationSignatureCount: %w", orbitErr)
+		}
+		if orbitCount > s.BeaconConfig().MaxOrbitAttestationSignaturesPerBlock {
+			return nil, nil, nil, fmt.Errorf("too many orbit attestation signatures: %d > %d", orbitCount, s.BeaconConfig().MaxOrbitAttestationSignaturesPerBlock)
+		}
 		return
 	}
 
@@ -333,15 +344,21 @@ func processPayloadAttestations(impl BlockOperationProcessor, s abstract.BeaconS
 	return
 }
 
-func validateGloasOperationCounts(blockBody cltypes.GenericBeaconBody, cfg *clparams.BeaconChainConfig) error {
+func validateGloasOperationCounts(blockBody cltypes.GenericBeaconBody, cfg *clparams.BeaconChainConfig, version clparams.StateVersion) error {
+	maxAttesterSlashings := cfg.MaxAttesterSlashingsElectra
+	maxAttestations := cfg.MaxAttestationsElectra
+	if version >= clparams.IzarVersion {
+		maxAttesterSlashings = cfg.MaxAttesterSlashingsIzar
+		maxAttestations = cfg.MaxAttestationsIzar
+	}
 	operationCounts := []struct {
 		name  string
 		count int
 		limit uint64
 	}{
 		{"proposer slashings", blockBody.GetProposerSlashings().Len(), cfg.MaxProposerSlashings},
-		{"attester slashings", blockBody.GetAttesterSlashings().Len(), cfg.MaxAttesterSlashingsElectra},
-		{"attestations", blockBody.GetAttestations().Len(), cfg.MaxAttestationsElectra},
+		{"attester slashings", blockBody.GetAttesterSlashings().Len(), maxAttesterSlashings},
+		{"attestations", blockBody.GetAttestations().Len(), maxAttestations},
 		{"voluntary exits", blockBody.GetVoluntaryExits().Len(), cfg.MaxVoluntaryExits},
 		{"BLS-to-execution changes", blockBody.GetExecutionChanges().Len(), cfg.MaxBlsToExecutionChanges},
 		{"payload attestations", blockBody.GetPayloadAttestations().Len(), cfg.MaxPayloadAttestations},

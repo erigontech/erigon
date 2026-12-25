@@ -2510,8 +2510,8 @@ func TestBlockServiceGossipAttestationLimit(t *testing.T) {
 			{0, 9, "attestations count 9 exceeds limit 8"},
 			{4, 8, ""},
 			{4, 9, "attestations count 9 exceeds limit 8"},
-			{5, 8, ""},
-			{5, 9, "attestations count 9 exceeds limit 8"},
+			{5, 16, ""},
+			{5, 17, "attestations count 17 exceeds limit 16"},
 		} {
 			version := cfg.GetCurrentStateVersion(tc.epoch)
 			t.Run(fmt.Sprintf("%s/%s/%d", cfg.PresetBase, version, tc.count), func(t *testing.T) {

@@ -33,11 +33,14 @@ import (
 func GetIndexedAttestation(attestation *solid.Attestation, attestingIndicies []uint64) *cltypes.IndexedAttestation {
 	// Sort the attestation indicies.
 	slices.Sort(attestingIndicies)
-	return &cltypes.IndexedAttestation{
+	ia := &cltypes.IndexedAttestation{
 		AttestingIndices: solid.NewRawUint64List(2048*64, attestingIndicies),
 		Data:             attestation.Data,
 		Signature:        attestation.Signature,
+		XMSSSignatures:   attestation.XMSSSignatures.Copy(),
 	}
+	ia.SetVersion(attestation.Version())
+	return ia
 }
 
 func GetValidatorFromDeposit(s abstract.BeaconState, pubkey [48]byte, vrfRoot common.Bytes40, withdrawalCredentials common.Hash, amount uint64) solid.Validator {

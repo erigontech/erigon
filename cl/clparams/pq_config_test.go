@@ -101,6 +101,11 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(1024), cfg.OrbitSize)
 	require.Equal(t, uint64(3), cfg.AttestingSetEpochs)
 	require.Equal(t, uint64(16384), cfg.AttestingSetLimit)
+	require.Equal(t, uint64(16), cfg.MaxAttestationsIzar)
+	require.Equal(t, uint64(1024), cfg.MaxAttestationSignaturesPerBlock)
+	require.Equal(t, uint64(128), cfg.MaxAttesterSlashingSignaturesPerBlock)
+	require.Equal(t, uint64(128), cfg.MaxOrbitAttestationSignaturesPerBlock)
+	require.Equal(t, uint64(64), cfg.MaxAttesterSlashingsIzar)
 	require.Equal(t, [4]byte{0x12, 0x00, 0x00, 0x00}, [4]byte(cfg.DomainOrbit))
 
 	ApplyMinimalPreset(&cfg)
@@ -110,6 +115,11 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(1024), cfg.OrbitSize)
 	require.Equal(t, uint64(3), cfg.AttestingSetEpochs)
 	require.Equal(t, uint64(16384), cfg.AttestingSetLimit)
+	require.Equal(t, uint64(16), cfg.MaxAttestationsIzar)
+	require.Equal(t, uint64(128), cfg.MaxAttestationSignaturesPerBlock)
+	require.Equal(t, uint64(64), cfg.MaxAttesterSlashingSignaturesPerBlock)
+	require.Equal(t, uint64(16), cfg.MaxOrbitAttestationSignaturesPerBlock)
+	require.Equal(t, uint64(32), cfg.MaxAttesterSlashingsIzar)
 }
 
 func TestCustomConfigIzarCommitteeSize(t *testing.T) {

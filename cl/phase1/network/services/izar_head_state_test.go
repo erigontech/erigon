@@ -306,6 +306,9 @@ func TestAttesterSlashingAtIzarForkUsesTheUpgradedHeadState(t *testing.T) {
 		att.AttestingIndices.Append(f.index)
 		att.Data.Target.Epoch = izarForkEpochForGossip
 		att.Data.BeaconBlockRoot = common.Hash{byte(i + 1)}
+		var sig solid.XMSSSignature
+		copy(sig[:], f.sign(t, att.Data, f.cfg.DomainBeaconAttester, izarForkEpochForGossip))
+		att.XMSSSignatures.Append(&sig)
 	}
 	require.NoError(t, store.OnAttesterSlashing(slashing, false, false))
 	require.Len(t, opPool.AttesterSlashingsPool.Raw(), 1)
@@ -407,6 +410,9 @@ func TestIzarAttesterSlashingDoesNotUpgradeTheHeadStateUnderTheForkChoiceLock(t 
 		att.AttestingIndices.Append(f.index)
 		att.Data.Target.Epoch = izarForkEpochForGossip
 		att.Data.BeaconBlockRoot = common.Hash{byte(i + 1)}
+		var sig solid.XMSSSignature
+		copy(sig[:], f.sign(t, att.Data, f.cfg.DomainBeaconAttester, izarForkEpochForGossip))
+		att.XMSSSignatures.Append(&sig)
 	}
 	require.NoError(t, store.OnAttesterSlashing(slashing, false, false))
 	require.Len(t, opPool.AttesterSlashingsPool.Raw(), 1)
