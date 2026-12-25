@@ -227,8 +227,11 @@ func TestAttestingSetsRejectedInputKeepsTheValue(t *testing.T) {
 	_, otherSSZ, _ := attestingSetsForms(t, other)
 	_, overCoreSSZ, overCoreJSON := attestingSetsForms(t, overCore)
 	_, overOrbitSSZ, overOrbitJSON := attestingSetsForms(t, overOrbit)
-	nullSet, err := json.Marshal([]any{other.Get(0), nil, other.Get(2)})
-	require.NoError(t, err)
+	withMiddleSet := func(set string) []byte {
+		encoded, err := json.Marshal([]any{other.Get(0), json.RawMessage(set), other.Get(2)})
+		require.NoError(t, err)
+		return encoded
+	}
 	malformedSet, err := json.Marshal([]any{other.Get(0), other.Get(1), json.RawMessage(`{"epoch":"22","core":["x"],"orbit":[],"orbit_candidate_count":"0"}`)})
 	require.NoError(t, err)
 
@@ -243,7 +246,10 @@ func TestAttestingSetsRejectedInputKeepsTheValue(t *testing.T) {
 		{"ssz/over_limit_core", decodeSSZ, overCoreSSZ},
 		{"ssz/over_limit_orbit", decodeSSZ, overOrbitSSZ},
 		{"json/null", decodeJSON, []byte("null")},
-		{"json/null_set", decodeJSON, nullSet},
+		{"json/null_set", decodeJSON, withMiddleSet(`null`)},
+		{"json/empty_object_set", decodeJSON, withMiddleSet(`{}`)},
+		{"json/null_core", decodeJSON, withMiddleSet(`{"epoch":"21","core":null,"orbit":[],"orbit_candidate_count":"0"}`)},
+		{"json/null_orbit", decodeJSON, withMiddleSet(`{"epoch":"21","core":[],"orbit":null,"orbit_candidate_count":"0"}`)},
 		{"json/malformed_last_set", decodeJSON, malformedSet},
 		{"json/over_limit_core", decodeJSON, overCoreJSON},
 		{"json/over_limit_orbit", decodeJSON, overOrbitJSON},
@@ -258,6 +264,18 @@ func TestAttestingSetsRejectedInputKeepsTheValue(t *testing.T) {
 			require.Equal(t, wantJSON, js)
 		})
 	}
+}
+
+func TestAttestingSetRejectsNullJSON(t *testing.T) {
+	set := filledAttestingSets(1, 2, 10).Get(0)
+	want, err := json.Marshal(set)
+	require.NoError(t, err)
+
+	require.Error(t, set.UnmarshalJSON([]byte("null")))
+
+	have, err := json.Marshal(set)
+	require.NoError(t, err)
+	require.Equal(t, want, have)
 }
 
 func TestAttestingSetsCopiesAreIndependent(t *testing.T) {
