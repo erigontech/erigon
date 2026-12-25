@@ -552,7 +552,7 @@ func operationValidatorPQRegistrationRequestHandler(t *testing.T, root fs.FS, c 
 	if err := spectest.ReadSszOld(root, request, c.Version(), validatorPQRegistrationFileName); err != nil {
 		return err
 	}
-	return runPQRegistrationRequest(t, root, c, func(s *state.CachingBeaconState) error {
+	return runOperation(t, root, c, func(s *state.CachingBeaconState) error {
 		requests := cltypes.NewExecutionRequestsWithVersion(s.BeaconConfig(), c.Version()).ValidatorPQRegistrations
 		requests.Append(request)
 		return eth2.ProcessValidatorPQRegistrations(s, requests)
@@ -564,14 +564,14 @@ func operationBuilderPQRegistrationRequestHandler(t *testing.T, root fs.FS, c sp
 	if err := spectest.ReadSszOld(root, request, c.Version(), builderPQRegistrationFileName); err != nil {
 		return err
 	}
-	return runPQRegistrationRequest(t, root, c, func(s *state.CachingBeaconState) error {
+	return runOperation(t, root, c, func(s *state.CachingBeaconState) error {
 		requests := cltypes.NewExecutionRequestsWithVersion(s.BeaconConfig(), c.Version()).BuilderPQRegistrations
 		requests.Append(request)
 		return eth2.ProcessBuilderPQRegistrations(s, requests)
 	})
 }
 
-func runPQRegistrationRequest(t *testing.T, root fs.FS, c spectest.TestCase, apply func(*state.CachingBeaconState) error) error {
+func runOperation(t *testing.T, root fs.FS, c spectest.TestCase, apply func(*state.CachingBeaconState) error) error {
 	preState := readFrozenPreState(t, root, c.Version())
 	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
 	expectedError := os.IsNotExist(err)
@@ -752,7 +752,7 @@ func operationRandaoHandler(t *testing.T, root fs.FS, c spectest.TestCase) error
 	if err := spectest.ReadSszOld(root, body, c.Version(), "body.ssz_snappy"); err != nil {
 		return err
 	}
-	return runPQRegistrationRequest(t, root, c, func(s *state.CachingBeaconState) error {
+	return runOperation(t, root, c, func(s *state.CachingBeaconState) error {
 		proposerIndex, err := s.GetBeaconProposerIndex()
 		require.NoError(t, err)
 		return c.Machine.ProcessRandao(s, body.GetVRFProof(), proposerIndex)
