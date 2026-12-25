@@ -25,9 +25,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -46,26 +46,6 @@ func (r *gatedBeaconBlockReader) ReadBlockByRoot(context.Context, kv.Tx, common.
 	return nil, nil
 }
 
-type missingExecutionBodyReader struct {
-	freezeblocks.BeaconSnapshotReader
-}
-
-func (missingExecutionBodyReader) ReadBlockByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
-	return nil, fmt.Errorf("read block: %w", snapshot_format.ErrExecutionBodyNotFound)
-}
-
-func TestGetBeaconBlockByRootMissingExecutionBody(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
-	handler.blockReader = missingExecutionBodyReader{handler.blockReader}
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v2/beacon/blocks/"+common.Hash{0x42}.Hex(), http.NoBody)
-	recorder := httptest.NewRecorder()
-
-	handler.ServeHTTP(recorder, request)
-
-	require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
-	require.Contains(t, recorder.Body.String(), "block not found")
-}
-
 func TestGetBeaconBlockByRootUsesImportedBlockBeforePersistence(t *testing.T) {
 	_, blocks, _, _, _, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
 	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
@@ -77,7 +57,7 @@ func TestGetBeaconBlockByRootUsesImportedBlockBeforePersistence(t *testing.T) {
 
 	for name, reader := range map[string]freezeblocks.BeaconSnapshotReader{
 		"not persisted":     handler.blockReader,
-		"no execution body": missingExecutionBodyReader{handler.blockReader},
+		"no execution body": executionBodyPrunedBlockReader{MockBlockReader: handler.blockReader.(*tests.MockBlockReader)},
 	} {
 		handler.blockReader = reader
 		for _, version := range []string{"v1", "v2"} {
@@ -183,27 +163,34 @@ func TestGetBeaconBlockByRootRejectsUnavailableForkchoiceBlock(t *testing.T) {
 	forkchoiceStore.Blocks[nilBodyRoot] = nilBodyBlock
 	forkchoiceStore.Headers[nilBodyRoot] = block.SignedBeaconBlockHeader().Header
 
-	for _, testCase := range []struct {
-		name string
-		root common.Hash
-	}{
-		{name: "unknown", root: common.Hash{0xee}},
-		{name: "mismatched", root: mismatchedRoot},
-		{name: "header only", root: headerOnlyRoot},
-		{name: "nil block", root: nilBlockRoot},
-		{name: "nil body", root: nilBodyRoot},
+	for name, reader := range map[string]freezeblocks.BeaconSnapshotReader{
+		"not persisted":     handler.blockReader,
+		"no execution body": executionBodyPrunedBlockReader{MockBlockReader: handler.blockReader.(*tests.MockBlockReader)},
 	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			for _, version := range []string{"v1", "v2"} {
-				t.Run(version, func(t *testing.T) {
-					request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/eth/%s/beacon/blocks/0x%x", version, testCase.root), http.NoBody)
-					recorder := httptest.NewRecorder()
+		handler.blockReader = reader
+		for _, testCase := range []struct {
+			name string
+			root common.Hash
+		}{
+			{name: "unknown", root: common.Hash{0xee}},
+			{name: "mismatched", root: mismatchedRoot},
+			{name: "header only", root: headerOnlyRoot},
+			{name: "nil block", root: nilBlockRoot},
+			{name: "nil body", root: nilBodyRoot},
+		} {
+			t.Run(name+"/"+testCase.name, func(t *testing.T) {
+				for _, version := range []string{"v1", "v2"} {
+					t.Run(version, func(t *testing.T) {
+						request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/eth/%s/beacon/blocks/0x%x", version, testCase.root), http.NoBody)
+						recorder := httptest.NewRecorder()
 
-					handler.ServeHTTP(recorder, request)
+						handler.ServeHTTP(recorder, request)
 
-					require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
-				})
-			}
-		})
+						require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
+						require.Contains(t, recorder.Body.String(), "block not found")
+					})
+				}
+			})
+		}
 	}
 }
