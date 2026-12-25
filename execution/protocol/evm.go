@@ -143,6 +143,10 @@ func GetHashFn(ref *types.Header, getHeader func(hash common.Hash, number uint64
 			return refHash, nil
 		}
 
+		if getHeader == nil {
+			return common.Hash{}, fmt.Errorf("header reader unavailable for block %d", n)
+		}
+
 		if hashLookupCache == nil {
 			// lru.New only returns err on -ve size
 			hashLookupCache, _ = lru.New[uint64, common.Hash](8192)
@@ -150,10 +154,6 @@ func GetHashFn(ref *types.Header, getHeader func(hash common.Hash, number uint64
 		} else if hash, ok := hashLookupCache.Get(n); ok {
 			//fmt.Println("GH-CA", n, hash)
 			return hash, nil
-		}
-
-		if getHeader == nil {
-			return common.Hash{}, fmt.Errorf("header reader unavailable for block %d", n)
 		}
 
 		if n > lastKnownNumber {

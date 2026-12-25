@@ -17,9 +17,11 @@
 package protocol
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -112,4 +114,17 @@ func TestGetHashFnBuildsNoCacheUpFront(t *testing.T) {
 	allocs := testing.AllocsPerRun(100, func() { getHash = GetHashFn(ref, getHeader) })
 	require.LessOrEqual(t, allocs, 4.0)
 	_, _ = getHash(0)
+}
+
+// A lookup with no header reader never walks back, so it writes no state and goroutines can share it.
+func TestGetHashFnWithoutHeaderReaderIsSafeToShare(t *testing.T) {
+	getHash := GetHashFn(&types.Header{Number: *uint256.NewInt(10)}, nil)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			_, err := getHash(5)
+			assert.ErrorContains(t, err, "header reader unavailable")
+		})
+	}
+	wg.Wait()
 }
