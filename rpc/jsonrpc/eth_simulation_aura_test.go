@@ -373,7 +373,7 @@ func TestSimulateV1AuRaMissingAncestorSharesNothing(t *testing.T) {
 		if number, err = tx.GetOne(kv.HeaderNumber, hash[:]); err != nil {
 			return err
 		}
-		number = common.Copy(number)
+		number = slices.Clone(number)
 		return tx.Delete(kv.HeaderNumber, hash[:])
 	}))
 	engine := c.newEngine(t)
