@@ -748,37 +748,15 @@ func operationParentExecutionPayloadHandler(t *testing.T, root fs.FS, c spectest
 }
 
 func operationRandaoHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
-	preState := readFrozenPreState(t, root, c.Version())
-	postState, err := spectest.ReadBeaconState(root, c.Version(), "post.ssz_snappy")
-	expectedError := os.IsNotExist(err)
-	if err != nil && !expectedError {
-		return err
-	}
 	body := cltypes.NewBeaconBody(&clparams.MainnetBeaconConfig, c.Version())
 	if err := spectest.ReadSszOld(root, body, c.Version(), "body.ssz_snappy"); err != nil {
 		return err
 	}
-	proposerIndex, err := preState.GetBeaconProposerIndex()
-	if err != nil {
-		return err
-	}
-	if err := c.Machine.ProcessRandao(preState, body.GetVRFProof(), proposerIndex); err != nil {
-		if expectedError {
-			return nil
-		}
-		return err
-	}
-	if expectedError {
-		return errors.New("expected error")
-	}
-	haveRoot, err := preState.HashSSZ()
-	require.NoError(t, err)
-
-	expectedRoot, err := postState.HashSSZ()
-	require.NoError(t, err)
-
-	assert.EqualValues(t, expectedRoot, haveRoot)
-	return nil
+	return runPQRegistrationRequest(t, root, c, func(s *state.CachingBeaconState) error {
+		proposerIndex, err := s.GetBeaconProposerIndex()
+		require.NoError(t, err)
+		return c.Machine.ProcessRandao(s, body.GetVRFProof(), proposerIndex)
+	})
 }
 
 func operationPayloadAttestationHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
