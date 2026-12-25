@@ -1110,7 +1110,7 @@ var (
 	}
 	CaplinArchiveBlobsFromSlotFlag = cli.Uint64Flag{
 		Name:  "caplin.blobs-archive-from-slot",
-		Usage: "keep blob sidecars from this beacon slot (implies --caplin.blobs-archive); also enables ArchiveBlocks, so every beacon block since genesis is downloaded and kept and only blob sidecars are bounded; first sync filters snapshots by slot and spec serving window; with --caplin.custom-config or --caplin.custom-genesis downloads all, then prunes; newest blob snapshot always kept; 0 keeps all since Deneb; changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not download dropped blob snapshots again: the backfill tries to fetch that history from --caplin.blobs-backfill-endpoint and peers, and slots older than the blob retention window need an archive-capable endpoint",
+		Usage: "keep blob sidecars from this beacon slot (implies --caplin.blobs-archive); also archives blocks, so every beacon block since genesis is downloaded and kept and only blob sidecars are bounded; first sync filters snapshots by slot and spec serving window; with --caplin.custom-config or --caplin.custom-genesis downloads all, then prunes; newest blob snapshot always kept; 0 keeps all since Deneb; changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not download dropped blob snapshots again: the backfill tries to fetch that history from --caplin.blobs-backfill-endpoint and peers, and slots older than the blob retention window need an archive-capable endpoint",
 		Value: 0,
 	}
 	CaplinImmediateBlobBackfillFlag = cli.BoolFlag{
@@ -1929,13 +1929,14 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
-		blobsFromSlot := ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)
 		archiveBlobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
-		cfg.CaplinConfig.ArchiveBlocks = ctx.Bool(CaplinArchiveBlocksFlag.Name) || ctx.Bool(CaplinArchiveStatesFlag.Name) || archiveBlobs
-		cfg.CaplinConfig.ArchiveBlobs = archiveBlobs
-		cfg.CaplinConfig.BlobsArchiveFromSlot = blobsFromSlot
+		archiveStates := ctx.Bool(CaplinArchiveStatesFlag.Name)
+		cfg.CaplinConfig.Retention = clparams.CaplinRetention{
+			Blocks:   ctx.Bool(CaplinArchiveBlocksFlag.Name) || archiveStates || archiveBlobs,
+			States:   archiveStates,
+			Sidecars: clparams.CaplinFloor{Archive: archiveBlobs, Slot: ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)},
+		}
 		cfg.CaplinConfig.BlobPruningDisabled = ctx.Bool(CaplinDisableBlobPruningFlag.Name)
-		cfg.CaplinConfig.ArchiveStates = ctx.Bool(CaplinArchiveStatesFlag.Name)
 	} else {
 		if ctx.IsSet(CaplinArchiveBlocksFlag.Name) {
 			log.Warn("Caplin's block backfilling is disabled when engine API is enabled")

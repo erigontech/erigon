@@ -150,6 +150,10 @@ func (s *CaplinSnapshots) OpenBeaconBlocks() error {
 	})
 }
 
+func (s *CaplinSnapshots) OpenFolderOptimistically() error {
+	return s.openFolder(true, nil)
+}
+
 func (s *CaplinSnapshots) openFolder(optimistic bool, fileFilter func(snaptype.FileInfo) bool) error {
 	files, err := snapshotsync.AllTypedSegments(s.Dir(), s.Types())
 	if err != nil {
@@ -504,7 +508,7 @@ func (s *CaplinSnapshots) BuildMissingIndices(ctx context.Context, logger log.Lo
 	if s == nil {
 		return nil
 	}
-	if err := s.openFolder(true, nil); err != nil {
+	if err := s.OpenFolderOptimistically(); err != nil {
 		return err
 	}
 	return s.IndexMissed(ctx, "caplin", s.tmpdir, nil, logger)

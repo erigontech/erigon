@@ -143,7 +143,7 @@ func TestProcessPendingDepositsSamePubkeyTwiceInHeze(t *testing.T) {
 			require.NoError(t, ProcessPendingDeposits(s))
 			require.Zero(t, s.GetPendingDeposits().Len())
 			require.Equal(t, before+1, s.ValidatorLength())
-			index, ok := s.ValidatorIndexByPubkey(first.PubKey)
+			index, ok := s.ValidatorIndexByPubkey(first.PubKey[:])
 			require.True(t, ok)
 			require.Equal(t, uint64(before), index)
 			creds := s.ValidatorSet().Get(int(index)).WithdrawalCredentials()

@@ -220,6 +220,10 @@ func (t *pingRecorder) RequestENR(n *enode.Node) (*enode.Node, error) {
 	return t.records[n.ID()], nil
 }
 
+func containsID[N nodeType](ns []N, id enode.ID) bool {
+	return slices.ContainsFunc(ns, func(n N) bool { return n.ID() == id })
+}
+
 func hasDuplicates(slice []*enode.Node) bool {
 	seen := make(map[enode.ID]bool, len(slice))
 	for i, e := range slice {

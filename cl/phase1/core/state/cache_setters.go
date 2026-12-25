@@ -35,7 +35,7 @@ func (b *CachingBeaconState) AddValidator(validator solid.Validator, balance uin
 	if err := b.BeaconState.AddValidator(validator, balance); err != nil {
 		return err
 	}
-	b.publicKeyIndices.add(validator.PublicKey(), uint64(b.ValidatorLength())-1)
+	b.publicKeyIndices.add(validator.PublicKeyBytes(), uint64(b.ValidatorLength())-1)
 	// change in validator set means cache purging
 	b.totalActiveBalanceCache = nil
 	return nil
@@ -43,7 +43,7 @@ func (b *CachingBeaconState) AddValidator(validator solid.Validator, balance uin
 
 func (b *CachingBeaconState) AppendValidator(validator solid.Validator) {
 	b.BeaconState.AppendValidator(validator)
-	b.publicKeyIndices.add(validator.PublicKey(), uint64(b.ValidatorLength())-1)
+	b.publicKeyIndices.add(validator.PublicKeyBytes(), uint64(b.ValidatorLength())-1)
 }
 
 func (b *CachingBeaconState) SetValidators(validators *solid.ValidatorSet) {

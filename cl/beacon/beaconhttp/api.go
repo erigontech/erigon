@@ -172,11 +172,12 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 		case responseEncodingJSON:
 			if !isNil(ans) {
 				w.Header().Set("Content-Type", "application/json")
-				var payload any = ans
+				var err error
 				if beaconResponse != nil {
-					payload = beaconResponse.jsonFields()
+					err = beaconResponse.encodeJSON(w)
+				} else {
+					err = json.NewEncoder(w).Encode(ans)
 				}
-				err := json.NewEncoder(w).Encode(payload)
 				if err != nil {
 					// this error is fatal, log to console
 					log.Error("beaconapi failed to encode json", "type", reflect.TypeOf(ans), "err", err)

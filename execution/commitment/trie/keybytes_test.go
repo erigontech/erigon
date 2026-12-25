@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 )
@@ -47,18 +48,25 @@ func TestKeybytesToCompact(t *testing.T) {
 
 func TestCompactToKeybytes(t *testing.T) {
 	compact := common.FromHex("35a7")
-	keybytes := CompactToKeybytes(compact)
+	keybytes, err := CompactToKeybytes(compact)
+	require.NoError(t, err)
 	assert.Equal(t, Keybytes{common.FromHex("5a70"), true, true}, keybytes)
 
 	compact = common.FromHex("15a7")
-	keybytes = CompactToKeybytes(compact)
+	keybytes, err = CompactToKeybytes(compact)
+	require.NoError(t, err)
 	assert.Equal(t, Keybytes{common.FromHex("5a70"), true, false}, keybytes)
 
 	compact = common.FromHex("205a7c")
-	keybytes = CompactToKeybytes(compact)
+	keybytes, err = CompactToKeybytes(compact)
+	require.NoError(t, err)
 	assert.Equal(t, Keybytes{common.FromHex("5a7c"), false, true}, keybytes)
 
 	compact = common.FromHex("005a7c")
-	keybytes = CompactToKeybytes(compact)
+	keybytes, err = CompactToKeybytes(compact)
+	require.NoError(t, err)
 	assert.Equal(t, Keybytes{common.FromHex("5a7c"), false, false}, keybytes)
+
+	_, err = CompactToKeybytes(nil)
+	require.Error(t, err)
 }

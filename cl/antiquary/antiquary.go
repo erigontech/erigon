@@ -519,8 +519,10 @@ func (s *Antiquary) pruneVisibleBlocks(to, progress uint64) error {
 		s.logger.Warn("[Antiquary] Visible beacon segments do not reach the prune bound, prune skipped", "to", to, "segments", len(segments))
 		return nil
 	}
-	if err := dir.FsyncDir(s.dirs.Snap); err != nil {
-		return err
+	if to != 0 {
+		if err := dir.FsyncDir(s.dirs.Snap); err != nil {
+			return err
+		}
 	}
 	return pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, from, to, progress, snaptype.CaplinMergeLimit)
 }

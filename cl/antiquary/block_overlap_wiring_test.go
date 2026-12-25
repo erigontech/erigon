@@ -597,6 +597,18 @@ func TestLoopPrunesArchiveBlocksFromSlotZero(t *testing.T) {
 	}
 }
 
+func TestLoopSkipsTheSnapshotDirSyncWithNothingToPrune(t *testing.T) {
+	a, _ := antiquaryWithBlockSegments(t, 0, 0)
+	a.dirs.Snap = filepath.Join(a.dirs.Snap, "missing")
+	runStartupPrune(t, a, 1)
+	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+		cursor, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+		require.NoError(t, err)
+		require.Zero(t, cursor, "the start-up prune must still write the snapshot cursor")
+		return nil
+	}))
+}
+
 func TestLoopPreservesBlocksWithoutVisibleBeaconSegments(t *testing.T) {
 	const L = snaptype.CaplinMergeLimit
 	a, _ := antiquaryWithBlockSegments(t, 2*L, 3*L)

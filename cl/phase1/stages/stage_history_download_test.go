@@ -725,7 +725,7 @@ func TestHistoryWriteGateKeepsDownloadStopAtSegmentTip(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	err = SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
 		beaconCfg: cfg, downloader: d, sn: sn, indiciesDB: db, logger: log.New(),
-		caplinConfig: clparams.CaplinConfig{ImmediateBlobsBackfilling: true, ArchiveBlocks: true},
+		caplinConfig: clparams.CaplinConfig{ImmediateBlobsBackfilling: true, Retention: clparams.CaplinRetention{Blocks: true}},
 		startingSlot: slot + 2*cfg.MinSlotsForBlobsSidecarsRequest() + 1,
 	}, t.Context(), log.New())
 	require.ErrorIs(t, err, stop)
