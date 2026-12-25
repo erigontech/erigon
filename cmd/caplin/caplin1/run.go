@@ -87,6 +87,8 @@ import (
 	p2pnat "github.com/erigontech/erigon/p2p/nat"
 )
 
+const forkCurrentVersionOffset = 52
+
 func OpenCaplinDatabase(ctx context.Context,
 	dbPath string,
 	blobDir string,
@@ -218,12 +220,13 @@ func loadGenesisStateFromSSZ(stateBytes []byte, beaconConfig *clparams.BeaconCha
 	// SSZ could be at an older version (e.g. Fulu) even when the config expects GLOAS at epoch 0.
 	targetVersion := beaconConfig.GetCurrentStateVersion(beaconConfig.GenesisEpoch)
 	actualVersion := targetVersion
-	const forkCurrentVersionOffset = 52
 	if len(stateBytes) >= forkCurrentVersionOffset+4 {
 		var forkVersion common.Bytes4
 		copy(forkVersion[:], stateBytes[forkCurrentVersionOffset:forkCurrentVersionOffset+4])
 		if entry, ok := beaconConfig.ForkVersionSchedule[forkVersion]; ok {
 			actualVersion = entry.StateVersion
+		} else if targetVersion >= clparams.IzarVersion {
+			return nil, fmt.Errorf("genesis state has fork version %#x, which the config does not have, IZAR_FORK_VERSION is %#08x", forkVersion[:], uint32(beaconConfig.IzarForkVersion))
 		}
 	}
 
@@ -312,7 +315,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	if genesisState != nil {
 		if err := genesisDb.Initialize(genesisState); err != nil {
-			return err
+			return fmt.Errorf("initialize the genesis state in %s: %w", dirs.CaplinGenesis, err)
 		}
 	} else {
 		genesisState, err = genesisDb.ReadGenesisState()
