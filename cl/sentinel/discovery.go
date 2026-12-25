@@ -59,8 +59,7 @@ func filterNonPrivatePeerAddresses(info *peer.AddrInfo) bool {
 	return len(info.Addrs) > 0
 }
 
-// getSubnetCoverage returns a count of peers for each attestation subnet (64 subnets)
-func (s *Sentinel) getSubnetCoverage() [attestationSubnetCount]int {
+func (s *Sentinel) getSubnetCoverage() []int {
 	coverage, _ := s.getSubnetCoverageWithPeers()
 	return coverage
 }
@@ -229,7 +228,7 @@ func (s *Sentinel) proactiveSubnetPeerSearch() {
 			s.evictIdlePeers(time.Now())
 		case <-searchTicker.C:
 			coverage := s.getSubnetCoverage()
-			underserved := underservedSubnets(&coverage)
+			underserved := underservedSubnets(coverage)
 			if len(underserved) == 0 {
 				log.Trace("[Sentinel] All subnets have sufficient peers")
 				continue
@@ -259,7 +258,7 @@ func (s *Sentinel) proactiveSubnetPeerSearch() {
 			postCoverage := s.getSubnetCoverage()
 			stillUnderserved := []int{}
 			atMin := 0
-			for i, count := range &postCoverage {
+			for i, count := range postCoverage {
 				if count >= minimumPeersPerSubnet {
 					atMin++
 				} else {
@@ -275,7 +274,7 @@ func (s *Sentinel) proactiveSubnetPeerSearch() {
 }
 
 // underservedSubnets returns the subnets with fewer than minimumPeersPerSubnet subscribers, the emptiest first.
-func underservedSubnets(coverage *[attestationSubnetCount]int) []subnetSearchState {
+func underservedSubnets(coverage []int) []subnetSearchState {
 	var underserved []subnetSearchState
 	for i, count := range coverage {
 		if count < minimumPeersPerSubnet {
@@ -290,9 +289,9 @@ func underservedSubnets(coverage *[attestationSubnetCount]int) []subnetSearchSta
 
 // coversUnderservedSubnet reports whether a peer advertising peerSubnets would add a subscriber to a subnet
 // below minimumPeersPerSubnet.
-func coversUnderservedSubnet(peerSubnets bitfield.Bitvector64, coverage *[attestationSubnetCount]int) bool {
-	for i := range attestationSubnetCount {
-		if peerSubnets[i/8]&(1<<(i%8)) != 0 && coverage[i] < minimumPeersPerSubnet {
+func coversUnderservedSubnet(peerSubnets bitfield.Bitvector64, coverage []int) bool {
+	for i, count := range coverage {
+		if peerSubnets[i/8]&(1<<(i%8)) != 0 && count < minimumPeersPerSubnet {
 			return true
 		}
 	}
@@ -301,16 +300,23 @@ func coversUnderservedSubnet(peerSubnets bitfield.Bitvector64, coverage *[attest
 
 // getSubnetCoverageWithPeers returns subnet coverage and which peers cover each subnet
 // Uses GossipSub's actual topic subscriptions (more accurate than ENR-based counting)
-func (s *Sentinel) getSubnetCoverageWithPeers() (coverage [attestationSubnetCount]int, subnetToPeers [attestationSubnetCount][]peer.ID) {
+func (s *Sentinel) getSubnetCoverageWithPeers() (coverage []int, subnetToPeers [attestationSubnetCount][]peer.ID) {
+	coverage = make([]int, attestationSubnetCount)
 	// Get current fork digest for topic construction
 	forkDigest, err := s.ethClock.CurrentForkDigest()
 	if err != nil {
 		log.Warn("[Sentinel] Failed to get current fork digest for subnet coverage", "err", err)
 		return coverage, subnetToPeers
 	}
+	version, err := s.ethClock.StateVersionByForkDigest(forkDigest)
+	if err != nil {
+		log.Warn("[Sentinel] Failed to get the fork version for subnet coverage", "err", err)
+		return coverage, subnetToPeers
+	}
+	coverage = coverage[:min(s.cfg.NetworkConfig.AttestationSubnetCountForVersion(version), attestationSubnetCount)]
 
 	// Query GossipSub for actual peers subscribed to each attestation subnet topic
-	for i := range attestationSubnetCount {
+	for i := range coverage {
 		topicName := gossip.TopicNameBeaconAttestation(uint64(i))
 		fullTopic := fmt.Sprintf("/eth2/%x/%s/%s", forkDigest, topicName, gossip.SSZSnappyCodec)
 		peers := s.p2p.Pubsub().ListPeers(fullTopic)
@@ -648,7 +654,7 @@ func (s *Sentinel) handleNewConnection(peerId peer.ID, direction network.Directi
 				var peerSubnets bitfield.Bitvector64
 				if err := node.Load(enr.WithEntry(s.cfg.NetworkConfig.AttSubnetKey, &peerSubnets)); err == nil && len(peerSubnets) == 8 {
 					coverage := s.getSubnetCoverage()
-					peerHelpsSubnets = coversUnderservedSubnet(peerSubnets, &coverage)
+					peerHelpsSubnets = coversUnderservedSubnet(peerSubnets, coverage)
 				}
 			}
 		}

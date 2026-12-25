@@ -12,9 +12,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func TestSelectIdlePeersTakesOnlyPeersIdleForTheWholeWindow(t *testing.T) {
@@ -100,8 +102,10 @@ func TestSubnetsOfConnectedPeersIgnoresTopicPeersThatAreGone(t *testing.T) {
 func idleTestSentinel(t *testing.T, local host.Host, lastUseful map[peer.ID]time.Time) *Sentinel {
 	t.Helper()
 	s := testSentinel(t, local)
+	s.cfg.NetworkConfig, _ = clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().CurrentForkDigest().Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
+	clock.EXPECT().StateVersionByForkDigest(common.Bytes4{1, 2, 3, 4}).Return(clparams.HezeVersion, nil).AnyTimes()
 	s.ethClock = clock
 	ps, err := pubsub.NewGossipSub(t.Context(), local)
 	require.NoError(t, err)
