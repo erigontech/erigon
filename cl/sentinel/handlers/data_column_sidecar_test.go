@@ -363,7 +363,7 @@ func serveRequestedColumns(t *testing.T, ctx context.Context, limit, slots uint6
 		req.Columns.Append(column)
 	}
 
-	return store, c.writeColumnsByRange(ctx, discardStream{}, tx, req, c.now(), 0, slots, slots)
+	return store, c.writeColumnsByRange(ctx, discardStream{}, tx, req, c.now(), 0, slots, slots, 0)
 }
 
 func TestDataColumnSidecarsByRangeServesAfterBloblessBlocks(t *testing.T) {
@@ -598,14 +598,17 @@ func TestDataColumnSidecarsByRangeEarliestAvailableSlot(t *testing.T) {
 	curSlot := getEthClock(t).GetCurrentSlot()
 	windowStart := cfg.DataColumnSidecarServeRangeStartSlot(curSlot)
 	backfilled := curSlot - 100
+	raised := curSlot - 10
 	keptFrom := clparams.CaplinConfig{ColumnKeepSlots: 1_000}.ColumnRetentionFloor(&cfg, curSlot)
 
 	for _, tc := range []struct {
-		name                   string
-		earliest, start, count uint64
-		refused, served        bool
+		name                          string
+		earliest, raise, start, count uint64
+		columns                       []uint64
+		emptyStore, refused, served   bool
 	}{
 		{name: "wholly below the earliest slot", earliest: backfilled, start: backfilled - 10, count: 5, refused: true},
+		{name: "below the earliest slot with no stored column", earliest: backfilled, start: backfilled - 10, count: 5, emptyStore: true, refused: true},
 		{name: "crosses the earliest slot", earliest: backfilled, start: backfilled - 2, count: 5, refused: true},
 		{name: "crosses the window start", earliest: backfilled, start: windowStart - 5, count: 100, refused: true},
 		{name: "keep slots below the window", earliest: keptFrom, start: keptFrom - 100, count: 5, refused: true},
@@ -613,10 +616,14 @@ func TestDataColumnSidecarsByRangeEarliestAvailableSlot(t *testing.T) {
 		{name: "earliest slot at the window start", earliest: windowStart, start: windowStart - 5, count: 100, served: true},
 		{name: "wholly below the window", earliest: backfilled, start: windowStart - 5, count: 5},
 		{name: "above the clock slot", earliest: curSlot + 1, start: curSlot + 100, count: 5},
+		{name: "held column below a custody raise", earliest: backfilled, raise: raised, start: backfilled, count: 5, served: true},
+		{name: "added column below a custody raise", earliest: backfilled, raise: raised, start: backfilled, count: 5, columns: []uint64{1}, refused: true},
+		{name: "held and added column below a custody raise", earliest: backfilled, raise: raised, start: backfilled, count: 5, columns: []uint64{0, 1}, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := peerdasstate.NewPeerDasState(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{})
 			state.SetEarliestAvailableSlot(tc.earliest)
+			state.SetCustodyRaiseSlot(tc.raise)
 			ctx, host, host1, beaconCfg, indiciesDB, columnStorage := setupDataColumnSidecarHandlerTestWithState(t, 0, state)
 
 			tx, err := indiciesDB.BeginRw(ctx)
@@ -624,30 +631,15 @@ func TestDataColumnSidecarsByRangeEarliestAvailableSlot(t *testing.T) {
 			defer tx.Rollback()
 			blocks := populateDatabaseWithBlocks(t, tests.NewMockBlockReader(), tx, tc.earliest, 0)
 			require.NoError(t, tx.Commit())
-			blockRoot, err := blocks[0].SignedBeaconBlockHeader().Header.HashSSZ()
-			require.NoError(t, err)
-			sidecar := cltypes.NewDataColumnSidecar()
-			sidecar.SignedBlockHeader.Header.Slot = tc.earliest
-			require.NoError(t, columnStorage.WriteColumnSidecars(ctx, blockRoot, 0, sidecar))
-
-			req := &cltypes.ColumnSidecarsByRangeRequest{
-				StartSlot: tc.start,
-				Count:     tc.count,
-				Columns:   solid.NewUint64ListSSZ(int(beaconCfg.NumberOfColumns)),
+			if !tc.emptyStore {
+				storeColumnSidecar(t, columnStorage, blocks[0], 0)
 			}
-			req.Columns.Append(0)
-			var reqBuf bytes.Buffer
-			require.NoError(t, ssz_snappy.EncodeAndWrite(&reqBuf, req))
 
-			stream, err := host1.NewStream(ctx, host.ID(), protocol.ID(communication.DataColumnSidecarsByRangeProtocolV1))
-			require.NoError(t, err)
-			t.Cleanup(func() { stream.Close() })
-			require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
-			_, err = stream.Write(reqBuf.Bytes())
-			require.NoError(t, err)
-			require.NoError(t, stream.CloseWrite())
-			reply, err := io.ReadAll(stream)
-			require.NoError(t, err)
+			columns := tc.columns
+			if columns == nil {
+				columns = []uint64{0}
+			}
+			reply := columnsByRangeReply(t, host, host1, beaconCfg, tc.start, tc.count, columns)
 
 			switch {
 			case tc.refused:
@@ -665,6 +657,75 @@ func TestDataColumnSidecarsByRangeEarliestAvailableSlot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDataColumnSidecarsByRangeBlocksBelowCustodyRaise(t *testing.T) {
+	first := getEthClock(t).GetCurrentSlot() - 100
+
+	for _, tc := range []struct {
+		name  string
+		raise uint64
+		want  []uint64
+	}{
+		{name: "stops at a block without the added column", raise: first + 3, want: []uint64{0, 1}},
+		{name: "serves a partial block at the raise slot", raise: first + 2, want: []uint64{0, 1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := peerdasstate.NewPeerDasState(&clparams.MainnetBeaconConfig, &clparams.NetworkConfig{})
+			state.SetEarliestAvailableSlot(first)
+			state.SetCustodyRaiseSlot(tc.raise)
+			ctx, host, host1, beaconCfg, indiciesDB, columnStorage := setupDataColumnSidecarHandlerTestWithState(t, 0, state)
+
+			tx, err := indiciesDB.BeginRw(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			blocks := populateDatabaseWithBlocks(t, tests.NewMockBlockReader(), tx, first, 2)
+			require.NoError(t, tx.Commit())
+			storeColumnSidecar(t, columnStorage, blocks[0], 0)
+			storeColumnSidecar(t, columnStorage, blocks[0], 1)
+			storeColumnSidecar(t, columnStorage, blocks[2], 0)
+
+			reply := columnsByRangeReply(t, host, host1, beaconCfg, first, 3, []uint64{0, 1})
+
+			got, _ := decodeColumnChunks(t, reply)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func storeColumnSidecar(t *testing.T, store blob_storage.DataColumnStorage, block *cltypes.SignedBeaconBlock, column uint64) {
+	t.Helper()
+	blockRoot, err := block.SignedBeaconBlockHeader().Header.HashSSZ()
+	require.NoError(t, err)
+	sidecar := cltypes.NewDataColumnSidecar()
+	sidecar.Index = column
+	sidecar.SignedBlockHeader.Header.Slot = block.Block.Slot
+	require.NoError(t, store.WriteColumnSidecars(t.Context(), blockRoot, int64(column), sidecar))
+}
+
+func columnsByRangeReply(t *testing.T, server, client host.Host, cfg *clparams.BeaconChainConfig, start, count uint64, columns []uint64) []byte {
+	t.Helper()
+	req := &cltypes.ColumnSidecarsByRangeRequest{
+		StartSlot: start,
+		Count:     count,
+		Columns:   solid.NewUint64ListSSZ(int(cfg.NumberOfColumns)),
+	}
+	for _, column := range columns {
+		req.Columns.Append(column)
+	}
+	var reqBuf bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&reqBuf, req))
+
+	stream, err := client.NewStream(t.Context(), server.ID(), protocol.ID(communication.DataColumnSidecarsByRangeProtocolV1))
+	require.NoError(t, err)
+	t.Cleanup(func() { stream.Close() })
+	require.NoError(t, stream.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = stream.Write(reqBuf.Bytes())
+	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
+	reply, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	return reply
 }
 
 func setupDataColumnSidecarHandlerTest(t *testing.T) (context.Context, host.Host, host.Host, *clparams.BeaconChainConfig) {

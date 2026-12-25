@@ -100,8 +100,18 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		return nil
 	}
 	effectiveStart := max(startSlot, c.beaconConfig.DataColumnSidecarServeRangeStartSlot(curSlot))
-	if effectiveStart < endSlot && effectiveStart < c.peerdasStateReader.GetEarliestAvailableSlot() {
-		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+	needAllColumnsBelow := uint64(0)
+	if effectiveStart < endSlot {
+		if earliest := c.peerdasStateReader.GetEarliestAvailableSlot(); effectiveStart < earliest {
+			stored, found, err := c.dataColumnStorage.EarliestStoredSlot()
+			if err != nil {
+				log.Debug("failed to read the earliest stored column slot", "error", err)
+			}
+			if err != nil || !found || effectiveStart < stored {
+				return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+			}
+			needAllColumnsBelow = earliest
+		}
 	}
 
 	tx, err := c.indiciesDB.BeginRo(requestCtx)
@@ -109,11 +119,11 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		return err
 	}
 	defer tx.Rollback()
-	return c.writeColumnsByRange(requestCtx, s, tx, req, start, startSlot, endSlot, curSlot)
+	return c.writeColumnsByRange(requestCtx, s, tx, req, start, startSlot, endSlot, curSlot, needAllColumnsBelow)
 }
 
 // writeColumnsByRange serves whole blocks. Columns a block does not store take none of the response limit.
-func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.Stream, tx kv.Tx, req *cltypes.ColumnSidecarsByRangeRequest, start time.Time, startSlot, endSlot, curSlot uint64) error {
+func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.Stream, tx kv.Tx, req *cltypes.ColumnSidecarsByRangeRequest, start time.Time, startSlot, endSlot, curSlot, needAllColumnsBelow uint64) error {
 	requested := make([]uint64, 0, req.Columns.Length())
 	req.Columns.Range(func(_ int, columnIndex uint64, _ int) bool {
 		requested = append(requested, columnIndex)
@@ -161,6 +171,19 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 		if err != nil {
 			log.Debug("failed to check if data column sidecar exists", "error", err)
 			return err
+		}
+		if slot < needAllColumnsBelow && len(columns) < len(requested) {
+			saved, err := c.dataColumnStorage.GetSavedColumnIndex(ctx, slot, blockRoot)
+			if err != nil {
+				log.Debug("failed to list the stored data column sidecars", "error", err)
+				return err
+			}
+			if len(saved) > 0 {
+				if served == 0 {
+					return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+				}
+				break
+			}
 		}
 		if len(columns) == 0 {
 			continue

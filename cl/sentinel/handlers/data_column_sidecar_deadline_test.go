@@ -207,13 +207,14 @@ func newColumnHandlerFixture(t *testing.T, step time.Duration, columns int) *col
 	}
 	return &columnHandlerFixture{
 		handlers: &ConsensusHandlers{
-			ctx:               t.Context(),
-			indiciesDB:        indiciesDB,
-			beaconConfig:      &cfg,
-			dataColumnStorage: store,
-			ethClock:          eth_clock.NewEthereumClock(uint64(time.Now().Add(-time.Hour).Unix()), common.Hash{}, &cfg),
-			rateLimiter:       newPeerRateLimiter(),
-			now:               clock.now,
+			ctx:                t.Context(),
+			indiciesDB:         indiciesDB,
+			beaconConfig:       &cfg,
+			dataColumnStorage:  store,
+			ethClock:           eth_clock.NewEthereumClock(uint64(time.Now().Add(-time.Hour).Unix()), common.Hash{}, &cfg),
+			rateLimiter:        newPeerRateLimiter(),
+			now:                clock.now,
+			peerdasStateReader: peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}),
 		},
 		db:      indiciesDB,
 		clock:   clock,
@@ -261,7 +262,6 @@ func (f *columnHandlerFixture) serveByRange(t *testing.T) error {
 	}
 	require.NoError(t, tx.Commit())
 
-	f.handlers.peerdasStateReader = peerdasstate.NewPeerDasState(f.handlers.beaconConfig, &clparams.NetworkConfig{})
 	f.queueRequest(t, &cltypes.ColumnSidecarsByRangeRequest{Count: 2, Columns: f.columns}, communication.DataColumnSidecarsByRangeProtocolV1)
 	return f.handlers.dataColumnSidecarsByRangeHandler(f.stream)
 }
