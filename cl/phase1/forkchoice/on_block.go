@@ -149,7 +149,7 @@ func (f *ForkChoiceStore) ValidateBlockForPublishing(block *cltypes.SignedBeacon
 	if parentState == nil {
 		return ErrMissingSegment
 	}
-	if err := transition.TransitionState(parentState, block, nil, true); err != nil {
+	if err := transition.TransitionStateWithObserver(parentState, block, nil, true, f.loadBlockVerificationObserver()); err != nil {
 		return invalidBlockError(err)
 	}
 	return nil

@@ -30,6 +30,7 @@ type BlockRewardsCollector struct {
 }
 
 type impl struct {
-	FullValidation        bool
-	BlockRewardsCollector *BlockRewardsCollector
+	FullValidation            bool
+	BlockRewardsCollector     *BlockRewardsCollector
+	BlockVerificationObserver BlockVerificationObserver
 }
