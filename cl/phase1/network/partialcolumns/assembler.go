@@ -294,8 +294,8 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	return nil
 }
 
-// makeRoom drops queued copies until n more of s fit. It takes them from the sources with the most queued cells first,
-// but leaves each source at least as many as s has. So a few sources that send many cells cannot keep out the others.
+// makeRoom tries to make room for n more copies of s. It drops copies of the sources with the most queued cells first,
+// but leaves each source at least as many cells as s has.
 func (b *block) makeRoom(s *source, n int) {
 	need := b.queuedCopies + n - b.budget
 	if n == 0 || need <= 0 {

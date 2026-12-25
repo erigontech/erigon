@@ -463,8 +463,11 @@ func TestAssemblerLimitsCopies(t *testing.T) {
 			h.send(fmt.Sprint(i), testCells(1, blobs)...)
 		}
 		require.Equal(t, limit/blobs*blobs, h.blocks[testRoot].queuedCopies, "a source queues each cell once")
-		require.ErrorIs(t, h.addCells("last", testRoot, testCells(1, blobs)), errQueueFull)
+		require.NotZero(t, limit%blobs, "the block takes only a part of the last message")
+		repeated := slices.Concat(testCells(1, blobs), testCells(1, blobs))
+		require.ErrorIs(t, h.addCells("last", testRoot, repeated), errQueueFull)
 		require.Equal(t, limit, h.blocks[testRoot].queuedCopies)
+		require.Len(t, h.blocks[testRoot].sources["last"].queued, limit%blobs)
 		other := common.Hash{2}
 		h.addBlock(testBlock(other, 11, blobs, 1))
 		require.NoError(t, h.addCells("a", other, testCells(1, blobs)))
