@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
+	debugtracer "github.com/erigontech/erigon/execution/tracing/tracers/debug"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -51,17 +52,22 @@ func traceDelegatedTransaction(t *testing.T, ts *state.TransactionState, tx type
 
 func tracePrestate(t *testing.T, ts *state.TransactionState, tx types.Transaction, sender accounts.Address, tracerConfig string, frameFails bool) json.RawMessage {
 	t.Helper()
-	return traceTransaction(t, ts, tx, sender, "prestateTracer", tracerConfig, frameFails)
+	return traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracer", tracerConfig), frameFails)
 }
 
-func traceTransaction(t *testing.T, ts *state.TransactionState, tx types.Transaction, sender accounts.Address, tracerName, tracerConfig string, frameFails bool) json.RawMessage {
+func newTracer(t *testing.T, name, config string) *tracers.Tracer {
+	t.Helper()
+	tracer, err := tracers.New(name, new(tracers.Context), json.RawMessage(config))
+	require.NoError(t, err)
+	return tracer
+}
+
+func traceTransaction(t *testing.T, ts *state.TransactionState, tx types.Transaction, sender accounts.Address, tracer *tracers.Tracer, frameFails bool) json.RawMessage {
 	t.Helper()
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = new(uint64)
 	block := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000}
 	msg, err := tx.AsMessage(*types.MakeSigner(config, block.BlockNumber, block.Time), &block.BaseFee, block.Rules(config))
-	require.NoError(t, err)
-	tracer, err := tracers.New(tracerName, new(tracers.Context), json.RawMessage(tracerConfig))
 	require.NoError(t, err)
 	ts.SetHooks(tracer.Hooks)
 	evm := vm.NewEVM(block, protocol.NewEVMTxContext(msg), ts, config, vm.Config{NoBaseFee: true, Tracer: tracer.Hooks})
@@ -162,11 +168,20 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 		require.Equal(t, storage(oldVerifier, oldKey), pre[sender].Storage)
 	})
 
-	t.Run("read by a VERIFY frame under the mux tracer", func(t *testing.T) {
+	t.Run("read by a VERIFY frame under a tracer that forwards to the prestate tracer", func(t *testing.T) {
 		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: frames}
-		var mux struct{ PrestateTracer prestateTrace }
-		require.NoError(t, json.Unmarshal(traceTransaction(t, keyedState(t), tx, sender, "muxTracer", `{"prestateTracer":{}}`, false), &mux))
-		require.Equal(t, storage(oldVerifier, oldKey), mux.PrestateTracer[sender].Storage)
+		t.Run("mux tracer", func(t *testing.T) {
+			var mux struct{ PrestateTracer prestateTrace }
+			tracer := newTracer(t, "muxTracer", `{"prestateTracer":{}}`)
+			require.NoError(t, json.Unmarshal(traceTransaction(t, keyedState(t), tx, sender, tracer, false), &mux))
+			require.Equal(t, storage(oldVerifier, oldKey), mux.PrestateTracer[sender].Storage)
+		})
+		t.Run("debug tracer", func(t *testing.T) {
+			var pre prestateTrace
+			tracer := debugtracer.New(t.TempDir(), debugtracer.WithWrappedTracer(newTracer(t, "prestateTracer", "{}")))
+			require.NoError(t, json.Unmarshal(traceTransaction(t, keyedState(t), tx, sender, tracer, false), &pre))
+			require.Equal(t, storage(oldVerifier, oldKey), pre[sender].Storage)
+		})
 	})
 
 	setKey := types.Frame{
@@ -190,6 +205,27 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 		return ts
 	}
 	becomeKeyed := types.Frame{Mode: types.FrameSender, Data: []byte{1, 1}, Limits: mdgas.MdGas{Execution: 50_000, State: params.StateGasAuthBase}}
+
+	t.Run("under the legacy JS prestate tracer", func(t *testing.T) {
+		afterSetKey := storage(oldVerifier, oldKey)
+		afterSetKey[types.FrameKeySlot(2).Value()] = common.Hash{}
+		for name, tc := range map[string]struct {
+			body []types.Frame
+			want map[common.Hash]common.Hash
+		}{
+			"read by a VERIFY frame": {want: storage(oldVerifier, oldKey)},
+			"written by set-key":     {body: []types.Frame{setKey}, want: afterSetKey},
+		} {
+			t.Run(name, func(t *testing.T) {
+				tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), tc.body...)}
+				var pre prestateTrace
+				require.NoError(t, json.Unmarshal(traceTransaction(t, keyedState(t), tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), false), &pre))
+				require.Equal(t, tc.want, pre[sender].Storage)
+				require.Equal(t, "0x5f5e100", pre[sender].Balance, "the sender's balance before the transaction")
+				require.Zero(t, pre[sender].Nonce)
+			})
+		}
+	})
 
 	t.Run("written by set-key", func(t *testing.T) {
 		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), setKey)}
@@ -249,7 +285,7 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 			return types.Frame{Mode: types.FrameSender, Data: data, Limits: mdgas.MdGas{Execution: 50_000}}
 		}
 		toWallet := setDelegate(append(make([]byte, 19), 0x70, 0)...)
-		unpayable := func(frame types.Frame) types.Frame {
+		valueSenderLacks := func(frame types.Frame) types.Frame {
 			frame.Value = *uint256.NewInt(1_000_000_000_000_000_000)
 			return frame
 		}
@@ -260,8 +296,8 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 			"set-delegate with data of the wrong length":     {setDelegate(0, 1)},
 			"set-delegate to the zero address":               {setDelegate(make([]byte, 21)...)},
 			"set-delegate to the default account":            {setDelegate(append([]byte{0}, types.FrameDefaultAccount[:]...)...)},
-			"set-delegate with a value the sender lacks":     {unpayable(toWallet)},
-			"set-key with a value the sender lacks":          {unpayable(setKey)},
+			"set-delegate with a value the sender lacks":     {valueSenderLacks(toWallet)},
+			"set-key with a value the sender lacks":          {valueSenderLacks(setKey)},
 			"set-delegate without gas for the target access": {noAccessGas},
 		} {
 			t.Run(name, func(t *testing.T) {
