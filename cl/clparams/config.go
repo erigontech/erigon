@@ -1490,6 +1490,9 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	if beaconCfg.MaxValidatorsPerCommittee > MaxSupportedValidatorsPerCommittee {
 		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("MAX_VALIDATORS_PER_COMMITTEE exceeds supported limit: %d > %d", beaconCfg.MaxValidatorsPerCommittee, uint64(MaxSupportedValidatorsPerCommittee))
 	}
+	if limit := beaconCfg.AttestingSetLimit; beaconCfg.IzarForkEpoch != math.MaxUint64 && (beaconCfg.CoreSize > limit || beaconCfg.OrbitSize > limit-beaconCfg.CoreSize) {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("CORE_SIZE %d plus ORBIT_SIZE %d exceeds ATTESTING_SET_LIMIT %d", beaconCfg.CoreSize, beaconCfg.OrbitSize, limit)
+	}
 
 	// setup network config
 	if err := yaml.Unmarshal(b, &networkConfig); err != nil {
