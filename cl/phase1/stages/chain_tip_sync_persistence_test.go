@@ -239,6 +239,42 @@ func TestForwardSyncDoesNotCountOrCollectIgnoredBlock(t *testing.T) {
 	require.Equal(t, initialProgress, progress)
 }
 
+func TestForwardSyncDumpsCanonicalBlockWithoutStateFile(t *testing.T) {
+	f := newAncestorLookupFixtureWithoutParent(t)
+	block := f.parent
+	require.EqualValues(t, 64, block.Block.Slot)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, f.cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, writeDownloadedBlock(tx, block, nil, false, false))
+		_, canonical, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
+		require.NoError(t, err)
+		require.True(t, canonical)
+		return nil
+	}))
+	require.False(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root))
+
+	_, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), f.cfg, block.Block.Slot-1, false, []*cltypes.SignedBeaconBlock{block}, nil)
+	require.NoError(t, err)
+	require.Equal(t, block.Block.Slot, imported)
+	require.True(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root), "missing fork-graph state file for %x", root)
+}
+
+func TestForwardSyncSkipsExistingStateFile(t *testing.T) {
+	f := newAncestorLookupFixture(t)
+	block := f.parent
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, f.cfg.forkChoice.DumpBeaconStateOnDisk(f.graph.parentState))
+	require.True(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root))
+	f.graph.ForkGraph = failingDumpForkGraph{ForkGraph: f.graph.ForkGraph, err: errors.New("unexpected dump")}
+	f.graph.onState = func() { t.Error("unexpected state lookup for an existing dump") }
+
+	_, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), f.cfg, block.Block.Slot-1, false, []*cltypes.SignedBeaconBlock{block}, nil)
+	require.NoError(t, err)
+	require.Equal(t, block.Block.Slot, imported)
+}
+
 func TestForwardSyncContinuesAfterCheckpointStateReadError(t *testing.T) {
 	beaconCfg := &clparams.MainnetBeaconConfig
 	checkpointSlot := beaconCfg.FuluForkEpoch * beaconCfg.SlotsPerEpoch
