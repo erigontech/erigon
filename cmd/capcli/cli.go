@@ -460,12 +460,7 @@ func (c *DumpSnapshots) Run(ctx context.Context) error {
 		return err
 	}
 
-	salt, err := snaptype.GetIndexSalt(dirs.Snap, log.Root())
-	if err != nil {
-		return err
-	}
-
-	return freezeblocks.DumpBeaconBlocks(ctx, db, 0, to, salt, dirs, estimate.CompressSnapshot.Workers(), log.LvlInfo, log.Root())
+	return freezeblocks.DumpBeaconBlocks(ctx, db, 0, to, 0, dirs, estimate.CompressSnapshot.Workers(), log.LvlInfo, log.Root())
 }
 
 type CheckSnapshots struct {
@@ -1363,15 +1358,10 @@ func (c *DumpBlobsSnapshots) Run(ctx context.Context) error {
 	}
 	log.Info("Dumping blob segments", "segments", len(starts), "to", to, "frozenBlocks", frozenBlocks, "overwrite", c.Overwrite)
 
-	salt, err := snaptype.GetIndexSalt(dirs.Snap, log.Root())
-	if err != nil {
-		return err
-	}
-
 	blobCount := freezeblocks.BlobCountFromBlocks(ctx, csn, freezeblocks.NewBeaconSnapshotReader(csn, nil, beaconConfig))
 
 	for _, start := range starts {
-		if err := dumpBlobSegment(ctx, db, blobStorage, start, salt, dirs, blobCount); err != nil {
+		if err := dumpBlobSegment(ctx, db, blobStorage, start, 0, dirs, blobCount); err != nil {
 			return err
 		}
 	}
@@ -1731,10 +1721,6 @@ func (c *DumpStateSnapshots) Run(ctx context.Context) error {
 	freezingCfg := ethconfig.Defaults.Snapshot
 	freezingCfg.ChainName = c.Chain
 
-	salt, err := snaptype.GetIndexSalt(dirs.Snap, log.Root())
-	if err != nil {
-		return err
-	}
 	snTypes := snapshotsync.MakeCaplinStateSnapshotsTypes(db, beaconConfig)
 	stateSn := snapshotsync.NewCaplinStateSnapshots(freezingCfg, dirs, snTypes, log.Root())
 	if err := stateSn.OpenFolder(); err != nil {
@@ -1744,7 +1730,7 @@ func (c *DumpStateSnapshots) Run(ctx context.Context) error {
 	r, _ := stateSn.Get(kv.BlockRoot, 999424)
 	fmt.Printf("%x\n", r)
 
-	if err := stateSn.DumpCaplinState(ctx, to, c.StepSize, salt, dirs, runtime.NumCPU(), log.LvlInfo, log.Root()); err != nil {
+	if err := stateSn.DumpCaplinState(ctx, to, c.StepSize, 0, dirs, runtime.NumCPU(), log.LvlInfo, log.Root()); err != nil {
 		return err
 	}
 	if err := stateSn.OpenFolder(); err != nil {
