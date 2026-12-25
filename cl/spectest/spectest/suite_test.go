@@ -10,12 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func runSuiteTest(t *testing.T) ([]byte, error) {
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$")
-	cmd.Env = append(os.Environ(), "ERIGON_SPECTEST_CHILD="+t.Name())
-	return cmd.CombinedOutput()
-}
-
 func TestRunCasesReadsFixture(t *testing.T) {
 	root := fstest.MapFS{
 		"mainnet/gloas/fork/fork/pyspec_tests/case/meta.yaml": {Data: []byte("value: 42")},
@@ -67,7 +61,9 @@ func TestRunCasesFailsOnUnregisteredRunnerOrHandler(t *testing.T) {
 		return
 	}
 
-	output, err := runSuiteTest(t)
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), "ERIGON_SPECTEST_CHILD="+t.Name())
+	output, err := cmd.CombinedOutput()
 	require.Error(t, err)
 	require.Contains(t, string(output), "handler not found: networking/gossip_unregistered")
 	require.Contains(t, string(output), "runner not found: unregistered_runner")
