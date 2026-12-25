@@ -280,7 +280,7 @@ func (f *ForkChoiceStore) isHeadWeakWith(root common.Hash, justifiedState *check
 				continue
 			}
 			vi := int(validatorIndex)
-			if vi < justifiedState.validatorSetSize {
+			if vi < justifiedState.validatorSetSize && (justifiedState.forkChoiceVoters == nil || readFromBitset(justifiedState.forkChoiceVoters, vi)) {
 				weight += justifiedState.balances[vi]
 			}
 		}
@@ -293,10 +293,12 @@ func (f *ForkChoiceStore) isHeadWeakWith(root common.Hash, justifiedState *check
 func (f *ForkChoiceStore) headEpochCommitteeState(root common.Hash, headSlot uint64, justifiedState *checkpointState) *checkpointState {
 	headEpoch := f.computeEpochAtSlot(headSlot)
 	boundary := f.getAncestor(f.getNodeForRoot(root), f.computeStartSlotAtEpoch(headEpoch))
-	if shuffled, _, ok := caches.GetShuffledIndicies(f.beaconCfg, headEpoch, func(slot uint64) (common.Hash, common.Hash, bool) {
-		return f.getAncestor(boundary, slot).Root, common.Hash{}, true
-	}); ok {
-		return &checkpointState{beaconConfig: f.beaconCfg, shuffledSet: shuffled}
+	if f.beaconCfg.GetCurrentStateVersion(headEpoch) < clparams.IzarVersion {
+		if shuffled, _, ok := caches.GetShuffledIndicies(f.beaconCfg, headEpoch, func(slot uint64) (common.Hash, common.Hash, bool) {
+			return f.getAncestor(boundary, slot).Root, common.Hash{}, true
+		}); ok {
+			return &checkpointState{beaconConfig: f.beaconCfg, shuffledSet: shuffled}
+		}
 	}
 	if cached, ok := f.checkpointStates.Load(solid.Checkpoint{Epoch: headEpoch, Root: boundary.Root}); ok {
 		return cached.(*checkpointState)

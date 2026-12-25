@@ -161,13 +161,13 @@ func testNodeIdentityAtPQ(t *testing.T, pqEpoch uint64) {
 	require.True(t, enr.IsNotFound(node.Load(enr.WithEntry(netCfg.SyncCommsSubnetKey, new([1]byte)))))
 	var attnets [8]byte
 	require.NoError(t, node.Load(enr.WithEntry(netCfg.AttSubnetKey, &attnets)))
-	require.Equal(t, [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, attnets)
+	require.Equal(t, [8]byte{0x01}, attnets)
 	_, _, _, _, metadata := s.Identity()
 	require.Nil(t, metadata.Syncnets)
 	require.Equal(t, attnets, metadata.Attnets)
 	require.Equal(t, uint64(8), *metadata.CustodyGroupCount)
 	require.Equal(t, map[string]any{
-		"seq_number": strconv.FormatUint(node.Seq(), 10), "attnets": "0xffffffffffffffff", "custody_group_count": "8",
+		"seq_number": strconv.FormatUint(node.Seq(), 10), "attnets": "0x0100000000000000", "custody_group_count": "8",
 	}, data["metadata"])
 	s.LocalNode().Set(enr.WithEntry(netCfg.CgcKey, uint64(9)))
 	resp, err = a.GetEthV1NodeIdentity(httptest.NewRecorder(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/node/identity", http.NoBody))

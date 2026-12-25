@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 
@@ -371,8 +372,19 @@ func (f *ForkChoiceStore) putCopyDestination(s *state.CachingBeaconState) {
 	}
 }
 
+// checkpointForForkChoice advances pre-Izar checkpoints to IzarForkEpoch once the store is in Izar.
+func (f *ForkChoiceStore) checkpointForForkChoice(checkpoint solid.Checkpoint) solid.Checkpoint {
+	if f.beaconCfg.IzarForkEpoch != math.MaxUint64 &&
+		f.computeEpochAtSlot(f.Slot()) >= f.beaconCfg.IzarForkEpoch &&
+		checkpoint.Epoch < f.beaconCfg.IzarForkEpoch {
+		return solid.Checkpoint{Epoch: f.beaconCfg.IzarForkEpoch, Root: checkpoint.Root}
+	}
+	return checkpoint
+}
+
 // getCheckpointState computes and caches checkpoint states.
 func (f *ForkChoiceStore) getCheckpointState(checkpoint solid.Checkpoint) (*checkpointState, error) {
+	checkpoint = f.checkpointForForkChoice(checkpoint)
 	if cached, ok := f.checkpointStates.Load(checkpoint); ok {
 		return cached.(*checkpointState), nil
 	}
@@ -405,6 +417,7 @@ func (f *ForkChoiceStore) getCheckpointState(checkpoint solid.Checkpoint) (*chec
 }
 
 func (f *ForkChoiceStore) getCheckpointStateLocked(checkpoint solid.Checkpoint) (*checkpointState, error) {
+	checkpoint = f.checkpointForForkChoice(checkpoint)
 	if cached, ok := f.checkpointStates.Load(checkpoint); ok {
 		return cached.(*checkpointState), nil
 	}
@@ -459,26 +472,35 @@ func (f *ForkChoiceStore) buildCheckpointState(checkpoint solid.Checkpoint, base
 		}
 	}
 	epoch := state.Epoch(baseState.BeaconState)
-	var shuffledSet []uint32
-	if f.beaconCfg.MinSeedLookahead == 1 && f.beaconCfg.MaxSeedLookahead >= 1 && epoch < f.beaconCfg.IzarForkEpoch && baseState.Version() < clparams.IzarVersion {
-		dependentSlot := computeShufflingDependentSlot(epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
-		if root, err := baseState.GetBlockRootAtSlot(dependentSlot); err == nil {
-			shuffledSet, _ = caches.ShuffledIndiciesCacheGlobal.Get(epoch, root)
+	var cs *checkpointState
+	if baseState.Version() >= clparams.IzarVersion {
+		var err error
+		cs, err = newIzarCheckpointState(baseState, epoch, checkpoint)
+		if err != nil {
+			return nil, err
 		}
+	} else {
+		var shuffledSet []uint32
+		if f.beaconCfg.MinSeedLookahead == 1 && f.beaconCfg.MaxSeedLookahead >= 1 && epoch < f.beaconCfg.IzarForkEpoch {
+			dependentSlot := computeShufflingDependentSlot(epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
+			if root, err := baseState.GetBlockRootAtSlot(dependentSlot); err == nil {
+				shuffledSet, _ = caches.ShuffledIndiciesCacheGlobal.Get(epoch, root)
+			}
+		}
+		mixes := baseState.RandaoMixes()
+		f.publicKeysRegistry.AddState(checkpoint, baseState)
+		cs = newCheckpointState(f.beaconCfg, f.publicKeysRegistry, baseState.ValidatorSet(),
+			mixes, baseState.GenesisValidatorsRoot(), baseState.Fork(), getUnslashedActiveBalance(baseState), epoch, checkpoint, shuffledSet)
 	}
-	mixes := baseState.RandaoMixes()
-	f.publicKeysRegistry.AddState(checkpoint, baseState)
-	checkpointState := newCheckpointState(f.beaconCfg, f.publicKeysRegistry, baseState.ValidatorSet(),
-		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork(), getUnslashedActiveBalance(baseState), epoch, checkpoint, shuffledSet)
 	if f.belowFinalized(checkpoint) {
-		return checkpointState, nil
+		return cs, nil
 	}
 	// Cache in memory what we are left with.
-	f.storeCheckpointState(checkpoint, checkpointState)
+	f.storeCheckpointState(checkpoint, cs)
 	if f.belowFinalized(checkpoint) {
 		f.checkpointStates.Delete(checkpoint)
 	}
-	return checkpointState, nil
+	return cs, nil
 }
 
 func (f *ForkChoiceStore) belowFinalized(checkpoint solid.Checkpoint) bool {
@@ -496,13 +518,14 @@ func (f *ForkChoiceStore) storeCheckpointState(checkpoint solid.Checkpoint, chec
 	f.checkpointStates.Store(checkpoint, checkpointState)
 	for {
 		justified := f.justifiedCheckpoint.Load().(solid.Checkpoint)
+		effectiveJustified := f.checkpointForForkChoice(justified)
 		count := 0
 		var oldest solid.Checkpoint
 		hasOldest := false
 		f.checkpointStates.Range(func(key, _ any) bool {
 			count++
 			candidate := key.(solid.Checkpoint)
-			if candidate == justified || candidate == checkpoint {
+			if candidate == justified || candidate == effectiveJustified || candidate == checkpoint {
 				return true
 			}
 			if !hasOldest || candidate.Epoch < oldest.Epoch {

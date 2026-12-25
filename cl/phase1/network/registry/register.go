@@ -66,7 +66,7 @@ func RegisterGossipServices(
 	add(gossip.RegisterGossipService(gm, blsToExecutionChangeService, waitReady, gossip.WithBeginVersion(clparams.CapellaVersion), gossip.WithEndVersion(clparams.IzarVersion)))
 	add(gossip.RegisterGossipService(gm, proposerSlashingService, waitReady))
 	attestationWindow := 6 * time.Second
-	add(gossip.RegisterGossipService(gm, attestationService, stallWaitReady, withPeerTimeBasedRateLimiter(attestationWindow, func() int {
+	add(gossip.RegisterGossipService(gm, attestationService, stallWaitReady, withAttestationSubnetsOfFork(gm.NetworkConfig()), withPeerTimeBasedRateLimiter(attestationWindow, func() int {
 		return max(250, int(gm.ExpectedAttestations(attestationWindow, activeValidatorCount())*3/2))
 	})))
 	add(gossip.RegisterGossipService(gm, blobService, gossip.WithBeginVersion(clparams.DenebVersion), gossip.WithEndVersion(clparams.FuluVersion), withBlobSidecarSubnetsOfFork(beaconCfg), withGlobalTimeBasedRateLimiter(6*time.Second, func() int { return 32 })))
@@ -80,6 +80,14 @@ func RegisterGossipServices(
 	add(gossip.RegisterGossipService(gm, executionPayloadBidService, waitReady, gossip.WithBeginVersion(clparams.GloasVersion), withRateLimiterByPeer(8, 16)))
 
 	log.Info("[GossipManager] Registered services", "subscribed", subscribed, "expired", expired)
+}
+
+func withAttestationSubnetsOfFork(netCfg *clparams.NetworkConfig) gossip.ServiceOption {
+	return gossip.WithTopicFilter(func(name string, version clparams.StateVersion) bool {
+		var subnet uint64
+		_, err := fmt.Sscanf(name, clgossip.TopicNamePrefixBeaconAttestation, &subnet)
+		return err == nil && subnet < netCfg.AttestationSubnetCountForVersion(version)
+	})
 }
 
 func withBlobSidecarSubnetsOfFork(beaconCfg *clparams.BeaconChainConfig) gossip.ServiceOption {

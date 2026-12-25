@@ -44,6 +44,8 @@ type checkpointState struct {
 	// bitlists of active indexes and slashed indexes
 	actives  []byte
 	slasheds []byte
+	// core validators for Izar fork choice; nil before Izar (uses actives).
+	forkChoiceVoters []byte
 
 	publicKeysRegistry public_keys_registry.PublicKeyRegistry
 
@@ -165,6 +167,73 @@ func (c *checkpointState) beaconCommittee(slot, committeeIndex uint64) ([]uint32
 	start := (validatorCount * index) / committeeCount
 	end := (validatorCount * (index + 1)) / committeeCount
 	return c.shuffledSet[start:end:end], committeesPerSlot
+}
+
+func (c *checkpointState) isForkChoiceVoter(index int) bool {
+	if c.forkChoiceVoters != nil {
+		return readFromBitset(c.forkChoiceVoters, index)
+	}
+	return readFromBitset(c.actives, index)
+}
+
+func newIzarCheckpointState(baseState *corestate.CachingBeaconState, epoch uint64, checkpoint solid.Checkpoint) (*checkpointState, error) {
+	cfg := baseState.BeaconConfig()
+	set, err := corestate.GetAttestingSet(baseState, epoch)
+	if err != nil {
+		return nil, err
+	}
+	validatorCount := baseState.ValidatorLength()
+	corestate.CheckValidatorCountFitsUint32(validatorCount)
+	bitsetSize := (validatorCount + 7) / 8
+	actives := make([]byte, bitsetSize)
+	forkChoiceVoters := make([]byte, bitsetSize)
+	slasheds := make([]byte, bitsetSize)
+	balances := make([]uint64, validatorCount)
+
+	var unslashedCoreBalance uint64
+	for i := range set.Core.Length() {
+		idx := int(set.Core.Get(i))
+		validator, err := baseState.ValidatorForValidatorIndex(idx)
+		if err != nil {
+			return nil, err
+		}
+		eb := validator.EffectiveBalance()
+		slashed := validator.Slashed()
+		balances[idx] = eb
+		writeToBitset(actives, idx, true)
+		writeToBitset(forkChoiceVoters, idx, true)
+		writeToBitset(slasheds, idx, slashed)
+		if !slashed {
+			unslashedCoreBalance += eb
+		}
+	}
+	for i := range set.Orbit.Length() {
+		writeToBitset(actives, int(set.Orbit.Get(i)), true)
+	}
+	unslashedCoreBalance = max(cfg.EffectiveBalanceIncrement, unslashedCoreBalance)
+
+	c := &checkpointState{
+		beaconConfig:           cfg,
+		balances:               balances,
+		genesisValidatorsRoot:  baseState.GenesisValidatorsRoot(),
+		fork:                   baseState.Fork(),
+		unslashedActiveBalance: unslashedCoreBalance,
+		slasheds:               slasheds,
+		actives:                actives,
+		forkChoiceVoters:       forkChoiceVoters,
+		validatorSetSize:       validatorCount,
+		checkpoint:             checkpoint,
+		epoch:                  epoch,
+	}
+	activeIndices := baseState.GetActiveValidatorsIndices(epoch)
+	mixPosition := (epoch + cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1) %
+		cfg.EpochsPerHistoricalVector
+	mix := baseState.RandaoMixes().Get(int(mixPosition))
+	start := time.Now()
+	c.shuffledSet = shuffling.ComputeShuffledIndicies(cfg, mix, activeIndices, activeIndices, epoch*cfg.SlotsPerEpoch)
+	shuffling_metrics.ObserveComputeShuffledIndiciesTime(start)
+	monitor.ObserveActiveValidatorsCount(len(c.shuffledSet))
+	return c, nil
 }
 
 func (c *checkpointState) getActiveIndicies() (activeIndicies []uint32) {

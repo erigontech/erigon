@@ -222,7 +222,7 @@ func TestGossipSubscriptionFilterIzar(t *testing.T) {
 			check(gossip.TopicNameSyncCommittee(i), epoch < 5)
 		}
 		for i := range uint64(64) {
-			check(gossip.TopicNameBeaconAttestation(i), true)
+			check(gossip.TopicNameBeaconAttestation(i), epoch < 5 || i == 0)
 		}
 	}
 

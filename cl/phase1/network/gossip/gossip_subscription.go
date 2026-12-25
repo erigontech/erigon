@@ -3,6 +3,8 @@ package gossip
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -10,6 +12,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/p2p"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -49,12 +52,20 @@ func (t *TopicSubscriptions) AllTopics() []string {
 }
 
 func (t *TopicSubscriptions) subscribedAttestationSubnetCount() uint64 {
+	return t.subscribedAttestationSubnetCountForPrefix("")
+}
+
+func (t *TopicSubscriptions) subscribedAttestationSubnetCountForDigest(digest common.Bytes4) uint64 {
+	return t.subscribedAttestationSubnetCountForPrefix(fmt.Sprintf("/eth2/%x/", digest))
+}
+
+func (t *TopicSubscriptions) subscribedAttestationSubnetCountForPrefix(prefix string) uint64 {
 	t.mutex.RLock()
 	defer t.mutex.RUnlock()
 
 	subnets := make(map[int]struct{})
 	for topic, subscription := range t.subs {
-		if subscription.sub == nil {
+		if subscription.sub == nil || (prefix != "" && !strings.HasPrefix(topic, prefix)) {
 			continue
 		}
 		name := gossip.ExtractTopicName(topic)

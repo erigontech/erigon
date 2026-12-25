@@ -2363,3 +2363,82 @@ func TestForkResubscribeCopiesOldDigestTopicsAfterActivation(t *testing.T) {
 
 	requireSubscribedEventually(t, gm, composeTopic(newDigest, name))
 }
+
+func TestHezeIzarOverlapAttestationBounds(t *testing.T) {
+	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	beaconCfg := *beaconConfig
+	beaconCfg.AltairForkEpoch = 0
+	beaconCfg.BellatrixForkEpoch = 0
+	beaconCfg.CapellaForkEpoch = 0
+	beaconCfg.DenebForkEpoch = 0
+	beaconCfg.ElectraForkEpoch = 0
+	beaconCfg.FuluForkEpoch = 0
+	beaconCfg.GloasForkEpoch = 0
+	beaconCfg.HezeForkEpoch = 0
+	beaconCfg.IzarForkEpoch = 10
+	hezeDigest := common.Bytes4{0x11, 0x11, 0x11, 0x11}
+	izarDigest := common.Bytes4{0x22, 0x22, 0x22, 0x22}
+
+	epoch := uint64(10)
+	currentDigest := izarDigest
+	var digestErr error
+
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetCurrentEpoch().DoAndReturn(func() uint64 { return epoch }).AnyTimes()
+	clock.EXPECT().CurrentForkDigest().DoAndReturn(func() (common.Bytes4, error) { return currentDigest, digestErr }).AnyTimes()
+
+	h, err := libp2p.New(libp2p.NoListenAddrs)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+	ps, err := pubsub.NewGossipSub(t.Context(), h)
+	require.NoError(t, err)
+
+	mockP2P := mock_services.NewMockP2PManager(ctrl)
+	mockP2P.EXPECT().Pubsub().Return(ps).AnyTimes()
+	mockP2P.EXPECT().UpdateENRSyncNets(gomock.Any(), gomock.Any()).AnyTimes()
+	subs := NewTopicSubscriptions(t.Context(), mockP2P)
+	validator := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
+		return pubsub.ValidationAccept
+	}
+	expiry := time.Now().Add(time.Hour)
+	addSub := func(digest common.Bytes4, name string, subscribe bool) string {
+		t.Helper()
+		topic := composeTopic(digest, name)
+		handle, err := ps.Join(topic)
+		require.NoError(t, err)
+		require.NoError(t, subs.Add(topic, handle, validator))
+		if subscribe {
+			require.NoError(t, subs.SubscribeWithExpiry(topic, expiry))
+		}
+		return topic
+	}
+
+	for i := range networkConfig.AttestationSubnetCount {
+		addSub(hezeDigest, gossipnames.TopicNameBeaconAttestation(i), true)
+	}
+
+	gm := &GossipManager{
+		beaconConfig:  &beaconCfg,
+		networkConfig: networkConfig,
+		ethClock:      clock,
+		subscriptions: subs,
+	}
+
+	require.Equal(t, uint64(0), gm.ExpectedAttestations(12*time.Second, 3200))
+	require.Equal(t, 1.0, gm.adaptableTrafficMultiplier())
+
+	addSub(izarDigest, gossipnames.TopicNameBeaconAttestation(0), true)
+	require.Equal(t, uint64(100), gm.ExpectedAttestations(12*time.Second, 3200))
+	require.Equal(t, 9.0, gm.adaptableTrafficMultiplier())
+
+	epoch = 9
+	currentDigest = hezeDigest
+	require.Equal(t, uint64(100), gm.ExpectedAttestations(12*time.Second, 3200))
+	require.Equal(t, 9.0, gm.adaptableTrafficMultiplier())
+
+	epoch = 10
+	digestErr = errors.New("digest unavailable")
+	require.Equal(t, uint64(100), gm.ExpectedAttestations(12*time.Second, 3200))
+	require.Equal(t, 9.0, gm.adaptableTrafficMultiplier())
+}

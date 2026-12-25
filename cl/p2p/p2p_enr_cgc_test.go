@@ -119,8 +119,8 @@ func TestSetupENRAttestationSubnets(t *testing.T) {
 		{name: "subscribe all", subscribeAll: true, wantAttnets: 64, wantSyncnets: 0x0f},
 		{name: "phase0 subscribe all", subscribeAll: true, phase0: true, wantAttnets: 64},
 		{name: "phase0 persistent subnets", phase0: true},
-		{name: "subscribe all at pq", subscribeAll: true, pq: true, wantAttnets: 64},
-		{name: "persistent subnets at pq", pq: true},
+		{name: "subscribe all at pq", subscribeAll: true, pq: true, wantAttnets: 1},
+		{name: "persistent subnets at pq", pq: true, wantAttnets: 1},
 	}
 
 	for _, tt := range tests {
@@ -182,8 +182,8 @@ func TestENRSubnetsAtPQ(t *testing.T) {
 		all  bool
 		want [8]byte
 	}{
-		{"subscribe all", true, [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
-		{"dynamic", false, [8]byte{0x02, 0x80, 0x01, 7: 0x80}},
+		{"subscribe all", true, [8]byte{0x01}},
+		{"dynamic", false, [8]byte{0x01}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p, listener := newENRTestP2P(t, tt.all)
@@ -226,7 +226,7 @@ func TestENRSubnetsAtPQ(t *testing.T) {
 			if !tt.all {
 				p.SetENRAttSubnets([]uint64{8, 17, 63})
 				require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, &attnets)))
-				require.Equal(t, [8]byte{0, 1, 2, 7: 0x80}, attnets)
+				require.Equal(t, [8]byte{0x01}, attnets)
 			}
 		})
 	}
@@ -312,7 +312,7 @@ func TestENRStartupAcrossPQ(t *testing.T) {
 	node := listener.LocalNode().Node()
 	var attnets [8]byte
 	require.NoError(t, node.Load(enr.WithEntry(p.cfg.NetworkConfig.AttSubnetKey, &attnets)))
-	require.Equal(t, [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, attnets)
+	require.Equal(t, [8]byte{0x01}, attnets)
 	var forkID []byte
 	require.NoError(t, node.Load(enr.WithEntry(p.cfg.NetworkConfig.Eth2key, &forkID)))
 	want, err := p.ethClock.ForkId()
