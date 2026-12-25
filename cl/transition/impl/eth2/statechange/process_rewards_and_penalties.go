@@ -123,7 +123,6 @@ func processRewardsAndPenaltiesIzar(s abstract.BeaconState, eligibleValidators [
 	targetFlag := int(beaconConfig.TimelyTargetFlagIndex)
 	baseRewardPerIncrement := s.BaseRewardPerIncrement()
 	balances := make([]uint64, len(eligibleValidators))
-	baseRewardPerIncrement := s.BaseRewardPerIncrement()
 
 	if err := threading.ParallellForLoop(runtime.NumCPU(), 0, len(eligibleValidators), func(i int) error {
 		index := eligibleValidators[i]
