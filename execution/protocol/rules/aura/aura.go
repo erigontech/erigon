@@ -261,7 +261,8 @@ type AuRa struct {
 	history ChainHistory // set on copies only
 	// The epochs the engine's copies rebuilt last, which the next copy on that chain starts from.
 	replayed *atomic.Pointer[replayedEpochs]
-	// Held by the copy that rebuilds from the start with no epochs to start from, so the copies that wait start from its.
+	// Held by a copy that rebuilds from block 1 with no shared epochs to start from, so the copies that wait start from
+	// the epochs it shares.
 	rebuild *sync.Mutex
 }
 
