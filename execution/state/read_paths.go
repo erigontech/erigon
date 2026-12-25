@@ -281,8 +281,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 			r.version = Version{TxIndex: s.txIndex, Incarnation: s.version}
 			return
 		}
-		if prHeader, ok := s.reads.getHeader(addr, path, key); ok && !s.writes.Has(WriteHeader{Address: addr, Path: path, Key: key}) &&
-			(prHeader.Source == MapRead || prHeader.Source == StorageRead) {
+		if prHeader, ok := s.reads.getHeader(addr, path, key); ok && !s.hasWrite(addr, path, key) && warmSource(prHeader.Source) {
 			r.outcome = outcomeReadSetHit
 			r.source = prHeader.Source
 			r.version = prHeader.Version
