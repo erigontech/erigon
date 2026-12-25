@@ -35,8 +35,8 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
-	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/integrity"
@@ -51,7 +51,7 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
-func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool, draw func(drawn []uint64) bool) error {
+func caplinStateReplayDatadir(t *testing.T, corruptStateEvents bool) datadir.Dirs {
 	t.Helper()
 	cfg := &clparams.MainnetBeaconConfig
 	blocks, preState, postState := tests.GetPhase0Random()
@@ -73,9 +73,6 @@ func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool, draw func(d
 	require.NoError(t, genesisdb.NewGenesisDB(cfg, dirs.CaplinGenesis).Initialize(preState))
 	genesisStateRoot, err := preState.HashSSZ()
 	require.NoError(t, err)
-	finalized, err := postState.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName), utils.CompressSnappy(finalized), 0o644))
 
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	reader := tests.LoadChain(blocks, db, t)
@@ -107,7 +104,11 @@ func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool, draw func(d
 	require.NoError(t, err)
 	tests.LoadChain(blocks, indexDB, t)
 	indexDB.Close()
+	return dirs
+}
 
+func runCaplinStateReplay(t *testing.T, dirs datadir.Dirs, draw func(drawn []uint64) bool) error {
+	t.Helper()
 	seed := strconv.FormatInt(commandSeedDrawing(t, draw), 10)
 	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
 	return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CaplinStateReplay", "--skip-check", "TorrentPieces", "--sample", "1", "--seed", seed})
@@ -126,9 +127,41 @@ func commandSeedDrawing(t *testing.T, match func(drawn []uint64) bool) int64 {
 
 func TestIntegrityCaplinStateReplay(t *testing.T) {
 	const firstBlockSlot, lastBlockSlot = uint64(8288), uint64(8322)
-	draw := func(drawn []uint64) bool {
-		return slices.Contains(drawn, lastBlockSlot) && !slices.Contains(drawn, firstBlockSlot)
+	for _, tc := range []struct {
+		name     string
+		draw     func(drawn []uint64) bool
+		compared uint64
+	}{
+		{"a slot with a block drawn", func(drawn []uint64) bool { return slices.Contains(drawn, firstBlockSlot) }, firstBlockSlot},
+		{"nothing drawn", func(drawn []uint64) bool { return len(drawn) == 0 }, lastBlockSlot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, runCaplinStateReplay(t, caplinStateReplayDatadir(t, false), tc.draw))
+			require.ErrorContains(t, runCaplinStateReplay(t, caplinStateReplayDatadir(t, true), tc.draw), fmt.Sprintf("CaplinStateReplay: slot %d: expected state root", tc.compared))
+		})
 	}
-	require.NoError(t, caplinStateReplayCommand(t, false, draw))
-	require.ErrorContains(t, caplinStateReplayCommand(t, true, draw), fmt.Sprintf("CaplinStateReplay: slot %d: expected state root", lastBlockSlot))
+}
+
+func TestIntegrityCaplinStateReplayWithoutAReplayableSlot(t *testing.T) {
+	dirs := caplinStateReplayDatadir(t, false)
+	draw := func([]uint64) bool { return true }
+	remove := func(pattern string) {
+		t.Helper()
+		files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, pattern))
+		require.NoError(t, err)
+		require.NotEmpty(t, files)
+		for _, file := range files {
+			require.NoError(t, dir.RemoveFile(file))
+		}
+	}
+	noVisibleSegment := "no slot can be replayed: state table " + kv.ValidatorBalance + " has no visible segment"
+
+	remove("*-" + kv.ValidatorBalance + ".idx")
+	require.ErrorContains(t, runCaplinStateReplay(t, dirs, draw), noVisibleSegment)
+	remove("*-" + kv.ValidatorBalance + ".seg")
+	require.ErrorContains(t, runCaplinStateReplay(t, dirs, draw), noVisibleSegment)
+	remove("*.idx")
+	require.ErrorContains(t, runCaplinStateReplay(t, dirs, draw), "no slot can be replayed")
+	remove("*.seg")
+	require.NoError(t, runCaplinStateReplay(t, dirs, draw))
 }

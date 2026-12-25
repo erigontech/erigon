@@ -21,11 +21,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
@@ -41,6 +43,8 @@ import (
 
 const CaplinStateReplaySampleDivisor = 10_000
 
+var errNoFinalizedState = errors.New("no finalized state loaded")
+
 func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dirs, indexDB kv.RoDB, stateSnapshots *snapshotsync.CaplinStateSnapshots, beaconBlocks freezeblocks.BeaconSnapshotReader, beaconCfg *clparams.BeaconChainConfig, failFast bool, logger log.Logger) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -50,7 +54,10 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 	}
 	lastSlot := stateSnapshots.BlocksAvailable()
 	if lastSlot == 0 {
-		return fmt.Errorf("%w: no caplin state snapshots", ErrSkipped)
+		return caplinStateReplayNoSlot(stateSnapshots)
+	}
+	if highest := stateSnapshots.SegmentsMax(); lastSlot < highest {
+		logger.Warn("[integrity] CaplinStateReplay: a state table ends early, later slots are not sampled", "lastSlot", lastSlot, "highestTableEnd", highest)
 	}
 	reader, err := newCaplinStateReplayReader(ctx, dirs, stateSnapshots, beaconBlocks, beaconCfg, logger)
 	if err != nil {
@@ -66,14 +73,17 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 	report := caplinIntegrityReporter("CaplinStateReplay", logger, failFast, &firstErr)
 	logEvery := time.NewTicker(20 * time.Second)
 	defer logEvery.Stop()
-	var checked uint64
+	var checked, sampledWithoutBlock, withoutHistory uint64
+	var historyErr error
+	sampling := true
 	slots := func(yield func(uint64) bool) {
 		for slot := range sc.NewSampler().BlockNums(0, lastSlot+1) {
 			if !yield(slot) {
 				return
 			}
 		}
-		for back := uint64(0); back <= lastSlot && checked == 0 && firstErr == nil; back++ {
+		sampling = false
+		for back := uint64(0); back <= lastSlot && checked == 0 && firstErr == nil && withoutHistory == 0; back++ {
 			if !yield(lastSlot - back) {
 				return
 			}
@@ -81,11 +91,17 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 	}
 	for slot := range slots {
 		compared, slotErr := checkCaplinStateReplaySlot(ctx, tx, reader, beaconBlocks, slot)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return errors.Join(firstErr, ctxErr)
-		}
-		if compared {
+		switch {
+		case errors.Is(slotErr, errNoFinalizedState):
+			withoutHistory++
+			historyErr, slotErr = slotErr, nil
+		case compared:
 			checked++
+		case sampling && slotErr == nil:
+			sampledWithoutBlock++
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(firstErr, slotErr, ctxErr)
 		}
 		if failure := report(slotErr); failure != nil {
 			return failure
@@ -97,10 +113,63 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 		}
 	}
 	if firstErr == nil && checked == 0 {
+		if withoutHistory > 0 {
+			return fmt.Errorf("%w: %w", ErrSkipped, historyErr)
+		}
 		return fmt.Errorf("CaplinStateReplay: compared no state: no slot up to %d has a block", lastSlot)
 	}
-	logger.Info("[integrity] CaplinStateReplay: compared state roots", "states", checked, "lastSlot", lastSlot)
+	if withoutHistory > 0 {
+		logger.Warn("[integrity] CaplinStateReplay: states that need history were not checked", "states", withoutHistory, "err", historyErr)
+	}
+	logger.Info("[integrity] CaplinStateReplay: compared state roots", "states", checked, "lastSlot", lastSlot, "sampledWithoutBlock", sampledWithoutBlock, "withoutHistory", withoutHistory)
 	return firstErr
+}
+
+func caplinStateReplayNoSlot(stateSnapshots *snapshotsync.CaplinStateSnapshots) error {
+	var hasSegments bool
+	var hiddenTable string
+	for _, table := range stateSnapshots.Types() {
+		files, err := caplinSnapshotFiles(stateSnapshots.Dir(), table.Enum(), ".seg")
+		if err != nil {
+			return fmt.Errorf("CaplinStateReplay: %w", err)
+		}
+		hasSegments = hasSegments || len(files) > 0
+		if hiddenTable == "" && stateSnapshots.VisibleSegmentsMaxTo(table.Enum()) == 0 {
+			hiddenTable = table.Name()
+		}
+	}
+	if !hasSegments {
+		return fmt.Errorf("%w: no caplin state snapshots", ErrSkipped)
+	}
+	return fmt.Errorf("CaplinStateReplay: no slot can be replayed: state table %s has no visible segment", hiddenTable)
+}
+
+type replayHeadState struct {
+	synced_data.SyncedData
+	source  string
+	loadErr error
+}
+
+func (h replayHeadState) HistoricalRootElementAtIndex(index int) (common.Hash, error) {
+	if h.loadErr != nil {
+		return common.Hash{}, h.loadErr
+	}
+	root, err := h.SyncedData.HistoricalRootElementAtIndex(index)
+	if err != nil {
+		err = fmt.Errorf("%s: %w", h.source, err)
+	}
+	return root, err
+}
+
+func (h replayHeadState) HistoricalSummaryElementAtIndex(index int) (*cltypes.HistoricalSummary, error) {
+	if h.loadErr != nil {
+		return nil, h.loadErr
+	}
+	summary, err := h.SyncedData.HistoricalSummaryElementAtIndex(index)
+	if err != nil {
+		err = fmt.Errorf("%s: %w", h.source, err)
+	}
+	return summary, err
 }
 
 func newCaplinStateReplayReader(ctx context.Context, dirs datadir.Dirs, stateSnapshots *snapshotsync.CaplinStateSnapshots, beaconBlocks freezeblocks.BeaconSnapshotReader, beaconCfg *clparams.BeaconChainConfig, logger log.Logger) (reader *historical_states_reader.HistoricalStatesReader, err error) {
@@ -110,21 +179,29 @@ func newCaplinStateReplayReader(ctx context.Context, dirs datadir.Dirs, stateSna
 		return nil, fmt.Errorf("read caplin genesis state: %w", err)
 	}
 	headState := synced_data.NewSyncedDataManager(beaconCfg, true)
+	history := replayHeadState{SyncedData: headState}
+	finalizedPath := filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName)
 	finalized, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("%w: no local finalized state in %s", ErrSkipped, dirs.CaplinLatest)
+	if err == nil {
+		err = headState.OnHeadState(finalized)
+	}
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		history.loadErr = fmt.Errorf("%w from %s: %w", errNoFinalizedState, finalizedPath, err)
+	case err != nil:
+		history.loadErr = fmt.Errorf("no finalized state loaded from %s: %w", finalizedPath, err)
+	default:
+		history.source = fmt.Sprintf("finalized state %s at slot %d", finalizedPath, finalized.Slot())
+		logger.Info("[integrity] CaplinStateReplay: loaded local finalized state", "file", finalizedPath, "slot", finalized.Slot())
 	}
 	if err != nil {
-		return nil, err
-	}
-	if err := headState.OnHeadState(finalized); err != nil {
-		return nil, fmt.Errorf("load local finalized state: %w", err)
+		logger.Warn("[integrity] CaplinStateReplay: no local finalized state loaded", "file", finalizedPath, "err", err)
 	}
 	validators := state_accessors.NewStaticValidatorTable()
 	if _, err := antiquary.FillStaticValidatorsTableIfNeeded(ctx, logger, stateSnapshots, validators); err != nil {
 		return nil, fmt.Errorf("build the validator table from state events: %w", err)
 	}
-	return historical_states_reader.NewHistoricalStatesReader(beaconCfg, beaconBlocks, validators, genesisState, stateSnapshots, headState), nil
+	return historical_states_reader.NewHistoricalStatesReader(beaconCfg, beaconBlocks, validators, genesisState, stateSnapshots, history), nil
 }
 
 func checkCaplinStateReplaySlot(ctx context.Context, tx kv.Tx, reader *historical_states_reader.HistoricalStatesReader, beaconBlocks freezeblocks.BeaconSnapshotReader, slot uint64) (compared bool, err error) {
