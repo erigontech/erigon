@@ -87,6 +87,9 @@ func TestMaxUncompressedSizePQ(t *testing.T) {
 	attestation := &solid.SingleAttestation{}
 	require.NoError(t, attestation.DecodeSSZ(make([]byte, 16+128+clparams.XMSSSignatureSize), int(clparams.IzarVersion)))
 	require.Equal(t, uint64(attestation.EncodingSizeSSZ()), gossip.MaxUncompressedSize(gossip.TopicNameBeaconAttestation(3), &mainnet, &net))
+
+	require.Equal(t, net.GossipMaxSize, gossip.MaxUncompressedSize(gossip.TopicNameAttesterSlashing, &mainnet, &net))
+	require.Equal(t, net.GossipMaxSize, gossip.MaxUncompressedSize(gossip.TopicNameAttesterSlashing, &minimal, &net))
 }
 
 func TestMaxUncompressedSizeIsCappedByNetworkLimit(t *testing.T) {

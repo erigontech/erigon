@@ -436,3 +436,123 @@ func TestXMSSProposerSlashingGossipIsIgnoredBeforeTheIzarFork(t *testing.T) {
 	require.Empty(t, slashings.Raw())
 	require.Zero(t, states.sets.Load())
 }
+
+func TestBlockGossipIzarSignatureCounts(t *testing.T) {
+	newFixture := func(t *testing.T) (*blockService, *izarForkHead, *clparams.BeaconChainConfig, uint64) {
+		t.Helper()
+		f := newIzarForkHead(t)
+		cfg := *f.cfg
+		cfg.MaxAttestationSignaturesPerBlock = 2
+		cfg.MaxAttesterSlashingSignaturesPerBlock = 2
+		firstIzarSlot := uint64(izarForkEpochForGossip) * cfg.SlotsPerEpoch
+		clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+		clock.EXPECT().GetCurrentSlot().Return(firstIzarSlot).AnyTimes()
+		clock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(gomock.Any()).Return(true).AnyTimes()
+		db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+		service := newBlockService(db, mock_services.NewForkChoiceStorageMock(t), f.syncedData, clock, &cfg, nil)
+		return service, f, &cfg, firstIzarSlot
+	}
+	newBlock := func(f *izarForkHead, cfg *clparams.BeaconChainConfig, slot uint64) *cltypes.SignedBeaconBlock {
+		block := cltypes.NewSignedBeaconBlock(cfg, clparams.IzarVersion)
+		block.Block.Slot = slot
+		block.Block.ProposerIndex = f.index
+		block.Block.ParentRoot = common.Hash{0x42}
+		return block
+	}
+	newAttestation := func(cfg *clparams.BeaconChainConfig, bits byte, sigs int) *solid.Attestation {
+		sigList := solid.NewXMSSSignatures(int(cfg.MaxAttestationSignaturesPerBlock) + 10)
+		for range sigs {
+			sigList.Append(&solid.XMSSSignature{})
+		}
+		return &solid.Attestation{
+			AggregationBits: solid.BitlistFromBytes([]byte{bits}, 8),
+			Data:            &solid.AttestationData{},
+			CommitteeBits:   solid.NewBitVector(int(cfg.MaxCommitteesPerSlot)),
+			XMSSSignatures:  sigList,
+		}
+	}
+	newIndexed := func(cfg *clparams.BeaconChainConfig, indices []uint64, sigs int) *cltypes.IndexedAttestation {
+		sigList := solid.NewXMSSSignatures(int(cfg.MaxAttesterSlashingSignaturesPerBlock) + 10)
+		for range sigs {
+			sigList.Append(&solid.XMSSSignature{})
+		}
+		return &cltypes.IndexedAttestation{
+			AttestingIndices: solid.NewRawUint64List(int(cfg.MaxValidatorsPerCommittee*cfg.MaxCommitteesPerSlot), indices),
+			Data:             &solid.AttestationData{},
+			XMSSSignatures:   sigList,
+		}
+	}
+
+	t.Run("valid block reaches parent ignore", func(t *testing.T) {
+		service, f, cfg, slot := newFixture(t)
+		block := newBlock(f, cfg, slot)
+		block.Block.Body.Attestations.Append(newAttestation(cfg, 0b101, 1))
+		block.XMSSSignature = f.sign(t, block.Block, cfg.DomainBeaconProposer, izarForkEpochForGossip)
+		err := service.validateGossip(t.Context(), block, nil)
+		require.ErrorIs(t, err, ErrIgnore)
+		require.ErrorContains(t, err, "parent header not found")
+	})
+	t.Run("too many attestation signatures rejected", func(t *testing.T) {
+		service, f, cfg, slot := newFixture(t)
+		block := newBlock(f, cfg, slot)
+		block.Block.Body.Attestations.Append(newAttestation(cfg, 0b1111, 3))
+		block.XMSSSignature = f.sign(t, block.Block, cfg.DomainBeaconProposer, izarForkEpochForGossip)
+		err := service.validateGossip(t.Context(), block, nil)
+		require.ErrorContains(t, err, "too many signatures")
+		require.NotErrorIs(t, err, ErrIgnore)
+	})
+	t.Run("too many attester slashing signatures rejected", func(t *testing.T) {
+		service, f, cfg, slot := newFixture(t)
+		block := newBlock(f, cfg, slot)
+		block.Block.Body.AttesterSlashings.Append(&cltypes.AttesterSlashing{
+			Attestation_1: newIndexed(cfg, []uint64{1, 2}, 2),
+			Attestation_2: newIndexed(cfg, []uint64{1}, 1),
+		})
+		block.XMSSSignature = f.sign(t, block.Block, cfg.DomainBeaconProposer, izarForkEpochForGossip)
+		err := service.validateGossip(t.Context(), block, nil)
+		require.ErrorContains(t, err, "too many signatures")
+		require.NotErrorIs(t, err, ErrIgnore)
+	})
+	t.Run("attestation with fewer signatures than bits rejected", func(t *testing.T) {
+		service, f, cfg, slot := newFixture(t)
+		block := newBlock(f, cfg, slot)
+		block.Block.Body.Attestations.Append(newAttestation(cfg, 0b111, 1))
+		block.XMSSSignature = f.sign(t, block.Block, cfg.DomainBeaconProposer, izarForkEpochForGossip)
+		err := service.validateGossip(t.Context(), block, nil)
+		require.ErrorContains(t, err, "wrong number of signatures")
+		require.NotErrorIs(t, err, ErrIgnore)
+	})
+	t.Run("attestation with more signatures than bits rejected", func(t *testing.T) {
+		service, f, cfg, slot := newFixture(t)
+		block := newBlock(f, cfg, slot)
+		block.Block.Body.Attestations.Append(newAttestation(cfg, 0b101, 2))
+		block.XMSSSignature = f.sign(t, block.Block, cfg.DomainBeaconProposer, izarForkEpochForGossip)
+		err := service.validateGossip(t.Context(), block, nil)
+		require.ErrorContains(t, err, "wrong number of signatures")
+		require.NotErrorIs(t, err, ErrIgnore)
+	})
+	t.Run("attester slashing attestation 1 wrong signature count rejected", func(t *testing.T) {
+		service, f, cfg, slot := newFixture(t)
+		block := newBlock(f, cfg, slot)
+		block.Block.Body.AttesterSlashings.Append(&cltypes.AttesterSlashing{
+			Attestation_1: newIndexed(cfg, []uint64{1}, 0),
+			Attestation_2: newIndexed(cfg, []uint64{1}, 1),
+		})
+		block.XMSSSignature = f.sign(t, block.Block, cfg.DomainBeaconProposer, izarForkEpochForGossip)
+		err := service.validateGossip(t.Context(), block, nil)
+		require.ErrorContains(t, err, "attester slashing attestation 1 has the wrong number of signatures")
+		require.NotErrorIs(t, err, ErrIgnore)
+	})
+	t.Run("attester slashing attestation 2 wrong signature count rejected", func(t *testing.T) {
+		service, f, cfg, slot := newFixture(t)
+		block := newBlock(f, cfg, slot)
+		block.Block.Body.AttesterSlashings.Append(&cltypes.AttesterSlashing{
+			Attestation_1: newIndexed(cfg, []uint64{1}, 1),
+			Attestation_2: newIndexed(cfg, []uint64{1}, 2),
+		})
+		block.XMSSSignature = f.sign(t, block.Block, cfg.DomainBeaconProposer, izarForkEpochForGossip)
+		err := service.validateGossip(t.Context(), block, nil)
+		require.ErrorContains(t, err, "attester slashing attestation 2 has the wrong number of signatures")
+		require.NotErrorIs(t, err, ErrIgnore)
+	})
+}

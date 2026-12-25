@@ -106,6 +106,9 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(128), cfg.MaxAttesterSlashingSignaturesPerBlock)
 	require.Equal(t, uint64(128), cfg.MaxOrbitAttestationSignaturesPerBlock)
 	require.Equal(t, uint64(64), cfg.MaxAttesterSlashingsIzar)
+	require.Equal(t, uint64(1), cfg.SubnetsPerNodeIzar)
+	require.Equal(t, uint64(2), cfg.SubnetsPerNodeForVersion(HezeVersion))
+	require.Equal(t, uint64(1), cfg.SubnetsPerNodeForVersion(IzarVersion))
 	require.Equal(t, [4]byte{0x12, 0x00, 0x00, 0x00}, [4]byte(cfg.DomainOrbit))
 
 	ApplyMinimalPreset(&cfg)
@@ -120,6 +123,31 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, uint64(64), cfg.MaxAttesterSlashingSignaturesPerBlock)
 	require.Equal(t, uint64(16), cfg.MaxOrbitAttestationSignaturesPerBlock)
 	require.Equal(t, uint64(32), cfg.MaxAttesterSlashingsIzar)
+	require.Equal(t, uint64(1), cfg.SubnetsPerNodeIzar)
+	require.Equal(t, uint64(2), cfg.SubnetsPerNodeForVersion(HezeVersion))
+	require.Equal(t, uint64(1), cfg.SubnetsPerNodeForVersion(IzarVersion))
+
+	for netID, netCfg := range NetworkConfigs {
+		require.Equal(t, uint64(1), netCfg.AttestationSubnetCountIzar, "network %v", netID)
+		require.Equal(t, netCfg.AttestationSubnetCount, netCfg.AttestationSubnetCountForVersion(HezeVersion), "network %v", netID)
+		require.Equal(t, uint64(1), netCfg.AttestationSubnetCountForVersion(IzarVersion), "network %v", netID)
+	}
+}
+
+func TestCustomConfigIzarSubnetCounts(t *testing.T) {
+	cfg, netCfg, err := CustomConfig(filepath.Join("testdata", "pq_devnet_config.yaml"))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), cfg.SubnetsPerNodeIzar)
+	require.Equal(t, uint64(1), netCfg.AttestationSubnetCountIzar)
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(allForksBeforeIzarAtGenesis+"IZAR_FORK_EPOCH: 0\nATTESTATION_SUBNET_COUNT_IZAR: 1\nSUBNETS_PER_NODE_IZAR: 1\n"), 0o644))
+	cfg, netCfg, err = CustomConfig(configPath)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), cfg.SubnetsPerNodeIzar)
+	require.Equal(t, uint64(1), netCfg.AttestationSubnetCountIzar)
+	require.Equal(t, uint64(64), netCfg.AttestationSubnetCountForVersion(HezeVersion))
+	require.Equal(t, uint64(1), netCfg.AttestationSubnetCountForVersion(IzarVersion))
 }
 
 func TestCustomConfigIzarCommitteeSize(t *testing.T) {

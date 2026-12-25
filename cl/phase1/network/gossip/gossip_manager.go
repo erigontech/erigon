@@ -579,11 +579,16 @@ func (g *GossipManager) SubscribeWithExpiry(name string, expiry time.Time) error
 	return currentErr
 }
 
+func (g *GossipManager) NetworkConfig() *clparams.NetworkConfig {
+	return g.networkConfig
+}
+
 func (g *GossipManager) ExpectedAttestations(window time.Duration, activeValidators uint64) uint64 {
 	slotDuration := time.Duration(g.beaconConfig.SecondsPerSlot) * time.Second
 	slotBursts := uint64((window + slotDuration - 1) / slotDuration)
+	version := g.beaconConfig.GetCurrentStateVersion(g.ethClock.GetCurrentEpoch())
 	return g.subscriptions.subscribedAttestationSubnetCount() * activeValidators * slotBursts /
-		(g.beaconConfig.SlotsPerEpoch * g.networkConfig.AttestationSubnetCount)
+		(g.beaconConfig.SlotsPerEpoch * g.networkConfig.AttestationSubnetCountForVersion(version))
 }
 
 func (g *GossipManager) Publish(ctx context.Context, name string, data []byte) error {
@@ -897,7 +902,8 @@ func (g *GossipManager) observeBandwidth(ctx context.Context, maxInboundTrafficP
 
 		multiplierForAdaptableTraffic := 1.0
 		if adaptableTrafficRequirements {
-			multiplierForAdaptableTraffic = ((float64(countAttSubnetsSubscribed) / float64(g.networkConfig.AttestationSubnetCount)) * 8) + 1
+			version := g.beaconConfig.GetCurrentStateVersion(g.ethClock.GetCurrentEpoch())
+			multiplierForAdaptableTraffic = ((float64(countAttSubnetsSubscribed) / float64(g.networkConfig.AttestationSubnetCountForVersion(version))) * 8) + 1
 			multiplierForAdaptableTraffic += ((float64(countColumnSidecarSubscribed) / float64(g.beaconConfig.NumberOfColumns)) * 16)
 		}
 		select {

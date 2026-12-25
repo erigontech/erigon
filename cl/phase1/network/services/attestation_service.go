@@ -361,6 +361,10 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 			return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
 				state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
 		}
+		if clVersion >= clparams.IzarVersion && targetEpoch+1 < state.Epoch(headState) {
+			return fmt.Errorf("attestation epoch %d is older than head state's previous epoch %d: %w",
+				targetEpoch, state.Epoch(headState), ErrIgnore)
+		}
 		return nil
 	}); err != nil {
 		return err
@@ -439,7 +443,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		return fmt.Errorf("committee index out of range, %d >= %d", committeeIndex, committeesPerSlot)
 	}
 	// [REJECT] The attestation is for the correct subnet -- i.e. compute_subnet_for_attestation(committees_per_slot, attestation.data.slot, index) == subnet_id
-	subnetID := computeSubnetForAttestation(committeesPerSlot, slot, committeeIndex, s.beaconCfg.SlotsPerEpoch, s.netCfg.AttestationSubnetCount)
+	subnetID := computeSubnetForAttestation(committeesPerSlot, slot, committeeIndex, s.beaconCfg.SlotsPerEpoch, s.netCfg.AttestationSubnetCountForVersion(clVersion))
 	switch {
 	case subnet == nil && att.ImmediateProcess:
 		att.SubnetID = subnetID
