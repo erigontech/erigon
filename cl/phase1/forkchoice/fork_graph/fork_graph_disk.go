@@ -652,6 +652,13 @@ func (f *forkGraphDisk) MarkHeaderAsInvalid(blockRoot common.Hash) {
 	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: f.FailedStateTransition(blockRoot)})
 }
 
+func (f *forkGraphDisk) MarkFailedStateTransition(blockRoot common.Hash, slot uint64) {
+	if _, ok := f.GetHeader(blockRoot); ok {
+		return
+	}
+	f.badBlocks.Store(blockRoot, badBlock{slot: slot, failedTransition: true})
+}
+
 func (f *forkGraphDisk) IsBlockInvalid(blockRoot common.Hash) bool {
 	_, invalid := f.badBlocks.Load(blockRoot)
 	return invalid

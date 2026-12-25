@@ -23,9 +23,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -70,6 +72,41 @@ func TestOnBlockBlobMismatchSchedulesPurge(t *testing.T) {
 	setBlockHash()
 	reject()
 	require.Equal(t, []common.Hash{payload.BlockHash}, purges.hashes)
+}
+
+func TestOnBlockRecordsBlobMismatchAsFailedTransition(t *testing.T) {
+	blocks, anchor, _ := tests.GetElectraRandom()
+	for _, tc := range []struct {
+		name         string
+		transactions [][]byte
+		recorded     bool
+	}{
+		{name: "commitment without blob transaction", recorded: true},
+		{name: "undecodable transaction", transactions: [][]byte{{0xff}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newOverlapTestStore(t, anchor, newReturningEngine(t, execution_client.PayloadStatusValidated, nil), false)
+			block := cloneOverlapFixture(t, blocks[0])
+			block.Block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions(tc.transactions)
+			block.Block.Body.BlobKzgCommitments.Append(&cltypes.KZGCommitment{1})
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			tickOverlapStore(test, block)
+
+			for range 2 {
+				require.ErrorIs(t, test.store.OnBlock(t.Context(), block, true, false, false), ErrBlockInvalid)
+			}
+			head, _, err := test.store.GetHead(nil)
+			require.NoError(t, err)
+			require.Equal(t, test.graph.AnchorRoot(), head)
+			require.Equal(t, tc.recorded, test.graph.IsBlockInvalid(root))
+			require.Equal(t, tc.recorded, test.graph.FailedStateTransition(root))
+			require.False(t, test.graph.IsPayloadProcessed(root))
+
+			require.NoError(t, test.graph.Prune(block.Block.Slot+1))
+			require.False(t, test.graph.IsBlockInvalid(root))
+		})
+	}
 }
 
 // A response's decoded schema comes from the peer-chosen fork digest, so it is
