@@ -1464,6 +1464,36 @@ func TestOpExtCodeCopySegmentReadMatchesNormalPath(t *testing.T) {
 	}
 }
 
+func TestMulmodMatchesBig(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(9, 10))
+	allOnes := *new(uint256.Int).SetAllOne()
+	vals := []uint256.Int{{}, {1}, allOnes, {math.MaxUint64 - 1, math.MaxUint64, math.MaxUint64, math.MaxUint64}, {0, 0, 0, 1 << 63}}
+	for range 40 {
+		vals = append(vals, uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()})
+	}
+	// mulDiv alternates 2^256-1 with its divisor, so the moduli alternate here too.
+	moduli := []uint256.Int{allOnes, {rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64() | 1}, allOnes, {12345}, allOnes}
+	scope := &CallContext{}
+	for _, x := range vals {
+		for _, y := range vals {
+			for _, m := range moduli {
+				want, _ := uint256.FromBig(new(big.Int).Mod(new(big.Int).Mul(x.ToBig(), y.ToBig()), m.ToBig()))
+				cached := scope.mulmodModulus
+				scope.Stack.push(m)
+				scope.Stack.push(y)
+				scope.Stack.push(x)
+				_, _, err := opMulmod(0, nil, scope)
+				require.NoError(t, err)
+				require.Equal(t, want, scope.Stack.pop(), "x %x y %x m %x", &x, &y, &m)
+				if m == allOnes {
+					require.Equal(t, cached, scope.mulmodModulus, "2^256-1 replaced the cached modulus")
+				}
+			}
+		}
+	}
+}
+
 func TestSignExtendMatchesUint256(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(1, 2))
@@ -1510,6 +1540,39 @@ func TestShiftsMatchUint256(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, want, scope.Stack.peek(), "x %x shift %d", &x, &n)
 			}
+		}
+	}
+}
+
+func TestSdivMatchesBig(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(5, 6))
+	i64 := func(v int64) uint256.Int {
+		return *new(uint256.Int).ExtendSign(new(uint256.Int).SetUint64(uint64(v)), uint256.NewInt(7))
+	}
+	var vals []uint256.Int
+	for _, v := range []int64{0, 1, -1, 2, -2, 7, -7, math.MaxInt64, math.MinInt64, math.MinInt64 + 1} {
+		vals = append(vals, i64(v))
+	}
+	vals = append(vals, *new(uint256.Int).Lsh(uint256.NewInt(1), 63), *new(uint256.Int).Lsh(uint256.NewInt(1), 64), *new(uint256.Int).SetAllOne(),
+		*new(uint256.Int).Lsh(uint256.NewInt(1), 255), uint256.Int{0, math.MaxUint64, math.MaxUint64, math.MaxUint64})
+	for range 64 {
+		v := int64(rng.Uint64()) >> rng.IntN(64)
+		vals = append(vals, i64(v), uint256.Int{rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()})
+	}
+	for _, x := range vals {
+		for _, y := range vals {
+			q := new(big.Int)
+			if !y.IsZero() {
+				q.Quo(math.S256(x.ToBig()), math.S256(y.ToBig()))
+			}
+			want := uint256.MustFromBig(math.U256(q))
+			scope := &CallContext{}
+			scope.Stack.push(y)
+			scope.Stack.push(x)
+			_, _, err := opSdiv(0, nil, scope)
+			require.NoError(t, err)
+			require.Equal(t, want, scope.Stack.peek(), "x %x y %x", &x, &y)
 		}
 	}
 }
