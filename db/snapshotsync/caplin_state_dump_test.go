@@ -17,9 +17,11 @@
 package snapshotsync
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -173,40 +175,40 @@ func TestPlanStateDumpKeepsFileGrid(t *testing.T) {
 			want: []caplinStateDumpJob{job("X", 2_750_000, 2_760_000), job("X", 2_760_000, 2_770_000)},
 		},
 		{
-			name:     "interior gap planned as before: one width, off the grid",
+			name:     "interior gap: one width, off the grid",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_775_000, to: 2_825_000}}},
 			toSlot:   2_825_000, width: 50_000,
-			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000)},
+			want: []caplinStateDumpJob{job("X", 2_725_000, 2_750_000), job("X", 2_750_000, 2_775_000)},
 		},
 		{
-			name:     "interior gap planned as before: narrower than the width",
+			name:     "interior gap: narrower than the width",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_750_000, to: 2_800_000}}},
 			toSlot:   2_800_000, width: 50_000,
-			want: []caplinStateDumpJob{},
+			want: []caplinStateDumpJob{job("X", 2_725_000, 2_750_000)},
 		},
 		{
-			name:     "interior gap planned as before: wider than the width, off the grid",
+			name:     "interior gap: wider than the width, off the grid",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_850_000, to: 2_900_000}}},
 			toSlot:   2_900_000, width: 50_000,
-			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000), job("X", 2_775_000, 2_825_000)},
+			want: []caplinStateDumpJob{job("X", 2_725_000, 2_750_000), job("X", 2_750_000, 2_800_000), job("X", 2_800_000, 2_850_000)},
 		},
 		{
-			name:     "interior gap planned as before: on the grid, next file off the grid",
+			name:     "interior gap: on the grid, next file off the grid",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_700_000}, {from: 2_775_000, to: 2_825_000}}},
 			toSlot:   2_825_000, width: 50_000,
-			want: []caplinStateDumpJob{job("X", 2_700_000, 2_750_000)},
+			want: []caplinStateDumpJob{job("X", 2_700_000, 2_750_000), job("X", 2_750_000, 2_775_000)},
 		},
 		{
-			name:     "interior gap planned as before: next file starts at the target",
+			name:     "interior gap: next file starts at the target",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 2_800_000, to: 2_850_000}}},
 			toSlot:   2_800_000, width: 50_000,
-			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000)},
+			want: []caplinStateDumpJob{job("X", 2_725_000, 2_750_000), job("X", 2_750_000, 2_800_000)},
 		},
 		{
-			name:     "interior gap planned as before: next file starts after the target",
+			name:     "interior gap: next file starts after the target",
 			coverage: map[string][]Range{"X": {{from: 0, to: 2_725_000}, {from: 3_000_000, to: 3_050_000}}},
 			toSlot:   2_800_000, width: 50_000,
-			want: []caplinStateDumpJob{job("X", 2_725_000, 2_775_000)},
+			want: []caplinStateDumpJob{job("X", 2_725_000, 2_750_000), job("X", 2_750_000, 2_800_000)},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -277,6 +279,56 @@ func TestPlanStateDumpTakesWidestStep(t *testing.T) {
 	}
 }
 
+func TestPlanStateDumpLeavesNoMissingRange(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		covered []Range
+		toSlots []uint64
+		width   uint64
+	}{
+		{
+			name:    "interior gap narrower than the width",
+			covered: []Range{{from: 0, to: 2_725_000}, {from: 2_750_000, to: 2_800_000}},
+			toSlots: []uint64{2_800_000}, width: 50_000,
+		},
+		{
+			name:    "interior gap wider than the width",
+			covered: []Range{{from: 0, to: 2_725_000}, {from: 2_850_000, to: 2_900_000}},
+			toSlots: []uint64{2_900_000}, width: 50_000,
+		},
+		{
+			name:    "next file starts at the target",
+			covered: []Range{{from: 0, to: 2_725_000}, {from: 2_800_000, to: 2_850_000}},
+			toSlots: []uint64{2_800_000}, width: 50_000,
+		},
+		{
+			name:    "next file starts after the target",
+			covered: []Range{{from: 0, to: 2_725_000}, {from: 3_000_000, to: 3_050_000}},
+			toSlots: []uint64{2_800_000}, width: 50_000,
+		},
+		{
+			name:    "target below the next file, then above it",
+			covered: []Range{{from: 0, to: 5_000}, {from: 25_000, to: 35_000}},
+			toSlots: []uint64{20_000, 40_000}, width: 10_000,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			covered := slices.Clone(tt.covered)
+			for _, toSlot := range tt.toSlots {
+				for range 10 {
+					jobs := planStateDump(map[string][]Range{"X": covered}, toSlot, tt.width)
+					require.False(t, overlapsCoverage(jobs, "X", covered))
+					for _, j := range jobs {
+						covered = append(covered, Range{from: j.from, to: j.to})
+					}
+					slices.SortFunc(covered, func(a, b Range) int { return cmp.Compare(a.from, b.from) })
+				}
+				require.Empty(t, missingRanges(covered, toSlot))
+			}
+		})
+	}
+}
+
 func slotRootGetter(slot uint64) ([]byte, []byte, error) {
 	root := make([]byte, length.Hash)
 	binary.BigEndian.PutUint64(root, slot)
@@ -296,16 +348,6 @@ func dumpAndReopen(t *testing.T, snapshots *CaplinStateSnapshots, dirs datadir.D
 	require.NoError(t, snapshots.OpenFolder())
 }
 
-func requireSlotRoots(t *testing.T, snapshots *CaplinStateSnapshots, slots ...uint64) {
-	t.Helper()
-	for _, slot := range slots {
-		root, err := snapshots.Get(kv.BlockRoot, slot)
-		require.NoError(t, err)
-		require.Len(t, root, length.Hash)
-		require.Equal(t, slot, binary.BigEndian.Uint64(root))
-	}
-}
-
 func TestDumpCaplinStateReturnsToFileGrid(t *testing.T) {
 	snapshots, dirs := newBlockRootDumpSnapshots(t, slotRootGetter)
 
@@ -313,7 +355,12 @@ func TestDumpCaplinStateReturnsToFileGrid(t *testing.T) {
 	dumpAndReopen(t, snapshots, dirs, 8_000, 4_000)
 
 	require.Equal(t, []Range{{from: 0, to: 2_000}, {from: 2_000, to: 4_000}, {from: 4_000, to: 8_000}}, snapshots.visibleRangesForType(kv.BlockRoot))
-	requireSlotRoots(t, snapshots, 2_000, 3_999, 4_000, 7_999)
+	for _, slot := range []uint64{2_000, 3_999, 4_000, 7_999} {
+		root, err := snapshots.Get(kv.BlockRoot, slot)
+		require.NoError(t, err)
+		require.Len(t, root, length.Hash)
+		require.Equal(t, slot, binary.BigEndian.Uint64(root))
+	}
 }
 
 func TestDumpCaplinStateRetriesSkippedFiles(t *testing.T) {
@@ -337,6 +384,54 @@ func TestDumpCaplinStateRetriesSkippedFiles(t *testing.T) {
 	missingSlot = math.MaxUint64
 	dumpAndReopen(t, snapshots, dirs, 16_000, 4_000)
 	require.EqualValues(t, 16_000, snapshots.ContiguousCoverageEnd(kv.BlockRoot))
+}
+
+func TestDumpCaplinStateWritesFilesAfterIncompleteRange(t *testing.T) {
+	snapshots, dirs := newBlockRootDumpSnapshots(t, func(slot uint64) ([]byte, []byte, error) {
+		if slot == 7_000 {
+			return nil, nil, nil
+		}
+		return slotRootGetter(slot)
+	})
+	dumpAndReopen(t, snapshots, dirs, 5_000, 5_000)
+
+	for range 3 {
+		dumpAndReopen(t, snapshots, dirs, 50_000, 10_000)
+	}
+
+	require.Equal(t, []Range{{from: 0, to: 5_000}, {from: 10_000, to: 20_000}, {from: 20_000, to: 30_000}, {from: 30_000, to: 40_000}, {from: 40_000, to: 50_000}}, snapshots.coveredRangesForType(kv.BlockRoot))
+}
+
+func TestDumpCaplinStateSplitsAnIncompleteWideFile(t *testing.T) {
+	snapshots, dirs := newBlockRootDumpSnapshots(t, func(slot uint64) ([]byte, []byte, error) {
+		if slot == 95_000 {
+			return nil, nil, nil
+		}
+		return slotRootGetter(slot)
+	})
+
+	dumpAndReopen(t, snapshots, dirs, 200_000, 10_000)
+
+	want := make([]Range, 0, 10)
+	for from := uint64(0); from < 90_000; from += 10_000 {
+		want = append(want, Range{from: from, to: from + 10_000})
+	}
+	want = append(want, Range{from: 100_000, to: 200_000})
+	require.Equal(t, want, snapshots.coveredRangesForType(kv.BlockRoot))
+	require.EqualValues(t, 90_000, snapshots.ContiguousCoverageEnd(kv.BlockRoot))
+}
+
+func TestDumpCaplinStateRefusesARangeItsFileNameCannotHold(t *testing.T) {
+	snapshots, dirs := newBlockRootDumpSnapshots(t, slotRootGetter)
+	dumpAndReopen(t, snapshots, dirs, 500, 500)
+
+	dumpErr := snapshots.DumpCaplinState(context.Background(), 10_000, 10_000, 0, dirs, 1, log.LvlDebug, log.New())
+	require.NoError(t, snapshots.OpenFolder())
+
+	root, err := snapshots.Get(kv.BlockRoot, 0)
+	require.NoError(t, err)
+	require.Zero(t, binary.BigEndian.Uint64(root), "slot 0 returns its own root")
+	require.ErrorContains(t, dumpErr, "does not match the range 500-10000")
 }
 
 func TestMissingRanges(t *testing.T) {

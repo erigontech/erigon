@@ -231,6 +231,7 @@ type CaplinStateSnapshots struct {
 	tmpdir        string
 	typeEnums     map[string]snaptype.Enum
 	mergeCursor   int
+	mergeResume   [snaptype.MaxCaplinEnum]uint64
 }
 
 type KeyValueGetter func(numId uint64) ([]byte, []byte, error)
@@ -547,6 +548,9 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 	if !ok || f.Type == nil {
 		return fmt.Errorf("invalid caplin state snapshot filename %q", segName)
 	}
+	if f.From != fromSlot || f.To != toSlot {
+		return fmt.Errorf("caplin state snapshot filename %q does not match the range %d-%d", segName, fromSlot, toSlot)
+	}
 
 	compressCfg := seg.DefaultCfg
 	compressCfg.Workers = workers
@@ -671,13 +675,9 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 
 	jobs := make([]caplinStateDumpJob, 0)
 	for _, name := range names {
-		covered := coverage[name]
-		for _, gap := range missingRanges(covered, toSlot) {
-			end := gap.from + blocksPerFile
-			if len(covered) == 0 || covered[len(covered)-1].from < gap.to {
-				end -= gap.from % blocksPerFile
-			}
-			for from := gap.from; end <= gap.to; from, end = end, end+blocksPerFile {
+		for _, gap := range missingRanges(coverage[name], toSlot) {
+			for from := gap.from; from < gap.to; {
+				end := min(from-from%blocksPerFile+blocksPerFile, gap.to)
 				for _, step := range snaptype.MergeSteps {
 					if step%blocksPerFile == 0 && from%step == 0 && from+step <= gap.to {
 						end = from + step
@@ -685,6 +685,7 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 					}
 				}
 				jobs = append(jobs, caplinStateDumpJob{name: name, from: from, to: end})
+				from = end
 			}
 		}
 	}
@@ -699,16 +700,19 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 		coverage[name] = s.coveredRangesForType(name)
 	}
 
-	stopped := make(map[string]bool)
-	for _, job := range planStateDump(coverage, toSlot, blocksPerFile) {
-		if stopped[job.name] {
-			continue
-		}
+	jobs := planStateDump(coverage, toSlot, blocksPerFile)
+	for i := 0; i < len(jobs); i++ {
+		job := jobs[i]
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
 		err := s.dumpCaplinStateJob(ctx, job, salt, dirs, workers, lvl, logger)
 		if err != nil {
 			if errors.Is(err, errIncompleteStateRange) {
-				stopped[job.name] = job.to-job.from < blocksPerFile
+				if job.to-job.from > blocksPerFile {
+					for to := job.to; to > job.from; to -= blocksPerFile {
+						jobs = slices.Insert(jobs, i+1, caplinStateDumpJob{name: job.name, from: to - blocksPerFile, to: to})
+					}
+					continue
+				}
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue
 			}
@@ -751,7 +755,9 @@ func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge fun
 	for i := range types {
 		at := (s.mergeCursor + i) % len(types)
 		typ := types[at]
-		for _, r := range merger.FindMergeRanges(s.visibleRangesForType(typ.Name()), typ.Enum()) {
+		ranges := merger.FindMergeRanges(s.visibleRangesForType(typ.Name()), typ.Enum())
+		next := max(slices.IndexFunc(ranges, func(r Range) bool { return r.from >= s.mergeResume[typ.Enum()] }), 0)
+		for _, r := range slices.Concat(ranges[next:], ranges[:next]) {
 			if err := s.checkMergeInputs(merger, typ, r); err != nil {
 				s.logger.Warn("[snapshots] caplin state range not merged", "err", err)
 				continue
@@ -759,6 +765,7 @@ func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge fun
 			s.mergeCursor = at + 1
 			merger.uncompressed = !s.snapshotTypes.Compression[typ.Name()]
 			if err := merger.Merge(ctx, s.BaseRoSnapshots, []snaptype.Type{typ}, []Range{r}, s.Dir(), true, onMerge, onDelete); err != nil {
+				s.mergeResume[typ.Enum()] = r.to
 				return fmt.Errorf("%s %d-%d: %w", typ.Name(), r.from, r.to, err)
 			}
 			return nil

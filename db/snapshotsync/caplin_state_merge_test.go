@@ -28,10 +28,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/common/background"
 	dir2 "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -102,11 +105,18 @@ func stateDownloaderKeys(t *testing.T, dirs datadir.Dirs, table string) (keys []
 
 func writeShortBlockRootFile(t *testing.T, dirs datadir.Dirs) {
 	t.Helper()
-	writeStateRanges(t, dirs, kv.BlockRoot, 9_999, 0, 9_999)
-	for _, ext := range []string{".seg", ".idx"} {
-		short := filepath.Join(dirs.SnapCaplin, "v1.1-000000-000009-"+kv.BlockRoot+ext)
-		require.NoError(t, os.Rename(short, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000010-"+kv.BlockRoot+ext)))
+	f, _, ok := snaptype.ParseFileName(dirs.SnapCaplin, "v1.1-000000-000010-"+kv.BlockRoot+".seg")
+	require.True(t, ok)
+	compressor, err := seg.NewCompressor(t.Context(), "short", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+	require.NoError(t, err)
+	defer compressor.Close()
+	for slot := range uint64(9_999) {
+		_, root, err := slotRootGetter(slot)
+		require.NoError(t, err)
+		require.NoError(t, compressor.AddUncompressedWord(root))
 	}
+	require.NoError(t, compressor.Compress())
+	require.NoError(t, simpleIdx(t.Context(), f, 0, nil, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
 }
 
 func firstMergedStateFile(dirs datadir.Dirs, table string) string {
@@ -359,6 +369,33 @@ func TestMergeCaplinStateReportsAFailedTableAndMovesOn(t *testing.T) {
 	require.NoError(t, s.MergeCaplinState(t.Context(), onMerge, nil))
 	require.Equal(t, []Range{{from: 0, to: 100_000}}, s.visibleRangesForType(kv.BalancesDump))
 	require.ErrorIs(t, s.MergeCaplinState(t.Context(), onMerge, nil), seedErr)
+}
+
+func TestMergeCaplinStateTakesTheRangesAfterAFailedRange(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeStateRanges(t, dirs, kv.BlockRoot, 10_000, 0, 300_000)
+	s := openMergeTestSnapshots(t, dirs)
+	seedErr := errors.New("cannot seed this range")
+	var built []string
+	onMerge := func(names []string) error {
+		built = append(built, filepath.Base(names[0]))
+		if names[0] == firstMergedStateFile(dirs, kv.BlockRoot) {
+			return seedErr
+		}
+		return nil
+	}
+
+	errs := make([]error, 4)
+	for i := range errs {
+		errs[i] = s.MergeCaplinState(t.Context(), onMerge, nil)
+	}
+
+	name := func(bounds string) string { return "v1.1-" + bounds + "-" + kv.BlockRoot + ".seg" }
+	require.Equal(t, []string{name("000000-000100"), name("000100-000200"), name("000200-000300"), name("000000-000100")}, built)
+	require.ErrorIs(t, errs[0], seedErr)
+	require.NoError(t, errs[1])
+	require.NoError(t, errs[2])
+	require.ErrorIs(t, errs[3], seedErr, "the failed range is still retried")
 }
 
 func TestMergeCaplinStateTakesTheFirstRangeThatPasses(t *testing.T) {
