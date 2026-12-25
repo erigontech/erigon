@@ -19,6 +19,7 @@ package solid
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -302,6 +303,9 @@ func (a *AttestingSet) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	if raw.Core == nil || raw.Orbit == nil {
+		return errors.New("attesting set has no core or no orbit")
+	}
 	coreJSON, err := json.Marshal(raw.Core)
 	if err != nil {
 		return err
@@ -482,12 +486,9 @@ func (a *AttestingSets) UnmarshalJSON(data []byte) error {
 	limit := a.Limit()
 	decoded := make([]*AttestingSet, len(a.sets))
 	for i, rawSet := range rawSets {
-		if string(rawSet) == "null" {
-			return fmt.Errorf("attesting set %d is null", i)
-		}
 		set := NewAttestingSet(0, NewAttestingSetIndices(limit), NewAttestingSetIndices(limit), 0)
 		if err := set.UnmarshalJSON(rawSet); err != nil {
-			return err
+			return fmt.Errorf("attesting set %d: %w", i, err)
 		}
 		decoded[i] = set
 	}
