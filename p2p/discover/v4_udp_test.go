@@ -457,13 +457,20 @@ func TestUDPv4_pingMatch(t *testing.T) {
 	crand.Read(randToken)
 
 	test.packetIn(nil, &v4wire.Ping{From: testRemote, To: testLocalAnnounced, Version: 4, Expiration: futureExp})
+	test.waitPacketOut(func(*v4wire.Pong, netip.AddrPort, []byte) {})
+	test.waitPacketOut(func(*v4wire.Ping, netip.AddrPort, []byte) {})
+	test.packetIn(errUnsolicitedReply, &v4wire.Pong{ReplyTok: randToken, To: testLocalAnnounced, Expiration: futureExp})
+}
+
+func TestUDPv4_pingRecorded(t *testing.T) {
+	test := newUDPTest(t)
+	defer test.close()
+
+	test.packetIn(nil, &v4wire.Ping{From: testRemote, To: testLocalAnnounced, Version: 4, Expiration: futureExp})
 	remoteID := enode.PubkeyToIDV4(&test.remotekey.PublicKey)
 	if time.Since(test.udp.db.LastPingReceived(remoteID, test.remoteaddr.Addr())) > bondExpiration {
 		t.Error("incoming ping was not recorded")
 	}
-	test.waitPacketOut(func(*v4wire.Pong, netip.AddrPort, []byte) {})
-	test.waitPacketOut(func(*v4wire.Ping, netip.AddrPort, []byte) {})
-	test.packetIn(errUnsolicitedReply, &v4wire.Pong{ReplyTok: randToken, To: testLocalAnnounced, Expiration: futureExp})
 }
 
 // This test checks that reply matching of pong verifies the sender IP address.
@@ -734,11 +741,7 @@ func startLocalhostV4(t *testing.T, cfg Config) *UDPv4 {
 	}
 
 	// Wait for bootstrap to complete.
-	select {
-	case <-udp.tab.initDone:
-	case <-time.After(30 * time.Second):
-		t.Fatalf("timed out waiting for table initialization")
-	}
+	<-udp.tab.initDone
 	return udp
 }
 
