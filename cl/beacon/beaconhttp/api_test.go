@@ -157,6 +157,9 @@ func TestWillEncodeSSZ(t *testing.T) {
 		{"application/octet-stream; q=1", true},
 		{"text/html, application/octet-stream", false},
 		{"application/octet-stream, */*", true},
+		{"application/*", false},
+		{"application/octet-stream, application/*", true},
+		{"application/octet-stream;q=0.5, application/*", false},
 		{"application/octet-stream;q=5", true},
 	}
 	for _, tt := range tests {
@@ -570,7 +573,7 @@ func TestHandleEndpoint_JSONEdgePaths(t *testing.T) {
 			h := HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*BeaconResponse, error) {
 				return NewBeaconResponse(data), nil
 			})
-			for _, accept := range []string{"text/plain", "text/event-stream"} {
+			for _, accept := range []string{"text/plain", "text/event-stream", "application/*;q=0, */*"} {
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
 				req.Header.Set("Accept", accept)
 				rr := httptest.NewRecorder()

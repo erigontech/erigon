@@ -286,7 +286,10 @@ func responseEncodingForAccept(accept string, sszSupported bool) responseEncodin
 
 	jsonQ, jsonOK := acceptQuality(accept, "application/json")
 	htmlQ, htmlOK := acceptQuality(accept, "text/html")
-	anyQ, anyOK := acceptQuality(accept, "*/*")
+	anyQ, anyOK := acceptQuality(accept, "application/*")
+	if !anyOK {
+		anyQ, anyOK = acceptQuality(accept, "*/*")
+	}
 	sszQ, sszOK := acceptQuality(accept, "application/octet-stream")
 
 	hasExplicitJSON := (jsonOK && jsonQ > 0) || (htmlOK && htmlQ > 0)

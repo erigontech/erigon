@@ -47,6 +47,7 @@ func TestJSONOnlyRoutesNegotiateMediaType(t *testing.T) {
 	for _, path := range []string{"/eth/v1/debug/fork_choice", "/eth/v1/beacon/light_client/updates?start_period=0&count=1"} {
 		for accept, code := range map[string]int{
 			"":                         http.StatusOK,
+			"application/*":            http.StatusOK,
 			"application/octet-stream": http.StatusBadRequest,
 			"text/event-stream":        http.StatusNotAcceptable,
 		} {
