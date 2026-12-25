@@ -46,10 +46,12 @@ func TestJSONOnlyRoutesNegotiateMediaType(t *testing.T) {
 
 	for _, path := range []string{"/eth/v1/debug/fork_choice", "/eth/v1/beacon/light_client/updates?start_period=0&count=1"} {
 		for accept, code := range map[string]int{
-			"":                         http.StatusOK,
-			"application/*":            http.StatusOK,
-			"application/octet-stream": http.StatusBadRequest,
-			"text/event-stream":        http.StatusNotAcceptable,
+			"":                                    http.StatusOK,
+			"application/*":                       http.StatusOK,
+			"application/json;q=0, application/*": http.StatusNotAcceptable,
+			"application/json;q=0, */*":           http.StatusNotAcceptable,
+			"application/octet-stream":            http.StatusBadRequest,
+			"text/event-stream":                   http.StatusNotAcceptable,
 		} {
 			t.Run(path+"/"+accept, func(t *testing.T) {
 				rec := getWithAccept(t, handler.mux, path, accept)

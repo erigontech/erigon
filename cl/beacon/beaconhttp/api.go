@@ -284,34 +284,28 @@ func responseEncodingForAccept(accept string, sszSupported bool) responseEncodin
 		return responseEncodingJSON
 	}
 
-	jsonQ, jsonOK := acceptQuality(accept, "application/json")
-	htmlQ, htmlOK := acceptQuality(accept, "text/html")
-	anyQ, anyOK := acceptQuality(accept, "application/*")
-	if !anyOK {
-		anyQ, anyOK = acceptQuality(accept, "*/*")
+	jsonQ, jsonNamed := acceptQuality(accept, "application/json")
+	if htmlQ, _ := acceptQuality(accept, "text/html"); htmlQ > 0 {
+		jsonQ, jsonNamed = max(jsonQ, htmlQ), true
 	}
-	sszQ, sszOK := acceptQuality(accept, "application/octet-stream")
+	wildcardQ, wildcardOK := acceptQuality(accept, "application/*")
+	if !wildcardOK {
+		wildcardQ, _ = acceptQuality(accept, "*/*")
+	}
+	if !jsonNamed {
+		jsonQ = wildcardQ
+	}
+	sszQ, sszNamed := acceptQuality(accept, "application/octet-stream")
 
-	hasExplicitJSON := (jsonOK && jsonQ > 0) || (htmlOK && htmlQ > 0)
-	explicitJSONQ := max(jsonQ, htmlQ)
-
-	if sszSupported && sszOK && sszQ > 0 {
-		switch {
-		case !jsonOK && !htmlOK && !anyOK:
-			return responseEncodingSSZ
-		case hasExplicitJSON && sszQ > explicitJSONQ:
-			return responseEncodingSSZ
-		case !hasExplicitJSON && anyOK && sszQ >= anyQ:
-			// Exact type beats wildcard at equal quality (RFC 9110 §12.5.1).
-			return responseEncodingSSZ
-		}
-	}
-	hasJSONAlternative := hasExplicitJSON || (anyOK && anyQ > 0)
-	if !sszSupported && sszOK && sszQ > 0 && !hasJSONAlternative {
-		return responseEncodingSSZ
-	}
-	if hasJSONAlternative {
+	// Exact type beats wildcard at equal quality (RFC 9110 §12.5.1).
+	sszPreferred := sszQ > jsonQ || (sszQ == jsonQ && !jsonNamed)
+	switch {
+	case jsonQ > 0 && !(sszSupported && sszPreferred):
 		return responseEncodingJSON
+	case sszQ > 0:
+		return responseEncodingSSZ
+	case sszSupported && !sszNamed && wildcardQ > 0:
+		return responseEncodingSSZ
 	}
 	return responseEncodingUnsupported
 }

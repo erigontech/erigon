@@ -160,6 +160,12 @@ func TestWillEncodeSSZ(t *testing.T) {
 		{"application/*", false},
 		{"application/octet-stream, application/*", true},
 		{"application/octet-stream;q=0.5, application/*", false},
+		{"application/octet-stream, application/json;q=0", true},
+		{"application/octet-stream;q=0.5, application/json;q=0, */*", true},
+		{"application/json;q=0, application/*", true},
+		{"application/json;q=0, application/octet-stream;q=0, */*", false},
+		{"application/json;q=0.5, */*", false},
+		{"text/html;q=0, */*", false},
 		{"application/octet-stream;q=5", true},
 	}
 	for _, tt := range tests {
