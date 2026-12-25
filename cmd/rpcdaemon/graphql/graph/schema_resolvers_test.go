@@ -194,6 +194,56 @@ func TestDecodeOptionalBig(t *testing.T) {
 	}
 }
 
+func TestCallDataBigIntInputForms(t *testing.T) {
+	t.Parallel()
+
+	call := func(value, variables string) (string, *mockGraphQLAPI) {
+		operation := "query"
+		if value == "$v" {
+			operation = "query($v:BigInt)"
+		}
+		mock := &mockGraphQLAPI{callResult: &jsonrpc.GraphQLCallResult{Status: 1}}
+		srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))
+		srv.AddTransport(transport.POST{})
+		body, err := json.Marshal(map[string]any{
+			"query":     operation + "{pending{call(data:{value:" + value + "}){status}}}",
+			"variables": json.RawMessage(variables),
+		})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Body.String(), mock
+	}
+
+	const maxU256 = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+	for _, tt := range []struct{ name, value, variables, want string }{
+		{"hexString", `"0x3e8"`, `{}`, "0x3e8"},
+		{"decimalString", `"1000"`, `{}`, "0x3e8"},
+		{"number", `1000`, `{}`, "0x3e8"},
+		{"numberVariable", `$v`, `{"v":1000}`, "0x3e8"},
+		{"decimalStringVariable", `$v`, `{"v":"1000"}`, "0x3e8"},
+		{"zero", `0`, `{}`, "0x0"},
+		{"maxDecimalString", `"` + maxU256 + `"`, `{}`, "0x" + strings.Repeat("f", 64)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, mock := call(tt.value, tt.variables)
+			require.JSONEq(t, `{"data":{"pending":{"call":{"status":"0x1"}}}}`, got)
+			require.Equal(t, tt.want, mock.callArgs.Value.String())
+		})
+	}
+	for _, value := range []string{`-1`, `"1.5"`, `"3e8"`, `""`, `"` + maxU256 + `0"`} {
+		t.Run("rejects "+value, func(t *testing.T) {
+			t.Parallel()
+			got, mock := call(value, `{}`)
+			require.Contains(t, got, "invalid value")
+			require.Nil(t, mock.callArgs.Value)
+		})
+	}
+}
+
 func TestRpcLogsToModel(t *testing.T) {
 	result := rpcLogsToModel(nil)
 	if len(result) != 0 {
