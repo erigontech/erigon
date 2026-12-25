@@ -69,7 +69,7 @@ func (g *genesisDB) readGenesisSSZ() ([]byte, error) {
 	}
 	decompressed, err := utils.DecompressSnappy(enc, false)
 	if err != nil {
-		return nil, fmt.Errorf("stored %s is damaged, maybe by an interrupted first write, delete it and start again with the same genesis state: %w", genesisStateFileName, err)
+		return nil, fmt.Errorf("stored %s is damaged, maybe by an interrupted first write, delete it and start again with the same genesis state, or use a new data directory: %w", genesisStateFileName, err)
 	}
 	return decompressed, nil
 }

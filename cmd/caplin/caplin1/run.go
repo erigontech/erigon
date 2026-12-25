@@ -226,11 +226,11 @@ func loadGenesisStateFromSSZ(stateBytes []byte, beaconConfig *clparams.BeaconCha
 		if entry, ok := beaconConfig.ForkVersionSchedule[forkVersion]; ok {
 			actualVersion = entry.StateVersion
 		} else if targetVersion >= clparams.IzarVersion {
-			return nil, fmt.Errorf("genesis state has fork version %#x, which the config does not have, IZAR_FORK_VERSION is %#08x", forkVersion[:], uint32(beaconConfig.IzarForkVersion))
+			return nil, fmt.Errorf("genesis state has fork version %#x, which the config does not have, IZAR_FORK_VERSION is %#08x, use the genesis state of this network or correct the fork versions", forkVersion[:], uint32(beaconConfig.IzarForkVersion))
 		}
 	}
 	if actualVersion >= clparams.IzarVersion && actualVersion > targetVersion {
-		return nil, fmt.Errorf("genesis state is %s, but the config does not have %s at genesis", actualVersion, actualVersion)
+		return nil, fmt.Errorf("genesis state is %s, but the config does not have %s at genesis, use the genesis state of this network or correct the fork epochs", actualVersion, actualVersion)
 	}
 
 	if err := genesisState.DecodeSSZ(stateBytes, int(actualVersion)); err != nil {
