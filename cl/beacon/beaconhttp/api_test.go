@@ -157,7 +157,7 @@ func TestHandleEndpoint_AddsAcceptToVary(t *testing.T) {
 			h(rr, req)
 
 			require.Equal(t, tt.status, rr.Code)
-			require.Equal(t, []string{"Origin", "Accept"}, rr.Header().Values("Vary"))
+			require.Equal(t, []string{"Origin", "Accept"}, rr.Result().Header.Values("Vary"))
 		})
 	}
 }
