@@ -367,7 +367,7 @@ func (evm *EVM) traceFrameGasBurn(before, after mdgas.MdGas, err error, reason t
 func (evm *EVM) TraceSkippedFrame(index int) {
 	tracer := evm.Config().Tracer
 	traced := tracer.HasEnterHook() || tracer.HasExitHook()
-	if !traced && evm.traceFroms == nil {
+	if !traced && !evm.recordsTraceAddresses() {
 		return
 	}
 	tx := evm.FrameContext.Transaction

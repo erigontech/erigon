@@ -44,6 +44,7 @@ const (
 	ReorgMaxEpochsSinceFinalization = uint64(2)
 	EpochsPerSubnetSubscription     = uint64(256)
 	ConfirmationByzantineThreshold  = uint64(25)
+	SafeSlotsToImportOptimistically = uint64(128)
 
 	// Proposer boost reorg constants.
 	// REORG_HEAD_WEIGHT_THRESHOLD is the percentage of committee weight below which
