@@ -164,6 +164,26 @@ func TestRevalidation_responseConcurrentUpdate(t *testing.T) {
 	wg.Wait()
 }
 
+func TestRevalidation_removedNodeNotStored(t *testing.T) {
+	var (
+		tab, db = newInactiveTestTable(newPingRecorder(), Config{})
+		tr      = &tab.revalidation
+	)
+	defer db.Close()
+
+	node := nodeAtDistance(tab.self().ID(), 255, net.IP{77, 88, 99, 1})
+	tab.handleAddNode(addNodeOp{node: node, forceSetLive: true})
+	b := tab.bucket(node.ID())
+	n := b.entries[0]
+	n.livenessChecks = 6
+	tab.deleteInBucket(b, node.ID())
+
+	tr.handleResponse(tab, revalidationResponse{n: n, didRespond: true})
+	if stored := db.Node(node.ID()); stored != nil {
+		t.Fatal("removed node stored as a seed:", stored)
+	}
+}
+
 func TestRevalidation_seedStoreConcurrentUpdate(t *testing.T) {
 	var (
 		tab, db = newInactiveTestTable(newPingRecorder(), Config{})

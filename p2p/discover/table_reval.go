@@ -140,19 +140,11 @@ func (tr *tableRevalidation) handleResponse(tab *Table, resp revalidationRespons
 		n   = resp.n
 		b   = tab.bucket(n.ID())
 	)
-	delete(tr.activeReq, n.ID())
-
-	// If the node was removed from the table while getting checked, we need to stop
-	// processing here to avoid re-adding it.
-	if n.revalList == nil {
-		tab.mutex.Unlock()
-		return
-	}
 
 	// Store potential seeds in database.
 	// This is done via defer to avoid holding Table lock while writing to DB.
 	defer func() {
-		seed, store := n.Node, n.isValidatedLive && n.livenessChecks > 5
+		seed, store := n.Node, n.revalList != nil && n.isValidatedLive && n.livenessChecks > 5
 		tab.mutex.Unlock()
 		if store {
 			if err := tab.db.UpdateNode(seed); err != nil {
@@ -160,6 +152,14 @@ func (tr *tableRevalidation) handleResponse(tab *Table, resp revalidationRespons
 			}
 		}
 	}()
+
+	delete(tr.activeReq, n.ID())
+
+	// If the node was removed from the table while getting checked, we need to stop
+	// processing here to avoid re-adding it.
+	if n.revalList == nil {
+		return
+	}
 
 	if !resp.didRespond {
 		n.livenessChecks /= 3
