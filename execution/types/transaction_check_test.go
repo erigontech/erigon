@@ -241,11 +241,11 @@ func blockAccessListSamples(t *testing.T) [][]byte {
 
 // decodeBlockAccessListForBlock returns the error of the checks CheckBlockAccessListBytes makes, with the decoder.
 func decodeBlockAccessListForBlock(data []byte, txCount int) error {
-	sidecar, err := DecodeBlockAccessListSidecarForBlock(bytes.Clone(data), math.MaxUint64, txCount)
+	sidecar, err := DecodeBlockAccessListSidecarForBlock(bytes.Clone(data), math.MaxUint64, txCount, false)
 	if err != nil {
 		return err
 	}
-	return sidecar.ValidateForBlock(math.MaxUint64, txCount)
+	return sidecar.ValidateForBlock(math.MaxUint64, txCount, false)
 }
 
 func TestCheckBlockAccessListBytesMatchesDecoder(t *testing.T) {

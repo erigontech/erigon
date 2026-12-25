@@ -39,6 +39,8 @@ import (
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/mclock"
+	"github.com/erigontech/erigon/p2p/discover"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
 	"github.com/erigontech/erigon/p2p/rlpx"
@@ -845,4 +847,230 @@ func TestServerStartFailureWaitsForNAT(t *testing.T) {
 	}}
 	require.ErrorContains(t, srv.TestStart(log.New()), "bad bootstrap node")
 	require.True(t, slow.answered.Load(), "Start returned before its NAT goroutine")
+}
+
+func TestServerFollowsNATExternalIP(t *testing.T) {
+	first, second := net.IP{33, 44, 55, 66}, net.IP{33, 44, 55, 67}
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        1,
+		MaxPendingPeers: 1,
+		NoDial:          true,
+		NoDiscovery:     true,
+		ListenAddr:      "127.0.0.1:0",
+		NAT:             &fakeNAT{results: []fakeResult{{ip: first}, {ip: second}}},
+		TmpDir:          t.TempDir(),
+	}, natRefresh: 10 * time.Millisecond}
+	require.NoError(t, srv.TestStart(log.New()))
+	defer srv.Stop()
+	require.Eventually(t, func() bool { return srv.Self().IP().Equal(second) }, 10*time.Second, 5*time.Millisecond)
+}
+
+type blockingNAT struct {
+	fakeNAT
+	first, later net.IP
+	asked        chan struct{}
+	release      chan struct{}
+	calls        int
+}
+
+func (n *blockingNAT) ExternalIP() (net.IP, error) {
+	if n.calls++; n.calls == 1 {
+		return n.first, nil
+	}
+	if n.calls == 2 {
+		close(n.asked)
+	}
+	<-n.release
+	return n.later, nil
+}
+
+func startServerWithBlockedNATRefresh(t *testing.T, first net.IP) (*Server, *blockingNAT) {
+	t.Helper()
+	n := &blockingNAT{first: first, later: net.IP{33, 44, 55, 67}, asked: make(chan struct{}), release: make(chan struct{})}
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        1,
+		MaxPendingPeers: 1,
+		NoDial:          true,
+		NoDiscovery:     true,
+		ListenAddr:      "127.0.0.1:0",
+		NAT:             n,
+		TmpDir:          t.TempDir(),
+	}, natRefresh: 10 * time.Millisecond}
+	require.NoError(t, srv.TestStart(log.New()))
+	<-n.asked
+	return srv, n
+}
+
+func TestServerIgnoresPrivateNATExternalIP(t *testing.T) {
+	srv, n := startServerWithBlockedNATRefresh(t, net.ParseIP("192.168.1.1"))
+	require.Equal(t, "127.0.0.1", srv.localnode.Node().IP().String())
+	close(n.release)
+	srv.Stop()
+}
+
+func TestServerDropsNATAnswerAfterStop(t *testing.T) {
+	first := net.IP{33, 44, 55, 66}
+	srv, n := startServerWithBlockedNATRefresh(t, first)
+	go func() {
+		<-srv.quit
+		close(n.release)
+	}()
+	srv.Stop()
+	require.True(t, srv.localnode.Node().IP().Equal(first), "an answer after Stop must not change the node record")
+}
+
+func TestServerWithoutProtocolsKeepsRunningAfterStatsLog(t *testing.T) {
+	srv := &Server{
+		Config: Config{
+			PrivateKey:      newkey(),
+			MaxPeers:        1,
+			MaxPendingPeers: 1,
+			NoDiscovery:     true,
+			NoDial:          true,
+			ListenAddr:      "127.0.0.1:0",
+			TmpDir:          t.TempDir(),
+		},
+		statsLogInterval: time.Millisecond,
+	}
+	require.NoError(t, srv.TestStart(log.New()))
+	t.Cleanup(srv.Stop)
+	time.Sleep(50 * time.Millisecond)
+
+	count := make(chan int, 1)
+	go func() { count <- srv.PeerCount() }()
+	select {
+	case n := <-count:
+		require.Zero(t, n)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server loop stopped")
+	}
+}
+
+// DNS discovery sets DialCandidates on the protocols; nodes found through
+// the DHT must still be dialed.
+func TestServerDialsDHTNodesWithProtocolDialCandidates(t *testing.T) {
+	for _, v5 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v5=%v", v5), func(t *testing.T) {
+			logger := log.New()
+
+			l, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx
+			require.NoError(t, err)
+			target := l.(*net.TCPListener)
+			t.Cleanup(func() { target.Close() })
+
+			db, err := enode.OpenDBEx(context.Background(), "", t.TempDir(), logger)
+			require.NoError(t, err)
+			t.Cleanup(db.Close)
+			key := newkey()
+			ln := enode.NewLocalNode(db, key)
+			ln.SetStaticIP(net.IPv4(127, 0, 0, 1))
+			ln.Set(enr.TCP(target.Addr().(*net.TCPAddr).Port))
+			ln.Set(enr.WithEntry("test", uint(1)))
+			udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			ln.SetFallbackUDP(udp.LocalAddr().(*net.UDPAddr).Port)
+			discCfg := discover.Config{PrivateKey: key, Log: logger}
+			if v5 {
+				disc, err := discover.ListenV5(t.Context(), udp, ln, discCfg)
+				require.NoError(t, err)
+				t.Cleanup(disc.Close)
+			} else {
+				disc, err := discover.ListenV4(udp, ln, discCfg)
+				require.NoError(t, err)
+				t.Cleanup(disc.Close)
+			}
+
+			srv := &Server{Config: Config{
+				PrivateKey:       newkey(),
+				MaxPeers:         10,
+				MaxPendingPeers:  10,
+				DiscoveryV4:      !v5,
+				DiscoveryV5:      v5,
+				BootstrapNodes:   []*enode.Node{ln.Node()},
+				BootstrapNodesV5: []*enode.Node{ln.Node()},
+				ListenAddr:       "127.0.0.1:0",
+				TmpDir:           t.TempDir(),
+				Protocols:        []Protocol{{Name: "test", DialCandidates: enode.IterNodes(nil)}},
+			}}
+			require.NoError(t, srv.TestStart(logger))
+			t.Cleanup(srv.Stop)
+
+			require.NoError(t, target.SetDeadline(time.Now().Add(10*time.Second)))
+			conn, err := target.Accept()
+			require.NoError(t, err, "the DHT node was not dialed")
+			conn.Close()
+		})
+	}
+}
+
+func TestServerHasProtocolEntry(t *testing.T) {
+	srv := &Server{Config: Config{Protocols: []Protocol{{Name: "test"}}}}
+	nodeWith := func(e enr.Entry) *enode.Node {
+		var r enr.Record
+		r.Set(e)
+		require.NoError(t, enode.SignV4(&r, newkey()))
+		n, err := enode.New(enode.ValidSchemes, &r)
+		require.NoError(t, err)
+		return n
+	}
+	require.True(t, srv.hasProtocolEntry(nodeWith(enr.WithEntry("test", uint(1)))))
+	require.False(t, srv.hasProtocolEntry(nodeWith(enr.WithEntry("eth2", uint(1)))))
+}
+
+// When a node is listed more than once in StaticNodes, dials and inbound connections use the first entry.
+func TestServerDuplicateStaticNodes(t *testing.T) {
+	t.Parallel()
+
+	key := &newkey().PublicKey
+	first := enode.NewV4(key, net.IP{127, 0, 0, 1}, 30303, 30303)
+	second := enode.NewV4(key, net.IP{127, 0, 0, 2}, 30303, 30303)
+	clock := new(mclock.Simulated)
+	dialer := newDialTestDialer()
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        10,
+		MaxPendingPeers: 10,
+		NoDiscovery:     true,
+		Protocols:       []Protocol{discard},
+		StaticNodes:     []*enode.Node{first, second},
+		Dialer:          dialer,
+		TmpDir:          t.TempDir(),
+		clock:           clock,
+	}}
+	require.NoError(t, srv.Start(t.Context(), log.New()))
+	defer srv.Stop()
+
+	require.Equal(t, first, srv.dialsched.lookupStatic(first.ID()))
+	require.NoError(t, dialer.waitForDials([]*enode.Node{first}))
+	require.NoError(t, dialer.completeDials([]enode.ID{first.ID()}, errors.New("dial failed")))
+	clock.WaitForTimers(1)
+	clock.Run(dialHistoryExpiration + time.Second)
+	require.NoError(t, dialer.waitForDials([]*enode.Node{first}))
+}
+
+func TestServerDNSOnlyDiscoveryWithoutUDP(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx
+	require.NoError(t, err)
+	target := l.(*net.TCPListener)
+	t.Cleanup(func() { target.Close() })
+	candidate := enode.NewV4(&newkey().PublicKey, net.IPv4(127, 0, 0, 1), target.Addr().(*net.TCPAddr).Port, 0)
+
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        10,
+		MaxPendingPeers: 10,
+		ListenAddr:      "127.0.0.1:0",
+		TmpDir:          t.TempDir(),
+		Protocols:       []Protocol{{Name: "test", DialCandidates: enode.IterNodes([]*enode.Node{candidate})}},
+	}}
+	require.NoError(t, srv.TestStart(log.New()))
+	t.Cleanup(srv.Stop)
+	require.Zero(t, srv.localnode.Node().UDP(), "DNS-only discovery opened a UDP socket")
+
+	require.NoError(t, target.SetDeadline(time.Now().Add(10*time.Second)))
+	conn, err := target.Accept()
+	require.NoError(t, err, "the protocol dial candidate was not dialed")
+	conn.Close()
 }

@@ -798,7 +798,7 @@ func requireProposerDuties(t *testing.T, duties []proposerDuties, s *state.Cachi
 		require.Equal(t, expected[i], duty.ValidatorIndex, "slot %d", slot)
 		pubkey, err := s.ValidatorPublicKey(int(expected[i]))
 		require.NoError(t, err)
-		require.Equal(t, pubkey, duty.Pubkey, "slot %d", slot)
+		require.Equal(t, common.Bytes48(pubkey), duty.Pubkey, "slot %d", slot)
 	}
 }
 
@@ -848,7 +848,7 @@ func TestGetDutiesProposerFuluEpochBounds(t *testing.T) {
 							require.Equal(t, expected[i], duty.ValidatorIndex)
 							pubkey, err := advancedState.ValidatorPublicKey(int(expected[i]))
 							require.NoError(t, err)
-							require.Equal(t, pubkey, duty.Pubkey)
+							require.Equal(t, common.Bytes48(pubkey), duty.Pubkey)
 						}
 					})
 				}

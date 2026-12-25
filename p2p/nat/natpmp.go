@@ -31,6 +31,8 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 )
 
+const pmpRequestTimeout = 3 * time.Second
+
 // natPMPClient adapts the NAT-PMP protocol implementation so it conforms to
 // the common interface.
 type pmp struct {
@@ -80,7 +82,7 @@ func discoverPMP() Interface {
 		gw := gws[i]
 		go func() {
 			defer dbg.LogPanic()
-			c := natpmp.NewClient(gw)
+			c := natpmp.NewClientWithTimeout(gw, pmpRequestTimeout)
 			if _, err := c.GetExternalAddress(); err != nil {
 				found <- nil
 			} else {

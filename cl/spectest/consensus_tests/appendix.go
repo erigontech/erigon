@@ -125,17 +125,17 @@ func init() {
 	TestFormats.Add("networking").
 		WithFn("compute_columns_for_custody_group", TestComputeColumnsForCustodyGroup).
 		WithFn("get_custody_groups", TestGetCustodyGroups).
-		With("gossip_beacon_aggregate_and_proof", spectest.UnimplementedHandler).
-		With("gossip_beacon_attestation", spectest.UnimplementedHandler).
-		With("gossip_beacon_block", spectest.UnimplementedHandler).
-		With("gossip_blob_sidecar", spectest.UnimplementedHandler).
-		With("gossip_data_column_sidecar", spectest.UnimplementedHandler).
-		WithFn("gossip_execution_payload_bid", gloasGossipHandler).
-		WithFn("gossip_execution_payload_envelope", gloasGossipHandler).
-		With("gossip_partial_data_column_sidecar", spectest.UnimplementedHandler).
-		WithFn("gossip_payload_attestation_message", gloasGossipHandler).
-		WithFn("gossip_proposer_preferences", gloasGossipHandler).
-		With("gossip_voluntary_exit", spectest.UnimplementedHandler).
+		WithFn("gossip_beacon_aggregate_and_proof", serviceGossipHandler).
+		WithFn("gossip_beacon_attestation", serviceGossipHandler).
+		WithFn("gossip_beacon_block", serviceGossipHandler).
+		WithFn("gossip_blob_sidecar", serviceGossipHandler).
+		WithFn("gossip_data_column_sidecar", serviceGossipHandler).
+		WithFn("gossip_execution_payload_bid", serviceGossipHandler).
+		WithFn("gossip_execution_payload_envelope", serviceGossipHandler).
+		WithFn("gossip_partial_data_column_sidecar", serviceGossipHandler).
+		WithFn("gossip_payload_attestation_message", serviceGossipHandler).
+		WithFn("gossip_proposer_preferences", serviceGossipHandler).
+		WithFn("gossip_voluntary_exit", serviceGossipHandler).
 		WithFn("gossip_attester_slashing", gossipAttesterSlashingHandler).
 		WithFn("gossip_bls_to_execution_change", gossipBLSToExecutionChangeHandler).
 		WithFn("gossip_proposer_slashing", gossipProposerSlashingHandler).
@@ -250,9 +250,7 @@ func addSszTests() {
 			cltypes.NewDataColumnSidecarWithVersion, withTestJson(), runAfterVersion(clparams.FuluVersion),
 		)).
 		// [New in Fulu] Partial data column types
-		With("PartialDataColumnHeader", sszStaticTestNewObjectByFunc(
-			cltypes.NewPartialDataColumnHeader, runAfterVersion(clparams.FuluVersion),
-		)).
+		With("PartialDataColumnHeader", sszStaticTestByEmptyObject(&cltypes.PartialDataColumnHeader{})).
 		With("PartialDataColumnSidecar", sszStaticTestNewObjectByFunc(
 			cltypes.NewPartialDataColumnSidecar, runAfterVersion(clparams.FuluVersion),
 		)).
@@ -375,7 +373,7 @@ func addSszTests() {
 		With("ForkData", sszStaticTestByEmptyObject(&forkData{})).
 		With("HistoricalBatch", sszStaticTestByEmptyObject(newHistoricalBatch(int(clparams.MainnetBeaconConfig.SlotsPerHistoricalRoot)))).
 		With("NewPayloadRequest", sszStaticTestNewObjectByFunc(newNewPayloadRequest)).
-		With("PartialDataColumnGroupID", sszStaticTestByEmptyObject(&partialDataColumnGroupID{})).
+		With("PartialDataColumnGroupID", sszStaticTestByEmptyObject(&cltypes.PartialDataColumnGroupID{})).
 		With("PowBlock", sszStaticTestByEmptyObject(&powBlock{})).
 		With("SigningData", sszStaticTestByEmptyObject(&signingData{}))
 }

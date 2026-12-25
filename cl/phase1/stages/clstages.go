@@ -79,6 +79,7 @@ type Cfg struct {
 	gloasEnvelopeRecoveryHead    common.Hash
 	gloasEnvelopeRecoveryPending []common.Hash
 	gloasEnvelopeRecoveryReplace int
+	gloasEnvelopeRecoveryBusy    atomic.Bool
 	gloasHeadEnvelopeRequestMu   sync.Mutex
 	gloasHeadEnvelopeRequestID   uint64
 	gloasHeadEnvelopeRequests    map[common.Hash]uint64
@@ -161,8 +162,8 @@ func ClStagesCfg(
 		sn,
 		forkChoice,
 		forkChoice,
-		caplinConfig.ArchiveBlobs,
-		caplinConfig.BlobsArchiveFromSlot,
+		caplinConfig.Retention.Sidecars.Archive,
+		caplinConfig.Retention.Sidecars.Slot,
 		caplinConfig.ImmediateBlobsBackfilling,
 		log.Root(),
 	)
@@ -443,10 +444,10 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 					)
 					downloader := network2.NewBackwardBeaconDownloader(ctx, cfg.rpc, cfg.sn, cfg.executionClient, cfg.indiciesDB, cfg.beaconCfg)
 					downloader.SetCurrentSlotSampler(cfg.ethClock.GetCurrentSlot)
-					downloader.SetGloasSuccessorValidator(network2.NewGloasSuccessorValidator(cfg.state, startingRoot))
+					downloader.SetGloasSuccessorValidator(network2.NewGloasSuccessorValidator(cfg.state, startingRoot, cfg.caplinConfig.AcceptAttesterSlashings))
 					downloader.SetGloasEnvelopeSignatureValidator(cfg.state)
 					if checkpoint_sync.RemoteCheckpointSyncEnabled(cfg.caplinConfig) {
-						if urls := clparams.GetAllCheckpointSyncEndpoints(cfg.caplinConfig.NetworkId); len(urls) > 0 {
+						if urls := clparams.GetCustomCheckpointSyncEndpoints(); len(urls) > 0 {
 							downloader.SetHTTPFallbackURL(urls[0])
 						}
 					}

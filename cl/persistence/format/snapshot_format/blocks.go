@@ -37,8 +37,7 @@ import (
 var ErrExecutionBodyNotFound = errors.New("execution body not found")
 
 type ExecutionBlockReaderByNumber interface {
-	Transactions(number uint64, hash common.Hash) (*solid.TransactionsSSZ, error)
-	Withdrawals(number uint64, hash common.Hash) (*solid.ListSSZ[*cltypes.Withdrawal], error)
+	TransactionsAndWithdrawals(number uint64, hash common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error)
 	SetBeaconChainConfig(beaconCfg *clparams.BeaconChainConfig)
 	// CacheBody stores a recently produced block body for immediate retrieval.
 	// Implementations that don't support caching should no-op.
@@ -156,11 +155,7 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 	if blockHash == (common.Hash{}) {
 		return blindedBlock.Full(nil, nil), nil
 	}
-	txs, err := executionReader.Transactions(blockNumber, blockHash)
-	if err != nil {
-		return nil, err
-	}
-	ws, err := executionReader.Withdrawals(blockNumber, blockHash)
+	txs, ws, err := executionReader.TransactionsAndWithdrawals(blockNumber, blockHash)
 	if err != nil {
 		return nil, err
 	}

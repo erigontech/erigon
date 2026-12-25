@@ -74,6 +74,8 @@ var generatedBlockWant = map[string]struct {
 	"TestCodeReadAfterRecreateOverCallRevival/shanghai":                                 {"0xa49b24a6b569357d523c2ddf732cc001d0d562f01b3f3e401fec554e71fb393a", 1054902},
 	"TestCodeReadAfterRecreateOverDestructCredit/osaka":                                 {"0x20a6ee682515055eb89f31e7b3354b85f8d971b7b475f6299707e41ed31e191d", 1056926},
 	"TestCodeReadAfterRecreateOverDestructCredit/shanghai":                              {"0x413d6cec4b71c663296ec14330c39047eb3cb9169ccdfc7ed594c6b529b53b09", 1056926},
+	"TestCodeReadAroundRecreateOverTransferRevival/berlin":                              {"0xd492caf9f3067c793cf42bc83f686c34541610f3d4fabc9081e9a256658c0e07", 217720},
+	"TestCodeReadAroundRecreateOverTransferRevival/shanghai":                            {"0xd2319734fbd294f135b4feec0d55d931bbe92515682c9fba6c243cc5f232e925", 232041},
 	"TestCodeSizeAfterDestructOfExistingContract/berlin":                                {"0x21623180efb5b695bb14d699aa3307cbc9735718a7cd70bd4c9d8fa0cb9c893d", 1254937},
 	"TestCodeSizeAfterDestructOfExistingContract/shanghai":                              {"0xc4152bc2a9c06555e05bff66d298b4b442462207052e5a16b23a1633055d5c5c", 1278937},
 	"TestCoinbaseRecreatedWithCodeAfterFeeRevival/amsterdam=false":                      {"0xfab54ebf19462690c0c59b1b5535c8f21c6270b00cb39b7067e1234a50a7ae48", 141446},

@@ -25,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/common/log/v3"
 
+	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/nodecfg"
 )
 
@@ -82,4 +83,22 @@ func TestJWTSecretPath_EphemeralDatadir(t *testing.T) {
 	}}
 	require.NoError(t, app.Run(context.Background(), []string{"erigon"}))
 	require.Equal(t, "jwt.hex", got)
+}
+
+func TestGasPriceOracleFlags_Defaults(t *testing.T) {
+	cfg := buildHttpCfg(t, nil)
+
+	require.NotNil(t, cfg.Http.GasPriceOracle)
+	require.Equal(t, ethconfig.Defaults.GPO, *cfg.Http.GasPriceOracle)
+}
+
+func TestGasPriceOracleFlags_Set(t *testing.T) {
+	cfg := buildHttpCfg(t, []string{"--gpo.blocks", "7", "--gpo.percentile", "33"})
+
+	want := ethconfig.Defaults.GPO
+	want.Blocks, want.Percentile = 7, 33
+	require.NotNil(t, cfg.Http.GasPriceOracle)
+	require.Equal(t, want, *cfg.Http.GasPriceOracle)
+	require.Equal(t, 20, ethconfig.Defaults.GPO.Blocks, "flags must not modify the shared defaults")
+	require.Equal(t, 60, ethconfig.Defaults.GPO.Percentile, "flags must not modify the shared defaults")
 }
