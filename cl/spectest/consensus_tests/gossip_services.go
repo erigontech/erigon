@@ -256,8 +256,6 @@ func serviceGossipHandler(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	if err != nil {
 		return err
 	}
-	// The fixtures do not include EIP-8560.
-	forkStore.AcceptAttesterSlashings()
 	forkStore.SetSynced(true)
 	forkStore.InitPeerDas(peerDas)
 	store := &gossipFixtureStore{ForkChoiceStore: forkStore, config: cfg, engine: engine, forkGraph: forkGraph}

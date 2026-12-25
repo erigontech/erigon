@@ -41,8 +41,6 @@ var ErrAttesterSlashingsDisabled = errors.New("attester slashings are disabled b
 
 var ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
 
-var ErrNoSlashableValidators = errors.New("no slashable validators in intersection")
-
 // AcceptAttesterSlashings turns off EIP-8560 enforcement. It must be called before the store is used.
 func (f *ForkChoiceStore) AcceptAttesterSlashings() {
 	f.acceptAttesterSlashings = true
@@ -454,7 +452,7 @@ func (f *ForkChoiceStore) recordAttesterSlashingLocked(attesterSlashing *cltypes
 		}
 	}
 	if !anySlashed && !fromBlock {
-		return ErrNoSlashableValidators
+		return errors.New("no slashable validators in intersection")
 	}
 	if seen {
 		return ErrIgnore

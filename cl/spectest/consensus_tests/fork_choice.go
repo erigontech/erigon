@@ -364,8 +364,6 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 		localValidators, false, nil,
 	)
 	require.NoError(t, err)
-	// The fixtures do not include EIP-8560.
-	forkStore.AcceptAttesterSlashings()
 	forkStore.SetSynced(true)
 	forkStore.InitPeerDas(peerDas)
 
@@ -385,10 +383,8 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			data := &cltypes.AttesterSlashing{}
 			err := spectest.ReadSsz(root, c.Version(), step.GetAttesterSlashing()+".ssz_snappy", data)
 			require.NoError(t, err, stepstr)
-			err = forkStore.OnAttesterSlashing(data, false, true)
-			if errors.Is(err, forkchoice.ErrIgnore) || errors.Is(err, forkchoice.ErrNoSlashableValidators) {
-				err = nil
-			}
+			// The spec handler has no EIP-8560 check. OnAttesterSlashing adds the one for slashings outside blocks.
+			err = forkStore.OnBlockAttesterSlashing(data)
 			if step.GetValid() {
 				require.NoError(t, err, stepstr)
 			} else {
@@ -452,6 +448,7 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			err = forkStore.OnBlock(ctx, blk, true, true, true)
 			if step.GetValid() {
 				require.NoError(t, err, stepstr)
+				// An on_block step also delivers the attester slashings of the block.
 				blk.Block.Body.AttesterSlashings.Range(func(_ int, slashing *cltypes.AttesterSlashing, _ int) bool {
 					if err := forkStore.OnBlockAttesterSlashing(slashing); !errors.Is(err, forkchoice.ErrIgnore) {
 						require.NoError(t, err, stepstr)
