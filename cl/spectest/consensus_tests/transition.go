@@ -17,6 +17,7 @@
 package consensus_tests
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -25,10 +26,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/transition/machine"
 )
 
@@ -71,11 +75,45 @@ func transitionStateWithPrecomputedCheck(t *testing.T, impl machine.Interface, b
 	return transitionErr
 }
 
+const blsSettingIgnored = 2
+
+type unsignedMachine struct{ eth2.Impl }
+
+func (*unsignedMachine) VerifyBlockSignature(abstract.BeaconState, *cltypes.SignedBeaconBlock) error {
+	return nil
+}
+
+func (*unsignedMachine) ProcessAttestations(s abstract.BeaconState, attestations *solid.ListSSZ[*solid.Attestation], parentSlot uint64) error {
+	return new(eth2.Impl).ProcessAttestations(s, attestations, parentSlot)
+}
+
+func (m *unsignedMachine) ProcessAttesterSlashing(s abstract.BeaconState, slashing *cltypes.AttesterSlashing) error {
+	if !cltypes.IsSlashableAttestationData(slashing.Attestation_1.Data, slashing.Attestation_2.Data) {
+		return errors.New("attestation data not slashable")
+	}
+	for _, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+		if err := state.ValidateIndexedAttestationIndices(s.BeaconConfig(), s.Version(), att.AttestingIndices); err != nil {
+			return err
+		}
+	}
+	return m.SlashAttesters(s, slashing)
+}
+
+func transitionStateForBlsSetting(t *testing.T, impl machine.Interface, beaconState *state.CachingBeaconState, block *cltypes.SignedBeaconBlock, blsSetting int) error {
+	t.Helper()
+	if blsSetting == blsSettingIgnored {
+		unsigned := &unsignedMachine{eth2.Impl{FullValidation: true}}
+		return machine.TransitionStateForReplay(unsigned, beaconState, block)
+	}
+	return transitionStateWithPrecomputedCheck(t, impl, beaconState, block)
+}
+
 func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err error) {
 	var meta struct {
 		PostFork   string `yaml:"post_fork"`
 		ForkEpoch  uint64 `yaml:"fork_epoch"`
 		BlockCount uint64 `yaml:"blocks_count"`
+		BlsSetting int    `yaml:"bls_setting"`
 
 		ForkBlock *uint64 `yaml:"fork_block,omitempty"`
 	}
@@ -125,7 +163,7 @@ func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err
 			break
 		}
 		blockIndex++
-		transitionErr = transitionStateWithPrecomputedCheck(t, c.Machine, startState, block)
+		transitionErr = transitionStateForBlsSetting(t, c.Machine, startState, block, meta.BlsSetting)
 		if transitionErr != nil {
 			if !expectedError {
 				return fmt.Errorf("cannot transition state: %w. slot=%d. start_slot=%d", transitionErr, block.Block.Slot, startSlot)

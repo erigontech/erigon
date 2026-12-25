@@ -57,7 +57,7 @@ var SanitySlots = spectest.HandlerFunc(func(t *testing.T, root fs.FS, c spectest
 var SanityBlocks = spectest.HandlerFunc(func(t *testing.T, root fs.FS, c spectest.TestCase) (err error) {
 	var meta struct {
 		Description            string `yaml:"description"`
-		BlsSetting             int    `yaml:"bls_settings"`
+		BlsSetting             int    `yaml:"bls_setting"`
 		RevealDeadlinesSetting int    `yaml:"reveal_deadlines_setting"`
 		BlocksCount            int    `yaml:"blocks_count"`
 	}
@@ -84,7 +84,7 @@ var SanityBlocks = spectest.HandlerFunc(func(t *testing.T, root fs.FS, c spectes
 	for _, block = range blocks {
 		checkPrevious()
 		checkPrevious = freezeSibling(t, testState)
-		err = transitionStateWithPrecomputedCheck(t, c.Machine, testState, block)
+		err = transitionStateForBlsSetting(t, c.Machine, testState, block, meta.BlsSetting)
 		if err != nil {
 			break
 		}

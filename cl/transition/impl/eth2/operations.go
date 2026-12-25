@@ -122,12 +122,15 @@ func (imp *impl) ProcessAttesterSlashing(
 	if !valid {
 		return errors.New("invalid indexed attestation 2")
 	}
+	return imp.SlashAttesters(s, attSlashing)
+}
 
+func (imp *impl) SlashAttesters(s abstract.BeaconState, attSlashing *cltypes.AttesterSlashing) error {
 	slashedAny := false
 	currentEpoch := state.GetEpochAtSlot(s.BeaconConfig(), s.Slot())
 	for _, ind := range solid.IntersectionOfSortedSets(
-		solid.IterableSSZ[uint64](att1.AttestingIndices),
-		solid.IterableSSZ[uint64](att2.AttestingIndices),
+		solid.IterableSSZ[uint64](attSlashing.Attestation_1.AttestingIndices),
+		solid.IterableSSZ[uint64](attSlashing.Attestation_2.AttestingIndices),
 	) {
 		validator, err := s.ValidatorForValidatorIndex(int(ind))
 		if err != nil {
