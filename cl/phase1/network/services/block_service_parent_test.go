@@ -263,10 +263,16 @@ func TestBlockServiceGossipPreMergeBellatrixDoesNotIgnoreInvalidatedParentWithou
 
 func TestBlockServiceGossipBellatrixParentThatFailedValidation(t *testing.T) {
 	for name, tc := range map[string]struct {
-		mutate     func(*cltypes.SignedBeaconBlock)
-		wantIgnore bool
+		mutate       func(*cltypes.SignedBeaconBlock)
+		parentStatus execution_client.PayloadStatus
+		wantIgnore   bool
 	}{
 		"execution disabled rejects a processed payload": {mutate: func(*cltypes.SignedBeaconBlock) {}},
+		"execution disabled ignores a parent whose transition did not fail": {
+			mutate:       func(*cltypes.SignedBeaconBlock) {},
+			parentStatus: execution_client.PayloadStatusInvalidated,
+			wantIgnore:   true,
+		},
 		"execution enabled ignores a processed payload": {
 			mutate:     func(block *cltypes.SignedBeaconBlock) { block.Block.Body.ExecutionPayload.Time = 1 },
 			wantIgnore: true,
@@ -282,6 +288,7 @@ func TestBlockServiceGossipBellatrixParentThatFailedValidation(t *testing.T) {
 			delete(store.Headers, parentRoot)
 			store.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
 			store.ProcessedPayloads = map[common.Hash]struct{}{parentRoot: {}}
+			store.PayloadStatusByRootMap[parentRoot] = tc.parentStatus
 
 			err := service.validateGossip(t.Context(), block, nil)
 			require.Error(t, err)
