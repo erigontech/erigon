@@ -252,11 +252,6 @@ func (ts *TransactionState) ReusesCallee(addr accounts.Address) bool {
 	return !codeWritten && !ts.wroteAccountLifecycle(addr)
 }
 
-// readCore drives the type-independent part of a versionMap-aware read
-// (writeSet/versionMap/readSet tier probes plus destruct/revival logic); typed
-// wrappers consume the result. skipStorage suppresses the storage-read fallback on a
-// miss, for callers that resolve the value themselves. Result is written into *r
-// (caller stack, passed pre-zeroed) to avoid a return-value copy per read.
 func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 	_, created := ts.writes.GetCreateContract(addr)
 	_, destructed := ts.writes.GetSelfDestruct(addr)
@@ -264,6 +259,11 @@ func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 	return created || destructed || recorded
 }
 
+// readCore drives the type-independent part of a versionMap-aware read
+// (writeSet/versionMap/readSet tier probes plus destruct/revival logic); typed
+// wrappers consume the result. skipStorage suppresses the storage-read fallback on a
+// miss, for callers that resolve the value themselves. Result is written into *r
+// (caller stack, passed pre-zeroed) to avoid a return-value copy per read.
 func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, skipStorage bool, r *readPathResult) {
 	// Block-STM read-once: a value already recorded for (addr, path, key) this attempt
 	// must be returned unchanged. Re-resolving and re-recording would let a later-diverged
