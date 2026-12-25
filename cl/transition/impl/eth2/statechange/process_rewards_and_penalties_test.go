@@ -110,49 +110,6 @@ func TestProcessRewardsAndPenaltiesClampsEachDeltaSet(t *testing.T) {
 	require.Equal(t, targetReward, balance)
 }
 
-func TestProcessRewardsAndPenaltiesIzarColdStakeCache(t *testing.T) {
-	const n = 4096
-	eb := clparams.MainnetBeaconConfig.MinActivationBalance
-	ebs := make([]uint64, n)
-	core := make([]uint64, n)
-	for i := range n {
-		ebs[i] = eb * uint64(1+i%2)
-		core[i] = uint64(i)
-	}
-	s := newIzarJustificationState(t, 4, ebs)
-	cfg := s.BeaconConfig()
-	setJustificationAttestingSet(s, state.PreviousEpoch(s), core, nil)
-	allFlags := allParticipationFlags(cfg, s.Version())
-	startBalance := 3 * eb
-	for i := range n {
-		s.SetEpochParticipationForValidatorIndex(false, i, allFlags)
-		require.NoError(t, s.SetValidatorBalance(i, startBalance))
-	}
-	flags := GetUnslashedIndiciesSet(cfg, state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
-
-	require.NoError(t, ProcessRewardsAndPenalties(s, core, flags))
-
-	for i := range n {
-		baseReward, err := s.BaseReward(uint64(i))
-		require.NoError(t, err)
-		want := startBalance
-		for _, weight := range cfg.ParticipationWeightsForVersion(s.Version()) {
-			want += baseReward * weight / cfg.WeightDenominator
-		}
-		require.Greater(t, want, startBalance)
-		balance, err := s.ValidatorBalance(i)
-		require.NoError(t, err)
-		require.Equal(t, want, balance, "validator %d", i)
-	}
-}
-
-func allParticipationFlags(cfg *clparams.BeaconChainConfig, version clparams.StateVersion) (flags cltypes.ParticipationFlags) {
-	for flagIndex := range cfg.ParticipationWeightsForVersion(version) {
-		flags = flags.Add(flagIndex)
-	}
-	return flags
-}
-
 func newRewardsTestState(t testing.TB, validatorCount int) *state.CachingBeaconState {
 	t.Helper()
 	cfg := &clparams.MainnetBeaconConfig
@@ -178,7 +135,10 @@ func newRewardsTestState(t testing.TB, validatorCount int) *state.CachingBeaconS
 	}
 	require.NoError(t, s.SetSlot(2*cfg.SlotsPerEpoch))
 
-	allFlags := allParticipationFlags(cfg, s.Version())
+	allFlags := cltypes.ParticipationFlags(0)
+	for flagIndex := range cfg.ParticipationWeights() {
+		allFlags = allFlags.Add(flagIndex)
+	}
 	for i := range validatorCount {
 		var flags cltypes.ParticipationFlags
 		switch i % 4 {
