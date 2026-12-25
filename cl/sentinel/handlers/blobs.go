@@ -82,7 +82,7 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 			continue
 		}
 
-		frozen, err := freezeblocks.ReadFrozenBlobSidecars(c.blobSegments, slot, blockRoot)
+		frozen, _, err := freezeblocks.ReadFrozenBlobSidecars(c.blobSegments, slot, blockRoot)
 		if err != nil {
 			return err
 		}
@@ -91,6 +91,9 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 			if blobCount, err = c.blobsStorage.KzgCommitmentsCount(c.ctx, blockRoot); err != nil {
 				return err
 			}
+		}
+		if written > 0 && written+int(blobCount) > maxBlobsThroughputPerRequest {
+			break
 		}
 
 		for i := 0; i < int(blobCount) && written < maxBlobsThroughputPerRequest; i++ {
@@ -183,9 +186,12 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 			}
 			mayBeFrozen := canonicalRoot == id.BlockRoot || canonicalRoot == (common.Hash{})
 			if mayBeFrozen && frozenReads < maxBlobsThroughputPerRequest {
-				frozenReads++
-				if frozen, err = freezeblocks.ReadFrozenBlobSidecars(c.blobSegments, *slot, id.BlockRoot); err != nil {
+				var decoded bool
+				if frozen, decoded, err = freezeblocks.ReadFrozenBlobSidecars(c.blobSegments, *slot, id.BlockRoot); err != nil {
 					return err
+				}
+				if decoded || canonicalRoot == (common.Hash{}) {
+					frozenReads++
 				}
 			}
 		}

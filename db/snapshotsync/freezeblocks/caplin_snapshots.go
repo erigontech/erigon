@@ -629,23 +629,23 @@ type BlobSegmentReader interface {
 	ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error)
 }
 
-func ReadFrozenBlobSidecars(segments BlobSegmentReader, slot uint64, blockRoot common.Hash) ([]*cltypes.BlobSidecar, error) {
+func ReadFrozenBlobSidecars(segments BlobSegmentReader, slot uint64, blockRoot common.Hash) (sidecars []*cltypes.BlobSidecar, decoded bool, err error) {
 	if segments == nil {
-		return nil, nil
+		return nil, false, nil
 	}
-	sidecars, err := segments.ReadBlobSidecars(slot)
+	sidecars, err = segments.ReadBlobSidecars(slot)
 	if err != nil || len(sidecars) == 0 {
-		return nil, err
+		return nil, false, err
 	}
 	root, err := sidecars[0].SignedBlockHeader.Header.HashSSZ()
 	if err != nil || root != blockRoot {
-		return nil, err
+		return nil, true, err
 	}
-	return sidecars, nil
+	return sidecars, true, nil
 }
 
 func ReadBlobSidecars(ctx context.Context, segments BlobSegmentReader, store blob_storage.BlobStorage, slot uint64, blockRoot common.Hash) ([]*cltypes.BlobSidecar, bool, error) {
-	frozen, err := ReadFrozenBlobSidecars(segments, slot, blockRoot)
+	frozen, _, err := ReadFrozenBlobSidecars(segments, slot, blockRoot)
 	if err != nil {
 		return nil, false, err
 	}

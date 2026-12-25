@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -143,6 +144,58 @@ func TestGetBlobsErrorsWhenFrozenSnapshotReadFails(t *testing.T) {
 	defer resp.Body.Close()
 
 	require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+}
+
+func TestBlobEndpointsSkipSegmentsOnlyForARootTheCanonicalRowRulesOut(t *testing.T) {
+	f := setupBlobsTest(t)
+	canonical, err := f.handler.blockReader.ReadBlockByRoot(t.Context(), nil, f.root)
+	require.NoError(t, err)
+	forkBlock := *canonical.Block
+	forkBlock.ProposerIndex++
+	fork := &cltypes.SignedBeaconBlock{Block: &forkBlock}
+	forkRoot, err := forkBlock.HashSSZ()
+	require.NoError(t, err)
+	reader := tests.NewMockBlockReader()
+	reader.U[f.slot] = fork
+	require.NoError(t, f.handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHeaderSlot(tx, forkRoot, f.slot)
+	}))
+	sidecars := columnSidecars(0, 1, 2)
+	for _, sidecar := range sidecars {
+		sidecar.SignedBlockHeader, sidecar.CommitmentInclusionProof = fork.SignedBeaconBlockHeader(), solid.NewHashVector(cltypes.CommitmentBranchSize)
+	}
+	require.NoError(t, f.handler.blobStoage.WriteBlobSidecars(t.Context(), forkRoot, sidecars))
+
+	requireBlobs := func(t *testing.T, root common.Hash, want int) {
+		t.Helper()
+		for _, endpoint := range []string{"blobs", "blob_sidecars"} {
+			t.Run(endpoint, func(t *testing.T) {
+				resp := requestBlobEndpointForBlock(t, f, endpoint, root.Hex(), "")
+				defer resp.Body.Close()
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				var out struct {
+					Data []json.RawMessage `json:"data"`
+				}
+				require.NoError(t, json.NewDecoder(resp.Body).Decode(&out))
+				require.Len(t, out.Data, want)
+			})
+		}
+	}
+
+	t.Run("fork root", func(t *testing.T) {
+		canonicalReader := f.handler.blockReader
+		defer func() { f.handler.blockReader = canonicalReader }()
+		f.handler.blockReader = reader
+		f.handler.caplinSnapshots = frozenBlobSnapshotReader{err: errors.New("snapshot read failed")}
+		requireBlobs(t, forkRoot, 3)
+	})
+	t.Run("no canonical row", func(t *testing.T) {
+		require.NoError(t, f.handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.TruncateCanonicalChain(tx, f.slot)
+		}))
+		f.handler.caplinSnapshots = frozenBlobSnapshotReader{header: f.header, sidecars: []*cltypes.BlobSidecar{{Index: 0}, {Index: 1}, {Index: 2}}}
+		requireBlobs(t, f.root, 3)
+	})
 }
 
 func TestGetBlobsReturnsCommitmentOrder(t *testing.T) {
