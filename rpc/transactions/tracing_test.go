@@ -427,7 +427,8 @@ func TestTraceTimeoutCannotExceedTheServerTimeout(t *testing.T) {
 	require.Equal(t, 5*time.Second, got)
 	bad := "soon"
 	_, err = traceTimeout(5*time.Second, &bad)
-	require.Error(t, err)
+	var invalidParams *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &invalidParams)
 }
 
 func TestAssembleTracerCapsTheClientTimeout(t *testing.T) {
