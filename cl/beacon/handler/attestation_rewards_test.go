@@ -219,7 +219,7 @@ func TestAttestationRewardsPhase0(t *testing.T) {
 }
 
 func TestAttestationRewardsPhase0VoteFields(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
+	cfg := clparams.MainnetBeaconConfig
 	source := cltypes.ParticipationFlags(0).Add(int(cfg.TimelySourceFlagIndex))
 	target := source.Add(int(cfg.TimelyTargetFlagIndex))
 	head := target.Add(int(cfg.TimelyHeadFlagIndex))
@@ -235,22 +235,22 @@ func TestAttestationRewardsPhase0VoteFields(t *testing.T) {
 		participation.Set(i, byte(vote))
 	}
 	activeBalance := uint64(len(votes)) * cfg.MaxEffectiveBalance
-	h := &ApiHandler{beaconChainCfg: cfg}
+	h := &ApiHandler{beaconChainCfg: &cfg}
 	response := h.computeAttestationsRewardsForPhase0(validators, 2, activeBalance, participation, []uint64{1, 2, 4, 0}, nil, 10)
 
-	const base, sourceReward, targetReward, headReward = 1431087, 1073315, 715543, 357771
+	const base, sourceReward, targetReward, headReward, inclusion = 1431087, 1073315, 715543, 357771, 1252202
 	reward := func(index, source, target, head, inclusionDelay int64) TotalReward {
 		return TotalReward{ValidatorIndex: index, Source: source, Target: target, Head: head, InclusionDelay: &inclusionDelay}
 	}
 	data := response.Data.(*attestationsRewardsResponse)
 	require.Equal(t, []TotalReward{
-		reward(0, sourceReward, -base, -base, 1252202),
-		reward(1, sourceReward, targetReward, -base, 626101),
-		reward(2, sourceReward, targetReward, headReward, 313050),
+		reward(0, sourceReward, -base, -base, inclusion),
+		reward(1, sourceReward, targetReward, -base, inclusion/2),
+		reward(2, sourceReward, targetReward, headReward, inclusion/4),
 		reward(3, -base, -base, -base, 0),
 	}, data.TotalRewards)
 	for _, ideal := range data.IdealRewards {
-		require.Equal(t, []int64{sourceReward, targetReward, headReward, 1252202}, []int64{ideal.Source, ideal.Target, ideal.Head, *ideal.InclusionDelay})
+		require.Equal(t, IdealReward{EffectiveBalance: int64(cfg.MaxEffectiveBalance), Source: sourceReward, Target: targetReward, Head: headReward, InclusionDelay: new(int64(inclusion))}, ideal)
 	}
 }
 
@@ -308,6 +308,7 @@ func TestAttestationRewardsAltair(t *testing.T) {
 	}{
 		{name: "epoch end stops the leak", startFinalized: leakFinalized, endFinalized: finalized},
 		{name: "epoch end starts the leak", startFinalized: finalized, endFinalized: leakFinalized},
+		{name: "finality delay at the limit", startFinalized: leakFinalized, endFinalized: leakFinalized + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, st := tests.GetElectraRandom()
