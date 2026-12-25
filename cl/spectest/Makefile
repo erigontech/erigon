@@ -1,4 +1,4 @@
-.PHONY: clean setup example run clean
+.PHONY: clean setup example run mainnet check-mainnet-guard
 
 export GOEXPERIMENT ?= jsonv2
 
@@ -8,8 +8,19 @@ tests:
 clean:
 	rm -rf ../../test-fixtures-cache/cl_mainnet
 
+mainnet check-mainnet-guard: SHELL := bash
+
+run-mainnet = CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run='$(1)' -v --timeout 30m | \
+	awk -F/ '{ print; fflush() } NF == 7 && $$1 ~ /--- PASS: Test$$/ { passed++ } \
+		END { print passed+0, "mainnet spec cases passed"; exit !passed }'
+
 mainnet:
-	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run=/mainnet/ -v --timeout 30m
+	set -o pipefail && $(call run-mainnet,Test/mainnet/)
+
+check-mainnet-guard:
+	@$(call run-mainnet,^$$); \
+		status="$${PIPESTATUS[*]}"; \
+		[[ "$$status" == "0 1" ]] || { echo "Expected Go to pass and the empty run to fail, got $$status"; exit 1; }
 
 whisk:
 	CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run=/mainnet/whisk/ -v --timeout 30m
