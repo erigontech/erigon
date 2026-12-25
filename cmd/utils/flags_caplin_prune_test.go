@@ -249,7 +249,10 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 			"use " + sidecarsAll + columnsBeyondWindow,
 		},
 		{"--caplin.blobs-immediate-backfill", "--caplin.blobs-immediate-backfill" + singular, "use --caplin.prune.sidecars=131072"},
-		{"--caplin.blobs-immediate-backfill=false", "--caplin.blobs-immediate-backfill" + singular, "use no new flag"},
+		{"--caplin.blobs-immediate-backfill=false", "--caplin.blobs-immediate-backfill" + singular + "; use no new flag", ""},
+		{"--caplin.blobs-no-pruning=false", "--caplin.blobs-no-pruning" + singular + "; use no new flag", ""},
+		{"--caplin.columns-keep-slots=0", "--caplin.columns-keep-slots" + singular + "; use no new flag", ""},
+		{"--caplin.use-engine-api --caplin.blobs-immediate-backfill=false", "--caplin.blobs-immediate-backfill" + singular + "; " + engineAPINoForm, ""},
 		{
 			"--caplin.blocks-archive --caplin.blobs-immediate-backfill",
 			"--caplin.blocks-archive, --caplin.blobs-immediate-backfill" + plural,

@@ -156,10 +156,7 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 	if err != nil {
 		return err
 	}
-	if !existed {
-		if config.RetentionAdvice != "" {
-			return nil
-		}
+	if !existed && config.RetentionAdvice == "" {
 		if err := checkCaplinColumnKeepSlots(config, beaconCfg, "requested"); err != nil {
 			return err
 		}
@@ -180,8 +177,27 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		return err
 	}
 	config.RetentionStored = stored != nil
-	if stored == nil && (config.RetentionAdvice != "" || existed && !config.RetentionSet) {
-		return nil
+	if stored == nil {
+		pending, err := beacon_indicies.ReadCaplinRetentionPending(tx)
+		if err != nil {
+			return err
+		}
+		asked := config.Retention
+		blocksForSidecars := beaconCfg != nil && asked.Sidecars.Distance > beaconCfg.SlotsPerEpoch*beaconCfg.MinEpochsForBlockRequests()
+		switch {
+		case pending && (asked.States || asked.Sidecars.Archive || asked.Blocks && !blocksForSidecars):
+			stored = &clparams.CaplinRetention{}
+		case config.RetentionAdvice != "":
+			if existed || config.RetentionSet {
+				return nil
+			}
+			if err := beacon_indicies.WriteCaplinRetentionPending(tx); err != nil {
+				return err
+			}
+			return tx.Commit()
+		case existed && !pending && !config.RetentionSet:
+			return nil
+		}
 	}
 	source := "requested"
 	if stored != nil && !config.RetentionSet {
@@ -189,8 +205,10 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		source = "stored"
 		logger.Info("Using stored Caplin retention", "flags", config.Retention.Flags())
 	}
-	if err := checkCaplinColumnKeepSlots(config, beaconCfg, source); err != nil {
-		return err
+	if existed {
+		if err := checkCaplinColumnKeepSlots(config, beaconCfg, source); err != nil {
+			return err
+		}
 	}
 	if stored != nil {
 		if *stored == config.Retention {
@@ -202,7 +220,7 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 				reset += " --chain=" + chain
 			}
 			return fmt.Errorf("cannot change Caplin retention (stored %s, requested %s). To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
-				stored.Flags(), config.Retention.Flags(), reset, filepath.Dir(indexPath))
+				stored.Flags(), config.Retention.Flags(), reset, dir.ShellArg(filepath.Dir(indexPath)))
 		}
 	}
 	if err := beacon_indicies.WriteCaplinRetention(tx, config.Retention); err != nil {
