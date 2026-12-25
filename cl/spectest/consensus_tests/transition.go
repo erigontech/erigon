@@ -116,11 +116,25 @@ func (m *unsignedMachine) ProcessAttesterSlashing(s abstract.BeaconState, slashi
 	return m.SlashAttesters(s, slashing)
 }
 
+var unsignedValidatingMachine = &unsignedMachine{eth2.Impl{FullValidation: true}}
+
+func machineForCase(root fs.FS, c spectest.TestCase) (machine.Interface, error) {
+	var meta struct {
+		BlsSetting int `yaml:"bls_setting"`
+	}
+	if err := spectest.ReadMeta(root, "meta.yaml", &meta); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if meta.BlsSetting == blsSettingIgnored {
+		return unsignedValidatingMachine, nil
+	}
+	return c.Machine, nil
+}
+
 func transitionStateForBlsSetting(t *testing.T, impl machine.Interface, beaconState *state.CachingBeaconState, block *cltypes.SignedBeaconBlock, blsSetting int) error {
 	t.Helper()
 	if blsSetting == blsSettingIgnored {
-		unsigned := &unsignedMachine{eth2.Impl{FullValidation: true}}
-		return machine.TransitionStateForReplay(unsigned, beaconState, block)
+		return machine.TransitionStateForReplay(unsignedValidatingMachine, beaconState, block)
 	}
 	return transitionStateWithPrecomputedCheck(t, impl, beaconState, block)
 }
