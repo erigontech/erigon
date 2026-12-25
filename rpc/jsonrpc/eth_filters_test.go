@@ -24,7 +24,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -358,38 +357,36 @@ func TestGetFilterLogsAppliesLogQueryLimitAtPollTime(t *testing.T) {
 }
 
 func TestGetFilterLogsDoesNotKeepFilterAlive(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		if testing.Short() {
-			t.Skip("slow test")
-		}
-		m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-		ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
-		mining := txpoolproto.NewMiningClient(conn)
-		config := rpchelper.DefaultFiltersConfig
-		config.RpcSubscriptionFiltersTimeout = 100 * time.Millisecond
-		ff := rpchelper.New(ctx, config, nil, nil, mining, func() {}, m.Log, nil)
-		stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
-		api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, stateCache, m), m.DB, nil, nil)
-		filterID, err := api.NewFilter(ctx, filters.FilterCriteria{
-			FromBlock: big.NewInt(10),
-			ToBlock:   big.NewInt(10),
-		})
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			_, _ = api.UninstallFilter(ctx, filterID)
-		})
-
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			_, err = api.GetFilterLogs(ctx, filterID)
-			if errors.Is(err, rpc.ErrFilterNotFound) {
-				return
-			}
-			require.NoError(t, err)
-			time.Sleep(25 * time.Millisecond)
-		}
-		t.Fatal("eth_getFilterLogs kept the filter alive")
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+	mining := txpoolproto.NewMiningClient(conn)
+	config := rpchelper.DefaultFiltersConfig
+	config.RpcSubscriptionFiltersTimeout = 100 * time.Millisecond
+	ff := rpchelper.New(ctx, config, nil, nil, mining, func() {}, m.Log, nil)
+	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, stateCache, m), m.DB, nil, nil)
+	filterID, err := api.NewFilter(ctx, filters.FilterCriteria{
+		FromBlock: big.NewInt(10),
+		ToBlock:   big.NewInt(10),
 	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = api.UninstallFilter(ctx, filterID)
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, err = api.GetFilterLogs(ctx, filterID)
+		if errors.Is(err, rpc.ErrFilterNotFound) {
+			return
+		}
+		require.NoError(t, err)
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatal("eth_getFilterLogs kept the filter alive")
 }
 
 func TestLogsSubscribeAndUnsubscribe_WithoutConcurrentMapIssue(t *testing.T) {

@@ -688,48 +688,50 @@ func TestFetchStateChangeRecoveryUntilSuccess(t *testing.T) {
 		{"cancelled application", context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			stream := remoteproto.NewMockKV_StateChangesClient[*remoteproto.StateChangeBatch](ctrl)
-			batches := make([]*remoteproto.StateChangeBatch, 2)
-			for i := range batches {
-				batches[i] = newBlockChangeForAccounts(common.Hash{byte(i + 1)}, 0)
-				batches[i].ChangeBatch[0].BlockHeight = uint64(i + 1)
-				batches[i].ChangeBatch[0].Txs = [][]byte{decodeHex(TxnParseMainnetTests[i+1].PayloadStr)}
-				stream.EXPECT().Recv().Return(batches[i], nil)
-			}
-			stream.EXPECT().Recv().Return(nil, io.EOF)
-			client := remoteproto.NewMockKVClient(ctrl)
-			client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
-			pool := NewMockPool(ctrl)
-			pool.EXPECT().MarkStateStale()
-			expectPooledSenderMisses(pool)
-			var heights []uint64
-			pool.EXPECT().OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(_ context.Context, batch *remoteproto.StateChangeBatch, _, _ TxnSlots, mined TxnSlots) error {
-					heights = append(heights, batch.ChangeBatch[0].BlockHeight)
-					require.Len(t, mined.Txns, 1)
-					require.Equal(t, batch.ChangeBatch[0].Txs[0], mined.Txns[0].Rlp, "pool mutations must not affect a retry")
-					require.Zero(t, mined.Txns[0].SenderID)
-					mined.Txns[0].Rlp = nil
-					mined.Txns[0].SenderID = 42
-					if len(heights) <= 2 {
-						return tc.err
-					}
-					return nil
-				}).Times(4)
-			fetch := NewFetch(t.Context(), nil, pool, client, nil, u256.N1, log.New())
-			parseCalls := 0
-			fetch.stateChangesParseCtx.ValidateRLP(func(rlp []byte) error {
-				parseCalls++
-				return ValidateSerializedTxn(rlp)
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				stream := remoteproto.NewMockKV_StateChangesClient[*remoteproto.StateChangeBatch](ctrl)
+				batches := make([]*remoteproto.StateChangeBatch, 2)
+				for i := range batches {
+					batches[i] = newBlockChangeForAccounts(common.Hash{byte(i + 1)}, 0)
+					batches[i].ChangeBatch[0].BlockHeight = uint64(i + 1)
+					batches[i].ChangeBatch[0].Txs = [][]byte{decodeHex(TxnParseMainnetTests[i+1].PayloadStr)}
+					stream.EXPECT().Recv().Return(batches[i], nil)
+				}
+				stream.EXPECT().Recv().Return(nil, io.EOF)
+				client := remoteproto.NewMockKVClient(ctrl)
+				client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
+				pool := NewMockPool(ctrl)
+				pool.EXPECT().MarkStateStale()
+				expectPooledSenderMisses(pool)
+				var heights []uint64
+				pool.EXPECT().OnNewBlock(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, batch *remoteproto.StateChangeBatch, _, _ TxnSlots, mined TxnSlots) error {
+						heights = append(heights, batch.ChangeBatch[0].BlockHeight)
+						require.Len(t, mined.Txns, 1)
+						require.Equal(t, batch.ChangeBatch[0].Txs[0], mined.Txns[0].Rlp, "pool mutations must not affect a retry")
+						require.Zero(t, mined.Txns[0].SenderID)
+						mined.Txns[0].Rlp = nil
+						mined.Txns[0].SenderID = 42
+						if len(heights) <= 2 {
+							return tc.err
+						}
+						return nil
+					}).Times(4)
+				fetch := NewFetch(t.Context(), nil, pool, client, nil, u256.N1, log.New())
+				parseCalls := 0
+				fetch.stateChangesParseCtx.ValidateRLP(func(rlp []byte) error {
+					parseCalls++
+					return ValidateSerializedTxn(rlp)
+				})
+				require.ErrorIs(t, fetch.handleStateChanges(t.Context(), client), io.EOF)
+				require.Equal(t, len(batches), parseCalls, "retries must reuse parsed transactions")
+				require.Equal(t, []uint64{1, 1, 1, 2}, heights, "retry the failed update before reading another batch")
+				require.Equal(t, uint64(2), fetch.newBlocks.Load(), "only successful updates advance the gossip epoch")
+				for _, batch := range batches {
+					require.False(t, batch.StateChangesIncomplete, "a shared batch must not be modified")
+				}
 			})
-			require.ErrorIs(t, fetch.handleStateChanges(t.Context(), client), io.EOF)
-			require.Equal(t, len(batches), parseCalls, "retries must reuse parsed transactions")
-			require.Equal(t, []uint64{1, 1, 1, 2}, heights, "retry the failed update before reading another batch")
-			require.Equal(t, uint64(2), fetch.newBlocks.Load(), "only successful updates advance the gossip epoch")
-			for _, batch := range batches {
-				require.False(t, batch.StateChangesIncomplete, "a shared batch must not be modified")
-			}
 		})
 	}
 }

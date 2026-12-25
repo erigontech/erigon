@@ -235,30 +235,32 @@ func TestSleepForSlotGloasRetriesDataAvailableEnvelopesFromHeadOrPreviousSlot(t 
 		{name: "head before missed slots", headSlot: 6, wantMinSlot: 6},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			head := common.Hash{1}
-			var retryMinSlots []uint64
-			var retryDeadlines []time.Time
-			clock := sleepForSlotClockFake{currentEpoch: 10, currentSlot: 10, nextSlot: time.Now().Add(5 * sleepForSlotHeadPollInterval)}
+			synctest.Test(t, func(t *testing.T) {
+				head := common.Hash{1}
+				var retryMinSlots []uint64
+				var retryDeadlines []time.Time
+				clock := sleepForSlotClockFake{currentEpoch: 10, currentSlot: 10, nextSlot: time.Now().Add(5 * sleepForSlotHeadPollInterval)}
 
-			_, headChanged, err := waitForNextSlotOrHeadChange(
-				t.Context(), 11, sleepForSlotConfig(10),
-				sleepForSlotForkChoiceFake{head: head, headSlot: tt.headSlot, retryMinSlots: &retryMinSlots, retryDeadlines: &retryDeadlines},
-				sleepForSlotSyncedDataFake{head: head},
-				clock,
-				sleepForSlotWake{},
-				head,
-				common.Hash{},
-			)
+				_, headChanged, err := waitForNextSlotOrHeadChange(
+					t.Context(), 11, sleepForSlotConfig(10),
+					sleepForSlotForkChoiceFake{head: head, headSlot: tt.headSlot, retryMinSlots: &retryMinSlots, retryDeadlines: &retryDeadlines},
+					sleepForSlotSyncedDataFake{head: head},
+					clock,
+					sleepForSlotWake{},
+					head,
+					common.Hash{},
+				)
 
-			require.NoError(t, err)
-			require.False(t, headChanged)
-			require.NotEmpty(t, retryMinSlots)
-			for _, minSlot := range retryMinSlots {
-				require.Equal(t, tt.wantMinSlot, minSlot)
-			}
-			for _, deadline := range retryDeadlines {
-				require.Equal(t, clock.nextSlot, deadline, "envelope retries must not run past the next slot")
-			}
+				require.NoError(t, err)
+				require.False(t, headChanged)
+				require.NotEmpty(t, retryMinSlots)
+				for _, minSlot := range retryMinSlots {
+					require.Equal(t, tt.wantMinSlot, minSlot)
+				}
+				for _, deadline := range retryDeadlines {
+					require.Equal(t, clock.nextSlot, deadline, "envelope retries must not run past the next slot")
+				}
+			})
 		})
 	}
 }

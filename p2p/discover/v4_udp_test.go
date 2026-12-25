@@ -189,16 +189,17 @@ func TestUDPv4_pingTimeout(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPTest(t)
-	defer test.close()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPTest(t)
+		defer test.close()
 
-	key := newkey()
-	toaddr := &net.UDPAddr{IP: net.ParseIP("1.2.3.4"), Port: 2222}
-	node := enode.NewV4(&key.PublicKey, toaddr.IP, 0, toaddr.Port)
-	if _, err := test.udp.ping(node); !errors.Is(err, errTimeout) {
-		t.Error("expected timeout error, got", err)
-	}
+		key := newkey()
+		toaddr := &net.UDPAddr{IP: net.ParseIP("1.2.3.4"), Port: 2222}
+		node := enode.NewV4(&key.PublicKey, toaddr.IP, 0, toaddr.Port)
+		if _, err := test.udp.ping(node); !errors.Is(err, errTimeout) {
+			t.Error("expected timeout error, got", err)
+		}
+	})
 }
 
 type testPacket byte
@@ -210,94 +211,96 @@ func TestUDPv4_responseTimeouts(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPTest(t)
-	defer test.close()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPTest(t)
+		defer test.close()
 
-	randomDuration := func(max time.Duration) time.Duration {
-		return time.Duration(rand.Int63n(int64(max)))
-	}
-
-	var (
-		nReqs      = 200
-		nTimeouts  = 0                       // number of requests with ptype > 128
-		nilErr     = make(chan error, nReqs) // for requests that get a reply
-		timeoutErr = make(chan error, nReqs) // for requests that time out
-	)
-	for i := range nReqs {
-		// Create a matcher for a random request in udp.loop. Requests
-		// with ptype <= 128 will not get a reply and should time out.
-		// For all other requests, a reply is scheduled to arrive
-		// within the timeout window.
-		p := &replyMatcher{
-			ptype:    byte(rand.Intn(255)),
-			callback: func(v4wire.Packet) (bool, bool) { return true, true },
+		randomDuration := func(max time.Duration) time.Duration {
+			return time.Duration(rand.Int63n(int64(max)))
 		}
-		binary.BigEndian.PutUint64(p.from[:], uint64(i))
-		if p.ptype <= 128 {
-			p.errc = timeoutErr
-			test.udp.addReplyMatcher <- p
-			nTimeouts++
-		} else {
-			p.errc = nilErr
-			test.udp.addReplyMatcher <- p
-			time.AfterFunc(randomDuration(60*time.Millisecond), func() {
-				if !test.udp.handleReply(p.from, p.ip, testPacket(p.ptype)) {
-					t.Logf("not matched: %v", p)
+
+		var (
+			nReqs      = 200
+			nTimeouts  = 0                       // number of requests with ptype > 128
+			nilErr     = make(chan error, nReqs) // for requests that get a reply
+			timeoutErr = make(chan error, nReqs) // for requests that time out
+		)
+		for i := range nReqs {
+			// Create a matcher for a random request in udp.loop. Requests
+			// with ptype <= 128 will not get a reply and should time out.
+			// For all other requests, a reply is scheduled to arrive
+			// within the timeout window.
+			p := &replyMatcher{
+				ptype:    byte(rand.Intn(255)),
+				callback: func(v4wire.Packet) (bool, bool) { return true, true },
+			}
+			binary.BigEndian.PutUint64(p.from[:], uint64(i))
+			if p.ptype <= 128 {
+				p.errc = timeoutErr
+				test.udp.addReplyMatcher <- p
+				nTimeouts++
+			} else {
+				p.errc = nilErr
+				test.udp.addReplyMatcher <- p
+				time.AfterFunc(randomDuration(60*time.Millisecond), func() {
+					if !test.udp.handleReply(p.from, p.ip, testPacket(p.ptype)) {
+						t.Logf("not matched: %v", p)
+					}
+				})
+			}
+			time.Sleep(randomDuration(30 * time.Millisecond))
+		}
+
+		// Check that all timeouts were delivered and that the rest got nil errors.
+		// The replies must be delivered.
+		var (
+			recvDeadline        = time.After(20 * time.Second)
+			nTimeoutsRecv, nNil = 0, 0
+		)
+		for i := range nReqs {
+			select {
+			case err := <-timeoutErr:
+				if !errors.Is(err, errTimeout) {
+					t.Fatalf("got non-timeout error on timeoutErr %d: %v", i, err)
 				}
-			})
-		}
-		time.Sleep(randomDuration(30 * time.Millisecond))
-	}
-
-	// Check that all timeouts were delivered and that the rest got nil errors.
-	// The replies must be delivered.
-	var (
-		recvDeadline        = time.After(20 * time.Second)
-		nTimeoutsRecv, nNil = 0, 0
-	)
-	for i := range nReqs {
-		select {
-		case err := <-timeoutErr:
-			if !errors.Is(err, errTimeout) {
-				t.Fatalf("got non-timeout error on timeoutErr %d: %v", i, err)
+				nTimeoutsRecv++
+			case err := <-nilErr:
+				if err != nil {
+					t.Fatalf("got non-nil error on nilErr %d: %v", i, err)
+				}
+				nNil++
+			case <-recvDeadline:
+				t.Fatalf("exceeded recv deadline")
 			}
-			nTimeoutsRecv++
-		case err := <-nilErr:
-			if err != nil {
-				t.Fatalf("got non-nil error on nilErr %d: %v", i, err)
-			}
-			nNil++
-		case <-recvDeadline:
-			t.Fatalf("exceeded recv deadline")
 		}
-	}
-	if nTimeoutsRecv != nTimeouts {
-		t.Errorf("wrong number of timeout errors received: got %d, want %d", nTimeoutsRecv, nTimeouts)
-	}
-	if nNil != nReqs-nTimeouts {
-		t.Errorf("wrong number of successful replies: got %d, want %d", nNil, nReqs-nTimeouts)
-	}
+		if nTimeoutsRecv != nTimeouts {
+			t.Errorf("wrong number of timeout errors received: got %d, want %d", nTimeoutsRecv, nTimeouts)
+		}
+		if nNil != nReqs-nTimeouts {
+			t.Errorf("wrong number of successful replies: got %d, want %d", nNil, nReqs-nTimeouts)
+		}
+	})
 }
 
 func TestUDPv4_findnodeTimeout(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPTest(t)
-	defer test.close()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPTest(t)
+		defer test.close()
 
-	toaddr := netip.AddrPortFrom(netip.MustParseAddr("1.2.3.4"), 2222)
-	toid := enode.ID{1, 2, 3, 4}
-	target := v4wire.Pubkey{4, 5, 6, 7}
-	result, err := test.udp.findnode(toid, toaddr, target)
-	if !errors.Is(err, errTimeout) {
-		t.Error("expected timeout error, got", err)
-	}
-	if len(result) > 0 {
-		t.Error("expected empty result, got", result)
-	}
+		toaddr := netip.AddrPortFrom(netip.MustParseAddr("1.2.3.4"), 2222)
+		toid := enode.ID{1, 2, 3, 4}
+		target := v4wire.Pubkey{4, 5, 6, 7}
+		result, err := test.udp.findnode(toid, toaddr, target)
+		if !errors.Is(err, errTimeout) {
+			t.Error("expected timeout error, got", err)
+		}
+		if len(result) > 0 {
+			t.Error("expected empty result, got", result)
+		}
+	})
 }
 
 func TestUDPv4_findnode(t *testing.T) {
@@ -388,10 +391,10 @@ func TestUDPv4_findnodeLivenessCheck(t *testing.T) {
 }
 
 func TestUDPv4_findnodeMultiReply(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
 	synctest.Test(t, func(t *testing.T) {
-		if testing.Short() {
-			t.Skip("slow test")
-		}
 		test := newUDPTest(t)
 		defer test.close()
 

@@ -1159,41 +1159,45 @@ func mismatchedEnvelope(t *testing.T, cfg *clparams.BeaconChainConfig, envelope 
 
 func TestChainTipBatchBansPeerServingMismatchedParentEnvelope(t *testing.T) {
 	t.Run("known block", func(t *testing.T) {
-		cfg, graph, parentRoot, fullChild, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
-		peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, mismatchedEnvelope(t, cfg.beaconCfg, graph.envelopes[parentRoot]))
-		cfg.rpc = peerRPC
-		delete(graph.envelopes, parentRoot)
-		fetchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-		defer cancel()
+		synctest.Test(t, func(t *testing.T) {
+			cfg, graph, parentRoot, fullChild, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
+			peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, mismatchedEnvelope(t, cfg.beaconCfg, graph.envelopes[parentRoot]))
+			cfg.rpc = peerRPC
+			delete(graph.envelopes, parentRoot)
+			fetchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
 
-		processChainTipBatch(t.Context(), fetchCtx, cfg, Args{targetSlot: fullChild.Block.Slot + 1}, []*cltypes.SignedBeaconBlock{fullChild}, make(map[common.Hash]struct{}), make(map[common.Hash]error))
+			processChainTipBatch(t.Context(), fetchCtx, cfg, Args{targetSlot: fullChild.Block.Slot + 1}, []*cltypes.SignedBeaconBlock{fullChild}, make(map[common.Hash]struct{}), make(map[common.Hash]error))
 
-		sentinel.requireBans(t, "envelope-peer")
+			sentinel.requireBans(t, "envelope-peer")
+		})
 	})
 
 	t.Run("unknown block", func(t *testing.T) {
-		cfg, graph, parentRoot, _, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
-		unknownRoot := common.Hash{0xde, 0xad}
-		orphan := mismatchedEnvelope(t, cfg.beaconCfg, graph.envelopes[parentRoot])
-		orphan.Message.BeaconBlockRoot = unknownRoot
-		peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, orphan)
-		cfg.rpc = peerRPC
-		_, known := cfg.forkChoice.GetBlock(unknownRoot)
-		require.False(t, known)
-		fetchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-		defer cancel()
+		synctest.Test(t, func(t *testing.T) {
+			cfg, graph, parentRoot, _, _, _ := newChainTipBatchFixture(t, execution_client.PayloadStatusNone)
+			unknownRoot := common.Hash{0xde, 0xad}
+			orphan := mismatchedEnvelope(t, cfg.beaconCfg, graph.envelopes[parentRoot])
+			orphan.Message.BeaconBlockRoot = unknownRoot
+			peerRPC, sentinel := newChainTipBatchEnvelopeRPC(t, cfg.beaconCfg, orphan)
+			cfg.rpc = peerRPC
+			_, known := cfg.forkChoice.GetBlock(unknownRoot)
+			require.False(t, known)
+			fetchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
 
-		validateBlock := network2.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock)
-		var validationErr error
-		fetched := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
-		fetchParentEnvelopes(fetchCtx, cfg, [][32]byte{unknownRoot}, fetched, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
-			validationErr = validateBlock(envelope)
-			return validationErr
+			validateBlock := network2.NewEnvelopeBlockValidator(cfg.beaconCfg, cfg.forkChoice.GetBlock)
+			var validationErr error
+			fetched := make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope)
+			fetchParentEnvelopes(fetchCtx, cfg, [][32]byte{unknownRoot}, fetched, func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+				validationErr = validateBlock(envelope)
+				return validationErr
+			})
+
+			require.Error(t, validationErr)
+			require.NotContains(t, fetched, unknownRoot)
+			sentinel.requireNoBans(t)
 		})
-
-		require.Error(t, validationErr)
-		require.NotContains(t, fetched, unknownRoot)
-		sentinel.requireNoBans(t)
 	})
 }
 
@@ -2756,21 +2760,23 @@ func (s *pollSentinel) SendRequest(context.Context, *sentinelproto.RequestData, 
 func TestChainTipPollBatchCarriesThePeerThatServedIt(t *testing.T) {
 	for name, failures := range map[string]int{"first attempt": 0, "retry after a failed attempt": 1} {
 		t.Run(name, func(t *testing.T) {
-			f := newAncestorLookupFixture(t)
-			block, _ := f.child(f.parent, 65)
-			digest, err := f.sentinel.clock.ComputeForkDigest(block.Block.Slot / f.cfg.beaconCfg.SlotsPerEpoch)
-			require.NoError(t, err)
-			var response bytes.Buffer
-			require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
-			sentinel := &pollSentinel{chainTipAncestorSentinel: f.sentinel, failures: failures}
-			sentinel.response = response.Bytes()
-			f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), sentinel, f.cfg.beaconCfg, f.sentinel.clock)
+			synctest.Test(t, func(t *testing.T) {
+				f := newAncestorLookupFixture(t)
+				block, _ := f.child(f.parent, 65)
+				digest, err := f.sentinel.clock.ComputeForkDigest(block.Block.Slot / f.cfg.beaconCfg.SlotsPerEpoch)
+				require.NoError(t, err)
+				var response bytes.Buffer
+				require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+				sentinel := &pollSentinel{chainTipAncestorSentinel: f.sentinel, failures: failures}
+				sentinel.response = response.Bytes()
+				f.cfg.rpc = rpc.NewBeaconRpcP2P(t.Context(), sentinel, f.cfg.beaconCfg, f.sentinel.clock)
 
-			batch, err := fetchBlocksFromReqResp(t.Context(), f.cfg, block.Block.Slot, 1)
+				batch, err := fetchBlocksFromReqResp(t.Context(), f.cfg, block.Block.Slot, 1)
 
-			require.NoError(t, err)
-			require.Len(t, batch.Data, 1)
-			require.Equal(t, pollPeer, batch.Peer)
+				require.NoError(t, err)
+				require.Len(t, batch.Data, 1)
+				require.Equal(t, pollPeer, batch.Peer)
+			})
 		})
 	}
 }
