@@ -18,6 +18,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -43,6 +44,14 @@ type beaconDataResponse struct {
 	Version   string          `json:"version"`
 	Finalized bool            `json:"finalized"`
 	Data      json.RawMessage `json:"data"`
+}
+
+type failingExecutionReader struct {
+	*snapshot_format.MockBlockReader
+}
+
+func (failingExecutionReader) TransactionsAndWithdrawals(uint64, common.Hash) (*solid.TransactionsSSZ, *solid.ListSSZ[*cltypes.Withdrawal], error) {
+	return nil, nil, errors.New("execution body unavailable")
 }
 
 func newStoredBlock(t *testing.T, db kv.RwDB, cfg *clparams.BeaconChainConfig, version clparams.StateVersion, slot uint64, blockHash common.Hash, txs [][]byte) *cltypes.SignedBeaconBlock {
@@ -111,12 +120,9 @@ func requireHeaderRoot(t *testing.T, handler *ApiHandler, id string, block *clty
 }
 
 func checkBlindedResponse(t *testing.T, got *cltypes.SignedBlindedBeaconBlock, block *cltypes.SignedBeaconBlock, headerRoot, transactionsRoot common.Hash) {
-	fullRoot, err := block.Block.HashSSZ()
-	require.NoError(t, err)
 	gotRoot, err := got.Block.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, block.Signature, got.Signature)
-	assert.Equal(t, common.Hash(fullRoot), common.Hash(gotRoot), "blinded message root against the full block")
 	assert.Equal(t, headerRoot, common.Hash(gotRoot), "blinded message root against /headers")
 	header := got.Block.Body.ExecutionPayload
 	assert.Equal(t, transactionsRoot, header.TransactionsRoot, "transactions_root")

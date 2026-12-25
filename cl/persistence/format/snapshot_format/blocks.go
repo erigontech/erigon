@@ -149,11 +149,7 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 	// We don't have beacon state here, but a zero BlockHash is a reliable indicator that
 	// execution is not yet enabled for this block.
 	if blockHash == (common.Hash{}) {
-		var ws *solid.ListSSZ[*cltypes.Withdrawal]
-		if v >= clparams.CapellaVersion {
-			ws = cltypes.NewExecutionPayloadWithdrawals(v, cfg)
-		}
-		return blindedBlock.Full(&solid.TransactionsSSZ{}, ws), nil
+		return fullWithoutExecution(blindedBlock, v, cfg), nil
 	}
 	// No execution reader: return with nil txs/withdrawals (sufficient for block parent lookup).
 	if executionReader == nil {
@@ -164,6 +160,14 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 		return nil, err
 	}
 	return blindedBlock.Full(txs, ws), nil
+}
+
+func fullWithoutExecution(blindedBlock *cltypes.SignedBlindedBeaconBlock, v clparams.StateVersion, cfg *clparams.BeaconChainConfig) *cltypes.SignedBeaconBlock {
+	var withdrawals *solid.ListSSZ[*cltypes.Withdrawal]
+	if v >= clparams.CapellaVersion {
+		withdrawals = cltypes.NewExecutionPayloadWithdrawals(v, cfg)
+	}
+	return blindedBlock.Full(&solid.TransactionsSSZ{}, withdrawals)
 }
 
 // ReadBlockHeaderFromSnapshotWithExecutionData reads the beacon block header and the EL block number and block hash.
@@ -442,10 +446,5 @@ func readBeaconBlockBodyFromSnapshot(r io.Reader, cfg *clparams.BeaconChainConfi
 			return nil, errors.New("beacon snapshot body root does not match decoded body")
 		}
 	}
-	txs := &solid.TransactionsSSZ{}
-	var ws *solid.ListSSZ[*cltypes.Withdrawal]
-	if v >= clparams.CapellaVersion {
-		ws = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
-	}
-	return blindedBlock.Full(txs, ws), nil
+	return fullWithoutExecution(blindedBlock, v, cfg), nil
 }

@@ -552,20 +552,18 @@ func TestReadBlockFromSnapshotTransactionList(t *testing.T) {
 				}
 				require.NoError(t, err)
 				payload := block.Block.Body.ExecutionPayload
-				read, readWithdrawals := payload.Transactions, payload.Withdrawals
 
 				data, err := json.Marshal(payload)
 				require.NoError(t, err)
 				var fields map[string]json.RawMessage
 				require.NoError(t, json.Unmarshal(data, &fields))
 				require.JSONEq(t, tc.wantJSON, string(fields["transactions"]))
-				require.Same(t, read, payload.Transactions)
 				if tc.blockHash != (common.Hash{}) {
 					require.Nil(t, payload.Transactions)
-					require.Nil(t, readWithdrawals)
+					require.Nil(t, payload.Withdrawals)
 					return
 				}
-				require.NotNil(t, read)
+				require.NotNil(t, payload.Transactions)
 
 				if version >= clparams.CapellaVersion {
 					require.NotNil(t, payload.Withdrawals)
