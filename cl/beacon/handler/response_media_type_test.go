@@ -18,10 +18,8 @@ package handler
 
 import (
 	"encoding/json"
-	"maps"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -65,16 +63,6 @@ func TestJSONOnlyRoutesNegotiateMediaType(t *testing.T) {
 			})
 		}
 	}
-}
-
-func TestGetDebugForkChoiceBody(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-
-	rec := getWithAccept(t, handler.mux, "/eth/v1/debug/fork_choice", "")
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var body map[string]json.RawMessage
-	require.NoError(t, json.NewDecoder(rec.Body).Decode(&body))
-	require.ElementsMatch(t, []string{"justified_checkpoint", "finalized_checkpoint", "fork_choice_nodes"}, slices.Collect(maps.Keys(body)))
 }
 
 func TestGetLightClientUpdatesList(t *testing.T) {

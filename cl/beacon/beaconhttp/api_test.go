@@ -562,30 +562,23 @@ func TestHandleEndpoint_JSONEdgePaths(t *testing.T) {
 		require.Equal(t, "{\"data\":\"ok\",\"version\":\"fulu\"}\n", rr.Body.String())
 	})
 
-	t.Run("event_stream_early_return", func(t *testing.T) {
-		h := HandleEndpointFunc(func(w http.ResponseWriter, _ *http.Request) (*BeaconResponse, error) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			return NewBeaconResponse("ignored"), nil
-		})
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
-		rr := httptest.NewRecorder()
-		h(rr, req)
-
-		require.Equal(t, "text/event-stream", rr.Header().Get("Content-Type"))
-		require.Empty(t, rr.Body.Bytes())
-	})
-
 	t.Run("unsupported_accept", func(t *testing.T) {
-		h := HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*BeaconResponse, error) {
-			return NewBeaconResponse("ok"), nil
-		})
-		for _, accept := range []string{"text/plain", "text/event-stream"} {
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
-			req.Header.Set("Accept", accept)
-			rr := httptest.NewRecorder()
-			h(rr, req)
+		for types, data := range map[string]any{
+			"application/json": "ok",
+			"application/json or application/octet-stream": testSSZResponse{},
+		} {
+			h := HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*BeaconResponse, error) {
+				return NewBeaconResponse(data), nil
+			})
+			for _, accept := range []string{"text/plain", "text/event-stream"} {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
+				req.Header.Set("Accept", accept)
+				rr := httptest.NewRecorder()
+				h(rr, req)
 
-			require.Equal(t, http.StatusNotAcceptable, rr.Code, accept)
+				require.Equal(t, http.StatusNotAcceptable, rr.Code, accept)
+				require.Contains(t, rr.Body.String(), "content type must include "+types+", got "+accept)
+			}
 		}
 	})
 }

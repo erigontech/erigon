@@ -25,7 +25,6 @@ import (
 	"mime"
 	"net/http"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -145,10 +144,6 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 		// TODO: potentially add a context option to buffer these
 		contentType := r.Header.Get("Accept")
 
-		// early return for event stream
-		if slices.Contains(w.Header().Values("Content-Type"), "text/event-stream") {
-			return
-		}
 		beaconResponse, _ := any(ans).(*BeaconResponse)
 		if beaconResponse != nil {
 			for key, value := range beaconResponse.Headers() {
@@ -211,7 +206,11 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 				log.Debug("beaconapi failed to write ssz response", "err", err)
 			}
 		default:
-			NewEndpointError(http.StatusNotAcceptable, errors.New("content type must include application/json or application/octet-stream, got "+contentType)).WriteTo(w)
+			types := "application/json"
+			if supportsSSZ(ans) {
+				types += " or application/octet-stream"
+			}
+			NewEndpointError(http.StatusNotAcceptable, fmt.Errorf("content type must include %s, got %s", types, contentType)).WriteTo(w)
 		}
 	}
 }
