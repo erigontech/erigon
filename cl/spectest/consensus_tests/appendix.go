@@ -104,7 +104,8 @@ func init() {
 		WithFn("builder_deposit_request", operationBuilderDepositRequestHandler).
 		WithFn("builder_exit_request", operationBuilderExitRequestHandler).
 		WithFn("validator_pq_registration_request", operationValidatorPQRegistrationRequestHandler).
-		WithFn("builder_pq_registration_request", operationBuilderPQRegistrationRequestHandler)
+		WithFn("builder_pq_registration_request", operationBuilderPQRegistrationRequestHandler).
+		WithFn("randao", operationRandaoHandler)
 	TestFormats.Add("random").
 		With("random", SanityBlocks)
 	TestFormats.Add("rewards").
