@@ -22,14 +22,14 @@ func blockPruneSlot(tx kv.Tx, beaconCfg *clparams.BeaconChainConfig, headSlot ui
 }
 
 func ForgetBlobHistoryIfKeepingAll(ctx context.Context, caplin clparams.CaplinConfig, blobStore blob_storage.BlobStorage) error {
-	if !caplin.BlobPruningDisabled && !caplin.ArchiveBlobs {
+	if !caplin.BlobPruningDisabled && !caplin.Retention.Sidecars.Archive {
 		return nil
 	}
 	return blobStore.ForgetHistory(ctx)
 }
 
 func pruneBlobSidecars(ctx context.Context, logger log.Logger, cfg *Cfg, floor uint64) error {
-	if floor > 0 && !cfg.caplinConfig.ArchiveBlobs {
+	if floor > 0 && !cfg.caplinConfig.Retention.Sidecars.Archive {
 		end, err := cfg.blobStore.KeepHistory(ctx, floor, cfg.beaconCfg.MinSlotsForBlobsSidecarsRequest())
 		if err != nil {
 			return err
@@ -50,7 +50,7 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 	}
 	defer tx.Rollback()
 	currentSlot := cfg.ethClock.GetCurrentSlot()
-	if !cfg.caplinConfig.ArchiveBlocks {
+	if !cfg.caplinConfig.Retention.Blocks {
 		pruneTo, err := blockPruneSlot(tx, cfg.beaconCfg, min(args.seenSlot, currentSlot))
 		if err != nil {
 			return err
@@ -71,7 +71,7 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 		logger.Warn("failed to prune blob sidecars", "err", err)
 	}
 	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.
-	if cfg.caplinConfig.BlobsArchiveFromSlot > 0 {
+	if cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
 		if err := cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor); err != nil {
 			logger.Warn("failed to retire blob snapshots", "err", err)
 		}

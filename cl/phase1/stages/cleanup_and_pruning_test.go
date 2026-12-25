@@ -102,7 +102,7 @@ func TestCleanupAndPruningKeepsEveryBlobUnderArchiveFlags(t *testing.T) {
 		name   string
 		caplin clparams.CaplinConfig
 	}{
-		{name: "blobs-archive", caplin: clparams.CaplinConfig{ArchiveBlobs: true, ColumnKeepSlots: 100}},
+		{name: "blobs-archive", caplin: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true}}, ColumnKeepSlots: 100}},
 		{name: "blobs-no-pruning", caplin: clparams.CaplinConfig{BlobPruningDisabled: true, ColumnKeepSlots: 100}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -164,7 +164,7 @@ func TestCleanupAndPruningBoundedBlobArchiveKeepsFromSlotAndServingWindow(t *tes
 				beaconCfg:    &beaconCfg,
 				blobStore:    blobStore,
 				peerDas:      peerDas,
-				caplinConfig: clparams.CaplinConfig{ArchiveBlobs: true, BlobsArchiveFromSlot: test.fromSlot},
+				caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true, Slot: test.fromSlot}}},
 			}
 
 			require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
@@ -524,7 +524,7 @@ func TestCleanupAndPruningDecidesBlobHistoryAgainAfterARunThatKeptOldBlobs(t *te
 		name   string
 		caplin clparams.CaplinConfig
 	}{
-		{name: "blobs-archive", caplin: clparams.CaplinConfig{ArchiveBlobs: true}},
+		{name: "blobs-archive", caplin: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true}}}},
 		{name: "blobs-no-pruning", caplin: clparams.CaplinConfig{BlobPruningDisabled: true}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -550,7 +550,7 @@ func TestForgetBlobHistoryCoversARunThatStopsBeforeItsFirstCleanup(t *testing.T)
 		caplin clparams.CaplinConfig
 		want   []uint64
 	}{
-		{name: "blobs-archive", caplin: clparams.CaplinConfig{ArchiveBlobs: true}, want: []uint64{9, 10, 11, 12, 13, 14, 15}},
+		{name: "blobs-archive", caplin: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Archive: true}}}, want: []uint64{9, 10, 11, 12, 13, 14, 15}},
 		{name: "blobs-no-pruning", caplin: clparams.CaplinConfig{BlobPruningDisabled: true}, want: []uint64{9, 10, 11, 12, 13, 14, 15}},
 		{name: "default", want: []uint64{13, 14, 15}},
 	} {
@@ -696,7 +696,7 @@ func TestCleanupAndPruningFollowsBlockArchivePolicyForEnvelopeSignatures(t *test
 				blobStore:  blobStore,
 				peerDas:    peerDas,
 				caplinConfig: clparams.CaplinConfig{
-					ArchiveBlocks: test.archiveBlocks,
+					Retention: clparams.CaplinRetention{Blocks: test.archiveBlocks},
 				},
 			}
 
