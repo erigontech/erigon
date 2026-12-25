@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition"
@@ -180,8 +181,10 @@ func TestProcessRewardsAndPenaltiesIzarExcludesOutsideFlags(t *testing.T) {
 	eligible := state.EligibleValidatorsIndicies(s)
 	require.NotContains(t, eligible, uint64(36))
 	require.Contains(t, eligible, uint64(10))
-	participation := statechange.GetUnslashedIndiciesSet(s.BeaconConfig(), prevEpoch, s.ValidatorSet(), s.PreviousEpochParticipation())
-	require.True(t, participation[0][39])
+	require.True(t, cltypes.ParticipationFlags(s.PreviousEpochParticipation().Get(39)).HasFlag(0))
+	participation, err := statechange.GetPreviousEpochUnslashedIndiciesSet(s)
+	require.NoError(t, err)
+	require.False(t, participation[0][39])
 
 	require.NoError(t, statechange.ProcessRewardsAndPenalties(s, eligible, participation))
 

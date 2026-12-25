@@ -85,10 +85,6 @@ func processRewardsAndPenaltiesIzar(s abstract.BeaconState, eligibleValidators [
 	}
 
 	attestingIndices := s.GetActiveValidatorsIndices(prevEpoch)
-	inAttesting := make(map[uint64]struct{}, len(attestingIndices))
-	for _, idx := range attestingIndices {
-		inAttesting[uint64(idx)] = struct{}{}
-	}
 	inOrbit := make(map[uint64]struct{}, prevSet.Orbit.Length())
 	for i := range prevSet.Orbit.Length() {
 		inOrbit[prevSet.Orbit.Get(i)] = struct{}{}
@@ -135,11 +131,10 @@ func processRewardsAndPenaltiesIzar(s abstract.BeaconState, eligibleValidators [
 		if err != nil {
 			return err
 		}
-		_, isAttesting := inAttesting[index]
 		_, isOrbit := inOrbit[index]
 		scaleOrbit := orbitLen > 0 && isOrbit && !v.Slashed()
 		for flagIdx := range weights {
-			if isAttesting && flagsUnslashedIndiciesSet[flagIdx][index] {
+			if flagsUnslashedIndiciesSet[flagIdx][index] {
 				if !inactivityLeaking {
 					reward := (baseReward * rewardMultipliers[flagIdx]) / rewardDenominator
 					if scaleOrbit {
@@ -155,7 +150,7 @@ func processRewardsAndPenaltiesIzar(s abstract.BeaconState, eligibleValidators [
 				balance -= min(balance, penalty)
 			}
 		}
-		if !(isAttesting && flagsUnslashedIndiciesSet[targetFlag][index]) {
+		if !flagsUnslashedIndiciesSet[targetFlag][index] {
 			inactivityScore, err := s.ValidatorInactivityScore(int(index))
 			if err != nil {
 				return err
