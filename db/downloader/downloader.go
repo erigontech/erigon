@@ -18,7 +18,6 @@ package downloader
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -113,7 +112,7 @@ type Downloader struct {
 	// Synchronizes state-sensitive changes to things affected by Downloader.Close.
 	lock           sync.RWMutex
 	torrentClient  *torrent.Client
-	torrentStorage storage.ClientImplCloser
+	torrentStorage regularFilesStorage
 	// Tasks with lifetimes attached to Downloader.
 	wg                     sync.WaitGroup
 	initedBackgroundLogger bool
@@ -1210,7 +1209,7 @@ func (d *Downloader) addPreverifiedSnapshotForDownload(
 	if isPrivate(name) {
 		d.dropTorrentLocked(name)
 	} else if loaded, ok := d.torrentsByName[name]; ok {
-		if mi := loaded.Metainfo(); NamesPrivateData(isPrivate, &mi) {
+		if mi := loaded.Metainfo(); len(d.rejections[loaded]) > 0 || NamesPrivateData(isPrivate, &mi) {
 			d.dropTorrentLocked(name)
 		}
 	}
@@ -1292,6 +1291,7 @@ func (d *Downloader) addTorrentForPreverifiedSnapshot(
 		return
 	}
 	if !isPrivate(name) && localMetainfo.Ok && NamesPrivateData(isPrivate, localMetainfo.Value) {
+		err = fmt.Errorf("refusing %s: it names private Caplin data", d.metainfoFilePathForName(name))
 		return
 	}
 	t, isNew, err := d.addTorrent(name, preverifiedInfoHash)
@@ -1780,7 +1780,20 @@ func NamesPrivateData(isPrivate func(string) bool, mi *metainfo.MetaInfo) bool {
 	return false
 }
 
-func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (storage.TorrentImpl, error) {
+func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Info, infoHash metainfo.Hash) (_ storage.TorrentImpl, err error) {
+	defer func() {
+		if err != nil {
+			select {
+			case s.rejected <- err:
+			default:
+			}
+			return
+		}
+		select {
+		case <-s.rejected:
+		default:
+		}
+	}()
 	isPrivate, err := snaptype.PrivateNames(s.dir)
 	if err != nil {
 		return storage.TorrentImpl{}, err
@@ -1790,13 +1803,15 @@ func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Inf
 		if err := checkSnapshotFilePath(s.dir, p); err != nil {
 			return storage.TorrentImpl{}, err
 		}
-		if exists, err := dir.FileExist(p); err != nil || exists && isPrivate(p) {
-			err = cmp.Or(err, fmt.Errorf("refusing to open private Caplin file %s", p))
-			select {
-			case s.rejected <- err:
-			default:
-			}
+		if !isPrivate(p) {
+			continue
+		}
+		exists, err := dir.FileExist(p)
+		if err != nil {
 			return storage.TorrentImpl{}, err
+		}
+		if exists {
+			return storage.TorrentImpl{}, fmt.Errorf("refusing to open private Caplin file %s", p)
 		}
 	}
 	return s.ClientImplCloser.OpenTorrent(ctx, info, infoHash)
@@ -1855,7 +1870,7 @@ func newTorrentClient(
 	snapDir string,
 	cfg *torrent.ClientConfig,
 ) (
-	m storage.ClientImplCloser,
+	m regularFilesStorage,
 	torrentClient *torrent.Client,
 	err error,
 ) {
@@ -2132,7 +2147,7 @@ func (d *Downloader) addTorrent(name string, infoHash metainfo.Hash) (t *torrent
 		return
 	}
 	opts := d.makeAddTorrentOpts(infoHash)
-	store := d.torrentStorage.(regularFilesStorage)
+	store := d.torrentStorage
 	store.rejected = make(chan error, 1)
 	opts.Storage = store
 	t, new = d.torrentClient.AddTorrentOpt(opts)
