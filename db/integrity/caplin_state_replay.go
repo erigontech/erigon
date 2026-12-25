@@ -39,6 +39,8 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
+const CaplinStateReplaySampleDivisor = 10_000
+
 func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dirs, indexDB kv.RoDB, stateSnapshots *snapshotsync.CaplinStateSnapshots, beaconBlocks freezeblocks.BeaconSnapshotReader, beaconCfg *clparams.BeaconChainConfig, failFast bool, logger log.Logger) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -78,11 +80,11 @@ func CheckCaplinStateReplay(ctx context.Context, sc SamplerCfg, dirs datadir.Dir
 		}
 	}
 	for slot := range slots {
-		hasBlock, slotErr := checkCaplinStateReplaySlot(ctx, tx, reader, beaconBlocks, slot)
+		compared, slotErr := checkCaplinStateReplaySlot(ctx, tx, reader, beaconBlocks, slot)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return errors.Join(firstErr, ctxErr)
 		}
-		if hasBlock {
+		if compared {
 			checked++
 		}
 		if failure := report(slotErr); failure != nil {
@@ -109,15 +111,14 @@ func newCaplinStateReplayReader(ctx context.Context, dirs datadir.Dirs, stateSna
 	}
 	headState := synced_data.NewSyncedDataManager(beaconCfg, true)
 	finalized, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		logger.Warn("[integrity] CaplinStateReplay: no local finalized state, states with historical roots or summaries cannot be rebuilt", "dir", dirs.CaplinLatest)
-	case err != nil:
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: no local finalized state in %s", ErrSkipped, dirs.CaplinLatest)
+	}
+	if err != nil {
 		return nil, err
-	default:
-		if err := headState.OnHeadState(finalized); err != nil {
-			return nil, fmt.Errorf("load local finalized state: %w", err)
-		}
+	}
+	if err := headState.OnHeadState(finalized); err != nil {
+		return nil, fmt.Errorf("load local finalized state: %w", err)
 	}
 	validators := state_accessors.NewStaticValidatorTable()
 	if _, err := antiquary.FillStaticValidatorsTableIfNeeded(ctx, logger, stateSnapshots, validators); err != nil {
@@ -126,7 +127,7 @@ func newCaplinStateReplayReader(ctx context.Context, dirs datadir.Dirs, stateSna
 	return historical_states_reader.NewHistoricalStatesReader(beaconCfg, beaconBlocks, validators, genesisState, stateSnapshots, headState), nil
 }
 
-func checkCaplinStateReplaySlot(ctx context.Context, tx kv.Tx, reader *historical_states_reader.HistoricalStatesReader, beaconBlocks freezeblocks.BeaconSnapshotReader, slot uint64) (hasBlock bool, err error) {
+func checkCaplinStateReplaySlot(ctx context.Context, tx kv.Tx, reader *historical_states_reader.HistoricalStatesReader, beaconBlocks freezeblocks.BeaconSnapshotReader, slot uint64) (compared bool, err error) {
 	defer func() {
 		if err != nil {
 			err = fmt.Errorf("CaplinStateReplay: slot %d: %w", slot, err)
@@ -139,14 +140,14 @@ func checkCaplinStateReplaySlot(ctx context.Context, tx kv.Tx, reader *historica
 	}
 	rebuilt, err := reader.ReadHistoricalState(ctx, tx, slot)
 	if err != nil {
-		return true, fmt.Errorf("rebuild state: %w", err)
+		return false, fmt.Errorf("rebuild state: %w", err)
 	}
 	if rebuilt == nil {
-		return true, errors.New("rebuild state: the reader returned no state")
+		return false, errors.New("rebuild state: the reader returned no state")
 	}
 	root, err := rebuilt.HashSSZ()
 	if err != nil {
-		return true, fmt.Errorf("hash rebuilt state: %w", err)
+		return false, fmt.Errorf("hash rebuilt state: %w", err)
 	}
 	if common.Hash(root) != block.Block.StateRoot {
 		return true, fmt.Errorf("expected state root %s, got %s", block.Block.StateRoot.Hex(), common.Hash(root).Hex())

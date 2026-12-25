@@ -1728,12 +1728,10 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 			}
 			return integrity.CheckCaplinStateWithBlocks(ctx, res.CaplinStateSnaps, res.CaplinSnaps, res.BeaconConfig, roots.block, roots.state, failFast, logger)
 		case integrity.CaplinStateReplay:
-			scCopy := sc
-			scCopy.SampleRatio /= 10_000
 			eth1Getter := getters.NewExecutionSnapshotReader(ctx, blockReader, db)
 			eth1Getter.SetBeaconChainConfig(res.BeaconConfig)
 			beaconBlocks := freezeblocks.NewBeaconSnapshotReader(res.CaplinSnaps, eth1Getter, res.BeaconConfig)
-			return integrity.CheckCaplinStateReplay(ctx, scCopy, dirs, res.CaplinIndexDB, res.CaplinStateSnaps, beaconBlocks, res.BeaconConfig, failFast, logger)
+			return integrity.CheckCaplinStateReplay(ctx, integrity.SamplerCfg{Seed: sc.Seed, SampleRatio: sc.SampleRatio / integrity.CaplinStateReplaySampleDivisor}, dirs, res.CaplinIndexDB, res.CaplinStateSnaps, beaconBlocks, res.BeaconConfig, failFast, logger)
 		case integrity.ReceiptsNoDups:
 			return integrity.CheckReceiptsNoDups(ctx, sc, db, blockReader, failFast)
 		case integrity.RCacheNoDups:

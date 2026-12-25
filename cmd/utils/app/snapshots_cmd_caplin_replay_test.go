@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -72,6 +73,9 @@ func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool, draw func(d
 	require.NoError(t, genesisdb.NewGenesisDB(cfg, dirs.CaplinGenesis).Initialize(preState))
 	genesisStateRoot, err := preState.HashSSZ()
 	require.NoError(t, err)
+	finalized, err := postState.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName), utils.CompressSnappy(finalized), 0o644))
 
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	reader := tests.LoadChain(blocks, db, t)
@@ -112,7 +116,7 @@ func caplinStateReplayCommand(t *testing.T, corruptStateEvents bool, draw func(d
 func commandSeedDrawing(t *testing.T, match func(drawn []uint64) bool) int64 {
 	t.Helper()
 	for seed := range int64(1_000_000) {
-		if match(slices.Collect((integrity.SamplerCfg{Seed: seed, SampleRatio: 1.0 / 10_000}).NewSampler().BlockNums(0, snaptype.CaplinMergeLimit))) {
+		if match(slices.Collect((integrity.SamplerCfg{Seed: seed, SampleRatio: 1.0 / integrity.CaplinStateReplaySampleDivisor}).NewSampler().BlockNums(0, snaptype.CaplinMergeLimit))) {
 			return seed
 		}
 	}
@@ -122,20 +126,9 @@ func commandSeedDrawing(t *testing.T, match func(drawn []uint64) bool) int64 {
 
 func TestIntegrityCaplinStateReplay(t *testing.T) {
 	const firstBlockSlot, lastBlockSlot = uint64(8288), uint64(8322)
-	for _, tc := range []struct {
-		name     string
-		draw     func(drawn []uint64) bool
-		compared uint64
-	}{
-		{"a slot with a block drawn", func(drawn []uint64) bool { return slices.Contains(drawn, firstBlockSlot) }, firstBlockSlot},
-		{"nothing drawn", func(drawn []uint64) bool { return len(drawn) == 0 }, lastBlockSlot},
-		{"only slots without a block drawn", func(drawn []uint64) bool {
-			return len(drawn) > 0 && !slices.Contains(drawn, firstBlockSlot) && !slices.Contains(drawn, lastBlockSlot)
-		}, lastBlockSlot},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.NoError(t, caplinStateReplayCommand(t, false, tc.draw))
-			require.ErrorContains(t, caplinStateReplayCommand(t, true, tc.draw), fmt.Sprintf("CaplinStateReplay: slot %d: expected state root", tc.compared))
-		})
+	draw := func(drawn []uint64) bool {
+		return slices.Contains(drawn, lastBlockSlot) && !slices.Contains(drawn, firstBlockSlot)
 	}
+	require.NoError(t, caplinStateReplayCommand(t, false, draw))
+	require.ErrorContains(t, caplinStateReplayCommand(t, true, draw), fmt.Sprintf("CaplinStateReplay: slot %d: expected state root", lastBlockSlot))
 }

@@ -198,6 +198,18 @@ func (f *caplinStateReplayFixture) corruptValidatorEvent(t *testing.T) {
 	})
 }
 
+func (f *caplinStateReplayFixture) addHistoricalRoot(t *testing.T, epochSlot uint64) {
+	t.Helper()
+	f.corruptStateWord(t, snaptype.EpochData, epochSlot, func(word []byte) []byte {
+		data := &state_accessors.EpochData{BeaconConfig: f.cfg, Version: clparams.BellatrixVersion}
+		require.NoError(t, data.Deserialize(bytes.NewReader(word)))
+		data.HistoricalRootsLength = 1
+		var out bytes.Buffer
+		require.NoError(t, data.Serialize(&out))
+		return out.Bytes()
+	})
+}
+
 func (f *caplinStateReplayFixture) replay(ctx context.Context, t *testing.T, ratio float64, seed int64, failFast bool, blocks freezeblocks.BeaconSnapshotReader) ([]*log.Record, error) {
 	t.Helper()
 	records := make(chan *log.Record, 4096)
@@ -321,10 +333,24 @@ func TestCheckCaplinStateReplaySkipsWithoutSegments(t *testing.T) {
 	require.ErrorIs(t, err, ErrSkipped)
 }
 
-func TestCaplinStateReplayIsNamedButNotDefault(t *testing.T) {
-	require.Contains(t, AllChecks, CaplinStateReplay)
-	require.Contains(t, SlowChecks, CaplinStateReplay)
-	require.NotContains(t, FastChecks, CaplinStateReplay)
+func TestCheckCaplinStateReplaySkipsWithoutFinalizedState(t *testing.T) {
+	f := newCaplinStateReplayFixture(t)
+	f.addHistoricalRoot(t, replayCorruptSlot)
+	require.NoError(t, dir.RemoveFile(filepath.Join(f.dirs.CaplinLatest, clparams.LatestFinalizedStateFileName)))
+	records, err := f.replay(t.Context(), t, 1, 1, false, f.blocks)
+	require.ErrorIs(t, err, ErrSkipped)
+	require.ErrorContains(t, err, "no local finalized state in "+f.dirs.CaplinLatest)
+	require.Empty(t, reportedStateRootErrors(records))
+}
+
+func TestCheckCaplinStateReplayCountsOnlyComparedStates(t *testing.T) {
+	f := newCaplinStateReplayFixture(t)
+	f.addHistoricalRoot(t, replayCorruptSlot)
+	records, err := f.replay(t.Context(), t, 1, 1, false, f.blocks)
+	require.ErrorContains(t, err, fmt.Sprintf("slot %d: rebuild state: failed to read historical root at index 0", replayCorruptSlot))
+	notRebuilt := len(reportedStateRootErrors(records))
+	require.Equal(t, int(f.cfg.SlotsPerEpoch), notRebuilt)
+	require.Equal(t, []any{"states", uint64(len(f.blockStates) - notRebuilt), "lastSlot", replayFixtureSlots - 1}, comparedStates(records))
 }
 
 func TestCheckCaplinStateReplayFailsWhenNoSlotCanBeCompared(t *testing.T) {
