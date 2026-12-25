@@ -3835,13 +3835,18 @@ func TestPublishBlindedBlocksBroadcastsUnblindedBlock(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	payload := cltypes.NewEth1Block(clparams.ElectraVersion, h.beaconChainCfg)
 	payload.Extra = solid.NewExtraData()
-	payload.Transactions = &solid.TransactionsSSZ{}
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(h.beaconChainCfg.MaxWithdrawalsPerPayload), 44)
+	requests := cltypes.NewExecutionRequests(h.beaconChainCfg)
 	builderClient := builder_mock.NewMockBuilderClient(ctrl)
-	builderClient.EXPECT().SubmitBlindedBlocks(gomock.Any(), gomock.Any()).Return(payload, nil, cltypes.NewExecutionRequests(h.beaconChainCfg), nil)
+	builderClient.EXPECT().SubmitBlindedBlocks(gomock.Any(), gomock.Any()).Return(payload, nil, requests, nil)
 	h.builderClient = builderClient
 	blockService := network_services_mock.NewMockBlockService(ctrl)
-	blockService.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).Return(nil)
+	blockService.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, block *cltypes.SignedBeaconBlock) error {
+		require.Same(t, payload.Transactions, block.Block.Body.ExecutionPayload.Transactions)
+		require.Same(t, requests, block.Block.Body.ExecutionRequests)
+		return nil
+	})
 	blockService.EXPECT().CommitGossipReservation(gomock.Any())
 	blockService.EXPECT().SchedulePublishedBlockForLaterProcessing(gomock.Any(), gomock.Any()).Return(completedPublishedBlockJob{})
 	h.blockService = blockService
