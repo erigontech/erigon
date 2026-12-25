@@ -1944,11 +1944,11 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	cfg.CaplinConfig.TrustedCIDRs = trustedCIDRs
 
 	pruneSet := caplinPruneFlagsSet(ctx)
-	cfg.CaplinConfig.RetentionSet = pruneSet || ctx.IsSet(CaplinArchiveBlocksFlag.Name) || ctx.IsSet(CaplinArchiveStatesFlag.Name) ||
-		ctx.IsSet(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
 
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
+		cfg.CaplinConfig.RetentionSet = pruneSet || ctx.Bool(CaplinArchiveBlocksFlag.Name) || ctx.Bool(CaplinArchiveStatesFlag.Name) ||
+			ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
 		if pruneSet {
 			retention, err := caplinPruneRetention(ctx, cfg.NetworkID)
 			if err != nil {
@@ -1976,7 +1976,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 			log.Warn("Caplin's immediate blob backfilling is disabled when engine API is enabled")
 		}
 	}
-	warnDeprecatedCaplinRetentionFlags(ctx, cfg.NetworkID, &cfg.CaplinConfig)
+	cfg.CaplinConfig.RetentionAdvice = warnDeprecatedCaplinRetentionFlags(ctx, cfg.NetworkID, cfg.CaplinConfig.Retention.Sidecars)
 
 	cfg.CaplinConfig.ImmediateBlobsBackfilling = ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
 	for i, endpoint := range ctx.StringSlice(CaplinBlobsBackfillEndpointFlag.Name) {
@@ -2139,11 +2139,7 @@ func warnLegacyCommitmentDatadir(dirs datadir.Dirs, chain string, logger log.Log
 		if snapshotListOverride {
 			logger.Warn("[commitment] the snapshot list override must be removed before moving this node to the v3 trie")
 		} else {
-			datadirArg := `"` + dirs.DataDir + `"`
-			if runtime.GOOS != "windows" {
-				datadirArg = dir.ShellQuote(dirs.DataDir)
-			}
-			logger.Warn("[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: erigon seg reset --datadir=" + datadirArg + " --chain=" + chain)
+			logger.Warn("[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir) + " --chain=" + chain)
 			logger.Warn("[commitment] `erigon seg reset` removes chaindata and the snapshot files that are not in the published snapshot list, which includes the legacy commitment files; add --dry-run to list them first")
 		}
 	}

@@ -105,15 +105,15 @@ func TestCaplinPruneFlagsSetRetention(t *testing.T) {
 			if tc.network == 0 {
 				tc.network = chainspec.MainnetChainID
 			}
-			got, logs := parseCaplin(t, tc.network, strings.Fields(tc.args)...)
-			require.Equal(t, tc.args != "", got.RetentionSet)
-			require.Equal(t, tc.want, got.Retention)
-			flags := strings.Fields(got.Retention.Flags())
-			if got.CustomConfigPath != "" {
-				flags = append(flags, "--caplin.custom-config="+got.CustomConfigPath)
+			cfg, logs := parseCaplin(t, tc.network, strings.Fields(tc.args)...)
+			require.Equal(t, tc.args != "", cfg.RetentionSet)
+			require.Equal(t, tc.want, cfg.Retention)
+			flags := strings.Fields(cfg.Retention.Flags())
+			if cfg.CustomConfigPath != "" {
+				flags = append(flags, "--caplin.custom-config="+cfg.CustomConfigPath)
 			}
-			reparsed, _ := parseCaplin(t, tc.network, flags...)
-			require.Equal(t, tc.want, reparsed.Retention)
+			got, _ := parseCaplin(t, tc.network, flags...)
+			require.Equal(t, tc.want, got.Retention)
 			require.Empty(t, deprecationLines(logs))
 		})
 	}
@@ -121,10 +121,14 @@ func TestCaplinPruneFlagsSetRetention(t *testing.T) {
 
 func TestCaplinLegacyRetentionSet(t *testing.T) {
 	for _, arg := range []string{
-		"--caplin.blocks-archive=false", "--caplin.states-archive", "--caplin.blobs-archive", "--caplin.blobs-archive-from-slot=0",
+		"--caplin.blocks-archive", "--caplin.states-archive", "--caplin.blobs-archive", "--caplin.blobs-archive-from-slot=0",
 	} {
 		cfg, _ := parseCaplin(t, chainspec.MainnetChainID, arg)
 		require.True(t, cfg.RetentionSet, arg)
+	}
+	for _, arg := range []string{"--caplin.blocks-archive=false", "--caplin.states-archive=false", "--caplin.blobs-archive=false"} {
+		cfg, _ := parseCaplin(t, chainspec.MainnetChainID, arg)
+		require.False(t, cfg.RetentionSet, arg)
 	}
 	cfg, _ := parseCaplin(t, chainspec.MainnetChainID, "--caplin.blobs-no-pruning", "--caplin.blobs-immediate-backfill", "--caplin.columns-keep-slots=1", "--caplin.snapgen")
 	require.False(t, cfg.RetentionSet)
@@ -188,6 +192,7 @@ func TestCaplinPruneFlagsAllowDisablingBlobPruning(t *testing.T) {
 func TestCaplinPruneFlagsAreIgnoredUnderEngineAPI(t *testing.T) {
 	got, logs := parseCaplin(t, chainspec.MainnetChainID, "--caplin.use-engine-api", "--caplin.prune.mode=tip", "--caplin.blocks-archive")
 	require.Equal(t, clparams.CaplinRetention{}, got.Retention)
+	require.False(t, got.RetentionSet)
 	require.Contains(t, logs, "Caplin's prune flags are ignored when engine API is enabled")
 }
 

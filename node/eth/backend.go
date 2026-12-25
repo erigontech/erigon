@@ -292,10 +292,6 @@ func New(
 	dirs := stack.Config().Dirs
 	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet())
 	if embeddedCaplin {
-		if caplinConfig.EnableEngineAPI {
-			caplinConfig.RetentionSet = false
-			caplinConfig.Retention = clparams.CaplinRetention{}
-		}
 		beaconCfg := devnetBeacon
 		if beaconCfg == nil {
 			_, beaconCfg = clparams.GetConfigsByNetwork(clparams.NetworkType(config.NetworkID))
@@ -311,10 +307,9 @@ func New(
 			return nil, fmt.Errorf("--caplin.snapgen cannot be combined with stored Caplin retention %s: blob snapshots are built contiguously from Deneb", caplinConfig.Retention.Flags())
 		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
-		config.CaplinConfig.RetentionStored = caplinConfig.RetentionStored
 		if caplinConfig.RetentionAdvice != "" {
 			if caplinConfig.RetentionStored {
-				logger.Warn("Remove the deprecated Caplin flags: they change this run only. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs", "stored", caplinConfig.Retention.Flags())
+				logger.Warn("Remove the deprecated Caplin flags. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs", "stored", caplinConfig.Retention.Flags())
 			} else {
 				logger.Warn("Deprecated Caplin flags: " + caplinConfig.RetentionAdvice)
 			}

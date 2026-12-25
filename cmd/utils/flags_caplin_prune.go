@@ -145,8 +145,7 @@ func caplinPruneSidecars(ctx *cli.Command, networkID uint64, allBlocks bool) (cl
 	return clparams.CaplinFloor{Slot: slot}, nil
 }
 
-func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, config *clparams.CaplinConfig) {
-	config.RetentionAdvice = ""
+func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, sidecars clparams.CaplinFloor) (deferred string) {
 	var set []string
 	for _, name := range []string{
 		CaplinArchiveBlocksFlag.Name, CaplinArchiveStatesFlag.Name, CaplinArchiveBlobsFlag.Name, CaplinArchiveBlobsFromSlotFlag.Name,
@@ -161,7 +160,6 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, conf
 		if len(set) == 1 {
 			warning = " is deprecated and goes away in the next release"
 		}
-		sidecars := config.Retention.Sidecars
 		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!sidecars.Archive || sidecars.FromSlot() > 0)
 		var advice string
 		deferAdvice := false
@@ -179,12 +177,13 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, conf
 			advice += ": without it, blob sidecars older than the retention are deleted"
 		}
 		if deferAdvice {
-			config.RetentionAdvice = advice
+			deferred = advice
 		} else if advice != "" {
 			warning += "; " + advice
 		}
 		log.Warn(strings.Join(set, ", ") + warning)
 	}
+	return deferred
 }
 
 func caplinArchiveRetention(ctx *cli.Command) clparams.CaplinRetention {

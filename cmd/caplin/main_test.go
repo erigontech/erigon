@@ -46,6 +46,7 @@ func TestRunCaplinRefusesStoredArchive(t *testing.T) {
 		Retention:    clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}},
 	}
 	require.NoError(t, caplin1.ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, nil, log.New()))
+	require.True(t, cfg.RetentionStored)
 
 	t.Setenv("GOMEMLIMIT", "off")
 	defer log.Root().SetHandler(log.Root().GetHandler())

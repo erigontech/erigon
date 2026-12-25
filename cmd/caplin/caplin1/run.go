@@ -22,7 +22,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"time"
 
@@ -157,6 +156,14 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 	if err != nil {
 		return err
 	}
+	if !existed {
+		if config.RetentionAdvice != "" {
+			return nil
+		}
+		if err := checkCaplinColumnKeepSlots(config, beaconCfg, "requested"); err != nil {
+			return err
+		}
+	}
 	db, err := OpenCaplinIndexDb(ctx, indexPath)
 	if err != nil {
 		return err
@@ -176,28 +183,21 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 	if stored == nil && (config.RetentionAdvice != "" || existed && !config.RetentionSet) {
 		return nil
 	}
+	source := "requested"
 	if stored != nil && !config.RetentionSet {
 		config.Retention = *stored
+		source = "stored"
 		logger.Info("Using stored Caplin retention", "flags", config.Retention.Flags())
 	}
-	columnsKept := config.Retention.Sidecars.Distance()
-	if beaconCfg != nil {
-		columnsKept = max(columnsKept, beaconCfg.MinEpochsForDataColumnSidecarsRequests*beaconCfg.SlotsPerEpoch)
-	}
-	if config.ColumnKeepSlots > 0 && config.ColumnKeepSlots < columnsKept {
-		return fmt.Errorf("--caplin.columns-keep-slots=%d keeps fewer data columns than the stored Caplin retention %s: remove --caplin.columns-keep-slots",
-			config.ColumnKeepSlots, config.Retention.Flags())
+	if err := checkCaplinColumnKeepSlots(config, beaconCfg, source); err != nil {
+		return err
 	}
 	if stored != nil {
 		if *stored == config.Retention {
 			return nil
 		}
 		if !stored.MayChangeTo(config.Retention) {
-			datadirArg := `"` + dirs.DataDir + `"`
-			if runtime.GOOS != "windows" {
-				datadirArg = dir.ShellQuote(dirs.DataDir)
-			}
-			reset := "erigon seg reset --datadir=" + datadirArg
+			reset := "erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir)
 			if chain != "" {
 				reset += " --chain=" + chain
 			}
@@ -214,6 +214,18 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 	config.RetentionStored = true
 	if stored != nil {
 		logger.Warn("Reduced Caplin retention", "old", stored.Flags(), "new", config.Retention.Flags())
+	}
+	return nil
+}
+
+func checkCaplinColumnKeepSlots(config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, source string) error {
+	columnsKept := config.Retention.Sidecars.Distance()
+	if beaconCfg != nil {
+		columnsKept = max(columnsKept, beaconCfg.MinEpochsForDataColumnSidecarsRequests*beaconCfg.SlotsPerEpoch)
+	}
+	if config.ColumnKeepSlots > 0 && config.ColumnKeepSlots < columnsKept {
+		return fmt.Errorf("--caplin.columns-keep-slots=%d keeps fewer data columns than the %s Caplin retention %s: remove --caplin.columns-keep-slots",
+			config.ColumnKeepSlots, source, config.Retention.Flags())
 	}
 	return nil
 }
