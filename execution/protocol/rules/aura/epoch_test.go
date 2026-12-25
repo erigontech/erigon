@@ -132,7 +132,7 @@ func TestChangesUpTo(t *testing.T) {
 	}}).(*AuRa)
 	changes := func(to uint64) map[uint64]types.Receipts {
 		queries = nil
-		changes, err := sim.changesUpTo(to)
+		changes, err := sim.changesUpTo(1, to)
 		require.NoError(t, err)
 		return changes
 	}
@@ -176,9 +176,9 @@ func TestChangesUpToNestedMulti(t *testing.T) {
 	node, err := NewAuRa(&cfg, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
 	require.NoError(t, err)
 	sim := node.ForReplay(ChainHistory{}).(*AuRa)
-	_, err = sim.changesUpTo(8)
+	_, err = sim.changesUpTo(1, 8)
 	require.NoError(t, err)
-	_, err = sim.changesUpTo(30)
+	_, err = sim.changesUpTo(1, 30)
 	require.ErrorIs(t, err, errNestedMulti)
 }
 
@@ -196,7 +196,7 @@ func TestChangesUpToSetAtBlockOne(t *testing.T) {
 		t.Fatal("logs read")
 		return nil, nil
 	}}).(*AuRa)
-	changes, err := sim.changesUpTo(10)
+	changes, err := sim.changesUpTo(1, 10)
 	require.NoError(t, err)
 	require.Empty(t, changes)
 }
@@ -248,4 +248,94 @@ func TestReplayEpochsCallError(t *testing.T) {
 			require.ErrorIs(t, err, reverted)
 		})
 	}
+}
+
+// TestReplayEpochsShared checks a copy that starts from the epochs another copy of its engine rebuilt: for a base at,
+// above and below the other copy's, it ends with what a copy of a new engine rebuilds from block 1, and reads only the
+// history after the epoch it starts from. Epochs of another chain, and a base that is not canonical, are not shared.
+func TestReplayEpochsShared(t *testing.T) {
+	a, first, second, third := common.Address{1}, common.Address{0xaa}, common.Address{0xbb}, common.Address{0xcc}
+	list, err := NewValidatorSafeContract(first, nil).abi.Methods["getValidators"].Outputs.Pack([]common.Address{a})
+	require.NoError(t, err)
+	cfg := *chainspec.Gnosis.Config.Aura
+	cfg.Validators = &chain.ValidatorSetJson{Multi: map[uint64]*chain.ValidatorSetJson{
+		0: {List: []common.Address{a}}, 2: {SafeContract: &first}, 4: {SafeContract: &second}, 7: {SafeContract: &third},
+	}}
+	newNode := func() *AuRa {
+		node, err := NewAuRa(&cfg, mdbxtest.NewTestDB(t, dbcfg.ConsensusDB))
+		require.NoError(t, err)
+		return node
+	}
+	const head = 9
+	newChain := func(time uint64) headerChain {
+		headers := []*types.Header{{Coinbase: a, Time: time}}
+		for n := uint64(1); n <= head; n++ {
+			headers = append(headers, &types.Header{Number: *uint256.NewInt(n), ParentHash: headers[n-1].Hash(), Coinbase: a})
+		}
+		return headerChain{headers: headers}
+	}
+	// replay returns the copy, the first block of each log query and the number of system calls it asked for.
+	replay := func(node *AuRa, chain headerChain, baseHash common.Hash, base uint64) (*AuRa, []uint64, int) {
+		var from []uint64
+		calls := 0
+		sim := node.ForReplay(ChainHistory{
+			Logs: func(_ common.Address, _ common.Hash, first, _ uint64) (types.Logs, error) {
+				from = append(from, first)
+				return nil, nil
+			},
+			SystemCall: func(uint64) rules.SystemCall {
+				calls++
+				return func(accounts.Address, []byte) ([]byte, error) { return list, nil }
+			},
+		}).(*AuRa)
+		require.NoError(t, sim.replayEpochs(chain, baseHash, base))
+		return sim, from, calls
+	}
+	requireSame := func(chain headerChain, base uint64, got *AuRa) {
+		want, _, _ := replay(newNode(), chain, chain.headers[base].Hash(), base)
+		require.Equal(t, want.e, got.e, "base %d", base)
+		require.Equal(t, want.EpochManager, got.EpochManager, "base %d", base)
+	}
+	main, node := newChain(0), newNode()
+
+	sim, from, calls := replay(node, main, main.headers[5].Hash(), 5)
+	require.Equal(t, []uint64{0, 2, 4}, common.SortedKeys(sim.e.epochs))
+	require.Equal(t, uint64(1), from[0])
+	require.Greater(t, calls, 1)
+	shared := node.replayed.Load()
+	require.Equal(t, uint64(5), shared.base)
+
+	// The same base again: no finality walk, and the shared epochs stay as they are.
+	sim, from, calls = replay(node, main, main.headers[5].Hash(), 5)
+	requireSame(main, 5, sim)
+	require.Equal(t, []uint64{5}, from)
+	require.Equal(t, 1, calls)
+	require.Same(t, shared, node.replayed.Load())
+
+	// A base above continues after the newest epoch, and its epochs are shared from then on.
+	sim, from, _ = replay(node, main, main.headers[head].Hash(), head)
+	requireSame(main, head, sim)
+	require.Equal(t, []uint64{5, 6}, from)
+	shared = node.replayed.Load()
+	require.Equal(t, uint64(head), shared.base)
+
+	// A base below takes only the epochs up to it and the pending epochs up to the newest of them.
+	for base := uint64(head); base >= 1; base-- {
+		sim, _, calls = replay(node, main, main.headers[base].Hash(), base)
+		requireSame(main, base, sim)
+		require.LessOrEqual(t, calls, 1, "base %d", base)
+		require.Same(t, shared, node.replayed.Load())
+	}
+
+	// A base that is not canonical rebuilds from block 1 and shares nothing.
+	_, from, _ = replay(node, main, common.Hash{1}, 5)
+	require.Equal(t, uint64(1), from[0])
+	require.Same(t, shared, node.replayed.Load())
+
+	// Another chain does not use these epochs, and replaces them with its own.
+	other := newChain(1)
+	sim, from, _ = replay(node, other, other.headers[5].Hash(), 5)
+	requireSame(other, 5, sim)
+	require.Equal(t, uint64(1), from[0])
+	require.Equal(t, other.headers[5].Hash(), node.replayed.Load().baseHash)
 }

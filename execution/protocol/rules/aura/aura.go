@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"sync"
@@ -258,6 +259,15 @@ type AuRa struct {
 	db        kv.RwDB
 
 	history ChainHistory // set on copies only
+	// The epochs the engine's copies rebuilt last, which the next copy on that chain starts from.
+	replayed *atomic.Pointer[replayedEpochs]
+}
+
+// replayedEpochs is what replayEpochs stores for the canonical block base. It is not changed once it is shared.
+type replayedEpochs struct {
+	base                  uint64
+	baseHash              common.Hash
+	epochs, pendingEpochs map[uint64][]byte
 }
 
 // ChainHistory reads the canonical chain up to the block a copy starts on, to rebuild its epochs.
@@ -342,6 +352,7 @@ func NewAuRa(spec *chain.AuRaConfig, db kv.RwDB) (*AuRa, error) {
 		receivedStepHashes: ReceivedStepHashes{},
 		EpochManager:       NewEpochManager(),
 		db:                 db,
+		replayed:           new(atomic.Pointer[replayedEpochs]),
 	}
 	c.step.canPropose.Store(true)
 
@@ -368,6 +379,7 @@ func (c *AuRa) ForReplay(history ChainHistory) rules.Engine {
 		cfg:          c.cfg,
 		EpochManager: NewEpochManager(),
 		history:      history,
+		replayed:     c.replayed,
 	}
 	sim.certifier.Store(c.certifier.Load())
 	return sim
@@ -772,11 +784,38 @@ func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash,
 	if err := c.e.PutEpoch(first.ParentHash, 0, genesis); err != nil {
 		return err
 	}
-	changes, err := c.changesUpTo(base)
+	// The epochs up to a block are the same for every request on its chain, so a copy starts from the ones another copy
+	// rebuilt, if that copy's base and this one are both canonical here. It takes the epochs up to base and the pending
+	// epochs up to the newest of them, and replays the changes after that epoch below, as it does after finding the
+	// same epochs itself. The pending epochs after it are not taken: a rebuild up to a later block skips the changes up
+	// to its next epoch.
+	canonical := func(number uint64, hash common.Hash) bool {
+		header := chain.GetHeaderByNumber(number)
+		return header != nil && header.Hash() == hash
+	}
+	share := canonical(base, baseHash)
+	known := c.replayed.Load()
+	if !share || known == nil || !canonical(known.base, known.baseHash) {
+		known = nil
+	}
+	epoch := uint64(0)
+	if known != nil {
+		for n, proof := range known.epochs {
+			if n <= base {
+				c.e.epochs[n] = proof
+				epoch = max(epoch, n)
+			}
+		}
+		for n, proof := range known.pendingEpochs {
+			if n <= epoch {
+				c.e.pendingEpochs[n] = proof
+			}
+		}
+	}
+	changes, err := c.changesUpTo(epoch+1, base)
 	if err != nil {
 		return err
 	}
-	epoch := uint64(0)
 	for _, change := range common.SortedKeys(changes) {
 		header := chain.GetHeaderByNumber(change)
 		if header == nil {
@@ -818,6 +857,9 @@ func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash,
 			}
 		}
 	}
+	if share && (known == nil || known.base < base) {
+		c.replayed.Store(&replayedEpochs{base: base, baseHash: baseHash, epochs: maps.Clone(c.e.epochs), pendingEpochs: maps.Clone(c.e.pendingEpochs)})
+	}
 	// An epoch at base has its set read by the copy's first block, as the engine reads it in the block after.
 	if epoch < base {
 		if _, _, _, err := c.EpochManager.zoomToAfter(chain, c.e, c.cfg.Validators, baseHash, c.history.SystemCall(epoch+1)); err != nil {
@@ -827,10 +869,10 @@ func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash,
 	return nil
 }
 
-// changesUpTo returns the blocks 1 through to that can signal a validator set change, each with the change events
+// changesUpTo returns the blocks from through to that can signal a validator set change, each with the change events
 // of the contract set it is in as its receipts: the first block of a contract set, and the blocks with such an event.
 // Like signalEpochEnd, a block is in the set that starts at the block after it at the latest.
-func (c *AuRa) changesUpTo(to uint64) (map[uint64]types.Receipts, error) {
+func (c *AuRa) changesUpTo(from, to uint64) (map[uint64]types.Receipts, error) {
 	sets := []MultiItem{{set: c.cfg.Validators}}
 	if multi, ok := c.cfg.Validators.(*Multi); ok {
 		sets = multi.sorted
@@ -844,7 +886,7 @@ func (c *AuRa) changesUpTo(to uint64) (map[uint64]types.Receipts, error) {
 			}
 			last = sets[i+1].num - 2
 		}
-		first, last = max(first, 1), min(last, to)
+		first, last = max(first, from), min(last, to)
 		// A multi set inside another is not read here, so the changes of its sets are unknown.
 		if _, nested := item.set.(*Multi); nested && first <= last {
 			return nil, errNestedMulti

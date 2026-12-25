@@ -41,6 +41,7 @@ type auraChain struct {
 	m       *execmoduletester.ExecModuleTester
 	genesis *types.Genesis
 	engine  *aura.AuRa
+	builder *aura.AuRa // simulates the blocks to import, so the engine's copies start without rebuilt epochs
 	head    *types.Header
 	nonce   uint64
 }
@@ -89,7 +90,7 @@ func newAuRaChainFromGenesis(t *testing.T, genesis *types.Genesis) *auraChain {
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
 	genesis.Alloc[auraSender] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
 	c := &auraChain{genesis: genesis}
-	c.engine = c.newEngine(t)
+	c.engine, c.builder = c.newEngine(t), c.newEngine(t)
 	c.m = execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithEngine(merge.New(c.engine)))
 	c.head = c.m.Genesis.Header()
 	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error {
@@ -142,7 +143,7 @@ func (c *auraChain) importBlock(t *testing.T, signer common.Address, contract *c
 		txs = types.Transactions{txn}
 		c.nonce++
 	}
-	result, err := c.simulateBlocks(t, c.engine, parent.Number.Uint64(), []SimulatedBlock{block})
+	result, err := c.simulateBlocks(t, c.builder, parent.Number.Uint64(), []SimulatedBlock{block})
 	require.NoError(t, err)
 	header.Root, header.ReceiptHash, header.Bloom, header.GasUsed = result[0].StateRoot, result[0].ReceiptsRoot, *result[0].LogsBloom, uint64(result[0].GasUsed)
 	header.UncleHash, header.TxHash = empty.UncleHash, types.DeriveSha(txs)
@@ -299,7 +300,8 @@ func TestSimulateV1AuRaEpochSetAfterEpoch(t *testing.T) {
 }
 
 // TestSimulateV1AuRaPrunedHistory checks that a node without the logs the epochs are rebuilt from returns the pruning
-// error: pruned logs would look like a chain without changes.
+// error: pruned logs would look like a chain without changes. An engine whose copies rebuilt the epochs before needs
+// only the logs after the newest of them.
 func TestSimulateV1AuRaPrunedHistory(t *testing.T) {
 	a, b := common.Address{0x11}, common.Address{0x22}
 	ab := []common.Address{a, b}
@@ -308,8 +310,12 @@ func TestSimulateV1AuRaPrunedHistory(t *testing.T) {
 	api := newBaseApiForTest(c.m)
 	api._engine = merge.New(c.engine)
 	api._pruneMode.Store(&prune.Mode{Initialised: true, History: prune.Distance(2), Blocks: prune.KeepAllBlocksPruneMode})
-	_, err := newEthApiForTest(api, c.m.DB, nil, nil).SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}, new(rpc.BlockNumberOrHashWithNumber(4)))
+	request := SimulationRequest{BlockStateCalls: []SimulatedBlock{{}}}
+	_, err := newEthApiForTest(api, c.m.DB, nil, nil).SimulateV1(t.Context(), request, new(rpc.BlockNumberOrHashWithNumber(4)))
 	require.ErrorIs(t, err, state.ErrPruned)
+	api._engine = merge.New(c.builder)
+	_, err = newEthApiForTest(api, c.m.DB, nil, nil).SimulateV1(t.Context(), request, new(rpc.BlockNumberOrHashWithNumber(4)))
+	require.NoError(t, err)
 }
 
 // TestSimulateV1AuRaMissingAncestor checks that a request fails when an ancestor cannot be read by hash, whether the
@@ -343,6 +349,7 @@ func TestSimulateV1AuRaMissingAncestor(t *testing.T) {
 
 // TestSimulateV1AuRaMissingGenesisMarker checks that a request fails when the canonical genesis header is missing while
 // the API has genesis cached: the genesis epoch would get no hash, and the engine would load no validator set for it.
+// The request is on a new engine, as it would start from the epochs the first one rebuilt.
 func TestSimulateV1AuRaMissingGenesisMarker(t *testing.T) {
 	a := common.Address{0x11}
 	c := newAuRaChain(t, []common.Address{a}, contractSet{2, []common.Address{a}})
@@ -356,6 +363,7 @@ func TestSimulateV1AuRaMissingGenesisMarker(t *testing.T) {
 	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 		return tx.Delete(kv.HeaderCanonical, hexutil.EncodeTs(0))
 	}))
+	api._engine = merge.New(c.newEngine(t))
 	_, err = eth.SimulateV1(t.Context(), request, new(rpc.BlockNumberOrHashWithNumber(2)))
 	require.ErrorIs(t, err, protocolrules.ErrUnknownAncestor)
 }

@@ -461,7 +461,8 @@ func (api *BaseAPI) engine() rules.EngineReader {
 
 // engineForReplay returns the engine one request runs block hooks with. AuRa keeps finality state and epochs between
 // blocks, so the request gets its own copy, which rebuilds them from the chain's history in tx instead of changing the
-// node's engine.
+// node's engine. The rebuild reads the logs and the state of the blocks after the newest epoch the engine's copies
+// rebuilt before, from block 1 the first time, so a node that pruned them returns the pruning error.
 func (api *BaseAPI) engineForReplay(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config) rules.EngineReader {
 	engine := api.engine()
 	e, ok := engine.(interface {
