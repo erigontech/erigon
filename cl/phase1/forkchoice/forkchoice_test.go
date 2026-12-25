@@ -1317,21 +1317,20 @@ func TestHeadStaysWhenJustifiedAndFinalizedRootsAreEqual(t *testing.T) {
 				cfg.GloasForkEpoch = cfg.FarFutureEpoch
 				cfg.InitializeForkSchedule()
 			}
-			addBlock := func(root, parent common.Hash, parentSlot, slot uint64) {
+			addBlock := func(root, parent common.Hash, slot uint64) {
 				block := cltypes.NewSignedBeaconBlock(cfg, version)
 				block.Block.Slot = slot
 				block.Block.ParentRoot = parent
 				graph.headers[root] = block.SignedBeaconBlockHeader().Header
 				graph.blocks[root] = block
-				store.updateChildren(parentSlot, parent, root)
+				store.updateChildren(slot-1, parent, root)
 			}
-			old, finalized, sibling, head := common.Hash{0x1}, common.Hash{0x2}, common.Hash{0x3}, common.Hash{0x4}
+			old, finalized, late, head := common.Hash{0x1}, common.Hash{0x2}, common.Hash{0x3}, common.Hash{0x4}
 			finalizedSlot := cfg.SlotsPerEpoch
 			headSlot := 2*cfg.SlotsPerEpoch + 1
-			addBlock(old, common.Hash{}, 0, finalizedSlot-2)
-			addBlock(finalized, old, finalizedSlot-2, finalizedSlot)
-			addBlock(sibling, old, finalizedSlot-2, finalizedSlot-1)
-			addBlock(head, finalized, finalizedSlot, headSlot)
+			addBlock(finalized, old, finalizedSlot)
+			addBlock(head, finalized, headSlot)
+			addBlock(late, finalized, finalizedSlot+1)
 			justified := solid.Checkpoint{Epoch: 2, Root: finalized}
 			graph.currentJustified = justified
 			store.unrealizedJustifications.Store(head, justified)
