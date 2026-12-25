@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -348,41 +349,43 @@ func TestWaitForReceiptOfAlreadyMinedTxn(t *testing.T) {
 // Pins that a txn mined after the initial lookup is found even when the receipts filter never reaches the
 // server, as happens while the un-acked filter update is in flight: Filters without a backend drop it.
 func TestWaitForReceiptOfTxnMinedBeforeFilterIsApplied(t *testing.T) {
-	ctx := t.Context()
-	m := execmoduletester.New(t)
-	require := require.New(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		m := execmoduletester.New(t)
+		require := require.New(t)
 
-	var txnHash common.Hash
-	chain, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
-		txn, err := types.SignTx(
-			types.NewTransaction(0, m.Address, uint256.NewInt(1), params.TxGas, uint256.NewInt(1), nil),
-			*types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+		var txnHash common.Hash
+		chain, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+			txn, err := types.SignTx(
+				types.NewTransaction(0, m.Address, uint256.NewInt(1), params.TxGas, uint256.NewInt(1), nil),
+				*types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+			require.NoError(err)
+			b.AddTx(txn)
+			txnHash = txn.Hash()
+		})
 		require.NoError(err)
-		b.AddTx(txn)
-		txnHash = txn.Hash()
+
+		ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, m.Log, nil)
+		api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, m.StateCache, m), m.DB, nil, nil)
+
+		type result struct {
+			receipt *ethutils.RPCReceipt
+			err     error
+		}
+		done := make(chan result, 1)
+		go func() {
+			receipt, err := api.waitForReceipt(ctx, txnHash, 5*time.Second)
+			done <- result{receipt, err}
+		}()
+
+		time.Sleep(200 * time.Millisecond) // let the initial lookup miss
+		require.NoError(m.InsertChain(chain))
+
+		res := <-done
+		require.NoError(res.err)
+		require.NotNil(res.receipt)
+		require.Equal(txnHash, res.receipt.TransactionHash)
 	})
-	require.NoError(err)
-
-	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, m.Log, nil)
-	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, m.StateCache, m), m.DB, nil, nil)
-
-	type result struct {
-		receipt *ethutils.RPCReceipt
-		err     error
-	}
-	done := make(chan result, 1)
-	go func() {
-		receipt, err := api.waitForReceipt(ctx, txnHash, 5*time.Second)
-		done <- result{receipt, err}
-	}()
-
-	time.Sleep(200 * time.Millisecond) // let the initial lookup miss
-	require.NoError(m.InsertChain(chain))
-
-	res := <-done
-	require.NoError(res.err)
-	require.NotNil(res.receipt)
-	require.Equal(txnHash, res.receipt.TransactionHash)
 }
 
 // Pins that a failed receipt lookup surfaces as itself instead of being renamed into a sync timeout.
@@ -417,44 +420,46 @@ func TestWaitForReceiptOfExhaustedTimeout(t *testing.T) {
 // Pins that a full subscription budget degrades the wait to polling instead of failing a transaction the
 // pool has already accepted.
 func TestWaitForReceiptWithoutSubscriptionBudget(t *testing.T) {
-	ctx := t.Context()
-	m := execmoduletester.New(t)
-	require := require.New(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		m := execmoduletester.New(t)
+		require := require.New(t)
 
-	var txnHash common.Hash
-	chain, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
-		txn, err := types.SignTx(
-			types.NewTransaction(0, m.Address, uint256.NewInt(1), params.TxGas, uint256.NewInt(1), nil),
-			*types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+		var txnHash common.Hash
+		chain, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+			txn, err := types.SignTx(
+				types.NewTransaction(0, m.Address, uint256.NewInt(1), params.TxGas, uint256.NewInt(1), nil),
+				*types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+			require.NoError(err)
+			b.AddTx(txn)
+			txnHash = txn.Hash()
+		})
 		require.NoError(err)
-		b.AddTx(txn)
-		txnHash = txn.Hash()
+
+		config := rpchelper.FiltersConfig{RpcSubscriptionFiltersMaxSubscriptions: 1}
+		ff := rpchelper.New(ctx, config, nil, nil, nil, func() {}, m.Log, nil)
+		_, _, err = ff.SubscribeNewHeads(8, rpchelper.ProtocolWS) // takes the only slot
+		require.NoError(err)
+		api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, m.StateCache, m), m.DB, nil, nil)
+
+		type result struct {
+			receipt *ethutils.RPCReceipt
+			err     error
+		}
+		done := make(chan result, 1)
+		go func() {
+			receipt, err := api.waitForReceipt(ctx, txnHash, 5*time.Second)
+			done <- result{receipt, err}
+		}()
+
+		time.Sleep(200 * time.Millisecond) // let the initial lookup miss
+		require.NoError(m.InsertChain(chain))
+
+		res := <-done
+		require.NoError(res.err)
+		require.NotNil(res.receipt)
+		require.Equal(txnHash, res.receipt.TransactionHash)
 	})
-	require.NoError(err)
-
-	config := rpchelper.FiltersConfig{RpcSubscriptionFiltersMaxSubscriptions: 1}
-	ff := rpchelper.New(ctx, config, nil, nil, nil, func() {}, m.Log, nil)
-	_, _, err = ff.SubscribeNewHeads(8, rpchelper.ProtocolWS) // takes the only slot
-	require.NoError(err)
-	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, m.StateCache, m), m.DB, nil, nil)
-
-	type result struct {
-		receipt *ethutils.RPCReceipt
-		err     error
-	}
-	done := make(chan result, 1)
-	go func() {
-		receipt, err := api.waitForReceipt(ctx, txnHash, 5*time.Second)
-		done <- result{receipt, err}
-	}()
-
-	time.Sleep(200 * time.Millisecond) // let the initial lookup miss
-	require.NoError(m.InsertChain(chain))
-
-	res := <-done
-	require.NoError(res.err)
-	require.NotNil(res.receipt)
-	require.Equal(txnHash, res.receipt.TransactionHash)
 }
 
 func TestTxSyncTimeout(t *testing.T) {

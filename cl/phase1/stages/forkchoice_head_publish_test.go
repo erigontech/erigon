@@ -92,22 +92,24 @@ func TestForkchoiceRoutinePublishesValidatedHeadWhileExecutionAppliesIt(t *testi
 
 // A forward-synced head skipped newPayload, so the forkchoice update is its first execution check.
 func TestForkchoiceRoutineWaitsForExecutionOnHeadWithoutValidation(t *testing.T) {
-	entered, release := make(chan struct{}), make(chan struct{})
-	engine := &testExecutionEngine{forkChoiceFn: blockingForkChoice(entered, release)}
-	fixture := newLockOrderFixtureWithConfig(t, 1, engine, common.Hash{0xee}, false, nil)
-	published := withForkchoiceRoutineDeps(t, fixture.cfg, fixture.syncedData)
-	done := make(chan error, 1)
-	go func() { done <- doForkchoiceRoutine(t.Context(), log.New(), fixture.cfg, Args{}) }()
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		engine := &testExecutionEngine{forkChoiceFn: blockingForkChoice(entered, release)}
+		fixture := newLockOrderFixtureWithConfig(t, 1, engine, common.Hash{0xee}, false, nil)
+		published := withForkchoiceRoutineDeps(t, fixture.cfg, fixture.syncedData)
+		done := make(chan error, 1)
+		go func() { done <- doForkchoiceRoutine(t.Context(), log.New(), fixture.cfg, Args{}) }()
 
-	receiveWithin(t, entered, "the forkchoice update was not sent")
-	select {
-	case <-published:
-		t.Fatal("a head without a validation verdict was published before the execution layer applied it")
-	case <-time.After(300 * time.Millisecond):
-	}
-	close(release)
-	require.Equal(t, fixture.headRoot, receiveWithin(t, published, "the head was not published after the execution layer applied it"))
-	require.NoError(t, receiveWithin(t, done, "the routine did not finish"))
+		receiveWithin(t, entered, "the forkchoice update was not sent")
+		select {
+		case <-published:
+			t.Fatal("a head without a validation verdict was published before the execution layer applied it")
+		case <-time.After(300 * time.Millisecond):
+		}
+		close(release)
+		require.Equal(t, fixture.headRoot, receiveWithin(t, published, "the head was not published after the execution layer applied it"))
+		require.NoError(t, receiveWithin(t, done, "the routine did not finish"))
+	})
 }
 
 func TestForkchoiceRoutineReturnsExecutionErrorAfterPublishingValidatedHead(t *testing.T) {

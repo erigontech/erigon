@@ -200,27 +200,29 @@ func TestSleepForSlotGloasHeadChangeWakesEarlyAndTransitionsToForkChoice(t *test
 }
 
 func TestSleepForSlotGloasEqualHeadsWaitsAndTransitionsToChainTipSync(t *testing.T) {
-	head := common.Hash{1}
-	wait := 5 * sleepForSlotHeadPollInterval
-	calls := 0
-	clock := sleepForSlotClockFake{currentEpoch: 10, currentSlot: 10, nextSlot: time.Now().Add(wait)}
-	started := time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		head := common.Hash{1}
+		wait := 5 * sleepForSlotHeadPollInterval
+		calls := 0
+		clock := sleepForSlotClockFake{currentEpoch: 10, currentSlot: 10, nextSlot: time.Now().Add(wait)}
+		started := time.Now()
 
-	_, headChanged, err := waitForNextSlotOrHeadChange(
-		t.Context(), 11, sleepForSlotConfig(10),
-		sleepForSlotForkChoiceFake{head: head, calls: &calls},
-		sleepForSlotSyncedDataFake{head: head},
-		clock,
-		sleepForSlotWake{},
-		head,
-		common.Hash{},
-	)
+		_, headChanged, err := waitForNextSlotOrHeadChange(
+			t.Context(), 11, sleepForSlotConfig(10),
+			sleepForSlotForkChoiceFake{head: head, calls: &calls},
+			sleepForSlotSyncedDataFake{head: head},
+			clock,
+			sleepForSlotWake{},
+			head,
+			common.Hash{},
+		)
 
-	require.NoError(t, err)
-	require.False(t, headChanged)
-	require.GreaterOrEqual(t, time.Since(started), wait-25*time.Millisecond)
-	require.Positive(t, calls)
-	require.Equal(t, ChainTipSync, sleepForSlotNextStage(headChanged, readySleepForSlotArgs()))
+		require.NoError(t, err)
+		require.False(t, headChanged)
+		require.GreaterOrEqual(t, time.Since(started), wait-25*time.Millisecond)
+		require.Positive(t, calls)
+		require.Equal(t, ChainTipSync, sleepForSlotNextStage(headChanged, readySleepForSlotArgs()))
+	})
 }
 
 func TestSleepForSlotGloasRetriesDataAvailableEnvelopesFromHeadOrPreviousSlot(t *testing.T) {
@@ -262,28 +264,30 @@ func TestSleepForSlotGloasRetriesDataAvailableEnvelopesFromHeadOrPreviousSlot(t 
 }
 
 func TestSleepForSlotPreGloasHeadChangeWaitsAndTransitionsToChainTipSync(t *testing.T) {
-	wait := 2 * sleepForSlotHeadPollInterval
-	calls := 0
-	var retryMinSlots []uint64
-	clock := sleepForSlotClockFake{currentEpoch: 10, currentSlot: 10, nextSlot: time.Now().Add(wait)}
-	started := time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		wait := 2 * sleepForSlotHeadPollInterval
+		calls := 0
+		var retryMinSlots []uint64
+		clock := sleepForSlotClockFake{currentEpoch: 10, currentSlot: 10, nextSlot: time.Now().Add(wait)}
+		started := time.Now()
 
-	_, headChanged, err := waitForNextSlotOrHeadChange(
-		t.Context(), 11, sleepForSlotConfig(11),
-		sleepForSlotForkChoiceFake{head: common.Hash{2}, calls: &calls, retryMinSlots: &retryMinSlots},
-		sleepForSlotSyncedDataFake{head: common.Hash{1}},
-		clock,
-		sleepForSlotWake{},
-		common.Hash{1},
-		common.Hash{},
-	)
+		_, headChanged, err := waitForNextSlotOrHeadChange(
+			t.Context(), 11, sleepForSlotConfig(11),
+			sleepForSlotForkChoiceFake{head: common.Hash{2}, calls: &calls, retryMinSlots: &retryMinSlots},
+			sleepForSlotSyncedDataFake{head: common.Hash{1}},
+			clock,
+			sleepForSlotWake{},
+			common.Hash{1},
+			common.Hash{},
+		)
 
-	require.NoError(t, err)
-	require.False(t, headChanged)
-	require.GreaterOrEqual(t, time.Since(started), wait-25*time.Millisecond)
-	require.Zero(t, calls)
-	require.Empty(t, retryMinSlots)
-	require.Equal(t, ChainTipSync, sleepForSlotNextStage(headChanged, readySleepForSlotArgs()))
+		require.NoError(t, err)
+		require.False(t, headChanged)
+		require.GreaterOrEqual(t, time.Since(started), wait-25*time.Millisecond)
+		require.Zero(t, calls)
+		require.Empty(t, retryMinSlots)
+		require.Equal(t, ChainTipSync, sleepForSlotNextStage(headChanged, readySleepForSlotArgs()))
+	})
 }
 
 func TestSleepForSlotRewakesForSameHeadAfterInterval(t *testing.T) {
@@ -307,75 +311,79 @@ func TestSleepForSlotRewakesForSameHeadAfterInterval(t *testing.T) {
 }
 
 func TestSleepForSlotDoesNotWakeTwiceForSameHeadWithinRewakeInterval(t *testing.T) {
-	materializedHead := common.Hash{1}
-	forkChoiceHead := common.Hash{2}
-	clock := sleepForSlotClockFake{currentEpoch: 10, currentSlot: 10, nextSlot: time.Now().Add(5 * sleepForSlotHeadPollInterval)}
+	synctest.Test(t, func(t *testing.T) {
+		materializedHead := common.Hash{1}
+		forkChoiceHead := common.Hash{2}
+		clock := sleepForSlotClockFake{currentEpoch: 10, currentSlot: 10, nextSlot: time.Now().Add(5 * sleepForSlotHeadPollInterval)}
 
-	wake, headChanged, err := waitForNextSlotOrHeadChange(
-		t.Context(), 11, sleepForSlotConfig(10),
-		sleepForSlotForkChoiceFake{head: forkChoiceHead},
-		sleepForSlotSyncedDataFake{head: materializedHead},
-		clock,
-		sleepForSlotWake{},
-		materializedHead,
-		common.Hash{},
-	)
-	require.NoError(t, err)
-	require.True(t, headChanged)
+		wake, headChanged, err := waitForNextSlotOrHeadChange(
+			t.Context(), 11, sleepForSlotConfig(10),
+			sleepForSlotForkChoiceFake{head: forkChoiceHead},
+			sleepForSlotSyncedDataFake{head: materializedHead},
+			clock,
+			sleepForSlotWake{},
+			materializedHead,
+			common.Hash{},
+		)
+		require.NoError(t, err)
+		require.True(t, headChanged)
 
-	wait := 2 * sleepForSlotHeadPollInterval
-	clock.nextSlot = time.Now().Add(wait)
-	started := time.Now()
-	_, headChanged, err = waitForNextSlotOrHeadChange(
-		t.Context(), 11, sleepForSlotConfig(10),
-		sleepForSlotForkChoiceFake{head: forkChoiceHead},
-		sleepForSlotSyncedDataFake{head: materializedHead},
-		clock,
-		wake,
-		materializedHead,
-		common.Hash{},
-	)
+		wait := 2 * sleepForSlotHeadPollInterval
+		clock.nextSlot = time.Now().Add(wait)
+		started := time.Now()
+		_, headChanged, err = waitForNextSlotOrHeadChange(
+			t.Context(), 11, sleepForSlotConfig(10),
+			sleepForSlotForkChoiceFake{head: forkChoiceHead},
+			sleepForSlotSyncedDataFake{head: materializedHead},
+			clock,
+			wake,
+			materializedHead,
+			common.Hash{},
+		)
 
-	require.NoError(t, err)
-	require.False(t, headChanged)
-	require.GreaterOrEqual(t, time.Since(started), wait-25*time.Millisecond)
+		require.NoError(t, err)
+		require.False(t, headChanged)
+		require.GreaterOrEqual(t, time.Since(started), wait-25*time.Millisecond)
+	})
 }
 
 func TestSleepForSlotDoesNotBypassRewakeIntervalWhenExecutionHeadBecomesUnavailable(t *testing.T) {
-	materializedHead := common.Hash{1}
-	forkChoiceHead := common.Hash{2}
-	ready := true
-	clock := sleepForSlotClockFake{currentEpoch: 10, currentSlot: 10, nextSlot: time.Now().Add(5 * sleepForSlotHeadPollInterval)}
+	synctest.Test(t, func(t *testing.T) {
+		materializedHead := common.Hash{1}
+		forkChoiceHead := common.Hash{2}
+		ready := true
+		clock := sleepForSlotClockFake{currentEpoch: 10, currentSlot: 10, nextSlot: time.Now().Add(5 * sleepForSlotHeadPollInterval)}
 
-	wake, headChanged, err := waitForNextSlotOrHeadChange(
-		t.Context(), 11, sleepForSlotConfig(10),
-		sleepForSlotForkChoiceFake{head: forkChoiceHead, executionHead: common.Hash{0xee}, ready: &ready},
-		sleepForSlotSyncedDataFake{head: materializedHead},
-		clock,
-		sleepForSlotWake{},
-		materializedHead,
-		common.Hash{},
-	)
-	require.NoError(t, err)
-	require.True(t, headChanged)
+		wake, headChanged, err := waitForNextSlotOrHeadChange(
+			t.Context(), 11, sleepForSlotConfig(10),
+			sleepForSlotForkChoiceFake{head: forkChoiceHead, executionHead: common.Hash{0xee}, ready: &ready},
+			sleepForSlotSyncedDataFake{head: materializedHead},
+			clock,
+			sleepForSlotWake{},
+			materializedHead,
+			common.Hash{},
+		)
+		require.NoError(t, err)
+		require.True(t, headChanged)
 
-	ready = false
-	wait := 2 * sleepForSlotHeadPollInterval
-	clock.nextSlot = time.Now().Add(wait)
-	started := time.Now()
-	_, headChanged, err = waitForNextSlotOrHeadChange(
-		t.Context(), 11, sleepForSlotConfig(10),
-		sleepForSlotForkChoiceFake{head: forkChoiceHead, ready: &ready},
-		sleepForSlotSyncedDataFake{head: materializedHead},
-		clock,
-		wake,
-		materializedHead,
-		common.Hash{},
-	)
+		ready = false
+		wait := 2 * sleepForSlotHeadPollInterval
+		clock.nextSlot = time.Now().Add(wait)
+		started := time.Now()
+		_, headChanged, err = waitForNextSlotOrHeadChange(
+			t.Context(), 11, sleepForSlotConfig(10),
+			sleepForSlotForkChoiceFake{head: forkChoiceHead, ready: &ready},
+			sleepForSlotSyncedDataFake{head: materializedHead},
+			clock,
+			wake,
+			materializedHead,
+			common.Hash{},
+		)
 
-	require.NoError(t, err)
-	require.False(t, headChanged)
-	require.GreaterOrEqual(t, time.Since(started), wait-25*time.Millisecond)
+		require.NoError(t, err)
+		require.False(t, headChanged)
+		require.GreaterOrEqual(t, time.Since(started), wait-25*time.Millisecond)
+	})
 }
 
 func TestSleepForSlotPollCompletingAfterNextSlotDoesNotWakeEarly(t *testing.T) {

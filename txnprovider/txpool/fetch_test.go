@@ -635,46 +635,48 @@ func TestFetchRefreshesSupersededSnapshot(t *testing.T) {
 }
 
 func TestFetchRevalidatesFramesAfterFailedStateChange(t *testing.T) {
-	ctx, pool, sender := framePoolEnv(t)
-	initial := newBlockChangeForAccounts(common.Hash{1}, 0)
-	initial.ChangeBatch[0].BlockHeight = 12
-	require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	frame := framePoolSlot(t, sender, 1, 1)
-	var txns TxnSlots
-	txns.Append(frame, sender[:], true)
-	reasons, err := pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	require.Equal(t, PendingSubPool, pool.byHash[string(frame.IDHash[:])].currentSubPool)
-	backend := pool.ethBackend.(*frameValidationBackend)
-	backend.valid, backend.calls = false, nil
+	synctest.Test(t, func(t *testing.T) {
+		ctx, pool, sender := framePoolEnv(t)
+		initial := newBlockChangeForAccounts(common.Hash{1}, 0)
+		initial.ChangeBatch[0].BlockHeight = 12
+		require.NoError(t, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+		frame := framePoolSlot(t, sender, 1, 1)
+		var txns TxnSlots
+		txns.Append(frame, sender[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+		require.Equal(t, PendingSubPool, pool.byHash[string(frame.IDHash[:])].currentSubPool)
+		backend := pool.ethBackend.(*frameValidationBackend)
+		backend.valid, backend.calls = false, nil
 
-	unwind := newBlockChangeForAccounts(common.Hash{2}, 0)
-	unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
-	unwind.ChangeBatch[0].BlockHeight = 11
-	reads := 0
-	pool._chainDB = stateReadHookDB{pool._chainDB, func() error {
-		reads++
-		if reads == 1 {
-			return errors.New("state read failed")
-		}
-		return nil
-	}}
+		unwind := newBlockChangeForAccounts(common.Hash{2}, 0)
+		unwind.ChangeBatch[0].Direction = remoteproto.Direction_UNWIND
+		unwind.ChangeBatch[0].BlockHeight = 11
+		reads := 0
+		pool._chainDB = stateReadHookDB{pool._chainDB, func() error {
+			reads++
+			if reads == 1 {
+				return errors.New("state read failed")
+			}
+			return nil
+		}}
 
-	ctrl := gomock.NewController(t)
-	stream := remoteproto.NewMockKV_StateChangesClient[*remoteproto.StateChangeBatch](ctrl)
-	gomock.InOrder(
-		stream.EXPECT().Recv().Return(unwind, nil),
-		stream.EXPECT().Recv().Return(nil, io.EOF),
-	)
-	client := remoteproto.NewMockKVClient(ctrl)
-	client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
-	fetch := NewFetch(ctx, nil, pool, client, pool.poolDB, pool.chainID, log.New())
-	require.ErrorIs(t, fetch.handleStateChanges(ctx, client), io.EOF)
-	require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "retrying a failed update must revalidate parked frames")
-	require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
-	require.Empty(t, pool.frameReservations)
-	require.False(t, unwind.StateChangesIncomplete, "a shared batch must not be modified")
+		ctrl := gomock.NewController(t)
+		stream := remoteproto.NewMockKV_StateChangesClient[*remoteproto.StateChangeBatch](ctrl)
+		gomock.InOrder(
+			stream.EXPECT().Recv().Return(unwind, nil),
+			stream.EXPECT().Recv().Return(nil, io.EOF),
+		)
+		client := remoteproto.NewMockKVClient(ctrl)
+		client.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
+		fetch := NewFetch(ctx, nil, pool, client, pool.poolDB, pool.chainID, log.New())
+		require.ErrorIs(t, fetch.handleStateChanges(ctx, client), io.EOF)
+		require.Equal(t, []common.Hash{frame.IDHash}, backend.calls, "retrying a failed update must revalidate parked frames")
+		require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
+		require.Empty(t, pool.frameReservations)
+		require.False(t, unwind.StateChangesIncomplete, "a shared batch must not be modified")
+	})
 }
 
 func TestFetchStateChangeRecoveryUntilSuccess(t *testing.T) {
