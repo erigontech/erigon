@@ -350,7 +350,7 @@ func TestComputeBlockAttestationsIzarBudgetsAndOrbitCap(t *testing.T) {
 	require.Equal(t, 1, packed.Len())
 	require.Equal(t, 2, packed.Get(0).XMSSSignatures.Len())
 
-	// Without slashings: MaxAttestationsIzar = 2 and MaxOrbitAttestationSignaturesPerBlock = 2.
+	// Without slashings: MaxAttestationsIzar = 2 and MaxOrbitAttestationSignaturesPerBlock = 1.
 	cfg.MaxAttestationSignaturesPerBlock = 10
 	cfg.MaxOrbitAttestationSignaturesPerBlock = 1
 	cfg.MaxAttestationsIzar = 2
@@ -408,4 +408,61 @@ func TestPackAttesterSlashingsIzarChunksAndCaps(t *testing.T) {
 	require.Equal(t, []uint64{0, 1}, slashed)
 	require.Equal(t, 2, packed.Get(0).Attestation_1.XMSSSignatures.Len())
 	require.Equal(t, 2, packed.Get(0).Attestation_2.XMSSSignatures.Len())
+}
+
+func TestPackAttesterSlashingsIzarMultiSlashingAndNilData(t *testing.T) {
+	cfg := pqConfig()
+	cfg.MaxAttesterSlashingSignaturesPerBlock = 8 // max 4 shared indices across block
+	cfg.MaxAttesterSlashingsIzar = 2
+	s, keys := izarPackingStateWithConfig(t, cfg, 8, 2)
+
+	makeSlashing := func(indices1, indices2 []uint64, seed1, seed2 byte) *cltypes.AttesterSlashing {
+		sl := cltypes.NewAttesterSlashing(clparams.IzarVersion)
+		sl.SetVersionWithConfig(clparams.IzarVersion, cfg)
+		for _, idx := range indices1 {
+			sl.Attestation_1.AttestingIndices.Append(idx)
+			var sig solid.XMSSSignature
+			copy(sig[:], signXMSS(t, keys[idx], [32]byte{seed1, byte(idx + 1)}))
+			sl.Attestation_1.XMSSSignatures.Append(&sig)
+		}
+		for _, idx := range indices2 {
+			sl.Attestation_2.AttestingIndices.Append(idx)
+			var sig solid.XMSSSignature
+			copy(sig[:], signXMSS(t, keys[idx], [32]byte{seed2, byte(idx + 1)}))
+			sl.Attestation_2.XMSSSignatures.Append(&sig)
+		}
+		return sl
+	}
+
+	nilData := makeSlashing([]uint64{7}, []uint64{7}, 0x01, 0x02)
+	nilData.Attestation_1.Data = nil
+	first := makeSlashing([]uint64{0, 1}, []uint64{0, 1}, 0x10, 0x11)
+	// Index 1 is already slashed by first; 2, 3, 4 remain, capped to 2 pairs by remaining budget of 4 signatures.
+	second := makeSlashing([]uint64{1, 2, 3, 4}, []uint64{1, 2, 3, 4}, 0x20, 0x21)
+
+	packed, slashed := packAttesterSlashingsIzar(s, 0, []*cltypes.AttesterSlashing{nilData, first, second}, cfg.MaxAttesterSlashingsIzar)
+	require.Equal(t, 2, packed.Len())
+	require.Equal(t, []uint64{0, 1}, rawUint64Values(packed.Get(0).Attestation_1.AttestingIndices))
+	require.Equal(t, []uint64{2, 3}, rawUint64Values(packed.Get(1).Attestation_1.AttestingIndices))
+	require.Equal(t, []uint64{0, 1, 2, 3}, slashed)
+}
+
+func TestValidateSingleAttestationForBlockIzarBounds(t *testing.T) {
+	cfg := pqConfig()
+	s, keys := izarPackingStateWithConfig(t, cfg, 4, 0)
+	single := signedSingle(t, s, keys[0], 0, 0, &solid.AttestationData{
+		Slot:   0,
+		Target: solid.Checkpoint{Epoch: 0},
+	})
+	// s.Slot() < cfg.MinAttestationInclusionDelay must reject without uint64 underflow.
+	_, ok := validateSingleAttestationForBlockIzarNoSig(s, single)
+	require.False(t, ok)
+
+	s2, keys2 := izarPackingStateWithConfig(t, cfg, 4, 2)
+	outOfRange := signedSingle(t, s2, keys2[0], uint64(s2.ValidatorLength()), 0, &solid.AttestationData{
+		Slot:   0,
+		Target: solid.Checkpoint{Epoch: 0},
+	})
+	_, ok = validateSingleAttestationForBlockIzarNoSig(s2, outOfRange)
+	require.False(t, ok)
 }

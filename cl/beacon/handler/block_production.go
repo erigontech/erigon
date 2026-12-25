@@ -3757,31 +3757,6 @@ func (a *ApiHandler) blockInclusionAttestations(s abstract.BeaconState) []*solid
 	if a.aggregatePool != nil {
 		attestations = append(attestations, a.aggregatePool.Aggregates()...)
 	}
-	if s.Version() >= clparams.IzarVersion && a.operationsPool.PQAttestations != nil {
-		attestations = append(attestations, izarSingleAttestations(s, a.operationsPool.PQAttestations.Singles())...)
-	}
-	return attestations
-}
-
-// izarSingleAttestations turns single attestations into attestations with one aggregation bit, by the committees of s.
-// A single attestation whose committee s cannot give is left out.
-func izarSingleAttestations(s abstract.BeaconState, singles []*solid.SingleAttestation) []*solid.Attestation {
-	attestations := make([]*solid.Attestation, 0, len(singles))
-	for _, single := range singles {
-		committee, err := s.GetBeaconCommitee(single.Data.Slot, single.CommitteeIndex)
-		if err != nil {
-			continue
-		}
-		member := slices.Index(committee, uint32(single.AttesterIndex))
-		if member < 0 {
-			continue
-		}
-		att, err := single.ToAttestation(member, len(committee), s.BeaconConfig())
-		if err != nil {
-			continue
-		}
-		attestations = append(attestations, att)
-	}
 	return attestations
 }
 

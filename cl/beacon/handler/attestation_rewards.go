@@ -146,13 +146,14 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 
 			if version >= clparams.IzarVersion {
 				prevSet := a.loadOrbitAttestingSet(blockRoot, epoch-1)
-				if prevSet != nil {
-					resp, err := a.computeAttestationsRewardsForIzar(validatorSet, inactivityScores, prevParticipation, prevSet, a.isInactivityLeaking(epoch, finalizedCheckpoint), filterIndicies, epoch)
-					if err != nil {
-						return nil, err
-					}
-					return resp.WithFinalized(true).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)), nil
+				if prevSet == nil {
+					return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no attesting set found for this epoch"))
 				}
+				resp, err := a.computeAttestationsRewardsForIzar(validatorSet, inactivityScores, prevParticipation, prevSet, a.isInactivityLeaking(epoch, finalizedCheckpoint), filterIndicies, epoch)
+				if err != nil {
+					return nil, err
+				}
+				return resp.WithFinalized(true).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)), nil
 			}
 			resp, err := a.computeAttestationsRewardsForAltair(validatorSet, inactivityScores, prevParticipation, a.isInactivityLeaking(epoch, finalizedCheckpoint), filterIndicies, epoch)
 			if err != nil {
@@ -182,6 +183,9 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 	}
 	if lastSlot > stateProgress {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("requested range is not yet processed or the node is not archivial"))
+	}
+	if version >= clparams.IzarVersion {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotImplemented, errors.New("historical attestation rewards are not supported for izar"))
 	}
 	snRoTx := a.caplinStateSnapshots.View()
 	defer snRoTx.Close()

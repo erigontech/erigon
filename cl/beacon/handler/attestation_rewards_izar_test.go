@@ -17,16 +17,28 @@
 package handler
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	mock_services2 "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 )
 
 func TestComputeAttestationsRewardsForIzarMatchesStateTransition(t *testing.T) {
@@ -158,4 +170,113 @@ func TestLighthouseGlobalActiveBalanceUsesTotalActiveStakeAtIzar(t *testing.T) {
 	api := &ApiHandler{beaconChainCfg: cfg}
 	require.Equal(t, uint64(32_000_000_000), s.GetTotalActiveBalance())
 	require.Equal(t, uint64(96_000_000_000), api.totalActiveStake(s.ValidatorSet(), 0))
+}
+
+type izarRewardsForkChoiceMock struct {
+	*mock_services2.ForkChoiceStorageMock
+	inactivityScores solid.Uint64ListSSZ
+	prevPart         *solid.ParticipationBitList
+	validatorSet     *solid.ValidatorSet
+}
+
+func (m *izarRewardsForkChoiceMock) GetInactivitiesScores(common.Hash) (solid.Uint64ListSSZ, error) {
+	return m.inactivityScores, nil
+}
+
+func (m *izarRewardsForkChoiceMock) GetPreviousParticipationIndicies(common.Hash) (*solid.ParticipationBitList, error) {
+	return m.prevPart, nil
+}
+
+func (m *izarRewardsForkChoiceMock) GetValidatorSet(common.Hash) (*solid.ValidatorSet, error) {
+	return m.validatorSet, nil
+}
+
+func TestPostAttestationRewardsIzarReturnsErrorWithoutAttestingSet(t *testing.T) {
+	cfg := pqConfig()
+	s := state.New(cfg)
+	s.SetVersion(clparams.IzarVersion)
+	require.NoError(t, s.SetSlot(2*cfg.SlotsPerEpoch))
+	v := solid.NewValidatorPQ()
+	v.SetPublicKey(common.Bytes48{47: 1})
+	v.SetEffectiveBalance(32_000_000_000)
+	v.SetActivationEpoch(0)
+	v.SetExitEpoch(cfg.FarFutureEpoch)
+	v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+	require.NoError(t, s.AddValidator(v, 32_000_000_000))
+	s.AddPreviousEpochParticipationFlags(0)
+	s.AddCurrentEpochParticipationFlags(0)
+	s.AddInactivityScore(0)
+
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	blockRoot := common.Hash{0xaa}
+	slot := cfg.SlotsPerEpoch
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.MarkRootCanonical(tx, slot, blockRoot); err != nil {
+			return err
+		}
+		if err := beacon_indicies.WriteHeaderSlot(tx, blockRoot, slot); err != nil {
+			return err
+		}
+		return state_accessors.SetStateProcessingProgress(tx, slot)
+	}))
+
+	sd := synced_data.NewSyncedDataManager(cfg, true)
+	require.NoError(t, sd.OnHeadState(s))
+	selectCurrentHead(sd)
+
+	newReq := func(epoch string) *http.Request {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/rewards/attestations/"+epoch, http.NoBody)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("epoch", epoch)
+		return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	}
+
+	t.Run("forkchoice missing attesting set", func(t *testing.T) {
+		baseFcu := mock_services2.NewForkChoiceStorageMock(t)
+		lowest := uint64(0)
+		baseFcu.LowestAvailableSlotVal = &lowest
+		baseFcu.GetFinalityCheckpointsVal[blockRoot] = [3]solid.Checkpoint{
+			{Epoch: 1, Root: common.Hash{1}},
+			{Epoch: 1, Root: common.Hash{2}},
+			{Epoch: 1, Root: common.Hash{3}},
+		}
+		fcu := &izarRewardsForkChoiceMock{
+			ForkChoiceStorageMock: baseFcu,
+			inactivityScores:      s.InactivityScores(),
+			prevPart:              s.PreviousEpochParticipation(),
+			validatorSet:          s.ValidatorSet(),
+		}
+		api := &ApiHandler{
+			indiciesDB:              db,
+			beaconChainCfg:          cfg,
+			forkchoiceStore:         fcu,
+			syncedData:              sd,
+			enableMemoizedHeadState: true,
+		}
+		resp, err := api.PostEthV1BeaconRewardsAttestations(httptest.NewRecorder(), newReq("0"))
+		require.Nil(t, resp)
+		var endpointErr *beaconhttp.EndpointError
+		require.ErrorAs(t, err, &endpointErr)
+		require.Equal(t, http.StatusNotFound, endpointErr.Code)
+		require.Contains(t, endpointErr.Message, "no attesting set found for this epoch")
+	})
+
+	t.Run("historical unsupported", func(t *testing.T) {
+		fcu := mock_services2.NewForkChoiceStorageMock(t)
+		lowest := 2 * cfg.SlotsPerEpoch
+		fcu.LowestAvailableSlotVal = &lowest
+		api := &ApiHandler{
+			indiciesDB:              db,
+			beaconChainCfg:          cfg,
+			forkchoiceStore:         fcu,
+			syncedData:              sd,
+			enableMemoizedHeadState: true,
+		}
+		resp, err := api.PostEthV1BeaconRewardsAttestations(httptest.NewRecorder(), newReq("0"))
+		require.Nil(t, resp)
+		var endpointErr *beaconhttp.EndpointError
+		require.ErrorAs(t, err, &endpointErr)
+		require.Equal(t, http.StatusNotImplemented, endpointErr.Code)
+		require.Contains(t, endpointErr.Message, "historical attestation rewards are not supported for izar")
+	})
 }

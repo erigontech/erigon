@@ -47,7 +47,7 @@ func validateSingleAttestationForBlockIzarNoSig(s abstract.BeaconState, single *
 	if data.Target.Epoch != data.Slot/cfg.SlotsPerEpoch {
 		return pq.XMSSVerifyItem{}, false
 	}
-	if data.Slot+cfg.MinAttestationInclusionDelay > s.Slot() {
+	if s.Slot() < cfg.MinAttestationInclusionDelay || data.Slot > s.Slot()-cfg.MinAttestationInclusionDelay {
 		return pq.XMSSVerifyItem{}, false
 	}
 	if data.CommitteeIndex >= 2 {
@@ -67,11 +67,11 @@ func validateSingleAttestationForBlockIzarNoSig(s abstract.BeaconState, single *
 	if single.CommitteeIndex >= s.CommitteeCount(data.Target.Epoch) {
 		return pq.XMSSVerifyItem{}, false
 	}
-	committee, err := s.GetBeaconCommitee(data.Slot, single.CommitteeIndex)
-	if err != nil || !slices.Contains(committee, uint32(single.AttesterIndex)) {
+	if single.AttesterIndex >= uint64(s.ValidatorLength()) || len(single.XMSSSignature) != clparams.XMSSSignatureSize {
 		return pq.XMSSVerifyItem{}, false
 	}
-	if int(single.AttesterIndex) >= s.ValidatorLength() || len(single.XMSSSignature) != clparams.XMSSSignatureSize {
+	committee, err := s.GetBeaconCommitee(data.Slot, single.CommitteeIndex)
+	if err != nil || !slices.Contains(committee, uint32(single.AttesterIndex)) {
 		return pq.XMSSVerifyItem{}, false
 	}
 	domain, err := s.GetDomain(cfg.DomainBeaconAttester, data.Target.Epoch)
@@ -138,7 +138,7 @@ func izarPriorityTier(s abstract.BeaconState, data *solid.AttestationData, prevE
 	return 3
 }
 
-func orderSingleAttestationsForBlockIzar(s abstract.BeaconState, singles []*solid.SingleAttestation) []*solid.SingleAttestation {
+func orderSingleAttestationsForBlockIzar(s abstract.BeaconState, singles []*solid.SingleAttestation) []izarSingleCandidate {
 	if len(singles) == 0 {
 		return nil
 	}
@@ -209,14 +209,10 @@ func orderSingleAttestationsForBlockIzar(s abstract.BeaconState, singles []*soli
 		return cmp.Compare(a.single.AttesterIndex, b.single.AttesterIndex)
 	})
 
-	ordered := make([]*solid.SingleAttestation, len(candidates))
-	for i := range candidates {
-		ordered[i] = candidates[i].single
-	}
-	return ordered
+	return candidates
 }
 
-func groupSingleAttestationsFromVerifiedIzar(s abstract.BeaconState, singles []*solid.SingleAttestation, signatureBudget uint64) [][]*solid.SingleAttestation {
+func groupSingleAttestationsFromVerifiedIzar(s abstract.BeaconState, candidates []izarSingleCandidate, signatureBudget uint64) [][]*solid.SingleAttestation {
 	cfg := s.BeaconConfig()
 	orbitByEpoch := make(map[uint64]map[uint64]struct{}, 2)
 	for _, epoch := range []uint64{state.PreviousEpoch(s), state.Epoch(s)} {
@@ -239,26 +235,23 @@ func groupSingleAttestationsFromVerifiedIzar(s abstract.BeaconState, singles []*
 	var groups [][]*solid.SingleAttestation
 	var sigCount, orbitSigCount uint64
 
-	for _, single := range singles {
+	for _, candidate := range candidates {
 		if sigCount == signatureBudget {
 			break
 		}
+		single := candidate.single
 		epoch := single.Data.Slot / cfg.SlotsPerEpoch
 		_, isOrbit := orbitByEpoch[epoch][single.AttesterIndex]
 		if isOrbit && orbitSigCount == cfg.MaxOrbitAttestationSignaturesPerBlock {
 			continue
 		}
-		dataRoot, err := single.Data.HashSSZ()
-		if err != nil {
-			continue
-		}
-		idx, exists := groupIndex[dataRoot]
+		idx, exists := groupIndex[candidate.dataRoot]
 		if !exists {
 			if uint64(len(groups)) == cfg.MaxAttestationsIzar {
 				continue
 			}
 			idx = len(groups)
-			groupIndex[dataRoot] = idx
+			groupIndex[candidate.dataRoot] = idx
 			groups = append(groups, nil)
 			groupAttesters = append(groupAttesters, make(map[uint64]struct{}))
 		}
@@ -420,6 +413,9 @@ func packAttesterSlashingsIzar(
 			continue
 		}
 		a1, a2 := slashing.Attestation_1, slashing.Attestation_2
+		if a1.Data == nil || a2.Data == nil {
+			continue
+		}
 		if a1.Version() < clparams.IzarVersion || a2.Version() < clparams.IzarVersion {
 			continue
 		}
