@@ -175,7 +175,7 @@ func streamHexBytes[S ~[]E, E ~[]byte](s *Stream, items S) {
 		buf = hexutil.AppendQuoted(buf, items[i])
 		switch {
 		case s.sink:
-			// A sink takes the array with the buffer, at the check a separate value gets, so the buffer stays pooled.
+			// A sink takes the array with the buffer, at the check a separate value gets.
 			s.stream.SetBuffer(buf)
 			flushIfFull(s)
 			buf = s.stream.Buffer()

@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -298,6 +299,31 @@ func (s *spoolService) Latch(n int, first bool, stream *jsonstream.Stream) error
 	}
 	if !first {
 		stream.WriteQuotedText(failingAppender{})
+	}
+	stream.WriteArrayEnd()
+	return nil
+}
+
+// LatchedValue answers with n copies of the payload as a result that writes itself, with a NaN before or
+// after them, which latches an encoding error.
+func (s *spoolService) LatchedValue(n int, first bool) withNaN { return withNaN{n, s.payload, first} }
+
+type withNaN struct {
+	n       int
+	payload []byte
+	first   bool
+}
+
+func (v withNaN) MarshalFastJSONTo(stream *jsonstream.Stream) error {
+	stream.WriteArrayStart()
+	if v.first {
+		stream.WriteFloat64(math.NaN())
+	}
+	for range v.n {
+		stream.WriteHex(v.payload)
+	}
+	if !v.first {
+		stream.WriteFloat64(math.NaN())
 	}
 	stream.WriteArrayEnd()
 	return nil
@@ -930,6 +956,8 @@ func TestServerSpoolLatchedError(t *testing.T) {
 				{"latch", "[2,false]"},
 				{"latch", "[64,false]"},
 				{"latch", "[64,true]"},
+				{"latchedValue", "[64,false]"},
+				{"latchedValue", "[64,true]"},
 				{"big", "[1]"},
 			} {
 				msg := spoolCall(i, req.method, req.params)

@@ -46,7 +46,7 @@ func spoolLimit() int64 {
 // are complete, so the connection is taken only to write them, as an answer built in memory is.
 type answerSpool struct {
 	dir   string       // "" keeps every answer in memory
-	limit int64        // spoolLimit when the server got its dir
+	limit int64        // spoolLimit when the server got its spool
 	left  atomic.Int64 // bytes its answers may still put on disk, from limit
 }
 
