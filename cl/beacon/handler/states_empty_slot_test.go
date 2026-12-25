@@ -414,8 +414,7 @@ func TestStateAtEmptySlotProposerLookahead(t *testing.T) {
 	require.Equal(t, clparams.FuluVersion, f.state.Version())
 	f.fcu.StateAtBlockRootVal[f.parentRoot] = f.parent
 
-	wantStrings, wantSSZ := expectedProposerLookaheadPayloads(f.state.GetProposerLookahead())
-	requireProposerLookaheadJSONAndSSZ(t, f.server, strconv.FormatUint(slot, 10), clparams.FuluVersion.String(), false, true, wantStrings, wantSSZ)
+	requireProposerLookaheadJSONAndSSZ(t, f.server, strconv.FormatUint(slot, 10), false, true, f.state.GetProposerLookahead())
 	testEmptySlotFullState(t, f)
 }
 
