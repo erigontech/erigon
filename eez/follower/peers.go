@@ -59,7 +59,7 @@ func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 	defer f.moving(HeadHistorySync)()
 	waiting, syncing := every{d: statusInterval}, every{d: statusInterval}
 	// The block the root's chain must keep: the local finalized block's
-	// parent for the first sync, the last root for later ones.
+	// parent for the first sync, the last root's parent for later ones.
 	var bound *types.Header
 	for {
 		c, err := l1.FinalizedCommitment(ctx, f.reader, f.l2.Registry, f.l2.RollupID)
@@ -121,10 +121,17 @@ func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 		if err := f.checkExtends(ctx, c.Root, bound); err != nil {
 			return 0, err
 		}
-		if err := f.chain.ForkChoice(ctx, c.Root, c.Root, c.Root); err != nil {
+		root, err := f.chain.HeaderByHash(ctx, c.Root)
+		if err != nil {
+			return 0, err
+		}
+		// A later batch resuming the root's settlement may rewrite the root's
+		// block, which the execution module can no longer do once it
+		// finalized that block: it drops the changesets below it.
+		if err := f.chain.ForkChoice(ctx, c.Root, c.Root, root.ParentHash); err != nil {
 			return 0, refused(err)
 		}
-		if bound, err = f.chain.HeaderByHash(ctx, c.Root); err != nil {
+		if bound, err = f.chain.HeaderByHash(ctx, root.ParentHash); err != nil {
 			return 0, err
 		}
 	}
@@ -219,8 +226,8 @@ func (f *Follower) lowerFinalized(ctx context.Context) (*types.Header, error) {
 
 // extend returns the callback of a sync from peers that must keep bound: it
 // stops a chain that leaves bound before executing any of it, and every
-// LoopBlockLimit inserted blocks executes them and finalizes the latest, an
-// ancestor of the root L1 finalized.
+// LoopBlockLimit inserted blocks executes them and finalizes the parent of
+// the latest, which may be the root L1 finalized.
 func (f *Follower) extend(bound *types.Header) func(context.Context, []*types.Block) error {
 	var started bool
 	var pending uint64
@@ -237,9 +244,8 @@ func (f *Follower) extend(bound *types.Header) func(context.Context, []*types.Bl
 			return nil
 		}
 		pending = 0
-		// Finalized with the head: the root L1 finalized descends from it.
-		last := blocks[len(blocks)-1].Hash()
-		return f.chain.ForkChoice(ctx, last, last, last)
+		last := blocks[len(blocks)-1]
+		return f.chain.ForkChoice(ctx, last.Hash(), last.Hash(), last.ParentHash())
 	}
 }
 
