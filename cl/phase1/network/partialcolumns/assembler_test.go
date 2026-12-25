@@ -587,22 +587,56 @@ func TestAssemblerDropsCellsAfterFailedCheck(t *testing.T) {
 }
 
 func TestAssemblerMakesRoomOnlyFromCopies(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const blobs = 21
+	const blobs = 21
+	setup := func(t *testing.T) *harness {
 		h := newHarness(t)
 		h.hold = make(chan struct{})
-		h.start(blobs, 1, 2, 3)
+		h.start(blobs, 1, 2, 3, 4)
 		h.send("first", testCell(1, 0))
 		synctest.Wait()
-		require.NoError(t, h.sendColumns("large", []uint64{3, 2, 1}, blobs, testCell))
-		h.send("b", testCells(1, blobs)...)
-		h.setBudget(blobs + 5)
-		h.send("c", testCells(1, blobs)...)
-		require.Equal(t, blobs+5, h.blocks[testRoot].queuedCopies)
-		for _, column := range h.blocks[testRoot].columns {
-			require.NotContains(t, column.copies, 0)
+		return h
+	}
+	requireQueued := func(h *harness, copies int) {
+		h.t.Helper()
+		require.Equal(h.t, copies, h.blocks[testRoot].queuedCopies)
+		for _, column := range []uint64{1, 2, 3} {
+			require.NotContains(h.t, h.blocks[testRoot].columns[column].copies, 0, "the only copy of a cell was dropped")
 		}
 		close(h.hold)
+	}
+
+	t.Run("the largest source has no copies", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := setup(t)
+			require.NoError(t, h.sendColumns("large", []uint64{3, 2}, blobs, testCell))
+			h.send("a", testCells(1, blobs)...)
+			h.send("b", testCells(1, blobs)...)
+			h.setBudget(blobs)
+			h.send("c", testCells(1, 5)...)
+			requireQueued(h, blobs)
+		})
+	})
+	t.Run("the largest source has some copies", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := setup(t)
+			require.NoError(t, h.sendColumns("large", []uint64{3, 2, 1}, blobs, testCell))
+			h.send("b", testCells(1, blobs)...)
+			h.setBudget(blobs + 5)
+			h.send("c", testCells(1, blobs)...)
+			requireQueued(h, blobs+5)
+		})
+	})
+	t.Run("the message has no new cells", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := setup(t)
+			require.NoError(t, h.sendColumns("large", []uint64{3, 2, 1}, blobs, testCell))
+			h.send("b", testCells(1, blobs)...)
+			h.send("c", testCell(1, 0))
+			h.setBudget(blobs + 1)
+			h.send("c", slices.Concat(testCells(1, 1), testCells(9, blobs))...)
+			h.send("d", testCells(4, blobs)...)
+			requireQueued(h, blobs+1)
+		})
 	})
 }
 

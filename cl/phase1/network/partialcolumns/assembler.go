@@ -20,6 +20,7 @@ package partialcolumns
 import (
 	"context"
 	"errors"
+	"maps"
 	"runtime"
 	"slices"
 	"sync"
@@ -247,33 +248,40 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		return errInvalidCell
 	}
 
-	// A copy from another source is queued as well: the first copy can be lost with an invalid cell of its source, and
-	// a peer does not send a cell again. To bound the memory, there are at most as many copies as the budget has cells
-	// left. The first copy of a cell always has room.
-	b.makeRoom(s, len(cells))
-	full := false
-	queued := cells[:0]
-	for _, cell := range cells {
+	copies := 0
+	cells = slices.DeleteFunc(cells, func(cell das.PartialCell) bool {
 		c := b.columns[cell.Column]
 		key := cellKey{column: cell.Column, blob: cell.Blob}
 		if _, ok := s.queued[key]; ok || c == nil || c.cells[cell.Blob] != nil {
-			continue
+			return true
 		}
+		s.queued[key] = struct{}{}
+		if c.copies[cell.Blob] > 0 {
+			copies++
+		}
+		return false
+	})
+	// A copy from another source is queued as well: the first copy can be lost with an invalid cell of its source, and
+	// a peer does not send a cell again. To bound the memory, there are at most as many copies as the budget has cells
+	// left. The first copy of a cell always has room.
+	b.makeRoom(s, copies)
+	full := false
+	cells = slices.DeleteFunc(cells, func(cell das.PartialCell) bool {
+		c := b.columns[cell.Column]
 		if c.copies[cell.Blob] > 0 {
 			if b.queuedCopies >= b.budget {
+				delete(s.queued, cellKey{column: cell.Column, blob: cell.Blob})
 				full = true
-				continue
+				return true
 			}
 			b.queuedCopies++
 		}
 		c.copies[cell.Blob]++
-		s.queued[key] = struct{}{}
-		queued = append(queued, cell)
-	}
-	clear(cells[len(queued):])
-	if len(queued) > 0 {
+		return false
+	})
+	if len(cells) > 0 {
 		b.sources[from] = s
-		b.queue = append(b.queue, &message{source: from, cells: queued})
+		b.queue = append(b.queue, &message{source: from, cells: cells})
 		if !b.verifying {
 			b.verifying = true
 			go a.verifyQueue(b)
@@ -285,30 +293,35 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	return nil
 }
 
-// makeRoom drops queued copies of the largest sources until n more copies of s fit, but leaves them at least as many
-// cells as s will have. So a few sources that send many cells cannot keep out the others.
+// makeRoom drops queued copies until n more of s fit. It takes them from the sources with the most queued cells first,
+// but leaves each source at least as many as s has. So a few sources that send many cells cannot keep out the others.
 func (b *block) makeRoom(s *source, n int) {
-	for b.queuedCopies+n > b.budget {
-		var largest string
-		surplus := 0
-		for from, other := range b.sources {
-			if d := len(other.queued) - len(s.queued) - n; d > surplus {
-				largest, surplus = from, d
-			}
-		}
-		before := b.queuedCopies
-		drop := min(surplus, b.queuedCopies+n-b.budget)
-		b.filterQueue(func(from string, cell das.PartialCell) (keep bool) {
-			if drop == 0 || from != largest || b.columns[cell.Column].copies[cell.Blob] == 1 {
-				return true
-			}
-			drop--
-			return false
-		})
-		if b.queuedCopies == before {
+	need := b.queuedCopies + n - b.budget
+	if need <= 0 {
+		return
+	}
+	largestFirst := slices.SortedFunc(maps.Keys(b.sources), func(x, y string) int {
+		return len(b.sources[y].queued) - len(b.sources[x].queued)
+	})
+	for _, from := range largestFirst {
+		drop := min(need, len(b.sources[from].queued)-len(s.queued))
+		if drop <= 0 {
 			return
 		}
+		need -= b.dropCopies(from, drop)
 	}
+}
+
+// dropCopies drops up to n cells of the source of which another copy is queued. It returns how many it dropped.
+func (b *block) dropCopies(from string, n int) (dropped int) {
+	b.filterQueue(func(source string, cell das.PartialCell) (keep bool) {
+		if source != from || dropped == n || b.columns[cell.Column].copies[cell.Blob] == 1 {
+			return true
+		}
+		dropped++
+		return false
+	})
+	return dropped
 }
 
 // rejectSource drops the queued cells of the source. The block takes no more cells from it.
