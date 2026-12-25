@@ -297,9 +297,7 @@ func verifyPQSignatures(s abstract.BeaconState, body cltypes.GenericBeaconBody) 
 			return err
 		}
 	}
-	return solid.RangeErr[*cltypes.ProposerSlashing](body.GetProposerSlashings(), func(_ int, slashing *cltypes.ProposerSlashing, _ int) error {
-		return VerifyPQProposerSlashingSignatures(s, slashing)
-	})
+	return forEachProcess(s, body.GetProposerSlashings(), VerifyPQProposerSlashingSignatures)
 }
 
 func VerifyPQBidSignature(s abstract.BeaconState, signedBid *cltypes.SignedExecutionPayloadBid) error {
