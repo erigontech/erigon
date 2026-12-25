@@ -134,17 +134,12 @@ func TestRetireBlobSnapshotsBelowBacksOffAfterAFailedOpen(t *testing.T) {
 		t.Cleanup(sn.Close)
 		a := NewAntiquary(t.Context(), nil, nil, nil, &cfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, nil)
 
-		failedPasses := 0
-		for range 40 {
-			if err := a.RetireBlobSnapshotsBelow(snaptype.CaplinMergeLimit); err != nil {
-				failedPasses++
-			}
-			time.Sleep(12 * time.Second)
-		}
-		require.Equal(t, 1, failedPasses)
+		require.Error(t, a.RetireBlobSnapshotsBelow(snaptype.CaplinMergeLimit))
+		time.Sleep(blobSnapshotsOpenRetryInterval - time.Second)
+		require.NoError(t, a.RetireBlobSnapshotsBelow(snaptype.CaplinMergeLimit))
 
 		require.NoError(t, os.WriteFile(first, valid, 0o644))
-		time.Sleep(10 * time.Minute)
+		time.Sleep(time.Second)
 		require.NoError(t, a.RetireBlobSnapshotsBelow(snaptype.CaplinMergeLimit))
 		require.NoFileExists(t, first)
 	})
@@ -162,21 +157,16 @@ func TestRetireBlobSnapshotsBelowBacksOffAfterAPanickingOpen(t *testing.T) {
 		t.Cleanup(sn.Close)
 		a := NewAntiquary(t.Context(), nil, nil, nil, &cfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, nil)
 
-		panickedPasses := 0
-		pass := func() {
-			defer func() {
-				if p := recover(); p != nil {
-					require.Contains(t, p, name)
-					panickedPasses++
-				}
-			}()
+		pass := func() (panicked any) {
+			defer func() { panicked = recover() }()
 			require.NoError(t, a.RetireBlobSnapshotsBelow(snaptype.CaplinMergeLimit))
+			return nil
 		}
-		for range 40 {
-			pass()
-			time.Sleep(12 * time.Second)
-		}
-		require.Equal(t, 1, panickedPasses)
+		require.Contains(t, pass(), name)
+		time.Sleep(blobSnapshotsOpenRetryInterval - time.Second)
+		require.Nil(t, pass())
+		time.Sleep(time.Second)
+		require.Contains(t, pass(), name)
 	})
 }
 
