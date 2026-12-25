@@ -2481,6 +2481,10 @@ func (g *getFinalizedExecutionHashForkGraph) GetPreviousParticipationIndicies(ui
 	panic("not used")
 }
 
+func (g *getFinalizedExecutionHashForkGraph) HasBeaconStateOnDisk(common.Hash) bool {
+	panic("not used")
+}
+
 func (g *getFinalizedExecutionHashForkGraph) DumpBeaconStateOnDisk(common.Hash, *state.CachingBeaconState, bool) error {
 	panic("not used")
 }
