@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -29,9 +28,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
-	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
 
@@ -132,10 +130,6 @@ func TestPeerFilterKeepsEachValueOnce(t *testing.T) {
 }
 
 func TestNodePeersResponseCountsListedPeers(t *testing.T) {
-	_, _, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-	server := httptest.NewServer(h.mux)
-	defer server.Close()
-
 	for _, test := range []struct {
 		name  string
 		query string
@@ -148,16 +142,15 @@ func TestNodePeersResponseCountsListedPeers(t *testing.T) {
 		{name: "no peers"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			h.sentinel = peersSentinelClient{peers: test.peers}
-			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/eth/v1/node/peers"+test.query, http.NoBody)
-			require.NoError(t, err)
-			response, err := server.Client().Do(request)
-			require.NoError(t, err)
-			defer response.Body.Close()
-			require.Equal(t, http.StatusOK, response.StatusCode)
+			h := &ApiHandler{
+				sentinel:  peersSentinelClient{peers: test.peers},
+				routerCfg: &beacon_router_configuration.RouterConfiguration{Node: true},
+			}
+			h.init()
+			response := get(t, h, "/eth/v1/node/peers"+test.query)
+			require.Equal(t, http.StatusOK, response.Code)
 
-			raw, err := io.ReadAll(response.Body)
-			require.NoError(t, err)
+			raw := response.Body.Bytes()
 			var body map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(raw, &body))
 			require.Contains(t, body, "meta", "body: %s", raw)
