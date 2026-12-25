@@ -157,7 +157,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	// We need:
 	// - sync committee of the block
 	// - total active balance of the block
-	isFinalized := blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()
+	isFinalized := isCanonical && blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()
 	var (
 		syncCommittee      *solid.SyncCommittee
 		totalActiveBalance uint64

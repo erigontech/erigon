@@ -28,8 +28,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -183,6 +185,39 @@ func TestPostSyncCommitteeRewardsMissingExecutionBody(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
 	require.Equal(t, `{"data":[{"validator_index":"1","reward":"-698"},{"validator_index":"4","reward":"-698"}],"execution_optimistic":false,"finalized":true}`+"\n", got.Body.String())
+}
+
+type activeBalanceStore struct {
+	forkchoice.ForkChoiceStorage
+}
+
+func (activeBalanceStore) TotalActiveBalance(common.Hash) (uint64, bool) {
+	return 256 * clparams.MainnetBeaconConfig.MaxEffectiveBalance, true
+}
+
+func TestPostSyncCommitteeRewardsImportedBlock(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root] = block
+	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header
+	fcu.FinalizedSlotVal = block.Block.Slot
+	fcu.GetSyncCommitteesVal[handler.beaconChainCfg.SyncCommitteePeriod(block.Block.Slot)] = [2]*solid.SyncCommittee{postState.CurrentSyncCommittee(), postState.NextSyncCommittee()}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHeaderSlot(tx, root, block.Block.Slot)
+	}))
+	handler.forkchoiceStore = activeBalanceStore{fcu}
+
+	path := "/eth/v1/beacon/rewards/sync_committee/" + common.Hash(root).Hex()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["1"]`))
+	got := httptest.NewRecorder()
+	handler.ServeHTTP(got, req)
+
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+	require.Contains(t, got.Body.String(), `"validator_index":"1"`)
+	require.Contains(t, got.Body.String(), `"finalized":false`)
 }
 
 func TestPostSyncCommitteeRewards(t *testing.T) {
