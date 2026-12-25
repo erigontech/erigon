@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -109,6 +110,108 @@ func TestPostAttestationRewardsRejectsMaxEpoch(t *testing.T) {
 	handler.mux.ServeHTTP(recorder, request)
 	require.Equal(t, http.StatusNotFound, recorder.Code)
 	require.Contains(t, recorder.Body.String(), "epoch is in the future")
+}
+
+func requireAttestationRewardsFinalized(t *testing.T, recorder *httptest.ResponseRecorder, want bool) {
+	t.Helper()
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var response struct {
+		Finalized *bool `json:"finalized"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.NotNil(t, response.Finalized)
+	require.Equal(t, want, *response.Finalized)
+}
+
+func TestPostAttestationRewardsFinalized(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	lastSlot := blocks[len(blocks)-1].Block.Slot
+	roots := make(map[uint64]common.Hash, len(blocks))
+	for _, block := range blocks {
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		fcu.HeadVal = root
+		fcu.StateAtBlockRootVal[root] = postState
+		roots[block.Block.Slot] = root
+	}
+	fcu.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
+		if slot > lastSlot {
+			return forkchoice.ForkChoiceNode{Root: root}
+		}
+		for roots[slot] == (common.Hash{}) {
+			slot--
+		}
+		return forkchoice.ForkChoiceNode{Root: roots[slot]}
+	}
+	setFinalized := func(slot uint64, root common.Hash) {
+		fcu.FinalizedSlotVal = slot
+		fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: slot / handler.beaconChainCfg.SlotsPerEpoch, Root: root}
+	}
+	writeFinalizedCheckpoint(t, db, handler.beaconChainCfg, 160, 192, 1)
+
+	recentSlot, historicalSlot := uint64(64), uint64(160)
+	for _, path := range []struct {
+		name                string
+		lowestAvailableSlot *uint64
+	}{
+		{name: "recent", lowestAvailableSlot: &recentSlot},
+		{name: "historical", lowestAvailableSlot: &historicalSlot},
+	} {
+		for _, tc := range []struct {
+			epoch         uint64
+			headSlot      uint64
+			finalizedSlot uint64
+			finalizedRoot common.Hash
+			want          bool
+		}{
+			{epoch: 4, headSlot: 160, finalizedSlot: 64, want: false},
+			{epoch: 4, headSlot: 160, finalizedSlot: 160, want: false},
+			{epoch: 4, headSlot: 160, finalizedSlot: 160, finalizedRoot: fcu.HeadVal, want: false},
+			{epoch: 4, headSlot: 160, finalizedSlot: 192, finalizedRoot: common.Hash{1}, want: false},
+			{epoch: 4, headSlot: 160, finalizedSlot: 192, finalizedRoot: fcu.HeadVal, want: true},
+			{epoch: 3, headSlot: 160, finalizedSlot: 128, want: false},
+			{epoch: 3, headSlot: 160, finalizedSlot: 160, want: true},
+			{epoch: 3, headSlot: 159, finalizedSlot: 160, finalizedRoot: common.Hash{1}, want: true},
+			{epoch: 2, headSlot: 160, finalizedSlot: 160, want: true},
+		} {
+			t.Run(fmt.Sprintf("%s epoch %d head slot %d finalized slot %d head finalized %t", path.name, tc.epoch, tc.headSlot, tc.finalizedSlot, tc.finalizedRoot == fcu.HeadVal), func(t *testing.T) {
+				fcu.LowestAvailableSlotVal = path.lowestAvailableSlot
+				fcu.HeadSlotVal = tc.headSlot
+				setFinalized(tc.finalizedSlot, tc.finalizedRoot)
+				requireAttestationRewardsFinalized(t, postAttestationRewards(t, handler, tc.epoch), tc.want)
+			})
+		}
+	}
+
+	t.Run("canonical rows behind the head", func(t *testing.T) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.TruncateCanonicalChain(tx, 141)
+		}))
+		fcu.LowestAvailableSlotVal = &recentSlot
+		fcu.HeadSlotVal = lastSlot
+		setFinalized(160, fcu.HeadVal)
+		requireAttestationRewardsFinalized(t, postAttestationRewards(t, handler, 3), false)
+	})
+}
+
+func TestPostAttestationRewardsFinalizedPhase0(t *testing.T) {
+	_, _, postState := tests.GetPhase0Random()
+	finalized := postState.FinalizedCheckpoint().Epoch
+	startSlot := postState.BeaconConfig().RoundSlotToEpoch(postState.Slot())
+	endSlot := startSlot + postState.BeaconConfig().SlotsPerEpoch
+
+	for _, tc := range []struct {
+		finalizedSlot uint64
+		want          bool
+	}{
+		{finalizedSlot: startSlot, want: false},
+		{finalizedSlot: endSlot, want: true},
+	} {
+		t.Run(fmt.Sprintf("finalized slot %d", tc.finalizedSlot), func(t *testing.T) {
+			recorder := postAntiquatedAttestationRewards(t, clparams.Phase0Version, finalized, finalized, tc.finalizedSlot)
+			requireAttestationRewardsFinalized(t, recorder, tc.want)
+		})
+	}
 }
 
 func TestGetBlockRewards(t *testing.T) {

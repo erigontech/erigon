@@ -1037,6 +1037,11 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 	// It is also [IGNORE] if the parent is invalid for another reason than its state transition.
 	if b.forkchoiceStore.IsBlockInvalid(msg.Block.ParentRoot) {
 		if _, stored := b.forkchoiceStore.GetHeader(msg.Block.ParentRoot); !stored {
+			failedTransition := b.forkchoiceStore.FailedStateTransition(msg.Block.ParentRoot)
+			payloadProcessed := b.forkchoiceStore.IsPayloadProcessed(msg.Block.ParentRoot)
+			if !failedTransition && !payloadProcessed {
+				return fmt.Errorf("%w: parent %v was not validated", ErrIgnore, msg.Block.ParentRoot)
+			}
 			if blockVersion == clparams.BellatrixVersion {
 				enabled, err := b.isExecutionEnabledAtJustified(msg.Block.Body.ExecutionPayload)
 				if err != nil {
@@ -1046,8 +1051,7 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 					return fmt.Errorf("parent %v failed validation and execution is not enabled", msg.Block.ParentRoot)
 				}
 			}
-			if !b.forkchoiceStore.FailedStateTransition(msg.Block.ParentRoot) ||
-				(preGloas && blockVersion >= clparams.BellatrixVersion && b.forkchoiceStore.IsPayloadProcessed(msg.Block.ParentRoot)) {
+			if !failedTransition || (preGloas && blockVersion >= clparams.BellatrixVersion && payloadProcessed) {
 				return fmt.Errorf("%w: parent %v failed validation", ErrIgnore, msg.Block.ParentRoot)
 			}
 			return fmt.Errorf("parent %v failed validation", msg.Block.ParentRoot)
