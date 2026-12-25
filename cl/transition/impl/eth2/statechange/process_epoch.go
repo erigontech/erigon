@@ -54,6 +54,9 @@ func GetUnslashedIndiciesSetForIndices(cfg *clparams.BeaconChainConfig, activeIn
 
 	for _, idx := range activeIndices {
 		validatorIndex := int(idx)
+		if validatorIndex < 0 || validatorIndex >= validatorSet.Length() {
+			continue
+		}
 		if validatorSet.Get(validatorIndex).Slashed() {
 			continue
 		}

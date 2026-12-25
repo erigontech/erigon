@@ -27,7 +27,6 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
 	"github.com/erigontech/erigon/cl/transition"
-	"github.com/erigontech/erigon/cl/transition/machine"
 )
 
 var SanitySlots = spectest.HandlerFunc(func(t *testing.T, root fs.FS, c spectest.TestCase) (err error) {
@@ -86,11 +85,11 @@ var SanityBlocks = spectest.HandlerFunc(func(t *testing.T, root fs.FS, c spectes
 	for _, block = range blocks {
 		checkPrevious()
 		checkPrevious = freezeSibling(t, testState)
+		impl := c.Machine
 		if meta.BlsSetting == 2 {
-			err = machine.TransitionStateForReplay(transition.DefaultMachine, testState, block)
-		} else {
-			err = transitionStateWithPrecomputedCheck(t, c.Machine, testState, block)
+			impl = transition.DefaultMachine
 		}
+		err = transitionStateWithPrecomputedCheck(t, impl, testState, block)
 		if err != nil {
 			break
 		}

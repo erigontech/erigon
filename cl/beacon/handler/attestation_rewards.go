@@ -305,7 +305,7 @@ func (a *ApiHandler) computeAttestationsRewardsForIzar(
 	activeIndices := make([]uint32, 0, len(prevSet.core)+len(prevSet.orbit))
 	for _, idx := range prevSet.core {
 		inAttesting[idx] = struct{}{}
-		if int(idx) < validatorSet.Length() {
+		if idx < uint64(validatorSet.Length()) {
 			activeIndices = append(activeIndices, uint32(idx))
 		}
 	}
@@ -313,7 +313,7 @@ func (a *ApiHandler) computeAttestationsRewardsForIzar(
 	for _, idx := range prevSet.orbit {
 		inAttesting[idx] = struct{}{}
 		inOrbit[idx] = struct{}{}
-		if int(idx) < validatorSet.Length() {
+		if idx < uint64(validatorSet.Length()) {
 			activeIndices = append(activeIndices, uint32(idx))
 		}
 	}
@@ -324,7 +324,7 @@ func (a *ApiHandler) computeAttestationsRewardsForIzar(
 	previousAttestingBalance := uint64(0)
 	flagsTotalBalances := make([]uint64, len(weights))
 	for idx := range inAttesting {
-		if int(idx) >= validatorSet.Length() {
+		if idx >= uint64(validatorSet.Length()) {
 			continue
 		}
 		eb := validatorSet.Get(int(idx)).EffectiveBalance()
