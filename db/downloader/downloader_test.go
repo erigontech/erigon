@@ -36,6 +36,7 @@ import (
 	"time"
 
 	g "github.com/anacrolix/generics"
+	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2278,13 +2279,10 @@ func TestDownloadKeepsLocalDataAfterRefusedOpenSucceedsLater(t *testing.T) {
 	require.Equal(t, "good local file", string(got))
 }
 
-type markerOnLog struct {
-	t       *testing.T
-	snapDir string
-}
+type onLogWrite func()
 
-func (m markerOnLog) Write(p []byte) (int, error) {
-	writeMarker(m.t, m.snapDir)
+func (f onLogWrite) Write(p []byte) (int, error) {
+	f()
 	return len(p), nil
 }
 
@@ -2294,7 +2292,7 @@ func TestDiskScanDropsRegisteredTorrentWhenMarkerAppearsDuringScan(t *testing.T)
 	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), privateSegmentName))
 	require.Equal(t, []string{privateSegmentName}, registeredNames(test.downloader))
 	require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, "0.torrent"), []byte("malformed"), 0o600))
-	test.downloader.logger.SetHandler(log.LvlFilterHandler(log.LvlWarn, log.StreamHandler(markerOnLog{t, test.dirs.Snap}, log.LogfmtFormat())))
+	test.downloader.logger.SetHandler(log.LvlFilterHandler(log.LvlWarn, log.StreamHandler(onLogWrite(func() { writeMarker(t, test.dirs.Snap) }), log.LogfmtFormat())))
 	marker := filepath.Join(test.dirs.Snap, snaptype.PrivateMarkerName)
 	require.NoFileExists(t, marker)
 
@@ -2330,6 +2328,99 @@ func TestDownloadDropsRenamedTorrentRegisteredBeforeMarker(t *testing.T) {
 
 	require.Empty(t, registeredNames(test.downloader))
 	require.FileExists(t, segment)
+}
+
+func TestDiskScanDropsRenamedPrivateTorrentWithChangedSize(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%t", marked), func(t *testing.T) {
+			test := newDownloaderTest(t)
+			segment := writeSegment(t, test, false)
+			renamedSegmentTorrent(t, test, segment, test.dirs.Snap)
+			_, err := test.downloader.AddTorrentsFromDisk(t.Context())
+			require.NoError(t, err)
+			require.Len(t, registeredNames(test.downloader), 1)
+			registered := test.downloader.torrentClient.Torrents()[0]
+			require.Eventually(t, registered.Seeding, 10*time.Second, 10*time.Millisecond)
+
+			if marked {
+				writeMarker(t, test.dirs.Snap)
+			}
+			require.NoError(t, os.WriteFile(segment, []byte("private data of another size"), 0o600))
+			_, err = test.downloader.AddTorrentsFromDisk(t.Context())
+			require.NoError(t, err)
+
+			if marked {
+				require.False(t, registered.Seeding(), "the torrent still seeds the private segment")
+				require.Empty(t, registeredNames(test.downloader))
+			} else {
+				require.Len(t, registeredNames(test.downloader), 1)
+			}
+			require.FileExists(t, segment)
+		})
+	}
+}
+
+func requireOneSeeding(t *testing.T, d *Downloader) *torrent.Torrent {
+	t.Helper()
+	require.Len(t, d.torrentClient.Torrents(), 1)
+	tor := d.torrentClient.Torrents()[0]
+	require.Eventually(t, tor.Seeding, 10*time.Second, 10*time.Millisecond)
+	return tor
+}
+
+func TestDiskScanDropsPrivateTorrentWithoutMetainfoFile(t *testing.T) {
+	test := newDownloaderTest(t)
+	segment := writeSegment(t, test, false)
+	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), privateSegmentName))
+	registered := requireOneSeeding(t, test.downloader)
+	writeMarker(t, test.dirs.Snap)
+	require.NoError(t, dir.RemoveFile(segment+".torrent"))
+
+	_, err := test.downloader.AddTorrentsFromDisk(t.Context())
+
+	require.NoError(t, err)
+	require.False(t, registered.Seeding(), "the torrent still seeds the private segment")
+	require.Empty(t, registeredNames(test.downloader))
+	require.FileExists(t, segment)
+}
+
+func TestDiskScanKeepsPublicTorrentWhoseMetainfoFileNamesPrivateData(t *testing.T) {
+	const name = "v1.1-000000-000100-headers.seg"
+	test := newDownloaderTest(t)
+	segment := writeSegment(t, test, false)
+	renamedSegmentTorrent(t, test, segment, test.dirs.Snap)
+	require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, name), []byte("published!"), 0o600))
+	require.NoError(t, test.downloader.AddNewSeedableFile(t.Context(), name))
+	registered := requireOneSeeding(t, test.downloader)
+	require.NoError(t, os.Rename(filepath.Join(test.dirs.Snap, "backup.torrent"), filepath.Join(test.dirs.Snap, name+".torrent")))
+	writeMarker(t, test.dirs.Snap)
+	require.NoError(t, os.WriteFile(segment, []byte("private data of another size"), 0o600))
+
+	_, err := test.downloader.AddTorrentsFromDisk(t.Context())
+
+	require.NoError(t, err)
+	require.True(t, registered.Seeding(), "the healthy public torrent stopped seeding")
+	require.Equal(t, []string{name}, registeredNames(test.downloader))
+}
+
+func TestDiskScanCountsIncompleteTorrentWhenMarkerTurnsBad(t *testing.T) {
+	const name = "v1.1-000000-000100-headers.seg"
+	test := newDownloaderTest(t)
+	data := filepath.Join(test.dirs.Snap, name)
+	require.NoError(t, os.WriteFile(data, []byte("published!"), 0o600))
+	_, err := BuildTorrentIfNeed(t.Context(), name, test.dirs.Snap, test.downloader.torrentFS)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(data, []byte("short"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(test.dirs.Snap, "0.torrent"), []byte("malformed"), 0o600))
+	marker := filepath.Join(test.dirs.Snap, snaptype.PrivateMarkerName)
+	test.downloader.logger.SetHandler(log.LvlFilterHandler(log.LvlWarn, log.StreamHandler(onLogWrite(func() {
+		require.NoError(t, os.WriteFile(marker, nil, 0o600))
+	}), log.LogfmtFormat())))
+
+	incomplete, err := test.downloader.AddTorrentsFromDisk(t.Context())
+
+	require.Equal(t, 1, incomplete)
+	require.ErrorContains(t, err, marker)
 }
 
 func TestWebseedMetainfoDoesNotOpenPrivateData(t *testing.T) {
