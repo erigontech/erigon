@@ -187,10 +187,10 @@ type (
 	// after the access charge succeeds.
 	AccountReadHook = func(addr accounts.Address)
 
-	// StorageReadHook runs when protocol code reads a storage slot, or writes
-	// it, without executing SLOAD or SSTORE. It runs after the charge for the
+	// StorageAccessHook runs when protocol code reads or writes a storage slot
+	// without executing SLOAD or SSTORE. It runs after the charge for the
 	// access succeeds and before a write changes the slot.
-	StorageReadHook = func(addr accounts.Address, slot accounts.StorageKey)
+	StorageAccessHook = func(addr accounts.Address, slot accounts.StorageKey)
 
 	// BalanceChangeHook is called when the balance of an account changes.
 	BalanceChangeHook = func(addr accounts.Address, prev, new uint256.Int, reason BalanceChangeReason)
@@ -242,7 +242,7 @@ type Hooks struct {
 	// State events
 	OnAccountAccess AccountAccessHook
 	OnAccountRead   AccountReadHook
-	OnStorageRead   StorageReadHook
+	OnStorageAccess StorageAccessHook
 	OnBalanceChange BalanceChangeHook
 	OnNonceChange   NonceChangeHook
 	OnNonceChangeV2 NonceChangeHookV2

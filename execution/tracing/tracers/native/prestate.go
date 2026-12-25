@@ -157,7 +157,7 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage) (*tracers.Trac
 			OnEnterV2:           t.OnEnterV2,
 			OnExitV2:            t.OnExitV2,
 			OnAccountRead:       t.OnAccountRead,
-			OnStorageRead:       t.OnStorageRead,
+			OnStorageAccess:     t.OnStorageAccess,
 		},
 		GetResult:         t.GetResult,
 		MarshalFastJSONTo: t.MarshalFastJSONTo,
@@ -250,7 +250,7 @@ func (t *prestateTracer) OnAccountRead(addr accounts.Address) {
 	}
 }
 
-func (t *prestateTracer) OnStorageRead(addr accounts.Address, slot accounts.StorageKey) {
+func (t *prestateTracer) OnStorageAccess(addr accounts.Address, slot accounts.StorageKey) {
 	if !t.interrupt.Load() {
 		t.lookupAccount(addr)
 		t.lookupStorage(addr, slot.Value())

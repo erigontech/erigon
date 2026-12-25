@@ -305,6 +305,26 @@ func (evm *EVM) proveFrameAccountKey(account accounts.Address, keyed bool, gas *
 	return nil
 }
 
+// Protocol code that touches storage without executing SLOAD or SSTORE uses
+// nativeStorageRead and nativeStorageWrite, so that tracers see the access.
+// The caller charges for the access first.
+
+func (evm *EVM) nativeStorageRead(account accounts.Address, slot accounts.StorageKey) (uint256.Int, error) {
+	evm.traceStorageAccess(account, slot)
+	return evm.intraBlockState.GetState(account, slot)
+}
+
+func (evm *EVM) nativeStorageWrite(account accounts.Address, slot accounts.StorageKey, value uint256.Int) error {
+	evm.traceStorageAccess(account, slot)
+	return evm.intraBlockState.SetState(account, slot, value)
+}
+
+func (evm *EVM) traceStorageAccess(account accounts.Address, slot accounts.StorageKey) {
+	if tracer := evm.config.Tracer; tracer != nil && tracer.OnStorageAccess != nil {
+		tracer.OnStorageAccess(account, slot)
+	}
+}
+
 func (evm *EVM) frameSload(account accounts.Address, slot accounts.StorageKey, gas *uint64) (uint256.Int, error) {
 	ts := evm.intraBlockState
 	cost := params.WarmStorageReadCostEIP2929
