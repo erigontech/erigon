@@ -34,10 +34,7 @@ func (b *CachingBeaconState) UpgradeToIzar() error {
 	cfg := b.BeaconConfig()
 
 	legacyPubkeys := b.legacyValidatorPubkeys()
-	validators, err := b.computeIzarValidators(b.selfPQRegistrations(), legacyPubkeys)
-	if err != nil {
-		return fmt.Errorf("UpgradeToIzar: %w", err)
-	}
+	validators := b.computeIzarValidators(b.selfPQRegistrations(), legacyPubkeys)
 	if err := b.processIzarConsolidations(validators, legacyPubkeys); err != nil {
 		return fmt.Errorf("UpgradeToIzar: %w", err)
 	}
@@ -108,17 +105,13 @@ func (b *CachingBeaconState) selfPQRegistrations() map[uint64]*solid.ValidatorPQ
 }
 
 // upgradeSweepThreshold is get_upgrade_sweep_threshold.
-func (b *CachingBeaconState) upgradeSweepThreshold(registration *solid.ValidatorPQRegistration) (uint64, error) {
+func (b *CachingBeaconState) upgradeSweepThreshold(registration *solid.ValidatorPQRegistration, validator solid.ValidatorView) uint64 {
 	cfg := b.BeaconConfig()
-	validator, err := b.ValidatorForValidatorIndex(int(registration.ValidatorIndex))
-	if err != nil {
-		return 0, err
-	}
 	sweepThreshold := uint64(registration.SweepThreshold) * cfg.EffectiveBalanceIncrement
 	if sweepThreshold < cfg.MinActivationBalance || sweepThreshold > cfg.MaxEffectiveBalanceIzar {
 		sweepThreshold = getMaxEffectiveBalanceElectra(validator, cfg)
 	}
-	return max(sweepThreshold, validator.EffectiveBalance()), nil
+	return max(sweepThreshold, validator.EffectiveBalance())
 }
 
 func (b *CachingBeaconState) processIzarConsolidations(validators []solid.Validator, legacyPubkeys []common.Bytes40) error {
@@ -157,16 +150,9 @@ func (b *CachingBeaconState) processIzarConsolidations(validators []solid.Valida
 
 	for _, consolidation := range consolidations {
 		sourceIndex, targetIndex := consolidation[0], consolidation[1]
-		source, err := b.ValidatorForValidatorIndex(int(sourceIndex))
-		if err != nil {
-			return err
-		}
-		target, err := b.ValidatorForValidatorIndex(int(targetIndex))
-		if err != nil {
-			return err
-		}
+		source, target := validators[sourceIndex], validators[targetIndex]
 		if source.ActivationEpoch() > epoch || source.Slashed() || target.ExitEpoch() != cfg.FarFutureEpoch ||
-			validators[targetIndex].XMSSPublicKey() == legacyPubkeys[targetIndex] {
+			target.XMSSPublicKey() == legacyPubkeys[targetIndex] {
 			continue
 		}
 		targetBalance, err := b.ValidatorBalance(int(targetIndex))
@@ -177,7 +163,7 @@ func (b *CachingBeaconState) processIzarConsolidations(validators []solid.Valida
 		if err != nil {
 			return err
 		}
-		sweepThreshold := validators[targetIndex].MaxEffectiveBalance()
+		sweepThreshold := target.MaxEffectiveBalance()
 		amount := min(sweepThreshold-min(sweepThreshold, targetBalance), sourceBalance-min(sourceBalance, lockedBalances[sourceIndex]))
 		if err := DecreaseBalance(b, sourceIndex, amount); err != nil {
 			return err
@@ -189,7 +175,7 @@ func (b *CachingBeaconState) processIzarConsolidations(validators []solid.Valida
 	return nil
 }
 
-func (b *CachingBeaconState) computeIzarValidators(registered map[uint64]*solid.ValidatorPQRegistration, legacyPubkeys []common.Bytes40) ([]solid.Validator, error) {
+func (b *CachingBeaconState) computeIzarValidators(registered map[uint64]*solid.ValidatorPQRegistration, legacyPubkeys []common.Bytes40) []solid.Validator {
 	cfg := b.BeaconConfig()
 	epoch := Epoch(b.BeaconState)
 	validators := make([]solid.Validator, 0, b.ValidatorLength())
@@ -203,10 +189,7 @@ func (b *CachingBeaconState) computeIzarValidators(registered map[uint64]*solid.
 		if registration, ok := registered[uint64(index)]; ok {
 			pubkey = common.Bytes40(registration.PQData[:40])
 			vrfRoot = common.Bytes40(registration.PQData[40:])
-			var err error
-			if sweepThreshold, err = b.upgradeSweepThreshold(registration); err != nil {
-				return nil, err
-			}
+			sweepThreshold = b.upgradeSweepThreshold(registration, validator)
 		} else {
 			pubkey = legacyPubkeys[index]
 			vrfRoot = ComputeLegacyVrfRoot(validator.PublicKey())
@@ -237,7 +220,7 @@ func (b *CachingBeaconState) computeIzarValidators(registered map[uint64]*solid.
 		post.SetWithdrawableEpoch(withdrawableEpoch)
 		validators = append(validators, post)
 	}
-	return validators, nil
+	return validators
 }
 
 func (b *CachingBeaconState) computeIzarPendingDeposits(validators []solid.Validator) *solid.ListSSZ[*solid.PendingDeposit] {

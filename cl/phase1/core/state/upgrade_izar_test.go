@@ -70,8 +70,7 @@ func TestUpgradeToIzarKeepsLockedBalanceOfLegacySource(t *testing.T) {
 	require.NoError(t, utils.DecodeSSZSnappy(s, izarUpgradePre, int(clparams.HezeVersion)))
 	const source, target, eth = 3, 9, uint64(1_000_000_000)
 	s.AppendPendingConsolidation(&solid.PendingConsolidation{SourceIndex: source, TargetIndex: target})
-	s.GetPendingPartialWithdrawals().Append(&solid.PendingPartialWithdrawal{ValidatorIndex: source, Amount: 15 * eth})
-	s.SetPendingPartialWithdrawals(s.GetPendingPartialWithdrawals())
+	s.AppendPendingPartialWithdrawal(&solid.PendingPartialWithdrawal{ValidatorIndex: source, Amount: 15 * eth})
 	require.NoError(t, s.SetValidatorBalance(source, 40*eth))
 
 	require.NoError(t, s.UpgradeToIzar())
