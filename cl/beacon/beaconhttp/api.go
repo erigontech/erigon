@@ -168,6 +168,7 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 				return
 			}
 		}
+		w.Header().Add("Vary", "Accept")
 		switch responseEncodingForAccept(contentType, supportsSSZ(ans)) {
 		case responseEncodingJSON:
 			if !isNil(ans) {
