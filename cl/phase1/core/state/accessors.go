@@ -183,11 +183,11 @@ func ValidateIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexe
 	if err := ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), inds); err != nil {
 		return err
 	}
-	if b.Version() < clparams.IzarVersion {
-		return nil
-	}
 	if last := inds.Get(inds.Length() - 1); last >= uint64(b.ValidatorLength()) {
 		return fmt.Errorf("isValidIndexedAttestation: attesting index %d is out of range", last)
+	}
+	if b.Version() < clparams.IzarVersion {
+		return nil
 	}
 	if att.XMSSSignatures == nil || att.XMSSSignatures.Len() != inds.Length() {
 		got := 0
