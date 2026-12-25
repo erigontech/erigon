@@ -1530,6 +1530,41 @@ func TestGetSinkBufferStaysPooled(t *testing.T) {
 	}
 }
 
+// A hex array that reaches a sink's stream is handed over with the buffer, however full the buffer is when
+// the array starts: the buffer stays within what the pool keeps, and the sink and the buffer together
+// get the bytes a stream without a writer holds.
+func TestGetSinkHexArrayStaysPooled(t *testing.T) {
+	for _, filled := range []int{0, FlushThreshold - 2000, sinkThreshold - 2000} {
+		for _, item := range []int{32, 498, 100 << 10} {
+			t.Run(fmt.Sprintf("%d filled, items of %d", filled, item), func(t *testing.T) {
+				items := slices.Repeat([][]byte{make([]byte, item)}, 3*maxPooledBufferSize/(2*item))
+				write := func(s *Stream) {
+					s.WriteArrayStart()
+					for range filled / 1000 {
+						s.WriteString(strings.Repeat("z", 997))
+					}
+					WriteHexBytes(s, items)
+					s.WriteArrayEnd()
+				}
+				mem := New(nil)
+				write(mem)
+				var out bytes.Buffer
+				smallest := math.MaxInt
+				sink := New(writerFunc(func(p []byte) (int, error) {
+					smallest = min(smallest, len(p))
+					return out.Write(p)
+				}))
+				sink.sink = true
+				write(sink)
+				require.Equal(t, string(mem.Buffer()), out.String()+string(sink.Buffer()))
+				require.LessOrEqual(t, cap(sink.Buffer()), maxPooledBufferSize)
+				require.GreaterOrEqual(t, smallest, sinkThreshold)
+				require.NotZero(t, out.Len())
+			})
+		}
+	}
+}
+
 type writerFunc func(p []byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
@@ -1544,6 +1579,7 @@ func TestGetSinkKeepsLatchedBytes(t *testing.T) {
 		s.WriteFloat64(math.NaN())
 		s.WriteString("y")
 		s.WriteRawBytes(bytes.Repeat([]byte{'1'}, FlushThreshold)) // kept with "y": still below the sink's threshold
+		s.WriteRawBytes(bytes.Repeat([]byte{'2'}, sinkThreshold))  // handed over in one piece
 		for range 5 {
 			s.WriteString(strings.Repeat("z", FlushThreshold/2)) // hands over once the buffer holds the threshold
 		}

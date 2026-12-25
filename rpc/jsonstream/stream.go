@@ -162,7 +162,10 @@ func WriteHexBytes[S ~[]E, E ~[]byte](s *Stream, items S) {
 }
 
 func streamHexBytes[S ~[]E, E ~[]byte](s *Stream, items S) {
-	buf := slices.Grow(s.stream.Buffer(), 2*FlushThreshold)
+	buf := s.stream.Buffer()
+	if !s.sink {
+		buf = slices.Grow(buf, 2*FlushThreshold)
+	}
 	start := len(buf)
 	buf = append(buf, '[')
 	for i := range items {
@@ -170,7 +173,13 @@ func streamHexBytes[S ~[]E, E ~[]byte](s *Stream, items S) {
 			buf = append(buf, ',')
 		}
 		buf = hexutil.AppendQuoted(buf, items[i])
-		if len(buf)-start >= FlushThreshold {
+		switch {
+		case s.sink:
+			// A sink takes the array with the buffer, at the check a separate value gets, so the buffer stays pooled.
+			s.stream.SetBuffer(buf)
+			flushIfFull(s)
+			buf = s.stream.Buffer()
+		case len(buf)-start >= FlushThreshold:
 			s.stream.SetBuffer(buf[:start])
 			s.writeThrough(buf[start:])
 			buf = s.stream.Buffer()
