@@ -876,6 +876,8 @@ func TestGloasBlockRejectedByForkChoiceStartsNoELColumnsImport(t *testing.T) {
 			require.Empty(t, *starts)
 			require.Empty(t, columns.published)
 			requireBlockNotStored(t, f.service, f.root)
+			_, queued := f.service.blocksScheduledForLaterExecution.Load([32]byte(f.root))
+			require.Equal(t, !errors.Is(rejection, forkchoice.ErrBlockInvalid), queued)
 		})
 		t.Run("queued/"+rejection.Error(), func(t *testing.T) {
 			service, _, store, root, job := parkUnknownParentBlockWithBlobsForRetry(t, true, 2)
@@ -891,6 +893,29 @@ func TestGloasBlockRejectedByForkChoiceStartsNoELColumnsImport(t *testing.T) {
 			requireBlockNotStored(t, service, root)
 		})
 	}
+}
+
+func TestGossipGloasBlockIsStoredByRetryAfterForkChoiceFailure(t *testing.T) {
+	f := newGloasELImport(t, 0)
+	f.processing.err = errors.New("transient")
+	require.ErrorIs(t, f.service.ProcessMessage(t.Context(), nil, f.child), ErrIgnore)
+	requireBlockNotStored(t, f.service, f.root)
+
+	f.processing.err = nil
+	job := serviceJob(t, f.service, f.root)
+	f.service.processScheduledBlock(t.Context(), f.root, job, time.Now())
+
+	require.NoError(t, job.lastAttempt.err)
+	require.Equal(t, int32(2), f.processing.calls.Load())
+	require.NoError(t, f.service.db.View(t.Context(), func(tx kv.Tx) error {
+		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, f.root)
+		require.NoError(t, err)
+		require.NotNil(t, slot)
+		require.Equal(t, f.child.Block.Slot, *slot)
+		return nil
+	}))
+	_, queued := f.service.blocksScheduledForLaterExecution.Load([32]byte(f.root))
+	require.False(t, queued)
 }
 
 func TestGossipGloasBlockWaitingForItsParentEnvelopeStartsELColumnsImportWhenRetryAdmitsIt(t *testing.T) {
