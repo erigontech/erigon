@@ -256,7 +256,10 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 		trans.CreatedContract.Address = hexutil.Encode(receipt.ContractAddress[:])
 	}
 
-	trans.AccessList = accessListToModel(receipt.AccessList)
+	// By type, as in ethapi.NewRPCTransaction: an empty list of a typed transaction decodes to nil.
+	if receipt.Type != types.LegacyTxType && receipt.Type != types.FrameTxType {
+		trans.AccessList = accessListToModel(receipt.AccessList)
+	}
 
 	return trans
 }
