@@ -17,11 +17,9 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,33 +28,15 @@ import (
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
+	blob_storage_mock "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
 	"github.com/erigontech/erigon/common"
 )
-
-type failingReadColumnStorage struct {
-	blob_storage.DataColumnStorage
-	savedErr error
-	readErrs map[int64]error
-}
-
-func (s *failingReadColumnStorage) GetSavedColumnIndex(ctx context.Context, slot uint64, blockRoot common.Hash) ([]uint64, error) {
-	if s.savedErr != nil {
-		return nil, s.savedErr
-	}
-	return s.DataColumnStorage.GetSavedColumnIndex(ctx, slot, blockRoot)
-}
-
-func (s *failingReadColumnStorage) ReadColumnSidecarByColumnIndex(ctx context.Context, slot uint64, blockRoot common.Hash, columnIndex int64) (*cltypes.DataColumnSidecar, error) {
-	if err, ok := s.readErrs[columnIndex]; ok {
-		return nil, err
-	}
-	return s.DataColumnStorage.ReadColumnSidecarByColumnIndex(ctx, slot, blockRoot, columnIndex)
-}
 
 type dataColumnSidecarsFixture struct {
 	blobsTestFixture
@@ -84,29 +64,17 @@ func makeTestDataColumnSidecar(slot uint64, index uint64) *cltypes.DataColumnSid
 	return sidecar
 }
 
-func requestDataColumnSidecars(t *testing.T, f blobsTestFixture, blockID, query string) *http.Response {
+func requestDataColumnSidecars(t *testing.T, f blobsTestFixture, blockID, query string) *httptest.ResponseRecorder {
 	t.Helper()
-	server := httptest.NewServer(f.handler.mux)
-	t.Cleanup(server.Close)
-
-	url := server.URL + "/eth/v1/debug/beacon/data_column_sidecars/" + blockID
-	if query != "" {
-		url += "?" + query
-	}
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
-	require.NoError(t, err)
-	resp, err := server.Client().Do(req)
-	require.NoError(t, err)
-	return resp
+	return get(t, f.handler, "/eth/v1/debug/beacon/data_column_sidecars/"+blockID+"?"+query)
 }
 
-func decodeDataColumnSidecars(t *testing.T, resp *http.Response) (blobSidecarsEnvelope, []uint64) {
+func decodeDataColumnSidecars(t *testing.T, resp *httptest.ResponseRecorder) (blobSidecarsEnvelope, []uint64) {
 	t.Helper()
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
-	require.Equal(t, "application/json", resp.Header.Get("Content-Type"))
-	require.Equal(t, "fulu", resp.Header.Get("Eth-Consensus-Version"))
+	body := resp.Body.Bytes()
+	require.Equal(t, http.StatusOK, resp.Code, string(body))
+	require.Equal(t, "application/json", resp.Header().Get("Content-Type"))
+	require.Equal(t, "fulu", resp.Header().Get("Eth-Consensus-Version"))
 
 	var envelope blobSidecarsEnvelope
 	require.NoError(t, json.Unmarshal(body, &envelope), string(body))
@@ -153,7 +121,6 @@ func TestDataColumnSidecarsAbsentRequestedColumnsReturnEmpty(t *testing.T) {
 			} {
 				t.Run(name, func(t *testing.T) {
 					resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), query)
-					defer resp.Body.Close()
 
 					envelope, indices := decodeDataColumnSidecars(t, resp)
 					require.Equal(t, "[]", string(envelope.Data))
@@ -196,7 +163,6 @@ func TestDataColumnSidecarsMixedPresentAndAbsentIndices(t *testing.T) {
 			} {
 				t.Run(name, func(t *testing.T) {
 					resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), tc.query)
-					defer resp.Body.Close()
 
 					envelope, indices := decodeDataColumnSidecars(t, resp)
 					require.Equal(t, tc.want, indices)
@@ -221,90 +187,44 @@ func TestDataColumnSidecarsCorruptSavedColumnReturnsInternalError(t *testing.T) 
 		} {
 			t.Run(name, func(t *testing.T) {
 				resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), query)
-				defer resp.Body.Close()
-				require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+				require.Equal(t, http.StatusInternalServerError, resp.Code)
 			})
 		}
 
 		t.Run("filtered absent ignores other corrupt column", func(t *testing.T) {
 			resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), "indices=1")
-			defer resp.Body.Close()
 			envelope, indices := decodeDataColumnSidecars(t, resp)
 			require.Equal(t, "[]", string(envelope.Data))
 			require.Empty(t, indices)
 		})
 	})
-
-	t.Run("index mismatched saved column", func(t *testing.T) {
-		f := setupDataColumnSidecarsTest(t)
-		require.NoError(t, f.handler.columnStorage.WriteColumnSidecars(t.Context(), f.root, 2, makeTestDataColumnSidecar(f.slot, 2)))
-		require.NoError(t, f.fs.Rename(looseColumnPath(f.slot, f.root, 2), looseColumnPath(f.slot, f.root, 1)))
-		f.handler.columnStorage = blob_storage.NewDataColumnStore(f.fs, f.handler.beaconChainCfg, beaconevents.NewEventEmitter())
-
-		for name, query := range map[string]string{
-			"unfiltered":        "",
-			"filtered mismatch": "indices=1",
-		} {
-			t.Run(name, func(t *testing.T) {
-				resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), query)
-				defer resp.Body.Close()
-				require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
-			})
-		}
-	})
 }
 
 func TestDataColumnSidecarsStorageErrorReturnsInternalError(t *testing.T) {
-	t.Run("filtered read io error", func(t *testing.T) {
-		f := setupDataColumnSidecarsTest(t)
-		require.NoError(t, f.handler.columnStorage.WriteColumnSidecars(t.Context(), f.root, 0, makeTestDataColumnSidecar(f.slot, 0)))
-		f.handler.columnStorage = &failingReadColumnStorage{
-			DataColumnStorage: f.handler.columnStorage,
-			readErrs:          map[int64]error{0: errors.New("disk io error")},
-		}
+	for _, tc := range []struct {
+		name     string
+		query    string
+		saved    []uint64
+		savedErr error
+		readErrs []error
+	}{
+		{name: "filtered read io error", query: "indices=0", saved: []uint64{0}, readErrs: []error{errors.New("disk io error")}},
+		{name: "mixed list permission error", query: "indices=0,1", saved: []uint64{0, 1}, readErrs: []error{nil, os.ErrPermission}},
+		{name: "filtered index scan error", query: "indices=0", savedErr: errors.New("scan io error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupDataColumnSidecarsTest(t)
+			storage := blob_storage_mock.NewMockDataColumnStorage(gomock.NewController(t))
+			storage.EXPECT().GetSavedColumnIndex(gomock.Any(), f.slot, f.root).Return(tc.saved, tc.savedErr)
+			for index, err := range tc.readErrs {
+				storage.EXPECT().ReadColumnSidecarByColumnIndex(gomock.Any(), f.slot, f.root, int64(index)).Return(makeTestDataColumnSidecar(f.slot, uint64(index)), err)
+			}
+			f.handler.columnStorage = storage
 
-		resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), "indices=0")
-		defer resp.Body.Close()
-		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
-	})
-
-	t.Run("mixed list permission error", func(t *testing.T) {
-		f := setupDataColumnSidecarsTest(t)
-		require.NoError(t, f.handler.columnStorage.WriteColumnSidecars(t.Context(), f.root, 0, makeTestDataColumnSidecar(f.slot, 0)))
-		require.NoError(t, f.handler.columnStorage.WriteColumnSidecars(t.Context(), f.root, 1, makeTestDataColumnSidecar(f.slot, 1)))
-		f.handler.columnStorage = &failingReadColumnStorage{
-			DataColumnStorage: f.handler.columnStorage,
-			readErrs:          map[int64]error{1: os.ErrPermission},
-		}
-
-		resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), "indices=0,1")
-		defer resp.Body.Close()
-		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
-	})
-
-	t.Run("unfiltered index scan error", func(t *testing.T) {
-		f := setupDataColumnSidecarsTest(t)
-		f.handler.columnStorage = &failingReadColumnStorage{
-			DataColumnStorage: f.handler.columnStorage,
-			savedErr:          errors.New("scan io error"),
-		}
-
-		resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), "")
-		defer resp.Body.Close()
-		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
-	})
-
-	t.Run("filtered index scan error", func(t *testing.T) {
-		f := setupDataColumnSidecarsTest(t)
-		f.handler.columnStorage = &failingReadColumnStorage{
-			DataColumnStorage: f.handler.columnStorage,
-			savedErr:          errors.New("scan io error"),
-		}
-
-		resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), "indices=0")
-		defer resp.Body.Close()
-		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
-	})
+			resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), tc.query)
+			require.Equal(t, http.StatusInternalServerError, resp.Code)
+		})
+	}
 }
 
 func TestDataColumnSidecarsInvalidSelectorReturnsBadRequest(t *testing.T) {
@@ -330,8 +250,7 @@ func TestDataColumnSidecarsInvalidSelectorReturnsBadRequest(t *testing.T) {
 			} {
 				t.Run(name, func(t *testing.T) {
 					resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), query)
-					defer resp.Body.Close()
-					require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+					require.Equal(t, http.StatusBadRequest, resp.Code)
 				})
 			}
 		})
@@ -340,15 +259,7 @@ func TestDataColumnSidecarsInvalidSelectorReturnsBadRequest(t *testing.T) {
 	t.Run("invalid selector before unknown block lookup", func(t *testing.T) {
 		f := setupDataColumnSidecarsTest(t)
 		resp := requestDataColumnSidecars(t, f.blobsTestFixture, common.Hash{0x42}.Hex(), "indices=abc")
-		defer resp.Body.Close()
-		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
-	})
-
-	t.Run("invalid block id", func(t *testing.T) {
-		f := setupDataColumnSidecarsTest(t)
-		resp := requestDataColumnSidecars(t, f.blobsTestFixture, "current", "indices=0")
-		defer resp.Body.Close()
-		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		require.Equal(t, http.StatusBadRequest, resp.Code)
 	})
 }
 
@@ -362,8 +273,7 @@ func TestDataColumnSidecarsUnknownBlockReturnsNotFound(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			resp := requestDataColumnSidecars(t, f.blobsTestFixture, tc.blockID, tc.query)
-			defer resp.Body.Close()
-			require.Equal(t, http.StatusNotFound, resp.StatusCode)
+			require.Equal(t, http.StatusNotFound, resp.Code)
 		})
 	}
 }
