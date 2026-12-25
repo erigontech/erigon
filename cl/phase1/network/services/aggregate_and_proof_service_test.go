@@ -2239,12 +2239,12 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		payloadIndex bool
 		// invalidSignature runs the real signature checks with a verifier that fails every signature.
 		invalidSignature bool
-		alreadySeen      bool
-		// seenDuringReplay records the aggregator as seen after the replay's own seen check.
-		seenDuringReplay bool
-		// coveredDuringReplay records the same bits for another aggregator after the replay's own seen check.
-		coveredDuringReplay bool
-		beforeReplay        func(*aggregateAndProofServiceImpl, *lateBlockForkChoice)
+		// aggregationBits replaces the default bits, which match the committee size.
+		aggregationBits []byte
+		// seen records the aggregate's bits as seen for its own aggregator or for the next one. A record from
+		// onCommitteeLookup comes after the replay's own seen check.
+		seen         func(forkChoice *lateBlockForkChoice, ownAggregator, otherAggregator func())
+		beforeReplay func(*aggregateAndProofServiceImpl, *lateBlockForkChoice)
 		// wantErr and wantErrContains describe what ProcessMessage returns once the block is known.
 		wantErr         error
 		wantErrContains string
@@ -2263,7 +2263,7 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 			cfg:                 &electraCfg,
 			version:             clparams.ElectraVersion,
 			committeeOutOfRange: true,
-			alreadySeen:         true,
+			seen:                func(_ *lateBlockForkChoice, ownAggregator, _ func()) { ownAggregator() },
 			wantErr:             ErrAggregatorAlreadyKnown,
 		},
 		{
@@ -2271,16 +2271,28 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 			cfg:                 &electraCfg,
 			version:             clparams.ElectraVersion,
 			committeeOutOfRange: true,
-			seenDuringReplay:    true,
-			wantErr:             ErrAggregatorAlreadyKnown,
+			seen: func(forkChoice *lateBlockForkChoice, ownAggregator, _ func()) {
+				forkChoice.onCommitteeLookup = ownAggregator
+			},
+			wantErr: ErrAggregatorAlreadyKnown,
 		},
 		{
 			name:                "bits covered during the replay and committee index out of range",
 			cfg:                 &electraCfg,
 			version:             clparams.ElectraVersion,
 			committeeOutOfRange: true,
-			coveredDuringReplay: true,
-			wantErr:             ErrAggregateAlreadyCovered,
+			seen: func(forkChoice *lateBlockForkChoice, _, otherAggregator func()) {
+				forkChoice.onCommitteeLookup = otherAggregator
+			},
+			wantErr: ErrAggregateAlreadyCovered,
+		},
+		{
+			name:            "one aggregation bit more than the committee size",
+			cfg:             &electraCfg,
+			version:         clparams.ElectraVersion,
+			aggregationBits: []byte{1, 2},
+			wantErrContains: "does not match committee size",
+			wantBan:         true,
 		},
 		{
 			name:             "invalid signature",
@@ -2303,7 +2315,7 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 			cfg:          &gloasCfg,
 			version:      clparams.GloasVersion,
 			payloadIndex: true,
-			alreadySeen:  true,
+			seen:         func(_ *lateBlockForkChoice, ownAggregator, _ func()) { ownAggregator() },
 			wantErr:      ErrAggregatorAlreadyKnown,
 		},
 		{
@@ -2343,6 +2355,9 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 			if tt.payloadIndex {
 				data.CommitteeIndex = 1
 				blockSlot = data.Slot
+			}
+			if tt.aggregationBits != nil {
+				aggregate.AggregationBits = solid.BitlistFromBytes(tt.aggregationBits, 2048)
 			}
 			if tt.invalidSignature {
 				setValidAggregateSelectionProof(t, tt.cfg, agg, s)
@@ -2385,14 +2400,8 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 						common.Hash{0x81}, seenData, aggregate.AggregationBits.Bytes(), false))
 				}
 			}
-			if tt.alreadySeen {
-				record(message.AggregatorIndex)()
-			}
-			if tt.seenDuringReplay {
-				forkChoice.onCommitteeLookup = record(message.AggregatorIndex)
-			}
-			if tt.coveredDuringReplay {
-				forkChoice.onCommitteeLookup = record(message.AggregatorIndex + 1)
+			if tt.seen != nil {
+				tt.seen(forkChoice, record(message.AggregatorIndex), record(message.AggregatorIndex+1))
 			}
 			if tt.beforeReplay != nil {
 				tt.beforeReplay(service, forkChoice)
