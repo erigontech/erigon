@@ -139,7 +139,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	if err != nil {
 		return nil, cmp.Or(filterErr, err)
 	}
-	blk, isCanonical, err := a.readConsensusBlockByRoot(ctx, tx, root)
+	blk, isCanonical, isOptimistic, err := a.readConsensusBlockByRoot(ctx, tx, root)
 	if err == nil && blk == nil {
 		err = beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
 	}
@@ -237,7 +237,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsSyncCommittees(w http.ResponseWriter,
 	slices.SortFunc(rewards, func(a, b syncCommitteeReward) int {
 		return cmp.Compare(a.ValidatorIndex, b.ValidatorIndex)
 	})
-	return newBeaconResponse(rewards).WithFinalized(isFinalized).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(root)), nil
+	return newBeaconResponse(rewards).WithFinalized(isFinalized).WithOptimistic(isOptimistic), nil
 }
 
 func (a *ApiHandler) syncParticipantReward(activeBalance uint64) uint64 {

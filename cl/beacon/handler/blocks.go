@@ -97,17 +97,13 @@ func (a *ApiHandler) GetEthV1BeaconBlock(w http.ResponseWriter, r *http.Request)
 		return nil, err
 	}
 
-	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
-	status, _ := a.forkchoiceStore.GetRecentExecutionPayloadStatusByRoot(root)
-	unverified := status != execution_client.PayloadStatusValidated && errors.Is(err, snapshot_format.ErrExecutionBodyNotFound)
-	blk, err = a.orLiveBlockByRoot(root, blk, err)
+	blk, isOptimistic, err := a.readBlockByRoot(ctx, tx, root)
 	if err != nil {
 		return nil, err
 	}
 	if blk == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %x", root))
 	}
-	isOptimistic := unverified || a.forkchoiceStore.IsRootOptimistic(root)
 	// Check if the block is canonical
 	var canonicalRoot common.Hash
 	canonicalRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, blk.Block.Slot)
@@ -119,9 +115,12 @@ func (a *ApiHandler) GetEthV1BeaconBlock(w http.ResponseWriter, r *http.Request)
 		WithVersion(blk.Version()).WithOptimistic(isOptimistic), nil
 }
 
-func (a *ApiHandler) readBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
-	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
-	return a.orLiveBlockByRoot(root, blk, err)
+func (a *ApiHandler) readBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (blk *cltypes.SignedBeaconBlock, optimistic bool, err error) {
+	blk, err = a.blockReader.ReadBlockByRoot(ctx, tx, root)
+	status, _ := a.forkchoiceStore.GetRecentExecutionPayloadStatusByRoot(root)
+	unverified := status != execution_client.PayloadStatusValidated && errors.Is(err, snapshot_format.ErrExecutionBodyNotFound)
+	blk, err = a.orLiveBlockByRoot(root, blk, err)
+	return blk, unverified || a.forkchoiceStore.IsRootOptimistic(root), err
 }
 
 func (a *ApiHandler) orLiveBlockByRoot(root common.Hash, blk *cltypes.SignedBeaconBlock, readErr error) (*cltypes.SignedBeaconBlock, error) {
@@ -150,34 +149,34 @@ func canonicalSlotOf(tx kv.Tx, root common.Hash) (uint64, bool, error) {
 	return *slot, canonicalRoot == root, nil
 }
 
-func (a *ApiHandler) readConsensusBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (blk *cltypes.SignedBeaconBlock, canonical bool, err error) {
+func (a *ApiHandler) readConsensusBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (blk *cltypes.SignedBeaconBlock, canonical, optimistic bool, err error) {
 	slot, canonical, err := canonicalSlotOf(tx, root)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if canonical {
 		blk, err = a.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
-	} else {
-		blk, err = a.readBlockByRoot(ctx, tx, root)
+		return blk, true, a.forkchoiceStore.IsRootOptimistic(root), err
 	}
-	return blk, canonical, err
+	blk, optimistic, err = a.readBlockByRoot(ctx, tx, root)
+	return blk, false, optimistic, err
 }
 
-func (a *ApiHandler) readBlindedBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (blinded *cltypes.SignedBlindedBeaconBlock, canonical bool, err error) {
+func (a *ApiHandler) readBlindedBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (blinded *cltypes.SignedBlindedBeaconBlock, canonical, optimistic bool, err error) {
 	slot, canonical, err := canonicalSlotOf(tx, root)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if canonical {
 		blinded, err = a.blockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
-		return blinded, true, err
+		return blinded, true, a.forkchoiceStore.IsRootOptimistic(root), err
 	}
-	blk, err := a.readBlockByRoot(ctx, tx, root)
+	blk, optimistic, err := a.readBlockByRoot(ctx, tx, root)
 	if err != nil || blk == nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	blinded, err = blk.Blinded()
-	return blinded, false, err
+	return blinded, false, optimistic, err
 }
 
 func (a *ApiHandler) readLiveBlockByRoot(root common.Hash) (*cltypes.SignedBeaconBlock, error) {
@@ -223,8 +222,7 @@ func (a *ApiHandler) GetEthV1BlindedBlock(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return nil, err
 	}
-	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
-	blk, canonical, err := a.readBlindedBlockByRoot(ctx, tx, root)
+	blk, canonical, isOptimistic, err := a.readBlindedBlockByRoot(ctx, tx, root)
 	if errors.Is(err, cltypes.ErrGloasCannotBlind) {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
@@ -259,8 +257,7 @@ func (a *ApiHandler) GetEthV1BeaconBlockAttestations(w http.ResponseWriter, r *h
 	if err != nil {
 		return nil, err
 	}
-	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
-	blk, canonical, err := a.readConsensusBlockByRoot(ctx, tx, root)
+	blk, canonical, isOptimistic, err := a.readConsensusBlockByRoot(ctx, tx, root)
 	if err != nil {
 		return nil, err
 	}

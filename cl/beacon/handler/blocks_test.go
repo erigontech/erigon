@@ -124,6 +124,28 @@ func TestGetBeaconBlockAttestationsMissingExecutionBody(t *testing.T) {
 	require.JSONEq(t, want.Body.String(), got.Body.String())
 }
 
+func TestCanonicalBlockReportsOptimisticStatus(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), false)
+	root, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+
+	for _, endpoint := range []string{
+		"/eth/v1/beacon/blocks/0x%x/attestations",
+		"/eth/v1/beacon/blinded_blocks/0x%x",
+		"/eth/v1/beacon/blobs/0x%x",
+	} {
+		path := fmt.Sprintf(endpoint, root)
+		t.Run(path, func(t *testing.T) {
+			for _, optimistic := range []bool{false, true} {
+				forkchoiceStore.IsRootOptimisticVal = optimistic
+				got := get(t, handler, path)
+				require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+				require.Contains(t, got.Body.String(), fmt.Sprintf(`"execution_optimistic":%t`, optimistic))
+			}
+		})
+	}
+}
+
 func TestNonCanonicalMissingExecutionBodyNotFound(t *testing.T) {
 	db, blocks, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.Root(), false)
 	handler.blockReader = executionBodyPrunedBlockReader{MockBlockReader: handler.blockReader.(*tests.MockBlockReader)}
@@ -168,9 +190,16 @@ func TestNonCanonicalMissingExecutionBodyUsesImportedBlock(t *testing.T) {
 	} {
 		path := fmt.Sprintf(tc.endpoint, root)
 		t.Run(path, func(t *testing.T) {
-			got := get(t, handler, path)
-			require.Equal(t, http.StatusOK, got.Code, got.Body.String())
-			require.Contains(t, got.Body.String(), tc.want)
+			for _, validated := range []bool{false, true} {
+				forkchoiceStore.PayloadStatusByRootMap = nil
+				if validated {
+					forkchoiceStore.PayloadStatusByRootMap = map[common.Hash]execution_client.PayloadStatus{root: execution_client.PayloadStatusValidated}
+				}
+				got := get(t, handler, path)
+				require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+				require.Contains(t, got.Body.String(), tc.want)
+				require.Contains(t, got.Body.String(), fmt.Sprintf(`"execution_optimistic":%t`, !validated))
+			}
 		})
 	}
 }
@@ -184,22 +213,26 @@ func TestImportedBlockNotInBlockStore(t *testing.T) {
 	forkchoiceStore.Blocks[root] = block
 	forkchoiceStore.Headers[root] = block.SignedBeaconBlockHeader().Header
 	forkchoiceStore.FinalizedSlotVal = block.Block.Slot
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteHeaderSlot(tx, root, block.Block.Slot)
-	}))
 
-	for _, endpoint := range []string{
-		"/eth/v2/beacon/blocks/0x%x",
-		"/eth/v1/beacon/blocks/0x%x/attestations",
-		"/eth/v1/beacon/blinded_blocks/0x%x",
-		"/eth/v1/beacon/blobs/0x%x",
-	} {
-		path := fmt.Sprintf(endpoint, root)
-		t.Run(path, func(t *testing.T) {
-			got := get(t, handler, path)
-			require.Equal(t, http.StatusOK, got.Code, got.Body.String())
-			require.Contains(t, got.Body.String(), `"finalized":false`)
-		})
+	for _, indexed := range []bool{false, true} {
+		if indexed {
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return beacon_indicies.WriteHeaderSlot(tx, root, block.Block.Slot)
+			}))
+		}
+		for _, endpoint := range []string{
+			"/eth/v2/beacon/blocks/0x%x",
+			"/eth/v1/beacon/blocks/0x%x/attestations",
+			"/eth/v1/beacon/blinded_blocks/0x%x",
+			"/eth/v1/beacon/blobs/0x%x",
+		} {
+			path := fmt.Sprintf(endpoint, root)
+			t.Run(fmt.Sprintf("indexed=%t%s", indexed, path), func(t *testing.T) {
+				got := get(t, handler, path)
+				require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+				require.Contains(t, got.Body.String(), `"finalized":false`)
+			})
+		}
 	}
 }
 
@@ -232,35 +265,48 @@ func TestGetBeaconBlockByRootUsesImportedBlockBeforePersistence(t *testing.T) {
 }
 
 func TestGetBeaconBlockByRootSamplesOptimisticStatusAfterFallback(t *testing.T) {
-	_, blocks, _, _, _, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
-	block.Block.Slot++
-	root, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	reader := &gatedBeaconBlockReader{
-		BeaconSnapshotReader: handler.blockReader,
-		entered:              make(chan struct{}),
-		release:              make(chan struct{}),
+	for _, endpoint := range []string{
+		"/eth/v2/beacon/blocks/0x%x",
+		"/eth/v1/beacon/blocks/0x%x/attestations",
+		"/eth/v1/beacon/blinded_blocks/0x%x",
+		"/eth/v1/beacon/blobs/0x%x",
+	} {
+		t.Run(endpoint, func(t *testing.T) {
+			_, blocks, _, _, _, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
+			block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+			block.Block.Slot++
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			reader := &gatedBeaconBlockReader{
+				BeaconSnapshotReader: handler.blockReader,
+				entered:              make(chan struct{}),
+				release:              make(chan struct{}),
+			}
+			handler.blockReader = reader
+			response := make(chan *httptest.ResponseRecorder, 1)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf(endpoint, root), http.NoBody)
+
+			go func() {
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, request)
+				response <- recorder
+			}()
+
+			select {
+			case <-reader.entered:
+			case recorder := <-response:
+				require.Fail(t, "answered without a block read", recorder.Body.String())
+			}
+			forkchoiceStore.IsRootOptimisticVal = true
+			forkchoiceStore.Blocks[root] = block
+			forkchoiceStore.Headers[root] = block.SignedBeaconBlockHeader().Header
+			close(reader.release)
+			recorder := <-response
+
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), `"execution_optimistic":true`)
+		})
 	}
-	handler.blockReader = reader
-	response := make(chan *httptest.ResponseRecorder, 1)
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/eth/v2/beacon/blocks/0x%x", root), http.NoBody)
-
-	go func() {
-		recorder := httptest.NewRecorder()
-		handler.ServeHTTP(recorder, request)
-		response <- recorder
-	}()
-
-	<-reader.entered
-	forkchoiceStore.IsRootOptimisticVal = true
-	forkchoiceStore.Blocks[root] = block
-	forkchoiceStore.Headers[root] = block.SignedBeaconBlockHeader().Header
-	close(reader.release)
-	recorder := <-response
-
-	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	require.Contains(t, recorder.Body.String(), `"execution_optimistic":true`)
 }
 
 func TestGetBeaconBlockByRootKeepsPersistedBlockFastPath(t *testing.T) {

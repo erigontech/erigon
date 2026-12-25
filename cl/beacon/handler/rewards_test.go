@@ -27,16 +27,19 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
 func TestFindEpochRootEmptyEpochZero(t *testing.T) {
@@ -209,15 +212,32 @@ func TestPostSyncCommitteeRewardsImportedBlock(t *testing.T) {
 		return beacon_indicies.WriteHeaderSlot(tx, root, block.Block.Slot)
 	}))
 	handler.forkchoiceStore = activeBalanceStore{fcu}
+	stored := handler.blockReader.(*tests.MockBlockReader)
+	validated := map[common.Hash]execution_client.PayloadStatus{root: execution_client.PayloadStatusValidated}
 
-	path := "/eth/v1/beacon/rewards/sync_committee/" + common.Hash(root).Hex()
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["1"]`))
-	got := httptest.NewRecorder()
-	handler.ServeHTTP(got, req)
+	for _, tc := range []struct {
+		name       string
+		reader     freezeblocks.BeaconSnapshotReader
+		statuses   map[common.Hash]execution_client.PayloadStatus
+		optimistic bool
+	}{
+		{name: "not in the block store", reader: stored},
+		{name: "no execution body", reader: executionBodyPrunedBlockReader{stored}, optimistic: true},
+		{name: "no execution body, validated", reader: executionBodyPrunedBlockReader{stored}, statuses: validated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler.blockReader = tc.reader
+			fcu.PayloadStatusByRootMap = tc.statuses
+			path := "/eth/v1/beacon/rewards/sync_committee/" + common.Hash(root).Hex()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["1"]`))
+			got := httptest.NewRecorder()
+			handler.ServeHTTP(got, req)
 
-	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
-	require.Contains(t, got.Body.String(), `"validator_index":"1"`)
-	require.Contains(t, got.Body.String(), `"finalized":false`)
+			require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+			require.Contains(t, got.Body.String(), `"validator_index":"1"`)
+			require.Contains(t, got.Body.String(), fmt.Sprintf(`"execution_optimistic":%t,"finalized":false`, tc.optimistic))
+		})
+	}
 }
 
 func TestPostSyncCommitteeRewards(t *testing.T) {
