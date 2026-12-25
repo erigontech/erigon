@@ -166,7 +166,7 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 	// get rid of children
 	finalizedSlot := newFinalized.Epoch * f.beaconCfg.SlotsPerEpoch
 	f.childrens.Range(func(k, v any) bool {
-		if v.(childrens).parentSlot <= finalizedSlot {
+		if v.(childrens).parentSlot <= finalizedSlot && k.(common.Hash) != newFinalized.Root {
 			f.childrens.Delete(k)
 			delete(f.headSet, k.(common.Hash))
 		}
