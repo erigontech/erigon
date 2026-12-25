@@ -49,7 +49,9 @@ func (b *BeaconState) SetVersion(version clparams.StateVersion) {
 		b.validators.SetPQLayout(version >= clparams.IzarVersion)
 		b.builders = solid.NewStaticListSSZ[*cltypes.Builder](int(b.beaconConfig.BuilderRegistryLimit), cltypes.BuilderEncodingSize(version))
 		b.ptcWindow = resizePtcWindow(b.ptcWindow, int(b.beaconConfig.PtcSizeForVersion(version)))
-		b.markLeaf(ValidatorsLeafIndex, BuildersLeafIndex, PtcWindowLeafIndex)
+		b.attestingSets = solid.NewAttestingSets(int(b.beaconConfig.AttestingSetEpochs), int(b.beaconConfig.AttestingSetLimit))
+		b.coreEntryBalance = 0
+		b.markLeaf(ValidatorsLeafIndex, BuildersLeafIndex, PtcWindowLeafIndex, AttestingSetsLeafIndex, CoreEntryBalanceLeafIndex)
 	}
 	b.version = version
 	b.invalidateTargetBalances()
@@ -891,4 +893,14 @@ func (b *BeaconState) SetNextWithdrawalBuilderIndex(index uint64) {
 func (b *BeaconState) SetBuilders(builders *solid.ListSSZ[*cltypes.Builder]) {
 	b.builders = builders
 	b.markLeaf(BuildersLeafIndex)
+}
+
+func (b *BeaconState) SetAttestingSets(sets *solid.AttestingSets) {
+	b.attestingSets = sets
+	b.markLeaf(AttestingSetsLeafIndex)
+}
+
+func (b *BeaconState) SetCoreEntryBalance(balance uint64) {
+	b.coreEntryBalance = balance
+	b.markLeaf(CoreEntryBalanceLeafIndex)
 }

@@ -89,6 +89,8 @@ type BeaconStateExtension interface {
 	GetPtcWindow() *solid.VectorSSZ[solid.Uint64VectorSSZ]
 	GetValidatorPQRegistrations() *solid.ListSSZ[*solid.ValidatorPQRegistration]
 	GetBuilderPQRegistrations() *solid.ListSSZ[*solid.BuilderPQRegistration]
+	GetAttestingSets() *solid.AttestingSets
+	GetCoreEntryBalance() uint64
 	GetPTC(slot uint64) ([]uint64, error)
 	ComputePTC(slot uint64) ([]uint64, error)
 }
@@ -179,6 +181,8 @@ type BeaconStateMutator interface {
 	SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration])
 	SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration])
 	RemoveValidatorPQRegistration(validatorIndex uint64)
+	SetAttestingSets(sets *solid.AttestingSets)
+	SetCoreEntryBalance(balance uint64)
 
 	AddEth1DataVote(vote *cltypes.Eth1Data) error
 	AddValidator(validator solid.Validator, balance uint64) error

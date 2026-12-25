@@ -77,6 +77,9 @@ const (
 	// Heze
 	ValidatorPQRegistrationsLeafIndex StateLeafIndex = 46
 	BuilderPQRegistrationsLeafIndex   StateLeafIndex = 47
+	// Izar
+	AttestingSetsLeafIndex    StateLeafIndex = 48
+	CoreEntryBalanceLeafIndex StateLeafIndex = 49
 )
 
 const (
@@ -85,8 +88,9 @@ const (
 	StateLeafSizeFulu    = 38
 	StateLeafSizeGloas   = 46
 	StateLeafSizeHeze    = 48
+	StateLeafSizeIzar    = 50
 
-	StateLeafSizeLatest = StateLeafSizeHeze
+	StateLeafSizeLatest = StateLeafSizeIzar
 
 	LeafInitValue  = 0
 	LeafCleanValue = 1

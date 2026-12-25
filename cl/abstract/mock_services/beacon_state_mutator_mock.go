@@ -845,6 +845,42 @@ func (c *MockBeaconStateMutatorSetActivationEpochForValidatorAtIndexCall) DoAndR
 	return c
 }
 
+// SetAttestingSets mocks base method.
+func (m *MockBeaconStateMutator) SetAttestingSets(sets *solid.AttestingSets) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetAttestingSets", sets)
+}
+
+// SetAttestingSets indicates an expected call of SetAttestingSets.
+func (mr *MockBeaconStateMutatorMockRecorder) SetAttestingSets(sets any) *MockBeaconStateMutatorSetAttestingSetsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetAttestingSets", reflect.TypeOf((*MockBeaconStateMutator)(nil).SetAttestingSets), sets)
+	return &MockBeaconStateMutatorSetAttestingSetsCall{Call: call}
+}
+
+// MockBeaconStateMutatorSetAttestingSetsCall wrap *gomock.Call
+type MockBeaconStateMutatorSetAttestingSetsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateMutatorSetAttestingSetsCall) Return() *MockBeaconStateMutatorSetAttestingSetsCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateMutatorSetAttestingSetsCall) Do(f func(*solid.AttestingSets)) *MockBeaconStateMutatorSetAttestingSetsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateMutatorSetAttestingSetsCall) DoAndReturn(f func(*solid.AttestingSets)) *MockBeaconStateMutatorSetAttestingSetsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // SetBlockRootAt mocks base method.
 func (m *MockBeaconStateMutator) SetBlockRootAt(index int, root common.Hash) error {
 	m.ctrl.T.Helper()
@@ -1059,6 +1095,42 @@ func (c *MockBeaconStateMutatorSetConsolidationBalanceToConsumeCall) Do(f func(u
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateMutatorSetConsolidationBalanceToConsumeCall) DoAndReturn(f func(uint64)) *MockBeaconStateMutatorSetConsolidationBalanceToConsumeCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetCoreEntryBalance mocks base method.
+func (m *MockBeaconStateMutator) SetCoreEntryBalance(balance uint64) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetCoreEntryBalance", balance)
+}
+
+// SetCoreEntryBalance indicates an expected call of SetCoreEntryBalance.
+func (mr *MockBeaconStateMutatorMockRecorder) SetCoreEntryBalance(balance any) *MockBeaconStateMutatorSetCoreEntryBalanceCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetCoreEntryBalance", reflect.TypeOf((*MockBeaconStateMutator)(nil).SetCoreEntryBalance), balance)
+	return &MockBeaconStateMutatorSetCoreEntryBalanceCall{Call: call}
+}
+
+// MockBeaconStateMutatorSetCoreEntryBalanceCall wrap *gomock.Call
+type MockBeaconStateMutatorSetCoreEntryBalanceCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateMutatorSetCoreEntryBalanceCall) Return() *MockBeaconStateMutatorSetCoreEntryBalanceCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateMutatorSetCoreEntryBalanceCall) Do(f func(uint64)) *MockBeaconStateMutatorSetCoreEntryBalanceCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateMutatorSetCoreEntryBalanceCall) DoAndReturn(f func(uint64)) *MockBeaconStateMutatorSetCoreEntryBalanceCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

@@ -704,6 +704,7 @@ type BeaconChainConfig struct {
 	DomainPtcAttester                 common.Bytes4 `json:"DOMAIN_PTC_ATTESTER"`                                                                            // DomainPtcAttester defines the BLS signature domain for proto-danksharding attestation verification.
 	DomainProposerPreferences         common.Bytes4 `json:"DOMAIN_PROPOSER_PREFERENCES"`                                                                    // DomainProposerPreferences defines the BLS signature domain for proposer preferences.
 	DomainBuilderDeposit              common.Bytes4 `json:"DOMAIN_BUILDER_DEPOSIT"`                                                                         // DomainBuilderDeposit defines the BLS signature domain for builder deposits.
+	DomainOrbit                       common.Bytes4 `json:"DOMAIN_ORBIT"`
 
 	// Slasher constants.
 	PruneSlasherStoragePeriod uint64 `json:"-"` // PruneSlasherStoragePeriod defines the time period expressed in number of epochs were proof of stake network should prune attestation and block header store.
@@ -861,6 +862,10 @@ type BeaconChainConfig struct {
 	PtcSizeIzar                               uint64 `yaml:"PTC_SIZE_IZAR" spec:"true" json:"PTC_SIZE_IZAR,string"`
 	TimelySourceWeightIzar                    uint64 `yaml:"TIMELY_SOURCE_WEIGHT_IZAR" spec:"true" json:"TIMELY_SOURCE_WEIGHT_IZAR,string"`
 	TimelyHeadWeightIzar                      uint64 `yaml:"TIMELY_HEAD_WEIGHT_IZAR" spec:"true" json:"TIMELY_HEAD_WEIGHT_IZAR,string"`
+	CoreSize                                  uint64 `yaml:"CORE_SIZE" spec:"true" json:"CORE_SIZE,string"`
+	OrbitSize                                 uint64 `yaml:"ORBIT_SIZE" spec:"true" json:"ORBIT_SIZE,string"`
+	AttestingSetEpochs                        uint64 `yaml:"ATTESTING_SET_EPOCHS" spec:"true" json:"ATTESTING_SET_EPOCHS,string"`
+	AttestingSetLimit                         uint64 `yaml:"ATTESTING_SET_LIMIT" spec:"true" json:"ATTESTING_SET_LIMIT,string"`
 }
 
 // GetBlobParameters returns the blob parameters at a given epoch
@@ -1212,6 +1217,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	DomainPtcAttester:                 utils.Uint32ToBytes4(0x0C000000),
 	DomainProposerPreferences:         utils.Uint32ToBytes4(0x0D000000),
 	DomainBuilderDeposit:              utils.Uint32ToBytes4(0x0E000000),
+	DomainOrbit:                       utils.Uint32ToBytes4(0x12000000),
 
 	// Prysm constants.
 	ConfigName: "mainnet",
@@ -1366,6 +1372,10 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	PtcSizeIzar:                               32,
 	TimelySourceWeightIzar:                    15,
 	TimelyHeadWeightIzar:                      15,
+	CoreSize:                                  7168,
+	OrbitSize:                                 1024,
+	AttestingSetEpochs:                        3,
+	AttestingSetLimit:                         16384,
 }
 
 func mainnetConfig() BeaconChainConfig {

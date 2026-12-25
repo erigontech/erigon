@@ -154,6 +154,9 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 	if b.version == clparams.HezeVersion {
 		size += 4 + 4 // validator_pq_registrations, builder_pq_registrations offsets
 	}
+	if b.version >= clparams.IzarVersion {
+		size += 4 + 8 // attesting_sets offset, core_entry_balance
+	}
 
 	return size
 }
@@ -208,6 +211,9 @@ func (b *BeaconState) getSchema() []any {
 	if b.version == clparams.HezeVersion {
 		s = append(s, b.validatorPQRegistrations, b.builderPQRegistrations)
 	}
+	if b.version >= clparams.IzarVersion {
+		s = append(s, b.attestingSets, &b.coreEntryBalance)
+	}
 	return s
 }
 
@@ -245,6 +251,10 @@ func (b *BeaconState) prepareDecode(length, version int) error {
 	if b.version == clparams.HezeVersion {
 		b.validatorPQRegistrations = solid.NewValidatorPQRegistrationList(b.beaconConfig.ValidatorRegistryLimit)
 		b.builderPQRegistrations = solid.NewBuilderPQRegistrationList(b.beaconConfig.BuilderRegistryLimit)
+	}
+	if b.version >= clparams.IzarVersion {
+		b.attestingSets = solid.NewAttestingSets(int(b.beaconConfig.AttestingSetEpochs), int(b.beaconConfig.AttestingSetLimit))
+		b.coreEntryBalance = 0
 	}
 	b.validators.SetPQLayout(b.version >= clparams.IzarVersion)
 	progressive := b.version >= clparams.GloasVersion
@@ -332,6 +342,9 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 	if b.version == clparams.HezeVersion {
 		size += b.validatorPQRegistrations.EncodingSizeSSZ()
 		size += b.builderPQRegistrations.EncodingSizeSSZ()
+	}
+	if b.version >= clparams.IzarVersion {
+		size += b.attestingSets.EncodingSizeSSZ()
 	}
 	return
 }

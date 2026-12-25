@@ -312,6 +312,7 @@ func TestProcessEpochPQKeepsSyncCommittees(t *testing.T) {
 	s := pqEpochTestState(t, 64)
 	cfg := s.BeaconConfig()
 	require.NoError(t, s.SetSlot(cfg.EpochsPerSyncCommitteePeriod*cfg.SlotsPerEpoch-1))
+	require.NoError(t, state.InitializeAttestingSets(s))
 	before := *s.NextSyncCommittee()
 
 	require.NoError(t, statechange.ProcessEpoch(s))

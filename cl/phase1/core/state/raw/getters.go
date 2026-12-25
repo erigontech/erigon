@@ -475,3 +475,11 @@ func (b *BeaconState) GetBuilderPQRegistrations() *solid.ListSSZ[*solid.BuilderP
 func (b *BeaconState) GetPtcWindow() *solid.VectorSSZ[solid.Uint64VectorSSZ] {
 	return b.ptcWindow
 }
+
+func (b *BeaconState) GetAttestingSets() *solid.AttestingSets {
+	return b.attestingSets
+}
+
+func (b *BeaconState) GetCoreEntryBalance() uint64 {
+	return b.coreEntryBalance
+}

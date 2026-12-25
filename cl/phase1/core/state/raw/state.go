@@ -107,6 +107,10 @@ type BeaconState struct {
 	validatorPQRegistrations *solid.ListSSZ[*solid.ValidatorPQRegistration] // ProgressiveList[ValidatorPQRegistration]
 	builderPQRegistrations   *solid.ListSSZ[*solid.BuilderPQRegistration]   // ProgressiveList[BuilderPQRegistration]
 
+	// Izar
+	attestingSets    *solid.AttestingSets
+	coreEntryBalance uint64
+
 	// Position of each validator in validatorPQRegistrations (-1 if absent); nil until the second
 	// removal, because the first one scans the list. Every change of the list other than
 	// RemoveValidatorPQRegistration must be followed by SetValidatorPQRegistrations, which drops
@@ -168,6 +172,8 @@ func New(cfg *clparams.BeaconChainConfig) *BeaconState {
 		// heze
 		validatorPQRegistrations: solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit),
 		builderPQRegistrations:   solid.NewBuilderPQRegistrationList(cfg.BuilderRegistryLimit),
+		// izar
+		attestingSets: solid.NewAttestingSets(int(cfg.AttestingSetEpochs), int(cfg.AttestingSetLimit)),
 	}
 	state.init()
 	return state
@@ -257,6 +263,8 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 	if b.version >= clparams.IzarVersion {
 		delete(obj, "current_sync_committee")
 		delete(obj, "next_sync_committee")
+		obj["attesting_sets"] = b.attestingSets
+		obj["core_entry_balance"] = strconv.FormatUint(b.coreEntryBalance, 10)
 	}
 	if b.version.IsHezeLineage() {
 		for _, removed := range []string{"eth1_data", "eth1_data_votes", "eth1_deposit_index", "deposit_requests_start_index"} {

@@ -29,9 +29,19 @@ import (
 )
 
 var pqStateActiveFields = func() []bool {
-	active := slices.Clone(hezeStateActiveFields[:PtcWindowLeafIndex+1])
-	active[CurrentSyncCommitteeLeafIndex] = false
-	active[NextSyncCommitteeLeafIndex] = false
+	active := slices.Repeat([]bool{true}, StateLeafSizeIzar)
+	for _, gap := range []StateLeafIndex{
+		Eth1DataLeafIndex,
+		Eth1DataVotesLeafIndex,
+		Eth1DepositIndexLeafIndex,
+		CurrentSyncCommitteeLeafIndex,
+		NextSyncCommitteeLeafIndex,
+		DepositRequestsStartIndexLeafIndex,
+		ValidatorPQRegistrationsLeafIndex,
+		BuilderPQRegistrationsLeafIndex,
+	} {
+		active[gap] = false
+	}
 	return active
 }()
 
@@ -391,6 +401,11 @@ func (b *BeaconState) computeDirtyLeaves() error {
 	if b.version == clparams.HezeVersion {
 		beaconStateHasher.addHash(ValidatorPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.validatorPQRegistrations.HashSSZProgressive(nil) })
 		beaconStateHasher.addHash(BuilderPQRegistrationsLeafIndex, func() ([32]byte, error) { return b.builderPQRegistrations.HashSSZProgressive(nil) })
+	}
+
+	if b.version >= clparams.IzarVersion {
+		beaconStateHasher.add(AttestingSetsLeafIndex, b.attestingSets)
+		beaconStateHasher.add(CoreEntryBalanceLeafIndex, b.coreEntryBalance)
 	}
 
 	return beaconStateHasher.run()

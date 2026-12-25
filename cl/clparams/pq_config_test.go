@@ -97,10 +97,19 @@ func TestPQPresetDefaults(t *testing.T) {
 	require.Equal(t, cfg.WeightDenominator, uint64(15+26+15)+cfg.ProposerWeight)
 	require.Equal(t, uint64(512), cfg.PtcSizeForVersion(HezeVersion))
 	require.Equal(t, uint64(32), cfg.PtcSizeForVersion(IzarVersion))
+	require.Equal(t, uint64(7168), cfg.CoreSize)
+	require.Equal(t, uint64(1024), cfg.OrbitSize)
+	require.Equal(t, uint64(3), cfg.AttestingSetEpochs)
+	require.Equal(t, uint64(16384), cfg.AttestingSetLimit)
+	require.Equal(t, [4]byte{0x12, 0x00, 0x00, 0x00}, [4]byte(cfg.DomainOrbit))
 
 	ApplyMinimalPreset(&cfg)
 	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(HezeVersion))
 	require.Equal(t, uint64(8), cfg.PtcSizeForVersion(IzarVersion))
+	require.Equal(t, uint64(7168), cfg.CoreSize)
+	require.Equal(t, uint64(1024), cfg.OrbitSize)
+	require.Equal(t, uint64(3), cfg.AttestingSetEpochs)
+	require.Equal(t, uint64(16384), cfg.AttestingSetLimit)
 }
 
 func TestCustomConfigIzarCommitteeSize(t *testing.T) {

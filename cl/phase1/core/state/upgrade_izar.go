@@ -68,6 +68,9 @@ func (b *CachingBeaconState) UpgradeToIzar() error {
 	if err := b.reinitCaches(nil); err != nil {
 		return fmt.Errorf("UpgradeToIzar: %w", err)
 	}
+	if err := InitializeAttestingSets(b); err != nil {
+		return fmt.Errorf("UpgradeToIzar: %w", err)
+	}
 
 	if err := b.redrawIzarProposerLookahead(epoch); err != nil {
 		return fmt.Errorf("UpgradeToIzar: %w", err)
