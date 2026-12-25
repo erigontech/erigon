@@ -587,3 +587,29 @@ func TestHandleEndpoint_JSONEdgePaths(t *testing.T) {
 		require.Equal(t, http.StatusNotAcceptable, rr.Code)
 	})
 }
+
+func TestAcceptsJSON(t *testing.T) {
+	for _, tc := range []struct {
+		accept string
+		want   bool
+	}{
+		{"", true},
+		{"application/json", true},
+		{"application/*", true},
+		{"*/*", true},
+		{"text/html", true},
+		{"application/json;q=0.1, application/*;q=0", true},
+		{"application/*;q=0.1, */*;q=0", true},
+		{"application/octet-stream, */*;q=0.1", true},
+		{"application/json;q=0", false},
+		{"application/json;q=0, */*", false},
+		{"application/json;q=0, application/*", false},
+		{"application/json;q=0, text/html", false},
+		{"application/*;q=0, */*", false},
+		{"*/*;q=0", false},
+		{"text/csv", false},
+		{"application/octet-stream", false},
+	} {
+		require.Equal(t, tc.want, AcceptsJSON(tc.accept), tc.accept)
+	}
+}

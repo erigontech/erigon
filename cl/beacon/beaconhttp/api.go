@@ -274,6 +274,19 @@ func WillEncodeSSZ(accept string) bool {
 	return responseEncodingForAccept(accept, true) == responseEncodingSSZ
 }
 
+func AcceptsJSON(accept string) bool {
+	if accept == "" {
+		return true
+	}
+	for _, mediaRange := range []string{"application/json", "application/*", "*/*"} {
+		if q, ok := acceptQuality(accept, mediaRange); ok {
+			return q > 0
+		}
+	}
+	htmlQ, _ := acceptQuality(accept, "text/html")
+	return htmlQ > 0
+}
+
 type responseEncoding int
 
 const (

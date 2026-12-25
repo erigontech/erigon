@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -115,6 +116,12 @@ func (a *ApiHandler) GetEthV1BeaconLightClientUpdates(w http.ResponseWriter, r *
 		beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("count is required")).WriteTo(w)
 		return
 	}
+
+	if !beaconhttp.AcceptsJSON(strings.Join(r.Header.Values("Accept"), ",")) {
+		beaconhttp.NewEndpointError(http.StatusNotAcceptable, errors.New("this endpoint only serves application/json")).WriteTo(w)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
 
 	resp := []any{}
 	if err := a.requireLightClient(); err != nil {
