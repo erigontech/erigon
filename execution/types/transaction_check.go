@@ -260,15 +260,11 @@ func (r *rlpReader) uint64() uint64 {
 	return v
 }
 
-func (r *rlpReader) bytes() []byte {
-	kind, content := r.next()
-	if r.err == nil && kind == rlp.List {
+// bytes skips a string of any size.
+func (r *rlpReader) bytes() {
+	if kind, _ := r.next(); r.err == nil && kind == rlp.List {
 		r.err = rlp.ErrExpectedString
 	}
-	if r.err != nil {
-		return nil
-	}
-	return content
 }
 
 // fixed returns a string of exactly size bytes, size > 1.

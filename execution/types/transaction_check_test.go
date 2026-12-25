@@ -124,7 +124,7 @@ func decodeTransactionBinary(data []byte) ([]common.Hash, error) {
 func TestCheckTransactionBinaryMatchesDecoder(t *testing.T) {
 	for _, sample := range checkTransactionSamples(t) {
 		for _, data := range mutations(sample) {
-			if len(data) > 0 && data[0] >= 0x80 && data[0] < 0xc0 {
+			if TypedTransactionMarshalledAsRlpString(data) {
 				continue // a typed transaction inside an RLP string, which payloads reject before decoding
 			}
 			wantHashes, wantErr := decodeTransactionBinary(data)
@@ -239,35 +239,26 @@ func blockAccessListSamples(t *testing.T) [][]byte {
 	return samples
 }
 
-// decodeBlockAccessListForBlock returns the items of data, or the error of the checks CheckBlockAccessListBytes makes.
-func decodeBlockAccessListForBlock(data []byte, txCount int) (uint64, error) {
+// decodeBlockAccessListForBlock returns the error of the checks CheckBlockAccessListBytes makes, with the decoder.
+func decodeBlockAccessListForBlock(data []byte, txCount int) error {
 	sidecar, err := DecodeBlockAccessListSidecarForBlock(bytes.Clone(data), math.MaxUint64, txCount)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	if err := sidecar.ValidateForBlock(math.MaxUint64, txCount); err != nil {
-		return 0, err
-	}
-	var items uint64
-	bal := sidecar.BlockAccessList()
-	for i := range bal {
-		items += 1 + uint64(len(bal[i].StorageChanges)+len(bal[i].StorageReads))
-	}
-	return items, nil
+	return sidecar.ValidateForBlock(math.MaxUint64, txCount)
 }
 
 func TestCheckBlockAccessListBytesMatchesDecoder(t *testing.T) {
 	for _, sample := range blockAccessListSamples(t) {
 		for _, data := range mutations(sample) {
 			for _, txCount := range []int{0, 1, 3} {
-				wantItems, wantErr := decodeBlockAccessListForBlock(data, txCount)
-				items, err := CheckBlockAccessListBytes(data, txCount)
+				wantErr := decodeBlockAccessListForBlock(data, txCount)
+				err := CheckBlockAccessListBytes(data, txCount)
 				if wantErr != nil {
 					require.Error(t, err, "%x with %d transactions fails with %v", data, txCount, wantErr)
 					continue
 				}
 				require.NoError(t, err, "%x with %d transactions", data, txCount)
-				require.Equal(t, wantItems, items, "%x", data)
 			}
 		}
 	}
@@ -276,7 +267,7 @@ func TestCheckBlockAccessListBytesMatchesDecoder(t *testing.T) {
 func TestCheckBlockAccessListBytesDoesNotAllocate(t *testing.T) {
 	for _, sample := range blockAccessListSamples(t) {
 		allocs := testing.AllocsPerRun(10, func() {
-			_, _ = CheckBlockAccessListBytes(sample, 3)
+			_ = CheckBlockAccessListBytes(sample, 3)
 		})
 		require.Zero(t, allocs, "%x", sample)
 	}

@@ -28,25 +28,24 @@ import (
 )
 
 // CheckBlockAccessListBytes returns an error if DecodeBlockAccessListSidecarForBlock or ValidateForBlock reject data
-// for a reason other than ErrBlockAccessListTooLarge, and the number of items the gas limit bounds. It allocates
-// nothing, so it can check a list that is too large to decode.
-func CheckBlockAccessListBytes(data []byte, txCount int) (items uint64, err error) {
+// for a reason other than ErrBlockAccessListTooLarge. It allocates nothing, so it can check a list that is too large
+// to decode.
+func CheckBlockAccessListBytes(data []byte, txCount int) error {
 	top := rlpReader{rest: data}
 	list := top.list()
 	if top.err != nil {
-		return 0, top.err
+		return top.err
 	}
 	if len(top.rest) != 0 {
-		return 0, errors.New("trailing bytes after block access list")
+		return errors.New("trailing bytes after block access list")
 	}
 	maxIndex := uint64(txCount) + 1
 	var prevAddress []byte
 	for list.more() {
-		items++
 		account := list.list()
 		address := account.fixed(length.Addr)
 		if account.err == nil && prevAddress != nil && bytes.Compare(prevAddress, address) >= 0 {
-			return 0, fmt.Errorf("%w: account addresses must be strictly increasing", ErrInvalidBlockAccessList)
+			return fmt.Errorf("%w: account addresses must be strictly increasing", ErrInvalidBlockAccessList)
 		}
 		prevAddress = address
 
@@ -54,19 +53,18 @@ func CheckBlockAccessListBytes(data []byte, txCount int) (items uint64, err erro
 		slotsBody := slots.rest
 		var prevSlot []byte
 		for slots.more() {
-			items++
 			slot := slots.list()
 			key := slot.uint(length.Hash)
 			if slot.err == nil && prevSlot != nil && compareRLPInts(prevSlot, key) >= 0 {
-				return 0, fmt.Errorf("%w: slots must be strictly increasing", ErrInvalidBlockAccessList)
+				return fmt.Errorf("%w: slots must be strictly increasing", ErrInvalidBlockAccessList)
 			}
 			prevSlot = key
 			changes := slot.list()
 			if changes.err == nil && len(changes.rest) == 0 {
-				return 0, fmt.Errorf("%w: empty slot changes", ErrInvalidBlockAccessList)
+				return fmt.Errorf("%w: empty slot changes", ErrInvalidBlockAccessList)
 			}
 			if err := checkBlockAccessChanges(&changes, maxIndex, uint256Change); err != nil {
-				return 0, err
+				return err
 			}
 			slot.end(&changes)
 			slots.end(&slot)
@@ -77,29 +75,28 @@ func CheckBlockAccessListBytes(data []byte, txCount int) (items uint64, err erro
 		readsBody := reads.rest
 		var prevRead []byte
 		for reads.more() {
-			items++
 			key := reads.uint(length.Hash)
 			if reads.err == nil && prevRead != nil && compareRLPInts(prevRead, key) >= 0 {
-				return 0, fmt.Errorf("%w: storage reads must be strictly increasing", ErrInvalidBlockAccessList)
+				return fmt.Errorf("%w: storage reads must be strictly increasing", ErrInvalidBlockAccessList)
 			}
 			prevRead = key
 		}
 		account.end(&reads)
 		if account.err == nil && slotsAndReadsOverlap(slotsBody, readsBody) {
-			return 0, fmt.Errorf("%w: storage key in both changes and reads", ErrInvalidBlockAccessList)
+			return fmt.Errorf("%w: storage key in both changes and reads", ErrInvalidBlockAccessList)
 		}
 
 		for _, value := range [...]changeValue{uint256Change, uint64Change, codeChange} {
 			changes := account.list()
 			if err := checkBlockAccessChanges(&changes, maxIndex, value); err != nil {
-				return 0, err
+				return err
 			}
 			account.end(&changes)
 		}
 		list.end(&account)
 	}
 	top.end(&list)
-	return items, top.err
+	return top.err
 }
 
 type changeValue uint8

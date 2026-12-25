@@ -1389,9 +1389,10 @@ func TestSSZRESTPayloadWitnessOmittedWhenNotValid(t *testing.T) {
 	require.Nil(t, witness)
 }
 
-// A payload with more transactions than its gas limit allows is rejected without decoding its transactions, and
-// reports its parent as the latest valid ancestor when the parent is valid. An invalid entry still gets a null
-// latestValidHash.
+// A payload with more transactions than its gas limit allows is rejected without decoding its built-in transaction
+// types; frame transactions and types added with RegisterTxType are decoded one at a time (CheckTransactionBinary
+// decodes them). It reports its parent as the latest valid ancestor when the parent is valid. An invalid entry still
+// gets a null latestValidHash.
 func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) {
 	const txCount = 10_000
 	to := common.Address{0x1}
@@ -1568,7 +1569,8 @@ func TestSSZRESTNewPayloadExcessTransactionsValidatesBlockAccessList(t *testing.
 			}},
 			wantErr: types.ErrInvalidBlockAccessList.Error(),
 		},
-		{name: "change at the last transaction index", gasLimit: twoTransactions, bal: types.BlockAccessList{balance(0x2, txCount-1)}, wantErr: "gas limit reached", wantLatestValid: true},
+		// Index 0 is the pre-execution change, so the last of the three transactions has index txCount.
+		{name: "change at the last transaction index", gasLimit: twoTransactions, bal: types.BlockAccessList{balance(0x2, txCount)}, wantErr: "gas limit reached", wantLatestValid: true},
 		{name: "over the item limit only", gasLimit: 1, bal: types.BlockAccessList{balance(0x2, txCount-1), balance(0x3, txCount+1)}, wantErr: "gas limit reached", wantLatestValid: true},
 		{name: "over the item limit and unordered", gasLimit: 1, bal: types.BlockAccessList{balance(0x3, 1), balance(0x2, 1)}, wantErr: "account addresses must be strictly increasing"},
 		{name: "over the item limit and past the post-execution index", gasLimit: 1, bal: types.BlockAccessList{balance(0x2, txCount+2)}, wantErr: "exceeds len(transactions)+1"},
