@@ -17,6 +17,7 @@
 package cltypes_test
 
 import (
+	"encoding/json"
 	"math"
 	"testing"
 
@@ -53,6 +54,18 @@ func TestNewDataColumnSidecarWithVersionFulu(t *testing.T) {
 	assert.NotNil(t, sidecar.KzgCommitments, "KzgCommitments should be initialized for Fulu")
 	assert.NotNil(t, sidecar.SignedBlockHeader, "SignedBlockHeader should be initialized for Fulu")
 	assert.NotNil(t, sidecar.KzgCommitmentsInclusionProof, "KzgCommitmentsInclusionProof should be initialized for Fulu")
+}
+
+func TestDataColumnSidecarJSONEncodesSlotAsString(t *testing.T) {
+	sidecar := cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion)
+	sidecar.Slot = math.MaxUint64
+
+	encoded, err := json.Marshal(sidecar)
+	require.NoError(t, err)
+
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(encoded, &fields))
+	require.Equal(t, `"18446744073709551615"`, string(fields["slot"]))
 }
 
 func TestNewDataColumnSidecarWithVersionGloas(t *testing.T) {
