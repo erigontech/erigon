@@ -89,7 +89,7 @@ func TestUpgradeToIzarKeepsLockedBalanceOfLegacySource(t *testing.T) {
 func TestUpgradeToIzarKeepsEpochsOfWithdrawableLegacyValidator(t *testing.T) {
 	s := New(&clparams.MainnetBeaconConfig)
 	require.NoError(t, utils.DecodeSSZSnappy(s, izarUpgradePre, int(clparams.HezeVersion)))
-	const legacy = 4
+	const legacy = 3
 	epoch := Epoch(s)
 	require.NoError(t, s.SetExitEpochForValidatorAtIndex(legacy, epoch-2))
 	require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(legacy, epoch-1))
