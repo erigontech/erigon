@@ -56,7 +56,7 @@ type executionBodyPrunedBlockReader struct {
 }
 
 func (executionBodyPrunedBlockReader) ReadBlockByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
-	return nil, snapshot_format.ErrExecutionBodyNotFound
+	return nil, fmt.Errorf("read block: %w", snapshot_format.ErrExecutionBodyNotFound)
 }
 
 type failingBeginRoDB struct {
