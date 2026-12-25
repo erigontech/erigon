@@ -77,6 +77,7 @@ func TestDumpCaplinStateDoesNotCountAShortSegment(t *testing.T) {
 	}{
 		{name: "rows present", table: kv.BalancesDump, getter: row, dumpedAgain: true},
 		{name: "rows missing", table: kv.BlockRoot, getter: noRow},
+		{name: "rows present, dump holds a view", table: kv.ValidatorEffectiveBalance, getter: row, dumpedAgain: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, logger := t.Context(), log.New()
@@ -107,6 +108,50 @@ func TestDumpCaplinStateDoesNotCountAShortSegment(t *testing.T) {
 			require.Equal(t, uint64(1000), s.ContiguousCoverageEnd(c.table))
 		})
 	}
+}
+
+func openSegmentCount(s *CaplinStateSnapshots, table, segName string) int {
+	count := 0
+	countOpen := func(sn *DirtySegment) {
+		if sn.Decompressor != nil && sn.FileName() == segName {
+			count++
+		}
+	}
+	s.WalkDirtySegments(s.typeEnums[table], func(sn *DirtySegment) bool {
+		countOpen(sn)
+		return true
+	})
+	s.dirtyLock.RLock()
+	defer s.dirtyLock.RUnlock()
+	s.forEachRetired(countOpen)
+	return count
+}
+
+func TestDumpCaplinStateOpensAShortSegmentOnceWhileAViewIsOpen(t *testing.T) {
+	ctx, logger := t.Context(), log.New()
+	dirs := datadir.New(t.TempDir())
+	segName, err := caplinStateFileName(kv.BlockRoot, 0, 1000)
+	require.NoError(t, err)
+	writeCaplinStateSegment(t, filepath.Join(dirs.SnapCaplin, segName), 500)
+
+	noRow := func(uint64) ([]byte, []byte, error) { return nil, nil, nil }
+	types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{kv.BlockRoot: noRow}}
+	s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
+	t.Cleanup(s.Close)
+	require.NoError(t, s.OpenFolder())
+	view := s.View()
+	defer view.Close()
+
+	for range 3 {
+		require.NoError(t, s.OpenFolder())
+	}
+	require.Equal(t, 1, openSegmentCount(s, kv.BlockRoot, segName))
+
+	for range 3 {
+		require.NoError(t, s.DumpCaplinState(ctx, 1000, 1000, 0, dirs, 1, log.LvlDebug, logger))
+		require.NoError(t, s.OpenFolder())
+	}
+	require.Equal(t, 1, openSegmentCount(s, kv.BlockRoot, segName))
 }
 
 func TestDumpCaplinStateTriesAFailedIndexBuildOnce(t *testing.T) {

@@ -359,6 +359,7 @@ func TestCaplinStateRemoveOverlapsKeepsSubsetWithoutIndexedSuperset(t *testing.T
 	subSeg, subIdx := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
 	supSeg, supIdx := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 100_000, logger)
 	require.NoError(t, dir2.RemoveFile(supIdx))
+	writeCaplinStateSegment(t, supSeg, 100_000)
 
 	s := openTestCaplinStateSnapshots(t, dirs, table, logger)
 	require.NoError(t, s.RemoveOverlaps(nil))
