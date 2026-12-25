@@ -909,6 +909,11 @@ func (b *blockService) validateGossip(ctx context.Context, msg *cltypes.SignedBe
 		if msg.Block.Slot <= finalizedStartSlot {
 			return fmt.Errorf("%w: block slot %d is not after finalized slot %d", ErrIgnore, msg.Block.Slot, finalizedStartSlot)
 		}
+		if blockVersion >= clparams.IzarVersion {
+			if err := validateIzarBlockSignatureCounts(b.beaconCfg, msg.Block.Body); err != nil {
+				return err
+			}
+		}
 		if ok, err := eth2.VerifyBlockSignature(headState, msg); err != nil {
 			// The head state can predate the proposer, which only the parent's state is sure to know.
 			if _, parentKnown := b.forkchoiceStore.GetHeader(msg.Block.ParentRoot); errors.Is(err, raw.ErrInvalidValidatorIndex) && !parentKnown {
@@ -1187,6 +1192,45 @@ func (b *blockService) finishBlockValidationContext(key blockValidationContextKe
 		b.validationCache.Add(key, validationContext)
 	}
 	close(call.done)
+}
+
+func validateIzarBlockSignatureCounts(cfg *clparams.BeaconChainConfig, body *cltypes.BeaconBody) error {
+	if !state.HasValidSignatureCounts(cfg, body) {
+		return errors.New("too many signatures")
+	}
+	if err := solid.RangeErr(body.Attestations, func(_ int, att *solid.Attestation, _ int) error {
+		if att == nil || att.AggregationBits == nil {
+			return errors.New("attestation has the wrong number of signatures")
+		}
+		sigCount := 0
+		if att.XMSSSignatures != nil {
+			sigCount = att.XMSSSignatures.Len()
+		}
+		if sigCount != att.AggregationBits.SetBitCount() {
+			return errors.New("attestation has the wrong number of signatures")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return solid.RangeErr(body.AttesterSlashings, func(_ int, slashing *cltypes.AttesterSlashing, _ int) error {
+		if slashing == nil {
+			return errors.New("missing attester slashing")
+		}
+		for number, indexed := range [2]*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+			if indexed == nil || indexed.AttestingIndices == nil {
+				return fmt.Errorf("attester slashing attestation %d has the wrong number of signatures", number+1)
+			}
+			sigCount := 0
+			if indexed.XMSSSignatures != nil {
+				sigCount = indexed.XMSSSignatures.Len()
+			}
+			if sigCount != indexed.AttestingIndices.Length() {
+				return fmt.Errorf("attester slashing attestation %d has the wrong number of signatures", number+1)
+			}
+		}
+		return nil
+	})
 }
 
 func validateGloasBlockBodyLimits(cfg *clparams.BeaconChainConfig, body *cltypes.BeaconBody) error {

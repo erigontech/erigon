@@ -1024,7 +1024,11 @@ var (
 	}
 	CaplinTelemetryEventsFlag = cli.StringFlag{
 		Name:  "caplin.telemetry-events",
-		Usage: "Comma-separated eth.telemetry event families to export over OTLP, no spaces (pq,cl). The OTEL_EXPORTER_OTLP_* and OTEL_RESOURCE_ATTRIBUTES (eth.node.id) variables configure the export",
+		Usage: "Comma-separated eth.telemetry event families to export over OTLP, no spaces (orbit,cl,cl-attestation). The OTEL_EXPORTER_OTLP_* and OTEL_RESOURCE_ATTRIBUTES (eth.node.id) variables configure the export",
+	}
+	CaplinTelemetryAttestationSlotsFlag = cli.StringFlag{
+		Name:  "caplin.telemetry-attestation-slots",
+		Usage: "Comma-separated zero-based slot offsets within an epoch to sample for cl-attestation telemetry (e.g. 4,8,16,24). Omit to sample all slots",
 	}
 	CaplinUseEngineApiFlag = cli.BoolFlag{
 		Name:  "caplin.use-engine-api",
@@ -2162,6 +2166,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	cfg.CaplinConfig.SubscribeAllTopics = ctx.Bool(CaplinSubscribeAllTopicsFlag.Name)
 	cfg.CaplinConfig.MaxPeerCount = ctx.Uint64(CaplinMaxPeerCount.Name)
 	cfg.CaplinConfig.TelemetryEvents = ctx.String(CaplinTelemetryEventsFlag.Name)
+	cfg.CaplinConfig.TelemetryAttestationSlots = ctx.String(CaplinTelemetryAttestationSlotsFlag.Name)
 
 	cfg.CaplinConfig.SentinelAddr = ctx.String(SentinelAddrFlag.Name)
 	cfg.CaplinConfig.SentinelPort = ctx.Uint64(SentinelPortFlag.Name)

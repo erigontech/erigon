@@ -49,9 +49,11 @@ func (c *CommitteeSubscribeMgmt) subscribeForUpcomingProposal() {
 	currentSlot := c.ethClock.GetCurrentSlot()
 	var (
 		proposalSlot uint64
+		headVersion  = c.beaconConfig.GetCurrentStateVersion(currentSlot / c.beaconConfig.SlotsPerEpoch)
 		found        bool
 	)
 	if err := c.syncedData.ViewHeadState(func(s *state.CachingBeaconState) error {
+		headVersion = s.Version()
 		proposalSlot, found = lastLocalProposal(s.ProposerIndexFromLookahead, c.validatorParams.HasAttachedValidator, currentSlot)
 		return nil
 	}); err != nil || !found {
@@ -59,7 +61,7 @@ func (c *CommitteeSubscribeMgmt) subscribeForUpcomingProposal() {
 	}
 	// Topic expiries only grow, so the duty and persistent subnets keep theirs, and windows of close proposals merge.
 	expiry := c.ethClock.GetSlotTime(proposalSlot + 1)
-	for subnet := range c.netConfig.AttestationSubnetCount {
+	for subnet := range c.netConfig.AttestationSubnetCountForVersion(headVersion) {
 		if err := c.gossipManager.SubscribeWithExpiry(gossip.TopicNameBeaconAttestation(subnet), expiry); err != nil {
 			log.Debug("[CommitteeSubscribeMgmt] failed to subscribe attestation subnet for a local proposal", "subnet", subnet, "proposalSlot", proposalSlot, "err", err)
 		}

@@ -121,6 +121,7 @@ func processRewardsAndPenaltiesIzar(s abstract.BeaconState, eligibleValidators [
 	rewardDenominator := (previousAtteBalance / beaconConfig.EffectiveBalanceIncrement) * beaconConfig.WeightDenominator
 	inactivityLeaking := state.InactivityLeaking(s)
 	targetFlag := int(beaconConfig.TimelyTargetFlagIndex)
+	baseRewardPerIncrement := s.BaseRewardPerIncrement()
 	balances := make([]uint64, len(eligibleValidators))
 	baseRewardPerIncrement := s.BaseRewardPerIncrement()
 

@@ -28,6 +28,8 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
+func noDeliveredID() string { panic("delivered ID requested") }
+
 func TestCLPublicationOfABuiltBlock(t *testing.T) {
 	cl, e, exporter := newTestCL(t, 12*time.Second)
 	exporter.take(t, e)

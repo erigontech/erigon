@@ -95,3 +95,20 @@ func TestComputeSubnetsForSyncCommittee(t *testing.T) {
 	_, err = ComputeSubnetsForSyncCommittee(s, 0, 3)
 	require.Error(t, err)
 }
+
+func TestComputeSubscribedSubnetsIzar(t *testing.T) {
+	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	beaconConfig.AltairForkEpoch, beaconConfig.BellatrixForkEpoch, beaconConfig.CapellaForkEpoch, beaconConfig.DenebForkEpoch = 0, 0, 0, 0
+	beaconConfig.ElectraForkEpoch, beaconConfig.FuluForkEpoch, beaconConfig.GloasForkEpoch, beaconConfig.HezeForkEpoch = 0, 0, 0, 0
+	beaconConfig.IzarForkEpoch = 10
+	beaconConfig.InitializeForkSchedule()
+
+	nodeID := enode.HexID(strings.Repeat("0c", 32))
+	pre, err := ComputeSubscribedSubnets(beaconConfig, networkConfig, nodeID, 9)
+	require.NoError(t, err)
+	require.Len(t, pre, 2)
+
+	atIzar, err := ComputeSubscribedSubnets(beaconConfig, networkConfig, nodeID, 10)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0}, atIzar)
+}

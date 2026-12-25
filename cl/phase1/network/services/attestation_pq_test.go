@@ -150,15 +150,52 @@ func TestAttestationServicePQ(t *testing.T) {
 
 	t.Run("valid signature", func(t *testing.T) {
 		service, pqPool := f.attestationService(t)
+		zero := uint64(0)
 		att := newAttestation(f.sign(t, attester, message))
-		require.NoError(t, service.ProcessMessage(t.Context(), &subnet, att))
+		require.NoError(t, service.ProcessMessage(t.Context(), &zero, att))
 		require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
-		require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, att), ErrIgnore)
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), ErrIgnore)
 	})
 	t.Run("signature of another validator", func(t *testing.T) {
 		service, _ := f.attestationService(t)
+		zero := uint64(0)
 		att := newAttestation(f.sign(t, f.committee[0], message))
-		require.ErrorIs(t, service.ProcessMessage(t.Context(), &subnet, att), pq.ErrInvalidSignature)
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), &zero, att), pq.ErrInvalidSignature)
+	})
+	t.Run("wrong subnet rejected at izar", func(t *testing.T) {
+		service, _ := f.attestationService(t)
+		wrongSubnet := uint64(1)
+		att := newAttestation(f.sign(t, attester, message))
+		err := service.ProcessMessage(t.Context(), &wrongSubnet, att)
+		require.ErrorContains(t, err, "wrong subnet")
+	})
+	t.Run("slot mapping uses single subnet at izar", func(t *testing.T) {
+		service, pqPool := f.attestationService(t)
+		// Slot 1 gives subnet 1 with 64 subnets; at Izar it must map to subnet 0.
+		require.Equal(t, uint64(1), subnet)
+		zero := uint64(0)
+		att := newAttestation(f.sign(t, attester, message))
+		require.NoError(t, service.ProcessMessage(t.Context(), &zero, att))
+		require.Equal(t, []*solid.SingleAttestation{att.SingleAttestation}, pqPool.Singles())
+	})
+	t.Run("target epoch older than head previous epoch ignored", func(t *testing.T) {
+		service, _ := f.attestationService(t)
+		headCopy, err := f.headState.Copy()
+		require.NoError(t, err)
+		require.NoError(t, headCopy.SetSlot(2*f.cfg.SlotsPerEpoch))
+		require.NoError(t, f.syncedData.OnHeadState(headCopy))
+		// Clock at epoch 1 allows epoch 0 as previous epoch, while head is already at epoch 2.
+		f.clock = eth_clock.NewEthereumClock(uint64(time.Now().Unix())-f.cfg.SlotsPerEpoch*f.cfg.SecondsPerSlot-1, common.Hash{}, f.cfg)
+		service.(*attestationService).ethClock = f.clock
+		f.fc.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+			t.Fatal("must not build target checkpoint state")
+			return nil, 0, nil
+		}
+		att := newAttestation(f.sign(t, attester, message))
+		zero := uint64(0)
+		err = service.ProcessMessage(t.Context(), &zero, att)
+		require.ErrorIs(t, err, ErrIgnore)
+		require.ErrorContains(t, err, "older than head state's previous epoch")
 	})
 }
 

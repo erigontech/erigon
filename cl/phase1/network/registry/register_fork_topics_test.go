@@ -294,7 +294,9 @@ func TestIzarDigestSubscribesOnlyIzarTopics(t *testing.T) {
 	} {
 		require.NotContains(t, names, removed)
 	}
-	require.Equal(t, int(clparams.NetworkConfigs[chainspec.MainnetChainID].AttestationSubnetCount), countPrefix(names, "beacon_attestation_"))
+	require.Equal(t, 1, countPrefix(names, "beacon_attestation_"))
+	require.Contains(t, names, clgossip.TopicNameBeaconAttestation(0))
+	require.NotContains(t, names, clgossip.TopicNameBeaconAttestation(1))
 	require.Contains(t, names, clgossip.TopicNameBeaconBlock)
 }
 
@@ -369,9 +371,7 @@ func requireIzarTopics(t *testing.T, h *forkTopicsHarness, digest common.Bytes4)
 		clgossip.TopicNameProposerPreferences,
 	}
 	want = append(want, gloasTopicNames...)
-	for i := range uint64(64) {
-		want = append(want, clgossip.TopicNameBeaconAttestation(i))
-	}
+	want = append(want, clgossip.TopicNameBeaconAttestation(0))
 	for i := range uint64(128) {
 		want = append(want, clgossip.TopicNameDataColumnSidecar(i))
 	}

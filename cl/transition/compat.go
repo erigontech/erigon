@@ -36,7 +36,11 @@ var (
 )
 
 func TransitionState(s abstract.BeaconState, block *cltypes.SignedBeaconBlock, blockRewardsCollector *eth2.BlockRewardsCollector, fullValidation bool) error {
-	cvm := &eth2.Impl{FullValidation: fullValidation, BlockRewardsCollector: blockRewardsCollector}
+	return TransitionStateWithObserver(s, block, blockRewardsCollector, fullValidation, nil)
+}
+
+func TransitionStateWithObserver(s abstract.BeaconState, block *cltypes.SignedBeaconBlock, blockRewardsCollector *eth2.BlockRewardsCollector, fullValidation bool, observer eth2.BlockVerificationObserver) error {
+	cvm := &eth2.Impl{FullValidation: fullValidation, BlockRewardsCollector: blockRewardsCollector, BlockVerificationObserver: observer}
 	return machine2.TransitionState(cvm, s, block)
 }
 
@@ -46,7 +50,11 @@ func TransitionStateForReplay(s abstract.BeaconState, block *cltypes.SignedBeaco
 }
 
 func TransitionStateFromPrecomputedEpochState(s abstract.BeaconState, block *cltypes.SignedBeaconBlock, blockRewardsCollector *eth2.BlockRewardsCollector, fullValidation bool) error {
-	cvm := &eth2.Impl{FullValidation: fullValidation, BlockRewardsCollector: blockRewardsCollector}
+	return TransitionStateFromPrecomputedEpochStateWithObserver(s, block, blockRewardsCollector, fullValidation, nil)
+}
+
+func TransitionStateFromPrecomputedEpochStateWithObserver(s abstract.BeaconState, block *cltypes.SignedBeaconBlock, blockRewardsCollector *eth2.BlockRewardsCollector, fullValidation bool, observer eth2.BlockVerificationObserver) error {
+	cvm := &eth2.Impl{FullValidation: fullValidation, BlockRewardsCollector: blockRewardsCollector, BlockVerificationObserver: observer}
 	return machine2.TransitionStateFromPrecomputedEpochState(cvm, s, block)
 }
 

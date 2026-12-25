@@ -340,7 +340,8 @@ func (p *p2pManager) setupENR() error {
 	if p.cfg.SubscribeAllTopics {
 		// Advertise every attestation and sync committee subnet of the current fork
 		// so that peers see us as a useful node and keep us connected.
-		for i := range p.cfg.NetworkConfig.AttestationSubnetCount {
+		version := p.cfg.BeaconConfig.GetCurrentStateVersion(p.ethClock.GetCurrentEpoch())
+		for i := range p.cfg.NetworkConfig.AttestationSubnetCountForVersion(version) {
 			p.attnets.SetBitAt(i, true)
 		}
 		p.syncnets[0] = 0x0f
@@ -449,6 +450,8 @@ func (p *p2pManager) publishENR() error {
 	if version >= clparams.IzarVersion {
 		clear(p.syncnets)
 		remove = append(remove, enr.WithEntry(cfg.SyncCommsSubnetKey, nil))
+		clear(p.attnets)
+		p.attnets.SetBitAt(0, true)
 	} else {
 		subnets := p.syncnets.Bytes()
 		if !version.HasSyncCommittee() {
