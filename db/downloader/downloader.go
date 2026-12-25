@@ -1774,6 +1774,7 @@ func openMdbx(
 type regularFilesStorage struct {
 	storage.ClientImplCloser
 	dir      string
+	name     string
 	rejected chan error
 }
 
@@ -1827,6 +1828,12 @@ func (s regularFilesStorage) OpenTorrent(ctx context.Context, info *metainfo.Inf
 		exists, err := dir.FileExist(p)
 		if err != nil {
 			return storage.TorrentImpl{}, err
+		}
+		own := p == filepath.Join(s.dir, s.name)
+		if base, isIndex := strings.CutSuffix(p, ".idx"); isIndex && exists == own {
+			if exists, err = dir.FileExist(base + ".seg"); err != nil {
+				return storage.TorrentImpl{}, err
+			}
 		}
 		if exists {
 			return storage.TorrentImpl{}, fmt.Errorf("refusing to open private Caplin file %s", p)
@@ -2166,6 +2173,7 @@ func (d *Downloader) addTorrent(name string, infoHash metainfo.Hash) (t *torrent
 	}
 	opts := d.makeAddTorrentOpts(infoHash)
 	store := d.torrentStorage
+	store.name = name
 	store.rejected = make(chan error, 1)
 	opts.Storage = store
 	t, new = d.torrentClient.AddTorrentOpt(opts)
