@@ -234,20 +234,21 @@ func TestCallDataBigIntInputForms(t *testing.T) {
 			require.Equal(t, tt.want, mock.callArgs.Value.String())
 		})
 	}
-	for _, tt := range []struct{ value, wantErr string }{
-		{`-1`, "invalid value"},
-		{`"1.5"`, "invalid value"},
-		{`"3e8"`, "invalid value"},
-		{`""`, "invalid value"},
-		{`"` + maxU256 + `0"`, "invalid value"},
-		{`1000.0`, "must be an integer"},
-		{`1e3`, "must be an integer"},
-		{`12345678901234567891.0`, "must be an integer"},
+	for _, tt := range []struct{ value, variables, wantErr string }{
+		{`-1`, `{}`, `invalid value "-1"`},
+		{`"1.5"`, `{}`, `invalid value "1.5"`},
+		{`"3e8"`, `{}`, `invalid value "3e8"`},
+		{`""`, `{}`, `invalid value ""`},
+		{`"` + maxU256 + `0"`, `{}`, `invalid value "` + maxU256 + `0"`},
+		{`1000.0`, `{}`, "must be an integer"},
+		{`1e3`, `{}`, "must be an integer"},
+		{`12345678901234567891.0`, `{}`, "must be an integer"},
+		{`$v`, `{"v":12345678901234567891.0}`, `invalid value "12345678901234567891.0"`},
 	} {
-		t.Run("rejects "+tt.value, func(t *testing.T) {
+		t.Run("rejects "+tt.value+" "+tt.variables, func(t *testing.T) {
 			t.Parallel()
-			got, mock := call(tt.value, `{}`)
-			require.Contains(t, got, tt.wantErr)
+			got, mock := call(tt.value, tt.variables)
+			require.Contains(t, strings.ReplaceAll(got, `\"`, `"`), tt.wantErr)
 			require.Nil(t, mock.callArgs.Value)
 		})
 	}

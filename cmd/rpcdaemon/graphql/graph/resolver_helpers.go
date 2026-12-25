@@ -410,7 +410,7 @@ func decodeOptionalU256(s *string, fieldName string) (*hexutil.U256, error) {
 		err = u.SetFromDecimal(*s)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", fieldName, err)
+		return nil, fmt.Errorf("invalid %s %q: %w", fieldName, *s, err)
 	}
 	return (*hexutil.U256)(&u), nil
 }
