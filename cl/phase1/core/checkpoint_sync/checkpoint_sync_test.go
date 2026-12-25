@@ -417,7 +417,7 @@ func TestReadLocalFinalizedState_RoundTrip(t *testing.T) {
 	statePath := filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName)
 	require.NoError(t, os.WriteFile(statePath, enc, 0o644))
 
-	got, err := ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig)
+	got, err := ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig, st.GenesisValidatorsRoot())
 	require.NoError(t, err)
 	require.NotNil(t, got)
 
@@ -426,11 +426,16 @@ func TestReadLocalFinalizedState_RoundTrip(t *testing.T) {
 	gotRoot, err := got.HashSSZ()
 	require.NoError(t, err)
 	assert.Equal(t, wantRoot, gotRoot)
+
+	foreign := st.GenesisValidatorsRoot()
+	foreign[0] ^= 1
+	got, err = ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig, foreign)
+	requireCheckpointMismatch(t, got, err)
 }
 
 func TestReadLocalFinalizedState_Absent(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
-	got, err := ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig)
+	got, err := ReadLocalFinalizedState(dirs, &clparams.MainnetBeaconConfig, common.Hash{})
 	require.Error(t, err)
 	require.Nil(t, got)
 }
@@ -712,7 +717,7 @@ func requireCheckpointMismatch(t *testing.T, got *state.CachingBeaconState, err 
 	}
 	var mismatch *raw.GenesisValidatorsRootMismatchError
 	require.ErrorAs(t, err, &mismatch)
-	require.ErrorContains(t, err, "remove <datadir>/caplin and resync")
+	require.ErrorContains(t, err, "remove <datadir>/caplin and resync only if they are correct")
 	require.NotContains(t, err.Error(), "corrupt", "error for an intact foreign finalized file")
 }
 
@@ -939,7 +944,7 @@ func TestForeignFinalizedFileAppearsDuringCheckpointFetch(t *testing.T) {
 				t.Fatalf("accepted fallback slot %d, root %s", got.Slot(), got.GenesisValidatorsRoot())
 			}
 			require.ErrorContains(t, err, foreign.GenesisValidatorsRoot().String(), "foreign finalized root after checkpoint failure")
-			require.ErrorContains(t, err, "remove <datadir>/caplin and resync")
+			require.ErrorContains(t, err, "remove <datadir>/caplin and resync only if they are correct")
 		})
 	}
 }

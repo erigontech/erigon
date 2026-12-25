@@ -222,7 +222,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 	genesisDb := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
 	var genesisState *state.CachingBeaconState
-	var expectedGenesisValidatorsRoot *common.Hash
+	var expectedGenesisValidatorsRoot common.Hash
 	if isDevnet {
 		stateBytes, err := os.ReadFile(config.CustomGenesisStatePath)
 		if err != nil {
@@ -248,8 +248,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		if err := genesisState.DecodeSSZ(stateBytes, int(actualVersion)); err != nil {
 			return fmt.Errorf("could not decode genesis state (detected version %s): %w", actualVersion, err)
 		}
-		root := genesisState.GenesisValidatorsRoot()
-		expectedGenesisValidatorsRoot = &root
+		expectedGenesisValidatorsRoot = genesisState.GenesisValidatorsRoot()
 
 		// If the genesis SSZ is at an older fork version than expected, apply sequential upgrades.
 		if actualVersion < targetVersion {
@@ -264,19 +263,15 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			return err
 		}
 
-		// If genesis state is provided and is hardcoded, use it
-		if initial_state.IsGenesisStateSupported(config.NetworkId) {
-			if !isGenesisDBInitialized {
-				genesisState, err = initial_state.GetGenesisState(ctx, config.NetworkId)
-				if err != nil {
-					return err
-				}
-			}
-			root, err := initial_state.GetGenesisValidatorsRoot(config.NetworkId)
+		if !isGenesisDBInitialized {
+			genesisState, err = initial_state.GetGenesisState(ctx, config.NetworkId)
 			if err != nil {
 				return err
 			}
-			expectedGenesisValidatorsRoot = &root
+		}
+		expectedGenesisValidatorsRoot, err = initial_state.GetGenesisValidatorsRoot(config.NetworkId)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -308,10 +303,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
-	if expectedGenesisValidatorsRoot != nil {
-		if err := raw.ValidateGenesisValidatorsRootSSZ(*expectedGenesisValidatorsRoot, genesisBytes, ""); err != nil {
-			return err
-		}
+	if err := raw.ValidateGenesisValidatorsRootSSZ(expectedGenesisValidatorsRoot, genesisBytes, ""); err != nil {
+		return err
 	}
 	genesisState, err = genesisdb.DecodeGenesisState(beaconConfig, genesisBytes)
 	if err != nil {

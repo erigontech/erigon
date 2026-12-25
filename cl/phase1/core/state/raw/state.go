@@ -52,7 +52,7 @@ func (e *GenesisValidatorsRootMismatchError) Error() string {
 	if e.Endpoint != "" {
 		return fmt.Sprintf("caplin genesis validators root mismatch: endpoint %s serves a state of another network: expected %s, got %s", e.Endpoint, e.Expected, e.Actual)
 	}
-	return fmt.Sprintf("caplin genesis validators root mismatch: expected %s, got %s; state is from a different network; remove <datadir>/caplin and resync", e.Expected, e.Actual)
+	return fmt.Sprintf("caplin genesis validators root mismatch: expected %s, got %s; state is from a different network; check --chain, --datadir or the custom genesis first; remove <datadir>/caplin and resync only if they are correct", e.Expected, e.Actual)
 }
 
 func GenesisValidatorsRootFromSSZ(encoded []byte) (common.Hash, error) {

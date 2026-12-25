@@ -55,7 +55,7 @@ func ReadOrFetchLatestBeaconState(ctx context.Context, dirs datadir.Dirs, beacon
 		// foreign-network file — a remote outage must not let a different network's state anchor
 		// the node. Staleness is tolerated here: a same-network finalized anchor beats failing to
 		// start when remote is unreachable.
-		localState, localErr := readFinalizedState(latest, beaconCfg, &expectedRoot)
+		localState, localErr := readFinalizedState(latest, beaconCfg, expectedRoot)
 		if localErr == nil {
 			log.Info("[Checkpoint Sync] Successfully loaded local finalized state", "slot", localState.Slot())
 			return localState, nil
@@ -70,12 +70,12 @@ func ReadOrFetchLatestBeaconState(ctx context.Context, dirs datadir.Dirs, beacon
 }
 
 // ReadLocalFinalizedState reads the node's own most-recently-finalized state directly from disk.
-func ReadLocalFinalizedState(dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig) (*state.CachingBeaconState, error) {
-	return readFinalizedState(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinLatest), beaconCfg, nil)
+func ReadLocalFinalizedState(dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig, expectedRoot common.Hash) (*state.CachingBeaconState, error) {
+	return readFinalizedState(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinLatest), beaconCfg, expectedRoot)
 }
 
 func tryResumeFromLocalFinalizedState(latest afero.Fs, beaconCfg *clparams.BeaconChainConfig, caplinConfig clparams.CaplinConfig, expectedRoot common.Hash) (*state.CachingBeaconState, error) {
-	localFinalized, err := readFinalizedState(latest, beaconCfg, &expectedRoot)
+	localFinalized, err := readFinalizedState(latest, beaconCfg, expectedRoot)
 	if err != nil {
 		if _, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
 			return nil, err
@@ -100,7 +100,7 @@ func tryResumeFromLocalFinalizedState(latest afero.Fs, beaconCfg *clparams.Beaco
 	return localFinalized, nil
 }
 
-func readFinalizedState(dir afero.Fs, beaconCfg *clparams.BeaconChainConfig, expectedRoot *common.Hash) (*state.CachingBeaconState, error) {
+func readFinalizedState(dir afero.Fs, beaconCfg *clparams.BeaconChainConfig, expectedRoot common.Hash) (*state.CachingBeaconState, error) {
 	snappyEncoded, err := afero.ReadFile(dir, clparams.LatestFinalizedStateFileName)
 	if err != nil {
 		return nil, fmt.Errorf("could not read local finalized state file: %w", err)
@@ -109,13 +109,11 @@ func readFinalizedState(dir afero.Fs, beaconCfg *clparams.BeaconChainConfig, exp
 	if err != nil {
 		return nil, fmt.Errorf("local finalized state is corrupt: %w", err)
 	}
-	if expectedRoot != nil {
-		if err := raw.ValidateGenesisValidatorsRootSSZ(*expectedRoot, decompressed, ""); err != nil {
-			if _, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
-				return nil, err
-			}
-			return nil, fmt.Errorf("local finalized state is corrupt: %w", err)
+	if err := raw.ValidateGenesisValidatorsRootSSZ(expectedRoot, decompressed, ""); err != nil {
+		if _, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
+			return nil, err
 		}
+		return nil, fmt.Errorf("local finalized state is corrupt: %w", err)
 	}
 	slot, err := utils.ExtractSlotFromSerializedBeaconState(decompressed)
 	if err != nil {

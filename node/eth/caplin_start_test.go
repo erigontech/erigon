@@ -19,6 +19,7 @@ package eth_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -31,9 +32,13 @@ import (
 	"time"
 
 	"github.com/c2h5oh/datasize"
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/clparams/initial_state"
+	"github.com/erigontech/erigon/cl/persistence/genesisdb"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	erigond "github.com/erigontech/erigon/cmd/erigon/node"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -64,7 +69,7 @@ func caplinNodeCase(t *testing.T, name string, test func(*testing.T)) {
 	})
 }
 
-func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, dirs datadir.Dirs, logger log.Logger) <-chan error {
+func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, dirs datadir.Dirs, logger log.Logger, configure func(*ethconfig.Config), beforeServe func()) <-chan error {
 	t.Helper()
 	spec, err := chainspec.ChainSpecByName("sepolia")
 	require.NoError(t, err)
@@ -84,6 +89,9 @@ func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, dirs datadir.Dir
 	require.NoError(t, err)
 	cfg.CaplinConfig.BootstrapNodes = []string{enode.NewV4(&bootKey.PublicKey, net.IPv4(127, 0, 0, 1), 1, 1).URLv4()}
 	cfg.CaplinConfig.StaticPeers = []string{}
+	if configure != nil {
+		configure(&cfg)
+	}
 
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -98,6 +106,9 @@ func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, dirs datadir.Dir
 	go func() {
 		n, err := erigond.New(ctx, nc, &cfg, nil, logger, nil)
 		if err == nil {
+			if beforeServe != nil {
+				beforeServe()
+			}
 			err = n.Serve()
 		}
 		stopped <- err
@@ -114,7 +125,7 @@ func TestEmbeddedCaplinStartupErrorEndsServeWithCause(t *testing.T) {
 		}))
 		defer server.Close()
 		clparams.ConfigurableCheckpointsURLs = []string{server.URL}
-		stopped := serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()), log.New())
+		stopped := serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()), log.New(), nil, nil)
 		select {
 		case err := <-stopped:
 			require.ErrorContains(t, err, "bad status code 418", "embedded Caplin failure must reach the erigon caller")
@@ -148,7 +159,7 @@ func TestEmbeddedCaplinErrorDuringShutdownEndsServeCleanly(t *testing.T) {
 			return nil, errors.New("checkpoint failed during shutdown")
 		})
 		clparams.ConfigurableCheckpointsURLs = []string{"http://127.0.0.1:1"}
-		requireServeEndsCleanly(t, cancel, request, serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()), log.New()))
+		requireServeEndsCleanly(t, cancel, request, serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()), log.New(), nil, nil))
 	})
 }
 
@@ -171,7 +182,7 @@ func TestEmbeddedCaplinFailureBeforeShutdownReachesServe(t *testing.T) {
 			}
 			return false
 		}, log.DiscardHandler()))
-		stopped := serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()), logger)
+		stopped := serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()), logger, nil, nil)
 
 		select {
 		case <-reporting:
@@ -194,6 +205,65 @@ func TestEmbeddedCaplinFailureBeforeShutdownReachesServe(t *testing.T) {
 			t.Fatal("Serve did not return after Caplin passed on its failure")
 		}
 	})
+}
+
+func useCustomChainWithForeignCaplinGenesis(t *testing.T) func(*ethconfig.Config) {
+	return func(cfg *ethconfig.Config) {
+		t.Helper()
+		genesis, chainConfig := *cfg.Genesis, *cfg.Genesis.Config
+		chainConfig.ChainID = uint256.NewInt(4242)
+		chainConfig.TerminalTotalDifficulty = uint256.NewInt(0)
+		chainConfig.TerminalTotalDifficultyPassed = false
+		genesis.Config = &chainConfig
+		genesis.ExtraData = []byte("custom chain")
+		cfg.Genesis = &genesis
+		cfg.NetworkID = 4242
+
+		st, err := initial_state.GetGenesisState(t.Context(), chainspec.SepoliaChainID)
+		require.NoError(t, err)
+		encoded, err := st.EncodeSSZ(nil)
+		require.NoError(t, err)
+		cfg.CaplinConfig.CustomConfigPath = filepath.Join(cfg.Dirs.DataDir, "config.yaml")
+		cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(cfg.Dirs.DataDir, "genesis.ssz")
+		require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, []byte("PRESET_BASE: mainnet\n"), 0o600))
+		require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomGenesisStatePath, encoded, 0o600))
+
+		root := st.GenesisValidatorsRoot()
+		root[0] ^= 1
+		st.SetGenesisValidatorsRoot(root)
+		require.NoError(t, genesisdb.NewGenesisDB(st.BeaconConfig(), cfg.Dirs.CaplinGenesis).Initialize(st))
+	}
+}
+
+func TestEmbeddedCaplinForeignGenesisOnCustomChainReachesServe(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		caplinNodeCase(t, fmt.Sprintf("shutdown_before_start_%t", shutdown), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			failed := make(chan struct{})
+			logger := log.New()
+			logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+				if r.Msg == "could not start caplin" {
+					close(failed)
+				}
+				return false
+			}, log.DiscardHandler()))
+			stopped := serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()), logger, useCustomChainWithForeignCaplinGenesis(t), func() {
+				<-failed
+				time.Sleep(time.Second)
+				if shutdown {
+					cancel()
+				}
+			})
+			select {
+			case err := <-stopped:
+				var mismatch *raw.GenesisValidatorsRootMismatchError
+				require.ErrorAs(t, err, &mismatch)
+			case <-time.After(time.Minute):
+				t.Fatal("Serve did not return")
+			}
+		})
+	}
 }
 
 func requireServeEndsCleanly(t *testing.T, cancel context.CancelFunc, request <-chan struct{}, stopped <-chan error) {

@@ -189,7 +189,6 @@ func (n *Node) doClose(errs []error) error {
 	// Release instance directory lock.
 	n.closeDataDir()
 
-	// Unblock n.Wait.
 	close(n.stop)
 
 	// Report any errors that might have occurred.
