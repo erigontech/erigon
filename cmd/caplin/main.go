@@ -133,6 +133,7 @@ func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) clparams.
 		CustomGenesisStatePath:    cfg.CustomGenesisState,
 		MaxPeerCount:              cfg.MaxPeerCount,
 		TelemetryEvents:           cfg.TelemetryEvents,
+		TelemetryAttestationSlots: cfg.TelemetryAttestationSlots,
 		DisableIPBlockLimits:      cfg.DisableIPBlockLimits,
 		TrustedCIDRs:              cfg.TrustedCIDRs,
 		SubscribeAllTopics:        cfg.SubscribeAllTopics,
