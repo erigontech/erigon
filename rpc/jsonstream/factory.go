@@ -38,6 +38,11 @@ const (
 	// crossed the threshold has already grown past it, so at cap == threshold exactly the
 	// streaming responses are dropped and only small ones stay pooled.
 	maxPooledBufferSize = int(1 * datasize.MB)
+
+	// sinkThreshold is where a sink is handed the buffer: as late as still leaves room for one more
+	// value below FlushThreshold in a buffer the pool keeps. A response below it never reaches the
+	// sink, so it is built and sent as on a stream without a writer.
+	sinkThreshold = maxPooledBufferSize - FlushThreshold
 )
 
 // MaxPooledBufferSize is what Put admits back into the pool.
@@ -58,7 +63,12 @@ func flushIfFull(s *Stream) {
 //go:noinline
 func flushFull(s *Stream) {
 	if s.sink {
-		s.drain()
+		if buf := s.stream.Buffer(); len(buf) >= sinkThreshold {
+			s.drain()
+		} else if cap(buf) < maxPooledBufferSize {
+			// One growth to what the pool keeps, where append's own steps can end past it.
+			s.stream.SetBuffer(append(make([]byte, 0, maxPooledBufferSize), buf...))
+		}
 		return
 	}
 	if err := s.stream.Flush(); err != nil {
@@ -85,10 +95,10 @@ func Get(out io.Writer) *Stream {
 	return s
 }
 
-// GetSink is Get for a writer that never fails, such as a spool. It is handed the buffer only when it is
-// full, not at a Flush, and what is left at the end stays in Buffer for the caller. It also takes the
-// bytes written after an encoding error latched, so it gets the same bytes as a stream without a writer
-// keeps. A nil out is Get(nil).
+// GetSink is Get for a writer that never fails, such as a spool. It is handed the buffer only once it
+// holds sinkThreshold, not at a Flush, and what is left at the end stays in Buffer for the caller. It
+// also takes the bytes written after an encoding error latched, so it gets the same bytes as a stream
+// without a writer keeps. A nil out is Get(nil).
 func GetSink(out io.Writer) *Stream {
 	s := Get(out)
 	s.sink = out != nil

@@ -50,7 +50,7 @@ type Stream struct {
 	// out is the stream's own writer, kept because jsoniter does not expose it.
 	// Nil means the caller reads the response back out of Buffer instead.
 	out io.Writer
-	// sink is set by GetSink: out never fails and is handed the buffer only when it is full.
+	// sink is set by GetSink: out never fails and is handed the buffer only once it holds sinkThreshold.
 	sink bool
 }
 
@@ -215,9 +215,10 @@ func assertNoEscapes(text []byte) {
 }
 
 // commit takes the buffer a value was appended to, handing anything past FlushThreshold
-// straight to the writer rather than holding a whole large value in memory.
+// straight to the writer rather than holding a whole large value in memory. A sink takes it
+// with the buffer, at the flush check that follows every commit.
 func (s *Stream) commit(buf []byte, start int) {
-	if s.out != nil && len(buf)-start >= FlushThreshold {
+	if s.out != nil && !s.sink && len(buf)-start >= FlushThreshold {
 		s.stream.SetBuffer(buf[:start])
 		s.writeThrough(buf[start:])
 		return
@@ -230,6 +231,10 @@ func (s *Stream) commit(buf []byte, start int) {
 // by the time we get here, so it is written either way.
 func (s *Stream) writeThrough(content []byte) {
 	if s.sink {
+		if len(s.stream.Buffer())+len(content) < sinkThreshold {
+			s.stream.SetBuffer(append(s.stream.Buffer(), content...)) // kept, as without a writer
+			return
+		}
 		s.drain()
 		_, _ = s.out.Write(content)
 		return
@@ -381,8 +386,8 @@ func (s *Stream) RewindField(mark, depth int) bool {
 	return true
 }
 
-// Flush flushes the underlying stream. A sink is handed the buffer only when it is full, so a response
-// that stays small never leaves the buffer, as with a stream without a writer.
+// Flush flushes the underlying stream. A sink is handed the buffer only once it holds sinkThreshold, so
+// a response that stays below it never leaves the buffer, as with a stream without a writer.
 func (s *Stream) Flush() error {
 	if s.sink {
 		return nil

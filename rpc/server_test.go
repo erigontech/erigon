@@ -329,10 +329,10 @@ func (s *spoolService) BigThenNaN(n int) withNaN { return withNaN{n, s.payload, 
 // LatchNaNThenBig answers with a NaN, which latches an encoding error first, and n copies of the payload.
 func (s *spoolService) LatchNaNThenBig(n int) withNaN { return withNaN{n, s.payload, true} }
 
-// LatchNaNThenHuge answers with a NaN, which latches an encoding error first, and one value past the flush
-// threshold, which the stream hands to its writer in one piece.
+// LatchNaNThenHuge answers with a NaN, which latches an encoding error first, and one value past what
+// the pool keeps, which the stream hands to the spool in one piece.
 func (s *spoolService) LatchNaNThenHuge() withNaN {
-	return withNaN{1, bytes.Repeat(s.payload, jsonstream.FlushThreshold/len(s.payload)), true}
+	return withNaN{1, bytes.Repeat(s.payload, jsonstream.MaxPooledBufferSize()/len(s.payload)), true}
 }
 
 type withNaN struct {
@@ -648,6 +648,30 @@ func TestServerSpoolOnePieceAsksWithFullPiece(t *testing.T) {
 	require.Eventually(t, func() bool { return assert.ObjectsAreEqual(counts, spoolCounts()) }, 10*time.Second, time.Millisecond)
 }
 
+// An answer the pool keeps whole is built and sent as without a spool, whether it comes in small values or
+// in one piece: it never reaches the spool, so only the large answer after them is counted.
+func TestServerSpoolLeavesMidSizeAnswersAlone(t *testing.T) {
+	for _, tt := range spoolTransports {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), compression: tt.compression})
+			c := r.dial(t, tt.transport)
+			counts := spoolCounts()
+			for i, call := range []string{spoolCall(1, "big", "[9]"), spoolCall(2, "plain", "[9]"), spoolCall(3, "big", "[22]"), spoolCall(4, "plain", "[22]")} {
+				c.send(t, call)
+				msg, err := c.read()
+				require.NoError(t, err)
+				require.Greater(t, len(msg), jsonstream.FlushThreshold, i)
+				require.Less(t, len(msg), jsonstream.MaxPooledBufferSize()-jsonstream.FlushThreshold, i)
+			}
+			c.send(t, spoolCall(5, "big", "[64]"))
+			_, err := c.read()
+			require.NoError(t, err)
+			counts[spoolFile]++
+			require.Eventually(t, func() bool { return assert.ObjectsAreEqual(counts, spoolCounts()) }, 10*time.Second, time.Millisecond)
+		})
+	}
+}
+
 // While an answer is still being built in the spool, the connection answers other calls.
 func TestServerSpoolKeepsConnectionShared(t *testing.T) {
 	for _, tt := range spoolTransports {
@@ -904,7 +928,7 @@ func TestServerSpoolStop(t *testing.T) {
 
 // An answer past the server's spool room keeps the rest in memory and reaches the client whole.
 func TestServerSpoolPastRoom(t *testing.T) {
-	for _, room := range []int64{1 << 20, 0} { // the 2 MiB answer: half on disk, then none
+	for _, room := range []int64{1 << 20, 0} { // the 2 MiB answer: its first piece on disk, then none
 		for _, tt := range spoolTransports {
 			t.Run(fmt.Sprintf("%s room %d", tt.name, room), func(t *testing.T) {
 				on := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), compression: tt.compression})
