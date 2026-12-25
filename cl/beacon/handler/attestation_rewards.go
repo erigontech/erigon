@@ -85,7 +85,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 	if err != nil {
 		return nil, err
 	}
-	_, headSlot, statusCode, err := a.getSelectedHead()
+	headRoot, headSlot, statusCode, err := a.getSelectedHead()
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(statusCode, err)
 	}
@@ -94,7 +94,9 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch is in the future"))
 	}
 	epoch++
-	isFinalized := (epoch+1)*a.beaconChainCfg.SlotsPerEpoch-1 <= min(headSlot, a.forkchoiceStore.FinalizedSlot())
+	endSlot := (epoch+1)*a.beaconChainCfg.SlotsPerEpoch - 1
+	isFinalized := endSlot <= a.forkchoiceStore.FinalizedSlot() &&
+		(endSlot <= headSlot || headRoot == a.forkchoiceStore.FinalizedCheckpoint().Root)
 	// Few cases to handle:
 	// 1) finalized data
 	// 2) not finalized data

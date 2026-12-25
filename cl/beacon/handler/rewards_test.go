@@ -28,6 +28,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
@@ -107,9 +108,8 @@ func TestPostAttestationRewardsRejectsMaxEpoch(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), "epoch is in the future")
 }
 
-func requireAttestationRewardsFinalized(t *testing.T, handler *ApiHandler, epoch uint64, want bool) {
+func requireAttestationRewardsFinalized(t *testing.T, recorder *httptest.ResponseRecorder, want bool) {
 	t.Helper()
-	recorder := postAttestationRewards(t, handler, epoch)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	var response struct {
 		Finalized *bool `json:"finalized"`
@@ -125,6 +125,7 @@ func TestPostAttestationRewardsFinalized(t *testing.T) {
 	for _, block := range blocks {
 		root, err := block.Block.HashSSZ()
 		require.NoError(t, err)
+		fcu.HeadVal = root
 		fcu.StateAtBlockRootVal[root] = postState
 	}
 	writeFinalizedCheckpoint(t, db, handler.beaconChainCfg, 160, 192, 1)
@@ -139,44 +140,44 @@ func TestPostAttestationRewardsFinalized(t *testing.T) {
 		for _, tc := range []struct {
 			epoch         uint64
 			finalizedSlot uint64
+			finalizedRoot common.Hash
 			want          bool
 		}{
 			{epoch: 4, finalizedSlot: 64, want: false},
 			{epoch: 4, finalizedSlot: 160, want: false},
-			{epoch: 4, finalizedSlot: 192, want: false},
+			{epoch: 4, finalizedSlot: 160, finalizedRoot: fcu.HeadVal, want: false},
+			{epoch: 4, finalizedSlot: 192, finalizedRoot: common.Hash{1}, want: false},
+			{epoch: 4, finalizedSlot: 192, finalizedRoot: fcu.HeadVal, want: true},
 			{epoch: 3, finalizedSlot: 128, want: false},
 			{epoch: 3, finalizedSlot: 160, want: true},
 			{epoch: 2, finalizedSlot: 160, want: true},
 		} {
-			t.Run(fmt.Sprintf("%s epoch %d finalized slot %d", path.name, tc.epoch, tc.finalizedSlot), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s epoch %d finalized slot %d head finalized %t", path.name, tc.epoch, tc.finalizedSlot, tc.finalizedRoot == fcu.HeadVal), func(t *testing.T) {
 				fcu.LowestAvailableSlotVal = &path.lowestAvailableSlot
 				fcu.FinalizedSlotVal = tc.finalizedSlot
-				requireAttestationRewardsFinalized(t, handler, tc.epoch, tc.want)
+				fcu.FinalizedCheckpointVal.Root = tc.finalizedRoot
+				requireAttestationRewardsFinalized(t, postAttestationRewards(t, handler, tc.epoch), tc.want)
 			})
 		}
 	}
 }
 
 func TestPostAttestationRewardsFinalizedPhase0(t *testing.T) {
-	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
-	headEpoch := blocks[len(blocks)-1].Block.Slot / handler.beaconChainCfg.SlotsPerEpoch
-	startSlot := headEpoch * handler.beaconChainCfg.SlotsPerEpoch
-	endSlot := startSlot + handler.beaconChainCfg.SlotsPerEpoch
-	writeFinalizedCheckpoint(t, db, handler.beaconChainCfg, startSlot, endSlot, postState.FinalizedCheckpoint().Epoch)
-	fcu.LowestAvailableSlotVal = &endSlot
-	fcu.HeadSlotVal = endSlot
+	_, _, postState := tests.GetPhase0Random()
+	finalized := postState.FinalizedCheckpoint().Epoch
+	startSlot := postState.BeaconConfig().RoundSlotToEpoch(postState.Slot())
+	endSlot := startSlot + postState.BeaconConfig().SlotsPerEpoch
 
 	for _, tc := range []struct {
 		finalizedSlot uint64
 		want          bool
 	}{
 		{finalizedSlot: startSlot, want: false},
-		{finalizedSlot: endSlot - 1, want: true},
 		{finalizedSlot: endSlot, want: true},
 	} {
 		t.Run(fmt.Sprintf("finalized slot %d", tc.finalizedSlot), func(t *testing.T) {
-			fcu.FinalizedSlotVal = tc.finalizedSlot
-			requireAttestationRewardsFinalized(t, handler, headEpoch-1, tc.want)
+			recorder := postAntiquatedAttestationRewards(t, clparams.Phase0Version, finalized, finalized, tc.finalizedSlot)
+			requireAttestationRewardsFinalized(t, recorder, tc.want)
 		})
 	}
 }

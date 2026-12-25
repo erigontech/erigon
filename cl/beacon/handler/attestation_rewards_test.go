@@ -111,13 +111,14 @@ func writeFinalizedCheckpoint(t *testing.T, db kv.RwDB, cfg *clparams.BeaconChai
 	}))
 }
 
-func postAntiquatedAttestationRewards(t *testing.T, version clparams.StateVersion, startFinalized, endFinalized uint64) *httptest.ResponseRecorder {
+func postAntiquatedAttestationRewards(t *testing.T, version clparams.StateVersion, startFinalized, endFinalized, finalizedSlot uint64) *httptest.ResponseRecorder {
 	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, version, log.New(), true)
 	var err error
 	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
 	require.NoError(t, err)
 	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
-	fcu.FinalizedSlotVal = math.MaxUint64
+	fcu.FinalizedCheckpointVal.Root = fcu.HeadVal
+	fcu.FinalizedSlotVal = finalizedSlot
 
 	headEpoch := fcu.HeadSlotVal / h.beaconChainCfg.SlotsPerEpoch
 	startSlot := headEpoch * h.beaconChainCfg.SlotsPerEpoch
@@ -159,7 +160,7 @@ func TestAttestationRewardsPhase0(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := phase0Transition(t, tc.endFinalized)
-			w := postAntiquatedAttestationRewards(t, clparams.Phase0Version, tc.startFinalized, tc.endFinalized)
+			w := postAntiquatedAttestationRewards(t, clparams.Phase0Version, tc.startFinalized, tc.endFinalized, math.MaxUint64)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			var response struct {
 				Data attestationsRewardsResponse `json:"data"`
@@ -206,11 +207,11 @@ func TestAttestationRewardsPhase0(t *testing.T) {
 	}
 
 	t.Run("epoch end not processed", func(t *testing.T) {
-		w := postAntiquatedAttestationRewards(t, clparams.Phase0Version, finalized, 0)
+		w := postAntiquatedAttestationRewards(t, clparams.Phase0Version, finalized, 0, math.MaxUint64)
 		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 	})
 	t.Run("epoch start missing", func(t *testing.T) {
-		w := postAntiquatedAttestationRewards(t, clparams.Phase0Version, 0, finalized)
+		w := postAntiquatedAttestationRewards(t, clparams.Phase0Version, 0, finalized, math.MaxUint64)
 		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 	})
 }
@@ -273,13 +274,13 @@ func TestAttestationRewardsAltair(t *testing.T) {
 			_, _, st := tests.GetElectraRandom()
 			st.SetPreviousEpochParticipation(previousParticipation)
 			st.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: tc.endFinalized})
-			w := postAntiquatedAttestationRewards(t, clparams.ElectraVersion, tc.startFinalized, tc.endFinalized)
+			w := postAntiquatedAttestationRewards(t, clparams.ElectraVersion, tc.startFinalized, tc.endFinalized, math.MaxUint64)
 			requireAttestationRewards(t, w, altairTransition(t, st))
 		})
 	}
 
 	t.Run("epoch end not processed", func(t *testing.T) {
-		w := postAntiquatedAttestationRewards(t, clparams.ElectraVersion, finalized, 0)
+		w := postAntiquatedAttestationRewards(t, clparams.ElectraVersion, finalized, 0, math.MaxUint64)
 		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 	})
 }
