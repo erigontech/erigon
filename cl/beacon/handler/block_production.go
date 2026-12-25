@@ -2302,8 +2302,14 @@ func (a *ApiHandler) produceBeaconBody(
 		beaconBody.AttesterSlashings, beaconBody.ProposerSlashings = attesterSlashings, proposerSlashings
 		if stateVersion < clparams.IzarVersion {
 			beaconBody.VoluntaryExits, beaconBody.ExecutionChanges = voluntaryExits, executionChanges
+			beaconBody.Attestations = a.findBestAttestationsForBlockProduction(operationsState)
+		} else {
+			var singles []*solid.SingleAttestation
+			if a.operationsPool.PQAttestations != nil {
+				singles = a.operationsPool.PQAttestations.Singles()
+			}
+			beaconBody.Attestations = a.computeBlockAttestationsIzar(operationsState, singles, attesterSlashings)
 		}
-		beaconBody.Attestations = a.findBestAttestationsForBlockProduction(operationsState)
 	})
 	wg.Wait()
 	if syncAggregateErr != nil {
@@ -2414,6 +2420,10 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	var candidates []*cltypes.AttesterSlashing
 	if !a.beaconChainCfg.AttesterSlashingsDisabled(targetSlot) {
 		candidates = a.operationsPool.AttesterSlashingsPool.Raw()
+	}
+	if targetVersion >= clparams.IzarVersion {
+		attesterSlashings, slashedIndicies = packAttesterSlashingsIzar(s, targetEpoch, candidates, maxAttesterSlashings)
+		candidates = nil
 	}
 AttLoop:
 	for _, slashing := range candidates {
