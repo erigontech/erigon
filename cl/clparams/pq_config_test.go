@@ -129,6 +129,31 @@ func TestCustomConfigIzarCommitteeSize(t *testing.T) {
 	require.Equal(t, uint64(16), cfg.PtcSizeForVersion(IzarVersion))
 }
 
+func TestCustomConfigAttestingSetLimit(t *testing.T) {
+	const izarAtGenesis = allForksBeforeIzarAtGenesis + "IZAR_FORK_EPOCH: 0\n"
+	for _, test := range []struct {
+		name    string
+		config  string
+		wantErr string
+	}{
+		{name: "sum at the limit", config: izarAtGenesis + "ATTESTING_SET_LIMIT: 8192\n"},
+		{name: "sum above a lowered limit", config: izarAtGenesis + "ATTESTING_SET_LIMIT: 8191\n", wantErr: "CORE_SIZE 7168 plus ORBIT_SIZE 1024 exceeds ATTESTING_SET_LIMIT 8191"},
+		{name: "core above the limit", config: izarAtGenesis + "CORE_SIZE: 16385\n", wantErr: "CORE_SIZE 16385 plus ORBIT_SIZE 1024 exceeds ATTESTING_SET_LIMIT 16384"},
+		{name: "orbit above the limit", config: izarAtGenesis + "ORBIT_SIZE: 16385\n", wantErr: "CORE_SIZE 7168 plus ORBIT_SIZE 16385 exceeds ATTESTING_SET_LIMIT 16384"},
+		{name: "sum wraps uint64", config: izarAtGenesis + "CORE_SIZE: 2\nORBIT_SIZE: 18446744073709551615\n", wantErr: "CORE_SIZE 2 plus ORBIT_SIZE 18446744073709551615 exceeds ATTESTING_SET_LIMIT 16384"},
+		{name: "izar unscheduled", config: allForksBeforeIzarAtGenesis + "CORE_SIZE: 16385\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := loadConfigString(t, test.config)
+			if test.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, test.wantErr)
+		})
+	}
+}
+
 const allForksBeforeIzarAtGenesis = `
 ALTAIR_FORK_EPOCH: 0
 BELLATRIX_FORK_EPOCH: 0

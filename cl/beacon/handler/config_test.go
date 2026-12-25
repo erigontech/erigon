@@ -146,6 +146,38 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 	}
 }
 
+func TestGetSpecAttestingSetKeys(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		config string
+		core   string
+		orbit  string
+	}{
+		{name: "mainnet default", config: "PRESET_BASE: mainnet\n", core: `"7168"`, orbit: `"1024"`},
+		{name: "minimal default", config: "PRESET_BASE: minimal\n", core: `"7168"`, orbit: `"1024"`},
+		{name: "mainnet custom", config: "PRESET_BASE: mainnet\nCORE_SIZE: 40\nORBIT_SIZE: 16\n", core: `"40"`, orbit: `"16"`},
+		{name: "minimal custom", config: "PRESET_BASE: minimal\nCORE_SIZE: 40\nORBIT_SIZE: 16\n", core: `"40"`, orbit: `"16"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(test.config), 0o644))
+			config, network, err := clparams.CustomConfig(configPath)
+			require.NoError(t, err)
+			spec := specData(t, &config, &network)
+
+			for key, want := range map[string]string{
+				"CORE_SIZE":            test.core,
+				"ORBIT_SIZE":           test.orbit,
+				"ATTESTING_SET_EPOCHS": `"3"`,
+				"ATTESTING_SET_LIMIT":  `"16384"`,
+			} {
+				require.Contains(t, spec, key)
+				require.JSONEq(t, want, string(spec[key]), key)
+			}
+		})
+	}
+}
+
 func TestGetSpecUsesSpecConfigKeyNames(t *testing.T) {
 	for _, name := range []string{"mainnet", "sepolia"} {
 		t.Run(name, func(t *testing.T) {
