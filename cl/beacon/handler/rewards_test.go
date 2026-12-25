@@ -107,12 +107,21 @@ func TestPostAttestationRewardsRejectsMaxEpoch(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), "epoch is in the future")
 }
 
+func requireAttestationRewardsFinalized(t *testing.T, handler *ApiHandler, epoch uint64, want bool) {
+	t.Helper()
+	recorder := postAttestationRewards(t, handler, epoch)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var response struct {
+		Finalized *bool `json:"finalized"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.NotNil(t, response.Finalized)
+	require.Equal(t, want, *response.Finalized)
+}
+
 func TestPostAttestationRewardsFinalized(t *testing.T) {
 	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	var err error
 	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
-	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
-	require.NoError(t, err)
 	for _, block := range blocks {
 		root, err := block.Block.HashSSZ()
 		require.NoError(t, err)
@@ -142,16 +151,7 @@ func TestPostAttestationRewardsFinalized(t *testing.T) {
 			t.Run(fmt.Sprintf("%s epoch %d finalized slot %d", path.name, tc.epoch, tc.finalizedSlot), func(t *testing.T) {
 				fcu.LowestAvailableSlotVal = &path.lowestAvailableSlot
 				fcu.FinalizedSlotVal = tc.finalizedSlot
-				recorder := httptest.NewRecorder()
-				url := fmt.Sprintf("/eth/v1/beacon/rewards/attestations/%d", tc.epoch)
-				handler.mux.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, url, http.NoBody))
-				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-				var response struct {
-					Finalized *bool `json:"finalized"`
-				}
-				require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-				require.NotNil(t, response.Finalized)
-				require.Equal(t, tc.want, *response.Finalized)
+				requireAttestationRewardsFinalized(t, handler, tc.epoch, tc.want)
 			})
 		}
 	}
@@ -159,16 +159,10 @@ func TestPostAttestationRewardsFinalized(t *testing.T) {
 
 func TestPostAttestationRewardsFinalizedPhase0(t *testing.T) {
 	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
-	var err error
-	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
-	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
-	require.NoError(t, err)
-	headEpoch := fcu.HeadSlotVal / handler.beaconChainCfg.SlotsPerEpoch
+	headEpoch := blocks[len(blocks)-1].Block.Slot / handler.beaconChainCfg.SlotsPerEpoch
 	startSlot := headEpoch * handler.beaconChainCfg.SlotsPerEpoch
 	endSlot := startSlot + handler.beaconChainCfg.SlotsPerEpoch
-	for _, slot := range []uint64{endSlot, startSlot} {
-		writeFinalizedCheckpoint(t, db, handler.beaconChainCfg, startSlot, slot, postState.FinalizedCheckpoint().Epoch)
-	}
+	writeFinalizedCheckpoint(t, db, handler.beaconChainCfg, startSlot, endSlot, postState.FinalizedCheckpoint().Epoch)
 	fcu.LowestAvailableSlotVal = &endSlot
 	fcu.HeadSlotVal = endSlot
 
@@ -182,14 +176,7 @@ func TestPostAttestationRewardsFinalizedPhase0(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("finalized slot %d", tc.finalizedSlot), func(t *testing.T) {
 			fcu.FinalizedSlotVal = tc.finalizedSlot
-			recorder := postAttestationRewards(t, handler, headEpoch-1)
-			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-			var response struct {
-				Finalized *bool `json:"finalized"`
-			}
-			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-			require.NotNil(t, response.Finalized)
-			require.Equal(t, tc.want, *response.Finalized)
+			requireAttestationRewardsFinalized(t, handler, headEpoch-1, tc.want)
 		})
 	}
 }
