@@ -126,7 +126,7 @@ func TestDataColumnSidecarsSSZEmptyAndPopulated(t *testing.T) {
 
 			status, _, filtered := requestColumnSidecarsWithAccept(t, f, "application/octet-stream", "indices=7,1,0")
 			require.Equal(t, http.StatusOK, status, string(filtered))
-			assertColumnSidecarsSSZResponse(t, filtered, []*cltypes.DataColumnSidecar{expected[2], expected[0]})
+			assertColumnSidecarsSSZResponse(t, filtered, []*cltypes.DataColumnSidecar{expected[0], expected[2]})
 
 			env, _ := decodeDataColumnSidecars(t, requestDataColumnSidecars(t, f, strconv.FormatUint(f.slot, 10), ""), version)
 			require.True(t, *env.ExecutionOptimistic)
