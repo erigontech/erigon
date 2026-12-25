@@ -180,16 +180,19 @@ func (et *KsmEonTracker) handleBlockEvent(blockEvent BlockEvent) error {
 	blockNum := blockEvent.LatestBlockNum
 	if et.currentEon != nil && blockNum < et.currentEon.ActivationBlock {
 		var invalidated []Eon
-		et.recentEons.DescendLessOrEqual(*et.currentEon, func(eon Eon) bool {
+		rolledBack := *et.currentEon
+		et.currentEon = nil
+		et.recentEons.DescendLessOrEqual(rolledBack, func(eon Eon) bool {
 			if eon.ActivationBlock > blockNum {
 				invalidated = append(invalidated, eon)
+				return true // continue
 			}
-			return true
+			et.currentEon = &eon
+			return false // stop
 		})
 		for _, eon := range invalidated {
 			et.recentEons.Delete(eon)
 		}
-		et.currentEon = nil
 	}
 	eon, ok, err := et.readEonAtNewBlockEvent(blockNum)
 	if errors.Is(err, bind.ErrNoCode) || isNoActiveKeyperSet(err) {

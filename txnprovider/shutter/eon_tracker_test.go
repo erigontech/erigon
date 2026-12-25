@@ -99,7 +99,7 @@ func TestEonTrackerRecoversBeforeFirstKeyperSetActivation(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, initial.Eon(), eon)
 
-		simulateFirstKeyperSet(t, handle, 1, activationBlock)
+		simulateFirstKeyperSet(t, handle, activationBlock)
 		notify(&remoteproto.StateChange{BlockHeight: activationBlock - 1, Direction: remoteproto.Direction_UNWIND})
 		_, ok = tracker.CurrentEon()
 		require.False(t, ok, "the first keyper set is no longer active")
@@ -212,7 +212,6 @@ func TestEonTrackerReloadsKeysAfterReorgAcrossActivations(t *testing.T) {
 		_, ok = tracker.RecentEon(older.EonIndex)
 		require.True(t, ok)
 
-		simulateFirstKeyperSet(t, handle, 2, older.ActivationBlock)
 		handle.SimulateCachedEonRead(t, earlier)
 		notify(&remoteproto.StateChange{BlockHeight: 19, Direction: remoteproto.Direction_UNWIND})
 
@@ -251,7 +250,6 @@ func TestEonTrackerReloadsKeysAfterReorgAcrossActivations(t *testing.T) {
 		}}))
 		synctest.Wait()
 
-		simulateFirstKeyperSet(t, handle, 4, older.ActivationBlock)
 		handle.SimulateCachedEonRead(t, older)
 		notify(&remoteproto.StateChange{BlockHeight: 9, Direction: remoteproto.Direction_UNWIND})
 		eon, ok = tracker.CurrentEon()
@@ -268,6 +266,40 @@ func TestEonTrackerReloadsKeysAfterReorgAcrossActivations(t *testing.T) {
 		eon, ok = tracker.CurrentEon()
 		require.True(t, ok)
 		require.Equal(t, replacementEarlier.Eon(), eon)
+	})
+}
+
+func TestEonTrackerReorgIntoEonWithoutKey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tracker, handle, notify := startEonTracker(t, context.Canceled, nil)
+		older, err := testhelpers.MockEonKeyGeneration(0, 1, 2, 5)
+		require.NoError(t, err)
+		earlier, err := testhelpers.MockEonKeyGeneration(1, 1, 2, 10)
+		require.NoError(t, err)
+		// eon 2 is active from block 20, but its key is never broadcast
+		initial, err := testhelpers.MockEonKeyGeneration(3, 1, 2, 30)
+		require.NoError(t, err)
+
+		handle.SimulateInitialEonRead(t, older)
+		notify(&remoteproto.StateChange{BlockHeight: 5})
+		handle.SimulateNewEonRead(t, earlier)
+		notify(&remoteproto.StateChange{BlockHeight: 10})
+		handle.SimulateNewEonRead(t, initial)
+		notify(&remoteproto.StateChange{BlockHeight: 30})
+
+		simulateEonReadWithoutKey(t, handle, 2)
+		notify(&remoteproto.StateChange{BlockHeight: 29, Direction: remoteproto.Direction_UNWIND})
+		eon, ok := tracker.CurrentEon()
+		require.True(t, ok, "the last eon with a key must stay current")
+		require.Equal(t, earlier.Eon(), eon)
+
+		handle.SimulateCachedEonRead(t, older)
+		notify(&remoteproto.StateChange{BlockHeight: 8, Direction: remoteproto.Direction_UNWIND})
+		eon, ok = tracker.CurrentEon()
+		require.True(t, ok)
+		require.Equal(t, older.Eon(), eon)
+		_, ok = tracker.RecentEon(earlier.EonIndex)
+		require.False(t, ok, "the second unwind must drop the rolled-back eon")
 	})
 }
 
@@ -318,16 +350,34 @@ func noActiveKeyperSetSelector(t *testing.T) []byte {
 	return noActiveSet.ID[:4:4]
 }
 
-func simulateFirstKeyperSet(t *testing.T, handle *PoolTestHandle, count, activationBlock uint64) {
+func simulateFirstKeyperSet(t *testing.T, handle *PoolTestHandle, activationBlock uint64) {
 	t.Helper()
 	manager := common.HexToAddress(handle.config.KeyperSetManagerContractAddress)
 	managerABI := keyperSetManagerABI(t)
-	countResult, err := managerABI.Methods["getNumKeyperSets"].Outputs.PackValues([]any{count})
+	countResult, err := managerABI.Methods["getNumKeyperSets"].Outputs.PackValues([]any{uint64(1)})
 	require.NoError(t, err)
 	activationResult, err := managerABI.Methods["getKeyperSetActivationBlock"].Outputs.PackValues([]any{activationBlock})
 	require.NoError(t, err)
 	handle.SimulateCallResult(manager, countResult)
 	handle.SimulateCallResult(manager, activationResult)
+}
+
+func simulateEonReadWithoutKey(t *testing.T, handle *PoolTestHandle, index uint64) {
+	t.Helper()
+	pack := func(contractABI, method string, value any) []byte {
+		parsed, err := abi.JSON(strings.NewReader(contractABI))
+		require.NoError(t, err)
+		res, err := parsed.Methods[method].Outputs.PackValues([]any{value})
+		require.NoError(t, err)
+		return res
+	}
+	manager := common.HexToAddress(handle.config.KeyperSetManagerContractAddress)
+	keyperSet := common.HexToAddress("0x0000000000000000000000000000000000005555")
+	handle.SimulateCallResult(manager, pack(shuttercontracts.KeyperSetManagerABI, "getKeyperSetIndexByBlock", index))
+	handle.SimulateCallResult(manager, pack(shuttercontracts.KeyperSetManagerABI, "getKeyperSetAddress", keyperSet))
+	handle.SimulateCallResult(keyperSet, pack(shuttercontracts.KeyperSetABI, "getThreshold", uint64(1)))
+	handle.SimulateCallResult(keyperSet, pack(shuttercontracts.KeyperSetABI, "getMembers", []common.Address{}))
+	handle.SimulateCallResult(common.HexToAddress(handle.config.KeyBroadcastContractAddress), pack(shuttercontracts.KeyBroadcastContractABI, "getEonKey", []byte{}))
 }
 
 func expectIndexCall(t *testing.T, handle *PoolTestHandle, block uint64) *contracts.MockBackendCallContractCall {
