@@ -22,14 +22,39 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/shards"
 )
+
+func TestSnapshotsCaplinRetention(t *testing.T) {
+	configured := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 12_000_000}}
+	everyBlobSegment := configured
+	everyBlobSegment.Sidecars.Slot = 0
+	for _, tc := range []struct {
+		name             string
+		internalCL       bool
+		customConfigPath string
+		want             clparams.CaplinRetention
+	}{
+		{name: "internal CL", internalCL: true, want: configured},
+		{name: "external CL"},
+		{name: "custom beacon config", internalCL: true, customConfigPath: "config.yaml", want: everyBlobSegment},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &ethconfig.Config{InternalCL: tc.internalCL}
+			cfg.CaplinConfig.Retention = configured
+			cfg.CaplinConfig.CustomConfigPath = tc.customConfigPath
+			require.Equal(t, tc.want, snapshotsCaplinRetention(cfg))
+		})
+	}
+}
 
 type frozenBlocksStub uint64
 
