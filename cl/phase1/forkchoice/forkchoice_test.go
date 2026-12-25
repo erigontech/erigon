@@ -1328,7 +1328,7 @@ func TestHeadStaysWhenJustifiedAndFinalizedRootsAreEqual(t *testing.T) {
 			graph.currentJustified = justified
 			store.unrealizedJustifications.Store(head, justified)
 			store.checkpointStates.Store(justified, &checkpointState{beaconConfig: cfg})
-			store.setTimeWithSlotStartsRun(headSlot * cfg.SecondsPerSlot * 1000)
+			store.timeMs.Store(headSlot * cfg.SecondsPerSlot * 1000)
 			store.emitters = beaconevents.NewEventEmitter()
 
 			store.mu.Lock()
