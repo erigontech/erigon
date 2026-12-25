@@ -590,16 +590,22 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
 	}
 }
 
-func TestPrecompilesAppendTheirOutput(t *testing.T) {
+func signedEcrecoverInput(t *testing.T) []byte {
+	t.Helper()
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	hash := crypto.Keccak256([]byte(t.Name()))
 	sig, err := crypto.Sign(hash, key)
 	require.NoError(t, err)
-	ecInput := make([]byte, 128)
-	copy(ecInput, hash)
-	ecInput[63] = sig[64] + 27
-	copy(ecInput[64:], sig[:64])
+	input := make([]byte, ecRecoverInputLength)
+	copy(input, hash)
+	input[63] = sig[64] + 27
+	copy(input[64:], sig[:64])
+	return input
+}
+
+func TestPrecompilesAppendTheirOutput(t *testing.T) {
+	ecInput := signedEcrecoverInput(t)
 	g1 := append(common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes([]byte{2}, 32)...)
 	modexp := func(base, exp, mod []byte) []byte {
 		size := func(b []byte) []byte { return common.LeftPadBytes([]byte{byte(len(b))}, 32) }
@@ -831,6 +837,50 @@ func TestPrecompileCacheKeyNormalizes(t *testing.T) {
 	key, ok = modExpKey(append(bytes.Clone(declared), 7, 7, 7))
 	require.True(t, ok)
 	require.Equal(t, declared, key, "bytes past the declared operands must not split entries")
+}
+
+func TestInvalidEcrecoverInputIsNotCached(t *testing.T) {
+	order := crypto.S256().Params().N.Bytes()
+	valid := signedEcrecoverInput(t)
+	valid[127] = 0
+	with := func(offset int, b ...byte) []byte {
+		in := bytes.Clone(valid)
+		copy(in[offset:], b)
+		return in
+	}
+	for _, tc := range []struct {
+		name   string
+		input  []byte
+		cached bool
+	}{
+		{"valid", valid, true},
+		{"valid with implied trailing zero", valid[:127], true},
+		{"valid with ignored suffix", append(bytes.Clone(valid), 1), true},
+		{"v too low", with(63, 26), false},
+		{"v too high", with(63, 29), false},
+		{"v padding", with(32, 1), false},
+		{"zero r", with(64, make([]byte, 32)...), false},
+		{"r equal to the order", with(64, order...), false},
+		{"zero s", with(96, make([]byte, 32)...), false},
+		{"s equal to the order", with(96, order...), false},
+		{"missing s", valid[:96], false},
+		{"empty", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			domain := [21]byte{211}
+			binary.BigEndian.PutUint64(domain[1:], cacheTestID.Add(1))
+			c := newCachedPrecompile(&ecrecover{}, precompileCacheKey(&ecrecover{}), domain)
+			want, err := (&ecrecover{}).Run(tc.input)
+			require.NoError(t, err)
+			require.Equal(t, tc.cached, len(want) != 0)
+			for range 2 {
+				got, err := c.Run(tc.input)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+				require.Equal(t, tc.cached, cachedPrecompileHit(c, tc.input), "result in the cache")
+			}
+		})
+	}
 }
 
 func TestCachedPrecompileMatchesNativeVectors(t *testing.T) {
