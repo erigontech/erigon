@@ -242,9 +242,10 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		return errBudgetUsed
 	}
 	if slices.ContainsFunc(cells, b.conflicts) {
-		b.budget-- // bounds the number of rejected sources
+		b.budget-- // so that new sources cannot send conflicting cells without an end
+		s.rejected = true
 		b.sources[from] = s
-		b.rejectSource(from)
+		b.dropRejected()
 		return errInvalidCell
 	}
 
@@ -262,8 +263,8 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		return false
 	})
 	// A copy from another source is queued as well: the first copy can be lost with an invalid cell of its source, and
-	// a peer does not send a cell again. To bound the memory, there are at most as many copies as the budget has cells
-	// left. The first copy of a cell always has room.
+	// a peer does not send a cell again. To bound the memory, a copy is only taken while there are fewer copies than
+	// the budget has cells left. The first copy of a cell always has room.
 	b.makeRoom(s, copies)
 	full := false
 	cells = slices.DeleteFunc(cells, func(cell das.PartialCell) bool {
@@ -297,7 +298,7 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 // but leaves each source at least as many as s has. So a few sources that send many cells cannot keep out the others.
 func (b *block) makeRoom(s *source, n int) {
 	need := b.queuedCopies + n - b.budget
-	if need <= 0 {
+	if n == 0 || need <= 0 {
 		return
 	}
 	largestFirst := slices.SortedFunc(maps.Keys(b.sources), func(x, y string) int {
@@ -324,10 +325,9 @@ func (b *block) dropCopies(from string, n int) (dropped int) {
 	return dropped
 }
 
-// rejectSource drops the queued cells of the source. The block takes no more cells from it.
-func (b *block) rejectSource(from string) {
-	b.sources[from].rejected = true
-	b.filterQueue(func(source string, _ das.PartialCell) (keep bool) { return source != from })
+// dropRejected drops the queued cells of rejected sources.
+func (b *block) dropRejected() {
+	b.filterQueue(func(from string, _ das.PartialCell) (keep bool) { return !b.sources[from].rejected })
 }
 
 // conflicts reports whether the cell differs from the verified one. A cell and its proof have only one valid value.
@@ -425,8 +425,8 @@ func (a *assembler) nextBatch(b *block) (batch []*message, rejected []rejection)
 		m.cells = append(m.cells, cell)
 		return false
 	})
-	for _, r := range rejected {
-		b.rejectSource(r.source)
+	if len(rejected) > 0 {
+		b.dropRejected()
 	}
 	if len(batch) == 0 {
 		b.verifying = false
@@ -507,10 +507,13 @@ func (a *assembler) apply(b *block, valid, invalid []*message) (rejected []rejec
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, m := range invalid {
-		if !b.sources[m.source].rejected {
-			b.rejectSource(m.source)
+		if s := b.sources[m.source]; !s.rejected {
+			s.rejected = true
 			rejected = append(rejected, rejection{source: m.source, column: m.cells[0].Column})
 		}
+	}
+	if len(rejected) > 0 {
+		b.dropRejected()
 	}
 	for _, m := range valid {
 		for _, cell := range m.cells {

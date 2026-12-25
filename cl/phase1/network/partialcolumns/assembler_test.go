@@ -499,9 +499,11 @@ func TestAssemblerCompletesBesideBadSources(t *testing.T) {
 	const blobs = 21
 	for _, tc := range []struct {
 		badSources, goodColumns int
+		goodFirst               bool
 	}{
 		{badSources: 5, goodColumns: 128},
 		{badSources: 15, goodColumns: 32},
+		{badSources: 15, goodColumns: 32, goodFirst: true},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			h := newHarness(t)
@@ -510,11 +512,19 @@ func TestAssemblerCompletesBesideBadSources(t *testing.T) {
 			h.start(blobs, columns...)
 			h.send("0", badCell(0, 0, 1))
 			synctest.Wait()
+			limit := h.blocks[testRoot].budget
+			sendGood := func() {
+				require.NoError(t, h.sendColumns("good", columns[:tc.goodColumns], blobs, testCell))
+			}
+			if tc.goodFirst {
+				sendGood()
+			}
 			for source := range tc.badSources {
 				_ = h.sendColumns(fmt.Sprint(source), columns, blobs, invalidCell)
 			}
-			limit := h.blocks[testRoot].budget
-			require.NoError(t, h.sendColumns("good", columns[:tc.goodColumns], blobs, testCell))
+			if !tc.goodFirst {
+				sendGood()
+			}
 			require.LessOrEqual(t, h.blocks[testRoot].queuedCopies, limit)
 			close(h.hold)
 			time.Sleep(time.Second)
@@ -632,7 +642,7 @@ func TestAssemblerMakesRoomOnlyFromCopies(t *testing.T) {
 			require.NoError(t, h.sendColumns("large", []uint64{3, 2, 1}, blobs, testCell))
 			h.send("b", testCells(1, blobs)...)
 			h.send("c", testCell(1, 0))
-			h.setBudget(blobs + 1)
+			h.setBudget(blobs)
 			h.send("c", slices.Concat(testCells(1, 1), testCells(9, blobs))...)
 			h.send("d", testCells(4, blobs)...)
 			requireQueued(h, blobs+1)
