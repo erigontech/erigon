@@ -17,62 +17,14 @@
 package sentinel
 
 import (
-	"fmt"
 	"testing"
-	"time"
 
 	"github.com/OffchainLabs/go-bitfield"
-	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
-	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/gossip"
-	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/common"
-	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
-
-func forkSubnetSentinel(t *testing.T, local host.Host, version clparams.StateVersion, subnet0Peers int) *Sentinel {
-	t.Helper()
-	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
-	beaconConfig.AltairForkEpoch, beaconConfig.BellatrixForkEpoch, beaconConfig.CapellaForkEpoch = 0, 0, 0
-	beaconConfig.DenebForkEpoch, beaconConfig.ElectraForkEpoch, beaconConfig.FuluForkEpoch = 0, 0, 0
-	beaconConfig.GloasForkEpoch, beaconConfig.HezeForkEpoch = 0, 0
-	if version >= clparams.IzarVersion {
-		beaconConfig.IzarForkEpoch = 0
-	}
-	beaconConfig.BlobSchedule = nil
-	beaconConfig.InitializeForkSchedule()
-	clock := eth_clock.NewEthereumClock(0, common.Hash{}, beaconConfig)
-	digest, err := clock.CurrentForkDigest()
-	require.NoError(t, err)
-
-	s := testSentinel(t, local)
-	s.cfg.NetworkConfig = networkConfig
-	s.ethClock = clock
-	ps, err := pubsub.NewGossipSub(t.Context(), local)
-	require.NoError(t, err)
-	s.p2p = stubP2P{host: local, ps: ps}
-
-	topicName := fmt.Sprintf("/eth2/%x/%s/%s", digest, gossip.TopicNameBeaconAttestation(0), gossip.SSZSnappyCodec)
-	for range subnet0Peers {
-		remote := newListeningHost(t)
-		remotePS, err := pubsub.NewGossipSub(t.Context(), remote)
-		require.NoError(t, err)
-		topic, err := remotePS.Join(topicName)
-		require.NoError(t, err)
-		_, err = topic.Subscribe()
-		require.NoError(t, err)
-		require.NoError(t, local.Connect(t.Context(), peer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()}))
-	}
-	require.Eventually(t, func() bool {
-		return len(ps.ListPeers(topicName)) == subnet0Peers
-	}, 5*time.Second, 10*time.Millisecond)
-	return s
-}
 
 func TestSubnetSearchCoversTheSubnetsOfTheFork(t *testing.T) {
 	hezeSearch := func(subnet0Wanted int) []subnetSearchState {
@@ -97,7 +49,7 @@ func TestSubnetSearchCoversTheSubnetsOfTheFork(t *testing.T) {
 		{"heze at the watermark", clparams.HezeVersion, minimumPeersPerSubnet, hezeSearch(0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := forkSubnetSentinel(t, newListeningHost(t), tc.version, tc.peers)
+			s, _ := subnet0Sentinel(t, newListeningHost(t), tc.version, tc.peers, nil)
 
 			require.ElementsMatch(t, tc.want, underservedSubnets(s.getSubnetCoverage()))
 		})
@@ -105,7 +57,7 @@ func TestSubnetSearchCoversTheSubnetsOfTheFork(t *testing.T) {
 }
 
 func TestSubnetCoverageStopsAtTheWidthOfAttnets(t *testing.T) {
-	s := forkSubnetSentinel(t, newListeningHost(t), clparams.HezeVersion, 0)
+	s := idleTestSentinel(t, newListeningHost(t), clparams.HezeVersion, nil)
 	s.cfg.NetworkConfig.AttestationSubnetCount = attestationSubnetCount + 1
 
 	require.Len(t, s.getSubnetCoverage(), attestationSubnetCount)
@@ -122,7 +74,7 @@ func TestPeerWithOnlySubnet5IsAdmittedAtInboundCapOnlyWhereSubnet5Exists(t *test
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			local := newListeningHost(t)
-			s := forkSubnetSentinel(t, local, tc.version, minimumPeersPerSubnet)
+			s, _ := subnet0Sentinel(t, local, tc.version, minimumPeersPerSubnet, nil)
 			s.cfg.MaxPeerCount = 1
 			helper := connectInbound(t, local)
 			attnets := bitfield.NewBitvector64()
