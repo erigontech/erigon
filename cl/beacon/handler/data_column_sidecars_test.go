@@ -132,8 +132,8 @@ func TestDataColumnSidecarsAbsentRequestedColumnsReturnEmpty(t *testing.T) {
 		optimistic bool
 		finalized  bool
 	}{
-		{name: "unfinalized non-optimistic", optimistic: false, finalized: false},
-		{name: "finalized optimistic", optimistic: true, finalized: true},
+		{name: "unfinalized optimistic", optimistic: true, finalized: false},
+		{name: "finalized non-optimistic", optimistic: false, finalized: true},
 	} {
 		t.Run(meta.name, func(t *testing.T) {
 			f := setupDataColumnSidecarsTest(t)
