@@ -476,7 +476,25 @@ func (d *Downloader) AddTorrentsFromDisk(ctx context.Context) (incompleteTorrent
 	if len(refused) > 0 {
 		err = errors.Join(append(refused, err)...)
 	}
+	if markerErr := d.dropPrivateTorrents(); markerErr != nil {
+		err = errors.Join(err, markerErr)
+	}
 	return
+}
+
+func (d *Downloader) dropPrivateTorrents() error {
+	isPrivate, err := snaptype.PrivateNames(d.snapDir())
+	if err != nil || !isPrivate(snaptype.PrivateMarkerName) {
+		return err
+	}
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	for name, t := range d.torrentsByName {
+		if mi := t.Metainfo(); isPrivate(name) || NamesPrivateData(isPrivate, &mi) {
+			d.dropTorrentLocked(name)
+		}
+	}
+	return nil
 }
 
 func (d *Downloader) InitBackgroundLogger() {
