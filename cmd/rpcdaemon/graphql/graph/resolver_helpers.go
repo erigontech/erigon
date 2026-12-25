@@ -400,9 +400,17 @@ func decodeOptionalU256(s *string, fieldName string) (*hexutil.U256, error) {
 	if s == nil {
 		return nil, nil
 	}
-	u, err := hexutil.DecodeU256(*s)
+	var (
+		u   uint256.Int
+		err error
+	)
+	if hexutil.Has0xPrefix(*s) {
+		u, err = hexutil.DecodeU256(*s)
+	} else {
+		err = u.SetFromDecimal(*s)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", fieldName, err)
+		return nil, fmt.Errorf("invalid %s %q: %w", fieldName, *s, err)
 	}
 	return (*hexutil.U256)(&u), nil
 }
