@@ -839,6 +839,22 @@ func TestPrecompileCacheKeyNormalizes(t *testing.T) {
 	require.Equal(t, declared, key, "bytes past the declared operands must not split entries")
 }
 
+func requireCached(t *testing.T, p PrecompiledContract, input []byte, output, cached bool) {
+	t.Helper()
+	domain := [21]byte{211}
+	binary.BigEndian.PutUint64(domain[1:], cacheTestID.Add(1))
+	c := newCachedPrecompile(p, precompileCacheKey(p), domain)
+	want, err := p.Run(input)
+	require.NoError(t, err)
+	require.Equal(t, output, len(want) != 0, "non-empty output")
+	for range 2 {
+		got, err := c.Run(input)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, cached, cachedPrecompileHit(c, input), "result in the cache")
+	}
+}
+
 func TestInvalidEcrecoverInputIsNotCached(t *testing.T) {
 	order := crypto.S256().Params().N.Bytes()
 	valid := signedEcrecoverInput(t)
@@ -848,39 +864,35 @@ func TestInvalidEcrecoverInputIsNotCached(t *testing.T) {
 		copy(in[offset:], b)
 		return in
 	}
-	for _, tc := range []struct {
-		name   string
-		input  []byte
-		cached bool
-	}{
-		{"valid", valid, true},
-		{"valid with implied trailing zero", valid[:127], true},
-		{"valid with ignored suffix", append(bytes.Clone(valid), 1), true},
-		{"v too low", with(63, 26), false},
-		{"v too high", with(63, 29), false},
-		{"v padding", with(32, 1), false},
-		{"zero r", with(64, make([]byte, 32)...), false},
-		{"r equal to the order", with(64, order...), false},
-		{"zero s", with(96, make([]byte, 32)...), false},
-		{"s equal to the order", with(96, order...), false},
-		{"missing s", valid[:96], false},
-		{"empty", nil, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			domain := [21]byte{211}
-			binary.BigEndian.PutUint64(domain[1:], cacheTestID.Add(1))
-			c := newCachedPrecompile(&ecrecover{}, precompileCacheKey(&ecrecover{}), domain)
-			want, err := (&ecrecover{}).Run(tc.input)
-			require.NoError(t, err)
-			require.Equal(t, tc.cached, len(want) != 0)
-			for range 2 {
-				got, err := c.Run(tc.input)
-				require.NoError(t, err)
-				require.Equal(t, want, got)
-				require.Equal(t, tc.cached, cachedPrecompileHit(c, tc.input), "result in the cache")
-			}
-		})
+	for _, p := range []PrecompiledContract{&ecrecover{}, &ecrecoverAccountCode{}} {
+		for _, tc := range []struct {
+			name           string
+			input          []byte
+			output, cached bool
+		}{
+			{"valid", valid, true, true},
+			{"valid with implied trailing zero", valid[:127], true, true},
+			{"valid with ignored suffix", append(bytes.Clone(valid), 1), true, true},
+			{"r not on the curve", with(64, common.LeftPadBytes([]byte{5}, 32)...), false, true},
+			{"v too low", with(63, 26), false, false},
+			{"v too high", with(63, 29), false, false},
+			{"v padding", with(32, 1), false, false},
+			{"zero r", with(64, make([]byte, 32)...), false, false},
+			{"r equal to the order", with(64, order...), false, false},
+			{"zero s", with(96, make([]byte, 32)...), false, false},
+			{"s equal to the order", with(96, order...), false, false},
+			{"missing s", valid[:96], false, false},
+			{"empty", nil, false, false},
+		} {
+			t.Run(fmt.Sprintf("%T/%s", p, tc.name), func(t *testing.T) {
+				requireCached(t, p, tc.input, tc.output, tc.cached)
+			})
+		}
 	}
+}
+
+func TestFailedP256VerifyIsCached(t *testing.T) {
+	requireCached(t, &p256Verify{}, make([]byte, 160), false, true)
 }
 
 func TestCachedPrecompileMatchesNativeVectors(t *testing.T) {
