@@ -469,6 +469,7 @@ func TestAggregateAndProofUnseenAggregatorWithExpiredTargetIsRejected(t *testing
 
 func TestAggregateAndProofUnknownBlockIsIgnoredBeforeTargetEpochCheck(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.FuluVersion, clparams.GloasVersion} {
+		fixture, s := getAggregateAndProofAndStateForVersion(t, version)
 		for _, tc := range []struct {
 			name          string
 			immediate     bool
@@ -485,8 +486,14 @@ func TestAggregateAndProofUnknownBlockIsIgnoredBeforeTargetEpochCheck(t *testing
 		} {
 			t.Run(version.String()+" "+tc.name, func(t *testing.T) {
 				cfg := forkBoundaryConfig(version)
-				agg, s := getAggregateAndProofAndStateForVersion(t, version)
-				agg.ImmediateProcess = tc.immediate
+				signed := *fixture.SignedAggregateAndProof
+				message := *signed.Message
+				message.Aggregate = message.Aggregate.Copy()
+				signed.Message = &message
+				agg := &SignedAggregateAndProofForGossip{
+					SignedAggregateAndProof: &signed,
+					ImmediateProcess:        tc.immediate,
+				}
 				service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &cfg)
 				require.NoError(t, sd.OnHeadState(s))
 				data := agg.SignedAggregateAndProof.Message.Aggregate.Data
