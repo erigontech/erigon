@@ -122,10 +122,7 @@ func TestProcessRewardsAndPenaltiesIzarColdStakeCache(t *testing.T) {
 	s := newIzarJustificationState(t, 4, ebs)
 	cfg := s.BeaconConfig()
 	setJustificationAttestingSet(s, state.PreviousEpoch(s), core, nil)
-	allFlags := cltypes.ParticipationFlags(0)
-	for flagIndex := range cfg.ParticipationWeightsForVersion(s.Version()) {
-		allFlags = allFlags.Add(flagIndex)
-	}
+	allFlags := allParticipationFlags(cfg, s.Version())
 	startBalance := 3 * eb
 	for i := range n {
 		s.SetEpochParticipationForValidatorIndex(false, i, allFlags)
@@ -147,6 +144,13 @@ func TestProcessRewardsAndPenaltiesIzarColdStakeCache(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, balance, "validator %d", i)
 	}
+}
+
+func allParticipationFlags(cfg *clparams.BeaconChainConfig, version clparams.StateVersion) (flags cltypes.ParticipationFlags) {
+	for flagIndex := range cfg.ParticipationWeightsForVersion(version) {
+		flags = flags.Add(flagIndex)
+	}
+	return flags
 }
 
 func newRewardsTestState(t testing.TB, validatorCount int) *state.CachingBeaconState {
@@ -174,10 +178,7 @@ func newRewardsTestState(t testing.TB, validatorCount int) *state.CachingBeaconS
 	}
 	require.NoError(t, s.SetSlot(2*cfg.SlotsPerEpoch))
 
-	allFlags := cltypes.ParticipationFlags(0)
-	for flagIndex := range cfg.ParticipationWeights() {
-		allFlags = allFlags.Add(flagIndex)
-	}
+	allFlags := allParticipationFlags(cfg, s.Version())
 	for i := range validatorCount {
 		var flags cltypes.ParticipationFlags
 		switch i % 4 {
