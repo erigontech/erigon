@@ -385,3 +385,28 @@ func TestEligibleValidatorsIndicesIzar(t *testing.T) {
 
 	require.Equal(t, []uint64{0, 1, 3}, EligibleValidatorsIndicies(s))
 }
+
+func TestTotalBalanceCachesInvalidateOnEffectiveBalanceChange(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	s := newIzarTestState(t, &cfg, 5, []uint64{100e9, 200e9, 400e9})
+	sets := solid.NewAttestingSets(int(cfg.AttestingSetEpochs), int(cfg.AttestingSetLimit))
+	sets.Set(5%3, solid.NewAttestingSet(
+		5,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 0),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 1),
+		1,
+	))
+	s.SetAttestingSets(sets)
+
+	require.Equal(t, uint64(300e9), s.GetTotalActiveBalance())
+	beforeBRPI := s.BaseRewardPerIncrement()
+
+	require.NoError(t, s.SetEffectiveBalanceForValidatorAtIndex(0, 50e9))
+	require.NoError(t, s.SetEffectiveBalanceForValidatorAtIndex(2, 100e9))
+
+	require.Equal(t, uint64(250e9), s.GetTotalActiveBalance())
+	afterBRPI := s.BaseRewardPerIncrement()
+	require.Greater(t, afterBRPI, beforeBRPI)
+	wantStake := GetTotalActiveStake(s)
+	require.Equal(t, uint64(350e9), wantStake)
+}

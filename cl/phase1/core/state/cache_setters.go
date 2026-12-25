@@ -53,6 +53,15 @@ func (b *CachingBeaconState) SetAttestingSets(sets *solid.AttestingSets) {
 	}
 }
 
+func (b *CachingBeaconState) SetEffectiveBalanceForValidatorAtIndex(index int, balance uint64) error {
+	if err := b.BeaconState.SetEffectiveBalanceForValidatorAtIndex(index, balance); err != nil {
+		return err
+	}
+	b.totalActiveBalanceCache = nil
+	b.totalActiveStakeCache = nil
+	return nil
+}
+
 func (b *CachingBeaconState) AppendValidator(validator solid.Validator) {
 	b.BeaconState.AppendValidator(validator)
 	b.publicKeyIndices.add(validator.PublicKey(), uint64(b.ValidatorLength())-1)

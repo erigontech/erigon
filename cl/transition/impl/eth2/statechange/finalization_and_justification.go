@@ -100,6 +100,21 @@ func ProcessJustificationBitsAndFinality(s abstract.BeaconState, unslashedPartic
 	if currentEpoch <= beaconConfig.GenesisEpoch+1 {
 		return nil
 	}
+	if s.Version() >= clparams.IzarVersion {
+		totalCoreBalance, err := state.GetTotalCoreBalance(s)
+		if err != nil {
+			return err
+		}
+		previousTargetBalance, err := state.GetCoreTargetBalance(s, state.PreviousEpoch(s))
+		if err != nil {
+			return err
+		}
+		currentTargetBalance, err := state.GetCoreTargetBalance(s, currentEpoch)
+		if err != nil {
+			return err
+		}
+		return weighJustificationAndFinalization(s, totalCoreBalance, previousTargetBalance, currentTargetBalance)
+	}
 	var previousTargetBalance, currentTargetBalance uint64
 	if s.Version() == clparams.Phase0Version {
 		var err error
@@ -141,22 +156,6 @@ func ProcessJustificationBitsAndFinality(s abstract.BeaconState, unslashedPartic
 		if err != nil {
 			return err
 		}
-	}
-
-	if s.Version() >= clparams.IzarVersion {
-		totalCoreBalance, err := state.GetTotalCoreBalance(s)
-		if err != nil {
-			return err
-		}
-		previousTargetBalance, err = state.GetCoreTargetBalance(s, state.PreviousEpoch(s))
-		if err != nil {
-			return err
-		}
-		currentTargetBalance, err = state.GetCoreTargetBalance(s, currentEpoch)
-		if err != nil {
-			return err
-		}
-		return weighJustificationAndFinalization(s, totalCoreBalance, previousTargetBalance, currentTargetBalance)
 	}
 
 	return weighJustificationAndFinalization(s, s.GetTotalActiveBalance(), previousTargetBalance, currentTargetBalance)
