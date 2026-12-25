@@ -2362,9 +2362,11 @@ func TestPostEthV2BeaconBlocksConsensusBroadcastsBeforeExecutionInvalidation(t *
 	recorder := httptest.NewRecorder()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks?broadcast_validation=consensus", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/plain")
 	req.Header.Set("Eth-Consensus-Version", clparams.GloasVersion.String())
 	handler.ServeHTTP(recorder, req)
 	require.Equal(t, http.StatusAccepted, recorder.Code)
+	require.Empty(t, recorder.Header().Get("Content-Type"))
 	require.Empty(t, recorder.Body.String())
 	require.Equal(t, 1, preflightCalls)
 }
@@ -2425,11 +2427,19 @@ func TestPostEthV1BeaconBlocksDoesNotWaitForFullIntegration(t *testing.T) {
 
 func requireEmptyOK(t *testing.T, handle beaconhttp.EndpointHandlerFunc[*beaconhttp.BeaconResponse], req *http.Request) {
 	t.Helper()
-	req.Header.Set("Accept", "application/octet-stream")
-	recorder := httptest.NewRecorder()
-	beaconhttp.HandleEndpointFunc(handle)(recorder, req)
-	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	require.Empty(t, recorder.Body.String())
+	response, err := handle(httptest.NewRecorder(), req)
+	require.NoError(t, err)
+	send := beaconhttp.HandleEndpointFunc(func(http.ResponseWriter, *http.Request) (*beaconhttp.BeaconResponse, error) {
+		return response, nil
+	})
+	for _, accept := range []string{"", "application/json", "application/octet-stream", "text/plain", "*/*"} {
+		req.Header.Set("Accept", accept)
+		recorder := httptest.NewRecorder()
+		send(recorder, req)
+		require.Equal(t, http.StatusOK, recorder.Code, "%q: %s", accept, recorder.Body)
+		require.Empty(t, recorder.Header().Get("Content-Type"), "%q", accept)
+		require.Empty(t, recorder.Body.String(), "%q", accept)
+	}
 }
 
 func TestForwardPublishedBlockToBuilderOnlyOnce(t *testing.T) {
