@@ -20,7 +20,6 @@ package partialcolumns
 import (
 	"context"
 	"errors"
-	"maps"
 	"runtime"
 	"slices"
 	"sync"
@@ -70,7 +69,7 @@ type blockInfo struct {
 	slot        uint64
 	version     clparams.StateVersion
 	commitments *solid.ListSSZ[*cltypes.KZGCommitment] // one for each blob
-	columns     []uint64
+	columns     []uint64                               // without duplicates
 }
 
 // assembler collects the cells of the columns that the node needs, verifies them and hands over each complete column.
@@ -81,8 +80,8 @@ type assembler struct {
 	// called again with the same columns.
 	complete func(ctx context.Context, columns []*cltypes.DataColumnSidecar) error
 	// reject reports a source that sent an invalid cell of the block, once for each block. If the source sent cells of
-	// several columns, the invalid one can be in another column than the given one. addCells can call it before it
-	// returns.
+	// several columns, the invalid one can be in another column than the given one. addCells and addColumn can call it
+	// before they return.
 	reject func(source string, root common.Hash, column uint64)
 
 	verify      func(cells []das.PartialCell, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) error
@@ -99,9 +98,8 @@ type block struct {
 	drop context.CancelFunc
 	// These fields are guarded by assembler.mu.
 	columns      map[uint64]*column
-	queue        []*message
-	queuedCopies int // queued cells without the first copy of each
 	sources      map[string]*source
+	queuedCopies int                          // sum of source.copies
 	completed    []*cltypes.DataColumnSidecar // not handed over yet
 	verifying    bool                         // a goroutine runs verifyQueue
 	budget       int
@@ -112,28 +110,29 @@ type block struct {
 type column struct {
 	cells   []*cltypes.Cell // nil if not verified yet
 	proofs  []*cltypes.KZGProof
-	copies  []int // queued copies of each cell
+	queued  [][]queuedCell // for each cell that is not verified, the copies that wait for it, the oldest first
 	missing int
 }
 
-type source struct {
-	rejected bool
-	queued   map[cellKey]struct{}
+type queuedCell struct {
+	das.PartialCell
+	source *source
 }
 
-type cellKey struct {
-	column uint64
-	blob   int
+type source struct {
+	id       string
+	rejected bool
+	copies   int // queued cells that are not the oldest copy
 }
 
 // message holds cells that one source sent.
 type message struct {
-	source string
+	source *source
 	cells  []das.PartialCell
 }
 
 type rejection struct {
-	source string
+	source *source
 	column uint64
 }
 
@@ -195,17 +194,16 @@ func (a *assembler) addBlock(info blockInfo) {
 		b.columns[index] = &column{
 			cells:   make([]*cltypes.Cell, blobs),
 			proofs:  make([]*cltypes.KZGProof, blobs),
-			copies:  make([]int, blobs),
+			queued:  make([][]queuedCell, blobs),
 			missing: blobs,
 		}
 	}
 	a.blocks[info.root] = b
 }
 
-// addCells queues cells for verification and takes ownership of the slice. The cells must have passed every other gossip
-// rule. Cells of columns that are not needed are ignored. The caller has to get cells that are still missing later from
-// another source: after an error, some or all of them were dropped, and queued cells can turn out to be invalid or make
-// room for those of other sources.
+// addCells queues cells for verification. They must have passed every other gossip rule. Cells of columns that are not
+// needed are ignored. The caller has to get cells that are still missing later from another source: after an error, some
+// or all of them were dropped, and queued cells can turn out to be invalid or make room for those of other sources.
 func (a *assembler) addCells(from string, root common.Hash, cells []das.PartialCell) error {
 	if len(cells) == 0 {
 		return nil
@@ -233,7 +231,7 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	}
 	s := b.sources[from]
 	if s == nil {
-		s = &source{queued: make(map[cellKey]struct{})}
+		s = &source{id: from}
 	}
 	if s.rejected {
 		return errSourceRejected
@@ -242,47 +240,35 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		return errBudgetUsed
 	}
 	if slices.ContainsFunc(cells, b.conflicts) {
-		b.budget-- // so that new sources cannot send conflicting cells without an end
-		s.rejected = true
 		b.sources[from] = s
+		b.reject(s, cells[0].Column)
 		b.dropRejected()
 		return errInvalidCell
 	}
 
-	copies := 0
-	cells = slices.DeleteFunc(cells, func(cell das.PartialCell) bool {
-		c := b.columns[cell.Column]
-		key := cellKey{column: cell.Column, blob: cell.Blob}
-		if _, ok := s.queued[key]; ok || c == nil || c.cells[cell.Blob] != nil {
-			return true
-		}
-		s.queued[key] = struct{}{}
-		if c.copies[cell.Blob] > 0 {
-			copies++
-		}
-		return false
-	})
-	// A copy from another source is queued as well: the first copy can be lost with an invalid cell of its source, and
-	// a peer does not send a cell again. To bound the memory, a copy is only taken while there are fewer copies than
-	// the budget has cells left. The first copy of a cell always has room.
-	b.makeRoom(s, copies)
 	full := false
-	cells = slices.DeleteFunc(cells, func(cell das.PartialCell) bool {
+	for _, cell := range cells {
 		c := b.columns[cell.Column]
-		if c.copies[cell.Blob] > 0 {
-			if b.queuedCopies >= b.budget {
-				delete(s.queued, cellKey{column: cell.Column, blob: cell.Blob})
+		if c == nil || c.cells[cell.Blob] != nil {
+			continue
+		}
+		queued := c.queued[cell.Blob]
+		if slices.ContainsFunc(queued, func(q queuedCell) bool { return q.source == s }) {
+			continue
+		}
+		// A copy from another source is queued as well: the oldest one can be lost with an invalid cell of its source,
+		// and a peer does not send a cell again. To bound the memory, a copy is only taken while there are fewer copies
+		// than the budget has cells left. The oldest copy of a cell always has room.
+		if len(queued) > 0 {
+			if b.queuedCopies >= b.budget && !b.makeRoom(s) {
 				full = true
-				return true
+				continue
 			}
+			s.copies++
 			b.queuedCopies++
 		}
-		c.copies[cell.Blob]++
-		return false
-	})
-	if len(cells) > 0 {
+		c.queued[cell.Blob] = append(c.queued[cell.Blob], queuedCell{PartialCell: cell, source: s})
 		b.sources[from] = s
-		b.queue = append(b.queue, &message{source: from, cells: cells})
 		if !b.verifying {
 			b.verifying = true
 			go a.verifyQueue(b)
@@ -294,50 +280,75 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	return nil
 }
 
-// makeRoom tries to make room for n more copies of s. It drops copies of the sources with the most queued cells first,
-// but leaves each source at least as many cells as s has.
-func (b *block) makeRoom(s *source, n int) {
-	need := b.queuedCopies + n - b.budget
-	if n == 0 || need <= 0 {
-		return
-	}
-	largestFirst := slices.SortedFunc(maps.Keys(b.sources), func(x, y string) int {
-		return len(b.sources[y].queued) - len(b.sources[x].queued)
-	})
-	for _, from := range largestFirst {
-		drop := min(need, len(b.sources[from].queued)-len(s.queued))
-		if drop <= 0 {
-			return
-		}
-		if b.hasCopies(b.sources[from]) { // otherwise the scan of the queue is for nothing
-			need -= b.dropCopies(from, drop)
+// makeRoom drops copies of one column from the source with the most copies, but leaves it at least as many as s will
+// have. It returns false if no source has more. It takes the last column, which is verified last.
+func (b *block) makeRoom(s *source) bool {
+	largest := s
+	for _, other := range b.sources {
+		if other.copies > largest.copies {
+			largest = other
 		}
 	}
-}
-
-func (b *block) hasCopies(s *source) bool {
-	for key := range s.queued {
-		if b.columns[key.column].copies[key.blob] > 1 {
-			return true
-		}
-	}
-	return false
-}
-
-// dropCopies drops up to n cells of the source of which another copy is queued. It returns how many it dropped.
-func (b *block) dropCopies(from string, n int) (dropped int) {
-	b.filterQueue(func(source string, cell das.PartialCell) (keep bool) {
-		if source != from || dropped == n || b.columns[cell.Column].copies[cell.Blob] == 1 {
-			return true
-		}
-		dropped++
+	spare := largest.copies - s.copies - 1
+	if spare <= 0 {
 		return false
-	})
-	return dropped
+	}
+	for _, index := range slices.Backward(b.blockInfo.columns) {
+		c := b.columns[index]
+		dropped := 0
+		for blob, queued := range c.queued {
+			i := slices.IndexFunc(queued, func(q queuedCell) bool { return q.source == largest })
+			if i > 0 && dropped < spare {
+				c.queued[blob] = slices.Delete(queued, i, i+1)
+				dropped++
+			}
+		}
+		if dropped > 0 {
+			largest.copies -= dropped
+			b.queuedCopies -= dropped
+			break
+		}
+	}
+	return true
+}
+
+// reject takes no more cells from the source. This costs budget to limit how many sources can send invalid cells.
+func (b *block) reject(s *source, column uint64) rejection {
+	s.rejected = true
+	b.budget--
+	return rejection{source: s, column: column}
 }
 
 func (b *block) dropRejected() {
-	b.filterQueue(func(from string, _ das.PartialCell) (keep bool) { return !b.sources[from].rejected })
+	for _, c := range b.columns {
+		for blob, queued := range c.queued {
+			if slices.ContainsFunc(queued, func(q queuedCell) bool { return q.source.rejected }) {
+				b.filterCopies(c, blob, func(q queuedCell) bool { return !q.source.rejected })
+			}
+		}
+	}
+}
+
+func (b *block) clearQueue() {
+	for _, c := range b.columns {
+		for blob := range c.queued {
+			b.filterCopies(c, blob, func(queuedCell) bool { return false })
+		}
+	}
+}
+
+// filterCopies drops the queued copies of a cell for which keep returns false.
+func (b *block) filterCopies(c *column, blob int, keep func(queuedCell) bool) {
+	b.countCopies(c.queued[blob], -1)
+	c.queued[blob] = slices.DeleteFunc(c.queued[blob], func(q queuedCell) bool { return !keep(q) })
+	b.countCopies(c.queued[blob], 1)
+}
+
+func (b *block) countCopies(queued []queuedCell, sign int) {
+	for _, q := range queued[min(1, len(queued)):] {
+		q.source.copies += sign
+		b.queuedCopies += sign
+	}
 }
 
 // conflicts reports whether the cell differs from the verified one. A cell and its proof have only one valid value.
@@ -356,20 +367,43 @@ func (b *block) batchLimit() int {
 
 // addColumn takes a full column that was validated and stored in another way.
 func (a *assembler) addColumn(root common.Hash, sidecar *cltypes.DataColumnSidecar) {
+	for _, r := range a.setColumn(root, sidecar) {
+		a.reject(r.source.id, root, r.column)
+	}
+}
+
+func (a *assembler) setColumn(root common.Hash, sidecar *cltypes.DataColumnSidecar) (rejected []rejection) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	b, ok := a.blocks[root]
 	if !ok {
-		return
+		return nil
 	}
 	c, ok := b.columns[sidecar.Index]
 	if !ok || sidecar.Column.Len() != len(c.cells) || sidecar.KzgProofs.Len() != len(c.cells) {
-		return
+		return nil
 	}
 	for blob := range c.cells {
-		c.cells[blob], c.proofs[blob] = sidecar.Column.Get(blob), sidecar.KzgProofs.Get(blob)
+		rejected = append(rejected, b.setVerified(das.PartialCell{Column: sidecar.Index, Blob: blob, Cell: sidecar.Column.Get(blob), Proof: sidecar.KzgProofs.Get(blob)})...)
 	}
 	c.missing = 0
+	if len(rejected) > 0 {
+		b.dropRejected()
+	}
+	return rejected
+}
+
+// setVerified stores a verified cell and drops its queued copies. It rejects the sources whose copy differs.
+func (b *block) setVerified(cell das.PartialCell) (rejected []rejection) {
+	c := b.columns[cell.Column]
+	c.cells[cell.Blob], c.proofs[cell.Blob] = cell.Cell, cell.Proof
+	b.filterCopies(c, cell.Blob, func(q queuedCell) bool {
+		if !q.source.rejected && b.conflicts(q.PartialCell) {
+			rejected = append(rejected, b.reject(q.source, cell.Column))
+		}
+		return false
+	})
+	return rejected
 }
 
 // verifyQueue verifies the block's queued cells until none are left. Cells that arrive while it waits join the next
@@ -384,25 +418,21 @@ func (a *assembler) verifyQueue(b *block) {
 		case <-b.ctx.Done():
 			return
 		}
-		batch, rejected := a.nextBatch(b)
+		batch := a.nextBatch(b)
 		valid, invalid := a.verifyBatch(b, batch)
 		<-a.verifySlots
-
-		rejected = append(rejected, a.apply(b, valid, invalid)...)
-		for _, r := range rejected {
-			a.reject(r.source, b.root, r.column)
-		}
 		if len(batch) == 0 {
 			return
+		}
+		for _, r := range a.apply(b, valid, invalid) {
+			a.reject(r.source.id, b.root, r.column)
 		}
 	}
 }
 
-// nextBatch takes the next cells to verify off the queue, as one message for each source and with one copy of each
-// cell. Other copies stay queued until the result is known. An empty batch means that the queue is empty. It also
-// rejects the sources whose cells differ from verified ones. Cells that such a source sent earlier can stay in the
-// batch.
-func (a *assembler) nextBatch(b *block) (batch []*message, rejected []rejection) {
+// nextBatch takes the oldest copy of the next cells off the queue, as one message for each source. Other copies stay
+// queued until the result is known. An empty batch means that the queue is empty.
+func (a *assembler) nextBatch(b *block) (batch []*message) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	limit := b.batchLimit()
@@ -410,65 +440,33 @@ func (a *assembler) nextBatch(b *block) (batch []*message, rejected []rejection)
 		b.clearQueue()
 	}
 
-	bySource := make(map[string]*message)
-	batched := make(map[cellKey]struct{})
-	b.filterQueue(func(from string, cell das.PartialCell) (keep bool) {
-		s := b.sources[from]
-		if !s.rejected && b.conflicts(cell) {
-			b.budget--
-			s.rejected = true
-			rejected = append(rejected, rejection{source: from, column: cell.Column})
+	size := 0
+	bySource := make(map[*source]*message)
+	for _, index := range b.blockInfo.columns {
+		c := b.columns[index]
+		for blob, queued := range c.queued {
+			if len(queued) == 0 || size == limit {
+				continue
+			}
+			oldest := queued[0]
+			b.filterCopies(c, blob, func(q queuedCell) bool { return q.source != oldest.source })
+			m := bySource[oldest.source]
+			if m == nil {
+				m = &message{source: oldest.source}
+				bySource[oldest.source] = m
+				batch = append(batch, m)
+			}
+			m.cells = append(m.cells, oldest.PartialCell)
+			size++
 		}
-		if s.rejected || b.columns[cell.Column].cells[cell.Blob] != nil {
-			return false
-		}
-		key := cellKey{column: cell.Column, blob: cell.Blob}
-		if _, ok := batched[key]; ok || len(batched) == limit {
-			return true
-		}
-		m := bySource[from]
-		if m == nil {
-			m = &message{source: from}
-			bySource[from] = m
-			batch = append(batch, m)
-		}
-		batched[key] = struct{}{}
-		m.cells = append(m.cells, cell)
-		return false
-	})
-	if len(rejected) > 0 {
-		b.dropRejected()
 	}
-	if len(batch) == 0 {
+	if size == 0 {
 		b.verifying = false
-		return nil, rejected
+		return nil
 	}
 	b.batches++
-	b.budget -= len(batched) + verifyCallCost
-	return batch, rejected
-}
-
-// filterQueue removes the queued cells for which keep returns false.
-func (b *block) filterQueue(keep func(from string, cell das.PartialCell) bool) {
-	b.queue = slices.DeleteFunc(b.queue, func(m *message) bool {
-		m.cells = slices.DeleteFunc(m.cells, func(cell das.PartialCell) bool {
-			if keep(m.source, cell) {
-				return false
-			}
-			delete(b.sources[m.source].queued, cellKey{column: cell.Column, blob: cell.Blob})
-			copies := b.columns[cell.Column].copies
-			copies[cell.Blob]--
-			if copies[cell.Blob] > 0 {
-				b.queuedCopies--
-			}
-			return true
-		})
-		return len(m.cells) == 0
-	})
-}
-
-func (b *block) clearQueue() {
-	b.filterQueue(func(string, das.PartialCell) bool { return false })
+	b.budget -= size + verifyCallCost
+	return batch
 }
 
 // verifyBatch splits the batch into the messages of valid and invalid sources. If the batch fails, it verifies each
@@ -518,13 +516,9 @@ func (a *assembler) apply(b *block, valid, invalid []*message) (rejected []rejec
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, m := range invalid {
-		if s := b.sources[m.source]; !s.rejected {
-			s.rejected = true
-			rejected = append(rejected, rejection{source: m.source, column: m.cells[0].Column})
+		if !m.source.rejected {
+			rejected = append(rejected, b.reject(m.source, m.cells[0].Column))
 		}
-	}
-	if len(rejected) > 0 {
-		b.dropRejected()
 	}
 	for _, m := range valid {
 		for _, cell := range m.cells {
@@ -532,11 +526,14 @@ func (a *assembler) apply(b *block, valid, invalid []*message) (rejected []rejec
 			if c.cells[cell.Blob] != nil {
 				continue // addColumn was called during the verification
 			}
-			c.cells[cell.Blob], c.proofs[cell.Blob] = cell.Cell, cell.Proof
+			rejected = append(rejected, b.setVerified(cell)...)
 			if c.missing--; c.missing == 0 {
 				b.completed = append(b.completed, b.sidecar(cell.Column))
 			}
 		}
+	}
+	if len(rejected) > 0 {
+		b.dropRejected()
 	}
 	if len(b.completed) > 0 && !a.completing {
 		a.completing = true

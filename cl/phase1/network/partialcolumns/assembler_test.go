@@ -43,6 +43,11 @@ import (
 
 var testRoot = common.Hash{1}
 
+type cellKey struct {
+	column uint64
+	blob   int
+}
+
 // harness runs an assembler with a fake verifier, which rejects each cell that testCell did not make. Use it in a
 // synctest bubble.
 type harness struct {
@@ -146,15 +151,16 @@ func (h *harness) requireIdle() {
 	defer h.assembler.mu.Unlock()
 	require.False(h.t, h.completing)
 	for _, b := range h.blocks {
-		require.Empty(h.t, b.queue)
 		require.Zero(h.t, b.queuedCopies)
 		require.Empty(h.t, b.completed)
 		require.False(h.t, b.verifying)
 		for _, s := range b.sources {
-			require.Empty(h.t, s.queued)
+			require.Zero(h.t, s.copies)
 		}
 		for _, c := range b.columns {
-			require.Equal(h.t, make([]int, len(c.cells)), c.copies)
+			for _, queued := range c.queued {
+				require.Empty(h.t, queued)
+			}
 		}
 	}
 }
@@ -186,6 +192,18 @@ func testCells(column uint64, blobs int) []das.PartialCell {
 		cells[blob] = testCell(column, blob)
 	}
 	return cells
+}
+
+func testSidecar(column uint64, cells, proofs int) *cltypes.DataColumnSidecar {
+	sidecar := cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion)
+	sidecar.Index = column
+	for blob := range cells {
+		sidecar.Column.Append(testCell(column, blob).Cell)
+	}
+	for blob := range proofs {
+		sidecar.KzgProofs.Append(testCell(column, blob).Proof)
+	}
+	return sidecar
 }
 
 func TestAssemblerBatchesWhileVerifying(t *testing.T) {
@@ -327,31 +345,32 @@ func TestAssemblerRejectsSourceOnce(t *testing.T) {
 }
 
 func TestAssemblerComparesQueuedCellsWithVerifiedOnes(t *testing.T) {
-	for _, tc := range []struct {
-		cells   []das.PartialCell
-		batches []int
-	}{
-		{cells: []das.PartialCell{badCell(1, 0), testCell(1, 1)}, batches: []int{1}},
-		{cells: []das.PartialCell{testCell(1, 1), badCell(1, 0)}, batches: []int{1, 1}},
+	for name, verifyFirst := range map[string]func(h *harness){
+		"verified cell": func(h *harness) { h.hold <- struct{}{} },
+		"added column":  func(h *harness) { h.addColumn(testRoot, testSidecar(1, 2, 2)) },
 	} {
-		synctest.Test(t, func(t *testing.T) {
-			h := newHarness(t)
-			h.hold = make(chan struct{})
-			h.start(2, 1)
-			budget := h.blocks[testRoot].budget
-			h.send("a", testCell(1, 0))
-			synctest.Wait()
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				h.hold = make(chan struct{})
+				h.start(2, 1, 2)
+				budget := h.blocks[testRoot].budget
+				h.send("a", testCell(1, 0))
+				synctest.Wait()
 
-			h.send("copy", testCell(1, 0))
-			h.send("bad", tc.cells...)
-			close(h.hold)
-			synctest.Wait()
+				h.send("copy", testCell(1, 0))
+				h.send("bad", testCell(2, 1), badCell(1, 0))
+				verifyFirst(h)
+				synctest.Wait()
 
-			require.Equal(t, tc.batches, h.batchSizes())
-			require.Equal(t, []string{"bad/1"}, h.rejectedSources())
-			budget -= len(tc.batches) * (1 + verifyCallCost)
-			require.Equal(t, budget-1, h.blocks[testRoot].budget, "a rejected source costs budget")
-			h.requireIdle()
+				require.Equal(t, []string{"bad/1"}, h.rejectedSources())
+				require.Empty(t, h.queuedCells(), "the other cell of the bad source is dropped too")
+				require.Equal(t, budget-(1+verifyCallCost)-1, h.blocks[testRoot].budget, "a rejected source costs budget")
+				close(h.hold)
+				synctest.Wait()
+				require.Equal(t, []int{1}, h.batchSizes())
+				h.requireIdle()
+			})
 		})
 	}
 }
@@ -370,7 +389,7 @@ func TestAssemblerStopsWhenBudgetIsUsedUp(t *testing.T) {
 		}
 		require.ErrorIs(t, err, errBudgetUsed)
 		require.Equal(t, sources-1, len(h.rejectedSources()))
-		require.Equal(t, (verifyBudgetBase+2*verifyBudgetPerCell)/(verifyCallCost+1), len(h.rejectedSources()))
+		require.Equal(t, (verifyBudgetBase+2*verifyBudgetPerCell)/(verifyCallCost+2), len(h.rejectedSources()))
 		h.requireIdle()
 
 		h.addBlock(testBlock(common.Hash{2}, 11, 1, 1))
@@ -470,7 +489,7 @@ func TestAssemblerLimitsCopies(t *testing.T) {
 		repeated := slices.Concat(testCells(1, blobs), testCells(1, blobs))
 		require.ErrorIs(t, h.addCells("last", testRoot, repeated), errQueueFull)
 		require.Equal(t, limit, h.blocks[testRoot].queuedCopies)
-		require.Len(t, h.blocks[testRoot].sources["last"].queued, limit%blobs)
+		require.Equal(t, blobs-1, h.blocks[testRoot].sources["last"].copies)
 		other := common.Hash{2}
 		h.addBlock(testBlock(other, 11, blobs, 1))
 		require.NoError(t, h.addCells("a", other, testCells(1, blobs)))
@@ -507,7 +526,7 @@ func TestAssemblerCompletesBesideBadSources(t *testing.T) {
 	}{
 		{badSources: 5, goodColumns: 128},
 		{badSources: 15, goodColumns: 32},
-		{badSources: 15, goodColumns: 32, goodFirst: true},
+		{badSources: 22, goodColumns: 128, goodFirst: true},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			h := newHarness(t)
@@ -558,7 +577,7 @@ func TestAssemblerDropsCellsOfRejectedSource(t *testing.T) {
 		for source := range badSources {
 			require.ErrorIs(t, h.addCells(fmt.Sprint(source), testRoot, []das.PartialCell{badCell(0, 0)}), errInvalidCell)
 		}
-		require.Empty(t, h.blocks[testRoot].queue)
+		require.Empty(t, h.queuedCells())
 		require.Zero(t, h.blocks[testRoot].queuedCopies)
 		require.NoError(t, h.sendColumns("good", columns, blobs, testCell))
 		<-h.verifySlots
@@ -568,10 +587,20 @@ func TestAssemblerDropsCellsOfRejectedSource(t *testing.T) {
 	})
 }
 
-func (h *harness) queuedMessages() int {
+// queuedCells returns the sources of the queued copies of each cell.
+func (h *harness) queuedCells() map[cellKey][]string {
 	h.assembler.mu.Lock()
 	defer h.assembler.mu.Unlock()
-	return len(h.blocks[testRoot].queue)
+	cells := make(map[cellKey][]string)
+	for column, c := range h.blocks[testRoot].columns {
+		for blob, queued := range c.queued {
+			for _, q := range queued {
+				key := cellKey{column: column, blob: blob}
+				cells[key] = append(cells[key], q.source.id)
+			}
+		}
+	}
+	return cells
 }
 
 func TestAssemblerDropsCellsAfterFailedCheck(t *testing.T) {
@@ -585,7 +614,7 @@ func TestAssemblerDropsCellsAfterFailedCheck(t *testing.T) {
 		h.send("conflicting", testCell(2, 0), badCell(1, 0))
 		h.hold <- struct{}{}
 		synctest.Wait()
-		require.Zero(t, h.queuedMessages(), "the copy that came before the conflicting cell is dropped")
+		require.Empty(t, h.queuedCells(), "the copy that came before the conflicting cell is dropped")
 
 		h.send("invalid", badCell(3, 0))
 		h.hold <- struct{}{}
@@ -595,63 +624,54 @@ func TestAssemblerDropsCellsAfterFailedCheck(t *testing.T) {
 		h.hold <- struct{}{}
 		synctest.Wait()
 		require.Equal(t, []string{"conflicting/1", "invalid/3"}, h.rejectedSources())
-		require.Zero(t, h.queuedMessages(), "it does not wait for the next batch")
+		require.Empty(t, h.queuedCells(), "it does not wait for the next batch")
 		time.Sleep(batchInterval)
 	})
 }
 
-func TestAssemblerMakesRoomOnlyFromCopies(t *testing.T) {
+func TestAssemblerMakesRoom(t *testing.T) {
 	const blobs = 21
-	setup := func(t *testing.T) *harness {
-		h := newHarness(t)
-		h.hold = make(chan struct{})
-		h.start(blobs, 1, 2, 3, 4)
-		h.send("first", testCell(1, 0))
-		synctest.Wait()
-		return h
-	}
-	requireQueued := func(h *harness, copies int) {
-		h.t.Helper()
-		require.Equal(h.t, copies, h.blocks[testRoot].queuedCopies)
-		for _, column := range []uint64{1, 2, 3} {
-			require.NotContains(h.t, h.blocks[testRoot].columns[column].copies, 0, "the only copy of a cell was dropped")
-		}
-		close(h.hold)
-	}
+	for _, tc := range []struct {
+		name  string
+		cells []das.PartialCell
+		want  map[string]int
+	}{
+		{name: "source with fewer copies", cells: testCells(1, 5), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 5}},
+		{name: "source with as many copies", cells: slices.Concat(testCells(1, blobs), testCells(2, blobs)), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 21}},
+		{name: "repeated cell", cells: slices.Concat(testCells(1, 1), testCells(1, 1)), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 1}},
+		{name: "cells that are not needed", cells: testCells(9, blobs), want: map[string]int{"large/1": 21, "large/2": 21, "small/1": 10}},
+		{name: "only first copies", cells: testCells(5, blobs), want: map[string]int{"large/1": 21, "large/2": 21, "small/1": 10}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				h.hold = make(chan struct{})
+				h.start(blobs, 1, 2, 3, 4, 5)
+				h.send("oldest", testCell(3, 0))
+				synctest.Wait()
+				require.NoError(t, h.sendColumns("oldest", []uint64{1, 2, 3}, blobs, testCell))
+				require.NoError(t, h.sendColumns("large", []uint64{1, 2, 4}, blobs, testCell))
+				h.send("small", testCells(1, 10)...)
+				h.setBudget(52)
+				_ = h.addCells("new", testRoot, tc.cells)
 
-	t.Run("the largest source has no copies", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			h := setup(t)
-			require.NoError(t, h.sendColumns("large", []uint64{3, 2}, blobs, testCell))
-			h.send("a", testCells(1, blobs)...)
-			h.send("b", testCells(1, blobs)...)
-			h.setBudget(blobs)
-			h.send("c", testCells(1, 5)...)
-			requireQueued(h, blobs)
+				queued := h.queuedCells()
+				for blob := range blobs {
+					for column, source := range map[uint64]string{1: "oldest", 2: "oldest", 3: "oldest", 4: "large"} {
+						require.Equal(t, source, queued[cellKey{column: column, blob: blob}][0], "the oldest copy stays")
+					}
+				}
+				copies := map[string]int{}
+				for cell, sources := range queued {
+					for _, source := range sources[1:] {
+						copies[fmt.Sprintf("%s/%d", source, cell.column)]++
+					}
+				}
+				require.Equal(t, tc.want, copies)
+				close(h.hold)
+			})
 		})
-	})
-	t.Run("the largest source has some copies", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			h := setup(t)
-			require.NoError(t, h.sendColumns("large", []uint64{3, 2, 1}, blobs, testCell))
-			h.send("b", testCells(1, blobs)...)
-			h.setBudget(blobs + 5)
-			h.send("c", testCells(1, blobs)...)
-			requireQueued(h, blobs+5)
-		})
-	})
-	t.Run("the message has no new cells", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			h := setup(t)
-			require.NoError(t, h.sendColumns("large", []uint64{3, 2, 1}, blobs, testCell))
-			h.send("b", testCells(1, blobs)...)
-			h.send("c", testCell(1, 0))
-			h.setBudget(blobs)
-			h.send("c", slices.Concat(testCells(1, 1), testCells(9, blobs))...)
-			h.send("d", testCells(4, blobs)...)
-			requireQueued(h, blobs+1)
-		})
-	})
+	}
 }
 
 func TestAssemblerLimitsRejectedSources(t *testing.T) {
@@ -693,20 +713,6 @@ func TestAssemblerRefusesUnknownBlob(t *testing.T) {
 		require.ErrorIs(t, h.addCells("a", testRoot, []das.PartialCell{{Column: 1, Blob: -1}}), errUnknownBlob)
 		require.Empty(t, h.rejectedSources())
 		h.requireIdle()
-	})
-}
-
-func TestAssemblerDoesNotKeepDroppedCells(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h := newHarness(t)
-		h.start(5, 1)
-		h.send("a", testCells(1, 4)...)
-		synctest.Wait()
-		cells := testCells(1, 5)
-		h.send("b", cells...)
-		for _, cell := range cells[1:] {
-			require.Nil(t, cell.Cell)
-		}
 	})
 }
 
@@ -810,12 +816,7 @@ func TestAssemblerAddColumn(t *testing.T) {
 		h.send("a", testCells(1, 2)...)
 		synctest.Wait()
 
-		full := cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion)
-		full.Index = 1
-		for _, c := range testCells(1, 2) {
-			full.Column.Append(c.Cell)
-			full.KzgProofs.Append(c.Proof)
-		}
+		full := testSidecar(1, 2, 2)
 		h.send("copy", testCells(1, 2)...)
 		h.send("bad", badCell(1, 1))
 		h.addColumn(testRoot, full)
@@ -835,19 +836,10 @@ func TestAssemblerIgnoresShortColumn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
 		h.start(2, 1)
-		cells := testCells(1, 2)
 		for _, short := range [][2]int{{1, 2}, {2, 1}} {
-			sidecar := cltypes.NewDataColumnSidecarWithVersion(clparams.GloasVersion)
-			sidecar.Index = 1
-			for _, c := range cells[:short[0]] {
-				sidecar.Column.Append(c.Cell)
-			}
-			for _, c := range cells[:short[1]] {
-				sidecar.KzgProofs.Append(c.Proof)
-			}
-			h.addColumn(testRoot, sidecar)
+			h.addColumn(testRoot, testSidecar(1, short[0], short[1]))
 		}
-		h.send("a", cells...)
+		h.send("a", testCells(1, 2)...)
 		synctest.Wait()
 		require.Equal(t, [][]uint64{{1}}, h.completedCalls())
 	})
