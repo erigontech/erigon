@@ -130,6 +130,8 @@ func TestGetPoolAttestationsV2ReportsForkOfReturnedData(t *testing.T) {
 		{name: "committee after electra", epoch: 15, path: "?committee_index=3", version: "electra", want: []*solid.Attestation{electra}},
 		{name: "other committee after electra", epoch: 15, path: "?committee_index=9", version: "electra", want: none},
 		{name: "other slot", epoch: 15, path: "?slot=481", version: "electra", want: none},
+		{name: "last slot before electra", epoch: 10, path: "?slot=319", version: "deneb", want: none},
+		{name: "first slot of electra", epoch: 9, path: "?slot=320", version: "electra", want: none},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s.epoch = test.epoch
@@ -140,6 +142,18 @@ func TestGetPoolAttestationsV2ReportsForkOfReturnedData(t *testing.T) {
 	t.Run("v1 is unversioned and unfiltered by fork", func(t *testing.T) {
 		s.epoch = 15
 		s.requireResponse(t, "/eth/v1/beacon/pool/attestations", "", []*solid.Attestation{preElectra, electra})
+	})
+
+	t.Run("payload status is not the committee in gloas", func(t *testing.T) {
+		s.epoch = 35
+		gloas := &solid.Attestation{
+			AggregationBits: solid.BitlistFromBytes([]byte{3}, 2048),
+			Data:            &solid.AttestationData{Slot: 1120, CommitteeIndex: 1},
+			Signature:       common.Bytes96{3},
+			CommitteeBits:   committeeBits,
+		}
+		s.pool.AttestationsPool.Insert(gloas.Signature, gloas)
+		s.requireResponse(t, "/eth/v2/beacon/pool/attestations?slot=1120&committee_index=3", "gloas", []*solid.Attestation{gloas})
 	})
 }
 
