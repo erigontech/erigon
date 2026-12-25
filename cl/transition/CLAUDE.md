@@ -79,7 +79,7 @@ Use this map when reviewing `cl/transition/impl/eth2/statechange/`.
 
 | Go file/function | Spec section |
 | --- | --- |
-| `process_epoch.go`: `ProcessEpoch`, `GetUnslashedIndiciesSet` | Phase0/Altair `process_epoch`; `get_unslashed_participating_indices`; fork-version ordered epoch sub-transitions; Heze modified `process_epoch` without `process_eth1_data_reset` |
+| `process_epoch.go`: `ProcessEpoch`, `GetUnslashedIndiciesSet`, `GetPreviousEpochUnslashedIndiciesSet` | Phase0/Altair `process_epoch`; `get_unslashed_participating_indices`; fork-version ordered epoch sub-transitions; Heze modified `process_epoch` without `process_eth1_data_reset` |
 | `finalization_and_justification.go`: `ProcessJustificationBitsAndFinality`, `weighJustificationAndFinalization`, `computePreviousAndCurrentTargetBalancePostAltair` | Phase0/Altair `process_justification_and_finalization`; target balance thresholds and justification bits |
 | `process_rewards_and_penalties.go`: `ProcessRewardsAndPenalties`, `processRewardsAndPenaltiesPhase0`, `processRewardsAndPenaltiesPostAltair`, `getFlagsTotalBalances` | Phase0/Altair `process_rewards_and_penalties`; base rewards, participation flags, inactivity penalties |
 | `process_registry_updates.go`: `ProcessRegistryUpdates`, `computeActivationExitEpoch` | Phase0 `process_registry_updates`; `compute_activation_exit_epoch`; Electra churn-aware activation/exit rules |
