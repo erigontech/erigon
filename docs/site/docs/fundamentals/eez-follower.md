@@ -97,7 +97,7 @@ Erigon's P2P flags belong to the L1 of a node [running beside its L1](#running-b
 
 ### History at L1 finality
 
-In peers mode the follower takes the history below the root that L1's finalized block F records from its L2 peers, and derives from L1 only the settlements after F. At boot it reads F and the registry's root at F. When the local chain lacks that root, it rewinds to its own finalized block, fetches the missing blocks by hash from its peers, executing them `--sync.loop.block.limit` blocks at a time, and starts derivation at F. It waits, saying why every 30 seconds, while L1 has no finalized root or no peer serves the blocks, and never derives that history from L1. This mode keeps no reconcile checkpoint.
+In peers mode the follower takes the history below the root that L1's finalized block F records from its L2 peers, and derives from L1 only the settlements after F. At boot it reads F and the registry's root at F. When the local chain lacks that root, it keeps its head and finalizes the parent of its own finalized block, fetches the missing blocks by hash from its peers, executing them `--sync.loop.block.limit` blocks at a time, and starts derivation at F with the root's parent finalized: a later batch resuming the root's settlement may still rewrite the root's block. It waits, saying why every 30 seconds, while L1 has no finalized root or no peer serves the blocks, and never derives that history from L1. This mode keeps no reconcile checkpoint.
 
 ```bash
 ./build/bin/erigon --eez.enabled --chain=eez-devnet --datadir=/data/eez-b \

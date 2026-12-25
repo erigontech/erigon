@@ -244,10 +244,11 @@ func TestBootFromPeersWaits(t *testing.T) {
 }
 
 // TestBootFromPeersRestart: a follower restarted more than 1,024 blocks below
-// the root L1 has finalized since rewinds to its own finalized block, with
-// that block's parent finalized so that a settled sibling may replace it,
-// syncs from its L2 peer again, executing and finalizing what it fetched
-// every LoopBlockLimit blocks, and seeds at the new finalized L1 block.
+// the root L1 has finalized since keeps its head and finalizes the parent of
+// its finalized block, so that a settled sibling may replace that block,
+// syncs from its L2 peer again, executing what it fetched every
+// LoopBlockLimit blocks and finalizing the parent of the latest, and seeds
+// at the new finalized L1 block.
 func TestBootFromPeersRestart(t *testing.T) {
 	c := derivertest.NewComposer(t)
 	first := composeBatches(t, c, 1, 3)
@@ -267,16 +268,47 @@ func TestBootFromPeersRestart(t *testing.T) {
 	require.NoError(t, again.follower.Boot(t.Context()))
 
 	calls := fcs.made()[before:]
-	f, p := finalized.Hash(), finalized.ParentHash()
-	require.Equal(t, [3]common.Hash{f, f, f}, calls[0], "rewound to the local finalized block")
-	require.Equal(t, [3]common.Hash{f, p, p}, calls[1], "its parent finalized")
-	at := slices.Index(calls, [3]common.Hash{root.Hash(), root.Hash(), root.Hash()})
-	require.Positive(t, at, "fork choice to the root")
-	for _, call := range calls[2:at] {
-		require.Equal(t, [3]common.Hash{call[0], call[0], call[0]}, call, "fetched blocks are finalized as they execute")
+	head, p := above[0].Blocks[1].Hash(), finalized.ParentHash()
+	require.Equal(t, [3]common.Hash{head, p, p}, calls[0], "the head kept, the finalized block's parent finalized")
+	at := slices.Index(calls, [3]common.Hash{root.Hash(), root.Hash(), root.ParentHash()})
+	require.Positive(t, at, "fork choice to the root, its parent finalized")
+	for _, call := range calls[1:at] {
+		h, err := fcs.Chain.HeaderByHash(t.Context(), call[0])
+		require.NoError(t, err)
+		require.Equal(t, [3]common.Hash{call[0], call[0], h.ParentHash}, call, "fetched blocks execute with their parents finalized")
 	}
-	require.Len(t, calls[2:at], 2, "a fork choice every 500 of 1,200 blocks")
+	require.Len(t, calls[1:at], 2, "a fork choice every 500 of 1,200 blocks")
 	again.requireBlocks(t, blocksOf(append(append(first, above...), more...)...)...)
+	require.Equal(t, root.NumberU64(), again.follower.Status().Finalized)
+	r, ok := again.follower.Deriver().Last()
+	require.True(t, ok)
+	require.Equal(t, f2.Number, r.L1Block)
+}
+
+// TestBootFromPeersRestartAboveFinalized: a follower restarted with more
+// blocks above its finalized block than the execution module can unwind,
+// none of which L1 has finalized, syncs on from them to the root L1
+// finalized since.
+func TestBootFromPeersRestartAboveFinalized(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	first := composeBatches(t, c, 1, 3)
+	finalizeHead(t, c)
+	n, _, fcs := newPeersNode(t, c, c.L1, true)
+	require.NoError(t, n.follower.Boot(t.Context()))
+	f := first[0].Blocks[len(first[0].Blocks)-1]
+
+	held := composeBatches(t, c, 1, 120)
+	tip := held[0].Blocks[len(held[0].Blocks)-1]
+	require.NoError(t, fcs.Chain.Insert(t.Context(), held[0].Blocks))
+	require.NoError(t, fcs.Chain.ForkChoice(t.Context(), tip.Hash(), tip.Hash(), f.Hash()))
+	require.Greater(t, tip.NumberU64(), f.NumberU64()+96, "past the blocks the module keeps changesets for")
+
+	more := composeBatches(t, c, 1, 3)
+	f2 := finalizeHead(t, c)
+	root := more[0].Blocks[len(more[0].Blocks)-1]
+	again := n.restart(t, c.L1, fcs, peersMode(newFetcher(t, newPeerSentry(c.L2, true), fcs.Chain)))
+	require.NoError(t, again.follower.Boot(t.Context()))
+	again.requireBlocks(t, blocksOf(append(append(first, held...), more...)...)...)
 	require.Equal(t, root.NumberU64(), again.follower.Status().Finalized)
 	r, ok := again.follower.Deriver().Last()
 	require.True(t, ok)
@@ -406,6 +438,40 @@ func TestBootFromPeersResumedFinalized(t *testing.T) {
 	again := n.restart(t, c.L1, fcs, peersMode(newFetcher(t, newPeerSentry(c.L2, true), fcs.Chain)))
 	require.NoError(t, again.follower.Boot(t.Context()))
 	again.requireBlocks(t, resumed.Blocks...)
+}
+
+// TestBootFromPeersResumedAboveFinality: a batch resuming the settlement
+// that L1's finalized block holds, posted in a later L1 block, rewrites the
+// root a sync from peers reached, whether or not the sync executed its
+// blocks in batches: the root stays unfinalized until derivation reads it.
+func TestBootFromPeersResumedAboveFinality(t *testing.T) {
+	for _, limit := range []uint64{0, 1} {
+		t.Run(fmt.Sprintf("loop block limit %d", limit), func(t *testing.T) { testBootFromPeersResumedAboveFinality(t, limit) })
+	}
+}
+
+func testBootFromPeersResumedAboveFinality(t *testing.T, limit uint64) {
+	c := derivertest.NewComposer(t)
+	inbound := func(to common.Address, value uint64) da.Action {
+		return da.Action{
+			SourceRollupID: protocol.MainnetRollupID, TargetRollupID: 1, SourceAddress: common.HexToAddress("0x11"), TargetAddress: to,
+			Value: *uint256.NewInt(value), Data: []byte{}, Success: true, ReturnData: []byte{},
+		}
+	}
+	rival := c.Compose([]da.Action{inbound(alice, 7), inbound(bob, 8)},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 2)}},
+	)
+	c.Post(derivertest.Posting{Batch: rival, Applied: []int{0, 1}})
+	finalizeHead(t, c)
+	resumed := c.Resume(rival, 2, derivertest.Block{Coinbase: bob, Extra: []byte("resumed"), Txs: [][]byte{c.Transfer(alice, 9)}})
+	c.Post(derivertest.Posting{Batch: resumed, Applied: []int{2}})
+
+	m, chain := derivertest.NewL2(t)
+	n := (&node{m: m, dir: t.TempDir()}).restart(t, c.L1, chain, peersMode(newFetcher(t, newPeerSentry(c.L2, true), chain)),
+		func(cfg *follower.Config) { cfg.LoopBlockLimit = limit })
+	require.NoError(t, n.follower.Boot(t.Context()))
+	n.requireBlocks(t, rival.Blocks[0], resumed.Syncs[2])
 }
 
 // cancelAfterMove cancels its context after the first fork choice of a sync
