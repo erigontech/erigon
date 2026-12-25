@@ -22,6 +22,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -191,4 +192,77 @@ func TestGloasColumnSidecarsJSONDecodeWithUint64MaxLimit(t *testing.T) {
 		require.NoError(t, partial.PartialColumn.UnmarshalJSON([]byte(`[]`)))
 		require.NoError(t, partial.KzgProofs.UnmarshalJSON([]byte(`[]`)))
 	})
+}
+
+func TestDataColumnSidecarSSZSizeAndDynamicListRoundTrip(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			list := solid.NewDynamicListSSZ[*cltypes.DataColumnSidecar](128)
+			for i, cellCount := range []int{0, 1, 2} {
+				sc := cltypes.NewDataColumnSidecarWithVersion(version)
+				sc.Index = uint64(i * 3)
+				if version >= clparams.GloasVersion {
+					sc.Slot = 2000 + uint64(i)
+					sc.BeaconBlockRoot = [32]byte{byte(i + 1)}
+				} else {
+					sc.SignedBlockHeader.Header.Slot = 1000 + uint64(i)
+				}
+				for c := range cellCount {
+					var cell cltypes.Cell
+					cell[0] = byte(i + 1)
+					cell[1] = byte(c + 1)
+					sc.Column.Append(&cell)
+
+					var proof cltypes.KZGProof
+					proof[0] = byte(i + 0x10)
+					proof[1] = byte(c + 1)
+					sc.KzgProofs.Append(&proof)
+
+					if version < clparams.GloasVersion {
+						var commitment cltypes.KZGCommitment
+						commitment[0] = byte(i + 0x20)
+						commitment[1] = byte(c + 1)
+						sc.KzgCommitments.Append(&commitment)
+					}
+				}
+				enc, err := sc.EncodeSSZ(nil)
+				require.NoError(t, err)
+				require.Equal(t, len(enc), sc.EncodingSizeSSZ())
+				list.Append(sc)
+			}
+
+			buf, err := list.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Equal(t, len(buf), list.EncodingSizeSSZ())
+
+			emptyBuf, err := solid.NewDynamicListSSZ[*cltypes.DataColumnSidecar](128).EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Empty(t, emptyBuf)
+
+			for name, decode := range map[string]func(*solid.ListSSZ[*cltypes.DataColumnSidecar], []byte, int) error{
+				"ordinary": (*solid.ListSSZ[*cltypes.DataColumnSidecar]).DecodeSSZ,
+				"strict":   (*solid.ListSSZ[*cltypes.DataColumnSidecar]).DecodeSSZStrict,
+			} {
+				t.Run(name, func(t *testing.T) {
+					decoded := solid.NewDynamicListSSZ[*cltypes.DataColumnSidecar](128)
+					var err error
+					require.NotPanics(t, func() { err = decode(decoded, buf, int(version)) })
+					require.NoError(t, err)
+					require.Equal(t, list.Len(), decoded.Len())
+					for i := range decoded.Len() {
+						require.Equal(t, version, decoded.Get(i).Version())
+					}
+					reEncoded, err := decoded.EncodeSSZ(nil)
+					require.NoError(t, err)
+					require.Equal(t, buf, reEncoded)
+
+					require.NoError(t, decode(decoded, emptyBuf, int(version)))
+					require.Zero(t, decoded.Len())
+					reEncoded, err = decoded.EncodeSSZ(nil)
+					require.NoError(t, err)
+					require.Empty(t, reEncoded)
+				})
+			}
+		})
+	}
 }

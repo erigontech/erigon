@@ -69,6 +69,28 @@ func TestHandleEndpoint_UsesSSZForPreferredWeightedAccept(t *testing.T) {
 	}
 }
 
+func TestHandleEndpoint_ReadsEveryAcceptLine(t *testing.T) {
+	h := HandleEndpointFunc(func(w http.ResponseWriter, r *http.Request) (*BeaconResponse, error) {
+		return NewBeaconResponse(testSSZResponse{}), nil
+	})
+
+	for _, tt := range []struct {
+		accept      []string
+		contentType string
+	}{
+		{[]string{"application/json;q=0.5", "application/octet-stream"}, "application/octet-stream"},
+		{[]string{"", ""}, "application/json"},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
+		req.Header["Accept"] = tt.accept
+		rr := httptest.NewRecorder()
+		h(rr, req)
+
+		require.Equal(t, http.StatusOK, rr.Code, "%q", tt.accept)
+		require.Equal(t, tt.contentType, rr.Header().Get("Content-Type"), "%q", tt.accept)
+	}
+}
+
 func TestHandleEndpoint_UsesJSONForPreferredSSZAcceptWhenResponseDoesNotSupportSSZ(t *testing.T) {
 	h := HandleEndpointFunc(func(w http.ResponseWriter, r *http.Request) (*BeaconResponse, error) {
 		return NewBeaconResponse(map[string]any{"ok": true}), nil
@@ -133,6 +155,32 @@ func TestHandleEndpoint_UsesSSZWhenExactTypeBeatsWildcard(t *testing.T) {
 	}
 	if got := rr.Body.Bytes(); !bytes.Equal(got, []byte{1, 2, 3}) {
 		t.Fatalf("body = %v, want %v", got, []byte{1, 2, 3})
+	}
+}
+
+func TestHandleEndpoint_AddsAcceptToVary(t *testing.T) {
+	h := HandleEndpointFunc(func(w http.ResponseWriter, r *http.Request) (*BeaconResponse, error) {
+		return NewBeaconResponse(testSSZResponse{}), nil
+	})
+
+	for _, tt := range []struct {
+		accept string
+		status int
+	}{
+		{"application/json", http.StatusOK},
+		{"application/octet-stream", http.StatusOK},
+		{"text/plain", http.StatusNotAcceptable},
+	} {
+		t.Run(tt.accept, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
+			req.Header.Set("Accept", tt.accept)
+			rr := httptest.NewRecorder()
+			rr.Header().Set("Vary", "Origin")
+			h(rr, req)
+
+			require.Equal(t, tt.status, rr.Code)
+			require.Equal(t, []string{"Origin", "Accept"}, rr.Result().Header.Values("Vary"))
+		})
 	}
 }
 

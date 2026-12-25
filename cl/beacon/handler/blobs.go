@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -180,6 +182,10 @@ func blobsFromColumnsError(err error) error {
 
 func (a *ApiHandler) GetEthV1DebugBeaconDataColumnSidecars(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	ctx := r.Context()
+	selectedIndices, err := parseSelector(r, "indices", func(value string) (uint64, error) { return strconv.ParseUint(value, 10, 64) })
+	if err != nil {
+		return nil, err
+	}
 	tx, err := a.indiciesDB.BeginRo(ctx)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
@@ -205,41 +211,32 @@ func (a *ApiHandler) GetEthV1DebugBeaconDataColumnSidecars(w http.ResponseWriter
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
+	tx.Rollback()
 
-	// indicies query
-	indices, err := beaconhttp.StringListFromQueryParams(r, "indices")
+	columnIndices, err := a.columnStorage.GetSavedColumnIndex(ctx, *slot, blockRoot)
 	if err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
-
-	columnIndices := []uint64{}
-	if len(indices) == 0 {
-		// take all custodies
-		var err error
-		columnIndices, err = a.columnStorage.GetSavedColumnIndex(ctx, *slot, blockRoot)
-		if err != nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
-		}
-	} else {
-		for _, index := range indices {
-			i, err := strconv.ParseUint(index, 10, 64)
-			if err != nil {
-				return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-			}
-			columnIndices = append(columnIndices, i)
-		}
+	if selectedIndices != nil {
+		columnIndices = slices.DeleteFunc(columnIndices, func(index uint64) bool {
+			_, ok := selectedIndices[index]
+			return !ok
+		})
 	}
 	// read the columns
-	dataColumnSidecars := []*cltypes.DataColumnSidecar{}
+	dataColumnSidecars := solid.NewDynamicListSSZ[*cltypes.DataColumnSidecar](int(a.beaconChainCfg.NumberOfColumns))
 	for _, index := range columnIndices {
 		sidecar, err := a.columnStorage.ReadColumnSidecarByColumnIndex(ctx, *slot, blockRoot, int64(index))
+		if errors.Is(err, os.ErrNotExist) && !errors.Is(err, blob_storage.ErrColumnUnreadable) {
+			continue
+		}
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 		}
 		if sidecar != nil {
 			sidecar.BlockRoot = blockRoot
 			sidecar.Slot = *slot
-			dataColumnSidecars = append(dataColumnSidecars, sidecar)
+			dataColumnSidecars.Append(sidecar)
 		}
 	}
 

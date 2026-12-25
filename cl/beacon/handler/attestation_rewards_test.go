@@ -39,7 +39,9 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 )
 
-const leakFinalizedEpoch = 253
+func leakFinalizedEpoch(st *state.CachingBeaconState) uint64 {
+	return state.PreviousEpoch(st) - st.BeaconConfig().MinEpochsToInactivityPenalty - 1
+}
 
 type phase0Validator struct {
 	eligible, source, target, head bool
@@ -145,6 +147,7 @@ func postAttestationRewards(t *testing.T, h *ApiHandler, epoch uint64) *httptest
 func TestAttestationRewardsPhase0(t *testing.T) {
 	_, _, postState := tests.GetPhase0Random()
 	finalized := postState.FinalizedCheckpoint().Epoch
+	leakFinalized := leakFinalizedEpoch(postState)
 	cfg := postState.BeaconConfig()
 
 	for _, tc := range []struct {
@@ -153,9 +156,9 @@ func TestAttestationRewardsPhase0(t *testing.T) {
 		endFinalized   uint64
 		leak           bool
 	}{
-		{name: "leak", startFinalized: finalized, endFinalized: leakFinalizedEpoch, leak: true},
-		{name: "epoch end stops the leak", startFinalized: leakFinalizedEpoch, endFinalized: finalized},
-		{name: "finality delay at the limit", startFinalized: leakFinalizedEpoch, endFinalized: state.PreviousEpoch(postState) - cfg.MinEpochsToInactivityPenalty},
+		{name: "leak", startFinalized: finalized, endFinalized: leakFinalized, leak: true},
+		{name: "epoch end stops the leak", startFinalized: leakFinalized, endFinalized: finalized},
+		{name: "finality delay at the limit", startFinalized: leakFinalized, endFinalized: leakFinalized + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := phase0Transition(t, tc.endFinalized)
@@ -215,6 +218,42 @@ func TestAttestationRewardsPhase0(t *testing.T) {
 	})
 }
 
+func TestAttestationRewardsPhase0VoteFields(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	source := cltypes.ParticipationFlags(0).Add(int(cfg.TimelySourceFlagIndex))
+	target := source.Add(int(cfg.TimelyTargetFlagIndex))
+	head := target.Add(int(cfg.TimelyHeadFlagIndex))
+	votes := []cltypes.ParticipationFlags{source, target, head, 0}
+
+	validators := solid.NewValidatorSet(len(votes))
+	participation := solid.NewParticipationBitList(len(votes), len(votes))
+	for i, vote := range votes {
+		validator := solid.NewValidator()
+		validator.SetEffectiveBalance(cfg.MaxEffectiveBalance)
+		validator.SetExitEpoch(cfg.FarFutureEpoch)
+		validators.Append(validator)
+		participation.Set(i, byte(vote))
+	}
+	activeBalance := uint64(len(votes)) * cfg.MaxEffectiveBalance
+	h := &ApiHandler{beaconChainCfg: &cfg}
+	response := h.computeAttestationsRewardsForPhase0(validators, 2, activeBalance, participation, []uint64{1, 2, 4, 0}, nil, 10)
+
+	const base, sourceReward, targetReward, headReward, inclusion = 1431087, 1073315, 715543, 357771, 1252202
+	reward := func(index, source, target, head, inclusionDelay int64) TotalReward {
+		return TotalReward{ValidatorIndex: index, Source: source, Target: target, Head: head, InclusionDelay: &inclusionDelay}
+	}
+	data := response.Data.(*attestationsRewardsResponse)
+	require.Equal(t, []TotalReward{
+		reward(0, sourceReward, -base, -base, inclusion),
+		reward(1, sourceReward, targetReward, -base, inclusion/2),
+		reward(2, sourceReward, targetReward, headReward, inclusion/4),
+		reward(3, -base, -base, -base, 0),
+	}, data.TotalRewards)
+	for _, ideal := range data.IdealRewards {
+		require.Equal(t, IdealReward{EffectiveBalance: int64(cfg.MaxEffectiveBalance), Source: sourceReward, Target: targetReward, Head: headReward, InclusionDelay: new(int64(inclusion))}, ideal)
+	}
+}
+
 func replayedPreviousParticipation(t *testing.T) *solid.ParticipationBitList {
 	db, blocks, _, _, _, h, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.New(), true)
 	var previous *solid.ParticipationBitList
@@ -259,6 +298,7 @@ func requireAttestationRewards(t *testing.T, w *httptest.ResponseRecorder, want 
 func TestAttestationRewardsAltair(t *testing.T) {
 	_, _, postState := tests.GetElectraRandom()
 	finalized := postState.FinalizedCheckpoint().Epoch
+	leakFinalized := leakFinalizedEpoch(postState)
 	previousParticipation := replayedPreviousParticipation(t)
 
 	for _, tc := range []struct {
@@ -266,8 +306,9 @@ func TestAttestationRewardsAltair(t *testing.T) {
 		startFinalized uint64
 		endFinalized   uint64
 	}{
-		{name: "epoch end stops the leak", startFinalized: leakFinalizedEpoch, endFinalized: finalized},
-		{name: "epoch end starts the leak", startFinalized: finalized, endFinalized: leakFinalizedEpoch},
+		{name: "epoch end stops the leak", startFinalized: leakFinalized, endFinalized: finalized},
+		{name: "epoch end starts the leak", startFinalized: finalized, endFinalized: leakFinalized},
+		{name: "finality delay at the limit", startFinalized: leakFinalized, endFinalized: leakFinalized + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, st := tests.GetElectraRandom()
@@ -299,9 +340,10 @@ func TestAttestationRewardsAltairForkChoice(t *testing.T) {
 			require.NoError(t, err)
 			fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
 			previousEpoch := state.PreviousEpoch(st)
-			st.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: leakFinalizedEpoch})
-			st.SetPreviousJustifiedCheckpoint(solid.Checkpoint{Epoch: leakFinalizedEpoch})
-			st.SetCurrentJustifiedCheckpoint(solid.Checkpoint{Epoch: leakFinalizedEpoch})
+			leakFinalized := leakFinalizedEpoch(st)
+			st.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: leakFinalized})
+			st.SetPreviousJustifiedCheckpoint(solid.Checkpoint{Epoch: leakFinalized})
+			st.SetCurrentJustifiedCheckpoint(solid.Checkpoint{Epoch: leakFinalized})
 			st.SetJustificationBits(cltypes.JustificationBits{})
 			if tc.stopsLeak {
 				st.SetCurrentJustifiedCheckpoint(solid.Checkpoint{Epoch: previousEpoch})
@@ -309,6 +351,7 @@ func TestAttestationRewardsAltairForkChoice(t *testing.T) {
 				st.SetCurrentEpochParticipation(solid.NewParticipationBitList(st.ValidatorLength(), int(h.beaconChainCfg.ValidatorRegistryLimit)))
 				for i := range st.ValidatorLength() {
 					st.CurrentEpochParticipation().Set(i, byte(cltypes.ParticipationFlags(0).Add(int(h.beaconChainCfg.TimelyTargetFlagIndex))))
+					require.NoError(t, st.SetValidatorInactivityScore(i, uint64(i)%(h.beaconChainCfg.InactivityScoreRecoveryRate-h.beaconChainCfg.InactivityScoreBias)))
 				}
 			}
 			fcu.StateAtBlockRootVal[fcu.HeadVal] = st
@@ -316,11 +359,8 @@ func TestAttestationRewardsAltairForkChoice(t *testing.T) {
 			end, err := st.Copy()
 			require.NoError(t, err)
 			require.NoError(t, statechange.ProcessJustificationBitsAndFinality(end, nil))
-			wantFinalized := uint64(leakFinalizedEpoch)
-			if tc.stopsLeak {
-				wantFinalized = previousEpoch
-			}
-			require.Equal(t, wantFinalized, end.FinalizedCheckpoint().Epoch)
+			require.True(t, state.InactivityLeaking(st))
+			require.Equal(t, !tc.stopsLeak, state.InactivityLeaking(end))
 
 			w := postAttestationRewards(t, h, previousEpoch)
 			requireAttestationRewards(t, w, altairTransition(t, end))

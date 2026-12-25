@@ -1882,6 +1882,10 @@ func (f *ForkChoiceStore) publishedHeadOptimism(head *publishedHead) (*published
 	return head, head.optimisticFallback || f.IsNodeOptimistic(head.ForkChoiceNode)
 }
 
+func (f *ForkChoiceStore) HasBeaconStateOnDisk(blockRoot common.Hash) bool {
+	return f.forkGraph.HasBeaconStateOnDisk(blockRoot)
+}
+
 func (f *ForkChoiceStore) DumpBeaconStateOnDisk(bs *state.CachingBeaconState) error {
 	anchorRoot, err := bs.BlockRoot()
 	if err != nil {
