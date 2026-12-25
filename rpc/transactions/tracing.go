@@ -85,11 +85,30 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 
 	statedb := state.New(reader)
 
-	getHeader := func(hash common.Hash, n uint64) (*types.Header, error) {
-		return headerReader.HeaderByNumber(ctx, dbtx, n)
+	hashes := make(map[uint64]common.Hash)
+	getHash := func(n uint64) (common.Hash, error) {
+		blockNumber := header.Number.Uint64()
+		if n >= blockNumber {
+			return common.Hash{}, nil
+		}
+		if n == blockNumber-1 {
+			return header.ParentHash, nil
+		}
+		if hash, ok := hashes[n]; ok {
+			return hash, nil
+		}
+		child, err := headerReader.HeaderByNumber(ctx, dbtx, n+1)
+		if err != nil {
+			return common.Hash{}, err
+		}
+		if child == nil {
+			return common.Hash{}, fmt.Errorf("header %d not found", n+1)
+		}
+		hashes[n] = child.ParentHash
+		return child.ParentHash, nil
 	}
 
-	blockContext := protocol.NewEVMBlockContext(header, protocol.GetHashFn(header, getHeader), engine, accounts.NilAddress, cfg)
+	blockContext := protocol.NewEVMBlockContext(header, getHash, engine, accounts.NilAddress, cfg)
 	rules := blockContext.Rules(cfg)
 
 	// Recompute transactions up to the target index.

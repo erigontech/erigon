@@ -423,7 +423,8 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 			idealReward.Target = int64(baseReward * unslashedMatchingTargetBalanceIncrements / rewardDenominator)
 			idealReward.Head = int64(baseReward * unslashedMatchingHeadBalanceIncrements / rewardDenominator)
 		}
-		maxAttesterReward := baseReward - baseReward/beaconConfig.ProposerRewardQuotient
+		proposerReward := baseReward / beaconConfig.ProposerRewardQuotient
+		maxAttesterReward := baseReward - proposerReward
 		*idealReward.InclusionDelay = int64(maxAttesterReward / beaconConfig.MinAttestationInclusionDelay)
 		totalReward.Source = -int64(baseReward)
 		totalReward.Target = -int64(baseReward)
@@ -442,7 +443,6 @@ func (a *ApiHandler) computeAttestationsRewardsForPhase0(validatorSet *solid.Val
 		}
 		// process inactivities
 		if inactivityLeak {
-			proposerReward := baseReward / beaconConfig.ProposerRewardQuotient
 			idealReward.Inactivity = -int64(beaconConfig.BaseRewardsPerEpoch*baseReward - proposerReward)
 			totalReward.Inactivity = idealReward.Inactivity
 			if currentValidator.Slashed() || !previousMatchingTargetAttester {

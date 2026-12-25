@@ -141,7 +141,7 @@ func (c *cachedPrecompile) runCached(dst, input []byte, appendOutput bool) ([]by
 	if err != nil {
 		return out, err
 	}
-	if output := out[len(dst):]; len(output) <= 1024 && admit(key, gas) {
+	if output := out[len(dst):]; len(output) <= 1024 && (len(output) != 0 || !c.rejectsCheaply(in)) && admit(key, gas) {
 		storePrecompileResult(&precompileResult{key: key, check: check, domain: c.domain, output: bytes.Clone(output)})
 	}
 	return out, nil
@@ -156,6 +156,15 @@ func (c *cachedPrecompile) run(dst, input []byte, appendOutput bool) ([]byte, er
 		return out, err
 	}
 	return append(dst, out...), nil
+}
+
+func (c *cachedPrecompile) rejectsCheaply(input []byte) bool {
+	switch c.PrecompiledContract.(type) {
+	case *ecrecover, *ecrecoverAccountCode:
+		return !validEcrecoverInput(common.RightPadBytes(input, ecRecoverInputLength))
+	default:
+		return false
+	}
 }
 
 func admit(key, gas uint64) bool {

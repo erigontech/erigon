@@ -142,7 +142,7 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 			return
 		}
 		// TODO: potentially add a context option to buffer these
-		contentType := r.Header.Get("Accept")
+		contentType := strings.Join(r.Header.Values("Accept"), ",")
 
 		beaconResponse, _ := any(ans).(*BeaconResponse)
 		if beaconResponse != nil {
@@ -163,6 +163,7 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 				return
 			}
 		}
+		w.Header().Add("Vary", "Accept")
 		switch responseEncodingForAccept(contentType, supportsSSZ(ans)) {
 		case responseEncodingJSON:
 			if !isNil(ans) {
@@ -271,7 +272,7 @@ const (
 )
 
 func responseEncodingForAccept(accept string, sszSupported bool) responseEncoding {
-	if accept == "" {
+	if strings.Trim(accept, ", \t") == "" {
 		return responseEncodingJSON
 	}
 

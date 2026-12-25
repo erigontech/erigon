@@ -1865,7 +1865,7 @@ func TestRunDownloadDoesNotPublishOnAnArchiveNode(t *testing.T) {
 		block := fuluFetchedBlock(t, &cfg, 40)
 		store := newPublishTestStore(&cfg)
 		r := newByRootRound(t, &cfg, 40, store, []fetchedBlock{block}, block.columns[0], block.columns[1])
-		r.d.caplinConfig = &clparams.CaplinConfig{ArchiveBlobs: true}
+		r.d.caplinConfig = &clparams.CaplinConfig{Retention: archiveBlobsRetention}
 
 		published := r.run(t)
 

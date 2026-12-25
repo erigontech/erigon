@@ -531,9 +531,12 @@ func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation
 // Blocked nonce chains may exceed the queued limit, and parked frames are
 // outside the sub-pools. Both still count toward total capacity.
 func (p *TxPool) enforceTotalCapacity(pendingBaseFee uint64) {
-	excess := len(p.byHash) - p.pending.limit - p.baseFee.limit - p.queued.limit
-	if excess <= 0 {
-		return
+	excess := len(p.byHash)
+	// The sum of large limits overflows int, so subtract them one at a time.
+	for _, limit := range []int{p.pending.limit, p.baseFee.limit, p.queued.limit} {
+		if excess -= limit; excess <= 0 {
+			return
+		}
 	}
 	var parked []*metaTxn
 	for _, mt := range p.all.senderIDFrameTxn {

@@ -117,7 +117,7 @@ func TestBlobsFromColumnsOfAGloasBlockBuildsNoSidecars(t *testing.T) {
 
 func TestBlobsFromColumnsServesASupernodeOutsideLazyMode(t *testing.T) {
 	for name, caplinConfig := range map[string]clparams.CaplinConfig{
-		"archive blobs":               {ArchiveBlobs: true},
+		"archive blobs":               {Retention: archiveBlobsRetention},
 		"immediate blobs backfilling": {ImmediateBlobsBackfilling: true},
 		"column keep slots":           {ColumnKeepSlots: 1},
 		"blob pruning disabled":       {BlobPruningDisabled: true},
