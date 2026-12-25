@@ -463,11 +463,14 @@ func opSAR(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 
 func opKeccak256(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	offset, size := scope.Stack.pop1Peek1()
-	data := scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
-
-	hash := crypto.Keccak256Hash(data)
-	size.SetBytes(hash[:])
+	keccakWord(size, scope.Memory.GetPtr(offset.Uint64(), size.Uint64()))
 	return pc, nil, nil
+}
+
+// keccakWord sets z to the Keccak-256 hash of data.
+func keccakWord(z *uint256.Int, data []byte) {
+	hash := crypto.Keccak256Hash(data)
+	z.SetBytes32(hash[:])
 }
 
 func (ctx *CallContext) addressWord(index addressWordIndex, address accounts.Address) *uint256.Int {
