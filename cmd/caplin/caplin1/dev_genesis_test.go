@@ -327,6 +327,11 @@ func TestLoadGenesisStateFromSSZChecksTheIzarForkVersion(t *testing.T) {
 	izarUnscheduled := newIzarGenesisConfig()
 	izarUnscheduled.IzarForkEpoch = izarUnscheduled.FarFutureEpoch
 	izarUnscheduled.InitializeForkSchedule()
+	gloasLatest := newIzarGenesisConfig()
+	gloasLatest.HezeForkEpoch = gloasLatest.FarFutureEpoch
+	gloasLatest.IzarForkEpoch = gloasLatest.FarFutureEpoch
+	gloasLatest.InitializeForkSchedule()
+	hezeVersion := common.Bytes4(utils.Uint32ToBytes4(uint32(izarAtGenesis.HezeForkVersion)))
 	izarVersion := common.Bytes4(utils.Uint32ToBytes4(uint32(izarAtGenesis.IzarForkVersion)))
 	unknownVersion := common.Bytes4{0xde, 0xad, 0xbe, 0xef}
 
@@ -340,12 +345,14 @@ func TestLoadGenesisStateFromSSZChecksTheIzarForkVersion(t *testing.T) {
 		{"unknown fork version", &izarAtGenesis, clparams.IzarVersion, unknownVersion, []string{"0xdeadbeef", "use the genesis state of this network or correct the fork versions"}},
 		{"izar later", &izarLater, clparams.IzarVersion, izarVersion, []string{"does not have izar at genesis", "use the genesis state of this network or correct the fork epochs"}},
 		{"izar unscheduled", &izarUnscheduled, clparams.IzarVersion, izarVersion, []string{"does not have izar at genesis", "use the genesis state of this network or correct the fork epochs"}},
+		{"izar state with an unknown fork version, izar unscheduled", &izarUnscheduled, clparams.IzarVersion, unknownVersion, []string{"could not decode genesis state", "the config does not have its fork version 0xdeadbeef"}},
 		{"unknown fork version before izar", &izarUnscheduled, clparams.HezeVersion, unknownVersion, nil},
+		{"heze state, gloas is the latest fork at genesis", &gloasLatest, clparams.HezeVersion, hezeVersion, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			genesisState := state.New(tc.config)
 			genesisState.SetVersion(tc.state)
-			genesisState.SetFork(&cltypes.Fork{PreviousVersion: tc.forkVersion, CurrentVersion: tc.forkVersion})
+			genesisState.SetFork(&cltypes.Fork{PreviousVersion: hezeVersion, CurrentVersion: tc.forkVersion})
 			encoded, err := genesisState.EncodeSSZ(nil)
 			require.NoError(t, err)
 

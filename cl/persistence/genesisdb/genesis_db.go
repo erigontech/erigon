@@ -57,7 +57,7 @@ func (g *genesisDB) Initialize(state *state.CachingBeaconState) error {
 		return err
 	}
 	if !bytes.Equal(stored, enc) {
-		return errors.New("the supplied genesis state differs from the one stored, the cause can be another genesis state file or a change of the config or of the Erigon version, use a new data directory for another genesis")
+		return errors.New("the supplied genesis state differs from the one stored, check the genesis file, config and Erigon version that created the stored state, or use a new data directory")
 	}
 	return nil
 }
