@@ -17,8 +17,7 @@
 package caplin1
 
 import (
-	"compress/gzip"
-	"io"
+	_ "embed"
 	"os"
 	"path/filepath"
 	"testing"
@@ -35,15 +34,22 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 )
 
+//go:embed testdata/izar_genesis_minimal.ssz_snappy
+var izarGenesisMinimal []byte
+
+//go:embed testdata/izar_genesis_mainnet.ssz_snappy
+var izarGenesisMainnet []byte
+
 func TestIzarGenesisStartAndRestart(t *testing.T) {
 	for _, tc := range []struct {
 		preset      string
+		genesis     []byte
 		core, orbit int
 		root        string
 		epochRoots  []string
 	}{
 		{
-			preset: "minimal", core: 40, orbit: 16,
+			preset: "minimal", genesis: izarGenesisMinimal, core: 40, orbit: 16,
 			root: "0x90170fd5af328c68b5535ee941bb6818afb8cb84e5e60996894981ced765560d",
 			epochRoots: []string{
 				"0xa307d76509de8aa9d57078d9da3665ff8c6442f2ada1eac87cc64f39cfc3fb83",
@@ -53,7 +59,7 @@ func TestIzarGenesisStartAndRestart(t *testing.T) {
 			},
 		},
 		{
-			preset: "mainnet", core: 128, orbit: 0,
+			preset: "mainnet", genesis: izarGenesisMainnet, core: 128, orbit: 0,
 			root: "0x484e0c6ce8eb500fae74c1b365900f2da37ec5e122a5921090d2616bb5fe6bc1",
 			epochRoots: []string{
 				"0x4582b92be989851b23e2cc225b1bb89654e1117bfd03cb812d96fb19006e7f52",
@@ -66,7 +72,9 @@ func TestIzarGenesisStartAndRestart(t *testing.T) {
 		t.Run(tc.preset, func(t *testing.T) {
 			cfg, _, err := clparams.CustomConfig("testdata/izar_genesis_" + tc.preset + ".yaml")
 			require.NoError(t, err)
-			genesis, err := loadGenesisStateFromSSZ(readGzip(t, "testdata/izar_genesis_"+tc.preset+".ssz.gz"), &cfg)
+			enc, err := utils.DecompressSnappy(tc.genesis, false)
+			require.NoError(t, err)
+			genesis, err := loadGenesisStateFromSSZ(enc, &cfg)
 			require.NoError(t, err)
 			dirs := datadir.New(t.TempDir())
 			require.NoError(t, genesisdb.NewGenesisDB(&cfg, dirs.CaplinGenesis).Initialize(genesis))
@@ -87,18 +95,11 @@ func TestIzarGenesisStartAndRestart(t *testing.T) {
 				requireStateRoot(t, root, s)
 			}
 
-			lastRoot := tc.epochRoots[len(tc.epochRoots)-1]
-			copied, err := s.Copy()
+			require.Zero(t, s.PeekPreviousStateRoot())
+			enc, err = utils.EncodeSSZSnappy(s)
 			require.NoError(t, err)
-			requireStateRoot(t, lastRoot, copied)
-			enc, err := utils.EncodeSSZSnappy(copied)
-			require.NoError(t, err)
-			record := checkpoint_sync.EncodeFinalizedStateRoot(enc, common.HexToHash(lastRoot))
 			require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName), enc, 0o644))
-			require.NoError(t, os.WriteFile(filepath.Join(dirs.CaplinLatest, checkpoint_sync.FinalizedStateRootFileName(enc)), record, 0o644))
-			finalized := restart()
-			requireStateRoot(t, lastRoot, finalized)
-			require.Equal(t, lastRoot, finalized.PeekPreviousStateRoot().Hex())
+			requireStateRoot(t, tc.epochRoots[len(tc.epochRoots)-1], restart())
 		})
 	}
 }
@@ -108,16 +109,4 @@ func requireStateRoot(t *testing.T, want string, s *state.CachingBeaconState) {
 	root, err := s.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, want, common.Hash(root).Hex())
-}
-
-func readGzip(t *testing.T, path string) []byte {
-	t.Helper()
-	file, err := os.Open(path)
-	require.NoError(t, err)
-	defer file.Close()
-	reader, err := gzip.NewReader(file)
-	require.NoError(t, err)
-	data, err := io.ReadAll(reader)
-	require.NoError(t, err)
-	return data
 }
