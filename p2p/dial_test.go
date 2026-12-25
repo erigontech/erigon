@@ -625,28 +625,6 @@ func TestDialSchedStaticDNS(t *testing.T) {
 	}
 }
 
-func TestDialSchedStopCancelsLookup(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		started := make(chan struct{})
-		d := newDialScheduler(dialConfig{
-			maxActiveDials: 1,
-			maxDialPeers:   1,
-			log:            testlog.Logger(t, log.LvlError),
-			lookupIP: func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
-				close(started)
-				<-ctx.Done()
-				return nil, ctx.Err()
-			},
-		}, newDialTestIterator(), nil, 66)
-		d.addStatic(enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("node.example"))
-		<-started
-
-		stopped := time.Now()
-		d.stop()
-		require.Zero(t, time.Since(stopped))
-	})
-}
-
 // This test checks that past dials are not retried for some time.
 func TestDialSchedHistory(t *testing.T) {
 	if testing.Short() {

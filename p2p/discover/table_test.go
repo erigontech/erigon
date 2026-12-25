@@ -619,16 +619,16 @@ func TestSetFallbackNodes_DNSNetRestrict(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			allowed := new(netutil.Netlist)
 			allowed.Add(test.allowed)
-			tab, db := newInactiveTestTable(newPingRecorder(), Config{NetRestrict: allowed})
-			defer db.Close()
-
 			lookup := func(context.Context, string, string) (ips []netip.Addr, err error) {
 				for _, ip := range test.answer {
 					ips = append(ips, netip.MustParseAddr(ip))
 				}
 				return ips, nil
 			}
-			if err := tab.setFallbackNodes([]*enode.Node{node}, lookup); (err != nil) != test.wantErr {
+			tab, db := newInactiveTestTable(newPingRecorder(), Config{NetRestrict: allowed, lookupIP: lookup})
+			defer db.Close()
+
+			if err := tab.setFallbackNodes([]*enode.Node{node}); (err != nil) != test.wantErr {
 				t.Fatalf("got error %v, want an error: %v", err, test.wantErr)
 			}
 			var got []string

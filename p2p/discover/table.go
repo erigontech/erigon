@@ -29,7 +29,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -150,7 +149,7 @@ func newTable(t transport, db *enode.DB, cfg Config) (*Table, error) {
 	tab.revalidation.init(&cfg)
 
 	// initial table content
-	if err := tab.setFallbackNodes(cfg.Bootnodes, net.DefaultResolver.LookupNetIP); err != nil {
+	if err := tab.setFallbackNodes(cfg.Bootnodes); err != nil {
 		return nil, err
 	}
 	tab.loadSeedNodes()
@@ -206,11 +205,11 @@ func (tab *Table) close() {
 // setFallbackNodes sets the initial points of contact. These nodes
 // are used to connect to the network if the table is empty and there
 // are no known nodes in the database.
-func (tab *Table) setFallbackNodes(nodes []*enode.Node, lookupIP func(ctx context.Context, network, host string) ([]netip.Addr, error)) error {
+func (tab *Table) setFallbackNodes(nodes []*enode.Node) error {
 	nursery := make([]*enode.Node, 0, len(nodes))
 	for _, n := range nodes {
 		if n.Hostname() != "" && !n.IPAddr().IsValid() {
-			resolved, err := n.ResolveHostname(context.Background(), lookupIP, tab.cfg.NetRestrict)
+			resolved, err := n.ResolveHostname(context.Background(), tab.cfg.lookupIP, tab.cfg.NetRestrict)
 			if errors.Is(err, enode.ErrNetRestrict) {
 				tab.log.Error("[p2p] Bootstrap node filtered by netrestrict", "id", n.ID(), "err", err)
 				continue
