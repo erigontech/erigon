@@ -147,12 +147,7 @@ func TestGetSpecIncludesMissingKeys(t *testing.T) {
 }
 
 func TestGetSpecAttestingSetKeys(t *testing.T) {
-	for _, test := range []struct {
-		name   string
-		config string
-		core   string
-		orbit  string
-	}{
+	for _, test := range []struct{ name, config, core, orbit string }{
 		{name: "mainnet default", config: "PRESET_BASE: mainnet\n", core: `"7168"`, orbit: `"1024"`},
 		{name: "minimal default", config: "PRESET_BASE: minimal\n", core: `"7168"`, orbit: `"1024"`},
 		{name: "mainnet custom", config: "PRESET_BASE: mainnet\nCORE_SIZE: 40\nORBIT_SIZE: 16\n", core: `"40"`, orbit: `"16"`},
@@ -165,15 +160,10 @@ func TestGetSpecAttestingSetKeys(t *testing.T) {
 			require.NoError(t, err)
 			spec := specData(t, &config, &network)
 
-			for key, want := range map[string]string{
-				"CORE_SIZE":            test.core,
-				"ORBIT_SIZE":           test.orbit,
-				"ATTESTING_SET_EPOCHS": `"3"`,
-				"ATTESTING_SET_LIMIT":  `"16384"`,
-			} {
-				require.Contains(t, spec, key)
-				require.JSONEq(t, want, string(spec[key]), key)
-			}
+			require.JSONEq(t, test.core, string(spec["CORE_SIZE"]))
+			require.JSONEq(t, test.orbit, string(spec["ORBIT_SIZE"]))
+			require.JSONEq(t, `"3"`, string(spec["ATTESTING_SET_EPOCHS"]))
+			require.JSONEq(t, `"16384"`, string(spec["ATTESTING_SET_LIMIT"]))
 		})
 	}
 }

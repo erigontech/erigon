@@ -131,11 +131,7 @@ func TestCustomConfigIzarCommitteeSize(t *testing.T) {
 
 func TestCustomConfigAttestingSetLimit(t *testing.T) {
 	const izarAtGenesis = allForksBeforeIzarAtGenesis + "IZAR_FORK_EPOCH: 0\n"
-	for _, test := range []struct {
-		name    string
-		config  string
-		wantErr string
-	}{
+	for _, test := range []struct{ name, config, wantErr string }{
 		{name: "sum at the limit", config: izarAtGenesis + "ATTESTING_SET_LIMIT: 8192\n"},
 		{name: "sum above a lowered limit", config: izarAtGenesis + "ATTESTING_SET_LIMIT: 8191\n", wantErr: "CORE_SIZE 7168 plus ORBIT_SIZE 1024 exceeds ATTESTING_SET_LIMIT 8191"},
 		{name: "core above the limit", config: izarAtGenesis + "CORE_SIZE: 16385\n", wantErr: "CORE_SIZE 16385 plus ORBIT_SIZE 1024 exceeds ATTESTING_SET_LIMIT 16384"},
