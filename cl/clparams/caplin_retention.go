@@ -22,30 +22,16 @@ import (
 )
 
 type CaplinFloor struct {
-	Archive bool
-	Slot    uint64
-}
-
-func (f CaplinFloor) FromSlot() uint64 {
-	if f.Archive {
-		return f.Slot
-	}
-	return 0
-}
-
-func (f CaplinFloor) Distance() uint64 {
-	if f.Archive {
-		return 0
-	}
-	return f.Slot
+	Archive  bool
+	Slot     uint64
+	Distance uint64
 }
 
 func (f CaplinFloor) DistanceFloor(currentSlot, windowStart uint64) uint64 {
-	distance := f.Distance()
-	if distance == 0 {
+	if f.Distance == 0 {
 		return windowStart
 	}
-	return min(windowStart, currentSlot-min(currentSlot, distance))
+	return min(windowStart, currentSlot-min(currentSlot, f.Distance))
 }
 
 type CaplinRetention struct {
@@ -66,7 +52,7 @@ func (r CaplinRetention) MayChangeTo(next CaplinRetention) bool {
 	case old.Archive:
 		return asked.Slot >= old.Slot
 	default:
-		return asked.Slot <= old.Slot
+		return asked.Distance <= old.Distance
 	}
 }
 
@@ -85,12 +71,12 @@ func (r CaplinRetention) Flags() string {
 		flags = append(flags, "--caplin.prune.states=keep-all")
 	}
 	switch {
-	case r.Sidecars.FromSlot() > 0:
+	case r.Sidecars.Slot > 0:
 		flags = append(flags, fmt.Sprintf("--caplin.prune.sidecars=from:%d", r.Sidecars.Slot))
 	case r.Sidecars.Archive:
 		flags = append(flags, "--caplin.prune.sidecars=keep-all")
-	case r.Sidecars.Distance() > 0:
-		flags = append(flags, fmt.Sprintf("--caplin.prune.sidecars=%d", r.Sidecars.Slot))
+	case r.Sidecars.Distance > 0:
+		flags = append(flags, fmt.Sprintf("--caplin.prune.sidecars=%d", r.Sidecars.Distance))
 	}
 	return strings.Join(flags, " ")
 }

@@ -282,3 +282,10 @@ func FsyncDir(path string) error {
 func ShellQuote(path string) string {
 	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
 }
+
+func ShellArg(path string) string {
+	if runtime.GOOS == "windows" {
+		return `"` + path + `"`
+	}
+	return ShellQuote(path)
+}

@@ -302,7 +302,7 @@ func TestCleanupAndPruningKeepsSidecarsInsideADistanceAboveTheWindow(t *testing.
 		beaconCfg:    &beaconCfg,
 		blobStore:    blobs,
 		peerDas:      peerDas,
-		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Slot: distance}}},
+		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: distance}}},
 	}
 
 	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
@@ -358,8 +358,9 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 		{name: "minimal", head: 160_000, stored: true, wantFloor: 28_928, wantFirst: 2 * limit},
 		{name: "minimal on restart", head: 160_000, stored: true, unopened: true, wantFloor: 28_928, wantFirst: 2 * limit},
 		{name: "minimal without a stored regime", head: 160_000, wantFloor: 28_928},
-		{name: "distance", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Slot: 150_000}, wantFloor: 10_000, wantFirst: limit},
-		{name: "distance past tip", head: 1_000_000, stored: true, sidecars: clparams.CaplinFloor{Slot: 300_000}, wantFloor: 700_000, wantFirst: 3 * limit},
+		{name: "distance", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 150_000}, wantFloor: 10_000, wantFirst: limit},
+		{name: "distance past tip", head: 1_000_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 300_000}, wantFloor: 700_000, wantFirst: 3 * limit},
+		{name: "distance without a stored regime", head: 1_000_000, sidecars: clparams.CaplinFloor{Distance: 300_000}, wantFloor: 700_000},
 		{name: "keep-all", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Archive: true}},
 		{name: "blobs-no-pruning", head: 160_000, stored: true, disabled: true},
 		{name: "from slot", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Archive: true, Slot: 15_000}, wantFloor: 15_000, wantFirst: limit},

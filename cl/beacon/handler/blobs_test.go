@@ -352,7 +352,7 @@ func TestBlobsOfAFuluBlockAreNotRefusedUnderAnExplicitSidecarRetention(t *testin
 	cfg.FuluForkEpoch = 1
 	require.GreaterOrEqual(t, f.slot/cfg.SlotsPerEpoch, uint64(1))
 
-	caplinConfig := &clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Slot: cfg.MinSlotsForBlobsSidecarsRequest()}}}
+	caplinConfig := &clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: cfg.MinSlotsForBlobsSidecarsRequest()}}}
 	networkConfig := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	columns := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), cfg, beaconevents.NewEventEmitter())
 	f.handler.peerDas = das.NewPeerDas(nil, cfg, caplinConfig, columns, nil, nil, enode.ID{}, f.handler.ethClock, peerdasstate.NewPeerDasState(cfg, &networkConfig), nil, nil, f.handler.indiciesDB)
