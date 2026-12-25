@@ -1544,7 +1544,7 @@ func TestShiftsMatchUint256(t *testing.T) {
 	}
 }
 
-func TestSdivMatchesUint256(t *testing.T) {
+func TestSdivMatchesBig(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(5, 6))
 	i64 := func(v int64) uint256.Int {
@@ -1562,7 +1562,11 @@ func TestSdivMatchesUint256(t *testing.T) {
 	}
 	for _, x := range vals {
 		for _, y := range vals {
-			want := new(uint256.Int).SDiv(&x, &y)
+			q := new(big.Int)
+			if !y.IsZero() {
+				q.Quo(math.S256(x.ToBig()), math.S256(y.ToBig()))
+			}
+			want := uint256.MustFromBig(math.U256(q))
 			scope := &CallContext{}
 			scope.Stack.push(y)
 			scope.Stack.push(x)
