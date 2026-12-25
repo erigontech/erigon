@@ -23,7 +23,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -63,27 +62,8 @@ func TestGetBeaconBlockByRootMissingExecutionBody(t *testing.T) {
 
 	handler.ServeHTTP(recorder, request)
 
-	assert.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
-	assert.Contains(t, recorder.Body.String(), "the execution layer has no body")
-}
-
-func TestGetBeaconBlockByRootUsesImportedBlockWhenExecutionBodyMissing(t *testing.T) {
-	_, blocks, _, _, _, handler, _, _, forkchoiceStore, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), false)
-	handler.blockReader = missingExecutionBodyReader{handler.blockReader}
-	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
-	block.Block.Slot++
-	root, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	forkchoiceStore.Blocks[root] = block
-	forkchoiceStore.Headers[root] = block.SignedBeaconBlockHeader().Header
-
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/eth/v2/beacon/blocks/0x%x", root), http.NoBody)
-	recorder := httptest.NewRecorder()
-
-	handler.ServeHTTP(recorder, request)
-
-	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	require.Contains(t, recorder.Body.String(), fmt.Sprintf(`"slot":"%d"`, block.Block.Slot))
+	require.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
+	require.Contains(t, recorder.Body.String(), "block not found")
 }
 
 func TestGetBeaconBlockByRootUsesImportedBlockBeforePersistence(t *testing.T) {
@@ -95,16 +75,22 @@ func TestGetBeaconBlockByRootUsesImportedBlockBeforePersistence(t *testing.T) {
 	forkchoiceStore.Blocks[root] = block
 	forkchoiceStore.Headers[root] = block.SignedBeaconBlockHeader().Header
 
-	for _, version := range []string{"v1", "v2"} {
-		t.Run(version, func(t *testing.T) {
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/eth/%s/beacon/blocks/0x%x", version, root), http.NoBody)
-			recorder := httptest.NewRecorder()
+	for name, reader := range map[string]freezeblocks.BeaconSnapshotReader{
+		"not persisted":     handler.blockReader,
+		"no execution body": missingExecutionBodyReader{handler.blockReader},
+	} {
+		handler.blockReader = reader
+		for _, version := range []string{"v1", "v2"} {
+			t.Run(name+"/"+version, func(t *testing.T) {
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/eth/%s/beacon/blocks/0x%x", version, root), http.NoBody)
+				recorder := httptest.NewRecorder()
 
-			handler.ServeHTTP(recorder, request)
+				handler.ServeHTTP(recorder, request)
 
-			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-			require.Contains(t, recorder.Body.String(), fmt.Sprintf(`"slot":"%d"`, block.Block.Slot))
-		})
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				require.Contains(t, recorder.Body.String(), fmt.Sprintf(`"slot":"%d"`, block.Block.Slot))
+			})
+		}
 	}
 }
 

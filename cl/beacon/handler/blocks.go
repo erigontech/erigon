@@ -117,11 +117,7 @@ func (a *ApiHandler) GetEthV1BeaconBlock(w http.ResponseWriter, r *http.Request)
 func (a *ApiHandler) readBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
 	if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
-		blk, err = a.readLiveBlockByRoot(root)
-		if err != nil || blk != nil {
-			return blk, err
-		}
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not available: the execution layer has no body for it"))
+		blk, err = nil, nil
 	}
 	if err != nil || blk != nil {
 		return blk, err
