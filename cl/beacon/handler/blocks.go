@@ -24,6 +24,7 @@ import (
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/common"
@@ -184,6 +185,11 @@ func (a *ApiHandler) GetEthV1BlindedBlock(w http.ResponseWriter, r *http.Request
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
 		return nil, err
+	}
+	if blk.Version() >= clparams.BellatrixVersion {
+		if err := blinded.Block.Body.ExecutionPayload.SetPreMergeTransactionsRoot(); err != nil {
+			return nil, err
+		}
 	}
 	return newBeaconResponse(blinded).
 		WithFinalized(root == canonicalRoot && blk.Block.Slot <= a.forkchoiceStore.FinalizedSlot()).
