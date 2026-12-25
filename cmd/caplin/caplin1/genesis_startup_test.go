@@ -188,6 +188,7 @@ func TestIzarGenesisStartup(t *testing.T) {
 		dir := t.TempDir()
 		got := startFromGenesis(t, dir, config, withForkVersion(genesis, common.Bytes4{0xde, 0xad, 0xbe, 0xef}))
 		require.Contains(t, got, "0xdeadbeef")
+		require.Contains(t, got, "use the genesis state of this network or correct the fork versions")
 		require.Empty(t, datadirFiles(t, dir))
 	})
 
@@ -237,6 +238,7 @@ func TestIzarGenesisStartup(t *testing.T) {
 		require.Contains(t, got, "snappy: corrupt input")
 		require.Contains(t, got, "initialize the genesis state in "+filepath.Dir(storedGenesisPath(dir))+": ")
 		require.Contains(t, got, "delete it and start again")
+		require.Contains(t, got, "or use a new data directory")
 		_, err = genesisdb.NewGenesisDB(&beaconConfig, filepath.Dir(storedGenesisPath(dir))).ReadGenesisState()
 		require.ErrorContains(t, err, "delete it and start again")
 	})
@@ -270,7 +272,9 @@ func TestIzarGenesisStateNeedsIzarAtGenesis(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			require.Contains(t, startFromGenesis(t, dir, config, genesis), "does not have izar at genesis")
+			got := startFromGenesis(t, dir, config, genesis)
+			require.Contains(t, got, "does not have izar at genesis")
+			require.Contains(t, got, "use the genesis state of this network or correct the fork epochs")
 			require.Empty(t, datadirFiles(t, dir))
 		})
 	}
