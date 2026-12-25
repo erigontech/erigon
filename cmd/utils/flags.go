@@ -1988,7 +1988,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	}
 	cfg.CaplinConfig.BlobsBackfillEndpointWorkers = ctx.Int(CaplinBlobsBackfillEndpointWorkersFlag.Name)
 	cfg.CaplinConfig.SnapshotGenerationEnabled = ctx.Bool(CaplinEnableSnapshotGeneration.Name)
-	if cfg.CaplinConfig.SnapshotGenerationEnabled && cfg.CaplinConfig.Retention.Sidecars.FromSlot() > 0 {
+	if cfg.CaplinConfig.SnapshotGenerationEnabled && cfg.CaplinConfig.Retention.Sidecars.Slot > 0 {
 		option := CaplinArchiveBlobsFromSlotFlag.Name
 		if ctx.IsSet(CaplinPruneSidecarsFlag.Name) {
 			option = CaplinPruneSidecarsFlag.Name

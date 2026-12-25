@@ -973,6 +973,14 @@ func TestBlobRetentionDownloadFloorKeepsTheServingWindow(t *testing.T) {
 			require.Equal(t, uint64(tc.want), floor)
 		})
 	}
+	t.Run("the configured start slot reaches the download list", func(t *testing.T) {
+		retention := blobArchiveRetention(true, false)
+		retention.Sidecars.Slot = 9_000_000
+		got, err := SnapshotsToDownload(t.Context(), "test", false, retention, BlobRetention{SnapshotDir: t.TempDir(), ServeWindowSlots: window}, prune.ArchiveMode,
+			nil, &requestListBlockReader{}, nil, ethconfig.Defaults.Sync, 1, snapcfg.Preverified{Items: items}, 0, 0)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []snapcfg.PreverifiedItem{items[0], items[3], items[4]}, got)
+	})
 }
 
 func TestBlobRetentionDownloadFloorKeepsLocalSegmentsContiguous(t *testing.T) {

@@ -219,7 +219,7 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 }
 
 func checkCaplinColumnKeepSlots(config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, source string) error {
-	columnsKept := config.Retention.Sidecars.Distance()
+	columnsKept := config.Retention.Sidecars.Distance
 	if beaconCfg != nil {
 		columnsKept = max(columnsKept, beaconCfg.MinEpochsForDataColumnSidecarsRequests*beaconCfg.SlotsPerEpoch)
 	}

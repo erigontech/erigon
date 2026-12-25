@@ -71,10 +71,13 @@ func deprecationLines(logs string) []string {
 func TestCaplinPruneFlagsSetRetention(t *testing.T) {
 	custom := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(custom, []byte("MIN_EPOCHS_FOR_BLOB_SIDECARS_REQUESTS: 10\nMIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 10\n"), 0o644))
-	floor := func(archive bool, slot uint64) clparams.CaplinFloor {
-		return clparams.CaplinFloor{Archive: archive, Slot: slot}
+	from := func(slot uint64) clparams.CaplinFloor {
+		return clparams.CaplinFloor{Archive: true, Slot: slot}
 	}
-	everything := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: floor(true, 0)}
+	distance := func(slots uint64) clparams.CaplinFloor {
+		return clparams.CaplinFloor{Distance: slots}
+	}
+	everything := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: from(0)}
 	allBlocks := clparams.CaplinRetention{Blocks: true}
 	sidecars := func(blocks bool, f clparams.CaplinFloor) clparams.CaplinRetention {
 		return clparams.CaplinRetention{Blocks: blocks, Sidecars: f}
@@ -92,14 +95,14 @@ func TestCaplinPruneFlagsSetRetention(t *testing.T) {
 		{args: "--caplin.prune.mode=pruned --caplin.prune.distance=keep-all", want: allBlocks},
 		{args: "--caplin.prune.states=0"},
 		{args: "--caplin.prune.distance=keep-all --caplin.prune.states=keep-all", want: clparams.CaplinRetention{Blocks: true, States: true}},
-		{args: "--caplin.prune.sidecars=131072", want: sidecars(false, floor(false, 131_072))},
-		{args: "--caplin.prune.sidecars=1056768", want: sidecars(false, floor(false, 1_056_768))},
-		{args: "--caplin.prune.distance=keep-all --caplin.prune.sidecars=2000000", want: sidecars(true, floor(false, 2_000_000))},
-		{args: "--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:9000000", want: sidecars(true, floor(true, 9_000_000))},
-		{args: "--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all", want: sidecars(true, floor(true, 0))},
-		{args: "--caplin.prune.sidecars=262144", network: chainspec.GnosisChainID, want: sidecars(false, floor(false, 262_144))},
-		{args: "--caplin.prune.sidecars=320 --caplin.custom-config=" + custom, want: sidecars(false, floor(false, 320))},
-		{args: "--caplin.snapgen --caplin.prune.sidecars=300000", want: sidecars(false, floor(false, 300_000))},
+		{args: "--caplin.prune.sidecars=131072", want: sidecars(false, distance(131_072))},
+		{args: "--caplin.prune.sidecars=1056768", want: sidecars(false, distance(1_056_768))},
+		{args: "--caplin.prune.distance=keep-all --caplin.prune.sidecars=2000000", want: sidecars(true, distance(2_000_000))},
+		{args: "--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:9000000", want: sidecars(true, from(9_000_000))},
+		{args: "--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all", want: sidecars(true, from(0))},
+		{args: "--caplin.prune.sidecars=262144", network: chainspec.GnosisChainID, want: sidecars(false, distance(262_144))},
+		{args: "--caplin.prune.sidecars=320 --caplin.custom-config=" + custom, want: sidecars(false, distance(320))},
+		{args: "--caplin.snapgen --caplin.prune.sidecars=300000", want: sidecars(false, distance(300_000))},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			if tc.network == 0 {
@@ -186,7 +189,7 @@ func TestCaplinPruneFlagsRejectInvalidSets(t *testing.T) {
 func TestCaplinPruneFlagsAllowDisablingBlobPruning(t *testing.T) {
 	got, _ := parseCaplin(t, chainspec.MainnetChainID, "--caplin.prune.sidecars=131072", "--caplin.blobs-no-pruning")
 	require.True(t, got.BlobPruningDisabled)
-	require.Equal(t, uint64(131_072), got.Retention.Sidecars.Distance())
+	require.Equal(t, uint64(131_072), got.Retention.Sidecars.Distance)
 }
 
 func TestCaplinPruneFlagsAreIgnoredUnderEngineAPI(t *testing.T) {
@@ -207,6 +210,7 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		noPruningHasNoForm  = "; --caplin.blobs-no-pruning has no new form" + pruningEffect
 		withPruneFlags      = "--caplin.blobs-no-pruning" + singular + "; it has no new form"
 		columnsBeyondWindow = "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"
+		engineAPINoForm     = "the --caplin.prune.* flags are ignored when engine API is enabled"
 	)
 	for _, tc := range []struct {
 		args   string
@@ -255,7 +259,16 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		{"--caplin.prune.mode=archive --caplin.blobs-no-pruning", withPruneFlags, ""},
 		{"--caplin.prune.sidecars=131072 --caplin.blobs-no-pruning", withPruneFlags + pruningEffect, ""},
 		{"--caplin.blobs-archive --caplin.blobs-no-pruning", "--caplin.blobs-archive, --caplin.blobs-no-pruning" + plural, "use " + sidecarsAll},
-		{"--caplin.use-engine-api --caplin.blocks-archive", "--caplin.blocks-archive" + singular + "; " + blocksForm, ""},
+		{"--caplin.use-engine-api --caplin.blocks-archive", "--caplin.blocks-archive" + singular + "; " + engineAPINoForm, ""},
+		{"--caplin.use-engine-api --caplin.columns-keep-slots=200000", "--caplin.columns-keep-slots" + singular + "; " + engineAPINoForm, engineAPINoForm},
+		{"--caplin.use-engine-api --caplin.blobs-immediate-backfill", "--caplin.blobs-immediate-backfill" + singular + "; " + engineAPINoForm, engineAPINoForm},
+		{"--caplin.use-engine-api --caplin.blobs-no-pruning", "--caplin.blobs-no-pruning" + singular + "; " + engineAPINoForm, engineAPINoForm},
+		{
+			"--caplin.use-engine-api --caplin.columns-keep-slots=200000 --caplin.blobs-immediate-backfill",
+			"--caplin.columns-keep-slots, --caplin.blobs-immediate-backfill" + plural + "; " + engineAPINoForm,
+			engineAPINoForm,
+		},
+		{"--caplin.use-engine-api --caplin.prune.mode=archive --caplin.blobs-no-pruning", "--caplin.blobs-no-pruning" + singular + "; " + engineAPINoForm, ""},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			cfg, logs := parseCaplin(t, chainspec.MainnetChainID, strings.Fields(tc.args)...)

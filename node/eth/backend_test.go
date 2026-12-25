@@ -250,7 +250,7 @@ func TestNewCaplinRetention(t *testing.T) {
 
 func TestNewCaplinOverrideFlags(t *testing.T) {
 	const advice = "use --caplin.prune.sidecars=131072"
-	distance := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Slot: 300_000}}
+	distance := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 300_000}}
 	for _, tc := range []struct {
 		name    string
 		stored  clparams.CaplinRetention
@@ -290,11 +290,21 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		require.NoDirExists(t, indexPath)
 		require.Contains(t, logs, "Deprecated Caplin flags: "+advice)
 
-		window := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Slot: 131_072}}
+		window := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 131_072}}
 		cfg.CaplinConfig = clparams.CaplinConfig{RetentionSet: true, Retention: window}
 		_, err = newWithCaplinLogs(t, stack, &cfg)
 		require.ErrorContains(t, err, "clean tmp dir")
 		requireCaplinRetention(t, indexPath, &window)
+	})
+
+	t.Run("new datadir, engine API", func(t *testing.T) {
+		stack := newStackWithTmpFile(t)
+		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+		cfg.CaplinConfig = clparams.CaplinConfig{EnableEngineAPI: true, RetentionAdvice: advice}
+		logs, err := newWithCaplinLogs(t, stack, &cfg)
+		require.ErrorContains(t, err, "clean tmp dir")
+		require.NoDirExists(t, stack.Config().Dirs.CaplinIndexing)
+		require.Empty(t, logs)
 	})
 
 	t.Run("new datadir, archive flag and override", func(t *testing.T) {

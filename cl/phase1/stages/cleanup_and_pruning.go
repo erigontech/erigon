@@ -49,7 +49,7 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 		logger.Warn("failed to prune blob sidecars", "err", err)
 	}
 	// A bounded archive also sheds blob snapshots downloaded or kept under an older, lower cutoff.
-	if cfg.caplinConfig.Retention.Sidecars.FromSlot() > 0 {
+	if cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
 		if err := cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor); err != nil {
 			logger.Warn("failed to retire blob snapshots", "err", err)
 		}

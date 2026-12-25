@@ -303,14 +303,14 @@ func New(
 			return nil, fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",
 				caplinConfig.Retention.Flags())
 		}
-		if caplinConfig.SnapshotGenerationEnabled && caplinConfig.Retention.Sidecars.FromSlot() > 0 {
+		if caplinConfig.SnapshotGenerationEnabled && caplinConfig.Retention.Sidecars.Slot > 0 {
 			return nil, fmt.Errorf("--caplin.snapgen cannot be combined with stored Caplin retention %s: blob snapshots are built contiguously from Deneb", caplinConfig.Retention.Flags())
 		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
 		if caplinConfig.RetentionAdvice != "" {
 			if caplinConfig.RetentionStored {
 				logger.Warn("Remove the deprecated Caplin flags. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs", "stored", caplinConfig.Retention.Flags())
-			} else {
+			} else if !caplinConfig.EnableEngineAPI {
 				logger.Warn("Deprecated Caplin flags: " + caplinConfig.RetentionAdvice)
 			}
 		}
@@ -364,7 +364,7 @@ func New(
 			return err
 		}
 
-		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, caplinConfig.Retention.Sidecars.FromSlot()); err != nil {
+		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, caplinConfig.Retention.Sidecars.Slot); err != nil {
 			return err
 		}
 
