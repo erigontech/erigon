@@ -198,6 +198,7 @@ func TestCheckCaplinBlobSidecarsWithoutBlobArchive(t *testing.T) {
 		{"starts at the floor", []uint64{limit}, limit, false, ""},
 		{"starts above the floor", []uint64{2 * limit}, limit, false, "missing blob snapshot coverage 10000-20000"},
 		{"gap above the floor", []uint64{limit, 3 * limit}, limit, false, "is not visible"},
+		{"gap below the floor", []uint64{limit, 3 * limit}, 3*limit + limit/2, false, "is not visible"},
 		{"blob archive", nil, limit / 2, true, "missing blob snapshot coverage 5000-30000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

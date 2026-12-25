@@ -2,6 +2,7 @@ package app
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -10,8 +11,18 @@ import (
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/integrity"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/chain/networkname"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func TestCaplinFloorsAt(t *testing.T) {
@@ -35,7 +46,7 @@ func TestCaplinFloorsAt(t *testing.T) {
 		{
 			name:      "sidecar distance",
 			retention: clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: distance}},
-			want:      caplinIntegrityFloors{blobs: currentSlot - distance},
+			want:      caplinIntegrityFloors{blobs: currentSlot - blobWindow},
 		},
 		{
 			name:      "bounded archive",
@@ -62,6 +73,62 @@ func TestCaplinFloorsAt(t *testing.T) {
 	floors, err := readCaplinIntegrityFloors(t.Context(), nil, nil, nil, archiveFrom, log.New())
 	require.NoError(t, err)
 	require.Equal(t, caplinIntegrityFloors{statesFromZero: true, blobs: archiveFrom, blobArchive: true}, floors)
+}
+
+func TestCaplinBlobCheckWithSidecarDistance(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	cfg.MinEpochsForBlobSidecarsRequests = 625
+	dirs := datadir.New(t.TempDir())
+	write := func(typ snaptype.Type, from uint64) {
+		info, _, ok := snaptype.ParseFileName(dirs.Snap, typ.FileName(version.ZeroVersion, from, from+limit))
+		require.True(t, ok)
+		c, err := seg.NewCompressor(t.Context(), "test", info.Path, dirs.Tmp, seg.DefaultCfg, log.LvlCrit, log.New())
+		require.NoError(t, err)
+		defer c.Close()
+		c.DisableFsync()
+		for range limit {
+			require.NoError(t, c.AddWord(nil))
+		}
+		require.NoError(t, c.Compress())
+		require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), info, 1, dirs.Tmp, &background.Progress{}, log.LvlCrit, log.New()))
+	}
+	for from := uint64(0); from < 3*limit; from += limit {
+		write(snaptype.BeaconBlocks, from)
+	}
+	write(snaptype.BlobSidecars, limit)
+	snaps := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, log.New())
+	defer snaps.Close()
+	require.NoError(t, snaps.OpenFolder())
+
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteCaplinRetention(tx, clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: 35_000}})
+	}))
+
+	for _, tc := range []struct {
+		name        string
+		currentSlot uint64
+		wantErr     string
+	}{
+		{"first file inside the serving window", 40_000, ""},
+		{"first file above the serving window floor", 25_000, "missing blob snapshot coverage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			genesisTime := uint64(time.Now().Unix()) - tc.currentSlot*cfg.SecondsPerSlot
+			floors, err := readCaplinIntegrityFloors(t.Context(), db, &cfg, func() (*uint64, error) { return &genesisTime, nil }, 0, log.New())
+			require.NoError(t, err)
+			err = integrity.CheckCaplinBlobSidecars(t.Context(), db, snaps, &cfg, floors.blobs, floors.blobArchive, true, nil, log.New())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestReadCaplinIntegrityFloorsGenesisTime(t *testing.T) {
