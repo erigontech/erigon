@@ -359,12 +359,27 @@ func (reset *Reset) caplinStoresWithData() (stores []string, errs error) {
 		reset.Dirs.CaplinHistory,
 	} {
 		hasData, err := dirHasEntries(store)
-		errs = errors.Join(errs, err)
 		if hasData {
 			stores = append(stores, store)
 		}
+		if reset.RemoveCaplin && !reset.RemoveCaplinBlobs && reset.isSidecarStore(store) {
+			if err != nil {
+				reset.Logger.Warn("Could not check Caplin stores", "err", err)
+			}
+			continue
+		}
+		if reset.RemoveCaplin && hasData && err == nil {
+			walk := reset.makeRemoveAll(OsFilePath(store))
+			walk.removeFunc = func(OsFilePath, fs.FileInfo) error { return nil }
+			err = walk.dir(walk.root)
+		}
+		errs = errors.Join(errs, err)
 	}
 	return stores, errs
+}
+
+func (reset *Reset) isSidecarStore(store string) bool {
+	return store == reset.Dirs.CaplinBlobs || store == reset.Dirs.CaplinColumnData
 }
 
 func dirHasEntries(path string) (bool, error) {
@@ -393,15 +408,12 @@ func (reset *Reset) doCaplin(stores []string) error {
 		reset.Logger.Info("No Caplin database or hot stores found (normal with an external consensus client), --caplin removes nothing")
 		return nil
 	}
-	isSidecarStore := func(store string) bool {
-		return store == reset.Dirs.CaplinBlobs || store == reset.Dirs.CaplinColumnData
-	}
-	if slices.ContainsFunc(stores, isSidecarStore) {
+	if slices.ContainsFunc(stores, reset.isSidecarStore) {
 		if reset.RemoveCaplinBlobs {
 			reset.Logger.Warn("Peers need not serve blob sidecars and data columns older than the network's serving window; after the reset the older ones may come back only from a blob snapshot file or an archive endpoint")
 		} else {
 			reset.Logger.Info("Keeping caplin/blobs and caplin/column. Caplin needs the block index to serve these files. Add --caplin-blobs to remove both stores.")
-			stores = slices.DeleteFunc(stores, isSidecarStore)
+			stores = slices.DeleteFunc(stores, reset.isSidecarStore)
 		}
 	}
 	for _, store := range stores {

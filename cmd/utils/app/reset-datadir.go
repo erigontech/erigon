@@ -52,7 +52,7 @@ var (
 	}
 	resetCaplinBlobsFlag = cli.BoolFlag{
 		Name:     "caplin-blobs",
-		Usage:    "Also remove caplin/blobs and caplin/column. Requires --caplin. Peers need not serve data older than the network's serving window.",
+		Usage:    "Also remove caplin/blobs and caplin/column. Implies --caplin. Peers need not serve data older than the network's serving window.",
 		Value:    false,
 		Category: "Reset",
 	}
@@ -88,11 +88,8 @@ func keepLocalSnapshots(cliCtx *cli.Command) (bool, error) {
 }
 
 func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
-	removeCaplin := cliCtx.Bool(resetCaplinFlag.Name)
 	removeCaplinBlobs := cliCtx.Bool(resetCaplinBlobsFlag.Name)
-	if removeCaplinBlobs && !removeCaplin {
-		return errors.New("--caplin-blobs requires --caplin")
-	}
+	removeCaplin := removeCaplinBlobs || cliCtx.Bool(resetCaplinFlag.Name)
 	// This is set up in snapshots cli.Command.Before.
 	logger := log.Root()
 	keepLocal, err := keepLocalSnapshots(cliCtx)

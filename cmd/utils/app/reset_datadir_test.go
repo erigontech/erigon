@@ -265,7 +265,21 @@ func TestResetKeepsMarkerWithRetainedBeaconSegment(t *testing.T) {
 	}
 }
 
+func newResetTestDirs(t *testing.T) datadir.Dirs {
+	t.Helper()
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	return datadir.New(t.TempDir())
+}
+
 func runTestReset(t *testing.T, dirs datadir.Dirs, args ...string) string {
+	t.Helper()
+	logs, err := runTestResetErr(t, dirs, args...)
+	require.NoError(t, err)
+	return logs
+}
+
+func runTestResetErr(t *testing.T, dirs datadir.Dirs, args ...string) (string, error) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'v1.1-000000-000100-beaconblocks.seg' = '1212121212121212121212121212121212121212'\n"), 0o600))
 	var logs bytes.Buffer
@@ -273,8 +287,8 @@ func runTestReset(t *testing.T, dirs datadir.Dirs, args ...string) string {
 	oldHandler := log.Root().GetHandler()
 	log.Root().SetHandler(log.SyncHandler(log.StreamHandler(&logs, unescaped)))
 	defer log.Root().SetHandler(oldHandler)
-	require.NoError(t, newTestResetCommand().Run(t.Context(), append([]string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local"}, args...)))
-	return logs.String()
+	err := newTestResetCommand().Run(t.Context(), append([]string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local"}, args...))
+	return logs.String(), err
 }
 
 func caplinStores(dirs datadir.Dirs) []string {
@@ -289,9 +303,7 @@ const (
 
 func newResetDatadirWithCaplin(t *testing.T) (datadir.Dirs, []string) {
 	t.Helper()
-	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
-	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
-	dirs := datadir.New(t.TempDir())
+	dirs := newResetTestDirs(t)
 	files := []string{filepath.Join(dirs.SnapDomain, "v2.0-accounts.0-1.kv")}
 	for _, store := range append(caplinStores(dirs), dirs.CaplinGenesis, dirs.Chaindata) {
 		files = append(files, filepath.Join(store, "data"))
@@ -326,6 +338,7 @@ func TestResetCaplinDryRun(t *testing.T) {
 		{name: "plain"},
 		{name: "caplin", args: []string{"--caplin"}, removed: []string{dirs.CaplinIndexing, dirs.CaplinLatest, dirs.CaplinHistory}},
 		{name: "all", args: []string{"--caplin", "--caplin-blobs"}, removed: caplinStores(dirs)},
+		{name: "blobs", args: []string{"--caplin-blobs"}, removed: caplinStores(dirs)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := runTestReset(t, dirs, append(tc.args, "--dry-run")...)
@@ -341,27 +354,8 @@ func TestResetCaplinDryRun(t *testing.T) {
 	}
 }
 
-func TestResetCaplinBlobsRequiresCaplin(t *testing.T) {
-	for _, args := range [][]string{{"--caplin-blobs"}, {"--caplin-blobs", "--dry-run"}} {
-		t.Run(strings.Join(args, " "), func(t *testing.T) {
-			dirs, files := newResetDatadirWithCaplin(t)
-			require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'v1.1-000000-000100-beaconblocks.seg' = '1212121212121212121212121212121212121212'\n"), 0o600))
-
-			err := newTestResetCommand().Run(t.Context(), append([]string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local"}, args...))
-
-			require.ErrorContains(t, err, "--caplin-blobs requires --caplin")
-			require.FileExists(t, dirs.PreverifiedPath())
-			for _, file := range files {
-				require.FileExists(t, file)
-			}
-		})
-	}
-}
-
 func TestResetCaplinRemovesDatabaseAndHotStores(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
-	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
-	dirs := datadir.New(t.TempDir())
+	dirs := newResetTestDirs(t)
 	otherDisk := t.TempDir()
 	require.NoError(t, dir.RemoveFile(dirs.CaplinColumnData))
 	require.NoError(t, os.Symlink(otherDisk, dirs.CaplinColumnData))
@@ -425,9 +419,7 @@ func TestResetCaplinRemovesDatabaseAndHotStores(t *testing.T) {
 }
 
 func TestResetCaplinWithoutCaplinDataDoesNothing(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
-	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
-	dirs := datadir.New(t.TempDir())
+	dirs := newResetTestDirs(t)
 
 	logs := runTestReset(t, dirs, "--caplin")
 
@@ -442,9 +434,7 @@ func TestResetCaplinWithoutCaplinDataDoesNothing(t *testing.T) {
 }
 
 func TestResetCaplinWarnsAboutBlobHistory(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
-	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
-	dirs := datadir.New(t.TempDir())
+	dirs := newResetTestDirs(t)
 
 	for _, tc := range []struct {
 		store string
@@ -470,9 +460,7 @@ func TestResetCaplinWarnsAboutBlobHistory(t *testing.T) {
 }
 
 func TestResetWithoutCaplinFlagSurvivesUnreadableStore(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
-	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
-	dirs := datadir.New(t.TempDir())
+	dirs := newResetTestDirs(t)
 	require.NoError(t, dir.RemoveFile(dirs.CaplinLatest))
 	require.NoError(t, os.WriteFile(dirs.CaplinLatest, []byte("not a directory"), 0o600))
 
@@ -482,10 +470,7 @@ func TestResetWithoutCaplinFlagSurvivesUnreadableStore(t *testing.T) {
 }
 
 func TestResetCaplinRefusesUnreadableStoreBeforeRemoving(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
-	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
-	dirs := datadir.New(t.TempDir())
-	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'v1.1-000000-000100-beaconblocks.seg' = '1212121212121212121212121212121212121212'\n"), 0o600))
+	dirs := newResetTestDirs(t)
 	snapshots := []string{
 		filepath.Join(dirs.Snap, "v1.1-000100-000200-beaconblocks.seg"),
 		filepath.Join(dirs.SnapDomain, "v2.0-accounts.0-1.kv"),
@@ -498,7 +483,7 @@ func TestResetCaplinRefusesUnreadableStoreBeforeRemoving(t *testing.T) {
 		require.NoError(t, dir.RemoveFile(store))
 		require.NoError(t, os.WriteFile(store, []byte("not a directory"), 0o600))
 
-		err := newTestResetCommand().Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local", "--caplin"})
+		_, err := runTestResetErr(t, dirs, "--caplin", "--caplin-blobs")
 
 		require.ErrorContains(t, err, store)
 		for _, path := range snapshots {
@@ -509,33 +494,55 @@ func TestResetCaplinRefusesUnreadableStoreBeforeRemoving(t *testing.T) {
 }
 
 func TestResetCaplinRefusesStoreLinkWithoutTarget(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
-	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
-	dirs := datadir.New(t.TempDir())
+	dirs := newResetTestDirs(t)
 	require.NoError(t, dir.RemoveFile(dirs.CaplinBlobs))
-	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "unmounted"), dirs.CaplinBlobs))
-	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'v1.1-000000-000100-beaconblocks.seg' = '1212121212121212121212121212121212121212'\n"), 0o600))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), dirs.CaplinBlobs))
 	snapshot := filepath.Join(dirs.SnapDomain, "v2.0-accounts.0-1.kv")
 	require.NoError(t, os.WriteFile(snapshot, []byte("local build"), 0o600))
 
-	err := newTestResetCommand().Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local", "--caplin"})
+	_, err := runTestResetErr(t, dirs, "--caplin", "--caplin-blobs")
 
 	require.ErrorContains(t, err, dirs.CaplinBlobs)
 	require.FileExists(t, snapshot)
 }
 
+func TestResetCaplinIgnoresDanglingLinksInKeptStores(t *testing.T) {
+	dirs, _ := newResetDatadirWithCaplin(t)
+	require.NoError(t, dir.RemoveAll(dirs.CaplinBlobs))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), dirs.CaplinBlobs))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), filepath.Join(dirs.CaplinColumnData, "link")))
+
+	logs := runTestReset(t, dirs, "--caplin")
+
+	require.Contains(t, logs, "Could not check Caplin stores")
+	require.NoFileExists(t, filepath.Join(dirs.CaplinLatest, "data"))
+	require.FileExists(t, filepath.Join(dirs.CaplinColumnData, "data"))
+	_, err := os.Lstat(dirs.CaplinBlobs)
+	require.NoError(t, err)
+}
+
+func TestResetCaplinRefusesDanglingLinkInsideStore(t *testing.T) {
+	dirs, files := newResetDatadirWithCaplin(t)
+	link := filepath.Join(dirs.CaplinLatest, "link")
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), link))
+
+	_, err := runTestResetErr(t, dirs, "--caplin")
+
+	require.ErrorContains(t, err, link)
+	for _, file := range files {
+		require.FileExists(t, file)
+	}
+}
+
 func TestResetCaplinRefusesParentLinkWithoutTarget(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
-	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
-	dirs := datadir.New(t.TempDir())
+	dirs := newResetTestDirs(t)
 	caplin := filepath.Dir(dirs.CaplinIndexing)
 	require.NoError(t, dir.RemoveAll(caplin))
-	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "unmounted"), caplin))
-	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'v1.1-000000-000100-beaconblocks.seg' = '1212121212121212121212121212121212121212'\n"), 0o600))
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "dangling"), caplin))
 	snapshot := filepath.Join(dirs.SnapDomain, "v2.0-accounts.0-1.kv")
 	require.NoError(t, os.WriteFile(snapshot, []byte("local build"), 0o600))
 
-	err := newTestResetCommand().Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local", "--caplin"})
+	_, err := runTestResetErr(t, dirs, "--caplin")
 
 	require.ErrorContains(t, err, caplin)
 	require.FileExists(t, snapshot)
