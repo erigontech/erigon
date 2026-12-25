@@ -91,7 +91,9 @@ func TestCLAttestationContextAndSampling(t *testing.T) {
 	require.Equal(t, int64(16384), ctxRec.data["limits"].(map[string]any)["max_tracked_receipts"])
 	cov := ctxRec.data["coverage"].([]any)
 	require.Len(t, cov, 1)
-	require.Equal(t, KindSingleAttestation, cov[0].(map[string]any)["object_kind"])
+	covMap := cov[0].(map[string]any)
+	require.Equal(t, KindSingleAttestation, covMap["object_kind"])
+	require.Equal(t, "no", covMap["receipt_after_decompression"])
 
 	require.Equal(t, "eth.cl.object_received", records[1].event)
 	require.Equal(t, int64(0), records[1].data["attestation_subnet"])

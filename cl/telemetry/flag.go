@@ -72,8 +72,8 @@ func ParseFamilies(value string) ([]string, error) {
 	return families, nil
 }
 
-// ParseAttestationSlots reads comma-separated zero-based slot offsets within an epoch.
-// Values are validated against slotsPerEpoch, deduplicated, and returned in ascending order.
+// ParseAttestationSlots reads comma-separated unique zero-based slot offsets within an epoch.
+// Values are validated against slotsPerEpoch and returned in ascending order.
 func ParseAttestationSlots(value string, slotsPerEpoch uint64) ([]uint64, error) {
 	if slotsPerEpoch == 0 || slotsPerEpoch > maxSlotsPerEpoch {
 		return nil, fmt.Errorf("telemetry attestation slots: unsupported slots per epoch %d", slotsPerEpoch)
@@ -81,6 +81,7 @@ func ParseAttestationSlots(value string, slotsPerEpoch uint64) ([]uint64, error)
 	if value == "" {
 		return nil, errors.New("telemetry attestation slots: value cannot be empty")
 	}
+	var seen uint64
 	var slots []uint64
 	for item := range strings.SplitSeq(value, ",") {
 		if item == "" {
@@ -95,8 +96,13 @@ func ParseAttestationSlots(value string, slotsPerEpoch uint64) ([]uint64, error)
 		if err != nil || slot >= slotsPerEpoch {
 			return nil, fmt.Errorf("telemetry attestation slots: slot %q out of range 0..%d", item, slotsPerEpoch-1)
 		}
+		bit := uint64(1) << slot
+		if seen&bit != 0 {
+			return nil, fmt.Errorf("telemetry attestation slots: duplicate slot %d in %q", slot, value)
+		}
+		seen |= bit
 		slots = append(slots, slot)
 	}
 	slices.Sort(slots)
-	return slices.Compact(slots), nil
+	return slots, nil
 }

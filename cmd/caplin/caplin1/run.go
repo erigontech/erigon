@@ -466,7 +466,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			ForkDigest:   forkDigest,
 			BeaconConfig: beaconConfig,
 		})
-		eth2.SetBlockVerificationObserver(func(ev eth2.BlockVerificationEvent) {
+		forkChoice.SetBlockVerificationObserver(func(ev eth2.BlockVerificationEvent) {
 			orbitTelemetry.BlockVerification(telemetry.OrbitBlockVerification{
 				Slot:           ev.Slot,
 				Outcome:        ev.Outcome,
@@ -482,7 +482,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 				HasCacheHits:   ev.HasCounts,
 			})
 		})
-		defer eth2.SetBlockVerificationObserver(nil)
+		defer forkChoice.SetBlockVerificationObserver(nil)
 	}
 	attTelemetry := telemetry.NewCLAttestation(emitter, telemetry.CLAttestationConfig{
 		Chain:         telemetryChain,

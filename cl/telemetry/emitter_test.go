@@ -53,7 +53,7 @@ func TestParseFamilies(t *testing.T) {
 }
 
 func TestParseAttestationSlots(t *testing.T) {
-	slots, err := ParseAttestationSlots("24,4,16,8,4", 32)
+	slots, err := ParseAttestationSlots("24,4,16,8", 32)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{4, 8, 16, 24}, slots)
 
@@ -61,7 +61,7 @@ func TestParseAttestationSlots(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []uint64{0, 7}, slots)
 
-	for _, bad := range []string{"", "4,", ",4", "4,,8", "4, 8", "-1", "+1", "abc", "32", "4,99"} {
+	for _, bad := range []string{"", "4,", ",4", "4,,8", "4, 8", "-1", "+1", "abc", "32", "4,99", "4,8,4", "04,4"} {
 		_, err := ParseAttestationSlots(bad, 32)
 		require.Error(t, err, bad)
 	}

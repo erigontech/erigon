@@ -61,23 +61,23 @@ func (c *VerifiedCache) Len() int {
 	return c.cache.Len()
 }
 
-func (c *VerifiedCache) verify(publicKey [XMSSPublicKeySize]byte, message [MessageSize]byte, signature []byte) (cacheHit bool, err error) {
+func (c *VerifiedCache) verify(publicKey [XMSSPublicKeySize]byte, message [MessageSize]byte, signature []byte) (cacheHit, startedXMSS bool, err error) {
 	if len(signature) != XMSSSignatureSize {
-		return false, ErrInvalidSignature
+		return false, false, ErrInvalidSignature
 	}
 	key := verifiedCacheKey(publicKey, message, signature)
 	if c.cache.Contains(key) {
-		return true, nil
+		return true, false, nil
 	}
 	if err := XMSSVerify(publicKey, message, signature); err != nil {
-		return false, err
+		return false, true, err
 	}
 	c.cache.Add(key, struct{}{})
-	return false, nil
+	return false, true, nil
 }
 
 func (c *VerifiedCache) Verify(publicKey [XMSSPublicKeySize]byte, message [MessageSize]byte, signature []byte) error {
-	_, err := c.verify(publicKey, message, signature)
+	_, _, err := c.verify(publicKey, message, signature)
 	return err
 }
 
@@ -93,11 +93,14 @@ func (c *VerifiedCache) VerifyBatchWithStats(items []XMSSVerifyItem) (fresh, cac
 		return 0, 0, nil
 	}
 	if len(items) == 1 {
-		hit, err := c.verify(items[0].PublicKey, items[0].Message, items[0].Signature)
+		hit, started, err := c.verify(items[0].PublicKey, items[0].Message, items[0].Signature)
 		if hit {
 			return 0, 1, err
 		}
-		return 1, 0, err
+		if started {
+			return 1, 0, err
+		}
+		return 0, 0, err
 	}
 	workers := min(max(runtime.GOMAXPROCS(0), 1), len(items))
 	errs := make([]error, len(items))
@@ -115,10 +118,10 @@ func (c *VerifiedCache) VerifyBatchWithStats(items []XMSSVerifyItem) (fresh, cac
 					return
 				}
 				item := items[idx]
-				hit, verr := c.verify(item.PublicKey, item.Message, item.Signature)
+				hit, started, verr := c.verify(item.PublicKey, item.Message, item.Signature)
 				if hit {
 					hitCount.Add(1)
-				} else {
+				} else if started {
 					freshCount.Add(1)
 				}
 				if verr != nil {

@@ -2305,10 +2305,14 @@ func (a *ApiHandler) produceBeaconBody(
 			beaconBody.Attestations = a.findBestAttestationsForBlockProduction(operationsState)
 		} else {
 			var singles []*solid.SingleAttestation
+			var selectionCut time.Time
+			if a.orbitTelemetry != nil {
+				selectionCut = time.Now()
+			}
 			if a.operationsPool.PQAttestations != nil {
 				singles = a.operationsPool.PQAttestations.Singles()
 			}
-			beaconBody.Attestations = a.computeBlockAttestationsIzar(operationsState, singles, attesterSlashings)
+			beaconBody.Attestations = a.computeBlockAttestationsIzar(operationsState, blockRoot, singles, attesterSlashings, selectionCut)
 		}
 	})
 	wg.Wait()

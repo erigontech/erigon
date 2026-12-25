@@ -397,3 +397,161 @@ func TestPublishRecordsThePublication(t *testing.T) {
 	id = "0x" + hex.EncodeToString([]byte(gossipnames.MessageID(mainnet.MessageDomainValidSnappy, topic, []byte("attestation"))))
 	require.ElementsMatch(t, []string{"topic=" + topic, "gossip_id=" + id}, messages)
 }
+
+type subEventRecord struct {
+	forkDigest string
+	seq        int64
+	op         string
+	subnets    []int64
+	observedNs int64
+}
+
+type subEventExporter struct {
+	mu      sync.Mutex
+	records []subEventRecord
+}
+
+func (e *subEventExporter) Export(_ context.Context, records []sdklog.Record) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i := range records {
+		if records[i].EventName() != "eth.cl.attestation_subscription" {
+			continue
+		}
+		var rec subEventRecord
+		records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
+			switch kv.Key {
+			case "eth.cl.fork_digest":
+				rec.forkDigest = kv.Value.AsString()
+			case "eth.cl.subscription_seq":
+				rec.seq = kv.Value.AsInt64()
+			case "eth.cl.operation":
+				rec.op = kv.Value.AsString()
+			case "eth.cl.subnets":
+				for _, v := range kv.Value.AsSlice() {
+					rec.subnets = append(rec.subnets, v.AsInt64())
+				}
+			case "eth.cl.observed":
+				for _, f := range kv.Value.AsMap() {
+					if f.Key == "mono_ns" {
+						var n int64
+						for _, ch := range f.Value.AsString() {
+							n = n*10 + int64(ch-'0')
+						}
+						rec.observedNs = n
+					}
+				}
+			}
+			return true
+		})
+		e.records = append(e.records, rec)
+	}
+	return nil
+}
+
+func (*subEventExporter) Shutdown(context.Context) error   { return nil }
+func (*subEventExporter) ForceFlush(context.Context) error { return nil }
+
+func TestTopicSubscriptionsPreMutationSnapshotAndOrdering(t *testing.T) {
+	for _, name := range []string{"PROTOCOL", "ENDPOINT", "CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY"} {
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_"+name, "")
+		t.Setenv("OTEL_EXPORTER_OTLP_"+name, "")
+	}
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-sub")
+	exporter := &subEventExporter{}
+	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyCLAttestation, Exporter: exporter})
+	require.NoError(t, err)
+	defer func() { _ = em.Shutdown(context.Background()) }()
+	att := telemetry.NewCLAttestation(em, telemetry.CLAttestationConfig{
+		Chain:         telemetry.Chain{SlotDuration: 12 * time.Second},
+		SlotsPerEpoch: 32,
+	})
+
+	subscriptions, ps, _ := newStrictTopicSubscriptions(t)
+	topicA := "/eth2/abcd1234/beacon_attestation_3/ssz_snappy"
+	handleA, err := ps.Join(topicA)
+	require.NoError(t, err)
+	require.NoError(t, subscriptions.Add(topicA, handleA, nil))
+
+	topicB := "/eth2/deadbeef/beacon_attestation_5/ssz_snappy"
+	handleB, err := ps.Join(topicB)
+	require.NoError(t, err)
+	subB, err := handleB.Subscribe()
+	require.NoError(t, err)
+	subscriptions.subs[topicB] = &TopicSubscription{
+		topic:  handleB,
+		sub:    subB,
+		expiry: time.Now().Add(time.Hour),
+	}
+
+	subscriptions.SetAttestationTelemetry(att)
+
+	// First subscribe on digest abcd1234 must snapshot [] then subscribe [3].
+	require.NoError(t, subscriptions.SubscribeWithExpiry(topicA, time.Now().Add(time.Hour)))
+	// First unsubscribe on digest deadbeef must snapshot [5] then unsubscribe [5].
+	require.NoError(t, subscriptions.Unsubscribe(topicB))
+
+	// Concurrent subscribe/unsubscribe toggles on topicA must emit strictly ordered seq and observed times.
+	const iterations = 40
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			_ = subscriptions.SubscribeWithExpiry(topicA, time.Now().Add(time.Hour))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			_ = subscriptions.Unsubscribe(topicA)
+		}
+	}()
+	wg.Wait()
+
+	require.NoError(t, em.Flush(context.Background()))
+	exporter.mu.Lock()
+	recs := append([]subEventRecord(nil), exporter.records...)
+	exporter.mu.Unlock()
+
+	var recsA, recsB []subEventRecord
+	for _, r := range recs {
+		switch r.forkDigest {
+		case "0xabcd1234":
+			recsA = append(recsA, r)
+		case "0xdeadbeef":
+			recsB = append(recsB, r)
+		}
+	}
+
+	require.GreaterOrEqual(t, len(recsA), 2)
+	require.Equal(t, "snapshot", recsA[0].op)
+	require.Empty(t, recsA[0].subnets, "initial snapshot before first subscribe must be empty")
+	require.Equal(t, "subscribe", recsA[1].op)
+	require.Equal(t, []int64{3}, recsA[1].subnets)
+
+	require.Len(t, recsB, 2)
+	require.Equal(t, "snapshot", recsB[0].op)
+	require.Equal(t, []int64{5}, recsB[0].subnets, "initial snapshot before first unsubscribe must contain subnet 5")
+	require.Equal(t, "unsubscribe", recsB[1].op)
+	require.Equal(t, []int64{5}, recsB[1].subnets)
+
+	var subscribed bool
+	for i, r := range recsA {
+		require.Equal(t, int64(i), r.seq, "seq must be contiguous")
+		if i > 0 {
+			require.GreaterOrEqual(t, r.observedNs, recsA[i-1].observedNs, "observed must be non-decreasing")
+		}
+		switch r.op {
+		case "snapshot":
+			subscribed = len(r.subnets) > 0
+		case "subscribe":
+			require.False(t, subscribed, "duplicate subscribe at seq %d", r.seq)
+			subscribed = true
+		case "unsubscribe":
+			require.True(t, subscribed, "duplicate unsubscribe at seq %d", r.seq)
+			subscribed = false
+		}
+	}
+	require.Equal(t, subscriptions.Get(topicA).sub != nil, subscribed)
+}

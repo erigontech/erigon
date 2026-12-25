@@ -33,7 +33,7 @@ const (
 	orbitInstrumentationVersion = "erigon-orbit-telemetry/1"
 
 	orbitDutyHook         = "Not exposed: proposer duty scheduling and signing run in the external validator client"
-	orbitPackingHook      = "cl/beacon/handler ApiHandler.computeBlockAttestationsIzar inside produceBeaconBody, bracketing candidate validation, ordering, grouping and output assembly. selection_cut is the snapshot read from the pool. eligible uses scope snapshot after validation, participation and duplicate filters. attester_slashing.reserved is not_applicable because actual slashing signatures are subtracted directly from MaxAttestationSignaturesPerBlock"
+	orbitPackingHook      = "cl/beacon/handler ApiHandler.computeBlockAttestationsIzar inside produceBeaconBody, bracketing candidate validation, ordering, grouping and output assembly. selection_cut is taken right before reading the pool snapshot. eligible uses scope snapshot after validation, participation and duplicate filters. attester_slashing.reserved is not_applicable because actual slashing signatures are subtracted directly from MaxAttestationSignaturesPerBlock"
 	orbitVerificationHook = "cl/transition/impl/eth2 verifyAttestations via state.IsValidIndexedAttestationWithStats and pq.VerifyBatchWithStats for decoded Izar blocks. Timing covers ordinary attestation signature checks only and excludes block queue and unrelated state processing. block_root is not_exposed because ProcessAttestations does not compute the block root"
 )
 

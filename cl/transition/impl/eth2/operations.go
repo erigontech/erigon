@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/cl/abstract"
@@ -1148,9 +1147,7 @@ func (imp *impl) ProcessAttestations(
 	if imp.FullValidation {
 		var observer BlockVerificationObserver
 		if s.Version() >= clparams.IzarVersion {
-			if p := blockVerificationObserver.Load(); p != nil {
-				observer = *p
-			}
+			observer = imp.BlockVerificationObserver
 		}
 		start := time.Now()
 		var fresh, cacheHits uint64
@@ -1517,16 +1514,6 @@ type BlockVerificationEvent struct {
 }
 
 type BlockVerificationObserver func(BlockVerificationEvent)
-
-var blockVerificationObserver atomic.Pointer[BlockVerificationObserver]
-
-func SetBlockVerificationObserver(observer BlockVerificationObserver) {
-	if observer == nil {
-		blockVerificationObserver.Store(nil)
-		return
-	}
-	blockVerificationObserver.Store(&observer)
-}
 
 func recordIzarBlockVerification(
 	observer BlockVerificationObserver,

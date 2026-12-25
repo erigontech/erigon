@@ -41,7 +41,7 @@ const (
 	clAttMaxReceipts            = 16384
 
 	attHandoffHook       = "cl/beacon/handler ApiHandler.PostEthV2BeaconPoolAttestations, after validation and right before gossip publish for sampled vote slots. role is api_submission with unknown origin"
-	attReceiptHook       = "cl/phase1/network/gossip GossipManager.newPubsubValidator captures the timestamp after topic parsing and before decode, then checks vote slot sampling and emits eth.cl.object_received after decoding SingleAttestation and before application validation"
+	attReceiptHook       = "cl/phase1/network/gossip GossipManager.newPubsubValidator captures the timestamp after topic parsing and before decompression and decode, then checks vote slot sampling and emits eth.cl.object_received after decoding SingleAttestation and before application validation"
 	attDecodeHook        = "cl/phase1/network/gossip GossipManager.newPubsubValidator around gossip.DecompressMessage and attestationService.DecodeGossipMessage. signed_vote_root is not_exposed"
 	attSubscriptionHook  = "cl/phase1/network/gossip TopicSubscriptions observes effective local subscription transitions after libp2p Subscribe succeeds or an active subscription is cancelled. Emits an initial snapshot per fork digest, a snapshot at the first observation in each new epoch, and single-subnet subscribe/unsubscribe changes"
 	attNotApplicableHook = "Not applicable to the cl-attestation single-attestation profile"
@@ -252,35 +252,30 @@ func (a *CLAttestation) ObserveSubscriptionChange(forkDigest common.Bytes4, subn
 	if a == nil || subnet >= maxSlotsPerEpoch {
 		return
 	}
-	now := time.Now()
-	epoch := a.epochAt(now)
 	op := "unsubscribe"
 	if subscribed {
 		op = "subscribe"
 	}
-	var snapSeq, changeSeq uint64
-	needSnap := false
 	a.subMu.Lock()
+	defer a.subMu.Unlock()
+	now := time.Now()
+	epoch := a.epochAt(now)
 	st := a.subs[forkDigest]
 	if st == nil {
 		st = &forkSubState{}
 		a.subs[forkDigest] = st
 	}
 	if !st.hasSnap || epoch > st.snapEpoch {
-		needSnap = true
-		snapSeq = st.seq
+		snapSeq := st.seq
 		st.seq++
 		st.hasSnap = true
 		st.snapEpoch = epoch
-	}
-	changeSeq = st.seq
-	st.seq++
-	a.subMu.Unlock()
-	if needSnap {
 		sorted := slices.Clone(snapshot)
 		slices.Sort(sorted)
 		a.emitSubscription(forkDigest, snapSeq, "snapshot", slices.Compact(sorted), now)
 	}
+	changeSeq := st.seq
+	st.seq++
 	a.emitSubscription(forkDigest, changeSeq, op, []uint64{subnet}, now)
 }
 
@@ -289,9 +284,10 @@ func (a *CLAttestation) ObserveSubscriptionSnapshot(forkDigest common.Bytes4, sn
 	if a == nil {
 		return
 	}
+	a.subMu.Lock()
+	defer a.subMu.Unlock()
 	now := time.Now()
 	epoch := a.epochAt(now)
-	a.subMu.Lock()
 	st := a.subs[forkDigest]
 	if st == nil {
 		st = &forkSubState{}
@@ -301,7 +297,6 @@ func (a *CLAttestation) ObserveSubscriptionSnapshot(forkDigest common.Bytes4, sn
 	st.seq++
 	st.hasSnap = true
 	st.snapEpoch = epoch
-	a.subMu.Unlock()
 	sorted := slices.Clone(snapshot)
 	slices.Sort(sorted)
 	a.emitSubscription(forkDigest, seq, "snapshot", slices.Compact(sorted), now)
@@ -324,7 +319,7 @@ func (a *CLAttestation) emitContext() {
 			hook("payload_available", "not_applicable", attNotApplicableHook),
 			hook("execution_validation", "not_applicable", attNotApplicableHook),
 		),
-		attribute.String("receipt_after_decompression", "yes"),
+		attribute.String("receipt_after_decompression", "no"),
 		attribute.String("receipt_after_deduplication", "yes"),
 		attribute.String("receipt_after_validation_queue", "yes"),
 		attribute.String("receipt_identity", "gossip_id"),

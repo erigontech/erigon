@@ -40,7 +40,7 @@ func (t *TopicSubscriptions) SetAttestationTelemetry(att *telemetry.CLAttestatio
 	t.attTelemetry = att
 }
 
-func attestationTopicIdentity(topic string) (common.Bytes4, uint64, bool) {
+func parseAttestationTopic(topic string) (common.Bytes4, uint64, bool) {
 	parts := strings.Split(topic, "/")
 	if len(parts) < 4 {
 		return common.Bytes4{}, 0, false
@@ -63,28 +63,24 @@ func attestationTopicIdentity(topic string) (common.Bytes4, uint64, bool) {
 }
 
 func (t *TopicSubscriptions) attestationSnapshotLocked(digest common.Bytes4) []uint64 {
-	prefix := fmt.Sprintf("/eth2/%x/", digest)
 	var subnets []uint64
 	for topic, subscription := range t.subs {
-		if subscription.sub == nil || !strings.HasPrefix(topic, prefix) {
+		if subscription.sub == nil {
 			continue
 		}
-		name := gossip.ExtractTopicName(topic)
-		if !gossip.IsTopicBeaconAttestation(name) {
-			continue
-		}
-		if subnet := extractSubnetIndexByGossipTopic(name); subnet >= 0 {
-			subnets = append(subnets, uint64(subnet))
+		topicDigest, subnet, ok := parseAttestationTopic(topic)
+		if ok && topicDigest == digest {
+			subnets = append(subnets, subnet)
 		}
 	}
 	return subnets
 }
 
-func (t *TopicSubscriptions) takeAttestationSubLocked(topic string, subscribed bool) func() {
+func (t *TopicSubscriptions) prepareAttestationSubLocked(topic string, subscribed bool) func() {
 	if t.attTelemetry == nil {
 		return nil
 	}
-	digest, subnet, ok := attestationTopicIdentity(topic)
+	digest, subnet, ok := parseAttestationTopic(topic)
 	if !ok {
 		return nil
 	}
@@ -183,87 +179,79 @@ func (t *TopicSubscriptions) Add(topic string, topicHandle *pubsub.Topic, valida
 
 func (t *TopicSubscriptions) Remove(topic string) error {
 	t.mutex.Lock()
+	defer t.mutex.Unlock()
 	sub, ok := t.subs[topic]
 	if !ok {
-		t.mutex.Unlock()
 		return errors.New("topic not found")
 	}
-	var notify func()
 	if sub.sub != nil {
+		emit := t.prepareAttestationSubLocked(topic, false)
 		sub.sub.Cancel()
 		sub.sub = nil
 		t.clearENRSyncNetsIfUnused(topic)
-		notify = t.takeAttestationSubLocked(topic, false)
+		if emit != nil {
+			emit()
+		}
 	}
 	sub.topic.Close()
 	sub.topic = nil
 	_ = t.p2p.Pubsub().UnregisterTopicValidator(topic)
 	delete(t.subs, topic)
-	t.mutex.Unlock()
-	if notify != nil {
-		notify()
-	}
 	return nil
 }
 
 func (t *TopicSubscriptions) Unsubscribe(topic string) error {
 	t.mutex.Lock()
+	defer t.mutex.Unlock()
 	sub, ok := t.subs[topic]
 	if !ok {
-		t.mutex.Unlock()
 		return errors.New("topic not found")
 	}
-	var notify func()
 	if sub.sub != nil {
+		emit := t.prepareAttestationSubLocked(topic, false)
 		sub.sub.Cancel()
 		sub.sub = nil
 		t.clearENRSyncNetsIfUnused(topic)
-		notify = t.takeAttestationSubLocked(topic, false)
+		if emit != nil {
+			emit()
+		}
 	}
 	sub.expiry = time.Unix(0, 0) // reset
-	t.mutex.Unlock()
-	if notify != nil {
-		notify()
-	}
 	return nil
 }
 
 func (t *TopicSubscriptions) SubscribeWithExpiry(topic string, expiry time.Time) error {
 	t.mutex.Lock()
+	defer t.mutex.Unlock()
 	sub, ok := t.subs[topic]
 	if !ok {
-		t.mutex.Unlock()
 		return errors.New("topic not found")
 	}
 
 	if time.Now().After(expiry) {
-		t.mutex.Unlock()
 		return ErrExpiryInThePast
 	}
 
-	var notify func()
 	if sub.sub == nil {
 		// subscribe the topic
 		s, err := sub.topic.Subscribe()
 		if err != nil {
-			t.mutex.Unlock()
 			return err
 		}
 		log.Debug("[GossipManager] Subscribed to topic", "topic", topic, "expiration", expiry)
+		emit := t.prepareAttestationSubLocked(topic, true)
 		sub.sub = s
 
 		name := gossip.ExtractTopicName(topic)
 		if gossip.IsTopicSyncCommittee(name) {
 			t.p2p.UpdateENRSyncNets(extractSubnetIndexByGossipTopic(name), true)
 		}
-		notify = t.takeAttestationSubLocked(topic, true)
+		if emit != nil {
+			emit()
+		}
 	}
 	if expiry.After(sub.expiry) {
 		sub.expiry = expiry
-	}
-	t.mutex.Unlock()
-	if notify != nil {
-		notify()
 	}
 	return nil
 }
@@ -284,22 +272,19 @@ func (t *TopicSubscriptions) expireCheck(ctx context.Context) {
 
 func (t *TopicSubscriptions) checkExpiredSubscriptions() {
 	t.mutex.Lock()
+	defer t.mutex.Unlock()
 	now := time.Now()
-	var notifies []func()
 	for _, sub := range t.subs {
 		if now.After(sub.expiry) && sub.sub != nil {
+			topic := sub.topic.String()
+			emit := t.prepareAttestationSubLocked(topic, false)
 			sub.sub.Cancel()
 			sub.sub = nil
-			topic := sub.topic.String()
 			t.clearENRSyncNetsIfUnused(topic)
-			if notify := t.takeAttestationSubLocked(topic, false); notify != nil {
-				notifies = append(notifies, notify)
+			if emit != nil {
+				emit()
 			}
 		}
-	}
-	t.mutex.Unlock()
-	for _, notify := range notifies {
-		notify()
 	}
 }
 
