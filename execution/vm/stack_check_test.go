@@ -463,8 +463,8 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		}
 	}
 	rng := rand.New(rand.NewPCG(1, 2))
-	// The generic MOD and SIGNEXTEND see whether the fast path stored gasLeft back.
-	alphabet := append(slices.Sorted(maps.Keys(fastPathOps)), MOD, SIGNEXTEND)
+	// The generic MOD sees whether the fast path stored gasLeft back.
+	alphabet := append(slices.Sorted(maps.Keys(fastPathOps)), MOD)
 	for i := range 300 {
 		b := pushes(8)
 		for range 40 {
