@@ -116,7 +116,7 @@ func TestProcessRewardsAndPenaltiesIzarColdStakeCache(t *testing.T) {
 	ebs := make([]uint64, n)
 	core := make([]uint64, n)
 	for i := range n {
-		ebs[i] = eb
+		ebs[i] = eb * uint64(1+i%2)
 		core[i] = uint64(i)
 	}
 	s := newIzarJustificationState(t, 4, ebs)
@@ -126,8 +126,10 @@ func TestProcessRewardsAndPenaltiesIzarColdStakeCache(t *testing.T) {
 	for flagIndex := range cfg.ParticipationWeightsForVersion(s.Version()) {
 		allFlags = allFlags.Add(flagIndex)
 	}
+	startBalance := 3 * eb
 	for i := range n {
 		s.SetEpochParticipationForValidatorIndex(false, i, allFlags)
+		require.NoError(t, s.SetValidatorBalance(i, startBalance))
 	}
 	eligible := state.EligibleValidatorsIndicies(s)
 	require.Len(t, eligible, n)
@@ -135,14 +137,14 @@ func TestProcessRewardsAndPenaltiesIzarColdStakeCache(t *testing.T) {
 
 	require.NoError(t, ProcessRewardsAndPenalties(s, eligible, flags))
 
-	baseReward, err := s.BaseReward(0)
-	require.NoError(t, err)
-	want := eb
-	for _, weight := range cfg.ParticipationWeightsForVersion(s.Version()) {
-		want += baseReward * weight / cfg.WeightDenominator
-	}
-	require.Greater(t, want, eb)
 	for i := range n {
+		baseReward, err := s.BaseReward(uint64(i))
+		require.NoError(t, err)
+		want := startBalance
+		for _, weight := range cfg.ParticipationWeightsForVersion(s.Version()) {
+			want += baseReward * weight / cfg.WeightDenominator
+		}
+		require.Greater(t, want, startBalance)
 		balance, err := s.ValidatorBalance(i)
 		require.NoError(t, err)
 		require.Equal(t, want, balance, "validator %d", i)
