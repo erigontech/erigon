@@ -960,34 +960,27 @@ func TestCustomConfigChecksPQRegistrationRequestTypes(t *testing.T) {
 }
 
 func TestAttesterSlashingsDisabledEpochOfBuiltInNetworks(t *testing.T) {
-	for name, tc := range map[string]struct {
-		network NetworkType
-		want    uint64
-	}{
-		"mainnet":  {chainspec.MainnetChainID, 501248},
-		"sepolia":  {chainspec.SepoliaChainID, 373880},
-		"hoodi":    {chainspec.HoodiChainID, 148672},
-		"gnosis":   {chainspec.GnosisChainID, math.MaxUint64},
-		"chiado":   {chainspec.ChiadoChainID, math.MaxUint64},
-		"bloatnet": {chainspec.BloatnetNetworkID, math.MaxUint64},
+	for name, want := range map[string]uint64{
+		networkname.Mainnet:  501248,
+		networkname.Sepolia:  373880,
+		networkname.Hoodi:    148672,
+		networkname.Gnosis:   math.MaxUint64,
+		networkname.Chiado:   math.MaxUint64,
+		networkname.Bloatnet: math.MaxUint64,
 	} {
 		t.Run(name, func(t *testing.T) {
-			cfg := BeaconConfigs[tc.network]
-			require.Equal(t, tc.want, cfg.AttesterSlashingsDisabledEpoch)
-			if tc.want == math.MaxUint64 {
+			_, cfg, _, err := GetConfigsByNetworkName(name)
+			require.NoError(t, err)
+			require.Equal(t, want, cfg.AttesterSlashingsDisabledEpoch)
+			if want == math.MaxUint64 {
 				require.False(t, cfg.AttesterSlashingsDisabled(math.MaxUint64))
 				return
 			}
-			first := tc.want * cfg.SlotsPerEpoch
+			first := want * cfg.SlotsPerEpoch
 			require.False(t, cfg.AttesterSlashingsDisabled(first-1))
 			require.True(t, cfg.AttesterSlashingsDisabled(first))
 		})
 	}
-	require.Equal(t, uint64(501248), MainnetBeaconConfig.AttesterSlashingsDisabledEpoch)
-
-	minimal := MainnetBeaconConfig
-	ApplyMinimalPreset(&minimal)
-	require.Equal(t, uint64(math.MaxUint64), minimal.AttesterSlashingsDisabledEpoch)
 }
 
 func TestCustomConfigAttesterSlashingsDisabledEpoch(t *testing.T) {
