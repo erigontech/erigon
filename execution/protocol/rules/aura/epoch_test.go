@@ -520,6 +520,46 @@ func TestReplayEpochsOneRebuild(t *testing.T) {
 		}
 	})
 
+	// A copy that waited behind a higher one does not replace its epochs, and replays without the lock: both when it
+	// starts from them and when its chain ends below their block.
+	for name, view := range map[string]headerChain{"after the wait": main, "after the wait, shorter chain": {headers: main.headers[:6]}} {
+		t.Run(name, func(t *testing.T) {
+			node := f.node()
+			rebuilding, release, rebuilt := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			go func() {
+				_, _, _, err := f.replay(node, main, replayHead, func(first uint64) error {
+					if first == 1 {
+						close(rebuilding)
+						<-release
+					}
+					return nil
+				})
+				rebuilt <- err
+			}()
+			<-rebuilding
+			go func() {
+				time.Sleep(50 * time.Millisecond) // lets the copy below reach the wait
+				close(release)
+			}()
+			reads, locked := 0, 0
+			sim, _, _, err := f.replay(node, view, 5, func(uint64) error {
+				reads++
+				if !node.rebuild.TryLock() {
+					locked++
+					return nil
+				}
+				node.rebuild.Unlock()
+				return nil
+			})
+			require.NoError(t, err)
+			require.NoError(t, <-rebuilt)
+			require.Positive(t, reads)
+			require.Zero(t, locked)
+			f.requireRebuilt(main, 5, sim)
+			require.Equal(t, uint64(replayHead), node.replayed.Load().base)
+		})
+	}
+
 	// A copy that waited fails if it cannot read the canonical hash of the block the first one shared its epochs for.
 	t.Run("canonical hash not read after the wait", func(t *testing.T) {
 		node := f.node()

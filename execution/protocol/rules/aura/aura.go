@@ -822,9 +822,14 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 			return err
 		}
 		if replace {
+			// After the wait the copy looks again, and keeps the lock only if it still replaces what is shared.
 			c.rebuild.Lock()
-			defer c.rebuild.Unlock()
-			if known, replace, err = c.sharedEpochs(base); err != nil {
+			if known, replace, err = c.sharedEpochs(base); replace {
+				defer c.rebuild.Unlock()
+			} else {
+				c.rebuild.Unlock()
+			}
+			if err != nil {
 				return err
 			}
 		}
