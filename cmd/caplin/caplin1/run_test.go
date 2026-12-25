@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -47,6 +48,10 @@ func TestRunCaplinServiceForgetsBlobHistoryWhenBlobPruningIsDisabled(t *testing.
 		require.ErrorIs(t, err, syscall.ENOTDIR)
 		return
 	}
+
+	safeNoSync := mdbx.DefaultSafeNoSync
+	mdbx.DefaultSafeNoSync = false
+	t.Cleanup(func() { mdbx.DefaultSafeNoSync = safeNoSync })
 
 	dirs := datadir.New(t.TempDir())
 	_, store, closeDBs, err := OpenCaplinDatabase(t.Context(), dirs.CaplinIndexing, dirs.CaplinBlobs, false)
