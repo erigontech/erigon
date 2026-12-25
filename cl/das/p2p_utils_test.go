@@ -98,16 +98,15 @@ func TestVerifyKZGProofsBatch(t *testing.T) {
 	})
 }
 
-func partialCells(columns []*cltypes.DataColumnSidecar, commitments *solid.ListSSZ[*cltypes.KZGCommitment]) []PartialCell {
+func partialCells(columns []*cltypes.DataColumnSidecar) []PartialCell {
 	var cells []PartialCell
 	for _, column := range columns {
-		for blob := range commitments.Len() {
+		for blob := range column.Column.Len() {
 			cells = append(cells, PartialCell{
-				Column:     column.Index,
-				Blob:       blob,
-				Commitment: commitments.Get(blob),
-				Cell:       column.Column.Get(blob),
-				Proof:      column.KzgProofs.Get(blob),
+				Column: column.Index,
+				Blob:   blob,
+				Cell:   column.Column.Get(blob),
+				Proof:  column.KzgProofs.Get(blob),
 			})
 		}
 	}
@@ -116,26 +115,26 @@ func partialCells(columns []*cltypes.DataColumnSidecar, commitments *solid.ListS
 
 func TestVerifyPartialCells(t *testing.T) {
 	columns, commitments := kzgBatchTestColumns(t)
-	cells := partialCells(columns, commitments)
+	cells := partialCells(columns)
 	last := commitments.Len() - 1
 	require.Positive(t, last)
 	require.NotEqual(t, *cells[0].Cell, *cells[last].Cell)
 
-	require.NoError(t, VerifyPartialCells(nil))
-	require.NoError(t, VerifyPartialCells(cells))
-	require.NoError(t, VerifyPartialCells([]PartialCell{cells[last], cells[last+1]}), "sparse cells of two columns")
+	require.NoError(t, VerifyPartialCells(nil, commitments))
+	require.NoError(t, VerifyPartialCells(cells, commitments))
+	require.NoError(t, VerifyPartialCells([]PartialCell{cells[last], cells[last+1]}, commitments), "sparse cells of two columns")
 
 	for name, change := range map[string]func(c *PartialCell){
 		"another column":                 func(c *PartialCell) { c.Column++ },
 		"a column out of range":          func(c *PartialCell) { c.Column = 128 },
-		"the commitment of another blob": func(c *PartialCell) { c.Commitment = commitments.Get(0) },
+		"the commitment of another blob": func(c *PartialCell) { c.Blob = 0 },
 		"the cell of another blob":       func(c *PartialCell) { c.Cell = cells[0].Cell },
 		"the proof of another blob":      func(c *PartialCell) { c.Proof = cells[0].Proof },
 	} {
 		changed := slices.Clone(cells)
 		change(&changed[last])
-		require.Error(t, VerifyPartialCells(changed), name)
-		require.Error(t, VerifyPartialCells(changed[last:last+1]), name)
+		require.Error(t, VerifyPartialCells(changed, commitments), name)
+		require.Error(t, VerifyPartialCells(changed[last:last+1], commitments), name)
 	}
 }
 

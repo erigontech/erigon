@@ -154,18 +154,17 @@ func verifyKZGProofsBatch(sidecars []*cltypes.DataColumnSidecar, kzgCommitments 
 	return true
 }
 
-// PartialCell is one cell of a partial data column, with what its KZG check needs.
+// PartialCell is one cell of a partial data column.
 type PartialCell struct {
-	Column     uint64
-	Blob       int
-	Commitment *cltypes.KZGCommitment
-	Cell       *cltypes.Cell
-	Proof      *cltypes.KZGProof
+	Column uint64
+	Blob   int
+	Cell   *cltypes.Cell
+	Proof  *cltypes.KZGProof
 }
 
 // VerifyPartialCells checks the KZG proofs of all cells with one batch verification. The cells can belong to different
-// columns and blocks.
-func VerifyPartialCells(partialCells []PartialCell) error {
+// columns of the block with these commitments.
+func VerifyPartialCells(partialCells []PartialCell, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) error {
 	var (
 		cellIndices = make([]uint64, len(partialCells))
 		commitments = make([]goethkzg.KZGCommitment, len(partialCells))
@@ -174,7 +173,7 @@ func VerifyPartialCells(partialCells []PartialCell) error {
 	)
 	for i, c := range partialCells {
 		cellIndices[i] = c.Column
-		commitments[i] = goethkzg.KZGCommitment(*c.Commitment)
+		commitments[i] = goethkzg.KZGCommitment(*kzgCommitments.Get(c.Blob))
 		cells[i] = (*goethkzg.Cell)(c.Cell)
 		proofs[i] = goethkzg.KZGProof(*c.Proof)
 	}

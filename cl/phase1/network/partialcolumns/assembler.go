@@ -27,6 +27,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -37,18 +38,16 @@ const (
 	maxBlocks = 4
 	// maxBatchCells caps one KZG call: 32 columns of 21 blobs.
 	maxBatchCells = 672
-	// minQueuedCopies is the lowest limit on a block's queued cells that another source has already queued, about 4 MB.
-	minQueuedCopies = 2048
 	// verifyCallCost is the weight of the fixed cost of one KZG call, in cells.
 	verifyCallCost = 12
 	// verifyBudgetBase and verifyBudgetPerCell give the KZG work allowed for one block, in cells. Verifying every cell
-	// once in full batches costs about 1 per cell. The rest is for small batches and invalid cells. With the pacing
+	// once in full batches costs about 1 per cell. The rest is for small batches and invalid cells. With the interval
 	// below, valid cells that arrive one by one do not use it up within a slot.
 	verifyBudgetBase    = 3000
 	verifyBudgetPerCell = 4
-	// After unpacedBatches, the batches of a block start at least batchInterval apart.
-	unpacedBatches = 50
-	batchInterval  = 50 * time.Millisecond
+	// After batchIntervalAfter batches, the batches of a block start at least batchInterval apart.
+	batchIntervalAfter = 50
+	batchInterval      = 50 * time.Millisecond
 	// maxCompleteAttempts and completeRetryDelay apply to handing over complete columns.
 	maxCompleteAttempts = 3
 	completeRetryDelay  = 200 * time.Millisecond
@@ -56,6 +55,7 @@ const (
 
 var (
 	errUnknownBlock   = errors.New("block has no columns under assembly")
+	errUnknownBlob    = errors.New("block has no blob with the index of the cell")
 	errInvalidCell    = errors.New("cell differs from the verified one")
 	errSourceRejected = errors.New("source sent invalid cells for this block")
 	errBudgetUsed     = errors.New("verification budget of the block is used up")
@@ -65,11 +65,11 @@ var (
 // blockInfo describes a block whose columns are assembled. The block is from Gloas or later: a Fulu column also needs
 // its block header.
 type blockInfo struct {
-	root    common.Hash
-	slot    uint64
-	version clparams.StateVersion
-	blobs   int
-	columns []uint64
+	root        common.Hash
+	slot        uint64
+	version     clparams.StateVersion
+	commitments *solid.ListSSZ[*cltypes.KZGCommitment] // one for each blob
+	columns     []uint64
 }
 
 // assembler collects the cells of the columns that the node needs, verifies them and hands over each complete column.
@@ -84,7 +84,7 @@ type assembler struct {
 	// returns.
 	reject func(source string, root common.Hash, column uint64)
 
-	verify      func(cells []das.PartialCell) error
+	verify      func(cells []das.PartialCell, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) error
 	verifySlots chan struct{}
 
 	mu         sync.Mutex
@@ -158,7 +158,8 @@ func maxVerifyCalls(cores int) int {
 // addBlock starts the assembly of the block's columns. If there are too many blocks, it drops the oldest one, which can
 // be the new block itself.
 func (a *assembler) addBlock(info blockInfo) {
-	if info.blobs == 0 || len(info.columns) == 0 {
+	blobs := info.commitments.Len()
+	if blobs == 0 || len(info.columns) == 0 {
 		return
 	}
 	a.mu.Lock()
@@ -187,22 +188,22 @@ func (a *assembler) addBlock(info blockInfo) {
 		drop:      drop,
 		columns:   make(map[uint64]*column, len(info.columns)),
 		sources:   make(map[string]*source),
-		budget:    verifyBudgetBase + verifyBudgetPerCell*len(info.columns)*info.blobs,
+		budget:    verifyBudgetBase + verifyBudgetPerCell*len(info.columns)*blobs,
 	}
 	for _, index := range info.columns {
 		b.columns[index] = &column{
-			cells:   make([]*cltypes.Cell, info.blobs),
-			proofs:  make([]*cltypes.KZGProof, info.blobs),
-			copies:  make([]int, info.blobs),
-			missing: info.blobs,
+			cells:   make([]*cltypes.Cell, blobs),
+			proofs:  make([]*cltypes.KZGProof, blobs),
+			copies:  make([]int, blobs),
+			missing: blobs,
 		}
 	}
 	a.blocks[info.root] = b
 }
 
-// addCells queues cells of one column for verification and takes ownership of the slice. The cells must have passed
-// every other gossip rule. The caller has to get cells that are still missing later from another source: after an error,
-// some or all of them were dropped, and queued cells can turn out to be invalid.
+// addCells queues cells for verification and takes ownership of the slice. The cells must have passed every other gossip
+// rule. Cells of columns that are not needed are ignored. The caller has to get cells that are still missing later from
+// another source: after an error, some or all of them were dropped, and queued cells can turn out to be invalid.
 func (a *assembler) addCells(from string, root common.Hash, cells []das.PartialCell) error {
 	if len(cells) == 0 {
 		return nil
@@ -225,9 +226,8 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	if !ok {
 		return errUnknownBlock
 	}
-	c, ok := b.columns[cells[0].Column]
-	if !ok {
-		return nil
+	if slices.ContainsFunc(cells, func(cell das.PartialCell) bool { return cell.Blob >= b.commitments.Len() }) {
+		return errUnknownBlob
 	}
 	s := b.sources[from]
 	if s == nil {
@@ -236,7 +236,7 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	if s.rejected {
 		return errSourceRejected
 	}
-	if b.conflicts(cells) {
+	if slices.ContainsFunc(cells, b.conflicts) {
 		s.rejected = true
 		b.sources[from] = s
 		return errInvalidCell
@@ -246,17 +246,18 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	}
 
 	// A copy from another source is queued as well: the first copy can be lost with an invalid cell of its source, and
-	// a peer does not send a cell again. Copies are limited, but the first copy of a cell always has room.
-	maxCopies := max(minQueuedCopies, len(b.columns)*b.blobs)
+	// a peer does not send a cell again. There are no more copies than the budget can pay for, but the first copy of a
+	// cell always has room.
 	full := false
 	queued := cells[:0]
 	for _, cell := range cells {
+		c := b.columns[cell.Column]
 		key := cellKey{column: cell.Column, blob: cell.Blob}
-		if _, ok := s.queued[key]; ok || c.cells[cell.Blob] != nil {
+		if _, ok := s.queued[key]; ok || c == nil || c.cells[cell.Blob] != nil {
 			continue
 		}
 		if c.copies[cell.Blob] > 0 {
-			if b.queuedCopies >= maxCopies {
+			if b.queuedCopies >= b.budget {
 				full = true
 				continue
 			}
@@ -281,13 +282,13 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	return nil
 }
 
-// conflicts reports whether a cell differs from the verified one. A cell and its proof have only one valid value.
-func (b *block) conflicts(cells []das.PartialCell) bool {
-	return slices.ContainsFunc(cells, func(cell das.PartialCell) bool {
-		c := b.columns[cell.Column]
-		verified := c.cells[cell.Blob]
-		return verified != nil && (*cell.Cell != *verified || *cell.Proof != *c.proofs[cell.Blob])
-	})
+// conflicts reports whether the cell differs from the verified one. A cell and its proof have only one valid value.
+func (b *block) conflicts(cell das.PartialCell) bool {
+	c := b.columns[cell.Column]
+	if c == nil || c.cells[cell.Blob] == nil {
+		return false
+	}
+	return *cell.Cell != *c.cells[cell.Blob] || *cell.Proof != *c.proofs[cell.Blob]
 }
 
 // batchLimit returns how many cells the next KZG call can have.
@@ -304,10 +305,10 @@ func (a *assembler) addColumn(root common.Hash, sidecar *cltypes.DataColumnSidec
 		return
 	}
 	c, ok := b.columns[sidecar.Index]
-	if !ok {
+	if !ok || sidecar.Column.Len() != len(c.cells) || sidecar.KzgProofs.Len() != len(c.cells) {
 		return
 	}
-	for blob := range b.blobs {
+	for blob := range c.cells {
 		c.cells[blob], c.proofs[blob] = sidecar.Column.Get(blob), sidecar.KzgProofs.Get(blob)
 	}
 	c.missing = 0
@@ -317,7 +318,7 @@ func (a *assembler) addColumn(root common.Hash, sidecar *cltypes.DataColumnSidec
 // batch.
 func (a *assembler) verifyQueue(b *block) {
 	for {
-		if b.batches >= unpacedBatches && common.Sleep(b.ctx, batchInterval) != nil {
+		if b.batches >= batchIntervalAfter && common.Sleep(b.ctx, batchInterval) != nil {
 			return
 		}
 		select {
@@ -349,17 +350,16 @@ func (a *assembler) nextBatch(b *block) (batch []*message, rejected []rejection)
 	if limit <= 0 {
 		b.clearQueue()
 	}
-	for _, m := range b.queue {
-		if s := b.sources[m.source]; !s.rejected && b.conflicts(m.cells) {
-			s.rejected = true
-			rejected = append(rejected, rejection{source: m.source, column: m.cells[0].Column})
-		}
-	}
 
 	bySource := make(map[string]*message)
 	batched := make(map[cellKey]struct{})
 	b.filterQueue(func(from string, cell das.PartialCell) (keep bool) {
-		if b.sources[from].rejected || b.columns[cell.Column].cells[cell.Blob] != nil {
+		s := b.sources[from]
+		if !s.rejected && b.conflicts(cell) {
+			s.rejected = true
+			rejected = append(rejected, rejection{source: from, column: cell.Column})
+		}
+		if s.rejected || b.columns[cell.Column].cells[cell.Blob] != nil {
 			return false
 		}
 		key := cellKey{column: cell.Column, blob: cell.Blob}
@@ -418,7 +418,7 @@ func (a *assembler) verifyBatch(b *block, batch []*message) (valid, invalid []*m
 	for _, m := range batch {
 		cells = append(cells, m.cells...)
 	}
-	if a.verify(cells) == nil {
+	if a.verify(cells, b.commitments) == nil {
 		return batch, nil
 	}
 	if len(batch) == 1 {
@@ -428,7 +428,7 @@ func (a *assembler) verifyBatch(b *block, batch []*message) (valid, invalid []*m
 		if !a.spend(b, len(m.cells)+verifyCallCost) {
 			continue
 		}
-		if a.verify(m.cells) == nil {
+		if a.verify(m.cells, b.commitments) == nil {
 			valid = append(valid, m)
 		} else {
 			invalid = append(invalid, m)

@@ -22,19 +22,20 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
+	"github.com/erigontech/erigon/common"
 )
 
 // BenchmarkVerifyPartialCells shows the fixed cost of a KZG call, which is why the assembler makes batches.
 func BenchmarkVerifyPartialCells(b *testing.B) {
-	cells := realCells(b, 21, 32)
+	cells, commitments := realCells(b, 21, 32)
 	for _, n := range []int{1, 21, 168, maxBatchCells} {
 		b.Run(fmt.Sprintf("cells=%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if err := das.VerifyPartialCells(cells[:n]); err != nil {
+				if err := das.VerifyPartialCells(cells[:n], commitments); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -46,10 +47,9 @@ func BenchmarkVerifyPartialCells(b *testing.B) {
 // BenchmarkAssembler assembles the columns of a supernode without the KZG cost. Two sources send every cell.
 func BenchmarkAssembler(b *testing.B) {
 	const blobs, columns, sources = 21, 128, 2
-	info := blockInfo{slot: 10, version: clparams.GloasVersion, blobs: blobs}
+	info := testBlock(common.Hash{}, 10, blobs, columnRange(columns)...)
 	messages := make([][]das.PartialCell, columns)
 	for column := range messages {
-		info.columns = append(info.columns, uint64(column))
 		messages[column] = testCells(uint64(column), blobs)
 	}
 	stored := make(chan int, columns)
@@ -57,7 +57,7 @@ func BenchmarkAssembler(b *testing.B) {
 		stored <- len(sidecars)
 		return nil
 	}, nil)
-	a.verify = func([]das.PartialCell) error { return nil }
+	a.verify = func([]das.PartialCell, *solid.ListSSZ[*cltypes.KZGCommitment]) error { return nil }
 	b.ReportAllocs()
 	for b.Loop() {
 		info.slot++
