@@ -2043,6 +2043,52 @@ func TestBlockServiceGossipIgnoresChildOfInvalidParent(t *testing.T) {
 	}
 }
 
+func TestBlockServiceGossipPreMergeChildOfInvalidParent(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	privateKey, err := bls.GenerateKey()
+	require.NoError(t, err)
+	validator := solid.NewValidator()
+	validator.SetPublicKey([48]byte(bls.CompressPublicKey(privateKey.PublicKey())))
+	validator.SetExitEpoch(cfg.FarFutureEpoch)
+	validator.SetEffectiveBalance(cfg.MaxEffectiveBalance)
+	headState := state.New(&cfg)
+	headState.SetVersion(clparams.BellatrixVersion)
+	require.NoError(t, headState.AddValidator(validator, cfg.MaxEffectiveBalance))
+
+	parentRoot := common.Hash{0x42}
+	child := cltypes.NewSignedBeaconBlock(&cfg, clparams.BellatrixVersion)
+	child.Block.Slot = 1
+	child.Block.ParentRoot = parentRoot
+	domain, err := headState.GetDomain(cfg.DomainBeaconProposer, 0)
+	require.NoError(t, err)
+	signingRoot, err := fork.ComputeSigningRoot(child.Block, domain)
+	require.NoError(t, err)
+	copy(child.Signature[:], privateKey.Sign(signingRoot[:]).Bytes())
+
+	for _, failedTransition := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed transition %t", failedTransition), func(t *testing.T) {
+			syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+			require.NoError(t, syncedData.OnHeadState(headState))
+			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			clock.EXPECT().GetCurrentSlot().Return(child.Block.Slot).AnyTimes()
+			store := mock_services.NewForkChoiceStorageMock(t)
+			store.StateAtBlockRootVal[store.JustifiedCheckpointVal.Root] = headState
+			store.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+			if !failedTransition {
+				store.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusInvalidated
+			}
+			require.Equal(t, failedTransition, store.FailedStateTransition(parentRoot))
+			service := newBlockService(mdbxtest.NewTestDB(t, dbcfg.ChainDB), store, syncedData, clock, &cfg, nil)
+
+			err := service.ValidateGossip(t.Context(), child)
+			require.ErrorContains(t, err, "failed validation")
+			require.Equal(t, !failedTransition, errors.Is(err, ErrIgnore))
+		})
+	}
+}
+
 func TestBlockServiceGossipAcceptsEmptyChildOfInvalidParent(t *testing.T) {
 	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, func(parentExecutionHead, _ common.Hash) common.Hash {
 		return parentExecutionHead
