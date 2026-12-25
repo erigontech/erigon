@@ -424,38 +424,33 @@ func TestReplayEpochsShared(t *testing.T) {
 	f.requireRebuilt(other, 5, sim)
 	require.Equal(t, []uint64{5}, from)
 	require.Equal(t, 1, calls)
-
-	// A copy does not replace epochs that another copy shared after it took the ones it starts from.
-	node = f.node()
-	replay(node, main, 3)
-	sim, _, _, err = f.replay(node, main, 5, func(uint64) error {
-		replay(node, main, head)
-		return nil
-	})
-	require.NoError(t, err)
-	f.requireRebuilt(main, 5, sim)
-	require.Equal(t, uint64(head), node.replayed.Load().base)
 }
 
-// TestReplayEpochsOneRebuild checks copies of one engine that replay at the same time with no shared epochs to start
-// from: one rebuilds from block 1 and the others wait and start from its epochs, also when the first one fails. A copy
-// that has epochs to start from, or shares none, does not wait.
+// TestReplayEpochsOneRebuild checks copies of one engine that replay at the same time above the shared epochs' block,
+// or with none shared: one replays from there and the others wait and start from its epochs, also when the first one
+// fails. A copy at or below the shared epochs' block, or one that shares none, does not wait.
 func TestReplayEpochsOneRebuild(t *testing.T) {
 	f := newReplayFixture(t)
 	main := f.chain(0)
 	const copies = 16
 	failed := errors.New("logs not read")
 	for _, tc := range []struct {
-		name string
-		base func(i int) uint64
-		fail bool // the first rebuild fails
+		name   string
+		base   func(i int) uint64
+		fail   bool   // the first rebuild fails
+		shared uint64 // the block epochs are shared for before the copies start, if not 0
 	}{
-		{"same base", func(int) uint64 { return replayHead }, false},
-		{"different bases", func(i int) uint64 { return 3 + uint64(i)%(replayHead-2) }, false},
-		{"first rebuild fails", func(int) uint64 { return replayHead }, true},
+		{"same base", func(int) uint64 { return replayHead }, false, 0},
+		{"different bases", func(i int) uint64 { return 3 + uint64(i)%(replayHead-2) }, false, 0},
+		{"first rebuild fails", func(int) uint64 { return replayHead }, true, 0},
+		{"epochs shared for block 1", func(int) uint64 { return replayHead }, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node := f.node()
+			if tc.shared != 0 {
+				_, _, _, err := f.replay(node, main, tc.shared, nil)
+				require.NoError(t, err)
+			}
 			var started, done sync.WaitGroup
 			var rebuilds, failures atomic.Int32
 			sims := make([]*AuRa, copies)
@@ -498,8 +493,8 @@ func TestReplayEpochsOneRebuild(t *testing.T) {
 		})
 	}
 
-	// With the rebuild held by another copy, these do not wait: a base at, below and above the shared epochs' block,
-	// and a chain that ends below it.
+	// With the rebuild held by another copy, these do not wait: a base at and below the shared epochs' block, and a
+	// chain that ends below it.
 	t.Run("no wait", func(t *testing.T) {
 		node := f.node()
 		_, _, _, err := f.replay(node, main, 5, nil)
@@ -508,14 +503,14 @@ func TestReplayEpochsOneRebuild(t *testing.T) {
 		defer node.rebuild.Unlock()
 		replayed := make(chan error)
 		go func() {
-			for _, base := range []uint64{5, 4, replayHead} {
+			for _, base := range []uint64{5, 4} {
 				_, _, _, err := f.replay(node, main, base, nil)
 				replayed <- err
 			}
 			_, _, _, err := f.replay(node, headerChain{headers: main.headers[:4]}, 3, nil)
 			replayed <- err
 		}()
-		for range 4 {
+		for range 3 {
 			select {
 			case err := <-replayed:
 				require.NoError(t, err)

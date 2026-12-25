@@ -261,8 +261,7 @@ type AuRa struct {
 	history ChainHistory // set on copies only
 	// The epochs the engine's copies rebuilt last, which the next copy on that chain starts from.
 	replayed *atomic.Pointer[replayedEpochs]
-	// Held by a copy that rebuilds from block 1 with no shared epochs to start from, so the copies that wait start from
-	// the epochs it shares.
+	// Held by a copy whose epochs will replace the shared ones, so the copies that wait start from what it shares.
 	rebuild *sync.Mutex
 }
 
@@ -811,35 +810,36 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 	if err := c.e.PutEpoch(first.ParentHash, 0, genesis); err != nil {
 		return err
 	}
-	// A copy starts from the epochs another copy rebuilt, if that copy's base and this one are both canonical here: the
-	// epochs up to base and the pending epochs up to the newest of them, as a rebuild skips the changes up to its next epoch.
 	canonicalHash, ok, err := c.history.CanonicalHash(base)
 	if err != nil {
 		return err
 	}
-	var shared *replayedEpochs
-	use, replace := false, false
+	// Only a copy on a canonical base starts from shared epochs and shares its own.
+	var known *replayedEpochs
+	replace := false
 	if ok && canonicalHash == baseHash {
-		if shared, use, replace, err = c.sharedEpochs(base); err != nil {
+		if known, replace, err = c.sharedEpochs(base); err != nil {
 			return err
 		}
-		if !use && replace {
+		if replace {
 			c.rebuild.Lock()
 			defer c.rebuild.Unlock()
-			if shared, use, replace, err = c.sharedEpochs(base); err != nil {
+			if known, replace, err = c.sharedEpochs(base); err != nil {
 				return err
 			}
 		}
 	}
+	// The copy takes the epochs up to base and the pending epochs up to the newest of them, as a rebuild skips the
+	// changes up to its next epoch.
 	epoch := uint64(0)
-	if use {
-		for n, proof := range shared.epochs {
+	if known != nil {
+		for n, proof := range known.epochs {
 			if n <= base {
 				c.e.epochs[n] = proof
 				epoch = max(epoch, n)
 			}
 		}
-		for n, proof := range shared.pendingEpochs {
+		for n, proof := range known.pendingEpochs {
 			if n <= epoch {
 				c.e.pendingEpochs[n] = proof
 			}
@@ -900,28 +900,26 @@ func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash
 		return rules.ErrUnknownAncestor
 	}
 	if replace {
-		// Not if another copy replaced them meanwhile, which may be for a block above base.
-		c.replayed.CompareAndSwap(shared, &replayedEpochs{base: base, baseHash: baseHash, epochs: maps.Clone(c.e.epochs), pendingEpochs: maps.Clone(c.e.pendingEpochs)})
+		c.replayed.Store(&replayedEpochs{base: base, baseHash: baseHash, epochs: maps.Clone(c.e.epochs), pendingEpochs: maps.Clone(c.e.pendingEpochs)})
 	}
 	return nil
 }
 
-// sharedEpochs returns the epochs the engine's copies shared, whether this copy starts from them, which it does if their
-// block is canonical for it, and whether its epochs at base replace them: not those of a block at or above base, and not
-// those of a block above what the copy can see.
-func (c *AuRa) sharedEpochs(base uint64) (shared *replayedEpochs, use, replace bool, err error) {
-	shared = c.replayed.Load()
+// sharedEpochs returns the shared epochs if their block is canonical for this copy, and whether the copy's epochs at base
+// replace what is shared: not epochs of a block at or above base, nor of a block above what the copy can see.
+func (c *AuRa) sharedEpochs(base uint64) (known *replayedEpochs, replace bool, err error) {
+	shared := c.replayed.Load()
 	if shared == nil {
-		return nil, false, true, nil
+		return nil, true, nil
 	}
 	canonicalHash, ok, err := c.history.CanonicalHash(shared.base)
 	if err != nil || !ok {
-		return shared, false, false, err
+		return nil, false, err
 	}
 	if canonicalHash != shared.baseHash {
-		return shared, false, true, nil
+		return nil, true, nil
 	}
-	return shared, true, shared.base < base, nil
+	return shared, shared.base < base, nil
 }
 
 // changesUpTo returns the blocks from through to that can signal a validator set change, each with the change events
