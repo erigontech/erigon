@@ -29,10 +29,20 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/transition/machine"
 )
 
 type TransitionCore struct{}
+
+const blsSettingIgnored = 2
+
+func machineForBlsSetting(m machine.Interface, blsSetting int) machine.Interface {
+	if blsSetting != blsSettingIgnored {
+		return m
+	}
+	return &eth2.Impl{FullValidation: true, IgnoreSignatures: true}
+}
 
 func readTransitionPostState(root fs.FS, version clparams.StateVersion) (*state.CachingBeaconState, bool, error) {
 	postState, err := spectest.ReadBeaconState(root, version, spectest.PostSsz)
@@ -76,6 +86,7 @@ func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err
 		PostFork   string `yaml:"post_fork"`
 		ForkEpoch  uint64 `yaml:"fork_epoch"`
 		BlockCount uint64 `yaml:"blocks_count"`
+		BlsSetting int    `yaml:"bls_setting"`
 
 		ForkBlock *uint64 `yaml:"fork_block,omitempty"`
 	}
@@ -108,6 +119,7 @@ func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err
 	}
 	startSlot := startState.Slot()
 	blockIndex := 0
+	blockMachine := machineForBlsSetting(c.Machine, meta.BlsSetting)
 	var transitionErr error
 	for {
 		testSlot, err := spectest.ReadBlockSlot(root, blockIndex)
@@ -125,7 +137,7 @@ func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err
 			break
 		}
 		blockIndex++
-		transitionErr = transitionStateWithPrecomputedCheck(t, c.Machine, startState, block)
+		transitionErr = transitionStateWithPrecomputedCheck(t, blockMachine, startState, block)
 		if transitionErr != nil {
 			if !expectedError {
 				return fmt.Errorf("cannot transition state: %w. slot=%d. start_slot=%d", transitionErr, block.Block.Slot, startSlot)

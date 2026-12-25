@@ -43,6 +43,7 @@ type BlockProcessor interface {
 type BlockValidator interface {
 	VerifyBlockSignature(s abstract.BeaconState, block *cltypes.SignedBeaconBlock) error
 	VerifyTransition(s abstract.BeaconState, block *cltypes.BeaconBlock) error
+	ValidatesSignatures() bool
 }
 
 type SlotProcessor interface {

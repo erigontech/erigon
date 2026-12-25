@@ -57,6 +57,18 @@ func (imp *impl) FullValidate() bool {
 	return imp.FullValidation
 }
 
+func (imp *impl) ValidatesSignatures() bool {
+	return !imp.IgnoreSignatures
+}
+
+func (imp *impl) isValidIndexedAttestation(s abstract.BeaconState, att *cltypes.IndexedAttestation) (bool, error) {
+	if !imp.IgnoreSignatures {
+		return state.IsValidIndexedAttestation(s, att)
+	}
+	err := state.ValidateIndexedAttestation(s, att)
+	return err == nil, err
+}
+
 func (imp *impl) ProcessProposerSlashing(
 	s abstract.BeaconState,
 	propSlashing *cltypes.ProposerSlashing,
@@ -107,7 +119,7 @@ func (imp *impl) ProcessAttesterSlashing(
 		return fmt.Errorf("attestation data not slashable: %+v; %+v", att1.Data, att2.Data)
 	}
 
-	valid, err := state.IsValidIndexedAttestation(s, att1)
+	valid, err := imp.isValidIndexedAttestation(s, att1)
 	if err != nil {
 		return fmt.Errorf("error calculating indexed attestation 1 validity: %w", err)
 	}
@@ -115,7 +127,7 @@ func (imp *impl) ProcessAttesterSlashing(
 		return errors.New("invalid indexed attestation 1")
 	}
 
-	valid, err = state.IsValidIndexedAttestation(s, att2)
+	valid, err = imp.isValidIndexedAttestation(s, att2)
 	if err != nil {
 		return fmt.Errorf("error calculating indexed attestation 2 validity: %w", err)
 	}
@@ -1146,7 +1158,7 @@ func (imp *impl) ProcessAttestations(
 	var valid bool
 	if imp.FullValidation {
 		start := time.Now()
-		valid, err = verifyAttestations(s, attestations, attestingIndiciesSet)
+		valid, err = imp.verifyAttestations(s, attestations, attestingIndiciesSet)
 		if err != nil {
 			return err
 		}
@@ -1490,7 +1502,7 @@ func (imp *impl) processAttestation(
 	return imp.processAttestationPostAltair(s, attestation, baseRewardPerIncrement, parentSlot)
 }
 
-func verifyAttestations(
+func (imp *impl) verifyAttestations(
 	s abstract.BeaconState,
 	attestations *solid.ListSSZ[*solid.Attestation],
 	attestingIndicies [][]uint64,
@@ -1502,7 +1514,7 @@ func verifyAttestations(
 		return true
 	})
 
-	return batchVerifyAttestations(s, indexedAttestations)
+	return imp.batchVerifyAttestations(s, indexedAttestations)
 }
 
 type indexedAttestationVerificationResult struct {
@@ -1511,7 +1523,7 @@ type indexedAttestationVerificationResult struct {
 }
 
 // Concurrent verification of BLS.
-func batchVerifyAttestations(
+func (imp *impl) batchVerifyAttestations(
 	s abstract.BeaconState,
 	indexedAttestations []*cltypes.IndexedAttestation,
 ) (valid bool, err error) {
@@ -1519,7 +1531,7 @@ func batchVerifyAttestations(
 
 	for idx := range indexedAttestations {
 		go func(idx int) {
-			valid, err := state.IsValidIndexedAttestation(s, indexedAttestations[idx])
+			valid, err := imp.isValidIndexedAttestation(s, indexedAttestations[idx])
 			c <- indexedAttestationVerificationResult{
 				valid: valid,
 				err:   err,

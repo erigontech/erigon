@@ -406,7 +406,26 @@ func TestProcessBlockPQVerifiesXMSSSignaturesWithSignatureValidation(t *testing.
 
 	require.ErrorIs(t, ProcessBlock(&pqBlockProcessor{}, newState(), block), pq.ErrInvalidSignature)
 	require.NoError(t, ProcessBlockWithSignatureValidation(&pqBlockProcessor{}, newState(), block, false))
+
+	signedBlock := &cltypes.SignedBeaconBlock{Block: block}
+	require.ErrorIs(t, TransitionState(&pqMachine{validatesSignatures: true}, newState(), signedBlock), pq.ErrInvalidSignature)
+	require.NoError(t, TransitionState(&pqMachine{}, newState(), signedBlock))
 }
+
+type pqMachine struct {
+	pqBlockProcessor
+	validatesSignatures bool
+}
+
+func (m *pqMachine) ValidatesSignatures() bool { return m.validatesSignatures }
+
+func (*pqMachine) ProcessSlots(abstract.BeaconState, uint64) error { return nil }
+
+func (*pqMachine) VerifyBlockSignature(abstract.BeaconState, *cltypes.SignedBeaconBlock) error {
+	return nil
+}
+
+func (*pqMachine) VerifyTransition(abstract.BeaconState, *cltypes.BeaconBlock) error { return nil }
 
 type validatingOperationProcessor struct{ noopBlockOperationProcessor }
 
