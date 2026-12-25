@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/rpc"
 	ethapi "github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/filters"
@@ -858,8 +859,13 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 	got, _ = query(creation, `from{address} to{address} value gasPrice maxFeePerGas maxPriorityFeePerGas inputData accessList{address}
 		block{number} index status gasUsed cumulativeGasUsed effectiveGasPrice createdContract{address} logs{index}`)
 	require.JSONEq(t, want(`{"from":{"address":"`+sender+`"},"to":null,"value":"0x0","gasPrice":"0x3c","maxFeePerGas":null,
-		"maxPriorityFeePerGas":null,"inputData":"0x","accessList":[],"block":null,"index":null,"status":null,"gasUsed":null,
+		"maxPriorityFeePerGas":null,"inputData":"0x","accessList":null,"block":null,"index":null,"status":null,"gasUsed":null,
 		"cumulativeGasUsed":null,"effectiveGasPrice":null,"createdContract":null,"logs":null}`), got)
+
+	frame := &types.FrameTransaction{ChainID: *uint256.NewInt(1337), SenderAddress: common.Address{0x02}, Frames: []types.Frame{{}}}
+	frame.SetSender(accounts.InternAddress(frame.SenderAddress))
+	got, _ = query(frame, `type accessList{address}`)
+	require.JSONEq(t, want(`{"type":"0x6","accessList":null}`), got)
 }
 
 func TestPendingResolver_Account_InvalidAddress(t *testing.T) {

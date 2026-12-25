@@ -267,18 +267,20 @@ func buildPendingTransaction(txn types.Transaction) *model.Transaction {
 	v, r, s := txn.RawSignatureValues()
 	latest := rpc.LatestBlockNumber
 	trans := &model.Transaction{
-		Hash:       rpcTxn.Hash.Hex(),
-		Nonce:      rpcTxn.Nonce.String(),
-		From:       model.NewAccountAtBlock(uint64(latest)),
-		Value:      rpcTxn.Value.String(),
-		GasPrice:   rpcTxn.GasPrice.String(),
-		Gas:        uint64(rpcTxn.Gas),
-		InputData:  rpcTxn.Input.String(),
-		V:          v.Hex(),
-		R:          r.Hex(),
-		S:          s.Hex(),
-		Type:       ptr(uint64(rpcTxn.Type)),
-		AccessList: accessListToModel(rpcTxn.Accesses),
+		Hash:      rpcTxn.Hash.Hex(),
+		Nonce:     rpcTxn.Nonce.String(),
+		From:      model.NewAccountAtBlock(uint64(latest)),
+		Value:     rpcTxn.Value.String(),
+		GasPrice:  rpcTxn.GasPrice.String(),
+		Gas:       uint64(rpcTxn.Gas),
+		InputData: rpcTxn.Input.String(),
+		V:         v.Hex(),
+		R:         r.Hex(),
+		S:         s.Hex(),
+		Type:      ptr(uint64(rpcTxn.Type)),
+	}
+	if rpcTxn.Accesses != nil {
+		trans.AccessList = accessListToModel(rpcTxn.Accesses)
 	}
 	trans.From.Address = hexutil.Encode(rpcTxn.From[:])
 	if rpcTxn.To != nil {
