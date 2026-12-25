@@ -100,3 +100,25 @@ func TestVerifyBatchParallelAndDeterministic(t *testing.T) {
 	require.ErrorIs(t, cache.VerifyBatch(bad), ErrInvalidSignature)
 	require.ErrorIs(t, VerifyBatch(bad), ErrInvalidSignature)
 }
+
+func TestVerifyBatchWithStatsWrongLengthNotFresh(t *testing.T) {
+	pk, msg, validSig := testXMSSPair(t, 1)
+	cache := NewVerifiedCache(8)
+
+	fresh, hits, err := cache.VerifyBatchWithStats([]XMSSVerifyItem{
+		{PublicKey: pk, Message: msg, Signature: validSig[:10]},
+	})
+	require.ErrorIs(t, err, ErrInvalidSignature)
+	require.Zero(t, fresh)
+	require.Zero(t, hits)
+
+	pk2, msg2, validSig2 := testXMSSPair(t, 2)
+	require.NoError(t, cache.Verify(pk2, msg2, validSig2))
+	fresh, hits, err = cache.VerifyBatchWithStats([]XMSSVerifyItem{
+		{PublicKey: pk2, Message: msg2, Signature: validSig2},
+		{PublicKey: pk, Message: msg, Signature: validSig[:10]},
+	})
+	require.ErrorIs(t, err, ErrInvalidSignature)
+	require.Zero(t, fresh)
+	require.LessOrEqual(t, hits, uint64(1))
+}

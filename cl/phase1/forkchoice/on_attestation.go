@@ -430,6 +430,10 @@ func (f *ForkChoiceStore) applyLatestMessage(index uint64, message LatestMessage
 
 func (f *ForkChoiceStore) ValidateOnAttestation(attestation *solid.Attestation) error {
 	target := attestation.Data.Target
+	currentEpoch := f.computeEpochAtSlot(f.Slot())
+	if f.beaconCfg.GetCurrentStateVersion(currentEpoch) >= clparams.IzarVersion && target.Epoch < f.beaconCfg.IzarForkEpoch {
+		return errors.New("attestation target epoch is before izar fork")
+	}
 
 	if target.Epoch != f.computeEpochAtSlot(attestation.Data.Slot) {
 		return errors.New("mismatching target epoch with slot data")
@@ -443,7 +447,6 @@ func (f *ForkChoiceStore) ValidateOnAttestation(attestation *solid.Attestation) 
 	}
 
 	// [New in Gloas:EIP7732] Validate attestation index
-	currentEpoch := f.computeEpochAtSlot(f.Slot())
 	if f.beaconCfg.GetCurrentStateVersion(currentEpoch) >= clparams.GloasVersion {
 		// index must be 0 or 1
 		if attestation.Data.CommitteeIndex != 0 && attestation.Data.CommitteeIndex != 1 {

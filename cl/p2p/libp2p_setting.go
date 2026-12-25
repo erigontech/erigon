@@ -110,7 +110,7 @@ func gossipTopicNames(networkConfig *clparams.NetworkConfig, beaconConfig *clpar
 		gossip.TopicNamePayloadAttestation,
 		gossip.TopicNameProposerPreferences,
 	}
-	attestationSubnets := networkConfig.AttestationSubnetCount
+	attestationSubnets := networkConfig.AttestationSubnetCountForVersion(version)
 	if version < clparams.IzarVersion {
 		fixedNames = append(fixedNames, gossip.TopicNameBeaconAggregateAndProof, gossip.TopicNameVoluntaryExit, gossip.TopicNameBlsToExecutionChange)
 	}

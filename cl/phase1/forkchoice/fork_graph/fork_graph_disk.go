@@ -161,8 +161,9 @@ type forkGraphDisk struct {
 	currentIndicies  participationIndiciesStore
 
 	// configurations
-	beaconCfg   *clparams.BeaconChainConfig
-	genesisTime uint64
+	beaconCfg                 *clparams.BeaconChainConfig
+	genesisTime               uint64
+	blockVerificationObserver atomic.Pointer[eth2.BlockVerificationObserver]
 	// highest block seen
 	anchorSlot           uint64
 	anchorRoot           common.Hash
@@ -269,6 +270,21 @@ func (f *forkGraphDisk) AnchorSlot() uint64 {
 
 func (f *forkGraphDisk) AnchorRoot() common.Hash {
 	return f.anchorRoot
+}
+
+func (f *forkGraphDisk) SetBlockVerificationObserver(observer eth2.BlockVerificationObserver) {
+	if observer == nil {
+		f.blockVerificationObserver.Store(nil)
+		return
+	}
+	f.blockVerificationObserver.Store(&observer)
+}
+
+func (f *forkGraphDisk) loadBlockVerificationObserver() eth2.BlockVerificationObserver {
+	if p := f.blockVerificationObserver.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 func (f *forkGraphDisk) SetNextEpochState(parentRoot common.Hash, state *state.CachingBeaconState) bool {

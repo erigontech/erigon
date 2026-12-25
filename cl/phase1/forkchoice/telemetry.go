@@ -24,11 +24,32 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/telemetry"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 )
 
 // SetTelemetry must be called before the first import.
 func (f *ForkChoiceStore) SetTelemetry(cl *telemetry.CL) {
 	f.telemetry = cl
+}
+
+func (f *ForkChoiceStore) SetBlockVerificationObserver(observer eth2.BlockVerificationObserver) {
+	if observer == nil {
+		f.blockVerificationObserver.Store(nil)
+	} else {
+		f.blockVerificationObserver.Store(&observer)
+	}
+	if setter, ok := f.forkGraph.(interface {
+		SetBlockVerificationObserver(eth2.BlockVerificationObserver)
+	}); ok {
+		setter.SetBlockVerificationObserver(observer)
+	}
+}
+
+func (f *ForkChoiceStore) loadBlockVerificationObserver() eth2.BlockVerificationObserver {
+	if p := f.blockVerificationObserver.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // stageFailure gives the stage result of a failed import. ok is false for an error that leaves the work for a retry.

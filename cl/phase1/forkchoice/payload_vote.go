@@ -350,6 +350,35 @@ func (f *ForkChoiceStore) isPreviousSlotPayloadDecision(node ForkChoiceNode, pro
 	return block.Block.Slot+1 == proposalSlot
 }
 
+// hasPayloadVoteMargin reports whether positive votes exceed negative votes by more than
+// ProposerScoreBoost percent of the committee size.
+func (f *ForkChoiceStore) hasPayloadVoteMargin(votes []int8) bool {
+	score := 0
+	for _, vote := range votes {
+		score += int(vote)
+	}
+	return score > len(votes)*int(f.beaconCfg.ProposerScoreBoost)/100
+}
+
+func (f *ForkChoiceStore) isIzarBlockRoot(root common.Hash) bool {
+	if block, ok := f.forkGraph.GetBlock(root); ok && block != nil && block.Block != nil {
+		return f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(block.Block.Slot)) >= clparams.IzarVersion
+	}
+	if root == f.forkGraph.AnchorRoot() {
+		return f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(f.forkGraph.AnchorSlot())) >= clparams.IzarVersion
+	}
+	return false
+}
+
+func (f *ForkChoiceStore) payloadVotePasses(votesMap *sync.Map, root common.Hash, requireMargin bool) bool {
+	voteRaw, ok := votesMap.Load(root)
+	if !ok {
+		return false
+	}
+	votes := voteRaw.([]int8)
+	return f.ptcMajority(votes, true) && (!requireMargin || f.hasPayloadVoteMargin(votes))
+}
+
 // ShouldExtendPayload returns whether the payload for the given root should be extended.
 // Returns true if:
 // - The payload is timely AND blob data is available (received enough PTC votes for both), OR
@@ -363,8 +392,9 @@ func (f *ForkChoiceStore) ShouldExtendPayload(root common.Hash) bool {
 		return false
 	}
 
-	// Check if payload is timely AND blob data is available
-	if f.payloadTimeliness(root, true) && f.payloadDataAvailability(root, true) {
+	requireMargin := f.isIzarBlockRoot(root)
+	if f.payloadVotePasses(&f.payloadTimelinessVote, root, requireMargin) &&
+		f.payloadVotePasses(&f.payloadDataAvailabilityVote, root, requireMargin) {
 		return true
 	}
 
