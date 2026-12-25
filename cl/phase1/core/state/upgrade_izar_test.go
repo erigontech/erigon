@@ -85,3 +85,20 @@ func TestUpgradeToIzarKeepsLockedBalanceOfLegacySource(t *testing.T) {
 	require.Equal(t, 1, s.GetPendingPartialWithdrawals().Len())
 	require.Equal(t, uint64(target), s.GetPendingPartialWithdrawals().Get(0).ValidatorIndex)
 }
+
+func TestUpgradeToIzarKeepsEpochsOfWithdrawableLegacyValidator(t *testing.T) {
+	s := New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, utils.DecodeSSZSnappy(s, izarUpgradePre, int(clparams.HezeVersion)))
+	const legacy = 4
+	epoch := Epoch(s)
+	require.NoError(t, s.SetExitEpochForValidatorAtIndex(legacy, epoch-2))
+	require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(legacy, epoch-1))
+
+	require.NoError(t, s.UpgradeToIzar())
+
+	validator, err := s.ValidatorForValidatorIndex(legacy)
+	require.NoError(t, err)
+	require.False(t, validator.Slashed())
+	require.Equal(t, epoch-2, validator.ExitEpoch())
+	require.Equal(t, epoch-1, validator.WithdrawableEpoch())
+}
