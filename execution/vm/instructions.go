@@ -87,6 +87,17 @@ func stDiv(_ uint64, scope *CallContext) string {
 
 func opSdiv(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	x, y := scope.Stack.pop1Peek1()
+	// Fixed-point contracts divide values that fit in an int64: one machine division then
+	// replaces the negations and the 256-bit division of uint256.SDiv. MinInt64 / -1 overflows
+	// an int64 and takes the general path, as does a zero divisor.
+	sx, sy := uint64(int64(x[0])>>63), uint64(int64(y[0])>>63)
+	if x[1] == sx && x[2] == sx && x[3] == sx && y[1] == sy && y[2] == sy && y[3] == sy && y[0] != 0 &&
+		(y[0] != math.MaxUint64 || x[0] != 1<<63) {
+		q := int64(x[0]) / int64(y[0])
+		s := uint64(q >> 63)
+		y[0], y[1], y[2], y[3] = uint64(q), s, s, s
+		return pc, nil, nil
+	}
 	y.SDiv(x, y)
 	return pc, nil, nil
 }
