@@ -57,20 +57,37 @@ func TestOpenCaplinSnapshots(t *testing.T) {
 	require.NoError(t, tx.Commit())
 	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), db, 0, snaptype.CaplinMergeLimit, 0, dirs, 1, log.LvlDebug, logger))
 
-	t.Run("with index", func(t *testing.T) {
-		sn := openCaplinSnapshots(cfg, dirs, logger)
+	requireBlock := func(t *testing.T, sn *freezeblocks.CaplinSnapshots) {
+		t.Helper()
 		t.Cleanup(sn.Close)
 		reader := freezeblocks.NewBeaconSnapshotReader(sn, getters.NewExecutionEngineReader(t.Context(), nil), cfg)
 		block, err := reader.ReadBlockBySlot(t.Context(), nil, step)
 		require.NoError(t, err)
 		require.NotNil(t, block)
 		require.Equal(t, step, block.Block.Slot)
+	}
+
+	t.Run("with index and no downloader", func(t *testing.T) {
+		requireBlock(t, openCaplinSnapshots(cfg, dirs, false, logger))
 	})
 
-	t.Run("without index", func(t *testing.T) {
+	t.Run("with index and downloader but no preverified.toml", func(t *testing.T) {
+		sn := openCaplinSnapshots(cfg, dirs, true, logger)
+		t.Cleanup(sn.Close)
+		require.Empty(t, sn.Files())
+		require.False(t, sn.SegmentsReady())
+	})
+
+	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), nil, 0o644))
+
+	t.Run("with index, downloader and preverified.toml", func(t *testing.T) {
+		requireBlock(t, openCaplinSnapshots(cfg, dirs, true, logger))
+	})
+
+	t.Run("without index, with downloader and preverified.toml", func(t *testing.T) {
 		index := snaptype.BeaconBlocks.IdxFileNames(0, snaptype.CaplinMergeLimit)[0]
 		require.NoError(t, dir.RemoveFile(filepath.Join(dirs.Snap, index)))
-		sn := openCaplinSnapshots(cfg, dirs, logger)
+		sn := openCaplinSnapshots(cfg, dirs, true, logger)
 		t.Cleanup(sn.Close)
 		require.True(t, sn.SegmentsReady())
 		require.Empty(t, sn.Files())
