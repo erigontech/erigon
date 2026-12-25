@@ -203,7 +203,8 @@ func (a *assembler) addBlock(info blockInfo) {
 
 // addCells queues cells for verification and takes ownership of the slice. The cells must have passed every other gossip
 // rule. Cells of columns that are not needed are ignored. The caller has to get cells that are still missing later from
-// another source: after an error, some or all of them were dropped, and queued cells can turn out to be invalid.
+// another source: after an error, some or all of them were dropped, and queued cells can turn out to be invalid or make
+// room for those of other sources.
 func (a *assembler) addCells(from string, root common.Hash, cells []das.PartialCell) error {
 	if len(cells) == 0 {
 		return nil
@@ -226,7 +227,7 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	if !ok {
 		return errUnknownBlock
 	}
-	if slices.ContainsFunc(cells, func(cell das.PartialCell) bool { return cell.Blob >= b.commitments.Len() }) {
+	if slices.ContainsFunc(cells, func(cell das.PartialCell) bool { return cell.Blob < 0 || cell.Blob >= b.commitments.Len() }) {
 		return errUnknownBlob
 	}
 	s := b.sources[from]
@@ -236,18 +237,20 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	if s.rejected {
 		return errSourceRejected
 	}
-	if slices.ContainsFunc(cells, b.conflicts) {
-		s.rejected = true
-		b.sources[from] = s
-		return errInvalidCell
-	}
 	if b.batchLimit() <= 0 {
 		return errBudgetUsed
+	}
+	if slices.ContainsFunc(cells, b.conflicts) {
+		b.budget-- // bounds the number of rejected sources
+		b.sources[from] = s
+		b.rejectSource(from)
+		return errInvalidCell
 	}
 
 	// A copy from another source is queued as well: the first copy can be lost with an invalid cell of its source, and
 	// a peer does not send a cell again. To bound the memory, there are at most as many copies as the budget has cells
 	// left. The first copy of a cell always has room.
+	b.makeRoom(s, len(cells))
 	full := false
 	queued := cells[:0]
 	for _, cell := range cells {
@@ -280,6 +283,38 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		return errQueueFull
 	}
 	return nil
+}
+
+// makeRoom drops queued copies of the largest sources until n more copies of s fit, but leaves them at least as many
+// cells as s will have. So a few sources that send many cells cannot keep out the others.
+func (b *block) makeRoom(s *source, n int) {
+	for b.queuedCopies+n > b.budget {
+		var largest string
+		surplus := 0
+		for from, other := range b.sources {
+			if d := len(other.queued) - len(s.queued) - n; d > surplus {
+				largest, surplus = from, d
+			}
+		}
+		before := b.queuedCopies
+		drop := min(surplus, b.queuedCopies+n-b.budget)
+		b.filterQueue(func(from string, cell das.PartialCell) (keep bool) {
+			if drop == 0 || from != largest || b.columns[cell.Column].copies[cell.Blob] == 1 {
+				return true
+			}
+			drop--
+			return false
+		})
+		if b.queuedCopies == before {
+			return
+		}
+	}
+}
+
+// rejectSource drops the queued cells of the source. The block takes no more cells from it.
+func (b *block) rejectSource(from string) {
+	b.sources[from].rejected = true
+	b.filterQueue(func(source string, _ das.PartialCell) (keep bool) { return source != from })
 }
 
 // conflicts reports whether the cell differs from the verified one. A cell and its proof have only one valid value.
@@ -377,6 +412,9 @@ func (a *assembler) nextBatch(b *block) (batch []*message, rejected []rejection)
 		m.cells = append(m.cells, cell)
 		return false
 	})
+	for _, r := range rejected {
+		b.rejectSource(r.source)
+	}
 	if len(batch) == 0 {
 		b.verifying = false
 		return nil, rejected
@@ -456,8 +494,8 @@ func (a *assembler) apply(b *block, valid, invalid []*message) (rejected []rejec
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, m := range invalid {
-		if s := b.sources[m.source]; !s.rejected {
-			s.rejected = true
+		if !b.sources[m.source].rejected {
+			b.rejectSource(m.source)
 			rejected = append(rejected, rejection{source: m.source, column: m.cells[0].Column})
 		}
 	}

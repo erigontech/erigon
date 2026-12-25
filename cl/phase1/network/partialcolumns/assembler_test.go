@@ -481,51 +481,139 @@ func TestAssemblerLimitsCopies(t *testing.T) {
 	})
 }
 
+// sendColumns sends each column as one message, with the cells that cell returns.
+func (h *harness) sendColumns(source string, columns []uint64, blobs int, cell func(column uint64, blob int) das.PartialCell) (err error) {
+	for _, column := range columns {
+		cells := make([]das.PartialCell, blobs)
+		for blob := range cells {
+			cells[blob] = cell(column, blob)
+		}
+		err = errors.Join(err, h.addCells(source, testRoot, cells))
+	}
+	return err
+}
+
+func invalidCell(column uint64, blob int) das.PartialCell { return badCell(column, blob, 1) }
+
 func TestAssemblerCompletesBesideBadSources(t *testing.T) {
 	const blobs = 21
-	columns := columnRange(128)
-	send := func(h *harness, source string, cell func(column uint64, blob int) das.PartialCell) (err error) {
-		for _, column := range columns {
-			cells := make([]das.PartialCell, blobs)
-			for blob := range cells {
-				cells[blob] = cell(column, blob)
-			}
-			err = errors.Join(err, h.addCells(source, testRoot, cells))
-		}
-		return err
-	}
-	bad := func(column uint64, blob int) das.PartialCell { return badCell(column, blob, 1) }
-
 	for _, tc := range []struct {
-		sources int
-		full    bool
-	}{{sources: 5}, {sources: 6, full: true}} {
+		badSources, goodColumns int
+	}{
+		{badSources: 5, goodColumns: 128},
+		{badSources: 15, goodColumns: 32},
+	} {
 		synctest.Test(t, func(t *testing.T) {
 			h := newHarness(t)
 			h.hold = make(chan struct{})
+			columns := columnRange(128)
 			h.start(blobs, columns...)
-			h.send("0", bad(0, 0))
+			h.send("0", badCell(0, 0, 1))
 			synctest.Wait()
-			for source := range tc.sources {
-				require.NoError(t, send(h, fmt.Sprint(source), bad))
+			for source := range tc.badSources {
+				_ = h.sendColumns(fmt.Sprint(source), columns, blobs, invalidCell)
 			}
-			err := send(h, "good", testCell)
+			limit := h.blocks[testRoot].budget
+			require.NoError(t, h.sendColumns("good", columns[:tc.goodColumns], blobs, testCell))
+			require.LessOrEqual(t, h.blocks[testRoot].queuedCopies, limit)
 			close(h.hold)
+			time.Sleep(time.Second)
 			synctest.Wait()
 
-			require.Len(t, h.rejectedSources(), tc.sources)
-			if tc.full {
-				require.ErrorIs(t, err, errQueueFull)
-				require.NoError(t, send(h, "another good one", testCell), "rejected sources leave room")
-				time.Sleep(time.Second) // the last batches can start batchInterval apart
-				synctest.Wait()
-			} else {
-				require.NoError(t, err)
-			}
-			require.ElementsMatch(t, columns, slices.Concat(h.completedCalls()...))
+			require.Len(t, h.rejectedSources(), tc.badSources)
+			require.ElementsMatch(t, columns[:tc.goodColumns], slices.Concat(h.completedCalls()...))
 			h.requireIdle()
 		})
 	}
+}
+
+func TestAssemblerDropsCellsOfRejectedSource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const blobs, badSources = 21, 6
+		h := newHarness(t)
+		h.verifySlots = make(chan struct{}, 1)
+		columns := columnRange(128)
+		h.start(blobs, columns...)
+		h.send("first", testCell(0, 0))
+		synctest.Wait()
+
+		h.verifySlots <- struct{}{}
+		for source := range badSources {
+			_ = h.sendColumns(fmt.Sprint(source), columns[1:], blobs, invalidCell)
+		}
+		for source := range badSources {
+			require.ErrorIs(t, h.addCells(fmt.Sprint(source), testRoot, []das.PartialCell{badCell(0, 0, 1)}), errInvalidCell)
+		}
+		require.Empty(t, h.blocks[testRoot].queue)
+		require.Zero(t, h.blocks[testRoot].queuedCopies)
+		require.NoError(t, h.sendColumns("good", columns, blobs, testCell))
+		<-h.verifySlots
+		synctest.Wait()
+		require.ElementsMatch(t, columns, slices.Concat(h.completedCalls()...))
+		h.requireIdle()
+	})
+}
+
+func TestAssemblerDropsCellsAfterFailedCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		h.start(1, 1, 2, 3)
+		h.send("a", testCell(1, 0))
+		synctest.Wait()
+		h.send("a", testCell(2, 0))
+		h.send("conflicting", testCell(2, 0), badCell(1, 0, 1))
+		h.hold <- struct{}{}
+		synctest.Wait()
+		require.Empty(t, h.blocks[testRoot].queue, "the copy that came before the conflicting cell is dropped")
+
+		h.send("invalid", badCell(3, 0, 1))
+		h.hold <- struct{}{}
+		synctest.Wait()
+		h.send("invalid", badCell(3, 0, 1))
+		h.blocks[testRoot].batches = batchIntervalAfter
+		h.hold <- struct{}{}
+		synctest.Wait()
+		require.Equal(t, []string{"conflicting/1", "invalid/3"}, h.rejectedSources())
+		require.Empty(t, h.blocks[testRoot].queue, "it does not wait for the next batch")
+		time.Sleep(batchInterval)
+	})
+}
+
+func TestAssemblerMakesRoomOnlyFromCopies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const blobs = 21
+		h := newHarness(t)
+		h.hold = make(chan struct{})
+		h.start(blobs, 1, 2, 3)
+		h.send("first", testCell(1, 0))
+		synctest.Wait()
+		require.NoError(t, h.sendColumns("large", []uint64{3, 2, 1}, blobs, testCell))
+		h.send("b", testCells(1, blobs)...)
+		h.setBudget(blobs + 5)
+		h.send("c", testCells(1, blobs)...)
+		require.Equal(t, blobs+5, h.blocks[testRoot].queuedCopies)
+		for _, column := range h.blocks[testRoot].columns {
+			require.NotContains(t, column.copies, 0)
+		}
+		close(h.hold)
+	})
+}
+
+func TestAssemblerLimitsRejectedSources(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(2, 1)
+		h.send("first", testCell(1, 0))
+		synctest.Wait()
+		var err error
+		for source := range verifyBudgetBase + 2*verifyBudgetPerCell {
+			err = h.addCells(fmt.Sprint(source), testRoot, []das.PartialCell{badCell(1, 0, 1)})
+		}
+		require.ErrorIs(t, err, errBudgetUsed)
+		require.Less(t, len(h.blocks[testRoot].sources), verifyBudgetBase+2*verifyBudgetPerCell)
+		h.requireIdle()
+	})
 }
 
 func TestAssemblerTakesCellsOfSeveralColumns(t *testing.T) {
@@ -548,6 +636,7 @@ func TestAssemblerRefusesUnknownBlob(t *testing.T) {
 		h := newHarness(t)
 		h.start(2, 1)
 		require.ErrorIs(t, h.addCells("a", testRoot, testCells(1, 3)), errUnknownBlob)
+		require.ErrorIs(t, h.addCells("a", testRoot, []das.PartialCell{{Column: 1, Blob: -1}}), errUnknownBlob)
 		require.Empty(t, h.rejectedSources())
 		h.requireIdle()
 	})
