@@ -42,7 +42,6 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
-	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/node/gointerfaces"
@@ -927,13 +926,15 @@ func (api *DebugAPIImpl) GetRawTransactions(ctx context.Context, blockNrOrHash r
 	if block == nil {
 		return nil, nil
 	}
-	txs, err := types.MarshalTransactionsBinary(block.Transactions())
-	if err != nil {
-		return nil, err
-	}
+	txs := block.Transactions()
 	result := make([]hexutil.Bytes, len(txs))
+	var buf bytes.Buffer
 	for i, txn := range txs {
-		result[i] = txn
+		buf.Reset()
+		if err := txn.MarshalBinary(&buf); err != nil {
+			return nil, err
+		}
+		result[i] = bytes.Clone(buf.Bytes())
 	}
 	return result, nil
 }
