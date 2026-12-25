@@ -2482,7 +2482,7 @@ func (g *getFinalizedExecutionHashForkGraph) GetPreviousParticipationIndicies(ui
 }
 
 func (g *getFinalizedExecutionHashForkGraph) HasBeaconStateOnDisk(common.Hash) bool {
-	return false
+	panic("not used")
 }
 
 func (g *getFinalizedExecutionHashForkGraph) DumpBeaconStateOnDisk(common.Hash, *state.CachingBeaconState, bool) error {

@@ -19,7 +19,6 @@ package stages
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -240,13 +239,6 @@ func TestForwardSyncDoesNotCountOrCollectIgnoredBlock(t *testing.T) {
 	require.Equal(t, initialProgress, progress)
 }
 
-func (f *ancestorLookupFixture) hasStateFile(root common.Hash) bool {
-	f.t.Helper()
-	exists, err := afero.Exists(f.graph.stateFS, fmt.Sprintf("%x.snappy_ssz", root))
-	require.NoError(f.t, err)
-	return exists
-}
-
 func TestForwardSyncDumpsCanonicalBlockWithoutStateFile(t *testing.T) {
 	f := newAncestorLookupFixtureWithoutParent(t)
 	block := f.parent
@@ -260,12 +252,12 @@ func TestForwardSyncDumpsCanonicalBlockWithoutStateFile(t *testing.T) {
 		require.True(t, canonical)
 		return nil
 	}))
-	require.False(t, f.hasStateFile(root))
+	require.False(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root))
 
 	_, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), f.cfg, block.Block.Slot-1, false, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.NoError(t, err)
 	require.Equal(t, block.Block.Slot, imported)
-	require.True(t, f.hasStateFile(root), "missing fork-graph state file for %x", root)
+	require.True(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root), "missing fork-graph state file for %x", root)
 }
 
 func TestForwardSyncSkipsExistingStateFile(t *testing.T) {
@@ -274,17 +266,13 @@ func TestForwardSyncSkipsExistingStateFile(t *testing.T) {
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	require.NoError(t, f.cfg.forkChoice.DumpBeaconStateOnDisk(f.graph.parentState))
-	require.True(t, f.hasStateFile(root))
-	counter := &sameRootForkGraph{
-		blockingStateCopyForkGraph: &blockingStateCopyForkGraph{ForkGraph: f.graph.ForkGraph},
-	}
-	f.graph.ForkGraph = counter
+	require.True(t, f.cfg.forkChoice.HasBeaconStateOnDisk(root))
+	f.graph.ForkGraph = failingDumpForkGraph{ForkGraph: f.graph.ForkGraph, err: errors.New("unexpected dump")}
 	f.graph.onState = func() { t.Error("unexpected state lookup for an existing dump") }
 
 	_, imported, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), f.cfg, block.Block.Slot-1, false, []*cltypes.SignedBeaconBlock{block}, nil)
 	require.NoError(t, err)
 	require.Equal(t, block.Block.Slot, imported)
-	require.Zero(t, counter.dumpCalls.Load())
 }
 
 func TestForwardSyncContinuesAfterCheckpointStateReadError(t *testing.T) {

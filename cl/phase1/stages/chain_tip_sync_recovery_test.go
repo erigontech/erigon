@@ -85,7 +85,6 @@ type storedParentPayloadTestStore struct {
 
 type chainTipBatchForkGraph struct {
 	fork_graph.ForkGraph
-	stateFS     afero.Fs
 	parents     map[common.Hash]*cltypes.SignedBeaconBlock
 	parentState *state2.CachingBeaconState
 	envelopesMu sync.RWMutex
@@ -410,12 +409,10 @@ func newChainTipBatchFixtureWithBlob(t *testing.T, replayStatus execution_client
 	require.NoError(t, err)
 	signAnchorEnvelope(t, parentState, privKey, envelope, parent.Block.Slot)
 
-	stateFS := afero.NewMemMapFs()
-	baseGraph, err := fork_graph.NewForkGraphDisk(anchorState, nil, stateFS, beacon_router_configuration.RouterConfiguration{})
+	baseGraph, err := fork_graph.NewForkGraphDisk(anchorState, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
 	require.NoError(t, err)
 	graph := &chainTipBatchForkGraph{
 		ForkGraph: baseGraph,
-		stateFS:   stateFS,
 		parents: map[common.Hash]*cltypes.SignedBeaconBlock{
 			parentRoot: parent,
 		},
