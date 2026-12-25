@@ -1488,7 +1488,7 @@ func TestOpExtCodeCopySegmentReadMatchesNormalPath(t *testing.T) {
 	}
 }
 
-func TestMulmodMatchesUint256(t *testing.T) {
+func TestMulmodMatchesBig(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(9, 10))
 	allOnes := *new(uint256.Int).SetAllOne()
@@ -1502,13 +1502,17 @@ func TestMulmodMatchesUint256(t *testing.T) {
 	for _, x := range vals {
 		for _, y := range vals {
 			for _, m := range moduli {
-				want := new(uint256.Int).MulMod(&x, &y, &m)
+				want, _ := uint256.FromBig(new(big.Int).Mod(new(big.Int).Mul(x.ToBig(), y.ToBig()), m.ToBig()))
+				cached := scope.mulmodModulus
 				scope.Stack.push(m)
 				scope.Stack.push(y)
 				scope.Stack.push(x)
 				_, _, err := opMulmod(0, nil, scope)
 				require.NoError(t, err)
 				require.Equal(t, want, scope.Stack.pop(), "x %x y %x m %x", &x, &y, &m)
+				if m == allOnes {
+					require.Equal(t, cached, scope.mulmodModulus, "2^256-1 replaced the cached modulus")
+				}
 			}
 		}
 	}
