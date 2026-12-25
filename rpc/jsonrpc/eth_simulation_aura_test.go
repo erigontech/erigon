@@ -356,6 +356,37 @@ func TestSimulateV1AuRaMissingAncestor(t *testing.T) {
 	}
 }
 
+// TestSimulateV1AuRaMissingAncestorSharesNothing checks that a request which fails on a missing ancestor leaves no
+// epochs for the next one: that one fails too, and once the header is back the engine answers as a new engine does.
+func TestSimulateV1AuRaMissingAncestorSharesNothing(t *testing.T) {
+	a, b := common.Address{0x11}, common.Address{0x22}
+	c := newAuRaChain(t, []common.Address{a}, contractSet{2, []common.Address{a, b}}, contractSet{5, []common.Address{a, b}})
+	c.extend(t, a, a, a, a, a, a)
+	want, err := c.simulate(t, c.newEngine(t), 6, b, a)
+	require.NoError(t, err)
+	var hash common.Hash
+	var number []byte
+	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) (err error) {
+		if hash, err = rawdb.ReadCanonicalHash(tx, 1); err != nil {
+			return err
+		}
+		if number, err = tx.GetOne(kv.HeaderNumber, hash[:]); err != nil {
+			return err
+		}
+		number = common.Copy(number)
+		return tx.Delete(kv.HeaderNumber, hash[:])
+	}))
+	engine := c.newEngine(t)
+	for range 2 {
+		_, err = c.simulate(t, engine, 6, b, a)
+		require.ErrorIs(t, err, protocolrules.ErrUnknownAncestor)
+	}
+	require.NoError(t, c.m.DB.Update(t.Context(), func(tx kv.RwTx) error { return tx.Put(kv.HeaderNumber, hash[:], number) }))
+	got, err := c.simulate(t, engine, 6, b, a)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 // TestSimulateV1AuRaMissingGenesisMarker checks that a request fails when the canonical genesis header is missing while
 // the API has genesis cached: the genesis epoch would get no hash, and the engine would load no validator set for it.
 // The request is on a new engine, as it would start from the epochs the first one rebuilt.

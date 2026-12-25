@@ -276,6 +276,27 @@ type ChainHistory struct {
 	Logs func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error)
 	// SystemCall returns a system call on the state after block number.
 	SystemCall func(number uint64) rules.SystemCall
+	// CanonicalHash returns the hash of the canonical block number, and false without one.
+	CanonicalHash func(number uint64) (common.Hash, bool)
+}
+
+// replayChain records a header the replay asked for and did not get: the finality code reads a missing ancestor as
+// nothing finalized, without an error.
+type replayChain struct {
+	rules.ChainHeaderReader
+	missing bool
+}
+
+func (r *replayChain) GetHeaderByNumber(number uint64) *types.Header {
+	header := r.ChainHeaderReader.GetHeaderByNumber(number)
+	r.missing = r.missing || header == nil
+	return header
+}
+
+func (r *replayChain) GetHeaderByHash(hash common.Hash) *types.Header {
+	header := r.ChainHeaderReader.GetHeaderByHash(hash)
+	r.missing = r.missing || header == nil
+	return header
 }
 
 func NewAuRa(spec *chain.AuRaConfig, db kv.RwDB) (*AuRa, error) {
@@ -772,7 +793,8 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 
 // replayEpochs stores in memory the epochs and pending epochs the engine stores up to the block base, from the chain's
 // history only, and loads the validator set the engine uses after base.
-func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash, base uint64) error {
+func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash, base uint64) error {
+	chain := &replayChain{ChainHeaderReader: reader}
 	first := chain.GetHeaderByNumber(1)
 	if first == nil {
 		return rules.ErrUnknownAncestor
@@ -784,14 +806,11 @@ func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash,
 	if err := c.e.PutEpoch(first.ParentHash, 0, genesis); err != nil {
 		return err
 	}
-	// The epochs up to a block are the same for every request on its chain, so a copy starts from the ones another copy
-	// rebuilt, if that copy's base and this one are both canonical here. It takes the epochs up to base and the pending
-	// epochs up to the newest of them, and replays the changes after that epoch below, as it does after finding the
-	// same epochs itself. The pending epochs after it are not taken: a rebuild up to a later block skips the changes up
-	// to its next epoch.
+	// A copy starts from the epochs another copy rebuilt, if that copy's base and this one are both canonical here: the
+	// epochs up to base and the pending epochs up to the newest of them, as a rebuild skips the changes up to its next epoch.
 	canonical := func(number uint64, hash common.Hash) bool {
-		header := chain.GetHeaderByNumber(number)
-		return header != nil && header.Hash() == hash
+		canonicalHash, ok := c.history.CanonicalHash(number)
+		return ok && canonicalHash == hash
 	}
 	share := canonical(base, baseHash)
 	known := c.replayed.Load()
@@ -857,14 +876,17 @@ func (c *AuRa) replayEpochs(chain rules.ChainHeaderReader, baseHash common.Hash,
 			}
 		}
 	}
-	if share && (known == nil || known.base < base) {
-		c.replayed.Store(&replayedEpochs{base: base, baseHash: baseHash, epochs: maps.Clone(c.e.epochs), pendingEpochs: maps.Clone(c.e.pendingEpochs)})
-	}
 	// An epoch at base has its set read by the copy's first block, as the engine reads it in the block after.
 	if epoch < base {
 		if _, _, _, err := c.EpochManager.zoomToAfter(chain, c.e, c.cfg.Validators, baseHash, c.history.SystemCall(epoch+1)); err != nil {
 			return err
 		}
+	}
+	if chain.missing {
+		return rules.ErrUnknownAncestor
+	}
+	if share && (known == nil || known.base < base) {
+		c.replayed.Store(&replayedEpochs{base: base, baseHash: baseHash, epochs: maps.Clone(c.e.epochs), pendingEpochs: maps.Clone(c.e.pendingEpochs)})
 	}
 	return nil
 }
