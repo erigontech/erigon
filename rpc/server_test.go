@@ -1061,11 +1061,59 @@ func TestServerSpoolStress(t *testing.T) {
 	}
 	grown := peak.Load() - min(base, peak.Load())
 	t.Logf("peak heap growth %.1f MiB", float64(grown)/(1<<20))
-	// Measured 11-22 MiB with the spool, 50-90 MiB when a spooled answer keeps its stream until it is
-	// written, and 160-193 MiB with answers built in memory. The race detector's own memory makes the
-	// peak say little, so it is not held to the bound.
+	// An answer in flight holds at most the stream it is built in, which the pool keeps up to 1 MiB, and the
+	// buffer it is copied out with: 160 MiB if all 128 are in flight at once, against 512 MiB of answers.
+	// How many are depends on the machine: measured 11-22 MiB on Linux, 62-66 MiB on macOS and 38-108 MiB
+	// on Windows. The race detector's own memory makes the peak say little, so it is not held to the bound.
 	if !race.Enabled {
-		require.Less(t, grown, uint64(32<<20))
+		require.Less(t, grown, uint64(192<<20))
+	}
+}
+
+// A spooled answer does not keep the stream it was built in while it waits for a client that does not
+// read: the stream goes back to the pool before the answer is written.
+func TestServerSpoolAnswerGivesStreamBack(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long-running test")
+	}
+	const clients, each = 16, 512 * (32 << 10) // 16 MiB answers, more than a socket buffers
+	const limit = 2 * clients * each
+	for _, transport := range []string{"ws", "ipc"} {
+		t.Run(transport, func(t *testing.T) {
+			dir := t.TempDir()
+			if usage, err := disk.Usage(dir); err != nil || usage.Free < 2*limit {
+				t.Skip("needs 1 GiB free in the temp dir")
+			}
+			r := newSpoolRig(t, spoolRigConfig{dir: dir, limit: limit})
+			conns := make([]*spoolClient, clients)
+			for i := range conns {
+				conns[i] = r.dial(t, transport)
+			}
+			heap := func() uint64 {
+				runtime.GC()
+				runtime.GC() // twice, so the streams the pool dropped are gone
+				var stats runtime.MemStats
+				runtime.ReadMemStats(&stats)
+				return stats.HeapAlloc
+			}
+			before := heap()
+			for i, c := range conns {
+				c.send(t, spoolCall(i, "big", "[512]"))
+			}
+			require.Eventually(t, func() bool { return limit-r.srv.spool.left.Load() >= clients*each }, 30*time.Second, 5*time.Millisecond)
+			// A waiting answer holds the buffer it is copied out with: measured 259 KiB on WS and 34 KiB on
+			// IPC. With its stream it holds 1 MiB more. The race detector drops sync.Pool puts at random.
+			if !race.Enabled {
+				require.Eventually(t, func() bool {
+					now := heap()
+					return now-min(before, now) < clients*640<<10
+				}, 10*time.Second, 50*time.Millisecond)
+			}
+			for _, c := range conns {
+				c.close()
+			}
+			waitSpoolDone(t, r.srv, limit)
+		})
 	}
 }
 
