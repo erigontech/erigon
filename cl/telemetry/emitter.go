@@ -62,7 +62,7 @@ const (
 )
 
 type Config struct {
-	// Value of the telemetry events flag, for example "pq,cl".
+	// Value of the telemetry events flag, for example "orbit,cl,cl-attestation".
 	Events string
 	// Replaces the OTLP exporter built from the environment.
 	Exporter sdklog.Exporter

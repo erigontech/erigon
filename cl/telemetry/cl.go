@@ -77,7 +77,7 @@ func NewCL(em *Emitter, chain Chain) *CL {
 	if !em.Enabled(FamilyCL) {
 		return nil
 	}
-	c := &CL{em: em, chain: chain, receipts: newReceiptWindow(chain, "eth.cl.object_received"), built: make(map[common.Hash]uint64)}
+	c := &CL{em: em, chain: chain, receipts: newReceiptWindow(chain, "eth.cl.object_received", dedupSlots, maxReceipts), built: make(map[common.Hash]uint64)}
 	c.emitContext()
 	return c
 }

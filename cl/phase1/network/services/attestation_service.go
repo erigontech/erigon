@@ -232,6 +232,13 @@ func (a *AttestationForGossip) SetTopicForkDigest(digest common.Bytes4) {
 	a.TopicForkDigest = &digest
 }
 
+func (a *AttestationForGossip) GetSingleAttestation() *solid.SingleAttestation {
+	if a == nil {
+		return nil
+	}
+	return a.SingleAttestation
+}
+
 func NewAttestationService(
 	ctx context.Context,
 	forkchoiceStore forkchoice.ForkChoiceStorage,

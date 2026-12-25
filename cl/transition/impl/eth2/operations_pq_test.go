@@ -255,3 +255,29 @@ func TestProcessExecutionPayloadEnvelopePQVerifiesXMSSSignature(t *testing.T) {
 		require.EqualError(t, err, "ProcessExecutionPayloadEnvelope: invalid envelope signature", "builder index %d", builderIndex)
 	}
 }
+
+func TestBlockVerificationObserverIsolation(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	empty := solid.NewDynamicListSSZ[*solid.Attestation](int(cfg.MaxAttestationsIzar))
+	var callsA, callsB []uint64
+	implA := &eth2.Impl{
+		FullValidation: true,
+		BlockVerificationObserver: func(ev eth2.BlockVerificationEvent) {
+			callsA = append(callsA, ev.Slot)
+		},
+	}
+	implB := &eth2.Impl{
+		FullValidation: true,
+		BlockVerificationObserver: func(ev eth2.BlockVerificationEvent) {
+			callsB = append(callsB, ev.Slot)
+		},
+	}
+	implNone := &eth2.Impl{FullValidation: true}
+
+	require.NoError(t, implA.ProcessAttestations(newPQState(t, 11), empty, 10))
+	require.NoError(t, implB.ProcessAttestations(newPQState(t, 22), empty, 21))
+	require.NoError(t, implNone.ProcessAttestations(newPQState(t, 33), empty, 32))
+
+	require.Equal(t, []uint64{11}, callsA)
+	require.Equal(t, []uint64{22}, callsB)
+}

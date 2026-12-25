@@ -1148,8 +1148,17 @@ func (imp *impl) ProcessAttestations(
 	}
 	var valid bool
 	if imp.FullValidation {
+		var observer BlockVerificationObserver
+		if s.Version() >= clparams.IzarVersion {
+			observer = imp.BlockVerificationObserver
+		}
 		start := time.Now()
-		valid, err = verifyAttestations(s, attestations, attestingIndiciesSet)
+		var fresh, cacheHits uint64
+		valid, fresh, cacheHits, err = verifyAttestationsWithStats(s, attestations, attestingIndiciesSet)
+		finish := time.Now()
+		if observer != nil {
+			recordIzarBlockVerification(observer, s.Slot(), attestations, start, finish, valid, fresh, cacheHits, err)
+		}
 		if err != nil {
 			return err
 		}
@@ -1493,11 +1502,83 @@ func (imp *impl) processAttestation(
 	return imp.processAttestationPostAltair(s, attestation, baseRewardPerIncrement, parentSlot)
 }
 
-func verifyAttestations(
+type BlockVerificationEvent struct {
+	Slot           uint64
+	Started        time.Time
+	Finished       time.Time
+	TimingMissing  string
+	Outcome        string
+	Reason         string
+	CountsCoverage string
+	InputSigs      uint64
+	Fresh          uint64
+	CacheHits      uint64
+	HasCounts      bool
+}
+
+type BlockVerificationObserver func(BlockVerificationEvent)
+
+func recordIzarBlockVerification(
+	observer BlockVerificationObserver,
+	slot uint64,
+	attestations *solid.ListSSZ[*solid.Attestation],
+	start, finish time.Time,
+	valid bool,
+	fresh, cacheHits uint64,
+	err error,
+) {
+	var inputSigs uint64
+	attestations.Range(func(_ int, a *solid.Attestation, _ int) bool {
+		if a != nil && a.XMSSSignatures != nil {
+			inputSigs += uint64(a.XMSSSignatures.Len())
+		}
+		return true
+	})
+	ev := BlockVerificationEvent{
+		Slot:      slot,
+		Started:   start,
+		Finished:  finish,
+		InputSigs: inputSigs,
+		Fresh:     fresh,
+		CacheHits: cacheHits,
+		HasCounts: true,
+	}
+	if inputSigs == 0 {
+		ev.Started = time.Time{}
+		ev.Finished = time.Time{}
+		ev.TimingMissing = "not_applicable"
+	}
+	switch {
+	case err == nil && valid:
+		ev.Outcome = "valid"
+		ev.Reason = "none"
+		ev.CountsCoverage = "complete"
+	case errors.Is(err, pq.ErrInvalidSignature) || (err == nil && !valid):
+		ev.Outcome = "invalid"
+		ev.Reason = "invalid_signature"
+		if fresh+cacheHits >= inputSigs {
+			ev.CountsCoverage = "complete"
+		} else {
+			ev.CountsCoverage = "partial"
+		}
+	default:
+		ev.Outcome = "failed"
+		ev.Reason = "backend_error"
+		if fresh+cacheHits > 0 {
+			ev.CountsCoverage = "partial"
+		} else {
+			ev.CountsCoverage = "not_exposed"
+			ev.HasCounts = false
+		}
+	}
+	observer(ev)
+}
+
+func verifyAttestationsWithStats(
 	s abstract.BeaconState,
 	attestations *solid.ListSSZ[*solid.Attestation],
 	attestingIndicies [][]uint64,
-) (bool, error) {
+) (bool, uint64, uint64, error) {
 	indexedAttestations := make([]*cltypes.IndexedAttestation, 0, attestations.Len())
 	attestations.Range(func(idx int, a *solid.Attestation, _ int) bool {
 		idxAttestations := state.GetIndexedAttestation(a, attestingIndicies[idx])
@@ -1509,36 +1590,42 @@ func verifyAttestations(
 }
 
 type indexedAttestationVerificationResult struct {
-	valid bool
-	err   error
+	valid     bool
+	fresh     uint64
+	cacheHits uint64
+	err       error
 }
 
-// Concurrent verification of BLS.
+// Concurrent verification of attestation signatures.
 func batchVerifyAttestations(
 	s abstract.BeaconState,
 	indexedAttestations []*cltypes.IndexedAttestation,
-) (valid bool, err error) {
+) (valid bool, fresh, cacheHits uint64, err error) {
 	c := make(chan indexedAttestationVerificationResult, len(indexedAttestations))
 
 	for idx := range indexedAttestations {
 		go func(idx int) {
-			valid, err := state.IsValidIndexedAttestation(s, indexedAttestations[idx])
+			valid, f, h, err := state.IsValidIndexedAttestationWithStats(s, indexedAttestations[idx])
 			c <- indexedAttestationVerificationResult{
-				valid: valid,
-				err:   err,
+				valid:     valid,
+				fresh:     f,
+				cacheHits: h,
+				err:       err,
 			}
 		}(idx)
 	}
 	for range indexedAttestations {
 		result := <-c
+		fresh += result.fresh
+		cacheHits += result.cacheHits
 		if result.err != nil {
-			return false, result.err
+			return false, fresh, cacheHits, result.err
 		}
 		if !result.valid {
-			return false, nil
+			return false, fresh, cacheHits, nil
 		}
 	}
-	return true, nil
+	return true, fresh, cacheHits, nil
 }
 
 func (imp *impl) ProcessBlockHeader(s abstract.BeaconState, slot, proposerIndex uint64, parentRoot common.Hash, bodyRoot [32]byte) error {

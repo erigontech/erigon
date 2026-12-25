@@ -116,17 +116,18 @@ type pendingEnvelopeRetryBooking struct {
 }
 
 type ForkChoiceStore struct {
-	fastConfirmation       *fastConfirmationTracker
-	timeMs                 atomic.Uint64
-	highestSeen            atomic.Uint64
-	highestSeenRoot        atomic.Value // common.Hash
-	stallObservation       atomic.Pointer[stallObservation]
-	blocksProcessing       atomic.Int64
-	blockImportPrepareHook func()
-	blockImportsInFlight   map[common.Hash]chan struct{}
-	telemetry              *telemetry.CL
-	executionHeadLock      *semaphore.Weighted
-	lastExecutionHead      atomic.Value // common.Hash
+	fastConfirmation          *fastConfirmationTracker
+	timeMs                    atomic.Uint64
+	highestSeen               atomic.Uint64
+	highestSeenRoot           atomic.Value // common.Hash
+	stallObservation          atomic.Pointer[stallObservation]
+	blocksProcessing          atomic.Int64
+	blockImportPrepareHook    func()
+	blockImportsInFlight      map[common.Hash]chan struct{}
+	telemetry                 *telemetry.CL
+	blockVerificationObserver atomic.Pointer[eth2.BlockVerificationObserver]
+	executionHeadLock         *semaphore.Weighted
+	lastExecutionHead         atomic.Value // common.Hash
 	// all of *solid.Checkpoint type
 	justifiedCheckpoint           atomic.Value
 	finalizedCheckpoint           atomic.Value
