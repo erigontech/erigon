@@ -58,10 +58,7 @@ func looseColumnPath(slot uint64, root common.Hash, index uint64) string {
 }
 
 func makeTestDataColumnSidecar(slot uint64, index uint64) *cltypes.DataColumnSidecar {
-	sidecar := cltypes.NewDataColumnSidecarWithVersion(clparams.FuluVersion)
-	sidecar.Index = index
-	sidecar.SignedBlockHeader.Header.Slot = slot
-	return sidecar
+	return makeSSZTestColumnSidecar(clparams.FuluVersion, slot, common.Hash{}, index, 0)
 }
 
 func requestDataColumnSidecars(t *testing.T, f blobsTestFixture, blockID, query string) *httptest.ResponseRecorder {
@@ -69,19 +66,19 @@ func requestDataColumnSidecars(t *testing.T, f blobsTestFixture, blockID, query 
 	return get(t, f.handler, "/eth/v1/debug/beacon/data_column_sidecars/"+blockID+"?"+query)
 }
 
-func decodeDataColumnSidecars(t *testing.T, resp *httptest.ResponseRecorder) (blobSidecarsEnvelope, []uint64) {
+func decodeDataColumnSidecars(t *testing.T, resp *httptest.ResponseRecorder, version clparams.StateVersion) (blobSidecarsEnvelope, []uint64) {
 	t.Helper()
 	body := resp.Body.Bytes()
 	require.Equal(t, http.StatusOK, resp.Code, string(body))
 	require.Equal(t, "application/json", resp.Header().Get("Content-Type"))
-	require.Equal(t, "fulu", resp.Header().Get("Eth-Consensus-Version"))
+	require.Equal(t, version.String(), resp.Header().Get("Eth-Consensus-Version"))
 
 	var envelope blobSidecarsEnvelope
 	require.NoError(t, json.Unmarshal(body, &envelope), string(body))
 	require.NotNil(t, envelope.Version)
 	require.NotNil(t, envelope.ExecutionOptimistic)
 	require.NotNil(t, envelope.Finalized)
-	require.Equal(t, "fulu", *envelope.Version)
+	require.Equal(t, version.String(), *envelope.Version)
 
 	var items []struct {
 		Index uint64 `json:"index,string"`
@@ -122,7 +119,7 @@ func TestDataColumnSidecarsAbsentRequestedColumnsReturnEmpty(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), query)
 
-					envelope, indices := decodeDataColumnSidecars(t, resp)
+					envelope, indices := decodeDataColumnSidecars(t, resp, clparams.FuluVersion)
 					require.Equal(t, "[]", string(envelope.Data))
 					require.Empty(t, indices)
 					require.Equal(t, meta.optimistic, *envelope.ExecutionOptimistic)
@@ -164,7 +161,7 @@ func TestDataColumnSidecarsMixedPresentAndAbsentIndices(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), tc.query)
 
-					envelope, indices := decodeDataColumnSidecars(t, resp)
+					envelope, indices := decodeDataColumnSidecars(t, resp, clparams.FuluVersion)
 					require.Equal(t, tc.want, indices)
 					require.True(t, *envelope.ExecutionOptimistic)
 					require.True(t, *envelope.Finalized)
@@ -190,7 +187,7 @@ func TestDataColumnSidecarsUndecodableColumnIsSkipped(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.NoError(t, afero.WriteFile(f.fs, looseColumnPath(f.slot, f.root, 0), []byte("corrupt"), 0o644))
-			_, indices := decodeDataColumnSidecars(t, requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), tc.query))
+			_, indices := decodeDataColumnSidecars(t, requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), tc.query), clparams.FuluVersion)
 			require.Equal(t, tc.want, indices)
 		})
 	}
@@ -206,7 +203,7 @@ func TestDataColumnSidecarsColumnRemovedDuringRequestIsSkipped(t *testing.T) {
 			storage.EXPECT().ReadColumnSidecarByColumnIndex(gomock.Any(), f.slot, f.root, int64(1)).Return(nil, os.ErrNotExist)
 			f.handler.columnStorage = storage
 
-			_, indices := decodeDataColumnSidecars(t, requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), query))
+			_, indices := decodeDataColumnSidecars(t, requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), query), clparams.FuluVersion)
 			require.Equal(t, []uint64{0}, indices)
 		})
 	}
