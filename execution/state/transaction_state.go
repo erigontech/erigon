@@ -3212,10 +3212,9 @@ type originSet struct {
 	slots    []originSlot
 }
 
-func (o *originSet) IsEmpty() bool { return len(o.accounts) == 0 && len(o.slots) == 0 }
-
 func (o *originSet) reset() {
 	clear(o.accounts)
+	clear(o.slots)
 	o.accounts = o.accounts[:0]
 	o.slots = o.slots[:0]
 	if cap(o.accounts) > maxPooledEntries {

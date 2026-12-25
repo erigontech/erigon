@@ -820,11 +820,17 @@ func seedStorageOrigin(s *TransactionState, addr accounts.Address, key accounts.
 	if r.source != StorageRead || r.version != UnknownVersion {
 		return
 	}
-	if cc, ok := s.ownCreateContract(addr); !(ok && cc) {
+	if cc, ok := s.ownCreateContract(addr); !(ok && cc) && !readAtOrigin(s, addr, key) {
 		s.recordStorageOrigin(addr, key, val) // origin write-set, published at flush (not a mid-read versionMap write)
 	}
 	r.hdr.Version = Version{TxIndex: originIndex}
 	r.version = Version{TxIndex: originIndex}
+}
+
+// readAtOrigin reports whether this tx already read the slot at its origin, so its origin is recorded.
+func readAtOrigin(s *TransactionState, addr accounts.Address, key accounts.StorageKey) bool {
+	tr, ok := s.reads.GetStorage(addr, key)
+	return ok && tr.Version.TxIndex == originIndex
 }
 
 // gateOriginAccount applies the in-block lifecycle gate to a committed-origin account:
