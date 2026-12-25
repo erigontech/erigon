@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func TestKzgCommitmentValidationErrorIsPermanent(t *testing.T) {
@@ -82,7 +83,7 @@ func TestOnBlockRecordsBlobMismatchAsFailedTransition(t *testing.T) {
 		recorded     bool
 	}{
 		{name: "commitment without blob transaction", recorded: true},
-		{name: "undecodable transaction", transactions: [][]byte{{0xff}}},
+		{name: "undecodable transaction", transactions: [][]byte{{types.BlobTxType}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			test := newOverlapTestStore(t, anchor, newReturningEngine(t, execution_client.PayloadStatusValidated, nil), false)
