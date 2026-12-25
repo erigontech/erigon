@@ -1040,6 +1040,14 @@ func (e *remoteRulesEngine) ready() (rules.Engine, error) {
 	return *engine, nil
 }
 
+func (e *remoteRulesEngine) mustReady() rules.Engine {
+	engine, err := e.ready()
+	if err != nil {
+		panic(err)
+	}
+	return engine
+}
+
 // init - reasoning behind init is that we would like to initialise the remote rules engine either post rpcdaemon
 // service startup or in a background goroutine, so that we do not depend on the liveness of other services when
 // starting up rpcdaemon and do not block startup (avoiding "cascade outage" scenario). In this case the DB dependency
@@ -1086,21 +1094,11 @@ func (e *remoteRulesEngine) Author(header *types.Header) (accounts.Address, erro
 }
 
 func (e *remoteRulesEngine) IsServiceTransaction(sender accounts.Address, syscall rules.SystemCall) bool {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.IsServiceTransaction(sender, syscall)
+	return e.mustReady().IsServiceTransaction(sender, syscall)
 }
 
 func (e *remoteRulesEngine) Type() chain.RulesName {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.Type()
+	return e.mustReady().Type()
 }
 
 func (e *remoteRulesEngine) CalculateRewards(config *chain.Config, header *types.Header, uncles []*types.Header, syscall rules.SystemCall) ([]rules.Reward, error) {
@@ -1130,21 +1128,11 @@ func (e *remoteRulesEngine) Initialize(config *chain.Config, chain rules.ChainHe
 }
 
 func (e *remoteRulesEngine) GetTransferFunc() evmtypes.TransferFunc {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.GetTransferFunc()
+	return e.mustReady().GetTransferFunc()
 }
 
 func (e *remoteRulesEngine) GetPostApplyMessageFunc() evmtypes.PostApplyMessageFunc {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.GetPostApplyMessageFunc()
+	return e.mustReady().GetPostApplyMessageFunc()
 }
 
 func (e *remoteRulesEngine) ValidateBlockPostExecution(chainConfig *chain.Config, header *types.Header,

@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/race"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -34,7 +35,7 @@ import (
 )
 
 func TestBodyRlpMatchesBodyEncoding(t *testing.T) {
-	txns := makeBodyRlpTransactions(t)
+	txns := MakeBodyRlpTransactions(t)
 	identityTxns := types.Transactions{txns[0], txns[120], txns[160], txns[180], txns[190], signTxns(t, 1)[0]}
 	uncles := []*types.Header{{Number: *uint256.NewInt(1), GasLimit: 1, Extra: []byte{1}}}
 	withdrawal := &types.Withdrawal{Index: 1, Validator: 2, Address: common.Address{3}, Amount: 4}
@@ -69,7 +70,7 @@ func TestBodyRlpMatchesBodyEncoding(t *testing.T) {
 }
 
 func TestBodyRlpAllocations(t *testing.T) {
-	txns := makeBodyRlpTransactions(t)
+	txns := MakeBodyRlpTransactions(t)
 	for _, tc := range bodyRlpBenchmarkCases {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := tc.fixture(t, &types.Body{Transactions: txns}, tc.wrapped)
@@ -91,7 +92,7 @@ func TestBodyRlpAllocations(t *testing.T) {
 
 func TestBodyRlpServesStoredTxnBytes(t *testing.T) {
 	var legacy bytes.Buffer
-	require.NoError(t, makeBodyRlpTransactions(t)[120].MarshalBinary(&legacy))
+	require.NoError(t, MakeBodyRlpTransactions(t)[120].MarshalBinary(&legacy))
 	fields, _, err := rlp.SplitList(legacy.Bytes())
 	require.NoError(t, err)
 	_, _, afterNonce, err := rlp.Split(fields)
@@ -127,4 +128,69 @@ func bodyRlpOfStoredTxns(t *testing.T, stored ...[]byte) (rlp.RawValue, error) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 	return NewBlockReader(db.(HasBlockFiles).DebugBlockFiles()).BodyRlp(t.Context(), tx, common.Hash{}, 1)
+}
+
+func MakeBodyRlpTransactions(t testing.TB) types.Transactions {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSignerForChainID(uint256.NewInt(1))
+	to := common.Address{1}
+	data := make([]byte, 128)
+	dynamicFee := func(nonce uint64) types.DynamicFeeTransaction {
+		return types.DynamicFeeTransaction{
+			CommonTx: types.CommonTx{Nonce: nonce, To: &to, GasLimit: 1_000_000, Data: data},
+			ChainID:  *uint256.NewInt(1),
+			TipCap:   *uint256.NewInt(1),
+			FeeCap:   *uint256.NewInt(2),
+		}
+	}
+	txns := make(types.Transactions, 0, 200)
+	nonce := uint64(0)
+	add := func(txn types.Transaction) {
+		txns = append(txns, types.MustSignNewTx(key, *signer, txn))
+		nonce++
+	}
+
+	for range 120 {
+		txn := dynamicFee(nonce)
+		add(&txn)
+	}
+	for range 40 {
+		add(types.NewTransaction(nonce, to, uint256.NewInt(1), 1_000_000, uint256.NewInt(1), data))
+	}
+	accessList := types.AccessList{
+		{Address: common.Address{2}, StorageKeys: []common.Hash{{3}, {4}}},
+		{Address: common.Address{5}, StorageKeys: []common.Hash{{6}, {7}}},
+	}
+	for range 20 {
+		txn := &types.AccessListTx{
+			LegacyTx: types.LegacyTx{
+				CommonTx: types.CommonTx{Nonce: nonce, To: &to, GasLimit: 1_000_000, Data: data},
+				GasPrice: *uint256.NewInt(1),
+			},
+			ChainID:    *uint256.NewInt(1),
+			AccessList: accessList,
+		}
+		add(txn)
+	}
+	for range 10 {
+		txn := &types.BlobTx{
+			DynamicFeeTransaction: dynamicFee(nonce),
+			MaxFeePerBlobGas:      *uint256.NewInt(3),
+			BlobVersionedHashes:   []common.Hash{{1}, {1, 2}},
+		}
+		add(txn)
+	}
+	for range 10 {
+		txn := &types.SetCodeTransaction{
+			DynamicFeeTransaction: dynamicFee(nonce),
+			Authorizations: []types.Authorization{
+				{ChainID: *uint256.NewInt(1), Address: common.Address{8}, Nonce: nonce},
+				{ChainID: *uint256.NewInt(1), Address: common.Address{9}, Nonce: nonce + 1},
+			},
+		}
+		add(txn)
+	}
+	return txns
 }

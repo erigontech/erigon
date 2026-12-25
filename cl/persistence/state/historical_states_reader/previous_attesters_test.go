@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
@@ -49,10 +50,15 @@ func TestReadPreviousMatchingAttesters(t *testing.T) {
 		r := root(slot)
 		blockRoots[string(base_encoding.Encode64ToBytes4(slot))] = r[:]
 	}
-	getter := mockGetValFn(map[string]map[string][]byte{
+	stored := mockGetValFn(map[string]map[string][]byte{
 		kv.BlockRoot:               blockRoots,
 		kv.ActiveValidatorIndicies: {string(base_encoding.Encode64ToBytes4(0)): encodedIndicies.Bytes()},
 	})
+	reads := map[string]int{}
+	getter := func(table string, key []byte) ([]byte, error) {
+		reads[table+string(key)]++
+		return stored(table, key)
+	}
 
 	attestation := func(slot uint64, targetRoot, headRoot common.Hash) *solid.Attestation {
 		return &solid.Attestation{
@@ -83,6 +89,7 @@ func TestReadPreviousMatchingAttesters(t *testing.T) {
 	reader := NewHistoricalStatesReader(cfg, blockReader, nil, genesis, nil, nil)
 	matching, delays, err := reader.ReadPreviousMatchingAttesters(nil, getter, 40, validators)
 	require.NoError(t, err)
+	require.Equal(t, 1, reads[kv.BlockRoot+string(base_encoding.Encode64ToBytes4(3))], "two attestations of one slot need one read of its root")
 
 	mix := genesis.GetRandaoMix(int(mixes - cfg.MinSeedLookahead - 1))
 	oracle := NewHistoricalStatesReader(cfg, blockReader, nil, genesis, nil, nil)
@@ -110,4 +117,8 @@ func TestReadPreviousMatchingAttesters(t *testing.T) {
 		require.Equal(t, wantFlags[i], matching.Get(i), "validator %d flags", i)
 	}
 	require.Equal(t, wantDelays, delays)
+
+	noIndices := mockGetValFn(map[string]map[string][]byte{kv.BlockRoot: blockRoots})
+	_, _, err = reader.ReadPreviousMatchingAttesters(nil, noIndices, 40, validators)
+	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 }

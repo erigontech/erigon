@@ -1330,7 +1330,7 @@ func (a *ApiHandler) produceBlock(
 			if options != nil && options.builderConfig != nil && a.builderClient != nil {
 				proposerPubkey, pubkeyErr := baseState.ValidatorPublicKey(int(proposerIndex))
 				if pubkeyErr == nil {
-					candidates = append(candidates, a.requestConfiguredBuilderBids(ctx, baseState, targetSlot, proposerPubkey, selfBid, options.builderConfig.Builders)...)
+					candidates = append(candidates, a.requestConfiguredBuilderBids(ctx, baseState, targetSlot, common.Bytes48(proposerPubkey), selfBid, options.builderConfig.Builders)...)
 				}
 			}
 			selected := selectGloasBid(localExecValue, candidates)
@@ -1806,7 +1806,7 @@ func (a *ApiHandler) getBuilderPayload(
 		return nil, nil, builderLookupError{err}
 	}
 	parentHash := baseState.LatestExecutionPayloadHeader().BlockHash
-	header, err := a.builderClient.GetHeader(ctx, int64(targetSlot), parentHash, pubKey)
+	header, err := a.builderClient.GetHeader(ctx, int64(targetSlot), parentHash, common.Bytes48(pubKey))
 	if err != nil {
 		return nil, nil, builderLookupError{err}
 	} else if header == nil {
@@ -2830,7 +2830,6 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 	// todo: broadcast_validation
 
 	signedBlindedBlock := cltypes.NewSignedBlindedBeaconBlock(a.beaconChainCfg, version)
-	signedBlindedBlock.Block.SetVersion(version)
 	limit, err := a.publishedBlockBodyLimit(version, true)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
@@ -2858,7 +2857,9 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 	if isJSON {
-		signedBlindedBlock.Block.SetVersion(version)
+		if err := signedBlindedBlock.Block.SetVersion(version); err != nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+		}
 	}
 	// submit and unblind the signedBlindedBlock
 	blockPayload, blobsBundle, executionRequests, err := a.builderClient.SubmitBlindedBlocks(r.Context(), signedBlindedBlock)

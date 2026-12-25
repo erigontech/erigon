@@ -28,7 +28,6 @@ import (
 	mrand "math/rand"
 	"net"
 	"net/netip"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -614,16 +613,9 @@ func (t *dialTask) needResolve() bool {
 }
 
 func (t *dialTask) resolveDNS(d *dialScheduler) {
-	lookup := func(ctx context.Context, network, host string) ([]netip.Addr, error) {
-		ips, err := d.lookupIP(ctx, network, host)
-		if err != nil || d.netRestrict == nil {
-			return ips, err
-		}
-		return slices.DeleteFunc(ips, func(ip netip.Addr) bool { return !d.netRestrict.ContainsAddr(ip.Unmap()) }), nil
-	}
-	resolved, err := t.dnsNode.ResolveHostname(d.ctx, lookup)
+	resolved, err := t.dnsNode.ResolveHostname(d.ctx, d.lookupIP, d.netRestrict)
 	if err != nil {
-		d.log.Warn("[p2p] DNS lookup of static node failed", "id", t.dnsNode.ID(), "err", err)
+		d.log.Warn("[p2p] Could not resolve static node", "id", t.dnsNode.ID(), "err", err)
 		return
 	}
 	t.destPtr.Store(resolved)
