@@ -185,11 +185,12 @@ func TestLightClientHeaderJSONFields(t *testing.T) {
 		for _, route := range []struct {
 			path    string
 			headers []string
+			list    bool
 		}{
-			{fmt.Sprintf("bootstrap/0x%x", root), []string{"header"}},
-			{"finality_update", []string{"attested_header", "finalized_header"}},
-			{"optimistic_update", []string{"attested_header"}},
-			{"updates?start_period=0&count=1", []string{"attested_header", "finalized_header"}},
+			{path: fmt.Sprintf("bootstrap/0x%x", root), headers: []string{"header"}},
+			{path: "finality_update", headers: []string{"attested_header", "finalized_header"}},
+			{path: "optimistic_update", headers: []string{"attested_header"}},
+			{path: "updates?start_period=0&count=1", headers: []string{"attested_header", "finalized_header"}, list: true},
 		} {
 			t.Run(c.version.String()+"/"+route.path, func(t *testing.T) {
 				rec := get(t, handler, "/eth/v1/beacon/light_client/"+route.path)
@@ -199,7 +200,7 @@ func TestLightClientHeaderJSONFields(t *testing.T) {
 					Data map[string]json.RawMessage `json:"data"`
 				}
 				var body response
-				if route.path == "updates?start_period=0&count=1" {
+				if route.list {
 					var list []response
 					require.NoError(t, json.NewDecoder(rec.Body).Decode(&list))
 					require.Len(t, list, 1)
