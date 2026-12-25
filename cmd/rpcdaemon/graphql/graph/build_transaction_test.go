@@ -30,15 +30,19 @@ import (
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 )
 
+func testHeaderAndBlock() (*types.Header, *model.Block) {
+	excessBlobGas := uint64(0)
+	header := &types.Header{Number: *uint256.NewInt(7), BaseFee: uint256.NewInt(50), ExcessBlobGas: &excessBlobGas}
+	return header, &model.Block{Number: 7}
+}
+
 func TestBuildTransactionReadsMarshalledReceipt(t *testing.T) {
 	t.Parallel()
 
 	sender := common.HexToAddress("0xAbCdEf0123456789aBcDeF0123456789AbCdEf03")
 	to := common.HexToAddress("0xAbCdEf0123456789aBcDeF0123456789AbCdEf04")
 	contract := common.HexToAddress("0xAbCdEf0123456789aBcDeF0123456789AbCdEf05")
-	excessBlobGas := uint64(0)
-	header := &types.Header{Number: *uint256.NewInt(7), BaseFee: uint256.NewInt(50), ExcessBlobGas: &excessBlobGas}
-	block := &model.Block{Number: 7}
+	header, block := testHeaderAndBlock()
 
 	t.Run("blob", func(t *testing.T) {
 		t.Parallel()
@@ -135,8 +139,7 @@ func TestBuildTransactionSignature(t *testing.T) {
 	dynamicFeeTx := func(v uint64) *types.DynamicFeeTransaction {
 		return &types.DynamicFeeTransaction{CommonTx: commonTx(v), ChainID: *uint256.NewInt(1337)}
 	}
-	excessBlobGas := uint64(0)
-	header := &types.Header{Number: *uint256.NewInt(7), BaseFee: uint256.NewInt(50), ExcessBlobGas: &excessBlobGas}
+	header, block := testHeaderAndBlock()
 
 	for _, tt := range []struct {
 		name    string
@@ -156,7 +159,7 @@ func TestBuildTransactionSignature(t *testing.T) {
 			tt.txn.SetSender(accounts.InternAddress(common.Address{0x02}))
 			receipt := &types.Receipt{Type: tt.txn.Type(), BlockNumber: uint256.NewInt(7), TxHash: tt.txn.Hash()}
 
-			got := (&queryResolver{}).buildTransaction(&model.Block{Number: 7}, jsonrpc.NewGraphQLReceipt(receipt, tt.txn, chain.TestChainOsakaConfig, header))
+			got := (&queryResolver{}).buildTransaction(block, jsonrpc.NewGraphQLReceipt(receipt, tt.txn, chain.TestChainOsakaConfig, header))
 
 			require.Equal(t, tt.v, got.V)
 			require.Equal(t, tt.r, got.R)

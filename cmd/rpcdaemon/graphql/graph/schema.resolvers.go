@@ -238,13 +238,13 @@ func (r *queryResolver) Pending(ctx context.Context) (*model.Pending, error) {
 	}
 	transactions := make([]*model.Transaction, 0, len(txns))
 	for _, txn := range txns {
-		v, r, s := txn.RawSignatureValues()
+		v, sigR, s := txn.RawSignatureValues()
 		transactions = append(transactions, &model.Transaction{
 			Nonce: hexutil.EncodeUint64(txn.GetNonce()),
 			Gas:   txn.GetGasLimit(),
 			Hash:  txn.Hash().Hex(),
 			V:     v.Hex(),
-			R:     r.Hex(),
+			R:     sigR.Hex(),
 			S:     s.Hex(),
 		})
 	}

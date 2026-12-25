@@ -186,3 +186,15 @@ func TestGraphQLReceiptLogsHaveBlockTimestamp(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(data), `"blockTimestamp":"0x7"`)
 }
+
+func TestGraphQLReceiptMarshalsSignature(t *testing.T) {
+	t.Parallel()
+
+	txn := &types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21_000, V: *uint256.NewInt(27), R: *uint256.NewInt(0x0a), S: *uint256.NewInt(0x0b)}}
+	receipt := &types.Receipt{BlockNumber: uint256.NewInt(1)}
+
+	got := NewGraphQLReceipt(receipt, txn, &chain.Config{ChainID: uint256.NewInt(1)}, &types.Header{Number: *uint256.NewInt(1)})
+	data, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"v":"0x1b","r":"0xa","s":"0xb"`)
+}
