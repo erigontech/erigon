@@ -132,7 +132,7 @@ func (f *ForkChoiceStore) countableVote(cs *checkpointState, validatorIndex int)
 	if validatorIndex >= cs.validatorSetSize || validatorIndex >= len(cs.balances) {
 		return LatestMessage{}, 0, false
 	}
-	if !readFromBitset(cs.actives, validatorIndex) || readFromBitset(cs.slasheds, validatorIndex) ||
+	if !cs.isForkChoiceVoter(validatorIndex) || readFromBitset(cs.slasheds, validatorIndex) ||
 		f.isUnequivocating(uint64(validatorIndex)) {
 		return LatestMessage{}, 0, false
 	}

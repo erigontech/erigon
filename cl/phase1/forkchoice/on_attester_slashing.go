@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -28,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/pool"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -162,17 +164,40 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 	return pending, false, err
 }
 
-// processIzarAttesterSlashing validates against get_head_state without the fork-choice lock, because computing that
-// state can take seconds. Izar attestations carry no signature, so nothing is checked again under the lock.
+// processIzarAttesterSlashing validates against the justified checkpoint state without holding f.mu,
+// advancing pre-Izar checkpoints to IzarForkEpoch to check XMSS signatures.
 func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.AttesterSlashing, intersection []uint64, validateKnown, fromBlock bool) error {
 	var anySlashable bool
-	if err := f.syncedDataManager.ViewHeadStateForEpoch(f.beaconCfg.IzarForkEpoch, func(s *state.CachingBeaconState, _ common.Hash, _ uint64) error {
-		if err := validateIzarAttesterSlashing(s, slashing); err != nil {
+	check := func(s *state.CachingBeaconState) error {
+		if err := validateIzarAttesterSlashing(s, slashing, true); err != nil {
 			return err
 		}
 		var err error
 		anySlashable, err = anySlashableIndex(s, intersection)
 		return err
+	}
+	if f.forkGraph != nil {
+		cp := f.justifiedCheckpoint.Load().(solid.Checkpoint)
+		if f.beaconCfg.IzarForkEpoch != math.MaxUint64 && cp.Epoch < f.beaconCfg.IzarForkEpoch {
+			cp.Epoch = f.beaconCfg.IzarForkEpoch
+		}
+		s, err := f.GetOwnedStateAtBlockRoot(cp.Root, nil)
+		if err != nil {
+			return err
+		}
+		if s == nil {
+			return validateAttesterSlashingData(nil, slashing)
+		}
+		if targetSlot := f.computeStartSlotAtEpoch(cp.Epoch); s.Slot() < targetSlot {
+			if err := transition.DefaultMachine.ProcessSlots(s, targetSlot); err != nil {
+				return err
+			}
+		}
+		if err := check(s); err != nil {
+			return err
+		}
+	} else if err := f.syncedDataManager.ViewHeadStateForEpoch(f.beaconCfg.IzarForkEpoch, func(s *state.CachingBeaconState, _ common.Hash, _ uint64) error {
+		return check(s)
 	}); err != nil {
 		return err
 	}
@@ -201,7 +226,23 @@ func (f *ForkChoiceStore) verifyAndProcessSlashingLocked(s *state.CachingBeaconS
 		if !validateKnown && f.allAttesterSlashingIndicesSeen(intersection) {
 			return ErrIgnore
 		}
-		if err := validateIzarAttesterSlashing(s, slashing); err != nil {
+		if s == nil {
+			return validateAttesterSlashingData(nil, slashing)
+		}
+		if s.Version() < clparams.IzarVersion && f.beaconCfg.IzarForkEpoch != math.MaxUint64 {
+			if err := validateAttesterSlashingData(s, slashing); err != nil {
+				return err
+			}
+			upgraded, err := s.Copy()
+			if err != nil {
+				return err
+			}
+			if err := transition.DefaultMachine.ProcessSlots(upgraded, f.computeStartSlotAtEpoch(f.beaconCfg.IzarForkEpoch)); err != nil {
+				return err
+			}
+			s = upgraded
+		}
+		if err := validateIzarAttesterSlashing(s, slashing, !test); err != nil {
 			return err
 		}
 		return f.onProcessAttesterSlashing(s, slashing, intersection, fromBlock)
@@ -300,12 +341,21 @@ func validateAttesterSlashingData(s *state.CachingBeaconState, slashing *cltypes
 	return nil
 }
 
-// validateIzarAttesterSlashing is is_valid_indexed_attestation of Izar for both attestations: they carry no signature.
-func validateIzarAttesterSlashing(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing) error {
+func validateIzarAttesterSlashing(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, verifySignature bool) error {
 	if err := validateAttesterSlashingData(s, slashing); err != nil {
 		return err
 	}
 	for _, att := range [2]*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+		if verifySignature {
+			valid, err := state.IsValidIndexedAttestation(s, att)
+			if err != nil {
+				return err
+			}
+			if !valid {
+				return errors.New("invalid indexed attestation")
+			}
+			continue
+		}
 		indices := att.AttestingIndices
 		if err := state.ValidateIndexedAttestationIndices(s.BeaconConfig(), clparams.IzarVersion, indices); err != nil {
 			return err
