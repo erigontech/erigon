@@ -85,6 +85,7 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 
 	statedb := state.New(reader)
 
+	hashes := make(map[uint64]common.Hash)
 	getHash := func(n uint64) (common.Hash, error) {
 		blockNumber := header.Number.Uint64()
 		if n >= blockNumber {
@@ -93,6 +94,9 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 		if n == blockNumber-1 {
 			return header.ParentHash, nil
 		}
+		if hash, ok := hashes[n]; ok {
+			return hash, nil
+		}
 		child, err := headerReader.HeaderByNumber(ctx, dbtx, n+1)
 		if err != nil {
 			return common.Hash{}, err
@@ -100,6 +104,7 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 		if child == nil {
 			return common.Hash{}, fmt.Errorf("header %d not found", n+1)
 		}
+		hashes[n] = child.ParentHash
 		return child.ParentHash, nil
 	}
 
