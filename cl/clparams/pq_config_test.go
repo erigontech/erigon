@@ -141,7 +141,10 @@ func TestCustomConfigAttestingSetLimit(t *testing.T) {
 		{name: "core above the limit", config: izarAtGenesis + "CORE_SIZE: 16385\n", wantErr: "CORE_SIZE 16385 plus ORBIT_SIZE 1024 exceeds ATTESTING_SET_LIMIT 16384"},
 		{name: "orbit above the limit", config: izarAtGenesis + "ORBIT_SIZE: 16385\n", wantErr: "CORE_SIZE 7168 plus ORBIT_SIZE 16385 exceeds ATTESTING_SET_LIMIT 16384"},
 		{name: "sum wraps uint64", config: izarAtGenesis + "CORE_SIZE: 2\nORBIT_SIZE: 18446744073709551615\n", wantErr: "CORE_SIZE 2 plus ORBIT_SIZE 18446744073709551615 exceeds ATTESTING_SET_LIMIT 16384"},
-		{name: "izar unscheduled", config: allForksBeforeIzarAtGenesis + "CORE_SIZE: 16385\n"},
+		{name: "limit above int", config: izarAtGenesis + "ATTESTING_SET_LIMIT: 18446744073709551615\nCORE_SIZE: 9223372036854775808\n", wantErr: "ATTESTING_SET_LIMIT exceeds supported limit: 18446744073709551615 > 9223372036854775807"},
+		{name: "no epochs", config: izarAtGenesis + "ATTESTING_SET_EPOCHS: 0\n", wantErr: "ATTESTING_SET_EPOCHS is 0, only 3 is supported"},
+		{name: "minimal defaults", config: "PRESET_BASE: minimal\n" + izarAtGenesis},
+		{name: "izar unscheduled", config: allForksBeforeIzarAtGenesis + "CORE_SIZE: 16385\nATTESTING_SET_EPOCHS: 4\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := loadConfigString(t, test.config)
