@@ -131,6 +131,9 @@ run:
 				if gasLeft >= params.JumpdestGas {
 					gasLeft -= params.JumpdestGas
 					pc++
+					n := leadingJumpdests(callContext.Contract.Code[pc:], gasLeft/params.JumpdestGas)
+					gasLeft -= n * params.JumpdestGas
+					pc += n
 					continue run
 				}
 			case JUMP:
@@ -452,10 +455,23 @@ run:
 				case SIGNEXTEND:
 					if sLen >= 2 && gasLeft >= GasFastStep {
 						gasLeft -= GasFastStep
-						back, num := callContext.Stack.pop1Peek1()
-						callContext.gas, callContext.savedPC = gasLeft, pc
-						num.ExtendSign(num, back)
-						gasLeft, pc = callContext.gas, callContext.savedPC
+						back, x := callContext.Stack.pop1Peek1()
+
+						if back.LtUint64(31) {
+							word, shift := back[0]>>3, (back[0]&7)<<3
+							w := x[word&3]
+							sext := uint64(int64(int8(w>>shift))) << shift
+							x[word&3] = sext | w&^(math.MaxUint64<<shift)
+							fill := uint64(int64(sext) >> 63)
+							switch word {
+							case 0:
+								x[1], x[2], x[3] = fill, fill, fill
+							case 1:
+								x[2], x[3] = fill, fill
+							case 2:
+								x[3] = fill
+							}
+						}
 						pc++
 						continue run
 					}
@@ -525,11 +541,19 @@ run:
 					if jt[SHL].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						shift, value := callContext.Stack.pop1Peek1()
-						if shift.LtUint64(256) {
+						switch {
+						case shift.LtUint64(64):
+
+							n := shift[0] & 63
+							value[3] = value[3]<<n | value[2]>>1>>(63-n)
+							value[2] = value[2]<<n | value[1]>>1>>(63-n)
+							value[1] = value[1]<<n | value[0]>>1>>(63-n)
+							value[0] <<= n
+						case shift.LtUint64(256):
 							callContext.gas, callContext.savedPC = gasLeft, pc
 							value.Lsh(value, uint(shift.Uint64()))
 							gasLeft, pc = callContext.gas, callContext.savedPC
-						} else {
+						default:
 							value.Clear()
 						}
 						pc++
@@ -539,11 +563,19 @@ run:
 					if jt[SHR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						shift, value := callContext.Stack.pop1Peek1()
-						if shift.LtUint64(256) {
+						switch {
+						case shift.LtUint64(64):
+
+							n := shift[0] & 63
+							value[0] = value[0]>>n | value[1]<<1<<(63-n)
+							value[1] = value[1]>>n | value[2]<<1<<(63-n)
+							value[2] = value[2]>>n | value[3]<<1<<(63-n)
+							value[3] >>= n
+						case shift.LtUint64(256):
 							callContext.gas, callContext.savedPC = gasLeft, pc
 							value.Rsh(value, uint(shift.Uint64()))
 							gasLeft, pc = callContext.gas, callContext.savedPC
-						} else {
+						default:
 							value.Clear()
 						}
 						pc++

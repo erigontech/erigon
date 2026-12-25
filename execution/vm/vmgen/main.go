@@ -265,7 +265,7 @@ func inlineBody(srcs map[string][]byte, o fastOp) string {
 }
 
 // outOfLine are the funcs run's inlined bodies call that Go does not inline.
-var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Copy", "addressWord", "Slt", "Sgt", "Byte", "Lsh", "Rsh", "SRsh", "SetFromData", "ExtendSign"}
+var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Copy", "addressWord", "Slt", "Sgt", "Byte", "Lsh", "Rsh", "SRsh", "SetFromData"}
 
 // saveAroundCalls stores gasLeft and pc in callContext before each statement of body
 // that calls an outOfLine func, and loads them back after it. Neither is then live
@@ -273,13 +273,9 @@ var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Cop
 func saveAroundCalls(body *ast.BlockStmt) {
 	save := mustStmt("callContext.gas, callContext.savedPC = gasLeft, pc")
 	load := mustStmt("gasLeft, pc = callContext.gas, callContext.savedPC")
-	ast.Inspect(body, func(n ast.Node) bool {
-		block, ok := n.(*ast.BlockStmt)
-		if !ok {
-			return true
-		}
+	withSaves := func(stmts []ast.Stmt) []ast.Stmt {
 		var list []ast.Stmt
-		for _, s := range block.List {
+		for _, s := range stmts {
 			switch st := s.(type) {
 			case *ast.ExprStmt, *ast.AssignStmt:
 				if callsOutOfLine(s) {
@@ -295,7 +291,15 @@ func saveAroundCalls(body *ast.BlockStmt) {
 			}
 			list = append(list, s)
 		}
-		block.List = list
+		return list
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch b := n.(type) {
+		case *ast.BlockStmt:
+			b.List = withSaves(b.List)
+		case *ast.CaseClause:
+			b.Body = withSaves(b.Body)
+		}
 		return true
 	})
 }
@@ -386,6 +390,8 @@ func inlineReturns(body string, o fastOp) string {
 			step = "res, err = " + res + ", " + err + "\nbreak run"
 		case res != "nil":
 			log.Fatalf("%s: a successful return with data cannot stay in the loop", o.name)
+		case next == "pc" && o.name == "JUMPDEST":
+			step = "pc++\nn := leadingJumpdests(callContext.Contract.Code[pc:], gasLeft/params.JumpdestGas)\ngasLeft -= n * params.JumpdestGas\npc += n\ncontinue run"
 		case next == "pc":
 			step = "pc++\ncontinue run"
 		case o.jump:
