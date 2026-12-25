@@ -116,10 +116,12 @@ func (p *TxPool) splitRestoredTxns(txns TxnSlots) (ordinary, frames TxnSlots) {
 }
 
 // restoreFramesLocked queues rows that fail local admission checks for deletion
-// on the next flush. Frames that pass stay indexed and unselectable while awaiting
-// simulation, even if the backend is unavailable. Payer funds are reserved only
-// after successful validation. The caller holds the pool lock.
-func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*metaTxn) {
+// on the next flush. A stored row whose check could not read state is kept: the
+// failure says nothing about the row. Frames that pass stay indexed and
+// unselectable while awaiting simulation, even if the backend is unavailable.
+// Payer funds are reserved only after successful validation. The caller holds
+// the pool lock.
+func (p *TxPool) restoreFramesLocked(view kvcache.CacheView, blockNum uint64, txns TxnSlots, fromDB bool) (parked []*metaTxn) {
 	var announcements Announcements
 	cells := make(blobCells)
 	for i, txn := range txns.Txns {
@@ -138,14 +140,19 @@ func (p *TxPool) restoreFramesLocked(blockNum uint64, txns TxnSlots) (parked []*
 		if reason == txpoolcfg.Success {
 			txn.frameValidation = nil
 			mt := newMetaTxn(txn, isLocal, blockNum)
-			if reason = p.addLocked(mt, &announcements, cells); reason == txpoolcfg.NotSet {
+			if reason = p.addLocked(view, mt, &announcements, cells); reason == txpoolcfg.NotSet {
 				p.senderLastActivity[txn.SenderID] = blockNum
 				p.frameAccountsToRefresh[sender] = struct{}{}
 				parked = append(parked, mt)
 				continue
 			}
 		}
-		p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}, false, 0))
+		if !fromDB || reason != txpoolcfg.ErrGetSenderInfo {
+			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: txn.IDHash, SenderID: txn.SenderID}, false, 0))
+		} else {
+			p.forgetUnusedSenders([]uint64{txn.SenderID})
+			p.discardReasonsLRU.Add(string(txn.IDHash[:]), reason)
+		}
 	}
 	return parked
 }
@@ -535,11 +542,12 @@ func (p *TxPool) enforceTotalCapacity(pendingBaseFee uint64) {
 		}
 	}
 	fee := *uint256.NewInt(pendingBaseFee)
-	sort.Slice(parked, func(i, j int) bool { return parked[i].worse(parked[j], fee) })
+	horizon := p.pending.worst.expiryHorizon
+	sort.Slice(parked, func(i, j int) bool { return parked[i].worse(parked[j], fee, horizon) })
 	for excess > 0 && len(parked) > 0 {
 		worst := parked[0]
 		for _, candidate := range []*metaTxn{p.pending.Worst(), p.baseFee.Worst(), p.queued.Worst()} {
-			if candidate != nil && candidate.worse(worst, fee) {
+			if candidate != nil && candidate.worse(worst, fee, horizon) {
 				worst = candidate
 			}
 		}

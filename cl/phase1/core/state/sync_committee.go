@@ -60,7 +60,7 @@ func (b *CachingBeaconState) CurrentSyncCommitteeIndices() ([]uint64, error) {
 	indices := make([]uint64, committee.CommitteeSize())
 	for i := range indices {
 		key := committee.PublicKeyAt(i)
-		index, ok := b.ValidatorIndexByPubkey(key)
+		index, ok := b.ValidatorIndexByPubkey(key[:])
 		if !ok {
 			return nil, fmt.Errorf("validator public key does not exist in state: %x", key)
 		}

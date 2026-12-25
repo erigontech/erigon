@@ -116,7 +116,7 @@ func TestFeeHistoryTruncatesBlobArrays(t *testing.T) {
 	require.NoError(t, err)
 
 	// Range is 6..10 with block 8 missing, so blocks 6 and 7 are returned.
-	require.Equal(t, uint64(6), oldest.Uint64())
+	require.Equal(t, uint64(6), oldest)
 	require.Len(t, gasUsedRatio, 2)
 	require.Len(t, baseFee, len(gasUsedRatio)+1)
 	require.Len(t, blobGasUsedRatio, len(gasUsedRatio))
