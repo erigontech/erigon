@@ -313,13 +313,23 @@ func (h *handler) answerBuffered(cp *callProc, msg *jsonrpcMessage) {
 		out = spooled
 	}
 	stream := jsonstream.GetSink(out)
-	defer jsonstream.Put(stream)
+	defer func() {
+		if stream != nil {
+			jsonstream.Put(stream)
+		}
+	}()
 
 	h.answerInto(cp, msg, stream)
 	if msg.isNotification() {
 		return
 	}
-	if err := h.conn.WriteJSON(cp.ctx, spooled.answer(stream)); err != nil {
+	resp := spooled.answer(stream)
+	if resp == any(spooled) {
+		// The spool holds all of it, so the buffer does not wait for the client to read.
+		jsonstream.Put(stream)
+		stream = nil
+	}
+	if err := h.conn.WriteJSON(cp.ctx, resp); err != nil {
 		h.log().Debug("Failed to write RPC response", "err", err)
 	}
 }

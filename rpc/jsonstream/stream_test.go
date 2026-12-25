@@ -1484,8 +1484,8 @@ func TestGetSinkHandsOverAtThreshold(t *testing.T) {
 }
 
 // A sink's buffer stays within what the pool keeps, whatever the sizes of the values below
-// FlushThreshold, so the stream goes back to the pool; and each piece it hands over is at least the
-// threshold.
+// FlushThreshold, so the stream goes back to the pool; it grows to that size once; and each piece it
+// hands over is at least the threshold.
 func TestGetSinkBufferStaysPooled(t *testing.T) {
 	const total = 6 * maxPooledBufferSize
 	for _, sizes := range [][]int{{1}, {1000}, {60 << 10}, {120 << 10}, {FlushThreshold - 3}, {1000, 200 << 10}, {FlushThreshold - 3, 7}} {
@@ -1501,6 +1501,7 @@ func TestGetSinkBufferStaysPooled(t *testing.T) {
 				values[i] = strings.Repeat("z", n)
 			}
 			largest := 0
+			var pooled *byte
 			sink.WriteArrayStart()
 			for written, i := 0, 0; written < total; i++ {
 				v := values[0]
@@ -1511,7 +1512,14 @@ func TestGetSinkBufferStaysPooled(t *testing.T) {
 				sink.WriteString(v)
 				written += len(v)
 				largest = max(largest, cap(sink.Buffer()))
+				if buf := sink.Buffer(); cap(buf) == maxPooledBufferSize {
+					if pooled == nil {
+						pooled = &buf[:1][0]
+					}
+					require.Same(t, pooled, &buf[:1][0]) // grown to the pooled size once, then kept
+				}
 			}
+			require.NotNil(t, pooled)
 			require.LessOrEqual(t, largest, maxPooledBufferSize)
 			require.NotEmpty(t, pieces)
 			for _, n := range pieces {

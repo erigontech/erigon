@@ -635,9 +635,9 @@ func TestServerSpoolCopiesInLargePieces(t *testing.T) {
 	require.LessOrEqual(t, r.writes.Load()-writes, int64(2*(len(msg)/jsonstream.FlushThreshold+1)+1))
 }
 
-// A result that reaches the stream in one piece asks for a file with a full piece, not with the few
-// bytes before it, so without room for that it gets no file.
-func TestServerSpoolOnePieceAsksWithFullPiece(t *testing.T) {
+// A result that reaches the stream in one piece asks for a file with the few bytes before it, and
+// gets none without room for a full buffer.
+func TestServerSpoolOnePieceNeedsRoomForFullBuffer(t *testing.T) {
 	r := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), limit: 1 << 10})
 	c := r.dial(t, "ws")
 	counts := spoolCounts()
@@ -1061,10 +1061,11 @@ func TestServerSpoolStress(t *testing.T) {
 	}
 	grown := peak.Load() - min(base, peak.Load())
 	t.Logf("peak heap growth %.1f MiB", float64(grown)/(1<<20))
-	// Measured 7-18 MiB with the spool and 160-193 MiB with answers built in memory. The race detector's
-	// own memory makes the peak say little, so it is not held to the bound.
+	// Measured 11-22 MiB with the spool, 50-90 MiB when a spooled answer keeps its stream until it is
+	// written, and 160-193 MiB with answers built in memory. The race detector's own memory makes the
+	// peak say little, so it is not held to the bound.
 	if !race.Enabled {
-		require.Less(t, grown, uint64(96<<20))
+		require.Less(t, grown, uint64(32<<20))
 	}
 }
 

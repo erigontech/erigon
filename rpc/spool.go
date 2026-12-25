@@ -37,7 +37,7 @@ import (
 // reclaimed while under writeback, so by default it also stays within a sixty-fourth of the memory: the
 // pages come on top of a heap that may already sit at GOMEMLIMIT. A value that does not parse stops
 // the node at start, as every dbg.EnvDataSize setting does. It is read where a server gets its spool dir,
-// so only a process that serves answers from a spool reads it.
+// not when the package loads.
 func spoolLimit() int64 {
 	return int64(dbg.EnvDataSize("RPC_SPOOL_LIMIT", min(1*datasize.GB, datasize.ByteSize(estimate.TotalMemory()/64))))
 }
