@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"math/big"
 	"slices"
 	"testing"
 
@@ -225,6 +226,29 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 				require.Zero(t, pre[sender].Nonce)
 			})
 		}
+		t.Run("contract frames after the keyed account is read", func(t *testing.T) {
+			ts := keyedState(t)
+			withStorage, withoutStorage := common.HexToAddress("0x7000"), common.HexToAddress("0x8000")
+			slot := accounts.InternKey(common.BigToHash(common.Big1))
+			codes := map[common.Address][]byte{
+				withStorage:    program.New().Sstore(1, 42).Bytes(),
+				withoutStorage: {byte(vm.PUSH0), byte(vm.STOP)},
+			}
+			body := slices.Clone(frames)
+			for _, addr := range []common.Address{withStorage, withoutStorage} {
+				require.NoError(t, ts.SetCode(accounts.InternAddress(addr), codes[addr], tracing.CodeChangeUnspecified))
+				body = append(body, types.Frame{Mode: types.FrameSender, Target: &addr, Limits: mdgas.MdGas{Execution: 50_000, State: params.StateGasPerStorageSet}})
+			}
+			require.NoError(t, ts.SetState(accounts.InternAddress(withStorage), slot, *uint256.NewInt(7)))
+			tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: body}
+			var pre prestateTrace
+			require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), false), &pre))
+			require.Equal(t, storage(oldVerifier, oldKey), pre[sender].Storage)
+			require.Equal(t, map[common.Hash]common.Hash{slot.Value(): common.BigToHash(big.NewInt(7))}, pre[accounts.InternAddress(withStorage)].Storage)
+			for addr, code := range codes {
+				require.Equal(t, code, common.FromHex(pre[accounts.InternAddress(addr)].Code))
+			}
+		})
 	})
 
 	t.Run("written by set-key", func(t *testing.T) {
