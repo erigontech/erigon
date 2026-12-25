@@ -30,6 +30,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
@@ -40,7 +41,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/mvcc"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -229,7 +229,7 @@ type CaplinStateSnapshots struct {
 	snapshotTypes SnapshotTypes
 	tmpdir        string
 	typeEnums     map[string]snaptype.Enum
-	indexFailed   map[*DirtySegment]bool
+	indexFailed   map[string]time.Time
 }
 
 type KeyValueGetter func(numId uint64) ([]byte, []byte, error)
@@ -277,7 +277,6 @@ func NewCaplinStateSnapshots(cfg ethconfig.BlocksFreezing, dirs datadir.Dirs, sn
 		snapshotTypes:   snapshotTypes,
 		tmpdir:          dirs.Tmp,
 		typeEnums:       typeEnums,
-		indexFailed:     map[*DirtySegment]bool{},
 	}
 	sn.keepUnindexedlyCovered = true
 	for _, typ := range types {
@@ -523,7 +522,7 @@ var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 // errMissingPQRegistrationsRow marks an empty row at a slot that requires a full row.
 var errMissingPQRegistrationsRow = errors.New("missing full row")
 
-func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool, beforeWrite func(segName string) error) error {
+func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool, beforeWrite func(segName string)) error {
 	tmpDir, snapDir := dirs.Tmp, dirs.SnapCaplin
 
 	segName, err := caplinStateFileName(snapName, fromSlot, toSlot)
@@ -576,8 +575,8 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 	if sn.Count() != int(blocksPerFile) {
 		return fmt.Errorf("expected %d blocks, got %d", blocksPerFile, sn.Count())
 	}
-	if err := beforeWrite(segName); err != nil {
-		return err
+	if beforeWrite != nil {
+		beforeWrite(segName)
 	}
 	if err := sn.Compress(); err != nil {
 		return err
@@ -676,15 +675,21 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 	return jobs
 }
 
+const failedIndexRetryInterval = time.Hour
+
 func (s *CaplinStateSnapshots) indexSegmentsForDump(ctx context.Context, lvl log.Lvl, logger log.Logger) error {
 	var unindexed []*DirtySegment
+	failed := s.indexFailed
+	s.indexFailed = map[string]time.Time{}
 	for _, typ := range s.Types() {
 		s.WalkDirtySegments(typ.Enum(), func(segment *DirtySegment) bool {
 			switch {
 			case segment.IsIndexed():
 			case hasWrongWordCount(segment):
 				logger.Warn("[Caplin] state segment has a wrong word count, not indexing it", "file", segment.FileName(), "words", segment.Count(), "want", segment.to-segment.from)
-			case !s.indexFailed[segment]:
+			case time.Since(failed[segment.FileName()]) < failedIndexRetryInterval:
+				s.indexFailed[segment.FileName()] = failed[segment.FileName()]
+			default:
 				unindexed = append(unindexed, segment)
 			}
 			return true
@@ -701,7 +706,7 @@ func (s *CaplinStateSnapshots) indexSegmentsForDump(ctx context.Context, lvl log
 			return ctx.Err()
 		}
 		if err != nil {
-			s.indexFailed[segment] = true
+			s.indexFailed[segment.FileName()] = time.Now()
 			logger.Warn("[Caplin] state index build failed, keeping the file and dumping the other ranges", "file", segment.FileName(), "err", err)
 		}
 	}
@@ -749,21 +754,15 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 		}
 		getter = replayPQRegistrationsRows(replay, getter, rows, job.to)
 	}
-	var view *CaplinStateView
 	if job.name == kv.ValidatorEffectiveBalance {
-		view = s.View()
+		view := s.View()
 		defer view.Close()
 		getter = s.requireEffectiveBalanceRows(view, getter)
 	}
-	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name], func(segName string) error {
-		s.dirtyLock.RLock()
-		_, open := FindOpenSegment(s.dirty[s.typeEnums[job.name]], segName)
-		s.dirtyLock.RUnlock()
-		if !open {
-			return nil
-		}
-		view.Close()
-		return s.retireFiles(mvcc.RetireReasonWasDeletedFromDisk, segName)
+	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name], func(segName string) {
+		s.dirtyLock.Lock()
+		defer s.dirtyLock.Unlock()
+		s.delete(segName).close()
 	})
 }
 

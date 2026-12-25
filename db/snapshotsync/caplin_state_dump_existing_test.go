@@ -20,12 +20,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -173,11 +175,12 @@ func TestDumpCaplinStateReplacesAShortSegmentWhileAViewIsOpen(t *testing.T) {
 	require.NoError(t, s.BuildMissingIndices(ctx, logger))
 	writeCaplinStateSegment(t, filepath.Join(dirs.SnapCaplin, shortName), 500)
 	require.NoError(t, s.OpenFolder())
+	short, ok := FindOpenSegment(s.dirty[s.typeEnums[table]], shortName)
+	require.True(t, ok)
 
 	view := s.View()
 	defer view.Close()
-	dump := func() error { return s.DumpCaplinState(ctx, 2000, 1000, 0, dirs, 1, log.LvlDebug, logger) }
-	dumpErr := dump()
+	require.NoError(t, s.DumpCaplinState(ctx, 2000, 1000, 0, dirs, 1, log.LvlDebug, logger))
 
 	old, ok := view.VisibleSegment(500, table)
 	require.True(t, ok)
@@ -186,14 +189,8 @@ func TestDumpCaplinStateReplacesAShortSegmentWhileAViewIsOpen(t *testing.T) {
 	require.Equal(t, "old500", string(word))
 	_, ok = view.VisibleSegment(1500, table)
 	require.False(t, ok)
-	require.Equal(t, 1, openSegmentCount(s, table, shortName))
+	require.Nil(t, short.Decompressor)
 
-	if dumpErr != nil && runtime.GOOS == "windows" {
-		view.Close()
-		require.NoError(t, s.OpenFolder())
-		dumpErr = dump()
-	}
-	require.NoError(t, dumpErr)
 	require.NoError(t, s.OpenFolder())
 	view.Close()
 
@@ -225,29 +222,63 @@ func TestDumpCaplinStatePublishesNoFileSetForANewFile(t *testing.T) {
 	require.Equal(t, generation, s.visible.Load().generation)
 }
 
-func TestDumpCaplinStateTriesAFailedIndexBuildOnce(t *testing.T) {
+func newStateWithFailingIndexBuilds(t *testing.T, failures int32) (*CaplinStateSnapshots, string, *atomic.Int32, func()) {
+	t.Helper()
 	ctx, logger := t.Context(), log.New()
 	dirs := datadir.New(t.TempDir())
 	segName, err := caplinStateFileName(kv.BalancesDump, 0, 1000)
 	require.NoError(t, err)
-	writeCaplinStateSegment(t, filepath.Join(dirs.SnapCaplin, segName), 1000)
+	segPath := filepath.Join(dirs.SnapCaplin, segName)
+	writeCaplinStateSegment(t, segPath, 1000)
 
 	row := func(uint64) ([]byte, []byte, error) { return nil, []byte("row"), nil }
 	types := SnapshotTypes{KeyValueGetters: map[string]KeyValueGetter{kv.BalancesDump: row}}
 	s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, types, logger)
 	t.Cleanup(s.Close)
-	var builds atomic.Int32
-	s.SetIndexBuilder(snaptype.BalancesDump, snaptype.IndexBuilderFunc(func(context.Context, snaptype.FileInfo, uint32, *chain.Config, string, *background.Progress, log.Lvl, log.Logger) error {
-		builds.Add(1)
-		return errors.New("cannot index")
+	builds := &atomic.Int32{}
+	s.SetIndexBuilder(snaptype.BalancesDump, snaptype.IndexBuilderFunc(func(ctx context.Context, info snaptype.FileInfo, salt uint32, cfg *chain.Config, tmpDir string, p *background.Progress, lvl log.Lvl, logger log.Logger) error {
+		if builds.Add(1) <= failures {
+			return errors.New("cannot index")
+		}
+		return simpleIdx(ctx, info, salt, cfg, tmpDir, p, lvl, logger)
 	}))
 	require.NoError(t, s.OpenFolder())
-
-	for range 3 {
+	return s, segPath, builds, func() {
 		require.NoError(t, s.DumpCaplinState(ctx, 1000, 1000, 0, dirs, 1, log.LvlDebug, logger))
 		require.NoError(t, s.OpenFolder())
 	}
+}
+
+func TestDumpCaplinStateTriesAFailedIndexBuildOnce(t *testing.T) {
+	_, _, builds, dump := newStateWithFailingIndexBuilds(t, math.MaxInt32)
+	for range 3 {
+		dump()
+	}
 	require.EqualValues(t, 1, builds.Load())
+}
+
+func TestDumpCaplinStateRetriesAFailedIndexBuildAfterAnHour(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _, builds, dump := newStateWithFailingIndexBuilds(t, 1)
+		dump()
+		require.Zero(t, s.ContiguousCoverageEnd(kv.BalancesDump))
+
+		time.Sleep(time.Hour)
+		dump()
+		require.EqualValues(t, 2, builds.Load())
+		require.Equal(t, uint64(1000), s.ContiguousCoverageEnd(kv.BalancesDump))
+	})
+}
+
+func TestDumpCaplinStateForgetsAFailedIndexBuildOfARemovedFile(t *testing.T) {
+	s, segPath, _, dump := newStateWithFailingIndexBuilds(t, math.MaxInt32)
+	dump()
+	require.Len(t, s.indexFailed, 1)
+
+	require.NoError(t, s.OpenList(nil, false))
+	require.NoError(t, dir2.RemoveFile(segPath))
+	dump()
+	require.Empty(t, s.indexFailed)
 }
 
 func TestDumpCaplinStateKeepsSegmentWithoutIndex(t *testing.T) {
