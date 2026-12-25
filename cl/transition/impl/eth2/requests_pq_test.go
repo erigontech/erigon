@@ -212,6 +212,7 @@ func TestProcessConsolidationRequestPQ(t *testing.T) {
 			updated := target.Clone()
 			updated.SetMaxEffectiveBalance(tc.targetMaxEB)
 			s.ValidatorSet().Set(int(targetIndex), updated)
+			require.NoError(t, state.InitializeAttestingSets(s))
 
 			applyPQRequests(t, s, func(r *cltypes.ExecutionRequests) {
 				r.Consolidations.Append(&solid.ConsolidationRequest{SourceAddress: tc.sourceAddress, SourcePubKey: tc.source, TargetPubKey: tc.target})

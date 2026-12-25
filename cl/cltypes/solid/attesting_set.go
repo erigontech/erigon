@@ -82,6 +82,13 @@ func (a *AttestingSetIndices) Values() []uint64 {
 	return a.indices
 }
 
+func (a *AttestingSetIndices) Contains(value uint64) bool {
+	if a == nil {
+		return false
+	}
+	return slices.Contains(a.indices, value)
+}
+
 func (a *AttestingSetIndices) Clear() {
 	a.indices = a.indices[:0]
 }

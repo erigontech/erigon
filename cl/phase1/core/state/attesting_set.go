@@ -24,6 +24,7 @@ import (
 	"slices"
 
 	"github.com/erigontech/erigon/cl/abstract"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/common"
@@ -91,6 +92,68 @@ func GetTotalActiveStake(s abstract.BeaconState) uint64 {
 		return true
 	})
 	return max(total, cfg.EffectiveBalanceIncrement)
+}
+
+func GetTotalCoreBalance(s abstract.BeaconState) (uint64, error) {
+	set, err := GetAttestingSet(s, Epoch(s))
+	if err != nil {
+		return 0, err
+	}
+	var total uint64
+	for i := range set.Core.Length() {
+		eb, err := s.ValidatorEffectiveBalance(int(set.Core.Get(i)))
+		if err != nil {
+			return 0, err
+		}
+		total += eb
+	}
+	return max(total, s.BeaconConfig().EffectiveBalanceIncrement), nil
+}
+
+func GetCoreTargetBalance(s abstract.BeaconState, epoch uint64) (uint64, error) {
+	currentEpoch := Epoch(s)
+	previousEpoch := PreviousEpoch(s)
+	if epoch != currentEpoch && epoch != previousEpoch {
+		return 0, fmt.Errorf("epoch %d out of range [%d, %d]", epoch, previousEpoch, currentEpoch)
+	}
+	set, err := GetAttestingSet(s, epoch)
+	if err != nil {
+		return 0, err
+	}
+	cfg := s.BeaconConfig()
+	targetFlag := int(cfg.TimelyTargetFlagIndex)
+	participation := s.EpochParticipation(epoch == currentEpoch)
+	var total uint64
+	for i := range set.Core.Length() {
+		index := set.Core.Get(i)
+		v, err := s.ValidatorForValidatorIndex(int(index))
+		if err != nil {
+			return 0, err
+		}
+		if v.Slashed() {
+			continue
+		}
+		if cltypes.ParticipationFlags(participation.Get(int(index))).HasFlag(targetFlag) {
+			total += v.EffectiveBalance()
+		}
+	}
+	return max(total, cfg.EffectiveBalanceIncrement), nil
+}
+
+func GetAttesterBaseReward(s abstract.BeaconState, index, epoch uint64) (uint64, error) {
+	baseReward, err := s.BaseReward(index)
+	if err != nil {
+		return 0, err
+	}
+	set, err := GetAttestingSet(s, epoch)
+	if err != nil {
+		return 0, err
+	}
+	orbitLen := uint64(set.Orbit.Length())
+	if orbitLen == 0 || !set.Orbit.Contains(index) {
+		return baseReward, nil
+	}
+	return baseReward * set.OrbitCandidateCount / orbitLen, nil
 }
 
 func GetCoreEntryChurnLimit(s abstract.BeaconState) uint64 {

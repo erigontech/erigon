@@ -23,7 +23,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 )
@@ -263,4 +265,123 @@ func TestComputeCoreIndicesAndUpdateChurn(t *testing.T) {
 		require.Equal(t, []uint64{0}, core)
 		require.Equal(t, uint64(0), s.GetCoreEntryBalance())
 	})
+}
+
+func TestTotalBalanceHelpersAndCallersIzar(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	// Make attesting balance exceed MinPerEpochChurnLimitElectra * ChurnLimitQuotientGloas (128 * 2^17 ETH)
+	// while keeping significant active stake outside the attesting set.
+	const coreCount = 2100
+	const orbitCount = 100
+	const outsideCount = 200
+	const totalCount = coreCount + orbitCount + outsideCount
+	all := make([]uint64, totalCount)
+	for i := range all {
+		all[i] = 8192e9
+	}
+	all[1] = 4096e9
+	s := newIzarTestState(t, &cfg, 5, all)
+	for range totalCount {
+		s.AddPreviousEpochParticipationFlags(0)
+		s.AddCurrentEpochParticipationFlags(0)
+	}
+	targetFlag := cltypes.ParticipationFlags(0).Add(int(cfg.TimelyTargetFlagIndex))
+	s.SetEpochParticipationForValidatorIndex(true, 0, targetFlag)
+	s.SetEpochParticipationForValidatorIndex(true, 1, targetFlag)
+	require.NoError(t, s.SetValidatorSlashed(1, true))
+
+	coreIdx := make([]uint64, coreCount)
+	for i := range coreCount {
+		coreIdx[i] = uint64(i)
+	}
+	orbitIdx := make([]uint64, orbitCount)
+	for i := range orbitCount {
+		orbitIdx[i] = uint64(coreCount + i)
+	}
+	sets := solid.NewAttestingSets(int(cfg.AttestingSetEpochs), int(cfg.AttestingSetLimit))
+	sets.Set(5%3, solid.NewAttestingSet(
+		5,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), coreIdx...),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), orbitIdx...),
+		uint64(orbitCount+outsideCount),
+	))
+	s.SetAttestingSets(sets)
+
+	wantCore := uint64(coreCount-1)*8192e9 + 4096e9
+	wantAttesting := wantCore + uint64(orbitCount)*8192e9
+	wantStake := wantAttesting + uint64(outsideCount)*8192e9
+
+	require.Equal(t, wantAttesting, s.GetTotalActiveBalance())
+	require.Equal(t, wantStake, GetTotalActiveStake(s))
+
+	gotCore, err := GetTotalCoreBalance(s)
+	require.NoError(t, err)
+	require.Equal(t, wantCore, gotCore)
+
+	gotCoreTarget, err := GetCoreTargetBalance(s, 5)
+	require.NoError(t, err)
+	require.Equal(t, uint64(8192e9), gotCoreTarget)
+
+	// BaseRewardPerIncrement uses GetTotalActiveStake (including outside validators).
+	wantBRPI := cfg.EffectiveBalanceIncrement * cfg.BaseRewardFactor / utils.IntegerSquareRoot(wantStake)
+	require.Equal(t, wantBRPI, s.BaseRewardPerIncrement())
+	require.NotEqual(t, cfg.EffectiveBalanceIncrement*cfg.BaseRewardFactor/utils.IntegerSquareRoot(wantAttesting), s.BaseRewardPerIncrement())
+
+	// GetAttesterBaseReward scales orbit members only and handles empty orbit safely.
+	coreBR, err := GetAttesterBaseReward(s, 0, 5)
+	require.NoError(t, err)
+	wantCoreBR := (8192e9 / cfg.EffectiveBalanceIncrement) * wantBRPI
+	require.Equal(t, wantCoreBR, coreBR)
+
+	orbitBR, err := GetAttesterBaseReward(s, coreCount, 5)
+	require.NoError(t, err)
+	require.Equal(t, wantCoreBR*uint64(orbitCount+outsideCount)/uint64(orbitCount), orbitBR)
+
+	// Churn limits and builder quorum use GetTotalActiveBalance (core + orbit) and exceed floors.
+	wantBalanceChurn := wantAttesting / cfg.ChurnLimitQuotientGloas
+	wantBalanceChurn -= wantBalanceChurn % cfg.EffectiveBalanceIncrement
+	require.Greater(t, wantBalanceChurn, cfg.MinPerEpochChurnLimitElectra)
+	require.Equal(t, wantBalanceChurn, GetBalanceChurnLimit(s))
+	require.Equal(t, wantBalanceChurn, GetCoreEntryChurnLimit(s))
+	require.NotEqual(t, wantStake/cfg.ChurnLimitQuotientGloas-(wantStake/cfg.ChurnLimitQuotientGloas)%cfg.EffectiveBalanceIncrement, GetBalanceChurnLimit(s))
+	wantConsChurn := wantAttesting / cfg.ConsolidationChurnLimitQuotient
+	wantConsChurn -= wantConsChurn % cfg.EffectiveBalanceIncrement
+	require.Equal(t, wantConsChurn, GetConsolidationChurnLimit(s))
+	wantQuorum := (wantAttesting / cfg.SlotsPerEpoch) * clparams.BuilderPaymentThresholdNumerator / clparams.BuilderPaymentThresholdDenominator
+	require.Equal(t, wantQuorum, s.GetBuilderPaymentQuorumThreshold())
+
+	// Updating attesting sets invalidates the cached GetTotalActiveBalance.
+	sets.Set(5%3, solid.NewAttestingSet(
+		5,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 0),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit)),
+		0,
+	))
+	s.SetAttestingSets(sets)
+	require.Equal(t, uint64(8192e9), s.GetTotalActiveBalance())
+
+	emptyOrbitBR, err := GetAttesterBaseReward(s, 0, 5)
+	require.NoError(t, err)
+	require.Equal(t, wantCoreBR, emptyOrbitBR)
+}
+
+func TestEligibleValidatorsIndicesIzar(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	s := newIzarTestState(t, &cfg, 5, []uint64{32e9, 32e9, 32e9, 32e9, 32e9})
+	// 0: core, 1: orbit, 2: outside unslashed, 3: outside slashed (eligible), 4: outside slashed (withdrawable)
+	require.NoError(t, s.SetValidatorSlashed(3, true))
+	require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(3, 6))
+	require.NoError(t, s.SetValidatorSlashed(4, true))
+	require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(4, 5))
+
+	sets := solid.NewAttestingSets(int(cfg.AttestingSetEpochs), int(cfg.AttestingSetLimit))
+	sets.Set(4%3, solid.NewAttestingSet(
+		4,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 0),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 1),
+		2,
+	))
+	s.SetAttestingSets(sets)
+
+	require.Equal(t, []uint64{0, 1, 3}, EligibleValidatorsIndicies(s))
 }

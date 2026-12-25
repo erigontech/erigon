@@ -83,7 +83,29 @@ func (b *RewardsCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) error {
 		preState.PreviousEpochParticipation(),
 	)
 	weights := preState.BeaconConfig().ParticipationWeightsForVersion(preState.Version())
-	activeIncrements := preState.GetTotalActiveBalance() / preState.BeaconConfig().EffectiveBalanceIncrement
+	var activeIncrements uint64
+	if preState.Version() >= clparams.IzarVersion {
+		prevEpoch := state.PreviousEpoch(preState)
+		attestingIndices := preState.GetActiveValidatorsIndices(prevEpoch)
+		inAttesting := make(map[uint64]struct{}, len(attestingIndices))
+		for _, idx := range attestingIndices {
+			inAttesting[uint64(idx)] = struct{}{}
+		}
+		for flagIndex := range weights {
+			for idx := range validatorCount {
+				if _, ok := inAttesting[uint64(idx)]; !ok {
+					participation[flagIndex][idx] = false
+				}
+			}
+		}
+		prevBalance, err := state.GetTotalBalance(preState, attestingIndices)
+		if err != nil {
+			return err
+		}
+		activeIncrements = prevBalance / preState.BeaconConfig().EffectiveBalanceIncrement
+	} else {
+		activeIncrements = preState.GetTotalActiveBalance() / preState.BeaconConfig().EffectiveBalanceIncrement
+	}
 	if activeIncrements == 0 {
 		return errors.New("active balance has no effective balance increments")
 	}
@@ -286,6 +308,26 @@ func flagRewardDeltas(
 			}
 		} else if flagIndex != int(beaconState.BeaconConfig().TimelyHeadFlagIndex) {
 			deltas.penalties[validatorIndex] = baseReward * weight / beaconState.BeaconConfig().WeightDenominator
+		}
+	}
+	if beaconState.Version() >= clparams.IzarVersion {
+		set, err := state.GetAttestingSet(beaconState, state.PreviousEpoch(beaconState))
+		if err != nil {
+			return nil, err
+		}
+		orbitLen := uint64(set.Orbit.Length())
+		count := set.OrbitCandidateCount
+		for i := range set.Orbit.Length() {
+			index := set.Orbit.Get(i)
+			v, err := beaconState.ValidatorForValidatorIndex(int(index))
+			if err != nil {
+				return nil, err
+			}
+			if v.Slashed() {
+				continue
+			}
+			deltas.rewards[index] = deltas.rewards[index] * count / orbitLen
+			deltas.penalties[index] = deltas.penalties[index] * count / orbitLen
 		}
 	}
 	return deltas, nil

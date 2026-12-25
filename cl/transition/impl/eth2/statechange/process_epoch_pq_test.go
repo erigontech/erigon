@@ -319,3 +319,28 @@ func TestProcessEpochPQKeepsSyncCommittees(t *testing.T) {
 
 	require.Equal(t, before, *s.NextSyncCommittee())
 }
+
+func TestProcessSlashingsIzarUsesAttestingSetBalance(t *testing.T) {
+	s := pqEpochTestState(t, 4)
+	cfg := s.BeaconConfig()
+	epoch := cfg.EpochsPerSlashingsVector / 2
+	require.NoError(t, s.SetSlot(epoch*cfg.SlotsPerEpoch))
+	require.NoError(t, s.SetValidatorSlashed(0, true))
+	require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(0, epoch+cfg.EpochsPerSlashingsVector/2))
+	require.NoError(t, s.SetSlashingSegmentAt(0, 10_000_000_000))
+
+	// Attesting set contains only validators 0 and 1 (64 ETH), while total active stake is 128 ETH.
+	sets := solid.NewAttestingSets(int(cfg.AttestingSetEpochs), int(cfg.AttestingSetLimit))
+	sets.Set(int(epoch%cfg.AttestingSetEpochs), solid.NewAttestingSet(
+		epoch,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 0),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 1),
+		1,
+	))
+	s.SetAttestingSets(sets)
+
+	require.NoError(t, statechange.ProcessSlashings(s))
+
+	// total_balance = 64e9, adjusted = min(3 * 10e9, 64e9) = 30e9, penalty = (30e9 / 64) * 32 = 15e9.
+	requireValidatorBalance(t, s, 0, pqBalance-15_000_000_000)
+}

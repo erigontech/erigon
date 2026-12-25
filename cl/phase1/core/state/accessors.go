@@ -122,6 +122,20 @@ func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []ui
 		eligibleValidatorsShards[i] = make([]uint64, 0, shardSize)
 	}
 	previousEpoch := PreviousEpoch(b)
+	var attesting map[uint64]struct{}
+	if b.Version() >= clparams.IzarVersion {
+		set, err := GetAttestingSet(b, previousEpoch)
+		if err != nil {
+			return nil
+		}
+		attesting = make(map[uint64]struct{}, set.Core.Length()+set.Orbit.Length())
+		for i := range set.Core.Length() {
+			attesting[set.Core.Get(i)] = struct{}{}
+		}
+		for i := range set.Orbit.Length() {
+			attesting[set.Orbit.Get(i)] = struct{}{}
+		}
+	}
 	// Iterate over all validators and include the active ones that have flag_index enabled and are not slashed.
 	for i := range numThreads {
 		workerID := i
@@ -132,7 +146,15 @@ func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []ui
 				to = b.ValidatorLength()
 			}
 			for j, validator := range b.ValidatorSet().All(from, to) {
-				if validator.Active(previousEpoch) || (validator.Slashed() && previousEpoch+1 < validator.WithdrawableEpoch()) {
+				eligible := validator.Slashed() && previousEpoch+1 < validator.WithdrawableEpoch()
+				if !eligible {
+					if attesting != nil {
+						_, eligible = attesting[uint64(j)]
+					} else {
+						eligible = validator.Active(previousEpoch)
+					}
+				}
+				if eligible {
 					eligibleValidatorsShards[workerID] = append(eligibleValidatorsShards[workerID], uint64(j))
 				}
 			}

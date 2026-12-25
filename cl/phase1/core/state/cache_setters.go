@@ -16,7 +16,10 @@
 
 package state
 
-import "github.com/erigontech/erigon/cl/cltypes/solid"
+import (
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+)
 
 // Below are setters.
 
@@ -27,6 +30,7 @@ func (b *CachingBeaconState) SetSlot(slot uint64) error {
 	b.proposerIndex = nil
 	if slot%b.BeaconConfig().SlotsPerEpoch == 0 {
 		b.totalActiveBalanceCache = nil
+		b.totalActiveStakeCache = nil
 	}
 	return nil
 }
@@ -38,7 +42,15 @@ func (b *CachingBeaconState) AddValidator(validator solid.Validator, balance uin
 	b.publicKeyIndices.add(validator.PublicKey(), uint64(b.ValidatorLength())-1)
 	// change in validator set means cache purging
 	b.totalActiveBalanceCache = nil
+	b.totalActiveStakeCache = nil
 	return nil
+}
+
+func (b *CachingBeaconState) SetAttestingSets(sets *solid.AttestingSets) {
+	b.BeaconState.SetAttestingSets(sets)
+	if b.Version() >= clparams.IzarVersion {
+		b.totalActiveBalanceCache = nil
+	}
 }
 
 func (b *CachingBeaconState) AppendValidator(validator solid.Validator) {

@@ -29,8 +29,7 @@ import (
 )
 
 // weighJustificationAndFinalization checks justification and finality of epochs and adds records to the state as needed.
-func weighJustificationAndFinalization(s abstract.BeaconState, previousEpochTargetBalance, currentEpochTargetBalance uint64) error {
-	totalActiveBalance := s.GetTotalActiveBalance()
+func weighJustificationAndFinalization(s abstract.BeaconState, totalBalance, previousEpochTargetBalance, currentEpochTargetBalance uint64) error {
 	currentEpoch := state.Epoch(s)
 	previousEpoch := state.PreviousEpoch(s)
 	oldPreviousJustifiedCheckpoint := s.PreviousJustifiedCheckpoint()
@@ -43,7 +42,7 @@ func weighJustificationAndFinalization(s abstract.BeaconState, previousEpochTarg
 	// Turn off current justification bit
 	justificationBits[0] = false
 	// Update justified checkpoint if super majority is reached on previous epoch
-	if previousEpochTargetBalance*3 >= totalActiveBalance*2 {
+	if previousEpochTargetBalance*3 >= totalBalance*2 {
 		checkPointRoot, err := state.GetBlockRoot(s, previousEpoch)
 		if err != nil {
 			return err
@@ -52,7 +51,7 @@ func weighJustificationAndFinalization(s abstract.BeaconState, previousEpochTarg
 		s.SetCurrentJustifiedCheckpoint(solid.Checkpoint{Epoch: previousEpoch, Root: checkPointRoot})
 		justificationBits[1] = true
 	}
-	if currentEpochTargetBalance*3 >= totalActiveBalance*2 {
+	if currentEpochTargetBalance*3 >= totalBalance*2 {
 		checkPointRoot, err := state.GetBlockRoot(s, currentEpoch)
 		if err != nil {
 			return err
@@ -82,7 +81,7 @@ func weighJustificationAndFinalization(s abstract.BeaconState, previousEpochTarg
 // WarmTargetBalances caches the target balances of s, so the next pull-up on s does not scan the registry.
 // Phase0 states and the first two epochs are skipped: it returns 0, 0, nil and stores nothing.
 func WarmTargetBalances(s abstract.BeaconState) (previous, current uint64, err error) {
-	if s.Version() == clparams.Phase0Version || state.Epoch(s) <= s.BeaconConfig().GenesisEpoch+1 {
+	if s.Version() == clparams.Phase0Version || s.Version() >= clparams.IzarVersion || state.Epoch(s) <= s.BeaconConfig().GenesisEpoch+1 {
 		return 0, 0, nil
 	}
 	previous, current, err = computePreviousAndCurrentTargetBalancePostAltair(s, nil)
@@ -144,7 +143,23 @@ func ProcessJustificationBitsAndFinality(s abstract.BeaconState, unslashedPartic
 		}
 	}
 
-	return weighJustificationAndFinalization(s, previousTargetBalance, currentTargetBalance)
+	if s.Version() >= clparams.IzarVersion {
+		totalCoreBalance, err := state.GetTotalCoreBalance(s)
+		if err != nil {
+			return err
+		}
+		previousTargetBalance, err = state.GetCoreTargetBalance(s, state.PreviousEpoch(s))
+		if err != nil {
+			return err
+		}
+		currentTargetBalance, err = state.GetCoreTargetBalance(s, currentEpoch)
+		if err != nil {
+			return err
+		}
+		return weighJustificationAndFinalization(s, totalCoreBalance, previousTargetBalance, currentTargetBalance)
+	}
+
+	return weighJustificationAndFinalization(s, s.GetTotalActiveBalance(), previousTargetBalance, currentTargetBalance)
 }
 
 func computePreviousAndCurrentTargetBalancePostAltair(s abstract.BeaconState, unslashedParticipatingIndicies [][]bool) (previousTargetBalance, currentTargetBalance uint64, err error) {

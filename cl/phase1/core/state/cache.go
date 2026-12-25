@@ -56,6 +56,8 @@ type CachingBeaconState struct {
 
 	totalActiveBalanceCache     *uint64
 	totalActiveBalanceRootCache uint64
+	totalActiveStakeCache       *uint64
+	totalActiveStakeRootCache   uint64
 	proposerIndex               *uint64
 	previousStateRoot           common.Hash
 }
@@ -244,6 +246,14 @@ func (b *CachingBeaconState) _refreshActiveBalancesIfNeeded() {
 	if b.totalActiveBalanceCache != nil && *b.totalActiveBalanceCache != 0 {
 		return
 	}
+	if b.Version() >= clparams.IzarVersion {
+		total, err := GetTotalBalance(b, b.GetActiveValidatorsIndices(Epoch(b)))
+		if err != nil {
+			total = b.BeaconConfig().EffectiveBalanceIncrement
+		}
+		b.setTotalActiveBalance(total)
+		return
+	}
 	epoch := Epoch(b)
 	var total uint64
 	for _, validator := range b.ValidatorSet().All(0, b.ValidatorSet().Length()) {
@@ -254,10 +264,34 @@ func (b *CachingBeaconState) _refreshActiveBalancesIfNeeded() {
 	b.setTotalActiveBalance(total)
 }
 
+func (b *CachingBeaconState) _refreshActiveStakeIfNeeded() {
+	if b.Version() < clparams.IzarVersion {
+		b._refreshActiveBalancesIfNeeded()
+		return
+	}
+	if b.totalActiveStakeCache != nil && *b.totalActiveStakeCache != 0 {
+		return
+	}
+	total := GetTotalActiveStake(b)
+	b.totalActiveStakeCache = &total
+	b.totalActiveStakeRootCache = utils.IntegerSquareRoot(total)
+}
+
+func (b *CachingBeaconState) activeStakeRoot() uint64 {
+	if b.Version() >= clparams.IzarVersion {
+		b._refreshActiveStakeIfNeeded()
+		return b.totalActiveStakeRootCache
+	}
+	b._refreshActiveBalancesIfNeeded()
+	return b.totalActiveBalanceRootCache
+}
+
 func (b *CachingBeaconState) setTotalActiveBalance(total uint64) {
 	total = max(b.BeaconConfig().EffectiveBalanceIncrement, total)
 	b.totalActiveBalanceCache = &total
-	b.totalActiveBalanceRootCache = utils.IntegerSquareRoot(total)
+	if b.Version() < clparams.IzarVersion {
+		b.totalActiveBalanceRootCache = utils.IntegerSquareRoot(total)
+	}
 }
 
 func (b *CachingBeaconState) initCaches() error {
@@ -309,6 +343,8 @@ func (b *CachingBeaconState) rebuildPubkeyIndex() {
 }
 
 func (b *CachingBeaconState) reinitCaches(totalActiveBalance *uint64) error {
+	b.totalActiveStakeCache = nil
+	b.totalActiveStakeRootCache = 0
 	if totalActiveBalance == nil {
 		b.totalActiveBalanceCache = nil
 		b._refreshActiveBalancesIfNeeded()

@@ -75,7 +75,108 @@ func getFlagsTotalBalances(s abstract.BeaconState, flagsUnslashedIndiciesSet [][
 	return flagsTotalBalances, nil
 }
 
+func processRewardsAndPenaltiesIzar(s abstract.BeaconState, eligibleValidators []uint64, flagsUnslashedIndiciesSet [][]bool) error {
+	beaconConfig := s.BeaconConfig()
+	weights := beaconConfig.ParticipationWeightsForVersion(s.Version())
+	prevEpoch := state.PreviousEpoch(s)
+	prevSet, err := state.GetAttestingSet(s, prevEpoch)
+	if err != nil {
+		return err
+	}
+
+	attestingIndices := s.GetActiveValidatorsIndices(prevEpoch)
+	inAttesting := make(map[uint64]struct{}, len(attestingIndices))
+	for _, idx := range attestingIndices {
+		inAttesting[uint64(idx)] = struct{}{}
+	}
+	inOrbit := make(map[uint64]struct{}, prevSet.Orbit.Length())
+	for i := range prevSet.Orbit.Length() {
+		inOrbit[prevSet.Orbit.Get(i)] = struct{}{}
+	}
+	orbitLen := uint64(prevSet.Orbit.Length())
+	orbitCandidateCount := prevSet.OrbitCandidateCount
+
+	previousAtteBalance, err := state.GetTotalBalance(s, attestingIndices)
+	if err != nil {
+		return err
+	}
+	flagsTotalBalances := make([]uint64, len(weights))
+	for _, idx := range attestingIndices {
+		eb, err := s.ValidatorEffectiveBalance(int(idx))
+		if err != nil {
+			return err
+		}
+		for flagIdx := range weights {
+			if flagsUnslashedIndiciesSet[flagIdx][idx] {
+				flagsTotalBalances[flagIdx] += eb
+			}
+		}
+	}
+
+	inactivityPenaltyDenominator := beaconConfig.InactivityScoreBias * beaconConfig.GetPenaltyQuotient(s.Version())
+	rewardMultipliers := make([]uint64, len(weights))
+	for i := range weights {
+		rewardMultipliers[i] = weights[i] * (flagsTotalBalances[i] / beaconConfig.EffectiveBalanceIncrement)
+	}
+	rewardDenominator := (previousAtteBalance / beaconConfig.EffectiveBalanceIncrement) * beaconConfig.WeightDenominator
+	inactivityLeaking := state.InactivityLeaking(s)
+	targetFlag := int(beaconConfig.TimelyTargetFlagIndex)
+	balances := make([]uint64, len(eligibleValidators))
+
+	if err := threading.ParallellForLoop(runtime.NumCPU(), 0, len(eligibleValidators), func(i int) error {
+		index := eligibleValidators[i]
+		v, err := s.ValidatorForValidatorIndex(int(index))
+		if err != nil {
+			return err
+		}
+		baseReward, err := s.BaseReward(index)
+		if err != nil {
+			return err
+		}
+		balance, err := s.ValidatorBalance(int(index))
+		if err != nil {
+			return err
+		}
+		_, isAttesting := inAttesting[index]
+		_, isOrbit := inOrbit[index]
+		scaleOrbit := orbitLen > 0 && isOrbit && !v.Slashed()
+		for flagIdx := range weights {
+			if isAttesting && flagsUnslashedIndiciesSet[flagIdx][index] {
+				if !inactivityLeaking {
+					reward := (baseReward * rewardMultipliers[flagIdx]) / rewardDenominator
+					if scaleOrbit {
+						reward = reward * orbitCandidateCount / orbitLen
+					}
+					balance += reward
+				}
+			} else if flagIdx != int(beaconConfig.TimelyHeadFlagIndex) {
+				penalty := baseReward * weights[flagIdx] / beaconConfig.WeightDenominator
+				if scaleOrbit {
+					penalty = penalty * orbitCandidateCount / orbitLen
+				}
+				balance -= min(balance, penalty)
+			}
+		}
+		if !(isAttesting && flagsUnslashedIndiciesSet[targetFlag][index]) {
+			inactivityScore, err := s.ValidatorInactivityScore(int(index))
+			if err != nil {
+				return err
+			}
+			balance -= min(balance, (v.EffectiveBalance()*inactivityScore)/inactivityPenaltyDenominator)
+		}
+		balances[i] = balance
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	return s.SetValidatorBalances(eligibleValidators, balances)
+}
+
 func processRewardsAndPenaltiesPostAltair(s abstract.BeaconState, eligibleValidators []uint64, flagsUnslashedIndiciesSet [][]bool) (err error) {
+	if s.Version() >= clparams.IzarVersion {
+		return processRewardsAndPenaltiesIzar(s, eligibleValidators, flagsUnslashedIndiciesSet)
+	}
 	beaconConfig := s.BeaconConfig()
 	weights := beaconConfig.ParticipationWeightsForVersion(s.Version())
 

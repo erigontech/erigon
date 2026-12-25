@@ -23,7 +23,9 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/common"
 )
 
 func processOnCopy(t testing.TB, s *state.CachingBeaconState) *state.CachingBeaconState {
@@ -149,4 +151,121 @@ func TestProcessJustificationWithParticipatingIndicesDoesNotTouchCache(t *testin
 
 	_, _, ok := s.CachedTargetBalances()
 	require.False(t, ok)
+}
+
+func newIzarJustificationState(t *testing.T, epoch uint64, ebs []uint64) *state.CachingBeaconState {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	s := state.New(&cfg)
+	s.SetVersion(clparams.IzarVersion)
+	require.NoError(t, s.SetSlot(epoch*cfg.SlotsPerEpoch+1))
+	for i, eb := range ebs {
+		v := solid.NewValidatorPQ()
+		v.SetPublicKey(common.Bytes48{47: byte(i + 1)})
+		v.SetEffectiveBalance(eb)
+		v.SetActivationEpoch(0)
+		v.SetExitEpoch(cfg.FarFutureEpoch)
+		v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+		require.NoError(t, s.AddValidator(v, eb))
+		s.AddPreviousEpochParticipationFlags(0)
+		s.AddCurrentEpochParticipationFlags(0)
+		s.AddInactivityScore(0)
+	}
+	return s
+}
+
+func setJustificationAttestingSet(s *state.CachingBeaconState, epoch uint64, core, orbit []uint64) {
+	cfg := s.BeaconConfig()
+	limit := int(cfg.AttestingSetLimit)
+	sets := s.GetAttestingSets()
+	if sets == nil || sets.Length() != int(cfg.AttestingSetEpochs) {
+		sets = solid.NewAttestingSets(int(cfg.AttestingSetEpochs), limit)
+	}
+	sets.Set(int(epoch%cfg.AttestingSetEpochs), solid.NewAttestingSet(
+		epoch,
+		solid.NewAttestingSetIndices(limit, core...),
+		solid.NewAttestingSetIndices(limit, orbit...),
+		uint64(len(orbit)),
+	))
+	s.SetAttestingSets(sets)
+}
+
+func TestProcessJustificationAndFinalizationIzar(t *testing.T) {
+	targetFlag := cltypes.ParticipationFlags(0).Add(int(clparams.MainnetBeaconConfig.TimelyTargetFlagIndex))
+
+	t.Run("skips first two epochs", func(t *testing.T) {
+		s := newIzarJustificationState(t, 1, []uint64{32e9, 32e9, 32e9})
+		setJustificationAttestingSet(s, 0, []uint64{0, 1, 2}, nil)
+		setJustificationAttestingSet(s, 1, []uint64{0, 1, 2}, nil)
+		setAllTargetFlags(s, false, 0, 3)
+		setAllTargetFlags(s, true, 0, 3)
+
+		require.NoError(t, ProcessJustificationBitsAndFinality(s, nil))
+		require.Equal(t, uint64(0), s.CurrentJustifiedCheckpoint().Epoch)
+		require.Equal(t, cltypes.JustificationBits{}, s.JustificationBits())
+	})
+
+	t.Run("orbit votes cannot justify", func(t *testing.T) {
+		s := newIzarJustificationState(t, 4, []uint64{32e9, 32e9, 32e9, 256e9, 256e9})
+		setJustificationAttestingSet(s, 3, []uint64{0, 1, 2}, []uint64{3, 4})
+		setJustificationAttestingSet(s, 4, []uint64{0, 1, 2}, []uint64{3, 4})
+		// Only orbit members (and 1/3 of core) vote target.
+		for _, idx := range []int{0, 3, 4} {
+			s.SetEpochParticipationForValidatorIndex(false, idx, targetFlag)
+			s.SetEpochParticipationForValidatorIndex(true, idx, targetFlag)
+		}
+
+		require.NoError(t, ProcessJustificationBitsAndFinality(s, nil))
+		require.Equal(t, uint64(0), s.CurrentJustifiedCheckpoint().Epoch)
+		require.False(t, s.JustificationBits()[0])
+		require.False(t, s.JustificationBits()[1])
+	})
+
+	t.Run("core supermajority justifies and finalizes despite low total stake", func(t *testing.T) {
+		s := newIzarJustificationState(t, 4, []uint64{32e9, 32e9, 32e9, 256e9, 256e9})
+		setJustificationAttestingSet(s, 3, []uint64{0, 1, 2}, []uint64{3})
+		setJustificationAttestingSet(s, 4, []uint64{0, 1, 2}, []uint64{3})
+		s.SetCurrentJustifiedCheckpoint(solid.Checkpoint{Epoch: 2})
+		s.SetPreviousJustifiedCheckpoint(solid.Checkpoint{Epoch: 1})
+		s.SetJustificationBits(cltypes.JustificationBits{true, true, false, false})
+		// 2/3 of core vote target; total active stake voted is only 64 / 608 ETH.
+		for _, idx := range []int{0, 1} {
+			s.SetEpochParticipationForValidatorIndex(false, idx, targetFlag)
+			s.SetEpochParticipationForValidatorIndex(true, idx, targetFlag)
+		}
+
+		require.NoError(t, ProcessJustificationBitsAndFinality(s, nil))
+		require.Equal(t, uint64(4), s.CurrentJustifiedCheckpoint().Epoch)
+		require.Equal(t, uint64(2), s.FinalizedCheckpoint().Epoch)
+		require.True(t, s.JustificationBits()[0])
+		require.True(t, s.JustificationBits()[1])
+	})
+
+	t.Run("slashed core member vote is ignored", func(t *testing.T) {
+		s := newIzarJustificationState(t, 4, []uint64{32e9, 32e9, 32e9})
+		setJustificationAttestingSet(s, 3, []uint64{0, 1, 2}, nil)
+		setJustificationAttestingSet(s, 4, []uint64{0, 1, 2}, nil)
+		require.NoError(t, s.SetValidatorSlashed(1, true))
+		for _, idx := range []int{0, 1} {
+			s.SetEpochParticipationForValidatorIndex(false, idx, targetFlag)
+			s.SetEpochParticipationForValidatorIndex(true, idx, targetFlag)
+		}
+
+		require.NoError(t, ProcessJustificationBitsAndFinality(s, nil))
+		require.Equal(t, uint64(0), s.CurrentJustifiedCheckpoint().Epoch)
+	})
+
+	t.Run("warm target balances skips izar", func(t *testing.T) {
+		s := newIzarJustificationState(t, 4, []uint64{32e9, 32e9, 32e9})
+		setJustificationAttestingSet(s, 3, []uint64{0, 1, 2}, nil)
+		setJustificationAttestingSet(s, 4, []uint64{0, 1, 2}, nil)
+		setAllTargetFlags(s, false, 0, 3)
+
+		prev, curr, err := WarmTargetBalances(s)
+		require.NoError(t, err)
+		require.Zero(t, prev)
+		require.Zero(t, curr)
+		_, _, ok := s.CachedTargetBalances()
+		require.False(t, ok)
+	})
 }

@@ -107,6 +107,7 @@ func TestIzarEpochProcessing(t *testing.T) {
 			s.SetVersion(clparams.IzarVersion)
 			addEpochValidator(t, s, solid.NewValidatorPQ(), 2_048_000_000_000)
 			addEpochValidator(t, s, solid.NewValidatorPQ(), 16_000_000_000)
+			require.NoError(t, state.InitializeAttestingSets(s))
 			if tc.handler == "pending_deposits_churn" {
 				s.AppendPendingDeposit(&solid.PendingDeposit{PubKey: [48]byte{47: 1}, Amount: 129_000_000_000})
 			}

@@ -284,16 +284,12 @@ func (b *CachingBeaconState) ProposerIndexFromLookahead(slot uint64) (uint64, bo
 
 // BaseRewardPerIncrement return base rewards for processing sync committee and duties.
 func (b *CachingBeaconState) BaseRewardPerIncrement() uint64 {
-	b._refreshActiveBalancesIfNeeded()
-
 	return b.BeaconConfig().EffectiveBalanceIncrement *
-		b.BeaconConfig().BaseRewardFactor / b.totalActiveBalanceRootCache
+		b.BeaconConfig().BaseRewardFactor / b.activeStakeRoot()
 }
 
 // BaseReward return base rewards for processing sync committee and duties.
 func (b *CachingBeaconState) BaseReward(index uint64) (uint64, error) {
-	b._refreshActiveBalancesIfNeeded()
-
 	effectiveBalance, err := b.ValidatorEffectiveBalance(int(index))
 	if err != nil {
 		return 0, err
@@ -301,6 +297,7 @@ func (b *CachingBeaconState) BaseReward(index uint64) (uint64, error) {
 	if b.Version() != clparams.Phase0Version {
 		return (effectiveBalance / b.BeaconConfig().EffectiveBalanceIncrement) * b.BaseRewardPerIncrement(), nil
 	}
+	b._refreshActiveBalancesIfNeeded()
 	return effectiveBalance * b.BeaconConfig().BaseRewardFactor / b.totalActiveBalanceRootCache / b.BeaconConfig().BaseRewardsPerEpoch, nil
 }
 
