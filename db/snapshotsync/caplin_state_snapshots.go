@@ -667,14 +667,11 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 
 	jobs := make([]caplinStateDumpJob, 0)
 	for _, name := range names {
-		covered := coverage[name]
-		for _, gap := range missingRanges(covered, toSlot) {
-			end := gap.from + blocksPerFile
-			if len(covered) == 0 || covered[len(covered)-1].from < gap.to {
-				end -= gap.from % blocksPerFile
-			}
-			for from := gap.from; end <= gap.to; from, end = end, end+blocksPerFile {
+		for _, gap := range missingRanges(coverage[name], toSlot) {
+			for from := gap.from; from < gap.to; {
+				end := min(from-from%blocksPerFile+blocksPerFile, gap.to)
 				jobs = append(jobs, caplinStateDumpJob{name: name, from: from, to: end})
+				from = end
 			}
 		}
 	}
@@ -689,16 +686,11 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 		coverage[name] = s.coveredRangesForType(name)
 	}
 
-	stopped := make(map[string]bool)
 	for _, job := range planStateDump(coverage, toSlot, blocksPerFile) {
-		if stopped[job.name] {
-			continue
-		}
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
 		err := s.dumpCaplinStateJob(ctx, job, salt, dirs, workers, lvl, logger)
 		if err != nil {
 			if errors.Is(err, errIncompleteStateRange) {
-				stopped[job.name] = job.to-job.from < blocksPerFile
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue
 			}
