@@ -412,7 +412,8 @@ func TestReadColumnSidecarReturnsFileReadErrors(t *testing.T) {
 
 			require.False(t, fs.armed)
 			require.ErrorIs(t, err, syscall.EIO)
-			require.NotErrorIs(t, err, os.ErrNotExist)
+			require.ErrorIs(t, err, ErrColumnUnreadable)
+			require.ErrorIs(t, err, os.ErrNotExist)
 			requireAllReadable(t, storage, slot, root, tc.columns...)
 		})
 	}
