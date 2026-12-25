@@ -186,8 +186,8 @@ func (a *ApiHandler) GetEthV1BlindedBlock(w http.ResponseWriter, r *http.Request
 		}
 		return nil, err
 	}
-	if payload := blk.Block.Body.ExecutionPayload; blk.Version() >= clparams.BellatrixVersion && payload.BlockHash == (common.Hash{}) {
-		if blinded.Block.Body.ExecutionPayload.TransactionsRoot, err = payload.Transactions.HashSSZ(); err != nil {
+	if blk.Version() >= clparams.BellatrixVersion {
+		if err := blinded.Block.Body.ExecutionPayload.SetPreMergeTransactionsRoot(); err != nil {
 			return nil, err
 		}
 	}

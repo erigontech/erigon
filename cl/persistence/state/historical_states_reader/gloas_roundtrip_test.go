@@ -982,6 +982,32 @@ func validatorLeafRoots(t *testing.T, validators *solid.ValidatorSet) [][32]byte
 	return roots
 }
 
+func TestReadHistoricalState_PreMergePayloadHeaderIsZero(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.BellatrixVersion, clparams.CapellaVersion, clparams.DenebVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
+			if version >= clparams.CapellaVersion {
+				cfg.CapellaForkEpoch = 0
+			}
+			if version >= clparams.DenebVersion {
+				cfg.DenebForkEpoch = 0
+			}
+			slot := cfg.SlotsPerEpoch
+			fixture := seedHistoricalState(t, &cfg, slot, version)
+			tx, err := fixture.db.BeginRo(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+
+			got, err := fixture.reader.ReadHistoricalState(t.Context(), tx, slot)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.Equal(t, version, got.Version())
+			require.Equal(t, cltypes.NewEth1Header(version), got.LatestExecutionPayloadHeader())
+		})
+	}
+}
+
 func TestReadHistoricalState_FuluLookaheadWhenGloasStartsInSameEpoch(t *testing.T) {
 	const forkEpoch = 49
 	cfg := clparams.MainnetBeaconConfig

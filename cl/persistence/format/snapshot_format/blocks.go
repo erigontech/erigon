@@ -327,13 +327,10 @@ func checkCanonicalBlockEncoding(encoded []byte, block ssz.Marshaler) error {
 }
 
 func hashStoredBlindedBody(body *cltypes.BlindedBeaconBody) (common.Hash, error) {
-	payload := body.ExecutionPayload
-	if payload != nil && payload.BlockHash == (common.Hash{}) && payload.TransactionsRoot == (common.Hash{}) {
-		emptyTransactionsRoot, err := solid.NewTransactionsSSZFromTransactions(nil).HashSSZ()
-		if err != nil {
+	if body.ExecutionPayload != nil {
+		if err := body.ExecutionPayload.SetPreMergeTransactionsRoot(); err != nil {
 			return common.Hash{}, err
 		}
-		payload.TransactionsRoot = emptyTransactionsRoot
 	}
 	root, err := body.HashSSZ()
 	return common.Hash(root), err

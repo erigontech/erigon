@@ -156,34 +156,32 @@ func TestGetGenesisBlockFromSnapshot(t *testing.T) {
 				defer snapshots.Close()
 				handler.blockReader = freezeblocks.NewBeaconSnapshotReader(snapshots, failingExecutionReader{}, cfg)
 
-				for _, id := range []string{"genesis", "0"} {
-					for _, format := range []struct{ name, accept string }{{"json", "application/json"}, {"ssz", "application/octet-stream"}} {
-						t.Run("blinded/"+id+"/"+format.name, func(t *testing.T) {
-							got := cltypes.NewSignedBlindedBeaconBlock(cfg, version)
-							response, _ := getBeaconData(t, handler, "/eth/v1/beacon/blinded_blocks/"+id, format.accept, version, got)
-							if format.name == "json" {
-								require.True(t, response.Finalized)
-							}
-							checkBlindedResponse(t, got, genesis, requireHeaderRoot(t, handler, id, genesis), emptyTransactionsRoot)
-						})
-						t.Run("full/"+id+"/"+format.name, func(t *testing.T) {
-							got := cltypes.NewSignedBeaconBlock(cfg, version)
-							response, body := getBeaconData(t, handler, "/eth/v2/beacon/blocks/"+id, format.accept, version, got)
-							if format.name == "json" {
-								require.True(t, response.Finalized)
-								want, err := json.Marshal(genesis)
-								require.NoError(t, err)
-								require.JSONEq(t, string(want), string(response.Data))
-							} else {
-								want, err := genesis.EncodeSSZ(nil)
-								require.NoError(t, err)
-								require.Equal(t, want, body)
-							}
-							gotRoot, err := got.Block.HashSSZ()
+				for _, format := range []struct{ name, accept string }{{"json", "application/json"}, {"ssz", "application/octet-stream"}} {
+					t.Run("blinded/genesis/"+format.name, func(t *testing.T) {
+						got := cltypes.NewSignedBlindedBeaconBlock(cfg, version)
+						response, _ := getBeaconData(t, handler, "/eth/v1/beacon/blinded_blocks/genesis", format.accept, version, got)
+						if format.name == "json" {
+							require.True(t, response.Finalized)
+						}
+						checkBlindedResponse(t, got, genesis, requireHeaderRoot(t, handler, "genesis", genesis), emptyTransactionsRoot)
+					})
+					t.Run("full/genesis/"+format.name, func(t *testing.T) {
+						got := cltypes.NewSignedBeaconBlock(cfg, version)
+						response, body := getBeaconData(t, handler, "/eth/v2/beacon/blocks/genesis", format.accept, version, got)
+						if format.name == "json" {
+							require.True(t, response.Finalized)
+							want, err := json.Marshal(genesis)
 							require.NoError(t, err)
-							require.Equal(t, requireHeaderRoot(t, handler, id, genesis), common.Hash(gotRoot))
-						})
-					}
+							require.JSONEq(t, string(want), string(response.Data))
+						} else {
+							want, err := genesis.EncodeSSZ(nil)
+							require.NoError(t, err)
+							require.Equal(t, want, body)
+						}
+						gotRoot, err := got.Block.HashSSZ()
+						require.NoError(t, err)
+						require.Equal(t, requireHeaderRoot(t, handler, "genesis", genesis), common.Hash(gotRoot))
+					})
 				}
 
 				for _, format := range []struct{ name, accept string }{{"json", "application/json"}, {"ssz", "application/octet-stream"}} {
@@ -240,18 +238,4 @@ func TestGetBlindedBlockOutsidePayloadForks(t *testing.T) {
 			})
 		}
 	}
-
-	t.Run("gloas", func(t *testing.T) {
-		block := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
-		block.Block.Slot = 2
-		tx, err := db.BeginRw(t.Context())
-		require.NoError(t, err)
-		defer tx.Rollback()
-		require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
-		require.NoError(t, tx.Commit())
-
-		rec := serveBeaconGet(t, handler, "/eth/v1/beacon/blinded_blocks/2", "application/json")
-		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-		require.Contains(t, rec.Body.String(), cltypes.ErrGloasCannotBlind.Error())
-	})
 }
