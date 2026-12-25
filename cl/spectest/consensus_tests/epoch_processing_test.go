@@ -96,6 +96,7 @@ func TestIzarEpochProcessing(t *testing.T) {
 		{"registry_updates", "minimal", "", 113_000_000_000},
 		{"registry_updates", "minimal", "CHURN_LIMIT_QUOTIENT_GLOAS: 32\n", 48_000_000_000},
 		{"registry_updates", "mainnet", "", 112_000_000_000},
+		{"attesting_set_update", "mainnet", "", 0},
 	} {
 		t.Run(tc.handler+"/"+tc.preset, func(t *testing.T) {
 			t.Parallel()
@@ -120,6 +121,10 @@ func TestIzarEpochProcessing(t *testing.T) {
 				require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(1, 261))
 				s.SetEarliestExitEpoch(5)
 				s.SetExitBalanceToConsume(tc.carry)
+			case "attesting_set_update":
+				sets := s.GetAttestingSets().Copy()
+				sets.Set(2, solid.NewAttestingSet(2, solid.NewAttestingSetIndices(sets.Limit(), 0, 1), nil, 0))
+				s.SetAttestingSets(sets)
 			}
 			root[spectest.PostSsz] = stateFixtureFile(t, s)
 			if tc.config != "" {

@@ -295,16 +295,16 @@ func (a *AttestingSet) Clone() clonable.Clonable {
 
 func (a *AttestingSet) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Epoch               uint64   `json:"epoch,string"`
+		Epoch               *uint64  `json:"epoch,string"`
 		Core                []string `json:"core"`
 		Orbit               []string `json:"orbit"`
-		OrbitCandidateCount uint64   `json:"orbit_candidate_count,string"`
+		OrbitCandidateCount *uint64  `json:"orbit_candidate_count,string"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	if raw.Core == nil || raw.Orbit == nil {
-		return errors.New("attesting set has no core or no orbit")
+	if raw.Epoch == nil || raw.Core == nil || raw.Orbit == nil || raw.OrbitCandidateCount == nil {
+		return errors.New("attesting set needs epoch, core, orbit and orbit_candidate_count")
 	}
 	coreJSON, err := json.Marshal(raw.Core)
 	if err != nil {
@@ -322,10 +322,10 @@ func (a *AttestingSet) UnmarshalJSON(data []byte) error {
 	if err := orbit.UnmarshalJSON(orbitJSON); err != nil {
 		return err
 	}
-	a.Epoch = raw.Epoch
+	a.Epoch = *raw.Epoch
 	a.Core = core
 	a.Orbit = orbit
-	a.OrbitCandidateCount = raw.OrbitCandidateCount
+	a.OrbitCandidateCount = *raw.OrbitCandidateCount
 	return nil
 }
 

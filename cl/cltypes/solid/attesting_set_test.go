@@ -250,6 +250,8 @@ func TestAttestingSetsRejectedInputKeepsTheValue(t *testing.T) {
 		{"json/empty_object_set", decodeJSON, withMiddleSet(`{}`)},
 		{"json/null_core", decodeJSON, withMiddleSet(`{"epoch":"21","core":null,"orbit":[],"orbit_candidate_count":"0"}`)},
 		{"json/null_orbit", decodeJSON, withMiddleSet(`{"epoch":"21","core":[],"orbit":null,"orbit_candidate_count":"0"}`)},
+		{"json/null_epoch", decodeJSON, withMiddleSet(`{"epoch":null,"core":[],"orbit":[],"orbit_candidate_count":"0"}`)},
+		{"json/no_orbit_candidate_count", decodeJSON, withMiddleSet(`{"epoch":"21","core":[],"orbit":[]}`)},
 		{"json/malformed_last_set", decodeJSON, malformedSet},
 		{"json/over_limit_core", decodeJSON, overCoreJSON},
 		{"json/over_limit_orbit", decodeJSON, overOrbitJSON},
