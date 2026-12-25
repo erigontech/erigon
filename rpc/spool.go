@@ -36,7 +36,7 @@ import (
 // The spool's pages sit in the page cache, which counts toward a container's memory limit and cannot be
 // reclaimed while under writeback, so by default it also stays within a sixty-fourth of the memory: the
 // pages come on top of a heap that may already sit at GOMEMLIMIT. A value that does not parse stops
-// the node at start, as every dbg.EnvDataSize setting does. It is read where a server gets its spool dir,
+// the node at start, as every dbg.EnvDataSize setting does. It is read where a server gets its spool,
 // not when the package loads.
 func spoolLimit() int64 {
 	return int64(dbg.EnvDataSize("RPC_SPOOL_LIMIT", min(1*datasize.GB, datasize.ByteSize(estimate.TotalMemory()/64))))
@@ -48,6 +48,20 @@ type answerSpool struct {
 	dir   string       // "" keeps every answer in memory
 	limit int64        // spoolLimit when the server got its dir
 	left  atomic.Int64 // bytes its answers may still put on disk, from limit
+}
+
+// take takes n bytes of the room if it has them. The room never goes below zero, so a piece that does
+// not fit does not hide the room from an answer written at the same time.
+func (s *answerSpool) take(n int64) bool {
+	for {
+		left := s.left.Load()
+		if left < n {
+			return false
+		}
+		if s.left.CompareAndSwap(left, left-n) {
+			return true
+		}
+	}
 }
 
 // spooledAnswer is one answer in the spool: a temp file, then in memory what the file did not take
@@ -80,8 +94,7 @@ func (a *spooledAnswer) Write(p []byte) (int, error) {
 // toFile writes p to the file if the spool has room for it and returns what the file did not take.
 func (a *spooledAnswer) toFile(p []byte) []byte {
 	n := int64(len(p))
-	if a.spool.left.Add(-n) < 0 {
-		a.spool.left.Add(n)
+	if !a.spool.take(n) {
 		return p
 	}
 	written, err := a.f.Write(p) // a short write always comes with an error

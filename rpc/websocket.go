@@ -371,7 +371,8 @@ func (c *heldConn) release(deadline time.Time) error {
 	return c.flushLocked()
 }
 
-// writeFile writes f from its start after the held bytes, by sendfile where the OS has it.
+// writeFile writes f from its start to its end after the held bytes, by sendfile where the OS has it:
+// Go gives a unix socket sendfile only for a whole file.
 func (c *heldConn) writeFile(f *os.File) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

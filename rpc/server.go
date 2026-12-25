@@ -62,9 +62,12 @@ type Server struct {
 
 // SetSpoolDir sets the directory where a WS or IPC answer that outgrows the stream's buffer waits
 // until it is complete, and the room its answers have there. Without it such answers are built in
-// memory. Call it before serving.
+// memory, as with streaming disabled, and the limit is not read. Call it before serving.
 func (s *Server) SetSpoolDir(dir string) {
 	s.spool.dir = dir
+	if dir == "" || s.disableStreaming {
+		return
+	}
 	s.spool.limit = spoolLimit()
 	s.spool.left.Store(s.spool.limit)
 }

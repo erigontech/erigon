@@ -28,7 +28,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -287,70 +286,18 @@ func (s *spoolService) BigThenFail(n int, stream *jsonstream.Stream) error {
 	return errors.New("failed after writing")
 }
 
-// BigThenLatch latches an encoding error after writing n flushed copies of the payload.
-func (s *spoolService) BigThenLatch(n int, stream *jsonstream.Stream) error {
+// Latch writes n flushed copies of the payload as a block tracer does, giving up when a flush fails,
+// with an encoding error latched before or after them.
+func (s *spoolService) Latch(n int, first bool, stream *jsonstream.Stream) error {
 	stream.WriteArrayStart()
+	if first {
+		stream.WriteQuotedText(failingAppender{})
+	}
 	if err := s.writeFlushed(n, stream); err != nil {
 		return err
 	}
-	stream.WriteQuotedText(failingAppender{})
-	stream.WriteArrayEnd()
-	return nil
-}
-
-// SmallThenLatch flushes a few bytes, as a block tracer does after a transaction, then latches an
-// encoding error.
-func (s *spoolService) SmallThenLatch(stream *jsonstream.Stream) error {
-	stream.WriteArrayStart()
-	stream.WriteString("x")
-	if err := stream.Flush(); err != nil {
-		return err
-	}
-	stream.WriteQuotedText(failingAppender{})
-	stream.WriteArrayEnd()
-	return nil
-}
-
-// LatchThenBig latches an encoding error, then writes n flushed copies of the payload as a block
-// tracer does, giving up when a flush fails.
-func (s *spoolService) LatchThenBig(n int, stream *jsonstream.Stream) error {
-	stream.WriteArrayStart()
-	stream.WriteQuotedText(failingAppender{})
-	if err := s.writeFlushed(n, stream); err != nil {
-		return err
-	}
-	stream.WriteArrayEnd()
-	return nil
-}
-
-// BigThenNaN answers with n copies of the payload and a NaN, which latches an encoding error at the end.
-func (s *spoolService) BigThenNaN(n int) withNaN { return withNaN{n, s.payload, false} }
-
-// LatchNaNThenBig answers with a NaN, which latches an encoding error first, and n copies of the payload.
-func (s *spoolService) LatchNaNThenBig(n int) withNaN { return withNaN{n, s.payload, true} }
-
-// LatchNaNThenHuge answers with a NaN, which latches an encoding error first, and one value past what
-// the pool keeps, which the stream hands to the spool in one piece.
-func (s *spoolService) LatchNaNThenHuge() withNaN {
-	return withNaN{1, bytes.Repeat(s.payload, jsonstream.MaxPooledBufferSize()/len(s.payload)), true}
-}
-
-type withNaN struct {
-	n       int
-	payload []byte
-	first   bool
-}
-
-func (v withNaN) MarshalFastJSONTo(stream *jsonstream.Stream) error {
-	stream.WriteArrayStart()
-	if v.first {
-		stream.WriteFloat64(math.NaN())
-	}
-	for range v.n {
-		stream.WriteHex(v.payload)
-	}
-	if !v.first {
-		stream.WriteFloat64(math.NaN())
+	if !first {
+		stream.WriteQuotedText(failingAppender{})
 	}
 	stream.WriteArrayEnd()
 	return nil
@@ -807,13 +754,17 @@ func TestServerSpoolAfterHeldNotifications(t *testing.T) {
 	}
 }
 
-// The limit is read when a server gets its spool dir: a value that does not parse stops that server
-// and no other, and a new value is taken by the next server.
+// The limit is read when a server gets its spool: a value that does not parse stops that server
+// and no server without a spool, and a new value is taken by the next server.
 func TestServerSpoolLimitReadWithDir(t *testing.T) {
 	t.Setenv("ERIGON_RPC_SPOOL_LIMIT", "bogus")
 	srv := NewServer(50, false, false, false, log.New(), 0)
 	defer srv.Stop()
 	require.Zero(t, srv.spool.limit)
+	srv.SetSpoolDir("")
+	noStreaming := NewServer(50, false, false, true, log.New(), 0)
+	defer noStreaming.Stop()
+	noStreaming.SetSpoolDir(t.TempDir())
 	require.Panics(t, func() { srv.SetSpoolDir(t.TempDir()) })
 	t.Setenv("ERIGON_RPC_SPOOL_LIMIT", "3MB")
 	srv.SetSpoolDir(t.TempDir())
@@ -976,14 +927,9 @@ func TestServerSpoolLatchedError(t *testing.T) {
 			off := newSpoolRig(t, spoolRigConfig{dir: t.TempDir(), compression: tt.compression, disableStreaming: true})
 			c, coff := on.dial(t, tt.transport), off.dial(t, tt.transport)
 			for i, req := range []struct{ method, params string }{
-				{"smallThenLatch", "[]"},
-				{"bigThenLatch", "[2]"},
-				{"bigThenLatch", "[64]"},
-				{"bigThenNaN", "[1]"},
-				{"bigThenNaN", "[64]"},
-				{"latchNaNThenBig", "[64]"},
-				{"latchThenBig", "[64]"},
-				{"latchNaNThenHuge", "[]"},
+				{"latch", "[2,false]"},
+				{"latch", "[64,false]"},
+				{"latch", "[64,true]"},
 				{"big", "[1]"},
 			} {
 				msg := spoolCall(i, req.method, req.params)

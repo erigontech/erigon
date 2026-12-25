@@ -41,9 +41,11 @@ import (
 func spooledBytes(t *testing.T, a *spooledAnswer) []byte {
 	var b []byte
 	if a.f != nil {
-		var err error
-		b, err = io.ReadAll(io.NewSectionReader(a.f, 0, a.size))
+		info, err := a.f.Stat()
 		assert.NoError(t, err) // also called off the test goroutine
+		assert.Equal(t, a.size, info.Size(), "a socket is sent the file to its end")
+		b, err = io.ReadAll(io.NewSectionReader(a.f, 0, a.size))
+		assert.NoError(t, err)
 	}
 	return append(b, bytes.Join(a.mem, nil)...)
 }
@@ -268,6 +270,38 @@ func TestSpooledAnswerLostRoom(t *testing.T) {
 	require.Zero(t, spool.left.Load())
 	counts[spoolNoRoom]++
 	require.Equal(t, counts, spoolCounts())
+}
+
+// A piece that does not fit the room never takes it from an answer written at the same time, whose
+// pieces all fit.
+func TestSpooledAnswerRoomNotHidden(t *testing.T) {
+	const pieces = 20_000
+	spool := newTestSpool(t.TempDir(), pieces)
+	file := func() *os.File {
+		f, err := os.CreateTemp(t.TempDir(), "answer-")
+		require.NoError(t, err)
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	fits, tooBig := &spooledAnswer{spool: spool, f: file()}, &spooledAnswer{spool: spool, f: file()}
+	var done atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		big := make([]byte, pieces+1)
+		for !done.Load() {
+			tooBig.toFile(big)
+		}
+	})
+	inMemory := 0
+	for range pieces {
+		inMemory += len(fits.toFile([]byte{'x'}))
+	}
+	done.Store(true)
+	wg.Wait()
+	require.Zero(t, inMemory)
+	require.Zero(t, tooBig.size)
+	require.Equal(t, int64(pieces), fits.size)
+	require.Zero(t, spool.left.Load())
 }
 
 // An answer copied from its file to a writer that is not the socket, as a WS message is, takes its
