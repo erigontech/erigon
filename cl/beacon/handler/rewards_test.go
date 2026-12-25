@@ -134,6 +134,7 @@ func TestPostAttestationRewardsFinalized(t *testing.T) {
 		}{
 			{epoch: 4, finalizedSlot: 64, want: false},
 			{epoch: 4, finalizedSlot: 160, want: false},
+			{epoch: 4, finalizedSlot: 192, want: false},
 			{epoch: 3, finalizedSlot: 128, want: false},
 			{epoch: 3, finalizedSlot: 160, want: true},
 			{epoch: 2, finalizedSlot: 160, want: true},
@@ -169,6 +170,7 @@ func TestPostAttestationRewardsFinalizedPhase0(t *testing.T) {
 		writeFinalizedCheckpoint(t, db, handler.beaconChainCfg, startSlot, slot, postState.FinalizedCheckpoint().Epoch)
 	}
 	fcu.LowestAvailableSlotVal = &endSlot
+	fcu.HeadSlotVal = endSlot
 
 	for _, tc := range []struct {
 		finalizedSlot uint64
