@@ -19,7 +19,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"math"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
@@ -30,21 +29,21 @@ import (
 )
 
 type caplinIntegrityFloors struct {
-	blocks, states, blobs uint64
-	blobArchive           bool
+	blocks         uint64
+	statesFromZero bool
+	blobs          uint64
+	blobArchive    bool
 }
 
 func caplinFloorsAt(retention clparams.CaplinRetention, beaconCfg *clparams.BeaconChainConfig, currentSlot, blobsFromSlot uint64) caplinIntegrityFloors {
 	blobFloor := clparams.CaplinConfig{Retention: retention}.BlobRetentionFloor(beaconCfg, currentSlot)
 	floors := caplinIntegrityFloors{
-		blobs:       max(blobsFromSlot, blobFloor),
-		blobArchive: retention.Sidecars.Archive,
+		statesFromZero: retention.States,
+		blobs:          max(blobsFromSlot, blobFloor),
+		blobArchive:    retention.Sidecars.Archive,
 	}
 	if !retention.Blocks {
 		floors.blocks = beaconCfg.BlockServeRangeStartSlot(currentSlot)
-	}
-	if !retention.States {
-		floors.states = math.MaxUint64
 	}
 	return floors
 }
@@ -61,7 +60,7 @@ func readCaplinIntegrityFloors(ctx context.Context, indexDB kv.RoDB, beaconCfg *
 		}
 	}
 	if retention == nil {
-		return caplinIntegrityFloors{blobs: blobsFromSlot, blobArchive: true}, nil
+		return caplinIntegrityFloors{statesFromZero: true, blobs: blobsFromSlot, blobArchive: true}, nil
 	}
 	genesisTime, err := loadGenesisTime()
 	if err != nil {

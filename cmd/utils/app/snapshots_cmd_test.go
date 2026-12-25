@@ -2098,18 +2098,6 @@ func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T
 	require.ErrorContains(t, err, "v1.0-accounts.0-64.kvei")
 }
 
-func caplinIntegrityCommandWithGenesis(t *testing.T, chainName, checks string, from, genesisTime uint64, retention *clparams.CaplinRetention) error {
-	t.Helper()
-	var writeRetention func(kv.RwTx) error
-	if retention != nil {
-		writeRetention = func(tx kv.RwTx) error {
-			return beacon_indicies.WriteCaplinRetention(tx, *retention)
-		}
-	}
-	run := caplinIntegrityCommand(t, chainName, from, genesisTime, writeRetention)
-	return run(checks)
-}
-
 func caplinIntegrityCommand(t *testing.T, chainName string, from, genesisTime uint64, writeRetention func(kv.RwTx) error) func(string) error {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
@@ -2169,13 +2157,13 @@ func caplinIntegrityCommand(t *testing.T, chainName string, from, genesisTime ui
 }
 
 func TestCaplinBlocksAcceptsBloatnetChain(t *testing.T) {
-	require.NoError(t, caplinIntegrityCommandWithGenesis(t, chainspec.Bloatnet.Name, "CaplinBlocks", 0, 0, nil))
+	require.NoError(t, caplinIntegrityCommand(t, chainspec.Bloatnet.Name, 0, 0, nil)("CaplinBlocks"))
 }
 
 func TestCaplinBlocksGenesisWithoutBeaconConfig(t *testing.T) {
 	var err error
 	require.NotPanics(t, func() {
-		err = caplinIntegrityCommandWithGenesis(t, "custom", "CaplinBlocks", 0, 0, nil)
+		err = caplinIntegrityCommand(t, "custom", 0, 0, nil)("CaplinBlocks")
 	})
 	require.Error(t, err)
 }
@@ -2183,20 +2171,24 @@ func TestCaplinBlocksGenesisWithoutBeaconConfig(t *testing.T) {
 func TestCaplinBlocksFollowsStoredRetention(t *testing.T) {
 	const checks = "CaplinBlocks,CaplinState,CaplinBlobSidecars"
 	const lateStart = "beacon snapshot segments start at slot 10000, expected slot 0"
-	keepAll := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	store := func(r clparams.CaplinRetention) func(kv.RwTx) error {
+		return func(tx kv.RwTx) error { return beacon_indicies.WriteCaplinRetention(tx, r) }
+	}
+	window := store(clparams.CaplinRetention{})
+	keepAll := store(clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}})
 	for _, tc := range []struct {
-		name        string
-		retention   *clparams.CaplinRetention
-		genesisTime uint64
-		wantErr     string
+		name           string
+		writeRetention func(kv.RwTx) error
+		genesisTime    uint64
+		wantErr        string
 	}{
-		{"window", &clparams.CaplinRetention{}, 0, ""},
-		{"recent genesis", &clparams.CaplinRetention{}, uint64(time.Now().Unix()), lateStart},
-		{"keep-all", &keepAll, 0, lateStart},
+		{"window", window, 0, ""},
+		{"recent genesis", window, uint64(time.Now().Unix()), lateStart},
+		{"keep-all", keepAll, 0, lateStart},
 		{"no stored retention", nil, 0, lateStart},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := caplinIntegrityCommandWithGenesis(t, chainspec.Bloatnet.Name, checks, snaptype.CaplinMergeLimit, tc.genesisTime, tc.retention)
+			err := caplinIntegrityCommand(t, chainspec.Bloatnet.Name, snaptype.CaplinMergeLimit, tc.genesisTime, tc.writeRetention)(checks)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 			} else {
@@ -2241,7 +2233,7 @@ func reviewStateCheck(t *testing.T, dirs datadir.Dirs, cfg *clparams.BeaconChain
 	snaps := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: cfg.ConfigName}, dirs, types, log.New())
 	defer snaps.Close()
 	require.NoError(t, snaps.OpenFolder())
-	return integrity.CheckCaplinStateWithBlocks(t.Context(), snaps, nil, cfg, nil, nil, 0, true, log.New())
+	return integrity.CheckCaplinStateWithBlocks(t.Context(), snaps, nil, cfg, nil, nil, true, true, log.New())
 }
 
 func reviewRoot(uint64) ([]byte, []byte, error)  { return nil, make([]byte, 32), nil }

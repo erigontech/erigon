@@ -1,7 +1,6 @@
 package app
 
 import (
-	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -31,28 +30,28 @@ func TestCaplinFloorsAt(t *testing.T) {
 	}{
 		{
 			name: "window",
-			want: caplinIntegrityFloors{currentSlot - blockWindow, math.MaxUint64, currentSlot - blobWindow, false},
+			want: caplinIntegrityFloors{currentSlot - blockWindow, false, currentSlot - blobWindow, false},
 		},
 		{
 			name:      "sidecar distance",
 			retention: clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Slot: distance}},
-			want:      caplinIntegrityFloors{0, math.MaxUint64, currentSlot - distance, false},
+			want:      caplinIntegrityFloors{0, false, currentSlot - distance, false},
 		},
 		{
 			name:      "bounded archive",
 			retention: clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: archiveFrom}},
-			want:      caplinIntegrityFloors{0, math.MaxUint64, archiveFrom, true},
+			want:      caplinIntegrityFloors{0, false, archiveFrom, true},
 		},
 		{
 			name:      "keep-all",
 			retention: keepAll,
-			want:      caplinIntegrityFloors{0, 0, 0, true},
+			want:      caplinIntegrityFloors{0, true, 0, true},
 		},
 		{
 			name:          "keep-all with chain DB floor",
 			retention:     keepAll,
 			blobsFromSlot: archiveFrom,
-			want:          caplinIntegrityFloors{0, 0, archiveFrom, true},
+			want:          caplinIntegrityFloors{0, true, archiveFrom, true},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,7 +61,7 @@ func TestCaplinFloorsAt(t *testing.T) {
 
 	floors, err := readCaplinIntegrityFloors(t.Context(), nil, nil, nil, archiveFrom, log.New())
 	require.NoError(t, err)
-	require.Equal(t, caplinIntegrityFloors{blobs: archiveFrom, blobArchive: true}, floors)
+	require.Equal(t, caplinIntegrityFloors{statesFromZero: true, blobs: archiveFrom, blobArchive: true}, floors)
 }
 
 func TestReadCaplinIntegrityFloorsGenesisTime(t *testing.T) {

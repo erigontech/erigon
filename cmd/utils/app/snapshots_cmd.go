@@ -1693,16 +1693,11 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		return roots.time, err
 	}
 
-	var caplinFloors caplinIntegrityFloors
-	var floorsRead bool
+	loadCaplinFloors := sync.OnceValues(func() (caplinIntegrityFloors, error) {
+		return readCaplinIntegrityFloors(ctx, res.CaplinIndexDB, res.BeaconConfig, loadGenesisTime, blobsFromSlot, logger)
+	})
+
 	runCheck := func(ctx context.Context, chk integrity.Check) error {
-		if !floorsRead && (chk == integrity.CaplinBlobSidecars || chk == integrity.CaplinBlocks || chk == integrity.CaplinState) {
-			floors, err := readCaplinIntegrityFloors(ctx, res.CaplinIndexDB, res.BeaconConfig, loadGenesisTime, blobsFromSlot, logger)
-			if err != nil {
-				return err
-			}
-			caplinFloors, floorsRead = floors, true
-		}
 		switch chk {
 		case integrity.BlocksTxnID:
 			return db.View(ctx, func(tx kv.Tx) error {
@@ -1727,19 +1722,31 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		case integrity.CaplinStateRoots:
 			return integrity.CheckCaplinStateRoots(ctx, dirs, failFast, logger)
 		case integrity.CaplinBlobSidecars:
-			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, caplinFloors.blobs, caplinFloors.blobArchive, failFast, cache, logger)
+			floors, err := loadCaplinFloors()
+			if err != nil {
+				return err
+			}
+			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, floors.blobs, floors.blobArchive, failFast, cache, logger)
 		case integrity.CaplinBlocks:
+			floors, err := loadCaplinFloors()
+			if err != nil {
+				return err
+			}
 			roots, err := loadGenesisRoots()
 			if err != nil {
 				return err
 			}
-			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, caplinFloors.blocks, failFast, logger)
+			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, floors.blocks, failFast, logger)
 		case integrity.CaplinState:
+			floors, err := loadCaplinFloors()
+			if err != nil {
+				return err
+			}
 			roots, err := loadGenesisRoots()
 			if err != nil {
 				return err
 			}
-			return integrity.CheckCaplinStateWithBlocks(ctx, res.CaplinStateSnaps, res.CaplinSnaps, res.BeaconConfig, roots.block, roots.state, caplinFloors.states, failFast, logger)
+			return integrity.CheckCaplinStateWithBlocks(ctx, res.CaplinStateSnaps, res.CaplinSnaps, res.BeaconConfig, roots.block, roots.state, floors.statesFromZero, failFast, logger)
 		case integrity.ReceiptsNoDups:
 			return integrity.CheckReceiptsNoDups(ctx, sc, db, blockReader, failFast)
 		case integrity.RCacheNoDups:
