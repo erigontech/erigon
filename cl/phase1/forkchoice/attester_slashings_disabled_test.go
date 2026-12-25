@@ -189,11 +189,17 @@ func TestAttesterSlashingRechecksGloasBeforeStoring(t *testing.T) {
 			intersection, err := attesterSlashingIntersection(slashing)
 			require.NoError(t, err)
 			require.False(t, store.RejectsStandaloneAttesterSlashings())
-			inputs, _, err := store.prepareAttesterSlashing(slashing, intersection, false, false, tc.fromBlock)
+			inputs, _, err := store.prepareAttesterSlashing(slashing, intersection, false, false)
 			require.NoError(t, err)
 
 			setTestWallClockMs(store, slotStartTimeMs(store, cfg.SlotsPerEpoch)-400)
-			err = store.finishAttesterSlashing(slashing, intersection, inputs, false, tc.fromBlock)
+			if tc.fromBlock {
+				store.mu.Lock()
+				err = store.onBlockAttesterSlashingLocked(slashing, clparams.FuluVersion, 0)
+				store.mu.Unlock()
+			} else {
+				err = store.finishAttesterSlashing(slashing, intersection, inputs, false)
+			}
 
 			require.ErrorIs(t, err, tc.want)
 			require.Equal(t, tc.fromBlock, store.isUnequivocating(1))
