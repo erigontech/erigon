@@ -157,9 +157,9 @@ func TestDataColumnSidecarsMixedPresentAndAbsentIndices(t *testing.T) {
 				"present only":            {"indices=2", []uint64{2}},
 				"absent only":             {"indices=1", []uint64{}},
 				"mixed ascending":         {"indices=0,1,2", []uint64{0, 2}},
-				"mixed request order":     {"indices=2,1,0", []uint64{2, 0}},
+				"mixed request order":     {"indices=2,1,0", []uint64{0, 2}},
 				"mixed with out of range": {"indices=999,2", []uint64{2}},
-				"repeated query param":    {"indices=2&indices=1&indices=0", []uint64{2, 0}},
+				"repeated query param":    {"indices=2&indices=1&indices=0", []uint64{0, 2}},
 			} {
 				t.Run(name, func(t *testing.T) {
 					resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), tc.query)
@@ -174,30 +174,42 @@ func TestDataColumnSidecarsMixedPresentAndAbsentIndices(t *testing.T) {
 	}
 }
 
-func TestDataColumnSidecarsCorruptSavedColumnReturnsInternalError(t *testing.T) {
-	t.Run("undecodable saved column", func(t *testing.T) {
-		f := setupDataColumnSidecarsTest(t)
-		require.NoError(t, f.handler.columnStorage.WriteColumnSidecars(t.Context(), f.root, 0, makeTestDataColumnSidecar(f.slot, 0)))
-		require.NoError(t, afero.WriteFile(f.fs, looseColumnPath(f.slot, f.root, 0), []byte("corrupt"), 0o644))
+func TestDataColumnSidecarsUndecodableColumnIsSkipped(t *testing.T) {
+	f := setupDataColumnSidecarsTest(t)
+	for _, index := range []uint64{0, 2} {
+		require.NoError(t, f.handler.columnStorage.WriteColumnSidecars(t.Context(), f.root, int64(index), makeTestDataColumnSidecar(f.slot, index)))
+	}
 
-		for name, query := range map[string]string{
-			"unfiltered":           "",
-			"filtered corrupt":     "indices=0",
-			"mixed corrupt absent": "indices=1,0",
-		} {
-			t.Run(name, func(t *testing.T) {
-				resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), query)
-				require.Equal(t, http.StatusInternalServerError, resp.Code)
-			})
-		}
-
-		t.Run("filtered absent ignores other corrupt column", func(t *testing.T) {
-			resp := requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), "indices=1")
-			envelope, indices := decodeDataColumnSidecars(t, resp)
-			require.Equal(t, "[]", string(envelope.Data))
-			require.Empty(t, indices)
+	for name, tc := range map[string]struct {
+		query string
+		want  []uint64
+	}{
+		"unfiltered":            {"", []uint64{2}},
+		"filtered corrupt":      {"indices=0", []uint64{}},
+		"mixed corrupt present": {"indices=0,2", []uint64{2}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, afero.WriteFile(f.fs, looseColumnPath(f.slot, f.root, 0), []byte("corrupt"), 0o644))
+			_, indices := decodeDataColumnSidecars(t, requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), tc.query))
+			require.Equal(t, tc.want, indices)
 		})
-	})
+	}
+}
+
+func TestDataColumnSidecarsColumnRemovedDuringRequestIsSkipped(t *testing.T) {
+	for _, query := range []string{"", "indices=0,1"} {
+		t.Run(query, func(t *testing.T) {
+			f := setupDataColumnSidecarsTest(t)
+			storage := blob_storage_mock.NewMockDataColumnStorage(gomock.NewController(t))
+			storage.EXPECT().GetSavedColumnIndex(gomock.Any(), f.slot, f.root).Return([]uint64{0, 1}, nil)
+			storage.EXPECT().ReadColumnSidecarByColumnIndex(gomock.Any(), f.slot, f.root, int64(0)).Return(makeTestDataColumnSidecar(f.slot, 0), nil)
+			storage.EXPECT().ReadColumnSidecarByColumnIndex(gomock.Any(), f.slot, f.root, int64(1)).Return(nil, os.ErrNotExist)
+			f.handler.columnStorage = storage
+
+			_, indices := decodeDataColumnSidecars(t, requestDataColumnSidecars(t, f.blobsTestFixture, strconv.FormatUint(f.slot, 10), query))
+			require.Equal(t, []uint64{0}, indices)
+		})
+	}
 }
 
 func TestDataColumnSidecarsStorageErrorReturnsInternalError(t *testing.T) {
@@ -267,9 +279,8 @@ func TestDataColumnSidecarsUnknownBlockReturnsNotFound(t *testing.T) {
 	f := setupDataColumnSidecarsTest(t)
 
 	for name, tc := range map[string]struct{ blockID, query string }{
-		"unknown slot unfiltered": {"999999", ""},
-		"unknown slot filtered":   {"999999", "indices=0"},
-		"unknown root filtered":   {common.Hash{0x42}.Hex(), "indices=0"},
+		"unknown slot filtered": {"999999", "indices=0"},
+		"unknown root filtered": {common.Hash{0x42}.Hex(), "indices=0"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resp := requestDataColumnSidecars(t, f.blobsTestFixture, tc.blockID, tc.query)

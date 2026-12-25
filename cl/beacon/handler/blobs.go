@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -180,12 +181,8 @@ func blobsFromColumnsError(err error) error {
 
 func (a *ApiHandler) GetEthV1DebugBeaconDataColumnSidecars(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	ctx := r.Context()
-	var requestedIndices []uint64
-	if _, err := parseSelector(r, "indices", func(value string) (uint64, error) {
-		index, err := strconv.ParseUint(value, 10, 64)
-		requestedIndices = append(requestedIndices, index)
-		return index, err
-	}); err != nil {
+	selectedIndices, err := parseSelector(r, "indices", func(value string) (uint64, error) { return strconv.ParseUint(value, 10, 64) })
+	if err != nil {
 		return nil, err
 	}
 	tx, err := a.indiciesDB.BeginRo(ctx)
@@ -219,14 +216,19 @@ func (a *ApiHandler) GetEthV1DebugBeaconDataColumnSidecars(w http.ResponseWriter
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
-	if requestedIndices != nil {
-		savedIndices := columnIndices
-		columnIndices = slices.DeleteFunc(requestedIndices, func(index uint64) bool { return !slices.Contains(savedIndices, index) })
+	if selectedIndices != nil {
+		columnIndices = slices.DeleteFunc(columnIndices, func(index uint64) bool {
+			_, ok := selectedIndices[index]
+			return !ok
+		})
 	}
 	// read the columns
 	dataColumnSidecars := []*cltypes.DataColumnSidecar{}
 	for _, index := range columnIndices {
 		sidecar, err := a.columnStorage.ReadColumnSidecarByColumnIndex(ctx, *slot, blockRoot, int64(index))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 		}
