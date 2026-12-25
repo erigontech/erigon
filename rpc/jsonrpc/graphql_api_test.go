@@ -200,11 +200,14 @@ func TestGraphQLCallStatus(t *testing.T) {
 		initCode hexutil.Bytes
 		status   uint64
 		data     hexutil.Bytes
+		gasUsed  uint64
 	}{
-		{"success", hexutil.Bytes{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3}, 1, hexutil.Bytes{0x01}},
-		{"revert", hexutil.Bytes{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xfd}, 0, hexutil.Bytes{0x01}},
-		{"invalidOpcode", hexutil.Bytes{0xfe}, 0, nil},
-		{"outOfGas", hexutil.Bytes{0x5b, 0x60, 0x00, 0x56}, 0, nil},
+		{"success", hexutil.Bytes{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3}, 1, hexutil.Bytes{0x01}, 53_354},
+		{"revert", hexutil.Bytes{0x60, 0x01, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xfd}, 0, hexutil.Bytes{0x01}, 53_154},
+		{"invalidOpcode", hexutil.Bytes{0xfe}, 0, nil, 100_000},
+		{"outOfGas", hexutil.Bytes{0x5b, 0x60, 0x00, 0x56}, 0, nil, 100_000},
+		// The inner CREATE runs the init code 0xfe and fails, the outer call stops normally.
+		{"failedInnerCreate", hexutil.Bytes{0x60, 0xfe, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x00}, 1, nil, 99_769},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -212,6 +215,7 @@ func TestGraphQLCallStatus(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tt.status, got.Status)
 			require.Equal(t, tt.data, got.Data)
+			require.Equal(t, tt.gasUsed, got.GasUsed)
 		})
 	}
 }
