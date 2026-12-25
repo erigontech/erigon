@@ -485,11 +485,12 @@ func TestAssemblerLimitsCopies(t *testing.T) {
 			h.send(fmt.Sprint(i), testCells(1, blobs)...)
 		}
 		require.Equal(t, limit/blobs*blobs, h.blocks[testRoot].queuedCopies, "a source queues each cell once")
-		require.NotZero(t, limit%blobs, "the block takes only a part of the last message")
-		repeated := slices.Concat(testCells(1, blobs), testCells(1, blobs))
-		require.ErrorIs(t, h.addCells("last", testRoot, repeated), errQueueFull)
+		h.send("fair share", testCells(1, blobs)...)
 		require.Equal(t, limit, h.blocks[testRoot].queuedCopies)
-		require.Equal(t, blobs-1, h.blocks[testRoot].sources["last"].copies)
+		require.Equal(t, blobs, h.blocks[testRoot].sources["fair share"].copies)
+		require.ErrorIs(t, h.addCells("last", testRoot, testCells(1, blobs)), errQueueFull)
+		require.Equal(t, limit, h.blocks[testRoot].queuedCopies)
+		require.Equal(t, blobs/2, h.blocks[testRoot].sources["last"].copies)
 		other := common.Hash{2}
 		h.addBlock(testBlock(other, 11, blobs, 1))
 		require.NoError(t, h.addCells("a", other, testCells(1, blobs)))
@@ -631,16 +632,20 @@ func TestAssemblerDropsCellsAfterFailedCheck(t *testing.T) {
 
 func TestAssemblerMakesRoom(t *testing.T) {
 	const blobs = 21
+	start := map[string]int{"large/1": 21, "large/2": 21, "small/1": 10}
 	for _, tc := range []struct {
-		name  string
-		cells []das.PartialCell
-		want  map[string]int
+		name   string
+		budget int
+		cells  []das.PartialCell
+		want   map[string]int
 	}{
-		{name: "source with fewer copies", cells: testCells(1, 5), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 5}},
-		{name: "source with as many copies", cells: slices.Concat(testCells(1, blobs), testCells(2, blobs)), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 21}},
-		{name: "repeated cell", cells: slices.Concat(testCells(1, 1), testCells(1, 1)), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 1}},
-		{name: "cells that are not needed", cells: testCells(9, blobs), want: map[string]int{"large/1": 21, "large/2": 21, "small/1": 10}},
-		{name: "only first copies", cells: testCells(5, blobs), want: map[string]int{"large/1": 21, "large/2": 21, "small/1": 10}},
+		{name: "for each new copy", budget: 52, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/1": 5}},
+		{name: "only what is missing", budget: 54, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 18, "small/1": 10, "new/1": 5}},
+		{name: "at most half", budget: 52, cells: slices.Concat(testCells(1, blobs), testCells(2, blobs)), want: map[string]int{"large/1": 21, "small/1": 10, "new/1": 21}},
+		{name: "more copies than the budget has cells left", budget: 30, cells: testCells(1, 5), want: map[string]int{"large/1": 21, "large/2": 16, "small/1": 10, "new/1": 5}},
+		{name: "not if there is enough", budget: 60, cells: slices.Concat(testCells(1, 1), testCells(1, 1)), want: map[string]int{"large/1": 21, "large/2": 21, "small/1": 10, "new/1": 1}},
+		{name: "not for cells that are not needed", budget: 52, cells: testCells(9, blobs), want: start},
+		{name: "not for first copies", budget: 52, cells: testCells(5, blobs), want: start},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -652,7 +657,7 @@ func TestAssemblerMakesRoom(t *testing.T) {
 				require.NoError(t, h.sendColumns("oldest", []uint64{1, 2, 3}, blobs, testCell))
 				require.NoError(t, h.sendColumns("large", []uint64{1, 2, 4}, blobs, testCell))
 				h.send("small", testCells(1, 10)...)
-				h.setBudget(52)
+				h.setBudget(tc.budget)
 				_ = h.addCells("new", testRoot, tc.cells)
 
 				queued := h.queuedCells()
@@ -953,6 +958,24 @@ func TestAssemblerStopsOnShutdown(t *testing.T) {
 			time.Sleep(time.Minute)
 			require.Len(t, h.completedCalls(), 1)
 		})
+	})
+	t.Run("during a batch", func(t *testing.T) {
+		for range 20 { // a free slot and the cancelled context are ready at the same time
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				h.ctx = ctx
+				h.hold = make(chan struct{})
+				h.start(1, 1, 2)
+				h.send("a", testCell(1, 0))
+				synctest.Wait()
+				h.send("a", testCell(2, 0))
+				cancel()
+				close(h.hold)
+				synctest.Wait()
+				require.Equal(t, []int{1}, h.batchSizes())
+			})
+		}
 	})
 	t.Run("checking the sources of a failed batch", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {

@@ -181,6 +181,7 @@ func (a *assembler) addBlock(info blockInfo) {
 		oldest.clearQueue()
 		delete(a.blocks, oldest.root)
 	}
+	info.columns = slices.Clone(info.columns)
 	ctx, drop := context.WithCancel(a.ctx)
 	b := &block{
 		blockInfo: info,
@@ -201,9 +202,10 @@ func (a *assembler) addBlock(info blockInfo) {
 	a.blocks[info.root] = b
 }
 
-// addCells queues cells for verification. They must have passed every other gossip rule. Cells of columns that are not
-// needed are ignored. The caller has to get cells that are still missing later from another source: after an error, some
-// or all of them were dropped, and queued cells can turn out to be invalid or make room for those of other sources.
+// addCells queues cells for verification. They must be different cells that have passed every other gossip rule. Cells of
+// columns that are not needed are ignored. The caller has to get cells that are still missing later from another source:
+// after an error, some or all of them were dropped, and queued cells can turn out to be invalid or make room for those of
+// other sources.
 func (a *assembler) addCells(from string, root common.Hash, cells []das.PartialCell) error {
 	if len(cells) == 0 {
 		return nil
@@ -246,24 +248,31 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		return errInvalidCell
 	}
 
+	copies := 0
+	for _, cell := range cells {
+		if b.wants(s, cell) && len(b.columns[cell.Column].queued[cell.Blob]) > 0 {
+			copies++
+		}
+	}
+	// A copy from another source is queued as well: the oldest one can be lost with an invalid cell of its source, and
+	// a peer does not send a cell again. To bound the memory, the block takes no more copies than its budget has cells
+	// left. After that, a copy is only queued in place of another one. The oldest copy of a cell always has room.
+	room := max(0, b.budget-b.queuedCopies)
+	if copies > room {
+		room += b.makeRoom(s, copies-room)
+	}
 	full := false
 	for _, cell := range cells {
+		if !b.wants(s, cell) {
+			continue
+		}
 		c := b.columns[cell.Column]
-		if c == nil || c.cells[cell.Blob] != nil {
-			continue
-		}
-		queued := c.queued[cell.Blob]
-		if slices.ContainsFunc(queued, func(q queuedCell) bool { return q.source == s }) {
-			continue
-		}
-		// A copy from another source is queued as well: the oldest one can be lost with an invalid cell of its source,
-		// and a peer does not send a cell again. To bound the memory, a copy is only taken while there are fewer copies
-		// than the budget has cells left. The oldest copy of a cell always has room.
-		if len(queued) > 0 {
-			if b.queuedCopies >= b.budget && !b.makeRoom(s) {
+		if len(c.queued[cell.Blob]) > 0 {
+			if room == 0 {
 				full = true
 				continue
 			}
+			room--
 			s.copies++
 			b.queuedCopies++
 		}
@@ -280,36 +289,38 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 	return nil
 }
 
-// makeRoom drops copies of one column from the source with the most copies, but leaves it at least as many as s will
-// have. It returns false if no source has more. It takes the last column, which is verified last.
-func (b *block) makeRoom(s *source) bool {
+// wants reports whether the cell is needed, not verified yet and not queued by the source.
+func (b *block) wants(s *source, cell das.PartialCell) bool {
+	c := b.columns[cell.Column]
+	return c != nil && c.cells[cell.Blob] == nil &&
+		!slices.ContainsFunc(c.queued[cell.Blob], func(q queuedCell) bool { return q.source == s })
+}
+
+// makeRoom drops up to n copies of the source with the most copies, so that s can have them. It takes at most half of
+// the difference between the two. It starts with the last column, which is verified last.
+func (b *block) makeRoom(s *source, n int) (dropped int) {
 	largest := s
 	for _, other := range b.sources {
 		if other.copies > largest.copies {
 			largest = other
 		}
 	}
-	spare := largest.copies - s.copies - 1
-	if spare <= 0 {
-		return false
-	}
+	n = min(n, (largest.copies-s.copies)/2)
 	for _, index := range slices.Backward(b.blockInfo.columns) {
 		c := b.columns[index]
-		dropped := 0
 		for blob, queued := range c.queued {
-			i := slices.IndexFunc(queued, func(q queuedCell) bool { return q.source == largest })
-			if i > 0 && dropped < spare {
+			if dropped == n {
+				return dropped
+			}
+			if i := slices.IndexFunc(queued, func(q queuedCell) bool { return q.source == largest }); i > 0 {
 				c.queued[blob] = slices.Delete(queued, i, i+1)
+				largest.copies--
+				b.queuedCopies--
 				dropped++
 			}
 		}
-		if dropped > 0 {
-			largest.copies -= dropped
-			b.queuedCopies -= dropped
-			break
-		}
 	}
-	return true
+	return dropped
 }
 
 // reject takes no more cells from the source. This costs budget to limit how many sources can send invalid cells.
@@ -341,6 +352,9 @@ func (b *block) clearQueue() {
 func (b *block) filterCopies(c *column, blob int, keep func(queuedCell) bool) {
 	b.countCopies(c.queued[blob], -1)
 	c.queued[blob] = slices.DeleteFunc(c.queued[blob], func(q queuedCell) bool { return !keep(q) })
+	if len(c.queued[blob]) == 0 {
+		c.queued[blob] = nil // frees the array
+	}
 	b.countCopies(c.queued[blob], 1)
 }
 
@@ -436,7 +450,7 @@ func (a *assembler) nextBatch(b *block) (batch []*message) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	limit := b.batchLimit()
-	if limit <= 0 {
+	if limit <= 0 || b.ctx.Err() != nil {
 		b.clearQueue()
 	}
 
