@@ -40,7 +40,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
 	"github.com/erigontech/erigon/cl/pool"
-	"github.com/erigontech/erigon/cl/telemetry"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -368,7 +367,10 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 			})
 			continue
 		}
-		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAttestation(attestationWithGossipData.SubnetID), encodedSSZ); err != nil {
+		publishCtx, pub := a.attTelemetry.Submit(r.Context(), topicForkDigest, attestationWithGossipData.SubnetID, attestation)
+		err = a.gossipManager.PublishToForkDigest(publishCtx, topicForkDigest, gossip.TopicNameBeaconAttestation(attestationWithGossipData.SubnetID), encodedSSZ)
+		pub.Abandon()
+		if err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish attestation to gossip", "err", err)
 			failures = append(failures, poolingFailure{
 				Index:   i,
@@ -685,6 +687,12 @@ func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *h
 }
 
 func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter, r *http.Request) {
+	if v := r.Header.Get("Eth-Consensus-Version"); v != "" {
+		if version, err := clparams.StringToClVersion(v); err == nil && version >= clparams.IzarVersion {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("attestation aggregation is disabled in Izar")).WriteTo(w)
+			return
+		}
+	}
 	req, err := a.decodeSignedAggregatesAndProofs(w, r)
 	if err != nil {
 		beaconhttp.WrapEndpointError(err).WriteTo(w)
@@ -699,6 +707,10 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 		}
 		epoch := v.Message.Aggregate.Data.Slot / a.beaconChainCfg.SlotsPerEpoch
 		version := a.beaconChainCfg.GetCurrentStateVersion(epoch)
+		if version >= clparams.IzarVersion {
+			failures = append(failures, poolingFailure{Index: idx, Message: "attestation aggregation is disabled in Izar"})
+			continue
+		}
 		if version >= clparams.ElectraVersion && v.Message.Aggregate.CommitteeBits == nil {
 			failures = append(failures, poolingFailure{Index: idx, Message: "invalid aggregate and proof: missing committee bits"})
 			continue
@@ -740,10 +752,7 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 			continue
 		}
-		publishCtx, publication := a.pqTelemetry.SubmitAggregate(r.Context(), v, gossip.Topic(topicForkDigest, gossip.TopicNameBeaconAggregateAndProof), telemetry.DutyLink{})
-		err = a.gossipManager.PublishToForkDigest(publishCtx, topicForkDigest, gossip.TopicNameBeaconAggregateAndProof, encodedSSZ)
-		publication.Abandon()
-		if err != nil {
+		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAggregateAndProof, encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish aggregate and proof to gossip", "err", err)
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 		}

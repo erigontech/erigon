@@ -88,6 +88,21 @@ func TestProposalWindowSubscribesEveryAttestationSubnetUntilTheProposalSlotEnds(
 	c.subscribeForUpcomingProposal()
 }
 
+func TestProposalWindowSubscribesOnlySubnetZeroAtIzar(t *testing.T) {
+	proposalSlot := uint64(testHeadSlot + 20)
+	c, gossipManager, clock := newProposalWindowTest(t, proposalSlot-proposalWindowSlots, proposalSlot)
+	c.netConfig.AttestationSubnetCountIzar = 1
+	require.NoError(t, c.syncedData.ViewHeadState(func(s *state.CachingBeaconState) error {
+		s.SetVersion(clparams.IzarVersion)
+		return nil
+	}))
+	expiry := time.Unix(1_700_000_000, 0)
+	clock.EXPECT().GetSlotTime(proposalSlot + 1).Return(expiry)
+	gossipManager.EXPECT().SubscribeWithExpiry(gossip.TopicNameBeaconAttestation(0), expiry).Times(1)
+
+	c.subscribeForUpcomingProposal()
+}
+
 func TestProposalWindowDoesNotSubscribeBeforeTheWindow(t *testing.T) {
 	proposalSlot := uint64(testHeadSlot + 20)
 	c, _, _ := newProposalWindowTest(t, proposalSlot-proposalWindowSlots-1, proposalSlot)

@@ -66,6 +66,7 @@ type fcrView struct {
 	unrealized       solid.Checkpoint
 	headBalances     *fcrBalances
 	gloas            bool
+	izar             bool
 	ranges           map[fcrRange]fcrRangeWeights
 	scores           map[*fcrBalances]map[common.Hash]uint64
 	seen             []uint32
@@ -125,7 +126,7 @@ func (v *fcrView) rangeWeights(b *fcrBalances, start, end uint64) fcrRangeWeight
 			}
 		}
 	}
-	if (start+v.slotsPerEpoch-1)/v.slotsPerEpoch < (end+1)/v.slotsPerEpoch {
+	if !v.izar && (start+v.slotsPerEpoch-1)/v.slotsPerEpoch < (end+1)/v.slotsPerEpoch {
 		weights.total = b.total
 	} else {
 		weights.total = max(weights.total, v.balanceIncrement)

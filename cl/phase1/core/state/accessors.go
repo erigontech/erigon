@@ -179,36 +179,41 @@ func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []ui
 }
 
 func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {
+	valid, _, _, err := IsValidIndexedAttestationWithStats(b, att)
+	return valid, err
+}
+
+func IsValidIndexedAttestationWithStats(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (valid bool, fresh, cacheHits uint64, err error) {
 	inds := att.AttestingIndices
 	if err := ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), inds); err != nil {
-		return false, err
+		return false, 0, 0, err
 	}
 
 	if b.Version() >= clparams.IzarVersion {
 		if last := inds.Get(inds.Length() - 1); last >= uint64(b.ValidatorLength()) {
-			return false, fmt.Errorf("isValidIndexedAttestation: attesting index %d is out of range", last)
+			return false, 0, 0, fmt.Errorf("isValidIndexedAttestation: attesting index %d is out of range", last)
 		}
 		if att.XMSSSignatures == nil || att.XMSSSignatures.Len() != inds.Length() {
 			got := 0
 			if att.XMSSSignatures != nil {
 				got = att.XMSSSignatures.Len()
 			}
-			return false, fmt.Errorf("isValidIndexedAttestation: signature count %d does not match attesting indices count %d", got, inds.Length())
+			return false, 0, 0, fmt.Errorf("isValidIndexedAttestation: signature count %d does not match attesting indices count %d", got, inds.Length())
 		}
 		domain, err := b.GetDomain(b.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
 		if err != nil {
-			return false, fmt.Errorf("unable to get the domain: %w", err)
+			return false, 0, 0, fmt.Errorf("unable to get the domain: %w", err)
 		}
 		signingRoot, err := fork.ComputeSigningRoot(att.Data, domain)
 		if err != nil {
-			return false, fmt.Errorf("unable to get signing root: %w", err)
+			return false, 0, 0, fmt.Errorf("unable to get signing root: %w", err)
 		}
 		msg := pq.SigningMessage(signingRoot)
 		items := make([]pq.XMSSVerifyItem, inds.Length())
 		for i := range items {
 			val, err := b.ValidatorForValidatorIndex(int(inds.Get(i)))
 			if err != nil {
-				return false, err
+				return false, 0, 0, err
 			}
 			sig := att.XMSSSignatures.Get(i)
 			items[i] = pq.XMSSVerifyItem{
@@ -217,10 +222,11 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 				Signature: sig[:],
 			}
 		}
-		if err := pq.VerifyBatch(items); err != nil {
-			return false, err
+		fresh, cacheHits, err = pq.VerifyBatchWithStats(items)
+		if err != nil {
+			return false, fresh, cacheHits, err
 		}
-		return true, nil
+		return true, fresh, cacheHits, nil
 	}
 
 	pks := make([][]byte, 0, inds.Length())
@@ -233,27 +239,27 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 		pks = append(pks, pk)
 		return nil
 	}); err != nil {
-		return false, err
+		return false, 0, 0, err
 	}
 
 	domain, err := b.GetDomain(b.BeaconConfig().DomainBeaconAttester, att.Data.Target.Epoch)
 	if err != nil {
-		return false, fmt.Errorf("unable to get the domain: %w", err)
+		return false, 0, 0, fmt.Errorf("unable to get the domain: %w", err)
 	}
 
 	signingRoot, err := fork.ComputeSigningRoot(att.Data, domain)
 	if err != nil {
-		return false, fmt.Errorf("unable to get signing root: %w", err)
+		return false, 0, 0, fmt.Errorf("unable to get signing root: %w", err)
 	}
 
-	valid, err := bls.VerifyAggregate(att.Signature[:], signingRoot[:], pks)
+	valid, err = bls.VerifyAggregate(att.Signature[:], signingRoot[:], pks)
 	if err != nil {
-		return false, fmt.Errorf("error while validating signature: %w", err)
+		return false, 0, 0, fmt.Errorf("error while validating signature: %w", err)
 	}
 	if !valid {
-		return false, errors.New("invalid aggregate signature")
+		return false, 0, 0, errors.New("invalid aggregate signature")
 	}
-	return true, nil
+	return true, 0, 0, nil
 }
 
 func ValidateIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, inds *solid.RawUint64List) error {

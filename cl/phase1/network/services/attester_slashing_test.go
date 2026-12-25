@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
@@ -98,4 +99,54 @@ func TestAttesterSlashingServiceIgnoresSlashingFromGloas(t *testing.T) {
 
 	require.ErrorIs(t, err, ErrIgnore)
 	require.Empty(t, opPool.AttesterSlashingsPool.Raw())
+}
+
+func TestAttesterSlashingServiceIzar(t *testing.T) {
+	f := newPQGossipFixture(t)
+	newStore := func(t *testing.T) (*forkchoice.ForkChoiceStore, pool.OperationsPool) {
+		t.Helper()
+		opPool := pool.NewOperationsPool(f.cfg)
+		store, err := forkchoice.NewForkChoiceStore(f.clock, f.headState, nil, opPool, nil, beaconevents.NewEventEmitter(), f.syncedData, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+		require.NoError(t, err)
+		return store, opPool
+	}
+	newSlashing := func(signer uint64) *cltypes.AttesterSlashing {
+		slashing := cltypes.NewAttesterSlashing(clparams.IzarVersion)
+		for i, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+			att.AttestingIndices.Append(f.committee[0])
+			att.Data.BeaconBlockRoot = common.Hash{byte(i + 1)}
+			var sig solid.XMSSSignature
+			signed := f.sign(t, signer, f.signingRoot(t, att.Data, f.cfg.DomainBeaconAttester))
+			copy(sig[:], signed[:])
+			att.XMSSSignatures.Append(&sig)
+		}
+		return slashing
+	}
+
+	t.Run("valid xmss slashing accepted", func(t *testing.T) {
+		store, opPool := newStore(t)
+		require.NoError(t, NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, newSlashing(f.committee[0])))
+		require.Len(t, opPool.AttesterSlashingsPool.Raw(), 1)
+	})
+
+	t.Run("invalid xmss signature rejected", func(t *testing.T) {
+		store, opPool := newStore(t)
+		err := NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, newSlashing(f.committee[1]))
+		require.ErrorIs(t, err, pq.ErrInvalidSignature)
+		require.NotErrorIs(t, err, ErrIgnore)
+		require.Empty(t, opPool.AttesterSlashingsPool.Raw())
+	})
+
+	t.Run("too many signatures rejected before empty intersection ignore", func(t *testing.T) {
+		store, opPool := newStore(t)
+		slashing := cltypes.NewAttesterSlashing(clparams.IzarVersion)
+		for i := range f.cfg.MaxAttesterSlashingSignaturesPerBlock {
+			slashing.Attestation_1.AttestingIndices.Append(i)
+		}
+		slashing.Attestation_2.AttestingIndices.Append(f.cfg.MaxAttesterSlashingSignaturesPerBlock)
+		err := NewAttesterSlashingService(store).ProcessMessage(t.Context(), nil, slashing)
+		require.ErrorContains(t, err, "too many attester slashing signatures")
+		require.NotErrorIs(t, err, ErrIgnore)
+		require.Empty(t, opPool.AttesterSlashingsPool.Raw())
+	})
 }

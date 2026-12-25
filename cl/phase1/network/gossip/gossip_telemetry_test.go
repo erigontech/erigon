@@ -144,47 +144,75 @@ func (a *aggregateExporter) Export(_ context.Context, records []sdklog.Record) e
 func (*aggregateExporter) Shutdown(context.Context) error   { return nil }
 func (*aggregateExporter) ForceFlush(context.Context) error { return nil }
 
-func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorRecordsAggregates() {
+func (s *newPubsubValidatorTestSuite) TestNewPubsubValidatorRecordsSampledAttestations() {
 	for _, name := range []string{"PROTOCOL", "ENDPOINT", "CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY"} {
 		s.T().Setenv("OTEL_EXPORTER_OTLP_LOGS_"+name, "")
 		s.T().Setenv("OTEL_EXPORTER_OTLP_"+name, "")
 	}
 	s.T().Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-1")
-	exporter := &aggregateExporter{}
-	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyPQ, Exporter: exporter})
+	exporter := &attReceivedExporter{}
+	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyCLAttestation, Exporter: exporter})
 	s.Require().NoError(err)
 	defer func() { _ = em.Shutdown(context.Background()) }()
-	s.gm.SetPQTelemetry(telemetry.NewPQ(em, telemetry.PQContext{Chain: telemetry.Chain{SlotDuration: 12 * time.Second}}))
+	s.gm.SetAttestationTelemetry(telemetry.NewCLAttestation(em, telemetry.CLAttestationConfig{
+		Chain:         telemetry.Chain{SlotDuration: 12 * time.Second},
+		SlotsPerEpoch: 32,
+		SlotPositions: []uint64{4},
+	}))
 
-	var withAttempt int
-	process := func(ctx context.Context, _ *uint64, msg any) error {
-		if telemetry.AggregateAttemptFrom(ctx) != nil {
-			withAttempt++
-		}
-		if msg == "invalid" {
-			return errors.New("invalid aggregate")
-		}
-		return errors.New("ignore: block not seen")
-	}
 	decode := func(_ peer.ID, data []byte, _ clparams.StateVersion) (any, error) {
-		if string(data) == "bad ssz" {
-			return nil, errors.New("bad ssz")
+		slot := uint64(4)
+		if string(data) == "unsampled" {
+			slot = 5
 		}
-		return string(data), nil
+		return testSingleAttMsg{single: &solid.SingleAttestation{
+			CommitteeIndex: 1,
+			AttesterIndex:  7,
+			Data:           &solid.AttestationData{Slot: slot},
+		}}, nil
 	}
-	validator := s.gm.newPubsubValidator(&mockService{decodeFunc: decode, processFunc: process})
-	for _, payload := range []string{"unknown block", "invalid", "bad ssz"} {
-		msg := createMockMessage("/eth2/abcd1234/beacon_aggregate_and_proof/ssz_snappy", utils.CompressSnappy([]byte(payload)))
+	validator := s.gm.newPubsubValidator(&mockService{decodeFunc: decode, processFunc: func(context.Context, *uint64, any) error { return nil }})
+	for _, payload := range []string{"sampled", "unsampled"} {
+		msg := createMockMessage("/eth2/abcd1234/beacon_attestation_0/ssz_snappy", utils.CompressSnappy([]byte(payload)))
 		msg.ID = payload
-		validator(context.Background(), peer.ID("peer"), msg)
+		s.Equal(pubsub.ValidationAccept, validator(context.Background(), peer.ID("peer"), msg))
 	}
-	// Not an aggregate.
-	validator(context.Background(), peer.ID("peer"), createMockMessage("/eth2/abcd1234/beacon_block/ssz_snappy", utils.CompressSnappy([]byte("good"))))
-
 	s.Require().NoError(em.Flush(context.Background()))
-	s.Equal(2, withAttempt)
-	s.Equal([]string{"ignored/not_decoded", "rejected/not_decoded", "rejected/malformed"}, exporter.results)
+	s.Equal([]uint64{4}, exporter.slots)
 }
+
+type testSingleAttMsg struct{ single *solid.SingleAttestation }
+
+func (m testSingleAttMsg) GetSingleAttestation() *solid.SingleAttestation { return m.single }
+
+type attReceivedExporter struct {
+	mu    sync.Mutex
+	slots []uint64
+}
+
+func (a *attReceivedExporter) Export(_ context.Context, records []sdklog.Record) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := range records {
+		if records[i].EventName() != "eth.cl.object_received" {
+			continue
+		}
+		records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
+			if kv.Key == "eth.cl.object" {
+				for _, field := range kv.Value.AsMap() {
+					if field.Key == "slot" {
+						a.slots = append(a.slots, uint64(field.Value.AsInt64()))
+					}
+				}
+			}
+			return true
+		})
+	}
+	return nil
+}
+
+func (*attReceivedExporter) Shutdown(context.Context) error   { return nil }
+func (*attReceivedExporter) ForceFlush(context.Context) error { return nil }
 
 type attemptExporter struct {
 	mu sync.Mutex
@@ -250,16 +278,15 @@ func (p *publicationExporter) Export(_ context.Context, records []sdklog.Record)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := range records {
-		prefix := map[string]string{"eth.cl.object_publication": "eth.cl.", "pq.aggregate_publication": "pq."}[records[i].EventName()]
-		if prefix == "" {
+		if records[i].EventName() != "eth.cl.object_publication" {
 			continue
 		}
 		records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
 			for _, field := range kv.Value.AsMap() {
 				switch {
-				case string(kv.Key) == prefix+"result" && field.Key == "outcome":
+				case kv.Key == "eth.cl.result" && field.Key == "outcome":
 					p.outcomes = append(p.outcomes, field.Value.AsString())
-				case string(kv.Key) == prefix+"message":
+				case kv.Key == "eth.cl.message":
 					p.messages = append(p.messages, string(field.Key)+"="+field.Value.AsString())
 				}
 			}
@@ -289,12 +316,12 @@ func TestPublishRecordsThePublication(t *testing.T) {
 	}
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-1")
 	exporter := &publicationExporter{}
-	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyCL + "," + telemetry.FamilyPQ, Exporter: exporter})
+	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyCL + "," + telemetry.FamilyCLAttestation, Exporter: exporter})
 	require.NoError(t, err)
 	defer func() { _ = em.Shutdown(context.Background()) }()
 	chain := telemetry.Chain{SlotDuration: 12 * time.Second}
 	cl := telemetry.NewCL(em, chain)
-	pq := telemetry.NewPQ(em, telemetry.PQContext{Chain: chain})
+	att := telemetry.NewCLAttestation(em, telemetry.CLAttestationConfig{Chain: chain, SlotsPerEpoch: 32, SlotPositions: []uint64{4}})
 
 	mainnet := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	h, err := libp2p.New(libp2p.NoListenAddrs)
@@ -309,6 +336,7 @@ func TestPublishRecordsThePublication(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	p2p := mock_services.NewMockP2PManager(ctrl)
 	p2p.EXPECT().Host().Return(h).AnyTimes()
+	p2p.EXPECT().Pubsub().Return(ps).AnyTimes()
 	p2p.EXPECT().BandwidthCounter().Return(nil).AnyTimes()
 	digest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
 	clock := eth_clock.NewMockEthereumClock(ctrl)
@@ -317,7 +345,7 @@ func TestPublishRecordsThePublication(t *testing.T) {
 		clock, false, 0, datasize.MB, datasize.MB, false)
 	defer gm.Close()
 	gm.SetTelemetry(cl)
-	gm.SetPQTelemetry(pq)
+	gm.SetAttestationTelemetry(att)
 	join := func(name string) string {
 		topic := composeTopic(digest, name)
 		handle, err := ps.Join(topic)
@@ -359,17 +387,171 @@ func TestPublishRecordsThePublication(t *testing.T) {
 	require.Equal(t, []string{"failed"}, outcomes)
 	require.Equal(t, []string{"missing=not_applicable"}, messages)
 
-	topic = join(gossipnames.TopicNameBeaconAggregateAndProof)
-	committeeBits := solid.NewBitVector(16)
-	require.NoError(t, committeeBits.SetBitAt(0, true))
-	aggregate := &cltypes.SignedAggregateAndProof{Message: &cltypes.AggregateAndProof{Aggregate: &solid.Attestation{
-		AggregationBits: solid.BitlistFromBytes([]byte{0x03}, 2048), Data: &solid.AttestationData{}, CommitteeBits: committeeBits,
-	}}}
-	ctx, publication := pq.SubmitAggregate(t.Context(), aggregate, topic, telemetry.DutyLink{})
-	require.NoError(t, gm.PublishToForkDigest(ctx, digest, gossipnames.TopicNameBeaconAggregateAndProof, []byte("aggregate")))
+	topic = join(gossipnames.TopicNameBeaconAttestation(0))
+	single := &solid.SingleAttestation{CommitteeIndex: 0, AttesterIndex: 3, Data: &solid.AttestationData{Slot: 4}}
+	ctx, publication := att.Submit(t.Context(), digest, 0, single)
+	require.NoError(t, gm.PublishToForkDigest(ctx, digest, gossipnames.TopicNameBeaconAttestation(0), []byte("attestation")))
 	publication.Abandon()
 	outcomes, messages = exporter.take(t, em)
 	require.Equal(t, []string{"accepted"}, outcomes)
-	id = "0x" + hex.EncodeToString([]byte(gossipnames.MessageID(mainnet.MessageDomainValidSnappy, topic, []byte("aggregate"))))
-	require.ElementsMatch(t, []string{"topic=" + topic, "transport=gossipsub", "gossip_message_id=" + id}, messages)
+	id = "0x" + hex.EncodeToString([]byte(gossipnames.MessageID(mainnet.MessageDomainValidSnappy, topic, []byte("attestation"))))
+	require.ElementsMatch(t, []string{"topic=" + topic, "gossip_id=" + id}, messages)
+}
+
+type subEventRecord struct {
+	forkDigest string
+	seq        int64
+	op         string
+	subnets    []int64
+	observedNs int64
+}
+
+type subEventExporter struct {
+	mu      sync.Mutex
+	records []subEventRecord
+}
+
+func (e *subEventExporter) Export(_ context.Context, records []sdklog.Record) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i := range records {
+		if records[i].EventName() != "eth.cl.attestation_subscription" {
+			continue
+		}
+		var rec subEventRecord
+		records[i].WalkAttributes(func(kv attribute.KeyValue) bool {
+			switch kv.Key {
+			case "eth.cl.fork_digest":
+				rec.forkDigest = kv.Value.AsString()
+			case "eth.cl.subscription_seq":
+				rec.seq = kv.Value.AsInt64()
+			case "eth.cl.operation":
+				rec.op = kv.Value.AsString()
+			case "eth.cl.subnets":
+				for _, v := range kv.Value.AsSlice() {
+					rec.subnets = append(rec.subnets, v.AsInt64())
+				}
+			case "eth.cl.observed":
+				for _, f := range kv.Value.AsMap() {
+					if f.Key == "mono_ns" {
+						var n int64
+						for _, ch := range f.Value.AsString() {
+							n = n*10 + int64(ch-'0')
+						}
+						rec.observedNs = n
+					}
+				}
+			}
+			return true
+		})
+		e.records = append(e.records, rec)
+	}
+	return nil
+}
+
+func (*subEventExporter) Shutdown(context.Context) error   { return nil }
+func (*subEventExporter) ForceFlush(context.Context) error { return nil }
+
+func TestTopicSubscriptionsPreMutationSnapshotAndOrdering(t *testing.T) {
+	for _, name := range []string{"PROTOCOL", "ENDPOINT", "CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY"} {
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_"+name, "")
+		t.Setenv("OTEL_EXPORTER_OTLP_"+name, "")
+	}
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-sub")
+	exporter := &subEventExporter{}
+	em, err := telemetry.New(context.Background(), telemetry.Config{Events: telemetry.FamilyCLAttestation, Exporter: exporter})
+	require.NoError(t, err)
+	defer func() { _ = em.Shutdown(context.Background()) }()
+	att := telemetry.NewCLAttestation(em, telemetry.CLAttestationConfig{
+		Chain:         telemetry.Chain{SlotDuration: 12 * time.Second},
+		SlotsPerEpoch: 32,
+	})
+
+	subscriptions, ps, _ := newStrictTopicSubscriptions(t)
+	topicA := "/eth2/abcd1234/beacon_attestation_3/ssz_snappy"
+	handleA, err := ps.Join(topicA)
+	require.NoError(t, err)
+	require.NoError(t, subscriptions.Add(topicA, handleA, nil))
+
+	topicB := "/eth2/deadbeef/beacon_attestation_5/ssz_snappy"
+	handleB, err := ps.Join(topicB)
+	require.NoError(t, err)
+	subB, err := handleB.Subscribe()
+	require.NoError(t, err)
+	subscriptions.subs[topicB] = &TopicSubscription{
+		topic:  handleB,
+		sub:    subB,
+		expiry: time.Now().Add(time.Hour),
+	}
+
+	subscriptions.SetAttestationTelemetry(att)
+
+	// First subscribe on digest abcd1234 must snapshot [] then subscribe [3].
+	require.NoError(t, subscriptions.SubscribeWithExpiry(topicA, time.Now().Add(time.Hour)))
+	// First unsubscribe on digest deadbeef must snapshot [5] then unsubscribe [5].
+	require.NoError(t, subscriptions.Unsubscribe(topicB))
+
+	// Concurrent subscribe/unsubscribe toggles on topicA must emit strictly ordered seq and observed times.
+	const iterations = 40
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			_ = subscriptions.SubscribeWithExpiry(topicA, time.Now().Add(time.Hour))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			_ = subscriptions.Unsubscribe(topicA)
+		}
+	}()
+	wg.Wait()
+
+	require.NoError(t, em.Flush(context.Background()))
+	exporter.mu.Lock()
+	recs := append([]subEventRecord(nil), exporter.records...)
+	exporter.mu.Unlock()
+
+	var recsA, recsB []subEventRecord
+	for _, r := range recs {
+		switch r.forkDigest {
+		case "0xabcd1234":
+			recsA = append(recsA, r)
+		case "0xdeadbeef":
+			recsB = append(recsB, r)
+		}
+	}
+
+	require.GreaterOrEqual(t, len(recsA), 2)
+	require.Equal(t, "snapshot", recsA[0].op)
+	require.Empty(t, recsA[0].subnets, "initial snapshot before first subscribe must be empty")
+	require.Equal(t, "subscribe", recsA[1].op)
+	require.Equal(t, []int64{3}, recsA[1].subnets)
+
+	require.Len(t, recsB, 2)
+	require.Equal(t, "snapshot", recsB[0].op)
+	require.Equal(t, []int64{5}, recsB[0].subnets, "initial snapshot before first unsubscribe must contain subnet 5")
+	require.Equal(t, "unsubscribe", recsB[1].op)
+	require.Equal(t, []int64{5}, recsB[1].subnets)
+
+	var subscribed bool
+	for i, r := range recsA {
+		require.Equal(t, int64(i), r.seq, "seq must be contiguous")
+		if i > 0 {
+			require.GreaterOrEqual(t, r.observedNs, recsA[i-1].observedNs, "observed must be non-decreasing")
+		}
+		switch r.op {
+		case "snapshot":
+			subscribed = len(r.subnets) > 0
+		case "subscribe":
+			require.False(t, subscribed, "duplicate subscribe at seq %d", r.seq)
+			subscribed = true
+		case "unsubscribe":
+			require.True(t, subscribed, "duplicate unsubscribe at seq %d", r.seq)
+			subscribed = false
+		}
+	}
+	require.Equal(t, subscriptions.Get(topicA).sub != nil, subscribed)
 }

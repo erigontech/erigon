@@ -159,15 +159,17 @@ func (f *ForkChoiceStore) OnFastConfirmation(ctx context.Context, nowMs uint64, 
 	if err := f.loadFastConfirmationStates(view); err != nil {
 		return err
 	}
-	previous := tracker.balances[tracker.rule.previousObserved]
-	current := tracker.balances[tracker.rule.currentObserved]
+	previousKey := f.checkpointForForkChoice(tracker.rule.previousObserved)
+	currentKey := f.checkpointForForkChoice(tracker.rule.currentObserved)
+	previous := tracker.balances[previousKey]
+	current := tracker.balances[currentKey]
 	root := tracker.rule.latestConfirmed(view, previous, current)
 	if f.Slot() != slot || nowMs+uint64(time.Since(started).Milliseconds()) >= slotStart+f.beaconCfg.SecondsPerSlot*1000 {
 		reset()
 		return nil
 	}
 	tracker.rule.confirmedRoot = root
-	tracker.balances = map[solid.Checkpoint]*fcrBalances{tracker.rule.previousObserved: previous, tracker.rule.currentObserved: current}
+	tracker.balances = map[solid.Checkpoint]*fcrBalances{previousKey: previous, currentKey: current}
 	f.publishConfirmation(root, slot)
 	return nil
 }
@@ -178,22 +180,23 @@ func (f *ForkChoiceStore) loadFastConfirmationStates(v *fcrView) error {
 		tracker.balances = make(map[solid.Checkpoint]*fcrBalances)
 	}
 	for _, cp := range []solid.Checkpoint{tracker.rule.previousObserved, tracker.rule.currentObserved} {
-		if _, ok := tracker.balances[cp]; ok {
+		key := f.checkpointForForkChoice(cp)
+		if _, ok := tracker.balances[key]; ok {
 			continue
 		}
-		cs, err := f.getCheckpointState(cp)
+		cs, err := f.getCheckpointState(key)
 		if err != nil {
 			return fmt.Errorf("fast confirmation balance source: %w", err)
 		}
 		b := &fcrBalances{proposerScore: getProposerScore(f, cs), balances: cs.balances, active: make([]bool, len(cs.balances)), slashed: make([]bool, len(cs.balances))}
 		for i, balance := range cs.balances {
-			b.active[i], b.slashed[i] = readFromBitset(cs.actives, i), readFromBitset(cs.slasheds, i)
+			b.active[i], b.slashed[i] = cs.isForkChoiceVoter(i), readFromBitset(cs.slasheds, i)
 			if b.active[i] {
 				b.total += balance
 			}
 		}
 		b.total = max(b.total, v.balanceIncrement)
-		tracker.balances[cp] = b
+		tracker.balances[key] = b
 	}
 	headState, err := f.GetOwnedStateAtBlockRoot(v.head, nil)
 	if err != nil {
@@ -208,14 +211,20 @@ func (f *ForkChoiceStore) loadFastConfirmationStates(v *fcrView) error {
 		firstEpoch = epoch - 2
 	}
 	v.committees = make(map[uint64][]uint32)
-	for e := firstEpoch; e <= epoch; e++ {
-		for slot := e * v.slotsPerEpoch; slot < (e+1)*v.slotsPerEpoch; slot++ {
-			for index := uint64(0); index < headState.CommitteeCount(e); index++ {
-				committee, err := headState.GetBeaconCommitee(slot, index)
-				if err != nil {
-					return err
+	if v.izar {
+		if err := f.loadIzarSlotCommittees(v, firstEpoch, epoch); err != nil {
+			return err
+		}
+	} else {
+		for e := firstEpoch; e <= epoch; e++ {
+			for slot := e * v.slotsPerEpoch; slot < (e+1)*v.slotsPerEpoch; slot++ {
+				for index := uint64(0); index < headState.CommitteeCount(e); index++ {
+					committee, err := headState.GetBeaconCommitee(slot, index)
+					if err != nil {
+						return err
+					}
+					v.committees[slot] = append(v.committees[slot], committee...)
 				}
-				v.committees[slot] = append(v.committees[slot], committee...)
 			}
 		}
 	}
@@ -224,12 +233,93 @@ func (f *ForkChoiceStore) loadFastConfirmationStates(v *fcrView) error {
 			return err
 		}
 	}
+	if v.izar {
+		coreBalance, err := state.GetTotalCoreBalance(headState)
+		if err != nil {
+			return err
+		}
+		set, err := state.GetAttestingSet(headState, epoch)
+		if err != nil {
+			return err
+		}
+		b := &fcrBalances{
+			balances: make([]uint64, headState.ValidatorLength()),
+			active:   make([]bool, headState.ValidatorLength()),
+			slashed:  make([]bool, headState.ValidatorLength()),
+			total:    coreBalance,
+		}
+		for i := range set.Core.Length() {
+			idx := int(set.Core.Get(i))
+			validator, err := headState.ValidatorForValidatorIndex(idx)
+			if err != nil {
+				return err
+			}
+			b.balances[idx] = validator.EffectiveBalance()
+			b.active[idx] = true
+			b.slashed[idx] = validator.Slashed()
+		}
+		v.headBalances = b
+		return nil
+	}
 	b := &fcrBalances{balances: make([]uint64, headState.ValidatorLength()), active: make([]bool, headState.ValidatorLength()), slashed: make([]bool, headState.ValidatorLength()), total: headState.GetTotalActiveBalance()}
 	headState.ForEachValidator(func(validator solid.ValidatorView, index, total int) bool {
 		b.balances[index], b.active[index], b.slashed[index] = validator.EffectiveBalance(), validator.Active(epoch), validator.Slashed()
 		return true
 	})
 	v.headBalances = b
+	return nil
+}
+
+func (f *ForkChoiceStore) loadIzarSlotCommittees(v *fcrView, firstEpoch, epoch uint64) error {
+	type ancestorEpochKey struct {
+		root  common.Hash
+		epoch uint64
+	}
+	baseStates := make(map[common.Hash]*state.CachingBeaconState)
+	epochStates := make(map[ancestorEpochKey]*state.CachingBeaconState)
+	for e := firstEpoch; e <= epoch; e++ {
+		for slot := e * v.slotsPerEpoch; slot < (e+1)*v.slotsPerEpoch; slot++ {
+			ancestor := f.getAncestor(ForkChoiceNode{Root: v.head, PayloadStatus: cltypes.PayloadStatusPending}, slot)
+			if ancestor.Root == (common.Hash{}) {
+				continue
+			}
+			key := ancestorEpochKey{root: ancestor.Root, epoch: e}
+			shufflingSource, ok := epochStates[key]
+			if !ok {
+				base, hasBase := baseStates[ancestor.Root]
+				if !hasBase {
+					var err error
+					base, err = f.GetOwnedStateAtBlockRoot(ancestor.Root, nil)
+					if err != nil {
+						return err
+					}
+					if base == nil {
+						return fmt.Errorf("fast confirmation ancestor state unavailable for %x", ancestor.Root)
+					}
+					baseStates[ancestor.Root] = base
+				}
+				shufflingSource = base
+				if state.Epoch(shufflingSource) < e {
+					var err error
+					shufflingSource, err = base.Copy()
+					if err != nil {
+						return err
+					}
+					if err := transition.DefaultMachine.ProcessSlots(shufflingSource, e*v.slotsPerEpoch); err != nil {
+						return err
+					}
+				}
+				epochStates[key] = shufflingSource
+			}
+			for index := uint64(0); index < shufflingSource.CommitteeCount(e); index++ {
+				committee, err := shufflingSource.GetBeaconCommitee(slot, index)
+				if err != nil {
+					return err
+				}
+				v.committees[slot] = append(v.committees[slot], committee...)
+			}
+		}
+	}
 	return nil
 }
 
@@ -268,6 +358,7 @@ func (f *ForkChoiceStore) fastConfirmationView(slot uint64) (*fcrView, error) {
 		slot: slot, slotsPerEpoch: f.beaconCfg.SlotsPerEpoch, balanceIncrement: f.beaconCfg.EffectiveBalanceIncrement,
 		head: head.Root, finalized: f.finalizedCheckpoint.Load().(solid.Checkpoint), unrealized: f.unrealizedJustifiedCheckpoint.Load().(solid.Checkpoint),
 		blocks: make(map[common.Hash]fcrBlock), gloas: f.beaconCfg.GetCurrentStateVersion(epoch) >= clparams.GloasVersion,
+		izar: f.beaconCfg.GetCurrentStateVersion(epoch) >= clparams.IzarVersion,
 	}
 	var metadataErr error
 	var validatedRoots []common.Hash

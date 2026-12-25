@@ -90,6 +90,8 @@ func maxSSZSizePQ(topicName string, beacon *clparams.BeaconChainConfig) (uint64,
 		return 2 * (beaconBlockHeaderSize + clparams.XMSSSignatureSize), true
 	case topicName == TopicNameExecutionPayloadBid:
 		return sszOffsetSize + clparams.XMSSSignatureSize + executionPayloadBidSize + beacon.MaxBlobCommittmentsPerBlock*kzgCommitmentSize, true
+	case topicName == TopicNameAttesterSlashing:
+		return math.MaxUint64, true
 	default:
 		return 0, false
 	}

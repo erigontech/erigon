@@ -37,17 +37,18 @@ import (
 // run without fork-choice or fork-graph locks. To discard a segment, drop it: nothing
 // is stored and the moved states are not returned.
 type ChainSegment struct {
-	signedBlock      *cltypes.SignedBeaconBlock
-	blockRoot        common.Hash
-	fullValidation   bool
-	parentState      *state.CachingBeaconState
-	parentSlot       uint64
-	precomputedState *state.CachingBeaconState
-	runTransition    bool
-	storeDiffs       bool
-	buildLCUpdate    bool
-	finalizedBlock   *cltypes.SignedBeaconBlock
-	parentBlock      *cltypes.SignedBeaconBlock
+	signedBlock               *cltypes.SignedBeaconBlock
+	blockRoot                 common.Hash
+	fullValidation            bool
+	parentState               *state.CachingBeaconState
+	parentSlot                uint64
+	precomputedState          *state.CachingBeaconState
+	runTransition             bool
+	storeDiffs                bool
+	buildLCUpdate             bool
+	finalizedBlock            *cltypes.SignedBeaconBlock
+	parentBlock               *cltypes.SignedBeaconBlock
+	blockVerificationObserver eth2.BlockVerificationObserver
 
 	postState      *state.CachingBeaconState
 	rewards        *eth2.BlockRewardsCollector
@@ -162,16 +163,17 @@ func (f *forkGraphDisk) beginChainSegmentLocked(signedBlock *cltypes.SignedBeaco
 	finalizedBlock, _ := f.GetBlock(parentState.FinalizedCheckpoint().Root)
 	parentBlock, hasParentBlock := f.GetBlock(block.ParentRoot)
 	seg := &ChainSegment{
-		signedBlock:    signedBlock,
-		blockRoot:      blockRoot,
-		fullValidation: fullValidation,
-		parentState:    parentState,
-		parentSlot:     parentState.Slot(),
-		runTransition:  runTransition,
-		storeDiffs:     f.rcfg.Beacon || f.rcfg.Validator || f.rcfg.Lighthouse,
-		buildLCUpdate:  runTransition && fullValidation && f.rcfg.Beacon && hasParentBlock && block.Version().HasLightClient() && parentState.Version().HasLightClient(),
-		finalizedBlock: finalizedBlock,
-		parentBlock:    parentBlock,
+		signedBlock:               signedBlock,
+		blockRoot:                 blockRoot,
+		fullValidation:            fullValidation,
+		parentState:               parentState,
+		parentSlot:                parentState.Slot(),
+		runTransition:             runTransition,
+		storeDiffs:                f.rcfg.Beacon || f.rcfg.Validator || f.rcfg.Lighthouse,
+		buildLCUpdate:             runTransition && fullValidation && f.rcfg.Beacon && hasParentBlock && block.Version().HasLightClient() && parentState.Version().HasLightClient(),
+		finalizedBlock:            finalizedBlock,
+		parentBlock:               parentBlock,
+		blockVerificationObserver: f.loadBlockVerificationObserver(),
 	}
 	if seg.runTransition {
 		f.highestTransitionSlot = max(f.highestTransitionSlot, block.Slot)
@@ -227,7 +229,7 @@ func (s *ChainSegment) transition() error {
 		blockRewardsCollector := &eth2.BlockRewardsCollector{}
 		var precomputedErr error
 		if s.precomputedState != nil {
-			precomputedErr = transition.TransitionStateFromPrecomputedEpochState(s.precomputedState, s.signedBlock, blockRewardsCollector, s.fullValidation)
+			precomputedErr = transition.TransitionStateFromPrecomputedEpochStateWithObserver(s.precomputedState, s.signedBlock, blockRewardsCollector, s.fullValidation, s.blockVerificationObserver)
 			if precomputedErr == nil {
 				newState = s.precomputedState
 				recordNextEpochStateOutcome("hit", block.Slot)
@@ -236,7 +238,7 @@ func (s *ChainSegment) transition() error {
 			}
 		}
 		if s.precomputedState == nil || precomputedErr != nil {
-			if invalidBlockErr := transition.TransitionState(newState, s.signedBlock, blockRewardsCollector, s.fullValidation); invalidBlockErr != nil {
+			if invalidBlockErr := transition.TransitionStateWithObserver(newState, s.signedBlock, blockRewardsCollector, s.fullValidation, s.blockVerificationObserver); invalidBlockErr != nil {
 				if precomputedErr != nil {
 					recordNextEpochStateOutcome("invalid", block.Slot)
 				}

@@ -38,18 +38,37 @@ import (
 )
 
 const (
-	contextEvent = "pq.context"
-	dataEvent    = "pq.duty_scheduled"
+	contextEvent = "eth.orbit.context"
+	dataEvent    = "eth.orbit.duty_scheduled"
 )
 
 func TestParseFamilies(t *testing.T) {
-	families, err := ParseFamilies("pq,cl,pq")
+	families, err := ParseFamilies("orbit,cl,cl-attestation,orbit")
 	require.NoError(t, err)
-	require.Equal(t, []string{FamilyPQ, FamilyCL}, families)
-	for _, bad := range []string{"", "pq,", ",cl", "PQ", "bandwidth", "pq, cl", "*"} {
+	require.Equal(t, []string{FamilyOrbit, FamilyCL, FamilyCLAttestation}, families)
+	for _, bad := range []string{"", "orbit,", ",cl", "ORBIT", "pq", "pq,cl", "bandwidth", "orbit, cl", "*"} {
 		_, err := ParseFamilies(bad)
 		require.Error(t, err, bad)
 	}
+}
+
+func TestParseAttestationSlots(t *testing.T) {
+	slots, err := ParseAttestationSlots("24,4,16,8", 32)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{4, 8, 16, 24}, slots)
+
+	slots, err = ParseAttestationSlots("00,07", 8)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{0, 7}, slots)
+
+	for _, bad := range []string{"", "4,", ",4", "4,,8", "4, 8", "-1", "+1", "abc", "32", "4,99", "4,8,4", "04,4"} {
+		_, err := ParseAttestationSlots(bad, 32)
+		require.Error(t, err, bad)
+	}
+	_, err = ParseAttestationSlots("0", 0)
+	require.Error(t, err)
+	_, err = ParseAttestationSlots("0", 65)
+	require.Error(t, err)
 }
 
 // clearOTELEnv keeps the developer's environment out of a test.
@@ -110,7 +129,7 @@ func TestReadExporterSettings(t *testing.T) {
 
 func TestNewNeedsNodeID(t *testing.T) {
 	clearOTELEnv(t)
-	_, err := New(context.Background(), Config{Events: "pq", Exporter: &fakeExporter{}})
+	_, err := New(context.Background(), Config{Events: FamilyOrbit, Exporter: &fakeExporter{}})
 	require.ErrorContains(t, err, nodeIDAttribute)
 	_, err = New(context.Background(), Config{Events: "", Exporter: &fakeExporter{}})
 	require.Error(t, err)
@@ -156,7 +175,7 @@ func newTestEmitter(t *testing.T, exporter sdklog.Exporter) *Emitter {
 	t.Helper()
 	clearOTELEnv(t)
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-1")
-	e, err := New(context.Background(), Config{Events: "pq,cl", Exporter: exporter, flush: time.Hour})
+	e, err := New(context.Background(), Config{Events: "orbit,cl", Exporter: exporter, flush: time.Hour})
 	require.NoError(t, err)
 	return e
 }
@@ -253,7 +272,7 @@ func checkExchange(t *testing.T, e *Emitter, c *collector) {
 	errorsBefore := exportErrors.GetValue()
 
 	at := time.Unix(1800000000, 5)
-	e.Emit(contextEvent, at, "ctx-1", "", attribute.KeyValue{Key: "pq.at", Value: e.Point(at)})
+	e.Emit(contextEvent, at, "ctx-1", "", attribute.KeyValue{Key: "eth.orbit.at", Value: e.Point(at)})
 	require.NoError(t, e.Flush(context.Background()))
 
 	req := c.last()
@@ -274,7 +293,7 @@ func checkExchange(t *testing.T, e *Emitter, c *collector) {
 	require.Equal(t, int64(0), attrs["eth.telemetry.event_seq"].GetIntValue())
 	require.Equal(t, "ctx-1", attrs["eth.telemetry.context_id"].GetStringValue())
 	require.Equal(t, "production", attrs["eth.telemetry.mode"].GetStringValue())
-	point := attributes(attrs["pq.at"].GetKvlistValue().GetValues())
+	point := attributes(attrs["eth.orbit.at"].GetKvlistValue().GetValues())
 	require.Equal(t, e.processID, point["process_id"].GetStringValue())
 	require.Equal(t, "1800000000000000005", point["unix_ns"].GetStringValue())
 
@@ -299,7 +318,7 @@ func TestGRPCCollector(t *testing.T) {
 	clearOTELEnv(t)
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-1")
 	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://"+listener.Addr().String())
-	e, err := New(context.Background(), Config{Events: "pq", flush: time.Hour})
+	e, err := New(context.Background(), Config{Events: FamilyOrbit, flush: time.Hour})
 	require.NoError(t, err)
 	checkExchange(t, e, c)
 	require.NoError(t, e.Shutdown(context.Background()))
@@ -334,7 +353,7 @@ func TestHTTPCollector(t *testing.T) {
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "eth.node.id=node-1")
 	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf")
 	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", server.URL+"/v1/logs")
-	e, err := New(context.Background(), Config{Events: "pq", flush: time.Hour})
+	e, err := New(context.Background(), Config{Events: FamilyOrbit, flush: time.Hour})
 	require.NoError(t, err)
 	checkExchange(t, e, c)
 

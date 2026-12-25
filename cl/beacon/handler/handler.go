@@ -299,8 +299,9 @@ type ApiHandler struct {
 	// Keyed by envelope root: it covers the block root and builder index, so a second envelope for the same block and builder does not hide the first.
 	executionPayloadEnvelopeBroadcasts *lru.Cache[[32]byte, struct{}]
 
-	telemetry   *telemetry.CL
-	pqTelemetry *telemetry.PQ
+	telemetry      *telemetry.CL
+	orbitTelemetry *telemetry.Orbit
+	attTelemetry   *telemetry.CLAttestation
 }
 
 type envelopeRebuilder interface {
@@ -450,8 +451,12 @@ func (a *ApiHandler) SetTelemetry(cl *telemetry.CL) {
 	a.telemetry = cl
 }
 
-func (a *ApiHandler) SetPQTelemetry(pq *telemetry.PQ) {
-	a.pqTelemetry = pq
+func (a *ApiHandler) SetOrbitTelemetry(orbit *telemetry.Orbit) {
+	a.orbitTelemetry = orbit
+}
+
+func (a *ApiHandler) SetAttestationTelemetry(att *telemetry.CLAttestation) {
+	a.attTelemetry = att
 }
 
 func (a *ApiHandler) claimExecutionPayloadEnvelopeRetry(

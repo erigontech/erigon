@@ -87,6 +87,20 @@ func (g payloadVoteForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconB
 	return g.ForkGraph.GetBlock(root)
 }
 
+func (g payloadVoteForkGraph) AnchorRoot() common.Hash {
+	if g.ForkGraph == nil {
+		return common.Hash{}
+	}
+	return g.ForkGraph.AnchorRoot()
+}
+
+func (g payloadVoteForkGraph) AnchorSlot() uint64 {
+	if g.ForkGraph == nil {
+		return 0
+	}
+	return g.ForkGraph.AnchorSlot()
+}
+
 func (g payloadVoteForkGraph) IsBlockRetained(common.Hash) bool {
 	return g.retained == nil || *g.retained
 }

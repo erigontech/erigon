@@ -2528,6 +2528,10 @@ func TestBlockServiceGossipAttestationLimit(t *testing.T) {
 				single := &solid.SingleAttestation{Data: &solid.AttestationData{Slot: slot - 2}}
 				att, err := single.ToAttestation(0, 1, cfg)
 				require.NoError(t, err)
+				if version >= clparams.IzarVersion {
+					att.XMSSSignatures = solid.NewXMSSSignatures(int(cfg.MaxAttestationSignaturesPerBlock))
+					att.XMSSSignatures.Append(&solid.XMSSSignature{})
+				}
 				for range tc.count {
 					block.Block.Body.Attestations.Append(att)
 				}

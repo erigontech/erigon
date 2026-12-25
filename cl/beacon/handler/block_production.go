@@ -785,6 +785,7 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		}
 	}
 
+	clversion := a.beaconChainCfg.GetCurrentStateVersion(*slot / a.beaconChainCfg.SlotsPerEpoch)
 	defer func() {
 		if committeeIndex == nil {
 			return
@@ -793,14 +794,13 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		committeesPerSlot := a.syncedData.CommitteeCount(epoch)
 		subnet := subnets.ComputeSubnetForAttestation(
 			committeesPerSlot, *slot, *committeeIndex,
-			a.beaconChainCfg.SlotsPerEpoch, a.netConfig.AttestationSubnetCount,
+			a.beaconChainCfg.SlotsPerEpoch, a.netConfig.AttestationSubnetCountForVersion(clversion),
 		)
 		a.logger.Debug("Produced Attestation", "slot", *slot,
 			"committee_index", *committeeIndex, "subnet", subnet, "cached", cached, "beacon_block_root",
 			attestationData.BeaconBlockRoot, "duration", time.Since(start))
 	}()
 
-	clversion := a.beaconChainCfg.GetCurrentStateVersion(*slot / a.beaconChainCfg.SlotsPerEpoch)
 	if clversion.BeforeOrEqual(clparams.DenebVersion) && committeeIndex == nil {
 		return nil, beaconhttp.NewEndpointError(
 			http.StatusBadRequest,
@@ -848,7 +848,7 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 	} else if committeeIndex != nil {
 		attestationData.CommitteeIndex = *committeeIndex
 	}
-	if a.aggregatePool != nil && clversion.AfterOrEqual(clparams.ElectraVersion) {
+	if a.aggregatePool != nil && clversion.AfterOrEqual(clparams.ElectraVersion) && clversion.Before(clparams.IzarVersion) {
 		// Our aggregators ask for the aggregate of exactly this data; gossip votes for other data must
 		// not keep it out of the pool.
 		if err := a.aggregatePool.PinAttestationData(&attestationData); err != nil {
@@ -2302,8 +2302,18 @@ func (a *ApiHandler) produceBeaconBody(
 		beaconBody.AttesterSlashings, beaconBody.ProposerSlashings = attesterSlashings, proposerSlashings
 		if stateVersion < clparams.IzarVersion {
 			beaconBody.VoluntaryExits, beaconBody.ExecutionChanges = voluntaryExits, executionChanges
+			beaconBody.Attestations = a.findBestAttestationsForBlockProduction(operationsState)
+		} else {
+			var singles []*solid.SingleAttestation
+			var selectionCut time.Time
+			if a.orbitTelemetry != nil {
+				selectionCut = time.Now()
+			}
+			if a.operationsPool.PQAttestations != nil {
+				singles = a.operationsPool.PQAttestations.Singles()
+			}
+			beaconBody.Attestations = a.computeBlockAttestationsIzar(operationsState, blockRoot, singles, attesterSlashings, selectionCut)
 		}
-		beaconBody.Attestations = a.findBestAttestationsForBlockProduction(operationsState)
 	})
 	wg.Wait()
 	if syncAggregateErr != nil {
@@ -2414,6 +2424,10 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	var candidates []*cltypes.AttesterSlashing
 	if !a.beaconChainCfg.AttesterSlashingsDisabled(targetSlot) {
 		candidates = a.operationsPool.AttesterSlashingsPool.Raw()
+	}
+	if targetVersion >= clparams.IzarVersion {
+		attesterSlashings, slashedIndicies = packAttesterSlashingsIzar(s, targetEpoch, candidates, maxAttesterSlashings)
+		candidates = nil
 	}
 AttLoop:
 	for _, slashing := range candidates {
@@ -3233,8 +3247,6 @@ func (a *ApiHandler) broadcastBlockWithIntegrationWaitAndPublication(
 	}
 	publishCtx, publication := a.telemetry.SubmitBlock(ctx, blk.Block, blockRoot)
 	defer publication.Abandon()
-	publishCtx, proposal := a.pqTelemetry.SubmitBlock(publishCtx, blk.Block.Slot, blk.Block.ParentRoot, nil)
-	defer proposal.Abandon()
 	blkSSZ, err := blk.EncodeSSZ(nil)
 	if err != nil {
 		return err
@@ -3746,31 +3758,6 @@ func (a *ApiHandler) blockInclusionAttestations(s abstract.BeaconState) []*solid
 	attestations := a.operationsPool.AttestationsPool.Raw()
 	if a.aggregatePool != nil {
 		attestations = append(attestations, a.aggregatePool.Aggregates()...)
-	}
-	if s.Version() >= clparams.IzarVersion && a.operationsPool.PQAttestations != nil {
-		attestations = append(attestations, izarSingleAttestations(s, a.operationsPool.PQAttestations.Singles())...)
-	}
-	return attestations
-}
-
-// izarSingleAttestations turns single attestations into attestations with one aggregation bit, by the committees of s.
-// A single attestation whose committee s cannot give is left out.
-func izarSingleAttestations(s abstract.BeaconState, singles []*solid.SingleAttestation) []*solid.Attestation {
-	attestations := make([]*solid.Attestation, 0, len(singles))
-	for _, single := range singles {
-		committee, err := s.GetBeaconCommitee(single.Data.Slot, single.CommitteeIndex)
-		if err != nil {
-			continue
-		}
-		member := slices.Index(committee, uint32(single.AttesterIndex))
-		if member < 0 {
-			continue
-		}
-		att, err := single.ToAttestation(member, len(committee), s.BeaconConfig())
-		if err != nil {
-			continue
-		}
-		attestations = append(attestations, att)
 	}
 	return attestations
 }

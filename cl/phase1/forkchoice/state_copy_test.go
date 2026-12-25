@@ -48,7 +48,7 @@ func stateWithStaleTotalActiveBalance(t *testing.T, cfg *clparams.BeaconChainCon
 	require.NoError(t, beaconState.AddValidator(validator, 32_000_000_000))
 	require.NoError(t, beaconState.InitBeaconState())
 	require.Equal(t, uint64(32_000_000_000), beaconState.GetTotalActiveBalance())
-	require.NoError(t, beaconState.SetEffectiveBalanceForValidatorAtIndex(0, 16_000_000_000))
+	require.NoError(t, beaconState.BeaconState.SetEffectiveBalanceForValidatorAtIndex(0, 16_000_000_000))
 	rescanned, err := beaconState.Copy()
 	require.NoError(t, err)
 	expected := rescanned.GetTotalActiveBalance()

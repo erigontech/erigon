@@ -158,7 +158,7 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	if blockVersion >= clparams.GloasVersion {
 		// Initialize payload timeliness and data availability votes for this block
 		f.initPayloadVotes(blockRoot, blockVersion)
-		if block.Body.PayloadAttestations != nil {
+		if blockVersion < clparams.IzarVersion && block.Body.PayloadAttestations != nil {
 			f.notifyPtcMessages(postState, block.Body.PayloadAttestations)
 		}
 		if _, ok := f.pendingLocalSelfBuildEnvelopes.Get(blockRoot); ok {
