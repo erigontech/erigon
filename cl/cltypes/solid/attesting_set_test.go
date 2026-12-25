@@ -199,3 +199,129 @@ func TestAttestingSetsVectorAndCanonicalOffsets(t *testing.T) {
 	require.Equal(t, uint64(1), sets.Get(1).Epoch)
 	require.Equal(t, uint64(5), sets.Get(1).Core.Get(0))
 }
+
+func filledAttestingSets(count, limit int, firstEpoch uint64) *AttestingSets {
+	sets := NewAttestingSets(count, limit)
+	for i := range count {
+		epoch := firstEpoch + uint64(i)
+		core := NewAttestingSetIndices(limit, epoch, epoch+1)
+		orbit := NewAttestingSetIndices(limit, epoch+2, epoch+3)
+		sets.Set(i, NewAttestingSet(epoch, core, orbit, epoch+4))
+	}
+	return sets
+}
+
+func attestingSetsForms(t *testing.T, sets *AttestingSets) (root common.Hash, enc, js []byte) {
+	t.Helper()
+	root, err := sets.HashSSZ()
+	require.NoError(t, err)
+	enc, err = sets.EncodeSSZ(nil)
+	require.NoError(t, err)
+	js, err = json.Marshal(sets)
+	require.NoError(t, err)
+	return root, enc, js
+}
+
+func TestAttestingSetsRejectedInputKeepsTheValue(t *testing.T) {
+	const limit = 2
+	wantRoot, wantSSZ, wantJSON := attestingSetsForms(t, filledAttestingSets(DefaultAttestingSetEpochs, limit, 10))
+
+	other := filledAttestingSets(DefaultAttestingSetEpochs, DefaultAttestingSetLimit, 20)
+	overCore, overOrbit := other.Copy(), other.Copy()
+	overCore.Get(2).Core.Append(99)
+	overOrbit.Get(2).Orbit.Append(99)
+	_, otherSSZ, otherJSON := attestingSetsForms(t, other)
+	_, overCoreSSZ, overCoreJSON := attestingSetsForms(t, overCore)
+	_, overOrbitSSZ, overOrbitJSON := attestingSetsForms(t, overOrbit)
+	_, twoSSZ, twoJSON := attestingSetsForms(t, filledAttestingSets(2, DefaultAttestingSetLimit, 20))
+	_, fourSSZ, fourJSON := attestingSetsForms(t, filledAttestingSets(4, DefaultAttestingSetLimit, 20))
+	withElement := func(index int, element string) []byte {
+		var elements []json.RawMessage
+		require.NoError(t, json.Unmarshal(otherJSON, &elements))
+		elements[index] = json.RawMessage(element)
+		js, err := json.Marshal(elements)
+		require.NoError(t, err)
+		return js
+	}
+
+	decodeSSZ := func(sets *AttestingSets, input []byte) error { return sets.DecodeSSZ(input, 0) }
+	decodeJSON := func(sets *AttestingSets, input []byte) error { return json.Unmarshal(input, sets) }
+	for _, tc := range []struct {
+		name   string
+		decode func(*AttestingSets, []byte) error
+		valid  []byte
+		input  []byte
+	}{
+		{"ssz/two_sets", decodeSSZ, wantSSZ, twoSSZ},
+		{"ssz/four_sets", decodeSSZ, wantSSZ, fourSSZ},
+		{"ssz/truncated_last_set", decodeSSZ, wantSSZ, otherSSZ[:len(otherSSZ)-1]},
+		{"ssz/over_limit_core", decodeSSZ, wantSSZ, overCoreSSZ},
+		{"ssz/over_limit_orbit", decodeSSZ, wantSSZ, overOrbitSSZ},
+		{"json/null", decodeJSON, wantJSON, []byte("null")},
+		{"json/two_sets", decodeJSON, wantJSON, twoJSON},
+		{"json/four_sets", decodeJSON, wantJSON, fourJSON},
+		{"json/null_set", decodeJSON, wantJSON, withElement(1, "null")},
+		{"json/malformed_last_set", decodeJSON, wantJSON, withElement(2, `{"epoch":"22","core":["x"],"orbit":[],"orbit_candidate_count":"0"}`)},
+		{"json/over_limit_core", decodeJSON, wantJSON, overCoreJSON},
+		{"json/over_limit_orbit", decodeJSON, wantJSON, overOrbitJSON},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sets := NewAttestingSets(DefaultAttestingSetEpochs, limit)
+			require.NoError(t, tc.decode(sets, tc.valid))
+			root, _, _ := attestingSetsForms(t, sets)
+			require.Equal(t, wantRoot, root)
+
+			require.Error(t, tc.decode(sets, tc.input))
+
+			root, enc, js := attestingSetsForms(t, sets)
+			require.Equal(t, wantRoot, root)
+			require.Equal(t, wantSSZ, enc)
+			require.Equal(t, wantJSON, js)
+		})
+	}
+}
+
+func TestAttestingSetsCopiesAreIndependent(t *testing.T) {
+	const limit = 2
+	_, _, otherJSON := attestingSetsForms(t, filledAttestingSets(DefaultAttestingSetEpochs, limit, 20))
+	for _, tc := range []struct {
+		name     string
+		copySets func(*AttestingSets) *AttestingSets
+	}{
+		{"Copy", (*AttestingSets).Copy},
+		{"CopyTo", func(src *AttestingSets) *AttestingSets {
+			dst := filledAttestingSets(DefaultAttestingSetEpochs, DefaultAttestingSetLimit, 30)
+			src.CopyTo(dst)
+			return dst
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := filledAttestingSets(DefaultAttestingSetEpochs, limit, 10)
+			wantRoot, wantSSZ, _ := attestingSetsForms(t, src)
+			requireSource := func() {
+				t.Helper()
+				root, enc, _ := attestingSetsForms(t, src)
+				require.Equal(t, wantRoot, root)
+				require.Equal(t, wantSSZ, enc)
+			}
+
+			dst := tc.copySets(src)
+			_, enc, _ := attestingSetsForms(t, dst)
+			require.Equal(t, wantSSZ, enc)
+			require.Equal(t, limit, dst.Limit())
+
+			require.NoError(t, json.Unmarshal(otherJSON, dst))
+			requireSource()
+
+			dst = tc.copySets(src)
+			for i := range dst.Length() {
+				set := dst.Get(i)
+				set.Epoch++
+				set.Core.Set(0, 99)
+				set.Orbit.Set(0, 99)
+				set.OrbitCandidateCount++
+			}
+			requireSource()
+		})
+	}
+}
