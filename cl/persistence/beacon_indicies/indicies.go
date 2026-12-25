@@ -86,7 +86,18 @@ func ReadHighestCustodyGroupCount(tx kv.Tx) (uint64, error) {
 	return base_encoding.Decode64FromBytes4(val), nil
 }
 
-var caplinRetentionKey = []byte("CaplinRetention")
+var (
+	caplinRetentionKey        = []byte("CaplinRetention")
+	caplinRetentionPendingKey = []byte("CaplinRetentionPending")
+)
+
+func WriteCaplinRetentionPending(tx kv.RwTx) error {
+	return tx.Put(kv.DatabaseInfo, caplinRetentionPendingKey, []byte{1})
+}
+
+func ReadCaplinRetentionPending(tx kv.Tx) (bool, error) {
+	return tx.Has(kv.DatabaseInfo, caplinRetentionPendingKey)
+}
 
 func WriteCaplinRetention(tx kv.RwTx, retention clparams.CaplinRetention) error {
 	value, err := json.Marshal(retention)

@@ -22,14 +22,14 @@ Caplin is enabled by default, at which point an external consensus layer is no l
 
 Embedded Caplin stores its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`.
 
-Without retention flags, Caplin uses the stored setting. In a new data directory, the first start without flags stores `minimal`. If the data directory already holds Caplin data but no stored setting, a start without flags uses `minimal` and stores nothing. To store a setting, start with a prune flag or an old archive flag.
+Without retention flags, Caplin uses the stored setting. In a new data directory, the first start without flags stores `minimal`. If an older version of Erigon created the Caplin data, or the first start set an old archive flag together with `--caplin.blobs-immediate-backfill`, `--caplin.columns-keep-slots` or `--caplin.blobs-no-pruning`, and no setting is stored, a start without flags uses `minimal` and stores nothing. To store a setting, start with a prune flag or an old archive flag.
 
 Standalone Caplin and nodes that use `--caplin.use-engine-api` support only `minimal` retention. Both refuse to start if the stored setting in the data directory keeps more history.
 
 * To keep the stored setting, start Erigon without `--caplin.use-engine-api`. To switch to `minimal`, first start Erigon once with `--caplin.prune.mode=minimal` and without `--caplin.use-engine-api`.
 * For standalone Caplin, reset the Caplin data or run Caplin inside Erigon.
 
-The flags `--caplin.blobs-immediate-backfill`, `--caplin.columns-keep-slots` and `--caplin.blobs-no-pruning` change only the current run. If the data directory has no stored setting, a start with any of these flags and no `--caplin.prune.*` flag stores no setting. This also applies if you pass an old archive flag. If Caplin already has a stored setting, remove the three flags. An old archive flag can still change the stored setting.
+The flags `--caplin.blobs-immediate-backfill`, `--caplin.columns-keep-slots` and `--caplin.blobs-no-pruning` change only the current run. If the data directory has no stored setting, a start that sets any of these flags to a non-default value and has no `--caplin.prune.*` flag stores no setting. This also applies if you pass an old archive flag. If the first start in a new data directory used one of these flags without an old archive flag, the first setting that Erigon stores cannot keep states, a blob archive, or all blocks without a sidecar distance above the block window. If Caplin already has a stored setting, remove the three flags. An old archive flag can still change the stored setting.
 
 Any `--caplin.prune.*` flag sets the whole retention setting. In `pruned` mode, each part you omit returns to its default, even if the stored setting keeps more. For example, on a mainnet archive node, passing only `--caplin.prune.sidecars=131072` turns off block and state archiving.
 

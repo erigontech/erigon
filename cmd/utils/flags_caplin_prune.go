@@ -151,7 +151,7 @@ func caplinPruneSidecars(ctx *cli.Command, networkID uint64, allBlocks bool) (cl
 	return clparams.CaplinFloor{Distance: slot}, nil
 }
 
-func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, sidecars clparams.CaplinFloor) (deferred string) {
+func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, sidecars clparams.CaplinFloor) string {
 	var set []string
 	for _, name := range append(caplinLegacyRetentionFlags, CaplinDisableBlobPruningFlag.Name) {
 		if ctx.IsSet(name) {
@@ -163,21 +163,19 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, side
 		if len(set) == 1 {
 			warning = " is deprecated and goes away in the next release"
 		}
-		currentRunOnly := ctx.IsSet(CaplinImmediateBlobBackfillFlag.Name) || ctx.IsSet(CaplinColumnKeepSlotsFlag.Name) ||
-			ctx.IsSet(CaplinDisableBlobPruningFlag.Name)
+		deferAdvice := (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || ctx.Uint64(CaplinColumnKeepSlotsFlag.Name) > 0 ||
+			ctx.Bool(CaplinDisableBlobPruningFlag.Name)) && !caplinPruneFlagsSet(ctx)
 		if ctx.Bool(CaplinUseEngineApiFlag.Name) {
 			const ignored = "the --caplin.prune.* flags are ignored when engine API is enabled"
 			log.Warn(strings.Join(set, ", ") + warning + "; " + ignored)
-			if currentRunOnly && !caplinPruneFlagsSet(ctx) {
-				deferred = ignored
+			if deferAdvice {
+				return ignored
 			}
-			return
+			return ""
 		}
 		wouldDelete := ctx.Bool(CaplinDisableBlobPruningFlag.Name) && (!sidecars.Archive || sidecars.Slot > 0)
 		var advice string
-		deferAdvice := false
 		if !caplinPruneFlagsSet(ctx) {
-			deferAdvice = currentRunOnly
 			advice = caplinNewRetentionForm(ctx, networkID)
 			if wouldDelete {
 				advice += "; --caplin.blobs-no-pruning has no new form"
@@ -188,14 +186,16 @@ func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, networkID uint64, side
 		if wouldDelete {
 			advice += ": without it, blob sidecars older than the retention are deleted"
 		}
+		var deferred string
 		if deferAdvice {
 			deferred = advice
 		} else if advice != "" {
 			warning += "; " + advice
 		}
 		log.Warn(strings.Join(set, ", ") + warning)
+		return deferred
 	}
-	return deferred
+	return ""
 }
 
 func caplinArchiveRetention(ctx *cli.Command) clparams.CaplinRetention {
