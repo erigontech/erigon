@@ -298,19 +298,26 @@ func (a *ApiHandler) computeAttestationsRewardsForIzar(
 		prevEpoch = epoch - 1
 	}
 	totalActiveStake := a.totalActiveStake(validatorSet, epoch)
-	flagsUnslashedIndiciesSet := statechange.GetUnslashedIndiciesSet(cfg, prevEpoch, validatorSet, previousParticipation)
 	version := cfg.GetCurrentStateVersion(epoch)
 	weights := cfg.ParticipationWeightsForVersion(version)
 
 	inAttesting := make(map[uint64]struct{}, len(prevSet.core)+len(prevSet.orbit))
+	activeIndices := make([]uint32, 0, len(prevSet.core)+len(prevSet.orbit))
 	for _, idx := range prevSet.core {
 		inAttesting[idx] = struct{}{}
+		if int(idx) < validatorSet.Length() {
+			activeIndices = append(activeIndices, uint32(idx))
+		}
 	}
 	inOrbit := make(map[uint64]struct{}, len(prevSet.orbit))
 	for _, idx := range prevSet.orbit {
 		inAttesting[idx] = struct{}{}
 		inOrbit[idx] = struct{}{}
+		if int(idx) < validatorSet.Length() {
+			activeIndices = append(activeIndices, uint32(idx))
+		}
 	}
+	flagsUnslashedIndiciesSet := statechange.GetUnslashedIndiciesSetForIndices(cfg, activeIndices, validatorSet, previousParticipation)
 	orbitLen := uint64(len(prevSet.orbit))
 	orbitCandidateCount := prevSet.orbitCandidateCount
 

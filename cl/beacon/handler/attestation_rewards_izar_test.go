@@ -150,6 +150,56 @@ func TestComputeAttestationsRewardsForIzarMatchesStateTransition(t *testing.T) {
 	require.Equal(t, got.TotalRewards[2].Source, 3*got.TotalRewards[4].Source)
 }
 
+func TestIzarAttestationRewardsIncludesExitedValidatorInAttestingSet(t *testing.T) {
+	cfg := pqConfig()
+	s := state.New(cfg)
+	s.SetVersion(clparams.IzarVersion)
+	const epoch = uint64(3)
+	const prevEpoch = uint64(2)
+	require.NoError(t, s.SetSlot(epoch*cfg.SlotsPerEpoch))
+	var allFlags cltypes.ParticipationFlags
+	for _, flag := range []uint8{cfg.TimelySourceFlagIndex, cfg.TimelyTargetFlagIndex, cfg.TimelyHeadFlagIndex} {
+		allFlags |= 1 << flag
+	}
+	bal := uint64(32_000_000_000)
+	v := solid.NewValidatorPQ()
+	v.SetPublicKey(common.Bytes48{47: 1})
+	v.SetEffectiveBalance(bal)
+	v.SetActivationEpoch(0)
+	v.SetExitEpoch(prevEpoch)
+	v.SetWithdrawableEpoch(prevEpoch + cfg.MinValidatorWithdrawabilityDelay)
+	require.NoError(t, s.AddValidator(v, bal))
+	s.AddPreviousEpochParticipationFlags(allFlags)
+	s.AddCurrentEpochParticipationFlags(0)
+	s.AddInactivityScore(0)
+
+	sets := solid.NewAttestingSets(int(cfg.AttestingSetEpochs), int(cfg.AttestingSetLimit))
+	sets.Set(int(prevEpoch%cfg.AttestingSetEpochs), solid.NewAttestingSet(
+		prevEpoch,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 0),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit)),
+		0,
+	))
+	s.SetAttestingSets(sets)
+
+	api := &ApiHandler{beaconChainCfg: cfg}
+	resp, err := api.computeAttestationsRewardsForIzar(
+		s.ValidatorSet(),
+		s.InactivityScores(),
+		s.PreviousEpochParticipation(),
+		&orbitAttestingSet{core: []uint64{0}},
+		false,
+		nil,
+		epoch,
+	)
+	require.NoError(t, err)
+	got := resp.Data.(*attestationsRewardsResponse)
+	require.Len(t, got.TotalRewards, 1)
+	require.Positive(t, got.TotalRewards[0].Source)
+	require.Positive(t, got.TotalRewards[0].Target)
+	require.Positive(t, got.TotalRewards[0].Head)
+}
+
 func TestLighthouseGlobalActiveBalanceUsesTotalActiveStakeAtIzar(t *testing.T) {
 	cfg := pqConfig()
 	s := state.New(cfg)
