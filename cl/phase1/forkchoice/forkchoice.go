@@ -395,7 +395,7 @@ func NewForkChoiceStore(
 		return nil, err
 	}
 
-	finalityCheckpoints, err := lru.New[common.Hash, finalityCheckpoints](checkpointsPerCache)
+	finalityCache, err := lru.New[common.Hash, finalityCheckpoints](checkpointsPerCache)
 	if err != nil {
 		return nil, err
 	}
@@ -520,7 +520,7 @@ func NewForkChoiceStore(
 		beaconCfg:                      anchorState.BeaconConfig(),
 		copyDestinations:               make(chan *state.CachingBeaconState, copyDestinationsSize),
 		preverifiedSizes:               preverifiedSizes,
-		finalityCheckpoints:            finalityCheckpoints,
+		finalityCheckpoints:            finalityCache,
 		totalActiveBalances:            totalActiveBalances,
 		randaoMixesLists:               randaoMixesLists,
 		ancestors:                      newAncestorCache(),
@@ -554,6 +554,11 @@ func NewForkChoiceStore(
 		gossipExecutionPayloadGasLimit: gossipExecutionPayloadGasLimit,
 		payloadAttestationContexts:     payloadAttestationContexts,
 		db:                             db,
+		anchorFinality: finalityCheckpoints{
+			finalizedCheckpoint:         anchorState.FinalizedCheckpoint(),
+			currentJustifiedCheckpoint:  anchorState.CurrentJustifiedCheckpoint(),
+			previousJustifiedCheckpoint: anchorState.PreviousJustifiedCheckpoint(),
+		},
 	}
 	// Cache operations that can evict a root require f.mu because the callback updates executionPayloadRoots.
 	f.verifiedExecutionPayloadHashes, err = f.newVerifiedExecutionPayloadHashes(65536)
@@ -565,9 +570,6 @@ func NewForkChoiceStore(
 			f.anchorExecutionPayloadBid = bid.Copy()
 		}
 	}
-	f.anchorFinality.finalizedCheckpoint = anchorState.FinalizedCheckpoint()
-	f.anchorFinality.currentJustifiedCheckpoint = anchorState.CurrentJustifiedCheckpoint()
-	f.anchorFinality.previousJustifiedCheckpoint = anchorState.PreviousJustifiedCheckpoint()
 	f.justifiedCheckpoint.Store(anchorCheckpoint)
 	f.finalizedCheckpoint.Store(anchorCheckpoint)
 	f.unrealizedFinalizedCheckpoint.Store(anchorCheckpoint)
