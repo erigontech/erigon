@@ -50,7 +50,7 @@ func transitionBlock(impl Interface, s abstract.BeaconState, block *cltypes.Sign
 	}
 
 	// Transition block
-	if err := ProcessBlockWithSignatureValidation(impl, s, block.Block, validateSignatures && impl.ValidatesSignatures()); err != nil {
+	if err := ProcessBlockWithSignatureValidation(impl, s, block.Block, validateSignatures); err != nil {
 		return err
 	}
 

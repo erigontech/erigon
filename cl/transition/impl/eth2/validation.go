@@ -51,7 +51,7 @@ func (imp *impl) VerifyTransition(s abstract.BeaconState, currentBlock *cltypes.
 }
 
 func (imp *impl) VerifyBlockSignature(s abstract.BeaconState, block *cltypes.SignedBeaconBlock) error {
-	if !imp.FullValidation || imp.IgnoreSignatures {
+	if !imp.FullValidation {
 		return nil
 	}
 	valid, err := VerifyBlockSignature(s, block)

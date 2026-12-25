@@ -31,6 +31,5 @@ type BlockRewardsCollector struct {
 
 type impl struct {
 	FullValidation        bool
-	IgnoreSignatures      bool
 	BlockRewardsCollector *BlockRewardsCollector
 }
