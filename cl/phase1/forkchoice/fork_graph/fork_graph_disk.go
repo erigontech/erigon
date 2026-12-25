@@ -728,7 +728,7 @@ func (f *forkGraphDisk) WithRetainedBlock(blockRoot common.Hash, fn func(func(co
 	return true
 }
 
-func (f *forkGraphDisk) hasBeaconState(blockRoot common.Hash) bool {
+func (f *forkGraphDisk) HasBeaconStateOnDisk(blockRoot common.Hash) bool {
 	exists, err := afero.Exists(f.fs, getBeaconStateFilename(blockRoot))
 	return err == nil && exists
 }
@@ -758,7 +758,7 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 	f.blocks.Range(func(key, value any) bool {
 		hash := key.(common.Hash)
 		signedBlock := value.(*cltypes.SignedBeaconBlock)
-		if f.hasBeaconState(hash) && highestStoredBeaconStateSlot < signedBlock.Block.Slot {
+		if f.HasBeaconStateOnDisk(hash) && highestStoredBeaconStateSlot < signedBlock.Block.Slot {
 			highestStoredBeaconStateSlot = signedBlock.Block.Slot
 		}
 		return true
