@@ -574,7 +574,7 @@ func TestCachedPrecompileDomainAndErrors(t *testing.T) {
 	p := &countingPrecompile{output: []byte{7}}
 	a := newCachedPrecompile(p, wholeInputKey, [21]byte{202})
 	b := newCachedPrecompile(p, wholeInputKey, [21]byte{203})
-	for _, c := range []*cachedPrecompile{a, b, a, b} {
+	for _, c := range []*cachedPrecompile{a, a, b, b} {
 		if _, err := c.Run(input); err != nil {
 			t.Fatal(err)
 		}
@@ -607,7 +607,7 @@ func TestCachedPrecompileDomainAndErrors(t *testing.T) {
 	}
 	p = &countingPrecompile{output: []byte{7}}
 	c = newCachedPrecompile(p, wholeInputKey, [21]byte{207})
-	precompileResults.Add(maphash.Bytes(precompileSeed, input)^c.domainHash, precompileResult{domain: c.domain, check: maphash.Bytes(precompileCheckSeed, []byte("other")), output: []byte{9}})
+	storePrecompileResult(&precompileResult{key: maphash.Bytes(precompileSeed, input) ^ c.domainHash, check: maphash.Bytes(precompileCheckSeed, []byte("other")), domain: c.domain, output: []byte{9}})
 	if out, err := c.Run(input); err != nil || !bytes.Equal(out, []byte{7}) || p.calls != 1 {
 		t.Fatalf("hash collision returned another input's result: %x", out)
 	}
@@ -702,6 +702,67 @@ func TestPrecompileCacheKeyNormalizes(t *testing.T) {
 	require.Equal(t, declared, key, "bytes past the declared operands must not split entries")
 }
 
+func validEcrecoverVector(t *testing.T) []byte {
+	t.Helper()
+	fixtures, err := loadJson("ecRecover")
+	require.NoError(t, err)
+	i := slices.IndexFunc(fixtures, func(f precompiledTest) bool { return f.Name == "ValidKey" })
+	require.NotEqual(t, -1, i)
+	return common.FromHex(fixtures[i].Input)
+}
+
+func requireCached(t *testing.T, p PrecompiledContract, input []byte, output, cached bool) {
+	t.Helper()
+	domain := [21]byte{211}
+	binary.BigEndian.PutUint64(domain[1:], cacheTestID.Add(1))
+	c := newCachedPrecompile(p, precompileCacheKey(p), domain)
+	want, err := p.Run(input)
+	require.NoError(t, err)
+	require.Equal(t, output, len(want) != 0, "non-empty output")
+	for range 2 {
+		got, err := c.Run(input)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, cached, cachedPrecompileHit(c, input), "result in the cache")
+	}
+}
+
+func TestInvalidEcrecoverInputIsNotCached(t *testing.T) {
+	order := crypto.S256().Params().N.Bytes()
+	valid := validEcrecoverVector(t)
+	with := func(offset int, b ...byte) []byte {
+		in := bytes.Clone(valid)
+		copy(in[offset:], b)
+		return in
+	}
+	for _, p := range []PrecompiledContract{&ecrecover{}, &ecrecoverAccountCode{}} {
+		for _, tc := range []struct {
+			name           string
+			input          []byte
+			output, cached bool
+		}{
+			{"valid", valid, true, true},
+			{"r not on the curve", with(64, common.LeftPadBytes([]byte{5}, 32)...), false, true},
+			{"v too low", with(63, 26), false, false},
+			{"v too high", with(63, 29), false, false},
+			{"v padding", with(32, 1), false, false},
+			{"zero r", with(64, make([]byte, 32)...), false, false},
+			{"r equal to the order", with(64, order...), false, false},
+			{"zero s", with(96, make([]byte, 32)...), false, false},
+			{"s equal to the order", with(96, order...), false, false},
+			{"empty", nil, false, false},
+		} {
+			t.Run(fmt.Sprintf("%T/%s", p, tc.name), func(t *testing.T) {
+				requireCached(t, p, tc.input, tc.output, tc.cached)
+			})
+		}
+	}
+}
+
+func TestFailedP256VerifyIsCached(t *testing.T) {
+	requireCached(t, &p256Verify{}, make([]byte, 160), false, true)
+}
+
 func TestCachedPrecompileMatchesNativeVectors(t *testing.T) {
 	for hexAddr, fixture := range precompileSuccessVectors {
 		addr := common.HexToAddress(hexAddr)
@@ -739,8 +800,8 @@ func TestCachedPrecompileMatchesNativeVectors(t *testing.T) {
 
 func cachedPrecompileHit(c *cachedPrecompile, input []byte) bool {
 	in, _ := c.normalize(input)
-	r, ok := precompileResults.Get(maphash.Bytes(precompileSeed, in) ^ c.domainHash)
-	return ok && r.domain == c.domain && r.check == maphash.Bytes(precompileCheckSeed, in)
+	_, ok := lookupPrecompileResult(maphash.Bytes(precompileSeed, in)^c.domainHash, maphash.Bytes(precompileCheckSeed, in), &c.domain)
+	return ok
 }
 
 // Every byte a key drops must be one the native precompile ignores. Dropped bytes come in
@@ -897,4 +958,25 @@ func FuzzModExpMatchesBigInt(f *testing.F) {
 		}
 		require.Equal(t, want, got, "base %x exp %x mod %x", base, exp, mod)
 	})
+}
+
+// Writers whose keys share one slot replace each other's results while they read them back: a hit
+// must return the output stored with its own key, never a mix of two entries.
+func TestPrecompileTableConcurrentSlot(t *testing.T) {
+	domain := [21]byte{222}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			key := uint64(g+1) << 32 // every key maps to slot 0 of both tables
+			output := bytes.Repeat([]byte{byte(g)}, 32+g*20)
+			for range 100_000 {
+				storePrecompileResult(&precompileResult{key: key, check: key, domain: domain, output: output})
+				if out, ok := lookupPrecompileResult(key, key, &domain); ok && !bytes.Equal(out, output) {
+					t.Errorf("key %x returned another entry's output %x", key, out)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
