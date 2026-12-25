@@ -114,16 +114,10 @@ func (a *ApiHandler) GetEthV1BeaconBlock(w http.ResponseWriter, r *http.Request)
 		WithVersion(blk.Version()).WithOptimistic(isOptimistic), nil
 }
 
-var errNoExecutionBody = errors.New("block not available: the execution layer has no body for it")
-
 func (a *ApiHandler) readBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
 	if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
-		blk, err = a.readLiveBlockByRoot(root)
-		if err != nil || blk != nil {
-			return blk, err
-		}
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errNoExecutionBody)
+		blk, err = nil, nil
 	}
 	if err != nil || blk != nil {
 		return blk, err
@@ -145,14 +139,10 @@ func canonicalSlotOf(tx kv.Tx, root common.Hash) (uint64, bool, error) {
 
 func (a *ApiHandler) readNonCanonicalBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	blk, err := a.blockReader.ReadBlockByRoot(ctx, tx, root)
-	if !errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
-		return blk, err
+	if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
+		return a.readLiveBlockByRoot(root)
 	}
-	blk, err = a.readLiveBlockByRoot(root)
-	if err != nil || blk != nil {
-		return blk, err
-	}
-	return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errNoExecutionBody)
+	return blk, err
 }
 
 func (a *ApiHandler) readConsensusBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
