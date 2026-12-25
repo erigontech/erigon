@@ -45,13 +45,43 @@ func GetUnslashedIndiciesSet(cfg *clparams.BeaconChainConfig, previousEpoch uint
 	return flagsUnslashedIndiciesSet
 }
 
+func GetPreviousEpochUnslashedIndiciesSet(s abstract.BeaconState) ([][]bool, error) {
+	cfg := s.BeaconConfig()
+	previousEpoch := state.PreviousEpoch(s)
+	participation := s.PreviousEpochParticipation()
+	if s.Version() < clparams.IzarVersion {
+		return GetUnslashedIndiciesSet(cfg, previousEpoch, s.ValidatorSet(), participation), nil
+	}
+	flagsUnslashedIndiciesSet := make([][]bool, len(cfg.ParticipationWeights()))
+	for i := range flagsUnslashedIndiciesSet {
+		flagsUnslashedIndiciesSet[i] = make([]bool, s.ValidatorLength())
+	}
+	for _, validatorIndex := range s.GetActiveValidatorsIndices(previousEpoch) {
+		validator, err := s.ValidatorForValidatorIndex(int(validatorIndex))
+		if err != nil {
+			return nil, err
+		}
+		if validator.Slashed() {
+			continue
+		}
+		flags := cltypes.ParticipationFlags(participation.Get(int(validatorIndex)))
+		for i := range flagsUnslashedIndiciesSet {
+			flagsUnslashedIndiciesSet[i][validatorIndex] = flags.HasFlag(i)
+		}
+	}
+	return flagsUnslashedIndiciesSet, nil
+}
+
 // ProcessEpoch process epoch transition.
 func ProcessEpoch(s abstract.BeaconState) error {
 	defer monitor.ObserveElaspedTime(monitor.EpochProcessingTime).End()
 	eligibleValidators := state.EligibleValidatorsIndicies(s)
 	var unslashedIndiciesSet [][]bool
 	if s.Version() >= clparams.AltairVersion {
-		unslashedIndiciesSet = GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
+		var err error
+		if unslashedIndiciesSet, err = GetPreviousEpochUnslashedIndiciesSet(s); err != nil {
+			return err
+		}
 	}
 	if err := ProcessJustificationBitsAndFinality(s, unslashedIndiciesSet); err != nil {
 		return err

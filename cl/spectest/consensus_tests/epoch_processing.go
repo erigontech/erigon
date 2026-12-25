@@ -84,7 +84,10 @@ var historicalRootsUpdateTest = NewEpochProcessing(statechange.ProcessHistorical
 var inactivityUpdateTest = NewEpochProcessing(func(s abstract.BeaconState) error {
 	var unslashedIndiciesSet [][]bool
 	if s.Version() >= clparams.AltairVersion {
-		unslashedIndiciesSet = statechange.GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
+		var err error
+		if unslashedIndiciesSet, err = statechange.GetPreviousEpochUnslashedIndiciesSet(s); err != nil {
+			return err
+		}
 	}
 	return statechange.ProcessInactivityScores(s, state.EligibleValidatorsIndicies(s), unslashedIndiciesSet)
 })
@@ -105,7 +108,10 @@ var registryUpdatesTest = NewEpochProcessing(statechange.ProcessRegistryUpdates)
 var rewardsAndPenaltiesTest = NewEpochProcessing(func(s abstract.BeaconState) error {
 	var unslashedIndiciesSet [][]bool
 	if s.Version() >= clparams.AltairVersion {
-		unslashedIndiciesSet = statechange.GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
+		var err error
+		if unslashedIndiciesSet, err = statechange.GetPreviousEpochUnslashedIndiciesSet(s); err != nil {
+			return err
+		}
 	}
 	return statechange.ProcessRewardsAndPenalties(s, state.EligibleValidatorsIndicies(s), unslashedIndiciesSet)
 })

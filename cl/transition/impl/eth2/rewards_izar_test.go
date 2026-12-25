@@ -188,6 +188,33 @@ func TestProcessRewardsAndPenaltiesIzarExcludesOutsideFlags(t *testing.T) {
 	}
 }
 
+func TestProcessEpochIzarAttestingMemberActivityIsIgnored(t *testing.T) {
+	run := func(lateMembers ...int) (balances, scores []uint64) {
+		s := izarRewardsState(t)
+		core := []uint64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22}
+		orbit := []uint64{10, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35}
+		setIzarAttestingSet(s, state.PreviousEpoch(s), core, orbit, 37)
+		for _, index := range lateMembers {
+			require.NoError(t, s.SetActivationEpochForValidatorAtIndex(index, state.Epoch(s)))
+		}
+		require.NoError(t, statechange.ProcessEpoch(s))
+		for i := range s.ValidatorLength() {
+			balance, err := s.ValidatorBalance(i)
+			require.NoError(t, err)
+			score, err := s.ValidatorInactivityScore(i)
+			require.NoError(t, err)
+			balances, scores = append(balances, balance), append(scores, score)
+		}
+		return balances, scores
+	}
+
+	wantBalances, wantScores := run()
+	haveBalances, haveScores := run(7, 23)
+
+	require.Equal(t, wantScores, haveScores)
+	require.Equal(t, wantBalances, haveBalances)
+}
+
 // Committee 0 of the previous slot is validators 1, 62 and 51, and validator 92 proposes.
 func TestProcessAttestationIzarProposerRewardMatchesPyspec(t *testing.T) {
 	active9 := func(s *state.CachingBeaconState) []uint64 {

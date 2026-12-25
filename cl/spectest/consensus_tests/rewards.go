@@ -76,29 +76,14 @@ func (b *RewardsCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) error {
 	}
 	validatorCount := preState.ValidatorLength()
 	eligible := state.EligibleValidatorsIndicies(preState)
-	participation := statechange.GetUnslashedIndiciesSet(
-		preState.BeaconConfig(),
-		state.PreviousEpoch(preState),
-		preState.ValidatorSet(),
-		preState.PreviousEpochParticipation(),
-	)
+	participation, err := statechange.GetPreviousEpochUnslashedIndiciesSet(preState)
+	if err != nil {
+		return err
+	}
 	weights := preState.BeaconConfig().ParticipationWeightsForVersion(preState.Version())
 	var activeIncrements uint64
 	if preState.Version() >= clparams.IzarVersion {
-		prevEpoch := state.PreviousEpoch(preState)
-		attestingIndices := preState.GetActiveValidatorsIndices(prevEpoch)
-		inAttesting := make(map[uint64]struct{}, len(attestingIndices))
-		for _, idx := range attestingIndices {
-			inAttesting[uint64(idx)] = struct{}{}
-		}
-		for flagIndex := range weights {
-			for idx := range validatorCount {
-				if _, ok := inAttesting[uint64(idx)]; !ok {
-					participation[flagIndex][idx] = false
-				}
-			}
-		}
-		prevBalance, err := state.GetTotalBalance(preState, attestingIndices)
+		prevBalance, err := state.GetTotalBalance(preState, preState.GetActiveValidatorsIndices(state.PreviousEpoch(preState)))
 		if err != nil {
 			return err
 		}
