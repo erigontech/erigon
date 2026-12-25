@@ -552,7 +552,7 @@ func TestReadBlockFromSnapshotTransactionList(t *testing.T) {
 				}
 				require.NoError(t, err)
 				payload := block.Block.Body.ExecutionPayload
-				read := payload.Transactions
+				read, readWithdrawals := payload.Transactions, payload.Withdrawals
 
 				data, err := json.Marshal(payload)
 				require.NoError(t, err)
@@ -562,6 +562,7 @@ func TestReadBlockFromSnapshotTransactionList(t *testing.T) {
 				require.Same(t, read, payload.Transactions)
 				if tc.blockHash != (common.Hash{}) {
 					require.Nil(t, payload.Transactions)
+					require.Nil(t, readWithdrawals)
 					return
 				}
 				require.NotNil(t, read)

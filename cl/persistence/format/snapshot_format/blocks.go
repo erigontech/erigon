@@ -140,10 +140,6 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 	if v <= clparams.AltairVersion {
 		return blindedBlock.Full(nil, nil), nil
 	}
-	// No execution reader: return with nil txs/withdrawals (sufficient for block parent lookup).
-	if executionReader == nil && blindedBlock.Block.Body.ExecutionPayload.BlockHash != (common.Hash{}) {
-		return blindedBlock.Full(nil, nil), nil
-	}
 	blockNumber := blindedBlock.Block.Body.ExecutionPayload.BlockNumber
 	blockHash := blindedBlock.Block.Body.ExecutionPayload.BlockHash
 	// Pre-Merge Bellatrix blocks carry a default (all-zero) execution payload header.
@@ -158,6 +154,10 @@ func ReadBlockFromSnapshot(r io.Reader, executionReader ExecutionBlockReaderByNu
 			ws = cltypes.NewExecutionPayloadWithdrawals(v, cfg)
 		}
 		return blindedBlock.Full(&solid.TransactionsSSZ{}, ws), nil
+	}
+	// No execution reader: return with nil txs/withdrawals (sufficient for block parent lookup).
+	if executionReader == nil {
+		return blindedBlock.Full(nil, nil), nil
 	}
 	txs, ws, err := executionReader.TransactionsAndWithdrawals(blockNumber, blockHash)
 	if err != nil {
