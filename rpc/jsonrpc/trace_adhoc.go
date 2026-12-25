@@ -1709,7 +1709,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 	var precompiles vm.PrecompiledContracts
 	if overrides != nil {
 		rules := blockCtx.Rules(chainConfig)
-		// Committed to the cache because a stateDiff call resets ibs.
+		// Committed to the cache, where a stateDiff call takes its baseline from.
 		precompiles = vm.ActivePrecompiledContracts(rules)
 		if err := overrides.OverrideTo(ibs, precompiles, rules, cachedWriter); err != nil {
 			return nil, nil, err
@@ -1756,14 +1756,11 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			tracer = ot.Tracer()
 		}
 
-		// Reset and clone only needed when stateDiff is requested:
-		// stateDiff requires per-tx isolation to compute before/after state.
-		// For trace/vmTrace only, skip Reset to match whole-block replay semantics (issue #12607).
+		// A stateDiff takes the state before the tx from a snapshot of the cache. ibs is not
+		// reset between txs: the cache alone drops storage wipes.
 		var cloneReader state.StateReader
 		var sd *StateDiff
 		if traceTypeStateDiff {
-			ibs.Reset()
-			transactions.VersionedBlockState(ibs)
 			cloneCache := stateCache.Clone()
 			cloneReader = state.NewCachedReader(stateReader, cloneCache)
 			sdMap := make(map[accounts.Address]*StateDiffAccount)
@@ -1804,8 +1801,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		chainRules := blockCtx.Rules(chainConfig)
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
 		// The changes go to stateCache even when no stateDiff is requested: a later
-		// stateDiff call resets ibs and rebuilds its state from the cache, and the
-		// next tx's cloneReader takes its "before" state from it.
+		// tx's cloneReader takes its "before" state from it.
 		if err := finalizeTraceTx(ibs, chainRules, cloneReader, sd, cachedWriter); err != nil {
 			return nil, nil, err
 		}
