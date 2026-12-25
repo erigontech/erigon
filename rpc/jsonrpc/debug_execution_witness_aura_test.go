@@ -19,6 +19,7 @@ package jsonrpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -29,6 +30,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -118,6 +120,10 @@ func TestExecutionWitnessAuRa(t *testing.T) {
 func (c *auraChain) witness(engine *aura.AuRa, number uint64) (string, error) {
 	base := newBaseApiForTest(c.m)
 	base._engine = merge.New(engine)
+	return c.witnessOn(base, number)
+}
+
+func (c *auraChain) witnessOn(base *BaseAPI, number uint64) (string, error) {
 	block := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(number))
 	debugWitness, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).ExecutionWitness(context.Background(), block, nil)
 	if err != nil {
@@ -132,7 +138,8 @@ func (c *auraChain) witness(engine *aura.AuRa, number uint64) (string, error) {
 }
 
 // TestExecutionWitnessAuRaPrunedHistory checks that both witness methods return the pruning error on a node without the
-// logs the epochs are rebuilt from, as eth_simulateV1 does.
+// logs the epochs are rebuilt from, as eth_simulateV1 does, and that an engine whose copies rebuilt the epochs before
+// answers there as on a node with the logs.
 func TestExecutionWitnessAuRaPrunedHistory(t *testing.T) {
 	a, b := common.Address{0x11}, common.Address{0x22}
 	ab := []common.Address{a, b}
@@ -146,6 +153,46 @@ func TestExecutionWitnessAuRaPrunedHistory(t *testing.T) {
 	require.ErrorIs(t, err, state.ErrPruned)
 	_, err = newEthApiForTest(base, c.m.DB, nil, nil).GetWitness(t.Context(), block)
 	require.ErrorIs(t, err, state.ErrPruned)
+
+	warm := c.newEngine(t)
+	want, err := c.witness(warm, 4)
+	require.NoError(t, err)
+	base._engine = merge.New(warm)
+	got, err := c.witnessOn(base, 4)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+// unreadCanonicalHash fails to read the canonical hash of one block.
+type unreadCanonicalHash struct {
+	dbservices.FullBlockReader
+	number uint64
+	err    error
+}
+
+func (r unreadCanonicalHash) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
+	if number == r.number {
+		return common.Hash{}, false, r.err
+	}
+	return r.FullBlockReader.CanonicalHash(ctx, tx, number)
+}
+
+// TestExecutionWitnessAuRaCanonicalHashError checks that a request fails when the canonical hash of the shared epochs'
+// block is not read: it does not take them for epochs of another chain and rebuild from block 1.
+func TestExecutionWitnessAuRaCanonicalHashError(t *testing.T) {
+	a, b := common.Address{0x11}, common.Address{0x22}
+	ab := []common.Address{a, b}
+	c := newAuRaChain(t, ab, contractSet{2, ab})
+	c.extend(t, a, b, a, b)
+	engine := c.newEngine(t)
+	_, err := c.witness(engine, 2)
+	require.NoError(t, err)
+	base := newBaseApiForTest(c.m)
+	base._engine = merge.New(engine)
+	unread := errors.New("canonical hash not read")
+	base._blockReader = unreadCanonicalHash{FullBlockReader: base._blockReader, number: 1, err: unread}
+	_, err = c.witnessOn(base, 4)
+	require.ErrorIs(t, err, unread)
 }
 
 // TestAuRaReplayFromSharedEpochs checks, on chains with validator set changes, that requests in any order on one engine,
