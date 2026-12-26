@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 
 	"github.com/holiman/uint256"
 
@@ -253,16 +252,14 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 		hi = params.MaxTxnGasLimit
 	}
 
-	var feeCap *big.Int
+	var feeCap uint256.Int
 	switch {
 	case args.GasPrice != nil && (args.MaxFeePerGas != nil || args.MaxPriorityFeePerGas != nil):
 		return 0, errors.New("both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")
 	case args.GasPrice != nil:
-		feeCap = args.GasPrice.ToInt()
+		feeCap = uint256.Int(*args.GasPrice)
 	case args.MaxFeePerGas != nil:
-		feeCap = args.MaxFeePerGas.ToInt()
-	default:
-		feeCap = common.Big0
+		feeCap = uint256.Int(*args.MaxFeePerGas)
 	}
 
 	caller, err := transactions.NewReusableCaller(engine, stateReader, stateOverrides, blockOverrides, effectiveHeader, args, api.GasCap, *blockNrOrHash, dbtx, api._blockReader, chainConfig, api.evmCallTimeout)
@@ -275,7 +272,7 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	plainTransfer := len(msg.Data()) == 0 && !msg.To().IsNil() && len(msg.Authorizations()) == 0
 
 	var initialState *state.TransactionState
-	if feeCap.Sign() != 0 || plainTransfer {
+	if !feeCap.IsZero() || plainTransfer {
 		initialState, _, err = caller.InitialState()
 		if err != nil {
 			return 0, err
@@ -283,27 +280,26 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	}
 
 	// Recap the highest gas limit with account's available balance.
-	if feeCap.Sign() != 0 {
+	if !feeCap.IsZero() {
 		balance, err := initialState.GetBalance(accounts.InternAddress(*args.From)) // from can't be nil
 		if err != nil {
 			return 0, err
 		}
-		available := balance.ToBig()
-		value := msg.Value().ToBig()
-		if value.Cmp(available) >= 0 {
+		available := balance
+		if !msg.Value().Lt(&available) {
 			return 0, errors.New("insufficient funds for transfer")
 		}
-		available.Sub(available, value)
+		available.Sub(&available, msg.Value())
 
 		if blobGas := msg.BlobGas(); blobGas > 0 && chainConfig.IsCancun(effectiveHeader.Time) {
-			blobFee := new(big.Int).Mul(msg.MaxFeePerBlobGas().ToBig(), new(big.Int).SetUint64(blobGas))
-			if blobFee.Cmp(available) >= 0 {
+			blobFee, overflow := new(uint256.Int).MulOverflow(msg.MaxFeePerBlobGas(), uint256.NewInt(blobGas))
+			if overflow || !blobFee.Lt(&available) {
 				return 0, protocol.ErrInsufficientFunds
 			}
-			available.Sub(available, blobFee)
+			available.Sub(&available, blobFee)
 		}
 
-		allowance := new(big.Int).Div(available, feeCap)
+		allowance := new(uint256.Int).Div(&available, &feeCap)
 
 		// If the allowance is larger than maximum uint64, skip checking
 		if allowance.IsUint64() && hi > allowance.Uint64() {
@@ -311,8 +307,8 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 			if transfer == nil {
 				transfer = new(hexutil.U256)
 			}
-			log.Warn("Gas estimation capped by limited funds", "original", hi, "balance", balance,
-				"sent", transfer.ToInt(), "maxFeePerGas", feeCap, "fundable", allowance)
+			log.Warn("Gas estimation capped by limited funds", "original", hi, "balance", &balance,
+				"sent", (*uint256.Int)(transfer), "maxFeePerGas", &feeCap, "fundable", allowance)
 			hi = allowance.Uint64()
 		}
 	}
@@ -322,11 +318,6 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 		log.Warn("Caller gas above allowance, capping", "requested", hi, "cap", api.GasCap)
 		hi = api.GasCap
 	}
-
-	// If the transaction is a plain value transfer, short circuit estimation and
-	// directly try 21000. Returning 21000 without any execution is dangerous as
-	// some tx field combos might bump the price up even for plain transfers (e.g.
-	// unused access list items). Ever so slightly wasteful, but safer overall.
 
 	if plainTransfer {
 		codeSize, err := initialState.GetCodeSize(accounts.InternAddress(*args.To))

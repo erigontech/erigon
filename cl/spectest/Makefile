@@ -10,8 +10,8 @@ clean:
 
 mainnet check-mainnet-guard: SHELL := bash
 
-run-mainnet = CGO_CFLAGS=-D__BLST_PORTABLE__ go test -json=false -run='$(1)' -v --timeout 30m | \
-	awk -F/ '{ print } NF == 7 && $$1 ~ /--- PASS: Test$$/ && $$2 == "mainnet" { passed++ } \
+run-mainnet = CGO_CFLAGS=-D__BLST_PORTABLE__ go test -run='$(1)' -v --timeout 30m | \
+	awk -F/ '{ print; fflush() } NF == 7 && $$1 ~ /--- PASS: Test$$/ { passed++ } \
 		END { print passed+0, "mainnet spec cases passed"; exit !passed }'
 
 mainnet:

@@ -330,8 +330,8 @@ func TestBlockServiceUnseenParentRoot(t *testing.T) {
 }
 
 // A newPayload call the execution layer never answered says nothing about the
-// block, so the sender must not be rejected (and banned) for it.
-func TestBlockServiceIgnoresLocalExecutionFailure(t *testing.T) {
+// block: the gossip verdict is already Accept, and the import is retried.
+func TestBlockServiceAcceptsAndRetriesLocalExecutionFailure(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -351,12 +351,12 @@ func TestBlockServiceIgnoresLocalExecutionFailure(t *testing.T) {
 	fcu.Ancestors[finalizedSlot] = forkchoice.ForkChoiceNode{Root: post.FinalizedCheckpoint().Root}
 	fcu.OnBlockErr = fmt.Errorf("%w: execution client is down", forkchoice.ErrNewPayloadNoStatus)
 
-	err = svc.ProcessMessage(context.Background(), nil, blocks[1])
-	require.ErrorIs(t, err, ErrIgnore)
+	require.NoError(t, svc.ProcessMessage(context.Background(), nil, blocks[1]))
 
 	blockRoot, err := blocks[1].Block.HashSSZ()
 	require.NoError(t, err)
 	impl := svc.(*blockService)
+	waitForGossipImports(t, impl)
 	queuedValue, scheduled := impl.blocksScheduledForLaterExecution.Load(blockRoot)
 	require.True(t, scheduled, "the block must be queued for a retry")
 
@@ -394,14 +394,17 @@ func TestBlockServiceIgnoresLocalExecutionFailure(t *testing.T) {
 	}))
 }
 
-func TestBlockServiceIgnoresLocalOnBlockFailureOnly(t *testing.T) {
+func TestBlockServiceAcceptsAndLogsOnBlockFailureAfterGossipValidation(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		err    error
-		ignore bool
+		name        string
+		err         error
+		result      string
+		queued      bool
+		holdsImport bool
 	}{
-		{name: "local failure", err: forkchoice.ErrMissingSegment, ignore: true},
-		{name: "invalid block", err: fmt.Errorf("%w: invalid block", forkchoice.ErrBlockInvalid)},
+		{name: "local failure", err: forkchoice.ErrMissingSegment, result: "retry", queued: true},
+		{name: "execution busy", err: forkchoice.ErrNewPayloadNoStatus, result: "retry", queued: true, holdsImport: true},
+		{name: "invalid block", err: fmt.Errorf("%w: invalid block", forkchoice.ErrBlockInvalid), result: "invalid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -420,15 +423,19 @@ func TestBlockServiceIgnoresLocalOnBlockFailureOnly(t *testing.T) {
 			finalizedSlot := post.FinalizedCheckpoint().Epoch * post.BeaconConfig().SlotsPerEpoch
 			fcu.Ancestors[finalizedSlot] = forkchoice.ForkChoiceNode{Root: post.FinalizedCheckpoint().Root}
 			fcu.OnBlockErr = tc.err
+			counter := gossipBlockImportAfterAcceptCounter.WithLabelValues(tc.result)
+			before := counter.GetValue()
 
-			err = svc.ProcessMessage(context.Background(), nil, blocks[1])
-			require.ErrorIs(t, err, tc.err)
-			if tc.ignore {
-				require.ErrorIs(t, err, ErrIgnore)
-			} else {
-				require.NotErrorIs(t, err, ErrIgnore)
-				require.NotContains(t, err.Error(), "ignore")
-			}
+			require.NoError(t, svc.ProcessMessage(context.Background(), nil, blocks[1]))
+
+			impl := svc.(*blockService)
+			waitForGossipImports(t, impl)
+			require.Equal(t, before+1, counter.GetValue())
+			root, err := blocks[1].Block.HashSSZ()
+			require.NoError(t, err)
+			_, queued := impl.blocksScheduledForLaterExecution.Load(root)
+			require.Equal(t, tc.queued, queued)
+			require.Equal(t, tc.holdsImport, fcu.PayloadImportInProgress(blocks[1].Block.Slot), "a queued retry holds the payload import claim only for errors that retain it")
 		})
 	}
 }
@@ -446,7 +453,7 @@ func TestBlockServicePreservesStateRootForUnacceptedBlock(t *testing.T) {
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 			store := mock_services.NewForkChoiceStorageMock(t)
 			store.OnBlockErr = tc.err
-			service := &blockService{db: db, forkchoiceStore: store}
+			service := &blockService{db: db, forkchoiceStore: store, gossipImportTimeout: time.Minute}
 			canonicalRoot := common.Hash{1}
 			stateRoot := common.Hash{2}
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
@@ -534,6 +541,7 @@ func TestBlockServiceSuccess(t *testing.T) {
 	blocks[1].Block.Body.BlobKzgCommitments = solid.NewStaticListSSZ[*cltypes.KZGCommitment](100, 48)
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, blocks[1]))
+	waitForGossipImports(t, service.(*blockService))
 	key := proposerIndexAndSlot{
 		proposerIndex: blocks[1].Block.ProposerIndex,
 		slot:          blocks[1].Block.Slot,
@@ -1212,7 +1220,7 @@ func newParentEnvelopeFetchFixture(t *testing.T, fetch ParentEnvelopeFetcher) (*
 	}
 	svc := service.(*blockService)
 	svc.fetchParentEnvelope = fetch
-	svc.fetchCtx = t.Context()
+	svc.ctx = t.Context()
 	return svc, child, parentRoot, applied
 }
 
@@ -1622,7 +1630,7 @@ func TestScheduledBlockRepairsDatabaseWhenHeaderAlreadyExists(t *testing.T) {
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header.Copy()
-	service := &blockService{db: db, forkchoiceStore: fcu}
+	service := &blockService{db: db, forkchoiceStore: fcu, gossipImportTimeout: time.Minute}
 
 	service.ScheduleBlockForLaterProcessing(block)
 	jobValue, ok := service.blocksScheduledForLaterExecution.Load(root)
@@ -1694,7 +1702,7 @@ func TestPublishedBlockJobRetainsFullStoreUntilSuccess(t *testing.T) {
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	attempts := 0
 	storedSidecars := false
 	imported := false
@@ -1736,7 +1744,7 @@ func TestPublishedBlockJobUpgradesBlockOnlyRecovery(t *testing.T) {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	service.ScheduleBlockForLaterProcessing(block)
 	service.SchedulePublishedBlockForLaterProcessing(block, func(context.Context) error { return nil })
 	jobValue, ok := service.blocksScheduledForLaterExecution.Load(root)
@@ -1765,7 +1773,7 @@ func TestPublishedBlockJobIsNotDowngradedByBlockOnlyRecovery(t *testing.T) {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	calls := 0
 	failure := forkchoice.ErrNewPayloadNoStatus
 	handle := service.SchedulePublishedBlockForLaterProcessing(block, func(context.Context) error {
@@ -1824,7 +1832,7 @@ func TestPublishedBlockUpgradeSurvivesStaleBlockOnlyWorker(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	fcu := mock_services.NewForkChoiceStorageMock(t)
 	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header.Copy()
-	service := &blockService{db: db, forkchoiceStore: fcu}
+	service := &blockService{db: db, forkchoiceStore: fcu, gossipImportTimeout: time.Minute}
 	service.ScheduleBlockForLaterProcessing(block)
 	staleValue, ok := service.blocksScheduledForLaterExecution.Load(root)
 	require.True(t, ok)
@@ -1844,7 +1852,7 @@ func TestPublishedBlockRefreshSurvivesStaleFullStoreWorker(t *testing.T) {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	service.SchedulePublishedBlockForLaterProcessing(block, func(context.Context) error {
 		return errors.New("stale store should not run")
 	})
@@ -2001,6 +2009,66 @@ func TestBlockServiceGossipIgnoresInvalidatedFullParentPayload(t *testing.T) {
 	require.ErrorIs(t, err, ErrIgnore)
 	require.True(t, scheduled)
 	require.Equal(t, proposerCannotImport, check, "a block on an invalid parent payload cannot be imported, so it gets no priority")
+}
+
+func TestBlockServiceGossipRejectsWrongPayloadTimestamp(t *testing.T) {
+	service, block, processing, _ := newColumnGossipFixture(t, clparams.FuluVersion, 1)
+
+	err := service.ProcessMessage(t.Context(), nil, block)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrIgnore)
+	require.NotContains(t, err.Error(), "ignore")
+	require.Zero(t, processing.calls.Load())
+	require.Zero(t, scheduledBlockCount(t, service))
+}
+
+func TestBlockServiceGossipIgnoresChildOfInvalidParent(t *testing.T) {
+	for name, markInvalid := range map[string]func(*mock_services.ForkChoiceStorageMock, common.Hash){
+		"parent in invalid blocks": func(store *mock_services.ForkChoiceStorageMock, parentRoot common.Hash) {
+			store.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+		},
+		"parent payload invalidated": func(store *mock_services.ForkChoiceStorageMock, parentRoot common.Hash) {
+			store.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusInvalidated
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, block, processing, _ := newFuluColumnGossipFixture(t)
+			markInvalid(processing.ForkChoiceStorage.(*mock_services.ForkChoiceStorageMock), block.Block.ParentRoot)
+
+			err := service.ProcessMessage(t.Context(), nil, block)
+			require.ErrorIs(t, err, ErrIgnore)
+			require.Zero(t, processing.calls.Load())
+			require.Zero(t, scheduledBlockCount(t, service))
+		})
+	}
+}
+
+func TestBlockServiceGossipAcceptsEmptyChildOfInvalidParent(t *testing.T) {
+	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, func(parentExecutionHead, _ common.Hash) common.Hash {
+		return parentExecutionHead
+	})
+	fcu.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+	fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusInvalidated
+	require.NoError(t, service.ValidateGossip(t.Context(), child))
+}
+
+func TestBlockServiceGossipRejectsGloasChildOfFailedParent(t *testing.T) {
+	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
+	delete(fcu.Headers, parentRoot)
+	fcu.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+
+	err := service.ValidateGossip(t.Context(), child)
+	require.ErrorContains(t, err, "failed validation")
+	require.NotErrorIs(t, err, ErrIgnore)
+}
+
+func TestBlockServiceGossipIgnoresGloasChildOfPreGloasInvalidPayload(t *testing.T) {
+	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
+	delete(fcu.Headers, parentRoot)
+	fcu.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+	fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusInvalidated
+
+	require.ErrorIs(t, service.ValidateGossip(t.Context(), child), ErrIgnore)
 }
 
 func TestBlockServiceGossipIgnoresUnavailableParentState(t *testing.T) {
@@ -2561,7 +2629,7 @@ func TestPublishedBlockJobUpgradeKeepsWaiterOnRequiredStoreGeneration(t *testing
 		{name: "block-only storage failure", err: errors.New("database unavailable"), blockOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+			service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 			root, err := block.Block.HashSSZ()
 			require.NoError(t, err)
@@ -2623,7 +2691,7 @@ func TestPublishedBlockJobUpgradeKeepsWaiterOnRequiredStoreGeneration(t *testing
 }
 
 func TestPublishedBlockJobTransientFailureKeepsWaiterUntilRetrySucceeds(t *testing.T) {
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -2700,7 +2768,7 @@ func TestPublishedBlockJobWaitersObserveCancellationIndependently(t *testing.T) 
 }
 
 func TestPublishedBlockJobRequestCancellationDoesNotCancelIntegration(t *testing.T) {
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -2731,7 +2799,7 @@ func TestPublishedBlockJobRequestCancellationDoesNotCancelIntegration(t *testing
 }
 
 func TestPublishedBlockJobPermanentFailureIsTerminal(t *testing.T) {
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -2755,10 +2823,13 @@ func TestPublishedBlockJobHashFailureWaitIsReplayable(t *testing.T) {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	hashErr := errors.New("hash failure")
 	service := &blockService{}
-	job := newFailedBlockJob(block, func(context.Context) error { return nil }, hashErr)
+	before := afterAcceptCounts()
+	job := newFailedBlockJob(block, func(context.Context) error { return nil }, true, hashErr)
 	handle := &publishedBlockJobHandle{job: job, generation: job.storeGeneration}
 	require.EqualError(t, handle.Wait(t.Context()), hashErr.Error())
 	require.EqualError(t, handle.Wait(t.Context()), hashErr.Error())
+	before[gossipImportDropped]++
+	require.Equal(t, before, afterAcceptCounts())
 	count := 0
 	service.blocksScheduledForLaterExecution.Range(func(_, _ any) bool {
 		count++
@@ -2787,7 +2858,7 @@ func TestPublishedBlockJobDetachedTerminalCannotReplaceCurrentJob(t *testing.T) 
 }
 
 func TestPublishedBlockJobExpiryRescheduleKeepsFreshStore(t *testing.T) {
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -2810,7 +2881,7 @@ func TestPublishedBlockJobExpiryRescheduleKeepsFreshStore(t *testing.T) {
 }
 
 func TestPublishedBlockJobRefreshSurvivesEarlierExpirySample(t *testing.T) {
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -2857,7 +2928,7 @@ func TestPublishedBlockJobShutdownClosesQueuedWaitersAndRejectsNewSchedules(t *t
 }
 
 func TestPublishedBlockJobShutdownOwnsRunningAttemptAndIgnoresLateResult(t *testing.T) {
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -2887,7 +2958,7 @@ func TestPublishedBlockJobShutdownOwnsRunningAttemptAndIgnoresLateResult(t *test
 }
 
 func TestPublishedBlockJobShutdownPreservesCompletedAttempt(t *testing.T) {
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -2901,7 +2972,7 @@ func TestPublishedBlockJobShutdownPreservesCompletedAttempt(t *testing.T) {
 }
 
 func TestPublishedBlockJobConcurrentSchedulesReturnWaitableHandles(t *testing.T) {
-	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+	service := &blockService{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
