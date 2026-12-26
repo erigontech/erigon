@@ -57,8 +57,6 @@ type CaplinConfig struct {
 	BlobsBackfillEndpointWorkers int
 	SnapshotGenerationEnabled    bool
 	// ColumnKeepSlots is the number of slots to keep PeerDAS data column sidecars.
-	// Zero resolves to the active chain's spec window, MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS *
-	// SLOTS_PER_EPOCH, which differs per chain because SLOTS_PER_EPOCH does.
 	// Increase for DA oracle nodes or rollups that need longer history; decrease only if disk is constrained
 	// and spec compliance for column serving is not required.
 	ColumnKeepSlots uint64
@@ -122,7 +120,7 @@ func (c CaplinConfig) IsDevnet() bool {
 }
 
 func (c CaplinConfig) IsArchivedMode() bool {
-	return c.Retention.Sidecars.Archive || c.ImmediateBlobsBackfilling
+	return c.Retention.Sidecars != (CaplinFloor{}) || c.ImmediateBlobsBackfilling
 }
 
 // SnapshotBlobsFromSlot is the cutoff for filtering blob snapshot downloads. The download filter
@@ -204,13 +202,13 @@ func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSl
 	if c.Retention.Sidecars.Archive {
 		return MinBlobRetentionFloor(c.Retention.Sidecars.Slot, serveFloor)
 	}
-	return serveFloor
+	return c.Retention.Sidecars.DistanceFloor(currentSlot, serveFloor)
 }
 
 // ColumnRetentionFloor returns the lowest slot whose data column sidecars are kept at currentSlot.
 func (c CaplinConfig) ColumnRetentionFloor(beaconCfg *BeaconChainConfig, currentSlot uint64) uint64 {
 	if c.ColumnKeepSlots == 0 {
-		return beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+		return c.Retention.Sidecars.DistanceFloor(currentSlot, beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot))
 	}
 	if currentSlot <= c.ColumnKeepSlots {
 		return 0

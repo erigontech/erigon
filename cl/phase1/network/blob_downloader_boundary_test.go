@@ -130,6 +130,26 @@ func TestBlobHistoryDownloaderBoundedArchiveStopsAtFloor(t *testing.T) {
 	}
 }
 
+func TestBlobHistoryDownloaderBackfillsOneWindow(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	cfg.MinEpochsForBlobSidecarsRequests = 1
+	const head = uint64(100)
+	serveFloor := cfg.BlobSidecarServeRangeStartSlot(head)
+	require.Equal(t, uint64(64), serveFloor)
+
+	reader := &boundaryBlockReader{}
+	downloader := newBoundaryDownloader(t, head, 0, 0, reader)
+	downloader.beaconCfg = &cfg
+	downloader.archiveBlobs = false
+	downloader.immediateBlobsBackfilling = true
+
+	require.NoError(t, downloader.downloadOnce(false))
+	require.NotEmpty(t, reader.slots)
+	require.Equal(t, head, reader.slots[0])
+	require.Equal(t, serveFloor, slices.Min(reader.slots))
+}
+
 func TestBlobHistoryDownloaderRunsWithSinglePeer(t *testing.T) {
 	const slot = uint64(100)
 	wantErr := errors.New("single peer admitted")
@@ -577,6 +597,34 @@ func TestBlobHistoryDownloaderRetryRangesRemainFairAcrossSparseFailures(t *testi
 
 	require.NoError(t, downloader.retryFailedRecoveries(0, 0))
 	require.Equal(t, []uint64{1, 1_000_000}, reader.slots)
+}
+
+func TestBlobHistoryDownloaderRetriesOnlyTheEndpointOutsideTheColumnWindow(t *testing.T) {
+	const slot = uint64(32)
+	beacon := clparams.MainnetBeaconConfig
+	beacon.DenebForkEpoch, beacon.FuluForkEpoch = 0, 0
+	beacon.MinEpochsForBlobSidecarsRequests = 2
+	beacon.MinEpochsForDataColumnSidecarsRequests = 1
+	block := cltypes.NewSignedBeaconBlock(&beacon, clparams.FuluVersion)
+	block.Block.Slot = slot
+	block.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+	reader := &boundaryBlockReader{blocks: map[uint64]*cltypes.SignedBeaconBlock{slot: block}}
+	downloader := newBoundaryDownloader(t, 100, 0, 64, reader)
+	downloader.beaconCfg = &beacon
+	downloader.archiveBlobs = false
+	ctrl := gomock.NewController(t)
+	storage := blobstoragemock.NewMockBlobStorage(ctrl)
+	storage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(0), nil).AnyTimes()
+	downloader.blobStorage = storage
+	downloader.peerDasGetter = staticPeerDasGetter{pd: mock_services.NewMockPeerDas(ctrl)}
+	url, requests := blobEndpoint(t)
+	downloader.SetBlobEndpoints([]string{url}, 1)
+	downloader.addRetrySlot(slot)
+
+	require.NoError(t, downloader.downloadOnce(false))
+	require.Equal(t, int32(1), requests.Load(), "completed %t, retries %v", downloader.backfillCompleted.Load(), downloader.retryRanges)
+	require.NotEmpty(t, downloader.retryRanges)
+	require.False(t, downloader.backfillCompleted.Load())
 }
 
 func TestBlobHistoryDownloaderDropsExpiredFuluRetryButKeepsDenebRetry(t *testing.T) {

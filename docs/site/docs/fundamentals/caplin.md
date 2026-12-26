@@ -18,7 +18,38 @@ Caplin is enabled by default, at which point an external consensus layer is no l
 ./build/bin/erigon
 ```
 
-Caplin also has an archive mode for historical states, blocks, and blobs. These can be enabled with the following flags:
+## Retention
+
+Four flags set what Caplin keeps. Without them Caplin keeps the serving windows of the chain (`minimal`).
+
+| Flag | Values | Meaning |
+|------|--------|---------|
+| `--caplin.prune.mode` | `archive`, `pruned`, `minimal` (default) | `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `pruned` applies the other three flags to `minimal`. |
+| `--caplin.prune.distance` | `keep-all` | Keeps beacon blocks since genesis. A number of blocks is not available yet |
+| `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | A slot count keeps whole blobs and data column sidecars for that many slots behind the head. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both keep data column sidecars only for the serving window. |
+| `--caplin.prune.states` | `0` (default), `keep-all` | Keeps historical beacon states |
+
+* One of the last three flags without `--caplin.prune.mode` means `pruned`. With `archive` or `minimal` it is an error.
+* `--caplin.prune.sidecars=<slots>` must be at least the sidecar window of the chain: 131072 slots on Ethereum mainnet, Sepolia and Hoodi, 262144 on Gnosis and Chiado. A value above the block serving window needs `--caplin.prune.distance=keep-all`, and so do `from:<slot>` and `keep-all`.
+* `--caplin.prune.states=keep-all` needs `--caplin.prune.distance=keep-all`.
+* Any `--caplin.prune.sidecars` value makes Caplin take all data columns and keep whole blobs from the sidecar floor, which costs more network traffic and disk.
+* `minimal` does not prune inside the serving windows. A new node does not download the block window: it starts with the blocks of its first sync and reaches the window as the head advances.
+* With `--caplin.prune.sidecars=<slots>`, Caplin backfills one serving window and downloads no blob snapshots. Peers only have to serve that window. A larger slot count keeps sidecars longer as the head advances. It does not fetch older sidecars on startup. For this backfill, Caplin downloads beacon blocks back to the start of that window.
+* You cannot combine any `--caplin.prune.*` flag with `--caplin.blocks-archive`, `--caplin.states-archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.columns-keep-slots` or `--caplin.blobs-immediate-backfill`. You can still use `--caplin.blobs-no-pruning`. With `--caplin.use-engine-api`, Caplin ignores the prune flags.
+
+The older retention flags still work, print a deprecation warning and will be removed in the next release:
+
+| Old flag | New form |
+|----------|----------|
+| `--caplin.blocks-archive` | `--caplin.prune.distance=keep-all` |
+| `--caplin.states-archive` | `--caplin.prune.distance=keep-all --caplin.prune.states=keep-all` |
+| `--caplin.blobs-archive` | `--caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all`; together with `--caplin.states-archive`: `--caplin.prune.mode=archive` |
+| `--caplin.blobs-archive-from-slot=N` | `--caplin.prune.distance=keep-all --caplin.prune.sidecars=from:N`; `N=0` is the same as `--caplin.blobs-archive` |
+| `--caplin.columns-keep-slots=K` | If `K` is below the column serving window, omit the flag. Otherwise use `--caplin.prune.sidecars=N`, where `N` is the larger of `K` and the chain's sidecar window. Add `--caplin.prune.distance=keep-all` if `N` exceeds the block window. This takes all data columns and keeps whole blobs. The new flags cannot combine a blob archive with a longer column window. |
+| `--caplin.blobs-immediate-backfill` | `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) |
+| `--caplin.blobs-no-pruning` | none. Without it, Caplin deletes expired blob folders except those kept as history |
+
+The older flags:
 
 * `--caplin.states-archive`: Enables the storage and retrieval of historical state data, allowing access to past states of the blockchain for debugging, analytics, or other use cases.
 * `--caplin.blocks-archive`: Enables the storage of historical block data, making it possible to query or analyze full block history.
@@ -29,13 +60,13 @@ If the `CaplinBlobSidecars` integrity check reports a broken range on a snapshot
 
 To get the repaired files on other nodes, stop each node. By default, [`erigon seg reset`](/fundamentals/snapshots-management#path-1--re-download-the-snapshot-set-erigon-seg-reset) deletes `chaindata/`, the snapshot lock `snapshots/preverified.toml` and local snapshots outside the published list. Run `erigon seg reset --datadir=<datadir> --chain=<chain> --dry-run` first and review the files it would delete. Then run the same command without `--dry-run`. Restart with the downloader enabled to fetch the repaired files and resync.
 
-In addition, Caplin can backfill recent blobs for an op-node or other uses with the new flag:
+In addition, Caplin can backfill recent blobs for an op-node or other uses:
 
-* `--caplin.blobs-immediate-backfill`: Backfills the last 18 days' worth of blobs to quickly populate historical blob data for operational needs or analytics.
+* `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado): Backfills the blobs of the sidecar window, about 18 days on mainnet, and keeps them. It replaces the deprecated `--caplin.blobs-immediate-backfill`.
 
 The blob backfill can also ask a beacon API endpoint first, which is much faster than peers and covers slots that peers no longer serve:
 
-* `--caplin.blobs-backfill-endpoint <url>`: Beacon API endpoint asked for a block's blobs before peers; repeat it for fallback endpoints. The blobs are verified against the block before they are stored, so the endpoint does not need to be trusted. Without `--caplin.blobs-archive` the backfill covers only the blob retention window (4096 epochs, about 18 days on mainnet); with it, slots older than that need an archive-capable endpoint. An endpoint that does not serve several slots in a row is not asked for older slots until the next backfill pass, and one that keeps failing (down, timing out or rate-limiting) is paused for 5 minutes; peers fill what the endpoints do not. From Fulu on, a beacon node builds blob sidecars from data columns and can serve them only when it keeps at least half of the columns (a supernode or semi-supernode). Before Gloas the backfill asks for `blob_sidecars` first, because verifying the proofs an endpoint serves costs much less than computing them; an endpoint that does not serve that API, such as Nimbus, is asked for `blobs` instead, and the backfill computes the KZG proofs of those blobs.
+* `--caplin.blobs-backfill-endpoint <url>`: Beacon API endpoint asked for a block's blobs before peers; repeat it for fallback endpoints. The blobs are verified against the block before they are stored, so the endpoint does not need to be trusted. A numeric `--caplin.prune.sidecars` value limits requests to one serving window (4096 epochs, about 18 days on mainnet), even with an endpoint. For a blob archive that extends beyond this window, use an endpoint that serves older slots. An endpoint that does not serve several slots in a row is not asked for older slots until the next backfill pass, and one that keeps failing (down, timing out or rate-limiting) is paused for 5 minutes; peers fill what the endpoints do not. From Fulu on, a beacon node builds blob sidecars from data columns and can serve them only when it keeps at least half of the columns (a supernode or semi-supernode). Before Gloas the backfill asks for `blob_sidecars` first, because verifying the proofs an endpoint serves costs much less than computing them; an endpoint that does not serve that API, such as Nimbus, is asked for `blobs` instead, and the backfill computes the KZG proofs of those blobs.
 * `--caplin.blobs-backfill-endpoint-workers <n>`: KZG proofs the backfill computes at a time, one CPU each, for fetched blobs that come without a proof (as from the `blobs` API) or whose proof the endpoint left out; up to twice as many blocks are fetched at a time. Verifying the fetched blobs runs outside this limit and costs about 2% of computing their proofs. The default picks a quarter of the CPUs the process may use, at least 1 (4 on a 16-core machine). In a container this follows the CPU limit (`--cpus` or a Kubernetes CPU limit), as `GOMAXPROCS` does; set `GOMAXPROCS` or this flag where the limit is not detected, for example under Windows job objects. Each worker keeps about one CPU busy, so a node with validators can set a lower value to leave the CPU to attestation and block processing, and a dedicated archive node can set a higher one, for example `8` on a 16-core machine. At startup the node logs the endpoints (host only), the worker count and the number of CPU cores, and warns when there are more workers than cores.
 
 With state archival enabled, Caplin's indexing database (`<datadir>/caplin/indexing`) is pruned automatically: state rows already frozen into snapshots are deleted on the antiquary cadence, so the database holds only the un-frozen tail. The `mdbx.dat` file does not shrink when rows are pruned — freed pages are reused, bounding future growth. Set `CAPLIN_STATE_PRUNE_DISABLE=true` to turn pruning off.
@@ -52,11 +83,11 @@ From Fulu on, a supernode (a node that has every data column in custody) can reb
 
 A supernode uses lazy mode for the blocks from the slot at which it became a supernode, when all of these hold:
 
-* none of `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.blobs-immediate-backfill` and `--caplin.blobs-no-pruning` is set,
+* none of `--caplin.prune.sidecars`, `--caplin.prune.mode=archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.blobs-immediate-backfill` and `--caplin.blobs-no-pruning` is set,
 * `--caplin.columns-keep-slots` is `0`,
 * the retention windows of the data columns and of the blocks cover the blob retention window (they do on Ethereum mainnet).
 
-Setting `--caplin.columns-keep-slots` to a non-zero value, `--caplin.blobs-no-pruning`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot` or `--caplin.blobs-immediate-backfill` turns lazy mode off, and Caplin stores blob sidecars again. The blobs of the period in which the node ran in lazy mode have no sidecars: the node serves them from their columns, until those columns are pruned. An Erigon binary without lazy mode finds no blob sidecars for that period.
+Setting `--caplin.columns-keep-slots` to a non-zero value, `--caplin.prune.sidecars`, `--caplin.prune.mode=archive`, `--caplin.blobs-no-pruning`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot` or `--caplin.blobs-immediate-backfill` turns lazy mode off, and Caplin stores blob sidecars again. The blobs of the period in which the node ran in lazy mode have no sidecars: the node serves them from their columns, until those columns are pruned. An Erigon binary without lazy mode finds no blob sidecars for that period.
 
 Caplin can also be used for [block production](../staking/caplin), aka **staking**.
 

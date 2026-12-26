@@ -25,9 +25,12 @@ import (
 	"testing"
 
 	"github.com/spf13/afero"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/antiquary"
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -37,13 +40,19 @@ import (
 	blob_mock_services "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 type pruningLogHandler struct {
@@ -259,6 +268,110 @@ func TestCleanupAndPruningKeepsConfiguredBlobRequestWindowWritable(t *testing.T)
 	_, found, err = storage.ReadBlobSidecars(t.Context(), firstRetainedSlot-1, prunedRoot)
 	require.NoError(t, err)
 	require.False(t, found)
+}
+
+func TestCleanupAndPruningKeepsSidecarsInsideADistanceAboveTheWindow(t *testing.T) {
+	const (
+		head     = uint64(1_000_000)
+		distance = uint64(300_000)
+		inside   = uint64(750_000)
+		outside  = uint64(600_000)
+	)
+	ctrl := gomock.NewController(t)
+	peerDas := das_mock_services.NewMockPeerDas(ctrl)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	beaconCfg := clparams.MainnetBeaconConfig
+	beaconCfg.DenebForkEpoch = 0
+	beaconCfg.FuluForkEpoch = 0
+	blobs := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
+	columns := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), &beaconCfg, beaconevents.NewEventEmitter())
+	if clparams.GetBeaconConfig() == nil {
+		global := clparams.MainnetBeaconConfig
+		clparams.InitGlobalStaticConfig(&global)
+	}
+	for root, slot := range map[common.Hash]uint64{{1}: inside, {2}: outside} {
+		header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot}}
+		blob := cltypes.NewBlobSidecar(0, &cltypes.Blob{}, common.Bytes48{}, common.Bytes48{}, header, solid.NewHashVector(cltypes.CommitmentBranchSize))
+		require.NoError(t, blobs.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{blob}))
+		column := cltypes.NewDataColumnSidecar()
+		column.SignedBlockHeader = header
+		require.NoError(t, columns.WriteColumnSidecars(t.Context(), root, 0, column))
+	}
+
+	clock.EXPECT().GetCurrentSlot().Return(head)
+	peerDas.EXPECT().PruneBelow(gomock.Any()).DoAndReturn(columns.PruneBelow)
+	cfg := &Cfg{
+		indiciesDB:   db,
+		ethClock:     clock,
+		beaconCfg:    &beaconCfg,
+		blobStore:    blobs,
+		peerDas:      peerDas,
+		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: distance}}},
+	}
+
+	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+
+	for root, want := range map[common.Hash]bool{{1}: true, {2}: false} {
+		slot := inside
+		if root == (common.Hash{2}) {
+			slot = outside
+		}
+		_, found, err := blobs.ReadBlobSidecars(t.Context(), slot, root)
+		require.NoError(t, err)
+		assert.Equal(t, want, found, "blob at slot %d", slot)
+		found, err = columns.ColumnSidecarExists(t.Context(), slot, root, 0)
+		require.NoError(t, err)
+		assert.Equal(t, want, found, "column at slot %d", slot)
+	}
+}
+
+func TestCleanupAndPruningRetiresNoBlobSnapshotsForASidecarDistance(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	ctrl := gomock.NewController(t)
+	blobStore := blob_mock_services.NewMockBlobStorage(ctrl)
+	peerDas := das_mock_services.NewMockPeerDas(ctrl)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	beaconCfg := clparams.MainnetBeaconConfig
+	beaconCfg.DenebForkEpoch = 0
+	dirs := datadir.New(t.TempDir())
+	writeSegment := func(from uint64) {
+		f, _, ok := snaptype.ParseFileName(dirs.Snap, snaptype.BlobSidecars.FileName(version.ZeroVersion, from, from+limit))
+		require.True(t, ok)
+		compressor, err := seg.NewCompressor(t.Context(), "test", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+		require.NoError(t, err)
+		defer compressor.Close()
+		for range limit {
+			require.NoError(t, compressor.AddWord(nil))
+		}
+		require.NoError(t, compressor.Compress())
+		require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 1, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
+	}
+	writeSegment(0)
+	writeSegment(limit)
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &beaconCfg, dirs, log.New())
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+
+	clock.EXPECT().GetCurrentSlot().Return(uint64(1_000_000))
+	blobStore.EXPECT().KeepHistory(gomock.Any(), uint64(700_000), uint64(131_072)).Return(uint64(0), nil)
+	blobStore.EXPECT().PruneBelow(uint64(700_000)).Return(nil)
+	peerDas.EXPECT().PruneBelow(gomock.Any()).Return(nil)
+	cfg := &Cfg{
+		indiciesDB:   mdbxtest.NewTestDB(t, dbcfg.ChainDB),
+		ethClock:     clock,
+		beaconCfg:    &beaconCfg,
+		blobStore:    blobStore,
+		peerDas:      peerDas,
+		antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, nil),
+		caplinConfig: clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 300_000}}},
+	}
+
+	require.NoError(t, cleanupAndPruning(t.Context(), log.New(), cfg, Args{}))
+
+	view := sn.View()
+	defer view.Close()
+	require.Len(t, view.BlobSidecars(), 2)
 }
 
 func newBlobPruningCfg(t *testing.T, caplin clparams.CaplinConfig, storage blob_storage.BlobStorage, heads ...uint64) *Cfg {
