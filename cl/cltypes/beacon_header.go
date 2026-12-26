@@ -17,6 +17,9 @@
 package cltypes
 
 import (
+	"encoding/json"
+	"errors"
+
 	"github.com/erigontech/erigon/cl/merkle_tree"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
@@ -33,6 +36,30 @@ type BeaconBlockHeader struct {
 	ParentRoot    common.Hash `json:"parent_root"`
 	Root          common.Hash `json:"state_root"`
 	BodyRoot      common.Hash `json:"body_root"`
+}
+
+func (b *BeaconBlockHeader) UnmarshalJSON(data []byte) error {
+	var value struct {
+		Slot          *uint64      `json:"slot,string"`
+		ProposerIndex *uint64      `json:"proposer_index,string"`
+		ParentRoot    *common.Hash `json:"parent_root"`
+		Root          *common.Hash `json:"state_root"`
+		BodyRoot      *common.Hash `json:"body_root"`
+	}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if value.Slot == nil || value.ProposerIndex == nil || value.ParentRoot == nil || value.Root == nil || value.BodyRoot == nil {
+		return errors.New("beacon block header is missing a required field")
+	}
+	*b = BeaconBlockHeader{
+		Slot:          *value.Slot,
+		ProposerIndex: *value.ProposerIndex,
+		ParentRoot:    *value.ParentRoot,
+		Root:          *value.Root,
+		BodyRoot:      *value.BodyRoot,
+	}
+	return nil
 }
 
 func (b *BeaconBlockHeader) Copy() *BeaconBlockHeader {
