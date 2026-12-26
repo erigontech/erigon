@@ -134,7 +134,7 @@ func (j *journal) Reset() {
 }
 
 // push appends e, doubling the capacity when it is full: append grows a large slice by
-// about 1.25x, so a long journal (a TSTORE loop) would copy its entries several times over.
+// about 1.25x, so a long journal (an SSTORE loop over distinct slots) would copy its entries several times over.
 // make + copy rather than slices.Grow: it doubles exactly and keeps push cheap enough that
 // the entry constructors still inline.
 func (j *journal) push(e journalEntry) {

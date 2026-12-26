@@ -20,8 +20,8 @@ func TestJournalEntrySize(t *testing.T) {
 	}
 }
 
-// TestJournalGrowsByDoubling pins the growth policy: a TSTORE loop journals one
-// entry per store, and growing by append's ~1.25x would copy the entries many times.
+// TestJournalGrowsByDoubling pins the growth policy: an SSTORE loop over distinct slots
+// journals one entry per slot, and growing by append's ~1.25x would copy the entries many times.
 func TestJournalGrowsByDoubling(t *testing.T) {
 	j := &journal{dirties: make(map[accounts.Address]int)}
 	grows, last := 0, cap(j.entries)
