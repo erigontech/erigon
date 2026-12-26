@@ -311,6 +311,23 @@ func TestFillTransactionGasPriceWithAuthorizationList(t *testing.T) {
 	require.Contains(t, err.Error(), "both gasPrice and authorizationList specified")
 }
 
+func TestFillTransactionGasPriceWithBlobs(t *testing.T) {
+	api, _ := newBlobApiForTest(t, false, 0)
+	withBlobs := testBlobCallArgs()
+	withHashes := testBlobCallArgs()
+	withHashes.Blobs = nil
+	withHashes.BlobVersionedHashes = []common.Hash{{1}}
+
+	for name, args := range map[string]ethapi.CallArgs{"blobs": withBlobs, "hashes": withHashes} {
+		t.Run(name, func(t *testing.T) {
+			args.MaxFeePerGas, args.MaxPriorityFeePerGas = nil, nil
+			args.GasPrice = (*hexutil.U256)(uint256.NewInt(10_000_000_000))
+			_, err := api.FillTransaction(context.Background(), args)
+			require.ErrorContains(t, err, "both gasPrice and blobVersionedHashes specified")
+		})
+	}
+}
+
 // The gasPrice guard must not reject an authorizationList paired with 1559 fees.
 func TestFillTransactionAuthorizationListIsTypeFour(t *testing.T) {
 	api := newLondonApiForTest(t)
