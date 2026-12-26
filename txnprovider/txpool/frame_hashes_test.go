@@ -156,7 +156,7 @@ func TestFramePoolDropsAVariantOfAValidatedTransaction(t *testing.T) {
 		})
 	}
 
-	t.Run("a transaction that awaits validation does not count", func(t *testing.T) {
+	t.Run("a parked transaction counts", func(t *testing.T) {
 		ctx, pool, sender, simulations := framePoolVariantEnv(t)
 		pooled, variant := framePoolVariant(t, sender, validFrameProof), framePoolVariant(t, sender, otherValidFrameProof)
 		require.Equal(t, txpoolcfg.Success, addLocalFrame(t, ctx, pool, sender, pooled))
@@ -164,8 +164,8 @@ func TestFramePoolDropsAVariantOfAValidatedTransaction(t *testing.T) {
 		pool.parkFrameLocked(pool.byHash[string(pooled.IDHash[:])], "test")
 		pool.lock.Unlock()
 
-		require.NotEqual(t, txpoolcfg.DuplicateHash, addLocalFrame(t, ctx, pool, sender, variant))
-		require.Equal(t, 2, *simulations)
+		require.Equal(t, txpoolcfg.DuplicateHash, addLocalFrame(t, ctx, pool, sender, variant))
+		require.Equal(t, 1, *simulations)
 	})
 
 	t.Run("a local copy of the pooled transaction is announced again", func(t *testing.T) {
@@ -233,4 +233,42 @@ func TestFramePoolTracksProvidedTransactionsByTransactionHash(t *testing.T) {
 	warmed, err := pool.WarmupTxns(ctx, common.Hash{}, 0, 30_000_000, 10, mapset.NewSet[[32]byte](frame.Txn.Hash()))
 	require.NoError(t, err)
 	require.Empty(t, warmed)
+}
+
+// An older binary stored a frame row and its local flag under another ID.
+func TestFramePoolMovesAStoredRowToItsIDHash(t *testing.T) {
+	ctx, pool, sender, _ := framePoolVariantEnv(t)
+	frame := framePoolVariant(t, sender, validFrameProof)
+	pool.chainID = *frame.Txn.GetChainID()
+	oldKey := common.Hash{0xde, 0xad}
+	require.NoError(t, pool.poolDB.Update(ctx, func(tx kv.RwTx) error {
+		if err := tx.Put(kv.RecentLocalTransaction, make([]byte, 8), oldKey[:]); err != nil {
+			return err
+		}
+		return tx.Put(kv.PoolTransaction, oldKey[:], append(sender[:], frame.Rlp...))
+	}))
+
+	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+		rlp, err := pool.GetRlpByTxnHash(tx, oldKey)
+		require.NoError(t, err)
+		require.Empty(t, rlp, "a stored frame row is not served by its row key")
+		return nil
+	}))
+
+	require.NoError(t, pool.fromDB(ctx))
+	restored := pool.byHash[string(frame.IDHash[:])]
+	require.NotNil(t, restored)
+	require.NotZero(t, restored.subPool&IsLocal, "the local flag follows the row")
+	_, err := pool.flush(ctx)
+	require.NoError(t, err)
+
+	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+		row, err := tx.GetOne(kv.PoolTransaction, oldKey[:])
+		require.NoError(t, err)
+		require.Nil(t, row)
+		row, err = tx.GetOne(kv.PoolTransaction, frame.IDHash[:])
+		require.NoError(t, err)
+		require.Equal(t, append(sender[:], frame.Rlp...), row)
+		return nil
+	}))
 }

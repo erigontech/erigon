@@ -748,8 +748,13 @@ func (p *TxPool) GetRlpByTxnHash(tx kv.Tx, hash common.Hash) ([]byte, error) {
 	if mt != nil {
 		hash = mt.TxnSlot.IDHash
 	}
+	slot, raw := p.txnRlpLocked(hash[:])
 	p.lock.Unlock()
-	rlp, err := p.GetRlp(tx, hash[:])
+	if mt == nil && slot != nil && slot.TxType() == FrameTxnType {
+		return nil, nil
+	}
+	rlp, err := readTxnRlp(tx, hash[:], slot, raw)
+	// A stored row can precede its slot.
 	if mt == nil && len(rlp) != 0 && rlp[0] == FrameTxnType {
 		return nil, err
 	}
@@ -2361,7 +2366,8 @@ const localAdmissionTimeout = 30 * time.Second
 // When the error is nil, AddLocalTxns returns one result per input in order.
 // Success means the entry added by that input was still pooled after promotion.
 // For a local input, DuplicateHash means it passed validation and its hash
-// was already pooled at insertion.
+// was already pooled at insertion, or that it is a pooled frame transaction
+// with other proofs, which is dropped before validation.
 func (p *TxPool) AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error) {
 	ctx, cancel := context.WithTimeout(ctx, localAdmissionTimeout)
 	defer cancel()
@@ -2836,7 +2842,9 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	p.releaseFrame(mt.TxnSlot)
 	if frame, ok := mt.TxnSlot.Txn.(*types.FrameTransaction); ok {
 		p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
-		delete(p.framesByTxnHash, frame.Hash())
+		if p.framesByTxnHash[frame.Hash()] == mt {
+			delete(p.framesByTxnHash, frame.Hash())
+		}
 	}
 	hashStr := string(mt.TxnSlot.IDHash[:])
 	delete(p.byHash, hashStr)
@@ -3889,7 +3897,15 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 			p.logger.Warn("[txpool] discarding undecodable stored transaction", "hash", fmt.Sprintf("%x", key), "err", err)
 			continue
 		}
-		if !txn.HasBlobs() {
+		moved := !bytes.Equal(key, txn.IDHash[:])
+		if moved {
+			// Keeping Rlp makes the next flush write the row under its IDHash.
+			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: common.BytesToHash(key)}, false, 0))
+			if p.isLocalLRU.Remove(string(key)) {
+				p.isLocalLRU.Add(string(txn.IDHash[:]), struct{}{})
+			}
+		}
+		if !txn.HasBlobs() && !moved {
 			txn.Rlp = nil // means that we don't need store it in db anymore
 		} else if cached := p.minedBlobTxnsByHash[string(txn.IDHash[:])]; cached != nil && len(cached.TxnSlot.BlobBundles) == 0 {
 			// Mining can precede startup restoration. Preserve the sidecar before
