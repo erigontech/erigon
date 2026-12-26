@@ -51,6 +51,7 @@ type Contract struct {
 	// jumpsWithoutAnalysis counts the jumps validJumpdest checked without an analysis.
 	jumpsWithoutAnalysis uint8
 	analysisFrameLocal   bool // the bitmap has no verified code hash
+	analysisLookedUp     bool // this frame took the bitmap from the shared cache or put it there
 	isInitCode           bool
 }
 
@@ -135,6 +136,7 @@ func (c *Contract) jumpdestAnalysis() bitvec {
 		c.analysisFrameLocal = true
 		return codeBitmap(c.Code)
 	}
+	c.analysisLookedUp = true
 	codeHash := c.CodeHash.Value()
 	analysis, seen := jumpDestCache.Get(codeHash[:])
 	if len(analysis) > 0 {
