@@ -83,6 +83,7 @@ func fastOps() []fastOp {
 		op("AND", "opAnd", "GasFastestStep", 2, 1),
 		op("ISZERO", "opIszero", "GasFastestStep", 1, 1),
 		op("CALLVALUE", "opCallValue", "GasQuickStep", 0, 1),
+		op("CALLDATALOAD", "opCallDataLoad", "GasFastestStep", 1, 1),
 		{name: "MLOAD", execute: "opMload", gas: "GasFastestStep", pop: 1, push: 1, memorySize: "memoryMLoad", dynamicGas: "pureMemoryGascost", allocated: allocated32, grow: expand32},
 		{name: "MSTORE", execute: "opMstore", gas: "GasFastestStep", pop: 2, memorySize: "memoryMStore", dynamicGas: "pureMemoryGascost", allocated: allocated32, grow: expand32},
 		// PUSH0 (from Shanghai on) is one of the most frequent ops in compiled contracts.
@@ -131,7 +132,6 @@ func coldOps() []fastOp {
 		op("ORIGIN", "opOrigin"),
 		op("CALLER", "opCaller"),
 		op("CALLDATASIZE", "opCallDataSize"),
-		alu("CALLDATALOAD", "opCallDataLoad", 1),
 		op("CODESIZE", "opCodeSize"),
 		op("GASPRICE", "opGasprice"),
 		forked(op("RETURNDATASIZE", "opReturnDataSize")),
