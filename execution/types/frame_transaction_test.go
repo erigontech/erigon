@@ -583,6 +583,8 @@ func TestFrameProofHashVectors(t *testing.T) {
 		SigningPreimage  hexutil.Bytes
 		SigHash          common.Hash
 		WideSigHash      hexutil.Bytes
+		TxHash           *common.Hash
+		PayloadHash      *common.Hash
 		ValidTransaction *bool
 		Proofs           []struct{ ElidedData hexutil.Bytes }
 		ResolvedClaims   []hexutil.Bytes
@@ -597,6 +599,12 @@ func TestFrameProofHashVectors(t *testing.T) {
 			var buf bytes.Buffer
 			require.NoError(t, tx.MarshalBinary(&buf))
 			require.Equal(t, []byte(v.RawTransaction), buf.Bytes())
+			if v.PayloadHash != nil {
+				require.Equal(t, *v.PayloadHash, crypto.Keccak256Hash(v.RawTransaction))
+			}
+			if v.TxHash != nil {
+				require.Equal(t, *v.TxHash, tx.Hash())
+			}
 			if v.ValidTransaction != nil {
 				// A signing preimage has ELIDED_FLAG set, so it is not a valid transaction.
 				require.ErrorContains(t, tx.validateStructure(), "mode or flags")
@@ -624,14 +632,6 @@ func TestFrameProofHashVectors(t *testing.T) {
 			}
 			if v.ValidTransaction == nil {
 				require.Len(t, v.Proofs, proofs)
-				// The transaction ID binds the signature hash to the proof digests, so it is not the vectors' txHash.
-				var digests []byte
-				for i := range tx.Frames {
-					if _, proof, ok := tx.Frames[i].proofParts(); ok {
-						digests = append(digests, crypto.Keccak256(proof)...)
-					}
-				}
-				require.Equal(t, prefixedRlpHash(FrameTxType, []common.Hash{v.SigHash, crypto.Keccak256Hash(digests)}), tx.Hash())
 			} else {
 				// An already elided frame hashes unchanged, so stripping a proof keeps the hash.
 				require.Nil(t, v.Proofs)

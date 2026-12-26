@@ -145,7 +145,8 @@ type TxPool struct {
 	unprocessedRemoteByHash map[string]*TxnSlot // to reject duplicates
 	unprocessedRemoteBytes  uint64
 	unprocessedRemoteAuths  int
-	byHash                  map[string]*metaTxn                             // All pooled transactions by hash, including parked frames
+	byHash                  map[string]*metaTxn                             // All pooled transactions by IDHash, including parked frames
+	framesByTxnHash         map[common.Hash]*metaTxn                        // Pooled frame transactions by transaction hash, which JSON-RPC uses
 	discardReasonsLRU       *simplelru.LRU[string, txpoolcfg.DiscardReason] // txn_hash => discard_reason : non-persisted
 	pending                 *PendingPool
 	baseFee                 *SubPool
@@ -264,6 +265,7 @@ func New(
 
 	res := &TxPool{
 		byHash:                  map[string]*metaTxn{},
+		framesByTxnHash:         map[common.Hash]*metaTxn{},
 		isLocalLRU:              localsHistory,
 		discardReasonsLRU:       discardHistory,
 		all:                     byNonce,
@@ -729,13 +731,29 @@ func (p *TxPool) kickKZGOffenders(ctx context.Context, txns []txnAdmission) {
 	}()
 }
 
-// GetRlp returns the wire encoding for hash, or nil if it is unavailable.
+// GetRlp returns the wire encoding for an IDHash, or nil if it is unavailable.
 // Callers can keep or modify the returned bytes after tx ends.
 func (p *TxPool) GetRlp(tx kv.Tx, hash []byte) ([]byte, error) {
 	p.lock.Lock()
 	slot, raw := p.txnRlpLocked(hash)
 	p.lock.Unlock()
 	return readTxnRlp(tx, hash, slot, raw)
+}
+
+// GetRlpByTxnHash is GetRlp for JSON-RPC, which names a transaction by its
+// transaction hash. For a frame transaction that is not its IDHash.
+func (p *TxPool) GetRlpByTxnHash(tx kv.Tx, hash common.Hash) ([]byte, error) {
+	p.lock.Lock()
+	mt := p.framesByTxnHash[hash]
+	if mt != nil {
+		hash = mt.TxnSlot.IDHash
+	}
+	p.lock.Unlock()
+	rlp, err := p.GetRlp(tx, hash[:])
+	if mt == nil && len(rlp) != 0 && rlp[0] == FrameTxnType {
+		return nil, err
+	}
+	return rlp, err
 }
 
 func (p *TxPool) txnRlpLocked(hash []byte) (*TxnSlot, []byte) {
@@ -1143,7 +1161,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		mt := best.ms[i]
 		slot := mt.TxnSlot
 
-		if yielded != nil && yielded.ContainsOne(slot.IDHash) {
+		if yielded != nil && yielded.ContainsOne(slot.txnHash()) {
 			continue
 		}
 		var limits mdgas.MdGas
@@ -1253,7 +1271,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		copy(txns.Senders.At(count), sender[:])
 		txns.IsLocal[count] = mt.subPool&IsLocal != 0
 		if yielded != nil && warmupCtx == nil {
-			yielded.Add(slot.IDHash)
+			yielded.Add(slot.txnHash())
 		}
 		count++
 	}
@@ -2769,6 +2787,9 @@ func (p *TxPool) addLocked(view kvcache.CacheView, mt *metaTxn, announcements *A
 	mt.TxnSlot.ensureSize()
 	hashStr := string(mt.TxnSlot.IDHash[:])
 	p.byHash[hashStr] = mt
+	if mt.TxnSlot.TxType() == FrameTxnType {
+		p.framesByTxnHash[mt.TxnSlot.Txn.Hash()] = mt
+	}
 	p.reserveFrame(mt.TxnSlot)
 	p.discardReasonsLRU.Remove(hashStr)
 	p.frameRejections.Remove(hashStr)
@@ -2815,6 +2836,7 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	p.releaseFrame(mt.TxnSlot)
 	if frame, ok := mt.TxnSlot.Txn.(*types.FrameTransaction); ok {
 		p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
+		delete(p.framesByTxnHash, frame.Hash())
 	}
 	hashStr := string(mt.TxnSlot.IDHash[:])
 	delete(p.byHash, hashStr)

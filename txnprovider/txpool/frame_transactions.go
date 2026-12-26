@@ -248,6 +248,11 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 
 // precheckFrame requires the pool lock.
 func (p *TxPool) precheckFrame(txn *TxnSlot, isLocal bool, senderID uint64) frameValidationResult {
+	// A validated transaction with the same transaction hash makes the arrival a
+	// duplicate before its proofs are checked. A parked one awaits validation.
+	if pooled := p.framesByTxnHash[txn.Txn.Hash()]; pooled != nil && pooled.currentSubPool != 0 && pooled.TxnSlot.IDHash != txn.IDHash {
+		return frameValidationResult{reason: txpoolcfg.DuplicateHash}
+	}
 	result := frameValidationResult{reason: p.validateFrame(txn, isLocal)}
 	if result.reason == txpoolcfg.Success && senderID != 0 {
 		result.reason = p.checkFrameSender(txn, senderID)

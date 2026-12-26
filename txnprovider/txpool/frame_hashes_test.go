@@ -1,0 +1,236 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package txpool
+
+import (
+	"bytes"
+	"context"
+	"testing"
+
+	mapset "github.com/deckarep/golang-set/v3"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
+	"github.com/erigontech/erigon/txnprovider"
+	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
+)
+
+// framePoolVariant returns one transaction with a proof for a contract
+// verifier. Variants differ only in the proof bytes, so they share the
+// transaction hash and the simulation decides which of them are valid.
+func framePoolVariant(t *testing.T, sender common.Address, proof byte) *TxnSlot {
+	t.Helper()
+	tx := framePoolTransaction(sender, 0, 1, 2)
+	key, msg := common.Hash{1}, common.Hash{}
+	claim := types.NewFrameClaim(common.Address{19: 0x99}, key[:], msg[:])
+	tx.Frames = append([]types.Frame{claim.ProofFrame(bytes.Repeat([]byte{proof}, 64), 50_000)}, tx.Frames...)
+	tx.Fees.MaxFee.SetUint64(2 * tx.GetGasLimit())
+	require.NoError(t, tx.Validate())
+
+	var encoded bytes.Buffer
+	require.NoError(t, tx.MarshalBinary(&encoded))
+	slot := &TxnSlot{}
+	_, err := NewTxnParseContext(tx.ChainID).ParseTransaction(encoded.Bytes(), 0, slot, make([]byte, 20), false, true, nil)
+	require.NoError(t, err)
+	return slot
+}
+
+const validFrameProof, otherValidFrameProof, garbageFrameProof = 0xaa, 0xab, 0xff
+
+// The backend accepts every variant except the one with garbageFrameProof.
+func framePoolVariantEnv(t *testing.T) (context.Context, *TxPool, common.Address, *int) {
+	t.Helper()
+	ctx, pool, sender := framePoolEnv(t)
+	pool.started.Store(true)
+	simulations := new(int)
+	pool.ethBackend = &frameValidationFuncBackend{validate: func(_ context.Context, req *remoteproto.FrameValidationRequest) (*remoteproto.FrameValidationReply, error) {
+		*simulations++
+		tx, err := types.DecodeTransaction(req.Transaction)
+		if err != nil {
+			return nil, err
+		}
+		proofFrame := tx.(*types.FrameTransaction).Frames[0]
+		return &remoteproto.FrameValidationReply{
+			Valid:        proofFrame.Data[len(proofFrame.Data)-1] != garbageFrameProof,
+			Payer:        gointerfaces.ConvertAddressToH160(sender),
+			PayerBalance: gointerfaces.ConvertUint256IntToH256(frameMaxFee(framePoolVariant(t, sender, validFrameProof))),
+		}, nil
+	}}
+	return ctx, pool, sender, simulations
+}
+
+func addRemoteFrame(t *testing.T, ctx context.Context, pool *TxPool, sender common.Address, slot *TxnSlot) {
+	t.Helper()
+	var txns TxnSlots
+	txns.Append(slot, sender[:], false)
+	pool.AddRemoteTxns(ctx, txns, nil, nil)
+	require.NoError(t, pool.processRemoteTxns(ctx))
+	require.Len(t, pool.remoteFrames.ready, 1)
+	pool.processRemoteFrame(ctx, <-pool.remoteFrames.ready)
+}
+
+func addLocalFrame(t *testing.T, ctx context.Context, pool *TxPool, sender common.Address, slot *TxnSlot) txpoolcfg.DiscardReason {
+	t.Helper()
+	var txns TxnSlots
+	txns.Append(slot, sender[:], true)
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(t, err)
+	require.Len(t, reasons, 1)
+	return reasons[0]
+}
+
+func idHashKnown(t *testing.T, ctx context.Context, pool *TxPool, slot *TxnSlot) (known bool) {
+	t.Helper()
+	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) (err error) {
+		known, err = pool.IdHashKnown(tx, slot.IDHash[:])
+		return err
+	}))
+	return known
+}
+
+func TestFramePoolIDIsThePayloadHash(t *testing.T) {
+	sender := common.Address{1}
+	valid, garbage := framePoolVariant(t, sender, validFrameProof), framePoolVariant(t, sender, garbageFrameProof)
+	require.Equal(t, valid.Txn.Hash(), garbage.Txn.Hash(), "variants share the transaction hash")
+	for _, slot := range []*TxnSlot{valid, garbage} {
+		require.Equal(t, crypto.Keccak256Hash(slot.Rlp), common.Hash(slot.IDHash))
+	}
+	require.NotEqual(t, valid.IDHash, garbage.IDHash)
+}
+
+func TestFramePoolRejectedVariantDoesNotBlockAValidOne(t *testing.T) {
+	ctx, pool, sender, _ := framePoolVariantEnv(t)
+	valid, garbage := framePoolVariant(t, sender, validFrameProof), framePoolVariant(t, sender, garbageFrameProof)
+
+	addRemoteFrame(t, ctx, pool, sender, garbage)
+	require.Empty(t, pool.byHash)
+	require.True(t, idHashKnown(t, ctx, pool, garbage), "the rejected payload is not fetched again")
+	require.False(t, idHashKnown(t, ctx, pool, valid), "a peer's announcement of the valid payload is still fetched")
+
+	addRemoteFrame(t, ctx, pool, sender, valid)
+	require.Contains(t, pool.byHash, string(valid.IDHash[:]))
+}
+
+func TestFramePoolDropsAVariantOfAValidatedTransaction(t *testing.T) {
+	for _, local := range []bool{true, false} {
+		name := "remote"
+		if local {
+			name = "local"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, pool, sender, simulations := framePoolVariantEnv(t)
+			pooled, variant := framePoolVariant(t, sender, validFrameProof), framePoolVariant(t, sender, otherValidFrameProof)
+			require.Equal(t, txpoolcfg.Success, addLocalFrame(t, ctx, pool, sender, pooled))
+			require.Equal(t, 1, *simulations)
+
+			if local {
+				require.Equal(t, txpoolcfg.DuplicateHash, addLocalFrame(t, ctx, pool, sender, variant))
+			} else {
+				addRemoteFrame(t, ctx, pool, sender, variant)
+			}
+			require.Equal(t, 1, *simulations, "the variant is dropped before its proofs are checked")
+			require.Contains(t, pool.byHash, string(pooled.IDHash[:]))
+			require.NotContains(t, pool.byHash, string(variant.IDHash[:]))
+		})
+	}
+
+	t.Run("a transaction that awaits validation does not count", func(t *testing.T) {
+		ctx, pool, sender, simulations := framePoolVariantEnv(t)
+		pooled, variant := framePoolVariant(t, sender, validFrameProof), framePoolVariant(t, sender, otherValidFrameProof)
+		require.Equal(t, txpoolcfg.Success, addLocalFrame(t, ctx, pool, sender, pooled))
+		pool.lock.Lock()
+		pool.parkFrameLocked(pool.byHash[string(pooled.IDHash[:])], "test")
+		pool.lock.Unlock()
+
+		require.NotEqual(t, txpoolcfg.DuplicateHash, addLocalFrame(t, ctx, pool, sender, variant))
+		require.Equal(t, 2, *simulations)
+	})
+
+	t.Run("a local copy of the pooled transaction is announced again", func(t *testing.T) {
+		ctx, pool, sender, _ := framePoolVariantEnv(t)
+		require.Equal(t, txpoolcfg.Success, addLocalFrame(t, ctx, pool, sender, framePoolVariant(t, sender, validFrameProof)))
+		require.Len(t, pool.newPendingTxns, 1)
+		<-pool.newPendingTxns
+
+		require.Equal(t, txpoolcfg.DuplicateHash, addLocalFrame(t, ctx, pool, sender, framePoolVariant(t, sender, validFrameProof)))
+		require.Len(t, pool.newPendingTxns, 1)
+	})
+}
+
+func TestFramePoolLookupByHash(t *testing.T) {
+	ctx, pool, sender, _ := framePoolVariantEnv(t)
+	frame := framePoolVariant(t, sender, validFrameProof)
+	require.Equal(t, txpoolcfg.Success, addLocalFrame(t, ctx, pool, sender, frame))
+	txnHash, payloadHash := frame.Txn.Hash(), common.Hash(frame.IDHash)
+
+	server := NewGrpcServer(ctx, pool, pool.poolDB, nil, *frame.Txn.GetChainID(), log.New())
+	rpcLookup := func(hash common.Hash) []byte {
+		reply, err := server.Transactions(ctx, &txpoolproto.TransactionsRequest{Hashes: []*typesproto.H256{gointerfaces.ConvertHashToH256(hash)}})
+		require.NoError(t, err)
+		return reply.RlpTxs[0]
+	}
+	require.Equal(t, frame.Rlp, rpcLookup(txnHash), "JSON-RPC finds a pending frame transaction by its transaction hash")
+	require.Empty(t, rpcLookup(payloadHash))
+
+	p2pLookup := func(hash common.Hash) (rlp []byte) {
+		require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) (err error) {
+			rlp, err = pool.GetRlp(tx, hash[:])
+			return err
+		}))
+		return rlp
+	}
+	require.Equal(t, frame.Rlp, p2pLookup(payloadHash), "peers request a frame transaction by its payload hash")
+	require.Empty(t, p2pLookup(txnHash))
+
+	pool.lock.Lock()
+	mt := pool.byHash[string(frame.IDHash[:])]
+	pool.removeFromSubPool(mt, "test")
+	pool.discardLocked(mt, txpoolcfg.Mined)
+	pool.lock.Unlock()
+	require.Empty(t, rpcLookup(txnHash))
+	require.Empty(t, pool.framesByTxnHash)
+}
+
+// The block builder and the warmup share a set of hashes with the pool. They
+// fill it with Hash(), so the pool must use the transaction hash there too.
+func TestFramePoolTracksProvidedTransactionsByTransactionHash(t *testing.T) {
+	ctx, pool, sender, _ := framePoolVariantEnv(t)
+	frame := framePoolVariant(t, sender, validFrameProof)
+	require.Equal(t, txpoolcfg.Success, addLocalFrame(t, ctx, pool, sender, frame))
+
+	yielded := mapset.NewSet[[32]byte]()
+	provided, err := pool.ProvideTxns(ctx, txnprovider.WithTxnIdsFilter(yielded))
+	require.NoError(t, err)
+	require.Len(t, provided, 1)
+	require.Equal(t, []([32]byte){provided[0].Hash()}, yielded.ToSlice())
+
+	provided, err = pool.ProvideTxns(ctx, txnprovider.WithTxnIdsFilter(yielded))
+	require.NoError(t, err)
+	require.Empty(t, provided)
+
+	warmed, err := pool.WarmupTxns(ctx, common.Hash{}, 0, 30_000_000, 10, mapset.NewSet[[32]byte](frame.Txn.Hash()))
+	require.NoError(t, err)
+	require.Empty(t, warmed)
+}

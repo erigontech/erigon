@@ -80,7 +80,7 @@ func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remot
 	if err != nil {
 		return nil, err
 	}
-	b.calls = append(b.calls, tx.Hash())
+	b.calls = append(b.calls, crypto.Keccak256Hash(req.Transaction))
 	deadline, _ := ctx.Deadline()
 	b.deadlines = append(b.deadlines, deadline)
 	if b.err != nil {
@@ -132,7 +132,7 @@ func framePoolSlotFromTransaction(t *testing.T, tx *types.FrameTransaction) *Txn
 	t.Helper()
 	var data bytes.Buffer
 	require.NoError(t, tx.MarshalBinary(&data))
-	return &TxnSlot{Txn: tx, Nonce: tx.Nonce, Rlp: data.Bytes(), IDHash: tx.Hash(), Size: uint32(data.Len())}
+	return &TxnSlot{Txn: tx, Nonce: tx.Nonce, Rlp: data.Bytes(), IDHash: crypto.Keccak256Hash(data.Bytes()), Size: uint32(data.Len())}
 }
 
 func framePoolSlotOverValidationLimit(t *testing.T, sender common.Address) *TxnSlot {
@@ -603,7 +603,7 @@ func TestFramePoolReservationReleasePromotesOrdinary(t *testing.T) {
 			tx.Fees.MaxFee.SetUint64(2 * tx.GetGasLimit())
 			var encoded bytes.Buffer
 			require.NoError(t, tx.MarshalBinary(&encoded))
-			frame := &TxnSlot{Txn: tx, IDHash: tx.Hash(), Rlp: encoded.Bytes(), Size: uint32(encoded.Len())}
+			frame := &TxnSlot{Txn: tx, IDHash: crypto.Keccak256Hash(encoded.Bytes()), Rlp: encoded.Bytes(), Size: uint32(encoded.Len())}
 			ordinary := newTestTxnSlot(0, 0, 1, 4, 21_000)
 			ordinary.IDHash[0] = 2
 			ordinary.Txn.GetValue().SetUint64(common.Ether - 84_000)
@@ -668,7 +668,7 @@ func TestFramePoolRevalidationRefreshesSenderNonceChain(t *testing.T) {
 			tx.Fees.MaxFee.SetUint64(2 * tx.GetGasLimit())
 			var encoded bytes.Buffer
 			require.NoError(t, tx.MarshalBinary(&encoded))
-			frame := &TxnSlot{Txn: tx, IDHash: tx.Hash(), Rlp: encoded.Bytes(), Size: uint32(encoded.Len())}
+			frame := &TxnSlot{Txn: tx, IDHash: crypto.Keccak256Hash(encoded.Bytes()), Rlp: encoded.Bytes(), Size: uint32(encoded.Len())}
 			ordinary := newTestTxnSlot(1, 0, 1, 2, 21_000)
 			ordinary.IDHash[0] = 0x77
 			var ordinaryRLP bytes.Buffer
@@ -2733,7 +2733,7 @@ func TestFramePoolReloadDeletesRejectedNonceSuccessor(t *testing.T) {
 			if err := txn.Txn.MarshalBinary(&encoded); err != nil {
 				return err
 			}
-			txn.IDHash = txn.Txn.Hash()
+			txn.IDHash = crypto.Keccak256Hash(encoded.Bytes())
 			if err := tx.Put(kv.PoolTransaction, txn.IDHash[:], append(sender[:], encoded.Bytes()...)); err != nil {
 				return err
 			}
@@ -2811,7 +2811,7 @@ func TestFramePoolRevalidationQueuesNonceSuccessor(t *testing.T) {
 			for _, txn := range []*TxnSlot{frame, ordinary} {
 				var encoded bytes.Buffer
 				require.NoError(t, txn.Txn.MarshalBinary(&encoded))
-				txn.IDHash, txn.Rlp, txn.Size = txn.Txn.Hash(), encoded.Bytes(), uint32(encoded.Len())
+				txn.IDHash, txn.Rlp, txn.Size = crypto.Keccak256Hash(encoded.Bytes()), encoded.Bytes(), uint32(encoded.Len())
 				txns.Append(txn, sender[:], true)
 			}
 			reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -3177,7 +3177,7 @@ func TestFramePoolExpiry(t *testing.T) {
 				tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())
 				var encoded bytes.Buffer
 				require.NoError(t, tx.MarshalBinary(&encoded))
-				slot := &TxnSlot{Txn: tx, IDHash: tx.Hash(), Rlp: encoded.Bytes(), Size: uint32(encoded.Len())}
+				slot := &TxnSlot{Txn: tx, IDHash: crypto.Keccak256Hash(encoded.Bytes()), Rlp: encoded.Bytes(), Size: uint32(encoded.Len())}
 				var txns TxnSlots
 				txns.Append(slot, sender[:], true)
 				reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -3262,7 +3262,7 @@ func TestFramePoolCreationNonceChanges(t *testing.T) {
 			tx.Fees.MaxFee.SetUint64(tx.GetGasLimit())
 			var encoded bytes.Buffer
 			require.NoError(t, tx.MarshalBinary(&encoded))
-			slot := &TxnSlot{Txn: tx, IDHash: tx.Hash(), Rlp: encoded.Bytes(), Size: uint32(encoded.Len())}
+			slot := &TxnSlot{Txn: tx, IDHash: crypto.Keccak256Hash(encoded.Bytes()), Rlp: encoded.Bytes(), Size: uint32(encoded.Len())}
 			var txns TxnSlots
 			txns.Append(slot, sender[:], true)
 			reasons, err := pool.AddLocalTxns(ctx, txns)
@@ -3407,12 +3407,11 @@ func TestFramePoolReplacementIncreasesGasBudget(t *testing.T) {
 	replacement.Frames[0].Limits.Execution = 2*first.GetGas() - intrinsic
 	txns.Txns[0] = framePoolSlotFromTransaction(t, replacement)
 	require.Equal(t, 2*first.GetGas(), txns.Txns[0].GetGas())
-	replacementHash, err := types.TransactionHashFromEncoding(txns.Txns[0].Rlp)
-	require.NoError(t, err)
+	replacementID := txns.Txns[0].IDHash
 	reasons, err = pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	require.Contains(t, pool.byHash, string(replacementHash[:]))
+	require.Contains(t, pool.byHash, string(replacementID[:]))
 	require.NotContains(t, pool.byHash, string(first.IDHash[:]))
 }
 

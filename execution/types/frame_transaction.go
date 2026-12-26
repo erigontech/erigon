@@ -29,7 +29,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	libmath "github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
@@ -535,22 +534,13 @@ func (tx *FrameTransaction) EncodingSize() int {
 	return 1 + rlp.ListLen(payloadSize)
 }
 
-// Hash returns the transaction ID. It combines the signing hash with the
-// Keccak-256 hash of the proof digests concatenated in frame order.
-// With no proofs, the second component is Keccak-256 of the empty byte string.
+// Hash returns the transaction hash, which is the signature hash. Transactions
+// that differ only in the bytes of proofs of the same length share it.
 func (tx *FrameTransaction) Hash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return *hash
 	}
-	signingHash := tx.SigningHash(nil)
-	var digests []byte
-	for i := range tx.Frames {
-		if _, proof, ok := tx.Frames[i].proofParts(); ok {
-			digest := crypto.Keccak256Hash(proof)
-			digests = append(digests, digest[:]...)
-		}
-	}
-	hash := prefixedRlpHash(FrameTxType, [2]common.Hash{signingHash, crypto.Keccak256Hash(digests)})
+	hash := tx.SigningHash(nil)
 	tx.hash.Store(&hash)
 	return hash
 }

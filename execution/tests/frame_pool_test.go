@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
@@ -96,7 +97,7 @@ func TestFramePoolConsumedNonceReply(t *testing.T) {
 		require.Equal(t, 1, backend.calls, "cached rejections must preserve the reason without another simulation")
 		request.RlpTxs = request.RlpTxs[:1]
 	}
-	hash := frame.Hash()
+	hash := crypto.Keccak256Hash(encoded.Bytes())
 	require.NotEqual(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]))
 	require.NoError(t, poolDB.View(ctx, func(tx kv.Tx) error {
 		known, err := pool.IdHashKnown(tx, hash[:])
