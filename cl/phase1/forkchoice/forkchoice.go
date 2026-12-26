@@ -219,8 +219,7 @@ type ForkChoiceStore struct {
 	syncedDataManager *synced_data.SyncedDataManager
 	// We keep track of them so that we can forkchoice with EL.
 	eth2Roots *lru.Cache[common.Hash, common.Hash] // ETH2 root -> ETH1 hash
-	// validatedHead is the head of the last VALID forkchoice update. Its unfinalized ancestors have no
-	// NotValidated payload status left.
+	// Its unfinalized ancestors have no NotValidated payload status left.
 	validatedHead common.Hash
 	// preverifid sizes and other data collection
 	preverifiedSizes    *lru.Cache[common.Hash, preverifiedAppendListsSizes]
@@ -1487,42 +1486,46 @@ func (f *ForkChoiceStore) OnHeadPayloadValidated(headRoot, executionHead common.
 	}
 	f.optimisticStore.ValidateChain(headRoot)
 	f.validateOptimisticPayloadChainLocked(head.Block.Body.ExecutionPayload)
-	if f.validateAncestorsLocked(headRoot) {
-		f.validatedHead = headRoot
-	}
+	f.validateAncestorsLocked(headRoot)
 }
 
 // validateAncestorsLocked clears optimistic status along a pre-Gloas head's beacon chain.
-// A block with a cached VALID verdict can still have optimistic ancestors. The walk
-// continues to finality, a block without an execution payload, or the chain of the last
-// head whose walk completed. A missing block returns false so the caller keeps the
-// previous validated head and retries on a later VALID update.
-func (f *ForkChoiceStore) validateAncestorsLocked(root common.Hash) bool {
+// A block with a cached VALID verdict can still have optimistic ancestors.
+func (f *ForkChoiceStore) validateAncestorsLocked(head common.Hash) {
 	finalized := f.finalizedCheckpoint.Load().(solid.Checkpoint)
 	finalizedSlot := f.computeStartSlotAtEpoch(finalized.Epoch)
 	validatedRoot := f.validatedHead
 	validated, hasValidated := f.forkGraph.GetBlock(validatedRoot)
-	for root != finalized.Root {
+	reachedFinality := false
+	for root := head; ; {
+		reachedFinality = reachedFinality || root == finalized.Root
 		block, ok := f.forkGraph.GetBlock(root)
 		if !ok || block == nil {
-			return false
+			if !reachedFinality {
+				return
+			}
+			break
 		}
-		if block.Block.Slot < finalizedSlot || block.Block.Body.ExecutionPayload == nil {
-			return true
+		if block.Block.Body.ExecutionPayload == nil {
+			break
 		}
+		reachedFinality = reachedFinality || block.Block.Slot < finalizedSlot
 		for hasValidated && validated.Block.Slot > block.Block.Slot {
 			validatedRoot = validated.Block.ParentRoot
 			validated, hasValidated = f.forkGraph.GetBlock(validatedRoot)
 		}
 		if hasValidated && root == validatedRoot {
-			return true
+			break
 		}
-		if status, _ := f.payloadStatusAuthority(root); status == execution_client.PayloadStatusNotValidated {
+		switch status, _ := f.payloadStatusAuthority(root); status {
+		case execution_client.PayloadStatusNotValidated:
 			f.markPayloadStatusLocked(root, block.Block.Body.ExecutionPayload.BlockHash, execution_client.PayloadStatusValidated)
+		case execution_client.PayloadStatusNone:
+			f.forkGraph.MarkPayloadAccepted(root, true)
 		}
 		root = block.Block.ParentRoot
 	}
-	return true
+	f.validatedHead = head
 }
 
 func (f *ForkChoiceStore) markPayloadStatusLocked(blockRoot common.Hash, executionBlockHash common.Hash, status execution_client.PayloadStatus) execution_client.PayloadStatus {
@@ -1836,7 +1839,7 @@ func (f *ForkChoiceStore) IsNodeOptimistic(node ForkChoiceNode) bool {
 		}
 	}
 	if f.optimisticStore == nil || !f.optimisticStore.IsOptimistic(node.Root) {
-		return false
+		return f.hasUnverifiedInlinePayload(node.Root)
 	}
 	if f.payloadStatusByRoot != nil {
 		if status, known := f.payloadStatusByRoot.Get(node.Root); known {
@@ -1844,6 +1847,21 @@ func (f *ForkChoiceStore) IsNodeOptimistic(node ForkChoiceNode) bool {
 		}
 	}
 	return true
+}
+
+func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
+	if f.forkGraph == nil {
+		return false
+	}
+	status, _ := f.GetRecentExecutionPayloadStatusByRoot(root)
+	if status == execution_client.PayloadStatusValidated || status == execution_client.PayloadStatusInvalidated {
+		return false
+	}
+	block, ok := f.forkGraph.GetBlock(root)
+	if !ok || block == nil || block.Block.Body.ExecutionPayload == nil {
+		return false
+	}
+	return block.Block.Body.ExecutionPayload.BlockHash != (common.Hash{})
 }
 
 func (f *ForkChoiceStore) IsHeadOptimistic() bool {

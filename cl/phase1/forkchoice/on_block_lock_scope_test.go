@@ -1307,8 +1307,8 @@ func TestValidVerdictReachesBlockThatEnteredOptimisticStoreAfterItsDescendants(t
 			}
 			close(release)
 			require.NoError(t, awaitOnBlock(t, done))
-			// A VALID forkchoice update before the NOT_VALIDATED reply of P does not settle P, as P has no recorded status yet.
-			require.True(t, store.optimisticStore.IsOptimistic(mustRoot(t, p)))
+			require.Equal(t, !validHeadBeforeReply, store.IsRootOptimistic(mustRoot(t, p)))
+			require.Equal(t, !validHeadBeforeReply, store.optimisticStore.IsOptimistic(mustRoot(t, p)))
 
 			store.engine = newReturningEngine(t, execution_client.PayloadStatusValidated, nil)
 			require.NoError(t, store.OnBlock(t.Context(), v, true, true, false))
