@@ -364,6 +364,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	// Checked before the finalized ancestor, which an unknown block always fails.
 	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
 	if !blockHeaderOK {
+		// [REJECT] The block being voted for passes validation.
+		if a.forkchoiceStore.FailedStateTransition(aggregateData.BeaconBlockRoot) {
+			return fmt.Errorf("block %v failed validation", aggregateData.BeaconBlockRoot)
+		}
 		if !aggregateAndProof.ImmediateProcess {
 			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) {
 				_ = a.ProcessMessage(ctx, nil, aggregateAndProof)

@@ -217,47 +217,6 @@ func (d *signingData) HashSSZ() ([32]byte, error) {
 	return merkle_tree.HashTreeRoot(d.ObjectRoot[:], d.Domain[:])
 }
 
-type partialDataColumnGroupID struct {
-	BeaconBlockRoot common.Hash
-	Slot            uint64
-	version         clparams.StateVersion
-}
-
-func (g *partialDataColumnGroupID) Clone() clonable.Clonable {
-	return &partialDataColumnGroupID{version: g.version}
-}
-func (*partialDataColumnGroupID) Static() bool { return true }
-func (g *partialDataColumnGroupID) SetVersion(version clparams.StateVersion) {
-	g.version = version
-}
-
-func (g *partialDataColumnGroupID) schema() []any {
-	if g.version >= clparams.GloasVersion {
-		return []any{g.BeaconBlockRoot[:], &g.Slot}
-	}
-	return []any{g.BeaconBlockRoot[:]}
-}
-
-func (g *partialDataColumnGroupID) EncodingSizeSSZ() int {
-	if g.version >= clparams.GloasVersion {
-		return 40
-	}
-	return 32
-}
-
-func (g *partialDataColumnGroupID) EncodeSSZ(dst []byte) ([]byte, error) {
-	return ssz2.MarshalSSZ(dst, g.schema()...)
-}
-
-func (g *partialDataColumnGroupID) DecodeSSZ(buf []byte, version int) error {
-	g.version = clparams.StateVersion(version)
-	return ssz2.UnmarshalSSZ(buf, version, g.schema()...)
-}
-
-func (g *partialDataColumnGroupID) HashSSZ() ([32]byte, error) {
-	return merkle_tree.HashTreeRoot(g.schema()...)
-}
-
 // The wrappers below hash with the progressive root that Gloas uses for the
 // wrapped field type.
 

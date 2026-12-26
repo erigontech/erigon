@@ -1350,6 +1350,10 @@ func (f *ForkChoiceStore) IsBlockInvalid(blockRoot common.Hash) bool {
 	return f.forkGraph.IsBlockInvalid(blockRoot)
 }
 
+func (f *ForkChoiceStore) FailedStateTransition(blockRoot common.Hash) bool {
+	return f.forkGraph.FailedStateTransition(blockRoot)
+}
+
 func (f *ForkChoiceStore) IsPayloadProcessed(blockRoot common.Hash) bool {
 	// eth2Roots evicts much earlier than verifiedExecutionPayloadHashes.
 	executionBlockHash, ok := f.verifiedExecutionPayloadHashes.Get(blockRoot)

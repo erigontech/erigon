@@ -7,64 +7,90 @@ import (
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
+	"github.com/erigontech/erigon/common/length"
 )
 
 // Compile-time interface checks
 var (
+	_ ssz2.SizedObjectSSZ = (*PartialDataColumnGroupID)(nil)
 	_ ssz2.SizedObjectSSZ = (*PartialDataColumnHeader)(nil)
 	_ ssz2.SizedObjectSSZ = (*PartialDataColumnSidecar)(nil)
 	_ ssz2.SizedObjectSSZ = (*PartialDataColumnPartsMetadata)(nil)
 )
 
-// PartialDataColumnHeader is the header common to all columns for a given block.
-// It enables peers to identify which blobs are included in a block, as well as
-// validating cells and proofs.
-//
-// Fulu schema: kzg_commitments, signed_block_header, kzg_commitments_inclusion_proof
-// Gloas schema: kzg_commitments, slot, beacon_block_root
-type PartialDataColumnHeader struct {
-	KzgCommitments               *solid.ListSSZ[*KZGCommitment] `json:"kzg_commitments"`
-	SignedBlockHeader            *SignedBeaconBlockHeader       `json:"signed_block_header,omitempty"`             // [Removed in Gloas:EIP7732]
-	KzgCommitmentsInclusionProof solid.HashVectorSSZ            `json:"kzg_commitments_inclusion_proof,omitempty"` // [Removed in Gloas:EIP7732]
-	Slot                         uint64                         `json:"slot,omitempty"`                            // [New in Gloas:EIP7732]
-	BeaconBlockRoot              common.Hash                    `json:"beacon_block_root,omitempty"`               // [New in Gloas:EIP7732]
+// sszOffsetSize is the size of the offset that SSZ stores for each variable-size field.
+const sszOffsetSize = 4
+
+// PartialDataColumnGroupID identifies the block whose cells a partial message carries.
+type PartialDataColumnGroupID struct {
+	BeaconBlockRoot common.Hash
+	Slot            uint64 // [New in Gloas:EIP7732]
 
 	version clparams.StateVersion
 }
 
-func NewPartialDataColumnHeader(version clparams.StateVersion) *PartialDataColumnHeader {
-	h := &PartialDataColumnHeader{version: version}
+func (g *PartialDataColumnGroupID) getSchema() []any {
+	if g.version >= clparams.GloasVersion {
+		return []any{g.BeaconBlockRoot[:], &g.Slot}
+	}
+	return []any{g.BeaconBlockRoot[:]}
+}
+
+func (g *PartialDataColumnGroupID) EncodeSSZ(buf []byte) ([]byte, error) {
+	return ssz2.MarshalSSZ(buf, g.getSchema()...)
+}
+
+func (g *PartialDataColumnGroupID) DecodeSSZ(buf []byte, version int) error {
+	g.version = clparams.StateVersion(version)
+	return ssz2.UnmarshalSSZ(buf, version, g.getSchema()...)
+}
+
+func (g *PartialDataColumnGroupID) EncodingSizeSSZ() int {
+	if g.version >= clparams.GloasVersion {
+		return length.Hash + 8
+	}
+	return length.Hash
+}
+
+func (g *PartialDataColumnGroupID) HashSSZ() ([32]byte, error) {
+	return merkle_tree.HashTreeRoot(g.getSchema()...)
+}
+
+func (g *PartialDataColumnGroupID) Clone() clonable.Clonable {
+	return &PartialDataColumnGroupID{version: g.version}
+}
+
+func (*PartialDataColumnGroupID) Static() bool { return true }
+
+// PartialDataColumnHeader is the header common to all columns for a given Fulu block.
+// It enables peers to identify which blobs are included in a block, as well as
+// validating cells and proofs. Gloas takes the commitments from the block's bid instead.
+type PartialDataColumnHeader struct {
+	KzgCommitments               *solid.ListSSZ[*KZGCommitment] `json:"kzg_commitments"`
+	SignedBlockHeader            *SignedBeaconBlockHeader       `json:"signed_block_header"`
+	KzgCommitmentsInclusionProof solid.HashVectorSSZ            `json:"kzg_commitments_inclusion_proof"`
+}
+
+func NewPartialDataColumnHeader() *PartialDataColumnHeader {
+	h := &PartialDataColumnHeader{}
 	h.init()
 	return h
 }
 
 func (h *PartialDataColumnHeader) init() {
-	cfg := clparams.GetBeaconConfig()
 	if h.KzgCommitments == nil {
-		h.KzgCommitments = solid.NewStaticListSSZ[*KZGCommitment](int(cfg.MaxBlobCommittmentsPerBlock), 48)
+		h.KzgCommitments = solid.NewStaticListSSZ[*KZGCommitment](int(clparams.GetBeaconConfig().MaxBlobCommittmentsPerBlock), length.Bytes48)
 	}
-	if h.version < clparams.GloasVersion {
-		if h.SignedBlockHeader == nil {
-			h.SignedBlockHeader = &SignedBeaconBlockHeader{Header: &BeaconBlockHeader{}}
-		}
-		if h.KzgCommitmentsInclusionProof == nil {
-			h.KzgCommitmentsInclusionProof = solid.NewHashVector(KzgCommitmentsInclusionProofDepth)
-		}
+	if h.SignedBlockHeader == nil {
+		h.SignedBlockHeader = &SignedBeaconBlockHeader{Header: &BeaconBlockHeader{}}
 	}
-}
-
-func (h *PartialDataColumnHeader) Version() clparams.StateVersion { return h.version }
-
-func (h *PartialDataColumnHeader) SetVersion(v clparams.StateVersion) {
-	h.version = v
-	h.init()
+	if h.KzgCommitmentsInclusionProof == nil {
+		h.KzgCommitmentsInclusionProof = solid.NewHashVector(KzgCommitmentsInclusionProofDepth)
+	}
 }
 
 func (h *PartialDataColumnHeader) getSchema() []any {
 	h.init()
-	if h.version >= clparams.GloasVersion {
-		return []any{h.KzgCommitments, &h.Slot, h.BeaconBlockRoot[:]}
-	}
 	return []any{h.KzgCommitments, h.SignedBlockHeader, h.KzgCommitmentsInclusionProof}
 }
 
@@ -73,19 +99,12 @@ func (h *PartialDataColumnHeader) EncodeSSZ(buf []byte) ([]byte, error) {
 }
 
 func (h *PartialDataColumnHeader) DecodeSSZ(buf []byte, version int) error {
-	h.version = clparams.StateVersion(version)
-	h.init()
 	return ssz2.UnmarshalSSZ(buf, version, h.getSchema()...)
 }
 
 func (h *PartialDataColumnHeader) EncodingSizeSSZ() int {
 	h.init()
-	if h.version >= clparams.GloasVersion {
-		// KzgCommitments (variable) + Slot (8) + BeaconBlockRoot (32)
-		return h.KzgCommitments.EncodingSizeSSZ() + 8 + 32
-	}
-	// KzgCommitments (variable) + SignedBlockHeader (static) + KzgCommitmentsInclusionProof (static)
-	return h.KzgCommitments.EncodingSizeSSZ() +
+	return sszOffsetSize + h.KzgCommitments.EncodingSizeSSZ() +
 		h.SignedBlockHeader.EncodingSizeSSZ() +
 		h.KzgCommitmentsInclusionProof.EncodingSizeSSZ()
 }
@@ -95,20 +114,22 @@ func (h *PartialDataColumnHeader) HashSSZ() ([32]byte, error) {
 }
 
 func (h *PartialDataColumnHeader) Clone() clonable.Clonable {
-	if h == nil {
-		return &PartialDataColumnHeader{}
-	}
-	return NewPartialDataColumnHeader(h.version)
+	return NewPartialDataColumnHeader()
 }
 
 func (h *PartialDataColumnHeader) Static() bool {
 	return false
 }
 
+// newCellsBitList returns an empty bitlist. Its encoding is the length bit alone.
+func newCellsBitList(cfg *clparams.BeaconChainConfig) *solid.BitList {
+	return solid.BitlistFromBytes([]byte{1}, int(cfg.MaxBlobCommittmentsPerBlock))
+}
+
 // PartialDataColumnSidecar holds only the cells and proofs identified by the bitmap,
 // with an optional header (only sent on eager pushes).
 //
-// Schema: cells_present_bitmap, partial_column, kzg_proofs, header
+// Schema: cells_present_bitmap, partial_column, kzg_proofs, header (removed in Gloas)
 type PartialDataColumnSidecar struct {
 	CellsPresentBitmap *solid.BitList                           `json:"cells_present_bitmap"`
 	PartialColumn      *solid.ListSSZ[*Cell]                    `json:"partial_column"`
@@ -127,7 +148,7 @@ func NewPartialDataColumnSidecar(version clparams.StateVersion) *PartialDataColu
 func (s *PartialDataColumnSidecar) init() {
 	cfg := clparams.GetBeaconConfig()
 	if s.CellsPresentBitmap == nil {
-		s.CellsPresentBitmap = solid.NewBitList(0, int(cfg.MaxBlobCommittmentsPerBlock))
+		s.CellsPresentBitmap = newCellsBitList(cfg)
 	}
 	if s.PartialColumn == nil {
 		if s.version >= clparams.GloasVersion {
@@ -171,20 +192,18 @@ func (s *PartialDataColumnSidecar) EncodeSSZ(buf []byte) ([]byte, error) {
 }
 
 func (s *PartialDataColumnSidecar) DecodeSSZ(buf []byte, version int) error {
-	s.version = clparams.StateVersion(version)
-	s.PartialColumn = nil
-	s.KzgProofs = nil
-	s.init()
+	s.CellsPresentBitmap, s.Header = nil, nil
+	s.SetVersion(clparams.StateVersion(version))
 	return ssz2.UnmarshalSSZ(buf, version, s.getSchema()...)
 }
 
 func (s *PartialDataColumnSidecar) EncodingSizeSSZ() int {
 	s.init()
-	size := s.CellsPresentBitmap.EncodingSizeSSZ() +
+	size := 3*sszOffsetSize + s.CellsPresentBitmap.EncodingSizeSSZ() +
 		s.PartialColumn.EncodingSizeSSZ() +
 		s.KzgProofs.EncodingSizeSSZ()
 	if s.version < clparams.GloasVersion {
-		size += s.Header.EncodingSizeSSZ()
+		size += sszOffsetSize + s.Header.EncodingSizeSSZ()
 	}
 	return size
 }
@@ -251,10 +270,10 @@ func (m *PartialDataColumnPartsMetadata) SetVersion(version clparams.StateVersio
 func (m *PartialDataColumnPartsMetadata) init() {
 	cfg := clparams.GetBeaconConfig()
 	if m.Available == nil {
-		m.Available = solid.NewBitList(0, int(cfg.MaxBlobCommittmentsPerBlock))
+		m.Available = newCellsBitList(cfg)
 	}
 	if m.Requests == nil {
-		m.Requests = solid.NewBitList(0, int(cfg.MaxBlobCommittmentsPerBlock))
+		m.Requests = newCellsBitList(cfg)
 	}
 }
 
@@ -265,13 +284,14 @@ func (m *PartialDataColumnPartsMetadata) EncodeSSZ(buf []byte) ([]byte, error) {
 
 func (m *PartialDataColumnPartsMetadata) DecodeSSZ(buf []byte, version int) error {
 	m.version = clparams.StateVersion(version)
+	m.Available, m.Requests = nil, nil
 	m.init()
 	return ssz2.UnmarshalSSZ(buf, version, m.Available, m.Requests)
 }
 
 func (m *PartialDataColumnPartsMetadata) EncodingSizeSSZ() int {
 	m.init()
-	return m.Available.EncodingSizeSSZ() + m.Requests.EncodingSizeSSZ()
+	return 2*sszOffsetSize + m.Available.EncodingSizeSSZ() + m.Requests.EncodingSizeSSZ()
 }
 
 func (m *PartialDataColumnPartsMetadata) HashSSZ() ([32]byte, error) {

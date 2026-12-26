@@ -11,6 +11,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/das"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
@@ -104,6 +105,7 @@ type dataColumnSidecarService struct {
 	syncDataManager      synced_data.SyncedData
 	seenSidecar          *lru.Cache[seenSidecarKey, struct{}]
 	seenGloas            *seenGloasSidecars
+	partialHeaders       *lru.Cache[common.Hash, *cltypes.PartialDataColumnHeader]
 	columnSidecarStorage blob_storage.DataColumnStorage
 	emitters             *beaconevents.EventEmitter
 	gossipManager        gossipmgr.Gossip
@@ -123,7 +125,7 @@ type dataColumnSidecarService struct {
 	bannedInPass      map[peer.ID]struct{}
 }
 
-// seenSidecarKey is used for Fulu (pre-GLOAS) seen tracking
+// seenSidecarKey is used for blob sidecar and Fulu (pre-GLOAS) data column sidecar seen tracking
 type seenSidecarKey struct {
 	slot          uint64
 	proposerIndex uint64
@@ -193,6 +195,10 @@ func NewDataColumnSidecarService(
 	if err != nil {
 		panic(err)
 	}
+	partialHeaders, err := lru.New[common.Hash, *cltypes.PartialDataColumnHeader]("partialDataColumnHeader", maxPartialHeaders)
+	if err != nil {
+		panic(err)
+	}
 	s := &dataColumnSidecarService{
 		cfg:                  cfg,
 		ethClock:             ethClock,
@@ -200,6 +206,7 @@ func NewDataColumnSidecarService(
 		syncDataManager:      syncDataManager,
 		seenSidecar:          seenSidecar,
 		seenGloas:            newSeenGloasSidecars("seenGloasDataColumnSidecar", int(size)),
+		partialHeaders:       partialHeaders,
 		columnSidecarStorage: columnSidecarStorage,
 		emitters:             emitters,
 		gossipManager:        gossipManager,
@@ -322,47 +329,9 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return fmt.Errorf("incorrect subnet %d for data column sidecar index %d", *subnet, msg.Index)
 	}
 
-	// [IGNORE] The sidecar is not from a future slot
-	if blockHeader.Slot > s.ethClock.GetCurrentSlot() && !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(blockHeader.Slot) {
-		return ErrIgnore
-	}
-
-	// One finalized checkpoint for both finality checks below, so that a checkpoint update between
-	// them cannot turn an ignored sidecar into a rejected one.
-	finalizedCheckpoint := s.forkChoice.FinalizedCheckpoint()
-	// [IGNORE] The sidecar is from a slot greater than the latest finalized slot -- i.e. validate that
-	// block_header.slot > compute_start_slot_at_epoch(store.finalized_checkpoint.epoch).
-	finalizedStartSlot, ok := safeMultiplyUint64(finalizedCheckpoint.Epoch, s.cfg.SlotsPerEpoch)
-	if !ok {
-		return errors.New("finalized checkpoint slot is not representable")
-	}
-	if blockHeader.Slot <= finalizedStartSlot {
-		return ErrIgnore
-	}
-
-	// [IGNORE] The sidecar's block's parent has been seen. Checked before the signature: the signature does not cover
-	// the column, so one signed header with an unknown parent could be sent with any number of columns, each one
-	// verified and then ignored without a score penalty.
-	parentHeader, ok := s.forkChoice.GetHeader(blockHeader.ParentRoot)
-	if !ok {
-		return ErrIgnore
-	}
-
-	// [REJECT] The proposer signature is valid
-	if pass, err := s.verifyProposerSignature(blockHeader.ProposerIndex, msg.SignedBlockHeader); err != nil {
-		return fmt.Errorf("invalid proposer signature for data column sidecar: %w", err)
-	} else if !pass {
-		return errors.New("invalid proposer signature for data column sidecar")
-	}
-
-	// [REJECT] The sidecar is from a higher slot than parent
-	if blockHeader.Slot <= parentHeader.Slot {
-		return fmt.Errorf("data column sidecar should be from a higher slot than the parent block, but got %d <= %d", blockHeader.Slot, parentHeader.Slot)
-	}
-
-	// [REJECT] The finalized checkpoint is an ancestor, clamped to the anchor slot.
-	if s.forkChoice.Ancestor(blockHeader.ParentRoot, max(finalizedStartSlot, s.forkChoice.AnchorSlot())).Root != finalizedCheckpoint.Root {
-		return errors.New("finalized checkpoint is not an ancestor of the sidecar's block")
+	parentSlot, err := s.validateFuluHeader(msg.SignedBlockHeader)
+	if err != nil {
+		return err
 	}
 
 	// [REJECT] The inclusion proof is valid
@@ -375,17 +344,10 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 		return errors.New("invalid kzg proofs for data column sidecar")
 	}
 
-	// [REJECT] The sidecar is proposed by the expected proposer_index for the block's slot in the context of the
-	// current shuffling. It comes after the proof checks, as in the spec, so an invalid sidecar is rejected even when
-	// the proposer read ignores it. A block in fork choice passed the state transition, which checks its proposer.
-	if _, known := s.forkChoice.GetHeader(blockRoot); !known {
-		expectedProposer, err := s.expectedProposer(ctx, blockHeader.ParentRoot, parentHeader.Slot, blockHeader.Slot)
-		if err != nil {
-			return err
-		}
-		if blockHeader.ProposerIndex != expectedProposer {
-			return fmt.Errorf("data column sidecar proposer index %d does not match expected proposer %d", blockHeader.ProposerIndex, expectedProposer)
-		}
+	// [REJECT] The sidecar is proposed by the expected proposer_index. It comes after the proof checks, as in the
+	// spec, so an invalid sidecar is rejected even when the proposer read ignores it.
+	if err := s.checkFuluProposer(ctx, blockRoot, blockHeader, parentSlot); err != nil {
+		return err
 	}
 
 	// Archive mode reads stored columns here, so it runs after every other IGNORE and REJECT check. Only the seen claim
@@ -420,6 +382,91 @@ func (s *dataColumnSidecarService) processFuluMessage(ctx context.Context, subne
 	default:
 		return s.storeFuluSidecar(seenKey, blockRoot, msg)
 	}
+}
+
+// checkFuluHeaderSlot applies the slot rules of a Fulu block header. It returns the finalized checkpoint it used, so
+// that a checkpoint update cannot turn an ignored header into a rejected one.
+func (s *dataColumnSidecarService) checkFuluHeaderSlot(slot uint64) (finalizedCheckpoint solid.Checkpoint, finalizedStartSlot uint64, err error) {
+	// [IGNORE] The sidecar is not from a future slot
+	if slot > s.ethClock.GetCurrentSlot() && !s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(slot) {
+		return solid.Checkpoint{}, 0, ErrIgnore
+	}
+
+	finalizedCheckpoint = s.forkChoice.FinalizedCheckpoint()
+	// [IGNORE] The sidecar is from a slot greater than the latest finalized slot -- i.e. validate that
+	// block_header.slot > compute_start_slot_at_epoch(store.finalized_checkpoint.epoch).
+	finalizedStartSlot, ok := safeMultiplyUint64(finalizedCheckpoint.Epoch, s.cfg.SlotsPerEpoch)
+	if !ok {
+		return solid.Checkpoint{}, 0, errors.New("finalized checkpoint slot is not representable")
+	}
+	if slot <= finalizedStartSlot {
+		return solid.Checkpoint{}, 0, ErrIgnore
+	}
+	return finalizedCheckpoint, finalizedStartSlot, nil
+}
+
+// validateFuluHeader applies the gossip rules that depend only on the signed header of a Fulu sidecar. It returns the
+// slot of the parent block.
+func (s *dataColumnSidecarService) validateFuluHeader(signedHeader *cltypes.SignedBeaconBlockHeader) (parentSlot uint64, err error) {
+	blockHeader := signedHeader.Header
+	finalizedCheckpoint, finalizedStartSlot, err := s.checkFuluHeaderSlot(blockHeader.Slot)
+	if err != nil {
+		return 0, err
+	}
+
+	// [IGNORE] The sidecar's block's parent has been seen. Checked before the signature: the signature does not cover
+	// the column, so one signed header with an unknown parent could be sent with any number of columns, each one
+	// verified and then ignored without a score penalty.
+	parentHeader, ok := s.forkChoice.GetHeader(blockHeader.ParentRoot)
+	if !ok {
+		// [REJECT] The sidecar's block's parent passes validation.
+		if s.forkChoice.FailedStateTransition(blockHeader.ParentRoot) {
+			return 0, fmt.Errorf("parent block %v failed validation", blockHeader.ParentRoot)
+		}
+		return 0, ErrIgnore
+	}
+
+	// [REJECT] The proposer signature is valid
+	if pass, err := s.verifyProposerSignature(blockHeader.ProposerIndex, signedHeader); err != nil {
+		return 0, fmt.Errorf("invalid proposer signature for data column sidecar: %w", err)
+	} else if !pass {
+		return 0, errors.New("invalid proposer signature for data column sidecar")
+	}
+
+	// [REJECT] The sidecar is from a higher slot than parent
+	if blockHeader.Slot <= parentHeader.Slot {
+		return 0, fmt.Errorf("data column sidecar should be from a higher slot than the parent block, but got %d <= %d", blockHeader.Slot, parentHeader.Slot)
+	}
+
+	if err := s.checkFinalizedAncestor(blockHeader.ParentRoot, finalizedCheckpoint, finalizedStartSlot); err != nil {
+		return 0, err
+	}
+	return parentHeader.Slot, nil
+}
+
+func (s *dataColumnSidecarService) checkFinalizedAncestor(parentRoot common.Hash, finalizedCheckpoint solid.Checkpoint, finalizedStartSlot uint64) error {
+	// [REJECT] The finalized checkpoint is an ancestor, clamped to the anchor slot.
+	if s.forkChoice.Ancestor(parentRoot, max(finalizedStartSlot, s.forkChoice.AnchorSlot())).Root != finalizedCheckpoint.Root {
+		return errors.New("finalized checkpoint is not an ancestor of the sidecar's block")
+	}
+	return nil
+}
+
+// checkFuluProposer rejects a header that is not proposed by the expected proposer for its slot in the context of the
+// current shuffling.
+func (s *dataColumnSidecarService) checkFuluProposer(ctx context.Context, blockRoot common.Hash, header *cltypes.BeaconBlockHeader, parentSlot uint64) error {
+	// A block in fork choice passed the state transition, which checks its proposer.
+	if _, known := s.forkChoice.GetHeader(blockRoot); known {
+		return nil
+	}
+	expectedProposer, err := s.expectedProposer(ctx, header.ParentRoot, parentSlot, header.Slot)
+	if err != nil {
+		return err
+	}
+	if header.ProposerIndex != expectedProposer {
+		return fmt.Errorf("data column sidecar proposer index %d does not match expected proposer %d", header.ProposerIndex, expectedProposer)
+	}
+	return nil
 }
 
 // storeFuluSidecar writes a column whose data_column_sidecar event is already sent. A failed write releases the seen
@@ -519,7 +566,7 @@ func (s *dataColumnSidecarService) afterFinality(sidecar *cltypes.DataColumnSide
 	if !ok || header.Slot <= finalizedStartSlot {
 		return header.Slot, false
 	}
-	return header.Slot, s.forkChoice.Ancestor(header.ParentRoot, max(finalizedStartSlot, s.forkChoice.AnchorSlot())).Root == finalizedCheckpoint.Root
+	return header.Slot, s.checkFinalizedAncestor(header.ParentRoot, finalizedCheckpoint, finalizedStartSlot) == nil
 }
 
 // claimSeen marks the sidecar as seen. It reports whether the sidecar was not seen before, and returns a function that

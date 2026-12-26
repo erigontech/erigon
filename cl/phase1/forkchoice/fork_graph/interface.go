@@ -62,6 +62,7 @@ type ForkGraph interface {
 	SyncCommitteesWithSource(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, common.Hash, uint64)
 	MarkHeaderAsInvalid(blockRoot common.Hash)
 	IsBlockInvalid(blockRoot common.Hash) bool
+	FailedStateTransition(blockRoot common.Hash) bool
 	IsPayloadProcessed(blockRoot common.Hash) bool
 	MarkPayloadUnavailable(blockRoot common.Hash)
 	MarkPayloadAvailable(blockRoot common.Hash)
