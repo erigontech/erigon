@@ -1141,6 +1141,7 @@ func TestAggregateAndProofForFailedBlockIsRejectedOutsideTheSlotWindow(t *testin
 	require.NoError(t, sd.OnHeadState(s))
 	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
 	data.Slot -= 3 * clparams.MainnetBeaconConfig.SlotsPerEpoch
+	data.Target.Epoch -= 3
 	fcu.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
 
 	err := service.ProcessMessage(t.Context(), nil, agg)
