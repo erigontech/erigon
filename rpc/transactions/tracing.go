@@ -85,8 +85,17 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 
 	statedb := state.New(reader)
 
+	blockContext := protocol.NewEVMBlockContext(header, ReplayBlockHashProvider(ctx, dbtx, canonicalReader, header), engine, accounts.NilAddress, cfg)
+	rules := blockContext.Rules(cfg)
+
+	signer := types.MakeSigner(cfg, header.Number.Uint64(), header.Time)
+
+	return statedb, blockContext, reader, rules, signer, nil
+}
+
+func ReplayBlockHashProvider(ctx context.Context, tx kv.Getter, reader dbservices.CanonicalReader, header *types.Header) BlockHashProvider {
 	hashes := make(map[uint64]common.Hash)
-	getHash := func(n uint64) (common.Hash, error) {
+	return func(n uint64) (common.Hash, error) {
 		blockNumber := header.Number.Uint64()
 		if n >= blockNumber {
 			return common.Hash{}, nil
@@ -97,7 +106,7 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 		if hash, ok := hashes[n]; ok {
 			return hash, nil
 		}
-		hash, ok, err := canonicalReader.CanonicalHash(ctx, dbtx, n)
+		hash, ok, err := reader.CanonicalHash(ctx, tx, n)
 		if err != nil {
 			return common.Hash{}, err
 		}
@@ -107,13 +116,6 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 		hashes[n] = hash
 		return hash, nil
 	}
-
-	blockContext := protocol.NewEVMBlockContext(header, getHash, engine, accounts.NilAddress, cfg)
-	rules := blockContext.Rules(cfg)
-
-	signer := types.MakeSigner(cfg, header.Number.Uint64(), header.Time)
-
-	return statedb, blockContext, reader, rules, signer, nil
 }
 
 // ComputeTxContext returns the execution environment of a certain transaction.

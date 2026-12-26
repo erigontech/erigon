@@ -40,7 +40,7 @@ func (api *OtterscanAPIImpl) genericTracer(tx kv.TemporalTx, ctx context.Context
 	if err := api.checkPruneTransactionHistoryAtIndex(ctx, tx, blockNum, uint64(txIndex)); err != nil {
 		return err
 	}
-	executor := exec.NewTraceWorker(tx, chainConfig, api.engine(), api._blockReader, tracer)
+	executor := exec.NewTraceWorker(tx, chainConfig, api.engine(), api.viewReader(), tracer)
 
 	// if block number changed, calculate all related field
 	header, err := api._blockReader.HeaderByNumber(ctx, tx, blockNum)
@@ -50,7 +50,7 @@ func (api *OtterscanAPIImpl) genericTracer(tx kv.TemporalTx, ctx context.Context
 	if header == nil {
 		return fmt.Errorf("header not found for block %d", blockNum)
 	}
-	executor.ChangeBlock(header)
+	executor.ChangeBlock(ctx, header)
 
 	txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, txIndex)
 	if err != nil {
