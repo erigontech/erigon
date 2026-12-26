@@ -302,18 +302,14 @@ func coversUnderservedSubnet(peerSubnets bitfield.Bitvector64, coverage []int) b
 // Uses GossipSub's actual topic subscriptions (more accurate than ENR-based counting)
 func (s *Sentinel) getSubnetCoverageWithPeers() (coverage []int, subnetToPeers [attestationSubnetCount][]peer.ID) {
 	coverage = make([]int, attestationSubnetCount)
+	epoch := s.ethClock.GetCurrentEpoch()
 	// Get current fork digest for topic construction
-	forkDigest, err := s.ethClock.CurrentForkDigest()
+	forkDigest, err := s.ethClock.ComputeForkDigest(epoch)
 	if err != nil {
 		log.Warn("[Sentinel] Failed to get current fork digest for subnet coverage", "err", err)
 		return coverage, subnetToPeers
 	}
-	version, err := s.ethClock.StateVersionByForkDigest(forkDigest)
-	if err != nil {
-		log.Warn("[Sentinel] Failed to get the fork version for subnet coverage", "err", err)
-		return coverage, subnetToPeers
-	}
-	coverage = coverage[:min(s.cfg.NetworkConfig.AttestationSubnetCountForVersion(version), attestationSubnetCount)]
+	coverage = coverage[:min(s.cfg.NetworkConfig.AttestationSubnetCountForVersion(s.ethClock.StateVersionByEpoch(epoch)), attestationSubnetCount)]
 
 	// Query GossipSub for actual peers subscribed to each attestation subnet topic
 	for i := range coverage {

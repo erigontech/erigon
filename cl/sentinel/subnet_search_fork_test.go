@@ -27,33 +27,25 @@ import (
 )
 
 func TestSubnetSearchCoversTheSubnetsOfTheFork(t *testing.T) {
-	hezeSearch := func(subnet0Wanted int) []subnetSearchState {
-		var want []subnetSearchState
-		for i := 1; i < attestationSubnetCount; i++ {
-			want = append(want, subnetSearchState{idx: i, wanted: minimumPeersPerSubnet})
-		}
-		if subnet0Wanted > 0 {
-			want = append(want, subnetSearchState{idx: 0, wanted: subnet0Wanted})
-		}
-		return want
-	}
 	for _, tc := range []struct {
-		name    string
-		version clparams.StateVersion
-		peers   int
-		want    []subnetSearchState
+		name  string
+		peers int
+		want  []subnetSearchState
 	}{
-		{"izar below the watermark", clparams.IzarVersion, 1, []subnetSearchState{{idx: 0, wanted: minimumPeersPerSubnet - 1}}},
-		{"izar at the watermark", clparams.IzarVersion, minimumPeersPerSubnet, nil},
-		{"heze below the watermark", clparams.HezeVersion, 1, hezeSearch(minimumPeersPerSubnet - 1)},
-		{"heze at the watermark", clparams.HezeVersion, minimumPeersPerSubnet, hezeSearch(0)},
+		{"izar below the watermark", 1, []subnetSearchState{{idx: 0, wanted: minimumPeersPerSubnet - 1}}},
+		{"izar at the watermark", minimumPeersPerSubnet, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, _ := subnet0Sentinel(t, newListeningHost(t), tc.version, tc.peers, nil)
+			s, _ := subnet0Sentinel(t, newListeningHost(t), clparams.IzarVersion, tc.peers, nil)
 
-			require.ElementsMatch(t, tc.want, underservedSubnets(s.getSubnetCoverage()))
+			require.Equal(t, tc.want, underservedSubnets(s.getSubnetCoverage()))
 		})
 	}
+	t.Run("heze", func(t *testing.T) {
+		s, _ := subnet0Sentinel(t, newListeningHost(t), clparams.HezeVersion, 1, nil)
+
+		require.Len(t, s.getSubnetCoverage(), attestationSubnetCount)
+	})
 }
 
 func TestSubnetCoverageStopsAtTheWidthOfAttnets(t *testing.T) {

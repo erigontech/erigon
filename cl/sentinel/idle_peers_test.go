@@ -104,8 +104,9 @@ func idleTestSentinel(t *testing.T, local host.Host, version clparams.StateVersi
 	s := testSentinel(t, local)
 	s.cfg.NetworkConfig, _ = clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().CurrentForkDigest().Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
-	clock.EXPECT().StateVersionByForkDigest(common.Bytes4{1, 2, 3, 4}).Return(version, nil).AnyTimes()
+	clock.EXPECT().GetCurrentEpoch().Return(uint64(7)).AnyTimes()
+	clock.EXPECT().ComputeForkDigest(uint64(7)).Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
+	clock.EXPECT().StateVersionByEpoch(uint64(7)).Return(version).AnyTimes()
 	s.ethClock = clock
 	ps, err := pubsub.NewGossipSub(t.Context(), local)
 	require.NoError(t, err)
