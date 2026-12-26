@@ -174,11 +174,22 @@ func eligibleValidators(b abstract.BeaconState, participation *solid.Participati
 }
 
 func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {
-	inds := att.AttestingIndices
-	if err := ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), inds); err != nil {
+	if err := ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), att.AttestingIndices); err != nil {
 		return false, err
 	}
+	return verifyIndexedAttestationSignature(b, att)
+}
 
+// IsValidUniqueIndexedAttestation is IsValidIndexedAttestation for indices that may be in any order but must be unique.
+func IsValidUniqueIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {
+	if err := validateIndexedAttestationIndicesLength(b.BeaconConfig(), b.Version(), att.AttestingIndices); err != nil {
+		return false, err
+	}
+	return verifyIndexedAttestationSignature(b, att)
+}
+
+func verifyIndexedAttestationSignature(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {
+	inds := att.AttestingIndices
 	pks := make([][]byte, 0, inds.Length())
 	if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
 		val, err := b.ValidatorForValidatorIndex(int(v))
@@ -213,17 +224,24 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 }
 
 func ValidateIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, inds *solid.RawUint64List) error {
-	if inds == nil || inds.Length() == 0 {
+	if err := validateIndexedAttestationIndicesLength(cfg, version, inds); err != nil {
+		return err
+	}
+	if !solid.IsUint64SortedSet(inds) {
 		return errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
+	}
+	return nil
+}
+
+func validateIndexedAttestationIndicesLength(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, inds *solid.RawUint64List) error {
+	if inds == nil || inds.Length() == 0 {
+		return errors.New("isValidIndexedAttestation: attesting indices are empty")
 	}
 	if cfg == nil {
 		return errors.New("isValidIndexedAttestation: beacon config is nil")
 	}
 	if limit := MaxIndexedAttestationIndices(cfg, version); uint64(inds.Length()) > limit {
 		return fmt.Errorf("isValidIndexedAttestation: too many attesting indices: %d > %d", inds.Length(), limit)
-	}
-	if !solid.IsUint64SortedSet(inds) {
-		return errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
 	}
 	return nil
 }
