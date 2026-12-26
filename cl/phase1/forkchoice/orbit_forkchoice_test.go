@@ -495,6 +495,7 @@ func TestOnAttesterSlashingIzarVerifiesXMSSOnJustifiedCheckpoint(t *testing.T) {
 	vh := v0.Clone()
 	vh.SetPublicKey(pubOther)
 	headState.SetValidatorAtIndex(0, vh)
+	require.NoError(t, headState.AddValidator(v0.Clone(), 32e9))
 
 	justifiedRoot := common.Hash{0x51}
 	headRoot := common.Hash{0x52}
@@ -556,6 +557,17 @@ func TestOnAttesterSlashingIzarVerifiesXMSSOnJustifiedCheckpoint(t *testing.T) {
 	store = newStore()
 	require.NoError(t, store.OnAttesterSlashing(makeSlashing(false), false, false))
 	require.Len(t, store.operationsPool.AttesterSlashingsPool.Raw(), 1)
+
+	store = newStore()
+	require.NoError(t, store.OnAttesterSlashing(makeSlashing(true), true, false), "signature checks are off")
+
+	onlyInHead := makeSlashing(false)
+	for _, att := range []*cltypes.IndexedAttestation{onlyInHead.Attestation_1, onlyInHead.Attestation_2} {
+		att.AttestingIndices.Set(0, 2)
+	}
+	store = newStore()
+	require.EqualError(t, store.OnAttesterSlashing(onlyInHead, true, false), "isValidIndexedAttestation: attesting index 2 is out of range",
+		"validator 2 is not in the justified checkpoint state")
 }
 
 func TestOnAttesterSlashingIzarPreIzarJustifiedCheckpoint(t *testing.T) {

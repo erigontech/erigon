@@ -125,7 +125,7 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 	// paths call onProcessAttesterSlashing, which writes the equivocating set, so they need
 	// the write lock.
 	if f.syncedDataManager.Syncing() || test {
-		if f.syncedDataManager.Syncing() && slashing.Attestation_1.Version() >= clparams.IzarVersion {
+		if slashing.Attestation_1.Version() >= clparams.IzarVersion {
 			return nil, true, f.processIzarAttesterSlashing(slashing, intersection, test, validateKnown, fromBlock)
 		}
 		f.mu.Lock()
@@ -169,7 +169,7 @@ func (f *ForkChoiceStore) prepareAttesterSlashing(slashing *cltypes.AttesterSlas
 	return pending, false, err
 }
 
-func (f *ForkChoiceStore) advanceJustifiedStateForIzar(s *state.CachingBeaconState, cp solid.Checkpoint, slashing *cltypes.AttesterSlashing, copyBeforeAdvance bool) (*state.CachingBeaconState, error) {
+func (f *ForkChoiceStore) advanceJustifiedStateForIzar(s *state.CachingBeaconState, cp solid.Checkpoint, slashing *cltypes.AttesterSlashing) (*state.CachingBeaconState, error) {
 	targetEpoch := cp.Epoch
 	if f.beaconCfg.IzarForkEpoch != math.MaxUint64 && targetEpoch < f.beaconCfg.IzarForkEpoch {
 		targetEpoch = f.beaconCfg.IzarForkEpoch
@@ -180,13 +180,6 @@ func (f *ForkChoiceStore) advanceJustifiedStateForIzar(s *state.CachingBeaconSta
 	}
 	if err := validateAttesterSlashingData(s, slashing); err != nil {
 		return nil, err
-	}
-	if copyBeforeAdvance {
-		var err error
-		s, err = s.Copy()
-		if err != nil {
-			return nil, err
-		}
 	}
 	if err := transition.DefaultMachine.ProcessSlots(s, targetSlot); err != nil {
 		return nil, err
@@ -219,7 +212,7 @@ func (f *ForkChoiceStore) processIzarAttesterSlashing(slashing *cltypes.Attester
 		if s == nil {
 			return validateAttesterSlashingData(nil, slashing)
 		}
-		s, err = f.advanceJustifiedStateForIzar(s, cp, slashing, false)
+		s, err = f.advanceJustifiedStateForIzar(s, cp, slashing)
 		if err != nil {
 			return err
 		}
@@ -252,24 +245,6 @@ func (f *ForkChoiceStore) prepareSlashingInputsLocked(s *state.CachingBeaconStat
 // verifyAndProcessSlashingLocked verifies under the lock, then processes. The test path
 // skips verification.
 func (f *ForkChoiceStore) verifyAndProcessSlashingLocked(s *state.CachingBeaconState, slashing *cltypes.AttesterSlashing, intersection []uint64, test, validateKnown, fromBlock bool) error {
-	if slashing.Attestation_1.Version() >= clparams.IzarVersion {
-		if !validateKnown && f.allAttesterSlashingIndicesSeen(intersection) {
-			return ErrIgnore
-		}
-		if s == nil {
-			return validateAttesterSlashingData(nil, slashing)
-		}
-		cp := f.justifiedCheckpoint.Load().(solid.Checkpoint)
-		var err error
-		s, err = f.advanceJustifiedStateForIzar(s, cp, slashing, true)
-		if err != nil {
-			return err
-		}
-		if err := validateIzarAttesterSlashing(s, slashing, !test); err != nil {
-			return err
-		}
-		return f.onProcessAttesterSlashing(s, slashing, intersection, fromBlock)
-	}
 	inputs, err := f.prepareSlashingInputsLocked(s, slashing, intersection, validateKnown)
 	if err != nil {
 		return err
