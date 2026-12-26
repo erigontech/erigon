@@ -169,14 +169,33 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(generated))
-	grandparent, block := generated.Blocks[0], generated.Blocks[2]
+	block := generated.Blocks[2]
 	txHash := block.Transactions()[0].Hash()
-	setGrandparent := func(hash common.Hash) {
+	ancestors := []*types.Header{generated.Blocks[0].Header(), generated.Blocks[1].Header()}
+	replacements := []*types.Header{generated.Blocks[0].Header(), generated.Blocks[1].Header()}
+	replacements[0].Extra = []byte("replacement")
+	replacements[1].ParentHash = replacements[0].Hash()
+	setCanonical := func(headers []*types.Header) {
 		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
-			return rawdb.WriteCanonicalHash(tx, hash, grandparent.NumberU64())
+			for _, header := range headers {
+				if err := rawdb.WriteCanonicalHash(tx, header.Hash(), header.Number.Uint64()); err != nil {
+					return err
+				}
+			}
+			return nil
 		}))
 	}
-	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, true) }))
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, header := range replacements {
+			if err := rawdb.WriteHeader(tx, header); err != nil {
+				return err
+			}
+			if err := rawdb.WriteBody(tx, header.Hash(), header.Number.Uint64(), &types.Body{}); err != nil {
+				return err
+			}
+		}
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
 
 	base := NewBaseApi(nil, m.StateCache, rpcdaemonBlockReader(t, m, true), m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	debugAPI := func(db kv.TemporalRoDB) *DebugAPIImpl {
@@ -219,8 +238,8 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 			tx, err := m.DB.BeginTemporalRo(t.Context())
 			require.NoError(t, err)
 			defer tx.Rollback()
-			setGrandparent(common.Hash{0x42})
-			defer setGrandparent(grandparent.Hash())
+			setCanonical(replacements)
+			defer setCanonical(ancestors)
 			require.Equal(t, want, tc.call(t, historyViewDB{TemporalRoDB: m.DB, tx: tx}))
 		})
 	}
