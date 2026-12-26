@@ -3939,3 +3939,28 @@ func TestTraceCallConfigAcceptsKnownTracerConfigMember(t *testing.T) {
 		require.True(t, cfg.IncludePrecompiles, in)
 	}
 }
+
+// All calls of a trace_callMany request share one --rpc.gascap budget, as in eth_callMany.
+func TestTraceCallManySharesTheGasCapAcrossTheRequest(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	burner := common.HexToAddress("0x00000000000000000000000000000000000000ac")
+	code := hexutil.Bytes(hexutil.MustDecode("0x5b600056"))
+	overrides := ethapi.StateOverrides{accounts.InternAddress(burner): {Code: &code}}
+	callConfig := &TraceCallConfig{StateOverrides: &overrides}
+	burn := `[{"to":"0x00000000000000000000000000000000000000ac","gas":"0x186a0"},["trace"]]`
+	calls := json.RawMessage("[" + burn + "," + burn + "]")
+	latest := rpc.LatestBlockNumber
+	block := &rpc.BlockNumberOrHash{BlockNumber: &latest}
+
+	t.Run("budget used up", func(t *testing.T) {
+		api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{GasCap: 100_000})
+		_, err := api.CallMany(t.Context(), calls, block, callConfig, nil)
+		require.ErrorContains(t, err, "--rpc.gascap")
+	})
+	t.Run("no gas cap", func(t *testing.T) {
+		api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{})
+		results, err := api.CallMany(t.Context(), calls, block, callConfig, nil)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+	})
+}
