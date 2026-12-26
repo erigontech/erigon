@@ -300,8 +300,8 @@ func TestFrameSSZBinaryTxRootMatchesDecoded(t *testing.T) {
 	t1 := repByte(0x22)
 	tx := &FrameTransaction{
 		ChainID: *uint256.NewInt(1), Nonce: 5, SenderAddress: repByte(0x11),
-		Frames:  []Frame{{Mode: 0, Flags: 3, Target: &t1, Limits: mdgas.MdGas{Execution: 21000}, Value: *uint256.NewInt(1000)}},
-		Fees:    FrameFees{MaxFee: *uint256.NewInt(2), TipCap: *uint256.NewInt(1)},
+		Frames: []Frame{{Mode: 0, Flags: 3, Target: &t1, Limits: mdgas.MdGas{Execution: 21000}, Value: *uint256.NewInt(1000)}},
+		Fees:   FrameFees{MaxFee: *uint256.NewInt(2), TipCap: *uint256.NewInt(1)},
 	}
 	for _, m := range []struct {
 		name string
