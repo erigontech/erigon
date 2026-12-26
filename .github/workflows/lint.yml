@@ -33,6 +33,16 @@ jobs:
       - name: Install zizmor
         run: pip install --break-system-packages zizmor==1.26.1
 
+      - name: Ensure PyYAML is available for workflow tests
+        run: |
+          # The runner image ships no python3-yaml: its yamllint and ansible-core
+          # come from pipx, in their own virtualenvs. Distro package, not PyPI, so
+          # no --break-system-packages and no unsigned dependency in a lint job.
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+
       # docs-cutover.yml decides whether DOCS_DEPLOY_BRANCH gets flipped to a
       # branch that publishes, and it decides it by parsing another workflow's
       # `on.push.branches`. That parser has a fixture suite and a second,
@@ -45,14 +55,6 @@ jobs:
       - name: Docs deploy-trigger parser tests
         run: |
           set -euo pipefail
-
-          # The runner image ships no python3-yaml: its yamllint and ansible-core
-          # come from pipx, in their own virtualenvs. Distro package, not PyPI, so
-          # no --break-system-packages and no unsigned dependency in a lint job.
-          if ! python3 -c 'import yaml' 2>/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends python3-yaml
-          fi
 
           # js-yaml only, at the version docs/site's lockfile already resolves —
           # one source of truth, and no drift between the two. `npm ci` on
@@ -71,6 +73,9 @@ jobs:
 
           JS_YAML_FROM="${RUNNER_TEMP}/oracle" \
             python3 .github/workflows/scripts/docs-deploy-trigger.test.py --oracle
+
+      - name: Test release scan notifications
+        run: python3 .github/workflows/scripts/release-branch-sec-scan.test.py
 
       # -shellcheck '' disables actionlint's built-in inline-script checking;
       # the repo's QA workflow run: blocks have many pre-existing shellcheck

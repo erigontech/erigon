@@ -286,10 +286,11 @@ func TestDumpCaplinStateKeepsSegmentWithoutIndex(t *testing.T) {
 	cases := []struct {
 		name, version string
 		width         uint64
+		covered       []Range
 	}{
-		{name: "same name", version: "v1.1-", width: 1000},
-		{name: "older version name", version: "v1.0-", width: 1000},
-		{name: "wider dump", version: "v1.1-", width: 2000},
+		{name: "same name", version: "v1.1-", width: 1000, covered: []Range{{from: 0, to: 1000}, {from: 1000, to: 2000}}},
+		{name: "older version name", version: "v1.0-", width: 1000, covered: []Range{{from: 0, to: 1000}, {from: 1000, to: 2000}}},
+		{name: "wider dump", version: "v1.1-", width: 2000, covered: []Range{{from: 0, to: 1000}, {from: 1000, to: 2000}, {from: 2000, to: 4000}}},
 	}
 	for _, table := range []string{kv.BalancesDump, kv.StateEvents} {
 		for _, c := range cases {
@@ -335,7 +336,7 @@ func TestDumpCaplinStateKeepsSegmentWithoutIndex(t *testing.T) {
 					s := openAndDump(2*c.width, c.width)
 					require.FileExists(t, keptPath)
 					require.Equal(t, words, segmentNonEmptyWords(t, keptPath))
-					require.Equal(t, []Range{{from: 0, to: 1000}, {from: 1000, to: 1000 + c.width}}, s.coveredRangesForType(table))
+					require.Equal(t, c.covered, s.coveredRangesForType(table))
 					for slot, word := range words {
 						got, err := s.Get(table, slot)
 						require.NoError(t, err)

@@ -95,8 +95,6 @@ type CallContext struct {
 	// the generation at which the entry was populated. An entry is valid only
 	// when its gen equals cacheGen, giving the gas phase and execute phase of
 	// the same opcode a shared interned value without a second intern lookup.
-	// Placed before Stack so these fields stay in L1D rather than being pushed
-	// out by Stack.data (32 KB).
 	cacheGen      uint64
 	cachedKeyGen  uint64
 	cachedAddrGen uint64
@@ -108,9 +106,6 @@ type CallContext struct {
 	mulmodModulus    uint256.Int
 	mulmodReciprocal [5]uint64
 
-	// Contract carries pointers, so it must precede the pointer-free Stack:
-	// the GC scans a struct only up to its last pointer word (PtrBytes), and
-	// Stack.data is 32 KB it can skip entirely.
 	Contract        Contract
 	create          createGasPreparation
 	slots           frameSlots
@@ -240,8 +235,12 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 	}
 
 	if o := evm.outputs; o != nil && cap(o.lent) > cap(ctx.Memory.store) {
-		ctx.Memory.store, o.lent = o.lent, nil
+		ctx.Memory.store, ctx.Memory.zeroed, o.lent = o.lent, 0, nil
 	}
+	if evm.frameStacks == nil {
+		evm.frameStacks = frameStacksPool.Get().(*frameStacks)
+	}
+	evm.frameStacks.push(&ctx.Stack)
 	ctx.gas = gas.Execution
 	ctx.stateGas = gas.State
 	ctx.stateGasSpill = 0
@@ -263,6 +262,10 @@ func (evm *EVM) getCallContext(contract *Contract, input []byte, gas mdgas.MdGas
 func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.frameContext = nil
 	ctx.Memory.reset()
+	if evm.frameStacks.pop() {
+		frameStacksPool.Put(evm.frameStacks)
+		evm.frameStacks = nil
+	}
 	ctx.Stack.Reset()
 	ctx.cacheGen = 0
 	ctx.stateGasSpill = 0
@@ -391,6 +394,9 @@ func (ctx *CallContext) MemoryData() []byte {
 // StackData returns the stack data. Callers must not modify the contents
 // of the returned data.
 func (ctx *CallContext) StackData() []uint256.Int {
+	if ctx.Stack.data == nil {
+		return nil
+	}
 	return ctx.Stack.data[:ctx.Stack.top]
 }
 
@@ -677,7 +683,11 @@ func (evm *EVM) runTraced(contract *Contract, gas mdgas.MdGas, input []byte, rea
 	// parent context.
 
 	// Hoist to locals so the compiler sees them as loop-invariant.
-	stack := &callContext.Stack
+	stack := callContext.Stack.view()
+	// Checked once here, so Go drops the nil checks on stack.data inside the loop.
+	if stack.data == nil {
+		panic("frame without an operand stack")
+	}
 	jt := evm.jt
 	// The fast path keeps gas in a register. It is stored back before the generic
 	// path and after the loop, and reloaded after each generic op.

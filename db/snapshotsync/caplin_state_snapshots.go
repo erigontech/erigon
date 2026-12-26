@@ -522,7 +522,7 @@ var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 // errMissingPQRegistrationsRow marks an empty row at a slot that requires a full row.
 var errMissingPQRegistrationsRow = errors.New("missing full row")
 
-func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool, beforeWrite func(segName string)) error {
+func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool, beforeWrite func(segName string)) error {
 	tmpDir, snapDir := dirs.Tmp, dirs.SnapCaplin
 
 	segName, err := caplinStateFileName(snapName, fromSlot, toSlot)
@@ -571,9 +571,6 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 				return err
 			}
 		}
-	}
-	if sn.Count() != int(blocksPerFile) {
-		return fmt.Errorf("expected %d blocks, got %d", blocksPerFile, sn.Count())
 	}
 	if beforeWrite != nil {
 		beforeWrite(segName)
@@ -652,9 +649,6 @@ func missingRanges(covered []Range, toSlot uint64) []Range {
 	return missing
 }
 
-// planStateDump schedules only the ranges each type is missing within
-// [0, toSlot), starting every full file at a gap boundary so it fills holes and
-// the trailing tail without overlapping an existing segment.
 func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []caplinStateDumpJob {
 	toSlot = (toSlot / blocksPerFile) * blocksPerFile
 
@@ -667,8 +661,10 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 	jobs := make([]caplinStateDumpJob, 0)
 	for _, name := range names {
 		for _, gap := range missingRanges(coverage[name], toSlot) {
-			for i := gap.from; i+blocksPerFile <= gap.to; i += blocksPerFile {
-				jobs = append(jobs, caplinStateDumpJob{name: name, from: i, to: i + blocksPerFile})
+			for from := gap.from; from < gap.to; {
+				end := min(from-from%blocksPerFile+blocksPerFile, gap.to)
+				jobs = append(jobs, caplinStateDumpJob{name: name, from: from, to: end})
+				from = end
 			}
 		}
 	}
@@ -729,7 +725,7 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 
 	for _, job := range planStateDump(coverage, toSlot, blocksPerFile) {
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
-		err := s.dumpCaplinStateJob(ctx, job, blocksPerFile, salt, dirs, workers, lvl, logger)
+		err := s.dumpCaplinStateJob(ctx, job, salt, dirs, workers, lvl, logger)
 		if err != nil {
 			if errors.Is(err, errIncompleteStateRange) {
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
@@ -741,7 +737,7 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 	return nil
 }
 
-func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job caplinStateDumpJob, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
+func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job caplinStateDumpJob, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
 	getter := s.snapshotTypes.KeyValueGetters[job.name]
 	if job.name == kv.PQRegistrations && s.snapshotTypes.Config != nil {
 		rows := s.segmentFirstPQRegistrationsRows(getter)
@@ -759,7 +755,7 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 		defer view.Close()
 		getter = s.requireEffectiveBalanceRows(view, getter)
 	}
-	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name], func(segName string) {
+	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name], func(segName string) {
 		s.dirtyLock.Lock()
 		defer s.dirtyLock.Unlock()
 		s.delete(segName).close()

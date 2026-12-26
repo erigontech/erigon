@@ -503,7 +503,7 @@ func TestHistoricalDutiesUseSnapshotCoverage(t *testing.T) {
 			return state_accessors.SetStateProcessingProgress(tx, 95)
 		}))
 		validatorTable := state_accessors.NewStaticValidatorTable()
-		refilled, err := antiquary.FillStaticValidatorsTableIfNeeded(logger, snapshots, validatorTable)
+		refilled, err := antiquary.FillStaticValidatorsTableIfNeeded(t.Context(), logger, snapshots, validatorTable)
 		require.NoError(t, err)
 		require.True(t, refilled)
 		require.Equal(t, snapshots.BlocksAvailable(), validatorTable.Slot())
@@ -1097,12 +1097,12 @@ func TestHistoricalAttesterStateHistoryEligibility(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, _, _, preState, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-			cfg := clparams.CaplinConfig{ArchiveStates: true, ArchiveBlocks: tc.blocks}
+			cfg := clparams.CaplinConfig{Retention: clparams.CaplinRetention{States: true, Blocks: tc.blocks}}
 			if tc.custom {
 				h.beaconChainCfg.DepositNetworkID = ^uint64(0)
 			}
 			table := state_accessors.NewStaticValidatorTable()
-			table.SetReplayEnabled(antiquary.StateHistoryEnabled(cfg.ArchiveStates, cfg.ArchiveBlocks, h.beaconChainCfg))
+			table.SetReplayEnabled(antiquary.StateHistoryEnabled(cfg.Retention.States, cfg.Retention.Blocks, h.beaconChainCfg))
 			h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
 			lowest := uint64(97)
 			fcu.LowestAvailableSlotVal = &lowest

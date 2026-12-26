@@ -263,10 +263,27 @@ func TestBlockServiceGossipPreMergeBellatrixDoesNotIgnoreInvalidatedParentWithou
 
 func TestBlockServiceGossipBellatrixParentThatFailedValidation(t *testing.T) {
 	for name, tc := range map[string]struct {
-		mutate     func(*cltypes.SignedBeaconBlock)
-		wantIgnore bool
+		mutate       func(*cltypes.SignedBeaconBlock)
+		parentStatus execution_client.PayloadStatus
+		unprocessed  bool
+		wantIgnore   bool
 	}{
 		"execution disabled rejects a processed payload": {mutate: func(*cltypes.SignedBeaconBlock) {}},
+		"execution disabled rejects an invalidated payload": {
+			mutate:       func(*cltypes.SignedBeaconBlock) {},
+			parentStatus: execution_client.PayloadStatusInvalidated,
+		},
+		"execution disabled ignores a parent that was never validated": {
+			mutate:       func(*cltypes.SignedBeaconBlock) {},
+			parentStatus: execution_client.PayloadStatusInvalidated,
+			unprocessed:  true,
+			wantIgnore:   true,
+		},
+		"execution enabled ignores an invalidated payload": {
+			mutate:       func(block *cltypes.SignedBeaconBlock) { block.Block.Body.ExecutionPayload.Time = 1 },
+			parentStatus: execution_client.PayloadStatusInvalidated,
+			wantIgnore:   true,
+		},
 		"execution enabled ignores a processed payload": {
 			mutate:     func(block *cltypes.SignedBeaconBlock) { block.Block.Body.ExecutionPayload.Time = 1 },
 			wantIgnore: true,
@@ -281,7 +298,10 @@ func TestBlockServiceGossipBellatrixParentThatFailedValidation(t *testing.T) {
 			store.StateAtBlockRootVal[justifiedRoot] = store.StateAtBlockRootVal[parentRoot]
 			delete(store.Headers, parentRoot)
 			store.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
-			store.ProcessedPayloads = map[common.Hash]struct{}{parentRoot: {}}
+			if !tc.unprocessed {
+				store.ProcessedPayloads = map[common.Hash]struct{}{parentRoot: {}}
+			}
+			store.PayloadStatusByRootMap[parentRoot] = tc.parentStatus
 
 			err := service.validateGossip(t.Context(), block, nil)
 			require.Error(t, err)

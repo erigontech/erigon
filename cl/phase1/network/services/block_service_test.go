@@ -2052,6 +2052,25 @@ func TestBlockServiceGossipAcceptsEmptyChildOfInvalidParent(t *testing.T) {
 	require.NoError(t, service.ValidateGossip(t.Context(), child))
 }
 
+func TestBlockServiceGossipRejectsGloasChildOfFailedParent(t *testing.T) {
+	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
+	delete(fcu.Headers, parentRoot)
+	fcu.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+
+	err := service.ValidateGossip(t.Context(), child)
+	require.ErrorContains(t, err, "failed validation")
+	require.NotErrorIs(t, err, ErrIgnore)
+}
+
+func TestBlockServiceGossipIgnoresGloasChildOfPreGloasInvalidPayload(t *testing.T) {
+	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
+	delete(fcu.Headers, parentRoot)
+	fcu.InvalidBlocks = map[common.Hash]struct{}{parentRoot: {}}
+	fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusInvalidated
+
+	require.ErrorIs(t, service.ValidateGossip(t.Context(), child), ErrIgnore)
+}
+
 func TestBlockServiceGossipIgnoresUnavailableParentState(t *testing.T) {
 	service, child, fcu, parentRoot, _ := newGloasGossipValidationFixture(t, nil)
 	fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusValidated
@@ -2991,23 +3010,28 @@ func newTestAttesterSlashing() *cltypes.AttesterSlashing {
 }
 
 func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
+	const disabledEpoch = 2
+	firstSlot := disabledEpoch * clparams.MainnetBeaconConfig.SlotsPerEpoch
 	for _, test := range []struct {
 		name      string
+		slot      uint64
 		slashings int
-		enforced  bool
 		reject    bool
 	}{
-		{name: "one slashing", slashings: 1, enforced: true, reject: true},
-		{name: "no slashing", enforced: true},
-		{name: "not enforced", slashings: 1},
+		{name: "last slot before the epoch", slot: firstSlot - 1, slashings: 1},
+		{name: "first slot of the epoch", slot: firstSlot, slashings: 1, reject: true},
+		{name: "no slashing", slot: firstSlot},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service, child, fcu, parentRoot, _ := newGloasGossipValidationFixtureWithBody(t, func(block *cltypes.SignedBeaconBlock) {
+				block.Block.Slot = test.slot
 				for range test.slashings {
 					block.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
 				}
 			})
-			fcu.RejectsAttesterSlashingsFn = func(slot uint64) bool { return test.enforced && slot == child.Block.Slot }
+			cfg := service.(*blockService).beaconCfg
+			cfg.AttesterSlashingsDisabledEpoch = disabledEpoch
+			fcu.RejectsAttesterSlashingsFn = cfg.AttesterSlashingsDisabled
 			fcu.SlotVal = child.Block.Slot + 1000
 			fcu.PayloadStatusByRootMap[parentRoot] = execution_client.PayloadStatusValidated
 
@@ -3024,17 +3048,18 @@ func TestBlockServiceGossipAttesterSlashings(t *testing.T) {
 }
 
 func TestBlockServiceGossipAttesterSlashingsRejectBeforeIgnore(t *testing.T) {
+	setFutureSlot := func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
+		ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+		ethClock.EXPECT().GetCurrentSlot().Return(child.Block.Slot - 1).AnyTimes()
+		ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(child.Block.Slot).Return(false).AnyTimes()
+		service.ethClock = ethClock
+	}
 	for _, test := range []struct {
 		name       string
 		setup      func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock)
 		wantIgnore string
 	}{
-		{name: "future slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
-			ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-			ethClock.EXPECT().GetCurrentSlot().Return(child.Block.Slot - 1).AnyTimes()
-			ethClock.EXPECT().IsSlotCurrentSlotWithMaximumClockDisparity(child.Block.Slot).Return(false).AnyTimes()
-			service.ethClock = ethClock
-		}},
+		{name: "future slot", setup: setFutureSlot},
 		{name: "finalized slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock) {
 			fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: child.Block.Slot/service.beaconCfg.SlotsPerEpoch + 1}
 		}},
@@ -3042,6 +3067,17 @@ func TestBlockServiceGossipAttesterSlashingsRejectBeforeIgnore(t *testing.T) {
 			delete(fcu.Headers, child.Block.ParentRoot)
 		}},
 		{name: "unverified parent payload"},
+		{name: "Fulu block from the disabled epoch, future slot", setup: func(service *blockService, child *cltypes.SignedBeaconBlock, fcu *mock_services.ForkChoiceStorageMock) {
+			epoch := child.Block.Slot / service.beaconCfg.SlotsPerEpoch
+			service.beaconCfg.GloasForkEpoch = epoch + 1
+			service.beaconCfg.AttesterSlashingsDisabledEpoch = epoch
+			fulu := cltypes.NewSignedBeaconBlock(service.beaconCfg, clparams.FuluVersion)
+			fulu.Block.Slot = child.Block.Slot
+			fulu.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
+			*child = *fulu
+			fcu.RejectsAttesterSlashingsFn = service.beaconCfg.AttesterSlashingsDisabled
+			setFutureSlot(service, child, fcu)
+		}},
 		{name: "syncing node", setup: func(service *blockService, _ *cltypes.SignedBeaconBlock, _ *mock_services.ForkChoiceStorageMock) {
 			service.syncedData = synced_data.NewSyncedDataManager(service.beaconCfg, true)
 		}, wantIgnore: "syncing"},

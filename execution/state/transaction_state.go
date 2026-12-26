@@ -165,14 +165,18 @@ type TransactionState struct {
 	// Versioned storage used for parallel tx processing, versions
 	// are maintaned across transactions until they are reset
 	// at the block level.
-	blockState *BlockState
-	writes     WriteSet
-	reads      ReadSet
+	blockState       *BlockState
+	writes           WriteSet
+	reads            ReadSet
+	deferredCredits  map[accounts.Address]uint256.Int
+	deferCredits     bool
+	deferredSender   accounts.Address
+	deferredCoinbase accounts.Address
 	// origins collects committed pre-block base cells (at originIndex) that a cold
 	// read resolves this tx. Reads record here (tx-local, lock-free) instead of writing the
 	// shared versionMap mid-execution; the executor publishes them batched at flush, so the
 	// Block-STM invariant holds (versionMap mutated only at pre-exec seed and flush).
-	origins WriteSet
+	origins originSet
 	// committedBase memoizes the per-tx committed (pre-block) account fallback for
 	// accountBase. The base reader can serve the published writes of lower txs,
 	// so the memo keeps the attempt's view consistent; its read-only callers share the
@@ -342,6 +346,8 @@ func (ts *TransactionState) hasWrite(addr accounts.Address, path AccountPath, ke
 // Reset clears out all ephemeral state objects from the state db, but keeps
 // the underlying state trie to avoid reloading data for the next operations.
 func (ts *TransactionState) Reset() {
+	ts.deferredCredits = nil
+	ts.deferCredits = false
 	ts.lastCode = accounts.Code{}
 	ts.logs.reset()
 	ts.clearJournalAndRefund()
@@ -362,7 +368,7 @@ func (ts *TransactionState) Reset() {
 	// originals in ts.writes are no longer referenced after the
 	// boundary call, so recycle can take every VW back.
 	ts.writes.recycle()
-	ts.origins.ReleaseAndReset()
+	ts.origins.reset()
 	ts.recordAccess = false
 	ts.accountReadDuration = 0
 	ts.accountReadCount = 0
@@ -530,7 +536,7 @@ func (ts *TransactionState) Close() {
 	// Safe to pool: Writes/FinalizedWrites hand out deep clones, and the
 	// set is unexported, so nothing outside holds a raw VersionedWrite.
 	ts.writes.ReleaseAndReset()
-	ts.origins.ReleaseAndReset()
+	ts.origins.reset()
 	journal.release()
 }
 
@@ -731,11 +737,6 @@ func (ts *TransactionState) Empty(addr accounts.Address) (empty bool, err error)
 	return ts.emptyFromFields(addr, account)
 }
 
-// emptyFromFields computes the EIP-161 emptiness verdict for an
-// account that accountBase resolved as existing, reading the current
-// balance/nonce/codeHash per-field (short-circuiting on the first non-empty
-// field) instead of reconstructing the whole account. The per-field refresh
-// reads apply the same self-destruct gate as the whole-account path.
 // emptyFromWarmReads answers Empty from reads this attempt already recorded, so that a
 // repeat Empty looks each one up once. ok is false when the full path must decide: addr
 // has an own write, a read is missing, or the account read found no account (a field cell
@@ -747,6 +748,9 @@ func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	account, ok := ts.reads.GetAddress(addr)
 	if !ok || !warmSource(account.Source) || account.Val == nil || account.Val.IsNil() {
 		return false, false
+	}
+	if ts.deferCredits {
+		return ts.emptyFromWarmReadsCodeFirst(addr)
 	}
 	balance, ok := ts.reads.GetBalance(addr)
 	if !ok || !warmSource(balance.Source) {
@@ -762,14 +766,68 @@ func (ts *TransactionState) emptyFromWarmReads(addr accounts.Address) (empty, ok
 	if nonce.Val != 0 {
 		return false, true
 	}
-	codeHash, ok := ts.reads.GetCodeHash(addr)
-	if !ok || !warmSource(codeHash.Source) {
+	codeHash, ok := ts.warmCodeHash(addr)
+	if !ok {
 		return false, false
 	}
 	return codeHash.Val == accounts.EmptyCodeHash, true
 }
 
+// emptyFromWarmReadsCodeFirst lets one recorded non-empty field decide, because Empty with
+// deferral records no balance read for an account with code.
+func (ts *TransactionState) emptyFromWarmReadsCodeFirst(addr accounts.Address) (empty, ok bool) {
+	codeHash, hasCodeHash := ts.warmCodeHash(addr)
+	if hasCodeHash && !codeHash.Val.IsEmpty() {
+		return false, true
+	}
+	balance, hasBalance := ts.reads.GetBalance(addr)
+	hasBalance = hasBalance && warmSource(balance.Source)
+	if hasBalance && !balance.Val.IsZero() {
+		return false, true
+	}
+	nonce, hasNonce := ts.reads.GetNonce(addr)
+	hasNonce = hasNonce && warmSource(nonce.Source)
+	if hasNonce && nonce.Val != 0 {
+		return false, true
+	}
+	if !hasBalance || !hasNonce || !hasCodeHash {
+		return false, false
+	}
+	return codeHash.Val == accounts.EmptyCodeHash, true
+}
+
+func (ts *TransactionState) warmCodeHash(addr accounts.Address) (VersionedRead[accounts.CodeHash], bool) {
+	codeHash, ok := ts.reads.GetCodeHash(addr)
+	return codeHash, ok && warmSource(codeHash.Source)
+}
+
+// emptyFromFields computes the EIP-161 emptiness verdict for an
+// account that accountBase resolved as existing, reading the current
+// balance/nonce/codeHash per-field (short-circuiting on the first non-empty
+// field) instead of reconstructing the whole account. The per-field refresh
+// reads apply the same self-destruct gate as the whole-account path.
 func (ts *TransactionState) emptyFromFields(addr accounts.Address, account *accounts.Account) (bool, error) {
+	if ts.creditMayDefer(addr, account) {
+		codeHash, _, _, err := refreshCodeHash(ts, addr, account.CodeHash)
+		if err != nil {
+			return false, err
+		}
+		if !codeHash.IsEmpty() {
+			return false, nil
+		}
+		nonce, _, _, err := refreshNonce(ts, addr, account.Nonce)
+		if err != nil {
+			return false, err
+		}
+		if nonce != 0 {
+			return false, nil
+		}
+		balance, _, _, err := refreshBalance(ts, addr, account.Balance)
+		if err != nil {
+			return false, err
+		}
+		return balance.IsZero() && codeHash == accounts.EmptyCodeHash, nil
+	}
 	balance, _, _, err := refreshBalance(ts, addr, account.Balance)
 	if err != nil {
 		return false, err
@@ -799,6 +857,11 @@ func (ts *TransactionState) GetBalance(addr accounts.Address) (uint256.Int, erro
 }
 
 func (ts *TransactionState) getBalance(addr accounts.Address) (uint256.Int, bool, error) {
+	if len(ts.deferredCredits) != 0 {
+		if err := ts.materializeDeferredCredit(addr); err != nil {
+			return uint256.Int{}, false, err
+		}
+	}
 	balance, source, _, err := readBalance(ts, addr)
 
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
@@ -1048,6 +1111,12 @@ func (ts *TransactionState) AddBalance(addr accounts.Address, amount uint256.Int
 	if amount.IsZero() {
 		return ts.TouchAccount(addr)
 	}
+	if deferred, err := ts.tryDeferCredit(addr, amount, reason); err != nil || deferred {
+		if deferred && dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
+			fmt.Printf("%d (%d.%d) AddBalance %x, deferred +%s\n", ts.blockNum, ts.txIndex, ts.version, addr, amount.String())
+		}
+		return err
+	}
 
 	prev, wasCommited, err := ts.getBalance(addr)
 	if err != nil {
@@ -1070,6 +1139,74 @@ func (ts *TransactionState) AddBalance(addr accounts.Address, amount uint256.Int
 	update := u256.Add(prev, amount)
 
 	return ts.writeBalance(addr, &prev, update, wasCommited, reason)
+}
+
+func (ts *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {
+	if !ts.deferCredits || reason != tracing.BalanceChangeTransfer || addr == ts.deferredSender {
+		return false, nil
+	}
+	if _, read := ts.reads.GetBalance(addr); read || ts.hasWrite(addr, BalancePath, accounts.NilKey) {
+		return false, nil
+	}
+	base, _, _, err := ts.accountBase(addr, true)
+	if err != nil || base == nil {
+		return false, err
+	}
+	if !ts.creditMayDefer(addr, base) {
+		return false, nil
+	}
+	hash, _, _, err := refreshCodeHash(ts, addr, base.CodeHash)
+	if err != nil {
+		return false, err
+	}
+	if hash.IsEmpty() {
+		nonce, _, _, err := refreshNonce(ts, addr, base.Nonce)
+		if err != nil || nonce == 0 {
+			return false, err
+		}
+	}
+	prev := ts.deferredCredits[addr]
+	next, overflow := u256.AddOverflow(prev, amount)
+	if overflow {
+		return false, nil
+	}
+	ts.journal.deferredCredit(addr, prev)
+	if ts.deferredCredits == nil {
+		ts.deferredCredits = make(map[accounts.Address]uint256.Int)
+	}
+	ts.deferredCredits[addr] = next
+	return true, nil
+}
+
+func (ts *TransactionState) creditMayDefer(addr accounts.Address, base *accounts.Account) bool {
+	return ts.deferCredits && (!base.CodeHash.IsEmpty() || addr == ts.deferredCoinbase)
+}
+
+func (ts *TransactionState) EnableDeferredCredits(sender, coinbase accounts.Address) {
+	ts.deferCredits = true
+	ts.deferredSender = sender
+	ts.deferredCoinbase = coinbase
+}
+
+func (ts *TransactionState) DeferredCredits() map[accounts.Address]uint256.Int {
+	if len(ts.deferredCredits) == 0 {
+		return nil
+	}
+	return ts.deferredCredits
+}
+
+func (ts *TransactionState) materializeDeferredCredit(addr accounts.Address) error {
+	credit := ts.deferredCredits[addr]
+	if credit.IsZero() {
+		return nil
+	}
+	ts.journal.deferredCredit(addr, credit)
+	delete(ts.deferredCredits, addr)
+	base, wasCommitted, err := ts.getBalance(addr)
+	if err != nil {
+		return err
+	}
+	return ts.writeBalance(addr, &base, u256.Add(base, credit), wasCommitted, tracing.BalanceChangeTransfer)
 }
 
 // TouchAccount materializes an empty account and records the zero-balance touch
@@ -1399,6 +1536,9 @@ func (ts *TransactionState) SetBalance(addr accounts.Address, amount uint256.Int
 
 // DESCRIBED: docs/programmers_guide/guide.md#address---identifier-of-an-account
 func (ts *TransactionState) SetNonce(addr accounts.Address, nonce uint64, reason tracing.NonceChangeReason) error {
+	if err := ts.materializeDeferredCredit(addr); err != nil {
+		return err
+	}
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SetNonce %x, %d\n", ts.blockNum, ts.txIndex, ts.version, addr, nonce)
 	}
@@ -1471,6 +1611,9 @@ func (ts *TransactionState) SetCode(addr accounts.Address, code []byte, reason t
 	if len(code) == 0 || !bytes.Equal(code, canonical.Bytes) {
 		canonical = accounts.NewCode(code)
 		ts.lastCode = canonical
+	}
+	if err := ts.materializeDeferredCredit(addr); err != nil {
+		return err
 	}
 	// A live account this tx created: no own self-destruct, and createObject wrote its AddressPath.
 	if !ts.warmReadable(addr) && ts.hasWrite(addr, AddressPath, accounts.NilKey) && !ts.accountLifecycle(addr) {
@@ -1780,6 +1923,9 @@ func (ts *TransactionState) GetIncarnation(addr accounts.Address) (uint64, error
 // balance immediately. Otherwise, the balance is preserved (EIP-8246), and
 // finalization removes the account only if it is empty.
 func (ts *TransactionState) Selfdestruct(addr accounts.Address, preserveBalance bool) (bool, error) {
+	if err := ts.materializeDeferredCredit(addr); err != nil {
+		return false, err
+	}
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SelfDestruct %x\n", ts.blockNum, ts.txIndex, ts.version, addr)
 	}
@@ -2976,6 +3122,8 @@ func (ts *TransactionState) Reads() ReadSet {
 }
 
 func (ts *TransactionState) ResetIO() {
+	ts.deferredCredits = nil
+	ts.deferCredits = false
 	ts.reads = ReadSet{}
 	ts.writes.recycle()
 	ts.dep = UnknownDep
@@ -3024,34 +3172,72 @@ func (ts *TransactionState) recordStorageOrigin(addr accounts.Address, key accou
 	if ts.noOrigins {
 		return
 	}
-	vw := getVWStorage()
-	vw.WriteHeader = WriteHeader{Address: addr, Key: key, Path: StoragePath, Version: Version{TxIndex: originIndex}}
-	vw.Val = val
-	ts.origins.SetStorage(addr, key, vw)
+	k := originStorageKey{addr, key}
+	ts.origins.slots = append(ts.origins.slots, originSlot{k, val})
+	if ts.origins.index != nil {
+		ts.origins.index[k] = struct{}{}
+	}
 }
 
 func (ts *TransactionState) recordAddressOrigin(addr accounts.Address, acc *accounts.Account) {
 	if ts.noOrigins {
 		return
 	}
-	vw := getVWAddress()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: AddressPath, Version: Version{TxIndex: originIndex}}
-	vw.Val = acc
-	ts.origins.SetAddress(addr, vw)
+	ts.origins.accounts = append(ts.origins.accounts, originAccount{addr, acc})
 }
 
 // PublishOrigins publishes this tx's collected committed-base origins into the versionMap's
 // lock-free origin layer (write-once), so later reads resolve the pre-block base without taking
 // an account's e.mu. The origin is immutable pre-block state, so it lives outside the OCC cells.
 func (ts *TransactionState) PublishOrigins() {
-	ws := &ts.origins
-	for addr, vw := range ws.address {
-		ts.blockState.StoreOriginAccount(addr, vw.Val)
+	for _, o := range slices.Backward(ts.origins.accounts) {
+		ts.blockState.StoreOriginAccount(o.addr, o.acc)
 	}
-	for addr, inner := range ws.storage {
-		for key, vw := range inner {
-			ts.blockState.StoreOriginStorage(addr, key, vw.Val)
+	for _, o := range slices.Backward(ts.origins.slots) {
+		ts.blockState.StoreOriginStorage(o.addr, o.key, o.val)
+	}
+	ts.origins.reset()
+}
+
+type originAccount struct {
+	addr accounts.Address
+	acc  *accounts.Account
+}
+
+type originSlot struct {
+	originStorageKey
+	val uint256.Int
+}
+
+// originSet may hold one cell twice. Publishing is write-once, so PublishOrigins
+// walks it newest first and the last record of a cell wins.
+type originSet struct {
+	accounts []originAccount
+	slots    []originSlot
+	index    map[originStorageKey]struct{} // slots' keys, built on the first hasSlot
+}
+
+func (o *originSet) hasSlot(addr accounts.Address, key accounts.StorageKey) bool {
+	if o.index == nil {
+		o.index = make(map[originStorageKey]struct{}, len(o.slots))
+		for _, s := range o.slots {
+			o.index[s.originStorageKey] = struct{}{}
 		}
 	}
-	ws.ReleaseAndReset()
+	_, ok := o.index[originStorageKey{addr, key}]
+	return ok
+}
+
+func (o *originSet) reset() {
+	clear(o.accounts)
+	clear(o.slots)
+	o.accounts = o.accounts[:0]
+	o.slots = o.slots[:0]
+	o.index = nil
+	if cap(o.accounts) > maxPooledEntries {
+		o.accounts = nil
+	}
+	if cap(o.slots) > maxPooledEntries {
+		o.slots = nil
+	}
 }

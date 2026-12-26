@@ -740,7 +740,7 @@ func TestFeeHistoryResolvesSafeAndFinalizedBlocks(t *testing.T) {
 			require.NotPanics(t, func() {
 				oldest, reward, baseFee, gasUsedRatio, _, _, err := oracle.FeeHistory(t.Context(), 4, tc.newestBlock, []float64{25})
 				require.NoError(t, err)
-				require.Equal(t, tc.wantOldest, oldest.Uint64())
+				require.Equal(t, tc.wantOldest, oldest)
 				require.Len(t, reward, 4)
 				require.Len(t, baseFee, 5)
 				require.Len(t, gasUsedRatio, 4)
