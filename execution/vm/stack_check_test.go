@@ -462,11 +462,20 @@ func TestRunMatchesRunTraced(t *testing.T) {
 			programs["over"+op.String()] = prog(pushes(stackLimit), op)
 		}
 	}
-	for _, op := range []OpCode{NOT, CALLDATASIZE, DUP9, DUP16} {
-		run := bytes.Repeat([]byte{byte(op)}, 4)
+	// Runs of one op, long enough to underflow or overflow the stack in the middle of the run.
+	for op := range fastPathOps {
+		if op == JUMP || op == JUMPI {
+			continue
+		}
+		step := append([]byte{byte(op)}, make([]byte, max(0, int(op)-int(PUSH0)))...)
+		if !op.IsPushWithImmediateArgs() {
+			step = step[:1]
+		}
+		run := bytes.Repeat(step, 20)
 		programs["run"+op.String()] = prog(pushes(16), run)
 		programs["runOver"+op.String()] = prog(pushes(stackLimit-2), run)
 	}
+	programs["runJUMPI"] = prog(pushes(16), bytes.Repeat([]byte{byte(JUMPI)}, 10))
 	rng := rand.New(rand.NewPCG(1, 2))
 	// The generic MOD sees whether the fast path stored gasLeft back.
 	alphabet := append(slices.Sorted(maps.Keys(fastPathOps)), MOD)

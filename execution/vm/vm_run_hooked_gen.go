@@ -112,7 +112,7 @@ run:
 			sLen := stack.len()
 			switch op {
 			case PUSH1:
-				if sLen < stackLimit && gasLeft >= GasFastestStep {
+				for sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					codeLen := uint64(len(callContext.Contract.Code))
 					pc++
@@ -122,10 +122,14 @@ run:
 						stack.pushRef().Clear()
 					}
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case PUSH2:
-				if sLen < stackLimit && gasLeft >= GasFastestStep {
+				for sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					codeLen := uint64(len(callContext.Contract.Code))
 					integer := stack.pushRef()
@@ -139,21 +143,33 @@ run:
 					}
 					pc += 2
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case ADD:
-				if sLen >= 2 && gasLeft >= GasFastestStep {
+				for sLen >= 2 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					x, y := stack.pop1Peek1()
 					y.Add(x, y)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case POP:
-				if sLen >= 1 && gasLeft >= GasQuickStep {
+				for sLen >= 1 && gasLeft >= GasQuickStep {
 					gasLeft -= GasQuickStep
 					stack.drop()
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case JUMPDEST:
@@ -191,7 +207,7 @@ run:
 					continue run
 				}
 			case JUMPI:
-				if sLen >= 2 && gasLeft >= GasSlowStep {
+				for sLen >= 2 && gasLeft >= GasSlowStep {
 					gasLeft -= GasSlowStep
 					if evm.Cancelled() {
 						res, err = nil, errStopToken
@@ -200,6 +216,10 @@ run:
 					pos, cond := stack.pop2()
 					if cond.IsZero() {
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 					valid := callContext.Contract.analysedJumpdest(pos)
@@ -219,35 +239,47 @@ run:
 					continue run
 				}
 			case SUB:
-				if sLen >= 2 && gasLeft >= GasFastestStep {
+				for sLen >= 2 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					x, y := stack.pop1Peek1()
 					y.Sub(x, y)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case MUL:
-				if sLen >= 2 && gasLeft >= GasFastStep {
+				for sLen >= 2 && gasLeft >= GasFastStep {
 					gasLeft -= GasFastStep
 					x, y := stack.pop1Peek1()
 					callContext.gas, callContext.savedPC = gasLeft, pc
 					y.Mul(x, y)
 					gasLeft, pc = callContext.gas, callContext.savedPC
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case DIV:
-				if sLen >= 2 && gasLeft >= GasFastStep {
+				for sLen >= 2 && gasLeft >= GasFastStep {
 					gasLeft -= GasFastStep
 					x, y := stack.pop1Peek1()
 					callContext.gas, callContext.savedPC = gasLeft, pc
 					y.Div(x, y)
 					gasLeft, pc = callContext.gas, callContext.savedPC
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case LT:
-				if sLen >= 2 && gasLeft >= GasFastestStep {
+				for sLen >= 2 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					x, y := stack.pop1Peek1()
 					if x.Lt(y) {
@@ -256,10 +288,14 @@ run:
 						y.Clear()
 					}
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case GT:
-				if sLen >= 2 && gasLeft >= GasFastestStep {
+				for sLen >= 2 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					x, y := stack.pop1Peek1()
 					if x.Gt(y) {
@@ -268,10 +304,14 @@ run:
 						y.Clear()
 					}
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case EQ:
-				if sLen >= 2 && gasLeft >= GasFastestStep {
+				for sLen >= 2 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					x, y := stack.pop1Peek1()
 					if x.Eq(y) {
@@ -280,18 +320,26 @@ run:
 						y.Clear()
 					}
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case AND:
-				if sLen >= 2 && gasLeft >= GasFastestStep {
+				for sLen >= 2 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					x, y := stack.pop1Peek1()
 					y.And(x, y)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case ISZERO:
-				if sLen >= 1 && gasLeft >= GasFastestStep {
+				for sLen >= 1 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					x := stack.peek()
 					if x.IsZero() {
@@ -300,22 +348,34 @@ run:
 						x.Clear()
 					}
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case CALLVALUE:
-				if sLen < stackLimit && gasLeft >= GasQuickStep {
+				for sLen < stackLimit && gasLeft >= GasQuickStep {
 					gasLeft -= GasQuickStep
 					stack.push(callContext.Contract.value)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case MLOAD:
-				if sLen >= 1 && callContext.Memory.allocated32(stack.peek()) && gasLeft >= GasFastestStep {
+				for sLen >= 1 && callContext.Memory.allocated32(stack.peek()) && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					v := stack.peek()
 					offset := v.Uint64()
 					v.SetBytes32(callContext.Memory.GetPtr(offset, 32))
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 				if sLen >= 1 && gasLeft >= GasFastestStep {
@@ -332,11 +392,15 @@ run:
 					}
 				}
 			case MSTORE:
-				if sLen >= 2 && callContext.Memory.allocated32(stack.peek()) && gasLeft >= GasFastestStep {
+				for sLen >= 2 && callContext.Memory.allocated32(stack.peek()) && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					mStart, val := stack.pop2()
 					callContext.Memory.Set32(mStart.Uint64(), val)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 				if sLen >= 2 && gasLeft >= GasFastestStep {
@@ -352,24 +416,32 @@ run:
 					}
 				}
 			case PUSH0:
-				if jt[PUSH0].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+				for jt[PUSH0].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 					gasLeft -= GasQuickStep
 					stack.pushRef().Clear()
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case MCOPY:
-				if sLen >= 3 && jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
+				for sLen >= 3 && jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 					gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 					dst, src, length := stack.pop3()
 					callContext.gas, callContext.savedPC = gasLeft, pc
 					callContext.Memory.Copy(dst.Uint64(), src.Uint64(), length.Uint64())
 					gasLeft, pc = callContext.gas, callContext.savedPC
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case PUSH3, PUSH4, PUSH5, PUSH6, PUSH7, PUSH8, PUSH9, PUSH10, PUSH11, PUSH12, PUSH13, PUSH14, PUSH15, PUSH16, PUSH17, PUSH18, PUSH19, PUSH20, PUSH21, PUSH22, PUSH23, PUSH24, PUSH25, PUSH26, PUSH27, PUSH28, PUSH29, PUSH30, PUSH31, PUSH32:
-				if sLen < stackLimit && gasLeft >= GasFastestStep {
+				for sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					code := callContext.Contract.Code
 					if end := pc + 1 + uint64(op-PUSH0); end <= uint64(len(code)) {
@@ -379,11 +451,19 @@ run:
 							gasLeft, pc = callContext.gas, callContext.savedPC
 							pc = pc + uint64(op-PUSH0)
 							pc++
+							if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+								sLen = stack.len()
+								continue
+							}
 							continue run
 						}
 						setBytes32Masked(stack.pushRef(), (*[32]byte)(code[end-32:end]), &pushMasks[uint64(op-PUSH0)])
 						pc = pc + uint64(op-PUSH0)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 					codeLen := len(callContext.Contract.Code)
@@ -404,76 +484,116 @@ run:
 
 					pc += uint64(op - PUSH0)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case DUP1:
-				if sLen >= 1 && sLen < stackLimit && gasLeft >= GasFastestStep {
+				for sLen >= 1 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					stack.dup(0)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case DUP2:
-				if sLen >= 2 && sLen < stackLimit && gasLeft >= GasFastestStep {
+				for sLen >= 2 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					stack.dup(1)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case DUP3:
-				if sLen >= 3 && sLen < stackLimit && gasLeft >= GasFastestStep {
+				for sLen >= 3 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					stack.dup(2)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case DUP4:
-				if sLen >= 4 && sLen < stackLimit && gasLeft >= GasFastestStep {
+				for sLen >= 4 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					stack.dup(3)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case DUP5:
-				if sLen >= 5 && sLen < stackLimit && gasLeft >= GasFastestStep {
+				for sLen >= 5 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					stack.dup(4)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case DUP6:
-				if sLen >= 6 && sLen < stackLimit && gasLeft >= GasFastestStep {
+				for sLen >= 6 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					stack.dup(5)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case DUP7:
-				if sLen >= 7 && sLen < stackLimit && gasLeft >= GasFastestStep {
+				for sLen >= 7 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					stack.dup(6)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case DUP8:
-				if sLen >= 8 && sLen < stackLimit && gasLeft >= GasFastestStep {
+				for sLen >= 8 && sLen < stackLimit && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					stack.dup(7)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case SWAP1, SWAP2, SWAP3, SWAP4, SWAP5, SWAP6, SWAP7, SWAP8, SWAP9, SWAP10, SWAP11, SWAP12, SWAP13, SWAP14, SWAP15, SWAP16:
-				if sLen >= int(op-SWAP1)+2 && gasLeft >= GasFastestStep {
+				for sLen >= int(op-SWAP1)+2 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
 					stack.swap(int(op-SWAP1) + 1)
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			}
 			if isColdOp[op] {
 				switch op {
 				case SIGNEXTEND:
-					if sLen >= 2 && gasLeft >= GasFastStep {
+					for sLen >= 2 && gasLeft >= GasFastStep {
 						gasLeft -= GasFastStep
 						back, x := stack.pop1Peek1()
 
@@ -493,10 +613,14 @@ run:
 							}
 						}
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case SLT:
-					if sLen >= 2 && gasLeft >= GasFastestStep {
+					for sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						x, y := stack.pop1Peek1()
 						callContext.gas, callContext.savedPC = gasLeft, pc
@@ -507,10 +631,14 @@ run:
 						}
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case SGT:
-					if sLen >= 2 && gasLeft >= GasFastestStep {
+					for sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						x, y := stack.pop1Peek1()
 						callContext.gas, callContext.savedPC = gasLeft, pc
@@ -521,22 +649,34 @@ run:
 						}
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case OR:
-					if sLen >= 2 && gasLeft >= GasFastestStep {
+					for sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						x, y := stack.pop1Peek1()
 						y.Or(x, y)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case XOR:
-					if sLen >= 2 && gasLeft >= GasFastestStep {
+					for sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						x, y := stack.pop1Peek1()
 						y.Xor(x, y)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case NOT:
@@ -552,17 +692,21 @@ run:
 						continue run
 					}
 				case BYTE:
-					if sLen >= 2 && gasLeft >= GasFastestStep {
+					for sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						th, val := stack.pop1Peek1()
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						val.Byte(th)
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case SHL:
-					if jt[SHL].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
+					for jt[SHL].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						shift, value := stack.pop1Peek1()
 						switch {
@@ -581,10 +725,14 @@ run:
 							value.Clear()
 						}
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case SHR:
-					if jt[SHR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
+					for jt[SHR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						shift, value := stack.pop1Peek1()
 						switch {
@@ -603,10 +751,14 @@ run:
 							value.Clear()
 						}
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case SAR:
-					if jt[SAR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
+					for jt[SAR].constantGas != 0 && sLen >= 2 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						shift, value := stack.pop1Peek1()
 						if shift.GtUint64(255) {
@@ -617,6 +769,10 @@ run:
 								value.SetAllOne()
 							}
 							pc++
+							if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+								sLen = stack.len()
+								continue
+							}
 							continue run
 						}
 						n := uint(shift.Uint64())
@@ -624,33 +780,49 @@ run:
 						value.SRsh(value, n)
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case ADDRESS:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordSelf, callContext.Contract.Address()))
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case ORIGIN:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordOrigin, evm.Origin))
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case CALLER:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordCaller, callContext.Contract.Caller()))
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case CALLDATASIZE:
@@ -665,79 +837,119 @@ run:
 						continue run
 					}
 				case CALLDATALOAD:
-					if sLen >= 1 && gasLeft >= GasFastestStep {
+					for sLen >= 1 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						x := stack.peek()
 						offset, overflow := x.Uint64WithOverflow()
 						if overflow {
 							x.Clear()
 							pc++
+							if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+								sLen = stack.len()
+								continue
+							}
 							continue run
 						}
 
 						if end := offset + 32; end >= offset && end <= uint64(len(callContext.input)) {
 							x.SetBytes32(callContext.input[offset:end])
 							pc++
+							if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+								sLen = stack.len()
+								continue
+							}
 							continue run
 						}
 
 						if offset >= uint64(len(callContext.input)) {
 							x.Clear()
 							pc++
+							if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+								sLen = stack.len()
+								continue
+							}
 							continue run
 						}
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						x.SetBytes(getData(callContext.input, offset, 32))
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case CODESIZE:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(uint64(len(callContext.Contract.Code)))
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case GASPRICE:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.push(evm.GasPrice)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case RETURNDATASIZE:
-					if jt[RETURNDATASIZE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+					for jt[RETURNDATASIZE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(uint64(len(evm.returnData)))
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case COINBASE:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordCoinbase, evm.Context.Coinbase))
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case TIMESTAMP:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(evm.Context.Time)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case NUMBER:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(evm.Context.BlockNumber)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case DIFFICULTY:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						if evm.Context.PrevRanDao != nil {
 
@@ -746,10 +958,14 @@ run:
 							*stack.pushRef() = evm.Context.Difficulty
 						}
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case GASLIMIT:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						if evm.Context.MaxGasLimit {
 							stack.pushRef().SetAllOne()
@@ -757,70 +973,106 @@ run:
 							stack.pushRef().SetUint64(evm.Context.GasLimit)
 						}
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case CHAINID:
-					if jt[CHAINID].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+					for jt[CHAINID].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						chainId := evm.ChainRules().ChainID
 						stack.pushRef().Set(chainId)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case BASEFEE:
-					if jt[BASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+					for jt[BASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						baseFee := evm.Context.BaseFee
 						stack.push(baseFee)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case BLOBBASEFEE:
-					if jt[BLOBBASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+					for jt[BLOBBASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						blobBaseFee := evm.Context.BlobBaseFee
 						stack.push(blobBaseFee)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case SLOTNUM:
-					if jt[SLOTNUM].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
+					for jt[SLOTNUM].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(evm.Context.SlotNumber)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case PC:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(pc)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case MSIZE:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(uint64(callContext.Memory.Len()))
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case MSTORE8:
-					if sLen >= 2 && stack.peek().LtUint64(uint64(len(callContext.Memory.store))) && gasLeft >= GasFastestStep {
+					for sLen >= 2 && stack.peek().LtUint64(uint64(len(callContext.Memory.store))) && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						off, val := stack.pop2Uint64()
 						callContext.Memory.store[off] = byte(val)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case GAS:
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					for sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(gasLeft)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case CALLDATACOPY:
-					if sLen >= 3 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
+					for sLen >= 3 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 						gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 						memOffset, dataOffset, length := stack.pop3()
 						dataOffset64, overflow := dataOffset.Uint64WithOverflow()
@@ -834,10 +1086,14 @@ run:
 						callContext.Memory.SetFromData(memOffset64, length64, dataOffset64, callContext.input)
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case CODECOPY:
-					if sLen >= 3 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
+					for sLen >= 3 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 						gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 						memOffset, codeOffset, length := stack.pop3()
 						uint64CodeOffset, overflow := codeOffset.Uint64WithOverflow()
@@ -848,10 +1104,14 @@ run:
 						callContext.Memory.SetFromData(memOffset.Uint64(), length.Uint64(), uint64CodeOffset, callContext.Contract.Code)
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case RETURNDATACOPY:
-					if sLen >= 3 && jt[RETURNDATACOPY].memorySize != nil && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
+					for sLen >= 3 && jt[RETURNDATACOPY].memorySize != nil && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 						gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 						memOffset, dataOffset, length := stack.pop3()
 
@@ -877,18 +1137,26 @@ run:
 						callContext.Memory.Set(memOffset.Uint64(), length.Uint64(), evm.returnData[offset64:end64])
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case KECCAK256:
-					if sLen >= 2 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(1)) && gasLeft >= params.Keccak256Gas+params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64()) {
+					for sLen >= 2 && callContext.Memory.allocatedWrite(stack.peek(), stack.back(1)) && gasLeft >= params.Keccak256Gas+params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64()) {
 						gasLeft -= params.Keccak256Gas + params.Keccak256WordGas*ToWordSize(stack.back(1).Uint64())
 						offset, size := stack.pop1Peek1()
 						keccakWord(size, callContext.Memory.GetPtr(offset.Uint64(), size.Uint64()))
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case BLOBHASH:
-					if jt[BLOBHASH].constantGas != 0 && sLen >= 1 && gasLeft >= GasFastestStep {
+					for jt[BLOBHASH].constantGas != 0 && sLen >= 1 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						idx := stack.peek()
 						if idx.LtUint64(uint64(len(evm.BlobHashes))) {
@@ -898,19 +1166,27 @@ run:
 							idx.Clear()
 						}
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case CLZ:
-					if jt[CLZ].constantGas != 0 && sLen >= 1 && gasLeft >= GasFastStep {
+					for jt[CLZ].constantGas != 0 && sLen >= 1 && gasLeft >= GasFastStep {
 						gasLeft -= GasFastStep
 						x := stack.peek()
 
 						x.SetUint64(256 - uint64(x.BitLen()))
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case DUPN:
-					if jt[DUPN].constantGas != 0 && sLen < stackLimit && gasLeft >= GasFastestStep {
+					for jt[DUPN].constantGas != 0 && sLen < stackLimit && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						code := callContext.Contract.Code
 						pc++
@@ -933,10 +1209,14 @@ run:
 
 						stack.dup(n - 1)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case SWAPN:
-					if jt[SWAPN].constantGas != 0 && gasLeft >= GasFastestStep {
+					for jt[SWAPN].constantGas != 0 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						code := callContext.Contract.Code
 						pc++
@@ -959,10 +1239,14 @@ run:
 
 						stack.swap(n)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case EXCHANGE:
-					if jt[EXCHANGE].constantGas != 0 && gasLeft >= GasFastestStep {
+					for jt[EXCHANGE].constantGas != 0 && gasLeft >= GasFastestStep {
 						gasLeft -= GasFastestStep
 						code := callContext.Contract.Code
 						pc++
@@ -986,6 +1270,10 @@ run:
 
 						stack.exchange(n, m)
 						pc++
+						if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+							sLen = stack.len()
+							continue
+						}
 						continue run
 					}
 				case DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:

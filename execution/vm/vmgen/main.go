@@ -60,7 +60,6 @@ type fastOp struct {
 	fork       bool   // the op is not in every fork, so the case checks that jt has it
 	index      string // for a DUP or SWAP that shares its case with its neighbours: the op's distance from DUP1 or SWAP1
 	minStack   string // the stack height such a shared case needs, in terms of index
-	repeat     bool   // a run of the same op stays in the case, without a dispatch per op
 }
 
 func fastOps() []fastOp {
@@ -123,7 +122,7 @@ func coldOps() []fastOp {
 		alu("SGT", "opSgt", 2),
 		alu("OR", "opOr", 2),
 		alu("XOR", "opXor", 2),
-		{name: "NOT", execute: "opNot", gas: "GasFastestStep", pop: 1, push: 1, repeat: true},
+		{name: "NOT", execute: "opNot", gas: "GasFastestStep", pop: 1, push: 1},
 		alu("BYTE", "opByte", 2),
 		forked(alu("SHL", "opSHL", 2)),
 		forked(alu("SHR", "opSHR", 2)),
@@ -131,7 +130,7 @@ func coldOps() []fastOp {
 		op("ADDRESS", "opAddress"),
 		op("ORIGIN", "opOrigin"),
 		op("CALLER", "opCaller"),
-		{name: "CALLDATASIZE", execute: "opCallDataSize", gas: "GasQuickStep", push: 1, repeat: true},
+		{name: "CALLDATASIZE", execute: "opCallDataSize", gas: "GasQuickStep", push: 1},
 		alu("CALLDATALOAD", "opCallDataLoad", 1),
 		op("CODESIZE", "opCodeSize"),
 		op("GASPRICE", "opGasprice"),
@@ -161,7 +160,7 @@ func coldOps() []fastOp {
 		forked(fastOp{name: "EXCHANGE", execute: "opExchange", gas: "GasFastestStep"}),
 	}
 	for n := 9; n <= 16; n++ {
-		ops = append(ops, fastOp{name: fmt.Sprintf("DUP%d", n), gas: "GasFastestStep", pop: n, push: n + 1, index: "int(op-DUP1)", minStack: "int(op-DUP1)+1", repeat: true})
+		ops = append(ops, fastOp{name: fmt.Sprintf("DUP%d", n), gas: "GasFastestStep", pop: n, push: n + 1, index: "int(op-DUP1)", minStack: "int(op-DUP1)+1"})
 	}
 	return ops
 }
@@ -456,10 +455,13 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 		cond = append(cond, "gasLeft >= "+gas)
 		body := inlineBody(srcs, *o)
 		code := fmt.Sprintf("if %s {\ngasLeft -= %s\n%s\n}\n", strings.Join(cond, " && "), gas, body)
-		if o.repeat {
+		if strings.Contains(body, "pc++\ncontinue run") {
+			if strings.Contains(body, "for ") {
+				log.Fatalf("%s: a loop in the body would take the run loop's continue", o.name)
+			}
 			// The loop re-checks stack and gas per op; a failed check falls through to the generic path at that op.
-			body = strings.ReplaceAll(body, "pc++\ncontinue run", "pc++\nif pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {\nsLen = stack.len()\ncontinue\n}\ncontinue run")
-			code = fmt.Sprintf("for %s {\ngasLeft -= %s\n%s\n}\n", strings.Join(cond, " && "), gas, body)
+			loopBody := strings.ReplaceAll(body, "pc++\ncontinue run", "pc++\nif pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {\nsLen = stack.len()\ncontinue\n}\ncontinue run")
+			code = fmt.Sprintf("for %s {\ngasLeft -= %s\n%s\n}\n", strings.Join(cond, " && "), gas, loopBody)
 		}
 		if o.grow != "" {
 			// The grow call is out of line: gasLeft and pc go through callContext around it, as saveAroundCalls does.
