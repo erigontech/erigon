@@ -144,6 +144,9 @@ var _ = traced.Lookup_two_namespaces_do_not_share_a_document
 var _ = traced.Lookup_types_of_one_namespace_share_a_document
 var _ = traced.Lookup_unreachability_never_answers_absent
 var _ = traced.Lookup_writing_stops_before_the_files_go
+var _ = traced.Reclamation_Reclaim
+var _ = traced.Reclamation_a_sound_policy_leaves_the_read_listing_alone
+var _ = traced.Reclamation_soundFor
 var _ = traced.Retention_a_consumer_fetches_nothing_below_its_frontier
 var _ = traced.Retention_an_offer_does_not_widen_read_retention
 var _ = traced.Retention_fetchable
@@ -202,6 +205,9 @@ var _ = resolveUnwindAction
 
 // Lookup.StorageHalf, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not
 var _ = stateHistoryResidency
+
+// Reclamation.Reclaim, Reclamation.a_sound_policy_leaves_the_read_listing_alone, Reclamation.soundFor
+var _ = sweepIncompleteBlockTriples
 
 // Coordinates.presence_does_not_bound_a_range, Lookup.Near, Lookup.Obtainable, Lookup.a_constant_refusal_denies_an_offered_coordinate, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.obtainability_is_what_acquisition_answers, Lookup.obtainableFromOffer, Lookup.obtainableNever, Lookup.refusing_everything_requires_an_empty_offer, Lookup.the_first_record_is_not_the_coverage_start
 var _ = unwindConditions

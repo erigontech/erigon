@@ -345,7 +345,8 @@ inside one. Where the modules stand against that today:
 | `Residency` | `db/downloader` | aligned |
 | `Retention` | `db/state` **+ `execution/stagedsync`** | crosses two |
 | `Quorum` | `db/snapshotsync` **+ `db/downloader` + `node/components/manifest_exchange`** | crosses three |
-| `Roster`, `Reclamation` | — | no code yet |
+| `Roster` | — | no code yet |
+| `Reclamation` | `node/components/storage` | aligned |
 | `Coordinates` | `db/state` **+ `db/kv`** | crosses two |
 
 The two misalignments are work, not notes. `Retention` claims
@@ -686,6 +687,29 @@ range can be read from is retention's question; refusing it is execution's, and
 execution has no formal spec. `spec/METADATA.md` carries it as a requirement
 instead — the retention form of an invariant Erigon already holds, that there is
 no unwind beyond the data in the snapshots.
+
+## Archival.Reclamation
+
+| Rule | Design | Go | Production entry | Level |
+|---|---|---|---|---|
+| `Reclamation.Reclaim`, `Reclamation.soundFor`, `Reclamation.a_sound_policy_leaves_the_read_listing_alone` | `RETENTION.md` § Reclamation is node-local | `node/components/storage/block_triple_sweep.go` `sweepIncompleteBlockTriples` | `Provider.Initialize` ← storage component at bootstrap | **partial** |
+
+The boot sweep was the fourth implementation of what a node keeps, and the one
+nobody counted, because it reads as build integrity rather than retention: a
+block `.seg` range missing a member looked like a retire that aborted
+mid-build. The block horizon prunes bodies and transactions and never headers,
+so on a pruning node the ranges below it hold headers alone by design, and
+removing them gave back exactly what reading needs.
+
+`soundFor` is claimed at the coarse grain the bootstrap can answer: the sweep
+reclaims nothing from a range that still has its headers. The rule's own form
+is a span against the read frontier, which needs the block horizon, which needs
+a chain tip the sweep has no source for before sync. Whether that is reached by
+giving bootstrap a tip or by moving the sweep above it is open; until then the
+claim holds in one direction only, which is why the level is partial.
+
+`reclaiming_one_span_leaves_another_alone`, the withdraw/release ordering rules
+and the whole `Roster` module stay unclaimed.
 
 ## Archival.Residency
 

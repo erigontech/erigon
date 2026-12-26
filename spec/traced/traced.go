@@ -2964,6 +2964,28 @@ var UcanCommandCovers = Translation{
 	},
 }
 
+// StorageSweepIncompleteBlockTriples is the recorded translation of 3 rules
+// into node/components/storage/block_triple_sweep.go,
+// sweepIncompleteBlockTriples.
+//
+// Rules carried:
+//   - Reclamation.Reclaim, in spec/lean/Archival/Reclamation.lean
+//   - Reclamation.a_sound_policy_leaves_the_read_listing_alone, in spec/lean/Archival/Reclamation.lean
+//   - Reclamation.soundFor, in spec/lean/Archival/Reclamation.lean
+//
+// Code hash 11668e7e04d183cb; a test runs it.
+var StorageSweepIncompleteBlockTriples = Translation{
+	File:     "node/components/storage/block_triple_sweep.go",
+	Decl:     "sweepIncompleteBlockTriples",
+	Hash:     "11668e7e04d183cb",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Reclamation_Reclaim,
+		Reclamation_a_sound_policy_leaves_the_read_listing_alone,
+		Reclamation_soundFor,
+	},
+}
+
 // StorageConsumerRetention is the recorded translation of 4 rules into
 // node/components/storage/consumer_retention.go, consumerRetention.
 //

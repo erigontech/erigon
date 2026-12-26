@@ -40,9 +40,12 @@ var blockTripleKinds = []string{"headers", "bodies", "transactions"}
 // sidecars (.idx / .idx.torrent / .seg.idx). Returns the removed
 // primary names.
 //
+// prunesBlocks narrows this to ranges with no headers member: a node whose
+// policy prunes blocks holds headers below its body horizon by design.
+//
 // Safe to call before Inventory is populated — operates on files only.
 // Called from Provider bootstrap alongside probeBootstrapDomainFiles.
-func sweepIncompleteBlockTriples(snapDir string, logger log.Logger) []string {
+func sweepIncompleteBlockTriples(snapDir string, prunesBlocks bool, logger log.Logger) []string {
 	if snapDir == "" {
 		return nil
 	}
@@ -83,6 +86,12 @@ func sweepIncompleteBlockTriples(snapDir string, logger log.Logger) []string {
 	var removed []string
 	for _, g := range groups {
 		if len(g.members) == len(blockTripleKinds) {
+			continue
+		}
+		// The block horizon prunes bodies and transactions but never headers, so
+		// on a pruning node a range holding headers alone is a retention state,
+		// not an aborted build. Reclaiming it takes what reading needs.
+		if _, hasHeaders := g.members["headers"]; hasHeaders && prunesBlocks {
 			continue
 		}
 		for _, name := range g.members {

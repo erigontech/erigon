@@ -68,7 +68,7 @@ func TestSweepIncompleteBlockTriples(t *testing.T) {
 		"v2.0-accounts.256-288.kv.torrent",
 	)
 
-	removed := sweepIncompleteBlockTriples(dir, nil)
+	removed := sweepIncompleteBlockTriples(dir, false, nil)
 
 	// A survives.
 	require.FileExists(t, filepath.Join(dir, "v1.1-000000-001000-headers.seg"))
@@ -112,13 +112,66 @@ func TestSweepIncompleteBlockTriples(t *testing.T) {
 // files is a safe no-op.
 func TestSweepIncompleteBlockTriples_EmptyDir(t *testing.T) {
 	t.Parallel()
-	require.Nil(t, sweepIncompleteBlockTriples(t.TempDir(), nil))
+	require.Nil(t, sweepIncompleteBlockTriples(t.TempDir(), false, nil))
 }
 
 // TestSweepIncompleteBlockTriples_UnreadableDir — a missing snapDir
 // returns nil rather than panicking.
 func TestSweepIncompleteBlockTriples_UnreadableDir(t *testing.T) {
 	t.Parallel()
-	require.Nil(t, sweepIncompleteBlockTriples("/nonexistent/path/that/does/not/exist", nil))
-	require.Nil(t, sweepIncompleteBlockTriples("", nil))
+	require.Nil(t, sweepIncompleteBlockTriples("/nonexistent/path/that/does/not/exist", false, nil))
+	require.Nil(t, sweepIncompleteBlockTriples("", false, nil))
+}
+
+// TestSweepIncompleteBlockTriples_PrunedNodeKeepsHeadersOnlyRanges pins
+// Archival/Reclamation.a_sound_policy_leaves_the_read_listing_alone for the
+// boot sweep: headers are never prunable by the block horizon, so under a
+// block-pruning policy a range holding headers without bodies/transactions is
+// the intended steady state, not an aborted build.
+func TestSweepIncompleteBlockTriples_PrunedNodeKeepsHeadersOnlyRanges(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	touch := func(names ...string) {
+		for _, n := range names {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, n), []byte("stub"), 0o600))
+		}
+	}
+
+	// Below the body horizon: headers retained, bodies and transactions dropped.
+	headersOnly := []string{
+		"v1.1-003700-003800-headers.seg",
+		"v1.1-003800-003900-headers.seg",
+		"v1.1-003900-004000-headers.seg",
+		"v1.1-004000-004100-headers.seg",
+	}
+	touch(headersOnly...)
+	touch(
+		"v1.1-003700-003800-headers.idx",
+		"v1.1-003700-003800-headers.seg.torrent",
+	)
+	// Above the horizon: a complete triple.
+	touch(
+		"v1.1-004100-004200-headers.seg",
+		"v1.1-004100-004200-bodies.seg",
+		"v1.1-004100-004200-transactions.seg",
+	)
+	// A range whose headers are gone cannot be a retention state, because the
+	// horizon never drops headers — it is a broken build and must still go.
+	touch("v1.1-004200-004300-bodies.seg")
+
+	removed := sweepIncompleteBlockTriples(dir, true, nil)
+
+	for _, n := range headersOnly {
+		require.FileExists(t, filepath.Join(dir, n),
+			"a pruned node reads from its headers: the sweep must not reclaim %s", n)
+	}
+	require.FileExists(t, filepath.Join(dir, "v1.1-003700-003800-headers.idx"))
+	require.FileExists(t, filepath.Join(dir, "v1.1-003700-003800-headers.seg.torrent"))
+	require.FileExists(t, filepath.Join(dir, "v1.1-004100-004200-headers.seg"))
+
+	_, err := os.Stat(filepath.Join(dir, "v1.1-004200-004300-bodies.seg"))
+	require.True(t, os.IsNotExist(err), "a range missing its headers is still broken")
+
+	require.ElementsMatch(t, []string{"v1.1-004200-004300-bodies.seg"}, removed)
 }
