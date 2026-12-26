@@ -100,22 +100,7 @@ run:
 					continue run
 				}
 			case PUSH2:
-				if sLen < stackLimit && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					codeLen := uint64(len(callContext.Contract.Code))
-					integer := stack.pushRef()
-					switch {
-					case pc+2 < codeLen:
-						integer.SetBytes2(callContext.Contract.Code[pc+1 : pc+3])
-					case pc+1 < codeLen:
-						integer.SetUint64(uint64(callContext.Contract.Code[pc+1]) << 8)
-					default:
-						integer.Clear()
-					}
-					pc += 2
-					pc++
-					continue run
-				}
+				goto fusePUSH2
 			case ADD:
 				if sLen >= 2 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
@@ -125,10 +110,14 @@ run:
 					continue run
 				}
 			case POP:
-				if sLen >= 1 && gasLeft >= GasQuickStep {
+				for sLen >= 1 && gasLeft >= GasQuickStep {
 					gasLeft -= GasQuickStep
 					stack.drop()
 					pc++
+					if pc < uint64(len(contract.Code)) && OpCode(contract.Code[pc]) == op {
+						sLen = stack.len()
+						continue
+					}
 					continue run
 				}
 			case JUMPDEST:
@@ -166,33 +155,7 @@ run:
 					continue run
 				}
 			case JUMPI:
-				if sLen >= 2 && gasLeft >= GasSlowStep {
-					gasLeft -= GasSlowStep
-					if evm.Cancelled() {
-						res, err = nil, errStopToken
-						break run
-					}
-					pos, cond := stack.pop2()
-					if cond.IsZero() {
-						pc++
-						continue run
-					}
-					valid := callContext.Contract.analysedJumpdest(pos)
-					if !valid {
-						callContext.gas, callContext.savedPC = gasLeft, pc
-						valid = callContext.Contract.validJumpdest(pos)
-						gasLeft, pc = callContext.gas, callContext.savedPC
-					}
-					if !valid {
-						res, err = nil, ErrInvalidJump
-						break run
-					}
-					pc = pos.Uint64() - 1
-					skip := min(gasLeft, params.JumpdestGas) / params.JumpdestGas
-					gasLeft -= skip * params.JumpdestGas
-					pc += skip + 1
-					continue run
-				}
+				goto fuseJUMPI
 			case SUB:
 				if sLen >= 2 && gasLeft >= GasFastestStep {
 					gasLeft -= GasFastestStep
@@ -231,7 +194,7 @@ run:
 						y.Clear()
 					}
 					pc++
-					continue run
+					goto nextPUSH2ISZERO
 				}
 			case GT:
 				if sLen >= 2 && gasLeft >= GasFastestStep {
@@ -243,7 +206,7 @@ run:
 						y.Clear()
 					}
 					pc++
-					continue run
+					goto nextPUSH2ISZERO
 				}
 			case EQ:
 				if sLen >= 2 && gasLeft >= GasFastestStep {
@@ -255,7 +218,7 @@ run:
 						y.Clear()
 					}
 					pc++
-					continue run
+					goto nextPUSH2ISZERO
 				}
 			case AND:
 				if sLen >= 2 && gasLeft >= GasFastestStep {
@@ -266,17 +229,7 @@ run:
 					continue run
 				}
 			case ISZERO:
-				if sLen >= 1 && gasLeft >= GasFastestStep {
-					gasLeft -= GasFastestStep
-					x := stack.peek()
-					if x.IsZero() {
-						x.SetOne()
-					} else {
-						x.Clear()
-					}
-					pc++
-					continue run
-				}
+				goto fuseISZERO
 			case CALLVALUE:
 				if sLen < stackLimit && gasLeft >= GasQuickStep {
 					gasLeft -= GasQuickStep
@@ -482,7 +435,7 @@ run:
 						}
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
-						continue run
+						goto nextPUSH2ISZERO
 					}
 				case SGT:
 					if sLen >= 2 && gasLeft >= GasFastestStep {
@@ -496,7 +449,7 @@ run:
 						}
 						gasLeft, pc = callContext.gas, callContext.savedPC
 						pc++
-						continue run
+						goto nextPUSH2ISZERO
 					}
 				case OR:
 					if sLen >= 2 && gasLeft >= GasFastestStep {
@@ -976,6 +929,92 @@ run:
 					}
 				}
 			}
+			goto generic
+		fusePUSH2:
+			sLen = stack.len()
+			if sLen < stackLimit && gasLeft >= GasFastestStep {
+				gasLeft -= GasFastestStep
+				codeLen := uint64(len(callContext.Contract.Code))
+				integer := stack.pushRef()
+				switch {
+				case pc+2 < codeLen:
+					integer.SetBytes2(callContext.Contract.Code[pc+1 : pc+3])
+				case pc+1 < codeLen:
+					integer.SetUint64(uint64(callContext.Contract.Code[pc+1]) << 8)
+				default:
+					integer.Clear()
+				}
+				pc += 2
+				pc++
+				goto nextJUMPI
+			}
+			goto generic
+		fuseJUMPI:
+			sLen = stack.len()
+			if sLen >= 2 && gasLeft >= GasSlowStep {
+				gasLeft -= GasSlowStep
+				if evm.Cancelled() {
+					res, err = nil, errStopToken
+					break run
+				}
+				pos, cond := stack.pop2()
+				if cond.IsZero() {
+					pc++
+					continue run
+				}
+				valid := callContext.Contract.analysedJumpdest(pos)
+				if !valid {
+					callContext.gas, callContext.savedPC = gasLeft, pc
+					valid = callContext.Contract.validJumpdest(pos)
+					gasLeft, pc = callContext.gas, callContext.savedPC
+				}
+				if !valid {
+					res, err = nil, ErrInvalidJump
+					break run
+				}
+				pc = pos.Uint64() - 1
+				skip := min(gasLeft, params.JumpdestGas) / params.JumpdestGas
+				gasLeft -= skip * params.JumpdestGas
+				pc += skip + 1
+				continue run
+			}
+			goto generic
+		fuseISZERO:
+			sLen = stack.len()
+			if sLen >= 1 && gasLeft >= GasFastestStep {
+				gasLeft -= GasFastestStep
+				x := stack.peek()
+				if x.IsZero() {
+					x.SetOne()
+				} else {
+					x.Clear()
+				}
+				pc++
+				goto nextPUSH2ISZERO
+			}
+			goto generic
+		nextPUSH2ISZERO:
+			if pc < uint64(len(contract.Code)) {
+				switch OpCode(contract.Code[pc]) {
+				case PUSH2:
+					op = PUSH2
+					goto fusePUSH2
+				case ISZERO:
+					op = ISZERO
+					goto fuseISZERO
+				}
+			}
+			continue run
+		nextJUMPI:
+			if pc < uint64(len(contract.Code)) {
+				switch OpCode(contract.Code[pc]) {
+				case JUMPI:
+					op = JUMPI
+					goto fuseJUMPI
+				}
+			}
+			continue run
+		generic:
 			callContext.gas = gasLeft
 		}
 		callContext.cacheGen++

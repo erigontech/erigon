@@ -71,7 +71,7 @@ func fastOps() []fastOp {
 		op("PUSH1", "opPush1", "GasFastestStep", 0, 1),
 		op("PUSH2", "opPush2", "GasFastestStep", 0, 1),
 		op("ADD", "opAdd", "GasFastestStep", 2, 1),
-		op("POP", "opPop", "GasQuickStep", 1, 0),
+		{name: "POP", execute: "opPop", gas: "GasQuickStep", pop: 1, repeat: true},
 		op("JUMPDEST", "opJumpdest", "params.JumpdestGas", 0, 0),
 		{name: "JUMP", execute: "opJump", gas: "GasMidStep", pop: 1, jump: true},
 		{name: "JUMPI", execute: "opJumpi", gas: "GasSlowStep", pop: 2, jump: true},
@@ -421,39 +421,77 @@ func text(fset *token.FileSet, n any) string {
 	return b.String()
 }
 
-func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
-	var names, codes []string
+// checks returns o's case condition, the same without the memory condition, and its gas.
+func checks(o *fastOp) (cond, stackCond []string, gas string) {
+	if o.fork {
+		cond = append(cond, "jt["+o.name+"].constantGas != 0")
+	}
+	switch {
+	case o.minStack != "":
+		cond = append(cond, "sLen >= "+o.minStack)
+	case o.pop > 0:
+		cond = append(cond, fmt.Sprintf("sLen >= %d", o.pop))
+	}
+	switch o.push - o.pop {
+	case 1:
+		cond = append(cond, "sLen < stackLimit")
+	case 0, -1, -2, -3:
+	default:
+		log.Fatalf("%s: stack growth %d needs its own bound", o.name, o.push-o.pop)
+	}
+	stackCond = slices.Clone(cond)
+	if o.allocated != "" {
+		cond = append(cond, o.allocated)
+	}
+	gas = o.gas
+	if o.copyLen != "" {
+		if o.wordGas == "" {
+			log.Fatalf("%s: copyLen needs wordGas", o.name)
+		}
+		gas += " + " + o.wordGas + "*ToWordSize(" + o.copyLen + ".Uint64())"
+	}
+	cond = append(cond, "gasLeft >= "+gas)
+	return cond, stackCond, gas
+}
+
+// fusedSeqs are op sequences that run without a dispatch per op: after an op of a
+// sequence, the next op of any sequence that follows it runs in a shared block of
+// that op, reached by goto. Each op still passes its own checks; a failed check
+// dispatches the op as usual.
+func fusedSeqs() [][]string {
+	var seqs [][]string
+	for _, c := range []string{"LT", "GT", "SLT", "SGT", "EQ", "ISZERO"} {
+		seqs = append(seqs, []string{c, "PUSH2", "JUMPI"}, []string{c, "ISZERO", "PUSH2", "JUMPI"})
+	}
+	return seqs
+}
+
+// followers returns the ops that follow name in a fused sequence.
+func followers(name string) (next []string) {
+	for _, s := range fusedSeqs() {
+		for i, o := range s[:len(s)-1] {
+			if o == name && !slices.Contains(next, s[i+1]) {
+				next = append(next, s[i+1])
+			}
+		}
+	}
+	return next
+}
+
+func isFollower(name string) bool {
+	return slices.ContainsFunc(fusedSeqs(), func(s []string) bool { return slices.Contains(s[1:], name) })
+}
+
+// fastSwitch returns the switch of ops. The code of a case that holds a fused
+// follower moves to a labelled block in blocks, which fusions reach by goto with
+// op set; a failed check there jumps to the generic path. After a case's op, a
+// goto leads to the block that looks for its followers at the next pc.
+func fastSwitch(srcs map[string][]byte, ops []fastOp, labels map[string]string, blocks *strings.Builder) string {
+	var names [][]string
+	var codes []string
 	for i := range ops {
 		o := &ops[i]
-		var cond []string
-		if o.fork {
-			cond = append(cond, "jt["+o.name+"].constantGas != 0")
-		}
-		switch {
-		case o.minStack != "":
-			cond = append(cond, "sLen >= "+o.minStack)
-		case o.pop > 0:
-			cond = append(cond, fmt.Sprintf("sLen >= %d", o.pop))
-		}
-		switch o.push - o.pop {
-		case 1:
-			cond = append(cond, "sLen < stackLimit")
-		case 0, -1, -2, -3:
-		default:
-			log.Fatalf("%s: stack growth %d needs its own bound", o.name, o.push-o.pop)
-		}
-		stackCond := slices.Clone(cond)
-		if o.allocated != "" {
-			cond = append(cond, o.allocated)
-		}
-		gas := o.gas
-		if o.copyLen != "" {
-			if o.wordGas == "" {
-				log.Fatalf("%s: copyLen needs wordGas", o.name)
-			}
-			gas += " + " + o.wordGas + "*ToWordSize(" + o.copyLen + ".Uint64())"
-		}
-		cond = append(cond, "gasLeft >= "+gas)
+		cond, stackCond, gas := checks(o)
 		body := inlineBody(srcs, *o)
 		code := fmt.Sprintf("if %s {\ngasLeft -= %s\n%s\n}\n", strings.Join(cond, " && "), gas, body)
 		if o.repeat {
@@ -468,24 +506,78 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 		}
 		// Ops with the same code share a case: each case deepens run's compare tree.
 		if n := len(codes); n > 0 && codes[n-1] == code {
-			names[n-1] += ", " + o.name
+			names[n-1] = append(names[n-1], o.name)
 			continue
 		}
-		names, codes = append(names, o.name), append(codes, code)
+		names, codes = append(names, []string{o.name}), append(codes, code)
 	}
 	var b strings.Builder
 	b.WriteString("switch op {\n")
-	for i := range names {
-		fmt.Fprintf(&b, "case %s:\n%s", names[i], codes[i])
+	for i, ns := range names {
+		code := codes[i]
+		var steps strings.Builder
+		for _, n := range ns {
+			next := followers(n)
+			if len(next) == 0 {
+				continue
+			}
+			step := "goto next" + strings.Join(next, "")
+			if len(ns) > 1 {
+				step = "if op == " + n + " {\n" + step + "\n}"
+			}
+			steps.WriteString(step + "\n")
+		}
+		if steps.Len() > 0 {
+			if o := ops[slices.IndexFunc(ops, func(o fastOp) bool { return o.name == ns[0] })]; o.repeat || o.grow != "" {
+				log.Fatalf("%s: a fused op needs a plain case", o.name)
+			}
+			// Only the first step: a push's later steps are its rare short-code paths.
+			if len(ns) > 1 {
+				steps.WriteString("continue run\n")
+			}
+			code = strings.Replace(code, "pc++\ncontinue run\n", "pc++\n"+steps.String(), 1)
+		}
+		if slices.ContainsFunc(ns, isFollower) {
+			label := "fuse" + ns[0]
+			for _, n := range ns {
+				labels[n] = label
+			}
+			fmt.Fprintf(blocks, "%s:\nsLen = stack.len()\n%sgoto generic\n", label, code)
+			code = "goto " + label + "\n"
+		}
+		fmt.Fprintf(&b, "case %s:\n%s", strings.Join(ns, ", "), code)
 	}
 	b.WriteString("}\n")
 	return b.String()
 }
 
+// nextBlocks returns, for each follower set, the block that looks at the op at pc
+// and jumps to the block of a follower with op set to it, or else dispatches pc.
+func nextBlocks(labels map[string]string) string {
+	var b strings.Builder
+	var done []string
+	for _, s := range fusedSeqs() {
+		for _, n := range s[:len(s)-1] {
+			next := followers(n)
+			label := "next" + strings.Join(next, "")
+			if slices.Contains(done, label) {
+				continue
+			}
+			done = append(done, label)
+			fmt.Fprintf(&b, "%s:\nif pc < uint64(len(contract.Code)) {\nswitch OpCode(contract.Code[pc]) {\n", label)
+			for _, f := range next {
+				fmt.Fprintf(&b, "case %s:\nop = %s\ngoto %s\n", f, f, labels[f])
+			}
+			b.WriteString("}\n}\ncontinue run\n")
+		}
+	}
+	return b.String()
+}
+
 // coldSwitch is fastSwitch behind a lookup in isColdOp, so a generic op skips
 // its compare tree with one branch.
-func coldSwitch(srcs map[string][]byte, ops []fastOp) string {
-	return "if isColdOp[op] {\n" + fastSwitch(srcs, ops) + "}\n"
+func coldSwitch(srcs map[string][]byte, ops []fastOp, labels map[string]string, blocks *strings.Builder) string {
+	return "if isColdOp[op] {\n" + fastSwitch(srcs, ops, labels, blocks) + "}\n"
 }
 
 // fastPathMaskDecl declares fastPathMask, which holds the ops of ops and STOP.
@@ -709,7 +801,10 @@ func read(name string) []byte {
 func main() {
 	check := len(os.Args) > 1 && os.Args[1] == "-check"
 	srcs := map[string][]byte{"instructions.go": read("instructions.go"), "eips.go": read("eips.go")}
-	switches := "sLen := stack.len()\n" + fastSwitch(srcs, fastOps()) + coldSwitch(srcs, coldOps())
+	labels := map[string]string{}
+	var blocks strings.Builder
+	switches := "sLen := stack.len()\n" + fastSwitch(srcs, fastOps(), labels, &blocks) + coldSwitch(srcs, coldOps(), labels, &blocks)
+	switches += "goto generic\n" + blocks.String() + nextBlocks(labels) + "generic:\n"
 	ops := append(fastOps(), coldOps()...)
 	files := []struct {
 		name string

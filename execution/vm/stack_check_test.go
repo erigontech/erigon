@@ -467,13 +467,35 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		programs["run"+op.String()] = prog(pushes(16), run)
 		programs["runOver"+op.String()] = prog(pushes(stackLimit-2), run)
 	}
+	programs["runPOP"] = prog(pushes(9), bytes.Repeat([]byte{byte(POP)}, 5))
+	programs["runUnderPOP"] = slices.Concat(pushes(2), bytes.Repeat([]byte{byte(POP)}, 4))
+	compares := []OpCode{LT, GT, SLT, SGT, EQ, ISZERO}
+	for _, c := range compares {
+		for _, iszeros := range []int{0, 1, 2} {
+			for _, x := range []int{1, 2, 3} {
+				b := slices.Concat(pushes(5), []byte{byte(PUSH1), byte(x), byte(PUSH1), 2, byte(c)}, bytes.Repeat([]byte{byte(ISZERO)}, iszeros))
+				name := fmt.Sprintf("fuse%v_%d_%d", c, iszeros, x)
+				dest := len(b) + 4
+				programs[name] = prog(b, PUSH2, dest>>8, dest, JUMPI, JUMPDEST)
+				programs[name+"badjump"] = prog(b, PUSH2, 0, dest-1, JUMPI, JUMPDEST)
+				programs[name+"nojumpi"] = prog(b, PUSH2, 0, dest, JUMPDEST)
+				programs[name+"push2end"] = append(slices.Clone(b), byte(PUSH2), 0)
+				programs[name+"end"] = b
+			}
+		}
+	}
 	rng := rand.New(rand.NewPCG(1, 2))
 	// The generic MOD sees whether the fast path stored gasLeft back.
 	alphabet := append(slices.Sorted(maps.Keys(fastPathOps)), MOD)
 	for i := range 300 {
 		b := pushes(8)
 		for range 40 {
-			switch rng.IntN(6) {
+			switch rng.IntN(7) {
+			case 6:
+				b = append(b, byte(compares[rng.IntN(len(compares))]))
+				b = append(b, bytes.Repeat([]byte{byte(ISZERO)}, rng.IntN(3))...)
+				dest := len(b) + 4
+				b = append(b, byte(PUSH2), byte(dest>>8), byte(dest), byte(JUMPI), byte(JUMPDEST))
 			case 0, 1:
 				b = append(b, byte(PUSH1), byte(rng.IntN(120)))
 			case 2:
