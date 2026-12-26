@@ -27,9 +27,9 @@
 	// until result reads the sender's account.
 	senderStorage: {},
 
-	// codeBefore holds the code each account had before its first code change,
-	// until result reads the sender's account. For a change by an EIP-7702
-	// authorization it also holds the nonce before the authorization.
+	// codeBefore holds the code the sender and EIP-7702 authorities had before
+	// their first code change, until result reads the sender's account. For a
+	// change by an authorization it also holds the nonce before it.
 	codeBefore: {},
 
 		// lookupAccount injects the specified account into the prestate object.
@@ -125,11 +125,15 @@
 
 	codeChange: function(addr, prevCode, db, ctx) {
 		var acc = toHex(addr);
-		if (this.codeBefore[acc] === undefined) {
-			// An EIP-7702 authorization runs before ctx.from is set and increases the
-			// authority's nonce right after this hook.
-			var nonce = ctx.from === undefined ? db.getNonce(addr) : undefined;
-			this.codeBefore[acc] = {code: toHex(prevCode), nonce: nonce};
+		if (this.codeBefore[acc] !== undefined) {
+			return;
+		}
+		// An EIP-7702 authorization runs before ctx.from is set and increases the
+		// authority's nonce right after this hook.
+		if (ctx.from === undefined) {
+			this.codeBefore[acc] = {code: toHex(prevCode), nonce: db.getNonce(addr)};
+		} else if (acc === toHex(ctx.from)) {
+			this.codeBefore[acc] = {code: toHex(prevCode)};
 		}
 	},
 
