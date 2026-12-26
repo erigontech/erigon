@@ -416,19 +416,18 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 }
 
 func (r *HistoricalStatesReader) readBlockHeaders(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.BeaconBlockHeader, *cltypes.Eth1Header, error) {
-	block, err := r.blockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
-	if errors.Is(err, cltypes.ErrGloasCannotBlind) {
-		gloasBlock, err := r.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
-		if err != nil || gloasBlock == nil {
+	if r.cfg.GetCurrentStateVersion(slot/r.cfg.SlotsPerEpoch) >= clparams.GloasVersion {
+		block, err := r.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+		if err != nil || block == nil {
 			return nil, nil, err
 		}
-		return gloasBlock.SignedBeaconBlockHeader().Header, nil, nil
+		return block.SignedBeaconBlockHeader().Header, nil, nil
 	}
+	block, err := r.blockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
 	if err != nil || block == nil {
 		return nil, nil, err
 	}
-	payloadHeader := block.Block.Body.ExecutionPayload
-	block.Block.Body.ExecutionPayload = payloadHeader.Copy()
+	payloadHeader := block.Block.Body.ExecutionPayload.Copy()
 	if err := block.Block.Body.ExecutionPayload.SetPreMergeTransactionsRoot(); err != nil {
 		return nil, nil, err
 	}
