@@ -181,7 +181,7 @@ func newCaplinStateReplayReader(ctx context.Context, dirs datadir.Dirs, stateSna
 	headState := synced_data.NewSyncedDataManager(beaconCfg, true)
 	history := replayHeadState{SyncedData: headState}
 	finalizedPath := filepath.Join(dirs.CaplinLatest, clparams.LatestFinalizedStateFileName)
-	finalized, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg)
+	finalized, err := checkpoint_sync.ReadLocalFinalizedState(dirs, beaconCfg, genesisState.GenesisValidatorsRoot())
 	if err == nil {
 		err = headState.OnHeadState(finalized)
 	}

@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
@@ -363,6 +364,18 @@ func TestCheckCaplinStateReplayRunsWithoutAFinalizedState(t *testing.T) {
 	records, err = f.replay(t.Context(), t, 1, 1, false, f.blocks)
 	require.NoError(t, err)
 	require.NotEmpty(t, loggedContext(records, "[integrity] CaplinStateReplay: no local finalized state loaded"))
+
+	_, _, foreign := tests.GetBellatrixRandom()
+	foreignRoot := foreign.GenesisValidatorsRoot()
+	foreignRoot[0] ^= 1
+	foreign.SetGenesisValidatorsRoot(foreignRoot)
+	f.writeFinalizedState(t, foreign)
+	records, err = f.replay(t.Context(), t, 1, 1, false, f.blocks)
+	require.NoError(t, err)
+	require.Empty(t, loggedContext(records, "[integrity] CaplinStateReplay: loaded local finalized state"))
+	var mismatch *raw.GenesisValidatorsRootMismatchError
+	require.ErrorAs(t, loggedContext(records, "[integrity] CaplinStateReplay: no local finalized state loaded")[3].(error), &mismatch)
+	require.Equal(t, f.genesis.GenesisValidatorsRoot(), mismatch.Expected)
 }
 
 func TestCheckCaplinStateReplayNamesTheFinalizedStateThatLacksHistory(t *testing.T) {

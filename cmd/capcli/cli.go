@@ -159,7 +159,11 @@ func (c *Chain) Run(ctx context.Context) error {
 	freezingCfg.ChainName = c.Chain
 	csn := freezeblocks.NewCaplinSnapshots(freezingCfg, beaconConfig, dirs, log.Root())
 	defer csn.Close()
-	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, networkType).GetLatestBeaconState(ctx)
+	genesisValidatorsRoot, err := initial_state.GetGenesisValidatorsRoot(networkType)
+	if err != nil {
+		return err
+	}
+	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, networkType, genesisValidatorsRoot).GetLatestBeaconState(ctx)
 	if err != nil {
 		return err
 	}
@@ -713,7 +717,8 @@ func (r *RetrieveHistoricalState) Run(ctx context.Context) error {
 		return err
 	}
 
-	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, t).GetLatestBeaconState(ctx)
+	genesisValidatorsRoot := gSpot.GenesisValidatorsRoot()
+	bs, err := checkpoint_sync.NewRemoteCheckpointSync(beaconConfig, t, genesisValidatorsRoot).GetLatestBeaconState(ctx)
 	if err != nil {
 		return err
 	}

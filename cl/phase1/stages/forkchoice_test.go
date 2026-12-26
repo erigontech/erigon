@@ -956,7 +956,7 @@ func TestPostForkchoiceOperationsDoesNotInvertSyncedDataLockOrder(t *testing.T) 
 	}()
 
 	requireLockOrderOperationCompletes(t, fixture, done)
-	_, err = checkpoint_sync.ReadLocalFinalizedState(fixture.cfg.dirs, fixture.cfg.beaconCfg)
+	_, err = checkpoint_sync.ReadLocalFinalizedState(fixture.cfg.dirs, fixture.cfg.beaconCfg, fixture.headState.GenesisValidatorsRoot())
 	require.NoError(t, err)
 }
 
