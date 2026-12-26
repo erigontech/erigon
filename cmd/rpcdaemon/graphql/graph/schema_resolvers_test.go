@@ -1192,16 +1192,17 @@ func TestQueryResolver_Blocks_Bounds(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		args       string
+		wantFirst  uint64
 		wantReads  int
 		wantLatest int
 	}{
-		{"full range", "from:1,to:25", 25, 0},
-		{"too many blocks", "from:1,to:26", 0, 0},
-		{"reversed", "from:2,to:1", 0, 0},
-		{"wide range", `from:0,to:"0xffffffffffffffff"`, 0, 0},
-		{"latest", `from:"0x7fffffffffffffff"`, 1, 1},
-		{"end outside RPC range", `from:"0x7fffffffffffffff",to:"0x8000000000000000"`, 0, 0},
-		{"start outside RPC range", `from:"0x8000000000000000"`, 0, 0},
+		{name: "full range", args: "from:1,to:25", wantFirst: 1, wantReads: 25},
+		{name: "too many blocks", args: "from:1,to:26"},
+		{name: "reversed", args: "from:2,to:1"},
+		{name: "wide range", args: `from:0,to:"0xffffffffffffffff"`},
+		{name: "latest", args: `from:"0x7ffffffffffffffd"`, wantFirst: math.MaxInt64 - 2, wantReads: 3, wantLatest: 1},
+		{name: "end outside RPC range", args: `from:"0x7fffffffffffffff",to:"0x8000000000000000"`},
+		{name: "start outside RPC range", args: `from:"0x8000000000000000"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := &countingBlocksAPI{readLimit: tc.wantReads}
@@ -1217,9 +1218,19 @@ func TestQueryResolver_Blocks_Bounds(t *testing.T) {
 			require.Equal(t, tc.wantReads, mock.calls)
 			if tc.wantReads == 0 {
 				require.Contains(t, rec.Body.String(), "Invalid params")
-			} else {
-				require.NotContains(t, rec.Body.String(), "errors")
-				require.Equal(t, tc.wantReads, strings.Count(rec.Body.String(), `"number"`))
+				return
+			}
+
+			require.NotContains(t, rec.Body.String(), "errors")
+			var result struct {
+				Data struct {
+					Blocks []struct{ Number string }
+				}
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+			require.Len(t, result.Data.Blocks, tc.wantReads)
+			for i, block := range result.Data.Blocks {
+				require.Equal(t, hexutil.EncodeUint64(tc.wantFirst+uint64(i)), block.Number)
 			}
 		})
 	}
