@@ -2043,17 +2043,6 @@ func TestPublishBackground_ChecksShutdownAndExpiryBeforeResolvingForkDigest(t *t
 	require.Empty(t, gm.relayQueue)
 }
 
-type graftTracer chan peer.ID
-
-func (c graftTracer) Trace(event *pb.TraceEvent) {
-	if graft := event.GetGraft(); graft != nil {
-		select {
-		case c <- peer.ID(graft.GetPeerID()):
-		default:
-		}
-	}
-}
-
 // TestRelayBackground_ForwardsAfterIgnore proves what the
 // deferred relay depends on: a message a node IGNOREd when a remote peer
 // sent it is still sent on to its other peers when the node later
@@ -2076,16 +2065,15 @@ func TestRelayBackground_ForwardsAfterIgnore(t *testing.T) {
 	beaconConfig := &clparams.BeaconChainConfig{SlotsPerEpoch: 32, SecondsPerSlot: 12}
 	networkConfig := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	msgIDFn := func(pmsg *pb.Message) string { return p2p.MsgID(pmsg, beaconConfig, &networkConfig) }
-	newNode := func(opts ...pubsub.Option) (host.Host, *pubsub.PubSub) {
+	newNode := func() (host.Host, *pubsub.PubSub) {
 		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 		require.NoError(t, err)
 		t.Cleanup(func() { h.Close() })
-		ps, err := pubsub.NewGossipSub(ctx, h, append(opts, pubsub.WithMessageIdFn(msgIDFn))...)
+		ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithMessageIdFn(msgIDFn))
 		require.NoError(t, err)
 		return h, ps
 	}
-	graftedByA := make(graftTracer, 16)
-	hostA, psA := newNode(pubsub.WithEventTracer(graftedByA))
+	hostA, psA := newNode()
 	hostB, psB := newNode()
 	hostC, psC := newNode()
 	for _, h := range []host.Host{hostB, hostC} {
@@ -2133,12 +2121,7 @@ func TestRelayBackground_ForwardsAfterIgnore(t *testing.T) {
 		return len(psA.ListPeers(topic)) == 2 && len(psB.ListPeers(topic)) > 0 && len(psC.ListPeers(topic)) > 0
 	}, 5*time.Second, 10*time.Millisecond, "gossip topic never became known to all hosts")
 	require.Eventually(t, func() bool {
-		select {
-		case grafted := <-graftedByA:
-			return grafted == hostC.ID()
-		default:
-			return false
-		}
+		return hostA.ConnManager().IsProtected(hostC.ID(), "pubsub:"+topic)
 	}, 5*time.Second, 10*time.Millisecond, "A never grafted C into its mesh")
 
 	// B may publish before gossipsub has grafted A into its mesh, so retry
