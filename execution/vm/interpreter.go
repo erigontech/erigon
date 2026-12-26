@@ -89,6 +89,7 @@ type CallContext struct {
 	hasDelegation     bool // gasSetSelfDelegate found a delegation indicator on the execution account
 	flat              bool // the frame's loop runs the callees of its calls, see callFrame
 	nested            bool // started by switchFrame: the caller's frame waits in the same loop
+	entering          bool // a call opcode recorded a callee for switchFrame to start
 	input             []byte
 	Memory            Memory
 
@@ -287,6 +288,7 @@ func (evm *EVM) putCallContext(ctx *CallContext) {
 	ctx.newAccountCharged = false
 	ctx.flat = false
 	ctx.nested = false
+	ctx.entering = false
 	ctx.create = createGasPreparation{}
 	ctx.callee = calleeMemo{}
 	ctx.slots.ok = [2]bool{}                 // the next frame may have another storage address
@@ -859,7 +861,7 @@ frames:
 		callContext.gas = gasLeft
 	failed:
 		// Tested on callContext, not against frameBase: a local live across the loop costs the fast path a register.
-		if !anyTrace && callContext.flat && (callContext.nested || err == errEnterFrame) { //nolint:errorlint // sentinel from the call opcodes
+		if !anyTrace && (callContext.nested || callContext.entering) {
 			callContext, pc, res, err = evm.switchFrame(callContext, res, err)
 			contract = &callContext.Contract
 			continue frames
@@ -893,6 +895,7 @@ func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallConte
 	f := &frames[len(frames)-1]
 	if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
 		f.parent = ctx
+		ctx.entering = false
 		evm.returnData = nil
 		child := evm.getCallContext(&f.contract, f.input, f.gas)
 		f.child = child

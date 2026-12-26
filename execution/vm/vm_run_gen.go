@@ -1082,7 +1082,7 @@ frames:
 		callContext.gas = gasLeft
 	failed:
 		// Tested on callContext, not against frameBase: a local live across the loop costs the fast path a register.
-		if !false && callContext.flat && (callContext.nested || err == errEnterFrame) { //nolint:errorlint // sentinel from the call opcodes
+		if !false && (callContext.nested || callContext.entering) {
 			callContext, pc, res, err = evm.switchFrame(callContext, res, err)
 			contract = &callContext.Contract
 			continue frames
