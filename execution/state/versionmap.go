@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"sort"
 	"sync"
@@ -2442,6 +2443,7 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 	// authoritative basis for every path except storage, which needs the wipe-aware
 	// liveStorageValue reader.
 	validatePath := func(addr accounts.Address, path AccountPath, hdr ReadHeader) VersionValidity {
+		valCount(path, hdr, vm, addr, txIdx)
 		if (hdr.Version.TxIndex == originIndex || hdr.Source == StorageRead && hdr.Version == UnknownVersion) && vm.hasNoCellsBelow(addr, path, txIdx) {
 			return VersionValid
 		}
@@ -2751,4 +2753,33 @@ func (vm *VersionMap) accountLiveAt(addr accounts.Address, txIdx int) bool {
 func (res ReadResult) resolved() bool {
 	s := res.Status()
 	return s == MVReadResultDone || s == MVReadResultValidated
+}
+
+var valCounts sync.Map
+
+func valCount(path AccountPath, hdr ReadHeader, vm *VersionMap, addr accounts.Address, txIdx int) {
+	minKey := "none"
+	if e := vm.load(addr); e != nil {
+		e.mu.RLock()
+		var m *btree.Map[int, *WriteCell[uint256.Int]]
+		if path == BalancePath {
+			m = e.Balance
+		}
+		if m != nil {
+			if k, _, ok := m.Min(); ok {
+				minKey = fmt.Sprint(k - txIdx)
+			}
+		}
+		lc := hasLifecycleCells(e) || e.Address != nil && e.Address.Len() > 0
+		e.mu.RUnlock()
+		minKey += fmt.Sprintf(" lc=%v", lc)
+	}
+	key := fmt.Sprintf("path=%d src=%d ver=%d rel=%s", path, hdr.Source, hdr.Version.TxIndex-txIdx, minKey)
+	if hdr.Version.TxIndex < 0 {
+		key = fmt.Sprintf("path=%d src=%d ver=%d min=%s", path, hdr.Source, hdr.Version.TxIndex, minKey)
+	}
+	v, _ := valCounts.LoadOrStore(key, new(atomic.Int64))
+	if n := v.(*atomic.Int64).Add(1); n == 20000 {
+		valCounts.Range(func(k, v any) bool { fmt.Fprintf(os.Stderr, "VALCOUNT %s %d\n", k, v.(*atomic.Int64).Load()); return true })
+	}
 }
