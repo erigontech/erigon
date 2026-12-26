@@ -219,17 +219,25 @@ func loadGenesisStateFromSSZ(stateBytes []byte, beaconConfig *clparams.BeaconCha
 	// SSZ could be at an older version (e.g. Fulu) even when the config expects GLOAS at epoch 0.
 	targetVersion := beaconConfig.GetCurrentStateVersion(beaconConfig.GenesisEpoch)
 	actualVersion := targetVersion
+	unknownForkVersion := ""
 	const forkCurrentVersionOffset = 52
 	if len(stateBytes) >= forkCurrentVersionOffset+4 {
 		var forkVersion common.Bytes4
 		copy(forkVersion[:], stateBytes[forkCurrentVersionOffset:forkCurrentVersionOffset+4])
 		if entry, ok := beaconConfig.ForkVersionSchedule[forkVersion]; ok {
 			actualVersion = entry.StateVersion
+		} else if targetVersion >= clparams.IzarVersion {
+			return nil, fmt.Errorf("genesis state has fork version %#x, which the config does not have, use the genesis state of this network or correct the fork versions", forkVersion[:])
+		} else {
+			unknownForkVersion = fmt.Sprintf(", the config does not have its fork version %#x", forkVersion[:])
 		}
+	}
+	if actualVersion >= clparams.IzarVersion && actualVersion > targetVersion {
+		return nil, fmt.Errorf("genesis state is %s, but the config does not have %s at genesis, use the genesis state of this network or correct the fork epochs", actualVersion, actualVersion)
 	}
 
 	if err := genesisState.DecodeSSZ(stateBytes, int(actualVersion)); err != nil {
-		return nil, fmt.Errorf("could not decode genesis state (detected version %s): %w", actualVersion, err)
+		return nil, fmt.Errorf("could not decode genesis state (detected version %s%s): %w", actualVersion, unknownForkVersion, err)
 	}
 
 	// If the genesis SSZ is at an older fork version than expected, apply sequential upgrades.
@@ -313,12 +321,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	if genesisState != nil {
 		if err := genesisDb.Initialize(genesisState); err != nil {
-			return err
+			return fmt.Errorf("initialize the genesis state in %s: %w", dirs.CaplinGenesis, err)
 		}
 	} else {
 		genesisState, err = genesisDb.ReadGenesisState()
 		if err != nil {
-			return err
+			return fmt.Errorf("read the genesis state in %s: %w", dirs.CaplinGenesis, err)
 		}
 	}
 	var emitter *telemetry.Emitter
