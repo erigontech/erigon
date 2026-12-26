@@ -189,7 +189,6 @@ func (n *Node) doClose(errs []error) error {
 	// Release instance directory lock.
 	n.closeDataDir()
 
-	// Unblock n.Wait.
 	close(n.stop)
 
 	// Report any errors that might have occurred.
@@ -272,9 +271,8 @@ func (n *Node) closeDataDir() {
 	}
 }
 
-// Wait blocks until the node is closed.
-func (n *Node) Wait() {
-	<-n.stop
+func (n *Node) Done() <-chan struct{} {
+	return n.stop
 }
 
 // RegisterLifecycle registers the given Lifecycle on the node.
