@@ -1494,6 +1494,12 @@ func TestMulmodMatchesBig(t *testing.T) {
 	}
 }
 
+// withTestStack gives a frame built outside getCallContext its own operand stack.
+func withTestStack(ctx *CallContext) *CallContext {
+	ctx.Stack.data = new([stackLimit]uint256.Int)
+	return ctx
+}
+
 func TestSignExtendMatchesUint256(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(1, 2))
@@ -1575,10 +1581,4 @@ func TestSdivMatchesBig(t *testing.T) {
 			require.Equal(t, want, scope.Stack.peek(), "x %x y %x", &x, &y)
 		}
 	}
-}
-
-// withTestStack gives a frame built outside getCallContext its own operand stack.
-func withTestStack(ctx *CallContext) *CallContext {
-	ctx.Stack.data = new([stackLimit]uint256.Int)
-	return ctx
 }

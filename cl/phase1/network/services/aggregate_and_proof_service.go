@@ -364,16 +364,18 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		return err
 	}
 
-	// [REJECT] The aggregate attestation's epoch matches its target -- i.e. aggregate.data.target.epoch == compute_epoch_at_slot(aggregate.data.slot)
-	if aggregateData.Target.Epoch != epoch {
-		return errors.New("invalid target epoch in aggregate and proof")
-	}
 	// The block can be imported while this waits for the head state.
 	if !blockHeaderOK {
 		blockHeader, blockHeaderOK = a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
 		if blockHeaderOK && committeeIndex >= a.beaconCfg.MaxCommitteesPerSlot {
 			return errCommitteeIndexOutOfRange
 		}
+	}
+	targetMatches := target.Epoch == epoch
+	// [REJECT] The aggregate attestation's epoch matches its target -- i.e. aggregate.data.target.epoch == compute_epoch_at_slot(aggregate.data.slot)
+	// The spec ignores an unseen block first: a REJECT here would ask for a ban of the peer for a block that this node has not seen.
+	if !targetMatches && (blockHeaderOK || a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot)) {
+		return errors.New("invalid target epoch in aggregate and proof")
 	}
 	// [IGNORE] The block being voted for (aggregate.data.beacon_block_root) has been seen (via both gossip and non-gossip sources) (a client MAY queue aggregates for processing once block is retrieved).
 	// Checked before the finalized ancestor, which an unknown block always fails.
@@ -382,10 +384,11 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		if a.forkchoiceStore.FailedStateTransition(aggregateData.BeaconBlockRoot) {
 			return fmt.Errorf("block %v failed validation", aggregateData.BeaconBlockRoot)
 		}
-		if !aggregateAndProof.ImmediateProcess {
+		// The queue is limited, so only an aggregate that may become valid when its block arrives takes an entry.
+		if !aggregateAndProof.ImmediateProcess && targetMatches && !a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot) {
 			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) { _ = a.ProcessMessage(ctx, nil, aggregateAndProof) })
 		}
-		return fmt.Errorf("%w: block not seen: %v", ErrIgnore, aggregateData.BeaconBlockRoot)
+		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, aggregateData.BeaconBlockRoot)
 	}
 	// [IGNORE] The current finalized_checkpoint is an ancestor of the block defined by aggregate.data.beacon_block_root -- i.e. get_checkpoint_block(store, aggregate.data.beacon_block_root, finalized_checkpoint.epoch) == store.finalized_checkpoint.root
 	// [New in GLOAS] [REJECT] aggregate.data.index == 0 if block.slot == aggregate.data.slot

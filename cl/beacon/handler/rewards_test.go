@@ -30,14 +30,17 @@ import (
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
 func TestFindEpochRootEmptyEpochZero(t *testing.T) {
@@ -264,6 +267,78 @@ func TestGetBlockRewards(t *testing.T) {
 			out, err := io.ReadAll(resp.Body)
 			require.NoError(t, err)
 			require.Equal(t, c.expectedResp, string(out))
+		})
+	}
+}
+
+func TestPostSyncCommitteeRewardsMissingExecutionBody(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Block
+	var err error
+	fcu.HeadVal, err = block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadSlotVal = block.Slot
+	fcu.FinalizedSlotVal = math.MaxInt64
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 99999999, Root: fcu.HeadVal}
+	fcu.JustifiedCheckpointVal = solid.Checkpoint{Epoch: fcu.HeadSlotVal / 32, Root: fcu.HeadVal}
+	handler.blockReader = noFullReadReader{handler.blockReader, t}
+
+	path := "/eth/v1/beacon/rewards/sync_committee/" + fcu.HeadVal.Hex()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["1","4"]`))
+	req.Header.Set("Content-Type", "application/json")
+	got := httptest.NewRecorder()
+	handler.ServeHTTP(got, req)
+
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+	require.Equal(t, `{"data":[{"validator_index":"1","reward":"-698"},{"validator_index":"4","reward":"-698"}],"execution_optimistic":false,"finalized":true}`+"\n", got.Body.String())
+}
+
+type activeBalanceStore struct {
+	forkchoice.ForkChoiceStorage
+}
+
+func (activeBalanceStore) TotalActiveBalance(common.Hash) (uint64, bool) {
+	return 256 * clparams.MainnetBeaconConfig.MaxEffectiveBalance, true
+}
+
+func TestPostSyncCommitteeRewardsImportedBlock(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root] = block
+	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header
+	fcu.FinalizedSlotVal = block.Block.Slot
+	fcu.GetSyncCommitteesVal[handler.beaconChainCfg.SyncCommitteePeriod(block.Block.Slot)] = [2]*solid.SyncCommittee{postState.CurrentSyncCommittee(), postState.NextSyncCommittee()}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHeaderSlot(tx, root, block.Block.Slot)
+	}))
+	handler.forkchoiceStore = activeBalanceStore{fcu}
+	stored := handler.blockReader.(*tests.MockBlockReader)
+	validated := map[common.Hash]execution_client.PayloadStatus{root: execution_client.PayloadStatusValidated}
+
+	for _, tc := range []struct {
+		name       string
+		reader     freezeblocks.BeaconSnapshotReader
+		statuses   map[common.Hash]execution_client.PayloadStatus
+		optimistic bool
+	}{
+		{name: "not in the block store", reader: stored},
+		{name: "no execution body", reader: executionBodyPrunedBlockReader{stored}, optimistic: true},
+		{name: "no execution body, validated", reader: executionBodyPrunedBlockReader{stored}, statuses: validated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler.blockReader = tc.reader
+			fcu.PayloadStatusByRootMap = tc.statuses
+			path := "/eth/v1/beacon/rewards/sync_committee/" + common.Hash(root).Hex()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["1"]`))
+			got := httptest.NewRecorder()
+			handler.ServeHTTP(got, req)
+
+			require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+			require.Contains(t, got.Body.String(), `"validator_index":"1"`)
+			require.Contains(t, got.Body.String(), fmt.Sprintf(`"execution_optimistic":%t,"finalized":false`, tc.optimistic))
 		})
 	}
 }
