@@ -19,7 +19,9 @@ package txpool
 import (
 	"bytes"
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/stretchr/testify/require"
@@ -271,4 +273,56 @@ func TestFramePoolMovesAStoredRowToItsIDHash(t *testing.T) {
 		require.Equal(t, append(sender[:], frame.Rlp...), row)
 		return nil
 	}))
+}
+
+func TestFramePoolKeepsAStoredRowItCannotRestore(t *testing.T) {
+	ctx, pool, sender, _ := framePoolVariantEnv(t)
+	frame := framePoolVariant(t, sender, validFrameProof)
+	pool.chainID = *frame.Txn.GetChainID()
+	oldKey := common.Hash{0xde, 0xad}
+	require.NoError(t, pool.poolDB.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.PoolTransaction, oldKey[:], append(sender[:], frame.Rlp...))
+	}))
+	writeTestSenderState(t, ctx, pool._chainDB.(kv.TemporalRwDB), log.New(), sender, []byte{0, 0, 0}, 2)
+
+	pool.auths[AuthAndNonce{sender, frame.Nonce}] = map[*metaTxn]struct{}{{}: {}}
+
+	require.NoError(t, pool.fromDB(ctx))
+	require.Empty(t, pool.byHash)
+	_, err := pool.flush(ctx)
+	require.NoError(t, err)
+
+	require.NoError(t, pool.poolDB.View(ctx, func(tx kv.Tx) error {
+		row, err := tx.GetOne(kv.PoolTransaction, oldKey[:])
+		require.NoError(t, err)
+		require.NotNil(t, row)
+		return nil
+	}))
+}
+
+// Both variants pass the first duplicate check before either is pooled.
+func TestFramePoolDropsAVariantPooledDuringItsValidation(t *testing.T) {
+	ctx, pool, sender, _ := framePoolVariantEnv(t)
+	simulate := pool.ethBackend.(*frameValidationFuncBackend).validate
+	variantReason := make(chan txpoolcfg.DiscardReason, 1)
+	variant := framePoolVariant(t, sender, otherValidFrameProof)
+	var first sync.Once
+	pool.ethBackend = &frameValidationFuncBackend{validate: func(simulation context.Context, req *remoteproto.FrameValidationRequest) (*remoteproto.FrameValidationReply, error) {
+		first.Do(func() {
+			go func() {
+				var txns TxnSlots
+				txns.Append(variant, sender[:], true)
+				reasons, err := pool.AddLocalTxns(ctx, txns)
+				if err != nil {
+					reasons = []txpoolcfg.DiscardReason{txpoolcfg.NotSet}
+				}
+				variantReason <- reasons[0]
+			}()
+			time.Sleep(200 * time.Millisecond)
+		})
+		return simulate(simulation, req)
+	}}
+
+	require.Equal(t, txpoolcfg.Success, addLocalFrame(t, ctx, pool, sender, framePoolVariant(t, sender, validFrameProof)))
+	require.Equal(t, txpoolcfg.DuplicateHash, <-variantReason)
 }

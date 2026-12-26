@@ -246,11 +246,17 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 	return p.stateGeneration, p.stateBlockHash
 }
 
+// frameVariantPooled requires the pool lock. A pooled transaction with the same
+// transaction hash and other proofs makes the arrival a duplicate, whatever its
+// own proofs are.
+func (p *TxPool) frameVariantPooled(txn *TxnSlot) bool {
+	pooled := p.framesByTxnHash[txn.Txn.Hash()]
+	return pooled != nil && pooled.TxnSlot.IDHash != txn.IDHash
+}
+
 // precheckFrame requires the pool lock.
 func (p *TxPool) precheckFrame(txn *TxnSlot, isLocal bool, senderID uint64) frameValidationResult {
-	// A pooled transaction with the same transaction hash makes the arrival a
-	// duplicate before its proofs are checked.
-	if pooled := p.framesByTxnHash[txn.Txn.Hash()]; pooled != nil && pooled.TxnSlot.IDHash != txn.IDHash {
+	if p.frameVariantPooled(txn) {
 		return frameValidationResult{reason: txpoolcfg.DuplicateHash}
 	}
 	result := frameValidationResult{reason: p.validateFrame(txn, isLocal)}
@@ -292,6 +298,11 @@ func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, 
 		if !a.local && txn.HasBlobs() && !a.canReuseSidecarCheck && p.byHash[string(txn.IDHash[:])] != nil {
 			a.needsPreparation = true
 			return errPreparationRequired
+		}
+		// Simulation releases the pool lock, so a variant may be pooled by now.
+		if p.frameVariantPooled(txn) {
+			a.reason = txpoolcfg.DuplicateHash
+			continue
 		}
 		result := a.frame
 		if stale {

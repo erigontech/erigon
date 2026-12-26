@@ -3873,6 +3873,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 	}
 
 	var restored TxnSlots
+	movedRows := map[common.Hash]common.Hash{} // IDHash => the key the row is stored under
 	parseCtx := NewTxnParseContext(p.chainID)
 	parseCtx.WithSender(false)
 
@@ -3900,7 +3901,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 		moved := !bytes.Equal(key, txn.IDHash[:])
 		if moved {
 			// Keeping Rlp makes the next flush write the row under its IDHash.
-			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: common.BytesToHash(key)}, false, 0))
+			movedRows[txn.IDHash] = common.BytesToHash(key)
 			if p.isLocalLRU.Remove(string(key)) {
 				p.isLocalLRU.Add(string(txn.IDHash[:]), struct{}{})
 			}
@@ -3917,6 +3918,12 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 
 	immediate, frames := p.splitRestoredTxns(restored)
 	parked := p.restoreFramesLocked(cacheView, p.lastSeenBlock.Load(), frames, true)
+	for idHash, key := range movedRows {
+		// A row whose restoration is retried at the next start stays where it is.
+		if reason, _ := p.discardReasonsLRU.Get(string(idHash[:])); reason != txpoolcfg.ErrGetSenderInfo {
+			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: key}, false, 0))
+		}
+	}
 	txns := make([]txnAdmission, 0, len(immediate.Txns))
 	cells := make(blobCells)
 	view := admissionView{state: cacheView}
