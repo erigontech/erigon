@@ -1146,8 +1146,11 @@ func TestOnBlockSkipsStaleOptimisticVerdictAfterSameRootWait(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			store, block := newBlockTestStore(t, anchor), blocks[0]
 			engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusNotValidated, nil)
-			store, block := buildExAnteStorePendingLast(t, engine)
+			store.engine = engine
+			store.OnTick(slotStartTimeMs(store, block.Block.Slot))
 			blockRoot := mustRoot(t, block)
 			payload := block.Block.Body.ExecutionPayload
 

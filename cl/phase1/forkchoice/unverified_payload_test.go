@@ -34,7 +34,6 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-// pruneAfterVerdictGraph prunes a block right after the caller read the verdict of its payload.
 type pruneAfterVerdictGraph struct {
 	fork_graph.ForkGraph
 	retainedBlockGuard
