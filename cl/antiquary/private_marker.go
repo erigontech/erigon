@@ -31,7 +31,7 @@ import (
 
 func CheckPrivateMarker(dirs datadir.Dirs, config clparams.CaplinConfig) error {
 	private, err := snaptype.HasPrivateMarker(dirs.Snap)
-	if err != nil || !private || !config.ArchiveBlocks {
+	if err != nil || !private || !config.Retention.Blocks {
 		return err
 	}
 	kept, err := removeUnusedPrivateMarker(dirs, nil)

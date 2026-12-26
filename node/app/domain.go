@@ -52,7 +52,6 @@ func asIdent(bytes []byte) ident {
 
 type Domain interface {
 	encoding.TextMarshaler
-	encoding.TextUnmarshaler
 
 	Id() DomainId
 	RootId() DomainId
@@ -268,10 +267,6 @@ func (d *domain[T]) String() string {
 
 func (d *domain[T]) MarshalText() ([]byte, error) {
 	return []byte(d.String()), nil
-}
-
-func (d *domain[T]) UnmarshalText(text []byte) error {
-	return errors.New("TODO")
 }
 
 func (d *domain[T]) Matches(other Domain) bool {

@@ -194,6 +194,29 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 	return nil
 }
 
+func openCaplinSnapshots(beaconConfig *clparams.BeaconChainConfig, dirs datadir.Dirs, hasDownloader bool, logger log.Logger) *freezeblocks.CaplinSnapshots {
+	freezeCfg := ethconfig.Defaults.Snapshot
+	freezeCfg.ChainName = beaconConfig.ConfigName
+	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
+	if err := csn.RemoveOwnTmpFiles(); err != nil {
+		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
+	}
+	if hasDownloader {
+		complete, err := dir.FileExist(dirs.PreverifiedPath())
+		if err != nil {
+			logger.Warn("[CaplinSnapshots] could not check preverified.toml", "err", err)
+			return csn
+		}
+		if !complete {
+			return csn
+		}
+	}
+	if err := csn.OpenFolderOptimistically(); err != nil {
+		logger.Warn("[CaplinSnapshots] could not open snapshot folder", "err", err)
+	}
+	return csn
+}
+
 func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
@@ -356,12 +379,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 	logger := log.New("app", "caplin")
 
-	freezeCfg := ethconfig.Defaults.Snapshot
-	freezeCfg.ChainName = beaconConfig.ConfigName
-	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
-	if err := csn.RemoveOwnTmpFiles(); err != nil {
-		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
-	}
+	csn := openCaplinSnapshots(beaconConfig, dirs, snDownloader != nil, logger)
 	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 
 	epbsPool := pool.NewEpbsPool()
@@ -606,12 +624,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return err
 	}
 
-	vTables, err := state_accessors.LoadStaticValidatorTable(tx, config.ArchiveStates, antiquary.StateHistoryEnabled(config.ArchiveStates, config.ArchiveBlocks, beaconConfig))
+	vTables, err := state_accessors.LoadStaticValidatorTable(tx, config.Retention.States, antiquary.StateHistoryEnabled(config.Retention.States, config.Retention.Blocks, beaconConfig))
 	if err != nil {
 		return err
 	}
 	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
-	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.ArchiveStates, config.ArchiveBlocks, config.ArchiveBlobs, config.SnapshotGenerationEnabled, snBuildSema)
+	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, snBuildSema)
 	// Create the antiquary
 	go func() {
 		keepGoing := true

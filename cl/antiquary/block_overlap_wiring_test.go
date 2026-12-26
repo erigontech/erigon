@@ -908,7 +908,7 @@ func requireRejectedLocalExtension(t *testing.T, a *Antiquary, slot uint64) {
 		t.Errorf("expected slot %d and resync instruction, got %v", slot, err)
 	}
 	require.NoFileExists(t, marker, "rejected extension published nothing")
-	require.NoError(t, CheckPrivateMarker(a.dirs, clparams.CaplinConfig{ArchiveBlocks: true}))
+	require.NoError(t, CheckPrivateMarker(a.dirs, clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}))
 	if !maps.EqualFunc(oldFiles, files, bytes.Equal) {
 		t.Errorf("snapshot files changed after rejecting slot %d: %v", slot, slices.Sorted(maps.Keys(files)))
 	}
@@ -1082,7 +1082,7 @@ func TestStaleMarkerWithOnlyPublishedSegmentsIsRemoved(t *testing.T) {
 				require.ErrorContains(t, a.antiquate(), "34999")
 				require.NoFileExists(t, marker, "marker left with only published segments")
 			}
-			require.NoError(t, CheckPrivateMarker(a.dirs, clparams.CaplinConfig{ArchiveBlocks: true}))
+			require.NoError(t, CheckPrivateMarker(a.dirs, clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}))
 			require.NoFileExists(t, marker, "marker left with only published segments")
 		})
 	}
@@ -1096,7 +1096,7 @@ func TestFailedDumpBelowAPublishedSegmentLeavesNoMarker(t *testing.T) {
 	deleteLocalCanonicalBody(t, a, 34_500)
 	require.ErrorContains(t, a.antiquate(), "at slot 34500 has no body")
 	require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName), "marker left by a dump that published nothing")
-	require.NoError(t, CheckPrivateMarker(a.dirs, clparams.CaplinConfig{ArchiveBlocks: true}))
+	require.NoError(t, CheckPrivateMarker(a.dirs, clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}))
 }
 
 func TestAntiquateFirstRangeWaitsForCanonicalSuccessor(t *testing.T) {

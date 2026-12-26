@@ -52,9 +52,9 @@ func TestRunCaplinServiceChecksPrivateMarker(t *testing.T) {
 		cfg  clparams.CaplinConfig
 		dir  bool
 	}{
-		{"--caplin.blocks-archive", clparams.CaplinConfig{ArchiveBlocks: true}, false},
-		{"--caplin.states-archive", clparams.CaplinConfig{ArchiveBlocks: true, ArchiveStates: true}, false},
-		{"--caplin.blobs-archive-from-slot", clparams.CaplinConfig{ArchiveBlocks: true, ArchiveBlobs: true}, false},
+		{"--caplin.blocks-archive", clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}, false},
+		{"--caplin.states-archive", clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true, States: true}}, false},
+		{"--caplin.blobs-archive-from-slot", clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true}}}, false},
 		{"not a regular file", clparams.CaplinConfig{}, true},
 	} {
 		t.Run(tc.want, func(t *testing.T) {

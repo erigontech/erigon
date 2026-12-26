@@ -123,7 +123,7 @@ func TestNewRefusesArchiveOnPrivateMarker(t *testing.T) {
 	stack := newPrivateMarkerStack(t)
 	dirs := stack.Config().Dirs
 	cfg := ethconfig.Config{InternalCL: true}
-	cfg.CaplinConfig.ArchiveBlocks = true
+	cfg.CaplinConfig.Retention.Blocks = true
 	_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
 	require.ErrorContains(t, err, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
 	require.ErrorContains(t, err, "--caplin.blocks-archive")
@@ -133,7 +133,7 @@ func TestNewRefusesArchiveOnPrivateMarker(t *testing.T) {
 func TestNewIgnoresPrivateMarkerWithExternalCL(t *testing.T) {
 	stack := newPrivateMarkerStack(t)
 	cfg := ethconfig.Config{InternalCL: false}
-	cfg.CaplinConfig.ArchiveBlocks = true
+	cfg.CaplinConfig.Retention.Blocks = true
 	_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
 	require.ErrorContains(t, err, "clean tmp dir")
 	require.NotContains(t, err.Error(), snaptype.PrivateMarkerName)

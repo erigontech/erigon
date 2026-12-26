@@ -1068,7 +1068,7 @@ func TestCanonicalHeadCapIsReportedOncePerInterval(t *testing.T) {
 }
 
 func TestCheckPrivateMarkerDropsMarkerWithoutBeaconSegments(t *testing.T) {
-	archive := clparams.CaplinConfig{ArchiveBlocks: true}
+	archive := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
 	for _, withSegment := range []bool{false, true} {
 		t.Run(fmt.Sprint(withSegment), func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())

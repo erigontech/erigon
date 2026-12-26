@@ -66,6 +66,41 @@ func TestPrivateNamesNeedTheMarker(t *testing.T) {
 	require.True(t, privateNamesOfMarkedDir(t, snapDir)(segment))
 }
 
+func TestPrivateMarkerAcceptsFirstSlot(t *testing.T) {
+	for _, slot := range []string{"30000", "0", "18446744073709551615"} {
+		t.Run(slot, func(t *testing.T) {
+			snapDir := t.TempDir()
+			marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
+			require.NoError(t, os.WriteFile(marker, []byte("private\n"+slot+"\n"), 0o600))
+
+			isPrivate, err := snaptype.PrivateNames(snapDir)
+			require.NoError(t, err)
+			require.True(t, isPrivate("v1.1-000020-000030-beaconblocks.seg"))
+		})
+	}
+}
+
+func TestPrivateMarkerRejectsMalformedContent(t *testing.T) {
+	snapDir := t.TempDir()
+	marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
+	for _, content := range []string{
+		"private\nx\n",
+		"private\n30000",
+		"private\n30000\n\n",
+		"private\n-1\n",
+		"private\n 1\n",
+		"private\n\n",
+		"private\n18446744073709551616\n",
+		"private",
+		"",
+	} {
+		require.NoError(t, os.WriteFile(marker, []byte(content), 0o600))
+		isPrivate, err := snaptype.PrivateNames(snapDir)
+		require.ErrorContains(t, err, "unexpected content", "marker %q", content)
+		require.Nil(t, isPrivate)
+	}
+}
+
 func TestPrivateMarkerThatCannotBeReadIsAnError(t *testing.T) {
 	for title, write := range map[string]func(marker string) error{
 		"directory":     func(marker string) error { return os.Mkdir(marker, 0o700) },
