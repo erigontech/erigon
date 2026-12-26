@@ -20,6 +20,10 @@
 package state
 
 import (
+	"hash/maphash"
+	"math/bits"
+	"unsafe"
+
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/holiman/uint256"
 )
@@ -35,14 +39,19 @@ type transientStorage map[accounts.Address]*transientSlots
 // hashes a 32-byte map key even in a one-group map, and the scan is cheaper.
 const transientScanLimit = 32
 
+// transientSeed keeps the index hash unknown to a contract that picks its keys.
+var transientSeed = maphash.MakeSeed()
+
 // transientSlots only appends, so a slot index stays valid for the journal until
 // the transaction ends.
 type transientSlots struct {
 	values    []uint256.Int
-	journaled []uint64             // journal.slotEpoch of each slot's latest entry
-	addEpoch  uint64               // journal.slotEpoch of the latest entry for slots added
-	keys      []TransientKey       // scanned while small; nil once index is built
-	index     map[TransientKey]int // nil until len(values) > transientScanLimit
+	journaled []uint64       // journal.slotEpoch of each slot's latest entry
+	addEpoch  uint64         // journal.slotEpoch of the latest entry for slots added
+	keys      []TransientKey // the key of each slot
+	// index is an open-addressing table of slot+1 (0 is empty), at most half full.
+	// A miss probes this small table only, not the keys. nil until len(keys) > transientScanLimit.
+	index []uint32
 }
 
 // newTransientStorage creates a new instance of a transientStorage.
@@ -121,35 +130,52 @@ func (t transientStorage) add(addr accounts.Address, key *TransientKey) (*transi
 }
 
 func (s *transientSlots) find(key *TransientKey) int {
-	if s.index != nil {
-		if i, ok := s.index[*key]; ok {
-			return i
+	if s.index == nil {
+		for i := range s.keys {
+			if s.keys[i] == *key {
+				return i
+			}
 		}
 		return -1
 	}
-	for i := range s.keys {
-		if s.keys[i] == *key {
-			return i
+	mask := uint64(len(s.index) - 1)
+	for h := transientHash(key); ; h++ {
+		v := s.index[h&mask]
+		if v == 0 {
+			return -1
+		}
+		if s.keys[v-1] == *key {
+			return int(v - 1)
 		}
 	}
-	return -1
 }
 
 func (s *transientSlots) add(key *TransientKey) int {
 	i := len(s.values)
 	s.values = append(s.values, uint256.Int{})
 	s.journaled = append(s.journaled, 0)
-	if s.index != nil {
-		s.index[*key] = i
-		return i
-	}
 	s.keys = append(s.keys, *key)
-	if len(s.keys) > transientScanLimit {
-		s.index = make(map[TransientKey]int, 2*len(s.keys))
+	switch {
+	case s.index != nil && 2*len(s.keys) <= len(s.index):
+		s.insert(i)
+	case len(s.keys) > transientScanLimit:
+		s.index = make([]uint32, 1<<bits.Len(uint(2*len(s.keys))))
 		for j := range s.keys {
-			s.index[s.keys[j]] = j
+			s.insert(j)
 		}
-		s.keys = nil
 	}
 	return i
+}
+
+func (s *transientSlots) insert(slot int) {
+	mask := uint64(len(s.index) - 1)
+	h := transientHash(&s.keys[slot])
+	for s.index[h&mask] != 0 {
+		h++
+	}
+	s.index[h&mask] = uint32(slot + 1)
+}
+
+func transientHash(key *TransientKey) uint64 {
+	return maphash.Bytes(transientSeed, unsafe.Slice((*byte)(unsafe.Pointer(key)), unsafe.Sizeof(*key)))
 }
