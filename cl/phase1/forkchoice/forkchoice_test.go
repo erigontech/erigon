@@ -2464,6 +2464,8 @@ func (g *getFinalizedExecutionHashForkGraph) MarkHeaderAsInvalid(common.Hash) {
 	panic("not used")
 }
 
+func (g *getFinalizedExecutionHashForkGraph) MarkFailedStateTransition(common.Hash, uint64) {}
+
 func (g *getFinalizedExecutionHashForkGraph) IsBlockInvalid(common.Hash) bool {
 	return false
 }
