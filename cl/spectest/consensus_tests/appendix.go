@@ -23,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 )
 
 var TestFormats = spectest.Appendix{}
@@ -56,7 +57,8 @@ func init() {
 		With("historical_summaries_update", historicalSummariesUpdateTest).
 		With("builder_pending_payments", builderPendingPaymentsTest).
 		With("pending_deposits_churn", pendingDepositTest).
-		With("ptc_window", ptcWindowTest)
+		With("ptc_window", ptcWindowTest).
+		With("attesting_set_update", NewEpochProcessing(statechange.ProcessAttestingSetUpdate))
 	TestFormats.Add("finality").
 		With("finality", FinalityFinality)
 	TestFormats.Add("fork_choice").
@@ -324,6 +326,12 @@ func addSszTests() {
 		With("Attestations", sszStaticTestNewObjectByFunc(func(v clparams.StateVersion) *solid.ListSSZ[*solid.Attestation] {
 			return cltypes.NewBeaconBody(&clparams.MainnetBeaconConfig, v).Attestations
 		}, runAfterVersion(clparams.GloasVersion))).
+		With("AttestingSet", sszStaticTestNewObjectByFunc(func(clparams.StateVersion) *solid.AttestingSet {
+			return solid.NewAttestingSet(0, solid.NewAttestingSetIndices(solid.DefaultAttestingSetLimit), solid.NewAttestingSetIndices(solid.DefaultAttestingSetLimit), 0)
+		}, runAfterVersion(clparams.IzarVersion))).
+		With("AttestingSetIndices", sszStaticTestNewObjectByFunc(func(clparams.StateVersion) *solid.AttestingSetIndices {
+			return solid.NewAttestingSetIndices(solid.DefaultAttestingSetLimit)
+		}, runAfterVersion(clparams.IzarVersion))).
 		With("AttesterSlashings", sszStaticTestNewObjectByFunc(func(v clparams.StateVersion) *solid.ListSSZ[*cltypes.AttesterSlashing] {
 			return cltypes.NewBeaconBody(&clparams.MainnetBeaconConfig, v).AttesterSlashings
 		}, runAfterVersion(clparams.GloasVersion))).

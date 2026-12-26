@@ -45,13 +45,45 @@ func GetUnslashedIndiciesSet(cfg *clparams.BeaconChainConfig, previousEpoch uint
 	return flagsUnslashedIndiciesSet
 }
 
+func GetUnslashedIndiciesSetForIndices(cfg *clparams.BeaconChainConfig, activeIndices []uint32, validatorSet *solid.ValidatorSet, previousEpochParticipation *solid.ParticipationBitList) [][]bool {
+	weights := cfg.ParticipationWeights()
+	flagsUnslashedIndiciesSet := make([][]bool, len(weights))
+	for i := range weights {
+		flagsUnslashedIndiciesSet[i] = make([]bool, validatorSet.Length())
+	}
+
+	for _, idx := range activeIndices {
+		validatorIndex := int(idx)
+		if validatorIndex < 0 || validatorIndex >= validatorSet.Length() {
+			continue
+		}
+		if validatorSet.Get(validatorIndex).Slashed() {
+			continue
+		}
+		participation := cltypes.ParticipationFlags(previousEpochParticipation.Get(validatorIndex))
+		for i := range weights {
+			flagsUnslashedIndiciesSet[i][validatorIndex] = participation.HasFlag(i)
+		}
+	}
+
+	return flagsUnslashedIndiciesSet
+}
+
+func GetUnslashedIndiciesSetForState(s abstract.BeaconState) [][]bool {
+	prevEpoch := state.PreviousEpoch(s)
+	if s.Version() >= clparams.IzarVersion {
+		return GetUnslashedIndiciesSetForIndices(s.BeaconConfig(), s.GetActiveValidatorsIndices(prevEpoch), s.ValidatorSet(), s.PreviousEpochParticipation())
+	}
+	return GetUnslashedIndiciesSet(s.BeaconConfig(), prevEpoch, s.ValidatorSet(), s.PreviousEpochParticipation())
+}
+
 // ProcessEpoch process epoch transition.
 func ProcessEpoch(s abstract.BeaconState) error {
 	defer monitor.ObserveElaspedTime(monitor.EpochProcessingTime).End()
 	eligibleValidators := state.EligibleValidatorsIndicies(s)
 	var unslashedIndiciesSet [][]bool
 	if s.Version() >= clparams.AltairVersion {
-		unslashedIndiciesSet = GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
+		unslashedIndiciesSet = GetUnslashedIndiciesSetForState(s)
 	}
 	if err := ProcessJustificationBitsAndFinality(s, unslashedIndiciesSet); err != nil {
 		return err

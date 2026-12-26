@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/crypto/pq"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
@@ -626,8 +627,14 @@ func validateProposerSlashing(
 		if err != nil {
 			return "reject"
 		}
-		pk := proposer.PublicKey()
-		valid, err := bls.Verify(signedHeader.Signature[:], signingRoot[:], pk[:])
+		var valid bool
+		if s.Version() >= clparams.IzarVersion {
+			err = pq.XMSSVerify(proposer.XMSSPublicKey(), pq.SigningMessage(signingRoot), signedHeader.XMSSSignature)
+			valid = err == nil
+		} else {
+			pk := proposer.PublicKey()
+			valid, err = bls.Verify(signedHeader.Signature[:], signingRoot[:], pk[:])
+		}
 		if err != nil || !valid {
 			return "reject"
 		}

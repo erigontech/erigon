@@ -281,3 +281,56 @@ func TestBlockVerificationObserverIsolation(t *testing.T) {
 	require.Equal(t, []uint64{11}, callsA)
 	require.Equal(t, []uint64{22}, callsB)
 }
+
+func TestProcessAttesterSlashingSkipsSignaturesWithoutFullValidation(t *testing.T) {
+	s := newPQState(t, 64)
+	cfg := s.BeaconConfig()
+	v := solid.NewValidatorPQ()
+	v.SetActivationEpoch(0)
+	v.SetExitEpoch(cfg.FarFutureEpoch)
+	v.SetWithdrawableEpoch(cfg.FarFutureEpoch)
+	v.SetEffectiveBalance(cfg.MinActivationBalance)
+	require.NoError(t, s.AddValidator(v, cfg.MinActivationBalance))
+	// ProcessAttesterSlashing calls SlashValidator which reads attesting set balance at current epoch.
+	sets := solid.NewAttestingSets(int(cfg.AttestingSetEpochs), int(cfg.AttestingSetLimit))
+	epoch := state.Epoch(s)
+	sets.Set(int(epoch%cfg.AttestingSetEpochs), solid.NewAttestingSet(
+		epoch,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), 0),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit)),
+		0,
+	))
+	s.SetAttestingSets(sets)
+
+	makeIndexed := func(index uint64, targetRoot byte, sigCount int) *cltypes.IndexedAttestation {
+		att := cltypes.NewIndexedAttestation(clparams.IzarVersion)
+		att.AttestingIndices.Append(index)
+		att.Data.Target.Epoch = 1
+		att.Data.Target.Root = common.Hash{targetRoot}
+		for range sigCount {
+			att.XMSSSignatures.Append(&solid.XMSSSignature{0x11})
+		}
+		return att
+	}
+
+	// Out-of-range index and mismatched signature count are still rejected without FullValidation.
+	bad := &cltypes.AttesterSlashing{
+		Attestation_1: makeIndexed(1, 1, 1),
+		Attestation_2: makeIndexed(1, 2, 1),
+	}
+	require.ErrorContains(t, transition.DefaultMachine.ProcessAttesterSlashing(s, bad), "out of range")
+	badCount := &cltypes.AttesterSlashing{
+		Attestation_1: makeIndexed(0, 1, 0),
+		Attestation_2: makeIndexed(0, 2, 1),
+	}
+	require.ErrorContains(t, transition.DefaultMachine.ProcessAttesterSlashing(s, badCount), "signature count")
+
+	// Dummy signatures fail with FullValidation and succeed without it.
+	slashing := &cltypes.AttesterSlashing{
+		Attestation_1: makeIndexed(0, 1, 1),
+		Attestation_2: makeIndexed(0, 2, 1),
+	}
+	require.ErrorContains(t, transition.ValidatingMachine.ProcessAttesterSlashing(s, slashing), "XMSS")
+	require.NoError(t, transition.DefaultMachine.ProcessAttesterSlashing(s, slashing))
+	require.True(t, s.ValidatorSet().Get(0).Slashed())
+}

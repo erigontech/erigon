@@ -1,6 +1,8 @@
 package genesisdb
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/spf13/afero"
@@ -40,24 +42,40 @@ func (g *genesisDB) Initialize(state *state.CachingBeaconState) error {
 	if err != nil {
 		return err
 	}
-	// No need to initialize.
-	if initialized || state == nil {
+	if state == nil || (initialized && g.beaconConfig.GetCurrentStateVersion(g.beaconConfig.GenesisEpoch) < clparams.IzarVersion) {
 		return nil
 	}
 	enc, err := state.EncodeSSZ(nil)
 	if err != nil {
 		return err
 	}
-	return afero.WriteFile(g.fs, genesisStateFileName, utils.CompressSnappy(enc), 0o644)
+	if !initialized {
+		return afero.WriteFile(g.fs, genesisStateFileName, utils.CompressSnappy(enc), 0o644)
+	}
+	stored, err := g.readGenesisSSZ()
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(stored, enc) {
+		return errors.New("the supplied genesis state differs from the one stored, check the genesis file, config and Erigon version that created the stored state, or use a new data directory")
+	}
+	return nil
 }
 
-func (g *genesisDB) ReadGenesisState() (*state.CachingBeaconState, error) {
+func (g *genesisDB) readGenesisSSZ() ([]byte, error) {
 	enc, err := afero.ReadFile(g.fs, genesisStateFileName)
 	if err != nil {
 		return nil, err
 	}
+	decompressed, err := utils.DecompressSnappy(enc, false)
+	if err != nil {
+		return nil, fmt.Errorf("stored %s is damaged, maybe by an interrupted first write, delete it and start again with the same genesis state, or use a new data directory: %w", genesisStateFileName, err)
+	}
+	return decompressed, nil
+}
 
-	decompressedEnc, err := utils.DecompressSnappy(enc, false)
+func (g *genesisDB) ReadGenesisState() (*state.CachingBeaconState, error) {
+	decompressedEnc, err := g.readGenesisSSZ()
 	if err != nil {
 		return nil, err
 	}

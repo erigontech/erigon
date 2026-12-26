@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
@@ -343,4 +344,69 @@ func TestProcessSlashingsIzarUsesAttestingSetBalance(t *testing.T) {
 
 	// total_balance = 64e9, adjusted = min(3 * 10e9, 64e9) = 30e9, penalty = (30e9 / 64) * 32 = 15e9.
 	requireValidatorBalance(t, s, 0, pqBalance-15_000_000_000)
+}
+
+func TestProcessEpochIzarUsesAttestingSetForExitedValidatorParticipation(t *testing.T) {
+	useFreshValidatorCaches(t)
+	s := pqEpochTestState(t, 64)
+	cfg := s.BeaconConfig()
+	prevEpoch := state.PreviousEpoch(s)
+	allFlags := cltypes.ParticipationFlags(0)
+	for flagIndex := range cfg.ParticipationWeightsForVersion(clparams.IzarVersion) {
+		allFlags = allFlags.Add(flagIndex)
+	}
+
+	// Validator 0 exited at prevEpoch but is still in the attesting set for prevEpoch.
+	require.NoError(t, s.SetExitEpochForValidatorAtIndex(0, prevEpoch))
+	require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(0, prevEpoch+cfg.MinValidatorWithdrawabilityDelay))
+	s.SetEpochParticipationForValidatorIndex(false, 0, allFlags)
+	require.NoError(t, s.SetValidatorInactivityScore(0, 20))
+
+	// Validator 1 is active but outside the attesting set for prevEpoch.
+	s.SetEpochParticipationForValidatorIndex(false, 1, allFlags)
+	// Validator 2 is slashed and inside the attesting set for prevEpoch.
+	require.NoError(t, s.SetValidatorSlashed(2, true))
+	require.NoError(t, s.SetWithdrawableEpochForValidatorAtIndex(2, prevEpoch+cfg.EpochsPerSlashingsVector/2))
+	s.SetEpochParticipationForValidatorIndex(false, 2, allFlags)
+
+	core := make([]uint64, 0, 63)
+	for i := range 64 {
+		if i != 1 {
+			core = append(core, uint64(i))
+		}
+	}
+	epoch := state.Epoch(s)
+	sets := solid.NewAttestingSets(int(cfg.AttestingSetEpochs), int(cfg.AttestingSetLimit))
+	sets.Set(int(prevEpoch%cfg.AttestingSetEpochs), solid.NewAttestingSet(
+		prevEpoch,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), core...),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit)),
+		0,
+	))
+	sets.Set(int(epoch%cfg.AttestingSetEpochs), solid.NewAttestingSet(
+		epoch,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), core[1:]...),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit)),
+		0,
+	))
+	sets.Set(int((epoch+1)%cfg.AttestingSetEpochs), solid.NewAttestingSet(
+		epoch+1,
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit), core[1:]...),
+		solid.NewAttestingSetIndices(int(cfg.AttestingSetLimit)),
+		0,
+	))
+	s.SetAttestingSets(sets)
+
+	require.NoError(t, statechange.ProcessEpoch(s))
+
+	// Validator 0 attested timely target while unslashed and in the attesting set: 20 - 1 - 16 = 3.
+	score0, err := s.ValidatorInactivityScore(0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), score0)
+	// Validator 0 is the only unslashed participating validator, so it earns positive net rewards.
+	bal0, err := s.ValidatorBalance(0)
+	require.NoError(t, err)
+	require.Greater(t, bal0, uint64(pqBalance))
+	// Validator 1 is outside the attesting set and earns nothing.
+	requireValidatorBalance(t, s, 1, pqBalance)
 }
