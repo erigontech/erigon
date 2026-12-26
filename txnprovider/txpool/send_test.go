@@ -69,8 +69,24 @@ func TestNewPeerAnnouncementsBoundStalledSentry(t *testing.T) {
 			require.Equal(t, []PeerID{peers[0], peers[1], peers[0], peers[1]}, received)
 			received = nil
 			<-done
-			require.Equal(t, sentrySendTimeout, time.Since(start))
+			require.Equal(t, time.Second+sentrySendTimeout, time.Since(start))
 		}
+	})
+}
+
+func TestNewPeerAnnouncementsAllowSlowProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := sentryproto.NewMockSentryClient(gomock.NewController(t))
+		peers := toPeerIDs(make([]byte, 50)...)
+		const n = 30_000
+		types, sizes, hashes := make([]byte, n), make([]uint32, n), make([]byte, 32*n)
+		client.EXPECT().SendMessageById(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ *sentryproto.SendMessageByIdRequest, _ ...grpc.CallOption) (*sentryproto.SentPeers, error) {
+				time.Sleep(10 * time.Millisecond)
+				return nil, nil
+			}).Times(len(peers) * len(announcementPackets(types, sizes, hashes)))
+		sender := NewSend(t.Context(), []sentryproto.SentryClient{client}, log.New())
+		sender.PropagatePooledTxnsToPeersList(peers, types, sizes, hashes)
 	})
 }
 
@@ -96,6 +112,15 @@ func TestNewPeerAnnouncementsStopOnShutdown(t *testing.T) {
 		<-done
 		require.Equal(t, start, time.Now())
 	})
+}
+
+func TestCancelledPoolSkipsSentryRPCs(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	client := sentryproto.NewMockSentryClient(gomock.NewController(t))
+	sender := NewSend(ctx, []sentryproto.SentryClient{client}, log.New())
+	sender.PropagatePooledTxnsToPeersList(toPeerIDs(1), []byte{0}, []uint32{10}, toHashes(1))
+	sender.BroadcastPooledTxns(testRlps(1), 1)
 }
 
 func TestPooledTxnsBoundStalledRandomSend(t *testing.T) {
@@ -129,11 +154,10 @@ func TestPooledTxnsBoundStalledRandomSend(t *testing.T) {
 				var counts []int
 				if kind == "broadcast" {
 					counts = sender.BroadcastPooledTxns(testRlps(2), 2)
-					require.Equal(t, []int{2, 2}, counts)
 				} else {
 					counts = sender.AnnouncePooledTxns([]byte{0, 1}, []uint32{10, 15}, toHashes(1, 42), 2)
-					require.Equal(t, []int{3, 3}, counts)
 				}
+				require.Equal(t, []int{3, 3}, counts)
 				require.Equal(t, start, sentAt)
 				require.Equal(t, sentrySendTimeout, time.Since(start))
 			})

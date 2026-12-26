@@ -50,6 +50,7 @@ const (
 	// packets. Adding the last transaction can push a batch over the target.
 	p2pTxPacketLimit = 100 * 1024
 
+	// Bound each sentry RPC like a transaction fetch, regardless of batch size.
 	sentrySendTimeout = 5 * time.Second
 )
 
@@ -59,20 +60,13 @@ func (f *Send) notifyTests() {
 	}
 }
 
-// One deadline covers all packets and peers. Each sentry makes progress independently.
-func (f *Send) forEachSentry(send func(context.Context, int, sentryproto.SentryClient)) {
-	ctx, cancel := context.WithTimeout(f.ctx, sentrySendTimeout)
-	defer cancel()
+func (f *Send) forEachSentry(send func(int, sentryproto.SentryClient)) {
 	var wg sync.WaitGroup
 	for i, client := range f.sentryClients {
 		if ready, ok := client.(interface{ Ready() bool }); ok && !ready.Ready() {
 			continue
 		}
-		if len(f.sentryClients) == 1 {
-			send(ctx, i, client)
-			return
-		}
-		wg.Go(func() { send(ctx, i, client) })
+		wg.Go(func() { send(i, client) })
 	}
 	wg.Wait()
 }
@@ -120,34 +114,36 @@ func announcementPackets(types []byte, sizes []uint32, hashes []byte) []txPacket
 func (f *Send) AnnouncePooledTxns(types []byte, sizes []uint32, hashes Hashes, maxPeers uint64) []int {
 	defer f.notifyTests()
 	if len(types) == 0 {
-		return []int{}
+		return nil
 	}
 	return f.sendToRandomPeers(sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68, announcementPackets(types, sizes, hashes), maxPeers)
 }
 
 func (f *Send) sendToRandomPeers(id sentryproto.MessageId, packets []txPacket, maxPeers uint64) []int {
-	type reply struct {
-		count int
-		ok    bool
-	}
-	replies := make([][]reply, len(packets))
+	replies := make([][]int, len(packets))
 	for j := range packets {
-		replies[j] = make([]reply, len(f.sentryClients))
+		replies[j] = make([]int, len(f.sentryClients))
 	}
-	f.forEachSentry(func(ctx context.Context, i int, client sentryproto.SentryClient) {
+	f.forEachSentry(func(i int, client sentryproto.SentryClient) {
 		for j, packet := range packets {
-			if ctx.Err() != nil {
+			if f.ctx.Err() != nil {
 				return
 			}
+			ctx, cancel := context.WithTimeout(f.ctx, sentrySendTimeout)
 			peers, err := client.SendMessageToRandomPeers(ctx, &sentryproto.SendMessageToRandomPeersRequest{
 				Data:     &sentryproto.OutboundMessageData{Id: id, Data: packet.data},
 				MaxPeers: maxPeers,
 			})
+			cancel()
 			if err != nil {
+				if ctx.Err() == context.DeadlineExceeded {
+					f.logger.Warn("[txpool.send] sentry timed out, stopping batch", "sentry", i, "id", id)
+					return
+				}
 				f.logger.Debug("[txpool.send] SendMessageToRandomPeers", "id", id, "err", err)
 			}
 			if peers != nil {
-				replies[j][i] = reply{count: len(peers.Peers), ok: true}
+				replies[j][i] = len(peers.Peers)
 			}
 		}
 	})
@@ -155,17 +151,9 @@ func (f *Send) sendToRandomPeers(id sentryproto.MessageId, packets []txPacket, m
 	sentTo := make([]int, packets[len(packets)-1].end)
 	start := 0
 	for j, packet := range packets {
-		// Broadcasts report the last reply in sentry order, announcements the sum.
 		count := 0
-		for _, r := range replies[j] {
-			if !r.ok {
-				continue
-			}
-			if id == sentryproto.MessageId_TRANSACTIONS_66 {
-				count = r.count
-			} else {
-				count += r.count
-			}
+		for _, sent := range replies[j] {
+			count += sent
 		}
 		for ; start < packet.end; start++ {
 			sentTo[start] = count
@@ -181,18 +169,24 @@ func (f *Send) PropagatePooledTxnsToPeersList(peers []PeerID, types []byte, size
 	}
 
 	packets := announcementPackets(types, sizes, hashes)
-	f.forEachSentry(func(ctx context.Context, _ int, client sentryproto.SentryClient) {
+	f.forEachSentry(func(i int, client sentryproto.SentryClient) {
 		for _, packet := range packets {
 			for _, peer := range peers {
-				if ctx.Err() != nil {
+				if f.ctx.Err() != nil {
 					return
 				}
 				// The sentry checks both the destination and the negotiated protocol.
+				ctx, cancel := context.WithTimeout(f.ctx, sentrySendTimeout)
 				_, err := client.SendMessageById(ctx, &sentryproto.SendMessageByIdRequest{
 					PeerId: peer,
 					Data:   &sentryproto.OutboundMessageData{Id: sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68, Data: packet.data},
 				})
+				cancel()
 				if err != nil {
+					if ctx.Err() == context.DeadlineExceeded {
+						f.logger.Warn("[txpool.send] sentry timed out, stopping batch", "sentry", i, "id", sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68)
+						return
+					}
 					f.logger.Debug("[txpool.send] PropagatePooledTxnsToPeersList", "err", err)
 				}
 			}
