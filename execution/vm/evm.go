@@ -416,7 +416,8 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 // beginCall runs a CALL up to the callee's code. When the callee has code, it sets f.enter and the
 // caller runs f.contract, then endCall; otherwise the results are final.
 func (evm *EVM) beginCall(f *callFrame, caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int, bailout bool, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	*f = callFrame{typ: CALL, depth: evm.depth, caller: caller, addr: addr, gas: gas}
+	f.typ, f.depth, f.caller, f.addr, f.gas = CALL, evm.depth, caller, addr, gas
+	f.snapshotTaken, f.enter, f.child = false, false, nil
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -549,7 +550,8 @@ func (evm *EVM) callCode(caller accounts.Address, addr accounts.Address, input [
 }
 
 func (evm *EVM) beginCallCode(f *callFrame, caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	*f = callFrame{typ: CALLCODE, depth: evm.depth, caller: caller, addr: addr, gas: gas}
+	f.typ, f.depth, f.caller, f.addr, f.gas = CALLCODE, evm.depth, caller, addr, gas
+	f.snapshotTaken, f.enter, f.child = false, false, nil
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -629,7 +631,8 @@ func (evm *EVM) delegateCall(caller accounts.Address, callerAddress accounts.Add
 }
 
 func (evm *EVM) beginDelegateCall(f *callFrame, caller accounts.Address, callerAddress accounts.Address, addr accounts.Address, input []byte, value uint256.Int, gas mdgas.MdGas, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	*f = callFrame{typ: DELEGATECALL, depth: evm.depth, caller: caller, addr: addr, gas: gas}
+	f.typ, f.depth, f.caller, f.addr, f.gas = DELEGATECALL, evm.depth, caller, addr, gas
+	f.snapshotTaken, f.enter, f.child = false, false, nil
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -699,7 +702,8 @@ func (evm *EVM) staticCall(caller accounts.Address, addr accounts.Address, input
 }
 
 func (evm *EVM) beginStaticCall(f *callFrame, caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
-	*f = callFrame{typ: STATICCALL, depth: evm.depth, caller: caller, addr: addr, gas: gas}
+	f.typ, f.depth, f.caller, f.addr, f.gas = STATICCALL, evm.depth, caller, addr, gas
+	f.snapshotTaken, f.enter, f.child = false, false, nil
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -803,10 +807,30 @@ func (evm *EVM) runCall(f *callFrame, ret []byte, gasRemaining mdgas.MdGas, gasU
 	return evm.endCall(f, ret, gasRemaining, gasUsed, err)
 }
 
-// endCall finishes a call after the callee's code ran.
+// runFrame is runCall for the top frame, which the callee's own calls may move in memory.
+func (evm *EVM) runFrame() ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+	i := len(evm.frameStacks.frames) - 1
+	f := &evm.frameStacks.frames[i]
+	ret, gasRemaining, gasUsed, err := evm.Run(f.contract, f.gas, f.input, f.readOnly)
+	return evm.endCall(&evm.frameStacks.frames[i], ret, gasRemaining, gasUsed, err)
+}
+
+// endCall finishes a call after the callee's code ran: settleCall and closeCall, without the calls.
 func (evm *EVM) endCall(f *callFrame, ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
-	err = evm.settleCall(f, &gasRemaining, &gasUsed, err)
-	evm.closeCall(f, ret, &gasRemaining, &gasUsed, err)
+	if err == nil && f.typ == CALL && f.depth == 0 {
+		err = evm.commitPendingDelegations()
+	}
+	if err != nil || evm.config.RestoreState {
+		evm.handleFrameRevert(&gasRemaining, &gasUsed, err, f.snapshot, f.gas.State)
+	}
+	if f.typ == CALL && f.depth == 0 {
+		evm.txOutput = nil
+	}
+	evm.intraBlockState.PopSnapshot(f.snapshot) // a callee with code runs after the snapshot
+	gasUsed.Execution = deriveFrameExecutionGasUsed(f.gas.Total(), gasRemaining.Total(), gasUsed.State)
+	if f.gasTracing {
+		evm.captureEnd(f.depth, f.typ, f.caller, f.addr, gasRemaining, gasUsed, ret, err)
+	}
 	return ret, gasRemaining, gasUsed, err
 }
 

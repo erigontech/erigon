@@ -1250,22 +1250,16 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	}
 
 	scope.forwardStateGas(evm.config.Tracer)
-	var local callFrame
-	f := &local
-	if scope.flat {
-		f = evm.pushFrame()
-	}
+	f := evm.pushFrame()
 	ret, returnGas, childGasUsage, err := evm.beginCall(f, scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */, &scope.callee)
 	if f.enter {
 		if scope.flat {
 			f.retOffset, f.retSize = retOffset, retSize
 			return pc, nil, errEnterFrame
 		}
-		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
+		ret, returnGas, childGasUsage, err = evm.runFrame()
 	}
-	if scope.flat {
-		evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
-	}
+	evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
 	scope.callReturned(evm, CALL, retOffset, retSize, ret, returnGas, childGasUsage, err)
 	return pc, ret, nil
 }
@@ -1326,22 +1320,16 @@ func opCallCode(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error)
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	var local callFrame
-	f := &local
-	if scope.flat {
-		f = evm.pushFrame()
-	}
+	f := evm.pushFrame()
 	ret, returnGas, childGasUsage, err := evm.beginCallCode(f, scope.Contract.Address(), toAddr, args, gas, *value, &scope.callee)
 	if f.enter {
 		if scope.flat {
 			f.retOffset, f.retSize = retOffset, retSize
 			return pc, nil, errEnterFrame
 		}
-		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
+		ret, returnGas, childGasUsage, err = evm.runFrame()
 	}
-	if scope.flat {
-		evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
-	}
+	evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
 	scope.callReturned(evm, CALLCODE, retOffset, retSize, ret, returnGas, childGasUsage, err)
 	return pc, ret, nil
 }
@@ -1361,22 +1349,16 @@ func opDelegateCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	var local callFrame
-	f := &local
-	if scope.flat {
-		f = evm.pushFrame()
-	}
+	f := evm.pushFrame()
 	ret, returnGas, childGasUsage, err := evm.beginDelegateCall(f, scope.Contract.addr, scope.Contract.caller, toAddr, args, scope.Contract.value, gas, &scope.callee)
 	if f.enter {
 		if scope.flat {
 			f.retOffset, f.retSize = retOffset, retSize
 			return pc, nil, errEnterFrame
 		}
-		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
+		ret, returnGas, childGasUsage, err = evm.runFrame()
 	}
-	if scope.flat {
-		evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
-	}
+	evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
 	scope.callReturned(evm, DELEGATECALL, retOffset, retSize, ret, returnGas, childGasUsage, err)
 	return pc, ret, nil
 }
@@ -1406,22 +1388,16 @@ func opStaticCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, erro
 
 	scope.forwardStateGas(evm.config.Tracer)
 
-	var local callFrame
-	f := &local
-	if scope.flat {
-		f = evm.pushFrame()
-	}
+	f := evm.pushFrame()
 	ret, returnGas, childGasUsage, err := evm.beginStaticCall(f, scope.Contract.Address(), toAddr, args, gas, &scope.callee)
 	if f.enter {
 		if scope.flat {
 			f.retOffset, f.retSize = retOffset, retSize
 			return pc, nil, errEnterFrame
 		}
-		ret, returnGas, childGasUsage, err = evm.runCall(f, ret, returnGas, childGasUsage, err)
+		ret, returnGas, childGasUsage, err = evm.runFrame()
 	}
-	if scope.flat {
-		evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
-	}
+	evm.frameStacks.frames = evm.frameStacks.frames[:len(evm.frameStacks.frames)-1]
 	scope.callReturned(evm, STATICCALL, retOffset, retSize, ret, returnGas, childGasUsage, err)
 	return pc, ret, nil
 }

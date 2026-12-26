@@ -879,52 +879,33 @@ func (evm *EVM) startFrame(ctx *CallContext, flat bool) {
 
 var errEnterFrame = errors.New("enter call frame")
 
-// switchFrame moves the loop into the callee of the top frame on errEnterFrame, or else back to
-// the caller after the callee stopped with ret and err.
+// switchFrame moves the loop into the callee of the top frame on errEnterFrame, as Run would
+// start it, or else back to the caller after the callee stopped with ret and err.
 func (evm *EVM) switchFrame(ctx *CallContext, ret []byte, err error) (*CallContext, uint64, []byte, error) {
+	frames := evm.frameStacks.frames
+	f := &frames[len(frames)-1]
 	if err == errEnterFrame { //nolint:errorlint // sentinel from the call opcodes
-		return evm.enterCallFrame(ctx), 0, nil, nil
+		f.parent = ctx
+		evm.returnData = nil
+		child := evm.getCallContext(&f.contract, f.input, f.gas)
+		f.child = child
+		evm.startFrame(child, true)
+		f.restoreReadonly = f.readOnly && !evm.readOnly
+		if f.restoreReadonly {
+			evm.readOnly = true
+		}
+		evm.depth++
+		return child, 0, nil, nil
 	}
-	if errors.Is(err, errStopToken) {
+	if err == errStopToken { //nolint:errorlint // never wrapped
 		err = nil
 	}
-	ctx = evm.leaveCallFrame(ctx, ret, err)
-	return ctx, ctx.savedPC + 1, evm.returnData, nil
-}
-
-// pushFrame returns a new top frame; the call's begin function fills it.
-func (evm *EVM) pushFrame() *callFrame {
-	evm.frameStacks.frames = slices.Grow(evm.frameStacks.frames, 1)[:len(evm.frameStacks.frames)+1]
-	return &evm.frameStacks.frames[len(evm.frameStacks.frames)-1]
-}
-
-// enterCallFrame opens the callee of the top frame in the caller's loop, as Run does for a callee it runs.
-func (evm *EVM) enterCallFrame(parent *CallContext) *CallContext {
-	f := &evm.frameStacks.frames[len(evm.frameStacks.frames)-1]
-	f.parent = parent
-	evm.returnData = nil
-	child := evm.getCallContext(&f.contract, f.input, f.gas)
-	f.child = child
-	evm.startFrame(child, true)
-	f.restoreReadonly = f.readOnly && !evm.readOnly
-	if f.restoreReadonly {
-		evm.readOnly = true
-	}
-	evm.depth++
-	return child
-}
-
-// leaveCallFrame closes the top frame's callee after it stopped with ret and err, ends the call
-// opcode in the caller and returns the caller.
-func (evm *EVM) leaveCallFrame(child *CallContext, ret []byte, err error) *CallContext {
-	n := len(evm.frameStacks.frames) - 1
-	f := &evm.frameStacks.frames[n]
 	if err != nil && evm.config.OnInitCodeOverrideError != nil {
-		evm.reportCreateError(child, err)
+		evm.reportCreateError(ctx, err)
 	}
-	gasRemaining := child.Gas()
-	gasUsed := mdgas.MdGasUsage{StateSpill: child.stateGasSpill, State: int64(f.gas.State) - int64(gasRemaining.State) + int64(child.stateGasSpill)}
-	evm.putCallContext(child)
+	gasRemaining := ctx.Gas()
+	gasUsed := mdgas.MdGasUsage{StateSpill: ctx.stateGasSpill, State: int64(f.gas.State) - int64(gasRemaining.State) + int64(ctx.stateGasSpill)}
+	evm.putCallContext(ctx)
 	if f.restoreReadonly {
 		evm.readOnly = false
 	}
@@ -932,9 +913,15 @@ func (evm *EVM) leaveCallFrame(child *CallContext, ret []byte, err error) *CallC
 	ret, gasRemaining, gasUsed, err = evm.endCall(f, ret, gasRemaining, gasUsed, err)
 	parent := f.parent
 	parent.callReturned(evm, f.typ, f.retOffset, f.retSize, ret, gasRemaining, gasUsed, err)
-	f.parent, f.child, f.input, f.contract = nil, nil, nil, Contract{}
-	evm.frameStacks.frames = evm.frameStacks.frames[:n]
-	return parent
+	f.parent, f.child, f.input, f.contract.Code = nil, nil, nil, nil
+	evm.frameStacks.frames = frames[:len(frames)-1]
+	return parent, parent.savedPC + 1, ret, nil
+}
+
+// pushFrame returns a new top frame; the call's begin function fills it.
+func (evm *EVM) pushFrame() *callFrame {
+	evm.frameStacks.frames = slices.Grow(evm.frameStacks.frames, 1)[:len(evm.frameStacks.frames)+1]
+	return &evm.frameStacks.frames[len(evm.frameStacks.frames)-1]
 }
 
 // unwindCallFrames releases the callees a loop left open when it panicked.
