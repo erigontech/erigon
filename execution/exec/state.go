@@ -139,6 +139,31 @@ type WorkerContext struct {
 	// transition); the executor's Block-STM scheduler-simulation tests replace it with
 	// a synthetic one (controlled reads/writes and timing) via SetExecuteOverride.
 	execute func(txTask *TxTask, evm *vm.EVM, ts *state.TransactionState) *TxResult
+
+	// idle hands work to the worker's goroutine; nil until the first Go.
+	idle chan func()
+}
+
+// Go runs f on this worker's goroutine, started on first use. Reusing one goroutine
+// saves deep EVM call chains from growing a fresh stack on every block. Close ends
+// the goroutine.
+func (rw *WorkerContext) Go(wg *sync.WaitGroup, f func()) {
+	wg.Add(1)
+	if rw.idle == nil {
+		// Capacity 1: Go is called only after the previous f has returned, so the
+		// send never blocks.
+		idle := make(chan func(), 1)
+		rw.idle = idle
+		go func() {
+			for f := range idle {
+				f()
+			}
+		}()
+	}
+	rw.idle <- func() {
+		defer wg.Done()
+		f()
+	}
 }
 
 // runTransition is the default executer: it runs the task's real state transition.
@@ -288,6 +313,10 @@ func (rw *WorkerContext) Close() {
 	}
 	_ = rw.bindTx(nil)
 	rw.flushCollector()
+	if rw.idle != nil {
+		close(rw.idle)
+		rw.idle = nil
+	}
 }
 
 func (rw *WorkerContext) flushCollector() {
