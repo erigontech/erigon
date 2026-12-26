@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	blob_storage_mock_services "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
 	"github.com/erigontech/erigon/common"
@@ -474,6 +475,7 @@ type unreadableColumnFs struct {
 	afero.Fs
 	path     string
 	failures atomic.Int32
+	reads    atomic.Int32
 }
 
 func (f *unreadableColumnFs) Open(name string) (afero.File, error) {
@@ -498,6 +500,7 @@ type unreadableColumnFile struct {
 
 func (f unreadableColumnFile) Read(p []byte) (int, error) {
 	if f.fs.failures.Add(-1) >= 0 {
+		f.fs.reads.Add(1)
 		return 0, syscall.EIO
 	}
 	return f.File.Read(p)
@@ -505,18 +508,104 @@ func (f unreadableColumnFile) Read(p []byte) (int, error) {
 
 func startRecoveryWithUnreadableColumn(t *testing.T, failures int32, configure ...func(*recoveryRun)) *gossipRecovery {
 	t.Helper()
-	const unreadable, storedColumns = 3, 100
+	g, _ := startRecoveryWithUnreadableColumnOf(t, 100, failures, configure...)
+	return g
+}
+
+func startRecoveryWithUnreadableColumnOf(t *testing.T, storedColumns uint64, failures int32, configure ...func(*recoveryRun)) (*gossipRecovery, *unreadableColumnFs) {
+	t.Helper()
+	const unreadable = 3
+	var fs *unreadableColumnFs
 	g := startGossipRecovery(t, false, append(configure, atFuluFromGenesis, func(r *recoveryRun) {
-		fs := &unreadableColumnFs{Fs: afero.NewMemMapFs(), path: fmt.Sprintf("%d/%s_%d", recoveryTestSlot/10_000, r.root, unreadable)}
+		fs = &unreadableColumnFs{Fs: afero.NewMemMapFs(), path: fmt.Sprintf("%d/%s_%d", recoveryTestSlot/10_000, r.root, unreadable)}
 		r.d.columnStorage = blob_storage.NewDataColumnStore(fs, r.d.beaconConfig, beaconevents.NewEventEmitter())
-		for column := range uint64(storedColumns) {
+		for column := range storedColumns {
 			r.storeColumn(t, column)
 		}
 		fs.failures.Store(failures)
 	})...)
 	_, err := g.d.columnStorage.ReadColumnSidecarByColumnIndex(t.Context(), recoveryTestSlot, g.root, unreadable+1)
 	require.NoError(t, err)
-	return g
+	return g, fs
+}
+
+func TestBlobRecoveryKeepsAnUnreadableColumnThatItCannotRebuild(t *testing.T) {
+	testColumnRepairModes(t, func(t *testing.T, configure func(*recoveryRun)) *gossipRecovery {
+		g, _ := startRecoveryWithUnreadableColumnOf(t, 64, 1, configure)
+		g.schedule(t)
+		return g
+	})
+}
+
+func TestBlobRecoveryRemovesAColumnThatStaysUnreadableSoThatBackfillRequestsIt(t *testing.T) {
+	g, fs := startRecoveryWithUnreadableColumnOf(t, 64, math.MaxInt32)
+	rpcClient, sentinel := newColumnResponseRPC(t, g.d.beaconConfig, recoveryTestSlot, g.columns[3:4])
+	sentinel.columnRequested = make(chan struct{})
+	sentinel.releaseColumn = make(chan struct{})
+	g.d.rpc = rpcClient
+	started := time.Now()
+
+	g.schedule(t)
+
+	require.Eventually(t, func() bool {
+		saved, err := g.d.columnStorage.GetSavedColumnIndex(t.Context(), recoveryTestSlot, g.root)
+		return err == nil && len(saved) == 63
+	}, 30*time.Second, 10*time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(started), 15*blobRecoveryValidationRetryInterval)
+	require.EqualValues(t, 5, fs.reads.Load())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- g.d.DownloadColumnsAndRecoverBlobs(ctx, []cltypes.ColumnSyncableSignedBlock{g.block})
+	}()
+	select {
+	case <-sentinel.columnRequested:
+	case <-time.After(30 * time.Second):
+		t.Error("backfill did not request columns")
+	}
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func TestBlobRecoveryKeepsAnUnreadableColumnWhenTheMatrixCannotBeRecovered(t *testing.T) {
+	g, fs := startRecoveryWithUnreadableColumnOf(t, 65, 1)
+	invalid := *g.columns[5]
+	invalid.Column = solid.NewStaticListSSZ[*cltypes.Cell](int(g.d.beaconConfig.MaxBlobCommittmentsPerBlock), cltypes.BytesPerCell)
+	for range g.columns[5].Column.Len() {
+		cell := &cltypes.Cell{}
+		for i := range cell {
+			cell[i] = 0xff
+		}
+		invalid.Column.Append(cell)
+	}
+	require.NoError(t, g.d.columnStorage.RemoveColumnSidecars(t.Context(), recoveryTestSlot, g.root, 5))
+	require.NoError(t, g.d.columnStorage.WriteColumnSidecars(t.Context(), g.root, 5, &invalid))
+
+	g.schedule(t)
+
+	require.Eventually(t, func() bool {
+		g.d.recoveringMutex.Lock()
+		defer g.d.recoveringMutex.Unlock()
+		_, owned := g.d.recoveryRequests[g.root]
+		return fs.reads.Load() == 1 && !owned
+	}, 30*time.Second, 10*time.Millisecond)
+	saved, err := g.d.columnStorage.GetSavedColumnIndex(t.Context(), recoveryTestSlot, g.root)
+	require.NoError(t, err)
+	require.Contains(t, saved, uint64(3))
+	require.Len(t, saved, 65)
+	g.requireNoBlobSidecars(t)
+}
+
+func TestBlobsFromColumnsKeepsAnUnreadableColumnThatRecoveryCannotRebuild(t *testing.T) {
+	testColumnRepairModes(t, func(t *testing.T, configure func(*recoveryRun)) *gossipRecovery {
+		g, _ := startRecoveryWithUnreadableColumnOf(t, 64, 2, configure)
+
+		_, _, err := g.blobsFromColumns([]uint64{0, 1}, false)
+
+		require.ErrorIs(t, err, ErrBlobsUnavailable)
+		return g
+	})
 }
 
 func TestBlobsFromColumnsReadsAColumnAgainAfterAFileReadError(t *testing.T) {
