@@ -57,6 +57,7 @@ import (
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/diagnostics/syscheck"
 )
 
 type Aggregator struct {
@@ -1252,6 +1253,9 @@ func (a *Aggregator) mergeLoopStep(ctx context.Context, toTxNum uint64) (somethi
 	}
 	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceMergeFilesBuilt})
 	a.integrateMergedDirtyFiles(in)
+	if dbg.LogNonRandomMmap {
+		syscheck.LogNonRandomFileMappings(a.logger, a.dirs.Snap)
+	}
 	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceMergeFilesPublished})
 	aggTx.Close()
 	a.observeMaintenance(ctx, MaintenanceEvent{Point: MaintenanceMergeComplete})
