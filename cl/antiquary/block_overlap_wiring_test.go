@@ -1088,6 +1088,43 @@ func TestStaleMarkerWithOnlyPublishedSegmentsIsRemoved(t *testing.T) {
 	}
 }
 
+func TestMarkerStaysWhenFirstPrivateSegmentIsGoneAndLaterSegmentRemains(t *testing.T) {
+	for _, mode := range []string{"archive", "freeze"} {
+		t.Run(mode, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			require.NoError(t, snaptype.WritePrivateMarker(dirs.Snap, 30_000))
+			writeStateFixture(t, dirs.Snap, "beaconblocks", 40_000, 50_000, log.New())
+
+			if mode == "archive" {
+				archive := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
+				assert.ErrorContains(t, CheckPrivateMarker(dirs, archive), "rejects --caplin.blocks-archive")
+			} else {
+				a := openLocalRangeNode(t, dirs, mdbxtest.NewTestDB(t, dbcfg.ChainDB), false)
+				require.NoError(t, a.antiquate())
+			}
+			require.FileExists(t, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
+		})
+	}
+}
+
+func TestPrivateSegmentKeepsMarkerBeforeAndAfterMerge(t *testing.T) {
+	const tier = snaptype.Erigon2MergeLimit
+	a := localRangeNode(t, false, localRangeSlots(0, tier, 500), common.Hash{}, tier+safetyMargin)
+	dumpLocalRange(t, a, 0, 30_000)
+	require.NoError(t, a.antiquate())
+	segment := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 30_000, 40_000).Path
+	require.FileExists(t, segment)
+	archive := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
+	require.ErrorContains(t, CheckPrivateMarker(a.dirs, archive), "--caplin.blocks-archive")
+	require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+
+	require.NoError(t, a.mergeBlocks())
+	require.NoFileExists(t, segment)
+	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path)
+	require.ErrorContains(t, CheckPrivateMarker(a.dirs, archive), "--caplin.blocks-archive")
+	require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+}
+
 func TestFailedDumpBelowAPublishedSegmentLeavesNoMarker(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(12_000, 52_000, 500), common.Hash{37}, 70_000)
 	dumpLocalRange(t, a, 20_000, 30_000)
