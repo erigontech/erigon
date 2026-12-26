@@ -116,6 +116,12 @@ func TestNewGloasSuccessorValidatorRejectsMalformedSuccessor(t *testing.T) {
 	malformed := makeGloasBlock(11, hash(0xaa), hash(0xbb))
 	malformed.Block.ParentRoot = anchorRoot
 	require.ErrorContains(t, validator(malformed), "transition GLOAS successor")
+
+	cfg.AttesterSlashingsDisabledEpoch = 1
+	malformed.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
+	err = validator(malformed)
+	require.ErrorContains(t, err, "transition GLOAS successor")
+	require.NotErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
 	require.Equal(t, uint64(10), anchorState.Slot())
 }
 
@@ -140,6 +146,7 @@ func TestBackwardBeaconDownloaderInitialCheckpointRejectedSuccessor(t *testing.T
 		} {
 			t.Run(fmt.Sprintf("full=%v/%s", full, test.name), func(t *testing.T) {
 				cfg := gloasFromGenesisConfig()
+				cfg.AttesterSlashingsDisabledEpoch = 0
 				target := makeGloasBlock(10, hash(0xaa), common.Hash{0x42})
 				parentBlockHash := hash(0xcc)
 				if full {

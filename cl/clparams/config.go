@@ -726,6 +726,8 @@ type BeaconChainConfig struct {
 	GloasForkVersion     ConfigForkVersion `yaml:"GLOAS_FORK_VERSION" spec:"true" json:"GLOAS_FORK_VERSION"`            // GloasForkVersion is used to represent the fork version for Gloas (Glamsterdam).
 	GloasForkEpoch       uint64            `yaml:"GLOAS_FORK_EPOCH" spec:"true" json:"GLOAS_FORK_EPOCH,string"`         // GloasForkEpoch is used to represent the assigned fork epoch for Gloas (Glamsterdam).
 
+	AttesterSlashingsDisabledEpoch uint64 `yaml:"ATTESTER_SLASHINGS_DISABLED_EPOCH" spec:"true" json:"ATTESTER_SLASHINGS_DISABLED_EPOCH,string"` // EIP-8560
+
 	ForkVersionSchedule map[common.Bytes4]VersionScheduleEntry `json:"-"` // Schedule of fork epochs by version.
 
 	// New values introduced in Altair hard fork 1.
@@ -864,7 +866,7 @@ func (b *BeaconChainConfig) GetBlobParameters(epoch uint64) BlobParameters {
 
 // AttesterSlashingsDisabled implements EIP-8560, which ends at Izar; the config has no Izar fork yet.
 func (b *BeaconChainConfig) AttesterSlashingsDisabled(slot uint64) bool {
-	return slot/b.SlotsPerEpoch >= b.GloasForkEpoch
+	return slot/b.SlotsPerEpoch >= b.AttesterSlashingsDisabledEpoch
 }
 
 func (b *BeaconChainConfig) GetScheduledGasLimit(epoch uint64) (uint64, bool) {
@@ -1179,6 +1181,8 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	GloasForkVersion:     0x07000000,
 	GloasForkEpoch:       math.MaxUint64,
 
+	AttesterSlashingsDisabledEpoch: math.MaxUint64,
+
 	// New values introduced in Altair hard fork 1.
 	// Participation flag indices.
 	TimelySourceFlagIndex: 0,
@@ -1296,6 +1300,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 
 func mainnetConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = 501248
 	cfg.GloasForkEpoch = 505600
 	cfg.GasLimitSchedule = []GasLimitScheduleEntry{
 		{Epoch: cfg.GloasForkEpoch, GasLimit: 200_000_000},
@@ -1352,6 +1357,11 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 		if _, ok := rawCfg[key]; !ok {
 			*epoch = math.MaxUint64
 		}
+	}
+
+	// A network without the key disables attester slashings from Gloas, not from mainnet's epoch.
+	if rawCfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"] == nil {
+		beaconCfg.AttesterSlashingsDisabledEpoch = beaconCfg.GloasForkEpoch
 	}
 
 	beaconCfg.InitializeForkSchedule()
@@ -1423,6 +1433,7 @@ func ApplyMinimalPreset(cfg *BeaconChainConfig) {
 
 func sepoliaConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = 373880
 	cfg.MinGenesisTime = 1655647200
 	cfg.GenesisDelay = 86400
 	cfg.MinGenesisActiveValidatorCount = 1300
@@ -1463,6 +1474,7 @@ func sepoliaConfig() BeaconChainConfig {
 
 func hoodiConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.AttesterSlashingsDisabledEpoch = 148672
 	cfg.ConfigName = "hoodi"
 	cfg.MinGenesisActiveValidatorCount = 16384
 	cfg.MinGenesisTime = 1742212800

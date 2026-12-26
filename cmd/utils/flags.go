@@ -1006,7 +1006,7 @@ var (
 	}
 	CaplinAcceptAttesterSlashingsFlag = cli.BoolFlag{
 		Name:  "caplin.accept-attester-slashings",
-		Usage: "Accept attester slashings from Gloas on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.",
+		Usage: "Accept attester slashings from ATTESTER_SLASHINGS_DISABLED_EPOCH on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.",
 	}
 	CaplinPayloadPreparationDisableFlag = cli.BoolFlag{
 		Name:  "caplin.payload-preparation.disable",

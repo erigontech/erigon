@@ -41,10 +41,11 @@ func newTestAttesterSlashing() *cltypes.AttesterSlashing {
 	return slashing
 }
 
-func newAttesterSlashingsDisabledTestStore(t *testing.T, gloasEpoch uint64) *ForkChoiceStore {
+func newAttesterSlashingsDisabledTestStore(t *testing.T, gloasEpoch, disabledEpoch uint64) *ForkChoiceStore {
 	t.Helper()
 	store, _, _ := newForkNodesTestStore(t)
 	store.beaconCfg.GloasForkEpoch = gloasEpoch
+	store.beaconCfg.AttesterSlashingsDisabledEpoch = disabledEpoch
 	store.beaconCfg.InitializeForkSchedule()
 	return store
 }
@@ -59,7 +60,7 @@ func newBlockWithAttesterSlashing(store *ForkChoiceStore, version clparams.State
 }
 
 func TestRejectsAttesterSlashings(t *testing.T) {
-	store := newAttesterSlashingsDisabledTestStore(t, 2)
+	store := newAttesterSlashingsDisabledTestStore(t, 1, 2)
 	slotsPerEpoch := store.beaconCfg.SlotsPerEpoch
 
 	for _, test := range []struct {
@@ -68,9 +69,9 @@ func TestRejectsAttesterSlashings(t *testing.T) {
 		accept bool
 		want   bool
 	}{
-		{name: "slot before Gloas", slot: 2*slotsPerEpoch - 1},
-		{name: "first Gloas slot", slot: 2 * slotsPerEpoch, want: true},
-		{name: "later Gloas slot", slot: 4 * slotsPerEpoch, want: true},
+		{name: "Gloas slot before the epoch", slot: 2*slotsPerEpoch - 1},
+		{name: "first slot of the epoch", slot: 2 * slotsPerEpoch, want: true},
+		{name: "later slot", slot: 4 * slotsPerEpoch, want: true},
 		{name: "enforcement off", slot: 2 * slotsPerEpoch, accept: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -83,24 +84,28 @@ func TestRejectsAttesterSlashings(t *testing.T) {
 func TestBlockAdmissionAttesterSlashings(t *testing.T) {
 	const blockSlot = 12 // above the finalized slot 0 and at the store slot
 	for _, test := range []struct {
-		name         string
-		gloasEpoch   uint64
-		version      clparams.StateVersion
-		slashings    int
-		accept       bool
-		storeAtGloas bool
-		rejected     bool
+		name          string
+		gloasEpoch    uint64
+		disabledEpoch uint64
+		version       clparams.StateVersion
+		slashings     int
+		accept        bool
+		storeAtEpoch  bool
+		rejected      bool
 	}{
 		{name: "Gloas block with a slashing", version: clparams.GloasVersion, slashings: 1, rejected: true},
 		{name: "Gloas block without slashings", version: clparams.GloasVersion},
+		{name: "Gloas block with a slashing before the epoch", disabledEpoch: 1, version: clparams.GloasVersion, slashings: 1},
+		{name: "Fulu block with a slashing from the epoch", gloasEpoch: 1, version: clparams.FuluVersion, slashings: 1, rejected: true},
+		{name: "Fulu block with a slashing the epoch before", gloasEpoch: 1, disabledEpoch: 1, version: clparams.FuluVersion, slashings: 1},
 		{name: "enforcement off", version: clparams.GloasVersion, slashings: 1, accept: true},
-		{name: "pre-Gloas block while the store is in Gloas", gloasEpoch: 1, version: clparams.FuluVersion, slashings: 1, storeAtGloas: true},
+		{name: "block before the epoch while the store is past it", gloasEpoch: 1, disabledEpoch: 1, version: clparams.FuluVersion, slashings: 1, storeAtEpoch: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			store := newAttesterSlashingsDisabledTestStore(t, test.gloasEpoch)
+			store := newAttesterSlashingsDisabledTestStore(t, test.gloasEpoch, test.disabledEpoch)
 			store.acceptAttesterSlashings = test.accept
-			if test.storeAtGloas {
-				store.timeMs.Store(slotStartTimeMs(store, test.gloasEpoch*store.beaconCfg.SlotsPerEpoch))
+			if test.storeAtEpoch {
+				store.timeMs.Store(slotStartTimeMs(store, test.disabledEpoch*store.beaconCfg.SlotsPerEpoch))
 			}
 			block := newBlockWithAttesterSlashing(store, test.version, blockSlot, test.slashings)
 
@@ -120,7 +125,7 @@ func TestBlockAdmissionAttesterSlashings(t *testing.T) {
 }
 
 func TestAttesterSlashingsAtFinalizedHorizonIsNoOp(t *testing.T) {
-	store := newAttesterSlashingsDisabledTestStore(t, 0)
+	store := newAttesterSlashingsDisabledTestStore(t, 0, 0)
 	block := newBlockWithAttesterSlashing(store, clparams.GloasVersion, 0, 1)
 
 	store.mu.RLock()
@@ -131,18 +136,18 @@ func TestAttesterSlashingsAtFinalizedHorizonIsNoOp(t *testing.T) {
 	require.NoError(t, store.OnBlock(t.Context(), block, false, false, false))
 }
 
-func TestAttesterSlashingWhenStoreEntersGloas(t *testing.T) {
+func TestAttesterSlashingWhenStoreReachesDisabledEpoch(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		fromBlock bool
 		want      error
 	}{
 		{name: "standalone slashing", want: ErrAttesterSlashingsDisabled},
-		{name: "slashing of an imported pre-Gloas block", fromBlock: true},
+		{name: "slashing of an imported block before the epoch", fromBlock: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
-			cfg.GloasForkEpoch = 1
+			cfg.AttesterSlashingsDisabledEpoch = 1
 			root := common.Hash{1}
 			anchor := state.New(&cfg)
 			key, err := bls.GenerateKey()
@@ -185,7 +190,7 @@ func TestAttesterSlashingWhenStoreEntersGloas(t *testing.T) {
 				}
 			}()
 			require.Equal(t, root, waitForStateLoad(t, graph.getStateStarted))
-			store.timeMs.Store(utils.SecondsToMilliseconds(cfg.GloasForkEpoch * cfg.SlotsPerEpoch * cfg.SecondsPerSlot))
+			store.timeMs.Store(utils.SecondsToMilliseconds(cfg.AttesterSlashingsDisabledEpoch * cfg.SlotsPerEpoch * cfg.SecondsPerSlot))
 			require.True(t, store.RejectsAttesterSlashings(store.Slot()))
 			close(graph.getStateRelease)
 			err = <-result
@@ -197,8 +202,8 @@ func TestAttesterSlashingWhenStoreEntersGloas(t *testing.T) {
 	}
 }
 
-func TestKnownAttesterSlashingFromGloasIsDisabled(t *testing.T) {
-	store := newAttesterSlashingsDisabledTestStore(t, 0)
+func TestKnownAttesterSlashingFromDisabledEpochIsDisabled(t *testing.T) {
+	store := newAttesterSlashingsDisabledTestStore(t, 1, 0)
 	store.operationsPool = pool.NewOperationsPool(store.beaconCfg)
 	slashing := newTestAttesterSlashing()
 	store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(slashing), slashing)
