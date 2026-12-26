@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
@@ -220,10 +221,8 @@ func TestGraphQLPendingTransactionsKeepThePoolSender(t *testing.T) {
 	sender := common.HexToAddress("0x02")
 	var rlpTx bytes.Buffer
 	require.NoError(t, (&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21_000, To: &common.Address{0x01}}}).MarshalBinary(&rlpTx))
-	api := &GraphQLAPIImpl{txPool: pendingPoolClient{reply: &txpoolproto.PendingReply{Txs: []*txpoolproto.PendingReply_Tx{{
-		Sender: gointerfaces.ConvertAddressToH160(sender),
-		RlpTx:  rlpTx.Bytes(),
-	}}}}}
+	pooled := &txpoolproto.PendingReply_Tx{Sender: gointerfaces.ConvertAddressToH160(sender), RlpTx: rlpTx.Bytes()}
+	api := &GraphQLAPIImpl{txPool: pendingPoolClient{reply: &txpoolproto.PendingReply{Txs: []*txpoolproto.PendingReply_Tx{pooled}}}}
 
 	txns, err := api.GetPendingTransactions(t.Context())
 	require.NoError(t, err)
@@ -231,4 +230,10 @@ func TestGraphQLPendingTransactionsKeepThePoolSender(t *testing.T) {
 	got, ok := txns[0].GetSender()
 	require.True(t, ok)
 	require.Equal(t, sender, got.Value())
+
+	for _, sender := range []*typesproto.H160{nil, {Lo: 1}} {
+		pooled.Sender = sender
+		_, err = api.GetPendingTransactions(t.Context())
+		require.ErrorIs(t, err, errNoPoolTxnSender)
+	}
 }
