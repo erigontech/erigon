@@ -443,7 +443,7 @@ func anySlashableIndex(s *state.CachingBeaconState, indices []uint64) (bool, err
 }
 
 func (f *ForkChoiceStore) recordAttesterSlashingLocked(attesterSlashing *cltypes.AttesterSlashing, intersection []uint64, anySlashed, fromBlock bool) error {
-	// The wall clock can cross the Gloas cutoff during signature verification.
+	// The wall clock can cross the EIP-8560 cutoff during signature verification.
 	if !fromBlock && f.RejectsStandaloneAttesterSlashings() {
 		return ErrAttesterSlashingsDisabled
 	}

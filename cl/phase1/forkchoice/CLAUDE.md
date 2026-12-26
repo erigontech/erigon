@@ -39,7 +39,7 @@ verified against the Go code in this repository.
 | `timing.go`: `recordBlockTimeliness`, `updateProposerBoostRoot`, `shouldApplyProposerBoostGloas` | Phase0 `record_block_timeliness`, `update_proposer_boost_root`; Gloas modified `record_block_timeliness`, `update_proposer_boost_root`, `should_apply_proposer_boost` |
 | `timing.go`: `isHeadWeak` | Phase0 proposer reorg helper; Gloas modified `is_head_weak` |
 | `on_tick.go`: `OnTick`, `onTickPerSlot` | Phase0 `on_tick`, `on_tick_per_slot`; Gloas inherits proposer-boost reset and unrealized checkpoint promotion |
-| `on_block.go`: `OnBlock` | Phase0 `on_block`; Bellatrix execution payload validation; Deneb blob availability; Electra execution requests; Gloas deferred payload/envelope processing; Fulu modified `on_block` data availability call |
+| `on_block.go`: `OnBlock` | Phase0 `on_block`; Bellatrix execution payload validation; Deneb blob availability; Electra execution requests; Gloas deferred payload/envelope processing; Fulu modified `on_block` data availability call and attester slashing rejection (EIP-8560), which Izar removes |
 | `on_block.go`: `verifyKzgCommitmentsAgainstTransactions` | Deneb execution payload blob versioned-hash checks; Electra/Fulu maximum blob count plumbing |
 | `on_block.go`: `isDataAvailable` | Deneb `is_data_available` for blob sidecars; pre-Gloas local blob storage path |
 | `on_block.go`: PeerDAS `IsDataAvailable` and `SyncColumnDataLater` branch inside `OnBlock` | Fulu modified `is_data_available`: data availability is checked by block root through data column sidecars, without passing `blob_kzg_commitments`; modified Fulu `on_block` calls it as `is_data_available(hash_tree_root(block))` |
@@ -76,7 +76,10 @@ only from the persisted finalized state (`finalized.ssz_snappy`), never a head s
   commitments to PeerDAS data-column retrieval by beacon block root. In this
   codebase, review the `OnBlock` Fulu branch and any `peerDas.IsDataAvailable`
   calls as the implementation of Fulu `is_data_available(beacon_block_root)`.
-- Fulu `on_block` only changes the data-availability assertion shape: it checks
+- Fulu `on_block` rejects a block with attester slashings from
+  `ATTESTER_SLASHINGS_DISABLED_EPOCH` until the Izar fork epoch (EIP-8560,
+  consensus-specs v1.7.3). It also
+  changes the data-availability assertion shape: it checks
   `is_data_available(hash_tree_root(block))` before `state_transition` and store
   mutation. Do not reintroduce a Fulu dependency on `block.body.blob_kzg_commitments`
   in fork choice.
