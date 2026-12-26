@@ -157,3 +157,20 @@ func TestTopLevelFrameKeepsNoJumpDests(t *testing.T) {
 	runFrames(evm, sharedCodes(t, 3))
 	require.Empty(t, evm.jumpDests)
 }
+
+func TestFrameWithoutJumpsDoesNotHideKeptAnalysis(t *testing.T) {
+	codes := sharedCodes(t, 2)
+	evm := &EVM{depth: 2}
+	runFrames(evm, codes) // keeps both bitmaps
+	for _, code := range codes {
+		key := code.Hash.Value()
+		jumpDestCache.Delete(key[:])
+	}
+
+	ctx := evm.getCallContext(&Contract{Code: codes[1].Bytes, CodeHash: codes[1].Hash}, nil, mdgas.MdGas{})
+	ctx.Contract.analysis = nil // a frame that ran no jump leaves no bitmap
+	evm.putCallContext(ctx)
+
+	ctx = evm.getCallContext(&Contract{Code: codes[1].Bytes, CodeHash: codes[1].Hash}, nil, mdgas.MdGas{})
+	require.NotNil(t, ctx.Contract.analysis, "a spare frame without a bitmap must not hide the kept one")
+}
