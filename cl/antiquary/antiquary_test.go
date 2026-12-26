@@ -21,7 +21,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -811,6 +814,36 @@ func (noopDownloaderClient) Download(context.Context, *downloaderproto.DownloadR
 	return nil
 }
 
+func TestLoopWarnsOnUnsupportedSnapgen(t *testing.T) {
+	for _, snapgen := range []bool{true, false} {
+		t.Run(fmt.Sprintf("snapgen=%t", snapgen), func(t *testing.T) {
+			a := &Antiquary{
+				cfg:     &clparams.BeaconChainConfig{DepositNetworkID: 42},
+				dirs:    datadir.New(t.TempDir()),
+				logger:  log.New(),
+				snapgen: snapgen,
+			}
+			require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
+			var warnings []*log.Record
+			a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+				if r.Lvl == log.LvlWarn {
+					warnings = append(warnings, r)
+				}
+				return false
+			}, log.DiscardHandler()))
+
+			require.NoError(t, a.Loop())
+			if !snapgen {
+				require.Empty(t, warnings)
+				return
+			}
+			require.Len(t, warnings, 1)
+			require.Contains(t, warnings[0].Msg, "--caplin.snapgen")
+			require.Equal(t, []any{"depositNetworkID", a.cfg.DepositNetworkID}, warnings[0].Ctx)
+		})
+	}
+}
+
 func TestLoopReturnsOnContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -1032,4 +1065,24 @@ func TestCanonicalHeadCapIsReportedOncePerInterval(t *testing.T) {
 
 	a.reportCanonicalHeadCap(9_998, 10_000, start.Add(10*time.Minute))
 	require.Equal(t, 2, strings.Count(buf.String(), "canonicalHead="))
+}
+
+func TestCheckPrivateMarkerDropsMarkerWithoutBeaconSegments(t *testing.T) {
+	archive := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
+	for _, withSegment := range []bool{false, true} {
+		t.Run(fmt.Sprint(withSegment), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			require.NoError(t, snaptype.WritePrivateMarker(dirs.Snap, 0))
+			if withSegment {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
+				err := CheckPrivateMarker(dirs, archive)
+				require.ErrorContains(t, err, "--caplin.blocks-archive")
+				require.ErrorContains(t, err, "remove "+filepath.Join(dirs.DataDir, "caplin")+", the beacon block segments and their indexes (*-beaconblocks.seg and *-beaconblocks.idx in "+dirs.Snap+")")
+				require.FileExists(t, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
+				return
+			}
+			require.NoError(t, CheckPrivateMarker(dirs, archive))
+			require.NoFileExists(t, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), "marker kept on a folder with no beacon segment")
+		})
+	}
 }

@@ -18,6 +18,9 @@ package antiquary
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"math"
 	"sync/atomic"
 	"time"
@@ -27,12 +30,14 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -107,6 +112,9 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 	blobBackfilled := &atomic.Bool{}
 	backfilled.Store(false)
 	blobBackfilled.Store(false)
+	if !blocks {
+		downloaderClient = nil
+	}
 	return &Antiquary{
 		mainDB:          mainDB,
 		blobStorage:     blobStorage,
@@ -137,11 +145,16 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 
 // Antiquate is the function that starts transactions seeding and shit, very cool but very shit too as a name.
 func (s *Antiquary) Loop() error {
-	if !s.blocks {
-		return nil // Just skip if we don't have a downloader
+	if !s.blocks && !s.snapgen {
+		if private, err := snaptype.HasPrivateMarker(s.dirs.Snap); err != nil || !private {
+			return err
+		}
 	}
 	// Skip if we don't support backfilling for the current network
 	if !clparams.SupportBackfilling(s.cfg.DepositNetworkID) {
+		if s.snapgen {
+			s.logger.Warn("[Antiquary] --caplin.snapgen has no effect on this network", "depositNetworkID", s.cfg.DepositNetworkID)
+		}
 		return nil
 	}
 	if s.downloader != nil {
@@ -207,7 +220,7 @@ func (s *Antiquary) Loop() error {
 	log.Info("[Caplin] Stat", "blocks-static", s.sn.BlocksAvailable(), "states-static", stateBlocksAvailable, "blobs-static", s.sn.FrozenBlobs(),
 		"state-history-enabled", s.states, "block-history-enabled", s.blocks, "blob-history-enabled", s.blobs, "snapgen", s.snapgen)
 
-	if err := pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, indexedTo, indexedTo, snaptype.CaplinMergeLimit); err != nil {
+	if err := s.pruneVisibleBlocks(indexedTo, indexedTo); err != nil {
 		return err
 	}
 
@@ -252,6 +265,9 @@ func (s *Antiquary) retirementTick(blocks, merges, blobs *retirementStep) {
 	blocks.attempt(s.shuttingDown)
 	merges.attempt(s.shuttingDown)
 
+	if !s.blocks {
+		return
+	}
 	if s.cfg.DenebForkEpoch == math.MaxUint64 {
 		return
 	}
@@ -379,7 +395,7 @@ func indexBeaconSnapshotBatch(tx kv.RwTx, from, to uint64, readHeader readBeacon
 	return nil
 }
 
-func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneTo, progress, batchLimit uint64) error {
+func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneFrom, pruneTo, progress, batchLimit uint64) error {
 	if batchLimit == 0 {
 		batchLimit = snaptype.CaplinMergeLimit
 	}
@@ -389,7 +405,7 @@ func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneTo,
 		start := time.Now()
 		if err := db.Update(ctx, func(tx kv.RwTx) error {
 			if pruneTo != 0 {
-				deleted, more, err := beacon_indicies.PruneBlocksLimit(tx, pruneTo, int(batchLimit))
+				deleted, more, err := beacon_indicies.PruneBlocksLimit(tx, pruneFrom, pruneTo, int(batchLimit))
 				if err != nil {
 					return err
 				}
@@ -425,11 +441,31 @@ func (s *Antiquary) antiquate() error {
 		return nil
 	}
 
+	view := s.sn.View()
+	searchFirstRange := !s.blocks && len(view.BeaconBlocks()) == 0
+	view.Close()
+
 	var from, to, canonicalHead uint64
 
 	if err := s.mainDB.View(s.ctx, func(roTx kv.Tx) error {
 		// read the last beacon snapshots
 		from = s.sn.BlocksAvailable() + 1
+		if searchFirstRange {
+			key, err := kv.FirstKey(roTx, kv.CanonicalBlockRoots)
+			if err != nil {
+				return err
+			}
+			body, err := kv.FirstKey(roTx, kv.BeaconBlocks)
+			if err != nil {
+				return err
+			}
+			if key != nil {
+				from = base_encoding.Decode64FromBytes4(key)
+				if body != nil {
+					from = max(from, binary.BigEndian.Uint64(body))
+				}
+			}
+		}
 		// read the finalized head
 		highest, err := beacon_indicies.ReadHighestFinalized(roTx)
 		if err != nil {
@@ -459,6 +495,9 @@ func (s *Antiquary) antiquate() error {
 	if uncapped > max(from, to) {
 		s.reportCanonicalHeadCap(canonicalHead, uncapped, time.Now())
 	}
+	if !s.blocks {
+		return s.antiquatePrivate(from, to, searchFirstRange)
+	}
 
 	if from >= to || to-from < snaptype.CaplinMergeLimit {
 		return nil
@@ -474,13 +513,7 @@ func (s *Antiquary) antiquate() error {
 	if err := freezeblocks.DumpBeaconBlocks(s.ctx, s.mainDB, from, to, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger); err != nil {
 		return err
 	}
-	if err := s.sn.OpenFolder(); err != nil {
-		return err
-	}
-	if err := pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, to, to-1, snaptype.CaplinMergeLimit); err != nil {
-		return err
-	}
-	if err := s.sn.OpenFolder(); err != nil {
+	if err := s.reopenAndPruneBlocks(to); err != nil {
 		return err
 	}
 	s.removeBlockOverlaps()
@@ -496,9 +529,85 @@ func (s *Antiquary) antiquate() error {
 	return nil
 }
 
+func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (err error) {
+	markedBefore, err := snaptype.HasPrivateMarker(s.dirs.Snap)
+	if err != nil {
+		return err
+	}
+	var unpublished []string
+	if !markedBefore {
+		if unpublished, err = beaconBlockSegments(s.dirs); err != nil {
+			return err
+		}
+	}
+	defer func() {
+		_, removeErr := removeUnusedPrivateMarker(s.dirs, unpublished)
+		err = errors.Join(err, removeErr)
+	}()
+	for from < to && to-from >= snaptype.CaplinMergeLimit {
+		rangeFrom, rangeTo := from, from+snaptype.CaplinMergeLimit
+		s.logger.Info("[Antiquary] Antiquating", "from", rangeFrom, "to", rangeTo)
+		if err := snaptype.WritePrivateMarker(s.dirs.Snap, rangeFrom); err != nil {
+			return err
+		}
+		err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(s.ctx, s.mainDB, rangeFrom, rangeTo, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger)
+		if errors.Is(err, freezeblocks.ErrBeaconBlocksRangeWait) {
+			return nil
+		}
+		if errors.Is(err, freezeblocks.ErrBeaconBlocksData) {
+			if searchFirstRange {
+				from = rangeTo
+				continue
+			}
+			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w; %s", rangeFrom, rangeTo, err, privateResyncSteps(s.dirs))
+		}
+		if err != nil {
+			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w", rangeFrom, rangeTo, err)
+		}
+		unpublished = nil
+		if err := s.reopenAndPruneBlocks(rangeTo); err != nil {
+			return err
+		}
+		s.removeBlockOverlaps()
+		searchFirstRange = false
+		from = max(rangeTo, (s.sn.BlocksAvailable()+1)/snaptype.CaplinMergeLimit*snaptype.CaplinMergeLimit)
+	}
+	return nil
+}
+
+func (s *Antiquary) reopenAndPruneBlocks(to uint64) error {
+	if err := s.sn.OpenFolder(); err != nil {
+		return err
+	}
+	return s.pruneVisibleBlocks(to, to-1)
+}
+
+func (s *Antiquary) pruneVisibleBlocks(to, progress uint64) error {
+	view := s.sn.View()
+	segments := view.BeaconBlocks()
+	var from, reach uint64
+	if len(segments) != 0 {
+		from, reach = segments[0].From(), segments[len(segments)-1].To()
+	}
+	view.Close()
+	if reach < to {
+		s.logger.Warn("[Antiquary] Visible beacon segments do not reach the prune bound, prune skipped", "to", to, "segments", len(segments))
+		return nil
+	}
+	if err := dir.FsyncDir(s.dirs.Snap); err != nil {
+		return err
+	}
+	return pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, from, to, progress, snaptype.CaplinMergeLimit)
+}
+
 func (s *Antiquary) mergeBlocks() error {
 	if !s.snapgen {
 		return nil
+	}
+	if !s.blocks {
+		if private, err := snaptype.HasPrivateMarker(s.dirs.Snap); err != nil || !private {
+			return err
+		}
 	}
 	merger := snapshotsync.NewMerger(s.dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
 	ranges := merger.FindMergeRanges(s.sn.Ranges(false), snaptype.CaplinEnums.BeaconBlocks)
@@ -510,6 +619,8 @@ func (s *Antiquary) mergeBlocks() error {
 	if s.downloader != nil {
 		onMerge = func(l []string) error { return s.downloader.Seed(s.ctx, l) }
 		onDelete = s.downloader.Delete
+	} else {
+		onMerge = func([]string) error { return dir.FsyncDir(s.dirs.Snap) }
 	}
 	if err := merger.Merge(s.ctx, &s.sn.BaseRoSnapshots, []snaptype.Type{snaptype.BeaconBlocks}, ranges[:1], s.sn.Dir(), true, onMerge, onDelete); err != nil {
 		return err
@@ -519,6 +630,10 @@ func (s *Antiquary) mergeBlocks() error {
 }
 
 func (s *Antiquary) removeBlockOverlaps() {
+	if err := dir.FsyncDir(s.dirs.Snap); err != nil {
+		s.logger.Warn("[Antiquary] Failed to sync snapshot folder before removing block overlaps", "err", err)
+		return
+	}
 	var onDelete func(l []string) error
 	if s.downloader != nil {
 		onDelete = func(l []string) error { return s.downloader.Delete(s.ctx, l) }

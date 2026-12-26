@@ -56,6 +56,7 @@ func newTickHarness(t *testing.T) *tickHarness {
 	blobBackfilled.Store(true)
 
 	h.a = &Antiquary{
+		blocks:         true,
 		ctx:            ctx,
 		backfilled:     backfilled,
 		blobBackfilled: blobBackfilled,
@@ -247,4 +248,12 @@ func TestRetirementTickDoesNotBackOffOnShutdown(t *testing.T) {
 
 	require.Equal(t, 4, h.blocksRuns)
 	require.Equal(t, 4, h.blobsRuns)
+}
+
+func TestRetirementTickSkipsBlobsOnPrunedNode(t *testing.T) {
+	h := newTickHarness(t)
+	h.a.blocks = false
+	h.tick(1)
+	require.Equal(t, 1, h.blocksRuns)
+	require.Zero(t, h.blobsRuns, "pruned node ran blob retirement")
 }

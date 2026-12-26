@@ -26,6 +26,27 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
+func TestPrivateMarkerRoundTrip(t *testing.T) {
+	snapDir := t.TempDir()
+	marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
+
+	for _, tc := range []struct{ write, stored uint64 }{{30_000, 30_000}, {40_000, 30_000}, {20_000, 20_000}} {
+		require.NoError(t, snaptype.WritePrivateMarker(snapDir, tc.write))
+		firstSlot, present, err := snaptype.ReadPrivateMarker(snapDir)
+		require.NoError(t, err)
+		require.True(t, present)
+		require.Equal(t, tc.stored, firstSlot, "after writing %d", tc.write)
+	}
+	content, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	require.Equal(t, "private\n20000\n", string(content))
+	require.NoFileExists(t, marker+".tmp")
+
+	isPrivate, err := snaptype.PrivateNames(snapDir)
+	require.NoError(t, err)
+	require.True(t, isPrivate("v1.1-000020-000030-beaconblocks.seg"))
+}
+
 func privateNamesOfMarkedDir(t *testing.T, snapDir string) func(string) bool {
 	t.Helper()
 	require.NoError(t, os.WriteFile(filepath.Join(snapDir, snaptype.PrivateMarkerName), []byte("private\n"), 0o600))
@@ -85,6 +106,8 @@ func TestPrivateMarkerThatCannotBeReadIsAnError(t *testing.T) {
 		"directory":     func(marker string) error { return os.Mkdir(marker, 0o700) },
 		"other content": func(marker string) error { return os.WriteFile(marker, []byte("public\n"), 0o600) },
 		"empty":         func(marker string) error { return os.WriteFile(marker, nil, 0o600) },
+		"bad slot":      func(marker string) error { return os.WriteFile(marker, []byte("private\nx\n"), 0o600) },
+		"cut slot":      func(marker string) error { return os.WriteFile(marker, []byte("private\n30"), 0o600) },
 	} {
 		t.Run(title, func(t *testing.T) {
 			snapDir := t.TempDir()
@@ -93,6 +116,7 @@ func TestPrivateMarkerThatCannotBeReadIsAnError(t *testing.T) {
 			isPrivate, err := snaptype.PrivateNames(snapDir)
 			require.ErrorContains(t, err, marker)
 			require.Nil(t, isPrivate)
+			require.ErrorContains(t, snaptype.WritePrivateMarker(snapDir, 1), marker)
 		})
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
@@ -102,6 +103,40 @@ func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
 	err = caplin1.RunCaplinService(t.Context(), nil, cfg.CaplinConfig, dirs, nil, nil, nil, nil)
 	require.ErrorContains(t, err, "could not read provided genesis state file")
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func newPrivateMarkerStack(t *testing.T) *node.Node {
+	t.Helper()
+	dirs := datadir.Open(t.TempDir())
+	require.NoError(t, os.MkdirAll(dirs.Snap, 0o700))
+	dirs.Tmp = filepath.Join(dirs.DataDir, "file")
+	require.NoError(t, os.WriteFile(dirs.Tmp, nil, 0o600))
+	require.NoError(t, snaptype.WritePrivateMarker(dirs.Snap, 0))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
+	stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: dirs}, log.New())
+	require.NoError(t, err)
+	t.Cleanup(func() { stack.Close() })
+	return stack
+}
+
+func TestNewRefusesArchiveOnPrivateMarker(t *testing.T) {
+	stack := newPrivateMarkerStack(t)
+	dirs := stack.Config().Dirs
+	cfg := ethconfig.Config{InternalCL: true}
+	cfg.CaplinConfig.Retention.Blocks = true
+	_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
+	require.ErrorContains(t, err, "--caplin.blocks-archive")
+	require.NoDirExists(t, dirs.Chaindata)
+}
+
+func TestNewIgnoresPrivateMarkerWithExternalCL(t *testing.T) {
+	stack := newPrivateMarkerStack(t)
+	cfg := ethconfig.Config{InternalCL: false}
+	cfg.CaplinConfig.Retention.Blocks = true
+	_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+	require.NotContains(t, err.Error(), snaptype.PrivateMarkerName)
 }
 
 func TestRemoveContents(t *testing.T) {

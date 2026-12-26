@@ -25,6 +25,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/erigontech/erigon/common/dir"
 )
 
 const (
@@ -33,39 +35,65 @@ const (
 )
 
 func PrivateNames(snapDir string) (func(name string) bool, error) {
-	present, err := hasPrivateMarker(snapDir)
+	present, err := HasPrivateMarker(snapDir)
 	if err != nil {
 		return nil, err
 	}
 	return func(name string) bool { return present && isPrivateName(name) }, nil
 }
 
-func hasPrivateMarker(snapDir string) (bool, error) {
+func HasPrivateMarker(snapDir string) (bool, error) {
+	_, present, err := ReadPrivateMarker(snapDir)
+	return present, err
+}
+
+func ReadPrivateMarker(snapDir string) (firstSlot uint64, present bool, err error) {
 	markerPath := filepath.Join(snapDir, PrivateMarkerName)
 	info, err := os.Lstat(markerPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
+		return 0, false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("private Caplin marker: %w", err)
+		return 0, false, fmt.Errorf("private Caplin marker: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return false, fmt.Errorf("private Caplin marker %s is not a regular file", markerPath)
+		return 0, false, fmt.Errorf("private Caplin marker %s is not a regular file", markerPath)
 	}
 	content, err := os.ReadFile(markerPath)
 	if err != nil {
-		return false, fmt.Errorf("private Caplin marker: %w", err)
+		return 0, false, fmt.Errorf("private Caplin marker: %w", err)
 	}
 	slot, ok := strings.CutPrefix(string(content), privateMarkerContent)
 	if ok && slot != "" {
 		slot, ok = strings.CutSuffix(slot, "\n")
-		_, err = strconv.ParseUint(slot, 10, 64)
+		firstSlot, err = strconv.ParseUint(slot, 10, 64)
 		ok = ok && err == nil
 	}
 	if !ok {
-		return false, fmt.Errorf("private Caplin marker %s has unexpected content", markerPath)
+		return 0, false, fmt.Errorf("private Caplin marker %s has unexpected content", markerPath)
 	}
-	return true, nil
+	return firstSlot, true, nil
+}
+
+func WritePrivateMarker(snapDir string, firstSlot uint64) error {
+	stored, present, err := ReadPrivateMarker(snapDir)
+	if err != nil {
+		return err
+	}
+	markerPath := filepath.Join(snapDir, PrivateMarkerName)
+	if !present || firstSlot < stored {
+		tmp := markerPath + ".tmp"
+		if err := dir.WriteFileWithFsync(tmp, fmt.Appendf(nil, "%s%d\n", privateMarkerContent, firstSlot), 0o600); err != nil {
+			return fmt.Errorf("write private Caplin marker %s: %w", markerPath, err)
+		}
+		if err := os.Rename(tmp, markerPath); err != nil {
+			return fmt.Errorf("write private Caplin marker %s: %w", markerPath, err)
+		}
+	}
+	if err := dir.FsyncDir(snapDir); err != nil {
+		return fmt.Errorf("sync private Caplin marker %s: %w", markerPath, err)
+	}
+	return nil
 }
 
 func isPrivateName(name string) bool {
