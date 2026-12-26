@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/p2p/nat"
 )
 
 func TestUsableExternalIP(t *testing.T) {
@@ -59,6 +60,7 @@ func TestUsableExternalIP(t *testing.T) {
 // fakeNAT returns a scripted sequence of ExternalIP results, repeating the last
 // entry once exhausted.
 type fakeNAT struct {
+	nat.ExtIP
 	results []fakeResult
 	calls   int
 }
@@ -76,11 +78,6 @@ func (f *fakeNAT) ExternalIP() (net.IP, error) {
 	f.calls++
 	return f.results[i].ip, f.results[i].err
 }
-
-func (f *fakeNAT) AddMapping(string, int, int, string, time.Duration) error { return nil }
-func (f *fakeNAT) DeleteMapping(string, int, int) error                     { return nil }
-func (f *fakeNAT) SupportsMapping() bool                                    { return false }
-func (f *fakeNAT) String() string                                           { return "fakeNAT" }
 
 func newTracker(results []fakeResult) (*externalIPTracker, *[]net.IP) {
 	var applied []net.IP

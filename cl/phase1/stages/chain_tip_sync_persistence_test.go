@@ -94,38 +94,40 @@ func TestChainTipBatchDoesNotRejectAcceptedBlockAfterWriteFailure(t *testing.T) 
 }
 
 func TestChainTipListenerRetriesWriteWithoutAnotherBatch(t *testing.T) {
-	cfg, graph, _, _, block, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
-	graph.insertOnAdd = true
-	db := &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("database write failed"), failures: 2}
-	cfg.indiciesDB = db
-	peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
-	peerDas.EXPECT().BackfillCustodyColumns(block.Block.Slot, block.Block.Slot).Times(1)
-	cfg.peerDas = peerDas
-	root, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1)
-	respCh <- &peers.PeeredObject[[]*cltypes.SignedBeaconBlock]{Data: []*cltypes.SignedBeaconBlock{block}}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		cfg, graph, _, _, block, _ := newChainTipBatchFixtureWithRecordedStatus(t, execution_client.PayloadStatusValidated, false)
+		graph.insertOnAdd = true
+		db := &blockWriteErrorDB{RwDB: cfg.indiciesDB, err: errors.New("database write failed"), failures: 2}
+		cfg.indiciesDB = db
+		peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+		peerDas.EXPECT().BackfillCustodyColumns(block.Block.Slot, block.Block.Slot).Times(1)
+		cfg.peerDas = peerDas
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1)
+		respCh <- &peers.PeeredObject[[]*cltypes.SignedBeaconBlock]{Data: []*cltypes.SignedBeaconBlock{block}}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
 
-	err = listenToIncomingBlocksUntilANewBlockIsReceived(ctx, ctx, log.Root(), cfg, Args{targetSlot: block.Block.Slot}, respCh, make(chan error))
+		err = listenToIncomingBlocksUntilANewBlockIsReceived(ctx, ctx, log.Root(), cfg, Args{targetSlot: block.Block.Slot}, respCh, make(chan error))
 
-	require.NoError(t, err)
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		storedRoot, err := beacon_indicies.ReadBlockRootByStateRoot(tx, block.Block.StateRoot)
 		require.NoError(t, err)
-		require.Equal(t, common.Hash(root), storedRoot)
-		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
-		require.NoError(t, err)
-		require.NotNil(t, slot, "reaching the target in fork choice must not skip the failed write")
-		require.Equal(t, block.Block.Slot, *slot)
-		body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, root))
-		require.NoError(t, err)
-		require.NotEmpty(t, body)
-		return nil
-	}))
-	require.Equal(t, 3, db.writes)
-	require.Equal(t, 1, graph.added[root], "retry storage without importing the accepted block again")
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+			storedRoot, err := beacon_indicies.ReadBlockRootByStateRoot(tx, block.Block.StateRoot)
+			require.NoError(t, err)
+			require.Equal(t, common.Hash(root), storedRoot)
+			slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+			require.NoError(t, err)
+			require.NotNil(t, slot, "reaching the target in fork choice must not skip the failed write")
+			require.Equal(t, block.Block.Slot, *slot)
+			body, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, root))
+			require.NoError(t, err)
+			require.NotEmpty(t, body)
+			return nil
+		}))
+		require.Equal(t, 3, db.writes)
+		require.Equal(t, 1, graph.added[root], "retry storage without importing the accepted block again")
+	})
 }
 
 func TestChainTipSyncRetriesWriteAfterStageCancellation(t *testing.T) {
@@ -220,6 +222,26 @@ func TestForwardSyncRetainsAcceptedCopyForExecutionInsertion(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, header)
 		require.Equal(t, block.Signature, header.Signature)
+		return nil
+	}))
+}
+
+func TestForwardSyncLeavesHighestFinalizedToForkChoice(t *testing.T) {
+	cfg, _, block, _ := newForwardSyncPersistenceFixture(t)
+	cfg.blockCollector = &gloasCollectorTest{}
+	require.NotZero(t, cfg.forkChoice.FinalizedSlot())
+
+	_, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), cfg, block.Block.Slot-1, true, []*cltypes.SignedBeaconBlock{block}, nil)
+	require.NoError(t, err)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, cfg.indiciesDB.View(t.Context(), func(tx kv.Tx) error {
+		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+		require.NoError(t, err)
+		require.NotNil(t, slot, "forward sync must store the accepted block")
+		highestFinalized, err := beacon_indicies.ReadHighestFinalized(tx)
+		require.NoError(t, err)
+		require.Zero(t, highestFinalized, "only the transaction that writes the canonical index may advance the finalized slot")
 		return nil
 	}))
 }

@@ -279,7 +279,7 @@ func attesterSlashingInputs(s *state.CachingBeaconState, slashing *cltypes.Attes
 }
 
 func (f *ForkChoiceStore) onProcessAttesterSlashing(s *state.CachingBeaconState, attesterSlashing *cltypes.AttesterSlashing, intersection []uint64, fromBlock bool) error {
-	// The wall clock can cross the Gloas cutoff during signature verification.
+	// The wall clock can cross the EIP-8560 cutoff during signature verification.
 	if !fromBlock && f.RejectsStandaloneAttesterSlashings() {
 		return ErrAttesterSlashingsDisabled
 	}
