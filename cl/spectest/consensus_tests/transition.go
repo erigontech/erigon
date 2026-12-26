@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/transition/machine"
 )
 
@@ -76,6 +77,7 @@ func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err
 		PostFork   string `yaml:"post_fork"`
 		ForkEpoch  uint64 `yaml:"fork_epoch"`
 		BlockCount uint64 `yaml:"blocks_count"`
+		BlsSetting int    `yaml:"bls_setting"`
 
 		ForkBlock *uint64 `yaml:"fork_block,omitempty"`
 	}
@@ -106,6 +108,10 @@ func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err
 	case clparams.IzarVersion:
 		startState.BeaconConfig().IzarForkEpoch = meta.ForkEpoch
 	}
+	impl := c.Machine
+	if meta.BlsSetting == 2 {
+		impl = transition.DefaultMachine
+	}
 	startSlot := startState.Slot()
 	blockIndex := 0
 	var transitionErr error
@@ -125,7 +131,7 @@ func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err
 			break
 		}
 		blockIndex++
-		transitionErr = transitionStateWithPrecomputedCheck(t, c.Machine, startState, block)
+		transitionErr = transitionStateWithPrecomputedCheck(t, impl, startState, block)
 		if transitionErr != nil {
 			if !expectedError {
 				return fmt.Errorf("cannot transition state: %w. slot=%d. start_slot=%d", transitionErr, block.Block.Slot, startSlot)

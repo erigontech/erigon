@@ -170,7 +170,8 @@ func ReadBlockSlot(root fs.FS, index int) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return ssz.UnmarshalUint64SSZ(blockBytes[100:108]), nil
+	messageOffset := ssz.DecodeOffset(blockBytes)
+	return ssz.UnmarshalUint64SSZ(blockBytes[messageOffset : messageOffset+8]), nil
 }
 
 func ReadBlocks(root fs.FS, version clparams.StateVersion) ([]*cltypes.SignedBeaconBlock, error) {
