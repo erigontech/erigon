@@ -1011,6 +1011,7 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		return nil, err
 	}
 	defer tx.Rollback()
+	viewID := tx.ViewID()
 
 	blockNum, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(hash, true), tx, api.viewReader())
 	if err != nil {
@@ -1094,6 +1095,9 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 	if seekBlockNum != blockNum-1 {
 		return nil, fmt.Errorf("%w: commitment trie for block %d is at block %d", state.ErrPruned, blockNum-1, seekBlockNum)
 	}
+	if err := api.requireCanonicalInView(ctx, tx, viewID, blockNum, hash); err != nil {
+		return nil, err
+	}
 
 	ctx, storeEVM, stopEVMTimeout := setupEVMTimeout(ctx, api.evmCallTimeout)
 	defer stopEVMTimeout()
@@ -1166,9 +1170,6 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 			return nil, err
 		}
 		roots = append(roots, common.BytesToHash(root))
-	}
-	if err := api.requireCanonicalInView(ctx, tx, blockNum, hash); err != nil {
-		return nil, err
 	}
 	return roots, nil
 }

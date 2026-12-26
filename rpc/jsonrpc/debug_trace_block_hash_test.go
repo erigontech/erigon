@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"math/big"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -204,9 +205,15 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 		}
 		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
 	}))
+	replacementGrandparent, replacementParent := replacement[0].Hash(), replacement[1].Hash()
+	replacementHashes := hexutil.Encode(slices.Concat(replacementGrandparent[:], replacementParent[:]))
 	roots, err := newDebugApiForTest(m).IntermediateRoots(t.Context(), block.Hash(), nil)
 	require.NoError(t, err)
 	encodedBlock, err := rlp.EncodeToBytes(block)
+	require.NoError(t, err)
+	unknownHeader := block.Header()
+	unknownHeader.Extra = []byte("unknown")
+	encodedUnknownBlock, err := rlp.EncodeToBytes(block.WithSeal(unknownHeader))
 	require.NoError(t, err)
 
 	base := NewBaseApi(nil, m.StateCache, rpcdaemonBlockReader(t, m, true), m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
@@ -250,6 +257,11 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 				return debugAPI(db).TraceBlock(ctx, encodedBlock, &tracersConfig.TraceConfig{NoRefunds: new(true)}, stream)
 			})
 		}},
+		{name: "debug_traceBlock on its parent", want: ancestorHashes, call: func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
+			return traceBlock(func(stream *jsonstream.Stream) error {
+				return debugAPI(db).TraceBlock(ctx, encodedUnknownBlock, nil, stream)
+			})
+		}},
 		{name: "debug_intermediateRoots", want: roots, call: func(ctx context.Context, db kv.TemporalRoDB) (any, error) {
 			return debugAPI(db).IntermediateRoots(ctx, block.Hash(), nil)
 		}},
@@ -289,40 +301,55 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 				require.Equal(t, tc.want, got)
 			})
 		}
-		t.Run(tc.name+"/view renewed during setup", func(t *testing.T) {
-			renewed := true
-			for cursor := 0; renewed; cursor++ {
-				renewed = false
-				tx, err := m.DB.BeginTemporalRo(t.Context())
-				require.NoError(t, err)
-				t.Cleanup(tx.Rollback)
-				view := &expiringHistoryCursorTx{TemporalTx: tx}
-				opened := 0
-				var expire func()
-				expire = func() {
-					if opened++; opened <= cursor {
-						view.expire = expire
-						return
+		for _, reorg := range []struct {
+			name                   string
+			beforeRequest, returns bool
+		}{
+			{name: "view renewed onto a reorg"},
+			{name: "view renewed onto an earlier reorg", beforeRequest: true},
+			{name: "view renewed onto a reorg and back", returns: true},
+		} {
+			t.Run(tc.name+"/"+reorg.name, func(t *testing.T) {
+				var errs []error
+				for renewal := 1; ; renewal++ {
+					view := &renewingTx{}
+					renew := func() {
+						tx, err := m.DB.BeginTemporalRo(t.Context())
+						require.NoError(t, err)
+						t.Cleanup(tx.Rollback)
+						view.TemporalTx = tx
 					}
-					renewed = true
-					setCanonical(replacement)
-					renewedTx, err := m.DB.BeginTemporalRo(t.Context())
-					require.NoError(t, err)
-					t.Cleanup(renewedTx.Rollback)
-					view.TemporalTx = renewedTx
+					renew()
+					if reorg.beforeRequest {
+						setCanonical(replacement)
+					}
+					reads := 0
+					view.beforeRead = func() {
+						switch reads++; {
+						case reads == renewal:
+							setCanonical(replacement)
+							renew()
+						case reads == renewal+1 && reorg.returns:
+							setCanonical(generated.Headers)
+							renew()
+						}
+					}
+					got, err := tc.call(t.Context(), historyViewDB{TemporalRoDB: m.DB, tx: view})
+					setCanonical(generated.Headers)
+					if reads < renewal {
+						break
+					}
+					if err == nil && !reflect.DeepEqual(got, tc.want) {
+						require.Equal(t, replacementHashes, got, "read %d", renewal)
+					}
+					errs = append(errs, err)
 				}
-				view.expire = expire
-				got, err := tc.call(t.Context(), historyViewDB{TemporalRoDB: m.DB, tx: view})
-				setCanonical(generated.Headers)
-				if renewed {
-					require.ErrorContains(t, err, "not canonical in the state view", "cursor %d", cursor)
-					continue
+				require.Greater(t, len(errs), 2)
+				for i, err := range errs[len(errs)-2:] {
+					require.Error(t, err, "read %d of %d", len(errs)-1+i, len(errs))
 				}
-				require.Positive(t, cursor)
-				require.NoError(t, err)
-				require.Equal(t, tc.want, got)
-			}
-		})
+			})
+		}
 	}
 	t.Run("debug_traceTransaction/canonical block not executed in the view", func(t *testing.T) {
 		setExecuted := func(number uint64) {
@@ -354,4 +381,19 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 		})
 		require.ErrorContains(t, err, "not found")
 	})
+}
+
+type renewingTx struct {
+	kv.TemporalTx
+	beforeRead func()
+}
+
+func (tx *renewingTx) Cursor(table string) (kv.Cursor, error) {
+	tx.beforeRead()
+	return tx.TemporalTx.Cursor(table)
+}
+
+func (tx *renewingTx) GetOne(table string, key []byte) ([]byte, error) {
+	tx.beforeRead()
+	return tx.TemporalTx.GetOne(table, key)
 }

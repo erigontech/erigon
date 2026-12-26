@@ -452,7 +452,7 @@ func (api *BaseAPI) viewReader() dbservices.FullBlockReader {
 	return api._blockReader
 }
 
-func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.Tx, number uint64, hash common.Hash) error {
+func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.Tx, viewID, number uint64, hash common.Hash) error {
 	if err := rpchelper.CheckBlockExecuted(tx, number); err != nil {
 		return err
 	}
@@ -462,6 +462,9 @@ func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.Tx, number
 	}
 	if !ok || canonicalHash != hash {
 		return fmt.Errorf("block %d (%#x) is not canonical in the state view", number, hash)
+	}
+	if tx.ViewID() != viewID {
+		return errors.New("database view changed during the request; retry it")
 	}
 	return nil
 }

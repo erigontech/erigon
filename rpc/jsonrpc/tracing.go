@@ -217,6 +217,7 @@ func (api *DebugAPIImpl) TraceBlock(ctx context.Context, encodedBlock hexutil.By
 // stored block's initial system transaction from history; -1 starts at the end of the parent and runs the
 // block's system calls here, for a block traced on its parent.
 func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, block *types.Block, stateTxIndex int, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+	viewID := tx.ViewID()
 	if config == nil {
 		config = &tracersConfig.TraceConfig{}
 	}
@@ -291,7 +292,7 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, b
 	if stateTxIndex < 0 {
 		replayedNum, replayedHash = replayedNum-1, block.ParentHash()
 	}
-	if err := api.requireCanonicalInView(ctx, tx, replayedNum, replayedHash); err != nil {
+	if err := api.requireCanonicalInView(ctx, tx, viewID, replayedNum, replayedHash); err != nil {
 		return err
 	}
 
@@ -399,6 +400,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		return err
 	}
 	defer tx.Rollback()
+	viewID := tx.ViewID()
 	chainConfig, err := api.chainConfig(ctx, tx)
 	if err != nil {
 		return err
@@ -487,7 +489,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		return err
 	}
 	txCtx.TxHash = hash
-	if err := api.requireCanonicalInView(ctx, tx, blockNum, block.Hash()); err != nil {
+	if err := api.requireCanonicalInView(ctx, tx, viewID, blockNum, block.Hash()); err != nil {
 		return err
 	}
 
