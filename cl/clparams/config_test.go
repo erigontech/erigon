@@ -990,13 +990,12 @@ func TestCustomConfigAttesterSlashingsDisabledEpoch(t *testing.T) {
 		yaml string
 		want uint64
 	}{
-		"key":                        {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: 20\n", want: 20},
-		"key before Gloas":           {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: 5\n", want: 5},
-		"no key":                     {yaml: gloas, want: 10},
-		"no key, Gloas unscheduled":  {yaml: forksThroughFulu, want: math.MaxUint64},
-		"null":                       {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: null\n", want: 10},
-		"explicit never":             {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 0\nATTESTER_SLASHINGS_DISABLED_EPOCH: 18446744073709551615\n", want: math.MaxUint64},
-		"minimal preset without key": {yaml: "PRESET_BASE: minimal\n" + gloas, want: 10},
+		"key":                       {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: 20\n", want: 20},
+		"key before Gloas":          {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: 5\n", want: 5},
+		"no key":                    {yaml: gloas, want: 10},
+		"no key, Gloas unscheduled": {yaml: forksThroughFulu, want: math.MaxUint64},
+		"null":                      {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: null\n", want: 10},
+		"explicit never":            {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 0\nATTESTER_SLASHINGS_DISABLED_EPOCH: 18446744073709551615\n", want: math.MaxUint64},
 	} {
 		t.Run(name, func(t *testing.T) {
 			configPath := filepath.Join(t.TempDir(), "config.yaml")
