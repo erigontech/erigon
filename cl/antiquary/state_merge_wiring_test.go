@@ -25,10 +25,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/anacrolix/torrent/metainfo"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -36,9 +39,11 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -145,21 +150,27 @@ func requireStateWords(t *testing.T, s *snapshotsync.CaplinStateSnapshots, table
 
 func stateMergeAntiquary(t *testing.T, d *rawNameDownloader, snapgen bool) (*Antiquary, datadir.Dirs, uint64) {
 	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	writeStateFiles(t, dirs, 100_000, 10_000)
+	a, to := openStateMergeAntiquary(t, dirs, d, snapgen)
+	return a, dirs, to
+}
+
+func openStateMergeAntiquary(t *testing.T, dirs datadir.Dirs, d *rawNameDownloader, snapgen bool) (*Antiquary, uint64) {
+	t.Helper()
 	blocks, preState, postState := tests.GetCapellaRandom()
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	reader := tests.LoadChain(blocks, db, t)
 	sd := synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 	require.NoError(t, sd.OnHeadState(postState))
 
-	dirs := datadir.New(t.TempDir())
-	writeStateFiles(t, dirs, 100_000, 10_000)
 	getters := mergeStateGetters()
 	getters[kv.StateEvents] = nil
 	stateSn := openStateSnapshots(t, dirs, getters)
 
 	a := NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, dirs, d, db,
 		stateSn, nil, reader, sd, log.New(), true, true, true, snapgen, nil)
-	return a, dirs, blocks[len(blocks)-1].Block.Slot + 33
+	return a, blocks[len(blocks)-1].Block.Slot + 33
 }
 
 func stateDownloaderNames(table string, to, width uint64) (names []string) {
@@ -174,12 +185,14 @@ func stateDownloaderNames(table string, to, width uint64) (names []string) {
 func TestIncrementBeaconStateMergesOneStateTablePerPass(t *testing.T) {
 	d := &rawNameDownloader{}
 	a, dirs, to := stateMergeAntiquary(t, d, true)
+	inputs, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*.seg"))
+	require.NoError(t, err)
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 
 	require.Equal(t, stepRanges(100_000, 100_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
 	require.Equal(t, stepRanges(100_000, 10_000), stateFileRanges(t, a.stateSn, kv.BalancesDump), "one merge per pass")
-	require.Equal(t, []string{filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg")}, d.seeded)
+	require.ElementsMatch(t, append(inputs, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg")), d.seeded)
 	require.ElementsMatch(t, stateDownloaderNames(kv.BlockRoot, 100_000, 10_000), d.deleted)
 	requireStateWords(t, a.stateSn, kv.BlockRoot, 100_000)
 
@@ -189,9 +202,19 @@ func TestIncrementBeaconStateMergesOneStateTablePerPass(t *testing.T) {
 	requireStateWords(t, a.stateSn, kv.BalancesDump, 100_000)
 }
 
+func stateAntiquaryWithFailingSeeds(t *testing.T, d *rawNameDownloader, snapgen bool) (*Antiquary, datadir.Dirs, uint64) {
+	t.Helper()
+	a, dirs, to := stateMergeAntiquary(t, d, snapgen)
+	a.removeStateOverlapsAndSeed(t.Context(), 100_000)
+	require.Len(t, d.seeded, 20)
+	d.seeded = nil
+	d.seedErr = errors.New("downloader unreachable")
+	return a, dirs, to
+}
+
 func TestIncrementBeaconStateKeepsItsStateWhenAStateMergeFails(t *testing.T) {
-	d := &rawNameDownloader{seedErr: errors.New("downloader unreachable")}
-	a, dirs, to := stateMergeAntiquary(t, d, true)
+	d := &rawNameDownloader{}
+	a, dirs, to := stateAntiquaryWithFailingSeeds(t, d, true)
 	output := filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg")
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
@@ -210,8 +233,8 @@ func TestIncrementBeaconStateKeepsItsStateWhenAStateMergeFails(t *testing.T) {
 }
 
 func TestFailingStateMergeRetriesWithinTenPasses(t *testing.T) {
-	d := &rawNameDownloader{seedErr: errors.New("downloader unreachable")}
-	a, _, to := stateMergeAntiquary(t, d, true)
+	d := &rawNameDownloader{}
+	a, _, to := stateAntiquaryWithFailingSeeds(t, d, true)
 
 	var skipped, longest int
 	for range 40 {
@@ -239,13 +262,15 @@ func TestStateMergeBackoffStopsGrowingAtNinePasses(t *testing.T) {
 
 func TestIncrementBeaconStateMergesStateOnlyWithSnapgen(t *testing.T) {
 	d := &rawNameDownloader{}
-	a, _, to := stateMergeAntiquary(t, d, false)
+	a, dirs, to := stateMergeAntiquary(t, d, false)
+	inputs, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*.seg"))
+	require.NoError(t, err)
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 
 	require.Equal(t, stepRanges(100_000, 10_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
 	require.Equal(t, stepRanges(100_000, 10_000), stateFileRanges(t, a.stateSn, kv.BalancesDump))
-	require.Empty(t, d.seeded)
+	require.ElementsMatch(t, inputs, d.seeded)
 	require.Empty(t, d.deleted)
 }
 
@@ -262,11 +287,129 @@ func TestIncrementBeaconStateSeedsMergedFilesAfterRestart(t *testing.T) {
 
 			require.ElementsMatch(t, append(stateDownloaderNames(kv.BlockRoot, 100_000, 10_000),
 				stateDownloaderNames(kv.BalancesDump, 100_000, 10_000)...), d.deleted)
-			require.ElementsMatch(t, []string{
+			want := []string{
 				filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg"),
 				filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BalancesDump.seg"),
-			}, d.seeded)
+			}
+			require.ElementsMatch(t, want, d.seeded)
+
+			a.stateSn.Close()
+			d = &rawNameDownloader{}
+			a, to = openStateMergeAntiquary(t, dirs, d, snapgen)
+			require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+			require.Empty(t, d.deleted)
+			require.ElementsMatch(t, want, d.seeded)
 		})
+	}
+}
+
+func TestIncrementBeaconStateRetriesFailedSeeds(t *testing.T) {
+	donor := datadir.New(t.TempDir())
+	writeStateFiles(t, donor, 100_000, 100_000)
+	for _, snapgen := range []bool{false, true} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("snapgen=%t/restart=%t", snapgen, restart), func(t *testing.T) {
+				d := &rawNameDownloader{}
+				a, dirs, to := stateAntiquaryWithFailingSeeds(t, d, snapgen)
+				require.NoError(t, os.CopyFS(dirs.SnapCaplin, os.DirFS(donor.SnapCaplin)))
+				require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+				want := []string{
+					filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg"),
+					filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BalancesDump.seg"),
+				}
+				require.ElementsMatch(t, want, d.seeded)
+				require.NotEmpty(t, d.deleted)
+				for _, name := range d.deleted {
+					require.NoFileExists(t, filepath.Join(dirs.Snap, name))
+				}
+				created, err := downloader.BuildTorrentIfNeed(t.Context(), "caplin/"+filepath.Base(want[0]), dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
+				require.NoError(t, err)
+				require.True(t, created)
+				d.seeded, d.deleted, d.seedErr = nil, nil, nil
+				if restart {
+					a.stateSn.Close()
+					d = &rawNameDownloader{}
+					a, to = openStateMergeAntiquary(t, dirs, d, snapgen)
+				}
+				require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+				require.ElementsMatch(t, want, d.seeded)
+				require.NoError(t, a.IncrementBeaconState(t.Context(), to))
+				require.Empty(t, d.deleted)
+				require.ElementsMatch(t, want, d.seeded)
+			})
+		}
+	}
+}
+
+type stateTorrentDownloader struct {
+	rawNameDownloader
+	root string
+}
+
+func (d *stateTorrentDownloader) Seed(ctx context.Context, paths []string) error {
+	for _, path := range paths {
+		if _, err := downloader.BuildTorrentIfNeed(ctx, "caplin/"+filepath.Base(path), d.root, downloader.NewAtomicTorrentFS(d.root)); err != nil {
+			return err
+		}
+	}
+	return d.rawNameDownloader.Seed(ctx, paths)
+}
+
+func TestStateReplacementDropsTheOldTorrent(t *testing.T) {
+	for _, merge := range []bool{false, true} {
+		for _, attached := range []bool{false, true} {
+			t.Run(fmt.Sprintf("merge=%t/downloader=%t", merge, attached), func(t *testing.T) {
+				dirs := datadir.New(t.TempDir())
+				if merge {
+					writeStateFiles(t, dirs, 100_000, 10_000)
+				}
+				output := writeStateFixture(t, dirs.SnapCaplin, kv.BlockRoot, 0, 100_000, log.New())
+				require.NoError(t, dir.RemoveFile(strings.TrimSuffix(output, ".seg")+".idx"))
+				key := "caplin/" + filepath.Base(output)
+				created, err := downloader.BuildTorrentIfNeed(t.Context(), key, dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
+				require.NoError(t, err)
+				require.True(t, created)
+				d := &stateTorrentDownloader{root: dirs.Snap}
+				a := &Antiquary{
+					ctx:                t.Context(),
+					dirs:               dirs,
+					snapgen:            true,
+					logger:             log.New(),
+					stateSn:            openStateSnapshots(t, dirs, map[string]snapshotsync.KeyValueGetter{kv.BlockRoot: everySlotWord}),
+					sn:                 &freezeblocks.CaplinSnapshots{},
+					statePruneDisabled: true,
+				}
+				if attached {
+					a.downloader = d
+				}
+				if merge {
+					require.NoError(t, a.mergeStates())
+				} else {
+					a.currentState = state.New(&clparams.MainnetBeaconConfig)
+					require.NoError(t, a.currentState.SetSlot(100_000+safetyMargin+10_000))
+					to, err := a.dumpCaplinStateIfDue(t.Context())
+					require.NoError(t, err)
+					a.removeStateOverlapsAndSeed(t.Context(), to)
+				}
+				require.Equal(t, stepRanges(100_000, 100_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
+				if !attached {
+					require.NoFileExists(t, output+".torrent")
+					return
+				}
+				require.Equal(t, []string{output}, d.seeded)
+				assert.Contains(t, d.deleted, key)
+				mi, err := metainfo.LoadFromFile(output + ".torrent")
+				require.NoError(t, err)
+				info, err := mi.UnmarshalInfo()
+				require.NoError(t, err)
+				data, err := os.ReadFile(output)
+				require.NoError(t, err)
+				assert.EqualValues(t, len(data), info.Length)
+				pieces, err := metainfo.GeneratePieces(bytes.NewReader(data), info.PieceLength, nil)
+				require.NoError(t, err)
+				require.Equal(t, pieces, info.Pieces)
+			})
+		}
 	}
 }
 

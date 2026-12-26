@@ -254,4 +254,9 @@ func TestRemoveStateOverlapsWithoutDownloaderStillUnlinksSubsetAndTorrent(t *tes
 
 	require.NoFileExists(t, subSeg, "removal must not depend on a seeder")
 	require.NoFileExists(t, subTorrent, "the .torrent goes with the .seg, not via the callback")
+
+	d := &recordingDownloader{}
+	a.downloader = d
+	a.removeStateOverlapsAndSeed(t.Context(), 0)
+	require.Equal(t, []string{"seed"}, d.calls)
 }

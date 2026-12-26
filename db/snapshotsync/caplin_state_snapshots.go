@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"math/bits"
 	"path"
@@ -37,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -527,7 +529,7 @@ var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 // errMissingPQRegistrationsRow marks an empty row at a slot that requires a full row.
 var errMissingPQRegistrationsRow = errors.New("missing full row")
 
-func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool, beforeWrite func(snaptype.FileInfo) bool) error {
+func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool, beforeWrite func(snaptype.FileInfo) (bool, error)) error {
 	tmpDir, snapDir := dirs.Tmp, dirs.SnapCaplin
 
 	segName, err := caplinStateFileName(snapName, fromSlot, toSlot)
@@ -580,8 +582,10 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 			}
 		}
 	}
-	if beforeWrite != nil && !beforeWrite(f) {
-		return nil
+	if beforeWrite != nil {
+		if write, err := beforeWrite(f); err != nil || !write {
+			return err
+		}
 	}
 	if err := sn.Compress(); err != nil {
 		return err
@@ -729,6 +733,10 @@ func (s *CaplinStateSnapshots) indexSegmentsForDump(ctx context.Context, lvl log
 // DumpCaplinState must not run concurrently with RemoveOverlaps, which sweeps its own .tmp files in
 // the output directory. Both run on loopStates; parallelising the dump breaks that.
 func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
+	return s.DumpCaplinStateWithDelete(ctx, toSlot, blocksPerFile, salt, dirs, workers, lvl, logger, nil)
+}
+
+func (s *CaplinStateSnapshots) DumpCaplinStateWithDelete(ctx context.Context, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, onDelete func(context.Context, []string) error) error {
 	if err := s.indexSegmentsForDump(ctx, lvl, logger); err != nil {
 		return err
 	}
@@ -741,7 +749,7 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 	for i := 0; i < len(jobs); i++ {
 		job := jobs[i]
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
-		err := s.dumpCaplinStateJob(ctx, job, salt, dirs, workers, lvl, logger)
+		err := s.dumpCaplinStateJob(ctx, job, salt, dirs, workers, lvl, logger, onDelete)
 		if err != nil {
 			if errors.Is(err, errIncompleteStateRange) {
 				if job.to-job.from > blocksPerFile {
@@ -759,7 +767,7 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 	return nil
 }
 
-func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job caplinStateDumpJob, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
+func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job caplinStateDumpJob, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, onDelete func(context.Context, []string) error) error {
 	getter := s.snapshotTypes.KeyValueGetters[job.name]
 	if job.name == kv.PQRegistrations && s.snapshotTypes.Config != nil {
 		rows := s.segmentFirstPQRegistrationsRows(getter)
@@ -777,27 +785,41 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 		defer view.Close()
 		getter = s.requireEffectiveBalanceRows(view, getter)
 	}
-	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name], s.prepareStateOutput)
+	beforeWrite := func(f snaptype.FileInfo) (bool, error) {
+		return s.prepareStateOutput(ctx, f, onDelete)
+	}
+	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name], beforeWrite)
 }
 
-func (s *CaplinStateSnapshots) prepareStateOutput(f snaptype.FileInfo) bool {
+func (s *CaplinStateSnapshots) prepareStateOutput(ctx context.Context, f snaptype.FileInfo, onDelete func(context.Context, []string) error) (bool, error) {
+	s.dirtyLock.RLock()
+	sn, ok := FindOpenSegment(s.dirty[f.Type.Enum()], f.Name())
+	replace := ok && !sn.IsIndexed() && hasWrongWordCount(sn)
+	s.dirtyLock.RUnlock()
+	if !replace {
+		return !ok, nil
+	}
+	if onDelete != nil {
+		if err := onDelete(ctx, downloaderKeys([]string{f.Name()})); err != nil {
+			return false, fmt.Errorf("drop %s: %w", f.Name(), err)
+		}
+	}
 	s.dirtyLock.Lock()
 	defer s.dirtyLock.Unlock()
-	sn, ok := FindOpenSegment(s.dirty[f.Type.Enum()], f.Name())
-	if !ok {
-		return true
+	if current, _ := FindOpenSegment(s.dirty[f.Type.Enum()], f.Name()); current != sn || sn.IsIndexed() {
+		return false, nil
 	}
-	if sn.IsIndexed() || !hasWrongWordCount(sn) {
-		return false
+	if err := dir.RemoveFile(f.Path + ".torrent"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
 	}
 	s.delete(f.Name()).close()
-	return true
+	return true, nil
 }
 
 func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge func([]string) error, onDelete func(context.Context, []string) error) error {
+	var deleteInputs func(context.Context, []string) error
 	if onDelete != nil {
-		notify := onDelete
-		onDelete = func(ctx context.Context, l []string) error { return notify(ctx, downloaderKeys(l)) }
+		deleteInputs = func(ctx context.Context, l []string) error { return onDelete(ctx, downloaderKeys(l)) }
 	}
 	merger := NewMerger(s.tmpdir, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
 	merger.keepCovered = true
@@ -813,12 +835,16 @@ func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge fun
 				s.logger.Warn("[snapshots] caplin state range not merged", "err", err)
 				continue
 			}
-			if !s.prepareStateOutput(typ.FileInfo(s.Dir(), r.from, r.to)) {
+			write, err := s.prepareStateOutput(ctx, typ.FileInfo(s.Dir(), r.from, r.to), onDelete)
+			if err == nil && !write {
 				continue
 			}
 			s.mergeCursor = at + 1
-			merger.uncompressed = !s.snapshotTypes.Compression[typ.Name()]
-			if err := merger.Merge(ctx, s.BaseRoSnapshots, []snaptype.Type{typ}, []Range{r}, s.Dir(), true, onMerge, onDelete); err != nil {
+			if err == nil {
+				merger.uncompressed = !s.snapshotTypes.Compression[typ.Name()]
+				err = merger.Merge(ctx, s.BaseRoSnapshots, []snaptype.Type{typ}, []Range{r}, s.Dir(), true, onMerge, deleteInputs)
+			}
+			if err != nil {
 				s.mergeResume[typ.Enum()] = r.to
 				return fmt.Errorf("%s %d-%d: %w", typ.Name(), r.from, r.to, err)
 			}

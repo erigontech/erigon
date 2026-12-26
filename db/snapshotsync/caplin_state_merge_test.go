@@ -156,7 +156,12 @@ func TestMergeCaplinStateReplacesShortOutput(t *testing.T) {
 			short, ok := FindOpenSegment(s.dirty[snaptype.BlockRoot.Enum()], filepath.Base(firstMergedStateFile(dirs, kv.BlockRoot)))
 			require.True(t, ok)
 
-			err := s.MergeCaplinState(t.Context(), nil, func(context.Context, []string) error { return tc.err })
+			err := s.MergeCaplinState(t.Context(), nil, func(_ context.Context, names []string) error {
+				if len(names) == 1 && names[0] == "caplin/"+short.FileName() {
+					return nil
+				}
+				return tc.err
+			})
 			require.ErrorIs(t, err, tc.err)
 			if short.Decompressor != nil {
 				t.Error("short output is still open")
@@ -167,6 +172,30 @@ func TestMergeCaplinStateReplacesShortOutput(t *testing.T) {
 			requireStateRows(t, s, kv.BlockRoot, 0, 1, 1)
 		})
 	}
+}
+
+func TestMergeCaplinStateKeepsShortOutputWhenDeleteFails(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	s := openBlockRootsWithUnindexedOutput(t, dirs, 1)
+	dumpAndReopen(t, s, dirs, 100_000, 10_000)
+	output := firstMergedStateFile(dirs, kv.BlockRoot)
+	before, err := os.ReadFile(output)
+	require.NoError(t, err)
+	deleteErr := errors.New("cannot drop old file")
+	var deleted, seeded []string
+	err = s.MergeCaplinState(t.Context(), func(names []string) error {
+		seeded = names
+		return nil
+	}, func(_ context.Context, names []string) error {
+		deleted = names
+		return deleteErr
+	})
+	require.ErrorIs(t, err, deleteErr)
+	assert.Equal(t, []string{"caplin/" + filepath.Base(output)}, deleted)
+	assert.Empty(t, seeded)
+	after, err := os.ReadFile(output)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(before, after))
 }
 
 func TestMergeCaplinStateKeepsCompleteUnindexedOutput(t *testing.T) {

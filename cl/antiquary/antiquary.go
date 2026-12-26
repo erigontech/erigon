@@ -89,6 +89,7 @@ type Antiquary struct {
 	rawBuf              []byte
 	stateScannedThrough uint64
 	stateMerges         retirementStep
+	stateFilesSeeded    bool
 	// maxSlotsPerCommit bounds how many slots the antiquary accumulates into one
 	// mdbx transaction. A very large commit overflows libmdbx's gc_fill_returned
 	// while serializing the transaction's retired-page list; bounding it avoids that.
