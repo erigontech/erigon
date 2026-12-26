@@ -3155,11 +3155,21 @@ func TestStoreBlockAndBlobsInstallsTheOwnedHeadStateBeforeGloas(t *testing.T) {
 	handler.attestationProducer = attestation_producer.New(handler.beaconChainCfg)
 	recorder := &installCountingSyncedData{SyncedData: handler.syncedData}
 	handler.syncedData = recorder
+	fcu.FinalizedSlotVal = 64
+	require.NoError(t, handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHighestFinalized(tx, 0)
+	}))
 
 	require.NoError(t, handler.storeBlockAndBlobs(t.Context(), block, nil, nil, BlockPublishingValidationConsensus, func() {}))
 
 	require.Equal(t, 1, recorder.ownedInstalls, "selectedHeadState returns an owned state, so it is installed without another copy")
 	require.Zero(t, recorder.copiedInstalls)
+	require.NoError(t, handler.indiciesDB.View(t.Context(), func(tx kv.Tx) error {
+		highestFinalized, err := beacon_indicies.ReadHighestFinalized(tx)
+		require.NoError(t, err)
+		require.Zero(t, highestFinalized, "only the transaction that writes the canonical index may advance the finalized slot")
+		return nil
+	}))
 }
 
 func TestStoreBlockAndBlobsClassifiesKnownRootMismatchAsPermanent(t *testing.T) {

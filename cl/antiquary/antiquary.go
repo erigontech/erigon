@@ -705,6 +705,10 @@ func (s *Antiquary) antiquateBlobs() error {
 	if !ok {
 		return nil
 	}
+	finalized, err := beacon_indicies.ReadHighestFinalized(roTx)
+	if err != nil || finalized == 0 {
+		return err
+	}
 	blobCount := freezeblocks.BlobCountFromBlocks(s.ctx, s.sn, s.snReader)
 	complete, err := s.blobSegmentComplete(roTx, currentBlobsProgress, to, blobCount)
 	if err != nil || !complete {
