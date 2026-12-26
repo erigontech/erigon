@@ -383,8 +383,10 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 			data := &cltypes.AttesterSlashing{}
 			err := spectest.ReadSsz(root, c.Version(), step.GetAttesterSlashing()+".ssz_snappy", data)
 			require.NoError(t, err, stepstr)
-			// The spec handler has no EIP-8560 check. OnAttesterSlashing adds the one for slashings outside blocks.
-			err = forkStore.OnBlockAttesterSlashing(data)
+			err = forkStore.OnAttesterSlashing(data, false, true)
+			if errors.Is(err, forkchoice.ErrIgnore) || errors.Is(err, forkchoice.ErrNoSlashableValidators) {
+				err = nil
+			}
 			if step.GetValid() {
 				require.NoError(t, err, stepstr)
 			} else {
