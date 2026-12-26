@@ -52,10 +52,23 @@ func (evm *EVM) IsProtocolVerifier(addr accounts.Address) bool {
 // CallDelegation returns the delegate used to price a call. A protocol
 // verifier rejects ordinary calls without consulting the code at its address.
 func (evm *EVM) CallDelegation(addr accounts.Address) (accounts.Address, bool, error) {
+	delegate, ok, _, err := evm.callDelegation(addr)
+	return delegate, ok, err
+}
+
+// callDelegation is CallDelegation that also returns the code it read, if any.
+func (evm *EVM) callDelegation(addr accounts.Address) (accounts.Address, bool, accounts.Code, error) {
 	if evm.IsProtocolVerifier(addr) {
-		return accounts.NilAddress, false, nil
+		return accounts.NilAddress, false, accounts.Code{}, nil
 	}
-	return evm.intraBlockState.GetDelegatedDesignation(addr, evm.chainRules.IsBogota)
+	code, err := evm.intraBlockState.ResolveCode(addr, false)
+	if err != nil {
+		return accounts.ZeroAddress, false, accounts.Code{}, err
+	}
+	if delegate, ok := types.ParseDelegationForExecution(code.Bytes, evm.chainRules.IsBogota); ok {
+		return delegate, true, code, nil
+	}
+	return accounts.ZeroAddress, false, code, nil
 }
 
 func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
@@ -435,9 +448,6 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 			gasTracing = false
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 		}
-		if memo != nil && memo.addr == addr {
-			memo.code = code
-		}
 	}
 
 	// Invoke tracer hooks that signal entering/exiting a call frame
@@ -536,6 +546,11 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 // CallCode differs from Call in the sense that it executes the given address'
 // code with the caller as context.
 func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	return evm.callCode(caller, addr, input, gas, value, nil)
+}
+
+// callCode is CallCode for opCallCode, which passes its frame's memo of the last callee.
+func (evm *EVM) callCode(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, value uint256.Int, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -552,13 +567,16 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 		}
 	}()
 
-	p, isPrecompile := evm.precompile(addr)
-	var code accounts.Code
-	if !isPrecompile {
-		code, err = evm.resolveCallCode(addr)
-		if err != nil {
-			gasTracing = false
-			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	code, repeat := memo.codeOf(addr)
+	var p PrecompiledContract
+	var isPrecompile bool
+	if !repeat {
+		if p, isPrecompile = evm.precompile(addr); !isPrecompile {
+			code, err = evm.resolveCallCode(addr)
+			if err != nil {
+				gasTracing = false
+				return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			}
 		}
 	}
 	evm.enterFrame(gasTracing, depth, CALLCODE, caller, addr, isPrecompile, input, gas, value, code.Bytes)
@@ -605,6 +623,11 @@ func (evm *EVM) CallCode(caller accounts.Address, addr accounts.Address, input [
 // DelegateCall differs from CallCode in the sense that it executes the given address'
 // code with the caller as context and the caller is set to the caller of the caller.
 func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Address, addr accounts.Address, input []byte, value uint256.Int, gas mdgas.MdGas) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	return evm.delegateCall(caller, callerAddress, addr, input, value, gas, nil)
+}
+
+// delegateCall is DelegateCall for opDelegateCall, which passes its frame's memo of the last callee.
+func (evm *EVM) delegateCall(caller accounts.Address, callerAddress accounts.Address, addr accounts.Address, input []byte, value uint256.Int, gas mdgas.MdGas, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -621,13 +644,16 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 		}
 	}()
 
-	p, isPrecompile := evm.precompile(addr)
-	var code accounts.Code
-	if !isPrecompile {
-		code, err = evm.resolveCallCode(addr)
-		if err != nil {
-			gasTracing = false
-			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	code, repeat := memo.codeOf(addr)
+	var p PrecompiledContract
+	var isPrecompile bool
+	if !repeat {
+		if p, isPrecompile = evm.precompile(addr); !isPrecompile {
+			code, err = evm.resolveCallCode(addr)
+			if err != nil {
+				gasTracing = false
+				return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			}
 		}
 	}
 	evm.enterFrame(gasTracing, depth, DELEGATECALL, caller, addr, isPrecompile, input, gas, value, code.Bytes)
@@ -664,6 +690,11 @@ func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Add
 // Opcodes that attempt to perform such modifications will result in exceptions
 // instead of performing the modifications.
 func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
+	return evm.staticCall(caller, addr, input, gas, nil)
+}
+
+// staticCall is StaticCall for opStaticCall, which passes its frame's memo of the last callee.
+func (evm *EVM) staticCall(caller accounts.Address, addr accounts.Address, input []byte, gas mdgas.MdGas, memo *calleeMemo) (ret []byte, gasRemaining mdgas.MdGas, gasUsed mdgas.MdGasUsage, err error) {
 	if evm.abort.Load() {
 		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, nil
 	}
@@ -680,13 +711,16 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 		}
 	}()
 
-	p, isPrecompile := evm.precompile(addr)
-	var code accounts.Code
-	if !isPrecompile {
-		code, err = evm.resolveCallCode(addr)
-		if err != nil {
-			gasTracing = false
-			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+	code, repeat := memo.codeOf(addr)
+	var p PrecompiledContract
+	var isPrecompile bool
+	if !repeat {
+		if p, isPrecompile = evm.precompile(addr); !isPrecompile {
+			code, err = evm.resolveCallCode(addr)
+			if err != nil {
+				gasTracing = false
+				return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			}
 		}
 	}
 	evm.enterFrame(gasTracing, depth, STATICCALL, caller, addr, isPrecompile, input, gas, uint256.Int{}, code.Bytes)

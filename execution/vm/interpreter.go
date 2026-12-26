@@ -116,14 +116,21 @@ type CallContext struct {
 	refund          uint64 // the transaction's refund counter before the traced opcode
 }
 
-// calleeMemo is the non-delegated target of the frame's last CALL, CALLCODE, DELEGATECALL or STATICCALL, set
-// when its gas was charged; opCall adds the target's code. A repeated call to a warm target skips the
+// calleeMemo is the non-delegated target of the frame's last CALL, CALLCODE, DELEGATECALL or STATICCALL and the
+// code its gas charge read. The call then runs that code, and a repeated call to a warm target skips the
 // access-set, delegation and code lookups. The next gas charge drops the target and its code when the target
 // differs, is cold or ReusesCallee rejects it.
 type calleeMemo struct {
 	off  bool // for the whole frame: an opcode or gas-change hook may change the callee after its gas charge
 	addr accounts.Address
 	code accounts.Code
+}
+
+func (m *calleeMemo) codeOf(addr accounts.Address) (accounts.Code, bool) {
+	if m != nil && m.addr == addr && !m.code.Hash.IsNil() {
+		return m.code, true
+	}
+	return accounts.Code{}, false
 }
 
 // maxFrameSlotMisses is how many fills a frame makes without a hit before it stops caching.
