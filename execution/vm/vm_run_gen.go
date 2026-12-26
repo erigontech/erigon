@@ -445,6 +445,15 @@ run:
 					continue run
 				}
 			}
+			switch op {
+			case DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:
+				if sLen >= int(op-DUP1)+1 && sLen < stackLimit && gasLeft >= GasFastestStep {
+					gasLeft -= GasFastestStep
+					stack.dup(int(op - DUP1))
+					pc++
+					continue run
+				}
+			}
 			if isColdOp[op] {
 				switch op {
 				case SIGNEXTEND:
@@ -952,13 +961,6 @@ run:
 						}
 
 						stack.exchange(n, m)
-						pc++
-						continue run
-					}
-				case DUP9, DUP10, DUP11, DUP12, DUP13, DUP14, DUP15, DUP16:
-					if sLen >= int(op-DUP1)+1 && sLen < stackLimit && gasLeft >= GasFastestStep {
-						gasLeft -= GasFastestStep
-						stack.dup(int(op - DUP1))
 						pc++
 						continue run
 					}

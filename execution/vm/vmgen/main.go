@@ -478,8 +478,17 @@ func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
 
 // coldSwitch is fastSwitch behind a lookup in isColdOp, so a generic op skips
 // its compare tree with one branch.
+// DUP9-16 run first with one range check, so they skip the cold compare tree.
 func coldSwitch(srcs map[string][]byte, ops []fastOp) string {
-	return "if isColdOp[op] {\n" + fastSwitch(srcs, ops) + "}\n"
+	var dups, rest []fastOp
+	for _, o := range ops {
+		if strings.HasPrefix(o.name, "DUP") && o.index != "" {
+			dups = append(dups, o)
+		} else {
+			rest = append(rest, o)
+		}
+	}
+	return fastSwitch(srcs, dups) + "if isColdOp[op] {\n" + fastSwitch(srcs, rest) + "}\n"
 }
 
 // fastPathMaskDecl declares fastPathMask, which holds the ops of ops and STOP.
