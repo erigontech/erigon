@@ -22,6 +22,7 @@ package utils
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"net/netip"
 	"os"
@@ -482,6 +483,51 @@ func TestCommitmentPlainValuesFromCtx(t *testing.T) {
 	gotFalse := parse("--commitment.plainValues=false")
 	require.NotNil(t, gotFalse)
 	require.False(t, *gotFalse)
+}
+
+func TestSetEthConfigUsesTheChainSidecarWindow(t *testing.T) {
+	if args := flag.Args(); len(args) > 0 && args[0] == "erigon" {
+		log.Root().SetHandler(log.StreamHandler(os.Stderr, log.LogfmtFormat()))
+		app := &cli.Command{
+			Flags: []cli.Flag{
+				&ChainFlag, &OverrideGenesisFlag, &DevValidatorSeedFlag, &DevSlotTimeFlag,
+				&CaplinPruneSidecarsFlag, &CaplinImmediateBlobBackfillFlag, &DownloaderAddrFlag, &DataDirFlag,
+			},
+			Action: func(ctx context.Context, cmd *cli.Command) error {
+				cfg := ethconfig.Defaults
+				node := nodecfg.Config{Dirs: datadir.New(cmd.String(DataDirFlag.Name))}
+				SetEthConfig(ctx, cmd, &node, &cfg, log.Root())
+				fmt.Println("distance", cfg.CaplinConfig.Retention.Sidecars.Distance)
+				return nil
+			},
+		}
+		require.NoError(t, app.Run(t.Context(), args))
+		return
+	}
+
+	genesis := writeGenesis(t, `{"config":{"chainId":100},"gasLimit":"0x1c9c380","difficulty":"0x0","alloc":{}}`)
+	for _, tc := range []struct {
+		chain, option, want string
+	}{
+		{"--chain=dev", "--caplin.prune.sidecars=32768", "distance 32768"},
+		{"--chain=dev", "--caplin.prune.sidecars=32767", "Fatal: --caplin.prune.sidecars=32767 is below the sidecar window of this chain: the minimum is 32768"},
+		{"--chain=dev", "--caplin.blobs-immediate-backfill", "use --caplin.prune.sidecars=32768"},
+		{"--override.genesis=" + genesis, "--caplin.prune.sidecars=262144", "distance 262144"},
+		{"--override.genesis=" + genesis, "--caplin.prune.sidecars=262143", "Fatal: --caplin.prune.sidecars=262143 is below the sidecar window of this chain: the minimum is 262144"},
+		{"--override.genesis=" + genesis, "--caplin.blobs-immediate-backfill", "use --caplin.prune.sidecars=262144"},
+	} {
+		t.Run(tc.chain+" "+tc.option, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSetEthConfigUsesTheChainSidecarWindow$",
+				"--", "erigon", "--datadir="+t.TempDir(), "--downloader.api.addr=localhost:9090", tc.chain, tc.option)
+			output, err := cmd.CombinedOutput()
+			if strings.HasPrefix(tc.want, "Fatal:") {
+				require.Error(t, err, string(output))
+			} else {
+				require.NoError(t, err, string(output))
+			}
+			require.Contains(t, string(output), tc.want)
+		})
+	}
 }
 
 func TestSetEthConfigWiresCommitmentV3Flag(t *testing.T) {

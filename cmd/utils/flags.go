@@ -1942,11 +1942,15 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 		Fatalf("Option %s: %v", CaplinIPBlockLimitsTrustedCIDRsFlag.Name, err)
 	}
 	cfg.CaplinConfig.TrustedCIDRs = trustedCIDRs
+	if !cfg.CaplinConfig.IsDevnet() {
+		cfg.CaplinConfig.CustomConfigPath = ctx.String(CaplinCustomConfigFlag.Name)
+		cfg.CaplinConfig.CustomGenesisStatePath = ctx.String(CaplinCustomGenesisFlag.Name)
+	}
 
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
 		if caplinPruneFlagsSet(ctx) {
-			retention, err := caplinPruneRetention(ctx, cfg.NetworkID)
+			retention, err := caplinPruneRetention(ctx, cfg)
 			if err != nil {
 				Fatalf("%v", err)
 			}
@@ -1978,7 +1982,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 			log.Warn("Caplin's immediate blob backfilling is disabled when engine API is enabled")
 		}
 	}
-	warnDeprecatedCaplinRetentionFlags(ctx, cfg.NetworkID, cfg.CaplinConfig.Retention.Sidecars)
+	warnDeprecatedCaplinRetentionFlags(ctx, cfg)
 
 	cfg.CaplinConfig.ImmediateBlobsBackfilling = ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
 	for i, endpoint := range ctx.StringSlice(CaplinBlobsBackfillEndpointFlag.Name) {
@@ -2007,8 +2011,6 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	if checkpointUrls := ctx.StringSlice(CaplinCheckpointSyncUrlFlag.Name); len(checkpointUrls) > 0 {
 		clparams.ConfigurableCheckpointsURLs = checkpointUrls
 	}
-	cfg.CaplinConfig.CustomConfigPath = ctx.String(CaplinCustomConfigFlag.Name)
-	cfg.CaplinConfig.CustomGenesisStatePath = ctx.String(CaplinCustomGenesisFlag.Name)
 }
 
 // CheckExclusive verifies that only a single instance of the provided flags was
@@ -2249,7 +2251,6 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	if err := setBeaconAPI(ctx, cfg); err != nil {
 		log.Error("Failed to set beacon API", "err", err)
 	}
-	setCaplin(ctx, cfg)
 
 	cfg.Ethstats = ctx.String(EthStatsURLFlag.Name)
 
@@ -2358,6 +2359,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	if err := setOverrideGenesis(ctx, cfg); err != nil {
 		Fatalf("%v", err)
 	}
+	setCaplin(ctx, cfg)
 
 	if ctx.IsSet(OverrideOsakaFlag.Name) {
 		v := ctx.Uint64(OverrideOsakaFlag.Name)
