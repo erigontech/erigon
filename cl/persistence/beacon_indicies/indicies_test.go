@@ -127,7 +127,14 @@ func TestCaplinRetention(t *testing.T) {
 		{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 9_000_000}},
 		{Sidecars: clparams.CaplinFloor{Distance: 131_072}},
 	} {
+		require.NoError(t, WriteCaplinRetentionPending(tx, want))
+		pending, err := tx.GetOne(kv.DatabaseInfo, caplinRetentionPendingKey)
+		require.NoError(t, err)
+		pending = bytes.Clone(pending)
 		require.NoError(t, WriteCaplinRetention(tx, want))
+		stored, err := tx.GetOne(kv.DatabaseInfo, caplinRetentionKey)
+		require.NoError(t, err)
+		require.Equal(t, pending, stored)
 		got, err := ReadCaplinRetention(tx)
 		require.NoError(t, err)
 		require.Equal(t, &want, got)

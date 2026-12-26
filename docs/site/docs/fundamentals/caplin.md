@@ -22,18 +22,20 @@ Caplin is enabled by default, at which point an external consensus layer is no l
 
 Embedded Caplin stores its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`.
 
-Without retention flags, Caplin uses the stored setting. In a new data directory, the first start without flags stores `minimal`. If an older version of Erigon created the Caplin data, or the first start set an old archive flag together with `--caplin.blobs-immediate-backfill`, `--caplin.columns-keep-slots` or `--caplin.blobs-no-pruning`, and no setting is stored, a start without flags uses `minimal` and stores nothing. To store a setting, start with a prune flag or an old archive flag.
+Without retention flags, Caplin uses the stored setting. In a new data directory, a first start without flags stores `minimal`. If an older version ran Caplin here and there is no setting or pending marker, only `--caplin.prune.*` flags store a setting.
 
 Standalone Caplin and nodes that use `--caplin.use-engine-api` support only `minimal` retention. Both refuse to start if the stored setting in the data directory keeps more history.
 
 * To keep the stored setting, start Erigon without `--caplin.use-engine-api`. To switch to `minimal`, first start Erigon once with `--caplin.prune.mode=minimal` and without `--caplin.use-engine-api`.
 * For standalone Caplin, reset the Caplin data or run Caplin inside Erigon.
 
-The flags `--caplin.blobs-immediate-backfill`, `--caplin.columns-keep-slots` and `--caplin.blobs-no-pruning` change only the current run. If the data directory has no stored setting, a start that sets any of these flags to a non-default value and has no `--caplin.prune.*` flag stores no setting. This also applies if you pass an old archive flag. If the first start in a new data directory used one of these flags without an old archive flag, the first setting that Erigon stores cannot keep states, a blob archive, or all blocks without a sidecar distance above the block window. If Caplin already has a stored setting, remove the three flags. An old archive flag can still change the stored setting.
+The deprecated overrides `--caplin.blobs-immediate-backfill`, `--caplin.columns-keep-slots` and `--caplin.blobs-no-pruning` apply only to the current run. On the first start in a new data directory, an active override without `--caplin.prune.*` leaves a pending marker. It records the retention used for that run, including any old archive flags. An override alone records `minimal`.
+
+The same limits apply to pending and stored retention. Caplin refuses a request for more history, even with deprecated flags. While retention is pending, another override without `--caplin.prune.*` updates the marker to the retention used for that run. Otherwise Caplin stores the requested setting and removes the marker. A plain start while pending stores `minimal`. If the replacement flags require more history, the warning says they need a new Caplin database.
 
 Any `--caplin.prune.*` flag sets the whole retention setting. In `pruned` mode, each part you omit returns to its default, even if the stored setting keeps more. For example, on a mainnet archive node, passing only `--caplin.prune.sidecars=131072` turns off block and state archiving.
 
-Caplin saves changes that keep less history. Erigon refuses to start if the new setting keeps more blocks, states or sidecars. It also refuses a switch between a sidecar distance and a fixed slot above zero. To make either change, reset first. Stop the node and run `erigon seg reset --datadir=<datadir> --chain=<chain>`. This also removes `chaindata`. Delete `<datadir>/caplin`, then start with the new flags.
+Caplin saves changes that keep less history. If the data directory kept the default sidecar windows, the retention check accepts a distance up to the smaller of the blob and data column windows. Erigon refuses to start if the new setting keeps more blocks, states or sidecars. It also refuses a switch between a sidecar distance and a fixed slot above zero. To make either change, reset first. Stop the node and run `erigon seg reset --datadir=<datadir> --chain=<chain>`. This also removes `chaindata`. Delete `<datadir>/caplin`, then start with the new flags.
 
 | Flag | Values | Meaning |
 |------|--------|---------|
@@ -43,7 +45,7 @@ Caplin saves changes that keep less history. Erigon refuses to start if the new 
 | `--caplin.prune.states` | `0` (default), `keep-all` | Keeps historical beacon states |
 
 * One of the last three flags without `--caplin.prune.mode` means `pruned`. With `archive` or `minimal` it is an error.
-* `--caplin.prune.sidecars=<slots>` must be at least the sidecar window of the chain: 131072 slots on Ethereum mainnet, Sepolia and Hoodi, 262144 on Gnosis and Chiado. A value above the block serving window needs `--caplin.prune.distance=keep-all`, and so do `from:<slot>` and `keep-all`.
+* `--caplin.prune.sidecars=<slots>` must cover both serving windows. The minimum is 131072 slots on Ethereum mainnet, Sepolia and Hoodi, 262144 on Gnosis and Chiado. A value above the block serving window needs `--caplin.prune.distance=keep-all`, and so do `from:<slot>` and `keep-all`.
 * `--caplin.prune.states=keep-all` needs `--caplin.prune.distance=keep-all`.
 * Any `--caplin.prune.sidecars` value makes Caplin take all data columns and keep whole blobs from the sidecar floor, which costs more network traffic and disk.
 * `minimal` does not prune inside the serving windows. A new node does not download the block window: it starts with the blocks of its first sync and reaches the window as the head advances.
@@ -78,7 +80,7 @@ To get the repaired files on other nodes, stop each node. By default, [`erigon s
 
 In addition, Caplin can backfill recent blobs for an op-node or other uses:
 
-* If Caplin has no stored setting, use `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) to backfill and keep one window of blobs, about 18 days on mainnet.
+* Use `--caplin.prune.sidecars=131072` (262144 on Gnosis and Chiado) to backfill one window of blobs, about 18 days on mainnet. This also works if the pending or stored setting is `minimal`.
 
 The blob backfill can also ask a beacon API endpoint first, which is much faster than peers and covers slots that peers no longer serve:
 
