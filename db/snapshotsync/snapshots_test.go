@@ -3093,3 +3093,48 @@ func TestNoGaps_V4Pair(t *testing.T) {
 	require.Empty(t, missing, "abutting v4 pair must report no missing ranges")
 	require.Len(t, out, 2, "both v4 pair members retained (no gap between them)")
 }
+
+// TestViewJoinPinsTheSameGeneration pins the promote contract: a reader that
+// joins another reader's view answers from that generation, so a pass whose
+// workers join its view cannot read through a set published after it started.
+func TestViewJoinPinsTheSameGeneration(t *testing.T) {
+	logger := log.New()
+	dir, require := t.TempDir(), require.New(t)
+	createFile := func(from, to uint64, name snaptype.Type) {
+		createTestSegmentFile(t, from, to, name.Enum(), dir, version.V1_0, logger)
+	}
+	// Coverage starts at 2*500_000 — a pruned node's floor, not block 0.
+	for i := uint64(2); i < 6; i++ {
+		createFile(i*500_000, (i+1)*500_000, snaptype2.Headers)
+		createFile(i*500_000, (i+1)*500_000, snaptype2.Bodies)
+		createFile(i*500_000, (i+1)*500_000, snaptype2.Transactions)
+	}
+	cfg := ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}
+	s := NewBaseRoSnapshots(cfg, dir, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+	defer s.Close()
+	require.NoError(s.OpenFolder())
+
+	pass := s.View()
+	defer pass.Close()
+	before := len(pass.Segments(snaptype2.Headers))
+	require.Equal(4, before)
+
+	worker := pass.Join()
+	defer worker.Close()
+	require.Equal(before, len(worker.Segments(snaptype2.Headers)),
+		"a joined view must start from the generation it joined")
+
+	// A back-filled segment lands below the floor, two ranges down, leaving a
+	// hole: the next generation truncates to that one segment.
+	createFile(0, 500_000, snaptype2.Headers)
+	createFile(0, 500_000, snaptype2.Bodies)
+	createFile(0, 500_000, snaptype2.Transactions)
+	require.NoError(s.OpenFolder())
+	require.Len(s.visible.Load().segments[snaptype2.Enums.Headers], 1,
+		"the published generation truncates at the hole")
+
+	require.Equal(before, len(pass.Segments(snaptype2.Headers)),
+		"the pass's own view is unchanged by a later generation")
+	require.Equal(before, len(worker.Segments(snaptype2.Headers)),
+		"the joined view is unchanged by a later generation")
+}

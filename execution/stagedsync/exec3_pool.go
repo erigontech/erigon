@@ -9,6 +9,7 @@ import (
 
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/state"
 )
@@ -78,6 +79,11 @@ type taskPool struct {
 	cond   *sync.Cond
 	queue  taskHeap
 	closed bool
+	// blockFiles is the generation every worker of this pass joins, held under
+	// mu so the teardown cannot release it while a worker is joining.
+	blockFiles *blocksnapshots.View
+	// viewer is nil when the database cannot pin a generation.
+	viewer blockFilesViewer
 }
 
 // Test hooks; nil in production.
@@ -86,13 +92,31 @@ var (
 	poolOnRun      func(txIndex, runs int)
 )
 
+// blockFilesViewer is the database's ability to pin one block-files generation
+// and open transactions against it. A database without it leaves each worker on
+// whatever generation was current when the worker first needed a transaction.
+type blockFilesViewer interface {
+	BlockFilesView() *blocksnapshots.View
+	BeginTemporalRoOnBlockFiles(ctx context.Context, v *blocksnapshots.View) (kv.TemporalTx, error)
+}
+
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
 	p := &taskPool{pe: pe}
 	p.cond = sync.NewCond(&p.mu)
+	// One generation for the whole pass: a set published while the pass runs
+	// cannot narrow what its workers read, so the bound the pass started from
+	// and the reads that serve it come from the same set.
+	if viewer, ok := pe.cfg.db.(blockFilesViewer); ok {
+		p.viewer = viewer
+		p.blockFiles = viewer.BlockFilesView()
+	}
 	context.AfterFunc(pe.workersCtx, func() {
 		p.mu.Lock()
 		p.closed = true
+		view := p.blockFiles
+		p.blockFiles = nil
 		p.mu.Unlock()
+		view.Close()
 		p.cond.Broadcast()
 	})
 	for _, w := range base {
@@ -139,7 +163,19 @@ func (wk *poolWorker) ensureTx(p *taskPool) error {
 	if wk.tx != nil {
 		return nil
 	}
-	tx, err := p.pe.cfg.db.BeginTemporalRo(p.pe.workersCtx) //nolint:gocritic // worker-lifetime rotx: rolled back when the worker exits
+	p.mu.Lock()
+	joined := p.blockFiles.Join()
+	p.mu.Unlock()
+	var tx kv.TemporalTx
+	var err error
+	if joined != nil {
+		tx, err = p.viewer.BeginTemporalRoOnBlockFiles(p.pe.workersCtx, joined) //nolint:gocritic // worker-lifetime rotx: rolled back when the worker exits
+		if err != nil {
+			joined.Close()
+		}
+	} else {
+		tx, err = p.pe.cfg.db.BeginTemporalRo(p.pe.workersCtx) //nolint:gocritic // worker-lifetime rotx: rolled back when the worker exits
+	}
 	if err != nil {
 		return err
 	}

@@ -113,6 +113,29 @@ func (db *DB) Debug() kv.TemporalDebugDB {
 	return kv.TemporalDebugDB(db)
 }
 
+// BlockFilesView pins the current block-files generation so a caller can hold
+// one set for a whole pass and hand it to the transactions that serve it.
+func (db *DB) BlockFilesView() *blocksnapshots.View {
+	return db.beginBlockFilesRo()
+}
+
+// BeginTemporalRoOnBlockFiles is BeginTemporalRo against a block-files
+// generation the caller already holds, so every reader of one pass answers
+// from the set the pass began on rather than whatever was published since.
+func (db *DB) BeginTemporalRoOnBlockFiles(ctx context.Context, v *blocksnapshots.View) (kv.TemporalTx, error) {
+	kvTx, err := db.RwDB.BeginRo(ctx) //nolint:gocritic
+	if err != nil {
+		return nil, err
+	}
+	tx := &Tx{Tx: kvTx, tx: tx{db: db, ctx: ctx}}
+	tx.aggtx = db.stateFiles.BeginFilesRo()
+	tx.blocktx = v.Join()
+	if tx.blocktx == nil {
+		tx.blocktx = db.beginBlockFilesRo()
+	}
+	return tx, nil
+}
+
 func (db *DB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
 	kvTx, err := db.RwDB.BeginRo(ctx) //nolint:gocritic
 	if err != nil {

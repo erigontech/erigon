@@ -2502,6 +2502,17 @@ func (s *BaseRoSnapshots) View() *View {
 	return &View{s: s, snapshotVisible: s.acquireVisible()}
 }
 
+// Join pins the generation this view already holds, so a second reader answers
+// from it rather than from whatever is current. The caller's own pin keeps the
+// generation alive, so this needs no retry against s.visible.
+func (v *View) Join() *View {
+	if v == nil || v.s == nil {
+		return nil
+	}
+	v.snapshotVisible.refcnt.Add(1)
+	return &View{s: v.s, snapshotVisible: v.snapshotVisible}
+}
+
 func (v *View) Close() {
 	if v == nil || v.s == nil {
 		return

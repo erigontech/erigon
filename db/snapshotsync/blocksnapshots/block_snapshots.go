@@ -45,6 +45,19 @@ func (s *RoSnapshots) View() *View {
 	return &View{base: s.BaseRoSnapshots.View()}
 }
 
+// Join pins the generation this view holds for a second reader, so every
+// reader of one pass answers from the set the pass began on.
+func (v *View) Join() *View {
+	if v == nil {
+		return nil
+	}
+	base := v.base.Join()
+	if base == nil {
+		return nil
+	}
+	return &View{base: base}
+}
+
 func (v *View) Close() {
 	if v == nil {
 		return
