@@ -363,6 +363,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	onValid func(blockHash common.Hash, witness *jsonrpc.ExecutionWitnessResult),
 ) (answer *engine_types.PayloadStatus, _ error) {
 	defer engineNewPayloadDuration.ObserveDuration(time.Now())
+	npT0 := time.Now()
 	defer func() { e.recordAnswer(answer) }()
 	if req == nil {
 		return nil, &rpc.InvalidParamsError{Message: "missing payload"}
@@ -651,7 +652,9 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	if onValid != nil {
 		witnessOut = &witness
 	}
+	npPre := time.Since(npT0)
 	payloadStatus, err := e.HandleNewPayload(ctx, "NewPayload", block, witnessOut)
+	e.logger.Info("[np-split] newPayload", "pre", npPre, "handle", time.Since(npT0)-npPre)
 	if err != nil {
 		if errors.Is(err, rules.ErrInvalidBlock) {
 			return invalidPayloadStatus(err), nil
@@ -1219,7 +1222,10 @@ func (e *EngineServer) HandleNewPayload(
 		}
 	}
 
-	if err := e.chainRW.InsertBlockWithCheck(ctx, block, checkRejection); err != nil {
+	npIns := time.Now()
+	insErr := e.chainRW.InsertBlockWithCheck(ctx, block, checkRejection)
+	npInsD := time.Since(npIns)
+	if err := insErr; err != nil {
 		return e.payloadStatusFromError(ctx, headerHash, header.ParentHash, err)
 	}
 
@@ -1228,7 +1234,9 @@ func (e *EngineServer) HandleNewPayload(
 	}
 
 	e.logger.Trace(fmt.Sprintf("[%s] New payload begin verification", logPrefix))
+	npVal := time.Now()
 	result, err := e.validateChain(ctx, block, witness)
+	e.logger.Info("[np-split] handle", "insert", npInsD, "validate", time.Since(npVal))
 	e.logger.Trace(fmt.Sprintf("[%s] New payload verification ended", logPrefix), "status", result.ValidationStatus.String(), "err", err)
 	if err != nil {
 		missingBlkHash, isMissingChainErr := execmodule.GetBlockHashFromMissingSegmentError(err)
