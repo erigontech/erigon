@@ -21,7 +21,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -706,8 +708,19 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	}
 
 	s.removeStateOverlapsAndSeed(ctx, dumpedTo)
+	s.stateMerges.attempt(s.shuttingDown)
 
 	return nil
+}
+
+const maxStateMergeSkipPasses = 9
+
+func (s *Antiquary) mergeStates() error {
+	if !s.snapgen || s.stateSn == nil {
+		return nil
+	}
+	onMerge, onDelete := s.mergeHooks()
+	return s.stateSn.MergeCaplinState(s.ctx, onMerge, onDelete)
 }
 
 // removeStateOverlapsAndSeed removes before seeding, so a subset the dump supersedes is not
@@ -726,8 +739,12 @@ func (s *Antiquary) removeStateOverlapsAndSeed(ctx context.Context, dumpedTo uin
 			return s.downloader.Delete(ctx, l)
 		}
 	}
-	if err := s.stateSn.RemoveOverlaps(onDelete); err != nil {
+	err := s.stateSn.RemoveOverlaps(onDelete)
+	if err != nil {
 		s.logger.Warn("[Antiquary] Failed to remove overlaps", "err", err)
+	}
+	if !s.stateFilesSeeded || (err == nil && dumpedTo == 0 && len(dropped) > 0) {
+		dumpedTo = math.MaxUint64
 	}
 	if dumpedTo == 0 || s.downloader == nil {
 		return
@@ -735,18 +752,16 @@ func (s *Antiquary) removeStateOverlapsAndSeed(ctx context.Context, dumpedTo uin
 	// A removal that failed part-way leaves superseded subsets in the dirty set, and
 	// announcing one re-adds what Delete was just asked to drop.
 	// From 0, not the dump's start: a per-type resume can dump a new type from genesis.
-	all := s.stateSn.SegFileNames(0, dumpedTo)
-	names := make([]string, 0, len(all))
-	for _, name := range all {
-		if _, ok := dropped[filepath.Base(name)]; ok {
-			continue
-		}
-		names = append(names, name)
-	}
+	names := slices.DeleteFunc(s.stateSn.SegFileNames(0, dumpedTo), func(name string) bool {
+		_, ok := dropped[filepath.Base(name)]
+		return ok
+	})
 	if len(names) == 0 {
 		return
 	}
-	if err := s.downloader.Seed(ctx, names); err != nil {
+	err = s.downloader.Seed(ctx, names)
+	s.stateFilesSeeded = err == nil
+	if err != nil {
 		s.logger.Warn("[Antiquary] Failed to add items to bittorrent", "err", err)
 	}
 }
@@ -756,7 +771,7 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 	if !s.snapgen || s.stateSn == nil {
 		return 0, nil
 	}
-	blocksPerStatefulFile := uint64(snaptype.CaplinMergeLimit * 5)
+	const blocksPerStatefulFile uint64 = snaptype.CaplinMergeLimit
 	from := s.stateSn.BlocksAvailable() + 1
 	if from+blocksPerStatefulFile+safetyMargin > s.currentState.Slot() {
 		return 0, nil
@@ -772,7 +787,8 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 	if from >= to {
 		return 0, nil
 	}
-	if err := s.stateSn.DumpCaplinState(
+	_, onDelete := s.mergeHooks()
+	if err := s.stateSn.DumpCaplinStateWithDelete(
 		ctx,
 		to,
 		blocksPerStatefulFile,
@@ -781,6 +797,7 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 		1,
 		log.LvlInfo,
 		s.logger,
+		onDelete,
 	); err != nil {
 		return 0, err
 	}

@@ -181,7 +181,7 @@ func TestRemoveStateOverlapsRunsWithoutDump(t *testing.T) {
 
 	require.NotEmpty(t, d.deleted, "removal must run when no dump is due")
 	require.NoFileExists(t, subSeg, "the covered subset must be unlinked")
-	require.Empty(t, d.seeded, "nothing was dumped, so nothing to announce")
+	require.Equal(t, []string{"delete", "seed"}, d.calls)
 }
 
 // A failed Delete makes RemoveOverlaps return before retiring anything, so SegFileNames still
@@ -254,4 +254,9 @@ func TestRemoveStateOverlapsWithoutDownloaderStillUnlinksSubsetAndTorrent(t *tes
 
 	require.NoFileExists(t, subSeg, "removal must not depend on a seeder")
 	require.NoFileExists(t, subTorrent, "the .torrent goes with the .seg, not via the callback")
+
+	d := &recordingDownloader{}
+	a.downloader = d
+	a.removeStateOverlapsAndSeed(t.Context(), 0)
+	require.Equal(t, []string{"seed"}, d.calls)
 }

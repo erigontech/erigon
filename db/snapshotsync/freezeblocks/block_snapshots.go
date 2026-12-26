@@ -281,8 +281,8 @@ func (br *BlockRetire) MergeBlocks(
 		//}
 		return false, nil
 	}
-	merged = true
 	onMerge := func(mergedFileNames []string) error {
+		merged = true
 		if notifier != nil && !reflect.ValueOf(notifier).IsNil() { // notify about new snapshots of any size
 			notifier.OnNewSnapshot()
 		}
@@ -291,6 +291,9 @@ func (br *BlockRetire) MergeBlocks(
 	}
 	if err := merger.Merge(ctx, &snapshots.BaseRoSnapshots, snapshots.Types(), rangesToMerge, snapshots.Dir(), true /* doIndex */, onMerge, seeder.Delete); err != nil {
 		return false, err
+	}
+	if !merged {
+		return false, nil
 	}
 
 	// remove old garbage files

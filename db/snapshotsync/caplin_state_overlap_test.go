@@ -193,6 +193,7 @@ func TestCaplinStateRemoveOverlapsUnindexedSuperset(t *testing.T) {
 	subSeg, _ := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
 	supSeg, supIdx := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 100_000, logger)
 	require.NoError(t, dir2.RemoveFile(supIdx))
+	writeCaplinStateSegment(t, supSeg, 100_000)
 
 	s := openTestCaplinStateSnapshots(t, dirs, table, logger)
 	require.NoError(t, s.BuildMissingIndices(t.Context(), logger))
@@ -209,7 +210,8 @@ func TestCaplinStateBuildMissingIndicesRebuildsCorruptIndex(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	table := kv.PendingDepositsDump
 
-	_, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
+	segPath, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
+	writeCaplinStateSegment(t, segPath, 50_000)
 	require.NoError(t, os.WriteFile(idxPath, []byte("not an index"), 0o600))
 
 	s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, SnapshotTypes{
@@ -237,7 +239,8 @@ func TestCaplinStateBuildMissingIndicesWithGlobPath(t *testing.T) {
 			dirs := datadir.New(filepath.Join(t.TempDir(), "dd[1]"))
 			table := kv.PendingDepositsDump
 
-			_, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
+			segPath, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
+			writeCaplinStateSegment(t, segPath, 50_000)
 			if tc.idxData == nil {
 				require.NoError(t, dir2.RemoveFile(idxPath))
 			} else {

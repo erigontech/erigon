@@ -50,8 +50,10 @@ func dumpDutiesSnapshots(t *testing.T, dirs datadir.Dirs, types snapshotsync.Sna
 	t.Helper()
 	s := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, dirs, types, logger)
 	t.Cleanup(s.Close)
-	require.NoError(t, s.DumpCaplinState(t.Context(), dumpEnd, width, 0, dirs, 1, log.LvlDebug, logger))
-	require.NoError(t, s.OpenFolder())
+	for to := width; to <= dumpEnd; to += width {
+		require.NoError(t, s.DumpCaplinState(t.Context(), to, width, 0, dirs, 1, log.LvlDebug, logger))
+		require.NoError(t, s.OpenFolder())
+	}
 	return s
 }
 

@@ -88,6 +88,8 @@ type Antiquary struct {
 	balances32          []byte
 	rawBuf              []byte
 	stateScannedThrough uint64
+	stateMerges         retirementStep
+	stateFilesSeeded    bool
 	// maxSlotsPerCommit bounds how many slots the antiquary accumulates into one
 	// mdbx transaction. A very large commit overflows libmdbx's gc_fill_returned
 	// while serializing the transaction's retired-page list; bounding it avoids that.
@@ -108,7 +110,7 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 	blobBackfilled := &atomic.Bool{}
 	backfilled.Store(false)
 	blobBackfilled.Store(false)
-	return &Antiquary{
+	s := &Antiquary{
 		mainDB:          mainDB,
 		blobStorage:     blobStorage,
 		dirs:            dirs,
@@ -134,6 +136,12 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 		statePruneDisabled: dbg.EnvBool("CAPLIN_STATE_PRUNE_DISABLE", false),
 		statePruneTimeout:  dbg.EnvDuration("CAPLIN_STATE_PRUNE_TIMEOUT", 0),
 	}
+	s.stateMerges = retirementStep{
+		run:     s.mergeStates,
+		onError: func(err error) { s.logger.Warn("[Antiquary] Failed to merge state segments", "err", err) },
+		backoff: retirementBackoff{maxSkip: maxStateMergeSkipPasses},
+	}
+	return s
 }
 
 // Antiquate is the function that starts transactions seeding and shit, very cool but very shit too as a name.
@@ -179,6 +187,9 @@ func (s *Antiquary) Loop() error {
 	if s.stateSn != nil {
 		if err := s.stateSn.OpenFolder(); err != nil {
 			return err
+		}
+		if err := s.stateSn.BuildMissingIndices(s.ctx, s.logger); err != nil {
+			s.logger.Warn("[Antiquary] Failed to index state segments", "err", err)
 		}
 	}
 
@@ -527,17 +538,20 @@ func (s *Antiquary) mergeBlocks() error {
 	if len(ranges) == 0 {
 		return nil
 	}
-	var onMerge func([]string) error
-	var onDelete func(context.Context, []string) error
-	if s.downloader != nil {
-		onMerge = func(l []string) error { return s.downloader.Seed(s.ctx, l) }
-		onDelete = s.downloader.Delete
-	}
+	onMerge, onDelete := s.mergeHooks()
 	if err := merger.Merge(s.ctx, &s.sn.BaseRoSnapshots, []snaptype.Type{snaptype.BeaconBlocks}, ranges[:1], s.sn.Dir(), true, onMerge, onDelete); err != nil {
 		return err
 	}
 	s.removeBlockOverlaps()
 	return nil
+}
+
+func (s *Antiquary) mergeHooks() (onMerge func([]string) error, onDelete func(context.Context, []string) error) {
+	if s.downloader != nil {
+		onMerge = func(l []string) error { return s.downloader.Seed(s.ctx, l) }
+		onDelete = s.downloader.Delete
+	}
+	return onMerge, onDelete
 }
 
 func (s *Antiquary) removeBlockOverlaps() {

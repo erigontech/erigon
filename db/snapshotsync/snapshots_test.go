@@ -96,14 +96,17 @@ func createTestSegmentFile(t *testing.T, from, to uint64, name snaptype.Enum, di
 	}
 }
 
-func createTestSegmentOnlyFile(t *testing.T, from, to uint64, name snaptype.Enum, dir string, ver snaptype.Version, logger log.Logger) {
+func createTestSegmentOnlyFile(t *testing.T, from, to uint64, name snaptype.Enum, dir string, ver snaptype.Version, logger log.Logger, word ...byte) {
+	if len(word) == 0 {
+		word = []byte{1}
+	}
 	compressCfg := seg.DefaultCfg
 	compressCfg.MinPatternScore = 100
 	c, err := seg.NewCompressor(t.Context(), "test", filepath.Join(dir, snaptype.SegmentFileName(ver, from, to, name)), dir, compressCfg, log.LvlDebug, logger)
 	require.NoError(t, err)
 	defer c.Close()
 	c.DisableFsync()
-	require.NoError(t, c.AddWord([]byte{1}))
+	require.NoError(t, c.AddWord(word))
 	require.NoError(t, c.Compress())
 }
 
@@ -188,6 +191,119 @@ func TestFindMergeRange(t *testing.T) {
 
 		require.Equal(t, expect.String(), Ranges(merger.FindMergeRanges(ranges, snaptype.CaplinEnums.BeaconBlocks)).String())
 		require.Empty(t, merger.FindMergeRanges(ranges, snaptype.CaplinEnums.BlobSidecars))
+	})
+
+	files := func(from, to, width uint64) (ranges Ranges) {
+		for ; from < to; from += width {
+			ranges = append(ranges, NewRange(from, from+width))
+		}
+		return ranges
+	}
+	for _, tc := range []struct {
+		name          string
+		snapType      snaptype.Enum
+		ranges        Ranges
+		expectTargets Ranges
+	}{
+		{
+			name:     "a gap inside the target",
+			snapType: snaptype.CaplinEnums.BeaconBlocks,
+			ranges:   slices.Concat(files(0, 20_000, 10_000), files(30_000, 100_000, 10_000)),
+		},
+		{
+			name:          "a wide first file that ends off the grid",
+			snapType:      snaptype.CaplinEnums.BeaconBlocks,
+			ranges:        slices.Concat(Ranges{NewRange(0, 150_000)}, files(150_000, 300_000, 10_000)),
+			expectTargets: Ranges{NewRange(200_000, 300_000)},
+		},
+		{
+			name:          "a smaller step that the files do tile",
+			snapType:      snaptype.CaplinEnums.BeaconBlocks,
+			ranges:        slices.Concat(Ranges{NewRange(0, 155_000)}, files(155_000, 200_000, 1_000)),
+			expectTargets: files(160_000, 200_000, 10_000),
+		},
+		{
+			name:          "mixed widths that nest",
+			snapType:      snaptype.Unknown,
+			ranges:        slices.Concat(files(99_000_000, 99_100_000, 100_000), files(99_100_000, 99_190_000, 10_000), files(99_190_000, 99_200_000, 1_000)),
+			expectTargets: Ranges{NewRange(99_100_000, 99_200_000)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expectTargets.String(), Ranges(merger.FindMergeRanges(tc.ranges, tc.snapType)).String())
+		})
+	}
+}
+
+func TestFindMergeRangeCaplinState(t *testing.T) {
+	merger := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, nil)
+	files := func(from, to, width uint64) (ranges Ranges) {
+		for ; from < to; from += width {
+			ranges = append(ranges, NewRange(from, from+width))
+		}
+		return ranges
+	}
+	targets := func(ranges Ranges) Ranges {
+		return merger.FindMergeRanges(ranges, snaptype.ValidatorBalance.Enum())
+	}
+	for _, tc := range []struct {
+		name          string
+		ranges        Ranges
+		expectTargets Ranges
+	}{
+		{
+			name:          "ten 10k files",
+			ranges:        files(0, 100_000, 10_000),
+			expectTargets: Ranges{NewRange(0, 100_000)},
+		},
+		{
+			name:          "two 50k files",
+			ranges:        files(0, 100_000, 50_000),
+			expectTargets: Ranges{NewRange(0, 100_000)},
+		},
+		{
+			name:          "an odd 50k file and five 10k files",
+			ranges:        slices.Concat(files(15_800_000, 15_850_000, 50_000), files(15_850_000, 15_900_000, 10_000)),
+			expectTargets: Ranges{NewRange(15_800_000, 15_900_000)},
+		},
+		{
+			name:          "nine 100k, nine 10k and ten 1k files",
+			ranges:        slices.Concat(files(0, 900_000, 100_000), files(900_000, 990_000, 10_000), files(990_000, 1_000_000, 1_000)),
+			expectTargets: Ranges{NewRange(0, 1_000_000)},
+		},
+		{
+			name:          "ten 1k files",
+			ranges:        files(0, 10_000, 1_000),
+			expectTargets: Ranges{NewRange(0, 10_000)},
+		},
+		{
+			name:          "50k files up to 1m",
+			ranges:        files(0, 1_000_000, 50_000),
+			expectTargets: Ranges{NewRange(0, 1_000_000)},
+		},
+		{
+			name:          "a 1m file is final",
+			ranges:        slices.Concat(files(0, 1_000_000, 1_000_000), files(1_000_000, 2_000_000, 100_000)),
+			expectTargets: Ranges{NewRange(1_000_000, 2_000_000)},
+		},
+		{
+			name:   "a wide published file that ends off the 1m grid",
+			ranges: slices.Concat(Ranges{NewRange(0, 10_500_000)}, files(10_500_000, 12_000_000, 50_000)),
+			expectTargets: append(files(10_500_000, 11_000_000, 100_000),
+				NewRange(11_000_000, 12_000_000)),
+		},
+		{
+			name:          "a wide published file that ends off the 100k grid of the next 1m",
+			ranges:        slices.Concat(Ranges{NewRange(0, 11_200_000)}, files(11_200_000, 12_000_000, 50_000)),
+			expectTargets: files(11_200_000, 12_000_000, 100_000),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expectTargets.String(), targets(tc.ranges).String())
+		})
+	}
+	t.Run("a 50k file is not cut into a 10k target", func(t *testing.T) {
+		require.NotContains(t, targets(files(15_600_000, 15_850_000, 50_000)), NewRange(15_840_000, 15_850_000))
 	})
 }
 
@@ -2374,12 +2490,7 @@ func TestMergeAbortKeepsTheIndexOfASameRangeInput(t *testing.T) {
 	for _, snT := range snaptype2.BlockSnapshotTypes[:len(snaptype2.BlockSnapshotTypes)-1] {
 		createTestSegmentOnlyFile(t, 0, 20_000, snT.Enum(), dir, version.V1_0, logger)
 		for _, idxName := range snT.IdxFileNames(0, 20_000) { // the current index names, as a merge output's
-			idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{KeyCount: 1, BucketSize: 10, TmpDir: dir, IndexFile: filepath.Join(dir, idxName), LeafSize: 8}, logger)
-			require.NoError(err)
-			idx.DisableFsync()
-			require.NoError(idx.AddKey([]byte{1}, 0))
-			require.NoError(idx.Build(t.Context()))
-			idx.Close()
+			require.NoError(buildOneKeyIdx(t.Context(), filepath.Join(dir, idxName), dir, logger))
 		}
 	}
 	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
@@ -2889,8 +3000,8 @@ func TestMergeFailsWhenNoBaseFileIsInsideTheRange(t *testing.T) {
 	require.NoError(t, s.OpenFolder())
 	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 	m.DisableFsync()
-	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
-	require.NotEmpty(t, ranges)
+	require.Empty(t, m.FindMergeRanges(s.Ranges(true), snaptype.Unknown))
+	ranges := []Range{NewRange(200_000, 300_000)}
 	var merged []string
 	err := m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, false, func(l []string) error { merged = append(merged, l...); return nil }, nil)
 	require.ErrorContains(t, err, "no transactions file inside")
@@ -2915,30 +3026,278 @@ func TestMergeSkippedTypeIgnoresItsHiddenOutput(t *testing.T) {
 	}
 }
 
-// With indexing, the transactions output needs a bodies file of its own range, which the skip leaves out:
-// the merge fails and keeps every input file.
-func TestMergeWithIndexUnderALargerBodiesFileFailsAndKeepsInputs(t *testing.T) {
+func TestMergeWithIndexUnderALargerBodiesFileSkipsTheRangeAndKeepsInputs(t *testing.T) {
 	d, s := mergeUnderLargerHeadersLayout(t, false)
 	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
-	before, err := os.ReadDir(d)
-	require.NoError(t, err)
-	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, log.New())
+	before := fileNames(t, d)
+	logger := log.New()
+	skips := make(chan *log.Record, 2)
+	logger.SetHandler(log.MatchFilterHandler("msg", "[snapshots] Merge skipped, transaction index needs bodies", log.ChannelHandler(skips)))
+	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
 	m.DisableFsync()
 	ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
 	require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
 	var merged, deleted []string
-	err = m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, true,
+	err := m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, true,
 		func(l []string) error { merged = append(merged, l...); return nil },
 		func(_ context.Context, l []string) error { deleted = append(deleted, l...); return nil })
-	require.ErrorContains(t, err, "bodies")
+	require.NoError(t, err)
+	require.Len(t, skips, 1)
+	require.Equal(t, []any{"from", uint64(100_000), "to", uint64(200_000)}, (<-skips).Ctx)
 	require.Empty(t, merged)
 	require.Empty(t, deleted)
-	for _, e := range before {
-		require.FileExists(t, filepath.Join(d, e.Name()))
-	}
-	after, err := os.ReadDir(d)
-	require.NoError(t, err)
-	require.Len(t, after, len(before), "the failed merge leaves no output on disk")
+	require.Equal(t, before, fileNames(t, d))
 	require.NoError(t, s.OpenFolder())
 	require.Len(t, visibleRanges(s, snaptype2.Transactions), 11)
+}
+
+func createTestSegmentFilesTo200k(t *testing.T, dir string, typ snaptype.Type, bounds []uint64, logger log.Logger) {
+	for i := 1; i < len(bounds); i++ {
+		createTestSegmentFile(t, bounds[i-1], bounds[i], typ.Enum(), dir, version.V1_0, logger)
+	}
+	for from := bounds[len(bounds)-1]; from < 200_000; from += 1_000 {
+		createTestSegmentFile(t, from, from+1_000, typ.Enum(), dir, version.V1_0, logger)
+	}
+}
+
+func TestMergeSkipsARangeThatATypeDoesNotTile(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers []uint64
+		skipped bool
+	}{
+		{name: "a headers file crosses the range start", headers: []uint64{0, 165_000}, skipped: true},
+		{name: "a headers file crosses the range end", headers: []uint64{0, 160_000, 165_000, 200_000}, skipped: true},
+		{name: "every type tiles the range", headers: []uint64{0, 155_000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := log.New()
+			d := t.TempDir()
+			createTestSegmentFilesTo200k(t, d, snaptype2.Headers, tc.headers, logger)
+			createTestSegmentFilesTo200k(t, d, snaptype2.Bodies, []uint64{0, 155_000}, logger)
+			createTestSegmentFilesTo200k(t, d, snaptype2.Transactions, []uint64{0, 155_000}, logger)
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+			defer s.Close()
+			require.NoError(t, s.OpenFolder())
+			skips := make(chan *log.Record, 10)
+			done := make(chan *log.Record, 10)
+			logger.SetHandler(log.MultiHandler(
+				log.MatchFilterHandler("msg", "[snapshots] Merge skipped, files do not tile the range", log.ChannelHandler(skips)),
+				log.MatchFilterHandler("msg", "[snapshots] Merge done", log.ChannelHandler(done)),
+			))
+			m := NewMerger(d, 1, log.LvlDebug, nil, chainspec.Mainnet.Config, logger)
+			m.DisableFsync()
+			ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+			require.Equal(t, NewRange(160_000, 170_000), ranges[0])
+			require.Contains(t, ranges, NewRange(190_000, 200_000))
+
+			var notified []string
+			require.NoError(t, m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, false,
+				func(l []string) error { notified = append(notified, l...); return nil },
+				func(_ context.Context, l []string) error { notified = append(notified, l...); return nil }))
+
+			require.FileExists(t, snaptype2.Transactions.FileInfo(d, 190_000, 200_000).Path, "a later range must still merge")
+			require.Len(t, done, 1)
+			require.Equal(t, []any{"ranges", len(ranges) - len(skips)}, (<-done).Ctx[:2])
+			for _, typ := range snaptype2.BlockSnapshotTypes {
+				output := typ.FileInfo(d, 160_000, 170_000).Path
+				if tc.skipped {
+					require.NoFileExists(t, output)
+				} else {
+					require.FileExists(t, output)
+				}
+			}
+			if tc.skipped {
+				for _, name := range notified {
+					require.NotContains(t, filepath.Base(name), "-00016", "a file of the skipped range was merged or deleted")
+				}
+				require.Len(t, skips, 1)
+				require.Equal(t, log.LvlDebug, (<-skips).Lvl, "the skip is logged at the merger level")
+			}
+			require.Empty(t, skips)
+		})
+	}
+}
+
+func buildOneKeyIdx(ctx context.Context, path, tmpDir string, logger log.Logger) error {
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{KeyCount: 1, BucketSize: 10, TmpDir: tmpDir, IndexFile: path, LeafSize: 8}, logger)
+	if err != nil {
+		return err
+	}
+	defer idx.Close()
+	idx.DisableFsync()
+	if err := idx.AddKey([]byte{1}, 0); err != nil {
+		return err
+	}
+	return idx.Build(ctx)
+}
+
+func setOneKeyIndexBuilders(s *BaseRoSnapshots) {
+	for _, typ := range snaptype2.BlockSnapshotTypes {
+		s.SetIndexBuilder(typ, snaptype.IndexBuilderFunc(func(ctx context.Context, info snaptype.FileInfo, _ uint32, _ *chain.Config, tmpDir string, _ *background.Progress, _ log.Lvl, logger log.Logger) error {
+			for _, name := range info.Type.IdxFileNames(info.From, info.To) {
+				if err := buildOneKeyIdx(ctx, filepath.Join(info.Dir(), name), tmpDir, logger); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+	}
+}
+
+func TestMergeTriesSmallerRangesAfterAnEarlierRangeOfTheSameCall(t *testing.T) {
+	for _, doIndex := range []bool{false, true} {
+		t.Run(fmt.Sprintf("doIndex=%t", doIndex), func(t *testing.T) {
+			logger := log.New()
+			d := t.TempDir()
+			createTestSegmentFilesTo200k(t, d, snaptype2.Headers, []uint64{0, 100_000, 105_000, 110_000, 125_000}, logger)
+			createTestSegmentFilesTo200k(t, d, snaptype2.Bodies, []uint64{0, 100_000}, logger)
+			createTestSegmentFilesTo200k(t, d, snaptype2.Transactions, []uint64{0, 100_000}, logger)
+			var words []string
+			for from := uint64(130_000); from < 140_000; from += 1_000 {
+				words = append(words, fmt.Sprint(from))
+				for _, typ := range snaptype2.BlockSnapshotTypes {
+					createTestSegmentOnlyFile(t, from, from+1_000, typ.Enum(), d, version.V1_0, logger, []byte(fmt.Sprint(from))...)
+				}
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+			defer s.Close()
+			require.NoError(t, s.OpenFolder())
+			setOneKeyIndexBuilders(s)
+			m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+			m.DisableFsync()
+
+			ranges := []Range{NewRange(100_000, 110_000), NewRange(120_000, 140_000)}
+			require.NoError(t, m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, doIndex, nil, nil))
+
+			for _, typ := range snaptype2.BlockSnapshotTypes {
+				require.FileExists(t, typ.FileInfo(d, 100_000, 110_000).Path, "the first range merges")
+				merged, err := seg.NewDecompressor(typ.FileInfo(d, 130_000, 140_000).Path)
+				require.NoError(t, err)
+				t.Cleanup(merged.Close)
+				var got []string
+				for g := merged.MakeGetter(); g.HasNext(); {
+					word, _ := g.Next(nil)
+					got = append(got, string(word))
+				}
+				require.Equal(t, words, got, typ.Name())
+			}
+		})
+	}
+}
+
+func TestMergeTriesSmallerRangesUnderALargerHeadersFile(t *testing.T) {
+	logger := log.New()
+	d := t.TempDir()
+	createTestSegmentFilesTo200k(t, d, snaptype2.Headers, []uint64{0, 200_000}, logger)
+	createTestSegmentFilesTo200k(t, d, snaptype2.Bodies, []uint64{0, 165_000}, logger)
+	createTestSegmentFilesTo200k(t, d, snaptype2.Transactions, []uint64{0, 100_000}, logger)
+	require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	setOneKeyIndexBuilders(s)
+	m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	m.DisableFsync()
+
+	for range 3 {
+		ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+		require.NoError(t, m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, true, nil, nil))
+	}
+	require.Len(t, visibleRanges(s, snaptype2.Transactions), 20)
+	require.FileExists(t, snaptype2.Transactions.FileInfo(d, 100_000, 110_000).Path)
+}
+
+func TestMergeTriesSmallerRangesInsideARangeThatATypeDoesNotTile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		ranges []Range
+	}{
+		{name: "the proposed range"},
+		{name: "a range two merge steps above the files that tile", ranges: []Range{NewRange(100_000, 300_000)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := log.New()
+			d := t.TempDir()
+			createTestSegmentFilesTo200k(t, d, snaptype2.Headers, []uint64{0, 165_000}, logger)
+			createTestSegmentFilesTo200k(t, d, snaptype2.Bodies, []uint64{0, 100_000}, logger)
+			createTestSegmentFilesTo200k(t, d, snaptype2.Transactions, []uint64{0, 100_000}, logger)
+			require.NoError(t, os.WriteFile(filepath.Join(d, "salt-blocks.txt"), []byte{0, 0, 0, 0}, 0o644))
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+			defer s.Close()
+			require.NoError(t, s.OpenFolder())
+			setOneKeyIndexBuilders(s)
+			m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+			m.DisableFsync()
+
+			done := make(chan *log.Record, 10)
+			logger.SetHandler(log.MatchFilterHandler("msg", "[snapshots] Merge done", log.ChannelHandler(done)))
+			var merges []int
+			for range 3 {
+				merges = append(merges, 0)
+				ranges := tc.ranges
+				if ranges == nil {
+					ranges = m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+				}
+				require.NoError(t, m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, true,
+					func([]string) error { merges[len(merges)-1]++; return nil }, nil))
+			}
+
+			require.FileExists(t, snaptype2.Transactions.FileInfo(d, 190_000, 200_000).Path, "190000-200000 is tiled by every type and must merge")
+			require.Equal(t, []int{9, 0, 0}, merges, "a merged range is not merged again")
+			require.Len(t, done, 1)
+			require.Equal(t, []any{"ranges", merges[0]}, (<-done).Ctx[:2])
+			files := func(ranges []Range, from, to, width uint64) []Range {
+				for ; from < to; from += width {
+					ranges = append(ranges, NewRange(from, from+width))
+				}
+				return ranges
+			}
+			headers := files(files([]Range{NewRange(0, 165_000)}, 165_000, 170_000, 1_000), 170_000, 200_000, 10_000)
+			others := files([]Range{NewRange(0, 100_000)}, 100_000, 160_000, 10_000)
+			others = files(files(others, 160_000, 170_000, 1_000), 170_000, 200_000, 10_000)
+			for _, typ := range snaptype2.BlockSnapshotTypes {
+				want := others
+				if typ.Enum() == snaptype2.Headers.Enum() {
+					want = headers
+				}
+				require.Equal(t, want, visibleRanges(s, typ), typ.Name())
+				onDisk, err := filepath.Glob(filepath.Join(d, "*-"+typ.Name()+".seg"))
+				require.NoError(t, err)
+				require.Len(t, onDisk, len(want), "no %s file covers the blocks of another", typ.Name())
+			}
+		})
+	}
+}
+
+func TestMergeSkipsSmallerRangesWithoutABaseFileOrBodies(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		bodies       []uint64
+		transactions []uint64
+	}{
+		{"no base file", []uint64{0, 180_000}, []uint64{0, 100_000, 195_000, 200_000}},
+		{"no bodies file", []uint64{0, 195_000, 200_000}, []uint64{0, 100_000, 180_000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := log.New()
+			d := t.TempDir()
+			createTestSegmentFilesTo200k(t, d, snaptype2.Headers, []uint64{0, 180_000}, logger)
+			createTestSegmentFilesTo200k(t, d, snaptype2.Bodies, tc.bodies, logger)
+			createTestSegmentFilesTo200k(t, d, snaptype2.Transactions, tc.transactions, logger)
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, d, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+			defer s.Close()
+			require.NoError(t, s.OpenFolder())
+			m := NewMerger(d, 1, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+			m.DisableFsync()
+			ranges := m.FindMergeRanges(s.Ranges(true), snaptype.Unknown)
+			require.Equal(t, []Range{NewRange(100_000, 200_000)}, ranges)
+
+			before := fileNames(t, d)
+			require.NoError(t, m.Merge(t.Context(), s, s.Types(), ranges, d, false, nil, nil))
+			require.NoFileExists(t, snaptype2.Headers.FileInfo(d, 180_000, 190_000).Path)
+			require.Equal(t, before, fileNames(t, d))
+		})
+	}
 }
