@@ -24,32 +24,24 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	clgossip "github.com/erigontech/erigon/cl/gossip"
 	forkchoice_mock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 )
 
-func TestAttesterSlashingTopicIgnoresSubjectSlotBeforeDecoding(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.GloasForkEpoch = 2
-	subjectSlot := 2 * cfg.SlotsPerEpoch
+func TestAttesterSlashingTopicIgnoresBeforeDecoding(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		storeSlot   uint64
-		enforce     bool
-		undecodable bool
 		ignored     bool
+		undecodable bool
 	}{
-		{name: "subject slot", storeSlot: subjectSlot, enforce: true, ignored: true},
-		{name: "before Gloas, undecodable message", storeSlot: subjectSlot - 1, enforce: true, undecodable: true},
-		{name: "before Gloas, valid message", storeSlot: subjectSlot - 1, enforce: true},
-		{name: "enforcement off, valid message", storeSlot: subjectSlot},
+		{name: "disabled", ignored: true},
+		{name: "enabled, undecodable message", undecodable: true},
+		{name: "enabled, valid message"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			forkChoice := forkchoice_mock.NewForkChoiceStorageMock(t)
-			forkChoice.SlotVal = tc.storeSlot
-			forkChoice.RejectsAttesterSlashingsFn = func(slot uint64) bool { return tc.enforce && cfg.AttesterSlashingsDisabled(slot) }
+			forkChoice.RejectsStandaloneFn = func() bool { return tc.ignored }
 			gm, m := newGossipManagerWithOneService(t, clgossip.TopicNameAttesterSlashing, forkChoice, anyPublishedHead, 0)
 			if !tc.ignored {
 				if tc.undecodable {

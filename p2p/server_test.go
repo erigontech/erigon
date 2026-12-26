@@ -849,6 +849,105 @@ func TestServerStartFailureWaitsForNAT(t *testing.T) {
 	require.True(t, slow.answered.Load(), "Start returned before its NAT goroutine")
 }
 
+func TestServerFollowsNATExternalIP(t *testing.T) {
+	first, second := net.IP{33, 44, 55, 66}, net.IP{33, 44, 55, 67}
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        1,
+		MaxPendingPeers: 1,
+		NoDial:          true,
+		NoDiscovery:     true,
+		ListenAddr:      "127.0.0.1:0",
+		NAT:             &fakeNAT{results: []fakeResult{{ip: first}, {ip: second}}},
+		TmpDir:          t.TempDir(),
+	}, natRefresh: 10 * time.Millisecond}
+	require.NoError(t, srv.TestStart(log.New()))
+	defer srv.Stop()
+	require.Eventually(t, func() bool { return srv.Self().IP().Equal(second) }, 10*time.Second, 5*time.Millisecond)
+}
+
+type blockingNAT struct {
+	fakeNAT
+	first, later net.IP
+	asked        chan struct{}
+	release      chan struct{}
+	calls        int
+}
+
+func (n *blockingNAT) ExternalIP() (net.IP, error) {
+	if n.calls++; n.calls == 1 {
+		return n.first, nil
+	}
+	if n.calls == 2 {
+		close(n.asked)
+	}
+	<-n.release
+	return n.later, nil
+}
+
+func startServerWithBlockedNATRefresh(t *testing.T, first net.IP) (*Server, *blockingNAT) {
+	t.Helper()
+	n := &blockingNAT{first: first, later: net.IP{33, 44, 55, 67}, asked: make(chan struct{}), release: make(chan struct{})}
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        1,
+		MaxPendingPeers: 1,
+		NoDial:          true,
+		NoDiscovery:     true,
+		ListenAddr:      "127.0.0.1:0",
+		NAT:             n,
+		TmpDir:          t.TempDir(),
+	}, natRefresh: 10 * time.Millisecond}
+	require.NoError(t, srv.TestStart(log.New()))
+	<-n.asked
+	return srv, n
+}
+
+func TestServerIgnoresPrivateNATExternalIP(t *testing.T) {
+	srv, n := startServerWithBlockedNATRefresh(t, net.ParseIP("192.168.1.1"))
+	require.Equal(t, "127.0.0.1", srv.localnode.Node().IP().String())
+	close(n.release)
+	srv.Stop()
+}
+
+func TestServerDropsNATAnswerAfterStop(t *testing.T) {
+	first := net.IP{33, 44, 55, 66}
+	srv, n := startServerWithBlockedNATRefresh(t, first)
+	go func() {
+		<-srv.quit
+		close(n.release)
+	}()
+	srv.Stop()
+	require.True(t, srv.localnode.Node().IP().Equal(first), "an answer after Stop must not change the node record")
+}
+
+func TestServerWithoutProtocolsKeepsRunningAfterStatsLog(t *testing.T) {
+	srv := &Server{
+		Config: Config{
+			PrivateKey:      newkey(),
+			MaxPeers:        1,
+			MaxPendingPeers: 1,
+			NoDiscovery:     true,
+			NoDial:          true,
+			ListenAddr:      "127.0.0.1:0",
+			TmpDir:          t.TempDir(),
+		},
+		statsLogInterval: time.Millisecond,
+	}
+	require.NoError(t, srv.TestStart(log.New()))
+	t.Cleanup(srv.Stop)
+	time.Sleep(50 * time.Millisecond)
+
+	count := make(chan int, 1)
+	go func() { count <- srv.PeerCount() }()
+	select {
+	case n := <-count:
+		require.Zero(t, n)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server loop stopped")
+	}
+}
+
 // DNS discovery sets DialCandidates on the protocols; nodes found through
 // the DHT must still be dialed.
 func TestServerDialsDHTNodesWithProtocolDialCandidates(t *testing.T) {
@@ -949,4 +1048,29 @@ func TestServerDuplicateStaticNodes(t *testing.T) {
 	clock.WaitForTimers(1)
 	clock.Run(dialHistoryExpiration + time.Second)
 	require.NoError(t, dialer.waitForDials([]*enode.Node{first}))
+}
+
+func TestServerDNSOnlyDiscoveryWithoutUDP(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx
+	require.NoError(t, err)
+	target := l.(*net.TCPListener)
+	t.Cleanup(func() { target.Close() })
+	candidate := enode.NewV4(&newkey().PublicKey, net.IPv4(127, 0, 0, 1), target.Addr().(*net.TCPAddr).Port, 0)
+
+	srv := &Server{Config: Config{
+		PrivateKey:      newkey(),
+		MaxPeers:        10,
+		MaxPendingPeers: 10,
+		ListenAddr:      "127.0.0.1:0",
+		TmpDir:          t.TempDir(),
+		Protocols:       []Protocol{{Name: "test", DialCandidates: enode.IterNodes([]*enode.Node{candidate})}},
+	}}
+	require.NoError(t, srv.TestStart(log.New()))
+	t.Cleanup(srv.Stop)
+	require.Zero(t, srv.localnode.Node().UDP(), "DNS-only discovery opened a UDP socket")
+
+	require.NoError(t, target.SetDeadline(time.Now().Add(10*time.Second)))
+	conn, err := target.Accept()
+	require.NoError(t, err, "the protocol dial candidate was not dialed")
+	conn.Close()
 }

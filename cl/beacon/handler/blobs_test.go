@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -32,14 +33,21 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	forkchoicemock "github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -83,6 +91,23 @@ func TestGetBlobsFromFrozenSnapshots(t *testing.T) {
 
 	require.Len(t, out.Data, 1)
 	require.True(t, strings.HasPrefix(out.Data[0], "0x02"))
+}
+
+func TestGetBlobsMissingExecutionBody(t *testing.T) {
+	f := setupBlobsTest(t)
+	f.handler.caplinSnapshots = frozenBlobSnapshotReader{
+		header: f.header,
+		sidecars: []*cltypes.BlobSidecar{
+			{Index: 0, Blob: cltypes.Blob{1}},
+			{Index: 1, Blob: cltypes.Blob{2}},
+		},
+	}
+	query := "versioned_hashes=" + f.versionedHashes[1].Hex()
+	want := getBeaconBlobs(t, f, query)
+	require.Len(t, want.Data, 1)
+
+	f.handler.blockReader = noFullReadReader{f.handler.blockReader, t}
+	require.Equal(t, want.Data, getBeaconBlobs(t, f, query).Data)
 }
 
 func TestGetBlobsEmptyWhenFrozenSidecarsMissing(t *testing.T) {
@@ -130,6 +155,125 @@ func emptyBlobSegment(t *testing.T, f blobsTestFixture, segmentsAbove uint64) *f
 	require.NoError(t, snapshots.OpenFolder())
 	require.Greater(t, snapshots.FrozenBlobs(), f.slot)
 	return snapshots
+}
+
+func TestReadBlobSidecarsFromSegmentsThenStore(t *testing.T) {
+	const from, to = snaptype.CaplinMergeLimit, 2 * snaptype.CaplinMergeLimit
+	const (
+		segmentOnly = from + 1
+		storeOnly   = from + 2
+		both        = from + 3
+		skipped     = from + 4
+		blobless    = from + 5
+		bloblessHot = from + 6
+		damaged     = from + 7
+		notVisible  = to + 1
+		belowAll    = 5
+	)
+	const inSegment, inStore = byte(1), byte(2)
+
+	header := func(slot, proposer uint64) (*cltypes.SignedBeaconBlockHeader, common.Hash) {
+		h := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: slot, ProposerIndex: proposer}}
+		root, err := h.Header.HashSSZ()
+		require.NoError(t, err)
+		return h, root
+	}
+	sidecar := func(h *cltypes.SignedBeaconBlockHeader, mark byte) *cltypes.BlobSidecar {
+		return cltypes.NewBlobSidecar(0, &cltypes.Blob{mark}, common.Bytes48{}, common.Bytes48{}, h, solid.NewHashVector(cltypes.CommitmentBranchSize))
+	}
+	word := func(h *cltypes.SignedBeaconBlockHeader) []byte {
+		encoded, err := sidecar(h, inSegment).EncodeSSZ(nil)
+		require.NoError(t, err)
+		return encoded
+	}
+	store := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
+	keep := func(h *cltypes.SignedBeaconBlockHeader, root common.Hash) {
+		require.NoError(t, store.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar(h, inStore)}))
+	}
+
+	segmentOnlyHeader, segmentOnlyRoot := header(segmentOnly, 0)
+	otherHeader, otherRoot := header(segmentOnly, 1)
+	storeOnlyHeader, storeOnlyRoot := header(storeOnly, 0)
+	bothHeader, bothRoot := header(both, 0)
+	damagedHeader, damagedRoot := header(damaged, 0)
+	notVisibleHeader, notVisibleRoot := header(notVisible, 0)
+	_, bloblessRoot := header(blobless, 0)
+	_, bloblessHotRoot := header(bloblessHot, 0)
+	_, belowRoot := header(belowAll, 0)
+
+	keep(otherHeader, otherRoot)
+	keep(storeOnlyHeader, storeOnlyRoot)
+	keep(bothHeader, bothRoot)
+	keep(notVisibleHeader, notVisibleRoot)
+	require.NoError(t, store.WriteBlobSidecars(t.Context(), bloblessHotRoot, nil))
+
+	dirs := datadir.New(t.TempDir())
+	words := map[uint64][]byte{
+		segmentOnly: word(segmentOnlyHeader),
+		both:        word(bothHeader),
+		damaged:     word(damagedHeader)[1:],
+		notVisible:  word(notVisibleHeader),
+	}
+	writeBlobSegment(t, dirs, from, to, words)
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+	writeBlobSegment(t, dirs, to, to+snaptype.CaplinMergeLimit, words)
+	require.Equal(t, uint64(to), sn.FrozenBlobs())
+
+	handler := &ApiHandler{caplinSnapshots: sn, blobStoage: store}
+	for _, tc := range []struct {
+		name  string
+		slot  uint64
+		root  common.Hash
+		marks []byte
+		found bool
+	}{
+		{"only in a segment", segmentOnly, segmentOnlyRoot, []byte{inSegment}, true},
+		{"only in the store inside the frozen range", storeOnly, storeOnlyRoot, []byte{inStore}, true},
+		{"in both", both, bothRoot, []byte{inSegment}, true},
+		{"skipped slot", skipped, common.Hash{}, nil, false},
+		{"frozen block with no blobs", blobless, bloblessRoot, nil, false},
+		{"block with no blobs in the store", bloblessHot, bloblessHotRoot, nil, true},
+		{"below everything stored", belowAll, belowRoot, nil, false},
+		{"root that nothing holds", segmentOnly, common.Hash{0xff}, nil, false},
+		{"root of another block at the slot", segmentOnly, otherRoot, []byte{inStore}, true},
+		{"segment not visible yet", notVisible, notVisibleRoot, []byte{inStore}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sidecars, found, err := handler.readBlobSidecars(t.Context(), tc.slot, tc.root, tc.root)
+			require.NoError(t, err)
+			require.Equal(t, tc.found, found)
+			var marks []byte
+			for _, s := range sidecars {
+				marks = append(marks, s.Blob[0])
+			}
+			require.Equal(t, tc.marks, marks)
+		})
+	}
+
+	_, _, err := handler.readBlobSidecars(t.Context(), damaged, damagedRoot, damagedRoot)
+	require.ErrorContains(t, err, "invalid sidecar list length")
+
+	noSegments := &ApiHandler{blobStoage: store}
+	sidecars, found, err := noSegments.readBlobSidecars(t.Context(), storeOnly, storeOnlyRoot, storeOnlyRoot)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Len(t, sidecars, 1)
+}
+
+func writeBlobSegment(t *testing.T, dirs datadir.Dirs, from, to uint64, words map[uint64][]byte) {
+	t.Helper()
+	f, _, ok := snaptype.ParseFileName(dirs.Snap, snaptype.BlobSidecars.FileName(version.ZeroVersion, from, to))
+	require.True(t, ok)
+	c, err := seg.NewCompressor(t.Context(), "test blob sidecars", f.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+	require.NoError(t, err)
+	defer c.Close()
+	for slot := from; slot < to; slot++ {
+		require.NoError(t, c.AddWord(words[slot]))
+	}
+	require.NoError(t, c.Compress())
+	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), f, 1, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
 }
 
 func TestGetBlobsErrorsWhenFrozenSnapshotReadFails(t *testing.T) {

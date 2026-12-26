@@ -190,7 +190,7 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 				if frozen, decoded, err = freezeblocks.ReadFrozenBlobSidecars(c.blobSegments, *slot, id.BlockRoot); err != nil {
 					return err
 				}
-				if decoded || canonicalRoot == (common.Hash{}) {
+				if decoded {
 					frozenReads++
 				}
 			}
